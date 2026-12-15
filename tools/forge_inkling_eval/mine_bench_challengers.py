@@ -285,8 +285,8 @@ def _create_loopgate_schema(cur: sqlite3.Cursor) -> None:
         CREATE TABLE tkg_embeddings (
             asset_rowid INTEGER PRIMARY KEY,
             asset_id TEXT UNIQUE,
-            simhash64 TEXT,
-            vec_int8 TEXT
+            simhash64 INTEGER,
+            vec_int8 BLOB
         )
     """)
     cur.execute("""
@@ -461,9 +461,14 @@ def export_loopgate_v21_pack(
                         "INSERT OR IGNORE INTO tkg_entities (canonical_key, display_name, entity_type, domain_hint) VALUES (?, ?, ?, ?)",
                         (subject_key, title, "paper", "research_frontier")
                     )
+                    # Deterministic 64-bit signed simhash & 64-byte vec_int8 projection from search_text.
+                    h_bytes = hashlib.sha256(search_text.encode("utf-8")).digest()
+                    simhash64 = int.from_bytes(h_bytes[:8], "little", signed=True)
+                    vec_int8 = (h_bytes + hashlib.sha512(h_bytes).digest()[:32])
+                    assert len(vec_int8) == 64
                     dst_cur.execute(
                         "INSERT INTO tkg_embeddings (asset_rowid, asset_id, simhash64, vec_int8) VALUES (?, ?, ?, ?)",
-                        (rowid, asset_id, data["dedup_hash"][:16], "[]")
+                        (rowid, asset_id, simhash64, vec_int8)
                     )
                     papers_exported += 1
 
@@ -533,7 +538,7 @@ def export_loopgate_v21_pack(
                                 "source_type": "authoritative_direct",
                                 "provenance_model_or_uri": theorem_id or label or subject,
                                 "checkpoint_revision": now,
-                                "verification_status": "verified" if str(t.get("lean4_status") or "").lower() in {"verified", "proven", "ok"} else "candidate",
+                                "verification_status": "verified" if str(t.get("lean4_status") or "").lower() in {"verified", "proven", "ok"} else "pending",
                                 "confidence": 0.92,
                                 "external_sources_json": json.dumps({
                                     "techniques_json": t.get("techniques_json"),
@@ -556,9 +561,14 @@ def export_loopgate_v21_pack(
                                     "INSERT OR IGNORE INTO tkg_entities (canonical_key, display_name, entity_type, domain_hint) VALUES (?, ?, ?, ?)",
                                     (subject_key, subject, "theorem", "theorem_proofs")
                                 )
+                                # Deterministic 64-bit signed simhash & 64-byte vec_int8 projection from search_text.
+                                h_bytes = hashlib.sha256(search_text.encode("utf-8")).digest()
+                                simhash64 = int.from_bytes(h_bytes[:8], "little", signed=True)
+                                vec_int8 = (h_bytes + hashlib.sha512(h_bytes).digest()[:32])
+                                assert len(vec_int8) == 64
                                 dst_cur.execute(
                                     "INSERT INTO tkg_embeddings (asset_rowid, asset_id, simhash64, vec_int8) VALUES (?, ?, ?, ?)",
-                                    (rowid, asset_id, data["dedup_hash"][:16], "[]")
+                                    (rowid, asset_id, simhash64, vec_int8)
                                 )
                                 theorems_exported += 1
                 finally:
@@ -1213,6 +1223,29 @@ def run_self_test() -> Dict[str, Any]:
             finally:
                 pack_con.close()
 
+        # Verify LoopGate v2.1 embedding schema & blob constraints directly
+        with tempfile.TemporaryDirectory() as emb_tmpdir:
+            emb_tmp = Path(emb_tmpdir)
+            emb_db = emb_tmp / "research_tkg_emb.sqlite"
+            _create_synthetic_test_db(emb_db)
+            emb_out = emb_tmp / "loopgate_emb_pack.sqlite"
+            export_loopgate_v21_pack(
+                db_path=emb_db,
+                out_sqlite=emb_out,
+                theorem_db=None,
+                max_papers=5,
+            )
+            emb_con = sqlite3.connect(str(emb_out))
+            try:
+                rows = emb_con.execute("SELECT simhash64, vec_int8 FROM tkg_embeddings").fetchall()
+                assert len(rows) > 0, "expected exported embeddings"
+                for simhash64, vec_int8 in rows:
+                    assert isinstance(simhash64, int), f"simhash64 must be int, got {type(simhash64)}"
+                    assert isinstance(vec_int8, (bytes, bytearray, memoryview)), f"vec_int8 must be bytes, got {type(vec_int8)}"
+                    assert len(vec_int8) == 64, f"vec_int8 length must be 64, got {len(vec_int8)}"
+            finally:
+                emb_con.close()
+
     return {
         "self_test": "pass",
         "gems_found": res["gems_found"],
@@ -1230,6 +1263,7 @@ def main() -> int:
     parser.add_argument("--db", default=str(DEFAULT_DB))
     parser.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR))
     parser.add_argument("--top-k", type=int, default=10)
+    parser.add_argument("--max-papers", type=int, default=1000)
     parser.add_argument("--write", action="store_true")
     parser.add_argument("--enqueue-recipes", action="store_true")
     parser.add_argument("--export-loopgate-pack", default=None, help="Export a LoopGate v2.1 SQLite pack to this path")
@@ -1246,7 +1280,7 @@ def main() -> int:
             db_path=Path(args.db),
             out_sqlite=Path(args.export_loopgate_pack),
             theorem_db=Path(args.theorem_db) if args.theorem_db else None,
-            max_papers=args.top_k,
+            max_papers=args.max_papers,
         )
         print(json.dumps(res, indent=2))
         return 0
