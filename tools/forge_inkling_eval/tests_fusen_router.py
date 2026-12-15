@@ -757,7 +757,7 @@ class Gpu0TargetAndTokenClampTests(unittest.TestCase):
             target_model="Qwen4-35B-A3B",
             api_shape="anthropic",
         )
-        self.assertEqual(out["max_tokens"], 4096)
+        self.assertEqual(out["max_tokens"], 32768)
         out = fr.sanitize_qwen4_payload(
             {"model": "claude-fusen-local", "max_tokens": 2048,
              "messages": [{"role": "user", "content": "hi"}]},
@@ -904,6 +904,44 @@ class TestOmniWorldEndpoints(unittest.TestCase):
                 return resp.status, resp.headers.get("Content-Type", ""), resp.read()
         except urllib.error.HTTPError as e:
             return e.code, e.headers.get("Content-Type", ""), e.read()
+
+    def test_lab_snapshot_and_action_roundtrip(self):
+        code, _, body = self._get("/v1/cereworld/lab/snapshot?world=founders_campus")
+        self.assertEqual(code, 200)
+        obj = _json.loads(body)
+        self.assertTrue(obj["ok"])
+        self.assertIn("prototype_duels", obj["lab"])
+
+        code, _, body = self._post("/v1/cereworld/lab/action", {"action": "snapshot", "world_id": "founders_campus"})
+        self.assertEqual(code, 200)
+        obj = _json.loads(body)
+        self.assertTrue(obj["ok"])
+        self.assertIn("proposals", obj["lab"])
+
+    def test_sync_state_clamps_velocity_and_teleport_spikes(self):
+        import cereworld_realtime_sync as sync_module
+
+        hub = sync_module.RealtimeSyncHub(ttl_s=10.0)
+        with mock.patch.object(sync_module, "_SYNC_HUB", hub):
+            code, _, body = self._post(
+                "/v1/worlds/velocity_testworld/sync/state",
+                {"player_id": "speeder", "shard": "shard_1", "x": 0.0, "speed": 1.0},
+            )
+            self.assertEqual(code, 200)
+            obj_spawn = _json.loads(body)
+            self.assertFalse(obj_spawn["state"]["anticheat_clamped"])
+
+            code, _, body = self._post(
+                "/v1/worlds/velocity_testworld/sync/state",
+                {"player_id": "speeder", "shard": "shard_1", "x": 500.0, "speed": 999.0},
+            )
+            self.assertEqual(code, 200)
+            obj = _json.loads(body)
+            state = obj["state"]
+            self.assertTrue(state["anticheat_clamped"])
+            self.assertEqual(state["reported_speed"], 999.0)
+            self.assertLessEqual(state["clamped_speed"], 45.0)
+            self.assertLessEqual(abs(state["x"]), 12.001)
 
     def test_omni_viewer_returns_html_with_canvas(self):
         code, ctype, body = self._get("/v1/media/omni-viewer")
