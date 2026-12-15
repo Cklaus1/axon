@@ -4447,12 +4447,17 @@ window.rpgFight = async function(enemyId, skillId){
       if (_isBossEnemy) window.fireCreatorRuleEvent('on_defeat_boss', { boss: localizedEnemyName || enemyId });
       if (window.__cereTriggerCameraJuice) window.__cereTriggerCameraJuice(_isBossEnemy ? 'climax' : 'combat');
       if (window.__cereSyncProgression && (d.xp_gained || d.leveled_up || d.character)) {
+        const curSt = (window.__cereAaaSystems && window.__cereAaaSystems.state) || {};
+        const curLvl = Number(curSt.level || 1);
+        const curXp = Number(curSt.xp || 0);
+        const curGold = Number(curSt.gold || 0);
+        const srvLvl = Number((d.character && d.character.level) || d.level || 0);
+        const safeLvl = d.leveled_up ? (curLvl + 1) : ((srvLvl >= curLvl && srvLvl <= curLvl + 1) ? srvLvl : curLvl);
         window.__cereSyncProgression({
-          xp_gained: d.xp_gained || 0,
-          level_up: d.leveled_up || false,
-          level: d.character?.level || d.level,
-          xp: d.character?.xp,
-          gold: d.character?.gold
+          level: safeLvl,
+          xp: curXp + Number(d.xp_gained || 0),
+          gold: curGold + Number(d.gold_gained || 28),
+          skillPoints: Number(curSt.skillPoints || 0) + (safeLvl > curLvl ? 1 : 0)
         });
       }
     }
@@ -4464,7 +4469,7 @@ window.rpgFight = async function(enemyId, skillId){
       const bTxt = document.getElementById('bossHudHpText');
       const bFill = document.getElementById('bossHudHpFill');
       const bStag = document.getElementById('bossHudStaggerFill');
-      if (bName) bName.textContent = d.enemy_name || 'Korrath the Undefeated';
+      if (bName) bName.textContent = localizedEnemyName || d.enemy_name || 'Korrath the Undefeated';
       if (bTxt) bTxt.textContent = d.enemy_hp + ' / ' + d.enemy_max_hp;
       if (bFill) bFill.style.width = Math.max(0, Math.round(d.enemy_hp / d.enemy_max_hp * 100)) + '%';
       if (bStag) bStag.style.width = (em && em.userData && em.userData.staggerT ? Math.round(em.userData.staggerT * 100) : 0) + '%';
