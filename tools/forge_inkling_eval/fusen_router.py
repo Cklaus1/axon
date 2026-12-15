@@ -8744,6 +8744,18 @@ def make_handler(engine: FusenRouterEngine):
                         self._send(404, "application/json", b'{"error":"analytics_not_found"}')
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"analytics: {exc}"}).encode("utf-8"))
+            elif urllib.parse.urlsplit(self.path).path == "/v1/cereworld/godmode/snapshot":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_god_mode_ops import GodModeOpsStore  # type: ignore[import-not-found]
+                    _split = urllib.parse.urlsplit(self.path)
+                    _qs = urllib.parse.parse_qs(_split.query)
+                    _wid = _qs.get("world", ["neon_harbor"])[0]
+                    _actor = _qs.get("actor", ["creator_owner"])[0]
+                    _out = GodModeOpsStore().get_god_mode_snapshot(world_id=_wid, actor_id=_actor)
+                    self._send(200, "application/json", json.dumps(_out).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"godmode/snapshot: {exc}"}).encode("utf-8"))
             elif urllib.parse.urlsplit(self.path).path == "/v1/cereworld/archevolve/runtime-snapshot":
                 try:
                     _ensure_omniworld_path()
@@ -8767,7 +8779,17 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps(_out).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"archevolve/runtime-snapshot: {exc}"}).encode("utf-8"))
-            elif self.path == "/v1/cyber/status":
+            elif _p == "/v1/cereworld/godmode/snapshot":
+                try:
+                    _ensure_omniworld_path()
+                    from tools.omniworld.cereworld_god_mode_ops import GodModeOpsStore
+                    _wid = _qs.get("world", ["neon_harbor"])[0]
+                    _actor = _qs.get("actor", ["anon"])[0]
+                    _snap = GodModeOpsStore().get_god_mode_snapshot(world_id=_wid, actor_id=_actor)
+                    self._send(200, "application/json", json.dumps(_snap).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"godmode/snapshot: {exc}"}).encode("utf-8"))
+            elif _p == "/v1/cyber/status":
                 try:
                     _ensure_omniworld_path()
                     from fusen_cyber_lanes import get_cyber_lanes_status  # type: ignore[import-not-found]
@@ -9445,6 +9467,95 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(500, "application/json", json.dumps({"error": f"analytics/ingest: {exc}"}).encode("utf-8"))
                 return
 
+            if self.path.startswith("/v1/cereworld/godmode/action"):
+                if length > 4_194_304:
+                    self._send(413, "application/json", b'{"error":"payload_too_large"}')
+                    return
+                raw_in = self.rfile.read(length)
+                try:
+                    _body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(_body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_god_mode_ops import GodModeOpsStore  # type: ignore[import-not-found]
+                    _wid = str(_body.get("world_id") or _body.get("world") or "neon_harbor")
+                    _actor = str(_body.get("actor_id") or _body.get("actor") or "creator_owner")
+                    _action = str(_body.get("action") or "")
+                    _target = str(_body.get("target_player") or "")
+                    _params = _body.get("params")
+                    if not isinstance(_params, dict):
+                        _params = {}
+                    try:
+                        _confidence = float(_body.get("confidence", 1.0))
+                    except (TypeError, ValueError):
+                        self._send(400, "application/json", b'{"error":"confidence must be numeric"}')
+                        return
+                    _res = GodModeOpsStore().execute_action(
+                        world_id=_wid,
+                        actor_id=_actor,
+                        action=_action,
+                        target_player=_target,
+                        params=_params,
+                        confidence=_confidence,
+                    )
+                    self._send(int(_res.get("status", 200)), "application/json", json.dumps(_res).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"godmode/action: {exc}"}).encode("utf-8"))
+                return
+
+            if self.path.startswith("/v1/cereworld/godmode/moderators"):
+                if length > 4_194_304:
+                    self._send(413, "application/json", b'{"error":"payload_too_large"}')
+                    return
+                raw_in = self.rfile.read(length)
+                try:
+                    _body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(_body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_god_mode_ops import GodModeOpsStore  # type: ignore[import-not-found]
+                    _store = GodModeOpsStore()
+                    _wid = str(_body.get("world_id") or _body.get("world") or "neon_harbor")
+                    _actor = str(_body.get("actor_id") or _body.get("actor") or "creator_owner")
+                    _op = str(_body.get("op") or "").strip().lower()
+                    _target = str(_body.get("target_id") or _body.get("target_player") or "")
+                    _role = str(_body.get("role") or "")
+                    _actor_kind = str(_body.get("actor_kind") or "human")
+                    _display_name = str(_body.get("display_name") or "")
+                    if _op == "recruit":
+                        _res = _store.recruit_moderator(
+                            world_id=_wid,
+                            actor_id=_actor,
+                            target_id=_target,
+                            role=_role,
+                            actor_kind=_actor_kind,
+                            display_name=_display_name,
+                        )
+                    elif _op == "revoke":
+                        _res = _store.revoke_moderator(world_id=_wid, actor_id=_actor, target_id=_target)
+                    else:
+                        _res = {"ok": False, "error": "op must be recruit or revoke"}
+                        self._send(400, "application/json", json.dumps(_res).encode("utf-8"))
+                        return
+                    self._send(200, "application/json", json.dumps(_res).encode("utf-8"))
+                except PermissionError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "RBAC_FORBIDDEN"}).encode("utf-8"))
+                except ValueError as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "BAD_REQUEST"}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"godmode/moderators: {exc}"}).encode("utf-8"))
+                return
+
             if self.path == "/v1/cereworld/archevolve/sensory-review":
                 if length > 4_194_304:
                     self._send(413, "application/json", b'{"error":"payload_too_large"}')
@@ -9471,6 +9582,69 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps({"ok": True, "review": _review}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"archevolve/sensory-review: {exc}"}).encode("utf-8"))
+                return
+
+            if urllib.parse.urlsplit(self.path).path.startswith("/v1/cereworld/godmode/"):
+                if length > 4_194_304:
+                    self._send(413, "application/json", b'{"error":"payload_too_large"}')
+                    return
+                raw_in = self.rfile.read(length)
+                try:
+                    _body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(_body, dict):
+                    self._send(400, "application/json", json.dumps({"error": "JSON body must be an object"}).encode("utf-8"))
+                    return
+                _gpath = urllib.parse.urlsplit(self.path).path
+                _ensure_omniworld_path()
+                from tools.omniworld.cereworld_god_mode_ops import GodModeOpsStore
+                _wid = str(_body.get("world_id", "neon_harbor"))
+                _actor = str(_body.get("actor_id", "anon"))
+                try:
+                    if _gpath == "/v1/cereworld/godmode/action":
+                        _res = GodModeOpsStore().execute_action(
+                            world_id=_wid,
+                            actor_id=_actor,
+                            action=str(_body.get("action", "chat")),
+                            target_player=str(_body.get("target_player", "")),
+                            params=_body.get("params", {}),
+                            confidence=float(_body.get("confidence", 1.0)),
+                        )
+                        _code = int(_res.get("status", 200))
+                        self._send(_code, "application/json", json.dumps(_res).encode("utf-8"))
+                    elif _gpath == "/v1/cereworld/godmode/moderators":
+                        _op = _body.get("op", "recruit")
+                        if _op == "recruit":
+                            _rec = GodModeOpsStore().recruit_moderator(
+                                world_id=_wid,
+                                actor_id=_actor,
+                                target_id=str(_body.get("target_id", "")),
+                                role=str(_body.get("role", "moderator")),
+                                actor_kind=str(_body.get("actor_kind", "human")),
+                                display_name=str(_body.get("display_name", "")),
+                            )
+                            self._send(200, "application/json", json.dumps(_rec).encode("utf-8"))
+                        elif _op == "revoke":
+                            _rec = GodModeOpsStore().revoke_moderator(
+                                world_id=_wid,
+                                actor_id=_actor,
+                                target_id=str(_body.get("target_id", "")),
+                            )
+                            self._send(200, "application/json", json.dumps(_rec).encode("utf-8"))
+                        else:
+                            self._send(400, "application/json", json.dumps({"error": f"unknown op: {_op}"}).encode("utf-8"))
+                    elif _gpath == "/v1/cereworld/godmode/snapshot":
+                        _snap = GodModeOpsStore().get_god_mode_snapshot(world_id=_wid, actor_id=_actor)
+                        self._send(200, "application/json", json.dumps(_snap).encode("utf-8"))
+                    else:
+                        self._send(404, "application/json", json.dumps({"error": f"unknown godmode path: {_gpath}"}).encode("utf-8"))
+                except (PermissionError, ValueError) as exc:
+                    _code = 403 if isinstance(exc, PermissionError) else 400
+                    self._send(_code, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"godmode: {exc}"}).encode("utf-8"))
                 return
 
             if self.path in (
