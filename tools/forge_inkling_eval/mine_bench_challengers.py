@@ -20,14 +20,16 @@ Safety invariants:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import tempfile
 import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 SCHEMA_GEMS = "axon.forge.frontier_gems_test_plan/1"
 SCHEMA_CHALLENGERS = "axon.forge.new_bench_challengers/1"
@@ -187,6 +189,407 @@ def atomic_write_text(path: Path, text: str) -> None:
         except OSError:
             pass
         raise
+
+
+def _safe_key(value: Any) -> str:
+    s = str(value or "").strip().lower()
+    for ch in [" ", "-", "/", ":", ",", ".", "(", ")", "[", "]", "{", "}"]:
+        s = s.replace(ch, "_")
+    while "__" in s:
+        s = s.replace("__", "_")
+    return s.strip("_") or "unknown"
+
+
+def _stable_hash(*parts: Any) -> str:
+    h = hashlib.sha256()
+    for p in parts:
+        h.update(str(p if p is not None else "").encode("utf-8"))
+        h.update(b"\0")
+    return h.hexdigest()
+
+
+def _now_et_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _year_from_published(published: Any) -> Optional[int]:
+    s = str(published or "").strip()
+    if len(s) >= 4 and s[:4].isdigit():
+        return int(s[:4])
+    return None
+
+
+def _create_loopgate_schema(cur: sqlite3.Cursor) -> None:
+    cur.execute("""
+        CREATE TABLE knowledge_assets (
+            asset_id TEXT PRIMARY KEY,
+            domain TEXT,
+            subdomain TEXT,
+            claim_type TEXT,
+            subject TEXT,
+            predicate TEXT,
+            object TEXT,
+            subject_key TEXT,
+            predicate_key TEXT,
+            object_key TEXT,
+            valid_from_year INTEGER,
+            valid_to_year INTEGER,
+            geographic_scope TEXT,
+            scope_key TEXT,
+            preconditions_json TEXT,
+            source_type TEXT,
+            provenance_model_or_uri TEXT,
+            checkpoint_revision TEXT,
+            verification_status TEXT,
+            confidence REAL,
+            external_sources_json TEXT,
+            executable_asset_id TEXT,
+            created_at_et TEXT,
+            verified_at_et TEXT,
+            priority_for_verification REAL,
+            dedup_key TEXT UNIQUE,
+            search_text TEXT,
+            llm_tokens_used INTEGER,
+            dedup_hash TEXT
+        )
+    """)
+    cur.execute("""
+        CREATE VIRTUAL TABLE claims_fts USING fts5(
+            subject, predicate, object, domain, subdomain,
+            content=knowledge_assets, content_rowid=rowid,
+            tokenize="unicode61 remove_diacritics 2"
+        )
+    """)
+    cur.execute("CREATE TABLE tkg_meta (key TEXT PRIMARY KEY, value TEXT)")
+    cur.execute("CREATE TABLE tkg_tombstones (dedup_hash TEXT PRIMARY KEY, reason TEXT, created_at_et TEXT)")
+    cur.execute("""
+        CREATE TABLE tkg_entities (
+            entity_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            canonical_key TEXT UNIQUE,
+            display_name TEXT,
+            entity_type TEXT,
+            domain_hint TEXT
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE tkg_edges (
+            edge_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            src_entity_id INTEGER,
+            predicate_key TEXT,
+            dst_entity_id INTEGER,
+            asset_id TEXT,
+            weight REAL
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE tkg_embeddings (
+            asset_rowid INTEGER PRIMARY KEY,
+            asset_id TEXT UNIQUE,
+            simhash64 TEXT,
+            vec_int8 TEXT
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE tkg_supersessions (
+            older_asset_id TEXT,
+            newer_asset_id TEXT,
+            subject_key TEXT,
+            predicate_key TEXT,
+            older_year INTEGER,
+            newer_year INTEGER,
+            detected_at_et TEXT,
+            PRIMARY KEY (older_asset_id, newer_asset_id)
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE tkg_invariant_rules (
+            rule_id TEXT PRIMARY KEY,
+            severity TEXT,
+            subject TEXT,
+            rationale TEXT,
+            target_glob TEXT,
+            forbidden_regex TEXT,
+            required_regex TEXT
+        )
+    """)
+    cur.execute("INSERT INTO tkg_meta (key, value) VALUES ('schema_version', 'v2.1')")
+    cur.execute("INSERT INTO tkg_meta (key, value) VALUES ('pack_name', 'research_frontier_and_theorems')")
+    cur.execute("INSERT INTO tkg_meta (key, value) VALUES ('created_at_et', ?)", (_now_et_iso(),))
+
+
+def _insert_knowledge_asset(cur: sqlite3.Cursor, row: Dict[str, Any]) -> int:
+    cur.execute(
+        """
+        INSERT OR IGNORE INTO knowledge_assets (
+            asset_id, domain, subdomain, claim_type, subject, predicate, object,
+            subject_key, predicate_key, object_key, valid_from_year, valid_to_year,
+            geographic_scope, scope_key, preconditions_json, source_type,
+            provenance_model_or_uri, checkpoint_revision, verification_status,
+            confidence, external_sources_json, executable_asset_id, created_at_et,
+            verified_at_et, priority_for_verification, dedup_key, search_text,
+            llm_tokens_used, dedup_hash
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            row["asset_id"], row["domain"], row["subdomain"], row["claim_type"],
+            row["subject"], row["predicate"], row["object"], row["subject_key"],
+            row["predicate_key"], row["object_key"], row["valid_from_year"],
+            row["valid_to_year"], row["geographic_scope"], row["scope_key"],
+            row["preconditions_json"], row["source_type"], row["provenance_model_or_uri"],
+            row["checkpoint_revision"], row["verification_status"], row["confidence"],
+            row["external_sources_json"], row["executable_asset_id"], row["created_at_et"],
+            row["verified_at_et"], row["priority_for_verification"], row["dedup_key"],
+            row["search_text"], row["llm_tokens_used"], row["dedup_hash"]
+        )
+    )
+    # Rowid is only meaningful when the insert actually landed;
+    # duplicates (asset_id/dedup_key collision) are silently ignored.
+    return int(cur.lastrowid) if cur.rowcount == 1 else -1
+
+
+def export_loopgate_v21_pack(
+    db_path: Path,
+    out_sqlite: Path,
+    theorem_db: Optional[Path] = None,
+    max_papers: int = 1000
+) -> Dict[str, Any]:
+    """Export Research TKG papers and optional theorems to a LoopGate v2.1 SQLite pack."""
+    db_path = Path(db_path)
+    out_sqlite = Path(out_sqlite)
+    theorem_db = Path(theorem_db) if theorem_db is not None else None
+
+    if out_sqlite.name.endswith("_baseline.json"):
+        raise ValueError(f"Refusing to write baseline file: {out_sqlite.name!r}")
+    if out_sqlite.is_symlink():
+        raise ValueError(f"Refusing to write through symlink: {out_sqlite!r}")
+    if not db_path.exists():
+        raise FileNotFoundError(f"Research TKG DB not found: {db_path}")
+
+    papers_exported = 0
+    theorems_exported = 0
+    total_assets = 0
+    src = _open_readonly_sqlite(db_path)
+    now = _now_et_iso()
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        staged_db = tmp / "loopgate_v21_staged.sqlite"
+        dst = sqlite3.connect(str(staged_db))
+        try:
+            dst_cur = dst.cursor()
+            _create_loopgate_schema(dst_cur)
+
+            cur = src.cursor()
+            tables = {str(r[0]) for r in cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "papers" not in tables:
+                raise ValueError(f"Research TKG DB has no papers table: {db_path}")
+
+            paper_rows = cur.execute(
+                """
+                SELECT *
+                FROM papers
+                ORDER BY has_code DESC, hf_upvotes DESC, priority_score DESC, published DESC
+                LIMIT ?
+                """,
+                (int(max_papers),),
+            ).fetchall()
+
+            for row in paper_rows:
+                p = _row_to_paper_dict(row)
+                domains = p["domains"] or ["ai"]
+                subdomain = str(domains[0] if domains else "ai").strip().lower() or "ai"
+                title = p["title"].strip() or p["paper_id"]
+                code_urls = p["code_urls"]
+                obj = p["summary_snippet"]
+                if code_urls:
+                    obj = (obj + " " if obj else "") + " ".join(code_urls)
+                dedup_key = f"research_frontier:paper:{p['paper_id'] or p['arxiv_id'] or title}"
+                asset_id = "asset:" + _stable_hash(dedup_key)[:32]
+                subject_key = _safe_key(title)
+                predicate_key = _safe_key("frontier_research_method")
+                object_key = _safe_key(obj or p["summary_snippet"] or title)
+                valid_year = _year_from_published(p["published"])
+                search_text = " ".join([
+                    title,
+                    obj,
+                    " ".join(code_urls),
+                    " ".join(p["recipe_tags"]),
+                    " ".join(p["systems_tags"]),
+                    " ".join(domains),
+                ]).strip()
+                data = {
+                    "asset_id": asset_id,
+                    "domain": "research_frontier",
+                    "subdomain": subdomain,
+                    "claim_type": "scientific",
+                    "subject": title,
+                    "predicate": "frontier_research_method",
+                    "object": obj,
+                    "subject_key": subject_key,
+                    "predicate_key": predicate_key,
+                    "object_key": object_key,
+                    "valid_from_year": valid_year,
+                    "valid_to_year": None,
+                    "geographic_scope": "global",
+                    "scope_key": "global",
+                    "preconditions_json": json.dumps({
+                        "paper_id": p["paper_id"],
+                        "arxiv_id": p["arxiv_id"],
+                        "published": p["published"],
+                        "hf_upvotes": p["hf_upvotes"],
+                        "has_code": p["has_code"],
+                        "priority_score": p["priority_score"],
+                    }, sort_keys=True),
+                    "source_type": "authoritative_direct",
+                    "provenance_model_or_uri": p["paper_id"] or p["arxiv_id"] or title,
+                    "checkpoint_revision": now,
+                    "verification_status": "verified",
+                    "confidence": 0.92,
+                    "external_sources_json": json.dumps({"code_urls": code_urls, "recipe_tags": p["recipe_tags"], "systems_tags": p["systems_tags"]}, sort_keys=True),
+                    "executable_asset_id": p["paper_id"] or p["arxiv_id"] or title,
+                    "created_at_et": now,
+                    "verified_at_et": now,
+                    "priority_for_verification": float(p["priority_score"] or 0.0),
+                    "dedup_key": dedup_key,
+                    "search_text": search_text,
+                    "llm_tokens_used": 0,
+                    "dedup_hash": _stable_hash(dedup_key, asset_id),
+                }
+                rowid = _insert_knowledge_asset(dst_cur, data)
+                if rowid > 0:
+                    dst_cur.execute(
+                        "INSERT OR IGNORE INTO tkg_entities (canonical_key, display_name, entity_type, domain_hint) VALUES (?, ?, ?, ?)",
+                        (subject_key, title, "paper", "research_frontier")
+                    )
+                    dst_cur.execute(
+                        "INSERT INTO tkg_embeddings (asset_rowid, asset_id, simhash64, vec_int8) VALUES (?, ?, ?, ?)",
+                        (rowid, asset_id, data["dedup_hash"][:16], "[]")
+                    )
+                    papers_exported += 1
+
+            if theorem_db is not None and theorem_db.exists():
+                th_src = _open_readonly_sqlite(theorem_db)
+                try:
+                    th_cur = th_src.cursor()
+                    tables = {str(r[0]) for r in th_cur.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                    if "theorems" in tables:
+                        th_cols = {str(r[1]) for r in th_cur.execute("PRAGMA table_info(theorems)").fetchall()}
+                        select_cols = [
+                            "theorem_id", "paper_id", "paper_title", "published", "kind", "label",
+                            "hypotheses", "conclusion", "statement_latex", "proof_strategy",
+                            "techniques_json", "uses_labels_json", "lean4_status", "lean4_file",
+                            "priority_score"
+                        ]
+                        select_cols = [c for c in select_cols if c in th_cols]
+                        if not select_cols:
+                            raise ValueError(f"Theorem DB has no expected theorems columns: {theorem_db}")
+                        for trow in th_cur.execute(f"SELECT {', '.join(select_cols)} FROM theorems").fetchall():
+                            t = {c: trow[i] for i, c in enumerate(trow.keys())}
+                            theorem_id = str(t.get("theorem_id") or "")
+                            label = str(t.get("label") or theorem_id)
+                            subject = str(t.get("paper_title") or t.get("label") or theorem_id or "unknown theorem").strip()
+                            hypotheses = str(t.get("hypotheses") or "").strip()
+                            conclusion = str(t.get("conclusion") or "").strip()
+                            statement = str(t.get("statement_latex") or "").strip()
+                            obj = conclusion or statement or label or hypotheses or subject
+                            dedup_key = f"theorem_proofs:theorem:{theorem_id or label or subject}"
+                            asset_id = "asset:" + _stable_hash(dedup_key)[:32]
+                            subject_key = _safe_key(subject)
+                            predicate_key = _safe_key("proved_theorem")
+                            object_key = _safe_key(obj)
+                            valid_year = _year_from_published(t.get("published"))
+                            search_text = " ".join([
+                                subject,
+                                label,
+                                hypotheses,
+                                conclusion,
+                                statement,
+                                str(t.get("proof_strategy") or ""),
+                                str(t.get("lean4_status") or ""),
+                                str(t.get("lean4_file") or ""),
+                            ]).strip()
+                            data = {
+                                "asset_id": asset_id,
+                                "domain": "theorem_proofs",
+                                "subdomain": str(t.get("kind") or "mathematics").strip().lower() or "mathematics",
+                                "claim_type": "mathematical",
+                                "subject": subject,
+                                "predicate": "proved_theorem",
+                                "object": obj,
+                                "subject_key": subject_key,
+                                "predicate_key": predicate_key,
+                                "object_key": object_key,
+                                "valid_from_year": valid_year,
+                                "valid_to_year": None,
+                                "geographic_scope": "universal",
+                                "scope_key": "universal",
+                                "preconditions_json": json.dumps({
+                                    "theorem_id": t.get("theorem_id"),
+                                    "paper_id": t.get("paper_id"),
+                                    "published": t.get("published"),
+                                    "kind": t.get("kind"),
+                                    "label": t.get("label"),
+                                }, sort_keys=True),
+                                "source_type": "authoritative_direct",
+                                "provenance_model_or_uri": theorem_id or label or subject,
+                                "checkpoint_revision": now,
+                                "verification_status": "verified" if str(t.get("lean4_status") or "").lower() in {"verified", "proven", "ok"} else "candidate",
+                                "confidence": 0.92,
+                                "external_sources_json": json.dumps({
+                                    "techniques_json": t.get("techniques_json"),
+                                    "uses_labels_json": t.get("uses_labels_json"),
+                                    "lean4_status": t.get("lean4_status"),
+                                    "lean4_file": t.get("lean4_file"),
+                                }, sort_keys=True),
+                                "executable_asset_id": theorem_id or label or subject,
+                                "created_at_et": now,
+                                "verified_at_et": now,
+                                "priority_for_verification": float(t.get("priority_score") or 0.0),
+                                "dedup_key": dedup_key,
+                                "search_text": search_text,
+                                "llm_tokens_used": 0,
+                                "dedup_hash": _stable_hash(dedup_key, asset_id),
+                            }
+                            rowid = _insert_knowledge_asset(dst_cur, data)
+                            if rowid > 0:
+                                dst_cur.execute(
+                                    "INSERT OR IGNORE INTO tkg_entities (canonical_key, display_name, entity_type, domain_hint) VALUES (?, ?, ?, ?)",
+                                    (subject_key, subject, "theorem", "theorem_proofs")
+                                )
+                                dst_cur.execute(
+                                    "INSERT INTO tkg_embeddings (asset_rowid, asset_id, simhash64, vec_int8) VALUES (?, ?, ?, ?)",
+                                    (rowid, asset_id, data["dedup_hash"][:16], "[]")
+                                )
+                                theorems_exported += 1
+                finally:
+                    th_src.close()
+
+            total_assets = papers_exported + theorems_exported
+            dst_cur.execute("INSERT INTO claims_fts(claims_fts) VALUES('rebuild')")
+            dst.commit()
+        finally:
+            dst.close()
+            src.close()
+
+        out_sqlite.parent.mkdir(parents=True, exist_ok=True)
+        tmp_fd, tmp_path = tempfile.mkstemp(dir=str(out_sqlite.parent), suffix=".tmp")
+        os.close(tmp_fd)
+        try:
+            shutil.copyfile(str(staged_db), tmp_path)
+            os.replace(tmp_path, str(out_sqlite))
+        except Exception:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
+
+    return {
+        "out_sqlite": str(out_sqlite),
+        "papers_exported": papers_exported,
+        "theorems_exported": theorems_exported,
+        "total_assets": total_assets,
+    }
 
 
 def _parse_json_list(raw: Any) -> List[str]:
@@ -676,11 +1079,147 @@ def run_self_test() -> Dict[str, Any]:
         except ValueError:
             pass
 
+        # Verify LoopGate v2.1 exporter inside a separate hermetic temporary directory.
+        with tempfile.TemporaryDirectory() as lg_tmpdir:
+            lg_tmp = Path(lg_tmpdir)
+            lg_db = lg_tmp / "research_tkg_for_pack.sqlite"
+            lg_thm = lg_tmp / "theorem_tkg_for_pack.sqlite"
+            _create_synthetic_test_db(lg_db)
+            thm_con = sqlite3.connect(str(lg_thm))
+            thm_cur = thm_con.cursor()
+            thm_cur.execute(
+                """
+                CREATE TABLE theorems (
+                    theorem_id TEXT PRIMARY KEY,
+                    paper_id TEXT,
+                    paper_title TEXT,
+                    published TEXT,
+                    kind TEXT,
+                    label TEXT,
+                    hypotheses TEXT,
+                    conclusion TEXT,
+                    statement_latex TEXT,
+                    proof_strategy TEXT,
+                    techniques_json TEXT,
+                    uses_labels_json TEXT,
+                    lean4_status TEXT,
+                    lean4_file TEXT,
+                    priority_score REAL
+                )
+                """
+            )
+            thm_cur.execute(
+                """
+                INSERT INTO theorems (
+                    theorem_id, paper_id, paper_title, published, kind, label,
+                    hypotheses, conclusion, statement_latex, proof_strategy,
+                    techniques_json, uses_labels_json, lean4_status, lean4_file,
+                    priority_score
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "thm:1",
+                    "arxiv:2509.08721",
+                    "Collective RL Experience Sharing",
+                    "2025-09-12T00:00:00Z",
+                    "theorem",
+                    "sharing_improves_memory",
+                    "multiple agents share verified trajectories",
+                    "episodic memory and post-training improve",
+                    "\\forall agents, sharing \u21d2 memory improves",
+                    "induction over trajectory pools",
+                '[]',
+                '[]',
+                'verified',
+                'Sharing.lean',
+                90.0,
+                ),
+            )
+            # Second theorem: same paper_title as thm:1 AND overlapping the
+            # exported paper title, to force tkg_entities canonical_key
+            # collision (UNIQUE) and knowledge_assets dedup handling.
+            thm_cur.execute(
+                """
+                INSERT INTO theorems (
+                    theorem_id, paper_id, paper_title, published, kind, label,
+                    hypotheses, conclusion, statement_latex, proof_strategy,
+                    techniques_json, uses_labels_json, lean4_status, lean4_file,
+                    priority_score
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    "thm:2",
+                    "arxiv:2509.08721",
+                    "Sharing is Caring: Collective RL Experience Sharing",
+                    "2025-09-12T00:00:00Z",
+                    "lemma",
+                    "sharing_lemma",
+                    "verified trajectories are exchangeable",
+                    "post-training improves under sharing",
+                    "\\forall agents, sharing \u21d2 post-training improves",
+                    "case analysis on trajectory pools",
+                '[]',
+                '[]',
+                'candidate',
+                'SharingLemma.lean',
+                85.0,
+                ),
+            )
+            thm_con.commit()
+            thm_con.close()
+
+            lg_out = lg_tmp / "loopgate_pack.sqlite"
+            pack = export_loopgate_v21_pack(
+                db_path=lg_db,
+                out_sqlite=lg_out,
+                theorem_db=lg_thm,
+                max_papers=10,
+            )
+            assert pack["papers_exported"] == 4, f"expected 4 papers, got {pack['papers_exported']}"
+            # Both theorems must export (distinct dedup_key via theorem_id),
+            # even though thm:2 shares a subject_key with an exported paper.
+            assert pack["theorems_exported"] == 2, f"expected 2 theorems, got {pack['theorems_exported']}"
+            assert pack["total_assets"] == 6
+
+            pack_con = sqlite3.connect(str(lg_out))
+            try:
+                meta = dict(pack_con.execute("SELECT key, value FROM tkg_meta").fetchall())
+                assert meta.get("schema_version") == "v2.1"
+                assert meta.get("pack_name") == "research_frontier_and_theorems"
+                hits = pack_con.execute(
+                    """
+                    SELECT COUNT(*)
+                    FROM claims_fts
+                    WHERE claims_fts MATCH 'collective OR episodic OR proved_theorem OR sharing_improves_memory'
+                    """
+                ).fetchone()[0]
+                assert hits >= 2, f"expected FTS hits >= 2, got {hits}"
+                # UNIQUE dedup check: no duplicate canonical_key survived and
+                # the shared paper/theorem title is present exactly once.
+                dupes = pack_con.execute(
+                    """
+                    SELECT canonical_key, COUNT(*)
+                    FROM tkg_entities
+                    GROUP BY canonical_key
+                    HAVING COUNT(*) > 1
+                    """
+                ).fetchall()
+                assert not dupes, f"duplicate tkg_entities.canonical_key: {dupes}"
+                shared = pack_con.execute(
+                    "SELECT COUNT(*) FROM tkg_entities WHERE canonical_key = ?",
+                    (_safe_key("Sharing is Caring: Collective RL Experience Sharing"),),
+                ).fetchone()[0]
+                assert shared == 1, f"expected 1 shared entity, got {shared}"
+            finally:
+                pack_con.close()
+
     return {
         "self_test": "pass",
         "gems_found": res["gems_found"],
         "total_challengers": res["unique_challengers"],
         "added_recipes": res["enqueue_result"]["added_count"],
+        "loopgate_papers": pack["papers_exported"],
+        "loopgate_theorems": pack["theorems_exported"],
     }
 
 
@@ -693,11 +1232,23 @@ def main() -> int:
     parser.add_argument("--top-k", type=int, default=10)
     parser.add_argument("--write", action="store_true")
     parser.add_argument("--enqueue-recipes", action="store_true")
+    parser.add_argument("--export-loopgate-pack", default=None, help="Export a LoopGate v2.1 SQLite pack to this path")
+    parser.add_argument("--theorem-db", default="/var/lib/axon-forge/kg/theorem_tkg.sqlite", help="Optional theorem TKG SQLite for mathematical assets")
     parser.add_argument("--self-test", action="store_true")
     args = parser.parse_args()
 
     if args.self_test:
         print(json.dumps(run_self_test()))
+        return 0
+
+    if args.export_loopgate_pack:
+        res = export_loopgate_v21_pack(
+            db_path=Path(args.db),
+            out_sqlite=Path(args.export_loopgate_pack),
+            theorem_db=Path(args.theorem_db) if args.theorem_db else None,
+            max_papers=args.top_k,
+        )
+        print(json.dumps(res, indent=2))
         return 0
 
     res = run_mine(
