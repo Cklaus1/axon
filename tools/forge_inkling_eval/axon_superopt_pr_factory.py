@@ -70,6 +70,8 @@ DEFAULT_DEV_EVENTS_PATH = Path("/var/log/cere-inkling-dev/events.jsonl")
 DEFAULT_CERE_MATH_BIN = Path("/home/cklaus/projects/aicoding/cere/ai-cere/target/release/cere-math")
 DEFAULT_ORACLE_RLVR_PATH = Path("/var/lib/axon-forge/trainloop-intake/cere_math_oracle_rlvr.jsonl")
 DEFAULT_CERE_MATH_TELEMETRY_PATH = DEFAULT_TELEMETRY_DIR / "cere_math_telemetry.jsonl"
+DEFAULT_RESEARCH_QUEUE_PATH = DEFAULT_TELEMETRY_DIR / "superopt_research_challenger_queue.json"
+DEFAULT_LOWERING_QUEUE_PATH = DEFAULT_TELEMETRY_DIR / "native_kernel_lowering_queue.jsonl"
 
 GIT_AUTHOR_NAME = "cklaus"
 GIT_AUTHOR_EMAIL = "cklaus@fusen.world"
@@ -440,7 +442,114 @@ def check_gpu0_dev_health(
     return healthy, detail
 
 
-def build_micode_prompt(ticket: dict[str, Any], rel_path: str) -> str:
+def is_ignorable_build_artifact(rel: str) -> bool:
+    """Returns True for paths that should be ignored during strict single-file diff checks.
+
+    This prevents false `failed_scope_violation` quarantines caused by Cargo
+    build artifacts (e.g. `Cargo.lock`, `target/` directory, backup files).
+    """
+    return (
+        rel == "Cargo.lock"
+        or rel.endswith("/Cargo.lock")
+        or rel == "target"
+        or rel.startswith("target/")
+        or "/target/" in rel
+        or rel.endswith("/target")
+        or rel.endswith(".bak")
+    )
+
+
+def cleanup_ignorable_artifacts(
+    worktree: Path, paths: list[str], runner: CmdRunner
+) -> None:
+    """Clean up paths that match is_ignorable_build_artifact.
+
+    - If the path is tracked (like Cargo.lock), revert it via git checkout.
+    - If it is untracked or a directory (like target/), ignore it for scope checks.
+    """
+    for p in paths:
+        if not is_ignorable_build_artifact(p):
+            continue
+        wt_path = worktree / p
+        if not wt_path.exists():
+            continue
+        # Try to revert if it's tracked in the worktree
+        ls_res = runner(
+            ["git", "-C", str(worktree), "ls-files", "--error-unmatch", p],
+            timeout=10,
+        )
+        if ls_res.get("ok"):
+            runner(
+                ["git", "-C", str(worktree), "checkout", "--", p],
+                timeout=15,
+            )
+        # else: untracked, safe to ignore for scope checks
+
+
+def load_superopt_research_hints(
+    research_path: Path = DEFAULT_RESEARCH_QUEUE_PATH,
+    lowering_path: Path = DEFAULT_LOWERING_QUEUE_PATH,
+    max_items: int = 3,
+) -> str:
+    """Load a compact hint string from research and lowering queues.
+
+    Fail-soft: returns "" if files are missing or malformed.
+    Formats up to max_items research papers and lowering ops into a single string.
+    """
+    hints: list[str] = []
+
+    # Research papers
+    if research_path.is_file():
+        try:
+            data = json.loads(research_path.read_text(encoding="utf-8"))
+            items = []
+            if isinstance(data, list):
+                items = data
+            elif isinstance(data, dict):
+                for key in ("items", "papers", "queue"):
+                    if key in data and isinstance(data[key], list):
+                        items = data[key]
+                        break
+
+            for it in items[:max_items]:
+                if isinstance(it, dict):
+                    title = str(it.get("title") or it.get("name") or "")
+                    if title:
+                        hints.append(title[:40])
+                elif isinstance(it, str) and it:
+                    hints.append(it[:40])
+        except Exception:
+            pass
+
+    # Lowering ops
+    if lowering_path.is_file() and len(hints) < max_items * 2:
+        try:
+            lines = lowering_path.read_text(encoding="utf-8").splitlines()
+            for ln in lines[-5:]:  # Look at recent 5
+                if not ln.strip():
+                    continue
+                try:
+                    op = json.loads(ln)
+                    if isinstance(op, dict) and op.get("status") == "pending":
+                        target = str(op.get("target") or op.get("kernel") or "")
+                        if target:
+                            hints.append(f"lower:{target[:30]}")
+                except json.JSONDecodeError:
+                    continue
+        except Exception:
+            pass
+
+    if not hints:
+        return ""
+
+    # Limit total length to 500 chars
+    res = "; ".join(hints[:max_items])
+    return res[:500]
+
+
+def build_micode_prompt(
+    ticket: dict[str, Any], rel_path: str, research_hints: str | None = None
+) -> str:
     crate = str(ticket.get("crate_or_suite") or "")
     fn_name = str(ticket.get("fn_name") or "")
     line_start = ticket.get("line_start", "?")
@@ -449,7 +558,8 @@ def build_micode_prompt(ticket: dict[str, Any], rel_path: str) -> str:
     loop_count = ticket.get("loop_count", 0)
     loop_depth = ticket.get("loop_depth", 0)
     min_speedup = ticket.get("min_speedup", 1.05)
-    return (
+
+    prompt_text = (
         f"Optimize ONLY the hot Rust function `{fn_name}` in `{rel_path}` "
         f"(crate `{crate}`, lines ~{line_start}-{line_end}). "
         f"Goal: `{goal}` (loop_count={loop_count}, loop_depth={loop_depth}, target >= {min_speedup}x). "
@@ -459,6 +569,14 @@ def build_micode_prompt(ticket: dict[str, Any], rel_path: str) -> str:
         f"STRICT RULES: Edit ONLY `{rel_path}`. Do NOT modify any other file, Cargo.toml, or benchmark baselines. "
         f"Keep the diff minimal, clippy-clean (`-D warnings`), and passing `cargo test -p {crate} --release`."
     )
+
+    if research_hints is None:
+        research_hints = load_superopt_research_hints()
+
+    if research_hints:
+        prompt_text += f"\n\n[RESEARCH & LOWERING HINTS]: {research_hints}"
+
+    return prompt_text
 
 
 def parse_cargo_test_summary(stdout: str, stderr: str) -> dict[str, int]:
@@ -1113,7 +1231,7 @@ def process_single_ticket(
             return record
 
         # Invoke $0 local micode exec with tight single-file prompt and hard timeout.
-        prompt = build_micode_prompt(ticket, rel_path)
+        prompt = build_micode_prompt(ticket, rel_path, research_hints=load_superopt_research_hints())
         micode_argv = [
             "micode",
             "exec",
@@ -1146,7 +1264,8 @@ def process_single_ticket(
             return record
 
         changed_paths = [ln[3:].strip().split(" -> ")[-1] for ln in changed_lines]
-        disallowed = [p for p in changed_paths if p != rel_path]
+        cleanup_ignorable_artifacts(worktree, changed_paths, runner)
+        disallowed = [p for p in changed_paths if p != rel_path and not is_ignorable_build_artifact(p)]
         if disallowed:
             record["status"] = "failed_scope_violation"
             record["error"] = f"edited files outside target `{rel_path}`: {disallowed}"
@@ -1796,6 +1915,35 @@ class _SuperoptPRFactorySelfTest(unittest.TestCase):
             self.assertEqual(len(rows), 1)
             self.assertFalse(rows[0]["cere_math_gate_ok"])
             self.assertIn("cere_math_gate_ms", rows[0])
+
+    def test_ignorable_artifacts_and_research_hints(self) -> None:
+        # 1. is_ignorable_build_artifact
+        self.assertTrue(is_ignorable_build_artifact("Cargo.lock"))
+        self.assertTrue(is_ignorable_build_artifact("sub/Cargo.lock"))
+        self.assertTrue(is_ignorable_build_artifact("target"))
+        self.assertTrue(is_ignorable_build_artifact("target/debug"))
+        self.assertTrue(is_ignorable_build_artifact("crates/target/release"))
+        self.assertTrue(is_ignorable_build_artifact("foo.bak"))
+        self.assertFalse(is_ignorable_build_artifact("src/main.rs"))
+
+        # 2. load_superopt_research_hints with temp files
+        with tempfile.TemporaryDirectory(prefix="superopt_hints_") as td_str:
+            td = Path(td_str)
+            research = td / "research.json"
+            lowering = td / "lowering.jsonl"
+
+            research.write_text(json.dumps({"papers": [{"title": "Paper A"}, {"title": "Paper B"}]}), encoding="utf-8")
+            lowering.write_text(json.dumps({"kernel": "op1", "status": "pending"}) + "\n" +
+                               json.dumps({"kernel": "op2", "status": "done"}) + "\n",
+                               encoding="utf-8")
+
+            hints = load_superopt_research_hints(research_path=research, lowering_path=lowering, max_items=3)
+            self.assertIn("Paper A", hints)
+            self.assertIn("lower:op1", hints)
+            self.assertNotIn("op2", hints)
+
+            # Missing files fail-soft
+            self.assertEqual(load_superopt_research_hints(research_path=td/"none", lowering_path=td/"none2"), "")
 
     def test_pillar3_oracle_teacher_accepts_clean_and_blocks_hygiene_hack(self) -> None:
         with tempfile.TemporaryDirectory(prefix="superopt_factory_oracle_") as td_str:
