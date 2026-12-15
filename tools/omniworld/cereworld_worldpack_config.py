@@ -460,6 +460,47 @@ def _build_default_worldpacks() -> dict[str, dict[str, Any]]:
             "entities": [],
             "spawn_catalog": ["crystal", "portal", "avatar"],
         },
+        {
+            "world_id": "founders_campus",
+            "title": "Venture City \u2014 Founders Campus",
+            "genre": "modern_social_hub",
+            "thumbnail_url": "/v1/media/files/thumb_founders_campus.jpg",
+            "description": "Meet founders, mentors, and investors in a sunlit SF-meets-Miami 3D waterfront campus: pitch live on the giant Demo Day Auditorium screen with WebRTC screen-share, chat naturally with spatial proximity audio, host private 1-on-1s in soundproof Mentor Pods, or step through Matrix portals to any world.",
+            "default_atmos_idx": 1,
+            "atmosphere": ["Sunlit Bay", "Golden Sunset", "Evening Rooftop"],
+            "zones": [
+                {"id": "demo_day_auditorium", "label": "Demo Day Auditorium", "target": [0, 2.0, 0], "yaw": 0.1, "pitch": 0.22, "dist": 13.0},
+                {"id": "founder_studios", "label": "Founder Studios", "target": [0, 2.0, -12], "yaw": 0.25, "pitch": 0.24, "dist": 12.5},
+                {"id": "mentor_pods", "label": "Mentor Pods", "target": [0, 2.0, 12], "yaw": -0.2, "pitch": 0.24, "dist": 12.5},
+                {"id": "waterfront_boulevard", "label": "Waterfront Boulevard", "target": [0, 2.0, -24], "yaw": 0.4, "pitch": 0.26, "dist": 15.0},
+                {"id": "matrix_construct_lobby", "label": "Matrix Construct Lobby", "target": [0, 3.0, 24], "yaw": -0.35, "pitch": 0.28, "dist": 14.0},
+            ],
+            "ui": {
+                "accent": "#38bdf8",
+                "panel_bg": "rgba(10,20,38,.86)",
+                "hud_density": "standard",
+                "portrait_engine": "zimage_turbo",
+                "brand_label": "VENTURE CITY",
+            },
+            "camera_modes": {
+                "allowed": ["3rd_person", "1st_person", "free_orbit"],
+                "default": "3rd_person",
+            },
+            "camera_framing": {"target": [0, 2.0, 0], "yaw": 0.1, "pitch": 0.22, "dist": 13.0},
+            "feature_flags": {
+                **DEFAULT_FEATURE_FLAGS,
+                "vehicle_driving": True,
+                "prompt_bar": True,
+            },
+            "assets": {
+                "mel_hero": "/v1/media/files/nyx_cyber_hero.glb",
+                "starter_car": "/v1/media/files/crimson_coupe_hero.glb",
+            },
+            "entities": [
+                {"id": "starter_car", "name": "Venture EV Coupe", "kind": "car", "position": [10.0, 0.0, 30.0], "asset": "starter_car", "drivable": True},
+            ],
+            "spawn_catalog": ["car", "tower", "portal", "avatar"],
+        },
     ]
     return {p["world_id"]: validate_worldpack(p) for p in raw_packs}
 

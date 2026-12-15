@@ -389,6 +389,7 @@ def _seed_defaults() -> dict[str, dict[str, Any]]:
             "release_date": "2026-12-13",
             "version": "v1.0",
             "owner_id": "cklaus",
+            "thumbnail_url": "/v1/media/files/thumb_taste_arena.jpg?v=20261214b",
             "members": {"cklaus": "owner"},
             "default_shard": "shard_1",
             "shards": {
@@ -417,6 +418,64 @@ def _seed_defaults() -> dict[str, dict[str, Any]]:
                     "version": "v1.0",
                     "date": "2026-12-13",
                     "notes": "Launch 3D Taste Arena with Soundtrack Duel, 2-4 Character Turntables, Hot-or-Not & Bradley-Terry Elo",
+                },
+            ],
+        },
+        "founders_campus": {
+            "world_id": "founders_campus",
+            "title": "Venture City — Founders Campus",
+            "gameplay_type": "3D Spatial Startup Campus & Demo Day",
+            "description": (
+                "Meet founders, investors, and mentors in a sunlit waterfront 3D campus: pitch live with "
+                "WebRTC screen-share in the Demo Day Auditorium, chat with natural spatial proximity audio, "
+                "meet privately in soundproof Mentor Pods, or jump via Matrix portals to every world."
+            ),
+            "release_date": "2026-12-14",
+            "version": "v1.0",
+            "visibility": "public",
+            "owner_id": "cklaus",
+            "thumbnail_url": "/v1/media/files/thumb_founders_campus.jpg?v=20261214b",
+            "top_features": [
+                "Demo Day 3D Auditorium + Live Screen Share",
+                "Soundproof Glass Mentor Pods",
+                "Spatial Proximity Audio & Polyglot Babel-Fish",
+                "Matrix Construct Multi-World Portals",
+            ],
+            "members": {
+                "cklaus": {
+                    "user_id": "cklaus",
+                    "display_name": "cklaus",
+                    "role": "owner",
+                    "joined_at": "2026-12-14T00:00:00Z",
+                },
+            },
+            "voice_chat_enabled": True,
+            "supported_devices": ["Desktop WebGL2", "Mobile"],
+            "max_server_size": 60,
+            "ai_agents_count": 6,
+            "total_visits": 18,
+            "content_maturity": "All Ages",
+            "updated_at": "2026-12-14",
+            "default_shard": "shard_1",
+            "shards": {
+                "shard_1": {
+                    "shard_id": "shard_1",
+                    "label": "Demo Day Plaza",
+                    "visibility": "public",
+                    "creator_id": "cklaus",
+                    "capacity": 60,
+                },
+            },
+            "active_sessions": {},
+            "reviews": [],
+            "invites": {},
+            "favorites": ["cklaus"],
+            "playtime_minutes": {"cklaus": 20.0},
+            "changelog": [
+                {
+                    "version": "v1.0",
+                    "date": "2026-12-14",
+                    "notes": "Launch Venture City — Founders Campus with Demo Day Auditorium, Founder Studios, Soundproof Mentor Pods & Matrix Portals",
                 },
             ],
         },
