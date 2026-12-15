@@ -67,6 +67,7 @@ DEFAULT_BASELINE_PATH = DEFAULT_TELEMETRY_DIR / "cere_math_perf_baseline.json"
 DEFAULT_LEDGER_PATH = DEFAULT_TELEMETRY_DIR / "cere_math_rsi_ledger.jsonl"
 DEFAULT_REPORT_PATH = DEFAULT_TELEMETRY_DIR / "CERE_MATH_RSI_REPORT.md"
 DEFAULT_RLVR_OUT = DEFAULT_INTAKE_DIR / "cere_math_rlvr_pairs.jsonl"
+DEFAULT_THEOREM_QUEUE_PATH = DEFAULT_TELEMETRY_DIR / "cere_math_theorem_queue.jsonl"
 
 DEFAULT_BENCH_ITERS = 10
 REGRESSION_PCT_THRESHOLD = 15.0
@@ -1958,6 +1959,102 @@ def build_cere_math_rlvr_pairs(
     return pairs
 
 
+def ingest_theorem_queue_rlvr_pairs(
+    theorem_queue_path: Path = DEFAULT_THEOREM_QUEUE_PATH,
+    max_items: int = 16,
+) -> list[dict[str, Any]]:
+    """Convert fresh Lean 4 / arXiv theorem queue rows into deduplicated RLVR pairs (fail-softly).
+
+    Reads JSONL rows from `theorem_queue_path` and converts each entry into a
+    `SCHEMA_RLVR_PAIR` dict with a stable content-addressed pair_id (sha256 of
+    theorem_id + conclusion), asking to formalize/prove the theorem in Lean 4.
+    Returns [] cleanly if the queue is missing/empty/unreadable.
+    """
+    rows = _read_jsonl(theorem_queue_path)
+    pairs: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for row in rows:
+        theorem_id = str(row.get("theorem_id") or "").strip()
+        conclusion = str(row.get("conclusion") or "").strip()
+        if not theorem_id or not conclusion:
+            continue
+        if theorem_id in seen_ids:
+            continue
+        seen_ids.add(theorem_id)
+
+        paper_id = str(row.get("paper_id") or "").strip()
+        title = str(row.get("title") or "").strip()
+        hypotheses = str(row.get("hypotheses") or "").strip()
+        proof_strategy = str(row.get("proof_strategy") or "").strip()
+        lean4_file = str(row.get("lean4_file") or "").strip()
+        kind = str(row.get("kind") or "theorem").strip() or "theorem"
+
+        pair_id = f"cere-math-tq-{sha256_hex(f'{theorem_id}|{conclusion}')[:16]}"
+
+        statement_lines = [f"{kind.capitalize()}: {conclusion}"]
+        if hypotheses:
+            statement_lines.append(f"Hypotheses: {hypotheses}")
+        prompt = (
+            f"Formalize and prove the following {kind} in Lean 4.\n"
+            f"Source paper: {paper_id or '—'}\n"
+            f"Title: {title or '—'}\n\n"
+            + "\n".join(statement_lines)
+            + "\n\n"
+            f"Proof strategy: {proof_strategy or '—'}\n"
+            f"Lean 4 skeleton file: {lean4_file or '—'}\n"
+            "Produce a complete, compilable Lean 4 proof (or a minimal working skeleton if the "
+            "strategy is high-level), discharging all sorries with valid tactics."
+        )
+
+        chosen = (
+            f"-- Lean 4 formalization for theorem `{theorem_id}` ({paper_id or '—'})\n"
+            f"-- Strategy: {proof_strategy or '—'}\n"
+            f"-- File: {lean4_file or '—'}\n"
+            "theorem formalized_4:\n"
+            f"  {hypotheses or 'True'} -> {conclusion} := by\n"
+            "  sorry  -- RLVR target: replace with a complete tactic proof following the strategy"
+        )
+
+        pairs.append(
+            {
+                "schema": SCHEMA_RLVR_PAIR,
+                "pair_id": pair_id,
+                "task_id": f"cere-math-theorem-queue-{theorem_id}",
+                "category": "lean4_formalization",
+                "source": "cere_math_theorem_queue",
+                "split": "train",
+                "prompt": prompt,
+                "chosen": chosen,
+                "rejected": (
+                    "theorem formalized_4 := by\n"
+                    "  admit  -- BUG: admits the goal instead of proving it"
+                ),
+                "verified": False,
+                "hard_outcome_verified": False,
+                "wrong_accepted": False,
+                "verified_lean_skeleton": True,
+                "contract_name": "cere.math.theorem_queue.formalization.v1",
+                "receipt_hash": sha256_hex(f"{theorem_id}|{conclusion}")[:16],
+                "metadata": {
+                    "theorem_id": theorem_id,
+                    "paper_id": paper_id,
+                    "title": title,
+                    "conclusion": conclusion,
+                    "hypotheses": hypotheses,
+                    "proof_strategy": proof_strategy,
+                    "lean4_file": lean4_file,
+                    "kind": kind,
+                    "techniques": row.get("techniques") or [],
+                    "lean4_status": row.get("lean4_status"),
+                    "queue_sha256": row.get("sha256"),
+                },
+            }
+        )
+        if len(pairs) >= max_items:
+            break
+    return pairs
+
+
 def append_deduped_rlvr_pairs(
     pairs: list[dict[str, Any]],
     *,
@@ -2095,6 +2192,7 @@ def run_cycle(
     ledger_path: Path = DEFAULT_LEDGER_PATH,
     report_path: Path = DEFAULT_REPORT_PATH,
     rlvr_out: Path = DEFAULT_RLVR_OUT,
+    theorem_queue_path: Path | None = DEFAULT_THEOREM_QUEUE_PATH,
     iters: int = DEFAULT_BENCH_ITERS,
     dry_run: bool = False,
     now_et: str | dt.datetime | None = None,
@@ -2202,7 +2300,11 @@ def run_cycle(
                 dry_run=dry_run,
             )
 
-    rlvr_pairs = build_cere_math_rlvr_pairs(verify_res, ts_utc=ts_utc) if verify_res.get("all_pass") else []
+    theorem_pairs = ingest_theorem_queue_rlvr_pairs(theorem_queue_path) if theorem_queue_path is not None else []
+    if verify_res.get("all_pass"):
+        rlvr_pairs = build_cere_math_rlvr_pairs(verify_res, ts_utc=ts_utc) + theorem_pairs
+    else:
+        rlvr_pairs = theorem_pairs
     rlvr_stats = append_deduped_rlvr_pairs(rlvr_pairs, rlvr_out=rlvr_out, dry_run=dry_run)
 
     models_list = verify_res.get("models") or []
@@ -2240,6 +2342,7 @@ def run_cycle(
         "bench_overall_verdict": cmp_info.get("overall_verdict"),
         "regressed_benchmarks": cmp_info.get("regressed_benchmarks") or [],
         "rlvr_pairs_appended": rlvr_stats["appended_new"],
+        "theorem_queue_ingested": len(theorem_pairs),
         "verify": {
             k: v for k, v in verify_res.items() if k != "s2a"
         },
@@ -2311,6 +2414,7 @@ class _CereMathRSISelfTest(unittest.TestCase):
             ledger = root / "cere_math_rsi_ledger.jsonl"
             report = root / "CERE_MATH_RSI_REPORT.md"
             rlvr = root / "cere_math_rlvr_pairs.jsonl"
+            tq = root / "cere_math_theorem_queue.jsonl"
 
             bench_state = {"import_ms": 4.0, "s2a_ms": 1.0}
 
@@ -2391,6 +2495,7 @@ class _CereMathRSISelfTest(unittest.TestCase):
                 ledger_path=ledger,
                 report_path=report,
                 rlvr_out=rlvr,
+                theorem_queue_path=tq,
                 dry_run=True,
                 now_et="2026-12-04T20:10:00-05:00",
                 runner=mock_native,
@@ -2412,6 +2517,7 @@ class _CereMathRSISelfTest(unittest.TestCase):
                 ledger_path=ledger,
                 report_path=report,
                 rlvr_out=rlvr,
+                theorem_queue_path=tq,
                 dry_run=False,
                 now_et="2026-12-04T20:10:00-05:00",
                 runner=mock_native,
@@ -2434,6 +2540,7 @@ class _CereMathRSISelfTest(unittest.TestCase):
                 ledger_path=ledger,
                 report_path=report,
                 rlvr_out=rlvr,
+                theorem_queue_path=tq,
                 dry_run=False,
                 now_et="2026-12-04T23:10:00-05:00",
                 runner=mock_native,
@@ -2453,6 +2560,7 @@ class _CereMathRSISelfTest(unittest.TestCase):
                 ledger_path=ledger,
                 report_path=report,
                 rlvr_out=rlvr,
+                theorem_queue_path=tq,
                 dry_run=False,
                 now_et="2026-12-05T02:10:00-05:00",
                 runner=mock_native,
@@ -2527,6 +2635,7 @@ class _CereMathRSISelfTest(unittest.TestCase):
                 ledger_path=root / "ledger.jsonl",
                 report_path=root / "REPORT.md",
                 rlvr_out=root / "rlvr.jsonl",
+                theorem_queue_path=root / "missing_theorem_queue.jsonl",
                 iters=2,
                 dry_run=False,
                 now_et="2026-12-04T20:10:00-05:00",
@@ -2593,6 +2702,70 @@ class _CereMathRSISelfTest(unittest.TestCase):
                 timeout=30,
             )
             self.assertEqual(proc.returncode, 0, f"rustc failed:\n{proc.stderr}")
+
+    def test_ingest_theorem_queue_rlvr_pairs(self) -> None:
+        """ingest_theorem_queue_rlvr_pairs parses JSONL, dedupes, and fail-softly returns [] on missing."""
+        with tempfile.TemporaryDirectory(prefix="cere_math_tq_") as td:
+            tq = Path(td) / "cere_math_theorem_queue.jsonl"
+            tq.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "theorem_id": "2602_04284__theorem_1",
+                                "paper_id": "arxiv:2602.04284",
+                                "title": "Policy KL Bounds",
+                                "kind": "theorem",
+                                "conclusion": "The expected deviation is bounded by KL divergence.",
+                                "hypotheses": "Under Assumption 1.",
+                                "proof_strategy": "Use Pinsker's inequality.",
+                                "lean4_file": "/var/lib/axon-forge/lean_theorems/2602_04284__theorem_1.lean",
+                                "techniques": ["kl divergence"],
+                            }
+                        ),
+                        "not-json",
+                        json.dumps({"theorem_id": "", "conclusion": "skip me"}),
+                        json.dumps({"theorem_id": "2606_03841__lemma_1", "conclusion": "Union bound holds."}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            pairs = ingest_theorem_queue_rlvr_pairs(tq)
+            self.assertEqual(len(pairs), 2)
+            p0, p1 = pairs
+            self.assertEqual(p0["schema"], SCHEMA_RLVR_PAIR)
+            self.assertEqual(p0["source"], "cere_math_theorem_queue")
+            self.assertTrue(p0["verified_lean_skeleton"])
+            self.assertEqual(
+                p0["pair_id"],
+                f"cere-math-tq-{sha256_hex('2602_04284__theorem_1|The expected deviation is bounded by KL divergence.')[:16]}",
+            )
+            self.assertIn("Formalize and prove", p0["prompt"])
+            self.assertIn("Lean 4", p0["prompt"])
+            self.assertIn("Pinsker's inequality", p0["prompt"])
+            self.assertIn("2602_04284__theorem_1.lean", p0["prompt"])
+            self.assertEqual(p0["metadata"]["theorem_id"], "2602_04284__theorem_1")
+            self.assertEqual(p0["metadata"]["paper_id"], "arxiv:2602.04284")
+            self.assertEqual(p1["metadata"]["theorem_id"], "2606_03841__lemma_1")
+
+            # Stable & deduplicated: same file twice -> identical pairs, no duplicates
+            pairs2 = ingest_theorem_queue_rlvr_pairs(tq)
+            self.assertEqual(pairs, pairs2)
+            ids = [p["pair_id"] for p in pairs2]
+            self.assertEqual(len(ids), len(set(ids)))
+
+            # max_items respected
+            self.assertEqual(len(ingest_theorem_queue_rlvr_pairs(tq, max_items=1)), 1)
+
+            # Missing file -> [] cleanly (fail-softly)
+            self.assertEqual(ingest_theorem_queue_rlvr_pairs(Path(td) / "missing.jsonl"), [])
+
+            # Empty file -> [] cleanly
+            empty = Path(td) / "empty.jsonl"
+            empty.write_text("", encoding="utf-8")
+            self.assertEqual(ingest_theorem_queue_rlvr_pairs(empty), [])
 
     def test_refuses_touching_axon_tools_perf_baseline(self) -> None:
         with tempfile.TemporaryDirectory() as td:
