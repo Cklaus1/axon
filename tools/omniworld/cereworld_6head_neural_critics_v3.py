@@ -644,10 +644,10 @@ def augment_frame_clean_hud(rgb: np.ndarray, mode: int, rng: np.random.Generator
 
     Modes 0-3: standard clean AAA HUD (original).
     Mode 4: dark nocturnal/cyberpunk biome — dimmed frame + neon accent HUD widgets.
-    Mode 5: racing/showcase HUD — top-left dropdown, top-center compass+lap, top-right
-             speedometer+quest card, slim bottom-center action pill.
+    Mode 5: racing/showcase HUD — top-left pill, top-center compass+lap, top-right
+             telemetry/quest card, and single slim bottom-center action pill.
     """
-    m = mode % 6
+    m = mode % 7
     if m >= 4:
         return _augment_frame_special_hud(rgb, m, rng)
 
@@ -704,7 +704,7 @@ def augment_frame_clean_hud(rgb: np.ndarray, mode: int, rng: np.random.Generator
 
 
 def _augment_frame_special_hud(rgb: np.ndarray, mode: int, rng: np.random.Generator) -> np.ndarray:
-    """Special clean-HUD augmentation modes 4 (dark nocturnal) and 5 (racing/showcase)."""
+    """Special clean-HUD augmentation modes 4-6."""
     if mode == 4:
         # Mode 4: dark nocturnal/cyberpunk biome — dim frame, preserve bright neon accents,
         # then draw clean dark corner quest card + top compass pill with neon accent borders.
@@ -750,7 +750,72 @@ def _augment_frame_special_hud(rgb: np.ndarray, mode: int, rng: np.random.Genera
         comp = Image.alpha_composite(img, overlay).convert("RGB")
         return np.asarray(comp, dtype=np.uint8)
 
-    # Mode 5: racing/showcase HUD — top-left dropdown, top-center compass + lap bar,
+    # Mode 5: compact racing/showcase HUD variant. It intentionally has smaller
+    # top-left/top-center pills and a slim bottom-center button, matching clean
+    # production HUDs without entering the central 70% viewport.
+    if mode == 5:
+        img = Image.fromarray(rgb.copy()).convert("RGBA")
+        w, h = img.size
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        accent = (70, int(rng.uniform(170, 225)), 245)
+
+        # Top-left ability/status pill.
+        lw, lh = int(w * 0.105), int(h * 0.036)
+        lx0, ly0 = int(w * 0.018), int(h * 0.020)
+        draw.rounded_rectangle(
+            [lx0, ly0, lx0 + lw, ly0 + lh], radius=lh // 2,
+            fill=(12, 16, 24, 170), outline=accent, width=1)
+        draw.rectangle(
+            [lx0 + int(lw * 0.14), ly0 + int(lh * 0.36),
+             lx0 + int(lw * 0.64), ly0 + int(lh * 0.36) + max(2, lh // 4)],
+            fill=(226, 232, 242, 220))
+
+        # Slim top-center lap/state pill with a restrained progress fill.
+        cw, ch = int(w * 0.18), int(h * 0.034)
+        cx0, cy0 = (w - cw) // 2, int(h * 0.018)
+        draw.rounded_rectangle(
+            [cx0, cy0, cx0 + cw, cy0 + ch], radius=ch // 2,
+            fill=(12, 16, 24, 170), outline=(190, 202, 220, 150), width=1)
+        draw.rectangle(
+            [cx0 + int(cw * 0.14), cy0 + int(ch * 0.36),
+             cx0 + int(cw * 0.72), cy0 + int(ch * 0.36) + max(2, ch // 4)],
+            fill=(232, 236, 244, 225))
+        draw.rectangle(
+            [cx0 + 2, cy0 + ch - max(3, ch // 5),
+             cx0 + int(cw * rng.uniform(0.48, 0.72)), cy0 + ch - 1],
+            fill=accent)
+
+        # Top-right compact telemetry/quest card.
+        qw, qh = int(w * 0.125), int(h * 0.085)
+        qx1, qy0 = w - int(w * 0.018), int(h * 0.020)
+        draw.rounded_rectangle(
+            [qx1 - qw, qy0, qx1, qy0 + qh], radius=5,
+            fill=(12, 16, 24, 170), outline=accent, width=1)
+        for j in range(3):
+            yy = qy0 + int(qh * (0.24 + 0.22 * j))
+            bw = int(qw * (0.68 - 0.10 * j))
+            draw.rectangle(
+                [qx1 - qw + int(qw * 0.12), yy,
+                 qx1 - qw + int(qw * 0.12) + bw, yy + max(2, qh // 13)],
+                fill=accent if j == 0 else (214, 222, 235, 220))
+
+        # One slim bottom-center showcase/action pill.
+        pw, ph = int(w * 0.16), int(h * 0.032)
+        px0 = (w - pw) // 2
+        py0 = h - int(h * 0.018) - ph
+        draw.rounded_rectangle(
+            [px0, py0, px0 + pw, py0 + ph], radius=ph // 2,
+            fill=(12, 16, 24, 175), outline=accent, width=1)
+        draw.rectangle(
+            [px0 + int(pw * 0.18), py0 + int(ph * 0.36),
+             px0 + int(pw * 0.72), py0 + int(ph * 0.36) + max(2, ph // 4)],
+            fill=(230, 235, 244, 225))
+
+        comp = Image.alpha_composite(img, overlay).convert("RGB")
+        return np.asarray(comp, dtype=np.uint8)
+
+    # Mode 6: richer racing/showcase HUD — top-left dropdown, top-center compass + lap bar,
     # top-right speedometer + quest card, slim bottom-center action pill.
     # Center 70% left completely clear.
     img = Image.fromarray(rgb.copy()).convert("RGBA")
@@ -821,14 +886,55 @@ def _augment_frame_special_hud(rgb: np.ndarray, mode: int, rng: np.random.Genera
 
 
 def harsh_beep_wav(duration_s: float = 4.0, sr: int = 48000, rng: Optional[np.random.Generator] = None) -> np.ndarray:
-    """Harsh flat beep / clipped narrowband noise — an unmistakably bad-audio hard negative."""
+    """Harsh flat beep / clipped narrowband noise at normal game loudness.
+
+    The target RMS keeps this a spectral/texture anomaly rather than accidentally
+    teaching Head 2 that loudness itself separates good and bad audio.
+    """
     r = rng or np.random.default_rng(0)
     t = np.linspace(0.0, duration_s, int(duration_s * sr), endpoint=False, dtype=np.float32)
     f0 = float(rng.uniform(880.0, 1400.0)) if rng is not None else 1100.0
     beep = np.sin(2.0 * np.pi * f0 * t).astype(np.float32)
-    noise = np.clip(0.35 * r.standard_normal(t.shape).astype(np.float32), -0.5, 0.5)
+    noise = 0.35 * r.standard_normal(t.shape).astype(np.float32)
     wav = np.clip(beep + noise, -0.9, 0.9).astype(np.float32)
-    return wav
+    wav_rms = float(np.sqrt(np.mean(wav * wav) + 1e-9))
+    return np.clip(wav * (0.14 / wav_rms), -1.0, 1.0).astype(np.float32)
+
+
+def _master_continuous_bgm(wav: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """Normalize a continuous music loop to game loudness and gently tame transients."""
+    w = np.asarray(wav, dtype=np.float32)
+    if w.size == 0:
+        return w.copy()
+    target_rms = float(rng.uniform(0.13, 0.20))
+    rms = float(np.sqrt(np.mean(w * w) + 1e-9))
+    y = w * (target_rms / rms)
+    # Continuous -15 LUFS-style BGM should not have trailer-cut envelope spikes.
+    y = np.tanh(y * 1.35) / 1.35
+    return np.clip(y, -1.0, 1.0).astype(np.float32)
+
+
+def _darken_frame(frame: np.ndarray, mean_brightness: float) -> np.ndarray:
+    """Darken a frame to a target brightness while retaining neon/bright detail."""
+    arr = frame.astype(np.float32) / 255.0
+    # Keep only genuinely bright accents intact, then darken the remaining image.
+    protected = np.clip((arr.max(axis=2) - 0.92) / 0.08, 0.0, 1.0)
+    protected = np.repeat(np.expand_dims(protected, axis=2), 3, axis=2)
+    protected_pixels = arr * protected
+    unprotected_pixels = arr * (1.0 - protected)
+    unprotected_sum = float(unprotected_pixels.sum())
+    protected_sum = float(protected_pixels.sum())
+    target_sum = mean_brightness * arr.size
+    available_after_highlights = max(0.0, target_sum - protected_sum)
+    scale = float(np.clip(
+        available_after_highlights / (unprotected_sum + 1e-6), 0.0, 1.0
+    ))
+    return np.clip((unprotected_pixels * scale + protected_pixels) * 255.0, 0, 255).astype(np.uint8)
+
+
+def _scaled_aaa_cos(aaa_cos: float) -> float:
+    """Map AAA-audio cosine onto a bounded feature, saturating from 0.45 upward."""
+    return float(np.clip((float(aaa_cos) - 0.10) / 0.35, -1.0, 1.0))
 
 
 def extract_audio_visual_stats(rgb: np.ndarray, wav: np.ndarray, sr: int = 48000) -> np.ndarray:
@@ -1501,8 +1607,27 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         n_av = len(av_frames)
         # 3 positives per sample: original, jitter-frames+jitter-wavs, and av_frames+jitter_wavs
         # Pre-generate all jitter/augmentation data BEFORE any embedding call.
-        jitter_frames = [jitter_frame_domain(f, rng) for f in av_frames]
-        jitter_wavs = [(w * float(rng.uniform(0.82, 1.15))).astype(np.float32) for w in av_wavs]
+        # Head-2 positives model mastered continuous BGM across biome brightness.
+        # RMS-normalize to game loudness and soft-compress so env_std spans the smooth
+        # 0.015..0.07 loop range; darken half of the domain-jitter frames to mean
+        # brightness 0.35..0.95 so dark nocturnal scenes are not treated as bad audio.
+        jitter_frames: List[np.ndarray] = []
+        jitter_wavs: List[np.ndarray] = []
+        dark_jitter_frames: List[np.ndarray] = []
+        dark_jitter_mask = rng.random(n_av) < 0.5
+        for i, wav in enumerate(av_wavs):
+            jitter_wavs.append(_master_continuous_bgm(wav, rng))
+            jitter_frames.append(jitter_frame_domain(av_frames[i], rng))
+            # Exactly half of the domain-jitter groups are dark. Positive 3 always
+            # receives one independently darkened variant, so both jitter-backed
+            # positives cover nocturnal biomes.
+            if dark_jitter_mask[i]:
+                jitter_frames[i] = _darken_frame(
+                    jitter_frames[i], float(rng.uniform(0.35, 0.95))
+                )
+            dark_jitter_frames.append(
+                _darken_frame(av_frames[i], float(rng.uniform(0.35, 0.95)))
+            )
         beep_wavs = [harsh_beep_wav(4.0, 48000, rng) for _ in range(n_av)]
 
         # Single batched DINOv2 pass: original frames + jitter frames
@@ -1558,17 +1683,20 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         for i in range(n_av):
             # Positive 1: original aligned pair — st[5] = max LOO cos against other AAA centroids
             st = extract_audio_visual_stats(av_frames[i], av_wavs[i], 48000)
-            st[5] = _loo_max_cos(clap_av[i], av_vids[i])
+            st[5] = _scaled_aaa_cos(_loo_max_cos(clap_av[i], av_vids[i]))
             x2_rows.append(np.concatenate([dino_av[i], clap_av[i], st]))
             y2_rows.append(1.0)
-            # Positive 2: domain-stylization jitter + cross-domain embedding noise
+            # Positive 2: mastered continuous BGM + dark domain jitter + embedding noise
             st_j = extract_audio_visual_stats(jitter_frames[i], jitter_wavs[i], 48000)
-            st_j[5] = _loo_max_cos(clap_av_j[i], av_vids[i])
+            st_j[5] = _scaled_aaa_cos(_loo_max_cos(clap_av_j[i], av_vids[i]))
             x2_rows.append(np.concatenate([dino_av_j[i], clap_av_j[i], st_j]))
             y2_rows.append(1.0)
-            # Positive 3: original frames with jitter audio (cross-modal jitter positive)
-            st_j2 = extract_audio_visual_stats(av_frames[i], jitter_wavs[i], 48000)
-            st_j2[5] = _loo_max_cos(clap_av_j[i], av_vids[i])
+            # Positive 3 pairs mastered BGM with a separate 50%-probability darkening
+            # pass, ensuring both jitter-backed positives cover dark/nocturnal biomes.
+            st_j2 = extract_audio_visual_stats(
+                dark_jitter_frames[i], jitter_wavs[i], 48000
+            )
+            st_j2[5] = _scaled_aaa_cos(_loo_max_cos(clap_av_j[i], av_vids[i]))
             x2_rows.append(np.concatenate([dino_av[i], clap_av_j[i], st_j2]))
             y2_rows.append(1.0)
             # Hard negative 1: cross-game swapped-biome audio — genuine acoustic-craft
@@ -1576,17 +1704,17 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
             other_candidates = [j for j in range(n_av) if av_vids[j] != av_vids[i]]
             j = int(rng.choice(other_candidates)) if other_candidates else (i + 1) % max(1, n_av)
             st_neg = extract_audio_visual_stats(av_frames[i], av_wavs[j], 48000)
-            st_neg[5] = _loo_max_cos(clap_av[j], av_vids[j])
+            st_neg[5] = _scaled_aaa_cos(_loo_max_cos(clap_av[j], av_vids[j]))
             x2_rows.append(np.concatenate([dino_av[i], clap_av[j], st_neg]))
             y2_rows.append(0.0)
             # Hard negative 2: dead audio (wav * 0.03) — scores ~0 vs all AAA centroids
             st_dead = extract_audio_visual_stats(av_frames[i], dead_wavs_list[i], 48000)
-            st_dead[5] = _loo_max_cos(clap_dead[i], av_vids[i])
+            st_dead[5] = _scaled_aaa_cos(_loo_max_cos(clap_dead[i], av_vids[i]))
             x2_rows.append(np.concatenate([dino_av[i], clap_dead[i], st_dead]))
             y2_rows.append(0.0)
             # Hard negative 3: harsh beep — genuine acoustic-craft mismatch vs AAA refs
             st_beep = extract_audio_visual_stats(av_frames[i], beep_wavs[i], 48000)
-            st_beep[5] = _loo_max_cos(clap_beep[i], av_vids[i])
+            st_beep[5] = _scaled_aaa_cos(_loo_max_cos(clap_beep[i], av_vids[i]))
             x2_rows.append(np.concatenate([dino_av[i], clap_beep[i], st_beep]))
             y2_rows.append(0.0)
         x2 = np.asarray(x2_rows, dtype=np.float32)
@@ -1619,11 +1747,13 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         # Clean-HUD AAA positive augmentation: realistic corner quest card + compass
         # pill + selector pill composited onto real NAS AAA frames, center 70% viewport
         # left completely unobstructed. Modes 0-3: standard clean HUD.
-        # Modes 4-5: dark nocturnal and racing/showcase HUDs for genre diversity.
-        # Doubles the positive set so Head 6 learns "AAA clean HUD" instead of
-        # "absolutely no UI elements".
+        # Modes 4-6: dark nocturnal, compact racing/showcase, and richer racing HUDs.
+        # This seven-variant clean-HUD set lets Head 6 learn "AAA clean HUD" instead
+        # of "absolutely no UI elements".
+        hud_modes = (0, 1, 2, 3, 4, 5, 6)
         ux_hud_aug_imgs = [
-            augment_frame_clean_hud(im, i % 6, rng) for i, im in enumerate(ref_imgs)
+            augment_frame_clean_hud(im, mode, rng)
+            for im in ref_imgs for mode in hud_modes
         ]
 
         all_static = ref_imgs + defect_imgs + ux_bad_imgs + ux_hud_aug_imgs
@@ -1681,8 +1811,9 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
             np.concatenate([dino_uxb, st_bad_ux], axis=1),
             np.concatenate([dino_uxb, st_stack_ux], axis=1),
         ], axis=0)
+        n_uxa = len(ux_hud_aug_imgs)
         y6 = np.array(
-            [1.0] * (2 * n_ref) + [0.0] * (2 * n_ref),
+            [1.0] * (n_ref + n_uxa) + [0.0] * (2 * n_ref),
             dtype=np.float32,
         )
         h6 = build_head("ux_affordance_head.pt", x6.shape[1])
@@ -1886,13 +2017,15 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         if wid in clap_by_world:
             c_emb, wav = clap_by_world[wid]
             c_emb = l2_normalize(c_emb)
-            # st[5] = real LAION-CLAP Audio-to-AAA-OST Reference Cosine:
-            # max cos of this world's BGM embedding against the AAA audio centroids
-            # saved in av_sync_head.pt at train time (falls back to 0.0 if missing).
+            # st[5] uses the same bounded Audio-to-AAA-OST reference feature as
+            # training: saturation starts at cos 0.45, so 0.45+ and 0.65+ both
+            # occupy the positive AAA regime instead of relying on raw cosine scale.
             if aaa_centroids is not None:
-                clap_text_cos = float(np.max(aaa_centroids @ c_emb))
+                clap_text_cos = _scaled_aaa_cos(
+                    float(np.max(aaa_centroids @ c_emb))
+                )
             else:
-                clap_text_cos = 0.0
+                clap_text_cos = _scaled_aaa_cos(0.0)
             p2s = []
             for j in range(a, min(b, a + 2)):
                 st = extract_audio_visual_stats(flat_imgs[j], wav, 48000)
@@ -2142,8 +2275,8 @@ def _self_test() -> bool:
     assert auc_rt >= 0.85, f"DualTowerAVHead AV-sync AUC {auc_rt:.3f} < 0.85"
 
     # augment_frame_clean_hud: renders HUD widgets but leaves center 70% crisp
-    # Test all 6 modes (0-5) produce valid output
-    for test_mode in range(6):
+    # Modes 0-6 produce valid output; mode 5 is the compact racing/showcase HUD.
+    for test_mode in range(7):
         hud_aug_m = augment_frame_clean_hud(base, test_mode, rng)
         assert hud_aug_m.shape == base.shape and hud_aug_m.dtype == np.uint8, \
             f"augment_frame_clean_hud mode {test_mode} bad shape/dtype"
@@ -2160,6 +2293,21 @@ def _self_test() -> bool:
     center_aug = hud_aug[cy0:cy1, cx0:cx1].astype(np.int16)
     center_max_dev = int(np.abs(center_aug - center_ref).max())
     assert center_max_dev <= 2, f"Clean-HUD aug touched center viewport (max dev {center_max_dev} > 2)"
+
+    # Explicit calibration invariants for the two corrected heads.
+    beep_calibration = harsh_beep_wav(0.2, 48000, rng)
+    beep_rms = float(np.sqrt(np.mean(beep_calibration * beep_calibration)))
+    assert abs(beep_rms - 0.14) < 0.01, f"Harsh beep RMS drifted to {beep_rms:.3f}"
+    assert _scaled_aaa_cos(0.33) < _scaled_aaa_cos(0.45) <= 1.0
+    assert abs(_scaled_aaa_cos(0.45) - 1.0) < 1e-6
+    assert abs(_scaled_aaa_cos(0.65) - 1.0) < 1e-6
+    smooth_music = np.sin(np.linspace(0.0, 2.0 * np.pi * 220.0, 48000)).astype(np.float32)
+    mastered_music = _master_continuous_bgm(smooth_music, rng)
+    mastered_stats = extract_audio_visual_stats(base, mastered_music, 48000)
+    assert 0.12 <= mastered_stats[0] <= 0.21
+    assert mastered_stats[3] <= 0.07
+    dark_frame = _darken_frame(base, 0.35)
+    assert abs(float(dark_frame.astype(np.float32).mean() / 255.0) - 0.35) < 0.02
 
     # DualBranchUXHead trainability: clean frames vs degraded HUD frames separate
     # (use smooth low-freq frames so stats are non-degenerate and non-constant)
