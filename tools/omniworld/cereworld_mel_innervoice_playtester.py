@@ -740,7 +740,11 @@ def run_mel_playtest(
             with contextlib.suppress(Exception):
                 proc.terminate()
                 proc.wait(timeout=5)
-            shutil.rmtree(prof, ignore_errors=True)
+            with contextlib.suppress(Exception):
+                if hasattr(prof, 'cleanup'):
+                    prof.cleanup()
+                else:
+                    shutil.rmtree(prof, ignore_errors=True)
 
         mp4 = build_narrated_thinkaloud_video(segments, wdir / f"{world_id}_{persona.id}_mel_thinkaloud_pov.mp4")
         elapsed_s = round(time.perf_counter() - t_start, 2)
