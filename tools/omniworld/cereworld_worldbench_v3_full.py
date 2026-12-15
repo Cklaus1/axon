@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""CereWorld WorldBench v3.6 — 36-Gate / 53-Dimension Unified Executive Runner.
+"""CereWorld WorldBench v3.6 — 37-Gate / 54-Dimension Unified Executive Runner.
 
 Unifies WorldBench v2 (Gates 1-8), WorldBench v3 (Gates 9-17), the 6-head neural
 critic suite (Gate 18), the craft/soak/security suite (Gates 19-31), the
 economy/liveops/seasonal suite (Gates 32-33), and the multilingual voice
 accent/codeswitch critic (Gate 34), and the v3.6 content-depth/craft-ceiling
 and progression-pacing/zero-dead-levels gates (35-36) into a single
-53-Dimension, 10-Pillar, 6-World executive scorecard with an honest top-25 gap backlog, 11 trained
+54-Dimension, 10-Pillar, 6-World executive scorecard with an honest top-25 gap backlog, 11 trained
 neural critic model metrics, and a clean Markdown dashboard.
 
 Outputs (atomic, guarded by assert_safe_target) into --out-dir
@@ -108,6 +108,8 @@ DIM_LABELS: dict[int, str] = {
     51: "aaa_content_depth_inventory",
     52: "aaa_content_craft_ceiling",
     53: "progression_pacing_zero_dead_levels",
+    # Dim 54: Gate 37 — ethical loot boxes / rarity compliance
+    54: "ethical_lootbox_rarity_compliance",
 }
 
 PILLARS: dict[str, list[int]] = {
@@ -119,7 +121,7 @@ PILLARS: dict[str, list[int]] = {
     "world_creator_flexibility": [28],
     "neural_6head_critics": [29, 31, 32, 34],
     "craft_soak_security_scale": [35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47],
-    "liveops_monetization_seasonal": [48, 49],
+    "liveops_monetization_seasonal": [48, 49, 54],
     "content_depth_craft_pacing": [51, 52, 53],
 }
 
@@ -160,6 +162,7 @@ GATE_META: list[dict[str, Any]] = [
     {"gate": 34, "name": "multilingual_voice_accent_codeswitch_v3", "suite": "v3.5", "dims": [50]},
     {"gate": 35, "name": "aaa_content_depth_and_craft_ceiling_v36", "suite": "v3.6", "dims": [51, 52]},
     {"gate": 36, "name": "progression_pacing_and_zero_dead_levels_v36", "suite": "v3.6", "dims": [53]},
+    {"gate": 37, "name": "ethical_lootbox_rarity_and_compliance_v36", "suite": "v3.6", "dims": [54]},
 ]
 
 # Per-gate result key -> per-world dim key in each sub-suite's payload.
@@ -201,6 +204,7 @@ V3_GATE_DIM_KEYS: dict[str, dict[int, str]] = {
     "gate_34": {50: "dim50_multilingual_voice_accent_codeswitch"},
     "gate_35": {51: "dim51_aaa_content_depth_inventory", 52: "dim52_aaa_content_craft_ceiling"},
     "gate_36": {53: "dim53_progression_pacing_zero_dead_levels"},
+    "gate_37": {54: "dim54_ethical_lootbox_rarity_compliance"},
 }
 
 # Per-gate result key -> aggregate "mean_dimNN" key used when a sub-suite reports
@@ -212,6 +216,7 @@ GATE_MEAN_KEYS: dict[str, int] = {
     "gate_34": 50,
     "gate_35": 51,
     "gate_36": 53,
+    "gate_37": 54,
 }
 
 # Gate pass fields per suite shape.
@@ -339,6 +344,15 @@ def _run_v3_gates(
     except Exception as exc:  # noqa: BLE001 - degrade gracefully
         results["gates"]["gate_36"] = {
             "gate": 36, "skipped": True, "error": str(exc),
+            "per_world": {w: {} for w in worlds}, "honest_gaps": [],
+        }
+
+    try:
+        import cereworld_ethical_lootbox_gate_v36 as v36_el
+        results["gates"]["gate_37"] = v36_el.run_gate37_audit(worlds=worlds)
+    except Exception as exc:  # noqa: BLE001 - degrade gracefully
+        results["gates"]["gate_37"] = {
+            "gate": 37, "skipped": True, "error": str(exc),
             "per_world": {w: {} for w in worlds}, "honest_gaps": [],
         }
 
@@ -1516,6 +1530,18 @@ def _run_self_test(out_dir: Path) -> int:
         },
         "honest_gaps": ["gate_36_global_gap"],
     }
+    fake_gates["gate_37"] = {
+        "gate": 37,
+        "gate_pass": True,
+        "per_world": {
+            wid: {
+                "dim54_ethical_lootbox_rarity_compliance": 92.0 + (hash(wid) % 5),
+                "honest_gaps": ["gate_37_gap_for_" + wid],
+            }
+            for wid in ALL_WORLDS
+        },
+        "honest_gaps": ["gate_37_global_gap"],
+    }
     fake_v3 = {"ok": True, "gates": fake_gates, "models": {
         "liveops_offer_fatigue_head.pt": {
             "val_roc_auc": 0.95, "val_acc": 0.92, "path": "/models/liveops_offer_fatigue_head.pt",
@@ -1641,7 +1667,7 @@ def _run_self_test(out_dir: Path) -> int:
     assert "Model #11 Human-ToM Mind Core" in md
     assert "# CereWorld WorldBench v3.6" in md
     assert "## 10-Pillar Summary" in md
-    assert "## 36-Gate PASS / FAIL Table" in md
+    assert "## 37-Gate PASS / FAIL Table" in md
     assert "aaa_content_depth_and_craft_ceiling_v36" in md
     assert "progression_pacing_and_zero_dead_levels_v36" in md
     assert "## 11 Neural Critic Models" in md
