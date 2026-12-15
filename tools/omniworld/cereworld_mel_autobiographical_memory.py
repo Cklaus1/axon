@@ -110,6 +110,11 @@ class MelAutobiographicalMemory:
             # UNIQUE constraint failed on dedupe_key
             return None
 
+    @staticmethod
+    def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+        """Return the column set of `table` (empty if it does not exist)."""
+        return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
     def sync_from_world_stores(
         self,
         survey_db: str | Path = SURVEY_DB,
@@ -119,97 +124,183 @@ class MelAutobiographicalMemory:
         """
         Read existing CereWorld DBs (read-only) and ingest Mel's real
         onboarding surveys, World Lab feedback, and Venture City events.
+        Handles both the real production schemas and the mock self-test
+        schemas by inspecting sqlite_master / PRAGMA table_info per table.
         Returns a dict of synced counts per source.
         """
         counts = {"surveys": 0, "lab": 0, "campus": 0}
 
-        # 1. Onboarding Surveys
+        # 1. Onboarding Surveys (real: onboarding_surveys; mock fallback: surveys)
         try:
             with sqlite3.connect(f"file:{survey_db}?mode=ro", uri=True) as s_conn:
                 s_conn.row_factory = sqlite3.Row
-                rows = s_conn.execute("SELECT id, mel_persona, response_text, sentiment, created_at FROM surveys").fetchall()
-                for r in rows:
-                    # Attempt to parse tags if they exist, otherwise empty
-                    text = r["response_text"] or ""
-                    try:
-                        tags = json.loads(text[:50]) if text.startswith("[") else ()
-                    except json.JSONDecodeError:
-                        tags = ()
-                    dedupe = f"survey:{r['id']}"
-                    if self.record_episode(
-                        mel_persona=r["mel_persona"],
-                        world_id="neon_harbor",
-                        source_system="onboarding",
-                        category="survey_response",
-                        summary=text[:100],
-                        sentiment=float(r["sentiment"] or 0.0),
-                        tags=tags,
-                        dedupe_key=dedupe
-                    ):
-                        counts["surveys"] += 1
+                if self._table_columns(s_conn, "onboarding_surveys"):
+                    rows = s_conn.execute(
+                        "SELECT id, world_id, respondent_id, favorite_moment, biggest_confusion, "
+                        "q7_overall_fun, nps_0_to_10 FROM onboarding_surveys"
+                    ).fetchall()
+                    for r in rows:
+                        loved = r["favorite_moment"] or r["biggest_confusion"] or ""
+                        if self.record_episode(
+                            mel_persona=r["respondent_id"],
+                            world_id=r["world_id"],
+                            source_system="onboarding_survey",
+                            category="onboarding_survey",
+                            summary=f"Reached Lv.3 in {r['world_id']} (fun {r['q7_overall_fun']}/5): loved {loved[:90]}",
+                            sentiment=(float(r["q7_overall_fun"]) - 3.0) / 2.0,
+                            tags=("survey", "onboarding", r["world_id"]),
+                            dedupe_key=f"survey:{r['id']}"
+                        ):
+                            counts["surveys"] += 1
+                elif self._table_columns(s_conn, "surveys"):
+                    rows = s_conn.execute(
+                        "SELECT id, mel_persona, response_text, sentiment, created_at FROM surveys"
+                    ).fetchall()
+                    for r in rows:
+                        text = r["response_text"] or ""
+                        if self.record_episode(
+                            mel_persona=r["mel_persona"],
+                            world_id="neon_harbor",
+                            source_system="onboarding",
+                            category="survey_response",
+                            summary=text[:100],
+                            sentiment=float(r["sentiment"] or 0.0),
+                            dedupe_key=f"survey:{r['id']}"
+                        ):
+                            counts["surveys"] += 1
         except sqlite3.OperationalError:
             pass  # DB might not exist
 
-        # 2. World Lab (Ad Feedback & Proposals)
+        # 2. World Lab (Ad Feedback, Proposals, Credit Plaques)
         try:
             with sqlite3.connect(f"file:{lab_db}?mode=ro", uri=True) as l_conn:
                 l_conn.row_factory = sqlite3.Row
-                # Ad feedback
-                ad_rows = l_conn.execute("SELECT id, critique_text, score, ts FROM ad_feedback").fetchall()
-                for r in ad_rows:
-                    dedupe = f"adfb:{r['id']}"
-                    text = r["critique_text"] or ""
-                    if self.record_episode(
-                        mel_persona="mel",
-                        world_id="aethergate_frontier",
-                        source_system="world_lab",
-                        category="ad_critique",
-                        summary=text[:100],
-                        sentiment=(float(r["score"]) - 5.0) / 5.0 if r["score"] else 0.0,
-                        tags=("lab", "critique"),
-                        dedupe_key=dedupe
-                    ):
-                        counts["lab"] += 1
 
-                # Proposals / Plaques
-                prop_rows = l_conn.execute("SELECT id, plaque_text, approval_status, ts FROM proposals").fetchall()
-                for r in prop_rows:
-                    dedupe = f"proposal:{r['id']}"
-                    text = r["plaque_text"] or ""
-                    if self.record_episode(
-                        mel_persona="mel",
-                        world_id="aethergate_frontier",
-                        source_system="world_lab",
-                        category="plaque_proposal",
-                        summary=text[:100],
-                        sentiment=1.0 if r["approval_status"] == "approved" else -1.0,
-                        tags=("lab", "proposal"),
-                        dedupe_key=dedupe
-                    ):
-                        counts["lab"] += 1
+                # Ad feedback (real schema with reviewer/thumb; mock fallback with critique/score)
+                af_cols = self._table_columns(l_conn, "ad_feedback")
+                if {"creative_id", "reviewer_id", "thumb", "feedback_text"} <= af_cols:
+                    rows = l_conn.execute(
+                        "SELECT id, creative_id, world_id, reviewer_id, thumb, feedback_text, input_mode "
+                        "FROM ad_feedback"
+                    ).fetchall()
+                    for r in rows:
+                        if self.record_episode(
+                            mel_persona=r["reviewer_id"],
+                            world_id=r["world_id"],
+                            source_system="world_lab",
+                            category="ad_critique",
+                            summary=f"Rated {r['creative_id']} ({r['thumb']}, {r['input_mode']}): {(r['feedback_text'] or '')[:110]}",
+                            sentiment=0.8 if r["thumb"] == "up" else -0.6,
+                            tags=("lab", "ad", r["world_id"], r["thumb"]),
+                            dedupe_key=f"adfb:{r['id']}"
+                        ):
+                            counts["lab"] += 1
+                elif af_cols:
+                    rows = l_conn.execute("SELECT id, critique_text, score FROM ad_feedback").fetchall()
+                    for r in rows:
+                        text = r["critique_text"] or ""
+                        if self.record_episode(
+                            mel_persona="mel",
+                            world_id="aethergate_frontier",
+                            source_system="world_lab",
+                            category="ad_critique",
+                            summary=text[:100],
+                            sentiment=(float(r["score"]) - 5.0) / 5.0 if r["score"] else 0.0,
+                            tags=("lab", "critique"),
+                            dedupe_key=f"adfb:{r['id']}"
+                        ):
+                            counts["lab"] += 1
+
+                # Proposals (real schema with proposal_id/title; mock fallback with plaque_text)
+                p_cols = self._table_columns(l_conn, "proposals")
+                if {"proposal_id", "author_id", "title", "status"} <= p_cols:
+                    rows = l_conn.execute(
+                        "SELECT proposal_id, world_id, author_id, title, status, priority_score FROM proposals"
+                    ).fetchall()
+                    for r in rows:
+                        if self.record_episode(
+                            mel_persona="mel_total_first_timer",
+                            world_id=r["world_id"],
+                            source_system="world_lab",
+                            category="lab_proposal",
+                            summary=f"Lab proposal by {r['author_id']}: {r['title']} [{r['status']}]",
+                            dedupe_key=f"proposal:{r['proposal_id']}"
+                        ):
+                            counts["lab"] += 1
+                elif p_cols:
+                    rows = l_conn.execute(
+                        "SELECT id, plaque_text, approval_status FROM proposals"
+                    ).fetchall()
+                    for r in rows:
+                        text = r["plaque_text"] or ""
+                        if self.record_episode(
+                            mel_persona="mel",
+                            world_id="aethergate_frontier",
+                            source_system="world_lab",
+                            category="plaque_proposal",
+                            summary=text[:100],
+                            sentiment=1.0 if r["approval_status"] == "approved" else -1.0,
+                            tags=("lab", "proposal"),
+                            dedupe_key=f"proposal:{r['id']}"
+                        ):
+                            counts["lab"] += 1
+
+                # Credit plaques (real schema only)
+                if {"plaque_id", "author_id", "title", "world_id"} <= self._table_columns(l_conn, "credit_plaques"):
+                    rows = l_conn.execute(
+                        "SELECT plaque_id, world_id, author_id, title FROM credit_plaques"
+                    ).fetchall()
+                    for r in rows:
+                        if self.record_episode(
+                            mel_persona=r["author_id"],
+                            world_id=r["world_id"],
+                            source_system="world_lab",
+                            category="credit_plaque",
+                            summary=f"Credit plaque by {r['author_id']}: {r['title']}",
+                            sentiment=0.9,
+                            tags=("lab", "plaque", r["world_id"]),
+                            dedupe_key=f"plaque:{r['plaque_id']}"
+                        ):
+                            counts["lab"] += 1
         except sqlite3.OperationalError:
             pass
 
-        # 3. Founders Campus (Venture City Sessions / Pitches)
+        # 3. Founders Campus (Demo Day pitches; mock fallback: pitches)
         try:
             with sqlite3.connect(f"file:{campus_db}?mode=ro", uri=True) as c_conn:
                 c_conn.row_factory = sqlite3.Row
-                pitch_rows = c_conn.execute("SELECT id, presenter, pitch_summary, investor_feedback, created_at FROM pitches").fetchall()
-                for r in pitch_rows:
-                    dedupe = f"pitch:{r['id']}"
-                    presenter = r['presenter'] or ""
-                    summary_text = r['pitch_summary'] or ""
-                    if self.record_episode(
-                        mel_persona="mel",
-                        world_id="founders_campus",
-                        source_system="venture_city",
-                        category="startup_pitch",
-                        summary=f"{presenter}: {summary_text[:80]}",
-                        sentiment=0.0,  # Neutral unless feedback provided
-                        tags=("venture", "pitch"),
-                        dedupe_key=dedupe
-                    ):
-                        counts["campus"] += 1
+                if self._table_columns(c_conn, "demoday_pitches"):
+                    rows = c_conn.execute(
+                        "SELECT id, founder_id, startup_name, status FROM demoday_pitches"
+                    ).fetchall()
+                    for r in rows:
+                        if self.record_episode(
+                            mel_persona="mel_total_first_timer",
+                            world_id="founders_campus",
+                            source_system="venture_city",
+                            category="startup_pitch",
+                            summary=f"Demo Day pitch by {r['founder_id']}: {r['startup_name']} [{r['status']}]",
+                            tags=("venture", "demoday", "pitch"),
+                            dedupe_key=f"pitch:{r['id']}"
+                        ):
+                            counts["campus"] += 1
+                elif self._table_columns(c_conn, "pitches"):
+                    rows = c_conn.execute(
+                        "SELECT id, presenter, pitch_summary, investor_feedback, created_at FROM pitches"
+                    ).fetchall()
+                    for r in rows:
+                        presenter = r["presenter"] or ""
+                        summary_text = r["pitch_summary"] or ""
+                        if self.record_episode(
+                            mel_persona="mel",
+                            world_id="founders_campus",
+                            source_system="venture_city",
+                            category="startup_pitch",
+                            summary=f"{presenter}: {summary_text[:80]}",
+                            tags=("venture", "pitch"),
+                            dedupe_key=f"pitch:{r['id']}"
+                        ):
+                            counts["campus"] += 1
         except sqlite3.OperationalError:
             pass
 

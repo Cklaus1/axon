@@ -10166,7 +10166,8 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       snapshot: null,
       playerId: 'player_local',
       novaSessionId: null,
-      novaReply: null
+      novaReply: null,
+      novaDraft: null
     };
     try { if (typeof activePlayerId !== 'undefined' && activePlayerId) _lab.playerId = String(activePlayerId); } catch(e){}
 
@@ -10227,7 +10228,20 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
         + '<button onclick="window.__cereWorldLab.speakNovaChat()" style="padding:5px 9px;border-radius:6px;border:1px solid #38bdf8;background:rgba(56,189,248,0.14);color:#e0f2fe;cursor:pointer;">🎤 Speak</button>'
         + '<button onclick="window.__cereWorldLab.sendNovaChat(false)" style="padding:5px 9px;border-radius:6px;border:1px solid #fbbf24;background:rgba(251,191,36,0.14);color:#fef3c7;cursor:pointer;">Send</button>'
         + '<button onclick="window.__cereWorldLab.sendNovaChat(true)" style="padding:5px 9px;border-radius:6px;border:1px solid #34d399;background:rgba(52,211,153,0.14);color:#d1fae5;cursor:pointer;">Post It</button></div>'
-        + '<div id="cereNovaReply" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;font-size:11.5px;color:#cbd5e1;">' + '<span>' + (_lab.novaReply ? _esc(_lab.novaReply) : 'Nova is listening — speak or type your idea.') + '</span>' + (_lab.novaSessionId ? '<button onclick="window.__cereWorldLab.sendNovaChat(true)" style="padding:4px 8px;border-radius:6px;border:1px solid #34d399;background:rgba(52,211,153,0.18);color:#10e070;cursor:pointer;font-weight:600;">Post It</button>' : '') + '</div></div>';
+        + '<div id="cereNovaReply" style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:6px;font-size:11.5px;color:#cbd5e1;">' + '<span>' + (_lab.novaReply ? _esc(_lab.novaReply) : 'Nova is listening — speak or type your idea.') + '</span>' + (_lab.novaSessionId && !_lab.novaDraft ? '<button onclick="window.__cereWorldLab.sendNovaChat(true)" style="padding:4px 8px;border-radius:6px;border:1px solid #34d399;background:rgba(52,211,153,0.18);color:#10e070;cursor:pointer;font-weight:600;">Post It</button>' : '') + '</div>';
+      if (_lab.novaSessionId && _lab.novaDraft) {
+        var catMap = { asset: '🎨 Asset', feature: '✨ Feature', music: '🎵 Music', quest: '⚔️ Quest', social: '💬 Social' };
+        var badge = catMap[_lab.novaDraft.category] || '✨ Feature';
+        html += '<div style="margin-top:8px;padding:10px;border-radius:10px;background:rgba(52,211,153,0.08);border:1px solid rgba(52,211,153,0.35);">'
+          + '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px;">'
+          + '<span style="font-size:11px;background:rgba(56,189,248,0.15);color:#e0f2fe;padding:2px 6px;border-radius:4px;">' + _esc(badge) + '</span>'
+          + '<strong style="font-size:13px;color:#f8fafc;">' + _esc(_lab.novaDraft.title) + '</strong>'
+          + '</div>'
+          + '<div style="font-size:11.5px;color:#cbd5e1;margin-bottom:8px;">' + _esc(_lab.novaDraft.description) + '</div>'
+          + '<button onclick="window.__cereWorldLab.sendNovaChat(true)" style="width:100%;padding:7px;border-radius:8px;border:1px solid #34d399;background:rgba(52,211,153,0.22);color:#d1fae5;cursor:pointer;font-weight:600;">✅ Post It!</button>'
+          + '</div>';
+      }
+      html += '</div>';
       if (ads.length) {
         html += '<div style="margin-bottom:12px;padding:10px;border-radius:10px;background:rgba(167,139,250,0.08);border:1px solid rgba(167,139,250,0.3);"><strong style="color:#c4b5fd;">Ad &amp; Trailer Cinema Screening</strong>';
         for (var a = 0; a < Math.min(2, ads.length); a++) {
@@ -10342,7 +10356,14 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
             var reply = d && (d.nova_reply != null ? d.nova_reply : (d.reply != null ? d.reply : (d.question != null ? d.question : (d.message != null ? d.message : null))));
             if (reply != null) _lab.novaReply = String(reply);
             else if (finalize && d && d.ok !== false) _lab.novaReply = 'Published!';
-            if (finalize && d && (d.published === true || d.published === 'true')) _lab.novaSessionId = null; // cleared once published
+            if (finalize && d && (d.published === true || d.published === 'true')) {
+              _lab.novaSessionId = null;
+              _lab.novaDraft = null;
+            } else if (d && d.status === 'clarifying' && (d.inferred_category || d.inferred_title)) {
+              _lab.novaDraft = { category: d.inferred_category || 'feature', title: d.inferred_title || 'Untitled', description: text };
+            } else if (d && d.ok !== false && d.status !== 'clarifying') {
+              _lab.novaDraft = null;
+            }
           } catch(e){}
           _renderLab();
           return d;
