@@ -8487,7 +8487,10 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(500, "application/json", json.dumps({"error": f"catalog/get: {exc}"}).encode("utf-8"))
             elif self.path.startswith("/v1/auth/") or (
                 self.path.startswith("/v1/worlds/")
-                and any(seg in self.path.split("?", 1)[0] for seg in ("/sync/snapshot", "/rules"))
+                and any(
+                    seg in self.path.split("?", 1)[0]
+                    for seg in ("/sync/snapshot", "/rules", "/scene/objects", "/snapshots/rollback")
+                )
             ):
                 try:
                     import urllib.parse as _up
@@ -8511,6 +8514,20 @@ def make_handler(engine: FusenRouterEngine):
                     elif len(parts) == 4 and parts[1] == "worlds" and parts[3] == "rules":
                         from cereworld_creator_rules_engine import get_creator_rules_store  # type: ignore[import-not-found]
                         out = get_creator_rules_store().list_rules(parts[2])
+                    elif len(parts) == 5 and parts[1] == "worlds" and (parts[3], parts[4]) in (
+                        ("scene", "objects"),
+                        ("rules", "state-machine"),
+                        ("snapshots", "rollback"),
+                    ):
+                        import re as _re
+                        from cereworld_aaa_youtube_study_library import assert_safe_target  # type: ignore[import-not-found]
+                        wid = _re.sub(r"[^a-zA-Z0-9_-]", "", parts[2]) or "aethergate_frontier"
+                        sdir = Path("/var/lib/axon-forge/studio_state")
+                        assert_safe_target(sdir)
+                        sdir.mkdir(parents=True, exist_ok=True)
+                        sfile = sdir / f"{wid}_{parts[3]}_{parts[4]}.json"
+                        cur = json.loads(sfile.read_text(encoding="utf-8")) if sfile.is_file() else {"items": []}
+                        out = {"ok": True, "world_id": wid, "resource": f"{parts[3]}/{parts[4]}", "state": cur}
                     else:
                         self._send(404, "application/json", json.dumps({"error": "unknown sync/auth/rules endpoint"}).encode("utf-8"))
                         return
@@ -11301,7 +11318,15 @@ def make_handler(engine: FusenRouterEngine):
                 self.path.startswith("/v1/worlds/")
                 and any(
                     self.path.split("?", 1)[0].endswith(s)
-                    for s in ("/sync/state", "/rules", "/rules/delete", "/rules/evaluate")
+                    for s in (
+                        "/sync/state",
+                        "/rules",
+                        "/rules/delete",
+                        "/rules/evaluate",
+                        "/scene/objects",
+                        "/rules/state-machine",
+                        "/snapshots/rollback",
+                    )
                 )
             ):
                 try:
@@ -11352,6 +11377,47 @@ def make_handler(engine: FusenRouterEngine):
                                 out = rstore.create_rule(wid, body, actor_id=f"@{actor_user}", actor_role=actor_role)
                             elif sub == "rules/delete":
                                 out = rstore.delete_rule(wid, str(body.get("rule_id") or ""), actor_role=actor_role)
+                            elif sub in ("scene/objects", "rules/state-machine", "snapshots/rollback"):
+                                if actor_role not in ("owner", "admin", "contributor"):
+                                    out = {"ok": False, "status": 403, "error": "studio_rbac_forbidden"}
+                                else:
+                                    import re as _re, uuid as _uuid
+                                    from cereworld_aaa_youtube_study_library import assert_safe_target  # type: ignore[import-not-found]
+                                    safe_wid = _re.sub(r"[^a-zA-Z0-9_-]", "", wid) or "aethergate_frontier"
+                                    sdir = Path("/var/lib/axon-forge/studio_state")
+                                    assert_safe_target(sdir)
+                                    sdir.mkdir(parents=True, exist_ok=True)
+                                    sfile = sdir / f"{safe_wid}_{sub.replace('/', '_')}.json"
+                                    cur = json.loads(sfile.read_text(encoding="utf-8")) if sfile.is_file() else {"items": []}
+                                    items = list(cur.get("items") or [])
+                                    op = str(body.get("op") or "upsert").strip().lower()
+                                    out = None
+                                    if sub == "scene/objects" and op == "delete":
+                                        oid = str(body.get("object_id") or "")
+                                        items = [it for it in items if str(it.get("object_id")) != oid]
+                                        cur["items"] = items
+                                    elif sub == "snapshots/rollback" and body.get("snapshot_id"):
+                                        sid = str(body.get("snapshot_id"))
+                                        matched = next((it for it in items if str(it.get("snapshot_id")) == sid), None)
+                                        if not matched:
+                                            out = {"ok": False, "status": 404, "error": "snapshot_not_found"}
+                                        else:
+                                            cur["active_snapshot_id"] = sid
+                                            sfile.write_text(json.dumps(cur, indent=2) + "\n", encoding="utf-8")
+                                            out = {"ok": True, "status": 200, "world_id": safe_wid, "rolled_back_to": sid, "snapshot": matched}
+                                    else:
+                                        entry = dict(body)
+                                        entry.setdefault("id", f"{sub.split('/')[-1]}_{_uuid.uuid4().hex[:8]}")
+                                        if sub == "scene/objects":
+                                            entry.setdefault("object_id", entry["id"])
+                                        elif sub == "snapshots/rollback":
+                                            entry.setdefault("snapshot_id", entry["id"])
+                                        entry["updated_by"] = f"@{actor_user}"
+                                        items.append(entry)
+                                        cur["items"] = items[-100:]
+                                    if out is None:
+                                        sfile.write_text(json.dumps(cur, indent=2) + "\n", encoding="utf-8")
+                                        out = {"ok": True, "status": 200, "world_id": safe_wid, "resource": sub, "count": len(cur.get("items") or [])}
                             else:
                                 out = {"ok": False, "status": 404, "error": "unknown_rules_endpoint"}
                     self._send(int(out.get("status", 200)), "application/json", json.dumps(out).encode("utf-8"))

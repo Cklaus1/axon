@@ -339,8 +339,10 @@ def bench_cross_asset_cohesion_scale(worlds: tuple[str, ...] = ALL_WORLDS) -> di
     }
 
     for wid in worlds:
-        block_m = re.search(rf"\b{re.escape(wid)}:\s*\[([\s\S]*?)\n  \],", renderer_src)
-        block_txt = block_m.group(1) if block_m else ""
+        block_txt = "\n".join(
+            m.group(1)
+            for m in re.finditer(rf"\b{re.escape(wid)}:\s*\[([\s\S]*?)\n  \],", renderer_src)
+        )
         checked = 0
         valid = 0
         outliers: list[str] = []
