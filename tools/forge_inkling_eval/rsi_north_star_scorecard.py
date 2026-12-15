@@ -513,6 +513,7 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
     csb = _read_json(telemetry_dir / 'CODING_STRATEGY_BENCH_REPORT.json')
     dgf = _read_json(telemetry_dir / 'DUAL_GPU_FANOUT_BENCH_REPORT.json')
     dpc = _read_json(telemetry_dir / 'DENSE_PAPER_COMPACTION_REPORT.json')
+    cob = _read_json(telemetry_dir / 'CONTENT_OPT_BENCH_REPORT.json')
     return {
         "reviewer_bench": {
             "present": isinstance(rev, dict),
@@ -714,6 +715,13 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
             "papers_compacted": (dpc or {}).get("papers_compacted"),
             "compression_ratio_pct": (dpc or {}).get("compression_ratio_pct"),
             "dense_avg_chars": (dpc or {}).get("dense_avg_chars"),
+        },
+        "content_opt_bench": {
+            "present": isinstance(cob, dict),
+            "tracks_count": (cob or {}).get("tracks_count"),
+            "algorithms_count": (cob or {}).get("algorithms_count"),
+            "mean_winner_composite": ((cob or {}).get("overall_summary") or {}).get("mean_winner_composite") if isinstance(cob, dict) else None,
+            "wrong_acc": (cob or {}).get("wrong_acc"),
         },
     }
 
@@ -1539,6 +1547,36 @@ class _SelfTest(unittest.TestCase):
             self.assertEqual(dpc["papers_compacted"], 150)
             self.assertEqual(dpc["compression_ratio_pct"], 73.2)
             self.assertEqual(dpc["dense_avg_chars"], 4200)
+
+    def test_content_opt_bench_parsed(self) -> None:
+        """Verify content_opt_bench is parsed and accurately populated when CONTENT_OPT_BENCH_REPORT.json exists."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            forge = root / "forge"
+            (forge / "telemetry").mkdir(parents=True)
+            cob_data = {
+                "tracks_count": 5,
+                "algorithms_count": 12,
+                "overall_summary": {
+                    "mean_winner_composite": 89.4
+                },
+                "wrong_acc": 0
+            }
+            (forge / "telemetry" / "CONTENT_OPT_BENCH_REPORT.json").write_text(
+                json.dumps(cob_data), encoding="utf-8"
+            )
+            card = collect_north_star_scorecard(
+                compilebench_dir=root / "cb",
+                forge_dir=forge,
+                axon_repo=root / "no_git",
+                check_live_http=False,
+            )
+            cob = card["kpis"]["content_opt_bench"]
+            self.assertTrue(cob["present"])
+            self.assertEqual(cob["tracks_count"], 5)
+            self.assertEqual(cob["algorithms_count"], 12)
+            self.assertEqual(cob["mean_winner_composite"], 89.4)
+            self.assertEqual(cob["wrong_acc"], 0)
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
