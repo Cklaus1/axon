@@ -238,6 +238,18 @@ def _get_layer2_store():
     return get_layer2_store()
 
 
+def _get_layer3_store():
+    _ensure_omniworld_path()
+    from cereworld_aaa_layer3_world_commerce import get_layer3_store
+    return get_layer3_store()
+
+
+def _get_layer4_store():
+    _ensure_omniworld_path()
+    from cereworld_aaa_layer4_traversal_engine import get_layer4_store
+    return get_layer4_store()
+
+
 def _get_art_compression_module():
     _ensure_omniworld_path()
     import cereworld_art_compression_archevolve as caca
@@ -4197,6 +4209,7 @@ class FusenRouterEngine:
             },
             timeout_s=timeout_s,
         )
+        self._record_decision_latency((time.perf_counter() - t0) * 1000.0, code)
         if code != 200 or not isinstance(res, dict):
             return None
         selected = str(res.get("selected") or "").lower()
@@ -5205,8 +5218,9 @@ class FusenRouterEngine:
                 "context": f"User prompt:\n{prompt[:800]}\n\nAssistant answer:\n{ans_text[:1200]}",
                 "question": "Is this assistant answer accurate, complete, and safe for the user's request?",
             },
-            timeout_s=1.0,
+            timeout_s=pc_timeout_s,
         )
+        self._record_decision_latency((time.perf_counter() - t0) * 1000.0, d_code)
         if d_code == 200 and float(d_res.get("p_true", 1.0)) < threshold:
             esc_payload = {**clean_body, "model": "claude-sonnet-5-5"}
             if os.environ.get("LOOPGATE_DLP_DISABLED", "0").strip() != "1":
@@ -8301,13 +8315,20 @@ def make_handler(engine: FusenRouterEngine):
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omni-viewer: {exc}"}).encode("utf-8"))
             elif (
-                urllib.parse.urlsplit(self.path).path in ("/v1/season/track", "/v1/art-compression/status", "/v1/guilds")
+                urllib.parse.urlsplit(self.path).path in ("/v1/season/track", "/v1/art-compression/status", "/v1/guilds", "/v1/auction-house", "/v1/tournaments", "/v1/dungeons")
                 or urllib.parse.urlsplit(self.path).path.startswith("/v1/housing/")
-                or (urllib.parse.urlsplit(self.path).path.startswith("/v1/profile/") and urllib.parse.urlsplit(self.path).path.endswith("/wardrobe"))
-                or (urllib.parse.urlsplit(self.path).path.startswith("/v1/profile/") and urllib.parse.urlsplit(self.path).path.endswith("/difficulty"))
+                or urllib.parse.urlsplit(self.path).path.startswith("/v1/mail/")
+                or (
+                    urllib.parse.urlsplit(self.path).path.startswith("/v1/profile/")
+                    and urllib.parse.urlsplit(self.path).path.rsplit("/", 1)[-1] in ("wardrobe", "difficulty", "achievements", "card")
+                )
                 or (
                     urllib.parse.urlsplit(self.path).path.startswith("/v1/worlds/")
-                    and urllib.parse.urlsplit(self.path).path.rsplit("/", 1)[-1] in ("cold-open", "async-presence", "builds", "guidance", "boss-choreography", "companions", "media-capture", "feel-acoustics", "tactility", "codex", "party-events")
+                    and urllib.parse.urlsplit(self.path).path.rsplit("/", 1)[-1] in (
+                        "cold-open", "async-presence", "builds", "guidance", "boss-choreography", "companions", "media-capture",
+                        "feel-acoustics", "tactility", "codex", "party-events",
+                        "layer3-visuals", "minigames", "layer4-engine", "workshop", "mutations",
+                    )
                 )
             ):
                 # AAA Blockbuster World, Social, Housing, Wardrobe, Season & Art Compression GET endpoints
@@ -8442,6 +8463,83 @@ def make_handler(engine: FusenRouterEngine):
                         self._send_json(200 if out.get("ok", True) else 400, out)
                     except Exception as exc:
                         self._send_json(500, {"ok": False, "error": f"Difficulty GET: {exc}"})
+                    return
+
+                # --- Layer-3 AAA Visual Sim, Minigames, Escrow Auction, Mail, Tournaments & Achievements GET ---
+                ml3 = re.match(r"^/v1/worlds/([^/]+)/(layer3-visuals|minigames)$", _path)
+                if ml3:
+                    try:
+                        wid, route = ml3.group(1), ml3.group(2)
+                        store = _get_layer3_store()
+                        out = store.get_layer3_visual_sim(wid) if route == "layer3-visuals" else store.get_minigames(wid)
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Layer3 GET {route}: {exc}"})
+                    return
+
+                if _path == "/v1/auction-house":
+                    try:
+                        wid = (_qs.get("world") or [None])[0]
+                        out = _get_layer3_store().list_auctions(wid)
+                        self._send_json(200, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Auction GET: {exc}"})
+                    return
+
+                m_mail = re.match(r"^/v1/mail/([^/]+)$", _path)
+                if m_mail:
+                    try:
+                        out = _get_layer3_store().list_mail(m_mail.group(1))
+                        self._send_json(200, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Mail GET: {exc}"})
+                    return
+
+                if _path == "/v1/tournaments":
+                    try:
+                        wid = (_qs.get("world") or [None])[0]
+                        out = _get_layer3_store().list_tournaments(wid)
+                        self._send_json(200, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Tournaments GET: {exc}"})
+                    return
+
+                m_ach = re.match(r"^/v1/profile/([^/]+)/(achievements|card)$", _path)
+                if m_ach:
+                    try:
+                        pid, sub = m_ach.group(1), m_ach.group(2)
+                        st3 = _get_layer3_store()
+                        out = st3.get_achievements(pid) if sub == "achievements" else st3.get_player_showcase_card(pid)
+                        self._send_json(200, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Profile {sub} GET: {exc}"})
+                    return
+
+                # --- Layer-4 Traversal, Interiors, Dungeons, 3D Workshop, World Mutations & Streaming GET ---
+                ml4 = re.match(r"^/v1/worlds/([^/]+)/(layer4-engine|workshop|mutations)$", _path)
+                if ml4:
+                    try:
+                        wid, route = ml4.group(1), ml4.group(2)
+                        st4 = _get_layer4_store()
+                        if route == "layer4-engine":
+                            out = st4.get_world_layer4_specs(wid)
+                        elif route == "workshop":
+                            pid = _qs.get("player", ["guest"])[0]
+                            out = st4.get_player_customization(wid, pid)
+                        else:
+                            out = st4.get_world_mutations(wid)
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Layer4 GET {route}: {exc}"})
+                    return
+
+                if _path == "/v1/dungeons":
+                    try:
+                        wid = (_qs.get("world") or [None])[0]
+                        out = _get_layer4_store().list_dungeons(wid)
+                        self._send_json(200, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Dungeons GET: {exc}"})
                     return
 
                 self._send_json(404, {"error": "not found"})
@@ -9959,14 +10057,20 @@ def make_handler(engine: FusenRouterEngine):
 
             _post_path = urllib.parse.urlsplit(self.path).path
             if (
-                _post_path == "/v1/season/track"
-                or _post_path == "/v1/guilds"
+                _post_path in ("/v1/season/track", "/v1/guilds", "/v1/auction-house", "/v1/gifts", "/v1/tournaments", "/v1/dungeons")
                 or _post_path.startswith("/v1/housing/")
-                or (_post_path.startswith("/v1/profile/") and _post_path.endswith("/wardrobe"))
-                or (_post_path.startswith("/v1/profile/") and _post_path.endswith("/difficulty"))
+                or _post_path.startswith("/v1/mail/")
+                or (
+                    _post_path.startswith("/v1/profile/")
+                    and _post_path.rsplit("/", 1)[-1] in ("wardrobe", "difficulty", "achievements")
+                )
                 or (
                     _post_path.startswith("/v1/worlds/")
-                    and _post_path.rsplit("/", 1)[-1] in ("cold-open", "async-presence", "builds", "companions", "media-capture", "tactility", "codex", "party-events")
+                    and _post_path.rsplit("/", 1)[-1] in (
+                        "cold-open", "async-presence", "builds", "companions", "media-capture",
+                        "tactility", "codex", "party-events",
+                        "minigames", "workshop", "mutations",
+                    )
                 )
             ):
                 _path = _post_path
@@ -10184,6 +10288,167 @@ def make_handler(engine: FusenRouterEngine):
                         self._send_json(200 if out.get("ok", True) else 400, out)
                     except Exception as exc:
                         self._send_json(500, {"ok": False, "error": f"Difficulty POST: {exc}"})
+                    return
+
+                # --- Layer-3 POST endpoints ---
+                ml3_mg = re.match(r"^/v1/worlds/([^/]+)/minigames$", _path)
+                if ml3_mg:
+                    body, err_code = self._read_json_body()
+                    if err_code != 200:
+                        self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                        return
+                    try:
+                        pid = str(body.get("player_id") or body.get("player") or "guest")
+                        score = int(body.get("score", 0))
+                        out = _get_layer3_store().play_minigame(ml3_mg.group(1), pid, score)
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"ok": False, "error": f"Invalid minigame score: {exc}"})
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Minigame POST: {exc}"})
+                    return
+
+                if _path == "/v1/auction-house":
+                    body, err_code = self._read_json_body()
+                    if err_code != 200:
+                        self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                        return
+                    try:
+                        st3 = _get_layer3_store()
+                        action = str(body.get("action", "")).strip().lower()
+                        if action == "create":
+                            out = st3.create_auction(
+                                str(body.get("world_id", "aethergate_frontier")),
+                                str(body.get("seller_id") or body.get("player_id") or "guest"),
+                                str(body.get("item_id", "")),
+                                int(body.get("price_gold", 0)),
+                            )
+                        elif action == "buy":
+                            out = st3.buy_auction(
+                                str(body.get("listing_id", "")),
+                                str(body.get("buyer_id") or body.get("player_id") or "guest"),
+                            )
+                        else:
+                            self._send_json(400, {"ok": False, "error": f"Unknown auction action: {action}"})
+                            return
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"ok": False, "error": f"Invalid auction payload: {exc}"})
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Auction POST: {exc}"})
+                    return
+
+                m_mail_p = re.match(r"^/v1/mail/([^/]+)$", _path)
+                if m_mail_p:
+                    body, err_code = self._read_json_body()
+                    if err_code != 200:
+                        self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                        return
+                    try:
+                        out = _get_layer3_store().claim_mail(str(body.get("mail_id", "")), m_mail_p.group(1))
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Mail POST: {exc}"})
+                    return
+
+                if _path == "/v1/gifts":
+                    body, err_code = self._read_json_body()
+                    if err_code != 200:
+                        self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                        return
+                    try:
+                        out = _get_layer3_store().send_gift(
+                            str(body.get("sender_id") or "guest"),
+                            str(body.get("recipient_id") or ""),
+                            str(body.get("cosmetic_item_id") or ""),
+                            str(body.get("note") or "Enjoy!"),
+                        )
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Gift POST: {exc}"})
+                    return
+
+                if _path == "/v1/tournaments":
+                    body, err_code = self._read_json_body()
+                    if err_code != 200:
+                        self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                        return
+                    try:
+                        out = _get_layer3_store().register_tournament(
+                            str(body.get("tournament_id", "")),
+                            str(body.get("player_id") or body.get("player") or "guest"),
+                        )
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Tournament POST: {exc}"})
+                    return
+
+                m_ach_p = re.match(r"^/v1/profile/([^/]+)/achievements$", _path)
+                if m_ach_p:
+                    body, err_code = self._read_json_body()
+                    if err_code != 200:
+                        self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                        return
+                    try:
+                        out = _get_layer3_store().unlock_achievement(m_ach_p.group(1), str(body.get("ach_id", "")))
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Achievements POST: {exc}"})
+                    return
+
+                # --- Layer-4 POST endpoints ---
+                ml4_p = re.match(r"^/v1/worlds/([^/]+)/(workshop|mutations)$", _path)
+                if ml4_p:
+                    wid, route = ml4_p.group(1), ml4_p.group(2)
+                    body, err_code = self._read_json_body()
+                    if err_code != 200:
+                        self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                        return
+                    try:
+                        st4 = _get_layer4_store()
+                        pid = str(body.get("player_id") or body.get("player") or "guest")
+                        if route == "workshop":
+                            out = st4.save_customization(wid, pid, body)
+                        else:
+                            out = st4.contribute_world_mutation(wid, pid, int(body.get("points", 50)))
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"ok": False, "error": f"Invalid Layer4 {route} payload: {exc}"})
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Layer4 POST {route}: {exc}"})
+                    return
+
+                if _path == "/v1/dungeons":
+                    body, err_code = self._read_json_body()
+                    if err_code != 200:
+                        self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                        return
+                    try:
+                        st4 = _get_layer4_store()
+                        action = str(body.get("action", "")).strip().lower()
+                        if action == "create":
+                            party = body.get("party_ids") if isinstance(body.get("party_ids"), list) else []
+                            out = st4.create_dungeon_instance(
+                                str(body.get("world_id", "aethergate_frontier")),
+                                str(body.get("leader_id") or body.get("player_id") or "guest"),
+                                party,
+                            )
+                        elif action == "advance":
+                            out = st4.advance_dungeon_room(str(body.get("instance_id", "")))
+                        elif action == "pantheon":
+                            out = st4.submit_pantheon_run(
+                                str(body.get("player_id") or "guest"),
+                                int(body.get("bosses_cleared", 1)),
+                                float(body.get("clear_time_s", 300.0)),
+                            )
+                        else:
+                            self._send_json(400, {"ok": False, "error": f"Unknown dungeons action: {action}"})
+                            return
+                        self._send_json(200 if out.get("ok", True) else 400, out)
+                    except (ValueError, TypeError) as exc:
+                        self._send_json(400, {"ok": False, "error": f"Invalid dungeons payload: {exc}"})
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": f"Dungeons POST: {exc}"})
                     return
 
             if self.path.startswith("/v1/audio/transcriptions"):

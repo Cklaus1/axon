@@ -11896,7 +11896,14 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     { id: 'coldopen', label: '60s Cold Open' },
     { id: 'events', label: 'Guilds & Events' },
     { id: 'codex', label: 'Bestiary & Codex' },
-    { id: 'difficulty', label: 'Difficulty & NG+' }
+    { id: 'difficulty', label: 'Difficulty & NG+' },
+    { id: 'minigames', label: 'Minigames' },
+    { id: 'auction', label: 'Auction & Mail' },
+    { id: 'tournaments', label: 'Tournaments' },
+    { id: 'achievements', label: 'Achievements' },
+    { id: 'dungeons', label: 'Dungeons & Pantheon' },
+    { id: 'workshop', label: '3D Workshop' },
+    { id: 'mutations', label: 'World Mutations' }
   ];
   const _TXT = (el, s) => { el.textContent = String(s); return el; };
 
@@ -12205,6 +12212,170 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     };
   })();
 
+  // [9] Layer-3 Cinematic Dialogue Camera, Pooled Surface Decals, Weather/Cloth Physics, Visual Sound Radar & Spectator Cam
+  let _l3Spec = null;
+  fetch(`/v1/worlds/${encodeURIComponent(_CERE_WID)}/layer3-visuals`).then(r => r.json()).then(d => { _l3Spec = d; }).catch(() => {});
+
+  window.__cereDialogueCamera = (() => {
+    let savedFov = null;
+    let savedPos = null;
+    return {
+      focusNpc(targetPos) {
+        if (typeof camera === 'undefined' || !camera) return false;
+        const spec = (_l3Spec && _l3Spec.cinematic_dialogue_camera) || { fov_deg: 36, shoulder_offset_m: [0.7, 1.55, 1.85] };
+        if (savedFov === null) { savedFov = camera.fov; savedPos = camera.position.clone(); }
+        camera.fov = Number(spec.fov_deg) || 36;
+        camera.updateProjectionMatrix();
+        if (targetPos) {
+          const off = spec.shoulder_offset_m || [0.7, 1.55, 1.85];
+          camera.position.set(Number(targetPos.x || 0) + off[0], Number(targetPos.y || 0) + off[1], Number(targetPos.z || 0) + off[2]);
+          camera.lookAt(Number(targetPos.x || 0), Number(targetPos.y || 0) + 1.55, Number(targetPos.z || 0));
+        }
+        return true;
+      },
+      release() {
+        if (typeof camera === 'undefined' || !camera || savedFov === null) return false;
+        camera.fov = savedFov;
+        camera.updateProjectionMatrix();
+        if (savedPos) camera.position.copy(savedPos);
+        savedFov = null; savedPos = null;
+        return true;
+      }
+    };
+  })();
+
+  window.__cereSurfaceDecals = (() => {
+    const pool = [];
+    const maxPool = 128;
+    const colors = { rubber_skidmark: 0x111827, wet_bootprint: 0x1e293b, mud_footprint: 0x451a03, molten_scorch: 0xf97316, blade_slash: 0x38bdf8 };
+    return {
+      stamp(kind, x, y, z, yaw) {
+        if (typeof scene === 'undefined' || !scene) return null;
+        const geo = new THREE.PlaneGeometry(kind === 'molten_scorch' ? 1.6 : 0.45, kind === 'rubber_skidmark' ? 1.4 : 0.45);
+        const mat = new THREE.MeshBasicMaterial({ color: colors[kind] || 0x1f2937, transparent: true, opacity: 0.55, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2 });
+        const mesh = new THREE.Mesh(geo, mat);
+        mesh.rotation.x = -Math.PI / 2;
+        mesh.rotation.z = Number(yaw || 0);
+        mesh.position.set(Number(x || 0), Number(y || 0) + 0.02, Number(z || 0));
+        scene.add(mesh);
+        pool.push(mesh);
+        if (pool.length > maxPool) {
+          const old = pool.shift();
+          if (old) { scene.remove(old); old.geometry?.dispose(); old.material?.dispose(); }
+        }
+        return pool.length;
+      },
+      count: () => pool.length
+    };
+  })();
+
+  window.__cereWeatherClothPhysics = (() => {
+    let activeWeather = null;
+    return {
+      setWeather(name) { activeWeather = String(name || ''); return this.getPhysicsModifiers(); },
+      getPhysicsModifiers() {
+        const w = (_l3Spec && _l3Spec.weather_cloth_physics) || { active_weather: 'clear', foliage_bend_radius_m: 1.25, cape_sway_damping: 0.86, weather_states: { clear: { tire_grip_mult: 1.0, emp_chain_radius_mult: 1.0, glide_lift_mult: 1.0, wind_mps: 4.0 } } };
+        const key = (activeWeather && w.weather_states && w.weather_states[activeWeather]) ? activeWeather : w.active_weather;
+        return Object.assign({ active_weather: key, foliage_bend_radius_m: w.foliage_bend_radius_m, cape_sway_damping: w.cape_sway_damping }, (w.weather_states && w.weather_states[key]) || {});
+      }
+    };
+  })();
+
+  window.__cereVisualSoundRadar = (() => {
+    let visible = false;
+    const ring = document.createElement('div');
+    ring.id = 'cere-sound-radar';
+    ring.style.cssText = 'position:fixed;top:50%;left:50%;width:236px;height:236px;margin:-118px 0 0 -118px;border-radius:50%;border:1.5px solid rgba(251,191,36,0.38);pointer-events:none;z-index:9990;display:none';
+    document.body.appendChild(ring);
+    const chColors = { footstep: '#f8fafc', vehicle_approach: '#38bdf8', treasure_chime: '#fbbf24', boss_windup: '#fb7185', npc_callout: '#34d399' };
+    const toggle = () => { visible = !visible; ring.style.display = visible ? 'block' : 'none'; return visible; };
+    window.addEventListener('keydown', (e) => { if (!_isTyping(e) && e.key.toLowerCase() === 'v') toggle(); });
+    return {
+      toggle,
+      ping(channel, angleDeg) {
+        if (!visible) return false;
+        const rad = (Number(angleDeg || 0) * Math.PI) / 180;
+        const dot = document.createElement('span');
+        dot.style.cssText = `position:absolute;left:${118 + Math.sin(rad) * 106 - 5}px;top:${118 - Math.cos(rad) * 106 - 5}px;width:10px;height:10px;border-radius:50%;background:${chColors[channel] || '#fbbf24'};box-shadow:0 0 8px currentColor`;
+        ring.appendChild(dot);
+        setTimeout(() => dot.remove(), 1100);
+        return true;
+      }
+    };
+  })();
+
+  window.__cereSpectatorCam = (() => {
+    let mode = 'off';
+    return {
+      setMode(next) { mode = ['free_cam', 'follow_leader', 'overhead_tactical', 'off'].includes(next) ? next : 'off'; return mode; },
+      getMode: () => mode
+    };
+  })();
+
+  // [10] Layer-4 Biome Traversal ([Q]), Seamless Interiors, Live 3D Workshop, Community Mutations & IndexedDB/WebGPU Cache
+  let _l4Spec = null;
+  fetch(`/v1/worlds/${encodeURIComponent(_CERE_WID)}/layer4-engine`).then(r => r.json()).then(d => { _l4Spec = d; }).catch(() => {});
+
+  window.__cereTraversal = (() => {
+    let lastTs = 0;
+    const trigger = () => {
+      const sp = (_l4Spec && _l4Spec.traversal) || { primary: 'spectral_double_jump', cooldown_ms: 800, max_speed_mps: 16 };
+      const now = performance.now();
+      if (now - lastTs < Number(sp.cooldown_ms || 800)) return { triggered: false, cooldown: true };
+      lastTs = now;
+      window.__cereHaptics?.pulse('drift_engage');
+      return { triggered: true, mode: sp.primary, max_speed_mps: sp.max_speed_mps };
+    };
+    window.addEventListener('keydown', (e) => { if (!_isTyping(e) && e.key.toLowerCase() === 'q') trigger(); });
+    return { trigger, spec: () => (_l4Spec && _l4Spec.traversal) || null };
+  })();
+
+  window.__cereSeamlessInteriors = {
+    checkPosition(x, y, z) {
+      const list = (_l4Spec && _l4Spec.seamless_interiors) || [];
+      for (const it of list) {
+        const a = it.door_trigger_aabb;
+        if (a && x >= a.min[0] && x <= a.max[0] && y >= a.min[1] && y <= a.max[1] && z >= a.min[2] && z <= a.max[2]) {
+          window.__cereAudioOcclusion?.setOccluded(true);
+          return { inside: true, interior: it };
+        }
+      }
+      window.__cereAudioOcclusion?.setOccluded(false);
+      return { inside: false, interior: null };
+    }
+  };
+
+  window.__cereWorkshop3D = {
+    async apply(patch) {
+      try {
+        const r = await fetch(`/v1/worlds/${encodeURIComponent(_CERE_WID)}/workshop`, { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(Object.assign({ player_id: 'guest' }, patch || {})) });
+        return await r.json();
+      } catch (e) { return { ok: false }; }
+    }
+  };
+
+  window.__cereWorldMutations = {
+    async fetchState() {
+      try { return await (await fetch(`/v1/worlds/${encodeURIComponent(_CERE_WID)}/mutations`)).json(); } catch (e) { return { ok: false }; }
+    }
+  };
+
+  window.__cereAssetCache = {
+    webgpuSupported: Boolean(typeof navigator !== 'undefined' && navigator.gpu),
+    cacheName: 'cereworld-art-cache-v4',
+    async prefetch(urls) {
+      if (typeof caches === 'undefined') return { ok: false, cached: 0 };
+      try {
+        const c = await caches.open('cereworld-art-cache-v4');
+        let n = 0;
+        for (const u of (urls || []).slice(0, 12)) {
+          try { await c.add(u); n++; } catch (e) {}
+        }
+        return { ok: true, cached: n };
+      } catch (e) { return { ok: false, cached: 0 }; }
+    }
+  };
+
   // [5] Unified AAA Blockbuster Hub ([H] hotkey) — all dynamic text via textContent (zero innerHTML XSS)
   window.__cereOpenBlockbusterHub = (tab) => {
     const old = document.getElementById('cere-aaa-hub'); if (old) old.remove();
@@ -12247,7 +12418,14 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
         coldopen: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/cold-open?player=guest`,
         events: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/party-events`,
         codex: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/codex?player=guest`,
-        difficulty: `/v1/profile/guest/difficulty`
+        difficulty: `/v1/profile/guest/difficulty`,
+        minigames: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/minigames`,
+        auction: `/v1/auction-house`,
+        tournaments: `/v1/tournaments`,
+        achievements: `/v1/profile/guest/card`,
+        dungeons: `/v1/dungeons`,
+        workshop: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/workshop?player=guest`,
+        mutations: `/v1/worlds/${encodeURIComponent(_CERE_WID)}/mutations`
       };
       fetch(apiMap[activeTab]).then(r=>r.json()).then(d => {
         const el = m.querySelector('#hub-content'); if (!el) return;
