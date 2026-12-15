@@ -180,9 +180,115 @@ class Conv1DHead(nn.Module):
         return torch.sigmoid(self.conv(x.transpose(1, 2)))
 
 
+class DualTowerAVHead(nn.Module):
+    """Dual-tower AV-sync critic for av_sync_head.pt (Dim 30).
+
+    Accepts the EXACT same flat (B, input_dim) tensor as MLPHead with
+    input_dim = 1024 (DINOv2) + 512 (LAION-CLAP) + 6 (AV stats) = 1542, so all
+    existing train/eval/self-test code and checkpoint metadata stay 100% compatible.
+    Internally splits into v/a/stats, L2-normalizes each tower embedding, computes
+    an explicit cross-modal cosine similarity + product interaction, then fuses
+    stats in a compact 2-layer MLP. L2-normalization is applied inside the head so
+    no external renormalization hooks are needed at eval time.
+    """
+
+    VISUAL_DIM = 1024
+    AUDIO_DIM = 512
+    STATS_DIM = 6
+    TOWER_DIM = 32
+
+    def __init__(self, input_dim: int, hidden: Optional[int] = None):
+        super().__init__()
+        assert input_dim == self.VISUAL_DIM + self.AUDIO_DIM + self.STATS_DIM, \
+            f"DualTowerAVHead expects input_dim=1542, got {input_dim}"
+        td = self.TOWER_DIM
+        self.v_proj = nn.Sequential(
+            nn.LayerNorm(self.VISUAL_DIM),
+            nn.Linear(self.VISUAL_DIM, td),
+            nn.GELU(),
+            nn.Dropout(0.35),
+        )
+        self.a_proj = nn.Sequential(
+            nn.LayerNorm(self.AUDIO_DIM),
+            nn.Linear(self.AUDIO_DIM, td),
+            nn.GELU(),
+            nn.Dropout(0.35),
+        )
+        fused_dim = 1 + td + self.STATS_DIM  # cos_va + zv*za + stats = 39
+        self.mlp = nn.Sequential(
+            nn.LayerNorm(fused_dim),
+            nn.Linear(fused_dim, 32),
+            nn.GELU(),
+            nn.Dropout(0.35),
+            nn.Linear(32, 1),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        v = x[:, :self.VISUAL_DIM]
+        a = x[:, self.VISUAL_DIM:self.VISUAL_DIM + self.AUDIO_DIM]
+        st = x[:, self.VISUAL_DIM + self.AUDIO_DIM:]
+        zv = self.v_proj(v)
+        za = self.a_proj(a)
+        zv = zv / (zv.norm(dim=-1, keepdim=True) + 1e-6)
+        za = za / (za.norm(dim=-1, keepdim=True) + 1e-6)
+        cos_va = (zv * za).sum(dim=-1, keepdim=True)
+        fused = torch.cat([cos_va, zv * za, st], dim=-1)
+        return torch.sigmoid(self.mlp(fused))
+
+
+class DualBranchUXHead(nn.Module):
+    """Dual-branch UX/HUD critic for ux_affordance_head.pt (Dim 34).
+
+    Accepts the same flat (B, input_dim) tensor as MLPHead with
+    input_dim = 1024 (DINOv2) + 8 (HUD telemetry stats) = 1032. The 8 HUD
+    telemetry features get their OWN dedicated projection branch so they are never
+    drowned out 128:1 by the 1024 visual dims inside a single joint LayerNorm.
+    """
+
+    VISUAL_DIM = 1024
+    STATS_DIM = 8
+    BRANCH_DIM = 24
+
+    def __init__(self, input_dim: int, hidden: Optional[int] = None):
+        super().__init__()
+        assert input_dim == self.VISUAL_DIM + self.STATS_DIM, \
+            f"DualBranchUXHead expects input_dim=1032, got {input_dim}"
+        bd = self.BRANCH_DIM
+        self.v_proj = nn.Sequential(
+            nn.LayerNorm(self.VISUAL_DIM),
+            nn.Linear(self.VISUAL_DIM, bd),
+            nn.GELU(),
+            nn.Dropout(0.35),
+        )
+        self.st_proj = nn.Sequential(
+            nn.LayerNorm(self.STATS_DIM),
+            nn.Linear(self.STATS_DIM, bd),
+            nn.GELU(),
+        )
+        self.mlp = nn.Sequential(
+            nn.LayerNorm(2 * bd),
+            nn.Linear(2 * bd, 32),
+            nn.GELU(),
+            nn.Dropout(0.35),
+            nn.Linear(32, 1),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        v = x[:, :self.VISUAL_DIM]
+        st = x[:, self.VISUAL_DIM:]
+        zv = self.v_proj(v)
+        zs = self.st_proj(st)
+        fused = torch.cat([zv, zs], dim=-1)
+        return torch.sigmoid(self.mlp(fused))
+
+
 def build_head(filename: str, input_dim: int, hidden: Optional[int] = None) -> nn.Module:
     if filename == "flow_fun_churn_head.pt":
         return Conv1DHead(seq_len=10, n_features=6, hidden=hidden or 64)
+    if filename == "av_sync_head.pt":
+        return DualTowerAVHead(input_dim=input_dim)
+    if filename == "ux_affordance_head.pt":
+        return DualBranchUXHead(input_dim=input_dim)
     default_h = {h[0]: h[3] for h in HEADS}.get(filename, 256)
     return MLPHead(input_dim=input_dim, hidden=hidden or default_h)
 
@@ -461,6 +567,67 @@ def jitter_frame_domain(frame: np.ndarray, rng: np.random.Generator) -> np.ndarr
     s = float(rng.uniform(0.90, 1.10))
     out = (f * b) * 0.5 + (f * b * s) * 0.5
     return np.clip(out, 0.0, 255.0).astype(np.uint8)
+
+
+def augment_frame_clean_hud(rgb: np.ndarray, mode: int, rng: np.random.Generator) -> np.ndarray:
+    """Positive augmentation: draw a realistic CLEAN AAA game HUD onto real NAS AAA frames.
+
+    Composites small crisp dark-translucent corner widgets (quest card, compass
+    pill, selector pill) that leave the ENTIRE center 70% viewport completely
+    unobstructed and crisp, so the UX head learns AAA clean-HUD positives instead
+    of penalizing every UI element.
+    """
+    img = Image.fromarray(rgb.copy()).convert("RGBA")
+    w, h = img.size
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    m = int(mode % 4)
+
+    # 1) Top-right corner quest card: ~18% width x 14% height, dark translucent,
+    #    crisp bright text lines (thin bright bars), crisp 1px accent border.
+    qw = int(w * 0.18)
+    qh = int(h * 0.14)
+    qx1 = w - int(w * 0.015) - 1
+    qy0 = int(h * 0.015)
+    accent = (235, int(rng.uniform(170, 220)), 90)
+    draw.rounded_rectangle([qx1 - qw, qy0, qx1, qy0 + qh], radius=6,
+                           fill=(14, 16, 24, 165), outline=(210, 214, 224, 150), width=1)
+    bar_h = max(2, qh // 9)
+    for j in range(4):
+        yy = qy0 + int(qh * 0.16) + j * (bar_h + max(2, qh // 12))
+        bw = int(qw * (0.72 if j == 0 else 0.58 - 0.06 * j))
+        col = accent if j == 0 else (225, 228, 236, 220)
+        if j == 0:
+            draw.rectangle([qx1 - qw + int(qw * 0.08), yy, qx1 - qw + int(qw * 0.08) + bw, yy + bar_h], fill=accent)
+        else:
+            draw.rectangle([qx1 - qw + int(qw * 0.08), yy, qx1 - qw + int(qw * 0.08) + bw, yy + bar_h], fill=(225, 228, 236, 220))
+
+    # 2) Slim top-center compass pill: ~24% width x 5% height.
+    cw_ = int(w * 0.24)
+    ch_ = int(h * 0.05)
+    cx0 = (w - cw_) // 2
+    cy0 = int(h * 0.012)
+    draw.rounded_rectangle([cx0, cy0, cx0 + cw_, cy0 + ch_], radius=ch_ // 2,
+                           fill=(14, 16, 24, 160), outline=(190, 196, 208, 130), width=1)
+    for t in range(5):
+        tx = cx0 + int(cw_ * (0.12 + 0.19 * t))
+        th = ch_ // 2 if t == 2 else ch_ // 3
+        tcol = (240, 240, 246, 235) if t == 2 else (170, 176, 188, 200)
+        draw.rectangle([tx, cy0 + (ch_ - th) // 2, tx + 2, cy0 + (ch_ - th) // 2 + th], fill=tcol)
+
+    # 3) Slim top-left ability/selector pill.
+    sw = int(w * 0.13)
+    sh = int(h * 0.045)
+    sx0 = int(w * 0.015)
+    sy0 = int(h * 0.015)
+    draw.rounded_rectangle([sx0, sy0, sx0 + sw, sy0 + sh], radius=sh // 2,
+                           fill=(14, 16, 24, 165), outline=(accent[0], accent[1], accent[2], 150), width=1)
+    draw.rectangle([sx0 + int(sw * 0.10), sy0 + int(sh * 0.32),
+                    sx0 + int(sw * 0.62), sy0 + int(sh * 0.32) + max(2, sh // 4)],
+                   fill=(225, 228, 236, 215))
+
+    comp = Image.alpha_composite(img, overlay).convert("RGB")
+    return np.asarray(comp, dtype=np.uint8)
 
 
 def harsh_beep_wav(duration_s: float = 4.0, sr: int = 48000, rng: Optional[np.random.Generator] = None) -> np.ndarray:
@@ -1135,9 +1302,12 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
                     av_wavs.append(wav)
                     av_vids.append(vi)
         # L2-normalized embeddings + cleanly scaled AV stats; positives get subtle
-        # domain-stylization jitter; hard negatives: cross-game swap, dead audio,
-        # harsh beep. Pre-compute ALL embeddings outside the loop to avoid
-        # reloading LAION-CLAP from NAS on every iteration.
+        # domain-stylization jitter PLUS a slight cross-domain Gaussian noise
+        # (sigma=0.05) on the normalized visual embeddings so the visual tower
+        # cannot memorize individual YouTube compression fingerprints;
+        # hard negatives: cross-game swap, dead audio, harsh beep.
+        # Pre-compute ALL embeddings outside the loop to avoid reloading
+        # LAION-CLAP from NAS on every iteration.
         n_av = len(av_frames)
         # 3 positives per sample: original, jitter-frames+jitter-wavs, and av_frames+jitter_wavs
         # (we use the existing 2-sample pattern; the 3rd comes from the desync positive below)
@@ -1153,6 +1323,10 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         )
         dino_av = dino_all[:n_av]
         dino_av_j = dino_all[n_av:]
+
+        # Cross-domain Gaussian noise (sigma=0.05) applied ONLY to the normalized
+        # visual embeddings used for the jitter positives, then renormalized.
+        dino_av_j = l2_normalize(dino_av_j + (0.05 * rng.standard_normal(dino_av_j.shape)).astype(np.float32))
 
         # Single batched CLAP pass: original wavs + jitter wavs + beep wavs
         clap_all = np.asarray(
@@ -1170,7 +1344,7 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
             st = extract_audio_visual_stats(av_frames[i], av_wavs[i], 48000)
             x2_rows.append(np.concatenate([dino_av[i], clap_av[i], st]))
             y2_rows.append(1.0)
-            # Positive 2: domain-stylization jitter (brightness/saturation + gain)
+            # Positive 2: domain-stylization jitter + cross-domain embedding noise
             st_j = extract_audio_visual_stats(jitter_frames[i], jitter_wavs[i], 48000)
             x2_rows.append(np.concatenate([dino_av_j[i], clap_av_j[i], st_j]))
             y2_rows.append(1.0)
@@ -1184,10 +1358,10 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
             st_neg = extract_audio_visual_stats(av_frames[i], av_wavs[j], 48000)
             x2_rows.append(np.concatenate([dino_av[i], clap_av[j], st_neg]))
             y2_rows.append(0.0)
-            # Hard negative 2: dead/attenuated audio
+            # Hard negative 2: dead/attenuated audio (wav * 0.03)
             dead_wav = av_wavs[i] * 0.03
             st_dead = extract_audio_visual_stats(av_frames[i], dead_wav, 48000)
-            x2_rows.append(np.concatenate([dino_av[i], clap_av[j] * 0.25, st_dead]))
+            x2_rows.append(np.concatenate([dino_av[i], l2_normalize(clap_av[j] * 0.25), st_dead]))
             y2_rows.append(0.0)
             # Hard negative 3: harsh beep using precomputed clap_beep (NO embed_clap in loop!)
             st_beep = extract_audio_visual_stats(av_frames[i], beep_wavs[i], 48000)
@@ -1197,7 +1371,7 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         y2 = np.asarray(y2_rows, dtype=np.float32)
         h2 = build_head("av_sync_head.pt", x2.shape[1])
         auc2, acc2, m2, s2, ntr2, nva2 = _train_binary_head(
-            h2, x2, y2, epochs=80, lr=1e-3, weight_decay=5e-2, seed=30)
+            h2, x2, y2, epochs=100, lr=1.5e-3, weight_decay=1e-2, seed=30)
         p2 = model_dir / "av_sync_head.pt"
         torch.save({
             "state_dict": h2.state_dict(), "input_dim": int(x2.shape[1]), "hidden": 256,
@@ -1219,13 +1393,19 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         t0 = time.perf_counter()
         defect_imgs = [degrade_frame_3d_defect(im, i % 4, rng) for i, im in enumerate(ref_imgs)]
         ux_bad_imgs = [degrade_frame_ux_hud(im, i % 4, rng) for i, im in enumerate(ref_imgs)]
+        # Clean-HUD AAA positive augmentation: realistic corner quest card + compass
+        # pill + selector pill composited onto real NAS AAA frames, center 70% viewport
+        # left completely unobstructed. Doubles the positive set so Head 6 learns
+        # "AAA clean HUD" instead of "absolutely no UI elements".
+        ux_hud_aug_imgs = [augment_frame_clean_hud(im, i % 4, rng) for i, im in enumerate(ref_imgs)]
 
-        all_static = ref_imgs + defect_imgs + ux_bad_imgs
+        all_static = ref_imgs + defect_imgs + ux_bad_imgs + ux_hud_aug_imgs
         n_ref = len(ref_imgs)
         dino_static = embed_dinov2(all_static)
         dino_clean = np.asarray([l2_normalize(e) for e in dino_static[:n_ref]], dtype=np.float32)
         dino_def = np.asarray([l2_normalize(e) for e in dino_static[n_ref:2 * n_ref]], dtype=np.float32)
-        dino_uxb = np.asarray([l2_normalize(e) for e in dino_static[2 * n_ref:]], dtype=np.float32)
+        dino_uxb = np.asarray([l2_normalize(e) for e in dino_static[2 * n_ref:3 * n_ref]], dtype=np.float32)
+        dino_uxa = np.asarray([l2_normalize(e) for e in dino_static[3 * n_ref:]], dtype=np.float32)
 
         # Head 3: 3D Spatial & Craft Defect Detector
         st_clean_3d = np.asarray([extract_3d_craft_stats(im) for im in ref_imgs], dtype=np.float32)
@@ -1255,17 +1435,32 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         }
 
         # Head 6: UX Legibility & 3s Player Affordance
+        # Positives (1.0): original clean NAS AAA ref frames AND clean-HUD augmented
+        #   NAS AAA frames. Hard negatives (0.0): degrade_frame_ux_hud (colliding
+        #   bottom pills, >45% dark modal occluder, washed-out grey banners, center
+        #   clutter box) AND double-stacked colliding-banner composites, so the head
+        #   separates AAA clean HUD from broken/occluded HUD.
         t6 = time.perf_counter()
+        ux_stack_imgs = [
+            degrade_frame_ux_hud(ux_bad_imgs[i], 2, rng) for i in range(len(ux_bad_imgs))
+        ]
         st_clean_ux = np.asarray([extract_hud_affordance_stats(im) for im in ref_imgs], dtype=np.float32)
+        st_uxa_ux = np.asarray([extract_hud_affordance_stats(im) for im in ux_hud_aug_imgs], dtype=np.float32)
         st_bad_ux = np.asarray([extract_hud_affordance_stats(im) for im in ux_bad_imgs], dtype=np.float32)
+        st_stack_ux = np.asarray([extract_hud_affordance_stats(im) for im in ux_stack_imgs], dtype=np.float32)
         x6 = np.concatenate([
             np.concatenate([dino_clean, st_clean_ux], axis=1),
+            np.concatenate([dino_uxa, st_uxa_ux], axis=1),
             np.concatenate([dino_uxb, st_bad_ux], axis=1),
+            np.concatenate([dino_uxb, st_stack_ux], axis=1),
         ], axis=0)
-        y6 = np.array([1.0] * n_ref + [0.0] * n_ref, dtype=np.float32)
+        y6 = np.array(
+            [1.0] * (2 * n_ref) + [0.0] * (2 * n_ref),
+            dtype=np.float32,
+        )
         h6 = build_head("ux_affordance_head.pt", x6.shape[1])
         auc6, acc6, m6, s6, ntr6, nva6 = _train_binary_head(
-            h6, x6, y6, epochs=80, lr=1e-3, weight_decay=2e-2, seed=34)
+            h6, x6, y6, epochs=100, lr=1.5e-3, weight_decay=1e-2, seed=34)
         p6 = model_dir / "ux_affordance_head.pt"
         torch.save({
             "state_dict": h6.state_dict(), "input_dim": int(x6.shape[1]), "hidden": 256,
@@ -1651,6 +1846,9 @@ def _self_test() -> bool:
     print("[self-test] Running fast CPU-only tests for 6-head neural critics v3...")
     rng = np.random.default_rng(7)
 
+    # 0. Synthetic RGB frame reused by all architecture checks
+    base = (rng.integers(40, 210, size=(128, 128, 3))).astype(np.uint8)
+
     # 1. Forward passes for all 6 real-dimension architectures
     for fname, dim, desc, hidden, in_dim, _ in HEADS:
         hd = build_head(fname, in_dim, hidden)
@@ -1661,8 +1859,75 @@ def _self_test() -> bool:
         assert out.shape == (4, 1), f"Bad output shape for {fname}: {out.shape}"
         assert bool((out >= 0.0).all() and (out <= 1.0).all()), f"Output out of [0,1] for {fname}"
 
+    # 1b. Verify upgraded Head 2 & Head 6 architectures + discriminative training
+    h2 = build_head("av_sync_head.pt", 1542)
+    assert isinstance(h2, DualTowerAVHead), "av_sync_head.pt must build DualTowerAVHead"
+    h6 = build_head("ux_affordance_head.pt", 1032)
+    assert isinstance(h6, DualBranchUXHead), "ux_affordance_head.pt must build DualBranchUXHead"
+    x_av = torch.randn(8, 1542)
+    x_ux = torch.randn(8, 1032)
+    for hd, xx in ((h2, x_av), (h6, x_ux)):
+        with torch.no_grad():
+            o = hd(xx)
+        assert o.shape == (8, 1) and bool((o >= 0.0).all() and (o <= 1.0).all()), "New head output shape/range broken"
+    # DualTowerAVHead internal consistency: explicit cross-modal cosine + product fusion
+    _v = x_av[:, :1024]; _a = x_av[:, 1024:1536]
+    _zv = h2.v_proj(_v); _zv = _zv / (_zv.norm(dim=-1, keepdim=True) + 1e-6)
+    _za = h2.a_proj(_a); _za = _za / (_za.norm(dim=-1, keepdim=True) + 1e-6)
+    _cos = (_zv * _za).sum(dim=-1, keepdim=True)
+    assert _cos.shape == (8, 1) and bool((_cos.abs() <= 1.0).all()), "cos_va out of range"
+    # Trainability roundtrip: aligned pairs vs swapped/beep audio must separate (AUC >= 0.85)
+    n_rt = 24
+    ev = torch.nn.functional.normalize(torch.randn(n_rt, 1024), dim=-1)
+    ea = torch.nn.functional.normalize(torch.randn(n_rt, 512), dim=-1)
+    rows_rt, ys_rt = [], []
+    for i in range(n_rt):
+        st_ok = torch.tensor(extract_audio_visual_stats(base, np.sin(np.linspace(0, 80, 4800)).astype(np.float32)))
+        st_bad = torch.tensor(extract_audio_visual_stats(base, harsh_beep_wav(0.1, 4800, rng)))
+        rows_rt.append(torch.cat([ev[i], ea[i], st_ok])); ys_rt.append(1.0)
+        rows_rt.append(torch.cat([ev[i], ea[(i + 1) % n_rt], st_bad])); ys_rt.append(0.0)
+    x_rt = torch.stack(rows_rt)
+    y_rt = torch.tensor(ys_rt)
+    h2t = build_head("av_sync_head.pt", 1542)
+    auc_rt, _, _, _, _, _ = _train_binary_head(h2t, x_rt.numpy(), y_rt.numpy(), epochs=60, lr=2e-3, seed=7)
+    assert auc_rt >= 0.85, f"DualTowerAVHead AV-sync AUC {auc_rt:.3f} < 0.85"
+
+    # augment_frame_clean_hud: renders HUD widgets but leaves center 70% crisp
+    hud_aug = augment_frame_clean_hud(base, 0, rng)
+    assert hud_aug.shape == base.shape and hud_aug.dtype == np.uint8
+    assert not np.array_equal(hud_aug, base), "augment_frame_clean_hud produced no visible HUD change"
+    hh, ww = base.shape[:2]
+    cx0, cx1 = int(0.15 * ww), int(0.85 * ww)
+    cy0, cy1 = int(0.15 * hh), int(0.85 * hh)
+    center_ref = base[cy0:cy1, cx0:cx1].astype(np.int16)
+    center_aug = hud_aug[cy0:cy1, cx0:cx1].astype(np.int16)
+    center_max_dev = int(np.abs(center_aug - center_ref).max())
+    assert center_max_dev <= 2, f"Clean-HUD aug touched center viewport (max dev {center_max_dev} > 2)"
+
+    # DualBranchUXHead trainability: clean frames vs degraded HUD frames separate
+    # (use smooth low-freq frames so stats are non-degenerate and non-constant)
+    yy, xx = np.mgrid[0:128, 0:128].astype(np.float32)
+    smooth = np.clip(
+        120 + 60 * np.sin(xx / 9.0) * np.cos(yy / 11.0) + 40 * np.sin((xx + yy) / 23.0),
+        0, 255).astype(np.uint8)
+    base_ux = np.stack([smooth, smooth, smooth], axis=-1)
+    rows_ux, ys_ux = [], []
+    clean_f = [jitter_frame_domain(base_ux, rng) for _ in range(12)]
+    bad_f = [degrade_frame_ux_hud(base_ux, m, rng) for m in (0, 1, 2, 3)]
+    bad_f = bad_f * 3
+    for i in range(12):
+        st_ok = torch.tensor(extract_hud_affordance_stats(clean_f[i]))
+        st_bad = torch.tensor(extract_hud_affordance_stats(bad_f[i]))
+        v = torch.tensor(rng.standard_normal(1024).astype(np.float32) * 0.05)
+        rows_ux.append(torch.cat([v, st_ok])); ys_ux.append(1.0)
+        rows_ux.append(torch.cat([v, st_bad])); ys_ux.append(0.0)
+    x_ux_rt = torch.stack(rows_ux)
+    h6t = build_head("ux_affordance_head.pt", 1032)
+    auc_ux_rt, _, _, _, _, _ = _train_binary_head(
+        h6t, x_ux_rt.numpy(), torch.tensor(ys_ux).numpy(), epochs=100, lr=1.5e-2, seed=7)
+    assert auc_ux_rt >= 0.85, f"DualBranchUXHead UX AUC {auc_ux_rt:.3f} < 0.85"
+
     # 2. Pure feature extractors + degradations on synthetic RGB frames
-    base = (rng.integers(40, 210, size=(128, 128, 3))).astype(np.uint8)
     clip = [np.roll(base, i * 3, axis=1) for i in range(4)]
     assert extract_clip_kinematics(clip).shape == (8,)
     assert extract_clip_kinematics(degrade_clip_motion(clip, 0, rng))[3] >= 0.3
