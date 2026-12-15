@@ -10368,7 +10368,7 @@ def make_handler(engine: FusenRouterEngine):
                     if _cpath == "/v1/cereworld/construct/start":
                         from cereworld_matrix_creator_studio import MatrixCreatorStudioStore  # type: ignore[import-not-found]
                         _res = MatrixCreatorStudioStore().start_session(str(_body.get("owner_id", "cklaus")))
-                        self._send(int(_res.get("status", 200)), "application/json", json.dumps(_res).encode("utf-8"))
+                        self._send(_res.get('status') if isinstance(_res.get('status'), int) else (200 if _res.get('ok', True) else 400), "application/json", json.dumps(_res).encode("utf-8"))
                     elif _cpath == "/v1/cereworld/construct/reply":
                         from cereworld_matrix_creator_studio import MatrixCreatorStudioStore  # type: ignore[import-not-found]
                         _sid = str(_body.get("session_id") or "")
@@ -10378,7 +10378,7 @@ def make_handler(engine: FusenRouterEngine):
                             self._send(400, "application/json", json.dumps({"error": "session_id required"}).encode("utf-8"))
                             return
                         _res = MatrixCreatorStudioStore().reply(_sid, _msg, use_llm=_use_llm)
-                        self._send(int(_res.get("status", 200)), "application/json", json.dumps(_res).encode("utf-8"))
+                        self._send(_res.get('status') if isinstance(_res.get('status'), int) else (200 if _res.get('ok', True) else 400), "application/json", json.dumps(_res).encode("utf-8"))
                     elif _cpath == "/v1/cereworld/construct/build":
                         from cereworld_matrix_creator_studio import MatrixCreatorStudioStore  # type: ignore[import-not-found]
                         _sid = str(_body.get("session_id") or "")
@@ -10390,7 +10390,7 @@ def make_handler(engine: FusenRouterEngine):
                             overrides=_body.get("overrides") if isinstance(_body.get("overrides"), dict) else None,
                             sync=bool(_body.get("sync", False)),
                         )
-                        self._send(int(_res.get("status", 200)), "application/json", json.dumps(_res).encode("utf-8"))
+                        self._send(_res.get('status') if isinstance(_res.get('status'), int) else (200 if _res.get('ok', True) else 400), "application/json", json.dumps(_res).encode("utf-8"))
                     elif _cpath == "/v1/cereworld/godmode/playtest-gates":
                         from cereworld_matrix_creator_studio import MatrixCreatorStudioStore  # type: ignore[import-not-found]
                         _store = MatrixCreatorStudioStore()
@@ -10407,7 +10407,7 @@ def make_handler(engine: FusenRouterEngine):
                         else:
                             self._send(400, "application/json", json.dumps({"error": f"unknown playtest-gates op: {_op}"}).encode("utf-8"))
                             return
-                        self._send(int(_res.get("status", 200)), "application/json", json.dumps(_res).encode("utf-8"))
+                        self._send(_res.get('status') if isinstance(_res.get('status'), int) else (200 if _res.get('ok', True) else 400), "application/json", json.dumps(_res).encode("utf-8"))
                     else:
                         self._send(404, "application/json", json.dumps({"error": f"unknown construct path: {_cpath}"}).encode("utf-8"))
                 except (PermissionError, ValueError) as exc:
