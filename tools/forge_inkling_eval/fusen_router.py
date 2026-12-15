@@ -8709,6 +8709,41 @@ def make_handler(engine: FusenRouterEngine):
                     }).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"cereworld/voice/codeswitch-status: {exc}"}).encode("utf-8"))
+            elif urllib.parse.urlsplit(self.path).path.startswith("/v1/cereworld/analytics/"):
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_spatial_analytics_engine import SpatialAnalyticsStore
+                    _split = urllib.parse.urlsplit(self.path)
+                    _qs = urllib.parse.parse_qs(_split.query)
+                    _store = SpatialAnalyticsStore()
+                    _p = _split.path
+                    if _p == "/v1/cereworld/analytics/heatmap":
+                        _wid = _qs.get("world_id", ["default"])[0]
+                        _cell = float(_qs.get("cell_size_m", ["4.0"])[0])
+                        self._send(200, "application/json", json.dumps(_store.compute_spatial_heatmap(_wid, cell_size_m=_cell)).encode("utf-8"))
+                    elif _p == "/v1/cereworld/analytics/funnel":
+                        _wid = _qs.get("world_id", ["default"])[0]
+                        self._send(200, "application/json", json.dumps(_store.compute_funnel(_wid)).encode("utf-8"))
+                    elif _p == "/v1/cereworld/analytics/retention":
+                        _wid = _qs.get("world_id", ["default"])[0]
+                        self._send(200, "application/json", json.dumps(_store.compute_retention(_wid)).encode("utf-8"))
+                    elif _p == "/v1/cereworld/analytics/replays":
+                        _wid = _qs.get("world_id", ["default"])[0]
+                        _filt = _qs.get("filter_event", [""])[0] or None
+                        _lim = int(_qs.get("limit", ["50"])[0])
+                        self._send(200, "application/json", json.dumps(_store.list_replays(_wid, filter_event=_filt, limit=_lim)).encode("utf-8"))
+                    elif _p == "/v1/cereworld/analytics/replay":
+                        _wid = _qs.get("world_id", ["default"])[0]
+                        _sid = _qs.get("session_id", [""])[0]
+                        _rep = _store.load_flight_replay(_wid, _sid)
+                        self._send(200, "application/json", json.dumps(_rep).encode("utf-8"))
+                    elif _p == "/v1/cereworld/analytics/experiments":
+                        _wid = _qs.get("world_id", ["default"])[0]
+                        self._send(200, "application/json", json.dumps(_store.list_experiments(_wid)).encode("utf-8"))
+                    else:
+                        self._send(404, "application/json", b'{"error":"analytics_not_found"}')
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"analytics: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/cyber/status":
                 try:
                     _ensure_omniworld_path()
@@ -9343,6 +9378,48 @@ def make_handler(engine: FusenRouterEngine):
                     return
                 code, ctype_out, raw_out, extra = engine.handle_audio_speech(body, in_hdrs)
                 self._send(code, ctype_out, raw_out, extra)
+                return
+
+            if self.path == "/v1/cereworld/analytics/ingest":
+                if length > 4_194_304:
+                    self._send(413, "application/json", b'{"error":"payload_too_large"}')
+                    return
+                raw_in = self.rfile.read(length)
+                try:
+                    data = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_spatial_analytics_engine import SpatialAnalyticsStore
+                    _store = SpatialAnalyticsStore()
+                    _wid = str(data.get("world_id", "default"))
+                    _sid = str(data.get("session_id", "anon"))
+                    _pid = str(data.get("player_id", "anon"))
+                    _opt_out = bool(data.get("opt_out", False))
+                    _events = data.get("events")
+                    _frames = data.get("frames")
+                    _receipt: dict[str, Any] = {"ok": True}
+                    if _events and isinstance(_events, list):
+                        _receipt["ingest"] = _store.ingest_events(
+                            world_id=_wid,
+                            session_id=_sid,
+                            player_id=_pid,
+                            events=_events,
+                            opt_out=_opt_out,
+                        )
+                    if _frames and isinstance(_frames, list):
+                        _receipt["flight"] = _store.record_flight_frames(
+                            world_id=_wid,
+                            session_id=_sid,
+                            player_id=_pid,
+                            frames=_frames,
+                            opt_out=_opt_out,
+                        )
+                    self._send(200, "application/json", json.dumps(_receipt).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"analytics/ingest: {exc}"}).encode("utf-8"))
                 return
 
             if self.path in (
