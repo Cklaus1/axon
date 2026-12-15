@@ -9008,6 +9008,428 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     _idx_gm = _base_js.rfind(_marker_gm)
     if _idx_gm != -1:
         _base_js = _base_js[:_idx_gm] + _god_mode_hook + _base_js[_idx_gm:]
+    _living_avatar_hook = r"""
+// ─── Beyond-AAA Living Avatar Pack (Auto-LOD + Neural PD/IK + 52-ARKit Face/Webcam/Voice VC) ───
+(function(){
+  if (window.__cereLivingAvatar) return;
+  var ARKIT_52 = [
+    'eyeBlinkLeft','eyeLookDownLeft','eyeLookInLeft','eyeLookOutLeft','eyeLookUpLeft',
+    'eyeSquintLeft','eyeWideLeft','eyeBlinkRight','eyeLookDownRight','eyeLookInRight',
+    'eyeLookOutRight','eyeLookUpRight','eyeSquintRight','eyeWideRight',
+    'jawForward','jawLeft','jawRight','jawOpen',
+    'mouthClose','mouthFunnel','mouthPucker','mouthLeft','mouthRight',
+    'mouthSmileLeft','mouthSmileRight','mouthFrownLeft','mouthFrownRight',
+    'mouthDimpleLeft','mouthDimpleRight','mouthStretchLeft','mouthStretchRight',
+    'mouthRollLower','mouthRollUpper','mouthShrugLower','mouthShrugUpper',
+    'mouthPressLeft','mouthPressRight','mouthLowerDownLeft','mouthLowerDownRight',
+    'mouthUpperUpLeft','mouthUpperUpRight',
+    'browDownLeft','browDownRight','browInnerUp','browOuterUpLeft','browOuterUpRight',
+    'cheekPuff','cheekSquintLeft','cheekSquintRight',
+    'noseSneerLeft','noseSneerRight','tongueOut'
+  ];
+  var TIER_ORDER = ['tier0_ultra','tier1_high','tier2_mobile'];
+  var _state = {
+    gpuRenderer: 'unknown',
+    isMobile: /Android|iPhone|iPad|iPod|Mobile/i.test((typeof navigator !== 'undefined' && navigator.userAgent) || ''),
+    activeTier: 'tier1_high',
+    watchdogDowngrades: 0,
+    rollingFps: 60.0,
+    lowFpsStreak: 0,
+    manifest: null,
+    affective: { curiosity: 0.25, frustration: 0.0, boredom: 0.0, flow: 0.5, narrative: 0.25 },
+    simTime: 1.37,
+    pdAngles: { spinePitch: 0, headPitch: 0, hipSway: 0 },
+    pdVels: { spinePitch: 0, headPitch: 0, hipSway: 0 },
+    nextBlinkS: 1.9,
+    blendshapes: {},
+    gazeXY: [0, 0],
+    webcamActive: false,
+    webcamStream: null,
+    webcamTimer: null,
+    webcamWeights: null,
+    voiceVcActive: false,
+    voiceVcId: 'cw_voice_001',
+    voiceVcBiome: 'clean',
+    voiceAudioCtx: null,
+    voiceMicStream: null
+  };
+  for (var ai = 0; ai < ARKIT_52.length; ai++) { _state.blendshapes[ARKIT_52[ai]] = 0.0; }
+
+  function _clamp01(v){ return v <= 0 ? 0 : (v >= 1 ? 1 : v); }
+
+  function detectGpuTier(){
+    var renderer = 'unknown';
+    try {
+      var c = document.getElementById('canvas') || document.createElement('canvas');
+      var gl = c.getContext('webgl2') || c.getContext('webgl');
+      if (gl) {
+        var ext = gl.getExtension('WEBGL_debug_renderer_info');
+        if (ext) { renderer = String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || 'unknown'); }
+      }
+    } catch(e){}
+    _state.gpuRenderer = renderer;
+    var low = renderer.toLowerCase();
+    if (_state.isMobile || /adreno|mali|powervr|intel uhd|intel hd|intel iris|swiftshader|llvmpipe/.test(low)) {
+      _state.activeTier = 'tier2_mobile';
+    } else if (/rtx 4080|rtx 4090|rtx 5080|rtx 5090|rtx 6000|rtx pro 6000|rx 7900|rx 9070|m3 max|m4 max|blackwell/.test(low)) {
+      _state.activeTier = 'tier0_ultra';
+    } else {
+      _state.activeTier = 'tier1_high';
+    }
+    return { tier: _state.activeTier, gpuRenderer: _state.gpuRenderer, isMobile: _state.isMobile };
+  }
+
+  async function loadManifest(){
+    detectGpuTier();
+    try {
+      var url = '/v1/cereworld/avatar/lod-manifest?gpu=' + encodeURIComponent(_state.gpuRenderer)
+        + '&mobile=' + (_state.isMobile ? '1' : '0')
+        + '&fps=' + encodeURIComponent(String(Math.round(_state.rollingFps)));
+      var r = await fetch(url);
+      if (r.ok) {
+        var d = await r.json();
+        _state.manifest = d.manifest || null;
+        if (d.selection && d.selection.selected_tier) { _state.activeTier = d.selection.selected_tier; }
+      }
+    } catch(e){}
+    return { activeTier: _state.activeTier, manifestLoaded: !!_state.manifest };
+  }
+
+  function reportFrameFps(fps){
+    var f = Number(fps);
+    if (!isFinite(f) || f <= 0) return _state.activeTier;
+    _state.rollingFps = 0.9 * _state.rollingFps + 0.1 * f;
+    if (_state.rollingFps < 30.0) {
+      _state.lowFpsStreak += 1;
+      if (_state.lowFpsStreak >= 30) {
+        var idx = TIER_ORDER.indexOf(_state.activeTier);
+        if (idx >= 0 && idx < TIER_ORDER.length - 1) {
+          _state.activeTier = TIER_ORDER[idx + 1];
+          _state.watchdogDowngrades += 1;
+        }
+        _state.lowFpsStreak = 0;
+      }
+    } else {
+      _state.lowFpsStreak = Math.max(0, _state.lowFpsStreak - 2);
+    }
+    return _state.activeTier;
+  }
+
+  function setAffectiveState(aff){
+    if (!aff || typeof aff !== 'object') return _state.affective;
+    var keys = ['curiosity','frustration','boredom','flow','narrative'];
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      if (typeof aff[k] === 'number' && isFinite(aff[k])) {
+        _state.affective[k] = Math.max(-1.0, Math.min(1.0, aff[k]));
+      }
+    }
+    return _state.affective;
+  }
+
+  function stepOrganicSkeleton(dt, velocity, slopeRad){
+    var stepDt = Math.max(0.001, Math.min(Number(dt) || (1 / 60), 1 / 30));
+    _state.simTime += stepDt;
+    var t = _state.simTime;
+    var v = Number(velocity) || 0.0;
+    var sl = Number(slopeRad) || 0.0;
+    var aff = _state.affective;
+
+    var driftSpine = 0.0045 * Math.sin(t * 1.13) + 0.0025 * Math.cos(t * 2.71828);
+    var driftHead = 0.005 * Math.sin(t * 1.47 + 0.8) + 0.002 * Math.cos(t * 3.14159);
+    var driftHip = 0.004 * Math.sin(t * 1.91 + 1.4);
+
+    var targets = {
+      spinePitch: -0.11 * aff.frustration + 0.05 * sl + 0.03 * aff.flow + driftSpine,
+      headPitch: 0.10 * aff.curiosity - 0.05 * aff.frustration + 0.04 * aff.narrative + driftHead,
+      hipSway: 0.03 * Math.sin(t * 3.6) * Math.min(1.5, Math.abs(v)) + driftHip
+    };
+
+    var k = 180.0, c = 26.8;
+    var pKeys = ['spinePitch','headPitch','hipSway'];
+    for (var i = 0; i < pKeys.length; i++) {
+      var pk = pKeys[i];
+      var acc = k * (targets[pk] - _state.pdAngles[pk]) - c * _state.pdVels[pk];
+      _state.pdVels[pk] = Math.max(-16, Math.min(16, _state.pdVels[pk] + acc * stepDt));
+      _state.pdAngles[pk] = Math.max(-1.5, Math.min(1.5, _state.pdAngles[pk] + _state.pdVels[pk] * stepDt));
+    }
+
+    // 2-bone analytical foot IK knee bend for sloped ground (thigh=0.45, shin=0.45)
+    var legLen = 0.45;
+    var d = Math.max(0.18, Math.min(0.899, 0.80 - Math.abs(Math.sin(sl)) * 0.14));
+    var cosKnee = Math.max(-1, Math.min(1, (2 * legLen * legLen - d * d) / (2 * legLen * legLen)));
+    var footIkKneeBend = Math.PI - Math.acos(cosKnee);
+    var organicBreath = 0.014 * Math.sin(t * (1.85 + Math.max(0, aff.frustration) * 0.7));
+
+    try {
+      if (typeof playerGroup !== 'undefined' && playerGroup && playerGroup.rotation) {
+        playerGroup.rotation.x = _state.pdAngles.spinePitch * 0.35;
+        playerGroup.rotation.z = _state.pdAngles.hipSway * 0.4;
+      }
+    } catch(e){}
+
+    return {
+      spinePitch: _state.pdAngles.spinePitch,
+      headPitch: _state.pdAngles.headPitch,
+      hipSway: _state.pdAngles.hipSway,
+      footIkKneeBend: footIkKneeBend,
+      organicBreath: organicBreath
+    };
+  }
+
+  function computeFaceBlendshapes(dt, speechAmp, viseme, lookX, lookY){
+    var stepDt = Math.max(0.0, Number(dt) || (1 / 60));
+    _state.simTime += stepDt;
+    var t = _state.simTime;
+    var w = {};
+    for (var i = 0; i < ARKIT_52.length; i++) { w[ARKIT_52[i]] = 0.0; }
+
+    var c = _clamp01(_state.affective.curiosity);
+    var f = _clamp01(_state.affective.frustration);
+    var b = _clamp01(_state.affective.boredom);
+    var fl = _clamp01(_state.affective.flow);
+    var na = _clamp01(_state.affective.narrative);
+    var amp = _clamp01(Number(speechAmp) || 0.0);
+
+    w.browInnerUp = _clamp01(0.65 * c + 0.25 * na);
+    w.browOuterUpLeft = _clamp01(0.55 * c + 0.15 * na);
+    w.browOuterUpRight = _clamp01(0.55 * c + 0.15 * na);
+    w.eyeWideLeft = _clamp01(0.50 * c + 0.18 * fl);
+    w.eyeWideRight = _clamp01(0.50 * c + 0.18 * fl);
+    w.browDownLeft = _clamp01(0.75 * f + 0.15 * b);
+    w.browDownRight = _clamp01(0.75 * f + 0.15 * b);
+    w.noseSneerLeft = _clamp01(0.45 * f);
+    w.noseSneerRight = _clamp01(0.45 * f);
+    w.mouthFrownLeft = _clamp01(0.62 * f + 0.20 * b);
+    w.mouthFrownRight = _clamp01(0.62 * f + 0.20 * b);
+    var smile = _clamp01(0.58 * fl + 0.30 * c + 0.22 * na - 0.35 * f);
+    w.mouthSmileLeft = smile;
+    w.mouthSmileRight = smile;
+    w.cheekSquintLeft = _clamp01(0.55 * smile);
+    w.cheekSquintRight = _clamp01(0.55 * smile);
+
+    var blink = 0.0;
+    if (t >= _state.nextBlinkS) {
+      var el = t - _state.nextBlinkS;
+      if (el < 0.16) { blink = Math.sin(Math.PI * (el / 0.16)); }
+      else { _state.nextBlinkS = t + Math.max(1.5, 3.3 * (1 - 0.25 * f + 0.2 * fl)); }
+    }
+    w.eyeBlinkLeft = _clamp01(Math.max(blink, 0.25 * b));
+    w.eyeBlinkRight = w.eyeBlinkLeft;
+
+    var gx = Math.max(-1, Math.min(1, (Number(lookX) || 0) + 0.03 * Math.sin(t * 3.17)));
+    var gy = Math.max(-1, Math.min(1, (Number(lookY) || 0) + 0.02 * Math.cos(t * 2.31)));
+    _state.gazeXY = [gx, gy];
+    if (gx >= 0) { w.eyeLookOutRight = _clamp01(gx); w.eyeLookInLeft = _clamp01(gx); }
+    else { w.eyeLookOutLeft = _clamp01(-gx); w.eyeLookInRight = _clamp01(-gx); }
+    if (gy >= 0) { w.eyeLookUpLeft = _clamp01(gy); w.eyeLookUpRight = _clamp01(gy); }
+    else { w.eyeLookDownLeft = _clamp01(-gy); w.eyeLookDownRight = _clamp01(-gy); }
+
+    var vLow = String(viseme || 'sil').toLowerCase();
+    if (amp > 0.02) {
+      w.jawOpen = _clamp01(amp * (vLow === 'aa' || vLow === 'oh' ? 0.78 : 0.48));
+      if (vLow === 'oh' || vLow === 'oo') { w.mouthFunnel = _clamp01(amp * 0.7); w.mouthPucker = _clamp01(amp * 0.6); }
+      else if (vLow === 'ee') { w.mouthStretchLeft = _clamp01(amp * 0.65); w.mouthStretchRight = _clamp01(amp * 0.65); }
+      else if (vLow === 'pp' || vLow === 'mm') { w.mouthClose = _clamp01(amp * 0.85); w.jawOpen = _clamp01(amp * 0.1); }
+    }
+
+    if (_state.webcamActive && _state.webcamWeights) {
+      var wkKeys = Object.keys(_state.webcamWeights);
+      for (var j = 0; j < wkKeys.length; j++) {
+        var wk = wkKeys[j];
+        if (Object.prototype.hasOwnProperty.call(w, wk)) {
+          w[wk] = _clamp01(0.15 * w[wk] + 0.85 * _clamp01(_state.webcamWeights[wk]));
+        }
+      }
+    }
+    _state.blendshapes = w;
+
+    try {
+      if (typeof scene !== 'undefined' && scene && typeof scene.traverse === 'function') {
+        scene.traverse(function(obj){
+          if (obj && obj.morphTargetDictionary && obj.morphTargetInfluences) {
+            var dict = obj.morphTargetDictionary;
+            for (var bi = 0; bi < ARKIT_52.length; bi++) {
+              var bn = ARKIT_52[bi];
+              if (typeof dict[bn] === 'number') { obj.morphTargetInfluences[dict[bn]] = w[bn]; }
+            }
+          }
+        });
+      }
+    } catch(e){}
+    return w;
+  }
+
+  function encodeFace52Bytes(){
+    var out = new Uint8Array(52);
+    for (var i = 0; i < 52; i++) {
+      out[i] = Math.round(_clamp01(_state.blendshapes[ARKIT_52[i]] || 0.0) * 255);
+    }
+    return out;
+  }
+
+  async function startWebcamTracking(){
+    if (_state.webcamActive) return { ok: true, onDeviceOnly: true };
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      return { ok: false, error: 'camera_unavailable', onDeviceOnly: true };
+    }
+    try {
+      var stream = await navigator.mediaDevices.getUserMedia({ video: { width: 320, height: 240 }, audio: false });
+      var video = document.createElement('video');
+      video.srcObject = stream;
+      video.muted = true;
+      video.playsInline = true;
+      await video.play();
+      var off = document.createElement('canvas');
+      off.width = 64; off.height = 48;
+      var ctx = off.getContext('2d', { willReadFrequently: true });
+      _state.webcamStream = stream;
+      _state.webcamActive = true;
+      _state.webcamTimer = setInterval(function(){
+        if (!ctx || video.readyState < 2) return;
+        ctx.drawImage(video, 0, 0, 64, 48);
+        var px = ctx.getImageData(0, 0, 64, 48).data;
+        // 100% on-device luminance ROI heuristics (eyes/mouth/left-right gaze balance; never leaves browser)
+        var eyeLum = 0, mouthLum = 0, leftLum = 0, rightLum = 0;
+        for (var y = 12; y < 22; y++) {
+          for (var x = 16; x < 48; x++) {
+            var idx = (y * 64 + x) * 4;
+            var l = (px[idx] + px[idx+1] + px[idx+2]) / 765;
+            eyeLum += l;
+            if (x < 32) leftLum += l; else rightLum += l;
+          }
+        }
+        for (var my = 30; my < 40; my++) {
+          for (var mx = 22; mx < 42; mx++) {
+            var midx = (my * 64 + mx) * 4;
+            mouthLum += (px[midx] + px[midx+1] + px[midx+2]) / 765;
+          }
+        }
+        var avgEye = eyeLum / 320;
+        var avgMouth = mouthLum / 200;
+        var gazeBias = Math.max(-1, Math.min(1, (rightLum - leftLum) / 64));
+        _state.webcamWeights = {
+          eyeBlinkLeft: _clamp01(1.0 - avgEye * 2.2),
+          eyeBlinkRight: _clamp01(1.0 - avgEye * 2.2),
+          jawOpen: _clamp01((0.45 - avgMouth) * 2.4),
+          eyeLookOutRight: _clamp01(gazeBias),
+          eyeLookInLeft: _clamp01(gazeBias),
+          eyeLookOutLeft: _clamp01(-gazeBias),
+          eyeLookInRight: _clamp01(-gazeBias)
+        };
+      }, 66);
+      return { ok: true, onDeviceOnly: true };
+    } catch(e) {
+      return { ok: false, error: String((e && e.message) || e), onDeviceOnly: true };
+    }
+  }
+
+  function stopWebcamTracking(){
+    if (_state.webcamTimer) { clearInterval(_state.webcamTimer); _state.webcamTimer = null; }
+    if (_state.webcamStream) {
+      try { _state.webcamStream.getTracks().forEach(function(tr){ tr.stop(); }); } catch(e){}
+      _state.webcamStream = null;
+    }
+    _state.webcamActive = false;
+    _state.webcamWeights = null;
+    return { ok: true };
+  }
+
+  async function startVoiceConverter(voiceId, biome){
+    _state.voiceVcId = String(voiceId || 'cw_voice_001');
+    _state.voiceVcBiome = String(biome || 'clean');
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      return { ok: false, error: 'mic_unavailable', voiceId: _state.voiceVcId };
+    }
+    try {
+      var AudioCtx = window.AudioContext || window.webkitAudioContext;
+      var stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      var ctx = new AudioCtx({ latencyHint: 'interactive' });
+      var src = ctx.createMediaStreamSource(stream);
+      var formant = ctx.createBiquadFilter();
+      formant.type = 'peaking';
+      formant.frequency.value = _state.voiceVcBiome === 'cyber_radio_comms' ? 1400 : 950;
+      formant.Q.value = 1.6;
+      formant.gain.value = 4.5;
+      var delay = ctx.createDelay(0.2);
+      delay.delayTime.value = _state.voiceVcBiome === 'sunken_catacombs' ? 0.058 : (_state.voiceVcBiome === 'zen_sanctuary' ? 0.042 : 0.018);
+      var wet = ctx.createGain();
+      wet.gain.value = _state.voiceVcBiome === 'clean' ? 0.0 : 0.28;
+      src.connect(formant);
+      formant.connect(delay);
+      delay.connect(wet);
+      wet.connect(ctx.destination);
+      _state.voiceAudioCtx = ctx;
+      _state.voiceMicStream = stream;
+      _state.voiceVcActive = true;
+      return { ok: true, voiceId: _state.voiceVcId, biome: _state.voiceVcBiome, baseLatencyMs: Math.round((ctx.baseLatency || 0.01) * 1000) };
+    } catch(e) {
+      return { ok: false, error: String((e && e.message) || e), voiceId: _state.voiceVcId };
+    }
+  }
+
+  function stopVoiceConverter(){
+    if (_state.voiceMicStream) {
+      try { _state.voiceMicStream.getTracks().forEach(function(tr){ tr.stop(); }); } catch(e){}
+      _state.voiceMicStream = null;
+    }
+    if (_state.voiceAudioCtx) {
+      try { _state.voiceAudioCtx.close(); } catch(e){}
+      _state.voiceAudioCtx = null;
+    }
+    _state.voiceVcActive = false;
+    return { ok: true };
+  }
+
+  async function convertVoiceClipServer(voiceId, biome, wavB64){
+    var body = { voice_id: String(voiceId || _state.voiceVcId), biome: String(biome || _state.voiceVcBiome) };
+    if (wavB64) { body.wav_b64 = wavB64; }
+    var r = await fetch('/v1/cereworld/avatar/voice-convert', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    return await r.json();
+  }
+
+  detectGpuTier();
+  window.__cereLivingAvatar = {
+    ARKIT_52: ARKIT_52,
+    detectGpuTier: detectGpuTier,
+    loadManifest: loadManifest,
+    reportFrameFps: reportFrameFps,
+    setAffectiveState: setAffectiveState,
+    stepOrganicSkeleton: stepOrganicSkeleton,
+    computeFaceBlendshapes: computeFaceBlendshapes,
+    encodeFace52Bytes: encodeFace52Bytes,
+    startWebcamTracking: startWebcamTracking,
+    stopWebcamTracking: stopWebcamTracking,
+    startVoiceConverter: startVoiceConverter,
+    stopVoiceConverter: stopVoiceConverter,
+    convertVoiceClipServer: convertVoiceClipServer,
+    getStatus: function(){
+      return {
+        gpuRenderer: _state.gpuRenderer,
+        isMobile: _state.isMobile,
+        activeTier: _state.activeTier,
+        watchdogDowngrades: _state.watchdogDowngrades,
+        rollingFps: Math.round(_state.rollingFps * 10) / 10,
+        manifestLoaded: !!_state.manifest,
+        affective: Object.assign({}, _state.affective),
+        arkitCount: ARKIT_52.length,
+        webcamActive: _state.webcamActive,
+        privacyWebcamOnDeviceOnly: true,
+        voiceVcActive: _state.voiceVcActive,
+        voiceVcId: _state.voiceVcId,
+        voiceVcBiome: _state.voiceVcBiome
+      };
+    }
+  };
+})();
+"""
+    _idx_la = _base_js.rfind(_marker_gm)
+    if _idx_la != -1:
+        _base_js = _base_js[:_idx_la] + _living_avatar_hook + _base_js[_idx_la:]
     _gauntlet_dir = Path(__file__).resolve().parent / 'gauntlet_modules'
     _injection = ''
     if _gauntlet_dir.is_dir():
@@ -9108,6 +9530,7 @@ def run_self_test() -> dict[str, Any]:
         "FogExp2",
         "fireflies",
         "__cereWasmBridge",
+        "__cereLivingAvatar",
         "__omniReady",
         "/v1/rpg/world/objects",
     )

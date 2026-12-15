@@ -7864,6 +7864,7 @@ def make_handler(engine: FusenRouterEngine):
             sys.stderr.write(f"[fusen-router] {self.address_string()} - {fmt % args}\n")
 
         def do_GET(self) -> None:
+            _p = urllib.parse.urlsplit(self.path).path
             if self.path == "/favicon.ico":
                 svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='#07101f'/><polygon points='16,4 28,16 16,28 4,16' fill='#2dd4bf'/></svg>"
                 self.send_response(200)
@@ -9667,6 +9668,9 @@ def make_handler(engine: FusenRouterEngine):
                     _voice_id = str(data.get("voice_id", "cw_voice_001"))
                     _biome = data.get("biome") or None
                     _wav_b64 = data.get("wav_b64")
+                    if _wav_b64 is not None and not isinstance(_wav_b64, str):
+                        self._send(400, "application/json", b'{"error":"wav_b64 must be a string"}')
+                        return
                     if _wav_b64:
                         try:
                             _wav_bytes = base64.b64decode(_wav_b64)
