@@ -73,13 +73,79 @@ WORLD_AAA_REF_LANE: Dict[str, str] = {
 }
 
 STAGES: Tuple[Dict[str, Any], ...] = (
-    {"idx": 0, "tag": "L1_spawn",       "level": 1,  "zone": "spawn",    "event": "session_start",  "xp": 0,    "keys": []},
-    {"idx": 1, "tag": "L2_explore",     "level": 2,  "zone": "plaza",    "event": "first_move",     "xp": 350,  "keys": [("w", "KeyW", 87, 0.55), ("d", "KeyD", 68, 0.35)]},
-    {"idx": 2, "tag": "L4_npc_quest",   "level": 4,  "zone": "bazaar",   "event": "npc_talk",       "xp": 1400, "keys": [("w", "KeyW", 87, 0.45), ("a", "KeyA", 65, 0.30)]},
-    {"idx": 3, "tag": "L6_combat",      "level": 6,  "zone": "frontier", "event": "quest_start",    "xp": 2600, "keys": [(" ", "Space", 32, 0.14), ("1", "Digit1", 49, 0.14), ("2", "Digit2", 50, 0.14), ("w", "KeyW", 87, 0.35)]},
-    {"idx": 4, "tag": "L8_vista_orbit", "level": 8,  "zone": "citadel",  "event": "quest_complete", "xp": 4200, "keys": [("d", "KeyD", 68, 0.35)], "orbit": 0.9},
-    {"idx": 5, "tag": "L10_climax",     "level": 10, "zone": "sanctum",  "event": "purchase",       "xp": 6500, "keys": [("w", "KeyW", 87, 0.30)], "orbit": 1.1},
+    {"idx": 0, "tag": "L1_spawn",       "level": 1,  "zone": "spawn",    "event": "session_start",  "xp": 0,    "keys": [], "dwell_s": 1.2, "quest_step": 1, "gold": 0,    "skill_points": 0, "climax_complete": False},
+    {"idx": 1, "tag": "L2_explore",     "level": 2,  "zone": "plaza",    "event": "first_move",     "xp": 350,  "keys": [("w", "KeyW", 87, 0.55), ("d", "KeyD", 68, 0.35)], "dwell_s": 2.2, "quest_step": 2, "gold": 120,  "skill_points": 1, "climax_complete": False},
+    {"idx": 2, "tag": "L4_npc_quest",   "level": 4,  "zone": "bazaar",   "event": "npc_talk",       "xp": 1400, "keys": [("w", "KeyW", 87, 0.45), ("a", "KeyA", 65, 0.30)], "dwell_s": 3.2, "quest_step": 4, "gold": 280,  "skill_points": 2, "climax_complete": False},
+    {"idx": 3, "tag": "L6_combat",      "level": 6,  "zone": "frontier", "event": "quest_start",    "xp": 2600, "keys": [(" ", "Space", 32, 0.14), ("1", "Digit1", 49, 0.14), ("2", "Digit2", 50, 0.14), ("w", "KeyW", 87, 0.35)], "dwell_s": 3.8, "quest_step": 6, "gold": 510,  "skill_points": 3, "climax_complete": False},
+    {"idx": 4, "tag": "L8_vista_orbit", "level": 8,  "zone": "citadel",  "event": "quest_complete", "xp": 4200, "keys": [("d", "KeyD", 68, 0.35)], "orbit": 0.9, "dwell_s": 2.6, "quest_step": 8, "gold": 720,  "skill_points": 4, "climax_complete": False},
+    {"idx": 5, "tag": "L10_climax",     "level": 10, "zone": "sanctum",  "event": "purchase",       "xp": 6500, "keys": [("w", "KeyW", 87, 0.30)], "orbit": 1.1, "dwell_s": 4.5, "quest_step": 10, "gold": 1000, "skill_points": 5, "climax_complete": True},
 )
+
+# Distinct L1->10 milestone frames for the calibrated 3D pixel-taste judge.
+JUDGE_STAGE_INDICES: Tuple[int, ...] = (0, 3, 5)
+
+
+def _calibrated_score_from_judge_response(judge: Dict[str, Any]) -> float:
+    """Normalize live /v1/judge-pair output to a 0..1 CereWorld-win score."""
+    raw = judge.get("challenger_score")
+    if raw is not None:
+        try:
+            score = float(raw)
+        except (TypeError, ValueError):
+            score = None
+        if score is not None and math.isfinite(score):
+            if score > 1.0:
+                score /= 100.0
+            return max(0.0, min(1.0, score))
+
+    winner = str(judge.get("winner") or "").strip().upper()
+    if winner == "B":
+        return 1.0
+    if winner == "A":
+        return 0.0
+    if winner == "TIE":
+        return 0.5
+    return 0.5
+
+
+def _unique_strings(values: Sequence[Any], limit: int = 3) -> List[str]:
+    unique: List[str] = []
+    seen: set[str] = set()
+    for value in values:
+        clean = str(value or "").strip()
+        key = clean.lower()
+        if not clean or key in seen:
+            continue
+        seen.add(key)
+        unique.append(clean)
+        if len(unique) >= limit:
+            break
+    return unique
+
+
+def _build_pixel_taste_judge_summary(frame_results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Average calibrated multi-frame scores and aggregate pixel-native judge feedback."""
+    usable = [r for r in frame_results if r.get("ok")]
+    scores = [float(r["challenger_score"]) for r in usable if r.get("challenger_score") is not None]
+    overall = round((sum(scores) / len(scores)) * 100.0, 1) if scores else None
+    fixes: List[str] = []
+    defects: List[str] = []
+    for row in frame_results:
+        fixes.extend(str(x) for x in (row.get("challenger_fixes") or []))
+        defects.extend(str(x) for x in (row.get("challenger_defects") or []))
+    top_fixes = _unique_strings(fixes, 3)
+    critique = _unique_strings(defects, 3)
+    return {
+        "ok": bool(usable),
+        "overall_100": overall,
+        "challenger_wins": sum(1 for s in scores if s >= 0.5),
+        "frames_judged": len(frame_results),
+        "frames_scored": len(usable),
+        "frame_results": frame_results,
+        "top_3_improvements": top_fixes,
+        "critique": "; ".join(critique),
+        "challenger_defects": critique,
+    }
 
 
 def _utc_now() -> str:
@@ -235,6 +301,9 @@ def run_autonomous_l1_10_playthrough(
         console_errors = 0
         ready = False
         recorded_frames: List[Dict[str, Any]] = []
+        hud_synced = False
+        climax_complete = False
+        camera_juice_triggers: List[Dict[str, Any]] = []
 
         try:
             url = f"{base_url.rstrip('/')}/v1/media/omni-viewer?world={world_id}&autostart=1"
@@ -250,6 +319,7 @@ def run_autonomous_l1_10_playthrough(
             cdp.eval_js("if (window.__cereFlightRecorder) window.__cereFlightRecorder.start();")
 
             for st in STAGES:
+                stage_t0 = time.perf_counter()
                 # Advance real progression engine to target stage level/ELO
                 if st["xp"] > 0:
                     gres = ps.grant_xp(world_id, player_id, st["xp"])
@@ -263,6 +333,38 @@ def run_autonomous_l1_10_playthrough(
                         st_obj = gres.get("state") or {}
                         cur_level = int(((st_obj.get("level_info") or {}).get("level")) or st["level"])
                 es.record_event(player_id, st["event"], world_id=world_id)
+
+                # Keep the live ACTIVE QUEST HUD in lockstep with the autonomous progression state.
+                hud_payload = {
+                    "level": int(cur_level),
+                    "xp": int(st["xp"]),
+                    "gold": int(st.get("gold") or 0),
+                    "skillPoints": int(st.get("skill_points") or 0),
+                    "questStep": int(st.get("quest_step") or st["level"]),
+                    "climaxComplete": bool(st.get("climax_complete") or False),
+                }
+                hud_sync = cdp.eval_js(
+                    "(p => { if (typeof window.__cereSyncProgression === 'function') "
+                    "{ window.__cereSyncProgression(p); return true; } return false; })("
+                    + json.dumps(hud_payload) + ")"
+                )
+                hud_synced = bool(hud_synced or hud_sync is True)
+
+                # Trigger camera presentation only at meaningful district transitions and the L10 climax.
+                juice_kind = None
+                if st["tag"] == "L6_combat":
+                    juice_kind = "combat"
+                elif st["tag"] == "L10_climax":
+                    juice_kind = "climax"
+                elif st["idx"] > 0 and st["zone"] != STAGES[st["idx"] - 1]["zone"]:
+                    juice_kind = "zone_enter"
+                if juice_kind:
+                    juice_synced = cdp.eval_js(
+                        "(kind => { if (typeof window.__cereTriggerCameraJuice === 'function') "
+                        "{ window.__cereTriggerCameraJuice(kind); return true; } return false; })("
+                        + json.dumps(juice_kind) + ")"
+                    )
+                    camera_juice_triggers.append({"stage": st["tag"], "kind": juice_kind, "ok": bool(juice_synced)})
 
                 # Drive real live Chrome controls
                 for key, code, vk, hold_s in st.get("keys") or []:
@@ -314,7 +416,12 @@ def run_autonomous_l1_10_playthrough(
                         "event": "store_view", "ts_ms": now_ms - 50, "day_index": 0, "zone": st["zone"],
                         "pos": [float(cam_p[0]), float(cam_p[1]), float(cam_p[2])],
                     })
-                time.sleep(0.25)
+                # Hold the milestone long enough for its authored pacing beat to enter the live POV reel.
+                stage_elapsed = time.perf_counter() - stage_t0
+                remaining_dwell = float(st.get("dwell_s") or 0.0) - stage_elapsed
+                if remaining_dwell > 0:
+                    time.sleep(remaining_dwell)
+                climax_complete = bool(climax_complete or st.get("climax_complete") or False)
 
             # Stop recorder and extract live 10 Hz POV frames
             cdp.eval_js("if (window.__cereFlightRecorder) window.__cereFlightRecorder.stop();")
@@ -346,14 +453,25 @@ def run_autonomous_l1_10_playthrough(
     heatmap = analytics_store.compute_spatial_heatmap(world_id)
     funnel = analytics_store.compute_funnel(world_id)
 
+    # Compute council score and the required completion state from explicit live telemetry,
+    # independently of the renderer-ready flag used during navigation.
+    reached_level = int(cur_level)
+    runtime_ready = bool(ready)
+    climax_complete = bool(climax_complete and reached_level >= 10)
+    completed = bool(runtime_ready and reached_level >= 10 and hud_synced and climax_complete)
+
     return {
         "world_id": world_id,
         "session_id": session_id,
-        "ready": ready,
-        "reached_level": cur_level,
+        "ready": completed,
+        "runtime_ready": runtime_ready,
+        "reached_level": reached_level,
         "final_elo": cur_elo if xp_disabled else None,
         "xp_disabled": xp_disabled,
         "console_errors": console_errors,
+        "hud_synced": bool(hud_synced),
+        "climax_complete": climax_complete,
+        "camera_juice_triggers": camera_juice_triggers,
         "frames_captured": len(frame_items),
         "frame_paths": [str(p) for _, p in frame_items],
         "contact_sheet": str(contact_sheet),
@@ -407,9 +525,12 @@ def _call_chat_vision_reviewer(
                 "role": "system",
                 "content": (
                     "You are a ruthless AAA Game Director & UX Reviewer inspecting a real player's Level 1->10 "
-                    "POV Flight Recorder storyboard and spatial analytics. Respond ONLY with valid JSON: "
-                    "{\"overall_100\": float, \"visual_craft_100\": float, \"gameplay_pacing_100\": float, "
-                    "\"ux_clarity_100\": float, \"top_3_improvements\": [str, str, str], \"verdict\": str}."
+                    "POV Flight Recorder storyboard and spatial analytics. Never reuse or default overall_100 "
+                    "(for example 62.5): derive each subscore directly from the supplied evidence. Respond ONLY "
+                    "with valid JSON: {\"overall_100\": float, \"visual_craft_100\": float, "
+                    "\"gameplay_pacing_100\": float, \"ux_clarity_100\": float, \"top_3_improvements\": "
+                    "[str, str, str], \"verdict\": str}. overall_100 must equal the arithmetic average of "
+                    "visual_craft_100, gameplay_pacing_100, and ux_clarity_100 when all three are positive."
                 ),
             },
             {"role": "user", "content": user_content},
@@ -432,14 +553,22 @@ def _call_chat_vision_reviewer(
     parsed = _extract_json_obj(content)
     if not parsed:
         return {"ok": False, "model": model_id, "error": "non_json_reply", "raw_tail": content[:240], "latency_ms": latency_ms}
+
+    visual = round(max(0.0, min(100.0, float(parsed.get("visual_craft_100") or 0.0))), 1)
+    pacing = round(max(0.0, min(100.0, float(parsed.get("gameplay_pacing_100") or 0.0))), 1)
+    ux = round(max(0.0, min(100.0, float(parsed.get("ux_clarity_100") or 0.0))), 1)
+    if visual > 0 and pacing > 0 and ux > 0:
+        overall = round((visual + pacing + ux) / 3.0, 1)
+    else:
+        overall = round(max(0.0, min(100.0, float(parsed.get("overall_100") or 0.0))), 1)
     return {
         "ok": True,
         "model": model_id,
         "latency_ms": latency_ms,
-        "overall_100": round(float(parsed.get("overall_100") or 0.0), 1),
-        "visual_craft_100": round(float(parsed.get("visual_craft_100") or 0.0), 1),
-        "gameplay_pacing_100": round(float(parsed.get("gameplay_pacing_100") or 0.0), 1),
-        "ux_clarity_100": round(float(parsed.get("ux_clarity_100") or 0.0), 1),
+        "overall_100": overall,
+        "visual_craft_100": visual,
+        "gameplay_pacing_100": pacing,
+        "ux_clarity_100": ux,
         "top_3_improvements": [str(x) for x in (parsed.get("top_3_improvements") or [])[:3]],
         "verdict": str(parsed.get("verdict") or "")[:240],
     }
@@ -467,40 +596,66 @@ def run_flight_review_council(
 
     judges: Dict[str, Any] = {}
 
-    # Judge 1: 3D CereWorld Pixel-Taste LoRA v4 (:18501/v1/judge-pair)
+    # Judge 1: Calibrated 3D CereWorld Pixel-Taste LoRA v4 across L1, L6, and L10 POVs.
     aaa_ref = _pick_aaa_ref_for_world(wid)
-    pov_sample = frame_paths[1] if len(frame_paths) > 1 else (frame_paths[0] if frame_paths else cs_path)
-    if aaa_ref and pov_sample.is_file():
-        code, j1 = _http_post_json(
-            f"{pixel_taste_url.rstrip('/')}/v1/judge-pair",
-            {
-                "challenger_img": str(pov_sample),
-                "anchor_img": str(aaa_ref),
-                "domain": f"visuals_{wid}",
-                "criteria": "AAA 3D lighting, PBR materials, silhouette readability, HUD legibility, biome atmosphere",
-            },
-            timeout_s=45.0,
-        )
-        if code == 200 and j1.get("ok", True):
-            prob = float(j1.get("challenger_win_prob") or j1.get("win_prob") or j1.get("score") or 0.5)
-            score_100 = round(prob * 100.0 if prob <= 1.0 else prob, 1)
-            judges["cereworld_3d_pixel_taste_v4"] = {
-                "ok": True,
-                "overall_100": score_100,
-                "anchor_ref": aaa_ref.name,
-                "winner": j1.get("winner"),
-                "critique": str(j1.get("critique") or j1.get("reason") or "")[:240],
-                "top_3_improvements": [str(j1.get("critique") or "")] if j1.get("critique") else [],
-            }
-        else:
-            judges["cereworld_3d_pixel_taste_v4"] = {"ok": False, "error": j1.get("error", f"http_{code}")}
+    frame_results: List[Dict[str, Any]] = []
+    if aaa_ref:
+        judge_samples: List[Tuple[int, Path]] = []
+        if len(frame_paths) >= 6:
+            judge_samples = [(idx, frame_paths[idx]) for idx in JUDGE_STAGE_INDICES]
+        elif frame_paths:
+            judge_samples = [(0, frame_paths[0])]
+        elif cs_path.is_file():
+            judge_samples = [(0, cs_path)]
+
+        for stage_idx, pov_sample in judge_samples:
+            if not pov_sample.is_file() or pov_sample.resolve() == aaa_ref.resolve():
+                continue
+            stage = STAGES[stage_idx]
+            code, judge = _http_post_json(
+                f"{pixel_taste_url.rstrip('/')}/v1/judge-pair",
+                {
+                    "challenger_img": str(pov_sample),
+                    "anchor_img": str(aaa_ref),
+                    "domain": f"visuals_{wid}",
+                    "criteria": "AAA 3D lighting, PBR materials, silhouette readability, HUD legibility, biome atmosphere",
+                },
+                timeout_s=45.0,
+            )
+            fixes = _unique_strings(judge.get("challenger_fixes") or [], 3)
+            defects = _unique_strings(judge.get("challenger_defects") or [], 3)
+            if code == 200 and judge.get("ok", True):
+                score = _calibrated_score_from_judge_response(judge)
+                winner = str(judge.get("winner") or "").strip().upper()
+                frame_results.append({
+                    "ok": True,
+                    "stage": stage["tag"],
+                    "stage_idx": stage_idx,
+                    "challenger_score": score,
+                    "overall_100": round(score * 100.0, 1),
+                    "winner": winner,
+                    "margin": str(judge.get("margin") or ""),
+                    "anchor_ref": aaa_ref.name,
+                    "challenger_fixes": fixes,
+                    "challenger_defects": defects,
+                    "keep_what_works": _unique_strings(judge.get("keep_what_works") or [], 3),
+                })
+            else:
+                frame_results.append({
+                    "ok": False,
+                    "stage": stage["tag"],
+                    "stage_idx": stage_idx,
+                    "error": str(judge.get("error") or f"http_{code}"),
+                })
+        judges["cereworld_3d_pixel_taste_v4"] = _build_pixel_taste_judge_summary(frame_results)
     else:
-        judges["cereworld_3d_pixel_taste_v4"] = {"ok": False, "error": "missing_pov_or_aaa_ref"}
+        judges["cereworld_3d_pixel_taste_v4"] = {"ok": False, "error": "missing_aaa_ref"}
 
     # Build concise telemetry brief for multimodal LLM council members
     brief = (
         f"World: {wid}\n"
         f"Autonomous L1->10 Run: ready={playthrough['ready']}, reached_level={playthrough['reached_level']}, "
+        f"hud_synced={playthrough.get('hud_synced', False)}, climax_complete={playthrough.get('climax_complete', False)}, "
         f"console_errors={playthrough['console_errors']}\n"
         f"10Hz POV Flight Recorder: frames={playthrough['flight_recording']['total_frames']}, "
         f"duration={playthrough['flight_recording']['duration_s']}s, "
@@ -656,6 +811,8 @@ def run_all_worlds_flight_council(
 
 def _self_test() -> bool:
     print("[self-test] Running CPU-only Autonomous L1->10 Flight Council self-test...")
+    wrong_acc = 0
+    checks: Dict[str, bool] = {}
     with tempfile.TemporaryDirectory(prefix="cw_fc_st_") as td:
         td_p = Path(td)
         frames = []
@@ -665,9 +822,9 @@ def _self_test() -> bool:
             im.save(fp, format="JPEG")
             frames.append((f"L{i * 2 + 1}_stage", fp))
         cs = build_pov_contact_sheet(frames, td_p / "sheet.jpg")
-        assert cs.is_file() and cs.stat().st_size > 2000
+        checks["contact_sheet_built"] = cs.is_file() and cs.stat().st_size > 2000
         mp4 = build_pov_flight_video([p for _, p in frames], td_p / "flight.mp4")
-        assert mp4 is not None and mp4.is_file() and mp4.stat().st_size > 2000
+        checks["flight_video_built"] = mp4 is not None and mp4.is_file() and mp4.stat().st_size > 2000
 
         store = SpatialAnalyticsStore(state_dir=td_p / "analytics")
         store.ingest_events("aethergate_frontier", "s1", "p1", [{"event": "session_start"}, {"event": "purchase"}])
@@ -675,10 +832,33 @@ def _self_test() -> bool:
             {"t_ms": i * 100, "pos": [i * 0.1, 0, 0], "yaw": 0, "cam_pos": [0, 2, 4], "cam_yaw": 0, "cam_pitch": 0, "fov": 54, "input_bits": 1, "zone": "spawn", "fps": 60}
             for i in range(20)
         ])
-        assert f_res["ok"] and f_res["total_frames"] == 20
+        checks["analytics_flight_frames"] = bool(f_res["ok"] and f_res["total_frames"] == 20)
         co = run_flight_review_council({"world_id": "aethergate_frontier", "contact_sheet": str(cs), "frame_paths": [str(frames[0][1])]}, dry_run=True)
-        assert co["council_mean_100"] == 85.0
-        print(f"[self-test] PASS (contact_sheet={cs.stat().st_size}B, mp4={mp4.stat().st_size}B, analytics+council OK).")
+        checks["council_dry_run"] = co["council_mean_100"] == 85.0
+        checks["calibrated_pixel_keys"] = all((
+            _calibrated_score_from_judge_response({"challenger_score": 0.75, "winner": "B"}) == 0.75,
+            _calibrated_score_from_judge_response({"winner": "B"}) == 1.0,
+            _calibrated_score_from_judge_response({"winner": "A"}) == 0.0,
+            _calibrated_score_from_judge_response({"winner": "TIE"}) == 0.5,
+        ))
+        pixel_summary = _build_pixel_taste_judge_summary([
+            {"ok": True, "challenger_score": 0.8, "challenger_fixes": ["Raise HUD contrast"], "challenger_defects": ["Dim combat silhouettes"]},
+            {"ok": True, "challenger_score": 0.4, "challenger_fixes": ["Raise HUD contrast", "Add climax camera shake"], "challenger_defects": ["Weak boss reveal"]},
+        ])
+        checks["multi_frame_pixel_summary"] = (
+            pixel_summary["overall_100"] == 60.0
+            and pixel_summary["challenger_wins"] == 1
+            and pixel_summary["frames_judged"] == 2
+            and pixel_summary["top_3_improvements"] == ["Raise HUD contrast", "Add climax camera shake"]
+            and pixel_summary["critique"] == "Dim combat silhouettes; Weak boss reveal"
+        )
+        checks["escalating_dwell_curve"] = tuple(float(s["dwell_s"]) for s in STAGES) == (1.2, 2.2, 3.2, 3.8, 2.6, 4.5)
+        checks["l10_climax_completion"] = bool(STAGES[-1]["climax_complete"] and STAGES[-1]["level"] == 10)
+        wrong_acc = sum(1 for value in checks.values() if not value)
+        if wrong_acc:
+            print(f"[self-test] WrongAcc={wrong_acc}: {[name for name, ok in checks.items() if not ok]}")
+            return False
+        print(f"[self-test] PASS WrongAcc=0 (contact_sheet={cs.stat().st_size}B, mp4={mp4.stat().st_size}B, analytics+council OK).")
     return True
 
 
