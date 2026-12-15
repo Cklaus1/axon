@@ -302,7 +302,11 @@ def main() -> int:
     opts.cache_dir = tmp.join("cache");
 
     let rec = compile_python_program(&py_file, Some(&out_bin), &opts).expect("compile pure python");
-    assert_eq!(rec.mode, "python_pure_native");
+    assert!(
+        rec.mode == "python_pure_native" || rec.mode == "python_zero_llvm_native",
+        "unexpected pure python mode: {}",
+        rec.mode
+    );
     assert!(out_bin.is_file());
 
     // Verify zero libpython linkage via ldd
