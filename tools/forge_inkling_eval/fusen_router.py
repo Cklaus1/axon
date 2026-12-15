@@ -8292,12 +8292,33 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "text/html; charset=utf-8", html.encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"worlds/lobby: {exc}"}).encode("utf-8"))
-            elif self.path == "/v1/worlds/lobby.json":
+            elif urllib.parse.urlsplit(self.path).path == "/v1/worlds/lobby.json":
                 try:
                     _ensure_omniworld_path()
                     from cereworld_world_lobby_and_tenants import WorldTenantStore  # type: ignore[import-not-found]
+                    from cereworld_thumbnail_ab_bandit import ThumbnailBanditStore, CORE_WORLDS  # type: ignore[import-not-found]
                     store = WorldTenantStore()
-                    self._send(200, "application/json", json.dumps({"worlds": store.list_lobby_worlds()}).encode("utf-8"))
+                    worlds = store.list_lobby_worlds()
+                    _q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    visitor_id = (_q.get("visitor_id", [""])[0] or "").strip()
+                    if visitor_id:
+                        bstore = ThumbnailBanditStore()
+                        try:
+                            for w in worlds:
+                                wid = w.get("world_id", "")
+                                if wid in CORE_WORLDS:
+                                    pkg = bstore.assign_packaging(wid, visitor_id)
+                                    w["thumbnail_url"] = pkg["thumbnail_url"]
+                                    w["title"] = pkg["title"]
+                                    w["description"] = pkg["description"]
+                                    w["packaging_experiment"] = {
+                                        "thumb_variant": pkg["thumb_variant"],
+                                        "title_variant": pkg["title_variant"],
+                                        "desc_variant": pkg["desc_variant"],
+                                    }
+                        finally:
+                            bstore.close()
+                    self._send(200, "application/json", json.dumps({"worlds": worlds}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"worlds/lobby.json: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/worlds" or self.path == "/v1/worlds/":
@@ -8950,6 +8971,28 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps({"ok": True, "world_id": world, "persona": persona, "recalled": recalled, "session_prompt": prompt, "timeline": summary}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"mel/memory: {exc}"}).encode("utf-8"))
+            elif urllib.parse.urlsplit(self.path).path == "/v1/cereworld/experiments/thumbnails":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_thumbnail_ab_bandit import ThumbnailBanditStore  # type: ignore[import-not-found]
+                    _split = urllib.parse.urlsplit(self.path)
+                    _q = urllib.parse.parse_qs(_split.query)
+                    world = _q.get("world", ["founders_campus"])[0]
+                    visitor_id = _q.get("visitor_id", [""])[0]
+                    bstore = ThumbnailBanditStore()
+                    try:
+                        leaderboard = bstore.get_experiment_leaderboard(world)
+                        assignment = bstore.assign_packaging(world, visitor_id) if visitor_id else None
+                    finally:
+                        bstore.close()
+                    self._send(200, "application/json", json.dumps({
+                        "ok": True,
+                        "world_id": world,
+                        "assignment": assignment,
+                        "leaderboard": leaderboard,
+                    }).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"experiments/thumbnails: {exc}"}).encode("utf-8"))
             elif _p == "/v1/cereworld/godmode/snapshot":
                 try:
                     _ensure_omniworld_path()
@@ -10098,6 +10141,39 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"ok": False, "error": f"lab/action: {exc}"}).encode("utf-8"))
+                return
+
+            if urllib.parse.urlsplit(self.path).path == "/v1/cereworld/experiments/thumbnails/event":
+                try:
+                    if length > 1_048_576:
+                        self._send(413, "application/json", json.dumps({"error": "body too large"}).encode("utf-8"))
+                        return
+                    raw_in = self.rfile.read(length) if length else b"{}"
+                    data = json.loads(raw_in.decode("utf-8") or "{}")
+                    if not isinstance(data, dict):
+                        self._send(400, "application/json", json.dumps({"error": "body must be a JSON object"}).encode("utf-8"))
+                        return
+                    _ensure_omniworld_path()
+                    from cereworld_thumbnail_ab_bandit import ThumbnailBanditStore  # type: ignore[import-not-found]
+                    world_id = str(data.get("world_id", "founders_campus"))
+                    visitor_id = str(data.get("visitor_id", "visitor_1"))
+                    event_type = str(data.get("event_type", "click"))
+                    bstore = ThumbnailBanditStore()
+                    try:
+                        res = bstore.record_packaging_event(world_id, visitor_id, event_type)
+                        lb = bstore.get_experiment_leaderboard(world_id)
+                    except (ValueError, KeyError) as exc:
+                        self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                        return
+                    finally:
+                        bstore.close()
+                    self._send(200, "application/json", json.dumps({
+                        "ok": True,
+                        "event": res,
+                        "winning_packaging": lb["winning_packaging"],
+                    }).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"experiments/thumbnails/event: {exc}"}).encode("utf-8"))
                 return
 
             if urllib.parse.urlsplit(self.path).path.startswith("/v1/cereworld/godmode/"):

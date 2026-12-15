@@ -1015,6 +1015,28 @@ def _compute_remediation_targets(
             "error": str(exc),
         }
 
+    # 15. thumbnail_ab_bandit_70 (70 real thumbnails + AB bandit routing)
+    try:
+        from cereworld_thumbnail_ab_bandit import bench_thumbnail_ab_bandit
+        thumb_res = bench_thumbnail_ab_bandit()
+        passed = bool(thumb_res.get("passed") or thumb_res.get("pass") or thumb_res.get("WrongAcc", 1) == 0)
+        targets["thumbnail_ab_bandit_70"] = {
+            "worlds_passed": 6 if passed else 0,
+            "score_100": float(thumb_res.get("score_100") or (100.0 if passed else 0.0)),
+            "status": "PASS" if passed else "FAIL",
+            "metrics": thumb_res.get("metrics") or {},
+            "checks": thumb_res.get("checks") or {},
+        }
+    except Exception as exc:
+        targets["thumbnail_ab_bandit_70"] = {
+            "worlds_passed": 0,
+            "score_100": 0.0,
+            "status": "FAIL",
+            "metrics": {},
+            "checks": {},
+            "error": str(exc),
+        }
+
     return targets
 
 
@@ -1211,6 +1233,8 @@ def _render_markdown_report(
                 detail = f"score: {t_data.get('score_100')}, worlds_seeded: {len(t_data.get('worlds_seeded') or [])}, co_creator_points: {t_data.get('cocreator_points_verified')}"
             elif t_name == "cinematic_trailer_growth_kit":
                 detail = f"score: {t_data.get('score_100')}, ads: {t_data.get('counts', {}).get('ads', '?')}, trailers: {t_data.get('counts', {}).get('trailers', '?')}"
+            elif t_name == "thumbnail_ab_bandit_70":
+                detail = f"score: {t_data.get('score_100')}, thumbnails: {t_data.get('metrics', {}).get('total_thumbnails', '?')}, dhash_unique_ok: {(t_data.get('metrics', {}) or {}).get('all_unique_dhashes_ok', '?')}"
             else:
                 detail = str(t_data)
             lines.append(f"| {t_name} | {status} | {wp}/6 | {detail} |")
@@ -1400,6 +1424,7 @@ def _run_self_test(out_dir: Path) -> int:
         "onboarding_funnel_l1_to_l3",
         "world_lab_cocreation",
         "cinematic_trailer_growth_kit",
+        "thumbnail_ab_bandit_70",
     }
     assert set(remediation.keys()) == expected_targets, f"missing targets: {expected_targets - set(remediation.keys())}"
     assert remediation["living_avatar_pack"]["score_100"] == 100.0
@@ -1418,6 +1443,8 @@ def _run_self_test(out_dir: Path) -> int:
     assert remediation["world_lab_cocreation"]["status"] == "PASS"
     assert remediation["cinematic_trailer_growth_kit"]["score_100"] == 100.0
     assert remediation["cinematic_trailer_growth_kit"]["status"] == "PASS"
+    assert remediation["thumbnail_ab_bandit_70"]["score_100"] == 100.0
+    assert remediation["thumbnail_ab_bandit_70"]["status"] == "PASS"
 
     report = {
         "schema": SCHEMA,
