@@ -501,6 +501,43 @@ def _build_default_worldpacks() -> dict[str, dict[str, Any]]:
             ],
             "spawn_catalog": ["car", "tower", "portal", "avatar"],
         },
+        {
+            "world_id": "chat_sandbox",
+            "title": "Make New Friends \u2014 Aria\u0027s Social Lounge",
+            "genre": "modern_social_hub",
+            "thumbnail_url": "/v1/media/files/thumb_chat_sandbox.jpg",
+            "description": "Step into Aria\u0027s Social Lounge: a warm, inviting 3D hub for casual conversation and friendship. Wander the sun-drenched Welcome Plaza, sip coffee in the cozy Language Cafe, catch a live set at the Acoustic Amphitheater, or unwind under the stars on the Starlight Pier.",
+            "default_atmos_idx": 0,
+            "atmosphere": ["Golden Lounge", "Starlight Pier", "Cozy Rain Cafe"],
+            "zones": [
+                {"id": "welcome_plaza", "label": "Welcome Plaza", "target": [0, 2.0, 0], "yaw": 0.0, "pitch": 0.22, "dist": 12.0},
+                {"id": "language_cafe", "label": "Language Cafe", "target": [0, 2.0, -14], "yaw": 0.25, "pitch": 0.24, "dist": 13.0},
+                {"id": "acoustic_amphitheater", "label": "Acoustic Amphitheater", "target": [0, 2.0, 14], "yaw": -0.2, "pitch": 0.26, "dist": 14.0},
+                {"id": "starlight_pier", "label": "Starlight Pier", "target": [0, 3.0, 24], "yaw": 0.35, "pitch": 0.28, "dist": 15.0},
+            ],
+            "ui": {
+                "accent": "#a855f7",
+                "panel_bg": "rgba(18,10,30,.86)",
+                "hud_density": "standard",
+                "portrait_engine": "zimage_turbo",
+                "brand_label": "FRIENDS LOUNGE",
+            },
+            "camera_modes": {
+                "allowed": ["3rd_person", "1st_person", "free_orbit"],
+                "default": "3rd_person",
+            },
+            "camera_framing": {"target": [0, 2.0, 0], "yaw": 0.0, "pitch": 0.22, "dist": 12.0},
+            "feature_flags": {
+                **DEFAULT_FEATURE_FLAGS,
+                "vehicle_driving": False,
+                "prompt_bar": True,
+            },
+            "assets": {
+                "mel_hero": "/v1/media/files/nyx_cyber_hero.glb",
+            },
+            "entities": [],
+            "spawn_catalog": ["avatar", "portal", "crystal"],
+        },
     ]
     return {p["world_id"]: validate_worldpack(p) for p in raw_packs}
 
