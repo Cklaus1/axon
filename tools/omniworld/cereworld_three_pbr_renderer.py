@@ -10152,6 +10152,249 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     _idx_onb = _base_js.rfind(_marker_gm)
     if _idx_onb != -1:
         _base_js = _base_js[:_idx_onb] + _onboarding_funnel_hook + _base_js[_idx_onb:]
+    _world_lab_and_polish_hook = r"""
+// ─── Per-World 🧪 World Lab Portal Door (window.__cereWorldLab) & Council Onboarding Polish Pack ───
+(function(){
+  var wid = (typeof _initWorldId === 'string' && _initWorldId) ? _initWorldId : 'aethergate_frontier';
+
+  // ==================== 1. Per-World Lab Portal Door & Co-Creator Drawer ====================
+  if (!window.__cereWorldLab) {
+    var _lab = {
+      open: false,
+      drawer: null,
+      portalSpawned: false,
+      snapshot: null,
+      playerId: 'player_local'
+    };
+
+    function _spawnLabPortal(){
+      try {
+        if (typeof THREE === 'undefined' || typeof scene === 'undefined' || !scene) return;
+        var grp = new THREE.Group();
+        grp.name = 'CereWorldLabPortalDoor';
+        var arch = new THREE.Mesh(
+          new THREE.TorusGeometry(1.5, 0.14, 12, 28, Math.PI),
+          new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 0.55, metalness: 0.7, roughness: 0.2 })
+        );
+        var crystal = new THREE.Mesh(
+          new THREE.OctahedronGeometry(0.42, 0),
+          new THREE.MeshStandardMaterial({ color: 0xfbbf24, emissive: 0xf59e0b, emissiveIntensity: 0.7, metalness: 0.4, roughness: 0.15 })
+        );
+        crystal.position.set(0, 1.45, 0);
+        grp.add(arch);
+        grp.add(crystal);
+        grp.position.set(9.5, 0.2, -5.5);
+        scene.add(grp);
+        _lab.portalSpawned = true;
+      } catch(e){}
+    }
+
+    function _ensureLabDrawer(){
+      if (_lab.drawer) return _lab.drawer;
+      var el = document.createElement('div');
+      el.id = 'cereWorldLabDrawer';
+      el.style.cssText = 'display:none;position:fixed;left:16px;bottom:16px;width:390px;max-height:72vh;overflow:auto;z-index:9550;background:rgba(9,16,32,0.94);border:1px solid rgba(56,189,248,0.5);border-radius:14px;padding:14px;color:#f8fafc;font-family:system-ui,sans-serif;box-shadow:0 16px 40px rgba(0,0,0,0.5);';
+      el.innerHTML = ''
+        + '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">'
+        + '  <strong style="color:#38bdf8;font-size:14px;">World Lab — Upcoming &amp; Co-Creator Board</strong>'
+        + '  <button onclick="window.__cereWorldLab.closeLab()" style="background:none;border:none;color:#94a3b8;font-size:18px;cursor:pointer;">&times;</button>'
+        + '</div>'
+        + '<div style="font-size:11px;color:#94a3b8;margin-bottom:10px;">Vote prototypes (+25 pts) &bull; Trending idea (+50 pts) &bull; Shipped feature (+500 pts + Co-Creator Plaque)</div>'
+        + '<div id="cereWorldLabBody" style="font-size:12px;color:#e2e8f0;">Loading Lab...</div>';
+      document.body.appendChild(el);
+      _lab.drawer = el;
+      return el;
+    }
+
+    function _esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){ return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+
+    function _renderLab(){
+      var body = document.getElementById('cereWorldLabBody');
+      if (!body || !_lab.snapshot) return;
+      var s = _lab.snapshot;
+      var duels = s.prototype_duels || [];
+      var props = s.proposals || [];
+      var board = s.leaderboard || [];
+      var plaques = s.credit_plaques || [];
+      var html = '<div style="margin-bottom:10px;"><strong style="color:#fbbf24;">Upcoming Prototypes (+25 pts)</strong>';
+      for (var i = 0; i < duels.length; i++) {
+        var d = duels[i];
+        html += '<div style="margin-top:6px;padding:6px 8px;background:rgba(255,255,255,0.04);border-radius:8px;">'
+          + '<div>' + _esc(d.title) + '</div>'
+          + '<div style="display:flex;gap:6px;margin-top:4px;">'
+          + '<button onclick="window.__cereWorldLab.votePrototype(\'' + _esc(d.duel_id) + '\',\'a\')" style="flex:1;padding:4px 6px;border-radius:6px;border:1px solid #38bdf8;background:rgba(56,189,248,0.14);color:#e0f2fe;font-size:11px;cursor:pointer;">A: ' + _esc(d.option_a) + ' (' + (d.votes_a || 0) + ')</button>'
+          + '<button onclick="window.__cereWorldLab.votePrototype(\'' + _esc(d.duel_id) + '\',\'b\')" style="flex:1;padding:4px 6px;border-radius:6px;border:1px solid #f472b6;background:rgba(244,114,182,0.14);color:#fce7f3;font-size:11px;cursor:pointer;">B: ' + _esc(d.option_b) + ' (' + (d.votes_b || 0) + ')</button>'
+          + '</div></div>';
+      }
+      html += '</div><div style="margin-bottom:10px;"><strong style="color:#34d399;">Community Feature Board (' + props.length + ')</strong>';
+      for (var j = 0; j < Math.min(props.length, 5); j++) {
+        var p = props[j];
+        html += '<div style="margin-top:6px;padding:6px 8px;background:rgba(255,255,255,0.04);border-radius:8px;display:flex;justify-content:space-between;align-items:center;">'
+          + '<span>' + _esc(p.title) + ' <small style="color:#94a3b8;">[' + _esc(p.status) + ' &bull; ' + (p.priority_score || 0) + ']</small></span>'
+          + '<span><button onclick="window.__cereWorldLab.voteProposal(\'' + _esc(p.proposal_id) + '\',\'up\')" style="margin-right:4px;cursor:pointer;">+</button>'
+          + '<button onclick="window.__cereWorldLab.voteProposal(\'' + _esc(p.proposal_id) + '\',\'down\')" style="cursor:pointer;">-</button></span></div>';
+      }
+      html += '</div><div><strong style="color:#a78bfa;">Co-Creator Leaderboard (' + board.length + ') &bull; Plaques (' + plaques.length + ')</strong></div>';
+      body.innerHTML = html;
+    }
+
+    async function loadLab(){
+      try {
+        var r = await fetch('/v1/cereworld/lab/snapshot?world=' + encodeURIComponent(wid));
+        if (r.ok) {
+          var d = await r.json();
+          _lab.snapshot = d.lab || null;
+          _renderLab();
+          return _lab.snapshot;
+        }
+      } catch(e){}
+      return null;
+    }
+
+    async function _postLab(payload){
+      try {
+        var r = await fetch('/v1/cereworld/lab/action', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(Object.assign({ world_id: wid }, payload))
+        });
+        if (r.ok) {
+          var d = await r.json();
+          if (d && d.lab) { _lab.snapshot = d.lab; _renderLab(); }
+          return d;
+        }
+      } catch(e){}
+      return { ok: false };
+    }
+
+    _spawnLabPortal();
+    window.__cereWorldLab = {
+      openLab: async function(){
+        var el = _ensureLabDrawer();
+        el.style.display = 'block';
+        _lab.open = true;
+        await loadLab();
+        return { ok: true, open: true };
+      },
+      closeLab: function(){
+        if (_lab.drawer) { _lab.drawer.style.display = 'none'; }
+        _lab.open = false;
+        return { ok: true, open: false };
+      },
+      loadLab: loadLab,
+      votePrototype: function(duelId, choice, playerId){
+        return _postLab({ action: 'vote_prototype', duel_id: String(duelId), choice: String(choice || 'a'), player_id: String(playerId || _lab.playerId) });
+      },
+      submitProposal: function(title, description, category, authorId){
+        return _postLab({ action: 'submit_proposal', title: String(title || ''), description: String(description || ''), category: String(category || 'feature'), author_id: String(authorId || _lab.playerId) });
+      },
+      voteProposal: function(proposalId, direction, voterId){
+        return _postLab({ action: 'vote_proposal', proposal_id: String(proposalId), direction: String(direction || 'up'), voter_id: String(voterId || _lab.playerId) });
+      },
+      markShipped: function(proposalId, shipNotes, creatorActorId){
+        return _postLab({ action: 'mark_shipped', proposal_id: String(proposalId), ship_notes: String(shipNotes || ''), creator_actor_id: String(creatorActorId || 'creator_owner') });
+      },
+      getStatus: function(){
+        var s = _lab.snapshot || {};
+        return {
+          worldId: wid,
+          labOpen: _lab.open,
+          portalSpawned: _lab.portalSpawned,
+          duelsCount: (s.prototype_duels || []).length,
+          proposalsCount: (s.proposals || []).length,
+          plaquesCount: (s.credit_plaques || []).length
+        };
+      }
+    };
+  }
+
+  // ==================== 2. Council Onboarding Polish Pack ====================
+  if (!window.__cereOnboardingPolish) {
+    var _BANTER = {
+      aethergate_frontier: ['Melete: Need a quick tour? Click the ground to glide right over!', 'Melete: Check out the glowing Lab portal to vote on next week\'s frontier landmarks.'],
+      neon_harbor: ['Barista Unit 07: Fresh synth-latte brewing — tune the boombox to Matrix Pulse 99!', 'Ramen Bot K9: Rain\'s rolling in; step under the neon awning anytime.'],
+      zen_sanctuary: ['Sora: Light a paper lantern by the mist bridge to unlock your Lv.3 garden shrine preview.', 'Sora: Listen closely — the bamboo chimes harmonize with your pace.'],
+      sunset_speedway: ['Crew Chief Apex: Warm tires on Turn 1! Tap Space right at the apex to nail a clean drift.', 'Crew Chief Apex: Beat 1:20 to unlock custom nitro liveries at Level 3!'],
+      sunken_catacombs: ['Vesper: Stay inside the golden torchlight — the Twin Brazier Gate lies straight ahead.', 'Vesper: Click anywhere on the flagstones if you prefer effortless click-to-walk.'],
+      taste_arena: ['Arbiter Lumina: Welcome, Judge! Step up to the dual turntables — every vote trains CereWorld taste.', 'Arbiter Lumina: Visit the World Lab portal to propose the next champion asset!'],
+      founders_campus: ['Aria: Welcome to Venture City! Demo Day starts on the 12m stage straight ahead.', 'Aria: Step into any glass Mentor Pod for 100% soundproof private 1-on-1 audio.']
+    };
+    var _polish = { rippleCount: 0, torchBoosted: false, holoBeaconSpawned: false, banterIdx: 0 };
+
+    try {
+      if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
+        // Sunken Catacombs warm arrival torch boost
+        if (wid === 'sunken_catacombs') {
+          var torch = new THREE.PointLight(0xffb454, 2.4, 22);
+          torch.name = 'SunkenArrivalTorchBoost';
+          torch.position.set(0.0, 2.8, 3.0);
+          scene.add(torch);
+          _polish.torchBoosted = true;
+        }
+        // 3D Holographic Lv.3+ Unlock Preview Beacon
+        var beacon = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.45, 0.55, 1.35, 16, 1, true),
+          new THREE.MeshBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.28, side: THREE.DoubleSide })
+        );
+        beacon.name = 'Lv3UnlockHoloBeacon';
+        beacon.position.set(-7.5, 0.9, -4.5);
+        scene.add(beacon);
+        _polish.holoBeaconSpawned = true;
+      }
+    } catch(e){}
+
+    function triggerClickToWalk(x, z){
+      var tx = Number(x) || 0.0, tz = Number(z) || 0.0;
+      _polish.rippleCount += 1;
+      try {
+        if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
+          var ring = new THREE.Mesh(
+            new THREE.RingGeometry(0.25, 0.42, 24),
+            new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.75, side: THREE.DoubleSide })
+          );
+          ring.rotation.x = -Math.PI / 2;
+          ring.position.set(tx, 0.08, tz);
+          scene.add(ring);
+          setTimeout(function(){ try { scene.remove(ring); } catch(e){} }, 650);
+        }
+        if (typeof playerX !== 'undefined' && typeof playerZ !== 'undefined') {
+          playerX = playerX + (tx - playerX) * 0.35;
+          playerZ = playerZ + (tz - playerZ) * 0.35;
+        }
+      } catch(e){}
+      return { ok: true, targetX: tx, targetZ: tz, rippleCount: _polish.rippleCount };
+    }
+
+    function getAmbientBanter(){
+      var lines = _BANTER[wid] || _BANTER.aethergate_frontier;
+      var line = lines[_polish.banterIdx % lines.length];
+      _polish.banterIdx += 1;
+      return { worldId: wid, line: line };
+    }
+
+    window.__cereOnboardingPolish = {
+      triggerClickToWalk: triggerClickToWalk,
+      getAmbientBanter: getAmbientBanter,
+      getStatus: function(){
+        return {
+          worldId: wid,
+          clickToWalkRippleReady: true,
+          rippleCount: _polish.rippleCount,
+          sunkenTorchBoosted: _polish.torchBoosted,
+          holoUnlockBeaconSpawned: _polish.holoBeaconSpawned
+        };
+      }
+    };
+    if (window.__cereOnboardingFunnel) {
+      window.__cereOnboardingFunnel.triggerClickToWalk = triggerClickToWalk;
+      window.__cereOnboardingFunnel.getAmbientBanter = getAmbientBanter;
+    }
+  }
+})();
+"""
+    _idx_wl = _base_js.rfind(_marker_gm)
+    if _idx_wl != -1:
+        _base_js = _base_js[:_idx_wl] + _world_lab_and_polish_hook + _base_js[_idx_wl:]
 
     _gauntlet_dir = Path(__file__).resolve().parent / 'gauntlet_modules'
     _injection = ''
@@ -10257,6 +10500,7 @@ def run_self_test() -> dict[str, Any]:
         "__cereCyberMedia",
         "__cereFoundersConf",
         "__cereOnboardingFunnel",
+        "__cereWorldLab",
         "__omniReady",
         "/v1/rpg/world/objects",
     )

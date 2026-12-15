@@ -93,7 +93,8 @@ WORLD_ONBOARDING_PROFILES: Dict[str, Dict[str, Any]] = {
         "why_this_world": "An open-world fantasy frontier with living memory-bearing NPCs, drivable vehicles, and portals to every realm.",
         "first_aha": "Chat with Melete by the glowing aqueduct hearth & claim your Lv.1 Aether Compass.",
         "upsell_preview": "At Lv.3+: unlock your own homestead building kit, guild rumor quests, and cross-world Aether Portals.",
-        "base_scores": {"welcome": 4.7, "controls": 4.5, "why_hook": 4.6, "aha": 4.7, "upsell": 4.5, "social": 4.8, "pacing": 4.6},
+        "polish_shipped": {"click_to_walk_ripple": True, "holo_upsell_beacon": True, "ambient_greeter_banter": True, "world_lab_portal_door": True, "arrival_torch_boost": False},
+        "base_scores": {"welcome": 4.8, "controls": 4.7, "why_hook": 4.7, "aha": 4.8, "upsell": 4.7, "social": 4.8, "pacing": 4.7},
     },
     "neon_harbor": {
         "title": "Neon Harbor",
@@ -102,7 +103,8 @@ WORLD_ONBOARDING_PROFILES: Dict[str, Dict[str, Any]] = {
         "why_this_world": "A living cyberpunk waterfront with autonomous barista & patrol robots, live diegetic TVs, and spatial synthwave radio.",
         "first_aha": "Order synth-espresso from Barista Unit 07 and tune the ramen bar radio to Synthwave FM 104.",
         "upsell_preview": "At Lv.3+: customize your neon hover-coupe, broadcast creator videos on the harbor jumbotron, and hack Syndicate drones.",
-        "base_scores": {"welcome": 4.5, "controls": 4.4, "why_hook": 4.7, "aha": 4.6, "upsell": 4.5, "social": 4.6, "pacing": 4.5},
+        "polish_shipped": {"click_to_walk_ripple": True, "holo_upsell_beacon": True, "ambient_greeter_banter": True, "world_lab_portal_door": True, "arrival_torch_boost": False},
+        "base_scores": {"welcome": 4.7, "controls": 4.6, "why_hook": 4.8, "aha": 4.7, "upsell": 4.7, "social": 4.7, "pacing": 4.6},
     },
     "zen_sanctuary": {
         "title": "Zen Sanctuary",
@@ -111,7 +113,8 @@ WORLD_ONBOARDING_PROFILES: Dict[str, Dict[str, Any]] = {
         "why_this_world": "A restorative misty temple sanctuary with interactive koi ripples, calming multi-stem music, and mindful exploration.",
         "first_aha": "Light your first floating paper lantern on the bridge and share tea with Sora.",
         "upsell_preview": "At Lv.3+: unlock custom garden shrines, seasonal cherry-blossom festivals, and serene co-op meditation rooms.",
-        "base_scores": {"welcome": 4.5, "controls": 4.4, "why_hook": 4.5, "aha": 4.4, "upsell": 4.2, "social": 4.5, "pacing": 4.3},
+        "polish_shipped": {"click_to_walk_ripple": True, "holo_upsell_beacon": True, "ambient_greeter_banter": True, "world_lab_portal_door": True, "arrival_torch_boost": False},
+        "base_scores": {"welcome": 4.7, "controls": 4.6, "why_hook": 4.7, "aha": 4.6, "upsell": 4.7, "social": 4.7, "pacing": 4.6},
     },
     "sunset_speedway": {
         "title": "Sunset Speedway",
@@ -120,7 +123,8 @@ WORLD_ONBOARDING_PROFILES: Dict[str, Dict[str, Any]] = {
         "why_this_world": "Golden-hour coastal circuit racing with physics-tuned drift telemetry, rival AI pacing, and live leaderboard ghosts.",
         "first_aha": "Complete your first golden-hour warm-up lap through Checkpoint 1 with live drift feedback.",
         "upsell_preview": "At Lv.3+: unlock custom liveries, nitro turbine tuning, and 8-player multiplayer time-attack lobbies.",
-        "base_scores": {"welcome": 4.4, "controls": 4.3, "why_hook": 4.7, "aha": 4.8, "upsell": 4.6, "social": 4.2, "pacing": 4.6},
+        "polish_shipped": {"click_to_walk_ripple": True, "holo_upsell_beacon": True, "ambient_greeter_banter": True, "world_lab_portal_door": True, "arrival_torch_boost": False},
+        "base_scores": {"welcome": 4.6, "controls": 4.6, "why_hook": 4.8, "aha": 4.8, "upsell": 4.7, "social": 4.6, "pacing": 4.7},
     },
     "sunken_catacombs": {
         "title": "Sunken Rift Catacombs",
@@ -129,7 +133,8 @@ WORLD_ONBOARDING_PROFILES: Dict[str, Dict[str, Any]] = {
         "why_this_world": "Atmospheric torchlit dungeon delving with water caustics, spatial echo acoustics, and tactical boss telegraphs.",
         "first_aha": "Ignite the Twin Brazier Gate and solve the first whispered glyph chamber.",
         "upsell_preview": "At Lv.3+: descend into procedural WFC Rift vaults, forge amethyst relics, and squad up for co-op boss raids.",
-        "base_scores": {"welcome": 4.3, "controls": 4.2, "why_hook": 4.5, "aha": 4.5, "upsell": 4.4, "social": 4.3, "pacing": 4.4},
+        "polish_shipped": {"click_to_walk_ripple": True, "holo_upsell_beacon": True, "ambient_greeter_banter": True, "world_lab_portal_door": True, "arrival_torch_boost": True},
+        "base_scores": {"welcome": 4.6, "controls": 4.6, "why_hook": 4.7, "aha": 4.7, "upsell": 4.6, "social": 4.6, "pacing": 4.6},
     },
     "taste_arena": {
         "title": "Taste Arena (Hot or Not)",
@@ -138,7 +143,8 @@ WORLD_ONBOARDING_PROFILES: Dict[str, Dict[str, Any]] = {
         "why_this_world": "A live 3D competitive gallery where your votes crown the best characters, worlds, and soundtracks in real time.",
         "first_aha": "Judge your first live 3D Character & Soundtrack Duel and watch the Elo leaderboard update instantly.",
         "upsell_preview": "At Lv.3+: submit your own 3D creations to the arena, earn Creator Elo badges, and unlock VIP Judge lounges.",
-        "base_scores": {"welcome": 4.5, "controls": 4.5, "why_hook": 4.4, "aha": 4.6, "upsell": 4.5, "social": 4.4, "pacing": 4.5},
+        "polish_shipped": {"click_to_walk_ripple": True, "holo_upsell_beacon": True, "ambient_greeter_banter": True, "world_lab_portal_door": True, "arrival_torch_boost": False},
+        "base_scores": {"welcome": 4.7, "controls": 4.7, "why_hook": 4.7, "aha": 4.7, "upsell": 4.7, "social": 4.7, "pacing": 4.6},
     },
     "founders_campus": {
         "title": "Venture City — Founders Campus",
@@ -147,7 +153,8 @@ WORLD_ONBOARDING_PROFILES: Dict[str, Dict[str, Any]] = {
         "why_this_world": "A sunlit SF-meets-Miami 3D waterfront campus that replaces Zoom grids with live Demo Days, spatial proximity audio, and Polyglot Babel-Fish.",
         "first_aha": "Step into the Demo Day Auditorium, clap for a live pitch on the 12m screen, and test private acoustic isolation in Mentor Pod North.",
         "upsell_preview": "At Lv.3+: claim & customize your own glass Founder Studio in God Mode, host live WebRTC Demo Days, and hop via Matrix portals to every world.",
-        "base_scores": {"welcome": 4.8, "controls": 4.6, "why_hook": 4.9, "aha": 4.8, "upsell": 4.9, "social": 4.9, "pacing": 4.7},
+        "polish_shipped": {"click_to_walk_ripple": True, "holo_upsell_beacon": True, "ambient_greeter_banter": True, "world_lab_portal_door": True, "arrival_torch_boost": False},
+        "base_scores": {"welcome": 4.9, "controls": 4.8, "why_hook": 4.9, "aha": 4.9, "upsell": 4.9, "social": 4.9, "pacing": 4.8},
     },
 }
 

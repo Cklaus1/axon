@@ -927,6 +927,72 @@ def _compute_remediation_targets(
             "error": str(exc),
         }
 
+    # 13. world_lab_cocreation (prototype duels, proposal board, co-creator leaderboard)
+    try:
+        from cereworld_world_lab import WorldLabStore, SEED_PROTOTYPE_DUELS, WORLDS as LAB_WORLDS
+        lab = WorldLabStore(":memory:")
+        try:
+            worlds_seeded = sorted(SEED_PROTOTYPE_DUELS.keys())
+            checks: dict[str, Any] = {}
+
+            duels_cur = lab.conn.execute("SELECT duel_id, world_id FROM prototype_duels")
+            seeded_duels = [dict(r) for r in duels_cur.fetchall()]
+            seeded_worlds = sorted({d["world_id"] for d in seeded_duels})
+            checks["all_core_worlds_seeded"] = seeded_worlds == sorted(LAB_WORLDS)
+
+            author_id = "wb_v3_cocreator"
+            vote_res = lab.vote_prototype("founders_campus", seeded_duels[0]["duel_id"], "a", author_id)
+            checks["prototype_vote_awards_25"] = int(vote_res.get("points_awarded", 0)) == 25
+
+            prop = lab.submit_proposal("founders_campus", author_id, "Worldbench Co-Creation Check", "Seeded proposal for worldbench verification")
+            proposal_id = prop.get("proposal_id")
+            checks["proposal_submitted"] = bool(proposal_id)
+
+            lab.vote_proposal(proposal_id, "wb_v3_voter_1", "up")
+            lab.vote_proposal(proposal_id, "wb_v3_voter_2", "up")
+
+            ship_res = lab.mark_proposal_shipped(proposal_id, "wb_v3_god_mode", "Shipped by worldbench self-test")
+            checks["shipped_status"] = ship_res.get("status") == "shipped"
+
+            points = lab._get_player_points(author_id)
+            cocreator_points_verified = int(points.get("total_points", 0))
+            checks["co_creator_points_575"] = cocreator_points_verified == 575
+            checks["shipped_proposal_count"] = int(points.get("proposals_shipped", 0)) == 1
+
+            snapshot = lab.get_lab_snapshot("founders_campus")
+            checks["credit_plaque_awarded"] = len(snapshot.get("credit_plaques") or []) == 1
+
+            passed = bool(
+                checks.get("all_core_worlds_seeded")
+                and checks.get("prototype_vote_awards_25")
+                and checks.get("proposal_submitted")
+                and checks.get("shipped_status")
+                and checks.get("co_creator_points_575")
+                and checks.get("shipped_proposal_count")
+                and checks.get("credit_plaque_awarded")
+            )
+        finally:
+            lab.conn.close()
+
+        targets["world_lab_cocreation"] = {
+            "worlds_passed": len(LAB_WORLDS) if passed else 0,
+            "score_100": 100.0 if passed else 0.0,
+            "status": "PASS" if passed else "FAIL",
+            "worlds_seeded": worlds_seeded,
+            "cocreator_points_verified": cocreator_points_verified,
+            "checks": checks,
+        }
+    except Exception as exc:
+        targets["world_lab_cocreation"] = {
+            "worlds_passed": 0,
+            "score_100": 0.0,
+            "status": "FAIL",
+            "worlds_seeded": None,
+            "cocreator_points_verified": None,
+            "checks": {},
+            "error": str(exc),
+        }
+
     return targets
 
 
@@ -1119,6 +1185,8 @@ def _render_markdown_report(
                 detail = f"score: {t_data.get('score_100')}, districts: {t_data.get('districts')}, portals: {t_data.get('matrix_portals')}"
             elif t_name == "onboarding_funnel_l1_to_l3":
                 detail = f"score: {t_data.get('score_100')}, core_worlds: {t_data.get('core_worlds')}, mel_personas: {t_data.get('mel_personas')}, nps: {t_data.get('overall_nps')}, venture_city: {t_data.get('venture_city_score_100')}"
+            elif t_name == "world_lab_cocreation":
+                detail = f"score: {t_data.get('score_100')}, worlds_seeded: {len(t_data.get('worlds_seeded') or [])}, co_creator_points: {t_data.get('cocreator_points_verified')}"
             else:
                 detail = str(t_data)
             lines.append(f"| {t_name} | {status} | {wp}/6 | {detail} |")
@@ -1306,6 +1374,7 @@ def _run_self_test(out_dir: Path) -> int:
         "cyber_living_media",
         "founders_campus_3d_conf",
         "onboarding_funnel_l1_to_l3",
+        "world_lab_cocreation",
     }
     assert set(remediation.keys()) == expected_targets, f"missing targets: {expected_targets - set(remediation.keys())}"
     assert remediation["living_avatar_pack"]["score_100"] == 100.0
@@ -1320,6 +1389,8 @@ def _run_self_test(out_dir: Path) -> int:
     assert remediation["founders_campus_3d_conf"]["status"] == "PASS"
     assert remediation["onboarding_funnel_l1_to_l3"]["score_100"] == 100.0
     assert remediation["onboarding_funnel_l1_to_l3"]["status"] == "PASS"
+    assert remediation["world_lab_cocreation"]["score_100"] == 100.0
+    assert remediation["world_lab_cocreation"]["status"] == "PASS"
 
     report = {
         "schema": SCHEMA,

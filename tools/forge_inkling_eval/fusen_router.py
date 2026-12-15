@@ -8901,6 +8901,20 @@ def make_handler(engine: FusenRouterEngine):
                     )
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"onboarding/funnel: {exc}"}).encode("utf-8"))
+            elif urllib.parse.urlsplit(self.path).path == "/v1/cereworld/lab/snapshot":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_world_lab import WorldLabStore  # type: ignore[import-not-found]
+                    _q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    world_id = _q.get("world", ["founders_campus"])[0]
+                    store = WorldLabStore()
+                    try:
+                        snap = store.get_lab_snapshot(world_id)
+                    finally:
+                        store.conn.close()
+                    self._send(200, "application/json", json.dumps({"ok": True, "lab": snap}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"lab/snapshot: {exc}"}).encode("utf-8"))
             elif _p == "/v1/cereworld/godmode/snapshot":
                 try:
                     _ensure_omniworld_path()
@@ -9952,6 +9966,68 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(400, "application/json", json.dumps({"error": f"onboarding/survey: {exc}"}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"onboarding/survey: {exc}"}).encode("utf-8"))
+                return
+
+            if urllib.parse.urlsplit(self.path).path == "/v1/cereworld/lab/action":
+                if length > 1_048_576:
+                    self._send(413, "application/json", b'{"ok": false, "error": "payload_too_large"}')
+                    return
+                raw_in = self.rfile.read(length)
+                try:
+                    data = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(data, dict):
+                    self._send(400, "application/json", b'{"ok": false, "error": "JSON body must be an object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_world_lab import WorldLabStore  # type: ignore[import-not-found]
+                    world_id = str(data.get("world_id", "founders_campus"))
+                    action = str(data.get("action", "snapshot")).strip().lower()
+                    store = WorldLabStore()
+                    try:
+                        if action == "vote_prototype":
+                            res = store.vote_prototype(
+                                world_id,
+                                str(data.get("duel_id", "")),
+                                str(data.get("choice", "a")),
+                                str(data.get("player_id", "player_1")),
+                            )
+                        elif action == "submit_proposal":
+                            res = store.submit_proposal(
+                                world_id,
+                                str(data.get("author_id", "player_1")),
+                                str(data.get("title", "")),
+                                str(data.get("description", "")),
+                                str(data.get("category", "feature")),
+                            )
+                        elif action == "vote_proposal":
+                            res = store.vote_proposal(
+                                str(data.get("proposal_id", "")),
+                                str(data.get("voter_id", "player_1")),
+                                str(data.get("direction", "up")),
+                            )
+                        elif action == "mark_shipped":
+                            res = store.mark_proposal_shipped(
+                                str(data.get("proposal_id", "")),
+                                str(data.get("creator_actor_id", "creator_owner")),
+                                str(data.get("ship_notes", "")),
+                            )
+                        elif action == "snapshot":
+                            res = store.get_lab_snapshot(world_id)
+                        else:
+                            self._send(400, "application/json", json.dumps({"ok": False, "error": f"unknown action: {action}"}).encode("utf-8"))
+                            return
+                        lab = store.get_lab_snapshot(world_id)
+                    finally:
+                        store.conn.close()
+                    self._send(200, "application/json", json.dumps({"ok": True, "result": res, "lab": lab}).encode("utf-8"))
+                except (ValueError, KeyError) as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"lab/action: {exc}"}).encode("utf-8"))
                 return
 
             if urllib.parse.urlsplit(self.path).path.startswith("/v1/cereworld/godmode/"):
