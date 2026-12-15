@@ -53,7 +53,7 @@ HF_DIR = Path("/mnt/nas/Models/hf-research")
 KOKORO_DIR = HF_DIR / "hexgrad--Kokoro-82M"
 WHISPER_DIR = HF_DIR / "openai--whisper-large-v3-turbo"
 LAYERB_PY = Path("/opt/cere-layerb-venv/bin/python")
-SERVER_ROUTER_PATH = THIS_DIR / "fusen_router.py"
+SERVER_ROUTER_PATH = THIS_DIR.parent / "forge_inkling_eval" / "fusen_router.py"
 
 ALL_WORLDS: Tuple[str, ...] = (
     "aethergate_frontier",
