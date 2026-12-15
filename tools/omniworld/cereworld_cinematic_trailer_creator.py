@@ -79,9 +79,23 @@ TRAILER_60S_SPECS: Tuple[Dict[str, Any], ...] = (
     {"id": "trailer_10", "title": "Creator God Mode — Build Worlds At 1000x", "worlds": ["founders_campus", "aethergate_frontier", "neon_harbor", "sunset_speedway", "zen_sanctuary"], "hook": "Live Telemetry Heatmaps, AI Moderators & Instant Ship", "cta": "OPEN GOD MODE", "bpm": 120, "root_hz": 220.0, "accent": (99, 102, 241)},
 )
 
+TIKTOK_UGC_9X16_SPECS: Tuple[Dict[str, Any], ...] = (
+    {"id": "tiktok_ugc_01", "world": "founders_campus", "speaker_name": "Alex", "ugc_script": "Bro, stop scheduling flat Zoom calls. Venture City 3D lets you pitch on an actual 12m spatial stage with spatial audio. It's next level.", "hook_caption": "POV: You ditched Zoom for a 3D Demo Day 🚀", "cta": "ENTER VENTURE CITY", "bpm": 116, "root_hz": 220.0, "accent": (56, 189, 248)},
+    {"id": "tiktok_ugc_02", "world": "chat_sandbox", "speaker_name": "Sam", "ugc_script": "I just spoke English in CereWorld and my friend in Tokyo heard it in perfect Japanese with real-time lip sync. Polyglot is broken!", "hook_caption": "Real-time 30-language translation in-game 🌍", "cta": "TRY POLYGLOT CHAT", "bpm": 108, "root_hz": 233.1, "accent": (45, 212, 191)},
+    {"id": "tiktok_ugc_03", "world": "neon_harbor", "speaker_name": "Jin", "ugc_script": "Neon Harbor isn't a game, it's a cyberpunk lifestyle. Grab a coffee from a barista bot, listen to live synthwave FM, and vibe with the NPCs.", "hook_caption": "Cyberpunk city with working AI baristas 🤖☕", "cta": "EXPLORE NEON HARBOR", "bpm": 122, "root_hz": 196.0, "accent": (34, 211, 238)},
+    {"id": "tiktok_ugc_04", "world": "taste_arena", "speaker_name": "Mia", "ugc_script": "Want to shape what ships next in CereWorld? Step into the World Lab, vote on upcoming levels, and earn exclusive 500-point Co-Creator plaques.", "hook_caption": "Help me build the next CereWorld world 🛠️", "cta": "JOIN WORLD LAB", "bpm": 118, "root_hz": 293.7, "accent": (244, 114, 182)},
+    {"id": "tiktok_ugc_05", "world": "sunset_speedway", "speaker_name": "Leo", "ugc_script": "This racing physics engine is unreal. Lyapunov drift control at 60Hz, golden-hour lighting, and perfect apex drifts on the coastal track.", "hook_caption": "The most satisfying racing drift physics 🏎️💨", "cta": "RACE NOW", "bpm": 128, "root_hz": 261.6, "accent": (249, 115, 22)},
+    {"id": "tiktok_ugc_06", "world": "aethergate_frontier", "speaker_name": "Kai", "ugc_script": "The NPCs in Aethergate actually remember your choices. I started a rumor in a tavern, and the whole town's dialogue changed three days later.", "hook_caption": "NPCs that actually remember your actions 🧠✨", "cta": "PLAY AETHERGATE", "bpm": 104, "root_hz": 246.9, "accent": (251, 191, 36)},
+    {"id": "tiktok_ugc_07", "world": "zen_sanctuary", "speaker_name": "Yuna", "ugc_script": "If you're feeling stressed, log into Zen Sanctuary. Walk the mist bridge, listen to the calm multi-stem koi music, and just breathe.", "hook_caption": "The virtual spa day you actually need right now 🧘‍♀️", "cta": "VISIT SANCTUARY", "bpm": 80, "root_hz": 174.6, "accent": (52, 211, 153)},
+    {"id": "tiktok_ugc_08", "world": "sunken_catacombs", "speaker_name": "Thorne", "ugc_script": "Tactical gaming at its peak. Torchlit caustics, acoustic echo chambers, and high-skill boss duels in the Sunken Catacombs. Grab your squad.", "hook_caption": "Hardcore dungeon raiding with acoustic echoes ⚔️", "cta": "ENTER CATACOMBS", "bpm": 110, "root_hz": 146.8, "accent": (168, 85, 247)},
+    {"id": "tiktok_ugc_09", "world": "founders_campus", "speaker_name": "Dev", "ugc_script": "Creator God Mode lets you build, moderate, and launch your own living worlds live. Recruit AI guardians and manage real-time telemetry heatmaps.", "hook_caption": "Build your own 3D world with AI God Mode 🛠️👑", "cta": "UNLOCK GOD MODE", "bpm": 120, "root_hz": 207.7, "accent": (99, 102, 241)},
+    {"id": "tiktok_ugc_10", "world": "neon_harbor", "speaker_name": "Rio", "ugc_script": "No lag, no downloads. CereWorld runs 200K-poly heroes directly in your browser with auto-LOD scaling from mobile to RTX 5090.", "hook_caption": "AAA graphics running directly in your browser 🤯", "cta": "PLAY FREE IN BROWSER", "bpm": 124, "root_hz": 196.0, "accent": (16, 185, 129)},
+)
+
 assert len(IMAGE_AD_SPECS) == 10
 assert len(WORLD_AD_10S_SPECS) == 10
 assert len(TRAILER_60S_SPECS) == 10
+assert len(TIKTOK_UGC_9X16_SPECS) == 10
 
 
 def _load_font(size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -289,6 +303,142 @@ def render_video_creative(
     }
 
 
+def render_tiktok_ugc_9x16(
+    spec: Dict[str, Any],
+    media_dir: Path,
+    out_mp4: Path,
+) -> Dict[str, Any]:
+    """Render a crisp 720x1280 vertical UGC split-screen TikTok/Reels/Shorts ad (15s)."""
+    assert_safe_target(str(out_mp4), "tiktok_ugc_9x16")
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+
+    duration_s = 15.0
+    n_acts = 3
+    act_dur = duration_s / n_acts
+    frames = []
+
+    # Top 560px talking-head card, bottom 720px gameplay panel
+    avatar_path = media_dir / "melete_avatar_preview.png"
+
+    with tempfile.TemporaryDirectory(prefix="cw_tiktok_") as tmpdir:
+        tmp = Path(tmpdir)
+        concat_lines: List[str] = []
+
+        for idx in range(n_acts):
+            frame_path = tmp / f"ugc_act_{idx:02d}.jpg"
+            canvas = Image.new("RGB", (720, 1280), color=(6, 12, 26))
+            draw = ImageDraw.Draw(canvas)
+
+            # --- Top half: Talking-head PiP Card (720x560) ---
+            top_h = 560
+            draw.rectangle([(0, 0), (720, top_h)], fill=(15, 23, 42))
+            draw.rounded_rectangle([(20, 20), (700, 540)], radius=24, fill=(30, 41, 59), outline=spec["accent"] + (200,), width=4)
+
+            # Stylized speaker representation
+            if avatar_path.exists():
+                try:
+                    avatar_im = Image.open(avatar_path).convert("RGB").resize((140, 140), Image.Resampling.LANCZOS)
+                    canvas.paste(avatar_im, (40, 40))
+                except Exception:
+                    pass
+            
+            # Name badge & speaker tag
+            f_speaker = _load_font(28)
+            f_script = _load_font(22)
+            draw.text((200, 60), f"@{spec['speaker_name'].lower()}_plays", fill=(203, 213, 225), font=f_speaker)
+            
+            # UGC script text wrapping
+            script_text = spec["ugc_script"]
+            # Simple word wrap for display script
+            words = script_text.split()
+            lines = []
+            current_line = ""
+            for w in words:
+                if len(current_line + w) < 35:
+                    current_line += w + " "
+                else:
+                    lines.append(current_line.strip())
+                    current_line = w + " "
+            if current_line:
+                lines.append(current_line.strip())
+                
+            y_offset = 140
+            for line in lines[:4]:
+                draw.text((40, y_offset), line[:40], fill=(248, 250, 252), font=f_script)
+                y_offset += 35
+
+            # Voice waveform animated bars
+            bar_y = 450
+            import random
+            rng = random.Random(sum(ord(c) for c in spec["id"]) + idx)
+            for i in range(24):
+                bar_h = rng.randint(10, 60)
+                color = spec["accent"] if i % 2 == 0 else (255, 255, 255)
+                draw.rectangle([(40 + i * 25, bar_y - bar_h // 2), (55 + i * 25, bar_y + bar_h // 2)], fill=color)
+
+            # TikTok hook caption at top of screen
+            f_hook = _load_font(32)
+            draw.text((40, 500), str(spec["hook_caption"])[:42], fill=(250, 204, 21), font=f_hook) # Yellow hook text
+
+            # --- Bottom half: Gameplay Backdrop + CTA (720x720) ---
+            bottom_y = 560
+            bottom_h = 720
+            gameplay_im = _load_world_backdrop(str(spec["world"]), media_dir, 720, bottom_h)
+            canvas.paste(gameplay_im, (0, bottom_y))
+
+            # Clean divider line
+            draw.rectangle([(0, bottom_y - 2), (720, bottom_y + 2)], fill=spec["accent"])
+
+            # Draw bottom CTA pill overlay
+            odraw = ImageDraw.Draw(canvas)
+            cta_y = bottom_y + bottom_h - 120
+            odraw.rounded_rectangle([(140, cta_y), (580, cta_y + 80)], radius=40, fill=spec["accent"] + (245,))
+            
+            f_cta = _load_font(30)
+            cta_text = str(spec["cta"]).upper()
+            # Center text
+            cta_w = len(cta_text) * 16
+            odraw.text((360 - cta_w // 2, cta_y + 22), cta_text, fill=(8, 15, 30), font=f_cta)
+
+            canvas.save(frame_path, format="JPEG", quality=90)
+            frames.append(frame_path)
+            concat_lines.append(f"file '{frame_path}'")
+            concat_lines.append(f"duration {act_dur:.4f}")
+
+        # Repeat last frame to prevent duration flickering in ffmpeg concat demuxer
+        concat_lines.append(f"file '{frames[-1]}'")
+
+        concat_file = tmp / "slides.txt"
+        concat_file.write_text("\n".join(concat_lines) + "\n", encoding="utf-8")
+
+        wav_path = tmp / "bgm.wav"
+        synthesize_bgm_wav(duration_s, float(spec["bpm"]), float(spec["root_hz"]), wav_path)
+
+        cmd = [
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "concat", "-safe", "0", "-i", str(concat_file),
+            "-i", str(wav_path),
+            "-s", "720x1280",
+            "-r", "24",
+            "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "128k",
+            "-t", f"{duration_s:.2f}",
+            "-movflags", "+faststart",
+            str(out_mp4),
+        ]
+        subprocess.run(cmd, check=True, capture_output=True)
+
+    probe = probe_mp4(out_mp4)
+    return {
+        "id": spec["id"],
+        "world": spec["world"],
+        "target_duration_s": duration_s,
+        "path": str(out_mp4),
+        "bytes": out_mp4.stat().st_size,
+        **probe,
+    }
+
+
 def probe_mp4(mp4_path: Path) -> Dict[str, Any]:
     """Inspect an MP4 with ffprobe verifying duration, video resolution, and stereo audio."""
     cmd = [
@@ -326,26 +476,31 @@ def build_growth_kit(
     max_workers: int = 4,
     ad_limit: int = 10,
     trailer_limit: int = 10,
+    tiktok_limit: int = 10,
 ) -> Dict[str, Any]:
-    """Render all 30 growth marketing assets (10 images + 10x10s ads + 10x60s trailers) in parallel."""
+    """Render all 40 growth marketing assets (10 images + 10x10s ads + 10x60s trailers + 10 TikTok UGC) in parallel."""
     assert_safe_target(str(out_dir), "growth_kit_dir")
     t0 = time.perf_counter()
     img_dir = out_dir / "ad_images"
     ad10_dir = out_dir / "world_ads_10s"
     tr60_dir = out_dir / "trailers_60s"
+    tiktok_dir = out_dir / "tiktok_ugc_9x16"
 
     image_results: List[Dict[str, Any]] = []
     ad10_results: List[Dict[str, Any]] = []
     tr60_results: List[Dict[str, Any]] = []
+    tiktok_results: List[Dict[str, Any]] = []
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, max_workers)) as pool:
         img_futs = [pool.submit(render_image_ad, spec, media_dir, img_dir / f"{spec['id']}.jpg") for spec in IMAGE_AD_SPECS]
         ad_futs = [pool.submit(render_video_creative, spec, 10.0, media_dir, ad10_dir / f"{spec['id']}.mp4") for spec in WORLD_AD_10S_SPECS[:ad_limit]]
         tr_futs = [pool.submit(render_video_creative, spec, 60.0, media_dir, tr60_dir / f"{spec['id']}.mp4") for spec in TRAILER_60S_SPECS[:trailer_limit]]
+        tiktok_futs = [pool.submit(render_tiktok_ugc_9x16, spec, media_dir, tiktok_dir / f"{spec['id']}.mp4") for spec in TIKTOK_UGC_9X16_SPECS[:tiktok_limit]]
 
         image_results = [f.result() for f in img_futs]
         ad10_results = [f.result() for f in ad_futs]
         tr60_results = [f.result() for f in tr_futs]
+        tiktok_results = [f.result() for f in tiktok_futs]
 
     unique_dhashes = len({r["dhash64"] for r in image_results})
     manifest = {
@@ -358,11 +513,13 @@ def build_growth_kit(
             "unique_image_dhashes": unique_dhashes,
             "world_ads_10s": len(ad10_results),
             "trailers_60s": len(tr60_results),
-            "total_assets": len(image_results) + len(ad10_results) + len(tr60_results),
+            "tiktok_ugc_9x16": len(tiktok_results),
+            "total_assets": len(image_results) + len(ad10_results) + len(tr60_results) + len(tiktok_results),
         },
         "image_ads": image_results,
         "world_ads_10s": ad10_results,
         "trailers_60s": tr60_results,
+        "tiktok_ugc_9x16": tiktok_results,
     }
     _atomic_write_json(out_dir / "growth_kit_manifest.json", manifest)
     return manifest
@@ -373,8 +530,9 @@ def verify_growth_kit(
     *,
     expect_ads: int = 10,
     expect_trailers: int = 10,
+    expect_tiktok: int = 10,
 ) -> Dict[str, Any]:
-    """WorldBench Media Integrity Gate verifying all generated images, 10s ads, and 60s trailers."""
+    """WorldBench Media Integrity Gate verifying all generated images, 10s ads, 60s trailers, and TikTok UGC 9x16 ads."""
     assert_safe_target(str(out_dir), "verify_out_dir")
     mpath = out_dir / "growth_kit_manifest.json"
     if not mpath.exists():
@@ -384,6 +542,7 @@ def verify_growth_kit(
     imgs = data.get("image_ads", []) or []
     ads = data.get("world_ads_10s", []) or []
     trs = data.get("trailers_60s", []) or []
+    tiktoks = data.get("tiktok_ugc_9x16", []) or []
 
     img_ok = (
         len(imgs) == 10
@@ -408,11 +567,23 @@ def verify_growth_kit(
             for t in trs
         )
     )
+    tiktoks_ok = (
+        len(tiktoks) == expect_tiktok
+        and all(
+            Path(tt["path"]).exists()
+            and tt["has_video"] and tt["has_audio"] and tt["audio_channels"] >= 2
+            and tt["width"] == 720
+            and tt["height"] == 1280
+            and 14.5 <= float(tt["duration_s"]) <= 15.5
+            for tt in tiktoks
+        )
+    )
 
     checks = {
         "ten_unique_image_ads_1280x720": img_ok,
         "world_ads_10s_video_and_stereo_audio": ads_ok,
         "trailers_60s_video_and_stereo_audio": trs_ok,
+        "tiktok_ugc_9x16_video_and_stereo_audio": tiktoks_ok,
     }
     wrong_acc = sum(1 for ok in checks.values() if not ok)
     passed = wrong_acc == 0
@@ -428,11 +599,11 @@ def verify_growth_kit(
 
 
 def run_self_test() -> Dict[str, Any]:
-    """Fast self-test building 10 unique image ads + 1 real 10s MP4 + 1 real 60s MP4 in a TemporaryDirectory."""
+    """Fast self-test building 10 unique image ads + 1 real 10s MP4 + 1 real 60s MP4 + 1 real 15s TikTok 9x16 MP4 in a TemporaryDirectory."""
     with tempfile.TemporaryDirectory(prefix="cw_growth_selftest_") as tmpdir:
         tmp = Path(tmpdir)
-        build_growth_kit(out_dir=tmp, media_dir=DEFAULT_MEDIA_DIR, max_workers=4, ad_limit=1, trailer_limit=1)
-        ver = verify_growth_kit(out_dir=tmp, expect_ads=1, expect_trailers=1)
+        build_growth_kit(out_dir=tmp, media_dir=DEFAULT_MEDIA_DIR, max_workers=4, ad_limit=1, trailer_limit=1, tiktok_limit=1)
+        ver = verify_growth_kit(out_dir=tmp, expect_ads=1, expect_trailers=1, expect_tiktok=1)
 
     baseline_refused = False
     try:
@@ -453,7 +624,7 @@ def run_self_test() -> Dict[str, Any]:
 
 def bench_cinematic_trailer_kit() -> Dict[str, Any]:
     if DEFAULT_MANIFEST.exists():
-        return verify_growth_kit(DEFAULT_OUT_DIR, expect_ads=10, expect_trailers=10)
+        return verify_growth_kit(DEFAULT_OUT_DIR, expect_ads=10, expect_trailers=10, expect_tiktok=10)
     st = run_self_test()
     passed = st["WrongAcc"] == 0
     return {
@@ -480,12 +651,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.self_test:
         res = run_self_test()
     elif args.build_all:
-        manifest = build_growth_kit(out_dir=args.out_dir, media_dir=args.media_dir, max_workers=4, ad_limit=10, trailer_limit=10)
-        res = verify_growth_kit(out_dir=args.out_dir, expect_ads=10, expect_trailers=10)
+        manifest = build_growth_kit(out_dir=args.out_dir, media_dir=args.media_dir, max_workers=4, ad_limit=10, trailer_limit=10, tiktok_limit=10)
+        res = verify_growth_kit(out_dir=args.out_dir, expect_ads=10, expect_trailers=10, expect_tiktok=10)
         res["wall_seconds"] = manifest["wall_seconds"]
         res["manifest_path"] = str(args.out_dir / "growth_kit_manifest.json")
     elif args.verify:
-        res = verify_growth_kit(out_dir=args.out_dir, expect_ads=10, expect_trailers=10)
+        res = verify_growth_kit(out_dir=args.out_dir, expect_ads=10, expect_trailers=10, expect_tiktok=10)
     else:
         res = bench_cinematic_trailer_kit()
     print(json.dumps(res, indent=2, sort_keys=True))
