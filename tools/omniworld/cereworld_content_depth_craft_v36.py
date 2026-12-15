@@ -64,6 +64,8 @@ DEPTH_TARGETS: Dict[str, float] = {
     "loot_and_blueprints": 35.0,
     "music_bgm_stems": 4.0,
     "foley_sfx_assets": 20.0,
+    "story_arcs_and_branches": 3.0,
+    "distinct_gameplay_loops": 4.0,
 }
 
 CRAFT_CEILING_TARGETS: Dict[str, Any] = {
@@ -85,7 +87,7 @@ WORLD_MEDIA_KEYWORDS: Dict[str, Tuple[str, ...]] = {
     "zen_sanctuary": ("zen", "torii", "lantern", "waterfall", "dusk", "bamboo", "koi", "lyra"),
     "sunset_speedway": ("speedway", "sunset", "racer", "car", "track", "qualify", "final_lap", "tire"),
     "sunken_catacombs": ("catacomb", "sunken", "tomb", "ruin", "depths", "sable", "relic", "crypt"),
-    "taste_arena": ("taste", "arena", "chef", "kitchen", "culinary", "bazaar", "vesper"),
+    "taste_arena": ("taste", "arena", "chef", "kitchen", "culinary", "vesper"),
     "founders_campus": ("founder", "venture", "campus", "office", "pitch", "stage", "orion"),
     "chat_sandbox": ("chat", "sandbox", "lounge", "aria", "cozy", "hearth", "cafe"),
 }
@@ -104,6 +106,8 @@ def _scaled_depth_targets(max_level: int = 20) -> Dict[str, float]:
     out["unique_dialogue_lines"] = round(DEPTH_TARGETS["unique_dialogue_lines"] * scale, 1)
     out["loot_and_blueprints"] = round(DEPTH_TARGETS["loot_and_blueprints"] * scale, 1)
     out["bestiary_and_bosses"] = round(DEPTH_TARGETS["bestiary_and_bosses"] * min(2.0, scale), 1)
+    out["story_arcs_and_branches"] = round(DEPTH_TARGETS["story_arcs_and_branches"] * scale, 1)
+    out["distinct_gameplay_loops"] = round(DEPTH_TARGETS["distinct_gameplay_loops"] * scale, 1)
     return out
 
 
@@ -383,6 +387,8 @@ def audit_world_content_depth_and_craft(
     bestiary_bosses = int(manifest.get("bestiary_and_bosses", g7_counts.get("monster_boss", 0)))
     quests_cnt = int(manifest.get("quests_lv1_to_cap", manifest.get("quests", 0)))
     loot_cnt = int(manifest.get("loot_and_blueprints", g7_counts.get("item_prop", 0)))
+    story_arcs_cnt = int(manifest.get("story_arcs_and_branches", 0))
+    distinct_loops_cnt = int(manifest.get("distinct_gameplay_loops", 0))
 
     raw_dialogue = manifest.get("dialogue_lines") or []
     if isinstance(raw_dialogue, list) and raw_dialogue:
@@ -406,6 +412,8 @@ def audit_world_content_depth_and_craft(
         "loot_and_blueprints": float(loot_cnt),
         "music_bgm_stems": float(bgm_cnt),
         "foley_sfx_assets": float(sfx_cnt),
+        "story_arcs_and_branches": float(story_arcs_cnt),
+        "distinct_gameplay_loops": float(distinct_loops_cnt),
     }
     ratios: Dict[str, float] = {
         k: round(min(1.0, actuals[k] / max(1e-6, targets[k])), 4) for k in targets
@@ -416,8 +424,10 @@ def audit_world_content_depth_and_craft(
     max_lod0_tris = max(lod0_tris_list) if lod0_tris_list else 0
     avg_lod0_tris = (sum(lod0_tris_list) / float(len(lod0_tris_list))) if lod0_tris_list else 0.0
     poly_craft_100 = round(
-        100.0 * min(1.0, 0.5 * (max_lod0_tris / float(CRAFT_CEILING_TARGETS["hero_boss_lod0_tris"]))
-                    + 0.5 * (avg_lod0_tris / float(CRAFT_CEILING_TARGETS["prop_lod0_tris"]))),
+        100.0 * (
+            0.5 * min(1.0, max_lod0_tris / float(CRAFT_CEILING_TARGETS["hero_boss_lod0_tris"]))
+            + 0.5 * min(1.0, avg_lod0_tris / float(CRAFT_CEILING_TARGETS["prop_lod0_tris"]))
+        ),
         2,
     )
     lod_pipeline_100 = round(
@@ -683,6 +693,8 @@ def run_self_test() -> Dict[str, Any]:
                 "dialogue_lines": rich_lines,
                 "collapsed_bboxes": [],
                 "bare_box_pct": 4.0,
+                "story_arcs_and_branches": 4,
+                "distinct_gameplay_loops": 5,
             },
         )
         checks["rich_world_passes_depth_and_craft"] = bool(
@@ -690,6 +702,8 @@ def run_self_test() -> Dict[str, Any]:
             and rich_res["dim51_aaa_content_depth_inventory"] >= 95.0
             and rich_res["dim52_aaa_content_craft_ceiling"] >= 90.0
             and rich_res["craft_metrics"]["real_lod_tiers_pct"] == 100.0
+            and rich_res["depth_actuals"]["story_arcs_and_branches"] == 4.0
+            and rich_res["depth_actuals"]["distinct_gameplay_loops"] == 5.0
         )
 
         # (c) Lv.100 scaling increases progression content targets cleanly
