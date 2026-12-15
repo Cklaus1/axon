@@ -578,6 +578,42 @@ def assign_causal_ab_arms(
     }
 
 
+
+def assign_strategy_ab_arm(
+    prompt: str,
+    domain: str,
+    repo: str | Path,
+    task_class: str,
+    *,
+    holdout_rate: float = 0.20,
+) -> dict[str, Any]:
+    """Deterministically assign strategy A/B arm for holdout-gated verify retry budget."""
+    rate = max(0.0, min(0.5, float(holdout_rate)))
+    repo_s = str(repo)
+
+    s = f"strategy_ab:{domain}:{repo_s}:{prompt}"
+    u = int.from_bytes(hashlib.sha256(s.encode("utf-8")).digest()[:8], "big") / float(1 << 64)
+
+    if rate <= 0.0:
+        arm = "unrandomized"
+        max_verify_retries = 2
+    elif u < rate:
+        arm = "orch_persistent_hybrid"
+        if task_class == "greenfield_large" or domain.lower() in HARD_PARALLEL_SEARCH_DOMAINS:
+            max_verify_retries = 4
+        else:
+            max_verify_retries = 2
+    else:
+        arm = "seq_k1_fast_control"
+        max_verify_retries = 2
+
+    return {
+        "holdout_rate": round(rate, 4),
+        "arm": arm,
+        "task_class": task_class,
+        "max_verify_retries": int(max_verify_retries),
+    }
+
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
@@ -1022,11 +1058,12 @@ def _append_micode_rsi_flags(
     repo: Path,
     files: list[str] | None,
     trajectory_path: Path | None,
+    max_verify_retries: int = 2,
 ) -> list[str]:
     """Append capability-gated native MiCode RSI flags to `cmd`."""
     if {"--verify-cmd", "--context-map", "--export-trajectory"}.issubset(flags):
         if verify_cmd:
-            cmd.extend(["--verify-cmd", verify_cmd, "--max-verify-retries", "2"])
+            cmd.extend(["--verify-cmd", verify_cmd, "--max-verify-retries", str(max(1, int(max_verify_retries)))])
             if "--verify-timeout-secs" in flags:
                 verify_to = min(180, max(30, int(timeout_s) - 15))
                 cmd.extend(["--verify-timeout-secs", str(verify_to)])
@@ -1078,6 +1115,7 @@ def _default_invoke_micode(
     verify_cmd: str | None = None,
     files: Sequence[str] | None = None,
     trajectory_path: Path | None = None,
+    max_verify_retries: int = 2,
 ) -> tuple[int, str, str]:
     _ptr_url, ptr_model = _load_active_model_pointer()
     effective_model = (model or os.environ.get("MICODE_PROVIDER_MODEL") or ptr_model).strip()
@@ -1100,6 +1138,7 @@ def _default_invoke_micode(
             repo=repo,
             files=files,
             trajectory_path=trajectory_path,
+            max_verify_retries=max_verify_retries,
         )
     cmd.append(prompt)
     try:
@@ -2634,6 +2673,7 @@ def run_micode_first(
     enable_coding_super_tkg: bool = True,
     enable_cereworld_prescreen: bool = True,
     causal_ab_holdout_rate: float | None = None,
+    strategy_ab_holdout_rate: float | None = None,
     cereworld_graft_url: str | None = None,
     k_candidates: int = 1,
     top_m_sandbox: int = 2,
@@ -2680,6 +2720,25 @@ def run_micode_first(
     eff_enable_tkg = causal_ab["effective_enable_tkg"]
     eff_enable_prescreen = causal_ab["effective_enable_prescreen"]
 
+
+    # Strategy A/B holdout gating for verify retry budget
+    if strategy_ab_holdout_rate is not None:
+        strategy_ab_rate = float(strategy_ab_holdout_rate)
+    elif forge_dir == DEFAULT_FORGE_DIR:
+        try:
+            strategy_ab_rate = float(os.environ.get("AXON_STRATEGY_AB_HOLDOUT_RATE", "0.20"))
+        except ValueError:
+            strategy_ab_rate = 0.20
+    else:
+        strategy_ab_rate = 0.0
+
+    # Classify task (needed before invoker for strategy_ab max_verify_retries)
+    task_info = classify_micode_task(prompt, files, repo, domain, forge_dir)
+    task_class = task_info['task_class']
+
+    strategy_ab = assign_strategy_ab_arm(
+        prompt, domain, repo, task_class, holdout_rate=strategy_ab_rate
+    )
     p = paths_for_forge(forge_dir)
     t0 = time.monotonic()
     baseline_dirty = _git_changed_files(repo) if (files is None and diff_fn is None) else set()
@@ -2695,15 +2754,13 @@ def run_micode_first(
             verify_cmd=verify_cmd,
             files=files,
             trajectory_path=traj_out,
+            max_verify_retries=strategy_ab['max_verify_retries'],
         )
     )
     verifier = verify_fn or (lambda vc, rp: _run_verify_cmd(vc, rp))
     reviewer = review_fn or (lambda df, vc: _run_dual_review(df, vc))
     differ = diff_fn or _git_diff_files
 
-    # Classify task and compute effective timeout
-    task_info = classify_micode_task(prompt, files, repo, domain, forge_dir)
-    task_class = task_info['task_class']
     if auto_failfast and task_class == 'greenfield_large':
         if domain.lower() == 'rust' or 'cargo' in verify_cmd.lower():
             effective_timeout_s = min(timeout_s, max(greenfield_timeout_s, 180))
@@ -3154,6 +3211,7 @@ def run_micode_first(
             "episodic_fix_hits": int(episodic_fix_hits),
             "episodic_fix_ms": round(float(episodic_fix_ms), 3),
             "causal_ab": causal_ab_receipt,
+            "strategy_ab": strategy_ab,
             "cereworld_prescreen": cereworld_prescreen,
             "parallel_search": parallel_search_telemetry,
         }
@@ -3182,6 +3240,7 @@ def run_micode_first(
             "episodic_fix_hits": int(episodic_fix_hits),
             "episodic_fix_ms": round(float(episodic_fix_ms), 3),
             "causal_ab": causal_ab_receipt,
+            "strategy_ab": strategy_ab,
             "cereworld_prescreen": cereworld_prescreen,
             "parallel_search": parallel_search_telemetry,
         }
@@ -3241,6 +3300,7 @@ def run_micode_first(
         "episodic_fix_hits": int(episodic_fix_hits),
         "episodic_fix_ms": round(float(episodic_fix_ms), 3),
         "causal_ab": causal_ab_receipt,
+        "strategy_ab": strategy_ab,
         "cereworld_prescreen": cereworld_prescreen,
         "parallel_search": parallel_search_telemetry,
     }
@@ -3270,6 +3330,7 @@ def run_micode_first(
         "episodic_fix_hits": int(episodic_fix_hits),
         "episodic_fix_ms": round(float(episodic_fix_ms), 3),
         "causal_ab": causal_ab_receipt,
+        "strategy_ab": strategy_ab,
         "cereworld_prescreen": cereworld_prescreen,
         "parallel_search": parallel_search_telemetry,
     }
@@ -5465,6 +5526,109 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             self.assertIn("causal_ab", receipts[0])
             self.assertEqual(receipts[0]["causal_ab"]["holdout_rate"], 0.5)
             self.assertEqual(receipts[0]["causal_ab"]["tkg_arm"], "control_holdout")
+
+
+    def test_strategy_ab_holdout_gating(self) -> None:
+        """Deterministic strategy A/B arms gate verify retry budget via _append_micode_rsi_flags."""
+        # 1. Deterministic assignment: same inputs -> same output
+        r1 = assign_strategy_ab_arm("fix bug", "compiler", "/tmp/repo", "surgical_edit", holdout_rate=0.20)
+        r2 = assign_strategy_ab_arm("fix bug", "compiler", "/tmp/repo", "surgical_edit", holdout_rate=0.20)
+        self.assertEqual(r1, r2)
+        self.assertIn(r1["arm"], ("orch_persistent_hybrid", "seq_k1_fast_control", "unrandomized"))
+        self.assertEqual(r1["holdout_rate"], 0.20)
+        self.assertEqual(r1["task_class"], "surgical_edit")
+
+        # 2. rate=0.0 -> unrandomized with 2 retries
+        unrand = assign_strategy_ab_arm("any", "compiler", "/tmp/repo", "greenfield_large", holdout_rate=0.0)
+        self.assertEqual(unrand["arm"], "unrandomized")
+        self.assertEqual(unrand["max_verify_retries"], 2)
+
+        # 3. Clamping: rate > 0.5 clamped to 0.5
+        clamped = assign_strategy_ab_arm("any", "compiler", "/tmp/repo", "surgical_edit", holdout_rate=0.9)
+        self.assertEqual(clamped["holdout_rate"], 0.5)
+
+        # 4. Treatment arm with greenfield_large -> 4 retries
+        #    Find a prompt that lands in treatment (u < rate with rate=0.5)
+        treatment_found = False
+        for trial in range(200):
+            res = assign_strategy_ab_arm(
+                f"greenfield-prompt-{trial}", "compiler", "/tmp/repo",
+                "greenfield_large", holdout_rate=0.50,
+            )
+            if res["arm"] == "orch_persistent_hybrid":
+                self.assertEqual(res["max_verify_retries"], 4)
+                treatment_found = True
+                break
+        self.assertTrue(treatment_found, "Expected at least one treatment arm in 200 trials at rate=0.50")
+
+        # 5. Control arm (seq_k1_fast_control) always 2 retries regardless of task_class
+        control_found = False
+        for trial in range(200):
+            res = assign_strategy_ab_arm(
+                f"ctrl-prompt-{trial}", "compiler", "/tmp/repo",
+                "greenfield_large", holdout_rate=0.50,
+            )
+            if res["arm"] == "seq_k1_fast_control":
+                self.assertEqual(res["max_verify_retries"], 2)
+                control_found = True
+                break
+        self.assertTrue(control_found, "Expected at least one control arm in 200 trials at rate=0.50")
+
+        # 6. _append_micode_rsi_flags emits --max-verify-retries 4
+        cmd = ["micode"]
+        flags = {"--verify-cmd", "--context-map", "--export-trajectory"}
+        result_cmd = _append_micode_rsi_flags(
+            cmd, flags,
+            verify_cmd="pytest -q",
+            timeout_s=300,
+            repo=Path("/tmp/repo"),
+            files=None,
+            trajectory_path=None,
+            max_verify_retries=4,
+        )
+        self.assertIn("--max-verify-retries", result_cmd)
+        idx = result_cmd.index("--max-verify-retries")
+        self.assertEqual(result_cmd[idx + 1], "4")
+
+        # 7. Default max_verify_retries=2 when not specified
+        cmd2 = ["micode"]
+        result_cmd2 = _append_micode_rsi_flags(
+            cmd2, flags,
+            verify_cmd="pytest -q",
+            timeout_s=300,
+            repo=Path("/tmp/repo"),
+            files=None,
+            trajectory_path=None,
+        )
+        idx2 = result_cmd2.index("--max-verify-retries")
+        self.assertEqual(result_cmd2[idx2 + 1], "2")
+
+        # 8. Integration: strategy_ab recorded in run_micode_first result
+        with tempfile.TemporaryDirectory(prefix="strategy_ab_") as td:
+            root = Path(td)
+            forge = root / "forge"
+            res = run_micode_first(
+                prompt="implement foo",
+                repo=Path("/tmp/fake-repo"),
+                verify_cmd="pytest -q",
+                domain="compiler",
+                forge_dir=forge,
+                strategy_ab_holdout_rate=0.50,
+                invoke_fn=lambda pr, rp, to: (0, "ok", ""),
+                diff_fn=lambda rp, fl: "diff --git a/x.rs b/x.rs\n+// done\n",
+                verify_fn=lambda vc, rp: (True, "ok"),
+                review_fn=lambda df, vc: (True, "APPROVE", {}),
+            )
+            self.assertTrue(res["local_resolved"])
+            self.assertIn("strategy_ab", res)
+            self.assertIn("arm", res["strategy_ab"])
+            self.assertIn("max_verify_retries", res["strategy_ab"])
+            self.assertEqual(res["strategy_ab"]["holdout_rate"], 0.50)
+            # Receipt should also have strategy_ab
+            receipts = _load_jsonl(forge / "telemetry" / "micode_first_receipts.jsonl")
+            self.assertEqual(len(receipts), 1)
+            self.assertIn("strategy_ab", receipts[0])
+            self.assertIn("arm", receipts[0]["strategy_ab"])
 
     def test_dreamer_parallel_k4_gated_on_easy_surgical_edit(self) -> None:
         """Dreamer PARALLEL_K4 is gated: no K=4 on easy surgical_edit Attempt 1."""
