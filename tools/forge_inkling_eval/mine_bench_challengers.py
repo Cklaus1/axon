@@ -400,9 +400,15 @@ def export_loopgate_v21_pack(
                 subdomain = str(domains[0] if domains else "ai").strip().lower() or "ai"
                 title = p["title"].strip() or p["paper_id"]
                 code_urls = p["code_urls"]
-                obj = p["summary_snippet"]
-                if code_urls:
-                    obj = (obj + " " if obj else "") + " ".join(code_urls)
+                dense_val = ""
+                if "dense_summary" in row.keys() and row["dense_summary"]:
+                    dense_val = str(row["dense_summary"]).strip()
+                if dense_val:
+                    obj = dense_val
+                else:
+                    obj = p["summary_snippet"]
+                    if code_urls:
+                        obj = (obj + " " if obj else "") + " ".join(code_urls)
                 dedup_key = f"research_frontier:paper:{p['paper_id'] or p['arxiv_id'] or title}"
                 asset_id = "asset:" + _stable_hash(dedup_key)[:32]
                 subject_key = _safe_key(title)

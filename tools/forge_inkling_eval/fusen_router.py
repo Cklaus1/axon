@@ -351,8 +351,10 @@ def query_research_tkg(
     conn: sqlite3.Connection | None = None
     try:
         conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.2)
+        pcols = {str(r[1]) for r in conn.execute("PRAGMA table_info(papers)").fetchall()}
+        dense_expr = "COALESCE(p.dense_summary, '')" if "dense_summary" in pcols else "''"
         rows = conn.execute(
-            "SELECT p.paper_id, p.published, p.hf_upvotes, p.title, p.code_urls_json, p.summary "
+            f"SELECT p.paper_id, p.published, p.hf_upvotes, p.title, p.code_urls_json, p.summary, {dense_expr} "
             "FROM papers_fts f "
             "JOIN papers p ON p.paper_id = f.paper_id "
             "WHERE papers_fts MATCH ? "
@@ -381,6 +383,11 @@ def query_research_tkg(
         title = str(row[3] or "")
         code_urls_raw = row[4]
         summary = str(row[5] or "")[:180]
+        dense_summary = str(row[6] or "").strip()
+
+        if dense_summary:
+            lines.append(f"- ({published}) {dense_summary}")
+            continue
 
         code_url = ""
         if isinstance(code_urls_raw, str) and code_urls_raw:
@@ -400,7 +407,7 @@ def query_research_tkg(
             line += f" — {summary}"
         lines.append(line)
 
-    block = "\n".join(lines)[:950]
+    block = "\n".join(lines)[:1200]
     return block, len(rows), elapsed_ms
 
 
