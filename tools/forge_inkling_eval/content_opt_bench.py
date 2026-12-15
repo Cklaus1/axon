@@ -164,7 +164,7 @@ def _finalize_track(track: str, asset_desc: str, raw_bytes: int, candidates: lis
     }
 
 
-def _run_proc(cmd: list[str], *, timeout_s: float = 45.0, input_bytes: bytes | None = None) -> tuple[int, bytes, bytes, float]:
+def _run_proc(cmd: list[str], *, timeout_s: float = 45.0, input_bytes: bytes | None = None, cwd: Path | None = None) -> tuple[int, bytes, bytes, float]:
     t0 = time.perf_counter()
     try:
         cp = subprocess.run(
@@ -173,6 +173,7 @@ def _run_proc(cmd: list[str], *, timeout_s: float = 45.0, input_bytes: bytes | N
             capture_output=True,
             timeout=timeout_s,
             check=False,
+            cwd=str(cwd) if cwd is not None else None,
         )
         return cp.returncode, cp.stdout, cp.stderr, (time.perf_counter() - t0) * 1000.0
     except Exception as exc:
@@ -762,7 +763,7 @@ def bench_images_textures(device: torch.device, self_test: bool) -> dict[str, An
                 unpack_dir.mkdir(exist_ok=True)
                 rc1, _, _, enc_ms = _run_proc(["basisu", *extra, "-file", str(ref_png), "-output_file", str(out_f)])
                 rc2, _, _, dec_ms = (
-                    _run_proc(["basisu", "-unpack", "-file", str(out_f), "-output_path", str(unpack_dir) + "/"])
+                    _run_proc(["basisu", "-unpack", "-file", str(out_f)], cwd=unpack_dir)
                     if rc1 == 0
                     else (1, b"", b"", 0.0)
                 )
