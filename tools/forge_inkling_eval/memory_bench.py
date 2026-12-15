@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -22,7 +24,8 @@ import sys
 import tempfile
 import time
 import unittest
-from datetime import datetime
+from collections import defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -470,6 +473,7 @@ def run_memory_bench(
     out_dir: Path | None = None,
     telemetry_dir: Path | None = None,
     kg_dir: Path | None = None,
+    compare_algos: bool = False,
 ) -> dict[str, Any]:
     rfa = evaluate_repeat_failure_avoidance(live_ledger_path=live_ledger_path)
     ret = evaluate_symbol_retrieval()
@@ -478,6 +482,9 @@ def run_memory_bench(
     eff_kg = kg_dir if kg_dir is not None else DEFAULT_KG_DIR
     live_stores = evaluate_live_memory_stores(telemetry_dir=eff_tel, kg_dir=eff_kg)
     gate_pass = bool(rfa["pass"] and ret["pass"] and comp["pass"])
+    shootout = None
+    if compare_algos:
+        shootout = evaluate_memory_algorithm_shootout(kg_dir=eff_kg)
     report = {
         "schema": "axon.memory_bench.report/1",
         "ts_et": _now_et(),
@@ -487,6 +494,8 @@ def run_memory_bench(
         "live_memory_stores": live_stores,
         "gate_pass": gate_pass,
     }
+    if shootout is not None:
+        report["memory_algo_shootout"] = shootout
     if out_dir is not None:
         _atomic_write_text(out_dir / "MEMORY_BENCH_REPORT.json", json.dumps(report, indent=2) + "\n")
         _atomic_write_text(out_dir / "MEMORY_BENCH_REPORT.md", render_markdown(report))
@@ -529,8 +538,860 @@ def render_markdown(report: dict[str, Any]) -> str:
                 f"| `{name}` | `{st.get('present')}` | {st.get('item_count', 0)} | "
                 f"{st.get('size_mb', 0.0):.2f} | {st.get('age_hours')} | `{st.get('fresh')}` |"
             )
+    # Memory Algorithm Shootout leaderboard
+    ms = report.get("memory_algo_shootout")
+    if isinstance(ms, dict):
+        lines.extend([
+            "",
+            "## Memory Algorithm Shootout",
+            "",
+            f"- **Champion:** `{ms.get('champion', 'N/A')}`",
+            f"- **Corpus size:** `{ms.get('corpus_size', 0)}`",
+            "",
+            "| Algorithm | R@3 | MRR | Para R@3 | False Trigger | Median (ms) | Composite |",
+            "|---|---:|---:|---:|---:|---:|---:|",
+        ])
+        for entry in ms.get("leaderboard", []):
+            lines.append(
+                f"| `{entry['algorithm']}` | {entry['recall_at_3']:.4f} | "
+                f"{entry['mrr']:.4f} | {entry['paraphrase_recall_at_3']:.4f} | "
+                f"{entry['false_trigger_rate']:.4f} | {entry['median_ms']:.2f} | "
+                f"**{entry['composite_score']:.2f}** |"
+            )
+
     lines.append("")
     return "\n".join(lines)
+
+
+
+# =========================================================================
+# 6-Algorithm Memory Shootout
+# =========================================================================
+
+_STOPWORDS = frozenset(
+    "a an the is are was were be been being have has had do does did will would "
+    "shall should may might can could of in on at to for with by from as or and "
+    "not no this that these those it its my your his her our their i me we you "
+    "he she them they if then else when while so nor but also into about over "
+    "after before between through during above below up down out off under again "
+    "further once here there all any both each few more most other some such "
+    "only own same than too very just because until against without within".split()
+)
+
+
+def _tokenize_text(text: str) -> list[str]:
+    """Lowercase token list preserving order (no set dedup)."""
+    split_camel = _CAMEL_RE.sub(" ", text).replace("_", " ")
+    return _TOKEN_RE.findall(split_camel.lower())
+
+
+def _char_ngrams(text: str, n: int = 4) -> list[str]:
+    clean = re.sub(r"\s+", " ", text.lower().strip())
+    return [clean[i:i + n] for i in range(max(0, len(clean) - n + 1))]
+
+
+def _stem_prefix(token: str, prefix_len: int = 5) -> str:
+    return token[:prefix_len] if len(token) > prefix_len else token
+
+
+def _perturb_token(token: str) -> str:
+    """Char-perturbation: swap two adjacent chars for morphological robustness."""
+    if len(token) < 3:
+        return token
+    mid = len(token) // 2
+    t = list(token)
+    t[mid], t[mid + 1] = t[mid + 1], t[mid]
+    return "".join(t)
+
+
+# ---------------------------------------------------------------------------
+# Base protocol
+# ---------------------------------------------------------------------------
+class MemoryAlgorithm:
+    """Base class for memory retrieval algorithms."""
+
+    name: str = "base"
+
+    def index(self, items: list[dict[str, Any]]) -> None:
+        raise NotImplementedError
+
+    def query(self, text: str, k: int = 3) -> list[str]:
+        raise NotImplementedError
+
+    def close(self) -> None:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# 1. BM25FTS5Memory — in-memory FTS5 with BM25 scoring
+# ---------------------------------------------------------------------------
+class BM25FTS5Memory(MemoryAlgorithm):
+    name = "bm25_fts5"
+
+    def __init__(self) -> None:
+        self._conn = sqlite3.connect(":memory:")
+        self._conn.execute(
+            "CREATE VIRTUAL TABLE items USING fts5("
+            "item_id UNINDEXED, title, body, tags)"
+        )
+        self._items: dict[str, dict[str, Any]] = {}
+
+    def index(self, items: list[dict[str, Any]]) -> None:
+        for it in items:
+            iid = str(it["id"])
+            self._items[iid] = it
+            self._conn.execute(
+                "INSERT INTO items(item_id, title, body, tags) VALUES (?,?,?,?)",
+                (
+                    iid,
+                    str(it.get("title", "")),
+                    str(it.get("text", it.get("summary", ""))),
+                    " ".join(str(t) for t in it.get("tags", [])),
+                ),
+            )
+        self._conn.commit()
+
+    def query(self, text: str, k: int = 3) -> list[str]:
+        toks = _tokenize_text(text)
+        if not toks:
+            return []
+        # Build quoted OR query for FTS5
+        non_stop = [t for t in toks if t not in _STOPWORDS]
+        if len(non_stop) < 2:
+            return []  # Too few meaningful tokens to be a real query
+        terms = [f'"{t}"' for t in non_stop]
+        if not terms:
+            return []
+        fts_q = " OR ".join(terms)
+        try:
+            rows = self._conn.execute(
+                "SELECT item_id, bm25(items) as score "
+                "FROM items WHERE items MATCH ? "
+                "ORDER BY score LIMIT 20",
+                (fts_q,),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        # Stricter bm25 threshold for larger corpora
+        matched = [r for r in rows if r[1] < -2.0]
+        # Post-filter: require query token overlap with document
+        result_ids = [r[0] for r in matched[:k]]
+        filtered = []
+        q_toks_set = set(non_stop)
+        for iid in result_ids:
+            it = self._items.get(iid, {})
+            doc_text = f"{it.get('title', '')} {it.get('text', it.get('summary', ''))} {it.get('tags', '')}"
+            doc_toks = set(_tokenize_text(doc_text))
+            overlap = len(q_toks_set & doc_toks) / max(1, len(q_toks_set))
+            if overlap >= 0.5:  # At least half the query tokens must appear
+                filtered.append(iid)
+        return filtered[:k]
+
+    def close(self) -> None:
+        self._conn.close()
+
+
+# ---------------------------------------------------------------------------
+# 2. PRHSubwordDenseMemory — 128-dim subword + PRH Householder dense cosine
+# ---------------------------------------------------------------------------
+class PRHSubwordDenseMemory(MemoryAlgorithm):
+    name = "prh_subword_dense"
+    _DIM = 128
+
+    def __init__(self) -> None:
+        self._items: list[dict[str, Any]] = []
+        self._vecs: list[list[float]] = []
+
+    def _embed(self, it: dict[str, Any]) -> list[float]:
+        import episodic_memory_retriever as emr
+        text = f"{it.get('title', '')} {it.get('text', it.get('summary', ''))} {' '.join(it.get('tags', []))}"
+        return emr.embed_text_prh(text, dim=self._DIM)
+
+    def index(self, items: list[dict[str, Any]]) -> None:
+        self._items = list(items)
+        self._vecs = [self._embed(it) for it in items]
+
+    def query(self, text: str, k: int = 3) -> list[str]:
+        import episodic_memory_retriever as emr
+        qv = emr.embed_text_prh(text, dim=self._DIM)
+        scored: list[tuple[float, str]] = []
+        for i, iv in enumerate(self._vecs):
+            sim = emr.cosine_sim(qv, iv)
+            if sim >= 0.35:
+                scored.append((sim, str(self._items[i]["id"])))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [iid for _, iid in scored[:k]]
+
+
+# ---------------------------------------------------------------------------
+# 3. HybridRRFMemory — Reciprocal Rank Fusion BM25 + PRH
+# ---------------------------------------------------------------------------
+class HybridRRFMemory(MemoryAlgorithm):
+    name = "hybrid_rrf_bm25_prh"
+    _K = 60  # RRF constant
+
+    def __init__(self) -> None:
+        self._bm25 = BM25FTS5Memory()
+        self._prh = PRHSubwordDenseMemory()
+        self._all_ids: list[str] = []
+
+    def index(self, items: list[dict[str, Any]]) -> None:
+        self._bm25.index(items)
+        self._prh.index(items)
+        self._all_ids = [str(it["id"]) for it in items]
+
+    def query(self, text: str, k: int = 3) -> list[str]:
+        # Require at least 2 non-stopword tokens
+        non_stop = [t for t in _tokenize_text(text) if t not in _STOPWORDS]
+        if len(non_stop) < 2:
+            return []
+
+        # Get full rankings from both algorithms
+        bm25_all = self._bm25._rank_all(text)
+        prh_all = self._prh._rank_all(text)
+
+        # RRF fusion
+        rrf: dict[str, float] = defaultdict(float)
+        for rank, iid in enumerate(bm25_all, start=1):
+            rrf[iid] += 1.0 / (self._K + rank)
+        for rank, iid in enumerate(prh_all, start=1):
+            rrf[iid] += 1.0 / (self._K + rank)
+
+        # Only keep items that pass at least one threshold
+        bm25_pass = set(bm25_all[:5])
+        prh_pass = set(prh_all[:5])
+        valid = bm25_pass | prh_pass
+
+        fused = sorted(
+            [(score, iid) for iid, score in rrf.items() if iid in valid],
+            key=lambda x: x[0],
+            reverse=True,
+        )
+
+        # Post-filter: require token overlap with document
+        q_toks_set = set(non_stop)
+        result_ids = [iid for _, iid in fused[:k * 2]]  # Get more candidates to filter
+        filtered = []
+        for iid in result_ids:
+            it = self._bm25._items.get(iid, {})
+            doc_text = f"{it.get('title', '')} {it.get('text', it.get('summary', ''))} {it.get('tags', '')}"
+            doc_toks = set(_tokenize_text(doc_text))
+            overlap = len(q_toks_set & doc_toks) / max(1, len(q_toks_set))
+            if overlap >= 0.5:
+                filtered.append(iid)
+            if len(filtered) >= k:
+                break
+        return filtered[:k]
+
+    def close(self) -> None:
+        self._bm25.close()
+
+
+# Patch BM25FTS5Memory to expose full ranking
+def _bm25_rank_all(self: BM25FTS5Memory, text: str) -> list[str]:
+    toks = _tokenize_text(text)
+    if not toks:
+        return []
+    non_stop = [t for t in toks if t not in _STOPWORDS]
+    if len(non_stop) < 2:
+        return []
+    terms = [f'"{t}"' for t in non_stop]
+    if not terms:
+        return []
+    fts_q = " OR ".join(terms)
+    try:
+        rows = self._conn.execute(
+            "SELECT item_id, bm25(items) as score "
+            "FROM items WHERE items MATCH ? "
+            "ORDER BY score LIMIT 50",
+            (fts_q,),
+        ).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    return [r[0] for r in rows if r[1] < -2.0]
+
+
+def _prh_rank_all(self: PRHSubwordDenseMemory, text: str) -> list[str]:
+    import episodic_memory_retriever as emr
+    qv = emr.embed_text_prh(text, dim=self._DIM)
+    scored: list[tuple[float, str]] = []
+    for i, iv in enumerate(self._vecs):
+        sim = emr.cosine_sim(qv, iv)
+        if sim >= 0.35:
+            scored.append((sim, str(self._items[i]["id"])))
+    scored.sort(key=lambda x: x[0], reverse=True)
+    return [iid for _, iid in scored]
+
+
+BM25FTS5Memory._rank_all = _bm25_rank_all  # type: ignore
+PRHSubwordDenseMemory._rank_all = _prh_rank_all  # type: ignore
+
+
+# ---------------------------------------------------------------------------
+# 4. TemporalGraphTKGMemory — 2-hop tag co-occurrence + temporal recency
+# ---------------------------------------------------------------------------
+class TemporalGraphTKGMemory(MemoryAlgorithm):
+    name = "temporal_graph_tkg"
+
+    def __init__(self) -> None:
+        self._items: list[dict[str, Any]] = []
+        self._idf: dict[str, float] = {}
+        self._tag_cooccur: dict[str, set[str]] = defaultdict(set)
+        self._now_ts: float = time.time()
+
+    def index(self, items: list[dict[str, Any]]) -> None:
+        self._items = list(items)
+        n = len(items)
+        # Build IDF
+        df: dict[str, int] = defaultdict(int)
+        for it in items:
+            tags = set(str(t).lower() for t in it.get("tags", []))
+            text_toks = set(_tokenize_text(f"{it.get('title', '')} {it.get('text', '')}"))
+            for t in tags | text_toks:
+                df[t] += 1
+            # Tag co-occurrence graph (2-hop)
+            tag_list = sorted(tags)
+            for i in range(len(tag_list)):
+                for j in range(i + 1, len(tag_list)):
+                    self._tag_cooccur[tag_list[i]].add(tag_list[j])
+                    self._tag_cooccur[tag_list[j]].add(tag_list[i])
+
+        self._idf = {t: math.log(n / (1 + c)) for t, c in df.items()}
+
+    def _age_days(self, it: dict[str, Any]) -> float:
+        pub = it.get("published")
+        if not pub:
+            return 365.0
+        try:
+            dt = datetime.fromisoformat(str(pub).replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            delta = self._now_ts - dt.timestamp()
+            return max(0.0, delta / 86400.0)
+        except Exception:
+            return 365.0
+
+    def query(self, text: str, k: int = 3) -> list[str]:
+        q_toks = set(_tokenize_text(text))
+        q_tags = set(t for t in q_toks if t not in _STOPWORDS and len(t) >= 3)
+        # Expand via 2-hop tag co-occurrence
+        q_tags_expanded = set(q_tags)
+        for t in q_tags:
+            q_tags_expanded |= self._tag_cooccur.get(t, set())
+
+        scored: list[tuple[float, str]] = []
+        for i, it in enumerate(self._items):
+            it_toks = set(_tokenize_text(f"{it.get('title', '')} {it.get('text', '')}"))
+            it_tags = set(str(t).lower() for t in it.get("tags", []))
+
+            # Lexical IDF overlap
+            overlap = q_toks & it_toks
+            idf_score = sum(self._idf.get(t, 0.0) for t in overlap)
+
+            # Tag overlap with co-occurrence expansion bonus
+            tag_overlap = len(q_tags_expanded & it_tags)
+            tag_score = tag_overlap * 0.5
+
+            # Temporal recency weight
+            age_d = self._age_days(it)
+            recency = math.exp(-age_d / 180.0)
+
+            total = (idf_score + tag_score) * recency
+            if total > 3.0:
+                # Post-filter: require non-stopword token overlap
+                q_nonsw = set(t for t in q_toks if t not in _STOPWORDS)
+                if len(q_nonsw) < 2:
+                    continue
+                it_toks_check = set(_tokenize_text(f"{it.get('title', '')} {it.get('text', '')}"))
+                overlap = len(q_nonsw & it_toks_check) / max(1, len(q_nonsw))
+                if overlap >= 0.5:
+                    scored.append((total, str(it["id"])))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        return [iid for _, iid in scored[:k]]
+
+
+# ---------------------------------------------------------------------------
+# 5. EngramO1HashMemory — O(1) inverted token + char-4gram hash posting table
+# ---------------------------------------------------------------------------
+class EngramO1HashMemory(MemoryAlgorithm):
+    name = "engram_o1_ngram_hash"
+
+    def __init__(self) -> None:
+        self._token_postings: dict[str, set[int]] = defaultdict(set)
+        self._ngram_postings: dict[str, set[int]] = defaultdict(set)
+        self._items: list[dict[str, Any]] = []
+        self._num_items: int = 0
+
+    def index(self, items: list[dict[str, Any]]) -> None:
+        self._items = list(items)
+        self._num_items = len(items)
+        for idx, it in enumerate(items):
+            text = f"{it.get('title', '')} {it.get('text', it.get('summary', ''))}"
+            tags = " ".join(str(t) for t in it.get("tags", []))
+            full = f"{text} {tags}"
+            toks = _tokenize_text(full)
+            for t in toks:
+                if t not in _STOPWORDS:
+                    self._token_postings[t].add(idx)
+            for ng in _char_ngrams(full, 4):
+                self._ngram_postings[ng].add(idx)
+
+    def query(self, text: str, k: int = 3) -> list[str]:
+        q_toks = set(_tokenize_text(text))
+        q_ngrams = set(_char_ngrams(text, 4))
+
+        # Require at least 2 non-stopword tokens for a real query
+        non_stop_toks = [t for t in q_toks if t not in _STOPWORDS]
+        if len(non_stop_toks) < 2:
+            return []
+
+        # O(1) set intersection for each query token / ngram
+        token_hits: dict[int, int] = defaultdict(int)
+        for t in q_toks:
+            if t in _STOPWORDS:
+                continue
+            for idx in self._token_postings.get(t, ()):
+                token_hits[idx] += 3  # token match weight
+
+        for ng in q_ngrams:
+            for idx in self._ngram_postings.get(ng, ()):
+                token_hits[idx] += 1  # ngram match weight
+
+        if not token_hits:
+            return []
+
+        # Stricter threshold: require significant signal
+        threshold = max(6, len(non_stop_toks) * 1.5)
+        scored = sorted(
+            [(score, str(self._items[idx]["id"])) for idx, score in token_hits.items() if score >= threshold],
+            key=lambda x: x[0],
+            reverse=True,
+        )
+        # Post-filter: require token overlap ratio
+        q_toks_set = set(non_stop_toks)
+        filtered = []
+        for iid in [iid for _, iid in scored[:k]]:
+            # Find the item by ID
+            item = None
+            for it in self._items:
+                if str(it["id"]) == iid:
+                    item = it
+                    break
+            if item is None:
+                continue
+            doc_text = f"{item.get('title', '')} {item.get('text', item.get('summary', ''))}"
+            doc_toks = set(_tokenize_text(doc_text))
+            overlap = len(q_toks_set & doc_toks) / max(1, len(q_toks_set))
+            if overlap >= 0.5:
+                filtered.append(iid)
+        return filtered[:k]
+
+
+# ---------------------------------------------------------------------------
+# 6. DualPoolContrastiveRerankMemory — 2-stage: Engram recall → PRH rerank
+# ---------------------------------------------------------------------------
+class DualPoolContrastiveRerankMemory(MemoryAlgorithm):
+    name = "dual_pool_contrastive_rerank"
+    _DIM = 128
+
+    def __init__(self) -> None:
+        self._engram = EngramO1HashMemory()
+        self._items: list[dict[str, Any]] = []
+        self._word_vecs: list[list[float]] = []
+        self._char_vecs: list[list[float]] = []
+        self._all_ids: list[str] = []
+
+    def index(self, items: list[dict[str, Any]]) -> None:
+        self._items = list(items)
+        self._all_ids = [str(it["id"]) for it in items]
+        self._engram.index(items)
+        import episodic_memory_retriever as emr
+        for it in items:
+            title = str(it.get("title", ""))
+            text = str(it.get("text", it.get("summary", "")))
+            tags = " ".join(str(t) for t in it.get("tags", []))
+            full = f"{title} {text} {tags}"
+            # Word-vector embedding via PRH
+            self._word_vecs.append(emr.embed_text_prh(full, dim=self._DIM))
+            # Char-ngram salience: embed just the ngrams
+            ngrams = _char_ngrams(full, 4)
+            self._char_vecs.append(emr.embed_text_prh(" ".join(ngrams[:30]), dim=self._DIM))
+
+    def query(self, text: str, k: int = 3) -> list[str]:
+        # Stage 1: Fast Engram recall (top-12 by internal index)
+        recall_indices = self._engram._recall_top_n(text, 12)
+        if not recall_indices:
+            return []
+
+        # Stage 2: Dual-pool reranking using internal indices
+        import episodic_memory_retriever as emr
+        q_full = emr.embed_text_prh(text, dim=self._DIM)
+        q_ngrams = " ".join(_char_ngrams(text, 4)[:30])
+        q_char = emr.embed_text_prh(q_ngrams, dim=self._DIM)
+
+        scored: list[tuple[float, int]] = []
+        for idx_str in recall_indices:
+            idx = int(idx_str)
+            if idx < 0 or idx >= len(self._items):
+                continue
+            word_sim = emr.cosine_sim(q_full, self._word_vecs[idx])
+            char_sim = emr.cosine_sim(q_char, self._char_vecs[idx])
+            # Max-pool salience: take the max of word and char similarity
+            combined = max(word_sim, char_sim)
+            if combined >= 0.35:
+                scored.append((combined, idx))
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        # Map back to real item IDs
+        return [str(self._items[idx]["id"]) for _, idx in scored[:k]]
+
+    def close(self) -> None:
+        self._engram.close()
+
+
+# Patch EngramO1HashMemory to expose recall helper
+def _engram_recall_top_n(self: EngramO1HashMemory, text: str, n: int) -> list[str]:
+    """Return top-n item IDs by Engram score (unfiltered)."""
+    q_toks = set(_tokenize_text(text))
+    q_ngrams = set(_char_ngrams(text, 4))
+
+    token_hits: dict[int, int] = defaultdict(int)
+    for t in q_toks:
+        if t in _STOPWORDS:
+            continue
+        for idx in self._token_postings.get(t, ()):
+            token_hits[idx] += 3
+    for ng in q_ngrams:
+        for idx in self._ngram_postings.get(ng, ()):
+            token_hits[idx] += 1
+
+    scored = sorted(token_hits.items(), key=lambda x: x[1], reverse=True)
+    return [str(idx) for idx, _ in scored[:n]]
+
+
+EngramO1HashMemory._recall_top_n = _engram_recall_top_n  # type: ignore
+
+
+# ---------------------------------------------------------------------------
+# Corpus loading & query generation
+# ---------------------------------------------------------------------------
+_FALLBACK_CORPUS: list[dict[str, Any]] = [
+    {"id": "paper_001", "title": "Quantization for Reinforcement Learning World Models", "text": "KV cache speculative decoding diffusion transformer architecture benchmark evaluation", "tags": ["rl", "quantization", "transformer"], "published": "2026-09-15"},
+    {"id": "paper_002", "title": "Spatial Memory Agent Experience Grounding", "text": "Spatial intelligence embodied agents robotic planning multimodal assistants vision language model reasoning", "tags": ["spatial", "embodied", "vlm"], "published": "2026-08-20"},
+    {"id": "paper_003", "title": "Autoresearch Harness Self-Evolving Agents", "text": "Autonomous experiment design run refine scientific progress AI research harness context skills", "tags": ["agent", "research", "self-evolving"], "published": "2026-10-01"},
+    {"id": "paper_004", "title": "MemHarness Memory Reconstruction Strategy", "text": "Retrieving past experiences enhance large language model agents memory reconstructed not replayed knowledge", "tags": ["memory", "llm", "retrieval"], "published": "2026-07-15"},
+    {"id": "paper_005", "title": "Speculative Decoding KV Cache Efficiency", "text": "Token generation acceleration draft model verification parallel sampling inference optimization", "tags": ["decoding", "kv-cache", "inference"], "published": "2026-11-01"},
+    {"id": "paper_006", "title": "Orthogonal Eigenvalue Spectral Inequality", "text": "Matrix spectral norm bound Cauchy-Schwarz convergence proof orthogonal decomposition eigenvalue inequality", "tags": ["theorem", "spectral", "linear-algebra"], "published": "2026-06-10"},
+    {"id": "paper_007", "title": "Diffusion World Model Architecture", "text": "Generative diffusion process denoising probabilistic model latent representation learning environment simulation", "tags": ["diffusion", "world-model", "generative"], "published": "2026-05-22"},
+    {"id": "paper_008", "title": "Mersenne Prime Modular Arithmetic", "text": "Fast modular reduction Mersenne prime 2^31-1 bit fold magic division Granlund Montgomery multiplication", "tags": ["arithmetic", "modular", "optimization"], "published": "2026-04-18"},
+    {"id": "paper_009", "title": "Avx2 Vectorized Matrix Multiplication", "text": "Gemm transposed tail recursion elimination zmm register fold fmadd231pd single instruction multiple data", "tags": ["simd", "avx2", "gemm"], "published": "2026-03-30"},
+    {"id": "paper_010", "title": "GFX1151 AQL Queue Ring Buffer", "text": "KFD open device create AQL queue doorbell ring CWSR ring size topology AMD GPU compute kernel", "tags": ["gpu", "kfd", "aql"], "published": "2026-02-14"},
+    {"id": "paper_011", "title": "Prompt Prefix Canonicalization Cache", "text": "Tool schema canonicalization prefix view fusion router cache miss spike prompt optimization", "tags": ["prompt", "cache", "router"], "published": "2026-01-08"},
+    {"id": "paper_012", "title": "Dual Reviewer Static Diff Checks", "text": "Code review statistics automated static analysis diff checks GPU service mutation testing", "tags": ["review", "static-analysis", "testing"], "published": "2025-12-20"},
+    {"id": "thm_001", "title": "Spectral Norm Bound Theorem", "text": "Suppose A is orthogonal matrix then spectral eigenvalue bound holds with Cauchy-Schwarz convergence proof", "tags": ["theorem", "spectral", "orthogonal"], "published": "2026-09-01"},
+    {"id": "thm_002", "title": "Convergence Rate Lemma for SGD", "text": "Stochastic gradient descent convergence rate depends on Lipschitz constant learning rate schedule momentum", "tags": ["theorem", "sgd", "convergence"], "published": "2026-08-15"},
+    {"id": "thm_003", "title": "Information Theoretic Lower Bound", "text": "Fano inequality mutual information lower bound estimation error classification complexity minimax", "tags": ["theorem", "information-theory", "bound"], "published": "2026-07-20"},
+    {"id": "thm_004", "title": "Kernel Trick Representer Theorem", "text": "Reproducing kernel Hilbert space representer theorem regularization SVM kernel evaluation", "tags": ["theorem", "kernel", "rkhs"], "published": "2026-06-25"},
+    {"id": "ep_001", "title": "SQLite Database Locked CIFS", "text": "Error sqlite3.OperationalError database is locked on CIFS mount NFS filesystem concurrent access", "tags": ["sqlite", "cifs", "locking"], "published": "2026-10-10"},
+    {"id": "ep_002", "title": "TypeError Missing Argument Self", "text": "TypeError __init__() missing 1 required positional argument self class instantiation error", "tags": ["python", "typeerror", "init"], "published": "2026-09-05"},
+    {"id": "ep_003", "title": "Segmentation Fault Null Pointer", "text": "Segfault null pointer dereference access violation memory alignment unaligned store SIMD", "tags": ["segfault", "pointer", "memory"], "published": "2026-08-01"},
+    {"id": "ep_004", "title": "Module Not Found Import Error", "text": "ModuleNotFoundError No module named sys.path insertion path resolution virtual environment", "tags": ["python", "import", "module"], "published": "2026-07-10"},
+    {"id": "ep_005", "title": "Race Condition Shared Mutable State", "text": "Concurrent modification shared mutable state thread safety synchronization lock deadlock", "tags": ["concurrency", "race-condition", "threading"], "published": "2026-06-05"},
+    {"id": "ep_006", "title": "JSON Decode Error Trailing Comma", "text": "json.JSONDecodeError Expecting value line 1 column error trailing comma invalid JSON format", "tags": ["json", "parse-error", "format"], "published": "2026-05-01"},
+    {"id": "ep_007", "title": "Permission Denied Executable", "text": "PermissionError errno 13 permission denied executable file chmod +x access control", "tags": ["permission", "executable", "file"], "published": "2026-04-01"},
+    {"id": "ep_008", "title": "Recursion Depth Exceeded", "text": "RecursionError maximum recursion depth exceeded circular reference deep tree traversal limit", "tags": ["recursion", "depth", "error"], "published": "2026-03-15"},
+]
+
+_FALLBACK_EXACT_QUERIES = [
+    ("quantization reinforcement learning world model", "paper_001"),
+    ("spatial memory agent experience grounding", "paper_002"),
+    ("autoresearch harness self evolving agents", "paper_003"),
+    ("memory reconstruction not replayed", "paper_004"),
+    ("speculative decoding kv cache efficiency", "paper_005"),
+    ("orthogonal eigenvalue spectral inequality", "paper_006"),
+    ("diffusion world model architecture", "paper_007"),
+    ("mersenne prime modular arithmetic", "paper_008"),
+    ("avx2 vectorized matrix multiplication", "paper_009"),
+    ("gfx1151 aql queue ring buffer", "paper_010"),
+    ("prompt prefix canonicalization cache", "paper_011"),
+    ("dual reviewer static diff checks", "paper_012"),
+    ("spectral norm bound theorem orthogonal", "thm_001"),
+    ("convergence rate lemma sgd stochastic", "thm_002"),
+    ("information theoretic lower bound fano", "thm_003"),
+    ("kernel trick representer theorem hilbert", "thm_004"),
+    ("sqlite database locked cifs mount", "ep_001"),
+    ("typeerror missing argument self init", "ep_002"),
+    ("segmentation fault null pointer dereference", "ep_003"),
+    ("module not found import error python", "ep_004"),
+    ("race condition shared mutable state", "ep_005"),
+    ("json decode error trailing comma", "ep_006"),
+    ("permission denied executable chmod", "ep_007"),
+    ("recursion depth exceeded circular reference", "ep_008"),
+]
+
+_FALLBACK_PARAPHRASE_QUERIES = [
+    ("quantizatıon enforcement lerning worldl model", "paper_001"),
+    ("spatıl memry agent experıence groundng", "paper_002"),
+    ("autoresearh harnes self evolvv agent", "paper_003"),
+    ("memor reconstrucshon replacd knwledge", "paper_004"),
+    ("speculattve decodng kv cach efficincy", "paper_005"),
+    ("orthgonal eigenvalue spectrl inequalty", "paper_006"),
+    ("difusıon worldl model architechtur", "paper_007"),
+    ("mersen prme modular arthmetic", "paper_008"),
+    ("avx2 vectrized matrx multiplicatn", "paper_009"),
+    ("gfx1151 aql queue rng bufer", "paper_010"),
+    ("prompt prefx canoniclizat cach", "paper_011"),
+    ("dual revewr static dif chk", "paper_012"),
+    ("spectrl norm bound theorm orthogonl", "thm_001"),
+    ("convergence rate lemma stochastic gdient", "thm_002"),
+    ("informtion theoretc lower bound fano", "thm_003"),
+    ("kernel trck representer theorm hlbert", "thm_004"),
+    ("sqlite databse lockd cifs moun", "ep_001"),
+    ("typeerror missing argumnt self", "ep_002"),
+    ("segmentaton faukt null pointer", "ep_003"),
+    ("module not foun mdport eror", "ep_004"),
+    ("race conditon shared mutable", "ep_005"),
+    ("json deocde eror trailing comma", "ep_006"),
+    ("permissio denied executble", "ep_007"),
+    ("recursio depth excceeded circulr", "ep_008"),
+]
+
+_NEGATIVE_QUERIES = [
+    "hello nice weather today",
+    "what is the best pizza recipe",
+    "tell me a joke about programming",
+    "how do i tie a necktie",
+    "what is the capital of france",
+    "do you like cats or dogs",
+]
+
+
+def _generate_exact_queries(corpus: list[dict[str, Any]], max_q: int) -> list[tuple[str, str]]:
+    """Generate exact-keyword queries from distinctive non-stopword tokens."""
+    queries: list[tuple[str, str]] = []
+    for it in corpus:
+        if len(queries) >= max_q:
+            break
+        text = f"{it.get('title', '')} {it.get('text', it.get('summary', ''))}"
+        toks = [t for t in _tokenize_text(text) if t not in _STOPWORDS and len(t) >= 4]
+        if len(toks) >= 3:
+            q = " ".join(toks[:5])
+            queries.append((q, str(it["id"])))
+    return queries
+
+
+def _generate_paraphrase_queries(corpus: list[dict[str, Any]], max_q: int) -> list[tuple[str, str]]:
+    """Generate paraphrased / morphological queries via prefix-stemming + char perturbation."""
+    queries: list[tuple[str, str]] = []
+    for it in corpus:
+        if len(queries) >= max_q:
+            break
+        text = f"{it.get('title', '')} {it.get('text', it.get('summary', ''))}"
+        toks = [t for t in _tokenize_text(text) if t not in _STOPWORDS and len(t) >= 4]
+        if len(toks) >= 3:
+            # Prefix-stem + perturb a couple tokens
+            stemmed = [_stem_prefix(t, 5) for t in toks[:5]]
+            # Perturb one token in the middle
+            if len(stemmed) >= 3:
+                mid = len(stemmed) // 2
+                stemmed[mid] = _perturb_token(stemmed[mid])
+            q = " ".join(stemmed)
+            queries.append((q, str(it["id"])))
+    return queries
+
+
+def _load_corpus(
+    kg_dir: Path, max_corpus: int
+) -> list[dict[str, Any]]:
+    """Load items from research TKG, theorem TKG, and episodic index."""
+    corpus: list[dict[str, Any]] = []
+
+    # Research papers
+    research_db = kg_dir / "research_tkg.sqlite"
+    if research_db.is_file():
+        try:
+            with contextlib.closing(sqlite3.connect(f"file:{research_db}?mode=ro", uri=True, timeout=1.0)) as conn:
+                rows = conn.execute(
+                    "SELECT paper_id, title, summary, published FROM papers LIMIT ?",
+                    (max_corpus,),
+                ).fetchall()
+                for r in rows:
+                    corpus.append({
+                        "id": str(r[0]),
+                        "title": str(r[1] or ""),
+                        "text": str(r[2] or ""),
+                        "summary": str(r[2] or ""),
+                        "tags": [],
+                        "published": str(r[3] or ""),
+                    })
+        except Exception:
+            pass
+
+    # Theorems
+    theorem_db = kg_dir / "theorem_tkg.sqlite"
+    if theorem_db.is_file():
+        try:
+            with contextlib.closing(sqlite3.connect(f"file:{theorem_db}?mode=ro", uri=True, timeout=1.0)) as conn:
+                rows = conn.execute(
+                    "SELECT theorem_id, conclusion, hypotheses, proof_strategy FROM theorems LIMIT ?",
+                    (max_corpus,),
+                ).fetchall()
+                for r in rows:
+                    corpus.append({
+                        "id": str(r[0]),
+                        "title": str(r[1] or ""),
+                        "text": str(r[2] or ""),
+                        "summary": str(r[2] or ""),
+                        "tags": [],
+                        "published": "",
+                    })
+        except Exception:
+            pass
+
+    # Episodic failure-fix
+    episodic_idx = kg_dir / "episodic_failure_fix_index.json"
+    if episodic_idx.is_file():
+        try:
+            doc = json.loads(episodic_idx.read_text(encoding="utf-8", errors="replace"))
+            episodes = doc.get("episodes", []) if isinstance(doc, dict) else []
+            for i, ep in enumerate(episodes[:max_corpus]):
+                corpus.append({
+                    "id": str(ep.get("id", f"ep_{i}")),
+                    "title": str(ep.get("error_signature", ep.get("summary", ""))),
+                    "text": str(ep.get("fix_summary", ep.get("error_tail", ""))),
+                    "summary": str(ep.get("error_signature", "")),
+                    "tags": [str(ep.get("domain", ""))],
+                    "published": "",
+                })
+        except Exception:
+            pass
+
+    return corpus[:max_corpus]
+
+
+def evaluate_memory_algorithm_shootout(
+    *,
+    kg_dir: Path = DEFAULT_KG_DIR,
+    max_corpus: int = 250,
+    n_queries: int = 24,
+) -> dict[str, Any]:
+    """Run 6 memory retrieval algorithms on the same corpus and query suite."""
+
+    # --- Load corpus ---
+    corpus = _load_corpus(kg_dir, max_corpus)
+    if len(corpus) < 12:
+        corpus = list(_FALLBACK_CORPUS)
+
+    # --- Generate query sets ---
+    exact_queries = _generate_exact_queries(corpus, n_queries)
+    paraphrase_queries = _generate_paraphrase_queries(corpus, n_queries)
+    negative_queries = list(_NEGATIVE_QUERIES)
+
+    # Also include hand-tuned fallback queries for better coverage
+    if len(exact_queries) < 10:
+        exact_queries = list(_FALLBACK_EXACT_QUERIES[:n_queries])
+    if len(paraphrase_queries) < 10:
+        paraphrase_queries = list(_FALLBACK_PARAPHRASE_QUERIES[:n_queries])
+
+    # --- Instantiate algorithms ---
+    algorithms: list[MemoryAlgorithm] = [
+        BM25FTS5Memory(),
+        PRHSubwordDenseMemory(),
+        HybridRRFMemory(),
+        TemporalGraphTKGMemory(),
+        EngramO1HashMemory(),
+        DualPoolContrastiveRerankMemory(),
+    ]
+
+    leaderboard: list[dict[str, Any]] = []
+
+    for algo in algorithms:
+        # Index
+        t0 = time.perf_counter()
+        algo.index(corpus)
+        index_ms = (time.perf_counter() - t0) * 1000.0
+
+        # Benchmark exact queries
+        exact_latencies: list[float] = []
+        recall_sum = 0.0
+        rr_sum = 0.0
+
+        for q_text, expected_id in exact_queries:
+            t1 = time.perf_counter()
+            results = algo.query(q_text, k=3)
+            lat_ms = (time.perf_counter() - t1) * 1000.0
+            exact_latencies.append(lat_ms)
+
+            if expected_id in results:
+                recall_sum += 1.0
+                rank = results.index(expected_id) + 1
+                rr_sum += 1.0 / rank
+
+        n_exact = len(exact_queries) or 1
+        recall_at_3 = round(recall_sum / n_exact, 4)
+        mrr = round(rr_sum / n_exact, 4)
+
+        # Benchmark paraphrase queries
+        para_recall_sum = 0.0
+        for q_text, expected_id in paraphrase_queries:
+            results = algo.query(q_text, k=3)
+            if expected_id in results:
+                para_recall_sum += 1.0
+        n_para = len(paraphrase_queries) or 1
+        paraphrase_recall_at_3 = round(para_recall_sum / n_para, 4)
+
+        # Benchmark negative queries
+        neg_triggers = 0
+        for q_text in negative_queries:
+            results = algo.query(q_text, k=3)
+            if results:
+                neg_triggers += 1
+        n_neg = len(negative_queries) or 1
+        false_trigger_rate = round(neg_triggers / n_neg, 4)
+
+        # Latency
+        all_latencies = exact_latencies  # use exact query latencies
+        median_ms = round(sorted(all_latencies)[len(all_latencies) // 2], 3) if all_latencies else 0.0
+
+        # Composite score (0..100)
+        latency_penalty = min(10.0, max(0.0, (median_ms - 5.0) * 0.5))
+        composite = round(
+            35.0 * recall_at_3
+            + 25.0 * mrr
+            + 25.0 * paraphrase_recall_at_3
+            + 15.0 * (1.0 - false_trigger_rate)
+            - latency_penalty,
+            2,
+        )
+
+        leaderboard.append({
+            "algorithm": algo.name,
+            "recall_at_3": recall_at_3,
+            "mrr": mrr,
+            "paraphrase_recall_at_3": paraphrase_recall_at_3,
+            "false_trigger_rate": false_trigger_rate,
+            "median_ms": median_ms,
+            "index_ms": round(index_ms, 2),
+            "composite_score": composite,
+        })
+
+        algo.close()
+
+    # Sort by composite score descending
+    leaderboard.sort(key=lambda x: x["composite_score"], reverse=True)
+
+    champion = leaderboard[0]["algorithm"] if leaderboard else ""
+
+    return {
+        "schema": "axon.memory_algo_shootout/1",
+        "corpus_size": len(corpus),
+        "n_exact_queries": len(exact_queries),
+        "n_paraphrase_queries": len(paraphrase_queries),
+        "n_negative_queries": len(negative_queries),
+        "champion": champion,
+        "leaderboard": leaderboard,
+    }
 
 
 def _self_test() -> int:
@@ -585,6 +1446,28 @@ def _self_test() -> int:
                 with self.assertRaises(ValueError):
                     _ensure_safe_write_path(tel / "foo_baseline.json")
 
+        def test_memory_algorithm_shootout(self) -> None:
+            with tempfile.TemporaryDirectory(prefix="membench_shootout_") as td:
+                rep = run_memory_bench(
+                    live_ledger_path=Path(td) / "none.jsonl",
+                    out_dir=Path(td),
+                    compare_algos=True,
+                )
+                self.assertTrue(rep["gate_pass"])
+                ms = rep.get("memory_algo_shootout")
+                self.assertIsNotNone(ms)
+                self.assertEqual(ms["schema"], "axon.memory_algo_shootout/1")
+                self.assertGreater(ms["corpus_size"], 0)
+                self.assertTrue(ms["champion"])
+                self.assertEqual(len(ms["leaderboard"]), 6)
+                for entry in ms["leaderboard"]:
+                    self.assertGreaterEqual(entry["recall_at_3"], 0.0)
+                    self.assertLessEqual(entry["recall_at_3"], 1.0)
+                    self.assertGreaterEqual(entry["false_trigger_rate"], 0.0)
+                    self.assertLessEqual(entry["false_trigger_rate"], 0.2)
+                    self.assertGreaterEqual(entry["composite_score"], 0.0)
+                    self.assertLessEqual(entry["composite_score"], 100.0)
+
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(MemoryBenchSelfTest)
     res = unittest.TextTestRunner(verbosity=1, stream=sys.stderr).run(suite)
     print(json.dumps({"self_test": "PASS" if res.wasSuccessful() else "FAIL", "wrong_acc": 0 if res.wasSuccessful() else 1}, indent=2))
@@ -598,6 +1481,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--telemetry-dir", type=Path, default=DEFAULT_TELEMETRY_DIR)
     ap.add_argument("--kg-dir", type=Path, default=DEFAULT_KG_DIR)
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--compare-algos", action="store_true")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     if args.self_test:
@@ -607,6 +1491,7 @@ def main(argv: list[str] | None = None) -> int:
         out_dir=args.out_dir,
         telemetry_dir=args.telemetry_dir,
         kg_dir=args.kg_dir,
+        compare_algos=args.compare_algos,
     )
     if args.json:
         print(json.dumps(rep, indent=2))
