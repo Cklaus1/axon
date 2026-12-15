@@ -3790,9 +3790,9 @@ function updateEditHud(){
   const bar = document.getElementById('editBar');
   const b = document.getElementById('btnEditMode');
   if (bar) bar.classList.toggle('visible', editMode);
-  if (b) b.textContent = editMode ? 'Edit: ON' : 'Edit: OFF';
+  if (b) b.textContent = editMode ? '⚡ God Mode: ON' : '⚡ God Mode: OFF';
   const lbl = document.getElementById('editSelLabel');
-  if (lbl) lbl.textContent = selectedObj ? ('SELECTED: ' + selectedObj.label) : 'EDIT MODE · Click any 3D object';
+  if (lbl) lbl.textContent = selectedObj ? ('SELECTED: ' + selectedObj.label) : '⚡ GOD MODE · Click any 3D object';
   if (editMode) _ensureStudioHelpers();
   if (studioGrid) studioGrid.visible = editMode && editSnapStep > 0;
   document.body.classList.toggle('studio-edit-on', editMode);
@@ -3825,7 +3825,7 @@ function updateEditHud(){
 }
 window.toggleEditMode = function(){
   if (window.__viewerPerms && !window.__viewerPerms.can_edit) {
-    showToast('Editor mode requires Owner, Admin, or Contributor role.', { warn: true });
+    showToast('⚡ God Mode requires Owner, Admin, or Contributor role.', { warn: true });
     return;
   }
   editMode = !editMode;
@@ -4544,7 +4544,7 @@ function applyEditorPermissionUi(){
   const pr = document.getElementById('prompt');
   const tag = document.getElementById('editorRoleTag');
   if (btn) btn.style.display = viewerPerms.can_edit ? '' : 'none';
-  if (tag) tag.textContent = 'EDITOR (' + String(viewerPerms.role || 'owner').toUpperCase() + ')';
+  if (tag) tag.textContent = '⚡ GOD MODE (' + String(viewerPerms.role || 'owner').toUpperCase() + ')';
   if (!viewerPerms.can_edit) { editorHubOpen = false; if (editMode) { editMode = false; selectedObj = null; updateEditHud(); } }
   const showEd = editorHubOpen && viewerPerms.can_edit;
   if (dock) dock.classList.toggle('open', showEd);
@@ -4553,7 +4553,7 @@ function applyEditorPermissionUi(){
   document.body.classList.toggle('editor-open', showEd && WF.prompt_bar);
 }
 window.toggleEditorHub = function(force){
-  if (!viewerPerms.can_edit) { showToast('World Editor is restricted to Owner, Admin, and Contributors.', { warn: true }); return; }
+  if (!viewerPerms.can_edit) { showToast('⚡ God Mode is restricted to Owner, Admin, and Contributors.', { warn: true }); return; }
   editorHubOpen = (typeof force === 'boolean') ? force : !editorHubOpen;
   if (!editorHubOpen) {
     if (editMode) { editMode = false; selectedObj = null; updateEditHud(); }
@@ -5042,13 +5042,13 @@ window.__cereCameraPreset = (preset) => {
 // 10b. Auto-Scaling Mobile Quality Ladder, Battery Saver, Touch Controls & i18n
 // ---------------------------------------------------------------------------
 const CERE_I18N = {
-  en: { worlds: '← Worlds', view: 'View ▾', quests: 'Quests', social: 'Social', huddle: 'Huddle', systems: 'Systems', editor: 'Editor', chat: 'Chat', chatPh: 'Say nearby, /shout msg, or /w @user msg...' },
-  es: { worlds: '← Mundos', view: 'Vista ▾', quests: 'Misiones', social: 'Social', huddle: 'Sala', systems: 'Sistemas', editor: 'Editor', chat: 'Chat', chatPh: 'Habla cerca, /shout msg o /w @usuario...' },
-  ja: { worlds: '← ワールド', view: '表示 ▾', quests: 'クエスト', social: 'フレンド', huddle: '通話', systems: 'システム', editor: '編集', chat: 'チャット', chatPh: '近くへ発言、/shout または /w @名前...' },
-  pt: { worlds: '← Mundos', view: 'Visão ▾', quests: 'Missões', social: 'Social', huddle: 'Voz', systems: 'Sistemas', editor: 'Editor', chat: 'Chat', chatPh: 'Fale perto, /shout msg ou /w @usuario...' },
-  ko: { worlds: '← 월드', view: '보기 ▾', quests: '퀘스트', social: '소셜', huddle: '음성', systems: '시스템', editor: '에디터', chat: '채팅', chatPh: '근처 대화, /shout 또는 /w @사용자...' },
-  de: { worlds: '← Welten', view: 'Ansicht ▾', quests: 'Quests', social: 'Sozial', huddle: 'Huddle', systems: 'Systeme', editor: 'Editor', chat: 'Chat', chatPh: 'In der Nähe, /shout oder /w @Nutzer...' },
-  fr: { worlds: '← Mondes', view: 'Vue ▾', quests: 'Quêtes', social: 'Social', huddle: 'Vocal', systems: 'Systèmes', editor: 'Éditeur', chat: 'Chat', chatPh: 'Parler proche, /shout ou /w @joueur...' },
+  en: { worlds: '← Worlds', view: 'View ▾', quests: 'Quests', social: 'Social', huddle: 'Huddle', systems: 'Systems', editor: '⚡ God Mode', chat: 'Chat', chatPh: 'Say nearby, /shout msg, or /w @user msg...' },
+  es: { worlds: '← Mundos', view: 'Vista ▾', quests: 'Misiones', social: 'Social', huddle: 'Sala', systems: 'Sistemas', editor: '⚡ God Mode', chat: 'Chat', chatPh: 'Habla cerca, /shout msg o /w @usuario...' },
+  ja: { worlds: '← ワールド', view: '表示 ▾', quests: 'クエスト', social: 'フレンド', huddle: '通話', systems: 'システム', editor: '⚡ God Mode', chat: 'チャット', chatPh: '近くへ発言、/shout または /w @名前...' },
+  pt: { worlds: '← Mundos', view: 'Visão ▾', quests: 'Missões', social: 'Social', huddle: 'Voz', systems: 'Sistemas', editor: '⚡ God Mode', chat: 'Chat', chatPh: 'Fale perto, /shout msg ou /w @usuario...' },
+  ko: { worlds: '← 월드', view: '보기 ▾', quests: '퀘스트', social: '소셜', huddle: '음성', systems: '시스템', editor: '⚡ God Mode', chat: '채팅', chatPh: '근처 대화, /shout 또는 /w @사용자...' },
+  de: { worlds: '← Welten', view: 'Ansicht ▾', quests: 'Quests', social: 'Sozial', huddle: 'Huddle', systems: 'Systeme', editor: '⚡ God Mode', chat: 'Chat', chatPh: 'In der Nähe, /shout oder /w @Nutzer...' },
+  fr: { worlds: '← Mondes', view: 'Vue ▾', quests: 'Quêtes', social: 'Social', huddle: 'Vocal', systems: 'Systèmes', editor: '⚡ God Mode', chat: 'Chat', chatPh: 'Parler proche, /shout ou /w @joueur...' },
 };
 let activeLocale = 'en';
 window.setCereLocale = (lang) => {
@@ -8738,6 +8738,276 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     _idx2 = _base_js.rfind(_marker2)
     if _idx2 != -1:
         _base_js = _base_js[:_idx2] + _analytics_hook + _base_js[_idx2:]
+    # --- God Mode / Guardian Mode / Guide Mode RBAC Overlay ---
+    _god_mode_hook = r"""
+// [GOD_MODE_HOOK] Unified Role-Scoped God Mode / Guardian Mode / Guide Mode Overlay UI
+(function(){
+  var _gmOpen = false;
+  var _gmActorId = 'creator_owner';
+  var _gmActiveTab = 'build';
+  var _gmSnapshot = null;
+  var _gmDrawerEl = null;
+
+  var GM_ROLE_BADGES = {
+    owner: '\u26a1 God Mode',
+    admin: '\u26a1 God Mode',
+    contributor: '\u26a1 God Mode',
+    guardian: '\u{1f6e1}\ufe0f Guardian Mode',
+    guide: '\u{1f9ed} Guide Mode',
+    member: '\u{1f9ed} Guide Mode'
+  };
+  var GM_ROLE_ICONS = {
+    owner: 'owner', admin: 'admin', contributor: 'contributor',
+    guardian: 'guardian', guide: 'guide', member: 'guide'
+  };
+
+  function _gmEsc(v){
+    return String(v == null ? '' : v).replace(/[&<>"']/g, function(c){
+      return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c];
+    });
+  }
+
+  function _gmEnsureDrawer(){
+    if (_gmDrawerEl && document.body.contains(_gmDrawerEl)) return _gmDrawerEl;
+    var d = document.createElement('div');
+    d.id = 'cereGodModeDrawer';
+    d.style.cssText = 'position:fixed;top:56px;right:14px;width:350px;max-height:calc(100vh - 72px);overflow-y:auto;z-index:99990;display:none;background:rgba(15,20,35,0.88);backdrop-filter:blur(18px) saturate(1.4);border:1px solid rgba(120,140,200,0.25);border-radius:14px;padding:16px;font-family:system-ui,-apple-system,sans-serif;color:#e2e8f0;box-shadow:0 8px 32px rgba(0,0,0,0.5),0 0 0 1px rgba(255,255,255,0.06) inset;';
+    document.body.appendChild(d);
+    _gmDrawerEl = d;
+    return d;
+  }
+
+  function _gmRoleBadge(role){
+    var key = String(role || 'denied');
+    if (key === 'denied') return '\ud83d\udd12 Access Denied';
+    return GM_ROLE_BADGES[key] || '\u26a1 God Mode';
+  }
+
+  function _gmRenderTabs(permittedTabs){
+    var tabs = ['build','live_ops','players_replays','economy_events','moderators','confused_player_radar','wayfinding_beacons','incident_queue'];
+    var labels = {
+      build:'Build', live_ops:'Live Ops', players_replays:'Players & Replays',
+      economy_events:'Economy & Events', moderators:'Moderators',
+      confused_player_radar:'Confused-Player Radar', wayfinding_beacons:'Wayfinding Beacons',
+      incident_queue:'Incident Queue'
+    };
+    var html = '<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:12px;">';
+    for (var i = 0; i < tabs.length; i++){
+      var t = tabs[i];
+      if (!permittedTabs || permittedTabs.indexOf(t) === -1) continue;
+      var active = (t === _gmActiveTab);
+      html += '<button data-gm-tab="' + t + '" onclick="window.__cereGodMode.switchTab(\'' + t + '\')" style="padding:4px 10px;border-radius:8px;border:1px solid ' + (active ? 'rgba(99,179,237,0.6)' : 'rgba(120,140,200,0.2)') + ';background:' + (active ? 'rgba(99,179,237,0.18)' : 'transparent') + ';color:#e2e8f0;font-size:11px;cursor:pointer;white-space:nowrap;">' + (labels[t] || t) + '</button>';
+    }
+    html += '</div>';
+    return html;
+  }
+
+  function _gmRenderTabContent(snap){
+    var html = '';
+    if (_gmActiveTab === 'build'){
+      html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">World Build Tools</div>';
+      html += '<div style="font-size:11px;color:#64748b;">Objects: ' + (snap.object_count || 0) + ' | Regions: ' + (snap.region_count || 0) + '</div>';
+      html += '<button onclick="window.toggleEditMode()" style="margin-top:8px;padding:6px 14px;border-radius:8px;border:1px solid rgba(99,179,237,0.4);background:rgba(99,179,237,0.12);color:#93c5fd;font-size:12px;cursor:pointer;">Toggle 3D Editor</button>';
+    } else if (_gmActiveTab === 'live_ops'){
+      html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Live Operations</div>';
+      html += '<div style="display:flex;gap:6px;flex-wrap:wrap;">';
+      html += '<button onclick="window.__cereGodMode._toggleHeatmap()" style="padding:5px 12px;border-radius:8px;border:1px solid rgba(251,191,36,0.4);background:rgba(251,191,36,0.1);color:#fbbf24;font-size:11px;cursor:pointer;">\u{1f525} Toggle Heatmap</button>';
+      html += '<button onclick="window.__cereGodMode._startReplayPlayback()" style="padding:5px 12px;border-radius:8px;border:1px solid rgba(52,211,153,0.4);background:rgba(52,211,153,0.1);color:#34d399;font-size:11px;cursor:pointer;">\u2708\ufe0f Replay Last 10Hz</button>';
+      html += '</div>';
+      if (snap.active_players != null) html += '<div style="margin-top:8px;font-size:11px;color:#64748b;">Active Players: ' + snap.active_players + '</div>';
+    } else if (_gmActiveTab === 'players_replays'){
+      html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Players & Replays</div>';
+      var replays = (snap.replays || []).slice(0, 5);
+      if (replays.length === 0) html += '<div style="font-size:11px;color:#64748b;">No replays available</div>';
+      for (var ri = 0; ri < replays.length; ri++){
+        var rp = replays[ri];
+        html += '<div style="padding:6px 8px;margin-bottom:4px;border-radius:6px;background:rgba(255,255,255,0.04);font-size:11px;cursor:pointer;" onclick="window.__cereGodMode._playReplay(' + ri + ')">';
+        html += '<span style="color:#93c5fd;">' + _gmEsc(rp.label || rp.id || ('Replay #' + ri)) + '</span>';
+        html += ' <span style="color:#64748b;">(' + (rp.duration_s || '?') + 's)</span>';
+        html += '</div>';
+      }
+    } else if (_gmActiveTab === 'economy_events'){
+      html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Economy & Events</div>';
+      html += '<div style="font-size:11px;color:#64748b;">Treasury: ' + (snap.treasury || 0) + ' | Active Events: ' + (snap.active_events || 0) + '</div>';
+    } else if (_gmActiveTab === 'moderators'){
+      html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Moderators</div>';
+      html += '<form onsubmit="window.__cereGodMode._recruitMod(event)" style="margin-bottom:10px;">';
+      html += '<input name="mod_name" placeholder="Name" required style="width:100%;padding:5px 8px;margin-bottom:4px;border-radius:6px;border:1px solid rgba(120,140,200,0.2);background:rgba(0,0,0,0.3);color:#e2e8f0;font-size:11px;box-sizing:border-box;">';
+      html += '<select name="mod_role" style="width:100%;padding:5px 8px;margin-bottom:4px;border-radius:6px;border:1px solid rgba(120,140,200,0.2);background:rgba(0,0,0,0.3);color:#e2e8f0;font-size:11px;box-sizing:border-box;"><option value="guardian">Guardian (Mod)</option><option value="guide">Guide (Helper)</option></select>';
+      html += '<select name="mod_type" style="width:100%;padding:5px 8px;margin-bottom:4px;border-radius:6px;border:1px solid rgba(120,140,200,0.2);background:rgba(0,0,0,0.3);color:#e2e8f0;font-size:11px;box-sizing:border-box;"><option value="human">Human</option><option value="ai_agent">AI Agent</option></select>';
+      html += '<button type="submit" style="padding:5px 14px;border-radius:8px;border:1px solid rgba(167,139,250,0.4);background:rgba(167,139,250,0.12);color:#a78bfa;font-size:11px;cursor:pointer;">Recruit Moderator</button>';
+      html += '</form>';
+      var mods = snap.moderators || [];
+      for (var mi = 0; mi < mods.length; mi++){
+        html += '<div style="padding:4px 8px;margin-bottom:3px;border-radius:6px;background:rgba(255,255,255,0.04);font-size:11px;">';
+        html += '<span style="color:#a78bfa;">' + _gmEsc(mods[mi].display_name || mods[mi].actor_id || mods[mi].name || ('Mod #' + mi)) + '</span> ';
+        html += '<span style="color:#64748b;">(' + _gmEsc(mods[mi].role || 'guardian') + ' · ' + _gmEsc(mods[mi].actor_kind || mods[mi].type || 'human') + ')</span></div>';
+      }
+    } else if (_gmActiveTab === 'confused_player_radar' || _gmActiveTab === 'wayfinding_beacons'){
+      html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Confused-Player Radar (Human-ToM) & Beacons</div>';
+      var radar = snap.confused_player_radar || {};
+      var confused = radar.stuck_hotspots || snap.confused_players || [];
+      if (confused.length === 0) html += '<div style="font-size:11px;color:#34d399;">No stuck/confused hotspots detected \u2705</div>';
+      for (var ci = 0; ci < confused.length; ci++){
+        html += '<div style="padding:4px 8px;margin-bottom:3px;border-radius:6px;background:rgba(239,68,68,0.08);font-size:11px;">';
+        html += '\u26a0\ufe0f ' + _gmEsc(confused[ci].zone || confused[ci].player_id || 'Hotspot') + ' at (' + Number(confused[ci].x || 0).toFixed(0) + ', ' + Number(confused[ci].z || 0).toFixed(0) + ')</div>';
+      }
+      html += '<button onclick="window.__cereGodMode._spawnBeacon()" style="margin-top:8px;padding:5px 12px;border-radius:8px;border:1px solid rgba(56,189,248,0.4);background:rgba(56,189,248,0.12);color:#38bdf8;font-size:11px;cursor:pointer;">\u{1f9ed} Spawn Waypoint Beacon</button>';
+    } else if (_gmActiveTab === 'incident_queue'){
+      html += '<div style="font-size:12px;color:#94a3b8;margin-bottom:8px;">Incident Queue</div>';
+      var incidents = snap.incidents || [];
+      if (incidents.length === 0) html += '<div style="font-size:11px;color:#34d399;">Queue clear \u2705</div>';
+      for (var ii = 0; ii < incidents.length; ii++){
+        var inc = incidents[ii];
+        html += '<div style="padding:6px 8px;margin-bottom:4px;border-radius:6px;background:rgba(251,191,36,0.06);border-left:3px solid ' + (inc.severity === 'critical' ? '#ef4444' : '#fbbf24') + ';font-size:11px;">';
+        html += '<div style="color:#fbbf24;font-weight:600;">' + _gmEsc(inc.title || inc.type || 'Incident') + '</div>';
+        html += '<div style="color:#64748b;margin-top:2px;">' + _gmEsc(inc.description || '') + '</div>';
+        html += '<div style="margin-top:4px;display:flex;gap:4px;">';
+        html += '<button onclick="window.__cereGodMode._resolveIncident(' + ii + ')" style="padding:3px 8px;border-radius:6px;border:1px solid rgba(52,211,153,0.3);background:transparent;color:#34d399;font-size:10px;cursor:pointer;">Resolve</button>';
+        html += '</div></div>';
+      }
+    }
+    return html;
+  }
+
+  function _gmRender(){
+    if (!_gmSnapshot) return;
+    var d = _gmEnsureDrawer();
+    var role = (_gmSnapshot.actor && _gmSnapshot.actor.role) || _gmSnapshot.role || 'denied';
+    var badge = _gmRoleBadge(role);
+    var permitted = Array.isArray(_gmSnapshot.permitted_tabs) ? _gmSnapshot.permitted_tabs : (Array.isArray(_gmSnapshot.tabs) ? _gmSnapshot.tabs : []);
+    if (permitted.length > 0 && permitted.indexOf(_gmActiveTab) === -1) {
+      _gmActiveTab = permitted[0];
+    }
+    var html = '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">';
+    html += '<span style="font-size:15px;font-weight:700;letter-spacing:0.3px;">' + badge + '</span>';
+    html += '<button onclick="window.__cereGodMode.close()" style="background:none;border:none;color:#94a3b8;font-size:18px;cursor:pointer;padding:0 4px;">\u00d7</button>';
+    html += '</div>';
+    html += '<div style="margin-bottom:10px;"><button onclick="window.__cereGodMode.dropToMortal()" style="padding:6px 14px;border-radius:8px;border:1px solid rgba(251,146,60,0.4);background:rgba(251,146,60,0.1);color:#fb923c;font-size:12px;cursor:pointer;width:100%;">\u{1f9d1} Drop to Mortal (1x)</button></div>';
+    if (_gmSnapshot.error) {
+      html += '<div style="margin-bottom:10px;padding:6px 10px;border-radius:8px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.4);color:#fca5a5;font-size:11px;">God Mode unavailable: ' + _gmEsc(_gmSnapshot.error) + '</div>';
+    }
+    if (permitted.length > 0) {
+      html += _gmRenderTabs(permitted);
+      html += _gmRenderTabContent(_gmSnapshot);
+    } else if (!_gmSnapshot.error) {
+      html += '<div style="padding:8px 10px;border-radius:8px;background:rgba(239,68,68,0.10);color:#fca5a5;font-size:11px;">No elevated controls permitted for this role.</div>';
+    }
+    d.innerHTML = html;
+  }
+
+  async function _gmFetchSnapshot(){
+    var url = '/v1/cereworld/godmode/snapshot?world=' + encodeURIComponent(typeof _initWorldId === 'string' ? _initWorldId : 'aethergate_frontier') + '&actor=' + encodeURIComponent(_gmActorId);
+    try {
+      var r = await fetch(url);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      var snap = await r.json();
+      var role = (snap && snap.actor && snap.actor.role) || (snap && snap.role) || 'denied';
+      var allowedRoles = ['owner','admin','contributor','guardian','guide','member'];
+      if (!snap || typeof snap !== 'object' || allowedRoles.indexOf(String(role)) === -1) {
+        throw new Error('unauthorized or malformed snapshot');
+      }
+      var tabs = Array.isArray(snap.permitted_tabs) ? snap.permitted_tabs : (Array.isArray(snap.tabs) ? snap.tabs : []);
+      snap.role = role;
+      snap.permitted_tabs = tabs;
+      snap.replays = (snap.players_replays && snap.players_replays.recent_replays) || snap.replays || [];
+      _gmSnapshot = snap;
+    } catch(e) {
+      _gmSnapshot = { role: 'denied', error: String((e && e.message) || e), permitted_tabs: [], tabs: [], object_count: 0, region_count: 0, replays: [], moderators: [], confused_players: [], incidents: [], treasury: 0, active_events: 0 };
+    }
+  }
+
+  window.__cereGodMode = {
+    open: async function(actorId){
+      _gmActorId = actorId || 'creator_owner';
+      await _gmFetchSnapshot();
+      _gmOpen = true;
+      var d = _gmEnsureDrawer();
+      d.style.display = 'block';
+      _gmRender();
+      var permitted = (_gmSnapshot && Array.isArray(_gmSnapshot.permitted_tabs)) ? _gmSnapshot.permitted_tabs : [];
+      if (permitted.indexOf('build') !== -1 && typeof editMode !== 'undefined' && !editMode && typeof window.toggleEditMode === 'function') {
+        window.toggleEditMode();
+      }
+    },
+    close: function(){
+      _gmOpen = false;
+      var d = _gmEnsureDrawer();
+      d.style.display = 'none';
+    },
+    toggle: function(actorId){
+      if (_gmOpen) { window.__cereGodMode.close(); }
+      else { window.__cereGodMode.open(actorId); }
+    },
+    dropToMortal: function(){
+      if (typeof editMode !== 'undefined' && editMode && typeof window.toggleEditMode === 'function') {
+        window.toggleEditMode();
+      }
+      window.__cereGodMode.close();
+    },
+    switchTab: function(tabId){
+      var permitted = (_gmSnapshot && Array.isArray(_gmSnapshot.permitted_tabs)) ? _gmSnapshot.permitted_tabs : [];
+      if (permitted.indexOf(String(tabId)) === -1) return;
+      _gmActiveTab = String(tabId);
+      _gmRender();
+    },
+    _spawnBeacon: async function(){
+      var wid = typeof _initWorldId === 'string' ? _initWorldId : 'aethergate_frontier';
+      try {
+        await fetch('/v1/cereworld/godmode/action', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ world_id: wid, actor_id: _gmActorId, action: 'spawn_waypoint_beacon', target_player: 'nearest_newcomer', params: { zone: 'spawn' } }) });
+        await _gmFetchSnapshot(); _gmRender();
+      } catch(e){}
+    },
+    _toggleHeatmap: function(){
+      if (window.__cereSpatialHeatmap && typeof window.__cereSpatialHeatmap.render === 'function'){
+        var cells = (_gmSnapshot && _gmSnapshot.heatmap_cells) || [];
+        if (cells.length > 0) { window.__cereSpatialHeatmap.render(cells); }
+        else { window.__cereSpatialHeatmap.clear(); }
+      }
+    },
+    _startReplayPlayback: function(){
+      if (window.__cereFlightPlayback && typeof window.__cereFlightPlayback.load === 'function'){
+        var frames = (_gmSnapshot && _gmSnapshot.replay_frames) || [];
+        if (frames.length > 0){ window.__cereFlightPlayback.load(frames); window.__cereFlightPlayback.play(1); }
+      }
+    },
+    _playReplay: function(idx){
+      var replays = (_gmSnapshot && _gmSnapshot.replays) || [];
+      if (idx >= 0 && idx < replays.length && replays[idx].frames){
+        if (window.__cereFlightPlayback && typeof window.__cereFlightPlayback.load === 'function'){
+          window.__cereFlightPlayback.load(replays[idx].frames);
+          window.__cereFlightPlayback.play(1);
+        }
+      }
+    },
+    _recruitMod: async function(ev){
+      ev.preventDefault();
+      var fd = new FormData(ev.target);
+      var wid = typeof _initWorldId === 'string' ? _initWorldId : 'aethergate_frontier';
+      var rawName = String(fd.get('mod_name') || '').trim();
+      var targetId = rawName.toLowerCase().replace(/[^a-z0-9_]+/g, '_') || 'mod_helper';
+      var payload = { world_id: wid, actor_id: _gmActorId, op: 'recruit', target_id: targetId, display_name: rawName, role: String(fd.get('mod_role') || 'guardian'), actor_kind: String(fd.get('mod_type') || 'human') };
+      try {
+        await fetch('/v1/cereworld/godmode/moderators', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload) });
+        await _gmFetchSnapshot(); _gmRender();
+      } catch(e){}
+    },
+    _resolveIncident: async function(idx){
+      var incidents = (_gmSnapshot && _gmSnapshot.incidents) || [];
+      if (idx < 0 || idx >= incidents.length) return;
+      var wid = typeof _initWorldId === 'string' ? _initWorldId : 'aethergate_frontier';
+      try {
+        await fetch('/v1/cereworld/godmode/action', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({ world_id: wid, actor_id: _gmActorId, action: 'resolve_incident', params: { incident_id: incidents[idx].incident_id || incidents[idx].id || String(idx) } }) });
+        await _gmFetchSnapshot(); _gmRender();
+      } catch(e){}
+    },
+  };
+})();
+"""
+    _marker_gm = '\n})();\n'
+    _idx_gm = _base_js.rfind(_marker_gm)
+    if _idx_gm != -1:
+        _base_js = _base_js[:_idx_gm] + _god_mode_hook + _base_js[_idx_gm:]
     _gauntlet_dir = Path(__file__).resolve().parent / 'gauntlet_modules'
     _injection = ''
     if _gauntlet_dir.is_dir():
