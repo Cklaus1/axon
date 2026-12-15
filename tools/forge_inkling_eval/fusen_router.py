@@ -8326,6 +8326,35 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "text/html; charset=utf-8", html.encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"worlds/lobby: {exc}"}).encode("utf-8"))
+            elif urllib.parse.urlsplit(self.path).path == "/v1/worlds/create-construct" or urllib.parse.urlsplit(self.path).path.startswith("/v1/worlds/create-construct?"):
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_matrix_creator_studio import render_matrix_construct_html  # type: ignore[import-not-found]
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _owner = (_qs.get("owner") or ["cklaus"])[0]
+                    self._send(200, "text/html; charset=utf-8", render_matrix_construct_html(_owner).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"worlds/create-construct: {exc}"}).encode("utf-8"))
+            elif urllib.parse.urlsplit(self.path).path == "/v1/cereworld/construct/status":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_matrix_creator_studio import MatrixCreatorStudioStore  # type: ignore[import-not-found]
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _sid = (_qs.get("session_id") or [""])[0]
+                    _res = MatrixCreatorStudioStore().get_build_status(_sid)
+                    self._send(int(_res.get("status", 200)), "application/json", json.dumps(_res).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"construct/status: {exc}"}).encode("utf-8"))
+            elif urllib.parse.urlsplit(self.path).path == "/v1/cereworld/godmode/playtest-gates":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_matrix_creator_studio import MatrixCreatorStudioStore  # type: ignore[import-not-found]
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _wid = (_qs.get("world_id") or _qs.get("world") or ["aethergate_frontier"])[0]
+                    _res = MatrixCreatorStudioStore().get_playtest_gates(_wid)
+                    self._send(200, "application/json", json.dumps(_res).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"godmode/playtest-gates: {exc}"}).encode("utf-8"))
             elif urllib.parse.urlsplit(self.path).path == "/v1/worlds/lobby.json":
                 try:
                     _ensure_omniworld_path()
@@ -10318,6 +10347,73 @@ def make_handler(engine: FusenRouterEngine):
                     }).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"experiments/thumbnails/event: {exc}"}).encode("utf-8"))
+                return
+
+            _cpath = urllib.parse.urlsplit(self.path).path
+            if _cpath == "/v1/cereworld/construct/start" or _cpath.startswith("/v1/cereworld/construct/") or _cpath == "/v1/cereworld/godmode/playtest-gates":
+                if length > 4_194_304:
+                    self._send(413, "application/json", b'{"error":"payload_too_large"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    try:
+                        _body = json.loads(raw.decode("utf-8") or "{}")
+                        if not isinstance(_body, dict):
+                            self._send(400, "application/json", json.dumps({"error": "JSON body must be an object"}).encode("utf-8"))
+                            return
+                    except (ValueError, UnicodeDecodeError):
+                        self._send(400, "application/json", json.dumps({"error": "invalid JSON body"}).encode("utf-8"))
+                        return
+                    if _cpath == "/v1/cereworld/construct/start":
+                        from cereworld_matrix_creator_studio import MatrixCreatorStudioStore  # type: ignore[import-not-found]
+                        _res = MatrixCreatorStudioStore().start_session(str(_body.get("owner_id", "cklaus")))
+                        self._send(int(_res.get("status", 200)), "application/json", json.dumps(_res).encode("utf-8"))
+                    elif _cpath == "/v1/cereworld/construct/reply":
+                        from cereworld_matrix_creator_studio import MatrixCreatorStudioStore  # type: ignore[import-not-found]
+                        _sid = str(_body.get("session_id") or "")
+                        _msg = str(_body.get("message") or "")
+                        _use_llm = bool(_body.get("use_llm", True))
+                        if not _sid:
+                            self._send(400, "application/json", json.dumps({"error": "session_id required"}).encode("utf-8"))
+                            return
+                        _res = MatrixCreatorStudioStore().reply(_sid, _msg, use_llm=_use_llm)
+                        self._send(int(_res.get("status", 200)), "application/json", json.dumps(_res).encode("utf-8"))
+                    elif _cpath == "/v1/cereworld/construct/build":
+                        from cereworld_matrix_creator_studio import MatrixCreatorStudioStore  # type: ignore[import-not-found]
+                        _sid = str(_body.get("session_id") or "")
+                        if not _sid:
+                            self._send(400, "application/json", json.dumps({"error": "session_id required"}).encode("utf-8"))
+                            return
+                        _res = MatrixCreatorStudioStore().confirm_and_build(
+                            _sid,
+                            overrides=_body.get("overrides") if isinstance(_body.get("overrides"), dict) else None,
+                            sync=bool(_body.get("sync", False)),
+                        )
+                        self._send(int(_res.get("status", 200)), "application/json", json.dumps(_res).encode("utf-8"))
+                    elif _cpath == "/v1/cereworld/godmode/playtest-gates":
+                        from cereworld_matrix_creator_studio import MatrixCreatorStudioStore  # type: ignore[import-not-found]
+                        _store = MatrixCreatorStudioStore()
+                        _wid = str(_body.get("world_id") or "aethergate_frontier")
+                        _op = str(_body.get("op") or "")
+                        _mode = str(_body.get("mode") or "rapid")
+                        _actor = str(_body.get("actor_id") or "creator_owner")
+                        if _op == "run_playtest":
+                            _res = _store.run_playtest_gate(_wid, mode=_mode, actor_id=_actor)
+                        elif _op == "publish_public":
+                            _res = _store.publish_world_public(_wid, actor_id=_actor)
+                        elif _op == "unlock_growth_kit":
+                            _res = _store.unlock_growth_kit(_wid, actor_id=_actor)
+                        else:
+                            self._send(400, "application/json", json.dumps({"error": f"unknown playtest-gates op: {_op}"}).encode("utf-8"))
+                            return
+                        self._send(int(_res.get("status", 200)), "application/json", json.dumps(_res).encode("utf-8"))
+                    else:
+                        self._send(404, "application/json", json.dumps({"error": f"unknown construct path: {_cpath}"}).encode("utf-8"))
+                except (PermissionError, ValueError) as exc:
+                    _code = 403 if isinstance(exc, PermissionError) else 400
+                    self._send(_code, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"construct/playtest-gates: {exc}"}).encode("utf-8"))
                 return
 
             if urllib.parse.urlsplit(self.path).path.startswith("/v1/cereworld/godmode/"):

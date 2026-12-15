@@ -1637,7 +1637,7 @@ body{{margin:0;background:radial-gradient(circle at 20% 0%,#0f2738 0%,var(--bg) 
       <option value="KR">🇰🇷 KR</option>
     </select>
     <span class="player-pill" id="navPlayerPill">🔥 @cklaus</span>
-    <button class="btn btn-primary" id="btnOpenCreate" onclick="openCreateModal(true)">+ Create World</button>
+    <button class="btn btn-primary" id="btnOpenCreate" onclick="window.location.href='/v1/worlds/create-construct'">+ Create World</button>
   </div>
 </nav>
 
@@ -1682,8 +1682,13 @@ body{{margin:0;background:radial-gradient(circle at 20% 0%,#0f2738 0%,var(--bg) 
     <div class="field"><label>Base WorldPack Template</label>
       <select id="cwTpl">
         <option value="aethergate_frontier">Aethergate Frontier (Full RPG + Vehicles + Survival)</option>
+        <option value="neon_harbor">Neon Harbor (Cyber-Dock Social Hub)</option>
         <option value="sunset_speedway">Sunset Speedway (Golden-Hour Racing)</option>
         <option value="zen_sanctuary">Zen Sanctuary (Peaceful Architectural Builder)</option>
+        <option value="sunken_catacombs">Sunken Catacombs (Co-Op Dungeon Delve)</option>
+        <option value="taste_arena">Taste Arena (Culinary Battle Stage)</option>
+        <option value="founders_campus">Founders Campus (Builder Coliving Hub)</option>
+        <option value="chat_sandbox">Chat Sandbox (Casual Social Playground)</option>
       </select>
     </div>
     <div class="field"><label>Visibility</label>
@@ -1919,6 +1924,7 @@ renderShelves();
   activeLang = LOBBY_I18N[urlLang] ? urlLang : (LOBBY_I18N[savedLang] ? savedLang : 'en');
   if (urlReg) {{ activeRegion = urlReg.toUpperCase(); const rs = document.getElementById('lobbyRegionSel'); if (rs) rs.value = activeRegion; const ss = document.getElementById('sortSel'); if (ss && activeRegion !== 'GLOBAL') ss.value = 'regional'; }}
   window.setLobbyLocale(activeLang);
+  if (qp.get('classic_create') === '1') {{ openCreateModal(true); }}
 }}
 </script>
 </body>

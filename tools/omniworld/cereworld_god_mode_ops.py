@@ -71,6 +71,7 @@ ROLES: Dict[str, Dict[str, Any]] = {
             "broadcast_megaphone", "create_team_invite", "update_trust_safety",
             "toggle_freeze_chat", "toggle_world_lockdown",
             "revenue_cohorts_view", "trust_safety_view",
+            "run_rapid_mel_playtest", "run_1x_mel_playtest", "publish_world_public", "unlock_growth_kit",
         },
     },
     "guardian": {
@@ -830,6 +831,77 @@ class GodModeOpsStore:
                 outcome = "world_lockdown_toggled"
                 snap_result["world_locked"] = bool(new_val)
 
+            elif action in ("run_rapid_mel_playtest", "run_1x_mel_playtest", "publish_world_public", "unlock_growth_kit"):
+                try:
+                    from cereworld_matrix_creator_studio import MatrixCreatorStudioStore
+                    mc_store = MatrixCreatorStudioStore()
+                except Exception:
+                    with self._connect() as conn:
+                        eh = self._append_audit(
+                            conn, world_id=world_id, actor_id=actor_id, actor_role=caller["role"],
+                            actor_kind=caller["actor_kind"], action=action, target_player=target_player,
+                            allowed=False, outcome="creator_studio_unavailable", params=p,
+                        )
+                    return {
+                        "ok": False,
+                        "status": 503,
+                        "error": "creator_studio_unavailable",
+                        "audit_hash": eh,
+                    }
+
+                if action == "run_rapid_mel_playtest":
+                    res = mc_store.run_playtest_gate(world_id, mode="rapid", actor_id=actor_id)
+                    snap_result["playtest_result"] = res
+                    snap_result["gates"] = res.get("gates")
+                    outcome = f"playtest_rapid:{res.get('status')}"
+
+                elif action == "run_1x_mel_playtest":
+                    res = mc_store.run_playtest_gate(world_id, mode="human_1x", actor_id=actor_id)
+                    snap_result["playtest_result"] = res
+                    snap_result["gates"] = res.get("gates")
+                    outcome = f"playtest_1x:{res.get('status')}"
+
+                elif action == "publish_world_public":
+                    res = mc_store.publish_world_public(world_id, actor_id=actor_id)
+                    if not res.get("ok"):
+                        with self._connect() as conn:
+                            eh = self._append_audit(
+                                conn, world_id=world_id, actor_id=actor_id, actor_role=caller["role"],
+                                actor_kind=caller["actor_kind"], action=action, target_player=target_player,
+                                allowed=False, outcome=f"publish_denied:{res.get('error')}", params=p,
+                            )
+                        return {
+                            "ok": False,
+                            "status": res.get("status", 403),
+                            "error": res.get("error"),
+                            "gates": res.get("gates"),
+                            "audit_hash": eh,
+                        }
+                    snap_result["visibility"] = "public"
+                    snap_result["gates"] = res.get("gates")
+                    outcome = "world_published_public"
+
+                elif action == "unlock_growth_kit":
+                    res = mc_store.unlock_growth_kit(world_id, actor_id=actor_id)
+                    if not res.get("ok"):
+                        with self._connect() as conn:
+                            eh = self._append_audit(
+                                conn, world_id=world_id, actor_id=actor_id, actor_role=caller["role"],
+                                actor_kind=caller["actor_kind"], action=action, target_player=target_player,
+                                allowed=False, outcome=f"growth_kit_denied:{res.get('error')}", params=p,
+                            )
+                        return {
+                            "ok": False,
+                            "status": res.get("status", 403),
+                            "error": res.get("error"),
+                            "gates": res.get("gates"),
+                            "audit_hash": eh,
+                        }
+                    snap_result["growth_kit_active"] = True
+                    snap_result["unlocked_assets"] = res.get("unlocked_assets")
+                    snap_result["gates"] = res.get("gates")
+                    outcome = "growth_kit_unlocked"
+
             eh = self._append_audit(
                 conn, world_id=world_id, actor_id=actor_id, actor_role=caller["role"],
                 actor_kind=caller["actor_kind"], action=action, target_player=target_player,
@@ -934,12 +1006,32 @@ class GodModeOpsStore:
                 snap["audit_tail"] = [dict(r) for r in aud_rows]
 
             # --- SaaS PM God Mode Sections ---
-            if "build_edit" in perms or "promote_canary" in perms:
+            if "build_edit" in perms or "promote_canary" in perms or "growth_lab_view" in perms:
                 sr_rows = conn.execute(
                     "SELECT release_id, branch, rollout_pct, status, summary, created_by, approved_by, auto_rollback_enabled, created_utc FROM staging_releases WHERE world_id=? ORDER BY created_utc DESC LIMIT 8",
                     (world_id,),
                 ).fetchall()
                 snap["staging_releases"] = [dict(r) for r in sr_rows]
+
+            if "growth_lab_view" in perms or "build_edit" in perms:
+                try:
+                    from cereworld_matrix_creator_studio import MatrixCreatorStudioStore
+                    mc_store = MatrixCreatorStudioStore()
+                    snap["playtest_gates"] = mc_store.get_playtest_gates(world_id)
+                except Exception:
+                    snap["playtest_gates"] = {
+                        "ok": False,
+                        "world_id": world_id,
+                        "rapid_passed": False,
+                        "human_1x_passed": False,
+                        "public_publish_unlocked": False,
+                        "public_invites_unlocked": False,
+                        "growth_kit_unlocked": False,
+                        "featured_eligible": False,
+                        "visibility": "invite_only",
+                        "rapid_score": 0.0,
+                        "nps_score": 0.0,
+                    }
 
             if "schedule_drop" in perms or "economy_pricing" in perms or "live_ops_view" in perms:
                 sd_rows = conn.execute(
@@ -1161,6 +1253,7 @@ def run_self_test() -> Dict[str, Any]:
         sn_mod = store.get_god_mode_snapshot(wid, "mod_alex")
         sn_gui = store.get_god_mode_snapshot(wid, "mel_guide_ai")
         checks["owner_sees_all_tabs"] = "economy_events" in sn_own and "moderators" in sn_own
+        checks["owner_snapshot_has_playtest_gates"] = "playtest_gates" in sn_own
         checks["guardian_hides_economy_and_moderators"] = "economy_events" not in sn_mod and "moderators" not in sn_mod and "incidents" in sn_mod
         checks["guide_sees_only_radar"] = "confused_player_radar" in sn_gui and "economy_events" not in sn_gui and "incidents" not in sn_gui
 
@@ -1232,6 +1325,16 @@ def run_self_test() -> Dict[str, Any]:
         # Member (guide role) still gets HTTP 403 on rollback_circuit_breaker
         guide_rb = store.execute_action(wid, "mel_guide_ai", "rollback_circuit_breaker", "", {})
         checks["guide_forbidden_circuit_breaker"] = bool(guide_rb["status"] == 403)
+
+        # --- Playtest and MatrixCreatorStudio delegation assertions ---
+        # Verify owner can execute new playtest actions and gets 200
+        o_rapid = store.execute_action(wid, "creator_owner", "run_rapid_mel_playtest", "", {})
+        o_1x = store.execute_action(wid, "creator_owner", "run_1x_mel_playtest", "", {})
+        checks["owner_can_run_playtests"] = bool(o_rapid["status"] == 200 and o_1x["status"] == 200)
+
+        # Verify guide cannot publish world public
+        guide_pub = store.execute_action(wid, "mel_guide_ai", "publish_world_public", "", {})
+        checks["guide_forbidden_publish_world_public"] = bool(guide_pub["status"] == 403)
 
         # Hash-chained audit integrity
         chain_ok, n_entries = store.verify_audit_chain()

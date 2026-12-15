@@ -9186,6 +9186,29 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       var fn = gl.onboarding_funnel || {};
       var runsCount = (fn.runs != null ? fn.runs : (fn.surveys_count || 0));
       html += '<div style="padding:6px 8px;margin-bottom:8px;border-radius:6px;background:rgba(52,211,153,0.08);border:1px solid rgba(52,211,153,0.25);font-size:11px;color:#a7f3d0;">Onboarding & Surveys · Runs: ' + runsCount + ' · NPS: ' + (fn.avg_nps != null ? fn.avg_nps : '-') + '/10 · Fun: ' + (fn.avg_fun != null ? fn.avg_fun : '-') + '/10</div>';
+      // AI Playtester & Launch Gates panel
+      var ptg = snap.playtest_gates || {};
+      html += '<div style="padding:8px;margin-bottom:8px;border-radius:8px;background:rgba(251,191,36,0.06);border:1px solid rgba(251,191,36,0.2);">';
+      html += '<div style="font-size:11px;color:#fcd34d;margin-bottom:6px;font-weight:600;">\u26A1 AI Playtester & Launch Gates</div>';
+      // Tier 1 Rapid Test
+      html += '<div style="margin-bottom:6px;">';
+      html += '<button onclick="window.__cereGodMode._execAction(\'run_rapid_mel_playtest\')" style="width:100%;padding:5px 10px;margin-bottom:4px;border-radius:6px;border:1px solid rgba(99,179,237,0.45);background:rgba(99,179,237,0.12);color:#93c5fd;font-size:10px;cursor:pointer;">\u26A1 Run Rapid Mel Test (~2 min)</button>';
+      var _pubLabel = (ptg.rapid_passed || ptg.public_publish_unlocked) ? 'Unlocked \u2705' : 'Requires Rapid Test \ud83d\udd12';
+      html += '<button onclick="window.__cereGodMode._execAction(\'publish_world_public\')" style="width:100%;padding:5px 10px;margin-bottom:4px;border-radius:6px;border:1px solid rgba(52,211,153,0.4);background:rgba(52,211,153,0.1);color:' + ((ptg.rapid_passed || ptg.public_publish_unlocked) ? '#6ee7b7' : '#64748b') + ';font-size:10px;cursor:pointer;">\ud83c\udf0d Publish to Public Lobby \u2014 ' + _pubLabel + '</button></div>';
+      // Tier 2 1x Human-Time Test
+      html += '<div style="margin-bottom:6px;">';
+      html += '<button onclick="window.__cereGodMode._execAction(\'run_1x_mel_playtest\')" style="width:100%;padding:5px 10px;margin-bottom:4px;border-radius:6px;border:1px solid rgba(167,139,250,0.4);background:rgba(167,139,250,0.1);color:#c4b5fd;font-size:10px;cursor:pointer;">\ud83e\udde0 Run 1x Human-Time Mel Test</button>';
+      var _gkLabel = ptg.growth_kit_unlocked ? 'Growth Kit Live \u2705' : 'Requires 1x Test \ud83d\udd12';
+      html += '<button onclick="window.__cereGodMode._execAction(\'unlock_growth_kit\')" style="width:100%;padding:5px 10px;margin-bottom:4px;border-radius:6px;border:1px solid rgba(251,191,36,0.4);background:rgba(251,191,36,0.1);color:' + (ptg.growth_kit_unlocked ? '#fcd34d' : '#64748b') + ';font-size:10px;cursor:pointer;">\ud83d\ude80 Unlock Full Growth Kit \u2014 ' + _gkLabel + '</button></div>';
+      // Score badges
+      if (ptg.rapid_score != null || ptg.human_1x_nps != null) {
+        html += '<div style="display:flex;gap:6px;flex-wrap:wrap;font-size:10px;">';
+        if (ptg.rapid_score != null) html += '<span style="padding:3px 8px;border-radius:999px;background:rgba(99,179,237,0.14);color:#93c5fd;">Rapid Score: ' + _gmEsc(String(ptg.rapid_score)) + '</span>';
+        if (ptg.human_1x_nps != null) html += '<span style="padding:3px 8px;border-radius:999px;background:rgba(167,139,250,0.14);color:#c4b5fd;">1x NPS: ' + _gmEsc(String(ptg.human_1x_nps)) + '</span>';
+        html += '</div>';
+      }
+      html += '</div>';
+      // End AI Playtester & Launch Gates panel
       var bWin = gl.bandit_winner || gl.top_bandit_arm || {};
       if (bWin.creative_id) {
         html += '<div style="padding:5px 8px;margin-bottom:8px;border-radius:6px;background:rgba(99,179,237,0.08);font-size:10px;color:#bfdbfe;">\ud83c\udfc6 Bandit Leader: ' + _gmEsc(bWin.creative_id) + ' (' + (bWin.composite_10 || '-') + '/10)</div>';
@@ -9527,6 +9550,17 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     _idx_gm = _base_js.rfind(_marker_gm)
     if _idx_gm != -1:
         _base_js = _base_js[:_idx_gm] + _god_mode_hook + _base_js[_idx_gm:]
+    # Auto-open God Mode when ?god_mode=1 is in URL (creators teleported from Matrix Construct)
+    _gm_autoopen = r"""
+;(function(){
+  if (new URLSearchParams(window.location.search).get('god_mode') === '1') {
+    setTimeout(function(){ if (window.__cereGodMode && typeof window.__cereGodMode.open === 'function') window.__cereGodMode.open(); }, 600);
+  }
+})();
+"""
+    _idx_la = _base_js.rfind(_marker_gm)
+    if _idx_la != -1:
+        _base_js = _base_js[:_idx_la] + _gm_autoopen + _base_js[_idx_la:]
     _living_avatar_hook = r"""
 // ─── Beyond-AAA Living Avatar Pack (Auto-LOD + Neural PD/IK + 52-ARKit Face/Webcam/Voice VC) ───
 (function(){
