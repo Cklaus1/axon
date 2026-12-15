@@ -5,7 +5,7 @@ Unifies WorldBench v2 (Gates 1-8), WorldBench v3 (Gates 9-17), the 6-head neural
 critic suite (Gate 18), the craft/soak/security suite (Gates 19-31), the
 economy/liveops/seasonal suite (Gates 32-33), and the multilingual voice
 accent/codeswitch critic (Gate 34) into a single 50-Dimension, 9-Pillar,
-6-World executive scorecard with an honest top-25 gap backlog, 10 trained
+6-World executive scorecard with an honest top-25 gap backlog, 11 trained
 neural critic model metrics, and a clean Markdown dashboard.
 
 Outputs (atomic, guarded by assert_safe_target) into --out-dir
@@ -432,9 +432,11 @@ def _collect_neural_critic_models(
     v3_results: dict[str, Any],
     *,
     model_dir: Path,
+    human_tom_res: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Collect all 10 trained neural critic model metrics (Gate 18: Models 1-6,
-    Gate 28: Model 7, Gate 31: Model 8, Gate 32: Model 9, Gate 34: Model 10)."""
+    """Collect all 11 trained neural critic model metrics (Gate 18: Models 1-6,
+    Gate 28: Model 7, Gate 31: Model 8, Gate 32: Model 9, Gate 34: Model 10,
+    Human-ToM: Model 11)."""
     v3_gates = v3_results.get("gates") or {}
     models: dict[str, Any] = {}
 
@@ -511,6 +513,20 @@ def _collect_neural_critic_models(
             "checkpoint": acs_meta.get("checkpoint") or str(model_dir / "accent_codeswitch_head.pt"),
         }
 
+    # Model 11 from Human-ToM Mind Core (human_tom_mind_core.pt)
+    if human_tom_res is not None:
+        models["human_tom_mind_core.pt"] = {
+            "gate": "Human-ToM",
+            "model_number": 11,
+            "dim": "social_attention_belief_intent",
+            "backbone": "householder_social_attention_gru",
+            "val_roc_auc": human_tom_res.get("metrics", {}).get("val_surprise_auc", 0.0),
+            "val_goal_acc": human_tom_res.get("metrics", {}).get("val_goal_acc", 0.0),
+            "causal_leak_max": human_tom_res.get("metrics", {}).get("causal_leak_max", 0.0),
+            "latency_ms": human_tom_res.get("metrics", {}).get("latency_ms", 0.0),
+            "checkpoint": str(model_dir / "human_tom_mind_core.pt"),
+        }
+
     # Stable ordering: model number ascending
     return {k: v for k, v in sorted(models.items(), key=lambda kv: kv[1].get("model_number", 99))}
 
@@ -545,6 +561,7 @@ def _compute_pillar_rollups(scorecard: dict[str, Any]) -> dict[str, Any]:
 def _compute_remediation_targets(
     v3_results: dict[str, Any],
     scorecard: dict[str, Any],
+    human_tom_res: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Compute explicit Wave Remediation Targets tracking across all 6 worlds."""
     v3_gates = v3_results.get("gates") or {}
@@ -716,6 +733,32 @@ def _compute_remediation_targets(
             "error": str(exc),
         }
 
+    # 6. human_tom_mind_core (hard causal social-attention + belief/intent tracking check)
+    if human_tom_res is not None:
+        tom_pass = bool(human_tom_res.get("pass"))
+        targets["human_tom_mind_core"] = {
+            "worlds_passed": len(ALL_WORLDS) if tom_pass else 0,
+            "score_100": float(human_tom_res.get("score_100", 0.0)),
+            "status": "PASS" if tom_pass else "FAIL",
+            "causal_leak_max": human_tom_res.get("metrics", {}).get("causal_leak_max", 0.0),
+            "val_goal_acc": human_tom_res.get("metrics", {}).get("val_goal_acc", 0.0),
+            "val_surprise_auc": human_tom_res.get("metrics", {}).get("val_surprise_auc", 0.0),
+            "latency_ms": human_tom_res.get("metrics", {}).get("latency_ms", 0.0),
+            "checks": human_tom_res.get("checks") or {},
+        }
+    else:
+        targets["human_tom_mind_core"] = {
+            "worlds_passed": 0,
+            "score_100": 0.0,
+            "status": "FAIL",
+            "causal_leak_max": 0.0,
+            "val_goal_acc": 0.0,
+            "val_surprise_auc": 0.0,
+            "latency_ms": 0.0,
+            "checks": {},
+            "error": "bench_human_tom_mind_core not executed",
+        }
+
     return targets
 
 
@@ -847,7 +890,7 @@ def _render_markdown_report(
     lines.append("")
 
     # Neural critic models ROC-AUC table
-    lines.append("## 10 Neural Critic Models — ROC-AUC")
+    lines.append("## 11 Neural Critic Models — ROC-AUC")
     lines.append("")
     lines.append("| # | Model | Gate | Dim | Backbone | Val ROC-AUC | Checkpoint |")
     lines.append("|---|---|---|---|---|---|---|")
@@ -857,6 +900,22 @@ def _render_markdown_report(
             f"{meta.get('dim', '?')} | {meta.get('backbone', '')} | {meta.get('val_roc_auc', 0.0)} | "
             f"{meta.get('checkpoint', '')} |"
         )
+    lines.append("")
+
+    # Model #11 Human-ToM Mind Core summary line
+    tom_res = report.get("human_tom_result") or {}
+    tom_pass = "PASS" if tom_res.get("pass") else "FAIL"
+    tom_score = tom_res.get("score_100", 0.0)
+    tom_leak = tom_res.get("metrics", {}).get("causal_leak_max", 0.0)
+    tom_goal_acc = tom_res.get("metrics", {}).get("val_goal_acc", 0.0)
+    tom_auc = tom_res.get("metrics", {}).get("val_surprise_auc", 0.5)
+    tom_latency = tom_res.get("metrics", {}).get("latency_ms", 0.0)
+    lines.append(
+        f"- Model #11 Human-ToM Mind Core: score_100={tom_score}, "
+        f"pass/fail={tom_pass}, causal_leak_max={tom_leak}, "
+        f"val_goal_acc={tom_goal_acc}, val_surprise_auc={tom_auc}, "
+        f"latency_ms={tom_latency}"
+    )
     lines.append("")
 
     remediation = report.get("remediation_targets") or {}
@@ -878,6 +937,8 @@ def _render_markdown_report(
                 detail = f"score: {t_data.get('score_100')}, live_renderer_los: {t_data.get('renderer_live_los_wired')}"
             elif t_name == "spatial_analytics_flight_recorder":
                 detail = f"score: {t_data.get('score_100')}, mb/hr: {t_data.get('extrapolated_mb_per_hr')}, renderer_wired: {t_data.get('renderer_wired')}, router_wired: {t_data.get('router_wired')}"
+            elif t_name == "human_tom_mind_core":
+                detail = f"score: {t_data.get('score_100')}, causal_leak: {t_data.get('causal_leak_max')}, goal_acc: {t_data.get('val_goal_acc')}, surprise_auc: {t_data.get('val_surprise_auc')}, latency: {t_data.get('latency_ms')}"
             else:
                 detail = str(t_data)
             lines.append(f"| {t_name} | {status} | {wp}/6 | {detail} |")
@@ -1002,22 +1063,48 @@ def _run_self_test(out_dir: Path) -> int:
     for pname, pdata in pillars["overall"].items():
         assert 0.0 <= pdata["score_100"] <= 100.0, f"{pname} out of range"
 
-    models = _collect_neural_critic_models(fake_v3, model_dir=Path("/models"))
-    assert len(models) == 10, f"expected 10 models, got {len(models)}"
-    assert [m["model_number"] for m in models.values()] == list(range(1, 11))
+    fake_tom_res = {
+        "schema": "cereworld.human_tom_mind_core.v1",
+        "pass": True,
+        "score_100": 100.0,
+        "trained_ckpt": False,
+        "metrics": {
+            "causal_leak_max": 0.0,
+            "val_surprise_auc": 0.95,
+            "val_goal_acc": 0.92,
+            "latency_ms": 1.5,
+        },
+        "checks": {
+            "causal_zero": True,
+            "surprise_auc": True,
+            "goal_inference": True,
+            "latency": True,
+            "schema": True,
+        },
+        "WrongAcc": 0,
+    }
+
+    models = _collect_neural_critic_models(
+        fake_v3, model_dir=Path("/models"), human_tom_res=fake_tom_res
+    )
+    assert len(models) == 11, f"expected 11 models, got {len(models)}"
+    assert [m["model_number"] for m in models.values()] == list(range(1, 12))
     for meta in models.values():
         assert 0.0 <= float(meta["val_roc_auc"]) <= 1.0
 
     backlog = _collect_top_roi_backlog(fake_v2, fake_v3)
     assert len(backlog) <= 25 and backlog, "backlog must be non-empty and <= 25"
 
-    remediation = _compute_remediation_targets(fake_v3, scorecard)
+    remediation = _compute_remediation_targets(
+        fake_v3, scorecard, human_tom_res=fake_tom_res
+    )
     expected_targets = {
         "audio_bgm_30s_and_foley_cohesion",
         "narrative_subtext_and_zero_lore_contradictions",
         "motion_feel_hud_contrast_and_reload_persistence",
         "npc_wall_occlusion_anti_xray",
         "spatial_analytics_flight_recorder",
+        "human_tom_mind_core",
     }
     assert set(remediation.keys()) == expected_targets, f"missing targets: {expected_targets - set(remediation.keys())}"
 
@@ -1026,12 +1113,14 @@ def _run_self_test(out_dir: Path) -> int:
         "ts_utc": _utc_now(),
         "gate_results": {"v2": fake_v2["gates"], "v3": fake_gates},
         "remediation_targets": remediation,
+        "human_tom_result": fake_tom_res,
     }
     md = _render_markdown_report(report, scorecard, pillars, models, backlog)
+    assert "Model #11 Human-ToM Mind Core" in md
     assert "# CereWorld WorldBench v3.5" in md
     assert "## 9-Pillar Summary" in md
     assert "## 34-Gate PASS / FAIL Table" in md
-    assert "## 10 Neural Critic Models" in md
+    assert "## 11 Neural Critic Models" in md
     assert "## Top-25 Prioritized Honest Gap Backlog" in md
     assert "## Wave Remediation Targets (Hard Regression Checks)" in md
     for t in expected_targets:
@@ -1108,11 +1197,37 @@ def main() -> int:
 
     scorecard = _extract_50dim_scorecard(v2_report, v3_results)
     pillars = _compute_pillar_rollups(scorecard)
+
+    try:
+        from cereworld_human_tom_mind_core import bench_human_tom_mind_core
+
+        human_tom_res = bench_human_tom_mind_core()
+    except Exception as exc:
+        human_tom_res = {
+            "schema": "cereworld.human_tom_mind_core.v1",
+            "pass": False,
+            "score_100": 0.0,
+            "trained_ckpt": False,
+            "metrics": {
+                "causal_leak_max": 1.0,
+                "val_surprise_auc": 0.5,
+                "val_goal_acc": 0.0,
+                "latency_ms": 0.0,
+            },
+            "checks": {},
+            "error": str(exc),
+            "WrongAcc": 1,
+        }
+
     models = _collect_neural_critic_models(
-        v3_results, model_dir=Path("/var/lib/axon-forge/models/cereworld_6head_critics")
+        v3_results,
+        model_dir=Path("/var/lib/axon-forge/models/cereworld_6head_critics"),
+        human_tom_res=human_tom_res,
     )
     backlog = _collect_top_roi_backlog(v2_report, v3_results)
-    remediation = _compute_remediation_targets(v3_results, scorecard)
+    remediation = _compute_remediation_targets(
+        v3_results, scorecard, human_tom_res=human_tom_res
+    )
 
     report: dict[str, Any] = {
         "schema": SCHEMA,
@@ -1127,6 +1242,7 @@ def main() -> int:
         },
         "gate_results": {"v2": v2_report.get("gates") or {}, "v3": v3_results.get("gates") or {}},
         "neural_critic_models": models,
+        "human_tom_result": human_tom_res,
         "pillar_rollups": pillars,
         "top_roi_backlog": backlog,
         "remediation_targets": remediation,
