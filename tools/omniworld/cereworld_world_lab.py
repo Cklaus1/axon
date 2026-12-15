@@ -34,6 +34,9 @@ PTS_PROTOTYPE_VOTE = 25
 PTS_AD_FEEDBACK_BONUS = 15
 PTS_TRENDING_PROPOSAL = 50
 PTS_SHIPPED_PROPOSAL = 500
+PTS_PACKAGING_CHALLENGER = 75
+PTS_PACKAGING_FINALIST = 250
+PTS_PACKAGING_WINNER = 750
 
 # ---------------------------------------------------------------------------
 # Seeded Per-World Upcoming Prototype Duels for all 7 core worlds
@@ -170,8 +173,21 @@ SEED_PROTOTYPE_DUELS: dict[str, list[dict[str, Any]]] = {
 class WorldLabStore:
     """SQLite-backed World Lab portal room store."""
 
-    def __init__(self, db_path: str = "/var/lib/axon-forge/telemetry/cereworld_world_lab.sqlite3"):
+    def __init__(
+        self,
+        db_path: str = "/var/lib/axon-forge/telemetry/cereworld_world_lab.sqlite3",
+        bandit_db_path: str | None = None,
+    ):
         self.db_path = str(db_path)
+        self._ephemeral_bandit_dir: Any = None
+        if bandit_db_path is not None:
+            self.bandit_db_path = str(bandit_db_path)
+        elif self.db_path == ":memory:":
+            import tempfile
+            self._ephemeral_bandit_dir = tempfile.TemporaryDirectory(prefix="cere_lab_bandit_")
+            self.bandit_db_path = str(Path(self._ephemeral_bandit_dir.name) / "bandit.sqlite3")
+        else:
+            self.bandit_db_path = None
         if self.db_path != ":memory:":
             assert_safe_target(self.db_path, ctx="world_lab_db_path")
         self.conn = sqlite3.connect(self.db_path)
@@ -179,6 +195,10 @@ class WorldLabStore:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self._init_schema()
         self._auto_seed()
+
+    def _open_bandit(self):
+        from cereworld_thumbnail_ab_bandit import DEFAULT_BANDIT_DB, ThumbnailBanditStore  # type: ignore[import-not-found]
+        return ThumbnailBanditStore(Path(self.bandit_db_path) if self.bandit_db_path else DEFAULT_BANDIT_DB)
 
     def _init_schema(self) -> None:
         c = self.conn
@@ -287,6 +307,32 @@ class WorldLabStore:
                 status TEXT NOT NULL DEFAULT 'clarifying',
                 proposal_id TEXT,
                 created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS packaging_duel_votes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                world_id TEXT NOT NULL,
+                player_id TEXT NOT NULL,
+                card_a_json TEXT NOT NULL,
+                card_b_json TEXT NOT NULL,
+                verdict TEXT NOT NULL CHECK(verdict IN ('a','b','both','neither')),
+                feedback_text TEXT NOT NULL DEFAULT '',
+                input_mode TEXT NOT NULL DEFAULT 'text',
+                spawned_variant_id TEXT NOT NULL DEFAULT '',
+                is_synthetic_mel INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS packaging_co_creator_awards (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                world_id TEXT NOT NULL,
+                arm_type TEXT NOT NULL,
+                variant_id TEXT NOT NULL,
+                suggested_by TEXT NOT NULL,
+                prize_tier TEXT NOT NULL,
+                points_awarded INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(world_id, arm_type, variant_id, prize_tier)
             );
         """)
         c.commit()
@@ -683,6 +729,15 @@ class WorldLabStore:
         )
         recent_ad_feedback = [dict(r) for r in fb_cur.fetchall()]
 
+        prizes_cur = self.conn.execute(
+            """SELECT world_id, arm_type, variant_id, suggested_by, prize_tier, points_awarded, created_at
+               FROM packaging_co_creator_awards WHERE world_id = ?
+               ORDER BY id DESC LIMIT 20""",
+            (world_id,),
+        )
+        community_packaging_prizes = [dict(r) for r in prizes_cur.fetchall()]
+        packaging_duel = self.get_packaging_card_duel(world_id, player_id="lab_snapshot", read_only=True)
+
         return {
             "world_id": world_id,
             "prototype_duels": duels,
@@ -692,6 +747,406 @@ class WorldLabStore:
             "credit_plaques": plaques,
             "ad_creatives": ad_creatives,
             "recent_ad_feedback": recent_ad_feedback,
+            "packaging_duel": packaging_duel,
+            "community_packaging_prizes": community_packaging_prizes,
+        }
+
+    # ------------------------------------------------------------------
+    # Whole-Card Packaging Combo A/B Duels & Co-Creator Prize Ladder
+    # ------------------------------------------------------------------
+    def _parse_packaging_suggestion(
+        self, feedback_text: str, suggested_arm_type: str = "", suggested_content: str = ""
+    ) -> tuple[str, str]:
+        """Extract an explicit or conversational packaging suggestion (title/description/thumbnail)."""
+        if suggested_content and suggested_content.strip():
+            arm_t = (suggested_arm_type or "title").strip().lower()
+            if arm_t not in ("thumbnail", "title", "description"):
+                arm_t = "title"
+            return arm_t, suggested_content.strip()[:220]
+        raw = (feedback_text or "").strip()
+        if not raw:
+            return "", ""
+        low = raw.lower()
+        for prefix, arm_t in (
+            ("title:", "title"),
+            ("title idea:", "title"),
+            ("try calling it ", "title"),
+            ("call it ", "title"),
+            ("description:", "description"),
+            ("desc:", "description"),
+            ("describe it as ", "description"),
+            ("thumbnail:", "thumbnail"),
+            ("thumbnail idea:", "thumbnail"),
+            ("cover:", "thumbnail"),
+            ("caption:", "thumbnail"),
+        ):
+            idx = low.find(prefix)
+            if idx != -1:
+                extracted = raw[idx + len(prefix):].strip().strip("\"'")
+                if len(extracted) >= 3:
+                    return arm_t, extracted[:220]
+        return "", ""
+
+    def get_packaging_card_duel(
+        self, world_id: str, player_id: str = "visitor_duel", *, read_only: bool = False
+    ) -> dict[str, Any]:
+        """Draw two complete distinct Homepage World Packaging Cards (Card A vs Card B)."""
+        bstore = self._open_bandit()
+        try:
+            if read_only:
+                lb = bstore.get_experiment_leaderboard(world_id).get("leaderboards", {})
+                thumbs = lb.get("thumbnail") or []
+                titles = lb.get("title") or []
+                descs = lb.get("description") or []
+
+                def _card_from_idx(idx: int) -> dict[str, Any]:
+                    t_arm = thumbs[idx % len(thumbs)] if thumbs else {}
+                    ti_arm = titles[idx % len(titles)] if titles else {}
+                    d_arm = descs[idx % len(descs)] if descs else {}
+                    return {
+                        "world_id": world_id,
+                        "visitor_id": "",
+                        "thumb_variant": t_arm.get("variant_id", "v01"),
+                        "thumbnail_url": t_arm.get("payload_value") or f"/v1/media/files/thumb_{world_id}.jpg",
+                        "thumb_hook": t_arm.get("hook_label", ""),
+                        "title_variant": ti_arm.get("variant_id", "v01"),
+                        "title": ti_arm.get("payload_value", world_id),
+                        "desc_variant": d_arm.get("variant_id", "v01"),
+                        "description": d_arm.get("payload_value", ""),
+                        "suggested_by": t_arm.get("suggested_by") or ti_arm.get("suggested_by") or d_arm.get("suggested_by") or "",
+                    }
+
+                card_a = _card_from_idx(0)
+                card_b = _card_from_idx(1 if len(thumbs) > 1 else 0)
+            else:
+                nonce = uuid.uuid4().hex[:8]
+                vis_a = f"duel_{player_id}_{nonce}_a"
+                card_a = bstore.assign_packaging(world_id, vis_a)
+                card_b = None
+                for attempt in range(8):
+                    vis_b = f"duel_{player_id}_{nonce}_b_{attempt}"
+                    cand = bstore.assign_packaging(world_id, vis_b)
+                    if (
+                        cand.get("thumb_variant") != card_a.get("thumb_variant")
+                        or cand.get("title_variant") != card_a.get("title_variant")
+                    ):
+                        card_b = cand
+                        break
+                if card_b is None:
+                    card_b = bstore.assign_packaging(world_id, f"duel_{player_id}_{nonce}_b_fallback")
+        finally:
+            bstore.close()
+        return {
+            "world_id": world_id,
+            "card_a": card_a,
+            "card_b": card_b,
+            "prize_ladder": {
+                "vote_pts": PTS_PROTOTYPE_VOTE,
+                "voice_feedback_bonus_pts": PTS_AD_FEEDBACK_BONUS,
+                "challenger_pts": PTS_PACKAGING_CHALLENGER,
+                "finalist_pts": PTS_PACKAGING_FINALIST,
+                "winner_pts": PTS_PACKAGING_WINNER,
+            },
+        }
+
+    def _record_packaging_prize(
+        self,
+        world_id: str,
+        arm_type: str,
+        variant_id: str,
+        suggested_by: str,
+        prize_tier: str,
+        points: int,
+        badge: str = "",
+        create_plaque: bool = False,
+        plaque_title: str = "",
+    ) -> dict[str, Any] | None:
+        now = _now_iso()
+        cur = self.conn.execute(
+            """SELECT id FROM packaging_co_creator_awards
+               WHERE world_id=? AND arm_type=? AND variant_id=? AND prize_tier=?""",
+            (world_id, arm_type, variant_id, prize_tier),
+        )
+        if cur.fetchone():
+            return None
+        self.conn.execute(
+            """INSERT INTO packaging_co_creator_awards
+               (world_id, arm_type, variant_id, suggested_by, prize_tier, points_awarded, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (world_id, arm_type, variant_id, suggested_by, prize_tier, points, now),
+        )
+        self._award_points(suggested_by, points, now, vote=False, shipped=create_plaque)
+        if badge:
+            self._grant_badge(suggested_by, badge, now)
+        plaque_id = None
+        if create_plaque:
+            plaque_id = f"plaque_pkg_{uuid.uuid4().hex[:8]}"
+            self.conn.execute(
+                """INSERT INTO credit_plaques
+                   (plaque_id, world_id, proposal_id, author_id, title, ship_notes, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    plaque_id,
+                    world_id,
+                    f"pkg_{arm_type}_{variant_id}",
+                    suggested_by,
+                    plaque_title or f"Winning {arm_type.title()} ({variant_id})",
+                    f"Won the live CereWorld Homepage {arm_type} A/B Bandit Shootout!",
+                    now,
+                ),
+            )
+            self.conn.execute(
+                "UPDATE player_points SET plaque_count = plaque_count + 1, updated_at = ? WHERE player_id = ?",
+                (now, suggested_by),
+            )
+        self.conn.commit()
+        return {
+            "world_id": world_id,
+            "arm_type": arm_type,
+            "variant_id": variant_id,
+            "suggested_by": suggested_by,
+            "prize_tier": prize_tier,
+            "points_awarded": points,
+            "badge": badge,
+            "plaque_id": plaque_id,
+        }
+
+    def suggest_packaging_variant(
+        self,
+        world_id: str,
+        player_id: str,
+        arm_type: str,
+        content: str,
+        style_archetype: str = "steam_capsule",
+        input_mode: str = "text",
+        *,
+        out_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Spawn a live community title, description, or thumbnail variant into the A/B Bandit and award +75 pts."""
+        bstore = self._open_bandit()
+        try:
+            kwargs: dict[str, Any] = {}
+            if out_dir is not None:
+                kwargs["out_dir"] = Path(out_dir)
+            arm = bstore.register_community_arm(
+                world_id=world_id,
+                arm_type=arm_type,
+                content=content,
+                suggested_by=player_id,
+                style_archetype=style_archetype,
+                **kwargs,
+            )
+        finally:
+            bstore.close()
+        award = self._record_packaging_prize(
+            world_id=world_id,
+            arm_type=arm["arm_type"],
+            variant_id=arm["variant_id"],
+            suggested_by=arm["suggested_by"],
+            prize_tier="challenger_spawned",
+            points=PTS_PACKAGING_CHALLENGER,
+            badge="Packaging Challenger",
+        )
+        return {
+            "ok": True,
+            "arm": arm,
+            "input_mode": input_mode,
+            "points_awarded": award["points_awarded"] if award else 0,
+            "badge": "Packaging Challenger",
+            "prize_tier": "challenger_spawned",
+        }
+
+    def submit_packaging_card_vote(
+        self,
+        world_id: str,
+        player_id: str,
+        card_a: dict[str, Any],
+        card_b: dict[str, Any],
+        verdict: str,
+        feedback_text: str = "",
+        input_mode: str = "text",
+        suggested_arm_type: str = "",
+        suggested_content: str = "",
+        style_archetype: str = "steam_capsule",
+        is_synthetic_mel: bool = False,
+        *,
+        out_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Rate two full World Packaging Cards side-by-side (A / B / Both / Neither) + optional voice feedback or new variant pitch."""
+        v = (verdict or "").strip().lower()
+        if v not in ("a", "b", "both", "neither"):
+            raise ValueError(f"verdict must be one of a/b/both/neither, got {verdict!r}")
+        now = _now_iso()
+        bstore = self._open_bandit()
+        try:
+            def _credit_card(card: dict[str, Any], event_type: str) -> None:
+                vis = str(card.get("visitor_id") or "").strip()
+                if vis:
+                    row = bstore._conn.execute(
+                        "SELECT 1 FROM packaging_assignments WHERE world_id = ? AND visitor_id = ?",
+                        (world_id, vis),
+                    ).fetchone()
+                    if row:
+                        bstore.record_packaging_event(world_id, vis, event_type)
+                        return
+                # Credit the exact displayed variants directly when no sticky assignment row exists
+                for key, arm_t in (
+                    ("thumb_variant", "thumbnail"),
+                    ("title_variant", "title"),
+                    ("desc_variant", "description"),
+                ):
+                    vid = str(card.get(key) or "").strip()
+                    if vid:
+                        try:
+                            bstore.record_event(world_id, vid, player_id, event_type, arm_type=arm_t)
+                        except KeyError:
+                            pass
+
+            if v in ("a", "both"):
+                _credit_card(card_a, "click")
+            if v in ("b", "both"):
+                _credit_card(card_b, "click")
+        finally:
+            bstore.close()
+
+        pts = PTS_PROTOTYPE_VOTE + (PTS_AD_FEEDBACK_BONUS if (feedback_text or "").strip() else 0)
+        self._award_points(player_id, pts, now, vote=True)
+
+        spawned_variant = None
+        arm_t, extracted = self._parse_packaging_suggestion(feedback_text, suggested_arm_type, suggested_content)
+        if arm_t and extracted:
+            try:
+                spawned_variant = self.suggest_packaging_variant(
+                    world_id=world_id,
+                    player_id=player_id,
+                    arm_type=arm_t,
+                    content=extracted,
+                    style_archetype=style_archetype,
+                    input_mode=input_mode,
+                    out_dir=out_dir,
+                )
+                pts += int(spawned_variant.get("points_awarded", 0))
+            except ValueError:
+                spawned_variant = {"ok": False, "reason": "duplicate_or_filtered"}
+
+        spawned_id = ""
+        if isinstance(spawned_variant, dict) and spawned_variant.get("ok"):
+            spawned_id = str(spawned_variant["arm"]["variant_id"])
+        self.conn.execute(
+            """INSERT INTO packaging_duel_votes
+               (world_id, player_id, card_a_json, card_b_json, verdict, feedback_text, input_mode, spawned_variant_id, is_synthetic_mel, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                world_id,
+                player_id,
+                json.dumps(card_a),
+                json.dumps(card_b),
+                v,
+                (feedback_text or "").strip(),
+                input_mode or "text",
+                spawned_id,
+                1 if is_synthetic_mel else 0,
+                now,
+            ),
+        )
+        self.conn.commit()
+        return {
+            "ok": True,
+            "world_id": world_id,
+            "player_id": player_id,
+            "verdict": v,
+            "points_awarded": pts,
+            "spawned_variant": spawned_variant,
+            "next_duel": self.get_packaging_card_duel(world_id, player_id),
+        }
+
+    def evaluate_packaging_co_creator_prizes(self, world_id: str) -> dict[str, Any]:
+        """Check live Bandit milestones for community packaging arms and award Finalist (+250) & Winner (+750 + Plaque) prizes."""
+        bstore = self._open_bandit()
+        try:
+            milestones = bstore.get_community_arm_prizes(world_id)
+        finally:
+            bstore.close()
+        newly_awarded: list[dict[str, Any]] = []
+        tier_cfg = {
+            "challenger_spawned": (PTS_PACKAGING_CHALLENGER, "Packaging Challenger", False),
+            "top5_finalist": (PTS_PACKAGING_FINALIST, "Packaging Finalist", False),
+            "bandit_winner": (PTS_PACKAGING_WINNER, "Cover Co-Creator", True),
+        }
+        for m in milestones:
+            tier = str(m.get("prize_tier", ""))
+            if tier not in tier_cfg:
+                continue
+            pts, badge, plaque = tier_cfg[tier]
+            aw = self._record_packaging_prize(
+                world_id=world_id,
+                arm_type=str(m["arm_type"]),
+                variant_id=str(m["variant_id"]),
+                suggested_by=str(m["suggested_by"]),
+                prize_tier=tier,
+                points=pts,
+                badge=badge,
+                create_plaque=plaque,
+            )
+            if aw is not None:
+                newly_awarded.append(aw)
+        rows = [
+            dict(r)
+            for r in self.conn.execute(
+                """SELECT world_id, arm_type, variant_id, suggested_by, prize_tier, points_awarded, created_at
+                   FROM packaging_co_creator_awards WHERE world_id = ? ORDER BY id DESC""",
+                (world_id,),
+            ).fetchall()
+        ]
+        return {
+            "world_id": world_id,
+            "newly_awarded": newly_awarded,
+            "total_prizes": rows,
+        }
+
+    def run_mel_packaging_duels(self, world_id: str, *, out_dir: Path | None = None) -> dict[str, Any]:
+        """Run all 4 Mel personas through Whole-Card Combo A/B Duels + live community packaging suggestions."""
+        personas = [
+            ("mel_explorer", "a", "Love the crisp world vista on Card A — immediately makes me want to explore!", "", ""),
+            ("mel_competitor", "b", "Card B feels punchier and higher-stakes for competitive play.", "title", f"{world_id.replace('_', ' ').title()}: Live 3D Challenge"),
+            ("mel_social", "both", "Both cards feel inviting; love mentioning live voice chat right in the description.", "", ""),
+            ("mel_casual", "a", "Card A is way cleaner and easier to read for a first-time visitor with zero jargon.", "thumbnail", "STEP INSIDE FREE"),
+        ]
+        mel_votes: list[dict[str, Any]] = []
+        spawned: list[dict[str, Any]] = []
+        for pid, verdict, fb, arm_t, suggestion in personas:
+            duel = self.get_packaging_card_duel(world_id, player_id=pid)
+            res = self.submit_packaging_card_vote(
+                world_id=world_id,
+                player_id=pid,
+                card_a=duel["card_a"],
+                card_b=duel["card_b"],
+                verdict=verdict,
+                feedback_text=fb,
+                input_mode="voice",
+                suggested_arm_type=arm_t,
+                suggested_content=suggestion,
+                style_archetype="apple_editorial" if arm_t == "thumbnail" else "steam_capsule",
+                is_synthetic_mel=True,
+                out_dir=out_dir,
+            )
+            mel_votes.append({
+                "player_id": pid,
+                "verdict": verdict,
+                "points_awarded": res["points_awarded"],
+                "card_a_thumb": duel["card_a"].get("thumb_variant"),
+                "card_b_thumb": duel["card_b"].get("thumb_variant"),
+                "feedback_text": fb,
+            })
+            if isinstance(res.get("spawned_variant"), dict) and res["spawned_variant"].get("ok"):
+                spawned.append(res["spawned_variant"])
+        prizes = self.evaluate_packaging_co_creator_prizes(world_id)
+        return {
+            "world_id": world_id,
+            "duel_count": len(mel_votes),
+            "mel_votes": mel_votes,
+            "spawned_variants": spawned,
+            "prizes": prizes,
         }
 
     # ------------------------------------------------------------------
@@ -1357,6 +1812,71 @@ def run_self_test() -> int:
                 wrong_acc += 1
             if not turn2.get("proposal", {}).get("proposal_id"):
                 errors.append("Nova turn2 should return a published proposal_id")
+                wrong_acc += 1
+
+        # 10. Whole-Card Packaging Combo A/B Duels & Co-Creator Prize Ladder
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp_bandit_db = str(Path(tmpdir) / "bandit_test.sqlite3")
+            tmp_media_dir = Path(tmpdir) / "thumb_out"
+            pkg_store = WorldLabStore(":memory:", bandit_db_path=tmp_bandit_db)
+            duel = pkg_store.get_packaging_card_duel("founders_campus", "alice_tester")
+            if not duel.get("card_a", {}).get("thumbnail_url") or not duel.get("card_b", {}).get("title"):
+                errors.append("Expected full Card A and Card B packaging combos")
+                wrong_acc += 1
+            vote_res = pkg_store.submit_packaging_card_vote(
+                world_id="founders_campus",
+                player_id="alice_tester",
+                card_a=duel["card_a"],
+                card_b=duel["card_b"],
+                verdict="a",
+                feedback_text="Love Card A's image! Title: Venture City: Pitch Live In 3D",
+                input_mode="voice",
+                out_dir=tmp_media_dir,
+            )
+            if not (vote_res.get("spawned_variant") or {}).get("ok"):
+                errors.append(f"Expected conversational Title suggestion to spawn live arm, got {vote_res}")
+                wrong_acc += 1
+            thumb_res = pkg_store.suggest_packaging_variant(
+                world_id="founders_campus",
+                player_id="bob_designer",
+                arm_type="thumbnail",
+                content="PITCH LIVE IN 3D",
+                style_archetype="apple_editorial",
+                input_mode="voice",
+                out_dir=tmp_media_dir,
+            )
+            if not thumb_res.get("ok") or thumb_res.get("points_awarded") != PTS_PACKAGING_CHALLENGER:
+                errors.append(f"Expected +75 Packaging Challenger pts for thumbnail arm, got {thumb_res}")
+                wrong_acc += 1
+            # Simulate bob_designer's community thumbnail reaching Top-5 Finalist & decisive Bandit Winner
+            bstore = pkg_store._open_bandit()
+            try:
+                vid = thumb_res["arm"]["variant_id"]
+                bstore._conn.execute(
+                    "UPDATE packaging_arms SET status='finalist', impressions=500, clicks=495, spawns=480, lv3_starts=460 WHERE world_id='founders_campus' AND arm_type='thumbnail' AND variant_id=?",
+                    (vid,),
+                )
+                bstore._conn.commit()
+            finally:
+                bstore.close()
+            pr1 = pkg_store.evaluate_packaging_co_creator_prizes("founders_campus")
+            awarded_tiers = {a["prize_tier"] for a in pr1["newly_awarded"] if a["suggested_by"] == "bob_designer"}
+            if "top5_finalist" not in awarded_tiers or "bandit_winner" not in awarded_tiers:
+                errors.append(f"Expected bob_designer to earn top5_finalist & bandit_winner, got {pr1}")
+                wrong_acc += 1
+            pr2 = pkg_store.evaluate_packaging_co_creator_prizes("founders_campus")
+            if pr2["newly_awarded"]:
+                errors.append("Expected prize evaluation to be strictly idempotent on second call")
+                wrong_acc += 1
+            bob_pts = pkg_store._get_player_points("bob_designer")
+            expected_bob = PTS_PACKAGING_CHALLENGER + PTS_PACKAGING_FINALIST + PTS_PACKAGING_WINNER
+            if bob_pts["total_points"] != expected_bob or "Cover Co-Creator" not in bob_pts["badges"] or bob_pts["plaque_count"] < 1:
+                errors.append(f"Expected bob_designer to have {expected_bob} pts + Cover Co-Creator badge + plaque, got {bob_pts}")
+                wrong_acc += 1
+            mel_duels = pkg_store.run_mel_packaging_duels("founders_campus", out_dir=tmp_media_dir)
+            if mel_duels["duel_count"] != 4 or len(mel_duels["spawned_variants"]) < 1:
+                errors.append(f"Expected 4 Mel packaging duels and >=1 spawned community arm, got {mel_duels}")
                 wrong_acc += 1
 
     # Print results
