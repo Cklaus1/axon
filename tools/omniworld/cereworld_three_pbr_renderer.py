@@ -5380,14 +5380,52 @@ _wave2GlbGroup.name = 'CereWorldWave2Glbs';
 scene.add(_wave2GlbGroup);
 let _wave2MountGen = 0;
 
+// Shared static textures (pbr_textures.*, skyCache.*) are never disposed — they outlive
+// individual world switches. We compare by identity so per-instance clones of these
+// textures (rare but possible) are still freed correctly.
+const _SHARED_STATIC_TEXTURES = new Set(Object.values(pbr_textures));
+
+// Materials that belong to GLB cache templates (cloned per placement). Disposing them
+// would break subsequent clones from the same template, so we track them by identity.
+const _CACHED_TEMPLATE_MATERIALS = new Set();
+// Geometries that belong to GLB cache templates. Three.js .clone(true) shares geometry
+// references, so disposing a clone's geometry would corrupt the template.
+const _CACHED_TEMPLATE_GEOMETRIES = new Set();
+
+function _disposeObject3DDeep(obj) {
+  if (!obj || typeof obj.traverse !== 'function') return;
+  obj.traverse((o) => {
+    if (o.geometry && typeof o.geometry.dispose === 'function'
+        && !_CACHED_TEMPLATE_GEOMETRIES.has(o.geometry)) {
+      o.geometry.dispose();
+    }
+    const mats = Array.isArray(o.material) ? o.material : (o.material ? [o.material] : []);
+    for (const m of mats) {
+      if (!m || typeof m.dispose !== 'function') continue;
+      // Skip cached-template materials — they are shared across clones of the same GLB.
+      if (_CACHED_TEMPLATE_MATERIALS.has(m)) continue;
+      // Dispose per-instance texture maps (skip shared static textures)
+      const texKeys = [
+        'map','normalMap','roughnessMap','metalnessMap','emissiveMap',
+        'aoMap','bumpMap','alphaMap','envMap','lightMap',
+      ];
+      for (const key of texKeys) {
+        const tex = m[key];
+        if (tex && typeof tex.dispose === 'function' && !_SHARED_STATIC_TEXTURES.has(tex)) {
+          tex.dispose();
+        }
+      }
+      m.dispose();
+    }
+  });
+}
+
 function _clearWave2Glbs(){
   _wave2MountGen++;
   while (_wave2GlbGroup.children.length > 0) {
     const ch = _wave2GlbGroup.children[0];
     _wave2GlbGroup.remove(ch);
-    ch.traverse((o) => {
-      if (o.geometry && typeof o.geometry.dispose === 'function') o.geometry.dispose();
-    });
+    _disposeObject3DDeep(ch);
   }
 }
 
@@ -6427,7 +6465,10 @@ function _clearSculptedArchGlbs() {
   while (_sculptedArchGroup.children.length > 0) {
     const ch = _sculptedArchGroup.children[0];
     _sculptedArchGroup.remove(ch);
-    // Don't dispose geometry — shared with cache template
+    // Deep-dispose cloned instances (geometry + per-instance materials/textures).
+    // Cache templates in _archGlbCache are NOT children of _sculptedArchGroup so they
+    // are never touched here — only the scene-side clones are freed.
+    _disposeObject3DDeep(ch);
   }
 }
 
@@ -6502,6 +6543,13 @@ function _mountSculptedArchKitForWorld(worldId) {
             o.castShadow = true;
             o.receiveShadow = true;
             if (o.material && 'envMapIntensity' in o.material) o.material.envMapIntensity = 1.2;
+            // Track template materials & geometries so _disposeObject3DDeep never frees
+            // them (clones share these instances across placements via .clone(true)).
+            if (o.geometry) _CACHED_TEMPLATE_GEOMETRIES.add(o.geometry);
+            if (o.material) {
+              const mArr = Array.isArray(o.material) ? o.material : [o.material];
+              for (const mm of mArr) _CACHED_TEMPLATE_MATERIALS.add(mm);
+            }
           }
         });
         _archGlbCache.set(glbName, root);
