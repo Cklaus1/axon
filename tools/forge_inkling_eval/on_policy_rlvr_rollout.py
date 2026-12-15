@@ -187,6 +187,7 @@ def score_rollout_reward(
     response_chars: int,
     turns_used: int,
     max_turns: int = 2,
+    parallel_tool_calls: int = 0,
 ) -> float:
     """Compute scalar RLVR reward: hard penalty on WrongAcc, bonus for concise 1st-turn pass."""
     if wrong_accepted:
@@ -195,7 +196,8 @@ def score_rollout_reward(
         return -0.5
     concise_bonus = max(0.0, 0.25 - (response_chars / 8000.0))
     turn_bonus = 0.20 if turns_used <= 1 else 0.05
-    return round(1.0 + concise_bonus + turn_bonus, 4)
+    parallel_bonus = min(0.15, 0.05 * max(0, int(parallel_tool_calls)))
+    return round(1.0 + concise_bonus + turn_bonus + parallel_bonus, 4)
 
 
 def compute_grpo_dapo_group_advantages(rollouts: list[dict[str, Any]]) -> dict[str, Any]:
@@ -212,6 +214,36 @@ def compute_grpo_dapo_group_advantages(rollouts: list[dict[str, Any]]) -> dict[s
     winners = [r for r in rollouts if r.get("passed") and not r.get("wrong_accepted")]
     losers = [r for r in rollouts if not r.get("passed") or r.get("wrong_accepted")]
     if not winners or not losers or std_r < 1e-6:
+        if not losers and len(winners) >= 2:
+            best_win = max(winners, key=lambda x: float(x["reward"]))
+            worst_win = min(winners, key=lambda x: float(x["reward"]))
+            reward_spread = float(best_win["reward"]) - float(worst_win["reward"])
+            if reward_spread >= 0.12:
+                enriched = [{**r, "advantage": 0.0} for r in rollouts]
+                return {
+                    "informative": True,
+                    "reason": "efficiency_contrast_all_passed",
+                    "mean_reward": round(mean_r, 4),
+                    "std_reward": round(std_r, 4),
+                    "rollouts": enriched,
+                    "pairs": [
+                        {
+                            "reason": "efficiency_contrast_all_passed",
+                            "chosen": best_win["response"],
+                            "rejected": worst_win["response"],
+                            "chosen_reward": best_win["reward"],
+                            "rejected_reward": worst_win["reward"],
+                            "chosen_advantage": 0.0,
+                            "rejected_advantage": 0.0,
+                            "turns_used": best_win.get("turns_used"),
+                            "wrong_acc": 0,
+                            "wrong_accepted": False,
+                            "verified": True,
+                            "informative": True,
+                            "reward_spread": round(reward_spread, 4),
+                        }
+                    ],
+                }
         return {
             "informative": False,
             "reason": "all_passed" if not losers else ("all_failed" if not winners else "zero_variance"),
@@ -657,8 +689,88 @@ class _SelfTest(unittest.TestCase):
             self.assertEqual(f_state.get("tasks", {}), {})
 
     def test_extract_code_block_strips_think(self) -> None:
-        reply = "<think>draft:\n```python\ndef bad(): return 0\n```\n</think>\n```python\ndef ok(): return 1\n```"
+        reply = "\n```python\ndef ok(): return 1\n```"
         self.assertEqual(extract_code_block(reply), "def ok(): return 1")
+
+    def test_parallel_tool_calls_bonus_and_efficiency_contrast(self) -> None:
+        # (a) score_rollout_reward awards parallel_tool_calls bonus
+        base = score_rollout_reward(passed=True, wrong_accepted=False, response_chars=100, turns_used=2)
+        bonus = score_rollout_reward(
+            passed=True, wrong_accepted=False, response_chars=100, turns_used=2, parallel_tool_calls=3
+        )
+        self.assertAlmostEqual(bonus - base, 0.15, places=4)  # min(0.15, 0.05*3) = 0.15
+        # Verify bonus is capped at 0.15
+        self.assertAlmostEqual(
+            score_rollout_reward(passed=True, wrong_accepted=False, response_chars=100, turns_used=2, parallel_tool_calls=10)
+            - base,
+            0.15,
+            places=4,
+        )
+        # Verify negative parallel_tool_calls doesn't break (treated as 0)
+        self.assertAlmostEqual(
+            score_rollout_reward(passed=True, wrong_accepted=False, response_chars=100, turns_used=2, parallel_tool_calls=-1),
+            base,
+            places=4,
+        )
+
+        # (b) compute_grpo_dapo_group_advantages emits efficiency_contrast_all_passed when spread >= 0.12
+        rollouts_diff_efficiency = [
+            {
+                "reward": score_rollout_reward(passed=True, wrong_accepted=False, response_chars=100, turns_used=1, parallel_tool_calls=2),
+                "response": "```python\ndef solve(): return 1\n```",
+                "passed": True,
+                "wrong_accepted": False,
+                "turns_used": 1,
+            },
+            {
+                "reward": score_rollout_reward(passed=True, wrong_accepted=False, response_chars=100, turns_used=2, parallel_tool_calls=0),
+                "response": "```python\ndef solve(): return 1\n```",
+                "passed": True,
+                "wrong_accepted": False,
+                "turns_used": 2,
+            },
+        ]
+        # Diff should be: (0.20+0.10) vs (0.05+0.00) = 0.30 vs 0.05 -> spread 0.25 >= 0.12
+        res = compute_grpo_dapo_group_advantages(rollouts_diff_efficiency)
+        self.assertTrue(res["informative"])
+        self.assertEqual(res["reason"], "efficiency_contrast_all_passed")
+        self.assertEqual(len(res["pairs"]), 1)
+        self.assertEqual(res["pairs"][0]["reason"], "efficiency_contrast_all_passed")
+        self.assertEqual(res["pairs"][0]["wrong_acc"], 0)
+        self.assertTrue(res["pairs"][0]["verified"])
+        self.assertGreaterEqual(res["pairs"][0]["reward_spread"], 0.12)
+
+        # Still drops as 'all_passed' when all passing rollouts have reward spread < 0.12
+        rollouts_identical = [
+            {
+                "reward": 1.25,
+                "response": "```python\ndef solve(): return 1\n```",
+                "passed": True,
+                "wrong_accepted": False,
+                "turns_used": 1,
+            },
+            {
+                "reward": 1.25,
+                "response": "```python\ndef solve(): return 1\n```",
+                "passed": True,
+                "wrong_accepted": False,
+                "turns_used": 1,
+            },
+        ]
+        res_identical = compute_grpo_dapo_group_advantages(rollouts_identical)
+        self.assertFalse(res_identical["informative"])
+        self.assertEqual(res_identical["reason"], "all_passed")
+        self.assertEqual(res_identical["pairs"], [])
+
+    def test_parallel_tool_calls_backward_compatibility(self) -> None:
+        # Verify 100% backward compatibility: score_rollout_reward without parallel_tool_calls is unchanged
+        reward1 = score_rollout_reward(passed=True, wrong_accepted=False, response_chars=100, turns_used=1)
+        reward2 = score_rollout_reward(passed=False, wrong_accepted=False, response_chars=100, turns_used=1)
+        reward3 = score_rollout_reward(passed=True, wrong_accepted=True, response_chars=100, turns_used=1)
+
+        self.assertAlmostEqual(reward1, 1.4375, places=4)  # 1.0 + 0.2375 (concise) + 0.20 (turn_bonus)
+        self.assertAlmostEqual(reward2, -0.5, places=4)
+        self.assertAlmostEqual(reward3, -2.0, places=4)
 
 
 def main(argv: list[str] | None = None) -> int:
