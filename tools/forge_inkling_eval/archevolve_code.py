@@ -1311,6 +1311,48 @@ def _struct_resid_damp_fwd() -> str:
     return "        return x + torch.sigmoid(self._rd_alpha) * (y - x)"
 
 
+def _struct_dsv41_sqrtsoftplus_init() -> str:
+    return (
+        "        self._ds_gate = nn.Linear(d_model, d_model, bias=True)\n"
+        "        self._ds_scale = nn.Parameter(torch.full((1,), 0.5))"
+    )
+
+
+def _struct_dsv41_sqrtsoftplus_fwd() -> str:
+    return (
+        "        g = torch.sqrt(F.softplus(self._ds_gate(x)) + 1e-6)\n"
+        "        g = g / (g.mean(dim=-1, keepdim=True) + 1e-6)\n"
+        "        return x + self._ds_scale * g * (y - x)"
+    )
+
+
+def _struct_dsv41_olora_init() -> str:
+    return (
+        "        r = max(4, d_model // 4)\n"
+        "        self._ds_o_down = nn.Linear(d_model, r, bias=False)\n"
+        "        self._ds_o_up = nn.Linear(r, d_model, bias=False)\n"
+        "        nn.init.zeros_(self._ds_o_up.weight)"
+    )
+
+
+def _struct_dsv41_olora_fwd() -> str:
+    return "        return y + self._ds_o_up(F.silu(self._ds_o_down(y - x)))"
+
+
+def _struct_dsv41_kv_compress_init() -> str:
+    return "        self._ds_kv_alpha = nn.Parameter(torch.full((1,), 0.25))"
+
+
+def _struct_dsv41_kv_compress_fwd() -> str:
+    return (
+        "        if y.dim() == 3 and y.size(1) >= 2:\n"
+        "            y_pad = F.pad(y.transpose(1, 2), (1, 0))\n"
+        "            y_pool = F.avg_pool1d(y_pad, kernel_size=2, stride=1).transpose(1, 2)\n"
+        "            return y + torch.sigmoid(self._ds_kv_alpha) * (y_pool - y)\n"
+        "        return y"
+    )
+
+
 def _apply_structural_mutation(source: str, op_name: str) -> Tuple[str, str]:
     if op_name == "struct_householder_wrap":
         wrapped = _wrap_subclass_source(source, "householder", _struct_householder_init(), _struct_householder_fwd())
@@ -1318,6 +1360,27 @@ def _apply_structural_mutation(source: str, op_name: str) -> Tuple[str, str]:
         wrapped = _wrap_subclass_source(source, "skip_gate", _struct_skip_gate_init(), _struct_skip_gate_fwd())
     elif op_name == "struct_resid_damp_wrap":
         wrapped = _wrap_subclass_source(source, "resid_damp", _struct_resid_damp_init(), _struct_resid_damp_fwd())
+    elif op_name == "struct_dsv41_sqrtsoftplus_wrap":
+        wrapped = _wrap_subclass_source(
+            source,
+            "dsv41_sqrtsoftplus",
+            _struct_dsv41_sqrtsoftplus_init(),
+            _struct_dsv41_sqrtsoftplus_fwd(),
+        )
+    elif op_name == "struct_dsv41_olora_wrap":
+        wrapped = _wrap_subclass_source(
+            source,
+            "dsv41_olora",
+            _struct_dsv41_olora_init(),
+            _struct_dsv41_olora_fwd(),
+        )
+    elif op_name == "struct_dsv41_kv_compress_wrap":
+        wrapped = _wrap_subclass_source(
+            source,
+            "dsv41_kv_compress",
+            _struct_dsv41_kv_compress_init(),
+            _struct_dsv41_kv_compress_fwd(),
+        )
     elif op_name == "struct_mish_swap":
         if "F.silu(" in source:
             return source.replace("F.silu(", "F.mish(", 1), op_name
@@ -1346,6 +1409,9 @@ def extract_cross_domain_winning_motifs(
         "mish": "mish",
         "resid_damp": "resid_damp",
         "skip_gate": "skip_gate",
+        "dsv41_sqrtsoftplus": "dsv41_sqrtsoftplus",
+        "dsv41_olora": "dsv41_olora",
+        "dsv41_kv_compress": "dsv41_kv_compress",
     }
     donor_scores: Dict[str, float] = {}
     donor_motifs: Dict[str, List[str]] = {}
@@ -1392,11 +1458,19 @@ def mutate_candidate_source(
     applicable_rules = [r for r in MUTATION_RULES if r[1] in source]
     applicable_rule_names = [r[0] for r in applicable_rules]
 
-    structural_ops = ["struct_householder_wrap", "struct_skip_gate_wrap", "struct_resid_damp_wrap", "struct_mish_swap"]
+    structural_ops = [
+        "struct_householder_wrap",
+        "struct_skip_gate_wrap",
+        "struct_resid_damp_wrap",
+        "struct_dsv41_sqrtsoftplus_wrap",
+        "struct_dsv41_olora_wrap",
+        "struct_dsv41_kv_compress_wrap",
+        "struct_mish_swap",
+    ]
     applicable_structural: List[str] = []
     if "F.silu(" in source or "F.gelu(" in source:
         applicable_structural.append("struct_mish_swap")
-    applicable_structural.extend(structural_ops[:3])
+    applicable_structural.extend([op for op in structural_ops if op != "struct_mish_swap"])
 
     hgt_ops: List[str] = []
     if archive is not None and parent_domain:
@@ -1435,6 +1509,9 @@ def mutate_candidate_source(
             ("hgt_mish_", "struct_mish_swap"),
             ("hgt_resid_damp_", "struct_resid_damp_wrap"),
             ("hgt_skip_gate_", "struct_skip_gate_wrap"),
+            ("hgt_dsv41_sqrtsoftplus_", "struct_dsv41_sqrtsoftplus_wrap"),
+            ("hgt_dsv41_olora_", "struct_dsv41_olora_wrap"),
+            ("hgt_dsv41_kv_compress_", "struct_dsv41_kv_compress_wrap"),
         )
         mutated, tag = source, "noop"
         for prefix, struct_op in motif_map:
@@ -2646,6 +2723,20 @@ class CandidateOperator(TokenMixerContract):
         assert s0_struct.passed, f"{struct_op} failed Stage 0: {s0_struct}"
         assert s0_struct.max_causal_leak <= 1e-6, f"{struct_op} leaked {s0_struct.max_causal_leak}"
 
+    dsv41_struct_ops = [
+        "struct_dsv41_sqrtsoftplus_wrap",
+        "struct_dsv41_olora_wrap",
+        "struct_dsv41_kv_compress_wrap",
+    ]
+    for struct_op in dsv41_struct_ops:
+        struct_src, struct_tag = _apply_structural_mutation(base_struct_src, struct_op)
+        assert struct_tag == struct_op and struct_src != base_struct_src, f"{struct_op} produced no mutation"
+        struct_cls, _ = compile_candidate_source(struct_src)
+        assert struct_cls.__name__.startswith("CandidateOperator_wrap_"), f"Unexpected leaf class {struct_cls.__name__}"
+        s0_struct = run_stage0_contract_gate(struct_cls, torch.device("cpu"))
+        assert s0_struct.passed, f"{struct_op} failed Stage 0: {s0_struct}"
+        assert s0_struct.max_causal_leak <= 1e-6, f"{struct_op} leaked {s0_struct.max_causal_leak}"
+
     # 13b. Cross-domain HGT motif extraction from synthetic archive
     hgt_archive = MapElitesArchive()
     hgt_archive.try_insert(EliteEntry(
@@ -2724,7 +2815,14 @@ class CandidateOperator(TokenMixerContract):
         },
         "mutant_tag": mut_tag,
         "bandit_prefers_winner": picks == {"winner_op"},
-        "struct_wraps_passed": ["struct_householder_wrap", "struct_skip_gate_wrap", "struct_resid_damp_wrap"],
+        "struct_wraps_passed": [
+            "struct_householder_wrap",
+            "struct_skip_gate_wrap",
+            "struct_resid_damp_wrap",
+            "struct_dsv41_sqrtsoftplus_wrap",
+            "struct_dsv41_olora_wrap",
+            "struct_dsv41_kv_compress_wrap",
+        ],
         "hgt_motifs": [list(m) for m in hgt_motifs],
         "saturated_domains": saturated,
         "niches_populated": rep["map_elites"]["n_elites"],
