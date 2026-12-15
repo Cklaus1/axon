@@ -8283,12 +8283,46 @@ def make_handler(engine: FusenRouterEngine):
                         self._send(400, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                     else:
                         self._send(500, "application/json", json.dumps({"error": f"taste-arena/leaderboard: {exc}"}).encode("utf-8"))
+            elif urllib.parse.urlsplit(self.path).path == "/v1/cereworld/friends-lounge/state":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_friends_lounge import FriendsLoungeStore  # type: ignore[import-not-found]
+                    _q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    player_id = (_q.get("player_id", [""])[0] or "").strip() or "player_1"
+                    store = FriendsLoungeStore()
+                    try:
+                        res = store.get_lounge_state(player_id)
+                    finally:
+                        try:
+                            store.close()
+                        except Exception:
+                            pass
+                    self._send(200, "application/json", json.dumps({"ok": True, "result": res}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"friends-lounge/state: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/worlds/lobby" or self.path.startswith("/v1/worlds/lobby?"):
                 try:
                     _ensure_omniworld_path()
                     from cereworld_world_lobby_and_tenants import WorldTenantStore, render_world_lobby_html  # type: ignore[import-not-found]
+                    from cereworld_thumbnail_ab_bandit import ThumbnailBanditStore, CORE_WORLDS  # type: ignore[import-not-found]
                     store = WorldTenantStore()
-                    html = render_world_lobby_html(store.list_lobby_worlds())
+                    worlds = store.list_lobby_worlds()
+                    _q = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    visitor_id = (_q.get("visitor_id", [""])[0] or "").strip() or "lobby_guest"
+                    bstore = ThumbnailBanditStore()
+                    try:
+                        for w in worlds:
+                            wid = w.get("world_id", "")
+                            if wid in CORE_WORLDS:
+                                pkg = bstore.assign_packaging(wid, visitor_id)
+                                w["thumbnail_url"] = pkg["thumbnail_url"]
+                                w["title"] = pkg["title"]
+                                w["description"] = pkg["description"]
+                    finally:
+                        bstore.close()
+                    html = render_world_lobby_html(worlds)
+                    _safe_visitor_js = json.dumps(visitor_id).replace("<", "\\u003c").replace(">", "\\u003e")
+                    html = html.replace("</head>", f'<script>window.__cereVisitorId = {_safe_visitor_js};</script></head>', 1)
                     self._send(200, "text/html; charset=utf-8", html.encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"worlds/lobby: {exc}"}).encode("utf-8"))
@@ -10046,6 +10080,70 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(500, "application/json", json.dumps({"error": f"onboarding/survey: {exc}"}).encode("utf-8"))
                 return
 
+            if urllib.parse.urlsplit(self.path).path == "/v1/cereworld/friends-lounge/action":
+                if length > 1_048_576:
+                    self._send(413, "application/json", b'{"ok": false, "error": "payload_too_large"}')
+                    return
+                raw_in = self.rfile.read(length)
+                try:
+                    data = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(data, dict):
+                    self._send(400, "application/json", b'{"ok": false, "error": "JSON body must be an object"}')
+                    return
+                store = None
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_friends_lounge import FriendsLoungeStore  # type: ignore[import-not-found]
+                    _body_player = str(data.get("player_id", "player_1"))
+                    action = str(data.get("action", "")).strip().lower()
+                    store = FriendsLoungeStore()
+                    if action == "aria_chat":
+                        res = store.chat_with_aria(
+                            _body_player,
+                            str(data.get("message", "")),
+                            str(data.get("mode", "make_friends")),
+                            str(data.get("target_language", "en")),
+                        )
+                    elif action == "find_new_people":
+                        res = store.connect_random_match(
+                            _body_player,
+                            str(data.get("mode", "any")),
+                            str(data.get("target_language", "any")),
+                        )
+                    elif action == "leave_pool":
+                        res = store.leave_random_pool(_body_player)
+                    elif action == "create_invite":
+                        res = store.create_invite_link(
+                            _body_player,
+                            str(data.get("mode", "make_friends")),
+                            str(data.get("target_language", "en")),
+                            str(data.get("note", "")),
+                        )
+                    elif action == "redeem_invite":
+                        res = store.redeem_invite_link(
+                            str(data.get("token", "")),
+                            _body_player,
+                        )
+                    elif action == "block_partner":
+                        res = store.block_partner(_body_player, str(data.get("partner_id", "")))
+                    else:
+                        self._send(400, "application/json", json.dumps({"ok": False, "error": f"unknown action: {action}"}).encode("utf-8"))
+                        return
+                    self._send(200, "application/json", json.dumps({"ok": True, "result": res}).encode("utf-8"))
+                except (ValueError, KeyError) as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"ok": False, "error": f"friends-lounge/action: {exc}"}).encode("utf-8"))
+                finally:
+                    if store is not None:
+                        try:
+                            store.close()
+                        except Exception:
+                            pass
+                return
             if urllib.parse.urlsplit(self.path).path == "/v1/cereworld/lab/action":
                 if length > 1_048_576:
                     self._send(413, "application/json", b'{"ok": false, "error": "payload_too_large"}')
@@ -10128,6 +10226,35 @@ def make_handler(engine: FusenRouterEngine):
                             )
                         elif action == "run_mel_focus_group":
                             res = store.run_mel_ad_focus_group(world_id)
+                        elif action == "packaging_duel_next":
+                            res = store.get_packaging_card_duel(world_id, str(data.get("player_id", "player_1")))
+                        elif action == "packaging_duel_vote":
+                            res = store.submit_packaging_card_vote(
+                                world_id,
+                                str(data.get("player_id", "player_1")),
+                                data.get("card_a") or {},
+                                data.get("card_b") or {},
+                                str(data.get("verdict", "a")),
+                                str(data.get("feedback_text", "")),
+                                str(data.get("input_mode", "text")),
+                                str(data.get("suggested_arm_type", "")),
+                                str(data.get("suggested_content", "")),
+                                str(data.get("style_archetype", "steam_capsule")),
+                                bool(data.get("is_synthetic_mel", False)),
+                            )
+                        elif action == "packaging_suggest_arm":
+                            res = store.suggest_packaging_variant(
+                                world_id,
+                                str(data.get("player_id", "player_1")),
+                                str(data.get("arm_type", "title")),
+                                str(data.get("content", "")),
+                                str(data.get("style_archetype", "steam_capsule")),
+                                str(data.get("input_mode", "text")),
+                            )
+                        elif action == "evaluate_packaging_prizes":
+                            res = store.evaluate_packaging_co_creator_prizes(world_id)
+                        elif action == "run_mel_packaging_duels":
+                            res = store.run_mel_packaging_duels(world_id)
                         elif action == "snapshot":
                             res = store.get_lab_snapshot(world_id)
                         else:

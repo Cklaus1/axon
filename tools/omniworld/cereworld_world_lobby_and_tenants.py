@@ -1644,8 +1644,8 @@ body{{margin:0;background:radial-gradient(circle at 20% 0%,#0f2738 0%,var(--bg) 
 <main class="wrap">
   <section class="hero">
     <div>
-      <h1 id="lobbyHeroTitle">Explore Multi-Tenant 3D Worlds</h1>
-      <p id="lobbyHeroDesc">Every world is owned by its creator, configured by a portable Merkle WorldPack, and playable instantly in WebGL2. Click any world to watch its trailer, inspect features, read player reviews, or join.</p>
+      <h1 id="lobbyHeroTitle">Explore Living 3D Worlds</h1>
+      <p id="lobbyHeroDesc">Step straight into living 3D worlds in your browser — zero downloads. Meet AI friends who remember you, pitch on a waterfront stage, learn a language by the fireplace, or co-create what ships next.</p>
     </div>
     <div id="lobbyCount" style="color:#94a3b8;font-size:13px;font-weight:600;"></div>
   </section>
@@ -1674,7 +1674,7 @@ body{{margin:0;background:radial-gradient(circle at 20% 0%,#0f2738 0%,var(--bg) 
 
 <div class="modal-bg" id="createModal" onclick="if(event.target===this)openCreateModal(false)">
   <div class="modal">
-    <h2>Create Your Own Multi-Tenant World</h2>
+    <h2>Create Your Own World</h2>
     <div class="field"><label>World Title</label><input id="cwTitle" placeholder="e.g. Emerald Drift Harbor"/></div>
     <div class="field"><label>World ID (URL slug)</label><input id="cwId" placeholder="e.g. emerald_drift_harbor"/></div>
     <div class="field"><label>Owner Handle (sole Owner)</label><input id="cwOwner" value="cklaus"/></div>
@@ -1726,6 +1726,18 @@ window.filterByOwner = function(owner){{
 }};
 window.clearOwnerFilter = function(){{ window.filterByOwner(''); }};
 
+function trackPackagingClick(worldId){{
+  if (!worldId) return;
+  try {{
+    fetch('/v1/cereworld/experiments/thumbnails/event', {{
+      method: 'POST',
+      keepalive: true,
+      headers: {{'Content-Type': 'application/json'}},
+      body: JSON.stringify({{world_id: worldId, visitor_id: window.__cereVisitorId || 'lobby_guest', event_type: 'click'}})
+    }}).catch(() => {{}});
+  }} catch (_) {{}}
+}}
+
 function renderShelves(){{
   const box = document.getElementById('discoveryShelves');
   if (!box) return;
@@ -1748,7 +1760,7 @@ function renderShelves(){{
         <h2 style="margin:0 0 6px;font-size:26px;font-weight:800;color:#fff;">${{esc(topWorld.title)}}</h2>
         <p style="margin:0 0 12px;color:#cbd5e1;font-size:13.5px;">${{esc(topWorld.description)}}</p>
         <div style="display:flex;gap:10px;flex-wrap:wrap;">
-          <a class="btn btn-primary" href="${{esc(topWorld.play_url)}}">▶ Play Now</a>
+          <a class="btn btn-primary" href="${{esc(topWorld.play_url)}}" onclick="trackPackagingClick('${{esc(topWorld.world_id)}}')">▶ Play Now</a>
           <a class="btn" href="${{esc(topWorld.profile_url)}}">Watch Trailer &amp; Profile</a>
         </div>
       </div>
@@ -1770,13 +1782,13 @@ fetch('/v1/engagement/dashboard?user=cklaus').then(r => r.ok ? r.json() : null).
 }}).catch(()=>{{}});
 
 const LOBBY_I18N = {{
-  en: {{ h1: 'Explore Multi-Tenant 3D Worlds', desc: 'Every world is owned by its creator, configured by a portable Merkle WorldPack, and playable instantly in WebGL2.', create: '+ Create World', search: 'Search worlds or owners...', profile: 'World Profile', play: '▶ Play Now', unit: 'playable world' }},
-  es: {{ h1: 'Explora Mundos 3D Multiusuario', desc: 'Cada mundo pertenece a su creador, funciona con un WorldPack Merkle portátil y se juega al instante en WebGL2.', create: '+ Crear Mundo', search: 'Buscar mundos o creadores...', profile: 'Ver Perfil', play: '▶ Jugar Ahora', unit: 'mundo jugable' }},
-  ja: {{ h1: 'マルチテナント3Dワールドを探索', desc: 'すべてのワールドはクリエイターが所有し、ポータブルなWorldPackで設定され、WebGL2で即座にプレイできます。', create: '+ ワールド作成', search: 'ワールドや作成者を検索...', profile: 'プロフィール', play: '▶ 今すぐプレイ', unit: '件のワールド' }},
-  pt: {{ h1: 'Explore Mundos 3D Multiusuário', desc: 'Cada mundo pertence ao seu criador, usa um WorldPack Merkle portátil e roda instantaneamente em WebGL2.', create: '+ Criar Mundo', search: 'Buscar mundos ou criadores...', profile: 'Ver Perfil', play: '▶ Jogar Agora', unit: 'mundo jogável' }},
-  ko: {{ h1: '멀티테넌트 3D 월드 탐험', desc: '모든 월드는 크리에이터가 소유하며, 휴대용 WorldPack으로 구성되어 WebGL2에서 즉시 플레이할 수 있습니다.', create: '+ 월드 만들기', search: '월드 또는 제작자 검색...', profile: '월드 프로필', play: '▶ 지금 플레이', unit: '개의 월드' }},
-  de: {{ h1: 'Entdecke Multi-Tenant 3D-Welten', desc: 'Jede Welt gehört ihrem Ersteller, nutzt ein portables WorldPack und ist sofort in WebGL2 spielbar.', create: '+ Welt Erstellen', search: 'Welten oder Ersteller suchen...', profile: 'Weltprofil', play: '▶ Jetzt Spielen', unit: 'spielbare Welt' }},
-  fr: {{ h1: 'Explorez des Mondes 3D Multi-Locataires', desc: 'Chaque monde appartient à son créateur, est configuré par un WorldPack portable et jouable instantanément en WebGL2.', create: '+ Créer un Monde', search: 'Rechercher mondes ou créateurs...', profile: 'Profil du Monde', play: '▶ Jouer', unit: 'monde jouable' }},
+  en: {{ h1: 'Explore Living 3D Worlds', desc: 'Step straight into living 3D worlds in your browser — zero downloads. Meet AI friends who remember you, pitch on a waterfront stage, learn a language by the fireplace, or co-create what ships next.', create: '+ Create World', search: 'Search worlds or owners...', profile: 'World Profile', play: '▶ Play Now', unit: 'playable world' }},
+  es: {{ h1: 'Explora Mundos 3D Vivos', desc: 'Entra directamente a mundos 3D vivos desde tu navegador, sin descargas. Conoce amigos con IA que te recuerdan, presenta tu proyecto en un escenario frente al mar, aprende un idioma junto a la chimenea o co-crea lo que vendrá.', create: '+ Crear Mundo', search: 'Buscar mundos o creadores...', profile: 'Ver Perfil', play: '▶ Jugar Ahora', unit: 'mundo jugable' }},
+  ja: {{ h1: '生き生きとした3Dワールドを探索', desc: 'ダウンロード不要、ブラウザですぐに生き生きとした3Dワールドへ。あなたのことを覚えていてくれるAIの友達と出会い、海辺のステージで発表し、暖炉のそばで言語を学んだり、一緒に新作を作り上げましょう。', create: '+ ワールド作成', search: 'ワールドや作成者を検索...', profile: 'プロフィール', play: '▶ 今すぐプレイ', unit: '件のワールド' }},
+  pt: {{ h1: 'Explore Mundos 3D Vivos', desc: 'Entre direto em mundos 3D vivos no seu navegador — sem downloads. Conheça amigos de IA que lembram você, apresente seu projeto em um palco à beira-mar, aprenda um idioma junto à lareira ou co-crie o que vem a seguir.', create: '+ Criar Mundo', search: 'Buscar mundos ou criadores...', profile: 'Ver Perfil', play: '▶ Jogar Agora', unit: 'mundo jogável' }},
+  ko: {{ h1: '살아있는 3D 월드 탐험', desc: '다운로드 없이 브라우저에서 바로 살아있는 3D 세상으로 들어오세요. 당신을 기억하는 AI 친구를 만나, 수변 스테이지에서 발표하고, 난로 옆에서 언어를 배우거나, 함께 새로운 작품을 만들어 보세요.', create: '+ 월드 만들기', search: '월드 또는 제작자 검색...', profile: '월드 프로필', play: '▶ 지금 플레이', unit: '개의 월드' }},
+  de: {{ h1: 'Erkunde lebende 3D-Welten', desc: 'Tauche direkt in lebende 3D-Welten ein — ohne Downloads, direkt im Browser. Triff KI-Freunde, die dich erinnern, pitch auf einer Waterfront-Bühne, lerne eine Sprache am Kamin oder erschaffe mit, was als Nächstes kommt.', create: '+ Welt Erstellen', search: 'Welten oder Ersteller suchen...', profile: 'Weltprofil', play: '▶ Jetzt Spielen', unit: 'spielbare Welt' }},
+  fr: {{ h1: 'Explorez des Mondes 3D Vivants', desc: 'Entrez directement dans des mondes 3D vivants depuis votre navigateur — sans téléchargement. Rencontrez des amis IA qui vous mémorisent, présentez votre projet sur une scène en bord de mer, apprenez une langue près de la cheminée ou co-créez la suite.', create: '+ Créer un Monde', search: 'Rechercher mondes ou créateurs...', profile: 'Profil du Monde', play: '▶ Jouer', unit: 'monde jouable' }},
 }};
 const REGION_AFFINITY = {{
   aethergate_frontier: {{ GLOBAL: 1.25, NA: 1.38, EU: 1.28, LATAM: 1.02, APAC: 1.15, JP: 1.02, KR: 1.48 }},
@@ -1839,7 +1851,7 @@ function renderCards(){{
     const p = w.presence || {{online_humans:0, online_ai:0, online_total:0}};
     const playHref = w.play_url + (w.play_url.includes('?') ? '&' : '?') + 'lang=' + encodeURIComponent(activeLang);
     return `
-    <article class="card" data-world-id="${{esc(w.world_id)}}" onclick="window.location.href='${{esc(w.profile_url)}}'">
+    <article class="card" data-world-id="${{esc(w.world_id)}}" onclick="trackPackagingClick('${{esc(w.world_id)}}');window.location.href='${{esc(w.profile_url)}}'">
       <div class="thumb-wrap">
         <img src="${{esc(w.thumbnail_url)}}" alt="${{esc(w.title)}}"/>
         <span class="badge-type">${{esc(w.gameplay_type)}}</span>
@@ -1860,8 +1872,8 @@ function renderCards(){{
         </div>
         <div class="feats">${{(w.top_features||[]).slice(0,3).map(f => `<span class="feat">${{esc(f)}}</span>`).join('')}}</div>
         <div class="card-actions" onclick="event.stopPropagation()">
-          <a class="btn" href="${{esc(w.profile_url)}}">${{esc(tr.profile)}}</a>
-          <a class="btn btn-primary" href="${{esc(playHref)}}">${{esc(tr.play)}}</a>
+          <a class="btn" href="${{esc(w.profile_url)}}" onclick="trackPackagingClick('${{esc(w.world_id)}}')">${{esc(tr.profile)}}</a>
+          <a class="btn btn-primary" href="${{esc(playHref)}}" onclick="trackPackagingClick('${{esc(w.world_id)}}')">${{esc(tr.play)}}</a>
         </div>
       </div>
     </article>
@@ -2693,7 +2705,7 @@ def run_self_test() -> dict[str, Any]:
         lobby_html = render_world_lobby_html(store.list_lobby_worlds())
         prof_html = render_world_profile_html(store.get_world_profile("aethergate_frontier"))
         checks["lobby_and_profile_html_ok"] = bool(
-            "Explore Multi-Tenant 3D Worlds" in lobby_html
+            "Explore Living 3D Worlds" in lobby_html
             and "Most Active Now" in lobby_html
             and "Most Alive AI Worlds" in lobby_html
             and "Play / Join World" in prof_html
