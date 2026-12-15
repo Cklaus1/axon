@@ -37,6 +37,20 @@ MAX_STUDIO_REPOS: List[Dict[str, str]] = [
     {"dept": "11_upscale", "subdir": "SeedVR2-7B", "repo_id": "ByteDance-Seed/SeedVR2-7B", "role": "video_4k_upscaling_cinema"},
     {"dept": "04_3d_layout", "subdir": "Hunyuan3D-2", "repo_id": "tencent/Hunyuan3D-2", "role": "high_detail_3d_assets"},
     {"dept": "03_continuity", "subdir": "Wan2.1-VACE-14B", "repo_id": "Wan-AI/Wan2.1-VACE-14B", "role": "ref_to_video_continuity_cinema"},
+    {"dept": "02_storyboard", "subdir": "FLUX.2-klein-4B", "repo_id": "black-forest-labs/FLUX.2-klein-4B", "role": "storyboard_keyframes_flux2"},
+    {"dept": "02_storyboard", "subdir": "Z-Image-Turbo", "repo_id": "Tongyi-MAI/Z-Image-Turbo", "role": "storyboard_keyframes_fast"},
+    {"dept": "05_core_video", "subdir": "Wan2.2-TI2V-5B-Diffusers", "repo_id": "Wan-AI/Wan2.2-TI2V-5B-Diffusers", "role": "core_video_ti2v_5b"},
+    {"dept": "06_acting_lipsync", "subdir": "LivePortrait", "repo_id": "KwaiVGI/LivePortrait", "role": "facial_retargeting"},
+    {"dept": "06_acting_lipsync", "subdir": "MuseTalk", "repo_id": "TMElyralab/MuseTalk", "role": "realtime_lip_sync"},
+    {"dept": "06_acting_lipsync", "subdir": "LatentSync-1.6", "repo_id": "ByteDance/LatentSync-1.6", "role": "diffusion_singing_lip_sync"},
+    {"dept": "06_acting_lipsync", "subdir": "hallo3", "repo_id": "fudan-generative-ai/hallo3", "role": "singing_portrait_animator"},
+    {"dept": "06_acting_lipsync", "subdir": "Wan2.2-S2V-14B", "repo_id": "Wan-AI/Wan2.2-S2V-14B", "role": "music_video_sound_to_video_14b"},
+    {"dept": "05_core_video", "subdir": "Wan2.1-T2V-14B-Diffusers", "repo_id": "Wan-AI/Wan2.1-T2V-14B-Diffusers", "role": "core_video_t2v_14b"},
+    {"dept": "12_editorial_qa", "subdir": "larger_clap_music_and_speech", "repo_id": "laion/larger_clap_music_and_speech", "role": "audio_taste_critic"},
+    {"dept": "08_music", "subdir": "musicgen-medium", "repo_id": "facebook/musicgen-medium", "role": "instrumental_bgm_stems"},
+    {"dept": "08_music", "subdir": "YuE-s1-7B-anneal-en-cot", "repo_id": "m-a-p/YuE-s1-7B-anneal-en-cot", "role": "suno_like_stage1_song_cot"},
+    {"dept": "08_music", "subdir": "DiffRhythm-full", "repo_id": "ASLP-lab/DiffRhythm-full", "role": "suno_like_fast_full_song"},
+    {"dept": "08_music", "subdir": "YuE-s2-1B-general", "repo_id": "m-a-p/YuE-s2-1B-general", "role": "suno_like_stage2_acoustic"},
 ]
 
 LOCAL_EXISTING_FILM_REPOS: Dict[str, str] = {
@@ -264,6 +278,24 @@ def run_self_test() -> None:
             failed.append("mount_guard_rejection")
         except RuntimeError:
             passed.append("mount_guard_rejection")
+            
+        # 1b. Test MAX_STUDIO_REPOS integrity (size, duplicate repo_ids and duplicate subdirs)
+        if len(MAX_STUDIO_REPOS) == 30:
+            passed.append("repo_count_30")
+        else:
+            failed.append(f"repo_count_30: expected 30, got {len(MAX_STUDIO_REPOS)}")
+            
+        repo_ids = [r["repo_id"] for r in MAX_STUDIO_REPOS]
+        if len(repo_ids) == len(set(repo_ids)):
+            passed.append("no_duplicate_repo_ids")
+        else:
+            failed.append("no_duplicate_repo_ids: found duplicate repo_ids in MAX_STUDIO_REPOS")
+            
+        subdirs = [r["subdir"] for r in MAX_STUDIO_REPOS]
+        if len(subdirs) == len(set(subdirs)):
+            passed.append("no_duplicate_subdirs")
+        else:
+            failed.append("no_duplicate_subdirs: found duplicate subdirs in MAX_STUDIO_REPOS")
             
         # 2. Mock download_fn that writes a dummy file of size 1024
         download_calls = []
