@@ -294,6 +294,22 @@ _RESEARCH_TKG_STOPWORDS = frozenset({
     "were", "is", "not", "but", "our", "its", "use", "using",
 })
 
+_THEOREM_TKG_TRIGGER_KEYWORDS = (
+    "theorem", "lemma", "proof", "bound", "inequality", "convergence",
+    "isometry", "eigenvalue", "spectral", "lipschitz", "convex", "martingale",
+    "lean4", "lean 4", "formal", "corollary", "proposition", "induction",
+    "cauchy", "jensen", "procrustes", "orthogonal", "householder",
+    "contraction", "lyapunov",
+)
+
+_THEOREM_TKG_STOPWORDS = frozenset({
+    "the", "and", "for", "that", "this", "with", "from", "have", "been",
+    "they", "said", "their", "what", "when", "where", "which", "who",
+    "how", "why", "all", "any", "can", "you", "your", "are", "was",
+    "were", "is", "not", "but", "our", "its", "use", "using", "prove",
+    "show", "given", "then", "let", "assume", "suppose", "such", "that",
+})
+
 
 def query_research_tkg(
     prompt: str,
@@ -388,16 +404,107 @@ def query_research_tkg(
     return block, len(rows), elapsed_ms
 
 
+def query_theorem_tkg(
+    prompt: str,
+    *,
+    db_path: Path | None = None,
+    limit: int = 3,
+    force: bool = False,
+) -> tuple[str, int, float]:
+    """Fail-open Layer-1 Theorem & Proof Strategy TKG FTS5 lookup.
+
+    Returns (grounding_block, hit_count, elapsed_ms). Never raises: any error
+    (missing DB, locking, malformed FTS query) degrades to ("", 0, 0.0).
+    """
+    if not prompt or not prompt.strip():
+        return "", 0, 0.0
+
+    pl = prompt.lower()
+    if not force and not any(kw in pl for kw in _THEOREM_TKG_TRIGGER_KEYWORDS):
+        return "", 0, 0.0
+
+    raw_tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9_-]{2,31}", prompt)
+    seen: set[str] = set()
+    tokens: list[str] = []
+    for t in raw_tokens:
+        tl = t.lower()
+        if tl in _THEOREM_TKG_STOPWORDS:
+            continue
+        if tl not in seen:
+            seen.add(tl)
+            tokens.append(t)
+        if len(tokens) >= 8:
+            break
+    if not tokens:
+        return "", 0, 0.0
+
+    fts_query = " OR ".join(f'"{t}"' for t in tokens)
+
+    db = db_path or Path(os.environ.get("AXON_THEOREM_TKG_DB", str(DEFAULT_THEOREM_TKG_DB)))
+    if not db.is_file():
+        return "", 0, 0.0
+
+    t0 = time.monotonic()
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.2)
+        rows = conn.execute(
+            "SELECT t.theorem_id, t.paper_id, t.kind, t.hypotheses, t.conclusion, t.proof_strategy, t.lean4_status "
+            "FROM theorems_fts f "
+            "JOIN theorems t ON t.theorem_id = f.theorem_id "
+            "WHERE theorems_fts MATCH ? "
+            "ORDER BY (bm25(theorems_fts) - 0.1 * COALESCE(t.priority_score, 0.0)) ASC "
+            "LIMIT ?",
+            (fts_query, limit),
+        ).fetchall()
+    except Exception:
+        return "", 0, 0.0
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    if not rows:
+        return "", 0, round((time.monotonic() - t0) * 1000, 2)
+
+    elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
+    lines: list[str] = ["[THEOREM TKG GROUNDING]"]
+    for row in rows:
+        theorem_id = str(row[0] or "")
+        paper_id = str(row[1] or "")
+        kind = str(row[2] or "theorem")
+        hypotheses = str(row[3] or "")[:120]
+        conclusion = str(row[4] or "")[:120]
+        proof_strategy = str(row[5] or "")[:120]
+        lean4_status = str(row[6] or "")
+        line = f"- {theorem_id} [{kind}] (paper {paper_id})"
+        if hypotheses:
+            line += f"\n    hypotheses: {hypotheses}"
+        if conclusion:
+            line += f"\n    conclusion: {conclusion}"
+        if proof_strategy:
+            line += f"\n    strategy: {proof_strategy}"
+        if lean4_status:
+            line += f"\n    lean4: {lean4_status}"
+        lines.append(line)
+
+    block = "\n".join(lines)[:850]
+    return block, len(rows), elapsed_ms
+
+
 def inject_research_tkg_grounding_into_body(
     body: dict[str, Any],
     *,
     api_shape: str = "openai",
     db_path: Path | None = None,
+    theorem_db_path: Path | None = None,
     force: bool = False,
     disable: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Inject [RESEARCH TKG GROUNDING] into body system prompt when relevant. Never mutates caller's dict."""
-    meta: dict[str, Any] = {"hits": 0, "ms": 0.0}
+    """Inject [RESEARCH TKG GROUNDING] and [THEOREM TKG GROUNDING] into body system prompt when relevant. Never mutates caller's dict."""
+    meta: dict[str, Any] = {"hits": 0, "ms": 0.0, "theorem_hits": 0, "theorem_ms": 0.0}
     if disable or os.environ.get("AXON_RESEARCH_TKG_ENABLE", "1") == "0":
         return body, meta
 
@@ -405,27 +512,30 @@ def inject_research_tkg_grounding_into_body(
     if not isinstance(messages, list):
         return body, meta
 
-    # Idempotency: skip if grounding block already present in system content
-    if api_shape == "anthropic":
-        sys_val = body.get("system")
-        sys_text = ""
-        if isinstance(sys_val, str):
-            sys_text = sys_val
-        elif isinstance(sys_val, list):
-            sys_text = " ".join(str(b.get("text", "")) for b in sys_val if isinstance(b, dict) and b.get("type") == "text")
-        if "[RESEARCH TKG GROUNDING]" in sys_text:
-            return body, meta
-    else:
+    # Resolve the system-prompt text (used for idempotency + injection targets)
+    def _sys_text(api_shape: str, body: dict[str, Any]) -> str:
+        if api_shape == "anthropic":
+            sys_val = body.get("system")
+            if isinstance(sys_val, str):
+                return sys_val
+            if isinstance(sys_val, list):
+                return " ".join(str(b.get("text", "")) for b in sys_val if isinstance(b, dict) and b.get("type") == "text")
+            return ""
         for m in messages:
             if isinstance(m, dict) and str(m.get("role") or "").strip().lower() == "system":
                 c = m.get("content")
-                if isinstance(c, str) and "[RESEARCH TKG GROUNDING]" in c:
-                    return body, meta
+                if isinstance(c, str):
+                    return c
                 if isinstance(c, list):
-                    for b in c:
-                        if isinstance(b, dict) and "[RESEARCH TKG GROUNDING]" in str(b.get("text", "")):
-                            return body, meta
-                break
+                    return " ".join(str(b.get("text", "")) for b in c if isinstance(b, dict))
+                return ""
+        return ""
+
+    _existing_sys_text = _sys_text(api_shape, body)
+    _has_research_block = "[RESEARCH TKG GROUNDING]" in _existing_sys_text
+    _has_theorem_block = "[THEOREM TKG GROUNDING]" in _existing_sys_text
+    if _has_research_block and _has_theorem_block:
+        return body, meta
 
     # Extract latest user message text
     user_text = ""
@@ -445,11 +555,29 @@ def inject_research_tkg_grounding_into_body(
     if not user_text.strip():
         return body, meta
 
-    block, hits, ms = query_research_tkg(user_text, db_path=db_path, force=force)
-    meta["hits"] = hits
-    meta["ms"] = ms
-    if hits <= 0 or not block:
+    # Research TKG grounding
+    r_block, r_hits, r_ms = "", 0, 0.0
+    if not _has_research_block:
+        r_block, r_hits, r_ms = query_research_tkg(user_text, db_path=db_path, force=force)
+    meta["hits"] = r_hits
+    meta["ms"] = r_ms
+
+    # Theorem TKG grounding (Layer-1 Theorem & Proof Strategy TKG)
+    t_block, t_hits, t_ms = "", 0, 0.0
+    if not _has_theorem_block:
+        t_block, t_hits, t_ms = query_theorem_tkg(user_text, db_path=theorem_db_path, force=force)
+    meta["theorem_hits"] = t_hits
+    meta["theorem_ms"] = t_ms
+
+    # Build the combined grounding block (research first, then theorem)
+    parts: list[str] = []
+    if r_hits > 0 and r_block:
+        parts.append(r_block)
+    if t_hits > 0 and t_block:
+        parts.append(t_block)
+    if not parts:
         return body, meta
+    block = "\n\n".join(parts)
 
     new_body = dict(body)
     if api_shape == "anthropic":
@@ -568,6 +696,7 @@ DEFAULT_FORGE_INTEL = AXON_ROOT / "target" / "debug" / "forge-intel"
 DEFAULT_ROUTING_LOG = Path("/var/lib/axon-forge/telemetry/fusen_routing.jsonl")
 DEFAULT_MEMO_DB = Path("/var/lib/axon-forge/telemetry/fusen_memo.sqlite")
 DEFAULT_RESEARCH_TKG_DB = Path("/var/lib/axon-forge/kg/research_tkg.sqlite")
+DEFAULT_THEOREM_TKG_DB = Path("/var/lib/axon-forge/kg/theorem_tkg.sqlite")
 DEFAULT_OPS_MAX_TOKENS = 512
 DEFAULT_LONG_CONTEXT_CHARS = 120_000
 DEFAULT_GPU0_MAX_CHARS = 160_000   # ~40K tokens; GPU 0 Inkling-2-Mini has 1M ctx
@@ -5209,7 +5338,7 @@ class FusenRouterEngine:
             except Exception:
                 pass
         # Lane 2 Specialist: auto-inject <1 ms Research TKG grounding on architecture/recipe/benchmark prompts
-        _rtkg_meta: dict[str, Any] = {"hits": 0, "ms": 0.0}
+        _rtkg_meta: dict[str, Any] = {"hits": 0, "ms": 0.0, "theorem_hits": 0, "theorem_ms": 0.0}
         try:
             body, _rtkg_meta = inject_research_tkg_grounding_into_body(
                 body,
@@ -5234,11 +5363,17 @@ class FusenRouterEngine:
             if _rtkg_meta.get("hits", 0) > 0:
                 hdrs["X-Fusen-Research-Tkg-Hits"] = str(_rtkg_meta["hits"])
                 hdrs["X-Fusen-Research-Tkg-Ms"] = str(_rtkg_meta["ms"])
+            if _rtkg_meta.get("theorem_hits", 0) > 0:
+                hdrs["X-Fusen-Theorem-Tkg-Hits"] = str(_rtkg_meta["theorem_hits"])
+                hdrs["X-Fusen-Theorem-Tkg-Ms"] = str(_rtkg_meta["theorem_ms"])
             return code, ctype, raw, self._enrich_rsi_headers(hdrs, requested_model)
         code, ctype, raw, hdrs = self._execute_inference(api_shape, body, incoming_headers, stream_writer=stream_writer)
         if _rtkg_meta.get("hits", 0) > 0:
             hdrs["X-Fusen-Research-Tkg-Hits"] = str(_rtkg_meta["hits"])
             hdrs["X-Fusen-Research-Tkg-Ms"] = str(_rtkg_meta["ms"])
+        if _rtkg_meta.get("theorem_hits", 0) > 0:
+            hdrs["X-Fusen-Theorem-Tkg-Hits"] = str(_rtkg_meta["theorem_hits"])
+            hdrs["X-Fusen-Theorem-Tkg-Ms"] = str(_rtkg_meta["theorem_ms"])
         return code, ctype, raw, self._enrich_rsi_headers(hdrs, requested_model)
 
     @staticmethod
@@ -12021,6 +12156,80 @@ def _run_self_test() -> int:
         if _rtkg_db_path is not None:
             try:
                 _rtkg_db_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+    # --- Check 3b: Theorem TKG grounding injection (hermetic FTS5 temp DB) ---
+    _ttkg_db_path: Path | None = None
+    try:
+        _ttkg_fd, _ttkg_db_str = _tf.mkstemp(suffix=".sqlite")
+        os.close(_ttkg_fd)
+        _ttkg_db_path = Path(_ttkg_db_str)
+        _conn = sqlite3.connect(str(_ttkg_db_path))
+        _conn.execute(
+            "CREATE TABLE theorems("
+            "theorem_id TEXT PRIMARY KEY, paper_id TEXT, paper_title TEXT, published TEXT,"
+            " kind TEXT, label TEXT, hypotheses TEXT, conclusion TEXT, statement_latex TEXT,"
+            " proof_strategy TEXT, techniques_json TEXT, uses_labels_json TEXT,"
+            " lean4_status TEXT, lean4_file TEXT, priority_score REAL)"
+        )
+        _conn.execute(
+            "CREATE VIRTUAL TABLE theorems_fts USING fts5("
+            "theorem_id UNINDEXED, paper_id, title, kind, hypotheses, conclusion, proof_strategy, techniques)"
+        )
+        _conn.execute(
+            "INSERT INTO theorems VALUES("
+            "'2401.00001__spectral_norm_1', '2401.00001', 'Spectral Norm Bounds for Matrix Concentration',"
+            " '2024-01-01T00:00:00Z', 'theorem', 'thm:spectralnorm',"
+            " 'For a random matrix with independent entries and spectral norm bounded by the coherence parameter',"
+            " 'the spectral norm concentrates around its mean with sub-Gaussian tail bound',"
+            " '\\\\|A\\\\|_{op} \\\\leq C\\\\sqrt{n}',"
+            " 'Apply the non-commutative Khintchine inequality and a union bound over an epsilon-net; induction on rank',"
+            " '[]', '[]', 'formalization_queued', NULL, 0.7)"
+        )
+        _conn.execute(
+            "INSERT INTO theorems_fts VALUES("
+            "'2401.00001__spectral_norm_1', '2401.00001',"
+            " 'Spectral Norm Bounds for Matrix Concentration', 'theorem',"
+            " 'For a random matrix with independent entries and spectral norm bounded by the coherence parameter',"
+            " 'the spectral norm concentrates around its mean with sub-Gaussian tail bound',"
+            " 'Apply the non-commutative Khintchine inequality and a union bound over an epsilon-net; induction on rank',"
+            " 'spectral norm concentration')"
+        )
+        _conn.commit()
+        _conn.close()
+
+        # Theorem/proof prompt should inject theorem grounding
+        _tt_body = {"messages": [{"role": "user", "content": "prove the spectral norm bound theorem"}]}
+        _tt_new, _tt_meta = inject_research_tkg_grounding_into_body(
+            _tt_body, theorem_db_path=_ttkg_db_path, force=True, api_shape="openai",
+        )
+        _check("ttkg: theorem prompt gets theorem_hits == 1", _tt_meta.get("theorem_hits") == 1)
+        _tt_sys = ""
+        for _m in _tt_new.get("messages", []):
+            if isinstance(_m, dict) and _m.get("role") == "system":
+                _c = _m.get("content")
+                _tt_sys = _c if isinstance(_c, str) else ""
+        _check("ttkg: theorem grounding block injected", "[THEOREM TKG GROUNDING]" in _tt_sys)
+
+        # Unrelated greeting should not trigger theorem grounding
+        _tt_greet = {"messages": [{"role": "user", "content": "hello how are you"}]}
+        _tt_g_new, _tt_g_meta = inject_research_tkg_grounding_into_body(
+            _tt_greet, theorem_db_path=_ttkg_db_path, api_shape="openai",
+        )
+        _check("ttkg: greeting theorem_hits == 0", _tt_g_meta.get("theorem_hits") == 0)
+
+        # Idempotent: second call on already-grounded body returns theorem_hits == 0
+        _tt_meta2, _tt_meta2_out = inject_research_tkg_grounding_into_body(
+            _tt_new, theorem_db_path=_ttkg_db_path, force=True, api_shape="openai",
+        )
+        _check("ttkg: idempotent on second call", _tt_meta2_out.get("theorem_hits") == 0)
+    except Exception as _ttkg_exc:
+        _check(f"ttkg: unexpected error {_ttkg_exc}", False)
+    finally:
+        if _ttkg_db_path is not None:
+            try:
+                _ttkg_db_path.unlink(missing_ok=True)
             except Exception:
                 pass
 
