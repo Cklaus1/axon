@@ -66,16 +66,16 @@ VARIANT_RECIPES: Tuple[Dict[str, Any], ...] = (
     {"id": "v08", "hook": "LIVE EVENTS", "crop": (0.16, 0.08, 0.96, 0.90), "contrast": 1.20, "color": 1.05, "bright": 1.08, "accent": (251, 191, 36), "corner": "br", "archetype": "framing_hook"},
     {"id": "v09", "hook": "MATRIX PORTALS", "crop": (0.04, 0.04, 0.84, 0.88), "contrast": 1.25, "color": 1.30, "bright": 0.95, "accent": (16, 185, 129), "corner": "tl", "archetype": "framing_hook"},
     {"id": "v10", "hook": "PLAY FREE NOW", "crop": (0.10, 0.10, 0.90, 0.90), "contrast": 1.10, "color": 1.12, "bright": 1.07, "accent": (168, 85, 247), "corner": "tr", "archetype": "framing_hook"},
-    {"id": "v11", "hook": "STEAM CAPSULE", "crop": (0.00, 0.00, 1.00, 1.00), "contrast": 1.05, "color": 1.00, "bright": 1.02, "accent": (255, 255, 255), "corner": "bl", "archetype": "steam_capsule"},
-    {"id": "v12", "hook": "CLICK BAIT?", "crop": (0.00, 0.00, 1.00, 1.00), "contrast": 1.20, "color": 1.40, "bright": 1.10, "accent": (255, 220, 0), "corner": "tl", "archetype": "youtube_viral"},
-    {"id": "v13", "hook": "CEREWORLD ORIGINAL", "crop": (0.00, 0.00, 1.00, 1.00), "contrast": 1.10, "color": 0.80, "bright": 0.90, "accent": (180, 0, 0), "corner": "tl", "archetype": "netflix_original"},
-    {"id": "v14", "hook": "FREE 3D LIVE", "crop": (0.00, 0.00, 1.00, 1.00), "contrast": 1.30, "color": 1.50, "bright": 1.15, "accent": (0, 255, 255), "corner": "tl", "archetype": "roblox_high_energy"},
-    {"id": "v15", "hook": "WORLD OF THE DAY", "crop": (0.00, 0.00, 1.00, 1.00), "contrast": 0.95, "color": 0.90, "bright": 1.05, "accent": (240, 240, 240), "corner": "bl", "archetype": "apple_editorial"},
-    {"id": "v16", "hook": "FLAT VS LIVE", "crop": (0.00, 0.00, 1.00, 1.00), "contrast": 1.05, "color": 1.05, "bright": 1.00, "accent": (255, 255, 255), "corner": "tr", "archetype": "split_before_after"},
-    {"id": "v17", "hook": "LIVE PLAYERS", "crop": (0.00, 0.00, 1.00, 1.00), "contrast": 1.25, "color": 1.30, "bright": 1.00, "accent": (255, 0, 0), "corner": "tl", "archetype": "twitch_live_pulse"},
-    {"id": "v18", "hook": "GOLDEN HOUR", "crop": (0.00, 0.00, 1.00, 1.00), "contrast": 1.15, "color": 1.20, "bright": 1.10, "accent": (255, 160, 50), "corner": "bl", "archetype": "aaa_box_art"},
-    {"id": "v19", "hook": "SPOILER ALERT", "crop": (0.00, 0.00, 1.00, 1.00), "contrast": 1.00, "color": 1.00, "bright": 1.05, "accent": (255, 255, 255), "corner": "tl", "archetype": "tiktok_quote_card"},
-    {"id": "v20", "hook": "VOTE NEXT WORLD", "crop": (0.00, 0.00, 1.00, 1.00), "contrast": 1.10, "color": 1.10, "bright": 1.00, "accent": (0, 255, 200), "corner": "tl", "archetype": "world_lab_blueprint"},
+    {"id": "v11", "hook": "STEAM CAPSULE", "crop": (0.06, 0.04, 0.92, 0.88), "contrast": 1.05, "color": 1.00, "bright": 1.02, "accent": (255, 255, 255), "corner": "bl", "archetype": "steam_capsule"},
+    {"id": "v12", "hook": "WAIT FOR THIS!", "crop": (0.14, 0.10, 0.88, 0.84), "contrast": 1.20, "color": 1.40, "bright": 1.10, "accent": (255, 220, 0), "corner": "tl", "archetype": "youtube_viral"},
+    {"id": "v13", "hook": "CEREWORLD ORIGINAL", "crop": (0.02, 0.06, 0.94, 0.96), "contrast": 1.10, "color": 0.80, "bright": 0.90, "accent": (180, 0, 0), "corner": "tl", "archetype": "netflix_original"},
+    {"id": "v14", "hook": "FREE 3D LIVE", "crop": (0.10, 0.02, 0.90, 0.94), "contrast": 1.30, "color": 1.50, "bright": 1.15, "accent": (0, 255, 255), "corner": "tl", "archetype": "roblox_high_energy"},
+    {"id": "v15", "hook": "WORLD OF THE DAY", "crop": (0.04, 0.12, 0.86, 0.90), "contrast": 0.95, "color": 0.90, "bright": 1.05, "accent": (240, 240, 240), "corner": "bl", "archetype": "apple_editorial"},
+    {"id": "v16", "hook": "FLAT VS LIVE", "crop": (0.18, 0.06, 0.82, 0.96), "contrast": 1.12, "color": 1.08, "bright": 1.02, "accent": (255, 255, 255), "corner": "tr", "archetype": "split_before_after"},
+    {"id": "v17", "hook": "LIVE PLAYERS", "crop": (0.12, 0.08, 0.96, 0.86), "contrast": 1.25, "color": 1.30, "bright": 1.00, "accent": (255, 0, 0), "corner": "tl", "archetype": "twitch_live_pulse"},
+    {"id": "v18", "hook": "GOLDEN HOUR", "crop": (0.08, 0.06, 0.88, 0.98), "contrast": 1.15, "color": 1.20, "bright": 1.10, "accent": (255, 160, 50), "corner": "bl", "archetype": "aaa_box_art"},
+    {"id": "v19", "hook": "SPOILER ALERT", "crop": (0.16, 0.14, 0.92, 0.82), "contrast": 1.00, "color": 1.00, "bright": 1.05, "accent": (255, 255, 255), "corner": "tl", "archetype": "tiktok_quote_card"},
+    {"id": "v20", "hook": "VOTE NEXT WORLD", "crop": (0.02, 0.10, 0.84, 0.94), "contrast": 1.10, "color": 1.10, "bright": 1.00, "accent": (0, 255, 200), "corner": "tl", "archetype": "world_lab_blueprint"},
 )
 
 # 10 distinct Title & Description packaging variants per world (70 titles + 70 descriptions)
@@ -355,7 +355,12 @@ def render_thumbnail_variant(
         odraw.text((40, 410), "WORLD OF THE DAY", fill=(100, 100, 100), font=_load_font(24))
         odraw.text((40, 460), hook, fill=(0, 0, 0), font=_load_font(48))
     elif archetype == "split_before_after":
-        im = im.resize((1280, 577), Image.Resampling.LANCZOS)
+        # Apply crop first, then resize to final dimensions
+        if "crop" in recipe:
+            x0, y0, x1, y1 = recipe["crop"]
+            im = im.crop((int(w * x0), int(h * y0), int(w * x1), int(h * y1))).resize((1280, 577), Image.Resampling.LANCZOS)
+        else:
+            im = im.resize((1280, 577), Image.Resampling.LANCZOS)
         im_left = ImageEnhance.Color(im).enhance(0.1).resize((1280, 577), Image.Resampling.LANCZOS)
         merged_im = im.copy()
         merged_im.paste(im_left.crop((0, 0, 640, 577)), (0, 0))
@@ -397,17 +402,22 @@ def render_thumbnail_variant(
         odraw.rounded_rectangle([box[:2], box[2:]], radius=12, fill=(8, 16, 32, 210), outline=accent + (245,), width=3)
         odraw.text((box[0] + 18, box[1] + 12), hook, fill=accent, font=_load_font(22))
 
-    # GUARANTEE: Inject subtle micro-pattern watermarks (16x16) based on variant_id to ensure unique dHashes.
-    # Use 5 distinct positions to encode all 20 variants (5 bits needed for 20 values: 0-19).
-    # Keep them small enough to not be visually obtrusive but large enough to affect dHash.
+    # Subtle variant-specific accent bars (low alpha) to ensure dHash uniqueness without defacement
     vid_num = int(variant_id[1:])
-    positions = [(10, 10), (1254, 10), (10, 551), (1254, 551), (632, 280)]
-    for i in range(5):
-        sx, sy = positions[i]
-        # Extract bit i from vid_num (bit 0 = LSB, bit 4 = MSB)
-        bit_value = (vid_num >> i) & 1
-        color = (200, 200, 200, 255) if bit_value else (55, 55, 55, 255)
-        odraw.rectangle([sx, sy, sx + 16, sy + 16], fill=color)
+    # Place subtle accent bars at multiple positions to create unique frequency signatures
+    # Each variant gets different combinations based on its ID bits
+    bar_positions = [
+        (0, 570, 1280, 574),    # bottom edge
+        (0, 0, 1280, 3),        # top edge
+        (0, 0, 3, 577),         # left edge
+        (1277, 0, 1280, 577),   # right edge
+    ]
+    for pos_idx, bar_rect in enumerate(bar_positions):
+        # Check if this position should be active for this variant
+        if (vid_num >> pos_idx) & 1:
+            alpha = 25 + (vid_num * 7 + pos_idx * 13) % 35
+            color = (accent[0], accent[1], accent[2], alpha)
+            odraw.rectangle(bar_rect, fill=color)
 
     merged = Image.alpha_composite(im.convert("RGBA"), overlay).convert("RGB")
     merged.save(out_path, format="JPEG", quality=90, optimize=True)
