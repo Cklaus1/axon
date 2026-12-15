@@ -1242,6 +1242,7 @@ function drawRiggedHuman(holder, stridePhase, speed, dt){
 }
 
 const skinnedGlbCache = new Map();
+const _wave2SkinnedUrls = new Set();
 function mountSkinnedFromGltf(gltf, targetHolder, defaultClip, opts){
   const model = SkeletonUtils.clone(gltf.scene);
   const cfg = opts || {};
@@ -1408,6 +1409,8 @@ function mountSkinnedFromGltf(gltf, targetHolder, defaultClip, opts){
 }
 
 function loadSkinnedCharacterGlb(url, targetHolder, defaultClip, opts){
+  const cfg = opts || {};
+  if (cfg.isStale && typeof cfg.isStale === 'function' && cfg.isStale()) return;
   let p = skinnedGlbCache.get(url);
   if (!p) {
     p = new Promise((resolve, reject) => {
@@ -1416,6 +1419,11 @@ function loadSkinnedCharacterGlb(url, targetHolder, defaultClip, opts){
     skinnedGlbCache.set(url, p);
   }
   p.then((gltf) => {
+    if (cfg.isStale && typeof cfg.isStale === 'function' && cfg.isStale()) {
+      // gltf.scene is shared with every live/future clone of this URL and owns the
+      // cached GPU resources; never dispose it here. Just drop the stale mount.
+      return;
+    }
     mountSkinnedFromGltf(gltf, targetHolder, defaultClip, opts);
     if (targetHolder.onAfterGlbLoad) targetHolder.onAfterGlbLoad();
   }).catch(() => {});
@@ -5422,11 +5430,34 @@ function _disposeObject3DDeep(obj) {
 
 function _clearWave2Glbs(){
   _wave2MountGen++;
+  // Stop & uncache mixers belonging to removed Wave 2 holders
+  for (let i = activeMixers.length - 1; i >= 0; i--) {
+    const mx = activeMixers[i];
+    // THREE.AnimationMixer exposes getRoot(); getRootNode() is the DOM Node API.
+    const root = mx.getRoot && mx.getRoot();
+    let inWave2 = false;
+    if (root && _wave2GlbGroup) {
+      let cur = root;
+      while (cur) { if (cur === _wave2GlbGroup) { inWave2 = true; break; } cur = cur.parent; }
+    }
+    if (inWave2) {
+      mx.stopAllAction();
+      if (root) mx.uncacheRoot(root);
+      activeMixers.splice(i, 1);
+    }
+  }
   while (_wave2GlbGroup.children.length > 0) {
     const ch = _wave2GlbGroup.children[0];
     _wave2GlbGroup.remove(ch);
     _disposeObject3DDeep(ch);
   }
+  // Drop Wave-2 skinned GLB cache entries. The cached gltf.scene shares geometries/
+  // materials/textures with every live clone (hero NPCs may use the same URL), so we
+  // only delete the entry here and never dispose the shared GPU resources.
+  for (const url of _wave2SkinnedUrls) {
+    skinnedGlbCache.delete(url);
+  }
+  _wave2SkinnedUrls.clear();
 }
 
 function _mountWave2GlbForWorld(worldId){
@@ -5457,14 +5488,20 @@ function _mountWave2GlbForWorld(worldId){
     if (spec.clip) {
       holder.onAfterGlbLoad = markLoaded;
       try {
+        _wave2SkinnedUrls.add(url);
         loadSkinnedCharacterGlb(url, holder, spec.clip, {
           targetHeight: spec.targetHeight || 1.80,
           envMapIntensity: 1.25,
+          isStale: () => gen !== _wave2MountGen,
         });
       } catch(_){ /* GLB may still be building; procedural mesh stays */ }
     } else {
       gltfLoader.load(url, (gltf) => {
-        if (gen !== _wave2MountGen) return;
+        if (gen !== _wave2MountGen) {
+          const staleRoot = gltf.scene || (gltf.scenes && gltf.scenes[0]);
+          if (staleRoot) _disposeObject3DDeep(staleRoot);
+          return;
+        }
         const root = gltf.scene || (gltf.scenes && gltf.scenes[0]);
         if (!root) return;
         if (spec.targetHeight) {
@@ -6809,7 +6846,11 @@ window.switchWorldBiome = function(themeId){
       rival.userData.glbSwapped = true;
       const gen = _wave2MountGen;
       gltfLoader.load("/v1/media/files/crimson_coupe_hero.glb?v=" + _GLB_VER, (gltf) => {
-        if (gen !== _wave2MountGen) return;
+        if (gen !== _wave2MountGen) {
+          const staleRoot = gltf.scene || (gltf.scenes && gltf.scenes[0]);
+          if (staleRoot) _disposeObject3DDeep(staleRoot);
+          return;
+        }
         const root = gltf.scene || (gltf.scenes && gltf.scenes[0]);
         if (!root) return;
         const preBox = new THREE.Box3().setFromObject(root);

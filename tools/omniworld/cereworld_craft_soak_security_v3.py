@@ -436,14 +436,24 @@ def bench_memory_soak_stability(
                             break
                         time.sleep(0.4)
                     time.sleep(0.8)
-                    mem = cdp.eval_js("""(() => {
-                      const r = window.__cereGauntlet && window.__cereGauntlet.renderer;
-                      const info = r && r.info && r.info.memory ? r.info.memory : {};
-                      const heap = performance && performance.memory ? +(performance.memory.usedJSHeapSize / 1048576).toFixed(1) : 0;
-                      const errs = Array.isArray(window.__cereConsoleErrors) ? window.__cereConsoleErrors.length : 0;
-                      return { geometries: info.geometries || 0, textures: info.textures || 0, heap_mb: heap, console_errors: errs };
-                    })()""") or {}
-                    snapshots.append({"world": wid, **mem})
+                    # Poll until (geometries, textures) is steady for 2 consecutive polls (async GLB loading settled)
+                    prev_snapshot = None
+                    snapshot = None
+                    for _ in range(12):
+                        snapshot = cdp.eval_js("""(() => {
+                          const r = window.__cereGauntlet && window.__cereGauntlet.renderer;
+                          const info = r && r.info && r.info.memory ? r.info.memory : {};
+                          const heap = performance && performance.memory ? +(performance.memory.usedJSHeapSize / 1048576).toFixed(1) : 0;
+                          const errs = Array.isArray(window.__cereConsoleErrors) ? window.__cereConsoleErrors.length : 0;
+                          return { geometries: info.geometries || 0, textures: info.textures || 0, heap_mb: heap, console_errors: errs };
+                        })()""") or {}
+                        if prev_snapshot is not None and \
+                           prev_snapshot.get("geometries") == snapshot.get("geometries") and \
+                           prev_snapshot.get("textures") == snapshot.get("textures"):
+                            break
+                        prev_snapshot = snapshot
+                        time.sleep(0.5)
+                    snapshots.append({"world": wid, **snapshot})
                 first, last = snapshots[0], snapshots[-1]
                 g_drift = ((last.get("geometries", 0) - first.get("geometries", 0)) / max(first.get("geometries", 1), 1)) * 100.0
                 t_drift = ((last.get("textures", 0) - first.get("textures", 0)) / max(first.get("textures", 1), 1)) * 100.0

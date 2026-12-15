@@ -981,7 +981,7 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "voice_emotion": "warm_mystical",
                     "greeting": "Fresh ink still dries across my fingers, carrying the heavy scent of pine pitch and damp stone... the valley rainfall drops so low that the old brass valves sing with dry dust. Walk east toward the aqueduct viaduct and see if the pressure pin holds its quiet rhythm.",
                     "branches": [
-                        {"choice": "Audit the Spire valves before judging.", "reply": "Carry this cool brass caliper toward valve two... the valley rain drops, and Korrath cast his Warden seal upon the stone when he read the quarry ledgers. Feel the resonance in your own chest.", "quest_hook": "m_af_act1_sluice", "state_effect": "audit_started=true", "faction_delta": {"Sanctum Wardens": 5}},
+                        {"choice": "Audit the Spire valves before judging.", "reply": "Carry this brass caliper east toward the broken aqueduct. After rainfall dropped forty percent, Korrath threw down his Sanctum Warden seal upon uncovering the falsified quarry pressure ledger.", "quest_hook": "m_af_act1_sluice", "state_effect": "audit_started=true", "faction_delta": {"Sanctum Wardens": 5}},
                         {"choice": "Divert aether back to the dry farms.", "reply": "The mountain air grows thin, so we must release the flow with gentle hands into the dry valley canals... watching the water find its old songs before the dust settles.", "quest_hook": "m_af_act2_treaty", "state_effect": "farms_prioritized=true", "faction_delta": {"Bazaar Freeholders": 10, "Sanctum Wardens": -5}},
                         {"choice": "Why did Korrath abandon his post?", "reply": "The wax seal lies shattered beside the stone bastion... Korrath uncovered the true weight of the quarry ledgers. Yet the Aether Spire Blade still hums with the heartbeat of the central core.", "quest_hook": "m_af_act3_arena", "state_effect": "korrath_motive_known=true", "faction_delta": {"Sanctum Wardens": 3}},
                     ],
@@ -1333,11 +1333,11 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "role": "Showcase Host",
                     "faction": "Atelier Mavericks",
                     "voice_emotion": "warm_mystical",
-                    "greeting": "I tied plain linen over every plinth before sunrise. My old mentor cast a hollow bronze bust last spring and accepted the laurel anyway. Walk behind each statue before you press your wax seal.",
+                    "greeting": "I draped plain linen over every pedestal myself before sunrise. Last season the patrons crowned a hollow gilded statue without once walking behind its plinth—walk all the way around before you press your beeswax seal.",
                     "branches": [
                         {"choice": "Vote on blind Soundtrack Duels.", "reply": "Stand on the third marble tier and watch the guards. When the second melody started, three of them forgot their spears.", "quest_hook": "m_ta_act1_duel", "state_effect": "audio_duel_voted=true", "faction_delta": {"Atelier Mavericks": 10}},
-                        {"choice": "Inspect 360-degree Hero Turntables.", "reply": "Look behind the shoulders. Half these guild masters polish the breastplate until it blinds you and leave the boots rough clay.", "quest_hook": "m_ta_act2_turntable", "state_effect": "turntable_audited=true", "faction_delta": {"Atelier Mavericks": 8, "Academy Judges": 6}},
-                        {"choice": "Challenge the Academy realism rubric.", "reply": "Good. The high table counts every pebble on the pedestal and forgets whether the room held its breath.", "quest_hook": "m_ta_act3_gala", "state_effect": "stylized_manifesto_backed=true", "faction_delta": {"Atelier Mavericks": 12, "Academy Judges": -5}},
+                        {"choice": "Inspect 360-degree Hero Turntables.", "reply": "Step behind each statue on the marble floor. Half the guild masters polish the gilded breastplate while leaving the boots rough clay.", "quest_hook": "m_ta_act2_turntable", "state_effect": "turntable_audited=true", "faction_delta": {"Atelier Mavericks": 8, "Academy Judges": 6}},
+                        {"choice": "Challenge the Academy realism rubric.", "reply": "Good. The stewards count every pebble on the plinth and forget whether the crowd held its breath.", "quest_hook": "m_ta_act3_gala", "state_effect": "stylized_manifesto_backed=true", "faction_delta": {"Atelier Mavericks": 12, "Academy Judges": -5}},
                     ],
                 },
                 {
@@ -1346,7 +1346,7 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "role": "Acoustic Judge",
                     "faction": "Academy Judges",
                     "voice_emotion": "cool_tactical",
-                    "greeting": "Hold your boot still! Hear that hairline rattle inside bell three? Eleven years casting bronze, and my jaw locks up every time the stewards hang thick velvet in the north arch! Pass me that fork!",
+                    "greeting": "Hold your boot still! Hear that hairline bronze rattle inside bell three? That velvet baffle tucked inside the north marble arch muffled rival recitals for three seasons—hand me that tuning fork!",
                     "branches": [
                         {"choice": "Audit the amphitheater acoustics.", "reply": "Listen to the north arch! Clean ring on the left, dead thud on the right! Pull that rigged velvet drape two paces back and watch who sweats!", "quest_hook": "m_ta_act1_duel", "state_effect": "dsp_verified=true", "faction_delta": {"Academy Judges": 10}},
                         {"choice": "Balance storm percussion under brass.", "reply": "Ease the snare under the horns! A whisper on stage should reach the top bench—louder just hides sloppy brass!", "quest_hook": "m_ta_act2_turntable", "state_effect": "rain_mix_tuned=true", "faction_delta": {"Academy Judges": 8, "Atelier Mavericks": 5}},
