@@ -28,6 +28,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import urllib.error
 import urllib.request
@@ -706,16 +707,33 @@ def grade_aime2024(got_text: str, expected_int: int) -> bool:
         return False
 
 
+def _extract_raw_python_code(text: str) -> str:
+    """Extract Python code preserving leading spaces on the first line (for body-only completions)."""
+    cleaned = strip_thinking(text)
+    blocks = re.findall(r"```(?:python|py)?[ \t]*\r?\n(.*?)```", cleaned, flags=re.DOTALL | re.IGNORECASE)
+    if blocks:
+        return blocks[-1].strip("\r\n")
+    return cleaned.strip("\r\n")
+
+
 def grade_humaneval(prompt: str, completion_text: str, entry_point: str, test_code: str) -> tuple[bool, str]:
     """Extract candidate code, assemble with the original prompt, and run tests + check call in sandbox."""
-    code = extract_python_code(completion_text)
-    if not code:
-        code = strip_thinking(completion_text)
-    if f"def {entry_point}" in code:
-        assembled = code
+    raw_code = _extract_raw_python_code(completion_text)
+    if not raw_code.strip():
+        return False, "empty completion"
+    def_re = re.compile(rf"^\s*def\s+{re.escape(entry_point)}\b", flags=re.MULTILINE)
+    if def_re.search(raw_code):
+        # Preserve imports / helper definitions from prompt preceding def <entry_point>
+        m_prompt = def_re.search(prompt)
+        prefix = prompt[: m_prompt.start()].rstrip() if m_prompt else ""
+        dedented = textwrap.dedent(raw_code).strip("\r\n")
+        assembled = f"{prefix}\n\n{dedented}\n" if prefix else f"{dedented}\n"
     else:
-        assembled = f"{prompt}\n{code}"
-    if f"def {entry_point}" not in assembled:
+        # Model returned only the function body: dedent cleanly then indent 4 spaces under prompt's def
+        body = textwrap.dedent(raw_code).strip("\r\n")
+        indented_body = "\n".join(("    " + ln) if ln.strip() else "" for ln in body.splitlines())
+        assembled = f"{prompt.rstrip()}\n{indented_body}\n"
+    if not def_re.search(assembled):
         return False, "entry_point not found in completion"
     passed, detail = _run_python_sandbox(
         assembled, test_code + f"\ncheck({entry_point})\n", timeout_s=10.0
@@ -724,16 +742,28 @@ def grade_humaneval(prompt: str, completion_text: str, entry_point: str, test_co
 
 
 def grade_mmlu_pro(got_text: str, expected_letter: str) -> bool:
-    """Multiple-choice A-J grading: extract FINAL_ANSWER letter (fallback: last standalone letter)."""
-    m = re.search(r"FINAL_ANSWER\s*[:=]\s*([A-Ja-j])\b", strip_thinking(got_text))
-    if not m:
-        cleaned = strip_thinking(got_text)
-        tail = re.findall(r"\b([A-Ja-j])\b", cleaned)
-        if not tail:
-            return False
-        m_letter = tail[-1]
-    else:
+    """Multiple-choice A-J grading: extract FINAL_ANSWER letter (handles (E), **E**, [E], or standalone letter)."""
+    cleaned = strip_thinking(got_text).strip()
+    m = re.search(
+        r"FINAL_ANSWER\s*[:=]\s*[\(\[\*`\"']*\s*([A-Ja-j])\b",
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+    if m:
         m_letter = m.group(1)
+    else:
+        m_wrap = re.match(r"^[\(\[\*`\"']*\s*([A-Ja-j])\s*[\)\]\*`\"'\.]*$", cleaned)
+        if m_wrap:
+            m_letter = m_wrap.group(1)
+        else:
+            parens = re.findall(r"\(([A-Ja-j])\)", cleaned)
+            if parens:
+                m_letter = parens[-1]
+            else:
+                tail = re.findall(r"\b([A-Ja-j])\b", cleaned)
+                if not tail:
+                    return False
+                m_letter = tail[-1]
     return m_letter.upper() == str(expected_letter).upper()
 
 
@@ -1457,6 +1487,9 @@ def run_frontier_hf_eval(
     dataset_dir: Path = Path("/var/lib/axon-forge/eval_datasets"),
     max_per_bench: int = 20,
     timeout_s: float = 90.0,
+    aime_max_tokens: int = 32768,
+    math_max_tokens: int = 16384,
+    other_max_tokens: int = 4096,
     mock_fn: Callable[[list[dict[str, str]], str], str] | None = None,
 ) -> dict[str, Any]:
     """Run frontier HF benchmarks (MATH-500, AIME 2024, HumanEval+, MMLU-Pro STEM, IFEval)
@@ -1472,7 +1505,10 @@ def run_frontier_hf_eval(
             f"Solve this math problem step by step. "
             f"End with \\boxed{{FINAL_ANSWER: <answer>}}.\n\nProblem: {row.get('problem', '')}"
         )
-        r = _frontier_ask(url, model, [{"role": "user", "content": prompt}], timeout_s=timeout_s, mock_fn=mock_fn)
+        r = _frontier_ask(
+            url, model, [{"role": "user", "content": prompt}],
+            max_tokens=math_max_tokens, timeout_s=max(timeout_s, 180.0), mock_fn=mock_fn,
+        )
         got = extract_final_answer(r["text"]) if r["ok"] else ""
         ok = r["ok"] and grade_math500(got, str(row.get("answer", "")))
         math_items.append({
@@ -1490,7 +1526,10 @@ def run_frontier_hf_eval(
             f"Solve this AIME problem. The answer is an integer between 0 and 999. "
             f"End with FINAL_ANSWER: <integer>.\n\nProblem: {row.get('Problem', '')}"
         )
-        r = _frontier_ask(url, model, [{"role": "user", "content": prompt}], timeout_s=timeout_s, mock_fn=mock_fn)
+        r = _frontier_ask(
+            url, model, [{"role": "user", "content": prompt}],
+            max_tokens=aime_max_tokens, timeout_s=max(timeout_s, 300.0), mock_fn=mock_fn,
+        )
         got = extract_final_answer(r["text"]) if r["ok"] else ""
         ok = r["ok"] and grade_aime2024(got, int(row.get("Answer", 0)))
         aime_items.append({
@@ -1510,7 +1549,10 @@ def run_frontier_hf_eval(
             {"role": "system", "content": "You are a Python code completion assistant. Complete the function exactly as specified."},
             {"role": "user", "content": prompt},
         ]
-        r = _frontier_ask(url, model, msgs, timeout_s=timeout_s, mock_fn=mock_fn)
+        r = _frontier_ask(
+            url, model, msgs,
+            max_tokens=other_max_tokens, timeout_s=timeout_s, mock_fn=mock_fn,
+        )
         if not r["ok"]:
             ok, detail = False, r["error"]
         else:
@@ -1527,9 +1569,12 @@ def run_frontier_hf_eval(
             f"{row.get('question', '')}\n\n{opts_str}\n\n"
             f"End with FINAL_ANSWER: <letter>"
         )
-        r = _frontier_ask(url, model, [{"role": "user", "content": prompt}], timeout_s=timeout_s, mock_fn=mock_fn)
+        r = _frontier_ask(
+            url, model, [{"role": "user", "content": prompt}],
+            max_tokens=other_max_tokens, timeout_s=timeout_s, mock_fn=mock_fn,
+        )
         got = extract_final_answer(r["text"]) if r["ok"] else ""
-        ok = r["ok"] and grade_mmlu_pro(got, str(row.get("answer", "")))
+        ok = r["ok"] and grade_mmlu_pro(r["text"], str(row.get("answer", "")))
         mmlu_items.append({
             "passed": ok,
             "expected": str(row.get("answer", "")),
@@ -1544,7 +1589,10 @@ def run_frontier_hf_eval(
         prompt = row.get("prompt", "")
         iid_list = row.get("instruction_id_list", [])
         kw = row.get("kwargs", {})
-        r = _frontier_ask(url, model, [{"role": "user", "content": prompt}], timeout_s=timeout_s, mock_fn=mock_fn)
+        r = _frontier_ask(
+            url, model, [{"role": "user", "content": prompt}],
+            max_tokens=other_max_tokens, timeout_s=timeout_s, mock_fn=mock_fn,
+        )
         if not r["ok"]:
             ok, detail = False, r["error"]
         else:
@@ -1612,6 +1660,11 @@ def run_frontier_hf_eval(
         "url": url,
         "model": model,
         "elapsed_s": round(time.perf_counter() - t_start, 2),
+        "token_budgets": {
+            "aime2024": aime_max_tokens,
+            "math500": math_max_tokens,
+            "other": other_max_tokens,
+        },
         "benchmarks": benchmarks,
         "overall_score_pct": overall_pct,
         "skipped_benchmarks": skipped_benches,
@@ -1655,12 +1708,14 @@ def write_frontier_report(report: dict[str, Any], out_dir: Path) -> tuple[Path, 
         f.write(json.dumps(hist_row) + "\n")
 
     # Render Markdown with comparison table
+    tb = report.get("token_budgets") or {}
     lines_md = [
         "# CereWorld Frontier HF Benchmark Report",
         "",
         f"- **Timestamp (UTC):** `{report.get('ts_utc', '')}`",
         f"- **Model:** `{report.get('model', '')}` (`{report.get('url', '')}`)",
         f"- **Overall Score:** **`{report.get('overall_score_pct', 0)}%`**",
+        f"- **Token Budgets (`max_tokens`):** AIME=`{tb.get('aime2024', 32768)}`, MATH-500=`{tb.get('math500', 16384)}`, Other=`{tb.get('other', 4096)}`",
         f"- **Wrong Accuracy:** `{report.get('wrong_acc', 0)}` (deterministic graders)",
         "",
         "## Frontier Reference Comparison",
@@ -1912,6 +1967,32 @@ def _self_test_frontier_hf() -> dict[str, Any]:
         )
         assert neg_ok4 is False, "Expected number_bullet_lists failure on 2 != 3 bullets"
 
+        # Explicit regression checks for HumanEval+ body-only completions & MMLU-Pro parenthesized/markdown answers
+        he_prompt = (
+            "from typing import List\n\n"
+            "def add_one(nums: List[int]) -> List[int]:\n"
+            "    \"\"\"Increment every element by 1.\"\"\"\n"
+        )
+        he_test = "def check(candidate):\n    assert candidate([1, 2]) == [2, 3]\n"
+        ok_body_indented, det1 = grade_humaneval(
+            he_prompt,
+            "```python\n    out = []\n    for x in nums:\n        out.append(x + 1)\n    return out\n```",
+            "add_one",
+            he_test,
+        )
+        assert ok_body_indented, f"Indented body-only HumanEval completion failed: {det1}"
+        ok_body_unindented, det2 = grade_humaneval(
+            he_prompt,
+            "```python\nreturn [x + 1 for x in nums]\n```",
+            "add_one",
+            he_test,
+        )
+        assert ok_body_unindented, f"Unindented body-only HumanEval completion failed: {det2}"
+        assert grade_mmlu_pro("Reasoning...\nFINAL_ANSWER: (E)", "E") is True
+        assert grade_mmlu_pro("Reasoning...\nFINAL_ANSWER: **B**", "B") is True
+        assert grade_mmlu_pro("(E)", "E") is True
+        assert grade_mmlu_pro("FINAL_ANSWER: (A)", "E") is False
+
         result = run_frontier_hf_eval(
             "mock://frontier",
             "Qwen4-35B-A3B",
@@ -2113,6 +2194,8 @@ def main() -> int:
     ap.add_argument("--suite", choices=["core", "frontier-hf"], default="core", help="Eval suite: core (6 tracks) or frontier-hf (HF benchmarks)")
     ap.add_argument("--dataset-dir", default="/var/lib/axon-forge/eval_datasets", help="Directory with frontier HF JSONL datasets")
     ap.add_argument("--max-per-bench", type=int, default=20, help="Cap examples per frontier HF benchmark")
+    ap.add_argument("--aime-max-tokens", type=int, default=32768, help="Max output tokens for AIME 2024 (frontier standard: 32768)")
+    ap.add_argument("--math-max-tokens", type=int, default=16384, help="Max output tokens for MATH-500 (frontier standard: 16384)")
     ap.add_argument("--timeout-s", type=float, default=90.0)
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--out-dir", default="/var/lib/axon-forge/telemetry")
@@ -2130,6 +2213,8 @@ def main() -> int:
             dataset_dir=Path(args.dataset_dir),
             max_per_bench=args.max_per_bench,
             timeout_s=args.timeout_s,
+            aime_max_tokens=args.aime_max_tokens,
+            math_max_tokens=args.math_max_tokens,
         )
         written = None
         if args.write:
