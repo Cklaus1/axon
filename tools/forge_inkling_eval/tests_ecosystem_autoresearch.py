@@ -680,3 +680,151 @@ class TestMicodeActiveTier(unittest.TestCase):
             row = res["micode"]
             self.assertNotIn("ceiling_saturated", row)
             self.assertEqual(row["active_tier"], "base")
+
+
+# ── 6. live receipts mode (micode_first_receipts.jsonl) ─────────────────────
+
+
+def _make_receipts(out_dir: Path, n: int = 8) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    p = out_dir / "micode_first_receipts.jsonl"
+    lines = []
+    for i in range(n):
+        cls = "surgical" if i % 2 == 0 else "greenfield_large"
+        lines.append(json.dumps({
+            "event": "micode_run",
+            "local_resolved": i % 4 != 3,  # 6/8 resolved when n=8
+            "verify_ok": i % 4 != 1,
+            "latency_ms": 1000.0 * (i + 1),
+            "task_class": cls,
+            "error_tail": "" if i % 4 != 1 else "verify boom",
+            "strategy_ab": {"arm": "orch_persistent_hybrid" if i % 3 == 0 else "seq_k1_fast_control"},
+        }))
+    lines.append(json.dumps({"event": "escalation_resolved"}))  # non-run row, must be ignored
+    p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return p
+
+
+class TestLiveMicodeReceipts(unittest.TestCase):
+    def test_summarize_live_micode_receipts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            p = _make_receipts(tmp)
+            s = ear.summarize_live_micode_receipts(p)
+            self.assertIsNotNone(s)
+            assert s is not None
+            self.assertEqual(s["runs"], 8)
+            self.assertEqual(s["success_rate"], 0.75)
+            self.assertEqual(s["mean_score"], 0.75)
+            self.assertEqual(s["cost_usd"], 0.0)
+            self.assertIn("surgical", s["by_task_class"])
+            self.assertIn("greenfield_large", s["by_task_class"])
+            self.assertEqual(s["by_task_class"]["surgical"]["runs"], 4)
+            self.assertEqual(s["strategy_ab_uplift"]["treatment_runs"] + s["strategy_ab_uplift"]["control_runs"], 8)
+
+    def test_summarize_below_window_returns_none(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = _make_receipts(Path(td), n=4)
+            self.assertIsNone(ear.summarize_live_micode_receipts(p))
+
+    def test_strategy_ab_uplift_ate_pp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "micode_first_receipts.jsonl"
+            rows = []
+            for i in range(6):
+                rows.append({
+                    "event": "micode_run", "local_resolved": True, "verify_ok": True,
+                    "latency_ms": 500.0, "task_class": "surgical",
+                    "strategy_ab": {"arm": "orch_persistent_hybrid"},
+                })
+                rows.append({
+                    "event": "micode_run", "local_resolved": i < 2, "verify_ok": True,
+                    "latency_ms": 500.0, "task_class": "surgical",
+                    "strategy_ab": {"arm": "seq_k1_fast_control"},
+                })
+            p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+            s = ear.summarize_live_micode_receipts(p)
+            assert s is not None
+            up = s["strategy_ab_uplift"]
+            self.assertEqual(up["treatment_runs"], 6)
+            self.assertEqual(up["treatment_solve_rate"], 1.0)
+            self.assertEqual(up["control_runs"], 6)
+            self.assertEqual(up["control_solve_rate"], round(2 / 6, 4))
+            self.assertAlmostEqual(up["ate_pp"], 66.67, places=2)
+
+    def test_load_coding_strategy_bench(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            self.assertIsNone(ear.load_coding_strategy_bench(tmp))
+            rep = {
+                "winner": "orch_persistent_hybrid",
+                "wrong_acc": 0,
+                "ts_utc": "2026-12-02T00:00:00Z",
+                "leaderboard": [
+                    {"strategy": "orch_persistent_hybrid", "solve_rate": 0.8, "composite_score": 77.0},
+                    {"strategy": "seq_k1_fast", "solve_rate": 0.6, "composite_score": 60.0},
+                ],
+            }
+            (tmp / "CODING_STRATEGY_BENCH_REPORT.json").write_text(json.dumps(rep), encoding="utf-8")
+            s = ear.load_coding_strategy_bench(tmp)
+            assert s is not None
+            self.assertEqual(s["winner"], "orch_persistent_hybrid")
+            self.assertEqual(s["winner_composite"], 77.0)
+            self.assertEqual(s["winner_solve_rate"], 0.8)
+            self.assertEqual(len(s["strategies"]), 2)
+
+    def test_sample_graduated_hard_tier_batch_rotation(self) -> None:
+        tasks = [{"task_id": f"t{i}", "signal9_failure_diag": "borrow_check" if i < 3 else "timeout"}
+                 for i in range(7)]
+        b0 = ear.sample_graduated_hard_tier_batch(tasks, cycle_idx=0)
+        b1 = ear.sample_graduated_hard_tier_batch(tasks, cycle_idx=1)
+        self.assertEqual(b0["offset"], 0)
+        self.assertEqual(b1["offset"], 5)  # (1 * 5) % 7
+        self.assertEqual(b0["task_ids"], ["t0", "t1", "t2", "t3", "t4"])
+        self.assertEqual(b1["task_ids"], ["t5", "t6", "t0", "t1", "t2"])  # wrap-around
+        self.assertEqual(b0["failure_diag_counts"], {"borrow_check": 3, "timeout": 2})
+        # cycle far beyond wraps back deterministically
+        self.assertEqual(ear.sample_graduated_hard_tier_batch(tasks, cycle_idx=7), b0)
+        empty = ear.sample_graduated_hard_tier_batch([], cycle_idx=3)
+        self.assertEqual(empty, {"total": 0, "batch_size": 0, "offset": 0, "task_ids": [], "failure_diag_counts": {}})
+
+    def test_run_micode_cycle_uses_live_receipts(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            hb = _make_harnessbench(tmp / "hb")
+            tele = tmp / "tele"
+            tele.mkdir(parents=True)
+            _make_receipts(tele)
+            res = ear.run("micode", out_dir=tele, dry_run=True, now=_utc(1, 40), harnessbench_dir=hb)
+            row = res["micode"]
+            self.assertEqual(row["eval_source_mode"], "live_receipts")
+            self.assertEqual(row["source"], str(tele / "micode_first_receipts.jsonl"))
+            self.assertEqual(row["performance"]["runs"], 8)
+            self.assertEqual(row["performance"]["success_rate"], 0.75)
+            self.assertIsNotNone(row["performance"]["strategy_ab_uplift"])
+            self.assertIn("coding_strategy_bench", row["performance"])
+            self.assertIn("hard_tier_rolling_batch", row["performance"])
+            self.assertIsNone(row["performance"]["hard_tier_probe"])  # dry_run + non-default out_dir
+            # non-default out_dir with no receipts file -> static mode preserved
+            res2 = ear.run("micode", out_dir=tmp / "noTele", dry_run=True, now=_utc(1, 40), harnessbench_dir=hb)
+            row2 = res2["micode"]
+            self.assertEqual(row2["eval_source_mode"], "static_harnessbench")
+            self.assertEqual(row2["source"], str(hb / "results" / "runs-1.jsonl"))
+            self.assertIsNone(row2["performance"]["strategy_ab_uplift"])
+
+    def test_live_receipts_ceiling_ignores_static_ledger_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            hb = _make_harnessbench(tmp / "hb", ok=5, fail=0)
+            tele = tmp / "tele"
+            tele.mkdir(parents=True)
+            _make_receipts(tele)
+            # Seed prior ledger rows with saturated scores but STATIC mode:
+            # must NOT count toward live_receipts ceiling saturation.
+            for _ in range(4):
+                ear.append_jsonl(tele / "autoresearch_micode_ledger.jsonl",
+                                 {"schema": ear.SCHEMA_MICODE, "eval_source_mode": "static_harnessbench",
+                                  "performance": {"mean_score": 0.995}})
+            row = ear.run("micode", out_dir=tele, dry_run=True, now=_utc(1, 40), harnessbench_dir=hb)["micode"]
+            self.assertNotIn("ceiling_saturated", row["issues"])
+            self.assertNotIn("ceiling_saturated", row)

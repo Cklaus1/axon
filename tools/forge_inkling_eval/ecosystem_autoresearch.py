@@ -569,6 +569,115 @@ def ceiling_saturated(
     return False
 
 
+def summarize_live_micode_receipts(receipts_path: Path, window: int = 100) -> dict[str, Any] | None:
+    """Aggregate the last `window` `micode_run` receipts from micode_first_runner.jsonl.
+
+    Returns None when the file is missing or carries fewer than 5 run receipts.
+    """
+    rows = read_jsonl(receipts_path, window * 3)
+    runs = [r for r in rows if r.get("event") == "micode_run"]
+    runs = runs[-window:]
+    if len(runs) < 5:
+        return None
+    n = len(runs)
+    resolved = sum(1 for r in runs if r.get("local_resolved") is True)
+    verified = sum(1 for r in runs if r.get("verify_ok") is True)
+    errs = sum(1 for r in runs if r.get("verify_ok") is not True and bool(r.get("error_tail")))
+    success_rate = round(resolved / n, 4)
+    latencies = [v for v in (_num(r.get("latency_ms")) for r in runs) if v is not None]
+    by_task_class: dict[str, dict[str, Any]] = {}
+    for r in runs:
+        cls = str(r.get("task_class") or "unknown")
+        agg = by_task_class.setdefault(cls, {"runs": 0, "resolved": 0})
+        agg["runs"] += 1
+        agg["resolved"] += int(r.get("local_resolved") is True)
+    for cls, agg in by_task_class.items():
+        agg["solve_rate"] = round(agg["resolved"] / agg["runs"], 4) if agg["runs"] else None
+        del agg["resolved"]
+    arms: dict[str, dict[str, int]] = {}
+    for r in runs:
+        sab = r.get("strategy_ab")
+        if not isinstance(sab, dict):
+            continue
+        arm = str(sab.get("arm") or "")
+        agg = arms.setdefault(arm, {"runs": 0, "resolved": 0})
+        agg["runs"] += 1
+        agg["resolved"] += int(r.get("local_resolved") is True)
+    treat = arms.get("orch_persistent_hybrid", {"runs": 0, "resolved": 0})
+    ctrl = arms.get("seq_k1_fast_control", {"runs": 0, "resolved": 0})
+    strategy_ab_uplift: dict[str, Any] = {
+        "treatment_runs": treat["runs"],
+        "treatment_solve_rate": round(treat["resolved"] / treat["runs"], 4) if treat["runs"] else None,
+        "control_runs": ctrl["runs"],
+        "control_solve_rate": round(ctrl["resolved"] / ctrl["runs"], 4) if ctrl["runs"] else None,
+        "ate_pp": None,
+    }
+    if (strategy_ab_uplift["treatment_solve_rate"] is not None
+            and strategy_ab_uplift["control_solve_rate"] is not None):
+        strategy_ab_uplift["ate_pp"] = round(
+            (strategy_ab_uplift["treatment_solve_rate"] - strategy_ab_uplift["control_solve_rate"]) * 100.0, 4)
+    return {
+        "runs": n,
+        "success_rate": success_rate,
+        "mean_score": success_rate,
+        "verify_pass_rate": round(verified / n, 4),
+        "mean_duration_ms": round(statistics.fmean(latencies), 2) if latencies else None,
+        "tool_error_rate": round(errs / n, 4),
+        "cost_usd": 0.0,
+        "by_task_class": by_task_class,
+        "strategy_ab_uplift": strategy_ab_uplift,
+    }
+
+
+def load_coding_strategy_bench(out_dir: Path) -> dict[str, Any] | None:
+    """Read out_dir / CODING_STRATEGY_BENCH_REPORT.json, or None when missing/invalid."""
+    path = out_dir / "CODING_STRATEGY_BENCH_REPORT.json"
+    try:
+        rep = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(rep, dict) or not rep.get("winner"):
+        return None
+    leaderboard = rep.get("leaderboard")
+    if not isinstance(leaderboard, list):
+        leaderboard = []
+    winner_row = next((r for r in leaderboard if isinstance(r, dict) and r.get("strategy") == rep.get("winner")), None)
+    return {
+        "ts_utc": rep.get("ts_utc") or rep.get("ts") or iso_utc(utc_now()),
+        "winner": rep.get("winner"),
+        "wrong_acc": rep.get("wrong_acc"),
+        "winner_composite": (winner_row or {}).get("composite_score"),
+        "winner_solve_rate": (winner_row or {}).get("solve_rate"),
+        "strategies": [
+            {"strategy": r.get("strategy"), "solve_rate": r.get("solve_rate"),
+             "composite_score": r.get("composite_score")}
+            for r in leaderboard if isinstance(r, dict)
+        ],
+    }
+
+
+def sample_graduated_hard_tier_batch(sig9_tasks: list[dict[str, Any]], *, cycle_idx: int, batch_size: int = 5) -> dict[str, Any]:
+    """Deterministic rotating wrap-around batch of graduated hard tasks for `cycle_idx`."""
+    if not sig9_tasks:
+        return {"total": 0, "batch_size": 0, "offset": 0, "task_ids": [], "failure_diag_counts": {}}
+    total = len(sig9_tasks)
+    size = min(batch_size, total)
+    offset = (cycle_idx * batch_size) % total
+    batch = [sig9_tasks[(offset + i) % total] for i in range(size)]
+    task_ids = [str(t.get("task_id") or t.get("dedup_key") or "") for t in batch]
+    diag_counts: dict[str, int] = {}
+    for t in batch:
+        key = str(
+            t.get("failure_diag_name")
+            or t.get("signal9_failure_diag")
+            or t.get("failure_diag")
+            or "unknown"
+        )
+        diag_counts[key] = diag_counts.get(key, 0) + 1
+    return {"total": total, "batch_size": size, "offset": offset, "task_ids": task_ids,
+            "failure_diag_counts": diag_counts}
+
+
 def run_micode_cycle(
     *,
     out_dir: Path,
@@ -585,7 +694,36 @@ def run_micode_cycle(
     prev = (prior_micode or [None])[-1]
 
     src = latest_harnessbench_runs(harnessbench_dir)
-    summary = summarize_harnessbench_rows(read_jsonl(src)) if src else None
+    static_summary = summarize_harnessbench_rows(read_jsonl(src)) if src else None
+
+    live_summary = summarize_live_micode_receipts(out_dir / "micode_first_receipts.jsonl")
+    strategy_bench = load_coding_strategy_bench(out_dir)
+    eval_mode = "live_receipts" if live_summary is not None else "static_harnessbench"
+    if live_summary is not None:
+        same_mode_prior = [r for r in prior_micode if r.get("eval_source_mode") == "live_receipts"]
+        prev = (same_mode_prior or [None])[-1]
+    else:
+        same_mode_prior = [r for r in prior_micode if r.get("eval_source_mode") != "live_receipts"]
+        prev = (same_mode_prior or [None])[-1]
+    # NOTE: strategy_bench is read BEFORE the optional hard_tier_probe runs
+    # coding_strategy_bench.py below. That is intentional and matches the
+    # existing perf_bench ordering above: the probe's fresh report becomes
+    # visible on the next cycle's row, while this cycle still surfaces the
+    # last-known leaderboard. Do not reorder without updating render_report.
+    summary = live_summary if live_summary is not None else static_summary
+
+    resolved_ht = (
+        hard_tasks_path
+        if hard_tasks_path is not None
+        else (DEFAULT_HARD_TASKS_JSONL if out_dir == DEFAULT_OUT_DIR else out_dir / "auto_graduated_hard_tasks.jsonl")
+    )
+    sig9_tasks: list[dict[str, Any]] = []
+    if _eval_grad is not None and resolved_ht.is_file():
+        try:
+            sig9_tasks = _eval_grad.load_signal9_hard_tasks(resolved_ht, max_tasks=64)
+        except Exception:
+            sig9_tasks = []
+    hard_tier_batch = sample_graduated_hard_tier_batch(sig9_tasks, cycle_idx=len(prior_micode), batch_size=5)
 
     probe: dict[str, Any] | None = None
     if live_probe and not dry_run:
@@ -622,12 +760,18 @@ def run_micode_cycle(
         next_experiments.append("Group failing tasks by criteria type and fix the most common failing criterion first")
     if "tool_error_rate>0.20" in issues:
         next_experiments.append("Inspect tool-call errors per harness; tighten tool schemas for the top offender")
-    ceiling = ceiling_saturated(
-        summary["mean_score"] if summary else None,
-        prior_micode,
-    )
+    if live_summary is not None:
+        ceiling = ceiling_saturated(
+            summary["mean_score"] if summary else None,
+            [r for r in prior_micode if r.get("eval_source_mode") == "live_receipts"],
+        )
+    else:
+        ceiling = ceiling_saturated(
+            summary["mean_score"] if summary else None,
+            prior_micode,
+        )
     sig9_ceiling_path = out_dir / "eval_ceiling_and_graduates.jsonl"
-    if not ceiling and _eval_grad is not None and sig9_ceiling_path.is_file():
+    if live_summary is None and not ceiling and _eval_grad is not None and sig9_ceiling_path.is_file():
         ceiling, _ = _eval_grad.is_suite_saturated(
             ("autoresearch_micode:",),
             ceiling_path=sig9_ceiling_path,
@@ -639,14 +783,13 @@ def run_micode_cycle(
     if ceiling:
         issues.append("ceiling_saturated")
         next_experiments.append(MICODE_CEILING_NEXT_EXPERIMENT)
-        resolved_ht = (
-            hard_tasks_path
-            if hard_tasks_path is not None
-            else (DEFAULT_HARD_TASKS_JSONL if out_dir == DEFAULT_OUT_DIR else out_dir / "auto_graduated_hard_tasks.jsonl")
-        )
-        if _eval_grad is not None and resolved_ht.is_file():
-            sig9_tasks = _eval_grad.load_signal9_hard_tasks(resolved_ht, max_tasks=64)
-            graduated_sig9_ids = [str(t.get("task_id") or "") for t in sig9_tasks if t.get("task_id")]
+        resolved_ht_local = resolved_ht
+        if _eval_grad is not None and resolved_ht_local.is_file() and not sig9_tasks:
+            try:
+                sig9_tasks = _eval_grad.load_signal9_hard_tasks(resolved_ht_local, max_tasks=64)
+            except Exception:
+                sig9_tasks = []
+        graduated_sig9_ids = [str(t.get("task_id") or "") for t in sig9_tasks if t.get("task_id")]
         if not dry_run and _eval_grad is not None:
             m_path = _eval_grad.write_graduation_manifest(
                 out_dir / "micode_graduated_hard_tier.json",
@@ -682,17 +825,36 @@ def run_micode_cycle(
         except Exception as exc:
             perf_bench = {"status": "ERROR", "error": str(exc)[:120]}
 
+    hard_tier_probe: dict[str, Any] | None = None
+    bench_script = Path(__file__).resolve().parent / "coding_strategy_bench.py"
+    if live_summary is not None and not dry_run and out_dir == DEFAULT_OUT_DIR and bench_script.is_file():
+        try:
+            res = cmd_fn([sys.executable, str(bench_script), "--trials", "2"], timeout_s=30.0)
+            hard_tier_probe = {"ok": int(res.get("returncode", 1)) == 0, "elapsed_ms": res.get("elapsed_ms")}
+        except Exception as exc:
+            hard_tier_probe = {"ok": False, "error": str(exc)[:120]}
+
     row = {
         "schema": SCHEMA_MICODE,
         "ts": iso_utc(now),
         "target": "micode",
         "dry_run": dry_run,
-        "source": str(src) if src else None,
+        "source": str(out_dir / "micode_first_receipts.jsonl") if live_summary is not None else (str(src) if src else None),
+        "eval_source_mode": eval_mode,
         "improvements": {
             "success_rate_delta": sr_delta,
             "mean_score": summary["mean_score"] if summary else None,
         },
-        "performance": {**(summary or {}), "probe": probe, "perf_bench": perf_bench},
+        "performance": {
+            **(summary or {}),
+            "probe": probe,
+            "perf_bench": perf_bench,
+            "static_harnessbench": static_summary if live_summary is not None else None,
+            "coding_strategy_bench": strategy_bench,
+            "strategy_ab_uplift": live_summary.get("strategy_ab_uplift") if live_summary else None,
+            "hard_tier_rolling_batch": hard_tier_batch,
+            "hard_tier_probe": hard_tier_probe,
+        },
         "issues": issues + regressions,
         "next_experiments": next_experiments,
         "keep_or_revert": decide_keep_or_revert(issues, regressions),
