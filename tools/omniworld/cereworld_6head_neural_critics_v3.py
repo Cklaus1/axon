@@ -885,6 +885,73 @@ def _augment_frame_special_hud(rgb: np.ndarray, mode: int, rng: np.random.Genera
     return np.asarray(comp, dtype=np.uint8)
 
 
+def muffled_distorted_wav(
+    wav: np.ndarray,
+    duration_s: float = 4.0,
+    sr: int = 48000,
+    rng: Optional[np.random.Generator] = None,
+) -> np.ndarray:
+    """Create a deterministic low-bitrate/tinny-room acoustic defect.
+
+    The source is first decimated 8x and limited to a narrow 300-1200 Hz band,
+    then harshly quantized. This changes RMS, zero-crossing rate, spectral
+    centroid, and envelope dynamics rather than merely reusing a clean clip.
+    """
+    del rng  # Keep the generated defect deterministic for a given source/sr.
+    w = np.asarray(wav, dtype=np.float32).reshape(-1)
+    target_len = max(1, int(round(duration_s * sr)))
+    if w.size == 0:
+        return np.zeros(target_len, dtype=np.float32)
+
+    # Pad/trim to the requested duration so all samples have identical shape.
+    if w.size < target_len:
+        w = np.resize(w, target_len)
+    else:
+        w = w[:target_len]
+
+    decimated = w[::8]
+    y = np.interp(
+        np.arange(target_len, dtype=np.float32),
+        np.arange(decimated.size, dtype=np.float32) * 8.0,
+        decimated,
+    ).astype(np.float32)
+
+    # Zero-phase 300-1200 Hz band-limiting with a short cosine lowpass.
+    # At 48 kHz this is a deliberately tinny, narrowband room-acoustics path.
+    low_hz, high_hz = 300.0, 1200.0
+    nyquist = sr * 0.5
+    n_fft = 1 << max(12, int(np.ceil(np.log2(target_len))))
+    freq = np.fft.rfftfreq(n_fft, d=1.0 / sr)
+    gain = np.ones_like(freq, dtype=np.float32)
+    gain[(freq < low_hz) | (freq > high_hz)] = 0.0
+    # Smooth band edges prevent clicks while preserving the narrowband defect.
+    transition = 0.04
+    low_edge = (freq >= low_hz * (1.0 - transition)) & (freq < low_hz)
+    high_edge = (freq > high_hz) & (freq <= high_hz * (1.0 + transition))
+    if low_edge.any():
+        gain[low_edge] = np.sin(
+            np.linspace(0.0, np.pi / 2.0, int(low_edge.sum()), dtype=np.float32)
+        )
+    if high_edge.any():
+        gain[high_edge] = np.cos(
+            np.linspace(0.0, np.pi / 2.0, int(high_edge.sum()), dtype=np.float32)
+        )
+    spectrum = np.fft.rfft(y, n=n_fft) * gain
+    y = np.fft.irfft(spectrum, n=n_fft)[:target_len].astype(np.float32)
+
+    # Normalize peak before coarse quantization so bass-heavy clips never quantize to zero.
+    peak = float(np.max(np.abs(y))) if y.size else 0.0
+    if peak > 1e-6:
+        y = y * (0.85 / peak)
+    # Harsh coarse 4-bit staircase quantization adds audible low-bitrate bitcrush distortion.
+    levels = 8.0
+    y = np.round(y * levels) / levels
+    rms = float(np.sqrt(np.mean(y * y) + 1e-9))
+    if rms > 1e-6:
+        y = y * (0.14 / rms)
+    return np.clip(y, -1.0, 1.0).astype(np.float32)
+
+
 def harsh_beep_wav(duration_s: float = 4.0, sr: int = 48000, rng: Optional[np.random.Generator] = None) -> np.ndarray:
     """Harsh flat beep / clipped narrowband noise at normal game loudness.
 
@@ -1601,7 +1668,7 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         # domain-stylization jitter PLUS a slight cross-domain Gaussian noise
         # (sigma=0.05) on the normalized visual embeddings so the visual tower
         # cannot memorize individual YouTube compression fingerprints;
-        # hard negatives: cross-game swap, dead audio, harsh beep.
+        # hard negatives: muffled/low-bitrate audio, dead audio, harsh beep.
         # Pre-compute ALL embeddings outside the loop to avoid reloading
         # LAION-CLAP from NAS on every iteration.
         n_av = len(av_frames)
@@ -1629,6 +1696,7 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
                 _darken_frame(av_frames[i], float(rng.uniform(0.35, 0.95)))
             )
         beep_wavs = [harsh_beep_wav(4.0, 48000, rng) for _ in range(n_av)]
+        muffled_wavs = [muffled_distorted_wav(wav, 4.0, 48000, rng) for wav in av_wavs]
 
         # Single batched DINOv2 pass: original frames + jitter frames
         dino_all = np.asarray(
@@ -1642,16 +1710,21 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
         # visual embeddings used for the jitter positives, then renormalized.
         dino_av_j = l2_normalize(dino_av_j + (0.05 * rng.standard_normal(dino_av_j.shape)).astype(np.float32))
 
-        # Single batched CLAP pass: original wavs + jitter wavs + beep wavs + dead wavs
+        # Single batched CLAP pass: original wavs + jitter wavs + muffled wavs
+        # + dead wavs + beep wavs.
         dead_wavs_list = [av_wavs[i] * 0.03 for i in range(n_av)]
         clap_all = np.asarray(
-            [l2_normalize(e) for e in embed_clap(av_wavs + jitter_wavs + beep_wavs + dead_wavs_list, sr=48000)],
+            [l2_normalize(e) for e in embed_clap(
+                av_wavs + jitter_wavs + muffled_wavs + dead_wavs_list + beep_wavs,
+                sr=48000,
+            )],
             dtype=np.float32,
         )
         clap_av = clap_all[:n_av]
         clap_av_j = clap_all[n_av:2 * n_av]
-        clap_beep = clap_all[2 * n_av:3 * n_av]
-        clap_dead = clap_all[3 * n_av:]
+        clap_muffled = clap_all[2 * n_av:3 * n_av]
+        clap_dead = clap_all[3 * n_av:4 * n_av]
+        clap_beep = clap_all[4 * n_av:]
 
         # Group clips by video to get per-video mean audio embedding.
         video_clip_indices: Dict[int, List[int]] = {}
@@ -1699,13 +1772,12 @@ def _run_gpu0_worker(mode: str, payload: Dict[str, Any]) -> Dict[str, Any]:
             st_j2[5] = _scaled_aaa_cos(_loo_max_cos(clap_av_j[i], av_vids[i]))
             x2_rows.append(np.concatenate([dino_av[i], clap_av_j[i], st_j2]))
             y2_rows.append(1.0)
-            # Hard negative 1: cross-game swapped-biome audio — genuine acoustic-craft
-            # mismatch scored against OTHER videos' AAA centroids (audio is clip j's)
-            other_candidates = [j for j in range(n_av) if av_vids[j] != av_vids[i]]
-            j = int(rng.choice(other_candidates)) if other_candidates else (i + 1) % max(1, n_av)
-            st_neg = extract_audio_visual_stats(av_frames[i], av_wavs[j], 48000)
-            st_neg[5] = _scaled_aaa_cos(_loo_max_cos(clap_av[j], av_vids[j]))
-            x2_rows.append(np.concatenate([dino_av[i], clap_av[j], st_neg]))
+            # Hard negative 1: muffled/tinny low-bitrate acoustic defect. The
+            # original and defect share source timing, but their RMS, ZCR,
+            # spectral centroid, and envelope statistics are genuinely different.
+            st_neg = extract_audio_visual_stats(av_frames[i], muffled_wavs[i], 48000)
+            st_neg[5] = _scaled_aaa_cos(_loo_max_cos(clap_muffled[i], av_vids[i]))
+            x2_rows.append(np.concatenate([dino_av[i], clap_muffled[i], st_neg]))
             y2_rows.append(0.0)
             # Hard negative 2: dead audio (wav * 0.03) — scores ~0 vs all AAA centroids
             st_dead = extract_audio_visual_stats(av_frames[i], dead_wavs_list[i], 48000)
