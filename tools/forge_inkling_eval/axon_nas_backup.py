@@ -621,6 +621,7 @@ def run_incremental_backup(
     include_opt_cere: bool = False,
     dry_run: bool = False,
     status_out: Optional[Path] = None,
+    verify_dest: bool = False,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     assert_mount_ready(mount_root, allow_nonmount=allow_nonmount)
@@ -684,7 +685,7 @@ def run_incremental_backup(
             and prev.get("mtime_ns") == int(st.st_mtime_ns)
             and prev.get("wal_size", 0) == wal_sz
             and prev.get("wal_mtime_ns", 0) == wal_mt
-            and dst.is_file()
+            and (verify_dest and dst.is_file() or not verify_dest and prev.get("rel_dst"))
         )
         if unchanged:
             new_files[src_str] = prev
@@ -797,8 +798,16 @@ def run_incremental_backup(
     }
 
     any_changes = (files_copied > 0) or (repo_copied > 0) or (not manifest_path.exists())
+    skip_manifest_rewrite = (
+        not dry_run
+        and files_copied == 0
+        and repo_copied == 0
+        and bool(prev_manifest)
+        and (backup_root / 'RESTORE_GUIDE_FOR_AI.md').is_file()
+        and (backup_root / 'restore_to_new_host.py').is_file()
+    )
     if not dry_run:
-        if any_changes:
+        if any_changes and not skip_manifest_rewrite:
             atomic_write_text(manifest_path, json.dumps(manifest_doc, indent=2) + "\n")
             atomic_write_text(
                 backup_root / "restore_manifest.json",
@@ -809,7 +818,7 @@ def run_incremental_backup(
                 render_restore_guide_md(restore_manifest),
             )
         restore_py = backup_root / "restore_to_new_host.py"
-        if any_changes or not restore_py.exists():
+        if (any_changes or not restore_py.exists()) and not skip_manifest_rewrite:
             atomic_write_text(restore_py, RESTORE_SCRIPT_SOURCE)
             try:
                 os.chmod(str(restore_py), 0o755)
@@ -975,12 +984,55 @@ def run_self_test() -> Dict[str, Any]:
         file_meta = manifest_doc.get("files", {}).get(str(src_file), {})
         assert file_meta.get("resumed") is True, f"expected resumed=True, got {file_meta}"
 
+    # 4. verify_dest=False: no-change run skips unchanged files without touching dst
+    #    verify_dest=True: re-copies a missing dst file
+    with tempfile.TemporaryDirectory(prefix="axon_nas_vdst_test_") as td3:
+        root3 = Path(td3)
+        src_dir3 = root3 / "src"
+        bkp_root3 = root3 / "bkp"
+        src_dir3.mkdir()
+        f3 = src_dir3 / "data.bin"
+        f3.write_bytes(b"hello-vdst\n")
+
+        # Initial backup
+        rv1 = run_incremental_backup(
+            backup_root=bkp_root3, mount_root=root3, allow_nonmount=True,
+            repos=[], mirror_dirs=[src_dir3], extra_files=[],
+        )
+        assert rv1["ok"], f"vdst initial backup failed: {rv1}"
+        assert rv1["stats"]["files_copied"] == 1
+
+        # verify_dest=False: unchanged file, dst exists -> should skip (CIFS-free)
+        rv2_fast = run_incremental_backup(
+            backup_root=bkp_root3, mount_root=root3, allow_nonmount=True,
+            repos=[], mirror_dirs=[src_dir3], extra_files=[], verify_dest=False,
+        )
+        assert rv2_fast["ok"], f"vdst fast-path failed: {rv2_fast}"
+        assert rv2_fast["stats"]["files_copied"] == 0, f"expected 0, got {rv2_fast['stats']}"
+        assert rv2_fast["any_changes"] is False
+
+        # verify_dest=True, but delete dst to simulate CIFS loss -> must re-copy
+        rel3 = _rel_storage_path(f3)
+        dst3 = bkp_root3 / rel3
+        dst3.unlink()  # simulate lost CIFS file
+        rv3_full = run_incremental_backup(
+            backup_root=bkp_root3, mount_root=root3, allow_nonmount=True,
+            repos=[], mirror_dirs=[src_dir3], extra_files=[], verify_dest=True,
+        )
+        assert rv3_full["ok"], f"vdst verify_dest=True failed: {rv3_full}"
+        # With verify_dest=True and dst missing, the unchanged check fails (dst.is_file()==False)
+        # but the crash-resumable fast path won't fire either (prev is not None for this file).
+        # So the file gets re-copied.
+        assert rv3_full["stats"]["files_copied"] >= 1, f"expected >=1 re-copied, got {rv3_full['stats']}"
+
     return {
         "self_test": "pass",
         "run1_copied": r1["stats"]["files_copied"],
         "run2_copied": r2["stats"]["files_copied"],
         "run3_copied": r3["stats"]["files_copied"],
         "restore_verified": True,
+        "verify_dest_fast_skip": rv2_fast["stats"]["files_copied"] == 0,
+        "verify_dest_full_recopy": rv3_full["stats"]["files_copied"] >= 1,
     }
 
 
@@ -992,6 +1044,7 @@ def main() -> int:
     ap.add_argument("--include-opt-cere", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--status-out", type=Path, default=DEFAULT_STATUS_OUT)
+    ap.add_argument("--verify-dest", action="store_true", default=False)
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
 
@@ -1006,6 +1059,7 @@ def main() -> int:
         include_opt_cere=args.include_opt_cere,
         dry_run=args.dry_run,
         status_out=args.status_out,
+        verify_dest=args.verify_dest,
     )
     print(json.dumps(res, indent=2))
     return 0 if res["ok"] else 1
