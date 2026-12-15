@@ -1333,9 +1333,9 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "role": "Showcase Host",
                     "faction": "Atelier Mavericks",
                     "voice_emotion": "warm_mystical",
-                    "greeting": "The sunlit marble glows like warm honey... every pedestal hides its sculptor seal beneath soft, veiled linen. Blind ballots judge the soul of the craft. Last season, a hollow gilded statue caught the crown. Step onto the colosseum floor and let your eyes feel the truth.",
+                    "greeting": "The sunlit marble glows like warm honey... every pedestal hides its sculptor seal beneath soft, veiled linen. Votes judge the soul of the craft. A hollow gilded statue once caught the crown... a mentor's masterpiece of gilding over nothing. I stood in the third tier and said nothing while the crowd applauded tin. Step onto the colosseum floor and let your eyes feel the truth.",
                     "branches": [
-                        {"choice": "Vote on blind Soundtrack Duels.", "reply": "Listen from the third tier... the second melody wrapped around the guards, making them forget their spears. That is the measure of a craft that breathes.", "quest_hook": "m_ta_act1_duel", "state_effect": "audio_duel_voted=true", "faction_delta": {"Atelier Mavericks": 10}},
+                        {"choice": "Vote on blind Soundtrack Duels.", "reply": "Listen from the third tier... the second melody wrapped around the guards, making them forget their spears. That is what breathes through craft—my mentor used to say that while he stood beside me at every premiere.", "quest_hook": "m_ta_act1_duel", "state_effect": "audio_duel_voted=true", "faction_delta": {"Atelier Mavericks": 10}},
                         {"choice": "Inspect 360-degree Hero Turntables.", "reply": "Check the cape folds behind the shoulders—half these guild masters polish the breastplate and leave the back boots unfinished.", "quest_hook": "m_ta_act2_turntable", "state_effect": "turntable_audited=true", "faction_delta": {"Atelier Mavericks": 8, "Academy Judges": 6}},
                         {"choice": "Challenge the Academy realism rubric.", "reply": "A beautiful realization... copying the pebble captures only dust, while making the crowd hold its breath captures the wild wind.", "quest_hook": "m_ta_act3_gala", "state_effect": "stylized_manifesto_backed=true", "faction_delta": {"Atelier Mavericks": 12, "Academy Judges": -5}},
                     ],
@@ -1346,11 +1346,11 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "role": "Acoustic Judge",
                     "faction": "Academy Judges",
                     "voice_emotion": "cool_tactical",
-                    "greeting": "Listen closely... that hairline rattle inside the third bronze bell. The gallery misses it. My jaw aches from this morning's rehearsal. Hand me the tuning fork.",
+                    "greeting": "Listen closely... that hairline rattle inside the third bronze bell. The gallery misses it—everyone misses it. I spent eleven years chasing that exact frequency across three foundries before it settled into my jaw. My jaw aches from this morning's rehearsal. Hand me the tuning fork.",
                     "branches": [
                         {"choice": "Audit the amphitheater acoustics.", "reply": "Hear the echo off the north arch... a clean, sweet sustain on the left, a dull slap on the right. Shift the velvet drape two paces, and the whole hall will sing.", "quest_hook": "m_ta_act1_duel", "state_effect": "dsp_verified=true", "faction_delta": {"Academy Judges": 10}},
                         {"choice": "Balance storm percussion under brass.", "reply": "Soften the snare beneath the horns... let a whisper reach the top bench. Clarity holds a warmer embrace than volume.", "quest_hook": "m_ta_act2_turntable", "state_effect": "rain_mix_tuned=true", "faction_delta": {"Academy Judges": 8, "Atelier Mavericks": 5}},
-                        {"choice": "Judge the masked herald recitals.", "reply": "Pick herald three! His voice cracked half a note on the final vow, and suddenly every seat leaned forward!", "quest_hook": "m_ta_act3_gala", "state_effect": "acting_calibrated=true", "faction_delta": {"Academy Judges": 7}},
+                        {"choice": "Judge the masked herald recitals.", "reply": "Pick herald three! His voice cracked half a note on the final vow, and suddenly every seat leaned forward—Mina would call that theater. I call it the exact moment a performer stops reciting and starts bleeding.", "quest_hook": "m_ta_act3_gala", "state_effect": "acting_calibrated=true", "faction_delta": {"Academy Judges": 7}},
                     ],
                 },
                 {
@@ -1359,9 +1359,9 @@ def _aaa_craft_content(wid: str) -> dict[str, Any]:
                     "role": "Stylist",
                     "faction": "Atelier Mavericks",
                     "voice_emotion": "energetic_hype",
-                    "greeting": "Ah, a breath of fresh color! If Dante taps his tuning fork against my silk bolts one more time, I might just stitch his sleeves shut! Burnished gold or indigo wool? Trust your first spark.",
+                    "greeting": "Ah, a breath of fresh color! Dante has been tapping his tuning fork against my silk bolts since dawn—as if he can tune fabric by resonance. One more strike and I will sew his sleeves to the mannequin for him! Burnished gold or indigo wool? Trust your first spark.",
                     "branches": [
-                        {"choice": "Pair storm-dyed cloaks with brass trim.", "reply": "Yes! A challenger stepping into the sunlight with a vibrant soul. Wait till the stewards see those silhouettes.", "quest_hook": "m_ta_act2_turntable", "state_effect": "world_fit_logged=true", "faction_delta": {"Atelier Mavericks": 9}},
+                        {"choice": "Pair storm-dyed cloaks with brass trim.", "reply": "Yes! A challenger stepping into the sunlight with a vibrant soul—Dante would mutter about the brass-to-wool impedance ratio. Wait till the stewards see those silhouettes and try to argue.", "quest_hook": "m_ta_act2_turntable", "state_effect": "world_fit_logged=true", "faction_delta": {"Atelier Mavericks": 9}},
                         {"choice": "Sponsor a rival guild fusion showcase.", "reply": "Haha, I love a little scandal! Put the mountain lutist beside the harbor drummers and watch the elder council spill their wine.", "quest_hook": "m_ta_act3_gala", "state_effect": "mashup_booth_live=true", "faction_delta": {"Atelier Mavericks": 11, "Academy Judges": -4}},
                         {"choice": "Claim a Golden Laurel Pin.", "reply": "Wear it slightly tilted—drives the stewards crazy. You've earned the front balcony!", "quest_hook": "", "state_effect": "curator_badge_equipped=true", "faction_delta": {"Atelier Mavericks": 6}},
                     ],
