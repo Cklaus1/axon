@@ -214,6 +214,8 @@ def call_chat_endpoint(
             "latency_ms": round(lat_ms, 2),
             "completion_tokens": est_tok,
             "tokens_per_sec": round(est_tok / max(1e-4, lat_ms / 1000.0), 1),
+            "finish_reason": "stop",
+            "reasoning_tokens": 0,
             "error": "",
         }
 
@@ -241,6 +243,8 @@ def call_chat_endpoint(
         text = content if content.strip() else reasoning
         usage = obj.get("usage") or {}
         comp_tok = int(usage.get("completion_tokens") or max(1, len(text.split())))
+        reasoning_tok = int(usage.get("reasoning_tokens") or 0)
+        finish_reason = str(choices[0].get("finish_reason") or "stop") if choices else "stop"
         lat_ms = (time.perf_counter() - t0) * 1000.0
         return {
             "ok": True,
@@ -248,6 +252,8 @@ def call_chat_endpoint(
             "latency_ms": round(lat_ms, 2),
             "completion_tokens": comp_tok,
             "tokens_per_sec": round(comp_tok / max(1e-4, lat_ms / 1000.0), 1),
+            "finish_reason": finish_reason,
+            "reasoning_tokens": reasoning_tok,
             "error": "",
         }
     except Exception as exc:
@@ -258,6 +264,8 @@ def call_chat_endpoint(
             "latency_ms": round(lat_ms, 2),
             "completion_tokens": 0,
             "tokens_per_sec": 0.0,
+            "finish_reason": "stop",
+            "reasoning_tokens": 0,
             "error": str(exc)[:200],
         }
 
@@ -680,6 +688,10 @@ def grade_math500(got_text: str, expected_answer: str) -> bool:
         boxed = _extract_last_boxed(t)
         if boxed:
             t = boxed
+        # Strip LaTeX wrapper macros, degree symbols, and spacing/sizing noise
+        t = re.sub(r"\\(?:text|mathrm|textbf)\{([^{}]*)\}", r"\1", t)
+        t = t.replace("^\\circ", "").replace("\\circ", "")
+        t = t.replace("\\left", "").replace("\\right", "").replace("\\,", "").replace("\\!", "")
         # Strip a leftover FINAL_ANSWER: marker that may sit outside the box.
         t = re.sub(r"FINAL_ANSWER\s*[:=]\s*", "", t, flags=re.IGNORECASE)
         t = re.sub(r"\\d?frac\{(.*?)\}\{(.*?)\}", r"\1/\2", t)
@@ -1517,6 +1529,9 @@ def run_frontier_hf_eval(
             "got": got[:80],
             "level": row.get("level", ""),
             "subject": row.get("subject", ""),
+            "completion_tokens": int(r.get("completion_tokens") or 0),
+            "reasoning_tokens": int(r.get("reasoning_tokens") or 0),
+            "finish_reason": str(r.get("finish_reason") or "stop"),
         })
 
     # --- AIME 2024 ---
@@ -1536,6 +1551,9 @@ def run_frontier_hf_eval(
             "passed": ok,
             "expected": int(row.get("Answer", 0)),
             "got": got[:80],
+            "completion_tokens": int(r.get("completion_tokens") or 0),
+            "reasoning_tokens": int(r.get("reasoning_tokens") or 0),
+            "finish_reason": str(r.get("finish_reason") or "stop"),
         })
 
     # --- HumanEval+ ---
@@ -1557,7 +1575,7 @@ def run_frontier_hf_eval(
             ok, detail = False, r["error"]
         else:
             ok, detail = grade_humaneval(prompt, r["text"], entry_point, test_code)
-        he_items.append({"task_id": task_id, "passed": ok, "detail": detail})
+        he_items.append({"task_id": task_id, "passed": ok, "detail": detail, "completion_tokens": int(r.get("completion_tokens") or 0), "reasoning_tokens": int(r.get("reasoning_tokens") or 0), "finish_reason": str(r.get("finish_reason") or "stop")})
 
     # --- MMLU-Pro STEM ---
     mmlu_items: list[dict[str, Any]] = []
@@ -1580,6 +1598,9 @@ def run_frontier_hf_eval(
             "expected": str(row.get("answer", "")),
             "got": got[:40],
             "subject": row.get("subject", ""),
+            "completion_tokens": int(r.get("completion_tokens") or 0),
+            "reasoning_tokens": int(r.get("reasoning_tokens") or 0),
+            "finish_reason": str(r.get("finish_reason") or "stop"),
         })
 
     # --- IFEval ---
@@ -1600,7 +1621,7 @@ def run_frontier_hf_eval(
         # Count verified constraints (all instructions that have a verifier)
         verified = sum(1 for iid in iid_list if iid in IFEVAL_VERIFIERS)
         constraints_verified += verified
-        ifeval_items.append({"passed": ok, "detail": detail, "num_constraints": len(iid_list)})
+        ifeval_items.append({"passed": ok, "detail": detail, "num_constraints": len(iid_list), "completion_tokens": int(r.get("completion_tokens") or 0), "reasoning_tokens": int(r.get("reasoning_tokens") or 0), "finish_reason": str(r.get("finish_reason") or "stop")})
 
     def _bench(name: str, items: list[dict[str, Any]]) -> dict[str, Any]:
         p = sum(1 for i in items if i["passed"])
@@ -1608,12 +1629,17 @@ def run_frontier_hf_eval(
         # A benchmark with zero rows (missing/empty JSONL) is "skipped", not a 0% score.
         skipped = tot == 0
         score_pct = round(100.0 * p / tot, 1) if tot else 0.0
+        total_completion_tokens = sum(int(i.get("completion_tokens") or 0) for i in items)
+        truncated_count = sum(1 for i in items if i.get("finish_reason") == "length")
         return {
             "passed": p,
             "total": tot,
             "score_pct": score_pct,
             "skipped": skipped,
             "wrong_acc": 0,
+            "total_completion_tokens": total_completion_tokens,
+            "truncated_count": truncated_count,
+            "accuracy_per_1k_tokens": round(score_pct / max(0.001, total_completion_tokens / 1000.0), 2),
             "items": items,
         }
 
@@ -1634,6 +1660,9 @@ def run_frontier_hf_eval(
         "constraints_verified": constraints_verified,
         "skipped": ifeval_total == 0,
         "wrong_acc": 0,
+        "total_completion_tokens": sum(int(i.get("completion_tokens") or 0) for i in ifeval_items),
+        "truncated_count": sum(1 for i in ifeval_items if i.get("finish_reason") == "length"),
+        "accuracy_per_1k_tokens": round((round(100.0 * ifeval_passed / ifeval_total, 1) if ifeval_total else 0.0) / max(0.001, sum(int(i.get("completion_tokens") or 0) for i in ifeval_items) / 1000.0), 2),
         "items": ifeval_items,
     }
 
@@ -1652,6 +1681,9 @@ def run_frontier_hf_eval(
     for b in benchmarks.values():
         assert b["wrong_acc"] == 0, f"wrong_acc != 0 in {b}"
 
+    total_completion_tokens = sum(b.get("total_completion_tokens", 0) for b in benchmarks.values())
+    truncated_count = sum(b.get("truncated_count", 0) for b in benchmarks.values())
+
     return {
         "ok": True,
         "schema": "axon.cereworld_frontier_hf_eval/1",
@@ -1668,6 +1700,9 @@ def run_frontier_hf_eval(
         "benchmarks": benchmarks,
         "overall_score_pct": overall_pct,
         "skipped_benchmarks": skipped_benches,
+        "total_completion_tokens": total_completion_tokens,
+        "truncated_count": truncated_count,
+        "accuracy_per_1k_tokens": round(overall_pct / max(0.001, total_completion_tokens / 1000.0), 2),
         "wrong_acc": 0,
     }
 
@@ -1717,6 +1752,9 @@ def write_frontier_report(report: dict[str, Any], out_dir: Path) -> tuple[Path, 
         f"- **Overall Score:** **`{report.get('overall_score_pct', 0)}%`**",
         f"- **Token Budgets (`max_tokens`):** AIME=`{tb.get('aime2024', 32768)}`, MATH-500=`{tb.get('math500', 16384)}`, Other=`{tb.get('other', 4096)}`",
         f"- **Wrong Accuracy:** `{report.get('wrong_acc', 0)}` (deterministic graders)",
+        f"- **Total Completion Tokens:** `{report.get('total_completion_tokens', 0)}`",
+        f"- **Truncations:** `{report.get('truncated_count', 0)}`",
+        f"- **Accuracy per 1K Tokens:** `{report.get('accuracy_per_1k_tokens', 0)}`",
         "",
         "## Frontier Reference Comparison",
         "",
@@ -1992,6 +2030,9 @@ def _self_test_frontier_hf() -> dict[str, Any]:
         assert grade_mmlu_pro("Reasoning...\nFINAL_ANSWER: **B**", "B") is True
         assert grade_mmlu_pro("(E)", "E") is True
         assert grade_mmlu_pro("FINAL_ANSWER: (A)", "E") is False
+        # Explicit regression checks for LaTeX wrapper normalization in grade_math500
+        assert grade_math500("Evelyn", "\\text{Evelyn}") is True
+        assert grade_math500("90", "90^\\circ") is True
 
         result = run_frontier_hf_eval(
             "mock://frontier",
@@ -2004,6 +2045,8 @@ def _self_test_frontier_hf() -> dict[str, Any]:
         assert result["ok"] is True
         assert result["schema"] == "axon.cereworld_frontier_hf_eval/1"
         assert result["wrong_acc"] == 0
+        assert result["truncated_count"] == 0
+        assert result["total_completion_tokens"] > 0
         bm = result["benchmarks"]
         assert bm["math500"]["score_pct"] == 100.0, bm["math500"]
         assert bm["aime2024"]["score_pct"] == 100.0, bm["aime2024"]
