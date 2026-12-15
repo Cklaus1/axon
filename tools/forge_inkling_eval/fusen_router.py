@@ -503,7 +503,10 @@ def inject_research_tkg_grounding_into_body(
     force: bool = False,
     disable: bool = False,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Inject [RESEARCH TKG GROUNDING] and [THEOREM TKG GROUNDING] into body system prompt when relevant. Never mutates caller's dict."""
+    """Inject [RESEARCH TKG GROUNDING] and [THEOREM TKG GROUNDING] into the LAST USER message when relevant.
+
+    The system prompt is NEVER mutated, so the shared KV prefix-cache is preserved.
+    Never mutates the caller's dict."""
     meta: dict[str, Any] = {"hits": 0, "ms": 0.0, "theorem_hits": 0, "theorem_ms": 0.0}
     if disable or os.environ.get("AXON_RESEARCH_TKG_ENABLE", "1") == "0":
         return body, meta
@@ -512,47 +515,36 @@ def inject_research_tkg_grounding_into_body(
     if not isinstance(messages, list):
         return body, meta
 
-    # Resolve the system-prompt text (used for idempotency + injection targets)
-    def _sys_text(api_shape: str, body: dict[str, Any]) -> str:
-        if api_shape == "anthropic":
-            sys_val = body.get("system")
-            if isinstance(sys_val, str):
-                return sys_val
-            if isinstance(sys_val, list):
-                return " ".join(str(b.get("text", "")) for b in sys_val if isinstance(b, dict) and b.get("type") == "text")
-            return ""
-        for m in messages:
-            if isinstance(m, dict) and str(m.get("role") or "").strip().lower() == "system":
-                c = m.get("content")
-                if isinstance(c, str):
-                    return c
-                if isinstance(c, list):
-                    return " ".join(str(b.get("text", "")) for b in c if isinstance(b, dict))
-                return ""
-        return ""
-
-    _existing_sys_text = _sys_text(api_shape, body)
-    _has_research_block = "[RESEARCH TKG GROUNDING]" in _existing_sys_text
-    _has_theorem_block = "[THEOREM TKG GROUNDING]" in _existing_sys_text
-    if _has_research_block and _has_theorem_block:
+    # Find the LAST role=="user" message and extract its text
+    last_user_idx = -1
+    for i, m in enumerate(messages):
+        if isinstance(m, dict) and str(m.get("role") or "").strip().lower() == "user":
+            last_user_idx = i
+    if last_user_idx < 0:
         return body, meta
 
-    # Extract latest user message text
+    last_user_msg = messages[last_user_idx]
+    if not isinstance(last_user_msg, dict):
+        return body, meta
+
+    c = last_user_msg.get("content")
     user_text = ""
-    for m in reversed(messages):
-        if isinstance(m, dict) and str(m.get("role") or "").strip().lower() == "user":
-            c = m.get("content")
-            if isinstance(c, str):
-                user_text = c
-            elif isinstance(c, list):
-                parts: list[str] = []
-                for b in c:
-                    if isinstance(b, dict) and b.get("type") == "text":
-                        parts.append(str(b.get("text", "")))
-                user_text = " ".join(parts)
-            break
+    if isinstance(c, str):
+        user_text = c
+    elif isinstance(c, list):
+        parts: list[str] = []
+        for b in c:
+            if isinstance(b, dict) and b.get("type") == "text":
+                parts.append(str(b.get("text", "")))
+        user_text = " ".join(parts)
 
     if not user_text.strip():
+        return body, meta
+
+    # Idempotency: check the last user message text (NOT the system prompt)
+    _has_research_block = "[RESEARCH TKG GROUNDING]" in user_text
+    _has_theorem_block = "[THEOREM TKG GROUNDING]" in user_text
+    if _has_research_block and _has_theorem_block:
         return body, meta
 
     # Research TKG grounding
@@ -579,36 +571,19 @@ def inject_research_tkg_grounding_into_body(
         return body, meta
     block = "\n\n".join(parts)
 
+    # Shallow-copy messages list + last user message dict so caller's dict is never mutated.
+    # Append the grounding block to the last user message; system prompt stays untouched.
     new_body = dict(body)
-    if api_shape == "anthropic":
-        sys_val = body.get("system")
-        if isinstance(sys_val, str):
-            new_body["system"] = sys_val + "\n" + block if sys_val else block
-        elif isinstance(sys_val, list):
-            new_sys = list(sys_val)
-            new_sys.append({"type": "text", "text": block})
-            new_body["system"] = new_sys
-        else:
-            new_body["system"] = block
+    new_msgs = list(messages)
+    m_copy = dict(last_user_msg)
+    if isinstance(c, str):
+        m_copy["content"] = c + "\n\n" + block
+    elif isinstance(c, list):
+        m_copy["content"] = list(c) + [{"type": "text", "text": "\n\n" + block}]
     else:
-        new_msgs = list(messages)
-        inserted = False
-        for i, m in enumerate(new_msgs):
-            if isinstance(m, dict) and str(m.get("role") or "").strip().lower() == "system":
-                c = m.get("content")
-                if isinstance(c, str):
-                    m_copy = dict(m)
-                    m_copy["content"] = block + "\n" + c if c else block
-                    new_msgs[i] = m_copy
-                elif isinstance(c, list):
-                    m_copy = dict(m)
-                    m_copy["content"] = list(c) + [{"type": "text", "text": block}]
-                    new_msgs[i] = m_copy
-                inserted = True
-                break
-        if not inserted:
-            new_msgs.insert(0, {"role": "system", "content": block})
-        new_body["messages"] = new_msgs
+        m_copy["content"] = block
+    new_msgs[last_user_idx] = m_copy
+    new_body["messages"] = new_msgs
 
     return new_body, meta
 
@@ -1158,6 +1133,65 @@ _CERED_MSG_KEYS_BY_ROLE: dict[str, frozenset[str]] = {
     "tool": frozenset({"role", "content", "name", "tool_call_id"}),
 }
 
+_BASH_TOOL_ALIASES = frozenset({"bash", "shell", "run_command", "execute_bash"})
+_BASH_COMMAND_KEY_ALIASES = ("cmd", "script", "shell_command", "bash", "code")
+
+
+def canonicalize_tool_arguments(fn_name: str, raw_args: Any) -> str:
+    """Canonicalise assistant tool-call arguments to a deterministic JSON string.
+
+    * dict  -> shallow copy; map bash aliases; json.dumps(sort_keys=True)
+    * str   -> try json.loads (with ```json fence retry); if dict, apply bash alias map;
+               if plain command string for a bash-like tool, wrap as {"command": ...};
+               else return "{}"
+    * other -> "{}"
+    """
+    is_bash = str(fn_name).lower() in _BASH_TOOL_ALIASES
+
+    def _map_bash_alias(d: dict[str, Any]) -> dict[str, Any]:
+        if is_bash and "command" not in d:
+            for k in _BASH_COMMAND_KEY_ALIASES:
+                if k in d:
+                    d = dict(d)
+                    d["command"] = d.pop(k)
+                    break
+        return d
+
+    def _dump(d: dict[str, Any]) -> str:
+        return json.dumps(_map_bash_alias(d), sort_keys=True, separators=(",", ":"))
+
+    if isinstance(raw_args, dict):
+        return _dump(raw_args)
+
+    if isinstance(raw_args, str):
+        s = raw_args.strip()
+        if not s:
+            return "{}"
+        # Try direct JSON parse
+        try:
+            parsed = json.loads(s)
+            if isinstance(parsed, dict):
+                return _dump(parsed)
+        except (json.JSONDecodeError, ValueError):
+            pass
+        # Try stripping markdown ```json ... ``` fences
+        if s.startswith("```") and s.endswith("```"):
+            inner = s.strip("`").strip()
+            if inner.startswith("json"):
+                inner = inner[4:].strip()
+            try:
+                parsed = json.loads(inner)
+                if isinstance(parsed, dict):
+                    return _dump(parsed)
+            except (json.JSONDecodeError, ValueError):
+                pass
+        # Plain command string for bash-like tool
+        if is_bash:
+            return json.dumps({"command": s}, sort_keys=True, separators=(",", ":"))
+        return "{}"
+
+    return "{}"
+
 
 def _flatten_content_parts_to_text(parts: list[Any]) -> str:
     chunks: list[str] = []
@@ -1231,16 +1265,7 @@ def _sanitize_cered_openai_messages(messages: Any) -> list[dict[str, Any]]:
                     if not fn_name:
                         continue
                     raw_args = fn.get("arguments")
-                    if isinstance(raw_args, dict):
-                        args_str = json.dumps(raw_args)
-                    elif isinstance(raw_args, str) and raw_args.strip():
-                        try:
-                            parsed = json.loads(raw_args)
-                            args_str = raw_args if isinstance(parsed, dict) else "{}"
-                        except Exception:
-                            args_str = "{}"
-                    else:
-                        args_str = "{}"
+                    args_str = canonicalize_tool_arguments(fn_name, raw_args)
                     clean_tc: dict[str, Any] = {
                         "id": str(tc.get("id") or f"call_{idx}"),
                         "type": "function",
@@ -12162,12 +12187,13 @@ def _run_self_test() -> int:
             _rt_body, db_path=_rtkg_db_path, force=True, api_shape="openai",
         )
         _check("rtkg: research prompt gets hits", _rt_meta["hits"] == 1)
-        _rt_sys = ""
-        for _m in _rt_new.get("messages", []):
-            if isinstance(_m, dict) and _m.get("role") == "system":
-                _c = _m.get("content")
-                _rt_sys = _c if isinstance(_c, str) else ""
-        _check("rtkg: grounding block injected", "[RESEARCH TKG GROUNDING]" in _rt_sys)
+        # Grounding must land in the LAST USER message, never the system prompt (prefix-cache preservation)
+        _check("rtkg: grounding block injected into last user message", "[RESEARCH TKG GROUNDING]" in str(_rt_new["messages"][-1].get("content", "")))
+        _check("rtkg: system prompt remains unchanged", all(
+            not (isinstance(_m, dict) and str(_m.get("role") or "").strip().lower() == "system")
+            or "[RESEARCH TKG GROUNDING]" not in str(_m.get("content", ""))
+            for _m in _rt_new.get("messages", [])
+        ) and len(_rt_new.get("messages", [])) == 1)
 
         # Unrelated greeting should not trigger
         _rt_greet = {"messages": [{"role": "user", "content": "hello how are you"}]}
@@ -12176,11 +12202,14 @@ def _run_self_test() -> int:
         )
         _check("rtkg: greeting skipped", _rt_g_meta["hits"] == 0)
 
-        # Idempotent: second call on already-grounded body returns same meta hits=0
-        _rt_meta2, _rt_meta2_out = inject_research_tkg_grounding_into_body(
+        # Idempotent: second call on already-grounded body must not double-inject
+        _rt_body2, _rt_meta2 = inject_research_tkg_grounding_into_body(
             _rt_new, db_path=_rtkg_db_path, force=True, api_shape="openai",
         )
-        _check("rtkg: idempotent on second call", _rt_meta2_out["hits"] == 0)
+        _check("rtkg: idempotent on second call", _rt_meta2["hits"] == 0)
+        _check("rtkg: idempotent: no double-injected grounding block",
+               str((_rt_body2 or _rt_new)["messages"][-1].get("content", "")).count("[RESEARCH TKG GROUNDING]") == 1)
+        _check("rtkg: idempotent: no extra messages added", len((_rt_body2 or _rt_new).get("messages", [])) == 1)
     except Exception as _rtkg_exc:
         _check(f"rtkg: unexpected error {_rtkg_exc}", False)
     finally:
@@ -12236,12 +12265,13 @@ def _run_self_test() -> int:
             _tt_body, theorem_db_path=_ttkg_db_path, force=True, api_shape="openai",
         )
         _check("ttkg: theorem prompt gets theorem_hits == 1", _tt_meta.get("theorem_hits") == 1)
-        _tt_sys = ""
-        for _m in _tt_new.get("messages", []):
-            if isinstance(_m, dict) and _m.get("role") == "system":
-                _c = _m.get("content")
-                _tt_sys = _c if isinstance(_c, str) else ""
-        _check("ttkg: theorem grounding block injected", "[THEOREM TKG GROUNDING]" in _tt_sys)
+        # Grounding must land in the LAST USER message, never the system prompt (prefix-cache preservation)
+        _check("ttkg: theorem grounding block injected into last user message", "[THEOREM TKG GROUNDING]" in str(_tt_new["messages"][-1].get("content", "")))
+        _check("ttkg: system prompt remains unchanged", all(
+            not (isinstance(_m, dict) and str(_m.get("role") or "").strip().lower() == "system")
+            or "[THEOREM TKG GROUNDING]" not in str(_m.get("content", ""))
+            for _m in _tt_new.get("messages", [])
+        ) and len(_tt_new.get("messages", [])) == 1)
 
         # Unrelated greeting should not trigger theorem grounding
         _tt_greet = {"messages": [{"role": "user", "content": "hello how are you"}]}
@@ -12250,11 +12280,14 @@ def _run_self_test() -> int:
         )
         _check("ttkg: greeting theorem_hits == 0", _tt_g_meta.get("theorem_hits") == 0)
 
-        # Idempotent: second call on already-grounded body returns theorem_hits == 0
-        _tt_meta2, _tt_meta2_out = inject_research_tkg_grounding_into_body(
+        # Idempotent: second call on already-grounded body must not double-inject
+        _tt_body2, _tt_meta2 = inject_research_tkg_grounding_into_body(
             _tt_new, theorem_db_path=_ttkg_db_path, force=True, api_shape="openai",
         )
-        _check("ttkg: idempotent on second call", _tt_meta2_out.get("theorem_hits") == 0)
+        _check("ttkg: idempotent on second call", _tt_meta2.get("theorem_hits") == 0)
+        _check("ttkg: idempotent: no double-injected grounding block",
+               str((_tt_body2 or _tt_new)["messages"][-1].get("content", "")).count("[THEOREM TKG GROUNDING]") == 1)
+        _check("ttkg: idempotent: no extra messages added", len((_tt_body2 or _tt_new).get("messages", [])) == 1)
     except Exception as _ttkg_exc:
         _check(f"ttkg: unexpected error {_ttkg_exc}", False)
     finally:
@@ -12263,6 +12296,28 @@ def _run_self_test() -> int:
                 _ttkg_db_path.unlink(missing_ok=True)
             except Exception:
                 pass
+
+    # --- Check 4: canonicalize_tool_arguments repairs bash aliases and sorts keys ---
+    try:
+        _cta_bash_cmd = canonicalize_tool_arguments("bash", {"cmd": "ls"})
+        _cta_bash_cmd_parsed = json.loads(_cta_bash_cmd)
+        _check("cta: bash {'cmd':'ls'} -> {'command':'ls'}", _cta_bash_cmd_parsed == {"command": "ls"})
+
+        _cta_plain_str = canonicalize_tool_arguments("bash", "echo hi")
+        _cta_plain_str_parsed = json.loads(_cta_plain_str)
+        _check("cta: plain string 'echo hi' -> {'command':'echo hi'}", _cta_plain_str_parsed == {"command": "echo hi"})
+
+        _cta_sort = canonicalize_tool_arguments("read_file", {"z": 1, "a": 2, "m": 3})
+        _check("cta: JSON keys sorted deterministically", _cta_sort == '{"a":2,"m":3,"z":1}')
+
+        _cta_fenced = canonicalize_tool_arguments("bash", '```json\n{"cmd": "pwd"}\n```')
+        _cta_fenced_parsed = json.loads(_cta_fenced)
+        _check("cta: fenced JSON bash alias repaired", _cta_fenced_parsed == {"command": "pwd"})
+
+        _cta_non_bash_plain = canonicalize_tool_arguments("read_file", "not json")
+        _check("cta: non-bash plain string -> {}", _cta_non_bash_plain == "{}")
+    except Exception as _cta_exc:
+        _check(f"cta: unexpected error {_cta_exc}", False)
 
     # wrong acceptance: only two inference endpoints should hit handle_inference
     _wrong_acc = max(0, len(_mock.calls) - 2)
