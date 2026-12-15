@@ -277,6 +277,214 @@ def _get_innervoice_dreamer():
         return _innervoice_dreamer
 
 
+_RESEARCH_TKG_TRIGGER_KEYWORDS = frozenset({
+    "paper", "arxiv", "sota", "state of the art", "latest", "2025", "2026",
+    "architecture", "benchmark", "recipe", "grpo", "dapo", "muon", "householder",
+    "sigreg", "jepa", "world model", "diffusion", "mamba", "flashattention",
+    "quantization", "fp4", "fp8", "speculative", "verifier", "prm", "vla",
+    "spiking", "protein", "genomic", "fintech", "medtech", "cybersecurity",
+    "semiconductor", "robotics", "autonomous", "research", "technique",
+    "transformer", "lora", "moe",
+})
+
+_RESEARCH_TKG_STOPWORDS = frozenset({
+    "the", "and", "for", "that", "this", "with", "from", "have", "been",
+    "they", "said", "their", "what", "when", "where", "which", "who",
+    "how", "why", "all", "any", "can", "you", "your", "are", "was",
+    "were", "is", "not", "but", "our", "its", "use", "using",
+})
+
+
+def query_research_tkg(
+    prompt: str,
+    *,
+    db_path: Path | None = None,
+    limit: int = 4,
+    force: bool = False,
+) -> tuple[str, int, float]:
+    """Fail-open Research TKG FTS5 lookup. Returns (grounding_block, hit_count, elapsed_ms)."""
+    if not prompt or not prompt.strip():
+        return "", 0, 0.0
+
+    pl = prompt.lower()
+    if not force and not any(kw in pl for kw in _RESEARCH_TKG_TRIGGER_KEYWORDS):
+        return "", 0, 0.0
+
+    raw_tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9_-]{2,31}", prompt)
+    seen: set[str] = set()
+    tokens: list[str] = []
+    for t in raw_tokens:
+        tl = t.lower()
+        if tl in _RESEARCH_TKG_STOPWORDS:
+            continue
+        if tl not in seen:
+            seen.add(tl)
+            tokens.append(t)
+        if len(tokens) >= 8:
+            break
+    if not tokens:
+        return "", 0, 0.0
+
+    fts_query = " OR ".join(f'"{t}"' for t in tokens)
+
+    db = db_path or Path(os.environ.get("AXON_RESEARCH_TKG_DB", str(DEFAULT_RESEARCH_TKG_DB)))
+    if not db.is_file():
+        return "", 0, 0.0
+
+    t0 = time.monotonic()
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=0.2)
+        rows = conn.execute(
+            "SELECT p.paper_id, p.published, p.hf_upvotes, p.title, p.code_urls_json, p.summary "
+            "FROM papers_fts f "
+            "JOIN papers p ON p.paper_id = f.paper_id "
+            "WHERE papers_fts MATCH ? "
+            "ORDER BY (bm25(papers_fts) - 0.15 * COALESCE(p.priority_score, 0.0)) ASC "
+            "LIMIT ?",
+            (fts_query, limit),
+        ).fetchall()
+    except Exception:
+        return "", 0, 0.0
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    if not rows:
+        return "", 0, round((time.monotonic() - t0) * 1000, 2)
+
+    elapsed_ms = round((time.monotonic() - t0) * 1000, 2)
+    lines: list[str] = ["[RESEARCH TKG GROUNDING]"]
+    for row in rows:
+        paper_id = str(row[0] or "")
+        published = str(row[1] or "")[:10]
+        upvotes = int(row[2] or 0)
+        title = str(row[3] or "")
+        code_urls_raw = row[4]
+        summary = str(row[5] or "")[:180]
+
+        code_url = ""
+        if isinstance(code_urls_raw, str) and code_urls_raw:
+            try:
+                urls = json.loads(code_urls_raw)
+                if isinstance(urls, list) and urls:
+                    code_url = str(urls[0])
+            except Exception:
+                pass
+        elif isinstance(code_urls_raw, (list, tuple)) and code_urls_raw:
+            code_url = str(code_urls_raw[0])
+
+        line = f"- {paper_id} ({published}) ▲{upvotes}: {title}"
+        if code_url:
+            line += f" [{code_url}]"
+        if summary:
+            line += f" — {summary}"
+        lines.append(line)
+
+    block = "\n".join(lines)[:950]
+    return block, len(rows), elapsed_ms
+
+
+def inject_research_tkg_grounding_into_body(
+    body: dict[str, Any],
+    *,
+    api_shape: str = "openai",
+    db_path: Path | None = None,
+    force: bool = False,
+    disable: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Inject [RESEARCH TKG GROUNDING] into body system prompt when relevant. Never mutates caller's dict."""
+    meta: dict[str, Any] = {"hits": 0, "ms": 0.0}
+    if disable or os.environ.get("AXON_RESEARCH_TKG_ENABLE", "1") == "0":
+        return body, meta
+
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        return body, meta
+
+    # Idempotency: skip if grounding block already present in system content
+    if api_shape == "anthropic":
+        sys_val = body.get("system")
+        sys_text = ""
+        if isinstance(sys_val, str):
+            sys_text = sys_val
+        elif isinstance(sys_val, list):
+            sys_text = " ".join(str(b.get("text", "")) for b in sys_val if isinstance(b, dict) and b.get("type") == "text")
+        if "[RESEARCH TKG GROUNDING]" in sys_text:
+            return body, meta
+    else:
+        for m in messages:
+            if isinstance(m, dict) and str(m.get("role") or "").strip().lower() == "system":
+                c = m.get("content")
+                if isinstance(c, str) and "[RESEARCH TKG GROUNDING]" in c:
+                    return body, meta
+                if isinstance(c, list):
+                    for b in c:
+                        if isinstance(b, dict) and "[RESEARCH TKG GROUNDING]" in str(b.get("text", "")):
+                            return body, meta
+                break
+
+    # Extract latest user message text
+    user_text = ""
+    for m in reversed(messages):
+        if isinstance(m, dict) and str(m.get("role") or "").strip().lower() == "user":
+            c = m.get("content")
+            if isinstance(c, str):
+                user_text = c
+            elif isinstance(c, list):
+                parts: list[str] = []
+                for b in c:
+                    if isinstance(b, dict) and b.get("type") == "text":
+                        parts.append(str(b.get("text", "")))
+                user_text = " ".join(parts)
+            break
+
+    if not user_text.strip():
+        return body, meta
+
+    block, hits, ms = query_research_tkg(user_text, db_path=db_path, force=force)
+    meta["hits"] = hits
+    meta["ms"] = ms
+    if hits <= 0 or not block:
+        return body, meta
+
+    new_body = dict(body)
+    if api_shape == "anthropic":
+        sys_val = body.get("system")
+        if isinstance(sys_val, str):
+            new_body["system"] = sys_val + "\n" + block if sys_val else block
+        elif isinstance(sys_val, list):
+            new_sys = list(sys_val)
+            new_sys.append({"type": "text", "text": block})
+            new_body["system"] = new_sys
+        else:
+            new_body["system"] = block
+    else:
+        new_msgs = list(messages)
+        inserted = False
+        for i, m in enumerate(new_msgs):
+            if isinstance(m, dict) and str(m.get("role") or "").strip().lower() == "system":
+                c = m.get("content")
+                if isinstance(c, str):
+                    m_copy = dict(m)
+                    m_copy["content"] = block + "\n" + c if c else block
+                    new_msgs[i] = m_copy
+                elif isinstance(c, list):
+                    m_copy = dict(m)
+                    m_copy["content"] = list(c) + [{"type": "text", "text": block}]
+                    new_msgs[i] = m_copy
+                inserted = True
+                break
+        if not inserted:
+            new_msgs.insert(0, {"role": "system", "content": block})
+        new_body["messages"] = new_msgs
+
+    return new_body, meta
+
+
 
 try:  # Wave 5 Pillar B (#417/#418/#427) — graceful when the module is absent
     from fusen_wave5_routing import (
@@ -359,6 +567,7 @@ DEFAULT_LOOPGATE_URL = "http://127.0.0.1:3456"
 DEFAULT_FORGE_INTEL = AXON_ROOT / "target" / "debug" / "forge-intel"
 DEFAULT_ROUTING_LOG = Path("/var/lib/axon-forge/telemetry/fusen_routing.jsonl")
 DEFAULT_MEMO_DB = Path("/var/lib/axon-forge/telemetry/fusen_memo.sqlite")
+DEFAULT_RESEARCH_TKG_DB = Path("/var/lib/axon-forge/kg/research_tkg.sqlite")
 DEFAULT_OPS_MAX_TOKENS = 512
 DEFAULT_LONG_CONTEXT_CHARS = 120_000
 DEFAULT_GPU0_MAX_CHARS = 160_000   # ~40K tokens; GPU 0 Inkling-2-Mini has 1M ctx
@@ -4999,6 +5208,17 @@ class FusenRouterEngine:
                 )
             except Exception:
                 pass
+        # Lane 2 Specialist: auto-inject <1 ms Research TKG grounding on architecture/recipe/benchmark prompts
+        _rtkg_meta: dict[str, Any] = {"hits": 0, "ms": 0.0}
+        try:
+            body, _rtkg_meta = inject_research_tkg_grounding_into_body(
+                body,
+                api_shape=api_shape,
+                force=(incoming_headers.get("x-fusen-research-tkg") == "1"),
+                disable=(incoming_headers.get("x-fusen-no-research-tkg") == "1"),
+            )
+        except Exception:
+            pass
         is_stream = bool(body.get("stream", False))
         no_dedup = incoming_headers.get("x-fusen-no-dedup") == "1"
         if not is_stream and not no_dedup and parse_fusen_mode(requested_model) != "decision":
@@ -5011,8 +5231,14 @@ class FusenRouterEngine:
                 with self._lock:
                     self.stats["singleflight_deduped"] += 1
                 hdrs = {**hdrs, "X-Fusen-Singleflight": "deduped"}
+            if _rtkg_meta.get("hits", 0) > 0:
+                hdrs["X-Fusen-Research-Tkg-Hits"] = str(_rtkg_meta["hits"])
+                hdrs["X-Fusen-Research-Tkg-Ms"] = str(_rtkg_meta["ms"])
             return code, ctype, raw, self._enrich_rsi_headers(hdrs, requested_model)
         code, ctype, raw, hdrs = self._execute_inference(api_shape, body, incoming_headers, stream_writer=stream_writer)
+        if _rtkg_meta.get("hits", 0) > 0:
+            hdrs["X-Fusen-Research-Tkg-Hits"] = str(_rtkg_meta["hits"])
+            hdrs["X-Fusen-Research-Tkg-Ms"] = str(_rtkg_meta["ms"])
         return code, ctype, raw, self._enrich_rsi_headers(hdrs, requested_model)
 
     @staticmethod
@@ -11748,6 +11974,55 @@ def _run_self_test() -> int:
     _unknown = _dispatch("/v1/unknown-route", {"model": "fusen"})
     _check("POST /v1/unknown-route returns 404", _unknown._response_code == 404)
     _check("unknown-route body says unsupported endpoint", b"unsupported endpoint" in _unknown.wfile.getvalue())
+
+    # --- Check 3: Research TKG grounding injection (hermetic FTS5 temp DB) ---
+    import tempfile as _tf
+    _rtkg_db_path: Path | None = None
+    try:
+        _rtkg_fd, _rtkg_db_str = _tf.mkstemp(suffix=".sqlite")
+        os.close(_rtkg_fd)
+        _rtkg_db_path = Path(_rtkg_db_str)
+        _conn = sqlite3.connect(str(_rtkg_db_path))
+        _conn.execute("CREATE TABLE papers (paper_id TEXT PRIMARY KEY, published TEXT, hf_upvotes INTEGER, title TEXT, code_urls_json TEXT, summary TEXT, priority_score REAL DEFAULT 0.0)")
+        _conn.execute("CREATE VIRTUAL TABLE papers_fts USING fts5(paper_id UNINDEXED, title, summary)")
+        _conn.execute("INSERT INTO papers VALUES ('2401.00001', '2024-01-01T00:00:00Z', 42, 'Transformer Architecture Benchmark: Latest Research on Papers', '[]', 'We evaluate the latest transformer architecture benchmark for research papers.', 0.0)")
+        _conn.execute("INSERT INTO papers_fts VALUES ('2401.00001', 'Transformer Architecture Benchmark: Latest Research on Papers', 'We evaluate the latest transformer architecture benchmark for research papers.')")
+        _conn.commit()
+        _conn.close()
+
+        # Research prompt should inject grounding
+        _rt_body = {"messages": [{"role": "user", "content": "What is the latest transformer architecture benchmark paper on arxiv?"}]}
+        _rt_new, _rt_meta = inject_research_tkg_grounding_into_body(
+            _rt_body, db_path=_rtkg_db_path, force=True, api_shape="openai",
+        )
+        _check("rtkg: research prompt gets hits", _rt_meta["hits"] == 1)
+        _rt_sys = ""
+        for _m in _rt_new.get("messages", []):
+            if isinstance(_m, dict) and _m.get("role") == "system":
+                _c = _m.get("content")
+                _rt_sys = _c if isinstance(_c, str) else ""
+        _check("rtkg: grounding block injected", "[RESEARCH TKG GROUNDING]" in _rt_sys)
+
+        # Unrelated greeting should not trigger
+        _rt_greet = {"messages": [{"role": "user", "content": "hello how are you"}]}
+        _rt_g_new, _rt_g_meta = inject_research_tkg_grounding_into_body(
+            _rt_greet, db_path=_rtkg_db_path, api_shape="openai",
+        )
+        _check("rtkg: greeting skipped", _rt_g_meta["hits"] == 0)
+
+        # Idempotent: second call on already-grounded body returns same meta hits=0
+        _rt_meta2, _rt_meta2_out = inject_research_tkg_grounding_into_body(
+            _rt_new, db_path=_rtkg_db_path, force=True, api_shape="openai",
+        )
+        _check("rtkg: idempotent on second call", _rt_meta2_out["hits"] == 0)
+    except Exception as _rtkg_exc:
+        _check(f"rtkg: unexpected error {_rtkg_exc}", False)
+    finally:
+        if _rtkg_db_path is not None:
+            try:
+                _rtkg_db_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
     # wrong acceptance: only two inference endpoints should hit handle_inference
     _wrong_acc = max(0, len(_mock.calls) - 2)
