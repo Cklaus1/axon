@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CereWorld WorldBench v4.4 — 51-Gate / 68-Dimension Unified Executive Runner.
+"""CereWorld WorldBench v4.5 — 52-Gate / 69-Dimension Unified Executive Runner.
 
 Unifies WorldBench v2 (Gates 1-8), WorldBench v3 (Gates 9-17), the 6-head neural
 critic suite (Gate 18), the craft/soak/security suite (Gates 19-31), the
@@ -15,7 +15,7 @@ netcode-voice & Stripe/GDPR/COPPA/anti-cheat gates (46-47), and the v4.2
 Layer-6 ecology/scripting/cloudsave & adaptive music/postfx/cutscenes gates
 (48-49), and the v4.3 Layer-7 8-world feature placement MEL council gate (50)
 into a single
-67-Dimension, 11-Pillar, 6-World executive scorecard with an honest top-25 gap
+69-Dimension, 11-Pillar, 6-World executive scorecard with an honest top-25 gap
 backlog, 11 trained neural critic model metrics, and a clean Markdown dashboard.
 
 Outputs (atomic, guarded by assert_safe_target) into --out-dir
@@ -42,7 +42,7 @@ if str(THIS_DIR) not in sys.path:
 
 from cereworld_aaa_youtube_study_library import assert_safe_target  # noqa: E402
 
-SCHEMA = "cereworld.worldbench_v3_full.v44"
+SCHEMA = "cereworld.worldbench_v3_full.v45"
 BENCH_DIR = Path("/var/lib/axon-forge/benchmarks/gameworldbench")
 V2_REPORT_PATH = BENCH_DIR / "worldbench_v2_gates_report.json"
 V2_SCORECARD_PATH = BENCH_DIR / "aaa_16dim_world_scorecard.json"
@@ -141,6 +141,8 @@ DIM_LABELS: dict[int, str] = {
     67: "aaa_8world_feature_placement_mel_council",
     # Dim 68: Gate 51 — v4.4 AAA placed-feature content depth benchmark
     68: "aaa_placed_feature_content_depth",
+    # Dim 69: Gate 52 — v4.5 AAA blockbuster content depth target benchmark
+    69: "aaa_blockbuster_content_depth_target",
 }
 
 PILLARS: dict[str, list[int]] = {
@@ -153,7 +155,7 @@ PILLARS: dict[str, list[int]] = {
     "neural_6head_critics": [29, 31, 32, 34],
     "craft_soak_security_scale": [35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47],
     "liveops_monetization_seasonal": [48, 49, 54],
-    "content_depth_craft_pacing": [51, 52, 53, 68],
+    "content_depth_craft_pacing": [51, 52, 53, 68, 69],
     "aaa_blockbuster_platform_and_compression": [55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67],
 }
 
@@ -209,6 +211,7 @@ GATE_META: list[dict[str, Any]] = [
     {"gate": 49, "name": "aaa_layer6_adaptive_music_postfx_cutscenes_v42", "suite": "v4.2", "dims": [66]},
     {"gate": 50, "name": "aaa_8world_feature_placement_mel_council_v43", "suite": "v4.3", "dims": [67]},
     {"gate": 51, "name": "aaa_placed_feature_content_depth_v44", "suite": "v4.4", "dims": [68]},
+    {"gate": 52, "name": "aaa_blockbuster_content_depth_target_v45", "suite": "v4.5", "dims": [69]},
 ]
 
 # Per-gate result key -> per-world dim key in each sub-suite's payload.
@@ -265,6 +268,7 @@ V3_GATE_DIM_KEYS: dict[str, dict[int, str]] = {
     "gate_49": {66: "dim66_layer6_adaptive_music_postfx_cutscenes"},
     "gate_50": {67: "dim67_8world_placement_mel_council"},
     "gate_51": {68: "dim68_aaa_placed_feature_content_depth"},
+    "gate_52": {69: "dim69_aaa_blockbuster_content_depth_target"},
 }
 
 # Per-gate result key -> aggregate "mean_dimNN" key used when a sub-suite reports
@@ -291,6 +295,7 @@ GATE_MEAN_KEYS: dict[str, int] = {
     "gate_49": 66,
     "gate_50": 67,
     "gate_51": 68,
+    "gate_52": 69,
 }
 
 # Gate pass fields per suite shape.
@@ -553,6 +558,15 @@ def _run_v3_gates(
     except Exception as exc:  # noqa: BLE001 - degrade gracefully
         results["gates"]["gate_51"] = {
             "gate": 51, "skipped": True, "error": str(exc),
+            "per_world": {w: {} for w in worlds}, "honest_gaps": [],
+        }
+
+    try:
+        import cereworld_world_feature_placements as wfp
+        results["gates"]["gate_52"] = wfp.run_gate52_audit(worlds=worlds)
+    except Exception as exc:  # noqa: BLE001 - degrade gracefully
+        results["gates"]["gate_52"] = {
+            "gate": 52, "skipped": True, "error": str(exc),
             "per_world": {w: {} for w in worlds}, "honest_gaps": [],
         }
 
@@ -1464,7 +1478,7 @@ def _render_markdown_report(
 ) -> str:
     """Render the WORLDBENCH_V3_EXECUTIVE_REPORT.md dashboard."""
     lines: list[str] = []
-    lines.append(f"# CereWorld WorldBench v4.4 — Executive Report")
+    lines.append(f"# CereWorld WorldBench v4.5 — Executive Report")
     lines.append("")
     lines.append(f"- **Generated:** {report.get('ts_utc')}")
     lines.append(f"- **Schema:** {SCHEMA}")
@@ -1642,7 +1656,7 @@ def _gate_status(report: dict[str, Any], gate_num: int) -> str:
 
 
 def _run_self_test(out_dir: Path) -> int:
-    """Fast (<5s) self-test: 50-dim aggregation, 9-pillar rollup, markdown render,
+    """Fast (<5s) self-test: 69-dim aggregation, 11-pillar rollup, markdown render,
     atomic writes in a tempdir. No heavy ML/browser suites."""
     t0 = time.perf_counter()
     assert_safe_target(out_dir)
@@ -1911,6 +1925,18 @@ def _run_self_test(out_dir: Path) -> int:
         },
         "honest_gaps": ["gate_51_global_gap"],
     }
+    fake_gates["gate_52"] = {
+        "gate": 52,
+        "gate_pass": True,
+        "per_world": {
+            wid: {
+                "dim69_aaa_blockbuster_content_depth_target": 99.0 + (hash(wid) % 2),
+                "honest_gaps": ["gate_52_gap_for_" + wid],
+            }
+            for wid in ALL_WORLDS
+        },
+        "honest_gaps": ["gate_52_global_gap"],
+    }
     fake_v3 = {"ok": True, "gates": fake_gates, "models": {
         "liveops_offer_fatigue_head.pt": {
             "val_roc_auc": 0.95, "val_acc": 0.92, "path": "/models/liveops_offer_fatigue_head.pt",
@@ -2041,9 +2067,9 @@ def _run_self_test(out_dir: Path) -> int:
     }
     md = _render_markdown_report(report, scorecard, pillars, models, backlog)
     assert "Model #11 Human-ToM Mind Core" in md
-    assert "# CereWorld WorldBench v4.4" in md
+    assert "# CereWorld WorldBench v4.5" in md
     assert "## 11-Pillar Summary" in md
-    assert "## 51-Gate PASS / FAIL Table" in md
+    assert "## 52-Gate PASS / FAIL Table" in md
     assert "aaa_content_depth_and_craft_ceiling_v36" in md
     assert "progression_pacing_and_zero_dead_levels_v36" in md
     assert "ethical_lootbox_rarity_and_compliance_v36" in md
@@ -2061,6 +2087,7 @@ def _run_self_test(out_dir: Path) -> int:
     assert "aaa_layer6_adaptive_music_postfx_cutscenes_v42" in md
     assert "aaa_8world_feature_placement_mel_council_v43" in md
     assert "aaa_placed_feature_content_depth_v44" in md
+    assert "aaa_blockbuster_content_depth_target_v45" in md
     assert "## 11 Neural Critic Models" in md
     assert "## Top-25 Prioritized Honest Gap Backlog" in md
     assert "## Wave Remediation Targets (Hard Regression Checks)" in md
@@ -2082,7 +2109,7 @@ def _run_self_test(out_dir: Path) -> int:
         assert "npc_wall_occlusion_anti_xray" in (rep_loaded.get("remediation_targets") or {})
         assert json.loads(p2.read_text(encoding="utf-8"))["dimensions_count"] == len(DIM_LABELS)
         md_txt = p3.read_text(encoding="utf-8")
-        assert md_txt.startswith("# CereWorld WorldBench v4.4")
+        assert md_txt.startswith("# CereWorld WorldBench v4.5")
         assert "npc_wall_occlusion_anti_xray" in md_txt
         # No leftover .tmp files
         assert not list(tmp_out.glob("*.tmp")), "atomic writes left temp files behind"
@@ -2093,7 +2120,7 @@ def _run_self_test(out_dir: Path) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="CereWorld WorldBench v4.4 Executive Runner (51 Gates / 68 Dims)")
+    ap = argparse.ArgumentParser(description="CereWorld WorldBench v4.5 Executive Runner (52 Gates / 69 Dims)")
     ap.add_argument("--reuse-v2", action="store_true", default=True,
                     help="Reuse saved WorldBench v2 report (default)")
     ap.add_argument("--run-v2-live", action="store_true",
