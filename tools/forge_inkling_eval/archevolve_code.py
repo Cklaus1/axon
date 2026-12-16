@@ -2399,6 +2399,36 @@ def run_evolution(
             elite.metrics["sigreg_iso"] = best_s2.get("sigreg_iso", 0.0)
             archive.try_insert(elite)
 
+            # Stage 2.5: CereStep incrementalization gate for causal elites
+            if getattr(cls, 'is_causal', True):
+                try:
+                    from cerestep_compiler import compile_cerestep, verify_cerestep_equivalence, benchmark_cerestep_decode
+                    
+                    # Instantiate module on CPU for verification
+                    cs_mod = cls(d_model=64, n_heads=4).to(torch.device('cpu')).eval()
+                    
+                    # Compile to CereStep form (returns runtime and spec)
+                    rt, spec = compile_cerestep(cs_mod, d_model=64, seq_len=16, dtype=torch.float16)
+                    
+                    # Verify equivalence
+                    eq = verify_cerestep_equivalence(cs_mod, rt, d_model=64, batch_size=1, seq_len=12, tol=1e-4)
+                    
+                    # Benchmark decode speedup
+                    bench = benchmark_cerestep_decode(cs_mod, rt, d_model=64, batch_size=1, seq_len=32, decode_steps=16)
+                    
+                    # Record metrics
+                    elite.metrics['stage2_5_cerestep'] = {
+                        'verified': bool(eq['passed']),
+                        'max_abs_err': eq['max_abs_err'],
+                        'measured_kv_bytes_per_token': spec['measured_kv_bytes_per_token'],
+                        'fixed_state_bytes': spec['fixed_state_bytes'],
+                        'speedup_x': bench['speedup_x'],
+                        'inc_decode_tok_s': bench['inc_decode_tok_s'],
+                    }
+                except Exception:
+                    # Fail-open: if CereStep compilation/verification fails, continue without metrics
+                    pass
+
     # Stage 3: Multi-scale scaling exponent alpha (or H=64 world stability) on Top-K
     if include_stage3:
         # (B) Global scale bias: ensure core RSI domains are never starved by high-scale domains.

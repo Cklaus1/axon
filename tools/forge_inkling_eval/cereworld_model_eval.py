@@ -2246,12 +2246,14 @@ def main() -> int:
     ap.add_argument("--routed-url", default="http://127.0.0.1:18496/v1/chat/completions")
     ap.add_argument("--routed-model", default="cereworld")
     ap.add_argument("--max-per-track", type=int, default=0, help="Cap tasks per track (0 = full 42-task suite)")
-    ap.add_argument("--suite", choices=["core", "frontier-hf", "frontier-v2", "swebench-agentic"], default="core", help="Eval suite: core (6 tracks), frontier-hf (HF benchmarks), frontier-v2 (Tier-2 Official), or swebench-agentic (Live Repo Tools)")
+    ap.add_argument("--suite", choices=["core", "frontier-hf", "frontier-v2", "swebench-agentic", "decision-v1"], default="core", help="Eval suite: core (6 tracks), frontier-hf (HF benchmarks), frontier-v2 (Tier-2 Official), swebench-agentic (Live Repo Tools), or decision-v1 (12-benchmark decision model eval)")
     ap.add_argument("--dataset-dir", default="/var/lib/axon-forge/eval_datasets", help="Directory with frontier HF JSONL datasets")
     ap.add_argument("--max-per-bench", type=int, default=20, help="Cap examples per frontier HF benchmark")
     ap.add_argument("--aime-max-tokens", type=int, default=32768, help="Max output tokens for AIME 2024 (frontier standard: 32768)")
     ap.add_argument("--math-max-tokens", type=int, default=16384, help="Max output tokens for MATH-500 (frontier standard: 16384)")
     ap.add_argument("--timeout-s", type=float, default=90.0)
+    ap.add_argument("--decision-models", default="cereworld,fusen-decision", help="Comma-separated model names for decision-v1 suite")
+    ap.add_argument("--decide-url", default="http://127.0.0.1:18496/v1/decision/decide", help="URL for fusen-decision /decide endpoint")
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--out-dir", default="/var/lib/axon-forge/telemetry")
     args = ap.parse_args()
@@ -2351,6 +2353,41 @@ def main() -> int:
             "git_apply_ok_count": result.get("git_apply_ok_count", 0),
             "localized_ok_count": result.get("localized_ok_count", 0),
             "wrong_acc": result.get("wrong_acc", 0),
+            "written_files": written,
+        }, indent=2))
+        return 0 if result.get("ok") else 1
+
+    if args.suite == "decision-v1":
+        from decision_bench_eval import run_decision_v1_suite, write_decision_report, BENCHMARK_ORDER
+
+        result = run_decision_v1_suite(
+            [m.strip() for m in args.decision_models.split(",") if m.strip()],
+            chat_url=args.url,
+            decide_url=args.decide_url,
+            dataset_dir=Path(args.dataset_dir) / "decision_v1",
+            mmlu_pro_path=Path(args.dataset_dir) / "mmlu_pro_stem.jsonl",
+            max_per_bench=args.max_per_bench,
+            timeout_s=args.timeout_s,
+        )
+        written = None
+        if args.write:
+            jp, mp, hp = write_decision_report(result, Path(args.out_dir))
+            written = {"json": str(jp), "md": str(mp), "history": str(hp)}
+        print(json.dumps({
+            "ok": True,
+            "suite": "decision-v1",
+            "models": result.get("models", []),
+            "gemini_decision_2_mean": result.get("gemini_decision_2_mean", 0),
+            "elapsed_s": result.get("elapsed_s", 0),
+            "wrong_acc": result.get("wrong_acc", 0),
+            "results": {
+                m: {
+                    "overall_mean_pct": r.get("overall_mean_pct", 0),
+                    "text_and_aa_mean_pct": r.get("text_and_aa_mean_pct", 0),
+                    "benchmarks_evaluated": r.get("benchmarks_evaluated", 0),
+                }
+                for m, r in result.get("results", {}).items()
+            },
             "written_files": written,
         }, indent=2))
         return 0 if result.get("ok") else 1

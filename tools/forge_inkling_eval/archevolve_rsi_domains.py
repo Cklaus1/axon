@@ -58,7 +58,7 @@ from archevolve_gen_domains import (  # noqa: E402
 RSI_EXTRA_DOMAINS: Tuple[str, ...] = (
     "verifier", "surrogate", "router", "encoder", "diffusion",
     "control", "codec", "timeseries", "graph", "hypernet",
-    "pde_field", "causal_uplift", "formal_prover",
+    "pde_field", "olm_pde_world", "causal_uplift", "formal_prover",
 ) + GEN_DOMAINS
 
 # ---------------------------------------------------------------------------
@@ -856,6 +856,139 @@ class CandidateOperator(TokenMixerContract):
         return x + 0.4 * delta
 ''',
 
+    "pde_olm_jepa_predictor_corrector": '''
+class CandidateOperator(TokenMixerContract):
+    """OLM-inspired JEPA pooled operator-latent FiLM + 1D spectral FNO + residual corrector gate."""
+    operator_kind = "token_mixer"
+    domain_mode = "pde_field"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.op_enc = nn.Sequential(
+            nn.Linear(d_model * 2, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model * 2),
+        )
+        self.wr = nn.Parameter(torch.randn(8, d_model, d_model) * 0.02)
+        self.wi = nn.Parameter(torch.randn(8, d_model, d_model) * 0.02)
+        self.corr_proj = nn.Linear(d_model, d_model, bias=True)
+        self.corr_gate = nn.Linear(d_model, d_model, bias=True)
+        self.sigreg_weight = 0.01
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        op_stats = torch.cat([h.mean(dim=1), h.std(dim=1, unbiased=False).clamp(min=1e-4)], dim=-1)
+        gamma, beta = self.op_enc(op_stats).chunk(2, dim=-1)
+        h_mod = h * (1.0 + 0.25 * torch.tanh(gamma).unsqueeze(1)) + 0.25 * beta.unsqueeze(1)
+        xf = torch.fft.rfft(h_mod.float(), dim=1)
+        m = min(8, xf.shape[1])
+        real_mix = torch.einsum("bmd,mdo->bmo", xf[:, :m].real, self.wr[:m])
+        imag_mix = torch.einsum("bmd,mdo->bmo", xf[:, :m].imag, self.wi[:m])
+        out_ft = torch.zeros_like(xf)
+        out_ft[:, :m, :] = torch.complex(real_mix, imag_mix)
+        pred_spec = torch.fft.irfft(out_ft, n=T, dim=1).to(x.dtype)
+        corr = self.corr_proj(pred_spec - h) * torch.sigmoid(self.corr_gate(h_mod))
+        return x + 0.4 * (pred_spec + 0.5 * corr)
+''',
+
+    # --- OLM_PDE_WORLD domain (is_causal=False: Operator Language Model arXiv:2612.22806) ---
+    "olm_jepa_spectral_predictor_corrector": '''
+class CandidateOperator(TokenMixerContract):
+    """OLM JEPA operator-latent FiLM + 1D spectral neural operator + gated residual corrector."""
+    operator_kind = "token_mixer"
+    domain_mode = "olm_pde_world"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.jepa_pool = nn.Sequential(
+            nn.Linear(d_model * 2, d_model),
+            nn.SiLU(),
+            nn.Linear(d_model, d_model * 2),
+        )
+        self.wr = nn.Parameter(torch.randn(8, d_model, d_model) * 0.02)
+        self.wi = nn.Parameter(torch.randn(8, d_model, d_model) * 0.02)
+        self.local_conv = nn.Conv1d(d_model, d_model, kernel_size=3, padding=0, groups=d_model)
+        self.corr_gate = nn.Linear(d_model, d_model, bias=True)
+        self.out_proj = nn.Linear(d_model, d_model, bias=True)
+        self.sigreg_weight = 0.01
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        z_in = torch.cat([h.mean(dim=1), h.std(dim=1, unbiased=False).clamp(min=1e-4)], dim=-1)
+        gamma, beta = self.jepa_pool(z_in).chunk(2, dim=-1)
+        h_op = h * (1.0 + 0.3 * torch.tanh(gamma).unsqueeze(1)) + 0.25 * beta.unsqueeze(1)
+        xf = torch.fft.rfft(h_op.float(), dim=1)
+        m = min(8, xf.shape[1])
+        real_mix = torch.einsum("bmd,mdo->bmo", xf[:, :m].real, self.wr[:m])
+        imag_mix = torch.einsum("bmd,mdo->bmo", xf[:, :m].imag, self.wi[:m])
+        out_ft = torch.zeros_like(xf)
+        out_ft[:, :m, :] = torch.complex(real_mix, imag_mix)
+        spec_out = torch.fft.irfft(out_ft, n=T, dim=1).to(x.dtype)
+        if T >= 2:
+            h_wrap = torch.cat([h_op[:, -1:, :], h_op, h_op[:, :1, :]], dim=1)
+        else:
+            h_wrap = F.pad(h_op.transpose(1, 2), (1, 1), mode="replicate").transpose(1, 2)
+        loc_out = self.local_conv(h_wrap.transpose(1, 2)).transpose(1, 2)
+        gate = torch.sigmoid(self.corr_gate(h_op))
+        return x + 0.4 * self.out_proj(gate * spec_out + (1.0 - gate) * F.silu(loc_out))
+''',
+
+    "olm_cross_context_operator_mixer": '''
+class CandidateOperator(TokenMixerContract):
+    """Bidirectional cross-context SDPA operator extractor + periodic Conv1d + Householder mix."""
+    operator_kind = "token_mixer"
+    domain_mode = "olm_pde_world"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.conv = nn.Conv1d(d_model, d_model, kernel_size=5, padding=0, groups=d_model)
+        self.house_v1 = nn.Parameter(torch.randn(d_model))
+        self.house_v2 = nn.Parameter(torch.randn(d_model))
+        self.out_proj = nn.Linear(d_model, d_model, bias=True)
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        q, k, v = self.qkv(h).chunk(3, dim=-1)
+        H = self.n_heads
+        hd = D // H
+        attn = F.scaled_dot_product_attention(
+            q.view(B, T, H, hd).transpose(1, 2),
+            k.view(B, T, H, hd).transpose(1, 2),
+            v.view(B, T, H, hd).transpose(1, 2),
+            is_causal=False,
+        ).transpose(1, 2).reshape(B, T, D)
+        if T >= 2:
+            h_wrap = torch.cat([h[:, -2:, :], h, h[:, :2, :]], dim=1)
+        else:
+            h_wrap = F.pad(h.transpose(1, 2), (2, 2), mode="replicate").transpose(1, 2)
+        c_out = self.conv(h_wrap.transpose(1, 2)).transpose(1, 2)
+        mix = attn + 0.5 * F.silu(c_out)
+        v1 = F.normalize(self.house_v1, dim=-1, eps=1e-6).to(mix.dtype)
+        v2 = F.normalize(self.house_v2, dim=-1, eps=1e-6).to(mix.dtype)
+        rot = mix - 2.0 * (mix * v1).sum(dim=-1, keepdim=True) * v1
+        rot = rot - 2.0 * (rot * v2).sum(dim=-1, keepdim=True) * v2
+        return x + 0.35 * self.out_proj(rot)
+''',
+
     # --- CAUSAL_UPLIFT domain (is_causal=False: DragonNet-style causal inference) ---
     "causal_dragonnet_propensity_mixer": '''
 class CandidateOperator(TokenMixerContract):
@@ -1298,6 +1431,128 @@ def _make_pde_field_batch(
     return x.to(device), u_dt.to(device)
 
 
+def _apply_spectral_pde_corrector(
+    u0_est: torch.Tensor,
+    fam_probs: torch.Tensor,
+    coeffs_pred: torch.Tensor,
+    dt: float = 0.1,
+) -> torch.Tensor:
+    """Differentiable classical periodic 1D spectral PDE solver corrector (OLM Bayesian posterior).
+
+    u0_est:      [B, T] reconstructed initial field (observed sensors + neural infill)
+    fam_probs:   [B, 4] predicted distribution over the 4 PDE families
+    coeffs_pred: [B, 4] raw predicted PDE coefficients -> mapped to (nu, c, r, beta)
+    Returns corrected field [B, T, 1].
+    """
+    B, T = u0_est.shape
+    u0_f = u0_est.float()
+    U_hat = torch.fft.rfft(u0_f, dim=-1)  # [B, F]
+    k = torch.fft.rfftfreq(T, d=1.0 / T, device=u0_est.device).unsqueeze(0)  # [1, F]
+
+    nu = F.softplus(coeffs_pred[:, 0:1].float()).clamp(0.005, 0.25)
+    c = coeffs_pred[:, 1:2].float().clamp(-1.5, 1.5)
+    r = F.softplus(coeffs_pred[:, 2:3].float()).clamp(0.0, 1.5)
+    beta = coeffs_pred[:, 3:4].float().clamp(-0.08, 0.08)
+
+    # Family 0: Advection-Diffusion  u_t + c*u_x = nu*u_xx
+    H0 = torch.exp(-(nu * (k ** 2) + 1j * c * k) * dt)
+    # Family 1: Reaction-Diffusion   u_t = nu*u_xx - r*u
+    H1 = torch.exp(-(nu * (k ** 2) + r) * dt).to(torch.complex64)
+    # Family 2: Dispersive Wave      u_t + c*u_x + beta*u_xxx = nu*u_xx
+    H2 = torch.exp(-(nu * (k ** 2) + 1j * (c * k - beta * (k ** 3))) * dt)
+    # Family 3: Coupled 2-Field Damped Wave (unobserved coupled field v, zero initial v0)
+    H3 = (torch.exp(-(nu * (k ** 2)) * dt) * torch.cos(c * k * dt)).to(torch.complex64)
+
+    H_stack = torch.stack([H0, H1, H2, H3], dim=1)  # [B, 4, F]
+    w = fam_probs.float().unsqueeze(-1).to(torch.complex64)  # [B, 4, 1]
+    H_mix = (w * H_stack).sum(dim=1)  # [B, F]
+    u_corr = torch.fft.irfft(U_hat * H_mix, n=T, dim=-1).to(u0_est.dtype)
+    return u_corr.unsqueeze(-1)
+
+
+def _make_olm_pde_world_batch(
+    batch_size: int, seq_len: int, gen: torch.Generator, device: torch.device
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Multi-family unknown-PDE OLM benchmark (arXiv:2612.22806).
+
+    4 unknown periodic 1D PDE families (advection-diffusion, reaction-diffusion,
+    dispersive wave, coupled 2-field damped wave) inferred strictly from a 1-shot
+    context pair (u_ctx, u_ctx_dt) + 50% sparsely masked target sensors u0_obs.
+    Returns:
+      x:           [B, T, 7] = [u0_obs, obs_mask, u_ctx, u_ctx_dt, u_ctx_dt - u_ctx, sin(g), cos(g)]
+      u_dt:        [B, T, 1] exact spectral future field of target
+      fam_id:      [B] int64 governing family index in {0, 1, 2, 3}
+      coeffs_true: [B, 4] true [nu, c, r, beta]
+      u0_true:     [B, T, 1] unmasked target initial condition
+      obs_mask:    [B, T, 1] binary sparse sensor mask (~50% observed)
+    """
+    T = seq_len
+    dt = 0.1
+    grid = torch.linspace(0.0, 2.0 * math.pi, T).unsqueeze(0).unsqueeze(-1)  # [1, T, 1]
+
+    # Smooth bandlimited periodic initial fields (low-to-mid Fourier modes) so sparse recovery is well-posed
+    k = torch.fft.rfftfreq(T, d=1.0 / T).unsqueeze(0)  # [1, F]
+    F_bins = k.shape[1]
+    mode_env = torch.exp(-0.35 * (k ** 2))  # smooth physical field envelope
+
+    def _sample_field() -> torch.Tensor:
+        raw = torch.randn(batch_size, T, generator=gen)
+        f_hat = torch.fft.rfft(raw, dim=-1) * mode_env
+        fld = torch.fft.irfft(f_hat, n=T, dim=-1)
+        return fld / fld.std(dim=-1, keepdim=True).clamp(min=1e-4)
+
+    u0 = _sample_field()     # [B, T]
+    u_ctx = _sample_field()  # [B, T]
+
+    fam_id = torch.randint(0, 4, (batch_size,), generator=gen, dtype=torch.long)
+    nu = torch.rand(batch_size, 1, generator=gen) * 0.08 + 0.015       # [0.015, 0.095]
+    c = (torch.rand(batch_size, 1, generator=gen) * 1.4 - 0.7)         # [-0.7, 0.7]
+    r = torch.rand(batch_size, 1, generator=gen) * 0.9 + 0.1           # [0.1, 1.0]
+    beta = (torch.rand(batch_size, 1, generator=gen) * 0.08 - 0.04)    # [-0.04, 0.04]
+    # Zero out inactive coefficients per family so inferred coeffs are canonical
+    m0 = (fam_id == 0).float().unsqueeze(-1)
+    m1 = (fam_id == 1).float().unsqueeze(-1)
+    m2 = (fam_id == 2).float().unsqueeze(-1)
+    m3 = (fam_id == 3).float().unsqueeze(-1)
+    c_eff = c * (m0 + m2 + m3)
+    r_eff = r * m1
+    beta_eff = beta * m2
+    coeffs_true = torch.cat([nu, c_eff, r_eff, beta_eff], dim=-1)  # [B, 4]
+
+    H0 = torch.exp(-(nu * (k ** 2) + 1j * c_eff * k) * dt)
+    H1 = torch.exp(-(nu * (k ** 2) + r_eff) * dt).to(torch.complex64)
+    H2 = torch.exp(-(nu * (k ** 2) + 1j * (c_eff * k - beta_eff * (k ** 3))) * dt)
+    H3 = (torch.exp(-(nu * (k ** 2)) * dt) * torch.cos(c_eff * k * dt)).to(torch.complex64)
+    H_true = (
+        m0.to(torch.complex64) * H0
+        + m1.to(torch.complex64) * H1
+        + m2.to(torch.complex64) * H2
+        + m3.to(torch.complex64) * H3
+    )
+
+    u_dt = torch.fft.irfft(torch.fft.rfft(u0, dim=-1) * H_true, n=T, dim=-1).unsqueeze(-1)
+    u_ctx_dt = torch.fft.irfft(torch.fft.rfft(u_ctx, dim=-1) * H_true, n=T, dim=-1).unsqueeze(-1)
+
+    obs_mask = (torch.rand(batch_size, T, 1, generator=gen) < 0.55).float()
+    # Guarantee at least 2 observed sensors per sample
+    obs_mask[:, 0:1, :] = 1.0
+    obs_mask[:, T // 2 : T // 2 + 1, :] = 1.0
+    u0_true = u0.unsqueeze(-1)
+    u0_obs = u0_true * obs_mask
+    u_ctx_u = u_ctx.unsqueeze(-1)
+    sin_g = torch.sin(grid).expand(batch_size, T, 1)
+    cos_g = torch.cos(grid).expand(batch_size, T, 1)
+    x = torch.cat([u0_obs, obs_mask, u_ctx_u, u_ctx_dt, u_ctx_dt - u_ctx_u, sin_g, cos_g], dim=-1)
+    return (
+        x.to(device),
+        u_dt.to(device),
+        fam_id.to(device),
+        coeffs_true.to(device),
+        u0_true.to(device),
+        obs_mask.to(device),
+    )
+
+
 def _make_causal_uplift_batch(
     batch_size: int, seq_len: int, gen: torch.Generator, device: torch.device
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1427,6 +1682,7 @@ def eval_operator_rsi_domain(
         "graph": (12, 2),       # 4 node feat + 8 adj -> 2 node props
         "hypernet": (12, 32),   # 8 x + 4 y -> 32 (dW [8,4] flattened)
         "pde_field": (4, 1),    # [u0, sin, cos, nu] -> u_dt
+        "olm_pde_world": (7, 10),  # [u0_obs, mask, u_ctx, u_ctx_dt, du_ctx, sin, cos] -> [u_pred, u0_recon, 4 fam_logits, 4 coeffs]
         "causal_uplift": (6, 3), # covariates -> [y0_hat, y1_hat, prop_logit]
         "formal_prover": (12, 7), # state -> 6 tactic logits + 1 validity
     }
@@ -1563,6 +1819,38 @@ def eval_operator_rsi_domain(
             # pred_seq: [B, T, 1] -> predict u_dt
             loss = F.mse_loss(pred_seq, u_dt) + 0.2 * (pred_seq.mean(dim=1) - u_dt.mean(dim=1)).pow(2).mean()
 
+        elif domain == "olm_pde_world":
+            x_olm, u_dt_olm, fam_id, coeffs_true, u0_true, obs_mask = _make_olm_pde_world_batch(
+                batch_size, seq_len, gen_tr, device
+            )
+            if use_sr:
+                pred_seq, h_sr = model(x_olm, return_hidden=True)
+            else:
+                pred_seq = model(x_olm)
+            u_pred = pred_seq[:, :, 0:1]
+            u0_recon = pred_seq[:, :, 1:2]
+            fam_logits = pred_seq[:, :, 2:6].mean(dim=1)
+            coeffs_raw = pred_seq[:, :, 6:10].mean(dim=1)
+            u0_obs = x_olm[:, :, 0:1]
+            u0_est = (obs_mask * u0_obs + (1.0 - obs_mask) * u0_recon).squeeze(-1)
+            fam_probs = F.softmax(fam_logits, dim=-1)
+            u_corr = _apply_spectral_pde_corrector(u0_est, fam_probs, coeffs_raw, dt=0.1)
+            coeffs_mapped = torch.stack(
+                [
+                    F.softplus(coeffs_raw[:, 0]).clamp(0.005, 0.25),
+                    coeffs_raw[:, 1].clamp(-1.5, 1.5),
+                    F.softplus(coeffs_raw[:, 2]).clamp(0.0, 1.5),
+                    coeffs_raw[:, 3].clamp(-0.08, 0.08),
+                ],
+                dim=-1,
+            )
+            loss_pred = F.mse_loss(u_pred, u_dt_olm)
+            loss_u0 = F.mse_loss(u0_recon, u0_true)
+            loss_fam = F.cross_entropy(fam_logits, fam_id)
+            loss_coeff = F.smooth_l1_loss(coeffs_mapped, coeffs_true)
+            loss_corr = F.mse_loss(u_corr, u_dt_olm)
+            loss = loss_pred + 0.5 * loss_u0 + 0.35 * loss_fam + 0.5 * loss_coeff + 0.8 * loss_corr
+
         elif domain == "causal_uplift":
             x_cov, y_obs, t_binary, tau_true, z_vals = _make_causal_uplift_batch(batch_size, seq_len, gen_tr, device)
             if use_sr:
@@ -1616,7 +1904,7 @@ def eval_operator_rsi_domain(
     if device.type == "cuda":
         torch.cuda.synchronize()
     wall_s = max(1e-4, time.perf_counter() - t0)
-    if domain in ("verifier", "diffusion", "control", "timeseries", "pde_field", "causal_uplift", "formal_prover"):
+    if domain in ("verifier", "diffusion", "control", "timeseries", "pde_field", "olm_pde_world", "causal_uplift", "formal_prover"):
         seq_tokens = seq_len
     elif domain == "graph":
         seq_tokens = 8  # 8 nodes
@@ -1801,6 +2089,39 @@ def eval_operator_rsi_domain(
             primary_str = f"l2={rel_l2:.4f} cons={cons_err:.4f}"
             extra = {"rel_l2": round(rel_l2, 5), "cons_err": round(cons_err, 5)}
 
+        elif domain == "olm_pde_world":
+            x_ev, u_dt_ev, fam_id_ev, _coeffs_ev, _u0_ev, obs_mask_ev = _make_olm_pde_world_batch(
+                batch_size * 2, seq_len, gen_va, device
+            )
+            pred_ev = model(x_ev)
+            u_pred = pred_ev[:, :, 0:1]
+            u0_recon = pred_ev[:, :, 1:2]
+            fam_logits = pred_ev[:, :, 2:6].mean(dim=1)
+            coeffs_raw = pred_ev[:, :, 6:10].mean(dim=1)
+            u0_obs = x_ev[:, :, 0:1]
+            u0_est = (obs_mask_ev * u0_obs + (1.0 - obs_mask_ev) * u0_recon).squeeze(-1)
+            fam_probs = F.softmax(fam_logits, dim=-1)
+            u_corr = _apply_spectral_pde_corrector(u0_est, fam_probs, coeffs_raw, dt=0.1)
+            denom = u_dt_ev.norm().clamp(min=1e-6)
+            pred_rel_l2 = float((u_pred - u_dt_ev).norm() / denom)
+            corr_rel_l2 = float((u_corr - u_dt_ev).norm() / denom)
+            fam_acc = float((fam_logits.argmax(dim=-1) == fam_id_ev).float().mean().item())
+            precision_gain_db = max(0.0, 10.0 * math.log10(max(1e-8, pred_rel_l2) / max(1e-8, corr_rel_l2)))
+            iso_score = (
+                min(6.0, 1.0 / (0.08 + corr_rel_l2))
+                + fam_acc * 3.0
+                + min(3.0, precision_gain_db * 0.4)
+            ) * math.log1p(speed / 1000.0)
+            capability = max(0.0, min(1.0, 0.55 / (1.0 + corr_rel_l2) + 0.45 * fam_acc))
+            speed_unit = "olm/s"
+            primary_str = f"corr_l2={corr_rel_l2:.4f} pred_l2={pred_rel_l2:.4f} fam={fam_acc:.3f} +{precision_gain_db:.1f}dB"
+            extra = {
+                "pred_rel_l2": round(pred_rel_l2, 5),
+                "corr_rel_l2": round(corr_rel_l2, 5),
+                "fam_acc": round(fam_acc, 4),
+                "precision_gain_db": round(precision_gain_db, 3),
+            }
+
         elif domain == "causal_uplift":
             x_ev, y_obs_ev, t_ev, tau_ev, z_ev = _make_causal_uplift_batch(batch_size, seq_len, gen_va, device)
             pred_ev = model(x_ev)
@@ -1914,6 +2235,7 @@ def run_self_test() -> Dict[str, Any]:
         "graph": "graph_edge_gated_mpnn",
         "hypernet": "hypernet_lora_cross_context_gen",
         "pde_field": "pde_fourier_spectral_fno",
+        "olm_pde_world": "olm_jepa_spectral_predictor_corrector",
         "causal_uplift": "causal_dragonnet_propensity_mixer",
         "formal_prover": "prover_tree_belief_gru",
     }

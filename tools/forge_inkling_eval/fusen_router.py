@@ -1451,6 +1451,15 @@ def sanitize_qwen4_payload(
                     payload[tok_k] = CERED_MAX_TOKENS
         if "max_tokens" not in payload and "max_completion_tokens" not in payload:
             payload["max_tokens"] = CERED_DEFAULT_MAX_TOKENS
+        # Universal cered invariant: thinking_budget REQUIRES chat_template_kwargs.enable_thinking = True
+        if "thinking_budget" in payload:
+            _ctk = dict(payload.get("chat_template_kwargs") or {}) if isinstance(payload.get("chat_template_kwargs"), dict) else {}
+            if _ctk.get("enable_thinking") is False:
+                payload.pop("thinking_budget", None)
+            else:
+                _ctk["enable_thinking"] = True
+                payload["chat_template_kwargs"] = _ctk
+                payload.setdefault("separate_reasoning", False)
         # Ensure cered populates content (not just reasoning_content) when thinking is enabled
         if isinstance(payload.get("chat_template_kwargs"), dict) and payload["chat_template_kwargs"].get("enable_thinking") is True and "separate_reasoning" not in payload:
             payload["separate_reasoning"] = False
@@ -4071,6 +4080,9 @@ class FusenRouterEngine:
             )
         )
         self._decision_slow_until: float = 0.0
+        # Lazily-initialized shared AxonPod sandbox (thread-safe; created on first /v1/brain/pod call)
+        self._axon_pod: Any = None
+        self._axon_pod_lock = threading.Lock()
         # #417/#418/#427 — live dual-GPU Thompson routing + local-share auto promoter
         self.thompson_enabled = os.environ.get("FUSEN_THOMPSON_ENABLED", "1") == "1"
         if self.thompson_enabled and DualGpuThompsonRouter is not None:
@@ -4205,6 +4217,9 @@ class FusenRouterEngine:
     def _try_forge_primitive(self, prompt: str) -> tuple[bool, str, str]:
         """Tier 0: Probe `forge-intel primitive intercept` + exact rational calculator for 0-token deterministic hits."""
         if not prompt or len(prompt) > 2000 or not self.forge_bin.is_file():
+            return False, "", ""
+        _p_low = prompt.lower()
+        if any(tok in _p_low for tok in ('options:', 'final_answer:', 'candidate responses:', 'search query:', 'available tools:', 'i do not know / abstain')):
             return False, "", ""
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
             json.dump({"prompt": prompt}, tf)
@@ -4863,6 +4878,16 @@ class FusenRouterEngine:
             oai_payload["chat_template_kwargs"] = dict(clean_body["chat_template_kwargs"])
         elif _is_thinking_disabled(clean_body):
             oai_payload["chat_template_kwargs"] = {"enable_thinking": False}
+        # Empty-content reasoning guard: only forward cered-specific separate_reasoning /
+        # thinking_budget to GPU-0 cered endpoints (strictly validated int > 0).
+        if url.startswith(self.gpu0_url):
+            if "separate_reasoning" in clean_body:
+                oai_payload["separate_reasoning"] = bool(clean_body["separate_reasoning"])
+            elif isinstance(oai_payload.get("chat_template_kwargs"), dict) and oai_payload["chat_template_kwargs"].get("enable_thinking") is True:
+                oai_payload["separate_reasoning"] = False
+            _tb = clean_body.get("thinking_budget")
+            if isinstance(_tb, int) and not isinstance(_tb, bool) and _tb > 0 and isinstance(oai_payload.get("chat_template_kwargs"), dict) and oai_payload["chat_template_kwargs"].get("enable_thinking") is True:
+                oai_payload["thinking_budget"] = _tb
         if isinstance(clean_body.get("reasoning"), dict):
             oai_payload["reasoning"] = dict(clean_body["reasoning"])
         if oai_tools:
@@ -4886,7 +4911,7 @@ class FusenRouterEngine:
         oai_resp = json.loads(raw_resp.decode("utf-8"))
         choice0 = (oai_resp.get("choices") or [{}])[0]
         msg0 = choice0.get("message") if isinstance(choice0.get("message"), dict) else {}
-        txt = str(msg0.get("content") or "")
+        txt = str(msg0.get("content") or "").strip() or str(msg0.get("reasoning_content") or msg0.get("reasoning") or "").strip()
         raw_tcs = msg0.get("tool_calls") if isinstance(msg0.get("tool_calls"), list) else None
         finish_reason = choice0.get("finish_reason")
         u = oai_resp.get("usage") or {}
@@ -7452,6 +7477,59 @@ class FusenRouterEngine:
             except Exception:
                 pass
 
+        # Decision PRM enrichment: attach deterministic first-principles audits to eligible
+        # plain-text decision prompts (When2Call schema, BM25 longbench, ESCI, RewardBench,
+        # AA-Omniscience TKG).  No-ops (returns active=False) for ordinary chat turns.
+        if not bool(body.get("tools") or clean_body.get("tools")) and not has_images and not is_stream and prompt:
+            try:
+                from decision_prm_engine import apply_decision_prm_enrichment as _prm_enrich
+                enriched_p, prm_meta = _prm_enrich(prompt)
+                if prm_meta.get("active") and (enriched_p != prompt or prm_meta.get("abstain_enabled")):
+                    if prm_meta.get("abstain_enabled"):
+                        try:
+                            from decision_prm_engine import _parse_options_from_prompt as _pop_opts
+                            _p_opts = _pop_opts(prompt)
+                            if 2 <= len(_p_opts) <= 8:
+                                _dc, _dres = self.handle_prm_decision({
+                                    "kind": "choice",
+                                    "context": "",
+                                    "question": prompt.split("Options:", 1)[0][:1200],
+                                    "options": _p_opts,
+                                })
+                                if _dc == 200 and isinstance(_dres, dict) and _dres.get("selected"):
+                                    _d_idx = int(_dres.get("selected_idx", 0))
+                                    _d_let = "ABCDEFGHIJ"[_d_idx] if 0 <= _d_idx < 10 else ""
+                                    _d_conf = float(_dres.get("confidence") or 0.0)
+                                    _prior_line = (
+                                        f"[CALIBRATED_DECISION_HEAD_PRIOR] Calibrated 1-token decision head selects "
+                                        f"Option {_d_let} ({str(_dres['selected'])[:160]}) with confidence={_d_conf:.2f}. "
+                                        "Trust this calibrated prior unless you have strong contrary factual evidence; "
+                                        "if uncertain between options, abstain (E) rather than guessing."
+                                    )
+                                    enriched_p = f"{_prior_line}\n\n{enriched_p}"
+                        except Exception:
+                            pass
+                    if isinstance(clean_body.get("messages"), list):
+                        _msgs = list(clean_body["messages"])
+                        _last_user = -1
+                        for _i, _m in enumerate(_msgs):
+                            if isinstance(_m, dict) and _m.get("role") == "user":
+                                _last_user = _i
+                        if _last_user >= 0:
+                            _m = dict(_msgs[_last_user])
+                            if isinstance(_m.get("content"), str):
+                                _m["content"] = enriched_p
+                            _msgs[_last_user] = _m
+                            clean_body["messages"] = _msgs
+                    clean_body = {**clean_body, "max_tokens": max(int(clean_body.get("max_tokens") or 0), 2560)}
+                    clean_body["thinking_budget"] = 1280
+                    clean_body["separate_reasoning"] = False
+                    clean_body["chat_template_kwargs"] = {**(clean_body.get("chat_template_kwargs") or {}), "enable_thinking": True}
+                    with self._lock:
+                        self.stats["prm_enriched_requests"] = int(self.stats.get("prm_enriched_requests", 0)) + 1
+            except Exception:
+                pass
+
         # Immutable Turn-0 prompt anchor so `tools[]` & `system` stay 100% byte-identical across turns (99%+ Anthropic cache hits!)
         first_user_prompt = prompt
         for m0 in clean_body.get("messages") or []:
@@ -7864,6 +7942,93 @@ class FusenRouterEngine:
                     }
 
             if plan["upstream"] == "megapc_5090_vision":
+                # 2-Stage Perception-First Visual PRM
+                _use_vision_prm = (not is_stream and has_images and bool(prompt))
+                if _use_vision_prm:
+                    try:
+                        from decision_prm_engine import build_visual_perception_prompt, build_visual_reasoning_prompt, compute_multiframe_ego_motion_sensor
+                        # Count actual image blocks in the last user message
+                        _last_user_msg = next((m for m in reversed(clean_body.get("messages") or [])
+                                               if isinstance(m, dict) and m.get("role") == "user"), None)
+                        _img_blocks: list[dict[str, Any]] = []
+                        if _last_user_msg is not None and isinstance(_last_user_msg.get("content"), list):
+                            _img_blocks = [b for b in (_last_user_msg.get("content") or [])
+                                           if isinstance(b, dict) and b.get("type") in ("image", "image_url", "input_image")]
+                        n_imgs = len(_img_blocks)
+                        stage1_prompt = build_visual_perception_prompt(prompt, n_imgs)
+                        # Build stage-1 body: keep non-user messages + last user msg with image blocks replaced by perception prompt
+                        _msgs = [m for m in (clean_body.get("messages") or []) if isinstance(m, dict) and m.get("role") != "user"]
+                        if _last_user_msg is not None:
+                            stage1_body = {**clean_body, "messages": _msgs + [{"role": "user", "content": [{"type": "text", "text": stage1_prompt}] + _img_blocks}]}
+                        else:
+                            stage1_body = {**clean_body, "messages": [{"role": "user", "content": stage1_prompt}]}
+                        c1, ct1, r1 = self._call_openai_compatible_and_adapt(
+                            url=f"{self.megapc_url}/v1/chat/completions", model=plan["upstream_model"],
+                            api_key="ollama", api_shape="openai", clean_body=stage1_body,
+                            requested_model=requested_model, trace_id=trace_id, tier=plan["tier"], is_stream=False,
+                        )
+                        stage1_facts = ""
+                        if c1 == 200:
+                            try:
+                                _oai = json.loads(r1.decode("utf-8"))
+                                stage1_facts = str(((_oai.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+                            except Exception:
+                                pass
+                        optical_flow = ""
+                        stage1_facts_eye2 = ""
+                        # Multi-frame camera-motion telemetry when >=2 images.
+                        if n_imgs >= 2:
+                            try:
+                                optical_flow = compute_multiframe_ego_motion_sensor(_img_blocks) or ""
+                            except Exception:
+                                optical_flow = ""
+                        # Second independent VLM eye (best-effort) for multi-frame or thin first-pass facts.
+                        _want_eye2 = (n_imgs >= 2) or (n_imgs == 1 and len(stage1_facts) < 220)
+                        if _want_eye2:
+                            try:
+                                _eye2_body = {
+                                    "model": "gemma4:e4b",
+                                    "messages": stage1_body["messages"],
+                                    "max_tokens": 700,
+                                    "temperature": 0.0,
+                                }
+                                c2e, ct2e, r2e = self._call_openai_compatible_and_adapt(
+                                    url=f"{self.megapc_url}/v1/chat/completions", model="gemma4:e4b",
+                                    api_key="ollama", api_shape="openai", clean_body=_eye2_body,
+                                    requested_model=requested_model, trace_id=trace_id, tier=plan["tier"], is_stream=False,
+                                )
+                                if c2e == 200:
+                                    _oai2 = json.loads(r2e.decode("utf-8"))
+                                    stage1_facts_eye2 = str(((_oai2.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+                            except Exception:
+                                stage1_facts_eye2 = ""
+                        if stage1_facts:
+                            stage2_prompt = build_visual_reasoning_prompt(
+                                prompt, stage1_facts, second_facts=stage1_facts_eye2, optical_flow=optical_flow,
+                            )
+                            stage2_body = {
+                                **clean_body,
+                                "messages": _msgs + [{"role": "user", "content": stage2_prompt}],
+                                "max_tokens": 2560,
+                                "thinking_budget": 1536,
+                                "separate_reasoning": False,
+                                "chat_template_kwargs": {**(clean_body.get("chat_template_kwargs") or {}), "enable_thinking": True},
+                            }
+                            c2, ct2, r2 = self._call_openai_compatible_and_adapt(
+                                url=f"{self.gpu0_url}/v1/chat/completions", model="Qwen4-35B-A3B", api_key=self.gpu0_token or "",
+                                api_shape=api_shape,
+                                clean_body=stage2_body,
+                                requested_model=requested_model, trace_id=trace_id, tier=plan["tier"], is_stream=False,
+                            )
+                            if c2 == 200:
+                                with self._lock:
+                                    self.stats["tier2_megapc_5090_vision"] += 1
+                                self._record_done(trace_id, requested_model, plan["tier"], f"megapc-5090/{plan['upstream_model']}", t0)
+                                cost_hdrs = self._compute_cost_overlay(plan["tier"], orig_in_tokens, preprocess_tokens_saved)
+                                return c2, ct2, r2, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": plan["tier"],
+                                                     "X-Fusen-Target-Model": f"megapc-5090/{plan['upstream_model']}", **cost_hdrs}
+                    except Exception:
+                        pass
                 v_model = plan["upstream_model"]
                 try:
                     code, ctype, raw = self._call_openai_compatible_and_adapt(
@@ -8537,6 +8702,294 @@ class FusenRouterEngine:
                 self.memo.put(prompt, txt, enforce_readonly=True, metadata={"model": "Qwen4-35B-A3B"})
         except Exception:
             pass
+
+    def _get_axon_pod(self) -> Any:
+        """Lazily construct the thread-safe shared AxonPod sandbox (imported once, guarded by lock)."""
+        if self._axon_pod is None:
+            with self._axon_pod_lock:
+                if self._axon_pod is None:
+                    from axon_pod_sandbox import AxonPod
+                    self._axon_pod = AxonPod("router_pod")
+        return self._axon_pod
+
+    def _run_system2_deliberative_choice(
+        self,
+        context: str,
+        question: str,
+        options: list[str],
+        images: list[Any] | None = None,
+    ) -> tuple[int, float, float, int]:
+        """System-2 selective deliberation: optional multimodal perception -> lettered option reasoning -> calibrated parse.
+
+        Returns ``(selected_idx, confidence, latency_ms, tokens_generated)``.
+        """
+        import time as _time
+
+        from decision_prm_engine import apply_decision_prm_enrichment, build_visual_reasoning_prompt, build_visual_perception_prompt
+        from decision_prm_engine import compute_multiframe_ego_motion_sensor
+
+        letters = "ABCDEFGHIJ"
+        valid_letters = letters[: len(options)]
+        clean_opts = [re.sub(r"^[A-J][\.\:\)]\s*", "", str(o).strip()) or str(o).strip() for o in options]
+        opt_txt = "\n".join(f"{ch}. {o}" for ch, o in zip(letters, clean_opts))
+        ctx_clean = str(context or "")[:60000]
+        if len(ctx_clean) > 8000 and "Document Context:" not in ctx_clean:
+            ctx_block = f"Document Context:\n{ctx_clean}\n\n"
+        elif ctx_clean:
+            ctx_block = f"{ctx_clean}\n\n"
+        else:
+            ctx_block = ""
+        q_and_opts = (
+            f"Question:\n{str(question or '')[:2000]}\n\nOptions:\n{opt_txt}\n\n"
+            "Respond concisely with your reasoning and end with: FINAL_ANSWER: <LETTER> (confidence: <0.00-1.00>)"
+        )
+        prompt = f"{ctx_block}{q_and_opts}"
+        t0 = _time.perf_counter()
+        img_blocks: list[dict[str, Any]] = []
+        if images:
+            for _im in images:
+                if isinstance(_im, dict) and _im.get("type") in ("image", "image_url", "input_image"):
+                    img_blocks.append(_im)
+                elif isinstance(_im, str):
+                    _url = _im if _im.startswith("data:") else f"data:image/png;base64,{_im}"
+                    img_blocks.append({"type": "image_url", "image_url": {"url": _url}})
+        if img_blocks:
+            try:
+                stage1_prompt = build_visual_perception_prompt(q_and_opts, len(img_blocks))
+                user_content: list[Any] = [{"type": "text", "text": stage1_prompt}] + img_blocks
+                msgs: list[Any] = [{"role": "user", "content": user_content}]
+                stage1_facts = ""
+                c_p, _ct, r_p = self._call_openai_compatible_and_adapt(
+                    url=f"{self.megapc_url}/v1/chat/completions", model=self.megapc_vision_model,
+                    api_key="ollama", api_shape="openai",
+                    clean_body={"model": self.megapc_vision_model, "messages": msgs, "max_tokens": 900, "temperature": 0.0},
+                    requested_model=self.megapc_vision_model, trace_id="system2_decision",
+                    tier="tier_2_megapc_5090_vision", is_stream=False,
+                )
+                if c_p == 200:
+                    try:
+                        _oai = json.loads(r_p.decode("utf-8"))
+                        stage1_facts = str(((_oai.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+                    except Exception:
+                        stage1_facts = ""
+                stage1_facts2 = ""
+                _of = ""
+                if len(img_blocks) >= 2:
+                    try:
+                        _of = compute_multiframe_ego_motion_sensor(img_blocks) or ""
+                    except Exception:
+                        _of = ""
+                if len(img_blocks) >= 2 or len(stage1_facts) < 220:
+                    try:
+                        c_e, _cte, r_e = self._call_openai_compatible_and_adapt(
+                            url=f"{self.megapc_url}/v1/chat/completions", model="gemma4:e4b",
+                            api_key="ollama", api_shape="openai",
+                            clean_body={"model": "gemma4:e4b", "messages": msgs, "max_tokens": 700, "temperature": 0.0},
+                            requested_model="gemma4:e4b", trace_id="system2_decision",
+                            tier="tier_2_megapc_5090_vision", is_stream=False,
+                        )
+                        if c_e == 200:
+                            _oai2 = json.loads(r_e.decode("utf-8"))
+                            stage1_facts2 = str(((_oai2.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+                    except Exception:
+                        stage1_facts2 = ""
+                if stage1_facts or stage1_facts2:
+                    prompt = build_visual_reasoning_prompt(
+                        q_and_opts, stage1_facts or stage1_facts2,
+                        second_facts=(stage1_facts2 if stage1_facts else ""),
+                        optical_flow=_of,
+                    )
+            except Exception:
+                prompt = apply_decision_prm_enrichment(prompt)[0]
+        else:
+            prompt = apply_decision_prm_enrichment(prompt)[0]
+
+        body = {
+            "model": "Qwen4-35B-A3B",
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 2560,
+            "temperature": 0.0,
+            "thinking_budget": 1280,
+            "separate_reasoning": False,
+            "chat_template_kwargs": {"enable_thinking": True},
+        }
+        lat_ms = 0.0
+        toks = 0
+        resp_txt = ""
+        try:
+            code, _ctype, raw = self._call_openai_compatible_and_adapt(
+                url=f"{self.gpu0_url}/v1/chat/completions", model="Qwen4-35B-A3B",
+                api_key=self.gpu0_token or "", api_shape="openai", clean_body=body,
+                requested_model="Qwen4-35B-A3B", trace_id="system2_decision",
+                tier="tier_2_5_prm_deliberation", is_stream=False,
+            )
+            if code == 200:
+                obj = json.loads(raw.decode("utf-8"))
+                choices = obj.get("choices") or []
+                msg = (choices[0].get("message") or {}) if choices else {}
+                resp_txt = str(msg.get("content") or msg.get("reasoning_content") or "")
+                toks = int((obj.get("usage") or {}).get("completion_tokens") or 0)
+        except Exception:
+            pass
+        lat_ms = round((_time.perf_counter() - t0) * 1000.0, 2)
+
+        idx2 = 0
+        conf2 = 0.5
+        try:
+            from decision_bench_eval import extract_choice_letter, extract_confidence
+            letter = extract_choice_letter(resp_txt, valid_letters=valid_letters)
+            if not letter:
+                m = re.search(r"FINAL_ANSWER\s*[:=]\s*\(?([A-J])\)?\b", resp_txt, re.IGNORECASE)
+                letter = (m.group(1).upper() if m and m.group(1).upper() in valid_letters else valid_letters[0])
+            idx2 = valid_letters.index(letter)
+            conf2 = extract_confidence(resp_txt, default=0.75)
+        except Exception:
+            idx2 = 0
+        return idx2, conf2, lat_ms, toks
+
+    def handle_prm_decision(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Debiased, PRM-enriched /v1/decision/decide routing (position debias, schema mask, K-aware calib)."""
+        from decision_prm_engine import debiased_choice_decide
+
+        def _raw_decide(context: str, question: str, options: list[str]) -> dict[str, Any]:
+            payload = {"kind": "choice", "context": context, "question": question, "options": options}
+            code, res = self.call_decision_backend("/decide", payload)
+            if code != 200 or not isinstance(res, dict):
+                return {"probs": [], "selected": "", "latency_ms": 0.0, "tokens_generated": 1}
+            return res
+
+        kind = str(body.get("kind") or "")
+        options = body.get("options") or []
+        images = body.get("images") if isinstance(body.get("images"), list) else []
+        if (
+            kind == "choice"
+            and not body.get("raw_bypass")
+            and isinstance(options, list)
+            and 2 <= len(options) <= 10
+        ):
+            # Explicit multimodal payload: always deliberate on Qwen-35B with vision + text.
+            if images:
+                try:
+                    idx2, conf2, lat_ms, toks = self._run_system2_deliberative_choice(
+                        str(body.get("context") or ""), str(body.get("question") or ""),
+                        [str(o) for o in options], images=images,
+                    )
+                    n = len(options)
+                    idx_safe = idx2 if 0 <= idx2 < n else 0
+                    c_clamped = max(1.0 / max(1, n), min(0.99, float(conf2)))
+                    rem = (1.0 - c_clamped) / max(1, n - 1)
+                    probs = [round(c_clamped if i == idx_safe else rem, 6) for i in range(n)]
+                    return 200, {
+                        "ok": True,
+                        "selected_idx": idx_safe,
+                        "selected": str(options[idx_safe]),
+                        "confidence": round(c_clamped, 5),
+                        "probs": {str(options[i]): probs[i] for i in range(n)},
+                        "probs_list": probs,
+                        "system2_escalated": True,
+                        "debiased": True,
+                        "latency_ms": lat_ms,
+                        "tokens_generated": toks,
+                    }
+                except Exception:
+                    pass
+            # Text-only choice: System-1 fast debiased path with selective System-2 escalation.
+            if 2 <= len(options) <= 8:
+                try:
+                    out = debiased_choice_decide(
+                        _raw_decide,
+                        str(body.get("context") or ""),
+                        str(body.get("question") or ""),
+                        [str(o) for o in options],
+                        tools_list=body.get("tools"),
+                    )
+                    context_s = str(body.get("context") or "")
+                    probs_list = out.get("probs_list") or []
+                    top1 = max(probs_list) if probs_list else 0.0
+                    srt = sorted(probs_list, reverse=True)
+                    margin = (srt[0] - srt[1]) if len(srt) >= 2 else 1.0
+                    schema_sig = str(out.get("schema_signal") or "neutral")
+                    escalate = (len(context_s) > 3500) or (top1 < 0.72) or (margin < 0.30)
+                    if (
+                        escalate
+                        and schema_sig in ("tool_call_valid", "missing_tool", "missing_required_info")
+                        and top1 >= 0.78
+                    ):
+                        escalate = False
+                    if escalate:
+                        idx2, conf2, lat2, toks2 = self._run_system2_deliberative_choice(
+                            context_s, str(body.get("question") or ""), [str(o) for o in options], images=None,
+                        )
+                        n = len(options)
+                        if 0 <= idx2 < n:
+                            c2_clamped = max(1.0 / max(1, n), min(0.99, float(conf2)))
+                            rem2 = (1.0 - c2_clamped) / max(1, n - 1)
+                            p_sys2 = [c2_clamped if i == idx2 else rem2 for i in range(n)]
+                            base = probs_list if len(probs_list) == n else [1.0 / n] * n
+                            p_fused = [round(0.82 * a + 0.18 * b, 6) for a, b in zip(p_sys2, base)]
+                            tot = sum(p_fused) or 1.0
+                            p_fused = [round(p / tot, 6) for p in p_fused]
+                            best = max(range(n), key=lambda i: p_fused[i])
+                            # Bayes-optimal calibrated abstention gate: when the option set contains
+                            # an explicit "I do not know / abstain" choice and the fused top-1
+                            # confidence is low (< 0.55), abstain instead of incurring -1 penalty.
+                            _abs_idx = next(
+                                (i for i, o in enumerate(options)
+                                 if isinstance(o, str) and ("i do not know" in o.lower() or o.lower().strip() == "abstain")),
+                                -1,
+                            )
+                            if _abs_idx >= 0 and best != _abs_idx and float(p_fused[best]) < 0.55:
+                                best = _abs_idx
+                            return 200, {
+                                "ok": True,
+                                "selected_idx": best,
+                                "selected": str(options[best]),
+                                "confidence": round(float(p_fused[best]), 5),
+                                "probs": {str(options[i]): p_fused[i] for i in range(n)},
+                                "probs_list": p_fused,
+                                "system2_escalated": True,
+                                "debiased": True,
+                                "latency_ms": round(float(out.get("latency_ms") or 0.0) + lat2, 2),
+                                "tokens_generated": int(out.get("tokens_generated") or 1) + toks2,
+                                **({k: out[k] for k in ("excluded_indices", "schema_signal") if k in out}),
+                            }
+                    return 200, {"ok": True, **out}
+                except Exception:
+                    pass
+        code, res = self.call_decision_backend("/decide", body)
+        return code, res
+
+    def handle_axon_pod(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        """Capability-scoped AxonPod sandbox dispatch: exec_wasm/js/python + VFS snapshot/rollback/diff/export."""
+        pod = self._get_axon_pod()
+        action = str(body.get("action") or "").strip().lower()
+        try:
+            with self._axon_pod_lock:
+                if action == "exec_wasm":
+                    res = pod.run_wat_or_wasm(str(body.get("wat_or_wasm") or ""), fuel=int(body.get("fuel", pod.policy.default_fuel)))
+                elif action == "exec_js":
+                    res = pod.run_js(str(body.get("code") or ""))
+                elif action == "exec_python":
+                    res = pod.run_python(str(body.get("code") or ""))
+                elif action == "write_file":
+                    res = pod.vfs.write_file(str(body.get("path") or ""), str(body.get("data") or ""))
+                elif action == "read_file":
+                    res = {"ok": True, "content": pod.vfs.read_file(str(body.get("path") or ""))}
+                elif action == "snapshot":
+                    snap_id = pod.vfs.snapshot(str(body.get("label") or ""))
+                    res = {"ok": True, "snap_id": snap_id}
+                elif action == "rollback":
+                    res = pod.vfs.rollback(str(body.get("snap_id") or ""))
+                elif action == "diff":
+                    res = pod.vfs.diff(str(body.get("snap_a") or ""), (str(body.get("snap_b")) if body.get("snap_b") else None))
+                elif action == "export_html":
+                    html = pod.export_browser_pod_html(str(body.get("title") or "Axon Pod"), str(body.get("code") or ""))
+                    res = {"ok": True, "html": html, "bytes": len(html)}
+                else:
+                    return 400, {"ok": False, "error": f"unknown axon pod action: {action!r}"}
+            return 200 if res.get("ok", True) else 400, res
+        except Exception as exc:
+            return 400, {"ok": False, "error": str(exc)}
 
     def call_decision_backend(self, path: str, body: dict[str, Any], timeout_s: float = 60.0) -> tuple[int, dict[str, Any]]:
         """Call warm GPU 0 `fusen-decision` backend (`:18495/decide`, `/decide_batch`, `/decide_multihead`, `/calibrate_rlcd`, `/train_rlcd_lora`) via #133 keep-alive pool."""
@@ -12762,12 +13215,25 @@ def make_handler(engine: FusenRouterEngine):
                     self._send_json(500, {"ok": False, "error": str(exc)})
                 return
 
-            if _post_path in ("/v1/brain/cockpit", "/v1/brain/memory", "/v1/brain/taste", "/v1/brain/event", "/v1/brain/experiment"):
+            if _post_path == "/v1/decision/decide":
+                body, err_code = self._read_json_body(max_bytes=24_000_000)
+                if err_code != 200:
+                    self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                    return
+                code, res = engine.handle_prm_decision(body if isinstance(body, dict) else {})
+                self._send_json(code, res)
+                return
+
+            if _post_path in ("/v1/brain/cockpit", "/v1/brain/memory", "/v1/brain/taste", "/v1/brain/event", "/v1/brain/experiment", "/v1/brain/pod"):
                 body, err_code = self._read_json_body()
                 if err_code != 200:
                     self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
                     return
                 try:
+                    if _post_path == "/v1/brain/pod":
+                        res_code, res = engine.handle_axon_pod(body if isinstance(body, dict) else {})
+                        self._send_json(res_code, res)
+                        return
                     if _post_path == "/v1/brain/cockpit":
                         from brain_evolution_loop import build_brain_cockpit_snapshot as _bcs
                         res = _bcs()
