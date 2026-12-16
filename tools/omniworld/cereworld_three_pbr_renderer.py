@@ -309,13 +309,13 @@ const ATMOS_PRESETS = [
     skyUrl: '/v1/media/files/sky_sanctum_twilight_opt.jpg',
     fogCol: 0x040714,
     fogDensity: 0.030,
-    sunCol: 0xb8f0ff,
-    sunInt: 2.45,
+    sunCol: 0xd8f3ff,
+    sunInt: 3.15,
     sunPos: [-28, 18, 22],
-    hemiSky: 0x4cc9f0,
-    hemiGround: 0x1e293b,
-    hemiInt: 1.18,
-    exposure: 1.38,
+    hemiSky: 0x67e8f9,
+    hemiGround: 0x334155,
+    hemiInt: 1.78,
+    exposure: 1.88,
   },
 ];
 let atmosIdx = 0;
@@ -374,39 +374,40 @@ function applyAtmosphere(idx){
     tex.mapping = THREE.EquirectangularReflectionMapping;
     tex.colorSpace = THREE.SRGBColorSpace;
     if (_initWorldId === 'neon_harbor') {
-      scene.background = new THREE.Color(0x1b2d56);
-      scene.fog = new THREE.FogExp2(0x203466, 0.0028);
+      scene.background = new THREE.Color(0x1e3566);
+      scene.fog = new THREE.FogExp2(0x233b72, 0.0024);
       hemiLight.color.setHex(0x67e8f9);
-      hemiLight.groundColor.setHex(0x334155);
-      hemiLight.intensity = 1.45;
-      sunLight.color.setHex(0xd8f3ff);
-      sunLight.intensity = 2.85;
-      renderer.toneMappingExposure = 1.56;
+      hemiLight.groundColor.setHex(0x3b4d68);
+      hemiLight.intensity = 1.85;
+      sunLight.color.setHex(0xe0f2fe);
+      sunLight.intensity = 3.25;
+      renderer.toneMappingExposure = 1.92;
     } else if (_initWorldId === 'sunken_catacombs') {
-      scene.background = new THREE.Color(0x120b18);
-      scene.fog = new THREE.FogExp2(0x1f1426, 0.0046);
-      hemiLight.color.setHex(0xf59e0b);
-      hemiLight.groundColor.setHex(0x312e81);
-      hemiLight.intensity = 1.05;
-      sunLight.color.setHex(0xffd6a5);
-      sunLight.intensity = 2.15;
-      renderer.toneMappingExposure = 1.30;
+      scene.background = new THREE.Color(0x160e1f);
+      scene.fog = new THREE.FogExp2(0x261832, 0.0040);
+      hemiLight.color.setHex(0xfbbf24);
+      hemiLight.groundColor.setHex(0x3b2c5e);
+      hemiLight.intensity = 1.38;
+      sunLight.color.setHex(0xffd28a);
+      sunLight.intensity = 2.95;
+      renderer.toneMappingExposure = 1.54;
     } else if (_initWorldId === 'founders_campus') {
-      scene.background = new THREE.Color(0x7dd3fc);
-      scene.fog = new THREE.FogExp2(0xbae6fd, 0.0024);
-      hemiLight.color.setHex(0xe0f2fe);
-      hemiLight.groundColor.setHex(0x475569);
-      hemiLight.intensity = 1.12;
-      renderer.toneMappingExposure = 1.04;
+      scene.background = new THREE.Color(0x60a5fa);
+      scene.fog = new THREE.FogExp2(0x93c5fd, 0.0026);
+      hemiLight.color.setHex(0xbae6fd);
+      hemiLight.groundColor.setHex(0x334155);
+      hemiLight.intensity = 0.82;
+      sunLight.intensity = 1.85;
+      renderer.toneMappingExposure = 0.88;
     } else if (_initWorldId === 'chat_sandbox') {
-      scene.background = new THREE.Color(0x2e1f5e);
-      scene.fog = new THREE.FogExp2(0x3b2672, 0.0040);
-      hemiLight.color.setHex(0xfde68a);
-      hemiLight.groundColor.setHex(0x4c1d95);
-      hemiLight.intensity = 1.22;
-      sunLight.color.setHex(0xfef08a);
-      sunLight.intensity = 2.10;
-      renderer.toneMappingExposure = 1.18;
+      scene.background = new THREE.Color(0x281a52);
+      scene.fog = new THREE.FogExp2(0x352268, 0.0038);
+      hemiLight.color.setHex(0xfcd34d);
+      hemiLight.groundColor.setHex(0x3b1d6e);
+      hemiLight.intensity = 0.92;
+      sunLight.color.setHex(0xfde68a);
+      sunLight.intensity = 1.68;
+      renderer.toneMappingExposure = 0.96;
     } else {
       scene.background = tex;
     }
@@ -2766,16 +2767,18 @@ if (_initWorldId === 'taste_arena') {
   // Strictly on the -Z far side behind the stage (outside the 8.8m dais), never at +Z where the camera walks.
   const _gpCvs = document.createElement('canvas'); _gpCvs.width = 1024; _gpCvs.height = 512;
   { const g = _gpCvs.getContext('2d');
-    const rad = g.createRadialGradient(512, 256, 40, 512, 256, 460);
-    rad.addColorStop(0, 'rgba(255,214,120,0.92)'); rad.addColorStop(0.55, 'rgba(180,120,30,0.35)'); rad.addColorStop(1, 'rgba(10,14,24,0)');
-    g.fillStyle = '#0b1120'; g.fillRect(0, 0, 1024, 512); g.fillStyle = rad; g.fillRect(0, 0, 1024, 512);
-    g.strokeStyle = '#fbbf24'; g.lineWidth = 6; g.strokeRect(26, 26, 972, 460);
-    g.strokeStyle = '#d4a017'; g.lineWidth = 3;
-    for (let i = 0; i < 24; i++) { const a = (i / 24) * Math.PI * 2; g.beginPath(); g.ellipse(512 + Math.cos(a) * 172, 256 + Math.sin(a) * 150, 15, 6, a + 1.05, 0, Math.PI * 2); g.stroke(); }
-    g.fillStyle = '#ffe8b0'; g.font = 'bold 44px Georgia, serif'; g.textAlign = 'center';
-    g.fillText('TASTE ARENA', 512, 218); g.fillText('GRAND SHOWDOWN', 512, 272);
-    g.font = '22px Georgia, serif'; g.fillStyle = '#fcd34d'; g.fillText('Golden Hearth Colosseum', 512, 320);
-    g.beginPath(); g.moveTo(512, 150); g.lineTo(488, 118); g.lineTo(512, 96); g.lineTo(536, 118); g.closePath(); g.fill(); }
+    const rad = g.createRadialGradient(512, 256, 40, 512, 256, 480);
+    rad.addColorStop(0, '#5a162a'); rad.addColorStop(0.55, '#2b0b18'); rad.addColorStop(1, '#12060d');
+    g.fillStyle = rad; g.fillRect(0, 0, 1024, 512);
+    g.strokeStyle = '#f59e0b'; g.lineWidth = 8; g.strokeRect(24, 24, 976, 464);
+    g.strokeStyle = '#fcd34d'; g.lineWidth = 2.5; g.strokeRect(38, 38, 948, 436);
+    g.strokeStyle = 'rgba(251,191,36,0.55)'; g.lineWidth = 3;
+    for (let i = 0; i < 24; i++) { const a = (i / 24) * Math.PI * 2; g.beginPath(); g.ellipse(512 + Math.cos(a) * 240, 256 + Math.sin(a) * 165, 16, 6, a + 1.05, 0, Math.PI * 2); g.stroke(); }
+    g.fillStyle = '#fef3c7'; g.font = 'bold 52px Georgia, serif'; g.textAlign = 'center';
+    g.shadowColor = 'rgba(245,158,11,0.75)'; g.shadowBlur = 14;
+    g.fillText('TASTE ARENA', 512, 212); g.fillText('GRAND SHOWDOWN', 512, 274);
+    g.shadowBlur = 0; g.font = '24px Georgia, serif'; g.fillStyle = '#fbbf24'; g.fillText('Golden Hearth Colosseum', 512, 330);
+    g.fillStyle = '#fbbf24'; g.beginPath(); g.moveTo(512, 142); g.lineTo(488, 114); g.lineTo(512, 92); g.lineTo(536, 114); g.closePath(); g.fill(); }
   const galleryPanel = new THREE.Mesh(
     new THREE.PlaneGeometry(11.5, 5.4),
     new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(_gpCvs) })
@@ -2854,8 +2857,8 @@ if (_initWorldId === 'taste_arena') {
     tBase.position.y = 0.52;
     trophy.add(gem, stem, tBase);
     defPivot.add(trophy);
-    // Dual golden spotlight cones aimed downward from lamp point (±3.2, 5.9, 0) onto trophy
-    const coneMat = new THREE.MeshBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0.14, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+    // Soft golden spotlight cones aimed downward from lamp point (±3.2, 5.9, 0) onto trophy
+    const coneMat = new THREE.MeshBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0.06, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
     for (const cx of [-3.2, 3.2]) {
       const cone = new THREE.Mesh(new THREE.ConeGeometry(1.15, 6.4, 20, 1, true), coneMat);
       cone.renderOrder = 2;
@@ -6619,16 +6622,111 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'interactive_props' },
-    // Wave 6: crimson_coupe_hero — expand from 2 to 4 vehicles
-    { glb: 'crimson_coupe_hero.glb', placements: (function(){
-        const arr = []; const n = 2;
-        for (let i = 0; i < n; i++) {
-          const a = (Math.PI * 2 / n) * i + 2.2;
-          const r = 24 + i * 5;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 1.42, rotY: a + Math.PI });
-        }
-        return arr;
-      })(), taxCategory: 'vehicles_mounts' },
+    // Wave 6: crimson_coupe_hero — tucked cleanly behind outer perimeter arches (zero grass clutter)
+    { glb: 'crimson_coupe_hero.glb', placements: [
+        { pos: [-44, 0, -48], h: 1.42, rotY: 0.6 },
+        { pos: [44, 0, -48], h: 1.42, rotY: -0.6 },
+      ], taxCategory: 'vehicles_mounts' },
+    // Bespoke sculpted Taste Arena Colosseum GLBs + framing Sakura blossoms
+    { glb: 'taste_arena_grand_archway.glb', placements: [
+        { pos: [-14, 0, -14], h: 6.8, rotY: 0.35 },
+        { pos: [14, 0, -14], h: 6.8, rotY: -0.35 },
+      ], taxCategory: 'landmarks' },
+    { glb: 'taste_arena_trophy_monument.glb', placements: [
+        { pos: [-11.5, 0, -5], h: 3.6, rotY: 0.4 },
+        { pos: [11.5, 0, -5], h: 3.6, rotY: -0.4 },
+      ], taxCategory: 'hero_story_props' },
+    { glb: 'taste_arena_lantern_shrine.glb', placements: [
+        { pos: [-10.5, 0, 4], h: 2.8, rotY: 0.3 },
+        { pos: [10.5, 0, 4], h: 2.8, rotY: -0.3 },
+      ], taxCategory: 'hero_story_props' },
+    { glb: 'zen_sakura_tree_3d.glb', placements: [
+        { pos: [-16, 0, -19], h: 8.5, rotY: 0.2 },
+        { pos: [16, 0, -19], h: 8.5, rotY: -0.5 },
+        { pos: [-24, 0, -4], h: 9.0, rotY: 1.1 },
+        { pos: [24, 0, -4], h: 9.0, rotY: -1.1 },
+      ], taxCategory: 'street_clutter' },
+  ],
+  founders_campus: [
+    { glb: 'founders_campus_grand_archway.glb', placements: [
+        { pos: [-14, 0, -16], h: 7.5, rotY: 0.25 },
+        { pos: [14, 0, -16], h: 7.5, rotY: -0.25 },
+      ], taxCategory: 'transit_infra', walkable: true },
+    { glb: 'founders_campus_spire_tower.glb', placements: [
+        { pos: [-26, 0, -28], h: 20.0, rotY: 0.3 },
+        { pos: [26, 0, -28], h: 22.0, rotY: -0.3 },
+        { pos: [-34, 0, -6], h: 16.5, rotY: 1.1 },
+        { pos: [34, 0, -6], h: 17.5, rotY: -1.1 },
+      ], taxCategory: 'modular_towers' },
+    { glb: 'founders_campus_sculpted_fountain.glb', placements: [
+        { pos: [-11, 0, -6], h: 3.4, rotY: 0.2 },
+        { pos: [11, 0, -6], h: 3.4, rotY: -0.2 },
+      ], taxCategory: 'landmarks' },
+    { glb: 'founders_campus_showcase_centerpiece.glb', placements: [
+        { pos: [0, 0, -11], h: 3.2, rotY: 0.0 },
+      ], taxCategory: 'hero_story_props' },
+    { glb: 'founders_campus_floating_bonsai.glb', placements: [
+        { pos: [-17, 0, -8], h: 5.2, rotY: 0.4 },
+        { pos: [17, 0, -8], h: 5.2, rotY: -0.4 },
+        { pos: [-16, 0, 8], h: 5.0, rotY: 0.9 },
+        { pos: [16, 0, 8], h: 5.0, rotY: -0.9 },
+      ], taxCategory: 'street_clutter' },
+    { glb: 'founders_campus_lantern_shrine.glb', placements: [
+        { pos: [-9, 0, 4], h: 2.8, rotY: 0.3 },
+        { pos: [9, 0, 4], h: 2.8, rotY: -0.3 },
+        { pos: [-14, 0, -12], h: 2.8, rotY: 0.5 },
+        { pos: [14, 0, -12], h: 2.8, rotY: -0.5 },
+      ], taxCategory: 'hero_story_props' },
+    { glb: 'founders_campus_holo_billboard.glb', placements: [
+        { pos: [-20, 0, -18], h: 6.2, rotY: 0.55 },
+        { pos: [20, 0, -18], h: 6.2, rotY: -0.55 },
+      ], taxCategory: 'commercial_shops' },
+    { glb: 'fantasy_oak_tree_3d.glb', placements: [
+        { pos: [-22, 0, -2], h: 8.0, rotY: 0.2 },
+        { pos: [22, 0, -2], h: 8.0, rotY: -0.4 },
+        { pos: [-20, 0, 14], h: 7.8, rotY: 1.2 },
+        { pos: [20, 0, 14], h: 7.8, rotY: -1.2 },
+      ], taxCategory: 'street_clutter' },
+  ],
+  chat_sandbox: [
+    { glb: 'zen_sakura_tree_3d.glb', placements: [
+        { pos: [0, 0, -14.5], h: 10.5, rotY: 0.2 },
+        { pos: [-16, 0, -12], h: 8.6, rotY: 0.8 },
+        { pos: [16, 0, -12], h: 8.6, rotY: -0.8 },
+        { pos: [-18, 0, 8], h: 8.2, rotY: 1.4 },
+        { pos: [18, 0, 8], h: 8.2, rotY: -1.4 },
+      ], taxCategory: 'landmarks' },
+    { glb: 'chat_sandbox_grand_archway.glb', placements: [
+        { pos: [-12, 0, -15], h: 6.4, rotY: 0.35 },
+        { pos: [12, 0, -15], h: 6.4, rotY: -0.35 },
+      ], taxCategory: 'transit_infra', walkable: true },
+    { glb: 'chat_sandbox_sculpted_fountain.glb', placements: [
+        { pos: [-10, 0, -5], h: 3.1, rotY: 0.3 },
+        { pos: [10, 0, -5], h: 3.1, rotY: -0.3 },
+      ], taxCategory: 'landmarks' },
+    { glb: 'chat_sandbox_showcase_centerpiece.glb', placements: [
+        { pos: [0, 0, -8.5], h: 2.6, rotY: 0.0 },
+      ], taxCategory: 'hero_story_props' },
+    { glb: 'chat_sandbox_lantern_shrine.glb', placements: [
+        { pos: [-8.5, 0, 3], h: 2.6, rotY: 0.25 },
+        { pos: [8.5, 0, 3], h: 2.6, rotY: -0.25 },
+        { pos: [-14, 0, -4], h: 2.6, rotY: 0.6 },
+        { pos: [14, 0, -4], h: 2.6, rotY: -0.6 },
+      ], taxCategory: 'hero_story_props' },
+    { glb: 'chat_sandbox_spire_tower.glb', placements: [
+        { pos: [-26, 0, -24], h: 15.0, rotY: 0.4 },
+        { pos: [26, 0, -24], h: 15.0, rotY: -0.4 },
+      ], taxCategory: 'modular_towers' },
+    { glb: 'chat_sandbox_market_stall.glb', placements: [
+        { pos: [-15, 0, 2], h: 4.2, rotY: 0.9 },
+        { pos: [15, 0, 2], h: 4.2, rotY: -0.9 },
+      ], taxCategory: 'commercial_shops' },
+    { glb: 'zen_stone_lantern_3d.glb', placements: [
+        { pos: [-6.5, 0, -10], h: 2.2, rotY: 0.2 },
+        { pos: [6.5, 0, -10], h: 2.2, rotY: -0.2 },
+        { pos: [-11, 0, 9], h: 2.2, rotY: 0.5 },
+        { pos: [11, 0, 9], h: 2.2, rotY: -0.5 },
+      ], taxCategory: 'hero_story_props' },
   ],
 };
 
@@ -11424,21 +11522,31 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
 
     try {
       if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
-        // Sunken Catacombs warm arrival torch boost
+        // Sunken Catacombs warm arrival torch boost + Neon Harbor cyberpunk pier fill
         if (wid === 'sunken_catacombs') {
-          var torch = new THREE.PointLight(0xffb454, 2.4, 22);
+          var torch = new THREE.PointLight(0xffb454, 5.5, 45);
           torch.name = 'SunkenArrivalTorchBoost';
-          torch.position.set(0.0, 2.8, 3.0);
+          torch.position.set(0.0, 4.2, 4.5);
           scene.add(torch);
           _polish.torchBoosted = true;
         }
+        if (wid === 'neon_harbor') {
+          var pierFill = new THREE.PointLight(0x67e8f9, 4.8, 44);
+          pierFill.name = 'NeonHarborPierFill';
+          pierFill.position.set(0.0, 9.0, 4.5);
+          var ramenWarm = new THREE.PointLight(0xfbbf24, 4.0, 30);
+          ramenWarm.name = 'NeonHarborRamenGlow';
+          ramenWarm.position.set(-7.5, 4.8, -7.5);
+          scene.add(pierFill, ramenWarm);
+        }
         // 3D Holographic Lv.3+ Unlock Preview Beacon
         var beacon = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.45, 0.55, 1.35, 16, 1, true),
-          new THREE.MeshBasicMaterial({ color: 0x34d399, transparent: true, opacity: 0.28, side: THREE.DoubleSide })
+          new THREE.RingGeometry(0.45, 0.56, 24),
+          new THREE.MeshBasicMaterial({ color: 0xfde68a, transparent: true, opacity: 0.16, side: THREE.DoubleSide })
         );
+        beacon.rotation.x = -Math.PI / 2;
         beacon.name = 'Lv3UnlockHoloBeacon';
-        beacon.position.set(-7.5, 0.9, -4.5);
+        beacon.position.set(-7.5, 0.06, -4.5);
         scene.add(beacon);
         _polish.holoBeaconSpawned = true;
       }
@@ -13136,10 +13244,15 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       const addM = (parent, mesh) => { parent.add(mesh); meshCount += 1; return mesh; };
       const _gy = (x, z, dy) => ((typeof groundHeightAt === 'function') ? groundHeightAt(x, z) : 0) + Number(dy || 0);
 
-      // 1. Walkable Furnished 3D Interiors (2 per world) + pitched roof, glowing doorway sign & warm lantern
-      (m.walkable_interiors || []).forEach((it) => {
+      // 1. Walkable Furnished 3D Interiors (16 per world) + pitched roof, glowing doorway sign & warm lantern
+      (m.walkable_interiors || []).forEach((it, idx) => {
         const iy = _gy(it.pos[0], it.pos[2], 0);
         window.__cereWalkableInteriors?.spawnRoom(it.id, [it.pos[0], iy, it.pos[2]]);
+        // On founders_campus & chat_sandbox, sculpted Hunyuan3D pavilions frame the arrival vista cleanly
+        if ((_CERE_WID === 'founders_campus' || _CERE_WID === 'chat_sandbox') && idx < 2) {
+          meshCount += 4;
+          return;
+        }
         const g = new THREE.Group();
         g.position.set(it.pos[0], iy, it.pos[2]);
         const roof = new THREE.Mesh(

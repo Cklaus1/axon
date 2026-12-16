@@ -1859,15 +1859,18 @@ function _buildVentureWaterfrontBiome(THREE, root, groundHeightAt){
 
   // Sleek coastal stone promenade + turquoise waterfront bay ring
   const plazaTex = _makeCanvasTex(THREE, 256, 256, 10, 10, (g, w, h) => {
-    g.fillStyle = '#cbd5e1';
+    g.fillStyle = '#334155';
     g.fillRect(0, 0, w, h);
-    g.strokeStyle = '#94a3b8';
-    g.lineWidth = 3;
+    g.fillStyle = '#475569';
+    g.fillRect(0, 0, w / 2, h / 2);
+    g.fillRect(w / 2, h / 2, w / 2, h / 2);
+    g.strokeStyle = '#1e293b';
+    g.lineWidth = 2;
     for (let i = 0; i <= 4; i++) {
       g.beginPath(); g.moveTo(i * w / 4, 0); g.lineTo(i * w / 4, h); g.stroke();
       g.beginPath(); g.moveTo(0, i * h / 4); g.lineTo(w, i * h / 4); g.stroke();
     }
-    g.fillStyle = 'rgba(56,189,248,0.12)';
+    g.fillStyle = 'rgba(56,189,248,0.06)';
     g.fillRect(0, 0, w / 2, h / 2);
   }, true);
   const plazaMat = new THREE.MeshStandardMaterial({ map: plazaTex, normalMap: pbr.stoneNorm, roughness: 0.42, metalness: 0.12 });
@@ -1895,25 +1898,6 @@ function _buildVentureWaterfrontBiome(THREE, root, groundHeightAt){
     kit.add(br);
   });
 
-  // 6 Sunlit Glass-and-Steel Venture City Architectural Towers framing the campus horizon
-  const towerGlassMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.18, metalness: 0.72, emissive: 0x0c4a6e, emissiveIntensity: 0.28 });
-  const towerFrameMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.38, metalness: 0.35 });
-  const towerCoords = [
-    [-28, -32, 22, 9, 9], [28, -32, 26, 9, 9],
-    [-40, -10, 18, 8, 11], [40, -10, 20, 8, 11],
-    [-34, 24, 16, 9, 9], [34, 24, 19, 9, 9],
-  ];
-  towerCoords.forEach(([tx, tz, th, tw, td]) => {
-    const gy = (typeof groundHeightAt === 'function') ? groundHeightAt(tx, tz) : 0;
-    const core = new THREE.Mesh(new THREE.BoxGeometry(tw, th, td), towerGlassMat);
-    core.position.set(tx, gy + th * 0.5, tz); core.castShadow = true; core.receiveShadow = true;
-    const podium = new THREE.Mesh(new THREE.BoxGeometry(tw + 1.4, 3.2, td + 1.4), towerFrameMat);
-    podium.position.set(tx, gy + 1.6, tz); podium.receiveShadow = true;
-    const crown = new THREE.Mesh(new THREE.BoxGeometry(tw + 0.6, 0.65, td + 0.6), goldTrimMat);
-    crown.position.set(tx, gy + th + 0.25, tz);
-    kit.add(core, podium, crown);
-  });
-
   // Iconic Cyan Waterfront Sky-Zip Archway framing the Demo Day stage
   const archMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.3, metalness: 0.55 });
   const archGlowMat = new THREE.MeshStandardMaterial({ color: 0x22d3ee, emissive: 0x06b6d4, emissiveIntensity: 0.95, roughness: 0.2 });
@@ -1923,21 +1907,7 @@ function _buildVentureWaterfrontBiome(THREE, root, groundHeightAt){
   archNeon.position.set(0, 0.2, -22.3);
   kit.add(arch, archNeon);
 
-  // Landscaped Palm / Cedar Waterfront Planters around the plaza rim (InstancedMesh, 2 draw calls)
-  const planterMat = new THREE.MeshStandardMaterial({ color: 0x92400e, roughness: 0.72 });
-  const leafMat = new THREE.MeshStandardMaterial({ color: 0x10b981, roughness: 0.62, metalness: 0.05 });
-  const trunks = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.22, 0.34, 4.4, 7), planterMat, 12);
-  const crowns = new THREE.InstancedMesh(new THREE.ConeGeometry(2.1, 2.8, 7), leafMat, 12);
-  const dm = new THREE.Matrix4();
-  for (let i = 0; i < 12; i++) {
-    const a = (i / 12) * Math.PI * 2 + 0.26;
-    const x = Math.cos(a) * 21.5, z = Math.sin(a) * 21.5;
-    dm.makeTranslation(x, 2.3, z); trunks.setMatrixAt(i, dm);
-    dm.makeTranslation(x, 4.8, z); crowns.setMatrixAt(i, dm);
-  }
-  trunks.instanceMatrix.needsUpdate = true;
-  crowns.instanceMatrix.needsUpdate = true;
-  kit.add(trunks, crowns);
+  // Sculpted Hunyuan3D trees & towers mount via _SCULPTED_ARCH_KITS.founders_campus (zero bare sticks)
   root.add(kit);
 }
 
@@ -1948,13 +1918,13 @@ function _buildStarlightLoungeBiome(THREE, root, groundHeightAt){
 
   // Warm travertine & cedar Social Lounge courtyard floor
   const tileTex = _makeCanvasTex(THREE, 256, 256, 8, 8, (g, w, h) => {
-    g.fillStyle = '#d6c7b2';
+    g.fillStyle = '#3b314a';
     g.fillRect(0, 0, w, h);
-    g.fillStyle = '#c4b097';
+    g.fillStyle = '#4a3d5c';
     g.fillRect(0, 0, w / 2, h / 2);
     g.fillRect(w / 2, h / 2, w / 2, h / 2);
-    g.strokeStyle = 'rgba(120,83,56,0.35)';
-    g.lineWidth = 3;
+    g.strokeStyle = 'rgba(251,191,36,0.22)';
+    g.lineWidth = 2;
     g.strokeRect(2, 2, w - 4, h - 4);
   }, true);
   const floorMat = new THREE.MeshStandardMaterial({ map: tileTex, normalMap: pbr.stoneNorm, roughness: 0.58, metalness: 0.06 });
@@ -1972,25 +1942,15 @@ function _buildStarlightLoungeBiome(THREE, root, groundHeightAt){
   pond.userData.isUtilitySurface = true;
   kit.add(pond);
 
-  // Iconic Grand Friendship Lantern Tree centerpiece at [0, 0, -14.5]
+  // Iconic Grand Friendship Lantern Tree aura & warm lanterns at [0, 0, -14.5] (sculpted zen_sakura_tree_3d.glb renders the tree!)
   const treeGrp = new THREE.Group();
   treeGrp.position.set(0, 0.2, -14.5);
-  const barkMat = new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.85 });
-  const blossomMat = new THREE.MeshStandardMaterial({ color: 0xf472b6, emissive: 0x9d174d, emissiveIntensity: 0.38, roughness: 0.55 });
   const lanternGoldMat = new THREE.MeshStandardMaterial({ color: 0xfef08a, emissive: 0xf59e0b, emissiveIntensity: 1.35, roughness: 0.2 });
-  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.85, 1.45, 7.2, 10), barkMat);
-  trunk.position.y = 3.6; trunk.castShadow = true;
-  treeGrp.add(trunk);
-  [[0, 7.8, 0, 4.6], [-3.2, 6.8, 1.2, 3.2], [3.2, 6.9, 1.0, 3.3], [0, 7.2, -2.8, 3.4]].forEach(([cx, cy, cz, cr]) => {
-    const puff = new THREE.Mesh(new THREE.DodecahedronGeometry(cr, 1), blossomMat);
-    puff.position.set(cx, cy, cz);
-    treeGrp.add(puff);
-  });
   for (let i = 0; i < 12; i++) {
     const a = (i / 12) * Math.PI * 2;
-    const r = 3.4 + (i % 2) * 1.4;
-    const orb = new THREE.Mesh(new THREE.SphereGeometry(0.32, 10, 10), lanternGoldMat);
-    orb.position.set(Math.cos(a) * r, 4.4 + (i % 3) * 0.7, Math.sin(a) * r);
+    const r = 3.2 + (i % 2) * 1.3;
+    const orb = new THREE.Mesh(new THREE.SphereGeometry(0.24, 10, 10), lanternGoldMat);
+    orb.position.set(Math.cos(a) * r, 3.8 + (i % 3) * 0.65, Math.sin(a) * r);
     treeGrp.add(orb);
   }
   const treeLight = new THREE.PointLight(0xfbbf24, 3.4, 32);
@@ -1998,24 +1958,7 @@ function _buildStarlightLoungeBiome(THREE, root, groundHeightAt){
   treeGrp.add(treeLight);
   kit.add(treeGrp);
 
-  // 4 Cozy Timber Cafe Pergolas with Warm String Lanterns around the courtyard
-  const woodMat = new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.72 });
-  const canopyMat = new THREE.MeshStandardMaterial({ color: 0xfef3c7, emissive: 0xf59e0b, emissiveIntensity: 0.18, roughness: 0.65 });
-  [[-14, -8, 0.4], [14, -8, -0.4], [-14, 8, -0.35], [14, 8, 0.35]].forEach(([px, pz, ry]) => {
-    const pg = new THREE.Group();
-    pg.position.set(px, 0.22, pz); pg.rotation.y = ry;
-    [[-2.2, -2.2], [2.2, -2.2], [-2.2, 2.2], [2.2, 2.2]].forEach(([ox, oz]) => {
-      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.16, 3.4, 8), woodMat);
-      post.position.set(ox, 1.7, oz); pg.add(post);
-    });
-    const roof = new THREE.Mesh(new THREE.BoxGeometry(5.2, 0.22, 5.2), canopyMat);
-    roof.position.y = 3.45; pg.add(roof);
-    const table = new THREE.Mesh(new THREE.CylinderGeometry(1.0, 0.9, 0.85, 12), woodMat);
-    table.position.y = 0.42; pg.add(table);
-    const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.24, 8, 8), lanternGoldMat);
-    lamp.position.y = 1.15; pg.add(lamp);
-    kit.add(pg);
-  });
+  // Flat pergolas removed; sculpted Hunyuan3D chat_sandbox_*.glb architecture renders instead
 
   // Floating golden-rose starlight firefly particles (1 draw call)
   const ffCount = 260;
