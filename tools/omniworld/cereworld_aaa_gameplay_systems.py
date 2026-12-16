@@ -1479,6 +1479,9 @@ export function initAaaGameplaySystems(ctx){
     pl.potionCooldown = 0;
     pl.respawnTimer = 0;
     pl.invulnTimer = 2.5;
+    pl.dodgeIframes = 0;
+    state.combat.parryActiveTimer = 0;
+    state.combat.statusEffects = [];
     // Cleanly reset boss & patrol mobs on wipe (zero spawn-camping, zero lost XP/gold/quests!)
     state.boss.hp = state.boss.maxHp;
     state.boss.phase = 1;
