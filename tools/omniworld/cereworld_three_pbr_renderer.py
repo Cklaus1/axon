@@ -392,13 +392,13 @@ function applyAtmosphere(idx){
       sunLight.intensity = 2.95;
       renderer.toneMappingExposure = 1.54;
     } else if (_initWorldId === 'founders_campus') {
-      scene.background = new THREE.Color(0x60a5fa);
-      scene.fog = new THREE.FogExp2(0x93c5fd, 0.0026);
-      hemiLight.color.setHex(0xbae6fd);
-      hemiLight.groundColor.setHex(0x334155);
-      hemiLight.intensity = 0.82;
-      sunLight.intensity = 1.85;
-      renderer.toneMappingExposure = 0.88;
+      scene.background = tex;
+      scene.fog = new THREE.FogExp2(0xfde68a, 0.0022);
+      hemiLight.color.setHex(0xfef3c7);
+      hemiLight.groundColor.setHex(0x475569);
+      hemiLight.intensity = 1.05;
+      sunLight.intensity = 2.35;
+      renderer.toneMappingExposure = 1.02;
     } else if (_initWorldId === 'chat_sandbox') {
       scene.background = new THREE.Color(0x281a52);
       scene.fog = new THREE.FogExp2(0x352268, 0.0038);
@@ -2742,7 +2742,7 @@ const keys = {};
 if (_initWorldId === 'zen_sanctuary') { target = [0, 3.6, -6]; goalTarget = [0, 3.6, -6]; dist = 23.5; pitch = 0.16; }
 // Wave 33B: Playable 3D Taste Arena Gallery Stage (360-degree rotating pedestals for 1, 2, or 4 options + Soundtrack Duel!)
 if (_initWorldId === 'taste_arena') {
-  target = [0, 1.25, -1.6]; goalTarget = [0, 1.25, -1.6]; dist = 13.6; pitch = 0.12; yaw = 0.0;
+  target = [0, 1.8, -4.5]; goalTarget = [0, 1.8, -4.5]; dist = 17.8; pitch = 0.18; yaw = 0.0;
   if (typeof crystalGroup !== 'undefined' && crystalGroup) crystalGroup.visible = false;
   if (typeof sanctumRing !== 'undefined' && sanctumRing) sanctumRing.visible = false;
   if (typeof melGroup !== 'undefined' && melGroup) { melGroup.visible = false; melGroup.traverse(o => { o.visible = false; }); }
@@ -2752,20 +2752,20 @@ if (_initWorldId === 'taste_arena') {
   stageGroup.userData.isUtilitySurface = true;
   const baseY = groundHeightAt(0, -1.6) - 0.38;
   const dais = new THREE.Mesh(
-    new THREE.CylinderGeometry(8.8, 9.4, 0.38, 48),
+    new THREE.CylinderGeometry(6.2, 6.8, 0.38, 48),
     new THREE.MeshStandardMaterial({
-      color: 0x475569,
+      color: 0xd4b88c,
       map: pbr_textures.stoneMap,
       normalMap: pbr_textures.stoneNormal,
       roughnessMap: pbr_textures.stoneRough,
-      roughness: 0.44,
-      metalness: 0.22,
+      roughness: 0.56,
+      metalness: 0.08,
     })
   );
   dais.position.set(0, baseY + 0.19, -1.6);
   dais.receiveShadow = true;
   const goldTrim = new THREE.Mesh(
-    new THREE.TorusGeometry(8.75, 0.08, 12, 64),
+    new THREE.TorusGeometry(6.18, 0.08, 12, 64),
     new THREE.MeshStandardMaterial({ color: 0xfbbf24, emissive: 0x78350f, emissiveIntensity: 0.45, roughness: 0.25, metalness: 0.9 })
   );
   goldTrim.rotation.x = Math.PI / 2;
@@ -6653,10 +6653,20 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [-34, 0, -6], h: 19.0, rotY: 1.1 },
         { pos: [34, 0, -6], h: 20.0, rotY: -1.1 },
       ], taxCategory: 'modular_towers' },
-    { glb: 'neon_cyber_clinic_3d.glb', placements: [
-        { pos: [-17, 0, -12], h: 6.5, rotY: 0.42 },
-        { pos: [17, 0, -12], h: 6.5, rotY: -0.42 },
+    { glb: 'zen_machiya_teahouse_3d.glb', placements: [
+        { pos: [-16, 0, -10], h: 6.4, rotY: 0.42 },
+        { pos: [16, 0, -10], h: 6.4, rotY: -0.42 },
       ], taxCategory: 'enterable_interiors' },
+    { glb: 'zen_sakura_tree_3d.glb', placements: [
+        { pos: [-12, 0, -15], h: 8.8 },
+        { pos: [12, 0, -15], h: 8.8 },
+        { pos: [-18, 0, 4], h: 8.8 },
+        { pos: [18, 0, 4], h: 8.8 },
+      ], taxCategory: 'landmarks' },
+    { glb: 'bazaar_stall_3d.glb', placements: [
+        { pos: [-14, 0, 6], h: 4.2 },
+        { pos: [14, 0, 6], h: 4.2 },
+      ], taxCategory: 'commercial_shops' },
     { glb: 'neon_street_arch_3d.glb', placements: [
         { pos: [0, 0, -17], h: 7.5, rotY: 0.0 },
       ], taxCategory: 'transit_infra', walkable: true },

@@ -1189,7 +1189,7 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
   );
   skyDome.name = 'NoirSmogSkyDome';
   root.add(skyDome);
-  const noirHemi = new THREE.HemisphereLight(0x38bdf8, 0x8a3b18, 1.45);
+  const noirHemi = new THREE.HemisphereLight(0x7dd3fc, 0x334155, 2.25);
   root.add(noirHemi);
 
   // ── Wave C: architectural silhouette trim toolkit (PBR metalNormal/metalRough, tagged userData.hasArchitecturalTrim) ──
@@ -1262,7 +1262,8 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
   root.add(cityGround);
 
   // Glowing Neon Plaza Deck & Street Lane Grids
-  const plaza = new THREE.Mesh(new THREE.CylinderGeometry(24, 25, 0.16, 36), deckMat);
+  const plazaMat = new THREE.MeshStandardMaterial({ color: 0xdbeafe, map: wetAsphaltTex, normalMap: asphaltNormal, roughnessMap: asphaltRough, roughness: 0.34, metalness: 0.18 });
+  const plaza = new THREE.Mesh(new THREE.CylinderGeometry(24, 25, 0.16, 36), plazaMat);
   plaza.position.y = 0.04; plaza.receiveShadow = true; root.add(plaza);
   plaza.userData.isUtilitySurface = true;
   [9, 17, 23].forEach((rad, i) => {
@@ -1917,66 +1918,66 @@ function _buildVentureWaterfrontBiome(THREE, root, groundHeightAt){
   const kit = new THREE.Group();
   kit.name = 'VentureWaterfrontKit';
 
-  // Sleek coastal stone promenade + turquoise waterfront bay ring
-  const plazaTex = _makeCanvasTex(THREE, 256, 256, 10, 10, (g, w, h) => {
-    // Organic multi-toned natural stone paver blocks (running bond)
-    g.fillStyle = '#3a4a5e';
+  // Warm sunlit sandstone-granite organic paver plaza (Apple Park / Stanford Quad aesthetic)
+  const plazaTex = _makeCanvasTex(THREE, 256, 256, 8, 8, (g, w, h) => {
+    // Warm sandstone-granite base
+    g.fillStyle = '#b8a890';
     g.fillRect(0, 0, w, h);
-    const rowH = h / 6;
-    for (let r = 0; r < 6; r++) {
-      const off = (r % 2) * (w / 6);
-      let bx = off - w / 6;
+    const rowH = h / 5;
+    for (let r = 0; r < 5; r++) {
+      const off = (r % 2) * (w / 5);
+      let bx = off - w / 5;
       let bi = 0;
       while (bx < w) {
-        const bw = 36 + ((r * 29 + bi * 17) % 14);
-        // Tonal variation per block
-        const tone = 52 + ((r * 7 + bi * 11) % 24);
-        const rr = tone, gg = tone + 4, bb = tone + 14;
+        const bw = 40 + ((r * 31 + bi * 19) % 16);
+        // Warm tonal variation per block
+        const tone = 168 + ((r * 7 + bi * 11) % 20);
+        const rr = tone, gg = tone - 8, bb = tone - 24;
         g.fillStyle = `rgb(${rr},${gg},${bb})`;
         g.fillRect(bx + 1, r * rowH + 1, bw - 2, rowH - 2);
-        // Subtle warm grain speckles
-        for (let s = 0; s < 12; s++) {
+        // Warm grain speckles
+        for (let s = 0; s < 14; s++) {
           const sx = bx + 2 + Math.random() * (bw - 4);
           const sy = r * rowH + 2 + Math.random() * (rowH - 4);
-          g.fillStyle = `rgba(180,160,120,${0.08 + Math.random() * 0.08})`;
+          g.fillStyle = `rgba(200,180,140,${0.06 + Math.random() * 0.08})`;
           g.fillRect(sx, sy, 1, 1);
         }
-        // Soft moss/slate edge texture (bottom & right joint)
-        g.strokeStyle = 'rgba(30,50,40,0.18)';
+        // Soft warm joint lines
+        g.strokeStyle = 'rgba(140,120,90,0.15)';
         g.lineWidth = 1;
         g.beginPath(); g.moveTo(bx + 1, r * rowH + rowH - 1); g.lineTo(bx + bw - 1, r * rowH + rowH - 1); g.stroke();
         bx += bw; bi++;
       }
     }
-    // Faint cool-slate edge vignette
+    // Warm sunlit vignette
     const vg = g.createRadialGradient(w / 2, h / 2, w * 0.3, w / 2, h / 2, w * 0.7);
-    vg.addColorStop(0, 'rgba(56,189,248,0.03)');
-    vg.addColorStop(1, 'rgba(20,30,40,0.10)');
+    vg.addColorStop(0, 'rgba(255,240,200,0.04)');
+    vg.addColorStop(1, 'rgba(160,140,100,0.08)');
     g.fillStyle = vg;
     g.fillRect(0, 0, w, h);
   }, true);
-  const plazaMat = new THREE.MeshStandardMaterial({ map: plazaTex, normalMap: pbr.stoneNorm, roughness: 0.42, metalness: 0.12 });
-  const plaza = new THREE.Mesh(new THREE.CylinderGeometry(24.5, 25.2, 0.34, 48), plazaMat);
-  plaza.position.y = 0.08;
+  const plazaMat = new THREE.MeshStandardMaterial({ map: plazaTex, normalMap: pbr.stoneNorm, roughness: 0.48, metalness: 0.08 });
+  const plaza = new THREE.Mesh(new THREE.CylinderGeometry(13.0, 13.5, 0.28, 48), plazaMat);
+  plaza.position.y = 0.06;
   plaza.receiveShadow = true;
   plaza.userData.isUtilitySurface = true;
   kit.add(plaza);
 
-  // Shimmering sapphire bayfront infinity water surrounding the waterfront lawn
-  const bayMat = new THREE.MeshStandardMaterial({ color: 0x0ea5e9, roughness: 0.14, metalness: 0.65, emissive: 0x0369a1, emissiveIntensity: 0.22 });
-  const bayRing = new THREE.Mesh(new THREE.RingGeometry(24.8, 35.0, 56), bayMat);
-  bayRing.rotation.x = -Math.PI / 2;
-  bayRing.position.y = 0.04;
-  bayRing.receiveShadow = true;
-  bayRing.userData.isUtilitySurface = true;
-  kit.add(bayRing);
+  // Shimmering turquoise bayfront reflecting pool ring (inner 13.2m, outer 21.5m)
+  const poolMat = new THREE.MeshStandardMaterial({ color: 0x06b6d4, roughness: 0.08, metalness: 0.72, emissive: 0x0891b2, emissiveIntensity: 0.18 });
+  const poolRing = new THREE.Mesh(new THREE.RingGeometry(13.2, 21.5, 56), poolMat);
+  poolRing.rotation.x = -Math.PI / 2;
+  poolRing.position.y = 0.03;
+  poolRing.receiveShadow = true;
+  poolRing.userData.isUtilitySurface = true;
+  kit.add(poolRing);
 
-  // 4 broad timber-and-slate pedestrian bridges across the bay ring along N/S/E/W spokes
-  const bridgeMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.55, metalness: 0.2 });
+  // 4 warm timber bridges crossing the reflecting pool along N/S/E/W spokes
+  const bridgeMat = new THREE.MeshStandardMaterial({ color: 0x92400e, roughness: 0.62, metalness: 0.12 });
   const goldTrimMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, emissive: 0xb45309, emissiveIntensity: 0.3, roughness: 0.28, metalness: 0.8 });
-  [[0, -30, 0], [0, 30, 0], [-30, 0, Math.PI / 2], [30, 0, Math.PI / 2]].forEach(([bx, bz, ry]) => {
-    const br = new THREE.Mesh(new THREE.BoxGeometry(5.6, 0.36, 13.5), bridgeMat);
-    br.position.set(bx, 0.14, bz); br.rotation.y = ry; br.receiveShadow = true;
+  [[0, -17.3, 0], [0, 17.3, 0], [-17.3, 0, Math.PI / 2], [17.3, 0, Math.PI / 2]].forEach(([bx, bz, ry]) => {
+    const br = new THREE.Mesh(new THREE.BoxGeometry(4.2, 0.32, 9.0), bridgeMat);
+    br.position.set(bx, 0.12, bz); br.rotation.y = ry; br.receiveShadow = true;
     kit.add(br);
   });
 

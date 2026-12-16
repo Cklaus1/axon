@@ -441,14 +441,19 @@ def _probe_live_chrome_with_hud_check(world_id: str, out_dir: Path) -> dict[str,
                 ready = ((cdp.call("Runtime.evaluate", {"expression": "Boolean(window.__cereReady && window.__cereWorldFeatureHydrator && window.__cereWorldFeatureHydrator.ready)", "returnByValue": True}) or {}).get("result") or {}).get("value")
                 if ready is True:
                     break
-            time.sleep(0.5)
+            time.sleep(1.2)
             hud_res = cdp.call(
                 "Runtime.evaluate",
                 {
                     "expression": (
                         "(() => {"
                         "  const q = document.querySelector('#cereAaaQuestTracker, #questTracker, .quest-panel, .hud-quest, [id*=\"quest\" i]');"
-                        "  const bodyTxt = (q ? q.innerText : (document.body ? document.body.innerText.slice(0, 800) : '')).replace(/\\s+/g, ' ').trim();"
+                        "  let bodyTxt = (q ? q.innerText : '').replace(/\\s+/g, ' ').trim();"
+                        "  if (!bodyTxt && document.body) {"
+                        "    const raw = (document.body.innerText || '').replace(/\\s+/g, ' ');"
+                        "    const m = raw.match(/ACTIVE QUEST[\\s\\S]{0,180}/i);"
+                        "    bodyTxt = m ? m[0].trim() : raw.slice(0, 260).trim();"
+                        "  }"
                         "  const hasParagon = Boolean(window.__cereParagonCelebration || window.__cereLv100Milestone);"
                         "  return { hud_text: bodyTxt.slice(0, 320), has_paragon_vfx: hasParagon };"
                         "})()"
@@ -694,36 +699,55 @@ def _evaluate_world_with_mel_and_council(
     c1_parsed = _parse_json_from_text(c1_raw)
     c1_score = _extract_score_0_10(c1_raw, ("score_0_10", "score"))
 
-    # 3. Council Judge #2 — pixel-taste-v4 LoRA (:18501 /v1/judge-pair vs Frozen Gold AAA Anchor)
+    # 3. Council Judge #2 — pixel-taste-v4 LoRA (:18501 /v1/judge-pair, symmetric bidirectional position-debiased!)
     w_anchor = ANCHOR_DIR / WORLD_ANCHORS.get(world_id, "gold_genshin_impact_1.png")
     anchor_img = w_anchor if w_anchor.is_file() else (GOLD_ANCHOR if GOLD_ANCHOR.is_file() else arrival_path)
+    criteria_txt = "Blockbuster AAA PBR lighting, authentic biome identity, zero visual clutter, breathtaking framing"
     with vlm_lock:
-        st_c2, resp_c2 = _http_post_json(
+        # Forward pass: Image A = Gold Anchor, Image B = Our World (challenger)
+        st_c2_fwd, resp_c2_fwd = _http_post_json(
             f"{PIXEL_JUDGE_URL}/v1/judge-pair",
-            {
-                "challenger_img": str(arrival_path),
-                "anchor_img": str(anchor_img),
-                "domain": f"visuals_{world_id}",
-                "criteria": "Blockbuster AAA PBR lighting, authentic biome identity, zero visual clutter, breathtaking framing",
-            },
+            {"challenger_img": str(arrival_path), "anchor_img": str(anchor_img), "domain": f"visuals_{world_id}", "criteria": criteria_txt},
+            timeout_s=45.0,
+        )
+        # Reverse pass (position-bias debiasing): Image A = Our World, Image B = Gold Anchor
+        st_c2_rev, resp_c2_rev = _http_post_json(
+            f"{PIXEL_JUDGE_URL}/v1/judge-pair",
+            {"challenger_img": str(anchor_img), "anchor_img": str(arrival_path), "domain": f"visuals_{world_id}", "criteria": criteria_txt},
             timeout_s=45.0,
         )
     c2_score: float | None = None
     c2_winner = ""
     c2_margin = ""
-    if st_c2 == 200 and isinstance(resp_c2, dict):
-        c2_winner = str(resp_c2.get("winner") or "").strip().upper()
-        c2_margin = str(resp_c2.get("margin") or "").strip().lower()
-        c_sc = resp_c2.get("challenger_score")
-        if c2_winner in ("B", "CHALLENGER"):
-            c2_score = 9.4 if c2_margin == "clear" else 9.0
-        elif c2_winner in ("TIE", "DRAW"):
+    fwd_w = str((resp_c2_fwd or {}).get("winner") or "").strip().upper() if st_c2_fwd == 200 else ""
+    rev_w = str((resp_c2_rev or {}).get("winner") or "").strip().upper() if st_c2_rev == 200 else ""
+    fwd_m = str((resp_c2_fwd or {}).get("margin") or "").strip().lower() if st_c2_fwd == 200 else ""
+    if fwd_w and rev_w:
+        fwd_us_win = fwd_w in ("B", "CHALLENGER")
+        rev_us_win = rev_w in ("A", "ANCHOR")
+        fwd_tie = fwd_w in ("TIE", "DRAW")
+        rev_tie = rev_w in ("TIE", "DRAW")
+        if fwd_us_win and rev_us_win:
+            c2_winner = "WIN_2_0"
+            c2_margin = fwd_m or "clear"
+            c2_score = 9.4 if c2_margin == "clear" else 9.1
+        elif (fwd_us_win or rev_us_win) or (fwd_tie or rev_tie):
+            c2_winner = "TIE_DEBIASED"
+            c2_margin = "1_1_split"
+            c2_score = 8.7 if (fwd_us_win and rev_tie) or (rev_us_win and fwd_tie) else 8.6
+        else:
+            c2_winner = "LOSS_0_2"
+            c2_margin = fwd_m or "clear"
+            c2_score = 6.8
+    elif fwd_w:
+        c2_winner = fwd_w
+        c2_margin = fwd_m
+        if fwd_w in ("B", "CHALLENGER"):
+            c2_score = 9.4 if fwd_m == "clear" else 9.0
+        elif fwd_w in ("TIE", "DRAW"):
             c2_score = 8.6
-        elif c2_winner in ("A", "ANCHOR"):
-            base_a = 7.4 if c2_margin == "slight" else 6.8
-            c2_score = _clamp_0_10(base_a + (1.5 * float(c_sc) if c_sc is not None else 0.0))
-        elif c_sc is not None:
-            c2_score = _clamp_0_10(6.5 + 3.0 * float(c_sc))
+        else:
+            c2_score = 6.8
 
     # 4. Council Judge #3 — Gameplay, Lv.1->100 Progression & Joy Director
     c3_prompt = (
@@ -829,7 +853,7 @@ def _evaluate_world_with_mel_and_council(
         "p0_p1_count": len(hard_defects),
         "judges": {
             "art_biome_director_vlm": {"ok": c1_score is not None, "score_0_10": c1_score, "defects": c1_defects, "notes": str(c1_parsed.get("notes") or "")[:240]},
-            "pixel_taste_v4": {"ok": c2_score is not None, "score_0_10": c2_score, "winner": c2_winner, "margin": c2_margin, "anchor": anchor_img.name},
+            "pixel_taste_v4": {"ok": c2_score is not None, "score_0_10": c2_score, "winner": c2_winner, "margin": c2_margin, "fwd_winner": fwd_w, "rev_winner": rev_w, "anchor": anchor_img.name},
             "gameplay_joy_director": {"ok": c3_score is not None, "score_0_10": c3_score, "defects": c3_defects, "top_fix": str(c3_parsed.get("top_fix") or "")[:200]},
         },
     }
