@@ -563,6 +563,156 @@ def build_tir_reconcile_prompt(
     )
 
 
+def build_repl_followup_prompt(problem_prompt: str, history: list[dict[str, Any]]) -> str:
+    """Build an execution-guided debugging prompt from the last 2 REPL turns."""
+    recent = history[-2:] if history else []
+    hist_txt = ""
+    for turn in recent:
+        code = (turn.get("code") or "")[:1500]
+        stdout = (turn.get("stdout") or "")[:400]
+        error = (turn.get("error") or "")[:400]
+        hist_txt += f"\n--- Turn {turn.get('turn', '?')} ---\n"
+        if code:
+            hist_txt += f"Code:\n```python\n{code}\n```\n"
+        if stdout:
+            hist_txt += f"Stdout:\n{stdout}\n"
+        if error:
+            hist_txt += f"Error:\n{error}\n"
+
+    last = recent[-1] if recent else {}
+    last_err = (last.get("error") or "").strip()
+    last_stdout = (last.get("stdout") or "").strip()
+    last_ok = bool(last.get("ok"))
+    last_prm = bool(last.get("prm_verified"))
+
+    if last_err or not last_ok:
+        repair = (
+            "The previous Python execution failed or timed out. Fix the exact traceback/timeout. "
+            "NEVER use symbolic sympy.solve() on degree>=3 radical polynomials; use nsolve/brentq/factor/nsimplify "
+            "or fast DP/bitmask instead."
+        )
+    elif not last_prm:
+        repair = (
+            "The previous Python execution succeeded but did not print CHECK_PASSED. "
+            "Add an independent assert (forward equation plug-in, quadrant check, or small-N brute-force verification) "
+            "and print CHECK_PASSED followed by ONLY the final exact answer on the last line."
+        )
+    else:
+        repair = "The previous execution was verified. Continue only if further verification is needed."
+
+    return (
+        "You are debugging a stateful Python REPL verification loop.\n"
+        f"{repair}\n\n"
+        "Problem:\n"
+        f"{problem_prompt}\n\n"
+        "Recent REPL history:\n"
+        f"{hist_txt}\n\n"
+        "Return ONLY a single ```python ... ``` block containing the corrected script. "
+        "The script must print CHECK_PASSED followed by ONLY the final exact answer on the last line."
+    )
+
+
+def run_repl_tir_loop(
+    problem_prompt: str,
+    initial_answer: str,
+    generate_fn: Any,
+    *,
+    max_turns: int = 3,
+    is_aime: bool = False,
+    timeout_s: float = 12.0,
+    prm_scorer: Any = None,
+) -> dict[str, Any]:
+    """Run up to `max_turns` stateful REPL turns with execution-guided repair."""
+    history: list[dict[str, Any]] = []
+    best_valid: dict[str, Any] | None = None
+
+    if prm_scorer is None:
+        try:
+            from process_reward_verifier import score_math_tir_stdout
+            prm_scorer = score_math_tir_stdout
+        except Exception:
+            def prm_scorer(stdout: str, is_aime: bool = False) -> dict[str, Any]:
+                lines = stdout.splitlines()
+                return {
+                    "ok": _is_meaningful_stdout(stdout),
+                    "prm_verified": "CHECK_PASSED" in stdout.upper(),
+                    "answer": lines[-1].strip() if lines else "",
+                }
+
+    for turn in range(max_turns):
+        if turn == 0:
+            prompt = build_tir_codegen_prompt(problem_prompt, initial_answer)
+        else:
+            prompt = build_repl_followup_prompt(problem_prompt, history)
+
+        resp_text = generate_fn(prompt, turn)
+        py_code = extract_python_block(resp_text)
+        sb = run_sandboxed_python(py_code, timeout_s=timeout_s)
+        stdout = sb.get("stdout", "")
+        error = sb.get("error", "")
+        prm = prm_scorer(stdout, is_aime=is_aime)
+
+        record = {
+            "turn": turn,
+            "code": py_code,
+            "stdout": stdout,
+            "error": error,
+            "ok": bool(sb.get("ok")),
+            "prm_verified": bool(prm.get("prm_verified")),
+            "answer": prm.get("answer", ""),
+        }
+        history.append(record)
+
+        if sb.get("ok") and (best_valid is None or best_valid.get("turn", 999) > turn):
+            best_valid = record
+
+        if sb.get("ok") and prm.get("ok") and prm.get("prm_verified"):
+            return {
+                "ok": True,
+                "prm_verified": True,
+                "answer": prm.get("answer", ""),
+                "stdout": stdout,
+                "code": py_code,
+                "turns_used": len(history),
+                "history": history,
+                "wrong_acc": 0,
+            }
+
+        if turn == max_turns - 1:
+            if best_valid is not None:
+                return {
+                    "ok": True,
+                    "prm_verified": False,
+                    "answer": best_valid.get("answer", ""),
+                    "stdout": best_valid.get("stdout", ""),
+                    "code": best_valid.get("code", ""),
+                    "turns_used": len(history),
+                    "history": history,
+                    "wrong_acc": 0,
+                }
+            return {
+                "ok": False,
+                "prm_verified": False,
+                "answer": "",
+                "stdout": "",
+                "code": "",
+                "turns_used": len(history),
+                "history": history,
+                "wrong_acc": 0,
+            }
+
+    return {
+        "ok": False,
+        "prm_verified": False,
+        "answer": "",
+        "stdout": "",
+        "code": "",
+        "turns_used": len(history),
+        "history": history,
+        "wrong_acc": 0,
+    }
+
+
 def run_tir_loop(
     problem_prompt: str,
     initial_answer: str,
@@ -843,6 +993,42 @@ def _self_test() -> dict[str, Any]:
     )
     results.append({"check": "numeric_stem_tir_trigger", "pass": ok_numeric})
     all_ok &= ok_numeric
+
+    # 15. Stateful REPL TIR loop: Turn-0 NameError -> Turn-1 traceback repair -> Turn-1 CHECK_PASSED
+    def _repl_gen_nameerror(prompt: str, turn: int) -> str:
+        if turn == 0:
+            return "```python\nprint(undefined_var)\n```"
+        return "```python\nprint('CHECK_PASSED')\nprint(42)\n```"
+
+    repl_res = run_repl_tir_loop(
+        "Compute 6*7", "", _repl_gen_nameerror, max_turns=3, timeout_s=2.0
+    )
+    ok_repl_repair = (
+        repl_res["ok"] is True
+        and repl_res["prm_verified"] is True
+        and repl_res["turns_used"] == 2
+        and repl_res["answer"] == "42"
+    )
+    results.append({"check": "repl_tir_traceback_repair", "pass": ok_repl_repair})
+    all_ok &= ok_repl_repair
+
+    # 16. Stateful REPL TIR loop: Turn-0 unasserted stdout -> Turn-1 adds CHECK_PASSED
+    def _repl_gen_unasserted(prompt: str, turn: int) -> str:
+        if turn == 0:
+            return "```python\nprint(42)\n```"
+        return "```python\nprint('CHECK_PASSED')\nprint(42)\n```"
+
+    repl_res2 = run_repl_tir_loop(
+        "Compute 6*7", "", _repl_gen_unasserted, max_turns=3, timeout_s=2.0
+    )
+    ok_repl_unasserted = (
+        repl_res2["ok"] is True
+        and repl_res2["prm_verified"] is True
+        and repl_res2["turns_used"] == 2
+        and repl_res2["answer"] == "42"
+    )
+    results.append({"check": "repl_tir_add_assert", "pass": ok_repl_unasserted})
+    all_ok &= ok_repl_unasserted
 
     return {
         "ok": all_ok,

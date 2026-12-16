@@ -117,6 +117,13 @@ def extract_spec_contract(prompt: str) -> dict[str, Any]:
 
     m_fn = re.search(r"(?m)^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", txt)
     expects_http_error = bool(re.search(r"(?i)\b(?:400|404|500|535|bad request)\b", txt))
+    mentions_not_enclosed_in_delims = bool(
+        re.search(
+            r"(?i)\bnot\s+(?:enclosed|surrounded|wrapped)\s+in\b.{0,80}"
+            r"\b(?:bracket|parenthes|quote)s?\b",
+            txt,
+        )
+    )
     return {
         "quoted_messages": quoted_messages[:8],
         "required_exceptions": required_exceptions,
@@ -126,6 +133,7 @@ def extract_spec_contract(prompt: str) -> dict[str, Any]:
         "expects_return": expects_return,
         "mentions_keep_file": mentions_keep_file,
         "mentions_average_unrounded": mentions_average_unrounded,
+        "mentions_not_enclosed_in_delims": mentions_not_enclosed_in_delims,
         "expects_http_error": expects_http_error,
         "required_func_name": m_fn.group(1) if m_fn else "",
     }
@@ -251,6 +259,44 @@ def score_code_against_contract(code: str, contract: dict[str, Any]) -> dict[str
                         "smtplib_sendmail_to_list: smtplib.SMTP.sendmail(from_addr, [to_addr], msg) "
                         "expects to_addrs as a list of recipient strings"
                     )
+    if contract.get("mentions_not_enclosed_in_delims"):
+        total_checks += 1
+        negated_delim_re = re.compile(
+            r"^\s*\[\s*\^"
+            r"(?:\\\[|\\\]|\[|\]|\\\(|\\\)|\(|\)|\\\"|\\\'|\"|')"
+            r"(?:\\\[|\\\]|\[|\]|\\\(|\\\)|\(|\)|\\\"|\\\'|\"|')*\]\s*\+?\s*$"
+        )
+        has_negated_delim_regex = False
+        has_delim_strip = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                func = node.func
+                if (
+                    isinstance(func, ast.Attribute)
+                    and func.attr in {"search", "findall", "match"}
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id == "re"
+                    and node.args
+                    and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str)
+                    and negated_delim_re.match(node.args[0].value)
+                ):
+                    has_negated_delim_regex = True
+                if (
+                    isinstance(func, ast.Attribute)
+                    and func.attr == "sub"
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id == "re"
+                ):
+                    has_delim_strip = True
+        if has_negated_delim_regex and not has_delim_strip:
+            violations.append(
+                "negated_delim_regex_bug: a bare negated delimiter character class can match text "
+                "inside delimited spans; strip delimited spans with re.sub or a bracket-depth loop first"
+            )
+        else:
+            passed_checks += 1
+
     if contract.get("expects_return") and contract.get("required_func_name"):
         total_checks += 1
         func_node = next((n for n in ast.walk(tree)
@@ -331,7 +377,8 @@ def build_dual_impl_spec_synthesis_prompt(
         "  6. EXACT OUTPUT PATH SEMANTICS: When a function takes an output `filename` parameter AND an input `directory` parameter, write directly to `filename` (`open(filename, 'w')`) unless the docstring explicitly states the output goes inside `directory`.\n"
         "  7. HTTP HANDLER MOCK SAFETY: Any `BaseHTTPRequestHandler` subclass MUST set class attributes `request_version = 'HTTP/1.1'` and `requestline = ''`, override `def log_request(self, code='-', size='-'): pass`, read headers case-insensitively (`self.headers.get('content-type') or self.headers.get('Content-Type')` and `'content-length'` / `'Content-Length'`), and use `self.send_error(code, message)` when the specification specifies exact quoted HTTP error messages, otherwise `self.send_response(code)` + `self.end_headers()`.\n"
         "  8. STDLIB IDIOMS: Pass recipients as a list `[to_addr]` in `smtplib.SMTP.sendmail(from_addr, [to_addr], msg)`. When `collections.Counter` is imported to count words across files and export counts to JSON, accumulate a single `Counter` mapping `{word: count}` across all files (`counter.update(words)`) and dump that word-frequency dict to JSON (never `{filename: total_count}`).\n"
-        "  9. REGEX EXCLUSION SAFETY: When matching text NOT enclosed in delimiters/brackets (e.g. [...] ), strip bracketed spans first with re.sub using a raw-string pattern that removes back-to-back bracket spans, rather than using a character class that also matches inside brackets!\n\n"
+        "  9. REGEX EXCLUSION SAFETY: When matching text NOT enclosed in delimiters/brackets (e.g. [...] ), strip bracketed spans first with re.sub using a raw-string pattern that removes back-to-back bracket spans, rather than using a character class that also matches inside brackets!\n"
+        "  10. DO NOT invent unrequested os.path.join(directory, filename) for an output filename parameter unless the docstring explicitly states that the output file is written inside that directory.\n\n"
         "Return ONLY the single final complete Python implementation inside a single ```python ... ``` block.\n\n"
         f"Specification:\n{prompt[:4000]}\n\n"
         f"Candidate A:\n```python\n{primary_code[:2800]}\n```\n\n"
@@ -519,7 +566,13 @@ def extract_behavioral_clauses(prompt: str) -> list[dict[str, str]]:
 
 
 def build_clause_adversarial_test_prompt(prompt: str, code: str, clauses: list[dict[str, str]]) -> str:
-    """Build a prompt asking for one adversarial unittest per extracted behavioral clause."""
+    """Build a black-box TDD prompt from a spec and behavioral clauses.
+
+    The ``code`` argument is intentionally not included in the prompt. It remains
+    in the signature for backwards compatibility, but test generation must be
+    driven only by the specification to avoid confirmation bias.
+    """
+    del code  # Black-box contract: never expose the implementation to test generation.
     clause_lines = "\n".join(
         f"  {i+1}. [{c['category']}] {c['clause']}" for i, c in enumerate(clauses)
     )
@@ -527,6 +580,7 @@ def build_clause_adversarial_test_prompt(prompt: str, code: str, clauses: list[d
         "Write a concise, self-contained Python test script (<= 70 lines) with exactly one concrete "
         "adversarial test per behavioral clause below. Use unittest.mock.patch for ANY network/FTP/SMTP/HTTP/socket/subprocess "
         "calls so it never touches the live internet, and tempfile.TemporaryDirectory() for any filesystem calls.\n\n"
+        "This is black-box TDD: use only the specification and clauses below. Do not assume or inspect an implementation.\n\n"
         "Behavioral clauses:\n"
         f"{clause_lines}\n\n"
         "Requirements:\n"
@@ -534,10 +588,11 @@ def build_clause_adversarial_test_prompt(prompt: str, code: str, clauses: list[d
         "  - For error/exception clauses, inject the failure via mock and assert the exact required exception/error response.\n"
         "  - For HTTP/SMTP/FTP/file contracts, test lowercase dict headers, verify SMTP(...)/sendmail(from, [to], ...) calls, "
         "and verify exact output file paths in CWD vs input directory.\n"
+        "  - Test exact output-file path semantics without assuming extra directory joins.\n"
+        "  - For delimited-exclusion clauses, include inputs such as '[ignored]target[more]' and assert the exact output.\n"
         "  - Execute all tests via `if __name__ == \"__main__\":` (calling each test function or unittest.main(exit=True)).\n"
         "  - Return ONLY the test script inside a single ```python ... ``` block.\n\n"
-        f"Specification:\n{prompt[:3000]}\n\n"
-        f"Code under test:\n```python\n{code[:2500]}\n```\n"
+        f"Specification:\n{prompt[:3000]}\n"
     )
 
 
@@ -683,8 +738,40 @@ def run_self_test() -> dict[str, Any]:
     assert len(clauses) >= 2, clauses
     categories = {c["category"] for c in clauses}
     assert "negative_boundary" in categories and "return_schema" in categories, clauses
-    cat_prompt = build_clause_adversarial_test_prompt(clause_prompt, "def process_data(url): pass", clauses)
+    cat_prompt = build_clause_adversarial_test_prompt(
+        clause_prompt,
+        "def process_data(url):\n    return {'status': 'CONFIRMATION_BIAS_LEAK'}",
+        clauses,
+    )
     assert "negative_boundary" in cat_prompt and "return_schema" in cat_prompt and "unittest.mock.patch" in cat_prompt
+    assert "CONFIRMATION_BIAS_LEAK" not in cat_prompt
+    assert "black-box" in cat_prompt.lower()
+    assert "[ignored]target[more]" in cat_prompt
+
+    # 7. Delimited-exclusion regex AST invariant
+    delim_prompt = (
+        "Return text not enclosed in brackets.\n"
+        "The result must not be enclosed in square brackets.\n"
+    )
+    delim_contract = extract_spec_contract(delim_prompt)
+    assert delim_contract["mentions_not_enclosed_in_delims"] is True, delim_contract
+    bad_delim = (
+        "import re\n"
+        "def extract(text):\n"
+        "    return re.findall(r'[^\\[\\]]+', text)\n"
+    )
+    sc_delim_bad = score_code_against_contract(bad_delim, delim_contract)
+    assert not sc_delim_bad["ok"] and any(
+        "negated_delim_regex_bug" in v for v in sc_delim_bad["violations"]
+    ), sc_delim_bad
+    good_delim = (
+        "import re\n"
+        "def extract(text):\n"
+        "    text = re.sub(r'\\[[^\\]]*\\]', '', text)\n"
+        "    return re.findall(r'[^\\[\\]]+', text)\n"
+    )
+    sc_delim_good = score_code_against_contract(good_delim, delim_contract)
+    assert sc_delim_good["ok"], sc_delim_good
 
     return {
         "ok": True,
@@ -696,6 +783,8 @@ def run_self_test() -> dict[str, Any]:
             "diff_localization_prm_pos_neg",
             "spec_adversarial_ast_invariants",
             "spec_adversarial_critic_and_callstack_prompts",
+            "blackbox_clause_adversarial_tests",
+            "negated_delimiter_regex_ast_check",
         ],
     }
 

@@ -2246,7 +2246,7 @@ def main() -> int:
     ap.add_argument("--routed-url", default="http://127.0.0.1:18496/v1/chat/completions")
     ap.add_argument("--routed-model", default="cereworld")
     ap.add_argument("--max-per-track", type=int, default=0, help="Cap tasks per track (0 = full 42-task suite)")
-    ap.add_argument("--suite", choices=["core", "frontier-hf", "frontier-v2"], default="core", help="Eval suite: core (6 tracks), frontier-hf (HF benchmarks), or frontier-v2 (Tier-2 Official)")
+    ap.add_argument("--suite", choices=["core", "frontier-hf", "frontier-v2", "swebench-agentic"], default="core", help="Eval suite: core (6 tracks), frontier-hf (HF benchmarks), frontier-v2 (Tier-2 Official), or swebench-agentic (Live Repo Tools)")
     ap.add_argument("--dataset-dir", default="/var/lib/axon-forge/eval_datasets", help="Directory with frontier HF JSONL datasets")
     ap.add_argument("--max-per-bench", type=int, default=20, help="Cap examples per frontier HF benchmark")
     ap.add_argument("--aime-max-tokens", type=int, default=32768, help="Max output tokens for AIME 2024 (frontier standard: 32768)")
@@ -2325,6 +2325,34 @@ def main() -> int:
             "written_files": written,
         }
         print(json.dumps(summary, indent=2))
+        return 0 if result.get("ok") else 1
+
+    if args.suite == "swebench-agentic":
+        from swebench_agentic_eval import run_swebench_agentic_eval, write_swebench_agentic_report
+
+        result = run_swebench_agentic_eval(
+            args.url,
+            args.model,
+            dataset_path=Path(args.dataset_dir) / "swebench_verified.jsonl",
+            max_items=args.max_per_bench,
+            timeout_s=args.timeout_s,
+        )
+        written = None
+        if args.write:
+            jp, mp, hp = write_swebench_agentic_report(result, Path(args.out_dir))
+            written = {"json": str(jp), "md": str(mp), "history": str(hp)}
+        print(json.dumps({
+            "ok": True,
+            "suite": "swebench-agentic",
+            "model": result.get("model", args.model),
+            "passed": result.get("passed", 0),
+            "total": result.get("total", 0),
+            "score_pct": result.get("score_pct", 0.0),
+            "git_apply_ok_count": result.get("git_apply_ok_count", 0),
+            "localized_ok_count": result.get("localized_ok_count", 0),
+            "wrong_acc": result.get("wrong_acc", 0),
+            "written_files": written,
+        }, indent=2))
         return 0 if result.get("ok") else 1
 
     out_dir = Path(args.out_dir)

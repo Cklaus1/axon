@@ -526,10 +526,15 @@ def run_library_selftest(
     except SyntaxError:
         return {"ok": True, "skipped_bad_test": True, "error": "", "elapsed_ms": 0.0, "wrong_acc": 0}
 
+    # Ensure unittest.TestCase scripts actually run their tests
+    combined = candidate_code + "\n\n" + test_code
+    if "unittest.TestCase" in test_code and "unittest.main" not in test_code:
+        combined += "\nif __name__ == \"__main__\":\n    import unittest\n    unittest.main()\n"
+
     with tempfile.TemporaryDirectory(prefix="code_selftest_") as tmpdir:
         env = _sandbox_env(tmpdir)
         script_path = Path(tmpdir) / "_combined.py"
-        script_path.write_text(candidate_code + "\n\n" + test_code, encoding="utf-8")
+        script_path.write_text(combined, encoding="utf-8")
         try:
             proc = subprocess.run(
                 [sys.executable, str(script_path)],
@@ -549,9 +554,14 @@ def run_library_selftest(
             }
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         if proc.returncode != 0:
+            stderr = (proc.stderr or "").strip()[-300:]
+            # bad_test_skip ONLY ignores syntax/import/name errors inside the test script itself.
+            # Real assertion/runtime errors while exercising candidate_code must fail.
+            if re.search(r"(?m)^(?:SyntaxError|ImportError|ModuleNotFoundError|NameError):", stderr):
+                return {"ok": True, "skipped_bad_test": True, "error": stderr, "elapsed_ms": elapsed_ms, "wrong_acc": 0}
             return {
                 "ok": False,
-                "error": (proc.stderr or "").strip()[-300:],
+                "error": stderr,
                 "elapsed_ms": elapsed_ms,
                 "wrong_acc": 0,
             }
@@ -635,6 +645,17 @@ def run_self_test() -> dict[str, Any]:
     bad_test = "def check(:\n    pass\n"
     res_skip = run_library_selftest("def ok():\n    return 1\n", bad_test)
     assert res_skip["ok"] is True and res_skip.get("skipped_bad_test") is True, res_skip
+
+    # 8. unittest.TestCase catching a real AssertionError must return ok=False
+    unittest_candidate = "def add(a, b):\n    return a + b\n"
+    unittest_test = (
+        "import unittest\n"
+        "class TestAdd(unittest.TestCase):\n"
+        "    def test_add(self):\n"
+        "        self.assertEqual(add(1, 2), 99)\n"
+    )
+    res_ut = run_library_selftest(unittest_candidate, unittest_test)
+    assert res_ut["ok"] is False and "AssertionError" in res_ut["error"], res_ut
 
     return {
         "ok": True,

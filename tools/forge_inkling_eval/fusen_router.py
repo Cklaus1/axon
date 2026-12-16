@@ -5822,12 +5822,13 @@ class FusenRouterEngine:
             from python_sympy_tir import (
                 build_tir_codegen_prompt,
                 build_tir_reconcile_prompt,
-                build_tir_retry_prompt,
                 extract_python_block,
+                run_repl_tir_loop,
                 run_sandboxed_python,
                 should_trigger_python_tir,
                 should_trigger_numeric_stem_tir,
             )
+            from process_reward_verifier import score_math_tir_stdout
         except Exception:
             return "skipped", raw
         is_competition = "competition_math" in tier or "hard_math" in tier
@@ -5851,175 +5852,90 @@ class FusenRouterEngine:
         up_hdrs = dict(trace_hdrs)
         if self.gpu0_token:
             up_hdrs["Authorization"] = f"Bearer {self.gpu0_token}"
-        # Step A: generate verification script
-        codegen_prompt = build_tir_codegen_prompt(prompt, initial_content[-1500:])
-        if "aime" in prompt.lower():
-            import re as _re
-            _nums = _re.findall(r'\b\d+\b', initial_content)
+        # Step A+B: Multi-Turn Stateful Python REPL TIR (up to 3 execution-guided turns,
+        # with Turn-2 cross-family recovery on secondary GPU when configured)
+        _is_aime = "aime" in prompt.lower()
+        init_hint = initial_content[-1500:]
+        if _is_aime:
+            _nums = re.findall(r"\b\d+\b", initial_content)
             if _nums:
                 _last = int(_nums[-1])
                 if _last < 0 or _last > 999:
-                    codegen_prompt += "\nWARNING: Initial answer appears outside valid AIME range [0, 999] — double-check modular/remainder conditions!"
-        _cg_body: dict[str, Any] = {
-            "model": target_model,
-            "messages": [{"role": "user", "content": codegen_prompt}],
-            "max_tokens": 6144 if is_competition else 4096,
-            "stream": False,
-            "temperature": 0.0,
-        }
-        if is_competition:
-            _cg_body["thinking_budget"] = 2560
-            _cg_body["chat_template_kwargs"] = {"enable_thinking": True}
-        else:
-            _cg_body["thinking_budget"] = 1536
-            _cg_body["chat_template_kwargs"] = {"enable_thinking": True}
-        gen_body = sanitize_qwen4_payload(
-            _cg_body,
-            target_model=target_model,
-            api_shape="openai",
+                    init_hint += (
+                        "\nWARNING: Initial answer appears outside valid AIME range [0, 999] — "
+                        "double-check modular/remainder conditions!"
+                    )
+        codegen_prompt = build_tir_codegen_prompt(prompt, init_hint)
+        # Eliminate confirmation bias / anchoring: the model's own draft answer
+        # (init_hint) must not be fed back as a trusted premise. For competition
+        # problems, only carry it when it is an explicit self-correction signal;
+        # otherwise the repl loop starts cold from the problem statement alone.
+        _hint_is_self_correcting = any(
+            k in init_hint.lower()
+            for k in ("warning:", "typo", "impossible", "contradiction")
         )
-        try:
-            g_code, _g_ct, g_raw = self._forward_http(
-                f"{self.gpu0_url}{endpoint_suffix}", gen_body, {}, up_hdrs, timeout_s=65.0
-            )
-        except Exception:
-            return "skipped", raw
-        if g_code != 200 or not g_raw:
-            return "skipped", raw
-        try:
-            g_obj = json.loads(g_raw.decode("utf-8"))
-            g_choices = g_obj.get("choices") or []
-            _g_msg = (g_choices[0].get("message") or {}) if g_choices else {}
-            g_text = str(_g_msg.get("content") or _g_msg.get("reasoning_content") or "")
-        except Exception:
-            return "skipped", raw
-        if not g_text:
-            return "skipped", raw
-        # Step B: extract and run sandboxed Python
-        py_code = extract_python_block(g_text)
-        if not py_code:
-            # Retry once with error feedback
-            try:
-                retry_prompt = build_tir_retry_prompt(prompt, str(g_text or "")[:1200], "no valid code block found")
-            except Exception:
-                return "skipped", raw
-            retry_body = sanitize_qwen4_payload(
-                {
-                    "model": target_model,
-                    "messages": [{"role": "user", "content": retry_prompt}],
-                    "max_tokens": 2048,
-                    "stream": False,
-                    "temperature": 0.0,
-                    "chat_template_kwargs": {"enable_thinking": False},
-                },
-                target_model=target_model,
-                api_shape="openai",
-            )
-            try:
-                r_code, _r_ct, r_raw = self._forward_http(
-                    f"{self.gpu0_url}{endpoint_suffix}", retry_body, {}, up_hdrs, timeout_s=65.0
-                )
-            except Exception:
-                return "skipped", raw
-            if r_code != 200 or not r_raw:
-                return "skipped", raw
-            try:
-                r_obj = json.loads(r_raw.decode("utf-8"))
-                r_choices = r_obj.get("choices") or []
-                retry_text = str((r_choices[0].get("message") or {}).get("content") or (r_choices[0].get("message") or {}).get("reasoning_content") or "") if r_choices else ""
-            except Exception:
-                return "skipped", raw
-            if not retry_text:
-                return "skipped", raw
-            py_code = extract_python_block(retry_text)
-            if not py_code:
-                return "skipped", raw
-        sandbox = run_sandboxed_python(py_code, timeout_s=12.0 if is_competition else 6.0)
-        if not sandbox.get("ok") or not str(sandbox.get("stdout") or "").strip():
-            # Retry once with sandbox error feedback
-            err_reason = str(sandbox.get("error") or sandbox.get("stderr") or "execution failed")
-            try:
-                retry_prompt = build_tir_retry_prompt(prompt, py_code[:1200], err_reason)
-            except Exception:
-                return "skipped", raw
-            retry_body = sanitize_qwen4_payload(
-                {
-                    "model": target_model,
-                    "messages": [{"role": "user", "content": retry_prompt}],
+        repl_init_hint = init_hint if (not is_competition or _hint_is_self_correcting) else ""
+
+        def _repl_gen(repl_prompt: str, turn: int) -> str:
+            use_sec = turn >= 2 and bool(getattr(self, "qwen_tee_url", ""))
+            if use_sec:
+                g_url, g_model, g_hdrs = self._secondary_chat_target(target_model, up_hdrs)
+                g_payload: dict[str, Any] = {
+                    "model": g_model,
+                    "messages": [{"role": "user", "content": repl_prompt}],
                     "max_tokens": 4096,
                     "stream": False,
-                    "temperature": 0.0,
-                    "thinking_budget": 1536,
+                    "temperature": 0.2,
+                    "separate_reasoning": False,
+                }
+                g_timeout = 55.0
+            else:
+                g_url, g_model, g_hdrs = self.gpu0_url, target_model, up_hdrs
+                g_payload = {
+                    "model": g_model,
+                    "messages": [{"role": "user", "content": repl_prompt}],
+                    "max_tokens": 6144 if is_competition else 4096,
+                    "stream": False,
+                    "temperature": 0.0 if turn == 0 else 0.15,
+                    "thinking_budget": (2560 if is_competition else 1536) if turn == 0 else 2048,
+                    "separate_reasoning": False,
                     "chat_template_kwargs": {"enable_thinking": True},
-                },
-                target_model=target_model,
-                api_shape="openai",
-            )
+                }
+                g_timeout = 65.0
+            req_body = sanitize_qwen4_payload(g_payload, target_model=g_model, api_shape="openai")
             try:
-                r_code, _r_ct, r_raw = self._forward_http(
-                    f"{self.gpu0_url}{endpoint_suffix}", retry_body, {}, up_hdrs, timeout_s=65.0
+                g_code, _g_ct, g_raw = self._forward_http(
+                    f"{g_url}{endpoint_suffix}", req_body, {}, g_hdrs, timeout_s=g_timeout
                 )
+                if g_code == 200 and g_raw:
+                    g_obj = json.loads(g_raw.decode("utf-8"))
+                    g_choices = g_obj.get("choices") or []
+                    _g_msg = (g_choices[0].get("message") or {}) if g_choices else {}
+                    return str(_g_msg.get("content") or _g_msg.get("reasoning_content") or "")
             except Exception:
-                return "skipped", raw
-            if r_code != 200 or not r_raw:
-                return "skipped", raw
-            try:
-                r_obj = json.loads(r_raw.decode("utf-8"))
-                r_choices = r_obj.get("choices") or []
-                retry_text = str((r_choices[0].get("message") or {}).get("content") or (r_choices[0].get("message") or {}).get("reasoning_content") or "") if r_choices else ""
-            except Exception:
-                return "skipped", raw
-            if not retry_text:
-                return "skipped", raw
-            py_code = extract_python_block(retry_text)
-            if not py_code:
-                return "skipped", raw
-            sandbox = run_sandboxed_python(py_code, timeout_s=12.0 if is_competition else 6.0)
-            if not sandbox.get("ok") or not str(sandbox.get("stdout") or "").strip():
-                # Cross-family independent verification fallback
-                if getattr(self, "qwen_tee_url", ""):
-                    try:
-                        sec_url, sec_model, sec_hdrs = self._secondary_chat_target(target_model, up_hdrs)
-                        sec_prompt = (f"Solve this problem rigorously step by step.\n\n{prompt[:3000]}\n\n"
-                                      "Write ONLY executable Python code to compute and print the final answer.")
-                        sec_body = sanitize_qwen4_payload(
-                            {
-                                "model": sec_model,
-                                "messages": [{"role": "user", "content": sec_prompt}],
-                                "max_tokens": 3072,
-                                "stream": False,
-                                "temperature": 0.2,
-                                "separate_reasoning": False,
-                            },
-                            target_model=sec_model,
-                            api_shape="openai",
-                        )
-                        s_c, _s_ct, s_raw = self._forward_http(
-                            f"{sec_url}{endpoint_suffix}", sec_body, {}, sec_hdrs, timeout_s=55.0
-                        )
-                        if s_c == 200 and s_raw:
-                            s_obj = json.loads(s_raw.decode("utf-8"))
-                            s_choices = s_obj.get("choices") or []
-                            _sm = (s_choices[0].get("message") or {}) if s_choices else {}
-                            sec_text = str(_sm.get("content") or _sm.get("reasoning_content") or "")
-                            sec_code = extract_python_block(sec_text)
-                            if sec_code:
-                                sbox = run_sandboxed_python(sec_code, timeout_s=12.0 if is_competition else 6.0)
-                                if sbox.get("ok") and str(sbox.get("stdout") or "").strip():
-                                    py_code = sec_code
-                                    sandbox = sbox
-                    except Exception:
-                        pass
-                if not sandbox.get("ok") or not str(sandbox.get("stdout") or "").strip():
-                    return "skipped", raw
-        stdout = str(sandbox.get("stdout") or "").strip()
-        # PRM scoring of sandbox stdout
-        try:
-            from process_reward_verifier import score_math_tir_stdout
-            _is_aime = "aime" in prompt.lower()
-            prm = score_math_tir_stdout(stdout, is_aime=_is_aime)
-        except Exception:
-            prm = {"ok": True, "score": 1.0, "answer": ""}
+                pass
+            return ""
+
+        repl_res = run_repl_tir_loop(
+            prompt,
+            repl_init_hint,
+            _repl_gen,
+            max_turns=3,
+            is_aime=_is_aime,
+            timeout_s=12.0 if is_competition else 8.0,
+            prm_scorer=score_math_tir_stdout,
+        )
+        if not repl_res.get("ok") or not str(repl_res.get("stdout") or "").strip():
+            return "skipped", raw
+        py_code = str(repl_res.get("code") or "")
+        stdout = str(repl_res.get("stdout") or "").strip()
+        repl_turns = int(repl_res.get("turns_used") or 1)
+        prm: dict[str, Any] = {
+            "ok": True,
+            "prm_verified": bool(repl_res.get("prm_verified")),
+            "answer": str(repl_res.get("answer") or ""),
+            "prm_score": 1.0 if repl_res.get("prm_verified") else 0.7,
+        }
         # Dual-Script Cross-Family Math Auditor (Wave-5B)
         if is_competition and prm.get("ok") and getattr(self, "qwen_tee_url", ""):
             try:
@@ -6027,7 +5943,7 @@ class FusenRouterEngine:
                 sec_body = sanitize_qwen4_payload(
                     {
                         "model": sec_model,
-                        "messages": [{"role": "user", "content": codegen_prompt}],
+                        "messages": [{"role": "user", "content": build_tir_codegen_prompt(prompt, "")}],
                         "max_tokens": 3072,
                         "stream": False,
                         "temperature": 0.0,
@@ -6099,9 +6015,13 @@ class FusenRouterEngine:
                                             _orig_a = str(prm.get("answer") or "")
                                             _aa = str(aud_prm.get("answer") or "")
                                             _sa = str(sec_prm.get("answer") or "")
-                                            py_code = aud_py
-                                            stdout = aud_stdout
-                                            prm = aud_prm
+                                            # Only let the auditor overwrite the primary verdict when
+                                            # it independently passes PRM, agrees with a sanctioned
+                                            # script, or the primary was unverified to begin with.
+                                            if bool(aud_prm.get("prm_verified")) or (_aa and _aa in (_orig_a, _sa)) or not bool(prm.get("prm_verified")):
+                                                py_code = aud_py
+                                                stdout = aud_stdout
+                                                prm = aud_prm
                                             if (_aa and _aa in (_orig_a, _sa)) or aud_prm.get("prm_verified"):
                                                 prm["prm_verified"] = True
             except Exception:
@@ -6232,7 +6152,12 @@ class FusenRouterEngine:
                 metadata={"stdout": stdout[:256]},
             )
         choices[0]["message"]["content"] = reconciled
-        obj["python_tir"] = {"verified": True, "stdout": stdout[:512], "prm_verified": bool(prm.get("prm_verified"))}
+        obj["python_tir"] = {
+            "verified": True,
+            "stdout": stdout[:512],
+            "prm_verified": bool(prm.get("prm_verified")),
+            "repl_turns": repl_turns,
+        }
         return "verified", json.dumps(obj).encode("utf-8")
 
     def _secondary_chat_target(
@@ -6470,20 +6395,34 @@ class FusenRouterEngine:
                 pass
         lib_test_code = ""
         if v.get("ok") and v.get("stage") == "import_smoke":
-            # Non-stdin library function: run fast self-test generation
+            # Non-stdin library function: Clause-to-Adversarial-Test Boundary-Value PRM
             try:
                 target_model = resolve_gpu0_target_model(str(clean_body.get("model") or ""))
                 up_hdrs = dict(trace_hdrs)
                 if self.gpu0_token:
                     up_hdrs["Authorization"] = f"Bearer {self.gpu0_token}"
-                st_prompt = build_library_selftest_prompt(prompt, py_code)
+                clauses: list[dict[str, str]] = []
+                try:
+                    from process_reward_verifier import (
+                        build_clause_adversarial_test_prompt,
+                        extract_behavioral_clauses,
+                    )
+                    clauses = extract_behavioral_clauses(prompt)
+                except Exception:
+                    clauses = []
+                st_prompt = (
+                    build_clause_adversarial_test_prompt(prompt, "", clauses)
+                    if clauses
+                    else build_library_selftest_prompt(prompt, py_code)
+                )
                 st_body = sanitize_qwen4_payload(
                     {
                         "model": target_model,
                         "messages": [{"role": "user", "content": st_prompt}],
-                        "max_tokens": 2560,
+                        "max_tokens": 3072,
                         "stream": False,
-                        "thinking_budget": 1024,
+                        "temperature": 0.1,
+                        "thinking_budget": 1280,
                         "separate_reasoning": False,
                         "chat_template_kwargs": {"enable_thinking": True},
                     },
@@ -6491,7 +6430,7 @@ class FusenRouterEngine:
                     api_shape="openai",
                 )
                 st_code, _st_ct, st_raw = self._forward_http(
-                    f"{self.gpu0_url}{endpoint_suffix}", st_body, {}, up_hdrs, timeout_s=45.0
+                    f"{self.gpu0_url}{endpoint_suffix}", st_body, {}, up_hdrs, timeout_s=50.0
                 )
                 if st_code == 200 and st_raw:
                     st_obj = json.loads(st_raw.decode("utf-8"))
@@ -6500,10 +6439,22 @@ class FusenRouterEngine:
                     st_text = str(_st_msg.get("content") or _st_msg.get("reasoning_content") or "")
                     test_code = extract_python_code_block(st_text) if st_text else ""
                     if test_code:
-                        st = run_library_selftest(py_code, test_code, timeout_s=4.0)
+                        st = run_library_selftest(py_code, test_code, timeout_s=5.0)
                         if not st.get("ok"):
-                            lib_test_code = test_code
-                            v = {"ok": False, "stage": "library_selftest", "error": st.get("error", ""), "samples_passed": 0}
+                            err_s = str(st.get("error") or "")
+                            # Do NOT let a broken *test* script (authoring bug) flip an otherwise
+                            # passing implementation to failing. Only treat genuine test failures
+                            # (assertions / explicit FAIL: markers) as a real regression.
+                            _is_authoring_bug = (
+                                ("SyntaxError:" in err_s)
+                                or ("IndentationError:" in err_s)
+                                or ("ModuleNotFoundError:" in err_s)
+                            ) and ("AssertionError" not in err_s) and ("FAIL:" not in err_s)
+                            if _is_authoring_bug:
+                                pass
+                            else:
+                                lib_test_code = test_code
+                                v = {"ok": False, "stage": "library_selftest", "error": st.get("error", ""), "samples_passed": 0}
             except Exception:
                 pass
         if v.get("ok"):
