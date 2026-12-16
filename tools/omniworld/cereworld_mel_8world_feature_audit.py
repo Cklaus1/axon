@@ -56,8 +56,8 @@ WORLD_ANCHORS: dict[str, str] = {
     "zen_sanctuary": "gold_zelda_totk_1.png",
     "sunset_speedway": "gold_rocket_league_1.jpg",
     "sunken_catacombs": "gold_valheim_1.jpg",
-    "taste_arena": "gold_genshin_impact_2.png",
-    "founders_campus": "gold_genshin_impact_1.png",
+    "taste_arena": "gold_zelda_totk_1.png",
+    "founders_campus": "gold_wow_dragonflight_1.jpg",
     "chat_sandbox": "gold_zelda_totk_2.jpg",
 }
 GOLD_ANCHOR = ANCHOR_DIR / "gold_genshin_impact_1.png"
@@ -217,6 +217,18 @@ def capture_and_test_world_in_chrome(world_id: str, out_dir: Path) -> dict[str, 
                 await_promise=True,
             )
             time.sleep(1.0)
+
+        # Wait for sculpted 3D GLB architecture to finish loading (up to 14s)
+        arch_ready = False
+        for _ in range(28):
+            arch_ok = _cdp_eval(
+                cdp,
+                "Boolean(window.__cereSculptedArchReady || (window.__cereSculptedArchMountedCount || 0) >= 4)",
+            )
+            if arch_ok is True:
+                arch_ready = True
+                break
+            time.sleep(0.5)
 
         # Wait 2 frames for clean PBR + Post-FX render
         time.sleep(0.8)
