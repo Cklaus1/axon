@@ -3953,6 +3953,18 @@ function _restoreStudioSnapshot(snap){
 
 // Pointer orbit + interactive 3D Studio drag + click-to-drive / click-to-interact raycaster
 const raycaster = new THREE.Raycaster();
+// Per-world hover highlight mode — configurable per world (guardrail #4)
+const _WORLD_HOVER_DEFAULTS = {
+  aethergate_frontier: 'full', neon_harbor: 'full', zen_sanctuary: 'subtle_diegetic',
+  sunset_speedway: 'pit_only', sunken_catacombs: 'subtle_diegetic', taste_arena: 'full',
+  founders_campus: 'full', chat_sandbox: 'full'
+};
+window.__cereHoverHighlightMode = _WORLD_HOVER_DEFAULTS[_initWorldId] || 'full';
+window.setCereHoverHighlightMode = function(mode) {
+  const m = ['full', 'subtle_diegetic', 'pit_only', 'off'].includes(String(mode)) ? String(mode) : 'full';
+  window.__cereHoverHighlightMode = m;
+  return { ok: true, mode: m };
+};
 const pointer = new THREE.Vector2();
 const _studioGroundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 const _studioHitPt = new THREE.Vector3();
@@ -4060,6 +4072,16 @@ window.addEventListener('pointermove', (e) => {
     const nowH = performance.now();
     if (e.target === C && (!window._cereHoverLastMs || nowH - window._cereHoverLastMs > 55)) {
       window._cereHoverLastMs = nowH;
+      // Per-world hover highlight mode (guardrail #4): 'off' or 'pit_only' (racing) skips the raycast entirely
+      const _hMode = window.__cereHoverHighlightMode || 'full';
+      if (_hMode === 'off' || (_hMode === 'pit_only' && typeof drivingEnt !== 'undefined' && drivingEnt)) {
+        if (window._cereHoverMats) { for (const [m, origHex, origInt] of window._cereHoverMats) { if (m && m.emissive) { m.emissive.setHex(origHex); m.emissiveIntensity = origInt; } } window._cereHoverMats = null; }
+        window._cereHoverRoot = null;
+        C.style.cursor = '';
+        const _tipOff = document.getElementById('cereHoverTip');
+        if (_tipOff) _tipOff.style.display = 'none';
+        return;
+      }
       pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
       pointer.y = -(e.clientY / window.innerHeight) * 2 + 1;
       raycaster.setFromCamera(pointer, camera);
@@ -4100,8 +4122,13 @@ window.addEventListener('pointermove', (e) => {
             for (const m of ms) {
               if (m && m.emissive) {
                 saved.push([m, m.emissive.getHex(), m.emissiveIntensity || 0]);
-                m.emissive.setHex(0x38bdf8);
-                m.emissiveIntensity = Math.max(0.55, (m.emissiveIntensity || 0) + 0.35);
+                if (_hMode === 'subtle_diegetic') {
+                  m.emissive.setHex(0xfbbf24);
+                  m.emissiveIntensity = Math.max(0.28, (m.emissiveIntensity || 0) + 0.16);
+                } else {
+                  m.emissive.setHex(0x38bdf8);
+                  m.emissiveIntensity = Math.max(0.55, (m.emissiveIntensity || 0) + 0.35);
+                }
               }
             }
           });
