@@ -776,95 +776,7 @@ def _evaluate_world_with_mel_and_council(
     bgm_note = str(bgm_info.get("critic_note") or "Functional world BGM.")[:120]
     foley_sc = aud.get("foley_mean_0_10", 7.2)
 
-    # 1. Mel VLM Eyes, Audio Ears & Lv.100 Joy / Experience Survey
-    mel_prompt = (
-        f"You are {persona.name}, finishing a full Lv.1->Lv.100 playthrough of CereWorld '{world_id}' (Wave {wave}). "
-        f"Pacing: Lv.1-3 strictly 1.0x human pace ({pacing['onboard_lv1_to_3_1x_min']}m), scaling smoothly with difficulty up to "
-        f"{pacing['scale_at_lv100']}x at Lv.100 ({pacing['total_1x_game_hrs']}h 1x game-time compressed to {pacing['actual_wall_min']}m wall-time). "
-        f"Prior memory: {mem_snip}. {prior_ticket_check} "
-        f"Live audio/music taste heard via sense_world_audio & Music/Foley Taste Head: BGM={bgm_sc}/10 ({bgm_tier}) {bgm_note}; Foley={foley_sc}/10. "
-        f"Live Chrome telemetry: 12/12 features={chrome_res['categories_mounted']}/12, meshes={chrome_res['placed_mesh_count']}, "
-        f"quests={chrome_res['bespoke_quests_count']}, interactive_ok={chrome_res['interactive_tests_ok']}, js_errors={chrome_res['js_error_count']}, "
-        f"arrival_luma={luma} (target {lo_luma}-{hi_luma}), hud_biome_match={hud_ok}, hud_text='{chrome_res.get('hud_quest_text', '')[:120]}', "
-        f"paragon_lv100_vfx={chrome_res.get('has_paragon_vfx')}, AAA_map_laws_pass={g53_pass} (rho_diff={g53_metrics.get('spearman_rho_difficulty')}, "
-        f"neg_space={g53_metrics.get('negative_space_ratio')}, meso_occlusion={g53_metrics.get('meso_occlusion_ratio')}), "
-        f"human_tom_peak_surprise={tom_summary.get('peak_surprise')}. "
-        "DEFECT-FIRST ADVERSARIAL CRITIQUE REQUIRED: Before scoring, you MUST list 2-3 concrete visual, HUD, music/foley, or endgame-pacing observations/flaws. "
-        "Look closely at the actual rendered pixels and heard audio! Be honest like a real player: "
-        "Does this world's 3D architecture, lighting, water, props, music, and HUD genuinely deliver a cohesive AAA experience? "
-        "FORBIDDEN in ab_title_suggestion: reviewer buzzwords like 'masterpiece', 'visual', 'odyssey', 'journey', 'aesthetic', 'harmony', 'testament', 'tranquil'. "
-        "ab_title_suggestion must be <=6 punchy Steam/YouTube hook words (e.g. 'Forge Blades. Slay the Rift Drake.'). "
-        "Return ONLY valid JSON: "
-        '{"joy_awe_0_10": <float 0.0-10.0>, "nps_0_10": <float 0.0-10.0>, "onboarding_0_10": <float 0.0-10.0>, "pacing_1_to_100_0_10": <float 0.0-10.0>, '
-        '"map_topology_0_10": <float 0.0-10.0>, "content_depth_0_10": <float 0.0-10.0>, "combat_feel_0_10": <float 0.0-10.0>, "audio_atmosphere_0_10": <float 0.0-10.0>, '
-        '"social_trading_0_10": <float 0.0-10.0>, "crying_in_joy_moment": "...", "mel_inner_voice": "...", '
-        '"top_praise": "...", "defects": ["..."], "world_lab_pitch_title": "...", '
-        '"ab_title_suggestion": "...", "ab_desc_suggestion": "..."}'
-        "Scoring rubric (STRICT calibration): <=5.5 if floor looks empty/missing architecture or broken lighting; "
-        "6.5-8.9 for worlds with visible visual, audio, HUD, or pacing trade-offs; "
-        "9.0-9.6 when foreground/midground/skyline show dense sculpted 3D assets, crisp uncluttered HUD, cohesive lighting, strong audio, and zero P0/P1 defects. "
-        f"ANTI-ANCHORING: Avoid defaulting to 8.5 — score honestly to 0.1 precision weighted by THIS persona's focus ({', '.join(persona.focus_areas)}), "
-        f"heard BGM={bgm_sc}/10 & Foley={foley_sc}/10, and the actual visual/HUD craft in these pixels."
-    )
-    with vlm_lock:
-        st_mel, resp_mel = _http_post_json(
-            f"{ROUTER_BASE}/v1/chat/completions",
-            {
-                "model": "fusen-local",
-                "temperature": 0.45,
-                "max_tokens": 520,
-                "messages": [
-                    {"role": "system", "content": "You are Mel, an honest, perceptive AAA game playtester. Return valid JSON only."},
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": mel_prompt},
-                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_sheet}"}},
-                        ],
-                    },
-                ],
-            },
-            timeout_s=55.0,
-        )
-    mel_raw = str(((resp_mel.get("choices") or [{}])[0].get("message") or {}).get("content", "")) if st_mel == 200 else ""
-    mel_parsed = _parse_json_from_text(mel_raw)
-
-    # 2. Council Judge #1 — fusen-local VLM Art & Biome Authenticity Director (Defect-First Adversarial!)
-    c1_prompt = (
-        f"You are Council Judge #1 (Strict AAA Art & Biome Authenticity Director) auditing CereWorld '{world_id}'. "
-        "DEFECT-FIRST ADVERSARIAL CRITIQUE REQUIRED: Before assigning score_0_10, inspect this FULL-RES arrival frame critically and list 2 concrete visual/HUD/water/lighting polish items (never rubber-stamp flat 9.5 across worlds!). Check: "
-        f"(1) Biome authenticity & silhouette depth (foreground, midground, skyline), "
-        f"(2) Lighting/exposure & water realism (arrival_luma={luma}, readable shadows & highlights, zero washed-out mirrors), "
-        f"(3) HUD cleanliness & zero text wrapping/clutter (hud_biome_match={hud_ok}), "
-        f"(4) Sculpted 3D asset craft vs flat primitives. "
-        'Return ONLY valid JSON: {"minor_polish_items": ["...", "..."], "p0_p1_defects": [], "score_0_10": <float 0.0-10.0>, "verdict": "APPROVE", "notes": "..."}'
-        "Scoring rubric (anti-sycophancy): <=5.5 if empty/broken; 7.5-8.4 if noticeable HUD/water/lighting flaws; 8.5-9.0 for strong AAA with minor polish items; 9.1-9.5 ONLY if spotless across sky, water, HUD, and sculpted depth."
-    )
-    with vlm_lock:
-        st_c1, resp_c1 = _http_post_json(
-            f"{ROUTER_BASE}/v1/chat/completions",
-            {
-                "model": "fusen-local",
-                "temperature": 0.15,
-                "max_tokens": 360,
-                "messages": [
-                    {"role": "system", "content": "You are a strict AAA WorldBench Art Director Judge. Return valid JSON only."},
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": c1_prompt},
-                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_arrival}"}},
-                        ],
-                    },
-                ],
-            },
-            timeout_s=55.0,
-        )
-    c1_raw = str(((resp_c1.get("choices") or [{}])[0].get("message") or {}).get("content", "")) if st_c1 == 200 else ""
-    c1_parsed = _parse_json_from_text(c1_raw)
-    c1_score = _extract_score_0_10(c1_raw, ("score_0_10", "score"))
-
-    # 3. Council Judge #2 — pixel-taste-v4 LoRA (:18501 /v1/judge-pair, symmetric bidirectional position-debiased!)
+    # 2. Council Judge #2 (runs FIRST so pixels inform Mel) — pixel-taste-v4 LoRA (:18501 /v1/judge-pair, symmetric bidirectional position-debiased!)
     w_anchor = ANCHOR_DIR / WORLD_ANCHORS.get(world_id, "gold_genshin_impact_1.png")
     anchor_img = w_anchor if w_anchor.is_file() else (GOLD_ANCHOR if GOLD_ANCHOR.is_file() else arrival_path)
     criteria_txt = "Blockbuster AAA PBR lighting, authentic biome identity, zero visual clutter, breathtaking framing"
@@ -913,6 +825,93 @@ def _evaluate_world_with_mel_and_council(
             c2_score = 8.6
         else:
             c2_score = 6.8
+
+    # 1. Mel VLM Eyes, Audio Ears & Lv.100 Joy / Experience Survey
+    mel_prompt = (
+        f"You are {persona.name}, finishing a full Lv.1->Lv.100 playthrough of CereWorld '{world_id}' (Wave {wave}). "
+        f"Pacing: Lv.1-3 strictly 1.0x human pace ({pacing['onboard_lv1_to_3_1x_min']}m), scaling smoothly with difficulty up to "
+        f"{pacing['scale_at_lv100']}x at Lv.100 ({pacing['total_1x_game_hrs']}h 1x game-time compressed to {pacing['actual_wall_min']}m wall-time). "
+        f"Prior memory: {mem_snip}. {prior_ticket_check} "
+        f"Live audio/music taste heard via sense_world_audio & Music/Foley Taste Head: BGM={bgm_sc}/10 ({bgm_tier}) {bgm_note}; Foley={foley_sc}/10. "
+        f"Visual anchor parity vs real AAA Gold screenshot (pixel-taste-v4): {c2_score}/10 ({c2_winner}). "
+        f"Live Chrome telemetry: 12/12 features={chrome_res['categories_mounted']}/12, meshes={chrome_res['placed_mesh_count']}, "
+        f"quests={chrome_res['bespoke_quests_count']}, interactive_ok={chrome_res['interactive_tests_ok']}, js_errors={chrome_res['js_error_count']}, "
+        f"arrival_luma={luma} (target {lo_luma}-{hi_luma}), hud_biome_match={hud_ok}, hud_text='{chrome_res.get('hud_quest_text', '')[:120]}', "
+        f"paragon_lv100_vfx={chrome_res.get('has_paragon_vfx')}, AAA_map_laws_pass={g53_pass} (rho_diff={g53_metrics.get('spearman_rho_difficulty')}, "
+        f"neg_space={g53_metrics.get('negative_space_ratio')}, meso_occlusion={g53_metrics.get('meso_occlusion_ratio')}), "
+        f"human_tom_peak_surprise={tom_summary.get('peak_surprise')}. "
+        "DEFECT-FIRST ADVERSARIAL CRITIQUE REQUIRED: Before scoring, you MUST list 2-3 concrete visual, HUD, music/foley, or endgame-pacing observations/flaws. "
+        "Look closely at the actual rendered pixels and heard audio! Be honest like a real player: "
+        "Does this world's 3D architecture, lighting, water, props, music, and HUD genuinely deliver a cohesive AAA experience? "
+        "FORBIDDEN in ab_title_suggestion: reviewer buzzwords like 'masterpiece', 'visual', 'odyssey', 'journey', 'aesthetic', 'harmony', 'testament', 'tranquil'. "
+        "ab_title_suggestion must be <=6 punchy Steam/YouTube hook words (e.g. 'Forge Blades. Slay the Rift Drake.'). "
+        "Return ONLY valid JSON: "
+        '{"joy_awe_0_10": <float 0.0-10.0>, "nps_0_10": <float 0.0-10.0>, "onboarding_0_10": <float 0.0-10.0>, "pacing_1_to_100_0_10": <float 0.0-10.0>, '
+        '"map_topology_0_10": <float 0.0-10.0>, "content_depth_0_10": <float 0.0-10.0>, "combat_feel_0_10": <float 0.0-10.0>, "audio_atmosphere_0_10": <float 0.0-10.0>, '
+        '"social_trading_0_10": <float 0.0-10.0>, "crying_in_joy_moment": "...", "mel_inner_voice": "...", '
+        '"top_praise": "...", "defects": ["..."], "world_lab_pitch_title": "...", '
+        '"ab_title_suggestion": "...", "ab_desc_suggestion": "..."}'
+        "Scoring rubric (STRICT calibration): <=5.5 if empty/broken; 7.4-8.6 for worlds with visible visual/audio/HUD trade-offs or pixel-taste-v4 < 9.0; 8.6-9.5 when pixel-taste-v4 >= 9.0 AND foreground/midground/skyline, HUD, and audio feel cohesive (still vary honestly by +/-0.5 based on THIS persona focus and concrete defects). "
+        f"ANTI-ANCHORING: Avoid defaulting to 8.5 — score honestly to 0.1 precision weighted by THIS persona's focus ({', '.join(persona.focus_areas)}), "
+        f"heard BGM={bgm_sc}/10 & Foley={foley_sc}/10, and the actual visual/HUD craft in these pixels."
+    )
+    with vlm_lock:
+        st_mel, resp_mel = _http_post_json(
+            f"{ROUTER_BASE}/v1/chat/completions",
+            {
+                "model": "fusen-local",
+                "temperature": 0.45,
+                "max_tokens": 520,
+                "messages": [
+                    {"role": "system", "content": "You are Mel, an honest, perceptive AAA game playtester. Return valid JSON only."},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": mel_prompt},
+                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_sheet}"}},
+                        ],
+                    },
+                ],
+            },
+            timeout_s=55.0,
+        )
+    mel_raw = str(((resp_mel.get("choices") or [{}])[0].get("message") or {}).get("content", "")) if st_mel == 200 else ""
+    mel_parsed = _parse_json_from_text(mel_raw)
+
+    # 3. Council Judge #1 — fusen-local VLM Art & Biome Authenticity Director (Defect-First Adversarial!)
+    c1_prompt = (
+        f"You are Council Judge #1 (Strict AAA Art & Biome Authenticity Director) auditing CereWorld '{world_id}'. "
+        "DEFECT-FIRST ADVERSARIAL CRITIQUE REQUIRED: Before assigning score_0_10, inspect this FULL-RES arrival frame critically and list 2 concrete visual/HUD/water/lighting polish items (never rubber-stamp flat 9.5 across worlds!). Check: "
+        f"(1) Biome authenticity & silhouette depth (foreground, midground, skyline), "
+        f"(2) Lighting/exposure & water realism (arrival_luma={luma}, readable shadows & highlights, zero washed-out mirrors), "
+        f"(3) HUD cleanliness & zero text wrapping/clutter (hud_biome_match={hud_ok}), "
+        f"(4) Sculpted 3D asset craft vs flat primitives. "
+        'Return ONLY valid JSON: {"minor_polish_items": ["...", "..."], "p0_p1_defects": [], "score_0_10": <float 0.0-10.0>, "verdict": "APPROVE", "notes": "..."}'
+        "Scoring rubric (anti-sycophancy): <=5.5 if empty/broken; 7.5-8.4 if noticeable HUD/water/lighting flaws; 8.5-9.0 for strong AAA with minor polish items; 9.1-9.5 ONLY if spotless across sky, water, HUD, and sculpted depth."
+    )
+    with vlm_lock:
+        st_c1, resp_c1 = _http_post_json(
+            f"{ROUTER_BASE}/v1/chat/completions",
+            {
+                "model": "fusen-local",
+                "temperature": 0.15,
+                "max_tokens": 360,
+                "messages": [
+                    {"role": "system", "content": "You are a strict AAA WorldBench Art Director Judge. Return valid JSON only."},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": c1_prompt},
+                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_arrival}"}},
+                        ],
+                    },
+                ],
+            },
+            timeout_s=55.0,
+        )
+    c1_raw = str(((resp_c1.get("choices") or [{}])[0].get("message") or {}).get("content", "")) if st_c1 == 200 else ""
+    c1_parsed = _parse_json_from_text(c1_raw)
+    c1_score = _extract_score_0_10(c1_raw, ("score_0_10", "score"))
 
     # 4. Council Judge #3 — Gameplay, Audio, Lv.1->100 Progression & Joy Director (Defect-First Adversarial!)
     c3_prompt = (
