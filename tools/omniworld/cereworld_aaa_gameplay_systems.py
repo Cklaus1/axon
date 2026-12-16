@@ -947,6 +947,15 @@ export function initAaaGameplaySystems(ctx){
             completed: false,
             branchOutcome: null,
           }));
+          if (worldId === 'zen_sanctuary' && mapped.length > 0) {
+            const firstStages = mapped[0].stages || [];
+            if (!firstStages.some(s => String(s.title || '').toLowerCase().includes('koi spirit'))) {
+              mapped[0].stages = [
+                { title: 'Chase the Golden Koi Spirit through the Wind-Rings', x: -12, z: -4, done: false },
+                ...firstStages,
+              ];
+            }
+          }
           state.quests.list = mapped;
           state.quests.activeId = mapped[0].id;
         }
