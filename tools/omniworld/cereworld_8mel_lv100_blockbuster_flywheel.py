@@ -554,6 +554,7 @@ def _vlm_chat_retry(
     attempts: int = 3,
     timeout_s: float = 60.0,
     require_json: bool = True,
+    required_keys: tuple[str, ...] = (),
 ) -> tuple[int, dict[str, Any]]:
     """POST a VLM chat payload with retries + backoff so a transient or truncated-JSON
     response never blanks out a world's score/voice during 8-thread parallel runs."""
@@ -563,7 +564,10 @@ def _vlm_chat_retry(
             st, resp = _http_post_json(f"{ROUTER_BASE}/v1/chat/completions", payload, timeout_s=timeout_s)
         content = str(((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip() if st == 200 else ""
         if st == 200 and len(content) >= 12:
-            if not require_json or bool(_parse_json_from_text(content)):
+            if not require_json:
+                return st, resp
+            parsed = _parse_json_from_text(content)
+            if isinstance(parsed, dict) and parsed and all(bool(str(parsed.get(k) or "").strip()) for k in required_keys):
                 return st, resp
         if attempt < attempts - 1:
             time.sleep(1.5 * (attempt + 1))
@@ -929,8 +933,9 @@ def _evaluate_world_with_mel_and_council(
         },
         vlm_lock,
         attempts=3,
-        timeout_s=75.0,
+        timeout_s=110.0,
         require_json=True,
+        required_keys=("mel_inner_voice",),
     )
     mel_raw = str(((resp_mel.get("choices") or [{}])[0].get("message") or {}).get("content", "")) if st_mel == 200 else ""
     mel_parsed = _parse_json_from_text(mel_raw)

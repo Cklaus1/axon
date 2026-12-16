@@ -136,7 +136,7 @@ def stitch_3panel_contact_sheet(
     With 4 frames (and ``include_debug_card=False``) the bottom-right quadrant renders
     the 4th live gameplay frame instead of the developer audit telemetry card.
     """
-    w, h = 640, 380
+    w, h = 480, 285
     sheet = Image.new("RGB", (w * 2, h * 2), (10, 14, 24))
     draw = ImageDraw.Draw(sheet)
     positions = [(0, 0), (w, 0), (0, h), (w, h)]
@@ -164,7 +164,7 @@ def stitch_3panel_contact_sheet(
             y_cur += 21
 
     out_jpg.parent.mkdir(parents=True, exist_ok=True)
-    sheet.save(out_jpg, format="JPEG", quality=88)
+    sheet.save(out_jpg, format="JPEG", quality=78)
     return out_jpg
 
 

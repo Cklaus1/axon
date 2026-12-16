@@ -45,8 +45,8 @@ WORLD_FOLEY_FILES: dict[str, tuple[str, ...]] = {
     "zen_sanctuary": ("sfx_wind_chime.ogg", "sfx_footstep_water.ogg", "sfx_footstep_grass.ogg"),
     "sunset_speedway": ("sfx_car_rev.ogg", "sfx_tire_screech.ogg", "sfx_level_up.ogg"),
     "sunken_catacombs": ("sfx_footstep_stone.ogg", "sfx_door_creak.ogg", "sfx_spell_cast.ogg"),
-    "taste_arena": ("sfx_coin_collect.ogg", "sfx_level_up.ogg", "sfx_parry_clang.ogg"),
-    "founders_campus": ("sfx_footstep_stone.ogg", "sfx_door_creak.ogg", "sfx_coin_collect.ogg"),
+    "taste_arena": ("sfx_wok_sizzle.ogg", "sfx_parry_clang.ogg", "sfx_coin_collect.ogg"),
+    "founders_campus": ("sfx_footstep_stone.ogg", "sfx_footstep_wood.ogg", "sfx_door_creak.ogg"),
     "chat_sandbox": ("sfx_wind_chime.ogg", "sfx_footstep_grass.ogg", "sfx_coin_collect.ogg"),
 }
 
