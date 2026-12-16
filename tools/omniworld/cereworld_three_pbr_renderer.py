@@ -2741,19 +2741,18 @@ const keys = {};
 if (_initWorldId === 'zen_sanctuary') { target = [0, 3.6, -6]; goalTarget = [0, 3.6, -6]; dist = 23.5; pitch = 0.16; }
 // Blockbuster Wave 5: cinematic eye-level hero arrival framing showcasing sculpted architecture, trees & skylines
 if (_initWorldId === 'neon_harbor') { target = [0.0, 3.8, -14.0]; goalTarget = [0.0, 3.8, -14.0]; dist = 17.5; pitch = 0.10; yaw = 0.06; }
-if (_initWorldId === 'founders_campus') { target = [0.0, 3.6, -13.5]; goalTarget = [0.0, 3.6, -13.5]; dist = 20.5; pitch = 0.14; yaw = 0.12; }
+if (_initWorldId === 'founders_campus') { target = [0.0, 3.6, -11.5]; goalTarget = [0.0, 3.6, -11.5]; dist = 17.5; pitch = 0.14; yaw = 0.08; }
 if (_initWorldId === 'chat_sandbox') { target = [0.0, 3.5, -10.5]; goalTarget = [0.0, 3.5, -10.5]; dist = 19.0; pitch = 0.14; yaw = 0.15; }
 // Wave 33B: Playable 3D Taste Arena Gallery Stage (360-degree rotating pedestals for 1, 2, or 4 options + Soundtrack Duel!)
 if (_initWorldId === 'taste_arena') {
-  target = [0.0, 3.8, -14.5]; goalTarget = [0.0, 3.8, -14.5]; dist = 19.5; pitch = 0.08; yaw = 0.08;
+  target = [0.0, 3.6, -12.0]; goalTarget = [0.0, 3.6, -12.0]; dist = 16.5; pitch = 0.12; yaw = 0.08;
   if (typeof crystalGroup !== 'undefined' && crystalGroup) crystalGroup.visible = false;
   if (typeof sanctumRing !== 'undefined' && sanctumRing) sanctumRing.visible = false;
   if (typeof melGroup !== 'undefined' && melGroup) { melGroup.visible = false; melGroup.traverse(o => { o.visible = false; }); }
-  if (typeof playerGroup !== 'undefined' && playerGroup) playerGroup.visible = false;
   if (typeof bossGroup !== 'undefined' && bossGroup) bossGroup.visible = false;
   const stageGroup = new THREE.Group();
   stageGroup.userData.isUtilitySurface = true;
-  const baseY = groundHeightAt(0, -1.6) - 0.38;
+  const baseY = groundHeightAt(0, -11.5) - 0.38;
   const dais = new THREE.Mesh(
     new THREE.CylinderGeometry(3.2, 3.5, 0.34, 48),
     new THREE.MeshStandardMaterial({
@@ -2765,14 +2764,14 @@ if (_initWorldId === 'taste_arena') {
       metalness: 0.08,
     })
   );
-  dais.position.set(0, baseY + 0.19, -5.5);
+  dais.position.set(0, baseY + 0.19, -11.5);
   dais.receiveShadow = true;
   const goldTrim = new THREE.Mesh(
     new THREE.TorusGeometry(3.18, 0.06, 12, 64),
     new THREE.MeshStandardMaterial({ color: 0xfbbf24, emissive: 0x78350f, emissiveIntensity: 0.45, roughness: 0.25, metalness: 0.9 })
   );
   goldTrim.rotation.x = Math.PI / 2;
-  goldTrim.position.set(0, baseY + 0.40, -5.5);
+  goldTrim.position.set(0, baseY + 0.40, -11.5);
   // Sculpted 3D Colosseum Stone Arch + Golden Pagoda Sanctuary frame the north vista (replaces flat 2D billboard)
   // Fix: backdropWall removed — its cylinder arc wrapped BEHIND the camera (+Z) and
   // blocked the viewport when walking W/D. The dais + gold trim read as the stage alone.
@@ -2804,7 +2803,7 @@ if (_initWorldId === 'taste_arena') {
   // duel is clicked). Registered as a normal turntable so it keeps spinning + colliding.
   {
     const defPed = new THREE.Group();
-    defPed.position.set(0, baseY + 0.38, -5.5);
+    defPed.position.set(0, baseY + 0.38, -11.5);
     const defPlinth = new THREE.Mesh(
       new THREE.CylinderGeometry(1.18, 1.32, 0.34, 32),
       new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.32, metalness: 0.72 })
@@ -2820,8 +2819,9 @@ if (_initWorldId === 'taste_arena') {
     const defPivot = new THREE.Group();
     defPivot.position.y = 0.36;
     defPed.add(defPlinth, defRing, defPivot);
-    // Golden crystal trophy: faceted gem + stem + faceted base
+    // Golden crystal trophy kept registered for duel stage, hidden during arrival hero shot
     const trophy = new THREE.Group();
+    trophy.visible = false;
     const gemMat = new THREE.MeshStandardMaterial({ color: 0xffc94d, emissive: 0xb45309, emissiveIntensity: 0.6, roughness: 0.12, metalness: 0.9 });
     const gem = new THREE.Mesh(new THREE.OctahedronGeometry(0.34, 0), gemMat);
     gem.position.y = 1.32;
@@ -6478,6 +6478,44 @@ const _SCULPTED_ARCH_KITS = {
       })(), taxCategory: 'vehicles_mounts' },
   ],
   taste_arena: [
+    // Hero Culinary Citadel & Arrival Framing FIRST so they load in <300ms before perimeter rings
+    { glb: 'gothic_castle_keep.glb', placements: [
+        { pos: [0, 0, -38], h: 24.0, rotY: 0.0 },
+        { pos: [-24, 0, -32], h: 20.0, rotY: 0.35 },
+        { pos: [24, 0, -32], h: 20.0, rotY: -0.35 },
+      ], taxCategory: 'landmarks' },
+    { glb: 'fantasy_stone_arch_3d.glb', placements: [
+        { pos: [0, 0, -14.5], h: 8.2, rotY: 0.0 },
+      ], taxCategory: 'landmarks', walkable: true },
+    { glb: 'zen_pagoda_shrine_3d.glb', placements: [
+        { pos: [0, 0, -24.5], h: 13.0, rotY: 0.0 },
+      ], taxCategory: 'landmarks' },
+    { glb: 'fantasy_village_cottage_3d.glb', placements: [
+        { pos: [-14, 0, -18], h: 7.2, rotY: 0.4 },
+        { pos: [14, 0, -18], h: 7.2, rotY: -0.4 },
+        { pos: [-20, 0, -11], h: 6.8, rotY: 0.65 },
+        { pos: [20, 0, -11], h: 6.8, rotY: -0.65 },
+      ], taxCategory: 'enterable_interiors' },
+    { glb: 'bazaar_stall_3d.glb', placements: [
+        { pos: [-10.5, 0, -9.5], h: 4.5, rotY: 0.45 },
+        { pos: [10.5, 0, -9.5], h: 4.5, rotY: -0.45 },
+      ], taxCategory: 'commercial_shops' },
+    { glb: 'zen_machiya_teahouse_3d.glb', placements: [
+        { pos: [-16, 0, -14], h: 6.2, rotY: 0.38 },
+        { pos: [16, 0, -14], h: 6.2, rotY: -0.38 },
+      ], taxCategory: 'enterable_interiors' },
+    { glb: 'zen_sakura_tree_3d.glb', placements: [
+        { pos: [-13, 0, -22], h: 9.2, rotY: 0.2 },
+        { pos: [13, 0, -22], h: 9.2, rotY: -0.5 },
+        { pos: [-22, 0, -4], h: 9.2, rotY: 1.1 },
+        { pos: [22, 0, -4], h: 9.2, rotY: -1.1 },
+      ], taxCategory: 'street_clutter' },
+    { glb: 'fantasy_oak_tree_3d.glb', placements: [
+        { pos: [-19, 0, -28], h: 9.5, rotY: 0.3 },
+        { pos: [19, 0, -28], h: 9.5, rotY: -0.3 },
+        { pos: [-9, 0, -30], h: 9.0, rotY: 0.5 },
+        { pos: [9, 0, -30], h: 9.0, rotY: -0.5 },
+      ], taxCategory: 'street_clutter' },
     // fantasy_stone_arch_3d — 4 symmetrical framing arches at R=28
     { glb: 'fantasy_stone_arch_3d.glb', placements: (function(){
         const arr = [];
@@ -6605,35 +6643,26 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [-44, 0, -48], h: 1.42, rotY: 0.6 },
         { pos: [44, 0, -48], h: 1.42, rotY: -0.6 },
       ], taxCategory: 'vehicles_mounts' },
-    // Sculpted 3D Golden Hearth Festival Colosseum framing (replaces flat 2D billboard)
-    { glb: 'fantasy_stone_arch_3d.glb', placements: [
-        { pos: [0, 0, -15.5], h: 8.2, rotY: 0.0 },
-      ], taxCategory: 'landmarks', walkable: true },
-    { glb: 'zen_pagoda_shrine_3d.glb', placements: [
-        { pos: [0, 0, -25.0], h: 12.8, rotY: 0.0 },
-      ], taxCategory: 'landmarks' },
-    { glb: 'bazaar_stall_3d.glb', placements: [
-        { pos: [-11.5, 0, -9.5], h: 4.4, rotY: 0.45 },
-        { pos: [11.5, 0, -9.5], h: 4.4, rotY: -0.45 },
-      ], taxCategory: 'commercial_shops' },
-    // Sculpted Hunyuan3D Sakura & Teahouse flanking the Golden Hearth Stage (zero lathe vases!)
-    { glb: 'zen_machiya_teahouse_3d.glb', placements: [
-        { pos: [-16, 0, -14], h: 6.2, rotY: 0.38 },
-        { pos: [16, 0, -14], h: 6.2, rotY: -0.38 },
-      ], taxCategory: 'enterable_interiors' },
-    { glb: 'zen_sakura_tree_3d.glb', placements: [
-        { pos: [-14, 0, -19], h: 8.8, rotY: 0.2 },
-        { pos: [14, 0, -19], h: 8.8, rotY: -0.5 },
-        { pos: [-22, 0, -4], h: 9.2, rotY: 1.1 },
-        { pos: [22, 0, -4], h: 9.2, rotY: -1.1 },
-      ], taxCategory: 'street_clutter' },
   ],
   founders_campus: [
-    { glb: 'neon_megatower_3d.glb', placements: [
-        { pos: [-26, 0, -28], h: 22.0, rotY: 0.3 },
-        { pos: [26, 0, -28], h: 24.0, rotY: -0.3 },
-        { pos: [-34, 0, -6], h: 19.0, rotY: 1.1 },
-        { pos: [34, 0, -6], h: 20.0, rotY: -1.1 },
+    { glb: 'gothic_castle_keep.glb', placements: [
+        { pos: [0, 0, -42], h: 24.0, rotY: 0.0 },
+        { pos: [-24, 0, -32], h: 20.0, rotY: 0.35 },
+        { pos: [24, 0, -32], h: 20.0, rotY: -0.35 },
+      ], taxCategory: 'modular_towers' },
+    { glb: 'fantasy_village_cottage_3d.glb', placements: [
+        { pos: [-17, 0, -22], h: 7.2, rotY: 0.35 },
+        { pos: [17, 0, -22], h: 7.2, rotY: -0.35 },
+        { pos: [-9, 0, -26], h: 6.8, rotY: 0.2 },
+        { pos: [9, 0, -26], h: 6.8, rotY: -0.2 },
+        { pos: [-24, 0, -14], h: 7.0, rotY: 0.65 },
+        { pos: [24, 0, -14], h: 7.0, rotY: -0.65 },
+      ], taxCategory: 'enterable_interiors' },
+    { glb: 'fantasy_watchtower_3d.glb', placements: [
+        { pos: [-15, 0, -34], h: 14.5, rotY: 0.2 },
+        { pos: [15, 0, -34], h: 14.5, rotY: -0.2 },
+        { pos: [-30, 0, -22], h: 13.5, rotY: 0.8 },
+        { pos: [30, 0, -22], h: 13.5, rotY: -0.8 },
       ], taxCategory: 'modular_towers' },
     { glb: 'zen_machiya_teahouse_3d.glb', placements: [
         { pos: [-16, 0, -10], h: 6.4, rotY: 0.42 },
@@ -6657,7 +6686,7 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [23, 0, 10], h: 7.0, rotY: -1.2 },
       ], taxCategory: 'landmarks' },
     { glb: 'observatory_tower_3d.glb', placements: [
-        { pos: [0, 0, -34], h: 15.0, rotY: 0.0 },
+        { pos: [0, 0, -31], h: 14.5, rotY: 0.0 },
       ], taxCategory: 'landmarks' },
     { glb: 'speedway_palm_tree_3d.glb', placements: [
         { pos: [-15, 0, -18], h: 7.8, rotY: 0.2 },
@@ -6668,6 +6697,10 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [18, 0, 14], h: 7.4, rotY: -1.4 },
       ], taxCategory: 'street_clutter' },
     { glb: 'fantasy_oak_tree_3d.glb', placements: [
+        { pos: [-12, 0, -29], h: 9.2, rotY: 0.2 },
+        { pos: [12, 0, -29], h: 9.2, rotY: -0.2 },
+        { pos: [-21, 0, -26], h: 9.2, rotY: 0.4 },
+        { pos: [21, 0, -26], h: 9.2, rotY: -0.4 },
         { pos: [-26, 0, -16], h: 8.5, rotY: 0.3 },
         { pos: [26, 0, -16], h: 8.5, rotY: -0.5 },
         { pos: [-24, 0, 18], h: 8.2, rotY: 1.1 },
