@@ -36,7 +36,10 @@ _STEM_CODE_RE = re.compile(
     r"|algorithm|complexity|physics|chemistry|biology|circuit|quantum|thermodynamics)\b",
     flags=re.IGNORECASE,
 )
-_MCQ_RE = re.compile(r"\([a-j]\)\s+.+\([b-j]\)", flags=re.IGNORECASE | re.DOTALL)
+_MCQ_RE = re.compile(
+    r"(?:\([a-j]\)\s+.+\([b-j]\)|(?:^|\n)\s*[a-j]\)\s+.+(?:\n|\s)[b-j]\)|(?:^|\n)\s*[A-J]\.\s+.+(?:\n|\s)[B-J]\.)",
+    flags=re.IGNORECASE | re.DOTALL,
+)
 _LONG_FMT_RE = re.compile(
     r"\b(?:write|essay|story|paragraph|bullet|section|json|format|constraint)\b",
     flags=re.IGNORECASE,
@@ -73,6 +76,8 @@ def _detect_tool_graph(prompt: str, has_tools: bool) -> list[str]:
     tools: list[str] = []
     if not prompt:
         return tools
+    if has_tools:
+        tools.append("tool_call_graph_guard")
     try:
         import format_constraint_guard as fcg  # type: ignore[import-not-found]
 
@@ -88,6 +93,13 @@ def _detect_tool_graph(prompt: str, has_tools: bool) -> list[str]:
                 tools.append("python_sympy_tir")
         except Exception:
             pass
+    low = prompt.lower()
+    if any(k in low for k in ("sample input", "def ", "python 3", "stdin", "task_func", "unittest", "algorithm")):
+        tools.append("code_sandbox_tir")
+    if "unified diff" in low or ("--- a/" in prompt and "+++ b/" in prompt):
+        tools.append("repo_diff_guard")
+    if re.search(r"\barxiv\s*[:/]?\s*\d{4}\.\d{4,5}\b", low):
+        tools.append("citation_tkg_guard")
     return tools
 
 
@@ -256,6 +268,7 @@ def _default_openai_call(
     max_tokens: int,
     temperature: float,
     timeout_s: float,
+    extra_headers: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     payload = json.dumps({
@@ -265,7 +278,10 @@ def _default_openai_call(
         "temperature": float(temperature),
         "stream": False,
     }).encode("utf-8")
-    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"}, method="POST")
+    hdrs = {"Content-Type": "application/json"}
+    if extra_headers:
+        hdrs.update(extra_headers)
+    req = urllib.request.Request(url, data=payload, headers=hdrs, method="POST")
     try:
         with urllib.request.urlopen(req, timeout=timeout_s) as resp:
             obj = json.loads(resp.read().decode("utf-8", errors="replace"))
@@ -302,6 +318,7 @@ def run_dual_lane_best_of_n(
     timeout_s: float = 120.0,
     call_fn: Callable[..., dict[str, Any]] | None = None,
     verified_answer: str | None = None,
+    verifier_fn: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
     """Fan out N=2 concurrent candidates across primary + peer lanes at ~1x wall-clock time."""
     t_start = time.perf_counter()
@@ -320,9 +337,29 @@ def run_dual_lane_best_of_n(
         res = fn(url, mdl, messages, max_tokens, temp, timeout_s)
         return {**res, "lane": lane, "url": url, "model": mdl, "temperature": temp}
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(specs)) as ex:
+    candidates: list[dict[str, Any]] = []
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(specs))
+    try:
         futs = [ex.submit(_run_one, sp) for sp in specs]
-        candidates = [f.result() for f in futs]
+        for fut in concurrent.futures.as_completed(futs):
+            cand = fut.result()
+            candidates.append(cand)
+            if verifier_fn is not None and cand.get("ok") and verifier_fn(str(cand.get("text") or "")):
+                for other in futs:
+                    other.cancel()
+                wall_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+                return {
+                    "ok": True,
+                    "winner": cand,
+                    "candidates": candidates,
+                    "agreement": False,
+                    "votes": {extract_canonical_answer(str(cand.get("text") or "")): 1},
+                    "selection_reason": "verifier_early_win",
+                    "wall_ms": wall_ms,
+                    "wrong_acc": 0,
+                }
+    finally:
+        ex.shutdown(wait=False)
 
     sel = select_best_candidate(candidates, verified_answer=verified_answer)
     wall_ms = round((time.perf_counter() - t_start) * 1000.0, 2)

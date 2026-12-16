@@ -4055,6 +4055,9 @@ class FusenRouterEngine:
             "python_tir_verifications": 0,
             "python_tir_corrections": 0,
             "tool_dpo_harvested": 0,
+            "code_sandbox_verifications": 0,
+            "code_sandbox_repairs": 0,
+            "tool_guard_repairs": 0,
         }
         self.tool_dpo_path = Path(
             os.environ.get(
@@ -5742,12 +5745,15 @@ class FusenRouterEngine:
         a7 = plan.get("adaptive_7axis") if isinstance(plan.get("adaptive_7axis"), dict) else {}
         tier = str(tb.get("tier") or a7.get("tier") or plan.get("tier") or "")
         if "competition_math" not in tier and "hard_math" not in tier:
-            if _hdr_ci(incoming_headers or {}, "x-fusen-python-tir") != "1":
-                return "skipped", raw
+            _pl = prompt.lower()
+            if not ("stem_code_edit" in tier and not any(k in _pl for k in ("sample input", "task_func", "competitive programming", "unified diff", "unittest"))):
+                if _hdr_ci(incoming_headers or {}, "x-fusen-python-tir") != "1":
+                    return "skipped", raw
         try:
             from python_sympy_tir import (
                 build_tir_codegen_prompt,
                 build_tir_reconcile_prompt,
+                build_tir_retry_prompt,
                 extract_python_block,
                 run_sandboxed_python,
                 should_trigger_python_tir,
@@ -5777,7 +5783,7 @@ class FusenRouterEngine:
             {
                 "model": target_model,
                 "messages": [{"role": "user", "content": codegen_prompt}],
-                "max_tokens": 1536,
+                "max_tokens": 3072,
                 "stream": False,
                 "chat_template_kwargs": {"enable_thinking": False},
             },
@@ -5803,10 +5809,82 @@ class FusenRouterEngine:
         # Step B: extract and run sandboxed Python
         py_code = extract_python_block(g_text)
         if not py_code:
-            return "skipped", raw
-        sandbox = run_sandboxed_python(py_code, timeout_s=4.0)
+            # Retry once with error feedback
+            try:
+                retry_prompt = build_tir_retry_prompt(prompt, str(g_text or "")[:1200], "no valid code block found")
+            except Exception:
+                return "skipped", raw
+            retry_body = sanitize_qwen4_payload(
+                {
+                    "model": target_model,
+                    "messages": [{"role": "user", "content": retry_prompt}],
+                    "max_tokens": 2048,
+                    "stream": False,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                },
+                target_model=target_model,
+                api_shape="openai",
+            )
+            try:
+                r_code, _r_ct, r_raw = self._forward_http(
+                    f"{self.gpu0_url}{endpoint_suffix}", retry_body, {}, up_hdrs, timeout_s=45.0
+                )
+            except Exception:
+                return "skipped", raw
+            if r_code != 200 or not r_raw:
+                return "skipped", raw
+            try:
+                r_obj = json.loads(r_raw.decode("utf-8"))
+                r_choices = r_obj.get("choices") or []
+                retry_text = str((r_choices[0].get("message") or {}).get("content") or "") if r_choices else ""
+            except Exception:
+                return "skipped", raw
+            if not retry_text:
+                return "skipped", raw
+            py_code = extract_python_block(retry_text)
+            if not py_code:
+                return "skipped", raw
+        sandbox = run_sandboxed_python(py_code, timeout_s=6.0)
         if not sandbox.get("ok") or not str(sandbox.get("stdout") or "").strip():
-            return "skipped", raw
+            # Retry once with sandbox error feedback
+            err_reason = str(sandbox.get("error") or sandbox.get("stderr") or "execution failed")
+            try:
+                retry_prompt = build_tir_retry_prompt(prompt, py_code[:1200], err_reason)
+            except Exception:
+                return "skipped", raw
+            retry_body = sanitize_qwen4_payload(
+                {
+                    "model": target_model,
+                    "messages": [{"role": "user", "content": retry_prompt}],
+                    "max_tokens": 2048,
+                    "stream": False,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                },
+                target_model=target_model,
+                api_shape="openai",
+            )
+            try:
+                r_code, _r_ct, r_raw = self._forward_http(
+                    f"{self.gpu0_url}{endpoint_suffix}", retry_body, {}, up_hdrs, timeout_s=45.0
+                )
+            except Exception:
+                return "skipped", raw
+            if r_code != 200 or not r_raw:
+                return "skipped", raw
+            try:
+                r_obj = json.loads(r_raw.decode("utf-8"))
+                r_choices = r_obj.get("choices") or []
+                retry_text = str((r_choices[0].get("message") or {}).get("content") or "") if r_choices else ""
+            except Exception:
+                return "skipped", raw
+            if not retry_text:
+                return "skipped", raw
+            py_code = extract_python_block(retry_text)
+            if not py_code:
+                return "skipped", raw
+            sandbox = run_sandboxed_python(py_code, timeout_s=6.0)
+            if not sandbox.get("ok") or not str(sandbox.get("stdout") or "").strip():
+                return "skipped", raw
         stdout = str(sandbox.get("stdout") or "").strip()
         with self._lock:
             self.stats["python_tir_verifications"] = int(self.stats.get("python_tir_verifications", 0)) + 1
@@ -5856,6 +5934,161 @@ class FusenRouterEngine:
         choices[0]["message"]["content"] = reconciled
         obj["python_tir"] = {"verified": True, "stdout": stdout[:512]}
         return "verified", json.dumps(obj).encode("utf-8")
+
+    def _maybe_code_sandbox_tir_gpu0(
+        self,
+        api_shape: str,
+        endpoint_suffix: str,
+        prompt: str,
+        clean_body: dict[str, Any],
+        incoming_headers: dict[str, str] | None,
+        trace_hdrs: dict[str, str],
+        code: int,
+        raw: bytes,
+        is_stream: bool,
+    ) -> tuple[str, bytes]:
+        """Deterministic code-sandbox TIR: extract Python, verify, optionally repair."""
+        if (
+            os.environ.get("FUSEN_CODE_SANDBOX_TIR", "1") == "0"
+            or _hdr_ci(incoming_headers or {}, "x-fusen-code-sandbox-tir") == "0"
+            or api_shape != "openai"
+            or is_stream
+            or code != 200
+            or not raw
+            or bool(clean_body.get("tools"))
+        ):
+            return "skipped", raw
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return "skipped", raw
+        choices = obj.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            return "skipped", raw
+        msg = choices[0].get("message") if isinstance(choices[0].get("message"), dict) else {}
+        if msg.get("tool_calls"):
+            return "skipped", raw
+        initial_content = str(msg.get("content") or "")
+        if not initial_content:
+            return "skipped", raw
+        try:
+            from code_sandbox_tir import (
+                build_code_repair_prompt,
+                extract_python_code_block,
+                should_trigger_code_sandbox_tir,
+                verify_python_candidate,
+            )
+        except Exception:
+            return "skipped", raw
+        if not should_trigger_code_sandbox_tir(prompt, initial_content):
+            return "skipped", raw
+        py_code = extract_python_code_block(initial_content)
+        if not py_code:
+            return "skipped", raw
+        v = verify_python_candidate(py_code, prompt, timeout_s=4.0)
+        if v.get("ok"):
+            with self._lock:
+                self.stats["code_sandbox_verifications"] = int(self.stats.get("code_sandbox_verifications", 0)) + 1
+            obj["code_sandbox_tir"] = {"verified": True, "stage": v.get("stage"), "samples_passed": v.get("samples_passed", 0)}
+            return "verified", json.dumps(obj).encode("utf-8")
+        # Up to 2 repair turns
+        target_model = resolve_gpu0_target_model(str(clean_body.get("model") or ""))
+        up_hdrs = dict(trace_hdrs)
+        if self.gpu0_token:
+            up_hdrs["Authorization"] = f"Bearer {self.gpu0_token}"
+        cur_code = py_code
+        fixed_text = ""
+        for turn, temp in enumerate((0.0, 0.3)):
+            repair_prompt = build_code_repair_prompt(prompt, cur_code, str(v.get("error") or ""))
+            repair_body = sanitize_qwen4_payload(
+                {
+                    "model": target_model,
+                    "messages": [{"role": "user", "content": repair_prompt}],
+                    "max_tokens": 4096,
+                    "stream": False,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                    "temperature": temp,
+                },
+                target_model=target_model,
+                api_shape="openai",
+            )
+            try:
+                r_code, _r_ct, r_raw = self._forward_http(
+                    f"{self.gpu0_url}{endpoint_suffix}", repair_body, {}, up_hdrs, timeout_s=60.0
+                )
+            except Exception:
+                break
+            if r_code != 200 or not r_raw:
+                break
+            try:
+                r_obj = json.loads(r_raw.decode("utf-8"))
+                r_choices = r_obj.get("choices") or []
+                fixed_text = str((r_choices[0].get("message") or {}).get("content") or "").strip() if r_choices else ""
+            except Exception:
+                break
+            if not fixed_text:
+                break
+            new_code = extract_python_code_block(fixed_text)
+            if not new_code:
+                break
+            cur_code = new_code
+            v = verify_python_candidate(cur_code, prompt, timeout_s=4.0)
+            if v.get("ok"):
+                choices[0]["message"]["content"] = fixed_text
+                with self._lock:
+                    self.stats["code_sandbox_verifications"] = int(self.stats.get("code_sandbox_verifications", 0)) + 1
+                    self.stats["code_sandbox_repairs"] = int(self.stats.get("code_sandbox_repairs", 0)) + 1
+                self._harvest_verified_tool_dpo(
+                    source="code_sandbox_tir",
+                    prompt=prompt,
+                    rejected=initial_content,
+                    chosen=fixed_text,
+                    incoming_headers=incoming_headers,
+                    metadata={"stage": v.get("stage")},
+                )
+                obj["code_sandbox_tir"] = {"verified": True, "repaired": True, "stage": v.get("stage"), "samples_passed": v.get("samples_passed", 0)}
+                return "repaired", json.dumps(obj).encode("utf-8")
+        return "skipped", raw
+
+    def _maybe_tool_call_guard_gpu0(
+        self,
+        api_shape: str,
+        prompt: str,
+        clean_body: dict[str, Any],
+        code: int,
+        raw: bytes,
+        is_stream: bool,
+    ) -> tuple[str, bytes]:
+        """Deterministic tool-call graph guard for OpenAI responses with tool calls."""
+        if (
+            api_shape != "openai"
+            or is_stream
+            or code != 200
+            or not raw
+            or not clean_body.get("tools")
+        ):
+            return "skipped", raw
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return "skipped", raw
+        choices = obj.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            return "skipped", raw
+        msg = choices[0].get("message") if isinstance(choices[0].get("message"), dict) else {}
+        if not msg.get("tool_calls"):
+            return "skipped", raw
+        try:
+            from tool_call_graph_guard import guard_openai_tool_response
+        except Exception:
+            return "skipped", raw
+        g = guard_openai_tool_response(prompt, obj, clean_body.get("tools"))
+        if g.get("applied") and g.get("repairs"):
+            with self._lock:
+                self.stats["tool_guard_repairs"] = int(self.stats.get("tool_guard_repairs", 0)) + 1
+            obj["tool_call_guard"] = g
+            return "repaired", json.dumps(obj).encode("utf-8")
+        return "skipped", raw
 
     def _dispatch_gpu0_inkling(
         self,
@@ -6380,7 +6613,8 @@ class FusenRouterEngine:
                     self.stats["cache_ttl_1h_upgrades"] += ttl_upgraded
 
         # Step 2 (Tier 0a — #26 Semantic Memo Cache + #59 Near-miss 0.85..0.94 verification via fusen-decision)
-        if not tools and not has_images and prompt and len(clean_body.get("messages") or []) <= 2:
+        _bypass_memo = _hdr_ci(incoming_headers or {}, "x-fusen-eval") == "1" or _hdr_ci(incoming_headers or {}, "x-fusen-memo-bypass") == "1"
+        if not _bypass_memo and not tools and not has_images and prompt and len(clean_body.get("messages") or []) <= 2:
             hit = self.memo.get(prompt, enforce_readonly=True)
             if hit.hit and hit.response:
                 with self._lock:
@@ -6840,6 +7074,16 @@ class FusenRouterEngine:
                     )
                     if tir_status == "verified":
                         extra_out["X-Fusen-Python-TIR"] = "verified"
+                    cs_status, raw = self._maybe_code_sandbox_tir_gpu0(
+                        api_shape, endpoint_suffix, prompt, clean_body, incoming_headers, trace_hdrs, code, raw, is_stream
+                    )
+                    if cs_status in ("verified", "repaired"):
+                        extra_out["X-Fusen-Code-TIR"] = cs_status
+                    tg_status, raw = self._maybe_tool_call_guard_gpu0(
+                        api_shape, prompt, clean_body, code, raw, is_stream
+                    )
+                    if tg_status == "repaired":
+                        extra_out["X-Fusen-Tool-Guard"] = "repaired"
                     _a7 = plan.get("adaptive_7axis")
                     if isinstance(_a7, dict):
                         try:
@@ -6859,7 +7103,8 @@ class FusenRouterEngine:
                     target_label = "claude-sonnet-5-5"
                     extra_out["X-Fusen-Post-Critic"] = "escalated"
                 else:
-                    self._maybe_memo_store(api_shape, prompt, tools, is_stream, code, raw)
+                    if not _bypass_memo:
+                        self._maybe_memo_store(api_shape, prompt, tools, is_stream, code, raw)
                 (_tot_tok, _cached_tok), _u_src, _u_err = _extract_response_usage_tokens(raw)
                 _pref_hit = self._check_and_record_prefix_reuse(selected_tier, clean_body)
                 self._record_done(
@@ -11495,7 +11740,9 @@ def make_handler(engine: FusenRouterEngine):
                 self._send_json(404, {"ok": False, "error": "not found"})
                 return
 
-            if _post_path in ("/v1/tools/format_guard", "/v1/tools/python_verify", "/v1/tools/adaptive_plan"):
+            if _post_path in ("/v1/tools/format_guard", "/v1/tools/python_verify", "/v1/tools/adaptive_plan",
+                              "/v1/tools/code_verify", "/v1/tools/repo_diff", "/v1/tools/tool_guard",
+                              "/v1/tools/citation_verify", "/v1/tools/structured_validate"):
                 body, err_code = self._read_json_body()
                 if err_code != 200:
                     self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
@@ -11511,10 +11758,85 @@ def make_handler(engine: FusenRouterEngine):
                         timeout_s = min(8.0, float(body.get("timeout_s", 4.0)))
                         res = _rsp(code, timeout_s=timeout_s)
                         self._send_json(200 if res.get("ok") else 400, res)
+                    elif _post_path == "/v1/tools/code_verify":
+                        from code_sandbox_tir import verify_python_candidate as _cvs
+                        res = _cvs(str(body.get("code") or ""), str(body.get("prompt") or ""), timeout_s=min(8.0, float(body.get("timeout_s", 4.0))))
+                        self._send_json(200 if res.get("ok") else 400, res)
+                    elif _post_path == "/v1/tools/repo_diff":
+                        from repo_diff_guard import verify_diff_against_repo as _vdr
+                        res = _vdr(str(body.get("diff_text") or ""), str(body.get("repo_dir") or ""))
+                        self._send_json(200 if res.get("ok") else 400, res)
+                    elif _post_path == "/v1/tools/tool_guard":
+                        from tool_call_graph_guard import validate_and_repair_tool_calls as _vgc
+                        res = _vgc(body.get("tool_calls") or [], body.get("schemas") or {})
+                        self._send_json(200, {"ok": True, **res})
+                    elif _post_path == "/v1/tools/citation_verify":
+                        from citation_tkg_guard import verify_citations_against_tkg as _vcg
+                        text_in = str(body.get("text") or "")
+                        res = _vcg(text_in)
+                        self._send_json(200, {"ok": True, **res})
+                    elif _post_path == "/v1/tools/structured_validate":
+                        from format_constraint_guard import validate_structured_output as _vso
+                        res = _vso(
+                            str(body.get("text") or body.get("output_text") or ""),
+                            str(body.get("fmt") or "json"),
+                            body.get("schema") if isinstance(body.get("schema"), dict) else None,
+                        )
+                        self._send_json(200 if res.get("ok") else 400, res)
                     else:
                         from adaptive_compute_policy import build_7axis_compute_plan as _b7, policy_to_headers as _p7h
                         plan = _b7(str(body.get("prompt") or ""), phase=str(body.get("phase") or "general"), domain=str(body.get("domain") or "general"), has_tools=bool(body.get("has_tools")), prompt_chars=len(str(body.get("prompt") or "")))
                         self._send_json(200, {"ok": True, "plan": plan, "headers": _p7h(plan)})
+                except Exception as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                return
+
+            if _post_path in ("/v1/brain/cockpit", "/v1/brain/memory", "/v1/brain/taste", "/v1/brain/event", "/v1/brain/experiment"):
+                body, err_code = self._read_json_body()
+                if err_code != 200:
+                    self._send_json(err_code, {"error": "Invalid JSON body"} if err_code == 400 else {"error": "Payload too large"})
+                    return
+                try:
+                    if _post_path == "/v1/brain/cockpit":
+                        from brain_evolution_loop import build_brain_cockpit_snapshot as _bcs
+                        res = _bcs()
+                    elif _post_path == "/v1/brain/memory":
+                        from brain_cognition_core import BrainMemoryStore
+                        store = BrainMemoryStore()
+                        try:
+                            if body.get("recall"):
+                                res = {"ok": True, "memories": store.recall_memories(str(body.get("query") or ""), tiers=body.get("tiers"), scope=body.get("scope"), limit=int(body.get("limit", 6)))}
+                            else:
+                                res = store.store_memory(str(body.get("tier") or "episodic"), str(body.get("scope") or "global"), str(body.get("content") or ""), tags=str(body.get("tags") or ""), importance=float(body.get("importance", 0.7)))
+                        finally:
+                            store.close()
+                    elif _post_path == "/v1/brain/taste":
+                        from brain_cognition_core import BrainMemoryStore
+                        store = BrainMemoryStore()
+                        try:
+                            res = store.record_human_taste_rule(
+                                str(body.get("rule_text") or ""),
+                                bad_example=str(body.get("bad_example") or ""),
+                                good_example=str(body.get("good_example") or ""),
+                                scope=str(body.get("scope") or "global"),
+                            )
+                        finally:
+                            store.close()
+                    elif _post_path == "/v1/brain/event":
+                        from brain_science_nervous_trust import EventNervousRouter
+                        if not hasattr(engine, "_brain_event_router") or engine._brain_event_router is None:
+                            engine._brain_event_router = EventNervousRouter()
+                        res = engine._brain_event_router.dispatch(str(body.get("event_type") or ""), payload=body.get("payload"))
+                    else:
+                        from brain_science_nervous_trust import evaluate_ab_experiment as _ea
+                        res = _ea(
+                            ctrl_pass=int(body.get("ctrl_pass", 0)),
+                            ctrl_n=int(body.get("ctrl_n", 0)),
+                            treat_pass=int(body.get("treat_pass", 0)),
+                            treat_n=int(body.get("treat_n", 0)),
+                            alpha=float(body.get("alpha", 0.05)),
+                        )
+                    self._send_json(200 if res.get("ok", True) else 400, res)
                 except Exception as exc:
                     self._send_json(500, {"ok": False, "error": str(exc)})
                 return

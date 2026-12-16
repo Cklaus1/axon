@@ -185,13 +185,16 @@ def _extract_query_terms(prompt: str, limit: int = 5) -> list[str]:
     return out
 
 
+_RESEARCH_SCHEMA_CACHE: dict[str, dict[str, Any]] = {}
+
+
 def execute_adaptive_tkg_retrieval(
     prompt: str,
     tier: str = "format_general",
     research_db: str = "/var/lib/axon-forge/kg/research_tkg.sqlite",
     theorem_db: str = "/var/lib/axon-forge/kg/theorem_tkg.sqlite",
 ) -> dict[str, Any]:
-    """Execute 0-hop, 1-hop, or 2-hop read-only TKG retrieval over live SQLite knowledge graphs."""
+    """Execute 0-hop, 1-hop, or 2-hop read-only TKG retrieval using FTS5 BM25 (<1ms) when available."""
     t0 = time.perf_counter()
     plan = select_retrieval_depth(prompt, tier=tier)
     hops = int(plan["hops"])
@@ -207,15 +210,44 @@ def execute_adaptive_tkg_retrieval(
         try:
             conn = sqlite3.connect(f"file:{research_db}?mode=ro", uri=True, timeout=1.0)
             try:
-                cols = {r[1] for r in conn.execute("PRAGMA table_info(papers)").fetchall()}
-                summary_col = "dense_summary" if "dense_summary" in cols else ("abstract" if "abstract" in cols else "title")
-                if "title" in cols:
+                meta = _RESEARCH_SCHEMA_CACHE.get(research_db)
+                if meta is None:
+                    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                    cols = {r[1] for r in conn.execute("PRAGMA table_info(papers)").fetchall()} if "papers" in tables else set()
+                    meta = {
+                        "has_fts": "papers_fts" in tables,
+                        "cols": cols,
+                        "summary_col": "dense_summary" if "dense_summary" in cols else ("abstract" if "abstract" in cols else "title"),
+                    }
+                    _RESEARCH_SCHEMA_CACHE[research_db] = meta
+
+                if meta["has_fts"]:
+                    fts_terms = [re.sub(r"[^A-Za-z0-9_]", "", t) for t in terms[:5]]
+                    fts_query = " OR ".join(f'"{t}"' for t in fts_terms if t)
+                    if fts_query:
+                        db_queries += 1
+                        if "paper_id" in meta["cols"] and "dense_summary" in meta["cols"]:
+                            q = (
+                                "SELECT f.title, COALESCE(NULLIF(p.dense_summary, ''), f.summary, f.title) "
+                                "FROM papers_fts f LEFT JOIN papers p ON p.paper_id = f.paper_id "
+                                "WHERE papers_fts MATCH ? ORDER BY bm25(papers_fts) LIMIT ?"
+                            )
+                        else:
+                            q = "SELECT title, summary FROM papers_fts WHERE papers_fts MATCH ? ORDER BY bm25(papers_fts) LIMIT ?"
+                        for title, summ in conn.execute(q, (fts_query, max_cards)).fetchall():
+                            cards.append({
+                                "source": "research_tkg_fts5",
+                                "title": str(title or "")[:140],
+                                "card": str(summ or "")[:280],
+                            })
+                if not cards and "title" in meta["cols"]:
+                    summary_col = meta["summary_col"]
                     where = " OR ".join(f"(title LIKE ? OR {summary_col} LIKE ?)" for _ in terms[:3])
                     params: list[str] = []
                     for term in terms[:3]:
                         like = f"%{term}%"
                         params.extend([like, like])
-                    order_col = "upvotes DESC" if "upvotes" in cols else "rowid DESC"
+                    order_col = "upvotes DESC" if "upvotes" in meta["cols"] else "rowid DESC"
                     q = f"SELECT title, {summary_col} FROM papers WHERE {where} ORDER BY {order_col} LIMIT ?"
                     db_queries += 1
                     for title, summ in conn.execute(q, (*params, max_cards)).fetchall():

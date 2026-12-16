@@ -24,7 +24,7 @@ from typing import Any
 SAFE_IMPORTS: set[str] = {
     "math", "cmath", "fractions", "decimal", "itertools", "functools",
     "collections", "statistics", "random", "re", "json", "sympy", "numpy",
-    "scipy", "heapq", "bisect", "operator", "string", "typing",
+    "heapq", "bisect", "operator", "string", "typing",
 }
 
 BLOCKED_NAMES: set[str] = {
@@ -57,6 +57,12 @@ _MATH_TRIGGERS: list[str] = [
     r"\\text\{",
     r"\\dfrac\{",
     r"\\cdot\s*\d",
+    # Physics / chemistry / unit triggers
+    r"\bjoule\b", r"\belectronvolt\b", r"\bkelvin\b", r"\bmol(?:ar)?\b",
+    r"\bwavelength\b", r"\bphoton\b", r"\bentropy\b", r"\benthalpy\b",
+    r"\bmolar\b", r"\bpH\b", r"\borbital\b", r"\bhalf-?life\b",
+    r"\bmagnetic\s+field\b", r"\belectric\s+field\b", r"\bfrequency\b",
+    r"\bcross\s+section\b", r"\bdecay\b", r"\bquantum\b",
 ]
 
 # Re-compiled pattern
@@ -121,6 +127,141 @@ def validate_sandbox_code(code: str) -> tuple[bool, str]:
     return (True, "ok")
 
 
+# ---------------------------------------------------------------------------
+# Preloaded namespace helpers (zero-dependency, injected into sandbox)
+# ---------------------------------------------------------------------------
+
+_CODATA: dict[str, float] = {
+    "c": 2.99792458e8, "h": 6.62607015e-34, "hbar": 1.054571817e-34,
+    "k_B": 1.380649e-23, "N_A": 6.02214076e23, "R": 8.314462618, "e": 1.602176634e-19,
+    "m_e": 9.1093837015e-31, "m_p": 1.67262192369e-27, "m_n": 1.67492749804e-27,
+    "G": 6.67430e-11, "eps0": 8.8541878128e-12, "mu0": 1.25663706212e-6,
+    "sigma_sb": 5.670374419e-8, "eV": 1.602176634e-19, "amu": 1.66053906660e-27,
+    "g0": 9.80665, "R_inf": 1.0973731568539e7, "alpha_fs": 7.2973525693e-3, "a0": 5.29177210903e-11,
+}
+
+_ATOMIC_MASS: dict[str, float] = {
+    "H": 1.008, "He": 4.003, "Li": 6.941, "Be": 9.012, "B": 10.81,
+    "C": 12.011, "N": 14.007, "O": 15.999, "F": 18.998, "Ne": 20.180,
+    "Na": 22.990, "Mg": 24.305, "Al": 26.982, "Si": 28.086, "P": 30.974,
+    "S": 32.065, "Cl": 35.453, "Ar": 39.948, "K": 39.098, "Ca": 40.078,
+    "Fe": 55.845, "Cu": 63.546, "Zn": 65.380, "Br": 79.904, "Ag": 107.868,
+    "I": 126.904, "Au": 196.967, "Pb": 207.200, "U": 238.029,
+}
+
+_UNIT_TABLES: dict[str, dict[str, float]] = {
+    "energy": {"j": 1.0, "kj": 1e3, "mj": 1e6, "ev": 1.602176634e-19, "kev": 1.602176634e-16, "mev": 1.602176634e-13, "cal": 4.184, "kcal": 4184.0, "kwh": 3.6e6},
+    "length": {"m": 1.0, "km": 1000.0, "cm": 0.01, "mm": 0.001, "um": 1e-6, "nm": 1e-9, "pm": 1e-12, "ang": 1e-10, "angstrom": 1e-10, "a0": 5.29177210903e-11, "mi": 1609.344, "ft": 0.3048, "in": 0.0254},
+    "pressure": {"pa": 1.0, "kpa": 1000.0, "mpa": 1e6, "atm": 101325.0, "bar": 1e5, "torr": 101325.0 / 760.0, "mmhg": 101325.0 / 760.0, "psi": 6894.757293168},
+    "time": {"s": 1.0, "ms": 1e-3, "us": 1e-6, "ns": 1e-9, "min": 60.0, "hr": 3600.0, "h": 3600.0, "day": 86400.0, "yr": 31557600.0},
+    "angle": {"rad": 1.0, "deg": math.pi / 180.0},
+    "mass": {"kg": 1.0, "g": 1e-3, "mg": 1e-6, "amu": 1.66053906660e-27, "lb": 0.45359237},
+}
+
+_PRELOAD_CODE = (
+    "import math as _m\n"
+    "CODATA = " + repr(_CODATA) + "\n"
+    "ATOMIC_MASS = " + repr(_ATOMIC_MASS) + "\n"
+    "_UNIT_TABLES = " + repr(_UNIT_TABLES) + "\n"
+    "def convert_unit(val, from_u, to_u):\n"
+    "    fl = str(from_u).strip().lower().replace(chr(176), '')\n"
+    "    tl = str(to_u).strip().lower().replace(chr(176), '')\n"
+    "    if fl == tl: return float(val)\n"
+    "    if fl in ('k', 'c', 'f') and tl in ('k', 'c', 'f'):\n"
+    "        k = float(val) if fl == 'k' else (float(val) + 273.15 if fl == 'c' else (float(val) - 32.0) * 5.0 / 9.0 + 273.15)\n"
+    "        return k if tl == 'k' else (k - 273.15 if tl == 'c' else (k - 273.15) * 9.0 / 5.0 + 32.0)\n"
+    "    for tbl in _UNIT_TABLES.values():\n"
+    "        if fl in tbl and tl in tbl:\n"
+    "            return float(val) * tbl[fl] / tbl[tl]\n"
+    "    raise ValueError(f'incompatible units: {from_u!r} -> {to_u!r}')\n"
+    "def sat_solve(expr):\n"
+    "    from sympy.logic.inference import satisfiable\n"
+    "    return satisfiable(expr)\n"
+    "def csp_backtrack(domains, constraints):\n"
+    "    vars_list = sorted(domains.keys())\n"
+    "    def ok(assignment):\n"
+    "        for c in constraints:\n"
+    "            try:\n"
+    "                if callable(c) and not c(assignment):\n"
+    "                    return False\n"
+    "            except KeyError:\n"
+    "                pass\n"
+    "        return True\n"
+    "    def solve(i, assignment):\n"
+    "        if i == len(vars_list): return dict(assignment)\n"
+    "        v = vars_list[i]\n"
+    "        for val in domains[v]:\n"
+    "            assignment[v] = val\n"
+    "            if ok(assignment):\n"
+    "                r = solve(i + 1, assignment)\n"
+    "                if r is not None: return r\n"
+    "            del assignment[v]\n"
+    "        return None\n"
+    "    return solve(0, {})\n"
+)
+
+
+def _is_meaningful_stdout(stdout: str) -> bool:
+    """Returns True if stdout is non-trivial / meaningful (not empty/bogus)."""
+    s = stdout.strip().lower()
+    if not s:
+        return False
+    if s in ("none", "null", "nan", "inf", "-inf", "[]", "{}", "()"):
+        return False
+    return True
+
+
+def convert_unit(val: float, from_u: str, to_u: str) -> float:
+    """Convert a numeric value between common physics/chem units (affine for K/C/F)."""
+    fl = str(from_u).strip().lower().replace("°", "")
+    tl = str(to_u).strip().lower().replace("°", "")
+    if fl == tl:
+        return float(val)
+    if fl in ("k", "c", "f") and tl in ("k", "c", "f"):
+        k = float(val) if fl == "k" else (float(val) + 273.15 if fl == "c" else (float(val) - 32.0) * 5.0 / 9.0 + 273.15)
+        return k if tl == "k" else (k - 273.15 if tl == "c" else (k - 273.15) * 9.0 / 5.0 + 32.0)
+    for tbl in _UNIT_TABLES.values():
+        if fl in tbl and tl in tbl:
+            return float(val) * tbl[fl] / tbl[tl]
+    raise ValueError(f"incompatible units: {from_u!r} -> {to_u!r}")
+
+
+def sat_solve(expr: Any) -> Any:
+    """Solve a SymPy boolean SAT expression via DPLL."""
+    from sympy.logic.inference import satisfiable
+
+    return satisfiable(expr)
+
+
+def csp_backtrack(domains: dict[str, list[Any]], constraints: list[Any]) -> dict[str, Any] | None:
+    """Pure-Python backtracking CSP solver accepting callable predicates `c(assignment) -> bool`."""
+    vars_list = sorted(domains.keys())
+
+    def ok(assignment: dict[str, Any]) -> bool:
+        for c in constraints:
+            try:
+                if callable(c) and not c(assignment):
+                    return False
+            except KeyError:
+                pass
+        return True
+
+    def solve(i: int, assignment: dict[str, Any]) -> dict[str, Any] | None:
+        if i == len(vars_list):
+            return dict(assignment)
+        v = vars_list[i]
+        for val in domains[v]:
+            assignment[v] = val
+            if ok(assignment):
+                r = solve(i + 1, assignment)
+                if r is not None:
+                    return r
+            del assignment[v]
+        return None
+
+    return solve(0, {})
+
+
 def run_sandboxed_python(
     code: str, timeout_s: float = 4.0, max_mem_mb: int = 1024
 ) -> dict[str, Any]:
@@ -165,7 +306,9 @@ def run_sandboxed_python(
             "with open(sys.argv[1], 'r', encoding='utf-8') as _f:\n"
             "    _src = _f.read()\n"
             "del sys, resource, _f\n"
-            "exec(compile(_src, '<sandbox>', 'exec'), {'__name__': '__main__'})\n"
+            + _PRELOAD_CODE +
+            "exec(compile(_src, '<sandbox>', 'exec'), {'__name__': '__main__', 'CODATA': CODATA, "
+            "'ATOMIC_MASS': ATOMIC_MASS, 'convert_unit': convert_unit, 'sat_solve': sat_solve, 'csp_backtrack': csp_backtrack})\n"
         )
         script_path = os.path.join(tmpdir, "_user_code.py")
         with open(script_path, "w") as f:
@@ -187,7 +330,7 @@ def run_sandboxed_python(
             elapsed_ms = (time.monotonic() - t0) * 1000.0
             stdout = (proc.stdout or "")[:4096]
             stderr = (proc.stderr or "")[:1024]
-            ok = proc.returncode == 0 and len(stdout.strip()) > 0
+            ok = proc.returncode == 0 and _is_meaningful_stdout(stdout)
             return {
                 "ok": ok,
                 "blocked": False,
@@ -224,22 +367,49 @@ def extract_python_block(text: str) -> str:
     blocks = re.findall(r"```\s*\n?(.*?)```", text, re.DOTALL)
     if blocks:
         return blocks[-1].strip()
+    # Unclosed ```python fence: try to parse remaining text
+    unclosed = re.findall(r"```python\s*\n?(.*)", text, re.DOTALL)
+    if unclosed:
+        candidate = unclosed[-1].strip()
+        try:
+            ast.parse(candidate)
+            return candidate
+        except SyntaxError:
+            return ""
     return ""
 
 
 def build_tir_codegen_prompt(problem_prompt: str, initial_answer: str = "") -> str:
-    """Build a prompt asking the LLM to write a verification script."""
+    """Build a prompt asking the LLM to write a concise verification script."""
     return (
-        "You are a rigorous mathematical verification assistant. Write a short, "
-        "self-contained Python script that independently computes or verifies the "
-        "exact answer to the following problem. Use only math, fractions, itertools, "
-        "sympy, or numpy. Print the final numeric or symbolic answer clearly on the "
-        "last line.\n\n"
+        "Write a concise, self-contained Python script (at most 40 lines, "
+        "NO long exploratory comments, NO prose). Do NOT import scipy — "
+        "use only Python stdlib, sympy, or numpy. You may use preloaded helpers: "
+        "CODATA (physical constants), ATOMIC_MASS (element masses), convert_unit(val,from,to), "
+        "csp_backtrack(domains,constraints). "
+        "Print the final exact "
+        "numeric or symbolic answer on the last line inside a single "
+        "```python ... ``` block.\n\n"
         "Problem:\n"
         f"{problem_prompt}\n\n"
         + (f"Initial answer (may be wrong): {initial_answer}\n\n" if initial_answer else "")
-        + "Write your script inside a ```python ... ``` block. Do not write any "
-        "explanation outside the code block."
+    )
+
+
+def build_tir_retry_prompt(problem_prompt: str, failed_code: str, error_msg: str) -> str:
+    """Build a retry prompt that feeds back a truncation/sandbox error."""
+    return (
+        "Your previous Python script failed. Error: "
+        f"{error_msg}\n\n"
+        "Write a short (<= 35 lines, no comments) fixed Python script "
+        "using only Python stdlib, sympy, or numpy (no scipy).\n\n"
+        "Problem:\n"
+        f"{problem_prompt}\n\n"
+        "Failed script:\n```python\n"
+        f"{failed_code}\n"
+        "```\n\n"
+        "Print the final exact answer on the last line inside a single "
+        "```python ... ``` block."
     )
 
 
@@ -431,6 +601,76 @@ def _self_test() -> dict[str, Any]:
     ok_t = not res_t["ok"] and "timeout" in res_t["stderr"].lower()
     results.append({"check": "timeout_enforcement", "pass": ok_t})
     all_ok &= ok_t
+
+    # 5. Retry prompt construction
+    retry_p = build_tir_retry_prompt("Solve x+1=5", "x = 4", "SyntaxError")
+    ok_retry = len(retry_p) > 0 and "Solve x+1=5" in retry_p and "scipy" in retry_p
+    results.append({"check": "retry_prompt", "pass": ok_retry})
+    all_ok &= ok_retry
+
+    # 6. scipy not in SAFE_IMPORTS
+    ok_no_scipy = "scipy" not in SAFE_IMPORTS
+    results.append({"check": "scipy_not_safe", "pass": ok_no_scipy})
+    all_ok &= ok_no_scipy
+
+    # 7. Unclosed valid python fence extraction
+    valid_unclosed = extract_python_block("```python\nprint(1)\n")
+    ok_valid_unclosed = valid_unclosed == "print(1)"
+    results.append({"check": "unclosed_valid", "pass": ok_valid_unclosed})
+    all_ok &= ok_valid_unclosed
+
+    # 8. Unclosed truncated python fence extraction
+    invalid_unclosed = extract_python_block("```python\ndef foo():\n    pass\nif")
+    ok_invalid_unclosed = invalid_unclosed == ""
+    results.append({"check": "unclosed_invalid", "pass": ok_invalid_unclosed})
+    all_ok &= ok_invalid_unclosed
+
+    # 9. _is_meaningful_stdout rejects bogus outputs
+    ok_meaningful = (
+        _is_meaningful_stdout("42")
+        and not _is_meaningful_stdout("None")
+        and not _is_meaningful_stdout("")
+        and not _is_meaningful_stdout("nan")
+    )
+    results.append({"check": "meaningful_stdout", "pass": ok_meaningful})
+    all_ok &= ok_meaningful
+
+    # 10. CODATA constants
+    ok_codata = abs(_CODATA["c"] - 2.998e8) < 1e5 and _CODATA["h"] > 6e-34
+    results.append({"check": "codata_constants", "pass": ok_codata})
+    all_ok &= ok_codata
+
+    # 11. ATOMIC_MASS
+    ok_amass = _ATOMIC_MASS["C"] == 12.011 and _ATOMIC_MASS["H"] == 1.008
+    results.append({"check": "atomic_mass", "pass": ok_amass})
+    all_ok &= ok_amass
+
+    # 12. convert_unit (energy, affine temperature, angle, incompatible rejection)
+    ev_to_j = convert_unit(1.0, "eV", "J")
+    c_to_k = convert_unit(100.0, "C", "K")
+    deg_to_rad = convert_unit(180.0, "deg", "rad")
+    bad_unit_raised = False
+    try:
+        convert_unit(1.0, "eV", "K")
+    except ValueError:
+        bad_unit_raised = True
+    ok_convert = (
+        abs(ev_to_j - 1.602176634e-19) < 1e-24
+        and abs(c_to_k - 373.15) < 1e-6
+        and abs(deg_to_rad - math.pi) < 1e-9
+        and bad_unit_raised
+    )
+    results.append({"check": "convert_unit", "pass": ok_convert})
+    all_ok &= ok_convert
+
+    # 13. csp_backtrack (callable predicates, zero eval)
+    csp_res = csp_backtrack(
+        {"x": [1, 2, 3], "y": [1, 2, 3]},
+        [lambda a: a["x"] + a["y"] == 4, lambda a: a["x"] < a["y"]],
+    )
+    ok_csp = csp_res is not None and csp_res["x"] == 1 and csp_res["y"] == 3
+    results.append({"check": "csp_backtrack", "pass": ok_csp})
+    all_ok &= ok_csp
 
     return {
         "ok": all_ok,

@@ -16,10 +16,36 @@ CLI:
 
 from __future__ import annotations
 
+import ast
+import csv
+import io
 import json
 import re
 import sys
 from typing import Any
+
+# Pre-compiled module-level regexes (<0.05ms extraction)
+_RE_NO_COMMA = re.compile(r"\b(no|without|do not use any|should not use any|avoid|not use)\s+comma")
+_RE_ALL_CAPS = re.compile(r"all\s+capital\s+letters|all\s+caps|entire\s+response\s+in\s+capital")
+_RE_CAP_FREQ_GUARD = re.compile(r"(less than|at least|at most)\s+\d+\s+times")
+_RE_CAP_WORDS_GUARD = re.compile(r"words\s+with\s+all\s+capital\s+letters")
+_RE_ALL_LOWER = re.compile(r"all\s+lowercase|no\s+capital\s+letters|entire\s+response\s+in\s+lowercase")
+_RE_CAP_FREQ_1 = re.compile(r"words\s+with\s+all\s+capital\s+letters\s+(?:appear\s+|should\s+appear\s+)?(less\s+than|at\s+least|at\s+most)\s+(\d+)\s+times")
+_RE_CAP_FREQ_2 = re.compile(r"(at\s+least|less\s+than|at\s+most)\s+(\d+)\s+(?:all-caps|capitalized|uppercase)\s+words?")
+_RE_BULLETS = re.compile(r"(?:exactly|contain)\s+(\d+)\s+bullet\s+(?:point|list)s?")
+_RE_HIGHLIGHT = re.compile(r"highlight\s+at\s+least\s+(\d+)\s+section|at\s+least\s+(\d+)\s+highlighted\s+section")
+_RE_WORD_CNT_1 = re.compile(r"(at\s+least|at\s+most|less\s+than)\s+(\d+)\s+words")
+_RE_WORD_CNT_2 = re.compile(r"(\d+)\+\s+words?")
+_RE_QUOTATION = re.compile(r"wrap\s+(?:your|the)\s+entire\s+response\s+(?:in|with)\s+double\s+quotation\s+marks")
+_RE_JSON_FMT = re.compile(r"entire\s+output.*valid\s+json|respond\s+only\s+in\s+json|only\s+valid\s+json")
+_RE_END_PHRASE = re.compile(r"(?:end|finish)\s+(?:your|the)\s+response\s+with\s+the\s+exact\s+phrase\s+[\"']([^\"']+)[\"']", flags=re.IGNORECASE)
+_RE_KW_EXIST = re.compile(r"must\s+include\s+the\s+keyword[s]?\s+(.*)")
+_RE_FORBIDDEN = re.compile(r"do\s+not\s+include\s+the\s+word[s]?\s+(.*)")
+_RE_TITLE = re.compile(r"title\s+wrapped\s+in\s+double\s+angular\s+brackets|<<[^>]*>>|title\s+in\s+double\s+angle\s+brackets")
+_RE_POSTSCRIPT = re.compile(r"include\s+a\s+postscript\s+starting\s+with\s+(p\.s\.|p\.p\.s\.)", flags=re.IGNORECASE)
+_RE_FORBIDDEN_LETTER = re.compile(r"(?:without\s+using|do\s+not\s+use|never\s+use)\s+the\s+letter\s+['\"]([a-z])['\"]")
+_RE_TWO_RESP = re.compile(r"give\s+two\s+different\s+responses|separated\s+by\s+6\s+asterisk\s+symbols|\*{6}")
+_RE_PARA_COUNT = re.compile(r"(?:exactly\s+|contain\s+)(\d+)\s+paragraphs?.*separated\s+by.*markdown\s+divider|\*{3}")
 
 # ---------------------------------------------------------------------------
 # 1. extract_format_constraints
@@ -34,25 +60,21 @@ def extract_format_constraints(prompt: str) -> list[dict[str, Any]]:
     p = prompt.lower()
 
     # --- no_comma ---
-    if re.search(r"\b(no|without|do not use any|should not use any|avoid|not use)\s+comma", p):
+    if _RE_NO_COMMA.search(p):
         constraints.append({"type": "no_comma"})
 
     # --- all_caps (only when NOT qualified by frequency limit) ---
-    if re.search(r"all\s+capital\s+letters|all\s+caps|entire\s+response\s+in\s+capital", p):
-        # Check for frequency qualification
-        if not re.search(r"(less than|at least|at most)\s+\d+\s+times", p):
-            if not re.search(r"words\s+with\s+all\s+capital\s+letters", p):
+    if _RE_ALL_CAPS.search(p):
+        if not _RE_CAP_FREQ_GUARD.search(p):
+            if not _RE_CAP_WORDS_GUARD.search(p):
                 constraints.append({"type": "all_caps"})
 
     # --- all_lowercase ---
-    if re.search(r"all\s+lowercase|no\s+capital\s+letters|entire\s+response\s+in\s+lowercase", p):
+    if _RE_ALL_LOWER.search(p):
         constraints.append({"type": "all_lowercase"})
 
     # --- capital_word_frequency ---
-    m = re.search(
-        r"words\s+with\s+all\s+capital\s+letters\s+(?:appear\s+|should\s+appear\s+)?(less\s+than|at\s+least|at\s+most)\s+(\d+)\s+times",
-        p,
-    )
+    m = _RE_CAP_FREQ_1.search(p)
     if m:
         constraints.append({
             "type": "capital_word_frequency",
@@ -60,10 +82,7 @@ def extract_format_constraints(prompt: str) -> list[dict[str, Any]]:
             "count": int(m.group(2)),
         })
     else:
-        m = re.search(
-            r"(at\s+least|less\s+than|at\s+most)\s+(\d+)\s+(?:all-caps|capitalized|uppercase)\s+words?",
-            p,
-        )
+        m = _RE_CAP_FREQ_2.search(p)
         if m:
             constraints.append({
                 "type": "capital_word_frequency",
@@ -72,10 +91,7 @@ def extract_format_constraints(prompt: str) -> list[dict[str, Any]]:
             })
 
     # --- exact_bullet_count ---
-    m = re.search(
-        r"(?:exactly|contain)\s+(\d+)\s+bullet\s+(?:point|list)s?",
-        p,
-    )
+    m = _RE_BULLETS.search(p)
     if m:
         marker = "* " if ('"* "' in prompt or "'* '" in prompt) else "- "
         constraints.append({
@@ -85,10 +101,7 @@ def extract_format_constraints(prompt: str) -> list[dict[str, Any]]:
         })
 
     # --- min_highlighted_sections ---
-    m = re.search(
-        r"highlight\s+at\s+least\s+(\d+)\s+section|at\s+least\s+(\d+)\s+highlighted\s+section",
-        p,
-    )
+    m = _RE_HIGHLIGHT.search(p)
     if m:
         cnt = int(m.group(1) or m.group(2))
         constraints.append({
@@ -97,10 +110,7 @@ def extract_format_constraints(prompt: str) -> list[dict[str, Any]]:
         })
 
     # --- word_count ---
-    m = re.search(
-        r"(at\s+least|at\s+most|less\s+than)\s+(\d+)\s+words",
-        p,
-    )
+    m = _RE_WORD_CNT_1.search(p)
     if m:
         constraints.append({
             "type": "word_count",
@@ -108,7 +118,7 @@ def extract_format_constraints(prompt: str) -> list[dict[str, Any]]:
             "count": int(m.group(2)),
         })
     else:
-        m = re.search(r"(\d+)\+\s+words?", p)
+        m = _RE_WORD_CNT_2.search(p)
         if m:
             constraints.append({
                 "type": "word_count",
@@ -117,19 +127,15 @@ def extract_format_constraints(prompt: str) -> list[dict[str, Any]]:
             })
 
     # --- quotation ---
-    if re.search(r"wrap\s+(?:your|the)\s+entire\s+response\s+(?:in|with)\s+double\s+quotation\s+marks", p):
+    if _RE_QUOTATION.search(p):
         constraints.append({"type": "quotation"})
 
     # --- json_format ---
-    if re.search(r"entire\s+output.*valid\s+json|respond\s+only\s+in\s+json|only\s+valid\s+json", p):
+    if _RE_JSON_FMT.search(p):
         constraints.append({"type": "json_format"})
 
     # --- end_phrase ---
-    m = re.search(
-        r"(?:end|finish)\s+(?:your|the)\s+response\s+with\s+the\s+exact\s+phrase\s+[\"']([^\"']+)[\"']",
-        prompt,
-        flags=re.IGNORECASE,
-    )
+    m = _RE_END_PHRASE.search(prompt)
     if m:
         constraints.append({
             "type": "end_phrase",
@@ -137,10 +143,7 @@ def extract_format_constraints(prompt: str) -> list[dict[str, Any]]:
         })
 
     # --- keywords_existence ---
-    m = re.search(
-        r"must\s+include\s+the\s+keyword[s]?\s+(.*)",
-        p,
-    )
+    m = _RE_KW_EXIST.search(p)
     if m:
         rest = m.group(1)
         keywords = re.findall(r"['\"]([^'\"]+)['\"]", rest)
@@ -151,10 +154,7 @@ def extract_format_constraints(prompt: str) -> list[dict[str, Any]]:
             })
 
     # --- forbidden_words ---
-    m = re.search(
-        r"do\s+not\s+include\s+the\s+word[s]?\s+(.*)",
-        p,
-    )
+    m = _RE_FORBIDDEN.search(p)
     if m:
         rest = m.group(1)
         keywords = re.findall(r"['\"]([^'\"]+)['\"]", rest)
@@ -164,6 +164,29 @@ def extract_format_constraints(prompt: str) -> list[dict[str, Any]]:
                 "keywords": keywords,
             })
 
+    # --- title <<...>> ---
+    if _RE_TITLE.search(p):
+        constraints.append({"type": "title"})
+
+    # --- postscript (P.S. / P.P.S.) ---
+    m = _RE_POSTSCRIPT.search(prompt)
+    if m:
+        constraints.append({"type": "postscript", "marker": m.group(1).upper()})
+
+    # --- forbidden_letter ---
+    m = _RE_FORBIDDEN_LETTER.search(p)
+    if m:
+        constraints.append({"type": "forbidden_letter", "letter": m.group(1).lower()})
+
+    # --- two_responses (******) ---
+    if _RE_TWO_RESP.search(p):
+        constraints.append({"type": "two_responses"})
+
+    # --- paragraph_count (***) ---
+    m = _RE_PARA_COUNT.search(p)
+    if m and m.group(1):
+        constraints.append({"type": "paragraph_count", "count": int(m.group(1))})
+
     return constraints
 
 
@@ -172,13 +195,11 @@ def extract_format_constraints(prompt: str) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 def _count_bullets(text: str) -> int:
-    """Count lines that look like bullet points."""
+    """Count markdown bullet points ONLY (`- `, `* `, `• `) matching official google/IFEval."""
     count = 0
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("- ") or stripped.startswith("* ") or stripped.startswith("• "):
-            count += 1
-        elif re.match(r"^\d+\.\s+", stripped):
             count += 1
     return count
 
@@ -292,6 +313,30 @@ def verify_constraints(text: str, constraints: list[dict[str, Any]]) -> dict[str
             ok = len(found) == 0
             detail = f"forbidden words found: {found}" if not ok else ""
 
+        elif ctype == "title":
+            ok = bool(re.search(r"<<[^<>\n]+>>", text))
+            detail = "missing <<title>>" if not ok else ""
+
+        elif ctype == "postscript":
+            marker = str(c.get("marker") or "P.S.")
+            ok = bool(re.search(re.escape(marker), text, flags=re.IGNORECASE))
+            detail = f"missing postscript '{marker}'" if not ok else ""
+
+        elif ctype == "forbidden_letter":
+            letter = str(c.get("letter") or "").lower()
+            ok = bool(letter) and (letter not in text.lower())
+            detail = f"forbidden letter '{letter}' present" if not ok else ""
+
+        elif ctype == "two_responses":
+            parts = [p.strip() for p in text.split("******") if p.strip()]
+            ok = len(parts) == 2 and parts[0] != parts[1]
+            detail = f"expected 2 distinct responses separated by ******, got {len(parts)}" if not ok else ""
+
+        elif ctype == "paragraph_count":
+            paras = [p.strip() for p in re.split(r"\n\s*\*\*\*\s*\n", text.strip()) if p.strip()]
+            ok = len(paras) == int(c["count"])
+            detail = f"paragraph count={len(paras)}, required {c['count']}" if not ok else ""
+
         if ok:
             passed += 1
         else:
@@ -349,23 +394,23 @@ def repair_deterministic(
                 repairs.append(f"end_phrase: appended '{phrase}'")
 
         elif ctype == "capital_word_frequency":
-            if c["relation"] == "less than":
-                target = c["count"]
+            rel = c["relation"]
+            target = c["count"]
+            if rel in ("less than", "at most"):
+                limit = target - 1 if rel == "less than" else target
                 words = re.findall(r"[A-Za-z]+", text)
                 caps_indices = [i for i, w in enumerate(words) if w.isupper()]
-                if len(caps_indices) >= target:
-                    keep = max(0, target - 1)
+                if len(caps_indices) > limit:
+                    keep = max(0, limit)
                     to_convert = caps_indices[keep:]
                     converted_indices: set[int] = set()
-                    # Pass 1: prefer converting multi-letter ALL-CAPS words first (keep single I/A if possible)
                     for idx in to_convert:
                         w = words[idx]
                         if len(w) >= 2 or w not in ("I", "A"):
                             words[idx] = w.lower()
                             converted_indices.add(idx)
-                    # Pass 2: if still >= target, convert remaining single-letter caps in to_convert
                     for idx in to_convert:
-                        if len(caps_indices) - len(converted_indices) < target:
+                        if len(caps_indices) - len(converted_indices) <= limit:
                             break
                         if idx not in converted_indices:
                             words[idx] = words[idx].lower()
@@ -382,6 +427,33 @@ def repair_deterministic(
                         repairs.append(
                             f"capital_word_frequency: converted {len(converted_indices)} excess all-caps words"
                         )
+            elif rel == "at least":
+                words = re.findall(r"[A-Za-z]+", text)
+                caps_count = sum(1 for w in words if w.isupper())
+                need = target - caps_count
+                if need > 0:
+                    to_upper: set[int] = set()
+                    for idx, w in enumerate(words):
+                        if len(to_upper) >= need:
+                            break
+                        if not w.isupper() and len(w) >= 4:
+                            to_upper.add(idx)
+                    if to_upper:
+                        parts = re.split(r"([A-Za-z]+)", text)
+                        wc = 0
+                        for pi, part in enumerate(parts):
+                            if re.match(r"^[A-Za-z]+$", part):
+                                if wc in to_upper:
+                                    parts[pi] = part.upper()
+                                wc += 1
+                        text = "".join(parts)
+                        repairs.append(f"capital_word_frequency: uppercased {len(to_upper)} words")
+
+        elif ctype == "json_format":
+            repaired_json = _repair_json_text(text)
+            if repaired_json is not None and repaired_json != text.strip():
+                text = repaired_json
+                repairs.append("json_format: deterministically repaired JSON payload")
 
         elif ctype == "min_highlighted_sections":
             target = c["count"]
@@ -426,6 +498,91 @@ def repair_deterministic(
         # json_format) are left for build_repair_prompt — never corrupt prose.
 
     return text, repairs
+
+
+def _repair_json_text(text: str) -> str | None:
+    """Deterministically extract & repair JSON (fences, trailing commas, Python True/False/None)."""
+    s = (text or "").strip()
+    m_fence = re.search(r"```(?:json)?\s*\n(.*?)```", s, flags=re.DOTALL | re.IGNORECASE)
+    if m_fence:
+        s = m_fence.group(1).strip()
+    else:
+        # Trim leading/trailing prose outside outermost {..} or [..]
+        first_obj = min([i for i in (s.find("{"), s.find("[")) if i != -1], default=-1)
+        last_obj = max(s.rfind("}"), s.rfind("]"))
+        if first_obj != -1 and last_obj > first_obj:
+            s = s[first_obj : last_obj + 1].strip()
+    try:
+        return json.dumps(json.loads(s))
+    except Exception:
+        pass
+    no_trailing = re.sub(r",\s*([}\]])", r"\1", s)
+    try:
+        return json.dumps(json.loads(no_trailing))
+    except Exception:
+        pass
+    try:
+        lit = ast.literal_eval(no_trailing)
+        if isinstance(lit, (dict, list)):
+            return json.dumps(lit)
+    except Exception:
+        pass
+    return None
+
+
+def validate_structured_output(
+    text: str,
+    fmt: str,
+    schema: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Deterministic structured-output validator for json, yaml, csv, sql, and regex."""
+    f = (fmt or "").strip().lower()
+    raw = (text or "").strip()
+    if f == "json":
+        fixed = _repair_json_text(raw)
+        if fixed is None:
+            return {"ok": False, "fmt": "json", "error": "invalid JSON", "wrong_acc": 0}
+        obj = json.loads(fixed)
+        if isinstance(schema, dict) and isinstance(obj, dict):
+            req = schema.get("required") or []
+            missing = [k for k in req if k not in obj]
+            if missing:
+                return {"ok": False, "fmt": "json", "error": f"missing required keys: {missing}", "wrong_acc": 0}
+        return {"ok": True, "fmt": "json", "repaired": fixed, "error": "", "wrong_acc": 0}
+    if f == "yaml":
+        try:
+            import yaml
+            parsed = yaml.safe_load(raw)
+            if parsed is None and raw:
+                return {"ok": False, "fmt": "yaml", "error": "empty YAML document", "wrong_acc": 0}
+            return {"ok": True, "fmt": "yaml", "error": "", "wrong_acc": 0}
+        except Exception as exc:
+            return {"ok": False, "fmt": "yaml", "error": str(exc)[:140], "wrong_acc": 0}
+    if f == "csv":
+        try:
+            rows = list(csv.reader(io.StringIO(raw)))
+            rows = [r for r in rows if r]
+            if not rows:
+                return {"ok": False, "fmt": "csv", "error": "empty CSV", "wrong_acc": 0}
+            w = len(rows[0])
+            if any(len(r) != w for r in rows):
+                return {"ok": False, "fmt": "csv", "error": "inconsistent CSV column count", "wrong_acc": 0}
+            return {"ok": True, "fmt": "csv", "rows": len(rows), "cols": w, "error": "", "wrong_acc": 0}
+        except Exception as exc:
+            return {"ok": False, "fmt": "csv", "error": str(exc)[:140], "wrong_acc": 0}
+    if f == "sql":
+        if not re.match(r"^\s*(?:SELECT|WITH|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|EXPLAIN)\b", raw, flags=re.IGNORECASE):
+            return {"ok": False, "fmt": "sql", "error": "unrecognized SQL leading statement", "wrong_acc": 0}
+        if raw.count("(") != raw.count(")"):
+            return {"ok": False, "fmt": "sql", "error": "unbalanced parentheses in SQL", "wrong_acc": 0}
+        return {"ok": True, "fmt": "sql", "error": "", "wrong_acc": 0}
+    if f == "regex":
+        pattern = str((schema or {}).get("pattern") or "")
+        if not pattern:
+            return {"ok": False, "fmt": "regex", "error": "missing schema.pattern", "wrong_acc": 0}
+        ok = bool(re.search(pattern, raw))
+        return {"ok": ok, "fmt": "regex", "error": "" if ok else "regex mismatch", "wrong_acc": 0}
+    return {"ok": False, "fmt": f, "error": f"unsupported format: {fmt}", "wrong_acc": 0}
 
 
 # ---------------------------------------------------------------------------

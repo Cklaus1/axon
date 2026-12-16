@@ -2234,7 +2234,7 @@ def main() -> int:
     ap.add_argument("--routed-url", default="http://127.0.0.1:18496/v1/chat/completions")
     ap.add_argument("--routed-model", default="cereworld")
     ap.add_argument("--max-per-track", type=int, default=0, help="Cap tasks per track (0 = full 42-task suite)")
-    ap.add_argument("--suite", choices=["core", "frontier-hf"], default="core", help="Eval suite: core (6 tracks) or frontier-hf (HF benchmarks)")
+    ap.add_argument("--suite", choices=["core", "frontier-hf", "frontier-v2"], default="core", help="Eval suite: core (6 tracks), frontier-hf (HF benchmarks), or frontier-v2 (Tier-2 Official)")
     ap.add_argument("--dataset-dir", default="/var/lib/axon-forge/eval_datasets", help="Directory with frontier HF JSONL datasets")
     ap.add_argument("--max-per-bench", type=int, default=20, help="Cap examples per frontier HF benchmark")
     ap.add_argument("--aime-max-tokens", type=int, default=32768, help="Max output tokens for AIME 2024 (frontier standard: 32768)")
@@ -2276,6 +2276,39 @@ def main() -> int:
                     "score_pct": b.get("strict_prompt_acc_pct", b.get("score_pct")),
                 }
                 for name, b in result["benchmarks"].items()
+            },
+            "written_files": written,
+        }
+        print(json.dumps(summary, indent=2))
+        return 0 if result.get("ok") else 1
+
+    if args.suite == "frontier-v2":
+        from frontier_v2_eval import run_frontier_v2_eval, write_frontier_v2_report
+        result = run_frontier_v2_eval(
+            args.url,
+            args.model,
+            dataset_dir=Path(args.dataset_dir),
+            max_per_bench=args.max_per_bench,
+            timeout_s=args.timeout_s,
+            aime_max_tokens=args.aime_max_tokens,
+        )
+        written = None
+        if args.write:
+            jp, mp, hp = write_frontier_v2_report(result, Path(args.out_dir))
+            written = {"json": str(jp), "md": str(mp), "history": str(hp)}
+        summary = {
+            "ok": True,
+            "suite": "frontier-v2",
+            "model": result.get("model", args.model),
+            "overall_score_pct": result.get("overall_score_pct", 0),
+            "wrong_acc": result.get("wrong_acc", 0),
+            "benchmarks": {
+                name: {
+                    "passed": b.get("passed", 0),
+                    "total": b.get("total", 0),
+                    "score_pct": b.get("score_pct", 0),
+                }
+                for name, b in result.get("benchmarks", {}).items()
             },
             "written_files": written,
         }
