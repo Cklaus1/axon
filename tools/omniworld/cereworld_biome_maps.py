@@ -1358,18 +1358,18 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
   const cityGround = new THREE.Mesh(
     new THREE.PlaneGeometry(720, 720),
     new THREE.MeshPhysicalMaterial({
-      color: 0xb8d4f0, map: wetAsphaltTex, roughness: 0.42, metalness: 0.18,
-      clearcoat: 0.45, clearcoatRoughness: 0.28,
+      color: 0x26354d, map: wetAsphaltTex, roughness: 0.30, metalness: 0.22,
+      clearcoat: 0.72, clearcoatRoughness: 0.18,
       normalMap: asphaltNormal, roughnessMap: asphaltRough,
     })
   );
   cityGround.name = 'WetMirrorAsphalt';
-  cityGround.rotation.x = -Math.PI / 2; cityGround.position.y = -0.02; cityGround.receiveShadow = true;
+  cityGround.rotation.x = -Math.PI / 2; cityGround.position.y = -0.06; cityGround.receiveShadow = true;
   cityGround.userData.isUtilitySurface = true;
   root.add(cityGround);
 
   // Glowing Neon Plaza Deck & Street Lane Grids
-  const plazaMat = new THREE.MeshStandardMaterial({ color: 0xcfe2f7, map: wetAsphaltTex, normalMap: asphaltNormal, roughnessMap: asphaltRough, roughness: 0.42, metalness: 0.16 });
+  const plazaMat = new THREE.MeshStandardMaterial({ color: 0x2f4360, map: wetAsphaltTex, normalMap: asphaltNormal, roughnessMap: asphaltRough, roughness: 0.30, metalness: 0.22 });
   const plaza = new THREE.Mesh(new THREE.CylinderGeometry(24, 25, 0.16, 36), plazaMat);
   plaza.position.y = 0.02; plaza.receiveShadow = true; root.add(plaza);
   plaza.userData.isUtilitySurface = true;

@@ -374,14 +374,14 @@ function applyAtmosphere(idx){
     tex.mapping = THREE.EquirectangularReflectionMapping;
     tex.colorSpace = THREE.SRGBColorSpace;
     if (_initWorldId === 'neon_harbor') {
-      scene.background = new THREE.Color(0x1e3566);
-      scene.fog = new THREE.FogExp2(0x233b72, 0.0024);
+      scene.background = new THREE.Color(0x0c1630);
+      scene.fog = new THREE.FogExp2(0x112246, 0.0028);
       hemiLight.color.setHex(0x67e8f9);
       hemiLight.groundColor.setHex(0x3b4d68);
-      hemiLight.intensity = 1.85;
+      hemiLight.intensity = 1.05;
       sunLight.color.setHex(0xe0f2fe);
-      sunLight.intensity = 3.25;
-      renderer.toneMappingExposure = 1.92;
+      sunLight.intensity = 1.65;
+      renderer.toneMappingExposure = 1.26;
     } else if (_initWorldId === 'sunken_catacombs') {
       scene.background = new THREE.Color(0x160e1f);
       scene.fog = new THREE.FogExp2(0x261832, 0.0040);
@@ -2740,7 +2740,7 @@ const keys = {};
 // Wave 17B: zen_sanctuary initial framing fits FULL Vermilion Torii gate + 3-tier Pagoda spire cleanly
 if (_initWorldId === 'zen_sanctuary') { target = [0, 3.6, -6]; goalTarget = [0, 3.6, -6]; dist = 23.5; pitch = 0.16; }
 // Blockbuster Wave 5: cinematic eye-level hero arrival framing showcasing sculpted architecture, trees & skylines
-if (_initWorldId === 'neon_harbor') { target = [0.0, 3.8, -14.0]; goalTarget = [0.0, 3.8, -14.0]; dist = 17.5; pitch = 0.10; yaw = 0.06; }
+if (_initWorldId === 'neon_harbor') { target = [-0.6, 3.2, -13.5]; goalTarget = [-0.6, 3.2, -13.5]; dist = 16.0; pitch = 0.09; yaw = 0.08; }
 if (_initWorldId === 'founders_campus') { target = [0.0, 3.6, -11.5]; goalTarget = [0.0, 3.6, -11.5]; dist = 17.5; pitch = 0.14; yaw = 0.08; }
 if (_initWorldId === 'chat_sandbox') { target = [0.0, 3.5, -10.5]; goalTarget = [0.0, 3.5, -10.5]; dist = 19.0; pitch = 0.14; yaw = 0.15; }
 // Wave 33B: Playable 3D Taste Arena Gallery Stage (360-degree rotating pedestals for 1, 2, or 4 options + Soundtrack Duel!)
@@ -5712,6 +5712,11 @@ const _WAVE2_GLB_MOUNTS = {
     { kind: 'landmark',  label: 'Aethergate Cottage E',  glb: 'fantasy_village_cottage_3d.glb', pos: [ 22,  0,   12  ], clip: null,   targetHeight: 5.80, rotY: -0.70 },
     { kind: 'landmark',  label: 'Aethergate Cottage N',  glb: 'fantasy_village_cottage_3d.glb', pos: [-24,  0,  -16  ], clip: null,   targetHeight: 5.80, rotY: 0.90 },
   ],
+  chat_sandbox: [
+    { kind: 'npc',  label: 'Hana Strolling Patron',  glb: 'hana_keeper_npc.glb',      pos: [-3.2, 0, -5.5], clip: 'Walk', targetHeight: 1.74, strolling: true, orbitRadius: 3.4, orbitSpeed: 0.42, orbitPhase: 0.0 },
+    { kind: 'npc',  label: 'Kenji Strolling Patron', glb: 'kenji_artisan_npc.glb',    pos: [ 3.4, 0, -4.8], clip: 'Walk', targetHeight: 1.80, strolling: true, orbitRadius: 2.6, orbitSpeed: 0.55, orbitPhase: 2.1 },
+    { kind: 'npc',  label: 'Vance Strolling Patron', glb: 'detective_vance_npc.glb',  pos: [ 0.4, 0, -8.2], clip: 'Walk', targetHeight: 1.84, strolling: true, orbitRadius: 4.2, orbitSpeed: 0.33, orbitPhase: 4.3 },
+  ],
   taste_arena: [
     { kind: 'landmark',  label: 'Taste Arena Village Cottage',  glb: 'fantasy_village_cottage_3d.glb', pos: [-22,  0,  -16  ], clip: null,   targetHeight: 5.50 },
     { kind: 'landmark',  label: 'Taste Arena Bazaar Stall',     glb: 'bazaar_stall_3d.glb',             pos: [ 22,  0,  -14  ], clip: null,   targetHeight: 4.50 },
@@ -5815,6 +5820,16 @@ function _mountWave2GlbForWorld(worldId){
     if (spec.rotX) holder.rotation.x = spec.rotX;
     holder.userData.label = spec.label || spec.glb;
     holder.userData.wave2 = true;
+    if (spec.strolling) {
+      holder.userData.strolling = true;
+      holder.userData.baseX = x; holder.userData.baseZ = z;
+      holder.userData.orbitRadius = Number(spec.orbitRadius || 0);
+      holder.userData.orbitSpeed = Number(spec.orbitSpeed || 0.4);
+      holder.userData.orbitPhase = Number(spec.orbitPhase || 0);
+    }
+    if (String(spec.glb || '').includes('lantern')) {
+      holder.userData.swayPhase = (idx * 1.37) % (Math.PI * 2);
+    }
     holder.userData.assetKind = spec.kind;
     _wave2GlbGroup.add(holder);
     const markLoaded = () => {
@@ -7902,6 +7917,20 @@ function animate(now){
 
   // Animate custom GLSL water ripples & shoreline foam
   waterUniforms.uTime.value = tSec;
+
+  // chat_sandbox ambient life: sway stone lanterns & walk strolling patrons along courtyard paths
+  if (_initWorldId === 'chat_sandbox') {
+    for (const ch of _wave2GlbGroup.children) {
+      if (ch.userData.strolling && ch.userData.mountedGlbRoot) {
+        const a = ch.userData.orbitPhase + tSec * ch.userData.orbitSpeed;
+        ch.position.x = ch.userData.baseX + Math.cos(a) * ch.userData.orbitRadius;
+        ch.position.z = ch.userData.baseZ + Math.sin(a) * ch.userData.orbitRadius;
+        ch.rotation.y = Math.atan2(Math.cos(a + 0.5) - Math.cos(a), -(Math.sin(a + 0.5) - Math.sin(a)));
+      } else if (ch.name && ch.name.includes('lantern')) {
+        ch.rotation.z = Math.sin(tSec * 1.6 + (ch.userData.swayPhase || 0)) * 0.05;
+      }
+    }
+  }
 
   // Animate grass wind sway via flat Float32Array WASM bridge
   window.__cereWasmBridge.stepWindSway(tSec);
@@ -13249,7 +13278,7 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       const pfx = spec || { tone_mapping: 'ACESFilmicToneMapping', exposure: 1.12, bloom_strength: 0.6, volumetric_god_rays: { enabled: true, tint: '#fbbf24' }, dynamic_bounce_probes: 4 };
       if (typeof THREE !== 'undefined' && typeof renderer !== 'undefined' && renderer) {
         if (typeof THREE.ACESFilmicToneMapping !== 'undefined') renderer.toneMapping = THREE.ACESFilmicToneMapping;
-        renderer.toneMappingExposure = (_CERE_WID === 'neon_harbor') ? Math.max(1.92, Number(pfx.exposure || 1.12)) : ((_CERE_WID === 'sunken_catacombs') ? Math.max(1.54, Number(pfx.exposure || 1.12)) : Number(pfx.exposure || 1.12));
+        renderer.toneMappingExposure = (_CERE_WID === 'neon_harbor') ? 1.26 : ((_CERE_WID === 'sunken_catacombs') ? Math.max(1.54, Number(pfx.exposure || 1.12)) : Number(pfx.exposure || 1.12));
       }
       if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
         if (!godRayMesh && pfx.volumetric_god_rays && pfx.volumetric_god_rays.enabled) {
@@ -13778,6 +13807,18 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       return true;
     };
 
+    const focusVista = () => {
+      const o = (manifest && manifest.arrival_origin) || [0, 0, 0];
+      const gy = (typeof groundHeightAt === 'function') ? groundHeightAt(o[0], o[2]) : 0;
+      if (typeof autoOrbit !== 'undefined') autoOrbit = false;
+      if (typeof goalTarget !== 'undefined') goalTarget = [o[0], gy + 2.6, o[2] - 6.0];
+      if (typeof target !== 'undefined') target = [o[0], gy + 2.6, o[2] - 6.0];
+      if (typeof yaw !== 'undefined') yaw = 0.72;
+      if (typeof pitch !== 'undefined') pitch = 0.34;
+      if (typeof dist !== 'undefined') dist = 24.0;
+      return true;
+    };
+
     const runInteractiveSmoke = async () => {
       if (!manifest) await hydrate();
       const it0 = (manifest && manifest.walkable_interiors && manifest.walkable_interiors[0]) || null;
@@ -13817,6 +13858,7 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       hydrate,
       focusShowcase,
       focusAction,
+      focusVista,
       runInteractiveSmoke,
       get ready() { return ready; },
       getSummary: () => ({

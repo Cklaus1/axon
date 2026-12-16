@@ -876,7 +876,12 @@ export function initAaaGameplaySystems(ctx){
     const endgameApex = (BIOME_ENDGAME_ENEMIES[worldId] || BIOME_ENDGAME_ENEMIES.aethergate_frontier).find(e => e.minLevel >= 75) || { name: 'Paragon Apex', id: 'apex' };
 
     // q_main_1: Core Onboarding & Signature Hook
-    const mainStages = worldId === 'founders_campus' ? [
+    // neon_harbor: eat at Kuro Ramen Bar before confronting the threat
+    const mainStages = worldId === 'neon_harbor' ? [
+      { title: 'Eat at Kuro Midnight Ramen', x: -8.5, z: -11.5, done: false },
+      { title: 'Interrogate Local Contact & Choose Faction Stance', x: (state.map.waypoints[2] || wp).x, z: (state.map.waypoints[2] || wp).z, done: false },
+      { title: 'Confront ' + boss.name + ' (Break Phase 2)', x: boss.x, z: boss.z, done: false },
+    ] : worldId === 'founders_campus' ? [
       { title: 'Step onto the Demo Day Waterfront Stage', x: 0, z: -14, done: false },
       { title: 'Visit Soundproof Mentor Pod Alpha with Maya Chen', x: -8, z: 14, done: false },
       { title: 'Launch your 3D Prototype at Venture Beacon', x: 0, z: -26, done: false },
@@ -1123,20 +1128,20 @@ export function initAaaGameplaySystems(ctx){
   const questBeacon = new THREE.Group();
   const qbRing = new THREE.Mesh(
     new THREE.RingGeometry(0.45, 1.35, 28),
-    new THREE.MeshBasicMaterial({ color: 0xfacc15, transparent: true, opacity: 0.85, side: THREE.DoubleSide, depthWrite: false })
+    new THREE.MeshBasicMaterial({ color: 0xfacc15, transparent: true, opacity: 0.55, side: THREE.DoubleSide, depthWrite: false })
   );
   qbRing.rotation.x = -Math.PI / 2;
   qbRing.position.y = 0.06;
   const qbBeam = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.18, 0.42, 12, 12, 1, true),
-    new THREE.MeshBasicMaterial({ color: 0xfde68a, transparent: true, opacity: 0.16, side: THREE.DoubleSide, depthWrite: false })
+    new THREE.CylinderGeometry(0.10, 0.24, 1.8, 12, 1, true),
+    new THREE.MeshBasicMaterial({ color: 0xfde68a, transparent: true, opacity: 0.08, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
   );
-  qbBeam.position.y = 6.0;
+  qbBeam.position.y = 0.9;
   const qbDiamond = new THREE.Mesh(
-    new THREE.OctahedronGeometry(0.55, 0),
+    new THREE.OctahedronGeometry(0.26, 0),
     new THREE.MeshStandardMaterial({ color: 0xfacc15, emissive: 0xf59e0b, emissiveIntensity: 0.9, roughness: 0.25, metalness: 0.4 })
   );
-  qbDiamond.position.y = 3.2;
+  qbDiamond.position.y = 2.15;
   questBeacon.add(qbRing, qbBeam, qbDiamond);
   questBeacon.visible = false;
   questBeacon.userData.isUtilitySurface = true;
@@ -1149,28 +1154,34 @@ export function initAaaGameplaySystems(ctx){
   if (['zen_sanctuary', 'taste_arena', 'founders_campus', 'chat_sandbox'].includes(worldId)) {
     const ghInit = (ctx && typeof ctx.groundHeightAt === 'function') ? ctx.groundHeightAt : (() => 0);
     spawnGuideGroup.position.set(2.8, ghInit(2.8, -8.5), -8.5);
-    const guideCloak = new THREE.Mesh(
-      new THREE.ConeGeometry(0.52, 1.55, 12),
-      new THREE.MeshStandardMaterial({ color: 0x334155, emissive: 0x0f172a, emissiveIntensity: 0.25, roughness: 0.72, metalness: 0.08 })
-    );
-    guideCloak.position.y = 0.78;
-    const guideHead = new THREE.Mesh(
-      new THREE.SphereGeometry(0.24, 16, 12),
-      new THREE.MeshStandardMaterial({ color: 0xfde68a, emissive: 0xf59e0b, emissiveIntensity: 0.35, roughness: 0.45, metalness: 0.05 })
-    );
-    guideHead.position.y = 1.62;
     const guideLanternOrb = new THREE.Mesh(
       new THREE.SphereGeometry(0.18, 16, 12),
       new THREE.MeshStandardMaterial({ color: 0xfef3c7, emissive: 0xfbbf24, emissiveIntensity: 1.25, roughness: 0.22, metalness: 0.0 })
     );
     guideLanternOrb.position.set(0.48, 1.18, 0.04);
+    const fireflies = [
+      new THREE.Vector3(0.0, 0.55, 0.0),
+      new THREE.Vector3(-0.28, 0.78, 0.18),
+      new THREE.Vector3(0.24, 0.62, -0.12),
+    ];
+    const fireflyMeshes = fireflies.map((pos, i) => {
+      const m = new THREE.Mesh(
+        new THREE.SphereGeometry(0.08, 10, 8),
+        new THREE.MeshBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false })
+      );
+      m.position.copy(pos);
+      m.userData.baseY = pos.y;
+      m.userData.phase = i * 1.7;
+      return m;
+    });
+    spawnGuideGroup.userData.fireflies = fireflyMeshes;
     const welcomeHalo = new THREE.Mesh(
-      new THREE.RingGeometry(0.72, 1.18, 40),
-      new THREE.MeshBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.42, side: THREE.DoubleSide, depthWrite: false })
+      new THREE.RingGeometry(0.45, 0.65, 40),
+      new THREE.MeshBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.18, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
     );
     welcomeHalo.rotation.x = -Math.PI / 2;
     welcomeHalo.position.y = 0.035;
-    spawnGuideGroup.add(guideCloak, guideHead, guideLanternOrb, welcomeHalo);
+    spawnGuideGroup.add(guideLanternOrb, welcomeHalo, ...fireflyMeshes);
     spawnGuideGroup.userData.isUtilitySurface = true;
     spawnGuideGroup.userData.spawnGuide = true;
     aaa3dGroup.add(spawnGuideGroup);
@@ -2821,7 +2832,7 @@ export function updateAaaGameplaySystems(dt, elapsed, frameState){
       inn.questBeacon.position.set(bx, gh2(bx, bz), bz);
       const dia = inn.questBeacon.userData.diamond;
       if (dia) {
-        dia.position.y = 3.2 + Math.sin(elapsed * 2.2) * 0.28;
+        dia.position.y = 2.15 + Math.sin(elapsed * 2.2) * 0.28;
         dia.rotation.y = elapsed * 1.8;
       }
       const ring = inn.questBeacon.userData.ring;
