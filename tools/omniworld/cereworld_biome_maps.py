@@ -92,6 +92,10 @@ let _waterGlints = null;
 let _cyberBeacons = [];
 let _raceState = null;
 let _koiWaterMat = null;
+let _koiWaterTex = null;
+let _zenPondGlints = [];
+let _speedwayTrackLights = [];
+let _fantasyTraffic = [];
 let _zenStations = null;
 let _zenState = null;
 let _zenKoi = [];
@@ -115,6 +119,10 @@ function _disposeGroup(g){
   _biomeTexRegistry.forEach(t => { if (t && t.dispose) t.dispose(); });
   _biomeTexRegistry.clear();
   _koiWaterMat = null;
+  _koiWaterTex = null;
+  _zenPondGlints = [];
+  _speedwayTrackLights = [];
+  _fantasyTraffic = [];
   _zenKoi = [];
 }
 
@@ -206,6 +214,29 @@ function _buildHighFantasyEnhancements(THREE, root, groundHeightAt){
   glints.instanceMatrix.needsUpdate = true;
   root.add(glints);
   _waterGlints = glints;
+
+  // Two sculpted low-draw-call Golden Aether Sky-Skiffs / roaming merchant caravans.
+  _fantasyTraffic = [];
+  const skiffHullMat = new THREE.MeshStandardMaterial({ color: 0xb8860b, emissive: 0x92400e, emissiveIntensity: 0.32, roughness: 0.38, metalness: 0.58 });
+  const skiffSailMat = new THREE.MeshBasicMaterial({ color: 0xfef3c7, transparent: true, opacity: 0.72, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+  const hullGeo = new THREE.CapsuleGeometry(0.55, 3.2, 4, 10);
+  const sailGeo = new THREE.PlaneGeometry(2.4, 1.2);
+  for (let i = 0; i < 2; i++) {
+    const skiff = new THREE.Group();
+    skiff.name = 'GoldenAetherSkySkiff_' + i;
+    const hull = new THREE.Mesh(hullGeo, skiffHullMat);
+    hull.rotation.z = Math.PI / 2;
+    hull.scale.set(1, 0.72, 1);
+    const sail = new THREE.Mesh(sailGeo, skiffSailMat);
+    sail.position.set(0, 0.85, 0);
+    const lantern = new THREE.Mesh(new THREE.SphereGeometry(0.22, 8, 8), new THREE.MeshBasicMaterial({ color: 0xfde68a }));
+    lantern.position.set(1.8, 0.18, 0);
+    skiff.add(hull, sail, lantern);
+    skiff.userData.taxCategory = 'ambient_traffic';
+    skiff.userData.isUtilitySurface = true;
+    root.add(skiff);
+    _fantasyTraffic.push({ mesh: skiff, radius: 38 + i * 10, height: 18 + i * 5, phase: i * Math.PI, speed: 0.055 + i * 0.018 });
+  }
 }
 
 // Compact procedural CanvasTexture factory: zero external assets, zero extra draw calls.
@@ -703,6 +734,31 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
     boostPads.push({ x: bx, z: bz, lastHit: 0, mesh: pad });
   });
 
+  // Six sleek overhead Track Light Arches between checkpoints: slim twin pylons + glowing bar.
+  _speedwayTrackLights = [];
+  const trackPylonMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.38, metalness: 0.72 });
+  const trackPylonGeo = new THREE.CylinderGeometry(0.12, 0.16, 6.4, 8);
+  const trackBarGeo = new THREE.BoxGeometry(8.4, 0.22, 0.34);
+  for (let i = 0; i < 6; i++) {
+    const ang = (-Math.PI / 2) + ((i + 0.5) / 6) * Math.PI * 2;
+    const ax = Math.cos(ang) * 31.0;
+    const az = Math.sin(ang) * 31.0;
+    const arch = new THREE.Group();
+    arch.position.set(ax, trackY, az);
+    arch.rotation.y = -ang;
+    const pylonA = new THREE.Mesh(trackPylonGeo, trackPylonMat);
+    pylonA.position.set(-4.0, 3.2, 0);
+    const pylonB = new THREE.Mesh(trackPylonGeo, trackPylonMat);
+    pylonB.position.set(4.0, 3.2, 0);
+    const barMat = new THREE.MeshStandardMaterial({ color: i % 2 ? 0x0891b2 : 0xf97316, emissive: i % 2 ? 0x22d3ee : 0xfdba74, emissiveIntensity: 0.75, roughness: 0.28, metalness: 0.45 });
+    const bar = new THREE.Mesh(trackBarGeo, barMat);
+    bar.position.set(0, 6.25, 0);
+    arch.add(pylonA, pylonB, bar);
+    arch.userData.isUtilitySurface = true;
+    root.add(arch);
+    _speedwayTrackLights.push({ mesh: arch, material: barMat, phase: i / 6 });
+  }
+
   // Sleek sapphire-blue AI Rival Pace Car (low-poly stylized coupe with glowing headlights)
   const rivalCar = new THREE.Group();
   const rivalBodyMat = new THREE.MeshStandardMaterial({ color: 0x1e40af, roughness: 0.32, metalness: 0.62, emissive: 0x1d4ed8, emissiveIntensity: 0.28 });
@@ -772,13 +828,28 @@ function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
       g.beginPath(); g.arc(w * 0.5, h * 0.5, r, 0, Math.PI * 2); g.stroke();
     }
   });
+  koiWaterTex.wrapS = THREE.RepeatWrapping;
+  koiWaterTex.wrapT = THREE.RepeatWrapping;
   const vermilion = new THREE.MeshStandardMaterial({ map: woodGrainTex, normalMap: _sharedPbr.woodNorm, roughnessMap: _sharedPbr.woodRough, color: 0xdc2626, roughness: 0.46, metalness: 0.06 });
   const darkRoof = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.52, metalness: 0.15 });
   const cedar = new THREE.MeshStandardMaterial({ map: woodGrainTex, normalMap: _sharedPbr.woodNorm, roughnessMap: _sharedPbr.woodRough, color: 0x92400e, roughness: 0.72 });
   const stone = new THREE.MeshStandardMaterial({ color: 0x94a3b8, normalMap: _sharedPbr.stoneNorm, roughnessMap: _sharedPbr.stoneRough, roughness: 0.85 });
-  const koiWater = new THREE.MeshStandardMaterial({
-    map: koiWaterTex, color: 0xffffff, emissive: 0x0d4f4b, emissiveIntensity: 0.22, roughness: 0.14, metalness: 0.28, transparent: true, opacity: 0.90,
+  const koiWater = new THREE.MeshPhysicalMaterial({
+    map: koiWaterTex,
+    color: 0xffffff,
+    normalMap: _sharedPbr.stoneNorm,
+    roughness: 0.08,
+    metalness: 0.42,
+    clearcoat: 0.92,
+    clearcoatRoughness: 0.10,
+    envMapIntensity: 1.65,
+    emissive: 0x0d5c56,
+    emissiveIntensity: 0.24,
+    transparent: true,
+    opacity: 0.92,
   });
+  _koiWaterMat = koiWater;
+  _koiWaterTex = koiWaterTex;
   const lilyMat = new THREE.MeshStandardMaterial({ color: 0x15803d, roughness: 0.65 });
   const lanternGlow = new THREE.MeshBasicMaterial({ color: 0xfef08a });
 
@@ -797,10 +868,26 @@ function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
   // Shimmering Turquoise Koi Pond + Curved Red Wooden Zen Bridge
   const pondY = groundHeightAt(-14, -4) + 0.08;
   const pond = new THREE.Mesh(new THREE.CircleGeometry(10.5, 36), koiWater);
+  pond.name = 'ZenKoiPond';
   pond.rotation.x = -Math.PI / 2;
   pond.position.set(-14, pondY, -4);
   pond.userData.isUtilitySurface = true;
   root.add(pond);
+  _zenPondGlints = [];
+  const pondGlintGeo = new THREE.PlaneGeometry(0.42, 0.08);
+  for (let i = 0; i < 24; i++) {
+    const a = (i / 24) * Math.PI * 2;
+    const r = 2.0 + (i % 6) * 1.25;
+    const glintMat = new THREE.MeshBasicMaterial({ color: i % 3 === 0 ? 0xfbcfe8 : 0xe0f2fe, transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false });
+    const glint = new THREE.Mesh(pondGlintGeo, glintMat);
+    glint.rotation.x = -Math.PI / 2;
+    glint.rotation.z = a + Math.PI * 0.5;
+    glint.position.set(-14 + Math.cos(a) * r, pondY + 0.03, -4 + Math.sin(a) * r);
+    glint.scale.x = 0.7 + (i % 4) * 0.22;
+    glint.userData.isUtilitySurface = true;
+    root.add(glint);
+    _zenPondGlints.push({ mesh: glint, material: glintMat, phase: i * 0.37 });
+  }
   const pondRim = new THREE.Mesh(new THREE.RingGeometry(10.2, 11.4, 36), stone);
   pondRim.userData.isUtilitySurface = true;
   pondRim.rotation.x = -Math.PI / 2;
@@ -2220,6 +2307,11 @@ export function mountWorldBiomeMap(THREE, scene, groundHeightAt, worldId, themeI
   _waterGlints = null;
   _cyberBeacons = [];
   _raceState = null;
+  _koiWaterMat = null;
+  _koiWaterTex = null;
+  _zenPondGlints = [];
+  _speedwayTrackLights = [];
+  _fantasyTraffic = [];
   _zenStations = null;
   _zenState = null;
   _neonRain = null; _neonSteam = null; _neonCrowd = null; _neonMaglev = null;
@@ -2498,6 +2590,18 @@ export function updateWorldBiomeMap(dt, elapsed, playerPos, playerSpeed, inVehic
   if (_waterGlints && _waterGlints.material) {
     _waterGlints.material.opacity = 0.34 + Math.sin(elapsed * 2.1) * 0.14;
   }
+  // Animate Zen Koi Pond physical water reflections and surface glints
+  if (_koiWaterTex) {
+    _koiWaterTex.offset.x = elapsed * 0.018;
+    _koiWaterTex.offset.y = elapsed * 0.011;
+  }
+  if (_koiWaterMat) {
+    _koiWaterMat.emissiveIntensity = 0.20 + Math.sin(elapsed * 1.8) * 0.06;
+  }
+  for (let i = 0; i < _zenPondGlints.length; i++) {
+    const g = _zenPondGlints[i];
+    if (g && g.material) g.material.opacity = 0.18 + Math.max(0, Math.sin(elapsed * 2.4 + g.phase)) * 0.34;
+  }
   // Animate Cyberpunk Holographic Spire Rings
   for (let i = 0; i < _cyberBeacons.length; i++) {
     _cyberBeacons[i].rotation.z = elapsed * (i % 2 === 0 ? 0.65 : -0.45);
@@ -2590,6 +2694,23 @@ export function updateWorldBiomeMap(dt, elapsed, playerPos, playerSpeed, inVehic
       f.mesh.rotation.y = -f.ang;
       if (f.tail) f.tail.rotation.y = Math.sin(elapsed * 8.0 + k) * 0.45;
     }
+  }
+  // Animate Sunset Speedway track-light chase wave
+  for (let i = 0; i < _speedwayTrackLights.length; i++) {
+    const light = _speedwayTrackLights[i];
+    if (light && light.material) {
+      const wave = Math.max(0, Math.sin(elapsed * 3.2 - light.phase * Math.PI * 2));
+      light.material.emissiveIntensity = 0.45 + wave * 1.35;
+    }
+  }
+  // Animate Aethergate Frontier ambient sky-skiff traffic
+  for (let i = 0; i < _fantasyTraffic.length; i++) {
+    const t = _fantasyTraffic[i];
+    if (!t || !t.mesh) continue;
+    const a = t.phase + elapsed * t.speed;
+    t.mesh.position.set(Math.cos(a) * t.radius, t.height + Math.sin(elapsed * 0.7 + i) * 0.8, Math.sin(a) * t.radius);
+    t.mesh.rotation.y = -a + Math.PI / 2;
+    t.mesh.rotation.z = Math.sin(elapsed * 0.9 + i) * 0.08;
   }
   // Animate Falling Sakura Petals in Zen Sanctuary
   if (_sakuraMesh && _sakuraData.length) {
