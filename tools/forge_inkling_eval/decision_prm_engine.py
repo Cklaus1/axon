@@ -531,6 +531,30 @@ def retrieve_multi_tkg_grounding(
 
 
 # ---------------------------------------------------------------------------
+# Unified Multihop TKG Retrieval (6 Capabilities)
+# ---------------------------------------------------------------------------
+
+def _retrieve_multihop_tkg_unified(
+    query: str,
+    max_hits: int = 3,
+    nas_tkg_path: Path | None = None,
+    research_tkg_path: Path | None = None,
+) -> dict[str, Any]:
+    """Try unified FTS5 multihop TKG retrieval from verifier_gated_best_of_n_slot; fall back to legacy SQLite."""
+    nas = nas_tkg_path or NAS_TKG_PATH
+    research = research_tkg_path or RESEARCH_TKG_PATH
+    try:
+        from verifier_gated_best_of_n_slot import retrieve_multihop_tkg as _u
+        return _u(query, max_hits=max_hits, nas_tkg_path=nas, research_tkg_path=research)
+    except Exception:
+        pass
+    # Legacy fail-open fallback
+    return retrieve_multi_tkg_grounding(
+        query, max_hits=max_hits, nas_tkg_path=nas, research_tkg_path=research,
+    )
+
+
+# ---------------------------------------------------------------------------
 # 4. K-Aware Calibration & Forward/Reverse Position-Debiasing (`fusen-decision`)
 # ---------------------------------------------------------------------------
 
@@ -1025,6 +1049,20 @@ def apply_decision_prm_enrichment(prompt: str) -> tuple[str, dict[str, Any]]:
             prefixes.append(f"[LOCAL_TKG_GROUNDING]\n{tkg['snippet_text']}")
         enriched = ("\n\n".join(prefixes) + "\n\n" + p) if prefixes else p
         return enriched, {"active": True, "kind": "aa_omniscience", "abstain_enabled": True, "audit": {**tkg, "type_compatibility": bool(type_hint)}}
+
+    # (f) General Structured MCQ with TKG grounding
+    if "Options:" in p and "FINAL_ANSWER:" in p and len(p) < 12000:
+        q_part = p.split("Options:", 1)[0].strip()
+        tkg = _retrieve_multihop_tkg_unified(q_part, max_hits=2)
+        grounded = bool(tkg.get("grounding_found")) and any(
+            h.get("domain") == "academic_taxonomy_v1" or h.get("overlap", 0) >= 3
+            for h in tkg.get("hits") or []
+        )
+        if grounded and tkg.get("snippet_text"):
+            return f"[LOCAL_TKG_GROUNDING]\n{tkg['snippet_text']}\n\n{p}", {
+                "active": True, "kind": "academic_mcq", "abstain_enabled": False, "audit": tkg,
+            }
+        return p, {"active": True, "kind": "academic_mcq", "abstain_enabled": False, "audit": tkg}
 
     return p, {"active": False, "kind": "none", "abstain_enabled": False, "audit": {}}
 

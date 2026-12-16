@@ -497,10 +497,23 @@ def build_decision_item_payload(bench: str, row: dict[str, Any]) -> dict[str, An
         transcript = _clean_html(str(row.get("transcript") or ""))[:8000]
         q = str(row.get("question") or "")
         ctx = f"Video Domain: {row.get('domain', '')} | Task: {row.get('task_type', '')}\nTranscript:\n{transcript}"
+        prompt = f"{ctx}\n\nQuestion:\n{q}\n\nOptions:\n{opt_txt}"
+        # Best-effort: attach keyframe image blocks if video file is available
+        video_image_blocks: list[Any] = []
+        try:
+            from multimodal_3d_video_slots import resolve_video_mme_keyframes
+            _vk = resolve_video_mme_keyframes(str(row.get("video_id") or ""))
+            if _vk.get("ok") and _vk.get("image_blocks"):
+                video_image_blocks = list(_vk["image_blocks"])
+                _tl = str(_vk.get("timeline_caption") or "")
+                if _tl:
+                    prompt = f"{_tl}\n\n{prompt}"
+        except Exception:
+            pass
         return {
             "id": str(row.get("id") or ""),
             "context": ctx,
-            "question": f"{ctx}\n\nQuestion:\n{q}\n\nOptions:\n{opt_txt}",
+            "question": prompt,
             "short_question": q,
             "options": opts,
             "valid_letters": letters,
@@ -508,6 +521,7 @@ def build_decision_item_payload(bench: str, row: dict[str, Any]) -> dict[str, An
             "abstain_letter": "",
             "image_paths": [],
             "tools": [],
+            "video_image_blocks": video_image_blocks,
         }
 
     raise ValueError(f"Unknown decision benchmark: {bench}")
