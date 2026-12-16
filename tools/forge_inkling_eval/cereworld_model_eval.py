@@ -2246,7 +2246,7 @@ def main() -> int:
     ap.add_argument("--routed-url", default="http://127.0.0.1:18496/v1/chat/completions")
     ap.add_argument("--routed-model", default="cereworld")
     ap.add_argument("--max-per-track", type=int, default=0, help="Cap tasks per track (0 = full 42-task suite)")
-    ap.add_argument("--suite", choices=["core", "frontier-hf", "frontier-v2", "swebench-agentic", "decision-v1"], default="core", help="Eval suite: core (6 tracks), frontier-hf (HF benchmarks), frontier-v2 (Tier-2 Official), swebench-agentic (Live Repo Tools), or decision-v1 (12-benchmark decision model eval)")
+    ap.add_argument("--suite", choices=["core", "frontier-hf", "frontier-v2", "frontier-v3", "swebench-agentic", "decision-v1"], default="core", help="Eval suite: core (6 tracks), frontier-hf (HF benchmarks), frontier-v2 (Tier-2 Official), frontier-v3 (2025-2026 AGI Frontier), swebench-agentic (Live Repo Tools), or decision-v1 (12-benchmark decision model eval)")
     ap.add_argument("--dataset-dir", default="/var/lib/axon-forge/eval_datasets", help="Directory with frontier HF JSONL datasets")
     ap.add_argument("--max-per-bench", type=int, default=20, help="Cap examples per frontier HF benchmark")
     ap.add_argument("--aime-max-tokens", type=int, default=32768, help="Max output tokens for AIME 2024 (frontier standard: 32768)")
@@ -2387,6 +2387,39 @@ def main() -> int:
                     "benchmarks_evaluated": r.get("benchmarks_evaluated", 0),
                 }
                 for m, r in result.get("results", {}).items()
+            },
+            "written_files": written,
+        }, indent=2))
+        return 0 if result.get("ok") else 1
+
+    if args.suite == "frontier-v3":
+        from frontier_v3_eval import run_frontier_v3_suite, write_frontier_v3_report
+
+        _v3_dir = Path(args.dataset_dir) / "frontier_v3"
+        result = run_frontier_v3_suite(
+            args.url,
+            args.model,
+            dataset_dir=_v3_dir if _v3_dir.is_dir() else Path("/var/lib/axon-forge/eval_datasets/frontier_v3"),
+            max_per_bench=args.max_per_bench,
+            timeout_s=args.timeout_s,
+        )
+        written = None
+        if args.write:
+            jp, mp, hp = write_frontier_v3_report(result, Path(args.out_dir))
+            written = {"json": str(jp), "md": str(mp), "history": str(hp)}
+        print(json.dumps({
+            "ok": True,
+            "suite": "frontier-v3",
+            "model": result.get("model", args.model),
+            "overall_mean_pct": result.get("overall_mean_pct", 0),
+            "wrong_acc": result.get("wrong_acc", 0),
+            "benchmarks": {
+                name: {
+                    "passed": b.get("passed", 0),
+                    "total": b.get("total", 0),
+                    "score_pct": b.get("score_pct", 0),
+                }
+                for name, b in result.get("benchmarks", {}).items()
             },
             "written_files": written,
         }, indent=2))
