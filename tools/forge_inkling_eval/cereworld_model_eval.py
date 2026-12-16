@@ -233,8 +233,19 @@ def call_chat_endpoint(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+        raw = ""
+        for _attempt in range(2):
+            try:
+                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                break
+            except urllib.error.HTTPError:
+                raise
+            except (urllib.error.URLError, ConnectionResetError, ConnectionRefusedError):
+                if _attempt == 0:
+                    time.sleep(2.0)
+                    continue
+                raise
         obj = json.loads(raw)
         choices = obj.get("choices") or []
         msg = (choices[0].get("message") or {}) if choices else {}

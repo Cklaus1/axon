@@ -95,6 +95,35 @@ def should_trigger_python_tir(prompt: str) -> bool:
     return False
 
 
+_NUMERIC_UNIT_RE = re.compile(
+    r"(?i)\b(?:eV|MeV|GeV|nm|cm|kg|mol|m/s|Hz|Pa|atm|bar|J|K|V|A|ohm|rad|deg)\b"
+)
+_NUMERIC_CUE_RE = re.compile(
+    r"(?i)(calculate|compute|how\s+many|what\s+is\s+the\s+value|magnitude|ratio"
+    r"|probability|wavelength|energy|frequency|mass|velocity|temperature"
+    r"|concentration|pH|half-?life|pressure|volume|density)"
+)
+_LATEX_MATH_RE = re.compile(r"(\\frac|\\sum_|\\int_|\\sqrt|\\times\s*10\^|=)")
+
+
+def should_trigger_numeric_stem_tir(prompt: str) -> bool:
+    """True ONLY when a STEM/MCQ prompt genuinely requires numeric/formula computation.
+
+    Requires ``should_trigger_python_tir(prompt)`` AND at least one strong
+    numeric/quantitative signal: >= 2 distinct numbers plus a unit/calculation
+    cue, or explicit LaTeX math equations. Returns False on purely
+    qualitative/conceptual biology or organic-chemistry MCQs.
+    """
+    if not should_trigger_python_tir(prompt):
+        return False
+    distinct_numbers = set(re.findall(r"\d+(?:\.\d+)?", prompt))
+    if len(distinct_numbers) >= 2 and (_NUMERIC_UNIT_RE.search(prompt) or _NUMERIC_CUE_RE.search(prompt)):
+        return True
+    if _LATEX_MATH_RE.search(prompt):
+        return True
+    return False
+
+
 def validate_sandbox_code(code: str) -> tuple[bool, str]:
     """Static AST guard BEFORE executing any subprocess."""
     try:
@@ -671,6 +700,22 @@ def _self_test() -> dict[str, Any]:
     ok_csp = csp_res is not None and csp_res["x"] == 1 and csp_res["y"] == 3
     results.append({"check": "csp_backtrack", "pass": ok_csp})
     all_ok &= ok_csp
+
+    # 14. Numeric STEM TIR trigger gating
+    numeric_physics = (
+        "A 2.5 kg object moves at 12 m/s. Calculate its kinetic energy in Joules."
+    )
+    qualitative_bio = (
+        "Which of the following best explains why the diaphragm contracts during "
+        "inhalation? (A) It increases thoracic volume (B) It decreases thoracic volume "
+        "(C) It raises diaphragm pressure (D) It is unrelated to breathing"
+    )
+    ok_numeric = (
+        should_trigger_numeric_stem_tir(numeric_physics) is True
+        and should_trigger_numeric_stem_tir(qualitative_bio) is False
+    )
+    results.append({"check": "numeric_stem_tir_trigger", "pass": ok_numeric})
+    all_ok &= ok_numeric
 
     return {
         "ok": all_ok,

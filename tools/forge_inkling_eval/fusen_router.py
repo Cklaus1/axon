@@ -4058,6 +4058,8 @@ class FusenRouterEngine:
             "code_sandbox_verifications": 0,
             "code_sandbox_repairs": 0,
             "tool_guard_repairs": 0,
+            "mcq_redteam_resolutions": 0,
+            "code_branch_wins": 0,
         }
         self.tool_dpo_path = Path(
             os.environ.get(
@@ -5757,10 +5759,15 @@ class FusenRouterEngine:
                 extract_python_block,
                 run_sandboxed_python,
                 should_trigger_python_tir,
+                should_trigger_numeric_stem_tir,
             )
         except Exception:
             return "skipped", raw
-        if not should_trigger_python_tir(prompt):
+        is_competition = "competition_math" in tier or "hard_math" in tier
+        if "stem_code_edit" in tier and not is_competition:
+            if not should_trigger_numeric_stem_tir(prompt):
+                return "skipped", raw
+        elif not should_trigger_python_tir(prompt):
             return "skipped", raw
         try:
             obj = json.loads(raw.decode("utf-8"))
@@ -5779,14 +5786,19 @@ class FusenRouterEngine:
             up_hdrs["Authorization"] = f"Bearer {self.gpu0_token}"
         # Step A: generate verification script
         codegen_prompt = build_tir_codegen_prompt(prompt, initial_content[-1500:])
+        _cg_body: dict[str, Any] = {
+            "model": target_model,
+            "messages": [{"role": "user", "content": codegen_prompt}],
+            "max_tokens": 6144 if is_competition else 3072,
+            "stream": False,
+        }
+        if is_competition:
+            _cg_body["thinking_budget"] = 2560
+            _cg_body["chat_template_kwargs"] = {"enable_thinking": True}
+        else:
+            _cg_body["chat_template_kwargs"] = {"enable_thinking": False}
         gen_body = sanitize_qwen4_payload(
-            {
-                "model": target_model,
-                "messages": [{"role": "user", "content": codegen_prompt}],
-                "max_tokens": 3072,
-                "stream": False,
-                "chat_template_kwargs": {"enable_thinking": False},
-            },
+            _cg_body,
             target_model=target_model,
             api_shape="openai",
         )
@@ -5801,7 +5813,8 @@ class FusenRouterEngine:
         try:
             g_obj = json.loads(g_raw.decode("utf-8"))
             g_choices = g_obj.get("choices") or []
-            g_text = str((g_choices[0].get("message") or {}).get("content") or "") if g_choices else ""
+            _g_msg = (g_choices[0].get("message") or {}) if g_choices else {}
+            g_text = str(_g_msg.get("content") or _g_msg.get("reasoning_content") or "")
         except Exception:
             return "skipped", raw
         if not g_text:
@@ -5920,6 +5933,48 @@ class FusenRouterEngine:
         # Canonical answer changed?
         old_canon = str(initial_content).strip().lower()
         new_canon = reconciled.strip().lower()
+        if old_canon != new_canon and is_competition:
+            # Second diverse solve + consensus winner selection
+            try:
+                from adaptive_compute_policy import select_best_candidate
+                cand_a = {"ok": True, "text": initial_content, "temperature": 0.0, "latency_ms": 0}
+                cand_b = {"ok": True, "text": reconciled, "temperature": 0.6, "latency_ms": 0}
+                _cands = [cand_a, cand_b]
+                # Run 1 diverse second solve
+                second_prompt = prompt + "\nSolve this step-by-step, then state FINAL_ANSWER."
+                second_body = sanitize_qwen4_payload(
+                    {
+                        "model": target_model,
+                        "messages": [{"role": "user", "content": second_prompt}],
+                        "max_tokens": 8192,
+                        "stream": False,
+                        "temperature": 0.6,
+                    },
+                    target_model=target_model,
+                    api_shape="openai",
+                )
+                try:
+                    s_code, _s_ct, s_raw = self._forward_http(
+                        f"{self.gpu0_url}{endpoint_suffix}", second_body, {}, up_hdrs, timeout_s=60.0
+                    )
+                    if s_code == 200 and s_raw:
+                        s_obj = json.loads(s_raw.decode("utf-8"))
+                        s_choices = s_obj.get("choices") or []
+                        _s_msg = (s_choices[0].get("message") or {}) if s_choices else {}
+                        s_text = str(_s_msg.get("content") or _s_msg.get("reasoning_content") or "")
+                        if s_text.strip():
+                            cand_c = {"ok": True, "text": s_text, "temperature": 0.6, "latency_ms": 0}
+                            _cands.append(cand_c)
+                except Exception:
+                    pass
+                verified_answer = stdout.splitlines()[-1] if stdout.splitlines() else ""
+                sel = select_best_candidate(_cands, verified_answer=verified_answer or None)
+                winner_text = str(sel.get("winner", {}).get("text") or reconciled)
+                if winner_text.strip():
+                    reconciled = winner_text.strip()
+                    new_canon = reconciled.strip().lower()
+            except Exception:
+                pass
         if old_canon != new_canon:
             with self._lock:
                 self.stats["python_tir_corrections"] = int(self.stats.get("python_tir_corrections", 0)) + 1
@@ -5973,8 +6028,11 @@ class FusenRouterEngine:
             return "skipped", raw
         try:
             from code_sandbox_tir import (
+                build_code_branch_prompts,
                 build_code_repair_prompt,
+                build_library_selftest_prompt,
                 extract_python_code_block,
+                run_library_selftest,
                 should_trigger_code_sandbox_tir,
                 verify_python_candidate,
             )
@@ -5986,35 +6044,143 @@ class FusenRouterEngine:
         if not py_code:
             return "skipped", raw
         v = verify_python_candidate(py_code, prompt, timeout_s=4.0)
+        lib_test_code = ""
+        if v.get("ok") and v.get("stage") == "import_smoke":
+            # Non-stdin library function: run fast self-test generation
+            try:
+                target_model = resolve_gpu0_target_model(str(clean_body.get("model") or ""))
+                up_hdrs = dict(trace_hdrs)
+                if self.gpu0_token:
+                    up_hdrs["Authorization"] = f"Bearer {self.gpu0_token}"
+                st_prompt = build_library_selftest_prompt(prompt, py_code)
+                st_body = sanitize_qwen4_payload(
+                    {
+                        "model": target_model,
+                        "messages": [{"role": "user", "content": st_prompt}],
+                        "max_tokens": 768,
+                        "stream": False,
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    },
+                    target_model=target_model,
+                    api_shape="openai",
+                )
+                st_code, _st_ct, st_raw = self._forward_http(
+                    f"{self.gpu0_url}{endpoint_suffix}", st_body, {}, up_hdrs, timeout_s=30.0
+                )
+                if st_code == 200 and st_raw:
+                    st_obj = json.loads(st_raw.decode("utf-8"))
+                    st_choices = st_obj.get("choices") or []
+                    st_text = str((st_choices[0].get("message") or {}).get("content") or "") if st_choices else ""
+                    test_code = extract_python_code_block(st_text) if st_text else ""
+                    if test_code:
+                        st = run_library_selftest(py_code, test_code, timeout_s=4.0)
+                        if not st.get("ok"):
+                            lib_test_code = test_code
+                            v = {"ok": False, "stage": "library_selftest", "error": st.get("error", ""), "samples_passed": 0}
+            except Exception:
+                pass
         if v.get("ok"):
             with self._lock:
                 self.stats["code_sandbox_verifications"] = int(self.stats.get("code_sandbox_verifications", 0)) + 1
             obj["code_sandbox_tir"] = {"verified": True, "stage": v.get("stage"), "samples_passed": v.get("samples_passed", 0)}
             return "verified", json.dumps(obj).encode("utf-8")
-        # Up to 2 repair turns
+        # Parallel thinking-enabled Oracle Branch Search on failure
         target_model = resolve_gpu0_target_model(str(clean_body.get("model") or ""))
         up_hdrs = dict(trace_hdrs)
         if self.gpu0_token:
             up_hdrs["Authorization"] = f"Bearer {self.gpu0_token}"
+        try:
+            from brain_cognition_core import run_oracle_branch_search
+            branches = build_code_branch_prompts(prompt, py_code, str(v.get("error") or ""))
+            branch_prompt_map = {str(b.get("strategy") or ""): str(b.get("prompt") or "") for b in branches}
+
+            def _gen_fn(_orig_prompt: str, strategy: str) -> str:
+                br_prompt = branch_prompt_map.get(strategy) or build_code_repair_prompt(prompt, py_code, str(v.get("error") or ""))
+                br_body = sanitize_qwen4_payload(
+                    {
+                        "model": target_model,
+                        "messages": [{"role": "user", "content": br_prompt}],
+                        "max_tokens": 6144,
+                        "stream": False,
+                        "temperature": 0.2 if "debug" in strategy else 0.5,
+                        "thinking_budget": 2560,
+                        "chat_template_kwargs": {"enable_thinking": True},
+                    },
+                    target_model=target_model,
+                    api_shape="openai",
+                )
+                try:
+                    b_code, _b_ct, b_raw = self._forward_http(
+                        f"{self.gpu0_url}{endpoint_suffix}", br_body, {}, up_hdrs, timeout_s=90.0
+                    )
+                    if b_code == 200 and b_raw:
+                        b_obj = json.loads(b_raw.decode("utf-8"))
+                        b_choices = b_obj.get("choices") or []
+                        _b_msg = (b_choices[0].get("message") or {}) if b_choices else {}
+                        return str(_b_msg.get("content") or _b_msg.get("reasoning_content") or "")
+                except Exception:
+                    pass
+                return ""
+
+            def _oracle_fn(cand_text: str) -> dict[str, Any]:
+                cand_code = extract_python_code_block(cand_text) if cand_text else ""
+                if not cand_code:
+                    return {"ok": False, "score": 0.0, "error": "no code block"}
+                cv = verify_python_candidate(cand_code, prompt, timeout_s=4.0)
+                if not cv.get("ok"):
+                    return {"ok": False, "score": 0.0, "error": str(cv.get("error") or "")}
+                if lib_test_code:
+                    lst = run_library_selftest(cand_code, lib_test_code, timeout_s=4.0)
+                    if not lst.get("ok"):
+                        return {"ok": False, "score": 0.2, "error": str(lst.get("error") or "")}
+                return {"ok": True, "score": 1.0, "error": ""}
+
+            bs_res = run_oracle_branch_search(prompt, branches, _gen_fn, _oracle_fn)
+            win = bs_res.get("winner") if isinstance(bs_res.get("winner"), dict) else {}
+            if win.get("ok") and str(win.get("text") or "").strip():
+                win_text = str(win.get("text") or "").strip()
+                choices[0]["message"]["content"] = win_text
+                with self._lock:
+                    self.stats["code_sandbox_verifications"] = int(self.stats.get("code_sandbox_verifications", 0)) + 1
+                    self.stats["code_sandbox_repairs"] = int(self.stats.get("code_sandbox_repairs", 0)) + 1
+                    self.stats["code_branch_wins"] = int(self.stats.get("code_branch_wins", 0)) + 1
+                self._harvest_verified_tool_dpo(
+                    source="code_branch_search",
+                    prompt=prompt,
+                    rejected=initial_content,
+                    chosen=win_text,
+                    incoming_headers=incoming_headers,
+                    metadata={"branch_id": win.get("branch_id", ""), "strategy": win.get("strategy", "")},
+                )
+                obj["code_sandbox_tir"] = {
+                    "verified": True,
+                    "repaired": True,
+                    "branch_search": True,
+                    "branch_id": win.get("branch_id", ""),
+                }
+                return "repaired", json.dumps(obj).encode("utf-8")
+        except Exception:
+            pass
         cur_code = py_code
         fixed_text = ""
-        for turn, temp in enumerate((0.0, 0.3)):
+        for turn, temp in enumerate((0.2,)):
             repair_prompt = build_code_repair_prompt(prompt, cur_code, str(v.get("error") or ""))
             repair_body = sanitize_qwen4_payload(
                 {
                     "model": target_model,
                     "messages": [{"role": "user", "content": repair_prompt}],
-                    "max_tokens": 4096,
+                    "max_tokens": 6144,
                     "stream": False,
-                    "chat_template_kwargs": {"enable_thinking": False},
                     "temperature": temp,
+                    "thinking_budget": 2560,
+                    "chat_template_kwargs": {"enable_thinking": True},
                 },
                 target_model=target_model,
                 api_shape="openai",
             )
             try:
                 r_code, _r_ct, r_raw = self._forward_http(
-                    f"{self.gpu0_url}{endpoint_suffix}", repair_body, {}, up_hdrs, timeout_s=60.0
+                    f"{self.gpu0_url}{endpoint_suffix}", repair_body, {}, up_hdrs, timeout_s=75.0
                 )
             except Exception:
                 break
@@ -6023,7 +6189,8 @@ class FusenRouterEngine:
             try:
                 r_obj = json.loads(r_raw.decode("utf-8"))
                 r_choices = r_obj.get("choices") or []
-                fixed_text = str((r_choices[0].get("message") or {}).get("content") or "").strip() if r_choices else ""
+                _r_msg = (r_choices[0].get("message") or {}) if r_choices else {}
+                fixed_text = str(_r_msg.get("content") or _r_msg.get("reasoning_content") or "").strip()
             except Exception:
                 break
             if not fixed_text:
@@ -6033,7 +6200,7 @@ class FusenRouterEngine:
                 break
             cur_code = new_code
             v = verify_python_candidate(cur_code, prompt, timeout_s=4.0)
-            if v.get("ok"):
+            if v.get("ok") and (not lib_test_code or run_library_selftest(cur_code, lib_test_code, timeout_s=4.0).get("ok")):
                 choices[0]["message"]["content"] = fixed_text
                 with self._lock:
                     self.stats["code_sandbox_verifications"] = int(self.stats.get("code_sandbox_verifications", 0)) + 1
@@ -6089,6 +6256,158 @@ class FusenRouterEngine:
             obj["tool_call_guard"] = g
             return "repaired", json.dumps(obj).encode("utf-8")
         return "skipped", raw
+
+    def _maybe_mcq_redteam_gpu0(
+        self,
+        api_shape: str,
+        endpoint_suffix: str,
+        prompt: str,
+        plan: dict[str, Any],
+        clean_body: dict[str, Any],
+        incoming_headers: dict[str, str] | None,
+        trace_hdrs: dict[str, str],
+        code: int,
+        raw: bytes,
+        is_stream: bool,
+    ) -> tuple[str, bytes]:
+        """MCQ Red-Team: second opinion + adversarial judge for stem_code_edit multiple-choice."""
+        if (
+            os.environ.get("FUSEN_MCQ_REDTEAM", "1") == "0"
+            or _hdr_ci(incoming_headers or {}, "x-fusen-mcq-redteam") == "0"
+            or api_shape != "openai"
+            or is_stream
+            or code != 200
+            or not raw
+            or bool(clean_body.get("tools"))
+        ):
+            return "skipped", raw
+        tb = plan.get("token_budget") if isinstance(plan.get("token_budget"), dict) else {}
+        a7 = plan.get("adaptive_7axis") if isinstance(plan.get("adaptive_7axis"), dict) else {}
+        tier = str(tb.get("tier") or a7.get("tier") or plan.get("tier") or "")
+        if "stem_code_edit" not in tier:
+            return "skipped", raw
+        pl = prompt.lower()
+        if not any(k in pl for k in ("final_answer", "multiple-choice", "best option")):
+            return "skipped", raw
+        # Check for at least 2 choice markers
+        choice_markers = re.findall(r"(?:^|\n)\s*(?:\(?([a-j])\)|([a-j])\.|\(([a-j])\))\s*", pl)
+        if len(choice_markers) < 2:
+            return "skipped", raw
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except Exception:
+            return "skipped", raw
+        choices = obj.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            return "skipped", raw
+        msg = choices[0].get("message") if isinstance(choices[0].get("message"), dict) else {}
+        initial_content = str(msg.get("content") or "")
+        if not initial_content:
+            return "skipped", raw
+        # Extract canonical choice letter strictly (avoid matching lowercase article 'a')
+        def _extract_choice_letter(txt: str) -> str:
+            cleaned = re.sub(r"<think>.*?</think>", "", txt or "", flags=re.DOTALL | re.IGNORECASE).strip()
+            m1 = re.findall(r"FINAL_ANSWER\s*[:=]\s*[\(\[\*`\"']*\s*([A-Ja-j])\b", cleaned, flags=re.IGNORECASE)
+            if m1:
+                return m1[-1].upper()
+            m2 = re.findall(r"\\boxed\{\s*\(?([A-Ja-j])\)?\s*\}", cleaned)
+            if m2:
+                return m2[-1].upper()
+            m3 = re.findall(r"\b(?:option|choice|answer)\s+(?:is\s+)?[\(\[\*`\"']*\s*([A-J])\b", cleaned[-240:])
+            if m3:
+                return m3[-1].upper()
+            return ""
+
+        primary_letter = _extract_choice_letter(initial_content)
+        if not primary_letter:
+            return "skipped", raw
+        target_model = resolve_gpu0_target_model(str(clean_body.get("model") or ""))
+        up_hdrs = dict(trace_hdrs)
+        if self.gpu0_token:
+            up_hdrs["Authorization"] = f"Bearer {self.gpu0_token}"
+        # Second opinion
+        try:
+            from brain_cognition_core import assess_uncertainty_and_escalate
+            peer_prompt = prompt + "\n\nSolve this step-by-step independently. End with FINAL_ANSWER: <LETTER>"
+            peer_body = sanitize_qwen4_payload(
+                {
+                    "model": target_model,
+                    "messages": [{"role": "user", "content": peer_prompt}],
+                    "max_tokens": 4096,
+                    "stream": False,
+                    "temperature": 0.6,
+                    "thinking_budget": 2048,
+                    "chat_template_kwargs": {"enable_thinking": True},
+                },
+                target_model=target_model,
+                api_shape="openai",
+            )
+            p_code, _p_ct, p_raw = self._forward_http(
+                f"{self.gpu0_url}{endpoint_suffix}", peer_body, {}, up_hdrs, timeout_s=60.0
+            )
+            if p_code != 200 or not p_raw:
+                return "skipped", raw
+            p_obj = json.loads(p_raw.decode("utf-8"))
+            p_choices = p_obj.get("choices") or []
+            _p_msg = (p_choices[0].get("message") or {}) if p_choices else {}
+            peer_text = str(_p_msg.get("content") or _p_msg.get("reasoning_content") or "")
+            peer_letter = _extract_choice_letter(peer_text)
+            if not peer_letter:
+                return "skipped", raw
+            gate = assess_uncertainty_and_escalate(primary_letter, peer_letter)
+            if not gate.get("disagreed"):
+                return "agreed", raw
+            # Adversarial Falsifier/Judge
+            judge_prompt = (
+                "Two independent analyses disagree on this PhD science multiple-choice question.\n"
+                f"Candidate A concluded: {primary_letter}\n"
+                f"Candidate B concluded: {peer_letter}\n\n"
+                "Act as a strict adversarial falsifier: explicitly try to DISPROVE both options using "
+                "first-principles physics/chemistry/biology/math, identify the exact flaw in the wrong option, "
+                "and end with `FINAL_ANSWER: <LETTER>`.\n\n"
+                f"Question:\n{prompt[:3500]}"
+            )
+            judge_body = sanitize_qwen4_payload(
+                {
+                    "model": target_model,
+                    "messages": [{"role": "user", "content": judge_prompt}],
+                    "max_tokens": 4096,
+                    "stream": False,
+                    "temperature": 0.0,
+                    "thinking_budget": 2048,
+                    "chat_template_kwargs": {"enable_thinking": True},
+                },
+                target_model=target_model,
+                api_shape="openai",
+            )
+            j_code, _j_ct, j_raw = self._forward_http(
+                f"{self.gpu0_url}{endpoint_suffix}", judge_body, {}, up_hdrs, timeout_s=60.0
+            )
+            if j_code != 200 or not j_raw:
+                return "skipped", raw
+            j_obj = json.loads(j_raw.decode("utf-8"))
+            j_choices = j_obj.get("choices") or []
+            _j_msg = (j_choices[0].get("message") or {}) if j_choices else {}
+            judge_text = str(_j_msg.get("content") or _j_msg.get("reasoning_content") or "")
+            judge_letter = _extract_choice_letter(judge_text)
+            if not judge_text or not judge_letter:
+                return "skipped", raw
+            choices[0]["message"]["content"] = judge_text
+            with self._lock:
+                self.stats["mcq_redteam_resolutions"] = int(self.stats.get("mcq_redteam_resolutions", 0)) + 1
+            if judge_letter != primary_letter:
+                self._harvest_verified_tool_dpo(
+                    source="mcq_redteam",
+                    prompt=prompt,
+                    rejected=initial_content,
+                    chosen=judge_text,
+                    incoming_headers=incoming_headers,
+                    metadata={"primary": primary_letter, "peer": peer_letter, "judge": judge_letter},
+                )
+            obj["mcq_redteam"] = {"disagreed": True, "candidates": [primary_letter, peer_letter], "resolved": True}
+            return "resolved", json.dumps(obj).encode("utf-8")
+        except Exception:
+            return "skipped", raw
 
     def _dispatch_gpu0_inkling(
         self,
@@ -7084,6 +7403,11 @@ class FusenRouterEngine:
                     )
                     if tg_status == "repaired":
                         extra_out["X-Fusen-Tool-Guard"] = "repaired"
+                    rt_status, raw = self._maybe_mcq_redteam_gpu0(
+                        api_shape, endpoint_suffix, prompt, plan, clean_body, incoming_headers, trace_hdrs, code, raw, is_stream
+                    )
+                    if rt_status in ("agreed", "resolved"):
+                        extra_out["X-Fusen-RedTeam"] = rt_status
                     _a7 = plan.get("adaptive_7axis")
                     if isinstance(_a7, dict):
                         try:

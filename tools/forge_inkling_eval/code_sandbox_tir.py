@@ -392,6 +392,99 @@ def build_code_repair_prompt(prompt: str, failed_code: str, error_detail: str) -
     )
 
 
+def build_code_branch_prompts(
+    prompt: str, failed_code: str, error_detail: str
+) -> list[dict[str, str]]:
+    """Return 2 distinct repair branches for `run_oracle_branch_search`."""
+    return [
+        {
+            "id": "branch_debug",
+            "strategy": "targeted_debug",
+            "prompt": (
+                "Your previous Python solution FAILED verification.\n"
+                f"Failure detail: {error_detail[:500]}\n"
+                "Diagnose the EXACT root cause (off-by-one, wrong index, edge case, "
+                "wrong base case). Do NOT rewrite the algorithm — fix the specific bug.\n\n"
+                f"Original problem:\n{prompt[:3500]}\n\n"
+                f"Failed code:\n```python\n{failed_code[:2500]}\n```\n\n"
+                "Return the corrected code inside a single ```python ... ``` block."
+            ),
+        },
+        {
+            "id": "branch_redesign",
+            "strategy": "optimal_redesign",
+            "prompt": (
+                "Your previous solution was too slow or incorrect.\n"
+                f"Failure: {error_detail[:500]}\n"
+                "DISCARD the previous approach entirely. Redesign the solution from "
+                "scratch using the optimal algorithmic complexity (e.g. O(N log N) sort/"
+                "bisect, O(N) two-pointer / sliding window, O(N) DP bottom-up) that "
+                "avoids brute-force TLE.\n\n"
+                f"Original problem:\n{prompt[:3500]}\n\n"
+                "Return the final correct solution inside a single ```python ... ``` block."
+            ),
+        },
+    ]
+
+
+def build_library_selftest_prompt(prompt: str, candidate_code: str) -> str:
+    """Ask the LLM for 3-5 concise self-contained `assert` checks for `candidate_code`."""
+    return (
+        "Write 3-5 concise, self-contained Python `assert` checks that verify the "
+        "following function behaves correctly (edge cases + happy path).\n"
+        "If the function makes external network / FTP calls, mock them with `unittest.mock`.\n"
+        "Return ONLY the checks inside a single ```python ... ``` block — no other text.\n\n"
+        f"Task:\n{prompt[:2000]}\n\n"
+        f"Code under test:\n```python\n{candidate_code[:2000]}\n```"
+    )
+
+
+def run_library_selftest(
+    candidate_code: str, test_code: str, timeout_s: float = 4.0
+) -> dict[str, Any]:
+    """Run `candidate_code` + `test_code` in an isolated sandbox; return pass/fail verdict.
+
+    If `test_code` itself fails `ast.parse`, return `ok=True, skipped_bad_test=True`
+    so malformed generated tests never falsely reject valid candidate code.
+    """
+    t0 = time.perf_counter()
+    try:
+        ast.parse(test_code)
+    except SyntaxError:
+        return {"ok": True, "skipped_bad_test": True, "error": "", "elapsed_ms": 0.0, "wrong_acc": 0}
+
+    with tempfile.TemporaryDirectory(prefix="code_selftest_") as tmpdir:
+        env = _sandbox_env(tmpdir)
+        script_path = Path(tmpdir) / "_combined.py"
+        script_path.write_text(candidate_code + "\n\n" + test_code, encoding="utf-8")
+        try:
+            proc = subprocess.run(
+                [sys.executable, str(script_path)],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                cwd=tmpdir,
+                env=env,
+                preexec_fn=lambda: _apply_child_rlimits(timeout_s),
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "ok": False,
+                "error": f"timeout({timeout_s}s)",
+                "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "wrong_acc": 0,
+            }
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        if proc.returncode != 0:
+            return {
+                "ok": False,
+                "error": (proc.stderr or "").strip()[-300:],
+                "elapsed_ms": elapsed_ms,
+                "wrong_acc": 0,
+            }
+        return {"ok": True, "error": "", "elapsed_ms": elapsed_ms, "wrong_acc": 0}
+
+
 def run_self_test() -> dict[str, Any]:
     atcoder_prompt = (
         "Solve this competitive programming problem in Python 3 (read stdin, print stdout).\n\n"
@@ -443,6 +536,25 @@ def run_self_test() -> dict[str, Any]:
     rp = build_code_repair_prompt(atcoder_prompt, bad_code, r_bad["error"])
     assert "wrong output" in rp and "```python" in rp
 
+    # 7. Branch-repair prompts + library self-test
+    branches = build_code_branch_prompts(atcoder_prompt, bad_code, "wrong output")
+    assert len(branches) == 2 and branches[0]["id"] == "branch_debug" and branches[1]["id"] == "branch_redesign"
+    assert "```python" in branches[0]["prompt"] and "off-by-one" in branches[0]["prompt"]
+    assert "```python" in branches[1]["prompt"] and "O(N log N)" in branches[1]["prompt"]
+
+    good_fn = "def add(a, b):\n    return a + b\n"
+    st_prompt = build_library_selftest_prompt("Write add(a,b).", good_fn)
+    assert "unittest.mock" in st_prompt and "assert" in st_prompt
+    good_test = "def add(a, b):\n    return a + b\n\nassert add(1, 2) == 3\nassert add(0, 0) == 0\nassert add(-1, 1) == 0\n"
+    res_pass = run_library_selftest("def add(a, b):\n    return a + b\n", good_test)
+    assert res_pass["ok"] is True, res_pass
+    fail_test = "def add(a, b):\n    return a + b\n\nassert add(1, 2) == 99\n"
+    res_fail = run_library_selftest("def add(a, b):\n    return a + b\n", fail_test)
+    assert res_fail["ok"] is False and "AssertionError" in res_fail["error"], res_fail
+    bad_test = "def check(:\n    pass\n"
+    res_skip = run_library_selftest("def ok():\n    return 1\n", bad_test)
+    assert res_skip["ok"] is True and res_skip.get("skipped_bad_test") is True, res_skip
+
     return {
         "ok": True,
         "schema": "axon.code_sandbox_tir.selftest/1",
@@ -455,6 +567,8 @@ def run_self_test() -> dict[str, Any]:
             "syntax_error_catch",
             "library_import_smoke_and_nameerror_catch",
             "trigger_and_repair_prompt",
+            "code_branch_prompts",
+            "library_selftest_pass_and_bad_test_skip",
         ],
     }
 
