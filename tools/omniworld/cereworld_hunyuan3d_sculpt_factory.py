@@ -1042,6 +1042,292 @@ ASSET_SPECS: list[dict[str, Any]] = [
         "centered, "
         "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
     ),
+},
+{
+    "id": "sw_coffee_cart_01",
+    "kind": "prop",
+    "target_height": 2.3,
+    "target_tris": 14000,
+    "seed": 7601,
+    "back_rgb": (118, 84, 58),
+    "hair_rgb": (196, 134, 72),
+    "roughness": 0.48,
+    "metallic": 0.34,
+    "prompt": (
+        "Stylized AAA artisan espresso and matcha coffee cart, centered front elevation, "
+        "warm oak counter on spoked brass wheels, gleaming copper dual-group espresso machine, "
+        "stacked ceramic cups and cream-and-forest-green striped canvas canopy awning, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "sw_task_board_01",
+    "kind": "prop",
+    "target_height": 2.1,
+    "target_tris": 12000,
+    "seed": 7602,
+    "back_rgb": (108, 86, 66),
+    "hair_rgb": (228, 196, 98),
+    "roughness": 0.42,
+    "metallic": 0.28,
+    "prompt": (
+        "Stylized AAA modern design studio rolling whiteboard and walnut sprint pinboard, centered front elevation, "
+        "solid walnut wood frame on matte brushed aluminum caster stand, magnetic marker tray, "
+        "neatly arranged pastel geometric sticky-note blocks (no legible letters), "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "sw_vintage_car_01",
+    "kind": "vehicle",
+    "target_height": 1.75,
+    "target_tris": 18000,
+    "seed": 7603,
+    "back_rgb": (206, 162, 58),
+    "hair_rgb": (24, 42, 78),
+    "roughness": 0.24,
+    "metallic": 0.72,
+    "prompt": (
+        "Stylized AAA classic 1930s gold-and-midnight-navy vintage roadster coupe, centered side-three-quarter elevation, "
+        "Forza Horizon craft quality, vertical chrome radiator grille, spoked wire wheels with whitewall tires, "
+        "tufted saddle-leather bench seat, polished brass headlamps and running boards, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "sw_statue_founder_01",
+    "kind": "landmark",
+    "target_height": 2.8,
+    "target_tris": 16000,
+    "seed": 7604,
+    "back_rgb": (96, 86, 68),
+    "hair_rgb": (212, 174, 92),
+    "roughness": 0.36,
+    "metallic": 0.76,
+    "prompt": (
+        "Stylized AAA bronze-and-marble visionary founder monument statue, centered front elevation, "
+        "patinated cast bronze robed inventor standing on a carved travertine stepped plinth, "
+        "holding a gleaming golden brass astrolabe sphere aloft, crisp drapery folds, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "sw_step_seating_01",
+    "kind": "landmark",
+    "target_height": 2.2,
+    "target_tris": 14000,
+    "seed": 7605,
+    "back_rgb": (146, 114, 82),
+    "hair_rgb": (64, 96, 134),
+    "roughness": 0.62,
+    "metallic": 0.14,
+    "prompt": (
+        "Stylized AAA tiered cedar-and-architectural-concrete amphitheater presentation steps, centered front elevation, "
+        "four wide warm cedar bench tiers with recessed amber LED strip accents and navy woven seat cushions, "
+        "sleek cantilevered side planters, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "sw_standing_table_01",
+    "kind": "prop",
+    "target_height": 1.15,
+    "target_tris": 12000,
+    "seed": 7606,
+    "back_rgb": (104, 74, 52),
+    "hair_rgb": (78, 178, 214),
+    "roughness": 0.44,
+    "metallic": 0.36,
+    "prompt": (
+        "Stylized AAA walnut-and-brushed-steel startup collaboration standing desk, centered front elevation, "
+        "thick chamfered dark walnut tabletop on sculpted twin brushed-steel trestle legs, "
+        "minimalist glass holographic tablet dock and stitched leather notebook resting neatly on top, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "sw_round_table_01",
+    "kind": "prop",
+    "target_height": 1.05,
+    "target_tris": 12000,
+    "seed": 7607,
+    "back_rgb": (132, 98, 68),
+    "hair_rgb": (184, 152, 92),
+    "roughness": 0.48,
+    "metallic": 0.22,
+    "prompt": (
+        "Stylized AAA mid-century modern round white-oak mentor table with four curved bentwood chairs, centered front elevation, "
+        "tapered brass-ferrule legs, stoneware espresso carafe and two cups centered on the tabletop, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "sw_armchair_01",
+    "kind": "prop",
+    "target_height": 1.1,
+    "target_tris": 12000,
+    "seed": 7608,
+    "back_rgb": (136, 78, 46),
+    "hair_rgb": (186, 152, 88),
+    "roughness": 0.50,
+    "metallic": 0.24,
+    "prompt": (
+        "Stylized AAA sculpted cognac-leather lounge armchair, centered front elevation, "
+        "curved molded walnut plywood outer shell, plush channel-tufted warm caramel leather cushions, "
+        "slender brushed-brass four-star swivel base, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "sw_string_lights_4m",
+    "kind": "prop",
+    "target_height": 1.8,
+    "target_tris": 10000,
+    "seed": 7609,
+    "back_rgb": (54, 58, 66),
+    "hair_rgb": (250, 206, 110),
+    "roughness": 0.38,
+    "metallic": 0.65,
+    "prompt": (
+        "Stylized AAA wrought-iron courtyard festoon lantern archway, centered front elevation, "
+        "two slender scrolled dark iron posts connected by a graceful catenary cable hung with warm amber glass Edison globe bulbs, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "sw_planter_box_01",
+    "kind": "prop",
+    "target_height": 1.25,
+    "target_tris": 12000,
+    "seed": 7610,
+    "back_rgb": (118, 86, 58),
+    "hair_rgb": (74, 148, 88),
+    "roughness": 0.56,
+    "metallic": 0.28,
+    "prompt": (
+        "Stylized AAA architectural cedar-and-brass startup mailbox and planter pedestal, centered front elevation, "
+        "fluted vertical cedar slats with brushed-brass mail slot bezel and glowing cyan status gem on one side, "
+        "lush green maidenhair ferns cascading from an integrated stone planter basin beside it, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "sw_plant_tall_01",
+    "kind": "prop",
+    "target_height": 1.8,
+    "target_tris": 14000,
+    "seed": 7611,
+    "back_rgb": (64, 128, 72),
+    "hair_rgb": (214, 198, 174),
+    "roughness": 0.54,
+    "metallic": 0.04,
+    "prompt": (
+        "Stylized AAA sculpted glazed terracotta floor planter with a lush tall tropical monstera plant, centered front elevation, "
+        "ribbed cream-and-sandstone ceramic pot on a short walnut wood plant stand, "
+        "rich glossy fenestrated emerald green leaves with crisp natural veining, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "sw_gazebo_01",
+    "kind": "landmark",
+    "target_height": 4.2,
+    "target_tris": 16000,
+    "seed": 7612,
+    "back_rgb": (132, 98, 70),
+    "hair_rgb": (146, 206, 232),
+    "roughness": 0.42,
+    "metallic": 0.26,
+    "prompt": (
+        "Stylized AAA sunlit glass-and-cedar soundproof mentor pod pavilion, centered front elevation, "
+        "curved acoustic glass walls framed in warm slatted cedar timber, cantilevered louvered pergola roof, "
+        "glowing pendant lantern and two lounge chairs visible inside, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "sw_library_atrium_01",
+    "kind": "landmark",
+    "target_height": 4.8,
+    "target_tris": 18000,
+    "seed": 7613,
+    "back_rgb": (148, 86, 68),
+    "hair_rgb": (176, 146, 94),
+    "roughness": 0.58,
+    "metallic": 0.22,
+    "prompt": (
+        "Stylized AAA modern brick-and-glass founder playbook library pavilion, centered front elevation, "
+        "warm terracotta brick pilasters framing tall arched mullion windows with warm-lit bookshelves inside, "
+        "patinated copper standing-seam cornice roof and granite entry steps, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "sw_computing_wings_01",
+    "kind": "landmark",
+    "target_height": 6.5,
+    "target_tris": 18000,
+    "seed": 7614,
+    "back_rgb": (146, 134, 122),
+    "hair_rgb": (118, 178, 214),
+    "roughness": 0.44,
+    "metallic": 0.34,
+    "prompt": (
+        "Stylized AAA contemporary cantilevered glass-and-terracotta innovation campus hall, centered front elevation, "
+        "stepped glass atrium facade with vertical bronze sun-louvers, planted terrace balconies, "
+        "and sleek rooftop timber pergola, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "sw_clock_tower_01",
+    "kind": "landmark",
+    "target_height": 5.5,
+    "target_tris": 16000,
+    "seed": 7615,
+    "back_rgb": (132, 114, 88),
+    "hair_rgb": (228, 186, 86),
+    "roughness": 0.38,
+    "metallic": 0.52,
+    "prompt": (
+        "Stylized AAA gilded glass-and-limestone startup trophy tower monument, centered front elevation, "
+        "slender fluted stone tower with illuminated gold-rimmed clock dial near the crown and a recessed glass trophy alcove at the base "
+        "displaying gleaming golden cups, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "sw_picnic_table_01",
+    "kind": "prop",
+    "target_height": 1.0,
+    "target_tris": 12000,
+    "seed": 7616,
+    "back_rgb": (138, 98, 66),
+    "hair_rgb": (56, 66, 78),
+    "roughness": 0.58,
+    "metallic": 0.24,
+    "prompt": (
+        "Stylized AAA handcrafted slatted cedar campus courtyard picnic table, centered front elevation, "
+        "warm oiled cedar plank tabletop and attached benches supported by clean charcoal powder-coated steel A-frame legs, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
+},
+{
+    "id": "sw_stool_01",
+    "kind": "prop",
+    "target_height": 1.1,
+    "target_tris": 12000,
+    "seed": 7617,
+    "back_rgb": (106, 74, 52),
+    "hair_rgb": (244, 178, 72),
+    "roughness": 0.38,
+    "metallic": 0.46,
+    "prompt": (
+        "Stylized AAA retro-modern walnut-and-brass hi-fi studio jukebox turntable console, centered front elevation, "
+        "fluted walnut cabinet on tapered brass-tipped legs, vinyl platter on top, woven acoustic speaker grille, "
+        "and warm glowing amber vacuum equalizer tubes, "
+        "isolated on a pure solid flat white #FFFFFF studio background, even studio lighting, no pedestal, no floor shadow, no text"
+    ),
 },]
 
 
