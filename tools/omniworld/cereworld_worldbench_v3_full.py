@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CereWorld WorldBench v4.6 — 53-Gate / 70-Dimension Unified Executive Runner.
+"""CereWorld WorldBench v4.7 — 54-Gate / 71-Dimension Unified Executive Runner.
 
 Unifies WorldBench v2 (Gates 1-8), WorldBench v3 (Gates 9-17), the 6-head neural
 critic suite (Gate 18), the craft/soak/security suite (Gates 19-31), the
@@ -147,6 +147,8 @@ DIM_LABELS: dict[int, str] = {
     69: "aaa_blockbuster_content_depth_target",
     # Dim 70: Gate 53 — v4.6 AAA map topology/pacing/sightlines
     70: "aaa_map_topology_pacing_sightlines",
+    # Dim 71: Gate 54 — v4.7 Top-100 real-world 3D game QA (combat/death/bbox/stealth/race)
+    71: "top100_realworld_3d_qa_combat_bbox",
 }
 
 PILLARS: dict[str, list[int]] = {
@@ -160,7 +162,7 @@ PILLARS: dict[str, list[int]] = {
     "craft_soak_security_scale": [35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47],
     "liveops_monetization_seasonal": [48, 49, 54],
     "content_depth_craft_pacing": [51, 52, 53, 68, 69],
-    "aaa_blockbuster_platform_and_compression": [55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 70],
+    "aaa_blockbuster_platform_and_compression": [55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 70, 71],
 }
 
 GATE_META: list[dict[str, Any]] = [
@@ -217,6 +219,7 @@ GATE_META: list[dict[str, Any]] = [
     {"gate": 51, "name": "aaa_placed_feature_content_depth_v44", "suite": "v4.4", "dims": [68]},
     {"gate": 52, "name": "aaa_blockbuster_content_depth_target_v45", "suite": "v4.5", "dims": [69]},
     {"gate": 53, "name": "aaa_map_topology_pacing_sightlines_v46", "suite": "v4.6", "dims": [70]},
+    {"gate": 54, "name": "top100_realworld_3d_qa_combat_bbox_v47", "suite": "v4.7", "dims": [71]},
 ]
 
 # Per-gate result key -> per-world dim key in each sub-suite's payload.
@@ -275,6 +278,7 @@ V3_GATE_DIM_KEYS: dict[str, dict[int, str]] = {
     "gate_51": {68: "dim68_aaa_placed_feature_content_depth"},
     "gate_52": {69: "dim69_aaa_blockbuster_content_depth_target"},
     "gate_53": {70: "dim70_aaa_map_topology_pacing_sightlines"},
+    "gate_54": {71: "dim71_top100_qa_score"},
 }
 
 # Per-gate result key -> aggregate "mean_dimNN" key used when a sub-suite reports
@@ -303,6 +307,7 @@ GATE_MEAN_KEYS: dict[str, int] = {
     "gate_51": 68,
     "gate_52": 69,
     "gate_53": 70,
+    "gate_54": 71,
 }
 
 # Gate pass fields per suite shape.
@@ -583,6 +588,18 @@ def _run_v3_gates(
     except Exception as exc:  # noqa: BLE001 - degrade gracefully
         results["gates"]["gate_53"] = {
             "gate": 53, "skipped": True, "error": str(exc),
+            "per_world": {w: {} for w in worlds}, "honest_gaps": [],
+        }
+
+    try:
+        import cereworld_top100_qa_gate54 as qa54
+        if qa54.DEFAULT_OUT_JSON.is_file() and not with_browser:
+            results["gates"]["gate_54"] = json.loads(qa54.DEFAULT_OUT_JSON.read_text(encoding="utf-8"))
+        else:
+            results["gates"]["gate_54"] = qa54.run_gate54_audit(worlds=qa54.ALL_8_WORLDS, live_chrome=True)
+    except Exception as exc:  # noqa: BLE001 - degrade gracefully
+        results["gates"]["gate_54"] = {
+            "gate": 54, "skipped": True, "error": str(exc),
             "per_world": {w: {} for w in worlds}, "honest_gaps": [],
         }
 
@@ -1494,7 +1511,7 @@ def _render_markdown_report(
 ) -> str:
     """Render the WORLDBENCH_V3_EXECUTIVE_REPORT.md dashboard."""
     lines: list[str] = []
-    lines.append(f"# CereWorld WorldBench v4.6 — Executive Report")
+    lines.append(f"# CereWorld WorldBench v4.7 — Executive Report")
     lines.append("")
     lines.append(f"- **Generated:** {report.get('ts_utc')}")
     lines.append(f"- **Schema:** {SCHEMA}")
@@ -1965,6 +1982,18 @@ def _run_self_test(out_dir: Path) -> int:
         },
         "honest_gaps": ["gate_53_global_gap"],
     }
+    fake_gates["gate_54"] = {
+        "gate": 54,
+        "gate_pass": True,
+        "per_world": {
+            wid: {
+                "dim71_top100_qa_score": 98.0,
+                "honest_gaps": ["gate_54_gap_for_" + wid],
+            }
+            for wid in ALL_WORLDS
+        },
+        "honest_gaps": ["gate_54_global_gap"],
+    }
     fake_v3 = {"ok": True, "gates": fake_gates, "models": {
         "liveops_offer_fatigue_head.pt": {
             "val_roc_auc": 0.95, "val_acc": 0.92, "path": "/models/liveops_offer_fatigue_head.pt",
@@ -2095,9 +2124,9 @@ def _run_self_test(out_dir: Path) -> int:
     }
     md = _render_markdown_report(report, scorecard, pillars, models, backlog)
     assert "Model #11 Human-ToM Mind Core" in md
-    assert "# CereWorld WorldBench v4.6" in md
+    assert "# CereWorld WorldBench v4.7" in md
     assert "## 11-Pillar Summary" in md
-    assert "## 53-Gate PASS / FAIL Table" in md
+    assert "## 54-Gate PASS / FAIL Table" in md
     assert "aaa_content_depth_and_craft_ceiling_v36" in md
     assert "progression_pacing_and_zero_dead_levels_v36" in md
     assert "ethical_lootbox_rarity_and_compliance_v36" in md
@@ -2138,7 +2167,7 @@ def _run_self_test(out_dir: Path) -> int:
         assert "npc_wall_occlusion_anti_xray" in (rep_loaded.get("remediation_targets") or {})
         assert json.loads(p2.read_text(encoding="utf-8"))["dimensions_count"] == len(DIM_LABELS)
         md_txt = p3.read_text(encoding="utf-8")
-        assert md_txt.startswith("# CereWorld WorldBench v4.6")
+        assert md_txt.startswith("# CereWorld WorldBench v4.7")
         assert "npc_wall_occlusion_anti_xray" in md_txt
         # No leftover .tmp files
         assert not list(tmp_out.glob("*.tmp")), "atomic writes left temp files behind"
@@ -2149,7 +2178,7 @@ def _run_self_test(out_dir: Path) -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="CereWorld WorldBench v4.6 Executive Runner (53 Gates / 70 Dims)")
+    ap = argparse.ArgumentParser(description="CereWorld WorldBench v4.7 Executive Runner (54 Gates / 71 Dims)")
     ap.add_argument("--reuse-v2", action="store_true", default=True,
                     help="Reuse saved WorldBench v2 report (default)")
     ap.add_argument("--run-v2-live", action="store_true",

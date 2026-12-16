@@ -535,11 +535,11 @@ const BIOME_WAYPOINTS = {
 };
 
 const BIOME_BOSS_SPECS = {
-  neon_harbor:         { id: 'boss_cyber_mech',    name: 'Korrath Cyber Mech',  x: 0,  z: -26, maxHp: 600, weakness: 'Shock / Overheat',  p2Note: 'Phase 2 deploys twin laser sweep rings — timed Parry (F) breaks chest armor.' },
-  aethergate_frontier: { id: 'boss_obsidian_drake',name: 'Obsidian Drake',      x: 26, z: -20, maxHp: 650, weakness: 'Bleed / Aether',    p2Note: 'Phase 2 ignites molten ground fissures — Glide or Parry swoop to stagger.' },
-  zen_sanctuary:       { id: 'boss_kintsugi_oni',  name: 'Kintsugi Shrine Oni', x: 0,  z: -24, maxHp: 520, weakness: 'Parry / Shock',     p2Note: 'Phase 2 unleashes cherry-storm shockwaves — timed Parry breaks posture instantly.' },
-  sunset_speedway:     { id: 'boss_apex_rival',    name: 'Apex Phantom GT',     x: 31, z: 0,   maxHp: 500, weakness: 'Slipstream / Nitro',p2Note: 'Phase 2 activates twin-turbo overtakes — hold inner kerb line.' },
-  sunken_catacombs:    { id: 'boss_bell_warden',   name: 'Bell-Bearer Warden',  x: 0,  z: -22, maxHp: 640, weakness: 'Burn / Parry',      p2Note: 'Phase 2 tolls the Drowned Bell causing expanding sonic rings — Parry on flash.' },
+  neon_harbor:         { id: 'boss_cyber_mech',    name: 'Korrath Cyber Mech',  x: 0,  z: -26, maxHp: 1150, weakness: 'Shock / Overheat',  p2Note: 'Phase 2 deploys twin laser sweep rings — timed Parry (F) breaks chest armor.' },
+  aethergate_frontier: { id: 'boss_obsidian_drake',name: 'Obsidian Drake',      x: 26, z: -20, maxHp: 1200, weakness: 'Bleed / Aether',    p2Note: 'Phase 2 ignites molten ground fissures — Glide or Parry swoop to stagger.' },
+  zen_sanctuary:       { id: 'boss_kintsugi_oni',  name: 'Kintsugi Shrine Oni', x: 0,  z: -24, maxHp: 1080, weakness: 'Parry / Shock',     p2Note: 'Phase 2 unleashes cherry-storm shockwaves — timed Parry breaks posture instantly.' },
+  sunset_speedway:     { id: 'boss_apex_rival',    name: 'Apex Phantom GT',     x: 31, z: 0,   maxHp: 1050, weakness: 'Slipstream / Nitro',p2Note: 'Phase 2 activates twin-turbo overtakes — hold inner kerb line.' },
+  sunken_catacombs:    { id: 'boss_bell_warden',   name: 'Bell-Bearer Warden',  x: 0,  z: -22, maxHp: 1250, weakness: 'Burn / Parry',      p2Note: 'Phase 2 tolls the Drowned Bell causing expanding sonic rings — Parry on flash.' },
 };
 
 const BIOME_ENDGAME_ENEMIES = {
