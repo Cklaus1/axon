@@ -542,6 +542,84 @@ const BIOME_BOSS_SPECS = {
   sunken_catacombs:    { id: 'boss_bell_warden',   name: 'Bell-Bearer Warden',  x: 0,  z: -22, maxHp: 640, weakness: 'Burn / Parry',      p2Note: 'Phase 2 tolls the Drowned Bell causing expanding sonic rings — Parry on flash.' },
 };
 
+const BIOME_ENDGAME_ENEMIES = {
+  aethergate_frontier: [
+    { id: 'aether_vanguard', name: 'Aether Vanguard', minLevel: 30, hp: 320, telegraph: 'parry_rush', weakness: 'Bleed / Aether', loot: 'aether_shard' },
+    { id: 'aether_elite', name: 'Aether Elite', minLevel: 50, hp: 580, telegraph: 'aoe_shockwave', weakness: 'Shock / Overheat', loot: 'aether_core' },
+    { id: 'aether_apex', name: 'Aether Paragon Apex', minLevel: 75, hp: 950, telegraph: 'phase_shield_break', weakness: 'Parry / Stagger', loot: 'aether_paragon_essence' },
+  ],
+  neon_harbor: [
+    { id: 'neon_vanguard', name: 'Neon Enforcer', minLevel: 30, hp: 340, telegraph: 'parry_rush', weakness: 'Shock / Overheat', loot: 'neon_chip' },
+    { id: 'neon_elite', name: 'Neon Cyber-Samurai', minLevel: 50, hp: 600, telegraph: 'aoe_shockwave', weakness: 'Burn / Bleed', loot: 'neon_blade_core' },
+    { id: 'neon_apex', name: 'Neon Paragon Apex', minLevel: 75, hp: 980, telegraph: 'phase_shield_break', weakness: 'Parry / Stagger', loot: 'neon_paragon_core' },
+  ],
+  zen_sanctuary: [
+    { id: 'zen_vanguard', name: 'Bamboo Stalker', minLevel: 30, hp: 300, telegraph: 'parry_rush', weakness: 'Parry / Shock', loot: 'zen_leaf' },
+    { id: 'zen_elite', name: 'Shrine Guardian', minLevel: 50, hp: 560, telegraph: 'aoe_shockwave', weakness: 'Burn / Bleed', loot: 'zen_soul_ember' },
+    { id: 'zen_apex', name: 'Zen Paragon Apex', minLevel: 75, hp: 920, telegraph: 'phase_shield_break', weakness: 'Parry / Stagger', loot: 'zen_paragon_soul' },
+  ],
+  sunset_speedway: [
+    { id: 'speed_vanguard', name: 'Rival Racer', minLevel: 30, hp: 280, telegraph: 'parry_rush', weakness: 'Slipstream / Nitro', loot: 'speed_turbo_part' },
+    { id: 'speed_elite', name: 'Drift Phantom', minLevel: 50, hp: 540, telegraph: 'aoe_shockwave', weakness: 'Burn / Overheat', loot: 'speed_drift_core' },
+    { id: 'speed_apex', name: 'Speedway Paragon Apex', minLevel: 75, hp: 900, telegraph: 'phase_shield_break', weakness: 'Parry / Stagger', loot: 'speed_paragon_engine' },
+  ],
+  sunken_catacombs: [
+    { id: 'sunken_vanguard', name: 'Drowned Skeleton', minLevel: 30, hp: 360, telegraph: 'parry_rush', weakness: 'Burn / Parry', loot: 'sunken_bone' },
+    { id: 'sunken_elite', name: 'Crypt Warden', minLevel: 50, hp: 620, telegraph: 'aoe_shockwave', weakness: 'Shock / Overheat', loot: 'sunken_rune' },
+    { id: 'sunken_apex', name: 'Abyssal Paragon Apex', minLevel: 75, hp: 1000, telegraph: 'phase_shield_break', weakness: 'Parry / Stagger', loot: 'sunken_paragon_essence' },
+  ],
+  taste_arena: [
+    { id: 'taste_vanguard', name: 'Spicy Pepper Golem', minLevel: 30, hp: 310, telegraph: 'parry_rush', weakness: 'Water / Chill', loot: 'taste_spice' },
+    { id: 'taste_elite', name: 'Undercooked Brute', minLevel: 50, hp: 570, telegraph: 'aoe_shockwave', weakness: 'Burn / Fire', loot: 'taste_flame_core' },
+    { id: 'taste_apex', name: 'Culinary Paragon Apex', minLevel: 75, hp: 940, telegraph: 'phase_shield_break', weakness: 'Parry / Stagger', loot: 'taste_paragon_recipe' },
+  ],
+  founders_campus: [
+    { id: 'founder_vanguard', name: 'Prototype Drone', minLevel: 30, hp: 290, telegraph: 'parry_rush', weakness: 'Shock / Overload', loot: 'founder_chip' },
+    { id: 'founder_elite', name: 'Venture Capitalist Mech', minLevel: 50, hp: 550, telegraph: 'aoe_shockwave', weakness: 'Burn / Bleed', loot: 'founder_investor_core' },
+    { id: 'founder_apex', name: 'Campus Paragon Apex', minLevel: 75, hp: 910, telegraph: 'phase_shield_break', weakness: 'Parry / Stagger', loot: 'founder_paragon_diploma' },
+  ],
+  chat_sandbox: [
+    { id: 'chat_vanguard', name: 'Glitch Sprite', minLevel: 30, hp: 270, telegraph: 'parry_rush', weakness: 'Parry / Shock', loot: 'chat_data_fragment' },
+    { id: 'chat_elite', name: 'Language Barrier Beast', minLevel: 50, hp: 530, telegraph: 'aoe_shockwave', weakness: 'Burn / Overheat', loot: 'chat_translation_core' },
+    { id: 'chat_apex', name: 'Sandbox Paragon Apex', minLevel: 75, hp: 890, telegraph: 'phase_shield_break', weakness: 'Parry / Stagger', loot: 'chat_paragon_protocol' },
+  ],
+};
+
+const BIOME_IDLE_NPC_LINES = {
+  aethergate_frontier: [
+    'The Aether Spire hums louder at dusk. Stay sharp.',
+    'I saw a drake circle the ridge this morning. Keep your guard up.',
+  ],
+  neon_harbor: [
+    'The rain never stops here. Keeps the cyber-criminals honest.',
+    'Heard the Synth-Drones are acting up again near the pier.',
+  ],
+  zen_sanctuary: [
+    'The koi pond is calm today. A good day for reflection.',
+    'Listen to the bamboo. It whispers secrets to the patient.',
+  ],
+  sunset_speedway: [
+    'Keep your tires warm and your eyes on the horizon.',
+    'The North Hairpin is tricky when the sun glares. Use your drift.',
+  ],
+  sunken_catacombs: [
+    'The bells toll for those who disturb the quiet. Be warned.',
+    'Amethyst glows in the dark. But so do the eyes of the drowned.',
+  ],
+  taste_arena: [
+    'The aroma of saffron and smoked paprika fills the air. Hungry?',
+    'Chef Amara is testing a new spice blend. Proceed with caution.',
+  ],
+  founders_campus: [
+    "Innovation doesn't sleep. Neither do we.",
+    'The Venture Beacon is lit. Someone is about to pitch.',
+  ],
+  chat_sandbox: [
+    'Aria says hello to all who wander the Starlight Courtyard.',
+    'Polyglot Cafe is serving translations today. Try a phrase!',
+  ],
+};
+
 const BIOME_WORLD_EVENTS = {
   neon_harbor:         { id: 'ev_drone_chase',   title: 'Rogue Synth-Drone Interception', x: -10, z: -14, duration: 90, rewardXp: 240, rewardGold: 180 },
   aethergate_frontier: { id: 'ev_aether_rift',   title: 'Unstable Aether Rift Surge',     x: -14, z: 10,  duration: 90, rewardXp: 260, rewardGold: 200 },
@@ -686,6 +764,7 @@ export function initAaaGameplaySystems(ctx){
       remainingSec: 0,
       completedCount: 0,
     },
+    endgameEnemies: (BIOME_ENDGAME_ENEMIES[worldId] || BIOME_ENDGAME_ENEMIES.aethergate_frontier).map(e => ({ ...e })),
     codex: {
       tab: 'lore',
       query: '',
@@ -693,9 +772,14 @@ export function initAaaGameplaySystems(ctx){
         { id: 'lore_01', title: 'Chronicle of ' + worldId.replace(/_/g, ' '), category: 'World History', text: 'Recorded field dossier on district factions, landmarks, and local customs.' },
         { id: 'lore_02', title: 'Tactical Boss Compendium', category: 'Combat Intel', text: 'Timed Parry (F) during red telegraph flashes builds heavy posture break.' },
       ],
-      bestiary: Object.entries(BIOME_BOSS_SPECS).map(([wid, b]) => ({
-        id: b.id, name: b.name, biome: wid, weakness: b.weakness, p2Note: b.p2Note, seen: wid === worldId,
-      })),
+      bestiary: [
+        ...Object.entries(BIOME_BOSS_SPECS).map(([wid, b]) => ({
+          id: b.id, name: b.name, biome: wid, weakness: b.weakness, p2Note: b.p2Note, seen: wid === worldId,
+        })),
+        ...(BIOME_ENDGAME_ENEMIES[worldId] || []).map(e => ({
+          id: e.id, name: e.name, biome: worldId, weakness: e.weakness, telegraph: e.telegraph, seen: true,
+        })),
+      ],
     },
     // #10 Persistent Cloud Saves
     saves: {
@@ -740,6 +824,45 @@ export function initAaaGameplaySystems(ctx){
   function _seedDefaultNarrative(){
     const boss = state.boss;
     const wp = state.map.waypoints[1] || state.map.waypoints[0];
+    const endgameApex = (BIOME_ENDGAME_ENEMIES[worldId] || BIOME_ENDGAME_ENEMIES.aethergate_frontier).find(e => e.minLevel >= 75) || { name: 'Paragon Apex', id: 'apex' };
+
+    // q_main_1: Core Onboarding & Signature Hook
+    const mainStages = worldId === 'founders_campus' ? [
+      { title: 'Step onto the Demo Day Waterfront Stage', x: 0, z: -14, done: false },
+      { title: 'Visit Soundproof Mentor Pod Alpha with Maya Chen', x: -8, z: 14, done: false },
+      { title: 'Launch your 3D Prototype at Venture Beacon', x: 0, z: -26, done: false },
+    ] : worldId === 'chat_sandbox' ? [
+      { title: 'Greet Aria at the Starlight Lantern Courtyard', x: 0, z: -8, done: false },
+      { title: 'Try a 30-Language phrase at Polyglot Cafe', x: 14, z: -6, done: false },
+      { title: 'Hang a lantern or tap Find New People', x: 0, z: -14, done: false },
+    ] : worldId === 'taste_arena' ? [
+      { title: 'Inspect the Golden Hearth Showdown Stage', x: 0, z: -6, done: false },
+      { title: 'Visit Chef Amara at the Master Pantry', x: -16, z: -12, done: false },
+      { title: 'Challenge Grand Maître Ignis at the Colosseum', x: 0, z: -22, done: false },
+    ] : worldId === 'zen_sanctuary' ? [
+      { title: 'Chase the Golden Koi Spirit through the Wind-Rings', x: -12, z: -4, done: false },
+      { title: 'Investigate ' + wp.name, x: wp.x, z: wp.z, done: false },
+      { title: 'Confront ' + boss.name + ' (Break Phase 2)', x: boss.x, z: boss.z, done: false },
+    ] : [
+      { title: 'Investigate ' + wp.name, x: wp.x, z: wp.z, done: false },
+      { title: 'Interrogate Local Contact & Choose Faction Stance', x: (state.map.waypoints[2] || wp).x, z: (state.map.waypoints[2] || wp).z, done: false },
+      { title: 'Confront ' + boss.name + ' (Break Phase 2)', x: boss.x, z: boss.z, done: false },
+    ];
+
+    // q_side_2: District Exploration, Chest Hunt & Ambient Lore Contract
+    const sideStages = [
+      { title: 'Explore ' + (state.map.waypoints[0] || wp).name + ' and locate hidden supply cache', x: (state.map.waypoints[0] || wp).x, z: (state.map.waypoints[0] || wp).z, done: false },
+      { title: 'Recover 3 ambient lore fragments from district corners', x: (state.map.waypoints[2] || wp).x, z: (state.map.waypoints[2] || wp).z, done: false },
+      { title: 'Report findings to local contact for reward', x: (state.map.waypoints[1] || wp).x, z: (state.map.waypoints[1] || wp).z, done: false },
+    ];
+
+    // q_endgame_3: Lv.50+ Paragon Mastery Contract
+    const endgameStages = [
+      { title: 'Reach Level 50 to unlock Paragon Mastery', x: 0, z: 0, done: false },
+      { title: 'Defeat ' + endgameApex.name + ' in ' + worldId.replace(/_/g, ' '), x: boss.x, z: boss.z, done: false },
+      { title: 'Claim Paragon rewards and ascend', x: 0, z: 0, done: false },
+    ];
+
     state.quests.list = [
       {
         id: 'q_main_1',
@@ -752,23 +875,23 @@ export function initAaaGameplaySystems(ctx){
              : worldId === 'chat_sandbox' ? 'Starlight Welcome: Meet Aria'
              : 'Oath of the Aether Spire',
         stage: 0,
-        stages: worldId === 'founders_campus' ? [
-          { title: 'Step onto the Demo Day Waterfront Stage', x: 0, z: -14, done: false },
-          { title: 'Visit Soundproof Mentor Pod Alpha with Maya Chen', x: -8, z: 14, done: false },
-          { title: 'Launch your 3D Prototype at Venture Beacon', x: 0, z: -26, done: false },
-        ] : worldId === 'chat_sandbox' ? [
-          { title: 'Greet Aria at the Starlight Lantern Courtyard', x: 0, z: -8, done: false },
-          { title: 'Try a 30-Language phrase at Polyglot Cafe', x: 14, z: -6, done: false },
-          { title: 'Hang a lantern or tap Find New People', x: 0, z: -14, done: false },
-        ] : worldId === 'taste_arena' ? [
-          { title: 'Inspect the Golden Hearth Showdown Stage', x: 0, z: -6, done: false },
-          { title: 'Visit Chef Amara at the Master Pantry', x: -16, z: -12, done: false },
-          { title: 'Challenge Grand Maître Ignis at the Colosseum', x: 0, z: -22, done: false },
-        ] : [
-          { title: 'Investigate ' + wp.name, x: wp.x, z: wp.z, done: false },
-          { title: 'Interrogate Local Contact & Choose Faction Stance', x: (state.map.waypoints[2] || wp).x, z: (state.map.waypoints[2] || wp).z, done: false },
-          { title: 'Confront ' + boss.name + ' (Break Phase 2)', x: boss.x, z: boss.z, done: false },
-        ],
+        stages: mainStages,
+        completed: false,
+        branchOutcome: null,
+      },
+      {
+        id: 'q_side_2',
+        title: 'District Exploration & Lore Hunt',
+        stage: 0,
+        stages: sideStages,
+        completed: false,
+        branchOutcome: null,
+      },
+      {
+        id: 'q_endgame_3',
+        title: 'Paragon Mastery: ' + endgameApex.name,
+        stage: 0,
+        stages: endgameStages,
         completed: false,
         branchOutcome: null,
       },
@@ -1010,7 +1133,7 @@ export function initAaaGameplaySystems(ctx){
   // Pinned Right-Side Quest Tracker + Boss Bar
   const trackerEl = document.createElement('div');
   trackerEl.id = 'cereAaaQuestTracker';
-  trackerEl.style.cssText = 'position:fixed;top:116px;right:14px;width:242px;padding:8px 10px;font-size:12px;line-height:1.35;pointer-events:auto;background:rgba(8,12,22,0.82);border-left:3px solid ' + theme.accent + ';border-radius:6px;color:#f8fafc;box-shadow:0 4px 16px rgba(0,0,0,0.45);';
+  trackerEl.style.cssText = 'position:fixed;top:116px;right:14px;width:242px;padding:8px 10px;font-size:12px;line-height:1.35;pointer-events:auto;background:rgba(8,12,24,0.92);border:1.5px solid ' + theme.accent + ';border-radius:6px;color:#f8fafc;box-shadow:0 4px 16px rgba(0,0,0,0.65);text-shadow:0 1px 2px rgba(0,0,0,0.8);';
   rootEl.appendChild(trackerEl);
 
   // Compact Combat Status / Combo / Boss Bar (top-center, clear of top toolbar)
@@ -1201,18 +1324,30 @@ export function initAaaGameplaySystems(ctx){
               '⚡ EVENT: ' + _esc(state.worldEvent.spec.title) + ' (' + Math.ceil(state.worldEvent.remainingSec) + 's)</div>';
     }
     html += '<div style="margin-top:5px;color:' + theme.muted + ';font-size:11px;">Lv.' + state.level + ' · ' + state.gold + 'g · SP:' + state.skillPoints + '</div>';
+    // Beginner control legend
+    html += '<div style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.1);color:' + theme.muted + ';font-size:10px;line-height:1.2;">' +
+            'WASD Move · E Interact · F Parry · Space Jump/Drift</div>';
     trackerEl.innerHTML = html;
   }
 
   // Diegetic Biome Compass Strip + Contextual Zone-Entry Banner
   const compassEl = document.createElement('div');
   compassEl.id = 'cere-aaa-compass';
-  compassEl.style.cssText = 'position:fixed;top:10px;left:50%;transform:translateX(-50%);pointer-events:none;z-index:2700;padding:5px 14px;border-radius:20px;background:rgba(15,23,42,0.82);border:1px solid ' + theme.accent + ';color:#f1f5f9;font-size:13px;font-family:Inter,system-ui,sans-serif;backdrop-filter:blur(6px);display:none;';
+  compassEl.style.cssText = 'position:fixed;top:10px;left:50%;transform:translateX(-50%);pointer-events:none;z-index:2700;padding:5px 14px;border-radius:20px;background:rgba(8,12,24,0.92);border:1.5px solid ' + theme.accent + ';color:#f1f5f9;font-size:13px;font-family:Inter,system-ui,sans-serif;backdrop-filter:blur(6px);display:none;text-shadow:0 1px 2px rgba(0,0,0,0.8);';
   const zoneBannerEl = document.createElement('div');
   zoneBannerEl.id = 'cere-aaa-zone-banner';
-  zoneBannerEl.style.cssText = 'position:fixed;top:44px;left:50%;transform:translateX(-50%);pointer-events:none;z-index:2700;padding:6px 16px;border-radius:8px;background:rgba(15,23,42,0.78);border:1px solid rgba(148,163,184,0.3);color:#e2e8f0;font-size:13px;font-family:Inter,system-ui,sans-serif;backdrop-filter:blur(4px);opacity:0;transition:opacity 0.3s ease;display:none;text-align:center;';
+  zoneBannerEl.style.cssText = 'position:fixed;top:44px;left:50%;transform:translateX(-50%);pointer-events:none;z-index:2700;padding:6px 16px;border-radius:8px;background:rgba(8,12,24,0.92);border:1.5px solid rgba(148,163,184,0.4);color:#e2e8f0;font-size:13px;font-family:Inter,system-ui,sans-serif;backdrop-filter:blur(4px);opacity:0;transition:opacity 0.3s ease;display:none;text-align:center;text-shadow:0 1px 2px rgba(0,0,0,0.8);';
   rootEl.appendChild(compassEl);
   rootEl.appendChild(zoneBannerEl);
+
+  // Sunset Speedway Drift Multiplier Bar
+  let driftBarEl = null;
+  if (worldId === 'sunset_speedway') {
+    driftBarEl = document.createElement('div');
+    driftBarEl.id = 'cere-aaa-drift-bar';
+    driftBarEl.style.cssText = 'position:fixed;bottom:140px;left:50%;transform:translateX(-50%);pointer-events:none;z-index:2700;padding:6px 12px;border-radius:8px;background:rgba(8,12,24,0.92);border:1.5px solid ' + theme.accent + ';color:#f1f5f9;font-size:12px;font-family:Inter,system-ui,sans-serif;backdrop-filter:blur(6px);display:none;text-shadow:0 1px 2px rgba(0,0,0,0.8);';
+    rootEl.appendChild(driftBarEl);
+  }
 
   function _renderCombatHud(){
     const c = state.combat;
@@ -1924,6 +2059,80 @@ export function initAaaGameplaySystems(ctx){
   _renderQuestTracker();
   refreshGhosts().catch(() => {});
 
+  function getEndgameRoster(level){
+    const roster = BIOME_ENDGAME_ENEMIES[worldId] || BIOME_ENDGAME_ENEMIES.aethergate_frontier;
+    return roster.filter(e => level >= e.minLevel).map(e => ({ ...e }));
+  }
+
+  function getLevelCombatScaling(level){
+    // Smooth scaling from Lv.50 to Lv.100
+    const t = Math.max(0, Math.min(1, (level - 50) / 50));
+    return {
+      comboFinisherMult: 1.0 + t * 0.5, // 1.0x to 1.5x
+      parryPostureBonus: 1.0 + t * 0.4, // 1.0x to 1.4x
+    };
+  }
+
+  function triggerAmbientNpcChatter(){
+    const lines = BIOME_IDLE_NPC_LINES[worldId] || BIOME_IDLE_NPC_LINES.aethergate_frontier;
+    const line = lines[Math.floor(Math.random() * lines.length)];
+    showSubtitle('NPC', line, 4.0);
+    return { ok: true, line };
+  }
+
+  function triggerChestOpenVfx(x, z){
+    // Spawn a short-lived golden ring & rising light burst on aaa3dGroup
+    const ringGeo = new THREE.RingGeometry(0.5, 1.2, 32);
+    const ringMat = new THREE.MeshBasicMaterial({ color: 0xffd700, transparent: true, opacity: 0.8, side: THREE.DoubleSide });
+    const ring = new THREE.Mesh(ringGeo, ringMat);
+    ring.rotation.x = -Math.PI / 2;
+    ring.position.set(x, 0.1, z);
+    aaa3dGroup.add(ring);
+
+    const burstGeo = new THREE.CylinderGeometry(0.1, 0.8, 2.0, 16);
+    const burstMat = new THREE.MeshBasicMaterial({ color: 0xffffaa, transparent: true, opacity: 0.6 });
+    const burst = new THREE.Mesh(burstGeo, burstMat);
+    burst.position.set(x, 1.0, z);
+    aaa3dGroup.add(burst);
+
+    // Animate and remove
+    let life = 1.0;
+    const animate = () => {
+      life -= 0.05;
+      ring.material.opacity = life * 0.8;
+      ring.scale.setScalar(1.0 + (1.0 - life) * 1.5);
+      burst.material.opacity = life * 0.6;
+      burst.position.y += 0.05;
+      if (life > 0) {
+        requestAnimationFrame(animate);
+      } else {
+        aaa3dGroup.remove(ring);
+        aaa3dGroup.remove(burst);
+        ringGeo.dispose();
+        ringMat.dispose();
+        burstGeo.dispose();
+        burstMat.dispose();
+      }
+    };
+    animate();
+    return { ok: true, x, z };
+  }
+
+  function updateDriftHud(driftScore, boostPct){
+    if (!driftBarEl) return { ok: false };
+    driftBarEl.style.display = 'block';
+    const mult = driftScore > 100 ? '4x APEX' : (driftScore > 50 ? '2x' : '1x');
+    const boostColor = boostPct > 80 ? '#4ade80' : (boostPct > 40 ? '#facc15' : '#f43f5e');
+    driftBarEl.innerHTML =
+      '<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">' +
+      '<span style="font-weight:700;color:' + theme.accent + ';">DRIFT</span>' +
+      '<span style="font-weight:700;color:#ffffff;">' + mult + '</span></div>' +
+      '<div style="height:6px;background:#1e293b;border-radius:3px;overflow:hidden;margin-bottom:4px;">' +
+      '<div style="height:100%;width:' + Math.min(100, boostPct) + '%;background:' + boostColor + ';"></div></div>' +
+      '<div style="font-size:10px;color:' + theme.muted + ';text-align:right;">BOOST ' + Math.round(boostPct) + '%</div>';
+    return { ok: true, mult, boostPct };
+  }
+
   const api = {
     schema: 'cereworld.aaa_gameplay_systems.v1',
     state,
@@ -1958,6 +2167,11 @@ export function initAaaGameplaySystems(ctx){
     closeModal,
     syncProgression,
     updateCompass,
+    getEndgameRoster,
+    getLevelCombatScaling,
+    triggerAmbientNpcChatter,
+    triggerChestOpenVfx,
+    updateDriftHud,
     setAccessibility: (patch) => { Object.assign(state.accessibility, patch || {}); _applyAccessibilityCss(); _renderQuestTracker(); return { ...state.accessibility }; },
     rebindKey: (action, code) => { state.accessibility.keybinds[action] = String(code); _applyAccessibilityCss(); return { ...state.accessibility.keybinds }; },
     getAuditSnapshot: () => ({
