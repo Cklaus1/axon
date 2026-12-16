@@ -380,7 +380,9 @@ def run_live_8world_dual_mode_eval(
     for idx, wid in enumerate(EIGHT_WORLDS):
         mood = mood_cycle[idx % len(mood_cycle)]
         joy = world_joy.get(wid, 8.6)
-        blind_flags = len(((embodied_pw.get(wid) or {}).get("p12_blind") or {}).get("blind_confusion_flags") or [])
+        blind_p12 = (embodied_pw.get(wid) or {}).get("p12_blind") or {}
+        blind_flags = len(blind_p12.get("blind_confusion_flags") or [])
+        blind_clarity_0_10 = float(blind_p12.get("blind_affordance_clarity_0_10") or 7.5)
 
         # Channel A: Natural Human Mode (System 1)
         s1 = HumanMindSimulator(mood_name=mood, mode="natural_human")
@@ -391,11 +393,19 @@ def run_live_8world_dual_mode_eval(
         loss_s1 = s1.apply_outcome(magnitude_0_1=0.45, is_loss=True, unfair_bs=False)
         trust_s1 = s1.record_trust_event(world_id=wid, event_type="kept_promise")
         soc_s1 = s1.evaluate_social_context(friends_watching=2, day_index=3, gifted_or_helped=True, rare_trophy_equipped=True)
+        # Realistic human revealed-preference: grounded in world joy, mood energy, and affordance clarity
+        joy_grounded = _clamp(joy / 10.0, 0.0, 1.0)
+        base_energy = float(MOOD_PROFILES[mood]["base_energy"])
+        afford_clarity = _clamp((blind_clarity_0_10 / 10.0) * 0.65 + 0.35, 0.35, 0.98)
+        dwell = _clamp(joy_grounded * 0.55 + base_energy * 0.25 + afford_clarity * 0.20, 0.05, 1.0)
+        clicked_play = (joy >= 8.4) or (mood == "hyped_saturday_hardcore")
+        day2_returned = (joy >= 8.1) and (mood != "skeptical_critic_grind")
+
         rev_s1 = s1.audit_revealed_vs_stated(
             stated_joy_0_10=joy,
-            dwell_completion_0_1=0.88 if blind_flags <= 2 else 0.72,
-            clicked_play_again=True,
-            day2_returned=True,
+            dwell_completion_0_1=round(dwell, 4),
+            clicked_play_again=clicked_play,
+            day2_returned=day2_returned,
             pet_peeve_triggered=(blind_flags >= 3),
         )
         nat_scores.append(rev_s1["revealed_preference_0_10"])

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""CereWorld — MelHumanBench v2.0 (19-Pillar Human-Playtester & Cultural Taste Benchmark).
+"""CereWorld — MelHumanBench v2.0 (20-Pillar Human-Playtester & Cultural Taste Benchmark).
 
 Extends MelHumanBench v1.0 (Pillars 1-10 imported verbatim with zero weakening)
-with 9 embodied, cultural, conversational, self-retraining, and human-calibrated
-pillars (Pillars 11-19):
+with 10 embodied, cultural, conversational, self-retraining, and human-calibrated
+pillars (Pillars 11-20):
   11. 11_pixel_driven_motor_control            — Live CDP pixel-driven WASD/F/Space/Q play across 8 worlds
   12. 12_blind_mode_zero_telemetry             — Zero-telemetry raw pixel + audio playtest & affordance clarity
   13. 13_temporal_motion_vision                — Live 8-frame temporal burst motion smoothness & VLM critique
@@ -13,6 +13,7 @@ pillars (Pillars 11-19):
   17. 17_real_human_reality_gap_calibration    — Exact Kendall tau / Spearman rho / MAE vs spatial analytics + human critics
   18. 18_platform_creative_business_taste      — 11-domain creative/business taste (YouTube + thumbnails + copy + pitch + humor)
   19. 19_deep_design_uiux_taste                — 10-discipline design/UI/UX taste (YouTube + pixel screen + layout/WCAG audit)
+  20. 20_human_traits_and_executive_override   — 8-world dual-mode (S1 natural human vs S2 executive override) revealed-preference audit
 
 Persists /var/lib/axon-forge/benchmarks/mel_humanbench/latest_v2_report.json and MEL_HUMANBENCH_V2_REPORT.md.
 """
@@ -48,6 +49,7 @@ DEFAULT_P16_REPORT = DEFAULT_OUT_DIR / "mel_v2_p16_online_retrain.json"
 DEFAULT_P17_REPORT = DEFAULT_OUT_DIR / "mel_v2_p17_reality_gap.json"
 DEFAULT_P18_REPORT = DEFAULT_OUT_DIR / "mel_v2_p18_creative_business_taste.json"
 DEFAULT_P19_REPORT = DEFAULT_OUT_DIR / "mel_v2_p19_deep_design_uiux.json"
+DEFAULT_P20_REPORT = DEFAULT_OUT_DIR / "mel_v2_p20_human_traits_executive.json"
 
 REQUIRED_CULTURAL_DOMAINS: tuple[str, ...] = (
     "world_music_cultures",
@@ -69,6 +71,7 @@ class V2BenchPaths:
     p17_report: Path = DEFAULT_P17_REPORT
     p18_report: Path = DEFAULT_P18_REPORT
     p19_report: Path = DEFAULT_P19_REPORT
+    p20_report: Path = DEFAULT_P20_REPORT
 
 
 def _utc_now() -> str:
@@ -436,6 +439,40 @@ def _pillar19_deep_design_uiux(p19: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _pillar20_human_traits_executive(p20: dict[str, Any]) -> dict[str, Any]:
+    gaps: list[str] = []
+    if not p20:
+        return {"score": 0.0, "gaps": ["Missing Pillar 20 human traits & executive override report"], "metrics": {}}
+
+    raw_score = float(p20.get("p20_human_traits_executive_score") or 0.0)
+    worlds = p20.get("per_world") or {}
+    n_worlds = len(worlds)
+    override_completed = str(p20.get("hard_work_override_completed") or "0/8")
+    honesty_preserved = bool(p20.get("honesty_invariant_preserved_all_worlds", False))
+
+    score = raw_score
+    if not honesty_preserved:
+        score = min(score, 40.0)
+        gaps.append("Honesty invariant (bullshit detector) violated under executive override")
+    if override_completed != "8/8":
+        score = min(score, 40.0)
+        gaps.append(f"Executive override not completed on all 8 worlds: {override_completed}")
+    if n_worlds < 8:
+        score = min(score, 50.0)
+        gaps.append(f"Only {n_worlds}/8 worlds audited")
+
+    return {
+        "score": _clamp100(score),
+        "gaps": gaps,
+        "metrics": {
+            "worlds_audited": n_worlds,
+            "hard_work_override_completed": override_completed,
+            "honesty_invariant_preserved_all_worlds": honesty_preserved,
+            "p20_human_traits_executive_score": round(raw_score, 2),
+        },
+    }
+
+
 def run_mel_humanbench_v2(
     paths: V2BenchPaths = V2BenchPaths(),
     out_dir: Path | None = DEFAULT_OUT_DIR,
@@ -450,6 +487,7 @@ def run_mel_humanbench_v2(
     p17 = _read_json_safe(paths.p17_report)
     p18 = _read_json_safe(paths.p18_report)
     p19 = _read_json_safe(paths.p19_report)
+    p20 = _read_json_safe(paths.p20_report)
 
     pillars["11_pixel_driven_motor_control"] = _pillar11_pixel_motor(embodied)
     pillars["12_blind_mode_zero_telemetry"] = _pillar12_blind_mode(embodied)
@@ -460,6 +498,7 @@ def run_mel_humanbench_v2(
     pillars["17_real_human_reality_gap_calibration"] = _pillar17_reality_gap(p17)
     pillars["18_platform_creative_business_taste"] = _pillar18_platform_creative_business(p18)
     pillars["19_deep_design_uiux_taste"] = _pillar19_deep_design_uiux(p19)
+    pillars["20_human_traits_and_executive_override"] = _pillar20_human_traits_executive(p20)
 
     scores = [float(p["score"]) for p in pillars.values()]
     composite = round(sum(scores) / len(scores), 1) if scores else 0.0
@@ -498,14 +537,14 @@ def run_mel_humanbench_v2(
         jtmp.replace(out_dir / "latest_v2_report.json")
 
         lines = [
-            "# CereWorld MelHumanBench v2.0 — 19-Pillar Report",
+            "# CereWorld MelHumanBench v2.0 — 20-Pillar Report",
             "",
             f"- **Generated:** {report['ts_utc']}",
             f"- **Latest Flywheel Wave Audited:** Wave {report['wave_audited']}",
             f"- **Overall MelHumanBench v2.0 Score:** **{composite} / 100** (`{grade}`)",
             f"- **Pillars >= 90/100:** `{passing_90} / {len(pillars)}`",
             "",
-            "## 19-Pillar Scorecard",
+            "## 20-Pillar Scorecard",
             "",
             "| Pillar | Score | Status | Top Gap |",
             "|---|---:|---|---|",
@@ -520,7 +559,7 @@ def run_mel_humanbench_v2(
             for i, item in enumerate(ranked_gaps, 1):
                 lines.append(f"{i}. **[{item['pillar']} — {item['pillar_score']:.1f}]** {item['gap']}")
         else:
-            lines.append("None — all 19 pillars clean!")
+            lines.append("None — all 20 pillars clean!")
         mtmp = out_dir / "MEL_HUMANBENCH_V2_REPORT.md.tmp"
         mtmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
         mtmp.replace(out_dir / "MEL_HUMANBENCH_V2_REPORT.md")
@@ -552,9 +591,10 @@ def run_self_test() -> dict[str, Any]:
             p17_report=root / "missing_p17.json",
             p18_report=root / "missing_p18.json",
             p19_report=root / "missing_p19.json",
+            p20_report=root / "missing_p20.json",
         )
         rep_missing = run_mel_humanbench_v2(paths=missing_paths, out_dir=None)
-        p11_19_keys = [
+        p11_20_keys = [
             "11_pixel_driven_motor_control",
             "12_blind_mode_zero_telemetry",
             "13_temporal_motion_vision",
@@ -564,8 +604,9 @@ def run_self_test() -> dict[str, Any]:
             "17_real_human_reality_gap_calibration",
             "18_platform_creative_business_taste",
             "19_deep_design_uiux_taste",
+            "20_human_traits_and_executive_override",
         ]
-        missing_all_low = all(rep_missing["pillars"][k]["score"] < 25.0 for k in p11_19_keys)
+        missing_all_low = all(rep_missing["pillars"][k]["score"] < 25.0 for k in p11_20_keys)
 
         # 2. Healthy synthetic P11-P17 JSONs must all score >= 95
         emb_file = root / "emb.json"
@@ -637,6 +678,13 @@ def run_self_test() -> dict[str, Any]:
                 "mean_screen_design_0_10": 8.7, "mean_layout_craft_0_10": 9.1,
             },
         }), encoding="utf-8")
+        p20_file = root / "p20.json"
+        p20_file.write_text(json.dumps({
+            "p20_human_traits_executive_score": 97.0,
+            "honesty_invariant_preserved_all_worlds": True,
+            "hard_work_override_completed": "8/8",
+            "per_world": {f"w{i}": {"mood": "x"} for i in range(8)},
+        }), encoding="utf-8")
 
         good_paths = V2BenchPaths(
             v1_paths=empty_v1,
@@ -647,15 +695,16 @@ def run_self_test() -> dict[str, Any]:
             p17_report=p17_file,
             p18_report=p18_file,
             p19_report=p19_file,
+            p20_report=p20_file,
         )
         rep_good = run_mel_humanbench_v2(paths=good_paths, out_dir=root / "out")
         rep_good2 = run_mel_humanbench_v2(paths=good_paths, out_dir=None)
-        good_all_high = all(rep_good["pillars"][k]["score"] >= 90.0 for k in p11_19_keys)
+        good_all_high = all(rep_good["pillars"][k]["score"] >= 90.0 for k in p11_20_keys)
 
         checks = {
-            "total_pillars_is_19": rep_good["pillars_total"] == 19,
-            "missing_p11_19_all_score_lt_25": missing_all_low,
-            "healthy_p11_19_all_score_ge_90": good_all_high,
+            "total_pillars_is_20": rep_good["pillars_total"] == 20,
+            "missing_p11_20_all_score_lt_25": missing_all_low,
+            "healthy_p11_20_all_score_ge_90": good_all_high,
             "report_artifacts_written": (root / "out" / "latest_v2_report.json").is_file() and (root / "out" / "MEL_HUMANBENCH_V2_REPORT.md").is_file(),
             "deterministic_repeat": rep_good["overall_humanbench_v2_0_100"] == rep_good2["overall_humanbench_v2_0_100"],
         }
@@ -664,13 +713,13 @@ def run_self_test() -> dict[str, Any]:
             "schema": SCHEMA,
             "self_test_pass": wrong == 0,
             "WrongAcc": wrong,
-            "good_p11_19_scores": {k: rep_good["pillars"][k]["score"] for k in p11_19_keys},
+            "good_p11_20_scores": {k: rep_good["pillars"][k]["score"] for k in p11_20_keys},
             "checks": checks,
         }
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="CereWorld MelHumanBench v2.0 (19 Pillars)")
+    ap = argparse.ArgumentParser(description="CereWorld MelHumanBench v2.0 (20 Pillars)")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--run", action="store_true")
     args = ap.parse_args(argv)
