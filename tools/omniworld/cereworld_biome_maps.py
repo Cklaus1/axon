@@ -834,19 +834,39 @@ function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
   const darkRoof = new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.52, metalness: 0.15 });
   const cedar = new THREE.MeshStandardMaterial({ map: woodGrainTex, normalMap: _sharedPbr.woodNorm, roughnessMap: _sharedPbr.woodRough, color: 0x92400e, roughness: 0.72 });
   const stone = new THREE.MeshStandardMaterial({ color: 0x94a3b8, normalMap: _sharedPbr.stoneNorm, roughnessMap: _sharedPbr.stoneRough, roughness: 0.85 });
+  const koiRippleNorm = _makeCanvasTex(THREE, 128, 128, 1, 1, (g, w, h) => {
+    const imgData = g.createImageData(w, h); const px = imgData.data;
+    const cx = w / 2, cy = h / 2;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const dx = x - cx, dy = y - cy;
+        const dist = Math.sqrt(dx * dx + dy * dy);
+        const ripple = Math.sin(dist * 0.42 + dx * 0.05) * 0.5 + 0.5;
+        const nx = (dx / Math.max(1, dist)) * (0.5 + ripple * 0.3);
+        const ny = (dy / Math.max(1, dist)) * (0.5 + ripple * 0.3);
+        const o = (y * w + x) * 4;
+        px[o] = Math.max(0, Math.min(255, 128 + nx * 60));
+        px[o + 1] = Math.max(0, Math.min(255, 128 + ny * 60));
+        px[o + 2] = 255; px[o + 3] = 255;
+      }
+    }
+    g.putImageData(imgData, 0, 0);
+  }, true);
+  koiRippleNorm.colorSpace = THREE.NoColorSpace;
   const koiWater = new THREE.MeshPhysicalMaterial({
     map: koiWaterTex,
-    color: 0xffffff,
-    normalMap: _sharedPbr.stoneNorm,
-    roughness: 0.08,
-    metalness: 0.42,
-    clearcoat: 0.92,
-    clearcoatRoughness: 0.10,
-    envMapIntensity: 1.65,
-    emissive: 0x0d5c56,
-    emissiveIntensity: 0.24,
+    color: 0x2dd4bf,
+    normalMap: koiRippleNorm,
+    normalScale: new THREE.Vector2(0.28, 0.28),
+    roughness: 0.16,
+    metalness: 0.08,
+    clearcoat: 0.50,
+    clearcoatRoughness: 0.14,
+    envMapIntensity: 0.65,
+    emissive: 0x0f766e,
+    emissiveIntensity: 0.34,
     transparent: true,
-    opacity: 0.92,
+    opacity: 0.93,
   });
   _koiWaterMat = koiWater;
   _koiWaterTex = koiWaterTex;

@@ -1324,9 +1324,10 @@ export function initAaaGameplaySystems(ctx){
               '⚡ EVENT: ' + _esc(state.worldEvent.spec.title) + ' (' + Math.ceil(state.worldEvent.remainingSec) + 's)</div>';
     }
     html += '<div style="margin-top:5px;color:' + theme.muted + ';font-size:11px;">Lv.' + state.level + ' · ' + state.gold + 'g · SP:' + state.skillPoints + '</div>';
-    // Beginner control legend
-    html += '<div style="margin-top:6px;padding-top:6px;border-top:1px solid rgba(255,255,255,0.1);color:' + theme.muted + ';font-size:10px;line-height:1.2;">' +
-            'WASD Move · E Interact · F Parry · Space Jump/Drift</div>';
+    // Beginner control legend (ultra-compact, no wrap; hidden for Sunset Speedway)
+    if (worldId !== 'sunset_speedway') {
+      html += '<div style="margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:10px;opacity:0.84;color:' + theme.muted + ';">WASD · E · F · Space</div>';
+    }
     trackerEl.innerHTML = html;
   }
 
