@@ -590,7 +590,7 @@ def audit_cereworld_creative_and_business_assets() -> dict[str, Any]:
         con = sqlite3.connect(str(BANDIT_DB))
         try:
             rows = con.execute(
-                "SELECT world_id, arm_type, content_text FROM packaging_arms ORDER BY id DESC LIMIT 24"
+                "SELECT world_id, arm_type, content_text FROM packaging_arms ORDER BY rowid DESC LIMIT 24"
             ).fetchall()
             for wid, atype, txt in rows:
                 ev = evaluate_social_or_ad_copy(str(txt or ""), platform="x_twitter")
