@@ -1220,11 +1220,39 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
   }
 
   // ── STREET LEVEL (y=0..10m) ──
+  const wetAsphaltTex = _makeCanvasTex(THREE, 256, 256, 36, 36, (g, w, h) => {
+    // Base blue-slate wet asphalt with subtle aggregate speckles
+    g.fillStyle = '#28364e';
+    g.fillRect(0, 0, w, h);
+    // Fine pebble speckles (wet asphalt aggregate)
+    for (let i = 0; i < 800; i++) {
+      const x = Math.random() * w, y = Math.random() * h;
+      const shade = Math.floor(34 + Math.random() * 18);
+      g.fillStyle = `rgba(${shade + 8},${shade + 14},${shade + 28},0.55)`;
+      g.beginPath(); g.arc(x, y, 0.6 + Math.random() * 1.0, 0, Math.PI * 2); g.fill();
+    }
+    // Subtle paver seams (2x2 grid)
+    g.strokeStyle = 'rgba(20,28,44,0.5)'; g.lineWidth = 1.2;
+    g.beginPath(); g.moveTo(w / 2, 0); g.lineTo(w / 2, h); g.stroke();
+    g.beginPath(); g.moveTo(0, h / 2); g.lineTo(w, h / 2); g.stroke();
+    // Faint cyan & amber rain-wet road markings
+    g.strokeStyle = 'rgba(6,182,212,0.12)'; g.lineWidth = 3;
+    g.beginPath(); g.moveTo(16, h); g.lineTo(w - 16, 0); g.stroke();
+    g.strokeStyle = 'rgba(245,158,11,0.08)'; g.lineWidth = 2;
+    g.beginPath(); g.moveTo(0, w * 0.7); g.lineTo(h, w * 0.7); g.stroke();
+    // Wet-sheen gradient (diagonal)
+    const grad = g.createLinearGradient(0, 0, w, h);
+    grad.addColorStop(0, 'rgba(51,68,96,0.18)');
+    grad.addColorStop(0.5, 'rgba(40,54,78,0.0)');
+    grad.addColorStop(1, 'rgba(30,42,62,0.14)');
+    g.fillStyle = grad;
+    g.fillRect(0, 0, w, h);
+  });
   const cityGround = new THREE.Mesh(
     new THREE.PlaneGeometry(720, 720),
     new THREE.MeshPhysicalMaterial({
-      color: 0x10192b, roughness: 0.42, metalness: 0.58,
-      clearcoat: 0.94, clearcoatRoughness: 0.08,
+      color: 0xffffff, map: wetAsphaltTex, roughness: 0.36, metalness: 0.24,
+      clearcoat: 0.94, clearcoatRoughness: 0.14,
       normalMap: asphaltNormal, roughnessMap: asphaltRough,
     })
   );
@@ -1724,7 +1752,39 @@ function _buildGothicCatacombsBiome(THREE, root, groundHeightAt){
   const _sharedPbr = _makeSharedPbrMaps(THREE);
   const catacombKit = new THREE.Group();
   catacombKit.name = 'CatacombProceduralKit';
-  const stoneMat = new THREE.MeshStandardMaterial({ color: 0x16121d, normalMap: _sharedPbr.stoneNorm, roughnessMap: _sharedPbr.stoneRough, roughness: 0.80, metalness: 0.10 });
+  const catacombFlagstoneTex = _makeCanvasTex(THREE, 256, 256, 28, 28, (g, w, h) => {
+    // Staggered irregular basalt/sandstone blocks with organic moss mortar
+    const blockColors = ['#4d4558', '#3c3647', '#5a4e46', '#332d3d', '#46414f'];
+    g.fillStyle = '#2b3e33'; // organic moss-tinted mortar base
+    g.fillRect(0, 0, w, h);
+    const rows = 6; const rh = h / rows;
+    for (let r = 0; r < rows; r++) {
+      const offset = (r % 2) * (w / 7);
+      let x = offset - w / 7;
+      let bi = 0;
+      while (x < w) {
+        const bw = 28 + ((r * 37 + bi * 23) % 18);
+        const col = blockColors[(r * 3 + bi) % blockColors.length];
+        g.fillStyle = col;
+        g.fillRect(x + 1, r * rh + 1, bw - 2, rh - 2);
+        // Fine stone grain speckles
+        for (let s = 0; s < 18; s++) {
+          const sx = x + 2 + Math.random() * (bw - 4);
+          const sy = r * rh + 2 + Math.random() * (rh - 4);
+          const gr = 60 + Math.floor(Math.random() * 30);
+          g.fillStyle = `rgba(${gr},${gr - 8},${gr - 4},0.35)`;
+          g.fillRect(sx, sy, 1, 1);
+        }
+        // Warm amber mineral fleck
+        if ((r + bi) % 4 === 0) {
+          g.fillStyle = 'rgba(180,140,60,0.12)';
+          g.fillRect(x + bw * 0.3, r * rh + rh * 0.4, 2, 2);
+        }
+        x += bw; bi++;
+      }
+    }
+  });
+  const stoneMat = new THREE.MeshStandardMaterial({ color: 0xffffff, map: catacombFlagstoneTex, normalMap: _sharedPbr.stoneNorm, roughnessMap: _sharedPbr.stoneRough, roughness: 0.78, metalness: 0.08 });
   const vaultMat = new THREE.MeshStandardMaterial({ color: 0x0b0811, roughness: 0.92, metalness: 0.05, side: THREE.BackSide });
   const colMat = new THREE.MeshStandardMaterial({ color: 0x1f1928, normalMap: _sharedPbr.stoneNorm, roughnessMap: _sharedPbr.stoneRough, roughness: 0.74, metalness: 0.14 });
   // Procedural molten-ember canvas texture for lava & brazier glow
@@ -1859,19 +1919,41 @@ function _buildVentureWaterfrontBiome(THREE, root, groundHeightAt){
 
   // Sleek coastal stone promenade + turquoise waterfront bay ring
   const plazaTex = _makeCanvasTex(THREE, 256, 256, 10, 10, (g, w, h) => {
-    g.fillStyle = '#334155';
+    // Organic multi-toned natural stone paver blocks (running bond)
+    g.fillStyle = '#3a4a5e';
     g.fillRect(0, 0, w, h);
-    g.fillStyle = '#475569';
-    g.fillRect(0, 0, w / 2, h / 2);
-    g.fillRect(w / 2, h / 2, w / 2, h / 2);
-    g.strokeStyle = '#1e293b';
-    g.lineWidth = 2;
-    for (let i = 0; i <= 4; i++) {
-      g.beginPath(); g.moveTo(i * w / 4, 0); g.lineTo(i * w / 4, h); g.stroke();
-      g.beginPath(); g.moveTo(0, i * h / 4); g.lineTo(w, i * h / 4); g.stroke();
+    const rowH = h / 6;
+    for (let r = 0; r < 6; r++) {
+      const off = (r % 2) * (w / 6);
+      let bx = off - w / 6;
+      let bi = 0;
+      while (bx < w) {
+        const bw = 36 + ((r * 29 + bi * 17) % 14);
+        // Tonal variation per block
+        const tone = 52 + ((r * 7 + bi * 11) % 24);
+        const rr = tone, gg = tone + 4, bb = tone + 14;
+        g.fillStyle = `rgb(${rr},${gg},${bb})`;
+        g.fillRect(bx + 1, r * rowH + 1, bw - 2, rowH - 2);
+        // Subtle warm grain speckles
+        for (let s = 0; s < 12; s++) {
+          const sx = bx + 2 + Math.random() * (bw - 4);
+          const sy = r * rowH + 2 + Math.random() * (rowH - 4);
+          g.fillStyle = `rgba(180,160,120,${0.08 + Math.random() * 0.08})`;
+          g.fillRect(sx, sy, 1, 1);
+        }
+        // Soft moss/slate edge texture (bottom & right joint)
+        g.strokeStyle = 'rgba(30,50,40,0.18)';
+        g.lineWidth = 1;
+        g.beginPath(); g.moveTo(bx + 1, r * rowH + rowH - 1); g.lineTo(bx + bw - 1, r * rowH + rowH - 1); g.stroke();
+        bx += bw; bi++;
+      }
     }
-    g.fillStyle = 'rgba(56,189,248,0.06)';
-    g.fillRect(0, 0, w / 2, h / 2);
+    // Faint cool-slate edge vignette
+    const vg = g.createRadialGradient(w / 2, h / 2, w * 0.3, w / 2, h / 2, w * 0.7);
+    vg.addColorStop(0, 'rgba(56,189,248,0.03)');
+    vg.addColorStop(1, 'rgba(20,30,40,0.10)');
+    g.fillStyle = vg;
+    g.fillRect(0, 0, w, h);
   }, true);
   const plazaMat = new THREE.MeshStandardMaterial({ map: plazaTex, normalMap: pbr.stoneNorm, roughness: 0.42, metalness: 0.12 });
   const plaza = new THREE.Mesh(new THREE.CylinderGeometry(24.5, 25.2, 0.34, 48), plazaMat);
@@ -1918,14 +2000,41 @@ function _buildStarlightLoungeBiome(THREE, root, groundHeightAt){
 
   // Warm travertine & cedar Social Lounge courtyard floor
   const tileTex = _makeCanvasTex(THREE, 256, 256, 8, 8, (g, w, h) => {
+    // Organic multi-toned natural stone paver blocks (running bond)
     g.fillStyle = '#3b314a';
     g.fillRect(0, 0, w, h);
-    g.fillStyle = '#4a3d5c';
-    g.fillRect(0, 0, w / 2, h / 2);
-    g.fillRect(w / 2, h / 2, w / 2, h / 2);
-    g.strokeStyle = 'rgba(251,191,36,0.22)';
-    g.lineWidth = 2;
-    g.strokeRect(2, 2, w - 4, h - 4);
+    const rowH = h / 6;
+    for (let r = 0; r < 6; r++) {
+      const off = (r % 2) * (w / 6);
+      let bx = off - w / 6;
+      let bi = 0;
+      while (bx < w) {
+        const bw = 34 + ((r * 31 + bi * 19) % 16);
+        // Tonal variation per block
+        const tone = 58 + ((r * 9 + bi * 13) % 26);
+        const rr = tone + 6, gg = tone, bb = tone + 18;
+        g.fillStyle = `rgb(${rr},${gg},${bb})`;
+        g.fillRect(bx + 1, r * rowH + 1, bw - 2, rowH - 2);
+        // Subtle warm grain speckles
+        for (let s = 0; s < 14; s++) {
+          const sx = bx + 2 + Math.random() * (bw - 4);
+          const sy = r * rowH + 2 + Math.random() * (rowH - 4);
+          g.fillStyle = `rgba(200,170,120,${0.06 + Math.random() * 0.09})`;
+          g.fillRect(sx, sy, 1, 1);
+        }
+        // Soft moss/slate edge texture (bottom & right joint)
+        g.strokeStyle = 'rgba(30,40,50,0.22)';
+        g.lineWidth = 1;
+        g.beginPath(); g.moveTo(bx + 1, r * rowH + rowH - 1); g.lineTo(bx + bw - 1, r * rowH + rowH - 1); g.stroke();
+        bx += bw; bi++;
+      }
+    }
+    // Warm amber glow vignette
+    const vg = g.createRadialGradient(w / 2, h / 2, w * 0.25, w / 2, h / 2, w * 0.7);
+    vg.addColorStop(0, 'rgba(251,191,36,0.06)');
+    vg.addColorStop(1, 'rgba(30,20,40,0.12)');
+    g.fillStyle = vg;
+    g.fillRect(0, 0, w, h);
   }, true);
   const floorMat = new THREE.MeshStandardMaterial({ map: tileTex, normalMap: pbr.stoneNorm, roughness: 0.58, metalness: 0.06 });
   const court = new THREE.Mesh(new THREE.CylinderGeometry(21.5, 22.4, 0.34, 48), floorMat);

@@ -2753,7 +2753,14 @@ if (_initWorldId === 'taste_arena') {
   const baseY = groundHeightAt(0, -1.6) - 0.38;
   const dais = new THREE.Mesh(
     new THREE.CylinderGeometry(8.8, 9.4, 0.38, 48),
-    new THREE.MeshStandardMaterial({ color: 0x0f172a, roughness: 0.28, metalness: 0.65 })
+    new THREE.MeshStandardMaterial({
+      color: 0x475569,
+      map: pbr_textures.stoneMap,
+      normalMap: pbr_textures.stoneNormal,
+      roughnessMap: pbr_textures.stoneRough,
+      roughness: 0.44,
+      metalness: 0.22,
+    })
   );
   dais.position.set(0, baseY + 0.19, -1.6);
   dais.receiveShadow = true;
@@ -6627,106 +6634,99 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [-44, 0, -48], h: 1.42, rotY: 0.6 },
         { pos: [44, 0, -48], h: 1.42, rotY: -0.6 },
       ], taxCategory: 'vehicles_mounts' },
-    // Bespoke sculpted Taste Arena Colosseum GLBs + framing Sakura blossoms
-    { glb: 'taste_arena_grand_archway.glb', placements: [
-        { pos: [-14, 0, -14], h: 6.8, rotY: 0.35 },
-        { pos: [14, 0, -14], h: 6.8, rotY: -0.35 },
-      ], taxCategory: 'landmarks' },
-    { glb: 'taste_arena_trophy_monument.glb', placements: [
-        { pos: [-11.5, 0, -5], h: 3.6, rotY: 0.4 },
-        { pos: [11.5, 0, -5], h: 3.6, rotY: -0.4 },
-      ], taxCategory: 'hero_story_props' },
-    { glb: 'taste_arena_lantern_shrine.glb', placements: [
-        { pos: [-10.5, 0, 4], h: 2.8, rotY: 0.3 },
-        { pos: [10.5, 0, 4], h: 2.8, rotY: -0.3 },
-      ], taxCategory: 'hero_story_props' },
+    // Sculpted Hunyuan3D Sakura & Teahouse flanking the Golden Hearth Stage (zero lathe vases!)
+    { glb: 'zen_machiya_teahouse_3d.glb', placements: [
+        { pos: [-16, 0, -14], h: 6.2, rotY: 0.38 },
+        { pos: [16, 0, -14], h: 6.2, rotY: -0.38 },
+      ], taxCategory: 'enterable_interiors' },
     { glb: 'zen_sakura_tree_3d.glb', placements: [
-        { pos: [-16, 0, -19], h: 8.5, rotY: 0.2 },
-        { pos: [16, 0, -19], h: 8.5, rotY: -0.5 },
-        { pos: [-24, 0, -4], h: 9.0, rotY: 1.1 },
-        { pos: [24, 0, -4], h: 9.0, rotY: -1.1 },
+        { pos: [-14, 0, -19], h: 8.8, rotY: 0.2 },
+        { pos: [14, 0, -19], h: 8.8, rotY: -0.5 },
+        { pos: [-22, 0, -4], h: 9.2, rotY: 1.1 },
+        { pos: [22, 0, -4], h: 9.2, rotY: -1.1 },
       ], taxCategory: 'street_clutter' },
   ],
   founders_campus: [
-    { glb: 'founders_campus_grand_archway.glb', placements: [
-        { pos: [-14, 0, -16], h: 7.5, rotY: 0.25 },
-        { pos: [14, 0, -16], h: 7.5, rotY: -0.25 },
-      ], taxCategory: 'transit_infra', walkable: true },
-    { glb: 'founders_campus_spire_tower.glb', placements: [
-        { pos: [-26, 0, -28], h: 20.0, rotY: 0.3 },
-        { pos: [26, 0, -28], h: 22.0, rotY: -0.3 },
-        { pos: [-34, 0, -6], h: 16.5, rotY: 1.1 },
-        { pos: [34, 0, -6], h: 17.5, rotY: -1.1 },
+    { glb: 'neon_megatower_3d.glb', placements: [
+        { pos: [-26, 0, -28], h: 22.0, rotY: 0.3 },
+        { pos: [26, 0, -28], h: 24.0, rotY: -0.3 },
+        { pos: [-34, 0, -6], h: 19.0, rotY: 1.1 },
+        { pos: [34, 0, -6], h: 20.0, rotY: -1.1 },
       ], taxCategory: 'modular_towers' },
-    { glb: 'founders_campus_sculpted_fountain.glb', placements: [
-        { pos: [-11, 0, -6], h: 3.4, rotY: 0.2 },
-        { pos: [11, 0, -6], h: 3.4, rotY: -0.2 },
+    { glb: 'neon_cyber_clinic_3d.glb', placements: [
+        { pos: [-17, 0, -12], h: 6.5, rotY: 0.42 },
+        { pos: [17, 0, -12], h: 6.5, rotY: -0.42 },
+      ], taxCategory: 'enterable_interiors' },
+    { glb: 'neon_street_arch_3d.glb', placements: [
+        { pos: [0, 0, -17], h: 7.5, rotY: 0.0 },
+      ], taxCategory: 'transit_infra', walkable: true },
+    { glb: 'speedway_grandstand_3d.glb', placements: [
+        { pos: [-23, 0, 10], h: 7.0, rotY: 1.2 },
+        { pos: [23, 0, 10], h: 7.0, rotY: -1.2 },
       ], taxCategory: 'landmarks' },
-    { glb: 'founders_campus_showcase_centerpiece.glb', placements: [
-        { pos: [0, 0, -11], h: 3.2, rotY: 0.0 },
-      ], taxCategory: 'hero_story_props' },
-    { glb: 'founders_campus_floating_bonsai.glb', placements: [
-        { pos: [-17, 0, -8], h: 5.2, rotY: 0.4 },
-        { pos: [17, 0, -8], h: 5.2, rotY: -0.4 },
-        { pos: [-16, 0, 8], h: 5.0, rotY: 0.9 },
-        { pos: [16, 0, 8], h: 5.0, rotY: -0.9 },
+    { glb: 'observatory_tower_3d.glb', placements: [
+        { pos: [0, 0, -34], h: 15.0, rotY: 0.0 },
+      ], taxCategory: 'landmarks' },
+    { glb: 'speedway_palm_tree_3d.glb', placements: [
+        { pos: [-15, 0, -18], h: 7.8, rotY: 0.2 },
+        { pos: [15, 0, -18], h: 7.8, rotY: -0.4 },
+        { pos: [-20, 0, -2], h: 7.6, rotY: 0.8 },
+        { pos: [20, 0, -2], h: 7.6, rotY: -0.8 },
+        { pos: [-18, 0, 14], h: 7.4, rotY: 1.4 },
+        { pos: [18, 0, 14], h: 7.4, rotY: -1.4 },
       ], taxCategory: 'street_clutter' },
-    { glb: 'founders_campus_lantern_shrine.glb', placements: [
-        { pos: [-9, 0, 4], h: 2.8, rotY: 0.3 },
-        { pos: [9, 0, 4], h: 2.8, rotY: -0.3 },
-        { pos: [-14, 0, -12], h: 2.8, rotY: 0.5 },
-        { pos: [14, 0, -12], h: 2.8, rotY: -0.5 },
-      ], taxCategory: 'hero_story_props' },
-    { glb: 'founders_campus_holo_billboard.glb', placements: [
-        { pos: [-20, 0, -18], h: 6.2, rotY: 0.55 },
-        { pos: [20, 0, -18], h: 6.2, rotY: -0.55 },
-      ], taxCategory: 'commercial_shops' },
     { glb: 'fantasy_oak_tree_3d.glb', placements: [
-        { pos: [-22, 0, -2], h: 8.0, rotY: 0.2 },
-        { pos: [22, 0, -2], h: 8.0, rotY: -0.4 },
-        { pos: [-20, 0, 14], h: 7.8, rotY: 1.2 },
-        { pos: [20, 0, 14], h: 7.8, rotY: -1.2 },
+        { pos: [-26, 0, -16], h: 8.5, rotY: 0.3 },
+        { pos: [26, 0, -16], h: 8.5, rotY: -0.5 },
+        { pos: [-24, 0, 18], h: 8.2, rotY: 1.1 },
+        { pos: [24, 0, 18], h: 8.2, rotY: -1.1 },
       ], taxCategory: 'street_clutter' },
+    { glb: 'zen_stone_lantern_3d.glb', placements: [
+        { pos: [-10, 0, -6], h: 2.3, rotY: 0.2 },
+        { pos: [10, 0, -6], h: 2.3, rotY: -0.2 },
+        { pos: [-12, 0, 6], h: 2.3, rotY: 0.5 },
+        { pos: [12, 0, 6], h: 2.3, rotY: -0.5 },
+      ], taxCategory: 'hero_story_props' },
   ],
   chat_sandbox: [
     { glb: 'zen_sakura_tree_3d.glb', placements: [
-        { pos: [0, 0, -14.5], h: 10.5, rotY: 0.2 },
-        { pos: [-16, 0, -12], h: 8.6, rotY: 0.8 },
-        { pos: [16, 0, -12], h: 8.6, rotY: -0.8 },
-        { pos: [-18, 0, 8], h: 8.2, rotY: 1.4 },
-        { pos: [18, 0, 8], h: 8.2, rotY: -1.4 },
+        { pos: [0, 0, -14.5], h: 10.8, rotY: 0.2 },
+        { pos: [-14, 0, -12], h: 8.8, rotY: 0.8 },
+        { pos: [14, 0, -12], h: 8.8, rotY: -0.8 },
+        { pos: [-18, 0, 8], h: 8.4, rotY: 1.4 },
+        { pos: [18, 0, 8], h: 8.4, rotY: -1.4 },
       ], taxCategory: 'landmarks' },
-    { glb: 'chat_sandbox_grand_archway.glb', placements: [
-        { pos: [-12, 0, -15], h: 6.4, rotY: 0.35 },
-        { pos: [12, 0, -15], h: 6.4, rotY: -0.35 },
-      ], taxCategory: 'transit_infra', walkable: true },
-    { glb: 'chat_sandbox_sculpted_fountain.glb', placements: [
-        { pos: [-10, 0, -5], h: 3.1, rotY: 0.3 },
-        { pos: [10, 0, -5], h: 3.1, rotY: -0.3 },
-      ], taxCategory: 'landmarks' },
-    { glb: 'chat_sandbox_showcase_centerpiece.glb', placements: [
-        { pos: [0, 0, -8.5], h: 2.6, rotY: 0.0 },
-      ], taxCategory: 'hero_story_props' },
-    { glb: 'chat_sandbox_lantern_shrine.glb', placements: [
-        { pos: [-8.5, 0, 3], h: 2.6, rotY: 0.25 },
-        { pos: [8.5, 0, 3], h: 2.6, rotY: -0.25 },
-        { pos: [-14, 0, -4], h: 2.6, rotY: 0.6 },
-        { pos: [14, 0, -4], h: 2.6, rotY: -0.6 },
-      ], taxCategory: 'hero_story_props' },
-    { glb: 'chat_sandbox_spire_tower.glb', placements: [
-        { pos: [-26, 0, -24], h: 15.0, rotY: 0.4 },
-        { pos: [26, 0, -24], h: 15.0, rotY: -0.4 },
+    { glb: 'zen_machiya_teahouse_3d.glb', placements: [
+        { pos: [-15, 0, -9], h: 6.2, rotY: 0.45 },
+        { pos: [15, 0, -9], h: 6.2, rotY: -0.45 },
+      ], taxCategory: 'enterable_interiors' },
+    { glb: 'zen_pagoda_shrine_3d.glb', placements: [
+        { pos: [-22, 0, -22], h: 12.5, rotY: 0.35 },
+        { pos: [22, 0, -22], h: 12.5, rotY: -0.35 },
       ], taxCategory: 'modular_towers' },
-    { glb: 'chat_sandbox_market_stall.glb', placements: [
-        { pos: [-15, 0, 2], h: 4.2, rotY: 0.9 },
-        { pos: [15, 0, 2], h: 4.2, rotY: -0.9 },
+    { glb: 'zen_torii_gate_3d.glb', placements: [
+        { pos: [0, 0, -20.5], h: 7.0, rotY: 0.0 },
+      ], taxCategory: 'transit_infra', walkable: true },
+    { glb: 'bazaar_stall_3d.glb', placements: [
+        { pos: [-14, 0, 4], h: 4.3, rotY: 0.9 },
+        { pos: [14, 0, 4], h: 4.3, rotY: -0.9 },
       ], taxCategory: 'commercial_shops' },
+    { glb: 'cedar_river_skiff.glb', placements: [
+        { pos: [-24, 0, -6], h: 1.4, rotY: 0.5 },
+        { pos: [24, 0, -6], h: 1.4, rotY: -0.5 },
+      ], taxCategory: 'vehicles_mounts' },
     { glb: 'zen_stone_lantern_3d.glb', placements: [
-        { pos: [-6.5, 0, -10], h: 2.2, rotY: 0.2 },
-        { pos: [6.5, 0, -10], h: 2.2, rotY: -0.2 },
-        { pos: [-11, 0, 9], h: 2.2, rotY: 0.5 },
-        { pos: [11, 0, 9], h: 2.2, rotY: -0.5 },
+        { pos: [-7, 0, -10], h: 2.3, rotY: 0.2 },
+        { pos: [7, 0, -10], h: 2.3, rotY: -0.2 },
+        { pos: [-10, 0, 3], h: 2.3, rotY: 0.4 },
+        { pos: [10, 0, 3], h: 2.3, rotY: -0.4 },
+        { pos: [-12, 0, 10], h: 2.3, rotY: 0.6 },
+        { pos: [12, 0, 10], h: 2.3, rotY: -0.6 },
       ], taxCategory: 'hero_story_props' },
+    { glb: 'fantasy_oak_tree_3d.glb', placements: [
+        { pos: [-24, 0, 14], h: 8.5, rotY: 0.4 },
+        { pos: [24, 0, 14], h: 8.5, rotY: -0.4 },
+      ], taxCategory: 'street_clutter' },
   ],
 };
 
