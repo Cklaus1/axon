@@ -6480,9 +6480,9 @@ const _SCULPTED_ARCH_KITS = {
   taste_arena: [
     // Hero Culinary Citadel & Arrival Framing FIRST so they load in <300ms before perimeter rings
     { glb: 'gothic_castle_keep.glb', placements: [
-        { pos: [0, 0, -38], h: 24.0, rotY: 0.0 },
-        { pos: [-24, 0, -32], h: 20.0, rotY: 0.35 },
-        { pos: [24, 0, -32], h: 20.0, rotY: -0.35 },
+        { pos: [0, 0, -56], h: 21.0, rotY: 0.0 },
+        { pos: [-34, 0, -48], h: 18.5, rotY: 0.35 },
+        { pos: [34, 0, -48], h: 18.5, rotY: -0.35 },
       ], taxCategory: 'landmarks' },
     { glb: 'fantasy_stone_arch_3d.glb', placements: [
         { pos: [0, 0, -14.5], h: 8.2, rotY: 0.0 },
@@ -6646,9 +6646,9 @@ const _SCULPTED_ARCH_KITS = {
   ],
   founders_campus: [
     { glb: 'gothic_castle_keep.glb', placements: [
-        { pos: [0, 0, -42], h: 24.0, rotY: 0.0 },
-        { pos: [-24, 0, -32], h: 20.0, rotY: 0.35 },
-        { pos: [24, 0, -32], h: 20.0, rotY: -0.35 },
+        { pos: [0, 0, -58], h: 21.0, rotY: 0.0 },
+        { pos: [-34, 0, -48], h: 18.5, rotY: 0.35 },
+        { pos: [34, 0, -48], h: 18.5, rotY: -0.35 },
       ], taxCategory: 'modular_towers' },
     { glb: 'fantasy_village_cottage_3d.glb', placements: [
         { pos: [-17, 0, -22], h: 7.2, rotY: 0.35 },
@@ -6854,6 +6854,9 @@ function _clearSculptedArchGlbs() {
 
 function _mountSculptedArchKitForWorld(worldId) {
   _clearSculptedArchGlbs();
+  window.__cereSculptedArchMountedCount = 0;
+  window.__cereSculptedArchReady = false;
+  let _mountedGroups = 0;
   const gen = _archMountGen;
   const kit = _SCULPTED_ARCH_KITS[worldId];
   if (!Array.isArray(kit)) return;
@@ -6904,6 +6907,9 @@ function _mountSculptedArchKitForWorld(worldId) {
         });
         _sculptedArchGroup.add(clone);
       });
+      _mountedGroups++;
+      window.__cereSculptedArchMountedCount = _sculptedArchGroup.children.length;
+      if (_mountedGroups >= Math.min(kit.length, 5)) window.__cereSculptedArchReady = true;
       // Hide legacy procedural kits once sculpted GLB batch mounts & rebuild colliders ONCE per batch
       _hideLegacyKits(worldId);
       _rebuildDynamicBiomeColliders();
