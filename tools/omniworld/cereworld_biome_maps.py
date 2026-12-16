@@ -1137,9 +1137,9 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
     grad.addColorStop(0.0, '#071426');
     grad.addColorStop(0.38, '#10243e');
     grad.addColorStop(0.62, '#1f2848');
-    grad.addColorStop(0.78, '#4a2638');
-    grad.addColorStop(0.92, '#7c3824');
-    grad.addColorStop(1.0, '#2a1622');
+    grad.addColorStop(0.78, '#0a192f');
+    grad.addColorStop(0.92, '#132a4c');
+    grad.addColorStop(1.0, '#1b385e');
     g.fillStyle = grad; g.fillRect(0, 0, 512, 256);
     // Soft glowing horizon smog haze bands & distant neon city glow
     for (let i = 0; i < 18; i++) {
@@ -1189,7 +1189,7 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
   );
   skyDome.name = 'NoirSmogSkyDome';
   root.add(skyDome);
-  const noirHemi = new THREE.HemisphereLight(0x7dd3fc, 0x334155, 2.25);
+  const noirHemi = new THREE.HemisphereLight(0x93c5fd, 0x3b4d68, 2.55);
   root.add(noirHemi);
 
   // ── Wave C: architectural silhouette trim toolkit (PBR metalNormal/metalRough, tagged userData.hasArchitecturalTrim) ──
@@ -1251,8 +1251,8 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
   const cityGround = new THREE.Mesh(
     new THREE.PlaneGeometry(720, 720),
     new THREE.MeshPhysicalMaterial({
-      color: 0xffffff, map: wetAsphaltTex, roughness: 0.36, metalness: 0.24,
-      clearcoat: 0.94, clearcoatRoughness: 0.14,
+      color: 0xb8d4f0, map: wetAsphaltTex, roughness: 0.42, metalness: 0.18,
+      clearcoat: 0.45, clearcoatRoughness: 0.28,
       normalMap: asphaltNormal, roughnessMap: asphaltRough,
     })
   );
@@ -1262,9 +1262,9 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
   root.add(cityGround);
 
   // Glowing Neon Plaza Deck & Street Lane Grids
-  const plazaMat = new THREE.MeshStandardMaterial({ color: 0xdbeafe, map: wetAsphaltTex, normalMap: asphaltNormal, roughnessMap: asphaltRough, roughness: 0.34, metalness: 0.18 });
+  const plazaMat = new THREE.MeshStandardMaterial({ color: 0xcfe2f7, map: wetAsphaltTex, normalMap: asphaltNormal, roughnessMap: asphaltRough, roughness: 0.42, metalness: 0.16 });
   const plaza = new THREE.Mesh(new THREE.CylinderGeometry(24, 25, 0.16, 36), plazaMat);
-  plaza.position.y = 0.04; plaza.receiveShadow = true; root.add(plaza);
+  plaza.position.y = 0.02; plaza.receiveShadow = true; root.add(plaza);
   plaza.userData.isUtilitySurface = true;
   [9, 17, 23].forEach((rad, i) => {
     const r = new THREE.Mesh(new THREE.RingGeometry(rad, rad + 0.26, 48), i % 2 === 0 ? cyanNeon : amberNeon);
@@ -1957,17 +1957,17 @@ function _buildVentureWaterfrontBiome(THREE, root, groundHeightAt){
     g.fillRect(0, 0, w, h);
   }, true);
   const plazaMat = new THREE.MeshStandardMaterial({ map: plazaTex, normalMap: pbr.stoneNorm, roughness: 0.48, metalness: 0.08 });
-  const plaza = new THREE.Mesh(new THREE.CylinderGeometry(13.0, 13.5, 0.28, 48), plazaMat);
-  plaza.position.y = 0.06;
+  const plaza = new THREE.Mesh(new THREE.CylinderGeometry(13.0, 13.5, 0.42, 48), plazaMat);
+  plaza.position.y = 0.28;
   plaza.receiveShadow = true;
   plaza.userData.isUtilitySurface = true;
   kit.add(plaza);
 
   // Shimmering turquoise bayfront reflecting pool ring (inner 13.2m, outer 21.5m)
-  const poolMat = new THREE.MeshStandardMaterial({ color: 0x06b6d4, roughness: 0.08, metalness: 0.72, emissive: 0x0891b2, emissiveIntensity: 0.18 });
+  const poolMat = new THREE.MeshStandardMaterial({ color: 0x0e7490, roughness: 0.14, metalness: 0.55, emissive: 0x083344, emissiveIntensity: 0.22 });
   const poolRing = new THREE.Mesh(new THREE.RingGeometry(13.2, 21.5, 56), poolMat);
   poolRing.rotation.x = -Math.PI / 2;
-  poolRing.position.y = 0.03;
+  poolRing.position.y = 0.16;
   poolRing.receiveShadow = true;
   poolRing.userData.isUtilitySurface = true;
   kit.add(poolRing);
@@ -1977,18 +1977,10 @@ function _buildVentureWaterfrontBiome(THREE, root, groundHeightAt){
   const goldTrimMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, emissive: 0xb45309, emissiveIntensity: 0.3, roughness: 0.28, metalness: 0.8 });
   [[0, -17.3, 0], [0, 17.3, 0], [-17.3, 0, Math.PI / 2], [17.3, 0, Math.PI / 2]].forEach(([bx, bz, ry]) => {
     const br = new THREE.Mesh(new THREE.BoxGeometry(4.2, 0.32, 9.0), bridgeMat);
-    br.position.set(bx, 0.12, bz); br.rotation.y = ry; br.receiveShadow = true;
+    br.position.set(bx, 0.36, bz); br.rotation.y = ry; br.receiveShadow = true;
     kit.add(br);
   });
 
-  // Iconic Cyan Waterfront Sky-Zip Archway framing the Demo Day stage
-  const archMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.3, metalness: 0.55 });
-  const archGlowMat = new THREE.MeshStandardMaterial({ color: 0x22d3ee, emissive: 0x06b6d4, emissiveIntensity: 0.95, roughness: 0.2 });
-  const arch = new THREE.Mesh(new THREE.TorusGeometry(13.5, 0.48, 10, 36, Math.PI), archMat);
-  arch.position.set(0, 0.2, -22.5);
-  const archNeon = new THREE.Mesh(new THREE.TorusGeometry(13.0, 0.14, 8, 36, Math.PI), archGlowMat);
-  archNeon.position.set(0, 0.2, -22.3);
-  kit.add(arch, archNeon);
 
   // Sculpted Hunyuan3D trees & towers mount via _SCULPTED_ARCH_KITS.founders_campus (zero bare sticks)
   root.add(kit);
@@ -2038,17 +2030,17 @@ function _buildStarlightLoungeBiome(THREE, root, groundHeightAt){
     g.fillRect(0, 0, w, h);
   }, true);
   const floorMat = new THREE.MeshStandardMaterial({ map: tileTex, normalMap: pbr.stoneNorm, roughness: 0.58, metalness: 0.06 });
-  const court = new THREE.Mesh(new THREE.CylinderGeometry(21.5, 22.4, 0.34, 48), floorMat);
-  court.position.y = 0.08;
+  const court = new THREE.Mesh(new THREE.CylinderGeometry(21.5, 22.4, 0.42, 48), floorMat);
+  court.position.y = 0.28;
   court.receiveShadow = true;
   court.userData.isUtilitySurface = true;
   kit.add(court);
 
   // Shimmering Starlight Reflecting Pond crescent behind the courtyard
-  const pondMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x312e81, emissiveIntensity: 0.45, roughness: 0.12, metalness: 0.68 });
+  const pondMat = new THREE.MeshStandardMaterial({ color: 0x0284c7, emissive: 0x0c4a6e, emissiveIntensity: 0.30, roughness: 0.12, metalness: 0.55 });
   const pond = new THREE.Mesh(new THREE.RingGeometry(21.8, 30.5, 56), pondMat);
   pond.rotation.x = -Math.PI / 2;
-  pond.position.y = 0.04;
+  pond.position.y = 0.16;
   pond.userData.isUtilitySurface = true;
   kit.add(pond);
 
@@ -2137,7 +2129,7 @@ function _populateBiomeWorldArchitecture(THREE, root, groundHeightAt, theme){
 
   // Outer-ring placeholder meshes removed — Hunyuan3D GLB kit renders these
   // Volumetric light shafts + reflective rainwater/spring puddle basin
-  const beamMat = new THREE.MeshBasicMaterial({ color: pal.beam, transparent: true, opacity: 0.045, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+  const beamMat = new THREE.MeshBasicMaterial({ color: pal.beam, transparent: true, opacity: 0.012, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
   const volLights = addRingInst('BiomeVolumetricLights', 'volumetric_light', new THREE.CylinderGeometry(1.1, 5.2, 26, 10, 1, true), beamMat, 4, 24, 58, 13.0, 1.0, 1.0);
   volLights.userData.isUtilitySurface = true;
   const puddleMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, normalMap: pbr.stoneNorm, roughnessMap: pbr.stoneRough, roughness: 0.08, metalness: 0.65, transparent: true, opacity: 0.55 });
@@ -2774,7 +2766,7 @@ def run_self_test() -> dict[str, Any]:
         and "export function interactNeonHarbor" in js
         and "export function getNeonHarborTelemetry" in js
         and "_neonHarborMounted" in js
-        and "clearcoat: 0.94" in js
+        and "clearcoat: 0.45" in js
         and "_neonRain" in js
         and "_neonCrowd" in js
         and "_neonSpinners" in js
