@@ -474,6 +474,73 @@ def build_deep_localization_prompt(prompt: str, prev_response: str, violations: 
     )
 
 
+def extract_behavioral_clauses(prompt: str) -> list[dict[str, str]]:
+    """Deterministically extract up to 6 atomic testable clauses from a docstring/spec."""
+    txt = prompt or ""
+    # Exclude Examples: / >>> blocks
+    txt = re.sub(r"(?is)examples?\s*:\s*.*?(?=\n\s*\n|\Z)", "", txt)
+    txt = re.sub(r"(?m)^\s*>>>.*$", "", txt)
+
+    clauses: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    def _add(category: str, clause: str) -> None:
+        clause = re.sub(r"\s+", " ", clause).strip()
+        if not clause or clause in seen:
+            return
+        if len(clauses) >= 6:
+            return
+        seen.add(clause)
+        clauses.append({"category": category, "clause": clause})
+
+    # Split into sentences
+    sentences = re.split(r"(?<=[.!?])\s+", txt)
+
+    for sent in sentences:
+        low = sent.lower()
+        # negative_boundary
+        if re.search(r"\b(?:if no |if not |not moved|not enclosed|empty|missing|does not exist|invalid|fail)\b", low):
+            _add("negative_boundary", sent)
+            continue
+        # error_exception
+        if re.search(r"\b(?:raises|exception|400|535|bad request|error message)\b", low) or "raises:" in low:
+            _add("error_exception", sent)
+            continue
+        # io_mock_contract
+        if re.search(r"\b(?:ftplib|smtplib|requests|socket|subprocess|BaseHTTPRequestHandler|http)\b", low) or re.search(r"\b(?:json|csv|file path|output file)\b", low):
+            _add("io_mock_contract", sent)
+            continue
+        # return_schema
+        if re.search(r"(?i)returns?\s*:", sent):
+            _add("return_schema", sent)
+            continue
+
+    return clauses
+
+
+def build_clause_adversarial_test_prompt(prompt: str, code: str, clauses: list[dict[str, str]]) -> str:
+    """Build a prompt asking for one adversarial unittest per extracted behavioral clause."""
+    clause_lines = "\n".join(
+        f"  {i+1}. [{c['category']}] {c['clause']}" for i, c in enumerate(clauses)
+    )
+    return (
+        "Write a concise, self-contained Python test script (<= 70 lines) with exactly one concrete "
+        "adversarial test per behavioral clause below. Use unittest.mock.patch for ANY network/FTP/SMTP/HTTP/socket/subprocess "
+        "calls so it never touches the live internet, and tempfile.TemporaryDirectory() for any filesystem calls.\n\n"
+        "Behavioral clauses:\n"
+        f"{clause_lines}\n\n"
+        "Requirements:\n"
+        "  - For negative boundaries, test the exact boundary input and assert the negative behavior.\n"
+        "  - For error/exception clauses, inject the failure via mock and assert the exact required exception/error response.\n"
+        "  - For HTTP/SMTP/FTP/file contracts, test lowercase dict headers, verify SMTP(...)/sendmail(from, [to], ...) calls, "
+        "and verify exact output file paths in CWD vs input directory.\n"
+        "  - Execute all tests via `if __name__ == \"__main__\":` (calling each test function or unittest.main(exit=True)).\n"
+        "  - Return ONLY the test script inside a single ```python ... ``` block.\n\n"
+        f"Specification:\n{prompt[:3000]}\n\n"
+        f"Code under test:\n```python\n{code[:2500]}\n```\n"
+    )
+
+
 def run_self_test() -> dict[str, Any]:
     # 1. Spec-Contract Checklist PRM
     spec_prompt = '''
@@ -598,6 +665,26 @@ def run_self_test() -> dict[str, Any]:
     assert "Candidate A" in dis and "Candidate B" in dis and "```python" in dis and "missing_return_statement" in dis
     csc = build_callstack_cross_check_prompt("bug", "diff", "diag")
     assert "call stack" in csc.lower() and "```diff" in csc
+
+    # 6. Clause-to-Adversarial-Test Boundary-Value PRM
+    clause_prompt = '''
+    def process_data(url):
+        """
+        Process data from url.
+
+        If the response is empty, raise ValueError.
+        Raises:
+        ValueError: If the response is empty.
+        Returns:
+        A dict with keys 'status' and 'data'.
+        """
+    '''
+    clauses = extract_behavioral_clauses(clause_prompt)
+    assert len(clauses) >= 2, clauses
+    categories = {c["category"] for c in clauses}
+    assert "negative_boundary" in categories and "return_schema" in categories, clauses
+    cat_prompt = build_clause_adversarial_test_prompt(clause_prompt, "def process_data(url): pass", clauses)
+    assert "negative_boundary" in cat_prompt and "return_schema" in cat_prompt and "unittest.mock.patch" in cat_prompt
 
     return {
         "ok": True,
