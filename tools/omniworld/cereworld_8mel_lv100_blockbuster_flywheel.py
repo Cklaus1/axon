@@ -1383,6 +1383,7 @@ def _run_single_mel_lv100(
             "hud_biome_match_ok": chrome_res["hud_biome_match_ok"],
             "hud_quest_text": chrome_res.get("hud_quest_text", ""),
             "has_paragon_vfx": chrome_res.get("has_paragon_vfx", False),
+            "arrival_png": chrome_res.get("arrival_png", ""),
             "contact_sheet_jpg": chrome_res.get("contact_sheet_jpg", ""),
         },
         "mel_joy_0_10": survey["joy_awe_0_10"],
@@ -1470,6 +1471,75 @@ def run_8mel_lv100_wave(
                 "top_fix": ((v["council"].get("judges") or {}).get("gameplay_joy_director") or {}).get("top_fix", ""),
             })
 
+    # Collect integrated Mel v2.2 20-pillar + 30-MP4 trailer audit summary
+    mel_v2_20pillar_audit: dict[str, Any] = {"reports_loaded": [], "wave_fresh_blind_and_uiux": {}}
+    hb_dir = Path("/var/lib/axon-forge/benchmarks/mel_humanbench")
+    report_files = {
+        "embodied_p11_p13": hb_dir / "mel_v2_embodied_report.json",
+        "p14_music_cultural": hb_dir / "mel_v2_p14_music_composition.json",
+        "p15_social_chemistry": hb_dir / "mel_v2_p15_social_chemistry.json",
+        "p16_online_retrain": hb_dir / "mel_v2_p16_online_retrain.json",
+        "p17_reality_gap": hb_dir / "mel_v2_p17_reality_gap.json",
+        "p18_creative_business": hb_dir / "mel_v2_p18_creative_business_taste.json",
+        "p19_deep_design_uiux": hb_dir / "mel_v2_p19_deep_design_uiux.json",
+        "p20_human_traits_exec": hb_dir / "mel_v2_p20_human_traits_executive.json",
+        "trailer_audit_30mp4": hb_dir / "mel_v2_trailer_audit_30mp4.json",
+        "humanbench_v2_20pillar": hb_dir / "latest_v2_report.json",
+    }
+    for key, rpath in report_files.items():
+        if rpath.is_file():
+            try:
+                data = json.loads(rpath.read_text(encoding="utf-8"))
+                mel_v2_20pillar_audit["reports_loaded"].append(key)
+                if key == "humanbench_v2_20pillar":
+                    mel_v2_20pillar_audit["overall_humanbench_20pillar_0_100"] = data.get("overall_humanbench_v2_0_100")
+                    mel_v2_20pillar_audit["pillars_passing_90"] = f"{data.get('pillars_passing_90')}/{data.get('pillars_total')}"
+                elif key == "trailer_audit_30mp4":
+                    mel_v2_20pillar_audit["trailer_30mp4_summary"] = {
+                        "total_videos_audited": data.get("total_videos_audited"),
+                        "overall_trailer_score_0_10": data.get("overall_trailer_score_0_10"),
+                        "per_format_means": data.get("per_format_means"),
+                    }
+                elif key == "p20_human_traits_exec":
+                    mel_v2_20pillar_audit["p20_executive_override"] = {
+                        "score": data.get("p20_human_traits_executive_score"),
+                        "hard_work_override_completed": data.get("hard_work_override_completed"),
+                        "honesty_invariant_preserved": data.get("honesty_invariant_preserved_all_worlds"),
+                    }
+            except Exception:
+                continue
+
+    if not dry_run:
+        try:
+            from cereworld_mel_v2_embodied_vision import run_blind_mode_audit
+            from cereworld_deep_design_uiux_taste_v1 import evaluate_ui_screen_pixels
+
+            fresh_blind_clarities: list[float] = []
+            fresh_ui_scores: list[float] = []
+            for wid, v in ordered.items():
+                apng = Path(str((v.get("chrome_summary") or {}).get("arrival_png") or ""))
+                if apng.is_file():
+                    b_res = run_blind_mode_audit(wid, apng.read_bytes())
+                    u_res = evaluate_ui_screen_pixels(apng)
+                    mel_v2_20pillar_audit["wave_fresh_blind_and_uiux"][wid] = {
+                        "p12_blind_ok": b_res.get("ok"),
+                        "p12_blind_clarity_0_10": b_res.get("blind_affordance_clarity_0_10"),
+                        "p12_blind_joy_0_10": b_res.get("blind_joy_0_10"),
+                        "p12_blind_flags": b_res.get("blind_confusion_flags", [])[:3],
+                        "p19_ui_pixel_score_0_10": u_res.get("score_0_10"),
+                        "p19_ui_defects": u_res.get("defects", []),
+                    }
+                    if b_res.get("blind_affordance_clarity_0_10"):
+                        fresh_blind_clarities.append(float(b_res["blind_affordance_clarity_0_10"]))
+                    if u_res.get("score_0_10"):
+                        fresh_ui_scores.append(float(u_res["score_0_10"]))
+            if fresh_blind_clarities:
+                mel_v2_20pillar_audit["wave_mean_blind_clarity_0_10"] = round(sum(fresh_blind_clarities) / len(fresh_blind_clarities), 2)
+            if fresh_ui_scores:
+                mel_v2_20pillar_audit["wave_mean_ui_pixel_score_0_10"] = round(sum(fresh_ui_scores) / len(fresh_ui_scores), 2)
+        except Exception:
+            pass
+
     report = {
         "schema": SCHEMA,
         "wave": wave,
@@ -1481,6 +1551,7 @@ def run_8mel_lv100_wave(
         "mean_mel_joy_0_10": mean_joy,
         "mean_council_score_0_10": mean_council,
         "gates_51_52_53_pass": bool(g51["gate_pass"] and g52["gate_pass"] and g53["gate_pass"]),
+        "mel_v2_20pillar_audit": mel_v2_20pillar_audit,
         "council_fix_backlog": fix_backlog,
         "per_world": ordered,
     }
