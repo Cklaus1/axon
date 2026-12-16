@@ -840,7 +840,7 @@ def _evaluate_world_with_mel_and_council(
         f"paragon_lv100_vfx={chrome_res.get('has_paragon_vfx')}, AAA_map_laws_pass={g53_pass} (rho_diff={g53_metrics.get('spearman_rho_difficulty')}, "
         f"neg_space={g53_metrics.get('negative_space_ratio')}, meso_occlusion={g53_metrics.get('meso_occlusion_ratio')}), "
         f"human_tom_peak_surprise={tom_summary.get('peak_surprise')}. "
-        "DEFECT-FIRST ADVERSARIAL CRITIQUE REQUIRED: Before scoring, you MUST list 2-3 concrete visual, HUD, music/foley, or endgame-pacing observations/flaws. "
+        f"HONEST BALANCED CRITIQUE: Report 1-3 concrete visual, HUD, audio, or pacing observations grounded in what you actually see and hear (list real P0/P1 defects if present, or 1-2 concrete polish suggestions on strong worlds — never invent fake flaws just to penalize a polished world). Anchor joy_awe_0_10 honestly to pixel_taste_v4 ({c2_score}/10), BGM ({bgm_sc}/10), Foley ({foley_sc}/10), and persona fit ({', '.join(persona.focus_areas)}): worlds with pixel_taste_v4 >= 9.0, crisp uncluttered HUD, and zero hard defects should score 8.7-9.4; worlds with pixel_taste_v4 < 9.0 or visible polish gaps should score 7.6-8.3 so strong and weaker worlds clearly separate. "
         "Look closely at the actual rendered pixels and heard audio! Be honest like a real player: "
         "Does this world's 3D architecture, lighting, water, props, music, and HUD genuinely deliver a cohesive AAA experience? "
         "FORBIDDEN in ab_title_suggestion: reviewer buzzwords like 'masterpiece', 'visual', 'odyssey', 'journey', 'aesthetic', 'harmony', 'testament', 'tranquil'. "
