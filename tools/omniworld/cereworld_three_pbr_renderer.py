@@ -174,14 +174,16 @@ const WORLD_HERO_ROSTER = {
   sunken_catacombs:    { hero: "/v1/media/files/vesper_warden_hero.glb", showGuide: false, showFantasyNpcs: false, showSword: false },
   taste_arena:         { hero: "/v1/media/files/kael_hero_3d.glb",     showGuide: false, showFantasyNpcs: false, showSword: false },
   founders_campus:     { hero: "/v1/media/files/nyx_cyber_hero.glb",   showGuide: false, showFantasyNpcs: false, showSword: false },
+  chat_sandbox:        { hero: "/v1/media/files/sora_zen_hero.glb",    showGuide: false, showFantasyNpcs: false, showSword: false },
 };
 const _heroSpec = WORLD_HERO_ROSTER[_initWorldId] || WORLD_HERO_ROSTER.aethergate_frontier;
 
 const scene = new THREE.Scene();
 scene.fog = new THREE.FogExp2(_initWorldId === 'sunset_speedway' ? 0x3a2622 : (_initWorldId === 'zen_sanctuary' ? 0x2a343b : (_initWorldId === 'neon_harbor' ? 0x081024 : (_initWorldId === 'sunken_catacombs' ? 0x0c0814 : (_initWorldId === 'founders_campus' ? 0xbfdbfe : 0x1e2b3c)))), 0.0068);
 if (_initWorldId === 'neon_harbor')  { scene.background = new THREE.Color(0x162448); scene.fog = new THREE.FogExp2(0x1a2c56, 0.0032); }
-if (_initWorldId === 'sunken_catacombs') { scene.background = new THREE.Color(0x07050a); scene.fog = new THREE.FogExp2(0x0c0814, 0.0062); }
-if (_initWorldId === 'founders_campus') { scene.background = new THREE.Color(0x93c5fd); scene.fog = new THREE.FogExp2(0xbfdbfe, 0.0028); }
+if (_initWorldId === 'sunken_catacombs') { scene.background = new THREE.Color(0x120b18); scene.fog = new THREE.FogExp2(0x1f1426, 0.0046); }
+if (_initWorldId === 'founders_campus') { scene.background = new THREE.Color(0x7dd3fc); scene.fog = new THREE.FogExp2(0xbae6fd, 0.0024); }
+if (_initWorldId === 'chat_sandbox') { scene.background = new THREE.Color(0x2e1f5e); scene.fog = new THREE.FogExp2(0x3b2672, 0.0042); }
 
 const camera = new THREE.PerspectiveCamera(48, window.innerWidth / Math.max(1, window.innerHeight), 0.15, 1600);
 camera.position.set(0, 5.2, 13.5);
@@ -307,13 +309,13 @@ const ATMOS_PRESETS = [
     skyUrl: '/v1/media/files/sky_sanctum_twilight_opt.jpg',
     fogCol: 0x040714,
     fogDensity: 0.030,
-    sunCol: 0x90e0ff,
-    sunInt: 1.75,
+    sunCol: 0xb8f0ff,
+    sunInt: 2.45,
     sunPos: [-28, 18, 22],
-    hemiSky: 0x1e3a8a,
-    hemiGround: 0x0b0818,
-    hemiInt: 0.45,
-    exposure: 0.94,
+    hemiSky: 0x4cc9f0,
+    hemiGround: 0x1e293b,
+    hemiInt: 1.18,
+    exposure: 1.38,
   },
 ];
 let atmosIdx = 0;
@@ -372,11 +374,39 @@ function applyAtmosphere(idx){
     tex.mapping = THREE.EquirectangularReflectionMapping;
     tex.colorSpace = THREE.SRGBColorSpace;
     if (_initWorldId === 'neon_harbor') {
-      scene.background = new THREE.Color(0x162448);
-      scene.fog = new THREE.FogExp2(0x1a2c56, 0.0032);
+      scene.background = new THREE.Color(0x1b2d56);
+      scene.fog = new THREE.FogExp2(0x203466, 0.0028);
+      hemiLight.color.setHex(0x67e8f9);
+      hemiLight.groundColor.setHex(0x334155);
+      hemiLight.intensity = 1.45;
+      sunLight.color.setHex(0xd8f3ff);
+      sunLight.intensity = 2.85;
+      renderer.toneMappingExposure = 1.56;
     } else if (_initWorldId === 'sunken_catacombs') {
-      scene.background = new THREE.Color(0x060409);
-      scene.fog = new THREE.FogExp2(0x0b0712, 0.0052);
+      scene.background = new THREE.Color(0x120b18);
+      scene.fog = new THREE.FogExp2(0x1f1426, 0.0046);
+      hemiLight.color.setHex(0xf59e0b);
+      hemiLight.groundColor.setHex(0x312e81);
+      hemiLight.intensity = 1.05;
+      sunLight.color.setHex(0xffd6a5);
+      sunLight.intensity = 2.15;
+      renderer.toneMappingExposure = 1.30;
+    } else if (_initWorldId === 'founders_campus') {
+      scene.background = new THREE.Color(0x7dd3fc);
+      scene.fog = new THREE.FogExp2(0xbae6fd, 0.0024);
+      hemiLight.color.setHex(0xe0f2fe);
+      hemiLight.groundColor.setHex(0x475569);
+      hemiLight.intensity = 1.12;
+      renderer.toneMappingExposure = 1.04;
+    } else if (_initWorldId === 'chat_sandbox') {
+      scene.background = new THREE.Color(0x2e1f5e);
+      scene.fog = new THREE.FogExp2(0x3b2672, 0.0040);
+      hemiLight.color.setHex(0xfde68a);
+      hemiLight.groundColor.setHex(0x4c1d95);
+      hemiLight.intensity = 1.22;
+      sunLight.color.setHex(0xfef08a);
+      sunLight.intensity = 2.10;
+      renderer.toneMappingExposure = 1.18;
     } else {
       scene.background = tex;
     }
@@ -395,6 +425,75 @@ function applyAtmosphere(idx){
   }
 }
 applyAtmosphere(0);
+if (_initWorldId === 'chat_sandbox') { scene.background = new THREE.Color(0x1e1b4b); scene.fog = new THREE.FogExp2(0x1e1b4b, 0.0052); }
+
+window.__cereParagonCelebration = (() => {
+  let ctx = null, burst = [], haloRings = [];
+  const ensureAudio = () => { try { if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {} return ctx; };
+  const playVictoryChord = () => {
+    const ac = ensureAudio(); if (!ac) return;
+    [523.25, 659.25, 783.99, 1046.5].forEach((f, i) => {
+      const o = ac.createOscillator(), g = ac.createGain();
+      o.type = 'sine'; o.frequency.value = f;
+      g.gain.setValueAtTime(0.0001, ac.currentTime);
+      g.gain.exponentialRampToValueAtTime(0.08, ac.currentTime + 0.05 + i * 0.03);
+      g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + 1.6);
+      o.connect(g).connect(ac.destination); o.start(ac.currentTime + i * 0.03); o.stop(ac.currentTime + 1.7);
+    });
+  };
+  const celebrate = (level) => {
+    if (typeof THREE === 'undefined' || typeof scene === 'undefined') return;
+    const hero = (typeof playerRig !== 'undefined' && playerRig) ? playerRig : null;
+    const px = hero ? hero.position.x : 0, pz = hero ? hero.position.z : 0, py = hero ? hero.position.y : 0;
+    playVictoryChord();
+    for (let r = 0; r < 3; r++) {
+      const ring = new THREE.Mesh(
+        new THREE.TorusGeometry(2.2 + r * 1.35, 0.10, 10, 48),
+        new THREE.MeshBasicMaterial({ color: 0xffd166, transparent: true, opacity: 0.9 })
+      );
+      ring.rotation.x = Math.PI / 2; ring.position.set(px, py + 0.6 + r * 0.5, pz);
+      scene.add(ring); haloRings.push({ mesh: ring, born: performance.now() });
+    }
+    for (let i = 0; i < 90; i++) {
+      const a = Math.random() * Math.PI * 2, sp = 2.5 + Math.random() * 4.5;
+      const m = new THREE.Mesh(
+        new THREE.SphereGeometry(0.10 + Math.random() * 0.12, 6, 6),
+        new THREE.MeshBasicMaterial({ color: [0xfff3b0, 0xffd166, 0x9bf6ff, 0xcdb4f6][i % 4] })
+      );
+      m.position.set(px + (Math.random() - 0.5) * 2, py + 0.4 + Math.random() * 2.4, pz + (Math.random() - 0.5) * 2);
+      scene.add(m);
+      burst.push({ mesh: m, vx: Math.cos(a) * sp * 0.4, vy: 1.6 + Math.random() * 2.2, vz: Math.sin(a) * sp * 0.4, born: performance.now() });
+    }
+    if (typeof document !== 'undefined') {
+      let rib = document.getElementById('cereMilestoneRibbon');
+      if (!rib && document.body) {
+        rib = document.createElement('div');
+        rib.id = 'cereMilestoneRibbon';
+        rib.style.cssText = 'position:fixed;top:64px;left:50%;transform:translateX(-50%);z-index:9600;padding:10px 24px;border-radius:999px;background:linear-gradient(90deg,rgba(120,53,15,0.92),rgba(217,119,6,0.95),rgba(120,53,15,0.92));border:1.5px solid #fde68a;color:#fffbeb;font:700 15px/1.2 Inter,system-ui,sans-serif;letter-spacing:0.6px;box-shadow:0 8px 28px rgba(245,158,11,0.45);pointer-events:none;display:none;';
+        document.body.appendChild(rib);
+      }
+      if (rib) {
+        const label = level >= 100 ? 'ASCENDED PARAGON — Lv.100' : (level >= 50 ? 'GRAND MASTERY — Lv.50' : (level >= 10 ? 'PARAGON RANK — Lv.10' : 'AWAKENED — Lv.3'));
+        rib.textContent = '🏆 ' + label; rib.style.display = 'block';
+        clearTimeout(rib._t); rib._t = setTimeout(() => { rib.style.display = 'none'; }, 5200);
+      }
+    }
+  };
+  const tick = (nowMs) => {
+    for (let i = burst.length - 1; i >= 0; i--) {
+      const b = burst[i], age = (nowMs - b.born) / 1000;
+      b.mesh.position.x += b.vx * 0.016; b.mesh.position.y += b.vy * 0.016 - 2.2 * age * 0.016; b.mesh.position.z += b.vz * 0.016;
+      if (age > 3.2) { scene.remove(b.mesh); b.mesh.geometry.dispose(); b.mesh.material.dispose(); burst.splice(i, 1); }
+    }
+    for (let i = haloRings.length - 1; i >= 0; i--) {
+      const h = haloRings[i], age = (nowMs - h.born) / 1000;
+      h.mesh.scale.setScalar(1 + age * 0.9); h.mesh.material.opacity = Math.max(0, 0.9 - age * 0.3);
+      if (age > 3) { scene.remove(h.mesh); h.mesh.geometry.dispose(); h.mesh.material.dispose(); haloRings.splice(i, 1); }
+    }
+  };
+  return { trigger: celebrate, tick };
+})();
+window.__cereLv100Milestone = window.__cereParagonCelebration;
 
 const combatFlashLight = new THREE.PointLight(0xffb703, 0, 18, 1.5);
 scene.add(combatFlashLight);
@@ -2665,9 +2764,21 @@ if (_initWorldId === 'taste_arena') {
   goldTrim.position.set(0, baseY + 0.40, -1.6);
   // North Gallery Backdrop Screen: dark obsidian-slate center panel + flanking pillars + brushed-gold lintel.
   // Strictly on the -Z far side behind the stage (outside the 8.8m dais), never at +Z where the camera walks.
+  const _gpCvs = document.createElement('canvas'); _gpCvs.width = 1024; _gpCvs.height = 512;
+  { const g = _gpCvs.getContext('2d');
+    const rad = g.createRadialGradient(512, 256, 40, 512, 256, 460);
+    rad.addColorStop(0, 'rgba(255,214,120,0.92)'); rad.addColorStop(0.55, 'rgba(180,120,30,0.35)'); rad.addColorStop(1, 'rgba(10,14,24,0)');
+    g.fillStyle = '#0b1120'; g.fillRect(0, 0, 1024, 512); g.fillStyle = rad; g.fillRect(0, 0, 1024, 512);
+    g.strokeStyle = '#fbbf24'; g.lineWidth = 6; g.strokeRect(26, 26, 972, 460);
+    g.strokeStyle = '#d4a017'; g.lineWidth = 3;
+    for (let i = 0; i < 24; i++) { const a = (i / 24) * Math.PI * 2; g.beginPath(); g.ellipse(512 + Math.cos(a) * 172, 256 + Math.sin(a) * 150, 15, 6, a + 1.05, 0, Math.PI * 2); g.stroke(); }
+    g.fillStyle = '#ffe8b0'; g.font = 'bold 44px Georgia, serif'; g.textAlign = 'center';
+    g.fillText('TASTE ARENA', 512, 218); g.fillText('GRAND SHOWDOWN', 512, 272);
+    g.font = '22px Georgia, serif'; g.fillStyle = '#fcd34d'; g.fillText('Golden Hearth Colosseum', 512, 320);
+    g.beginPath(); g.moveTo(512, 150); g.lineTo(488, 118); g.lineTo(512, 96); g.lineTo(536, 118); g.closePath(); g.fill(); }
   const galleryPanel = new THREE.Mesh(
-    new THREE.BoxGeometry(11.5, 5.4, 0.35),
-    new THREE.MeshStandardMaterial({ color: 0x1a2234, roughness: 0.45, metalness: 0.4 })
+    new THREE.PlaneGeometry(11.5, 5.4),
+    new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(_gpCvs) })
   );
   galleryPanel.position.set(0, baseY + 3.1, -15.5);
   galleryPanel.castShadow = true;
@@ -6432,9 +6543,9 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // Wave 5: 2 parked showcase vehicles (vehicles_mounts) at [-20,0,-18] and [20,0,-18]
+    // Wave 33C: 2 parked showcase vehicles moved off arrival grass to [±38,0,-46]
     { glb: 'crimson_coupe_hero.glb', placements: [
-        { pos: [-20, 0, -18], h: 1.42, rotY: 0.4 }, { pos: [20, 0, -18], h: 1.42, rotY: -0.6 },
+        { pos: [-38, 0, -46], h: 1.42, rotY: 0.4 }, { pos: [38, 0, -46], h: 1.42, rotY: -0.6 },
       ], taxCategory: 'vehicles_mounts' },
     // Wave 6: gothic_castle_keep — 4 landmarks
     { glb: 'gothic_castle_keep.glb', placements: (function(){
@@ -6931,6 +7042,8 @@ window.switchWorldBiome = function(themeId){
     zen_historical: 'zen_sanctuary',
     cyberpunk_scifi: 'neon_harbor',
     gothic_catacombs: 'sunken_catacombs',
+    venture_waterfront: 'founders_campus',
+    starlight_lounge: 'chat_sandbox',
   };
   const mountWid = themeToWorld[info.theme] || wid;
   const archWid = (wid === 'taste_arena') ? 'taste_arena' : mountWid;
@@ -7498,6 +7611,7 @@ function animate(now){
   lastT = now;
   // Wave S3: facial morph animation tick (blink + jaw)
   if (window.__cereFacialAnim) window.__cereFacialAnim.tick(now);
+  if (window.__cereParagonCelebration) window.__cereParagonCelebration.tick(now);
   // Wave 1: Gauntlet module ticks
   if (window.__cereGauntlet) window.__cereGauntlet.runTicks(rawDt, now * 0.001);
   if (_hitstopTimer > 0) {
@@ -10363,7 +10477,7 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
           new THREE.MeshBasicMaterial({ map: _fc.pitchTex, side: THREE.DoubleSide })
         );
         screenMesh.name = 'DemoDayPitchScreen';
-        screenMesh.position.set(0.0, 4.2, -32.0);
+        screenMesh.position.set(0.0, 4.2, -19.5);
         grp.add(screenMesh);
         _fc.pitchScreenMesh = screenMesh;
 
@@ -13202,11 +13316,22 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       coldOpenBeacons.forEach((cob) => {
         const bg = new THREE.Group();
         bg.position.set(cob.pos[0], cob.pos[1], cob.pos[2]);
-        const beam = new THREE.Mesh(
-          new THREE.CylinderGeometry(0.28, 0.55, 4.2, 12),
-          new THREE.MeshStandardMaterial({ color: cEmissive, emissive: cEmissive, emissiveIntensity: 0.7, transparent: true, opacity: 0.78 })
+        const ped = new THREE.Mesh(
+          new THREE.CylinderGeometry(1.15, 1.5, 0.5, 18),
+          new THREE.MeshStandardMaterial({ color: cPrimary, roughness: 0.55, metalness: 0.3 })
         );
-        beam.position.y = 2.1; addM(bg, beam);
+        ped.position.y = 0.25; addM(bg, ped);
+        const shaft = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.22, 0.34, 0.72, 6),
+          new THREE.MeshStandardMaterial({ color: cEmissive, emissive: cEmissive, emissiveIntensity: 0.55, roughness: 0.2, transparent: true, opacity: 0.85 })
+        );
+        shaft.position.y = 0.86; addM(bg, shaft);
+        const ring = new THREE.Mesh(
+          new THREE.TorusGeometry(1.7, 0.06, 10, 40),
+          new THREE.MeshBasicMaterial({ color: cAccent, transparent: true, opacity: 0.8 })
+        );
+        ring.rotation.x = Math.PI / 2; ring.position.y = 1.6; addM(bg, ring);
+        animNodes.floatingRings.push(ring);
         rootGroup.add(bg);
         if (cob.creator_sdk_terminal) {
           const tp = cob.creator_sdk_terminal.pos;
@@ -13608,6 +13733,8 @@ def run_self_test() -> dict[str, Any]:
         "__cereInputBuffer",
         "__cereAudioOcclusion",
         "__cereHaptics",
+        "__cereParagonCelebration",
+        "__cereLv100Milestone",
         "/v1/worlds/",
         "feel-acoustics",
         "/v1/rpg/world/objects",

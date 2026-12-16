@@ -747,9 +747,24 @@ export function initAaaGameplaySystems(ctx){
              : worldId === 'sunset_speedway' ? 'Apex Qualifying Trial'
              : worldId === 'zen_sanctuary' ? 'Echoes of the Cedar Shrine'
              : worldId === 'sunken_catacombs' ? 'Toll of the Drowned Bell'
+             : worldId === 'taste_arena' ? 'Grand Hearth Culinary Showdown'
+             : worldId === 'founders_campus' ? 'Demo Day: Waterfront Pitch'
+             : worldId === 'chat_sandbox' ? 'Starlight Welcome: Meet Aria'
              : 'Oath of the Aether Spire',
         stage: 0,
-        stages: [
+        stages: worldId === 'founders_campus' ? [
+          { title: 'Step onto the Demo Day Waterfront Stage', x: 0, z: -14, done: false },
+          { title: 'Visit Soundproof Mentor Pod Alpha with Maya Chen', x: -8, z: 14, done: false },
+          { title: 'Launch your 3D Prototype at Venture Beacon', x: 0, z: -26, done: false },
+        ] : worldId === 'chat_sandbox' ? [
+          { title: 'Greet Aria at the Starlight Lantern Courtyard', x: 0, z: -8, done: false },
+          { title: 'Try a 30-Language phrase at Polyglot Cafe', x: 14, z: -6, done: false },
+          { title: 'Hang a lantern or tap Find New People', x: 0, z: -14, done: false },
+        ] : worldId === 'taste_arena' ? [
+          { title: 'Inspect the Golden Hearth Showdown Stage', x: 0, z: -6, done: false },
+          { title: 'Visit Chef Amara at the Master Pantry', x: -16, z: -12, done: false },
+          { title: 'Challenge Grand Maître Ignis at the Colosseum', x: 0, z: -22, done: false },
+        ] : [
           { title: 'Investigate ' + wp.name, x: wp.x, z: wp.z, done: false },
           { title: 'Interrogate Local Contact & Choose Faction Stance', x: (state.map.waypoints[2] || wp).x, z: (state.map.waypoints[2] || wp).z, done: false },
           { title: 'Confront ' + boss.name + ' (Break Phase 2)', x: boss.x, z: boss.z, done: false },
@@ -766,6 +781,9 @@ export function initAaaGameplaySystems(ctx){
                : worldId === 'zen_sanctuary' ? 'Hana Shrine Keeper'
                : worldId === 'sunset_speedway' ? 'Marshal Vega'
                : worldId === 'sunken_catacombs' ? 'Ash Peddler'
+               : worldId === 'taste_arena' ? 'Chef Amara'
+               : worldId === 'founders_campus' ? 'Host Maya Chen'
+               : worldId === 'chat_sandbox' ? 'Aria'
                : 'Guide Aurelia',
         line: 'The district is shifting fast. Decide how we handle the threat ahead — stealth diplomacy or direct strike?',
         choices: [
@@ -785,25 +803,30 @@ export function initAaaGameplaySystems(ctx){
       if (!cfg) return;
       const sc = cfg.config || cfg;
       if (Array.isArray(sc.missions) && sc.missions.length) {
-        const mapped = sc.missions.slice(0, 4).map((m, i) => ({
-          id: m.id || ('q_sc_' + i),
-          title: m.title || m.name || ('Mission ' + (i + 1)),
-          stage: 0,
-          stages: (Array.isArray(m.stages) && m.stages.length ? m.stages : [
-            { title: m.objective || m.description || 'Investigate district lead' },
-            { title: 'Resolve faction complication' },
-            { title: 'Claim objective & report back' },
-          ]).map((st, si) => ({
-            title: typeof st === 'string' ? st : (st.title || st.step || ('Stage ' + (si + 1))),
-            x: (state.map.waypoints[si % state.map.waypoints.length] || { x: 0 }).x,
-            z: (state.map.waypoints[si % state.map.waypoints.length] || { z: -10 }).z,
-            done: false,
-          })),
-          completed: false,
-          branchOutcome: null,
-        }));
-        state.quests.list = mapped;
-        state.quests.activeId = mapped[0].id;
+        const firstTitle = String(sc.missions[0].title || sc.missions[0].name || '').toLowerCase();
+        const isFallbackLeak = (worldId === 'founders_campus' || worldId === 'chat_sandbox' || worldId === 'taste_arena')
+          && (firstTitle.includes('dry aqueduct') || firstTitle.includes('aether spire'));
+        if (!isFallbackLeak) {
+          const mapped = sc.missions.slice(0, 4).map((m, i) => ({
+            id: m.id || ('q_sc_' + i),
+            title: m.title || m.name || ('Mission ' + (i + 1)),
+            stage: 0,
+            stages: (Array.isArray(m.stages) && m.stages.length ? m.stages : [
+              { title: m.objective || m.description || 'Investigate district lead' },
+              { title: 'Resolve faction complication' },
+              { title: 'Claim objective & report back' },
+            ]).map((st, si) => ({
+              title: typeof st === 'string' ? st : (st.title || st.step || ('Stage ' + (si + 1))),
+              x: (state.map.waypoints[si % state.map.waypoints.length] || { x: 0 }).x,
+              z: (state.map.waypoints[si % state.map.waypoints.length] || { z: -10 }).z,
+              done: false,
+            })),
+            completed: false,
+            branchOutcome: null,
+          }));
+          state.quests.list = mapped;
+          state.quests.activeId = mapped[0].id;
+        }
       }
       if (Array.isArray(sc.lore_shards) && sc.lore_shards.length) {
         sc.lore_shards.slice(0, 10).forEach((ls, idx) => {

@@ -79,6 +79,8 @@ export const WORLD_SCALE_SPECS = {
   zen_sanctuary:       { size_m: 640, play_radius_m: 290, districts: 4, hide_fantasy_foliage: true },
   sunken_catacombs:    { size_m: 600, play_radius_m: 270, districts: 4, hide_fantasy_foliage: true },
   taste_arena:         { size_m: 360, play_radius_m: 160, districts: 3, hide_fantasy_foliage: true },
+  founders_campus:     { size_m: 720, play_radius_m: 320, districts: 4, hide_fantasy_foliage: true },
+  chat_sandbox:        { size_m: 560, play_radius_m: 260, districts: 4, hide_fantasy_foliage: true },
 };
 
 let _activeBiomeGroup = null;
@@ -126,8 +128,10 @@ function _setFantasyVisibility(fantasyRefs, visible){
 
 export function resolveBiomeTheme(worldId, themeId){
   const t = String(themeId || '').trim().toLowerCase();
-  if (t === 'modern_racing' || t === 'zen_historical' || t === 'cyberpunk_scifi' || t === 'high_fantasy' || t === 'gothic_catacombs') return t;
+  if (t === 'modern_racing' || t === 'zen_historical' || t === 'cyberpunk_scifi' || t === 'high_fantasy' || t === 'gothic_catacombs' || t === 'venture_waterfront' || t === 'starlight_lounge') return t;
   const w = String(worldId || '').trim().toLowerCase();
+  if (w.includes('founder') || w.includes('venture')) return 'venture_waterfront';
+  if (w.includes('chat') || w.includes('lounge') || w.includes('friends')) return 'starlight_lounge';
   if (w.includes('catacomb') || w.includes('crypt') || w.includes('dungeon') || w.includes('horror') || w.includes('rift')) return 'gothic_catacombs';
   if (w.includes('speedway') || w.includes('racing') || w.includes('drift')) return 'modern_racing';
   if (w.includes('zen') || w.includes('sanctuary') || w.includes('shrine')) return 'zen_historical';
@@ -1829,13 +1833,206 @@ function _buildGothicCatacombsBiome(THREE, root, groundHeightAt){
   plinth.position.y = 0.7;
   const gem = new THREE.Mesh(new THREE.OctahedronGeometry(2.1), new THREE.MeshStandardMaterial({ color: 0x8b5cf6, roughness: 0.22, metalness: 0.58, emissive: 0x5b21b6, emissiveIntensity: 0.9 }));
   gem.position.y = 4.2;
-  const glow = new THREE.PointLight(0xa855f7, 3.2, 42);
+  const glow = new THREE.PointLight(0xc084fc, 4.4, 48);
   glow.position.y = 4.6;
-  const emberGlow = new THREE.PointLight(0xff6b2b, 2.6, 55);
-  emberGlow.position.set(0, 8, 10);
+  const emberGlow = new THREE.PointLight(0xff8a3d, 4.6, 68);
+  emberGlow.position.set(0, 8.5, 10);
+  const mossMat = new THREE.MeshStandardMaterial({ color: 0x34d399, emissive: 0x059669, emissiveIntensity: 0.72, roughness: 0.35, metalness: 0.25 });
+  const mossInst = new THREE.InstancedMesh(new THREE.DodecahedronGeometry(0.62, 0), mossMat, 24);
+  const mm = new THREE.Matrix4();
+  for (let i = 0; i < 24; i++) {
+    const a = (i / 24) * Math.PI * 2;
+    const rad = i < 12 ? 13.6 : 22.8;
+    mm.makeTranslation(Math.cos(a) * rad, 0.42, Math.sin(a) * rad);
+    mossInst.setMatrixAt(i, mm);
+  }
+  mossInst.instanceMatrix.needsUpdate = true;
   obelisk.add(plinth, gem, glow);
-  catacombKit.add(obelisk);
+  catacombKit.add(obelisk, mossInst);
   root.add(catacombKit, emberGlow);
+}
+
+function _buildVentureWaterfrontBiome(THREE, root, groundHeightAt){
+  const pbr = _makeSharedPbrMaps(THREE);
+  const kit = new THREE.Group();
+  kit.name = 'VentureWaterfrontKit';
+
+  // Sleek coastal stone promenade + turquoise waterfront bay ring
+  const plazaTex = _makeCanvasTex(THREE, 256, 256, 10, 10, (g, w, h) => {
+    g.fillStyle = '#cbd5e1';
+    g.fillRect(0, 0, w, h);
+    g.strokeStyle = '#94a3b8';
+    g.lineWidth = 3;
+    for (let i = 0; i <= 4; i++) {
+      g.beginPath(); g.moveTo(i * w / 4, 0); g.lineTo(i * w / 4, h); g.stroke();
+      g.beginPath(); g.moveTo(0, i * h / 4); g.lineTo(w, i * h / 4); g.stroke();
+    }
+    g.fillStyle = 'rgba(56,189,248,0.12)';
+    g.fillRect(0, 0, w / 2, h / 2);
+  }, true);
+  const plazaMat = new THREE.MeshStandardMaterial({ map: plazaTex, normalMap: pbr.stoneNorm, roughness: 0.42, metalness: 0.12 });
+  const plaza = new THREE.Mesh(new THREE.CylinderGeometry(24.5, 25.2, 0.34, 48), plazaMat);
+  plaza.position.y = 0.08;
+  plaza.receiveShadow = true;
+  plaza.userData.isUtilitySurface = true;
+  kit.add(plaza);
+
+  // Shimmering sapphire bayfront infinity water surrounding the waterfront lawn
+  const bayMat = new THREE.MeshStandardMaterial({ color: 0x0ea5e9, roughness: 0.14, metalness: 0.65, emissive: 0x0369a1, emissiveIntensity: 0.22 });
+  const bayRing = new THREE.Mesh(new THREE.RingGeometry(24.8, 35.0, 56), bayMat);
+  bayRing.rotation.x = -Math.PI / 2;
+  bayRing.position.y = 0.04;
+  bayRing.receiveShadow = true;
+  bayRing.userData.isUtilitySurface = true;
+  kit.add(bayRing);
+
+  // 4 broad timber-and-slate pedestrian bridges across the bay ring along N/S/E/W spokes
+  const bridgeMat = new THREE.MeshStandardMaterial({ color: 0x475569, roughness: 0.55, metalness: 0.2 });
+  const goldTrimMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, emissive: 0xb45309, emissiveIntensity: 0.3, roughness: 0.28, metalness: 0.8 });
+  [[0, -30, 0], [0, 30, 0], [-30, 0, Math.PI / 2], [30, 0, Math.PI / 2]].forEach(([bx, bz, ry]) => {
+    const br = new THREE.Mesh(new THREE.BoxGeometry(5.6, 0.36, 13.5), bridgeMat);
+    br.position.set(bx, 0.14, bz); br.rotation.y = ry; br.receiveShadow = true;
+    kit.add(br);
+  });
+
+  // 6 Sunlit Glass-and-Steel Venture City Architectural Towers framing the campus horizon
+  const towerGlassMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, roughness: 0.18, metalness: 0.72, emissive: 0x0c4a6e, emissiveIntensity: 0.28 });
+  const towerFrameMat = new THREE.MeshStandardMaterial({ color: 0xe2e8f0, roughness: 0.38, metalness: 0.35 });
+  const towerCoords = [
+    [-28, -32, 22, 9, 9], [28, -32, 26, 9, 9],
+    [-40, -10, 18, 8, 11], [40, -10, 20, 8, 11],
+    [-34, 24, 16, 9, 9], [34, 24, 19, 9, 9],
+  ];
+  towerCoords.forEach(([tx, tz, th, tw, td]) => {
+    const gy = (typeof groundHeightAt === 'function') ? groundHeightAt(tx, tz) : 0;
+    const core = new THREE.Mesh(new THREE.BoxGeometry(tw, th, td), towerGlassMat);
+    core.position.set(tx, gy + th * 0.5, tz); core.castShadow = true; core.receiveShadow = true;
+    const podium = new THREE.Mesh(new THREE.BoxGeometry(tw + 1.4, 3.2, td + 1.4), towerFrameMat);
+    podium.position.set(tx, gy + 1.6, tz); podium.receiveShadow = true;
+    const crown = new THREE.Mesh(new THREE.BoxGeometry(tw + 0.6, 0.65, td + 0.6), goldTrimMat);
+    crown.position.set(tx, gy + th + 0.25, tz);
+    kit.add(core, podium, crown);
+  });
+
+  // Iconic Cyan Waterfront Sky-Zip Archway framing the Demo Day stage
+  const archMat = new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.3, metalness: 0.55 });
+  const archGlowMat = new THREE.MeshStandardMaterial({ color: 0x22d3ee, emissive: 0x06b6d4, emissiveIntensity: 0.95, roughness: 0.2 });
+  const arch = new THREE.Mesh(new THREE.TorusGeometry(13.5, 0.48, 10, 36, Math.PI), archMat);
+  arch.position.set(0, 0.2, -22.5);
+  const archNeon = new THREE.Mesh(new THREE.TorusGeometry(13.0, 0.14, 8, 36, Math.PI), archGlowMat);
+  archNeon.position.set(0, 0.2, -22.3);
+  kit.add(arch, archNeon);
+
+  // Landscaped Palm / Cedar Waterfront Planters around the plaza rim (InstancedMesh, 2 draw calls)
+  const planterMat = new THREE.MeshStandardMaterial({ color: 0x92400e, roughness: 0.72 });
+  const leafMat = new THREE.MeshStandardMaterial({ color: 0x10b981, roughness: 0.62, metalness: 0.05 });
+  const trunks = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.22, 0.34, 4.4, 7), planterMat, 12);
+  const crowns = new THREE.InstancedMesh(new THREE.ConeGeometry(2.1, 2.8, 7), leafMat, 12);
+  const dm = new THREE.Matrix4();
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2 + 0.26;
+    const x = Math.cos(a) * 21.5, z = Math.sin(a) * 21.5;
+    dm.makeTranslation(x, 2.3, z); trunks.setMatrixAt(i, dm);
+    dm.makeTranslation(x, 4.8, z); crowns.setMatrixAt(i, dm);
+  }
+  trunks.instanceMatrix.needsUpdate = true;
+  crowns.instanceMatrix.needsUpdate = true;
+  kit.add(trunks, crowns);
+  root.add(kit);
+}
+
+function _buildStarlightLoungeBiome(THREE, root, groundHeightAt){
+  const pbr = _makeSharedPbrMaps(THREE);
+  const kit = new THREE.Group();
+  kit.name = 'StarlightLoungeKit';
+
+  // Warm travertine & cedar Social Lounge courtyard floor
+  const tileTex = _makeCanvasTex(THREE, 256, 256, 8, 8, (g, w, h) => {
+    g.fillStyle = '#d6c7b2';
+    g.fillRect(0, 0, w, h);
+    g.fillStyle = '#c4b097';
+    g.fillRect(0, 0, w / 2, h / 2);
+    g.fillRect(w / 2, h / 2, w / 2, h / 2);
+    g.strokeStyle = 'rgba(120,83,56,0.35)';
+    g.lineWidth = 3;
+    g.strokeRect(2, 2, w - 4, h - 4);
+  }, true);
+  const floorMat = new THREE.MeshStandardMaterial({ map: tileTex, normalMap: pbr.stoneNorm, roughness: 0.58, metalness: 0.06 });
+  const court = new THREE.Mesh(new THREE.CylinderGeometry(21.5, 22.4, 0.34, 48), floorMat);
+  court.position.y = 0.08;
+  court.receiveShadow = true;
+  court.userData.isUtilitySurface = true;
+  kit.add(court);
+
+  // Shimmering Starlight Reflecting Pond crescent behind the courtyard
+  const pondMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x312e81, emissiveIntensity: 0.45, roughness: 0.12, metalness: 0.68 });
+  const pond = new THREE.Mesh(new THREE.RingGeometry(21.8, 30.5, 56), pondMat);
+  pond.rotation.x = -Math.PI / 2;
+  pond.position.y = 0.04;
+  pond.userData.isUtilitySurface = true;
+  kit.add(pond);
+
+  // Iconic Grand Friendship Lantern Tree centerpiece at [0, 0, -14.5]
+  const treeGrp = new THREE.Group();
+  treeGrp.position.set(0, 0.2, -14.5);
+  const barkMat = new THREE.MeshStandardMaterial({ color: 0x5c3a21, roughness: 0.85 });
+  const blossomMat = new THREE.MeshStandardMaterial({ color: 0xf472b6, emissive: 0x9d174d, emissiveIntensity: 0.38, roughness: 0.55 });
+  const lanternGoldMat = new THREE.MeshStandardMaterial({ color: 0xfef08a, emissive: 0xf59e0b, emissiveIntensity: 1.35, roughness: 0.2 });
+  const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.85, 1.45, 7.2, 10), barkMat);
+  trunk.position.y = 3.6; trunk.castShadow = true;
+  treeGrp.add(trunk);
+  [[0, 7.8, 0, 4.6], [-3.2, 6.8, 1.2, 3.2], [3.2, 6.9, 1.0, 3.3], [0, 7.2, -2.8, 3.4]].forEach(([cx, cy, cz, cr]) => {
+    const puff = new THREE.Mesh(new THREE.DodecahedronGeometry(cr, 1), blossomMat);
+    puff.position.set(cx, cy, cz);
+    treeGrp.add(puff);
+  });
+  for (let i = 0; i < 12; i++) {
+    const a = (i / 12) * Math.PI * 2;
+    const r = 3.4 + (i % 2) * 1.4;
+    const orb = new THREE.Mesh(new THREE.SphereGeometry(0.32, 10, 10), lanternGoldMat);
+    orb.position.set(Math.cos(a) * r, 4.4 + (i % 3) * 0.7, Math.sin(a) * r);
+    treeGrp.add(orb);
+  }
+  const treeLight = new THREE.PointLight(0xfbbf24, 3.4, 32);
+  treeLight.position.set(0, 5.2, 2.0);
+  treeGrp.add(treeLight);
+  kit.add(treeGrp);
+
+  // 4 Cozy Timber Cafe Pergolas with Warm String Lanterns around the courtyard
+  const woodMat = new THREE.MeshStandardMaterial({ color: 0x78350f, roughness: 0.72 });
+  const canopyMat = new THREE.MeshStandardMaterial({ color: 0xfef3c7, emissive: 0xf59e0b, emissiveIntensity: 0.18, roughness: 0.65 });
+  [[-14, -8, 0.4], [14, -8, -0.4], [-14, 8, -0.35], [14, 8, 0.35]].forEach(([px, pz, ry]) => {
+    const pg = new THREE.Group();
+    pg.position.set(px, 0.22, pz); pg.rotation.y = ry;
+    [[-2.2, -2.2], [2.2, -2.2], [-2.2, 2.2], [2.2, 2.2]].forEach(([ox, oz]) => {
+      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.16, 3.4, 8), woodMat);
+      post.position.set(ox, 1.7, oz); pg.add(post);
+    });
+    const roof = new THREE.Mesh(new THREE.BoxGeometry(5.2, 0.22, 5.2), canopyMat);
+    roof.position.y = 3.45; pg.add(roof);
+    const table = new THREE.Mesh(new THREE.CylinderGeometry(1.0, 0.9, 0.85, 12), woodMat);
+    table.position.y = 0.42; pg.add(table);
+    const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.24, 8, 8), lanternGoldMat);
+    lamp.position.y = 1.15; pg.add(lamp);
+    kit.add(pg);
+  });
+
+  // Floating golden-rose starlight firefly particles (1 draw call)
+  const ffCount = 260;
+  const ffGeo = new THREE.BufferGeometry();
+  const ffPos = new Float32Array(ffCount * 3);
+  for (let i = 0; i < ffCount; i++) {
+    const a = Math.random() * Math.PI * 2;
+    const r = 4 + Math.random() * 28;
+    ffPos[i * 3] = Math.cos(a) * r;
+    ffPos[i * 3 + 1] = 0.8 + Math.random() * 9.5;
+    ffPos[i * 3 + 2] = Math.sin(a) * r;
+  }
+  ffGeo.setAttribute('position', new THREE.BufferAttribute(ffPos, 3));
+  const ffPts = new THREE.Points(ffGeo, new THREE.PointsMaterial({ color: 0xfde68a, size: 0.22, transparent: true, opacity: 0.82, blending: THREE.AdditiveBlending, depthWrite: false }));
+  ffPts.userData.isUtilitySurface = true;
+  kit.add(ffPts);
+  root.add(kit);
 }
 
 function _populateBiomeWorldArchitecture(THREE, root, groundHeightAt, theme){
@@ -1846,7 +2043,9 @@ function _populateBiomeWorldArchitecture(THREE, root, groundHeightAt, theme){
     high_fantasy:    { shop: 0x8d6e4c, tower: 0x7c766c, transit: 0x9c8f7a, interior: 0x6b4f35, prop: 0xb45309, clutter: 0x78716c, accent: 0xfbbf24, beam: 0xffe4a0 },
     zen_historical:  { shop: 0xb91c1c, tower: 0x334155, transit: 0x92400e, interior: 0x7c2d12, prop: 0xd97706, clutter: 0x5c6358, accent: 0xf9a8d4, beam: 0xfef3c7 },
     modern_racing:   { shop: 0x334155, tower: 0x475569, transit: 0x64748b, interior: 0x1e293b, prop: 0xf97316, clutter: 0xef4444, accent: 0x38bdf8, beam: 0xfdba74 },
-    gothic_catacombs:{ shop: 0x261f33, tower: 0x1e1828, transit: 0x312840, interior: 0x1a1423, prop: 0x574c66, clutter: 0x3f354d, accent: 0xd97706, beam: 0xf59e0b },
+    gothic_catacombs:   { shop: 0x261f33, tower: 0x1e1828, transit: 0x312840, interior: 0x1a1423, prop: 0x574c66, clutter: 0x3f354d, accent: 0xd97706, beam: 0xf59e0b },
+    venture_waterfront: { shop: 0x0ea5e9, tower: 0x38bdf8, transit: 0x64748b, interior: 0x0f172a, prop: 0xf59e0b, clutter: 0x94a3b8, accent: 0x22d3ee, beam: 0xbae6fd },
+    starlight_lounge:   { shop: 0x7c2d12, tower: 0x4c1d95, transit: 0x92400e, interior: 0x3b0764, prop: 0xf472b6, clutter: 0xfde68a, accent: 0xfbbf24, beam: 0xf5d0fe },
   };
   const pal = palettes[theme] || palettes.high_fantasy;
   const makeMat = (hex, rough, metal, emHex, emInt) => new THREE.MeshStandardMaterial({
@@ -1986,6 +2185,12 @@ export function mountWorldBiomeMap(THREE, scene, groundHeightAt, worldId, themeI
       _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt);
     } else if (theme === 'gothic_catacombs') {
       _buildGothicCatacombsBiome(THREE, root, groundHeightAt);
+      _populateBiomeWorldArchitecture(THREE, root, groundHeightAt, theme);
+    } else if (theme === 'venture_waterfront') {
+      _buildVentureWaterfrontBiome(THREE, root, groundHeightAt);
+      _populateBiomeWorldArchitecture(THREE, root, groundHeightAt, theme);
+    } else if (theme === 'starlight_lounge') {
+      _buildStarlightLoungeBiome(THREE, root, groundHeightAt);
       _populateBiomeWorldArchitecture(THREE, root, groundHeightAt, theme);
     } else {
       _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt);
@@ -2478,14 +2683,16 @@ def run_self_test() -> dict[str, Any]:
     if not node_ok:
         wrong_acc += 1
 
-    # 3. All 5+ biomes + racing checkpoints + boost pads + rival + zen rituals present & lightweight (< 120 KB)
+    # 3. All 7 biomes + racing checkpoints + boost pads + rival + zen rituals present & lightweight (< 140 KB)
     content_ok = (
-        len(js) < 120000
+        len(js) < 140000
         and "_buildHighFantasyEnhancements" in js
         and "_buildModernRacingBiome" in js
         and "_buildZenHistoricalBiome" in js
         and "_buildCyberpunkSciFiBiome" in js
         and "_buildGothicCatacombsBiome" in js
+        and "_buildVentureWaterfrontBiome" in js
+        and "_buildStarlightLoungeBiome" in js
         and "export function mountWorldBiomeMap" in js
         and "export function updateWorldBiomeMap" in js
         and "lap_complete" in js

@@ -34,18 +34,13 @@ import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
-import json
-import math
-import os
 from pathlib import Path
-import re
+import json
 import sqlite3
 import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 from typing import Any
 
 THIS_DIR = Path(__file__).resolve().parent
@@ -75,13 +70,14 @@ from cereworld_world_feature_placements import (  # noqa: E402
     run_gate51_audit,
     run_gate52_audit,
     run_gate53_audit,
-    validate_placement_geometry,
 )
 
 SCHEMA = "cereworld.8mel_lv100_blockbuster_flywheel.v1"
 DEFAULT_DB_PATH = Path("/var/lib/axon-forge/telemetry/cereworld_8mel_lv100_flywheel.sqlite3")
 DEFAULT_OUT_DIR = Path("/var/lib/axon-forge/benchmarks/gameworldbench/mel_8world_lv100_flywheel")
 DEFAULT_RLVR_PATH = Path("/var/lib/axon-forge/trainloop-intake/cereworld_mel_playtest_rlvr.jsonl")
+
+_RLVR_FILE_LOCK = threading.Lock()
 
 # Biome-specific forbidden HUD cross-contamination tokens (catches fallback quest leaks!)
 WORLD_FORBIDDEN_HUD_TOKENS: dict[str, tuple[str, ...]] = {
@@ -451,7 +447,7 @@ def _probe_live_chrome_with_hud_check(world_id: str, out_dir: Path) -> dict[str,
                 {
                     "expression": (
                         "(() => {"
-                        "  const q = document.querySelector('#questTracker, .quest-panel, .hud-quest, [id*=\"quest\" i]');"
+                        "  const q = document.querySelector('#cereAaaQuestTracker, #questTracker, .quest-panel, .hud-quest, [id*=\"quest\" i]');"
                         "  const bodyTxt = (q ? q.innerText : (document.body ? document.body.innerText.slice(0, 800) : '')).replace(/\\s+/g, ' ').trim();"
                         "  const hasParagon = Boolean(window.__cereParagonCelebration || window.__cereLv100Milestone);"
                         "  return { hud_text: bodyTxt.slice(0, 320), has_paragon_vfx: hasParagon };"
@@ -564,9 +560,9 @@ def _run_world_lab_and_ab_pipeline(
         visitor_id = f"{persona.mel_id}_w{wave}_{int(time.time())}"
         ab.assign_packaging(world_id, visitor_id)
         logged = []
-        for ev in ("impression", "click", "visit", "lv3_complete"):
-            # Only record lv3_complete/click conversion when Mel's onboarding & joy are genuinely strong
-            if ev == "lv3_complete" and float(survey.get("onboarding_0_10", 0)) < 7.5:
+        for ev in ("impression", "click", "spawn", "lv3_reached"):
+            # Only record lv3_reached/spawn conversion when Mel's onboarding & joy are genuinely strong
+            if ev == "lv3_reached" and float(survey.get("onboarding_0_10", 0)) < 7.5:
                 continue
             ab.record_packaging_event(world_id, visitor_id, ev)
             logged.append(ev)
@@ -633,11 +629,12 @@ def _evaluate_world_with_mel_and_council(
         "Does this world's 3D architecture, lighting, props, and HUD genuinely match its theme (NOT a medieval clone or blank gray screen or mismatched cars)? "
         "Would playing Lv.1->Lv.100 here make players cry in joy, or what concrete visual/gameplay defects still hold it back? "
         "Return ONLY valid JSON: "
-        '{"joy_awe_0_10": 8.5, "nps_0_10": 8.5, "onboarding_0_10": 9.0, "pacing_1_to_100_0_10": 9.2, '
-        '"map_topology_0_10": 9.3, "content_depth_0_10": 9.2, "combat_feel_0_10": 8.8, "audio_atmosphere_0_10": 8.8, '
-        '"social_trading_0_10": 8.8, "crying_in_joy_moment": "...", "mel_inner_voice": "...", '
+        '{"joy_awe_0_10": <float 0.0-10.0>, "nps_0_10": <float 0.0-10.0>, "onboarding_0_10": <float 0.0-10.0>, "pacing_1_to_100_0_10": <float 0.0-10.0>, '
+        '"map_topology_0_10": <float 0.0-10.0>, "content_depth_0_10": <float 0.0-10.0>, "combat_feel_0_10": <float 0.0-10.0>, "audio_atmosphere_0_10": <float 0.0-10.0>, '
+        '"social_trading_0_10": <float 0.0-10.0>, "crying_in_joy_moment": "...", "mel_inner_voice": "...", '
         '"top_praise": "...", "defects": ["..."], "world_lab_pitch_title": "...", '
         '"ab_title_suggestion": "...", "ab_desc_suggestion": "..."}'
+        "Scoring rubric: 9.2-9.8 = Blockbuster awe/crying-in-joy, 8.0-8.9 = good AAA with minor polish, <7.5 = noticeable biome/lighting/HUD defects."
     )
     with vlm_lock:
         st_mel, resp_mel = _http_post_json(
@@ -670,7 +667,8 @@ def _evaluate_world_with_mel_and_council(
         f"(2) Lighting/exposure (arrival_luma={luma}, readable shadows & highlights), "
         f"(3) HUD clarity & quest-biome match (hud_biome_match={hud_ok}), "
         f"(4) Architectural composition & Blockbuster awe. "
-        'Return ONLY valid JSON: {"score_0_10": 8.5, "verdict": "APPROVE", "p0_p1_defects": [], "notes": "..."}'
+        'Return ONLY valid JSON: {"score_0_10": <float 0.0-10.0>, "verdict": "APPROVE", "p0_p1_defects": [], "notes": "..."}'
+        "Scoring rubric: 9.2-9.8 = Blockbuster awe/crying-in-joy, 8.0-8.9 = good AAA with minor polish, <7.5 = noticeable biome/lighting/HUD defects."
     )
     with vlm_lock:
         st_c1, resp_c1 = _http_post_json(
@@ -734,7 +732,8 @@ def _evaluate_world_with_mel_and_council(
         f"14 Blockbuster feature categories mounted, 7 AAA Map Topology laws pass={g53_pass}, "
         f"paragon_lv100_vfx={chrome_res.get('has_paragon_vfx')}, hud_biome_match={hud_ok}, luma_ok={luma_ok}, js_errors={chrome_res['js_error_count']}. "
         "Rate whether a player completing Lv.1->Lv.100 here feels genuine Blockbuster awe ('crying in joy') and list any P0/P1 defects to fix! "
-        'Return ONLY valid JSON: {"score_0_10": 8.7, "verdict": "APPROVE", "p0_p1_defects": [], "top_fix": "..."}'
+        'Return ONLY valid JSON: {"score_0_10": <float 0.0-10.0>, "verdict": "APPROVE", "p0_p1_defects": [], "top_fix": "..."}'
+        "Scoring rubric: 9.2-9.8 = Blockbuster awe/crying-in-joy, 8.0-8.9 = good AAA with minor polish, <7.5 = noticeable biome/lighting/HUD defects."
     )
     with vlm_lock:
         st_c3, resp_c3 = _http_post_json(
@@ -1025,8 +1024,9 @@ def _run_single_mel_lv100(
                 "council_score_0_10": council["council_score_0_10"],
                 "blockbuster_ready": council["blockbuster_ready"],
             }
-            with DEFAULT_RLVR_PATH.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(rlvr_row) + "\n")
+            with _RLVR_FILE_LOCK:
+                with DEFAULT_RLVR_PATH.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(rlvr_row) + "\n")
         except Exception:
             pass
         try:
