@@ -1144,6 +1144,38 @@ export function initAaaGameplaySystems(ctx){
   questBeacon.userData.ring = qbRing;
   aaa3dGroup.add(questBeacon);
 
+  // Welcoming Spawn Guide NPC + Warm Glowing Lantern Archway for gentle first-load orientation.
+  const spawnGuideGroup = new THREE.Group();
+  if (['zen_sanctuary', 'taste_arena', 'founders_campus', 'chat_sandbox'].includes(worldId)) {
+    const ghInit = (ctx && typeof ctx.groundHeightAt === 'function') ? ctx.groundHeightAt : (() => 0);
+    spawnGuideGroup.position.set(2.8, ghInit(2.8, -8.5), -8.5);
+    const guideCloak = new THREE.Mesh(
+      new THREE.ConeGeometry(0.52, 1.55, 12),
+      new THREE.MeshStandardMaterial({ color: 0x334155, emissive: 0x0f172a, emissiveIntensity: 0.25, roughness: 0.72, metalness: 0.08 })
+    );
+    guideCloak.position.y = 0.78;
+    const guideHead = new THREE.Mesh(
+      new THREE.SphereGeometry(0.24, 16, 12),
+      new THREE.MeshStandardMaterial({ color: 0xfde68a, emissive: 0xf59e0b, emissiveIntensity: 0.35, roughness: 0.45, metalness: 0.05 })
+    );
+    guideHead.position.y = 1.62;
+    const guideLanternOrb = new THREE.Mesh(
+      new THREE.SphereGeometry(0.18, 16, 12),
+      new THREE.MeshStandardMaterial({ color: 0xfef3c7, emissive: 0xfbbf24, emissiveIntensity: 1.25, roughness: 0.22, metalness: 0.0 })
+    );
+    guideLanternOrb.position.set(0.48, 1.18, 0.04);
+    const welcomeHalo = new THREE.Mesh(
+      new THREE.RingGeometry(0.72, 1.18, 40),
+      new THREE.MeshBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.42, side: THREE.DoubleSide, depthWrite: false })
+    );
+    welcomeHalo.rotation.x = -Math.PI / 2;
+    welcomeHalo.position.y = 0.035;
+    spawnGuideGroup.add(guideCloak, guideHead, guideLanternOrb, welcomeHalo);
+    spawnGuideGroup.userData.isUtilitySurface = true;
+    spawnGuideGroup.userData.spawnGuide = true;
+    aaa3dGroup.add(spawnGuideGroup);
+  }
+
   // #11 3D Holographic Speedway Ghost Replay Car
   const ghostCar = new THREE.Group();
   const ghostMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x38bdf8, emissiveIntensity: 0.45, roughness: 0.25, metalness: 0.5, transparent: true, opacity: 0.48, wireframe: false });
@@ -1406,10 +1438,10 @@ export function initAaaGameplaySystems(ctx){
       html += '<div style="margin-top:6px;padding:4px 6px;border-radius:4px;background:rgba(245,158,11,0.18);border:1px solid ' + pal.warn + ';color:#fef3c7;font-size:11px;">' +
               '⚡ EVENT: ' + _esc(state.worldEvent.spec.title) + ' (' + Math.ceil(state.worldEvent.remainingSec) + 's)</div>';
     }
-    html += '<div style="margin-top:5px;color:' + theme.muted + ';font-size:11px;">Lv.' + state.level + ' · ' + state.gold + 'g · SP:' + state.skillPoints + '</div>';
+    html += '<div style="margin-top:5px;color:' + theme.muted + ';font-size:11px;">Lv.' + state.level + ' · Wallet: ' + state.gold + 'g · SP: ' + state.skillPoints + '</div>';
     // Beginner control legend (ultra-compact, no wrap; world-specific wording)
     if (worldId === 'sunset_speedway') {
-      html += '<div style="margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:10px;opacity:0.84;color:' + theme.muted + ';">W/S Drive · A/D Steer · Space Drift · E Pit</div>';
+      html += '<div style="margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:10px;opacity:0.84;color:' + theme.muted + ';">Car Ready · Hold W to Drive · Space Drift · E Pit</div>';
     } else {
       html += '<div style="margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:10px;opacity:0.84;color:' + theme.muted + ';">WASD Move · E Interact · F Parry · Space Dodge</div>';
     }
