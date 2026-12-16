@@ -2741,12 +2741,12 @@ const keys = {};
 // Wave 17B: zen_sanctuary initial framing fits FULL Vermilion Torii gate + 3-tier Pagoda spire cleanly
 if (_initWorldId === 'zen_sanctuary') { target = [0, 3.6, -6]; goalTarget = [0, 3.6, -6]; dist = 23.5; pitch = 0.16; }
 // Blockbuster Wave 5: cinematic eye-level hero arrival framing showcasing sculpted architecture, trees & skylines
-if (_initWorldId === 'neon_harbor') { target = [-4.2, 3.3, -8.0]; goalTarget = [-4.2, 3.3, -8.0]; dist = 16.0; pitch = 0.14; yaw = -0.24; }
-if (_initWorldId === 'founders_campus') { target = [0.0, 3.5, -10.5]; goalTarget = [0.0, 3.5, -10.5]; dist = 20.0; pitch = 0.14; yaw = 0.18; }
+if (_initWorldId === 'neon_harbor') { target = [-4.0, 2.6, -14.0]; goalTarget = [-4.0, 2.6, -14.0]; dist = 19.5; pitch = 0.24; yaw = -0.38; }
+if (_initWorldId === 'founders_campus') { target = [-4.0, 2.6, -14.0]; goalTarget = [-4.0, 2.6, -14.0]; dist = 19.5; pitch = 0.24; yaw = -0.38; }
 if (_initWorldId === 'chat_sandbox') { target = [0.0, 3.5, -10.5]; goalTarget = [0.0, 3.5, -10.5]; dist = 19.0; pitch = 0.14; yaw = 0.15; }
 // Wave 33B: Playable 3D Taste Arena Gallery Stage (360-degree rotating pedestals for 1, 2, or 4 options + Soundtrack Duel!)
 if (_initWorldId === 'taste_arena') {
-  target = [0.0, 3.2, -9.5]; goalTarget = [0.0, 3.2, -9.5]; dist = 18.5; pitch = 0.13; yaw = 0.24;
+  target = [-1.5, 4.6, -14.5]; goalTarget = [-1.5, 4.6, -14.5]; dist = 22.5; pitch = 0.12; yaw = 0.14;
   if (typeof crystalGroup !== 'undefined' && crystalGroup) crystalGroup.visible = false;
   if (typeof sanctumRing !== 'undefined' && sanctumRing) sanctumRing.visible = false;
   if (typeof melGroup !== 'undefined' && melGroup) { melGroup.visible = false; melGroup.traverse(o => { o.visible = false; }); }
@@ -2756,7 +2756,7 @@ if (_initWorldId === 'taste_arena') {
   stageGroup.userData.isUtilitySurface = true;
   const baseY = groundHeightAt(0, -1.6) - 0.38;
   const dais = new THREE.Mesh(
-    new THREE.CylinderGeometry(6.2, 6.8, 0.38, 48),
+    new THREE.CylinderGeometry(4.2, 4.6, 0.38, 48),
     new THREE.MeshStandardMaterial({
       color: 0xd4b88c,
       map: pbr_textures.stoneMap,
@@ -2769,7 +2769,7 @@ if (_initWorldId === 'taste_arena') {
   dais.position.set(0, baseY + 0.19, -1.6);
   dais.receiveShadow = true;
   const goldTrim = new THREE.Mesh(
-    new THREE.TorusGeometry(6.18, 0.08, 12, 64),
+    new THREE.TorusGeometry(4.18, 0.08, 12, 64),
     new THREE.MeshStandardMaterial({ color: 0xfbbf24, emissive: 0x78350f, emissiveIntensity: 0.45, roughness: 0.25, metalness: 0.9 })
   );
   goldTrim.rotation.x = Math.PI / 2;
@@ -2784,6 +2784,15 @@ if (_initWorldId === 'taste_arena') {
   const studioRim = new THREE.PointLight(0xfbbf24, 2.4, 26);
   studioRim.position.set(0, baseY + 6.0, -7.5);
   stageGroup.add(dais, goldTrim, studioKey, studioFill, studioRim);
+  // Shimmering turquoise Culinary Festival Reflecting Pool ring around the pedestal (Genshin/Zen Sanctuary vibe)
+  const poolRing = new THREE.Mesh(
+    new THREE.RingGeometry(5.2, 10.5, 48),
+    new THREE.MeshStandardMaterial({ color: 0x0ea5e9, emissive: 0x0369a1, emissiveIntensity: 0.22, roughness: 0.12, metalness: 0.65, side: THREE.DoubleSide })
+  );
+  poolRing.rotation.x = -Math.PI / 2;
+  poolRing.position.set(0, baseY + 0.06, -1.6);
+  poolRing.receiveShadow = true;
+  stageGroup.add(poolRing);
   const pedestalsGroup = new THREE.Group();
   pedestalsGroup.userData.isUtilitySurface = true;
   stageGroup.add(pedestalsGroup);
@@ -2833,7 +2842,7 @@ if (_initWorldId === 'taste_arena') {
     trophy.add(gem, stem, tBase);
     defPivot.add(trophy);
     // Soft golden spotlight cones aimed downward from lamp point (±3.2, 5.9, 0) onto trophy
-    const coneMat = new THREE.MeshBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0.06, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
+    const coneMat = new THREE.MeshBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0.0, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide });
     for (const cx of [-3.2, 3.2]) {
       const cone = new THREE.Mesh(new THREE.ConeGeometry(1.15, 6.4, 20, 1, true), coneMat);
       cone.renderOrder = 2;
@@ -11520,10 +11529,10 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
           _polish.torchBoosted = true;
         }
         if (wid === 'neon_harbor') {
-          var pierFill = new THREE.PointLight(0x67e8f9, 4.8, 44);
+          var pierFill = new THREE.PointLight(0x67e8f9, 7.2, 44);
           pierFill.name = 'NeonHarborPierFill';
           pierFill.position.set(0.0, 9.0, 4.5);
-          var ramenWarm = new THREE.PointLight(0xfbbf24, 4.0, 30);
+          var ramenWarm = new THREE.PointLight(0xfbbf24, 6.5, 30);
           ramenWarm.name = 'NeonHarborRamenGlow';
           ramenWarm.position.set(-7.5, 4.8, -7.5);
           scene.add(pierFill, ramenWarm);
