@@ -4020,6 +4020,7 @@ window.addEventListener('pointerup', (e) => {
         if (cur.userData?.lootDrop) { window.pickupLootBeam3D(cur.userData.lootDrop); return; }
         if (cur.userData?.rpgObj) { window.rpgInteract(cur.userData.rpgObj.object_id); return; }
         if (cur.userData?.rpgEnemy) { window.rpgFight(cur.userData.rpgEnemy.enemy_id, 'aether_slash'); return; }
+        if (cur.userData?.propId && window.__cereVentureCityProps) { window.__cereVentureCityProps.activate(cur.userData.propId); return; }
         if (cur.userData?.wave2 && (cur.userData.assetKind === 'npc' || cur.userData.assetKind === 'boss')) {
           if (cur.userData.assetKind === 'boss') { window.rpgFight && window.rpgFight('sanctum_wraith', 'aether_slash'); }
           else if (window.rpgInteractNearest) { window.rpgInteractNearest(); }
@@ -4094,6 +4095,11 @@ window.addEventListener('pointermove', (e) => {
           if (cur.userData?.lootDrop) { hitRoot = cur; hitLabel = 'Click / [E] Collect Loot'; break; }
           if (cur.userData?.rpgObj) { hitRoot = cur; hitLabel = 'Click / [E] ' + (cur.userData.rpgObj.name || cur.userData.rpgObj.object_id || 'Interact'); break; }
           if (cur.userData?.rpgEnemy) { hitRoot = cur; hitLabel = 'Click Attack · ' + (cur.userData.rpgEnemy.name || 'Enemy'); break; }
+          if (cur.userData?.propId) {
+            hitRoot = cur;
+            hitLabel = 'Click / [E] ' + (cur.userData.propAction || 'Use') + ' · ' + (cur.userData.label || cur.userData.propId);
+            break;
+          }
           if (cur.userData?.wave2 && (cur.userData.assetKind === 'npc' || cur.userData.assetKind === 'boss' || cur.userData.assetKind === 'vehicle')) {
             hitRoot = cur;
             hitLabel = (cur.userData.assetKind === 'boss' ? 'Click Fight · ' : cur.userData.assetKind === 'vehicle' ? 'Click Drive · ' : 'Click / [E] Talk · ') + (cur.userData.label || 'Interact');
@@ -5795,11 +5801,13 @@ const _WAVE2_GLB_MOUNTS = {
     { kind: 'npc',       label: 'Kenji Artisan',         glb: 'kenji_artisan_npc.glb',         pos: [6.5,   0,   -7  ], clip: 'Idle', targetHeight: 1.80 },
     { kind: 'vehicle',   label: 'Cedar River Skiff',     glb: 'cedar_river_skiff.glb',         pos: [-13, 0.08,  -5  ], clip: null,   targetHeight: 1.35 },
     { kind: 'prop',      label: 'Koto Zither',           glb: 'koto_instrument_prop.glb',      pos: [ -3,   0.22,  -9  ], clip: null,   targetHeight: 0.95, rotX: Math.PI / 2 },
+    { kind: 'prop',      label: 'Matcha Tea Cart',       glb: 'sw_coffee_cart_01.glb',         pos: [11.5,  0,   -8.5], clip: null,   targetHeight: 2.20, propId: 'zen-tea-cart', propAction: 'Brew', propDesc: 'Steep fresh Uji matcha beside the koi pond (+15 Focus).' },
   ],
   sunset_speedway: [
     { kind: 'npc',       label: 'Marshal Vega',          glb: 'vega_marshal_npc.glb',          pos: [ -6,   0,  -18  ], clip: 'Idle', targetHeight: 1.82 },
     { kind: 'npc',       label: 'Torque Tuner',          glb: 'torque_tuner_npc.glb',          pos: [  7,   0,  -18  ], clip: 'Idle', targetHeight: 1.80 },
     { kind: 'landmark',  label: 'Speedway Pit Garage',   glb: 'speedway_pit_garage_3d.glb',    pos: [ 20,   0,  -14  ], clip: null,   targetHeight: 6.20 },
+    { kind: 'vehicle',   label: 'Classic Show Roadster', glb: 'sw_vintage_car_01.glb',         pos: [-14.0, 0,  -15.5], clip: null,   targetHeight: 1.75, propId: 'speedway-classic', propAction: 'Inspect', propDesc: '1930s Solaris Heritage Roadster on display in the paddock.' },
   ],
   sunken_catacombs: [
     { kind: 'npc',       label: 'Ash Peddler',           glb: 'ash_peddler_npc.glb',           pos: [ -7,   0,   -6  ], clip: 'Idle', targetHeight: 1.76 },
@@ -5817,6 +5825,24 @@ const _WAVE2_GLB_MOUNTS = {
     { kind: 'npc',  label: 'Hana Strolling Patron',  glb: 'hana_keeper_npc.glb',      pos: [-3.2, 0, -5.5], clip: 'Walk', targetHeight: 1.74, strolling: true, orbitRadius: 3.4, orbitSpeed: 0.42, orbitPhase: 0.0 },
     { kind: 'npc',  label: 'Kenji Strolling Patron', glb: 'kenji_artisan_npc.glb',    pos: [ 3.4, 0, -4.8], clip: 'Walk', targetHeight: 1.80, strolling: true, orbitRadius: 2.6, orbitSpeed: 0.55, orbitPhase: 2.1 },
     { kind: 'npc',  label: 'Vance Strolling Patron', glb: 'detective_vance_npc.glb',  pos: [ 0.4, 0, -8.2], clip: 'Walk', targetHeight: 1.84, strolling: true, orbitRadius: 4.2, orbitSpeed: 0.33, orbitPhase: 4.3 },
+    { kind: 'prop', label: 'Courtyard Festoon Lights', glb: 'sw_string_lights_4m.glb', pos: [ 0.0, 0, -9.0], clip: null, targetHeight: 3.4, propId: 'plaza-lights', propAction: 'Toggle', propDesc: 'Warm amber Edison lantern archway lighting Fireside Plaza.' },
+  ],
+  founders_campus: [
+    { kind: 'prop',     label: 'Collaborative Whiteboard',    glb: 'sw_task_board_01.glb',     pos: [ -7.5, 0,  -8.5], clip: null, targetHeight: 2.10, propId: 'whiteboard',     propAction: 'Open',   propDesc: 'Sketch product flows, retention funnels, and live architecture with co-founders.' },
+    { kind: 'prop',     label: 'Sprint Bulletin Board',       glb: 'sw_task_board_01.glb',     pos: [  7.5, 0,  -8.5], clip: null, targetHeight: 2.10, propId: 'bulletin-board', propAction: 'Read',   propDesc: 'Weekly Demo Day milestones, ship logs, and campus launch announcements.' },
+    { kind: 'prop',     label: 'Co-Founder & Hiring Board',   glb: 'sw_task_board_01.glb',     pos: [-12.0, 0,  -4.5], clip: null, targetHeight: 2.00, propId: 'help-wanted',    propAction: 'Read',   propDesc: 'Open founding engineer, 3D artist, and growth lead roles across Venture City.' },
+    { kind: 'prop',     label: 'Investor Mailbox',            glb: 'sw_planter_box_01.glb',    pos: [ 11.5, 0,  -4.5], clip: null, targetHeight: 1.25, propId: 'mailbox',        propAction: 'Open',   propDesc: 'Term sheets, escrow payouts, and warm intro notes waiting in your inbox.' },
+    { kind: 'prop',     label: 'Warm Intro Desk',             glb: 'sw_standing_table_01.glb', pos: [ -4.5, 0,  -6.5], clip: null, targetHeight: 1.15, propId: 'intro-desk',     propAction: 'Open',   propDesc: 'Request double-opt-in warm introductions to seed investors and design partners.' },
+    { kind: 'landmark', label: 'Founder Playbook Library',    glb: 'sw_library_atrium_01.glb', pos: [-16.0, 0, -14.0], clip: null, targetHeight: 4.80, propId: 'library',        propAction: 'Browse', propDesc: 'Curated memos on pricing, retention cohorts, unit economics, and shipping fast.' },
+    { kind: 'landmark', label: 'Soundproof Mentor Pod',       glb: 'sw_gazebo_01.glb',         pos: [ 15.5, 0, -12.5], clip: null, targetHeight: 4.20, propId: 'meeting-door',   propAction: 'Open',   propDesc: 'Private acoustic pod for candid 1-on-1 feedback and live build reviews.' },
+    { kind: 'prop',     label: 'Espresso & Demo Kiosk',       glb: 'sw_coffee_cart_01.glb',    pos: [  5.0, 0,  -6.5], clip: null, targetHeight: 2.30, propId: 'demo-kiosk',     propAction: 'Open',   propDesc: 'Pull a cortado and test playable 60-second builds from fellow founders.' },
+    { kind: 'prop',     label: 'Maya Chen Office Hours',      glb: 'sw_round_table_01.glb',    pos: [  9.5, 0, -11.5], clip: null, targetHeight: 1.05, propId: 'office-hours',   propAction: 'Book',   propDesc: 'Reserve a 10-minute slot with Maya Chen — bring a live build, zero buzzwords.' },
+    { kind: 'landmark', label: 'Campus Teleporter Pad',       glb: 'sw_statue_founder_01.glb', pos: [  0.0, 0,   5.5], clip: null, targetHeight: 2.80, propId: 'teleporter',     propAction: 'Use',    propDesc: 'Instant hop between Waterfront Plaza, Demo Day Stage, and Mentor Pods.' },
+    { kind: 'prop',     label: 'Office Monstera Plant',       glb: 'sw_plant_tall_01.glb',     pos: [ -3.2, 0,  -9.8], clip: null, targetHeight: 1.80, propId: 'plant',          propAction: 'Water',  propDesc: 'Water the studio monstera to keep team morale thriving (+15 XP).' },
+    { kind: 'landmark', label: 'Funded Startups Trophy Case', glb: 'sw_clock_tower_01.glb',    pos: [ 13.5, 0, -18.5], clip: null, targetHeight: 5.50, propId: 'trophy-case',    propAction: 'Open',   propDesc: 'Hall of shipped products, Demo Day winners, and verified launch milestones.' },
+    { kind: 'prop',     label: 'Lo-Fi Focus Jukebox',         glb: 'sw_stool_01.glb',          pos: [ -9.5, 0, -11.5], clip: null, targetHeight: 1.10, propId: 'jukebox',        propAction: 'Play',   propDesc: 'Queue deep-work ambient beats or upbeat Demo Day walk-out anthems.' },
+    { kind: 'landmark', label: 'Pitch Deck & Metrics Screen', glb: 'sw_step_seating_01.glb',   pos: [-11.5, 0, -16.5], clip: null, targetHeight: 2.20, propId: 'screen',         propAction: 'Open',   propDesc: 'Inspect live D1/D7 retention cohorts, burn runway, and Demo Day slide order.' },
+    { kind: 'vehicle',  label: 'Demo Day Ramblin Wreck',      glb: 'sw_vintage_car_01.glb',    pos: [  4.2, 0, -13.5], clip: null, targetHeight: 1.75, propId: 'stage',          propAction: 'Pitch',  propDesc: 'Take the Waterfront Demo Day spotlight and lock your slot in the pitch queue.' },
   ],
   taste_arena: [
     { kind: 'landmark',  label: 'Taste Arena Village Cottage',  glb: 'fantasy_village_cottage_3d.glb', pos: [-22,  0,  -16  ], clip: null,   targetHeight: 5.50 },
@@ -5948,11 +5974,12 @@ function _mountWave2GlbForWorld(worldId){
   if (worldId === 'neon_harbor') {
     const ramenSign = _createDiegeticNameplate('Kuro Midnight Ramen · [E] Eat', 'sign');
     if (ramenSign) {
-      ramenSign.position.set(-9.5, 4.9, -10.5);
+      ramenSign.position.set(-9.5, 6.4, -9.8);
       ramenSign.name = 'NeonHarbor_KuroRamenSign';
       _wave2GlbGroup.add(ramenSign);
     }
   }
+  const _vcPropSpots = [];
   list.forEach((spec, idx) => {
     const url = '/v1/media/files/' + spec.glb + '?v=' + _GLB_VER;
     const x = spec.pos[0], y = spec.pos[1], z = spec.pos[2];
@@ -5964,6 +5991,12 @@ function _mountWave2GlbForWorld(worldId){
     if (spec.rotX) holder.rotation.x = spec.rotX;
     holder.userData.label = spec.label || spec.glb;
     holder.userData.wave2 = true;
+    if (spec.propId) {
+      holder.userData.propId = spec.propId;
+      holder.userData.propAction = spec.propAction || 'Use';
+      holder.userData.propDesc = spec.propDesc || '';
+      _vcPropSpots.push({ id: spec.propId, label: holder.userData.label, action: holder.userData.propAction, desc: holder.userData.propDesc, x, z });
+    }
     if (spec.kind === 'npc' || spec.kind === 'boss') {
       const np = _createDiegeticNameplate(holder.userData.label, spec.kind);
       if (np) {
@@ -6042,6 +6075,62 @@ function _mountWave2GlbForWorld(worldId){
       }, undefined, () => { /* GLB still building; procedural biome mesh stays visible */ });
     }
   });
+  // Startupworld interactive prop controller (anti-flicker hysteresis + click-to-activate card)
+  const _PROMPT_NEAR_M = 2.0, _PROMPT_EXIT_M = 2.6, _PROMPT_SWITCH_M = 0.4;
+  let _lastOfferedPropId = null;
+  const _propState = {};
+  window.__cereVentureCityProps = {
+    list: () => _vcPropSpots.slice(),
+    getNearest: (px, pz) => {
+      if (!_vcPropSpots.length) return null;
+      const scored = _vcPropSpots.map((s) => ({ spot: s, dist: Math.hypot((Number(px) || 0) - s.x, (Number(pz) || 0) - s.z) })).sort((a, b) => a.dist - b.dist);
+      const best = scored[0];
+      const cur = _lastOfferedPropId ? scored.find((s) => s.spot.id === _lastOfferedPropId) : null;
+      if (cur && cur.dist <= _PROMPT_EXIT_M) {
+        if (best.spot.id !== cur.spot.id && best.dist + _PROMPT_SWITCH_M < cur.dist && best.dist <= _PROMPT_NEAR_M) {
+          _lastOfferedPropId = best.spot.id;
+          return best.spot;
+        }
+        return cur.spot;
+      }
+      if (best && best.dist <= _PROMPT_NEAR_M) { _lastOfferedPropId = best.spot.id; return best.spot; }
+      _lastOfferedPropId = null;
+      return null;
+    },
+    activate: (propId) => {
+      const sp = _vcPropSpots.find((s) => s.id === propId);
+      if (!sp || typeof document === 'undefined') return { ok: false };
+      _propState[propId] = (_propState[propId] || 0) + 1;
+      let card = document.getElementById('cereStartupPropCard');
+      if (!card) {
+        card = document.createElement('div');
+        card.id = 'cereStartupPropCard';
+        card.style.cssText = 'position:fixed;bottom:78px;left:50%;transform:translateX(-50%);z-index:9620;width:min(420px,92vw);padding:12px 16px;border-radius:12px;background:rgba(8,14,28,0.95);border:1.5px solid rgba(56,189,248,0.65);color:#f8fafc;font-family:system-ui,sans-serif;box-shadow:0 14px 36px rgba(0,0,0,0.62);backdrop-filter:blur(10px);';
+        document.body.appendChild(card);
+      }
+      card.textContent = '';
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;';
+      const title = document.createElement('strong');
+      title.style.cssText = 'color:#38bdf8;font-size:13.5px;';
+      title.textContent = sp.label + ' · ' + sp.action;
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.textContent = 'Close';
+      closeBtn.style.cssText = 'background:transparent;border:1px solid #475569;border-radius:6px;padding:2px 8px;color:#cbd5e1;font-size:11px;cursor:pointer;';
+      closeBtn.addEventListener('click', () => { card.style.display = 'none'; });
+      row.append(title, closeBtn);
+      const desc = document.createElement('div');
+      desc.style.cssText = 'font-size:12px;color:#cbd5e1;line-height:1.4;margin-bottom:6px;';
+      desc.textContent = sp.desc || 'Interactive Venture City prop activated.';
+      const foot = document.createElement('div');
+      foot.style.cssText = 'font-size:11px;color:#34d399;font-weight:600;';
+      foot.textContent = 'Activated (#' + _propState[propId] + ') · +15 Founder XP';
+      card.append(row, desc, foot);
+      card.style.display = 'block';
+      return { ok: true, propId: sp.id, activations: _propState[propId] };
+    },
+  };
 }
 
 // ── Wave 4B: Sculpted Architectural & Nature GLB Kit across all 6 worlds ──
