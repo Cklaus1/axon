@@ -12967,7 +12967,7 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
   // [15] Auto-Hydrating 8-World Physical 3D Feature Placement Engine (ALL 12 Categories Live on Canvas!)
   window.__cereWorldFeatureHydrator = (() => {
     let ready = false, rootGroup = null, manifest = null, animRaf = 0;
-    const animNodes = { portalRing: null, turntable: null, herds: [], floatingRings: [] };
+    const animNodes = { portalRing: null, turntable: null, herds: [], floatingRings: [], portalRings: [], turntables: [] };
     const _hex = (s, fallback) => {
       try {
         if (typeof s === 'string' && s.startsWith('#')) return parseInt(s.slice(1), 16);
@@ -12977,7 +12977,7 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     const _clearRoot = () => {
       if (animRaf && typeof cancelAnimationFrame === 'function') { cancelAnimationFrame(animRaf); animRaf = 0; }
       if (rootGroup) { _disposeObj3D(rootGroup); rootGroup = null; }
-      animNodes.portalRing = null; animNodes.turntable = null; animNodes.herds = []; animNodes.floatingRings = [];
+      animNodes.portalRing = null; animNodes.turntable = null; animNodes.herds = []; animNodes.floatingRings = []; animNodes.portalRings = []; animNodes.turntables = [];
     };
     const _buildLandmarks3D = (m) => {
       _clearRoot();
@@ -12988,6 +12988,33 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       const cWood = _hex(pal.wood, 0x7c4a21);
       const cStone = _hex(pal.stone, 0x475569);
       const cEmissive = _hex(pal.emissive, 0x38bdf8);
+
+      // Plural array support with singular fallback
+      const _arr = (plural, singular) => {
+        if (Array.isArray(plural)) return plural;
+        if (singular) return [singular];
+        return [];
+      };
+      const mutationLandmarks = _arr(m.mutation_landmarks, m.mutation_landmark);
+      const minigameStations = _arr(m.minigame_stations, m.minigame_station);
+      const workshopTurntables = _arr(m.workshop_turntables, m.workshop_turntable);
+      const dungeonBossPortals = _arr(m.dungeon_boss_portals, m.dungeon_boss_portal);
+      const companionCamps = _arr(m.companion_camps, m.companion_camp);
+      const creatorSdkTerminals = _arr(m.creator_sdk_terminals, m.creator_sdk_terminal);
+      const coldOpenBeacons = _arr(m.cold_open_beacons, m.cold_open_beacon);
+
+      // PointLight budget: max 6 total (hero inner-ring only)
+      let pointLightCount = 0;
+      const MAX_POINT_LIGHTS = 6;
+      const canAddPointLight = () => pointLightCount < MAX_POINT_LIGHTS;
+      const addPointLight = (color, intensity, distance, parent, x, y, z) => {
+        if (!canAddPointLight()) return null;
+        const pl = new THREE.PointLight(color, intensity, distance);
+        pl.position.set(x || 0, y || 0, z || 0);
+        parent.add(pl);
+        pointLightCount++;
+        return pl;
+      };
 
       rootGroup = new THREE.Group();
       rootGroup.name = 'cere_world_feature_placements_' + m.world_id;
@@ -13026,10 +13053,9 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
         meshCount += 1;
       });
 
-      // 3. Community World-State Mutation Mega-Landmark
-      const mut = m.mutation_landmark;
-      if (mut) {
-        window.__cereVisibleMutations?.applyProgress(Number(mut.progress_default || 0.7));
+      // 3. Community World-State Mutation Mega-Landmarks (up to 5)
+      mutationLandmarks.forEach((mut, idx) => {
+        if (idx === 0) window.__cereVisibleMutations?.applyProgress(Number(mut.progress_default || 0.7));
         const mg = new THREE.Group();
         mg.position.set(mut.pos[0], _gy(mut.pos[0], mut.pos[2], 0), mut.pos[2]);
         const base = new THREE.Mesh(new THREE.CylinderGeometry(3.6, 4.2, 0.7, 16), new THREE.MeshStandardMaterial({ color: cStone, roughness: 0.75 }));
@@ -13045,10 +13071,10 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
           col.position.set(Math.cos(ang) * 2.8, 2.2, Math.sin(ang) * 2.8);
           addM(mg, col);
         }
-        const mLight = new THREE.PointLight(cEmissive, 2.0, 22);
-        mLight.position.set(0, 4.5, 0); mg.add(mLight);
+        // Only first mutation landmark gets a PointLight (hero inner-ring)
+        if (idx === 0) addPointLight(cEmissive, 2.0, 22, mg, 0, 4.5, 0);
         rootGroup.add(mg);
-      }
+      });
 
       // 4. Biome-Signature Traversal Anchors (3 glowing rings + pylons)
       (m.traversal_anchors || []).forEach((t) => {
@@ -13065,9 +13091,8 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
         rootGroup.add(tg);
       });
 
-      // 5. Cozy Side Minigame Station
-      const mgSt = m.minigame_station;
-      if (mgSt) {
+      // 5. Cozy Side Minigame Stations (up to 5)
+      minigameStations.forEach((mgSt) => {
         const g = new THREE.Group();
         g.position.set(mgSt.pos[0], mgSt.pos[1], mgSt.pos[2]);
         const deck = new THREE.Mesh(new THREE.BoxGeometry(3.4, 0.35, 2.6), new THREE.MeshStandardMaterial({ color: cWood, roughness: 0.7 }));
@@ -13077,11 +13102,10 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
         const scr = new THREE.Mesh(new THREE.PlaneGeometry(1.1, 0.85), new THREE.MeshBasicMaterial({ color: cAccent }));
         scr.position.set(0, 1.65, 0.12); addM(g, scr);
         rootGroup.add(g);
-      }
+      });
 
-      // 6. Live 3D Workshop Turntable
-      const ws = m.workshop_turntable;
-      if (ws) {
+      // 6. Live 3D Workshop Turntables (up to 4)
+      workshopTurntables.forEach((ws) => {
         const g = new THREE.Group();
         g.position.set(ws.pos[0], ws.pos[1], ws.pos[2]);
         const plinth = new THREE.Mesh(new THREE.CylinderGeometry(2.2, 2.5, 0.45, 24), new THREE.MeshStandardMaterial({ color: cStone, metalness: 0.5, roughness: 0.35 }));
@@ -13094,13 +13118,12 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
         );
         addM(spin, modelProp);
         g.add(spin);
-        animNodes.turntable = spin;
+        animNodes.turntables.push(spin);
         rootGroup.add(g);
-      }
+      });
 
-      // 7. Instanced Co-Op Dungeon / Boss Rush Portal Archway + Cutscene Trigger
-      const port = m.dungeon_boss_portal;
-      if (port) {
+      // 7. Instanced Co-Op Dungeon / Boss Rush Portal Archways (up to 6)
+      dungeonBossPortals.forEach((port, idx) => {
         const g = new THREE.Group();
         g.position.set(port.pos[0], port.pos[1], port.pos[2]);
         const arch = new THREE.Mesh(
@@ -13113,11 +13136,11 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
           new THREE.MeshBasicMaterial({ color: _hex(port.color_hex, cEmissive), transparent: true, opacity: 0.68, side: THREE.DoubleSide })
         );
         vortex.position.y = 2.0; addM(g, vortex);
-        animNodes.portalRing = vortex;
-        const pLight = new THREE.PointLight(_hex(port.color_hex, cEmissive), 2.2, 20);
-        pLight.position.set(0, 2.4, 0.5); g.add(pLight);
+        animNodes.portalRings.push(vortex);
+        // Only first portal gets a PointLight (hero inner-ring)
+        if (idx === 0) addPointLight(_hex(port.color_hex, cEmissive), 2.2, 20, g, 0, 2.4, 0.5);
         rootGroup.add(g);
-      }
+      });
 
       // 8. Commerce & Social Kiosks (Auction, Guild Banner, Housing Portal)
       (m.commerce_social_kiosks || []).forEach((k) => {
@@ -13158,15 +13181,14 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
         addM(rootGroup, disc);
       });
 
-      // 11. Recruitable 2-NPC Companion Camp + Campfire
-      const camp = m.companion_camp;
-      if (camp) {
+      // 11. Recruitable 2-NPC Companion Camps + Campfire (up to 4)
+      companionCamps.forEach((camp, idx) => {
         const g = new THREE.Group();
         g.position.set(camp.pos[0], camp.pos[1], camp.pos[2]);
         const fire = new THREE.Mesh(new THREE.ConeGeometry(0.45, 0.85, 8), new THREE.MeshBasicMaterial({ color: 0xf97316 }));
         fire.position.y = 0.45; addM(g, fire);
-        const fLight = new THREE.PointLight(0xfb923c, 1.5, 11);
-        fLight.position.y = 1.1; g.add(fLight);
+        // Only first camp gets a PointLight (hero inner-ring)
+        if (idx === 0) addPointLight(0xfb923c, 1.5, 11, g, 0, 1.1, 0);
         [-1.3, 1.3].forEach((ox) => {
           const npcBody = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.38, 1.65, 10), new THREE.MeshStandardMaterial({ color: cPrimary, roughness: 0.6 }));
           npcBody.position.set(ox, 0.85, -0.5); addM(g, npcBody);
@@ -13174,11 +13196,10 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
           head.position.set(ox, 1.9, -0.5); addM(g, head);
         });
         rootGroup.add(g);
-      }
+      });
 
-      // 12. Playable 60s Cold Open Beacon + Creator SDK Terminal
-      const cob = m.cold_open_beacon;
-      if (cob) {
+      // 12. Playable 60s Cold Open Beacons + Creator SDK Terminals (up to 5)
+      coldOpenBeacons.forEach((cob) => {
         const bg = new THREE.Group();
         bg.position.set(cob.pos[0], cob.pos[1], cob.pos[2]);
         const beam = new THREE.Mesh(
@@ -13196,15 +13217,31 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
           term.position.set(tp[0], tp[1] + 0.9, tp[2]);
           addM(rootGroup, term);
         }
-      }
+      });
+      // Standalone Creator SDK terminals (up to 4)
+      creatorSdkTerminals.forEach((term) => {
+        const tp = term.pos;
+        const mesh = new THREE.Mesh(
+          new THREE.BoxGeometry(1.1, 1.8, 0.6),
+          new THREE.MeshStandardMaterial({ color: cPrimary, emissive: cAccent, emissiveIntensity: 0.25, roughness: 0.4 })
+        );
+        mesh.position.set(tp[0], tp[1] + 0.9, tp[2]);
+        addM(rootGroup, mesh);
+      });
 
       scene.add(rootGroup);
 
-      // Gentle 3D landmark animation loop (rotating turntable, swirling portal, drifting ecology herd)
+      // Gentle 3D landmark animation loop (rotating turntables, swirling portals, drifting ecology herds)
       const animatePlaced = () => {
         const t = performance.now() * 0.001;
-        if (animNodes.turntable) animNodes.turntable.rotation.y = t * 0.9;
-        if (animNodes.portalRing) animNodes.portalRing.rotation.z = t * 1.1;
+        // Animate ALL turntables
+        animNodes.turntables.forEach((spin, idx) => {
+          spin.rotation.y = t * (0.9 + idx * 0.15);
+        });
+        // Animate ALL portal rings
+        animNodes.portalRings.forEach((vortex, idx) => {
+          vortex.rotation.z = t * (1.1 + idx * 0.12);
+        });
         animNodes.floatingRings.forEach((r, idx) => { r.rotation.y = t * (0.8 + idx * 0.2); });
         animNodes.herds.forEach((h) => {
           const a = h.phase + t * 0.45;
@@ -13313,7 +13350,23 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
         categoriesCount: manifest ? 12 : 0,
         placedMeshCount: lastMeshCount,
         bespokeQuestsCount: manifest && manifest.bespoke_quests ? manifest.bespoke_quests.length : 0,
-        bespokeItemsCount: manifest && manifest.bespoke_items ? manifest.bespoke_items.length : 0
+        bespokeItemsCount: manifest && manifest.bespoke_items ? manifest.bespoke_items.length : 0,
+        blockbusterCounts: {
+          walkable_interiors: manifest && manifest.walkable_interiors ? manifest.walkable_interiors.length : 0,
+          shatterables: manifest && manifest.shatterables ? manifest.shatterables.length : 0,
+          mutation_landmarks: manifest && manifest.mutation_landmarks ? manifest.mutation_landmarks.length : (manifest && manifest.mutation_landmark ? 1 : 0),
+          traversal_anchors: manifest && manifest.traversal_anchors ? manifest.traversal_anchors.length : 0,
+          minigame_stations: manifest && manifest.minigame_stations ? manifest.minigame_stations.length : (manifest && manifest.minigame_station ? 1 : 0),
+          workshop_turntables: manifest && manifest.workshop_turntables ? manifest.workshop_turntables.length : (manifest && manifest.workshop_turntable ? 1 : 0),
+          dungeon_boss_portals: manifest && manifest.dungeon_boss_portals ? manifest.dungeon_boss_portals.length : (manifest && manifest.dungeon_boss_portal ? 1 : 0),
+          commerce_social_kiosks: manifest && manifest.commerce_social_kiosks ? manifest.commerce_social_kiosks.length : 0,
+          ecology_herd_spawns: manifest && manifest.ecology_herd_spawns ? manifest.ecology_herd_spawns.length : 0,
+          async_signposts: manifest && manifest.async_signposts ? manifest.async_signposts.length : 0,
+          companion_roster: manifest && manifest.companion_camps ? manifest.companion_camps.length : (manifest && manifest.companion_camp ? 1 : 0),
+          cold_open_and_sdk_terminals: manifest && manifest.cold_open_beacons ? manifest.cold_open_beacons.length : (manifest && manifest.cold_open_beacon ? 1 : 0),
+          bespoke_quests: manifest && manifest.bespoke_quests ? manifest.bespoke_quests.length : 0,
+          bespoke_items: manifest && manifest.bespoke_items ? manifest.bespoke_items.length : 0
+        }
       })
     };
   })();
