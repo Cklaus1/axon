@@ -702,6 +702,55 @@ export function initAaaGameplaySystems(ctx){
       parrySuccessCount: 0,
       statusEffects: [], // { targetId, type, remaining, stacks, dps }
     },
+    // #1B Real Two-Way Player Survival, Potions, Gear Scaling & Death/Respawn
+    player: {
+      hp: 100,
+      maxHp: 100,
+      potions: 3,
+      maxPotions: 3,
+      potionCooldown: 0,
+      armorRating: 0.0,
+      weaponMult: 1.0,
+      gearTier: 1,
+      invulnTimer: 0,
+      dodgeIframes: 0,
+      dead: false,
+      deathCount: 0,
+      respawnTimer: 0,
+      lastDeathCause: '',
+      lastDeathPos: null,
+      shrinePos: [0, 0, 0],
+      closeCalls: 0,
+      damageTakenTotal: 0,
+      parriesBlocked: 0,
+      hitsAvoided: 0,
+    },
+    // #1C Active Stealth Detection & Enemy Patrol Packs
+    stealth: {
+      crouched: false,
+      alertLevel: 0,
+      detectedCount: 0,
+      status: 'hidden', // hidden | suspicious | spotted
+    },
+    mobs: (() => {
+      const roster = BIOME_ENDGAME_ENEMIES[worldId] || BIOME_ENDGAME_ENEMIES.aethergate_frontier;
+      const m0 = roster[0] || { id: 'mob_scout', name: 'District Scout' };
+      const m1 = roster[1] || { id: 'mob_elite', name: 'District Sentinel' };
+      return [
+        { id: m0.id + '_1', name: m0.name, tier: 'trash', x: 10, z: -12, homeX: 10, homeZ: -12, hp: 90, maxHp: 90, damage: 14, aggroRange: 9.5, leashRange: 22.0, attackCd: 0, facingYaw: 0, alertState: 'patrol', alive: true, respawnTimer: 0 },
+        { id: m1.id + '_2', name: m1.name, tier: 'elite', x: -12, z: -15, homeX: -12, homeZ: -15, hp: 220, maxHp: 220, damage: 24, aggroRange: 11.0, leashRange: 25.0, attackCd: 0, facingYaw: Math.PI * 0.5, alertState: 'patrol', alive: true, respawnTimer: 0 },
+      ];
+    })(),
+    // #1D Competitive Racing AI Win/Loss Loop (Sunset Speedway & Grand Prix Trials)
+    race: {
+      active: false,
+      rivalName: worldId === 'sunset_speedway' ? 'Rina' : 'Apex Rival',
+      rivalLapSec: 54.2,
+      lastPlayerLapSec: null,
+      result: 'idle', // idle | racing | won | lost
+      wins: 0,
+      losses: 0,
+    },
     // #2 Dialogue & Subtitles
     dialogue: {
       open: false,
@@ -1362,17 +1411,28 @@ export function initAaaGameplaySystems(ctx){
   function _renderCombatHud(){
     const c = state.combat;
     const b = state.boss;
+    const pl = state.player;
     const pal = COLORBLIND_PALETTES[state.accessibility.colorblind] || COLORBLIND_PALETTES.off;
     if (state.activeModal) {
       combatHudEl.style.display = 'none';
       return;
     }
-    if (!b.engaged && c.comboStep === 0 && !c.lockedTargetId && !c.statusEffects.length) {
+    if (!b.engaged && c.comboStep === 0 && !c.lockedTargetId && !c.statusEffects.length && pl.hp >= pl.maxHp && !pl.dead && state.stealth.alertLevel <= 0) {
       combatHudEl.style.display = 'none';
       return;
     }
     combatHudEl.style.display = 'flex';
     let html = '';
+    if (b.engaged || c.lockedTargetId === b.id || pl.hp < pl.maxHp || pl.dead) {
+      const pHpPct = Math.max(0, Math.min(100, (pl.hp / Math.max(1, pl.maxHp)) * 100));
+      const pColor = pHpPct <= 25 ? pal.danger : (pHpPct <= 55 ? pal.warn : '#22c55e');
+      html += '<div class="cere-aaa-panel" style="padding:5px 10px;width:260px;">' +
+        '<div style="display:flex;justify-content:space-between;font-size:11px;font-weight:700;">' +
+        '<span>HP ' + Math.round(pl.hp) + '/' + pl.maxHp + (pl.dead ? ' [FALLEN]' : (pl.invulnTimer > 0 ? ' [SHIELD]' : '')) + '</span>' +
+        '<span>🧪 ' + pl.potions + '/' + pl.maxPotions + ' [Q] · Armor ' + Math.round(pl.armorRating * 100) + '%</span></div>' +
+        '<div style="height:6px;background:#1e293b;border-radius:3px;overflow:hidden;margin-top:3px;">' +
+        '<div style="height:100%;width:' + pHpPct.toFixed(1) + '%;background:' + pColor + ';"></div></div></div>';
+    }
     if (b.engaged || c.lockedTargetId === b.id) {
       const hpPct = Math.max(0, Math.min(100, (b.hp / b.maxHp) * 100));
       const stPct = Math.max(0, Math.min(100, (b.stagger / b.maxStagger) * 100));
@@ -1385,6 +1445,10 @@ export function initAaaGameplaySystems(ctx){
         '<div style="height:4px;background:#1e293b;border-radius:3px;overflow:hidden;margin-top:3px;">' +
         '<div style="height:100%;width:' + stPct.toFixed(1) + '%;background:' + pal.warn + ';"></div></div></div>';
     }
+    if (state.stealth.alertLevel > 0) {
+      html += '<div style="padding:3px 10px;border-radius:999px;background:rgba(6,10,20,0.88);border:1px solid ' + (state.stealth.status === 'spotted' ? pal.danger : pal.warn) + ';color:#ffffff;font-size:11px;font-weight:700;">' +
+        'STEALTH: ' + state.stealth.status.toUpperCase() + ' (' + Math.round(state.stealth.alertLevel) + '%)</div>';
+    }
     if (c.comboStep > 0 || c.statusEffects.length) {
       const fx = c.statusEffects.map(e => e.type.toUpperCase() + '(' + e.stacks + ')').join(' · ');
       html += '<div style="padding:3px 10px;border-radius:999px;background:rgba(6,10,20,0.88);border:1px solid ' + theme.accent + ';color:#ffffff;font-size:12px;font-weight:700;">' +
@@ -1392,6 +1456,263 @@ export function initAaaGameplaySystems(ctx){
         (fx ? '· ' + _esc(fx) : '') + '</div>';
     }
     combatHudEl.innerHTML = html;
+  }
+
+  // Glowing 3D Corpse / Ghost Marker & Non-Blocking Death Respawn Banner
+  const deathMarkerMesh = new THREE.Mesh(
+    new THREE.ConeGeometry(0.45, 1.8, 12),
+    new THREE.MeshBasicMaterial({ color: 0xf43f5e, transparent: true, opacity: 0.78, wireframe: true })
+  );
+  deathMarkerMesh.visible = false;
+  aaa3dGroup.add(deathMarkerMesh);
+
+  const deathBannerEl = document.createElement('div');
+  deathBannerEl.id = 'cere-aaa-death-banner';
+  deathBannerEl.style.cssText = 'position:fixed;top:36%;left:50%;transform:translate(-50%,-50%);z-index:2900;display:none;padding:16px 24px;border-radius:12px;background:rgba(15,6,12,0.94);border:2px solid #f43f5e;color:#fff1f2;font-family:Inter,system-ui,sans-serif;text-align:center;box-shadow:0 12px 36px rgba(0,0,0,0.7);';
+  rootEl.appendChild(deathBannerEl);
+
+  function respawnPlayer(){
+    const pl = state.player;
+    pl.dead = false;
+    pl.hp = pl.maxHp;
+    pl.potions = pl.maxPotions;
+    pl.potionCooldown = 0;
+    pl.respawnTimer = 0;
+    pl.invulnTimer = 2.5;
+    // Cleanly reset boss & patrol mobs on wipe (zero spawn-camping, zero lost XP/gold/quests!)
+    state.boss.hp = state.boss.maxHp;
+    state.boss.phase = 1;
+    state.boss.stagger = 0;
+    state.boss.stunnedTimer = 0;
+    state.boss.engaged = false;
+    state.boss.attackState = 'idle';
+    state.boss.attackTimer = 2.4;
+    bossTelegraphRing.visible = false;
+    state.mobs.forEach(m => {
+      m.hp = m.maxHp;
+      m.x = m.homeX;
+      m.z = m.homeZ;
+      m.alertState = 'patrol';
+      m.attackCd = 0;
+    });
+    state.stealth.alertLevel = 0;
+    state.stealth.status = 'hidden';
+    deathBannerEl.style.display = 'none';
+    if (typeof ctx.setPlayerPos === 'function') {
+      ctx.setPlayerPos(pl.shrinePos[0], pl.shrinePos[1], pl.shrinePos[2]);
+    }
+    showSubtitle('SANCTUARY SHRINE', 'Respawned with full HP & 2.5s ward protection. Boss reset.', 3.2);
+    _renderCombatHud();
+    return { ok: true, hp: pl.hp, maxHp: pl.maxHp, invulnTimer: pl.invulnTimer, deathCount: pl.deathCount, bossReset: true };
+  }
+
+  function triggerPlayerDeath(sourceName){
+    const pl = state.player;
+    if (pl.dead) return { ok: true, alreadyDead: true, deathCount: pl.deathCount };
+    pl.hp = 0;
+    pl.dead = true;
+    pl.deathCount += 1;
+    pl.respawnTimer = 2.2;
+    pl.lastDeathCause = String(sourceName || state.boss.name || 'Enemy Strike');
+    const pPos = typeof ctx.getPlayerPos === 'function' ? ctx.getPlayerPos() : [0, 0, 0];
+    pl.lastDeathPos = [Number(pPos[0] || 0), Number(pPos[1] || 0), Number(pPos[2] || 0)];
+    deathMarkerMesh.position.set(pl.lastDeathPos[0], (pl.lastDeathPos[1] || 0) + 0.9, pl.lastDeathPos[2]);
+    deathMarkerMesh.visible = true;
+    deathBannerEl.style.display = 'block';
+    deathBannerEl.innerHTML =
+      '<div style="font-size:20px;font-weight:800;letter-spacing:1.2px;color:#fda4af;">YOU FELL</div>' +
+      '<div style="font-size:12px;color:#fecdd3;margin-top:4px;">Slain by ' + _esc(pl.lastDeathCause) + ' · Respawning at Shrine...</div>' +
+      '<button id="cereRespawnNowBtn" class="cere-aaa-btn" style="margin-top:10px;border-color:#fda4af;color:#fff;">Respawn Now</button>';
+    const rBtn = deathBannerEl.querySelector('#cereRespawnNowBtn');
+    if (rBtn) rBtn.addEventListener('click', () => respawnPlayer());
+    showSubtitle('FALLEN', 'Slain by ' + pl.lastDeathCause + ' — ghost marker dropped.', 3.0);
+    _renderCombatHud();
+    return { ok: true, dead: true, deathCount: pl.deathCount, cause: pl.lastDeathCause, deathPos: pl.lastDeathPos };
+  }
+
+  function takePlayerDamage(rawDmg, sourceName, isTelegraphed){
+    const pl = state.player;
+    if (pl.dead) return { ok: false, reason: 'already_dead', hp: 0 };
+    if (pl.invulnTimer > 0) return { ok: true, ignored: 'respawn_invuln', damage: 0, hp: pl.hp };
+    if (state.combat.parryActiveTimer > 0) {
+      pl.parriesBlocked += 1;
+      state.combat.parrySuccessCount += 1;
+      damageBoss(22 * pl.weaponMult, 45);
+      showSubtitle('PERFECT PARRY', 'Deflected ' + String(sourceName || 'strike') + '!', 2.2);
+      return { ok: true, parried: true, damage: 0, hp: pl.hp };
+    }
+    if (pl.dodgeIframes > 0) {
+      pl.hitsAvoided += 1;
+      showSubtitle('DODGE', 'Evaded ' + String(sourceName || 'strike') + '!', 1.8);
+      return { ok: true, dodged: true, damage: 0, hp: pl.hp };
+    }
+    const base = Math.max(1, Number(rawDmg) || 15);
+    const dmg = Math.max(1, Math.round(base * (1.0 - Math.min(0.65, Math.max(0.0, pl.armorRating)))));
+    pl.hp = Math.max(0, pl.hp - dmg);
+    pl.damageTakenTotal += dmg;
+    if (pl.hp > 0 && pl.hp <= Math.round(pl.maxHp * 0.25)) pl.closeCalls += 1;
+    if (typeof ctx.triggerHitstop === 'function' && !state.accessibility.reducedMotion) ctx.triggerHitstop(35);
+    if (pl.hp <= 0) {
+      const dRes = triggerPlayerDeath(sourceName);
+      return { ok: true, damage: dmg, hp: 0, died: true, telegraphed: !!isTelegraphed, death: dRes };
+    }
+    showSubtitle('HIT TAKEN', '-' + dmg + ' HP from ' + String(sourceName || 'enemy') + ' (' + pl.hp + '/' + pl.maxHp + ' HP)', 2.0);
+    _renderCombatHud();
+    return { ok: true, damage: dmg, hp: pl.hp, died: false, telegraphed: !!isTelegraphed };
+  }
+
+  function useHealingPotion(){
+    const pl = state.player;
+    if (pl.dead) return { ok: false, reason: 'dead' };
+    if (pl.potions <= 0) return { ok: false, reason: 'out_of_potions', potions: 0 };
+    if (pl.potionCooldown > 0) return { ok: false, reason: 'cooldown', cooldown: Number(pl.potionCooldown.toFixed(2)) };
+    const heal = Math.min(pl.maxHp - pl.hp, 45);
+    pl.hp = Math.min(pl.maxHp, pl.hp + 45);
+    pl.potions -= 1;
+    pl.potionCooldown = 3.0;
+    showSubtitle('HEALING FLASK', '+' + heal + ' HP (' + pl.potions + ' flasks left)', 2.0);
+    _renderCombatHud();
+    return { ok: true, healed: heal, hp: pl.hp, potions: pl.potions };
+  }
+
+  function triggerDodgeRoll(){
+    const pl = state.player;
+    if (pl.dead) return { ok: false, reason: 'dead' };
+    pl.dodgeIframes = 0.42;
+    return { ok: true, dodgeIframes: pl.dodgeIframes };
+  }
+
+  function equipGearTier(tier){
+    const t = Math.max(1, Math.min(5, Math.round(Number(tier) || 1)));
+    const pl = state.player;
+    pl.gearTier = t;
+    pl.armorRating = Number(((t - 1) * 0.11).toFixed(2)); // 0.00 -> 0.44
+    pl.weaponMult = Number((1.0 + (t - 1) * 0.45).toFixed(2)); // 1.00 -> 2.80
+    pl.maxHp = 100 + (t - 1) * 25;
+    pl.hp = Math.min(pl.maxHp, pl.hp + 25);
+    _renderCombatHud();
+    return { ok: true, gearTier: pl.gearTier, armorRating: pl.armorRating, weaponMult: pl.weaponMult, maxHp: pl.maxHp };
+  }
+
+  function toggleCrouch(){
+    state.stealth.crouched = !state.stealth.crouched;
+    showSubtitle('STEALTH', state.stealth.crouched ? 'Crouching (detection radius -55%)' : 'Standing', 1.6);
+    return { ok: true, crouched: state.stealth.crouched };
+  }
+
+  function damageMob(mobId, dmg){
+    const m = state.mobs.find(x => x.id === mobId && x.alive) || state.mobs.find(x => x.alive);
+    if (!m) return { ok: false, reason: 'no_alive_mob' };
+    m.hp = Math.max(0, m.hp - Math.max(1, Number(dmg) || 20));
+    m.alertState = 'combat';
+    if (m.hp <= 0) {
+      m.alive = false;
+      m.respawnTimer = 18.0;
+      grantRewards(m.tier === 'elite' ? 140 : 60, m.tier === 'elite' ? 95 : 35);
+      showSubtitle('COMBAT', m.name + ' defeated!', 2.5);
+    }
+    return { ok: true, mobId: m.id, hp: m.hp, alive: m.alive };
+  }
+
+  function startCompetitiveRace(rivalLapSec){
+    const rc = state.race;
+    rc.active = true;
+    rc.rivalLapSec = Number(rivalLapSec || 54.2);
+    rc.result = 'racing';
+    rc.lastPlayerLapSec = null;
+    showSubtitle('RACE START', 'Duel vs ' + rc.rivalName + ' — beat ' + rc.rivalLapSec.toFixed(1) + 's!', 3.0);
+    return { ok: true, active: true, rivalName: rc.rivalName, rivalLapSec: rc.rivalLapSec };
+  }
+
+  function finishRaceLap(playerLapSec){
+    const rc = state.race;
+    const pSec = Math.max(1.0, Number(playerLapSec || 60.0));
+    rc.active = false;
+    rc.lastPlayerLapSec = Number(pSec.toFixed(2));
+    if (pSec <= rc.rivalLapSec) {
+      rc.result = 'won';
+      rc.wins += 1;
+      grantRewards(240, 180);
+      showSubtitle('RACE VICTORY', 'Beat ' + rc.rivalName + ' (' + pSec.toFixed(2) + 's vs ' + rc.rivalLapSec.toFixed(2) + 's)!', 3.6);
+    } else {
+      rc.result = 'lost';
+      rc.losses += 1;
+      showSubtitle('RACE DEFEAT', rc.rivalName + ' beat you by +' + (pSec - rc.rivalLapSec).toFixed(2) + 's! Tune aero & retry.', 3.6);
+    }
+    return { ok: true, result: rc.result, playerLapSec: rc.lastPlayerLapSec, rivalLapSec: rc.rivalLapSec, wins: rc.wins, losses: rc.losses };
+  }
+
+  function runCombatBalanceTrial(mode){
+    // Real deterministic two-way trial exercising actual combat/damage/parry/potion/death/respawn logic
+    const m = String(mode || 'reckless').toLowerCase();
+    respawnPlayer();
+    const b = state.boss;
+    const pl = state.player;
+    b.engaged = true;
+    if (m === 'reckless') {
+      // Ungeared player stands in telegraphs without parrying -> MUST actually die & respawn cleanly!
+      equipGearTier(1);
+      pl.invulnTimer = 0;
+      let hits = 0;
+      let died = false;
+      while (!died && hits < 8) {
+        hits += 1;
+        const r = takePlayerDamage(b.phase >= 2 ? 38 : 28, b.name, true);
+        if (r.died) died = true;
+      }
+      const deathLogged = pl.dead && pl.deathCount > 0 && deathMarkerMesh.visible;
+      const resp = respawnPlayer();
+      return {
+        ok: Boolean(died && deathLogged && resp.ok && !pl.dead && pl.hp === pl.maxHp && b.hp === b.maxHp),
+        mode: 'reckless',
+        hitsToDie: hits,
+        died,
+        deathCount: pl.deathCount,
+        respawnInvulnS: resp.invulnTimer,
+        bossResetAfterWipe: b.hp === b.maxHp && !b.engaged,
+      };
+    }
+    // Skilled parry + dodge + potion trial -> MUST defeat boss within balanced TTK while taking real pressure!
+    equipGearTier(3);
+    pl.invulnTimer = 0;
+    let simSec = 0.0;
+    let parries = 0;
+    let potionsUsed = 0;
+    let lowestHp = pl.hp;
+    const startDefeats = b.defeats;
+    for (let step = 0; step < 36 && b.defeats === startDefeats; step++) {
+      simSec += 2.2;
+      if (step % 3 === 0) {
+        // Player misses 1 minor graze -> takes real damage -> drinks potion when low
+        takePlayerDamage(24, b.name, false);
+        lowestHp = Math.min(lowestHp, pl.hp);
+        if (pl.hp <= Math.round(pl.maxHp * 0.45) && pl.potions > 0) {
+          pl.potionCooldown = 0;
+          if (useHealingPotion().ok) potionsUsed += 1;
+        }
+      } else {
+        // Player reads crimson telegraph and lands Timed Parry + 3-Hit Combo
+        b.attackState = 'telegraph';
+        triggerTimedParry();
+        parries += 1;
+        takePlayerDamage(28, b.name, true); // negated by parryActiveTimer!
+      }
+      triggerComboAttack();
+      triggerComboAttack();
+      triggerComboAttack();
+    }
+    const won = b.defeats > startDefeats;
+    return {
+      ok: Boolean(won && !pl.dead && parries >= 2 && simSec >= 6.0 && simSec <= 120.0),
+      mode: 'skilled',
+      won,
+      ttkSec: Number(simSec.toFixed(1)),
+      parries,
+      potionsUsed,
+      lowestHp,
+      maxHp: pl.maxHp,
+      bossDefeats: b.defeats,
+    };
   }
 
   // ── #1 Combat API: Lock-On, 3-Hit Combo, Timed Parry, Status Effects ──
@@ -1431,7 +1752,7 @@ export function initAaaGameplaySystems(ctx){
     state.combat.comboStep = (state.combat.comboTimer > 0 && state.combat.comboStep < 3) ? (state.combat.comboStep + 1) : 1;
     state.combat.comboTimer = 1.6;
     const mults = [1.0, 1.25, 1.75];
-    const baseDmg = 28 * mults[state.combat.comboStep - 1] * stats.damageMult * (state.boss.stunnedTimer > 0 ? 1.5 : 1.0);
+    const baseDmg = 28 * mults[state.combat.comboStep - 1] * stats.damageMult * (state.player.weaponMult || 1.0) * (state.boss.stunnedTimer > 0 ? 1.5 : 1.0);
     const dmg = Math.round(baseDmg);
     state.combat.lastHitDamage = dmg;
     state.boss.engaged = true;
@@ -2051,6 +2372,9 @@ export function initAaaGameplaySystems(ctx){
     else if (e.code === kb.accessibility) { toggleModal('access'); }
     else if (e.code === kb.saveMenu) { toggleModal('saves'); }
     else if (e.code === kb.dialogue) { openDialogue('lead_contact'); }
+    else if (e.code === 'KeyQ') { useHealingPotion(); }
+    else if (e.code === 'KeyC') { toggleCrouch(); }
+    else if (e.code === 'ShiftLeft') { triggerDodgeRoll(); }
     else if (e.code === 'Space') { state.traversal.spaceHeld = true; }
   };
   const onKeyUp = (e) => {
@@ -2154,6 +2478,17 @@ export function initAaaGameplaySystems(ctx){
     triggerTimedParry,
     applyStatusEffect,
     damageBoss,
+    takePlayerDamage,
+    triggerPlayerDeath,
+    respawnPlayer,
+    useHealingPotion,
+    triggerDodgeRoll,
+    equipGearTier,
+    toggleCrouch,
+    damageMob,
+    startCompetitiveRace,
+    finishRaceLap,
+    runCombatBalanceTrial,
     openDialogue,
     chooseDialogueOption,
     closeDialogue,
@@ -2190,6 +2525,10 @@ export function initAaaGameplaySystems(ctx){
       xp: state.xp,
       gold: state.gold,
       combat: { ...state.combat, statusCount: state.combat.statusEffects.length },
+      player: { ...state.player },
+      stealth: { ...state.stealth },
+      mobs: state.mobs.map(m => ({ id: m.id, name: m.name, hp: m.hp, maxHp: m.maxHp, alertState: m.alertState, alive: m.alive })),
+      race: { ...state.race },
       dialogue: { open: state.dialogue.open, historyLen: state.dialogue.history.length, subtitleActive: state.dialogue.subtitle.timer > 0 },
       quests: { activeId: state.quests.activeId, count: state.quests.list.length, stage: (_getActiveQuest() || {}).stage || 0, wayfindingMotes: wayMotes.length },
       boss: { id: state.boss.id, hp: state.boss.hp, maxHp: state.boss.maxHp, phase: state.boss.phase, stagger: state.boss.stagger, stunned: state.boss.stunnedTimer > 0 },
@@ -2275,12 +2614,21 @@ export function updateAaaGameplaySystems(dt, elapsed, frameState){
   }
   inn.wayMotes.mesh.instanceMatrix.needsUpdate = true;
 
-  // #4 Multi-Phase Boss Attack & Telegraph State Machine
+  // #4 Multi-Phase Boss Attack, Counter-Strike & Player Survival Tick
+  const pl = s.player;
+  if (pl.invulnTimer > 0) pl.invulnTimer = Math.max(0, pl.invulnTimer - safeDt);
+  if (pl.dodgeIframes > 0) pl.dodgeIframes = Math.max(0, pl.dodgeIframes - safeDt);
+  if (pl.potionCooldown > 0) pl.potionCooldown = Math.max(0, pl.potionCooldown - safeDt);
+  if (pl.dead) {
+    pl.respawnTimer = Math.max(0, pl.respawnTimer - safeDt);
+    if (pl.respawnTimer <= 0) _aaa.respawnPlayer();
+  }
+
   const b = s.boss;
   if (b.stunnedTimer > 0) {
     b.stunnedTimer = Math.max(0, b.stunnedTimer - safeDt);
     if (b.stunnedTimer === 0) b.attackState = 'idle';
-  } else if (b.engaged) {
+  } else if (b.engaged && !pl.dead) {
     b.attackTimer -= safeDt;
     if (b.attackState === 'idle' && b.attackTimer <= 0) {
       b.attackState = 'telegraph';
@@ -2294,8 +2642,50 @@ export function updateAaaGameplaySystems(dt, elapsed, frameState){
         b.attackState = 'idle';
         b.attackTimer = b.phase >= 2 ? 2.2 : 3.2;
         inn.bossTelegraphRing.visible = false;
+        const distToBoss = Math.hypot(px - b.x, pz - b.z);
+        if (distToBoss <= 11.5) {
+          _aaa.takePlayerDamage(b.phase >= 2 ? 38 : 28, b.name, true);
+        }
       }
     }
+  }
+
+  // #4B Patrol Mobs: Vision-Cone Stealth Detection, Aggro Chase & Melee Counter-Attacks
+  let maxAlert = 0;
+  for (let i = 0; i < s.mobs.length; i++) {
+    const m = s.mobs[i];
+    if (!m.alive) {
+      m.respawnTimer = Math.max(0, m.respawnTimer - safeDt);
+      if (m.respawnTimer <= 0) { m.alive = true; m.hp = m.maxHp; m.x = m.homeX; m.z = m.homeZ; m.alertState = 'patrol'; }
+      continue;
+    }
+    if (pl.dead) continue;
+    const dist = Math.hypot(px - m.x, pz - m.z);
+    const effRange = s.stealth.crouched ? (m.aggroRange * 0.45) : m.aggroRange;
+    if (dist <= effRange) {
+      s.stealth.alertLevel = Math.min(100, s.stealth.alertLevel + safeDt * (s.stealth.crouched ? 24 : 58));
+      m.alertState = s.stealth.alertLevel >= 100 ? 'combat' : 'suspicious';
+      if (m.alertState === 'combat' && s.stealth.status !== 'spotted') {
+        s.stealth.status = 'spotted';
+        s.stealth.detectedCount += 1;
+      }
+    } else if (dist > m.leashRange) {
+      m.alertState = 'patrol';
+    }
+    if (m.alertState === 'combat') {
+      maxAlert = 100;
+      m.attackCd = Math.max(0, m.attackCd - safeDt);
+      if (dist <= 4.2 && m.attackCd <= 0) {
+        m.attackCd = 2.4;
+        _aaa.takePlayerDamage(m.damage, m.name, false);
+      }
+    } else if (m.alertState === 'suspicious') {
+      maxAlert = Math.max(maxAlert, s.stealth.alertLevel);
+    }
+  }
+  if (maxAlert === 0 && s.stealth.alertLevel > 0) {
+    s.stealth.alertLevel = Math.max(0, s.stealth.alertLevel - safeDt * 18);
+    s.stealth.status = s.stealth.alertLevel > 25 ? 'suspicious' : 'hidden';
   }
 
   // #6 Fog-of-War exploration reveal
