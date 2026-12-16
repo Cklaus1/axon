@@ -553,16 +553,18 @@ def _vlm_chat_retry(
     vlm_lock: threading.Lock,
     attempts: int = 3,
     timeout_s: float = 60.0,
+    require_json: bool = True,
 ) -> tuple[int, dict[str, Any]]:
-    """POST a VLM chat payload with retries + backoff so a transient failure never
-    blanks out a world's score/voice during 8-thread parallel runs."""
+    """POST a VLM chat payload with retries + backoff so a transient or truncated-JSON
+    response never blanks out a world's score/voice during 8-thread parallel runs."""
     st, resp = 0, {}
     for attempt in range(max(1, attempts)):
         with vlm_lock:
             st, resp = _http_post_json(f"{ROUTER_BASE}/v1/chat/completions", payload, timeout_s=timeout_s)
         content = str(((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip() if st == 200 else ""
         if st == 200 and len(content) >= 12:
-            return st, resp
+            if not require_json or bool(_parse_json_from_text(content)):
+                return st, resp
         if attempt < attempts - 1:
             time.sleep(1.5 * (attempt + 1))
     return st, resp
@@ -913,7 +915,7 @@ def _evaluate_world_with_mel_and_council(
         {
             "model": "fusen-local",
             "temperature": 0.45,
-            "max_tokens": 520,
+            "max_tokens": 950,
             "messages": [
                 {"role": "system", "content": "You are Mel, an honest, perceptive AAA game playtester. Return valid JSON only."},
                 {
@@ -927,7 +929,8 @@ def _evaluate_world_with_mel_and_council(
         },
         vlm_lock,
         attempts=3,
-        timeout_s=60.0,
+        timeout_s=75.0,
+        require_json=True,
     )
     mel_raw = str(((resp_mel.get("choices") or [{}])[0].get("message") or {}).get("content", "")) if st_mel == 200 else ""
     mel_parsed = _parse_json_from_text(mel_raw)
@@ -947,7 +950,7 @@ def _evaluate_world_with_mel_and_council(
         {
             "model": "fusen-local",
             "temperature": 0.15,
-            "max_tokens": 360,
+            "max_tokens": 560,
             "messages": [
                 {"role": "system", "content": "You are a strict AAA WorldBench Art Director Judge. Return valid JSON only."},
                 {
@@ -962,6 +965,7 @@ def _evaluate_world_with_mel_and_council(
         vlm_lock,
         attempts=3,
         timeout_s=60.0,
+        require_json=True,
     )
     c1_raw = str(((resp_c1.get("choices") or [{}])[0].get("message") or {}).get("content", "")) if st_c1 == 200 else ""
     c1_parsed = _parse_json_from_text(c1_raw)
@@ -985,7 +989,7 @@ def _evaluate_world_with_mel_and_council(
         {
             "model": "fusen-local",
             "temperature": 0.40,
-            "max_tokens": 320,
+            "max_tokens": 560,
             "messages": [
                 {"role": "system", "content": "You are a strict Blockbuster Gameplay & Joy Council Judge. Return valid JSON only."},
                 {
@@ -1000,6 +1004,7 @@ def _evaluate_world_with_mel_and_council(
         vlm_lock,
         attempts=3,
         timeout_s=60.0,
+        require_json=True,
     )
     c3_raw = str(((resp_c3.get("choices") or [{}])[0].get("message") or {}).get("content", "")) if st_c3 == 200 else ""
     c3_parsed = _parse_json_from_text(c3_raw)
