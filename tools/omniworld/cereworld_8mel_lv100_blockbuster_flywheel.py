@@ -548,6 +548,26 @@ class Lv100FlywheelStore:
             )
 
 
+def _vlm_chat_retry(
+    payload: dict[str, Any],
+    vlm_lock: threading.Lock,
+    attempts: int = 3,
+    timeout_s: float = 60.0,
+) -> tuple[int, dict[str, Any]]:
+    """POST a VLM chat payload with retries + backoff so a transient failure never
+    blanks out a world's score/voice during 8-thread parallel runs."""
+    st, resp = 0, {}
+    for attempt in range(max(1, attempts)):
+        with vlm_lock:
+            st, resp = _http_post_json(f"{ROUTER_BASE}/v1/chat/completions", payload, timeout_s=timeout_s)
+        content = str(((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip() if st == 200 else ""
+        if st == 200 and len(content) >= 12:
+            return st, resp
+        if attempt < attempts - 1:
+            time.sleep(1.5 * (attempt + 1))
+    return st, resp
+
+
 def _probe_live_chrome_with_hud_check(world_id: str, out_dir: Path) -> dict[str, Any]:
     """Run live headless Chrome capture + check DOM HUD quest text against biome identity."""
     last_exc: Exception | None = None
@@ -580,6 +600,38 @@ def _probe_live_chrome_with_hud_check(world_id: str, out_dir: Path) -> dict[str,
                 if ready is True:
                     break
             time.sleep(1.2)
+            # Measure real DOM HUD overlaps via getBoundingClientRect across visible HUD elements.
+            overlaps_res = cdp.call(
+                "Runtime.evaluate",
+                {
+                    "expression": (
+                        "(() => {"
+                        "  const sels = '#cereAaaQuestTracker, #cereAaaDock, #cereAaaInteractPrompt, #cere-aaa-compass, #cere-aaa-drift-bar, #cereAaaCombatHud';"
+                        "  const rects = [];"
+                        "  document.querySelectorAll(sels).forEach(el => {"
+                        "    const st = window.getComputedStyle(el);"
+                        "    const r = el.getBoundingClientRect();"
+                        "    if (st.visibility !== 'hidden' && st.display !== 'none' && r.width > 0 && r.height > 0) {"
+                        "      rects.push({x: r.left, y: r.top, w: r.width, h: r.height});"
+                        "    }"
+                        "  });"
+                        "  let overlaps = 0;"
+                        "  for (let i = 0; i < rects.length; i++) {"
+                        "    for (let j = i + 1; j < rects.length; j++) {"
+                        "      const a = rects[i], b = rects[j];"
+                        "      const ox = Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x);"
+                        "      const oy = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);"
+                        "      if (ox > 4 && oy > 4) overlaps++;"
+                        "    }"
+                        "  }"
+                        "  return { dom_hud_overlaps: overlaps };"
+                        "})()"
+                    ),
+                    "returnByValue": True,
+                },
+            )
+            oval = ((overlaps_res or {}).get("result") or {}).get("value") or {}
+            chrome_res["dom_hud_overlaps"] = int(oval.get("dom_hud_overlaps") or 0)
             hud_res = cdp.call(
                 "Runtime.evaluate",
                 {
@@ -839,8 +891,10 @@ def _evaluate_world_with_mel_and_council(
         f"arrival_luma={luma} (target {lo_luma}-{hi_luma}), hud_biome_match={hud_ok}, hud_text='{chrome_res.get('hud_quest_text', '')[:120]}', "
         f"paragon_lv100_vfx={chrome_res.get('has_paragon_vfx')}, AAA_map_laws_pass={g53_pass} (rho_diff={g53_metrics.get('spearman_rho_difficulty')}, "
         f"neg_space={g53_metrics.get('negative_space_ratio')}, meso_occlusion={g53_metrics.get('meso_occlusion_ratio')}), "
+        f"dom_hud_overlaps={chrome_res.get('dom_hud_overlaps', 0)}, "
         f"human_tom_peak_surprise={tom_summary.get('peak_surprise')}. "
         f"HONEST BALANCED CRITIQUE: Report 1-3 concrete visual, HUD, audio, or pacing observations grounded in what you actually see and hear (list real P0/P1 defects if present, or 1-2 concrete polish suggestions on strong worlds — never invent fake flaws just to penalize a polished world). Tag every item in defects with its concrete subsystem name (e.g. HUD, audio/music, foley, lighting, water, combat, quest, pacing, texture, camera, or collision). Anchor joy_awe_0_10 honestly to pixel_taste_v4 ({c2_score}/10), BGM ({bgm_sc}/10), Foley ({foley_sc}/10), and persona fit ({', '.join(persona.focus_areas)}): worlds with pixel_taste_v4 >= 9.0, crisp uncluttered HUD, and zero hard defects should score 8.7-9.4; worlds with pixel_taste_v4 < 9.0 or visible polish gaps should score 7.6-8.3 so strong and weaker worlds clearly separate. "
+        "Write mel_inner_voice STRICTLY in vivid first-person human player prose. NEVER recite developer telemetry numbers like '351 meshes', 'luma', 'dBFS', '12/12 features', or OpenCV 'body_XX' pixel-contour boxes. Trust the real DOM dom_hud_overlaps count for actual HUD overlaps. "
         "Look closely at the actual rendered pixels and heard audio! Be honest like a real player: "
         "Does this world's 3D architecture, lighting, water, props, music, and HUD genuinely deliver a cohesive AAA experience? "
         "FORBIDDEN in ab_title_suggestion: reviewer buzzwords like 'masterpiece', 'visual', 'odyssey', 'journey', 'aesthetic', 'harmony', 'testament', 'tranquil'. "
@@ -855,26 +909,26 @@ def _evaluate_world_with_mel_and_council(
         f"ANTI-ANCHORING: Avoid defaulting to 8.5 — score honestly to 0.1 precision weighted by THIS persona's focus ({', '.join(persona.focus_areas)}), "
         f"heard BGM={bgm_sc}/10 & Foley={foley_sc}/10, and the actual visual/HUD craft in these pixels."
     )
-    with vlm_lock:
-        st_mel, resp_mel = _http_post_json(
-            f"{ROUTER_BASE}/v1/chat/completions",
-            {
-                "model": "fusen-local",
-                "temperature": 0.45,
-                "max_tokens": 520,
-                "messages": [
-                    {"role": "system", "content": "You are Mel, an honest, perceptive AAA game playtester. Return valid JSON only."},
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": mel_prompt},
-                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_sheet}"}},
-                        ],
-                    },
-                ],
-            },
-            timeout_s=55.0,
-        )
+    st_mel, resp_mel = _vlm_chat_retry(
+        {
+            "model": "fusen-local",
+            "temperature": 0.45,
+            "max_tokens": 520,
+            "messages": [
+                {"role": "system", "content": "You are Mel, an honest, perceptive AAA game playtester. Return valid JSON only."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": mel_prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_sheet}"}},
+                    ],
+                },
+            ],
+        },
+        vlm_lock,
+        attempts=3,
+        timeout_s=60.0,
+    )
     mel_raw = str(((resp_mel.get("choices") or [{}])[0].get("message") or {}).get("content", "")) if st_mel == 200 else ""
     mel_parsed = _parse_json_from_text(mel_raw)
 
@@ -889,26 +943,26 @@ def _evaluate_world_with_mel_and_council(
         'Return ONLY valid JSON: {"minor_polish_items": ["...", "..."], "p0_p1_defects": [], "score_0_10": <float 0.0-10.0>, "verdict": "APPROVE", "notes": "..."}'
         "Scoring rubric (anti-sycophancy): <=5.5 if empty/broken; 7.5-8.4 if noticeable HUD/water/lighting flaws; 8.5-9.0 for strong AAA with minor polish items; 9.1-9.5 ONLY if spotless across sky, water, HUD, and sculpted depth."
     )
-    with vlm_lock:
-        st_c1, resp_c1 = _http_post_json(
-            f"{ROUTER_BASE}/v1/chat/completions",
-            {
-                "model": "fusen-local",
-                "temperature": 0.15,
-                "max_tokens": 360,
-                "messages": [
-                    {"role": "system", "content": "You are a strict AAA WorldBench Art Director Judge. Return valid JSON only."},
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": c1_prompt},
-                            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_arrival}"}},
-                        ],
-                    },
-                ],
-            },
-            timeout_s=55.0,
-        )
+    st_c1, resp_c1 = _vlm_chat_retry(
+        {
+            "model": "fusen-local",
+            "temperature": 0.15,
+            "max_tokens": 360,
+            "messages": [
+                {"role": "system", "content": "You are a strict AAA WorldBench Art Director Judge. Return valid JSON only."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": c1_prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64_arrival}"}},
+                    ],
+                },
+            ],
+        },
+        vlm_lock,
+        attempts=3,
+        timeout_s=60.0,
+    )
     c1_raw = str(((resp_c1.get("choices") or [{}])[0].get("message") or {}).get("content", "")) if st_c1 == 200 else ""
     c1_parsed = _parse_json_from_text(c1_raw)
     c1_score = _extract_score_0_10(c1_raw, ("score_0_10", "score"))
@@ -927,26 +981,26 @@ def _evaluate_world_with_mel_and_council(
         "Scoring rubric: <=6.0 if broken; 6.8-8.8 for strong worlds with HUD/audio/pacing polish gaps; 9.0-9.6 ONLY when pixel_taste_v4 (>=9.0), gameplay, HUD, audio, and Lv.1-100 pacing all shine. "
         "ANTI-ANCHORING: NEVER default to 8.5 — differentiate worlds honestly to 0.1 precision based on pixel_taste_v4, BGM/foley craft, ToM pacing curve, and defect count."
     )
-    with vlm_lock:
-        st_c3, resp_c3 = _http_post_json(
-            f"{ROUTER_BASE}/v1/chat/completions",
-            {
-                "model": "fusen-local",
-                "temperature": 0.40,
-                "max_tokens": 320,
-                "messages": [
-                    {"role": "system", "content": "You are a strict Blockbuster Gameplay & Joy Council Judge. Return valid JSON only."},
-                    {
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": c3_prompt},
-                            {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_sheet}"}},
-                        ],
-                    },
-                ],
-            },
-            timeout_s=50.0,
-        )
+    st_c3, resp_c3 = _vlm_chat_retry(
+        {
+            "model": "fusen-local",
+            "temperature": 0.40,
+            "max_tokens": 320,
+            "messages": [
+                {"role": "system", "content": "You are a strict Blockbuster Gameplay & Joy Council Judge. Return valid JSON only."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": c3_prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64_sheet}"}},
+                    ],
+                },
+            ],
+        },
+        vlm_lock,
+        attempts=3,
+        timeout_s=60.0,
+    )
     c3_raw = str(((resp_c3.get("choices") or [{}])[0].get("message") or {}).get("content", "")) if st_c3 == 200 else ""
     c3_parsed = _parse_json_from_text(c3_raw)
     c3_score = _extract_score_0_10(c3_raw, ("score_0_10", "score"))

@@ -175,6 +175,7 @@ def build_blind_mode_prompt(world_id: str, audio_mood: str) -> str:
         "1) Where would you naturally walk first just from visual landmarks? "
         "2) What objects/doors/characters look immediately interactable vs. confusing or dead? "
         "3) Is anything in the UI, lighting, or layout unclear without instructions? "
+        "Ignore any synthetic contour box IDs like body_XX; critique only real visible game UI and 3D world affordances. "
         "Return ONLY valid JSON: "
         '{"blind_first_action": "...", "blind_affordance_clarity_0_10": <float 0-10>, '
         '"blind_joy_0_10": <float 0-10>, "blind_confusion_flags": ["..."], "blind_inner_voice": "..."}'
@@ -226,10 +227,16 @@ def run_blind_mode_audit(world_id: str, frame_png_bytes: bytes, audio_mood: str 
         if attempt < 2:
             time.sleep(2.0)
 
+    def _norm_0_10(val: float) -> float:
+        """Normalize a 0..1 fractional VLM score to the 0..10 scale (0.7 -> 7.0)."""
+        if 0.0 < val <= 1.0:
+            val = val * 10.0
+        return val
+
     raw = str(((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "") if st == 200 else ""
     parsed = _parse_json_loose(raw)
-    clarity = float(parsed.get("blind_affordance_clarity_0_10") or 0.0)
-    joy = float(parsed.get("blind_joy_0_10") or 0.0)
+    clarity = _norm_0_10(float(parsed.get("blind_affordance_clarity_0_10") or 0.0))
+    joy = _norm_0_10(float(parsed.get("blind_joy_0_10") or 0.0))
     voice = str(parsed.get("blind_inner_voice") or raw[:200]).strip()
     return {
         "ok": bool(st == 200 and zero_tel_ok and len(voice) >= 12),
