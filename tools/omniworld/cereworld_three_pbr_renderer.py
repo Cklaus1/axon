@@ -2742,7 +2742,7 @@ if (_initWorldId === 'zen_sanctuary') { target = [0, 3.6, -6]; goalTarget = [0, 
 // Blockbuster Wave 5: cinematic eye-level hero arrival framing showcasing sculpted architecture, trees & skylines
 if (_initWorldId === 'neon_harbor') { target = [-0.6, 3.2, -13.5]; goalTarget = [-0.6, 3.2, -13.5]; dist = 16.0; pitch = 0.09; yaw = 0.08; }
 if (_initWorldId === 'founders_campus') { target = [0.0, 3.6, -11.5]; goalTarget = [0.0, 3.6, -11.5]; dist = 17.5; pitch = 0.14; yaw = 0.08; }
-if (_initWorldId === 'chat_sandbox') { target = [0.0, 3.5, -10.5]; goalTarget = [0.0, 3.5, -10.5]; dist = 19.0; pitch = 0.14; yaw = 0.15; }
+if (_initWorldId === 'chat_sandbox') { target = [-2.0, 3.3, -10.5]; goalTarget = [-2.0, 3.3, -10.5]; dist = 19.0; pitch = 0.14; yaw = 0.15; }
 // Wave 33B: Playable 3D Taste Arena Gallery Stage (360-degree rotating pedestals for 1, 2, or 4 options + Soundtrack Duel!)
 if (_initWorldId === 'taste_arena') {
   target = [0.0, 3.6, -12.0]; goalTarget = [0.0, 3.6, -12.0]; dist = 16.5; pitch = 0.12; yaw = 0.08;
@@ -4008,6 +4008,11 @@ window.addEventListener('pointerup', (e) => {
         if (cur.userData?.lootDrop) { window.pickupLootBeam3D(cur.userData.lootDrop); return; }
         if (cur.userData?.rpgObj) { window.rpgInteract(cur.userData.rpgObj.object_id); return; }
         if (cur.userData?.rpgEnemy) { window.rpgFight(cur.userData.rpgEnemy.enemy_id, 'aether_slash'); return; }
+        if (cur.userData?.wave2 && (cur.userData.assetKind === 'npc' || cur.userData.assetKind === 'boss')) {
+          if (cur.userData.assetKind === 'boss') { window.rpgFight && window.rpgFight('sanctum_wraith', 'aether_slash'); }
+          else if (window.rpgInteractNearest) { window.rpgInteractNearest(); }
+          return;
+        }
         if (cur.userData?.spawnEnt) {
           const ent = cur.userData.spawnEnt;
           if (editMode) { selectedObj = ent; updateEditHud(); return; }
@@ -4050,7 +4055,76 @@ window.addEventListener('pointermove', (e) => {
     syncStudioGizmo();
     return;
   }
-  if (!dragging) return;
+  if (!dragging) {
+    // Interactive 3D mouse-over emissive rim-glow + cursor:pointer + floating tooltip pill (throttled ~18Hz)
+    const nowH = performance.now();
+    if (e.target === C && (!window._cereHoverLastMs || nowH - window._cereHoverLastMs > 55)) {
+      window._cereHoverLastMs = nowH;
+      pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
+      pointer.y = -(e.clientY / window.innerHeight) * 2 + 1;
+      raycaster.setFromCamera(pointer, camera);
+      const hits = raycaster.intersectObjects(scene.children, true);
+      let hitRoot = null, hitLabel = '';
+      for (const h of hits) {
+        let cur = h.object;
+        while (cur) {
+          if (cur.userData?.livingNpc) { hitRoot = cur; hitLabel = 'Click / [E] Talk · ' + (cur.userData.livingNpc.name || 'NPC'); break; }
+          if (cur.userData?.lootDrop) { hitRoot = cur; hitLabel = 'Click / [E] Collect Loot'; break; }
+          if (cur.userData?.rpgObj) { hitRoot = cur; hitLabel = 'Click / [E] ' + (cur.userData.rpgObj.name || cur.userData.rpgObj.object_id || 'Interact'); break; }
+          if (cur.userData?.rpgEnemy) { hitRoot = cur; hitLabel = 'Click Attack · ' + (cur.userData.rpgEnemy.name || 'Enemy'); break; }
+          if (cur.userData?.wave2 && (cur.userData.assetKind === 'npc' || cur.userData.assetKind === 'boss' || cur.userData.assetKind === 'vehicle')) {
+            hitRoot = cur;
+            hitLabel = (cur.userData.assetKind === 'boss' ? 'Click Fight · ' : cur.userData.assetKind === 'vehicle' ? 'Click Drive · ' : 'Click / [E] Talk · ') + (cur.userData.label || 'Interact');
+            break;
+          }
+          if (cur.userData?.spawnEnt && (cur.userData.spawnEnt.archKind === 'car' || cur.userData.spawnEnt.archKind === 'boat')) {
+            hitRoot = cur; hitLabel = 'Click / [E] Drive ' + (cur.userData.spawnEnt.name || 'Vehicle'); break;
+          }
+          cur = cur.parent;
+        }
+        if (hitRoot) break;
+      }
+      if (window._cereHoverRoot !== hitRoot) {
+        if (window._cereHoverMats) {
+          for (const [m, origHex, origInt] of window._cereHoverMats) {
+            if (m && m.emissive) { m.emissive.setHex(origHex); m.emissiveIntensity = origInt; }
+          }
+          window._cereHoverMats = null;
+        }
+        window._cereHoverRoot = hitRoot;
+        if (hitRoot) {
+          const saved = [];
+          hitRoot.traverse((o) => {
+            if (!o.isMesh || !o.material) return;
+            const ms = Array.isArray(o.material) ? o.material : [o.material];
+            for (const m of ms) {
+              if (m && m.emissive) {
+                saved.push([m, m.emissive.getHex(), m.emissiveIntensity || 0]);
+                m.emissive.setHex(0x38bdf8);
+                m.emissiveIntensity = Math.max(0.55, (m.emissiveIntensity || 0) + 0.35);
+              }
+            }
+          });
+          window._cereHoverMats = saved;
+        }
+      }
+      let tip = document.getElementById('cereHoverTip');
+      if (!tip && hitLabel) {
+        tip = document.createElement('div');
+        tip.id = 'cereHoverTip';
+        tip.style.cssText = 'position:fixed;pointer-events:none;z-index:45;padding:4px 10px;border-radius:999px;background:rgba(6,12,24,0.92);border:1px solid rgba(56,189,248,0.65);color:#f8fafc;font:600 11.5px/1.2 system-ui,sans-serif;box-shadow:0 4px 14px rgba(0,0,0,0.55);display:none;white-space:nowrap;';
+        document.body.appendChild(tip);
+      }
+      if (hitLabel) {
+        C.style.cursor = 'pointer';
+        if (tip) { tip.textContent = hitLabel; tip.style.left = (e.clientX + 14) + 'px'; tip.style.top = (e.clientY - 12) + 'px'; tip.style.display = 'block'; }
+      } else {
+        C.style.cursor = '';
+        if (tip) tip.style.display = 'none';
+      }
+    }
+    return;
+  }
   yaw -= (e.clientX - lx) * 0.0065;
   pitch = Math.max(0.06, Math.min(1.15, pitch + (e.clientY - ly) * 0.0055));
   lx = e.clientX; ly = e.clientY;
@@ -5804,11 +5878,54 @@ function _clearWave2Glbs(){
   _wave2SkinnedUrls.clear();
 }
 
+function _createDiegeticNameplate(label, kind){
+  try {
+    const cvs = document.createElement('canvas');
+    cvs.width = 384; cvs.height = 68;
+    const g = cvs.getContext('2d');
+    if (!g) return null;
+    const isBoss = kind === 'boss';
+    const isSign = kind === 'sign';
+    const text = isBoss ? ('BOSS · ' + label) : isSign ? label : (label + ' · [E]');
+    g.font = '700 22px system-ui, -apple-system, sans-serif';
+    const tw = Math.min(332, Math.ceil(g.measureText(text).width));
+    const pw = tw + 44, px = (384 - pw) * 0.5, py = 12, ph = 44, r = 22;
+    g.fillStyle = isSign ? 'rgba(28,14,8,0.86)' : 'rgba(6,12,24,0.82)';
+    g.strokeStyle = isBoss ? 'rgba(239,68,68,0.85)' : isSign ? 'rgba(251,191,36,0.90)' : 'rgba(34,211,238,0.75)';
+    g.lineWidth = 2.5;
+    g.beginPath();
+    g.moveTo(px + r, py); g.lineTo(px + pw - r, py); g.quadraticCurveTo(px + pw, py, px + pw, py + r);
+    g.lineTo(px + pw, py + ph - r); g.quadraticCurveTo(px + pw, py + ph, px + pw - r, py + ph);
+    g.lineTo(px + r, py + ph); g.quadraticCurveTo(px, py + ph, px, py + ph - r);
+    g.lineTo(px, py + r); g.quadraticCurveTo(px, py, px + r, py); g.closePath();
+    g.fill(); g.stroke();
+    g.fillStyle = isBoss ? '#ef4444' : isSign ? '#fbbf24' : '#22d3ee';
+    g.beginPath(); g.arc(px + 18, py + ph * 0.5, 5.5, 0, Math.PI * 2); g.fill();
+    g.fillStyle = isSign ? '#fef3c7' : '#f8fafc';
+    g.textAlign = 'left'; g.textBaseline = 'middle';
+    g.fillText(text, px + 32, py + ph * 0.5 + 1, 320);
+    const tex = new THREE.CanvasTexture(cvs);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: true, depthWrite: false }));
+    sp.scale.set(isSign ? 3.8 : 2.35, isSign ? 0.68 : 0.42, 1);
+    sp.userData.isUtilitySurface = true;
+    return sp;
+  } catch (e) { return null; }
+}
+
 function _mountWave2GlbForWorld(worldId){
   _clearWave2Glbs();
   const gen = _wave2MountGen;
   const list = _WAVE2_GLB_MOUNTS[worldId];
   if (!Array.isArray(list)) return;
+  if (worldId === 'neon_harbor') {
+    const ramenSign = _createDiegeticNameplate('Kuro Midnight Ramen · [E] Eat', 'sign');
+    if (ramenSign) {
+      ramenSign.position.set(-9.5, 4.9, -10.5);
+      ramenSign.name = 'NeonHarbor_KuroRamenSign';
+      _wave2GlbGroup.add(ramenSign);
+    }
+  }
   list.forEach((spec, idx) => {
     const url = '/v1/media/files/' + spec.glb + '?v=' + _GLB_VER;
     const x = spec.pos[0], y = spec.pos[1], z = spec.pos[2];
@@ -5820,6 +5937,13 @@ function _mountWave2GlbForWorld(worldId){
     if (spec.rotX) holder.rotation.x = spec.rotX;
     holder.userData.label = spec.label || spec.glb;
     holder.userData.wave2 = true;
+    if (spec.kind === 'npc' || spec.kind === 'boss') {
+      const np = _createDiegeticNameplate(holder.userData.label, spec.kind);
+      if (np) {
+        np.position.set(0, (Number(spec.targetHeight) || 1.8) + 0.42, 0);
+        holder.add(np);
+      }
+    }
     if (spec.strolling) {
       holder.userData.strolling = true;
       holder.userData.baseX = x; holder.userData.baseZ = z;
@@ -8205,13 +8329,15 @@ function animate(now){
       fov: Number(camera.fov.toFixed(1)),
       driving: !!drivingEnt
     });
-    // Smooth arcade chase camera behind rear bumper with cornering drift lag
-    const wantYaw = drivingEnt.rotY + Math.PI;
-    let dYaw = wantYaw - yaw;
-    while (dYaw > Math.PI) dYaw -= Math.PI * 2;
-    while (dYaw < -Math.PI) dYaw += Math.PI * 2;
-    yaw += dYaw * Math.min(1, dt * 2.4);
-    goalTarget = [drivingEnt.x, carY + 1.35, drivingEnt.z];
+    // Smooth arcade chase camera behind rear bumper with cornering drift lag (respecting showcase/vista overrides)
+    if (!window.__cereCameraOverrideUntil || performance.now() > window.__cereCameraOverrideUntil) {
+      const wantYaw = drivingEnt.rotY + Math.PI;
+      let dYaw = wantYaw - yaw;
+      while (dYaw > Math.PI) dYaw -= Math.PI * 2;
+      while (dYaw < -Math.PI) dYaw += Math.PI * 2;
+      yaw += dYaw * Math.min(1, dt * 2.4);
+      goalTarget = [drivingEnt.x, carY + 1.35, drivingEnt.z];
+    }
     // Vivid dual-tailpipe additive nitro exhaust streams at speed (no static grey cones!)
     if (Math.abs(driveSpeed) > 3.2 && Math.floor(tSec * 16) !== Math.floor((tSec - dt) * 16)) {
       const bX = -Math.sin(drivingEnt.rotY) * 2.15, bZ = -Math.cos(drivingEnt.rotY) * 2.15;
@@ -11822,7 +11948,7 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       if (_lounge.card) return _lounge.card;
       var el = document.createElement('div');
       el.id = 'cereFriendsLoungeCard';
-      el.style.cssText = 'display:none;position:fixed;right:16px;bottom:16px;width:340px;max-height:65vh;overflow:auto;z-index:9560;background:rgba(15,23,42,0.96);border:1px solid rgba(56,189,248,0.4);border-radius:14px;padding:14px;color:#f8fafc;font-family:system-ui,sans-serif;box-shadow:0 16px 40px rgba(0,0,0,0.5);';
+      el.style.cssText = 'display:none;position:fixed;right:12px;bottom:12px;width:288px;max-height:46vh;overflow:auto;z-index:9560;background:rgba(15,23,42,0.94);border:1px solid rgba(56,189,248,0.4);border-radius:14px;padding:10px 12px;color:#f8fafc;font-family:system-ui,sans-serif;box-shadow:0 14px 34px rgba(0,0,0,0.48);';
       document.body.appendChild(el);
       _lounge.card = el;
       _renderLounge();
@@ -13782,9 +13908,20 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
 
     const focusShowcase = () => {
       if (!manifest) return false;
+      window.__cereCameraOverrideUntil = performance.now() + 8000;
       const o = manifest.arrival_origin || [0, 0, 0];
       const gy = (typeof groundHeightAt === 'function') ? groundHeightAt(o[0], o[2] - 12) : 0;
       if (typeof autoOrbit !== 'undefined') autoOrbit = false;
+      if (_CERE_WID === 'sunset_speedway') {
+        const cx = (typeof drivingEnt !== 'undefined' && drivingEnt) ? drivingEnt.x : 0;
+        const cz = (typeof drivingEnt !== 'undefined' && drivingEnt) ? drivingEnt.z : -14;
+        if (typeof goalTarget !== 'undefined') goalTarget = [cx - 6.0, gy + 3.0, cz - 10.0];
+        if (typeof target !== 'undefined') target = [cx - 6.0, gy + 3.0, cz - 10.0];
+        if (typeof yaw !== 'undefined') yaw = -0.85;
+        if (typeof pitch !== 'undefined') pitch = 0.28;
+        if (typeof dist !== 'undefined') dist = 24.0;
+        return true;
+      }
       if (typeof goalTarget !== 'undefined') goalTarget = [o[0] - 4.0, gy + 2.4, o[2] - 14.0];
       if (typeof target !== 'undefined') target = [o[0] - 4.0, gy + 2.4, o[2] - 14.0];
       if (typeof yaw !== 'undefined') yaw = -0.38;
@@ -13795,6 +13932,17 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
 
     const focusAction = () => {
       if (!manifest) return false;
+      window.__cereCameraOverrideUntil = performance.now() + 8000;
+      if (_CERE_WID === 'sunset_speedway' && typeof drivingEnt !== 'undefined' && drivingEnt) {
+        const cy = (typeof groundHeightAt === 'function') ? groundHeightAt(drivingEnt.x, drivingEnt.z) : 0;
+        if (typeof autoOrbit !== 'undefined') autoOrbit = false;
+        if (typeof goalTarget !== 'undefined') goalTarget = [drivingEnt.x, cy + 1.25, drivingEnt.z];
+        if (typeof target !== 'undefined') target = [drivingEnt.x, cy + 1.25, drivingEnt.z];
+        if (typeof yaw !== 'undefined') yaw = drivingEnt.rotY + 0.65;
+        if (typeof pitch !== 'undefined') pitch = 0.14;
+        if (typeof dist !== 'undefined') dist = 7.6;
+        return true;
+      }
       const px = (typeof playerX === 'number') ? playerX : 0;
       const pz = (typeof playerZ === 'number') ? playerZ : 0;
       const py = (typeof groundHeightAt === 'function') ? groundHeightAt(px, pz) : 0;
@@ -13808,9 +13956,18 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     };
 
     const focusVista = () => {
+      window.__cereCameraOverrideUntil = performance.now() + 8000;
       const o = (manifest && manifest.arrival_origin) || [0, 0, 0];
       const gy = (typeof groundHeightAt === 'function') ? groundHeightAt(o[0], o[2]) : 0;
       if (typeof autoOrbit !== 'undefined') autoOrbit = false;
+      if (_CERE_WID === 'sunset_speedway') {
+        if (typeof goalTarget !== 'undefined') goalTarget = [0, gy + 3.2, -4.0];
+        if (typeof target !== 'undefined') target = [0, gy + 3.2, -4.0];
+        if (typeof yaw !== 'undefined') yaw = 0.92;
+        if (typeof pitch !== 'undefined') pitch = 0.44;
+        if (typeof dist !== 'undefined') dist = 36.0;
+        return true;
+      }
       if (typeof goalTarget !== 'undefined') goalTarget = [o[0], gy + 2.6, o[2] - 6.0];
       if (typeof target !== 'undefined') target = [o[0], gy + 2.6, o[2] - 6.0];
       if (typeof yaw !== 'undefined') yaw = 0.72;

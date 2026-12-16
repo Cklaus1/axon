@@ -340,6 +340,9 @@ html,body{width:100%;height:100%;overflow:hidden;background:#040812;color:#dffbf
 .topbar button svg,.topbar a svg,.action-dock button svg{width:16px;height:16px;stroke:currentColor;fill:none;stroke-width:2;stroke-linecap:round;stroke-linejoin:round;pointer-events:none}
 .topbar button:hover,.topbar a:hover,.topbar button.active,.action-dock button:hover,.action-dock button.active{background:rgba(20,74,92,0.88);border-color:#2dd4bf;color:#fff}
 .action-dock{position:fixed;top:12px;right:14px;display:flex;gap:6px;align-items:center;z-index:22;background:rgba(8,14,26,0.82);border:1px solid rgba(148,163,184,0.22);border-radius:11px;padding:5px 9px;backdrop-filter:blur(12px)}
+.topbar button,.topbar a,.action-dock button{position:relative}
+[data-tip]::after{content:attr(data-tip);position:absolute;top:calc(100% + 6px);left:50%;transform:translateX(-50%);background:rgba(10,15,28,0.92);color:#e2e8f0;font-size:10px;font-weight:600;letter-spacing:0.3px;padding:3px 8px;border-radius:6px;border:1px solid rgba(251,191,36,0.28);white-space:nowrap;pointer-events:none;opacity:0;transition:opacity .15s;z-index:40;backdrop-filter:blur(8px)}
+[data-tip]:hover::after,[data-tip]:focus-visible::after{opacity:1}
 #btnEditorHub{border-color:rgba(251,191,36,0.45);color:#fde68a}
 #btnEditorHub.active{background:rgba(180,83,9,0.75);border-color:#fbbf24;color:#fff}
 #viewPopover{position:fixed;top:54px;left:14px;z-index:28;display:none;flex-direction:column;gap:6px;min-width:210px;background:rgba(9,16,28,0.95);border:1px solid rgba(45,212,191,0.4);border-radius:11px;padding:10px;backdrop-filter:blur(12px);box-shadow:0 12px 30px rgba(0,0,0,0.55)}
@@ -622,7 +625,7 @@ try{if(new URLSearchParams(window.location.search).get('debug')==='1')document.b
   </div>
 </div>
 <div class="topbar">
-  <a id="navWorldsLink" href="/v1/worlds/lobby" title="Back to CereWorld Lobby" aria-label="Back to CereWorld Lobby"><svg viewBox="0 0 24 24"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></svg></a>
+  <a id="navWorldsLink" href="/v1/worlds/lobby" title="Back to CereWorld Lobby" aria-label="Back to CereWorld Lobby" data-tip="Lobby"><svg viewBox="0 0 24 24"><path d="M3 10.5L12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></svg></a>
   <span class="brand" id="tbBrand">CEREWORLD 3D</span>
   <select id="zoneSel" aria-label="Fast Travel Zone" onchange="goRoom(this.value)">
     <option value="sanctum">Sanctum</option>
@@ -639,7 +642,7 @@ try{if(new URLSearchParams(window.location.search).get('debug')==='1')document.b
     <option value="de">DE</option>
     <option value="fr">FR</option>
   </select>
-  <button id="btnViewMenu" type="button" title="View and Quality Settings" aria-label="View and Quality Settings" onclick="toggleViewPopover()"><svg viewBox="0 0 24 24"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="11" cy="18" r="2"/></svg></button>
+  <button id="btnViewMenu" type="button" data-tip="Settings" title="View and Quality Settings" aria-label="View and Quality Settings" onclick="toggleViewPopover()"><svg viewBox="0 0 24 24"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="11" cy="18" r="2"/></svg></button>
 </div>
 <div id="raceHudPill" style="display:none;position:fixed;top:56px;left:50%;transform:translateX(-50%);z-index:26;align-items:center;gap:10px;background:rgba(7,14,26,0.88);border:1px solid rgba(250,204,21,0.55);border-radius:999px;padding:6px 16px;color:#fef08a;font:700 12px/1.2 system-ui,sans-serif;box-shadow:0 8px 24px rgba(0,0,0,0.45);backdrop-filter:blur(8px);">
   <span>🏁</span><span id="raceHudText">LAP 1 · CP 0/6 · 0.0s · DRIFT 0</span>
@@ -683,11 +686,11 @@ try{if(new URLSearchParams(window.location.search).get('debug')==='1')document.b
   <button type="button" title="Interact / Action" onclick="window.rpgInteractNearest && window.rpgInteractNearest()"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 22 12 12 22 2 12 12 2"/><circle cx="12" cy="12" r="2.5" fill="currentColor"/></svg><span class="ds-key">E</span></button>
 </div>
 <div class="action-dock">
-  <button type="button" id="btnQuests" onclick="toggleEngagePanel()" title="Starter Quest, 7-Day Streak, Daily Quests, Badges &amp; Friends" aria-label="Quests"><svg viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></button>
-  <button id="btnPlayers" type="button" onclick="togglePlayersPanel()" title="Humans &amp; AI in world, DM, Mute/Kick" aria-label="Social"><svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></button>
-  <button id="btnHuddle" type="button" onclick="toggleHuddleDock()" title="Real-Time Voice/Webcam Huddle Overlay" aria-label="Huddle"><svg viewBox="0 0 24 24"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3z"/><path d="M3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg></button>
-  <button id="btnGameDrawer" type="button" onclick="toggleGameDrawer()" title="Survival Base Builder, Twin-Town Rumors, WFC Dungeon &amp; Ghost Futures" aria-label="Systems"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg></button>
-  <button id="btnEditorHub" type="button" style="display:none" onclick="toggleEditorHub()" title="World Editor (Owner, Admin, Contributor only)" aria-label="Editor"><svg viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg></button>
+  <button type="button" id="btnQuests" data-tip="Quests" onclick="toggleEngagePanel()" title="Starter Quest, 7-Day Streak, Daily Quests, Badges &amp; Friends" aria-label="Quests"><svg viewBox="0 0 24 24"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></button>
+  <button id="btnPlayers" type="button" data-tip="Players" onclick="togglePlayersPanel()" title="Humans &amp; AI in world, DM, Mute/Kick" aria-label="Social"><svg viewBox="0 0 24 24"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg></button>
+  <button id="btnHuddle" type="button" data-tip="Voice" onclick="toggleHuddleDock()" title="Real-Time Voice/Webcam Huddle Overlay" aria-label="Huddle"><svg viewBox="0 0 24 24"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3z"/><path d="M3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg></button>
+  <button id="btnGameDrawer" type="button" data-tip="Systems" onclick="toggleGameDrawer()" title="Survival Base Builder, Twin-Town Rumors, WFC Dungeon &amp; Ghost Futures" aria-label="Systems"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg></button>
+  <button id="btnEditorHub" type="button" data-tip="Editor" style="display:none" onclick="toggleEditorHub()" title="World Editor (Owner, Admin, Contributor only)" aria-label="Editor"><svg viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg></button>
 </div>
 <div id="editorDock">
   <span class="ed-tag" id="editorRoleTag">EDITOR</span>
