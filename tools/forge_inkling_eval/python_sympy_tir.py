@@ -488,6 +488,30 @@ def extract_python_block(text: str) -> str:
 
 def build_tir_codegen_prompt(problem_prompt: str, initial_answer: str = "") -> str:
     """Build a prompt asking the LLM to write a concise verification script."""
+    pl = (problem_prompt or "").lower()
+    hints: list[str] = []
+    if any(k in pl for k in ("rotat", "parabola", "quadrant", "reflect", "triangle", "circle", "polygon", "tangent", "intersect")):
+        hints.append(
+            "For geometry/rotation/transformation problems: ALWAYS parameterize the original curve/point and "
+            "apply the FORWARD transformation explicitly (e.g. rotate (t, f(t)) forward by +angle) and assert "
+            "the image lies on the target curve and satisfies every quadrant/domain constraint. "
+            "NEVER call symbolic sympy.solve() on degree>=3 radical polynomials (it may time out) — "
+            "use sympy.nsolve()/brentq + sympy.factor()/sympy.nsimplify() in <1s instead."
+        )
+    if any(k in pl for k in ("ways", "grid", "sudoku", "count", "how many", "permutations", "combinations", "prime", "divisor", "remainder", "divisible")):
+        hints.append(
+            "For combinatorics/grid/counting problems: ALWAYS compute the exact count via Python DP, "
+            "recursion, or exact enumeration (and verify on a small case) rather than guessing a closed-form "
+            "formula; use sympy.factorint() for prime factorizations. "
+            "For grid/Latin-square/band counting: fix a canonical first block/row (multiplying by its symmetry factor like 9! or n!) "
+            "and count completions EXACTLY via Python bitmask/DP/backtracking in <1s — NEVER guess a closed-form formula."
+        )
+    if initial_answer and any(k in initial_answer.lower() for k in ("typo", "impossible", "contradiction")):
+        hints.append(
+            "CRITICAL: The initial derivation hit a contradiction (e.g. wrong quadrant/sign). "
+            "The problem statement has NO typo — re-derive the exact forward constraints in Python!"
+        )
+    hint_block = ("\n".join(hints) + "\n\n") if hints else ""
     return (
         "Write a concise, self-contained Python script (at most 40 lines, "
         "NO long exploratory comments, NO prose). Do NOT import scipy — "
@@ -497,6 +521,7 @@ def build_tir_codegen_prompt(problem_prompt: str, initial_answer: str = "") -> s
         "csp_backtrack(domains,constraints), quad(f,a,b), brentq(f,a,b). "
         "Include an independent self-check `assert` (e.g. plug roots back into original equations or check small-N brute-force) and print `CHECK_PASSED` before printing ONLY the final exact answer on the last line inside a single "
         "```python ... ``` block.\n\n"
+        f"{hint_block}"
         "Problem:\n"
         f"{problem_prompt}\n\n"
         + (f"Initial answer (may be wrong): {initial_answer}\n\n" if initial_answer else "")

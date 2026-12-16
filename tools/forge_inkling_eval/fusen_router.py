@@ -5972,7 +5972,7 @@ class FusenRouterEngine:
                                 "messages": [{"role": "user", "content": sec_prompt}],
                                 "max_tokens": 3072,
                                 "stream": False,
-                                "temperature": 0.0,
+                                "temperature": 0.2,
                                 "separate_reasoning": False,
                             },
                             target_model=sec_model,
@@ -6004,6 +6004,92 @@ class FusenRouterEngine:
             prm = score_math_tir_stdout(stdout, is_aime=_is_aime)
         except Exception:
             prm = {"ok": True, "score": 1.0, "answer": ""}
+        # Dual-Script Cross-Family Math Auditor (Wave-5B)
+        if is_competition and prm.get("ok") and getattr(self, "qwen_tee_url", ""):
+            try:
+                sec_url, sec_model, sec_hdrs = self._secondary_chat_target(target_model, up_hdrs)
+                sec_body = sanitize_qwen4_payload(
+                    {
+                        "model": sec_model,
+                        "messages": [{"role": "user", "content": codegen_prompt}],
+                        "max_tokens": 3072,
+                        "stream": False,
+                        "temperature": 0.0,
+                        "separate_reasoning": False,
+                    },
+                    target_model=sec_model,
+                    api_shape="openai",
+                )
+                s_c, _s_ct, s_raw = self._forward_http(
+                    f"{sec_url}{endpoint_suffix}", sec_body, {}, sec_hdrs, timeout_s=55.0
+                )
+                sec_text = ""
+                if s_c == 200 and s_raw:
+                    s_obj = json.loads(s_raw.decode("utf-8"))
+                    s_choices = s_obj.get("choices") or []
+                    _sm = (s_choices[0].get("message") or {}) if s_choices else {}
+                    sec_text = str(_sm.get("content") or _sm.get("reasoning_content") or "")
+                sec_py = extract_python_block(sec_text)
+                if sec_py:
+                    sec_sb = run_sandboxed_python(sec_py, timeout_s=12.0)
+                    if sec_sb.get("ok") and str(sec_sb.get("stdout") or "").strip():
+                        sec_stdout = str(sec_sb.get("stdout") or "").strip()
+                        sec_prm = score_math_tir_stdout(sec_stdout, is_aime=_is_aime)
+                        if sec_prm.get("ok"):
+                            if sec_prm.get("answer") and sec_prm.get("answer") == prm.get("answer"):
+                                prm["prm_verified"] = True
+                            elif sec_prm.get("answer") or prm.get("answer"):
+                                # Scripts disagree — run thinking-enabled auditor
+                                aud_prompt = (
+                                    f"Problem:\n{prompt[:2500]}\n\n"
+                                    f"Script A output:\n```python\n{py_code[:2200]}\n```\n\n"
+                                    f"Script A result:\n{stdout[:300]}\n\n"
+                                    f"Script B output:\n```python\n{sec_py[:2200]}\n```\n\n"
+                                    f"Script B result:\n{sec_stdout[:300]}\n\n"
+                                    "The two scripts disagree. Identify the exact mathematical, sign, or counting flaw "
+                                    "in the wrong script and output ONE clean, self-asserted Python verification script "
+                                    "(use assert + print(\"CHECK_PASSED\") + final answer) in a ```python ... ``` block."
+                                )
+                                aud_body = sanitize_qwen4_payload(
+                                    {
+                                        "model": target_model,
+                                        "messages": [{"role": "user", "content": aud_prompt}],
+                                        "max_tokens": 6144,
+                                        "stream": False,
+                                        "temperature": 0.0,
+                                        "thinking_budget": 2560,
+                                        "separate_reasoning": False,
+                                        "chat_template_kwargs": {"enable_thinking": True},
+                                    },
+                                    target_model=target_model,
+                                    api_shape="openai",
+                                )
+                                a_c, _a_ct, a_raw = self._forward_http(
+                                    f"{self.gpu0_url}{endpoint_suffix}", aud_body, {}, up_hdrs, timeout_s=75.0
+                                )
+                                aud_text = ""
+                                if a_c == 200 and a_raw:
+                                    a_obj = json.loads(a_raw.decode("utf-8"))
+                                    a_choices = a_obj.get("choices") or []
+                                    _am = (a_choices[0].get("message") or {}) if a_choices else {}
+                                    aud_text = str(_am.get("content") or _am.get("reasoning_content") or "")
+                                aud_py = extract_python_block(aud_text)
+                                if aud_py:
+                                    aud_sb = run_sandboxed_python(aud_py, timeout_s=12.0)
+                                    if aud_sb.get("ok") and str(aud_sb.get("stdout") or "").strip():
+                                        aud_stdout = str(aud_sb.get("stdout") or "").strip()
+                                        aud_prm = score_math_tir_stdout(aud_stdout, is_aime=_is_aime)
+                                        if aud_prm.get("ok"):
+                                            _orig_a = str(prm.get("answer") or "")
+                                            _aa = str(aud_prm.get("answer") or "")
+                                            _sa = str(sec_prm.get("answer") or "")
+                                            py_code = aud_py
+                                            stdout = aud_stdout
+                                            prm = aud_prm
+                                            if (_aa and _aa in (_orig_a, _sa)) or aud_prm.get("prm_verified"):
+                                                prm["prm_verified"] = True
+            except Exception:
+                pass
         if not prm.get("ok"):
             return "skipped", raw
         with self._lock:
@@ -6435,7 +6521,7 @@ class FusenRouterEngine:
                     "messages": [{"role": "user", "content": br_prompt}],
                     "max_tokens": 6144,
                     "stream": False,
-                    "temperature": 0.2 if "debug" in strategy else 0.4,
+                    "temperature": 0.2 if "debug" in strategy else (0.5 if "redesign" in strategy else (0.4 if use_secondary else 0.2)),
                     "separate_reasoning": False,
                 }
                 if not use_secondary or br_url == self.gpu0_url:
@@ -6558,42 +6644,50 @@ class FusenRouterEngine:
                 )
                 obj["code_sandbox_tir"] = {"verified": True, "repaired": True, "stage": v.get("stage"), "samples_passed": v.get("samples_passed", 0)}
                 return "repaired", json.dumps(obj).encode("utf-8")
-        # Stage-2 differential brute-force repair
+        # Stage-2 differential brute-force repair (2-turn)
         try:
             if "sample" in str(v.get("stage") or ""):
                 from code_sandbox_tir import build_differential_bruteforce_prompt
-                bf_prompt = build_differential_bruteforce_prompt(prompt, cur_code, str(v.get("error") or ""))
-                bf_body = sanitize_qwen4_payload(
-                    {
-                        "model": target_model,
-                        "messages": [{"role": "user", "content": bf_prompt}],
-                        "max_tokens": 7168,
-                        "stream": False,
-                        "temperature": 0.35,
-                        "thinking_budget": 3584,
-                        "chat_template_kwargs": {"enable_thinking": True},
-                    },
-                    target_model=target_model,
-                    api_shape="openai",
-                )
-                bf_c, _bf_ct, bf_raw = self._forward_http(
-                    f"{self.gpu0_url}{endpoint_suffix}", bf_body, {}, up_hdrs, timeout_s=90.0
-                )
-                if bf_c == 200 and bf_raw:
+                for _bf_turn, _bf_temp in enumerate((0.35, 0.55)):
+                    bf_prompt = build_differential_bruteforce_prompt(prompt, cur_code, str(v.get("error") or ""))
+                    bf_body = sanitize_qwen4_payload(
+                        {
+                            "model": target_model,
+                            "messages": [{"role": "user", "content": bf_prompt}],
+                            "max_tokens": 7168,
+                            "stream": False,
+                            "temperature": _bf_temp,
+                            "thinking_budget": 3584,
+                            "chat_template_kwargs": {"enable_thinking": True},
+                        },
+                        target_model=target_model,
+                        api_shape="openai",
+                    )
+                    bf_c, _bf_ct, bf_raw = self._forward_http(
+                        f"{self.gpu0_url}{endpoint_suffix}", bf_body, {}, up_hdrs, timeout_s=90.0
+                    )
+                    if bf_c != 200 or not bf_raw:
+                        break
                     bf_obj = json.loads(bf_raw.decode("utf-8"))
                     bf_choices = bf_obj.get("choices") or []
                     _bf_msg = (bf_choices[0].get("message") or {}) if bf_choices else {}
                     bf_text = str(_bf_msg.get("content") or _bf_msg.get("reasoning_content") or "").strip()
                     new_code = extract_python_code_block(bf_text)
-                    if new_code and verify_python_candidate(new_code, prompt, timeout_s=4.0).get("ok"):
+                    if not new_code:
+                        break
+                    v_bf = verify_python_candidate(new_code, prompt, timeout_s=4.0)
+                    if v_bf.get("ok"):
                         choices[0]["message"]["content"] = "```python\n" + new_code + "\n```"
                         with self._lock:
                             self.stats["code_sandbox_verifications"] = int(self.stats.get("code_sandbox_verifications", 0)) + 1
                             self.stats["code_sandbox_repairs"] = int(self.stats.get("code_sandbox_repairs", 0)) + 1
-                        obj["code_sandbox_tir"] = {"verified": True, "repaired": True, "diff_bruteforce": True}
+                        obj["code_sandbox_tir"] = {"verified": True, "repaired": True, "diff_bruteforce": True, "turn": _bf_turn}
                         return "repaired", json.dumps(obj).encode("utf-8")
+                    cur_code = new_code
+                    v = v_bf
                 # Cross-family Stage-2 differential brute-force fallback on secondary GPU
                 if getattr(self, "qwen_tee_url", ""):
+                    bf_prompt = build_differential_bruteforce_prompt(prompt, cur_code, str(v.get("error") or ""))
                     sec_url, sec_model, sec_hdrs = self._secondary_chat_target(target_model, up_hdrs)
                     sec_body = sanitize_qwen4_payload(
                         {
@@ -6601,7 +6695,7 @@ class FusenRouterEngine:
                             "messages": [{"role": "user", "content": bf_prompt}],
                             "max_tokens": 6144,
                             "stream": False,
-                            "temperature": 0.25,
+                            "temperature": 0.4,
                             "separate_reasoning": False,
                         },
                         target_model=sec_model,

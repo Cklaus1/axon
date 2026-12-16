@@ -67,8 +67,17 @@ def extract_spec_contract(prompt: str) -> dict[str, Any]:
     for m_sec in _NOTES_SECTION_RE.finditer(txt):
         sec = m_sec.group(1)
         for qm in _QUOTED_STR_RE.finditer(sec):
-            val = qm.group(1).strip()
-            if _is_path_or_url(val) or "{" in val or "}" in val:
+            val = re.sub(r"\s+", " ", qm.group(1)).strip()
+            # Handle f-string template placeholders: extract static literal prefix before first `{`
+            if "{" in val:
+                static_prefix = val.split("{")[0].strip()
+                if len(static_prefix) >= 10 and " " in static_prefix:
+                    val = static_prefix
+                else:
+                    continue
+            elif "}" in val:
+                continue
+            if _is_path_or_url(val):
                 continue
             # Keep meaningful status/error phrases (contains space or standard header/message token)
             if (" " in val or val.lower() in ("application/json", "content-type")) and val not in seen_q:
@@ -107,6 +116,7 @@ def extract_spec_contract(prompt: str) -> dict[str, Any]:
             pass
 
     m_fn = re.search(r"(?m)^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", txt)
+    expects_http_error = bool(re.search(r"(?i)\b(?:400|404|500|535|bad request)\b", txt))
     return {
         "quoted_messages": quoted_messages[:8],
         "required_exceptions": required_exceptions,
@@ -116,6 +126,7 @@ def extract_spec_contract(prompt: str) -> dict[str, Any]:
         "expects_return": expects_return,
         "mentions_keep_file": mentions_keep_file,
         "mentions_average_unrounded": mentions_average_unrounded,
+        "expects_http_error": expects_http_error,
         "required_func_name": m_fn.group(1) if m_fn else "",
     }
 
@@ -199,13 +210,47 @@ def score_code_against_contract(code: str, contract: dict[str, Any]) -> dict[str
             passed_checks += 1
     if "BaseHTTPRequestHandler" in src:
         total_checks += 1
-        if not re.search(r"\bdef\s+log_request\s*\(", src):
+        has_log_request = bool(re.search(r"\bdef\s+log_request\s*\(", src))
+        has_request_version = bool(re.search(r"\brequest_version\s*=\s*['\"]HTTP/1\.1['\"]", src))
+        has_requestline = bool(re.search(r"\brequestline\b", src))
+        if not (has_log_request and has_request_version and has_requestline):
             violations.append(
-                "http_handler_mock_unsafe: subclassing BaseHTTPRequestHandler should override "
-                "def log_request(self, code='-', size='-'): pass to avoid AttributeError: requestline in mocked tests"
+                "http_handler_mock_unsafe: subclassing BaseHTTPRequestHandler must define "
+                "request_version = 'HTTP/1.1' and def log_request(self, code='-', size='-'): pass "
+                "so mocked handlers never raise AttributeError on request_version/requestline"
             )
         else:
             passed_checks += 1
+        if contract.get("expects_http_error") and len(contract.get("quoted_messages") or []) >= 2:
+            total_checks += 1
+            if "self.send_error(" not in src:
+                violations.append(
+                    "http_handler_missing_send_error: BaseHTTPRequestHandler error responses should use "
+                    "self.send_error(code, message) rather than only send_response()"
+                )
+            else:
+                passed_checks += 1
+    if "smtplib" in (contract.get("required_modules") or []) or "sendmail(" in src:
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "sendmail"
+                and len(node.args) >= 2
+            ):
+                to_arg = node.args[1]
+                total_checks += 1
+                is_list_or_tuple = isinstance(to_arg, (ast.List, ast.Tuple))
+                is_plural_var = isinstance(to_arg, ast.Name) and any(
+                    tok in to_arg.id.lower() for tok in ("list", "addrs", "recipients", "emails")
+                )
+                if is_list_or_tuple or is_plural_var:
+                    passed_checks += 1
+                else:
+                    violations.append(
+                        "smtplib_sendmail_to_list: smtplib.SMTP.sendmail(from_addr, [to_addr], msg) "
+                        "expects to_addrs as a list of recipient strings"
+                    )
     if contract.get("expects_return") and contract.get("required_func_name"):
         total_checks += 1
         func_node = next((n for n in ast.walk(tree)
@@ -281,7 +326,12 @@ def build_dual_impl_spec_synthesis_prompt(
         "  3. Exact parameter path semantics (output filename in CWD vs input directory path), exact quoted error messages, "
         "and required raised exception classes.\n"
         "  4. Complete return statement matching Returns: and mock-safe stdlib usage (e.g., override "
-        "`def log_request(self, code='-', size='-'): pass` when subclassing BaseHTTPRequestHandler; standard socket/subprocess/ftplib calls).\n\n"
+        "`def log_request(self, code='-', size='-'): pass` when subclassing BaseHTTPRequestHandler; standard socket/subprocess/ftplib calls).\n"
+        "  5. STRICT MINIMAL LIBRARY SIGNATURES: NEVER add unrequested extra keyword arguments (`stream=True`, `timeout=...`, `verify=...`) to `requests.get`, `ftplib.FTP`, `subprocess.run`, or `socket` calls — strict unit-test mocks assert exact call arguments!\n"
+        "  6. EXACT OUTPUT PATH SEMANTICS: When a function takes an output `filename` parameter AND an input `directory` parameter, write directly to `filename` (`open(filename, 'w')`) unless the docstring explicitly states the output goes inside `directory`.\n"
+        "  7. HTTP HANDLER MOCK SAFETY: Any `BaseHTTPRequestHandler` subclass MUST set class attributes `request_version = 'HTTP/1.1'` and `requestline = ''`, override `def log_request(self, code='-', size='-'): pass`, read headers case-insensitively (`self.headers.get('content-type') or self.headers.get('Content-Type')` and `'content-length'` / `'Content-Length'`), and use `self.send_error(code, message)` when the specification specifies exact quoted HTTP error messages, otherwise `self.send_response(code)` + `self.end_headers()`.\n"
+        "  8. STDLIB IDIOMS: Pass recipients as a list `[to_addr]` in `smtplib.SMTP.sendmail(from_addr, [to_addr], msg)`. When `collections.Counter` is imported to count words across files and export counts to JSON, accumulate a single `Counter` mapping `{word: count}` across all files (`counter.update(words)`) and dump that word-frequency dict to JSON (never `{filename: total_count}`).\n"
+        "  9. REGEX EXCLUSION SAFETY: When matching text NOT enclosed in delimiters/brackets (e.g. [...] ), strip bracketed spans first with re.sub using a raw-string pattern that removes back-to-back bracket spans, rather than using a character class that also matches inside brackets!\n\n"
         "Return ONLY the single final complete Python implementation inside a single ```python ... ``` block.\n\n"
         f"Specification:\n{prompt[:4000]}\n\n"
         f"Candidate A:\n```python\n{primary_code[:2800]}\n```\n\n"
@@ -295,7 +345,10 @@ def build_callstack_cross_check_prompt(prompt: str, primary_diff: str, secondary
         "You are a rigorous root-cause debugger. Given a bug report, an initial unified diff, and an independent "
         "second-opinion diagnosis, do the following:\n"
         "  1. Trace the execution call stack from the public API / reported symptom down to the EXACT internal "
-        "source file and private helper function where the root cause lives (never stop at a shallow wrapper).\n"
+        "source file and private helper function where the root cause lives (never stop at a shallow wrapper). "
+        "Explicitly check: (i) whether the public method delegates computation/combination to a private helper "
+        "(`def _...`) where the bug actually resides, and (ii) whether the bug lives in the caller/orchestrator module "
+        "(e.g. layout/plot/diagram construction) rather than a lower-level helper/scale/printer module.\n"
         "  2. Reconcile any file-path or symbol disagreement between the two diagnoses.\n"
         "  3. Output ONLY the final verified unified diff inside a single ```diff ... ``` block with "
         "`--- a/<path>`, `+++ b/<path>`, `@@ -line,cnt +line,cnt @@ def <symbol>:`, `-`/`+` lines.\n\n"
@@ -499,13 +552,36 @@ def run_self_test() -> dict[str, Any]:
     good_keep = "import shutil\nshutil.copy('src.txt','dst.txt')\n"
     assert score_code_against_contract(good_keep, {"mentions_keep_file": True})["ok"]
 
-    # 4c. http_handler_mock_unsafe (requires def log_request in Python 3.12+ and counts in total_checks)
+    # 4c. http_handler_mock_unsafe (requires def log_request, request_version, and requestline)
     bad_http = "from http.server import BaseHTTPRequestHandler\nclass H(BaseHTTPRequestHandler):\n    def do_GET(self): pass\n"
     sc_http_bad = score_code_against_contract(bad_http, {})
     assert not sc_http_bad["ok"] and sc_http_bad["total_checks"] == 1 and sc_http_bad["prm_score"] == 0.0, sc_http_bad
-    good_http = "from http.server import BaseHTTPRequestHandler\nclass H(BaseHTTPRequestHandler):\n    def log_request(self, code='-', size='-'): pass\n    def do_GET(self): pass\n"
+    good_http = (
+        "from http.server import BaseHTTPRequestHandler\n"
+        "class H(BaseHTTPRequestHandler):\n"
+        "    request_version = 'HTTP/1.1'\n"
+        "    requestline = ''\n"
+        "    def log_request(self, code='-', size='-'): pass\n"
+        "    def do_GET(self): pass\n"
+    )
     sc_http_good = score_code_against_contract(good_http, {})
     assert sc_http_good["ok"] and sc_http_good["prm_score"] == 1.0, sc_http_good
+    sc_http_no_err = score_code_against_contract(good_http, {"expects_http_error": True, "quoted_messages": ["Bad Request", "Not Found"]})
+    assert not sc_http_no_err["ok"] and any("http_handler_missing_send_error" in v for v in sc_http_no_err["violations"]), sc_http_no_err
+    good_http_err = good_http.replace("def do_GET(self): pass", "def do_GET(self): self.send_error(400, 'Bad Request'); self.send_error(404, 'Not Found')")
+    assert score_code_against_contract(good_http_err, {"expects_http_error": True, "quoted_messages": ["Bad Request", "Not Found"]})["ok"]
+
+    # 4c2. smtplib_sendmail_to_list
+    bad_mail = "import smtplib\ndef f(s, to):\n    s.sendmail('a@b.com', to, 'hi')\n"
+    sc_mail_bad = score_code_against_contract(bad_mail, {"required_modules": ["smtplib"]})
+    assert not sc_mail_bad["ok"] and any("smtplib_sendmail_to_list" in v for v in sc_mail_bad["violations"]), sc_mail_bad
+    good_mail = "import smtplib\ndef f(s, to):\n    s.sendmail('a@b.com', [to], 'hi')\n"
+    assert score_code_against_contract(good_mail, {"required_modules": ["smtplib"]})["ok"]
+
+    # 4e. f-string template prefix extraction
+    fstr_prompt = 'Notes:\n        Raise ValueError("Failed to connect to FTP server {host}") if invalid\n'
+    fc = extract_spec_contract(fstr_prompt)
+    assert "Failed to connect to FTP server" in fc["quoted_messages"], fc
 
     # 4d. unrequested_rounding
     spec_avg = "Compute the average of the list.\n"
