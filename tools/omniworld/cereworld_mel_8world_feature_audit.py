@@ -129,14 +129,19 @@ def stitch_3panel_contact_sheet(
     out_jpg: Path,
     world_id: str,
     summary_lines: list[str],
+    include_debug_card: bool = False,
 ) -> Path:
-    """Stitch up to 3 full-res PNG frames + telemetry card into a crisp 1280x760 2x2 JPEG."""
+    """Stitch up to 4 full-res PNG frames into a crisp 1280x760 2x2 JPEG.
+
+    With 4 frames (and ``include_debug_card=False``) the bottom-right quadrant renders
+    the 4th live gameplay frame instead of the developer audit telemetry card.
+    """
     w, h = 640, 380
     sheet = Image.new("RGB", (w * 2, h * 2), (10, 14, 24))
     draw = ImageDraw.Draw(sheet)
-    positions = [(0, 0), (w, 0), (0, h)]
+    positions = [(0, 0), (w, 0), (0, h), (w, h)]
 
-    for idx, (label, png_bytes) in enumerate(frames[:3]):
+    for idx, (label, png_bytes) in enumerate(frames[:4]):
         px, py = positions[idx]
         if png_bytes:
             im = Image.open(io.BytesIO(png_bytes)).convert("RGB").resize((w, h), Image.Resampling.LANCZOS)
@@ -144,14 +149,19 @@ def stitch_3panel_contact_sheet(
         draw.rectangle([px + 8, py + 8, px + 260, py + 32], fill=(8, 12, 22))
         draw.text((px + 14, py + 14), f"{world_id} | {label}", fill=(251, 191, 36))
 
-    # Bottom-right live telemetry summary card
-    tx, ty = w, h
-    draw.rectangle([tx + 12, ty + 12, tx + w - 12, ty + h - 12], fill=(15, 23, 42), outline=(56, 189, 248))
-    draw.text((tx + 24, ty + 24), f"MEL 8-WORLD LIVE AUDIT: {world_id}", fill=(56, 189, 248))
-    y_cur = ty + 52
-    for line in summary_lines[:14]:
-        draw.text((tx + 24, y_cur), str(line)[:76], fill=(226, 232, 240))
-        y_cur += 21
+    # Bottom-right quadrant: 4th live frame when available; else dev telemetry card.
+    if not (include_debug_card or len(frames) < 4):
+        label4 = frames[3][0]
+        draw.rectangle([w + 8, h + 8, w + 260, h + 32], fill=(8, 12, 22))
+        draw.text((w + 14, h + 14), f"{world_id} | {label4}", fill=(251, 191, 36))
+    else:
+        tx, ty = w, h
+        draw.rectangle([tx + 12, ty + 12, tx + w - 12, ty + h - 12], fill=(15, 23, 42), outline=(56, 189, 248))
+        draw.text((tx + 24, ty + 24), f"MEL 8-WORLD LIVE AUDIT: {world_id}", fill=(56, 189, 248))
+        y_cur = ty + 52
+        for line in summary_lines[:14]:
+            draw.text((tx + 24, y_cur), str(line)[:76], fill=(226, 232, 240))
+            y_cur += 21
 
     out_jpg.parent.mkdir(parents=True, exist_ok=True)
     sheet.save(out_jpg, format="JPEG", quality=88)
@@ -267,6 +277,22 @@ def capture_and_test_world_in_chrome(world_id: str, out_dir: Path) -> dict[str, 
         png_action = _capture_png_bytes(cdp)
         (wdir / "03_action.png").write_bytes(png_action)
 
+        # Capture 4th live gameplay vista frame (scenic wide orbit; orbit fallback if no focusVista)
+        has_focus_vista = bool(_cdp_eval(cdp, "Boolean(window.__cereWorldFeatureHydrator && typeof window.__cereWorldFeatureHydrator.focusVista === 'function')"))
+        if has_focus_vista:
+            _cdp_eval(
+                cdp,
+                "(() => { window.__cereWorldFeatureHydrator.focusVista(); return true; })()",
+            )
+        else:
+            _cdp_eval(
+                cdp,
+                "(() => { if (window.__cereCam && window.__cereCam.setOrbit) window.__cereCam.setOrbit(0.72, 0.34, 24.0); return true; })()",
+            )
+        time.sleep(0.45)
+        png_vista = _capture_png_bytes(cdp)
+        (wdir / "04_vista.png").write_bytes(png_vista)
+
         js_errors = _cdp_eval(cdp, "window.__cereAuditErrors || []") or []
         canvas_ok = bool(_cdp_eval(cdp, "(() => { const c = document.querySelector('canvas'); return Boolean(c && c.width >= 300 && c.height >= 200); })()"))
 
@@ -298,10 +324,11 @@ def capture_and_test_world_in_chrome(world_id: str, out_dir: Path) -> dict[str, 
             f"ACES Post-FX Applied: {smoke.get('postfx_ok')}",
         ]
         sheet_path = stitch_3panel_contact_sheet(
-            [("01 Arrival + PostFX", png_arrival), ("02 Placed Landmarks", png_landmarks), ("03 Live Gameplay Action", png_action)],
+            [("01 Arrival + PostFX", png_arrival), ("02 Placed Landmarks", png_landmarks), ("03 Live Gameplay Action", png_action), ("04 Scenic Vista", png_vista)],
             wdir / "contact_sheet.jpg",
             world_id,
             sheet_lines,
+            include_debug_card=False,
         )
 
         return {
@@ -319,6 +346,7 @@ def capture_and_test_world_in_chrome(world_id: str, out_dir: Path) -> dict[str, 
             "arrival_png": str(wdir / "01_arrival.png"),
             "landmarks_png": str(wdir / "02_landmarks.png"),
             "action_png": str(wdir / "03_action.png"),
+            "vista_png": str(wdir / "04_vista.png"),
             "contact_sheet_jpg": str(sheet_path),
         }
     finally:

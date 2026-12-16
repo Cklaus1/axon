@@ -349,6 +349,7 @@ html,body{width:100%;height:100%;overflow:hidden;background:#040812;color:#dffbf
 .panel{position:fixed;top:56px;right:14px;width:296px;max-height:72vh;overflow-y:auto;z-index:21;background:rgba(8,14,26,0.88);border:1px solid rgba(148,163,184,0.24);border-radius:11px;padding:10px 12px;font-size:11px;backdrop-filter:blur(12px);transition:width .18s ease,padding .18s ease}
 .panel.collapsed{width:auto;max-height:none;overflow:hidden;padding:4px 9px;opacity:0.86}
 #inspector.collapsed{display:none}
+body:not(.cere-debug) #inspector{display:none!important}
 .panel-head{display:flex;align-items:center;justify-content:space-between;gap:10px;cursor:pointer;user-select:none}
 .panel-head h3{color:#4fffe0;font-size:11.5px;margin:0;letter-spacing:0.5px}
 .panel-mini{color:#9ed8ec;font-size:10px;white-space:nowrap}
@@ -587,6 +588,9 @@ body.driving-mode #gameHudPill,body.driving-mode #desktopSkillOrbs{display:none 
 }
 body.driving-mode::after{content:"";position:fixed;inset:0;z-index:12;pointer-events:none;background:radial-gradient(ellipse 120% 80% at 50% 50%,transparent 0%,transparent 58%,rgba(251,191,36,0.06) 76%,rgba(8,14,26,0.18) 90%,transparent 100%),conic-gradient(from 0deg at 50% 50%,transparent 0deg,rgba(255,255,255,0.03) 10deg,transparent 20deg,transparent 90deg,rgba(255,255,255,0.02) 100deg,transparent 110deg,transparent 180deg,rgba(255,255,255,0.03) 190deg,transparent 200deg,transparent 270deg,rgba(255,255,255,0.02) 280deg,transparent 290deg,transparent 360deg);opacity:1;transition:opacity 0.4s ease}
 </style></head><body>
+<script>
+try{if(new URLSearchParams(window.location.search).get('debug')==='1')document.body.classList.add('cere-debug');}catch(e){}
+</script>
 <canvas id="canvas"></canvas>
 <div id="combatVfxLayer"></div>
 <div id="bubbleLayer"></div>
