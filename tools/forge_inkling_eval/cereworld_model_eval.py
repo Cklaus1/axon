@@ -22,6 +22,7 @@ import datetime
 import fractions
 import json
 import math
+import http.client
 import os
 import re
 import statistics
@@ -241,7 +242,7 @@ def call_chat_endpoint(
                 break
             except urllib.error.HTTPError:
                 raise
-            except (urllib.error.URLError, ConnectionResetError, ConnectionRefusedError):
+            except (urllib.error.URLError, ConnectionResetError, ConnectionRefusedError, http.client.RemoteDisconnected):
                 if _attempt == 0:
                     time.sleep(2.0)
                     continue

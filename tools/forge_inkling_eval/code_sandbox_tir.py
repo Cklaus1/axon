@@ -67,7 +67,12 @@ def _norm_stdout(text: str) -> str:
 
 
 def extract_python_code_block(text: str) -> str:
-    """Strip <think> blocks and extract the last fenced Python code block."""
+    """Strip <think> blocks and extract the last fenced Python code block.
+
+    When multiple fenced blocks exist, scans in reverse and returns the LAST block
+    that does NOT start with '>>>' and parses cleanly via ast.parse() (skipping
+    doctest/REPL example fences).  Falls back to the last block if none parse.
+    """
     if not text:
         return ""
     cleaned = _THINK_RE.sub("", text)
@@ -75,6 +80,15 @@ def extract_python_code_block(text: str) -> str:
         cleaned = re.sub(r"<think>.*$", "", cleaned, flags=re.DOTALL | re.IGNORECASE)
     blocks = _PY_FENCE_RE.findall(cleaned)
     if blocks:
+        for blk in reversed(blocks):
+            s = blk.strip()
+            if s.startswith(">>>"):
+                continue
+            try:
+                ast.parse(s)
+                return s
+            except SyntaxError:
+                pass
         return blocks[-1].strip()
     return ""
 
@@ -83,7 +97,14 @@ def should_trigger_code_sandbox_tir(prompt: str, response_text: str) -> bool:
     """Fast (<0.2ms) check: coding prompt + fenced Python block present in response."""
     if not prompt or not response_text or len(prompt) > 24000:
         return False
-    if "```python" not in response_text.lower() and "```py" not in response_text.lower():
+    # NEVER overwrite unified diff patches
+    _pl = prompt.lower()
+    _rl = response_text.lower()
+    if "unified diff" in _pl or "```diff" in _rl:
+        return False
+    if "--- a/" in _rl and "+++ b/" in _rl:
+        return False
+    if "```python" not in _rl and "```py" not in _rl:
         return False
     return bool(_CODE_PROMPT_RE.search(prompt))
 
@@ -377,6 +398,25 @@ def verify_python_candidate(
     }
 
 
+def build_differential_bruteforce_prompt(prompt: str, failed_code: str, error_detail: str) -> str:
+    """First-principles IOI differential-debugging prompt asking the model to construct a
+    small-case brute-force invariant check mentally (N <= 6), identify the exact logical flaw
+    or complexity bottleneck causing error_detail, and output a single complete optimal
+    ```python ... ``` solution."""
+    return (
+        "Your previous Python solution FAILED deterministic sandbox verification.\n"
+        f"Exact failure: {error_detail}\n\n"
+        "DIAGNOSIS (think step-by-step):\n"
+        "1. CONSTRUCT a small-case brute-force invariant check mentally (N <= 6).\n"
+        "2. TRACE the failing code on the small case and identify the exact logical flaw or complexity bottleneck.\n"
+        "3. If TLE: replace brute-force with optimal O(N log N) / O(N) / DP bottom-up.\n"
+        "4. If wrong output: fix the off-by-one, wrong index, or edge-case bug.\n\n"
+        "Return ONLY the complete, optimal, correct solution inside a single ```python ... ``` block.\n\n"
+        f"Original problem:\n{prompt[:4500]}\n\n"
+        f"Previous failing code:\n```python\n{failed_code[:3500]}\n```\n"
+    )
+
+
 def build_code_repair_prompt(prompt: str, failed_code: str, error_detail: str) -> str:
     """Build a crisp traceback / sample-mismatch / TLE repair prompt."""
     return (
@@ -395,7 +435,7 @@ def build_code_repair_prompt(prompt: str, failed_code: str, error_detail: str) -
 def build_code_branch_prompts(
     prompt: str, failed_code: str, error_detail: str
 ) -> list[dict[str, str]]:
-    """Return 2 distinct repair branches for `run_oracle_branch_search`."""
+    """Return 3 distinct repair branches (2 primary GPU + 1 cross-family secondary GPU) for `run_oracle_branch_search`."""
     return [
         {
             "id": "branch_debug",
@@ -424,18 +464,49 @@ def build_code_branch_prompts(
                 "Return the final correct solution inside a single ```python ... ``` block."
             ),
         },
+        {
+            "id": "branch_cross_family",
+            "strategy": "cross_family_fresh",
+            "prompt": (
+                "Solve this problem completely fresh from first principles in Python 3.\n"
+                f"Note: an earlier attempt failed with: {error_detail[:400]}\n"
+                "Design the cleanest optimal O(N) / O(N log N) / DP algorithm and verify edge cases carefully.\n\n"
+                f"Problem:\n{prompt[:4000]}\n\n"
+                "Return ONLY the complete runnable solution inside a single ```python ... ``` block."
+            ),
+        },
     ]
 
 
 def build_library_selftest_prompt(prompt: str, candidate_code: str) -> str:
-    """Ask the LLM for 3-5 concise self-contained `assert` checks for `candidate_code`."""
+    """Ask the LLM for 3-5 concise self-contained `assert` checks for `candidate_code`.
+
+    The generated unittest script must cover:
+      (a) happy path + return type / structure
+      (b) edge cases + exact required error strings / exceptions from the docstring
+      (c) exact output file path vs input directory semantics (using tempfile.TemporaryDirectory)
+      (d) mocking external network / subprocess APIs via unittest.mock.patch when
+          ftplib / requests / socket / smtplib / urllib / subprocess are used
+    """
+    has_net = bool(re.search(r"\b(ftplib|requests|socket|smtplib|urllib|subprocess)\b", candidate_code))
+    lines = [
+        "Write 3-5 concise, self-contained Python `unittest` assertions that verify the",
+        "following function behaves correctly.  Cover ALL of the following:",
+        "  (a) happy path + return type / structure",
+        "  (b) edge cases + exact required error strings / exceptions from the docstring",
+        "  (c) exact output file path vs input directory semantics inside tempfile.TemporaryDirectory()",
+    ]
+    if has_net:
+        lines.append(
+            "  (d) mock external network / subprocess APIs with unittest.mock.patch"
+        )
+    lines.append(
+        "Return ONLY the test code inside a single ```python ... ``` block — no other text."
+    )
     return (
-        "Write 3-5 concise, self-contained Python `assert` checks that verify the "
-        "following function behaves correctly (edge cases + happy path).\n"
-        "If the function makes external network / FTP calls, mock them with `unittest.mock`.\n"
-        "Return ONLY the checks inside a single ```python ... ``` block — no other text.\n\n"
-        f"Task:\n{prompt[:2000]}\n\n"
-        f"Code under test:\n```python\n{candidate_code[:2000]}\n```"
+        "\n".join(lines)
+        + f"\n\nTask:\n{prompt[:2000]}\n\n"
+        + f"Code under test:\n```python\n{candidate_code[:2000]}\n```"
     )
 
 
@@ -533,18 +604,26 @@ def run_self_test() -> dict[str, Any]:
     # 6. Trigger + repair prompt
     assert should_trigger_code_sandbox_tir(atcoder_prompt, f"```python\n{good_code}```") is True
     assert should_trigger_code_sandbox_tir("Say hello", "Hello!") is False
+    # Unified diff guard: must NEVER overwrite patches
+    diff_resp = "```diff\n--- a/foo.py\n+++ b/foo.py\n@@ -1 +1 @@\n-1\n+1\n```\n"
+    assert should_trigger_code_sandbox_tir("Apply patch", diff_resp) is False
+    # build_differential_bruteforce_prompt includes error_detail
+    bfp = build_differential_bruteforce_prompt("Solve X", "bad code", "wrong output on sample[0]")
+    assert "wrong output on sample[0]" in bfp and "```python" in bfp
     rp = build_code_repair_prompt(atcoder_prompt, bad_code, r_bad["error"])
     assert "wrong output" in rp and "```python" in rp
 
     # 7. Branch-repair prompts + library self-test
     branches = build_code_branch_prompts(atcoder_prompt, bad_code, "wrong output")
-    assert len(branches) == 2 and branches[0]["id"] == "branch_debug" and branches[1]["id"] == "branch_redesign"
+    assert len(branches) == 3 and branches[0]["id"] == "branch_debug" and branches[1]["id"] == "branch_redesign"
+    assert branches[2]["strategy"] == "cross_family_fresh"
     assert "```python" in branches[0]["prompt"] and "off-by-one" in branches[0]["prompt"]
     assert "```python" in branches[1]["prompt"] and "O(N log N)" in branches[1]["prompt"]
+    assert "```python" in branches[2]["prompt"]
 
     good_fn = "def add(a, b):\n    return a + b\n"
     st_prompt = build_library_selftest_prompt("Write add(a,b).", good_fn)
-    assert "unittest.mock" in st_prompt and "assert" in st_prompt
+    assert "unittest" in st_prompt and "happy path" in st_prompt
     good_test = "def add(a, b):\n    return a + b\n\nassert add(1, 2) == 3\nassert add(0, 0) == 0\nassert add(-1, 1) == 0\n"
     res_pass = run_library_selftest("def add(a, b):\n    return a + b\n", good_test)
     assert res_pass["ok"] is True, res_pass
@@ -569,6 +648,7 @@ def run_self_test() -> dict[str, Any]:
             "trigger_and_repair_prompt",
             "code_branch_prompts",
             "library_selftest_pass_and_bad_test_skip",
+            "extract_python_code_block_skips_doctest",
         ],
     }
 

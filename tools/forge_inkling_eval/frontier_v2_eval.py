@@ -233,10 +233,37 @@ def _assemble_bigcodebench_code(got_text: str, row: dict[str, Any]) -> str:
     """Extract Python from model output, repairing body-only answers or missing header imports."""
     cleaned = strip_thinking(got_text)
     blocks = re.findall(r"```(?:python|py)?\s*\n(.*?)```", cleaned, flags=re.DOTALL | re.IGNORECASE)
-    raw = blocks[-1] if blocks else cleaned
-    code = raw.strip("\n")
     entry_point = str(row.get("entry_point") or "task_func").strip()
     code_prompt = str(row.get("code_prompt") or "")
+
+    def _is_valid_ast(src: str) -> bool:
+        try:
+            ast.parse(src)
+            return True
+        except SyntaxError:
+            return False
+
+    if blocks:
+        raw = ""
+        for blk in reversed(blocks):
+            if f"def {entry_point}(" in blk and _is_valid_ast(blk):
+                raw = blk
+                break
+        if not raw:
+            for blk in reversed(blocks):
+                if f"def {entry_point}(" in blk:
+                    raw = blk
+                    break
+        if not raw:
+            for blk in reversed(blocks):
+                if not blk.strip().startswith(">>>") and _is_valid_ast(blk):
+                    raw = blk
+                    break
+        if not raw:
+            raw = blocks[-1]
+    else:
+        raw = cleaned
+    code = raw.strip("\n")
 
     has_def = bool(re.search(rf"^\s*def\s+{re.escape(entry_point)}\s*\(", code, flags=re.MULTILINE))
     if not has_def and code_prompt:
@@ -720,7 +747,7 @@ def _build_lcb_prompt(row: dict[str, Any]) -> str:
 
 
 def _build_bcb_prompt(row: dict[str, Any]) -> str:
-    prompt_body = str(row.get("instruct_prompt") or row.get("complete_prompt") or "").strip()
+    prompt_body = str(row.get("complete_prompt") or row.get("instruct_prompt") or "").strip()
     code_prompt = str(row.get("code_prompt") or "").strip()
     return (
         "Complete the following Python programming task accurately. "
@@ -1234,7 +1261,7 @@ def run_self_test() -> dict[str, Any]:
             u = msgs[-1]["content"]
             if "Double It" in u:
                 return "```python\nn = int(input())\nprint(2 * n)\n```"
-            if "sorted unique squares" in u:
+            if "sorted unique squares" in u or "task_func" in u:
                 return "```python\ndef task_func(nums):\n    return sorted({x * x for x in nums})\n```"
             if "astropy/astropy" in u:
                 return good_diff

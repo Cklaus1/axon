@@ -167,6 +167,8 @@ _CODATA: dict[str, float] = {
     "G": 6.67430e-11, "eps0": 8.8541878128e-12, "mu0": 1.25663706212e-6,
     "sigma_sb": 5.670374419e-8, "eV": 1.602176634e-19, "amu": 1.66053906660e-27,
     "g0": 9.80665, "R_inf": 1.0973731568539e7, "alpha_fs": 7.2973525693e-3, "a0": 5.29177210903e-11,
+    "Mpc": 3.085677581491367e22, "pc": 3.085677581491367e16, "ly": 9.4607304725808e15,
+    "AU": 1.495978707e11, "M_sun": 1.98847e30, "L_sun": 3.828e26, "R_earth": 6.371e6,
 }
 
 _ATOMIC_MASS: dict[str, float] = {
@@ -192,6 +194,25 @@ _PRELOAD_CODE = (
     "CODATA = " + repr(_CODATA) + "\n"
     "ATOMIC_MASS = " + repr(_ATOMIC_MASS) + "\n"
     "_UNIT_TABLES = " + repr(_UNIT_TABLES) + "\n"
+    "def quad(f, a, b, n=10000):\n"
+    "    n = max(2, int(n) + (int(n) % 2))\n"
+    "    h = (b - a) / n\n"
+    "    s = f(a) + f(b)\n"
+    "    for i in range(1, n, 2): s += 4.0 * f(a + i * h)\n"
+    "    for i in range(2, n, 2): s += 2.0 * f(a + i * h)\n"
+    "    return s * h / 3.0\n"
+    "def brentq(f, a, b, tol=1e-12, max_iter=200):\n"
+    "    fa, fb = f(a), f(b)\n"
+    "    if abs(fa) < tol: return float(a)\n"
+    "    if abs(fb) < tol: return float(b)\n"
+    "    if fa * fb > 0: raise ValueError('root not bracketed')\n"
+    "    for _ in range(max_iter):\n"
+    "        m = (a + b) / 2.0\n"
+    "        fm = f(m)\n"
+    "        if abs(fm) < tol or abs(b - a) < tol: return m\n"
+    "        if fa * fm < 0: b = m\n"
+    "        else: a, fa = m, fm\n"
+    "    return (a + b) / 2.0\n"
     "def convert_unit(val, from_u, to_u):\n"
     "    fl = str(from_u).strip().lower().replace(chr(176), '')\n"
     "    tl = str(to_u).strip().lower().replace(chr(176), '')\n"
@@ -291,6 +312,39 @@ def csp_backtrack(domains: dict[str, list[Any]], constraints: list[Any]) -> dict
     return solve(0, {})
 
 
+def quad(f: Any, a: float, b: float, n: int = 10000) -> float:
+    """Exact zero-dependency numerical quadrature (composite Simpson's rule)."""
+    n = max(2, int(n) + (int(n) % 2))
+    h = (b - a) / n
+    s = f(a) + f(b)
+    for i in range(1, n, 2):
+        s += 4.0 * f(a + i * h)
+    for i in range(2, n, 2):
+        s += 2.0 * f(a + i * h)
+    return s * h / 3.0
+
+
+def brentq(f: Any, a: float, b: float, tol: float = 1e-12, max_iter: int = 200) -> float:
+    """Bracketed root finder (bisection)."""
+    fa, fb = f(a), f(b)
+    if abs(fa) < tol:
+        return float(a)
+    if abs(fb) < tol:
+        return float(b)
+    if fa * fb > 0:
+        raise ValueError("root not bracketed")
+    for _ in range(max_iter):
+        m = (a + b) / 2.0
+        fm = f(m)
+        if abs(fm) < tol or abs(b - a) < tol:
+            return m
+        if fa * fm < 0:
+            b = m
+        else:
+            a, fa = m, fm
+    return (a + b) / 2.0
+
+
 def run_sandboxed_python(
     code: str, timeout_s: float = 4.0, max_mem_mb: int = 1024
 ) -> dict[str, Any]:
@@ -337,7 +391,8 @@ def run_sandboxed_python(
             "del sys, resource, _f\n"
             + _PRELOAD_CODE +
             "exec(compile(_src, '<sandbox>', 'exec'), {'__name__': '__main__', 'CODATA': CODATA, "
-            "'ATOMIC_MASS': ATOMIC_MASS, 'convert_unit': convert_unit, 'sat_solve': sat_solve, 'csp_backtrack': csp_backtrack})\n"
+            "'ATOMIC_MASS': ATOMIC_MASS, 'convert_unit': convert_unit, 'sat_solve': sat_solve, 'csp_backtrack': csp_backtrack, "
+            "'quad': quad, 'brentq': brentq})\n"
         )
         script_path = os.path.join(tmpdir, "_user_code.py")
         with open(script_path, "w") as f:
@@ -385,16 +440,39 @@ def run_sandboxed_python(
 
 
 def extract_python_block(text: str) -> str:
-    """Extract the last ```python ... ``` (or ``` ... ```) block from model text."""
+    """Extract the last ```python ... ``` (or ``` ... ```) block from model text.
+
+    When multiple fenced blocks exist, scans in reverse and returns the LAST block
+    that does NOT start with '>>>' and parses cleanly via ast.parse() (skipping
+    doctest/REPL example fences).  Falls back to the last block if none parse.
+    """
     # Strip <think>...</think> blocks
     text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
-    # Try ```python ... ``` first (last occurrence)
+    # Try ```python ... ``` first
     blocks = re.findall(r"```python\s*\n?(.*?)```", text, re.DOTALL)
     if blocks:
+        for blk in reversed(blocks):
+            s = blk.strip()
+            if s.startswith(">>>"):
+                continue
+            try:
+                ast.parse(s)
+                return s
+            except SyntaxError:
+                pass
         return blocks[-1].strip()
     # Fall back to generic ``` ... ```
     blocks = re.findall(r"```\s*\n?(.*?)```", text, re.DOTALL)
     if blocks:
+        for blk in reversed(blocks):
+            s = blk.strip()
+            if s.startswith(">>>"):
+                continue
+            try:
+                ast.parse(s)
+                return s
+            except SyntaxError:
+                pass
         return blocks[-1].strip()
     # Unclosed ```python fence: try to parse remaining text
     unclosed = re.findall(r"```python\s*\n?(.*)", text, re.DOTALL)
@@ -414,10 +492,10 @@ def build_tir_codegen_prompt(problem_prompt: str, initial_answer: str = "") -> s
         "Write a concise, self-contained Python script (at most 40 lines, "
         "NO long exploratory comments, NO prose). Do NOT import scipy — "
         "use only Python stdlib, sympy, or numpy. You may use preloaded helpers: "
-        "CODATA (physical constants), ATOMIC_MASS (element masses), convert_unit(val,from,to), "
-        "csp_backtrack(domains,constraints). "
-        "Print the final exact "
-        "numeric or symbolic answer on the last line inside a single "
+        "CODATA (physical constants incl. astro: Mpc, pc, ly, AU, M_sun, L_sun, R_earth), "
+        "ATOMIC_MASS (element masses), convert_unit(val,from,to), "
+        "csp_backtrack(domains,constraints), quad(f,a,b), brentq(f,a,b). "
+        "Include an independent self-check `assert` (e.g. plug roots back into original equations or check small-N brute-force) and print `CHECK_PASSED` before printing ONLY the final exact answer on the last line inside a single "
         "```python ... ``` block.\n\n"
         "Problem:\n"
         f"{problem_prompt}\n\n"
@@ -668,6 +746,30 @@ def _self_test() -> dict[str, Any]:
     ok_codata = abs(_CODATA["c"] - 2.998e8) < 1e5 and _CODATA["h"] > 6e-34
     results.append({"check": "codata_constants", "pass": ok_codata})
     all_ok &= ok_codata
+
+    # 10b. Astro CODATA constants
+    ok_astro = (
+        abs(_CODATA["Mpc"] - 3.085677581491367e22) < 1e10
+        and abs(_CODATA["pc"] - 3.085677581491367e16) < 1e10
+        and abs(_CODATA["AU"] - 1.495978707e11) < 1e2
+        and abs(_CODATA["M_sun"] - 1.98847e30) < 1e20
+        and abs(_CODATA["L_sun"] - 3.828e26) < 1e20
+        and abs(_CODATA["R_earth"] - 6.371e6) < 1e1
+    )
+    results.append({"check": "codata_astro", "pass": ok_astro})
+    all_ok &= ok_astro
+
+    # 10c. quad and brentq module-level + sandboxed functions (degree-4 catches swapped Simpson weights)
+    ok_quad = (
+        abs(quad(lambda x: x**2, 0.0, 3.0, n=1) - 9.0) < 1e-9
+        and abs(quad(lambda x: x**4, 0.0, 2.0, n=100) - 6.4) < 1e-6
+    )
+    ok_brentq = abs(brentq(lambda x: x**2 - 2.0, 1.0, 2.0) - math.sqrt(2)) < 1e-10
+    sb_quad = run_sandboxed_python("print(round(quad(lambda x: x**4, 0.0, 2.0, n=100), 6))")
+    ok_sb_quad = sb_quad["ok"] and sb_quad["stdout"].strip() == "6.4"
+    ok_helpers = ok_quad and ok_brentq and ok_sb_quad
+    results.append({"check": "quad_brentq_module", "pass": ok_helpers})
+    all_ok &= ok_helpers
 
     # 11. ATOMIC_MASS
     ok_amass = _ATOMIC_MASS["C"] == 12.011 and _ATOMIC_MASS["H"] == 1.008
