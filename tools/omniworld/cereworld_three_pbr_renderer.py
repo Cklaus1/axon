@@ -2740,9 +2740,13 @@ window.__cereGeometryCraftAudit = function(sceneArg){
 const keys = {};
 // Wave 17B: zen_sanctuary initial framing fits FULL Vermilion Torii gate + 3-tier Pagoda spire cleanly
 if (_initWorldId === 'zen_sanctuary') { target = [0, 3.6, -6]; goalTarget = [0, 3.6, -6]; dist = 23.5; pitch = 0.16; }
+// Blockbuster Wave 5: cinematic eye-level hero arrival framing showcasing sculpted architecture, trees & skylines
+if (_initWorldId === 'neon_harbor') { target = [-4.2, 3.3, -8.0]; goalTarget = [-4.2, 3.3, -8.0]; dist = 16.0; pitch = 0.14; yaw = -0.24; }
+if (_initWorldId === 'founders_campus') { target = [0.0, 3.5, -10.5]; goalTarget = [0.0, 3.5, -10.5]; dist = 20.0; pitch = 0.14; yaw = 0.18; }
+if (_initWorldId === 'chat_sandbox') { target = [0.0, 3.5, -10.5]; goalTarget = [0.0, 3.5, -10.5]; dist = 19.0; pitch = 0.14; yaw = 0.15; }
 // Wave 33B: Playable 3D Taste Arena Gallery Stage (360-degree rotating pedestals for 1, 2, or 4 options + Soundtrack Duel!)
 if (_initWorldId === 'taste_arena') {
-  target = [0, 1.8, -4.5]; goalTarget = [0, 1.8, -4.5]; dist = 17.8; pitch = 0.18; yaw = 0.0;
+  target = [0.0, 3.2, -9.5]; goalTarget = [0.0, 3.2, -9.5]; dist = 18.5; pitch = 0.13; yaw = 0.24;
   if (typeof crystalGroup !== 'undefined' && crystalGroup) crystalGroup.visible = false;
   if (typeof sanctumRing !== 'undefined' && sanctumRing) sanctumRing.visible = false;
   if (typeof melGroup !== 'undefined' && melGroup) { melGroup.visible = false; melGroup.traverse(o => { o.visible = false; }); }
@@ -2770,43 +2774,7 @@ if (_initWorldId === 'taste_arena') {
   );
   goldTrim.rotation.x = Math.PI / 2;
   goldTrim.position.set(0, baseY + 0.40, -1.6);
-  // North Gallery Backdrop Screen: dark obsidian-slate center panel + flanking pillars + brushed-gold lintel.
-  // Strictly on the -Z far side behind the stage (outside the 8.8m dais), never at +Z where the camera walks.
-  const _gpCvs = document.createElement('canvas'); _gpCvs.width = 1024; _gpCvs.height = 512;
-  { const g = _gpCvs.getContext('2d');
-    const rad = g.createRadialGradient(512, 256, 40, 512, 256, 480);
-    rad.addColorStop(0, '#5a162a'); rad.addColorStop(0.55, '#2b0b18'); rad.addColorStop(1, '#12060d');
-    g.fillStyle = rad; g.fillRect(0, 0, 1024, 512);
-    g.strokeStyle = '#f59e0b'; g.lineWidth = 8; g.strokeRect(24, 24, 976, 464);
-    g.strokeStyle = '#fcd34d'; g.lineWidth = 2.5; g.strokeRect(38, 38, 948, 436);
-    g.strokeStyle = 'rgba(251,191,36,0.55)'; g.lineWidth = 3;
-    for (let i = 0; i < 24; i++) { const a = (i / 24) * Math.PI * 2; g.beginPath(); g.ellipse(512 + Math.cos(a) * 240, 256 + Math.sin(a) * 165, 16, 6, a + 1.05, 0, Math.PI * 2); g.stroke(); }
-    g.fillStyle = '#fef3c7'; g.font = 'bold 52px Georgia, serif'; g.textAlign = 'center';
-    g.shadowColor = 'rgba(245,158,11,0.75)'; g.shadowBlur = 14;
-    g.fillText('TASTE ARENA', 512, 212); g.fillText('GRAND SHOWDOWN', 512, 274);
-    g.shadowBlur = 0; g.font = '24px Georgia, serif'; g.fillStyle = '#fbbf24'; g.fillText('Golden Hearth Colosseum', 512, 330);
-    g.fillStyle = '#fbbf24'; g.beginPath(); g.moveTo(512, 142); g.lineTo(488, 114); g.lineTo(512, 92); g.lineTo(536, 114); g.closePath(); g.fill(); }
-  const galleryPanel = new THREE.Mesh(
-    new THREE.PlaneGeometry(11.5, 5.4),
-    new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(_gpCvs) })
-  );
-  galleryPanel.position.set(0, baseY + 3.1, -15.5);
-  galleryPanel.castShadow = true;
-  galleryPanel.receiveShadow = true;
-  const galleryPillarL = new THREE.Mesh(
-    new THREE.BoxGeometry(0.8, 5.8, 0.8),
-    new THREE.MeshStandardMaterial({ color: 0x111827, roughness: 0.5, metalness: 0.45 })
-  );
-  galleryPillarL.position.set(-6.1, baseY + 3.2, -15.5);
-  galleryPillarL.castShadow = true;
-  const galleryPillarR = galleryPillarL.clone();
-  galleryPillarR.position.set(6.1, baseY + 3.2, -15.5);
-  const galleryLintel = new THREE.Mesh(
-    new THREE.BoxGeometry(12.6, 0.35, 0.5),
-    new THREE.MeshStandardMaterial({ color: 0xfbbf24, roughness: 0.3, metalness: 0.85 })
-  );
-  galleryLintel.position.set(0, baseY + 6.0, -15.5);
-  stageGroup.add(galleryPanel, galleryPillarL, galleryPillarR, galleryLintel);
+  // Sculpted 3D Colosseum Stone Arch + Golden Pagoda Sanctuary frame the north vista (replaces flat 2D billboard)
   // Fix: backdropWall removed — its cylinder arc wrapped BEHIND the camera (+Z) and
   // blocked the viewport when walking W/D. The dais + gold trim read as the stage alone.
   const studioKey = new THREE.PointLight(0xfff4d6, 3.4, 28);
@@ -6634,6 +6602,17 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [-44, 0, -48], h: 1.42, rotY: 0.6 },
         { pos: [44, 0, -48], h: 1.42, rotY: -0.6 },
       ], taxCategory: 'vehicles_mounts' },
+    // Sculpted 3D Golden Hearth Festival Colosseum framing (replaces flat 2D billboard)
+    { glb: 'fantasy_stone_arch_3d.glb', placements: [
+        { pos: [0, 0, -15.5], h: 8.2, rotY: 0.0 },
+      ], taxCategory: 'landmarks', walkable: true },
+    { glb: 'zen_pagoda_shrine_3d.glb', placements: [
+        { pos: [0, 0, -25.0], h: 12.8, rotY: 0.0 },
+      ], taxCategory: 'landmarks' },
+    { glb: 'bazaar_stall_3d.glb', placements: [
+        { pos: [-11.5, 0, -9.5], h: 4.4, rotY: 0.45 },
+        { pos: [11.5, 0, -9.5], h: 4.4, rotY: -0.45 },
+      ], taxCategory: 'commercial_shops' },
     // Sculpted Hunyuan3D Sakura & Teahouse flanking the Golden Hearth Stage (zero lathe vases!)
     { glb: 'zen_machiya_teahouse_3d.glb', placements: [
         { pos: [-16, 0, -14], h: 6.2, rotY: 0.38 },

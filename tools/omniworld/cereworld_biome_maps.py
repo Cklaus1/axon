@@ -1920,8 +1920,8 @@ function _buildVentureWaterfrontBiome(THREE, root, groundHeightAt){
 
   // Warm sunlit sandstone-granite organic paver plaza (Apple Park / Stanford Quad aesthetic)
   const plazaTex = _makeCanvasTex(THREE, 256, 256, 8, 8, (g, w, h) => {
-    // Warm sandstone-granite base
-    g.fillStyle = '#b8a890';
+    // Warm weathered terracotta-sandstone base
+    g.fillStyle = '#7c7060';
     g.fillRect(0, 0, w, h);
     const rowH = h / 5;
     for (let r = 0; r < 5; r++) {
@@ -1930,8 +1930,8 @@ function _buildVentureWaterfrontBiome(THREE, root, groundHeightAt){
       let bi = 0;
       while (bx < w) {
         const bw = 40 + ((r * 31 + bi * 19) % 16);
-        // Warm tonal variation per block
-        const tone = 168 + ((r * 7 + bi * 11) % 20);
+        // Warm weathered tonal variation per block
+        const tone = 108 + ((r * 7 + bi * 11) % 20);
         const rr = tone, gg = tone - 8, bb = tone - 24;
         g.fillStyle = `rgb(${rr},${gg},${bb})`;
         g.fillRect(bx + 1, r * rowH + 1, bw - 2, rowH - 2);
@@ -1939,11 +1939,11 @@ function _buildVentureWaterfrontBiome(THREE, root, groundHeightAt){
         for (let s = 0; s < 14; s++) {
           const sx = bx + 2 + Math.random() * (bw - 4);
           const sy = r * rowH + 2 + Math.random() * (rowH - 4);
-          g.fillStyle = `rgba(200,180,140,${0.06 + Math.random() * 0.08})`;
+          g.fillStyle = `rgba(130,112,88,${0.06 + Math.random() * 0.08})`;
           g.fillRect(sx, sy, 1, 1);
         }
         // Soft warm joint lines
-        g.strokeStyle = 'rgba(140,120,90,0.15)';
+        g.strokeStyle = 'rgba(96,80,60,0.18)';
         g.lineWidth = 1;
         g.beginPath(); g.moveTo(bx + 1, r * rowH + rowH - 1); g.lineTo(bx + bw - 1, r * rowH + rowH - 1); g.stroke();
         bx += bw; bi++;
@@ -1951,8 +1951,8 @@ function _buildVentureWaterfrontBiome(THREE, root, groundHeightAt){
     }
     // Warm sunlit vignette
     const vg = g.createRadialGradient(w / 2, h / 2, w * 0.3, w / 2, h / 2, w * 0.7);
-    vg.addColorStop(0, 'rgba(255,240,200,0.04)');
-    vg.addColorStop(1, 'rgba(160,140,100,0.08)');
+    vg.addColorStop(0, 'rgba(255,225,180,0.05)');
+    vg.addColorStop(1, 'rgba(96,78,56,0.10)');
     g.fillStyle = vg;
     g.fillRect(0, 0, w, h);
   }, true);
