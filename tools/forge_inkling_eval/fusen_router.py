@@ -8591,6 +8591,14 @@ def make_handler(engine: FusenRouterEngine):
             self.end_headers()
             self.wfile.write(payload)
 
+        def _send_json_gzip(self, code: int, raw: bytes) -> None:
+            """Send JSON with optional gzip compression based on Accept-Encoding."""
+            extra_headers = {}
+            if len(raw) >= 1024 and "gzip" in self.headers.get("Accept-Encoding", "").lower():
+                raw = gzip.compress(raw, compresslevel=6)
+                extra_headers = {"Content-Encoding": "gzip", "Vary": "Accept-Encoding"}
+            self._send(code, "application/json", raw, extra_headers=extra_headers)
+
         def _read_json_body(self, max_bytes: int = 1_048_576) -> tuple[dict[str, Any] | None, int]:
             length_hdr = self.headers.get("Content-Length", "0")
             try:
@@ -9396,7 +9404,7 @@ def make_handler(engine: FusenRouterEngine):
                     _ensure_omniworld_path()
                     from cereworld_world_feature_placements import list_all_world_placements  # type: ignore[import-not-found]
                     result = list_all_world_placements()
-                    self._send(200, "application/json", json.dumps(result).encode("utf-8"))
+                    self._send_json_gzip(200, json.dumps(result).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"ok": False, "error": f"feature-placements/all: {exc}"}).encode("utf-8"))
             elif re.match(r"^/v1/worlds/([^/]+)/feature-placements$", urllib.parse.urlsplit(self.path).path):
@@ -9406,7 +9414,7 @@ def make_handler(engine: FusenRouterEngine):
                     _wid = urllib.parse.urlsplit(self.path).path.split("/")[3]
                     try:
                         result = get_world_feature_placement(_wid)
-                        self._send(200, "application/json", json.dumps(result).encode("utf-8"))
+                        self._send_json_gzip(200, json.dumps(result).encode("utf-8"))
                     except KeyError:
                         self._send(404, "application/json", json.dumps({"ok": False, "error": f"unknown_world_id:{_wid}"}).encode("utf-8"))
                 except Exception as exc:
@@ -9535,7 +9543,7 @@ def make_handler(engine: FusenRouterEngine):
                     exp_ov = parse_exp_override_str(str((qs.get("exp") or [""])[0]))
                     store = WorldPackStore()
                     resolved = store.resolve_worldpack(wid, player_id=player_id, flag_overrides=flag_ov, exp_overrides=exp_ov)
-                    self._send(200, "application/json", json.dumps(resolved).encode("utf-8"))
+                    self._send_json_gzip(200, json.dumps(resolved).encode("utf-8"))
                 except KeyError as exc:
                     self._send(404, "application/json", json.dumps({"error": str(exc)}).encode("utf-8"))
                 except ValueError as exc:

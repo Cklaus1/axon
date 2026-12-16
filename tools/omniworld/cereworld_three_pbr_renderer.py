@@ -13229,6 +13229,69 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
         addM(rootGroup, mesh);
       });
 
+      // 13. AAA Map Topology: Road Network (spokes)
+      if ((m.road_network || []).length) {
+        const roadMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.88, metalness: 0.08 });
+        (m.road_network || []).forEach((spoke) => {
+          if (!spoke || !spoke.waypoints || spoke.waypoints.length < 2) return;
+          const rw = Number(spoke.width || 2.4);
+          for (let i = 0; i < spoke.waypoints.length - 1; i++) {
+            const p1 = spoke.waypoints[i];
+            const p2 = spoke.waypoints[i + 1];
+            const x1 = Number(p1[0] || 0), z1 = Number(p1[p1.length - 1] || 0);
+            const x2 = Number(p2[0] || 0), z2 = Number(p2[p2.length - 1] || 0);
+            const dx = x2 - x1;
+            const dz = z2 - z1;
+            const len = Math.hypot(dx, dz);
+            if (len < 0.1 || !isFinite(len)) continue;
+            const ang = Math.atan2(dx, dz);
+            const mx = (x1 + x2) / 2;
+            const mz = (z1 + z2) / 2;
+            const my = _gy(mx, mz, 0.03);
+            const road = new THREE.Mesh(new THREE.BoxGeometry(rw, 0.06, len), roadMat);
+            road.position.set(mx, my, mz);
+            road.rotation.y = ang;
+            addM(rootGroup, road);
+          }
+        });
+      }
+
+      // 14. AAA Map Topology: Macro Landmarks (Weenie spires)
+      if ((m.macro_landmarks || []).length) {
+        const mlBaseMat = new THREE.MeshStandardMaterial({ color: cStone, roughness: 0.72, metalness: 0.18 });
+        const mlTopMat = new THREE.MeshStandardMaterial({ color: cPrimary, roughness: 0.58, metalness: 0.25 });
+        const mlCrownMat = new THREE.MeshStandardMaterial({ color: cEmissive, emissive: cEmissive, emissiveIntensity: 1.25 });
+        (m.macro_landmarks || []).forEach((ml) => {
+          if (!ml || !ml.pos) return;
+          const g = new THREE.Group();
+          const gy = _gy(ml.pos[0], ml.pos[2], 0);
+          g.position.set(ml.pos[0], gy, ml.pos[2]);
+          const h = Number(ml.height || 22);
+          const base = new THREE.Mesh(new THREE.CylinderGeometry(2.4, 3.6, h * 0.6, 8), mlBaseMat);
+          base.position.y = h * 0.3; addM(g, base);
+          const top = new THREE.Mesh(new THREE.CylinderGeometry(1.1, 2.4, h * 0.4, 8), mlTopMat);
+          top.position.y = h * 0.8; addM(g, top);
+          const crown = new THREE.Mesh(new THREE.TorusGeometry(1.6, 0.22, 12, 24), mlCrownMat);
+          crown.position.y = h + 0.5; crown.rotation.x = Math.PI / 2; addM(g, crown);
+          rootGroup.add(g);
+        });
+      }
+
+      // 15. AAA Map Topology: Meso Ridges (Triangle Rule occlusion)
+      if ((m.meso_ridges || []).length) {
+        const ridgeMat = new THREE.MeshStandardMaterial({ color: cStone, roughness: 0.9, flatShading: true });
+        (m.meso_ridges || []).forEach((ridge) => {
+          if (!ridge || !ridge.pos) return;
+          const gy = _gy(ridge.pos[0], ridge.pos[2], 0);
+          const h = Number(ridge.height || 8);
+          const r = Number(ridge.radius || 7);
+          const mesh = new THREE.Mesh(new THREE.ConeGeometry(r, h, 5), ridgeMat);
+          mesh.position.set(ridge.pos[0], gy + h / 2, ridge.pos[2]);
+          mesh.rotation.y = Number(ridge.rotation || 0);
+          addM(rootGroup, mesh);
+        });
+      }
+
       scene.add(rootGroup);
 
       // Gentle 3D landmark animation loop (rotating turntables, swirling portals, drifting ecology herds)

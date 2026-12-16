@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
-"""CereWorld 8-World 100% Blockbuster 3D Feature Placement & Authored Content Manifests + Gates 50-52.
+"""CereWorld 8-World 100% Blockbuster 3D Feature Placement, AAA Map Topology & Gates 50-53.
 
-Every Layer 1-6 AAA system is physically placed at curated, mathematically non-overlapping
-concentric 3-ring open-world coordinates across ALL 8 CereWorlds:
-  - Inner Arrival Ring (r=16m, clear arrival vista r<10m)
-  - Mid Biome Districts Ring (r=42m, 4 named districts per world)
-  - Outer Frontier / Endgame Ring (r=74m)
+Every Layer 1-6 AAA system is physically placed across ALL 8 CereWorlds using
+AAA Open-World Map Topology (7 AAA Map Laws — BotW / Elden Ring / Witcher 3 / RDR2 / Forza):
+  1. Hub-and-Spoke Road Network (4 curved spokes) + 4 Clustered Mid-District Settlements
+     + 4 Outer Frontier Strongholds (replacing uniform concentric circles)
+  2. Velocity-Calibrated Discovery Pacing (5.5 m/s foot worlds; 20.0 m/s driving in sunset_speedway)
+  3. Nintendo "Triangle Rule" & Sightlines (2 Macro 'Weenie' skyline spires 20-26m tall visible
+     unobstructed from spawn + 4 Meso pyramidal occlusion ridges 7.5-9.5m tall hiding >=25% of outer secrets)
+  4. Strict Radial Difficulty & Risk-Reward Loot Gradient (Spearman rho >= 0.75; 0 spawn Mythics)
+  5. Intentional Negative Space Ratio (35%-65% open diagonal valleys on 2D occupancy grid)
+  6. Traversal Loop & Shortcut Interconnectivity (4 continuous Outer -> Mid -> Hub return chains)
+  7. Ecology & Environmental Storytelling Coupling (>=70% Epic-Mythic loot near dungeons/apex/turf;
+     0 apex predators in safe arrival plaza r < 22m)
 
 100% Blockbuster Target attained per world (x8 worlds):
   - 16 Walk-In Furnished 3D Interiors (128 total)
@@ -168,6 +175,111 @@ _RARITY_PYRAMID_50: tuple[str, ...] = (
 )
 
 
+_RARITY_RANK: dict[str, int] = {
+    "common": 1,
+    "uncommon": 2,
+    "rare": 3,
+    "epic": 4,
+    "legendary": 5,
+    "mythic": 6,
+}
+
+
+def _spoke_local(
+    origin: list[float],
+    spoke_deg: float,
+    radial_m: float,
+    perp_m: float = 0.0,
+    dy: float = 0.0,
+) -> list[float]:
+    """Place a point along a spoke axis (radial_m forward, perp_m sideways)."""
+    rad = math.radians(spoke_deg)
+    ux, uz = math.cos(rad), math.sin(rad)
+    px, pz = -uz, ux
+    return [
+        round(origin[0] + ux * radial_m + px * perp_m, 2),
+        round(origin[1] + dy, 2),
+        round(origin[2] + uz * radial_m + pz * perp_m, 2),
+    ]
+
+
+def _dist2d(a: list[float], b: list[float]) -> float:
+    return math.hypot(float(a[0]) - float(b[0]), float(a[2]) - float(b[2]))
+
+
+def _point_to_segment_dist2d(p: list[float], a: list[float], b: list[float]) -> float:
+    ax, az = float(a[0]), float(a[2])
+    bx, bz = float(b[0]), float(b[2])
+    px, pz = float(p[0]), float(p[2])
+    dx, dz = bx - ax, bz - az
+    seg_sq = dx * dx + dz * dz
+    if seg_sq < 1e-9:
+        return math.hypot(px - ax, pz - az)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (pz - az) * dz) / seg_sq))
+    return math.hypot(px - (ax + t * dx), pz - (az + t * dz))
+
+
+def _spearman_rho(xs: list[float], ys: list[float]) -> float:
+    """Compute exact Spearman rank correlation (handling ties via average ranks)."""
+    n = min(len(xs), len(ys))
+    if n < 3:
+        return 0.0
+
+    def _avg_ranks(vals: list[float]) -> list[float]:
+        indexed = sorted(enumerate(vals[:n]), key=lambda kv: kv[1])
+        ranks = [0.0] * n
+        i = 0
+        while i < n:
+            j = i
+            while j + 1 < n and indexed[j + 1][1] == indexed[i][1]:
+                j += 1
+            avg_r = 0.5 * (i + j) + 1.0
+            for k in range(i, j + 1):
+                ranks[indexed[k][0]] = avg_r
+            i = j + 1
+        return ranks
+
+    rx = _avg_ranks(xs)
+    ry = _avg_ranks(ys)
+    mx = sum(rx) / n
+    my = sum(ry) / n
+    num = sum((rx[i] - mx) * (ry[i] - my) for i in range(n))
+    dx = math.sqrt(sum((rx[i] - mx) ** 2 for i in range(n)))
+    dy = math.sqrt(sum((ry[i] - my) ** 2 for i in range(n)))
+    if dx < 1e-9 or dy < 1e-9:
+        return 0.0
+    return num / (dx * dy)
+
+
+def _ray_hits_cone(
+    origin: list[float],
+    eye_y: float,
+    target: list[float],
+    target_y: float,
+    cone_pos: list[float],
+    cone_height: float,
+    cone_radius: float,
+) -> bool:
+    """3D line-of-sight check from arrival eye to target against a Meso Triangle ridge cone."""
+    ox, oz = float(origin[0]), float(origin[2])
+    tx, tz = float(target[0]), float(target[2])
+    cx, cz = float(cone_pos[0]), float(cone_pos[2])
+    dx, dz = tx - ox, tz - oz
+    ray_len_sq = dx * dx + dz * dz
+    if ray_len_sq < 1e-6:
+        return False
+    t = ((cx - ox) * dx + (cz - oz) * dz) / ray_len_sq
+    if t <= 0.04 or t >= 0.96:
+        return False
+    px = ox + t * dx
+    pz = oz + t * dz
+    py = eye_y + t * (target_y - eye_y)
+    if py < 0.0 or py >= cone_height:
+        return False
+    r_at_y = cone_radius * (1.0 - py / max(0.1, cone_height))
+    return math.hypot(px - cx, pz - cz) <= r_at_y
+
+
 def _build_blockbuster_world(spec: dict[str, Any]) -> dict[str, Any]:
     wid = spec["world_id"]
     title = spec["title"]
@@ -175,42 +287,195 @@ def _build_blockbuster_world(spec: dict[str, Any]) -> dict[str, Any]:
     pal = spec["palette"]
     districts: tuple[str, str, str, str] = spec["districts"]
 
-    # Concentric 3-ring major structure slots (51 major structures, mathematically >= 8.28m apart!)
-    # Ring 1 (r=16.5m, 12 slots -> chord=8.54m), Ring 2 (r=42m, 18 slots -> chord=14.58m), Ring 3 (r=74m, 21 slots -> chord=22.05m)
-    r1 = _ring_slots(o, 16.5, 12, start_deg=-105.0)
-    r2 = _ring_slots(o, 42.0, 18, start_deg=-95.0)
-    r3 = _ring_slots(o, 74.0, 21, start_deg=-90.0)
+    is_driving = wid == "sunset_speedway"
+    traversal_speed_mps = 20.0 if is_driving else 5.5
+    s_mid = 1.95 if is_driving else 1.0
+    s_out = 2.15 if is_driving else 1.0
+    spoke_angles = (-90.0, 0.0, 90.0, 180.0)
 
-    # Assign 51 major structures cleanly across the 3 concentric rings
-    # Ring 1 (12): 2 hero interiors, 1 central mutation, 1 minigame, 1 workshop, 1 boss portal,
-    #              3 core kiosks, 1 companion camp, 1 cold open beacon, 1 primary SDK terminal
-    # Ring 2 (18): 6 district interiors, 2 regional mutations, 2 minigames, 2 workshops,
-    #              2 mini-dungeon portals, 3 outpost kiosks, 1 mid companion camp
-    # Ring 3 (21): 8 frontier interiors, 2 endgame mutations, 2 endgame minigames, 1 master workshop,
-    #              3 endgame raid portals, 2 frontier companion camps, 3 additional SDK terminals
+    # ------------------------------------------------------------------
+    # AAA MAP LAW 1: 4-Spoke Hub-and-Spoke Road Network (curved spokes)
+    # ------------------------------------------------------------------
+    road_network: list[dict[str, Any]] = []
+    for k, base_deg in enumerate(spoke_angles):
+        radii = (
+            6.5,
+            18.0,
+            round(35.0 * s_mid, 2),
+            round(51.0 * s_mid, 2),
+            round(73.0 * s_out, 2),
+            round(94.0 * s_out, 2),
+        )
+        curve_deg = (0.0, 2.5, 4.5, 2.0, -2.5, -1.0)
+        waypoints = [
+            _polar(o, radii[i], base_deg + curve_deg[i], dy=0.0)
+            for i in range(len(radii))
+        ]
+        road_network.append({
+            "id": f"{wid}_road_spoke_{k + 1}",
+            "name": f"{districts[k]} Highway" if is_driving else f"{districts[k]} Road",
+            "district": districts[k],
+            "spoke_index": k,
+            "spoke_deg": base_deg,
+            "road_kind": "spoke",
+            "width": 3.6 if is_driving else 2.4,
+            "waypoints": waypoints,
+        })
+    # Scenic Mid-District Ring Road linking all 4 clustered settlements (Hub-and-Spoke + Ring Loop)
+    ring_wps = [
+        _polar(o, round(51.0 * s_mid, 2), -90.0 + i * 22.5, dy=0.0)
+        for i in range(17)
+    ]
+    road_network.append({
+        "id": f"{wid}_road_mid_ring",
+        "name": f"{title} Ring Circuit" if is_driving else f"{title} Crossroads Ring",
+        "district": "Crossroads Ring",
+        "spoke_index": -1,
+        "spoke_deg": 0.0,
+        "road_kind": "ring_loop",
+        "width": 3.4 if is_driving else 2.2,
+        "waypoints": ring_wps,
+    })
+    if is_driving:
+        outer_gp_wps = [
+            _polar(o, round(93.0 * s_out, 2), -90.0 + i * 22.5, dy=0.0)
+            for i in range(17)
+        ]
+        road_network.append({
+            "id": f"{wid}_road_outer_gp",
+            "name": "Sunset Grand Prix Outer Circuit",
+            "district": "Canyon Drift Bowl",
+            "spoke_index": -1,
+            "spoke_deg": 0.0,
+            "road_kind": "ring_loop",
+            "width": 4.0,
+            "waypoints": outer_gp_wps,
+        })
 
-    interior_positions = [r1[0], r1[2], r2[0], r2[3], r2[6], r2[9], r2[12], r2[15], r3[0], r3[2], r3[5], r3[8], r3[11], r3[13], r3[16], r3[19]]
-    mutation_positions = [r1[1], r2[1], r2[10], r3[1], r3[12]]
-    minigame_positions = [r1[4], r2[4], r2[13], r3[4], r3[15]]
-    workshop_positions = [r1[8], r2[7], r2[16], r3[7]]
-    portal_positions = [r1[11], r2[2], r2[11], r3[3], r3[10], r3[17]]
-    kiosk_positions = [r1[5], r1[7], r1[9], r2[5], r2[8], r2[14]]
-    camp_positions = [r1[6], r2[17], r3[6], r3[18]]
-    cold_open_pos = r1[3]
-    sdk_positions = [r1[10], r3[9], r3[14], r3[20]]
+    # ------------------------------------------------------------------
+    # AAA MAP LAW 3: 2 Towering Macro "Weenie" Skyline Landmarks (20-26m)
+    #                + 4 Triangular Meso Occlusion Ridges (7.5-9.5m)
+    # ------------------------------------------------------------------
+    macro_landmarks: list[dict[str, Any]] = [
+        {
+            "id": f"{wid}_macro_weenie_1",
+            "name": f"{districts[0]} Grand Skyline Spire",
+            "district": districts[0],
+            "pos": _polar(o, round(112.0 * s_out, 2), spoke_angles[0] - 5.0, dy=0.0),
+            "height": 25.0,
+            "base_radius": 3.8,
+            "color_hex": pal["emissive"],
+        },
+        {
+            "id": f"{wid}_macro_weenie_2",
+            "name": f"{districts[2]} Horizon Monolith",
+            "district": districts[2],
+            "pos": _polar(o, round(110.0 * s_out, 2), spoke_angles[2] - 5.0, dy=0.0),
+            "height": 22.0,
+            "base_radius": 3.5,
+            "color_hex": pal["accent"],
+        },
+    ]
+
+    meso_ridges: list[dict[str, Any]] = []
+    for k, base_deg in enumerate(spoke_angles):
+        meso_ridges.append({
+            "id": f"{wid}_meso_ridge_{k + 1}",
+            "name": f"{districts[k]} Triangle Outcrop",
+            "district": districts[k],
+            "pos": _polar(o, round(33.5 * s_mid, 2), base_deg + 8.5, dy=0.0),
+            "height": round(8.6 + (k % 2) * 0.8, 2),
+            "radius": round(7.6 * (1.15 if is_driving else 1.0), 2),
+            "rotation": round(math.radians(base_deg + 35.0), 3),
+            "color_hex": pal["stone"],
+        })
+
+    # ------------------------------------------------------------------
+    # 51 Major Structures: Clustered along Hub (12) + 4 Mid Settlements (18) + 4 Outer Strongholds (21)
+    # ------------------------------------------------------------------
+    hub_slots: list[tuple[list[float], int]] = []
+    for k, base_deg in enumerate(spoke_angles):
+        hub_slots.append((_polar(o, 17.0, base_deg - 16.0), k))
+        hub_slots.append((_polar(o, 17.0, base_deg + 16.0), k))
+        hub_slots.append((_polar(o, 21.5, base_deg + 42.0), k))
+
+    mid_offsets_5 = (
+        (-7.5, -7.0),
+        (-7.5, +7.0),
+        (+2.5, -11.0),
+        (+2.5, +11.0),
+        (+11.0, -6.5),
+    )
+    mid_slots: list[tuple[list[float], int]] = []
+    for k, base_deg in enumerate(spoke_angles):
+        cnt = 5 if k in (0, 2) else 4
+        center_r = 51.0 * s_mid
+        for dr, dp in mid_offsets_5[:cnt]:
+            mid_slots.append((_spoke_local(o, base_deg + 2.0, center_r + dr * s_mid, dp * s_mid), k))
+
+    out_offsets_6 = (
+        (-10.0, -9.5),
+        (-10.0, +10.5),
+        (0.0, -13.0),
+        (0.0, +13.5),
+        (+10.0, -8.5),
+        (+10.0, +12.5),
+    )
+    out_slots: list[tuple[list[float], int]] = []
+    for k, base_deg in enumerate(spoke_angles):
+        cnt = 6 if k == 0 else 5
+        center_r = 93.0 * s_out
+        for dr, dp in out_offsets_6[:cnt]:
+            out_slots.append((_spoke_local(o, base_deg - 1.0, center_r + dr * s_out, dp * s_out), k))
+
+    interior_entries = [
+        hub_slots[0], hub_slots[3],
+        mid_slots[0], mid_slots[3], mid_slots[5], mid_slots[9], mid_slots[12], mid_slots[14],
+        out_slots[0], out_slots[2], out_slots[6], out_slots[8], out_slots[11], out_slots[13], out_slots[16], out_slots[18],
+    ]
+    mutation_entries = [hub_slots[1], mid_slots[1], mid_slots[10], out_slots[1], out_slots[12]]
+    minigame_entries = [hub_slots[4], mid_slots[2], mid_slots[11], out_slots[4], out_slots[14]]
+    workshop_entries = [hub_slots[7], mid_slots[4], mid_slots[13], out_slots[7]]
+    portal_entries = [
+        out_slots[5],   # portal 1: Legacy Raid (Outer Frontier)
+        mid_slots[8],   # portal 2: Mini-Dungeon (Mid District)
+        mid_slots[17],  # portal 3: Mini-Dungeon (Mid District)
+        out_slots[10],  # portal 4: Co-Op Raid (Outer Frontier)
+        out_slots[15],  # portal 5: Frontier Gauntlet (Outer Frontier)
+        out_slots[20],  # portal 6: Boss Rush Pantheon (Outer Frontier)
+    ]
+    kiosk_entries = [hub_slots[2], hub_slots[5], hub_slots[8], hub_slots[11], mid_slots[6], mid_slots[15]]
+    camp_entries = [hub_slots[6], mid_slots[7], out_slots[3], out_slots[17]]
+    cold_open_entry = hub_slots[9]
+    sdk_entries = [hub_slots[10], mid_slots[16], out_slots[9], out_slots[19]]
+
+    def _diff_for_dist(pos: list[float]) -> int:
+        r_norm = _dist2d(o, pos) / s_out
+        if r_norm < 26.0:
+            return 1
+        if r_norm < 48.0:
+            return 2
+        if r_norm < 70.0:
+            return 3
+        if r_norm < 94.0:
+            return 4
+        return 5
 
     # 1. 16 Walk-In Furnished 3D Interiors
     walkable_interiors: list[dict[str, Any]] = []
     for i, (bname, npc_name, greeting) in enumerate(spec["interiors_16"]):
+        pos, sp_idx = interior_entries[i]
         ring_tag = "inner_plaza" if i < 2 else ("mid_district" if i < 8 else "outer_frontier")
-        dist_name = districts[i % 4]
+        dist_name = districts[sp_idx]
         iid = f"{wid}_int_{i + 1:02d}"
         walkable_interiors.append({
             "id": iid,
             "name": bname,
             "district": dist_name,
+            "spoke_index": sp_idx,
             "ring": ring_tag,
-            "pos": interior_positions[i],
+            "difficulty_tier": _diff_for_dist(pos),
+            "pos": pos,
             "size": [7.5, 3.6, 7.5],
             "wall_hex": pal["stone"] if i % 2 == 0 else pal["primary"],
             "accent_hex": pal["accent"] if i % 2 == 0 else pal["emissive"],
@@ -218,29 +483,6 @@ def _build_blockbuster_world(spec: dict[str, Any]) -> dict[str, Any]:
             "greeting": greeting,
             "interior_quest": f"q_{wid}_int_{i + 1:02d}",
         })
-
-    # 2. 50 Grounded Shatterables across 3 rings (6 inner r=11.5m, 20 mid r=30m, 24 outer r=58m)
-    shat_pos = (
-        _ring_slots(o, 11.5, 6, start_deg=-120.0, dy=0.45)
-        + _ring_slots(o, 30.0, 20, start_deg=-80.0, dy=0.45)
-        + _ring_slots(o, 58.0, 24, start_deg=-70.0, dy=0.45)
-    )
-    shat_kinds = spec["shatter_kinds"]
-    shat_elements = spec["shatter_elements"]
-    shat_loots = spec["shatter_loots"]
-    shatterables = [
-        {
-            "id": f"{wid}_break_{i + 1:02d}",
-            "kind": shat_kinds[i % len(shat_kinds)],
-            "district": districts[i % 4],
-            "pos": shat_pos[i],
-            "element_tag": shat_elements[i % len(shat_elements)],
-            "loot_item": shat_loots[i % len(shat_loots)],
-            "xp_reward": 25 + (i % 10) * 5,
-            "color_hex": pal["wood"] if i % 2 == 0 else pal["accent"],
-        }
-        for i in range(50)
-    ]
 
     # 3. 5 Community World-State Mutation Landmarks (Acts I-V)
     mutation_landmarks = [
@@ -250,31 +492,37 @@ def _build_blockbuster_world(spec: dict[str, Any]) -> dict[str, Any]:
             "name": mname,
             "visual_type": vtype,
             "description": mdesc,
-            "district": districts[i % 4],
-            "pos": mutation_positions[i],
+            "district": districts[mutation_entries[i][1]],
+            "spoke_index": mutation_entries[i][1],
+            "difficulty_tier": _diff_for_dist(mutation_entries[i][0]),
+            "pos": mutation_entries[i][0],
             "progress_default": round(0.72 - i * 0.08, 2),
             "color_hex": pal["emissive"],
         }
         for i, (mname, vtype, mdesc) in enumerate(spec["mutations_5"])
     ]
 
-    # 4. 16 Biome-Signature 3D Traversal Anchors (4 inner r=22m, 6 mid r=49m, 6 outer r=82m)
-    trav_pos = (
-        _ring_slots(o, 22.0, 4, start_deg=-135.0, dy=2.4)
-        + _ring_slots(o, 49.0, 6, start_deg=-60.0, dy=3.0)
-        + _ring_slots(o, 82.0, 6, start_deg=-30.0, dy=3.8)
-    )
-    traversal_anchors = [
-        {
-            "id": f"{wid}_trav_{i + 1:02d}",
-            "name": spec["traversal_16"][i],
-            "mode": spec["traversal_mode"],
-            "district": districts[i % 4],
-            "pos": trav_pos[i],
-            "color_hex": pal["emissive"],
-        }
-        for i in range(16)
-    ]
+    # 4. 16 Biome-Signature 3D Traversal Anchors -> 4 Continuous Shortcut Return Chains (4 anchors/spoke)
+    traversal_anchors: list[dict[str, Any]] = []
+    chain_radii = (22.0, round(46.0 * s_mid, 2), round(70.0 * s_out, 2), round(94.0 * s_out, 2))
+    idx_t = 0
+    for k, base_deg in enumerate(spoke_angles):
+        cid = f"{wid}_return_chain_{k + 1}"
+        for j, rr in enumerate(chain_radii):
+            pos = _polar(o, rr, base_deg - 4.0 + j * 1.5, dy=round(2.4 + j * 0.45, 2))
+            traversal_anchors.append({
+                "id": f"{wid}_trav_{idx_t + 1:02d}",
+                "name": spec["traversal_16"][idx_t],
+                "mode": spec["traversal_mode"],
+                "district": districts[k],
+                "spoke_index": k,
+                "chain_id": cid,
+                "chain_index": j,
+                "connects_to": f"{wid}_trav_{idx_t:02d}" if j > 0 else f"{wid}_arrival_hub",
+                "pos": pos,
+                "color_hex": pal["emissive"],
+            })
+            idx_t += 1
 
     # 5. 5 Cozy Side Minigame Stations
     minigame_stations = [
@@ -283,8 +531,10 @@ def _build_blockbuster_world(spec: dict[str, Any]) -> dict[str, Any]:
             "name": gname,
             "game_type": gtype,
             "reward_title": rtitle,
-            "district": districts[i % 4],
-            "pos": minigame_positions[i],
+            "district": districts[minigame_entries[i][1]],
+            "spoke_index": minigame_entries[i][1],
+            "difficulty_tier": _diff_for_dist(minigame_entries[i][0]),
+            "pos": minigame_entries[i][0],
             "accent_hex": pal["accent"],
         }
         for i, (gname, gtype, rtitle) in enumerate(spec["minigames_5"])
@@ -296,14 +546,16 @@ def _build_blockbuster_world(spec: dict[str, Any]) -> dict[str, Any]:
             "id": f"{wid}_ws_{i + 1}",
             "name": wname,
             "item_kind": ikind,
-            "district": districts[i % 4],
-            "pos": workshop_positions[i],
+            "district": districts[workshop_entries[i][1]],
+            "spoke_index": workshop_entries[i][1],
+            "difficulty_tier": _diff_for_dist(workshop_entries[i][0]),
+            "pos": workshop_entries[i][0],
             "accent_hex": pal["emissive"],
         }
         for i, (wname, ikind) in enumerate(spec["workshops_4"])
     ]
 
-    # 7. 6 Instanced Co-Op Dungeons & Boss Rush Pantheon Portals
+    # 7. 6 Instanced Co-Op Dungeons & Boss Rush Pantheon Portals (Mid & Outer Frontier only!)
     dungeon_boss_portals = [
         {
             "id": f"{wid}_portal_{i + 1}",
@@ -311,8 +563,10 @@ def _build_blockbuster_world(spec: dict[str, Any]) -> dict[str, Any]:
             "tier": ptier,
             "boss_name": bname,
             "cutscene_id": f"{wid}_boss_intro" if i % 2 == 0 else f"{wid}_act_finale",
-            "district": districts[i % 4],
-            "pos": portal_positions[i],
+            "district": districts[portal_entries[i][1]],
+            "spoke_index": portal_entries[i][1],
+            "difficulty_tier": 3 if ptier == "mini_dungeon" and i in (1, 2) else (5 if ptier in ("legacy_raid", "pantheon") else 4),
+            "pos": portal_entries[i][0],
             "color_hex": pal["emissive"],
         }
         for i, (pname, ptier, bname) in enumerate(spec["portals_6"])
@@ -325,55 +579,128 @@ def _build_blockbuster_world(spec: dict[str, Any]) -> dict[str, Any]:
             "id": f"{wid}_kiosk_{kiosk_kinds[i]}",
             "kind": kiosk_kinds[i],
             "name": spec["kiosks_6"][i],
-            "district": districts[i % 4],
-            "pos": kiosk_positions[i],
+            "district": districts[kiosk_entries[i][1]],
+            "spoke_index": kiosk_entries[i][1],
+            "difficulty_tier": _diff_for_dist(kiosk_entries[i][0]),
+            "pos": kiosk_entries[i][0],
             "accent_hex": pal["accent"],
         }
         for i in range(6)
     ]
 
-    # 9. 10 Living Ecology Wildlife Herds & Faction Turf Squads (4 mid r=52m, 6 outer r=86m)
-    eco_pos = _ring_slots(o, 52.0, 4, start_deg=-45.0, dy=0.5) + _ring_slots(o, 86.0, 6, start_deg=-15.0, dy=0.5)
-    ecology_herd_spawns = [
-        {
+    # 9. 10 Living Ecology Wildlife Herds & Faction Turf Squads
+    ecology_herd_spawns: list[dict[str, Any]] = []
+    mid_eco_idx = 0
+    out_eco_idx = 0
+    for i, (sp_name, sp_role) in enumerate(spec["ecology_10"]):
+        if sp_role in ("apex_patrol", "turf_squad"):
+            sp_k = out_eco_idx % 4
+            r_eco = round((82.0 + (out_eco_idx * 4.5)) * s_out, 2)
+            ang_eco = spoke_angles[sp_k] + (10.0 if out_eco_idx % 2 == 0 else -10.0)
+            pos = _polar(o, r_eco, ang_eco, dy=0.5)
+            dtier = 5 if sp_role == "apex_patrol" else 4
+            out_eco_idx += 1
+        else:
+            sp_k = mid_eco_idx % 4
+            r_eco = round((38.0 + (mid_eco_idx * 4.2)) * s_mid, 2)
+            ang_eco = spoke_angles[sp_k] + (-14.0 if mid_eco_idx % 2 == 0 else 15.0)
+            pos = _polar(o, r_eco, ang_eco, dy=0.5)
+            dtier = 2 if mid_eco_idx < 3 else 3
+            mid_eco_idx += 1
+        ecology_herd_spawns.append({
             "id": f"{wid}_eco_{i + 1:02d}",
             "species": sp_name,
             "role": sp_role,
-            "district": districts[i % 4],
-            "pos": eco_pos[i],
+            "district": districts[sp_k],
+            "spoke_index": sp_k,
+            "difficulty_tier": dtier,
+            "pos": pos,
             "count": 4 if sp_role == "prey_herd" else 3,
             "color_hex": pal["accent"] if i % 2 == 0 else pal["emissive"],
-        }
-        for i, (sp_name, sp_role) in enumerate(spec["ecology_10"])
-    ]
+        })
 
-    # 10. 20 Async Multiplayer Floor Signposts & Ghost Trails (4 inner r=10.5m, 8 mid r=35m, 8 outer r=65m)
-    sign_pos = (
-        _ring_slots(o, 10.5, 4, start_deg=-150.0, dy=0.18)
-        + _ring_slots(o, 35.0, 8, start_deg=-75.0, dy=0.18)
-        + _ring_slots(o, 65.0, 8, start_deg=-50.0, dy=0.18)
-    )
-    async_signposts = [
-        {
-            "id": f"{wid}_sign_{i + 1:02d}",
-            "kind": "ghost_trail" if i % 3 == 2 else "lore_signpost",
-            "author": f"Mel_Voyager_{i + 1:02d}",
-            "hint": spec["signposts_20"][i],
-            "district": districts[i % 4],
-            "pos": sign_pos[i],
-            "color_hex": pal["emissive"],
-        }
-        for i in range(20)
+    # 2. 50 Grounded Shatterables along Radial Difficulty & Risk-Reward Gradient
+    threat_anchors: list[tuple[list[float], int]] = [
+        (p["pos"], p["spoke_index"]) for p in dungeon_boss_portals if _dist2d(o, p["pos"]) >= 65.0 * s_mid * 0.7
+    ] + [
+        (e["pos"], e["spoke_index"]) for e in ecology_herd_spawns if e["role"] in ("apex_patrol", "turf_squad")
     ]
+    shat_kinds = spec["shatter_kinds"]
+    shat_elements = spec["shatter_elements"]
+    shat_loots = spec["shatter_loots"]
+    shatterables: list[dict[str, Any]] = []
+    for i in range(50):
+        if i < 12:
+            sp_k = i % 4
+            r_s = 12.0 + (i // 4) * 3.2
+            ang_s = spoke_angles[sp_k] + (-12.0 + (i // 4) * 12.0)
+            pos = _polar(o, r_s, ang_s, dy=0.45)
+            rarity = "common"
+            dtier = 1
+        elif i < 30:
+            j = i - 12
+            sp_k = j % 4
+            r_s = round((38.0 + (j // 4) * 5.2) * s_mid, 2)
+            ang_s = spoke_angles[sp_k] + (-12.0 + (j % 5) * 6.0)
+            pos = _polar(o, r_s, ang_s, dy=0.45)
+            rarity = "uncommon" if j < 10 else "rare"
+            dtier = 2 if j < 10 else 3
+        else:
+            j = i - 30
+            anchor_pos, sp_k = threat_anchors[j % len(threat_anchors)]
+            offset_ang = math.radians(j * 53.0)
+            offset_r = 5.5 + (j % 3) * 1.8
+            pos = [
+                round(anchor_pos[0] + math.cos(offset_ang) * offset_r, 2),
+                round(o[1] + 0.45, 2),
+                round(anchor_pos[2] + math.sin(offset_ang) * offset_r, 2),
+            ]
+            rarity = "epic" if j < 12 else ("legendary" if j < 17 else "mythic")
+            dtier = 4 if j < 12 else 5
+        shatterables.append({
+            "id": f"{wid}_break_{i + 1:02d}",
+            "kind": shat_kinds[i % len(shat_kinds)],
+            "district": districts[sp_k],
+            "spoke_index": sp_k,
+            "difficulty_tier": dtier,
+            "rarity": rarity,
+            "rarity_rank": _RARITY_RANK[rarity],
+            "pos": pos,
+            "element_tag": shat_elements[i % len(shat_elements)],
+            "loot_item": shat_loots[i % len(shat_loots)],
+            "xp_reward": 25 + dtier * 15,
+            "color_hex": pal["wood"] if i % 2 == 0 else pal["accent"],
+        })
+
+    # 10. 20 Async Multiplayer Floor Signposts & Ghost Trails -> Breadcrumbs along the 4 curved spoke roads
+    async_signposts: list[dict[str, Any]] = []
+    sign_radii = (11.5, round(27.0 * s_mid, 2), round(45.0 * s_mid, 2), round(66.0 * s_out, 2), round(86.0 * s_out, 2))
+    idx_s = 0
+    for k, base_deg in enumerate(spoke_angles):
+        for j, rr in enumerate(sign_radii):
+            pos = _spoke_local(o, base_deg + 1.5, rr, 2.6 if j % 2 == 0 else -2.6, dy=0.18)
+            async_signposts.append({
+                "id": f"{wid}_sign_{idx_s + 1:02d}",
+                "kind": "ghost_trail" if idx_s % 3 == 2 else "lore_signpost",
+                "author": f"Mel_Voyager_{idx_s + 1:02d}",
+                "hint": spec["signposts_20"][idx_s],
+                "district": districts[k],
+                "spoke_index": k,
+                "pos": pos,
+                "color_hex": pal["emissive"],
+            })
+            idx_s += 1
 
     # 11. 4 Companion Camps hosting 8 Unique Named Recruitable Companions
     comps = spec["companions_8"]
     companion_camps = [
         {
             "id": f"{wid}_camp_{i + 1}",
-            "name": f"{districts[i]} Companion Camp",
-            "district": districts[i],
-            "pos": camp_positions[i],
+            "name": f"{districts[camp_entries[i][1]]} Companion Camp",
+            "district": districts[camp_entries[i][1]],
+            "spoke_index": camp_entries[i][1],
+            "difficulty_tier": _diff_for_dist(camp_entries[i][0]),
+            "pos": camp_entries[i][0],
             "companions": [comps[i * 2], comps[i * 2 + 1]],
             "accent_hex": pal["accent"],
         }
@@ -388,8 +715,9 @@ def _build_blockbuster_world(spec: dict[str, Any]) -> dict[str, Any]:
             "id": f"{wid}_sdk_{i + 1}",
             "name": f"{title} — {sdk_labels[i]}",
             "template": sdk_modes[i],
-            "district": districts[i % 4],
-            "pos": sdk_positions[i],
+            "district": districts[sdk_entries[i][1]],
+            "spoke_index": sdk_entries[i][1],
+            "pos": sdk_entries[i][0],
         }
         for i in range(4)
     ]
@@ -397,13 +725,13 @@ def _build_blockbuster_world(spec: dict[str, Any]) -> dict[str, Any]:
         "id": f"{wid}_cold_open_beacon",
         "name": f"{title} 60s Peak Fantasy Launch",
         "cold_open_mode": spec["cold_open_mode"],
-        "pos": cold_open_pos,
+        "pos": cold_open_entry[0],
         "creator_sdk_terminal": creator_sdk_terminals[0],
         "creator_sdk_terminals": creator_sdk_terminals,
         "color_hex": pal["emissive"],
     }
 
-    # 13. 40 Unique Landmark-Tied Bespoke Quests (16 interiors + 5 mutations + 6 dungeons + 5 minigames + 4 workshops + 4 ecology/companion)
+    # 13. 40 Unique Landmark-Tied Bespoke Quests
     bespoke_quests: list[dict[str, Any]] = []
     for i, it in enumerate(walkable_interiors):
         bespoke_quests.append({
@@ -412,6 +740,7 @@ def _build_blockbuster_world(spec: dict[str, Any]) -> dict[str, Any]:
             "title": f"{it['name']}: {it['resident_npc']}'s Request",
             "target_landmark": it["id"],
             "district": it["district"],
+            "difficulty_tier": it["difficulty_tier"],
             "xp": 160 + i * 15,
         })
     for i, mut in enumerate(mutation_landmarks):
@@ -421,6 +750,7 @@ def _build_blockbuster_world(spec: dict[str, Any]) -> dict[str, Any]:
             "title": f"Act {i + 1}: Restore {mut['name']}",
             "target_landmark": mut["id"],
             "district": mut["district"],
+            "difficulty_tier": mut["difficulty_tier"],
             "xp": 300 + i * 60,
         })
     for i, port in enumerate(dungeon_boss_portals):
@@ -430,6 +760,7 @@ def _build_blockbuster_world(spec: dict[str, Any]) -> dict[str, Any]:
             "title": f"Conquer {port['name']} ({port['boss_name']})",
             "target_landmark": port["id"],
             "district": port["district"],
+            "difficulty_tier": port["difficulty_tier"],
             "xp": 420 + i * 75,
         })
     for i, mg in enumerate(minigame_stations):
@@ -439,6 +770,7 @@ def _build_blockbuster_world(spec: dict[str, Any]) -> dict[str, Any]:
             "title": f"Master {mg['name']}",
             "target_landmark": mg["id"],
             "district": mg["district"],
+            "difficulty_tier": mg["difficulty_tier"],
             "xp": 180 + i * 25,
         })
     for i, ws in enumerate(workshop_turntables):
@@ -448,6 +780,7 @@ def _build_blockbuster_world(spec: dict[str, Any]) -> dict[str, Any]:
             "title": f"Customize at {ws['name']}",
             "target_landmark": ws["id"],
             "district": ws["district"],
+            "difficulty_tier": ws["difficulty_tier"],
             "xp": 210 + i * 30,
         })
     for i in range(4):
@@ -457,32 +790,60 @@ def _build_blockbuster_world(spec: dict[str, Any]) -> dict[str, Any]:
             "title": f"{districts[i]} Frontier Patrol with {companion_camps[i]['companions'][0]['name']}",
             "target_landmark": ecology_herd_spawns[i]["id"],
             "district": districts[i],
+            "difficulty_tier": ecology_herd_spawns[i]["difficulty_tier"],
             "xp": 260 + i * 40,
         })
 
-    # 14. 50 Unique Themed Items & Blueprints across Common->Mythic pyramid
+    # 14. 50 Unique Themed Items & Blueprints strictly mapped along Radial Risk-Reward Pyramid
     item_nouns = spec["item_nouns_10"]
     item_prefixes = spec["item_prefixes_5"]
+    hub_ints = walkable_interiors[:2]
+    mid_ints = walkable_interiors[2:8]
+    mid_ports = [dungeon_boss_portals[1], dungeon_boss_portals[2]]
+    out_ports = [dungeon_boss_portals[0], dungeon_boss_portals[3], dungeon_boss_portals[4], dungeon_boss_portals[5]]
+    pantheon_ports = [dungeon_boss_portals[0], dungeon_boss_portals[5]]
+
     bespoke_items: list[dict[str, Any]] = []
     for i in range(50):
         pfx = item_prefixes[i // 10]
         noun = item_nouns[i % 10]
         rarity = _RARITY_PYRAMID_50[i]
+        rrank = _RARITY_RANK[rarity]
+        if rarity == "common":
+            src = hub_ints[i % len(hub_ints)] if i < 12 else mid_ints[i % len(mid_ints)]
+        elif rarity == "uncommon":
+            src = mid_ints[i % len(mid_ints)]
+        elif rarity == "rare":
+            src = mid_ports[i % len(mid_ports)]
+        elif rarity == "epic":
+            src = out_ports[i % len(out_ports)]
+        elif rarity == "legendary":
+            src = out_ports[i % len(out_ports)]
+        else:
+            src = pantheon_ports[i % len(pantheon_ports)]
         bespoke_items.append({
             "id": f"{wid}_item_{i + 1:02d}",
             "name": f"{pfx} {noun}",
             "rarity": rarity,
+            "rarity_rank": rrank,
+            "difficulty_tier": src.get("difficulty_tier", rrank),
+            "drop_pos": src["pos"],
             "slot": ("weapon", "armor", "cosmetic", "blueprint", "consumable")[i % 5],
-            "source_landmark": walkable_interiors[i % 16]["id"] if i < 32 else dungeon_boss_portals[i % 6]["id"],
+            "source_landmark": src["id"],
         })
 
     return {
-        "schema": "cereworld.world_feature_placement.v2_blockbuster",
+        "schema": "cereworld.world_feature_placement.v3_aaa_topology",
         "world_id": wid,
         "title": title,
         "arrival_origin": o,
+        "traversal_speed_mps": traversal_speed_mps,
+        "world_radius_m": round(115.0 * s_out, 2),
         "districts": list(districts),
         "theme_palette": pal,
+        "road_network": road_network,
+        "macro_landmarks": macro_landmarks,
+        "meso_ridges": meso_ridges,
         "walkable_interiors": walkable_interiors,
         "shatterables": shatterables,
         "mutation_landmarks": mutation_landmarks,
@@ -1469,15 +1830,300 @@ def run_gate52_audit(worlds: tuple[str, ...] = ALL_8_WORLDS) -> dict[str, Any]:
     )
 
 
+def run_gate53_audit(worlds: tuple[str, ...] = ALL_8_WORLDS) -> dict[str, Any]:
+    """Gate 53 (Dim 70): AAA Open-World Map Topology, Discovery Pacing & Sightline Laws across all 8 worlds."""
+    t0 = time.perf_counter()
+    per_world: dict[str, Any] = {}
+    global_gaps: list[str] = []
+
+    for wid in worlds:
+        m = get_world_feature_placement(wid)
+        o = m["arrival_origin"]
+        speed_mps = float(m.get("traversal_speed_mps") or 5.5)
+        world_r = float(m.get("world_radius_m") or 115.0)
+        scale_r = world_r / 115.0
+        roads = m.get("road_network") or []
+        macros = m.get("macro_landmarks") or []
+        ridges = m.get("meso_ridges") or []
+        wgaps: list[str] = []
+
+        # Collect road segments (spokes for Law 2 travel cadence; all roads for Law 1 & Law 5)
+        road_segs: list[tuple[list[float], list[float]]] = []
+        spoke_lengths: list[float] = []
+        for sp in roads:
+            wps = sp.get("waypoints") or []
+            slen = 0.0
+            for i in range(len(wps) - 1):
+                road_segs.append((wps[i], wps[i + 1]))
+                slen += _dist2d(wps[i], wps[i + 1])
+            if sp.get("road_kind", "spoke") == "spoke":
+                spoke_lengths.append(slen)
+
+        # Collect major structures
+        major_items: list[dict[str, Any]] = []
+        for k_list in (
+            "walkable_interiors",
+            "mutation_landmarks",
+            "minigame_stations",
+            "workshop_turntables",
+            "dungeon_boss_portals",
+            "commerce_social_kiosks",
+            "companion_camps",
+            "creator_sdk_terminals",
+        ):
+            major_items.extend(m.get(k_list) or [])
+        if m.get("cold_open_beacon"):
+            major_items.append(m["cold_open_beacon"])
+
+        # LAW 1: Hub-and-Spoke Road Network & Clustered Settlements
+        # Every major structure must sit within <= 26m * scale_r of a road segment AND >= 4 spokes exist
+        max_road_dist_thresh = 26.0 * scale_r
+        near_road_count = 0
+        for item in major_items:
+            pos = item["pos"]
+            if not road_segs:
+                continue
+            dmin = min(_point_to_segment_dist2d(pos, a, b) for a, b in road_segs)
+            if dmin <= max_road_dist_thresh:
+                near_road_count += 1
+        road_attach_ratio = near_road_count / max(1, len(major_items))
+        law1_ok = len(roads) >= 4 and road_attach_ratio >= 0.85
+        if not law1_ok:
+            wgaps.append(f"law1_road_clustering:{wid}:spokes={len(roads)},attach={road_attach_ratio:.2f}")
+
+        # LAW 2: Velocity-Calibrated Discovery Pacing (Micro curiosities + Major spoke-to-spoke legs)
+        # Micro pacing along road: median spacing between consecutive road signposts / speed_mps in [1.5s, 12.0s]
+        micro_gaps_m: list[float] = []
+        signs = m.get("async_signposts") or []
+        by_spoke: dict[int, list[list[float]]] = {}
+        for s in signs:
+            by_spoke.setdefault(int(s.get("spoke_index", 0)), []).append(s["pos"])
+        for sp_pts in by_spoke.values():
+            sp_sorted = sorted(sp_pts, key=lambda p: _dist2d(o, p))
+            for i in range(len(sp_sorted) - 1):
+                micro_gaps_m.append(_dist2d(sp_sorted[i], sp_sorted[i + 1]))
+        micro_gaps_m.sort()
+        med_micro_m = micro_gaps_m[len(micro_gaps_m) // 2] if micro_gaps_m else 0.0
+        micro_sec = med_micro_m / max(0.5, speed_mps)
+        # Macro discovery leg: outer stronghold -> hub -> adjacent outer stronghold along roads (2 * mean spoke length)
+        mean_spoke_m = sum(spoke_lengths) / max(1, len(spoke_lengths))
+        macro_leg_sec = (2.0 * mean_spoke_m) / max(0.5, speed_mps)
+        law2_ok = (1.5 <= micro_sec <= 12.0) and (15.0 <= macro_leg_sec <= 45.0)
+        if not law2_ok:
+            wgaps.append(f"law2_discovery_pacing:{wid}:micro={micro_sec:.1f}s,macro={macro_leg_sec:.1f}s")
+
+        # LAW 3: Nintendo "Triangle Rule" & Macro/Meso/Micro Sightlines
+        # All Macro Weenies (>=2, height>=20m) 100% unobstructed from arrival (eye_y=1.7m)
+        # AND >= 25% of outer frontier structures/dungeons (r >= 65*scale_r) occluded by Meso ridges
+        macro_visible = 0
+        for ml in macros:
+            if float(ml.get("height", 0)) < 18.0:
+                continue
+            blocked = any(
+                _ray_hits_cone(o, 1.7, ml["pos"], float(ml["height"]), r["pos"], float(r["height"]), float(r["radius"]))
+                for r in ridges
+            )
+            if not blocked:
+                macro_visible += 1
+        outer_targets = [it for it in major_items if _dist2d(o, it["pos"]) >= 65.0 * scale_r]
+        outer_occluded = 0
+        for it in outer_targets:
+            if any(
+                _ray_hits_cone(o, 1.7, it["pos"], 2.2, r["pos"], float(r["height"]), float(r["radius"]))
+                for r in ridges
+            ):
+                outer_occluded += 1
+        occlusion_ratio = outer_occluded / max(1, len(outer_targets))
+        law3_ok = len(macros) >= 2 and macro_visible == len(macros) and len(ridges) >= 4 and occlusion_ratio >= 0.25
+        if not law3_ok:
+            wgaps.append(f"law3_triangle_sightlines:{wid}:macro_vis={macro_visible}/{len(macros)},occl={occlusion_ratio:.2f}")
+
+        # LAW 4: Radial Difficulty & Risk-Reward Loot Gradient (Spearman rho >= 0.75 + 0 spawn Mythics)
+        diff_dists: list[float] = []
+        diff_vals: list[float] = []
+        for col in (m.get("walkable_interiors") or []) + (m.get("dungeon_boss_portals") or []) + (m.get("ecology_herd_spawns") or []) + (m.get("shatterables") or []):
+            if "difficulty_tier" in col:
+                diff_dists.append(_dist2d(o, col["pos"]))
+                diff_vals.append(float(col["difficulty_tier"]))
+        rho_diff = _spearman_rho(diff_dists, diff_vals)
+
+        loot_dists: list[float] = []
+        loot_vals: list[float] = []
+        spawn_mythics = 0
+        for sh in m.get("shatterables") or []:
+            d = _dist2d(o, sh["pos"])
+            rk = float(sh.get("rarity_rank", _RARITY_RANK.get(str(sh.get("rarity", "common")), 1)))
+            loot_dists.append(d)
+            loot_vals.append(rk)
+            if rk >= 6 and d < 25.0:
+                spawn_mythics += 1
+        for bi in m.get("bespoke_items") or []:
+            dp = bi.get("drop_pos")
+            if dp:
+                d = _dist2d(o, dp)
+                rk = float(bi.get("rarity_rank", _RARITY_RANK.get(str(bi.get("rarity", "common")), 1)))
+                loot_dists.append(d)
+                loot_vals.append(rk)
+                if rk >= 6 and d < 25.0:
+                    spawn_mythics += 1
+        rho_loot = _spearman_rho(loot_dists, loot_vals)
+        law4_ok = rho_diff >= 0.75 and rho_loot >= 0.75 and spawn_mythics == 0
+        if not law4_ok:
+            wgaps.append(f"law4_radial_gradient:{wid}:rho_diff={rho_diff:.2f},rho_loot={rho_loot:.2f},spawn_mythic={spawn_mythics}")
+
+        # LAW 5: Intentional Negative Space Ratio on 2D Occupancy Grid ([0.35, 0.65])
+        cell = 10.0 * scale_r
+        struct_foot = 10.5 * scale_r
+        road_foot = 6.5 * scale_r
+        land_features = (
+            [it["pos"] for it in major_items]
+            + [ml["pos"] for ml in macros]
+            + [rg["pos"] for rg in ridges]
+            + [ec["pos"] for ec in (m.get("ecology_herd_spawns") or [])]
+        )
+        total_cells = 0
+        occ_cells = 0
+        n_steps = int(math.ceil(world_r / cell))
+        for gx in range(-n_steps, n_steps + 1):
+            cx = float(o[0]) + gx * cell
+            for gz in range(-n_steps, n_steps + 1):
+                cz = float(o[2]) + gz * cell
+                if math.hypot(cx - float(o[0]), cz - float(o[2])) > world_r:
+                    continue
+                total_cells += 1
+                pt = [cx, 0.0, cz]
+                is_occ = any(_dist2d(pt, fp) <= struct_foot for fp in land_features)
+                if not is_occ and road_segs:
+                    is_occ = any(_point_to_segment_dist2d(pt, a, b) <= road_foot for a, b in road_segs)
+                if is_occ:
+                    occ_cells += 1
+        neg_space_ratio = (total_cells - occ_cells) / max(1, total_cells)
+        law5_ok = 0.35 <= neg_space_ratio <= 0.65
+        if not law5_ok:
+            wgaps.append(f"law5_negative_space:{wid}:ratio={neg_space_ratio:.3f}")
+
+        # LAW 6: Traversal Loop & Shortcut Interconnectivity (>= 2 continuous Outer->Mid->Hub return chains)
+        chains: dict[str, list[dict[str, Any]]] = {}
+        for ta in m.get("traversal_anchors") or []:
+            cid = str(ta.get("chain_id") or "")
+            if cid:
+                chains.setdefault(cid, []).append(ta)
+        valid_chains = 0
+        max_hop = 32.0 * scale_r
+        for c_nodes in chains.values():
+            c_sorted = sorted(c_nodes, key=lambda x: int(x.get("chain_index", 0)))
+            if len(c_sorted) < 3:
+                continue
+            r_start = _dist2d(o, c_sorted[0]["pos"])
+            r_end = _dist2d(o, c_sorted[-1]["pos"])
+            hops_ok = all(
+                _dist2d(c_sorted[i]["pos"], c_sorted[i + 1]["pos"]) <= max_hop
+                for i in range(len(c_sorted) - 1)
+            )
+            if r_start <= 28.0 * scale_r and r_end >= 75.0 * scale_r and hops_ok:
+                valid_chains += 1
+        law6_ok = valid_chains >= 2
+        if not law6_ok:
+            wgaps.append(f"law6_traversal_loops:{wid}:valid_chains={valid_chains}")
+
+        # LAW 7: Ecology & Environmental Storytelling Coupling (>=70% Epic-Mythic within 12m of dungeon/apex/turf; 0 spawn apex r<22m)
+        encounters: list[list[float]] = [p["pos"] for p in (m.get("dungeon_boss_portals") or [])] + [
+            e["pos"] for e in (m.get("ecology_herd_spawns") or []) if e.get("role") in ("apex_patrol", "turf_squad")
+        ]
+        spawn_apex = sum(
+            1 for e in (m.get("ecology_herd_spawns") or [])
+            if e.get("role") == "apex_patrol" and _dist2d(o, e["pos"]) < 22.0
+        )
+        high_tier_loot: list[list[float]] = []
+        for sh in m.get("shatterables") or []:
+            if int(sh.get("rarity_rank", 1)) >= 4:
+                high_tier_loot.append(sh["pos"])
+        for bi in m.get("bespoke_items") or []:
+            if int(bi.get("rarity_rank", 1)) >= 4 and bi.get("drop_pos"):
+                high_tier_loot.append(bi["drop_pos"])
+        coupled = sum(
+            1 for lp in high_tier_loot
+            if encounters and min(_dist2d(lp, ep) for ep in encounters) <= 12.0
+        )
+        coupling_ratio = coupled / max(1, len(high_tier_loot))
+        law7_ok = coupling_ratio >= 0.70 and spawn_apex == 0
+        if not law7_ok:
+            wgaps.append(f"law7_ecology_coupling:{wid}:coupled={coupling_ratio:.2f},spawn_apex={spawn_apex}")
+
+        laws = {
+            "law1_hub_spoke_clustering": law1_ok,
+            "law2_velocity_discovery_pacing": law2_ok,
+            "law3_triangle_macro_meso_sightlines": law3_ok,
+            "law4_radial_difficulty_loot_gradient": law4_ok,
+            "law5_intentional_negative_space": law5_ok,
+            "law6_traversal_return_loops": law6_ok,
+            "law7_ecology_loot_coupling": law7_ok,
+        }
+        gv = validate_placement_geometry(wid)
+        if not gv["ok"]:
+            wgaps.append(f"placement_collision_or_invalid:{wid}")
+
+        laws_passed = sum(1 for v in laws.values() if v)
+        score = round(100.0 * (laws_passed / 7.0) * (1.0 if gv["ok"] else 0.7), 1)
+        per_world[wid] = {
+            "dim70_aaa_map_topology_pacing_sightlines": score,
+            "laws": laws,
+            "metrics": {
+                "road_spokes": len(roads),
+                "road_attach_ratio": round(road_attach_ratio, 3),
+                "traversal_speed_mps": speed_mps,
+                "micro_discovery_s": round(micro_sec, 2),
+                "macro_discovery_s": round(macro_leg_sec, 2),
+                "macro_visible": f"{macro_visible}/{len(macros)}",
+                "meso_occlusion_ratio": round(occlusion_ratio, 3),
+                "spearman_rho_difficulty": round(rho_diff, 3),
+                "spearman_rho_loot": round(rho_loot, 3),
+                "spawn_mythics": spawn_mythics,
+                "negative_space_ratio": round(neg_space_ratio, 3),
+                "traversal_return_chains": valid_chains,
+                "epic_mythic_coupling_ratio": round(coupling_ratio, 3),
+                "spawn_apex_predators": spawn_apex,
+                "min_pairwise_sep_m": gv["min_pairwise_sep_m"],
+            },
+            "gate_pass": bool(laws_passed == 7 and gv["ok"] and score >= 90.0),
+            "honest_gaps": wgaps,
+        }
+        global_gaps.extend(wgaps[:4])
+
+    mean_score = round(
+        sum(v["dim70_aaa_map_topology_pacing_sightlines"] for v in per_world.values()) / max(1, len(per_world)), 1
+    )
+    return {
+        "schema": "cereworld.worldbench_gate53.v46",
+        "gate": 53,
+        "name": "aaa_map_topology_pacing_sightlines_v46",
+        "ts_utc": _utc_now(),
+        "wall_s": round(time.perf_counter() - t0, 3),
+        "worlds_count": len(worlds),
+        "overall_dim70_aaa_map_topology_100": mean_score,
+        "min_dim70_100": min((v["dim70_aaa_map_topology_pacing_sightlines"] for v in per_world.values()), default=0.0),
+        "gate_pass": bool(per_world) and all(v["gate_pass"] for v in per_world.values()),
+        "per_world": per_world,
+        "honest_gaps": global_gaps[:25],
+    }
+
+
 def _run_self_test() -> int:
     results = {wid: validate_placement_geometry(wid) for wid in ALL_8_WORLDS}
     g51 = run_gate51_audit(ALL_8_WORLDS)
     g52 = run_gate52_audit(ALL_8_WORLDS)
-    all_ok = all(r["ok"] for r in results.values()) and len(results) == 8 and g51["gate_pass"] and g52["gate_pass"]
+    g53 = run_gate53_audit(ALL_8_WORLDS)
+    all_ok = (
+        all(r["ok"] for r in results.values())
+        and len(results) == 8
+        and g51["gate_pass"]
+        and g52["gate_pass"]
+        and g53["gate_pass"]
+    )
     print(
         json.dumps(
             {
-                "schema": "cereworld.world_feature_placements.selftest.v2_blockbuster",
+                "schema": "cereworld.world_feature_placements.selftest.v3_aaa_topology",
                 "self_test_pass": all_ok,
                 "worlds_verified": len(results),
                 "WrongAcc": 0 if all_ok else 1,
@@ -1491,6 +2137,8 @@ def _run_self_test() -> int:
                 "gate51_pass": g51["gate_pass"],
                 "gate52_score_100": g52["overall_dim69_blockbuster_depth_100"],
                 "gate52_pass": g52["gate_pass"],
+                "gate53_score_100": g53["overall_dim70_aaa_map_topology_100"],
+                "gate53_pass": g53["gate_pass"],
             },
             indent=2,
         )
@@ -1499,12 +2147,16 @@ def _run_self_test() -> int:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="CereWorld 8-World 100% Blockbuster Feature Placements & Content")
+    ap = argparse.ArgumentParser(description="CereWorld 8-World 100% Blockbuster Feature Placements, AAA Map Topology & Gates 50-53")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--audit", action="store_true")
     ap.add_argument("--audit-gate51", action="store_true")
     ap.add_argument("--audit-gate52", action="store_true")
+    ap.add_argument("--audit-gate53", action="store_true")
     args = ap.parse_args()
+    if args.audit_gate53:
+        print(json.dumps(run_gate53_audit(), indent=2))
+        return 0
     if args.audit_gate52:
         print(json.dumps(run_gate52_audit(), indent=2))
         return 0
