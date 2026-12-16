@@ -550,7 +550,19 @@ class Lv100FlywheelStore:
 
 def _probe_live_chrome_with_hud_check(world_id: str, out_dir: Path) -> dict[str, Any]:
     """Run live headless Chrome capture + check DOM HUD quest text against biome identity."""
-    chrome_res = capture_and_test_world_in_chrome(world_id, out_dir)
+    last_exc: Exception | None = None
+    chrome_res: dict[str, Any] = {}
+    for _attempt in range(2):
+        try:
+            chrome_res = capture_and_test_world_in_chrome(world_id, out_dir)
+            last_exc = None
+            break
+        except (TimeoutError, OSError) as exc:
+            last_exc = exc
+            if _attempt == 0:
+                time.sleep(2.0)
+    if last_exc is not None:
+        raise last_exc
     # Also verify live HUD text via a quick lightweight CDP check embedded in interactive smoke
     hud_quest_text = ""
     hud_mismatch = False
@@ -789,15 +801,17 @@ def _evaluate_world_with_mel_and_council(
         '"top_praise": "...", "defects": ["..."], "world_lab_pitch_title": "...", '
         '"ab_title_suggestion": "...", "ab_desc_suggestion": "..."}'
         "Scoring rubric (STRICT calibration): <=5.5 if floor looks empty/missing architecture or broken lighting; "
-        "7.8-8.9 for strong worlds with minor polish flaws; "
-        "9.0-9.6 when foreground/midground/skyline show dense sculpted 3D assets, crisp uncluttered HUD, cohesive lighting, and zero P0/P1 defects."
+        "6.5-8.9 for worlds with visible visual, audio, HUD, or pacing trade-offs; "
+        "9.0-9.6 when foreground/midground/skyline show dense sculpted 3D assets, crisp uncluttered HUD, cohesive lighting, strong audio, and zero P0/P1 defects. "
+        f"ANTI-ANCHORING: Avoid defaulting to 8.5 — score honestly to 0.1 precision weighted by THIS persona's focus ({persona.focus}), "
+        f"heard BGM={bgm_sc}/10 & Foley={foley_sc}/10, and the actual visual/HUD craft in these pixels."
     )
     with vlm_lock:
         st_mel, resp_mel = _http_post_json(
             f"{ROUTER_BASE}/v1/chat/completions",
             {
                 "model": "fusen-local",
-                "temperature": 0.2,
+                "temperature": 0.45,
                 "max_tokens": 520,
                 "messages": [
                     {"role": "system", "content": "You are Mel, an honest, perceptive AAA game playtester. Return valid JSON only."},
@@ -904,19 +918,22 @@ def _evaluate_world_with_mel_and_council(
     c3_prompt = (
         f"You are Council Judge #3 (Strict Blockbuster Gameplay, Audio & Joy Director) reviewing '{world_id}'. "
         f"Mel's joy={mel_parsed.get('joy_awe_0_10')}, NPS={mel_parsed.get('nps_0_10')}, defects={mel_parsed.get('defects')}. "
+        f"Judge #2 pixel_taste_v4={c2_score} ({c2_winner}), placed_meshes={chrome_res['placed_mesh_count']}, "
+        f"human_tom_peak_surprise={tom_summary.get('peak_surprise')}. "
         f"Live Music/Foley Taste Head: BGM={bgm_sc}/10 ({bgm_tier}), Foley={foley_sc}/10. "
         f"14 Blockbuster feature categories mounted, 7 AAA Map Topology laws pass={g53_pass}, "
         f"paragon_lv100_vfx={chrome_res.get('has_paragon_vfx')}, hud_biome_match={hud_ok}, luma_ok={luma_ok}, js_errors={chrome_res['js_error_count']}. "
-        "DEFECT-FIRST ADVERSARIAL CRITIQUE REQUIRED: First identify concrete HUD, audio/music, endgame combat, or pacing polish items, then assign a calibrated score (avoid rubber-stamping flat 9.5!). "
+        "DEFECT-FIRST ADVERSARIAL CRITIQUE REQUIRED: First identify concrete HUD, audio/music, endgame combat, or pacing polish items, then assign a calibrated score (avoid rubber-stamping flat 9.5 or flat 8.5!). "
         'Return ONLY valid JSON: {"polish_items": ["..."], "p0_p1_defects": [], "score_0_10": <float 0.0-10.0>, "verdict": "APPROVE", "top_fix": "..."}'
-        "Scoring rubric: <=6.0 if broken; 7.8-8.8 for strong worlds with HUD/audio/pacing polish gaps; 9.0-9.6 ONLY when gameplay, HUD, audio, and Lv.1-100 pacing all shine."
+        "Scoring rubric: <=6.0 if broken; 6.8-8.8 for strong worlds with HUD/audio/pacing polish gaps; 9.0-9.6 ONLY when pixel_taste_v4 (>=9.0), gameplay, HUD, audio, and Lv.1-100 pacing all shine. "
+        "ANTI-ANCHORING: NEVER default to 8.5 — differentiate worlds honestly to 0.1 precision based on pixel_taste_v4, BGM/foley craft, ToM pacing curve, and defect count."
     )
     with vlm_lock:
         st_c3, resp_c3 = _http_post_json(
             f"{ROUTER_BASE}/v1/chat/completions",
             {
                 "model": "fusen-local",
-                "temperature": 0.15,
+                "temperature": 0.40,
                 "max_tokens": 320,
                 "messages": [
                     {"role": "system", "content": "You are a strict Blockbuster Gameplay & Joy Council Judge. Return valid JSON only."},
