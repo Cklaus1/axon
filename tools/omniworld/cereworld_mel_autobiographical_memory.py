@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sqlite3
 import sys
 import tempfile
@@ -41,6 +42,18 @@ CAMPUS_DB = Path("/var/lib/axon-forge/telemetry/cereworld_founders_campus.sqlite
 # ------------------------------------------------------------------------
 # Database Engine
 # ------------------------------------------------------------------------
+
+def _token_jaccard(a: str, b: str) -> float:
+    """Return token-level Jaccard similarity between two strings."""
+    ta = {t for t in re.findall(r"[a-z0-9]+", a.lower()) if len(t) >= 3}
+    tb = {t for t in re.findall(r"[a-z0-9]+", b.lower()) if len(t) >= 3}
+    if not ta and not tb:
+        return 1.0
+    union = ta | tb
+    if not union:
+        return 0.0
+    return len(ta & tb) / len(union)
+
 
 class MelAutobiographicalMemory:
     """Mel's Cross-World Autobiographical Memory Bridge."""
@@ -82,12 +95,28 @@ class MelAutobiographicalMemory:
         summary: str,
         sentiment: float = 0.0,
         tags: tuple[str, ...] = (),
-        dedupe_key: str | None = None
+        dedupe_key: str | None = None,
+        novelty_threshold: float = 0.55
     ) -> int | None:
         """
         Idempotently persist a lived experience.
         Returns the row ID if inserted, or None if already exists (deduplicated).
         """
+        # Semantic/token-Jaccard novelty deduplication against recent same-category episodes
+        tokens = {t for t in re.findall(r"[a-z0-9]+", summary.lower()) if len(t) >= 3}
+        if len(tokens) >= 5:
+            recent = self.conn.execute(
+                """
+                SELECT summary FROM mel_life_episodes
+                WHERE world_id = ? AND category = ?
+                ORDER BY id DESC LIMIT 12
+                """,
+                (world_id, category)
+            ).fetchall()
+            for row in recent:
+                if _token_jaccard(summary, row["summary"]) >= novelty_threshold:
+                    return None
+
         tags_json = json.dumps(list(tags))
         ts = time.time()
 
@@ -114,6 +143,50 @@ class MelAutobiographicalMemory:
     def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
         """Return the column set of `table` (empty if it does not exist)."""
         return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+
+    def prune_near_duplicates(self, threshold: float = 0.55) -> int:
+        """Delete near-duplicate episodes within each (world_id, category) group.
+
+        Scans rows ordered by id ASC and removes subsequent rows whose token-Jaccard
+        similarity against any kept row in the same group is >= threshold.
+        Returns the number of deleted rows.
+        """
+        deleted = 0
+        groups = self.conn.execute(
+            """
+            SELECT world_id, category FROM mel_life_episodes
+            GROUP BY world_id, category
+            """
+        ).fetchall()
+        for g in groups:
+            rows = self.conn.execute(
+                """
+                SELECT id, summary FROM mel_life_episodes
+                WHERE world_id = ? AND category = ?
+                ORDER BY id ASC
+                """,
+                (g["world_id"], g["category"])
+            ).fetchall()
+            kept: list[dict[str, Any]] = []
+            to_delete: list[int] = []
+            for row in rows:
+                dup = False
+                for k in kept:
+                    if _token_jaccard(row["summary"], k["summary"]) >= threshold:
+                        dup = True
+                        break
+                if dup:
+                    to_delete.append(row["id"])
+                else:
+                    kept.append({"id": row["id"], "summary": row["summary"]})
+            if to_delete:
+                self.conn.executemany(
+                    "DELETE FROM mel_life_episodes WHERE id = ?",
+                    [(i,) for i in to_delete]
+                )
+                deleted += len(to_delete)
+        self.conn.commit()
+        return deleted
 
     def sync_from_world_stores(
         self,
@@ -548,6 +621,11 @@ def run_self_test() -> int:
 
     mem.record_episode("mel", "founders_campus", "venture", "pitch", "Alice pitched AI startup", 0.5, ("ai",))
     mem.record_episode("mel", "aethergate_frontier", "exploration", "sight", "Saw the floating islands", 0.8, ("aethergate",))
+
+    # 2b. Near-duplicate brazier summaries are deduplicated by novelty threshold
+    mem.record_episode("mel", "aethergate_frontier", "exploration", "sight", "The braziers glow ominously in the dark", 0.3, ("brazier",))
+    assert mem.record_episode("mel", "aethergate_frontier", "exploration", "sight", "The braziers glow ominously in the dark", 0.3, ("brazier",)) is None, "Near-duplicate brazier summary not deduplicated"
+    assert mem.record_episode("mel", "aethergate_frontier", "exploration", "sight", "A crystal cavern hums with ancient light", 0.7, ("crystal",)) is not None, "Novel observation was incorrectly deduplicated"
 
     # 3. Cross-world semantic recall
     recalls = mem.recall_context_for_world("mel", "neon_harbor", "harbor", limit=3)
