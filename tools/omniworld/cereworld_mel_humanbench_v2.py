@@ -127,7 +127,7 @@ def _pillar12_blind_mode(embodied: dict[str, Any]) -> dict[str, Any]:
             passed += 1
         else:
             gaps.append(f"{wid}: P12 blind-mode review failed")
-        if b.get("zero_telemetry_guaranteed"):
+        if b.get("zero_telemetry_verified") or b.get("zero_telemetry_guaranteed"):
             zero_tel_ok += 1
         else:
             gaps.append(f"{wid}: blind-mode zero-telemetry guarantee violated")

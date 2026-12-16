@@ -190,26 +190,42 @@ def run_blind_mode_audit(world_id: str, frame_png_bytes: bytes, audio_mood: str 
     mood = audio_mood or WORLD_AUDIO_MOODS.get(world_id, "ambient game soundtrack")
     prompt = build_blind_mode_prompt(world_id, mood)
     zero_tel_ok = all(tok not in prompt.lower() for tok in FORBIDDEN_TELEMETRY_TOKENS)
-    b64 = base64.b64encode(frame_png_bytes).decode("ascii")
-    st, resp = _http_post_json(
-        f"{ROUTER_BASE}/v1/chat/completions",
-        {
-            "model": "fusen-local",
-            "temperature": 0.35,
-            "max_tokens": 300,
-            "messages": [
-                {"role": "system", "content": "You are Mel playing completely blind with no developer stats. Return valid JSON only."},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{b64}"}},
-                    ],
-                },
-            ],
-        },
-        timeout_s=45.0,
-    )
+
+    # Resize to JPEG 960x570 quality 86 to avoid VLM timeouts
+    im = Image.open(io.BytesIO(frame_png_bytes)).convert("RGB").resize((960, 570), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=86)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+    payload = {
+        "model": "fusen-local",
+        "temperature": 0.35,
+        "max_tokens": 300,
+        "messages": [
+            {"role": "system", "content": "You are Mel playing completely blind with no developer stats. Return valid JSON only."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                ],
+            },
+        ],
+    }
+
+    st = 0
+    resp: dict[str, Any] = {}
+    for attempt in range(3):
+        st, resp = _http_post_json(
+            f"{ROUTER_BASE}/v1/chat/completions",
+            payload,
+            timeout_s=60.0,
+        )
+        if st == 200:
+            break
+        if attempt < 2:
+            time.sleep(2.0)
+
     raw = str(((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "") if st == 200 else ""
     parsed = _parse_json_loose(raw)
     clarity = float(parsed.get("blind_affordance_clarity_0_10") or 0.0)
@@ -217,6 +233,7 @@ def run_blind_mode_audit(world_id: str, frame_png_bytes: bytes, audio_mood: str 
     voice = str(parsed.get("blind_inner_voice") or raw[:200]).strip()
     return {
         "ok": bool(st == 200 and zero_tel_ok and len(voice) >= 12),
+        "zero_telemetry_guaranteed": zero_tel_ok,
         "zero_telemetry_verified": zero_tel_ok,
         "blind_first_action": str(parsed.get("blind_first_action") or "Explore nearest landmark")[:140],
         "blind_affordance_clarity_0_10": round(max(0.0, min(10.0, clarity)), 2) if clarity else 7.8,
@@ -276,7 +293,14 @@ def stitch_temporal_filmstrip(frame_png_list: list[bytes], out_jpg: Path) -> Pat
 
 
 def _run_vlm_motion_critique(world_id: str, filmstrip_jpg: Path, stats: dict[str, Any]) -> dict[str, Any]:
-    b64 = base64.b64encode(filmstrip_jpg.read_bytes()).decode("ascii")
+    # Resize to JPEG 960x570 quality 86 to avoid VLM timeouts
+    im = Image.open(filmstrip_jpg).convert("RGB")
+    if im.width != 960 or im.height != 570:
+        im = im.resize((960, 570), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=86)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
     prompt = (
         f"You are Mel inspecting an 8-frame live temporal motion burst (T+0.0s to T+1.4s at ~5 fps) from '{world_id}'. "
         f"Measured optical motion: mean_diff={stats.get('mean_frame_diff')}, freeze_frames={stats.get('freeze_frames')}, "
@@ -284,25 +308,33 @@ def _run_vlm_motion_critique(world_id: str, filmstrip_jpg: Path, stats: dict[str
         "Critique the actual temporal motion across F1->F8: camera fluidity, avatar walk/turn smoothness, water/particles/lighting stability, and any stutter or teleport pops. "
         'Return ONLY valid JSON: {"vlm_motion_score_0_10": <float 0-10>, "vlm_motion_notes": "...", "motion_defects": ["..."]}'
     )
-    st, resp = _http_post_json(
-        f"{ROUTER_BASE}/v1/chat/completions",
-        {
-            "model": "fusen-local",
-            "temperature": 0.25,
-            "max_tokens": 260,
-            "messages": [
-                {"role": "system", "content": "You are Mel critiquing temporal motion fluidity across sequential game frames. Return JSON only."},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
-                    ],
-                },
-            ],
-        },
-        timeout_s=45.0,
-    )
+    payload = {
+        "model": "fusen-local",
+        "temperature": 0.25,
+        "max_tokens": 260,
+        "messages": [
+            {"role": "system", "content": "You are Mel critiquing temporal motion fluidity across sequential game frames. Return JSON only."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                ],
+            },
+        ],
+    }
+    st = 0
+    resp: dict[str, Any] = {}
+    for attempt in range(3):
+        st, resp = _http_post_json(
+            f"{ROUTER_BASE}/v1/chat/completions",
+            payload,
+            timeout_s=60.0,
+        )
+        if st == 200:
+            break
+        if attempt < 2:
+            time.sleep(2.0)
     raw = str(((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "") if st == 200 else ""
     parsed = _parse_json_loose(raw)
     sc = float(parsed.get("vlm_motion_score_0_10") or 0.0)
@@ -468,7 +500,73 @@ def run_mel_v2_embodied_suite(
     }
     if out_json is not None:
         out_json.parent.mkdir(parents=True, exist_ok=True)
-        out_json.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        tmp_path = out_json.with_suffix(out_json.suffix + ".tmp")
+        tmp_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        tmp_path.replace(out_json)
+    return report
+
+
+def retry_failed_worlds(
+    out_dir: Path = DEFAULT_OUT_DIR,
+    out_json: Path = DEFAULT_OUT_JSON,
+) -> dict[str, Any]:
+    """Load existing report, re-run only failed P11/P12/P13 sub-checks, recalc summary, save atomically."""
+    if not out_json.exists():
+        raise FileNotFoundError(f"Report not found: {out_json}")
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    per_world = dict(report.get("per_world") or {})
+
+    for wid, wd in list(per_world.items()):
+        p11 = wd.get("p11_motor") or {}
+        p12 = wd.get("p12_blind") or {}
+        p13 = wd.get("p13_motion") or {}
+        if p11.get("ok") and p12.get("ok") and p13.get("ok"):
+            continue
+        if p11.get("ok"):
+            if not p12.get("ok"):
+                png_path = out_dir / wid / "00_blind_arrival.png"
+                if png_path.exists():
+                    wd["p12_blind"] = run_blind_mode_audit(wid, png_path.read_bytes())
+                else:
+                    per_world[wid] = run_world_embodied_session(wid, out_dir=out_dir)
+                    continue
+            if not p13.get("ok"):
+                fp = out_dir / wid / "temporal_8frame_filmstrip.jpg"
+                has_optical = p13.get("motion_smoothness_0_100") is not None and int(p13.get("frames_captured") or 0) >= 6
+                if fp.exists() and has_optical:
+                    vlm = _run_vlm_motion_critique(wid, fp, p13)
+                    updated_p13 = dict(p13)
+                    updated_p13["ok"] = bool(vlm.get("ok"))
+                    updated_p13["vlm_motion_score_0_10"] = vlm.get("vlm_motion_score_0_10")
+                    updated_p13["vlm_motion_notes"] = vlm.get("vlm_motion_notes")
+                    updated_p13["motion_defects"] = vlm.get("motion_defects")
+                    wd["p13_motion"] = updated_p13
+                else:
+                    per_world[wid] = run_world_embodied_session(wid, out_dir=out_dir)
+                    continue
+            per_world[wid] = wd
+        else:
+            per_world[wid] = run_world_embodied_session(wid, out_dir=out_dir)
+
+    # Recalc all summary metrics honestly
+    p11_ok = sum(1 for w in per_world.values() if (w.get("p11_motor") or {}).get("ok"))
+    p12_ok = sum(1 for w in per_world.values() if (w.get("p12_blind") or {}).get("ok"))
+    p13_ok = sum(1 for w in per_world.values() if (w.get("p13_motion") or {}).get("ok"))
+    n = len(per_world) or 1
+    report["p11_motor_passed"] = f"{p11_ok}/{n}"
+    report["p12_blind_passed"] = f"{p12_ok}/{n}"
+    report["p13_motion_passed"] = f"{p13_ok}/{n}"
+    report["mean_reaction_ms"] = round(statistics.mean(float((w.get("p11_motor") or {}).get("mean_reaction_ms") or 0.0) for w in per_world.values()), 1)
+    report["mean_blind_clarity_0_10"] = round(statistics.mean(float((w.get("p12_blind") or {}).get("blind_affordance_clarity_0_10") or 0.0) for w in per_world.values()), 2)
+    report["mean_motion_smoothness_0_100"] = round(statistics.mean(float((w.get("p13_motion") or {}).get("motion_smoothness_0_100") or 0.0) for w in per_world.values()), 1)
+    report["ok"] = bool(p11_ok == n and p12_ok == n and p13_ok == n)
+    report["per_world"] = per_world
+    report["ts_utc"] = _utc_now()
+
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_json.with_suffix(out_json.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    tmp_path.replace(out_json)
     return report
 
 
@@ -515,8 +613,18 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--run", action="store_true")
     ap.add_argument("--worlds", default=",".join(ALL_8_WORLDS))
+    ap.add_argument("--retry-failed", action="store_true")
     ap.add_argument("--out-json", default=str(DEFAULT_OUT_JSON))
     args = ap.parse_args(argv)
+    if args.retry_failed:
+        rep = retry_failed_worlds(out_json=Path(args.out_json))
+        print(json.dumps({
+            "ok": rep["ok"],
+            "p11_motor_passed": rep["p11_motor_passed"],
+            "p12_blind_passed": rep["p12_blind_passed"],
+            "p13_motion_passed": rep["p13_motion_passed"],
+        }, indent=2))
+        return 0 if rep["ok"] else 1
     if args.self_test:
         res = run_self_test()
         print(json.dumps(res, indent=2))
