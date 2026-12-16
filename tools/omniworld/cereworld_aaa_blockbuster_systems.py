@@ -1241,6 +1241,117 @@ def run_self_test() -> Dict[str, Any]:
     return {"schema": SCHEMA, "self_test_pass": wrong_acc == 0, "WrongAcc": wrong_acc, "checks": checks}
 
 
+# ---------------------------------------------------------------------------
+# Public HTTP Facade (used by fusen_router.py make_handler)
+# ---------------------------------------------------------------------------
+
+def http_route_aaa_blockbuster(
+    route: str,
+    *,
+    method: str = "GET",
+    world_id: str = "",
+    player_id: str = "guest",
+    owner_id: str = "",
+    body: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Single-entry dispatch facade for all 9 AAA Blockbuster HTTP endpoints.
+
+    Called by fusen_router.py make_handler for GET and POST requests.
+    Returns a dict with ``ok`` key; the router serialises to JSON.
+    """
+    store = get_blockbuster_store()
+    data = body or {}
+    action = str(data.get("action", "")).strip().lower()
+
+    if route == "cold-open":
+        if method == "POST":
+            return store.complete_cold_open(world_id, player_id)
+        return store.get_cold_open(world_id, player_id)
+
+    if route == "async-presence":
+        if method == "POST":
+            if action == "signpost":
+                return store.post_signpost(
+                    world_id,
+                    str(data.get("author_id") or player_id),
+                    str(data.get("message", "")),
+                    float(data.get("x", 0.0)),
+                    float(data.get("y", 0.0)),
+                    float(data.get("z", 0.0)),
+                )
+            if action == "appraise":
+                return store.appraise_signpost(str(data.get("signpost_id", "")), int(data.get("delta", 1)))
+            if action == "ghost":
+                return store.record_ghost(
+                    world_id,
+                    player_id,
+                    str(data.get("kind", "ghost_lap")),
+                    data.get("spline") if isinstance(data.get("spline"), list) else [],
+                    float(data["lap_time_s"]) if data.get("lap_time_s") is not None else None,
+                )
+            return {"ok": False, "error": f"unknown async-presence action: {action}"}
+        return store.list_async_presence(world_id)
+
+    if route == "builds":
+        if method == "POST":
+            if action == "unlock":
+                return store.unlock_skill_node(world_id, player_id, str(data.get("node_id", "")))
+            if action == "respec":
+                return store.respec_build(world_id, player_id)
+            if action == "loadout":
+                sg = data.get("stat_gear") if isinstance(data.get("stat_gear"), dict) else {}
+                return store.save_loadout(world_id, player_id, str(data.get("name", "Preset")), sg)
+            if action == "transmog":
+                return store.set_transmog(world_id, player_id, str(data.get("slot", "outfit")), str(data.get("cosmetic_item_id", "")))
+            return {"ok": False, "error": f"unknown builds action: {action}"}
+        return store.get_player_build(world_id, player_id)
+
+    if route == "guidance":
+        return store.get_diegetic_guidance(world_id)
+
+    if route == "boss-choreography":
+        hp_pct = float(data.get("hp_pct", 100.0))
+        return store.get_boss_choreography(world_id, hp_pct)
+
+    if route == "companions":
+        if method == "POST":
+            if action == "recruit":
+                comp_ids = data.get("companion_ids") if isinstance(data.get("companion_ids"), list) else []
+                return store.recruit_companions(world_id, player_id, comp_ids)
+            if action == "banter":
+                return store.trigger_companion_banter(world_id, player_id, str(data.get("choice_flag", "default")))
+            return {"ok": False, "error": f"unknown companions action: {action}"}
+        return store.get_companion_squad(world_id, player_id)
+
+    if route == "media-capture":
+        if method == "POST":
+            meta = data.get("meta") if isinstance(data.get("meta"), dict) else {}
+            return store.save_media_capture(world_id, player_id, str(data.get("kind", "photo_mode")), meta)
+        return store.list_media_captures(world_id or None, player_id or None)
+
+    if route == "housing":
+        if method == "POST":
+            payload = data.get("payload") if isinstance(data.get("payload"), dict) else {}
+            return store.update_housing(owner_id, action=action, payload=payload)
+        return store.get_housing(owner_id)
+
+    if route == "wardrobe":
+        if method == "POST":
+            if action == "unlock":
+                return store.unlock_wardrobe_item(player_id, str(data.get("item_id", "")))
+            if action == "equip":
+                return store.equip_wardrobe_item(player_id, str(data.get("item_id", "")), str(data.get("target_world", "founders_campus")))
+            return {"ok": False, "error": f"unknown wardrobe action: {action}"}
+        return store.get_cross_world_wardrobe(player_id)
+
+    if route == "season-track":
+        if method == "POST":
+            return store.claim_season_tier(player_id, int(data.get("tier", 0)))
+        return {"ok": True, "track": build_ethical_season_track()}
+
+    return {"ok": False, "error": f"unknown AAA blockbuster route: {route}"}
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="CereWorld All-9 AAA Blockbuster Systems + WorldBench v3.7 Gates 39 & 40")
     ap.add_argument("--self-test", action="store_true")
