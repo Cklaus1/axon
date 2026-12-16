@@ -5793,12 +5793,28 @@ class FusenRouterEngine:
             or bool(clean_body.get("tools"))
         ):
             return "skipped", raw
+        # Skip Python/SymPy TIR on Python function-completion / codegen prompts so it never fires
+        # on HumanEval-style `def ...` bodies (e.g. gcd / mean_absolute_deviation) that merely use
+        # math docstrings; protects both competition_math and stem_code_edit tiers.
+        _pl = prompt.lower()
+        if any(
+            k in _pl
+            for k in (
+                "complete the following python",
+                "write a python function",
+                "sample input",
+                "task_func",
+                "competitive programming",
+                "unified diff",
+                "unittest",
+            )
+        ) or re.search(r"(?m)^\s*def\s+[a-z_][a-z0-9_]*\s*\(", prompt):
+            return "skipped", raw
         # Only trigger on hard math / competition_math tier, or explicit header
         tb = plan.get("token_budget") if isinstance(plan.get("token_budget"), dict) else {}
         a7 = plan.get("adaptive_7axis") if isinstance(plan.get("adaptive_7axis"), dict) else {}
         tier = str(tb.get("tier") or a7.get("tier") or plan.get("tier") or "")
         if "competition_math" not in tier and "hard_math" not in tier:
-            _pl = prompt.lower()
             if not ("stem_code_edit" in tier and not any(k in _pl for k in ("sample input", "task_func", "competitive programming", "unified diff", "unittest"))):
                 if _hdr_ci(incoming_headers or {}, "x-fusen-python-tir") != "1":
                     return "skipped", raw
