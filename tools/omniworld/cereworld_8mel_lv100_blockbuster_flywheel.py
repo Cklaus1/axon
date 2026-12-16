@@ -803,7 +803,7 @@ def _evaluate_world_with_mel_and_council(
         "Scoring rubric (STRICT calibration): <=5.5 if floor looks empty/missing architecture or broken lighting; "
         "6.5-8.9 for worlds with visible visual, audio, HUD, or pacing trade-offs; "
         "9.0-9.6 when foreground/midground/skyline show dense sculpted 3D assets, crisp uncluttered HUD, cohesive lighting, strong audio, and zero P0/P1 defects. "
-        f"ANTI-ANCHORING: Avoid defaulting to 8.5 — score honestly to 0.1 precision weighted by THIS persona's focus ({persona.focus}), "
+        f"ANTI-ANCHORING: Avoid defaulting to 8.5 — score honestly to 0.1 precision weighted by THIS persona's focus ({', '.join(persona.focus_areas)}), "
         f"heard BGM={bgm_sc}/10 & Foley={foley_sc}/10, and the actual visual/HUD craft in these pixels."
     )
     with vlm_lock:
