@@ -1119,6 +1119,31 @@ export function initAaaGameplaySystems(ctx){
   eventBeacon.userData.isUtilitySurface = true;
   aaa3dGroup.add(eventBeacon);
 
+  // #12 P12 Diegetic Active Quest Beacon (golden ring + light beam + spinning diamond)
+  const questBeacon = new THREE.Group();
+  const qbRing = new THREE.Mesh(
+    new THREE.RingGeometry(0.45, 1.35, 28),
+    new THREE.MeshBasicMaterial({ color: 0xfacc15, transparent: true, opacity: 0.85, side: THREE.DoubleSide, depthWrite: false })
+  );
+  qbRing.rotation.x = -Math.PI / 2;
+  qbRing.position.y = 0.06;
+  const qbBeam = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.18, 0.42, 12, 12, 1, true),
+    new THREE.MeshBasicMaterial({ color: 0xfde68a, transparent: true, opacity: 0.16, side: THREE.DoubleSide, depthWrite: false })
+  );
+  qbBeam.position.y = 6.0;
+  const qbDiamond = new THREE.Mesh(
+    new THREE.OctahedronGeometry(0.55, 0),
+    new THREE.MeshStandardMaterial({ color: 0xfacc15, emissive: 0xf59e0b, emissiveIntensity: 0.9, roughness: 0.25, metalness: 0.4 })
+  );
+  qbDiamond.position.y = 3.2;
+  questBeacon.add(qbRing, qbBeam, qbDiamond);
+  questBeacon.visible = false;
+  questBeacon.userData.isUtilitySurface = true;
+  questBeacon.userData.diamond = qbDiamond;
+  questBeacon.userData.ring = qbRing;
+  aaa3dGroup.add(questBeacon);
+
   // #11 3D Holographic Speedway Ghost Replay Car
   const ghostCar = new THREE.Group();
   const ghostMat = new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x38bdf8, emissiveIntensity: 0.45, roughness: 0.25, metalness: 0.5, transparent: true, opacity: 0.48, wireframe: false });
@@ -1382,9 +1407,11 @@ export function initAaaGameplaySystems(ctx){
               '⚡ EVENT: ' + _esc(state.worldEvent.spec.title) + ' (' + Math.ceil(state.worldEvent.remainingSec) + 's)</div>';
     }
     html += '<div style="margin-top:5px;color:' + theme.muted + ';font-size:11px;">Lv.' + state.level + ' · ' + state.gold + 'g · SP:' + state.skillPoints + '</div>';
-    // Beginner control legend (ultra-compact, no wrap; hidden for Sunset Speedway)
-    if (worldId !== 'sunset_speedway') {
-      html += '<div style="margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:10px;opacity:0.84;color:' + theme.muted + ';">WASD · E · F · Space</div>';
+    // Beginner control legend (ultra-compact, no wrap; world-specific wording)
+    if (worldId === 'sunset_speedway') {
+      html += '<div style="margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:10px;opacity:0.84;color:' + theme.muted + ';">W/S Drive · A/D Steer · Space Drift · E Pit</div>';
+    } else {
+      html += '<div style="margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:10px;opacity:0.84;color:' + theme.muted + ';">WASD Move · E Interact · F Parry · Space Dodge</div>';
     }
     trackerEl.innerHTML = html;
   }
@@ -1398,6 +1425,12 @@ export function initAaaGameplaySystems(ctx){
   zoneBannerEl.style.cssText = 'position:fixed;top:44px;left:50%;transform:translateX(-50%);pointer-events:none;z-index:2700;padding:6px 16px;border-radius:8px;background:rgba(8,12,24,0.92);border:1.5px solid rgba(148,163,184,0.4);color:#e2e8f0;font-size:13px;font-family:Inter,system-ui,sans-serif;backdrop-filter:blur(4px);opacity:0;transition:opacity 0.3s ease;display:none;text-align:center;text-shadow:0 1px 2px rgba(0,0,0,0.8);';
   rootEl.appendChild(compassEl);
   rootEl.appendChild(zoneBannerEl);
+
+  // P12 Contextual Interact Prompt Pill (bottom-center, hidden during modals/photo mode)
+  const interactPromptEl = document.createElement('div');
+  interactPromptEl.id = 'cereAaaInteractPrompt';
+  interactPromptEl.style.cssText = 'position:fixed;bottom:64px;left:50%;transform:translateX(-50%);pointer-events:none;z-index:2690;padding:6px 16px;border-radius:20px;background:rgba(8,12,24,0.92);border:1.5px solid #facc15;color:#fef9c3;font-size:13px;font-weight:600;font-family:Inter,system-ui,sans-serif;white-space:nowrap;backdrop-filter:blur(6px);display:none;text-shadow:0 1px 2px rgba(0,0,0,0.8);box-shadow:0 4px 16px rgba(0,0,0,0.6);';
+  rootEl.appendChild(interactPromptEl);
 
   // Sunset Speedway Drift Multiplier Bar
   let driftBarEl = null;
@@ -2547,7 +2580,7 @@ export function initAaaGameplaySystems(ctx){
       climaxComplete: !!state.climaxComplete,
       accessibility: { ...state.accessibility },
     }),
-    _internals: { ctx, lockReticle, parryFlash, wayMotes, bossTelegraphRing, gliderWings, jumpRing, eventBeacon, ghostCar, _renderQuestTracker, _renderCombatHud, _renderSubtitle, _applyEnvironmentLighting, syncProgression, updateCompass, onKeyDown, onKeyUp },
+    _internals: { ctx, lockReticle, parryFlash, wayMotes, bossTelegraphRing, gliderWings, jumpRing, eventBeacon, ghostCar, questBeacon, interactPromptEl, _renderQuestTracker, _renderCombatHud, _renderSubtitle, _applyEnvironmentLighting, syncProgression, updateCompass, onKeyDown, onKeyUp },
   };
   _aaa = api;
   window.__cereAaaSystems = api;
@@ -2728,6 +2761,47 @@ export function updateAaaGameplaySystems(dt, elapsed, frameState){
       s.worldEvent.active = false;
       inn.eventBeacon.visible = false;
       inn._renderQuestTracker();
+    }
+  }
+
+  // #12 P12 Diegetic Active Quest Beacon: always-visible golden guidance marker
+  {
+    const allDone = s.quests.list.length > 0 && s.quests.list.every(x => x.completed);
+    if (allDone) {
+      inn.questBeacon.visible = false;
+      inn.interactPromptEl.style.display = 'none';
+    } else {
+      let bq = s.quests.list.find(x => x.id === s.quests.activeId && !x.completed) || s.quests.list.find(x => !x.completed) || null;
+      const bst = bq ? bq.stages[Math.min(bq.stage, bq.stages.length - 1)] : null;
+      const btx = bst ? Number(bst.x || 0) : s.boss.x;
+      const btz = bst ? Number(bst.z || -12) : s.boss.z;
+      const dx = btx - px, dz = btz - pz;
+      const dist = Math.hypot(dx, dz);
+      let bx = btx, bz = btz;
+      if (dist > 15) {
+        // Project guidance beacon 12.5m along the player→target vector so it is always in view
+        const inv = 12.5 / Math.max(0.001, dist);
+        bx = px + dx * inv;
+        bz = pz + dz * inv;
+      }
+      const gh2 = inn.ctx.groundHeightAt || (() => 0);
+      inn.questBeacon.visible = true;
+      inn.questBeacon.position.set(bx, gh2(bx, bz), bz);
+      const dia = inn.questBeacon.userData.diamond;
+      if (dia) {
+        dia.position.y = 3.2 + Math.sin(elapsed * 2.2) * 0.28;
+        dia.rotation.y = elapsed * 1.8;
+      }
+      const ring = inn.questBeacon.userData.ring;
+      if (ring) ring.material.opacity = 0.55 + 0.35 * (0.5 + 0.5 * Math.sin(elapsed * 3.0));
+      // Contextual interact prompt pill (hidden during modals / photo mode)
+      const promptHidden = !!s.activeModal || (s.photoMode.active && s.photoMode.hideHud);
+      if (promptHidden || dist > 15 || !bst) {
+        inn.interactPromptEl.style.display = 'none';
+      } else {
+        inn.interactPromptEl.style.display = 'block';
+        inn.interactPromptEl.textContent = '[E] ' + String(bst.title || '');
+      }
     }
   }
 
