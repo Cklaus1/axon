@@ -39,6 +39,17 @@ WORLD_BGM_FILES: dict[str, str] = {
     "chat_sandbox": "bgm_friends_lounge.ogg",
 }
 
+WORLD_FOLEY_FILES: dict[str, tuple[str, ...]] = {
+    "aethergate_frontier": ("sfx_footstep_stone.ogg", "sfx_sword_slash.ogg", "sfx_chest_open.ogg"),
+    "neon_harbor": ("sfx_rain_ambience.ogg", "sfx_parry_clang.ogg", "sfx_dodge_roll.ogg"),
+    "zen_sanctuary": ("sfx_wind_chime.ogg", "sfx_footstep_water.ogg", "sfx_footstep_grass.ogg"),
+    "sunset_speedway": ("sfx_car_rev.ogg", "sfx_tire_screech.ogg", "sfx_level_up.ogg"),
+    "sunken_catacombs": ("sfx_footstep_stone.ogg", "sfx_door_creak.ogg", "sfx_spell_cast.ogg"),
+    "taste_arena": ("sfx_coin_collect.ogg", "sfx_level_up.ogg", "sfx_parry_clang.ogg"),
+    "founders_campus": ("sfx_footstep_stone.ogg", "sfx_door_creak.ogg", "sfx_coin_collect.ogg"),
+    "chat_sandbox": ("sfx_wind_chime.ogg", "sfx_footstep_grass.ogg", "sfx_coin_collect.ogg"),
+}
+
 FEATURE_NAMES: tuple[str, ...] = (
     "rms_dbfs",
     "peak_dbfs",
@@ -436,7 +447,13 @@ def score_audio_file(
 def score_world_audio(world_id: str, media_dir: Path = DEFAULT_MEDIA_DIR, model_path: Path = DEFAULT_MODEL_PATH) -> dict[str, Any]:
     bgm_name = WORLD_BGM_FILES.get(world_id, "bgm_sanctum.ogg")
     bgm_res = score_audio_file(media_dir / bgm_name, domain="music_ost", model_path=model_path)
-    sfx_candidates = sorted(media_dir.glob("sfx_*.ogg"))[:3]
+
+    # Prefer world-specific biome foley; fall back to first 3 available sfx files.
+    foley_names = WORLD_FOLEY_FILES.get(world_id, ())
+    sfx_candidates = [media_dir / name for name in foley_names if (media_dir / name).is_file()]
+    if not sfx_candidates:
+        sfx_candidates = sorted(media_dir.glob("sfx_*.ogg"))[:3]
+
     sfx_scores = [score_audio_file(p, domain="foley_sfx", model_path=model_path) for p in sfx_candidates]
     mean_sfx = round(float(np.mean([s["score_0_10"] for s in sfx_scores if s.get("ok")])), 2) if sfx_scores else 0.0
     return {
