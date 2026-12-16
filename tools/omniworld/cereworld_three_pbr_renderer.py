@@ -3423,6 +3423,148 @@ window.__cereCollisionProbe = function(){
   };
 };
 
+// Auto-Box3 Prop Collision & Live Runtime Bounding-Box Auditor (Top-100 QA Gate 54)
+const _BBOX_SKIP_RE = /sky|cloud|water|pond|terrain|ground|floor|road|track|asphalt|grass|petal|particle|glow|ring|beacon|mote|avatar|npc|mel|car|vehicle|light|shadow|collider|reticle|glider|ghost|death/i;
+function _collectSolidPropBoxes(){
+  const results = [];
+  const tmpBox = new THREE.Box3();
+  const tmpSize = new THREE.Vector3();
+  const tmpCenter = new THREE.Vector3();
+  function walk(node, depth){
+    if (!node || !node.visible || depth > 6) return;
+    if (node === TerrainMesh || node === starterCar) return;
+    if (node.isLight || node.isCamera || node.isSprite || node.isPoints || node.isLine || node.isInstancedMesh || node.isSkinnedMesh) return;
+    const ud = node.userData || {};
+    if (ud.isUtilitySurface || ud.isAvatar || ud.isVehicle || ud.isVfx || ud.isNoCollide) return;
+    const nm = String(node.name || '');
+    if (nm && _BBOX_SKIP_RE.test(nm)) return;
+    if (node.isMesh) {
+      tmpBox.setFromObject(node);
+      if (!tmpBox.isEmpty()) {
+        tmpBox.getSize(tmpSize);
+        tmpBox.getCenter(tmpCenter);
+        const maxFoot = Math.max(tmpSize.x, tmpSize.z);
+        if (maxFoot >= 0.45 && maxFoot <= 14.0 && tmpSize.y >= 0.80 && tmpSize.y <= 24.0) {
+          results.push({ node, name: nm || 'mesh', box: tmpBox.clone(), size: tmpSize.clone(), center: tmpCenter.clone(), ud });
+        }
+      }
+      return;
+    }
+    // Check if a named semantic prop/building Group already bounds a single solid object (0.6..14m)
+    if (depth >= 1 && nm && node.children && node.children.length > 0 && node.children.length <= 48) {
+      tmpBox.setFromObject(node);
+      if (!tmpBox.isEmpty()) {
+        tmpBox.getSize(tmpSize);
+        tmpBox.getCenter(tmpCenter);
+        const maxFoot = Math.max(tmpSize.x, tmpSize.z);
+        if (maxFoot >= 0.65 && maxFoot <= 14.0 && tmpSize.y >= 0.85 && tmpSize.y <= 24.0) {
+          results.push({ node, name: nm, box: tmpBox.clone(), size: tmpSize.clone(), center: tmpCenter.clone(), ud });
+          return; // do not double-count child meshes of this prop group
+        }
+      }
+    }
+    const ch = node.children || [];
+    for (let i = 0; i < ch.length; i++) walk(ch[i], depth + 1);
+  }
+  walk(scene, 0);
+  return results;
+}
+
+window.__cereAutoRegisterBox3Colliders = function(){
+  const items = _collectSolidPropBoxes();
+  let registered = 0;
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    if (it.ud.isFloating || it.ud.isAerial) continue;
+    const cx = it.center.x, cz = it.center.z;
+    if (Math.hypot(cx, cz) < 3.5) continue; // never block spawn origin
+    if (Math.abs(cx) > 68 || Math.abs(cz) > 68) continue;
+    const hw = Math.max(0.28, Math.min(6.0, it.size.x * 0.45));
+    const hd = Math.max(0.28, Math.min(6.0, it.size.z * 0.45));
+    let dup = false;
+    for (let j = 0; j < dynamicBiomeColliders.length; j++) {
+      const dc = dynamicBiomeColliders[j];
+      if (Math.hypot(dc.x - cx, dc.z - cz) < 0.85) { dup = true; break; }
+    }
+    if (!dup) {
+      for (let j = 0; j < staticColliders.length; j++) {
+        const sc = staticColliders[j];
+        if (_colliderActive(sc) && Math.hypot(sc.x - cx, sc.z - cz) < 0.85) { dup = true; break; }
+      }
+    }
+    if (!dup) {
+      dynamicBiomeColliders.push({ kind: 'obb', x: +cx.toFixed(2), z: +cz.toFixed(2), hw: +hw.toFixed(2), hd: +hd.toFixed(2), rotY: 0, r: +Math.hypot(hw, hd).toFixed(2), tag: 'auto_box3:' + it.name });
+      registered += 1;
+    }
+  }
+  return {
+    registered,
+    totalDynamicColliders: dynamicBiomeColliders.length,
+    totalStaticColliders: staticColliders.filter(_colliderActive).length,
+  };
+};
+
+window.__cereAuditBoundingBoxes = function(){
+  const reg = window.__cereAutoRegisterBox3Colliders();
+  const items = _collectSolidPropBoxes();
+  let floatingCount = 0;
+  let buriedCount = 0;
+  let severeInterpenetrationCount = 0;
+  const sampleIssues = [];
+  for (let i = 0; i < items.length; i++) {
+    const it = items[i];
+    const gh = typeof groundHeightAt === 'function' ? groundHeightAt(it.center.x, it.center.z) : 0;
+    const airGap = it.box.min.y - gh;
+    if (airGap > 0.45 && !it.ud.isFloating && !it.ud.isAerial) {
+      floatingCount += 1;
+      if (sampleIssues.length < 6) sampleIssues.push('floating:' + it.name + '(+' + airGap.toFixed(2) + 'm)');
+    }
+    if (it.box.max.y < gh - 0.30) {
+      buriedCount += 1;
+      if (sampleIssues.length < 6) sampleIssues.push('buried:' + it.name);
+    }
+  }
+  const checkLimit = Math.min(items.length, 60);
+  const interBox = new THREE.Box3();
+  const interSize = new THREE.Vector3();
+  for (let i = 0; i < checkLimit; i++) {
+    const a = items[i];
+    const volA = Math.max(0.01, a.size.x * a.size.y * a.size.z);
+    for (let j = i + 1; j < checkLimit; j++) {
+      const b = items[j];
+      if (!a.box.intersectsBox(b.box)) continue;
+      interBox.copy(a.box).intersect(b.box);
+      interBox.getSize(interSize);
+      const interVol = interSize.x * interSize.y * interSize.z;
+      const minVol = Math.min(volA, Math.max(0.01, b.size.x * b.size.y * b.size.z));
+      if (interVol / minVol > 0.45) {
+        severeInterpenetrationCount += 1;
+        if (sampleIssues.length < 6) sampleIssues.push('overlap:' + a.name + '<->' + b.name);
+      }
+    }
+  }
+  const [sx, sz] = resolveWorldCollisions(0, 0, 0.48, 'bbox_audit');
+  const spawnClearanceOk = Math.hypot(sx, sz) <= 1.25;
+  let collisionPushoutVerified = false;
+  const activeCol = dynamicBiomeColliders.find(c => Math.abs(c.x) < 55 && Math.abs(c.z) < 55)
+    || staticColliders.find(c => _colliderActive(c) && Math.abs(c.x) < 55 && Math.abs(c.z) < 55);
+  if (activeCol) {
+    const [px, pz] = resolveWorldCollisions(activeCol.x, activeCol.z, 0.48, 'bbox_audit');
+    collisionPushoutVerified = Math.hypot(px - activeCol.x, pz - activeCol.z) >= 0.40;
+  }
+  return {
+    totalAudited: items.length,
+    registeredThisPass: reg.registered,
+    boxCollidersActive: reg.totalStaticColliders + reg.totalDynamicColliders,
+    floatingCount,
+    buriedCount,
+    severeInterpenetrationCount,
+    spawnClearanceOk,
+    collisionPushoutVerified,
+    sampleIssues,
+  };
+};
+
 function avoidCameraOcclusion(camPos, lookAt){
   const out = camPos.clone();
   for (const col of staticColliders) {
@@ -9037,6 +9179,7 @@ window.__cereGauntlet = {
 };
 // Gate 10 readiness probe: scene/camera/hero are live; first rAF rendered.
 requestAnimationFrame(() => { requestAnimationFrame(() => { window.__cereReady = true; }); });
+setTimeout(() => { try { if (typeof window.__cereAutoRegisterBox3Colliders === 'function') window.__cereAutoRegisterBox3Colliders(); } catch(_) {} }, 2500);
 
 // === Seasonal Holiday Prop & Weather Hook ===
 const _SEASONAL_PROPS = {
