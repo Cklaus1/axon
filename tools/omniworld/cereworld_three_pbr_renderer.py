@@ -400,14 +400,14 @@ function applyAtmosphere(idx){
       sunLight.intensity = 2.35;
       renderer.toneMappingExposure = 1.02;
     } else if (_initWorldId === 'chat_sandbox') {
-      scene.background = new THREE.Color(0x281a52);
-      scene.fog = new THREE.FogExp2(0x352268, 0.0038);
-      hemiLight.color.setHex(0xfcd34d);
-      hemiLight.groundColor.setHex(0x3b1d6e);
-      hemiLight.intensity = 0.92;
-      sunLight.color.setHex(0xfde68a);
-      sunLight.intensity = 1.68;
-      renderer.toneMappingExposure = 0.96;
+      scene.background = tex;
+      scene.fog = new THREE.FogExp2(0xfde68a, 0.0020);
+      hemiLight.color.setHex(0xfef3c7);
+      hemiLight.groundColor.setHex(0x57534e);
+      hemiLight.intensity = 1.15;
+      sunLight.color.setHex(0xfff5d6);
+      sunLight.intensity = 2.45;
+      renderer.toneMappingExposure = 1.04;
     } else {
       scene.background = tex;
     }
@@ -426,7 +426,6 @@ function applyAtmosphere(idx){
   }
 }
 applyAtmosphere(0);
-if (_initWorldId === 'chat_sandbox') { scene.background = new THREE.Color(0x1e1b4b); scene.fog = new THREE.FogExp2(0x1e1b4b, 0.0052); }
 
 window.__cereParagonCelebration = (() => {
   let ctx = null, burst = [], haloRings = [];
@@ -2741,12 +2740,12 @@ const keys = {};
 // Wave 17B: zen_sanctuary initial framing fits FULL Vermilion Torii gate + 3-tier Pagoda spire cleanly
 if (_initWorldId === 'zen_sanctuary') { target = [0, 3.6, -6]; goalTarget = [0, 3.6, -6]; dist = 23.5; pitch = 0.16; }
 // Blockbuster Wave 5: cinematic eye-level hero arrival framing showcasing sculpted architecture, trees & skylines
-if (_initWorldId === 'neon_harbor') { target = [-4.0, 2.6, -14.0]; goalTarget = [-4.0, 2.6, -14.0]; dist = 19.5; pitch = 0.24; yaw = -0.38; }
-if (_initWorldId === 'founders_campus') { target = [-4.0, 2.6, -14.0]; goalTarget = [-4.0, 2.6, -14.0]; dist = 19.5; pitch = 0.24; yaw = -0.38; }
+if (_initWorldId === 'neon_harbor') { target = [0.0, 3.8, -14.0]; goalTarget = [0.0, 3.8, -14.0]; dist = 17.5; pitch = 0.10; yaw = 0.06; }
+if (_initWorldId === 'founders_campus') { target = [0.0, 3.6, -13.5]; goalTarget = [0.0, 3.6, -13.5]; dist = 20.5; pitch = 0.14; yaw = 0.12; }
 if (_initWorldId === 'chat_sandbox') { target = [0.0, 3.5, -10.5]; goalTarget = [0.0, 3.5, -10.5]; dist = 19.0; pitch = 0.14; yaw = 0.15; }
 // Wave 33B: Playable 3D Taste Arena Gallery Stage (360-degree rotating pedestals for 1, 2, or 4 options + Soundtrack Duel!)
 if (_initWorldId === 'taste_arena') {
-  target = [-1.5, 4.6, -14.5]; goalTarget = [-1.5, 4.6, -14.5]; dist = 22.5; pitch = 0.12; yaw = 0.14;
+  target = [0.0, 3.8, -14.5]; goalTarget = [0.0, 3.8, -14.5]; dist = 19.5; pitch = 0.08; yaw = 0.08;
   if (typeof crystalGroup !== 'undefined' && crystalGroup) crystalGroup.visible = false;
   if (typeof sanctumRing !== 'undefined' && sanctumRing) sanctumRing.visible = false;
   if (typeof melGroup !== 'undefined' && melGroup) { melGroup.visible = false; melGroup.traverse(o => { o.visible = false; }); }
@@ -2756,7 +2755,7 @@ if (_initWorldId === 'taste_arena') {
   stageGroup.userData.isUtilitySurface = true;
   const baseY = groundHeightAt(0, -1.6) - 0.38;
   const dais = new THREE.Mesh(
-    new THREE.CylinderGeometry(4.2, 4.6, 0.38, 48),
+    new THREE.CylinderGeometry(3.2, 3.5, 0.34, 48),
     new THREE.MeshStandardMaterial({
       color: 0xd4b88c,
       map: pbr_textures.stoneMap,
@@ -2766,14 +2765,14 @@ if (_initWorldId === 'taste_arena') {
       metalness: 0.08,
     })
   );
-  dais.position.set(0, baseY + 0.19, -1.6);
+  dais.position.set(0, baseY + 0.19, -5.5);
   dais.receiveShadow = true;
   const goldTrim = new THREE.Mesh(
-    new THREE.TorusGeometry(4.18, 0.08, 12, 64),
+    new THREE.TorusGeometry(3.18, 0.06, 12, 64),
     new THREE.MeshStandardMaterial({ color: 0xfbbf24, emissive: 0x78350f, emissiveIntensity: 0.45, roughness: 0.25, metalness: 0.9 })
   );
   goldTrim.rotation.x = Math.PI / 2;
-  goldTrim.position.set(0, baseY + 0.40, -1.6);
+  goldTrim.position.set(0, baseY + 0.40, -5.5);
   // Sculpted 3D Colosseum Stone Arch + Golden Pagoda Sanctuary frame the north vista (replaces flat 2D billboard)
   // Fix: backdropWall removed — its cylinder arc wrapped BEHIND the camera (+Z) and
   // blocked the viewport when walking W/D. The dais + gold trim read as the stage alone.
@@ -2784,15 +2783,6 @@ if (_initWorldId === 'taste_arena') {
   const studioRim = new THREE.PointLight(0xfbbf24, 2.4, 26);
   studioRim.position.set(0, baseY + 6.0, -7.5);
   stageGroup.add(dais, goldTrim, studioKey, studioFill, studioRim);
-  // Shimmering turquoise Culinary Festival Reflecting Pool ring around the pedestal (Genshin/Zen Sanctuary vibe)
-  const poolRing = new THREE.Mesh(
-    new THREE.RingGeometry(5.2, 10.5, 48),
-    new THREE.MeshStandardMaterial({ color: 0x0ea5e9, emissive: 0x0369a1, emissiveIntensity: 0.22, roughness: 0.12, metalness: 0.65, side: THREE.DoubleSide })
-  );
-  poolRing.rotation.x = -Math.PI / 2;
-  poolRing.position.set(0, baseY + 0.06, -1.6);
-  poolRing.receiveShadow = true;
-  stageGroup.add(poolRing);
   const pedestalsGroup = new THREE.Group();
   pedestalsGroup.userData.isUtilitySurface = true;
   stageGroup.add(pedestalsGroup);
@@ -2814,7 +2804,7 @@ if (_initWorldId === 'taste_arena') {
   // duel is clicked). Registered as a normal turntable so it keeps spinning + colliding.
   {
     const defPed = new THREE.Group();
-    defPed.position.set(0, baseY + 0.38, -1.6);
+    defPed.position.set(0, baseY + 0.38, -5.5);
     const defPlinth = new THREE.Mesh(
       new THREE.CylinderGeometry(1.18, 1.32, 0.34, 32),
       new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.32, metalness: 0.72 })
@@ -5755,11 +5745,11 @@ const _SCULPTED_ARCH_KITS = {
   neon_harbor: [
     // neon_ramen_kiosk_3d — hero kiosk + 2 street stalls
     { glb: 'neon_ramen_kiosk_3d.glb',  placements: [
-        { pos: [-11, 0, -10], h: 6.2 }, { pos: [8, 0, -18], h: 5.0, rotY: 1.2 }, { pos: [-20, 0, 6], h: 4.8, rotY: -0.6 },
+        { pos: [-8.5, 0, -12.5], h: 7.2, rotY: 0.35 }, { pos: [8.5, 0, -16.5], h: 6.8, rotY: -0.45 }, { pos: [-20, 0, 6], h: 4.8, rotY: -0.6 },
       ], taxCategory: 'commercial_shops' },
     // neon_cyber_clinic_3d — hero clinic + 3 district clinics
     { glb: 'neon_cyber_clinic_3d.glb', placements: [
-        { pos: [12, 0, -11], h: 7.2 }, { pos: [-16, 0, 14], h: 6.0, rotY: 2.1 }, { pos: [22, 0, 8], h: 5.8, rotY: -1.4 }, { pos: [-8, 0, 20], h: 5.5, rotY: 0.5 },
+        { pos: [9.5, 0, -10.5], h: 8.0, rotY: -0.35 }, { pos: [-10.5, 0, -21.0], h: 7.8, rotY: 0.45 }, { pos: [22, 0, 8], h: 5.8, rotY: -1.4 }, { pos: [-8, 0, 20], h: 5.5, rotY: 0.5 },
       ], taxCategory: 'enterable_interiors' },
     // neon_megatower_3d — 16 monumental skyline towers ringed at R=44..72
     { glb: 'neon_megatower_3d.glb', placements: (function(){
@@ -5773,7 +5763,7 @@ const _SCULPTED_ARCH_KITS = {
       })(), taxCategory: 'modular_towers' },
     // neon_street_arch_3d — 6 glowing street gantry arches
     { glb: 'neon_street_arch_3d.glb', placements: [
-        { pos: [0, 0, -22], h: 8.5 }, { pos: [-18, 0, 0], h: 8.5, rotY: 1.57 }, { pos: [18, 0, 0], h: 8.5, rotY: 1.57 },
+        { pos: [0, 0, -15.5], h: 9.2 }, { pos: [0, 0, -28.0], h: 10.5 }, { pos: [-18, 0, 0], h: 8.5, rotY: 1.57 }, { pos: [18, 0, 0], h: 8.5, rotY: 1.57 },
         { pos: [0, 0, 18], h: 8.5, rotY: 3.14 }, { pos: [-12, 0, -14], h: 8.5, rotY: 0.8 }, { pos: [14, 0, 12], h: 8.5, rotY: -0.9 },
       ], taxCategory: 'transit_infra', walkable: true },
     // cyber_vending_prop — 12 sidewalk cyber-vending kiosks
@@ -5781,10 +5771,14 @@ const _SCULPTED_ARCH_KITS = {
         const arr = [];
         for (let i = 0; i < 12; i++) {
           const a = (Math.PI * 2 / 12) * i;
-          arr.push({ pos: [Math.cos(a)*16, 0, Math.sin(a)*16], h: 2.5, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*22, 0, Math.sin(a)*22], h: 2.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
+    // Close hero skyline megatowers framing the boulevard vista
+    { glb: 'neon_megatower_3d.glb', placements: [
+        { pos: [-18, 0, -34], h: 30 }, { pos: [0, 0, -40], h: 36 }, { pos: [18, 0, -34], h: 32 },
+      ], taxCategory: 'modular_towers' },
     // Wave 6: neon_megatower_3d — expand from 16 to 28 modular towers (outer ring R=56..92)
     { glb: 'neon_megatower_3d.glb', placements: (function(){
         const arr = []; const n = 12;
@@ -6655,8 +6649,8 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [-14, 0, 6], h: 4.2 },
         { pos: [14, 0, 6], h: 4.2 },
       ], taxCategory: 'commercial_shops' },
-    { glb: 'neon_street_arch_3d.glb', placements: [
-        { pos: [0, 0, -17], h: 7.5, rotY: 0.0 },
+    { glb: 'fantasy_stone_arch_3d.glb', placements: [
+        { pos: [0, 0, -17], h: 8.2, rotY: 0.0 },
       ], taxCategory: 'transit_infra', walkable: true },
     { glb: 'speedway_grandstand_3d.glb', placements: [
         { pos: [-23, 0, 10], h: 7.0, rotY: 1.2 },
@@ -7148,7 +7142,7 @@ window.switchWorldBiome = function(themeId){
   // Mount real skeletal-animated cyberpunk GLBs into Neon Harbor citizen rig holders
   if (mountWid === "neon_harbor") {
     const citizens = getNeonCrowdCitizens();
-    const glbPool = ["detective_vance_npc.glb", "dr_sera_clinic_npc.glb", "kuro_chef_npc.glb", "echo_synth_npc.glb"];
+    const glbPool = ["detective_vance_npc.glb", "dr_sera_clinic_npc.glb", "echo_synth_npc.glb"];
     for (let i = 0; i < citizens.length; i++) {
       const rigHolder = citizens[i].getObjectByName("NeonCitizenRig");
       if (rigHolder) {
@@ -13073,13 +13067,13 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       const pfx = spec || { tone_mapping: 'ACESFilmicToneMapping', exposure: 1.12, bloom_strength: 0.6, volumetric_god_rays: { enabled: true, tint: '#fbbf24' }, dynamic_bounce_probes: 4 };
       if (typeof THREE !== 'undefined' && typeof renderer !== 'undefined' && renderer) {
         if (typeof THREE.ACESFilmicToneMapping !== 'undefined') renderer.toneMapping = THREE.ACESFilmicToneMapping;
-        renderer.toneMappingExposure = Number(pfx.exposure || 1.12);
+        renderer.toneMappingExposure = (_CERE_WID === 'neon_harbor') ? Math.max(1.92, Number(pfx.exposure || 1.12)) : ((_CERE_WID === 'sunken_catacombs') ? Math.max(1.54, Number(pfx.exposure || 1.12)) : Number(pfx.exposure || 1.12));
       }
       if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
         if (!godRayMesh && pfx.volumetric_god_rays && pfx.volumetric_god_rays.enabled) {
           godRayMesh = new THREE.Mesh(
             new THREE.ConeGeometry(6.0, 34, 16, 1, true),
-            new THREE.MeshBasicMaterial({ color: pfx.volumetric_god_rays.tint || '#fef08a', transparent: true, opacity: 0.032, side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending })
+            new THREE.MeshBasicMaterial({ color: pfx.volumetric_god_rays.tint || '#fef08a', transparent: true, opacity: 0.012, side: THREE.DoubleSide, depthWrite: false, blending: THREE.AdditiveBlending })
           );
           godRayMesh.position.set(32, 28, -48);
           godRayMesh.rotation.z = 0.38;
