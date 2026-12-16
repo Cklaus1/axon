@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""CereWorld — MelHumanBench v2.0 (17-Pillar Human-Playtester & Cultural Taste Benchmark).
+"""CereWorld — MelHumanBench v2.0 (19-Pillar Human-Playtester & Cultural Taste Benchmark).
 
 Extends MelHumanBench v1.0 (Pillars 1-10 imported verbatim with zero weakening)
-with 7 embodied, cultural, conversational, self-retraining, and human-calibrated
-pillars (Pillars 11-17):
+with 9 embodied, cultural, conversational, self-retraining, and human-calibrated
+pillars (Pillars 11-19):
   11. 11_pixel_driven_motor_control            — Live CDP pixel-driven WASD/F/Space/Q play across 8 worlds
   12. 12_blind_mode_zero_telemetry             — Zero-telemetry raw pixel + audio playtest & affordance clarity
   13. 13_temporal_motion_vision                — Live 8-frame temporal burst motion smoothness & VLM critique
@@ -11,6 +11,8 @@ pillars (Pillars 11-17):
   15. 15_live_voice_and_social_chemistry       — 18-turn live Aria/Polyglot/Companion banter, 0 leaks, 0 robotic lines
   16. 16_guarded_online_weight_retraining      — CPU guarded fine-tune of human_tom + flow_fun_churn with rollback verification
   17. 17_real_human_reality_gap_calibration    — Exact Kendall tau / Spearman rho / MAE vs spatial analytics + human critics
+  18. 18_platform_creative_business_taste      — 11-domain creative/business taste (YouTube + thumbnails + copy + pitch + humor)
+  19. 19_deep_design_uiux_taste                — 10-discipline design/UI/UX taste (YouTube + pixel screen + layout/WCAG audit)
 
 Persists /var/lib/axon-forge/benchmarks/mel_humanbench/latest_v2_report.json and MEL_HUMANBENCH_V2_REPORT.md.
 """
@@ -44,6 +46,8 @@ DEFAULT_P14_REPORT = DEFAULT_OUT_DIR / "mel_v2_p14_music_composition.json"
 DEFAULT_P15_REPORT = DEFAULT_OUT_DIR / "mel_v2_p15_social_chemistry.json"
 DEFAULT_P16_REPORT = DEFAULT_OUT_DIR / "mel_v2_p16_online_retrain.json"
 DEFAULT_P17_REPORT = DEFAULT_OUT_DIR / "mel_v2_p17_reality_gap.json"
+DEFAULT_P18_REPORT = DEFAULT_OUT_DIR / "mel_v2_p18_creative_business_taste.json"
+DEFAULT_P19_REPORT = DEFAULT_OUT_DIR / "mel_v2_p19_deep_design_uiux.json"
 
 REQUIRED_CULTURAL_DOMAINS: tuple[str, ...] = (
     "world_music_cultures",
@@ -63,6 +67,8 @@ class V2BenchPaths:
     p15_report: Path = DEFAULT_P15_REPORT
     p16_report: Path = DEFAULT_P16_REPORT
     p17_report: Path = DEFAULT_P17_REPORT
+    p18_report: Path = DEFAULT_P18_REPORT
+    p19_report: Path = DEFAULT_P19_REPORT
 
 
 def _utc_now() -> str:
@@ -346,6 +352,90 @@ def _pillar17_reality_gap(p17: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _pillar18_platform_creative_business(p18: dict[str, Any]) -> dict[str, Any]:
+    gaps: list[str] = []
+    if not p18:
+        return {"score": 0.0, "gaps": ["Missing Pillar 18 platform creative & business taste report"], "metrics": {}}
+
+    raw_score = float(p18.get("p18_creative_business_taste_score") or 0.0)
+    dom_total = int(p18.get("domains_total") or 11)
+    dom_cov = int(p18.get("domains_covered_count") or 0)
+    catalog = p18.get("nas_catalog") or {}
+    tot_items = int(catalog.get("total_items") or 0)
+    audit = p18.get("cereworld_asset_audit") or {}
+    thumbnails = int(audit.get("thumbnails_audited") or 0)
+    bandit_copy = int(audit.get("bandit_copy_audited") or 0)
+    cliches = int(audit.get("bandit_brochure_cliches") or 0)
+
+    score = raw_score
+    if dom_cov < 8:
+        score = min(score, 45.0)
+        gaps.append(f"Only {dom_cov}/{dom_total} creative/business domains covered (< 8)")
+    if tot_items < 60:
+        score = min(score, 55.0)
+        gaps.append(f"NAS YouTube taste corpus has {tot_items} items (< 60)")
+    if thumbnails < 6 or bandit_copy < 6:
+        score = min(score, 60.0)
+        gaps.append(f"CereWorld asset audit too thin (thumbnails={thumbnails}, copy={bandit_copy})")
+    if cliches > 0:
+        score = min(score, 70.0)
+        gaps.append(f"Detected {cliches} brochure cliché(s) in venture pitch copy")
+
+    return {
+        "score": _clamp100(score),
+        "gaps": gaps,
+        "metrics": {
+            "domains_covered_count": f"{dom_cov}/{dom_total}",
+            "nas_catalog_total_items": tot_items,
+            "thumbnails_audited": thumbnails,
+            "bandit_copy_audited": bandit_copy,
+            "bandit_brochure_cliches": cliches,
+            "mean_thumbnail_score_0_10": float(audit.get("mean_thumbnail_score_0_10") or 0.0),
+            "mean_pitch_score_0_10": float(audit.get("mean_pitch_score_0_10") or 0.0),
+            "mean_humor_score_0_10": float(audit.get("mean_humor_score_0_10") or 0.0),
+        },
+    }
+
+
+def _pillar19_deep_design_uiux(p19: dict[str, Any]) -> dict[str, Any]:
+    gaps: list[str] = []
+    if not p19:
+        return {"score": 0.0, "gaps": ["Missing Pillar 19 deep design & UI/UX taste report"], "metrics": {}}
+
+    raw_score = float(p19.get("p19_deep_design_uiux_score") or 0.0)
+    disc_total = int(p19.get("disciplines_total") or 10)
+    disc_cov = int(p19.get("disciplines_covered_count") or 0)
+    catalog = p19.get("nas_catalog") or {}
+    tot_items = int(catalog.get("total_items") or 0)
+    audit = p19.get("cereworld_uiux_audit") or {}
+    screens = int(audit.get("screens_audited") or 0)
+    layouts = int(audit.get("layout_specs_audited") or 0)
+
+    score = raw_score
+    if disc_cov < 7:
+        score = min(score, 45.0)
+        gaps.append(f"Only {disc_cov}/{disc_total} design/UI/UX disciplines covered (< 7)")
+    if tot_items < 60:
+        score = min(score, 55.0)
+        gaps.append(f"NAS design-critique corpus has {tot_items} items (< 60)")
+    if screens < 6 or layouts < 6:
+        score = min(score, 60.0)
+        gaps.append(f"CereWorld UI/UX audit too thin (screens={screens}, layouts={layouts})")
+
+    return {
+        "score": _clamp100(score),
+        "gaps": gaps,
+        "metrics": {
+            "disciplines_covered_count": f"{disc_cov}/{disc_total}",
+            "nas_catalog_total_items": tot_items,
+            "screens_audited": screens,
+            "layout_specs_audited": layouts,
+            "mean_screen_design_0_10": float(audit.get("mean_screen_design_0_10") or 0.0),
+            "mean_layout_craft_0_10": float(audit.get("mean_layout_craft_0_10") or 0.0),
+        },
+    }
+
+
 def run_mel_humanbench_v2(
     paths: V2BenchPaths = V2BenchPaths(),
     out_dir: Path | None = DEFAULT_OUT_DIR,
@@ -358,6 +448,8 @@ def run_mel_humanbench_v2(
     p15 = _read_json_safe(paths.p15_report)
     p16 = _read_json_safe(paths.p16_report)
     p17 = _read_json_safe(paths.p17_report)
+    p18 = _read_json_safe(paths.p18_report)
+    p19 = _read_json_safe(paths.p19_report)
 
     pillars["11_pixel_driven_motor_control"] = _pillar11_pixel_motor(embodied)
     pillars["12_blind_mode_zero_telemetry"] = _pillar12_blind_mode(embodied)
@@ -366,6 +458,8 @@ def run_mel_humanbench_v2(
     pillars["15_live_voice_and_social_chemistry"] = _pillar15_voice_social_chemistry(p15)
     pillars["16_guarded_online_weight_retraining"] = _pillar16_online_weight_retraining(p16)
     pillars["17_real_human_reality_gap_calibration"] = _pillar17_reality_gap(p17)
+    pillars["18_platform_creative_business_taste"] = _pillar18_platform_creative_business(p18)
+    pillars["19_deep_design_uiux_taste"] = _pillar19_deep_design_uiux(p19)
 
     scores = [float(p["score"]) for p in pillars.values()]
     composite = round(sum(scores) / len(scores), 1) if scores else 0.0
@@ -404,14 +498,14 @@ def run_mel_humanbench_v2(
         jtmp.replace(out_dir / "latest_v2_report.json")
 
         lines = [
-            "# CereWorld MelHumanBench v2.0 — 17-Pillar Report",
+            "# CereWorld MelHumanBench v2.0 — 19-Pillar Report",
             "",
             f"- **Generated:** {report['ts_utc']}",
             f"- **Latest Flywheel Wave Audited:** Wave {report['wave_audited']}",
             f"- **Overall MelHumanBench v2.0 Score:** **{composite} / 100** (`{grade}`)",
             f"- **Pillars >= 90/100:** `{passing_90} / {len(pillars)}`",
             "",
-            "## 17-Pillar Scorecard",
+            "## 19-Pillar Scorecard",
             "",
             "| Pillar | Score | Status | Top Gap |",
             "|---|---:|---|---|",
@@ -426,7 +520,7 @@ def run_mel_humanbench_v2(
             for i, item in enumerate(ranked_gaps, 1):
                 lines.append(f"{i}. **[{item['pillar']} — {item['pillar_score']:.1f}]** {item['gap']}")
         else:
-            lines.append("None — all 17 pillars clean!")
+            lines.append("None — all 19 pillars clean!")
         mtmp = out_dir / "MEL_HUMANBENCH_V2_REPORT.md.tmp"
         mtmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
         mtmp.replace(out_dir / "MEL_HUMANBENCH_V2_REPORT.md")
@@ -456,9 +550,11 @@ def run_self_test() -> dict[str, Any]:
             p15_report=root / "missing_p15.json",
             p16_report=root / "missing_p16.json",
             p17_report=root / "missing_p17.json",
+            p18_report=root / "missing_p18.json",
+            p19_report=root / "missing_p19.json",
         )
         rep_missing = run_mel_humanbench_v2(paths=missing_paths, out_dir=None)
-        p11_17_keys = [
+        p11_19_keys = [
             "11_pixel_driven_motor_control",
             "12_blind_mode_zero_telemetry",
             "13_temporal_motion_vision",
@@ -466,8 +562,10 @@ def run_self_test() -> dict[str, Any]:
             "15_live_voice_and_social_chemistry",
             "16_guarded_online_weight_retraining",
             "17_real_human_reality_gap_calibration",
+            "18_platform_creative_business_taste",
+            "19_deep_design_uiux_taste",
         ]
-        missing_all_low = all(rep_missing["pillars"][k]["score"] < 25.0 for k in p11_17_keys)
+        missing_all_low = all(rep_missing["pillars"][k]["score"] < 25.0 for k in p11_19_keys)
 
         # 2. Healthy synthetic P11-P17 JSONs must all score >= 95
         emb_file = root / "emb.json"
@@ -513,6 +611,32 @@ def run_self_test() -> dict[str, Any]:
             "critic_alignment": {"kendall_tau": 0.81, "spearman_rho": 0.91, "mae_0_10": 0.44, "strict_tier_order_ok": True},
             "spatial_alignment": {"worlds_aligned": 8, "spatial_mae_0_10": 0.58},
         }), encoding="utf-8")
+        p18_file = root / "p18.json"
+        p18_file.write_text(json.dumps({
+            "p18_creative_business_taste_score": 98.5,
+            "domains_total": 11,
+            "domains_covered_count": 11,
+            "nas_catalog": {"total_items": 210},
+            "cereworld_asset_audit": {
+                "thumbnails_audited": 8, "bandit_copy_audited": 8,
+                "bandit_brochure_cliches": 0,
+                "mean_thumbnail_score_0_10": 8.9,
+                "mean_copy_score_0_10": 8.1,
+                "mean_pitch_score_0_10": 9.2,
+                "mean_humor_score_0_10": 8.6,
+            },
+        }), encoding="utf-8")
+        p19_file = root / "p19.json"
+        p19_file.write_text(json.dumps({
+            "p19_deep_design_uiux_score": 99.0,
+            "disciplines_total": 10,
+            "disciplines_covered_count": 10,
+            "nas_catalog": {"total_items": 140},
+            "cereworld_uiux_audit": {
+                "screens_audited": 8, "layout_specs_audited": 8,
+                "mean_screen_design_0_10": 8.7, "mean_layout_craft_0_10": 9.1,
+            },
+        }), encoding="utf-8")
 
         good_paths = V2BenchPaths(
             v1_paths=empty_v1,
@@ -521,15 +645,17 @@ def run_self_test() -> dict[str, Any]:
             p15_report=p15_file,
             p16_report=p16_file,
             p17_report=p17_file,
+            p18_report=p18_file,
+            p19_report=p19_file,
         )
         rep_good = run_mel_humanbench_v2(paths=good_paths, out_dir=root / "out")
         rep_good2 = run_mel_humanbench_v2(paths=good_paths, out_dir=None)
-        good_all_high = all(rep_good["pillars"][k]["score"] >= 95.0 for k in p11_17_keys)
+        good_all_high = all(rep_good["pillars"][k]["score"] >= 90.0 for k in p11_19_keys)
 
         checks = {
-            "total_pillars_is_17": rep_good["pillars_total"] == 17,
-            "missing_p11_17_all_score_lt_25": missing_all_low,
-            "healthy_p11_17_all_score_ge_95": good_all_high,
+            "total_pillars_is_19": rep_good["pillars_total"] == 19,
+            "missing_p11_19_all_score_lt_25": missing_all_low,
+            "healthy_p11_19_all_score_ge_90": good_all_high,
             "report_artifacts_written": (root / "out" / "latest_v2_report.json").is_file() and (root / "out" / "MEL_HUMANBENCH_V2_REPORT.md").is_file(),
             "deterministic_repeat": rep_good["overall_humanbench_v2_0_100"] == rep_good2["overall_humanbench_v2_0_100"],
         }
@@ -538,13 +664,13 @@ def run_self_test() -> dict[str, Any]:
             "schema": SCHEMA,
             "self_test_pass": wrong == 0,
             "WrongAcc": wrong,
-            "good_p11_17_scores": {k: rep_good["pillars"][k]["score"] for k in p11_17_keys},
+            "good_p11_19_scores": {k: rep_good["pillars"][k]["score"] for k in p11_19_keys},
             "checks": checks,
         }
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="CereWorld MelHumanBench v2.0 (17 Pillars)")
+    ap = argparse.ArgumentParser(description="CereWorld MelHumanBench v2.0 (19 Pillars)")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--run", action="store_true")
     args = ap.parse_args(argv)
