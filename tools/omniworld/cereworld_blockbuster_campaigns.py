@@ -73,25 +73,28 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "boss_id": "boss_nh_drone_captain", "name": "Helix Arc-Drone Captain", "level": 18, "max_hp": 520, "stagger_max": 100, "phases": 2,
                 "telegraph_tell": "Capacitor wings flare cyan 0.45s before rain-puddle EMP sweep",
                 "phase2_tell": "Overclocked twin-rotor barrage across wet pier planks",
-                "counter_move": "parry", "resist_move": "light_combo",
+                "phase_transition_callout": "Drone Captain sheds armor plating and locks twin shock-rotors — switch to dodge!",
+                "counter_move": "parry", "phase2_counter_move": "dodge", "resist_move": "light_combo",
                 "counter_mult": 1.55, "counter_hit_stop_ms": 55, "counter_effect": "EMP_OVERLOAD",
-                "callout": "Reflect the arc-pulse right as the wings flare — fry its shield!",
+                "callout": "Reflect the arc-pulse in Phase 1, then dodge the Phase 2 rotor barrage!",
             },
             {
                 "boss_id": "boss_nh_skybridge_enforcer", "name": "Skybridge Relay Enforcer", "level": 48, "max_hp": 1180, "stagger_max": 145, "phases": 2,
                 "telegraph_tell": "Magnetic grapple winch locks onto skybridge rail 0.5s before kinetic lunge",
                 "phase2_tell": "Electrified rail tether narrows the overpass lane",
-                "counter_move": "dodge", "resist_move": "heavy_strike",
+                "phase_transition_callout": "Enforcer anchors the magnetic rail tether — switch from dodge to parry to sever the cable!",
+                "counter_move": "dodge", "phase2_counter_move": "parry", "resist_move": "heavy_strike",
                 "counter_mult": 1.80, "counter_hit_stop_ms": 75, "counter_effect": "RELAY_SEVER",
-                "callout": "Slip under the magnetic winch lunge and sever the tether!",
+                "callout": "Slip under the Phase 1 winch lunge, then parry the Phase 2 tether sweep!",
             },
             {
                 "boss_id": "boss_nh_korrath_overlord", "name": "Korrath Kuro-Net Overlord", "level": 90, "max_hp": 2650, "stagger_max": 220, "phases": 3,
                 "telegraph_tell": "Reactor chest vents violet plasma before blackout shock-slam",
                 "phase2_tell": "Holographic decoy clones flank from upper neon gantries",
-                "counter_move": "heavy_strike", "resist_move": "dodge",
+                "phase_transition_callout": "Korrath shifts through 3 combat doctrines: heavy_strike the reactor (P1) -> dodge holo-clones (P2) -> parry the Overlord blade (P3)!",
+                "counter_move": "heavy_strike", "phase2_counter_move": "dodge", "phase3_counter_move": "parry", "resist_move": "light_combo",
                 "counter_mult": 2.15, "counter_hit_stop_ms": 95, "counter_effect": "CORE_MELTDOWN",
-                "callout": "Drive a full-arc heavy strike straight into the open reactor vent!",
+                "callout": "Adapt across all 3 phases: heavy_strike (P1), dodge (P2), parry (P3)!",
             },
         ],
     },
@@ -135,25 +138,28 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "boss_id": "boss_sc_crypt_warden", "name": "Abyssal Crypt Warden", "level": 22, "max_hp": 640, "stagger_max": 110, "phases": 2,
                 "telegraph_tell": "Tower shield slams flagstones 0.4s before halberd thrust",
                 "phase2_tell": "Brazier-snuffing sweep plunges the crypt into ember shadow",
-                "counter_move": "heavy_strike", "resist_move": "light_combo",
+                "phase_transition_callout": "Crypt Warden shatters his own shield and sweeps the braziers — switch to parry!",
+                "counter_move": "heavy_strike", "phase2_counter_move": "parry", "resist_move": "light_combo",
                 "counter_mult": 1.55, "counter_hit_stop_ms": 60, "counter_effect": "SHIELD_CRACK",
-                "callout": "Break the tower shield posture with a heavy overhead strike!",
+                "callout": "Break the shield with heavy_strike (P1), then parry the ember halberd sweep (P2)!",
             },
             {
                 "boss_id": "boss_sc_bell_bearer", "name": "Bell-Bearer Warden", "level": 56, "max_hp": 1480, "stagger_max": 160, "phases": 2,
                 "telegraph_tell": "Iron clapper draws back with a low bronze hum 0.55s before shockwave toll",
                 "phase2_tell": "Double-toll resonance cracks wet stonework around the altar",
-                "counter_move": "parry", "resist_move": "dodge",
+                "phase_transition_callout": "Cracked bronze bell tolls twice in flooded acoustics — dodge through the standing wave!",
+                "counter_move": "parry", "phase2_counter_move": "dodge", "resist_move": "light_combo",
                 "counter_mult": 1.85, "counter_hit_stop_ms": 80, "counter_effect": "RESONANCE_MUTE",
-                "callout": "Parry the bronze strike dead-center to deaden the bell's harmonic!",
+                "callout": "Parry the bronze strike (P1), then dodge the flooded double-toll wave (P2)!",
             },
             {
                 "boss_id": "boss_sc_drowned_lich", "name": "Drowned Leviathan Lich", "level": 94, "max_hp": 2900, "stagger_max": 230, "phases": 3,
                 "telegraph_tell": "Floodwater spirals upward around the reliquary crown before abyssal deluge",
                 "phase2_tell": "Sunken phylactery rings pulse across all four gothic pillars",
-                "counter_move": "dodge", "resist_move": "heavy_strike",
+                "phase_transition_callout": "Drowned Lich rises across 3 flooded tiers: dodge the spiral tide (P1) -> parry the phylactery pulse (P2) -> heavy_strike the exposed crown (P3)!",
+                "counter_move": "dodge", "phase2_counter_move": "parry", "phase3_counter_move": "heavy_strike", "resist_move": "light_combo",
                 "counter_mult": 2.15, "counter_hit_stop_ms": 95, "counter_effect": "ABYSSAL_SEAL_BREAK",
-                "callout": "Dodge through the spiral tide and shatter the exposed crown seal!",
+                "callout": "Adapt across all 3 phases: dodge (P1), parry (P2), heavy_strike (P3)!",
             },
         ],
     },
@@ -197,31 +203,45 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "boss_id": "boss_fc_pitch_skeptic", "name": "Pitch Skeptic Bot", "level": 15, "max_hp": 480, "stagger_max": 95, "phases": 2,
                 "telegraph_tell": "Laser pointer locks onto TAM slide 0.4s before vanity-metric cross-exam",
                 "phase2_tell": "Rapid-fire unit-economics audit sweeps the amphitheater",
-                "counter_move": "parry", "resist_move": "dodge",
+                "phase_transition_callout": "Skeptic Bot switches to rapid-fire unit-economics Q&A — dodge the trap framing!",
+                "counter_move": "parry", "phase2_counter_move": "dodge", "resist_move": "light_combo",
                 "counter_mult": 1.55, "counter_hit_stop_ms": 55, "counter_effect": "METRICS_EXPOSED",
-                "callout": "Counter the gotcha question with live telemetry on the beat!",
+                "callout": "Counter the gotcha question (P1), then sidestep the trap framing (P2)!",
             },
             {
                 "boss_id": "boss_fc_vanity_vc", "name": "Slide Syndicate Partner", "level": 45, "max_hp": 1120, "stagger_max": 140, "phases": 2,
                 "telegraph_tell": "Buzzword deck expands across the 12m pitch screen before hype wave",
                 "phase2_tell": "Exclusive lock-up clause traps your runway counter",
-                "counter_move": "dodge", "resist_move": "light_combo",
+                "phase_transition_callout": "Syndicate Partner drops the hype slides and pulls a lock-up clause — parry with live retention!",
+                "counter_move": "dodge", "phase2_counter_move": "parry", "resist_move": "light_combo",
                 "counter_mult": 1.80, "counter_hit_stop_ms": 75, "counter_effect": "MOAT_BREAK",
-                "callout": "Sidestep the hype wave and show live user retention!",
+                "callout": "Sidestep the hype wave (P1), then parry the lock-up clause (P2)!",
             },
             {
                 "boss_id": "boss_fc_term_sheet_titan", "name": "Series-A Term-Sheet Titan", "level": 85, "max_hp": 2300, "stagger_max": 200, "phases": 3,
                 "telegraph_tell": "Gilded preference gavel rises above the Demo Day podium",
                 "phase2_tell": "Dilution storm drains unguarded founder equity",
-                "counter_move": "heavy_strike", "resist_move": "dodge",
+                "phase_transition_callout": "Term-Sheet Titan escalates across 3 rounds: heavy_strike the preference clause (P1) -> dodge the dilution storm (P2) -> parry the final board veto (P3)!",
+                "counter_move": "heavy_strike", "phase2_counter_move": "dodge", "phase3_counter_move": "parry", "resist_move": "light_combo",
                 "counter_mult": 2.10, "counter_hit_stop_ms": 90, "counter_effect": "TERM_SHEET_SHRED",
-                "callout": "Ship the live playable build right through the liquidation clause!",
+                "callout": "Adapt across all 3 rounds: heavy_strike (P1), dodge (P2), parry (P3)!",
             },
         ],
     },
     "sunset_speedway": {
-        "title": "Sunset Speedway: The 1:18.42 Coastal Rivalry",
+        "title": "Sunset Speedway: The 1:18.42 Coastal Championship",
         "genre": "arcade_drift_racing",
+        "vehicles": {
+            "apex_gt_coupe": {"name": "Apex GT Coupe", "handling_feel": "Balanced high-downforce cornering, razor turn-in", "base_lap_s": 78.90, "drift_mult": 1.15},
+            "solaris_heritage_roadster": {"name": "1930s Solaris Heritage Roadster", "handling_feel": "Tail-happy classic oversteer built for huge coastal drift chains", "base_lap_s": 79.20, "drift_mult": 1.45},
+            "wet_spec_proto": {"name": "Turn-4 Wet-Spec Prototype", "handling_feel": "Rain-tuned AWD torque vectoring that ignores coastal squall hydroplaning", "base_lap_s": 78.40, "drift_mult": 1.25},
+        },
+        "circuits": [
+            {"circuit_id": "golden_dusk_gp", "name": "Golden Dusk Grand Prix", "ai_aggression_tier": "clean_pack_drafting"},
+            {"circuit_id": "turn4_squall_sprint", "name": "Turn-4 Coastal Squall Sprint", "ai_aggression_tier": "wet_apex_late_brakers"},
+            {"circuit_id": "cliffside_midnight_drift", "name": "Cliffside Midnight Drift", "ai_aggression_tier": "tandem_drift_hunters"},
+            {"circuit_id": "solaris_championship_finale", "name": "Solaris Championship Finale", "ai_aggression_tier": "adaptive_championship_duel"},
+        ],
         "rivals": [
             {"rival_id": "marshal_vega_ghost", "name": "Marshal Vega (2009 Wet-Apex Ghost)", "target_lap_s": 78.42, "reward": "wet_apex_split_watch_badge"},
             {"rival_id": "apex_phantom_duel", "name": "Apex Phantom (Dusk Pace-Setter)", "target_lap_s": 77.90, "reward": "coastal_drift_livery"},
@@ -235,6 +255,12 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
     "zen_sanctuary": {
         "title": "Zen Sanctuary: Harmonics of the Cloud Bell",
         "genre": "meditative_craft_rpg",
+        "ladder_tiers": [
+            {"elo": 1000, "title": "Lantern Novice", "opponent": "Sora Mist-Walker"},
+            {"elo": 1400, "title": "Koi Terrace Club Player", "opponent": "Kenji Artisan"},
+            {"elo": 1800, "title": "Cloud Bell Dan", "opponent": "Brother Ren"},
+            {"elo": 2100, "title": "Shrine Grandmaster", "opponent": "Hana Shrine Keeper"},
+        ],
         "rituals": [
             {"ritual_id": "cloud_bell_fifth_harmonic", "name": "Cloud Bell 5th-Harmonic Listening", "harmony_gain": 35, "host": "Hana Shrine Keeper", "note": "Strike softly with cedar mallet; the typhoon crack yields a warm fifth overtone across the lotus pond."},
             {"ritual_id": "uji_matcha_ceremony", "name": "Uji Matcha Dusk Tea Ceremony", "harmony_gain": 30, "host": "Hana Shrine Keeper", "note": "Whisk ceremonial matcha beside the koi lantern terrace while autumn mist settles."},
@@ -244,6 +270,11 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
     "chat_sandbox": {
         "title": "Friends Lounge: Starlight Lantern Circle",
         "genre": "cozy_polyglot_social",
+        "daily_quests": [
+            {"quest_id": "daily_polyglot_greeting", "name": "Greet a Traveler in 2 Languages", "cosmetic_reward": "paper_lantern_aura"},
+            {"quest_id": "daily_tabletop_match", "name": "Play Ranked Chess or 9x9 Go Under the Sakura", "cosmetic_reward": "roasted_barley_teacup_emote"},
+            {"quest_id": "daily_aria_memory", "name": "Share a Personal Story with Aria", "cosmetic_reward": "golden_sakura_petal_trail"},
+        ],
         "challenges": [
             {"challenge_id": "polyglot_8lang_toast", "name": "Eight-Language Lantern Welcome", "languages": ["en", "es", "fr", "ja", "ko", "de", "pt", "zh"], "host": "Aria", "note": "Share a warm greeting across eight languages under the Edison festoon archway."},
             {"challenge_id": "fireside_tabletop_circle", "name": "Fireside Chess & 9x9 Go Circle", "host": "Hana Strolling Patron", "note": "Complete a friendly Chess or 9x9 Go opening with roasted barley tea served warm."},
@@ -293,12 +324,19 @@ class CampaignRuntimeStore:
             "active_boss_combat": {},
             "defeated_bosses": [],
             "best_lap_s": 79.80,
+            "vehicle_id": "apex_gt_coupe",
+            "circuits_cleared": [],
             "weather": "golden_dusk",
             "upgrades": [],
             "rivals_beaten": [],
             "harmony_score": 0,
+            "tabletop_elo": 1000,
+            "shrine_rank": "Lantern Novice",
             "completed_rituals": [],
             "completed_challenges": [],
+            "daily_quests_done": [],
+            "unlocked_cosmetics": [],
+            "streak_days": 1,
         }
 
     def _get(self, world_id: str, player_id: str) -> dict[str, Any]:
@@ -451,8 +489,15 @@ class CampaignRuntimeStore:
                     "stagger": 0, "stagger_max": boss["stagger_max"], "phase": 1, "max_phases": boss["phases"],
                     "staggered_window": False, "turns": 0, "defeated": False,
                 }
-            counter_bonus = (mv == boss["counter_move"])
-            resisted = (mv == boss["resist_move"])
+            if cur["phase"] >= 3 and boss.get("phase3_counter_move"):
+                active_counter = str(boss["phase3_counter_move"])
+            elif cur["phase"] >= 2 and boss.get("phase2_counter_move"):
+                active_counter = str(boss["phase2_counter_move"])
+            else:
+                active_counter = str(boss["counter_move"])
+            prev_phase = int(cur["phase"])
+            counter_bonus = (mv == active_counter)
+            resisted = (mv == boss["resist_move"]) and (not counter_bonus)
             mult = 2.0 if (cur["staggered_window"] and mv in ("finisher", "heavy_strike")) else 1.0
             if counter_bonus:
                 mult *= float(boss["counter_mult"])
@@ -493,7 +538,9 @@ class CampaignRuntimeStore:
             "damage_dealt": dmg,
             "hit_stop_ms": hit_stop_ms,
             "active_tell": tell,
-            "counter_move": boss["counter_move"],
+            "counter_move": active_counter,
+            "active_counter_move": active_counter,
+            "phase_transition_callout": boss.get("phase_transition_callout", "") if (cur["phase"] > prev_phase or cur["phase"] >= 2) else "",
             "counter_mult": boss["counter_mult"],
             "counter_effect": boss["counter_effect"],
             "counter_bonus_triggered": counter_bonus,
@@ -509,6 +556,13 @@ class CampaignRuntimeStore:
         with self._lock:
             st = self._get(world_id, player_id)
             if world_id == "sunset_speedway":
+                if op == "select_vehicle":
+                    veh = (spec.get("vehicles") or {}).get(target_id)
+                    if not veh:
+                        return {"ok": False, "error": f"unknown vehicle: {target_id}"}
+                    st["vehicle_id"] = target_id
+                    self._save(st)
+                    return {"ok": True, "vehicle_id": target_id, "vehicle": veh}
                 if op == "install_upgrade":
                     upg = next((u for u in spec["upgrades"] if u["upgrade_id"] == target_id), None)
                     if not upg:
@@ -522,19 +576,35 @@ class CampaignRuntimeStore:
                     self._save(st)
                     return {"ok": True, "weather": st["weather"]}
                 if op == "record_lap":
+                    veh_id = st.get("vehicle_id", "apex_gt_coupe")
+                    veh = (spec.get("vehicles") or {}).get(veh_id, {"name": veh_id, "base_lap_s": 78.90, "drift_mult": 1.15, "handling_feel": "Balanced"})
+                    circ = next((c for c in spec.get("circuits", []) if c["circuit_id"] == target_id), spec["circuits"][0])
                     gain = sum(u["lap_gain_s"] for u in spec["upgrades"] if u["upgrade_id"] in st["upgrades"])
-                    sq_pen = 0.25 if st["weather"] == "coastal_squall" else 0.0
-                    lap_s = round(max(75.5, 78.90 - gain + sq_pen), 2)
+                    sq_pen = 0.0 if veh_id == "wet_spec_proto" else (0.25 if st["weather"] == "coastal_squall" else 0.0)
+                    lap_s = round(max(75.2, float(veh["base_lap_s"]) - gain + sq_pen), 2)
                     st["best_lap_s"] = round(min(float(st["best_lap_s"]), lap_s), 2)
+                    if circ["circuit_id"] not in st.setdefault("circuits_cleared", []):
+                        st["circuits_cleared"].append(circ["circuit_id"])
                     beaten = [r["rival_id"] for r in spec["rivals"] if st["best_lap_s"] <= r["target_lap_s"]]
                     st["rivals_beaten"] = beaten
                     self._save(st)
                     return {
                         "ok": True, "lap_s": lap_s, "best_lap_s": st["best_lap_s"], "weather": st["weather"],
-                        "rivals_beaten": beaten, "drift_score": int(12400 + gain * 2500),
-                        "callout": f"Marshal Vega (Pit Radio): Clean {lap_s}s split through Turn 4! Rivals beaten: {len(beaten)}/3.",
+                        "vehicle_id": veh_id, "vehicle_handling_feel": veh["handling_feel"],
+                        "circuit": circ["name"], "ai_aggression_tier": circ["ai_aggression_tier"],
+                        "circuits_cleared": st["circuits_cleared"],
+                        "rivals_beaten": beaten, "drift_score": int((12400 + gain * 2500) * float(veh["drift_mult"])),
+                        "callout": f"Marshal Vega (Pit Radio): Clean {lap_s}s split on {circ['name']} in {veh['name']}! Rivals beaten: {len(beaten)}/3.",
                     }
             elif world_id == "zen_sanctuary":
+                if op == "tabletop_ladder_match":
+                    tiers = spec.get("ladder_tiers") or []
+                    cur_elo = int(st.get("tabletop_elo", 1000))
+                    next_tier = next((t for t in tiers if t["elo"] > cur_elo), tiers[-1])
+                    st["tabletop_elo"] = int(next_tier["elo"])
+                    st["shrine_rank"] = str(next_tier["title"])
+                    self._save(st)
+                    return {"ok": True, "tabletop_elo": st["tabletop_elo"], "shrine_rank": st["shrine_rank"], "defeated_opponent": next_tier["opponent"]}
                 rit = next((r for r in spec["rituals"] if r["ritual_id"] == target_id), spec["rituals"][0])
                 if rit["ritual_id"] not in st["completed_rituals"]:
                     st["completed_rituals"].append(rit["ritual_id"])
@@ -542,6 +612,15 @@ class CampaignRuntimeStore:
                     self._save(st)
                 return {"ok": True, "ritual": rit, "harmony_score": st["harmony_score"], "completed_rituals": st["completed_rituals"]}
             elif world_id == "chat_sandbox":
+                if op == "daily_quest":
+                    dq = next((q for q in spec.get("daily_quests", []) if q["quest_id"] == target_id), spec["daily_quests"][0])
+                    if dq["quest_id"] not in st.setdefault("daily_quests_done", []):
+                        st["daily_quests_done"].append(dq["quest_id"])
+                        st["streak_days"] = int(st.get("streak_days", 1)) + 1
+                    if dq["cosmetic_reward"] not in st.setdefault("unlocked_cosmetics", []):
+                        st["unlocked_cosmetics"].append(dq["cosmetic_reward"])
+                    self._save(st)
+                    return {"ok": True, "daily_quest": dq, "unlocked_cosmetics": st["unlocked_cosmetics"], "streak_days": st["streak_days"]}
                 ch = next((c for c in spec["challenges"] if c["challenge_id"] == target_id), spec["challenges"][0])
                 if ch["challenge_id"] not in st["completed_challenges"]:
                     st["completed_challenges"].append(ch["challenge_id"])
@@ -592,9 +671,9 @@ def run_self_test() -> dict[str, Any]:
         try:
             # 1. Story RPGs: evidence alibi crack + wrong accusation -1 + irreversible split + endgame scar + escalating bosses
             for wid, clue_ok, fig_ok, fig_bad, sp_a, sp_b, boss_spec in (
-                ("neon_harbor", "substation_meter_log", "fig_vance", "fig_kuro", "path_a_power_pier4", "path_b_helix_truce", ("boss_nh_korrath_overlord", "heavy_strike", "dodge", 2.15)),
-                ("sunken_catacombs", "mason_chisel_marks", "fig_vesper", "fig_ash_peddler", "path_a_quench_bell", "path_b_reignite_braziers", ("boss_sc_drowned_lich", "dodge", "heavy_strike", 2.15)),
-                ("founders_campus", "cohort01_retention_ledger", "fig_maya", "fig_priya", "path_a_open_source_launch", "path_b_mega_round_tower", ("boss_fc_term_sheet_titan", "heavy_strike", "dodge", 2.10)),
+                ("neon_harbor", "substation_meter_log", "fig_vance", "fig_kuro", "path_a_power_pier4", "path_b_helix_truce", ("boss_nh_korrath_overlord", "heavy_strike", "light_combo", 2.15)),
+                ("sunken_catacombs", "mason_chisel_marks", "fig_vesper", "fig_ash_peddler", "path_a_quench_bell", "path_b_reignite_braziers", ("boss_sc_drowned_lich", "dodge", "light_combo", 2.15)),
+                ("founders_campus", "cohort01_retention_ledger", "fig_maya", "fig_priya", "path_a_open_source_launch", "path_b_mega_round_tower", ("boss_fc_term_sheet_titan", "heavy_strike", "light_combo", 2.10)),
             ):
                 d1 = handle_campaign_api({"world_id": wid, "player_id": "p1", "action": "discover_clue", "clue_id": clue_ok}, st)
                 e1 = handle_campaign_api({"world_id": wid, "player_id": "p1", "action": "present_evidence", "figure_id": fig_ok, "clue_id": clue_ok}, st)
@@ -612,18 +691,21 @@ def run_self_test() -> dict[str, Any]:
                     and cb_c["counter_bonus_triggered"] and cb_c["counter_mult"] == cmult and cb_r["resisted"]
                     and p2_state["state"]["committed_split"] == ""
                 )
-            # 2. Sunset Speedway rivalry + ECU + wet weather
+            # 2. Sunset Speedway 3-car handling + 4 circuits + rivalry + ECU + wet weather
+            sv = handle_campaign_api({"world_id": "sunset_speedway", "player_id": "p1", "action": "signature_activity", "op": "select_vehicle", "target_id": "wet_spec_proto"}, st)
             handle_campaign_api({"world_id": "sunset_speedway", "player_id": "p1", "action": "signature_activity", "op": "install_upgrade", "target_id": "ecu_twin_scroll"}, st)
             handle_campaign_api({"world_id": "sunset_speedway", "player_id": "p1", "action": "signature_activity", "op": "install_upgrade", "target_id": "semi_slick_wet"}, st)
-            lap = handle_campaign_api({"world_id": "sunset_speedway", "player_id": "p1", "action": "signature_activity", "op": "record_lap"}, st)
-            checks["sunset_speedway_rivalry_ok"] = bool(lap["ok"] and len(lap["rivals_beaten"]) == 3 and lap["best_lap_s"] <= 77.20)
-            # 3. Zen Sanctuary rituals
+            lap = handle_campaign_api({"world_id": "sunset_speedway", "player_id": "p1", "action": "signature_activity", "op": "record_lap", "target_id": "solaris_championship_finale"}, st)
+            checks["sunset_speedway_rivalry_ok"] = bool(sv["ok"] and lap["ok"] and len(lap["rivals_beaten"]) == 3 and lap["best_lap_s"] <= 77.20 and lap["ai_aggression_tier"] == "adaptive_championship_duel")
+            # 3. Zen Sanctuary rituals + Elo-scaled tabletop ladder
             r1 = handle_campaign_api({"world_id": "zen_sanctuary", "player_id": "p1", "action": "signature_activity", "op": "ritual", "target_id": "cloud_bell_fifth_harmonic"}, st)
             r2 = handle_campaign_api({"world_id": "zen_sanctuary", "player_id": "p1", "action": "signature_activity", "op": "ritual", "target_id": "uji_matcha_ceremony"}, st)
-            checks["zen_sanctuary_rituals_ok"] = bool(r1["ok"] and r2["ok"] and r2["harmony_score"] == 65)
-            # 4. Chat Sandbox hospitality challenges
+            lad = handle_campaign_api({"world_id": "zen_sanctuary", "player_id": "p1", "action": "signature_activity", "op": "tabletop_ladder_match"}, st)
+            checks["zen_sanctuary_rituals_ok"] = bool(r1["ok"] and r2["ok"] and r2["harmony_score"] == 65 and lad["ok"] and lad["tabletop_elo"] == 1400)
+            # 4. Chat Sandbox hospitality + daily social quests & cosmetics
             c1 = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p1", "action": "signature_activity", "op": "challenge", "target_id": "polyglot_8lang_toast"}, st)
-            checks["chat_sandbox_hospitality_ok"] = bool(c1["ok"] and "polyglot_8lang_toast" in c1["completed_challenges"])
+            dq = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p1", "action": "signature_activity", "op": "daily_quest", "target_id": "daily_polyglot_greeting"}, st)
+            checks["chat_sandbox_hospitality_ok"] = bool(c1["ok"] and dq["ok"] and "paper_lantern_aura" in dq["unlocked_cosmetics"])
         finally:
             st.close()
     ok = all(checks.values())

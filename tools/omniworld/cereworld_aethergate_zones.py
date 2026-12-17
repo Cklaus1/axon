@@ -458,14 +458,16 @@ ZONE_CLUES_MAP: dict[str, list[dict[str, Any]]] = {
     ],
 }
 
-BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
+BOSS_TACTICAL_PROFILES: dict[str, dict[str, Any]] = {
     "boss_toll_enforcer": {
         "signature_mechanic": "wind_up_slash",
         "telegraph_tell": "Lifts blade overhead with a 0.4s wind-up glint",
         "counter_move": "parry",
+        "phase2_counter_move": "dodge",
         "resist_move": "dodge",
         "phase2_tell": "Frenzy combo after 50% HP — 3-hit chain",
-        "tactical_hint": "Watch the overhead glint; parry on the swing, not before it.",
+        "phase_transition_callout": "Toll Enforcer drops his guard and rushes in a wild 3-hit frenzy — switch to dodge!",
+        "tactical_hint": "Watch the overhead glint; parry on the swing, then dodge his Phase 2 frenzy.",
         "counter_mult": 1.50,
         "counter_hit_stop_ms": 55,
         "counter_effect": "GUARD_CRUSH",
@@ -474,9 +476,11 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "signature_mechanic": "gear_grind",
         "telegraph_tell": "Gear teeth lock and grind before a heavy slam",
         "counter_move": "heavy_strike",
+        "phase2_counter_move": "sable_hammer_q",
         "resist_move": "light_combo",
-        "phase2_tell": "Vent steam releases and slows player by 30% for 3s",
-        "tactical_hint": "Heavy strike breaks the gear lock; light combos are absorbed by armor.",
+        "phase2_tell": "Vent steam releases and overpressurizes piston casing",
+        "phase_transition_callout": "Automaton vents scalding sluice steam — call Sable's Hammer [Q] to crack the overpressurized seal!",
+        "tactical_hint": "Heavy strike breaks Phase 1 gear lock; call Sable [Q] in Phase 2.",
         "counter_mult": 1.55,
         "counter_hit_stop_ms": 60,
         "counter_effect": "GEAR_SHATTER",
@@ -485,9 +489,11 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "signature_mechanic": "obsidian_talon_counter",
         "telegraph_tell": "Right talon flares crimson 0.6s before sweeping cleave",
         "counter_move": "parry",
+        "phase2_counter_move": "dodge",
         "resist_move": "heavy_strike",
-        "phase2_tell": "Wing-spread obsidian shockwave when below 30% HP",
-        "tactical_hint": "Parry the right-talon flare on the counter; heavy strikes glance off obsidian scales.",
+        "phase2_tell": "Wing-spread obsidian shockwave when below 50% HP",
+        "phase_transition_callout": "Obsidian Drake spreads molten wings aloft — switch from talon parry to lateral dodge!",
+        "tactical_hint": "Parry the right-talon flare in Phase 1; dodge the airborne shockwave in Phase 2.",
         "counter_mult": 1.60,
         "counter_hit_stop_ms": 65,
         "counter_effect": "TALON_REND",
@@ -496,9 +502,11 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "signature_mechanic": "bronze_carapace_surge",
         "telegraph_tell": "Rears out of the sluice showing its bronze carapace 0.5s before surge",
         "counter_move": "sable_hammer_q",
+        "phase2_counter_move": "parry",
         "resist_move": "dodge",
-        "phase2_tell": "Cracked bronze shell surges down the culvert — shatter with [Q] to expose core",
-        "tactical_hint": "Call Sable's Runic Forge-Hammer [Q] to crack the bronze carapace; dodging fails to interrupt.",
+        "phase2_tell": "Exposed underbelly charges down the culvert at razor speed",
+        "phase_transition_callout": "Bronze carapace shatters into the violet river — Leviathan lunges exposed, parry the jaw rush!",
+        "tactical_hint": "Crack the bronze shell with Sable [Q] in Phase 1; parry the exposed rush in Phase 2.",
         "counter_mult": 1.65,
         "counter_hit_stop_ms": 68,
         "counter_effect": "CARAPACE_CRACK",
@@ -507,9 +515,11 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "signature_mechanic": "steam_valve_rush",
         "telegraph_tell": "Pressurized valve hisses 0.3s before a dash rush",
         "counter_move": "parry",
+        "phase2_counter_move": "heavy_strike",
         "resist_move": "sable_hammer_q",
-        "phase2_tell": "Mask shatters at 40% HP — enters unblocked rage phase",
-        "tactical_hint": "Parry the dash; Sable Hammer Q is blocked by the steam shield.",
+        "phase2_tell": "Mask shatters at 50% HP — enters reckless pipe-flurry phase",
+        "phase_transition_callout": "Saboteur's pressurized mask shatters — punish his reckless Phase 2 stance with heavy strikes!",
+        "tactical_hint": "Parry the dash in Phase 1; crush his unguarded Phase 2 frenzy with heavy strikes.",
         "counter_mult": 1.70,
         "counter_hit_stop_ms": 72,
         "counter_effect": "STEAM_DETONATION",
@@ -518,9 +528,11 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "signature_mechanic": "boiling_vent",
         "telegraph_tell": "Water boils and bubbles upward 0.7s before jaw strike",
         "counter_move": "heavy_strike",
+        "phase2_counter_move": "dodge",
         "resist_move": "light_combo",
-        "phase2_tell": "Violet water floods the pier — safe zone shrinks by 50%",
-        "tactical_hint": "Heavy strike to the jaw during the boil; light combos are deflected by water pressure.",
+        "phase2_tell": "Violet water floods the pier — boiling geyser sweep shrinks safe ground",
+        "phase_transition_callout": "Violet water boils over the stone pier — dodge the thermal geyser before striking back!",
+        "tactical_hint": "Heavy strike to the jaw during Phase 1; dodge the flooded geyser surge in Phase 2.",
         "counter_mult": 1.75,
         "counter_hit_stop_ms": 75,
         "counter_effect": "JAW_STAGGER",
@@ -529,9 +541,11 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "signature_mechanic": "basalt_knee_pin",
         "telegraph_tell": "Knee piston extends and locks 0.5s before ground slam",
         "counter_move": "sable_hammer_q",
+        "phase2_counter_move": "heavy_strike",
         "resist_move": "dodge",
-        "phase2_tell": "Basalt armor plate cracks at 50% HP — exposed joints",
-        "tactical_hint": "Sable Hammer Q cracks the knee pin; dodging wastes stamina without interrupting.",
+        "phase2_tell": "Basalt armor plate cracks at 50% HP — exposed core hammers the ridge",
+        "phase_transition_callout": "Knee pins shear apart — drive a heavy strike straight into the exposed basalt core!",
+        "tactical_hint": "Sable Hammer [Q] breaks the knee pin in Phase 1; heavy strike shatters the Phase 2 core.",
         "counter_mult": 1.80,
         "counter_hit_stop_ms": 78,
         "counter_effect": "KNEE_PIN_BREAK",
@@ -540,9 +554,11 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "signature_mechanic": "horn_shockwave",
         "telegraph_tell": "Horn blasts a 360° shockwave — player is staggered if in range",
         "counter_move": "dodge",
+        "phase2_counter_move": "parry",
         "resist_move": "parry",
-        "phase2_tell": "Reloads after 3 horn blasts — invulnerable for 1.2s during reload",
-        "tactical_hint": "Dodge out of shockwave range; parrying cannot block the horn blast.",
+        "phase2_tell": "Slings horn aside and draws twin ridge-axes for close cleaves",
+        "phase_transition_callout": "Marauder Chief drops the ridge-horn and charges with twin cleavers — parry the steel!",
+        "tactical_hint": "Dodge the horn shockwave in Phase 1; parry his twin-cleaver charge in Phase 2.",
         "counter_mult": 1.85,
         "counter_hit_stop_ms": 82,
         "counter_effect": "HORN_SILENCE",
@@ -551,9 +567,12 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "signature_mechanic": "ash_updraft",
         "telegraph_tell": "Wings spread and ash updrafts rise 0.8s before ignition",
         "counter_move": "dodge",
+        "phase2_counter_move": "sable_hammer_q",
+        "phase3_counter_move": "parry",
         "resist_move": "heavy_strike",
-        "phase2_tell": "Caldera rim ignites at 50% HP — ground becomes lava damage zone",
-        "tactical_hint": "Dodge across the caldera rim during updrafts; heavy strikes miss the airborne matriarch.",
+        "phase2_tell": "Caldera rim ignites at 50% HP — Matriarch perches to channel cinder armor",
+        "phase_transition_callout": "Caldera rim erupts in embers — Phase 2 demands Sable's Hammer [Q] to ground her, Phase 3 demands a final-frame parry!",
+        "tactical_hint": "Dodge updrafts (P1), ground her with Sable [Q] (P2), parry her dive-bomb (P3).",
         "counter_mult": 1.90,
         "counter_hit_stop_ms": 85,
         "counter_effect": "WING_GROUNDED",
@@ -562,9 +581,11 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "signature_mechanic": "gilded_counterweight",
         "telegraph_tell": "Scales tip on fulcrum 0.4s before the judgement slam",
         "counter_move": "sable_hammer_q",
+        "phase2_counter_move": "dodge",
         "resist_move": "light_combo",
-        "phase2_tell": "Left arm shatters at 50% HP — tip reverses and slam arcs wider",
-        "tactical_hint": "Sable Hammer Q shatters the left arm; light combos are deflected by the counterweight.",
+        "phase2_tell": "Left arm shatters at 50% HP — reversed pendulum sweeps the entire plaza",
+        "phase_transition_callout": "Left scale shatters — Clockwork Judge spins into a full-plaza pendulum arc, dodge inside!",
+        "tactical_hint": "Sable Hammer [Q] tips the scales in Phase 1; dodge inside the Phase 2 pendulum arc.",
         "counter_mult": 1.95,
         "counter_hit_stop_ms": 88,
         "counter_effect": "SCALE_TIPPED",
@@ -573,9 +594,11 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "signature_mechanic": "resonance_ring_pulse",
         "telegraph_tell": "Golden pendulum arc draws a resonance ring 0.6s before pulse",
         "counter_move": "parry",
+        "phase2_counter_move": "dodge",
         "resist_move": "sable_hammer_q",
-        "phase2_tell": "Archivist teleports behind player at 40% HP — invulnerable for 0.8s",
-        "tactical_hint": "Step inside the golden arc to parry; Sable Hammer Q is absorbed by the resonance field.",
+        "phase2_tell": "Archivist blinks behind you at 50% HP with twin rift-sigil detonations",
+        "phase_transition_callout": "Archivist fractures into twin blink-echoes — dodge the cross-sigil detonation!",
+        "tactical_hint": "Parry inside the golden ring (P1); dodge the blink detonation (P2).",
         "counter_mult": 2.00,
         "counter_hit_stop_ms": 92,
         "counter_effect": "PENDULUM_BREAK",
@@ -584,9 +607,12 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "signature_mechanic": "spire_cleave",
         "telegraph_tell": "Spire beam charges to full 1.0s before a devastating cleave",
         "counter_move": "parry",
+        "phase2_counter_move": "dodge",
+        "phase3_counter_move": "sable_hammer_q",
         "resist_move": "heavy_strike",
-        "phase2_tell": "Founders' oath echoes — all damage halved until the oath is broken",
-        "tactical_hint": "Parry the spire cleave at the last frame; heavy strikes are absorbed by the oath barrier.",
+        "phase2_tell": "Founders' oath echoes — Spire flood-wave sweeps the Senate steps",
+        "phase_transition_callout": "Archon invokes the 12 AC Oath: parry the Spire Cleave (P1), dodge the Rift Flood-Wave (P2), shatter the Crown Ward with Sable [Q] (P3)!",
+        "tactical_hint": "Read all three phase shifts: parry (P1) -> dodge (P2) -> Sable Hammer [Q] (P3).",
         "counter_mult": 2.15,
         "counter_hit_stop_ms": 95,
         "counter_effect": "OATH_WARD_SHATTERED",
@@ -1119,10 +1145,17 @@ class ZoneCampaignStore:
                 }
             mult = 2.0 if (cur["staggered_window"] and mv in ("finisher", "heavy_strike")) else 1.0
             tactical_profile = BOSS_TACTICAL_PROFILES.get(boss_id, {})
-            counter_bonus = (mv == tactical_profile.get("counter_move", "")) and bool(tactical_profile)
-            resisted = (mv == tactical_profile.get("resist_move", "")) and bool(tactical_profile)
-            counter_mult = tactical_profile.get('counter_mult', 1.65)
-            counter_hit_stop_ms = tactical_profile.get('counter_hit_stop_ms', 65)
+            if cur["phase"] >= 3 and tactical_profile.get("phase3_counter_move"):
+                active_counter = str(tactical_profile["phase3_counter_move"])
+            elif cur["phase"] >= 2 and tactical_profile.get("phase2_counter_move"):
+                active_counter = str(tactical_profile["phase2_counter_move"])
+            else:
+                active_counter = str(tactical_profile.get("counter_move", ""))
+            counter_bonus = (mv == active_counter) and bool(active_counter)
+            resisted = (mv == tactical_profile.get("resist_move", "")) and bool(tactical_profile) and (not counter_bonus)
+            counter_mult = float(tactical_profile.get("counter_mult", 1.65))
+            counter_hit_stop_ms = int(tactical_profile.get("counter_hit_stop_ms", 65))
+            prev_phase = int(cur["phase"])
             if counter_bonus:
                 mult *= counter_mult
             if resisted:
@@ -1174,10 +1207,11 @@ class ZoneCampaignStore:
             elif tactical_profile:
                 phase_tell = tactical_profile.get("telegraph_tell", "")
             tactical_feedback = (
-                f"COUNTER: {tactical_profile.get('counter_move', '')} — {counter_mult:.2f}x damage! {tactical_profile.get('counter_effect', '')}" if counter_bonus else
+                f"COUNTER ({active_counter}): {counter_mult:.2f}x dmg, {counter_hit_stop_ms}ms hit-stop! {tactical_profile.get('counter_effect', '')}" if counter_bonus else
                 f"RESISTED: {tactical_profile.get('resist_move', '')} — glancing blow" if resisted else
                 f"{phase_tell}" if phase_tell else ""
             )
+            phase_shifted = int(cur["phase"]) > prev_phase
             return {
                 "ok": True,
                 "move": mv,
@@ -1187,7 +1221,9 @@ class ZoneCampaignStore:
                 "combat": cur,
                 "defeated_count": len(st["defeated_zone_bosses"]),
                 "active_tell": phase_tell,
-                "counter_move": tactical_profile.get("counter_move", ""),
+                "counter_move": active_counter,
+                "active_counter_move": active_counter,
+                "phase_transition_callout": tactical_profile.get("phase_transition_callout", "") if (phase_shifted or cur["phase"] >= 2) else "",
                 "counter_bonus_triggered": counter_bonus,
                 "counter_mult": counter_mult,
                 "counter_effect": tactical_profile.get("counter_effect", ""),
