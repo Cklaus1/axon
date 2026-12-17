@@ -37,9 +37,10 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
         "title": "Neon Harbor: The Pier 4 Blackout",
         "genre": "cyberpunk_action_rpg",
         "cold_open": {
-            "title": "Pier 4 Goes Dark — 14 Minutes Before the Fog",
-            "opening_60s_hook": "Sodium dock lamps die down Pier 4 row by row while Dr. Sera's clinic backup turbine groans. Rain hammers Kuro's awning as he slides a smoking relay fuse across the broth counter: 'Salt-fog is fourteen minutes out. Someone pulled our breakers early.'",
-            "immediate_action": "Inspect the smoking Substation-4 relay fuse and step out into the neon rain before Helix drones sweep the alley.",
+            "title": "Chapter I Opening: Pier 4 Before the Fog",
+            "opening_hook": "Rain mist settles across Pier 4 as you walk past steaming ramen stalls and glowing neon docks. When the sodium lamps dim fourteen minutes before the salt-fog arrives, Kuro sets a warm bowl beside a scorched relay fuse and lets you explore the pier at your own pace before deciding how to investigate.",
+            "pacing_note": "Unhurried 4-District Cyberpunk Campaign (22-28 hrs across Pier 4, Sub-Level Neon Arcade, Skybridge Relay, and Helix Harbor Grid Spire).",
+            "immediate_action": "Stroll Pier 4, talk with Kuro and Dr. Sera at your own rhythm, and inspect the Substation-4 relay.",
         },
         "npc_voices": {
             "fig_kuro": {
@@ -122,6 +123,15 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "callout": "Cyan wing-arcs can be deflected cleanly; twin-rotor barrages sweep wide across the wet planks.",
             },
             {
+                "boss_id": "boss_nh_chrome_ripper", "name": "Sub-Level Chrome Ripper", "level": 32, "max_hp": 840, "stagger_max": 125, "phases": 2,
+                "telegraph_tell": "Hydraulic mantis-blades spark neon crimson along wet arcade glass before blink-dash",
+                "phase2_tell": "Optical-camo flicker shifts behind arcade cabinets before overhead cleave",
+                "phase_transition_callout": "Arcade cabinet glass shatters in crimson sparks as the Ripper triggers optical-camo flicker across the rain-slick sub-level!",
+                "counter_move": "dodge", "phase2_counter_move": "heavy_strike", "resist_move": "light_combo",
+                "counter_mult": 1.70, "counter_hit_stop_ms": 65, "counter_effect": "CAMO_SHATTER",
+                "callout": "Slip past the crimson blink-dash, then shatter the destabilized optical-camo frame.",
+            },
+            {
                 "boss_id": "boss_nh_skybridge_enforcer", "name": "Skybridge Relay Enforcer", "level": 48, "max_hp": 1180, "stagger_max": 145, "phases": 2,
                 "telegraph_tell": "Magnetic grapple winch locks onto skybridge rail 0.5s before kinetic lunge",
                 "phase2_tell": "Electrified rail tether narrows the overpass lane",
@@ -145,15 +155,16 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
         "title": "Sunken Rift Catacombs: The Drowned Bell",
         "genre": "dark_fantasy_dungeon_rpg",
         "cold_open": {
-            "title": "The Drowned Bell Tolls Beneath Basin Three",
-            "opening_60s_hook": "A black surge bursts through the lower sluice grate, snuffing three camp braziers in stinging steam as a bronze toll vibrates through your boots. Captain Vesper hurls a sealed oil lantern into your hands: 'That's no spring tide — grab the dry torch-line before the East Nave goes under!'",
-            "immediate_action": "Hold the dry bastion threshold, trace the fresh chisel fractures in the flooded stonework, and confront the rising tide.",
+            "title": "Chapter I Opening: First Watch at the Torchbearer Bastion",
+            "opening_hook": "Lantern smoke drifts across dry carved sandstone as scouts haul salvage carts out of the lower sluice. Before the tide ever rises, you walk the camp, trade dry humor with the Ash Peddler, examine the cracked Year 540 masonry with Vesper, and choose your descent route into the four subterranean tiers.",
+            "pacing_note": "Unhurried 4-Tier Dark Fantasy Delve (22-28 hrs across Torchbearer Bastion, Bronze Acoustic Sluice, Bioluminescent Flooded Nave, and Obsidian Bedrock Sanctum).",
+            "immediate_action": "Explore the Torchbearer Bastion, speak with Vesper and the Ash Peddler, and prepare lanterns for the descent.",
         },
         "water_tiers": {
-            "tier1_dry_bastion": {"name": "Tier 1: Torchbearer Dry Bastion", "depth_m": 0, "visual_landmark": "Warm amber iron braziers, dry carved sandstone lintels, hanging salt-ash banners", "acoustic_signature": "Crisp torch-crackle and echoing bootsteps on dry stone"},
-            "tier2_acoustic_sluice": {"name": "Tier 2: Bronze Acoustic Sluice", "depth_m": -18, "visual_landmark": "Verdigris bronze cistern pipes, suspended iron walkways, dripping wax-sealed arches", "acoustic_signature": "Hollow metallic pipe hum and rhythmic droplet resonance"},
-            "tier3_flooded_nave": {"name": "Tier 3: Bioluminescent Flooded Nave", "depth_m": -42, "visual_landmark": "Waist-deep teal groundwater, glowing subterranean moss on gothic ribs, half-submerged pews", "acoustic_signature": "Slow underwater bell harmonics rippling off flooded pillars"},
-            "tier4_bedrock_sanctum": {"name": "Tier 4: Obsidian Bedrock Sanctum", "depth_m": -75, "visual_landmark": "Black basalt monoliths, suspended chain-censers, abyssal reliquary crown", "acoustic_signature": "Heavy subterranean pressure hush broken only by the Drowned Bell"},
+            "tier1_dry_bastion": {"name": "Tier 1: Torchbearer Dry Bastion", "depth_m": 0, "atmospheric_feel": "Warm hearth-smoke and dry salt-ash wind along carved sunlit cliff arches", "visual_landmark": "Warm amber iron braziers, dry carved sandstone lintels, hanging salt-ash banners", "acoustic_signature": "Crisp torch-crackle and echoing bootsteps on dry stone"},
+            "tier2_acoustic_sluice": {"name": "Tier 2: Bronze Acoustic Sluice", "depth_m": -18, "atmospheric_feel": "Cool copper mist humming inside soaring cathedral-scale cistern vaults", "visual_landmark": "Verdigris bronze cistern pipes, suspended iron walkways, dripping wax-sealed arches", "acoustic_signature": "Hollow metallic pipe hum and rhythmic droplet resonance"},
+            "tier3_flooded_nave": {"name": "Tier 3: Bioluminescent Flooded Nave", "depth_m": -42, "atmospheric_feel": "Still teal water glowing under pale moss ribs where half-submerged reliquary spires rise like drowned islands", "visual_landmark": "Waist-deep teal groundwater, glowing subterranean moss on gothic ribs, half-submerged pews", "acoustic_signature": "Slow underwater bell harmonics rippling off flooded pillars"},
+            "tier4_bedrock_sanctum": {"name": "Tier 4: Obsidian Bedrock Sanctum", "depth_m": -75, "atmospheric_feel": "Cathedral-quiet black basalt abyss illuminated by drifting suspended chain-censers", "visual_landmark": "Black basalt monoliths, suspended chain-censers, abyssal reliquary crown", "acoustic_signature": "Heavy subterranean pressure hush broken only by the Drowned Bell"},
         },
         "npc_voices": {
             "fig_vesper": {
@@ -234,6 +245,15 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "callout": "Shatter the iron tower shield with raw weight, then meet the ember halberd arc steel-on-steel.",
             },
             {
+                "boss_id": "boss_sc_chime_golem", "name": "Reliquary Chime-Golem", "level": 38, "max_hp": 1020, "stagger_max": 135, "phases": 2,
+                "telegraph_tell": "Suspended bronze cistern pipes flare teal along the walkway before sonic slam",
+                "phase2_tell": "Overlapping harmonic rings rattle loose masonry from the sluice ceiling",
+                "phase_transition_callout": "The Chime-Golem's bronze chest cavity swings open in a resonant chord as cistern valves vent cold mist!",
+                "counter_move": "dodge", "phase2_counter_move": "heavy_strike", "resist_move": "light_combo",
+                "counter_mult": 1.72, "counter_hit_stop_ms": 70, "counter_effect": "CISTERN_FRACTURE",
+                "callout": "Slip the sweeping sonic slam, then crack the exposed bronze resonator core.",
+            },
+            {
                 "boss_id": "boss_sc_bell_bearer", "name": "Bell-Bearer Warden", "level": 56, "max_hp": 1480, "stagger_max": 160, "phases": 2,
                 "telegraph_tell": "Iron clapper draws back with a low bronze hum 0.55s before shockwave toll",
                 "phase2_tell": "Double-toll resonance cracks wet stonework around the altar",
@@ -257,14 +277,18 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
         "title": "Venture City: Demo Day Reckoning",
         "genre": "social_startup_sim",
         "cold_open": {
-            "title": "90 Seconds Before Demo Day — The Stage Feed Goes Dead",
-            "opening_60s_hook": "Four hundred founders pack the sunlit Waterfront Plaza while the Slide Syndicate quietly bumps your slot off the projector queue. Devon tosses you a warm debug tablet with 14 days of runway left on the burn clock, and Maya lowers her chess clock: 'Fake a slide deck and die slow — or ship the live build on stage right now.'",
-            "immediate_action": "Patch the live WebGL prototype with Devon, pull the raw Cohort 01 SQL retention ledger, and take the Waterfront mic.",
+            "title": "Chapter I Opening: Morning Light on Waterfront Plaza",
+            "opening_hook": "Sunlight glints off the harbor sails as builders set up prototype tables across the Waterfront Plaza and Library Atrium. Take your time grabbing espresso with Devon, playing an unhurried opening game of waterfront chess with Maya Chen, and choosing which live product features to ship as Demo Day approaches over four full chapters.",
+            "pacing_note": "Unhurried 4-Chapter Social-Strategy RPG (18-25 hrs across Waterfront Plaza, Computing Wings Labs, Playbook Library Atrium, and Glass Tower Amphitheater).",
+            "immediate_action": "Walk the Waterfront Plaza, bond with your co-founders, build live prototype modules, and investigate the Slide Syndicate's shadow term sheet.",
         },
         "prototype_modules": {
-            "live_sql_telemetry_widget": {"name": "Live SQL Cohort Telemetry Overlay", "crowd_conviction_bonus": 25, "stage_effect": "Projects real-time active user sessions straight onto the 12m waterfront screen, exposing fabricated decks."},
-            "zero_crash_webgl_shader": {"name": "Zero-Crash Waterfront WebGL Shader", "crowd_conviction_bonus": 30, "stage_effect": "Renders 60 FPS interactive product physics live on stage without prerecorded video."},
-            "open_silicon_benchmark": {"name": "Open-Silicon Latency Benchmark Harness", "crowd_conviction_bonus": 25, "stage_effect": "Proves 4x lower unit cost live under investor cross-examination."},
+            "live_sql_telemetry_widget": {"name": "Live SQL Cohort Telemetry Overlay", "crowd_conviction_bonus": 15, "stage_effect": "Projects real-time active user sessions straight onto the 12m waterfront screen, exposing fabricated decks."},
+            "zero_crash_webgl_shader": {"name": "Zero-Crash Waterfront WebGL Shader", "crowd_conviction_bonus": 20, "stage_effect": "Renders 60 FPS interactive product physics live on stage without prerecorded video."},
+            "open_silicon_benchmark": {"name": "Open-Silicon Latency Benchmark Harness", "crowd_conviction_bonus": 15, "stage_effect": "Proves 4x lower unit cost live under investor cross-examination."},
+            "local_inference_engine": {"name": "Local Zero-Cloud Neural Engine", "crowd_conviction_bonus": 20, "stage_effect": "Runs live AI inference offline on laptop silicon right at the podium."},
+            "encrypted_mesh_sync": {"name": "Peer-to-Peer Encrypted Mesh Sync", "crowd_conviction_bonus": 15, "stage_effect": "Lets all 400 audience members co-edit your live demo simultaneously."},
+            "autonomous_qa_harness": {"name": "Autonomous Zero-Regression QA Harness", "crowd_conviction_bonus": 15, "stage_effect": "Recovers live from a deliberate Syndicate network sabotage attempt onstage."},
         },
         "npc_voices": {
             "fig_maya": {
@@ -338,6 +362,15 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "callout": "Answer gotcha TAM claims with raw retention rebuttal, then sidestep loaded Q&A framing.",
             },
             {
+                "boss_id": "boss_fc_board_auditor", "name": "Due-Diligence Board Auditor", "level": 30, "max_hp": 780, "stagger_max": 120, "phases": 2,
+                "telegraph_tell": "Red-ink audit binder opens to fabricated customer-acquisition benchmarks",
+                "phase2_tell": "Surprise live-code stress test drops bandwidth across the demo booth",
+                "phase_transition_callout": "The Board Auditor cuts the venue Wi-Fi mid-audit to see whether your product is real code or smoke!",
+                "counter_move": "heavy_strike", "phase2_counter_move": "parry", "resist_move": "light_combo",
+                "counter_mult": 1.70, "counter_hit_stop_ms": 65, "counter_effect": "OFFLINE_PROOF",
+                "callout": "Drop the offline local build to crush the Wi-Fi ambush, then rebut the CAC claim with live cohort metrics.",
+            },
+            {
                 "boss_id": "boss_fc_vanity_vc", "name": "Slide Syndicate Partner", "level": 45, "max_hp": 1120, "stagger_max": 140, "phases": 2,
                 "telegraph_tell": "Buzzword deck expands across the 12m pitch screen before hype wave",
                 "phase2_tell": "Exclusive lock-up clause traps your runway counter",
@@ -361,9 +394,10 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
         "title": "Sunset Speedway: The 1:18.42 Coastal Championship",
         "genre": "arcade_drift_racing",
         "cold_open": {
-            "title": "Turn-4 Rain Flag — Rolling Start Behind Vega's 2009 Ghost",
-            "opening_60s_hook": "Salt spray kisses the windshield as amber dusk floods the coastal switchbacks. Marshal Vega's 2009 twin-scroll ghost materializes two car-lengths ahead while Nadia crackles on pit radio: 'Squall cell hits Turn 4 in ninety seconds — commit your tire compound now!'",
-            "immediate_action": "Hold flat through Harbor Echo Tunnel, feel grip shift from dry asphalt to coastal drizzle, and chase Vega's 1:18.42 line.",
+            "title": "Chapter I Opening: Sunset Practice Laps on the Coastal Highway",
+            "opening_hook": "Golden Pacific dusk washes over the paddock as pit crews warm up sixteen heritage and hypercar chassis. Take a relaxed free-roam cruise down Harbor Echo Tunnel, talk line-craft with Marshal Vega and Akira at your own pace, and work your way through four full Championship Seasons across twelve coastal, canyon, and midnight circuits.",
+            "pacing_note": "Unhurried 4-Season Coastal Racing Career (16 iconic cars, 12 circuits, 10 open free-roam landmarks with speed traps & drift zones, dynamic 3-stage coastal weather).",
+            "immediate_action": "Choose your chassis from four motorsport classes, cruise the coastal free-roam landmarks, and enter Season 1 Qualifying.",
         },
         "splits": {
             "path_a_open_telemetry": {
@@ -408,24 +442,36 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
             },
         },
         "vehicles": {
-            "apex_gt_coupe": {"name": "Apex GT Coupe", "handling_feel": "Balanced high-downforce cornering, razor turn-in", "base_lap_s": 78.90, "drift_mult": 1.15},
-            "solaris_heritage_roadster": {"name": "1930s Solaris Heritage Roadster", "handling_feel": "Tail-happy classic oversteer built for huge coastal drift chains", "base_lap_s": 79.20, "drift_mult": 1.45},
-            "wet_spec_proto": {"name": "Turn-4 Wet-Spec Prototype", "handling_feel": "Rain-tuned AWD torque vectoring that ignores coastal squall hydroplaning", "base_lap_s": 78.40, "drift_mult": 1.25},
-            "midnight_gtr_drift": {"name": "Midnight GT-R Drift Spec", "handling_feel": "High-angle twin-turbo slip stability through cliffside hairpins", "base_lap_s": 78.55, "drift_mult": 1.55},
-            "coastal_rally_turbo": {"name": "Coastal Rally Turbo", "handling_feel": "Short-gear gravel & wet-asphalt rocket with instant boost recovery", "base_lap_s": 78.65, "drift_mult": 1.30},
-            "open_wheel_track": {"name": "Solaris Open-Wheel Formula", "handling_feel": "Extreme aero grip demanding millimeter-accurate apex lines", "base_lap_s": 77.95, "drift_mult": 1.05},
-            "twin_scroll_time_attack": {"name": "Twin-Scroll Time-Attack Coupe", "handling_feel": "Carbon-splitter lap-record machine built to break Vega's 1:18.42", "base_lap_s": 78.10, "drift_mult": 1.20},
-            "solaris_v12_hypercar": {"name": "Solaris V12 Sunset Hypercar", "handling_feel": "Screaming coastal straightaway velocity with active dusk airbrakes", "base_lap_s": 77.75, "drift_mult": 1.28},
+            "apex_gt_coupe": {"name": "Apex GT Coupe", "class": "GT", "handling_feel": "Balanced high-downforce cornering, razor turn-in", "base_lap_s": 78.90, "drift_mult": 1.15},
+            "solaris_heritage_roadster": {"name": "1930s Solaris Heritage Roadster", "class": "Heritage Classic", "handling_feel": "Tail-happy classic oversteer built for huge coastal drift chains", "base_lap_s": 79.20, "drift_mult": 1.45},
+            "wet_spec_proto": {"name": "Turn-4 Wet-Spec Prototype", "class": "Wet/Rally", "handling_feel": "Rain-tuned AWD torque vectoring that ignores coastal squall hydroplaning", "base_lap_s": 78.40, "drift_mult": 1.25},
+            "midnight_gtr_drift": {"name": "Midnight GT-R Drift Spec", "class": "GT", "handling_feel": "High-angle twin-turbo slip stability through cliffside hairpins", "base_lap_s": 78.55, "drift_mult": 1.55},
+            "coastal_rally_turbo": {"name": "Coastal Rally Turbo", "class": "Wet/Rally", "handling_feel": "Short-gear gravel & wet-asphalt rocket with instant boost recovery", "base_lap_s": 78.65, "drift_mult": 1.30},
+            "open_wheel_track": {"name": "Solaris Open-Wheel Formula", "class": "Hypercar/Formula", "handling_feel": "Extreme aero grip demanding millimeter-accurate apex lines", "base_lap_s": 77.95, "drift_mult": 1.05},
+            "twin_scroll_time_attack": {"name": "Twin-Scroll Time-Attack Coupe", "class": "GT", "handling_feel": "Carbon-splitter lap-record machine built to break Vega's 1:18.42", "base_lap_s": 78.10, "drift_mult": 1.20},
+            "solaris_v12_hypercar": {"name": "Solaris V12 Sunset Hypercar", "class": "Hypercar/Formula", "handling_feel": "Screaming coastal straightaway velocity with active dusk airbrakes", "base_lap_s": 77.75, "drift_mult": 1.28},
+            "bellini_67_barchetta": {"name": "1967 Bellini Coastal Barchetta", "class": "Heritage Classic", "handling_feel": "Featherweight Italian alloy chassis with singing gated-shifter balance", "base_lap_s": 79.05, "drift_mult": 1.40},
+            "vega_2009_works_evo": {"name": "Vega 2009 Wet-Apex Works Evo", "class": "Wet/Rally", "handling_feel": "Active center-diff tarmac legend built specifically for Turn-4 drizzle", "base_lap_s": 78.25, "drift_mult": 1.32},
+            "kyoto_rotary_touge": {"name": "Kyoto Rotary Touge Coupe", "class": "GT", "handling_feel": "9,500-RPM feather-light drift blade tuned for switchback hairpins", "base_lap_s": 78.60, "drift_mult": 1.52},
+            "canyon_v8_muscle": {"name": "Red Canyon V8 Fastback", "class": "Heritage Classic", "handling_feel": "Thunderous torque-rich tire smoke down cliffside straights", "base_lap_s": 79.10, "drift_mult": 1.48},
+            "monsoon_group_b": {"name": "Monsoon Group-B Gravel Beast", "class": "Wet/Rally", "handling_feel": "Anti-lag turbo fire-breather with relentless wet-curb traction", "base_lap_s": 78.30, "drift_mult": 1.38},
+            "stratos_dusk_wedge": {"name": "Stratos Dusk Rally Wedge", "class": "Heritage Classic", "handling_feel": "Short-wheelbase mid-engine rotation for razor-tight lighthouse hairpins", "base_lap_s": 78.75, "drift_mult": 1.42},
+            "aether_ev_prototype": {"name": "Aether Quad-Motor Track Proto", "class": "Hypercar/Formula", "handling_feel": "Instant 1,400-HP torque vectoring out of slow coastal chicanes", "base_lap_s": 77.85, "drift_mult": 1.22},
+            "solaris_lm_endurance": {"name": "Solaris Le Mans Endurance GT1", "class": "Hypercar/Formula", "handling_feel": "High-speed slipstream stability built for 10-lap sunset endurance strategy", "base_lap_s": 77.80, "drift_mult": 1.18},
         },
         "circuits": [
-            {"circuit_id": "golden_dusk_gp", "name": "Golden Dusk Grand Prix", "ai_aggression_tier": "clean_pack_drafting"},
-            {"circuit_id": "turn4_squall_sprint", "name": "Turn-4 Coastal Squall Sprint", "ai_aggression_tier": "wet_apex_late_brakers"},
-            {"circuit_id": "cliffside_midnight_drift", "name": "Cliffside Midnight Drift", "ai_aggression_tier": "tandem_drift_hunters"},
-            {"circuit_id": "solaris_championship_finale", "name": "Solaris Championship Finale", "ai_aggression_tier": "adaptive_championship_duel"},
-            {"circuit_id": "harbor_tunnel_dash", "name": "Harbor Tunnel Echo Dash", "ai_aggression_tier": "high_speed_slipstream"},
-            {"circuit_id": "lighthouse_switchbacks", "name": "Lighthouse Cliff Switchbacks", "ai_aggression_tier": "technical_apex_rivals"},
-            {"circuit_id": "canyon_twilight_run", "name": "Red Canyon Twilight Run", "ai_aggression_tier": "sunset_endurance_pack"},
-            {"circuit_id": "grand_coastal_endurance", "name": "Grand Coastal 10-Lap Endurance", "ai_aggression_tier": "tire_wear_strategy_ai"},
+            {"circuit_id": "golden_dusk_gp", "name": "Golden Dusk Grand Prix", "season": "Season 1: Dusk Qualifier", "ai_aggression_tier": "clean_pack_drafting"},
+            {"circuit_id": "turn4_squall_sprint", "name": "Turn-4 Coastal Squall Sprint", "season": "Season 2: Coastal Squall Cup", "ai_aggression_tier": "wet_apex_late_brakers"},
+            {"circuit_id": "cliffside_midnight_drift", "name": "Cliffside Midnight Drift", "season": "Season 3: Midnight Drift Series", "ai_aggression_tier": "tandem_drift_hunters"},
+            {"circuit_id": "solaris_championship_finale", "name": "Solaris Championship Finale", "season": "Season 4: Solaris Grand Endurance", "ai_aggression_tier": "adaptive_championship_duel"},
+            {"circuit_id": "harbor_tunnel_dash", "name": "Harbor Tunnel Echo Dash", "season": "Season 1: Dusk Qualifier", "ai_aggression_tier": "high_speed_slipstream"},
+            {"circuit_id": "lighthouse_switchbacks", "name": "Lighthouse Cliff Switchbacks", "season": "Season 2: Coastal Squall Cup", "ai_aggression_tier": "technical_apex_rivals"},
+            {"circuit_id": "canyon_twilight_run", "name": "Red Canyon Twilight Run", "season": "Season 3: Midnight Drift Series", "ai_aggression_tier": "sunset_endurance_pack"},
+            {"circuit_id": "grand_coastal_endurance", "name": "Grand Coastal 10-Lap Endurance", "season": "Season 4: Solaris Grand Endurance", "ai_aggression_tier": "tire_wear_strategy_ai"},
+            {"circuit_id": "sea_arch_viaduct", "name": "Sea-Arch Coastal Viaduct", "season": "Season 1: Dusk Qualifier", "ai_aggression_tier": "slipstream_pack_hunters"},
+            {"circuit_id": "monsoon_bay_circuit", "name": "Monsoon Bay Rain Circuit", "season": "Season 2: Coastal Squall Cup", "ai_aggression_tier": "hydroplane_risk_takers"},
+            {"circuit_id": "lantern_touge_descent", "name": "Lantern Touge Hairpin Descent", "season": "Season 3: Midnight Drift Series", "ai_aggression_tier": "close_proximity_tandem"},
+            {"circuit_id": "solaris_dawn_marathon", "name": "Solaris Dusk-to-Dawn Marathon", "season": "Season 4: Solaris Grand Endurance", "ai_aggression_tier": "full_pit_strategy_champions"},
         ],
         "rivals": [
             {"rival_id": "marshal_vega_ghost", "name": "Marshal Vega (2009 Wet-Apex Ghost)", "target_lap_s": 78.42, "reward": "wet_apex_split_watch_badge"},
@@ -443,9 +489,16 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
             {"livery_id": "arctic_ghost", "name": "Arctic Ghost", "description": "Pearl white with ice-crystal lacquer finish"},
         ],
         "coastal_landmarks": [
-            {"landmark_id": "turn4_cliff_overlook", "name": "Turn-4 Cliff Overlook"},
-            {"landmark_id": "harbor_echo_tunnel", "name": "Harbor Echo Tunnel"},
-            {"landmark_id": "lighthouse_switchbacks", "name": "Lighthouse Switchbacks"},
+            {"landmark_id": "turn4_cliff_overlook", "name": "Turn-4 Cliff Overlook", "challenge": "Hidden Wet-Apex Speed Trap (215 km/h)"},
+            {"landmark_id": "harbor_echo_tunnel", "name": "Harbor Echo Tunnel", "challenge": "Acoustic Exhaust Top-Speed Gate (285 km/h)"},
+            {"landmark_id": "lighthouse_switchbacks", "name": "Lighthouse Switchbacks", "challenge": "7-Hairpin Continuous Drift Zone"},
+            {"landmark_id": "old_salt_pier_barn", "name": "Old Salt-Pier Barn Find", "challenge": "Hidden 1967 Bellini Barchetta Restoration"},
+            {"landmark_id": "red_canyon_arch", "name": "Red Canyon Sunset Arch", "challenge": "Twilight Canyon Jump & Photo Vista"},
+            {"landmark_id": "solaris_wind_farm_ridge", "name": "Solaris Wind-Farm Ridge", "challenge": "Crosswind High-Speed Sweeper"},
+            {"landmark_id": "abandoned_coastal_oval", "name": "Abandoned 1954 Coastal Oval", "challenge": "Banking Top-Speed Endurance Ring"},
+            {"landmark_id": "monsoon_seawall_strip", "name": "Monsoon Seawall Drag Strip", "challenge": "0-200 km/h Launch-Control Trial"},
+            {"landmark_id": "lantern_touge_shrine", "name": "Lantern Touge Overlook", "challenge": "Midnight Tandem Drift Summit"},
+            {"landmark_id": "vega_2009_memorial_curb", "name": "Vega's 2009 Painted Curb", "challenge": "Secret Ghost Split Benchmark"},
         ],
     },
     "zen_sanctuary": {
@@ -496,9 +549,10 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
         "title": "Friends Lounge: Starlight Lantern Circle",
         "genre": "cozy_polyglot_social",
         "cold_open": {
-            "title": "First Raindrop Under the Paper Lanterns",
-            "opening_60s_hook": "Warm Edison bulbs glow over the ancient sakura courtyard as a cedar lantern skiff drifts past the vermilion torii arch. Aria waves from the hearth while Vance sets a black knight down on the rain-sheltered chessboard: 'Pull up a stool — or grab a pole and float a lantern down the canal first.'",
-            "immediate_action": "Pole a lantern skiff through Twin Torii Canal, trade phrases across eight languages, and challenge Vance or Hana at the tabletop terrace.",
+            "title": "Evening Arrival Under the Sakura Lanterns",
+            "opening_hook": "Warm amber lanterns reflect softly off the canal beneath the ancient sakura tree as rain taps gently on cedar eaves. Unwind at your own pace — pole a lantern skiff through Twin Torii Canal, hand-paint a calligraphy paper lantern with real brush-and-wax craft, share a private hearthside memory with Aria, or climb the full 6-tier Chess & 9x9 Go ladder.",
+            "pacing_note": "Unhurried Cozy Social & Tabletop Sanctuary (evening-to-dawn lantern rituals, tactile calligraphy craft, 6-tier Elo Chess/Go ladder, 3-riddle polyglot mystery, and irreversible festival charter).",
+            "immediate_action": "Pole a lantern skiff along the canal, craft a calligraphy paper lantern, or sit across from Vance and Hana at the tabletop terrace.",
         },
         "skiff_waypoints": {
             "twin_torii_canal": {"name": "Twin Torii Lantern Canal", "activity": "Pole a hand-carved cedar skiff under twin vermilion arches and float a calligraphy paper lantern onto the water.", "acoustic_layer": "Gentle wooden oar lap and distant wind-chimes"},
@@ -673,7 +727,7 @@ class CampaignRuntimeStore:
             return {"ok": False, "error": f"unknown world_id: {world_id}"}
         with self._lock:
             st = self._get(world_id, player_id)
-        return {"ok": True, "world_id": world_id, "title": spec["title"], "genre": spec["genre"], "cold_open": spec.get("cold_open"), "state": st, "spec_summary": {
+        return {"ok": True, "world_id": world_id, "title": spec["title"], "genre": spec["genre"], "opening_chapter": spec.get("cold_open"), "cold_open": spec.get("cold_open"), "state": st, "spec_summary": {
             "clues": len(spec.get("clues", [])),
             "bosses": len(spec.get("bosses", [])),
             "splits": list((spec.get("splits") or {}).keys()),
@@ -1003,8 +1057,12 @@ class CampaignRuntimeStore:
                             discovered.append(lm["landmark_id"])
                     st["drift_bank_xp"] = int(st.get("drift_bank_xp", 0)) + len(landmarks) * 120
                     self._save(st)
-                    return {"ok": True, "landmarks_discovered": discovered, "drift_bank_xp": st["drift_bank_xp"],
-                            "callout": "Open coastal free-roam! Discover scenic landmarks and earn drift bank XP."}
+                    return {
+                        "ok": True, "landmarks_discovered": discovered, "landmarks_count": len(discovered),
+                        "hidden_challenges": [f"{lm['name']}: {lm.get('challenge', 'Scenic Vista')}" for lm in landmarks],
+                        "drift_bank_xp": st["drift_bank_xp"],
+                        "callout": f"Open coastal free-roam! Discovered {len(discovered)} scenic landmarks, barn finds, speed traps, and drift zones.",
+                    }
                 if op == "record_lap":
                     veh_id = st.get("vehicle_id", "apex_gt_coupe")
                     veh = (spec.get("vehicles") or {}).get(veh_id, {"name": veh_id, "base_lap_s": 78.90, "drift_mult": 1.15, "handling_feel": "Balanced"})
@@ -1059,19 +1117,30 @@ class CampaignRuntimeStore:
             elif world_id == "neon_harbor":
                 if op == "net_breach_puzzle":
                     seq = (target_id or "0x7A-0xE4-0x19").strip().upper()
-                    solved = seq in ("0X7A-0XE4-0X19", "7A-E4-19", "SUBSTATION4_BREACH")
+                    node_table = {
+                        "0X7A-0XE4-0X19": ("substation4_relay", "blackout_override_daemon", "renzo_brownout_memo", "stealth_infiltration_synth", "Substation-4 ICE cracked! Renzo Kade's brownout memo decrypted and Skybridge Enforcer shields weakened by 20%."),
+                        "7A-E4-19": ("substation4_relay", "blackout_override_daemon", "renzo_brownout_memo", "stealth_infiltration_synth", "Substation-4 ICE cracked! Renzo Kade's brownout memo decrypted and Skybridge Enforcer shields weakened by 20%."),
+                        "SUBSTATION4_BREACH": ("substation4_relay", "blackout_override_daemon", "renzo_brownout_memo", "stealth_infiltration_synth", "Substation-4 ICE cracked! Renzo Kade's brownout memo decrypted and Skybridge Enforcer shields weakened by 20%."),
+                        "0XB2-0X4F-0X9C": ("skybridge_uplink", "searchlight_blind_daemon", "helix_patrol_routes", "pursuit_bassline_drive", "Skybridge Uplink breached! Patrol searchlights blinded across overpass lanes for 90 seconds."),
+                        "0XFF-0X3D-0XA1": ("helix_spire_core", "korrath_firewall_shred", "grid_master_override", "climax_overdrive_synth", "Helix Spire Core breached! Korrath's plasma shield phase drops by 25% at climax."),
+                    }
+                    hit = node_table.get(seq)
+                    solved = hit is not None
                     daemons = st.setdefault("net_breach_daemons", [])
-                    if solved and "blackout_override_daemon" not in daemons:
-                        daemons.append("blackout_override_daemon")
+                    if solved and hit[1] not in daemons:
+                        daemons.append(hit[1])
                         self._save(st)
                     return {
                         "ok": True,
                         "breach_solved": solved,
+                        "node_id": hit[0] if solved else "unknown_node",
                         "hex_sequence": seq,
                         "ice_trace_remaining_s": 8.4 if solved else 0.0,
-                        "daemon_uploaded": "blackout_override_daemon" if solved else "",
-                        "unlocked_intel": "renzo_brownout_memo" if solved else "",
-                        "tactical_effect": "Substation-4 ICE cracked! Renzo Kade's brownout memo decrypted and Skybridge Enforcer shields weakened by 20%." if solved else "ICE trace snapped shut — match the 3-node hex sequence (0x7A-0xE4-0x19) before trace hits 0.",
+                        "daemon_uploaded": hit[1] if solved else "",
+                        "unlocked_intel": hit[2] if solved else "",
+                        "adaptive_music_shift": hit[3] if solved else "ice_alarm_pulse",
+                        "daemons_total": len(daemons),
+                        "tactical_effect": hit[4] if solved else "ICE trace snapped shut — match the 3-node hex sequence before trace hits 0.",
                     }
                 if op == "skybridge_hijack_heist":
                     st.setdefault("completed_challenges", [])
@@ -1104,10 +1173,24 @@ class CampaignRuntimeStore:
                     self._save(st)
                     return {
                         "ok": True, "water_tier": tid, "tier_name": tier_info["name"], "depth_m": tier_info["depth_m"],
+                        "atmospheric_feel": tier_info.get("atmospheric_feel", ""),
                         "visual_landmark": tier_info["visual_landmark"], "acoustic_signature": tier_info["acoustic_signature"],
                         "visited_tiers_count": len(vis),
                     }
             elif world_id == "founders_campus":
+                if op == "maya_blitz_chess_stakes":
+                    move_choice = (target_id or "queen_sac_mate_in_2").strip().lower()
+                    won = move_choice in ("queen_sac_mate_in_2", "knight_fork_endgame")
+                    if won:
+                        st["crowd_conviction"] = min(100, int(st.get("crowd_conviction", 50)) + 15)
+                        if "maya_payroll_match" not in st.setdefault("completed_challenges", []):
+                            st["completed_challenges"].append("maya_payroll_match")
+                        self._save(st)
+                    return {
+                        "ok": True, "match_won": won, "move_played": move_choice,
+                        "stakes_outcome": "Checkmate with 11 seconds left on Maya's brass clock! She signs a no-strings payroll bridge check on the spot so your open-source team survives past Day 14." if won else "Maya flags your clock cleanly: 'Sharp opening, timid endgame. Study the knight fork and come back before Demo Day.'",
+                        "crowd_conviction": int(st.get("crowd_conviction", 50)),
+                    }
                 if op == "ship_prototype_feature":
                     mods = spec.get("prototype_modules") or {}
                     mid = target_id if target_id in mods else "live_sql_telemetry_widget"
@@ -1191,6 +1274,24 @@ class CampaignRuntimeStore:
                     self._save(st)
                 return {"ok": True, "ritual": rit, "harmony_score": st["harmony_score"], "completed_rituals": st["completed_rituals"]}
             elif world_id == "chat_sandbox":
+                if op == "craft_paper_lantern":
+                    stroke = (target_id or "steady_sumi").strip().lower()
+                    wax = (weather or "warm_amber").strip().lower()
+                    perfect = (stroke == "steady_sumi" and wax == "warm_amber")
+                    chain = int(st.get("drift_bank_xp", 0))
+                    if perfect:
+                        chain += 1
+                        st["drift_bank_xp"] = chain
+                        if "masterwork_calligraphy_lantern" not in st.setdefault("keepsake_collection", []):
+                            st["keepsake_collection"].append("masterwork_calligraphy_lantern")
+                        fb = "Steady sumi ink stroke and warm amber wax seal — your hand-painted lantern lifts cleanly onto Twin Torii Canal with a glowing calligraphy trail!"
+                    else:
+                        fb = "Ink bled across the mulberry paper or the wax seal scorched — Kenji laughs warmly and hands you a fresh sheet to steady your wrist."
+                    self._save(st)
+                    return {
+                        "ok": True, "perfect": perfect, "brush_stroke": stroke, "wax_seal": wax,
+                        "lantern_chain_score": chain, "craft_feedback": fb,
+                    }
                 if op == "lantern_skiff_stroll":
                     wps = spec.get("skiff_waypoints") or {}
                     wp_id = target_id if target_id in wps else "twin_torii_canal"
@@ -1380,7 +1481,7 @@ def run_self_test() -> dict[str, Any]:
             set_w = handle_campaign_api({"world_id": "sunset_speedway", "player_id": "px4", "action": "signature_activity", "op": "set_weather", "weather": "coastal_squall"}, st)
             lap = handle_campaign_api({"world_id": "sunset_speedway", "player_id": "px4", "action": "signature_activity", "op": "record_lap", "target_id": "golden_dusk_gp"}, st)
             checks["sunset_speedway_freeroam_wet_physics_ok"] = bool(
-                livery.get("ok") and freeroam.get("ok") and len(freeroam.get("landmarks_discovered", [])) == 3
+                livery.get("ok") and freeroam.get("ok") and len(freeroam.get("landmarks_discovered", [])) == 10
                 and select_v.get("ok") and set_w.get("ok") and lap.get("ok") and lap.get("lap_s", 0) >= 78.90
             )
 
@@ -1444,7 +1545,26 @@ def run_self_test() -> dict[str, Any]:
                 and ss_dr.get("weather_grip_penalty_s") == 1.10
                 and nh_br.get("breach_solved") and nh_br.get("daemon_uploaded") == "blackout_override_daemon"
                 and sc_tw.get("twist_revealed") and sc_tr.get("depth_m") == -42
-                and fc_pr.get("crowd_conviction") == 80 and cs_sk.get("ok") and cs_vn.get("ok") and nh_st.get("cold_open")
+                and fc_pr.get("crowd_conviction") == 70 and cs_sk.get("ok") and cs_vn.get("ok") and nh_st.get("cold_open")
+            )
+            # 11. Wave 8 checks: 16 Speedway cars/12 circuits/10 landmarks, 4th bosses, 3-node Net-Breach, 6 Venture modules + Maya chess stakes, Chat calligraphy skill check + full 6-tier 2100 Elo
+            nh_br2 = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p8", "action": "signature_activity", "op": "net_breach_puzzle", "target_id": "0xFF-0x3D-0xA1"}, st)
+            nh_b4 = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p8", "action": "boss_combat_step", "boss_id": "boss_nh_chrome_ripper", "move": "dodge"}, st)
+            sc_b4 = handle_campaign_api({"world_id": "sunken_catacombs", "player_id": "p8", "action": "boss_combat_step", "boss_id": "boss_sc_chime_golem", "move": "dodge"}, st)
+            fc_ch = handle_campaign_api({"world_id": "founders_campus", "player_id": "p8", "action": "signature_activity", "op": "maya_blitz_chess_stakes", "target_id": "queen_sac_mate_in_2"}, st)
+            cs_c_bad = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p8", "action": "signature_activity", "op": "craft_paper_lantern", "target_id": "rushed_blot", "weather": "scorched_wax"}, st)
+            cs_c_ok = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p8", "action": "signature_activity", "op": "craft_paper_lantern", "target_id": "steady_sumi", "weather": "warm_amber"}, st)
+            last_tier = {}
+            for _ in range(5):
+                last_tier = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p8", "action": "signature_activity", "op": "tabletop_ladder_match"}, st)
+            checks["wave8_expansion_ok"] = bool(
+                len(CAMPAIGN_WORLD_SPECS["sunset_speedway"]["vehicles"]) == 16
+                and len(CAMPAIGN_WORLD_SPECS["sunset_speedway"]["circuits"]) == 12
+                and len(CAMPAIGN_WORLD_SPECS["founders_campus"]["prototype_modules"]) == 6
+                and nh_br2.get("breach_solved") and nh_br2.get("adaptive_music_shift") == "climax_overdrive_synth"
+                and nh_b4.get("counter_bonus_triggered") and sc_b4.get("counter_bonus_triggered")
+                and fc_ch.get("match_won") and (not cs_c_bad.get("perfect")) and cs_c_ok.get("perfect")
+                and last_tier.get("tabletop_elo") == 2100 and last_tier.get("lounge_rank") == "Starlight Grandmaster"
             )
         finally:
             st.close()
