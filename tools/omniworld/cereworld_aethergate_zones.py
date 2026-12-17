@@ -23,6 +23,7 @@ import sys
 import tempfile
 import threading
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from typing import Any, Callable
 
@@ -52,7 +53,7 @@ DEFAULT_ZONES_DB = Path("/var/lib/axon-forge/telemetry/cereworld_aethergate_zone
 
 
 def _now_utc() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return datetime.now(timezone.utc).astimezone(ZoneInfo("America/New_York")).isoformat(timespec="seconds")
 
 
 # ---------------------------------------------------------------------------
@@ -465,6 +466,9 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "resist_move": "dodge",
         "phase2_tell": "Frenzy combo after 50% HP — 3-hit chain",
         "tactical_hint": "Watch the overhead glint; parry on the swing, not before it.",
+        "counter_mult": 1.50,
+        "counter_hit_stop_ms": 55,
+        "counter_effect": "GUARD_CRUSH",
     },
     "boss_sluice_automaton": {
         "signature_mechanic": "gear_grind",
@@ -473,6 +477,9 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "resist_move": "light_combo",
         "phase2_tell": "Vent steam releases and slows player by 30% for 3s",
         "tactical_hint": "Heavy strike breaks the gear lock; light combos are absorbed by armor.",
+        "counter_mult": 1.55,
+        "counter_hit_stop_ms": 60,
+        "counter_effect": "GEAR_SHATTER",
     },
     "boss_obsidian_drake": {
         "signature_mechanic": "obsidian_talon_counter",
@@ -481,6 +488,9 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "resist_move": "heavy_strike",
         "phase2_tell": "Wing-spread obsidian shockwave when below 30% HP",
         "tactical_hint": "Parry the right-talon flare on the counter; heavy strikes glance off obsidian scales.",
+        "counter_mult": 1.60,
+        "counter_hit_stop_ms": 65,
+        "counter_effect": "TALON_REND",
     },
     "boss_z2_lock_leviathan": {
         "signature_mechanic": "bronze_carapace_surge",
@@ -489,6 +499,9 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "resist_move": "dodge",
         "phase2_tell": "Cracked bronze shell surges down the culvert — shatter with [Q] to expose core",
         "tactical_hint": "Call Sable's Runic Forge-Hammer [Q] to crack the bronze carapace; dodging fails to interrupt.",
+        "counter_mult": 1.65,
+        "counter_hit_stop_ms": 68,
+        "counter_effect": "CARAPACE_CRACK",
     },
     "boss_z2_siphon_saboteur": {
         "signature_mechanic": "steam_valve_rush",
@@ -497,6 +510,9 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "resist_move": "sable_hammer_q",
         "phase2_tell": "Mask shatters at 40% HP — enters unblocked rage phase",
         "tactical_hint": "Parry the dash; Sable Hammer Q is blocked by the steam shield.",
+        "counter_mult": 1.70,
+        "counter_hit_stop_ms": 72,
+        "counter_effect": "STEAM_DETONATION",
     },
     "boss_z2_aquifer_wyrm": {
         "signature_mechanic": "boiling_vent",
@@ -505,6 +521,9 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "resist_move": "light_combo",
         "phase2_tell": "Violet water floods the pier — safe zone shrinks by 50%",
         "tactical_hint": "Heavy strike to the jaw during the boil; light combos are deflected by water pressure.",
+        "counter_mult": 1.75,
+        "counter_hit_stop_ms": 75,
+        "counter_effect": "JAW_STAGGER",
     },
     "boss_z3_quarry_golem": {
         "signature_mechanic": "basalt_knee_pin",
@@ -513,6 +532,9 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "resist_move": "dodge",
         "phase2_tell": "Basalt armor plate cracks at 50% HP — exposed joints",
         "tactical_hint": "Sable Hammer Q cracks the knee pin; dodging wastes stamina without interrupting.",
+        "counter_mult": 1.80,
+        "counter_hit_stop_ms": 78,
+        "counter_effect": "KNEE_PIN_BREAK",
     },
     "boss_z3_marauder_chief": {
         "signature_mechanic": "horn_shockwave",
@@ -521,6 +543,9 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "resist_move": "parry",
         "phase2_tell": "Reloads after 3 horn blasts — invulnerable for 1.2s during reload",
         "tactical_hint": "Dodge out of shockwave range; parrying cannot block the horn blast.",
+        "counter_mult": 1.85,
+        "counter_hit_stop_ms": 82,
+        "counter_effect": "HORN_SILENCE",
     },
     "boss_z3_ember_matriarch": {
         "signature_mechanic": "ash_updraft",
@@ -529,6 +554,9 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "resist_move": "heavy_strike",
         "phase2_tell": "Caldera rim ignites at 50% HP — ground becomes lava damage zone",
         "tactical_hint": "Dodge across the caldera rim during updrafts; heavy strikes miss the airborne matriarch.",
+        "counter_mult": 1.90,
+        "counter_hit_stop_ms": 85,
+        "counter_effect": "WING_GROUNDED",
     },
     "boss_z4_clockwork_judge": {
         "signature_mechanic": "gilded_counterweight",
@@ -537,6 +565,9 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "resist_move": "light_combo",
         "phase2_tell": "Left arm shatters at 50% HP — tip reverses and slam arcs wider",
         "tactical_hint": "Sable Hammer Q shatters the left arm; light combos are deflected by the counterweight.",
+        "counter_mult": 1.95,
+        "counter_hit_stop_ms": 88,
+        "counter_effect": "SCALE_TIPPED",
     },
     "boss_z4_rift_archivist": {
         "signature_mechanic": "resonance_ring_pulse",
@@ -545,6 +576,9 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "resist_move": "sable_hammer_q",
         "phase2_tell": "Archivist teleports behind player at 40% HP — invulnerable for 0.8s",
         "tactical_hint": "Step inside the golden arc to parry; Sable Hammer Q is absorbed by the resonance field.",
+        "counter_mult": 2.00,
+        "counter_hit_stop_ms": 92,
+        "counter_effect": "PENDULUM_BREAK",
     },
     "boss_z4_founders_archon": {
         "signature_mechanic": "spire_cleave",
@@ -553,6 +587,9 @@ BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
         "resist_move": "heavy_strike",
         "phase2_tell": "Founders' oath echoes — all damage halved until the oath is broken",
         "tactical_hint": "Parry the spire cleave at the last frame; heavy strikes are absorbed by the oath barrier.",
+        "counter_mult": 2.15,
+        "counter_hit_stop_ms": 95,
+        "counter_effect": "OATH_WARD_SHATTERED",
     },
 }
 
@@ -1084,12 +1121,14 @@ class ZoneCampaignStore:
             tactical_profile = BOSS_TACTICAL_PROFILES.get(boss_id, {})
             counter_bonus = (mv == tactical_profile.get("counter_move", "")) and bool(tactical_profile)
             resisted = (mv == tactical_profile.get("resist_move", "")) and bool(tactical_profile)
+            counter_mult = tactical_profile.get('counter_mult', 1.65)
+            counter_hit_stop_ms = tactical_profile.get('counter_hit_stop_ms', 65)
             if counter_bonus:
-                mult *= 1.65
+                mult *= counter_mult
             if resisted:
                 mult *= 0.55
             if counter_bonus:
-                hit_stop_ms = 65
+                hit_stop_ms = counter_hit_stop_ms
             dmg = max(12, int(round(cur["max_hp"] * dmg_frac * mult)))
             cur["hp"] = max(0, cur["hp"] - dmg)
             cur["turns"] += 1
@@ -1135,7 +1174,7 @@ class ZoneCampaignStore:
             elif tactical_profile:
                 phase_tell = tactical_profile.get("telegraph_tell", "")
             tactical_feedback = (
-                f"COUNTER: {tactical_profile.get('counter_move', '')} — 1.65x damage!" if counter_bonus else
+                f"COUNTER: {tactical_profile.get('counter_move', '')} — {counter_mult:.2f}x damage! {tactical_profile.get('counter_effect', '')}" if counter_bonus else
                 f"RESISTED: {tactical_profile.get('resist_move', '')} — glancing blow" if resisted else
                 f"{phase_tell}" if phase_tell else ""
             )
@@ -1150,6 +1189,8 @@ class ZoneCampaignStore:
                 "active_tell": phase_tell,
                 "counter_move": tactical_profile.get("counter_move", ""),
                 "counter_bonus_triggered": counter_bonus,
+                "counter_mult": counter_mult,
+                "counter_effect": tactical_profile.get("counter_effect", ""),
                 "resisted": resisted,
                 "tactical_feedback": tactical_feedback,
             }

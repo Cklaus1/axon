@@ -2754,7 +2754,7 @@ if (_initWorldId === 'zen_sanctuary') { target = [0, 3.6, -6]; goalTarget = [0, 
 // Blockbuster Wave 5: cinematic eye-level hero arrival framing showcasing sculpted architecture, trees & skylines
 if (_initWorldId === 'neon_harbor') { target = [-0.6, 3.2, -13.5]; goalTarget = [-0.6, 3.2, -13.5]; dist = 16.0; pitch = 0.09; yaw = 0.08; }
 if (_initWorldId === 'founders_campus') { target = [0.0, 3.6, -11.5]; goalTarget = [0.0, 3.6, -11.5]; dist = 17.5; pitch = 0.14; yaw = 0.08; }
-if (_initWorldId === 'chat_sandbox') { target = [0.0, 3.5, -10.5]; goalTarget = [0.0, 3.5, -10.5]; dist = 19.0; pitch = 0.14; yaw = 0.15; }
+if (_initWorldId === 'chat_sandbox') { target = [0.0, 3.0, -11.5]; goalTarget = [0.0, 3.0, -11.5]; dist = 18.5; pitch = 0.09; yaw = 0.10; }
 // Wave 33B: Playable 3D Taste Arena Gallery Stage (360-degree rotating pedestals for 1, 2, or 4 options + Soundtrack Duel!)
 if (_initWorldId === 'taste_arena') {
   target = [0.0, 3.6, -12.0]; goalTarget = [0.0, 3.6, -12.0]; dist = 16.5; pitch = 0.12; yaw = 0.08;
@@ -5867,7 +5867,6 @@ const _WAVE2_GLB_MOUNTS = {
     { kind: 'npc',      label: 'Vance Strolling Patron',     glb: 'detective_vance_npc.glb',             pos: [ 0.4, 0, -8.2], clip: 'Walk', targetHeight: 1.84, strolling: true, orbitRadius: 4.2, orbitSpeed: 0.33, orbitPhase: 4.3 },
     { kind: 'landmark', label: 'Starlight Lantern Gazebo',   glb: 'sw_gazebo_01.glb',                    pos: [ 0.0, 0, -10.5], clip: null,  targetHeight: 5.40, propId: 'lounge-gazebo', propAction: 'Gather', propDesc: 'Warm central fireside pavilion where new friends gather under paper lanterns.' },
     { kind: 'prop',     label: 'Roasted Barley Tea Bar',     glb: 'sw_coffee_cart_01.glb',               pos: [-5.6, 0, -6.2], clip: null,   targetHeight: 2.35, propId: 'lounge-tea-bar', propAction: 'Brew', propDesc: 'Pour roasted barley tea or espresso with Aria while chatting across 8 languages.' },
-    { kind: 'landmark', label: 'Courtyard Koi Lantern Basin',glb: 'aethergate_frontier_sculpted_fountain.glb', pos: [0.0, 0, -2.4], clip: null, targetHeight: 2.75 },
     { kind: 'prop',     label: 'Courtyard Festoon Lights',   glb: 'sw_string_lights_4m.glb',             pos: [ 0.0, 0, -9.0], clip: null,   targetHeight: 3.40, propId: 'plaza-lights', propAction: 'Toggle', propDesc: 'Warm amber Edison lantern archway lighting Fireside Plaza.' },
     { kind: 'prop',     label: 'Fireside Lantern Tabletop',  glb: 'sw_round_table_01.glb',               pos: [ 4.8, 0, -6.5], clip: null,   targetHeight: 1.05, propId: 'tabletop-chat', propAction: 'Play', tabletopGame: 'chess', tabletopWorld: 'chat_sandbox', propDesc: 'Play Chess, Checkers, or 9x9 Go with Aria or an open seat.' },
     { kind: 'prop',     label: 'Starlight 9x9 Go Table',     glb: 'sw_round_table_01.glb',               pos: [-4.6, 0, -3.6], clip: null,   targetHeight: 1.05, propId: 'tabletop-chat-go', propAction: 'Play', tabletopGame: 'go', tabletopWorld: 'chat_sandbox', propDesc: 'Play 9x9 Go or Checkers under the sakura lanterns with Aria.' },
@@ -7173,19 +7172,21 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [18, 0, 8], h: 8.4, rotY: -1.4 },
       ], taxCategory: 'landmarks' },
     { glb: 'zen_machiya_teahouse_3d.glb', placements: [
-        { pos: [-15, 0, -9], h: 6.2, rotY: 0.45 },
-        { pos: [15, 0, -9], h: 6.2, rotY: -0.45 },
+        { pos: [-13.2, 0, -11.5], h: 6.6, rotY: 0.45 },
+        { pos: [13.2, 0, -11.5], h: 6.6, rotY: -0.45 },
       ], taxCategory: 'enterable_interiors' },
     { glb: 'zen_pagoda_shrine_3d.glb', placements: [
-        { pos: [-22, 0, -22], h: 12.5, rotY: 0.35 },
-        { pos: [22, 0, -22], h: 12.5, rotY: -0.35 },
+        { pos: [-9.5, 0, -21.5], h: 13.8, rotY: 0.25 },
+        { pos: [9.5, 0, -21.5], h: 13.8, rotY: -0.25 },
+        { pos: [0, 0, -27.0], h: 16.5, rotY: 0.0 },
       ], taxCategory: 'modular_towers' },
     { glb: 'zen_torii_gate_3d.glb', placements: [
-        { pos: [0, 0, -16.8], h: 7.4, rotY: 0.0 },
+        { pos: [-7.2, 0, -14.0], h: 6.8, rotY: 0.18 },
+        { pos: [7.2, 0, -14.0], h: 6.8, rotY: -0.18 },
       ], taxCategory: 'transit_infra', walkable: true },
     { glb: 'bazaar_stall_3d.glb', placements: [
-        { pos: [-14, 0, 4], h: 4.3, rotY: 0.9 },
-        { pos: [14, 0, 4], h: 4.3, rotY: -0.9 },
+        { pos: [-10.5, 0, -5.5], h: 4.4, rotY: 0.65 },
+        { pos: [10.5, 0, -5.5], h: 4.4, rotY: -0.65 },
       ], taxCategory: 'commercial_shops' },
     { glb: 'cedar_river_skiff.glb', placements: [
         { pos: [-24, 0, -6], h: 1.4, rotY: 0.5 },
