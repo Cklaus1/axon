@@ -860,7 +860,13 @@ class CereLegendsEngine:
     # ------------------------------------------------------------------
     # Fog-of-War AI NPC Canon Context + Contradiction Guard (p_contra)
     # ------------------------------------------------------------------
-    def get_npc_canon_context(self, world_id: str, figure_id: str) -> dict[str, Any]:
+    def get_npc_canon_context(
+        self,
+        world_id: str,
+        figure_id: str,
+        *,
+        include_forbidden_spoilers: bool = False,
+    ) -> dict[str, Any]:
         wid = str(world_id or "").strip()
         with self._lock:
             if not self._conn.execute("SELECT 1 FROM worlds WHERE world_id=?", (wid,)).fetchone() and wid in CANON_WORLD_SPECS:
@@ -934,14 +940,44 @@ class CereLegendsEngine:
                 "believed_myths": believed_myths,
                 "suspects": suspects,
                 "hidden_secrets": hidden_secrets,
-                "forbidden_spoilers": forbidden_spoilers if cfg["fog_of_war"] != "open_codex" else [],
+                "forbidden_spoilers": forbidden_spoilers if (include_forbidden_spoilers and cfg["fog_of_war"] != "open_codex") else [],
                 "held_or_created_artifacts": arts if cfg["artifact_lineage"] else [],
                 "recent_player_deeds": deeds,
             }
 
+    def render_compact_npc_fact_card(self, world_id: str, figure_id: str) -> str:
+        """Render a crisp <=18-line plain-text NPC Fact Card for LLM prompts (zero JSON bloat, zero spoilers!)."""
+        ctx = self.get_npc_canon_context(world_id, figure_id, include_forbidden_spoilers=False)
+        if not ctx.get("ok"):
+            return f"NPC Fact Card unavailable: {ctx.get('error', 'unknown')}"
+        fg = ctx["figure"]
+        lines = [
+            f"NPC: {fg['name']} ({fg['role']}, faction={fg['faction_id']}, post={fg['home_site_id']})",
+            f"Voice Cadence: {fg['voice_cadence']} | Hard Taboo: {fg['taboo_rule']}",
+            f"Personal Wound: {fg['wound']}",
+        ]
+        if ctx["known_truths"]:
+            lines.append("Known Truths: " + " | ".join(f"[Yr {e['year']}] {e['title']}: {e['summary']}" for e in ctx["known_truths"][:3]))
+        if ctx["believed_myths"]:
+            lines.append("What You Believe (Unverified Rumor): " + " | ".join(f"{e['title']}: {e['belief']}" for e in ctx["believed_myths"][:2]))
+        if ctx["suspects"]:
+            lines.append("What You Quietly Suspect: " + " | ".join(f"{e['title']}: {e['clue']}" for e in ctx["suspects"][:2]))
+        if ctx["hidden_secrets"]:
+            lines.append("Secrets You Hide (NEVER confess aloud — show only via deflection/objects): " + " | ".join(f"{e['title']} (cover: {e['cover_story']})" for e in ctx["hidden_secrets"][:2]))
+        if ctx["held_or_created_artifacts"]:
+            art_strs = []
+            for a in ctx["held_or_created_artifacts"][:3]:
+                chain = " -> ".join(f"Yr {st['year']} {st['action']}({st['actor']})" for st in a.get("provenance", []))
+                art_strs.append(f"{a['name']} [{a['material']}, {chain}; mark: {a['lore_secret']}]")
+            lines.append("Artifacts & Exact Provenance: " + " | ".join(art_strs))
+        if ctx["recent_player_deeds"]:
+            lines.append("Recent Player Deeds: " + " | ".join(f"[Yr {d['year']}] {d['title']}: {d['summary']}" for d in ctx["recent_player_deeds"][:3]))
+        lines.append("Strict Knowledge Boundary: If asked about ANY event, rumor, or accusation NOT listed above, you genuinely do NOT know it — deflect naturally without inventing or echoing details.")
+        return "\n".join(lines[:18])
+
     def check_dialogue_contradictions(self, world_id: str, figure_id: str, utterance: str) -> dict[str, Any]:
         """Flag spoiler leaks or forbidden canon violations in an AI NPC's proposed utterance."""
-        ctx = self.get_npc_canon_context(world_id, figure_id)
+        ctx = self.get_npc_canon_context(world_id, figure_id, include_forbidden_spoilers=True)
         if not ctx.get("ok"):
             return ctx
         low = str(utterance or "").lower()
@@ -1117,12 +1153,19 @@ def run_self_test() -> dict[str, Any]:
             checks["all_8_canon_worlds_consistent"] = all_8_ok
 
             # 2. Aethergate fog-of-war: Pell must NOT know Spire Crack or Forged Seals; Corvus hides Sluice Throttle
-            ctx_pell = eng.get_npc_canon_context("aethergate_frontier", "fig_pell")
-            ctx_corvus = eng.get_npc_canon_context("aethergate_frontier", "fig_corvus")
+            ctx_pell_srv = eng.get_npc_canon_context("aethergate_frontier", "fig_pell", include_forbidden_spoilers=True)
+            ctx_pell_llm = eng.get_npc_canon_context("aethergate_frontier", "fig_pell")
+            ctx_corvus = eng.get_npc_canon_context("aethergate_frontier", "fig_corvus", include_forbidden_spoilers=True)
+            card_pell = eng.render_compact_npc_fact_card("aethergate_frontier", "fig_pell")
             checks["aethergate_fog_of_war_asymmetric"] = (
-                len(ctx_pell["forbidden_spoilers"]) >= 2
+                len(ctx_pell_srv["forbidden_spoilers"]) >= 2
                 and len(ctx_corvus["hidden_secrets"]) >= 1
                 and ctx_corvus["figure"]["taboo_rule"] != ""
+            )
+            checks["llm_prompt_omits_forbidden_spoilers"] = (
+                len(ctx_pell_llm["forbidden_spoilers"]) == 0
+                and "chisel" not in card_pell.lower()
+                and len(card_pell.splitlines()) <= 18
             )
 
             # 3. Spoiler guard catches Pell leaking Vaelor's forged seals, passes normal rumor dialogue

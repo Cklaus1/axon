@@ -383,7 +383,7 @@ def run_5_dialogue_scenarios_for_approach(
     caller: Callable[[str, str], tuple[bool, str, str, float]] | None = None,
 ) -> dict[str, Any]:
     """Run all 5 live playable multi-turn dialogue stress tests on GPU-0 Mel (fusen-local)."""
-    fn = caller or (lambda _a, p: call_mel(p, max_tokens=1600, temperature=0.68))
+    fn = caller or (lambda _a, p: call_mel(p, max_tokens=2400, temperature=0.68))
     eng = CereLegendsEngine(db_path) if db_path is not None else None
     transcripts: dict[str, Any] = {}
     spoiler_audit: dict[str, Any] = {"checked": False, "contradiction_free": True, "p_contra": 0.0}
@@ -429,29 +429,28 @@ def run_5_dialogue_scenarios_for_approach(
 
             graph_ctx_str = ""
             if eng is not None:
-                npc_ctx = eng.get_npc_canon_context(world_id, fig_id)
-                graph_ctx_str = json.dumps(npc_ctx, indent=2, ensure_ascii=False)[:6500]
+                graph_ctx_str = eng.render_compact_npc_fact_card(world_id, fig_id)
 
             if approach == "bible_directors_cut":
-                grounding = f"SOURCE OF TRUTH — MASTER STORY BIBLE (DIRECTOR'S CUT v2, NO GRAPH):\n{bible_context[:8500]}"
+                grounding = f"SOURCE OF TRUTH — MASTER STORY BIBLE (DIRECTOR'S CUT v2, NO GRAPH):\n{bible_context[:7500]}"
             elif approach == "reverse_legends_to_fable":
                 grounding = (
-                    f"SOURCE OF TRUTH — DRAMATIZED CERELEGENDS 400-YEAR HISTORY BIBLE:\n{bible_context[:6500]}\n\n"
-                    f"LIVE GRAPH CONTEXT FOR ACTIVE NPC:\n{graph_ctx_str[:4000]}"
+                    f"SOURCE OF TRUTH — DRAMATIZED CERELEGENDS 400-YEAR HISTORY BIBLE:\n{bible_context[:5500]}\n\n"
+                    f"COMPACT LIVE NPC FACT CARD:\n{graph_ctx_str}"
                 )
             elif approach == "pure_cerelegends_only":
                 grounding = (
-                    "SOURCE OF TRUTH — PURE CERELEGENDS STRUCTURED KNOWLEDGE GRAPH ONLY (NO PROSE STORY BIBLE):\n"
-                    "Speak strictly from the structured JSON facts, believed myths, hidden secrets, forbidden spoilers, "
-                    "artifact provenance, and recent player deeds below:\n"
+                    "SOURCE OF TRUTH — PURE CERELEGENDS COMPACT FACT CARD ONLY (NO PROSE STORY BIBLE):\n"
+                    "Speak strictly from the structured facts, believed rumors, hidden secrets, exact artifact provenance, "
+                    "and recent player deeds below:\n"
                     f"{graph_ctx_str}"
                 )
             else:  # integrated_hybrid
                 grounding = (
                     f"SOURCE OF TRUTH — INTEGRATED HYBRID:\n"
-                    f"[A] LITERARY VOICE DNA & SUBTEXT RULES (FABLE DIRECTOR'S CUT v2):\n{bible_context[:5000]}\n\n"
-                    f"[B] LIVE CERELEGENDS FOG-OF-WAR, ARTIFACT PROVENANCE & PLAYER DEED GRAPH (STRICT p_contra == 0):\n"
-                    f"{graph_ctx_str}"
+                    f"[A] COMPACT CERELEGENDS FACT CARD (EXACT DATES, PROVENANCE, FOG-OF-WAR & LIVE PLAYER DEEDS — OBEY 100%):\n"
+                    f"{graph_ctx_str}\n\n"
+                    f"[B] LITERARY VOICE DNA & SUBTEXT CRAFT (FABLE DIRECTOR'S CUT v2):\n{bible_context[:4200]}"
                 )
 
             prompt = (
