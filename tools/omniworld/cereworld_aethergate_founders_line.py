@@ -586,6 +586,75 @@ LV25_SPLIT_OUTCOMES: dict[str, dict[str, Any]] = {
     },
 }
 
+# 20 Contextual Voiced Companion Banter Lines for Sable Ironhand (Ch. 7B)
+SABLE_COMPANION_BANTER: tuple[dict[str, Any], ...] = (
+    {"trigger_id": "banter_01_ironhaven_arrival", "zone_or_event": "site_ironhaven", "pos_hint": [-14.0, 0.0, -3.5], "voice_pitch": 0.92, "line": "Keep your boots off the slag. Smoke's straight today — Riverwatch is counting every puff."},
+    {"trigger_id": "banter_02_aqueduct_walk", "zone_or_event": "site_aqueduct", "pos_hint": [0.0, 0.0, -12.5], "voice_pitch": 0.90, "line": "Nine spans. Nine notches. Listen to the mortar — dry stone talks louder than magistrates."},
+    {"trigger_id": "banter_03_white_lichen", "zone_or_event": "clue_03_chiselled_line", "pos_hint": [-1.5, 0.0, -12.6], "voice_pitch": 0.88, "line": "Lichen's above the lead. Fresh lime on old chisel cuts. Somebody paid Teodora to hide a handspan."},
+    {"trigger_id": "banter_04_sluice_notch3", "zone_or_event": "clue_05_notch_tally", "pos_hint": [-6.0, 0.0, -12.0], "voice_pitch": 0.86, "line": "Slate says four. Rust ring says three. And that's my 388 hallmark inside the lock housing."},
+    {"trigger_id": "banter_05_dry_tun_hearth", "zone_or_event": "int_dry_tun", "pos_hint": [-9.5, 0.0, -6.5], "voice_pitch": 0.94, "line": "Mags pours small beer for both sides and keeps both slates dry. Smartest smith in the valley never touched iron."},
+    {"trigger_id": "banter_06_riverwatch_wharf", "zone_or_event": "site_riverwatch", "pos_hint": [16.5, 0.0, 6.8], "voice_pitch": 0.90, "line": "Hear that? Nothing. A mill wheel quiet at Highsun means bread's cut in half by Friday."},
+    {"trigger_id": "banter_07_tap_seventeen", "zone_or_event": "clue_08_tap_seventeen", "pos_hint": [5.5, 0.0, -11.2], "voice_pitch": 0.85, "line": "Warm lead. Violet seam underneath. Crowe didn't bore a well — he poked a furnace with a straw."},
+    {"trigger_id": "banter_08_seventeen_pins", "zone_or_event": "clue_09_seventeen_pin_chart", "pos_hint": [18.0, 0.0, 8.8], "voice_pitch": 0.88, "line": "Seventeen brass pins, all initialed Y.T. Five drilled after the line dropped. Try calling that simple."},
+    {"trigger_id": "banter_09_kestrel_cairns", "zone_or_event": "clue_01_snowline_cairns", "pos_hint": [-21.0, 0.0, -17.5], "voice_pitch": 0.91, "line": "Three winters climbing higher. Can't forge snowpack, and no toll-broker's ledger brings ice back."},
+    {"trigger_id": "banter_10_rift_archive", "zone_or_event": "clue_02_brass_telltales", "pos_hint": [14.0, 0.0, -15.8], "voice_pitch": 0.89, "line": "Water's loud under the floor. Ishmere measures every crack and publishes none of it."},
+    {"trigger_id": "banter_11_bazaar_brokers", "zone_or_event": "clue_06_kettleworth_strongbox", "pos_hint": [-10.2, 0.0, -6.8], "voice_pitch": 0.87, "line": "Kettleworth bought two hundred notes ten weeks early. Never take a broker's coin — it cools brittle."},
+    {"trigger_id": "banter_12_path_a_grief", "zone_or_event": "path_a_hold_measure", "pos_hint": [16.0, 0.0, 10.0], "voice_pitch": 0.84, "line": "Dye Row's boarded. Pell's in broker's grey and won't look up. Wall held. Everything else didn't."},
+    {"trigger_id": "banter_13_path_b_collapse", "zone_or_event": "path_b_turn_ninth_notch", "pos_hint": [-4.0, 0.0, -13.5], "voice_pitch": 0.83, "line": "Arch Four's gone. Halloran's gone. Aldous can't hold tongs anymore. Don't tell me it was clean."},
+    {"trigger_id": "banter_14_drake_phase1", "zone_or_event": "drake_phase_1", "pos_hint": [24.0, 0.0, -18.0], "voice_pitch": 0.95, "line": "Obsidian hide! Watch the right talon flare — strike it on the counter, not cold!"},
+    {"trigger_id": "banter_15_drake_phase2", "zone_or_event": "drake_phase_2", "pos_hint": [26.0, 0.0, -20.0], "voice_pitch": 0.96, "line": "Throat sigils lit violet! Off the steam lane — flank left, wait for the shockwave ring to flash white!"},
+    {"trigger_id": "banter_16_lv100_flood", "zone_or_event": "lv100_aqueduct_flood", "pos_hint": [0.0, 0.0, -13.5], "voice_pitch": 0.92, "line": "Listen to the arches sing. Clear water's running — right past what we broke. Good. We shouldn't forget."},
+    {"trigger_id": "banter_17_chess_rematch", "zone_or_event": "tabletop_chess", "pos_hint": [-11.5, 0.0, -5.5], "voice_pitch": 0.93, "line": "Basalt board's still level. Sit down. Let's see if you guard your king better than Corvus guards a sluice."},
+    {"trigger_id": "banter_18_night_mist", "zone_or_event": "ambient_night", "pos_hint": [-8.0, 0.0, 2.0], "voice_pitch": 0.89, "line": "Gorge mist smells like wet lime and violet salt. Stay off the unguarded scree unless Rook's leading."},
+    {"trigger_id": "banter_19_dawn_horn", "zone_or_event": "horn_dawn_measure", "pos_hint": [-19.5, 0.0, -10.5], "voice_pitch": 0.91, "line": "Oriel's never missed a beat in nineteen years. One long note means another dry sunrise."},
+    {"trigger_id": "banter_20_endgame_ridge", "zone_or_event": "quest_q40", "pos_hint": [0.0, 0.0, -4.0], "voice_pitch": 0.92, "line": "It'll hold. Best verdict I ever give iron — and the best I'll give this valley."},
+)
+
+TOWN_CONSEQUENCE_PROFILES: dict[str, dict[str, Any]] = {
+    "undecided": {
+        "banner": "Pre-Split Valley: Normal Ration Pricing (1.0×)",
+        "grain_water_mult": 1.0,
+        "iron_smithing_mult": 1.0,
+        "patrol_faction": "frontier_watch_standard",
+        "patrol_label": "Frontier Watch Patrol",
+        "patrol_color": 0x4b6584,
+        "patrol_waypoints": [[-8.0, -9.0], [8.0, -9.0], [8.0, 2.0], [-8.0, 2.0]],
+        "ambient_whispers": [
+            "Ironhaven Citizen: 'Clause 9 says four notches, yet my cistern bucket came up half-full.'",
+            "Riverwatch Miller: 'The oak wheel hasn't turned since Deepfrost — ask Ysolde about the wells.'",
+            "Watch Sentry: 'Keep clear of Arch Four's western parapet until the tremor settles.'",
+        ],
+    },
+    "path_a_hold_measure": {
+        "banner": "Path A Scar Active: Grain/Water 1.45× · Toll-Broker Patrols · Pell Silent",
+        "grain_water_mult": 1.45,
+        "iron_smithing_mult": 1.0,
+        "patrol_faction": "toll_broker_enforcers",
+        "patrol_label": "Kettleworth Toll-Broker Guard",
+        "patrol_color": 0x8b2635,
+        "patrol_waypoints": [[12.0, 6.0], [20.0, 8.0], [19.0, 14.0], [13.0, 12.0]],
+        "ambient_whispers": [
+            "Riverwatch Dyer: 'Odile Marchand took the blame alone and died in the debt-cells. We remember who held the wheel.'",
+            "Bazaar Hawker: 'Flour and water up forty-five percent — Kettleworth owns every Mill-Charter slate now.'",
+            "Dry Tun Patron: 'Saw young Pell in broker's grey carrying Kettleworth's ledger. Didn't say a word to anyone.'",
+        ],
+    },
+    "path_b_turn_ninth_notch": {
+        "banner": "Path B Scar Active: Iron/Smithing 1.60× · Grain 1.15× · Watch Repair Crews",
+        "grain_water_mult": 1.15,
+        "iron_smithing_mult": 1.60,
+        "patrol_faction": "watch_repair_crew",
+        "patrol_label": "Watch Arch-Four Rope Crew",
+        "patrol_color": 0xd97706,
+        "patrol_waypoints": [[-10.0, -12.0], [-2.0, -12.5], [-2.0, -4.0], [-11.0, -2.0]],
+        "ambient_whispers": [
+            "Ironhaven Mason: 'Arch Four went straight into the gorge when the Ninth Notch opened. Halloran went down with the wheel.'",
+            "Forge Apprentice: 'Iron work is up sixty percent — Aldous lost his hammer hand and Sable works alone now.'",
+            "Bazaar Merchant: 'Half the lower terrace canopies are still buried in cistern silt, even after Day Three.'",
+        ],
+    },
+}
+
 
 def _now_utc() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -919,6 +988,18 @@ class FoundersLineRuntimeStore:
             self._save(st)
         return {"ok": True, "horn": code}
 
+    def get_town_consequence_state(self, player_id: str = "wayfarer") -> dict[str, Any]:
+        st = self._get_or_create(player_id)
+        prof = TOWN_CONSEQUENCE_PROFILES.get(st["lv25_split"], TOWN_CONSEQUENCE_PROFILES["undecided"])
+        return {
+            "ok": True,
+            "player_id": st["player_id"],
+            "lv25_split": st["lv25_split"],
+            "lv100_flood_active": st["lv100_flood_active"],
+            "pell_refuses_speech": st["lv25_split"] == "path_a_hold_measure",
+            **prof,
+        }
+
 
 _DEFAULT_STORE: FoundersLineRuntimeStore | None = None
 _STORE_LOCK = threading.Lock()
@@ -988,9 +1069,20 @@ def handle_aethergate_founders_api(
             "ridge_horn_codes": list(RIDGE_HORN_CODES),
             "drake_telegraphs": list(OBSIDIAN_DRAKE_TELEGRAPHS),
             "split_outcomes": LV25_SPLIT_OUTCOMES,
+            "companion_banter": list(SABLE_COMPANION_BANTER),
+            "town_consequences": st_store.get_town_consequence_state(player_id),
             "narrative_route_ambient": eng.get_runtime_dialogue_route("aethergate_frontier", "ambient"),
             "narrative_route_hero": eng.get_runtime_dialogue_route("aethergate_frontier", "hero_story"),
         }
+    if action == "town_consequences":
+        return st_store.get_town_consequence_state(player_id)
+    if action == "companion_banter":
+        trig = str(payload.get("trigger_id") or "").strip()
+        if trig:
+            hit = next((b for b in SABLE_COMPANION_BANTER if b["trigger_id"] == trig or b["zone_or_event"] == trig), None)
+            if hit:
+                return {"ok": True, "banter": hit}
+        return {"ok": True, "count": len(SABLE_COMPANION_BANTER), "banters": list(SABLE_COMPANION_BANTER)}
     if action == "discover_clue":
         return st_store.discover_clue(player_id, str(payload.get("clue_id") or ""))
     if action == "enter_interior":
@@ -1078,12 +1170,16 @@ def render_aethergate_founders_js() -> str:
     npcs_json = json.dumps([n for n in FOUNDERS_LINE_NPCS if n["tier"] <= 2], ensure_ascii=False)
     horns_json = json.dumps(RIDGE_HORN_CODES, ensure_ascii=False)
     drake_json = json.dumps(OBSIDIAN_DRAKE_TELEGRAPHS, ensure_ascii=False)
-    return f"""// CereWorld — Aethergate Frontier: The Founders' Line (3D Aqueduct, 6 Interiors, 9 Clues, Lv.25 Scars, Lv.100 Flood, Ridge Horn & Live CereLegends Chat)
+    banter_json = json.dumps(SABLE_COMPANION_BANTER, ensure_ascii=False)
+    conseq_json = json.dumps(TOWN_CONSEQUENCE_PROFILES, ensure_ascii=False)
+    return f"""// CereWorld — Aethergate Frontier: The Founders' Line (3D Aqueduct, 6 Walk-In Rooms, 9 Hover/Click Clues, Companion Sable + 20 Voiced Banters, Live Town Consequences, Lv.25 Scars, Lv.100 Flood)
 const FOUNDERS_CLUES = {clues_json};
 const FOUNDERS_INTERIORS = {interiors_json};
 const FOUNDERS_CORE_NPCS = {npcs_json};
 const RIDGE_HORNS = {horns_json};
 const DRAKE_TELEGRAPHS = {drake_json};
+const SABLE_BANTER = {banter_json};
+const TOWN_CONSEQUENCES = {conseq_json};
 
 async function apiAction(payload) {{
   const r = await fetch('/v1/cereworld/aethergate/founders-line/action', {{
@@ -1139,8 +1235,33 @@ function showVisualSoundRadar(text, isAlert = false) {{
   window.__cereRadarTimer = setTimeout(() => {{ el.style.opacity = '0'; }}, 4200);
 }}
 
+function speakCompanionBanter(banter) {{
+  if (!banter) return;
+  let el = document.getElementById('sableCompanionBanner');
+  if (!el) {{
+    el = document.createElement('div');
+    el.id = 'sableCompanionBanner';
+    el.style.cssText = 'position:fixed;bottom:62px;left:50%;transform:translateX(-50%);max-width:620px;z-index:86;padding:8px 16px;border-radius:10px;background:rgba(16,12,10,0.9);border:1px solid rgba(218,165,88,0.72);color:#f7ebd4;font:500 13px/1.4 system-ui,sans-serif;pointer-events:none;transition:opacity .25s ease;backdrop-filter:blur(8px);';
+    document.body.appendChild(el);
+  }}
+  el.textContent = `🔨 Sable Ironhand: "${{banter.line}}"`;
+  el.style.opacity = '1';
+  clearTimeout(window.__cereBanterTimer);
+  window.__cereBanterTimer = setTimeout(() => {{ el.style.opacity = '0'; }}, 5200);
+  try {{
+    if ('speechSynthesis' in window && typeof SpeechSynthesisUtterance === 'function') {{
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(banter.line);
+      u.rate = 0.96;
+      u.pitch = banter.voice_pitch || 0.9;
+      u.volume = 0.65;
+      window.speechSynthesis.speak(u);
+    }}
+  }} catch (_) {{}}
+}}
+
 export function initAethergateFoundersLine(ctx) {{
-  const {{ THREE, scene, groundHeightAt }} = ctx;
+  const {{ THREE, scene, camera, renderer, groundHeightAt }} = ctx;
   if (!THREE || !scene || window.__cereFoundersLineInitialized) return window.__cereFoundersLine;
   window.__cereFoundersLineInitialized = true;
 
@@ -1153,15 +1274,13 @@ export function initAethergateFoundersLine(ctx) {{
   const darkStoneMat = new THREE.MeshStandardMaterial({{ color: 0x5c5852, roughness: 0.88, metalness: 0.1 }});
   const leadLineMat = new THREE.MeshStandardMaterial({{ color: 0x262c34, roughness: 0.45, metalness: 0.72 }});
   const lichenMat = new THREE.MeshStandardMaterial({{ color: 0xd9e0cf, roughness: 0.92, metalness: 0.02 }});
-  const copperMat = new THREE.MeshStandardMaterial({{ color: 0xb8763e, roughness: 0.4, metalness: 0.78, emissive: 0x2e1706, emissiveIntensity: 0.25 }});
-  const violetGlowMat = new THREE.MeshStandardMaterial({{ color: 0x8f5cff, emissive: 0x7b3fff, emissiveIntensity: 1.4, roughness: 0.3 }});
+  const woodMat = new THREE.MeshStandardMaterial({{ color: 0x5b3c24, roughness: 0.86 }});
 
   // 1. Nine-Arch Limestone Aqueduct running West-to-East (x: -18..+18, z: -13.5) with 9 gauge-stones!
   const aqueductGroup = new THREE.Group();
   aqueductGroup.name = 'NineArchLimestoneAqueduct';
   const archPillars = [];
-  const deckGeo = new THREE.BoxGeometry(38.0, 0.95, 2.2);
-  const deck = new THREE.Mesh(deckGeo, limestoneMat);
+  const deck = new THREE.Mesh(new THREE.BoxGeometry(38.0, 0.95, 2.2), limestoneMat);
   deck.position.set(0, 5.2, -13.5);
   deck.castShadow = true; deck.receiveShadow = true;
   aqueductGroup.add(deck);
@@ -1176,7 +1295,6 @@ export function initAethergateFoundersLine(ctx) {{
     aqueductGroup.add(pier);
     archPillars.push(pier);
 
-    // Gauge-stone + Founders' Lead Line + White Lichen strictly ABOVE the Founders' Line!
     const gauge = new THREE.Mesh(new THREE.BoxGeometry(0.42, 1.35, 0.25), darkStoneMat);
     gauge.position.set(ax, gy + 1.8, -12.42);
     aqueductGroup.add(gauge);
@@ -1184,10 +1302,9 @@ export function initAethergateFoundersLine(ctx) {{
     lead.position.set(ax, gy + 1.75, -12.40);
     aqueductGroup.add(lead);
     const lichen = new THREE.Mesh(new THREE.BoxGeometry(0.40, 0.38, 0.26), lichenMat);
-    lichen.position.set(ax, gy + 2.12, -12.41); // Strictly ABOVE Founders' Line!
+    lichen.position.set(ax, gy + 2.12, -12.41);
     aqueductGroup.add(lichen);
   }}
-  // Distant Kestrel Teeth NW Snow-Ridge silhouette (2-of-3 Sightline Rule!)
   for (let k = 0; k < 3; k++) {{
     const peak = new THREE.Mesh(
       new THREE.ConeGeometry(8.5 + k * 2.0, 22 + k * 4.5, 5),
@@ -1196,7 +1313,6 @@ export function initAethergateFoundersLine(ctx) {{
     peak.position.set(-48 + k * 11, 8, -56 - k * 5);
     aqueductGroup.add(peak);
   }}
-  // Fifth-Arch Aether Spire Silhouette rising over Center Arch
   const spire = new THREE.Mesh(
     new THREE.CylinderGeometry(0.9, 2.6, 19.5, 8),
     new THREE.MeshStandardMaterial({{ color: 0x3b4252, roughness: 0.65, metalness: 0.32 }})
@@ -1205,7 +1321,7 @@ export function initAethergateFoundersLine(ctx) {{
   aqueductGroup.add(spire);
   root.add(aqueductGroup);
 
-  // 2. Lv.100 Animated Aqueduct Water-Flood Channel (hidden until triggered!)
+  // 2. Lv.100 Animated Aqueduct Water-Flood Channel
   const floodMat = new THREE.MeshStandardMaterial({{
     color: 0x22b8cf, emissive: 0x0b7285, emissiveIntensity: 0.45, roughness: 0.12, metalness: 0.25, transparent: true, opacity: 0.88,
   }});
@@ -1236,20 +1352,24 @@ export function initAethergateFoundersLine(ctx) {{
   scarPathBGroup.add(ropeWalk);
   root.add(scarPathBGroup);
 
-  // 4. Nine Clickable Physical Clue Beacons & 6 Walk-In Interior Portals
+  // 4. Nine Clickable Physical Clue Beacons & 6 Walk-In Interior Portals (each gets its own clone material for clean hover glow!)
   for (const clue of FOUNDERS_CLUES) {{
     const [cx, , cz] = clue.pos;
     const cy = groundHeightAt ? groundHeightAt(cx, cz) : 0;
     const g = new THREE.Group();
     g.position.set(cx, cy, cz);
     const isTap17 = clue.clue_id === 'clue_08_tap_seventeen';
+    const mat = isTap17
+      ? new THREE.MeshStandardMaterial({{ color: 0x8f5cff, emissive: 0x7b3fff, emissiveIntensity: 1.3, roughness: 0.3 }})
+      : new THREE.MeshStandardMaterial({{ color: 0xb8763e, emissive: 0x3b1e08, emissiveIntensity: 0.35, roughness: 0.4, metalness: 0.78 }});
     const base = new THREE.Mesh(
-      isTap17 ? new THREE.CylinderGeometry(0.45, 0.52, 0.32, 10) : new THREE.BoxGeometry(0.55, 0.45, 0.55),
-      isTap17 ? violetGlowMat : copperMat
+      isTap17 ? new THREE.CylinderGeometry(0.48, 0.54, 0.36, 10) : new THREE.BoxGeometry(0.6, 0.5, 0.6),
+      mat
     );
-    base.position.y = 0.25;
+    base.position.y = 0.28;
+    base.userData.baseEmissive = mat.emissiveIntensity;
     g.add(base);
-    g.userData = {{ kind: 'founders_clue', clueId: clue.clue_id, label: `Clue #${{clue.num}}: ${{clue.name}}` }};
+    g.userData = {{ kind: 'founders_clue', clueId: clue.clue_id, label: `Inspect Clue #${{clue.num}}: ${{clue.name}}`, mesh: base }};
     root.add(g);
     interactives.push(g);
   }}
@@ -1259,33 +1379,243 @@ export function initAethergateFoundersLine(ctx) {{
     const iy = groundHeightAt ? groundHeightAt(ix, iz) : 0;
     const frame = new THREE.Group();
     frame.position.set(ix, iy, iz);
-    const arch = new THREE.Mesh(
-      new THREE.TorusGeometry(1.15, 0.14, 8, 18, Math.PI),
-      new THREE.MeshStandardMaterial({{ color: 0xd4af5f, emissive: 0x6b4c12, emissiveIntensity: 0.45, roughness: 0.35, metalness: 0.7 }})
-    );
-    arch.position.y = 1.1;
+    const mat = new THREE.MeshStandardMaterial({{ color: 0xd4af5f, emissive: 0x6b4c12, emissiveIntensity: 0.45, roughness: 0.35, metalness: 0.7 }});
+    const arch = new THREE.Mesh(new THREE.TorusGeometry(1.18, 0.15, 8, 18, Math.PI), mat);
+    arch.position.y = 1.15;
+    arch.userData.baseEmissive = 0.45;
     frame.add(arch);
-    frame.userData = {{ kind: 'founders_interior', interiorId: inter.interior_id, label: `Enter: ${{inter.name}}` }};
+    frame.userData = {{ kind: 'founders_interior', interiorId: inter.interior_id, label: `Walk Inside: ${{inter.name}}`, mesh: arch }};
     root.add(frame);
     interactives.push(frame);
   }}
 
-  // 5. Compact Journal & Story Drawer (single clean pill; zero arrival clutter!)
+  // 5. Feature 2: True Walk-Inside 3D Furnished Interior Rooms (elevated stage y=42, all 6 canonical chambers!)
+  const interiorStage = new THREE.Group();
+  interiorStage.name = 'FoundersWalkInInteriorStage';
+  interiorStage.position.set(0, 42, 0);
+  interiorStage.visible = false;
+  root.add(interiorStage);
+
+  let activeInteriorId = null;
+  let sluiceWheelMesh = null;
+  let savedCameraState = null;
+
+  const exitRoomBtn = document.createElement('button');
+  exitRoomBtn.id = 'foundersExitInteriorBtn';
+  exitRoomBtn.style.cssText = 'display:none;position:fixed;top:18px;left:50%;transform:translateX(-50%);z-index:96;padding:8px 16px;border-radius:10px;background:rgba(16,22,34,0.92);border:1px solid rgba(212,175,95,0.8);color:#f8e9c8;font:700 13px system-ui,sans-serif;cursor:pointer;backdrop-filter:blur(8px);';
+  document.body.appendChild(exitRoomBtn);
+
+  function buildWalkInRoom3D(interiorId) {{
+    while (interiorStage.children.length) interiorStage.remove(interiorStage.children[0]);
+    sluiceWheelMesh = null;
+    const inter = FOUNDERS_INTERIORS.find(x => x.interior_id === interiorId) || FOUNDERS_INTERIORS[0];
+    // Floor, 3 walls + sightline window opening on north wall (-Z)
+    const floor = new THREE.Mesh(new THREE.BoxGeometry(10, 0.3, 10), darkStoneMat);
+    floor.position.y = -0.15;
+    interiorStage.add(floor);
+    const backL = new THREE.Mesh(new THREE.BoxGeometry(3.2, 4.2, 0.35), limestoneMat); backL.position.set(-3.4, 2.0, -4.8); interiorStage.add(backL);
+    const backR = new THREE.Mesh(new THREE.BoxGeometry(3.2, 4.2, 0.35), limestoneMat); backR.position.set(3.4, 2.0, -4.8); interiorStage.add(backR);
+    const sill = new THREE.Mesh(new THREE.BoxGeometry(3.6, 1.2, 0.35), limestoneMat); sill.position.set(0, 0.6, -4.8); interiorStage.add(sill);
+    const sideL = new THREE.Mesh(new THREE.BoxGeometry(0.35, 4.2, 10), limestoneMat); sideL.position.set(-4.8, 2.0, 0); interiorStage.add(sideL);
+    const sideR = new THREE.Mesh(new THREE.BoxGeometry(0.35, 4.2, 10), limestoneMat); sideR.position.set(4.8, 2.0, 0); interiorStage.add(sideR);
+    // Warm interior hearth/lantern light
+    const light = new THREE.PointLight(0xffb86c, 2.6, 18);
+    light.position.set(0, 3.3, 0);
+    interiorStage.add(light);
+
+    // Room-specific canonical 3D furnishings
+    if (interiorId === 'int_sable_forge') {{
+      const forge = new THREE.Mesh(new THREE.BoxGeometry(2.2, 1.4, 1.5), darkStoneMat); forge.position.set(-2.5, 0.7, -2.5); interiorStage.add(forge);
+      const embers = new THREE.Mesh(new THREE.BoxGeometry(1.4, 0.25, 0.9), new THREE.MeshStandardMaterial({{ color: 0xff6b2b, emissive: 0xff4500, emissiveIntensity: 1.8 }})); embers.position.set(-2.5, 1.45, -2.5); interiorStage.add(embers);
+      const anvil = new THREE.Mesh(new THREE.BoxGeometry(1.1, 0.85, 0.55), leadLineMat); anvil.position.set(0.4, 0.42, -1.2); interiorStage.add(anvil);
+    }} else if (interiorId === 'int_toll_court') {{
+      const bench = new THREE.Mesh(new THREE.BoxGeometry(3.4, 1.0, 1.1), woodMat); bench.position.set(0, 0.5, -2.4); interiorStage.add(bench);
+      const scales = new THREE.Mesh(new THREE.CylinderGeometry(0.12, 0.22, 0.8, 8), new THREE.MeshStandardMaterial({{ color: 0xd4af5f, metalness: 0.85, roughness: 0.25 }})); scales.position.set(0.6, 1.4, -2.3); interiorStage.add(scales);
+    }} else if (interiorId === 'int_sluice_house') {{
+      // Interactive turning 9-Notch Oak & Iron Sluice Wheel!
+      const wheel = new THREE.Mesh(
+        new THREE.TorusGeometry(1.55, 0.22, 10, 9),
+        new THREE.MeshStandardMaterial({{ color: 0x6c4829, roughness: 0.75, metalness: 0.35 }})
+      );
+      wheel.position.set(0, 1.85, -2.2);
+      interiorStage.add(wheel);
+      sluiceWheelMesh = wheel;
+    }} else if (interiorId === 'int_dry_tun') {{
+      const bar = new THREE.Mesh(new THREE.BoxGeometry(4.0, 1.1, 1.0), woodMat); bar.position.set(-2.0, 0.55, -2.8); interiorStage.add(bar);
+      const board = new THREE.Mesh(new THREE.BoxGeometry(1.2, 0.85, 1.2), darkStoneMat); board.position.set(1.8, 0.42, -1.0); interiorStage.add(board);
+    }} else if (interiorId === 'int_riverwatch_mill') {{
+      const millWheel = new THREE.Mesh(new THREE.TorusGeometry(1.9, 0.26, 8, 16), woodMat); millWheel.position.set(2.4, 2.0, -2.4); interiorStage.add(millWheel);
+      const mapBoard = new THREE.Mesh(new THREE.BoxGeometry(2.4, 1.6, 0.14), new THREE.MeshStandardMaterial({{ color: 0xc2aa82, roughness: 0.85 }})); mapBoard.position.set(-2.0, 1.9, -4.5); interiorStage.add(mapBoard);
+    }} else {{
+      // Rift Archive glowing sub-aquifer floor fracture + brass tell-tales
+      const crack = new THREE.Mesh(new THREE.BoxGeometry(0.45, 0.08, 6.2), new THREE.MeshStandardMaterial({{ color: 0x8f5cff, emissive: 0x7b3fff, emissiveIntensity: 1.5 }})); crack.position.set(0, 0.05, -0.5); interiorStage.add(crack);
+      const desk = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.9, 1.0), woodMat); desk.position.set(-2.6, 0.45, -2.0); interiorStage.add(desk);
+    }}
+    return inter;
+  }}
+
+  async function enterWalkInRoom3D(interiorId) {{
+    const inter = buildWalkInRoom3D(interiorId);
+    activeInteriorId = inter.interior_id;
+    interiorStage.visible = true;
+    if (camera) {{
+      if (!savedCameraState) savedCameraState = {{ pos: camera.position.clone(), rot: camera.rotation.clone() }};
+      camera.position.set(0, 44.0, 4.2);
+      camera.lookAt(0, 43.2, -2.2);
+    }}
+    exitRoomBtn.textContent = `🚪 Exit ${{inter.name}} → Return to Valley`;
+    exitRoomBtn.style.display = 'block';
+    const res = await apiAction({{ action: 'enter_interior', interior_id: inter.interior_id }});
+    showVisualSoundRadar(`Inside ${{inter.name}} — Sightline: ${{inter.sightline_window}}`);
+    const banter = SABLE_BANTER.find(b => b.zone_or_event === inter.interior_id);
+    if (banter) speakCompanionBanter(banter);
+    await refreshState();
+    return res;
+  }}
+
+  function exitWalkInRoom3D() {{
+    activeInteriorId = null;
+    interiorStage.visible = false;
+    exitRoomBtn.style.display = 'none';
+    if (camera && savedCameraState) {{
+      camera.position.copy(savedCameraState.pos);
+      camera.rotation.copy(savedCameraState.rot);
+      savedCameraState = null;
+    }}
+  }}
+  exitRoomBtn.onclick = exitWalkInRoom3D;
+
+  // 6. Feature 3: Walking Companion Sable Ironhand (follows player smoothly + 20 contextual voiced banters!)
+  const companionSable = new THREE.Group();
+  companionSable.name = 'CompanionSableIronhand';
+  const sableBody = new THREE.Mesh(
+    new THREE.CapsuleGeometry(0.32, 0.95, 6, 12),
+    new THREE.MeshStandardMaterial({{ color: 0x3e2d24, emissive: 0x24130a, emissiveIntensity: 0.22, roughness: 0.65 }})
+  );
+  sableBody.position.y = 0.95;
+  sableBody.userData.baseEmissive = 0.22;
+  const sableHead = new THREE.Mesh(
+    new THREE.SphereGeometry(0.24, 12, 10),
+    new THREE.MeshStandardMaterial({{ color: 0xd9a882, roughness: 0.55 }})
+  );
+  sableHead.position.y = 1.68;
+  const sableHammer = new THREE.Mesh(new THREE.BoxGeometry(0.16, 0.58, 0.24), leadLineMat);
+  sableHammer.position.set(0.44, 1.05, 0.12);
+  companionSable.add(sableBody, sableHead, sableHammer);
+  companionSable.position.set(-2.4, groundHeightAt ? groundHeightAt(-2.4, 2.0) : 0, 2.0);
+  companionSable.userData = {{ kind: 'companion_sable', label: 'Talk to Companion Sable Ironhand', mesh: sableBody }};
+  root.add(companionSable);
+  interactives.push(companionSable);
+  const triggeredBanters = new Set();
+
+  // 7. Feature 4: Live Consequence Town Behavior (Patrolling Guards/Crews + Bazaar Price Badge + Overheard Whispers)
+  const patrolGroup = new THREE.Group();
+  patrolGroup.name = 'FoundersTownConsequencePatrols';
+  const patrolMat = new THREE.MeshStandardMaterial({{ color: 0x4b6584, roughness: 0.6 }});
+  const patrolGuards = [];
+  for (let g = 0; g < 2; g++) {{
+    const guard = new THREE.Mesh(new THREE.CapsuleGeometry(0.28, 0.9, 5, 10), patrolMat);
+    guard.position.set(-6 + g * 12, 0.9, -9);
+    patrolGroup.add(guard);
+    patrolGuards.push(guard);
+  }}
+  root.add(patrolGroup);
+
+  const conseqBadge = document.createElement('div');
+  conseqBadge.id = 'foundersTownConsequenceBadge';
+  conseqBadge.style.cssText = 'position:fixed;bottom:16px;left:156px;z-index:82;padding:6px 11px;border-radius:10px;background:rgba(12,18,28,0.82);border:1px solid rgba(255,255,255,0.16);color:#dce4ee;font:500 11px system-ui,sans-serif;pointer-events:none;backdrop-filter:blur(8px);';
+  conseqBadge.textContent = 'Valley Market: 1.0×';
+  document.body.appendChild(conseqBadge);
+
+  // 8. Feature 1: Direct 3D Hover Highlight + Click Raycaster on ALL 15 Clue/Interior Meshes + Companion Sable!
+  const hoverPill = document.createElement('div');
+  hoverPill.id = 'foundersHoverPill';
+  hoverPill.style.cssText = 'display:none;position:fixed;z-index:89;padding:5px 10px;border-radius:8px;background:rgba(12,18,28,0.92);border:1px solid rgba(212,175,95,0.8);color:#f7ebd4;font:600 12px system-ui,sans-serif;pointer-events:none;box-shadow:0 6px 20px rgba(0,0,0,0.45);';
+  document.body.appendChild(hoverPill);
+
+  const flRaycaster = new THREE.Raycaster();
+  const flPointer = new THREE.Vector2();
+  let hoveredObj = null;
+
+  function setHoverHighlight(obj, on) {{
+    if (!obj || !obj.userData?.mesh?.material) return;
+    const m = obj.userData.mesh.material;
+    const base = obj.userData.mesh.userData.baseEmissive ?? 0.35;
+    m.emissiveIntensity = on ? base + 1.15 : base;
+  }}
+
+  function pickFoundersInteractive(ev) {{
+    if (!camera || !renderer?.domElement) return null;
+    const rect = renderer.domElement.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    flPointer.x = ((ev.clientX - rect.left) / rect.width) * 2 - 1;
+    flPointer.y = -((ev.clientY - rect.top) / rect.height) * 2 + 1;
+    flRaycaster.setFromCamera(flPointer, camera);
+    const hits = flRaycaster.intersectObjects(interactives, true);
+    if (!hits.length) return null;
+    let cur = hits[0].object;
+    while (cur && !cur.userData?.kind) cur = cur.parent;
+    return cur && cur.userData?.kind ? cur : null;
+  }}
+
+  if (renderer?.domElement) {{
+    renderer.domElement.addEventListener('pointermove', (ev) => {{
+      const hit = pickFoundersInteractive(ev);
+      if (hit !== hoveredObj) {{
+        setHoverHighlight(hoveredObj, false);
+        hoveredObj = hit;
+        setHoverHighlight(hoveredObj, true);
+      }}
+      if (hoveredObj) {{
+        renderer.domElement.style.cursor = 'pointer';
+        hoverPill.textContent = '✨ ' + hoveredObj.userData.label;
+        hoverPill.style.left = Math.min(window.innerWidth - 260, ev.clientX + 14) + 'px';
+        hoverPill.style.top = Math.max(12, ev.clientY - 12) + 'px';
+        hoverPill.style.display = 'block';
+      }} else {{
+        hoverPill.style.display = 'none';
+      }}
+    }});
+    renderer.domElement.addEventListener('pointerdown', async (ev) => {{
+      if (ev.button !== 0) return;
+      const hit = pickFoundersInteractive(ev);
+      if (!hit) return;
+      const k = hit.userData.kind;
+      if (k === 'founders_clue') {{
+        const res = await apiAction({{ action: 'discover_clue', clue_id: hit.userData.clueId }});
+        showVisualSoundRadar(res.ok ? `Clue Logged: ${{res.clue.name}} — ${{res.clue.shows}}` : (res.message || res.error), !res.ok);
+        const banter = SABLE_BANTER.find(b => b.zone_or_event === hit.userData.clueId);
+        if (banter) speakCompanionBanter(banter);
+        await refreshState();
+      }} else if (k === 'founders_interior') {{
+        await enterWalkInRoom3D(hit.userData.interiorId);
+      }} else if (k === 'companion_sable') {{
+        const b = SABLE_BANTER[Math.floor(Math.random() * SABLE_BANTER.length)];
+        speakCompanionBanter(b);
+      }}
+    }});
+  }}
+
+  // 9. Compact Journal & Story Drawer (single clean pill; zero arrival clutter!)
   let stateCache = null;
+  let activeConsequence = TOWN_CONSEQUENCES.undecided;
+
   function applyWorldMutations(prog) {{
     if (!prog) return;
     const sp = prog.lv25_split || 'undecided';
     scarPathAGroup.visible = sp === 'path_a_hold_measure';
     scarPathBGroup.visible = sp === 'path_b_turn_ninth_notch';
-    // Collapse 4th arch pier visibly on Path B!
     if (archPillars[3]) archPillars[3].scale.y = sp === 'path_b_turn_ninth_notch' ? 0.25 : 1.0;
     floodStream.visible = !!prog.lv100_flood_active;
+    activeConsequence = TOWN_CONSEQUENCES[sp] || TOWN_CONSEQUENCES.undecided;
+    patrolMat.color.setHex(activeConsequence.patrol_color || 0x4b6584);
+    conseqBadge.textContent = activeConsequence.banner;
   }}
 
   const pill = document.createElement('button');
   pill.id = 'foundersJournalBtn';
   pill.textContent = "📜 Founders' Line";
-  pill.title = "Open Aethergate Frontier: The Founders' Line Journal (Clues, Interiors, NPCs, Items, Quests, Horns)";
+  pill.title = "Open Aethergate Frontier: The Founders' Line Journal (Clues, 3D Walk-In Interiors, NPCs, Items, Quests, Horns)";
   pill.style.cssText = 'position:fixed;bottom:16px;left:16px;z-index:82;padding:7px 12px;border-radius:10px;border:1px solid rgba(212,175,95,0.65);background:rgba(12,18,28,0.86);color:#f3e7c9;font:600 12px system-ui,sans-serif;cursor:pointer;backdrop-filter:blur(8px);';
   document.body.appendChild(pill);
 
@@ -1297,12 +1627,12 @@ export function initAethergateFoundersLine(ctx) {{
       <div><strong style="color:#f0cf85;">Aethergate Frontier: The Founders' Line</strong> <span id="flStatusBadge" style="margin-left:8px;font-size:11px;opacity:.85;"></span></div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;">
         <button class="flTab" data-tab="clues">9 Clues</button>
-        <button class="flTab" data-tab="interiors">6 Interiors</button>
+        <button class="flTab" data-tab="interiors">6 3D Rooms</button>
         <button class="flTab" data-tab="npcs">Live NPCs</button>
         <button class="flTab" data-tab="split">Lv.25 / Lv.100</button>
         <button class="flTab" data-tab="items">50 Items</button>
         <button class="flTab" data-tab="quests">40 Quests</button>
-        <button class="flTab" data-tab="horns">Horns & Drake</button>
+        <button class="flTab" data-tab="horns">Horns & Banter</button>
         <button id="flCloseBtn" style="margin-left:6px;background:#3a2229;color:#ffd6dd;border:1px solid rgba(255,140,160,0.4);border-radius:6px;padding:3px 9px;cursor:pointer;">✕</button>
       </div>
     </div>
@@ -1343,13 +1673,12 @@ export function initAethergateFoundersLine(ctx) {{
           <div style="font-size:12px;margin-top:4px;"><em>Sightline:</em> ${{it.sightline_window}}</div>
           <div style="font-size:12px;opacity:.85;"><em>Audio:</em> ${{it.ambient_audio}}</div>
           <div style="font-size:12px;opacity:.85;"><em>Props:</em> ${{it.props.join(' · ')}}</div>
-          <button data-enter="${{it.interior_id}}" style="margin-top:6px;font-size:11px;padding:3px 9px;border-radius:5px;cursor:pointer;">Step Inside</button>
+          <button data-enter="${{it.interior_id}}" style="margin-top:6px;font-size:11px;padding:3px 9px;border-radius:5px;cursor:pointer;">Walk Inside 3D Room</button>
         </div>
       `).join('');
       body.querySelectorAll('[data-enter]').forEach(btn => btn.onclick = async () => {{
-        const res = await apiAction({{ action: 'enter_interior', interior_id: btn.dataset.enter }});
-        if (res.ok) showVisualSoundRadar(`Entered ${{res.interior.name}} — ${{res.interior.ambient_audio}}`);
-        await refreshState();
+        modal.style.display = 'none';
+        await enterWalkInRoom3D(btn.dataset.enter);
       }});
     }} else if (activeTab === 'npcs') {{
       body.innerHTML = `<div style="display:flex;gap:8px;margin-bottom:10px;">
@@ -1367,17 +1696,27 @@ export function initAethergateFoundersLine(ctx) {{
         const out = document.getElementById('flNpcOut');
         out.textContent = 'Consulting CereLegends Fact Card & GPU-0 LoRA v2...';
         const res = await apiAction({{ action: 'talk_npc', figure_id: fid, player_line: line, beat_kind: 'ambient' }});
-        out.innerHTML = `<strong>${{res.npc_name}}</strong> <span style="font-size:11px;opacity:.75;">(tier=${{res.route?.narrative_tier}}, model=${{res.route?.draft_model}}, p_contra=${{res.p_contra}})</span><p style="margin-top:6px;">${{res.reply || res.error}}</p>`;
+        out.textContent = '';
+        const hdr = document.createElement('strong');
+        hdr.textContent = `${{res.npc_name || fid}} (tier=${{res.route?.narrative_tier || 'blockbuster_bible'}}, model=${{res.route?.draft_model || 'narrative-taste-dpo-v2'}}, p_contra=${{res.p_contra ?? 0}})`;
+        const para = document.createElement('p');
+        para.style.marginTop = '6px';
+        para.textContent = String(res.reply || res.error || '');
+        out.appendChild(hdr);
+        out.appendChild(para);
       }};
     }} else if (activeTab === 'split') {{
+      const tc = stateCache.town_consequences || activeConsequence;
       body.innerHTML = `
         <div style="padding:10px;border-radius:8px;background:rgba(255,255,255,0.04);margin-bottom:10px;">
           <strong>Lv.25 Irreversible Split — "The Ninth Notch"</strong> (Current: <span style="color:#f0cf85;">${{p.lv25_split}}</span>)<br/>
           <p style="font-size:12px;opacity:.85;">Stand at the Upper Sluice-House wheel with Sable's Key-Rune. There is no third option and no reversal.</p>
-          <div style="display:flex;gap:8px;">
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button id="flPathA" style="padding:6px 10px;border-radius:6px;cursor:pointer;">Commit Path A: Hold the Measure (Ironhaven)</button>
             <button id="flPathB" style="padding:6px 10px;border-radius:6px;cursor:pointer;">Commit Path B: Turn the Ninth Notch (Riverwatch)</button>
           </div>
+          <div style="font-size:12px;margin-top:8px;color:#ffd479;">Live Town Consequences: Grain/Water ${{tc.grain_water_mult}}× · Iron/Smithing ${{tc.iron_smithing_mult}}× · Patrols: ${{tc.patrol_label}}</div>
+          <div style="font-size:12px;opacity:.85;margin-top:4px;">${{(tc.ambient_whispers || []).map(w => '💬 ' + w).join('<br/>')}}</div>
         </div>
         <div style="padding:10px;border-radius:8px;background:rgba(34,184,207,0.1);border:1px solid rgba(34,184,207,0.4);">
           <strong>Lv.100 Aqueduct Water-Flood Mutation</strong> (State: <span>${{p.lv100_flood_active ? 'FLOWING PAST PERMANENT SCAR' : 'DRY'}}</span>)<br/>
@@ -1386,22 +1725,28 @@ export function initAethergateFoundersLine(ctx) {{
       const bA = document.getElementById('flPathA');
       const bB = document.getElementById('flPathB');
       const bF = document.getElementById('flFloodBtn');
-      if (bA) bA.onclick = async () => {{ const r = await apiAction({{ action: 'commit_lv25_split', path: 'path_a_hold_measure' }}); showVisualSoundRadar(r.ok ? r.outcome.title : r.message, !r.ok); await refreshState(); }};
-      if (bB) bB.onclick = async () => {{ const r = await apiAction({{ action: 'commit_lv25_split', path: 'path_b_turn_ninth_notch' }}); showVisualSoundRadar(r.ok ? r.outcome.title : r.message, !r.ok); await refreshState(); }};
-      if (bF) bF.onclick = async () => {{ const r = await apiAction({{ action: 'trigger_lv100_flood' }}); playRidgeHornWebAudio(RIDGE_HORNS[4]); showVisualSoundRadar(r.permanence_lock); await refreshState(); }};
+      if (bA) bA.onclick = async () => {{ const r = await apiAction({{ action: 'commit_lv25_split', path: 'path_a_hold_measure' }}); showVisualSoundRadar(r.ok ? r.outcome.title : r.message, !r.ok); if (r.ok) speakCompanionBanter(SABLE_BANTER[11]); await refreshState(); }};
+      if (bB) bB.onclick = async () => {{ const r = await apiAction({{ action: 'commit_lv25_split', path: 'path_b_turn_ninth_notch' }}); showVisualSoundRadar(r.ok ? r.outcome.title : r.message, !r.ok); if (r.ok) speakCompanionBanter(SABLE_BANTER[12]); await refreshState(); }};
+      if (bF) bF.onclick = async () => {{ const r = await apiAction({{ action: 'trigger_lv100_flood' }}); playRidgeHornWebAudio(RIDGE_HORNS[4]); showVisualSoundRadar(r.permanence_lock); speakCompanionBanter(SABLE_BANTER[15]); await refreshState(); }};
     }} else if (activeTab === 'items') {{
       body.innerHTML = stateCache.items.map(it => `<div style="padding:6px 9px;margin-bottom:5px;border-radius:6px;background:rgba(255,255,255,0.035);"><strong>#${{it.num}} ${{it.name}}</strong> <span style="font-size:11px;opacity:.75;">[${{it.material}} · ${{it.location_hint}}]</span><div style="font-size:12px;opacity:.85;">${{it.lore_text}}</div></div>`).join('');
     }} else if (activeTab === 'quests') {{
       body.innerHTML = stateCache.quests.map(q => `<div style="padding:6px 9px;margin-bottom:5px;border-radius:6px;background:rgba(255,255,255,0.035);"><strong>Lv.${{q.level}} [${{q.act}}] ${{q.title}}</strong><div style="font-size:12px;opacity:.85;">${{q.summary}}</div></div>`).join('');
     }} else if (activeTab === 'horns') {{
-      body.innerHTML = `<strong>Ridge Horn Audio Code (WebAudio + Visual Sound Radar)</strong><div style="display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 14px;">`
+      body.innerHTML = `<strong>Ridge Horn Audio Code (WebAudio + Visual Sound Radar)</strong><div style="display:flex;flex-wrap:wrap;gap:6px;margin:8px 0 12px;">`
         + RIDGE_HORNS.map(h => `<button data-horn="${{h.code_id}}" style="padding:5px 10px;border-radius:6px;cursor:pointer;">📯 ${{h.name}} (${{h.pattern}})</button>`).join('')
+        + `</div><strong>Companion Sable Voiced Banter (20 Ch. 7B Exchanges)</strong><div style="display:flex;flex-wrap:wrap;gap:5px;margin:8px 0 12px;">`
+        + SABLE_BANTER.slice(0, 8).map(b => `<button data-banter="${{b.trigger_id}}" style="padding:4px 8px;border-radius:6px;font-size:11px;cursor:pointer;">🔨 ${{b.zone_or_event}}</button>`).join('')
         + `</div><strong>Obsidian Drake Phase 1 & 2 Visual/Radar Parity</strong>`
         + DRAKE_TELEGRAPHS.map(t => `<div style="padding:7px 9px;margin-top:6px;border-radius:6px;background:rgba(255,255,255,0.04);"><strong>Phase ${{t.phase}} — ${{t.name}}</strong> (${{t.windup_ms}}ms) · <span style="color:#ffd479;">${{t.radar_badge}}</span><div style="font-size:12px;opacity:.85;">Visual: ${{t.visual_cue}} · Counter: ${{t.counter}}</div></div>`).join('');
       body.querySelectorAll('[data-horn]').forEach(btn => btn.onclick = async () => {{
         const h = RIDGE_HORNS.find(x => x.code_id === btn.dataset.horn);
         if (h) {{ playRidgeHornWebAudio(h); showVisualSoundRadar(h.radar_caption, h.code_id.includes('surge') || h.code_id.includes('tremor')); }}
         await apiAction({{ action: 'sound_ridge_horn', code_id: btn.dataset.horn }});
+      }});
+      body.querySelectorAll('[data-banter]').forEach(btn => btn.onclick = () => {{
+        const b = SABLE_BANTER.find(x => x.trigger_id === btn.dataset.banter);
+        if (b) speakCompanionBanter(b);
       }});
     }}
   }}
@@ -1421,21 +1766,67 @@ export function initAethergateFoundersLine(ctx) {{
   document.getElementById('flCloseBtn').onclick = () => {{ modal.style.display = 'none'; }};
   modal.querySelectorAll('.flTab').forEach(b => b.onclick = () => {{ activeTab = b.dataset.tab; renderTab(); }});
 
-  // Initial silent state sync so Lv.25 scars & Lv.100 flood apply automatically on arrival!
+  // Per-frame animation loop: Companion Sable follow + proximity banter + Consequence patrols + Lv.100 water shimmer + Sluice Wheel turn!
+  function updateFoundersLine(dt, tSec, playerState) {{
+    if (sluiceWheelMesh) sluiceWheelMesh.rotation.z = Math.sin(tSec * 0.45) * 0.14;
+    if (floodStream.visible) floodMat.emissiveIntensity = 0.42 + Math.sin(tSec * 3.2) * 0.15;
+    if (playerState && typeof playerState.x === 'number') {{
+      const tx = playerState.x - Math.sin(playerState.yaw || 0) * 2.3 + 1.1;
+      const tz = playerState.z - Math.cos(playerState.yaw || 0) * 2.3;
+      const step = Math.min(1, (dt || 0.016) * 2.6);
+      companionSable.position.x += (tx - companionSable.position.x) * step;
+      companionSable.position.z += (tz - companionSable.position.z) * step;
+      const gy = groundHeightAt ? groundHeightAt(companionSable.position.x, companionSable.position.z) : 0;
+      companionSable.position.y = gy + Math.abs(Math.sin(tSec * 4.5)) * 0.04;
+      companionSable.lookAt(playerState.x, gy + 1.2, playerState.z);
+      // Proximity contextual banter triggers
+      for (const b of SABLE_BANTER) {{
+        if (triggeredBanters.has(b.trigger_id) || !Array.isArray(b.pos_hint)) continue;
+        const dx = playerState.x - b.pos_hint[0];
+        const dz = playerState.z - b.pos_hint[2];
+        if (dx * dx + dz * dz < 10.5) {{
+          triggeredBanters.add(b.trigger_id);
+          speakCompanionBanter(b);
+          break;
+        }}
+      }}
+    }}
+    // Animate patrolling consequence guards/crews along active split waypoints
+    const wps = activeConsequence.patrol_waypoints || [[-8, -9], [8, -9]];
+    for (let i = 0; i < patrolGuards.length; i++) {{
+      const u = ((tSec * 0.08 + i * 0.5) % 1) * wps.length;
+      const i0 = Math.floor(u) % wps.length;
+      const i1 = (i0 + 1) % wps.length;
+      const f = u - Math.floor(u);
+      const px = wps[i0][0] + (wps[i1][0] - wps[i0][0]) * f;
+      const pz = wps[i0][1] + (wps[i1][1] - wps[i0][1]) * f;
+      const gy = groundHeightAt ? groundHeightAt(px, pz) : 0;
+      patrolGuards[i].position.set(px, gy + 0.9, pz);
+    }}
+  }}
+
   refreshState();
 
   const api = {{
     root,
     interactives,
+    companionSable,
+    patrolGuards,
     clues: FOUNDERS_CLUES,
     interiors: FOUNDERS_INTERIORS,
     npcs: FOUNDERS_CORE_NPCS,
     horns: RIDGE_HORNS,
+    banters: SABLE_BANTER,
     drakeTelegraphs: DRAKE_TELEGRAPHS,
+    enterWalkInRoom3D,
+    exitWalkInRoom3D,
+    getActiveInterior: () => activeInteriorId,
+    triggerBanter: (id) => {{ const b = SABLE_BANTER.find(x => x.trigger_id === id || x.zone_or_event === id) || SABLE_BANTER[0]; speakCompanionBanter(b); return b; }},
     openJournal: async (tab = 'clues') => {{ activeTab = tab; modal.style.display = 'block'; await refreshState(); }},
     closeJournal: () => {{ modal.style.display = 'none'; }},
     soundHorn: (codeId) => {{ const h = RIDGE_HORNS.find(x => x.code_id === codeId) || RIDGE_HORNS[0]; playRidgeHornWebAudio(h); showVisualSoundRadar(h.radar_caption, true); return h; }},
     showDrakeTelegraph: (idx = 2) => {{ const t = DRAKE_TELEGRAPHS[idx] || DRAKE_TELEGRAPHS[0]; showVisualSoundRadar(`${{t.radar_badge}} (${{t.windup_ms}}ms)`, true); return t; }},
+    update: updateFoundersLine,
     refreshState,
     getState: () => stateCache,
   }};
@@ -1506,8 +1897,32 @@ def run_self_test() -> dict[str, Any]:
             checks["lv100_flood_preserves_lv25_scar"] = (
                 fl["ok"] is True and fl["lv100_flood_active"] is True and fl["preserved_lv25_split"] == "path_a_hold_measure"
             )
+            # 20 companion banters + live town consequences on Path A vs fresh Path B
+            tc_a = handle_aethergate_founders_api({"action": "town_consequences"}, store=store, engine=eng)
+            b_all = handle_aethergate_founders_api({"action": "companion_banter"}, store=store, engine=eng)
+            store_b = FoundersLineRuntimeStore(tdir / "runtime_b.sqlite3")
+            try:
+                handle_aethergate_founders_api({"action": "commit_lv25_split", "path": "path_b_turn_ninth_notch"}, store=store_b, engine=eng)
+                tc_b = handle_aethergate_founders_api({"action": "town_consequences"}, store=store_b, engine=eng)
+            finally:
+                store_b.close()
+            checks["companion_banter_20_and_town_consequences_ok"] = (
+                b_all["ok"]
+                and b_all["count"] == 20
+                and tc_a["grain_water_mult"] == 1.45
+                and tc_a["pell_refuses_speech"] is True
+                and tc_b["iron_smithing_mult"] == 1.60
+                and tc_b["patrol_faction"] == "watch_repair_crew"
+            )
             js_src = render_aethergate_founders_js()
-            checks["browser_js_module_rendered"] = "initAethergateFoundersLine" in js_src and "NineArchLimestoneAqueduct" in js_src
+            checks["browser_js_module_rendered"] = (
+                "initAethergateFoundersLine" in js_src
+                and "NineArchLimestoneAqueduct" in js_src
+                and "enterWalkInRoom3D" in js_src
+                and "companionSable" in js_src
+                and "updateFoundersLine" in js_src
+                and "foundersHoverPill" in js_src
+            )
         finally:
             store.close()
             eng.close()

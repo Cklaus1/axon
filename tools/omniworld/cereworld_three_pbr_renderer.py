@@ -1654,10 +1654,10 @@ for (const n of townNpcs) {
   });
 }
 
-// Mount Aethergate Frontier: The Founders' Line (9-Arch Aqueduct, 6 Interiors, 9 Clues, Lv.25 Scars, Lv.100 Flood & Live CereLegends Chat)
+// Mount Aethergate Frontier: The Founders' Line (9-Arch Aqueduct, 6 Walk-In 3D Rooms, 9 Hover/Click Clues, Companion Sable, Town Consequences & Live CereLegends Chat)
 if (_initWorldId === 'aethergate_frontier') {
   try {
-    initAethergateFoundersLine({ THREE, scene, groundHeightAt });
+    initAethergateFoundersLine({ THREE, scene, camera, renderer, groundHeightAt });
   } catch (err) {
     console.warn('FoundersLine init warning:', err);
   }
@@ -8573,6 +8573,14 @@ function animate(now){
       grounded: _aaaGrounded,
       inVehicle: Boolean(drivingEnt),
     });
+    if (_initWorldId === 'aethergate_frontier' && window.__cereFoundersLine && typeof window.__cereFoundersLine.update === 'function') {
+      window.__cereFoundersLine.update(dt, tSec, {
+        x: drivingEnt ? drivingEnt.x : playerX,
+        y: drivingEnt ? drivingEnt.y : playerY,
+        z: drivingEnt ? drivingEnt.z : playerZ,
+        yaw: drivingEnt ? drivingEnt.rotY : playerRotY,
+      });
+    }
   }
 
   // Dynamic 4-state BGM altitude/combat switching for neon_harbor

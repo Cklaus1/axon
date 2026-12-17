@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CereWorld WorldBench v4.8 — 55-Gate / 72-Dimension Unified Executive Runner.
+"""CereWorld WorldBench v4.9 — 56-Gate / 73-Dimension Unified Executive Runner.
 
 Unifies WorldBench v2 (Gates 1-8), WorldBench v3 (Gates 9-17), the 6-head neural
 critic suite (Gate 18), the craft/soak/security suite (Gates 19-31), the
@@ -151,13 +151,15 @@ DIM_LABELS: dict[int, str] = {
     71: "top100_realworld_3d_qa_combat_bbox",
     # Dim 72: Gate 55 — v4.8 Next Top-200 AAA world QA issues
     72: "next_top200_aaa_qa_issues",
+    # Dim 73: Gate 56 — v4.9 Bible <-> World Parity & Story-to-Map Alignment
+    73: "bible_world_parity_story_map_alignment",
 }
 
 PILLARS: dict[str, list[int]] = {
     "graphics_visual_craft": [1, 2, 3, 11, 12, 13],
     "audio_music_foley_voice": [9, 17, 18, 30, 50],
     "gameplay_l1_10_economy_ux": [4, 7, 8, 10, 19, 20, 25, 26, 27],
-    "narrative_dialogue_consequence": [5, 6, 16, 21, 33],
+    "narrative_dialogue_consequence": [5, 6, 16, 21, 33, 73],
     "beyond_aaa_ai_rsi": [14, 15, 22, 23, 24],
     "world_creator_flexibility": [28],
     "neural_6head_critics": [29, 31, 32, 34],
@@ -223,6 +225,7 @@ GATE_META: list[dict[str, Any]] = [
     {"gate": 53, "name": "aaa_map_topology_pacing_sightlines_v46", "suite": "v4.6", "dims": [70]},
     {"gate": 54, "name": "top100_realworld_3d_qa_combat_bbox_v47", "suite": "v4.7", "dims": [71]},
     {"gate": 55, "name": "next_top200_aaa_qa_issues_v48", "suite": "v4.8", "dims": [72]},
+    {"gate": 56, "name": "bible_world_parity_story_map_alignment_v49", "suite": "v4.9", "dims": [73]},
 ]
 
 # Per-gate result key -> per-world dim key in each sub-suite's payload.
@@ -283,6 +286,7 @@ V3_GATE_DIM_KEYS: dict[str, dict[int, str]] = {
     "gate_53": {70: "dim70_aaa_map_topology_pacing_sightlines"},
     "gate_54": {71: "dim71_top100_qa_score"},
     "gate_55": {72: "dim72_next_top200_qa_score"},
+    "gate_56": {73: "dim73_bible_world_parity_score"},
 }
 
 # Per-gate result key -> aggregate "mean_dimNN" key used when a sub-suite reports
@@ -313,6 +317,7 @@ GATE_MEAN_KEYS: dict[str, int] = {
     "gate_53": 70,
     "gate_54": 71,
     "gate_55": 72,
+    "gate_56": 73,
 }
 
 # Gate pass fields per suite shape.
@@ -617,6 +622,15 @@ def _run_v3_gates(
     except Exception as exc:  # noqa: BLE001 - degrade gracefully
         results["gates"]["gate_55"] = {
             "gate": 55, "skipped": True, "error": str(exc),
+            "per_world": {w: {} for w in worlds}, "honest_gaps": [],
+        }
+
+    try:
+        import cereworld_worldbench_gate56_bible_parity as bp56
+        results["gates"]["gate_56"] = bp56.run_gate56_audit(worlds=bp56.ALL_8_WORLDS, write_json=True)
+    except Exception as exc:  # noqa: BLE001 - degrade gracefully
+        results["gates"]["gate_56"] = {
+            "gate": 56, "skipped": True, "error": str(exc),
             "per_world": {w: {} for w in worlds}, "honest_gaps": [],
         }
 
@@ -2023,6 +2037,18 @@ def _run_self_test(out_dir: Path) -> int:
         },
         "honest_gaps": ["gate_55_global_gap"],
     }
+    fake_gates["gate_56"] = {
+        "gate": 56,
+        "gate_pass": True,
+        "per_world": {
+            wid: {
+                "dim73_bible_world_parity_score": 100.0,
+                "honest_gaps": ["gate_56_gap_for_" + wid],
+            }
+            for wid in ALL_WORLDS
+        },
+        "honest_gaps": ["gate_56_global_gap"],
+    }
     fake_v3 = {"ok": True, "gates": fake_gates, "models": {
         "liveops_offer_fatigue_head.pt": {
             "val_roc_auc": 0.95, "val_acc": 0.92, "path": "/models/liveops_offer_fatigue_head.pt",
@@ -2155,7 +2181,7 @@ def _run_self_test(out_dir: Path) -> int:
     assert "Model #11 Human-ToM Mind Core" in md
     assert "# CereWorld WorldBench v4.8" in md
     assert "## 11-Pillar Summary" in md
-    assert "## 55-Gate PASS / FAIL Table" in md
+    assert f"## {len(GATE_META)}-Gate PASS / FAIL Table" in md
     assert "aaa_content_depth_and_craft_ceiling_v36" in md
     assert "progression_pacing_and_zero_dead_levels_v36" in md
     assert "ethical_lootbox_rarity_and_compliance_v36" in md
