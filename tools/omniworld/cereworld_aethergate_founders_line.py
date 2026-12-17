@@ -1972,10 +1972,12 @@ export function initAethergateFoundersLine(ctx) {{
   exitRoomBtn.style.cssText = 'display:none;position:fixed;top:18px;left:50%;transform:translateX(-50%);z-index:96;padding:8px 16px;border-radius:10px;background:rgba(16,22,34,0.92);border:1px solid rgba(212,175,95,0.8);color:#f8e9c8;font:700 13px system-ui,sans-serif;cursor:pointer;backdrop-filter:blur(8px);';
   document.body.appendChild(exitRoomBtn);
 
-  function buildWalkInRoom3D(interiorId) {{
+  function buildWalkInRoom3D(interiorId, extraMeta) {{
     while (interiorStage.children.length) interiorStage.remove(interiorStage.children[0]);
     sluiceWheelMesh = null;
-    const inter = FOUNDERS_INTERIORS.find(x => x.interior_id === interiorId) || FOUNDERS_INTERIORS[0];
+    const inter = extraMeta || FOUNDERS_INTERIORS.find(x => x.interior_id === interiorId) || {{
+      interior_id: interiorId, name: interiorId, sightline_window: 'Stone chamber overlooks the surrounding Aethergate watershed.'
+    }};
     // Floor, 3 walls + sightline window opening on north wall (-Z)
     const floor = new THREE.Mesh(new THREE.BoxGeometry(10, 0.3, 10), darkStoneMat);
     floor.position.y = -0.15;
@@ -2021,8 +2023,23 @@ export function initAethergateFoundersLine(ctx) {{
     return inter;
   }}
 
-  async function enterWalkInRoom3D(interiorId) {{
-    const inter = buildWalkInRoom3D(interiorId);
+  async function zoneApiAction(payload) {{
+    try {{
+      const r = await fetch('/v1/cereworld/aethergate/zones/action', {{
+        method: 'POST',
+        headers: {{ 'Content-Type': 'application/json' }},
+        body: JSON.stringify(payload),
+      }});
+      if (!r.ok) return {{ ok: false, error: `HTTP ${{r.status}}` }};
+      return await r.json();
+    }} catch (err) {{
+      return {{ ok: false, error: String(err) }};
+    }}
+  }}
+
+  async function enterWalkInRoom3D(interiorId, extraMeta) {{
+    if (!interiorId && !extraMeta) return {{ ok: false, error: 'interior_id required' }};
+    const inter = buildWalkInRoom3D(interiorId, extraMeta);
     activeInteriorId = inter.interior_id;
     interiorStage.visible = true;
     if (camera) {{
@@ -2030,10 +2047,13 @@ export function initAethergateFoundersLine(ctx) {{
       camera.position.set(0, 44.0, 4.2);
       camera.lookAt(0, 43.2, -2.2);
     }}
-    exitRoomBtn.textContent = `🚪 Exit ${{inter.name}} → Return to Valley`;
+    exitRoomBtn.textContent = `🚪 Exit ${{inter.name}} → Return to Zone`;
     exitRoomBtn.style.display = 'block';
-    const res = await apiAction({{ action: 'enter_interior', interior_id: inter.interior_id }});
-    showVisualSoundRadar(`Inside ${{inter.name}} — Sightline: ${{inter.sightline_window}}`);
+    const isZone24 = String(inter.interior_id || '').startsWith('int_z');
+    const res = isZone24
+      ? await zoneApiAction({{ action: 'enter_zone_interior', interior_id: inter.interior_id }})
+      : await apiAction({{ action: 'enter_interior', interior_id: inter.interior_id }});
+    showVisualSoundRadar(`Inside ${{inter.name}} — Sightline: ${{inter.sightline_window || 'Watershed view'}}`);
     const banter = SABLE_BANTER.find(b => b.zone_or_event === inter.interior_id);
     if (banter) speakCompanionBanter(banter);
     await refreshState();
@@ -2162,6 +2182,23 @@ export function initAethergateFoundersLine(ctx) {{
         await fastTravelToWaystone(hit.userData.waystoneId);
       }} else if (k === 'founders_zone_gate') {{
         await travelToZone(hit.userData.toZone);
+      }} else if (k === 'founders_zone_clue') {{
+        const res = await zoneApiAction({{ action: 'discover_zone_clue', clue_id: hit.userData.clueId }});
+        showVisualSoundRadar(res.ok ? `Clue Logged: ${{res.clue?.name || hit.userData.clueId}}` : (res.error || 'Clue error'));
+      }} else if (k === 'founders_zone_interior') {{
+        await enterWalkInRoom3D(hit.userData.interiorId, hit.userData.interiorMeta);
+      }} else if (k === 'founders_zone_waystone') {{
+        const [wx, , wz] = hit.userData.pos || [0, 0, 0];
+        if (typeof teleportPlayer === 'function') teleportPlayer(wx, wz + 2.2);
+        showVisualSoundRadar(`🧭 Waystone: ${{hit.userData.label}}`);
+      }} else if (k === 'founders_zone_boss') {{
+        await fightBossStep(hit.userData.bossId, 'heavy_strike');
+      }} else if (k === 'founders_zone_npc') {{
+        const r = await zoneApiAction({{ action: 'talk_zone_npc', figure_id: hit.userData.figureId, player_line: 'What is happening here?' }});
+        if (r.ok && r.reply) {{
+          showVisualSoundRadar(`${{r.npc_name}}: ${{r.reply.slice(0, 92)}}`);
+          playNpcVoice(hit.userData.figureId, r.reply);
+        }}
       }} else if (k === 'companion_sable') {{
         const b = SABLE_BANTER[Math.floor(Math.random() * SABLE_BANTER.length)];
         speakCompanionBanter(b);
@@ -2544,12 +2581,36 @@ export function initAethergateFoundersLine(ctx) {{
   }};
   document.addEventListener('keydown', onKeyDownSable);
 
-  // Phase 4: Seamless Zero-Reload 3D Zone Gate Streaming (4 Zones = 2.59 km²)
+  // Phase 4: Seamless Zero-Reload 3D Zone Gate Streaming (4 Zones = 2.59 km²) + Live 12-Boss HP/Stagger HUD
   let activeZoneId = 'zone_1_valley';
   let zoneAtlasCache = null;
+  let streamedInteractives = [];
   const streamedZoneGroup = new THREE.Group();
   streamedZoneGroup.name = 'AethergateStreamedZoneStage';
   root.add(streamedZoneGroup);
+
+  const bossHud = document.createElement('div');
+  bossHud.id = 'foundersBossHud';
+  bossHud.style.cssText = 'display:none;position:fixed;top:66px;left:50%;transform:translateX(-50%);min-width:340px;z-index:89;padding:8px 14px;border-radius:10px;background:rgba(18,10,14,0.92);border:1px solid rgba(239,68,68,0.65);color:#fee2e2;font:600 12px system-ui,sans-serif;backdrop-filter:blur(8px);';
+  document.body.appendChild(bossHud);
+
+  async function fightBossStep(bossId, move = 'light_combo') {{
+    const res = await zoneApiAction({{ action: 'boss_combat_step', boss_id: bossId, move }});
+    if (res.ok && res.combat) {{
+      const c = res.combat;
+      if (res.hit_stop_ms > 0) hitStopUntil = performance.now() + res.hit_stop_ms;
+      adaptiveScore.setCombatIntensity(c.defeated ? 0.0 : (c.phase >= 2 ? 0.95 : 0.7));
+      bossHud.style.display = 'block';
+      const stagPct = Math.round((c.stagger / Math.max(1, c.stagger_max)) * 100);
+      bossHud.textContent = c.defeated
+        ? `🏆 DEFEATED: ${{c.name}} (${{c.turns}} turns, ${{c.sable_hammers}} Sable Hammers)`
+        : `⚔️ ${{c.name}} [Phase ${{c.phase}}/${{c.max_phases}}] · HP ${{c.hp}}/${{c.max_hp}} · Stagger ${{stagPct}}%${{c.staggered_window ? ' · ⚡ STAGGERED 2.0× FINISHER!' : ''}}`;
+      if (res.sable_callout && (move === 'sable_hammer_q' || c.staggered_window || c.defeated)) {{
+        showVisualSoundRadar(`⚔️ ${{c.name}}: ${{res.sable_callout}}`, !c.defeated);
+      }}
+    }}
+    return res;
+  }}
 
   const ZONE_GATE_SPECS = [
     {{ gate_id: 'gate_valley_to_cisterns', to_zone: 'zone_2_sunken_cisterns', label: 'Enter Zone 2: The Sunken Cisterns (0.64 km²)', pos: [26, 0, 14], color: 0x22b8cf }},
@@ -2579,15 +2640,33 @@ export function initAethergateFoundersLine(ctx) {{
   }}
   fetchZoneAtlas();
 
+  function _clearStreamedInteractives() {{
+    for (const obj of streamedInteractives) {{
+      const idx = interactives.indexOf(obj);
+      if (idx >= 0) interactives.splice(idx, 1);
+    }}
+    streamedInteractives = [];
+    while (streamedZoneGroup.children.length) {{
+      const ch = streamedZoneGroup.children[0];
+      streamedZoneGroup.remove(ch);
+      if (ch.traverse) {{
+        ch.traverse(n => {{
+          if (n.geometry && n.geometry.dispose) n.geometry.dispose();
+          if (n.material && n.material.dispose) n.material.dispose();
+        }});
+      }}
+    }}
+  }}
+
   function _mountStreamedZoneLandmarks(zoneId, zoneData) {{
-    while (streamedZoneGroup.children.length) streamedZoneGroup.remove(streamedZoneGroup.children[0]);
+    _clearStreamedInteractives();
+    bossHud.style.display = 'none';
     if (zoneId === 'zone_1_valley') {{
       aqueductGroup.visible = true;
       return;
     }}
     aqueductGroup.visible = false;
     if (zoneId === 'zone_2_sunken_cisterns') {{
-      // Subterranean Vaulted Romanesque Cistern Arches + Glowing Violet Tap-17 Aquifer River
       const vaultMat = new THREE.MeshStandardMaterial({{ color: 0x384b57, roughness: 0.88 }});
       const riverMat = new THREE.MeshStandardMaterial({{ color: 0x7b3fff, emissive: 0x5c2ad6, emissiveIntensity: 0.85, roughness: 0.15, transparent: true, opacity: 0.88 }});
       const river = new THREE.Mesh(new THREE.BoxGeometry(10, 0.25, 180), riverMat);
@@ -2599,7 +2678,6 @@ export function initAethergateFoundersLine(ctx) {{
         streamedZoneGroup.add(arch);
       }}
     }} else if (zoneId === 'zone_3_ashen_ridge') {{
-      // Snow-Dusted Basalt Quarry Terraces + 5 Ridge-Horn Watchtowers + Caldera Rim
       const basaltMat = new THREE.MeshStandardMaterial({{ color: 0x454140, roughness: 0.92 }});
       const snowMat = new THREE.MeshStandardMaterial({{ color: 0xe6eef5, roughness: 0.85 }});
       const emberMat = new THREE.MeshStandardMaterial({{ color: 0xff5a1f, emissive: 0xd93800, emissiveIntensity: 1.3 }});
@@ -2615,7 +2693,6 @@ export function initAethergateFoundersLine(ctx) {{
       caldera.position.set(12, 0.5, -124);
       streamedZoneGroup.add(caldera);
     }} else if (zoneId === 'zone_4_highgate_citadel') {{
-      // Golden Tiered Grand Toll Senate Colonnade + Aether Spire Sky-Conduit
       const marbleMat = new THREE.MeshStandardMaterial({{ color: 0xe2d8c5, roughness: 0.52, metalness: 0.14 }});
       const goldMat = new THREE.MeshStandardMaterial({{ color: 0xd4af5f, emissive: 0x6b4c12, emissiveIntensity: 0.45, roughness: 0.25, metalness: 0.85 }});
       for (let i = 0; i < 10; i++) {{
@@ -2628,17 +2705,59 @@ export function initAethergateFoundersLine(ctx) {{
       spireCrown.position.set(0, 17, -112);
       streamedZoneGroup.add(spireCrown);
     }}
-    // Mount return-to-valley Zone Gate + zone bosses & clue beacons
+    const _regStreamed = (obj) => {{ streamedZoneGroup.add(obj); streamedInteractives.push(obj); interactives.push(obj); }};
+    // Clickable return-to-valley Zone Gate
     const retMat = new THREE.MeshStandardMaterial({{ color: 0x74c0fc, emissive: 0x339af0, emissiveIntensity: 0.8 }});
     const retRing = new THREE.Mesh(new THREE.TorusGeometry(2.0, 0.2, 10, 24), retMat);
-    retRing.position.set(0, 2.2, 26);
-    retRing.userData = {{ kind: 'founders_zone_gate', toZone: 'zone_1_valley', label: 'Return to Zone 1: Aethergate Valley', mesh: retRing }};
-    streamedZoneGroup.add(retRing);
+    retRing.position.set(0, 2.2, 26); retRing.userData.baseEmissive = 0.8;
+    const retGrp = new THREE.Group(); retGrp.add(retRing);
+    retGrp.userData = {{ kind: 'founders_zone_gate', toZone: 'zone_1_valley', label: 'Return to Zone 1: Aethergate Valley', mesh: retRing }};
+    _regStreamed(retGrp);
+    // Clickable Zone Clues, Walk-In 3D Rooms, Waystones, Bosses & Principal NPCs
+    for (const clue of (zoneData?.clues || [])) {{
+      const [cx, , cz] = clue.pos || [0, 0, -20];
+      const mat = new THREE.MeshStandardMaterial({{ color: 0x8f5cff, emissive: 0x6c2bd9, emissiveIntensity: 1.0 }});
+      const m = new THREE.Mesh(new THREE.BoxGeometry(0.65, 0.55, 0.65), mat);
+      m.position.y = 0.35; m.userData.baseEmissive = 1.0;
+      const g = new THREE.Group(); g.position.set(cx, 0, cz); g.add(m);
+      g.userData = {{ kind: 'founders_zone_clue', clueId: clue.clue_id, label: `Inspect Clue #${{clue.num}}: ${{clue.name}}`, mesh: m }};
+      _regStreamed(g);
+    }}
+    for (const inter of (zoneData?.interiors || [])) {{
+      const [ix, , iz] = inter.pos || [10, 0, -20];
+      const mat = new THREE.MeshStandardMaterial({{ color: 0xd4af5f, emissive: 0x6b4c12, emissiveIntensity: 0.5 }});
+      const m = new THREE.Mesh(new THREE.TorusGeometry(1.18, 0.15, 8, 18, Math.PI), mat);
+      m.position.y = 1.15; m.userData.baseEmissive = 0.5;
+      const g = new THREE.Group(); g.position.set(ix, 0, iz); g.add(m);
+      g.userData = {{ kind: 'founders_zone_interior', interiorId: inter.interior_id, interiorMeta: inter, label: `Walk Inside: ${{inter.name}}`, mesh: m }};
+      _regStreamed(g);
+    }}
+    for (const ws of (zoneData?.waystones || [])) {{
+      const [wx, , wz] = ws.pos || [0, 0, 0];
+      const mat = new THREE.MeshStandardMaterial({{ color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 0.6 }});
+      const m = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.36, 3.2, 6), mat);
+      m.position.y = 1.6; m.userData.baseEmissive = 0.6;
+      const g = new THREE.Group(); g.position.set(wx, 0, wz); g.add(m);
+      g.userData = {{ kind: 'founders_zone_waystone', pos: ws.pos, label: `Waystone: ${{ws.name}}`, mesh: m }};
+      _regStreamed(g);
+    }}
     for (const boss of (zoneData?.bosses || [])) {{
       const [bx, , bz] = boss.pos || [0, 0, -40];
-      const bm = new THREE.Mesh(new THREE.OctahedronGeometry(1.65, 0), new THREE.MeshStandardMaterial({{ color: 0xb91c1c, emissive: 0x7f1d1d, emissiveIntensity: 0.65 }}));
-      bm.position.set(bx, 1.9, bz);
-      streamedZoneGroup.add(bm);
+      const mat = new THREE.MeshStandardMaterial({{ color: 0xb91c1c, emissive: 0x7f1d1d, emissiveIntensity: 0.75 }});
+      const m = new THREE.Mesh(new THREE.OctahedronGeometry(1.65, 0), mat);
+      m.position.y = 1.9; m.userData.baseEmissive = 0.75;
+      const g = new THREE.Group(); g.position.set(bx, 0, bz); g.add(m);
+      g.userData = {{ kind: 'founders_zone_boss', bossId: boss.boss_id, label: `Fight Boss (Lv.${{boss.level}}): ${{boss.name}}`, mesh: m }};
+      _regStreamed(g);
+    }}
+    for (const npc of (zoneData?.npcs || []).slice(0, 5)) {{
+      const [nx, , nz] = npc.pos || [0, 0, -15];
+      const mat = new THREE.MeshStandardMaterial({{ color: 0xeab308, emissive: 0x713f12, emissiveIntensity: 0.4 }});
+      const m = new THREE.Mesh(new THREE.CapsuleGeometry(0.32, 1.05, 4, 8), mat);
+      m.position.y = 0.9; m.userData.baseEmissive = 0.4;
+      const g = new THREE.Group(); g.position.set(nx, 0, nz); g.add(m);
+      g.userData = {{ kind: 'founders_zone_npc', figureId: npc.figure_id, label: `Talk to ${{npc.name}} (${{npc.role}})`, mesh: m }};
+      _regStreamed(g);
     }}
   }}
 
@@ -2797,6 +2916,7 @@ export function initAethergateFoundersLine(ctx) {{
     setCombatIntensity: (lvl) => adaptiveScore.setCombatIntensity(lvl),
     toggleAdaptiveScore: () => adaptiveScore.toggle(),
     travelToZone,
+    fightBossStep,
     getActiveZone: () => activeZoneId,
     getZoneAtlas: () => zoneAtlasCache,
   }};

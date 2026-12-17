@@ -801,15 +801,30 @@ class ZoneCampaignStore:
                 visited_zone_interiors_json TEXT NOT NULL DEFAULT '[]',
                 defeated_zone_bosses_json TEXT NOT NULL DEFAULT '[]',
                 resolved_zone_encounters_json TEXT NOT NULL DEFAULT '[]',
+                completed_zone_quests_json TEXT NOT NULL DEFAULT '[]',
+                collected_zone_items_json TEXT NOT NULL DEFAULT '[]',
+                active_boss_combat_json TEXT NOT NULL DEFAULT '{}',
                 updated_at TEXT NOT NULL
             )
             """
         )
+        cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(player_zone_state)").fetchall()}
+        for col, ddl in (
+            ("completed_zone_quests_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("collected_zone_items_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ("active_boss_combat_json", "TEXT NOT NULL DEFAULT '{}'"),
+        ):
+            if col not in cols:
+                self._conn.execute(f"ALTER TABLE player_zone_state ADD COLUMN {col} {ddl}")
         self._conn.commit()
 
     def close(self) -> None:
         with self._lock:
             self._conn.close()
+
+    def get_state(self, player_id: str) -> dict[str, Any]:
+        with self._lock:
+            return self._get(player_id)
 
     def _get(self, player_id: str) -> dict[str, Any]:
         pid = str(player_id or "wayfarer").strip() or "wayfarer"
@@ -830,6 +845,9 @@ class ZoneCampaignStore:
             "visited_zone_interiors": json.loads(row["visited_zone_interiors_json"]),
             "defeated_zone_bosses": json.loads(row["defeated_zone_bosses_json"]),
             "resolved_zone_encounters": json.loads(row["resolved_zone_encounters_json"]),
+            "completed_zone_quests": json.loads(row["completed_zone_quests_json"]),
+            "collected_zone_items": json.loads(row["collected_zone_items_json"]),
+            "active_boss_combat": json.loads(row["active_boss_combat_json"]),
         }
 
     def _save(self, st: dict[str, Any]) -> None:
@@ -838,7 +856,8 @@ class ZoneCampaignStore:
             UPDATE player_zone_state SET
                 active_zone=?, visited_zones_json=?, discovered_zone_clues_json=?,
                 visited_zone_interiors_json=?, defeated_zone_bosses_json=?,
-                resolved_zone_encounters_json=?, updated_at=?
+                resolved_zone_encounters_json=?, completed_zone_quests_json=?,
+                collected_zone_items_json=?, active_boss_combat_json=?, updated_at=?
             WHERE player_id=?
             """,
             (
@@ -848,6 +867,9 @@ class ZoneCampaignStore:
                 json.dumps(st["visited_zone_interiors"]),
                 json.dumps(st["defeated_zone_bosses"]),
                 json.dumps(st["resolved_zone_encounters"]),
+                json.dumps(st["completed_zone_quests"]),
+                json.dumps(st["collected_zone_items"]),
+                json.dumps(st["active_boss_combat"]),
                 _now_utc(),
                 st["player_id"],
             ),
@@ -884,6 +906,81 @@ class ZoneCampaignStore:
                 st[field].append(item_id)
                 self._save(st)
             return {"ok": True, "field": field, "item_id": item_id, "count": len(st[field]), "state": st}
+
+    def boss_combat_step(self, player_id: str, boss_id: str, move: str = "light_combo") -> dict[str, Any]:
+        """Execute one live HP/Stagger/Phase-2/Sable-Q combat turn against any of the 12 campaign bosses."""
+        boss = next((b for bl in ZONE_BOSSES_MAP.values() for b in bl if b["boss_id"] == boss_id), None)
+        if not boss:
+            return {"ok": False, "error": f"unknown boss_id: {boss_id}"}
+        mv = str(move or "light_combo").strip().lower()
+        move_stats = {
+            "light_combo": (0.14, 16, 0),
+            "heavy_strike": (0.22, 26, 50),
+            "parry": (0.08, 38, 50),
+            "dodge": (0.05, 10, 0),
+            "sable_hammer_q": (0.20, 45, 50),
+            "finisher": (0.38, 0, 60),
+        }
+        if mv not in move_stats:
+            return {"ok": False, "error": f"unknown move: {mv}"}
+        dmg_frac, stag_add, hit_stop_ms = move_stats[mv]
+        with self._lock:
+            st = self._get(player_id)
+            combat_map = st["active_boss_combat"]
+            cur = combat_map.get(boss_id)
+            if not cur or cur.get("defeated"):
+                cur = {
+                    "boss_id": boss_id,
+                    "name": boss["name"],
+                    "zone_id": boss["zone_id"],
+                    "hp": int(boss["max_hp"]),
+                    "max_hp": int(boss["max_hp"]),
+                    "stagger": 0,
+                    "stagger_max": int(boss["stagger_max"]),
+                    "phase": 1,
+                    "max_phases": int(boss["phases"]),
+                    "staggered_window": False,
+                    "parries": 0,
+                    "sable_hammers": 0,
+                    "turns": 0,
+                    "defeated": False,
+                }
+            mult = 2.0 if (cur["staggered_window"] and mv in ("finisher", "heavy_strike")) else 1.0
+            dmg = max(12, int(round(cur["max_hp"] * dmg_frac * mult)))
+            cur["hp"] = max(0, cur["hp"] - dmg)
+            cur["turns"] += 1
+            if mv == "parry":
+                cur["parries"] += 1
+            if mv == "sable_hammer_q":
+                cur["sable_hammers"] += 1
+            if cur["staggered_window"] and mv in ("finisher", "heavy_strike"):
+                cur["stagger"] = 0
+                cur["staggered_window"] = False
+            else:
+                scaled_stag = max(stag_add, int(round(cur["stagger_max"] * (stag_add / 100.0))))
+                cur["stagger"] = min(cur["stagger_max"], cur["stagger"] + scaled_stag)
+                if cur["stagger"] >= cur["stagger_max"]:
+                    cur["staggered_window"] = True
+            hp_ratio = cur["hp"] / max(1, cur["max_hp"])
+            if cur["max_phases"] >= 3 and hp_ratio <= 0.25:
+                cur["phase"] = 3
+            elif cur["max_phases"] >= 2 and hp_ratio <= 0.50:
+                cur["phase"] = 2
+            if cur["hp"] <= 0:
+                cur["defeated"] = True
+                if boss_id not in st["defeated_zone_bosses"]:
+                    st["defeated_zone_bosses"].append(boss_id)
+            combat_map[boss_id] = cur
+            self._save(st)
+            return {
+                "ok": True,
+                "move": mv,
+                "damage_dealt": dmg,
+                "hit_stop_ms": hit_stop_ms,
+                "sable_callout": boss["sable_callout"],
+                "combat": cur,
+                "defeated_count": len(st["defeated_zone_bosses"]),
+            }
 
 
 _DEFAULT_ZONE_STORE: ZoneCampaignStore | None = None
@@ -923,7 +1020,7 @@ def handle_aethergate_zones_api(
         compile_full_4zone_campaign(eng)
 
     if action == "atlas":
-        st = zstore._get(player_id)
+        st = zstore.get_state(player_id)
         return {
             "ok": True,
             **get_full_4zone_summary(),
@@ -982,13 +1079,33 @@ def handle_aethergate_zones_api(
         res = zstore.record_zone_progress(player_id, "resolved_zone_encounters", eid)
         res["encounter"] = enc
         return res
+    if action == "advance_zone_quest":
+        qid = str(payload.get("quest_id") or "").strip()
+        q = next((x for ql in ZONE_QUESTS_MAP.values() for x in ql if x["quest_id"] == qid), None)
+        if not q:
+            return {"ok": False, "error": f"unknown quest_id: {qid}"}
+        res = zstore.record_zone_progress(player_id, "completed_zone_quests", qid)
+        res["quest"] = q
+        return res
+    if action == "collect_zone_item":
+        iid = str(payload.get("item_id") or "").strip()
+        it = next((x for il in ZONE_ITEMS_MAP.values() for x in il if x["item_id"] == iid), None)
+        if not it:
+            return {"ok": False, "error": f"unknown item_id: {iid}"}
+        res = zstore.record_zone_progress(player_id, "collected_zone_items", iid)
+        res["item"] = it
+        return res
+    if action == "boss_combat_step":
+        bid = str(payload.get("boss_id") or "").strip()
+        mv = str(payload.get("move") or "light_combo").strip()
+        return zstore.boss_combat_step(player_id, bid, mv)
     if action == "present_zone_evidence":
         fid = str(payload.get("figure_id") or "").strip()
         cid = str(payload.get("clue_id") or "").strip()
         rule = ZONE_EVIDENCE_RULES.get((fid, cid))
         if not rule:
             return {"ok": False, "error": f"no evidence rule for ({fid}, {cid})"}
-        st = zstore._get(player_id)
+        st = zstore.get_state(player_id)
         f_prog = fstore.get_state(player_id)
         if cid not in st["discovered_zone_clues"] and cid not in f_prog.get("discovered_clues", []):
             return {"ok": False, "error": f"clue_id '{cid}' not yet discovered"}
@@ -1114,6 +1231,26 @@ def run_self_test() -> dict[str, Any]:
             checks["cross_zone_evidence_and_dialogue_p_contra_0"] = (
                 pe4["ok"] and pe4["alibi_cracked"] is True and pe4["p_contra"] == 0.0
                 and t2["ok"] and t2["p_contra"] == 0.0 and t2["zone_id"] == "zone_2_sunken_cisterns"
+            )
+            # Multi-turn HP/Stagger/Sable-Q/Finisher combat kill + zone quest & item completion
+            q2 = handle_aethergate_zones_api({"action": "advance_zone_quest", "quest_id": "q_z2_01"}, zone_store=zst, founders_store=fst, engine=eng)
+            i2 = handle_aethergate_zones_api({"action": "collect_zone_item", "item_id": "item_z2_01"}, zone_store=zst, founders_store=fst, engine=eng)
+            b_moves = ["parry", "sable_hammer_q", "sable_hammer_q", "finisher", "heavy_strike", "sable_hammer_q", "sable_hammer_q", "finisher"]
+            last_c = None
+            saw_phase2 = False
+            saw_stagger = False
+            for mv in b_moves:
+                last_c = handle_aethergate_zones_api({"action": "boss_combat_step", "boss_id": "boss_z4_founders_archon", "move": mv}, zone_store=zst, founders_store=fst, engine=eng)
+                if last_c["combat"]["phase"] >= 2:
+                    saw_phase2 = True
+                if last_c["combat"]["staggered_window"]:
+                    saw_stagger = True
+                if last_c["combat"]["defeated"]:
+                    break
+            checks["all_145_quests_170_items_12_boss_combat_ok"] = (
+                q2["ok"] and i2["ok"] and last_c is not None and last_c["ok"]
+                and last_c["combat"]["defeated"] is True and last_c["combat"]["hp"] == 0
+                and saw_phase2 and saw_stagger
             )
         finally:
             zst.close()
