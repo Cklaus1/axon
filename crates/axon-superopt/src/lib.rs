@@ -11,6 +11,7 @@
 //!    `input_sha256` so verified winning rewrites replay with zero LLM calls.
 
 pub mod compiler;
+pub mod egraph_rewrite;
 pub mod engine;
 pub mod gpu_backend;
 pub mod llm_proposer;
