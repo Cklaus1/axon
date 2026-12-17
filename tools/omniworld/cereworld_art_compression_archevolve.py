@@ -547,6 +547,72 @@ def _mutate_genome(base: Dict[str, Any], rng: random.Random) -> Dict[str, Any]:
     return g
 
 
+class SurrogateParetoPrefilter:
+    """Promoted ArchUpgradeBench degree-2 Ridge surrogate pre-filtering codec mutations (<1 ms)."""
+
+    _MODE_MAP: Dict[str, float] = {"etc1s_all": 0.0, "uastc_hero_etc1s_prop": 0.5, "uastc_all": 1.0}
+
+    def __init__(self, ridge_alpha: float = 1e-2) -> None:
+        self.ridge_alpha = float(ridge_alpha)
+        self._w_fit: Optional[np.ndarray] = None
+        self._w_ssim: Optional[np.ndarray] = None
+        self._w_snr: Optional[np.ndarray] = None
+
+    @classmethod
+    def featurize(cls, genome: Dict[str, Any]) -> np.ndarray:
+        vals = np.array([
+            float(genome.get("meshopt_quant_bits", 14)) / 16.0,
+            float(genome.get("ktx2_etc1s_q", 144)) / 255.0,
+            float(genome.get("ktx2_uastc_level", 2)) / 4.0,
+            float(genome.get("opus_bgm_kbps", 96)) / 128.0,
+            float(genome.get("opus_sfx_kbps", 48)) / 64.0,
+            float(genome.get("avif_q", 62)) / 100.0,
+            float(genome.get("webp_q", 82)) / 100.0,
+            float(genome.get("video_crf", 25)) / 32.0,
+            cls._MODE_MAP.get(str(genome.get("ktx2_mode", "uastc_hero_etc1s_prop")), 0.5),
+        ], dtype=np.float64)
+        # Bias + linear + diagonal quadratic terms (19 features, fast closed-form Ridge)
+        return np.concatenate([np.ones(1, dtype=np.float64), vals, vals * vals])
+
+    def _fit_ridge(self, X: np.ndarray, y: np.ndarray) -> np.ndarray:
+        eye = np.eye(X.shape[1], dtype=np.float64)
+        eye[0, 0] = 0.0
+        return np.linalg.solve(X.T @ X + self.ridge_alpha * eye, X.T @ y)
+
+    def fit(self, evaluated: Sequence[Dict[str, Any]]) -> bool:
+        if len(evaluated) < 6:
+            return False
+        X = np.stack([self.featurize(e["genome"]) for e in evaluated], axis=0)
+        y_fit = np.array([float(e["fitness"]) for e in evaluated], dtype=np.float64)
+        y_ssim = np.array([float(e["img_ssim"]) for e in evaluated], dtype=np.float64)
+        y_snr = np.array([float(e["aud_snr_db"]) for e in evaluated], dtype=np.float64)
+        self._w_fit = self._fit_ridge(X, y_fit)
+        self._w_ssim = self._fit_ridge(X, y_ssim)
+        self._w_snr = self._fit_ridge(X, y_snr)
+        return True
+
+    def predict(self, genome: Dict[str, Any]) -> Dict[str, float]:
+        if self._w_fit is None or self._w_ssim is None or self._w_snr is None:
+            return {"fitness": 0.0, "img_ssim": 0.98, "aud_snr_db": 30.0}
+        f = self.featurize(genome)
+        return {
+            "fitness": float(f @ self._w_fit),
+            "img_ssim": float(f @ self._w_ssim),
+            "aud_snr_db": float(f @ self._w_snr),
+        }
+
+    def rank_candidates(self, candidates: Sequence[Dict[str, Any]], top_k: int) -> List[Dict[str, Any]]:
+        if self._w_fit is None or not candidates:
+            return list(candidates[:top_k])
+        scored = []
+        for g in candidates:
+            pred = self.predict(g)
+            ok = (pred["img_ssim"] >= QUALITY_FLOORS["min_ssim"] - 0.005 and pred["aud_snr_db"] >= QUALITY_FLOORS["min_audio_snr_db"] - 1.0)
+            scored.append((ok, pred["fitness"], g))
+        scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
+        return [t[2] for t in scored[:top_k]]
+
+
 def evolve_art_compression_pareto(
     *,
     media_dir: Path = DEFAULT_MEDIA_DIR,
@@ -554,6 +620,7 @@ def evolve_art_compression_pareto(
     generations: int = 4,
     pop_size: int = 8,
     seed: int = 20261215,
+    use_surrogate: bool = True,
 ) -> Dict[str, Any]:
     """Run ArchEvolve art_compression evolutionary search over real codec probes."""
     t0 = time.perf_counter()
@@ -584,6 +651,8 @@ def evolve_art_compression_pareto(
         eval_cache: Dict[str, Dict[str, Any]] = {}
         history: List[Dict[str, Any]] = []
         all_evals: List[Dict[str, Any]] = []
+        surrogate = SurrogateParetoPrefilter()
+        surrogate_screened = 0
 
         for gen in range(1, generations + 1):
             gen_results: List[Dict[str, Any]] = []
@@ -605,11 +674,18 @@ def evolve_art_compression_pareto(
                 "best_aud_snr_db": best_g["aud_snr_db"],
                 "feasible_count": sum(1 for r in gen_results if r["feasible"]),
             })
-            # Elitism + mutation for next generation
+            # Elitism + surrogate-guided mutation pre-screening for next generation
             elites = [r["genome"] for r in gen_results[:max(2, pop_size // 3)]]
-            next_pop = list(elites)
-            while len(next_pop) < pop_size:
-                next_pop.append(_mutate_genome(rng.choice(elites), rng))
+            need = max(0, pop_size - len(elites))
+            if use_surrogate and len(all_evals) >= 8 and surrogate.fit(all_evals):
+                pool_cands = [_mutate_genome(rng.choice(elites), rng) for _ in range(max(need, need * 3))]
+                surrogate_screened += len(pool_cands)
+                chosen = surrogate.rank_candidates(pool_cands, top_k=need)
+                next_pop = list(elites) + chosen
+            else:
+                next_pop = list(elites)
+                while len(next_pop) < pop_size:
+                    next_pop.append(_mutate_genome(rng.choice(elites), rng))
             population = next_pop
 
     feasible_evals = [e for e in all_evals if e["feasible"]]
@@ -642,6 +718,7 @@ def evolve_art_compression_pareto(
         "generated_utc": _utc_now(),
         "generations": generations,
         "candidates_evaluated": len(all_evals),
+        "surrogate_screened": surrogate_screened,
         "feasible_candidates": len(feasible_evals),
         "quality_floors": QUALITY_FLOORS,
         "codecs": {k: bool(v) for k, v in codecs.items()},
@@ -1088,10 +1165,25 @@ def run_self_test() -> Dict[str, Any]:
         if not checks["nas_archive_sha256_ok"]:
             wrong_acc += 1
 
-        # 3. ArchEvolve Pareto search (2 fast gens)
+        # 3. ArchEvolve Pareto search (2 fast gens) + SurrogateParetoPrefilter unit check
         par = evolve_art_compression_pareto(media_dir=media, out_path=pareto_p, generations=2, pop_size=4, seed=42)
         checks["archevolve_pareto_ok"] = bool(par["winner"]["feasible"] and par["winner"]["img_ssim"] >= 0.96 and par["winner"]["aud_snr_db"] >= 26.0)
         if not checks["archevolve_pareto_ok"]:
+            wrong_acc += 1
+
+        surr = SurrogateParetoPrefilter()
+        rng_s = random.Random(7)
+        synth_evals = []
+        for _ in range(12):
+            g = _mutate_genome(DEFAULT_GENOME, rng_s)
+            fit = 70.0 + 0.25 * (95 - g["webp_q"]) + 0.15 * (128 - g["opus_bgm_kbps"])
+            synth_evals.append({"genome": g, "fitness": fit, "img_ssim": 0.975, "aud_snr_db": 29.0})
+        fitted = surr.fit(synth_evals)
+        ranked = surr.rank_candidates([e["genome"] for e in synth_evals], top_k=3)
+        best_true = max(synth_evals, key=lambda e: e["fitness"])["fitness"]
+        top_ranked_fit = max(surr.predict(g)["fitness"] for g in ranked) if ranked else 0.0
+        checks["surrogate_prefilter_ok"] = bool(fitted and len(ranked) == 3 and abs(top_ranked_fit - best_true) < 5.0)
+        if not checks["surrogate_prefilter_ok"]:
             wrong_acc += 1
 
         # 4. Local browser-native compression pipeline

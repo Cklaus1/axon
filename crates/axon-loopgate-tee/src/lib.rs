@@ -1,4 +1,5 @@
 pub mod config;
+pub mod merkle_gate;
 pub mod proxy;
 pub mod sse;
 pub mod stats;

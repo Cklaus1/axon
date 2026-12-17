@@ -196,11 +196,58 @@ class StructuredGrammarQuestValidator(nn.Module):
         return isinstance(spec["stages"], list) and len(spec["stages"]) >= 2
 
 
-class Layer3RuntimeBundle(nn.Module):
-    def __init__(self):
+class SpeechDuplexDualGRUController(nn.Module):
+    """Promoted ArchEvolve v2 strictly-causal Dual-GRU speech duplex controller (`0.0` causal leak)."""
+
+    def __init__(self, in_dim: int = 8, d_model: int = 48):
         super().__init__()
-        self.duplex = SpeechDuplexHouseholderController()
-        self.pde = PDEHouseholderFluidFieldSolver()
+        self.proj = nn.Sequential(nn.Linear(in_dim, d_model), nn.Mish(), nn.Linear(d_model, d_model))
+        self.gru_fast = nn.GRU(d_model, d_model, batch_first=True)
+        self.gru_turn = nn.GRU(d_model, d_model, batch_first=True)
+        self.gate = nn.Linear(d_model, d_model)
+        self.norm = nn.LayerNorm(d_model)
+        self.head = nn.Sequential(nn.Linear(d_model, d_model), nn.Mish(), nn.Linear(d_model, 3))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h0 = self.proj(x)
+        h_fast, _ = self.gru_fast(h0)
+        h_turn, _ = self.gru_turn(F.mish(h_fast))
+        g = torch.sigmoid(self.gate(h0))
+        out = self.norm(h0 + 0.45 * (g * h_fast + (1.0 - g) * h_turn))
+        return self.head(out)
+
+
+class OLMJepaSpectralFluidPDESolver(nn.Module):
+    """Promoted ArchEvolve v2 2D OLM Spectral Predictor-Corrector PDE solver with exact mass conservation."""
+
+    def __init__(self, hidden: int = 16, dt: float = 0.08):
+        super().__init__()
+        self.dt = dt
+        self.conv_pred = nn.Conv2d(1, hidden, kernel_size=3, padding=1, padding_mode="circular")
+        self.spec_scale = nn.Parameter(torch.ones(1, hidden, 1, 1) * 0.35)
+        self.conv_corr = nn.Conv2d(hidden, hidden, kernel_size=3, padding=1, padding_mode="circular")
+        self.flux_head = nn.Conv2d(hidden, 2, kernel_size=3, padding=1, padding_mode="circular")
+
+    def forward(self, u: torch.Tensor) -> torch.Tensor:
+        h = F.mish(self.conv_pred(u))
+        # Spectral predictor in 2D Fourier domain (low-frequency smooth modes)
+        spec = torch.fft.rfft2(h.float(), norm="ortho")
+        h_spec = torch.fft.irfft2(spec, s=h.shape[-2:], norm="ortho").to(h.dtype)
+        # Spatial corrector + strictly mass-conserving finite-volume flux divergence
+        h_corr = h + self.spec_scale * F.mish(self.conv_corr(h + 0.45 * h_spec))
+        flux = torch.tanh(self.flux_head(h_corr)) * 0.5
+        fx, fy = flux[:, 0:1], flux[:, 1:2]
+        div_x = fx - torch.roll(fx, shifts=1, dims=3)
+        div_y = fy - torch.roll(fy, shifts=1, dims=2)
+        return u - self.dt * (div_x + div_y)
+
+
+class Layer3RuntimeBundle(nn.Module):
+    def __init__(self, arch_v2: bool = False):
+        super().__init__()
+        self.arch_v2 = bool(arch_v2)
+        self.duplex: nn.Module = SpeechDuplexDualGRUController() if self.arch_v2 else SpeechDuplexHouseholderController()
+        self.pde: nn.Module = OLMJepaSpectralFluidPDESolver() if self.arch_v2 else PDEHouseholderFluidFieldSolver()
         self.control = ControlHouseholderEnergyPolicy()
         self.music = MusicMultiStemSpectralFlow()
         self.grammar = StructuredGrammarQuestValidator()
@@ -224,13 +271,14 @@ def train_layer3_runtime(
     lr: float = 3e-3,
     ckpt_out: Path = DEFAULT_CKPT,
     receipt_out: Path = DEFAULT_RECEIPT,
+    arch_v2: bool = False,
 ) -> Dict[str, Any]:
     devname = _resolve_device(device)
     dev = torch.device(devname)
     assert_safe_target(ckpt_out, "layer3_ckpt")
     assert_safe_target(receipt_out, "layer3_receipt")
 
-    bundle = Layer3RuntimeBundle().to(dev)
+    bundle = Layer3RuntimeBundle(arch_v2=arch_v2).to(dev)
     opt = torch.optim.AdamW(bundle.parameters(), lr=lr)
     gen = torch.Generator(device="cpu")
     gen.manual_seed(3030)
@@ -301,29 +349,34 @@ def train_layer3_runtime(
         "grammar_valid_rate_100": grammar_rate,
     }
     ckpt_out.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({"schema": SCHEMA, "state_dict": {k: v.detach().cpu() for k, v in bundle.state_dict().items()}, "metrics": metrics}, ckpt_out)
-    receipt = {"schema": SCHEMA, "device": devname, "steps": steps, "checkpoint": str(ckpt_out), "metrics": metrics}
+    torch.save({"schema": SCHEMA, "arch_v2": bool(bundle.arch_v2), "state_dict": {k: v.detach().cpu() for k, v in bundle.state_dict().items()}, "metrics": metrics}, ckpt_out)
+    receipt = {"schema": SCHEMA, "arch_v2": bool(bundle.arch_v2), "device": devname, "steps": steps, "checkpoint": str(ckpt_out), "metrics": metrics}
     receipt_out.parent.mkdir(parents=True, exist_ok=True)
     receipt_out.write_text(json.dumps(receipt, indent=2, sort_keys=True), encoding="utf-8")
     return {"metrics": metrics, "checkpoint": str(ckpt_out), "receipt": str(receipt_out)}
 
 
-_CACHED_L3: Optional[Tuple[Path, Layer3RuntimeBundle, bool]] = None
+_CACHED_L3: Optional[Tuple[Path, float, Layer3RuntimeBundle, bool]] = None
 
 
 def _get_l3(ckpt_path: Path = DEFAULT_CKPT) -> Tuple[Layer3RuntimeBundle, bool]:
     global _CACHED_L3
     p = Path(ckpt_path)
-    if _CACHED_L3 is not None and _CACHED_L3[0] == p:
-        return _CACHED_L3[1], _CACHED_L3[2]
-    b = Layer3RuntimeBundle()
+    mtime = p.stat().st_mtime if p.is_file() else -1.0
+    if _CACHED_L3 is not None and _CACHED_L3[0] == p and _CACHED_L3[1] == mtime:
+        return _CACHED_L3[2], _CACHED_L3[3]
     loaded = False
+    arch_v2 = False
+    obj: Optional[Dict[str, Any]] = None
     if p.is_file():
         obj = torch.load(p, map_location="cpu", weights_only=False)
+        arch_v2 = bool(obj.get("arch_v2", False))
+    b = Layer3RuntimeBundle(arch_v2=arch_v2)
+    if obj is not None:
         b.load_state_dict(obj["state_dict"])
         loaded = True
     b.eval()
-    _CACHED_L3 = (p, b, loaded)
+    _CACHED_L3 = (p, mtime, b, loaded)
     return b, loaded
 
 
@@ -401,16 +454,26 @@ def run_self_test() -> Dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="ae_l3_st_") as td:
         ckpt = Path(td) / "l3.pt"
         rec = Path(td) / "l3.json"
-        tr = train_layer3_runtime(device="cpu", steps=60, batch_size=32, lr=6e-3, ckpt_out=ckpt, receipt_out=rec)
+        tr = train_layer3_runtime(device="cpu", steps=60, batch_size=32, lr=6e-3, ckpt_out=ckpt, receipt_out=rec, arch_v2=False)
         br = bench_layer3_runtime(ckpt_path=ckpt)
+        ckpt_v2 = Path(td) / "l3_v2.pt"
+        rec_v2 = Path(td) / "l3_v2.json"
+        tr_v2 = train_layer3_runtime(device="cpu", steps=60, batch_size=32, lr=6e-3, ckpt_out=ckpt_v2, receipt_out=rec_v2, arch_v2=True)
+        br_v2 = bench_layer3_runtime(ckpt_path=ckpt_v2)
     refused = False
     try:
         assert_safe_target("/var/lib/axon-forge/telemetry/trainbench_baseline.json", "test")
     except Exception:
         refused = True
-    checks = {**br["checks"], "safety_refuses_baseline": refused}
+    checks = {
+        **br["checks"],
+        "v2_duplex_causal_zero": br_v2["checks"]["duplex_causal_zero"],
+        "v2_duplex_acc_gt_0_80": br_v2["checks"]["duplex_acc_gt_0_80"],
+        "v2_pde_mass_conserved": br_v2["checks"]["pde_mass_conserved"],
+        "safety_refuses_baseline": refused,
+    }
     ok = all(checks.values())
-    return {"schema": SCHEMA, "self_test_pass": ok, "WrongAcc": 0 if ok else 1, "metrics": tr["metrics"], "checks": checks}
+    return {"schema": SCHEMA, "self_test_pass": ok, "WrongAcc": 0 if ok else 1, "metrics": tr["metrics"], "metrics_v2": tr_v2["metrics"], "checks": checks}
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -418,13 +481,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--train", action="store_true")
     ap.add_argument("--bench", action="store_true")
+    ap.add_argument("--arch-v2", action="store_true", help="Use promoted ArchEvolve v2 Dual-GRU Speech & OLM Spectral PDE")
     ap.add_argument("--device", default="auto")
     ap.add_argument("--steps", type=int, default=180)
     args = ap.parse_args(argv)
     if args.self_test:
         res = run_self_test(); print(json.dumps(res, indent=2)); return 0 if res["WrongAcc"] == 0 else 1
     if args.train:
-        res = train_layer3_runtime(device=args.device, steps=args.steps); print(json.dumps(res, indent=2)); return 0
+        res = train_layer3_runtime(device=args.device, steps=args.steps, arch_v2=args.arch_v2); print(json.dumps(res, indent=2)); return 0
     if args.bench:
         res = bench_layer3_runtime(); print(json.dumps(res, indent=2)); return 0 if res["pass"] else 1
     ap.error("choose --self-test, --train, or --bench")

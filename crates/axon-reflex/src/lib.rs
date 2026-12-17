@@ -37,6 +37,7 @@
 //! `AXON-COMPLETENESS.json` under `axis: mode`.
 
 pub mod shortlist;
+pub mod trie_router;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
