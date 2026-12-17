@@ -1,0 +1,43 @@
+{
+ "kind": "cere_omniworld_expert_bank",
+ "n_grafted": 2,
+ "specialists": [
+  {
+   "device": "cuda:0",
+   "feat_dim": 5,
+   "holdout_gain": 0.0,
+   "holdout_gate_passed": true,
+   "holdout_loss": 2e-05,
+   "mode": "game",
+   "n": 40,
+   "n_holdout": 10,
+   "n_train": 30,
+   "seconds": 0.58,
+   "steps": 50,
+   "train_loss": 2e-05,
+   "trained": true
+  },
+  {
+   "device": "cuda:0",
+   "feat_dim": 5,
+   "holdout_gain": 0.0,
+   "holdout_gate_passed": true,
+   "holdout_loss": 2e-05,
+   "mode": "ui_ux",
+   "n": 40,
+   "n_holdout": 10,
+   "n_train": 30,
+   "seconds": 3.85,
+   "steps": 50,
+   "train_loss": 2e-05,
+   "trained": true
+  }
+ ],
+ "topology_ref": {
+  "d_model": 2048,
+  "experts": 288,
+  "layers": 40,
+  "top_k": 8
+ },
+ "version": 2
+}

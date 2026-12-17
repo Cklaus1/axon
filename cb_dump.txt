@@ -1,0 +1,167 @@
+  851 class ComposableBlock(_MODULE_BASE):
+  852     """Fully composable pre-norm block built purely from ArchSpec toggles (any mixer x any MLP)."""
+  853 
+  854     def __init__(self, cfg: Profile, spec: ArchSpec, layer_idx: int, total_layers: int,
+  855                  use_cuda: bool = False, force_global_attn: bool = False):
+  856         super().__init__()
+  857         import torch.nn as nn
+  858         self.ln1 = _make_norm(spec.norm_type, cfg.n_embd)
+  859         self.ln2 = _make_norm(spec.norm_type, cfg.n_embd)
+  860         self.window: int | None = None
+  861         self.mixer_kind: str = "mha"
+  862         self.attn: CausalSelfAttention | None = None
+  863         self.gdn: GatedDeltaNet | None = None
+  864         self.mla: MLABlock | None = None
+  865         self.mamba2: Mamba2SSMBlock | None = None
+  866 
+  867         # "rope_nope" (Amazon Ergo / SmolLM3 hybrid): RoPE on local/recurrent layers, NoPE on global ones.
+  868         use_rope = (spec.pos_emb == "rope")
+  869         use_rope_nope = (spec.pos_emb == "rope_nope")
+  870         gqa_kv = max(1, cfg.n_head // 4) if cfg.n_head >= 4 else max(1, cfg.n_head // 2)
+  871 
+  872         if force_global_attn:
+  873             self.mixer_kind = "gqa" if spec.attn_type == "gqa" else "mha"
+  874             kv_h = gqa_kv if self.mixer_kind == "gqa" else cfg.n_head
+  875             self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=kv_h,
+  876                                             use_qk_norm=spec.qk_norm, use_rope=use_rope)
+  877         elif spec.attn_type == "gdn_pure":
+  878             self.mixer_kind = "gdn"
+  879             self.gdn = GatedDeltaNet(cfg, use_cuda=use_cuda, layer_idx=layer_idx)
+  880         elif spec.attn_type == "gdn_3to1":
+  881             is_attn = (layer_idx % 4 == 0) or (layer_idx == total_layers - 1)
+  882             if is_attn:
+  883                 self.mixer_kind = "mha"
+  884                 rope = use_rope
+  885                 self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=cfg.n_head,
+  886                                                 use_qk_norm=spec.qk_norm, use_rope=rope)
+  887             else:
+  888                 self.mixer_kind = "gdn"
+  889                 self.gdn = GatedDeltaNet(cfg, use_cuda=use_cuda, layer_idx=layer_idx)
+  890         elif spec.attn_type == "mla":
+  891             self.mixer_kind = "mla"
+  892             self.mla = MLABlock(cfg, use_qk_norm=spec.qk_norm, use_rope=use_rope)
+  893         elif spec.attn_type == "kda_mla":
+  894             # Kimi-K3.1 / Kimi-Linear / Ling-3.1: 3:1 GDN linear attention : Global MLA
+  895             # (with rope_nope -> NoPE on global MLA layers).
+  896             is_mla = (layer_idx % 4 == 3) or (layer_idx == total_layers - 1)
+  897             if is_mla:
+  898                 self.mixer_kind = "mla"
+  899                 rope = use_rope and not use_rope_nope
+  900                 self.mla = MLABlock(cfg, use_qk_norm=spec.qk_norm, use_rope=rope)
+  901             else:
+  902                 self.mixer_kind = "gdn"
+  903                 self.gdn = GatedDeltaNet(cfg, use_cuda=use_cuda, layer_idx=layer_idx)
+  904         elif spec.attn_type == "dsa_mla":
+  905             # DeepSeek-V4.1 / GLM-5.3 / Hy4 / Mistral-Large-4 / LongCat-2.5:
+  906             # Top-K DeepSeek Sparse Attention over compressed MLA KV latent + learnable sink.
+  907             self.mixer_kind = "dsa_mla"
+  908             self.mla = MLABlock(cfg, use_qk_norm=spec.qk_norm, use_rope=use_rope,
+  909                                 sparse_topk=min(128, max(32, cfg.seq_len // 4)), use_sink=True)
+  910         elif spec.attn_type == "swa_1to1_sink":
+  911             # OpenAI gpt-oss-120b / MiniMax-M3.1 / MiMo-V2.6: 1:1 alternating Sliding-Window
+  912             # GQA : Global GQA with learnable per-head attention sink logit.
+  913             self.mixer_kind = "swa_1to1_sink"
+  914             self.window = min(128, max(16, cfg.seq_len // 4)) if (layer_idx % 2 == 0) else None
+  915             self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=gqa_kv,
+  916                                             use_qk_norm=spec.qk_norm, use_rope=use_rope, use_sink=True)
+  917         elif spec.attn_type == "mamba2_hybrid":
+  918             # NVIDIA Nemotron-3-Ultra: 3:1 Mamba-2 selective diagonal SSM (0 KV bytes) : Global GQA.
+  919             is_gqa = (layer_idx % 4 == 3) or (layer_idx == total_layers - 1)
+  920             if is_gqa:
+  921                 self.mixer_kind = "gqa"
+  922                 self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=gqa_kv,
+  923                                                 use_qk_norm=spec.qk_norm, use_rope=use_rope)
+  924             else:
+  925                 self.mixer_kind = "mamba2"
+  926                 self.mamba2 = Mamba2SSMBlock(cfg)
+  927         elif spec.attn_type == "swa":
+  928             self.mixer_kind = "swa"
+  929             w = min(256, max(16, cfg.seq_len // 2))
+  930             self.window = w if (layer_idx % 4 != 3) else None
+  931             self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=cfg.n_head,
+  932                                             use_qk_norm=spec.qk_norm, use_rope=use_rope)
+  933         elif spec.attn_type == "swa_gqa":
+  934             # Amazon Ergo 3:1 hybrid: 3 local Sliding-Window GQA layers per 1 global GQA layer.
+  935             # Global layers get window=None; local layers get window=min(256, seq_len//2).
+  936             # Both use GQA n_kv_heads; rope_nope -> RoPE on local, NoPE on global.
+  937             self.mixer_kind = "swa_gqa"
+  938             is_global = (layer_idx % 4 == 3)
+  939             if is_global:
+  940                 self.window = None
+  941                 rope = use_rope and not use_rope_nope
+  942             else:
+  943                 self.window = min(256, max(16, cfg.seq_len // 2))
+  944                 rope = use_rope or use_rope_nope
+  945             self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=gqa_kv,
+  946                                             use_qk_norm=spec.qk_norm, use_rope=rope)
+  947         elif spec.attn_type == "gqa":
+  948             self.mixer_kind = "gqa"
+  949             self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=gqa_kv,
+  950                                             use_qk_norm=spec.qk_norm, use_rope=use_rope)
+  951         else:  # mha
+  952             self.mixer_kind = "mha"
+  953             self.attn = CausalSelfAttention(cfg.n_embd, cfg.n_head, n_kv_heads=cfg.n_head,
+  954                                             use_qk_norm=spec.qk_norm, use_rope=use_rope)
+  955 
+  956         # Composable MLP / MoE
+  957         self.mlp_type = spec.mlp_type
+  958         self.moe: FineGrainedMoE | None = None
+  959         if spec.mlp_type == "moe_8e2_shared":
+  960             self.moe = FineGrainedMoE(cfg, n_experts=8, top_k=2, use_shared=True)
+  961         elif spec.mlp_type == "moe_8e2_shared_relu2":
+  962             self.moe = FineGrainedMoE(cfg, n_experts=8, top_k=2, use_shared=True, activation="relu2")
+  963         elif spec.mlp_type == "moe_8e2_shared_clamped":
+  964             # DeepSeek-V4 style: clamped SwiGLU pre-activations + always-active shared expert.
+  965             self.moe = FineGrainedMoE(cfg, n_experts=8, top_k=2, use_shared=True,
+  966                                       activation="swiglu", clamp_limit=10.0)
+  967         elif spec.mlp_type == "moe_8e2_zero_id":
+  968             # LongCat-2.5 style: 16 fine-grained experts, 1 zero-identity expert, top-2 routed
+  969             # (only 15 effective routed experts per token) + always-active shared expert.
+  970             self.moe = FineGrainedMoE(cfg, n_experts=16, top_k=2, use_shared=True, activation="swiglu",
+  971                                       n_zero_experts=1)
+  972         elif spec.mlp_type == "moe_8e2":
+  973             self.moe = FineGrainedMoE(cfg, n_experts=8, top_k=2, use_shared=False)
+  974         elif spec.mlp_type == "swiglu":
+  975             inter = int((cfg.n_embd * 8) // 3)
+  976             inter = max(64, (inter + 63) // 64 * 64)
+  977             self.w1 = nn.Linear(cfg.n_embd, inter, bias=False)
+  978             self.w3 = nn.Linear(cfg.n_embd, inter, bias=False)
+  979             self.w2 = nn.Linear(inter, cfg.n_embd, bias=False)
+  980         else:  # gelu or relu2
+  981             self.fc = nn.Linear(cfg.n_embd, 4 * cfg.n_embd, bias=False)
+  982             self.proj = nn.Linear(4 * cfg.n_embd, cfg.n_embd, bias=False)
+  983 
+  984     def forward(self, x: Any, ve_embed: Any = None) -> Any:
+  985         h1 = self.ln1(x)
+  986         if self.gdn is not None:
+  987             x = x + self.gdn(h1)
+  988         elif self.mla is not None:
+  989             x = x + self.mla(h1)
+  990         elif self.mixer_kind == "mamba2" and self.mamba2 is not None:
+  991             x = x + self.mamba2(h1)
+  992         elif self.attn is not None:
+  993             x = x + self.attn(h1, window=self.window, ve_embed=ve_embed)
+  994         h2 = self.ln2(x)
+  995         if self.moe is not None:
+  996             x = x + self.moe(h2)
+  997         elif self.mlp_type == "swiglu":
+  998             x = x + _swiglu_inner(h2, self.w1.weight, self.w3.weight, self.w2.weight)
+  999         else:
+ 1000             x = x + _gelu_mlp(h2, self.fc.weight, self.proj.weight, relu2=(self.mlp_type == "relu2"))
+ 1001         return x
+ 1002 
+ 1003     def kv_bytes_per_tok(self, n_embd: int) -> int:
+ 1004         """Exact analytical BF16 KV cache bytes per token for this layer at long context."""
+ 1005         if self.gdn is not None:
+ 1006             return 0  # O(1) constant recurrent state
+ 1007         if self.mla is not None:
+ 1008             return 2 * max(1, self.mla.latent_rank)  # single compressed KV latent
+ 1009         if self.mixer_kind == "mamba2":
+ 1010             return 0  # SSM blocks keep only an O(1) recurrent state, no K/V tensors
+ 1011         if self.attn is not None:
+ 1012             if self.window is not None:
+ 1013                 return 0  # O(W) bounded ring buffer -> O(1) per token at long context
+ 1014             return 4 * self.attn.n_kv_heads * self.attn.head_dim  # K + V in BF16 (2 bytes each)
+ 1015         return 0
+ 1016 
+ 1017 

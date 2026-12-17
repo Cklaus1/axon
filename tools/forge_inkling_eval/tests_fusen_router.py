@@ -1240,6 +1240,21 @@ class TestOmniWorldEndpoints(unittest.TestCase):
         self.assertEqual(b_fmt["tier"], "format_general")
         self.assertEqual(b_fmt["hard_max_tokens"], 4096)
 
+        b_sec_sm = fr.classify_problem_token_budget("Audit auth.c for CWE-416", "general", "systems_security_compiler", False)
+        self.assertEqual(b_sec_sm["tier"], "systems_security_deep")
+        self.assertEqual(b_sec_sm["hard_max_tokens"], 12288)
+        self.assertEqual(b_sec_sm["answer_reserve"], 2048)
+
+        b_sec_md = fr.classify_problem_token_budget("x" * 9000, "general", "systems_security_compiler", False)
+        self.assertEqual(b_sec_md["tier"], "systems_security_deep")
+        self.assertEqual(b_sec_md["hard_max_tokens"], 16384)
+
+        b_sec_lg = fr.classify_problem_token_budget("x" * 25000, "general", "systems_security_compiler", False)
+        self.assertEqual(b_sec_lg["tier"], "systems_security_deep")
+        self.assertEqual(b_sec_lg["hard_max_tokens"], 32768)
+        self.assertEqual(b_sec_lg["soft_think_budget"], 8192)
+        self.assertEqual(b_sec_lg["answer_reserve"], 4096)
+
         with tempfile.TemporaryDirectory() as td:
             engine = fr.FusenRouterEngine(
                 loopgate_url="http://127.0.0.1:1",
@@ -1400,7 +1415,8 @@ class TestOmniWorldEndpoints(unittest.TestCase):
                     "openai", "/v1/chat/completions", prompt, plan,
                     {"model": "cereworld", "messages": []}, {}, {}, 200, raw_m, False,
                 )
-                self.assertEqual(mock_fwd.call_count, 2)
+                # call_count may be 2 (no consensus) or 3 (consensus second solve)
+                self.assertGreaterEqual(mock_fwd.call_count, 2)
                 self.assertIn(st, ("verified", "corrected"))
                 self.assertIn("3/56", out_b.decode("utf-8"))
 

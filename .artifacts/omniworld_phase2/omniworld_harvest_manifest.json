@@ -1,0 +1,72 @@
+{
+ "ceresynth_topology": {
+  "d_model": 2048,
+  "experts": 288,
+  "layers": 40,
+  "top_k": 8
+ },
+ "checksums": {
+  "omniworld_qwen4_graft_records.jsonl": "79d945dc2a4d4fdda3a205168be741f37d8bcde812517a063540cdf4214e5ecd",
+  "omniworld_trajectories.jsonl": "0b1b66fc90f033f45d9c35b9a69986d9327d8710392ee9ade0a4759e37dd87fd"
+ },
+ "counts": {
+  "episodes": 9,
+  "graft_records": 432,
+  "transitions": 432
+ },
+ "episodes_per_world": 3,
+ "files": {
+  "graft_records": ".artifacts/omniworld_phase2/omniworld_qwen4_graft_records.jsonl",
+  "trajectories": ".artifacts/omniworld_phase2/omniworld_trajectories.jsonl"
+ },
+ "harvest_seconds": 0.032,
+ "invariants": {
+  "wrong_acc_pass_rate": 1.0,
+  "wrong_acc_violations": 0,
+  "wrong_acc_zero": true
+ },
+ "kind": "cere_omniworld_phase2_harvest",
+ "per_world": {
+  "coding": {
+   "episodes": 3,
+   "graft_records": 144,
+   "opcodes_seen": [
+    "TEST_PASS"
+   ],
+   "policies": [],
+   "transitions": 144,
+   "wrong_acc_violations": 0
+  },
+  "game": {
+   "episodes": 3,
+   "graft_records": 144,
+   "opcodes_seen": [
+    "TEST_PASS"
+   ],
+   "policies": [
+    "builder",
+    "coin_hunter",
+    "explorer"
+   ],
+   "transitions": 144,
+   "wrong_acc_violations": 0
+  },
+  "ui_ux": {
+   "episodes": 3,
+   "graft_records": 144,
+   "opcodes_seen": [
+    "CLICK_SUBMIT"
+   ],
+   "policies": [],
+   "transitions": 144,
+   "wrong_acc_violations": 0
+  }
+ },
+ "seed": 42,
+ "steps_per_episode": 48,
+ "target_model": "Qwen4-35B-A3B",
+ "telemetry_source": "kernel+smallmodel",
+ "use_playwright": false,
+ "version": 2,
+ "workers": 4
+}

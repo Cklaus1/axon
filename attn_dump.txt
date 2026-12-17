@@ -1,0 +1,69 @@
+  545 class CausalSelfAttention(_MODULE_BASE):
+  546     """Causal attention supporting MHA, GQA, sliding window, QK-Norm, RoPE, learnable sink, and VE mixing."""
+  547 
+  548     def __init__(self, n_embd: int, n_head: int, n_kv_heads: int | None = None,
+  549                  use_qk_norm: bool = True, use_rope: bool = True, use_sink: bool = False):
+  550         super().__init__()
+  551         import torch
+  552         import torch.nn as nn
+  553         self.n_head = n_head
+  554         self.n_kv_heads = n_head if n_kv_heads is None else max(1, min(n_head, n_kv_heads))
+  555         while self.n_head % self.n_kv_heads != 0 and self.n_kv_heads > 1:
+  556             self.n_kv_heads -= 1
+  557         self.head_dim = n_embd // n_head
+  558         self.kv_dim = self.n_kv_heads * self.head_dim
+  559         self.use_qk_norm = use_qk_norm
+  560         self.use_rope = use_rope
+  561         self.use_sink = use_sink
+  562         self.q_proj = nn.Linear(n_embd, n_embd, bias=False)
+  563         self.k_proj = nn.Linear(n_embd, self.kv_dim, bias=False)
+  564         self.v_proj = nn.Linear(n_embd, self.kv_dim, bias=False)
+  565         self.o_proj = nn.Linear(n_embd, n_embd, bias=False)
+  566         self.sink_logit = nn.Parameter(torch.zeros(1, self.n_head, 1, 1)) if use_sink else None
+  567 
+  568     def forward(self, x: Any, window: int | None = None, ve_embed: Any = None) -> Any:
+  569         import torch
+  570         import torch.nn.functional as F
+  571         B, T, C = x.shape
+  572         q = self.q_proj(x).view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+  573         k = self.k_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+  574         v = self.v_proj(x).view(B, T, self.n_kv_heads, self.head_dim).transpose(1, 2)
+  575         if ve_embed is not None:
+  576             ve = ve_embed.view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+  577             if self.n_kv_heads < self.n_head:
+  578                 group = self.n_head // self.n_kv_heads
+  579                 ve = ve.view(B, self.n_kv_heads, group, T, self.head_dim).mean(dim=2)
+  580             v = 0.5 * v + 0.5 * ve
+  581         if self.use_qk_norm:
+  582             ones = torch.ones(self.head_dim, device=q.device, dtype=q.dtype)
+  583             q = _rms_norm(q, ones)
+  584             k = _rms_norm(k, ones)
+  585         if self.use_rope:
+  586             cos, sin = _rope_cos_sin(T, self.head_dim, x.device, q.dtype)
+  587             q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
+  588         if self.n_kv_heads < self.n_head:
+  589             rep = self.n_head // self.n_kv_heads
+  590             k = k.repeat_interleave(rep, dim=1)
+  591             v = v.repeat_interleave(rep, dim=1)
+  592         if self.sink_logit is not None:
+  593             scale = 1.0 / math.sqrt(float(self.head_dim))
+  594             scores = torch.matmul(q, k.transpose(-2, -1)) * scale
+  595             pos = torch.arange(T, device=x.device)
+  596             if window is not None and window < T:
+  597                 allowed = (pos[:, None] >= pos[None, :]) & ((pos[:, None] - pos[None, :]) < window)
+  598             else:
+  599                 allowed = pos[:, None] >= pos[None, :]
+  600             scores = scores.masked_fill(~allowed, float("-inf"))
+  601             sink = self.sink_logit.to(scores.dtype).expand(B, self.n_head, T, 1)
+  602             attn = F.softmax(torch.cat([scores, sink], dim=-1).float(), dim=-1).to(v.dtype)[..., :-1]
+  603             y = torch.matmul(attn, v)
+  604         elif window is not None and window < T:
+  605             pos = torch.arange(T, device=x.device)
+  606             mask = (pos[:, None] >= pos[None, :]) & ((pos[:, None] - pos[None, :]) < window)
+  607             y = F.scaled_dot_product_attention(q, k, v, attn_mask=mask, is_causal=False)
+  608         else:
+  609             y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+  610         y = y.transpose(1, 2).contiguous().view(B, T, C)
+  611         return self.o_proj(y)
+  612 
+  613 

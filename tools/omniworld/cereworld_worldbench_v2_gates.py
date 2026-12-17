@@ -1245,6 +1245,7 @@ def evaluate_narrative_quest_loot_craft(world_id: str, studio_config: dict[str, 
         "world_id": wid,
         "aaa_peer": peer.get("aaa_peer", ""),
         "overall_craft_100": overall,
+        "craft_composite_100": overall,  # Alias for verification command compatibility
         "gate_pass": gate_pass,
         "cliches_found": cliches_found,
         "subscores": {

@@ -1,0 +1,21 @@
+{
+  "active_slot": "a",
+  "pending_slot": null,
+  "slot_a": {
+    "slot": "a",
+    "generation": 1,
+    "rootfs_sha256": "",
+    "kernel_sha256": "",
+    "healthy": true,
+    "tries_remaining": 0
+  },
+  "slot_b": {
+    "slot": "b",
+    "generation": 0,
+    "rootfs_sha256": "",
+    "kernel_sha256": "",
+    "healthy": false,
+    "tries_remaining": 0
+  },
+  "rollback_count": 0
+}

@@ -1,0 +1,67 @@
+  784 class MLABlock(_MODULE_BASE):
+  785     """Multi-Head Latent Attention: compressed KV latent (rank=n_embd//4) with optional QK-Norm, RoPE,
+  786     DeepSeek Sparse Attention (top-k causal indexing), and learnable per-head attention sink."""
+  787 
+  788     def __init__(self, cfg: Profile, use_qk_norm: bool = True, use_rope: bool = True,
+  789                  sparse_topk: int | None = None, use_sink: bool = False):
+  790         super().__init__()
+  791         import torch
+  792         import torch.nn as nn
+  793         self.cfg = cfg
+  794         self.n_head = cfg.n_head
+  795         self.head_dim = cfg.n_embd // cfg.n_head
+  796         self.latent_rank = max(1, cfg.n_embd // 4)
+  797         self.use_qk_norm = use_qk_norm
+  798         self.use_rope = use_rope
+  799         self.sparse_topk = sparse_topk
+  800         self.use_sink = use_sink
+  801         self.w_dq = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
+  802         self.w_dqk = nn.Linear(cfg.n_embd, self.latent_rank, bias=False)
+  803         self.w_uk = nn.Linear(self.latent_rank, cfg.n_embd, bias=False)
+  804         self.w_uv = nn.Linear(self.latent_rank, cfg.n_embd, bias=False)
+  805         self.w_o = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
+  806         self.sink_logit = nn.Parameter(torch.zeros(1, self.n_head, 1, 1)) if use_sink else None
+  807 
+  808     def forward(self, h: Any) -> Any:
+  809         import torch
+  810         import torch.nn.functional as F
+  811         B, T, C = h.shape
+  812         q = self.w_dq(h).view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+  813         latent = self.w_dqk(h)
+  814         k = self.w_uk(latent).view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+  815         v = self.w_uv(latent).view(B, T, self.n_head, self.head_dim).transpose(1, 2)
+  816         if self.use_qk_norm:
+  817             ones = torch.ones(self.head_dim, device=q.device, dtype=q.dtype)
+  818             q = _rms_norm(q, ones)
+  819             k = _rms_norm(k, ones)
+  820         if self.use_rope:
+  821             cos, sin = _rope_cos_sin(T, self.head_dim, h.device, q.dtype)
+  822             q, k = _apply_rope(q, cos, sin), _apply_rope(k, cos, sin)
+  823         if self.sparse_topk is not None or self.sink_logit is not None:
+  824             scale = 1.0 / math.sqrt(float(self.head_dim))
+  825             scores = torch.matmul(q, k.transpose(-2, -1)) * scale
+  826             causal = torch.triu(torch.ones(T, T, device=h.device, dtype=torch.bool), diagonal=1)
+  827             scores = scores.masked_fill(causal, float("-inf"))
+  828             if self.sparse_topk is not None and T > self.sparse_topk:
+  829                 k_eff = min(self.sparse_topk, T)
+  830                 topk_vals, _ = torch.topk(scores, k=k_eff, dim=-1)
+  831                 thresh = topk_vals[..., -1:]
+  832                 scores = scores.masked_fill(scores < thresh, float("-inf"))
+  833             if self.sink_logit is not None:
+  834                 sink = self.sink_logit.to(scores.dtype).expand(B, self.n_head, T, 1)
+  835                 scores_ext = torch.cat([scores, sink], dim=-1)
+  836                 attn = F.softmax(scores_ext.float(), dim=-1).to(v.dtype)[..., :-1]
+  837             else:
+  838                 attn = F.softmax(scores.float(), dim=-1).to(v.dtype)
+  839             y = torch.matmul(attn, v)
+  840         else:
+  841             y = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+  842         y = y.transpose(1, 2).contiguous().view(B, T, C)
+  843         return self.w_o(y)
+  844 
+  845 
+  846 def _make_norm(norm_type: str, dim: int) -> Any:
+  847     import torch.nn as nn
+  848     return nn.LayerNorm(dim) if norm_type == "layernorm" else RMSNorm(dim)
+  849 
+  850 

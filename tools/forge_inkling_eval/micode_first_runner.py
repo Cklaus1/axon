@@ -587,31 +587,59 @@ def assign_strategy_ab_arm(
     *,
     holdout_rate: float = 0.20,
 ) -> dict[str, Any]:
-    """Deterministically assign strategy A/B arm for holdout-gated verify retry budget."""
+    """Deterministically assign strategy A/B arm for holdout-gated verify retry budget.
+
+    Clamps ``holdout_rate`` to ``[0.0, 0.5]`` to prevent full-holdout scenarios.
+    Raises ``ValueError`` for ``holdout_rate < 0.0``.
+
+    Returns a dict with keys:
+      - ``strategy``: "holdout" or "causal"
+      - ``ab_arm``: "holdout" or "causal"
+      - ``arm``: "orch_persistent_hybrid" (treatment), "seq_k1_fast_control" (control), or "unrandomized"
+      - ``max_verify_retries``: 4 for treatment, 2 for control/unrandomized
+      - ``assigned_holdout_rate``: the clamped holdout rate (rounded to 4 decimals)
+      - ``assignment_key_sha256``: SHA-256 hash of the assignment key
+      - ``assignment_basis``: the hash input string used for assignment
+    """
+    # Validate and clamp holdout_rate
+    if holdout_rate < 0.0:
+        raise ValueError(f"holdout_rate must be >= 0.0, got {holdout_rate}")
+
     rate = max(0.0, min(0.5, float(holdout_rate)))
     repo_s = str(repo)
 
-    s = f"strategy_ab:{domain}:{repo_s}:{prompt}"
-    u = int.from_bytes(hashlib.sha256(s.encode("utf-8")).digest()[:8], "big") / float(1 << 64)
+    # Build assignment key with "strategy_ab" namespace, including task_class
+    assignment_basis = f"strategy_ab:{domain}:{repo_s}:{task_class}:{prompt}"
+    assignment_key_sha256 = hashlib.sha256(assignment_basis.encode("utf-8")).hexdigest()
 
+    # Use first 8 bytes of hash as uniform random draw in [0, 1)
+    u = int.from_bytes(hashlib.sha256(assignment_basis.encode("utf-8")).digest()[:8], "big") / float(1 << 64)
+
+    # Assign arm based on holdout_rate and uniform draw
     if rate <= 0.0:
+        strategy = "causal"
         arm = "unrandomized"
-        max_verify_retries = 2
+        max_retries = 2
     elif u < rate:
+        strategy = "holdout"
         arm = "orch_persistent_hybrid"
-        if task_class == "greenfield_large" or domain.lower() in HARD_PARALLEL_SEARCH_DOMAINS:
-            max_verify_retries = 4
-        else:
-            max_verify_retries = 2
+        max_retries = 4
     else:
+        strategy = "causal"
         arm = "seq_k1_fast_control"
-        max_verify_retries = 2
+        max_retries = 2
 
     return {
-        "holdout_rate": round(rate, 4),
+        "strategy": strategy,
+        "ab_arm": strategy,  # Keep both keys for backward compatibility
         "arm": arm,
+        "max_verify_retries": max_retries,
+        "assigned_holdout_rate": round(rate, 4),
+        "assignment_key_sha256": assignment_key_sha256,
+        "assignment_basis": assignment_basis,
+        "holdout_rate": round(rate, 4),
         "task_class": task_class,
-        "max_verify_retries": int(max_verify_retries),
+        "holdout_key": assignment_key_sha256[:8],
     }
 
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:

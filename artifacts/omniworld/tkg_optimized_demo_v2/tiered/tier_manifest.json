@@ -1,0 +1,18 @@
+{
+  "cold_compressed_bytes": 740,
+  "cold_compressed_mb": 0.0007,
+  "cold_facts": 9,
+  "cold_sha256": "791642bb3f91e1933893502856e5db9b62de9083a0a06316a05dca704ba35608",
+  "engram_index_buckets": 39,
+  "engram_path": "engram_hot.json",
+  "engram_size_mb": 0.0004,
+  "generated_at_utc": "2026-12-10T06:54:34+00:00",
+  "hot_budget_enforced": true,
+  "hot_budget_trimmed": false,
+  "hot_db": "tkg_hot.sqlite",
+  "hot_facts": 2,
+  "hot_ram_budget_mb": 50.0,
+  "hot_size_mb": 0.0273,
+  "schema": "cere_tkg_optimizer_rsi/1",
+  "total_facts": 11
+}

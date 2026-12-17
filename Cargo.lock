@@ -179,6 +179,7 @@ dependencies = [
  "axon-domain",
  "axon-gfx",
  "axon-gfx-mock",
+ "axon-metal",
  "axon-surface",
  "clap",
  "inkwell",
@@ -321,6 +322,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-lean"
+version = "0.1.0"
+dependencies = [
+ "axon-polyglot",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "axon-ledger"
 version = "0.1.0"
 dependencies = [
@@ -399,6 +409,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-metal"
+version = "0.1.0"
+dependencies = [
+ "axon-polyglot",
+ "clap",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "axon-os"
 version = "0.1.0"
 dependencies = [
@@ -407,6 +429,7 @@ dependencies = [
  "axon-canonical",
  "axon-core",
  "axon-jobctl",
+ "axon-metal",
  "libc",
  "ring",
  "serde",

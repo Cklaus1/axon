@@ -1728,10 +1728,30 @@ def classify_problem_token_budget(
             "hard_max_tokens": 16384,
             "answer_reserve": 1024,
         }
+    if domain == "systems_security_compiler":
+        if len(raw) >= 24000:
+            return {
+                "tier": "systems_security_deep",
+                "soft_think_budget": 8192,
+                "hard_max_tokens": 32768,
+                "answer_reserve": 4096,
+            }
+        if len(raw) >= 8000:
+            return {
+                "tier": "systems_security_deep",
+                "soft_think_budget": 6144,
+                "hard_max_tokens": 16384,
+                "answer_reserve": 2048,
+            }
+        return {
+            "tier": "systems_security_deep",
+            "soft_think_budget": 4096,
+            "hard_max_tokens": 12288,
+            "answer_reserve": 2048,
+        }
     if (
         _STEM_CODE_BUDGET_RE.search(low)
         or _MCQ_OPTIONS_RE.search(low)
-        or domain == "systems_security_compiler"
         or phase == "edit_refactor"
     ):
         return {
@@ -5444,7 +5464,7 @@ class FusenRouterEngine:
             if req_max is None:
                 updated["max_tokens"] = hard_max
                 effective_max = hard_max
-            elif req_max < hard_max and tier in ("competition_math_arch", "tool_agent", "stem_code_edit"):
+            elif req_max < hard_max and tier in ("competition_math_arch", "tool_agent", "stem_code_edit", "systems_security_deep"):
                 updated["max_tokens"] = hard_max
                 effective_max = hard_max
         if effective_max is None:

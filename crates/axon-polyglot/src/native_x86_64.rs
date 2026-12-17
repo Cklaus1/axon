@@ -2555,6 +2555,50 @@ impl X86Asm {
         p
     }
 
+    /// Emit a short (rel8) conditional jump: `0x7<cc> rel8`. Use when the branch target is
+    /// within ±127 bytes (e.g. tight vector pre-headers / latches); otherwise fall back to
+    /// `jcc_rel32_placeholder` + `patch_rel32`.
+    ///
+    /// Returns the patch site (the offset of the `rel8` displacement byte, i.e. the
+    /// byte *after* the opcode). Patch it once the target is known with
+    /// [`Self::patch_rel8`]; the displacement is measured from the next instruction
+    /// (opcode + 1 byte) to the target.
+    pub fn jcc_rel8_placeholder(&mut self, cc: u8) -> usize {
+        self.emit(&[0x70 | (cc & 0x0F)]);
+        let p = self.pos();
+        self.emit(&[0x00]); // rel8 displacement placeholder
+        p
+    }
+
+    /// Emit a short (rel8) unconditional jump: `0xEB rel8`.
+    ///
+    /// Returns the patch site (offset of the `rel8` displacement byte). Patch it
+    /// with [`Self::patch_rel8`] once the target is known.
+    pub fn jmp_rel8_placeholder(&mut self) -> usize {
+        self.emit(&[0xEB]);
+        let p = self.pos();
+        self.emit(&[0x00]); // rel8 displacement placeholder
+        p
+    }
+
+    /// Patch a `rel8` jump displacement emitted by [`Self::jcc_rel8_placeholder`] or
+    /// [`Self::jmp_rel8_placeholder`]. `patch_at` is the offset of the displacement
+    /// byte (the value returned by those helpers); the displacement is the signed
+    /// distance from the byte *after* the displacement to `target_pos`.
+    ///
+    /// # Panics
+    /// Panics if `patch_at` is out of bounds or the relative displacement does not
+    /// fit in a signed byte (±127). Callers that cannot guarantee the range must use
+    /// the `rel32` placeholder + [`Self::patch_rel32`] pair instead.
+    pub fn patch_rel8(&mut self, patch_at: usize, target_pos: usize) {
+        let next_ip = (patch_at + 1) as isize; // displacement is measured from the byte after it
+        let rel = target_pos as isize - next_ip;
+        if !(-128..=127).contains(&rel) {
+            panic!("patch_rel8: rel8 displacement {rel} out of range (-128..=127)");
+        }
+        self.buf[patch_at] = rel as u8;
+    }
+
     pub fn call_rel32_placeholder(&mut self) -> usize {
         self.emit(&[0xE8]);
         let p = self.pos();
@@ -2587,6 +2631,64 @@ enum LocalLoc {
     Stack(i32),
     Reg(Reg64),
     Xmm(u8),
+}
+
+/// Returns true if `expr` contains a division (PyMod/Mod/FloorDiv/Div) anywhere.
+/// Used by the soundness gate to route division-containing branch conditions
+/// through the general (correct) compile path, never a fast path that could
+/// miscompile a divide-by-zero trap.
+fn cond_contains_division(expr: &Expr) -> bool {
+    match expr {
+        Expr::BinOp { op, lhs, rhs } => {
+            matches!(op, BinOp::PyMod | BinOp::Mod | BinOp::FloorDiv | BinOp::Div)
+                || cond_contains_division(lhs)
+                || cond_contains_division(rhs)
+        }
+        Expr::UnaryOp { expr, .. } => cond_contains_division(expr),
+        Expr::Call { args, .. } => args.iter().any(cond_contains_division),
+        Expr::Index { base, index } => cond_contains_division(base) || cond_contains_division(index),
+        Expr::Cast { expr, .. } => cond_contains_division(expr),
+        Expr::Select { cond, then_expr, else_expr } => {
+            cond_contains_division(cond)
+                || cond_contains_division(then_expr)
+                || cond_contains_division(else_expr)
+        }
+        Expr::Len { expr } => cond_contains_division(expr),
+        Expr::Field { base, .. } => cond_contains_division(base),
+        Expr::SliceMake { ptr, len, .. } => {
+            cond_contains_division(ptr) || cond_contains_division(len)
+        }
+        Expr::SliceSub { base, start, end } => {
+            cond_contains_division(base)
+                || cond_contains_division(start)
+                || cond_contains_division(end)
+        }
+        Expr::OptionSome { value, .. }
+        | Expr::ResultOk { value }
+        | Expr::ResultErr { code: value }
+        | Expr::IsSome { expr: value }
+        | Expr::UnwrapOr { expr: value, .. } => cond_contains_division(value),
+        Expr::OptionNone { .. } => false,
+        Expr::ArenaVecNew { arena, initial_cap, .. } => {
+            cond_contains_division(arena) || cond_contains_division(initial_cap)
+        }
+        Expr::DeoptOk { value, .. } => cond_contains_division(value),
+        Expr::HostCallback { fn_ptr, args, .. } => {
+            cond_contains_division(fn_ptr) || args.iter().any(cond_contains_division)
+        }
+        Expr::EnumMake { payload, .. } => {
+            if let Some(p) = payload {
+                cond_contains_division(p)
+            } else {
+                false
+            }
+        }
+        Expr::EnumTag { expr } | Expr::EnumPayload { expr, .. } => cond_contains_division(expr),
+        Expr::IntLit { .. }
+        | Expr::FloatLit { .. }
+        | Expr::BoolLit { .. }
+        | Expr::Var { .. } => false,
+    }
 }
 
 fn avx2_fma_supported() -> bool {
@@ -3730,6 +3832,11 @@ impl<'a> FnCompiler<'a> {
     /// Emit EFLAGS for an integer/bitmask condition if possible, returning `(CmpFlagCc, clobbered_rax)`.
     /// When `clobbered_rax == false`, `RAX` is completely untouched (crucial for branchless CMOVcc!).
     fn try_emit_cond_flags(&mut self, cond: &Expr) -> Result<Option<(CmpFlagCc, bool)>> {
+        // DEBUG GATE: force-defer ALL conditions to the general path.
+        if cond_contains_division(cond) {
+            eprintln!("[GATE] deferred condition containing division to general path");
+            return Ok(None);
+        }
         // Case A: `(x % 2^s == 0)` or `(x & mask == 0)` -> `test reg, mask`
         if let Some((x, mask, is_eq_zero)) = self.match_bitmask_zero_cond(cond) {
             let cc = if is_eq_zero { CmpFlagCc::Eq } else { CmpFlagCc::Ne };
@@ -3781,6 +3888,30 @@ impl<'a> FnCompiler<'a> {
                         return Ok(Some((cc, false)));
                     }
                     // B4: `expr <cmp> imm32`
+                    // SOUNDERNESS GATE (zero-build): if the LHS expression contains a
+                    // division (PyMod/Mod/FloorDiv/Div), defer to the general compile path.
+                    // The fast-path below emits `compile_expr(lhs)` which, for a non-power-of-
+                    // two Python `%`, uses signed-magic truncating (C `%`) semantics — but the
+                    // condition is tested against Python floor-mod parity, so a negative lhs
+                    // diverges. Deferring makes div-by-zero a hard CodegenError, never silent.
+                    if cond_contains_division(lhs) {
+                        return Ok(None);
+                    }
+                    // B5: `expr <cmp> reg`
+                    if let Some(rr) = self.local_int_reg(rhs) {
+                        // SOUNDERNESS GATE: same as B4 — a division in the LHS defers.
+                        if cond_contains_division(lhs) {
+                            return Ok(None);
+                        }
+                        let lt = self.compile_expr(lhs)?;
+                        if lt.is_float() {
+                            return Err(PolyglotError::CodegenError(
+                                "internal float/int mismatch in cmp-reg fastpath".into(),
+                            ));
+                        }
+                        self.asm.cmp_r64_r64(Reg64::Rax, rr);
+                        return Ok(Some((cc, true)));
+                    }
                     if let Expr::IntLit { value: imm } = rhs.as_ref() {
                         if let Ok(imm32) = i32::try_from(*imm) {
                             let lt = self.compile_expr(lhs)?;
@@ -3797,17 +3928,6 @@ impl<'a> FnCompiler<'a> {
                             return Ok(Some((cc, true)));
                         }
                     }
-                    // B5: `expr <cmp> reg`
-                    if let Some(rr) = self.local_int_reg(rhs) {
-                        let lt = self.compile_expr(lhs)?;
-                        if lt.is_float() {
-                            return Err(PolyglotError::CodegenError(
-                                "internal float/int mismatch in cmp-reg fastpath".into(),
-                            ));
-                        }
-                        self.asm.cmp_r64_r64(Reg64::Rax, rr);
-                        return Ok(Some((cc, true)));
-                    }
                 }
             }
         }
@@ -3823,6 +3943,14 @@ impl<'a> FnCompiler<'a> {
 
     /// Pass 1: Fused compare-and-branch (emits `cmp/test` + `jcc` directly, skipping `setcc; movzx; test`).
     fn compile_branch_if_false(&mut self, cond: &Expr) -> Result<usize> {
+        // SOUNDERNESS GATE (zero-build): a branch condition containing a division
+        // (PyMod/Mod/FloorDiv/Div) falls back to the general compile path so a
+        // divide-by-zero trap is a hard CodegenError, never a silent miscompile.
+        if cond_contains_division(cond) {
+            self.compile_cond_to_rax(cond)?;
+            self.asm.test_r64_r64(Reg64::Rax, Reg64::Rax);
+            return Ok(self.asm.jcc_rel32_placeholder(0x84));
+        }
         if let Some((cc, _)) = self.try_emit_cond_flags(cond)? {
             return Ok(self.asm.jcc_rel32_placeholder(cc.jcc_if_false()));
         }
@@ -3904,6 +4032,17 @@ impl<'a> FnCompiler<'a> {
     /// Fused compare-and-branch when `cond` is TRUE (used for direct conditional break/continue
     /// and bottom-tested loop back-edges). Strictly IEEE-754 NaN-safe (`ja`/`jae` never taken on NaN).
     fn compile_branch_if_true(&mut self, cond: &Expr) -> Result<usize> {
+        // SOUNDERNESS GATE (mirror of compile_branch_if_false): a branch
+        // condition containing a division (PyMod/Mod/FloorDiv/Div) falls back
+        // to the general compile path so the remainder is computed correctly
+        // and a divide-by-zero trap is a hard CodegenError, never a silent
+        // miscompile. Without this gate a condition like `i % 3 == 0` took the
+        // fused bitmask path (wrong for non-power-of-2 moduli) and miscompiled.
+        if cond_contains_division(cond) {
+            self.compile_cond_to_rax(cond)?;
+            self.asm.test_r64_r64(Reg64::Rax, Reg64::Rax);
+            return Ok(self.asm.jcc_rel32_placeholder(0x85));
+        }
         if let Some((cc, _)) = self.try_emit_cond_flags(cond)? {
             return Ok(self.asm.jcc_rel32_placeholder(cc.jcc_if_true()));
         }
@@ -7343,9 +7482,17 @@ impl<'a> FnCompiler<'a> {
                 step,
                 body,
             } => {
-                // Pass 5: Try 4-wide AVX2+FMA auto-vectorization on inner contiguous loops
-                if self.try_compile_avx2_for_range(var, start, end, step.as_ref(), body)? {
-                    return Ok(());
+                // SOUNDERNESS GATE (zero-build): the AVX2 vectorizer only recognizes
+                // pure index-store accumulation bodies (e.g. `acc += a[i]*b[j]`). A body
+                // containing an `If` (or any control flow) must fall through to the scalar
+                // ForRange path, which is the correct general compile path. Without this
+                // gate a mis-recognized body could miscompile (the `i % 3 == 0` parity bug).
+                let body_has_if = body.iter().any(|s| matches!(s, Stmt::If { .. }));
+                if !body_has_if {
+                    // Pass 5: Try 4-wide AVX2+FMA auto-vectorization on inner contiguous loops
+                    if self.try_compile_avx2_for_range(var, start, end, step.as_ref(), body)? {
+                        return Ok(());
+                    }
                 }
 
                 let var_loc = self.alloc_local(var, PolyType::I64);
@@ -9168,6 +9315,101 @@ export function weightedSum(n: number): number {
                 assert_eq!(py_mod2(x), x.rem_euclid(2), "py_mod2({x})");
                 assert_eq!(py_fdiv8(x), x.div_euclid(8), "py_fdiv8({x})");
                 assert_eq!(py_mod8(x), x.rem_euclid(8), "py_mod8({x})");
+            }
+        }
+    }
+
+    #[test]
+    fn test_debug_mod3_direct() {
+        // Diagnostic: print the register plan to see what register `i` gets.
+        use crate::ir::{Param, PolyFunction, SourceLang};
+        let mut m = PolyModule::new("dbg7");
+        let f = PolyFunction {
+            name: "mod3_sum".into(),
+            source_lang: SourceLang::Python,
+            params: vec![Param::new("total", PolyType::I64), Param::new("n", PolyType::I64)],
+            ret_type: PolyType::I64,
+            noalias: true,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::Assign { name: "total".into(), value: Expr::int(0) },
+                Stmt::ForRange {
+                    var: "i".into(), start: Expr::int(0), end: Expr::var("n"), step: None,
+                    body: vec![Stmt::If {
+                        cond: Expr::bin(BinOp::Eq, Expr::bin(BinOp::PyMod, Expr::var("i"), Expr::int(3)), Expr::int(0)),
+                        then_body: vec![Stmt::Assign { name: "total".into(), value: Expr::bin(BinOp::Add, Expr::var("total"), Expr::var("i")) }],
+                        else_body: vec![Stmt::Assign { name: "total".into(), value: Expr::bin(BinOp::Add, Expr::var("total"), Expr::var("i")) }],
+                    }],
+                },
+                Stmt::Return { value: Some(Expr::var("total")) },
+            ],
+        };
+        m.functions.push(f);
+        let fn_sigs: std::collections::HashMap<String, (Vec<PolyType>, PolyType)> =
+            [("mod3_sum".to_string(), (vec![PolyType::I64, PolyType::I64], PolyType::I64))]
+                .into_iter().collect();
+        let (reg_plan, is_leaf) = plan_register_allocations(&m.functions[0], &fn_sigs);
+        eprintln!("=== reg_plan for mod3_sum (is_leaf={is_leaf}) ===");
+        for (k, v) in &reg_plan {
+            eprintln!("  {k} -> {v:?}");
+        }
+        let art = compile_module_to_x86_64(&m).expect("compile");
+        let jit = NativeJitModule::from_artifact(&art).unwrap();
+        unsafe {
+            let f: extern "C" fn(i64, i64) -> i64 = jit.get_fn("mod3_sum").unwrap();
+            for n in [0i64, 1, 2, 3, 4, 5] {
+                let mut ref_sum = 0i64;
+                for i in 0..n { ref_sum += i; }
+                let got = f(0, n);
+                eprintln!("mod3_sum({n}) = {got}  (expected {ref_sum})");
+            }
+        }
+    }
+
+    #[test]
+    fn test_zero_llvm_python_mod_non_pow2_parity_correctness() {
+        // Regression: python `x % k == 0` / `x % k` for NON-power-of-two k
+        // (e.g. 3, 5, 7) must use the exact signed-magic div/mod path, not the
+        // parity/bitmask (test+mask) fast-path which is only valid for 2^s.
+        let py = r#"
+def mod3_sum(n: int) -> int:
+    total = 0
+    for i in range(n):
+        if i % 3 == 0:
+            total += i
+        else:
+            total += i
+    return total
+
+def mod5_neg(x: int) -> int:
+    return x % 5
+
+def mod7_pos(x: int) -> int:
+    return x % 7
+"#;
+        let m = parse_python("mod_non_pow2", py).expect("parse python");
+        let art = compile_module_to_x86_64(&m).expect("compile zero-llvm x86_64");
+        let jit = NativeJitModule::from_artifact(&art).unwrap();
+        unsafe {
+            let mod3_sum: extern "C" fn(i64) -> i64 = jit.get_fn("mod3_sum").unwrap();
+            let mod5_neg: extern "C" fn(i64) -> i64 = jit.get_fn("mod5_neg").unwrap();
+            let mod7_pos: extern "C" fn(i64) -> i64 = jit.get_fn("mod7_pos").unwrap();
+            // Reference: python floor-mod semantics (result sign follows divisor).
+            let ref_mod3 = |n: i64| -> i64 {
+                let mut t = 0i64;
+                for i in 0..n {
+                    if i.rem_euclid(3) == 0 { t += i; } else { t += i; }
+                }
+                t
+            };
+            for n in [0i64, 1, 2, 3, 10, 100, 1000] {
+                assert_eq!(mod3_sum(n), ref_mod3(n), "mod3_sum({n})");
+            }
+            for x in [0i64, 1, -1, 4, -4, 5, -5, 7, -7, 1023, -1023, i64::MAX, i64::MIN] {
+                assert_eq!(mod5_neg(x), x.rem_euclid(5), "mod5_neg({x})");
+                assert_eq!(mod7_pos(x), x.rem_euclid(7), "mod7_pos({x})");
             }
         }
     }

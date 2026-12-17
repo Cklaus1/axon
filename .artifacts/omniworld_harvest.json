@@ -1,0 +1,120 @@
+{
+ "fleet": {
+  "avg_util": {
+   "amd-train": 0.64,
+   "rtx-5090": 0.487,
+   "rtx-pro-6000": 0.656
+  },
+  "boxes": [
+   "amd-train",
+   "rtx-5090",
+   "rtx-pro-6000"
+  ],
+  "rounds": [
+   {
+    "amd-train": 0.734,
+    "round": 0,
+    "rtx-5090": 0.365,
+    "rtx-pro-6000": 0.515
+   },
+   {
+    "amd-train": 0.484,
+    "round": 1,
+    "rtx-5090": 0.792,
+    "rtx-pro-6000": 0.756
+   },
+   {
+    "amd-train": 0.885,
+    "round": 2,
+    "rtx-5090": 0.402,
+    "rtx-pro-6000": 0.603
+   },
+   {
+    "amd-train": 0.368,
+    "round": 3,
+    "rtx-5090": 0.481,
+    "rtx-pro-6000": 0.653
+   },
+   {
+    "amd-train": 0.366,
+    "round": 4,
+    "rtx-5090": 0.469,
+    "rtx-pro-6000": 0.74
+   },
+   {
+    "amd-train": 0.677,
+    "round": 5,
+    "rtx-5090": 0.482,
+    "rtx-pro-6000": 0.704
+   },
+   {
+    "amd-train": 0.836,
+    "round": 6,
+    "rtx-5090": 0.354,
+    "rtx-pro-6000": 0.833
+   },
+   {
+    "amd-train": 0.769,
+    "round": 7,
+    "rtx-5090": 0.554,
+    "rtx-pro-6000": 0.443
+   }
+  ]
+ },
+ "harvest": {
+  "coding": {
+   "final_invariants": {
+    "tests_failed": 0,
+    "tests_passed": 40,
+    "wrong_acc": 0
+   },
+   "jsonl": "/home/cklaus/projects/axon/.artifacts/omniworld_coding_seed42.jsonl",
+   "mode": "coding",
+   "policy": "random",
+   "seconds": 0.001,
+   "seed": 42,
+   "steps": 40,
+   "steps_per_sec": 28388.4
+  },
+  "game": {
+   "final_invariants": {
+    "hp": 100,
+    "inventory": 1,
+    "quests_done": 0,
+    "score": 0,
+    "wrong_acc": 0
+   },
+   "jsonl": "/home/cklaus/projects/axon/.artifacts/omniworld_game_seed42.jsonl",
+   "mode": "game",
+   "policy": "random",
+   "seconds": 0.002,
+   "seed": 42,
+   "steps": 40,
+   "steps_per_sec": 19417.3
+  },
+  "ui_ux": {
+   "final_invariants": {
+    "clicks": 40,
+    "contrast_failures": 0,
+    "latency_ms": 110.9,
+    "layout_overlaps": 0,
+    "wrong_acc": 0
+   },
+   "jsonl": "/home/cklaus/projects/axon/.artifacts/omniworld_ui_ux_seed42.jsonl",
+   "mode": "ui_ux",
+   "policy": "random",
+   "seconds": 0.0,
+   "seed": 42,
+   "steps": 40,
+   "steps_per_sec": 187572.4
+  }
+ },
+ "kind": "cere_omniworld_harvest",
+ "modes": {
+  "coding": 40,
+  "game": 40,
+  "ui_ux": 40
+ },
+ "total_steps": 120,
+ "version": 2
+}

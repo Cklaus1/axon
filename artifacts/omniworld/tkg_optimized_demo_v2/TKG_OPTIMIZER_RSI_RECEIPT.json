@@ -1,0 +1,79 @@
+{
+  "generated_at_utc": "2026-12-10T06:54:34+00:00",
+  "passes": {
+    "artifacts": [
+      "artifacts/omniworld/tkg_optimized_demo_v2/tkg_dedup_merged.sqlite",
+      "artifacts/omniworld/tkg_optimized_demo_v2/tkg_autoindex_evolved.sqlite",
+      "artifacts/omniworld/tkg_optimized_demo_v2/tiered/tkg_hot.sqlite",
+      "artifacts/omniworld/tkg_optimized_demo_v2/tiered/engram_hot.json",
+      "artifacts/omniworld/tkg_optimized_demo_v2/tiered/cold_tail.jsonl.zlib",
+      "artifacts/omniworld/tkg_optimized_demo_v2/tiered/tier_manifest.json"
+    ],
+    "autoindex_evolved": {
+      "evolution_metrics": {
+        "baseline": {
+          "mrr": 1.0,
+          "ndcg_at_10": 1.0,
+          "recall_at_1": 1.0
+        },
+        "evolved": {
+          "mrr": 1.0,
+          "ndcg_at_10": 1.0,
+          "recall_at_1": 1.0
+        },
+        "ndcg_gain": 0.0
+      },
+      "facts": 11,
+      "mrr": 0.0,
+      "p99_ms": 0.0,
+      "queries": 0,
+      "recall_at_1": 0.0,
+      "size_mb": 0.0312,
+      "winning_ops": [
+        "identity"
+      ]
+    },
+    "dedup_authority_merged": {
+      "compression_ratio": 1.0909,
+      "facts": 11,
+      "input_facts": 12,
+      "merged_facts": 11,
+      "mrr": 1.0,
+      "p99_ms": 0.0529,
+      "queries": 11,
+      "recall_at_1": 1.0,
+      "sealed_skipped": 0,
+      "size_mb": 0.0273
+    },
+    "hot_engram_tiered": {
+      "cold_compressed_mb": 0.0007,
+      "cold_facts": 9,
+      "cold_sha256": "791642bb3f91e1933893502856e5db9b62de9083a0a06316a05dca704ba35608",
+      "engram_bench": {
+        "hit_rate": 1.0,
+        "median_ms": 0.01916,
+        "p99_ms": 0.00819,
+        "queries": 2
+      },
+      "facts": 2,
+      "hot_budget_enforced": true,
+      "mrr": 1.0,
+      "p99_ms": 0.0207,
+      "queries": 2,
+      "recall_at_1": 1.0,
+      "size_mb": 0.0273
+    },
+    "input_db": "artifacts/omniworld/test_tkg_demo_v2.sqlite",
+    "raw": {
+      "facts": 12,
+      "mrr": 0.6042,
+      "p99_ms": 0.0078,
+      "queries": 12,
+      "recall_at_1": 0.3333,
+      "size_mb": 0.0078
+    },
+    "wrong_acc": 0
+  },
+  "schema": "cere_tkg_optimizer_rsi/1",
+  "wrong_acc": 0
+}

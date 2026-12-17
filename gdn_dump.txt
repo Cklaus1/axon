@@ -1,0 +1,87 @@
+  614 class GatedDeltaNet(_MODULE_BASE):
+  615     """Linear-attention block. Uses fla.layers.GatedDeltaNet on CUDA when available, else a clean
+  616     deterministic fallback: causal gated depthwise Conv1d + linear (no extra deps)."""
+  617 
+  618     def __init__(self, cfg: Profile, use_cuda: bool, layer_idx: int = 0):
+  619         super().__init__()
+  620         import torch.nn as nn
+  621         self.cfg = cfg
+  622         self.use_fla = False
+  623         self._fla = None
+  624         if use_cuda:
+  625             os.environ.setdefault("TRITON_CACHE_DIR", "/var/cache/axon-triton")
+  626             try:
+  627                 from fla.layers import GatedDeltaNet as _FlaGDN  # type: ignore
+  628                 self._fla = _FlaGDN
+  629                 self.use_fla = True
+  630             except Exception:
+  631                 self.use_fla = False
+  632         if self.use_fla:
+  633             self.inner = self._fla(
+  634                 hidden_size=cfg.n_embd,
+  635                 expand_v=1.0,
+  636                 head_dim=cfg.n_embd // cfg.n_head,
+  637                 num_heads=cfg.n_head,
+  638                 mode="chunk",
+  639                 use_gate=True,
+  640                 use_short_conv=True,
+  641                 layer_idx=layer_idx,
+  642             )
+  643         else:
+  644             self.in_proj = nn.Linear(cfg.n_embd, 3 * cfg.n_embd, bias=False)
+  645             self.conv = nn.Conv1d(cfg.n_embd, cfg.n_embd, kernel_size=4, groups=cfg.n_embd,
+  646                                   padding=3, bias=False)
+  647             self.gate = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
+  648             self.out = nn.Linear(cfg.n_embd, cfg.n_embd, bias=False)
+  649 
+  650     def forward(self, x: Any) -> Any:
+  651         import torch
+  652         B, T, C = x.shape
+  653         if self.use_fla:
+  654             res = self.inner(x)
+  655             return res[0] if isinstance(res, tuple) else res
+  656         qkv = self.in_proj(x)
+  657         q, _k, v = qkv.chunk(3, dim=-1)
+  658         vc = self.conv(v.transpose(1, 2))[..., :T].transpose(1, 2)
+  659         gate = torch.sigmoid(self.gate(x))
+  660         return self.out(q * (vc * gate))
+  661 
+  662 
+  663 class FineGrainedMoE(_MODULE_BASE):
+  664     """8 fine-grained routed experts (top-2) + optional always-active shared expert, SwiGLU or
+  665     Squared-ReLU (Amazon Ergo / SmolLM3 style), aux-loss-free bias.
+  666 
+  667     Optional DeepSeek-V4-style `clamp_limit` (clamps SwiGLU gate/up pre-activations to
+  668     [-clamp_limit, clamp_limit]) and LongCat-2.5-style `n_zero_experts` identity-skip experts
+  669     (experts e >= n_experts - n_zero_experts return the token unchanged: 0 MLP FLOPs; their
+  670     weights are registered with requires_grad=False so count_params() excludes them)."""
+  671 
+  672     def __init__(self, cfg: Profile, n_experts: int = 8, top_k: int = 2, use_shared: bool = True,
+  673                  activation: str = "swiglu", clamp_limit: float | None = None,
+  674                  n_zero_experts: int = 0):
+  675         super().__init__()
+  676         import torch
+  677         import torch.nn as nn
+  678         assert activation in ("swiglu", "relu2"), f"unknown MoE activation {activation!r}"
+  679         assert 0 <= n_zero_experts < n_experts, f"n_zero_experts {n_zero_experts} out of range"
+  680         self.cfg = cfg
+  681         self.n_experts = n_experts
+  682         self.top_k = top_k
+  683         self.use_shared = use_shared
+  684         self.activation = activation
+  685         self.clamp_limit = clamp_limit
+  686         self.n_zero_experts = n_zero_experts
+  687         self.n_compute_experts = n_experts - n_zero_experts
+  688         if activation == "relu2":
+  689             # relu2 has half the per-token weights of swiglu at the same inter size; double
+  690             # expert_inter (n_embd*2) and shared_inter (n_embd*3) so active params are fair vs SwiGLU.
+  691             self.expert_inter = cfg.n_embd * 2
+  692             self.shared_inter = cfg.n_embd * 3
+  693         else:
+  694             self.expert_inter = cfg.n_embd if use_shared else max(cfg.n_embd, int(cfg.n_embd * 1.5))
+  695             self.shared_inter = cfg.n_embd * 2
+  696         self.gate = nn.Linear(cfg.n_embd, n_experts, bias=False)
+  697         self.register_buffer("bias", torch.zeros(n_experts))
+  698         self._w1 = nn.ParameterList([
+  699             nn.Parameter(torch.randn(self.expert_inter, cfg.n_embd) * 0.02) for _ in range(n_experts)])
+  700         self._w2 = nn.ParameterList([
