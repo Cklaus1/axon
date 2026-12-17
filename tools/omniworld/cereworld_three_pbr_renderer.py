@@ -13588,7 +13588,7 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       const pfx = spec || { tone_mapping: 'ACESFilmicToneMapping', exposure: 1.12, bloom_strength: 0.6, volumetric_god_rays: { enabled: true, tint: '#fbbf24' }, dynamic_bounce_probes: 4 };
       if (typeof THREE !== 'undefined' && typeof renderer !== 'undefined' && renderer) {
         if (typeof THREE.ACESFilmicToneMapping !== 'undefined') renderer.toneMapping = THREE.ACESFilmicToneMapping;
-        renderer.toneMappingExposure = (_CERE_WID === 'neon_harbor') ? 1.26 : ((_CERE_WID === 'sunken_catacombs') ? Math.max(1.54, Number(pfx.exposure || 1.12)) : Number(pfx.exposure || 1.12));
+        renderer.toneMappingExposure = (_CERE_WID === 'neon_harbor') ? 1.48 : ((_CERE_WID === 'sunken_catacombs') ? Math.max(1.82, Number(pfx.exposure || 1.12)) : Number(pfx.exposure || 1.12));
       }
       if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
         if (!godRayMesh && pfx.volumetric_god_rays && pfx.volumetric_god_rays.enabled) {
@@ -13601,9 +13601,12 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
           scene.add(godRayMesh);
         }
         if (bounceProbes.length === 0) {
+          const zc = (_CERE_WID === 'sunken_catacombs') ? [0xf59e0b, 0x2dd4bf, 0xfbbf24, 0x38bdf8] : ((_CERE_WID === 'neon_harbor') ? [0xfbbf24, 0x38bdf8, 0xc084fc, 0x22d3ee] : [0x93c5fd, 0x94a3b8, 0x64748b, 0x334155]);
+          const iF = (_CERE_WID === 'sunken_catacombs') ? 3.2 : ((_CERE_WID === 'neon_harbor') ? 2.6 : 0.35);
+          const dF = (_CERE_WID === 'sunken_catacombs') ? 36 : ((_CERE_WID === 'neon_harbor') ? 34 : 18);
           const nProbes = Math.min(4, Number(pfx.dynamic_bounce_probes || 2));
           for (let i = 0; i < nProbes; i++) {
-            const pl = new THREE.PointLight(0x93c5fd, 0.35, 18);
+            const pl = new THREE.PointLight(zc[i], iF, dF);
             pl.position.set((i - 1.5) * 10, 2.5, -8);
             scene.add(pl);
             bounceProbes.push(pl);
