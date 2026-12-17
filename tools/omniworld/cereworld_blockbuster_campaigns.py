@@ -1108,11 +1108,6 @@ class CampaignRuntimeStore:
             f"COUNTER {boss['counter_effect']} ({boss['counter_mult']}x dmg, {hit_stop_ms}ms hit-stop)!"
             if counter_bonus else (f"RESISTED ({mv} glanced off) — read: {boss['callout']}" if resisted else tell)
         )
-        audio_cues = {
-            "neon_harbor": "3D Spatial Audio Cue: High-voltage capacitor whine pitches up 400Hz right before release — audible even in heavy neon rain.",
-            "sunken_catacombs": "3D Spatial Audio Cue: Sub-bass bronze resonance & hissing cistern steam cue the exact deflect/evade beat in the dark.",
-            "founders_campus": "3D Spatial Audio Cue: Auditorium mic-feedback chime & crowd hush signal the 180ms live rebuttal timing window.",
-        }
         return {
             "ok": True,
             "boss_id": boss_id,
