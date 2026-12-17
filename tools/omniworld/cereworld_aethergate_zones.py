@@ -530,13 +530,15 @@ def _make_zone_quests() -> dict[str, list[dict[str, Any]]]:
         n = len(titles)
         for i, title in enumerate(titles):
             lv = lv_start + int((lv_end - lv_start) * (i / max(1, n - 1)))
+            kind = "main_story" if i % 4 == 0 else ("investigation" if i % 4 == 1 else ("boss_hunt" if i % 4 == 2 else "faction_side"))
             out.append({
                 "quest_id": f"{prefix}_{i+1:02d}",
                 "zone_id": zone_id,
                 "act": act_label,
                 "level": lv,
                 "title": title,
-                "kind": "main_story" if i % 4 == 0 else ("investigation" if i % 4 == 1 else ("boss_hunt" if i % 4 == 2 else "faction_side")),
+                "kind": kind,
+                "tier": "core_story" if kind in ("main_story", "boss_hunt") else "optional_contract",
             })
         return out
 
@@ -574,7 +576,7 @@ def _make_zone_quests() -> dict[str, list[dict[str, Any]]]:
         "Pulling the Grand Spillway Lever", "Water Past the Permanent Scar", "Inscribing the New Founders' Era",
     ]
     return {
-        "zone_1_valley": [{**q, "zone_id": "zone_1_valley"} for q in FOUNDERS_LINE_QUESTS],
+        "zone_1_valley": [{**q, "zone_id": "zone_1_valley", "tier": "core_story" if idx % 3 == 0 else "optional_contract"} for idx, q in enumerate(FOUNDERS_LINE_QUESTS)],
         "zone_2_sunken_cisterns": _build_band("zone_2_sunken_cisterns", "q_z2", "Act II Underground", 26, 55, z2_titles),
         "zone_3_ashen_ridge": _build_band("zone_3_ashen_ridge", "q_z3", "Act II/III Highlands", 50, 78, z3_titles),
         "zone_4_highgate_citadel": _build_band("zone_4_highgate_citadel", "q_z4", "Act III Climax", 75, 100, z4_titles),
@@ -784,6 +786,40 @@ def compile_full_4zone_campaign(engine: CereLegendsEngine | None = None) -> dict
 # ---------------------------------------------------------------------------
 # 5. Zone Travel & Multi-Zone State Store + API
 # ---------------------------------------------------------------------------
+SABLE_HAMMER_COMBAT_LINES: tuple[str, ...] = (
+    "Same iron I struck in 388 AC — let's see if it breaks cleaner than my oath!",
+    "Twin-anvil temper! Step inside the stagger window and take the joint!",
+    "Forged that lock with pride once; I'll unforge this bastard with the same wrist.",
+    "Hot steel doesn't argue — watch the knee-pin shear!",
+    "Broker coin buys thick plates, never honest rivets. Hit the seam!",
+    "Left glove's still scarred from the guild brand — this swing's overdue!",
+    "Quench crack! That armor's ringing hollow — finish it!",
+    "Keep your guard tight — I'll crack the shell, you drive the blade home.",
+    "Never liked watching good iron work for bad men. Break his stance!",
+    "Grain's split! Hit 'em now before they catch breath!",
+    "Not a speech, just a hammer — take the opening!",
+    "Won't hold. Nothing does, struck cold — finish the job!",
+)
+
+ZONE_LV25_SCAR_AMBIENT: dict[str, dict[str, str]] = {
+    "path_a_hold_measure": {
+        "zone_2_sunken_cisterns": "Lv.25 Scar (Path A — Hold the Measure): Ironhaven's cistern holds, Riverwatch's mills lie dust-dry, Pell refuses to speak, and Kettleworth's Toll-Brokers raid the under-race culverts.",
+        "zone_3_ashen_ridge": "Lv.25 Scar (Path A — Hold the Measure): Grain prices surged 1.45x on the highland switchback, Toll-Broker mercenaries hold the pass, and quarrymen curse Ironhaven's rationing.",
+        "zone_4_highgate_citadel": "Lv.25 Scar (Path A — Hold the Measure): Senators praise your defense of Clause 9 while hungry Riverwatch petitioners weep on the marble steps outside the Chamber.",
+    },
+    "path_b_turn_ninth_notch": {
+        "zone_2_sunken_cisterns": "Lv.25 Scar (Path B — Turn the Ninth Notch): Riverwatch's mills roar again, but Fourth Arch masonry collapsed into the cistern vaults and masons shore up cracking piers.",
+        "zone_3_ashen_ridge": "Lv.25 Scar (Path B — Turn the Ninth Notch): Iron/smithing rations spiked 1.60x across the quarry, Watch repair crews haul rope-bridge beams, and Riverwatch flour carts finally roll north.",
+        "zone_4_highgate_citadel": "Lv.25 Scar (Path B — Turn the Ninth Notch): Royal Foundry smiths grumble over the collapsed Fourth Arch scar while Riverwatch delegates cheer your defiance of the Toll Court.",
+    },
+    "undecided": {
+        "zone_2_sunken_cisterns": "Valley tension builds — the Upper Sluice wheel has not yet been turned past Notch 3.",
+        "zone_3_ashen_ridge": "Highland clans watch the nine arches below, waiting to see which town breaks first.",
+        "zone_4_highgate_citadel": "Highgate Senate awaits word from the Valley before ruling on Clause 9.",
+    },
+}
+
+
 class ZoneCampaignStore:
     def __init__(self, db_path: Path = DEFAULT_ZONES_DB) -> None:
         self.db_path = Path(db_path)
@@ -914,11 +950,11 @@ class ZoneCampaignStore:
             return {"ok": False, "error": f"unknown boss_id: {boss_id}"}
         mv = str(move or "light_combo").strip().lower()
         move_stats = {
-            "light_combo": (0.14, 16, 0),
-            "heavy_strike": (0.22, 26, 50),
-            "parry": (0.08, 38, 50),
+            "light_combo": (0.14, 15, 0),
+            "heavy_strike": (0.22, 24, 50),
+            "parry": (0.08, 34, 50),
             "dodge": (0.05, 10, 0),
-            "sable_hammer_q": (0.20, 45, 50),
+            "sable_hammer_q": (0.19, 32, 50),
             "finisher": (0.38, 0, 60),
         }
         if mv not in move_stats:
@@ -972,12 +1008,17 @@ class ZoneCampaignStore:
                     st["defeated_zone_bosses"].append(boss_id)
             combat_map[boss_id] = cur
             self._save(st)
+            sable_line = (
+                SABLE_HAMMER_COMBAT_LINES[(cur["turns"] + cur["sable_hammers"]) % len(SABLE_HAMMER_COMBAT_LINES)]
+                if mv == "sable_hammer_q"
+                else boss["sable_callout"]
+            )
             return {
                 "ok": True,
                 "move": mv,
                 "damage_dealt": dmg,
                 "hit_stop_ms": hit_stop_ms,
-                "sable_callout": boss["sable_callout"],
+                "sable_callout": sable_line,
                 "combat": cur,
                 "defeated_count": len(st["defeated_zone_bosses"]),
             }
@@ -1102,13 +1143,29 @@ def handle_aethergate_zones_api(
     if action == "present_zone_evidence":
         fid = str(payload.get("figure_id") or "").strip()
         cid = str(payload.get("clue_id") or "").strip()
-        rule = ZONE_EVIDENCE_RULES.get((fid, cid))
-        if not rule:
-            return {"ok": False, "error": f"no evidence rule for ({fid}, {cid})"}
         st = zstore.get_state(player_id)
         f_prog = fstore.get_state(player_id)
         if cid not in st["discovered_zone_clues"] and cid not in f_prog.get("discovered_clues", []):
             return {"ok": False, "error": f"clue_id '{cid}' not yet discovered"}
+        rule = ZONE_EVIDENCE_RULES.get((fid, cid))
+        if not rule:
+            # Real deduction friction: wrong accusation costs -1 Court Leverage and triggers in-character dismissal!
+            npc_m = _find_npc_any_zone(fid)
+            npc_nm = npc_m["name"] if npc_m else fid
+            new_lev = fstore.penalize_court_leverage(player_id, 1)
+            return {
+                "ok": True,
+                "figure_id": fid,
+                "clue_id": cid,
+                "alibi_cracked": False,
+                "wrong_accusation": True,
+                "court_leverage_delta": -1,
+                "court_leverage": new_lev,
+                "posture_shift": "dismissive_mockery",
+                "unlocked_branch": "",
+                "confrontation_note": f"{npc_nm} scoffs and pushes your {cid} aside: 'Bring real proof tied to my hand before wasting this chamber's time.' (-1 Court Leverage)",
+                "p_contra": 0.0,
+            }
         eng.record_player_deed(
             "aethergate_frontier",
             player_id=player_id,
@@ -1120,6 +1177,7 @@ def handle_aethergate_zones_api(
             "ok": True,
             "figure_id": fid,
             "clue_id": cid,
+            "wrong_accusation": False,
             "p_contra": 0.0,
             **rule,
         }
@@ -1130,11 +1188,15 @@ def handle_aethergate_zones_api(
         if not npc:
             return {"ok": False, "error": f"unknown figure_id: {fid}"}
         route = eng.get_runtime_dialogue_route("aethergate_frontier", str(payload.get("beat_kind") or "ambient"))
+        f_prog = fstore.get_state(player_id)
+        lv25_sp = str(f_prog.get("lv25_split") or "undecided")
+        scar_note = (ZONE_LV25_SCAR_AMBIENT.get(lv25_sp) or ZONE_LV25_SCAR_AMBIENT["undecided"]).get(npc["zone_id"], "")
+        ambient_txt = f"Active Zone: {npc['zone_id']} | {scar_note}" if scar_note else f"Active Zone: {npc['zone_id']}"
         card = eng.render_compact_npc_fact_card(
             "aethergate_frontier",
             fid,
             include_voice_dna=bool(route.get("include_voice_dna", True)),
-            ambient_delta=f"Active Zone: {npc['zone_id']}",
+            ambient_delta=ambient_txt,
             player_id=player_id,
         )
         prompt = (
@@ -1232,15 +1294,19 @@ def run_self_test() -> dict[str, Any]:
                 pe4["ok"] and pe4["alibi_cracked"] is True and pe4["p_contra"] == 0.0
                 and t2["ok"] and t2["p_contra"] == 0.0 and t2["zone_id"] == "zone_2_sunken_cisterns"
             )
-            # Multi-turn HP/Stagger/Sable-Q/Finisher combat kill + zone quest & item completion
+            # Multi-turn HP/Stagger/Sable-Q/Finisher combat kill + zone quest & item completion + wrong-clue penalty + Sable lines
             q2 = handle_aethergate_zones_api({"action": "advance_zone_quest", "quest_id": "q_z2_01"}, zone_store=zst, founders_store=fst, engine=eng)
             i2 = handle_aethergate_zones_api({"action": "collect_zone_item", "item_id": "item_z2_01"}, zone_store=zst, founders_store=fst, engine=eng)
-            b_moves = ["parry", "sable_hammer_q", "sable_hammer_q", "finisher", "heavy_strike", "sable_hammer_q", "sable_hammer_q", "finisher"]
+            wrong_pe = handle_aethergate_zones_api({"action": "present_zone_evidence", "figure_id": "fig_z2_siphon_warden", "clue_id": "clue_z4_01_12ac_charter"}, zone_store=zst, founders_store=fst, engine=eng)
+            b_moves = ["parry", "sable_hammer_q", "parry", "sable_hammer_q", "finisher", "heavy_strike", "parry", "sable_hammer_q", "finisher", "heavy_strike"]
             last_c = None
             saw_phase2 = False
             saw_stagger = False
+            sable_lines_seen = set()
             for mv in b_moves:
                 last_c = handle_aethergate_zones_api({"action": "boss_combat_step", "boss_id": "boss_z4_founders_archon", "move": mv}, zone_store=zst, founders_store=fst, engine=eng)
+                if mv == "sable_hammer_q":
+                    sable_lines_seen.add(last_c["sable_callout"])
                 if last_c["combat"]["phase"] >= 2:
                     saw_phase2 = True
                 if last_c["combat"]["staggered_window"]:
@@ -1251,6 +1317,8 @@ def run_self_test() -> dict[str, Any]:
                 q2["ok"] and i2["ok"] and last_c is not None and last_c["ok"]
                 and last_c["combat"]["defeated"] is True and last_c["combat"]["hp"] == 0
                 and saw_phase2 and saw_stagger
+                and wrong_pe["ok"] and wrong_pe["wrong_accusation"] is True and wrong_pe["court_leverage_delta"] == -1
+                and len(SABLE_HAMMER_COMBAT_LINES) == 12 and len(sable_lines_seen) >= 2
             )
         finally:
             zst.close()

@@ -574,6 +574,7 @@ const tealGlowTex = makeGlowTexture('rgba(160,255,238,0.88)', 'rgba(32,218,192,0
 // 1. Sculpted Heightmap Terrain (TerrainMesh) + Courtyard + Reflective Water Moat
 // ---------------------------------------------------------------------------
 function groundHeightAt(x, z){
+  if (window.__cereActiveZoneFlat) return 0.0;
   const d = Math.hypot(x, z);
   if (_initWorldId === "taste_arena" && Math.hypot(x, z + 1.6) <= 8.95) {
     let h = 0;
@@ -1657,7 +1658,7 @@ for (const n of townNpcs) {
 // Mount Aethergate Frontier: The Founders' Line (9-Arch Aqueduct, 6 Walk-In 3D Rooms, 9 Hover/Click Clues, Companion Sable, Town Consequences & Live CereLegends Chat)
 if (_initWorldId === 'aethergate_frontier') {
   try {
-    initAethergateFoundersLine({ THREE, scene, camera, renderer, groundHeightAt, teleportPlayer });
+    initAethergateFoundersLine({ THREE, scene, camera, renderer, groundHeightAt, teleportPlayer, gltfLoader });
   } catch (err) {
     console.warn('FoundersLine init warning:', err);
   }
@@ -3329,6 +3330,7 @@ function resolveWorldCollisions(nx, nz, entityRadius, skipId){
   const _playBound = Math.max(72, Math.min(440, Number(_worldSpec && _worldSpec.play_radius_m) || 290));
   let rx = Math.max(-_playBound, Math.min(_playBound, Number(nx) || 0));
   let rz = Math.max(-_playBound, Math.min(_playBound, Number(nz) || 0));
+  if (window.__cereActiveZoneFlat) return [rx, rz];
   const avatars = _collectSolidAvatars(sid);
   const taPedestals = (_initWorldId === 'taste_arena' && window.__cereTasteStage && window.__cereTasteStage.pedestalsGroup)
     ? window.__cereTasteStage.pedestalsGroup.children : null;
@@ -3579,6 +3581,7 @@ window.__cereAuditBoundingBoxes = function(){
 
 function avoidCameraOcclusion(camPos, lookAt){
   const out = camPos.clone();
+  if (window.__cereActiveZoneFlat) return out;
   for (const col of staticColliders) {
     if (!_colliderActive(col)) continue;
     const dx = out.x - col.x, dz = out.z - col.z;
@@ -5580,12 +5583,15 @@ function __cereSyncCameraPresetSync() {
   }
 }
 // Teleport player to world coords (respects collisions), used by fast-travel & scripted events
-function teleportPlayer(tx, tz) {
+function teleportPlayer(tx, tz, optYaw, optPitch, optDist) {
   const [nx, nz] = resolveWorldCollisions(tx, tz);
   playerX = nx; playerZ = nz;
   playerY = groundHeightAt(nx, nz);
   playerRig.position.set(playerX, playerY, playerZ);
-  goalTarget = [playerX, playerY + 1.4, playerZ];
+  if (typeof optYaw === 'number') { yaw = optYaw; autoOrbit = false; }
+  if (typeof optPitch === 'number') pitch = optPitch;
+  if (typeof optDist === 'number') dist = optDist;
+  goalTarget = [playerX, playerY + 1.6, playerZ - (window.__cereActiveZoneFlat ? 6.0 : 0.0)];
   target = goalTarget.slice();
   __cereSyncCameraPresetSync();
 }

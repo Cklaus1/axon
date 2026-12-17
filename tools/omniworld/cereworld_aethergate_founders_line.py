@@ -1255,19 +1255,40 @@ class FoundersLineRuntimeStore:
 
 
 
+    def penalize_court_leverage(self, player_id: str, penalty: int = 1) -> int:
+        """Deduct Court Leverage (floor 0) on a wrong evidence accusation."""
+        with self._lock:
+            st = self._get_or_create(player_id)
+            st["court_leverage"] = max(0, int(st.get("court_leverage", 0)) - max(1, int(penalty)))
+            self._save(st)
+            return int(st["court_leverage"])
+
     def present_evidence(self, player_id: str, figure_id: str, clue_id: str,
                           engine: CereLegendsEngine | None = None) -> dict[str, Any]:
-        """Present a discovered clue to confront an NPC. Updates CereLegends knowledge_edges,
-        records a scoped player_deed, tracks cracked alibis & court leverage, and returns
-        an in-character confrontation reply (p_contra == 0.0)."""
+        """Present a discovered clue to confront an NPC. Supports real deduction friction:
+        correct matches crack alibis (+court_leverage); wrong accusations cost -1 Court Leverage."""
         pair = (figure_id, clue_id)
         rule = EVIDENCE_CONFRONTATION_RULES.get(pair)
-        if rule is None:
-            return {"ok": False, "error": f"no confrontation rule for ({figure_id}, {clue_id})"}
         with self._lock:
             st = self._get_or_create(player_id)
             if clue_id not in st["discovered_clues"]:
                 return {"ok": False, "error": f"clue_id '{clue_id}' not yet discovered"}
+            if rule is None:
+                st["court_leverage"] = max(0, int(st.get("court_leverage", 0)) - 1)
+                self._save(st)
+                npc_m = next((n for n in FOUNDERS_LINE_NPCS if n["figure_id"] == figure_id), None)
+                npc_nm = npc_m["name"] if npc_m else figure_id
+                return {
+                    "ok": True,
+                    "alibi_cracked": False,
+                    "wrong_accusation": True,
+                    "court_leverage_delta": -1,
+                    "court_leverage": int(st["court_leverage"]),
+                    "posture_shift": "dismissive_mockery",
+                    "unlocked_branch": "",
+                    "confrontation_note": f"{npc_nm} pushes your {clue_id} aside coldly: 'You're guessing in the dark. Come back when your proof actually points at me.' (-1 Court Leverage)",
+                    "p_contra": 0.0,
+                }
             key = f"{figure_id}:{clue_id}"
             first_time = key not in st.get("presented_evidence", [])
             if first_time:
@@ -1286,6 +1307,7 @@ class FoundersLineRuntimeStore:
         return {
             "ok": True,
             "alibi_cracked": rule["alibi_cracked"],
+            "wrong_accusation": False,
             "court_leverage": int(st["court_leverage"]),
             "posture_shift": rule["posture_shift"],
             "unlocked_branch": rule["unlocked_branch"],
@@ -1747,7 +1769,7 @@ function speakCompanionBanter(banter) {{
 }}
 
 export function initAethergateFoundersLine(ctx) {{
-  const {{ THREE, scene, camera, renderer, groundHeightAt, teleportPlayer }} = ctx;
+  const {{ THREE, scene, camera, renderer, groundHeightAt, teleportPlayer, gltfLoader }} = ctx;
   if (!THREE || !scene || window.__cereFoundersLineInitialized) return window.__cereFoundersLine;
   window.__cereFoundersLineInitialized = true;
 
@@ -2683,19 +2705,53 @@ export function initAethergateFoundersLine(ctx) {{
   _zSharedGeos.zoneFloor.rotateX(-Math.PI / 2);
 
   let _zone1HiddenObjs = [];
+  const _zone1HiddenSet = new Set();
   function _toggleZone1Surface(showZone1) {{
-    if (!showZone1 && _zone1HiddenObjs.length === 0) {{
+    if (!showZone1) {{
       for (const ch of scene.children) {{
-        if (!ch || ch === root || ch.isLight || ch.name === 'playerRig') continue;
+        if (!ch || ch === root || ch.isLight || ch.name === 'playerRig' || _zone1HiddenSet.has(ch)) continue;
+        _zone1HiddenSet.add(ch);
         _zone1HiddenObjs.push({{ obj: ch, prev: ch.visible }});
         ch.visible = false;
       }}
-    }} else if (showZone1 && _zone1HiddenObjs.length > 0) {{
+    }} else if (_zone1HiddenObjs.length > 0) {{
       for (const entry of _zone1HiddenObjs) {{
         entry.obj.visible = entry.prev;
       }}
       _zone1HiddenObjs = [];
+      _zone1HiddenSet.clear();
     }}
+  }}
+
+  const _zoneGlbCache = new Map();
+  let _zoneMountEpoch = 0;
+  function _mountZoneGlb(glbName, x, y, z, targetHeight, rotY, targetGroup, epoch, fallbackMesh) {{
+    if (!gltfLoader || !glbName) return;
+    const url = '/v1/media/files/' + glbName;
+    const placeClone = (proto) => {{
+      if (epoch !== _zoneMountEpoch) return;
+      const clone = proto.clone(true);
+      const box = new THREE.Box3().setFromObject(clone);
+      const sz = new THREE.Vector3(); box.getSize(sz);
+      const sc = sz.y > 0.05 ? (targetHeight / sz.y) : 1.0;
+      clone.scale.setScalar(sc);
+      const box2 = new THREE.Box3().setFromObject(clone);
+      clone.position.set(x, y - box2.min.y, z);
+      clone.rotation.y = rotY || 0;
+      targetGroup.add(clone);
+      if (fallbackMesh) fallbackMesh.visible = false;
+    }};
+    if (_zoneGlbCache.has(url)) {{
+      placeClone(_zoneGlbCache.get(url));
+      return;
+    }}
+    try {{
+      gltfLoader.load(url, (gltf) => {{
+        if (!gltf || !gltf.scene) return;
+        _zoneGlbCache.set(url, gltf.scene);
+        placeClone(gltf.scene);
+      }}, undefined, () => {{}});
+    }} catch (_) {{}}
   }}
 
   function _clearStreamedInteractives() {{
@@ -2711,12 +2767,15 @@ export function initAethergateFoundersLine(ctx) {{
 
   function _mountStreamedZoneLandmarks(zoneId, zoneData) {{
     _clearStreamedInteractives();
+    const myEpoch = ++_zoneMountEpoch;
     bossHud.style.display = 'none';
     if (zoneId === 'zone_1_valley') {{
+      window.__cereActiveZoneFlat = false;
       _toggleZone1Surface(true);
       aqueductGroup.visible = true;
       return;
     }}
+    window.__cereActiveZoneFlat = true;
     _toggleZone1Surface(false);
     aqueductGroup.visible = false;
     if (zoneId === 'zone_2_sunken_cisterns') {{
@@ -2727,23 +2786,31 @@ export function initAethergateFoundersLine(ctx) {{
       river.position.set(0, 0.08, -45);
       streamedZoneGroup.add(river);
       for (let i = 0; i < 10; i++) {{
-        const zpos = 24 - i * 16;
+        const zpos = 18 - i * 14;
         const arch = new THREE.Mesh(_zSharedGeos.arch, _zSharedMats.vault);
         arch.position.set(0, 0.5, zpos);
         const pL = new THREE.Mesh(_zSharedGeos.pier, _zSharedMats.vault); pL.position.set(-10.2, 6, zpos);
         const pR = new THREE.Mesh(_zSharedGeos.pier, _zSharedMats.vault); pR.position.set(10.2, 6, zpos);
         streamedZoneGroup.add(arch, pL, pR);
       }}
-      const l1 = new THREE.PointLight(0x8f5cff, 3.2, 85); l1.position.set(0, 7.5, -18);
-      const l2 = new THREE.PointLight(0x22d3ee, 2.4, 95); l2.position.set(0, 8.5, -62);
+      const l1 = new THREE.PointLight(0x8f5cff, 4.2, 95); l1.position.set(0, 7.5, -14);
+      const l2 = new THREE.PointLight(0x22d3ee, 3.2, 110); l2.position.set(0, 8.5, -52);
       streamedZoneGroup.add(l1, l2);
+      // Real sculpted GLBs right inside the Zone 2 subterranean arrival vista!
+      _mountZoneGlb('catacomb_ruined_arch_3d.glb', 0, 0, -14, 7.2, 0, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('catacomb_gothic_pillar_3d.glb', -7.5, 0, -8, 6.2, 0.2, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('catacomb_gothic_pillar_3d.glb', 7.5, 0, -8, 6.2, -0.2, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('catacomb_iron_brazier_3d.glb', -5.2, 0, -2, 2.2, 0, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('catacomb_iron_brazier_3d.glb', 5.2, 0, -2, 2.2, 0, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('catacomb_altar_3d.glb', 0, 0, -28, 3.6, 0, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('cedar_river_skiff.glb', 3.4, 0.15, -6, 1.35, 0.4, streamedZoneGroup, myEpoch);
     }} else if (zoneId === 'zone_3_ashen_ridge') {{
       const flr = new THREE.Mesh(_zSharedGeos.zoneFloor, _zSharedMats.ridgeFloor);
       flr.position.y = -0.05;
       streamedZoneGroup.add(flr);
       for (let i = 0; i < 5; i++) {{
-        const tx = -42 + i * 21;
-        const tz = -18 - (i % 2) * 18;
+        const tx = -36 + i * 18;
+        const tz = -22 - (i % 2) * 14;
         const tw = new THREE.Mesh(_zSharedGeos.tower, _zSharedMats.basalt);
         tw.position.set(tx, 7.5, tz);
         const cap = new THREE.Mesh(_zSharedGeos.snowCap, _zSharedMats.snow);
@@ -2752,29 +2819,43 @@ export function initAethergateFoundersLine(ctx) {{
       }}
       for (let k = 0; k < 4; k++) {{
         const pk = new THREE.Mesh(_zSharedGeos.peak, k % 2 === 0 ? _zSharedMats.basalt : _zSharedMats.snow);
-        pk.position.set(-68 + k * 46, 20, -92 - (k % 2) * 18);
+        pk.position.set(-54 + k * 36, 20, -76 - (k % 2) * 16);
         streamedZoneGroup.add(pk);
       }}
       const caldera = new THREE.Mesh(_zSharedGeos.caldera, _zSharedMats.ember);
       caldera.rotation.x = Math.PI / 2;
-      caldera.position.set(0, 0.7, -54);
-      const lavaLight = new THREE.PointLight(0xff5a1f, 3.8, 110); lavaLight.position.set(0, 9, -54);
+      caldera.position.set(0, 0.7, -42);
+      const lavaLight = new THREE.PointLight(0xff5a1f, 4.5, 120); lavaLight.position.set(0, 10, -40);
       streamedZoneGroup.add(caldera, lavaLight);
+      // Real sculpted GLBs right inside the Zone 3 highland arrival vista!
+      _mountZoneGlb('fantasy_watchtower_3d.glb', -11, 0, -14, 11.5, 0.3, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('fantasy_watchtower_3d.glb', 11, 0, -16, 11.5, -0.35, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('fantasy_stone_arch_3d.glb', 0, 0, -10, 6.8, 0, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('fantasy_village_cottage_3d.glb', -15, 0, -4, 5.6, 0.55, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('catacomb_iron_brazier_3d.glb', -4.5, 0, -3, 2.2, 0, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('catacomb_iron_brazier_3d.glb', 4.5, 0, -3, 2.2, 0, streamedZoneGroup, myEpoch);
     }} else if (zoneId === 'zone_4_highgate_citadel') {{
       const flr = new THREE.Mesh(_zSharedGeos.zoneFloor, _zSharedMats.citadelFloor);
       flr.position.y = -0.05;
       streamedZoneGroup.add(flr);
       for (let i = 0; i < 10; i++) {{
-        const zpos = 14 - i * 10;
-        const colL = new THREE.Mesh(_zSharedGeos.col, _zSharedMats.marble); colL.position.set(-13, 6.2, zpos);
-        const colR = new THREE.Mesh(_zSharedGeos.col, _zSharedMats.marble); colR.position.set(13, 6.2, zpos);
+        const zpos = 12 - i * 9;
+        const colL = new THREE.Mesh(_zSharedGeos.col, _zSharedMats.marble); colL.position.set(-12, 6.2, zpos);
+        const colR = new THREE.Mesh(_zSharedGeos.col, _zSharedMats.marble); colR.position.set(12, 6.2, zpos);
         streamedZoneGroup.add(colL, colR);
       }}
-      const dais = new THREE.Mesh(_zSharedGeos.dais, _zSharedMats.marble); dais.position.set(0, 0.7, -26);
-      const spireCrown = new THREE.Mesh(_zSharedGeos.spire, _zSharedMats.gold); spireCrown.position.set(0, 19, -68);
-      const beam = new THREE.Mesh(_zSharedGeos.beam, _zSharedMats.beam); beam.position.set(0, 38, -68);
-      const goldLight = new THREE.PointLight(0xfacc15, 3.6, 120); goldLight.position.set(0, 14, -34);
+      const dais = new THREE.Mesh(_zSharedGeos.dais, _zSharedMats.marble); dais.position.set(0, 0.7, -22);
+      const spireCrown = new THREE.Mesh(_zSharedGeos.spire, _zSharedMats.gold); spireCrown.position.set(0, 19, -56);
+      const beam = new THREE.Mesh(_zSharedGeos.beam, _zSharedMats.beam); beam.position.set(0, 38, -56);
+      const goldLight = new THREE.PointLight(0xfacc15, 4.4, 130); goldLight.position.set(0, 14, -24);
       streamedZoneGroup.add(dais, spireCrown, beam, goldLight);
+      // Real sculpted GLBs right inside the Zone 4 Citadel arrival vista!
+      _mountZoneGlb('aethergate_frontier_grand_archway.glb', 0, 0, -8, 8.2, 0, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('aethergate_frontier_spire_tower.glb', 0, 0, -48, 26.0, 0, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('aethergate_frontier_sculpted_fountain.glb', 0, 0, -18, 3.8, 0, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('aethergate_frontier_lantern_shrine.glb', -7.5, 0, -4, 3.6, 0.2, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('aethergate_frontier_lantern_shrine.glb', 7.5, 0, -4, 3.6, -0.2, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('chapel-portico-01.glb', -18, 0, -24, 9.5, 0.6, streamedZoneGroup, myEpoch);
     }}
     const _regStreamed = (obj) => {{ streamedZoneGroup.add(obj); streamedInteractives.push(obj); interactives.push(obj); }};
     // Clickable return-to-valley Zone Gate
@@ -2808,21 +2889,36 @@ export function initAethergateFoundersLine(ctx) {{
       g.userData = {{ kind: 'founders_zone_waystone', pos: ws.pos, label: `Waystone: ${{ws.name}}`, mesh: m }};
       _regStreamed(g);
     }}
-    for (const boss of (zoneData?.bosses || [])) {{
-      const [bx, , bz] = boss.pos || [0, 0, -40];
+    const bossGlbMap = {{
+      zone_2_sunken_cisterns: ['catacomb_bell_boss.glb', 'boss_sentinel_3d.glb', 'catacomb_bell_boss.glb'],
+      zone_3_ashen_ridge: ['boss_sentinel_3d.glb', 'catacomb_bell_boss.glb', 'obsidian_drake_boss.glb'],
+      zone_4_highgate_citadel: ['boss_sentinel_3d.glb', 'catacomb_bell_boss.glb', 'obsidian_drake_boss.glb'],
+    }};
+    const npcGlbPool = ['detective_vance_npc.glb', 'hana_keeper_npc.glb', 'orion_npc_3d.glb', 'lyra_npc_3d.glb', 'ash_peddler_npc.glb'];
+    const bossList = zoneData?.bosses || [];
+    for (let bi = 0; bi < bossList.length; bi++) {{
+      const boss = bossList[bi];
+      const bx = bi === 0 ? 0 : (boss.pos?.[0] || 0);
+      const bz = bi === 0 ? -24 : (boss.pos?.[2] || -40);
       const m = new THREE.Mesh(_zSharedGeos.boss, _zSharedMats.boss);
       m.position.y = 1.9; m.userData.baseEmissive = 0.75;
       const g = new THREE.Group(); g.position.set(bx, 0, bz); g.add(m);
       g.userData = {{ kind: 'founders_zone_boss', bossId: boss.boss_id, label: `Fight Boss (Lv.${{boss.level}}): ${{boss.name}}`, mesh: m }};
       _regStreamed(g);
+      const bGlb = (bossGlbMap[zoneId] || [])[bi] || 'boss_sentinel_3d.glb';
+      _mountZoneGlb(bGlb, 0, 0, 0, 4.2, 0, g, myEpoch, m);
     }}
-    for (const npc of (zoneData?.npcs || []).slice(0, 5)) {{
-      const [nx, , nz] = npc.pos || [0, 0, -15];
+    const npcList = (zoneData?.npcs || []).slice(0, 5);
+    for (let ni = 0; ni < npcList.length; ni++) {{
+      const npc = npcList[ni];
+      const nx = ni === 0 ? -3.8 : (ni === 1 ? 3.8 : (npc.pos?.[0] || 0));
+      const nz = ni < 2 ? -4.5 : (npc.pos?.[2] || -15);
       const m = new THREE.Mesh(_zSharedGeos.npc, _zSharedMats.npc);
       m.position.y = 0.85; m.userData.baseEmissive = 0.4;
       const g = new THREE.Group(); g.position.set(nx, 0, nz); g.add(m);
       g.userData = {{ kind: 'founders_zone_npc', figureId: npc.figure_id, label: `Talk to ${{npc.name}} (${{npc.role}})`, mesh: m }};
       _regStreamed(g);
+      _mountZoneGlb(npcGlbPool[ni % npcGlbPool.length], 0, 0, 0, 1.82, ni === 0 ? 0.35 : -0.35, g, myEpoch, m);
     }}
   }}
 
@@ -2849,9 +2945,12 @@ export function initAethergateFoundersLine(ctx) {{
       }}
     }}
     if (z.mood) adaptiveScore.setMood(z.mood);
-    const sp = z.spawn_pos || [0, 0, 10];
-    if (typeof teleportPlayer === 'function') teleportPlayer(sp[0], sp[2]);
-    else if (typeof window.__cereTeleportPlayer === 'function') window.__cereTeleportPlayer(sp[0], sp[2]);
+    const sp = target === 'zone_1_valley' ? (z.spawn_pos || [0, 0, 6]) : [0, 0, 6.5];
+    const tp = typeof teleportPlayer === 'function' ? teleportPlayer : window.__cereTeleportPlayer;
+    if (typeof tp === 'function') {{
+      if (target === 'zone_1_valley') tp(sp[0], sp[2], 0.08, 0.24, 12.8);
+      else tp(sp[0], sp[2], 0.0, 0.16, 13.5);
+    }}
     const el = document.getElementById('foundersDistrictCompass');
     if (el) el.textContent = `🗺️ Zone ${{z.num || ''}}: ${{z.name || target}} (${{z.area_km2 || ''}} km²)`;
     showVisualSoundRadar(`🗺️ Entered ${{z.name || target}} — ${{z.act || ''}} (${{z.area_km2 || ''}} km²)`);
@@ -2873,6 +2972,7 @@ export function initAethergateFoundersLine(ctx) {{
 
   // Per-frame animation loop: 50ms hit-stop freeze + Companion Sable follow + proximity banter + Consequence patrols + Lv.100 water shimmer + Sluice Wheel turn + LOD culling + district compass + adaptive score mood
   function updateFoundersLine(dt, tSec, playerState) {{
+    if (activeZoneId !== 'zone_1_valley') _toggleZone1Surface(false);
     if (performance.now() < hitStopUntil) return;
     // Spatial LOD culling: keep waystones & companion always visible; cull distant micro-clues (>165m)
     if (playerState && typeof playerState.x === 'number') {{
@@ -3102,6 +3202,10 @@ def run_self_test() -> dict[str, Any]:
                     {"action": "present_evidence", "figure_id": "fig_corvus", "clue_id": "clue_04_two_orders"},
                     store=store_p2, engine=eng,
                 )
+                pe_wrong = handle_aethergate_founders_api(
+                    {"action": "present_evidence", "figure_id": "fig_pell", "clue_id": "clue_04_two_orders"},
+                    store=store_p2, engine=eng,
+                )
                 sh = handle_aethergate_founders_api(
                     {"action": "sable_hammer_assist", "boss_id": "boss_toll_enforcer"},
                     store=store_p2, engine=eng,
@@ -3119,6 +3223,7 @@ def run_self_test() -> dict[str, Any]:
             checks["phase2_evidence_sable_bosses_encounters_ok"] = (
                 pe["ok"] and pe["alibi_cracked"] is True and pe["p_contra"] == 0.0 and pe["court_leverage"] >= 3
                 and pe_dup["court_leverage"] == pe["court_leverage"]
+                and pe_wrong["ok"] and pe_wrong["wrong_accusation"] is True and pe_wrong["court_leverage"] == pe["court_leverage"] - 1
                 and sh["ok"] and sh["stagger_delta"] == 45 and sh["hit_stop_ms"] == 50
                 and len(ACT1_BOSS_ROSTER) == 3 and len(ACT1_ROADSIDE_ENCOUNTERS) == 5
                 and eb["ok"] and re_["ok"]
