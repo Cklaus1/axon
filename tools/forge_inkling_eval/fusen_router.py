@@ -14018,6 +14018,37 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(500, "application/json", json.dumps({"error": f"legends/action: {exc}"}).encode("utf-8"))
                 return
 
+            if urllib.parse.urlsplit(self.path).path in ("/v1/cereworld/aethergate/voice", "/v1/mel/tts"):
+                if length > 65_536:
+                    self._send(413, "application/json", b'{"error":"payload_too_large"}')
+                    return
+                raw_in = self.rfile.read(length)
+                try:
+                    data = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(data, dict):
+                    self._send(400, "application/json", b'{"error":"JSON body must be an object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_neural_tts import synthesize_neural_tts_wav  # type: ignore[import-not-found]
+                    spd_val = data.get("speed")
+                    res = synthesize_neural_tts_wav(
+                        str(data.get("text") or ""),
+                        voice=str(data.get("voice") or ""),
+                        figure_id=str(data.get("figure_id") or ""),
+                        speed=float(spd_val) if isinstance(spd_val, (int, float)) else None,
+                    )
+                    if not res.get("ok"):
+                        self._send(400, "application/json", json.dumps(res).encode("utf-8"))
+                        return
+                    self._send(200, "audio/wav", res["wav_bytes"])
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"neural_tts: {exc}"}).encode("utf-8"))
+                return
+
             if urllib.parse.urlsplit(self.path).path == "/v1/cereworld/aethergate/founders-line/action":
                 if length > 262_144:
                     self._send(413, "application/json", b'{"error":"payload_too_large"}')

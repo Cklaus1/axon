@@ -1609,6 +1609,127 @@ function showVisualSoundRadar(text, isAlert = false) {{
   window.__cereRadarTimer = setTimeout(() => {{ el.style.opacity = '0'; }}, 4200);
 }}
 
+let _activeVoiceAudio = null;
+async function playNpcVoice(figureId, text) {{
+  const clean = String(text || '').replace(/\\[[^\\]]*\\]/g, '').trim().slice(0, 320);
+  if (!clean) return {{ ok: false, engine: 'empty' }};
+  try {{
+    const r = await fetch('/v1/cereworld/aethergate/voice', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ figure_id: String(figureId || 'fig_sable'), text: clean }}),
+    }});
+    if (r.ok) {{
+      const blob = await r.blob();
+      if (blob && blob.size > 1000) {{
+        if (_activeVoiceAudio) {{ try {{ _activeVoiceAudio.pause(); }} catch (_) {{}} }}
+        const url = URL.createObjectURL(blob);
+        const au = new Audio(url);
+        au.volume = 0.85;
+        au.onended = () => URL.revokeObjectURL(url);
+        _activeVoiceAudio = au;
+        au.play().catch(() => {{}});
+        return {{ ok: true, engine: 'kokoro_82m_cpu', bytes: blob.size }};
+      }}
+    }}
+  }} catch (_) {{}}
+  try {{
+    if ('speechSynthesis' in window && typeof SpeechSynthesisUtterance === 'function') {{
+      window.speechSynthesis.cancel();
+      const u = new SpeechSynthesisUtterance(clean);
+      u.rate = 0.96;
+      u.volume = 0.65;
+      window.speechSynthesis.speak(u);
+      return {{ ok: true, engine: 'speech_synthesis_fallback' }};
+    }}
+  }} catch (_) {{}}
+  return {{ ok: false, engine: 'none' }};
+}}
+
+class AdaptiveScoreEngine {{
+  constructor() {{
+    this.ctx = null;
+    this.enabled = false;
+    this.mood = 'bazaar_valley';
+    this.combatIntensity = 0.0;
+    this.masterGain = null;
+    this.droneOsc = null;
+    this.padOsc = null;
+    this.combatOsc = null;
+    this.combatGain = null;
+    this.MOOD_FREQS = {{
+      bazaar_valley: [146.83, 220.00],
+      ironhaven_forge: [110.00, 164.81],
+      toll_court: [130.81, 196.00],
+      riverwatch_wharf: [174.61, 261.63],
+      sunken_cisterns: [98.00, 146.83],
+      ashen_ridge: [123.47, 185.00],
+      highgate_citadel: [138.59, 207.65],
+    }};
+  }}
+  _ensureAudio() {{
+    if (this.ctx) return true;
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return false;
+    try {{
+      this.ctx = new AC();
+      this.masterGain = this.ctx.createGain();
+      this.masterGain.gain.value = 0.0;
+      const lp = this.ctx.createBiquadFilter();
+      lp.type = 'lowpass'; lp.frequency.value = 740;
+      this.masterGain.connect(lp); lp.connect(this.ctx.destination);
+      this.droneOsc = this.ctx.createOscillator();
+      this.droneOsc.type = 'triangle';
+      this.padOsc = this.ctx.createOscillator();
+      this.padOsc.type = 'sine';
+      this.combatOsc = this.ctx.createOscillator();
+      this.combatOsc.type = 'sawtooth';
+      this.combatGain = this.ctx.createGain();
+      this.combatGain.gain.value = 0.0;
+      const dg = this.ctx.createGain(); dg.gain.value = 0.35;
+      const pg = this.ctx.createGain(); pg.gain.value = 0.25;
+      this.droneOsc.connect(dg); dg.connect(this.masterGain);
+      this.padOsc.connect(pg); pg.connect(this.masterGain);
+      this.combatOsc.connect(this.combatGain); this.combatGain.connect(this.masterGain);
+      const freqs = this.MOOD_FREQS[this.mood] || [146.83, 220.0];
+      this.droneOsc.frequency.value = freqs[0];
+      this.padOsc.frequency.value = freqs[1];
+      this.combatOsc.frequency.value = freqs[0] * 0.5;
+      this.droneOsc.start(); this.padOsc.start(); this.combatOsc.start();
+      return true;
+    }} catch (_) {{ return false; }}
+  }}
+  toggle() {{
+    this.enabled = !this.enabled;
+    if (this.enabled && this._ensureAudio()) {{
+      if (this.ctx.state === 'suspended') this.ctx.resume();
+      this.masterGain.gain.setTargetAtTime(0.08, this.ctx.currentTime, 0.35);
+    }} else if (this.masterGain && this.ctx) {{
+      this.masterGain.gain.setTargetAtTime(0.0, this.ctx.currentTime, 0.25);
+    }}
+    return this.enabled;
+  }}
+  setMood(mood) {{
+    const next = this.MOOD_FREQS[mood] ? mood : 'bazaar_valley';
+    if (next === this.mood) return this.mood;
+    this.mood = next;
+    if (this.ctx && this.droneOsc && this.padOsc) {{
+      const [f0, f1] = this.MOOD_FREQS[next];
+      this.droneOsc.frequency.setTargetAtTime(f0, this.ctx.currentTime, 0.65);
+      this.padOsc.frequency.setTargetAtTime(f1, this.ctx.currentTime, 0.65);
+      if (this.combatOsc) this.combatOsc.frequency.setTargetAtTime(f0 * 0.5, this.ctx.currentTime, 0.5);
+    }}
+    return this.mood;
+  }}
+  setCombatIntensity(level) {{
+    this.combatIntensity = Math.max(0, Math.min(1, Number(level) || 0));
+    if (this.ctx && this.combatGain) {{
+      this.combatGain.gain.setTargetAtTime(this.combatIntensity * 0.22, this.ctx.currentTime, 0.25);
+    }}
+    return this.combatIntensity;
+  }}
+}}
+
 function speakCompanionBanter(banter) {{
   if (!banter) return;
   let el = document.getElementById('sableCompanionBanner');
@@ -1622,16 +1743,7 @@ function speakCompanionBanter(banter) {{
   el.style.opacity = '1';
   clearTimeout(window.__cereBanterTimer);
   window.__cereBanterTimer = setTimeout(() => {{ el.style.opacity = '0'; }}, 5200);
-  try {{
-    if ('speechSynthesis' in window && typeof SpeechSynthesisUtterance === 'function') {{
-      window.speechSynthesis.cancel();
-      const u = new SpeechSynthesisUtterance(banter.line);
-      u.rate = 0.96;
-      u.pitch = banter.voice_pitch || 0.9;
-      u.volume = 0.65;
-      window.speechSynthesis.speak(u);
-    }}
-  }} catch (_) {{}}
+  playNpcVoice(banter.figure_id || 'fig_sable', banter.line);
 }}
 
 export function initAethergateFoundersLine(ctx) {{
@@ -2301,6 +2413,7 @@ export function initAethergateFoundersLine(ctx) {{
         para.textContent = String(res.reply || res.error || '');
         out.appendChild(hdr);
         out.appendChild(para);
+        if (res.ok && res.reply) playNpcVoice(fid, res.reply);
       }};
     }} else if (activeTab === 'split') {{
       const tc = stateCache.town_consequences || activeConsequence;
@@ -2410,8 +2523,21 @@ export function initAethergateFoundersLine(ctx) {{
   }};
   document.addEventListener('keydown', onKeyDownSable);
 
-  // Per-frame animation loop: Companion Sable follow + proximity banter + Consequence patrols + Lv.100 water shimmer + Sluice Wheel turn + LOD culling + district compass
+  // Adaptive Multi-Layer District/Zone/Boss Score + Toggle HUD button
+  const adaptiveScore = new AdaptiveScoreEngine();
+  const musicBtn = document.createElement('button');
+  musicBtn.id = 'foundersMusicToggleBtn';
+  musicBtn.textContent = '🎵 Score: Off';
+  musicBtn.style.cssText = 'position:fixed;bottom:16px;right:322px;z-index:82;padding:6px 11px;border-radius:10px;background:rgba(12,18,28,0.85);border:1px solid rgba(212,175,95,0.55);color:#f3e7c9;font:600 11px system-ui;cursor:pointer;backdrop-filter:blur(8px);';
+  musicBtn.onclick = () => {{
+    const on = adaptiveScore.toggle();
+    musicBtn.textContent = on ? `🎵 Score: ${{adaptiveScore.mood}}` : '🎵 Score: Off';
+  }};
+  document.body.appendChild(musicBtn);
+
+  // Per-frame animation loop: 50ms hit-stop freeze + Companion Sable follow + proximity banter + Consequence patrols + Lv.100 water shimmer + Sluice Wheel turn + LOD culling + district compass + adaptive score mood
   function updateFoundersLine(dt, tSec, playerState) {{
+    if (performance.now() < hitStopUntil) return;
     // Spatial LOD culling: keep waystones & companion always visible; cull distant micro-clues (>165m)
     if (playerState && typeof playerState.x === 'number') {{
       for (const obj of interactives) {{
@@ -2432,6 +2558,13 @@ export function initAethergateFoundersLine(ctx) {{
       if (best) {{
         const el = document.getElementById('foundersDistrictCompass');
         if (el) el.textContent = `🧭 ${{best.district}} · ${{Math.round(bestD)}}m to Waystone`;
+        const moodMap = {{
+          ws_ironhaven_forge: 'ironhaven_forge',
+          ws_nine_arch_aqueduct: 'toll_court',
+          ws_riverwatch_wharf: 'riverwatch_wharf',
+          ws_rift_spire: 'highgate_citadel',
+        }};
+        adaptiveScore.setMood(moodMap[best.waystone_id] || 'bazaar_valley');
       }}
     }}
     if (sluiceWheelMesh) sluiceWheelMesh.rotation.z = Math.sin(tSec * 0.45) * 0.14;
@@ -2506,6 +2639,11 @@ export function initAethergateFoundersLine(ctx) {{
     resolveEncounter: async (eid) => apiAction({{ action: 'resolve_encounter', encounter_id: eid }}),
     bosses: ACT1_BOSS_ROSTER,
     encounters: ACT1_ENCOUNTERS,
+    playNpcVoice,
+    adaptiveScore,
+    setMusicMood: (m) => adaptiveScore.setMood(m),
+    setCombatIntensity: (lvl) => adaptiveScore.setCombatIntensity(lvl),
+    toggleAdaptiveScore: () => adaptiveScore.toggle(),
   }};
   window.__cereFoundersLine = api;
   return api;
@@ -2671,6 +2809,14 @@ def run_self_test() -> dict[str, Any]:
                 and "isCameraLocked" in js_src
                 and "foundersColdOpenOverlay" in js_src
                 and "skipColdOpen" in js_src
+            )
+            checks["phase3_neural_voice_and_adaptive_score_ok"] = (
+                "/v1/cereworld/aethergate/voice" in js_src
+                and "AdaptiveScoreEngine" in js_src
+                and "setMusicMood" in js_src
+                and "setCombatIntensity" in js_src
+                and "foundersMusicToggleBtn" in js_src
+                and "performance.now() < hitStopUntil" in js_src
             )
         finally:
             store.close()
