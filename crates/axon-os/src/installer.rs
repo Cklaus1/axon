@@ -944,12 +944,18 @@ pub fn execute_vm_install(
 pub struct PodInstallReceipt {
     pub prefix_dir: PathBuf,
     pub pod_html_path: PathBuf,
+    #[serde(default)]
+    pub axon_wasm_path: Option<PathBuf>,
+    #[serde(default)]
+    pub axon_wasm_sha256: Option<String>,
     pub blueprint_path: PathBuf,
     pub rollback_manifest_path: PathBuf,
     pub has_wasmtime: bool,
 }
 
 /// Execute a Mode 8 Zero-Install Browser-Tab Axon Pod bundle export (`<prefix>/pod/axon_pod.html`).
+/// When compiled `axon_wasm.wasm` is present, bundles it alongside `axon_pod.html` and records
+/// its SHA-256 in the tamper-checked `MachineBlueprint`.
 /// Zero host disk/OS changes; cleanly removable via `rollback_overlay_to_ubuntu`.
 pub fn execute_pod_install(
     prefix_dir: &Path,
@@ -964,17 +970,42 @@ pub fn execute_pod_install(
     let blueprint_path = prefix_dir.join("blueprint.json");
     let rollback_manifest_path = prefix_dir.join("rollback_manifest.json");
 
-    let html = crate::pod::render_browser_pod_html(&probe.metal_target_hint);
+    let mut axon_wasm_path = None;
+    let mut axon_wasm_sha256 = None;
+    if let Some(src_wasm) = crate::pod::resolve_axon_wasm_binary() {
+        let dst_wasm = pod_dir.join("axon_wasm.wasm");
+        let wasm_bytes = fs::read(&src_wasm)
+            .map_err(|e| format!("read axon_wasm.wasm `{}` failed: {e}", src_wasm.display()))?;
+        let wasm_sha = sha256_hex(&wasm_bytes);
+        fs::write(&dst_wasm, &wasm_bytes)
+            .map_err(|e| format!("write bundled axon_wasm.wasm failed: {e}"))?;
+        axon_wasm_path = Some(dst_wasm);
+        axon_wasm_sha256 = Some(wasm_sha);
+    }
+
+    let html = crate::pod::render_browser_pod_html_with_wasm(
+        &probe.metal_target_hint,
+        if axon_wasm_path.is_some() {
+            Some("./axon_wasm.wasm")
+        } else {
+            None
+        },
+    );
     let html_sha = sha256_hex(html.as_bytes());
     fs::write(&pod_html_path, html.as_bytes())
         .map_err(|e| format!("write axon_pod.html failed: {e}"))?;
+
+    let mut layer_digests = vec![html_sha.clone()];
+    if let Some(ref wsha) = axon_wasm_sha256 {
+        layer_digests.push(wsha.clone());
+    }
 
     let mut blueprint = MachineBlueprint {
         schema: BLUEPRINT_SCHEMA.into(),
         mode: InstallMode::BrowserPod,
         metal_target_hint: probe.metal_target_hint.clone(),
         active_profile: "axon-pod-browser".into(),
-        layer_digests: vec![html_sha.clone()],
+        layer_digests,
         ab_slot_a_sha256: html_sha,
         gpu_brokers: Vec::new(),
         enable_ubuntu_compat: false,
@@ -1010,6 +1041,8 @@ pub fn execute_pod_install(
     Ok(PodInstallReceipt {
         prefix_dir: prefix_dir.to_path_buf(),
         pod_html_path,
+        axon_wasm_path,
+        axon_wasm_sha256,
         blueprint_path,
         rollback_manifest_path,
         has_wasmtime: probe.has_wasmtime,

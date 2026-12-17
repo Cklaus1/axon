@@ -404,14 +404,46 @@ pub fn run_wasm_pod(vfs: &mut PodVfs, spec: &WasmPodSpec) -> Result<WasmPodExit,
 // 4. Wave P-2 — Self-Contained Zero-Install Browser-Tab Axon Pod (`axon_pod.html`)
 // ============================================================================
 
+/// Locate the compiled `axon-wasm` (`wasm32-unknown-unknown` `cdylib`) binary
+/// that exposes the real `axon-core` checker + interpreter over raw C-ABI
+/// (`axon_alloc`, `axon_eval`, `axon_output_ptr`, `axon_output_len`, `axon_set_engine`).
+pub fn resolve_axon_wasm_binary() -> Option<PathBuf> {
+    if let Ok(env_p) = std::env::var("AXON_WASM_BIN") {
+        let p = PathBuf::from(env_p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let manifest_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(|p| p.parent())
+        .map(Path::to_path_buf);
+    let mut candidates = vec![PathBuf::from(
+        "target/wasm32-unknown-unknown/release/axon_wasm.wasm",
+    )];
+    if let Some(root) = manifest_root {
+        candidates.push(root.join("target/wasm32-unknown-unknown/release/axon_wasm.wasm"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 /// Render a standalone, offline, single-file HTML + JS + WebAssembly Axon Pod that runs
 /// 100% client-side inside any browser tab:
 /// - In-browser `PodVFS` with instant CoW snapshot/rollback/diff
-/// - Real in-browser `WebAssembly.instantiate` execution (embedded add/fib WASM kernel)
+/// - Real `axon-core` WebAssembly interpreter (`axon_wasm.wasm`, with fallback micro-WASM kernel)
 /// - Sandboxed `<iframe sandbox="allow-scripts">` preview pane
 /// - 1-click SHA-256 `MachineBlueprint` (`axon.os.blueprint/1`) export for graduating straight
 ///   into `axond install from-blueprint` (Ubuntu Overlay / Firecracker KVM / Bare Metal).
 pub fn render_browser_pod_html(metal_target_hint: &str) -> String {
+    render_browser_pod_html_with_wasm(metal_target_hint, Some("./axon_wasm.wasm"))
+}
+
+/// Variant of [`render_browser_pod_html`] allowing the caller to specify the URL
+/// (or `None` when offline/standalone) for the bundled `axon_wasm.wasm` interpreter.
+pub fn render_browser_pod_html_with_wasm(
+    metal_target_hint: &str,
+    axon_wasm_url: Option<&str>,
+) -> String {
     let safe_target = metal_target_hint
         .replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -420,6 +452,12 @@ pub fn render_browser_pod_html(metal_target_hint: &str) -> String {
     let js_target = serde_json::to_string(metal_target_hint)
         .unwrap_or_else(|_| "\"x86_64\"".to_string())
         .replace('<', "\\u003c");
+    let js_wasm_url = match axon_wasm_url {
+        Some(u) => serde_json::to_string(u)
+            .unwrap_or_else(|_| "\"./axon_wasm.wasm\"".to_string())
+            .replace('<', "\\u003c"),
+        None => "null".to_string(),
+    };
 
     format!(
         r#"<!DOCTYPE html>
@@ -437,9 +475,9 @@ pub fn render_browser_pod_html(metal_target_hint: &str) -> String {
   header .meta {{ font-size:12px; color:var(--muted); }}
   main {{ display:grid; grid-template-columns:1.1fr 0.9fr; gap:10px; padding:10px; min-height:0; }}
   .panel {{ background:var(--panel); border:1px solid var(--border); border-radius:8px; display:flex; flex-direction:column; min-height:0; overflow:hidden; }}
-  .bar {{ padding:8px 12px; border-bottom:1px solid var(--border); display:flex; gap:8px; align-items:center; justify-content:space-between; font-size:12px; }}
-  button {{ background:#1e293b; color:var(--fg); border:1px solid #334155; border-radius:5px; padding:4px 9px; cursor:pointer; font-family:inherit; font-size:12px; }}
-  button:hover {{ border-color:var(--accent); color:var(--accent); }}
+  .bar {{ padding:8px 12px; border-bottom:1px solid var(--border); display:flex; gap:8px; align-items:center; justify-content:space-between; font-size:12px; flex-wrap:wrap; }}
+  button, label.btn {{ background:#1e293b; color:var(--fg); border:1px solid #334155; border-radius:5px; padding:4px 9px; cursor:pointer; font-family:inherit; font-size:12px; display:inline-block; }}
+  button:hover, label.btn:hover {{ border-color:var(--accent); color:var(--accent); }}
   #term {{ flex:1; overflow:auto; padding:10px; font-size:12px; white-space:pre-wrap; line-height:1.45; }}
   .prompt-row {{ display:flex; border-top:1px solid var(--border); }}
   .prompt-row span {{ padding:8px 8px 8px 12px; color:var(--accent); font-size:12px; }}
@@ -449,23 +487,25 @@ pub fn render_browser_pod_html(metal_target_hint: &str) -> String {
 </head>
 <body>
 <header>
-  <h1>Axon Pod v0.3 — Browser-Tab Micro-VM (Tier 0)</h1>
+  <h1>Axon Pod v0.3 — Browser-Tab Micro-VM (Tier 0 · axon-core WASM)</h1>
   <div class="meta">Target hint: {safe_target} &middot; Schema: axon.os.blueprint/1 &middot; Zero Host Install</div>
 </header>
 <main>
   <section class="panel">
     <div class="bar">
-      <span>Axon OS World Shell (PodVFS + WebAssembly)</span>
+      <span>Axon OS World Shell (PodVFS + Real axon-core WASM)</span>
       <div>
+        <button onclick="runCmd('axon run main.ax')">Run main.ax</button>
         <button onclick="runCmd('wasm run 10 32')">Run WASM</button>
         <button onclick="runCmd('world seal snap1')">Seal World</button>
         <button onclick="exportBlueprint()">Export blueprint.json</button>
+        <label class="btn" title="Load local axon_wasm.wasm (for file:// mode)">Load .wasm<input type="file" accept=".wasm" style="display:none" onchange="handleWasmFile(this.files[0])" /></label>
       </div>
     </div>
     <div id="term"></div>
     <form class="prompt-row" onsubmit="event.preventDefault(); const i=document.getElementById('cmd'); runCmd(i.value); i.value='';">
       <span>axon-pod$</span>
-      <input id="cmd" placeholder="help | status | ls | cat <f> | write <f> <txt> | world seal | world rollback <id> | wasm run <a> <b> | export-blueprint" autocomplete="off" />
+      <input id="cmd" placeholder="help | axon run [file] | axon eval <src> | axon engine vm|tree | status | ls | cat <f> | write <f> <txt> | world seal | wasm run <a> <b> | export-blueprint" autocomplete="off" />
     </form>
   </section>
   <section class="panel">
@@ -477,7 +517,7 @@ pub fn render_browser_pod_html(metal_target_hint: &str) -> String {
   </section>
 </main>
 <script>
-// Minimal valid WebAssembly module exporting add(i32, i32) -> i32
+// Minimal valid WebAssembly module exporting add(i32, i32) -> i32 (always-available fallback)
 const ADD_WASM_BYTES = new Uint8Array([
   0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,
   0x01,0x07,0x01,0x60,0x02,0x7f,0x7f,0x01,0x7f,
@@ -485,10 +525,12 @@ const ADD_WASM_BYTES = new Uint8Array([
   0x07,0x07,0x01,0x03,0x61,0x64,0x64,0x00,0x00,
   0x0a,0x09,0x01,0x07,0x00,0x20,0x00,0x20,0x01,0x6a,0x0b
 ]);
+const AXON_WASM_URL = {js_wasm_url};
+let axonWasmInstance = null;
 
 const vfs = new Map([
-  ["index.html", "<!doctype html><html><body style='font-family:sans-serif;padding:16px'><h2>Hello from Axon Pod</h2><p>Running inside &lt;iframe sandbox='allow-scripts'&gt; + in-memory PodVFS.</p></body></html>"],
-  ["main.ax", "fn main() -> i64 {{ return 42; }}\n"]
+  ["index.html", "<!doctype html><html><body style='font-family:sans-serif;padding:16px'><h2>Hello from Axon Pod</h2><p>Running inside &lt;iframe sandbox='allow-scripts'&gt; + in-memory PodVFS + real axon-core WebAssembly.</p></body></html>"],
+  ["main.ax", "fn fib(n: i64) -> i64 {{\n  if n <= 1 {{ return n; }}\n  return fib(n - 1) + fib(n - 2);\n}}\nfn main() -> i64 {{\n  println(to_str(fib(10)));\n  return 0;\n}}\n"]
 ]);
 const snapshots = new Map();
 let snapSeq = 0;
@@ -497,6 +539,52 @@ function log(msg) {{
   const el = document.getElementById("term");
   el.textContent += msg + "\n";
   el.scrollTop = el.scrollHeight;
+}}
+
+async function loadAxonWasmBytes(bytes) {{
+  const imports = {{ env: {{ axon_host_await: () => -1 }} }};
+  const {{ instance }} = await WebAssembly.instantiate(bytes, imports);
+  axonWasmInstance = instance;
+  return instance;
+}}
+
+async function handleWasmFile(file) {{
+  if (!file) return;
+  try {{
+    const buf = await file.arrayBuffer();
+    await loadAxonWasmBytes(new Uint8Array(buf));
+    log("Loaded axon_wasm.wasm (" + buf.byteLength + " bytes) — ready for `axon run`!");
+  }} catch (err) {{
+    log("ERROR loading .wasm: " + err);
+  }}
+}}
+
+async function loadAxonWasm() {{
+  if (axonWasmInstance) return axonWasmInstance;
+  if (!AXON_WASM_URL) {{
+    throw new Error("axon_wasm.wasm not configured; click 'Load .wasm' to supply it.");
+  }}
+  const resp = await fetch(AXON_WASM_URL);
+  if (!resp.ok) {{
+    throw new Error("fetch " + AXON_WASM_URL + " failed (HTTP " + resp.status + "); serve over HTTP or click 'Load .wasm'.");
+  }}
+  const buf = await resp.arrayBuffer();
+  return loadAxonWasmBytes(new Uint8Array(buf));
+}}
+
+async function runAxonSource(src) {{
+  const inst = await loadAxonWasm();
+  const e = inst.exports;
+  const bytes = new TextEncoder().encode(src);
+  const ptr = e.axon_alloc(bytes.length);
+  new Uint8Array(e.memory.buffer, ptr, bytes.length).set(bytes);
+  const t0 = performance.now();
+  const code = e.axon_eval(ptr, bytes.length);
+  const dt = (performance.now() - t0).toFixed(2);
+  const out = new TextDecoder().decode(
+    new Uint8Array(e.memory.buffer, e.axon_output_ptr(), e.axon_output_len())
+  );
+  return {{ code, dt, out }};
 }}
 
 async function sha256Hex(str) {{
@@ -548,9 +636,35 @@ async function runCmd(raw) {{
   const parts = line.split(/\s+/);
   const cmd = parts[0];
   if (cmd === "help") {{
-    log("Commands: status | ls | cat <file> | write <file> <text> | world seal [tag] | world rollback <id> | wasm run <a> <b> | export-blueprint");
+    log("Commands: axon run [file] | axon eval <src> | axon engine <vm|tree> | status | ls | cat <file> | write <file> <text> | world seal [tag] | world rollback <id> | wasm run <a> <b> | export-blueprint");
+  }} else if (cmd === "axon" && parts[1] === "run") {{
+    const target = parts[2] || "main.ax";
+    if (!vfs.has(target)) {{ log("not found: " + target); return; }}
+    try {{
+      const res = await runAxonSource(vfs.get(target));
+      log("[axon-core wasm] exit=" + res.code + " (" + res.dt + " ms)\n" + res.out.trimEnd());
+    }} catch (err) {{
+      log("ERROR: " + err.message);
+    }}
+  }} else if (cmd === "axon" && parts[1] === "eval") {{
+    const src = line.replace(/^axon\s+eval\s+/, "");
+    try {{
+      const res = await runAxonSource(src);
+      log("[axon-core wasm] exit=" + res.code + " (" + res.dt + " ms)\n" + res.out.trimEnd());
+    }} catch (err) {{
+      log("ERROR: " + err.message);
+    }}
+  }} else if (cmd === "axon" && parts[1] === "engine" && parts[2]) {{
+    try {{
+      const inst = await loadAxonWasm();
+      const mode = parts[2] === "tree" ? 0 : (parts[2] === "vm" ? 1 : 99);
+      const rc = inst.exports.axon_set_engine(mode);
+      log(rc === 0 ? "axon engine set to " + parts[2] : "invalid engine (use vm or tree)");
+    }} catch (err) {{
+      log("ERROR: " + err.message);
+    }}
   }} else if (cmd === "status") {{
-    log(JSON.stringify({{ tier: "browser_pod", files: vfs.size, snapshots: snapshots.size, merkle: await vfsMerkle() }}, null, 2));
+    log(JSON.stringify({{ tier: "browser_pod", axon_wasm_loaded: !!axonWasmInstance, axon_wasm_url: AXON_WASM_URL, files: vfs.size, snapshots: snapshots.size, merkle: await vfsMerkle() }}, null, 2));
   }} else if (cmd === "ls") {{
     log(Array.from(vfs.keys()).sort().join("\n"));
   }} else if (cmd === "cat" && parts[1]) {{
@@ -588,7 +702,7 @@ async function runCmd(raw) {{
 }}
 
 refreshPreview();
-log("Axon Pod ready. Type `help`, `wasm run 19 23`, or click Export blueprint.json.");
+log("Axon Pod ready (real axon-core WASM enabled). Type `axon run main.ax`, `help`, or click Run main.ax.");
 </script>
 </body>
 </html>
@@ -762,6 +876,92 @@ mod tests {
         assert_eq!(grad_rec.mode, InstallMode::BrowserPod);
         assert!(grad_dir.join("worlds").is_dir());
         assert!(grad_dir.join("ab_boot_state.json").is_file());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_b1_browser_pod_real_axon_wasm() {
+        let html = render_browser_pod_html("x86_64");
+        for needle in [
+            "axon_alloc",
+            "axon_eval",
+            "axon_output_ptr",
+            "axon_output_len",
+            "axon_host_await",
+            "axon_set_engine",
+            "axon run",
+            "./axon_wasm.wasm",
+        ] {
+            assert!(html.contains(needle), "rendered HTML missing `{needle}`");
+        }
+
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_wave_b1_{pid}"));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let probe = HardwareProbe::probe_host();
+        let rec = crate::installer::execute_pod_install(&tmp, &probe).expect("pod install");
+        let bp_bytes = fs::read(&rec.blueprint_path).expect("read blueprint");
+        let bp: crate::installer::MachineBlueprint =
+            serde_json::from_slice(&bp_bytes).expect("parse blueprint");
+        bp.verify().expect("blueprint sha256 valid");
+
+        if resolve_axon_wasm_binary().is_some() {
+            let wasm_path = rec
+                .axon_wasm_path
+                .as_ref()
+                .expect("axon_wasm_path populated when axon_wasm.wasm exists");
+            assert!(wasm_path.is_file(), "bundled axon_wasm.wasm missing");
+            let wasm_sha = rec
+                .axon_wasm_sha256
+                .as_ref()
+                .expect("axon_wasm_sha256 populated");
+            assert_eq!(wasm_sha.len(), 64);
+            assert!(bp.layer_digests.contains(wasm_sha));
+
+            // If Node.js is available, execute real `.ax` code inside the bundled axon_wasm.wasm!
+            if Command::new("node").arg("--version").output().is_ok_and(|o| o.status.success()) {
+                let js = r#"
+const fs = require('fs');
+const wasm = fs.readFileSync(process.argv[1]);
+WebAssembly.instantiate(wasm, { env: { axon_host_await: () => -1 } }).then(({instance}) => {
+  const e = instance.exports;
+  function runAx(src) {
+    const bytes = new TextEncoder().encode(src);
+    const ptr = e.axon_alloc(bytes.length);
+    new Uint8Array(e.memory.buffer, ptr, bytes.length).set(bytes);
+    const code = e.axon_eval(ptr, bytes.length);
+    const out = new TextDecoder().decode(new Uint8Array(e.memory.buffer, e.axon_output_ptr(), e.axon_output_len()));
+    return { code, out };
+  }
+  const ok = runAx('fn fib(n: i64) -> i64 { if n <= 1 { return n; } return fib(n - 1) + fib(n - 2); }\nfn main() -> i64 { println(to_str(fib(10))); return 0; }\n');
+  const bad = runAx('fn main() -> i64 { let x: i64 = "bad"; return x; }\n');
+  console.log(JSON.stringify({ ok, bad }));
+});
+"#;
+                let out = Command::new("node")
+                    .arg("-e")
+                    .arg(js)
+                    .arg(wasm_path)
+                    .output()
+                    .expect("run node wasm test");
+                assert!(
+                    out.status.success(),
+                    "node wasm execution failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let parsed: serde_json::Value =
+                    serde_json::from_slice(&out.stdout).expect("parse node json");
+                assert_eq!(parsed["ok"]["code"], 0);
+                assert_eq!(parsed["ok"]["out"], "55\n");
+                assert_eq!(parsed["bad"]["code"], 2);
+                assert!(parsed["bad"]["out"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("error[E"));
+            }
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }
