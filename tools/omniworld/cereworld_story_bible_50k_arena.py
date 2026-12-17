@@ -453,7 +453,7 @@ def call_neon(
         return False, f"ERROR: {exc}", "error", round(time.perf_counter() - t0, 2)
 
 
-def call_omp(model_id: str, prompt: str, *, timeout_s: int = 260) -> tuple[bool, str, str, float]:
+def call_omp(model_id: str, prompt: str, *, timeout_s: int = 480) -> tuple[bool, str, str, float]:
     t0 = time.perf_counter()
     try:
         res = subprocess.run(
@@ -831,6 +831,8 @@ def judge_chapter_blind(
     borda = {a: 0 for a in authors}
     firsts = {a: 0 for a in authors}
     for jres in results_by_judge.values():
+        if not jres.get("ok"):
+            continue
         rk = jres["ranking_authors"]
         for pos, a in enumerate(rk):
             if a in borda:
