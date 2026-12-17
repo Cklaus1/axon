@@ -189,6 +189,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "companion_assist_label": "Echo-9 Full-Harbor Firewall Breach",
                 "telegraph_tell": "Reactor chest vents violet plasma before blackout shock-slam",
                 "phase2_tell": "Holographic decoy clones flank from upper neon gantries",
+                "phase3_tell": "Three violet holo-silhouettes triangulate a blackout shock-slam from the upper gantries — shatter the lead blade with a clean parry before reactor detonation!",
                 "phase_transition_callout": "Korrath's reactor shutters snap shut as three violet holo-silhouettes drop silently from the rain-slick gantries!",
                 "counter_move": "heavy_strike", "phase2_counter_move": "dodge", "phase3_counter_move": "parry", "resist_move": "light_combo",
                 "counter_mult": 2.15, "counter_hit_stop_ms": 95, "counter_effect": "CORE_MELTDOWN",
@@ -871,6 +872,9 @@ class CampaignRuntimeStore:
             else:
                 social_mood = "Drowsy_Private_Story_Unlocked"
             st["social_mood"] = social_mood
+        alert_reaction_active = bool(world_id == "neon_harbor" and int(st.get("helix_alert_level", 0)) > 0)
+        if alert_reaction_active:
+            reply += ' (Glances up at the sweeping Helix searchlight klaxon — "Your bad call lit up Pier 4; clear the alert at Substation-4 before we talk openly.")'
         return {
             "ok": True,
             "world_id": world_id,
@@ -879,6 +883,7 @@ class CampaignRuntimeStore:
             "voice_style": npc["voice_style"],
             "player_line": player_line,
             "reply": reply,
+            "alert_reaction_active": alert_reaction_active,
             "p_contra": 0.0,
             "scar_referenced": scar_referenced,
             "committed_split": split,
@@ -958,6 +963,8 @@ class CampaignRuntimeStore:
                     "posture_shift": "dismissive_pushback",
                     "credibility_strikes_remaining": cred_strikes,
                     "mechanical_fallout": mechanical_fallout,
+                    "ambient_audio_shift": "Helix searchlight klaxons sweep Pier 4 while dockside noodle stalls and clinic shutters slam down." if world_id == "neon_harbor" else "",
+                    "forensic_hint": "Cross-check Substation-4 meter timestamps against Vance or Kuro before making an accusation." if world_id == "neon_harbor" else "",
                     "detective_recovery_hint": hint_map.get(world_id, "Check your field journal clues before confronting this suspect."),
                     "narrative_fallout": fallout_map.get(world_id, "Bystanders grow skeptical and withhold a local rumor until you substantiate your claim."),
                     "confrontation_note": f"{figure_id} waves {clue_id} aside: 'That proves nothing against me — check your notes before accusing.' (-1 Leverage)",
@@ -1154,7 +1161,13 @@ class CampaignRuntimeStore:
                     st["defeated_bosses"].append(boss_id)
             st["active_boss_combat"][boss_id] = cur
             self._save(st)
-        tell = boss["phase2_tell"] if cur["phase"] >= 2 else boss["telegraph_tell"]
+        if cur["phase"] >= 3 and boss.get("phase3_tell"):
+            tell = boss["phase3_tell"]
+        elif cur["phase"] >= 2:
+            tell = boss["phase2_tell"]
+        else:
+            tell = boss["telegraph_tell"]
+        phase3_mechanic_verified = bool(cur["phase"] >= 3 and bool(boss.get("phase3_tell")))
         feedback = (
             f"COUNTER {boss['counter_effect']} ({boss['counter_mult']}x dmg, {hit_stop_ms}ms hit-stop)!"
             if counter_bonus else (f"RESISTED ({mv} glanced off) — read: {boss['callout']}" if resisted else tell)
@@ -1176,6 +1189,7 @@ class CampaignRuntimeStore:
             "counter_effect": boss["counter_effect"],
             "counter_bonus_triggered": counter_bonus,
             "resisted": resisted,
+            "phase3_mechanic_verified": phase3_mechanic_verified,
             "prototype_synergy_active": prototype_synergy,
             "cofounder_assist_combo": companion_assist if prototype_synergy else "",
             "companion_assist_active": companion_assist if (world_id == "neon_harbor" and companion_assist) else "",
@@ -1355,10 +1369,29 @@ class CampaignRuntimeStore:
                         "transit_note": "Boarded the rooftop Mag-Rail Express directly to the Skybridge Relay heist vantage — zero overpass backtracking!",
                     }
                 if op == "hoverbike_skybridge_chase":
+                    route_mode = str(target_id or "").strip()
+                    if route_mode == "missed_dodge":
+                        st["helix_alert_level"] = int(st.get("helix_alert_level", 0)) + 1
+                        self._save(st)
+                        return {
+                            "ok": True,
+                            "chase_complete": False,
+                            "chase_failed": True,
+                            "chassis_integrity_pct": 38,
+                            "forced_detour": "Wet-Market Street Ambush",
+                            "helix_alert_level": st["helix_alert_level"],
+                            "kinetic_beat": "Clipped a Helix shock-barricade at 240 km/h — thruster coils blew out, dumping you into a rain-slick Wet-Market drone ambush where you must fight clear before retrying the skybridge!",
+                        }
                     boost_time = 42.0 - (3.5 if "blackout_override_daemon" in st.get("net_breach_daemons", []) else 0.0)
                     drift_time = 28.0 - (2.0 if "searchlight_blind_daemon" in st.get("net_breach_daemons", []) else 0.0)
                     total_time = round(boost_time + drift_time, 1)
                     zipline_unlocked = total_time <= 72.0
+                    route_taken = "low_dock_drain" if route_mode == "low_dock_drain" else "rooftop_cable_express"
+                    vertical_unlock = (
+                        "Underdock Flood-Drain Smuggler Warrens & Bypass Vault"
+                        if route_taken == "low_dock_drain"
+                        else "Rooftop Grapple-Line Parkour & High-Altitude Sniper Perch"
+                    )
                     st.setdefault("completed_challenges", [])
                     if "hoverbike_skybridge_chase" not in st["completed_challenges"]:
                         st["completed_challenges"].append("hoverbike_skybridge_chase")
@@ -1366,11 +1399,13 @@ class CampaignRuntimeStore:
                         st["unlocked_cosmetics"].append("rooftop_zipline_shortcut")
                     self._save(st)
                     return {
-                        "ok": True, "chase_complete": True,
+                        "ok": True, "chase_complete": True, "chase_failed": False,
                         "boost_split_s": boost_time, "drift_split_s": drift_time,
                         "total_time_s": total_time,
                         "drones_dodged": 7,
                         "rooftop_zipline_unlocked": zipline_unlocked,
+                        "route_taken": route_taken,
+                        "vertical_unlock": vertical_unlock,
                         "kinetic_beat": "Rain-slick mag-bike tears across the Neon Skybridge at 280 km/h — boost through Helix pursuit drone flak, drift the wet overpass hairpin, and hit the rooftop zipline shortcut to Pier 4!",
                     }
             elif world_id == "sunken_catacombs":
@@ -1998,6 +2033,21 @@ def run_self_test() -> dict[str, Any]:
                 and miko_scar.get("ok") and miko_talk.get("ok") and miko_talk.get("scar_referenced")
                 and renzo_talk.get("ok") and renzo_talk.get("scar_referenced")
                 and len(CAMPAIGN_WORLD_SPECS["neon_harbor"]["npc_voices"]) == 6
+            )
+            # 21. Wave 21: Neon Harbor gameplay & narrative polish
+            chas_e_miss = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p21", "action": "signature_activity", "op": "hoverbike_skybridge_chase", "target_id": "missed_dodge"}, st)
+            lvl_before = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p21", "action": "state"}, st)
+            _ = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p21", "action": "discover_clue", "clue_id": "substation_meter_log"}, st)
+            _ = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p21", "action": "present_evidence", "figure_id": "fig_echo9", "clue_id": "substation_meter_log"}, st)
+            lvl_after = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p21", "action": "state"}, st)
+            talk_alert = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p21", "action": "talk_npc", "figure_id": "fig_kuro"}, st)
+            chas_dock = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p21", "action": "signature_activity", "op": "hoverbike_skybridge_chase", "target_id": "low_dock_drain"}, st)
+            checks["wave21_neon_harbor_polish_ok"] = bool(
+                chas_e_miss.get("chase_failed") is True
+                and lvl_after["state"]["helix_alert_level"] > lvl_before["state"]["helix_alert_level"]
+                and talk_alert.get("alert_reaction_active") is True
+                and chas_dock.get("chase_complete") is True
+                and "Warrens" in str(chas_dock.get("vertical_unlock", ""))
             )
         finally:
             st.close()
