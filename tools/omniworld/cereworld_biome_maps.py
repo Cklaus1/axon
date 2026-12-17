@@ -1358,25 +1358,15 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
   const cityGround = new THREE.Mesh(
     new THREE.PlaneGeometry(720, 720),
     new THREE.MeshPhysicalMaterial({
-      color: 0x26354d, map: wetAsphaltTex, roughness: 0.30, metalness: 0.22,
-      clearcoat: 0.72, clearcoatRoughness: 0.18,
+      color: 0x162234, map: wetAsphaltTex, roughness: 0.34, metalness: 0.28,
+      clearcoat: 0.55, clearcoatRoughness: 0.20,
       normalMap: asphaltNormal, roughnessMap: asphaltRough,
     })
   );
   cityGround.name = 'WetMirrorAsphalt';
-  cityGround.rotation.x = -Math.PI / 2; cityGround.position.y = -0.06; cityGround.receiveShadow = true;
+  cityGround.rotation.x = -Math.PI / 2; cityGround.position.y = -0.01; cityGround.receiveShadow = true;
   cityGround.userData.isUtilitySurface = true;
   root.add(cityGround);
-
-  // Glowing Neon Plaza Deck & Street Lane Grids
-  const plazaMat = new THREE.MeshStandardMaterial({ color: 0x2f4360, map: wetAsphaltTex, normalMap: asphaltNormal, roughnessMap: asphaltRough, roughness: 0.30, metalness: 0.22 });
-  const plaza = new THREE.Mesh(new THREE.CylinderGeometry(24, 25, 0.16, 36), plazaMat);
-  plaza.position.y = 0.02; plaza.receiveShadow = true; root.add(plaza);
-  plaza.userData.isUtilitySurface = true;
-  [9, 17, 23].forEach((rad, i) => {
-    const r = new THREE.Mesh(new THREE.RingGeometry(rad, rad + 0.26, 48), i % 2 === 0 ? cyanNeon : amberNeon);
-    r.rotation.x = -Math.PI / 2; r.position.y = 0.15; r.userData.isUtilitySurface = true; root.add(r);
-  });
 
   // Enterable Steaming Neon Noodle Bar: Kuro Midnight Ramen at (-11, 0, -10) — OPEN FRONT facing +Z!
   const ramen = new THREE.Group(); ramen.name = 'KuroMidnightRamen'; ramen.position.set(-11, 0, -10);
@@ -1801,7 +1791,7 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
 
   // Atmospheric street/skyline lighting
   const cLight1 = new THREE.PointLight(0x22d3ee, 3.8, 120); cLight1.position.set(-18, 14, -14); root.add(cLight1);
-  const cLight2 = new THREE.PointLight(0xf43f5e, 3.4, 120); cLight2.position.set(18, 14, -14); root.add(cLight2);
+  const cLight2 = new THREE.PointLight(0x818cf8, 2.2, 120); cLight2.position.set(18, 14, -14); root.add(cLight2);
   const cLight3 = new THREE.PointLight(0xf59e0b, 3.2, 160); cLight3.position.set(0, 32, -32); root.add(cLight3);
 
   root.add(neonKit);

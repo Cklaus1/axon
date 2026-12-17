@@ -210,13 +210,13 @@ if (G.worldId === 'neon_harbor') {
 
   const groundGeo = new THREE.PlaneGeometry(1800, 1800, 128, 128);
   const groundMat = new THREE.MeshStandardMaterial({
-    color: 0x14222e,
-    metalness: 0.88,
-    roughness: 0.24,
+    color: 0x0e1824,
+    metalness: 0.35,
+    roughness: 0.42,
     roughnessMap: detailTex,
     bumpMap: detailTex,
-    bumpScale: 0.4,
-    envMapIntensity: 3.2
+    bumpScale: 0.08,
+    envMapIntensity: 0.85
   });
   const groundPlane = new THREE.Mesh(groundGeo, groundMat);
   groundPlane.rotation.x = -Math.PI / 2;
@@ -348,14 +348,15 @@ if (G.worldId === 'neon_harbor') {
   // Lower opacity + polygon offset eliminates z-fighting with the ground plane.
   const puddleGeo = new THREE.CircleGeometry(4.5, 32);
   const puddleMat = new THREE.MeshStandardMaterial({
-    color: 0x0b1628,
-    metalness: 0.85,
-    roughness: 0.12,
-    envMapIntensity: 1.4,
+    color: 0x091524,
+    metalness: 0.38,
+    roughness: 0.20,
+    envMapIntensity: 0.65,
     emissive: 0x0c2438,
-    emissiveIntensity: 0.45,
+    emissiveIntensity: 0.14,
     transparent: true,
-    opacity: 0.52,
+    opacity: 0.28,
+    depthWrite: false,
     polygonOffset: true,
     polygonOffsetFactor: -2,
     polygonOffsetUnits: -2
@@ -370,7 +371,7 @@ if (G.worldId === 'neon_harbor') {
     const r = 10 + Math.random() * 26;
     const px = Math.cos(a) * r;
     const pz = Math.sin(a) * r;
-    const py = (G.groundHeightAt ? G.groundHeightAt(px, pz) : 0) + 0.03;
+    const py = 0.015;
     puddleDummy.position.set(px, py, pz);
     puddleDummy.rotation.set(-Math.PI / 2, 0, 0);
     puddleDummy.scale.set(0.6 + Math.random() * 0.9, 0.6 + Math.random() * 0.9, 1);
