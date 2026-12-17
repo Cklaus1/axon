@@ -79,6 +79,24 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                     "path_b_helix_truce": "Helix scrubbed my relay mirrors within six minutes of your truce signature. Keep your head low — corporate peace always comes with quiet sweeps.",
                 },
             },
+            "fig_miko": {
+                "name": "Miko Tran (Dockside Capacitor Mechanic)",
+                "voice_style": "Rapid-fire sparks-and-voltage candor — breathless technical urgency",
+                "base_reply": "Capacitor bank's still arcing at 4.7kV — you feel that ozone sting? Helix throttled the feed so their billboards stay lit while my clinic rigs brown out. Solder's in my pocket, blame's on their ledger.",
+                "scar_replies": {
+                    "path_a_power_pier4": "Sparks flying but the clinic stays warm — thirty-one patients back on the grid and Helix's meter's screaming. Worth every scorch mark on my sleeves.",
+                    "path_b_helix_truce": "Truce signed, but my diodes run hot every evening when their skybridge surges. Don't call it peace — call it a quieter war with our utility bills.",
+                },
+            },
+            "fig_renzo": {
+                "name": "Renzo Kade (Helix Grid Director)",
+                "voice_style": "Weary corporate pragmatist — measured legalese masking a tragic burden",
+                "base_reply": "I signed the brownout order at 03:14 because the cascade model said full collapse would black out every district, not just Pier 4. Don't call it malice — call it triage on a grid that was already failing.",
+                "scar_replies": {
+                    "path_a_power_pier4": "The cascade didn't fire — good. But my board still sees the load imbalance. One day the math wins again; today, Pier 4 stands.",
+                    "path_b_helix_truce": "Truce holds the cascade back for now. The metered surcharges aren't greed — they're the only revenue keeping the upper towers from dragging the whole grid down. Sleep easy with that.",
+                },
+            },
         },
         "clues": [
             {"clue_id": "substation_meter_log", "name": "Substation-4 Meter Log", "district": "Skybridge Relay Pier", "summary": "Proves Helix manually dropped voltage to 0kV 14 minutes before salt-fog arrived."},
@@ -118,6 +136,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
         "bosses": [
             {
                 "boss_id": "boss_nh_drone_captain", "name": "Helix Arc-Drone Captain", "level": 18, "max_hp": 520, "stagger_max": 100, "phases": 2, "timing_window_ms": 340, "audio_telegraph_cue": "Twin rotor blades pitch-shift sharply as cyan arc-capacitors crackle over wet pier planks.",
+                "companion_assist_label": "Miko Capacitor EMP Arc",
                 "telegraph_tell": "Capacitor wings flare cyan 0.45s before rain-puddle EMP sweep",
                 "phase2_tell": "Overclocked twin-rotor barrage across wet pier planks",
                 "phase_transition_callout": "Armor plates shear away in sparks as twin shock-rotors whine to a high-pitched hum across the wet planks.",
@@ -127,6 +146,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
             },
             {
                 "boss_id": "boss_nh_black_ice_hound", "name": "Black-ICE Stalker Hound", "level": 28, "max_hp": 710, "stagger_max": 115, "phases": 2, "timing_window_ms": 315, "audio_telegraph_cue": "Rapid triple servo-click and distorted optical target ping echo off wet shipping crates before the pounce.",
+                "companion_assist_label": "Juno Optical Jammer Spoof",
                 "telegraph_tell": "Neural-spike optic array flares magenta across the wet market before pounce",
                 "phase2_tell": "Split-pack hologram lunge flanks from rain-slick shipping crates",
                 "phase_transition_callout": "Sub-level streetlights short out as the Stalker Hound splits into twin magenta optic silhouettes!",
@@ -136,6 +156,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
             },
             {
                 "boss_id": "boss_nh_chrome_ripper", "name": "Sub-Level Chrome Ripper", "level": 32, "max_hp": 840, "stagger_max": 125, "phases": 2, "timing_window_ms": 290, "audio_telegraph_cue": "Hydraulic mantis-blade unsheathe whine and shattering arcade cabinet glass cue the blink-dash flank.",
+                "companion_assist_label": "Dr. Sera Neural Feedback Pulse",
                 "telegraph_tell": "Hydraulic mantis-blades spark neon crimson along wet arcade glass before blink-dash",
                 "phase2_tell": "Optical-camo flicker shifts behind arcade cabinets before overhead cleave",
                 "phase_transition_callout": "Arcade cabinet glass shatters in crimson sparks as the Ripper triggers optical-camo flicker across the rain-slick sub-level!",
@@ -145,6 +166,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
             },
             {
                 "boss_id": "boss_nh_skybridge_enforcer", "name": "Skybridge Relay Enforcer", "level": 48, "max_hp": 1180, "stagger_max": 145, "phases": 2, "timing_window_ms": 270, "audio_telegraph_cue": "Heavy magnetic rail-clamp clunk and live high-tension cable hum snap taut across the overpass.",
+                "companion_assist_label": "Nyx High-Line Zipline Flank",
                 "telegraph_tell": "Magnetic grapple winch locks onto skybridge rail 0.5s before kinetic lunge",
                 "phase2_tell": "Electrified rail tether narrows the overpass lane",
                 "phase_transition_callout": "Magnetic rail clamps slam down with a metallic crack — live blue current snaps taut along the cable!",
@@ -154,6 +176,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
             },
             {
                 "boss_id": "boss_nh_syndicate_ronin", "name": "Helix Black-Market Ronin", "level": 68, "max_hp": 1820, "stagger_max": 180, "phases": 2, "timing_window_ms": 245, "audio_telegraph_cue": "Falling raindrop hiss slows into a crisp thermal mono-katana draw chime across the rooftop helipad.",
+                "companion_assist_label": "Detective Vance Flashbang Crossfire",
                 "telegraph_tell": "Thermal mono-katana hisses in falling rain 0.35s before iai flash-step",
                 "phase2_tell": "Sandevistan afterimage triples across the upper rooftop helipad",
                 "phase_transition_callout": "Raindrops freeze mid-air as the Ronin triggers full Sandevistan time-dilation across the neon helipad!",
@@ -163,6 +186,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
             },
             {
                 "boss_id": "boss_nh_korrath_overlord", "name": "Korrath Kuro-Net Overlord", "level": 90, "max_hp": 2650, "stagger_max": 220, "phases": 3, "timing_window_ms": 225, "audio_telegraph_cue": "Reactor vent decompression roar and triple stereo holo-static burst echo from the upper neon gantries.",
+                "companion_assist_label": "Echo-9 Full-Harbor Firewall Breach",
                 "telegraph_tell": "Reactor chest vents violet plasma before blackout shock-slam",
                 "phase2_tell": "Holographic decoy clones flank from upper neon gantries",
                 "phase_transition_callout": "Korrath's reactor shutters snap shut as three violet holo-silhouettes drop silently from the rain-slick gantries!",
@@ -1107,7 +1131,7 @@ class CampaignRuntimeStore:
                 companion_assist = "Devon Local-Silicon Surge + Maya Blitz Focus"
             elif world_id == "neon_harbor" and st.get("net_breach_daemons"):
                 mult *= 1.12
-                companion_assist = "Echo-9 Signal Disrupt + Nyx Zipline Flank"
+                companion_assist = boss.get("companion_assist_label", "Echo-9 Signal Disrupt")
             dmg = max(14, int(round(cur["max_hp"] * dmg_frac * mult)))
             cur["hp"] = max(0, cur["hp"] - dmg)
             cur["turns"] += 1
@@ -1962,6 +1986,18 @@ def run_self_test() -> dict[str, Any]:
                 and nh_mb.get("ok") and nh_mb.get("branching_chase_route") == "low_dock_drain_route"
                 and bool(nh_syn.get("companion_assist_active"))
                 and "2014" in CAMPAIGN_WORLD_SPECS["founders_campus"]["npc_voices"]["fig_sterling"]["base_reply"]
+            )
+            # 18. Wave 19: Neon Harbor graduation — unique companion_assist_label for all 6 bosses + fig_miko/fig_renzo scar-reactive NPC voices
+            nh_boss_ids = {b["boss_id"]: b.get("companion_assist_label", "") for b in CAMPAIGN_WORLD_SPECS["neon_harbor"]["bosses"]}
+            nh_unique_assists = len(set(nh_boss_ids.values())) == 6
+            miko_scar = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p19", "action": "commit_split", "path": "path_a_power_pier4"}, st)
+            miko_talk = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p19", "action": "talk_npc", "figure_id": "fig_miko"}, st)
+            renzo_talk = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p19", "action": "talk_npc", "figure_id": "fig_renzo"}, st)
+            checks["wave19_neon_harbor_graduation_ok"] = bool(
+                nh_unique_assists
+                and miko_scar.get("ok") and miko_talk.get("ok") and miko_talk.get("scar_referenced")
+                and renzo_talk.get("ok") and renzo_talk.get("scar_referenced")
+                and len(CAMPAIGN_WORLD_SPECS["neon_harbor"]["npc_voices"]) == 6
             )
         finally:
             st.close()
