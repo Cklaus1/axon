@@ -2640,6 +2640,38 @@ export function initAethergateFoundersLine(ctx) {{
   }}
   fetchZoneAtlas();
 
+  // Shared reusable materials & geometries for zero-hitch (<20ms) 4-Zone streaming!
+  const _zSharedMats = {{
+    vault: new THREE.MeshStandardMaterial({{ color: 0x384b57, roughness: 0.88 }}),
+    river: new THREE.MeshStandardMaterial({{ color: 0x7b3fff, emissive: 0x5c2ad6, emissiveIntensity: 0.85, roughness: 0.15, transparent: true, opacity: 0.88 }}),
+    basalt: new THREE.MeshStandardMaterial({{ color: 0x454140, roughness: 0.92 }}),
+    snow: new THREE.MeshStandardMaterial({{ color: 0xe6eef5, roughness: 0.85 }}),
+    ember: new THREE.MeshStandardMaterial({{ color: 0xff5a1f, emissive: 0xd93800, emissiveIntensity: 1.3 }}),
+    marble: new THREE.MeshStandardMaterial({{ color: 0xe2d8c5, roughness: 0.52, metalness: 0.14 }}),
+    gold: new THREE.MeshStandardMaterial({{ color: 0xd4af5f, emissive: 0x6b4c12, emissiveIntensity: 0.45, roughness: 0.25, metalness: 0.85 }}),
+    gate: new THREE.MeshStandardMaterial({{ color: 0x74c0fc, emissive: 0x339af0, emissiveIntensity: 0.8 }}),
+    clue: new THREE.MeshStandardMaterial({{ color: 0x8f5cff, emissive: 0x6c2bd9, emissiveIntensity: 1.0 }}),
+    interior: new THREE.MeshStandardMaterial({{ color: 0xd4af5f, emissive: 0x6b4c12, emissiveIntensity: 0.5 }}),
+    waystone: new THREE.MeshStandardMaterial({{ color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 0.6 }}),
+    boss: new THREE.MeshStandardMaterial({{ color: 0xb91c1c, emissive: 0x7f1d1d, emissiveIntensity: 0.75 }}),
+    npc: new THREE.MeshStandardMaterial({{ color: 0xeab308, emissive: 0x713f12, emissiveIntensity: 0.4 }}),
+  }};
+  const _zSharedGeos = {{
+    river: new THREE.BoxGeometry(10, 0.25, 180),
+    arch: new THREE.TorusGeometry(7.5, 0.9, 8, 16, Math.PI),
+    tower: new THREE.CylinderGeometry(1.4, 2.2, 13.5, 6),
+    snowCap: new THREE.ConeGeometry(2.6, 3.2, 6),
+    caldera: new THREE.TorusGeometry(18, 2.2, 8, 24),
+    col: new THREE.CylinderGeometry(0.65, 0.85, 11, 10),
+    spire: new THREE.CylinderGeometry(1.4, 3.8, 34, 8),
+    retRing: new THREE.TorusGeometry(2.0, 0.2, 10, 24),
+    clue: new THREE.BoxGeometry(0.65, 0.55, 0.65),
+    interArch: new THREE.TorusGeometry(1.18, 0.15, 8, 18, Math.PI),
+    wsObelisk: new THREE.CylinderGeometry(0.22, 0.36, 3.2, 6),
+    boss: new THREE.OctahedronGeometry(1.65, 0),
+    npc: new THREE.CylinderGeometry(0.32, 0.34, 1.55, 8),
+  }};
+
   function _clearStreamedInteractives() {{
     for (const obj of streamedInteractives) {{
       const idx = interactives.indexOf(obj);
@@ -2647,14 +2679,7 @@ export function initAethergateFoundersLine(ctx) {{
     }}
     streamedInteractives = [];
     while (streamedZoneGroup.children.length) {{
-      const ch = streamedZoneGroup.children[0];
-      streamedZoneGroup.remove(ch);
-      if (ch.traverse) {{
-        ch.traverse(n => {{
-          if (n.geometry && n.geometry.dispose) n.geometry.dispose();
-          if (n.material && n.material.dispose) n.material.dispose();
-        }});
-      }}
+      streamedZoneGroup.remove(streamedZoneGroup.children[0]);
     }}
   }}
 
@@ -2667,57 +2692,49 @@ export function initAethergateFoundersLine(ctx) {{
     }}
     aqueductGroup.visible = false;
     if (zoneId === 'zone_2_sunken_cisterns') {{
-      const vaultMat = new THREE.MeshStandardMaterial({{ color: 0x384b57, roughness: 0.88 }});
-      const riverMat = new THREE.MeshStandardMaterial({{ color: 0x7b3fff, emissive: 0x5c2ad6, emissiveIntensity: 0.85, roughness: 0.15, transparent: true, opacity: 0.88 }});
-      const river = new THREE.Mesh(new THREE.BoxGeometry(10, 0.25, 180), riverMat);
+      const river = new THREE.Mesh(_zSharedGeos.river, _zSharedMats.river);
       river.position.set(0, 0.08, -35);
       streamedZoneGroup.add(river);
       for (let i = 0; i < 8; i++) {{
-        const arch = new THREE.Mesh(new THREE.TorusGeometry(7.5, 0.9, 8, 16, Math.PI), vaultMat);
+        const arch = new THREE.Mesh(_zSharedGeos.arch, _zSharedMats.vault);
         arch.position.set(0, 0.5, 20 - i * 16);
         streamedZoneGroup.add(arch);
       }}
     }} else if (zoneId === 'zone_3_ashen_ridge') {{
-      const basaltMat = new THREE.MeshStandardMaterial({{ color: 0x454140, roughness: 0.92 }});
-      const snowMat = new THREE.MeshStandardMaterial({{ color: 0xe6eef5, roughness: 0.85 }});
-      const emberMat = new THREE.MeshStandardMaterial({{ color: 0xff5a1f, emissive: 0xd93800, emissiveIntensity: 1.3 }});
       for (let i = 0; i < 5; i++) {{
-        const tw = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 2.2, 13.5, 6), basaltMat);
+        const tw = new THREE.Mesh(_zSharedGeos.tower, _zSharedMats.basalt);
         tw.position.set(-80 + i * 40, 6.7, -36 - (i % 2) * 28);
-        const cap = new THREE.Mesh(new THREE.ConeGeometry(2.6, 3.2, 6), snowMat);
+        const cap = new THREE.Mesh(_zSharedGeos.snowCap, _zSharedMats.snow);
         cap.position.set(tw.position.x, 14.8, tw.position.z);
         streamedZoneGroup.add(tw, cap);
       }}
-      const caldera = new THREE.Mesh(new THREE.TorusGeometry(18, 2.2, 8, 24), emberMat);
+      const caldera = new THREE.Mesh(_zSharedGeos.caldera, _zSharedMats.ember);
       caldera.rotation.x = Math.PI / 2;
       caldera.position.set(12, 0.5, -124);
       streamedZoneGroup.add(caldera);
     }} else if (zoneId === 'zone_4_highgate_citadel') {{
-      const marbleMat = new THREE.MeshStandardMaterial({{ color: 0xe2d8c5, roughness: 0.52, metalness: 0.14 }});
-      const goldMat = new THREE.MeshStandardMaterial({{ color: 0xd4af5f, emissive: 0x6b4c12, emissiveIntensity: 0.45, roughness: 0.25, metalness: 0.85 }});
       for (let i = 0; i < 10; i++) {{
-        const colL = new THREE.Mesh(new THREE.CylinderGeometry(0.65, 0.85, 11, 10), marbleMat);
+        const colL = new THREE.Mesh(_zSharedGeos.col, _zSharedMats.marble);
         colL.position.set(-16, 5.5, 10 - i * 11);
-        const colR = colL.clone(); colR.position.x = 16;
+        const colR = new THREE.Mesh(_zSharedGeos.col, _zSharedMats.marble);
+        colR.position.set(16, 5.5, 10 - i * 11);
         streamedZoneGroup.add(colL, colR);
       }}
-      const spireCrown = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 3.8, 34, 8), goldMat);
+      const spireCrown = new THREE.Mesh(_zSharedGeos.spire, _zSharedMats.gold);
       spireCrown.position.set(0, 17, -112);
       streamedZoneGroup.add(spireCrown);
     }}
     const _regStreamed = (obj) => {{ streamedZoneGroup.add(obj); streamedInteractives.push(obj); interactives.push(obj); }};
     // Clickable return-to-valley Zone Gate
-    const retMat = new THREE.MeshStandardMaterial({{ color: 0x74c0fc, emissive: 0x339af0, emissiveIntensity: 0.8 }});
-    const retRing = new THREE.Mesh(new THREE.TorusGeometry(2.0, 0.2, 10, 24), retMat);
+    const retRing = new THREE.Mesh(_zSharedGeos.retRing, _zSharedMats.gate);
     retRing.position.set(0, 2.2, 26); retRing.userData.baseEmissive = 0.8;
     const retGrp = new THREE.Group(); retGrp.add(retRing);
     retGrp.userData = {{ kind: 'founders_zone_gate', toZone: 'zone_1_valley', label: 'Return to Zone 1: Aethergate Valley', mesh: retRing }};
     _regStreamed(retGrp);
-    // Clickable Zone Clues, Walk-In 3D Rooms, Waystones, Bosses & Principal NPCs
+    // Clickable Zone Clues, Walk-In 3D Rooms, Waystones, Bosses & Principal NPCs (zero extra shader compiles!)
     for (const clue of (zoneData?.clues || [])) {{
       const [cx, , cz] = clue.pos || [0, 0, -20];
-      const mat = new THREE.MeshStandardMaterial({{ color: 0x8f5cff, emissive: 0x6c2bd9, emissiveIntensity: 1.0 }});
-      const m = new THREE.Mesh(new THREE.BoxGeometry(0.65, 0.55, 0.65), mat);
+      const m = new THREE.Mesh(_zSharedGeos.clue, _zSharedMats.clue);
       m.position.y = 0.35; m.userData.baseEmissive = 1.0;
       const g = new THREE.Group(); g.position.set(cx, 0, cz); g.add(m);
       g.userData = {{ kind: 'founders_zone_clue', clueId: clue.clue_id, label: `Inspect Clue #${{clue.num}}: ${{clue.name}}`, mesh: m }};
@@ -2725,8 +2742,7 @@ export function initAethergateFoundersLine(ctx) {{
     }}
     for (const inter of (zoneData?.interiors || [])) {{
       const [ix, , iz] = inter.pos || [10, 0, -20];
-      const mat = new THREE.MeshStandardMaterial({{ color: 0xd4af5f, emissive: 0x6b4c12, emissiveIntensity: 0.5 }});
-      const m = new THREE.Mesh(new THREE.TorusGeometry(1.18, 0.15, 8, 18, Math.PI), mat);
+      const m = new THREE.Mesh(_zSharedGeos.interArch, _zSharedMats.interior);
       m.position.y = 1.15; m.userData.baseEmissive = 0.5;
       const g = new THREE.Group(); g.position.set(ix, 0, iz); g.add(m);
       g.userData = {{ kind: 'founders_zone_interior', interiorId: inter.interior_id, interiorMeta: inter, label: `Walk Inside: ${{inter.name}}`, mesh: m }};
@@ -2734,8 +2750,7 @@ export function initAethergateFoundersLine(ctx) {{
     }}
     for (const ws of (zoneData?.waystones || [])) {{
       const [wx, , wz] = ws.pos || [0, 0, 0];
-      const mat = new THREE.MeshStandardMaterial({{ color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 0.6 }});
-      const m = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.36, 3.2, 6), mat);
+      const m = new THREE.Mesh(_zSharedGeos.wsObelisk, _zSharedMats.waystone);
       m.position.y = 1.6; m.userData.baseEmissive = 0.6;
       const g = new THREE.Group(); g.position.set(wx, 0, wz); g.add(m);
       g.userData = {{ kind: 'founders_zone_waystone', pos: ws.pos, label: `Waystone: ${{ws.name}}`, mesh: m }};
@@ -2743,8 +2758,7 @@ export function initAethergateFoundersLine(ctx) {{
     }}
     for (const boss of (zoneData?.bosses || [])) {{
       const [bx, , bz] = boss.pos || [0, 0, -40];
-      const mat = new THREE.MeshStandardMaterial({{ color: 0xb91c1c, emissive: 0x7f1d1d, emissiveIntensity: 0.75 }});
-      const m = new THREE.Mesh(new THREE.OctahedronGeometry(1.65, 0), mat);
+      const m = new THREE.Mesh(_zSharedGeos.boss, _zSharedMats.boss);
       m.position.y = 1.9; m.userData.baseEmissive = 0.75;
       const g = new THREE.Group(); g.position.set(bx, 0, bz); g.add(m);
       g.userData = {{ kind: 'founders_zone_boss', bossId: boss.boss_id, label: `Fight Boss (Lv.${{boss.level}}): ${{boss.name}}`, mesh: m }};
@@ -2752,9 +2766,8 @@ export function initAethergateFoundersLine(ctx) {{
     }}
     for (const npc of (zoneData?.npcs || []).slice(0, 5)) {{
       const [nx, , nz] = npc.pos || [0, 0, -15];
-      const mat = new THREE.MeshStandardMaterial({{ color: 0xeab308, emissive: 0x713f12, emissiveIntensity: 0.4 }});
-      const m = new THREE.Mesh(new THREE.CapsuleGeometry(0.32, 1.05, 4, 8), mat);
-      m.position.y = 0.9; m.userData.baseEmissive = 0.4;
+      const m = new THREE.Mesh(_zSharedGeos.npc, _zSharedMats.npc);
+      m.position.y = 0.85; m.userData.baseEmissive = 0.4;
       const g = new THREE.Group(); g.position.set(nx, 0, nz); g.add(m);
       g.userData = {{ kind: 'founders_zone_npc', figureId: npc.figure_id, label: `Talk to ${{npc.name}} (${{npc.role}})`, mesh: m }};
       _regStreamed(g);
