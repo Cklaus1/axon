@@ -337,10 +337,63 @@ def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def _load_arch_upgrade_bench_manifest(
+    manifest_path: Path | str,
+) -> dict[str, Any]:
+    """Fail-open loader for the ActiveArchDeploymentRegistry manifest.
+
+    Returns a summary dict `{present, active_slots_count, total_events, updated_utc,
+    slots}` where each `slots[slot]` maps to `{version, has_active, has_rollback,
+    candidate_name, val_loss_delta}`. Missing/malformed files yield `present=False`.
+    """
+    empty: dict[str, Any] = {
+        "present": False,
+        "active_slots_count": 0,
+        "total_events": 0,
+        "updated_utc": "",
+        "slots": {},
+    }
+    data = _read_json_if_exists(Path(manifest_path))
+    if not isinstance(data, dict):
+        return empty
+    slots_raw = data.get("slots") or {}
+    slots: dict[str, Any] = {}
+    active_count = 0
+    if isinstance(slots_raw, dict):
+        for slot, rec in slots_raw.items():
+            if not isinstance(rec, dict):
+                continue
+            act = rec.get("active")
+            has_active = isinstance(act, dict)
+            if has_active:
+                active_count += 1
+            gate = act.get("gate") if has_active else None
+            vld = gate.get("val_loss_delta") if isinstance(gate, dict) else None
+            slots[str(slot)] = {
+                "version": rec.get("version", 0),
+                "has_active": has_active,
+                "has_rollback": rec.get("previous") is not None,
+                "candidate_name": act.get("candidate_name") if has_active else None,
+                "val_loss_delta": vld,
+            }
+    history = data.get("history") or []
+    return {
+        "present": True,
+        "active_slots_count": active_count,
+        "total_events": len(history) if isinstance(history, list) else 0,
+        "updated_utc": str(data.get("updated_utc") or ""),
+        "slots": slots,
+    }
+
+
+DEFAULT_ARCH_DEPLOYMENTS_MANIFEST = Path("/var/lib/axon-forge/arch_deployments/active_arch_deployments.json")
+
+
 def build_brain_cockpit_snapshot(
     telemetry_dir: str | Path = "/var/lib/axon-forge/telemetry",
     memory_db_path: str | Path = DEFAULT_MEMORY_DB_PATH,
     goals_path: str | Path | None = None,
+    deploy_manifest_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Single-pane Brain Cockpit aggregating Frontier-v1/v2, memory stats, goals, and reflex intake."""
     tdir = Path(telemetry_dir)
@@ -359,6 +412,10 @@ def build_brain_cockpit_snapshot(
     gpath = Path(goals_path) if goals_path else (tdir / "brain_goals.json")
     goal_eval = GoalWatchdog(gpath).evaluate_alerts()
 
+    arch_manifest = _load_arch_upgrade_bench_manifest(
+        Path(deploy_manifest_path) if deploy_manifest_path else DEFAULT_ARCH_DEPLOYMENTS_MANIFEST
+    )
+
     return {
         "ok": True,
         "ts_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
@@ -368,6 +425,7 @@ def build_brain_cockpit_snapshot(
         "memory": mem_stats,
         "goals": goal_eval,
         "wrong_acc": 0,
+        "arch_upgrade_bench": arch_manifest,
     }
 
 
@@ -442,8 +500,28 @@ def run_self_test() -> dict[str, Any]:
 
         # 6. Cockpit + Auto-Gate LoRA promotion
         (tdir / "CEREWORLD_FRONTIER_V2_REPORT.json").write_text(json.dumps({"overall_score_pct": 78.5}), encoding="utf-8")
-        cockpit = build_brain_cockpit_snapshot(tdir, db_p)
+        cockpit = build_brain_cockpit_snapshot(tdir, db_p, deploy_manifest_path=tdir / "missing_arch_deployments.json")
         assert cockpit["frontier_v2_score_pct"] == 78.5 and cockpit["memory"]["total"] >= 1, cockpit
+        assert "arch_upgrade_bench" in cockpit and cockpit["arch_upgrade_bench"]["present"] is False, cockpit
+        pop_manifest = tdir / "active_arch_deployments.json"
+        pop_manifest.write_text(
+            json.dumps({
+                "updated_utc": "2026-12-17T16:30:00+00:00",
+                "slots": {
+                    "qwen4_35b_gdn_l38": {
+                        "version": 1,
+                        "active": {"candidate_name": "prh_jepa", "gate": {"val_loss_delta": -0.05}},
+                        "previous": None,
+                    }
+                },
+                "history": [{"event": "PROMOTE", "slot": "qwen4_35b_gdn_l38"}],
+            }),
+            encoding="utf-8",
+        )
+        cockpit_pop = build_brain_cockpit_snapshot(tdir, db_p, deploy_manifest_path=pop_manifest)
+        aub = cockpit_pop["arch_upgrade_bench"]
+        assert aub["present"] is True and aub["active_slots_count"] == 1 and aub["total_events"] == 1, aub
+        assert aub["slots"]["qwen4_35b_gdn_l38"]["val_loss_delta"] == -0.05, aub
         assert should_promote_lora_candidate(94.7, 94.7, 56.7, 72.0)["promote"] is True
         assert should_promote_lora_candidate(94.7, 92.0, 56.7, 75.0)["promote"] is False
 
@@ -458,6 +536,7 @@ def run_self_test() -> dict[str, Any]:
             "adversarial_red_team_falsifier",
             "physical_compute_envelope",
             "brain_cockpit_and_lora_autogate",
+            "arch_upgrade_bench_manifest_cockpit",
         ],
     }
 
