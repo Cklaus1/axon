@@ -81,7 +81,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
             },
             "fig_miko": {
                 "name": "Miko Tran (Dockside Capacitor Mechanic)",
-                "voice_style": "Rapid-fire sparks-and-voltage candor — breathless technical urgency",
+                "voice_style": "Warm, grease-stained dockside mechanic grit — earthy working-class humor and solder-burn pragmatism",
                 "base_reply": "Capacitor bank's still arcing at 4.7kV — you feel that ozone sting? Helix throttled the feed so their billboards stay lit while my clinic rigs brown out. Solder's in my pocket, blame's on their ledger.",
                 "scar_replies": {
                     "path_a_power_pier4": "Sparks flying but the clinic stays warm — thirty-one patients back on the grid and Helix's meter's screaming. Worth every scorch mark on my sleeves.",
@@ -1317,9 +1317,9 @@ class CampaignRuntimeStore:
                 if op == "net_breach_puzzle":
                     seq = (target_id or "0x7A-0xE4-0x19").strip().upper()
                     node_table = {
-                        "0X7A-0XE4-0X19": ("substation4_relay", "blackout_override_daemon", "renzo_brownout_memo", "stealth_infiltration_synth", "spatial_packet_routing_node_graph", "Substation-4 ICE cracked! Renzo Kade's brownout memo decrypted and Skybridge Enforcer shields weakened by 20%."),
-                        "7A-E4-19": ("substation4_relay", "blackout_override_daemon", "renzo_brownout_memo", "stealth_infiltration_synth", "spatial_packet_routing_node_graph", "Substation-4 ICE cracked! Renzo Kade's brownout memo decrypted and Skybridge Enforcer shields weakened by 20%."),
-                        "SUBSTATION4_BREACH": ("substation4_relay", "blackout_override_daemon", "renzo_brownout_memo", "stealth_infiltration_synth", "spatial_packet_routing_node_graph", "Substation-4 ICE cracked! Renzo Kade's brownout memo decrypted and Skybridge Enforcer shields weakened by 20%."),
+                        "0X7A-0XE4-0X19": ("substation4_relay", "blackout_override_daemon", "renzo_brownout_memo", "stealth_infiltration_synth", "live_world_ar_conduit_override", "Substation-4 ICE cracked! Renzo Kade's brownout memo decrypted and Skybridge Enforcer shields weakened by 20%."),
+                        "7A-E4-19": ("substation4_relay", "blackout_override_daemon", "renzo_brownout_memo", "stealth_infiltration_synth", "live_world_ar_conduit_override", "Substation-4 ICE cracked! Renzo Kade's brownout memo decrypted and Skybridge Enforcer shields weakened by 20%."),
+                        "SUBSTATION4_BREACH": ("substation4_relay", "blackout_override_daemon", "renzo_brownout_memo", "stealth_infiltration_synth", "live_world_ar_conduit_override", "Substation-4 ICE cracked! Renzo Kade's brownout memo decrypted and Skybridge Enforcer shields weakened by 20%."),
                         "0XB2-0X4F-0X9C": ("skybridge_uplink", "searchlight_blind_daemon", "helix_patrol_routes", "pursuit_bassline_drive", "searchlight_frequency_hijack", "Skybridge Uplink breached! Patrol searchlights blinded across overpass lanes for 90 seconds."),
                         "0XFF-0X3D-0XA1": ("helix_spire_core", "korrath_firewall_shred", "grid_master_override", "climax_overdrive_synth", "dual_firewall_reflection", "Helix Spire Core breached! Korrath's plasma shield phase drops by 25% at climax."),
                     }
@@ -1345,6 +1345,7 @@ class CampaignRuntimeStore:
                         "daemons_total": len(daemons),
                         "tactical_effect": hit[5] if solved else "ICE trace snapped shut — match the 3-node hex sequence before trace hits 0.",
                         "hack_mechanic": hit[4] if solved else "",
+                        "diegetic_world_integration": "Reroute physical glowing power conduits directly on the wet pier wall in real time while rain and searchlights sweep around you — zero pausing or abstract UI overlays." if solved else "",
                     }
                 if op == "skybridge_hijack_heist":
                     st.setdefault("completed_challenges", [])
@@ -2104,7 +2105,8 @@ def run_self_test() -> dict[str, Any]:
         )
         nh_s4 = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p_wave28", "action": "signature_activity", "op": "net_breach_puzzle", "target_id": "0x7A-0xE4-0x19"}, st)
         mech = ((nh_s4.get("result") or {}).get("hack_mechanic")) or nh_s4.get("hack_mechanic") or ""
-        checks["wave28_neon_harbor_final_ok"] = bool(foreshadow_ok and mech == "spatial_packet_routing_node_graph")
+        diegetic = bool((nh_s4.get("result") or {}).get("diegetic_world_integration")) or bool(nh_s4.get("diegetic_world_integration"))
+        checks["wave28_neon_harbor_final_ok"] = bool(foreshadow_ok and mech == "live_world_ar_conduit_override" and diegetic)
     finally:
         st.close()
     ok = all(checks.values())
