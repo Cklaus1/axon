@@ -457,12 +457,16 @@ class CampaignRuntimeStore:
         spec = CAMPAIGN_WORLD_SPECS.get(world_id)
         if not spec:
             return {"ok": False, "error": f"unknown world_id: {world_id}"}
-        rules = spec.get("evidence_rules") or {}
-        rule = rules.get((figure_id, clue_id))
         with self._lock:
             st = self._get(world_id, player_id)
             if clue_id not in st["discovered_clues"]:
                 return {"ok": False, "error": f"clue_id '{clue_id}' not discovered yet"}
+            discovered = set(st["discovered_clues"])
+            rules = spec.get("evidence_rules") or {}
+            rule = rules.get((figure_id, clue_id))
+            if rule is not None and "requires_clues" in rule:
+                if not set(rule["requires_clues"]).issubset(discovered):
+                    return {"ok": False, "error": f"insufficient evidence for {figure_id}: missing prerequisite clues"}
             if rule is None:
                 st["leverage"] = max(0, int(st["leverage"]) - 1)
                 self._save(st)
