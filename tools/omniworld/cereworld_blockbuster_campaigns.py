@@ -36,6 +36,49 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
     "neon_harbor": {
         "title": "Neon Harbor: The Pier 4 Blackout",
         "genre": "cyberpunk_action_rpg",
+        "cold_open": {
+            "title": "Pier 4 Goes Dark — 14 Minutes Before the Fog",
+            "opening_60s_hook": "Sodium dock lamps die down Pier 4 row by row while Dr. Sera's clinic backup turbine groans. Rain hammers Kuro's awning as he slides a smoking relay fuse across the broth counter: 'Salt-fog is fourteen minutes out. Someone pulled our breakers early.'",
+            "immediate_action": "Inspect the smoking Substation-4 relay fuse and step out into the neon rain before Helix drones sweep the alley.",
+        },
+        "npc_voices": {
+            "fig_kuro": {
+                "name": "Kuro (Midnight Ramen Fixer)",
+                "voice_style": "Gravelly street pragmatist — terse culinary metaphors, zero corporate patience",
+                "base_reply": "Broth doesn't care who owns the tower, kid. Substation-4 died fourteen minutes before the salt-fog hit — taste the ozone on that fuse and tell me that's weather.",
+                "scar_replies": {
+                    "path_a_power_pier4": "Look down the pier — clinic's running warm on our own micro-grid while Helix billboards sit dead in the rain. First bowl's on the house tonight.",
+                    "path_b_helix_truce": "Skybridge towers are blinding bright, and my meter just ticked up thirty-eight percent. Sit down if you're buying, otherwise don't block the regulars.",
+                },
+            },
+            "fig_sera": {
+                "name": "Dr. Sera Lin (Chrome Clinic Surgeon)",
+                "voice_style": "Clipped clinical urgency hiding quiet guilt over triaging dockworkers",
+                "base_reply": "Three dialysis rigs dropped to battery nine minutes ago. If Helix routed my patients' bio-telemetry out through their transit hub, bring me proof I can staple to Vance's desk.",
+                "scar_replies": {
+                    "path_a_power_pier4": "Voltage held steady all night — zero brownouts on Ward Two. Whatever Helix sends down the bridge next, Pier 4 won't go back in the dark.",
+                    "path_b_helix_truce": "We have guaranteed grid feed now, yes — and every dockworker pays a metered levy just to breathe under their lights. Sleep well with that balance sheet.",
+                },
+            },
+            "fig_vance": {
+                "name": "Detective Vance (Burnt-Badge Precinct-9)",
+                "voice_style": "Dry, rain-weary noir cynicism — short clipped sentences",
+                "base_reply": "Internal Affairs told me to file Pier 4 under coastal corrosion. Give me a timestamp that doesn't lie and I'll burn my last favor downtown.",
+                "scar_replies": {
+                    "path_a_power_pier4": "Half the precinct thinks we're insane for backing Kuro's micro-grid. Funny — street assaults dropped in half once the clinic lights stayed on.",
+                    "path_b_helix_truce": "Clean paperwork, clean towers, dirty ledger underneath. You bought peace with Helix, just don't ask who's paying the interest.",
+                },
+            },
+            "fig_echo9": {
+                "name": "Echo-9 (Pirate-Radio Netrunner)",
+                "voice_style": "Rapid-fire pirate-radio wit with sharp technical cadence",
+                "base_reply": "Substation-4's ICE runs three rotating hex gates — crack 0x7A, 0xE4, 0x19 before trace hits zero and I'll splash Renzo's brownout order onto every billboard in the bay.",
+                "scar_replies": {
+                    "path_a_power_pier4": "Twelve harbor districts caught the live feed! Helix's PR stack is still smoking while Pier 4 dances under turquoise lamps.",
+                    "path_b_helix_truce": "Helix scrubbed my relay mirrors within six minutes of your truce signature. Keep your head low — corporate peace always comes with quiet sweeps.",
+                },
+            },
+        },
         "clues": [
             {"clue_id": "substation_meter_log", "name": "Substation-4 Meter Log", "district": "Skybridge Relay Pier", "summary": "Proves Helix manually dropped voltage to 0kV 14 minutes before salt-fog arrived."},
             {"clue_id": "cloned_blackout_fob", "name": "Cloned Blackout Override Fob", "district": "Dr. Sera's Chrome Clinic", "summary": "Carry-code matches Helix Executive Relay #09."},
@@ -73,34 +116,74 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "boss_id": "boss_nh_drone_captain", "name": "Helix Arc-Drone Captain", "level": 18, "max_hp": 520, "stagger_max": 100, "phases": 2,
                 "telegraph_tell": "Capacitor wings flare cyan 0.45s before rain-puddle EMP sweep",
                 "phase2_tell": "Overclocked twin-rotor barrage across wet pier planks",
-                "phase_transition_callout": "Drone Captain sheds armor plating and locks twin shock-rotors — switch to dodge!",
+                "phase_transition_callout": "Armor plates shear away in sparks as twin shock-rotors whine to a high-pitched hum across the wet planks.",
                 "counter_move": "parry", "phase2_counter_move": "dodge", "resist_move": "light_combo",
                 "counter_mult": 1.55, "counter_hit_stop_ms": 55, "counter_effect": "EMP_OVERLOAD",
-                "callout": "Reflect the arc-pulse in Phase 1, then dodge the Phase 2 rotor barrage!",
+                "callout": "Cyan wing-arcs can be deflected cleanly; twin-rotor barrages sweep wide across the wet planks.",
             },
             {
                 "boss_id": "boss_nh_skybridge_enforcer", "name": "Skybridge Relay Enforcer", "level": 48, "max_hp": 1180, "stagger_max": 145, "phases": 2,
                 "telegraph_tell": "Magnetic grapple winch locks onto skybridge rail 0.5s before kinetic lunge",
                 "phase2_tell": "Electrified rail tether narrows the overpass lane",
-                "phase_transition_callout": "Enforcer anchors the magnetic rail tether — switch from dodge to parry to sever the cable!",
+                "phase_transition_callout": "Magnetic rail clamps slam down with a metallic crack — live blue current snaps taut along the cable!",
                 "counter_move": "dodge", "phase2_counter_move": "parry", "resist_move": "heavy_strike",
                 "counter_mult": 1.80, "counter_hit_stop_ms": 75, "counter_effect": "RELAY_SEVER",
-                "callout": "Slip under the Phase 1 winch lunge, then parry the Phase 2 tether sweep!",
+                "callout": "Slip under the kinetic rail lunge, then meet the electrified tether steel-on-steel to sever it.",
             },
             {
                 "boss_id": "boss_nh_korrath_overlord", "name": "Korrath Kuro-Net Overlord", "level": 90, "max_hp": 2650, "stagger_max": 220, "phases": 3,
                 "telegraph_tell": "Reactor chest vents violet plasma before blackout shock-slam",
                 "phase2_tell": "Holographic decoy clones flank from upper neon gantries",
-                "phase_transition_callout": "Korrath shifts through 3 combat doctrines: heavy_strike the reactor (P1) -> dodge holo-clones (P2) -> parry the Overlord blade (P3)!",
+                "phase_transition_callout": "Korrath's reactor shutters snap shut as three violet holo-silhouettes drop silently from the rain-slick gantries!",
                 "counter_move": "heavy_strike", "phase2_counter_move": "dodge", "phase3_counter_move": "parry", "resist_move": "light_combo",
                 "counter_mult": 2.15, "counter_hit_stop_ms": 95, "counter_effect": "CORE_MELTDOWN",
-                "callout": "Adapt across all 3 phases: heavy_strike (P1), dodge (P2), parry (P3)!",
+                "callout": "Shatter the exposed reactor casing, slip the flanking holo-clones, and deflect the final Overlord blade.",
             },
         ],
     },
     "sunken_catacombs": {
         "title": "Sunken Rift Catacombs: The Drowned Bell",
         "genre": "dark_fantasy_dungeon_rpg",
+        "cold_open": {
+            "title": "The Drowned Bell Tolls Beneath Basin Three",
+            "opening_60s_hook": "A black surge bursts through the lower sluice grate, snuffing three camp braziers in stinging steam as a bronze toll vibrates through your boots. Captain Vesper hurls a sealed oil lantern into your hands: 'That's no spring tide — grab the dry torch-line before the East Nave goes under!'",
+            "immediate_action": "Hold the dry bastion threshold, trace the fresh chisel fractures in the flooded stonework, and confront the rising tide.",
+        },
+        "water_tiers": {
+            "tier1_dry_bastion": {"name": "Tier 1: Torchbearer Dry Bastion", "depth_m": 0, "visual_landmark": "Warm amber iron braziers, dry carved sandstone lintels, hanging salt-ash banners", "acoustic_signature": "Crisp torch-crackle and echoing bootsteps on dry stone"},
+            "tier2_acoustic_sluice": {"name": "Tier 2: Bronze Acoustic Sluice", "depth_m": -18, "visual_landmark": "Verdigris bronze cistern pipes, suspended iron walkways, dripping wax-sealed arches", "acoustic_signature": "Hollow metallic pipe hum and rhythmic droplet resonance"},
+            "tier3_flooded_nave": {"name": "Tier 3: Bioluminescent Flooded Nave", "depth_m": -42, "visual_landmark": "Waist-deep teal groundwater, glowing subterranean moss on gothic ribs, half-submerged pews", "acoustic_signature": "Slow underwater bell harmonics rippling off flooded pillars"},
+            "tier4_bedrock_sanctum": {"name": "Tier 4: Obsidian Bedrock Sanctum", "depth_m": -75, "visual_landmark": "Black basalt monoliths, suspended chain-censers, abyssal reliquary crown", "acoustic_signature": "Heavy subterranean pressure hush broken only by the Drowned Bell"},
+        },
+        "npc_voices": {
+            "fig_vesper": {
+                "name": "Captain Vesper (Torchbearer Vanguard)",
+                "voice_style": "Terse, clipped military command — crisp iron resolve cracking only when her founder's betrayal surfaces",
+                "base_reply": "Keep your lantern waist-high and your steel dry. Basin Three cracked from inside — and if Sister Marrow's ledger implicates our own founder, I want the truth in my hands before another scout drowns.",
+                "scar_replies": {
+                    "path_a_quench_bell": "The bell is dead in amber wax and my boots are soaked to the knee — yet my vanguard sleeps without that bronze hum rattling their skulls. I'll live with wet floors.",
+                    "path_b_reignite_braziers": "Dry stone under the East Reliquary at last. The cost is my watch tending those twin braziers till our hair turns white — a soldier's bargain, paid in full.",
+                },
+            },
+            "fig_ash_peddler": {
+                "name": "The Ash Peddler (Crypt Tinker & Wax-Smuggler)",
+                "voice_style": "Darkly comic gallows-humor tinkerer — rattling brass trinkets and mocking solemn paladins",
+                "base_reply": "Ha! Everybody down here speaks in cathedral whispers like it'll keep their socks dry. Buy a tallow plug, friend — and ask Vesper why her glorious founder's wax stamp matches the cult's crucible.",
+                "scar_replies": {
+                    "path_a_quench_bell": "Best sale of my life — forty stone of beeswax melted straight down the Bell Choir's throat! Sure, the East Nave's a duck pond now, so I'm selling waterproof boots.",
+                    "path_b_reignite_braziers": "Blazing gold braziers everywhere! Ruins my damp-crypt aesthetic, though business in blister ointment for Vesper's night watch is booming.",
+                },
+            },
+            "fig_sexton_dorn": {
+                "name": "Sexton Dorn (Bell Choir Zealot)",
+                "voice_style": "Booming liturgical cadence — theatrical fervor masking ruthless ambition",
+                "base_reply": "You call it a flood; we call it the Choir's baptism! Step onto wet marble and hear the bronze answer — unless you carry proof sharp enough to break Year 540's oath.",
+                "scar_replies": {
+                    "path_a_quench_bell": "You choked the oldest voice beneath the mountain in beeswax. Silence rules your knee-deep dark — pray nothing older wakes in the stillness.",
+                    "path_b_reignite_braziers": "Fire holds back the water today, trespasser, yet every ember needs a keeper's blood. Your Torchbearers have become the new jailers of Basin Three.",
+                },
+            },
+        },
         "clues": [
             {"clue_id": "mason_chisel_marks", "name": "Fresh Mason Chisel Marks", "district": "Sunken Rift Altar", "summary": "Proves the Year 540 seal fracture was cut from inside, not by flood pressure."},
             {"clue_id": "beeswax_bell_seal", "name": "Bell-Warden's Beeswax Seal", "district": "Torchbearer Camp", "summary": "Amber wax cast from the same crucible used by the Bell Choir's inner sexton."},
@@ -145,34 +228,73 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "boss_id": "boss_sc_crypt_warden", "name": "Abyssal Crypt Warden", "level": 22, "max_hp": 640, "stagger_max": 110, "phases": 2,
                 "telegraph_tell": "Tower shield slams flagstones 0.4s before halberd thrust",
                 "phase2_tell": "Brazier-snuffing sweep plunges the crypt into ember shadow",
-                "phase_transition_callout": "Crypt Warden shatters his own shield and sweeps the braziers — switch to parry!",
+                "phase_transition_callout": "The Crypt Warden fractures his own tower shield on the flagstones as embers scatter across the dark floor!",
                 "counter_move": "heavy_strike", "phase2_counter_move": "parry", "resist_move": "light_combo",
                 "counter_mult": 1.55, "counter_hit_stop_ms": 60, "counter_effect": "SHIELD_CRACK",
-                "callout": "Break the shield with heavy_strike (P1), then parry the ember halberd sweep (P2)!",
+                "callout": "Shatter the iron tower shield with raw weight, then meet the ember halberd arc steel-on-steel.",
             },
             {
                 "boss_id": "boss_sc_bell_bearer", "name": "Bell-Bearer Warden", "level": 56, "max_hp": 1480, "stagger_max": 160, "phases": 2,
                 "telegraph_tell": "Iron clapper draws back with a low bronze hum 0.55s before shockwave toll",
                 "phase2_tell": "Double-toll resonance cracks wet stonework around the altar",
-                "phase_transition_callout": "Cracked bronze bell tolls twice in flooded acoustics — dodge through the standing wave!",
+                "phase_transition_callout": "Vesper shouts over the roar: 'Water rings are doubling off the pillars — slip the bronze shockwave!'",
                 "counter_move": "parry", "phase2_counter_move": "dodge", "resist_move": "light_combo",
                 "counter_mult": 1.85, "counter_hit_stop_ms": 80, "counter_effect": "RESONANCE_MUTE",
-                "callout": "Parry the bronze strike (P1), then dodge the flooded double-toll wave (P2)!",
+                "callout": "Meet the single bronze clapper head-on, then slip through the expanding flooded shockwave.",
             },
             {
                 "boss_id": "boss_sc_drowned_lich", "name": "Drowned Leviathan Lich", "level": 94, "max_hp": 2900, "stagger_max": 230, "phases": 3,
                 "telegraph_tell": "Floodwater spirals upward around the reliquary crown before abyssal deluge",
                 "phase2_tell": "Sunken phylactery rings pulse across all four gothic pillars",
-                "phase_transition_callout": "Drowned Lich rises across 3 flooded tiers: dodge the spiral tide (P1) -> parry the phylactery pulse (P2) -> heavy_strike the exposed crown (P3)!",
-                "counter_move": "dodge", "phase2_counter_move": "parry", "phase3_counter_move": "heavy_strike", "resist_move": "light_combo",
+                "phase_transition_callout": "Four obsidian phylactery rings ignite in pale teal light around the sanctum as the crown exposes its fracture!",
+                "counter_move": "dodge", "phase2_counter_move": "heavy_strike", "phase3_counter_move": "parry", "resist_move": "light_combo",
                 "counter_mult": 2.15, "counter_hit_stop_ms": 95, "counter_effect": "ABYSSAL_SEAL_BREAK",
-                "callout": "Adapt across all 3 phases: dodge (P1), parry (P2), heavy_strike (P3)!",
+                "callout": "Slip the spiraling tide, shatter the exposed phylactery pillar, and deflect the final reliquary lance.",
             },
         ],
     },
     "founders_campus": {
         "title": "Venture City: Demo Day Reckoning",
         "genre": "social_startup_sim",
+        "cold_open": {
+            "title": "90 Seconds Before Demo Day — The Stage Feed Goes Dead",
+            "opening_60s_hook": "Four hundred founders pack the sunlit Waterfront Plaza while the Slide Syndicate quietly bumps your slot off the projector queue. Devon tosses you a warm debug tablet with 14 days of runway left on the burn clock, and Maya lowers her chess clock: 'Fake a slide deck and die slow — or ship the live build on stage right now.'",
+            "immediate_action": "Patch the live WebGL prototype with Devon, pull the raw Cohort 01 SQL retention ledger, and take the Waterfront mic.",
+        },
+        "prototype_modules": {
+            "live_sql_telemetry_widget": {"name": "Live SQL Cohort Telemetry Overlay", "crowd_conviction_bonus": 25, "stage_effect": "Projects real-time active user sessions straight onto the 12m waterfront screen, exposing fabricated decks."},
+            "zero_crash_webgl_shader": {"name": "Zero-Crash Waterfront WebGL Shader", "crowd_conviction_bonus": 30, "stage_effect": "Renders 60 FPS interactive product physics live on stage without prerecorded video."},
+            "open_silicon_benchmark": {"name": "Open-Silicon Latency Benchmark Harness", "crowd_conviction_bonus": 25, "stage_effect": "Proves 4x lower unit cost live under investor cross-examination."},
+        },
+        "npc_voices": {
+            "fig_maya": {
+                "name": "Maya Chen (Waterfront Blitz Chess Mentor)",
+                "voice_style": "Razor-sharp candor with chess-clock timing — wastes zero syllables on buzzwords",
+                "base_reply": "Every founder on this pier has a pretty deck; three have real retention. Show me live code running under pressure and I'll back your slot — otherwise save the pitch for the glass tower.",
+                "scar_replies": {
+                    "path_a_open_source_launch": "Fourteen days of rent left and you still shipped the live repo on stage. Boldest endgame I've watched since Cohort 01 — pull up a chair, I'm matching your first payroll.",
+                    "path_b_mega_round_tower": "Nice corner office above the clock tower. Just noticed Devon's desk in the Computing Wing is empty — remember what you traded for that liquidation cap.",
+                },
+            },
+            "fig_devon": {
+                "name": "Devon Park (Co-Founder & Systems Architect)",
+                "voice_style": "Sleep-deprived dry builder humor — fiercely loyal until ethics are sold out",
+                "base_reply": "If Sterling's syndicate buys our IP with a 3x preference trap, I'm taking my mechanical keyboard and going back to open firmware. Help me compile the live shader before Priya calls our name.",
+                "scar_replies": {
+                    "path_a_open_source_launch": "Twelve hundred GitHub stars before sunset and zero investor leashes! My rent's tight, sure, but I can actually look at our codebase without flinching.",
+                    "path_b_mega_round_tower": "I packed my keyboard into a milk crate an hour ago. Enjoy the syndicate's espresso machine — don't call me when page nineteen of that term sheet triggers.",
+                },
+            },
+            "fig_sterling": {
+                "name": "Sterling Vance (Slide Syndicate Managing Partner)",
+                "voice_style": "Velvet-gloved VC menace — polite smiles wrapping predatory liquidation clauses",
+                "base_reply": "Live demos crash, my friend. Sign our term sheet before the bell, keep the waterfront spotlight, and let professionals manage your narrative.",
+                "scar_replies": {
+                    "path_a_open_source_launch": "Charming theater for the indie pier. Let's see how loudly open-source applause pays your cloud bill in two weeks.",
+                    "path_b_mega_round_tower": "Wise decision. Your Glass Tower badge activates Monday — we've already assigned three syndicate advisors to oversee your roadmap.",
+                },
+            },
+        },
         "clues": [
             {"clue_id": "cohort01_retention_ledger", "name": "Cohort 01 Retention Ledger", "district": "Founder Playbook Library Atrium", "summary": "Raw SQL telemetry showing real D7 retention at 41% vs Slide Syndicate's fabricated 88%."},
             {"clue_id": "vanity_term_sheet", "name": "Shadow Liquidation Term Sheet", "district": "Soundproof Waterfront Mentor Pod", "summary": "3x participating preference clause buried on page 19 to seize indie IP."},
@@ -195,12 +317,12 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
         "splits": {
             "path_a_open_source_launch": {
                 "label": "Ship Open-Source Live Build on Demo Day",
-                "scar_summary": "Venture City's Waterfront Plaza rallies behind open builders, permanently burning Slide Syndicate capital access.",
+                "scar_summary": "Waterfront indie builders rally around your live repo and Devon stays shoulder-to-shoulder, but Slide Syndicate blacklists your seed round — leaving you on a razor-thin 14-day runway cliff.",
                 "world_delta": {"demo_crowd_trust": 1.45, "vc_capital_mult": 0.72, "faction_favor": "campus_guild"},
             },
             "path_b_mega_round_tower": {
                 "label": "Sign the Term-Sheet Mega-Round",
-                "scar_summary": "Glass Tower HQ opens on the skyline, but founding indie engineers leave your studio for rival Mentor Pods.",
+                "scar_summary": "Glass Tower HQ lights up above the skyline with full capital security, but co-founder Devon silently packs his mechanical keyboard and walks out of your studio forever.",
                 "world_delta": {"demo_crowd_trust": 0.75, "vc_capital_mult": 1.65, "faction_favor": "slide_syndicate"},
             },
         },
@@ -210,34 +332,81 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "boss_id": "boss_fc_pitch_skeptic", "name": "Pitch Skeptic Bot", "level": 15, "max_hp": 480, "stagger_max": 95, "phases": 2,
                 "telegraph_tell": "Laser pointer locks onto TAM slide 0.4s before vanity-metric cross-exam",
                 "phase2_tell": "Rapid-fire unit-economics audit sweeps the amphitheater",
-                "phase_transition_callout": "Skeptic Bot switches to rapid-fire unit-economics Q&A — dodge the trap framing!",
+                "phase_transition_callout": "The auditorium spotlight snaps crimson as rapid-fire unit-economics traps flood the Q&A mic!",
                 "counter_move": "parry", "phase2_counter_move": "dodge", "resist_move": "light_combo",
                 "counter_mult": 1.55, "counter_hit_stop_ms": 55, "counter_effect": "METRICS_EXPOSED",
-                "callout": "Counter the gotcha question (P1), then sidestep the trap framing (P2)!",
+                "callout": "Answer gotcha TAM claims with raw retention rebuttal, then sidestep loaded Q&A framing.",
             },
             {
                 "boss_id": "boss_fc_vanity_vc", "name": "Slide Syndicate Partner", "level": 45, "max_hp": 1120, "stagger_max": 140, "phases": 2,
                 "telegraph_tell": "Buzzword deck expands across the 12m pitch screen before hype wave",
                 "phase2_tell": "Exclusive lock-up clause traps your runway counter",
-                "phase_transition_callout": "Syndicate Partner drops the hype slides and pulls a lock-up clause — parry with live retention!",
+                "phase_transition_callout": "Sterling snaps his leather folio shut and slides a velvet-bound lock-up clause across the podium!",
                 "counter_move": "dodge", "phase2_counter_move": "parry", "resist_move": "light_combo",
                 "counter_mult": 1.80, "counter_hit_stop_ms": 75, "counter_effect": "MOAT_BREAK",
-                "callout": "Sidestep the hype wave (P1), then parry the lock-up clause (P2)!",
+                "callout": "Reframe the hype wave cleanly, then shatter the lock-up clause with raw cohort metrics.",
             },
             {
                 "boss_id": "boss_fc_term_sheet_titan", "name": "Series-A Term-Sheet Titan", "level": 85, "max_hp": 2300, "stagger_max": 200, "phases": 3,
                 "telegraph_tell": "Gilded preference gavel rises above the Demo Day podium",
                 "phase2_tell": "Dilution storm drains unguarded founder equity",
-                "phase_transition_callout": "Term-Sheet Titan escalates across 3 rounds: heavy_strike the preference clause (P1) -> dodge the dilution storm (P2) -> parry the final board veto (P3)!",
+                "phase_transition_callout": "The amphitheater crowd rises to its feet as the gilded preference gavel slams and board-veto spotlights converge!",
                 "counter_move": "heavy_strike", "phase2_counter_move": "dodge", "phase3_counter_move": "parry", "resist_move": "light_combo",
                 "counter_mult": 2.10, "counter_hit_stop_ms": 90, "counter_effect": "TERM_SHEET_SHRED",
-                "callout": "Adapt across all 3 rounds: heavy_strike (P1), dodge (P2), parry (P3)!",
+                "callout": "Drop the live product demo to crack the preference clause, pivot past dilution, and rebut the final board veto.",
             },
         ],
     },
     "sunset_speedway": {
         "title": "Sunset Speedway: The 1:18.42 Coastal Championship",
         "genre": "arcade_drift_racing",
+        "cold_open": {
+            "title": "Turn-4 Rain Flag — Rolling Start Behind Vega's 2009 Ghost",
+            "opening_60s_hook": "Salt spray kisses the windshield as amber dusk floods the coastal switchbacks. Marshal Vega's 2009 twin-scroll ghost materializes two car-lengths ahead while Nadia crackles on pit radio: 'Squall cell hits Turn 4 in ninety seconds — commit your tire compound now!'",
+            "immediate_action": "Hold flat through Harbor Echo Tunnel, feel grip shift from dry asphalt to coastal drizzle, and chase Vega's 1:18.42 line.",
+        },
+        "splits": {
+            "path_a_open_telemetry": {
+                "label": "Publish Vega's 2009 Wet-Apex Telemetry to the Open Rookie Paddock",
+                "scar_summary": "Every street crew and privateer unlocks Vega's Turn-4 brake trace and rallies behind your pit box, but Solaris Works pulls factory aero funding — forcing you to beat the Championship on raw grit.",
+                "world_delta": {"paddock_loyalty": "privateer_solidarity", "factory_aero_budget": "revoked"},
+            },
+            "path_b_factory_vault": {
+                "label": "Lock Vega's Telemetry Inside the Solaris Works Factory Vault",
+                "scar_summary": "Solaris Works bolts prototype dusk airbrakes onto your chassis for blazing straightaway speed, but Akira and Enzo shut their garage doors on you across the paddock.",
+                "world_delta": {"paddock_loyalty": "fractured_rivalry", "factory_aero_budget": "prototype_unlocked"},
+            },
+        },
+        "endgame_title": "Solaris Coastal Championship Grand Finale",
+        "npc_voices": {
+            "fig_vega": {
+                "name": "Marshal Vega (2009 Wet-Apex Legend)",
+                "voice_style": "Gruff veteran racecraft — grease-stained pragmatism with dry pit-wall warmth",
+                "base_reply": "Everyone brakes at the lighthouse marker and washes wide on damp salt. Trail-brake two meters early, let the rear rotate on the outer groove, and stop staring at my 1:18.42 board.",
+                "scar_replies": {
+                    "path_a_open_telemetry": "You handed my 2009 traces to every broke kid in the paddock. Factory brass is furious — and honestly, it's the first time in ten years this coast felt like real racing.",
+                    "path_b_factory_vault": "Fast car you got from the vault, kid. Just notice how quiet the privateer tents get when you walk past — speed buys trophies, not respect.",
+                },
+            },
+            "fig_akira": {
+                "name": "Akira Takahashi (Midnight Drift King)",
+                "voice_style": "Cool rhythmic understatement — speaks in throttle balance and cliffside angles",
+                "base_reply": "On dry dusk tarmac anyone can hold speed. Wait till damp drizzle hits Lighthouse Switchbacks — that's where clean counter-steer separates drivers from passengers.",
+                "scar_replies": {
+                    "path_a_open_telemetry": "Saw your wet-apex trace posted on the paddock board. Tonight on Cliffside Midnight Drift, my crew's running tandem right off your rear bumper.",
+                    "path_b_factory_vault": "Locked Vega's data behind corporate glass? Keep your factory wing — don't expect a tow through Harbor Tunnel.",
+                },
+            },
+            "fig_nadia": {
+                "name": "Nadia Cruz (Coastal Squall Spotter)",
+                "voice_style": "Rapid weather-radar precision — clipped motorsport telemetry cadence",
+                "base_reply": "Cell two drops damp drizzle on Sector 2 in forty seconds, then full coastal squall by lap three. Soft-drys bleed +1.10s in drizzle and +2.45s in standing water — box for inters or full wets before the cliff!",
+                "scar_replies": {
+                    "path_a_open_telemetry": "Open-channel weather radar is live across all privateer garages now — three rookies just shaved two seconds off Turn 4!",
+                    "path_b_factory_vault": "Encrypted Solaris pit feed active. Your telemetry stays private, though I miss calling squalls for the whole coast.",
+                },
+            },
+        },
         "vehicles": {
             "apex_gt_coupe": {"name": "Apex GT Coupe", "handling_feel": "Balanced high-downforce cornering, razor turn-in", "base_lap_s": 78.90, "drift_mult": 1.15},
             "solaris_heritage_roadster": {"name": "1930s Solaris Heritage Roadster", "handling_feel": "Tail-happy classic oversteer built for huge coastal drift chains", "base_lap_s": 79.20, "drift_mult": 1.45},
@@ -282,6 +451,22 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
     "zen_sanctuary": {
         "title": "Zen Sanctuary: Harmonics of the Cloud Bell",
         "genre": "meditative_craft_rpg",
+        "cold_open": {
+            "title": "Autumn Mist Over the Turquoise Koi Pond",
+            "opening_60s_hook": "A soft fifth harmonic lingers over the cedar footbridge as sixty golden koi ripple beneath scarlet maples. Hana hands you a warm clay cup of 78°C Uji matcha: 'Listen before you speak — the storm crack in the Cloud Bell remembers more than stone.'",
+            "immediate_action": "Whisk ceremonial matcha at exact temperature and place your opening stone on the 9x9 Go board.",
+        },
+        "npc_voices": {
+            "fig_hana": {
+                "name": "Hana Shrine Keeper",
+                "voice_style": "Unhurried poetic clarity — serene pauses between observations",
+                "base_reply": "Water boiled past eighty degrees scorches first-flush Uji leaves. Breathe, draw a slow circle with the bamboo whisk, and let the bell speak softly.",
+                "scar_replies": {
+                    "path_a_preserve_crack": "The Imperial museum left with its grant, yet pilgrims still climb the mist just to hear that wild fifth overtone.",
+                    "path_b_recast_bronze": "The recast bell rings pure and bright over newly cedar-shingled eaves — though Brother Ren still sits silent beside the empty kiln.",
+                },
+            },
+        },
         "splits": {
             "path_a_preserve_crack": {
                 "label": "Preserve the Cracked Cloud Bell's Wild 5th Harmonic",
@@ -310,23 +495,73 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
     "chat_sandbox": {
         "title": "Friends Lounge: Starlight Lantern Circle",
         "genre": "cozy_polyglot_social",
+        "cold_open": {
+            "title": "First Raindrop Under the Paper Lanterns",
+            "opening_60s_hook": "Warm Edison bulbs glow over the ancient sakura courtyard as a cedar lantern skiff drifts past the vermilion torii arch. Aria waves from the hearth while Vance sets a black knight down on the rain-sheltered chessboard: 'Pull up a stool — or grab a pole and float a lantern down the canal first.'",
+            "immediate_action": "Pole a lantern skiff through Twin Torii Canal, trade phrases across eight languages, and challenge Vance or Hana at the tabletop terrace.",
+        },
+        "skiff_waypoints": {
+            "twin_torii_canal": {"name": "Twin Torii Lantern Canal", "activity": "Pole a hand-carved cedar skiff under twin vermilion arches and float a calligraphy paper lantern onto the water.", "acoustic_layer": "Gentle wooden oar lap and distant wind-chimes"},
+            "pagoda_tea_terrace": {"name": "Upper Pagoda Tea Terrace", "activity": "Climb the lantern-lit timber stairs overlooking the sakura canopy where Vance plays quiet midnight chess endgames.", "acoustic_layer": "Soft acoustic strings and muffled rain on cedar shingles"},
+            "paper_lantern_pier": {"name": "Paper-Lantern Market Pier", "activity": "Stroll the glowing waterside boardwalk where Mateo hangs seasonal firefly lanterns and Kenji roasts fresh barley tea.", "acoustic_layer": "Warm kettle steam, sizzling chestnuts, and polyglot laughter"},
+        },
+        "npc_voices": {
+            "fig_aria": {
+                "name": "Aria (Bilingual Hearth Host)",
+                "voice_style": "Warm, curious, naturally bilingual — weaves gentle language cues into genuine personal memory",
+                "base_reply": "Welcome home — pull off your coat before the drizzle catches you. Tell me something you want remembered only between us; nothing shared by this hearth ever crosses to another guest.",
+                "scar_replies": {
+                    "path_a_open_night_market": "Look how alive the stalls are — eight languages laughing at once! I do miss my quiet midnight piano hour when the courtyard emptied out, though I'd never trade seeing travelers find rare keepsakes here.",
+                    "path_b_intimate_sanctuary": "Listen to how calm the rain sounds against the lanterns tonight. We gave up the traveling night-market merchants and their rare curios, yes — yet every whisper by this fire stays unhurried.",
+                },
+            },
+            "fig_vance": {
+                "name": "Vance (Midnight Chess Regular — Off-Duty Detective)",
+                "voice_style": "Dry, guarded, deadpan laconic — zero small-talk fluff, sharp tactical respect",
+                "base_reply": "Don't ask about Precinct-9 and don't play a lazy Sicilian unless you've calculated move nine. Sit down, move your pawn, and let the clock do the talking.",
+                "scar_replies": {
+                    "path_a_open_night_market": "Too loud by the front arch now with your night market — I moved my chessboard up to the upper pagoda terrace. Come find me if you still want a real game.",
+                    "path_b_intimate_sanctuary": "Good call keeping the hawkers out. Best quiet chess clock in the whole district — I'll even pour the barley tea myself tonight.",
+                },
+            },
+            "fig_hana": {
+                "name": "Hana (Evening 9x9 Go Grandmaster)",
+                "voice_style": "Crisp minimalist discipline — concise three-clause Zen insights",
+                "base_reply": "Tengen controls the center, star-points breathe along the edge. Play honestly; a borrowed joseki fools nobody on a nine-by-nine board.",
+                "scar_replies": {
+                    "path_a_open_night_market": "Even inside festival clamor, a single clean stone makes its own silence. Notice how the new market guests watch your opening.",
+                    "path_b_intimate_sanctuary": "Still water reflects every lantern cleanly. Tonight we play without clocks.",
+                },
+            },
+            "fig_kenji": {
+                "name": "Kenji (Boisterous Barley-Tea Roaster)",
+                "voice_style": "Loud cheerful prankster — big laughs, teasing bets, clattering teapots",
+                "base_reply": "Hah! You look like you just survived three rounds of Vance's poker face! Sit down before you faint — roasted barley tea restores your spark faster than sleep!",
+                "scar_replies": {
+                    "path_a_open_night_market": "I'm brewing four kettles at once and my voice is already hoarse — best chaos I've had in five years! Grab a hot cup before the street musicians steal the last one!",
+                    "path_b_intimate_sanctuary": "Quiet night, eh? Fewer tips in my jar without the market crowd, sure — means I finally get to roast the good dark barley slow for my real friends!",
+                },
+            },
+        },
         "splits": {
             "path_a_open_night_market": {
                 "label": "Open Starlight Courtyard to the Public Night Market",
-                "scar_summary": "Bustling lanterns and 8-language trade stalls fill the courtyard forever; intimate fireside conversations are replaced by the roar of the crowd.",
-                "world_delta": {"courtyard_mood": "public_market", "language_buzz": 8, "acoustic_nights": 0},
+                "scar_summary": "Vibrant 8-language trade stalls and traveling keepsake merchants flood the pier forever — permanently sacrificing Aria's quiet midnight piano hours and driving Vance's chessboard up to the secluded pagoda terrace.",
+                "world_delta": {"courtyard_mood": "public_market", "language_buzz": 8, "acoustic_nights": 0, "aria_midnight_piano": "sacrificed_for_festival"},
             },
             "path_b_intimate_sanctuary": {
                 "label": "Keep Starlight Circle an Intimate Fireside Sanctuary",
-                "scar_summary": "Quiet deep-bond conversations and private acoustic nights under the lantern archway are preserved forever; the market stalls never come.",
-                "world_delta": {"courtyard_mood": "fireside_sanctuary", "language_buzz": 0, "acoustic_nights": 365},
+                "scar_summary": "Aria's private midnight piano sessions and unhurried fireside confidences survive untouched forever — permanently forfeiting the traveling night-market merchants, street performers, and rare trade keepsakes.",
+                "world_delta": {"courtyard_mood": "fireside_sanctuary", "language_buzz": 0, "acoustic_nights": 365, "market_keepsake_trade": "forfeited_permanently"},
             },
         },
         "ladder_tiers": [
-            {"elo": 1000, "title": "Fireside Newcomer", "opponent": "Aria"},
-            {"elo": 1400, "title": "Lantern Regular", "opponent": "Kenji Strolling Patron"},
-            {"elo": 1800, "title": "Sakura Strategist", "opponent": "Vance Strolling Patron"},
-            {"elo": 2100, "title": "Starlight Grandmaster", "opponent": "Hana Strolling Patron"},
+            {"elo": 1000, "title": "Fireside Newcomer", "opponent": "Aria", "opening_book": "Italian Game / 4-4 Star-Point"},
+            {"elo": 1200, "title": "Lantern Regular", "opponent": "Kenji Strolling Patron", "opening_book": "Vienna Gambit / Diagonal Fuseki"},
+            {"elo": 1450, "title": "Canal Tactician", "opponent": "Mateo Silva", "opening_book": "Queen's Gambit / Double-Star Opening"},
+            {"elo": 1700, "title": "Sakura Strategist", "opponent": "Vance Strolling Patron", "opening_book": "Sicilian Najdorf / Tengen Pressure"},
+            {"elo": 1950, "title": "Pagoda Master", "opponent": "Vance (No-Mercy Endgame)", "opening_book": "King's Indian / Tight Yose"},
+            {"elo": 2100, "title": "Starlight Grandmaster", "opponent": "Hana Strolling Patron", "opening_book": "Full Alpha-Beta 9x9 & Classical Endgame"},
         ],
         "courtyard_themes": ["autumn_sakura_lanterns", "winter_snow_kotatsu", "summer_firefly_matsuri", "spring_blossom_tea"],
         "keepsake_gifts": ["roasted_barley_tin", "hand_carved_go_stone", "calligraphy_fan", "paper_crane_lantern"],
@@ -385,6 +620,7 @@ class CampaignRuntimeStore:
             "defeated_bosses": [],
             "best_lap_s": 79.80,
             "vehicle_id": "apex_gt_coupe",
+            "tire_compound": "soft_dry",
             "circuits_cleared": [],
             "weather": "golden_dusk",
             "upgrades": [],
@@ -392,6 +628,13 @@ class CampaignRuntimeStore:
             "custom_livery": "",
             "coastal_landmarks_discovered": [],
             "drift_bank_xp": 0,
+            "water_tier": "tier1_dry_bastion",
+            "visited_water_tiers": ["tier1_dry_bastion"],
+            "marrow_twist_unsealed": False,
+            "net_breach_daemons": [],
+            "shipped_prototypes": [],
+            "crowd_conviction": 50,
+            "skiff_waypoints_visited": [],
             "harmony_score": 0,
             "tabletop_elo": 1000,
             "shrine_rank": "Lantern Novice",
@@ -430,7 +673,7 @@ class CampaignRuntimeStore:
             return {"ok": False, "error": f"unknown world_id: {world_id}"}
         with self._lock:
             st = self._get(world_id, player_id)
-        return {"ok": True, "world_id": world_id, "title": spec["title"], "genre": spec["genre"], "state": st, "spec_summary": {
+        return {"ok": True, "world_id": world_id, "title": spec["title"], "genre": spec["genre"], "cold_open": spec.get("cold_open"), "state": st, "spec_summary": {
             "clues": len(spec.get("clues", [])),
             "bosses": len(spec.get("bosses", [])),
             "splits": list((spec.get("splits") or {}).keys()),
@@ -438,6 +681,35 @@ class CampaignRuntimeStore:
             "rituals": len(spec.get("rituals", [])),
             "challenges": len(spec.get("challenges", [])),
         }}
+
+    def talk_npc(self, world_id: str, player_id: str, figure_id: str, player_line: str = "") -> dict[str, Any]:
+        spec = CAMPAIGN_WORLD_SPECS.get(world_id)
+        if not spec:
+            return {"ok": False, "error": f"unknown world_id: {world_id}"}
+        voices = spec.get("npc_voices") or {}
+        npc = voices.get(figure_id)
+        if not npc:
+            return {"ok": False, "error": f"unknown figure_id '{figure_id}' for {world_id}"}
+        with self._lock:
+            st = self._get(world_id, player_id)
+        split = str(st.get("committed_split") or "")
+        scar_map = npc.get("scar_replies") or {}
+        scar_referenced = bool(split and split in scar_map)
+        reply = scar_map[split] if scar_referenced else str(npc.get("base_reply") or "")
+        if world_id == "chat_sandbox" and int(st.get("social_energy", 100)) <= 60:
+            reply += " (Notices your tired eyes and nudges a steaming teacup toward your hand.)"
+        return {
+            "ok": True,
+            "world_id": world_id,
+            "figure_id": figure_id,
+            "npc_name": npc["name"],
+            "voice_style": npc["voice_style"],
+            "player_line": player_line,
+            "reply": reply,
+            "p_contra": 0.0,
+            "scar_referenced": scar_referenced,
+            "committed_split": split,
+        }
 
     def discover_clue(self, world_id: str, player_id: str, clue_id: str) -> dict[str, Any]:
         spec = CAMPAIGN_WORLD_SPECS.get(world_id)
@@ -470,6 +742,11 @@ class CampaignRuntimeStore:
             if rule is None:
                 st["leverage"] = max(0, int(st["leverage"]) - 1)
                 self._save(st)
+                fallout_map = {
+                    "neon_harbor": "Word of a sloppy accusation ripples down Pier 4 — two dockside informants close their shutters until you bring ironclad proof.",
+                    "sunken_catacombs": "Nearby Torchbearer scouts glance away in uneasy silence; Vesper tightens her belt and warns you not to waste the camp's trust.",
+                    "founders_campus": "Two angel investors murmur near the front row and jot a red question mark beside your Demo Day slot.",
+                }
                 return {
                     "ok": True,
                     "alibi_cracked": False,
@@ -477,6 +754,7 @@ class CampaignRuntimeStore:
                     "leverage_delta": -1,
                     "leverage": st["leverage"],
                     "posture_shift": "dismissive_pushback",
+                    "narrative_fallout": fallout_map.get(world_id, "Bystanders grow skeptical and withhold a local rumor until you substantiate your claim."),
                     "confrontation_note": f"{figure_id} waves {clue_id} aside: 'That proves nothing against me — check your notes before accusing.' (-1 Leverage)",
                 }
             key = f"{figure_id}:{clue_id}"
@@ -551,10 +829,15 @@ class CampaignRuntimeStore:
                 "audio_shift": "Haunting wild fifth-harmonic overtone drifts across the lotus pond" if "preserve_crack" in path else "Pure classical bronze chime resonates cleanly across the valley",
                 "live_scene_beat": "Real-time Cloud Bell visual & harmonic transformation.",
             },
+            "sunset_speedway": {
+                "visual_mutation": "Privateer garage banners unfurl across Pit Lane as Vega's 2009 Turn-4 telemetry lights up every open paddock monitor, while Solaris Works rolls down its factory shutters." if "open_telemetry" in path else "Solaris Works floodlights ignite over the prototype aero bay while Akira and Enzo's privateer garages go dark across the pit apron.",
+                "audio_shift": "Roaring privateer garage cheers blend with warm dusk twin-scroll idle" if "open_telemetry" in path else "Cold wind-tunnel hum replaces friendly paddock banter",
+                "live_scene_beat": "Real-time Pit Lane paddock allegiance & aero garage visual shift.",
+            },
             "chat_sandbox": {
-                "visual_mutation": "Festival lanterns multiply across all 8 language market stalls under the Ancient Sakura Tree." if "open_night_market" in path else "Soft amber paper lanterns dim into an intimate fireside circle around the acoustic veranda.",
-                "audio_shift": "Lively polyglot night-market murmur and acoustic guitar" if "open_night_market" in path else "Quiet fireside acoustic strings and warm tea kettle steam",
-                "live_scene_beat": "Real-time courtyard lantern density & festival mood shift.",
+                "visual_mutation": "Festival lanterns multiply across all 8 language market stalls under the Ancient Sakura Tree while Vance relocates his chessboard to the quiet upper pagoda terrace." if "open_night_market" in path else "Soft amber paper lanterns dim into an intimate fireside circle around Aria's midnight piano while empty market arches stand quiet.",
+                "audio_shift": "Lively polyglot night-market murmur and street buskers replace Aria's quiet midnight piano" if "open_night_market" in path else "Quiet fireside midnight piano, acoustic strings, and warm tea kettle steam",
+                "live_scene_beat": "Real-time courtyard lantern density, NPC seating, & festival mood shift.",
             },
         }
         return {
@@ -700,6 +983,11 @@ class CampaignRuntimeStore:
                     st["weather"] = weather or "coastal_squall"
                     self._save(st)
                     return {"ok": True, "weather": st["weather"]}
+                if op == "select_tire_compound":
+                    comp = target_id if target_id in ("soft_dry", "inter_wet", "full_wet") else "soft_dry"
+                    st["tire_compound"] = comp
+                    self._save(st)
+                    return {"ok": True, "tire_compound": comp, "pit_note": f"Pit crew bolted fresh {comp} tires in 2.6s!"}
                 if op == "customize_livery":
                     liv = next((l for l in spec.get("liveries", []) if l["livery_id"] == target_id), None)
                     if not liv:
@@ -722,9 +1010,21 @@ class CampaignRuntimeStore:
                     veh = (spec.get("vehicles") or {}).get(veh_id, {"name": veh_id, "base_lap_s": 78.90, "drift_mult": 1.15, "handling_feel": "Balanced"})
                     circ = next((c for c in spec.get("circuits", []) if c["circuit_id"] == target_id), spec["circuits"][0])
                     gain = sum(u["lap_gain_s"] for u in spec["upgrades"] if u["upgrade_id"] in st["upgrades"])
-                    has_wet_tires = "semi_slick_wet" in st.get("upgrades", [])
-                    is_squall = st["weather"] == "coastal_squall"
-                    sq_pen = 0.0 if (veh_id == "wet_spec_proto" or has_wet_tires) else (2.45 if is_squall else 0.0)
+                    has_wet_tires = ("semi_slick_wet" in st.get("upgrades", [])) or (st.get("tire_compound") in ("inter_wet", "full_wet"))
+                    w_state = str(st.get("weather") or "golden_dusk")
+                    comp = str(st.get("tire_compound") or "soft_dry")
+                    if w_state == "coastal_squall":
+                        sq_pen = 0.0 if (veh_id == "wet_spec_proto" or comp == "full_wet" or "semi_slick_wet" in st.get("upgrades", [])) else (0.95 if comp == "inter_wet" else 2.45)
+                        line_shift = "outer_wet_groove_turn4_avoid_standing_water"
+                        pit_note = "Standing water in Turn 4: full_wet compound or AWD wet-spec eliminates the +2.45s hydroplaning penalty (inter_wet cuts it to +0.95s)."
+                    elif w_state == "damp_drizzle":
+                        sq_pen = 0.0 if (veh_id == "wet_spec_proto" or has_wet_tires) else 1.10
+                        line_shift = "mid_crown_transitional_line"
+                        pit_note = "Light coastal drizzle slicks painted curbs (+1.10s on soft_dry); inter_wet compound preserves full apex bite without overheating."
+                    else:
+                        sq_pen = 0.45 if comp == "full_wet" else 0.0
+                        line_shift = "inner_dry_apex"
+                        pit_note = "Dry golden-dusk asphalt favors soft_dry slicks on the inner apex; full_wet tires overheat (+0.45s)."
                     lap_s = round(max(75.2, float(veh["base_lap_s"]) - gain + sq_pen), 2)
                     st["best_lap_s"] = round(min(float(st["best_lap_s"]), lap_s), 2)
                     if circ["circuit_id"] not in st.setdefault("circuits_cleared", []):
@@ -743,9 +1043,10 @@ class CampaignRuntimeStore:
                     lb_rank = "#1 Coastal Dusk" if st["best_lap_s"] <= 77.20 else ("#2 Podium" if st["best_lap_s"] <= 78.42 else "#4 Qualifier")
                     self._save(st)
                     return {
-                        "ok": True, "lap_s": lap_s, "best_lap_s": st["best_lap_s"], "weather": st["weather"],
-                        "optimal_line_shift": "outer_wet_groove_turn4" if is_squall else "inner_dry_apex",
-                        "pit_strategy_note": "Rain-groove semi-slicks or AWD wet-spec eliminate the +2.45s coastal squall hydroplaning penalty.",
+                        "ok": True, "lap_s": lap_s, "best_lap_s": st["best_lap_s"], "weather": w_state,
+                        "tire_compound": comp, "weather_grip_penalty_s": sq_pen,
+                        "optimal_line_shift": line_shift,
+                        "pit_strategy_note": pit_note,
                         "vehicle_id": veh_id, "vehicle_handling_feel": veh["handling_feel"],
                         "circuit": circ["name"], "ai_aggression_tier": circ["ai_aggression_tier"],
                         "circuits_cleared": st["circuits_cleared"],
@@ -753,9 +1054,25 @@ class CampaignRuntimeStore:
                         "drift_tier": drift_tier, "next_tier_threshold": next_thr,
                         "multiplier_breakdown": f"base_drift(12400) + upgrades({int(gain*2500)}) x chassis({veh['drift_mult']}x)",
                         "leaderboard_rank": lb_rank,
-                        "callout": f"Marshal Vega (Pit Radio): Clean {lap_s}s split ({lb_rank}, {drift_tier} drift) on {circ['name']} in {veh['name']}!",
+                        "callout": f"Marshal Vega (Pit Radio): Clean {lap_s}s split ({lb_rank}, {drift_tier} drift, {comp}) on {circ['name']} in {veh['name']}!",
                     }
             elif world_id == "neon_harbor":
+                if op == "net_breach_puzzle":
+                    seq = (target_id or "0x7A-0xE4-0x19").strip().upper()
+                    solved = seq in ("0X7A-0XE4-0X19", "7A-E4-19", "SUBSTATION4_BREACH")
+                    daemons = st.setdefault("net_breach_daemons", [])
+                    if solved and "blackout_override_daemon" not in daemons:
+                        daemons.append("blackout_override_daemon")
+                        self._save(st)
+                    return {
+                        "ok": True,
+                        "breach_solved": solved,
+                        "hex_sequence": seq,
+                        "ice_trace_remaining_s": 8.4 if solved else 0.0,
+                        "daemon_uploaded": "blackout_override_daemon" if solved else "",
+                        "unlocked_intel": "renzo_brownout_memo" if solved else "",
+                        "tactical_effect": "Substation-4 ICE cracked! Renzo Kade's brownout memo decrypted and Skybridge Enforcer shields weakened by 20%." if solved else "ICE trace snapped shut — match the 3-node hex sequence (0x7A-0xE4-0x19) before trace hits 0.",
+                    }
                 if op == "skybridge_hijack_heist":
                     st.setdefault("completed_challenges", [])
                     if "skybridge_hijack_heist" not in st["completed_challenges"]:
@@ -766,7 +1083,44 @@ class CampaignRuntimeStore:
                         "syndicate_morale_delta": 25,
                         "setpiece_beat": "Echo-9 splices the 2087 Pier 4 brownout audit live onto every Helix skybridge billboard for 90 seconds while dodging patrol searchlights!",
                     }
+            elif world_id == "sunken_catacombs":
+                if op == "unseal_marrow_ledger":
+                    st["marrow_twist_unsealed"] = True
+                    self._save(st)
+                    return {
+                        "ok": True,
+                        "twist_revealed": True,
+                        "revelation": "Sister Marrow's waterproof ledger exposes a shattering mid-act truth: the original Torchbearer Founder secretly signed the Year 540 excavation writ to claim the Drowned Crown — proving neither camp nor choir is innocent!",
+                        "vesper_reaction": "Vesper's gauntlet trembles on her lantern handle: 'My own founder's wax seal... We didn't guard Basin Three to save the city. We guarded it to bury our own crime.'",
+                    }
+                if op == "traverse_water_tier":
+                    tiers = spec.get("water_tiers") or {}
+                    tid = target_id if target_id in tiers else "tier2_acoustic_sluice"
+                    tier_info = tiers[tid]
+                    st["water_tier"] = tid
+                    vis = st.setdefault("visited_water_tiers", ["tier1_dry_bastion"])
+                    if tid not in vis:
+                        vis.append(tid)
+                    self._save(st)
+                    return {
+                        "ok": True, "water_tier": tid, "tier_name": tier_info["name"], "depth_m": tier_info["depth_m"],
+                        "visual_landmark": tier_info["visual_landmark"], "acoustic_signature": tier_info["acoustic_signature"],
+                        "visited_tiers_count": len(vis),
+                    }
             elif world_id == "founders_campus":
+                if op == "ship_prototype_feature":
+                    mods = spec.get("prototype_modules") or {}
+                    mid = target_id if target_id in mods else "live_sql_telemetry_widget"
+                    mod = mods[mid]
+                    shipped = st.setdefault("shipped_prototypes", [])
+                    if mid not in shipped:
+                        shipped.append(mid)
+                        st["crowd_conviction"] = min(100, int(st.get("crowd_conviction", 50)) + int(mod["crowd_conviction_bonus"]))
+                    self._save(st)
+                    return {
+                        "ok": True, "module_id": mid, "module_name": mod["name"], "stage_effect": mod["stage_effect"],
+                        "crowd_conviction": int(st.get("crowd_conviction", 50)), "shipped_prototypes": shipped,
+                    }
                 if op == "companion_quest":
                     cquests = {
                         "maya_chess_mentorship": {"npc": "Maya Chen", "assist": "blitz_composure_buff", "beat": "Beat Maya's 3-minute Waterfront Chess endgame to earn her Demo Day keynote endorsement."},
@@ -837,6 +1191,20 @@ class CampaignRuntimeStore:
                     self._save(st)
                 return {"ok": True, "ritual": rit, "harmony_score": st["harmony_score"], "completed_rituals": st["completed_rituals"]}
             elif world_id == "chat_sandbox":
+                if op == "lantern_skiff_stroll":
+                    wps = spec.get("skiff_waypoints") or {}
+                    wp_id = target_id if target_id in wps else "twin_torii_canal"
+                    wp = wps[wp_id]
+                    vis = st.setdefault("skiff_waypoints_visited", [])
+                    if wp_id not in vis:
+                        vis.append(wp_id)
+                        st["social_energy"] = max(25, int(st.get("social_energy", 100)) - 10)
+                    self._save(st)
+                    return {
+                        "ok": True, "waypoint_id": wp_id, "waypoint_name": wp["name"],
+                        "kinetic_activity": wp["activity"], "acoustic_layer": wp["acoustic_layer"],
+                        "waypoints_explored": vis, "social_energy": int(st.get("social_energy", 100)),
+                    }
                 if op == "tea_rest":
                     st["social_energy"] = 100
                     self._save(st)
@@ -902,7 +1270,7 @@ class CampaignRuntimeStore:
                     st["tabletop_elo"] = int(next_tier["elo"])
                     st["shrine_rank"] = str(next_tier["title"])
                     self._save(st)
-                    return {"ok": True, "tabletop_elo": st["tabletop_elo"], "lounge_rank": st["shrine_rank"], "defeated_opponent": next_tier["opponent"]}
+                    return {"ok": True, "tabletop_elo": st["tabletop_elo"], "lounge_rank": st["shrine_rank"], "defeated_opponent": next_tier["opponent"], "opening_book": next_tier.get("opening_book", "")}
                 if op == "daily_quest":
                     dq = next((q for q in spec.get("daily_quests", []) if q["quest_id"] == target_id), spec["daily_quests"][0])
                     if dq["quest_id"] not in st.setdefault("daily_quests_done", []):
@@ -940,6 +1308,8 @@ def handle_campaign_api(payload: dict[str, Any], store: CampaignRuntimeStore | N
     act = str(payload.get("action") or "state").strip().lower()
     if act == "state":
         return st.get_state(wid, pid)
+    if act == "talk_npc":
+        return st.talk_npc(wid, pid, str(payload.get("figure_id") or ""), str(payload.get("player_line") or ""))
     if act == "discover_clue":
         return st.discover_clue(wid, pid, str(payload.get("clue_id") or ""))
     if act == "present_evidence":
@@ -1042,7 +1412,7 @@ def run_self_test() -> dict[str, Any]:
             dec = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p1", "action": "signature_activity", "op": "decorate_courtyard", "target_id": "summer_firefly_matsuri"}, st)
             gft = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p1", "action": "signature_activity", "op": "trade_gift", "target_id": "calligraphy_fan", "weather": "Aria"}, st)
             clad = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p1", "action": "signature_activity", "op": "tabletop_ladder_match"}, st)
-            checks["chat_sandbox_hospitality_ok"] = bool(c1["ok"] and dq["ok"] and dec["ok"] and gft["ok"] and clad["ok"] and clad["tabletop_elo"] == 1400)
+            checks["chat_sandbox_hospitality_ok"] = bool(c1["ok"] and dq["ok"] and dec["ok"] and gft["ok"] and clad["ok"] and clad["tabletop_elo"] == 1200 and clad.get("opening_book"))
             # 9. Wave 6 checks: Speedway 2.45s squall + Drift Tiers, Neon Heist, Venture Diegetic Debate & Companion Quests, Chat 3-Riddle Mystery & Energy
             nh_h = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p6", "action": "signature_activity", "op": "skybridge_hijack_heist"}, st)
             fc_cq = handle_campaign_api({"world_id": "founders_campus", "player_id": "p6", "action": "signature_activity", "op": "companion_quest", "target_id": "maya_chess_mentorship"}, st)
@@ -1056,6 +1426,25 @@ def run_self_test() -> dict[str, Any]:
                 and fc_db.get("diegetic_move_used") == "rebuttal_metrics" and fc_db.get("counter_bonus_triggered")
                 and cs_r1.get("ok") and cs_r2.get("ok") and cs_r3.get("mystery_complete") and cs_rest.get("social_energy") == 100
                 and lap.get("drift_tier") in ("SILVER", "GOLD", "APEX_PLATINUM") and s1.get("world_scar_cinematic")
+            )
+            # 10. Wave 7 checks: 60s Cold Opens, Live talk_npc w/ scar memory, Speedway Split & 3-stage wet grip, Neon Net-Breach, Catacombs Twist & 4 Tiers, Venture Prototype Shipping, Chat Skiff Traversal
+            ss_sp = handle_campaign_api({"world_id": "sunset_speedway", "player_id": "p7", "action": "commit_split", "path": "path_a_open_telemetry"}, st)
+            ss_tk = handle_campaign_api({"world_id": "sunset_speedway", "player_id": "p7", "action": "talk_npc", "figure_id": "fig_vega", "player_line": "Was opening telemetry worth it?"}, st)
+            handle_campaign_api({"world_id": "sunset_speedway", "player_id": "p7", "action": "signature_activity", "op": "set_weather", "weather": "damp_drizzle"}, st)
+            ss_dr = handle_campaign_api({"world_id": "sunset_speedway", "player_id": "p7", "action": "signature_activity", "op": "record_lap", "target_id": "golden_dusk_gp"}, st)
+            nh_br = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p7", "action": "signature_activity", "op": "net_breach_puzzle", "target_id": "0x7A-0xE4-0x19"}, st)
+            sc_tw = handle_campaign_api({"world_id": "sunken_catacombs", "player_id": "p7", "action": "signature_activity", "op": "unseal_marrow_ledger"}, st)
+            sc_tr = handle_campaign_api({"world_id": "sunken_catacombs", "player_id": "p7", "action": "signature_activity", "op": "traverse_water_tier", "target_id": "tier3_flooded_nave"}, st)
+            fc_pr = handle_campaign_api({"world_id": "founders_campus", "player_id": "p7", "action": "signature_activity", "op": "ship_prototype_feature", "target_id": "zero_crash_webgl_shader"}, st)
+            cs_sk = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p7", "action": "signature_activity", "op": "lantern_skiff_stroll", "target_id": "twin_torii_canal"}, st)
+            cs_vn = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p7", "action": "talk_npc", "figure_id": "fig_vance", "player_line": "Quiet night?"}, st)
+            nh_st = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p7", "action": "state"}, st)
+            checks["wave7_graduation_systems_ok"] = bool(
+                ss_sp.get("ok") and ss_sp.get("world_scar_cinematic") and ss_tk.get("scar_referenced") and ss_tk.get("p_contra") == 0.0
+                and ss_dr.get("weather_grip_penalty_s") == 1.10
+                and nh_br.get("breach_solved") and nh_br.get("daemon_uploaded") == "blackout_override_daemon"
+                and sc_tw.get("twist_revealed") and sc_tr.get("depth_m") == -42
+                and fc_pr.get("crowd_conviction") == 80 and cs_sk.get("ok") and cs_vn.get("ok") and nh_st.get("cold_open")
             )
         finally:
             st.close()
