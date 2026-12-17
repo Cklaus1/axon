@@ -925,16 +925,21 @@ pub fn consume(dir: &Path, euid: u32, v: &VerifiedEnvelope, now_unix: u64) -> Re
 
 fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
+    const RENAME_NOREPLACE: libc::c_uint = 1;
     let a = std::ffi::CString::new(from.as_os_str().as_bytes())?;
     let b = std::ffi::CString::new(to.as_os_str().as_bytes())?;
     // SAFETY: both are valid NUL-terminated paths; AT_FDCWD resolves them as given.
+    // The `renameat2` syscall (SYS_renameat2, number 316 on x86_64) is invoked
+    // directly via `libc::syscall` because musl does not declare `renameat2`
+    // or `RENAME_NOREPLACE`. Identical behaviour on glibc and musl.
     let rc = unsafe {
-        libc::renameat2(
+        libc::syscall(
+            libc::SYS_renameat2,
             libc::AT_FDCWD,
             a.as_ptr(),
             libc::AT_FDCWD,
             b.as_ptr(),
-            libc::RENAME_NOREPLACE,
+            RENAME_NOREPLACE,
         )
     };
     if rc == 0 {

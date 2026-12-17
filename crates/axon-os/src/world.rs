@@ -521,7 +521,7 @@ pub fn copy_file_reflink_or_copy(src: &Path, dst: &Path) -> io::Result<bool> {
         // Linux FICLONE ioctl number: _IOW(0x94, 0x09, int) = 0x4004_9409
         const FICLONE: libc::c_ulong = 0x4004_9409;
 
-        let rc = unsafe { libc::ioctl(dst_fd, FICLONE, src_fd) };
+        let rc: libc::c_long = unsafe { libc::syscall(libc::SYS_ioctl, dst_fd, FICLONE, src_fd) };
 
         if rc == 0 {
             // Reflink clone succeeded: copy permissions from source
