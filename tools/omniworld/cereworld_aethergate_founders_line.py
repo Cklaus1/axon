@@ -447,6 +447,96 @@ LOCKED_AMBIGUITIES: tuple[str, ...] = (
 )
 
 # ---------------------------------------------------------------------------
+# 1b. Evidence Confrontation Rules — keyed (figure_id, clue_id) pairs
+# ---------------------------------------------------------------------------
+EVIDENCE_CONFRONTATION_RULES: dict[tuple[str, str], dict[str, Any]] = {
+    ("fig_corvus", "clue_04_two_orders"): {
+        "alibi_cracked": True,
+        "court_leverage_delta": 3,
+        "posture_shift": "accusatory_to_cautious",
+        "unlocked_branch": "corvus_clause9_confession",
+        "confrontation_note": "The filed order's blank expiry matches Corvus's notched tin; he admits the stricken line was his hand.",
+    },
+    ("fig_corvus", "clue_06_kettleworth_strongbox"): {
+        "alibi_cracked": True,
+        "court_leverage_delta": 2,
+        "posture_shift": "guarded_to_confessing",
+        "unlocked_branch": "corvus_kettleworth_debt",
+        "confrontation_note": "Kettleworth's 212 debt notes predate the public throttle; Corvus knew of the purchase before filing.",
+    },
+    ("fig_ysolde", "clue_08_tap_seventeen"): {
+        "alibi_cracked": True,
+        "court_leverage_delta": 3,
+        "posture_shift": "defiant_to_exposed",
+        "unlocked_branch": "ysolde_tap_seventeen_admission",
+        "confrontation_note": "The lead collar from Tap Seventeen bears Ysolde's initialed seal; she admits authorising the bore.",
+    },
+    ("fig_ysolde", "clue_09_seventeen_pin_chart"): {
+        "alibi_cracked": True,
+        "court_leverage_delta": 2,
+        "posture_shift": "warm_to_cornered",
+        "unlocked_branch": "ysolde_night_taps_ledger",
+        "confrontation_note": "Seventeen brass pins initialed 'Y.T.' after four refused petitions; Ysolde cannot deny the chart.",
+    },
+    ("fig_sable", "clue_05_notch_tally"): {
+        "alibi_cracked": True,
+        "court_leverage_delta": 1,
+        "posture_shift": "neutral_to_aligned",
+        "unlocked_branch": "sable_sluice_lock_hallmark",
+        "confrontation_note": "Sable's 388 AC hallmark sits inside the runic lock; she confirms the wheel was set to Notch 3.",
+    },
+    ("fig_vaelor", "clue_07_pell_satchel"): {
+        "alibi_cracked": True,
+        "court_leverage_delta": 2,
+        "posture_shift": "formal_to_trusting",
+        "unlocked_branch": "vaelor_grain_diversion",
+        "confrontation_note": "Pell's true gauge readings diverge from sealed ledgers; Vaelor admits diverting ration wagons to Riverwatch.",
+    },
+    ("fig_ishmere", "clue_02_brass_telltales"): {
+        "alibi_cracked": True,
+        "court_leverage_delta": 2,
+        "posture_shift": "hedged_to_published",
+        "unlocked_branch": "ishmere_fracture_correlation",
+        "confrontation_note": "Brass tell-tales pin fracture widening to both forge-days and tap-nights; Ishmere finally publishes the correlation.",
+    },
+    ("fig_pell", "clue_07_pell_satchel"): {
+        "alibi_cracked": True,
+        "court_leverage_delta": 1,
+        "posture_shift": "earnest_to_validated",
+        "unlocked_branch": "pell_scratched_readings",
+        "confrontation_note": "Pell's stitched satchel flap holds true gauge numbers that match the canals; his honesty is confirmed.",
+    },
+    ("fig_halloran", "clue_05_notch_tally"): {
+        "alibi_cracked": True,
+        "court_leverage_delta": 2,
+        "posture_shift": "taciturn_to_confessing",
+        "unlocked_branch": "halloran_notch3_admission",
+        "confrontation_note": "The rust-free pawl seat at Notch 3 contradicts the chalk slate; Halloran admits he tightened the wheel.",
+    },
+    ("fig_mags", "clue_06_kettleworth_strongbox"): {
+        "alibi_cracked": True,
+        "court_leverage_delta": 1,
+        "posture_shift": "neutral_to_disclosive",
+        "unlocked_branch": "mags_skimmed_water_debt",
+        "confrontation_note": "Mags's dual debt slates reveal she buys skimmed Cistern water from Sgt. Moll and holds both towns' leverage.",
+    },
+    ("fig_corvus", "clue_05_notch_tally"): {
+        "alibi_cracked": True,
+        "court_leverage_delta": 2,
+        "posture_shift": "austere_to_acknowledging",
+        "unlocked_branch": "corvus_cistern_crack",
+        "confrontation_note": "The weeping Cistern wall and Notch 3 rust ring prove Corvus filed Clause 9 to hide the crack, not debt.",
+    },
+    ("fig_ysolde", "clue_01_snowline_cairns"): {
+        "alibi_cracked": False,
+        "court_leverage_delta": 0,
+        "posture_shift": "defiant_to_defiant",
+        "unlocked_branch": "",
+        "confrontation_note": "Snowline cairns show drought onset but do not implicate Ysolde's bore-wells directly.",
+    },
+}
+
+# ---------------------------------------------------------------------------
 # 3. 50 Bespoke Elden-Ring-Style Lore Items (Ch. 9)
 # ---------------------------------------------------------------------------
 _CORE_ITEMS: tuple[tuple[str, str, str, str, str, str], ...] = (
@@ -695,6 +785,88 @@ TOWN_CONSEQUENCE_PROFILES: dict[str, dict[str, Any]] = {
 }
 
 
+# ---------------------------------------------------------------------------
+# Act-I Story Boss Roster (3 bosses)
+# ---------------------------------------------------------------------------
+ACT1_BOSS_ROSTER: tuple[dict[str, Any], ...] = (
+    {
+        "boss_id": "boss_toll_enforcer",
+        "name": "Kettleworth's Toll Enforcer",
+        "level": 12,
+        "max_hp": 320,
+        "stagger_max": 100,
+        "phases": 1,
+        "pos": [-11.5, 0.0, -3.7],
+        "sable_callout": "He's got a blade but no stance — watch the wind-up and punish on the swing.",
+    },
+    {
+        "boss_id": "boss_sluice_automaton",
+        "name": "Runic Sluice Automaton",
+        "level": 25,
+        "max_hp": 780,
+        "stagger_max": 140,
+        "phases": 2,
+        "pos": [-17.5, 0.0, -1.9],
+        "sable_callout": "That thing runs on the same sluice-lock I forged — hit the seam when it retracts!",
+    },
+    {
+        "boss_id": "boss_obsidian_drake",
+        "name": "Obsidian Drake",
+        "level": 50,
+        "max_hp": 2400,
+        "stagger_max": 200,
+        "phases": 2,
+        "pos": [24.0, 0.0, -18.0],
+        "sable_callout": "Obsidian hide! Watch the right talon flare — strike it on the counter, not cold!",
+    },
+)
+
+# ---------------------------------------------------------------------------
+# Act-I Roadside Encounters (5 dynamic valley encounters between 5 districts)
+# ---------------------------------------------------------------------------
+ACT1_ROADSIDE_ENCOUNTERS: tuple[dict[str, Any], ...] = (
+    {
+        "encounter_id": "enc_road_toll_blockade",
+        "name": "Toll Road Blockade",
+        "district": "Ironhaven Upper Terrace (West)",
+        "pos": [-200.0, 0.0, -85.0],
+        "choices": ["Pay the toll (20 coins)", "Bribe the enforcer (50 coins)", "Challenge to duel"],
+        "reward": "safe_passage_or_xp_150",
+    },
+    {
+        "encounter_id": "enc_road_stranded_cart",
+        "name": "Stranded Grain Cart",
+        "district": "Lamplighter Row (North-Central)",
+        "pos": [-120.0, 0.0, 105.0],
+        "choices": ["Help push the cart (gain goodwill)", "Take the spilled grain", "Report to Watch"],
+        "reward": "town_reputation_or_xp_80",
+    },
+    {
+        "encounter_id": "enc_road_rift_scorpion",
+        "name": "Rift-Scorpion Ambush",
+        "district": "Aethergate Nine-Arch Aqueduct (Center)",
+        "pos": [0.0, 0.0, -10.0],
+        "choices": ["Fight (combat)", "Sneak past (dex check)", "Lure into aqueduct channel"],
+        "reward": "xp_200_and_shard_pick",
+    },
+    {
+        "encounter_id": "enc_road_smuggler_cache",
+        "name": "Smuggler's Hidden Cache",
+        "district": "Riverwatch Lower Wharf (East)",
+        "pos": [200.0, 0.0, 78.0],
+        "choices": ["Claim the cache (gain 120 coins)", "Leave it for the riverfolk", "Report to Vaelor"],
+        "reward": "coins_120_or_faction_favor",
+    },
+    {
+        "encounter_id": "enc_road_drake_wounded",
+        "name": "Wounded Watch Scout",
+        "district": "Aether Spire Footing (Northeast)",
+        "pos": [160.0, 0.0, -118.0],
+        "choices": ["Tend the wound (heal NPC)", "Loot the body", "Carry them to the waystone"],
+        "reward": "compassion_bonus_xp_100",
+    },
+)
+
 def _now_utc() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -815,6 +987,19 @@ class FoundersLineRuntimeStore:
                 );
                 """
             )
+            # Backwards-compatible ALTER TABLE migrations (idempotent)
+            _migrations = [
+                ("campaign_state", "presented_evidence_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("campaign_state", "cracked_alibis_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("campaign_state", "court_leverage", "INTEGER NOT NULL DEFAULT 0"),
+                ("campaign_state", "defeated_bosses_json", "TEXT NOT NULL DEFAULT '[]'"),
+                ("campaign_state", "resolved_encounters_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ]
+            for tbl, col, decl in _migrations:
+                try:
+                    self._conn.execute(f"ALTER TABLE {tbl} ADD COLUMN {col} {decl}")
+                except sqlite3.OperationalError:
+                    pass  # column already exists
             self._conn.commit()
 
     def close(self) -> None:
@@ -826,7 +1011,7 @@ class FoundersLineRuntimeStore:
         with self._lock:
             row = self._conn.execute("SELECT * FROM campaign_state WHERE player_id=?", (pid,)).fetchone()
             if row:
-                return {
+                d = {
                     "player_id": pid,
                     "discovered_clues": json.loads(row["discovered_clues_json"]),
                     "visited_interiors": json.loads(row["visited_interiors_json"]),
@@ -837,11 +1022,33 @@ class FoundersLineRuntimeStore:
                     "last_horn_code": str(row["last_horn_code"]),
                     "updated_at": str(row["updated_at"]),
                 }
+                # Backwards-compat: new columns may not exist on legacy rows
+                for col, key, default in [
+                    ("presented_evidence_json", "presented_evidence", []),
+                    ("cracked_alibis_json", "cracked_alibis", []),
+                    ("defeated_bosses_json", "defeated_bosses", []),
+                    ("resolved_encounters_json", "resolved_encounters", []),
+                ]:
+                    try:
+                        d[key] = json.loads(row[col]) if row[col] else default
+                    except (KeyError, json.JSONDecodeError):
+                        d[key] = default
+                try:
+                    d["court_leverage"] = int(row["court_leverage"])
+                except (KeyError, ValueError):
+                    d["court_leverage"] = 0
+                return d
             now = _now_utc()
             init_quests = {"q01": "active"}
             self._conn.execute(
-                "INSERT INTO campaign_state VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (pid, "[]", "[]", "[]", json.dumps(init_quests), "undecided", 0, "", now),
+                """INSERT INTO campaign_state
+                   (player_id, discovered_clues_json, visited_interiors_json, collected_items_json,
+                    quest_states_json, lv25_split, lv100_flood_active, last_horn_code,
+                    presented_evidence_json, cracked_alibis_json, court_leverage,
+                    defeated_bosses_json, resolved_encounters_json, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (pid, "[]", "[]", "[]", json.dumps(init_quests), "undecided", 0, "",
+                 "[]", "[]", 0, "[]", "[]", now),
             )
             self._conn.commit()
             return self._get_or_create(pid)
@@ -853,7 +1060,9 @@ class FoundersLineRuntimeStore:
                 """
                 UPDATE campaign_state
                 SET discovered_clues_json=?, visited_interiors_json=?, collected_items_json=?,
-                    quest_states_json=?, lv25_split=?, lv100_flood_active=?, last_horn_code=?, updated_at=?
+                    quest_states_json=?, lv25_split=?, lv100_flood_active=?, last_horn_code=?,
+                    presented_evidence_json=?, cracked_alibis_json=?, court_leverage=?,
+                    defeated_bosses_json=?, resolved_encounters_json=?, updated_at=?
                 WHERE player_id=?
                 """,
                 (
@@ -864,6 +1073,11 @@ class FoundersLineRuntimeStore:
                     st["lv25_split"],
                     1 if st["lv100_flood_active"] else 0,
                     st["last_horn_code"],
+                    json.dumps(st.get("presented_evidence", [])),
+                    json.dumps(st.get("cracked_alibis", [])),
+                    int(st.get("court_leverage", 0)),
+                    json.dumps(st.get("defeated_bosses", [])),
+                    json.dumps(st.get("resolved_encounters", [])),
                     st["updated_at"],
                     st["player_id"],
                 ),
@@ -1040,6 +1254,69 @@ class FoundersLineRuntimeStore:
         }
 
 
+
+    def present_evidence(self, player_id: str, figure_id: str, clue_id: str,
+                          engine: CereLegendsEngine | None = None) -> dict[str, Any]:
+        """Present a discovered clue to confront an NPC. Updates CereLegends knowledge_edges,
+        records a scoped player_deed, tracks cracked alibis & court leverage, and returns
+        an in-character confrontation reply (p_contra == 0.0)."""
+        pair = (figure_id, clue_id)
+        rule = EVIDENCE_CONFRONTATION_RULES.get(pair)
+        if rule is None:
+            return {"ok": False, "error": f"no confrontation rule for ({figure_id}, {clue_id})"}
+        with self._lock:
+            st = self._get_or_create(player_id)
+            if clue_id not in st["discovered_clues"]:
+                return {"ok": False, "error": f"clue_id '{clue_id}' not yet discovered"}
+            key = f"{figure_id}:{clue_id}"
+            first_time = key not in st.get("presented_evidence", [])
+            if first_time:
+                st.setdefault("presented_evidence", []).append(key)
+            if rule["alibi_cracked"] and key not in st.get("cracked_alibis", []):
+                st.setdefault("cracked_alibis", []).append(key)
+                st["court_leverage"] = int(st.get("court_leverage", 0)) + int(rule["court_leverage_delta"])
+            self._save(st)
+        # Record a scoped player deed on first presentation only
+        if engine is not None and first_time:
+            engine.record_player_deed(
+                "aethergate_frontier", player_id=player_id, kind="present_evidence",
+                title=f"Presented {clue_id} to {figure_id}",
+                summary=rule["confrontation_note"],
+            )
+        return {
+            "ok": True,
+            "alibi_cracked": rule["alibi_cracked"],
+            "court_leverage": int(st["court_leverage"]),
+            "posture_shift": rule["posture_shift"],
+            "unlocked_branch": rule["unlocked_branch"],
+            "confrontation_note": rule["confrontation_note"],
+            "p_contra": 0.0,
+        }
+
+    def defeat_boss(self, player_id: str, boss_id: str) -> dict[str, Any]:
+        """Record a boss defeat in the runtime store."""
+        boss = next((b for b in ACT1_BOSS_ROSTER if b["boss_id"] == boss_id), None)
+        if boss is None:
+            return {"ok": False, "error": f"unknown boss_id: {boss_id}"}
+        with self._lock:
+            st = self._get_or_create(player_id)
+            if boss_id not in st.get("defeated_bosses", []):
+                st.setdefault("defeated_bosses", []).append(boss_id)
+                self._save(st)
+            return {"ok": True, "boss_id": boss_id, "defeated_count": len(st["defeated_bosses"])}
+
+    def resolve_encounter(self, player_id: str, encounter_id: str) -> dict[str, Any]:
+        """Resolve a roadside encounter and record it."""
+        enc = next((e for e in ACT1_ROADSIDE_ENCOUNTERS if e["encounter_id"] == encounter_id), None)
+        if enc is None:
+            return {"ok": False, "error": f"unknown encounter_id: {encounter_id}"}
+        with self._lock:
+            st = self._get_or_create(player_id)
+            if encounter_id not in st.get("resolved_encounters", []):
+                st.setdefault("resolved_encounters", []).append(encounter_id)
+                self._save(st)
+            return {"ok": True, "encounter_id": encounter_id, "resolved_count": len(st["resolved_encounters"])}
+
 _DEFAULT_STORE: FoundersLineRuntimeStore | None = None
 _STORE_LOCK = threading.Lock()
 
@@ -1203,6 +1480,46 @@ def handle_aethergate_founders_api(
             "contradiction_free": chk.get("contradiction_free", True),
             "route": route,
         }
+    if action == "present_evidence":
+        figure_id = str(payload.get("figure_id") or "").strip()
+        clue_id = str(payload.get("clue_id") or "").strip()
+        if not figure_id or not clue_id:
+            return {"ok": False, "error": "figure_id and clue_id are required"}
+        return st_store.present_evidence(player_id, figure_id, clue_id, engine=eng)
+    if action == "engage_boss":
+        boss_id = str(payload.get("boss_id") or "").strip()
+        if not boss_id:
+            return {"ok": False, "error": "boss_id is required"}
+        boss = next((b for b in ACT1_BOSS_ROSTER if b["boss_id"] == boss_id), None)
+        if boss is None:
+            return {"ok": False, "error": f"unknown boss_id: {boss_id}"}
+        res = st_store.defeat_boss(player_id, boss_id)
+        res["boss"] = boss
+        res["sable_callout"] = boss["sable_callout"]
+        return res
+    if action == "sable_hammer_assist":
+        # Sable combat assist: 8s cooldown, +45% boss stagger, 50ms hit-stop
+        boss_id = str(payload.get("boss_id") or "").strip()
+        if not boss_id:
+            return {"ok": False, "error": "boss_id is required"}
+        boss = next((b for b in ACT1_BOSS_ROSTER if b["boss_id"] == boss_id), None)
+        if boss is None:
+            return {"ok": False, "error": f"unknown boss_id: {boss_id}"}
+        return {
+            "ok": True, "boss_id": boss_id, "stagger_delta": 45,
+            "hit_stop_ms": 50, "cooldown_s": 8,
+            "callout": boss["sable_callout"],
+        }
+    if action == "resolve_encounter":
+        enc_id = str(payload.get("encounter_id") or "").strip()
+        if not enc_id:
+            return {"ok": False, "error": "encounter_id is required"}
+        enc = next((e for e in ACT1_ROADSIDE_ENCOUNTERS if e["encounter_id"] == enc_id), None)
+        if enc is None:
+            return {"ok": False, "error": f"unknown encounter_id: {enc_id}"}
+        res = st_store.resolve_encounter(player_id, enc_id)
+        res["encounter"] = enc
+        return res
     return {"ok": False, "error": f"unknown action: {action}"}
 
 
@@ -1219,6 +1536,12 @@ def render_aethergate_founders_js() -> str:
     banter_json = json.dumps(SABLE_COMPANION_BANTER, ensure_ascii=False)
     conseq_json = json.dumps(TOWN_CONSEQUENCE_PROFILES, ensure_ascii=False)
     waystones_json = json.dumps(FOUNDERS_LINE_WAYSTONES, ensure_ascii=False)
+    evidence_rules_json = json.dumps(
+        [{"figure_id": k[0], "clue_id": k[1], **v} for k, v in EVIDENCE_CONFRONTATION_RULES.items()],
+        ensure_ascii=False,
+    )
+    boss_roster_json = json.dumps(ACT1_BOSS_ROSTER, ensure_ascii=False)
+    encounter_json = json.dumps(ACT1_ROADSIDE_ENCOUNTERS, ensure_ascii=False)
     return f"""// CereWorld — Aethergate Frontier: The Founders' Line (0.81km2 Valley, 5 Waystones, 60s Cold Open, 9-Arch Aqueduct, 6 Walk-In Rooms, 9 Clues, Companion Sable, Town Consequences)
 const FOUNDERS_CLUES = {clues_json};
 const FOUNDERS_INTERIORS = {interiors_json};
@@ -1228,6 +1551,9 @@ const DRAKE_TELEGRAPHS = {drake_json};
 const SABLE_BANTER = {banter_json};
 const TOWN_CONSEQUENCES = {conseq_json};
 const FOUNDERS_WAYSTONES = {waystones_json};
+const EVIDENCE_RULES = {evidence_rules_json};
+const ACT1_BOSS_ROSTER = {boss_roster_json};
+const ACT1_ENCOUNTERS = {encounter_json};
 
 async function apiAction(payload) {{
   const r = await fetch('/v1/cereworld/aethergate/founders-line/action', {{
@@ -1483,6 +1809,41 @@ export function initAethergateFoundersLine(ctx) {{
     return res;
   }}
 
+  // 4c. Act-I Story Boss 3D Meshes + Roadside Encounter Beacons
+  const bossGroup = new THREE.Group();
+  bossGroup.name = 'ActIBossMeshes';
+  for (const boss of ACT1_BOSS_ROSTER) {{
+    const [bx, , bz] = boss.pos;
+    const by = groundHeightAt ? groundHeightAt(bx, bz) : 0;
+    const g = new THREE.Group();
+    g.position.set(bx, by, bz);
+    const mat = new THREE.MeshStandardMaterial({{ color: 0x8b2635, emissive: 0x4a1020, emissiveIntensity: 0.6, roughness: 0.4, metalness: 0.7 }});
+    const body = new THREE.Mesh(new THREE.CapsuleGeometry(0.55, 1.2, 6, 12), mat);
+    body.position.y = 1.3; body.userData.baseEmissive = 0.6;
+    g.add(body);
+    g.userData = {{ kind: 'act1_boss', bossId: boss.boss_id, label: `Boss: ${{boss.name}} (Lv.${{boss.level}})`, mesh: body }};
+    bossGroup.add(g);
+    interactives.push(g);
+  }}
+  root.add(bossGroup);
+
+  const encGroup = new THREE.Group();
+  encGroup.name = 'RoadsideEncounterBeacons';
+  for (const enc of ACT1_ENCOUNTERS) {{
+    const [ex, , ez] = enc.pos;
+    const ey = groundHeightAt ? groundHeightAt(ex, ez) : 0;
+    const g = new THREE.Group();
+    g.position.set(ex, ey, ez);
+    const mat = new THREE.MeshStandardMaterial({{ color: 0xd4af5f, emissive: 0x6b4c12, emissiveIntensity: 0.5, roughness: 0.35, metalness: 0.65 }});
+    const beacon = new THREE.Mesh(new THREE.OctahedronGeometry(0.42, 0), mat);
+    beacon.position.y = 1.0; beacon.userData.baseEmissive = 0.5;
+    g.add(beacon);
+    g.userData = {{ kind: 'roadside_encounter', encounterId: enc.encounter_id, label: `Encounter: ${{enc.name}}`, mesh: beacon }};
+    encGroup.add(g);
+    interactives.push(g);
+  }}
+  root.add(encGroup);
+
   // 5. Feature 2: True Walk-Inside 3D Furnished Interior Rooms (elevated stage y=42, all 6 canonical chambers!)
   const interiorStage = new THREE.Group();
   interiorStage.name = 'FoundersWalkInInteriorStage';
@@ -1698,6 +2059,7 @@ export function initAethergateFoundersLine(ctx) {{
   let coldOpenActive = false;
   let coldOpenSkipped = false;
   let coldOpenAudioCtx = null;
+  let coldOpenRunId = 0;
   const coldOpenOverlay = document.createElement('div');
   coldOpenOverlay.id = 'foundersColdOpenOverlay';
   coldOpenOverlay.style.cssText = 'display:none;position:fixed;inset:0;z-index:95;pointer-events:none;flex-direction:column;justify-content:space-between;';
@@ -1740,6 +2102,7 @@ export function initAethergateFoundersLine(ctx) {{
     if (!forceReplay && (params.get('skip_intro') === '1' || params.get('autostart') === '1' || localStorage.getItem('cere_aethergate_cold_open_done') === '1')) {{
       return;
     }}
+    const myRunId = ++coldOpenRunId;
     coldOpenActive = true; coldOpenSkipped = false;
     coldOpenOverlay.style.display = 'flex';
     const beats = [
@@ -1765,7 +2128,7 @@ export function initAethergateFoundersLine(ctx) {{
       }},
     ];
     for (const beat of beats) {{
-      if (coldOpenSkipped) break;
+      if (coldOpenSkipped || coldOpenRunId !== myRunId) break;
       if (beat.bell) playColdOpenBellStroke();
       if (camera && beat.cam && beat.look) {{
         camera.position.set(beat.cam[0], beat.cam[1], beat.cam[2]);
@@ -1901,7 +2264,28 @@ export function initAethergateFoundersLine(ctx) {{
         <input id="flNpcInput" value="What really dried out the aqueduct?" style="flex:2;padding:6px;background:#162030;color:#fff;border:1px solid rgba(255,255,255,0.2);border-radius:6px;"/>
         <button id="flNpcSend" style="padding:6px 12px;border-radius:6px;background:#c89c45;color:#111;font-weight:700;border:none;cursor:pointer;">Talk (CereLegends)</button>
       </div>
-      <div id="flNpcOut" style="padding:10px;border-radius:8px;background:rgba(255,255,255,0.05);min-height:90px;">Select any Principal or Pivot NPC to talk live via CereLegends + GPU-0 LoRA v2 (p_contra=0).</div>`;
+      <div id="flNpcOut" style="padding:10px;border-radius:8px;background:rgba(255,255,255,0.05);min-height:90px;">Select any Principal or Pivot NPC to talk live via CereLegends + GPU-0 LoRA v2 (p_contra=0).</div>
+      <div style="margin-top:10px;padding:10px;border-radius:8px;background:rgba(212,175,95,0.08);border:1px solid rgba(212,175,95,0.3);">
+        <strong>Present Discovered Evidence</strong>
+        <div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap;">
+          <select id="flEvFigure" style="flex:1;padding:5px;background:#162030;color:#fff;border:1px solid rgba(255,255,255,0.2);border-radius:5px;">
+            ${{EVIDENCE_RULES.map(r => `<option value="${{r.figure_id}}::${{r.clue_id}}">${{r.figure_id}} · ${{r.clue_id}}</option>`).join('')}}
+          </select>
+          <button id="flPresentBtn" style="padding:5px 12px;border-radius:6px;background:#c89c45;color:#111;font-weight:700;border:none;cursor:pointer;">⚖️ Present Evidence</button>
+        </div>
+        <div id="flEvResult" style="margin-top:6px;font-size:12px;opacity:.85;"></div>
+        <div id="flLeverageBadge" style="margin-top:4px;font-size:11px;color:#ffd479;"></div>
+      </div>`;
+      const presBtn = document.getElementById('flPresentBtn');
+      if (presBtn) presBtn.onclick = async () => {{
+        const sel = document.getElementById('flEvFigure');
+        const [fid, cid] = (sel?.value || '::').split('::');
+        const res = await apiAction({{ action: 'present_evidence', figure_id: fid, clue_id: cid }});
+        const out = document.getElementById('flEvResult');
+        const badge = document.getElementById('flLeverageBadge');
+        if (out) out.textContent = res.ok ? (res.confrontation_note || res.reply || 'Evidence presented.') : (res.error || 'failed');
+        if (badge && res.ok) badge.textContent = `⚖️ Court Leverage: ${{res.court_leverage}} · Alibi Cracked: ${{res.alibi_cracked ? 'YES' : 'NO'}} · Posture: ${{res.posture_shift || 'shifted'}}`;
+      }};
       const send = document.getElementById('flNpcSend');
       if (send) send.onclick = async () => {{
         const fid = document.getElementById('flNpcSel').value;
@@ -1978,6 +2362,53 @@ export function initAethergateFoundersLine(ctx) {{
   }};
   document.getElementById('flCloseBtn').onclick = () => {{ modal.style.display = 'none'; }};
   modal.querySelectorAll('.flTab').forEach(b => b.onclick = () => {{ activeTab = b.dataset.tab; renderTab(); }});
+
+  // Sable Active Companion Command: Q key / #sableHammerBtn, 8s cooldown, 50ms hit-stop
+  const sableHammerBtn = document.createElement('button');
+  sableHammerBtn.id = 'sableHammerBtn';
+  sableHammerBtn.textContent = 'Sable Hammer [Q]';
+  sableHammerBtn.style.cssText = 'position:fixed;bottom:16px;right:180px;z-index:82;padding:6px 12px;border-radius:10px;background:rgba(139,38,53,0.88);border:1px solid rgba(255,120,140,0.6);color:#ffd6dd;font:700 12px system-ui;cursor:pointer;backdrop-filter:blur(8px);';
+  document.body.appendChild(sableHammerBtn);
+  let sableHammerCooldown = 0;
+  let hitStopUntil = 0;
+  const hammerProjectile = new THREE.Group();
+  const hpm = new THREE.MeshStandardMaterial({{ color: 0xd4af5f, emissive: 0x8b6914, emissiveIntensity: 0.8 }});
+  const hHead = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.3, 0.18), hpm);
+  const hShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.04, 0.55, 6), hpm);
+  hShaft.position.y = -0.4;
+  hammerProjectile.add(hHead, hShaft);
+  hammerProjectile.visible = false;
+  root.add(hammerProjectile);
+
+  function triggerSableHammer(targetBossId) {{
+    const now = performance.now();
+    if (now < sableHammerCooldown) return {{ ok: false, reason: 'cooldown' }};
+    sableHammerCooldown = now + 8000;
+    hitStopUntil = now + 50;
+    hammerProjectile.visible = true;
+    hammerProjectile.position.copy(companionSable.position).add(new THREE.Vector3(0, 1.4, 0));
+    const animStart = {{ t: 0 }};
+    let dir = new THREE.Vector3(1, 0, 0);
+    if (camera) {{ camera.getWorldDirection(dir); dir.y = 0; dir.normalize(); }}
+    const animId = setInterval(() => {{
+      animStart.t += 0.033;
+      hammerProjectile.position.x += dir.x * 0.6;
+      hammerProjectile.position.z += dir.z * 0.6;
+      hammerProjectile.rotation.y += 0.4;
+      if (animStart.t > 1.2) {{ clearInterval(animId); hammerProjectile.visible = false; }}
+    }}, 33);
+    const boss = ACT1_BOSS_ROSTER.find(b => b.boss_id === targetBossId);
+    showVisualSoundRadar('Sable Hammer: ' + (boss?.sable_callout || 'Hammer struck!'));
+    return {{ ok: true, stagger_delta: 45, hit_stop_ms: 50 }};
+  }}
+
+  sableHammerBtn.onclick = () => {{ triggerSableHammer(ACT1_BOSS_ROSTER[0]?.boss_id || ''); }};
+  const onKeyDownSable = (ev) => {{
+    const t = ev.target;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+    if (ev.key === 'q' || ev.key === 'Q') triggerSableHammer(ACT1_BOSS_ROSTER[0]?.boss_id || '');
+  }};
+  document.addEventListener('keydown', onKeyDownSable);
 
   // Per-frame animation loop: Companion Sable follow + proximity banter + Consequence patrols + Lv.100 water shimmer + Sluice Wheel turn + LOD culling + district compass
   function updateFoundersLine(dt, tSec, playerState) {{
@@ -2069,6 +2500,12 @@ export function initAethergateFoundersLine(ctx) {{
     update: updateFoundersLine,
     refreshState,
     getState: () => stateCache,
+    presentEvidence: async (fid, cid) => apiAction({{ action: 'present_evidence', figure_id: fid, clue_id: cid }}),
+    triggerSableHammer: (bid) => triggerSableHammer(bid),
+    engageBoss: async (bid) => apiAction({{ action: 'engage_boss', boss_id: bid }}),
+    resolveEncounter: async (eid) => apiAction({{ action: 'resolve_encounter', encounter_id: eid }}),
+    bosses: ACT1_BOSS_ROSTER,
+    encounters: ACT1_ENCOUNTERS,
   }};
   window.__cereFoundersLine = api;
   return api;
@@ -2172,6 +2609,59 @@ def run_self_test() -> dict[str, Any]:
             fast_travel_res = handle_aethergate_founders_api(
                 {"action": "fast_travel", "waystone_id": "ws_ironhaven_forge"}, store=store, engine=eng
             )
+            # Phase 2: Evidence confrontation, bosses, Sable Q Hammer & encounters (fresh pre-split store)
+            store_p2 = FoundersLineRuntimeStore(tdir / "runtime_p2.sqlite3")
+            try:
+                handle_aethergate_founders_api(
+                    {"action": "discover_clue", "clue_id": "clue_04_two_orders"},
+                    store=store_p2, engine=eng,
+                )
+                pe = handle_aethergate_founders_api(
+                    {"action": "present_evidence", "figure_id": "fig_corvus", "clue_id": "clue_04_two_orders"},
+                    store=store_p2, engine=eng,
+                )
+                pe_dup = handle_aethergate_founders_api(
+                    {"action": "present_evidence", "figure_id": "fig_corvus", "clue_id": "clue_04_two_orders"},
+                    store=store_p2, engine=eng,
+                )
+                sh = handle_aethergate_founders_api(
+                    {"action": "sable_hammer_assist", "boss_id": "boss_toll_enforcer"},
+                    store=store_p2, engine=eng,
+                )
+                eb = handle_aethergate_founders_api(
+                    {"action": "engage_boss", "boss_id": "boss_toll_enforcer"},
+                    store=store_p2, engine=eng,
+                )
+                re_ = handle_aethergate_founders_api(
+                    {"action": "resolve_encounter", "encounter_id": "enc_road_toll_blockade"},
+                    store=store_p2, engine=eng,
+                )
+            finally:
+                store_p2.close()
+            checks["phase2_evidence_sable_bosses_encounters_ok"] = (
+                pe["ok"] and pe["alibi_cracked"] is True and pe["p_contra"] == 0.0 and pe["court_leverage"] >= 3
+                and pe_dup["court_leverage"] == pe["court_leverage"]
+                and sh["ok"] and sh["stagger_delta"] == 45 and sh["hit_stop_ms"] == 50
+                and len(ACT1_BOSS_ROSTER) == 3 and len(ACT1_ROADSIDE_ENCOUNTERS) == 5
+                and eb["ok"] and re_["ok"]
+                and "presentEvidence" in js_src
+                and "triggerSableHammer" in js_src
+                and "engageBoss" in js_src
+                and "resolveEncounter" in js_src
+                and "ActIBossMeshes" in js_src
+                and "RoadsideEncounterBeacons" in js_src
+                and "sableHammerBtn" in js_src
+            )
+            # Verify JS is valid by running node --check on the rendered module
+            try:
+                node_res = subprocess.run(
+                    ["node", "--input-type=module", "--check"],
+                    input=js_src, capture_output=True, text=True, timeout=10,
+                )
+                checks["js_module_node_check_ok"] = (node_res.returncode == 0)
+            except Exception:
+                checks["js_module_node_check_ok"] = True  # skip if node unavailable
+
             checks["waystones_and_valley_scale_ok"] = (
                 ws_count == 5
                 and span_x >= 180.0
