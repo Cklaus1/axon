@@ -21,37 +21,32 @@ if (G.worldId === 'neon_harbor') {
     scene.background = new THREE.Color(0x050f1d);
     if (G.sunLight) {
       G.sunLight.color.setHex(CYAN_KEY);
-      G.sunLight.intensity = 2.2;
+      G.sunLight.intensity = 1.45;
       G.sunLight.position.set(140, 110, -70);
       G.sunLight.castShadow = true;
     }
     if (G.hemiLight) {
       G.hemiLight.color.setHex(0x2a5578);
       G.hemiLight.groundColor.setHex(0x0a1624);
-      G.hemiLight.intensity = 2.6;
+      G.hemiLight.intensity = 1.45;
     }
     // Hide bright white circular floor ring on neon_harbor without touching sculpted GLBs
     scene.traverse((obj) => {
-      if (!obj || !obj.isMesh || !obj.geometry) return;
-      const gtype = obj.geometry.type || '';
-      const nm = String(obj.name || '').toLowerCase();
-      if ((gtype === 'RingGeometry' || gtype === 'TorusGeometry' || nm.includes('sanctumring')) && obj.position && obj.position.y < 1.0 && !nm.startsWith('gauntlet_')) {
-        obj.visible = false;
-      }
-    });
-  };
-    // ---- CRITICAL: kill blood-red floor reflection (boot / 450ms / 1600ms) ----
-    scene.traverse((obj) => {
       if (!obj) return;
+      if (obj.isMesh && obj.geometry) {
+        const gtype = obj.geometry.type || '';
+        const nm = String(obj.name || '').toLowerCase();
+        if ((gtype === 'RingGeometry' || gtype === 'TorusGeometry' || nm.includes('sanctumring')) && obj.position && obj.position.y < 1.0 && !nm.startsWith('gauntlet_')) {
+          obj.visible = false;
+        }
+      }
       // (a) HemisphereLight (incl. base biome noirHemi): cool sky, deep-navy ground.
-      //     Rust-orange 0x8a3b18 bounce must NEVER tint the wet floor red.
       if (obj.isHemisphereLight) {
         obj.color.setHex(0x38bdf8);
         obj.groundColor.setHex(0x0c1c2e);
         return;
       }
-      // (b) Crimson point fixtures (e.g. base biome cLight2 0xf43f5e) -> neon-indigo,
-      //     clamped so they cannot wash the asphalt arterial red.
+      // (b) Crimson point fixtures -> neon-indigo, clamped so they cannot wash asphalt red.
       if (obj.isPointLight && obj.color) {
         const c = obj.color;
         if (c.r > 0.72 && c.g < 0.45) {
@@ -60,24 +55,27 @@ if (G.worldId === 'neon_harbor') {
         }
         return;
       }
-      // (c) WetMirrorAsphalt: dark reflective Night City street, not red-lit tar.
+      // (c) WetMirrorAsphalt: realistic dielectric wet Night City asphalt (no grazing chrome blowout).
       if (obj.name === 'WetMirrorAsphalt' && obj.material) {
         const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
         mats.forEach((mat) => {
-          if (!mat || !mat.color || obj.userData._wetAsphaltTuned) return;
-          obj.userData._wetAsphaltTuned = true;
-          mat.color.setHex(0x101926);
-          mat.roughness = 0.36;
-          mat.metalness = 0.48;
-          mat.envMapIntensity = 1.6;
+          if (!mat || !mat.color) return;
+          mat.color.setHex(0x182232);
+          mat.roughness = 0.68;
+          mat.metalness = 0.12;
+          mat.envMapIntensity = 0.35;
           if ('clearcoat' in mat) {
-            mat.clearcoat = 0.62;
-            mat.clearcoatRoughness = 0.16;
+            mat.clearcoat = 0.12;
+            mat.clearcoatRoughness = 0.45;
+          }
+          if (mat.normalScale && typeof mat.normalScale.set === 'function') {
+            mat.normalScale.set(0.25, 0.25);
           }
           mat.needsUpdate = true;
         });
       }
     });
+  };
     // Foreground street/storefront visibility lift (mean luminance 26 -> ~55-65)
     if (!scene.getObjectByName('gauntlet_street_cyan_fill')) {
       const cyanFill = new THREE.PointLight(0x38bdf8, 2.4, 55);
@@ -382,6 +380,7 @@ if (G.worldId === 'neon_harbor') {
   }
   puddleInst.instanceMatrix.needsUpdate = true;
   if (puddleInst.instanceColor) puddleInst.instanceColor.needsUpdate = true;
+  puddleInst.visible = false;
   scene.add(puddleInst);
 
   // ---- 9. BATCHED VOLUMETRIC LIGHT SHAFTS (16 shafts -> 1 InstancedMesh) ----
