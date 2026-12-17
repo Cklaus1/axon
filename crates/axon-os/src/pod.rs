@@ -458,6 +458,12 @@ pub fn render_browser_pod_html_with_wasm(
             .replace('<', "\\u003c"),
         None => "null".to_string(),
     };
+    let worker_blob_src = if axon_wasm_url.is_some() {
+        "AXON_WORKER_SRC + '\\nconst WASM_URL=' + JSON.stringify(AXON_WASM_URL)"
+    } else {
+        "AXON_WORKER_SRC"
+    };
+    let _ = worker_blob_src;
 
     format!(
         r#"<!DOCTYPE html>
@@ -495,6 +501,7 @@ pub fn render_browser_pod_html_with_wasm(
     <div class="bar">
       <span>Axon OS World Shell (PodVFS + Real axon-core WASM)</span>
       <div>
+        <button id="killBtn" style="background:#7f1d1d" onclick="killAxonWorker()">Kill Task</button>
         <button onclick="runCmd('axon run main.ax')">Run main.ax</button>
         <button onclick="runCmd('wasm run 10 32')">Run WASM</button>
         <button onclick="runCmd('world seal snap1')">Seal World</button>
@@ -526,7 +533,70 @@ const ADD_WASM_BYTES = new Uint8Array([
   0x0a,0x09,0x01,0x07,0x00,0x20,0x00,0x20,0x01,0x6a,0x0b
 ]);
 const AXON_WASM_URL = {js_wasm_url};
+let axonWasmBytes = null; // cached Uint8Array across worker respawns
+let activeWorker = null;
+let activeTimeout = null;
+let activeCancel = null;
+let axonTimeoutMs = 5000;
+let currentEngine = 'tree'; // 'vm' | 'tree'
 let axonWasmInstance = null;
+
+function killAxonWorker() {{
+  if (activeCancel) {{ const f = activeCancel; activeCancel = null; f(); }}
+  if (activeWorker) {{ activeWorker.terminate(); activeWorker = null; }}
+  if (activeTimeout) {{ clearTimeout(activeTimeout); activeTimeout = null; }}
+  log('axon task killed');
+}}
+
+const AXON_WORKER_SRC = `
+let cachedInst = null;
+let cachedEngine = 0;
+function ensure(wasmBytes) {{
+  if (!cachedInst) {{
+    cachedInst = new WebAssembly.Instance(new WebAssembly.Module(wasmBytes), {{ env: {{ axon_host_await: () => -1 }} }});
+  }}
+  cachedInst.exports.axon_set_engine(cachedEngine);
+  return cachedInst.exports;
+}}
+self.onmessage = (ev) => {{
+  const {{ src, engine, wasmBytes }} = ev.data || {{}};
+  if (!wasmBytes) {{ self.postMessage({{ ok: false, error: 'missing wasmBytes' }}); return; }}
+  cachedEngine = (engine === 'vm' ? 1 : 0);
+  try {{
+    const e = ensure(new Uint8Array(wasmBytes));
+    const bytes = new TextEncoder().encode(src);
+    const ptr = e.axon_alloc(bytes.length);
+    new Uint8Array(e.memory.buffer, ptr, bytes.length).set(bytes);
+    const t0 = performance.now();
+    const code = e.axon_eval(ptr, bytes.length);
+    const dt = (performance.now() - t0).toFixed(2);
+    const out = new TextDecoder().decode(
+      new Uint8Array(e.memory.buffer, e.axon_output_ptr(), e.axon_output_len())
+    );
+    self.postMessage({{ ok: true, code, dt, out }});
+  }} catch (err) {{
+    self.postMessage({{ ok: false, error: String(err) }});
+  }}
+}};
+`;
+
+let _workerBlobUrl = null;
+function getWorkerBlobUrl() {{
+  if (_workerBlobUrl) return _workerBlobUrl;
+  _workerBlobUrl = URL.createObjectURL(new Blob([AXON_WORKER_SRC], {{ type: 'application/javascript' }}));
+  return _workerBlobUrl;
+}}
+
+async function loadAxonWasmBytesOnce() {{
+  if (axonWasmBytes) return axonWasmBytes;
+  if (!AXON_WASM_URL) {{
+    throw new Error('axon_wasm.wasm not configured; click \u0027Load .wasm\u0027 to supply it.');
+  }}
+  const resp = await fetch(AXON_WASM_URL);
+  if (!resp.ok) throw new Error('fetch ' + AXON_WASM_URL + ' failed (HTTP ' + resp.status + ')');
+  axonWasmBytes = new Uint8Array(await resp.arrayBuffer());
+  return axonWasmBytes;
+}}
 
 const vfs = new Map([
   ["index.html", "<!doctype html><html><body style='font-family:sans-serif;padding:16px'><h2>Hello from Axon Pod</h2><p>Running inside &lt;iframe sandbox='allow-scripts'&gt; + in-memory PodVFS + real axon-core WebAssembly.</p></body></html>"],
@@ -542,6 +612,7 @@ function log(msg) {{
 }}
 
 async function loadAxonWasmBytes(bytes) {{
+  axonWasmBytes = bytes;
   const imports = {{ env: {{ axon_host_await: () => -1 }} }};
   const {{ instance }} = await WebAssembly.instantiate(bytes, imports);
   axonWasmInstance = instance;
@@ -561,30 +632,38 @@ async function handleWasmFile(file) {{
 
 async function loadAxonWasm() {{
   if (axonWasmInstance) return axonWasmInstance;
-  if (!AXON_WASM_URL) {{
-    throw new Error("axon_wasm.wasm not configured; click 'Load .wasm' to supply it.");
-  }}
-  const resp = await fetch(AXON_WASM_URL);
-  if (!resp.ok) {{
-    throw new Error("fetch " + AXON_WASM_URL + " failed (HTTP " + resp.status + "); serve over HTTP or click 'Load .wasm'.");
-  }}
-  const buf = await resp.arrayBuffer();
-  return loadAxonWasmBytes(new Uint8Array(buf));
+  const bytes = await loadAxonWasmBytesOnce();
+  const {{ instance }} = await WebAssembly.instantiate(bytes, {{ env: {{ axon_host_await: () => -1 }} }});
+  axonWasmInstance = instance;
+  return instance;
 }}
 
 async function runAxonSource(src) {{
-  const inst = await loadAxonWasm();
-  const e = inst.exports;
-  const bytes = new TextEncoder().encode(src);
-  const ptr = e.axon_alloc(bytes.length);
-  new Uint8Array(e.memory.buffer, ptr, bytes.length).set(bytes);
-  const t0 = performance.now();
-  const code = e.axon_eval(ptr, bytes.length);
-  const dt = (performance.now() - t0).toFixed(2);
-  const out = new TextDecoder().decode(
-    new Uint8Array(e.memory.buffer, e.axon_output_ptr(), e.axon_output_len())
-  );
-  return {{ code, dt, out }};
+  // `axon timeout <ms>` sets the worker kill deadline. Spawn a dedicated Web Worker (Blob URL) so long/infinite `.ax` loops never
+  // freeze the browser UI thread; kill it on `axonTimeoutMs` elapsed.
+  const bytes = await loadAxonWasmBytesOnce();
+  const worker = new Worker(getWorkerBlobUrl());
+  activeWorker = worker;
+  return new Promise((resolve, reject) => {{
+    let settled = false;
+    const finish = (fn) => {{
+      if (settled) return; settled = true;
+      if (activeCancel === fin) activeCancel = null;
+      if (activeTimeout) {{ clearTimeout(activeTimeout); activeTimeout = null; }}
+      if (activeWorker === worker) activeWorker = null;
+      worker.terminate();
+      fn();
+    }};
+    const fin = () => {{ finish(() => reject(new Error('axon task killed'))); }};
+    activeCancel = fin;
+    activeTimeout = setTimeout(() => {{ finish(() => reject(new Error('axon eval timed out after ' + axonTimeoutMs + 'ms'))); }}, axonTimeoutMs);
+    worker.onmessage = (ev) => {{
+      const d = ev.data;
+      if (d && d.ok) finish(() => resolve(d)); else finish(() => reject(new Error(d?.error || 'worker error')));
+    }};
+    worker.onerror = (e) => finish(() => reject(new Error('worker error: ' + e.message)));
+    worker.postMessage({{ src, engine: currentEngine, wasmBytes: bytes }});
+  }});
 }}
 
 async function sha256Hex(str) {{
@@ -655,14 +734,16 @@ async function runCmd(raw) {{
       log("ERROR: " + err.message);
     }}
   }} else if (cmd === "axon" && parts[1] === "engine" && parts[2]) {{
-    try {{
-      const inst = await loadAxonWasm();
-      const mode = parts[2] === "tree" ? 0 : (parts[2] === "vm" ? 1 : 99);
-      const rc = inst.exports.axon_set_engine(mode);
-      log(rc === 0 ? "axon engine set to " + parts[2] : "invalid engine (use vm or tree)");
-    }} catch (err) {{
-      log("ERROR: " + err.message);
+    const eng = parts[2].toLowerCase();
+    if (eng !== "vm" && eng !== "tree") {{ log("invalid engine (use vm or tree)"); }}
+    else {{
+      currentEngine = eng;
+      log("axon engine set to " + eng + " (applied on next worker run)");
     }}
+  }} else if (cmd === "axon" && parts[1] === "timeout" && parts[2]) {{
+    const ms = parseInt(parts[2], 10);
+    if (Number.isFinite(ms) && ms > 0) {{ axonTimeoutMs = ms; log("axon eval timeout = " + ms + "ms"); }}
+    else log("invalid timeout");
   }} else if (cmd === "status") {{
     log(JSON.stringify({{ tier: "browser_pod", axon_wasm_loaded: !!axonWasmInstance, axon_wasm_url: AXON_WASM_URL, files: vfs.size, snapshots: snapshots.size, merkle: await vfsMerkle() }}, null, 2));
   }} else if (cmd === "ls") {{
@@ -964,5 +1045,16 @@ WebAssembly.instantiate(wasm, { env: { axon_host_await: () => -1 } }).then(({ins
         }
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_l3_browser_pod_web_worker_and_timeout_kill() {
+        let html = render_browser_pod_html("x86_64");
+        assert!(html.contains("Worker"));
+        assert!(html.contains("URL.createObjectURL"));
+        assert!(html.contains("w.terminate()") || html.contains("worker.terminate()"));
+        assert!(html.contains("killAxonWorker"));
+        assert!(html.contains("Kill Task"));
+        assert!(html.contains("axon timeout"));
     }
 }

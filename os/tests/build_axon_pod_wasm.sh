@@ -8,6 +8,10 @@ cd "$ROOT"
 
 WASM_OUT="target/wasm32-unknown-unknown/release/axon_wasm.wasm"
 
+CARGO_PROFILE_RELEASE_OPT_LEVEL=z \
+CARGO_PROFILE_RELEASE_LTO=thin \
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 \
+CARGO_PROFILE_RELEASE_STRIP=symbols \
 cargo build --release --target wasm32-unknown-unknown -p axon-wasm
 
 if [[ ! -f "$WASM_OUT" ]]; then
@@ -15,8 +19,23 @@ if [[ ! -f "$WASM_OUT" ]]; then
   exit 1
 fi
 
-SIZE=$(stat --printf='%s' "$WASM_OUT" 2>/dev/null || stat -f%z "$WASM_OUT")
-echo "axon_wasm_bytes=${SIZE}"
+# Post-build: wasm-opt compression if available
+if command -v wasm-opt >/dev/null 2>&1; then
+  TMP_OPT="$(mktemp /tmp/axon_wasm_opt_XXXXXX.wasm)"
+  wasm-opt -Oz --enable-bulk-memory --enable-sign-ext --enable-mutable-globals \
+    --enable-nontrapping-float-to-int "$WASM_OUT" -o "$TMP_OPT" && mv -f "$TMP_OPT" "$WASM_OUT"
+  echo "wasm_opt: applied -Oz"
+fi
+
+# Post-build: wasm-strip if available
+if command -v wasm-strip >/dev/null 2>&1; then
+  wasm-strip "$WASM_OUT" && echo "wasm_strip: stripped"
+fi
+
+RAW_SIZE=$(stat --printf='%s' "$WASM_OUT" 2>/dev/null || stat -f%z "$WASM_OUT")
+GZIP_SIZE=$(gzip -c "$WASM_OUT" | wc -c)
+echo "axon_wasm_bytes=${RAW_SIZE}"
+echo "axon_wasm_gzip_bytes=${GZIP_SIZE}"
 
 if command -v node >/dev/null 2>&1; then
   node -e '
