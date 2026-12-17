@@ -235,12 +235,21 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
             "apex_gt_coupe": {"name": "Apex GT Coupe", "handling_feel": "Balanced high-downforce cornering, razor turn-in", "base_lap_s": 78.90, "drift_mult": 1.15},
             "solaris_heritage_roadster": {"name": "1930s Solaris Heritage Roadster", "handling_feel": "Tail-happy classic oversteer built for huge coastal drift chains", "base_lap_s": 79.20, "drift_mult": 1.45},
             "wet_spec_proto": {"name": "Turn-4 Wet-Spec Prototype", "handling_feel": "Rain-tuned AWD torque vectoring that ignores coastal squall hydroplaning", "base_lap_s": 78.40, "drift_mult": 1.25},
+            "midnight_gtr_drift": {"name": "Midnight GT-R Drift Spec", "handling_feel": "High-angle twin-turbo slip stability through cliffside hairpins", "base_lap_s": 78.55, "drift_mult": 1.55},
+            "coastal_rally_turbo": {"name": "Coastal Rally Turbo", "handling_feel": "Short-gear gravel & wet-asphalt rocket with instant boost recovery", "base_lap_s": 78.65, "drift_mult": 1.30},
+            "open_wheel_track": {"name": "Solaris Open-Wheel Formula", "handling_feel": "Extreme aero grip demanding millimeter-accurate apex lines", "base_lap_s": 77.95, "drift_mult": 1.05},
+            "twin_scroll_time_attack": {"name": "Twin-Scroll Time-Attack Coupe", "handling_feel": "Carbon-splitter lap-record machine built to break Vega's 1:18.42", "base_lap_s": 78.10, "drift_mult": 1.20},
+            "solaris_v12_hypercar": {"name": "Solaris V12 Sunset Hypercar", "handling_feel": "Screaming coastal straightaway velocity with active dusk airbrakes", "base_lap_s": 77.75, "drift_mult": 1.28},
         },
         "circuits": [
             {"circuit_id": "golden_dusk_gp", "name": "Golden Dusk Grand Prix", "ai_aggression_tier": "clean_pack_drafting"},
             {"circuit_id": "turn4_squall_sprint", "name": "Turn-4 Coastal Squall Sprint", "ai_aggression_tier": "wet_apex_late_brakers"},
             {"circuit_id": "cliffside_midnight_drift", "name": "Cliffside Midnight Drift", "ai_aggression_tier": "tandem_drift_hunters"},
             {"circuit_id": "solaris_championship_finale", "name": "Solaris Championship Finale", "ai_aggression_tier": "adaptive_championship_duel"},
+            {"circuit_id": "harbor_tunnel_dash", "name": "Harbor Tunnel Echo Dash", "ai_aggression_tier": "high_speed_slipstream"},
+            {"circuit_id": "lighthouse_switchbacks", "name": "Lighthouse Cliff Switchbacks", "ai_aggression_tier": "technical_apex_rivals"},
+            {"circuit_id": "canyon_twilight_run", "name": "Red Canyon Twilight Run", "ai_aggression_tier": "sunset_endurance_pack"},
+            {"circuit_id": "grand_coastal_endurance", "name": "Grand Coastal 10-Lap Endurance", "ai_aggression_tier": "tire_wear_strategy_ai"},
         ],
         "rivals": [
             {"rival_id": "marshal_vega_ghost", "name": "Marshal Vega (2009 Wet-Apex Ghost)", "target_lap_s": 78.42, "reward": "wet_apex_split_watch_badge"},
@@ -255,6 +264,19 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
     "zen_sanctuary": {
         "title": "Zen Sanctuary: Harmonics of the Cloud Bell",
         "genre": "meditative_craft_rpg",
+        "splits": {
+            "path_a_preserve_crack": {
+                "label": "Preserve the Cracked Cloud Bell's Wild 5th Harmonic",
+                "scar_summary": "The typhoon-cracked bronze bell remains untouched; pilgrims hear its haunting fifth overtone across the valley while the Imperial Museum withdraws patronage.",
+                "world_delta": {"bell_harmonic": "wild_fifth_overtone", "shrine_patronage": "independent_pilgrims"},
+            },
+            "path_b_recast_bronze": {
+                "label": "Recast the Cloud Bell in Pure Imperial Bronze",
+                "scar_summary": "The restored bell rings with crisp classical perfection and funds new pagoda cedar roofs, but Brother Ren retires in quiet grief for the lost storm harmonic.",
+                "world_delta": {"bell_harmonic": "pure_classical_bronze", "shrine_patronage": "imperial_grant"},
+            },
+        },
+        "endgame_title": "Autumn Equinox Cloud Bell Reflection",
         "ladder_tiers": [
             {"elo": 1000, "title": "Lantern Novice", "opponent": "Sora Mist-Walker"},
             {"elo": 1400, "title": "Koi Terrace Club Player", "opponent": "Kenji Artisan"},
@@ -270,6 +292,14 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
     "chat_sandbox": {
         "title": "Friends Lounge: Starlight Lantern Circle",
         "genre": "cozy_polyglot_social",
+        "ladder_tiers": [
+            {"elo": 1000, "title": "Fireside Newcomer", "opponent": "Aria"},
+            {"elo": 1400, "title": "Lantern Regular", "opponent": "Kenji Strolling Patron"},
+            {"elo": 1800, "title": "Sakura Strategist", "opponent": "Vance Strolling Patron"},
+            {"elo": 2100, "title": "Starlight Grandmaster", "opponent": "Hana Strolling Patron"},
+        ],
+        "courtyard_themes": ["autumn_sakura_lanterns", "winter_snow_kotatsu", "summer_firefly_matsuri", "spring_blossom_tea"],
+        "keepsake_gifts": ["roasted_barley_tin", "hand_carved_go_stone", "calligraphy_fan", "paper_crane_lantern"],
         "daily_quests": [
             {"quest_id": "daily_polyglot_greeting", "name": "Greet a Traveler in 2 Languages", "cosmetic_reward": "paper_lantern_aura"},
             {"quest_id": "daily_tabletop_match", "name": "Play Ranked Chess or 9x9 Go Under the Sakura", "cosmetic_reward": "roasted_barley_teacup_emote"},
@@ -336,6 +366,9 @@ class CampaignRuntimeStore:
             "completed_challenges": [],
             "daily_quests_done": [],
             "unlocked_cosmetics": [],
+            "courtyard_theme": "autumn_sakura_lanterns",
+            "keepsake_collection": [],
+            "friendship_bonds": {},
             "streak_days": 1,
         }
 
@@ -423,6 +456,23 @@ class CampaignRuntimeStore:
                 "posture_shift": rule["posture_shift"],
                 "confrontation_note": rule["confrontation_note"],
             }
+
+    def preview_split(self, world_id: str, player_id: str) -> dict[str, Any]:
+        spec = CAMPAIGN_WORLD_SPECS.get(world_id)
+        if not spec or not spec.get("splits"):
+            return {"ok": False, "error": f"no split configured for {world_id}"}
+        with self._lock:
+            st = self._get(world_id, player_id)
+        return {
+            "ok": True,
+            "world_id": world_id,
+            "irreversible_warning": "PERMANENT WORLD CHOICE: Once committed, this decision cannot be undone and its scar persists through Endgame.",
+            "already_committed": st.get("committed_split", ""),
+            "choices": {
+                k: {"label": v["label"], "permanent_consequence": v["scar_summary"]}
+                for k, v in spec["splits"].items()
+            },
+        }
 
     def commit_split(self, world_id: str, player_id: str, path: str) -> dict[str, Any]:
         spec = CAMPAIGN_WORLD_SPECS.get(world_id)
@@ -612,6 +662,32 @@ class CampaignRuntimeStore:
                     self._save(st)
                 return {"ok": True, "ritual": rit, "harmony_score": st["harmony_score"], "completed_rituals": st["completed_rituals"]}
             elif world_id == "chat_sandbox":
+                if op == "decorate_courtyard":
+                    themes = spec.get("courtyard_themes") or ["autumn_sakura_lanterns"]
+                    chosen = target_id if target_id in themes else themes[0]
+                    st["courtyard_theme"] = chosen
+                    if f"theme:{chosen}" not in st.setdefault("unlocked_cosmetics", []):
+                        st["unlocked_cosmetics"].append(f"theme:{chosen}")
+                    self._save(st)
+                    return {"ok": True, "courtyard_theme": chosen, "unlocked_cosmetics": st["unlocked_cosmetics"]}
+                if op == "trade_gift":
+                    gifts = spec.get("keepsake_gifts") or ["roasted_barley_tin"]
+                    gift = target_id if target_id in gifts else gifts[0]
+                    if gift not in st.setdefault("keepsake_collection", []):
+                        st["keepsake_collection"].append(gift)
+                    partner = weather or "Aria"
+                    bonds = st.setdefault("friendship_bonds", {})
+                    bonds[partner] = int(bonds.get(partner, 0)) + 1
+                    self._save(st)
+                    return {"ok": True, "gift": gift, "partner": partner, "bond_level": bonds[partner], "keepsake_collection": st["keepsake_collection"]}
+                if op == "tabletop_ladder_match":
+                    tiers = spec.get("ladder_tiers") or []
+                    cur_elo = int(st.get("tabletop_elo", 1000))
+                    next_tier = next((t for t in tiers if t["elo"] > cur_elo), tiers[-1])
+                    st["tabletop_elo"] = int(next_tier["elo"])
+                    st["shrine_rank"] = str(next_tier["title"])
+                    self._save(st)
+                    return {"ok": True, "tabletop_elo": st["tabletop_elo"], "lounge_rank": st["shrine_rank"], "defeated_opponent": next_tier["opponent"]}
                 if op == "daily_quest":
                     dq = next((q for q in spec.get("daily_quests", []) if q["quest_id"] == target_id), spec["daily_quests"][0])
                     if dq["quest_id"] not in st.setdefault("daily_quests_done", []):
@@ -653,6 +729,8 @@ def handle_campaign_api(payload: dict[str, Any], store: CampaignRuntimeStore | N
         return st.discover_clue(wid, pid, str(payload.get("clue_id") or ""))
     if act == "present_evidence":
         return st.present_evidence(wid, pid, str(payload.get("figure_id") or ""), str(payload.get("clue_id") or ""))
+    if act == "preview_split":
+        return st.preview_split(wid, pid)
     if act == "commit_split":
         return st.commit_split(wid, pid, str(payload.get("path") or ""))
     if act == "trigger_endgame":
@@ -697,15 +775,20 @@ def run_self_test() -> dict[str, Any]:
             handle_campaign_api({"world_id": "sunset_speedway", "player_id": "p1", "action": "signature_activity", "op": "install_upgrade", "target_id": "semi_slick_wet"}, st)
             lap = handle_campaign_api({"world_id": "sunset_speedway", "player_id": "p1", "action": "signature_activity", "op": "record_lap", "target_id": "solaris_championship_finale"}, st)
             checks["sunset_speedway_rivalry_ok"] = bool(sv["ok"] and lap["ok"] and len(lap["rivals_beaten"]) == 3 and lap["best_lap_s"] <= 77.20 and lap["ai_aggression_tier"] == "adaptive_championship_duel")
-            # 3. Zen Sanctuary rituals + Elo-scaled tabletop ladder
+            # 3. Zen Sanctuary rituals + Elo-scaled tabletop ladder + irreversible Cloud Bell split
             r1 = handle_campaign_api({"world_id": "zen_sanctuary", "player_id": "p1", "action": "signature_activity", "op": "ritual", "target_id": "cloud_bell_fifth_harmonic"}, st)
             r2 = handle_campaign_api({"world_id": "zen_sanctuary", "player_id": "p1", "action": "signature_activity", "op": "ritual", "target_id": "uji_matcha_ceremony"}, st)
             lad = handle_campaign_api({"world_id": "zen_sanctuary", "player_id": "p1", "action": "signature_activity", "op": "tabletop_ladder_match"}, st)
-            checks["zen_sanctuary_rituals_ok"] = bool(r1["ok"] and r2["ok"] and r2["harmony_score"] == 65 and lad["ok"] and lad["tabletop_elo"] == 1400)
-            # 4. Chat Sandbox hospitality + daily social quests & cosmetics
+            zprev = handle_campaign_api({"world_id": "zen_sanctuary", "player_id": "p1", "action": "preview_split"}, st)
+            zsp = handle_campaign_api({"world_id": "zen_sanctuary", "player_id": "p1", "action": "commit_split", "path": "path_a_preserve_crack"}, st)
+            checks["zen_sanctuary_rituals_ok"] = bool(r1["ok"] and r2["ok"] and r2["harmony_score"] == 65 and lad["ok"] and lad["tabletop_elo"] == 1400 and zprev["ok"] and zsp["ok"])
+            # 4. Chat Sandbox hospitality + daily quests + decorating + gifting + Elo tabletop ladder
             c1 = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p1", "action": "signature_activity", "op": "challenge", "target_id": "polyglot_8lang_toast"}, st)
             dq = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p1", "action": "signature_activity", "op": "daily_quest", "target_id": "daily_polyglot_greeting"}, st)
-            checks["chat_sandbox_hospitality_ok"] = bool(c1["ok"] and dq["ok"] and "paper_lantern_aura" in dq["unlocked_cosmetics"])
+            dec = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p1", "action": "signature_activity", "op": "decorate_courtyard", "target_id": "summer_firefly_matsuri"}, st)
+            gft = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p1", "action": "signature_activity", "op": "trade_gift", "target_id": "calligraphy_fan", "weather": "Aria"}, st)
+            clad = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p1", "action": "signature_activity", "op": "tabletop_ladder_match"}, st)
+            checks["chat_sandbox_hospitality_ok"] = bool(c1["ok"] and dq["ok"] and dec["ok"] and gft["ok"] and clad["ok"] and clad["tabletop_elo"] == 1400)
         finally:
             st.close()
     ok = all(checks.values())

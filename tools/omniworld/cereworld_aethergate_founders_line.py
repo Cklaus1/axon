@@ -2866,6 +2866,11 @@ export function initAethergateFoundersLine(ctx) {{
       _mountZoneGlb('catacomb_iron_brazier_3d.glb', 4.5, 0, -3, 2.2, 0, streamedZoneGroup, myEpoch);
       _mountZoneGlb('catacomb_iron_brazier_3d.glb', -7.0, 0, -20, 2.4, 0, streamedZoneGroup, myEpoch);
       _mountZoneGlb('catacomb_iron_brazier_3d.glb', 7.0, 0, -20, 2.4, 0, streamedZoneGroup, myEpoch);
+      // Outer ridge fortress perimeter silhouettes (zero bare flat horizon edges!)
+      _mountZoneGlb('fantasy_watchtower_3d.glb', -31, 0, -24, 15.0, 0.35, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('fantasy_watchtower_3d.glb', 31, 0, -24, 15.0, -0.35, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('fantasy_stone_arch_3d.glb', -26, 0, -12, 8.2, 0.4, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('fantasy_stone_arch_3d.glb', 26, 0, -12, 8.2, -0.4, streamedZoneGroup, myEpoch);
     }} else if (zoneId === 'zone_4_highgate_citadel') {{
       const skyDome4 = new THREE.Mesh(_zSkyGeo, _zSharedMats.skyTwilight);
       streamedZoneGroup.add(skyDome4);
@@ -2895,6 +2900,13 @@ export function initAethergateFoundersLine(ctx) {{
       _mountZoneGlb('chapel-portico-01.glb', 17, 0, -20, 10.5, -0.55, streamedZoneGroup, myEpoch);
       _mountZoneGlb('fantasy_watchtower_3d.glb', -22, 0, -38, 15.0, 0.2, streamedZoneGroup, myEpoch);
       _mountZoneGlb('fantasy_watchtower_3d.glb', 22, 0, -38, 15.0, -0.2, streamedZoneGroup, myEpoch);
+      // Grand Senate outer curtain wall & spire silhouettes framing full horizon
+      _mountZoneGlb('chapel-portico-01.glb', -30, 0, -16, 11.8, 0.45, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('chapel-portico-01.glb', 30, 0, -16, 11.8, -0.45, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('aethergate_frontier_grand_archway.glb', -28, 0, -30, 11.5, 0.3, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('aethergate_frontier_grand_archway.glb', 28, 0, -30, 11.5, -0.3, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('aethergate_frontier_lantern_shrine.glb', -14.5, 0, -8, 4.4, 0.2, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('aethergate_frontier_lantern_shrine.glb', 14.5, 0, -8, 4.4, -0.2, streamedZoneGroup, myEpoch);
     }}
     const _regStreamed = (obj) => {{ streamedZoneGroup.add(obj); streamedInteractives.push(obj); interactives.push(obj); }};
     // Clickable return-to-valley Zone Gate
