@@ -189,7 +189,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "companion_assist_label": "Echo-9 Full-Harbor Firewall Breach",
                 "telegraph_tell": "Reactor chest vents violet plasma before blackout shock-slam",
                 "phase2_tell": "Holographic decoy clones flank from upper neon gantries",
-                "phase3_tell": "Three violet holo-silhouettes triangulate a blackout shock-slam from the upper gantries — shatter the lead blade with a clean parry before reactor detonation!",
+                "phase3_tell": "Three violet holo-silhouettes converge from the upper gantries while Echo-9 slows the lead blade telemetry — deflect the highlighted strike cleanly to shatter the core.",
                 "phase_transition_callout": "Korrath's reactor shutters snap shut as three violet holo-silhouettes drop silently from the rain-slick gantries!",
                 "counter_move": "heavy_strike", "phase2_counter_move": "dodge", "phase3_counter_move": "parry", "resist_move": "light_combo",
                 "counter_mult": 2.15, "counter_hit_stop_ms": 95, "counter_effect": "CORE_MELTDOWN",
@@ -964,7 +964,7 @@ class CampaignRuntimeStore:
                     "credibility_strikes_remaining": cred_strikes,
                     "mechanical_fallout": mechanical_fallout,
                     "ambient_audio_shift": "Helix searchlight klaxons sweep Pier 4 while dockside noodle stalls and clinic shutters slam down." if world_id == "neon_harbor" else "",
-                    "forensic_hint": "Cross-check Substation-4 meter timestamps against Vance or Kuro before making an accusation." if world_id == "neon_harbor" else "",
+                    "forensic_hint": "Kuro slides a rain-smudged Pier 4 transformer receipt across the lacquered counter — the 03:00 voltage drop is circled in red grease pencil, pointing silently toward Substation-4." if world_id == "neon_harbor" else "",
                     "detective_recovery_hint": hint_map.get(world_id, "Check your field journal clues before confronting this suspect."),
                     "narrative_fallout": fallout_map.get(world_id, "Bystanders grow skeptical and withhold a local rumor until you substantiate your claim."),
                     "confrontation_note": f"{figure_id} waves {clue_id} aside: 'That proves nothing against me — check your notes before accusing.' (-1 Leverage)",
@@ -1019,6 +1019,16 @@ class CampaignRuntimeStore:
                 }
             st["committed_split"] = path
             st["world_scar"] = sp["scar_summary"]
+            mechanical_scar_impact = ""
+            if world_id == "neon_harbor":
+                if path == "path_a_power_pier4":
+                    st["pier4_vendor_surcharge_pct"] = 0
+                    st["helix_patrol_posture"] = "armored_bounty_drones_on_skybridge"
+                    mechanical_scar_impact = "Dr. Sera provides free clinic stims on Pier 4 while Helix deploys armored bounty patrols across the Skybridge Overpass."
+                elif path == "path_b_helix_truce":
+                    st["pier4_vendor_surcharge_pct"] = 35
+                    st["helix_patrol_posture"] = "corporate_toll_gates_on_pier4"
+                    mechanical_scar_impact = "Helix meter-surcharges raise Pier 4 shop prices +35% and lock clinic gates while upper Skybridge patrols stand down."
             self._save(st)
         cinematics = {
             "neon_harbor": {
@@ -1056,6 +1066,7 @@ class CampaignRuntimeStore:
             "ok": True, "committed_split": path, "label": sp["label"],
             "world_scar": sp["scar_summary"], "world_delta": sp["world_delta"],
             "world_scar_cinematic": cinematics.get(world_id, {"visual_mutation": sp["scar_summary"], "audio_shift": "ambient_layer_shifted", "live_scene_beat": "Real-time scene scar applied."}),
+            "mechanical_scar_impact": mechanical_scar_impact,
         }
 
     def trigger_endgame(self, world_id: str, player_id: str) -> dict[str, Any]:
@@ -1358,6 +1369,15 @@ class CampaignRuntimeStore:
                         "installed_magbike_mods": mods,
                         "upgrade_beat": f"Bolted {mod_id} onto your Mag-Bike in Pier 4 and locked in the branching {route} with immediate Act I Mag-Rail access across all 3 stacked harbor altitudes!",
                     }
+                if op == "pier4_lantern_vigil":
+                    if "pier4_lantern_vigil" not in st["completed_challenges"]:
+                        st["completed_challenges"].append("pier4_lantern_vigil")
+                    self._save(st)
+                    return {
+                        "ok": True,
+                        "emotional_breather": True,
+                        "vigil_beat": "Sat in quiet rain on Pier 4 with Kai Sato and Kuro painting paper memorial lanterns for the blackout clinic — zero combat timers, letting the weight of the district breathe before the Skybridge split.",
+                    }
                 if op == "skybridge_express_transit":
                     if "skybridge_magrail_express" not in st.setdefault("completed_challenges", []):
                         st["completed_challenges"].append("skybridge_magrail_express")
@@ -1378,9 +1398,10 @@ class CampaignRuntimeStore:
                             "chase_complete": False,
                             "chase_failed": True,
                             "chassis_integrity_pct": 38,
-                            "forced_detour": "Wet-Market Street Ambush",
+                            "forced_detour": "Underdock Smuggler Alley (Organic Low-Road Escape)",
                             "helix_alert_level": st["helix_alert_level"],
-                            "kinetic_beat": "Clipped a Helix shock-barricade at 240 km/h — thruster coils blew out, dumping you into a rain-slick Wet-Market drone ambush where you must fight clear before retrying the skybridge!",
+                            "organic_recovery_branch": "Underdock Smuggler Alley (Miko EMP Assist)",
+                            "kinetic_beat": "Skidded off the Skybridge ramp into the glowing Underdock Smuggler Alley — Miko drops a live EMP canister from her balcony so you blast past pursuit drones and stay in the chase along an alternate street-level route without a hard reset!",
                         }
                     boost_time = 42.0 - (3.5 if "blackout_override_daemon" in st.get("net_breach_daemons", []) else 0.0)
                     drift_time = 28.0 - (2.0 if "searchlight_blind_daemon" in st.get("net_breach_daemons", []) else 0.0)
@@ -2051,6 +2072,26 @@ def run_self_test() -> dict[str, Any]:
             )
         finally:
             st.close()
+        # Wave 26: Neon Harbor narrative & pacing polish
+        with tempfile.TemporaryDirectory() as td26:
+            st = CampaignRuntimeStore(Path(td26) / "campaigns26.sqlite3")
+            try:
+                # (a) lantern vigil emotional breather
+                vigil = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p26", "action": "signature_activity", "op": "pier4_lantern_vigil"}, st)
+                # (b) commit_split mechanical scar — and verify persisted state survives reload
+                split_r = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p26", "action": "commit_split", "path": "path_a_power_pier4"}, st)
+                persisted = st.get_state("neon_harbor", "p26")
+                persisted_ok = persisted["state"].get("pier4_vendor_surcharge_pct") == 0 and persisted["state"].get("helix_patrol_posture") == "armored_bounty_drones_on_skybridge"
+                # (c) missed_dodge organic recovery
+                miss_r = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p26", "action": "signature_activity", "op": "hoverbike_skybridge_chase", "target_id": "missed_dodge"}, st)
+                checks["wave26_neon_harbor_blockbuster_ok"] = bool(
+                    vigil.get("emotional_breather") is True
+                    and split_r.get("ok") and bool(split_r.get("mechanical_scar_impact"))
+                    and persisted_ok
+                    and miss_r.get("organic_recovery_branch")
+                )
+            finally:
+                st.close()
     ok = all(checks.values())
     return {"schema": SCHEMA, "self_test_pass": ok, "WrongAcc": 0 if ok else 1, "checks": checks}
 
