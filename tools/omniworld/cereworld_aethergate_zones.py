@@ -457,6 +457,105 @@ ZONE_CLUES_MAP: dict[str, list[dict[str, Any]]] = {
     ],
 }
 
+BOSS_TACTICAL_PROFILES: dict[str, dict[str, str]] = {
+    "boss_toll_enforcer": {
+        "signature_mechanic": "wind_up_slash",
+        "telegraph_tell": "Lifts blade overhead with a 0.4s wind-up glint",
+        "counter_move": "parry",
+        "resist_move": "dodge",
+        "phase2_tell": "Frenzy combo after 50% HP — 3-hit chain",
+        "tactical_hint": "Watch the overhead glint; parry on the swing, not before it.",
+    },
+    "boss_sluice_automaton": {
+        "signature_mechanic": "gear_grind",
+        "telegraph_tell": "Gear teeth lock and grind before a heavy slam",
+        "counter_move": "heavy_strike",
+        "resist_move": "light_combo",
+        "phase2_tell": "Vent steam releases and slows player by 30% for 3s",
+        "tactical_hint": "Heavy strike breaks the gear lock; light combos are absorbed by armor.",
+    },
+    "boss_obsidian_drake": {
+        "signature_mechanic": "obsidian_breath",
+        "telegraph_tell": "Inhalation sweep — throat glows crimson 0.6s before cone attack",
+        "counter_move": "dodge",
+        "resist_move": "heavy_strike",
+        "phase2_tell": "Wing-spread AoE shockwave when below 30% HP",
+        "tactical_hint": "Dodge sideways during the glow; heavy strikes bounce off obsidian scales.",
+    },
+    "boss_z2_lock_leviathan": {
+        "signature_mechanic": "sluice_submerge",
+        "telegraph_tell": "Rears out of water with a splash tell 0.5s before charge",
+        "counter_move": "parry",
+        "resist_move": "dodge",
+        "phase2_tell": "Bronze carapace cracks — invulnerable until shell breaks",
+        "tactical_hint": "Parry the charge; dodging fails because the leviathan tracks your position.",
+    },
+    "boss_z2_siphon_saboteur": {
+        "signature_mechanic": "steam_valve_rush",
+        "telegraph_tell": "Pressurized valve hisses 0.3s before a dash rush",
+        "counter_move": "parry",
+        "resist_move": "sable_hammer_q",
+        "phase2_tell": "Mask shatters at 40% HP — enters unblocked rage phase",
+        "tactical_hint": "Parry the dash; Sable Hammer Q is blocked by the steam shield.",
+    },
+    "boss_z2_aquifer_wyrm": {
+        "signature_mechanic": "boiling_vent",
+        "telegraph_tell": "Water boils and bubbles upward 0.7s before jaw strike",
+        "counter_move": "heavy_strike",
+        "resist_move": "light_combo",
+        "phase2_tell": "Violet water floods the pier — safe zone shrinks by 50%",
+        "tactical_hint": "Heavy strike to the jaw during the boil; light combos are deflected by water pressure.",
+    },
+    "boss_z3_quarry_golem": {
+        "signature_mechanic": "basalt_knee_pin",
+        "telegraph_tell": "Knee piston extends and locks 0.5s before ground slam",
+        "counter_move": "sable_hammer_q",
+        "resist_move": "dodge",
+        "phase2_tell": "Basalt armor plate cracks at 50% HP — exposed joints",
+        "tactical_hint": "Sable Hammer Q cracks the knee pin; dodging wastes stamina without interrupting.",
+    },
+    "boss_z3_marauder_chief": {
+        "signature_mechanic": "horn_shockwave",
+        "telegraph_tell": "Horn blasts a 360° shockwave — player is staggered if in range",
+        "counter_move": "dodge",
+        "resist_move": "parry",
+        "phase2_tell": "Reloads after 3 horn blasts — invulnerable for 1.2s during reload",
+        "tactical_hint": "Dodge out of shockwave range; parrying cannot block the horn blast.",
+    },
+    "boss_z3_ember_matriarch": {
+        "signature_mechanic": "ash_updraft",
+        "telegraph_tell": "Wings spread and ash updrafts rise 0.8s before ignition",
+        "counter_move": "dodge",
+        "resist_move": "heavy_strike",
+        "phase2_tell": "Caldera rim ignites at 50% HP — ground becomes lava damage zone",
+        "tactical_hint": "Dodge across the caldera rim during updrafts; heavy strikes miss the airborne matriarch.",
+    },
+    "boss_z4_clockwork_judge": {
+        "signature_mechanic": "gilded_counterweight",
+        "telegraph_tell": "Scales tip on fulcrum 0.4s before the judgement slam",
+        "counter_move": "sable_hammer_q",
+        "resist_move": "light_combo",
+        "phase2_tell": "Left arm shatters at 50% HP — tip reverses and slam arcs wider",
+        "tactical_hint": "Sable Hammer Q shatters the left arm; light combos are deflected by the counterweight.",
+    },
+    "boss_z4_rift_archivist": {
+        "signature_mechanic": "resonance_ring_pulse",
+        "telegraph_tell": "Golden pendulum arc draws a resonance ring 0.6s before pulse",
+        "counter_move": "parry",
+        "resist_move": "sable_hammer_q",
+        "phase2_tell": "Archivist teleports behind player at 40% HP — invulnerable for 0.8s",
+        "tactical_hint": "Step inside the golden arc to parry; Sable Hammer Q is absorbed by the resonance field.",
+    },
+    "boss_z4_founders_archon": {
+        "signature_mechanic": "spire_cleave",
+        "telegraph_tell": "Spire beam charges to full 1.0s before a devastating cleave",
+        "counter_move": "parry",
+        "resist_move": "heavy_strike",
+        "phase2_tell": "Founders' oath echoes — all damage halved until the oath is broken",
+        "tactical_hint": "Parry the spire cleave at the last frame; heavy strikes are absorbed by the oath barrier.",
+    },
+}
+
 ZONE_BOSSES_MAP: dict[str, list[dict[str, Any]]] = {
     "zone_1_valley": [{**b, "zone_id": "zone_1_valley"} for b in ACT1_BOSS_ROSTER],
     "zone_2_sunken_cisterns": [
@@ -982,6 +1081,15 @@ class ZoneCampaignStore:
                     "defeated": False,
                 }
             mult = 2.0 if (cur["staggered_window"] and mv in ("finisher", "heavy_strike")) else 1.0
+            tactical_profile = BOSS_TACTICAL_PROFILES.get(boss_id, {})
+            counter_bonus = (mv == tactical_profile.get("counter_move", "")) and bool(tactical_profile)
+            resisted = (mv == tactical_profile.get("resist_move", "")) and bool(tactical_profile)
+            if counter_bonus:
+                mult *= 1.65
+            if resisted:
+                mult *= 0.55
+            if counter_bonus:
+                hit_stop_ms = 65
             dmg = max(12, int(round(cur["max_hp"] * dmg_frac * mult)))
             cur["hp"] = max(0, cur["hp"] - dmg)
             cur["turns"] += 1
@@ -994,6 +1102,8 @@ class ZoneCampaignStore:
                 cur["staggered_window"] = False
             else:
                 scaled_stag = max(stag_add, int(round(cur["stagger_max"] * (stag_add / 100.0))))
+                if counter_bonus:
+                    scaled_stag = int(round(scaled_stag * 1.5))
                 cur["stagger"] = min(cur["stagger_max"], cur["stagger"] + scaled_stag)
                 if cur["stagger"] >= cur["stagger_max"]:
                     cur["staggered_window"] = True
@@ -1013,6 +1123,22 @@ class ZoneCampaignStore:
                 if mv == "sable_hammer_q"
                 else boss["sable_callout"]
             )
+            phase_tell = ""
+            if tactical_profile and cur["max_phases"] >= 3:
+                tell_idx = (cur["turns"] // 3) % 3
+                phase_tells = [
+                    tactical_profile.get("telegraph_tell", ""),
+                    tactical_profile.get("phase2_tell", ""),
+                    tactical_profile.get("tactical_hint", ""),
+                ]
+                phase_tell = phase_tells[tell_idx] if tell_idx < len(phase_tells) else phase_tells[0]
+            elif tactical_profile:
+                phase_tell = tactical_profile.get("telegraph_tell", "")
+            tactical_feedback = (
+                f"COUNTER: {tactical_profile.get('counter_move', '')} — 1.65x damage!" if counter_bonus else
+                f"RESISTED: {tactical_profile.get('resist_move', '')} — glancing blow" if resisted else
+                f"{phase_tell}" if phase_tell else ""
+            )
             return {
                 "ok": True,
                 "move": mv,
@@ -1021,6 +1147,11 @@ class ZoneCampaignStore:
                 "sable_callout": sable_line,
                 "combat": cur,
                 "defeated_count": len(st["defeated_zone_bosses"]),
+                "active_tell": phase_tell,
+                "counter_move": tactical_profile.get("counter_move", ""),
+                "counter_bonus_triggered": counter_bonus,
+                "resisted": resisted,
+                "tactical_feedback": tactical_feedback,
             }
 
 

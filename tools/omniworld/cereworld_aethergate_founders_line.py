@@ -2460,6 +2460,7 @@ export function initAethergateFoundersLine(ctx) {{
       <div id="flNpcOut" style="padding:10px;border-radius:8px;background:rgba(255,255,255,0.05);min-height:90px;">Select any Principal or Pivot NPC to talk live via CereLegends + GPU-0 LoRA v2 (p_contra=0).</div>
       <div style="margin-top:10px;padding:10px;border-radius:8px;background:rgba(212,175,95,0.08);border:1px solid rgba(212,175,95,0.3);">
         <strong>Present Discovered Evidence</strong>
+        <div style="font-size:11px;color:#fbbf24;margin-top:3px;">⚠️ Warning: Wrong accusations cost -1 Court Leverage — check each clue provenance in your Journal first.</div>
         <div style="display:flex;gap:8px;margin-top:6px;flex-wrap:wrap;">
           <select id="flEvFigure" style="flex:1;padding:5px;background:#162030;color:#fff;border:1px solid rgba(255,255,255,0.2);border-radius:5px;">
             ${{EVIDENCE_RULES.map(r => `<option value="${{r.figure_id}}::${{r.clue_id}}">${{r.figure_id}} · ${{r.clue_id}}</option>`).join('')}}
@@ -2627,7 +2628,7 @@ export function initAethergateFoundersLine(ctx) {{
       const stagPct = Math.round((c.stagger / Math.max(1, c.stagger_max)) * 100);
       bossHud.textContent = c.defeated
         ? `🏆 DEFEATED: ${{c.name}} (${{c.turns}} turns, ${{c.sable_hammers}} Sable Hammers)`
-        : `⚔️ ${{c.name}} [Phase ${{c.phase}}/${{c.max_phases}}] · HP ${{c.hp}}/${{c.max_hp}} · Stagger ${{stagPct}}%${{c.staggered_window ? ' · ⚡ STAGGERED 2.0× FINISHER!' : ''}}`;
+        : `⚔️ ${{c.name}} [Phase ${{c.phase}}/${{c.max_phases}}] · HP ${{c.hp}}/${{c.max_hp}} · Stagger ${{stagPct}}%${{c.staggered_window ? ' · ⚡ STAGGERED 2.0× FINISHER!' : ''}}${{res.tactical_feedback ? ' · ' + res.tactical_feedback : ''}}`;
       if (res.sable_callout && (move === 'sable_hammer_q' || c.staggered_window || c.defeated)) {{
         showVisualSoundRadar(`⚔️ ${{c.name}}: ${{res.sable_callout}}`, !c.defeated);
       }}
@@ -2664,16 +2665,36 @@ export function initAethergateFoundersLine(ctx) {{
   fetchZoneAtlas();
 
   // Shared reusable materials & geometries for zero-hitch (<20ms) 4-Zone streaming!
+  const _zPbrTexLoader = new THREE.TextureLoader();
+  const _zPbrTex = {{}};
+  function _zLoadTex(url, isColor, repX, repY) {{
+    const t = _zPbrTexLoader.load(url);
+    t.wrapS = THREE.RepeatWrapping; t.wrapT = THREE.RepeatWrapping;
+    t.repeat.set(repX || 1, repY || 1);
+    if (isColor) t.colorSpace = THREE.SRGBColorSpace;
+    return t;
+  }}
+  _zPbrTex.stoneAlbedo = _zLoadTex('/v1/media/files/pbr_stone_albedo_opt.jpg', true, 36, 36);
+  _zPbrTex.stoneNormal = _zLoadTex('/v1/media/files/pbr_stone_normal.jpg', false, 36, 36);
+  _zPbrTex.stoneRough  = _zLoadTex('/v1/media/files/pbr_stone_rough.jpg', false, 36, 36);
+  _zPbrTex.ruinAlbedo  = _zLoadTex('/v1/media/files/pbr_ruin_wall_albedo_opt.jpg', true, 32, 32);
+  _zPbrTex.ruinNormal  = _zLoadTex('/v1/media/files/pbr_ruin_wall_normal.jpg', false, 32, 32);
+  _zPbrTex.ruinRough   = _zLoadTex('/v1/media/files/pbr_ruin_wall_rough.jpg', false, 32, 32);
+  _zPbrTex.waterNorm   = _zLoadTex('/v1/media/files/pbr_water_normal.jpg', false, 3, 32);
+  _zPbrTex.skyTwilight = _zLoadTex('/v1/media/files/sky_sanctum_twilight_opt.jpg', true, 1, 1);
+  _zPbrTex.skyVolcanic = _zLoadTex('/v1/media/files/sky_obsidian_volcanic_opt.jpg', true, 1, 1);
   const _zSharedMats = {{
-    vault: new THREE.MeshStandardMaterial({{ color: 0x3b5262, roughness: 0.84 }}),
-    cisternFloor: new THREE.MeshStandardMaterial({{ color: 0x16242d, roughness: 0.72, metalness: 0.18 }}),
-    river: new THREE.MeshStandardMaterial({{ color: 0x7b3fff, emissive: 0x5c2ad6, emissiveIntensity: 1.05, roughness: 0.12, transparent: true, opacity: 0.90 }}),
-    basalt: new THREE.MeshStandardMaterial({{ color: 0x3d3837, roughness: 0.92 }}),
-    ridgeFloor: new THREE.MeshStandardMaterial({{ color: 0x2c2725, roughness: 0.94 }}),
+    skyTwilight: new THREE.MeshBasicMaterial({{ map: _zPbrTex.skyTwilight, side: THREE.BackSide, fog: false }}),
+    skyVolcanic: new THREE.MeshBasicMaterial({{ map: _zPbrTex.skyVolcanic, side: THREE.BackSide, fog: false }}),
+    vault: new THREE.MeshStandardMaterial({{ color: 0x6e8599, roughness: 0.78, map: _zPbrTex.stoneAlbedo, normalMap: _zPbrTex.stoneNormal, roughnessMap: _zPbrTex.stoneRough }}),
+    cisternFloor: new THREE.MeshStandardMaterial({{ color: 0x566c7a, roughness: 0.68, metalness: 0.16, map: _zPbrTex.stoneAlbedo, normalMap: _zPbrTex.stoneNormal, roughnessMap: _zPbrTex.stoneRough }}),
+    river: new THREE.MeshStandardMaterial({{ color: 0x7b3fff, emissive: 0x5c2ad6, emissiveIntensity: 1.05, roughness: 0.12, transparent: true, opacity: 0.90, normalMap: _zPbrTex.waterNorm }}),
+    basalt: new THREE.MeshStandardMaterial({{ color: 0x6b5f58, roughness: 0.88, map: _zPbrTex.ruinAlbedo, normalMap: _zPbrTex.ruinNormal, roughnessMap: _zPbrTex.ruinRough }}),
+    ridgeFloor: new THREE.MeshStandardMaterial({{ color: 0x7a685b, roughness: 0.88, map: _zPbrTex.ruinAlbedo, normalMap: _zPbrTex.ruinNormal, roughnessMap: _zPbrTex.ruinRough }}),
     snow: new THREE.MeshStandardMaterial({{ color: 0xe6eef5, roughness: 0.82 }}),
     ember: new THREE.MeshStandardMaterial({{ color: 0xff5a1f, emissive: 0xe84118, emissiveIntensity: 1.5 }}),
-    marble: new THREE.MeshStandardMaterial({{ color: 0xe6dcc8, roughness: 0.48, metalness: 0.14 }}),
-    citadelFloor: new THREE.MeshStandardMaterial({{ color: 0x3c344d, roughness: 0.62, metalness: 0.16 }}),
+    marble: new THREE.MeshStandardMaterial({{ color: 0xe6dcc8, roughness: 0.48, metalness: 0.14, map: _zPbrTex.stoneAlbedo, normalMap: _zPbrTex.stoneNormal, roughnessMap: _zPbrTex.stoneRough }}),
+    citadelFloor: new THREE.MeshStandardMaterial({{ color: 0xb0a18a, roughness: 0.62, metalness: 0.12, map: _zPbrTex.stoneAlbedo, normalMap: _zPbrTex.stoneNormal, roughnessMap: _zPbrTex.stoneRough }}),
     gold: new THREE.MeshStandardMaterial({{ color: 0xd4af5f, emissive: 0x8a6418, emissiveIntensity: 0.65, roughness: 0.22, metalness: 0.88 }}),
     beam: new THREE.MeshStandardMaterial({{ color: 0x67e8f9, emissive: 0x22d3ee, emissiveIntensity: 1.6, transparent: true, opacity: 0.62 }}),
     gate: new THREE.MeshStandardMaterial({{ color: 0x74c0fc, emissive: 0x339af0, emissiveIntensity: 0.8 }}),
@@ -2683,6 +2704,7 @@ export function initAethergateFoundersLine(ctx) {{
     boss: new THREE.MeshStandardMaterial({{ color: 0xb91c1c, emissive: 0x7f1d1d, emissiveIntensity: 0.85 }}),
     npc: new THREE.MeshStandardMaterial({{ color: 0xeab308, emissive: 0x713f12, emissiveIntensity: 0.45 }}),
   }};
+  const _zSkyGeo = new THREE.SphereGeometry(280, 24, 16);
   const _zSharedGeos = {{
     zoneFloor: new THREE.PlaneGeometry(460, 460),
     river: new THREE.BoxGeometry(9.5, 0.25, 220),
@@ -2790,83 +2812,89 @@ export function initAethergateFoundersLine(ctx) {{
     _toggleZone1Surface(false);
     aqueductGroup.visible = false;
     if (zoneId === 'zone_2_sunken_cisterns') {{
+      const skyDome = new THREE.Mesh(_zSkyGeo, _zSharedMats.skyTwilight);
+      streamedZoneGroup.add(skyDome);
+      scene.fog = new THREE.FogExp2(0x142230, 0.0042);
       const flr = new THREE.Mesh(_zSharedGeos.zoneFloor, _zSharedMats.cisternFloor);
       flr.position.y = -0.05;
       streamedZoneGroup.add(flr);
       const river = new THREE.Mesh(_zSharedGeos.river, _zSharedMats.river);
       river.position.set(0, 0.08, -45);
       streamedZoneGroup.add(river);
-      for (let i = 0; i < 10; i++) {{
-        const zpos = 18 - i * 14;
-        const arch = new THREE.Mesh(_zSharedGeos.arch, _zSharedMats.vault);
-        arch.position.set(0, 0.5, zpos);
-        const pL = new THREE.Mesh(_zSharedGeos.pier, _zSharedMats.vault); pL.position.set(-10.2, 6, zpos);
-        const pR = new THREE.Mesh(_zSharedGeos.pier, _zSharedMats.vault); pR.position.set(10.2, 6, zpos);
-        streamedZoneGroup.add(arch, pL, pR);
-      }}
       const l1 = new THREE.PointLight(0x8f5cff, 4.2, 95); l1.position.set(0, 7.5, -14);
-      const l2 = new THREE.PointLight(0x22d3ee, 3.2, 110); l2.position.set(0, 8.5, -52);
-      streamedZoneGroup.add(l1, l2);
-      // Real sculpted GLBs right inside the Zone 2 subterranean arrival vista!
-      _mountZoneGlb('catacomb_ruined_arch_3d.glb', 0, 0, -14, 7.2, 0, streamedZoneGroup, myEpoch);
-      _mountZoneGlb('catacomb_gothic_pillar_3d.glb', -7.5, 0, -8, 6.2, 0.2, streamedZoneGroup, myEpoch);
-      _mountZoneGlb('catacomb_gothic_pillar_3d.glb', 7.5, 0, -8, 6.2, -0.2, streamedZoneGroup, myEpoch);
-      _mountZoneGlb('catacomb_iron_brazier_3d.glb', -5.2, 0, -2, 2.2, 0, streamedZoneGroup, myEpoch);
-      _mountZoneGlb('catacomb_iron_brazier_3d.glb', 5.2, 0, -2, 2.2, 0, streamedZoneGroup, myEpoch);
-      _mountZoneGlb('catacomb_altar_3d.glb', 0, 0, -28, 3.6, 0, streamedZoneGroup, myEpoch);
-      _mountZoneGlb('cedar_river_skiff.glb', 3.4, 0.15, -6, 1.35, 0.4, streamedZoneGroup, myEpoch);
+      const l2 = new THREE.PointLight(0x22d3ee, 3.4, 110); l2.position.set(0, 8.5, -52);
+      const warmBrazier = new THREE.PointLight(0xffb454, 3.8, 70); warmBrazier.position.set(0, 5.5, -8);
+      const cistHemi = new THREE.HemisphereLight(0x93c5fd, 0x263547, 1.35);
+      streamedZoneGroup.add(l1, l2, warmBrazier, cistHemi);
+      // Real sculpted GLB gothic subterranean aqueduct colonnade
+      _mountZoneGlb('catacomb_ruined_arch_3d.glb', 0, 0, -14, 7.6, 0, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('catacomb_ruined_arch_3d.glb', 0, 0, -34, 8.0, 0, streamedZoneGroup, myEpoch);
+      for (let i = 0; i < 4; i++) {{
+        const zp = -4 - i * 11;
+        _mountZoneGlb('catacomb_gothic_pillar_3d.glb', -7.2, 0, zp, 7.0, 0.15, streamedZoneGroup, myEpoch);
+        _mountZoneGlb('catacomb_gothic_pillar_3d.glb', 7.2, 0, zp, 7.0, -0.15, streamedZoneGroup, myEpoch);
+      }}
+      _mountZoneGlb('catacomb_iron_brazier_3d.glb', -5.2, 0, -2, 2.3, 0, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('catacomb_iron_brazier_3d.glb', 5.2, 0, -2, 2.3, 0, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('catacomb_iron_brazier_3d.glb', -5.6, 0, -18, 2.3, 0, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('catacomb_iron_brazier_3d.glb', 5.6, 0, -18, 2.3, 0, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('catacomb_altar_3d.glb', 0, 0, -24, 3.8, 0, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('cedar_river_skiff.glb', 3.4, 0.15, -6, 1.4, 0.4, streamedZoneGroup, myEpoch);
     }} else if (zoneId === 'zone_3_ashen_ridge') {{
+      const skyDome3 = new THREE.Mesh(_zSkyGeo, _zSharedMats.skyVolcanic);
+      streamedZoneGroup.add(skyDome3);
+      scene.fog = new THREE.FogExp2(0x3a1c12, 0.0036);
       const flr = new THREE.Mesh(_zSharedGeos.zoneFloor, _zSharedMats.ridgeFloor);
       flr.position.y = -0.05;
       streamedZoneGroup.add(flr);
-      for (let i = 0; i < 5; i++) {{
-        const tx = -36 + i * 18;
-        const tz = -22 - (i % 2) * 14;
-        const tw = new THREE.Mesh(_zSharedGeos.tower, _zSharedMats.basalt);
-        tw.position.set(tx, 7.5, tz);
-        const cap = new THREE.Mesh(_zSharedGeos.snowCap, _zSharedMats.snow);
-        cap.position.set(tx, 16.4, tz);
-        streamedZoneGroup.add(tw, cap);
-      }}
-      for (let k = 0; k < 4; k++) {{
-        const pk = new THREE.Mesh(_zSharedGeos.peak, k % 2 === 0 ? _zSharedMats.basalt : _zSharedMats.snow);
-        pk.position.set(-54 + k * 36, 20, -76 - (k % 2) * 16);
-        streamedZoneGroup.add(pk);
-      }}
       const caldera = new THREE.Mesh(_zSharedGeos.caldera, _zSharedMats.ember);
       caldera.rotation.x = Math.PI / 2;
-      caldera.position.set(0, 0.7, -42);
-      const lavaLight = new THREE.PointLight(0xff5a1f, 4.5, 120); lavaLight.position.set(0, 10, -40);
-      streamedZoneGroup.add(caldera, lavaLight);
-      // Real sculpted GLBs right inside the Zone 3 highland arrival vista!
-      _mountZoneGlb('fantasy_watchtower_3d.glb', -11, 0, -14, 11.5, 0.3, streamedZoneGroup, myEpoch);
-      _mountZoneGlb('fantasy_watchtower_3d.glb', 11, 0, -16, 11.5, -0.35, streamedZoneGroup, myEpoch);
-      _mountZoneGlb('fantasy_stone_arch_3d.glb', 0, 0, -10, 6.8, 0, streamedZoneGroup, myEpoch);
-      _mountZoneGlb('fantasy_village_cottage_3d.glb', -15, 0, -4, 5.6, 0.55, streamedZoneGroup, myEpoch);
+      caldera.position.set(0, 0.45, -36);
+      const lavaLight = new THREE.PointLight(0xff6b2b, 5.0, 120); lavaLight.position.set(0, 10, -34);
+      const ridgeHemi = new THREE.HemisphereLight(0xfdba74, 0x3b2620, 1.55);
+      streamedZoneGroup.add(caldera, lavaLight, ridgeHemi);
+      // 100% sculpted highland fortress & caldera vista (zero primitive cones!)
+      _mountZoneGlb('fantasy_stone_arch_3d.glb', 0, 0, -11, 7.2, 0, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('aethergate_frontier_grand_archway.glb', 0, 0, -30, 11.2, 0, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('fantasy_watchtower_3d.glb', -11, 0, -14, 12.0, 0.28, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('fantasy_watchtower_3d.glb', 11, 0, -14, 12.0, -0.28, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('fantasy_watchtower_3d.glb', -20, 0, -32, 13.5, 0.2, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('fantasy_watchtower_3d.glb', 20, 0, -32, 13.5, -0.2, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('fantasy_village_cottage_3d.glb', -15, 0, -3, 5.8, 0.52, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('fantasy_village_cottage_3d.glb', 15, 0, -3, 5.8, -0.52, streamedZoneGroup, myEpoch);
       _mountZoneGlb('catacomb_iron_brazier_3d.glb', -4.5, 0, -3, 2.2, 0, streamedZoneGroup, myEpoch);
       _mountZoneGlb('catacomb_iron_brazier_3d.glb', 4.5, 0, -3, 2.2, 0, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('catacomb_iron_brazier_3d.glb', -7.0, 0, -20, 2.4, 0, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('catacomb_iron_brazier_3d.glb', 7.0, 0, -20, 2.4, 0, streamedZoneGroup, myEpoch);
     }} else if (zoneId === 'zone_4_highgate_citadel') {{
+      const skyDome4 = new THREE.Mesh(_zSkyGeo, _zSharedMats.skyTwilight);
+      streamedZoneGroup.add(skyDome4);
+      scene.fog = new THREE.FogExp2(0x2a2040, 0.0028);
       const flr = new THREE.Mesh(_zSharedGeos.zoneFloor, _zSharedMats.citadelFloor);
       flr.position.y = -0.05;
       streamedZoneGroup.add(flr);
-      for (let i = 0; i < 10; i++) {{
-        const zpos = 12 - i * 9;
-        const colL = new THREE.Mesh(_zSharedGeos.col, _zSharedMats.marble); colL.position.set(-12, 6.2, zpos);
-        const colR = new THREE.Mesh(_zSharedGeos.col, _zSharedMats.marble); colR.position.set(12, 6.2, zpos);
-        streamedZoneGroup.add(colL, colR);
+      const beam = new THREE.Mesh(_zSharedGeos.beam, _zSharedMats.beam); beam.position.set(0, 38, -46);
+      const goldLight = new THREE.PointLight(0xfde047, 4.6, 130); goldLight.position.set(0, 14, -18);
+      const goldenDir = new THREE.DirectionalLight(0xffe4a0, 2.4); goldenDir.position.set(16, 40, 28);
+      const warmHemi = new THREE.HemisphereLight(0xfef3c7, 0x4b425e, 1.75);
+      streamedZoneGroup.add(beam, goldLight, goldenDir, warmHemi);
+      // 100% sculpted Highgate Citadel Senate promenade (zero untextured cylinder columns!)
+      _mountZoneGlb('aethergate_frontier_grand_archway.glb', 0, 0, -10, 9.2, 0, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('aethergate_frontier_spire_tower.glb', 0, 0, -44, 28.0, 0, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('aethergate_frontier_sculpted_fountain.glb', 0, 0, -20, 4.4, 0, streamedZoneGroup, myEpoch);
+      for (let i = 0; i < 4; i++) {{
+        const zp = -2 - i * 10;
+        _mountZoneGlb('catacomb_gothic_pillar_3d.glb', -9.8, 0, zp, 8.2, 0.12, streamedZoneGroup, myEpoch);
+        _mountZoneGlb('catacomb_gothic_pillar_3d.glb', 9.8, 0, zp, 8.2, -0.12, streamedZoneGroup, myEpoch);
       }}
-      const dais = new THREE.Mesh(_zSharedGeos.dais, _zSharedMats.marble); dais.position.set(0, 0.7, -22);
-      const spireCrown = new THREE.Mesh(_zSharedGeos.spire, _zSharedMats.gold); spireCrown.position.set(0, 19, -56);
-      const beam = new THREE.Mesh(_zSharedGeos.beam, _zSharedMats.beam); beam.position.set(0, 38, -56);
-      const goldLight = new THREE.PointLight(0xfacc15, 4.4, 130); goldLight.position.set(0, 14, -24);
-      streamedZoneGroup.add(dais, spireCrown, beam, goldLight);
-      // Real sculpted GLBs right inside the Zone 4 Citadel arrival vista!
-      _mountZoneGlb('aethergate_frontier_grand_archway.glb', 0, 0, -8, 8.2, 0, streamedZoneGroup, myEpoch);
-      _mountZoneGlb('aethergate_frontier_spire_tower.glb', 0, 0, -48, 26.0, 0, streamedZoneGroup, myEpoch);
-      _mountZoneGlb('aethergate_frontier_sculpted_fountain.glb', 0, 0, -18, 3.8, 0, streamedZoneGroup, myEpoch);
-      _mountZoneGlb('aethergate_frontier_lantern_shrine.glb', -7.5, 0, -4, 3.6, 0.2, streamedZoneGroup, myEpoch);
-      _mountZoneGlb('aethergate_frontier_lantern_shrine.glb', 7.5, 0, -4, 3.6, -0.2, streamedZoneGroup, myEpoch);
-      _mountZoneGlb('chapel-portico-01.glb', -18, 0, -24, 9.5, 0.6, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('aethergate_frontier_lantern_shrine.glb', -6.4, 0, -3, 3.8, 0.25, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('aethergate_frontier_lantern_shrine.glb', 6.4, 0, -3, 3.8, -0.25, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('aethergate_frontier_lantern_shrine.glb', -6.8, 0, -16, 3.8, 0.25, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('aethergate_frontier_lantern_shrine.glb', 6.8, 0, -16, 3.8, -0.25, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('chapel-portico-01.glb', -17, 0, -20, 10.5, 0.55, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('chapel-portico-01.glb', 17, 0, -20, 10.5, -0.55, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('fantasy_watchtower_3d.glb', -22, 0, -38, 15.0, 0.2, streamedZoneGroup, myEpoch);
+      _mountZoneGlb('fantasy_watchtower_3d.glb', 22, 0, -38, 15.0, -0.2, streamedZoneGroup, myEpoch);
     }}
     const _regStreamed = (obj) => {{ streamedZoneGroup.add(obj); streamedInteractives.push(obj); interactives.push(obj); }};
     // Clickable return-to-valley Zone Gate
