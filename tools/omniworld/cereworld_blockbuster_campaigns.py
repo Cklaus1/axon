@@ -124,11 +124,13 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
             "path_a_power_pier4": {
                 "label": "Reroute Pier 4 Power to Sera's Clinic & Kuro's Row",
                 "scar_summary": "Helix Skybridge tolls stay permanently dark while Pier 4 docks glow with independent micro-grid power.",
+                "foreshadowed_stakes": "Foreshadowed clearly by Dr. Sera & Detective Vance before you choose: Pier 4 clinic stims stay free & independent, while Helix deploys armored bounty patrols across every Skybridge lane.",
                 "world_delta": {"pier4_prices_mult": 0.78, "skybridge_lights": "dark_scarred", "faction_favor": "harbor_syndicate"},
             },
             "path_b_helix_truce": {
                 "label": "Strike the Helix Grid Truce",
                 "scar_summary": "Upper skybridge towers blaze in neon perfection, but Pier 4 stalls pay permanent metered surcharges.",
+                "foreshadowed_stakes": "Foreshadowed clearly by Renzo Kade & Kuro before you choose: Upper Skybridge patrols stand down, while Pier 4 stalls pay a +35% metered surcharge and lower clinic gates lock under corporate tolls.",
                 "world_delta": {"pier4_prices_mult": 1.38, "skybridge_lights": "corporate_blazing", "faction_favor": "helix_grid"},
             },
         },
@@ -996,7 +998,7 @@ class CampaignRuntimeStore:
             "irreversible_warning": "PERMANENT WORLD CHOICE: Once committed, this decision cannot be undone and its scar persists through Endgame.",
             "already_committed": st.get("committed_split", ""),
             "choices": {
-                k: {"label": v["label"], "permanent_consequence": v["scar_summary"]}
+                k: {"label": v["label"], "permanent_consequence": v["scar_summary"], "foreshadowed_stakes": v.get("foreshadowed_stakes", "")}
                 for k, v in spec["splits"].items()
             },
         }
@@ -1315,9 +1317,9 @@ class CampaignRuntimeStore:
                 if op == "net_breach_puzzle":
                     seq = (target_id or "0x7A-0xE4-0x19").strip().upper()
                     node_table = {
-                        "0X7A-0XE4-0X19": ("substation4_relay", "blackout_override_daemon", "renzo_brownout_memo", "stealth_infiltration_synth", "hex_timing_matrix", "Substation-4 ICE cracked! Renzo Kade's brownout memo decrypted and Skybridge Enforcer shields weakened by 20%."),
-                        "7A-E4-19": ("substation4_relay", "blackout_override_daemon", "renzo_brownout_memo", "stealth_infiltration_synth", "hex_timing_matrix", "Substation-4 ICE cracked! Renzo Kade's brownout memo decrypted and Skybridge Enforcer shields weakened by 20%."),
-                        "SUBSTATION4_BREACH": ("substation4_relay", "blackout_override_daemon", "renzo_brownout_memo", "stealth_infiltration_synth", "hex_timing_matrix", "Substation-4 ICE cracked! Renzo Kade's brownout memo decrypted and Skybridge Enforcer shields weakened by 20%."),
+                        "0X7A-0XE4-0X19": ("substation4_relay", "blackout_override_daemon", "renzo_brownout_memo", "stealth_infiltration_synth", "spatial_packet_routing_node_graph", "Substation-4 ICE cracked! Renzo Kade's brownout memo decrypted and Skybridge Enforcer shields weakened by 20%."),
+                        "7A-E4-19": ("substation4_relay", "blackout_override_daemon", "renzo_brownout_memo", "stealth_infiltration_synth", "spatial_packet_routing_node_graph", "Substation-4 ICE cracked! Renzo Kade's brownout memo decrypted and Skybridge Enforcer shields weakened by 20%."),
+                        "SUBSTATION4_BREACH": ("substation4_relay", "blackout_override_daemon", "renzo_brownout_memo", "stealth_infiltration_synth", "spatial_packet_routing_node_graph", "Substation-4 ICE cracked! Renzo Kade's brownout memo decrypted and Skybridge Enforcer shields weakened by 20%."),
                         "0XB2-0X4F-0X9C": ("skybridge_uplink", "searchlight_blind_daemon", "helix_patrol_routes", "pursuit_bassline_drive", "searchlight_frequency_hijack", "Skybridge Uplink breached! Patrol searchlights blinded across overpass lanes for 90 seconds."),
                         "0XFF-0X3D-0XA1": ("helix_spire_core", "korrath_firewall_shred", "grid_master_override", "climax_overdrive_synth", "dual_firewall_reflection", "Helix Spire Core breached! Korrath's plasma shield phase drops by 25% at climax."),
                     }
@@ -2092,6 +2094,19 @@ def run_self_test() -> dict[str, Any]:
                 )
             finally:
                 st.close()
+    try:
+        st = CampaignRuntimeStore(db_path=":memory:")
+        preview = st.preview_split("neon_harbor", "p_wave28")
+        splits = preview.get("choices") or {}
+        foreshadow_ok = (
+            bool(splits.get("path_a_power_pier4", {}).get("foreshadowed_stakes"))
+            and bool(splits.get("path_b_helix_truce", {}).get("foreshadowed_stakes"))
+        )
+        nh_s4 = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p_wave28", "action": "signature_activity", "op": "net_breach_puzzle", "target_id": "0x7A-0xE4-0x19"}, st)
+        mech = ((nh_s4.get("result") or {}).get("hack_mechanic")) or nh_s4.get("hack_mechanic") or ""
+        checks["wave28_neon_harbor_final_ok"] = bool(foreshadow_ok and mech == "spatial_packet_routing_node_graph")
+    finally:
+        st.close()
     ok = all(checks.values())
     return {"schema": SCHEMA, "self_test_pass": ok, "WrongAcc": 0 if ok else 1, "checks": checks}
 
