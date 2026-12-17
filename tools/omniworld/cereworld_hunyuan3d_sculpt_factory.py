@@ -2472,8 +2472,12 @@ def build_sculpted_glbs(
         back_crop = None
 
         is_hum = sp["kind"] == "humanoid"
-        is_landmark = sp["kind"] == "landmark"
-        target_sz = float(sp["target_height"] if (is_hum or is_landmark) else sp["target_length"])
+        is_landmark = sp["kind"] in ("landmark", "prop")
+        target_sz = float(
+            sp.get("target_height", sp.get("target_length", 1.8))
+            if (is_hum or is_landmark)
+            else sp.get("target_length", sp.get("target_height", 1.8))
+        )
         arrays, joints, anims = project_uvs_and_autoskin(
             verts, faces, is_humanoid=is_hum, is_landmark=is_landmark, target_size=target_sz
         )
@@ -2660,8 +2664,12 @@ def repack_pbr_webp(media_dir: Path = DEFAULT_MEDIA_DIR, *, only_ids: list[str] 
         crop = _tight_crop_studio_rgb(studio_img)
 
         is_hum = sp["kind"] == "humanoid"
-        is_landmark = sp["kind"] == "landmark"
-        target_sz = float(sp["target_height"] if (is_hum or is_landmark) else sp["target_length"])
+        is_landmark = sp["kind"] in ("landmark", "prop")
+        target_sz = float(
+            sp.get("target_height", sp.get("target_length", 1.8))
+            if (is_hum or is_landmark)
+            else sp.get("target_length", sp.get("target_height", 1.8))
+        )
         arrays, joints, anims = project_uvs_and_autoskin(
             verts, faces, is_humanoid=is_hum, is_landmark=is_landmark, target_size=target_sz
         )
