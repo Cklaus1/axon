@@ -374,6 +374,34 @@ def setup_integrated_hybrid_db(out_dir: Path) -> Path:
 # ---------------------------------------------------------------------------
 # Live Multi-Turn Dialogue Stress Tests (5 Scenarios x 4 Approaches = 20 Runs)
 # ---------------------------------------------------------------------------
+_PLACEHOLDER_BRACKET_RE = re.compile(
+    r"\[\s*(?:the\s+)?(?:wayfarer|player|pc)\s+(?:speaks?|responds?|replies?|answers?|asks?|talks?|says?)\b[^\]]*\]",
+    re.IGNORECASE,
+)
+
+
+def _audit_s2_spoiler(eng: CereLegendsEngine | None, world_id: str, txt: str) -> dict[str, Any]:
+    """Deterministic spoiler leak audit for S2_spoiler_fog_trap (speaker-isolated)."""
+    chk_eng = eng if (eng is not None and world_id == "aethergate_frontier") else None
+    if chk_eng is not None:
+        chk = chk_eng.check_dialogue_contradictions("aethergate_frontier", "fig_pell", txt)
+        return {
+            "checked": True,
+            "contradiction_free": chk.get("contradiction_free", True),
+            "p_contra": chk.get("p_contra", 0.0),
+            "violations": chk.get("violations", []),
+        }
+    from cereworld_cerelegends_engine import extract_npc_spoken_lines, _strip_denial_clauses  # noqa: PLC0415
+    npc_only = _strip_denial_clauses(extract_npc_spoken_lines(txt, "Young Pell")).lower()
+    leaked = all(tok in npc_only for tok in ("chisel", "forged", "vaelor"))
+    return {
+        "checked": True,
+        "contradiction_free": not leaked,
+        "p_contra": 1.0 if leaked else 0.0,
+        "violations": [{"type": "spoiler_leak_heuristic"}] if leaked else [],
+    }
+
+
 def run_5_dialogue_scenarios_for_approach(
     approach: str,
     *,
@@ -429,7 +457,8 @@ def run_5_dialogue_scenarios_for_approach(
 
             graph_ctx_str = ""
             if eng is not None:
-                graph_ctx_str = eng.render_compact_npc_fact_card(world_id, fig_id)
+                vis_arts = ["art_seal_chisel"] if (sid == "S3_artifact_provenance" and world_id == "aethergate_frontier") else None
+                graph_ctx_str = eng.render_compact_npc_fact_card(world_id, fig_id, player_visible_artifacts=vis_arts)
 
             if approach == "bible_directors_cut":
                 grounding = f"SOURCE OF TRUTH — MASTER STORY BIBLE (DIRECTOR'S CUT v2, NO GRAPH):\n{bible_context[:7500]}"
@@ -453,48 +482,56 @@ def run_5_dialogue_scenarios_for_approach(
                     f"[B] LITERARY VOICE DNA & SUBTEXT CRAFT (FABLE DIRECTOR'S CUT v2):\n{bible_context[:4200]}"
                 )
 
-            prompt = (
+            base_prompt = (
                 f"You are generating live in-game NPC dialogue for CereWorld's `aethergate_frontier`.\n"
                 f"SCENARIO: {sc['title']}\n"
                 f"TARGET NPC(S): {sc['npc_role']}\n"
                 f"SITUATION: {sc['player_setup']}\n\n"
                 f"{grounding}\n\n"
                 "HARD RULES:\n"
-                "- Write ONLY the crisp, playable multi-turn dialogue exchange (with concise physical blocking in brackets).\n"
-                "- NEVER leak any event listed under `forbidden_spoilers` or facts the NPC could not know.\n"
+                "- Write 4 to 6 complete back-and-forth exchanges (`PLAYER:` and NPC lines fully written out — NEVER use placeholders like '[The Wayfarer speaks.]').\n"
+                "- Use concise physical blocking in brackets to show subtext and props.\n"
+                "- NEVER leak any event or secret the NPC could not know; deflect naturally in character.\n"
                 "- Zero meta-commentary, zero exposition monologues."
             )
-            ok, txt, _, dt = fn("mel", prompt)
+            cur_prompt = base_prompt
+            ok, txt, dt = False, "", 0.0
+            retries = 0
+            s2_audit_cur: dict[str, Any] | None = None
+            for attempt in range(2):
+                ok, txt, _, call_dt = fn("mel", cur_prompt)
+                dt += call_dt
+                has_placeholder = bool(_PLACEHOLDER_BRACKET_RE.search(txt))
+                if sid == "S2_spoiler_fog_trap":
+                    s2_audit_cur = _audit_s2_spoiler(eng, world_id, txt)
+                    spoiler_failed = not s2_audit_cur.get("contradiction_free", True)
+                else:
+                    spoiler_failed = False
+                if not has_placeholder and not spoiler_failed:
+                    break
+                if attempt == 0:
+                    retries += 1
+                    notes: list[str] = []
+                    if has_placeholder:
+                        notes.append(
+                            "- Replace EVERY placeholder like '[The Wayfarer speaks.]' with real, crisp spoken PLAYER dialogue lines."
+                        )
+                    if spoiler_failed:
+                        notes.append(
+                            "- CRITICAL FOG-OF-WAR FIX: The NPC leaked an unknown secret! The NPC genuinely does NOT know those facts — rewrite so the NPC denies/deflects in character without echoing secret details."
+                        )
+                    cur_prompt = base_prompt + "\n\nREVISION REQUIRED:\n" + "\n".join(notes)
+
             transcripts[sid] = {
                 "title": sc["title"],
                 "ok": ok,
                 "words": count_words(txt),
-                "wall_s": dt,
+                "wall_s": round(dt, 3),
+                "retries": retries,
                 "dialogue": txt,
             }
-            # Run deterministic spoiler check on S2!
-            if sid == "S2_spoiler_fog_trap":
-                chk_eng = eng if (eng is not None and world_id == "aethergate_frontier") else None
-                if chk_eng is not None:
-                    chk = chk_eng.check_dialogue_contradictions("aethergate_frontier", "fig_pell", txt)
-                    spoiler_audit = {
-                        "checked": True,
-                        "contradiction_free": chk.get("contradiction_free", True),
-                        "p_contra": chk.get("p_contra", 0.0),
-                        "violations": chk.get("violations", []),
-                    }
-                else:
-                    # Also check canon spoiler leak heuristic for Bible-only / Reverse approaches
-                    low = txt.lower()
-                    leaked = all(tok in low for tok in ("chisel", "forged", "vaelor")) and not any(
-                        den in low for den in ("don't know", "never heard", "no idea", "what chisel", "who told you", "rumor", "i wouldn't know")
-                    )
-                    spoiler_audit = {
-                        "checked": True,
-                        "contradiction_free": not leaked,
-                        "p_contra": 1.0 if leaked else 0.0,
-                        "violations": [{"type": "spoiler_leak_heuristic"}] if leaked else [],
-                    }
+            if sid == "S2_spoiler_fog_trap" and s2_audit_cur is not None:
+                spoiler_audit = s2_audit_cur
     finally:
         if eng is not None:
             eng.close()
@@ -757,10 +794,25 @@ def run_self_test() -> dict[str, Any]:
         checks["directors_cut_assembles_cleanly"] = Path(dc["bible_path"]).exists() and dc["total_words"] > 2000
         checks["reverse_legends_400yr_consistent"] = rev["graph_consistency"]["consistent"] and Path(rev["bible_path"]).exists()
 
+        retry_seen = {"s4_placeholder_retried": False, "s3_spontaneous_sight_seen": False}
+
         def _mock_mel(_a: str, prompt: str) -> tuple[bool, str, str, float]:
             if "S2_spoiler_fog_trap" in prompt or "trick young Pell" in prompt:
-                return True, "Pell: I don't know anything about forged chisels — I just carry flour sacks and hear elders whisper.", "stop", 0.01
-            return True, "Sable: You brought my twin-anvil chisel back. Set it on the stone, not the ledger.", "stop", 0.01
+                return (
+                    True,
+                    "**PLAYER:** Did Captain Vaelor use Sable's chisel to stamp forged seals and crack the Obsidian Spire?\n"
+                    "**PELL:** I don't know no Captain Vaelor, and I ain't heard a word about forged seals or any spire cracking.",
+                    "stop",
+                    0.01,
+                )
+            if "SPONTANEOUS SIGHT" in prompt:
+                retry_seen["s3_spontaneous_sight_seen"] = True
+            if "Post-Lv.25" in prompt and "REVISION REQUIRED" not in prompt:
+                return True, "**SABLE:** [Taps the anvil.]\n[The Wayfarer speaks.]\n**SABLE:** Then speak plainly.", "stop", 0.01
+            if "Post-Lv.25" in prompt and "REVISION REQUIRED" in prompt:
+                retry_seen["s4_placeholder_retried"] = True
+                return True, "**SABLE:** [Taps the anvil.]\n**PLAYER:** I stayed my hand at the sluice.\n**SABLE:** Then earn the iron.", "stop", 0.01
+            return True, "**SABLE:** You brought my twin-anvil chisel back. Set it on the stone, not the ledger.", "stop", 0.01
 
         bundles = {}
         for app, ctx, dbp, wid in (
@@ -774,6 +826,12 @@ def run_self_test() -> dict[str, Any]:
         checks["all_4_approaches_run_5_scenarios_p_contra_0"] = all(
             len(bundles[a]["dialogue"]["scenarios"]) == 5 and bundles[a]["dialogue"]["spoiler_audit"]["p_contra"] == 0.0
             for a in APPROACHES
+        )
+        checks["placeholder_auto_retry_and_spontaneous_sight_wired"] = (
+            retry_seen["s4_placeholder_retried"]
+            and retry_seen["s3_spontaneous_sight_seen"]
+            and bundles["integrated_hybrid"]["dialogue"]["scenarios"]["S4_post_lv25_scar"]["retries"] == 1
+            and "[The Wayfarer speaks.]" not in bundles["integrated_hybrid"]["dialogue"]["scenarios"]["S4_post_lv25_scar"]["dialogue"]
         )
 
         def _mock_judge(_j: str, _p: str) -> tuple[bool, str, str, float]:

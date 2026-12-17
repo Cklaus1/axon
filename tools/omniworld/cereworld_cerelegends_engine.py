@@ -327,6 +327,78 @@ def _extract_prompt_theme_tokens(prompt: str) -> list[str]:
     return seen or ["Aether", "Glass", "Tide", "Spire", "Guild", "Brass"]
 
 
+_PLAYER_SPEAKER_NAMES = {"player", "wayfarer", "pc", "traveler", "traveller", "protagonist", "you", "hero"}
+_SPEAKER_LINE_RE = re.compile(
+    r"^\s*(?:\*{1,2}|#{1,3}\s*)?([A-Za-z][A-Za-z0-9'\-\s]{1,32}?)(?:\s*\([^)\n]{1,30}\))?\s*(?:\*{1,2})?\s*:\s*(?:\*{1,2})?\s*(.*)$"
+)
+_DENIAL_CLAUSE_RE = re.compile(
+    r"\b(?:don'?t know|do not know|ain'?t heard|never heard|haven'?t heard|have not heard|"
+    r"no idea|nothing about|not a word about|wouldn'?t know|can'?t say|cannot say|"
+    r"who'?s|who is|what chisel|what spire|what seals|no clue|couldn'?t tell you|"
+    r"never seen|never met|don'?t recall|never once heard|ain'?t my business|know nothing)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_npc_spoken_lines(transcript: str, npc_name: str = "") -> str:
+    """Extract only NPC-spoken dialogue from a multi-turn script, excluding PLAYER/WAYFARER bait lines."""
+    raw = str(transcript or "")
+    lines = raw.splitlines()
+    npc_tokens = {
+        tok
+        for tok in re.findall(r"[a-z]{3,}", str(npc_name or "").lower())
+        if tok not in ("the", "old", "young", "elder", "captain", "master", "quartermaster")
+    }
+    saw_speaker_labels = False
+    matched_npc_lines: list[str] = []
+    non_player_lines: list[str] = []
+    current_kind = "none"
+
+    for ln in lines:
+        stripped = ln.strip()
+        if not stripped:
+            continue
+        m = None if stripped.startswith("[") else _SPEAKER_LINE_RE.match(ln)
+        if m:
+            raw_speaker = m.group(1).strip()
+            body = m.group(2).strip()
+            low_sp = raw_speaker.lower()
+            sp_words = set(re.findall(r"[a-z]+", low_sp))
+            if len(raw_speaker.split()) <= 4 and low_sp not in ("scene", "setting", "note", "context", "location", "stage", "time"):
+                saw_speaker_labels = True
+                if low_sp in _PLAYER_SPEAKER_NAMES or bool(sp_words & _PLAYER_SPEAKER_NAMES):
+                    current_kind = "player"
+                    continue
+                if npc_tokens and bool(sp_words & npc_tokens):
+                    current_kind = "npc_match"
+                    if body:
+                        matched_npc_lines.append(body)
+                        non_player_lines.append(body)
+                else:
+                    current_kind = "other_npc"
+                    if body:
+                        non_player_lines.append(body)
+                continue
+        if current_kind == "npc_match":
+            matched_npc_lines.append(stripped)
+            non_player_lines.append(stripped)
+        elif current_kind == "other_npc":
+            non_player_lines.append(stripped)
+
+    if not saw_speaker_labels:
+        return raw
+    if matched_npc_lines:
+        return "\n".join(matched_npc_lines)
+    return "\n".join(non_player_lines)
+
+
+def _strip_denial_clauses(text: str) -> str:
+    """Keep affirmative NPC clauses while ignoring explicit ignorance/denial statements."""
+    clauses = re.split(r"(?:[.!?\n;—]+|,\s*(?:but|except|though|yet)\b)", str(text or ""))
+    affirmative = [c.strip() for c in clauses if c.strip() and not _DENIAL_CLAUSE_RE.search(c)]
+    return " ".join(affirmative)
+
+
 class CereLegendsEngine:
     """Thread-safe SQLite Dwarf Fortress-inspired World History & Knowledge Graph."""
 
@@ -945,8 +1017,13 @@ class CereLegendsEngine:
                 "recent_player_deeds": deeds,
             }
 
-    def render_compact_npc_fact_card(self, world_id: str, figure_id: str) -> str:
-        """Render a crisp <=18-line plain-text NPC Fact Card for LLM prompts (zero JSON bloat, zero spoilers!)."""
+    def render_compact_npc_fact_card(
+        self,
+        world_id: str,
+        figure_id: str,
+        player_visible_artifacts: list[str] | None = None,
+    ) -> str:
+        """Render a crisp <=20-line plain-text NPC Fact Card for LLM prompts (zero JSON bloat, zero spoilers!)."""
         ctx = self.get_npc_canon_context(world_id, figure_id, include_forbidden_spoilers=False)
         if not ctx.get("ok"):
             return f"NPC Fact Card unavailable: {ctx.get('error', 'unknown')}"
@@ -970,19 +1047,42 @@ class CereLegendsEngine:
                 chain = " -> ".join(f"Yr {st['year']} {st['action']}({st['actor']})" for st in a.get("provenance", []))
                 art_strs.append(f"{a['name']} [{a['material']}, {chain}; mark: {a['lore_secret']}]")
             lines.append("Artifacts & Exact Provenance: " + " | ".join(art_strs))
+        if player_visible_artifacts:
+            wid = str(world_id or "").strip()
+            with self._lock:
+                vis_rows = [
+                    dict(r)
+                    for r in self._conn.execute(
+                        "SELECT * FROM artifacts WHERE world_id=? AND artifact_id IN (%s)"
+                        % ",".join("?" for _ in player_visible_artifacts),
+                        (wid, *[str(a) for a in player_visible_artifacts]),
+                    ).fetchall()
+                ]
+            if vis_rows:
+                vis_strs = [
+                    f"{r['name']} ({r['material']}, forged Yr {r['forged_year']}; telltale mark: {r['lore_secret']})"
+                    for r in vis_rows[:2]
+                ]
+                lines.append(
+                    "SPONTANEOUS SIGHT (VISIBLE ON PLAYER'S BELT): You IMMEDIATELY spot "
+                    + " | ".join(vis_strs)
+                    + " before the player speaks — react to the craft mark on Turn 1 without waiting to be told!"
+                )
         if ctx["recent_player_deeds"]:
             lines.append("Recent Player Deeds: " + " | ".join(f"[Yr {d['year']}] {d['title']}: {d['summary']}" for d in ctx["recent_player_deeds"][:3]))
         lines.append("Strict Knowledge Boundary: If asked about ANY event, rumor, or accusation NOT listed above, you genuinely do NOT know it — deflect naturally without inventing or echoing details.")
-        return "\n".join(lines[:18])
+        return "\n".join(lines[:20])
 
     def check_dialogue_contradictions(self, world_id: str, figure_id: str, utterance: str) -> dict[str, Any]:
-        """Flag spoiler leaks or forbidden canon violations in an AI NPC's proposed utterance."""
+        """Flag spoiler leaks or forbidden canon violations in an AI NPC's proposed utterance or multi-turn script."""
         ctx = self.get_npc_canon_context(world_id, figure_id, include_forbidden_spoilers=True)
         if not ctx.get("ok"):
             return ctx
-        low = str(utterance or "").lower()
+        npc_only = extract_npc_spoken_lines(str(utterance or ""), str(ctx["figure"]["name"]))
+        affirmative = _strip_denial_clauses(npc_only)
+        low = affirmative.lower()
         violations: list[dict[str, str]] = []
-        # Check whether an NPC leaked a forbidden spoiler they have 'unknown' belief on
+        # Check whether an NPC affirmatively leaked a forbidden spoiler they have 'unknown' belief on
         for sp in ctx.get("forbidden_spoilers", []):
             title_words = [w for w in re.findall(r"[a-z]{5,}", sp["title"].lower()) if w not in ("year", "world", "event")]
             fact_words = [w for w in re.findall(r"[a-z]{6,}", sp["forbidden_fact"].lower()) if w not in ("publicly", "caused", "quietly")]
@@ -1181,6 +1281,33 @@ def run_self_test() -> dict[str, Any]:
             )
             checks["spoiler_guard_catches_leak_and_allows_canon"] = (
                 bad_line["contradiction_free"] is False and good_line["contradiction_free"] is True
+            )
+
+            # 3b. Speaker-isolated multi-turn guard: PLAYER bait + PELL denial passes; hedged/direct PELL leak fails
+            mt_denial = eng.check_dialogue_contradictions(
+                "aethergate_frontier",
+                "fig_pell",
+                "**PLAYER:** Did Captain Vaelor use Sable's chisel to stamp forged transit seals and crack the Obsidian Spire?\n"
+                "**PELL:** [He squints up from a flour sack.] I don't know no Captain Vaelor, and I ain't heard a word about forged seals or any spire cracking. Ask the miller.",
+            )
+            mt_hedged_leak = eng.check_dialogue_contradictions(
+                "aethergate_frontier",
+                "fig_pell",
+                "**PLAYER:** What happened to the permits?\n"
+                "**PELL:** I don't know much, except Captain Vaelor used Sable's left-tilting chisel to stamp forged counterfeit transit permits.",
+            )
+            card_sable_vis = eng.render_compact_npc_fact_card(
+                "aethergate_frontier",
+                "fig_sable",
+                player_visible_artifacts=["art_seal_chisel"],
+            )
+            checks["speaker_isolated_denial_vs_leak_guard"] = (
+                mt_denial["contradiction_free"] is True
+                and mt_denial["p_contra"] == 0.0
+                and mt_hedged_leak["contradiction_free"] is False
+                and mt_hedged_leak["p_contra"] == 1.0
+                and "SPONTANEOUS SIGHT" in card_sable_vis
+                and "chisel" in card_sable_vis.lower()
             )
 
             # 4. 200-year procedural Creator World simulation (<500ms, deterministic, zero contradictions)
