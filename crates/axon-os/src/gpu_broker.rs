@@ -9,6 +9,16 @@ use sha2::{Digest, Sha256};
 
 use crate::promote::{SessionTable, SlicePolicy};
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
 // ============================================================================
 // 1. Per-GPU Isolated Broker Plane (`OS-I2`: Zero Shared Driver State)
 // ============================================================================
@@ -149,10 +159,19 @@ pub struct CachedCompileArtifact {
     pub hits: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompileArtifactCache {
     max_entries: usize,
     entries: HashMap<String, CachedCompileArtifact>,
     order: VecDeque<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CompileCacheFile {
+    schema: String,
+    entries: Vec<CachedCompileArtifact>,
+    order: Vec<String>,
+    digest_sha256: String,
 }
 
 impl CompileArtifactCache {
@@ -162,6 +181,91 @@ impl CompileArtifactCache {
             entries: HashMap::new(),
             order: VecDeque::new(),
         }
+    }
+
+    /// Atomically persist the cache to `path` with a tamper-checking SHA-256 digest.
+    pub fn save_atomic(&self, path: &std::path::Path) -> Result<(), String> {
+        use std::io::Write as _;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        let entries_vec: Vec<CachedCompileArtifact> = self
+            .order
+            .iter()
+            .filter_map(|k| self.entries.get(k))
+            .cloned()
+            .collect();
+        let order_vec: Vec<String> = self.order.iter().cloned().collect();
+        let body = serde_json::json!({
+            "schema": "axon.os.compile_cache/1",
+            "entries": entries_vec,
+            "order": order_vec,
+        });
+        let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("serialize cache: {e}"))?;
+        let digest = sha256_hex(&body_bytes);
+        let file_obj = CompileCacheFile {
+            schema: "axon.os.compile_cache/1".to_string(),
+            entries: entries_vec,
+            order: order_vec,
+            digest_sha256: digest,
+        };
+        let json = serde_json::to_vec(&file_obj).map_err(|e| format!("serialize file: {e}"))?;
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("compile_cache.json");
+        let tmp_path = path.with_file_name(format!(".{file_name}.{}.{}.tmp", std::process::id(), seq));
+        {
+            let mut f = std::fs::File::create(&tmp_path)
+                .map_err(|e| format!("create tmp: {e}"))?;
+            f.write_all(&json)
+                .and_then(|_| f.sync_all())
+                .map_err(|e| format!("write/sync tmp: {e}"))?;
+        }
+        std::fs::rename(&tmp_path, path).map_err(|e| format!("atomic rename: {e}"))?;
+        Ok(())
+    }
+
+    /// Load and verify the cache from `path`. Fails closed on bad schema or digest mismatch.
+    pub fn load_verified(path: &std::path::Path, max_entries: usize) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("read cache: {e}"))?;
+        let file_obj: CompileCacheFile = serde_json::from_slice(&bytes)
+            .map_err(|e| format!("parse cache: {e}"))?;
+        if file_obj.schema != "axon.os.compile_cache/1" {
+            return Err(format!(
+                "CompileCacheTampered: unsupported schema `{}`",
+                file_obj.schema
+            ));
+        }
+        let body = serde_json::json!({
+            "schema": file_obj.schema,
+            "entries": file_obj.entries,
+            "order": file_obj.order,
+        });
+        let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("re-serialize: {e}"))?;
+        let computed = sha256_hex(&body_bytes);
+        if computed != file_obj.digest_sha256 {
+            return Err(format!(
+                "CompileCacheTampered: digest mismatch (expected {}, got {computed})",
+                file_obj.digest_sha256
+            ));
+        }
+        let mut cache = Self::new(max_entries);
+        for k in &file_obj.order {
+            if let Some(entry) = file_obj.entries.iter().find(|e| e.key_sha256 == *k) {
+                while cache.entries.len() >= cache.max_entries {
+                    if let Some(oldest) = cache.order.pop_front() {
+                        cache.entries.remove(&oldest);
+                    } else {
+                        break;
+                    }
+                }
+                cache.entries.insert(k.clone(), entry.clone());
+                cache.order.push_back(k.clone());
+            }
+        }
+        Ok(cache)
     }
 
     pub fn key_for(source: &str, target: &str, features: &str) -> String {
@@ -324,5 +428,45 @@ mod tests {
         assert!(hit2);
         assert_eq!(e2.hits, 1);
         assert_eq!(invocations, 1, "cache hit must not re-run compile_fn");
+    }
+
+    #[test]
+    fn test_wave_l2_compile_cache_persistence_and_tamper_reject() {
+        let tmp = std::env::temp_dir().join(format!("axon_os_compile_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let cache_path = tmp.join("cache.json");
+
+        // Create a cache with 2 entries
+        let mut cache = CompileArtifactCache::new(4);
+        cache.get_or_insert_with("src_a", "x86_64", "f1", || {
+            Ok((true, serde_json::json!({"ok": true})))
+        }).unwrap();
+        cache.get_or_insert_with("src_b", "arm64", "f2", || {
+            Ok((false, serde_json::json!({"ok": false})))
+        }).unwrap();
+
+        // Save atomically
+        cache.save_atomic(&cache_path).expect("save_atomic");
+        assert!(cache_path.exists());
+
+        // Load back and verify
+        let loaded = CompileArtifactCache::load_verified(&cache_path, 4).expect("load_verified");
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded.order.len(), 2);
+        // Enforce max_entries cap on load
+        let capped = CompileArtifactCache::load_verified(&cache_path, 1).expect("load capped");
+        assert_eq!(capped.len(), 1);
+
+        // Deterministically tamper with a valid JSON field so JSON parses and digest check fails closed
+        let mut val: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&cache_path).unwrap()).unwrap();
+        val["entries"][0]["verified"] = serde_json::Value::Bool(false);
+        std::fs::write(&cache_path, serde_json::to_vec(&val).unwrap()).unwrap();
+        let tamper_result = CompileArtifactCache::load_verified(&cache_path, 4);
+        assert!(tamper_result.is_err());
+        assert!(tamper_result.unwrap_err().starts_with("CompileCacheTampered"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -188,6 +188,7 @@ pub struct AxondState {
     pub peer_sessions: HashMap<u32, String>,
     pub compile_cache: crate::gpu_broker::CompileArtifactCache,
     pub microvm_pool: Option<std::sync::Arc<crate::microvm_pool::MicroVmPool>>,
+    pub cache_path: Option<std::path::PathBuf>,
 }
 
 fn parse_calibration_key(params: &serde_json::Value) -> Result<crate::route::CalibrationKey, String> {
@@ -251,6 +252,7 @@ impl AxondState {
             "pod.run_wasm" => self.rpc_pod_run_wasm(sid, &req.params),
             "microvm.pool_warm" => self.rpc_microvm_pool_warm(sid, &req.params),
             "microvm.pool_status" => self.rpc_microvm_pool_status(sid),
+            "world.ephemeral_run" => self.rpc_world_ephemeral_run(sid, &req.params),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
     }
@@ -283,6 +285,31 @@ impl AxondState {
         let world_id = params.get("world_id").and_then(|v| v.as_str()).ok_or("missing world_id")?;
         let revoked = self.worlds.destroy(world_id)?;
         Ok(serde_json::json!({ "revoked_handles": revoked }))
+    }
+
+    /// Run a task in an ephemeral world that is ALWAYS destroyed before returning.
+    fn rpc_world_ephemeral_run(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        self.sessions.authorize(sid, Right::WorldFork)?;
+        let Some(param_map) = params.as_object() else {
+            return Err("world.ephemeral_run requires JSON object params".into());
+        };
+        let base_gen = param_map.get("base_gen").and_then(|v| v.as_u64()).unwrap_or(0);
+        let handle = self.worlds.fork(base_gen, "ephemeral", sid)?;
+        let world_id = handle.world_id.clone();
+        let mut task_map = param_map.clone();
+        task_map.insert("world_id".to_string(), serde_json::Value::String(world_id.clone()));
+        let task_params = serde_json::Value::Object(task_map);
+        let result = self.rpc_task_run(sid, &task_params);
+        // Always destroy the ephemeral world even on task failure
+        let _ = self.worlds.destroy(&world_id);
+        match result {
+            Ok(val) => {
+                let mut obj = val.as_object().cloned().unwrap_or_default();
+                obj.insert("ephemeral_destroyed".to_string(), serde_json::Value::Bool(true));
+                Ok(serde_json::Value::Object(obj))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn rpc_check_slice(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -547,6 +574,12 @@ impl AxondState {
                     Ok((passed, val))
                 },
             )?;
+            // Persist cache on miss (best-effort)
+            if !cache_hit {
+                if let Some(ref p) = self.cache_path {
+                    let _ = self.compile_cache.save_atomic(p);
+                }
+            }
             let mut out = entry.payload_json;
             if let Some(obj) = out.as_object_mut() {
                 obj.insert("cache_hit".into(), serde_json::Value::Bool(cache_hit));
@@ -652,6 +685,17 @@ impl AxondState {
         rng.fill(&mut key_bytes)
             .map_err(|_| io::Error::other("SystemRandom failed to generate PromotionGate key"))?;
         let promote = PromotionGate::new(&key_bytes);
+        let cache_path = Some(root_dir.join("compile_cache.json"));
+        let compile_cache = if let Some(ref p) = cache_path {
+            if p.exists() {
+                crate::gpu_broker::CompileArtifactCache::load_verified(p, 256)
+                    .unwrap_or_else(|_| crate::gpu_broker::CompileArtifactCache::new(256))
+            } else {
+                crate::gpu_broker::CompileArtifactCache::new(256)
+            }
+        } else {
+            crate::gpu_broker::CompileArtifactCache::new(256)
+        };
         Ok(Self {
             worlds,
             sessions: SessionTable::new(),
@@ -662,8 +706,9 @@ impl AxondState {
             kv_registry: crate::model_svc::KvPrefixRegistry::new(),
             shadows: crate::model_svc::ShadowSlotRegistry::new(),
             peer_sessions: HashMap::new(),
-            compile_cache: crate::gpu_broker::CompileArtifactCache::new(256),
+            compile_cache,
             microvm_pool: None,
+            cache_path,
         })
     }
 
@@ -917,6 +962,7 @@ mod tests {
             peer_sessions: HashMap::new(),
             compile_cache: crate::gpu_broker::CompileArtifactCache::new(256),
             microvm_pool: None,
+            cache_path: None,
         }
     }
 
@@ -1321,6 +1367,71 @@ kernel bad_raw(x: ptr<global, f64> @kernarg(0), y: ptr<global, f64> @kernarg(8),
         let served = serve_authenticated_stream(&mut state, &sid, &mut server, 1000).unwrap();
         assert!(served >= 3);
         h.join().expect("client thread");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_l2_ephemeral_run_and_persistent_compile_cache() {
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_wave_l2_eph_{pid}"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("root");
+        let mut state = AxondState::new_for_root(&root, None).expect("new_for_root");
+        let sid = state.session_for_peer_uid(1000);
+
+        // 1. world.ephemeral_run with a failing task (non-existent program)
+        let resp = state.dispatch(&sid, &RpcRequest {
+            schema: AXOND_RPC_SCHEMA.to_string(),
+            id: 1,
+            method: "world.ephemeral_run".to_string(),
+            params: serde_json::json!({
+                "base_gen": 0,
+                "program": "/nonexistent_binary_xyz",
+                "args": [],
+            }),
+        }, 1000);
+        // The task fails but the ephemeral world must still be destroyed cleanly
+        assert_eq!(state.worlds.active_worlds_count(), 0, "ephemeral world must be destroyed even on error");
+        if resp.ok {
+            let val = resp.result.unwrap();
+            assert_eq!(val["ephemeral_destroyed"], true);
+        }
+
+        // 2. world.ephemeral_run with a successful task
+        let resp2 = state.dispatch(&sid, &RpcRequest {
+            schema: AXOND_RPC_SCHEMA.to_string(),
+            id: 2,
+            method: "world.ephemeral_run".to_string(),
+            params: serde_json::json!({
+                "base_gen": 0,
+                "program": "/bin/echo",
+                "args": ["hello_ephemeral"],
+            }),
+        }, 1000);
+        assert!(resp2.ok, "ephemeral_run with /bin/echo should succeed: {:?}", resp2.error);
+        let v = resp2.result.unwrap();
+        assert_eq!(v["ephemeral_destroyed"], true);
+        // No worlds left active
+        let active_count = state.worlds.active_worlds_count();
+        assert_eq!(active_count, 0, "ephemeral world must be destroyed after run");
+
+        // 3. CompileArtifactCache persistence across restarts
+        let cache_path = root.join("compile_cache_test.json");
+        let mut cache = crate::gpu_broker::CompileArtifactCache::new(8);
+        cache.get_or_insert_with("src_x", "x86_64", "f1", || {
+            Ok((true, serde_json::json!({"result": 42})))
+        }).unwrap();
+        cache.save_atomic(&cache_path).expect("save_atomic");
+        // Simulate restart: load from disk
+        let mut loaded = crate::gpu_broker::CompileArtifactCache::load_verified(&cache_path, 8).expect("load_verified");
+        assert_eq!(loaded.len(), 1);
+        // Verify the entry is usable
+        let (entry, hit) = loaded.get_or_insert_with("src_x", "x86_64", "f1", || {
+            Ok((false, serde_json::json!({"result": 0})))
+        }).unwrap();
+        assert!(hit, "persisted cache should hit");
+        assert_eq!(entry.payload_json["result"], 42);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

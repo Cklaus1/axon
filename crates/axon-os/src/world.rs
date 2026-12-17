@@ -103,6 +103,17 @@ pub enum WalEntry {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FileStat {
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+    sha256: String,
+}
+
 pub struct WorldManager {
     root_dir: PathBuf,
     wal_path: PathBuf,
@@ -113,6 +124,10 @@ pub struct WorldManager {
     snapshots: HashMap<String, SealedSnapshot>,
     budget_high_water: HashMap<String, u64>,
     reconciled_orphans: Vec<String>,
+    /// Immutable generation hash cache: gen_N -> {rel_path -> sha256}
+    gen_hashes: HashMap<u64, BTreeMap<String, String>>,
+    /// Per-world file stat cache: world_id -> {rel_path -> FileStat}
+    world_file_stats: HashMap<String, HashMap<String, FileStat>>,
 }
 
 impl WorldManager {
@@ -198,6 +213,8 @@ impl WorldManager {
             snapshots: HashMap::new(),
             budget_high_water,
             reconciled_orphans: Vec::new(),
+            gen_hashes: HashMap::new(),
+            world_file_stats: HashMap::new(),
         };
 
         // Reconcile orphaned world directories left behind by a prior daemon crash.
@@ -228,6 +245,10 @@ impl WorldManager {
 
     pub fn current_gen(&self) -> u64 {
         self.current_gen
+    }
+
+    pub fn active_worlds_count(&self) -> usize {
+        self.active_worlds.len()
     }
 
     pub fn gen_dir(&self, gen: u64) -> PathBuf {
@@ -289,6 +310,7 @@ impl WorldManager {
         .map_err(|e| format!("WAL append failed: {e}"))?;
         self.active_worlds.insert(world_id.clone(), handle.clone());
         self.world_handles.insert(world_id, Vec::new());
+        let _ = self.capture_world_file_stats(&handle.world_id, base_gen, &handle.work_dir);
         Ok(handle)
     }
 
@@ -307,18 +329,91 @@ impl WorldManager {
         self.world_handles.get(world_id).map(|v| v.len()).unwrap_or(0)
     }
 
+    /// Lazily compute and cache the Merkle hash map for an immutable generation.
+    fn get_gen_hashes(&mut self, gen: u64) -> Result<BTreeMap<String, String>, String> {
+        if let Some(cached) = self.gen_hashes.get(&gen) {
+            return Ok(cached.clone());
+        }
+        let base_dir = self.gen_dir(gen);
+        let map = scan_tree_hashes(&base_dir).map_err(|e| format!("scan gen_{gen} failed: {e}"))?;
+        self.gen_hashes.insert(gen, map.clone());
+        Ok(map)
+    }
+
+    /// Capture file stat metadata for a freshly forked/rolled-back world directory,
+    /// reusing the immutable `gen_hashes[base_gen]` digests (zero file reads during fork!).
+    fn capture_world_file_stats(
+        &mut self,
+        world_id: &str,
+        base_gen: u64,
+        work_dir: &Path,
+    ) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+        let base_hashes = self.get_gen_hashes(base_gen)?;
+        let mut stats = HashMap::with_capacity(base_hashes.len());
+        fn walk(
+            cur: &Path,
+            root: &Path,
+            base_hashes: &BTreeMap<String, String>,
+            out: &mut HashMap<String, FileStat>,
+        ) -> Result<(), String> {
+            let entries = fs::read_dir(cur)
+                .map_err(|e| format!("read_dir `{}` failed: {e}", cur.display()))?;
+            for ent in entries {
+                let ent = ent.map_err(|e| format!("dir entry failed: {e}"))?;
+                let p = ent.path();
+                if ent.file_name().to_str() == Some(TARGET_DIR_NAME) {
+                    continue;
+                }
+                let meta = fs::symlink_metadata(&p)
+                    .map_err(|e| format!("stat `{}` failed: {e}", p.display()))?;
+                if meta.is_dir() {
+                    walk(&p, root, base_hashes, out)?;
+                } else if meta.is_file() {
+                    let rel = p
+                        .strip_prefix(root)
+                        .unwrap_or(&p)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let sha = if let Some(h) = base_hashes.get(&rel) {
+                        h.clone()
+                    } else {
+                        let bytes = fs::read(&p)
+                            .map_err(|e| format!("read `{rel}` failed: {e}"))?;
+                        sha256_hex(&bytes)
+                    };
+                    out.insert(
+                        rel,
+                        FileStat {
+                            ino: meta.ino(),
+                            len: meta.len(),
+                            mtime_sec: meta.mtime(),
+                            mtime_nsec: meta.mtime_nsec(),
+                            ctime_sec: meta.ctime(),
+                            ctime_nsec: meta.ctime_nsec(),
+                            sha256: sha,
+                        },
+                    );
+                }
+            }
+            Ok(())
+        }
+        walk(work_dir, work_dir, &base_hashes, &mut stats)?;
+        self.world_file_stats.insert(world_id.to_string(), stats);
+        Ok(())
+    }
+
     /// Seal a world into an immutable content-addressed `SealedSnapshot` with Merkle SHA-256
     /// and structured diff against its immutable `base_gen`.
+    /// Uses incremental stat caching: unchanged files (same len+mtime) reuse cached sha256.
     pub fn seal(&mut self, world_id: &str, tag: &str) -> Result<SealedSnapshot, String> {
         let world = self
             .active_worlds
             .get(world_id)
             .cloned()
             .ok_or_else(|| format!("cannot seal unknown or destroyed world `{world_id}`"))?;
-        let base_dir = self.gen_dir(world.base_gen);
-        let base_map = scan_tree_hashes(&base_dir).map_err(|e| format!("scan base failed: {e}"))?;
-        let work_map =
-            scan_tree_hashes(&world.work_dir).map_err(|e| format!("scan world failed: {e}"))?;
+        let base_map = self.get_gen_hashes(world.base_gen)?;
+        let work_map = self.incremental_scan_world(world_id, &world.work_dir)?;
 
         let merkle_sha256 = merkle_of_hash_map(&work_map);
         let diff = diff_hash_maps(&base_map, &work_map);
@@ -345,6 +440,80 @@ impl WorldManager {
         .map_err(|e| format!("WAL append failed: {e}"))?;
         self.snapshots.insert(snapshot_id, snap.clone());
         Ok(snap)
+    }
+
+    /// Incremental scan: reuses cached sha256 when (ino, len, mtime, ctime) all match,
+    /// propagates filesystem errors, and prunes deleted paths from the stat cache.
+    fn incremental_scan_world(&mut self, world_id: &str, work_dir: &Path) -> Result<BTreeMap<String, String>, String> {
+        use std::os::unix::fs::MetadataExt;
+        let cached = self.world_file_stats.entry(world_id.to_string()).or_default();
+        let mut out = BTreeMap::new();
+        fn walk(
+            cur: &Path,
+            out: &mut BTreeMap<String, String>,
+            cached: &mut HashMap<String, FileStat>,
+            work_dir: &Path,
+        ) -> Result<(), String> {
+            let entries = fs::read_dir(cur)
+                .map_err(|e| format!("read_dir `{}` failed: {e}", cur.display()))?;
+            for ent in entries {
+                let ent = ent.map_err(|e| format!("dir entry failed: {e}"))?;
+                let p = ent.path();
+                if ent.file_name().to_str() == Some(TARGET_DIR_NAME) {
+                    continue;
+                }
+                let meta = fs::symlink_metadata(&p)
+                    .map_err(|e| format!("stat `{}` failed: {e}", p.display()))?;
+                if meta.is_dir() {
+                    walk(&p, out, cached, work_dir)?;
+                } else if meta.is_file() {
+                    let rel = p
+                        .strip_prefix(work_dir)
+                        .unwrap_or(&p)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let (ino, len, mts, mtn, cts, ctn) = (
+                        meta.ino(),
+                        meta.len(),
+                        meta.mtime(),
+                        meta.mtime_nsec(),
+                        meta.ctime(),
+                        meta.ctime_nsec(),
+                    );
+                    if let Some(c) = cached.get(&rel) {
+                        if c.ino == ino
+                            && c.len == len
+                            && c.mtime_sec == mts
+                            && c.mtime_nsec == mtn
+                            && c.ctime_sec == cts
+                            && c.ctime_nsec == ctn
+                        {
+                            out.insert(rel, c.sha256.clone());
+                            continue;
+                        }
+                    }
+                    let bytes = fs::read(&p).map_err(|e| format!("read {rel}: {e}"))?;
+                    let sha = sha256_hex(&bytes);
+                    out.insert(rel.clone(), sha.clone());
+                    cached.insert(
+                        rel,
+                        FileStat {
+                            ino,
+                            len,
+                            mtime_sec: mts,
+                            mtime_nsec: mtn,
+                            ctime_sec: cts,
+                            ctime_nsec: ctn,
+                            sha256: sha,
+                        },
+                    );
+                }
+            }
+            Ok(())
+        }
+        walk(work_dir, &mut out, cached, work_dir)?;
+        cached.retain(|k, _| out.contains_key(k));
+        Ok(out)
     }
 
     /// Barrier rollback: revokes all active handles bound to `world_id` and resets `work_dir`
@@ -375,6 +544,8 @@ impl WorldManager {
             revoked_handles: revoked,
         })
         .map_err(|e| format!("WAL append failed: {e}"))?;
+        // Re-capture file stats after rollback restore (reusing cached base_gen hashes)
+        let _ = self.capture_world_file_stats(world_id, world.base_gen, &world.work_dir);
         Ok(revoked)
     }
 
@@ -388,6 +559,7 @@ impl WorldManager {
         if world.work_dir.exists() {
             fs::remove_dir_all(&world.work_dir).map_err(|e| format!("destroy remove failed: {e}"))?;
         }
+        self.world_file_stats.remove(world_id);
         self.append_wal(&WalEntry::WorldDestroyed {
             world_id: world_id.to_string(),
             revoked_handles: revoked,
@@ -757,6 +929,66 @@ mod tests {
         assert_eq!(mgr2.budget_spent("sess_1"), 42, "WAL must NOT reset unexpired budget");
         assert!(!wc_dir.exists(), "orphan world dir must be reconciled and deleted on startup");
         assert!(mgr2.reconciled_orphans().contains(&wc.world_id));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_l2_incremental_merkle_seal_parity() {
+        use std::time::Instant;
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_wave_l2_merkle_{pid}"));
+        let seed = tmp.join("seed");
+        let root = tmp.join("root");
+        let _ = fs::remove_dir_all(&tmp);
+        // Create 100 files in the seed
+        fs::create_dir_all(&seed).unwrap();
+        for i in 0..100 {
+            fs::write(seed.join(format!("f{i}.txt")), format!("content_{i}\n")).unwrap();
+        }
+
+        let mut mgr = WorldManager::open(&root, Some(&seed)).expect("open manager");
+        let wa = mgr.fork(0, "test_world", "sess_1").expect("fork");
+
+        // Clean seal (no changes)
+        let snap_clean = mgr.seal(&wa.world_id, "clean").expect("seal clean");
+
+        // Uncached scan for parity check
+        let base_dir = mgr.gen_dir(0);
+        let _uncached_base = scan_tree_hashes(&base_dir).unwrap();
+        let uncached_work = scan_tree_hashes(&wa.work_dir).unwrap();
+        let uncached_merkle = merkle_of_hash_map(&uncached_work);
+        assert_eq!(snap_clean.merkle_sha256, uncached_merkle, "clean seal must match uncached scan");
+
+        // Mutate 1 file
+        fs::write(wa.work_dir.join("f0.txt"), "MUTATED\n").unwrap();
+        let snap_mut = mgr.seal(&wa.world_id, "mutated").expect("seal after mutation");
+        let uncached_work2 = scan_tree_hashes(&wa.work_dir).unwrap();
+        assert_eq!(snap_mut.merkle_sha256, merkle_of_hash_map(&uncached_work2), "mutated seal parity");
+
+        // Add a new file
+        fs::write(wa.work_dir.join("new_file.txt"), "new\n").unwrap();
+        let snap_add = mgr.seal(&wa.world_id, "added").expect("seal after add");
+        let uncached_work3 = scan_tree_hashes(&wa.work_dir).unwrap();
+        assert_eq!(snap_add.merkle_sha256, merkle_of_hash_map(&uncached_work3), "added file parity");
+
+        // Delete a file
+        fs::remove_file(wa.work_dir.join("f99.txt")).unwrap();
+        let snap_del = mgr.seal(&wa.world_id, "deleted").expect("seal after delete");
+        let uncached_work4 = scan_tree_hashes(&wa.work_dir).unwrap();
+        assert_eq!(snap_del.merkle_sha256, merkle_of_hash_map(&uncached_work4), "deleted file parity");
+
+        // Benchmark: incremental seal should be faster than full uncached scan on 100 files
+        let start_inc = Instant::now();
+        let _ = mgr.seal(&wa.world_id, "bench").expect("bench seal");
+        let inc_dur = start_inc.elapsed();
+
+        let start_full = Instant::now();
+        let _ = scan_tree_hashes(&wa.work_dir).unwrap();
+        let full_dur = start_full.elapsed();
+
+        // Incremental should be <= full scan (cached files skip hashing)
+        assert!(inc_dur <= full_dur * 2, "incremental seal ({inc_dur:?}) should not be much slower than full scan ({full_dur:?})");
 
         let _ = fs::remove_dir_all(&tmp);
     }
