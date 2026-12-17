@@ -390,6 +390,7 @@ pub fn run_in_compat_world(
         landlock_read_only_roots: ro_roots,
         cgroup_root: None,
         cgroup_memory_max_bytes: None,
+        enable_seccomp: true,
     };
     run_sandboxed_task_with_limits(worlds, &spec, &limits)
 }

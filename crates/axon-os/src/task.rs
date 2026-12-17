@@ -56,6 +56,9 @@ pub struct TaskLimits {
     pub cgroup_root: Option<std::path::PathBuf>,
     /// Memory max in bytes for the cgroup. Requires `cgroup_root` to be set.
     pub cgroup_memory_max_bytes: Option<u64>,
+    /// If true on Linux x86_64, install a strict `seccomp-bpf` syscall denylist in `pre_exec`.
+    #[serde(default)]
+    pub enable_seccomp: bool,
 }
 
 static TASK_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -225,6 +228,96 @@ pub fn try_apply_cgroup_v2_limits(
     true
 }
 
+// ============================================================================
+// Linux x86_64 seccomp-bpf syscall denylist (Wave L-4, zero-alloc const BPF)
+// ============================================================================
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct SockFilter {
+    code: u16,
+    jt: u8,
+    jf: u8,
+    k: u32,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[repr(C)]
+struct SockFprog {
+    len: u16,
+    filter: *const SockFilter,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const SECCOMP_BLOCKED_X86_64: [u32; 19] = [
+    101, // ptrace
+    155, // pivot_root
+    161, // chroot
+    165, // mount
+    166, // umount2
+    167, // swapon
+    168, // swapoff
+    169, // reboot
+    175, // init_module
+    176, // delete_module
+    246, // kexec_load
+    272, // unshare
+    298, // perf_event_open
+    308, // setns
+    313, // finit_module
+    320, // kexec_file_load
+    321, // bpf
+    323, // userfaultfd
+    425, // io_uring_setup
+];
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const fn build_x86_64_seccomp_filter() -> [SockFilter; 4 + 19 + 2] {
+    const BPF_LD_W_ABS: u16 = 0x20;
+    const BPF_JMP_JEQ_K: u16 = 0x15;
+    const BPF_RET_K: u16 = 0x06;
+    const AUDIT_ARCH_X86_64: u32 = 0xC000_003E;
+    const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
+    const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001; // SECCOMP_RET_ERRNO | EPERM (1)
+    const SECCOMP_RET_ALLOW: u32 = 0x7FFF_0000;
+
+    let n = SECCOMP_BLOCKED_X86_64.len();
+    let mut f = [SockFilter {
+        code: BPF_RET_K,
+        jt: 0,
+        jf: 0,
+        k: SECCOMP_RET_ALLOW,
+    }; 4 + 19 + 2];
+
+    // [0..=2]: Enforce AUDIT_ARCH_X86_64 to prevent 32-bit/x32 syscall number confusion.
+    f[0] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 4 };
+    f[1] = SockFilter { code: BPF_JMP_JEQ_K, jt: 1, jf: 0, k: AUDIT_ARCH_X86_64 };
+    f[2] = SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_KILL_PROCESS };
+    // [3]: Load seccomp_data.nr (offset 0).
+    f[3] = SockFilter { code: BPF_LD_W_ABS, jt: 0, jf: 0, k: 0 };
+
+    // [4..4+n]: Jump to [5+n] (EPERM) if syscall matches any blocked number.
+    let mut i = 0;
+    while i < n {
+        f[4 + i] = SockFilter {
+            code: BPF_JMP_JEQ_K,
+            jt: (n - i) as u8,
+            jf: 0,
+            k: SECCOMP_BLOCKED_X86_64[i],
+        };
+        i += 1;
+    }
+    // [4+n]: Default ALLOW
+    f[4 + n] = SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ALLOW };
+    // [5+n]: Blocked -> EPERM
+    f[5 + n] = SockFilter { code: BPF_RET_K, jt: 0, jf: 0, k: SECCOMP_RET_ERRNO_EPERM };
+    f
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+static X86_64_SECCOMP_FILTER: [SockFilter; 4 + 19 + 2] = build_x86_64_seccomp_filter();
+
 /// Spawn and run a sandboxed worker inside `spec.world_id` with default limits.
 pub fn run_sandboxed_task(worlds: &mut WorldManager, spec: &TaskSpec) -> Result<TaskExit, String> {
     run_sandboxed_task_with_limits(worlds, spec, &TaskLimits::default())
@@ -277,6 +370,7 @@ pub fn run_sandboxed_task_with_limits(
 
     let rlimit_as = limits.rlimit_as_bytes;
     let rlimit_nproc = limits.rlimit_nproc;
+    let enable_seccomp = limits.enable_seccomp;
 
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
@@ -328,6 +422,23 @@ pub fn run_sandboxed_task_with_limits(
                         libc::close(landlock_fd);
                         if rc != 0 {
                             return Err(saved_err);
+                        }
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    if enable_seccomp {
+                        let prog = SockFprog {
+                            len: X86_64_SECCOMP_FILTER.len() as u16,
+                            filter: X86_64_SECCOMP_FILTER.as_ptr(),
+                        };
+                        if libc::prctl(
+                            libc::PR_SET_SECCOMP,
+                            libc::SECCOMP_MODE_FILTER,
+                            &prog as *const SockFprog,
+                            0,
+                            0,
+                        ) != 0
+                        {
+                            return Err(std::io::Error::last_os_error());
                         }
                     }
                 }
@@ -549,6 +660,7 @@ mod tests {
             landlock_read_only_roots: vec![],
             cgroup_root: None,
             cgroup_memory_max_bytes: None,
+            enable_seccomp: false,
         };
 
         // Writing inside world.work_dir MUST succeed under Landlock + RLIMIT_AS
@@ -593,6 +705,69 @@ mod tests {
             );
             assert!(!outside_probe.exists(), "outside file must not have been created");
         }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_l4_seccomp_bpf_containment() {
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_wave_l4_seccomp_{pid}"));
+        let seed = tmp.join("seed");
+        let root = tmp.join("root");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&seed).unwrap();
+
+        let mut worlds = WorldManager::open(&root, Some(&seed)).expect("open worlds");
+        let w = worlds.fork(0, "seccomp_test", "sess_sc").expect("fork");
+        let limits = TaskLimits {
+            enable_landlock: true,
+            enable_seccomp: true,
+            ..Default::default()
+        };
+
+        // 1. Verify kernel reports Seccomp: 2 (SECCOMP_MODE_FILTER) inside confined child
+        let st_exit = run_sandboxed_task_with_limits(
+            &mut worlds,
+            &TaskSpec {
+                world_id: w.world_id.clone(),
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), "grep '^Seccomp:' /proc/self/status".into()],
+                timeout_ms: 5000,
+                max_output_bytes: 4096,
+            },
+            &limits,
+        )
+        .expect("seccomp status probe");
+        assert_eq!(st_exit.exit_code, Some(0), "stderr: {}", st_exit.stderr);
+        assert!(
+            st_exit.stdout.contains("Seccomp:\t2"),
+            "expected Seccomp:\\t2, got: {:?}",
+            st_exit.stdout
+        );
+
+        // 2. Verify blocked syscall SYS_unshare (272) returns -1 with errno == EPERM (1)
+        //    while normal python3 execution succeeds cleanly.
+        let py_probe = "import ctypes; libc = ctypes.CDLL(None, use_errno=True); rc = libc.syscall(272, 0); err = ctypes.get_errno(); print(f'rc={rc} err={err}')";
+        let py_exit = run_sandboxed_task_with_limits(
+            &mut worlds,
+            &TaskSpec {
+                world_id: w.world_id.clone(),
+                program: "/usr/bin/python3".into(),
+                args: vec!["-c".into(), py_probe.into()],
+                timeout_ms: 5000,
+                max_output_bytes: 4096,
+            },
+            &limits,
+        )
+        .expect("seccomp unshare probe");
+        assert_eq!(py_exit.exit_code, Some(0), "stderr: {}", py_exit.stderr);
+        assert_eq!(
+            py_exit.stdout.trim(),
+            "rc=-1 err=1",
+            "SYS_unshare must be blocked with EPERM (1) by seccomp-bpf, got: {}",
+            py_exit.stdout
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

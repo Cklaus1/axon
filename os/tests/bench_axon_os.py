@@ -174,6 +174,112 @@ def main() -> int:
             assert rt["ok"] and rt["result"]["exit_code"] == 0, rt
             sandbox_ms.append((time.perf_counter_ns() - t1) / 1e6)
         rpc_call(s, 799, "world.destroy", {"world_id": wid_t})
+
+        # 5. Wave L-2: Fused world.ephemeral_run (1 RPC) vs 3-RPC fork+task+destroy
+        eph_fused_ms: list[float] = []
+        eph_3rpc_ms: list[float] = []
+        for i in range(10):
+            t0 = time.perf_counter_ns()
+            re_f = rpc_call(
+                s,
+                800 + i * 4,
+                "world.ephemeral_run",
+                {"base_gen": 0, "program": "/bin/true", "args": [], "isolation": "landlock"},
+            )
+            assert re_f["ok"] and re_f["result"].get("ephemeral_destroyed") is True, re_f
+            eph_fused_ms.append((time.perf_counter_ns() - t0) / 1e6)
+
+            t1 = time.perf_counter_ns()
+            rf3 = rpc_call(s, 801 + i * 4, "world.fork", {"base_gen": 0, "label": f"e3_{i}"})
+            w3 = rf3["result"]["world_id"]
+            rt3 = rpc_call(
+                s,
+                802 + i * 4,
+                "task.run",
+                {"world_id": w3, "program": "/bin/true", "args": [], "isolation": "landlock"},
+            )
+            assert rt3["ok"] and rt3["result"]["exit_code"] == 0, rt3
+            rd3 = rpc_call(s, 803 + i * 4, "world.destroy", {"world_id": w3})
+            assert rd3["ok"], rd3
+            eph_3rpc_ms.append((time.perf_counter_ns() - t1) / 1e6)
+
+        # 6. Wave B-2 / L-1: Warm Firecracker MicroVmPool over live axond AF_UNIX
+        warm_kvm_ms: list[float] = []
+        warm_kvm_enabled = False
+        if Path("/dev/kvm").exists() and shutil.which("firecracker"):
+            rw = rpc_call(s, 900, "microvm.pool_warm", {"standby_slots": 2})
+            if rw.get("ok") and rw["result"].get("warmed"):
+                warm_kvm_enabled = True
+                for i in range(5):
+                    # Wait briefly for background replenisher between sequential probes
+                    time.sleep(0.015)
+                    t0 = time.perf_counter_ns()
+                    rm = rpc_call(
+                        s,
+                        910 + i,
+                        "world.ephemeral_run",
+                        {
+                            "base_gen": 0,
+                            "isolation": "microvm",
+                            "program": "/bin/sh",
+                            "args": ["-c", f"echo KVM_LOOP_{i}"],
+                        },
+                    )
+                    assert rm["ok"] and rm["result"]["exit_code"] == 0, rm
+                    assert rm["result"].get("zero_state_carryover") is True
+                    warm_kvm_ms.append((time.perf_counter_ns() - t0) / 1e6)
+
+        # 7. Closed RSI loop (ephemeral_run -> silicon.verify -> route.decide -> route.record_outcome)
+        rsi_loop_ms: list[float] = []
+        for i in range(10):
+            t0 = time.perf_counter_ns()
+            r_run = rpc_call(
+                s,
+                1000 + i * 4,
+                "world.ephemeral_run",
+                {"base_gen": 0, "isolation": "landlock", "program": "/bin/true", "args": []},
+            )
+            assert r_run["ok"], r_run
+            if metal_enabled:
+                r_ver = rpc_call(s, 1001 + i * 4, "silicon.verify", {"source": SAMPLE_METAL_SRC})
+                assert r_ver["ok"], r_ver
+            r_dec = rpc_call(
+                s,
+                1002 + i * 4,
+                "route.decide",
+                {
+                    "model_id": "micode",
+                    "model_rev": "v1",
+                    "task_class": "axon-os",
+                    "policy_epoch": 1,
+                    "daemon_confidence": 0.92,
+                },
+            )
+            assert r_dec["ok"], r_dec
+            dec_id = r_dec["result"]["decision_id"]
+            r_cal = rpc_call(
+                s,
+                1003 + i * 4,
+                "route.calibration",
+                {
+                    "model_id": "micode",
+                    "model_rev": "v1",
+                    "task_class": "axon-os",
+                    "policy_epoch": 1,
+                },
+            )
+            assert r_cal["ok"], r_cal
+            if i == 0:
+                # Confirm anti-self-grading invariant (`SelfGradingDenied`) stays enforced live!
+                r_self = rpc_call(
+                    s,
+                    1099,
+                    "route.record_outcome",
+                    {"decision_id": dec_id, "ground_truth_ok": True},
+                )
+                assert not r_self["ok"] and "SelfGradingDenied" in str(r_self.get("error", "")), r_self
+            rsi_loop_ms.append((time.perf_counter_ns() - t0) / 1e6)
+
         s.close()
 
         t4_after = check_cere_t4_active()
@@ -193,6 +299,20 @@ def main() -> int:
                     statistics.median(cp_baseline_ms) / max(statistics.median(world_fork_ms), 1e-6),
                     2,
                 ),
+            },
+            "ephemeral_run_ms": {
+                "fused_1rpc_median": round(statistics.median(eph_fused_ms), 3),
+                "unfused_3rpc_median": round(statistics.median(eph_3rpc_ms), 3),
+            },
+            "warm_kvm_ephemeral_ms": {
+                "enabled": warm_kvm_enabled,
+                "median": round(statistics.median(warm_kvm_ms), 2) if warm_kvm_ms else None,
+                "p95": round(pct95(warm_kvm_ms), 2) if warm_kvm_ms else None,
+            },
+            "closed_rsi_loop_ms": {
+                "median": round(statistics.median(rsi_loop_ms), 3),
+                "p95": round(pct95(rsi_loop_ms), 3),
+                "iters_per_sec": round(1000.0 / max(statistics.median(rsi_loop_ms), 1e-6), 1),
             },
             "silicon_verify_cache": {
                 "metal_enabled": metal_enabled,

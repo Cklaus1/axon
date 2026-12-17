@@ -400,11 +400,16 @@ impl AxondState {
                     let program = params.get("program").and_then(|v| v.as_str()).ok_or("missing program")?;
                     let args: Vec<String> = params.get("args").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
                     let spec = crate::task::TaskSpec { world_id: world_id.to_string(), program: program.to_string(), args, timeout_ms, max_output_bytes };
-                    let limits = crate::task::TaskLimits { enable_landlock: true, ..Default::default() };
+                    let limits = crate::task::TaskLimits {
+                        enable_landlock: true,
+                        enable_seccomp: true,
+                        ..Default::default()
+                    };
                     let exit = crate::task::run_sandboxed_task_with_limits(&mut self.worlds, &spec, &limits)?;
                     let mut val = serde_json::to_value(&exit).map_err(|e| e.to_string())?;
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("isolation".into(), serde_json::Value::String("landlock".into()));
+                        obj.insert("seccomp_applied".into(), serde_json::Value::Bool(cfg!(all(target_os = "linux", target_arch = "x86_64"))));
                     }
                     return Ok(val);
                 }
