@@ -77,6 +77,7 @@ import {
 } from '/v1/media/vendor/cereworld_biome_maps.js';
 import { initAaaGameplaySystems, updateAaaGameplaySystems } from '/v1/media/vendor/cereworld_aaa_gameplay_systems.js';
 import '/v1/media/vendor/cereworld_tabletop_minigames.js';
+import { initAethergateFoundersLine } from '/v1/media/vendor/cereworld_aethergate_founders_line.js';
 
 (function(){
 const C = document.getElementById('canvas');
@@ -1653,6 +1654,15 @@ for (const n of townNpcs) {
   });
 }
 
+// Mount Aethergate Frontier: The Founders' Line (9-Arch Aqueduct, 6 Interiors, 9 Clues, Lv.25 Scars, Lv.100 Flood & Live CereLegends Chat)
+if (_initWorldId === 'aethergate_frontier') {
+  try {
+    initAethergateFoundersLine({ THREE, scene, groundHeightAt });
+  } catch (err) {
+    console.warn('FoundersLine init warning:', err);
+  }
+}
+
 // Single shared InstancedMesh of soft radial ground contact shadows (+1 draw call total, zero floating feet!)
 const contactShadowTex = (function(){
   const cv = document.createElement('canvas'); cv.width = 128; cv.height = 128;
@@ -2635,10 +2645,10 @@ function spawnFloatingDamage(worldPos, text, cls){
 
 // Close-Up Avatar Face & Proximity Dialogue Portrait Card (Genshin / Persona LOD!)
 const PORTRAIT_MAP = {
-  melete: { name: 'Aurelia', role: 'Sanctum Oracle', img: '/v1/media/files/melete_avatar_layerB_zimage.png', line: 'The Sanctum gates are open. Challenge Warden Vaelor or explore the 7-day campaign!' },
-  sable:  { name: 'Sable · Bazaar Merchant', role: 'Merchant Guild', img: '/v1/media/files/avatar_sable_bazaar_artisan_zimage.png', line: 'Ironhaven prices shift with every town rumor—check our Auction House spreads!' },
-  lyra:   { name: 'Lyra · Starlight Scholar', role: 'Observatory Conclave', img: '/v1/media/files/avatar_lyra_neon_alchemist_zimage.png', line: 'Six ancient obelisks hold the cipher to the Sunken Rift.' },
-  orion:  { name: 'Orion · Arena Warden', role: 'Obsidian Vanguard', img: '/v1/media/files/avatar_orion_cyber_scout_zimage.png', line: 'Press 1/2/3 to test your weapon & combat skills against the Sanctum Wraiths!' },
+  melete: { name: 'Magistrate Corvus Hale', role: 'Aqueduct Arbiter · Toll Court', img: '/v1/media/files/melete_avatar_layerB_zimage.png', line: 'Compact Clause 9 holds at four notches on the slate. Everything leaves this room weighed.' },
+  sable:  { name: 'Sable Ironhand', role: 'Master Runic Blacksmith · Ironhaven', img: '/v1/media/files/avatar_sable_bazaar_artisan_zimage.png', line: 'Won’t hold. Nothing does, struck cold. Check the Runic Forge or challenge me at The Dry Tun board.' },
+  lyra:   { name: 'Guildmistress Ysolde Tarn', role: 'Riverwatch Millers’ & Dyers’ Guild', img: '/v1/media/files/avatar_lyra_neon_alchemist_zimage.png', line: 'Four petitions returned unopened, and still forty-two ovens wait for flour tonight.' },
+  orion:  { name: 'Captain Vaelor Thane', role: 'Frontier Watch · Fifth Arch', img: '/v1/media/files/avatar_orion_cyber_scout_zimage.png', line: 'Two approaches hold this ridge; I guard the stone, not the toll-brokers.' },
 };
 let portraitDismissedAt = 0;
 window.showProximityPortrait = function(key){
@@ -5818,11 +5828,17 @@ const _WAVE2_GLB_MOUNTS = {
     { kind: 'item',      label: 'Cinder Halberd',        glb: 'cinder_halberd_weapon.glb',     pos: [  4,   0,  -10  ], clip: null,   targetHeight: 1.85 },
   ],
   aethergate_frontier: [
-    { kind: 'boss',      label: 'Obsidian Drake',        glb: 'obsidian_drake_boss.glb',       pos: [ 26,   0,  -20  ], clip: 'Idle', targetHeight: 4.40 },
-    { kind: 'landmark',  label: 'Aethergate Cottage W',  glb: 'fantasy_village_cottage_3d.glb', pos: [-20,  0,   14  ], clip: null,   targetHeight: 5.80, rotY: 0.35 },
-    { kind: 'landmark',  label: 'Aethergate Cottage E',  glb: 'fantasy_village_cottage_3d.glb', pos: [ 22,  0,   12  ], clip: null,   targetHeight: 5.80, rotY: -0.70 },
-    { kind: 'landmark',  label: 'Aethergate Cottage N',  glb: 'fantasy_village_cottage_3d.glb', pos: [-24,  0,  -16  ], clip: null,   targetHeight: 5.80, rotY: 0.90 },
-    { kind: 'prop',      label: 'Tavern Hearth Carved Board', glb: 'sw_round_table_01.glb',      pos: [-11.5, 0,  -5.5], clip: null,   targetHeight: 1.05, propId: 'tabletop-aethergate', propAction: 'Play', tabletopGame: 'chess', tabletopWorld: 'aethergate_frontier', propDesc: 'Challenge Sable Ironhand to carved basalt Chess or Checkers.' },
+    { kind: 'npc',       label: 'Sable Ironhand (Runic Forge)',    glb: 'sable_npc_3d.glb',               pos: [-14.2, 0,   -3.5], clip: 'Idle', targetHeight: 1.78 },
+    { kind: 'npc',       label: 'Magistrate Corvus Hale (Sluice)', glb: 'detective_vance_npc.glb',        pos: [ -4.5, 0,  -10.5], clip: 'Idle', targetHeight: 1.84 },
+    { kind: 'npc',       label: 'Guildmistress Ysolde Tarn',       glb: 'hana_keeper_npc.glb',            pos: [ 16.5, 0,    6.8], clip: 'Idle', targetHeight: 1.74 },
+    { kind: 'npc',       label: 'Pell Marchand (Ledger-Runner)',   glb: 'kenji_artisan_npc.glb',          pos: [ 14.8, 0,    5.2], clip: 'Idle', targetHeight: 1.56 },
+    { kind: 'npc',       label: 'Captain Vaelor Thane (Watch)',    glb: 'orion_npc_3d.glb',               pos: [ 14.0, 0,  -13.0], clip: 'Idle', targetHeight: 1.84 },
+    { kind: 'npc',       label: 'Archivist Ishmere Dav (Archive)', glb: 'lyra_npc_3d.glb',                pos: [ 12.5, 0,  -15.0], clip: 'Idle', targetHeight: 1.78 },
+    { kind: 'boss',      label: 'Obsidian Drake',                  glb: 'obsidian_drake_boss.glb',        pos: [ 26,   0,  -20  ], clip: 'Idle', targetHeight: 4.40 },
+    { kind: 'landmark',  label: "Sable's Runic Forge (West)",      glb: 'fantasy_village_cottage_3d.glb', pos: [-20,   0,   14  ], clip: null,   targetHeight: 5.80, rotY: 0.35 },
+    { kind: 'landmark',  label: 'Riverwatch Fulling Mill (East)',  glb: 'fantasy_village_cottage_3d.glb', pos: [ 22,   0,   12  ], clip: null,   targetHeight: 5.80, rotY: -0.70 },
+    { kind: 'landmark',  label: 'Ironhaven Toll Court Hall (NW)',  glb: 'fantasy_village_cottage_3d.glb', pos: [-24,   0,  -16  ], clip: null,   targetHeight: 5.80, rotY: 0.90 },
+    { kind: 'prop',      label: 'The Dry Tun Basalt Chess Board',  glb: 'sw_round_table_01.glb',          pos: [-11.5, 0,   -5.5], clip: null,   targetHeight: 1.05, propId: 'tabletop-aethergate', propAction: 'Play', tabletopGame: 'chess', tabletopWorld: 'aethergate_frontier', propDesc: 'Challenge Sable Ironhand or Mags Dunmore to carved basalt Chess or Checkers at The Dry Tun.' },
   ],
   chat_sandbox: [
     { kind: 'npc',  label: 'Hana Strolling Patron',  glb: 'hana_keeper_npc.glb',      pos: [-3.2, 0, -5.5], clip: 'Walk', targetHeight: 1.74, strolling: true, orbitRadius: 3.4, orbitSpeed: 0.42, orbitPhase: 0.0 },

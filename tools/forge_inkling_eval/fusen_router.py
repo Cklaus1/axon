@@ -10808,7 +10808,7 @@ def make_handler(engine: FusenRouterEngine):
                 if "\x00" in rel or ".." in rel or "\\" in rel or rel.startswith("/"):
                     self._send(404, "application/json", b'{"error":"not found"}')
                     return
-                if rel in ("cereworld_archetypes.js", "cereworld_biome_maps.js", "cereworld_aaa_gameplay_systems.js", "cereworld_tabletop_minigames.js"):
+                if rel in ("cereworld_archetypes.js", "cereworld_biome_maps.js", "cereworld_aaa_gameplay_systems.js", "cereworld_tabletop_minigames.js", "cereworld_aethergate_founders_line.js"):
                     try:
                         _ensure_omniworld_path()
                         if rel == "cereworld_archetypes.js":
@@ -10820,6 +10820,9 @@ def make_handler(engine: FusenRouterEngine):
                         elif rel == "cereworld_tabletop_minigames.js":
                             from cereworld_tabletop_minigames import render_tabletop_widget_js  # type: ignore[import-not-found]
                             raw_js = render_tabletop_widget_js().encode("utf-8")
+                        elif rel == "cereworld_aethergate_founders_line.js":
+                            from cereworld_aethergate_founders_line import render_aethergate_founders_js  # type: ignore[import-not-found]
+                            raw_js = render_aethergate_founders_js().encode("utf-8")
                         else:
                             from cereworld_biome_maps import render_biome_maps_js  # type: ignore[import-not-found]
                             raw_js = render_biome_maps_js().encode("utf-8")
@@ -12058,6 +12061,16 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200 if _res.get("ok") else 404, "application/json", json.dumps(_res).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"legends: {exc}"}).encode("utf-8"))
+            elif urllib.parse.urlsplit(self.path).path == "/v1/cereworld/aethergate/founders-line":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_aethergate_founders_line import handle_aethergate_founders_api  # type: ignore[import-not-found]
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _pid = _qs.get("player_id", ["wayfarer"])[0]
+                    _res = handle_aethergate_founders_api({"action": "state", "player_id": _pid})
+                    self._send(200 if _res.get("ok") else 400, "application/json", json.dumps(_res).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"founders-line: {exc}"}).encode("utf-8"))
             elif urllib.parse.urlsplit(self.path).path == "/v1/cereworld/onboarding/funnel":
                 try:
                     _ensure_omniworld_path()
@@ -13983,6 +13996,28 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200 if res.get("ok") else 400, "application/json", json.dumps(res).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"legends/action: {exc}"}).encode("utf-8"))
+                return
+
+            if urllib.parse.urlsplit(self.path).path == "/v1/cereworld/aethergate/founders-line/action":
+                if length > 262_144:
+                    self._send(413, "application/json", b'{"error":"payload_too_large"}')
+                    return
+                raw_in = self.rfile.read(length)
+                try:
+                    data = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(data, dict):
+                    self._send(400, "application/json", b'{"error":"JSON body must be an object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_aethergate_founders_line import handle_aethergate_founders_api  # type: ignore[import-not-found]
+                    res = handle_aethergate_founders_api(data)
+                    self._send(200 if res.get("ok") else 400, "application/json", json.dumps(res).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"founders-line/action: {exc}"}).encode("utf-8"))
                 return
 
             if urllib.parse.urlsplit(self.path).path == "/v1/cereworld/onboarding/survey":
