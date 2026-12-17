@@ -125,6 +125,7 @@ fn main() -> ExitCode {
                 "silicon.check_slice",
                 "silicon.verify",
                 "silicon.repair",
+                "pod.run_wasm",
                 "promote.evaluate",
                 "promote.activate",
                 "ledger.put_artifact",

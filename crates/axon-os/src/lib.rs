@@ -25,6 +25,7 @@ pub mod ledger;
 pub mod manifest;
 pub mod model_svc;
 pub mod monitor;
+pub mod pod;
 pub mod private_path;
 pub mod profile;
 pub mod pkg_store;

@@ -247,6 +247,7 @@ impl AxondState {
             "model.shadow_sample" => self.rpc_model_shadow_sample(sid, &req.params),
             "silicon.verify" => self.rpc_silicon_verify(sid, &req.params),
             "silicon.repair" => self.rpc_silicon_repair(sid, &req.params),
+            "pod.run_wasm" => self.rpc_pod_run_wasm(sid, &req.params),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
     }
@@ -506,6 +507,44 @@ impl AxondState {
         {
             Err("MetalFeatureDisabled: rebuild axon-os with --features metal".into())
         }
+    }
+
+    fn rpc_pod_run_wasm(
+        &self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let wat_utf8 = params
+            .get("wat_utf8")
+            .and_then(|v| v.as_str())
+            .ok_or("missing wat_utf8")?;
+        let fuel_limit = params
+            .get("fuel_limit")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(100_000);
+        let timeout_ms = params
+            .get("timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(5_000);
+        let mut vfs = crate::pod::PodVfs::default();
+        if let Some(files) = params.get("files").and_then(|v| v.as_object()) {
+            for (k, v) in files {
+                let text = v
+                    .as_str()
+                    .ok_or_else(|| format!("files[{k}] must be a UTF-8 string"))?;
+                vfs.write_file(k, text.as_bytes())?;
+            }
+        }
+        let exit = crate::pod::run_wasm_pod(
+            &mut vfs,
+            &crate::pod::WasmPodSpec {
+                module_bytes: wat_utf8.as_bytes().to_vec(),
+                fuel_limit,
+                timeout_ms,
+            },
+        )?;
+        serde_json::to_value(&exit).map_err(|e| e.to_string())
     }
 
     /// Open a fresh `AxondState` rooted at `root_dir` with optional seed.

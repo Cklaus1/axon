@@ -34,6 +34,8 @@ pub enum InstallMode {
     FleetBlueprint,
     #[serde(rename = "kvm_microvm")]
     KvmMicroVm,
+    #[serde(rename = "browser_pod")]
+    BrowserPod,
 }
 
 impl InstallMode {
@@ -50,8 +52,11 @@ impl InstallMode {
             "7" | "vm" | "microvm" | "kvm" | "kvm-microvm" | "kvm_microvm" => {
                 Ok(Self::KvmMicroVm)
             }
+            "8" | "pod" | "browser" | "browser-pod" | "browser_pod" | "wasm" => {
+                Ok(Self::BrowserPod)
+            }
             other => Err(format!(
-                "unknown install mode `{other}` (expected workstation|dual-boot|overlay|compute|ram|fleet|vm)"
+                "unknown install mode `{other}` (expected workstation|dual-boot|overlay|compute|ram|fleet|vm|pod)"
             )),
         }
     }
@@ -65,6 +70,7 @@ impl InstallMode {
             Self::StatelessRam => "stateless_ram",
             Self::FleetBlueprint => "fleet_blueprint",
             Self::KvmMicroVm => "kvm_microvm",
+            Self::BrowserPod => "browser_pod",
         }
     }
 }
@@ -89,6 +95,7 @@ pub struct HardwareProbe {
     pub has_firecracker: bool,
     pub has_qemu: bool,
     pub recommended_hypervisor: String,
+    pub has_wasmtime: bool,
 }
 
 impl HardwareProbe {
@@ -189,6 +196,7 @@ impl HardwareProbe {
             has_firecracker,
             has_qemu,
             recommended_hypervisor: recommended_hypervisor.to_string(),
+            has_wasmtime: crate::pod::find_wasmtime().is_some(),
         }
     }
 }
@@ -378,6 +386,12 @@ pub fn build_install_plan(
             vec!["axond".into(), "firecracker-or-qemu-vm".into()],
             false,
             Some("vm_bundle_prefix_delete".into()),
+        ),
+        InstallMode::BrowserPod => (
+            Vec::new(),
+            vec!["axon-pod-wasm".into()],
+            false,
+            Some("pod_bundle_prefix_delete".into()),
         ),
         InstallMode::FleetBlueprint => {
             let parts = if clean_disk.is_some() {
@@ -926,6 +940,82 @@ pub fn execute_vm_install(
     })
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PodInstallReceipt {
+    pub prefix_dir: PathBuf,
+    pub pod_html_path: PathBuf,
+    pub blueprint_path: PathBuf,
+    pub rollback_manifest_path: PathBuf,
+    pub has_wasmtime: bool,
+}
+
+/// Execute a Mode 8 Zero-Install Browser-Tab Axon Pod bundle export (`<prefix>/pod/axon_pod.html`).
+/// Zero host disk/OS changes; cleanly removable via `rollback_overlay_to_ubuntu`.
+pub fn execute_pod_install(
+    prefix_dir: &Path,
+    probe: &HardwareProbe,
+) -> Result<PodInstallReceipt, String> {
+    let pod_dir = prefix_dir.join("pod");
+    let worlds_dir = prefix_dir.join("worlds");
+    fs::create_dir_all(&pod_dir)
+        .map_err(|e| format!("create pod dir `{}` failed: {e}", pod_dir.display()))?;
+
+    let pod_html_path = pod_dir.join("axon_pod.html");
+    let blueprint_path = prefix_dir.join("blueprint.json");
+    let rollback_manifest_path = prefix_dir.join("rollback_manifest.json");
+
+    let html = crate::pod::render_browser_pod_html(&probe.metal_target_hint);
+    let html_sha = sha256_hex(html.as_bytes());
+    fs::write(&pod_html_path, html.as_bytes())
+        .map_err(|e| format!("write axon_pod.html failed: {e}"))?;
+
+    let mut blueprint = MachineBlueprint {
+        schema: BLUEPRINT_SCHEMA.into(),
+        mode: InstallMode::BrowserPod,
+        metal_target_hint: probe.metal_target_hint.clone(),
+        active_profile: "axon-pod-browser".into(),
+        layer_digests: vec![html_sha.clone()],
+        ab_slot_a_sha256: html_sha,
+        gpu_brokers: Vec::new(),
+        enable_ubuntu_compat: false,
+        blueprint_sha256: String::new(),
+    };
+    blueprint.blueprint_sha256 = blueprint.compute_digest();
+    fs::write(
+        &blueprint_path,
+        serde_json::to_vec_pretty(&blueprint).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("write pod blueprint.json failed: {e}"))?;
+
+    let mut rb = RollbackManifest {
+        schema: ROLLBACK_SCHEMA.into(),
+        mode: InstallMode::BrowserPod,
+        prefix_dir: prefix_dir.to_path_buf(),
+        worlds_dir,
+        managed_paths: vec![pod_dir, blueprint_path.clone(), rollback_manifest_path.clone()],
+        host_ubuntu_untouched: true,
+        fallback_boot_target: Some("pod_bundle_prefix_delete".into()),
+        manifest_sha256: String::new(),
+    };
+    if !is_strictly_within_prefix(&rb.worlds_dir, prefix_dir) {
+        return Err("RollbackPathEscape: worlds_dir outside prefix".into());
+    }
+    rb.manifest_sha256 = rb.compute_digest();
+    fs::write(
+        &rollback_manifest_path,
+        serde_json::to_vec_pretty(&rb).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("write rollback_manifest.json failed: {e}"))?;
+
+    Ok(PodInstallReceipt {
+        prefix_dir: prefix_dir.to_path_buf(),
+        pod_html_path,
+        blueprint_path,
+        rollback_manifest_path,
+        has_wasmtime: probe.has_wasmtime,
+    })
+}
+
 /// Verify that `path` is strictly contained within `prefix` and contains no
 /// parent-directory (`..`) traversal components.
 fn is_strictly_within_prefix(path: &Path, prefix: &Path) -> bool {
@@ -1012,11 +1102,12 @@ fn installer_usage() -> String {
     "Usage: axon-install <subcommand> [options]  (or: axond install <subcommand> [options])\n\
      Subcommands:\n\
        probe\n\
-       plan --mode <workstation|dual-boot|overlay|compute|ram|fleet|vm> [--disk <DEV>] [--prefix <DIR>]\n\
+       plan --mode <workstation|dual-boot|overlay|compute|ram|fleet|vm|pod> [--disk <DEV>] [--prefix <DIR>]\n\
        overlay --prefix <DIR> [--seed <DIR>] [--export-blueprint <FILE>]\n\
        from-blueprint <BLUEPRINT_JSON> --prefix <DIR> [--source-store <DIR>]\n\
        rollback-ubuntu --prefix <DIR> [--purge]\n\
        vm --prefix <DIR> [--hypervisor auto|firecracker|qemu] [--kernel <PATH>]\n\
+       pod --prefix <DIR>\n\
        wizard"
         .to_string()
 }
@@ -1052,7 +1143,8 @@ pub fn run_installer_wizard<R: std::io::BufRead, W: std::io::Write>(
            4) Headless AI/RSI Compute Node (Dual-GPU gpu0 RSI ⊥ gpu1 Prod, zero desktop)\n\
            5) Stateless RAM-Only Live USB (Zero disk writes)\n\
            6) Fleet Blueprint Clone (SHA-256 content-addressed replication)\n\
-           7) Isolated KVM MicroVM (Firecracker ~200ms / QEMU UEFI, zero host disk changes)",
+           7) Isolated KVM MicroVM (Firecracker ~95ms / QEMU UEFI, zero host disk changes)\n\
+           8) Browser-Tab Axon Pod (Zero-install single-file HTML/WASM + blueprint graduation)",
         probe.cpu_cores,
         probe.has_avx2,
         probe.has_avx512,
@@ -1066,7 +1158,7 @@ pub fn run_installer_wizard<R: std::io::BufRead, W: std::io::Write>(
     let mode_raw = read_prompt_line(
         reader,
         prompt_out,
-        &format!("Mode [1-7, default {}]: ", probe.recommended_mode.as_str()),
+        &format!("Mode [1-8, default {}]: ", probe.recommended_mode.as_str()),
     )?;
     let mode = if mode_raw.is_empty() {
         probe.recommended_mode
@@ -1145,6 +1237,34 @@ pub fn run_installer_wizard<R: std::io::BufRead, W: std::io::Write>(
             } else {
                 let plan =
                     build_install_plan(InstallMode::KvmMicroVm, None, &prefix, &probe)?;
+                serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())
+            }
+        }
+        InstallMode::BrowserPod => {
+            let prefix_raw = read_prompt_line(
+                reader,
+                prompt_out,
+                "Browser Pod export prefix [default /tmp/axon_os_pod]: ",
+            )?;
+            let prefix = if prefix_raw.is_empty() {
+                PathBuf::from("/tmp/axon_os_pod")
+            } else {
+                PathBuf::from(prefix_raw)
+            };
+            let confirm = read_prompt_line(
+                reader,
+                prompt_out,
+                &format!(
+                    "Export standalone Browser-Tab Axon Pod into `{}`? [y/N]: ",
+                    prefix.display()
+                ),
+            )?;
+            if matches!(confirm.to_ascii_lowercase().as_str(), "y" | "yes") {
+                let rec = execute_pod_install(&prefix, &probe)?;
+                serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())
+            } else {
+                let plan =
+                    build_install_plan(InstallMode::BrowserPod, None, &prefix, &probe)?;
                 serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())
             }
         }
@@ -1292,6 +1412,24 @@ pub fn run_installer_cli(args: &[String]) -> Result<String, String> {
                 kernel.as_deref(),
                 &probe,
             )?;
+            serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())
+        }
+        "pod" => {
+            let mut prefix: Option<PathBuf> = None;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--prefix" if i + 1 < args.len() => {
+                        i += 1;
+                        prefix = Some(PathBuf::from(&args[i]));
+                    }
+                    other => return Err(format!("pod: unknown argument `{other}`")),
+                }
+                i += 1;
+            }
+            let prefix_dir = prefix.ok_or("pod requires --prefix <DIR>")?;
+            let probe = HardwareProbe::probe_host();
+            let rec = execute_pod_install(&prefix_dir, &probe)?;
             serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())
         }
         "rollback-ubuntu" => {
