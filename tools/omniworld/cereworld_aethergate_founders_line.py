@@ -2642,35 +2642,61 @@ export function initAethergateFoundersLine(ctx) {{
 
   // Shared reusable materials & geometries for zero-hitch (<20ms) 4-Zone streaming!
   const _zSharedMats = {{
-    vault: new THREE.MeshStandardMaterial({{ color: 0x384b57, roughness: 0.88 }}),
-    river: new THREE.MeshStandardMaterial({{ color: 0x7b3fff, emissive: 0x5c2ad6, emissiveIntensity: 0.85, roughness: 0.15, transparent: true, opacity: 0.88 }}),
-    basalt: new THREE.MeshStandardMaterial({{ color: 0x454140, roughness: 0.92 }}),
-    snow: new THREE.MeshStandardMaterial({{ color: 0xe6eef5, roughness: 0.85 }}),
-    ember: new THREE.MeshStandardMaterial({{ color: 0xff5a1f, emissive: 0xd93800, emissiveIntensity: 1.3 }}),
-    marble: new THREE.MeshStandardMaterial({{ color: 0xe2d8c5, roughness: 0.52, metalness: 0.14 }}),
-    gold: new THREE.MeshStandardMaterial({{ color: 0xd4af5f, emissive: 0x6b4c12, emissiveIntensity: 0.45, roughness: 0.25, metalness: 0.85 }}),
+    vault: new THREE.MeshStandardMaterial({{ color: 0x3b5262, roughness: 0.84 }}),
+    cisternFloor: new THREE.MeshStandardMaterial({{ color: 0x16242d, roughness: 0.72, metalness: 0.18 }}),
+    river: new THREE.MeshStandardMaterial({{ color: 0x7b3fff, emissive: 0x5c2ad6, emissiveIntensity: 1.05, roughness: 0.12, transparent: true, opacity: 0.90 }}),
+    basalt: new THREE.MeshStandardMaterial({{ color: 0x3d3837, roughness: 0.92 }}),
+    ridgeFloor: new THREE.MeshStandardMaterial({{ color: 0x2c2725, roughness: 0.94 }}),
+    snow: new THREE.MeshStandardMaterial({{ color: 0xe6eef5, roughness: 0.82 }}),
+    ember: new THREE.MeshStandardMaterial({{ color: 0xff5a1f, emissive: 0xe84118, emissiveIntensity: 1.5 }}),
+    marble: new THREE.MeshStandardMaterial({{ color: 0xe6dcc8, roughness: 0.48, metalness: 0.14 }}),
+    citadelFloor: new THREE.MeshStandardMaterial({{ color: 0x3c344d, roughness: 0.62, metalness: 0.16 }}),
+    gold: new THREE.MeshStandardMaterial({{ color: 0xd4af5f, emissive: 0x8a6418, emissiveIntensity: 0.65, roughness: 0.22, metalness: 0.88 }}),
+    beam: new THREE.MeshStandardMaterial({{ color: 0x67e8f9, emissive: 0x22d3ee, emissiveIntensity: 1.6, transparent: true, opacity: 0.62 }}),
     gate: new THREE.MeshStandardMaterial({{ color: 0x74c0fc, emissive: 0x339af0, emissiveIntensity: 0.8 }}),
     clue: new THREE.MeshStandardMaterial({{ color: 0x8f5cff, emissive: 0x6c2bd9, emissiveIntensity: 1.0 }}),
     interior: new THREE.MeshStandardMaterial({{ color: 0xd4af5f, emissive: 0x6b4c12, emissiveIntensity: 0.5 }}),
     waystone: new THREE.MeshStandardMaterial({{ color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 0.6 }}),
-    boss: new THREE.MeshStandardMaterial({{ color: 0xb91c1c, emissive: 0x7f1d1d, emissiveIntensity: 0.75 }}),
-    npc: new THREE.MeshStandardMaterial({{ color: 0xeab308, emissive: 0x713f12, emissiveIntensity: 0.4 }}),
+    boss: new THREE.MeshStandardMaterial({{ color: 0xb91c1c, emissive: 0x7f1d1d, emissiveIntensity: 0.85 }}),
+    npc: new THREE.MeshStandardMaterial({{ color: 0xeab308, emissive: 0x713f12, emissiveIntensity: 0.45 }}),
   }};
   const _zSharedGeos = {{
-    river: new THREE.BoxGeometry(10, 0.25, 180),
-    arch: new THREE.TorusGeometry(7.5, 0.9, 8, 16, Math.PI),
-    tower: new THREE.CylinderGeometry(1.4, 2.2, 13.5, 6),
-    snowCap: new THREE.ConeGeometry(2.6, 3.2, 6),
-    caldera: new THREE.TorusGeometry(18, 2.2, 8, 24),
-    col: new THREE.CylinderGeometry(0.65, 0.85, 11, 10),
-    spire: new THREE.CylinderGeometry(1.4, 3.8, 34, 8),
+    zoneFloor: new THREE.PlaneGeometry(460, 460),
+    river: new THREE.BoxGeometry(9.5, 0.25, 220),
+    arch: new THREE.TorusGeometry(9.2, 1.15, 8, 18, Math.PI),
+    pier: new THREE.BoxGeometry(2.2, 12.0, 2.2),
+    tower: new THREE.CylinderGeometry(1.6, 2.5, 15.0, 6),
+    snowCap: new THREE.ConeGeometry(2.9, 3.8, 6),
+    peak: new THREE.ConeGeometry(18, 42, 5),
+    caldera: new THREE.TorusGeometry(16, 2.4, 8, 24),
+    col: new THREE.CylinderGeometry(0.72, 0.92, 12.5, 10),
+    dais: new THREE.CylinderGeometry(7.5, 9.2, 1.4, 8),
+    spire: new THREE.CylinderGeometry(1.6, 4.2, 38, 8),
+    beam: new THREE.CylinderGeometry(0.85, 1.4, 60, 8),
     retRing: new THREE.TorusGeometry(2.0, 0.2, 10, 24),
     clue: new THREE.BoxGeometry(0.65, 0.55, 0.65),
     interArch: new THREE.TorusGeometry(1.18, 0.15, 8, 18, Math.PI),
     wsObelisk: new THREE.CylinderGeometry(0.22, 0.36, 3.2, 6),
-    boss: new THREE.OctahedronGeometry(1.65, 0),
+    boss: new THREE.OctahedronGeometry(1.85, 0),
     npc: new THREE.CylinderGeometry(0.32, 0.34, 1.55, 8),
   }};
+  _zSharedGeos.zoneFloor.rotateX(-Math.PI / 2);
+
+  let _zone1HiddenObjs = [];
+  function _toggleZone1Surface(showZone1) {{
+    if (!showZone1 && _zone1HiddenObjs.length === 0) {{
+      for (const ch of scene.children) {{
+        if (!ch || ch === root || ch.isLight || ch.name === 'playerRig') continue;
+        _zone1HiddenObjs.push({{ obj: ch, prev: ch.visible }});
+        ch.visible = false;
+      }}
+    }} else if (showZone1 && _zone1HiddenObjs.length > 0) {{
+      for (const entry of _zone1HiddenObjs) {{
+        entry.obj.visible = entry.prev;
+      }}
+      _zone1HiddenObjs = [];
+    }}
+  }}
 
   function _clearStreamedInteractives() {{
     for (const obj of streamedInteractives) {{
@@ -2687,42 +2713,68 @@ export function initAethergateFoundersLine(ctx) {{
     _clearStreamedInteractives();
     bossHud.style.display = 'none';
     if (zoneId === 'zone_1_valley') {{
+      _toggleZone1Surface(true);
       aqueductGroup.visible = true;
       return;
     }}
+    _toggleZone1Surface(false);
     aqueductGroup.visible = false;
     if (zoneId === 'zone_2_sunken_cisterns') {{
+      const flr = new THREE.Mesh(_zSharedGeos.zoneFloor, _zSharedMats.cisternFloor);
+      flr.position.y = -0.05;
+      streamedZoneGroup.add(flr);
       const river = new THREE.Mesh(_zSharedGeos.river, _zSharedMats.river);
-      river.position.set(0, 0.08, -35);
+      river.position.set(0, 0.08, -45);
       streamedZoneGroup.add(river);
-      for (let i = 0; i < 8; i++) {{
+      for (let i = 0; i < 10; i++) {{
+        const zpos = 24 - i * 16;
         const arch = new THREE.Mesh(_zSharedGeos.arch, _zSharedMats.vault);
-        arch.position.set(0, 0.5, 20 - i * 16);
-        streamedZoneGroup.add(arch);
+        arch.position.set(0, 0.5, zpos);
+        const pL = new THREE.Mesh(_zSharedGeos.pier, _zSharedMats.vault); pL.position.set(-10.2, 6, zpos);
+        const pR = new THREE.Mesh(_zSharedGeos.pier, _zSharedMats.vault); pR.position.set(10.2, 6, zpos);
+        streamedZoneGroup.add(arch, pL, pR);
       }}
+      const l1 = new THREE.PointLight(0x8f5cff, 3.2, 85); l1.position.set(0, 7.5, -18);
+      const l2 = new THREE.PointLight(0x22d3ee, 2.4, 95); l2.position.set(0, 8.5, -62);
+      streamedZoneGroup.add(l1, l2);
     }} else if (zoneId === 'zone_3_ashen_ridge') {{
+      const flr = new THREE.Mesh(_zSharedGeos.zoneFloor, _zSharedMats.ridgeFloor);
+      flr.position.y = -0.05;
+      streamedZoneGroup.add(flr);
       for (let i = 0; i < 5; i++) {{
+        const tx = -42 + i * 21;
+        const tz = -18 - (i % 2) * 18;
         const tw = new THREE.Mesh(_zSharedGeos.tower, _zSharedMats.basalt);
-        tw.position.set(-80 + i * 40, 6.7, -36 - (i % 2) * 28);
+        tw.position.set(tx, 7.5, tz);
         const cap = new THREE.Mesh(_zSharedGeos.snowCap, _zSharedMats.snow);
-        cap.position.set(tw.position.x, 14.8, tw.position.z);
+        cap.position.set(tx, 16.4, tz);
         streamedZoneGroup.add(tw, cap);
+      }}
+      for (let k = 0; k < 4; k++) {{
+        const pk = new THREE.Mesh(_zSharedGeos.peak, k % 2 === 0 ? _zSharedMats.basalt : _zSharedMats.snow);
+        pk.position.set(-68 + k * 46, 20, -92 - (k % 2) * 18);
+        streamedZoneGroup.add(pk);
       }}
       const caldera = new THREE.Mesh(_zSharedGeos.caldera, _zSharedMats.ember);
       caldera.rotation.x = Math.PI / 2;
-      caldera.position.set(12, 0.5, -124);
-      streamedZoneGroup.add(caldera);
+      caldera.position.set(0, 0.7, -54);
+      const lavaLight = new THREE.PointLight(0xff5a1f, 3.8, 110); lavaLight.position.set(0, 9, -54);
+      streamedZoneGroup.add(caldera, lavaLight);
     }} else if (zoneId === 'zone_4_highgate_citadel') {{
+      const flr = new THREE.Mesh(_zSharedGeos.zoneFloor, _zSharedMats.citadelFloor);
+      flr.position.y = -0.05;
+      streamedZoneGroup.add(flr);
       for (let i = 0; i < 10; i++) {{
-        const colL = new THREE.Mesh(_zSharedGeos.col, _zSharedMats.marble);
-        colL.position.set(-16, 5.5, 10 - i * 11);
-        const colR = new THREE.Mesh(_zSharedGeos.col, _zSharedMats.marble);
-        colR.position.set(16, 5.5, 10 - i * 11);
+        const zpos = 14 - i * 10;
+        const colL = new THREE.Mesh(_zSharedGeos.col, _zSharedMats.marble); colL.position.set(-13, 6.2, zpos);
+        const colR = new THREE.Mesh(_zSharedGeos.col, _zSharedMats.marble); colR.position.set(13, 6.2, zpos);
         streamedZoneGroup.add(colL, colR);
       }}
-      const spireCrown = new THREE.Mesh(_zSharedGeos.spire, _zSharedMats.gold);
-      spireCrown.position.set(0, 17, -112);
-      streamedZoneGroup.add(spireCrown);
+      const dais = new THREE.Mesh(_zSharedGeos.dais, _zSharedMats.marble); dais.position.set(0, 0.7, -26);
+      const spireCrown = new THREE.Mesh(_zSharedGeos.spire, _zSharedMats.gold); spireCrown.position.set(0, 19, -68);
+      const beam = new THREE.Mesh(_zSharedGeos.beam, _zSharedMats.beam); beam.position.set(0, 38, -68);
+      const goldLight = new THREE.PointLight(0xfacc15, 3.6, 120); goldLight.position.set(0, 14, -34);
+      streamedZoneGroup.add(dais, spireCrown, beam, goldLight);
     }}
     const _regStreamed = (obj) => {{ streamedZoneGroup.add(obj); streamedInteractives.push(obj); interactives.push(obj); }};
     // Clickable return-to-valley Zone Gate
