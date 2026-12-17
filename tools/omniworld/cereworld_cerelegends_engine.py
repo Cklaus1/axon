@@ -1,0 +1,1225 @@
+#!/usr/bin/env python3
+"""CereWorld — CereLegends Engine (Dwarf Fortress-Inspired Structured World History & Knowledge Graph).
+
+Combines deterministic Entity-Event-Artifact-Knowledge simulation with live AI NPC
+prompt grounding so every CereWorld (and every user-prompted Creator World) maintains
+mathematical zero-contradiction canon (`p_contra == 0`), authentic fog-of-war unreliable
+narrators, artifact provenance chains, live player-deed chronicles, and full World Owner
+configurability (`LegendsConfig` + 4 one-click studio presets).
+"""
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import random
+import re
+import sqlite3
+import tempfile
+import threading
+import time
+from typing import Any
+
+SCHEMA = "cereworld.cerelegends.v1"
+DEFAULT_DB_PATH = Path("/var/lib/axon-forge/telemetry/cereworld_cerelegends.sqlite3")
+
+VALID_MODES = ("off", "canon_only", "full_legends")
+VALID_FOG_MODES = ("strict", "guided", "open_codex")
+VALID_DEED_SCOPES = ("global_world", "per_party", "seasonal")
+VALID_CANON_STRICTNESS = ("strict_lock", "balanced", "loose_improv")
+VALID_RUMOR_SPREAD = ("instant", "delayed_distortion", "off")
+VALID_TONE_GUARDS = ("cozy", "heroic_pg13", "gritty")
+VALID_BELIEF_STATES = ("knows_truth", "believes_myth", "suspects", "unknown", "hiding_truth")
+VALID_SITE_STATES = ("intact", "drought_stressed", "burned", "shuttered", "restored", "ruined")
+
+LEGENDS_PRESETS: dict[str, dict[str, Any]] = {
+    "flagship_rpg": {
+        "mode": "full_legends",
+        "sim_years": 400,
+        "history_locked": True,
+        "fog_of_war": "strict",
+        "deed_scope": "global_world",
+        "canon_strictness": "strict_lock",
+        "artifact_lineage": True,
+        "include_player_crafts": True,
+        "rumor_spread": "delayed_distortion",
+        "tone_guard": "heroic_pg13",
+    },
+    "living_craft": {
+        "mode": "full_legends",
+        "sim_years": 50,
+        "history_locked": True,
+        "fog_of_war": "guided",
+        "deed_scope": "seasonal",
+        "canon_strictness": "balanced",
+        "artifact_lineage": True,
+        "include_player_crafts": True,
+        "rumor_spread": "instant",
+        "tone_guard": "cozy",
+    },
+    "cozy_social": {
+        "mode": "canon_only",
+        "sim_years": 0,
+        "history_locked": True,
+        "fog_of_war": "open_codex",
+        "deed_scope": "per_party",
+        "canon_strictness": "loose_improv",
+        "artifact_lineage": False,
+        "include_player_crafts": False,
+        "rumor_spread": "off",
+        "tone_guard": "cozy",
+    },
+    "arcade_racing": {
+        "mode": "off",
+        "sim_years": 0,
+        "history_locked": True,
+        "fog_of_war": "open_codex",
+        "deed_scope": "seasonal",
+        "canon_strictness": "loose_improv",
+        "artifact_lineage": False,
+        "include_player_crafts": False,
+        "rumor_spread": "off",
+        "tone_guard": "heroic_pg13",
+    },
+}
+
+DEFAULT_WORLD_PRESET_MAP: dict[str, str] = {
+    "aethergate_frontier": "flagship_rpg",
+    "neon_harbor": "flagship_rpg",
+    "sunken_catacombs": "flagship_rpg",
+    "zen_sanctuary": "living_craft",
+    "founders_campus": "living_craft",
+    "taste_arena": "living_craft",
+    "chat_sandbox": "cozy_social",
+    "sunset_speedway": "arcade_racing",
+}
+
+CANON_WORLD_SPECS: dict[str, dict[str, Any]] = {
+    "aethergate_frontier": {
+        "title": "Aethergate Frontier",
+        "genre": "heroic_fantasy_rpg",
+        "start_year": 1,
+        "current_year": 400,
+        "seed": 4001,
+        "factions": [
+            ("ironhaven_forge", "Ironhaven Forge-Guild", "Basalt craft stewardship & strict rationing", "site_ironhaven", 82, 64, "riverwatch_mill"),
+            ("riverwatch_mill", "Riverwatch Mill-Charter", "Downstream water-rights autonomy & free trade", "site_riverwatch", 76, 58, "ironhaven_forge"),
+            ("rift_wardens", "Aether Spire Wardens", "Containment of geological Rift stress", "site_spire", 68, 72, ""),
+        ],
+        "sites": [
+            ("site_ironhaven", "Ironhaven Upper Terrace", "town", "ironhaven_forge", 12, "drought_stressed", "Sable's Runic Forge", "Cooling troughs half-empty"),
+            ("site_riverwatch", "Riverwatch Mill Wharf", "town", "riverwatch_mill", 18, "drought_stressed", "Millhouse & Grain Piers", "Waterwheels stalled over cracked mud"),
+            ("site_aqueduct", "Aethergate Limestone Aqueduct", "landmark", "ironhaven_forge", 4, "drought_stressed", "Central Sluice Chamber", "Recut gauge notches below tide-mark"),
+            ("site_tavern", "Tavern Hearth & Basalt Board", "interior", "ironhaven_forge", 45, "intact", "Tavern Hearth", "Carved basalt Chess & Checkers board"),
+            ("site_spire", "Rift Spire & Obsidian Arena", "dungeon", "rift_wardens", 1, "ruined", "Obsidian Arena", "Hairline thermal fissure beneath headwaters"),
+            ("site_lamplighter", "Lamplighter Row", "district", "ironhaven_forge", 92, "intact", "Lantern Arcade", "Quiet artisan tenements"),
+        ],
+        "figures": [
+            ("fig_sable", "Sable Ironhand", "Master Runesmith & Companion", "ironhaven_forge", "site_ironhaven", 358, None, 1, 1, "Forged the lock-pins now used to starve her own town", "Short declarative weight-and-metal metaphors", "Never mocks hunger", ["stoic", "craftsman", "loyal"]),
+            ("fig_vaelor", "Captain Vaelor", "Ironhaven Gate Commander", "ironhaven_forge", "site_ironhaven", 352, None, 1, 1, "Ordered forged toll seals to keep garrison rations afloat", "Clipped military cadence, counts paces", "Never admits panic aloud", ["stern", "pragmatic", "guarded"]),
+            ("fig_corvus", "Magistrate Corvus", "Aqueduct Arbiter", "ironhaven_forge", "site_aqueduct", 339, None, 1, 2, "Drinks half-rations himself while throttling the upper sluice", "Measured, soft-spoken ledger precision", "Never raises his voice; never falsifies an ink total", ["austere", "calculating", "ascentic"]),
+            ("fig_maren", "Guildmistress Maren", "Riverwatch Mill-Charter Head", "riverwatch_mill", "site_riverwatch", 346, None, 1, 2, "Watched two mill harvests fail while upstream kilns burned", "Warm, sharp-edged merchant idioms", "Never signs an unread tally", ["sharp", "protective", "proud"]),
+            ("fig_odile", "Odile Dunmarrow", "Riverwatch Miller", "riverwatch_mill", "site_riverwatch", 349, None, 1, 2, "Kept grain reserves hidden for winter orphans", "Gentle practical rhythm, flour-dust imagery", "Never turns away a cold traveler", ["kind", "resilient"]),
+            ("fig_pell", "Pell Dunmarrow", "Mill Apprentice", "riverwatch_mill", "site_riverwatch", 384, None, 1, 2, "Carries messages across the dry sluice arches", "Quick earnest questions, remembers every promise", "Never forgets a face", ["observant", "earnest"]),
+        ],
+        "artifacts": [
+            (
+                "art_seal_chisel",
+                "Left-Tilting Wax Chisel",
+                "clue_tool",
+                "tempered_basalt_steel",
+                396,
+                "fig_sable",
+                "fig_vaelor",
+                "site_ironhaven",
+                [
+                    {"year": 396, "action": "forged", "actor": "fig_sable", "site": "site_ironhaven", "note": "Stamped with Sable's twin-anvil mark"},
+                    {"year": 398, "action": "requisitioned", "actor": "fig_vaelor", "site": "site_ironhaven", "note": "Taken without ledger receipt"},
+                    {"year": 399, "action": "used_in_forgery", "actor": "fig_vaelor", "site": "site_aqueduct", "note": "Cut asymmetric grain-toll wax seals"},
+                ],
+                "Its micro-nick matches the forged Riverwatch toll seals found at the Bazaar.",
+            ),
+            (
+                "art_ration_cup",
+                "Corvus's Worn Tin Half-Cup",
+                "relic_clue",
+                "scratched_pewter",
+                372,
+                "fig_corvus",
+                "fig_corvus",
+                "site_aqueduct",
+                [
+                    {"year": 372, "action": "issued", "actor": "fig_corvus", "site": "site_ironhaven", "note": "Standard drought-watch measure"},
+                    {"year": 399, "action": "notched", "actor": "fig_corvus", "site": "site_aqueduct", "note": "Filed down to a strict half-measure"},
+                ],
+                "Proves Corvus rations himself as harshly as the poorest terrace tenant.",
+            ),
+            (
+                "art_brass_clapper",
+                "Filed Aqueduct Warning Clapper",
+                "clue_relic",
+                "cast_brass",
+                142,
+                "fig_sable",
+                "fig_sable",
+                "site_ironhaven",
+                [
+                    {"year": 142, "action": "cast", "actor": "fig_sable", "site": "site_aqueduct", "note": "Hung in the upper sluice warning bell"},
+                    {"year": 399, "action": "silenced", "actor": "fig_corvus", "site": "site_aqueduct", "note": "Filed down so night gate adjustments made no sound"},
+                    {"year": 400, "action": "hidden", "actor": "fig_sable", "site": "site_ironhaven", "note": "Hung secretly among Sable's courtyard wind chimes"},
+                ],
+                "Confirms the night sluice bell was deliberately muted before the tremor.",
+            ),
+        ],
+        "events": [
+            ("ev_compact_004", 4, "treaty", "The Four-Hundred-Year Aqueduct Compact", "Both towns co-funded the limestone arches under equal draw law.", "Ironhaven claims it built the arches alone; Riverwatch claims sole river right.", "site_aqueduct", ["fig_corvus"], "", 0, 1),
+            ("ev_spire_crack_398", 398, "geology", "Hairline Rift Spire Fracture", "Thermal shifting beneath the Obsidian Arena lowered the natural spring by one-third.", "Dismissed as an old miner's ghost story.", "site_spire", ["fig_corvus"], "", 0, 1),
+            ("ev_sluice_throttle_399", 399, "sabotage", "Night Sluice Gate Throttling", "Magistrate Corvus quietly notched down the upper sluice gauge and silenced the warning bell to hoard reserve water for Ironhaven's furnaces.", "Ironhaven blames Riverwatch mill dams; Riverwatch blames greedy smiths.", "site_aqueduct", ["fig_corvus", "fig_sable"], "art_brass_clapper", 0, 2),
+            ("ev_forged_seals_399", 399, "forgery", "Forged Mill-Charter Toll Seals", "Captain Vaelor used Sable's missing left-tilting chisel to stamp counterfeit transit permits and divert Riverwatch grain carts.", "Publicly blamed on highland bandits.", "site_ironhaven", ["fig_vaelor"], "art_seal_chisel", 0, 2),
+        ],
+        "knowledge": [
+            ("fig_corvus", "ev_spire_crack_398", "knows_truth", "", "direct_gauge"),
+            ("fig_corvus", "ev_sluice_throttle_399", "hiding_truth", "Deflects onto seasonal snowpack shortfalls", "perpetrator"),
+            ("fig_corvus", "ev_forged_seals_399", "suspects", "Notices Vaelor's patrol receipts do not reconcile", "ledger_audit"),
+            ("fig_vaelor", "ev_forged_seals_399", "hiding_truth", "Blames border smugglers in tavern briefings", "perpetrator"),
+            ("fig_vaelor", "ev_sluice_throttle_399", "believes_myth", "Believes Riverwatch siphoned the canal first", "rumor"),
+            ("fig_vaelor", "ev_spire_crack_398", "unknown", "", "none"),
+            ("fig_sable", "ev_sluice_throttle_399", "suspects", "Found the filed bell clapper and kept quiet out of fear", "physical_evidence"),
+            ("fig_sable", "ev_forged_seals_399", "unknown", "", "none"),
+            ("fig_maren", "ev_sluice_throttle_399", "believes_myth", "Believes Ironhaven deliberately choked the entire river out of malice", "downstream_gauge"),
+            ("fig_maren", "ev_spire_crack_398", "unknown", "", "none"),
+            ("fig_pell", "ev_spire_crack_398", "unknown", "", "none"),
+            ("fig_pell", "ev_sluice_throttle_399", "believes_myth", "Heard elders whisper that Ironhaven stole the spring", "tavern_rumor"),
+            ("fig_pell", "ev_forged_seals_399", "unknown", "", "none"),
+            ("fig_odile", "ev_compact_004", "knows_truth", "", "family_almanac"),
+            ("fig_odile", "ev_sluice_throttle_399", "believes_myth", "Fears both councils are sleepwalking into arson", "witness"),
+        ],
+    },
+    "neon_harbor": {
+        "title": "Neon Harbor",
+        "genre": "cyberpunk_action_rpg",
+        "start_year": 2030,
+        "current_year": 2089,
+        "seed": 2089,
+        "factions": [
+            ("harbor_syndicate", "Kuro-Pier Independent Collective", "Street-level clinic & food-stall solidarity", "site_ramen", 72, 68, "helix_grid"),
+            ("helix_grid", "Helix Power & Transit Corp", "Algorithmic blackout tolling across upper skybridges", "site_spire_nh", 88, 74, "harbor_syndicate"),
+        ],
+        "sites": [
+            ("site_ramen", "Kuro's Midnight Ramen", "interior", "harbor_syndicate", 2064, "intact", "Neon Ramen Kiosk", "Wet cedar counter under cyan rain"),
+            ("site_clinic", "Dr. Sera's Chrome Clinic", "interior", "harbor_syndicate", 2071, "intact", "Chrome Clinic", "Off-grid cyberware bay"),
+            ("site_spire_nh", "Helix Harbor Grid Tower", "landmark", "helix_grid", 2058, "intact", "Harbor Neon Grid", "Blackout relay switchgear"),
+        ],
+        "figures": [
+            ("fig_kuro", "Kuro", "Midnight Ramen Chef", "harbor_syndicate", "site_ramen", 2036, None, 1, 1, "Lost his restaurant lease in the 2081 grid squeeze", "Warm ladle-steam brevity", "Never serves corporate couriers ahead of dockworkers", ["warm", "observant"]),
+            ("fig_sera", "Dr. Sera", "Street Cyber-Surgeon", "harbor_syndicate", "site_clinic", 2049, None, 1, 1, "Left Helix Bio after seeing unconsented neural telemetry", "Crisp clinical precision", "Never installs spyware firmware", ["sharp", "ethical"]),
+            ("fig_vance", "Detective Vance", "Precinct-9 Investigator", "harbor_syndicate", "site_ramen", 2044, None, 1, 2, "Carries a burned badge from the blackout inquest", "Dry rain-soaked noir cadence", "Never ignores a power-meter spike", ["dogged", "skeptical"]),
+        ],
+        "artifacts": [
+            ("art_relay_key", "Blackout Override Fob", "key_relic", "anodized_titanium", 2084, "fig_sera", "fig_vance", "site_clinic", [{"year": 2084, "action": "forged", "actor": "fig_sera", "site": "site_clinic", "note": "Cloned from a dead relay module"}, {"year": 2088, "action": "entrusted", "actor": "fig_vance", "site": "site_ramen", "note": "Passed across a ramen bowl in the rain"}], "Unlocks the blackout audit log inside Helix Harbor Grid Tower."),
+        ],
+        "events": [
+            ("ev_nh_blackout_2087", 2087, "blackout", "The 72-Hour Dockside Rolling Blackout", "Helix intentionally browned out Pier 4 to force independent stall buyouts.", "Blamed publicly on salt-fog transformer corrosion.", "site_spire_nh", ["fig_sera", "fig_vance"], "art_relay_key", 0, 1),
+        ],
+        "knowledge": [
+            ("fig_sera", "ev_nh_blackout_2087", "knows_truth", "", "clinic_power_logs"),
+            ("fig_vance", "ev_nh_blackout_2087", "suspects", "Has the override fob but needs substation proof", "inquest"),
+            ("fig_kuro", "ev_nh_blackout_2087", "believes_myth", "Suspects bad weather plus lazy repair crews", "street_talk"),
+        ],
+    },
+    "zen_sanctuary": {
+        "title": "Zen Sanctuary",
+        "genre": "meditative_craft_rpg",
+        "start_year": 1820,
+        "current_year": 2026,
+        "seed": 1820,
+        "factions": [("shrine_keepers", "Koi Terrace Keepers", "Seasonal craft, tea & stillness", "site_koi_pavilion", 80, 92, "")],
+        "sites": [("site_koi_pavilion", "Koi Terrace Tea Pavilion", "interior", "shrine_keepers", 1842, "intact", "Tea Pavilion", "Turquoise lotus pond & cedar eaves")],
+        "figures": [("fig_hana", "Hana Shrine Keeper", "Tea & Go Master", "shrine_keepers", "site_koi_pavilion", 1986, None, 1, 1, "Guards the cracked Cloud Bell since the typhoon", "Calm seasonal metaphors", "Never rushes a guest", ["serene", "perceptive"])],
+        "artifacts": [("art_stone_bowl", "River-Worn Slate Go Bowls", "heirloom", "cedar_and_slate", 1898, "fig_hana", "fig_hana", "site_koi_pavilion", [{"year": 1898, "action": "carved", "actor": "fig_hana", "site": "site_koi_pavilion", "note": "Turned from storm-felled cedar"}], "Every stone still carries salt sheen from the valley mist.")],
+        "events": [("ev_zen_bell_1998", 1998, "storm", "The Autumn Typhoon That Cracked the Cloud Bell", "A hillside cedar fell against the bronze bell, giving it a softer fifth harmonic.", "Locals say the mountain retuned the bell itself.", "site_koi_pavilion", ["fig_hana"], "art_stone_bowl", 0, 1)],
+        "knowledge": [("fig_hana", "ev_zen_bell_1998", "knows_truth", "", "shrine_chronicle")],
+    },
+    "sunken_catacombs": {
+        "title": "Sunken Catacombs",
+        "genre": "dark_fantasy_dungeon_rpg",
+        "start_year": 100,
+        "current_year": 612,
+        "seed": 612,
+        "factions": [("torchbearers", "Torchbearer Remnant", "Keep the Abyssal Seal lit", "site_camp", 60, 55, "")],
+        "sites": [("site_camp", "Torchbearer Camp", "interior", "torchbearers", 580, "intact", "Campfire Brazier", "Only dry stonework above the flooded crypts")],
+        "figures": [("fig_ash_peddler", "Ash Peddler", "Crypt Reliquary Merchant", "torchbearers", "site_camp", 562, None, 1, 1, "Survived the bell-ringer's toll by plugging his ears with beeswax", "Hushed echoing whispers", "Never rings a bell underground", ["cautious", "cryptic"])],
+        "artifacts": [("art_wax_plugs", "Bell-Warden's Beeswax Seal", "relic", "amber_wax", 590, "fig_ash_peddler", "fig_ash_peddler", "site_camp", [{"year": 590, "action": "poured", "actor": "fig_ash_peddler", "site": "site_camp", "note": "Sealed against resonant dread"}], "Mutes the Warden's Phase-2 toll shockwave.")],
+        "events": [("ev_sc_flood_540", 540, "flood", "The Sinking of the Lower Reliquary", "Subterranean aquifers broke through the seal masonry after an unpermitted excavation.", "Pilgrims call it the Warden's wrath.", "site_camp", ["fig_ash_peddler"], "art_wax_plugs", 0, 1)],
+        "knowledge": [("fig_ash_peddler", "ev_sc_flood_540", "knows_truth", "", "relinquished_diary")],
+    },
+    "founders_campus": {
+        "title": "Venture City (Founders Campus)",
+        "genre": "social_startup_sim",
+        "start_year": 1995,
+        "current_year": 2026,
+        "seed": 2026,
+        "factions": [("campus_guild", "Venture City Builders", "Ship playable products over slide decks", "site_plaza", 86, 84, "")],
+        "sites": [("site_plaza", "Waterfront Demo Day Plaza", "landmark", "campus_guild", 2018, "intact", "Demo Day Stage", "Glass computing wings & clock towers")],
+        "figures": [("fig_maya", "Maya Chen", "Seed Partner & Blitz Chess Host", "campus_guild", "site_plaza", 1989, None, 1, 1, "Backed a flashy deck once that had zero users", "Crisp zero-fluff questions", "Never praises vanity TAM numbers", ["direct", "incisive"])],
+        "artifacts": [("art_first_board", "First Cohort Blitz Clock", "trophy", "walnut_and_brass", 2019, "fig_maya", "fig_maya", "site_plaza", [{"year": 2019, "action": "engraved", "actor": "fig_maya", "site": "site_plaza", "note": "Gift from Cohort 01 winners"}], "Tracks three-minute pitches and blitz chess alike.")],
+        "events": [("ev_vc_demo01", 2019, "launch", "Cohort 01 Waterfront Demo Day", "Three solo builders shipped live playable prototypes on the dock after the projector died.", "Remembered as the origin of the 'live demo or bust' rule.", "site_plaza", ["fig_maya"], "art_first_board", 0, 1)],
+        "knowledge": [("fig_maya", "ev_vc_demo01", "knows_truth", "", "witness")],
+    },
+    "taste_arena": {
+        "title": "Taste Arena",
+        "genre": "culinary_and_aesthetic_craft",
+        "start_year": 1970,
+        "current_year": 2026,
+        "seed": 1970,
+        "factions": [("hearth_judges", "Golden Hearth Guild", "Sensory craft & honest critique", "site_gallery", 84, 88, "")],
+        "sites": [("site_gallery", "Master Pantry & Tasting Gallery", "interior", "hearth_judges", 1992, "intact", "Tasting Gallery", "360-degree rotating critique pedestals")],
+        "figures": [("fig_kenji_ta", "Kenji Artisan", "Gallery Craft Curator", "hearth_judges", "site_gallery", 1982, None, 1, 1, "Prefers flawed honesty over polished imitation", "Measured tactile detail", "Never hands out empty praise", ["discerning", "warm"])],
+        "artifacts": [("art_seasoned_wok", "Thirty-Year Carbon Wok", "tool", "blued_carbon_steel", 1996, "fig_kenji_ta", "fig_kenji_ta", "site_gallery", [{"year": 1996, "action": "seasoned", "actor": "fig_kenji_ta", "site": "site_gallery", "note": "Tempered over white-oak embers"}], "Retains clean wok-hei heat across every live duel.")],
+        "events": [("ev_ta_duel_2015", 2015, "competition", "The Blind Broth Tiebreaker", "A humble street bowl defeated a 14-course tasting menu under blind judging.", "Sparked the Arena's strict blind-rating charter.", "site_gallery", ["fig_kenji_ta"], "art_seasoned_wok", 0, 1)],
+        "knowledge": [("fig_kenji_ta", "ev_ta_duel_2015", "knows_truth", "", "judge_ledger")],
+    },
+    "sunset_speedway": {
+        "title": "Sunset Speedway",
+        "genre": "arcade_drift_racing",
+        "start_year": 1988,
+        "current_year": 2026,
+        "seed": 1988,
+        "factions": [("apex_club", "Solaris Apex Drivers", "Clean lines & drift precision", "site_pits", 90, 90, "")],
+        "sites": [("site_pits", "Apex GT Pit Garage", "interior", "apex_club", 1994, "intact", "Pit Garage", "Coastal dusk telemetry bay")],
+        "figures": [("fig_vega", "Marshal Vega", "Track Steward", "apex_club", "site_pits", 1978, None, 1, 2, "Set the standing wet-lap record in 2009", "Crisp pit-radio callouts", "Never ignores unsafe corner cutting", ["fair", "focused"])],
+        "artifacts": [("art_lap_watch", "2009 Wet-Apex Split Watch", "trophy", "brushed_steel", 2009, "fig_vega", "fig_vega", "site_pits", [{"year": 2009, "action": "awarded", "actor": "fig_vega", "site": "site_pits", "note": "Timed at 1:18.42 in coastal rain"}], "Still ticks on the pit wall above Bay 1.")],
+        "events": [("ev_ss_record_2009", 2009, "race", "The Coastal Squall Lap Record", "Marshal Vega held a clean 1:18.42 on semi-slicks through Turn 4 rain.", "Drivers swear nobody has matched it without rain tires.", "site_pits", ["fig_vega"], "art_lap_watch", 0, 1)],
+        "knowledge": [("fig_vega", "ev_ss_record_2009", "knows_truth", "", "telemetry")],
+    },
+    "chat_sandbox": {
+        "title": "Friends Lounge (Chat Sandbox)",
+        "genre": "cozy_polyglot_social",
+        "start_year": 2020,
+        "current_year": 2026,
+        "seed": 2020,
+        "factions": [("lantern_hosts", "Starlight Lantern Circle", "Warm polyglot friendship & tabletop play", "site_lounge", 88, 95, "")],
+        "sites": [("site_lounge", "Starlight Lantern Courtyard", "landmark", "lantern_hosts", 2022, "intact", "Fireside Lantern Tabletop", "Sakura courtyard with warm Edison lights")],
+        "figures": [("fig_aria", "Aria", "Polyglot Host & Tabletop Partner", "lantern_hosts", "site_lounge", 1998, None, 1, 1, "Keeps every guest's private conversation strictly confidential", "Warm, curious, naturally bilingual", "Never leaks private memory across guests", ["welcoming", "attentive"])],
+        "artifacts": [("art_tea_kettle", "Roasted Barley Tea Kettle", "keepsake", "cast_iron", 2022, "fig_aria", "fig_aria", "site_lounge", [{"year": 2022, "action": "gifted", "actor": "fig_aria", "site": "site_lounge", "note": "Brought on opening night under the sakura tree"}], "Poured whenever a new guest wins a game of Chess or Go.")],
+        "events": [("ev_cs_open_2022", 2022, "festival", "First Lantern Lighting Night", "Twelve strangers spoke seven languages over one Chess board until dawn.", "Remembered as the founding tradition of Fireside Plaza.", "site_lounge", ["fig_aria"], "art_tea_kettle", 0, 1)],
+        "knowledge": [("fig_aria", "ev_cs_open_2022", "knows_truth", "", "founder")],
+    },
+}
+
+
+def _now_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _extract_prompt_theme_tokens(prompt: str) -> list[str]:
+    stop = {
+        "the", "and", "for", "with", "that", "this", "from", "into", "where", "make", "world",
+        "create", "build", "about", "there", "their", "have", "over", "under", "between",
+    }
+    toks = [w.capitalize() for w in re.findall(r"[A-Za-z]{4,}", str(prompt or "")) if w.lower() not in stop]
+    seen: list[str] = []
+    for t in toks:
+        if t not in seen:
+            seen.append(t)
+    return seen or ["Aether", "Glass", "Tide", "Spire", "Guild", "Brass"]
+
+
+class CereLegendsEngine:
+    """Thread-safe SQLite Dwarf Fortress-inspired World History & Knowledge Graph."""
+
+    def __init__(self, db_path: Path | str = DEFAULT_DB_PATH) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
+            self._init_schema()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _init_schema(self) -> None:
+        self._conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS worlds (
+                world_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                genre TEXT NOT NULL,
+                start_year INTEGER NOT NULL,
+                current_year INTEGER NOT NULL,
+                seed INTEGER NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS world_configs (
+                world_id TEXT PRIMARY KEY,
+                preset TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                sim_years INTEGER NOT NULL,
+                world_seed INTEGER NOT NULL,
+                history_locked INTEGER NOT NULL,
+                fog_of_war TEXT NOT NULL,
+                deed_scope TEXT NOT NULL,
+                canon_strictness TEXT NOT NULL,
+                artifact_lineage INTEGER NOT NULL,
+                include_player_crafts INTEGER NOT NULL,
+                rumor_spread TEXT NOT NULL,
+                tone_guard TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS factions (
+                world_id TEXT NOT NULL,
+                faction_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                ideology TEXT NOT NULL,
+                home_site_id TEXT NOT NULL,
+                power INTEGER NOT NULL,
+                stability INTEGER NOT NULL,
+                grievance_target TEXT NOT NULL,
+                PRIMARY KEY (world_id, faction_id)
+            );
+            CREATE TABLE IF NOT EXISTS sites (
+                world_id TEXT NOT NULL,
+                site_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                faction_id TEXT NOT NULL,
+                founded_year INTEGER NOT NULL,
+                state TEXT NOT NULL,
+                landmark_prop TEXT NOT NULL,
+                scar_note TEXT NOT NULL,
+                PRIMARY KEY (world_id, site_id)
+            );
+            CREATE TABLE IF NOT EXISTS historical_figures (
+                world_id TEXT NOT NULL,
+                figure_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                faction_id TEXT NOT NULL,
+                home_site_id TEXT NOT NULL,
+                birth_year INTEGER NOT NULL,
+                death_year INTEGER,
+                alive INTEGER NOT NULL,
+                tier INTEGER NOT NULL,
+                wound TEXT NOT NULL,
+                voice_cadence TEXT NOT NULL,
+                taboo_rule TEXT NOT NULL,
+                traits_json TEXT NOT NULL,
+                PRIMARY KEY (world_id, figure_id)
+            );
+            CREATE TABLE IF NOT EXISTS artifacts (
+                world_id TEXT NOT NULL,
+                artifact_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                material TEXT NOT NULL,
+                forged_year INTEGER NOT NULL,
+                creator_figure_id TEXT NOT NULL,
+                current_holder_id TEXT NOT NULL,
+                site_id TEXT NOT NULL,
+                provenance_json TEXT NOT NULL,
+                lore_secret TEXT NOT NULL,
+                PRIMARY KEY (world_id, artifact_id)
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                world_id TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                year INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                truth_summary TEXT NOT NULL,
+                public_myth TEXT NOT NULL,
+                site_id TEXT NOT NULL,
+                actor_ids_json TEXT NOT NULL,
+                artifact_id TEXT NOT NULL,
+                player_caused INTEGER NOT NULL,
+                act_band INTEGER NOT NULL,
+                PRIMARY KEY (world_id, event_id)
+            );
+            CREATE TABLE IF NOT EXISTS knowledge_edges (
+                world_id TEXT NOT NULL,
+                figure_id TEXT NOT NULL,
+                event_id TEXT NOT NULL,
+                belief_state TEXT NOT NULL,
+                distortion_note TEXT NOT NULL,
+                source TEXT NOT NULL,
+                PRIMARY KEY (world_id, figure_id, event_id)
+            );
+            CREATE TABLE IF NOT EXISTS player_deeds (
+                world_id TEXT NOT NULL,
+                deed_id TEXT NOT NULL,
+                player_id TEXT NOT NULL,
+                year INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                summary TEXT NOT NULL,
+                affected_site_id TEXT NOT NULL,
+                affected_faction_id TEXT NOT NULL,
+                ts_utc TEXT NOT NULL,
+                PRIMARY KEY (world_id, deed_id)
+            );
+            """
+        )
+        self._conn.commit()
+
+    # ------------------------------------------------------------------
+    # World Owner Configuration (Presets + 8 Creator God Mode Knobs)
+    # ------------------------------------------------------------------
+    def get_world_config(self, world_id: str) -> dict[str, Any]:
+        wid = str(world_id or "aethergate_frontier").strip()
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM world_configs WHERE world_id=?", (wid,)).fetchone()
+            if row:
+                d = dict(row)
+                d["history_locked"] = bool(d["history_locked"])
+                d["artifact_lineage"] = bool(d["artifact_lineage"])
+                d["include_player_crafts"] = bool(d["include_player_crafts"])
+                return d
+            preset_name = DEFAULT_WORLD_PRESET_MAP.get(wid, "flagship_rpg")
+            base = dict(LEGENDS_PRESETS[preset_name])
+            seed = int((CANON_WORLD_SPECS.get(wid) or {}).get("seed") or (int(hashlib.sha256(wid.encode()).hexdigest()[:8], 16) % 100000))
+            return self.set_world_config(wid, {"preset": preset_name, "world_seed": seed, **base})
+
+    def set_world_config(self, world_id: str, updates: dict[str, Any]) -> dict[str, Any]:
+        wid = str(world_id or "").strip()
+        if not wid:
+            raise ValueError("world_id is required")
+        with self._lock:
+            cur_row = self._conn.execute("SELECT * FROM world_configs WHERE world_id=?", (wid,)).fetchone()
+            preset = str(updates.get("preset") or (cur_row["preset"] if cur_row else DEFAULT_WORLD_PRESET_MAP.get(wid, "flagship_rpg"))).strip()
+            if preset not in LEGENDS_PRESETS:
+                preset = "flagship_rpg"
+            if cur_row and "preset" not in updates:
+                cfg: dict[str, Any] = dict(cur_row)
+            else:
+                cfg = {"world_id": wid, "preset": preset, "world_seed": cur_row["world_seed"] if cur_row else 42, **LEGENDS_PRESETS[preset]}
+            cfg["preset"] = preset
+            for k in ("mode", "fog_of_war", "deed_scope", "canon_strictness", "rumor_spread", "tone_guard"):
+                if k in updates and updates[k] is not None:
+                    cfg[k] = str(updates[k]).strip()
+            if cfg["mode"] not in VALID_MODES:
+                raise ValueError(f"invalid mode: {cfg['mode']}")
+            if cfg["fog_of_war"] not in VALID_FOG_MODES:
+                raise ValueError(f"invalid fog_of_war: {cfg['fog_of_war']}")
+            if cfg["deed_scope"] not in VALID_DEED_SCOPES:
+                raise ValueError(f"invalid deed_scope: {cfg['deed_scope']}")
+            if cfg["canon_strictness"] not in VALID_CANON_STRICTNESS:
+                raise ValueError(f"invalid canon_strictness: {cfg['canon_strictness']}")
+            if cfg["rumor_spread"] not in VALID_RUMOR_SPREAD:
+                raise ValueError(f"invalid rumor_spread: {cfg['rumor_spread']}")
+            if cfg["tone_guard"] not in VALID_TONE_GUARDS:
+                raise ValueError(f"invalid tone_guard: {cfg['tone_guard']}")
+            if "sim_years" in updates and updates["sim_years"] is not None:
+                cfg["sim_years"] = max(0, min(1000, int(updates["sim_years"])))
+            if "world_seed" in updates and updates["world_seed"] is not None:
+                cfg["world_seed"] = int(updates["world_seed"])
+            for bk in ("history_locked", "artifact_lineage", "include_player_crafts"):
+                if bk in updates and updates[bk] is not None:
+                    cfg[bk] = bool(updates[bk])
+                else:
+                    cfg[bk] = bool(cfg.get(bk, True))
+            now = _now_utc()
+            self._conn.execute(
+                """
+                INSERT INTO world_configs (
+                    world_id, preset, mode, sim_years, world_seed, history_locked,
+                    fog_of_war, deed_scope, canon_strictness, artifact_lineage,
+                    include_player_crafts, rumor_spread, tone_guard, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(world_id) DO UPDATE SET
+                    preset=excluded.preset, mode=excluded.mode, sim_years=excluded.sim_years,
+                    world_seed=excluded.world_seed, history_locked=excluded.history_locked,
+                    fog_of_war=excluded.fog_of_war, deed_scope=excluded.deed_scope,
+                    canon_strictness=excluded.canon_strictness, artifact_lineage=excluded.artifact_lineage,
+                    include_player_crafts=excluded.include_player_crafts, rumor_spread=excluded.rumor_spread,
+                    tone_guard=excluded.tone_guard, updated_at=excluded.updated_at
+                """,
+                (
+                    wid, cfg["preset"], cfg["mode"], int(cfg["sim_years"]), int(cfg["world_seed"]),
+                    1 if cfg["history_locked"] else 0, cfg["fog_of_war"], cfg["deed_scope"],
+                    cfg["canon_strictness"], 1 if cfg["artifact_lineage"] else 0,
+                    1 if cfg["include_player_crafts"] else 0, cfg["rumor_spread"], cfg["tone_guard"], now,
+                ),
+            )
+            self._conn.commit()
+            return self.get_world_config(wid)
+
+    def _clear_world_unlocked(self, world_id: str) -> None:
+        for tbl in ("player_deeds", "knowledge_edges", "events", "artifacts", "historical_figures", "sites", "factions", "worlds"):
+            self._conn.execute(f"DELETE FROM {tbl} WHERE world_id=?", (world_id,))
+
+    # ------------------------------------------------------------------
+    # Mode A: Seed Canon CereWorld History Graphs (All 8 Worlds)
+    # ------------------------------------------------------------------
+    def seed_canon_world(self, world_id: str, *, force: bool = False) -> dict[str, Any]:
+        wid = str(world_id or "aethergate_frontier").strip()
+        spec = CANON_WORLD_SPECS.get(wid)
+        if not spec:
+            raise ValueError(f"unknown canon world_id: {wid}")
+        with self._lock:
+            exists = self._conn.execute("SELECT 1 FROM worlds WHERE world_id=?", (wid,)).fetchone()
+            if exists and not force:
+                self.get_world_config(wid)
+                return self.get_world_snapshot(wid)
+            self._clear_world_unlocked(wid)
+            self._conn.execute(
+                "INSERT INTO worlds VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (wid, spec["title"], spec["genre"], spec["start_year"], spec["current_year"], spec["seed"], _now_utc()),
+            )
+            for f in spec["factions"]:
+                self._conn.execute("INSERT INTO factions VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (wid, *f))
+            for s in spec["sites"]:
+                self._conn.execute("INSERT INTO sites VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (wid, *s))
+            for fg in spec["figures"]:
+                self._conn.execute(
+                    "INSERT INTO historical_figures VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (wid, *fg[:12], json.dumps(fg[12])),
+                )
+            for a in spec["artifacts"]:
+                self._conn.execute(
+                    "INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (wid, *a[:8], json.dumps(a[8]), a[9]),
+                )
+            for ev in spec["events"]:
+                self._conn.execute(
+                    "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (wid, *ev[:7], json.dumps(ev[7]), ev[8], ev[9], ev[10]),
+                )
+            for ke in spec["knowledge"]:
+                self._conn.execute("INSERT INTO knowledge_edges VALUES (?, ?, ?, ?, ?, ?)", (wid, *ke))
+            self._conn.commit()
+            self.get_world_config(wid)
+            return self.get_world_snapshot(wid)
+
+    # ------------------------------------------------------------------
+    # Mode B: Fast Deterministic 200-Year Creator World History Simulator
+    # ------------------------------------------------------------------
+    def simulate_creator_world(
+        self,
+        world_id: str,
+        prompt: str,
+        *,
+        years: int = 200,
+        seed: int = 42,
+        tone_guard: str = "heroic_pg13",
+    ) -> dict[str, Any]:
+        """Run a deterministic (<0.5s) Dwarf Fortress-style macro history simulation from any prompt."""
+        t0 = time.perf_counter()
+        wid = re.sub(r"[^a-z0-9_\-]", "_", str(world_id or "creator_world").strip().lower())
+        years = max(20, min(1000, int(years)))
+        rng = random.Random(int(seed))
+        tokens = _extract_prompt_theme_tokens(prompt)
+        primary = tokens[0]
+        secondary = tokens[1] if len(tokens) > 1 else "Canal"
+        tertiary = tokens[2] if len(tokens) > 2 else "Spire"
+
+        with self._lock:
+            self._clear_world_unlocked(wid)
+            self._conn.execute(
+                "INSERT INTO worlds VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (wid, f"{primary} {secondary} Chronicle", "creator_simulated", 1, years, int(seed), _now_utc()),
+            )
+            # 1. Generate 3 rival factions
+            faction_suffixes = ("Guild", "Charter", "Conclave")
+            factions: list[dict[str, Any]] = []
+            for i in range(3):
+                tok = tokens[i % len(tokens)]
+                fid = f"fac_{i + 1}"
+                sid = f"site_{i * 2 + 1}"
+                factions.append({
+                    "id": fid,
+                    "name": f"The {tok} {faction_suffixes[i]}",
+                    "ideology": f"Controls {tok.lower()} craft and tolls across the {secondary.lower()} basin",
+                    "home_site": sid,
+                    "power": rng.randint(55, 88),
+                    "stability": rng.randint(50, 82),
+                    "grievance": f"fac_{((i + 1) % 3) + 1}",
+                })
+            for f in factions:
+                self._conn.execute(
+                    "INSERT INTO factions VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (wid, f["id"], f["name"], f["ideology"], f["home_site"], f["power"], f["stability"], f["grievance"]),
+                )
+
+            # 2. Generate 7 sites
+            site_kinds = ("citadel", "wharf", "atelier", "vault", "market", "sanctum", "ruin")
+            sites: list[dict[str, Any]] = []
+            for i in range(7):
+                sid = f"site_{i + 1}"
+                fac = factions[i % len(factions)]
+                tok = tokens[(i + 1) % len(tokens)]
+                fy = rng.randint(1, max(2, years // 8))
+                sites.append({
+                    "id": sid,
+                    "name": f"{tok} {site_kinds[i].capitalize()}",
+                    "kind": site_kinds[i],
+                    "faction_id": fac["id"],
+                    "founded_year": fy,
+                    "state": "intact",
+                })
+                self._conn.execute(
+                    "INSERT INTO sites VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (wid, sid, sites[-1]["name"], site_kinds[i], fac["id"], fy, "intact", f"{tok} Landmark", ""),
+                )
+
+            # 3. Generate 24 interconnected historical figures across eras (some deceased legends, majority alive)
+            first_names = ("Sera", "Orin", "Maren", "Corin", "Tamsin", "Bram", "Liora", "Dax", "Nadia", "Kael", "Yara", "Oswin", "Vesper", "Ivo", "Lin", "Torin", "Asha", "Caleb", "Rina", "Elden", "Zara", "Hector", "Mina", "Gideon")
+            surnames = ("Vane", "Kessler", "Moreau", "Sato", "Briar", "Hollis", "Valen", "Oakhart", "Mercer", "Quill", "Cinder", "Tide")
+            roles = ("Master Artisan", "Harbor Steward", "Archivist", "Captain", "Broker", "Smuggler", "Apprentice", "Bell-Keeper")
+            cadences = ("Clipped ledger-like precision", "Warm trade metaphors", "Dry dry-dock understatement", "Hushed cautious whispers")
+            figures: list[dict[str, Any]] = []
+            for i in range(24):
+                fid = f"fig_{i + 1:02d}"
+                fac = factions[i % len(factions)]
+                site = sites[i % len(sites)]
+                is_ancient = i < 6
+                if is_ancient:
+                    by = rng.randint(max(1, site["founded_year"]), max(10, years // 2))
+                    dy: int | None = min(years - 5, by + rng.randint(35, 72))
+                    alive = 0
+                else:
+                    by = rng.randint(max(1, years - 62), max(2, years - 18))
+                    dy = None
+                    alive = 1
+                nm = f"{first_names[i]} {surnames[i % len(surnames)]}"
+                fig = {
+                    "id": fid,
+                    "name": nm,
+                    "role": roles[i % len(roles)],
+                    "faction_id": fac["id"],
+                    "home_site": site["id"],
+                    "birth_year": by,
+                    "death_year": dy,
+                    "alive": alive,
+                    "tier": 1 if i in (6, 7, 8) else (2 if i < 14 else 3),
+                }
+                figures.append(fig)
+                self._conn.execute(
+                    "INSERT INTO historical_figures VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        wid, fid, nm, fig["role"], fac["id"], site["id"], by, dy, alive, fig["tier"],
+                        f"Witnessed the {tertiary.lower()} dispute of year {max(by + 10, years - 12)}",
+                        cadences[i % len(cadences)],
+                        "Never breaks guild silence without physical proof",
+                        json.dumps([rng.choice(["cautious", "proud", "curious", "pragmatic"]), rng.choice(["loyal", "skeptical", "meticulous"])]),
+                    ),
+                )
+
+            # 4. Generate 12 artifacts with strictly chronological provenance chains
+            materials = ("blown_obsidian_glass", "river_brass", "etched_slate", "clockwork_copper", "salt_iron", "gilded_cedar")
+            art_nouns = ("Compass", "Ledger", "Key", "Chisel", "Lantern", "Signet", "Astrolabe", "Vial", "Bell", "Blade", "Map", "Cup")
+            artifacts: list[dict[str, Any]] = []
+            for i in range(12):
+                aid = f"art_{i + 1:02d}"
+                creator = figures[i % len(figures)]
+                c_end = creator["death_year"] or years
+                f_yr = rng.randint(min(c_end, creator["birth_year"] + 15), max(min(c_end, creator["birth_year"] + 15), c_end - 2))
+                holder = figures[(i + 6) % len(figures)]
+                h_start = max(f_yr + 1, holder["birth_year"] + 10)
+                if h_start > years:
+                    holder = creator
+                    h_start = f_yr
+                prov = [
+                    {"year": f_yr, "action": "forged", "actor": creator["id"], "site": creator["home_site"], "note": f"Crafted by {creator['name']}"},
+                ]
+                if holder["id"] != creator["id"]:
+                    mid_yr = min(years, h_start)
+                    prov.append({"year": mid_yr, "action": rng.choice(["inherited", "stolen", "traded"]), "actor": holder["id"], "site": holder["home_site"], "note": f"Claimed by {holder['name']}"})
+                if prov[-1]["year"] < years:
+                    prov.append({"year": years, "action": "located", "actor": holder["id"], "site": holder["home_site"], "note": f"Currently kept at {holder['home_site']}"})
+                name = f"{tokens[i % len(tokens)]} {art_nouns[i]}"
+                artifacts.append({"id": aid, "name": name, "year": f_yr, "holder": holder["id"], "site": holder["home_site"]})
+                self._conn.execute(
+                    "INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (wid, aid, name, "relic", materials[i % len(materials)], f_yr, creator["id"], holder["id"], holder["home_site"], json.dumps(prov), f"Bears hidden maker mark contradicting {factions[i % 3]['name']} records."),
+                )
+
+            # 5. Generate 36 causally grounded historical events + asymmetric fog-of-war knowledge edges
+            ev_kinds = ("treaty", "sabotage", "trade_dispute", "heist", "discovery", "rival_pact") if tone_guard == "cozy" else ("treaty", "sabotage", "arson", "embargo", "heist", "betrayal", "discovery")
+            living = [fg for fg in figures if fg["alive"] == 1]
+            for i in range(36):
+                eid = f"ev_{i + 1:03d}"
+                kind = ev_kinds[i % len(ev_kinds)]
+                # Choose an actor whose lifespan covers the event year cleanly
+                actor = figures[i % len(figures)]
+                a_start = max(1, actor["birth_year"] + 12)
+                a_end = actor["death_year"] if actor["death_year"] is not None else years
+                if a_start > a_end:
+                    a_start = max(1, actor["birth_year"])
+                ev_yr = rng.randint(min(a_start, a_end), max(a_start, a_end))
+                site = sites[i % len(sites)]
+                ev_yr = max(ev_yr, site["founded_year"])
+                if actor["death_year"] is not None and ev_yr > actor["death_year"]:
+                    actor = living[i % len(living)]
+                    ev_yr = max(actor["birth_year"] + 5, site["founded_year"])
+                    ev_yr = min(ev_yr, years)
+                art_id = artifacts[i % len(artifacts)]["id"] if i % 3 == 0 else ""
+                truth = f"In year {ev_yr}, {actor['name']} executed a {kind} at {site['name']} shifting {primary.lower()} leverage."
+                myth = f"Popular rumor claims rival agents caused the {kind} at {site['name']} in year {ev_yr}."
+                act_band = 1 if ev_yr < years - 15 else (2 if ev_yr < years - 2 else 3)
+                self._conn.execute(
+                    "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (wid, eid, ev_yr, kind, f"The Year-{ev_yr} {site['name']} {kind.replace('_', ' ').title()}", truth, myth, site["id"], json.dumps([actor["id"]]), art_id, 0, act_band),
+                )
+                # Populate fog-of-war knowledge edges for living NPCs
+                for fg in living:
+                    if fg["id"] == actor["id"]:
+                        bstate = "hiding_truth" if kind in ("sabotage", "arson", "heist", "betrayal") else "knows_truth"
+                        src = "participant"
+                    elif fg["home_site"] == site["id"]:
+                        bstate = "suspects" if kind in ("sabotage", "heist", "betrayal") else "knows_truth"
+                        src = "local_witness"
+                    elif fg["faction_id"] == actor["faction_id"]:
+                        bstate = "believes_myth"
+                        src = "faction_briefing"
+                    else:
+                        bstate = "unknown" if act_band >= 2 else "believes_myth"
+                        src = "distant_rumor" if bstate == "believes_myth" else "none"
+                    self._conn.execute(
+                        "INSERT INTO knowledge_edges VALUES (?, ?, ?, ?, ?, ?)",
+                        (wid, fg["id"], eid, bstate, "" if bstate != "believes_myth" else myth, src),
+                    )
+
+            self._conn.commit()
+            self.set_world_config(wid, {"preset": "flagship_rpg", "sim_years": years, "world_seed": int(seed), "tone_guard": tone_guard})
+            snap = self.get_world_snapshot(wid)
+            snap["sim_wall_ms"] = round((time.perf_counter() - t0) * 1000.0, 2)
+            return snap
+
+    # ------------------------------------------------------------------
+    # Live Player-Deed Chronicle & Rumor Propagation
+    # ------------------------------------------------------------------
+    def record_player_deed(
+        self,
+        world_id: str,
+        *,
+        player_id: str,
+        kind: str,
+        title: str,
+        summary: str,
+        affected_site_id: str = "",
+        affected_faction_id: str = "",
+        new_site_state: str = "",
+    ) -> dict[str, Any]:
+        wid = str(world_id or "").strip()
+        with self._lock:
+            w = self._conn.execute("SELECT current_year FROM worlds WHERE world_id=?", (wid,)).fetchone()
+            if not w:
+                if wid in CANON_WORLD_SPECS:
+                    self.seed_canon_world(wid)
+                    w = self._conn.execute("SELECT current_year FROM worlds WHERE world_id=?", (wid,)).fetchone()
+                else:
+                    raise ValueError(f"world not found: {wid}")
+            yr = int(w["current_year"])
+            now = _now_utc()
+            deed_id = f"deed_{int(time.time() * 1000)}_{hashlib.sha1((title + player_id).encode()).hexdigest()[:6]}"
+            ev_id = f"ev_{deed_id}"
+            self._conn.execute(
+                "INSERT INTO player_deeds VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (wid, deed_id, str(player_id)[:64], yr, str(kind)[:48], str(title)[:140], str(summary)[:500], affected_site_id, affected_faction_id, now),
+            )
+            myth = f"Tavern talk says a wanderer ({player_id}) reshaped {affected_site_id or wid}: {title}."
+            self._conn.execute(
+                "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (wid, ev_id, yr, f"player_{kind}", str(title)[:140], str(summary)[:500], myth, affected_site_id, json.dumps([str(player_id)]), "", 1, 3),
+            )
+            if affected_site_id and new_site_state in VALID_SITE_STATES:
+                self._conn.execute(
+                    "UPDATE sites SET state=?, scar_note=? WHERE world_id=? AND site_id=?",
+                    (new_site_state, str(title)[:140], wid, affected_site_id),
+                )
+            # Propagate witness truth vs distant rumor according to world config
+            cfg = self.get_world_config(wid)
+            spread = cfg.get("rumor_spread", "delayed_distortion")
+            propagated = 0
+            if spread != "off":
+                figs = self._conn.execute("SELECT figure_id, home_site_id FROM historical_figures WHERE world_id=? AND alive=1", (wid,)).fetchall()
+                for fg in figs:
+                    if fg["home_site_id"] == affected_site_id or spread == "instant":
+                        bstate = "knows_truth"
+                        dist = ""
+                        src = "direct_witness"
+                    else:
+                        bstate = "believes_myth"
+                        dist = myth
+                        src = "tavern_telephone"
+                    self._conn.execute(
+                        "INSERT OR REPLACE INTO knowledge_edges VALUES (?, ?, ?, ?, ?, ?)",
+                        (wid, fg["figure_id"], ev_id, bstate, dist, src),
+                    )
+                    propagated += 1
+            self._conn.commit()
+            return {"ok": True, "deed_id": deed_id, "event_id": ev_id, "world_id": wid, "year": yr, "propagated_npcs": propagated, "new_site_state": new_site_state}
+
+    # ------------------------------------------------------------------
+    # Fog-of-War AI NPC Canon Context + Contradiction Guard (p_contra)
+    # ------------------------------------------------------------------
+    def get_npc_canon_context(self, world_id: str, figure_id: str) -> dict[str, Any]:
+        wid = str(world_id or "").strip()
+        with self._lock:
+            if not self._conn.execute("SELECT 1 FROM worlds WHERE world_id=?", (wid,)).fetchone() and wid in CANON_WORLD_SPECS:
+                self.seed_canon_world(wid)
+            cfg = self.get_world_config(wid)
+            fg = self._conn.execute("SELECT * FROM historical_figures WHERE world_id=? AND figure_id=?", (wid, figure_id)).fetchone()
+            if not fg:
+                return {"ok": False, "error": f"figure not found: {figure_id}"}
+            rows = self._conn.execute(
+                """
+                SELECT ke.belief_state, ke.distortion_note, ke.source, ev.*
+                FROM knowledge_edges ke
+                JOIN events ev ON ev.world_id = ke.world_id AND ev.event_id = ke.event_id
+                WHERE ke.world_id=? AND ke.figure_id=?
+                ORDER BY ev.year ASC
+                """,
+                (wid, figure_id),
+            ).fetchall()
+            known_truths, believed_myths, hidden_secrets, suspects, forbidden_spoilers = [], [], [], [], []
+            for r in rows:
+                entry = {"event_id": r["event_id"], "year": r["year"], "title": r["title"], "player_caused": bool(r["player_caused"])}
+                bs = r["belief_state"]
+                if bs == "knows_truth":
+                    known_truths.append({**entry, "summary": r["truth_summary"]})
+                elif bs == "believes_myth":
+                    believed_myths.append({**entry, "belief": r["distortion_note"] or r["public_myth"]})
+                elif bs == "hiding_truth":
+                    hidden_secrets.append({**entry, "truth": r["truth_summary"], "cover_story": r["distortion_note"] or r["public_myth"]})
+                elif bs == "suspects":
+                    suspects.append({**entry, "clue": r["distortion_note"] or r["public_myth"]})
+                elif bs == "unknown":
+                    forbidden_spoilers.append({**entry, "forbidden_fact": r["truth_summary"]})
+
+            deeds = [
+                dict(r)
+                for r in self._conn.execute(
+                    "SELECT deed_id, player_id, year, kind, title, summary FROM player_deeds WHERE world_id=? ORDER BY year DESC LIMIT 8",
+                    (wid,),
+                ).fetchall()
+            ]
+            arts = [
+                {
+                    "artifact_id": r["artifact_id"],
+                    "name": r["name"],
+                    "material": r["material"],
+                    "provenance": json.loads(r["provenance_json"]),
+                    "lore_secret": r["lore_secret"],
+                }
+                for r in self._conn.execute(
+                    "SELECT * FROM artifacts WHERE world_id=? AND (current_holder_id=? OR creator_figure_id=?)",
+                    (wid, figure_id, figure_id),
+                ).fetchall()
+            ]
+            return {
+                "ok": True,
+                "world_id": wid,
+                "figure": {
+                    "figure_id": fg["figure_id"],
+                    "name": fg["name"],
+                    "role": fg["role"],
+                    "faction_id": fg["faction_id"],
+                    "home_site_id": fg["home_site_id"],
+                    "alive": bool(fg["alive"]),
+                    "wound": fg["wound"],
+                    "voice_cadence": fg["voice_cadence"],
+                    "taboo_rule": fg["taboo_rule"],
+                    "traits": json.loads(fg["traits_json"]),
+                },
+                "legends_config": cfg,
+                "known_truths": known_truths,
+                "believed_myths": believed_myths,
+                "suspects": suspects,
+                "hidden_secrets": hidden_secrets,
+                "forbidden_spoilers": forbidden_spoilers if cfg["fog_of_war"] != "open_codex" else [],
+                "held_or_created_artifacts": arts if cfg["artifact_lineage"] else [],
+                "recent_player_deeds": deeds,
+            }
+
+    def check_dialogue_contradictions(self, world_id: str, figure_id: str, utterance: str) -> dict[str, Any]:
+        """Flag spoiler leaks or forbidden canon violations in an AI NPC's proposed utterance."""
+        ctx = self.get_npc_canon_context(world_id, figure_id)
+        if not ctx.get("ok"):
+            return ctx
+        low = str(utterance or "").lower()
+        violations: list[dict[str, str]] = []
+        # Check whether an NPC leaked a forbidden spoiler they have 'unknown' belief on
+        for sp in ctx.get("forbidden_spoilers", []):
+            title_words = [w for w in re.findall(r"[a-z]{5,}", sp["title"].lower()) if w not in ("year", "world", "event")]
+            fact_words = [w for w in re.findall(r"[a-z]{6,}", sp["forbidden_fact"].lower()) if w not in ("publicly", "caused", "quietly")]
+            hits = [w for w in set(title_words + fact_words) if w in low]
+            if len(hits) >= 3:
+                violations.append({"type": "spoiler_leak", "event_id": sp["event_id"], "matched_tokens": ", ".join(hits[:5])})
+        return {
+            "ok": True,
+            "world_id": world_id,
+            "figure_id": figure_id,
+            "contradiction_free": len(violations) == 0,
+            "p_contra": 0.0 if not violations else 1.0,
+            "violations": violations,
+        }
+
+    def verify_canon_consistency(self, world_id: str) -> dict[str, Any]:
+        """Mathematically verify zero chronological, provenance, or belief contradictions."""
+        wid = str(world_id or "").strip()
+        with self._lock:
+            w = self._conn.execute("SELECT * FROM worlds WHERE world_id=?", (wid,)).fetchone()
+            if not w:
+                return {"ok": False, "consistent": False, "errors": [f"world not found: {wid}"]}
+            cur_yr = int(w["current_year"])
+            errors: list[str] = []
+
+            # 1. Figure lifespans valid
+            figs = {r["figure_id"]: dict(r) for r in self._conn.execute("SELECT * FROM historical_figures WHERE world_id=?", (wid,)).fetchall()}
+            for fid, fg in figs.items():
+                if fg["death_year"] is not None and int(fg["death_year"]) < int(fg["birth_year"]):
+                    errors.append(f"figure_lifespan_inverted:{fid}")
+                if fg["birth_year"] > cur_yr:
+                    errors.append(f"figure_born_in_future:{fid}")
+
+            # 2. Artifact provenance chains chronologically monotonic
+            for r in self._conn.execute("SELECT * FROM artifacts WHERE world_id=?", (wid,)).fetchall():
+                prov = json.loads(r["provenance_json"])
+                if not prov:
+                    errors.append(f"artifact_empty_provenance:{r['artifact_id']}")
+                    continue
+                yrs = [int(step["year"]) for step in prov]
+                if yrs != sorted(yrs):
+                    errors.append(f"artifact_non_monotonic:{r['artifact_id']}")
+                if yrs[0] != int(r["forged_year"]) or yrs[-1] > cur_yr:
+                    errors.append(f"artifact_year_bounds:{r['artifact_id']}")
+
+            # 3. Event years within world bounds & living actor constraints
+            for r in self._conn.execute("SELECT * FROM events WHERE world_id=?", (wid,)).fetchall():
+                ey = int(r["year"])
+                if ey < int(w["start_year"]) or ey > cur_yr:
+                    errors.append(f"event_year_oob:{r['event_id']}")
+                for aid in json.loads(r["actor_ids_json"]):
+                    if aid in figs and figs[aid]["death_year"] is not None and ey > int(figs[aid]["death_year"]):
+                        errors.append(f"dead_actor_in_event:{r['event_id']}:{aid}")
+
+            # 4. Knowledge edges use valid belief states
+            for r in self._conn.execute("SELECT * FROM knowledge_edges WHERE world_id=?", (wid,)).fetchall():
+                if r["belief_state"] not in VALID_BELIEF_STATES:
+                    errors.append(f"invalid_belief_state:{r['figure_id']}:{r['event_id']}")
+
+            return {
+                "ok": True,
+                "world_id": wid,
+                "consistent": len(errors) == 0,
+                "p_contra": 0.0 if not errors else round(len(errors) / max(1, len(figs)), 4),
+                "errors": errors,
+            }
+
+    def get_world_snapshot(self, world_id: str) -> dict[str, Any]:
+        wid = str(world_id or "aethergate_frontier").strip()
+        with self._lock:
+            w = self._conn.execute("SELECT * FROM worlds WHERE world_id=?", (wid,)).fetchone()
+            if not w:
+                if wid in CANON_WORLD_SPECS:
+                    return self.seed_canon_world(wid)
+                return {"ok": False, "error": f"world not found: {wid}"}
+            cfg = self.get_world_config(wid)
+            return {
+                "ok": True,
+                "schema": SCHEMA,
+                "world": dict(w),
+                "config": cfg,
+                "factions": [dict(r) for r in self._conn.execute("SELECT * FROM factions WHERE world_id=?", (wid,)).fetchall()],
+                "sites": [dict(r) for r in self._conn.execute("SELECT * FROM sites WHERE world_id=?", (wid,)).fetchall()],
+                "figures": [
+                    {**dict(r), "alive": bool(r["alive"]), "traits": json.loads(r["traits_json"])}
+                    for r in self._conn.execute("SELECT * FROM historical_figures WHERE world_id=?", (wid,)).fetchall()
+                ],
+                "artifacts": [
+                    {**dict(r), "provenance": json.loads(r["provenance_json"])}
+                    for r in self._conn.execute("SELECT * FROM artifacts WHERE world_id=?", (wid,)).fetchall()
+                ],
+                "events": [
+                    {**dict(r), "actor_ids": json.loads(r["actor_ids_json"]), "player_caused": bool(r["player_caused"])}
+                    for r in self._conn.execute("SELECT * FROM events WHERE world_id=? ORDER BY year ASC", (wid,)).fetchall()
+                ],
+                "player_deeds": [dict(r) for r in self._conn.execute("SELECT * FROM player_deeds WHERE world_id=? ORDER BY year DESC", (wid,)).fetchall()],
+                "consistency": self.verify_canon_consistency(wid),
+            }
+
+
+_ENGINE_LOCK = threading.Lock()
+_DEFAULT_ENGINE: CereLegendsEngine | None = None
+
+
+def get_default_engine() -> CereLegendsEngine:
+    global _DEFAULT_ENGINE
+    with _ENGINE_LOCK:
+        if _DEFAULT_ENGINE is None:
+            _DEFAULT_ENGINE = CereLegendsEngine(DEFAULT_DB_PATH)
+        return _DEFAULT_ENGINE
+
+
+def handle_legends_api(payload: dict[str, Any], engine: CereLegendsEngine | None = None) -> dict[str, Any]:
+    eng = engine or get_default_engine()
+    action = str(payload.get("action") or "snapshot").strip().lower()
+    wid = str(payload.get("world_id") or "aethergate_frontier").strip()
+    try:
+        if action == "snapshot":
+            return eng.get_world_snapshot(wid)
+        if action == "seed_world":
+            return eng.seed_canon_world(wid, force=bool(payload.get("force", False)))
+        if action == "simulate_creator_world":
+            return eng.simulate_creator_world(
+                wid,
+                str(payload.get("prompt") or "A sunken steampunk Venice where two glassblower guilds rival for tides"),
+                years=int(payload.get("years", 200)),
+                seed=int(payload.get("seed", 42)),
+                tone_guard=str(payload.get("tone_guard", "heroic_pg13")),
+            )
+        if action == "record_player_deed":
+            return eng.record_player_deed(
+                wid,
+                player_id=str(payload.get("player_id") or "wayfarer"),
+                kind=str(payload.get("kind") or "milestone"),
+                title=str(payload.get("title") or "Recorded World Deed"),
+                summary=str(payload.get("summary") or "Player reshaped valley history."),
+                affected_site_id=str(payload.get("affected_site_id") or ""),
+                affected_faction_id=str(payload.get("affected_faction_id") or ""),
+                new_site_state=str(payload.get("new_site_state") or ""),
+            )
+        if action == "npc_context":
+            return eng.get_npc_canon_context(wid, str(payload.get("figure_id") or ""))
+        if action == "check_contradictions":
+            return eng.check_dialogue_contradictions(wid, str(payload.get("figure_id") or ""), str(payload.get("utterance") or ""))
+        if action == "get_config":
+            return {"ok": True, "world_id": wid, "config": eng.get_world_config(wid), "presets": LEGENDS_PRESETS}
+        if action == "set_config":
+            cfg = eng.set_world_config(wid, dict(payload.get("config") or payload))
+            return {"ok": True, "world_id": wid, "config": cfg}
+        if action == "verify_consistency":
+            return eng.verify_canon_consistency(wid)
+        return {"ok": False, "error": f"unknown action: {action}"}
+    except (ValueError, TypeError) as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def run_self_test() -> dict[str, Any]:
+    checks: dict[str, bool] = {}
+    with tempfile.TemporaryDirectory() as td:
+        eng = CereLegendsEngine(Path(td) / "test_legends.sqlite3")
+        try:
+            # 1. Seed & consistency-check all 8 canonical CereWorlds
+            all_8_ok = True
+            for wid in CANON_WORLD_SPECS:
+                snap = eng.seed_canon_world(wid, force=True)
+                if not (snap.get("ok") and snap.get("consistency", {}).get("consistent")):
+                    all_8_ok = False
+            checks["all_8_canon_worlds_consistent"] = all_8_ok
+
+            # 2. Aethergate fog-of-war: Pell must NOT know Spire Crack or Forged Seals; Corvus hides Sluice Throttle
+            ctx_pell = eng.get_npc_canon_context("aethergate_frontier", "fig_pell")
+            ctx_corvus = eng.get_npc_canon_context("aethergate_frontier", "fig_corvus")
+            checks["aethergate_fog_of_war_asymmetric"] = (
+                len(ctx_pell["forbidden_spoilers"]) >= 2
+                and len(ctx_corvus["hidden_secrets"]) >= 1
+                and ctx_corvus["figure"]["taboo_rule"] != ""
+            )
+
+            # 3. Spoiler guard catches Pell leaking Vaelor's forged seals, passes normal rumor dialogue
+            bad_line = eng.check_dialogue_contradictions(
+                "aethergate_frontier",
+                "fig_pell",
+                "Captain Vaelor used Sable's left-tilting chisel to stamp forged counterfeit transit permits and divert grain!",
+            )
+            good_line = eng.check_dialogue_contradictions(
+                "aethergate_frontier",
+                "fig_pell",
+                "The mill wheels have been dry for weeks — elders whisper Ironhaven took the spring.",
+            )
+            checks["spoiler_guard_catches_leak_and_allows_canon"] = (
+                bad_line["contradiction_free"] is False and good_line["contradiction_free"] is True
+            )
+
+            # 4. 200-year procedural Creator World simulation (<500ms, deterministic, zero contradictions)
+            sim1 = eng.simulate_creator_world(
+                "sunken_venice",
+                "A sunken steampunk Venice where two glassblower guilds wage a secret canal war",
+                years=200,
+                seed=777,
+            )
+            checks["creator_world_200yr_fast_rich_consistent"] = (
+                sim1["ok"]
+                and sim1["sim_wall_ms"] < 500.0
+                and len(sim1["figures"]) >= 20
+                and len(sim1["artifacts"]) >= 12
+                and len(sim1["events"]) >= 30
+                and sim1["consistency"]["consistent"]
+            )
+
+            # 5. Player deed chronicle updates site state & propagates truth/rumor to NPCs
+            deed = eng.record_player_deed(
+                "aethergate_frontier",
+                player_id="mel_wayfarer",
+                kind="aqueduct_restored",
+                title="Restored the Aethergate Aqueduct",
+                summary="Sealed the Rift fissure and opened the central sluice gates for both towns.",
+                affected_site_id="site_aqueduct",
+                affected_faction_id="ironhaven_forge",
+                new_site_state="restored",
+            )
+            snap_after = eng.get_world_snapshot("aethergate_frontier")
+            aq_site = next(s for s in snap_after["sites"] if s["site_id"] == "site_aqueduct")
+            checks["player_deed_mutates_site_and_propagates"] = (
+                deed["ok"] and deed["propagated_npcs"] >= 5 and aq_site["state"] == "restored"
+            )
+
+            # 6. World Owner LegendsConfig & presets round-trip
+            cfg_before = eng.get_world_config("sunset_speedway")
+            cfg_after = eng.set_world_config("sunset_speedway", {"preset": "living_craft", "sim_years": 75, "fog_of_war": "guided"})
+            checks["world_owner_config_presets_ok"] = (
+                cfg_before["mode"] == "off"
+                and cfg_after["mode"] == "full_legends"
+                and cfg_after["sim_years"] == 75
+                and cfg_after["fog_of_war"] == "guided"
+            )
+        finally:
+            eng.close()
+
+    wrong = sum(1 for v in checks.values() if not v)
+    return {
+        "schema": SCHEMA,
+        "self_test_pass": wrong == 0,
+        "WrongAcc": wrong,
+        "checks": checks,
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="CereWorld CereLegends History & Knowledge Graph Engine")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--seed-all", action="store_true")
+    args = ap.parse_args()
+    if args.self_test:
+        res = run_self_test()
+        print(json.dumps(res, indent=2))
+        return 0 if res["self_test_pass"] else 1
+    if args.seed_all:
+        eng = get_default_engine()
+        summary = {}
+        for wid in CANON_WORLD_SPECS:
+            snap = eng.seed_canon_world(wid, force=True)
+            summary[wid] = {
+                "figures": len(snap["figures"]),
+                "artifacts": len(snap["artifacts"]),
+                "events": len(snap["events"]),
+                "consistent": snap["consistency"]["consistent"],
+                "mode": snap["config"]["mode"],
+            }
+        print(json.dumps({"ok": True, "seeded_worlds": summary}, indent=2))
+        return 0
+    print(json.dumps({"schema": SCHEMA, "canon_worlds": list(CANON_WORLD_SPECS.keys()), "presets": list(LEGENDS_PRESETS.keys())}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

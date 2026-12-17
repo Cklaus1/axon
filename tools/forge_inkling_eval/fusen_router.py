@@ -12020,6 +12020,23 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps({"ok": True, "campus": snap}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"founders/campus: {exc}"}).encode("utf-8"))
+            elif urllib.parse.urlsplit(self.path).path in ("/v1/cereworld/legends/snapshot", "/v1/cereworld/legends/npc-context", "/v1/cereworld/legends/config"):
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_cerelegends_engine import handle_legends_api  # type: ignore[import-not-found]
+                    _split = urllib.parse.urlsplit(self.path)
+                    _qs = urllib.parse.parse_qs(_split.query)
+                    _wid = _qs.get("world_id", _qs.get("world", ["aethergate_frontier"]))[0]
+                    if _split.path == "/v1/cereworld/legends/npc-context":
+                        _fid = _qs.get("figure_id", ["fig_sable"])[0]
+                        _res = handle_legends_api({"action": "npc_context", "world_id": _wid, "figure_id": _fid})
+                    elif _split.path == "/v1/cereworld/legends/config":
+                        _res = handle_legends_api({"action": "get_config", "world_id": _wid})
+                    else:
+                        _res = handle_legends_api({"action": "snapshot", "world_id": _wid})
+                    self._send(200 if _res.get("ok") else 404, "application/json", json.dumps(_res).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"legends: {exc}"}).encode("utf-8"))
             elif urllib.parse.urlsplit(self.path).path == "/v1/cereworld/onboarding/funnel":
                 try:
                     _ensure_omniworld_path()
@@ -13923,6 +13940,28 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(status_code, "application/json", json.dumps(res).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"tabletop/action: {exc}"}).encode("utf-8"))
+                return
+
+            if urllib.parse.urlsplit(self.path).path == "/v1/cereworld/legends/action":
+                if length > 262_144:
+                    self._send(413, "application/json", b'{"error":"payload_too_large"}')
+                    return
+                raw_in = self.rfile.read(length)
+                try:
+                    data = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(data, dict):
+                    self._send(400, "application/json", b'{"error":"JSON body must be an object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_cerelegends_engine import handle_legends_api  # type: ignore[import-not-found]
+                    res = handle_legends_api(data)
+                    self._send(200 if res.get("ok") else 400, "application/json", json.dumps(res).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"legends/action: {exc}"}).encode("utf-8"))
                 return
 
             if urllib.parse.urlsplit(self.path).path == "/v1/cereworld/onboarding/survey":
