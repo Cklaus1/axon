@@ -92,6 +92,19 @@ UPGRADE_SYSTEM_REGISTRY: tuple[UpgradeTargetSpec, ...] = (
         live_runner_ready=True,
     ),
     UpgradeTargetSpec(
+        slot="qwen4_35b_gdn_band4",
+        wave=1,
+        model_name="Qwen4-35B-A3B (CerePack v3.1)",
+        model_path=str(DEFAULT_QWEN4_BASE),
+        archevolve_domain="llm",
+        target_layers="layers[34,35,37,38].linear_attn",
+        conversion_mode="gdn_band4",
+        soft_loss="reverse_kl_ce",
+        min_free_vram_gib=24.0,
+        require_causal=True,
+        live_runner_ready=True,
+    ),
+    UpgradeTargetSpec(
         slot="qwen4_35b_coconut_jepa",
         wave=1,
         model_name="Qwen4-35B-A3B (CerePack v3.1)",
@@ -512,6 +525,55 @@ class ActiveArchDeploymentRegistry:
         self._save_atomic(data)
         return new_active
 
+    def record_benchmark_slot(
+        self,
+        slot: str,
+        *,
+        candidate_name: str,
+        candidate_sha256: str,
+        promote: bool,
+        gate: dict[str, Any],
+        artifact_path: str = "",
+        extra_meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Atomically record Systems-Pack or Ecosystem A/B promotion/rejection with rollback history."""
+        data = self._load()
+        slot_rec = data["slots"].get(slot) or {"version": 0, "active": None, "previous": None}
+        if promote:
+            prev_active = slot_rec.get("active")
+            next_ver = int(slot_rec.get("version", 0)) + 1
+            new_active = {
+                "version": next_ver,
+                "artifact_path": artifact_path,
+                "artifact_sha256": candidate_sha256,
+                "candidate_name": candidate_name,
+                "candidate_sha256": candidate_sha256,
+                "gate": gate,
+                "extra_meta": extra_meta or {},
+                "promoted_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+            }
+            data["slots"][slot] = {
+                "version": next_ver,
+                "active": new_active,
+                "previous": prev_active,
+                "last_evaluated_sha256": candidate_sha256,
+            }
+            data["history"].append({"event": "PROMOTE", "slot": slot, **new_active})
+            self._save_atomic(data)
+            return new_active
+        slot_rec["last_evaluated_sha256"] = candidate_sha256
+        data["slots"][slot] = slot_rec
+        data["history"].append({
+            "event": "REJECT",
+            "slot": slot,
+            "candidate_name": candidate_name,
+            "candidate_sha256": candidate_sha256,
+            "gate": gate,
+            "ts_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        })
+        self._save_atomic(data)
+        return slot_rec
+
     def record_rejection(
         self,
         slot: str,
@@ -681,6 +743,7 @@ def run_qwen4_wave1_live(
     kl_beta: float = 0.45,
     lr: float = 4e-4,
     seed: int = 909,
+    prefer_op: str = "",
     dry_run_no_deploy: bool = False,
 ) -> dict[str, Any]:
     """Run live Stage 0->1->2->3 conversion & A/B promotion on real Qwen4-35B-A3B CerePack v3.1 (single load!)."""
@@ -754,7 +817,17 @@ def run_qwen4_wave1_live(
 
     for slot in targets:
         spec = REGISTRY_BY_SLOT[slot]
-        win = select_archevolve_winner(archive_path, spec.archevolve_domain)
+        if prefer_op and prefer_op in SEED_SOURCES and spec.conversion_mode in ("gdn_replace", "gdn_band4", "coconut_graft"):
+            src = SEED_SOURCES[prefer_op]
+            win = {
+                "name": prefer_op,
+                "domain": spec.archevolve_domain,
+                "iso_score": 0.0,
+                "source": src,
+                "sha256": hashlib.sha256(src.encode("utf-8")).hexdigest(),
+            }
+        else:
+            win = select_archevolve_winner(archive_path, spec.archevolve_domain)
         if win is None:
             results.append({"slot": slot, "ok": False, "reason": "no_archevolve_winner"})
             continue
@@ -765,48 +838,60 @@ def run_qwen4_wave1_live(
             continue
 
         t_slot = time.perf_counter()
-        orig_l38_attn = model.layers[38].linear_attn
+        band4_layers = (34, 35, 37, 38)
+        orig_gdn_layers = {L: model.layers[L].linear_attn for L in band4_layers}
         orig_l39_mlp = model.layers[39].mlp
         stage1_metrics: dict[str, Any] = {}
         trained_module: nn.Module
         causal_leak = 0.0
 
         try:
-            if spec.conversion_mode == "gdn_replace":
-                # Stage 0: Capture real Layer-38 GDN teacher (X_38, Y_38) pairs with zero extra VRAM
-                captured: list[tuple[torch.Tensor, torch.Tensor]] = []
+            if spec.conversion_mode in ("gdn_replace", "gdn_band4"):
+                target_ls = (38,) if spec.conversion_mode == "gdn_replace" else band4_layers
+                captured_by_l: dict[int, list[tuple[torch.Tensor, torch.Tensor]]] = {L: [] for L in target_ls}
+                handles = []
+                for L in target_ls:
+                    def _mk_hook(layer_idx: int) -> Callable[..., None]:
+                        def _hook(_mod: nn.Module, inp: tuple[Any, ...], out: Any) -> None:
+                            x_t = inp[0]
+                            y_t = out[0] if isinstance(out, tuple) else out
+                            captured_by_l[layer_idx].append((x_t.detach().cpu(), y_t.detach().cpu()))
+                        return _hook
+                    handles.append(model.layers[L].linear_attn.register_forward_hook(_mk_hook(L)))
+                try:
+                    model.eval()
+                    with torch.no_grad():
+                        for ex in train_enc[: min(24, len(train_enc))]:
+                            ids = ex["ids"].to(dev)
+                            _ = _run_qwen4_forward(model, ids)
+                finally:
+                    for h in handles:
+                        h.remove()
 
-                def _hook(_mod: nn.Module, inp: tuple[Any, ...], out: Any) -> None:
-                    x_t = inp[0]
-                    y_t = out[0] if isinstance(out, tuple) else out
-                    captured.append((x_t.detach().cpu(), y_t.detach().cpu()))
-
-                handle = model.layers[38].linear_attn.register_forward_hook(_hook)
-                model.eval()
-                with torch.no_grad():
-                    for ex in train_enc[: min(24, len(train_enc))]:
-                        ids = ex["ids"].to(dev)
-                        _ = _run_qwen4_forward(model, ids)
-                handle.remove()
-
-                adapter = SurgicalMixerAdapter(
-                    op_cls=op_cls,
-                    d_model=hidden,
-                    d_inner=d_inner,
-                    n_heads=8,
-                    zero_init_out=False,
-                    stage4_ckpt=DEFAULT_STAGE4_DIR / "llm_prh_jepa_stage4.pt",
-                ).to(dev)
-                leak_ok, causal_leak = verify_adapter_causal_leak(adapter, hidden, dev, require_causal=True)
-                if not leak_ok:
-                    raise RuntimeError(f"Adapter failed causal leak check: {causal_leak}")
-
-                # Stage 1: Parallel Layer-38 hidden-state alignment
-                stage1_metrics = run_stage1_layer_mse_alignment(
-                    adapter, captured, device=dev, steps=stage1_steps, lr=3e-3, seed=seed,
-                )
-                model.layers[38].linear_attn = adapter
-                trained_module = adapter
+                adapters = nn.ModuleDict()
+                per_layer_s1: dict[str, Any] = {}
+                max_leak = 0.0
+                for L in target_ls:
+                    ad = SurgicalMixerAdapter(
+                        op_cls=op_cls,
+                        d_model=hidden,
+                        d_inner=d_inner,
+                        n_heads=8,
+                        zero_init_out=False,
+                        stage4_ckpt=DEFAULT_STAGE4_DIR / "llm_prh_jepa_stage4.pt",
+                    ).to(dev)
+                    leak_ok, lk = verify_adapter_causal_leak(ad, hidden, dev, require_causal=True)
+                    if not leak_ok:
+                        raise RuntimeError(f"Adapter L{L} failed causal leak check: {lk}")
+                    max_leak = max(max_leak, lk)
+                    per_layer_s1[f"L{L}"] = run_stage1_layer_mse_alignment(
+                        ad, captured_by_l[L], device=dev, steps=stage1_steps, lr=3e-3, seed=seed + L,
+                    )
+                    model.layers[L].linear_attn = ad
+                    adapters[f"L{L}"] = ad
+                causal_leak = max_leak
+                stage1_metrics = per_layer_s1[f"L{target_ls[0]}"] if len(target_ls) == 1 else {"layers": per_layer_s1}
+                trained_module = adapters[f"L{target_ls[0]}"] if len(target_ls) == 1 else adapters
 
             elif spec.conversion_mode == "coconut_graft":
                 adapter = SurgicalMixerAdapter(
@@ -839,6 +924,7 @@ def run_qwen4_wave1_live(
             val_stage1 = float(evaluate_val_loss(model, val_enc, dev))
 
             # Stage 2: End-to-End Soft Reverse-KL Distillation Healing (only swapped/grafted module trains!)
+            trained_module.train()
             trainable = [p for p in trained_module.parameters() if p.requires_grad]
             opt = torch.optim.AdamW(trainable, lr=lr, weight_decay=0.01)
             sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, stage2_steps), eta_min=lr * 0.15)
@@ -925,7 +1011,8 @@ def run_qwen4_wave1_live(
                 hf.write(json.dumps({"ts_utc": dt.datetime.now(dt.timezone.utc).isoformat(), **row}) + "\n")
         finally:
             # Always restore base Qwen4 layers cleanly between tracks!
-            model.layers[38].linear_attn = orig_l38_attn
+            for L, orig_mod in orig_gdn_layers.items():
+                model.layers[L].linear_attn = orig_mod
             model.layers[39].mlp = orig_l39_mlp
 
     peak_vram = round(torch.cuda.max_memory_allocated(0) / (1024 * 1024), 1) if dev.type == "cuda" else 0.0
@@ -965,6 +1052,188 @@ def run_qwen4_wave1_live(
     lines.append("")
     (report_dir / "ARCH_UPGRADE_BENCH.md").write_text("\n".join(lines), encoding="utf-8")
     return rep
+
+
+# ---------------------------------------------------------------------------
+# 3b. Unified Multi-System UpgradeBench Orchestrator (Systems + Ecosystem + Pretrained)
+# ---------------------------------------------------------------------------
+
+def run_unified_upgrade_bench(
+    *,
+    device: str = "cuda:0",
+    include_systems: bool = True,
+    include_ecosystem: bool = True,
+    include_wave1: bool = False,
+    ecosystem_d_model: int = 256,
+    ecosystem_steps: int = 120,
+    systems_slot_filter: set[str] | None = None,
+    ecosystem_slot_filter: set[str] | None = None,
+    deploy_dir: Path = DEFAULT_DEPLOY_DIR,
+    report_dir: Path = DEFAULT_REPORT_DIR,
+    history_jsonl: Path = DEFAULT_HISTORY_JSONL,
+    dry_run_no_deploy: bool = False,
+) -> dict[str, Any]:
+    """Run unified Axon/Cere/LoopGate/Worlds/Compression/Media + Tier-1/2 Ecosystem + optional Wave-1 Qwen4-35B."""
+    dev = validate_device(str(device))
+    reg = ActiveArchDeploymentRegistry(deploy_dir)
+    t0 = time.perf_counter()
+    sections: dict[str, Any] = {}
+    master_rows: list[dict[str, Any]] = []
+    total_promoted = 0
+    total_evaluated = 0
+    all_wrong_acc = 0
+
+    if include_systems:
+        from upgrade_bench_systems_pack import run_systems_pack_bench  # noqa: E402
+        sys_rep = run_systems_pack_bench(device=str(dev), slot_filter=systems_slot_filter, out_dir=report_dir)
+        sections["systems_pack"] = {
+            "evaluated": sys_rep["evaluated"],
+            "promoted_count": sys_rep["promoted_count"],
+            "wrong_acc": sys_rep["wrong_acc"],
+        }
+        all_wrong_acc += int(sys_rep.get("wrong_acc", 0))
+        for r in sys_rep["results"]:
+            total_evaluated += 1
+            if r["promote"]:
+                total_promoted += 1
+            cand_sig = hashlib.sha256(json.dumps({"slot": r["slot"], "details": r["details"]}, sort_keys=True).encode()).hexdigest()
+            gate = {
+                "promote": r["promote"],
+                "verdict": r["verdict"],
+                "val_loss_delta": round(-r["gain_pct"] / 100.0, 5),
+                "speedup_ratio": r["speedup_ratio"],
+                "invariant_ok": r["invariant_ok"],
+                "wrong_acc": 0 if r["invariant_ok"] else 1,
+            }
+            if not dry_run_no_deploy:
+                reg.record_benchmark_slot(
+                    r["slot"],
+                    candidate_name=str(r["details"].get("winner") or r["details"].get("operator") or r["details"].get("refiner") or r["slot"]),
+                    candidate_sha256=cand_sig,
+                    promote=r["promote"],
+                    gate=gate,
+                    extra_meta={"family": r["family"], "subsystem": r["subsystem"], "gain_pct": r["gain_pct"]},
+                )
+            master_rows.append({
+                "suite": f"Systems:{r['family']}",
+                "slot": r["slot"],
+                "subsystem": r["subsystem"],
+                "gain_pct": r["gain_pct"],
+                "speedup": r["speedup_ratio"],
+                "verdict": r["verdict"],
+            })
+
+    if include_ecosystem:
+        from archevolve_ecosystem_ab_bench import DEFAULT_PROMOTE_DIR, run_ecosystem_ab_bench  # noqa: E402
+        eco_rep = run_ecosystem_ab_bench(
+            device=str(dev),
+            d_model=ecosystem_d_model,
+            seq_len=32 if ecosystem_d_model >= 128 else 16,
+            steps=ecosystem_steps,
+            slot_filter=ecosystem_slot_filter,
+            out_dir=report_dir,
+            promote_dir=(None if dry_run_no_deploy else DEFAULT_PROMOTE_DIR),
+        )
+        sections["ecosystem_ab"] = {
+            "evaluated": eco_rep["evaluated_slots"],
+            "promoted_count": eco_rep["promoted_count"],
+            "wrong_acc": eco_rep["wrong_acc"],
+        }
+        all_wrong_acc += int(eco_rep.get("wrong_acc", 0))
+        for r in eco_rep["results"]:
+            if r.get("verdict") == "SKIPPED":
+                continue
+            total_evaluated += 1
+            is_prom = (r["verdict"] == "PROMOTE")
+            if is_prom:
+                total_promoted += 1
+            cand_sig = hashlib.sha256(f"{r['slot']}:{r['winner_name']}".encode()).hexdigest()
+            gate = {
+                "promote": is_prom,
+                "verdict": r["verdict"],
+                "val_loss_delta": round(float(r["winner"]["primary_loss"] - r["baseline"]["primary_loss"]), 5),
+                "speedup_ratio": round(float(r["winner"]["fps"] / max(1e-6, r["baseline"]["fps"])), 3),
+                "causal_leak": r["winner"]["causal_leak"],
+                "wrong_acc": 0,
+            }
+            if not dry_run_no_deploy:
+                reg.record_benchmark_slot(
+                    f"eco_{r['slot']}",
+                    candidate_name=str(r["winner_name"]),
+                    candidate_sha256=cand_sig,
+                    promote=is_prom,
+                    gate=gate,
+                    artifact_path=str(r.get("promoted_ckpt") or ""),
+                    extra_meta={"tier": r["tier"], "subsystem": r["subsystem"], "gain_pct": r["loss_reduction_pct"]},
+                )
+            master_rows.append({
+                "suite": f"Ecosystem:{r['tier']}",
+                "slot": r["slot"],
+                "subsystem": r["subsystem"],
+                "gain_pct": r["loss_reduction_pct"],
+                "speedup": gate["speedup_ratio"],
+                "verdict": r["verdict"],
+            })
+
+    if include_wave1:
+        w1_rep = run_qwen4_wave1_live(
+            targets=("qwen4_35b_gdn_l38", "qwen4_35b_coconut_jepa", "qwen4_35b_l39_world_bridge"),
+            device=str(dev),
+            deploy_dir=deploy_dir,
+            report_dir=report_dir,
+            history_jsonl=history_jsonl,
+            dry_run_no_deploy=dry_run_no_deploy,
+        )
+        sections["wave1_qwen4_35b"] = {
+            "evaluated": len(w1_rep["results"]),
+            "promoted_count": sum(1 for r in w1_rep["results"] if (r.get("gate") or {}).get("promote")),
+            "wrong_acc": w1_rep["wrong_acc"],
+        }
+        all_wrong_acc += int(w1_rep.get("wrong_acc", 0))
+        for r in w1_rep["results"]:
+            if not r.get("ok"):
+                continue
+            total_evaluated += 1
+            g = r["gate"]
+            if g["promote"]:
+                total_promoted += 1
+            master_rows.append({
+                "suite": "Pretrained:Wave1-35B",
+                "slot": r["slot"],
+                "subsystem": r["model_name"],
+                "gain_pct": round(-100.0 * g["val_loss_delta"] / max(1e-6, g["val_loss_base"]), 2),
+                "speedup": g["speedup_ratio"],
+                "verdict": g["verdict"],
+            })
+
+    master = {
+        "ok": all_wrong_acc == 0,
+        "schema": f"{SCHEMA}.master",
+        "generated_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "device": str(dev),
+        "total_evaluated": total_evaluated,
+        "total_promoted": total_promoted,
+        "wrong_acc": all_wrong_acc,
+        "wall_s": round(time.perf_counter() - t0, 2),
+        "sections": sections,
+        "deployments": reg.snapshot(),
+        "rows": master_rows,
+    }
+    report_dir.mkdir(parents=True, exist_ok=True)
+    (report_dir / "ARCH_UPGRADE_BENCH_MASTER.json").write_text(json.dumps(master, indent=2), encoding="utf-8")
+    lines = [
+        "# CereWorld Unified Master ArchUpgradeBench Report (Axon + Cere + LoopGate + Worlds + Compression + Media + Ecosystem)",
+        "",
+        f"- **Device:** `{dev}` | **Promoted:** `{total_promoted}/{total_evaluated}` | **Active Registry Slots:** `{master['deployments']['active_slots_count']}` | **Wall:** `{master['wall_s']}s` | **WrongAcc:** `{all_wrong_acc}`",
+        "",
+        "| Suite | Slot | Subsystem | Gain (%) | Speedup | Verdict |",
+        "|---|---|---|---:|---:|---|",
+    ]
+    for r in master_rows:
+        lines.append(f"| {r['suite']} | `{r['slot']}` | {r['subsystem']} | **{r['gain_pct']:+.1f}%** | {r['speedup']:.2f}× | **{r['verdict']}** |")
+    lines.append("")
+    (report_dir / "ARCH_UPGRADE_BENCH_MASTER.md").write_text("\n".join(lines), encoding="utf-8")
+    return master
 
 
 # ---------------------------------------------------------------------------
@@ -1080,6 +1349,23 @@ def run_self_test() -> dict[str, Any]:
         intake = check_intake_queue(deploy_dir=Path(td) / "deploys")
         assert intake["ok"] is True
 
+        # Verify unified orchestrator smoke (2 systems slots + 1 ecosystem slot)
+        uni = run_unified_upgrade_bench(
+            device="cpu",
+            include_systems=True,
+            include_ecosystem=True,
+            include_wave1=False,
+            ecosystem_d_model=64,
+            ecosystem_steps=12,
+            systems_slot_filter={"axon_superopt_egraph_surrogate", "loopgate_dfa_taint_contract"},
+            ecosystem_slot_filter={"verifier_prm"},
+            deploy_dir=Path(td) / "deploys",
+            report_dir=Path(td) / "reports",
+            history_jsonl=Path(td) / "hist.jsonl",
+        )
+        assert uni["ok"] is True and uni["wrong_acc"] == 0 and uni["total_evaluated"] == 3, uni
+        assert (Path(td) / "reports" / "ARCH_UPGRADE_BENCH_MASTER.md").is_file()
+
     return {
         "ok": True,
         "schema": f"{SCHEMA}.selftest",
@@ -1097,6 +1383,7 @@ def run_self_test() -> dict[str, Any]:
             "stage3_strict_promotion_gate",
             "atomic_canary_deploy_and_rollback",
             "archevolve_intake_scanner",
+            "unified_multi_system_orchestrator",
         ],
     }
 
@@ -1109,7 +1396,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--rollback", default="", help="Rollback active deployment for given slot name")
     ap.add_argument("--run-wave1", action="store_true", help="Run live Wave-1 Qwen4-35B-A3B 3-stage conversion on cuda:0")
+    ap.add_argument("--run-systems-bench", action="store_true", help="Run 22-slot Axon/Cere/LoopGate/Worlds/Compression/Media bench")
+    ap.add_argument("--run-all-upgrade-bench", action="store_true", help="Run unified 38-slot Systems + Ecosystem UpgradeBench")
+    ap.add_argument("--include-wave1", action="store_true", help="Also include live Wave-1 Qwen4-35B inside --run-all-upgrade-bench")
     ap.add_argument("--targets", default="qwen4_35b_gdn_l38,qwen4_35b_coconut_jepa,qwen4_35b_l39_world_bridge")
+    ap.add_argument("--prefer-op", default="", help="Optional SEED_SOURCES operator override (e.g. prh_orthogonal_jepa_mixer)")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--d-inner", type=int, default=256)
     ap.add_argument("--stage1-steps", type=int, default=120)
@@ -1137,6 +1428,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = ActiveArchDeploymentRegistry().rollback_slot(args.rollback)
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
+    if args.run_systems_bench:
+        res = run_unified_upgrade_bench(
+            device=args.device, include_systems=True, include_ecosystem=False, include_wave1=False,
+            dry_run_no_deploy=args.dry_run,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.run_all_upgrade_bench:
+        res = run_unified_upgrade_bench(
+            device=args.device, include_systems=True, include_ecosystem=True, include_wave1=args.include_wave1,
+            dry_run_no_deploy=args.dry_run,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
     if args.run_wave1:
         tgts = [t.strip() for t in args.targets.split(",") if t.strip()]
         res = run_qwen4_wave1_live(
@@ -1148,12 +1453,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_seq_len=args.max_seq_len,
             kl_beta=args.kl_beta,
             lr=args.lr,
+            prefer_op=args.prefer_op,
             dry_run_no_deploy=args.dry_run,
         )
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
 
-    print(json.dumps({"schema": SCHEMA, "usage": "--self-test | --list-registry | --check-intake | --status | --rollback SLOT | --run-wave1"}, indent=2))
+    print(json.dumps({"schema": SCHEMA, "usage": "--self-test | --list-registry | --check-intake | --status | --rollback SLOT | --run-wave1 | --run-systems-bench | --run-all-upgrade-bench"}, indent=2))
     return 0
 
 
