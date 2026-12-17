@@ -222,13 +222,13 @@ def verify_synthesized_candidate(
         return {"ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": 1.0, "error": f"runtime_failed: {type(exc).__name__}: {exc}"}
 
 
-def _http_chat(url: str, model: str, prompt: str, *, temperature: float = 0.65, max_tokens: int = 2048, timeout_s: float = 90.0) -> str:
+def _http_chat(url: str, model: str, prompt: str, *, temperature: float = 0.45, max_tokens: int = 3072, timeout_s: float = 90.0) -> str:
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "temperature": float(temperature),
         "max_tokens": int(max_tokens),
-        "thinking_budget": 768,
+        "thinking_budget": 512,
         "separate_reasoning": False,
         "chat_template_kwargs": {"enable_thinking": True},
     }
@@ -252,7 +252,7 @@ def synthesize_topology_for_domain(
     chat_fn: Callable[[str], str] | None = None,
     url: str = DEFAULT_CHAT_URL,
     model: str = "cereworld",
-    max_repairs: int = 1,
+    max_repairs: int = 2,
 ) -> dict[str, Any]:
     """Prompt an LLM to invent a novel paper-grounded PyTorch operator and strictly verify Stage-0."""
     caller = chat_fn or (lambda p: _http_chat(url, model, p))
@@ -280,7 +280,8 @@ def synthesize_topology_for_domain(
             if causal_flag == "True"
             else "5. Bidirectional allowed (`is_causal = False`), but batch elements MUST remain strictly independent (no cross-batch mixing).\n"
         )
-        + "6. Keep forward fast (<2ms on GPU) and numerically stable (use LayerNorm/RMSNorm, eps=1e-6, bounded residual gate)."
+        + "6. Keep forward fast (<2ms on GPU) and numerically stable (use LayerNorm/RMSNorm, eps=1e-6, bounded residual gate).\n"
+        + "7. Keep the class compact (<45 lines). NEVER use @staticmethod, @classmethod, or any decorators. Always verify tensor dimensions `[B, T, D]` carefully before broadcasting."
     )
 
     last_err = ""
@@ -374,7 +375,7 @@ def run_synthesis_batch(
             papers = [{"paper_id": f"open_ended_{dom}", "arxiv_id": "open-ended", "title": f"Novel {dom} sequence architecture", "summary": f"Design a high-efficiency causal/structured operator for {dom}."}]
         for idx in range(max(1, int(n_per_domain))):
             paper = papers[idx % len(papers)]
-            res = synthesize_topology_for_domain(dom, paper, champ_src, chat_fn=chat_fn, url=url, model=model, max_repairs=1)
+            res = synthesize_topology_for_domain(dom, paper, champ_src, chat_fn=chat_fn, url=url, model=model, max_repairs=2)
             row = {
                 "schema": SCHEMA,
                 "ts_utc": ts_utc,
