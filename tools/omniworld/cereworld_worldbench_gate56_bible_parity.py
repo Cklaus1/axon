@@ -41,6 +41,8 @@ from cereworld_aethergate_founders_line import (  # type: ignore[import-not-foun
     handle_aethergate_founders_api,
     render_aethergate_founders_js,
 )
+from cereworld_aethergate_zones import get_full_4zone_summary  # type: ignore[import-not-found]
+from cereworld_neural_tts import AETHERGATE_VOICE_ROSTER  # type: ignore[import-not-found]
 from cereworld_cerelegends_engine import (  # type: ignore[import-not-found]
     CANON_WORLD_SPECS,
     VALID_NARRATIVE_TIERS,
@@ -182,12 +184,13 @@ def audit_world_bible_parity(
     p3 = 0.0
     if wid == "aethergate_frontier":
         fl_js = render_aethergate_founders_js()
+        zsum = get_full_4zone_summary()
         sub_checks = [
-            ("NineArchLimestoneAqueduct" in fl_js, "9-Arch Limestone Aqueduct missing"),
-            ("enterWalkInRoom3D" in fl_js and len(FOUNDERS_LINE_INTERIORS) == 6, "6 walk-in 3D rooms missing"),
-            (len(FOUNDERS_LINE_CLUES) == 9 and "clue_08_tap_seventeen" in fl_js, "9 physical clues missing"),
-            ("foundersHoverPill" in fl_js and "pickFoundersInteractive" in fl_js, "3D hover/click raycast missing"),
-            ("initAethergateFoundersLine" in rsrc, "renderer hook missing"),
+            ("NineArchLimestoneAqueduct" in fl_js and "travelToZone" in fl_js, "9-Arch Aqueduct or 4-Zone streaming missing"),
+            ("enterWalkInRoom3D" in fl_js and zsum["total_interiors"] == 24, "24 walk-in 3D rooms missing"),
+            (zsum["total_clues"] == 27 and "clue_08_tap_seventeen" in fl_js, "27 physical clues missing"),
+            ("foundersHoverPill" in fl_js and "pickFoundersInteractive" in fl_js and "presentEvidence" in fl_js, "3D hover/click or Present Evidence missing"),
+            ("initAethergateFoundersLine" in rsrc and zsum["area_km2"] >= 2.5 and zsum["total_waystones"] == 17, "renderer hook or 2.59 km² 4-zone atlas missing"),
         ]
         for ok_sub, msg in sub_checks:
             if ok_sub:
@@ -207,22 +210,23 @@ def audit_world_bible_parity(
     # Pillar 4: Item & Quest Parity (20 pts)
     p4 = 0.0
     if wid == "aethergate_frontier":
-        if len(FOUNDERS_LINE_ITEMS) == 50:
+        zsum = get_full_4zone_summary()
+        if zsum["total_items"] == 170 and len(FOUNDERS_LINE_ITEMS) == 50:
             p4 += 6.0
         else:
-            gaps.append(f"aethergate_frontier: expected 50 lore items, got {len(FOUNDERS_LINE_ITEMS)}")
-        if len(FOUNDERS_LINE_QUESTS) == 40:
+            gaps.append(f"aethergate_frontier: expected 170 4-zone lore items, got {zsum['total_items']}")
+        if zsum["total_quests"] == 145 and len(FOUNDERS_LINE_QUESTS) == 40:
             p4 += 6.0
         else:
-            gaps.append(f"aethergate_frontier: expected 40 quests, got {len(FOUNDERS_LINE_QUESTS)}")
-        if len(SABLE_COMPANION_BANTER) == 20:
+            gaps.append(f"aethergate_frontier: expected 145 4-zone quests, got {zsum['total_quests']}")
+        if len(SABLE_COMPANION_BANTER) == 20 and zsum["total_bosses"] == 12 and len(AETHERGATE_VOICE_ROSTER) == 12:
             p4 += 4.0
         else:
-            gaps.append(f"aethergate_frontier: expected 20 companion banters, got {len(SABLE_COMPANION_BANTER)}")
-        if len(RIDGE_HORN_CODES) == 5 and len(FOUNDERS_LINE_NPCS) == 25:
+            gaps.append("aethergate_frontier: missing 20 companion banters, 12 story bosses, or 12 neural voice profiles")
+        if len(RIDGE_HORN_CODES) == 5 and zsum["total_npcs"] == 100 and len(FOUNDERS_LINE_NPCS) == 25:
             p4 += 4.0
         else:
-            gaps.append("aethergate_frontier: missing Ridge Horn codes or 25-NPC registry")
+            gaps.append(f"aethergate_frontier: expected 100 4-zone NPCs, got {zsum['total_npcs']}")
     else:
         if len(snap.get("artifacts", [])) >= 1:
             p4 += 10.0

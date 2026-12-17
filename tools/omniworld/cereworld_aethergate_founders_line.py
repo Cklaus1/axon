@@ -2160,6 +2160,8 @@ export function initAethergateFoundersLine(ctx) {{
         await enterWalkInRoom3D(hit.userData.interiorId);
       }} else if (k === 'founders_waystone') {{
         await fastTravelToWaystone(hit.userData.waystoneId);
+      }} else if (k === 'founders_zone_gate') {{
+        await travelToZone(hit.userData.toZone);
       }} else if (k === 'companion_sable') {{
         const b = SABLE_BANTER[Math.floor(Math.random() * SABLE_BANTER.length)];
         speakCompanionBanter(b);
@@ -2301,6 +2303,7 @@ export function initAethergateFoundersLine(ctx) {{
         <button class="flTab" data-tab="clues">9 Clues</button>
         <button class="flTab" data-tab="interiors">6 3D Rooms</button>
         <button class="flTab" data-tab="waystones">5 Waystones</button>
+        <button class="flTab" data-tab="zones">🗺️ 4 Zones (2.59 km²)</button>
         <button class="flTab" data-tab="npcs">Live NPCs</button>
         <button class="flTab" data-tab="split">Lv.25 / Lv.100</button>
         <button class="flTab" data-tab="items">50 Items</button>
@@ -2367,6 +2370,24 @@ export function initAethergateFoundersLine(ctx) {{
       body.querySelectorAll('button[data-ws]').forEach(btn => btn.onclick = async () => {{
         modal.style.display = 'none';
         await fastTravelToWaystone(btn.dataset.ws);
+      }});
+    }} else if (activeTab === 'zones') {{
+      const atlas = zoneAtlasCache || {{ area_km2: 2.59, total_npcs: 100, total_quests: 145, total_items: 170, total_clues: 27, total_interiors: 24, total_bosses: 12, zones: [] }};
+      body.innerHTML = `<div style="margin-bottom:10px;padding:9px 11px;border-radius:8px;background:rgba(34,184,207,0.1);border:1px solid rgba(34,184,207,0.4);font-size:12px;">
+        <strong>BG3-Scale 4-Zone Campaign Atlas (${{atlas.area_km2}} km² · Active: ${{activeZoneId}})</strong><br/>
+        <span>${{atlas.total_npcs}} Named NPCs · ${{atlas.total_quests}} Quests · ${{atlas.total_items}} Items · ${{atlas.total_clues}} Clues · ${{atlas.total_interiors}} 3D Rooms · ${{atlas.total_bosses}} Bosses</span>
+      </div>` + (atlas.zones || []).map(z => `
+        <div style="border:1px solid ${{z.zone_id === activeZoneId ? 'rgba(212,175,95,0.75)' : 'rgba(255,255,255,0.12)'}};border-radius:8px;padding:9px 11px;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;gap:10px;">
+          <div>
+            <strong>Zone ${{z.num}}: ${{z.name}}</strong> <span style="opacity:.75;">(${{z.act}} · ${{z.area_km2}} km²)</span>
+            <div style="font-size:11px;opacity:.8;">${{z.subtitle}}</div>
+            <div style="font-size:11px;color:#ffd479;margin-top:2px;">${{z.npcs}} NPCs · ${{z.quests}} Quests · ${{z.interiors}} 3D Rooms · ${{z.bosses}} Bosses · ${{z.clues}} Clues</div>
+          </div>
+          <button data-zone="${{z.zone_id}}" style="padding:6px 12px;border-radius:6px;background:${{z.zone_id === activeZoneId ? '#2d6a4f' : '#2b4c7e'}};color:#fff;border:none;cursor:pointer;font-size:11px;white-space:nowrap;">${{z.zone_id === activeZoneId ? 'Active Zone' : 'Enter Zone Gate'}}</button>
+        </div>`).join('');
+      body.querySelectorAll('button[data-zone]').forEach(btn => btn.onclick = async () => {{
+        modal.style.display = 'none';
+        await travelToZone(btn.dataset.zone);
       }});
     }} else if (activeTab === 'npcs') {{
       body.innerHTML = `<div style="display:flex;gap:8px;margin-bottom:10px;">
@@ -2523,6 +2544,137 @@ export function initAethergateFoundersLine(ctx) {{
   }};
   document.addEventListener('keydown', onKeyDownSable);
 
+  // Phase 4: Seamless Zero-Reload 3D Zone Gate Streaming (4 Zones = 2.59 km²)
+  let activeZoneId = 'zone_1_valley';
+  let zoneAtlasCache = null;
+  const streamedZoneGroup = new THREE.Group();
+  streamedZoneGroup.name = 'AethergateStreamedZoneStage';
+  root.add(streamedZoneGroup);
+
+  const ZONE_GATE_SPECS = [
+    {{ gate_id: 'gate_valley_to_cisterns', to_zone: 'zone_2_sunken_cisterns', label: 'Enter Zone 2: The Sunken Cisterns (0.64 km²)', pos: [26, 0, 14], color: 0x22b8cf }},
+    {{ gate_id: 'gate_valley_to_ridge', to_zone: 'zone_3_ashen_ridge', label: 'Enter Zone 3: Ashen Highland Ridge (0.64 km²)', pos: [-28, 0, -18], color: 0xe67e22 }},
+    {{ gate_id: 'gate_valley_to_citadel', to_zone: 'zone_4_highgate_citadel', label: 'Enter Zone 4: Highgate Citadel & Spire (0.50 km²)', pos: [22, 0, -24], color: 0xd4af5f }},
+  ];
+  for (const zg of ZONE_GATE_SPECS) {{
+    const [gx, , gz] = zg.pos;
+    const gy = groundHeightAt ? groundHeightAt(gx, gz) : 0;
+    const grp = new THREE.Group();
+    grp.position.set(gx, gy, gz);
+    const mat = new THREE.MeshStandardMaterial({{ color: zg.color, emissive: zg.color, emissiveIntensity: 0.7, roughness: 0.25, metalness: 0.65 }});
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(2.1, 0.22, 10, 24), mat);
+    ring.position.y = 2.2; ring.userData.baseEmissive = 0.7;
+    grp.add(ring);
+    grp.userData = {{ kind: 'founders_zone_gate', toZone: zg.to_zone, label: zg.label, mesh: ring }};
+    root.add(grp);
+    interactives.push(grp);
+  }}
+
+  async function fetchZoneAtlas() {{
+    try {{
+      const r = await fetch('/v1/cereworld/aethergate/zones');
+      if (r.ok) zoneAtlasCache = await r.json();
+    }} catch (_) {{}}
+    return zoneAtlasCache;
+  }}
+  fetchZoneAtlas();
+
+  function _mountStreamedZoneLandmarks(zoneId, zoneData) {{
+    while (streamedZoneGroup.children.length) streamedZoneGroup.remove(streamedZoneGroup.children[0]);
+    if (zoneId === 'zone_1_valley') {{
+      aqueductGroup.visible = true;
+      return;
+    }}
+    aqueductGroup.visible = false;
+    if (zoneId === 'zone_2_sunken_cisterns') {{
+      // Subterranean Vaulted Romanesque Cistern Arches + Glowing Violet Tap-17 Aquifer River
+      const vaultMat = new THREE.MeshStandardMaterial({{ color: 0x384b57, roughness: 0.88 }});
+      const riverMat = new THREE.MeshStandardMaterial({{ color: 0x7b3fff, emissive: 0x5c2ad6, emissiveIntensity: 0.85, roughness: 0.15, transparent: true, opacity: 0.88 }});
+      const river = new THREE.Mesh(new THREE.BoxGeometry(10, 0.25, 180), riverMat);
+      river.position.set(0, 0.08, -35);
+      streamedZoneGroup.add(river);
+      for (let i = 0; i < 8; i++) {{
+        const arch = new THREE.Mesh(new THREE.TorusGeometry(7.5, 0.9, 8, 16, Math.PI), vaultMat);
+        arch.position.set(0, 0.5, 20 - i * 16);
+        streamedZoneGroup.add(arch);
+      }}
+    }} else if (zoneId === 'zone_3_ashen_ridge') {{
+      // Snow-Dusted Basalt Quarry Terraces + 5 Ridge-Horn Watchtowers + Caldera Rim
+      const basaltMat = new THREE.MeshStandardMaterial({{ color: 0x454140, roughness: 0.92 }});
+      const snowMat = new THREE.MeshStandardMaterial({{ color: 0xe6eef5, roughness: 0.85 }});
+      const emberMat = new THREE.MeshStandardMaterial({{ color: 0xff5a1f, emissive: 0xd93800, emissiveIntensity: 1.3 }});
+      for (let i = 0; i < 5; i++) {{
+        const tw = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 2.2, 13.5, 6), basaltMat);
+        tw.position.set(-80 + i * 40, 6.7, -36 - (i % 2) * 28);
+        const cap = new THREE.Mesh(new THREE.ConeGeometry(2.6, 3.2, 6), snowMat);
+        cap.position.set(tw.position.x, 14.8, tw.position.z);
+        streamedZoneGroup.add(tw, cap);
+      }}
+      const caldera = new THREE.Mesh(new THREE.TorusGeometry(18, 2.2, 8, 24), emberMat);
+      caldera.rotation.x = Math.PI / 2;
+      caldera.position.set(12, 0.5, -124);
+      streamedZoneGroup.add(caldera);
+    }} else if (zoneId === 'zone_4_highgate_citadel') {{
+      // Golden Tiered Grand Toll Senate Colonnade + Aether Spire Sky-Conduit
+      const marbleMat = new THREE.MeshStandardMaterial({{ color: 0xe2d8c5, roughness: 0.52, metalness: 0.14 }});
+      const goldMat = new THREE.MeshStandardMaterial({{ color: 0xd4af5f, emissive: 0x6b4c12, emissiveIntensity: 0.45, roughness: 0.25, metalness: 0.85 }});
+      for (let i = 0; i < 10; i++) {{
+        const colL = new THREE.Mesh(new THREE.CylinderGeometry(0.65, 0.85, 11, 10), marbleMat);
+        colL.position.set(-16, 5.5, 10 - i * 11);
+        const colR = colL.clone(); colR.position.x = 16;
+        streamedZoneGroup.add(colL, colR);
+      }}
+      const spireCrown = new THREE.Mesh(new THREE.CylinderGeometry(1.4, 3.8, 34, 8), goldMat);
+      spireCrown.position.set(0, 17, -112);
+      streamedZoneGroup.add(spireCrown);
+    }}
+    // Mount return-to-valley Zone Gate + zone bosses & clue beacons
+    const retMat = new THREE.MeshStandardMaterial({{ color: 0x74c0fc, emissive: 0x339af0, emissiveIntensity: 0.8 }});
+    const retRing = new THREE.Mesh(new THREE.TorusGeometry(2.0, 0.2, 10, 24), retMat);
+    retRing.position.set(0, 2.2, 26);
+    retRing.userData = {{ kind: 'founders_zone_gate', toZone: 'zone_1_valley', label: 'Return to Zone 1: Aethergate Valley', mesh: retRing }};
+    streamedZoneGroup.add(retRing);
+    for (const boss of (zoneData?.bosses || [])) {{
+      const [bx, , bz] = boss.pos || [0, 0, -40];
+      const bm = new THREE.Mesh(new THREE.OctahedronGeometry(1.65, 0), new THREE.MeshStandardMaterial({{ color: 0xb91c1c, emissive: 0x7f1d1d, emissiveIntensity: 0.65 }}));
+      bm.position.set(bx, 1.9, bz);
+      streamedZoneGroup.add(bm);
+    }}
+  }}
+
+  async function travelToZone(zoneId) {{
+    const target = String(zoneId || 'zone_1_valley').trim();
+    const r = await fetch('/v1/cereworld/aethergate/zones/action', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ action: 'travel_zone', zone_id: target }}),
+    }});
+    const res = await r.json();
+    if (!res.ok) {{
+      showVisualSoundRadar(res.error || 'Zone travel failed', true);
+      return res;
+    }}
+    activeZoneId = target;
+    const z = res.zone || {{}};
+    _mountStreamedZoneLandmarks(target, res);
+    if (scene && typeof z.sky_hex === 'number') {{
+      scene.background = new THREE.Color(z.sky_hex);
+      if (scene.fog && typeof z.fog_hex === 'number') {{
+        scene.fog.color = new THREE.Color(z.fog_hex);
+        if (typeof z.fog_density === 'number' && 'density' in scene.fog) scene.fog.density = z.fog_density;
+      }}
+    }}
+    if (z.mood) adaptiveScore.setMood(z.mood);
+    const sp = z.spawn_pos || [0, 0, 10];
+    if (typeof teleportPlayer === 'function') teleportPlayer(sp[0], sp[2]);
+    else if (typeof window.__cereTeleportPlayer === 'function') window.__cereTeleportPlayer(sp[0], sp[2]);
+    const el = document.getElementById('foundersDistrictCompass');
+    if (el) el.textContent = `🗺️ Zone ${{z.num || ''}}: ${{z.name || target}} (${{z.area_km2 || ''}} km²)`;
+    showVisualSoundRadar(`🗺️ Entered ${{z.name || target}} — ${{z.act || ''}} (${{z.area_km2 || ''}} km²)`);
+    await fetchZoneAtlas();
+    return res;
+  }}
+
   // Adaptive Multi-Layer District/Zone/Boss Score + Toggle HUD button
   const adaptiveScore = new AdaptiveScoreEngine();
   const musicBtn = document.createElement('button');
@@ -2644,6 +2796,9 @@ export function initAethergateFoundersLine(ctx) {{
     setMusicMood: (m) => adaptiveScore.setMood(m),
     setCombatIntensity: (lvl) => adaptiveScore.setCombatIntensity(lvl),
     toggleAdaptiveScore: () => adaptiveScore.toggle(),
+    travelToZone,
+    getActiveZone: () => activeZoneId,
+    getZoneAtlas: () => zoneAtlasCache,
   }};
   window.__cereFoundersLine = api;
   return api;
@@ -2817,6 +2972,8 @@ def run_self_test() -> dict[str, Any]:
                 and "setCombatIntensity" in js_src
                 and "foundersMusicToggleBtn" in js_src
                 and "performance.now() < hitStopUntil" in js_src
+                and "travelToZone" in js_src
+                and "AethergateStreamedZoneStage" in js_src
             )
         finally:
             store.close()

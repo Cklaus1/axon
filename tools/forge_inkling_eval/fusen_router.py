@@ -12081,6 +12081,16 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200 if _res.get("ok") else 404, "application/json", json.dumps(_res).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"legends: {exc}"}).encode("utf-8"))
+            elif urllib.parse.urlsplit(self.path).path == "/v1/cereworld/aethergate/zones":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_aethergate_zones import handle_aethergate_zones_api  # type: ignore[import-not-found]
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _pid = _qs.get("player_id", ["wayfarer"])[0]
+                    _res = handle_aethergate_zones_api({"action": "atlas", "player_id": _pid})
+                    self._send(200 if _res.get("ok") else 400, "application/json", json.dumps(_res).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"aethergate/zones: {exc}"}).encode("utf-8"))
             elif urllib.parse.urlsplit(self.path).path == "/v1/cereworld/aethergate/founders-line":
                 try:
                     _ensure_omniworld_path()
@@ -14047,6 +14057,28 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "audio/wav", res["wav_bytes"])
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"neural_tts: {exc}"}).encode("utf-8"))
+                return
+
+            if urllib.parse.urlsplit(self.path).path == "/v1/cereworld/aethergate/zones/action":
+                if length > 262_144:
+                    self._send(413, "application/json", b'{"error":"payload_too_large"}')
+                    return
+                raw_in = self.rfile.read(length)
+                try:
+                    data = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(data, dict):
+                    self._send(400, "application/json", b'{"error":"JSON body must be an object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_aethergate_zones import handle_aethergate_zones_api  # type: ignore[import-not-found]
+                    res = handle_aethergate_zones_api(data)
+                    self._send(200 if res.get("ok") else 400, "application/json", json.dumps(res).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"aethergate/zones/action: {exc}"}).encode("utf-8"))
                 return
 
             if urllib.parse.urlsplit(self.path).path == "/v1/cereworld/aethergate/founders-line/action":
