@@ -16,6 +16,8 @@ fn usage() {
            world rollback <world_id>\n\
            world destroy <world_id>\n\
            task run [--isolation <landlock|pod_wasm|microvm>] [--fuel <N>] <world_id> <program> [args...]\n\
+           pool warm [standby_slots]\n\
+           pool status\n\
            route decide <model_id> <model_rev> <task_class> <epoch> <conf>\n\
            route calibration <model_id> <model_rev> <task_class> <epoch>\n\
            silicon verify <path_or_inline_src>\n\
@@ -131,6 +133,26 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
                 obj["fuel_limit"] = serde_json::Value::Number(f.into());
             }
             Ok(("task.run".into(), obj))
+        }
+        "pool" => {
+            if cmd.len() < 2 {
+                return Err("pool requires subcommand: warm|status".into());
+            }
+            match cmd[1].as_str() {
+                "warm" => {
+                    let slots: u64 = if let Some(s) = cmd.get(2) {
+                        s.parse().map_err(|_| "invalid standby_slots")?
+                    } else {
+                        2
+                    };
+                    Ok((
+                        "microvm.pool_warm".into(),
+                        serde_json::json!({ "standby_slots": slots }),
+                    ))
+                }
+                "status" => Ok(("microvm.pool_status".into(), serde_json::json!({}))),
+                other => Err(format!("unknown pool subcommand `{other}`")),
+            }
         }
         "route" => {
             if cmd.len() < 2 {

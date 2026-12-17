@@ -425,7 +425,7 @@ impl AxondState {
                     let args: Vec<String> = params.get("args").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
                     let spec = crate::task::TaskSpec { world_id: world_id.to_string(), program: program.to_string(), args, timeout_ms: timeout_ms.max(10_000), max_output_bytes };
                     if let Some(pool) = self.microvm_pool.clone() {
-                        if pool.supports_program(program) {
+                        if pool.can_run_warm(program) {
                             let (exit, metrics) = pool.run_task(&mut self.worlds, &spec)?;
                             let mut val = serde_json::to_value(&exit).map_err(|e| e.to_string())?;
                             if let Some(obj) = val.as_object_mut() {

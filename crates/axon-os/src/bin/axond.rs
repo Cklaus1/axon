@@ -56,6 +56,7 @@ fn main() -> ExitCode {
     let mut pid1_exec = false;
     let mut pid1_warm_agent = false;
     let mut task_file: Option<PathBuf> = None;
+    let mut warm_pool_slots: Option<usize> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -113,6 +114,12 @@ fn main() -> ExitCode {
                 i += 1;
                 if i < args.len() {
                     task_file = Some(PathBuf::from(&args[i]));
+                }
+            }
+            "--warm-pool" => {
+                i += 1;
+                if i < args.len() {
+                    warm_pool_slots = args[i].parse::<usize>().ok();
                 }
             }
             _ => {}
@@ -212,6 +219,17 @@ fn main() -> ExitCode {
                 const MAX_MAILBOX_JSON: usize = 2 * 1024 * 1024 - 16;
 
                 let run_warm = || -> Result<(), String> {
+                    use std::os::unix::fs::PermissionsExt as _;
+
+                    // Open /dev/vda ONCE before snapshot capture so resumed wakeups avoid
+                    // repeated openat/close syscalls in the poll loop.
+                    let mut vda = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open("/dev/vda")
+                        .map_err(|e| format!("open /dev/vda failed: {e}"))?;
+                    let vda_fd = vda.as_raw_fd();
+
                     // Signal host that PID 1 + /dev/vda are ready so the golden snapshot can be captured.
                     emit_pid1(&format!(
                         "{} pid={}",
@@ -219,19 +237,15 @@ fn main() -> ExitCode {
                         std::process::id()
                     ));
 
-                    // Poll /dev/vda offset 0 (re-opening with POSIX_FADV_DONTNEED so Linux page cache
-                    // never serves stale pre-snapshot zeroes after snapshot restore!).
+                    // Poll /dev/vda offset 0 with POSIX_FADV_DONTNEED so Linux page cache
+                    // never serves stale pre-snapshot zeroes after snapshot restore.
+                    // Because Firecracker holds standby VMs Paused (0% CPU) until task dispatch,
+                    // a 50us poll interval gives near-instant wakeup on resume.
                     let req_json_bytes: Vec<u8> = loop {
-                        if let Ok(mut vda) = std::fs::OpenOptions::new().read(true).open("/dev/vda")
-                        {
-                            unsafe {
-                                let _ = libc::posix_fadvise(
-                                    vda.as_raw_fd(),
-                                    0,
-                                    0,
-                                    libc::POSIX_FADV_DONTNEED,
-                                );
-                            }
+                        unsafe {
+                            let _ = libc::posix_fadvise(vda_fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+                        }
+                        if vda.seek(SeekFrom::Start(0)).is_ok() {
                             let mut hdr = [0u8; 16];
                             if vda.read_exact(&mut hdr).is_ok() && &hdr[..12] == REQ_MAGIC {
                                 let len = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]])
@@ -244,7 +258,7 @@ fn main() -> ExitCode {
                                 }
                             }
                         }
-                        std::thread::sleep(std::time::Duration::from_micros(250));
+                        std::thread::sleep(std::time::Duration::from_micros(50));
                     };
 
                     let res_obj = match serde_json::from_slice::<axon_os::microvm_pool::WarmTaskRequest>(
@@ -278,6 +292,31 @@ fn main() -> ExitCode {
                                     }
                                 }
                             }
+                            let mut exec_program = req.program.clone();
+                            if mat_err.is_none() {
+                                if let Some(ref prog_hex) = req.inline_program_hex {
+                                    match axon_os::microvm_task::hex_decode(prog_hex) {
+                                        Ok(prog_bytes) => {
+                                            let inline_path = PathBuf::from("/tmp/axon_inline_prog");
+                                            if let Err(e) = std::fs::write(&inline_path, &prog_bytes)
+                                                .and_then(|_| {
+                                                    std::fs::set_permissions(
+                                                        &inline_path,
+                                                        std::fs::Permissions::from_mode(0o755),
+                                                    )
+                                                })
+                                            {
+                                                mat_err = Some(format!("write inline program: {e}"));
+                                            } else {
+                                                exec_program = "/tmp/axon_inline_prog".into();
+                                            }
+                                        }
+                                        Err(e) => {
+                                            mat_err = Some(format!("decode inline program: {e}"));
+                                        }
+                                    }
+                                }
+                            }
                             if let Some(e) = mat_err {
                                 axon_os::microvm_task::GuestTaskResult {
                                     exit_code: Some(126),
@@ -285,7 +324,7 @@ fn main() -> ExitCode {
                                     stderr_hex: axon_os::microvm_task::hex_encode(e.as_bytes()),
                                 }
                             } else {
-                                let mut cmd = std::process::Command::new(&req.program);
+                                let mut cmd = std::process::Command::new(&exec_program);
                                 cmd.args(&req.args)
                                     .current_dir(&req.cwd)
                                     .env_clear()
@@ -320,7 +359,7 @@ fn main() -> ExitCode {
                                         exit_code: Some(127),
                                         stdout_hex: String::new(),
                                         stderr_hex: axon_os::microvm_task::hex_encode(
-                                            format!("exec `{}` failed: {e}", req.program).as_bytes(),
+                                            format!("exec `{}` failed: {e}", exec_program).as_bytes(),
                                         ),
                                     },
                                 }
@@ -336,21 +375,14 @@ fn main() -> ExitCode {
                     };
 
                     let res_bytes = serde_json::to_vec(&res_obj).unwrap_or_default();
-                    let mut vda_w = std::fs::OpenOptions::new()
-                        .read(true)
-                        .write(true)
-                        .open("/dev/vda")
-                        .map_err(|e| format!("open /dev/vda write failed: {e}"))?;
-                    vda_w
-                        .seek(SeekFrom::Start(RES_OFFSET))
+                    vda.seek(SeekFrom::Start(RES_OFFSET))
                         .map_err(|e| format!("seek /dev/vda: {e}"))?;
                     let mut hdr = [0u8; 16];
                     hdr[..12].copy_from_slice(RES_MAGIC);
                     hdr[12..16].copy_from_slice(&(res_bytes.len() as u32).to_le_bytes());
-                    vda_w
-                        .write_all(&hdr)
-                        .and_then(|_| vda_w.write_all(&res_bytes))
-                        .and_then(|_| vda_w.sync_all())
+                    vda.write_all(&hdr)
+                        .and_then(|_| vda.write_all(&res_bytes))
+                        .and_then(|_| vda.sync_data())
                         .map_err(|e| format!("write /dev/vda response: {e}"))?;
 
                     emit_pid1(axon_os::microvm_pool::WARM_RESULT_MARKER);
@@ -629,6 +661,27 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    if let Some(slots) = warm_pool_slots.filter(|&n| n > 0) {
+        let pool_dir = std::env::temp_dir().join(format!(
+            "axon_os_daemon_pool_{}_{}",
+            std::process::id(),
+            slots
+        ));
+        match axon_os::microvm_pool::MicroVmPool::warm(&pool_dir, slots, None) {
+            Ok(pool) => {
+                let st = pool.status();
+                eprintln!(
+                    "axond: pre-warmed MicroVmPool ({}/{} paused KVM slots, snapshot={} B)",
+                    st.standby_ready, st.standby_target, st.snapshot_bytes
+                );
+                state.microvm_pool = Some(pool);
+            }
+            Err(e) => {
+                eprintln!("axond: warning: --warm-pool {slots} skipped ({e})");
+            }
+        }
+    }
 
     let listener = match axon_os::axond::bind_secure_socket(&sock) {
         Ok(l) => l,

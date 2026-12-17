@@ -37,6 +37,7 @@ const REQ_MAGIC: &[u8; 12] = b"AXON_REQ_V1\0";
 const RES_MAGIC: &[u8; 12] = b"AXON_RES_V1\0";
 const RES_OFFSET: u64 = 2 * 1024 * 1024;
 const MAX_MAILBOX_JSON: usize = 2 * 1024 * 1024 - 16;
+const MAX_INLINE_PROGRAM_BYTES: usize = 700 * 1024;
 
 const BUSYBOX_APPLETS: &[(&str, &str)] = &[
     ("/bin/sh", "sh"),
@@ -74,6 +75,8 @@ pub struct WarmTaskRequest {
     pub max_output_bytes: usize,
     #[serde(default)]
     pub world_files: Vec<WarmWorldFile>,
+    #[serde(default)]
+    pub inline_program_hex: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -521,7 +524,7 @@ impl MicroVmPool {
         let snapshot_bytes = fs::metadata(&vmstate_path).map(|m| m.len()).unwrap_or(0)
             + fs::metadata(&mem_file_path).map(|m| m.len()).unwrap_or(0);
 
-        let target = standby_target.clamp(1, 4);
+        let target = standby_target.clamp(1, 16);
         let pool = Arc::new(Self {
             fc_bin,
             pool_dir: pool_dir.to_path_buf(),
@@ -611,6 +614,18 @@ impl MicroVmPool {
         self.bundled_programs.contains(program)
     }
 
+    /// Returns true if `program` is either pre-bundled in the golden snapshot initrd
+    /// OR a regular host file `<= 700 KiB` that can be shipped inline via the 2 MiB mailbox.
+    pub fn can_run_warm(&self, program: &str) -> bool {
+        if self.bundled_programs.contains(program) {
+            return true;
+        }
+        let p = Path::new(program);
+        fs::metadata(p)
+            .map(|m| m.is_file() && (m.len() as usize) <= MAX_INLINE_PROGRAM_BYTES)
+            .unwrap_or(false)
+    }
+
     pub fn status(&self) -> WarmPoolStatus {
         let ready = self.standby.lock().map(|q| q.len()).unwrap_or(0);
         let last = self.last_total_ms.lock().ok().and_then(|g| *g);
@@ -677,43 +692,81 @@ impl MicroVmPool {
             .cloned()
             .ok_or_else(|| format!("unknown active world `{}`", spec.world_id))?;
 
-        let total_t0 = Instant::now();
         let seq = self.total_runs.fetch_add(1, Ordering::Relaxed) + 1;
         let task_id = format!("vm_warm_{}_{}", std::process::id(), seq);
         worlds.register_world_handle(&spec.world_id, &task_id)?;
 
-        // Collect world files (capped at 1 MiB raw -> <= 2 MiB hex inside mailbox) before popping slot.
+        self.run_task_in_dir(&world.work_dir, spec, task_id)
+    }
+
+    /// Lock-free concurrent entry point: executes `spec` using files from `work_dir` in a
+    /// dedicated Firecracker KVM microVM without holding `&mut WorldManager`, enabling
+    /// true multi-slot parallel fan-out across threads.
+    pub fn run_task_in_dir(
+        self: &Arc<Self>,
+        work_dir: &Path,
+        spec: &TaskSpec,
+        task_id: String,
+    ) -> Result<(TaskExit, WarmPoolTaskMetrics), String> {
+        if spec.program.trim().is_empty() {
+            return Err("TaskSpec.program cannot be empty".into());
+        }
+        let total_t0 = Instant::now();
+
+        // Validate & encode ALL request bytes BEFORE popping a standby slot so early errors
+        // never leak or consume a pre-warmed KVM microVM.
         let mut world_files = Vec::new();
         let mut budget = 900 * 1024usize;
-        collect_world_files(&world.work_dir, &world.work_dir, &mut world_files, &mut budget)?;
+        collect_world_files(work_dir, work_dir, &mut world_files, &mut budget)?;
 
-        let run_res = (|| -> Result<(TaskExit, WarmPoolTaskMetrics), String> {
-            let (mut slot, pool_hit, restore_ms) = {
-                let popped = self.standby.lock().ok().and_then(|mut q| q.pop_front());
-                if let Some(s) = popped {
-                    self.pool_hits.fetch_add(1, Ordering::Relaxed);
-                    (s, true, 0.0)
-                } else {
-                    let t_res = Instant::now();
-                    let s = self.restore_fresh_slot()?;
-                    (s, false, t_res.elapsed().as_secs_f64() * 1000.0)
-                }
-            };
-
-            let rpc_t0 = Instant::now();
-            let timeout = Duration::from_millis(spec.timeout_ms.max(5_000));
-            let req = WarmTaskRequest {
-                program: spec.program.clone(),
-                args: spec.args.clone(),
-                cwd: "/work".into(),
-                max_output_bytes: spec.max_output_bytes.clamp(1024, 65_536),
-                world_files,
-            };
-            let req_bytes = serde_json::to_vec(&req).map_err(|e| format!("encode warm req: {e}"))?;
-            if req_bytes.len() > MAX_MAILBOX_JSON {
-                return Err("MicroVmPoolRequestTooLarge: exceeds 2 MiB virtio-blk mailbox".into());
+        let inline_program_hex = if self.bundled_programs.contains(&spec.program) {
+            None
+        } else {
+            let p = Path::new(&spec.program);
+            let meta = fs::metadata(p)
+                .map_err(|e| format!("inline program `{}`: {e}", spec.program))?;
+            if !meta.is_file() || (meta.len() as usize) > MAX_INLINE_PROGRAM_BYTES {
+                return Err(format!(
+                    "MicroVmPoolProgramTooLarge: `{}` exceeds {} B inline limit",
+                    spec.program, MAX_INLINE_PROGRAM_BYTES
+                ));
             }
+            let bytes = fs::read(p)
+                .map_err(|e| format!("read inline program `{}`: {e}", spec.program))?;
+            Some(hex_encode(&bytes))
+        };
 
+        let req = WarmTaskRequest {
+            program: spec.program.clone(),
+            args: spec.args.clone(),
+            cwd: "/work".into(),
+            max_output_bytes: spec.max_output_bytes.clamp(1024, 65_536),
+            world_files,
+            inline_program_hex,
+        };
+        let req_bytes = serde_json::to_vec(&req).map_err(|e| format!("encode warm req: {e}"))?;
+        if req_bytes.len() > MAX_MAILBOX_JSON {
+            return Err("MicroVmPoolRequestTooLarge: exceeds 2 MiB virtio-blk mailbox".into());
+        }
+
+        let (mut slot, pool_hit, restore_ms) = {
+            let popped = self.standby.lock().ok().and_then(|mut q| q.pop_front());
+            if let Some(s) = popped {
+                self.pool_hits.fetch_add(1, Ordering::Relaxed);
+                (s, true, 0.0)
+            } else {
+                let t_res = Instant::now();
+                let s = self.restore_fresh_slot()?;
+                (s, false, t_res.elapsed().as_secs_f64() * 1000.0)
+            }
+        };
+
+        let rpc_t0 = Instant::now();
+        let timeout = Duration::from_millis(spec.timeout_ms.max(5_000));
+
+        // Run all post-pop I/O inside a closure so `slot` is ALWAYS SIGKILLed, reaped, and
+        // replenished on EVERY Ok/Err exit path (zero VM or slot leaks!).
+        let guest_res_result: Result<GuestTaskResult, String> = (|| {
             // Write framed request into slot's private virtio-blk mailbox at offset 0.
             {
                 let mut f = fs::OpenOptions::new()
@@ -753,7 +806,7 @@ impl MicroVmPool {
                 }
             });
 
-            // Resume the paused Firecracker VM (single 0.3ms API call!).
+            // Resume the paused Firecracker VM (single ~0.3ms API call!).
             fc_api_request(
                 &slot.api_sock,
                 "PATCH",
@@ -763,9 +816,9 @@ impl MicroVmPool {
 
             let done = rx.recv_timeout(timeout);
 
-            // Read the framed GuestTaskResult from slot's virtio-blk mailbox at offset 2 MiB BEFORE deleting slot!
-            let guest_res_result: Result<GuestTaskResult, String> = match done {
-                Ok(true) => (|| {
+            // Read the framed GuestTaskResult from slot's virtio-blk mailbox at offset 2 MiB BEFORE killing!
+            match done {
+                Ok(true) => {
                     let mut f = fs::File::open(&slot.mailbox_path)
                         .map_err(|e| format!("open slot mailbox read: {e}"))?;
                     f.seek(SeekFrom::Start(RES_OFFSET))
@@ -785,50 +838,47 @@ impl MicroVmPool {
                         .map_err(|e| format!("read slot mailbox response body: {e}"))?;
                     serde_json::from_slice(&buf)
                         .map_err(|e| format!("parse warm guest result: {e}"))
-                })(),
+                }
                 _ => Err(format!(
                     "MicroVmPoolTimeout after {} ms waiting for guest completion",
                     timeout.as_millis()
                 )),
-            };
-
-            // IMMEDIATELY SIGKILL the slot's Firecracker VM (guaranteed zero carryover!),
-            // then hand reap + dir cleanup + standby replenishment to the background worker.
-            let _ = slot.child.kill();
-            self.spawn_replenisher(Some(slot));
-
-            let guest_res = guest_res_result?;
-            let stdout_bytes = hex_decode(&guest_res.stdout_hex)?;
-            let stderr_bytes = hex_decode(&guest_res.stderr_hex)?;
-            let cap = spec.max_output_bytes.max(1024);
-
-            let rpc_ms = rpc_t0.elapsed().as_secs_f64() * 1000.0;
-            let total_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
-            if let Ok(mut g) = self.last_total_ms.lock() {
-                *g = Some(total_ms);
             }
-
-            let exit = TaskExit {
-                task_id: task_id.clone(),
-                exit_code: guest_res.exit_code,
-                timed_out: false,
-                killed: false,
-                stdout: String::from_utf8_lossy(&stdout_bytes[..stdout_bytes.len().min(cap)])
-                    .into_owned(),
-                stderr: String::from_utf8_lossy(&stderr_bytes[..stderr_bytes.len().min(cap)])
-                    .into_owned(),
-            };
-            let metrics = WarmPoolTaskMetrics {
-                restore_ms,
-                rpc_ms,
-                total_ms,
-                pool_hit,
-                zero_state_carryover: true,
-            };
-            Ok((exit, metrics))
         })();
 
-        run_res
+        // UNCONDITIONAL SIGKILL + background reap/replenish (guaranteed zero carryover & zero leaks!).
+        let _ = slot.child.kill();
+        self.spawn_replenisher(Some(slot));
+
+        let guest_res = guest_res_result?;
+        let stdout_bytes = hex_decode(&guest_res.stdout_hex)?;
+        let stderr_bytes = hex_decode(&guest_res.stderr_hex)?;
+        let cap = spec.max_output_bytes.max(1024);
+
+        let rpc_ms = rpc_t0.elapsed().as_secs_f64() * 1000.0;
+        let total_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
+        if let Ok(mut g) = self.last_total_ms.lock() {
+            *g = Some(total_ms);
+        }
+
+        let exit = TaskExit {
+            task_id,
+            exit_code: guest_res.exit_code,
+            timed_out: false,
+            killed: false,
+            stdout: String::from_utf8_lossy(&stdout_bytes[..stdout_bytes.len().min(cap)])
+                .into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes[..stderr_bytes.len().min(cap)])
+                .into_owned(),
+        };
+        let metrics = WarmPoolTaskMetrics {
+            restore_ms,
+            rpc_ms,
+            total_ms,
+            pool_hit,
+            zero_state_carryover: true,
+        };
+        Ok((exit, metrics))
     }
 }
 
@@ -965,6 +1015,112 @@ mod tests {
         assert_eq!(body["zero_state_carryover"], true);
 
         drop(state);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_l1_concurrent_warm_pool_and_inline_exec() {
+        if !Path::new("/dev/kvm").exists()
+            || find_firecracker().is_none()
+            || resolve_default_kernel().is_none()
+            || resolve_axond_binary().is_none()
+        {
+            return;
+        }
+
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_wave_l1_{pid}"));
+        let _ = fs::remove_dir_all(&tmp);
+        let work_dir = tmp.join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::write(work_dir.join("shared.txt"), b"fanout_data").unwrap();
+
+        // Create a custom host script NOT in bundled_programs to prove inline mailbox execution.
+        let custom_script = tmp.join("custom_probe.sh");
+        fs::write(
+            &custom_script,
+            "#!/bin/sh\necho \"INLINE_OK:$1:$(cat /work/shared.txt)\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(&custom_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pool = MicroVmPool::warm(&tmp.join("pool"), 8, None).expect("warm 8-slot pool");
+        assert_eq!(pool.status().standby_ready, 8);
+        assert!(pool.can_run_warm(custom_script.to_str().unwrap()));
+
+        // 1. 8-way parallel hardware KVM fan-out (zero lock contention on WorldManager!)
+        let fanout_t0 = Instant::now();
+        let results: Vec<(usize, TaskExit, WarmPoolTaskMetrics)> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8usize)
+                .map(|i| {
+                    let pool = Arc::clone(&pool);
+                    let wd = work_dir.clone();
+                    s.spawn(move || {
+                        let spec = TaskSpec {
+                            world_id: format!("w_{i}"),
+                            program: "/bin/sh".into(),
+                            args: vec![
+                                "-c".into(),
+                                format!(
+                                    "if [ -e /tmp/taint ]; then echo LEAK; exit 9; fi; echo {i} > /tmp/taint; echo WORKER_{i}_$(cat /work/shared.txt)"
+                                ),
+                            ],
+                            timeout_ms: 10_000,
+                            max_output_bytes: 8192,
+                        };
+                        let (exit, m) = pool
+                            .run_task_in_dir(&wd, &spec, format!("par_{i}"))
+                            .expect("parallel warm task");
+                        (i, exit, m)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let fanout_wall_ms = fanout_t0.elapsed().as_secs_f64() * 1000.0;
+        let mut latencies: Vec<f64> = Vec::with_capacity(8);
+        for (i, exit, m) in results {
+            assert_eq!(exit.exit_code, Some(0), "worker {i} stderr: {}", exit.stderr);
+            assert_eq!(exit.stdout.trim(), format!("WORKER_{i}_fanout_data"));
+            assert!(m.pool_hit, "worker {i} expected warm pool hit");
+            assert!(m.zero_state_carryover);
+            latencies.push(m.total_ms);
+        }
+        latencies.sort_by(|a, b| a.total_cmp(b));
+        let med_ms = latencies[latencies.len() / 2];
+        let tps = 8.0 / (fanout_wall_ms / 1000.0);
+        eprintln!(
+            "WAVE_L1_FANOUT_8WAY wall_ms={:.2} tasks_per_sec={:.1} median_task_ms={:.2} min_ms={:.2} max_ms={:.2}",
+            fanout_wall_ms, tps, med_ms, latencies[0], latencies[7]
+        );
+
+        // 2. Inline custom host script execution inside warm KVM pool (no 280ms cold fallback!)
+        // Wait briefly for 1 replenished slot so inline script also hits a warm slot.
+        for _ in 0..50 {
+            if pool.status().standby_ready > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let (inline_exit, inline_m) = pool
+            .run_task_in_dir(
+                &work_dir,
+                &TaskSpec {
+                    world_id: "w_inline".into(),
+                    program: custom_script.to_str().unwrap().to_string(),
+                    args: vec!["arg42".into()],
+                    timeout_ms: 10_000,
+                    max_output_bytes: 8192,
+                },
+                "inline_1".into(),
+            )
+            .expect("inline warm task");
+        assert_eq!(inline_exit.exit_code, Some(0), "stderr: {}", inline_exit.stderr);
+        assert_eq!(inline_exit.stdout.trim(), "INLINE_OK:arg42:fanout_data");
+        assert!(inline_m.pool_hit, "expected warm pool hit for inline script");
+        eprintln!("WAVE_L1_INLINE_SCRIPT total_ms={:.2}", inline_m.total_ms);
+
+        drop(pool);
         let _ = fs::remove_dir_all(&tmp);
     }
 }
