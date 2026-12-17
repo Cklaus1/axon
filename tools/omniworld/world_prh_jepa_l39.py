@@ -87,7 +87,7 @@ class ActionConditionedPRHJepaMixer(nn.Module):
 
     def _combine(
         self,
-        x: torch.Tensor,
+        z_in: torch.Tensor,
         h: torch.Tensor,
         deter: torch.Tensor,
         z_prev: torch.Tensor,
@@ -96,24 +96,18 @@ class ActionConditionedPRHJepaMixer(nn.Module):
         z = self.proj_in(deter)
         z_rot = self._householder_rotate(z)
         z_pred = self.pred_head(z_prev)
-        if self.action_dim > 0 and self.in_act is not None and actions is not None:
-            x_in = x + self.in_act(actions)
-            act_src = actions
-        else:
-            x_in = x
-            act_src = None
-        if self.action_dim > 0 and self.action_film is not None and act_src is not None:
-            gamma, beta = self.action_film(act_src).chunk(2, dim=-1)
+        if self.action_dim == 0:
+            gamma, beta = self.action_film(h).chunk(2, dim=-1)
+            z_pred_act = z_pred * (1.0 + 0.5 * torch.tanh(gamma)) + 0.5 * beta
+        elif actions is not None:
+            gamma, beta = self.action_film(actions).chunk(2, dim=-1)
             z_pred_act = z_pred * (1.0 + 0.5 * torch.tanh(gamma)) + 0.5 * beta
         else:
             z_pred_act = z_pred
         delta = F.normalize(z_rot + 0.675 * z_pred_act, dim=-1, eps=1e-6) * math.sqrt(self.d_lat)
-        out = x_in + 0.54 * deter + 0.2975 * self.proj_out(delta)
+        out = z_in + 0.54 * deter + 0.2975 * self.proj_out(delta)
         if self.action_dim > 0 and self.action_direct is not None and actions is not None:
             out = out + self.action_gain * self.action_direct(actions)
-        if self.action_dim > 0 and actions is None:
-            # Ensure _combine remains shape-safe when actions are omitted but action_dim > 0
-            pass
         return out
 
     def forward(
@@ -124,7 +118,8 @@ class ActionConditionedPRHJepaMixer(nn.Module):
     ) -> torch.Tensor:
         """Full-sequence strictly causal rollout `[B, T, D] -> [B, T, D]`."""
         bsz, seq_len, _ = x.shape
-        h = self.norm(x)
+        z_in = x + self.in_act(actions) if (actions is not None and self.in_act is not None) else x
+        h = self.norm(z_in)
         h0 = state["h_gru"] if (state is not None and "h_gru" in state) else None
         deter, _ = self.gru(h, h0)
         if state is not None and "prev_deter" in state:
@@ -135,7 +130,7 @@ class ActionConditionedPRHJepaMixer(nn.Module):
             z_prev = prev0
         else:
             z_prev = torch.cat([prev0, deter[:, :-1, :]], dim=1)
-        return self._combine(x, h, deter, z_prev, actions)
+        return self._combine(z_in, h, deter, z_prev, actions)
 
     def step(
         self,
@@ -150,10 +145,11 @@ class ActionConditionedPRHJepaMixer(nn.Module):
         bsz = xt.shape[0]
         if state is None:
             state = self.init_state(bsz, xt.device, xt.dtype)
-        h = self.norm(xt)
+        z_in = xt + self.in_act(at) if (at is not None and self.in_act is not None) else xt
+        h = self.norm(z_in)
         deter, h_next = self.gru(h, state["h_gru"])
         z_prev = state["prev_deter"]
-        y_t = self._combine(xt, h, deter, z_prev, at)
+        y_t = self._combine(z_in, h, deter, z_prev, at)
         new_state = {"h_gru": h_next, "prev_deter": deter}
         return (y_t.squeeze(1) if squeezed else y_t), new_state
 
@@ -327,7 +323,6 @@ def _sample_world_episodes(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Generate `(states[B,T,D], actions[B,T,A], next_states[B,T,D])` with momentum (non-Markovian!)."""
     s_cur = torch.randn(bsz, d_model, device=dev, generator=gen) * 0.5
-    s_prev = torch.zeros_like(s_cur)
     vel = torch.zeros_like(s_cur)
     acts = torch.randn(bsz, seq_len, action_dim, device=dev, generator=gen)
     xs, ys = [], []

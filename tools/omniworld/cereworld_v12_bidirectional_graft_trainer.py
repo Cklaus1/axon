@@ -79,6 +79,10 @@ from qwen4_cerev6_hybrid_v3_kl_healer import (  # noqa: E402
     export_cerev6_safetensors,
     set_cerev6_active,
 )
+from world_prh_jepa_l39 import (  # noqa: E402
+    ActionConditionedPRHJepaMixer,
+    DEFAULT_STAGE4_CKPT,
+)
 
 SCHEMA = "axon.omniworld.cereworld_v12_bidirectional_graft_trainer/1"
 DEFAULT_BASE_DIR = Path(
@@ -132,11 +136,14 @@ ALL_34_PRIMITIVES: tuple[str, ...] = (
 class BidirectionalCereWorldBridge(nn.Module):
     """Zero-init bidirectional latent graft (`h_L39 <-> z_world`) covering all 34 primitives + code impact."""
 
-    def __init__(self, hidden: int = 2048, z_dim: int = 256, n_domains: int = 8) -> None:
+    def __init__(self, hidden: int = 2048, z_dim: int = 256, n_domains: int = 8, world_trunk: str = 'swiglu') -> None:
         super().__init__()
+        if world_trunk not in ('swiglu', 'prh_jepa_l39'):
+            raise ValueError(f"world_trunk must be 'swiglu' or 'prh_jepa_l39', got {world_trunk!r}")
         self.hidden = int(hidden)
         self.z_dim = int(z_dim)
         self.n_domains = int(n_domains)
+        self.world_trunk = world_trunk
         self.enabled = True
 
         self.in_norm = nn.LayerNorm(hidden)
@@ -146,11 +153,16 @@ class BidirectionalCereWorldBridge(nn.Module):
         self.code_impact_head = nn.Linear(z_dim, 4)
         self.impact_feedback = nn.Linear(4, z_dim, bias=False)
 
-        # Branch B: 34-primitive OmniWorld SwiGLU residual dynamics step
-        self.world_gate = nn.Linear(z_dim, z_dim, bias=False)
-        self.world_up = nn.Linear(z_dim, z_dim, bias=False)
-        self.world_down = nn.Linear(z_dim, z_dim, bias=False)
-        self.dt = nn.Parameter(torch.tensor(0.15, dtype=torch.float32))
+        if world_trunk == 'prh_jepa_l39':
+            # Branch B: PRH/JEPA Householder world dynamics with action conditioning
+            self.world_mixer = ActionConditionedPRHJepaMixer(d_model=z_dim, action_dim=4)
+            self.dt = nn.Parameter(torch.tensor(0.15, dtype=torch.float32))
+        else:
+            # Branch B: 34-primitive OmniWorld SwiGLU residual dynamics step
+            self.world_gate = nn.Linear(z_dim, z_dim, bias=False)
+            self.world_up = nn.Linear(z_dim, z_dim, bias=False)
+            self.world_down = nn.Linear(z_dim, z_dim, bias=False)
+            self.dt = nn.Parameter(torch.tensor(0.15, dtype=torch.float32))
 
         # Auxiliary 8-domain cognitive state head
         self.domain_head = nn.Linear(z_dim, n_domains)
@@ -165,7 +177,7 @@ class BidirectionalCereWorldBridge(nn.Module):
         self.last_code_impact: torch.Tensor | None = None
         self.last_domain_logits: torch.Tensor | None = None
 
-    def forward(self, h: torch.Tensor) -> torch.Tensor:
+    def forward(self, h: torch.Tensor, state: dict[str, torch.Tensor] | None = None) -> torch.Tensor:
         if not self.enabled:
             self.last_code_impact = None
             self.last_domain_logits = None
@@ -178,15 +190,58 @@ class BidirectionalCereWorldBridge(nn.Module):
         impact_prob = torch.sigmoid(impact_raw)
         z_imp = self.impact_feedback(impact_prob)
 
-        # Branch B: 34-primitive OmniWorld latent rollout step
-        f_world = self.world_down(F.silu(self.world_gate(z)) * self.world_up(z))
-        z_next = z + self.dt * (f_world + z_imp)
+        if self.world_trunk == "prh_jepa_l39":
+            if z.dim() == 2:
+                z_in = z.unsqueeze(1)
+                act_in = impact_prob.unsqueeze(1)
+                f_world = (self.world_mixer(z_in, actions=act_in, state=state) - z_in).squeeze(1)
+            else:
+                f_world = self.world_mixer(z, actions=impact_prob, state=state) - z
+            z_next = z + self.dt * (f_world + z_imp)
+        else:
+            # Branch B: 34-primitive OmniWorld SwiGLU residual dynamics step
+            f_world = self.world_down(F.silu(self.world_gate(z)) * self.world_up(z))
+            z_next = z + self.dt * (f_world + z_imp)
 
         self.last_code_impact = impact_prob
         self.last_domain_logits = self.domain_head(z_next)
 
         delta = self.p_out(z_next) * self.bridge_scale
         return h + delta.to(h.dtype)
+
+    def step(
+        self,
+        h_t: torch.Tensor,
+        state: dict[str, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor] | None]:
+        """Exact 1-step incremental decode with O(1) recurrent state for `prh_jepa_l39`."""
+        if not self.enabled:
+            self.last_code_impact = None
+            self.last_domain_logits = None
+            return h_t, state
+        if self.world_trunk != "prh_jepa_l39":
+            return self.forward(h_t), None
+
+        h_f = h_t.float()
+        z = self.p_in(self.in_norm(h_f))
+        impact_prob = torch.sigmoid(self.code_impact_head(z))
+        z_imp = self.impact_feedback(impact_prob)
+
+        y_mix, next_state = self.world_mixer.step(z, state=state, action_t=impact_prob)
+        f_world = y_mix - z
+        z_next = z + self.dt * (f_world + z_imp)
+
+        self.last_code_impact = impact_prob
+        self.last_domain_logits = self.domain_head(z_next)
+
+        delta = self.p_out(z_next) * self.bridge_scale
+        return h_t + delta.to(h_t.dtype), next_state
+
+    def warm_start_world_trunk(self, ckpt_path: Path = DEFAULT_STAGE4_CKPT) -> dict[str, Any]:
+        """Warm-start `world_mixer` from promoted Stage-4 `world_prh_jepa` weights (fail-open)."""
+        if self.world_trunk != "prh_jepa_l39":
+            return {"loaded": False, "reason": "swiglu_trunk_no_stage4_jepa", "matched_keys": 0}
+        return self.world_mixer.load_stage4_jepa_weights(ckpt_path)
 
 
 class BridgePostLayerWrapper(nn.Module):
@@ -373,6 +428,7 @@ def export_bidirectional_bridge(bridge: BidirectionalCereWorldBridge, out_path: 
             "schema": SCHEMA,
             "hidden": str(bridge.hidden),
             "z_dim": str(bridge.z_dim),
+            "world_trunk": str(getattr(bridge, "world_trunk", "swiglu")),
             "n_primitives": str(len(ALL_34_PRIMITIVES)),
             "primitives": ",".join(ALL_34_PRIMITIVES),
             "domains": ",".join(ALL_8_DOMAINS),
@@ -495,7 +551,14 @@ def run_bidirectional_graft_training(args: argparse.Namespace) -> dict[str, Any]
 
     init_loaded = _load_init_coconut_skip(Path(args.init_coconut_skip), skips, coconuts, dev)
 
-    bridge = BidirectionalCereWorldBridge(hidden=hidden, z_dim=args.z_dim, n_domains=len(ALL_8_DOMAINS)).to(dev)
+    world_trunk = str(getattr(args, "world_trunk", "swiglu"))
+    bridge = BidirectionalCereWorldBridge(
+        hidden=hidden, z_dim=args.z_dim, n_domains=len(ALL_8_DOMAINS), world_trunk=world_trunk,
+    ).to(dev)
+    stage4_warm_start: dict[str, Any] = {"loaded": False, "matched_keys": 0}
+    if world_trunk == "prh_jepa_l39":
+        stage4_ckpt = Path(getattr(args, "stage4_world_ckpt", str(DEFAULT_STAGE4_CKPT)))
+        stage4_warm_start = bridge.warm_start_world_trunk(stage4_ckpt)
     model.layers[39].mlp = BridgePostLayerWrapper(model.layers[39].mlp, bridge)
     trainable.extend(list(bridge.parameters()))
 
@@ -575,6 +638,8 @@ def run_bidirectional_graft_training(args: argparse.Namespace) -> dict[str, Any]
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "base_dir": str(base_dir),
         "device": args.device,
+        "world_trunk": world_trunk,
+        "stage4_world_warm_start": stage4_warm_start,
         "preflight_guard": preflight_0,
         "init_coconut_skip_tensors_loaded": init_loaded,
         "corpus": {
@@ -687,6 +752,54 @@ def self_test() -> dict[str, Any]:
     corp = load_omniworld_graft_corpus(max_per_source=12, seed=909)
     checks["corpus_reasoning_anchor_ok"] = len(corp["train_rows"]) > 0 and corp["reasoning_anchor_share"] >= 0.15
 
+    # 6. Action-conditioned PRH/JEPA L39 trunk: 2D+3D safe, step-0 zero-init, grad flow, exact step(), export metadata
+    torch.manual_seed(123)
+    br_jepa = BidirectionalCereWorldBridge(hidden=64, z_dim=32, n_domains=8, world_trunk="prh_jepa_l39")
+    h3 = torch.randn(2, 6, 64)
+    h2 = torch.randn(3, 64)
+    y3_0 = br_jepa(h3)
+    y2_0 = br_jepa(h2)
+    step0_jepa_ok = (
+        tuple(y3_0.shape) == (2, 6, 64)
+        and tuple(y2_0.shape) == (3, 64)
+        and float((y3_0 - h3).abs().max().item()) == 0.0
+        and float((y2_0 - h2).abs().max().item()) == 0.0
+    )
+    # Activate bridge_scale and verify exact incremental step() == forward() + grad flow
+    opt_j = torch.optim.AdamW(br_jepa.parameters(), lr=0.05)
+    tgt3 = torch.randn(2, 6, 64)
+    opt_j.zero_grad()
+    F.mse_loss(br_jepa(h3), tgt3).backward()
+    opt_j.step()
+    opt_j.zero_grad()
+    F.mse_loss(br_jepa(h3), tgt3).backward()
+    jepa_grad_ok = (
+        float(br_jepa.bridge_scale.detach().abs().item()) > 0.0
+        and br_jepa.world_mixer.proj_out.weight.grad is not None
+        and float(br_jepa.world_mixer.proj_out.weight.grad.abs().sum().item()) > 0.0
+    )
+    br_jepa.eval()
+    with torch.no_grad():
+        y_full_j = br_jepa(h3)
+        st_j = None
+        step_outs = []
+        for t in range(h3.shape[1]):
+            yt_j, st_j = br_jepa.step(h3[:, t : t + 1, :], state=st_j)
+            step_outs.append(yt_j)
+        y_step_j = torch.cat(step_outs, dim=1)
+        jepa_step_err = float((y_full_j - y_step_j).abs().max().item())
+        y2_active = br_jepa(h2)
+        jepa_2d_ok = tuple(y2_active.shape) == (3, 64) and torch.isfinite(y2_active).all().item()
+    with tempfile.TemporaryDirectory() as td2:
+        j_path = Path(td2) / "bridge_prh_jepa.safetensors"
+        export_bidirectional_bridge(br_jepa, j_path)
+        with safe_open(str(j_path), framework="pt", device="cpu") as sf:
+            meta_j = sf.metadata() or {}
+        jepa_meta_ok = meta_j.get("world_trunk") == "prh_jepa_l39"
+    checks["prh_jepa_l39_bridge_ok"] = bool(
+        step0_jepa_ok and jepa_grad_ok and jepa_step_err <= 1e-4 and jepa_2d_ok and jepa_meta_ok
+    )
+
     all_pass = all(checks.values())
     return {
         "schema": f"{SCHEMA}.self_test",
@@ -709,6 +822,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--out-bridge", default=str(DEFAULT_OUT_BRIDGE))
     ap.add_argument("--out-receipt", default=str(DEFAULT_RECEIPT))
     ap.add_argument("--z-dim", type=int, default=256)
+    ap.add_argument("--world-trunk", choices=["swiglu", "prh_jepa_l39"], default="swiglu")
+    ap.add_argument("--stage4-world-ckpt", default=str(DEFAULT_STAGE4_CKPT))
     ap.add_argument("--steps", type=int, default=64)
     ap.add_argument("--lr", type=float, default=2.5e-4)
     ap.add_argument("--kl-beta", type=float, default=0.45)
