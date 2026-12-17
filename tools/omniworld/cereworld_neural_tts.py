@@ -47,6 +47,32 @@ AETHERGATE_VOICE_ROSTER: dict[str, dict[str, Any]] = {
     "fig_z4_spire_keeper": {"voice": "af_heart", "speed": 0.94, "name": "Spire-Seer Elowen", "timbre": "Resonant Rift chronicler"},
 }
 
+# Distinct Studio Character Voice Profiles Across All Other 7 CereWorlds
+WORLD_CHARACTER_VOICES: dict[str, dict[str, Any]] = {
+    "fig_kuro": {"voice": "bm_lewis", "speed": 0.95, "name": "Kuro", "timbre": "Warm nocturnal ramen chef"},
+    "fig_sera": {"voice": "bf_isabella", "speed": 0.99, "name": "Dr. Sera", "timbre": "Crisp cyberpunk street surgeon"},
+    "fig_vance": {"voice": "am_fenrir", "speed": 0.92, "name": "Detective Vance", "timbre": "Gravelly rain-soaked noir detective"},
+    "fig_echo9": {"voice": "af_sky", "speed": 1.05, "name": "Echo-9 Synth", "timbre": "Quick pirate-radio synth runner"},
+    "fig_ash_peddler": {"voice": "bm_george", "speed": 0.89, "name": "Ash Peddler", "timbre": "Hushed echoing crypt merchant"},
+    "fig_vesper": {"voice": "bf_emma", "speed": 0.97, "name": "Vesper Crypt Warden", "timbre": "Steely dungeon vanguard"},
+    "fig_bell_warden": {"voice": "am_fenrir", "speed": 0.85, "name": "Bell-Bearer Warden", "timbre": "Resonant abyssal sentinel"},
+    "fig_maya": {"voice": "af_sarah", "speed": 1.01, "name": "Maya Chen", "timbre": "Sharp Venture City seed partner"},
+    "fig_devon": {"voice": "am_michael", "speed": 1.03, "name": "Devon Park", "timbre": "Energetic systems builder"},
+    "fig_priya": {"voice": "af_bella", "speed": 1.02, "name": "Priya Nair", "timbre": "Warm high-tempo Demo Day host"},
+    "fig_hana": {"voice": "af_nicole", "speed": 0.93, "name": "Hana Shrine Keeper", "timbre": "Serene tea & Go master"},
+    "fig_kenji": {"voice": "bm_lewis", "speed": 0.96, "name": "Kenji Artisan", "timbre": "Grounded cedar luthier"},
+    "fig_sora": {"voice": "af_sky", "speed": 0.96, "name": "Sora Mist-Walker", "timbre": "Quiet pilgrim chronicler"},
+    "fig_vega": {"voice": "am_adam", "speed": 1.00, "name": "Marshal Vega", "timbre": "Crisp pit-radio track steward"},
+    "fig_torque": {"voice": "am_michael", "speed": 1.04, "name": "Torque Tuner", "timbre": "Upbeat drift telemetry mechanic"},
+    "fig_solaris": {"voice": "af_sarah", "speed": 1.03, "name": "Apex Phantom", "timbre": "Competitive dusk pace-setter"},
+    "fig_kenji_ta": {"voice": "bm_lewis", "speed": 0.95, "name": "Kenji Artisan (Taste Arena)", "timbre": "Discerning culinary curator"},
+    "fig_solange": {"voice": "bf_isabella", "speed": 0.96, "name": "Chef Solange", "timbre": "Principled blind-tasting arbiter"},
+    "fig_tomas": {"voice": "am_michael", "speed": 0.99, "name": "Tomas Spice-Roaster", "timbre": "Warm market steward"},
+    "fig_aria": {"voice": "af_heart", "speed": 0.99, "name": "Aria", "timbre": "Warm bilingual Fireside host"},
+    "fig_lounge_hana": {"voice": "af_nicole", "speed": 0.94, "name": "Hana Strolling Patron", "timbre": "Gentle Go partner"},
+    "fig_lounge_kenji": {"voice": "bm_lewis", "speed": 0.98, "name": "Kenji Strolling Patron", "timbre": "Cheerful barley tea roaster"},
+}
+
 VALID_KOKORO_VOICES = frozenset({
     "bf_emma", "bm_george", "af_bella", "am_michael", "am_adam", "af_heart",
     "af_sarah", "af_nicole", "bf_isabella", "bm_lewis", "am_fenrir", "af_sky",
@@ -179,7 +205,7 @@ _DEFAULT_WORKER = _KokoroCpuWorker()
 def resolve_voice_profile(figure_id: str = "", voice: str = "", speed: float | None = None) -> dict[str, Any]:
     """Resolve character figure_id or explicit Kokoro voice name into validated voice + speed."""
     fid = str(figure_id or "").strip()
-    prof = AETHERGATE_VOICE_ROSTER.get(fid)
+    prof = AETHERGATE_VOICE_ROSTER.get(fid) or WORLD_CHARACTER_VOICES.get(fid)
     chosen_voice = str(voice or (prof["voice"] if prof else "bf_emma")).strip()
     if chosen_voice not in VALID_KOKORO_VOICES:
         chosen_voice = prof["voice"] if prof else "bf_emma"

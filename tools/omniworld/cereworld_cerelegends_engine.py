@@ -265,22 +265,27 @@ CANON_WORLD_SPECS: dict[str, dict[str, Any]] = {
             ("site_ramen", "Kuro's Midnight Ramen", "interior", "harbor_syndicate", 2064, "intact", "Neon Ramen Kiosk", "Wet cedar counter under cyan rain"),
             ("site_clinic", "Dr. Sera's Chrome Clinic", "interior", "harbor_syndicate", 2071, "intact", "Chrome Clinic", "Off-grid cyberware bay"),
             ("site_spire_nh", "Helix Harbor Grid Tower", "landmark", "helix_grid", 2058, "intact", "Harbor Neon Grid", "Blackout relay switchgear"),
+            ("site_skybridge", "Skybridge Relay Pier", "landmark", "helix_grid", 2074, "intact", "Skybridge Overpass", "Rain-slick magnetic transit conduit"),
         ],
         "figures": [
             ("fig_kuro", "Kuro", "Midnight Ramen Chef", "harbor_syndicate", "site_ramen", 2036, None, 1, 1, "Lost his restaurant lease in the 2081 grid squeeze", "Warm ladle-steam brevity", "Never serves corporate couriers ahead of dockworkers", ["warm", "observant"]),
             ("fig_sera", "Dr. Sera", "Street Cyber-Surgeon", "harbor_syndicate", "site_clinic", 2049, None, 1, 1, "Left Helix Bio after seeing unconsented neural telemetry", "Crisp clinical precision", "Never installs spyware firmware", ["sharp", "ethical"]),
             ("fig_vance", "Detective Vance", "Precinct-9 Investigator", "harbor_syndicate", "site_ramen", 2044, None, 1, 2, "Carries a burned badge from the blackout inquest", "Dry rain-soaked noir cadence", "Never ignores a power-meter spike", ["dogged", "skeptical"]),
+            ("fig_echo9", "Echo-9 Synth", "Pirate Radio Signal-Runner", "harbor_syndicate", "site_skybridge", 2079, None, 1, 1, "Broadcasts uncensored substation telemetry from wet rooftop antennas", "Syncopated radio-chatter wit", "Never drops a distress frequency", ["agile", "defiant"]),
         ],
         "artifacts": [
             ("art_relay_key", "Blackout Override Fob", "key_relic", "anodized_titanium", 2084, "fig_sera", "fig_vance", "site_clinic", [{"year": 2084, "action": "forged", "actor": "fig_sera", "site": "site_clinic", "note": "Cloned from a dead relay module"}, {"year": 2088, "action": "entrusted", "actor": "fig_vance", "site": "site_ramen", "note": "Passed across a ramen bowl in the rain"}], "Unlocks the blackout audit log inside Helix Harbor Grid Tower."),
+            ("art_neon_katana", "Kuro-Pier Arc Katana", "weapon", "carbon_tungsten", 2086, "fig_echo9", "fig_kuro", "site_ramen", [{"year": 2086, "action": "wired", "actor": "fig_echo9", "site": "site_skybridge", "note": "Capacitor-tuned for rain-puddle EMP parries"}], "Channels conductive arc-sparks against Helix patrol drones."),
         ],
         "events": [
             ("ev_nh_blackout_2087", 2087, "blackout", "The 72-Hour Dockside Rolling Blackout", "Helix intentionally browned out Pier 4 to force independent stall buyouts.", "Blamed publicly on salt-fog transformer corrosion.", "site_spire_nh", ["fig_sera", "fig_vance"], "art_relay_key", 0, 1),
+            ("ev_nh_skybridge_2088", 2088, "sabotage", "Skybridge Relay Frequency Hijack", "Echo-9 spliced the Pier 4 power audit onto every holographic billboard for ninety seconds.", "Helix claimed it was a rogue weather-bot glitch.", "site_skybridge", ["fig_echo9", "fig_kuro"], "art_neon_katana", 0, 1),
         ],
         "knowledge": [
             ("fig_sera", "ev_nh_blackout_2087", "knows_truth", "", "clinic_power_logs"),
             ("fig_vance", "ev_nh_blackout_2087", "suspects", "Has the override fob but needs substation proof", "inquest"),
             ("fig_kuro", "ev_nh_blackout_2087", "believes_myth", "Suspects bad weather plus lazy repair crews", "street_talk"),
+            ("fig_echo9", "ev_nh_skybridge_2088", "knows_truth", "", "pirate_broadcast_tape"),
         ],
     },
     "zen_sanctuary": {
@@ -289,12 +294,33 @@ CANON_WORLD_SPECS: dict[str, dict[str, Any]] = {
         "start_year": 1820,
         "current_year": 2026,
         "seed": 1820,
-        "factions": [("shrine_keepers", "Koi Terrace Keepers", "Seasonal craft, tea & stillness", "site_koi_pavilion", 80, 92, "")],
-        "sites": [("site_koi_pavilion", "Koi Terrace Tea Pavilion", "interior", "shrine_keepers", 1842, "intact", "Tea Pavilion", "Turquoise lotus pond & cedar eaves")],
-        "figures": [("fig_hana", "Hana Shrine Keeper", "Tea & Go Master", "shrine_keepers", "site_koi_pavilion", 1986, None, 1, 1, "Guards the cracked Cloud Bell since the typhoon", "Calm seasonal metaphors", "Never rushes a guest", ["serene", "perceptive"])],
-        "artifacts": [("art_stone_bowl", "River-Worn Slate Go Bowls", "heirloom", "cedar_and_slate", 1898, "fig_hana", "fig_hana", "site_koi_pavilion", [{"year": 1898, "action": "carved", "actor": "fig_hana", "site": "site_koi_pavilion", "note": "Turned from storm-felled cedar"}], "Every stone still carries salt sheen from the valley mist.")],
-        "events": [("ev_zen_bell_1998", 1998, "storm", "The Autumn Typhoon That Cracked the Cloud Bell", "A hillside cedar fell against the bronze bell, giving it a softer fifth harmonic.", "Locals say the mountain retuned the bell itself.", "site_koi_pavilion", ["fig_hana"], "art_stone_bowl", 0, 1)],
-        "knowledge": [("fig_hana", "ev_zen_bell_1998", "knows_truth", "", "shrine_chronicle")],
+        "factions": [
+            ("shrine_keepers", "Koi Terrace Keepers", "Seasonal craft, tea & stillness", "site_koi_pavilion", 80, 92, ""),
+            ("artisan_guild", "Cedar & Koto Craftsmen", "Traditional woodworking, Go carving & music", "site_torii_ridge", 76, 90, ""),
+        ],
+        "sites": [
+            ("site_koi_pavilion", "Koi Terrace Tea Pavilion", "interior", "shrine_keepers", 1842, "intact", "Tea Pavilion", "Turquoise lotus pond & cedar eaves"),
+            ("site_torii_ridge", "Vermilion Torii Ridge", "landmark", "shrine_keepers", 1835, "intact", "Vermilion Torii Gate", "Lantern-lit hillside cedar stairway"),
+            ("site_skiff_dock", "Cedar River Skiff Dock", "landmark", "artisan_guild", 1884, "intact", "River Skiff Pier", "Quiet mist-draped landing for river travelers"),
+        ],
+        "figures": [
+            ("fig_hana", "Hana Shrine Keeper", "Tea & Go Master", "shrine_keepers", "site_koi_pavilion", 1986, None, 1, 1, "Guards the cracked Cloud Bell since the typhoon", "Calm seasonal metaphors", "Never rushes a guest", ["serene", "perceptive"]),
+            ("fig_kenji", "Kenji Artisan", "Koto & Cedar Luthier", "artisan_guild", "site_skiff_dock", 1980, None, 1, 1, "Carved the shrine skiff from the same storm-felled cedar", "Warm tactile craftsmanship", "Never varnishes over natural wood grain", ["patient", "grounded"]),
+            ("fig_sora", "Sora Mist-Walker", "Pilgrim Chronicler", "shrine_keepers", "site_torii_ridge", 1994, None, 1, 1, "Walks the seven torii shrines recording autumn bell harmonics", "Quiet observational cadence", "Never interrupts a tea pour", ["curious", "gentle"]),
+        ],
+        "artifacts": [
+            ("art_stone_bowl", "River-Worn Slate Go Bowls", "heirloom", "cedar_and_slate", 1898, "fig_hana", "fig_hana", "site_koi_pavilion", [{"year": 1898, "action": "carved", "actor": "fig_hana", "site": "site_koi_pavilion", "note": "Turned from storm-felled cedar"}], "Every stone still carries salt sheen from the valley mist."),
+            ("art_cedar_koto", "Thirteen-String Cloud Koto", "instrument", "aged_paulownia", 1999, "fig_kenji", "fig_kenji", "site_skiff_dock", [{"year": 1999, "action": "strung", "actor": "fig_kenji", "site": "site_skiff_dock", "note": "Tuned to match the Cloud Bell's fifth harmonic"}], "Resonates cleanly across the lotus pond at dusk."),
+        ],
+        "events": [
+            ("ev_zen_bell_1998", 1998, "storm", "The Autumn Typhoon That Cracked the Cloud Bell", "A hillside cedar fell against the bronze bell, giving it a softer fifth harmonic.", "Locals say the mountain retuned the bell itself.", "site_koi_pavilion", ["fig_hana", "fig_kenji"], "art_stone_bowl", 0, 1),
+            ("ev_zen_lantern_2018", 2018, "ceremony", "Lantern Dusk Koto Recital", "Kenji played beside the lotus pond until sixty koi circled the bridge in silence.", "Pilgrims still return each equinox to listen.", "site_torii_ridge", ["fig_kenji", "fig_sora"], "art_cedar_koto", 0, 1),
+        ],
+        "knowledge": [
+            ("fig_hana", "ev_zen_bell_1998", "knows_truth", "", "shrine_chronicle"),
+            ("fig_kenji", "ev_zen_bell_1998", "knows_truth", "", "cedar_salvage_ledger"),
+            ("fig_sora", "ev_zen_bell_1998", "believes_myth", "Believes the mountain wind retuned the bronze bell", "pilgrim_oral_history"),
+        ],
     },
     "sunken_catacombs": {
         "title": "Sunken Catacombs",
@@ -302,12 +328,33 @@ CANON_WORLD_SPECS: dict[str, dict[str, Any]] = {
         "start_year": 100,
         "current_year": 612,
         "seed": 612,
-        "factions": [("torchbearers", "Torchbearer Remnant", "Keep the Abyssal Seal lit", "site_camp", 60, 55, "")],
-        "sites": [("site_camp", "Torchbearer Camp", "interior", "torchbearers", 580, "intact", "Campfire Brazier", "Only dry stonework above the flooded crypts")],
-        "figures": [("fig_ash_peddler", "Ash Peddler", "Crypt Reliquary Merchant", "torchbearers", "site_camp", 562, None, 1, 1, "Survived the bell-ringer's toll by plugging his ears with beeswax", "Hushed echoing whispers", "Never rings a bell underground", ["cautious", "cryptic"])],
-        "artifacts": [("art_wax_plugs", "Bell-Warden's Beeswax Seal", "relic", "amber_wax", 590, "fig_ash_peddler", "fig_ash_peddler", "site_camp", [{"year": 590, "action": "poured", "actor": "fig_ash_peddler", "site": "site_camp", "note": "Sealed against resonant dread"}], "Mutes the Warden's Phase-2 toll shockwave.")],
-        "events": [("ev_sc_flood_540", 540, "flood", "The Sinking of the Lower Reliquary", "Subterranean aquifers broke through the seal masonry after an unpermitted excavation.", "Pilgrims call it the Warden's wrath.", "site_camp", ["fig_ash_peddler"], "art_wax_plugs", 0, 1)],
-        "knowledge": [("fig_ash_peddler", "ev_sc_flood_540", "knows_truth", "", "relinquished_diary")],
+        "factions": [
+            ("torchbearers", "Torchbearer Remnant", "Keep the Abyssal Seal lit above the drowned crypts", "site_camp", 60, 55, "bell_choir"),
+            ("bell_choir", "Order of the Sunken Bell", "Fanatics who seek to wake the Drowned Leviathan Lich", "site_ossuary", 74, 48, "torchbearers"),
+        ],
+        "sites": [
+            ("site_camp", "Torchbearer Camp", "interior", "torchbearers", 580, "intact", "Campfire Brazier", "Only dry stonework above the flooded crypts"),
+            ("site_rift_altar", "Sunken Rift Altar", "landmark", "torchbearers", 312, "cracked", "Sunken Rift Altar", "Obsidian plinth holding the last dry brazier line"),
+            ("site_ossuary", "Bell-Bearer Ossuary Vault", "dungeon", "bell_choir", 240, "flooded", "Gothic Ruined Arch", "Echoing subterranean nave where the great iron bell hangs"),
+        ],
+        "figures": [
+            ("fig_ash_peddler", "Ash Peddler", "Crypt Reliquary Merchant", "torchbearers", "site_camp", 562, None, 1, 1, "Survived the bell-ringer's toll by plugging his ears with beeswax", "Hushed echoing whispers", "Never rings a bell underground", ["cautious", "cryptic"]),
+            ("fig_vesper", "Vesper Crypt Warden", "Torchbearer Vanguard", "torchbearers", "site_rift_altar", 581, None, 1, 1, "Swore to hold the Twin Brazier Gate after her cohort vanished in Basin Three", "Terse soldierly resolve", "Never lets a brazier go cold", ["steadfast", "vigilant"]),
+            ("fig_bell_warden", "Bell-Bearer Warden", "Bound Abyssal Sentinel", "bell_choir", "site_ossuary", 390, None, 1, 2, "Chained to the cracked reliquary bell since the flooding of Year 540", "Resonant bronze cadence", "Never steps across dry salt-ash", ["relentless", "solemn"]),
+        ],
+        "artifacts": [
+            ("art_wax_plugs", "Bell-Warden's Beeswax Seal", "relic", "amber_wax", 590, "fig_ash_peddler", "fig_ash_peddler", "site_camp", [{"year": 590, "action": "poured", "actor": "fig_ash_peddler", "site": "site_camp", "note": "Sealed against resonant dread"}], "Mutes the Warden's Phase-2 toll shockwave."),
+            ("art_cinder_halberd", "Cinder Halberd of Basin Three", "weapon", "quenched_iron", 542, "fig_vesper", "fig_vesper", "site_rift_altar", [{"year": 542, "action": "reclaimed", "actor": "fig_vesper", "site": "site_rift_altar", "note": "Pulled from the flooded nave before the seal closed"}], "Ignites wet stonework to stagger drowned sentinels."),
+        ],
+        "events": [
+            ("ev_sc_flood_540", 540, "flood", "The Sinking of the Lower Reliquary", "Subterranean aquifers broke through the seal masonry after an unpermitted excavation.", "Pilgrims call it the Warden's wrath.", "site_ossuary", ["fig_ash_peddler", "fig_bell_warden"], "art_wax_plugs", 0, 1),
+            ("ev_sc_brazier_598", 598, "siege", "The Holding of the Twin Brazier Gate", "Vesper relit both iron braziers alone during a three-day surge from the flooded vaults.", "Torchbearers still measure safe ground by her ash-line.", "site_rift_altar", ["fig_vesper"], "art_cinder_halberd", 0, 1),
+        ],
+        "knowledge": [
+            ("fig_ash_peddler", "ev_sc_flood_540", "knows_truth", "", "relinquished_diary"),
+            ("fig_vesper", "ev_sc_flood_540", "suspects", "Found mason chisel marks along the broken seal", "field_inspection"),
+            ("fig_bell_warden", "ev_sc_flood_540", "believes_myth", "Believes the flood was divine penance for silent bells", "choir_liturgy"),
+        ],
     },
     "founders_campus": {
         "title": "Venture City (Founders Campus)",
@@ -315,12 +362,33 @@ CANON_WORLD_SPECS: dict[str, dict[str, Any]] = {
         "start_year": 1995,
         "current_year": 2026,
         "seed": 2026,
-        "factions": [("campus_guild", "Venture City Builders", "Ship playable products over slide decks", "site_plaza", 86, 84, "")],
-        "sites": [("site_plaza", "Waterfront Demo Day Plaza", "landmark", "campus_guild", 2018, "intact", "Demo Day Stage", "Glass computing wings & clock towers")],
-        "figures": [("fig_maya", "Maya Chen", "Seed Partner & Blitz Chess Host", "campus_guild", "site_plaza", 1989, None, 1, 1, "Backed a flashy deck once that had zero users", "Crisp zero-fluff questions", "Never praises vanity TAM numbers", ["direct", "incisive"])],
-        "artifacts": [("art_first_board", "First Cohort Blitz Clock", "trophy", "walnut_and_brass", 2019, "fig_maya", "fig_maya", "site_plaza", [{"year": 2019, "action": "engraved", "actor": "fig_maya", "site": "site_plaza", "note": "Gift from Cohort 01 winners"}], "Tracks three-minute pitches and blitz chess alike.")],
-        "events": [("ev_vc_demo01", 2019, "launch", "Cohort 01 Waterfront Demo Day", "Three solo builders shipped live playable prototypes on the dock after the projector died.", "Remembered as the origin of the 'live demo or bust' rule.", "site_plaza", ["fig_maya"], "art_first_board", 0, 1)],
-        "knowledge": [("fig_maya", "ev_vc_demo01", "knows_truth", "", "witness")],
+        "factions": [
+            ("campus_guild", "Venture City Builders", "Ship playable products over slide decks", "site_plaza", 86, 84, "slide_syndicate"),
+            ("slide_syndicate", "Vanity Deck Syndicate", "Chase buzzwords and inflated TAM projections", "site_library", 62, 58, "campus_guild"),
+        ],
+        "sites": [
+            ("site_plaza", "Waterfront Demo Day Plaza", "landmark", "campus_guild", 2018, "intact", "Demo Day Stage", "Glass computing wings & clock towers"),
+            ("site_library", "Founder Playbook Library Atrium", "interior", "campus_guild", 2020, "intact", "Founder Playbook Library", "Curated memos on pricing, retention & shipping"),
+            ("site_mentor_pod", "Soundproof Waterfront Mentor Pod", "interior", "campus_guild", 2021, "intact", "Soundproof Mentor Pod", "Acoustic glass sanctuary for candid 1-on-1 reviews"),
+        ],
+        "figures": [
+            ("fig_maya", "Maya Chen", "Seed Partner & Blitz Chess Host", "campus_guild", "site_plaza", 1989, None, 1, 1, "Backed a flashy deck once that had zero users", "Crisp zero-fluff questions", "Never praises vanity TAM numbers", ["direct", "incisive"]),
+            ("fig_devon", "Devon Park", "Founding Systems Engineer", "campus_guild", "site_library", 1993, None, 1, 1, "Rebuilt the Cohort 01 live demo in four hours on a dock bench", "Energetic whiteboard shorthand", "Never ships without a live benchmark", ["pragmatic", "inventive"]),
+            ("fig_priya", "Priya Nair", "Demo Day Producer & Espresso Curator", "campus_guild", "site_mentor_pod", 1991, None, 1, 1, "Keeps every 3-minute pitch honest and on-clock", "Warm high-tempo encouragement", "Never lets a slide run over time", ["organized", "sharp"]),
+        ],
+        "artifacts": [
+            ("art_first_board", "First Cohort Blitz Clock", "trophy", "walnut_and_brass", 2019, "fig_maya", "fig_maya", "site_plaza", [{"year": 2019, "action": "engraved", "actor": "fig_maya", "site": "site_plaza", "note": "Gift from Cohort 01 winners"}], "Tracks three-minute pitches and blitz chess alike."),
+            ("art_cohort_memo", "Cohort 01 Retention Ledger", "document", "bound_vellum", 2020, "fig_devon", "fig_devon", "site_library", [{"year": 2020, "action": "archived", "actor": "fig_devon", "site": "site_library", "note": "Annotated D1/D7 survival curves from ten real launches"}], "Proves which features retained users after launch week."),
+        ],
+        "events": [
+            ("ev_vc_demo01", 2019, "launch", "Cohort 01 Waterfront Demo Day", "Three solo builders shipped live playable prototypes on the dock after the projector died.", "Remembered as the origin of the 'live demo or bust' rule.", "site_plaza", ["fig_maya", "fig_devon"], "art_first_board", 0, 1),
+            ("ev_vc_pod_2023", 2023, "pivot", "The Midnight Mentor Pod Turnaround", "A stalled team cut six unused tabs in one acoustic-pod review and tripled D7 retention.", "New cohorts still book the north pod before launch week.", "site_mentor_pod", ["fig_maya", "fig_priya"], "art_cohort_memo", 0, 1),
+        ],
+        "knowledge": [
+            ("fig_maya", "ev_vc_demo01", "knows_truth", "", "witness"),
+            ("fig_devon", "ev_vc_demo01", "knows_truth", "", "builder_log"),
+            ("fig_priya", "ev_vc_pod_2023", "knows_truth", "", "demo_day_ledger"),
+        ],
     },
     "taste_arena": {
         "title": "Taste Arena",
@@ -328,12 +396,33 @@ CANON_WORLD_SPECS: dict[str, dict[str, Any]] = {
         "start_year": 1970,
         "current_year": 2026,
         "seed": 1970,
-        "factions": [("hearth_judges", "Golden Hearth Guild", "Sensory craft & honest critique", "site_gallery", 84, 88, "")],
-        "sites": [("site_gallery", "Master Pantry & Tasting Gallery", "interior", "hearth_judges", 1992, "intact", "Tasting Gallery", "360-degree rotating critique pedestals")],
-        "figures": [("fig_kenji_ta", "Kenji Artisan", "Gallery Craft Curator", "hearth_judges", "site_gallery", 1982, None, 1, 1, "Prefers flawed honesty over polished imitation", "Measured tactile detail", "Never hands out empty praise", ["discerning", "warm"])],
-        "artifacts": [("art_seasoned_wok", "Thirty-Year Carbon Wok", "tool", "blued_carbon_steel", 1996, "fig_kenji_ta", "fig_kenji_ta", "site_gallery", [{"year": 1996, "action": "seasoned", "actor": "fig_kenji_ta", "site": "site_gallery", "note": "Tempered over white-oak embers"}], "Retains clean wok-hei heat across every live duel.")],
-        "events": [("ev_ta_duel_2015", 2015, "competition", "The Blind Broth Tiebreaker", "A humble street bowl defeated a 14-course tasting menu under blind judging.", "Sparked the Arena's strict blind-rating charter.", "site_gallery", ["fig_kenji_ta"], "art_seasoned_wok", 0, 1)],
-        "knowledge": [("fig_kenji_ta", "ev_ta_duel_2015", "knows_truth", "", "judge_ledger")],
+        "factions": [
+            ("hearth_judges", "Golden Hearth Guild", "Sensory craft & blind-rating honesty", "site_gallery", 84, 88, ""),
+            ("artisan_bazaar", "Stallholders of the Stone Arch", "Everyday street craft tested against haute cuisine", "site_market_row", 82, 86, ""),
+        ],
+        "sites": [
+            ("site_gallery", "Master Pantry & Tasting Gallery", "interior", "hearth_judges", 1992, "intact", "Tasting Gallery", "360-degree rotating critique pedestals"),
+            ("site_stone_arch", "Grand Stone Critique Arch", "landmark", "hearth_judges", 1984, "intact", "Grand Stone Arch", "Carved limestone threshold framing the central tasting dais"),
+            ("site_market_row", "Artisan Guild Market Row", "landmark", "artisan_bazaar", 1998, "intact", "Artisan Market Stalls", "Crimson-canopied spice, ceramic, and broth stalls"),
+        ],
+        "figures": [
+            ("fig_kenji_ta", "Kenji Artisan", "Gallery Craft Curator", "hearth_judges", "site_gallery", 1982, None, 1, 1, "Prefers flawed honesty over polished imitation", "Measured tactile detail", "Never hands out empty praise", ["discerning", "warm"]),
+            ("fig_solange", "Chef Solange", "Blind-Tasting Arbiter", "hearth_judges", "site_stone_arch", 1979, None, 1, 1, "Wrote the Blind Broth Charter after witnessing pedigree bias", "Crisp sensory precision", "Never reveals a creator's name before ballots lock", ["principled", "keen"]),
+            ("fig_tomas", "Tomas Spice-Roaster", "Market Stall Steward", "artisan_bazaar", "site_market_row", 1988, None, 1, 1, "Won the 2015 tiebreaker with charred scallion broth", "Jovial market-square warmth", "Never buys pre-ground pepper", ["generous", "proud"]),
+        ],
+        "artifacts": [
+            ("art_seasoned_wok", "Thirty-Year Carbon Wok", "tool", "blued_carbon_steel", 1996, "fig_kenji_ta", "fig_kenji_ta", "site_gallery", [{"year": 1996, "action": "seasoned", "actor": "fig_kenji_ta", "site": "site_gallery", "note": "Tempered over white-oak embers"}], "Retains clean wok-hei heat across every live duel."),
+            ("art_blind_seal", "The Veiled Ballot Seal", "charter", "carved_brass", 2015, "fig_solange", "fig_solange", "site_stone_arch", [{"year": 2015, "action": "struck", "actor": "fig_solange", "site": "site_stone_arch", "note": "Ratified after the Blind Broth Tiebreaker"}], "Guarantees position-debiased blind A/B judging."),
+        ],
+        "events": [
+            ("ev_ta_duel_2015", 2015, "competition", "The Blind Broth Tiebreaker", "A humble street bowl defeated a 14-course tasting menu under blind judging.", "Sparked the Arena's strict blind-rating charter.", "site_gallery", ["fig_kenji_ta", "fig_solange", "fig_tomas"], "art_seasoned_wok", 0, 1),
+            ("ev_ta_arch_2022", 2022, "festival", "Equinox Turntable Showcase", "Four continents of soundtracks and sculpted relics faced live blind votes in one dusk.", "Still sets the Elo benchmark for the Arena.", "site_stone_arch", ["fig_solange", "fig_kenji_ta"], "art_blind_seal", 0, 1),
+        ],
+        "knowledge": [
+            ("fig_kenji_ta", "ev_ta_duel_2015", "knows_truth", "", "judge_ledger"),
+            ("fig_solange", "ev_ta_duel_2015", "knows_truth", "", "ballot_charter"),
+            ("fig_tomas", "ev_ta_duel_2015", "knows_truth", "", "winning_recipe"),
+        ],
     },
     "sunset_speedway": {
         "title": "Sunset Speedway",
@@ -341,12 +430,33 @@ CANON_WORLD_SPECS: dict[str, dict[str, Any]] = {
         "start_year": 1988,
         "current_year": 2026,
         "seed": 1988,
-        "factions": [("apex_club", "Solaris Apex Drivers", "Clean lines & drift precision", "site_pits", 90, 90, "")],
-        "sites": [("site_pits", "Apex GT Pit Garage", "interior", "apex_club", 1994, "intact", "Pit Garage", "Coastal dusk telemetry bay")],
-        "figures": [("fig_vega", "Marshal Vega", "Track Steward", "apex_club", "site_pits", 1978, None, 1, 2, "Set the standing wet-lap record in 2009", "Crisp pit-radio callouts", "Never ignores unsafe corner cutting", ["fair", "focused"])],
-        "artifacts": [("art_lap_watch", "2009 Wet-Apex Split Watch", "trophy", "brushed_steel", 2009, "fig_vega", "fig_vega", "site_pits", [{"year": 2009, "action": "awarded", "actor": "fig_vega", "site": "site_pits", "note": "Timed at 1:18.42 in coastal rain"}], "Still ticks on the pit wall above Bay 1.")],
-        "events": [("ev_ss_record_2009", 2009, "race", "The Coastal Squall Lap Record", "Marshal Vega held a clean 1:18.42 on semi-slicks through Turn 4 rain.", "Drivers swear nobody has matched it without rain tires.", "site_pits", ["fig_vega"], "art_lap_watch", 0, 1)],
-        "knowledge": [("fig_vega", "ev_ss_record_2009", "knows_truth", "", "telemetry")],
+        "factions": [
+            ("apex_club", "Solaris Apex Drivers", "Clean lines & drift precision", "site_pits", 90, 90, ""),
+            ("paddock_tuners", "Coastal Paddock Mechanics", "Aero balance, tire temp & heritage restoration", "site_paddock", 86, 88, ""),
+        ],
+        "sites": [
+            ("site_pits", "Apex GT Pit Garage", "interior", "apex_club", 1994, "intact", "Speedway Pit Garage", "Coastal dusk telemetry bay"),
+            ("site_gantry", "Solaris Start/Finish Gantry", "landmark", "apex_club", 1990, "intact", "Start/Finish Gantry", "Twin signal light-bridge over the painted straightaway"),
+            ("site_paddock", "Heritage Roadster Paddock", "landmark", "paddock_tuners", 1998, "intact", "Classic Show Roadster", "Open-air tuning apron overlooking Turn 4"),
+        ],
+        "figures": [
+            ("fig_vega", "Marshal Vega", "Track Steward", "apex_club", "site_pits", 1978, None, 1, 2, "Set the standing wet-lap record in 2009", "Crisp pit-radio callouts", "Never ignores unsafe corner cutting", ["fair", "focused"]),
+            ("fig_torque", "Torque Tuner", "Chief Telemetry & Drift Mechanic", "paddock_tuners", "site_paddock", 1984, None, 1, 1, "Restored the 1930s Solaris Heritage Roadster by hand", "Rhythmic gearhead shorthand", "Never sends a car out on cold rear tires", ["exacting", "enthusiastic"]),
+            ("fig_solaris", "Apex Phantom", "Reigning Dusk Pace-Setter", "apex_club", "site_gantry", 1995, None, 1, 1, "Chases Vega's 1:18.42 ghost line every sunset", "Competitive radio banter", "Never brakes inside the Turn-4 apex", ["bold", "relentless"]),
+        ],
+        "artifacts": [
+            ("art_lap_watch", "2009 Wet-Apex Split Watch", "trophy", "brushed_steel", 2009, "fig_vega", "fig_vega", "site_pits", [{"year": 2009, "action": "awarded", "actor": "fig_vega", "site": "site_pits", "note": "Timed at 1:18.42 in coastal rain"}], "Still ticks on the pit wall above Bay 1."),
+            ("art_nitro_chip", "Solaris Twin-Scroll ECU Chip", "part", "gold_silicon", 2024, "fig_torque", "fig_torque", "site_paddock", [{"year": 2024, "action": "mapped", "actor": "fig_torque", "site": "site_paddock", "note": "Tuned for smooth exit-drift boost"}], "Unlocks crisp nitro feathering out of Turn 4."),
+        ],
+        "events": [
+            ("ev_ss_record_2009", 2009, "race", "The Coastal Squall Lap Record", "Marshal Vega held a clean 1:18.42 on semi-slicks through Turn 4 rain.", "Drivers swear nobody has matched it without rain tires.", "site_pits", ["fig_vega", "fig_torque"], "art_lap_watch", 0, 1),
+            ("ev_ss_dusk_2025", 2025, "showdown", "The Sunset Grand Prix Photo Finish", "Two coupes crossed the Solaris Gantry 0.014 seconds apart in golden twilight.", "Rekindled the open qualifying ladder.", "site_gantry", ["fig_solaris", "fig_vega"], "art_nitro_chip", 0, 1),
+        ],
+        "knowledge": [
+            ("fig_vega", "ev_ss_record_2009", "knows_truth", "", "telemetry"),
+            ("fig_torque", "ev_ss_record_2009", "knows_truth", "", "pit_wall_log"),
+            ("fig_solaris", "ev_ss_record_2009", "suspects", "Thinks Vega clipped the wet inner curb on Turn 4", "ghost_replay"),
+        ],
     },
     "chat_sandbox": {
         "title": "Friends Lounge (Chat Sandbox)",
@@ -354,12 +464,33 @@ CANON_WORLD_SPECS: dict[str, dict[str, Any]] = {
         "start_year": 2020,
         "current_year": 2026,
         "seed": 2020,
-        "factions": [("lantern_hosts", "Starlight Lantern Circle", "Warm polyglot friendship & tabletop play", "site_lounge", 88, 95, "")],
-        "sites": [("site_lounge", "Starlight Lantern Courtyard", "landmark", "lantern_hosts", 2022, "intact", "Fireside Lantern Tabletop", "Sakura courtyard with warm Edison lights")],
-        "figures": [("fig_aria", "Aria", "Polyglot Host & Tabletop Partner", "lantern_hosts", "site_lounge", 1998, None, 1, 1, "Keeps every guest's private conversation strictly confidential", "Warm, curious, naturally bilingual", "Never leaks private memory across guests", ["welcoming", "attentive"])],
-        "artifacts": [("art_tea_kettle", "Roasted Barley Tea Kettle", "keepsake", "cast_iron", 2022, "fig_aria", "fig_aria", "site_lounge", [{"year": 2022, "action": "gifted", "actor": "fig_aria", "site": "site_lounge", "note": "Brought on opening night under the sakura tree"}], "Poured whenever a new guest wins a game of Chess or Go.")],
-        "events": [("ev_cs_open_2022", 2022, "festival", "First Lantern Lighting Night", "Twelve strangers spoke seven languages over one Chess board until dawn.", "Remembered as the founding tradition of Fireside Plaza.", "site_lounge", ["fig_aria"], "art_tea_kettle", 0, 1)],
-        "knowledge": [("fig_aria", "ev_cs_open_2022", "knows_truth", "", "founder")],
+        "factions": [
+            ("lantern_hosts", "Starlight Lantern Circle", "Warm polyglot friendship & tabletop play", "site_lounge", 88, 95, ""),
+            ("tea_regulars", "Fireside Tabletop Regulars", "Nightly Chess, Checkers, 9x9 Go & language exchange", "site_gazebo", 85, 92, ""),
+        ],
+        "sites": [
+            ("site_lounge", "Starlight Lantern Courtyard", "landmark", "lantern_hosts", 2022, "intact", "Fireside Lantern Tabletop", "Sakura courtyard with warm Edison lights"),
+            ("site_gazebo", "Starlight Lantern Gazebo", "interior", "tea_regulars", 2023, "intact", "Starlight Lantern Gazebo", "Central glowing wooden pavilion framing the koi basin"),
+            ("site_tea_bar", "Roasted Barley Tea & Espresso Veranda", "landmark", "lantern_hosts", 2023, "intact", "Roasted Barley Tea Bar", "Warm cedar tea counter beneath the sakura canopy"),
+        ],
+        "figures": [
+            ("fig_aria", "Aria", "Polyglot Host & Tabletop Partner", "lantern_hosts", "site_lounge", 1998, None, 1, 1, "Keeps every guest's private conversation strictly confidential", "Warm, curious, naturally bilingual", "Never leaks private memory across guests", ["welcoming", "attentive"]),
+            ("fig_lounge_hana", "Hana Strolling Patron", "Evening Go Partner", "tea_regulars", "site_gazebo", 1990, None, 1, 1, "Teaches 9x9 Go openings to newcomers under the gazebo lanterns", "Gentle unhurried clarity", "Never rushes an opening move", ["calm", "kind"]),
+            ("fig_lounge_kenji", "Kenji Strolling Patron", "Barley Tea Roaster & Storyteller", "tea_regulars", "site_tea_bar", 1985, None, 1, 1, "Brews roasted barley tea for anyone winning their first tabletop game", "Cheerful conversational humor", "Never serves cold tea", ["hospitable", "witty"]),
+        ],
+        "artifacts": [
+            ("art_tea_kettle", "Roasted Barley Tea Kettle", "keepsake", "cast_iron", 2022, "fig_aria", "fig_aria", "site_tea_bar", [{"year": 2022, "action": "gifted", "actor": "fig_aria", "site": "site_lounge", "note": "Brought on opening night under the sakura tree"}], "Poured whenever a new guest wins a game of Chess or Go."),
+            ("art_lantern_board", "Cedar & Slate Dual Game Board", "game_set", "cedar_and_slate", 2023, "fig_lounge_hana", "fig_lounge_hana", "site_gazebo", [{"year": 2023, "action": "inlaid", "actor": "fig_lounge_hana", "site": "site_gazebo", "note": "Reversible 8x8 Chess and 9x9 Go grid"}], "Shared by strangers who become regular friends."),
+        ],
+        "events": [
+            ("ev_cs_open_2022", 2022, "festival", "First Lantern Lighting Night", "Twelve strangers spoke seven languages over one Chess board until dawn.", "Remembered as the founding tradition of Fireside Plaza.", "site_lounge", ["fig_aria", "fig_lounge_kenji"], "art_tea_kettle", 0, 1),
+            ("ev_cs_gazebo_2023", 2023, "gathering", "Autumn Equinox 9x9 Go Tournament", "Hana hosted an all-levels lantern Go circle that ran past midnight.", "Established the nightly tabletop hospitality rule.", "site_gazebo", ["fig_lounge_hana", "fig_aria"], "art_lantern_board", 0, 1),
+        ],
+        "knowledge": [
+            ("fig_aria", "ev_cs_open_2022", "knows_truth", "", "founder"),
+            ("fig_lounge_hana", "ev_cs_gazebo_2023", "knows_truth", "", "host_notes"),
+            ("fig_lounge_kenji", "ev_cs_open_2022", "knows_truth", "", "tea_ledger"),
+        ],
     },
 }
 

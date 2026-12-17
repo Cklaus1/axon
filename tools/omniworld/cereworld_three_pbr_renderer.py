@@ -5862,11 +5862,19 @@ const _WAVE2_GLB_MOUNTS = {
     { kind: 'prop',      label: 'The Dry Tun Basalt Chess Board',  glb: 'sw_round_table_01.glb',          pos: [-11.5, 0,   -5.5], clip: null,   targetHeight: 1.05, propId: 'tabletop-aethergate', propAction: 'Play', tabletopGame: 'chess', tabletopWorld: 'aethergate_frontier', propDesc: 'Challenge Sable Ironhand or Mags Dunmore to carved basalt Chess or Checkers at The Dry Tun.' },
   ],
   chat_sandbox: [
-    { kind: 'npc',  label: 'Hana Strolling Patron',  glb: 'hana_keeper_npc.glb',      pos: [-3.2, 0, -5.5], clip: 'Walk', targetHeight: 1.74, strolling: true, orbitRadius: 3.4, orbitSpeed: 0.42, orbitPhase: 0.0 },
-    { kind: 'npc',  label: 'Kenji Strolling Patron', glb: 'kenji_artisan_npc.glb',    pos: [ 3.4, 0, -4.8], clip: 'Walk', targetHeight: 1.80, strolling: true, orbitRadius: 2.6, orbitSpeed: 0.55, orbitPhase: 2.1 },
-    { kind: 'npc',  label: 'Vance Strolling Patron', glb: 'detective_vance_npc.glb',  pos: [ 0.4, 0, -8.2], clip: 'Walk', targetHeight: 1.84, strolling: true, orbitRadius: 4.2, orbitSpeed: 0.33, orbitPhase: 4.3 },
-    { kind: 'prop', label: 'Courtyard Festoon Lights', glb: 'sw_string_lights_4m.glb', pos: [ 0.0, 0, -9.0], clip: null, targetHeight: 3.4, propId: 'plaza-lights', propAction: 'Toggle', propDesc: 'Warm amber Edison lantern archway lighting Fireside Plaza.' },
-    { kind: 'prop', label: 'Fireside Lantern Tabletop', glb: 'sw_round_table_01.glb', pos: [ 4.8, 0, -6.5], clip: null, targetHeight: 1.05, propId: 'tabletop-chat', propAction: 'Play', tabletopGame: 'chess', tabletopWorld: 'chat_sandbox', propDesc: 'Play Chess, Checkers, or 9x9 Go with Aria or an open seat.' },
+    { kind: 'npc',      label: 'Hana Strolling Patron',      glb: 'hana_keeper_npc.glb',                 pos: [-3.2, 0, -5.5], clip: 'Walk', targetHeight: 1.74, strolling: true, orbitRadius: 3.4, orbitSpeed: 0.42, orbitPhase: 0.0 },
+    { kind: 'npc',      label: 'Kenji Strolling Patron',     glb: 'kenji_artisan_npc.glb',               pos: [ 3.4, 0, -4.8], clip: 'Walk', targetHeight: 1.80, strolling: true, orbitRadius: 2.6, orbitSpeed: 0.55, orbitPhase: 2.1 },
+    { kind: 'npc',      label: 'Vance Strolling Patron',     glb: 'detective_vance_npc.glb',             pos: [ 0.4, 0, -8.2], clip: 'Walk', targetHeight: 1.84, strolling: true, orbitRadius: 4.2, orbitSpeed: 0.33, orbitPhase: 4.3 },
+    { kind: 'landmark', label: 'Starlight Lantern Gazebo',   glb: 'sw_gazebo_01.glb',                    pos: [ 0.0, 0, -10.5], clip: null,  targetHeight: 5.40, propId: 'lounge-gazebo', propAction: 'Gather', propDesc: 'Warm central fireside pavilion where new friends gather under paper lanterns.' },
+    { kind: 'prop',     label: 'Roasted Barley Tea Bar',     glb: 'sw_coffee_cart_01.glb',               pos: [-5.6, 0, -6.2], clip: null,   targetHeight: 2.35, propId: 'lounge-tea-bar', propAction: 'Brew', propDesc: 'Pour roasted barley tea or espresso with Aria while chatting across 8 languages.' },
+    { kind: 'landmark', label: 'Courtyard Koi Lantern Basin',glb: 'aethergate_frontier_sculpted_fountain.glb', pos: [0.0, 0, -2.4], clip: null, targetHeight: 2.75 },
+    { kind: 'prop',     label: 'Courtyard Festoon Lights',   glb: 'sw_string_lights_4m.glb',             pos: [ 0.0, 0, -9.0], clip: null,   targetHeight: 3.40, propId: 'plaza-lights', propAction: 'Toggle', propDesc: 'Warm amber Edison lantern archway lighting Fireside Plaza.' },
+    { kind: 'prop',     label: 'Fireside Lantern Tabletop',  glb: 'sw_round_table_01.glb',               pos: [ 4.8, 0, -6.5], clip: null,   targetHeight: 1.05, propId: 'tabletop-chat', propAction: 'Play', tabletopGame: 'chess', tabletopWorld: 'chat_sandbox', propDesc: 'Play Chess, Checkers, or 9x9 Go with Aria or an open seat.' },
+    { kind: 'prop',     label: 'Starlight 9x9 Go Table',     glb: 'sw_round_table_01.glb',               pos: [-4.6, 0, -3.6], clip: null,   targetHeight: 1.05, propId: 'tabletop-chat-go', propAction: 'Play', tabletopGame: 'go', tabletopWorld: 'chat_sandbox', propDesc: 'Play 9x9 Go or Checkers under the sakura lanterns with Aria.' },
+    { kind: 'prop',     label: 'Courtyard Planter West',     glb: 'sw_planter_box_01.glb',               pos: [-4.8, 0, -1.2], clip: null,   targetHeight: 1.15 },
+    { kind: 'prop',     label: 'Courtyard Planter East',     glb: 'sw_planter_box_01.glb',               pos: [ 4.8, 0, -1.2], clip: null,   targetHeight: 1.15 },
+    { kind: 'prop',     label: 'Lounge Foliage West',        glb: 'sw_plant_tall_01.glb',                pos: [-7.4, 0, -9.2], clip: null,   targetHeight: 2.10 },
+    { kind: 'prop',     label: 'Lounge Foliage East',        glb: 'sw_plant_tall_01.glb',                pos: [ 7.4, 0, -9.2], clip: null,   targetHeight: 2.10 },
   ],
   founders_campus: [
     { kind: 'prop',     label: 'Collaborative Whiteboard',    glb: 'sw_task_board_01.glb',     pos: [ -7.5, 0,  -8.5], clip: null, targetHeight: 2.10, propId: 'whiteboard',     propAction: 'Open',   propDesc: 'Sketch product flows, retention funnels, and live architecture with co-founders.' },
@@ -7173,7 +7181,7 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [22, 0, -22], h: 12.5, rotY: -0.35 },
       ], taxCategory: 'modular_towers' },
     { glb: 'zen_torii_gate_3d.glb', placements: [
-        { pos: [0, 0, -20.5], h: 7.0, rotY: 0.0 },
+        { pos: [0, 0, -16.8], h: 7.4, rotY: 0.0 },
       ], taxCategory: 'transit_infra', walkable: true },
     { glb: 'bazaar_stall_3d.glb', placements: [
         { pos: [-14, 0, 4], h: 4.3, rotY: 0.9 },
