@@ -84,6 +84,9 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
             {"clue_id": "substation_meter_log", "name": "Substation-4 Meter Log", "district": "Skybridge Relay Pier", "summary": "Proves Helix manually dropped voltage to 0kV 14 minutes before salt-fog arrived."},
             {"clue_id": "cloned_blackout_fob", "name": "Cloned Blackout Override Fob", "district": "Dr. Sera's Chrome Clinic", "summary": "Carry-code matches Helix Executive Relay #09."},
             {"clue_id": "neural_telemetry_chip", "name": "Unconsented Neural Telemetry Chip", "district": "Kuro's Midnight Ramen", "summary": "Harvested clinic patient bio-logs routed directly to Helix Transit servers."},
+            {"clue_id": "arcade_bioscan_chip", "name": "Sub-Level Arcade Bioscan Chip", "district": "Sub-Level Neon Arcade", "summary": "Matches Helix patrol drone facial-tracking manifests deployed during the Pier 4 sweep."},
+            {"clue_id": "skybridge_toll_override", "name": "Skybridge Toll-Gate Override Key", "district": "Skybridge Relay Overpass", "summary": "Encrypted Helix dispatch proving Pier 4 surcharges were scheduled 48 hours before the blackout."},
+            {"clue_id": "helix_exec_keycard", "name": "Korrath Spire Executive Keycard", "district": "Helix Harbor Grid Spire", "summary": "Biometric master key authorizing manual isolation of Pier 4 clinic feeders."},
         ],
         "evidence_rules": {
             ("fig_vance", "substation_meter_log"): {
@@ -217,6 +220,9 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
             {"clue_id": "mason_chisel_marks", "name": "Fresh Mason Chisel Marks", "district": "Sunken Rift Altar", "summary": "Proves the Year 540 seal fracture was cut from inside, not by flood pressure."},
             {"clue_id": "beeswax_bell_seal", "name": "Bell-Warden's Beeswax Seal", "district": "Torchbearer Camp", "summary": "Amber wax cast from the same crucible used by the Bell Choir's inner sexton."},
             {"clue_id": "excavation_writ", "name": "Unpermitted Excavation Writ", "district": "Bell-Bearer Ossuary Vault", "summary": "Signed by a High Reliquary patron seeking the drowned crown beneath Basin Three."},
+            {"clue_id": "cistern_valve_blueprint", "name": "Bronze Cistern Valve Blueprint", "district": "Bronze Acoustic Sluice", "summary": "Reveals the counterweighted floodgate sequence that drains Basin Three's lower bridge."},
+            {"clue_id": "drowned_choir_hymnal", "name": "Waterproof Choir Tuning Hymnal", "district": "Bioluminescent Flooded Nave", "summary": "Records the resonant pitch that shatters the Molten-Wax Seraph's shield."},
+            {"clue_id": "founder_wax_signet", "name": "Original Torchbearer Founder's Wax Signet", "district": "Obsidian Bedrock Sanctum", "summary": "Exact bronze stamp matching Sister Marrow's waterproof ledger — proving camp complicity."},
         ],
         "evidence_rules": {
             ("fig_vesper", "mason_chisel_marks"): {
@@ -895,6 +901,11 @@ class CampaignRuntimeStore:
                     "sunken_catacombs": "Nearby Torchbearer scouts glance away in uneasy silence; Vesper tightens her belt and warns you not to waste the camp's trust.",
                     "founders_campus": "Two angel investors murmur near the front row and jot a red question mark beside your Demo Day slot.",
                 }
+                hint_map = {
+                    "neon_harbor": "Detective Clue-Board Hint: Cross-check Substation-4's 14-minute outage timestamp at Skybridge Relay Pier or the clinic telemetry chip at Kuro's Row before pressing charges — zero softlocks, and solving a Net-Breach cools your Helix Alert.",
+                    "sunken_catacombs": "Vesper's Field Journal Hint: Pair the Fresh Mason Chisel Marks from Sunken Rift Altar with the Beeswax Bell Seal at Torchbearer Camp to unmask Sexton Dorn cleanly without losing camp trust.",
+                    "founders_campus": "Co-Founder Boardroom Hint: Bring the raw Cohort 01 SQL Retention Ledger from Library Atrium to Maya or the Page-19 Term Sheet to Priya — and run a Live Customer Testimonial to recover any lost credibility strike.",
+                }
                 return {
                     "ok": True,
                     "alibi_cracked": False,
@@ -904,6 +915,7 @@ class CampaignRuntimeStore:
                     "posture_shift": "dismissive_pushback",
                     "credibility_strikes_remaining": cred_strikes,
                     "mechanical_fallout": mechanical_fallout,
+                    "detective_recovery_hint": hint_map.get(world_id, "Check your field journal clues before confronting this suspect."),
                     "narrative_fallout": fallout_map.get(world_id, "Bystanders grow skeptical and withhold a local rumor until you substantiate your claim."),
                     "confrontation_note": f"{figure_id} waves {clue_id} aside: 'That proves nothing against me — check your notes before accusing.' (-1 Leverage)",
                 }
@@ -1096,6 +1108,11 @@ class CampaignRuntimeStore:
             f"COUNTER {boss['counter_effect']} ({boss['counter_mult']}x dmg, {hit_stop_ms}ms hit-stop)!"
             if counter_bonus else (f"RESISTED ({mv} glanced off) — read: {boss['callout']}" if resisted else tell)
         )
+        audio_cues = {
+            "neon_harbor": "3D Spatial Audio Cue: High-voltage capacitor whine pitches up 400Hz right before release — audible even in heavy neon rain.",
+            "sunken_catacombs": "3D Spatial Audio Cue: Sub-bass bronze resonance & hissing cistern steam cue the exact deflect/evade beat in the dark.",
+            "founders_campus": "3D Spatial Audio Cue: Auditorium mic-feedback chime & crowd hush signal the 180ms live rebuttal timing window.",
+        }
         return {
             "ok": True,
             "boss_id": boss_id,
@@ -1103,6 +1120,8 @@ class CampaignRuntimeStore:
             "diegetic_move_used": raw_mv,
             "damage_dealt": dmg,
             "hit_stop_ms": hit_stop_ms,
+            "timing_window_ms": 180,
+            "audio_telegraph_cue": audio_cues.get(world_id, "Distinct spatial audio telegraph accompanies visual animation."),
             "active_tell": tell,
             "counter_move": active_counter,
             "active_counter_move": active_counter,
@@ -1280,6 +1299,16 @@ class CampaignRuntimeStore:
                         "kinetic_beat": "Rain-slick mag-bike tears across the Neon Skybridge at 280 km/h — boost through Helix pursuit drone flak, drift the wet overpass hairpin, and hit the rooftop zipline shortcut to Pier 4!",
                     }
             elif world_id == "sunken_catacombs":
+                if op == "tune_sluice_floodgate":
+                    st["sluice_chamber_drained"] = True
+                    st["sluice_shortcut_locked"] = False
+                    self._save(st)
+                    return {
+                        "ok": True,
+                        "puzzle_solved": True,
+                        "water_level_shifted": "Bronze Acoustic Sluice drained -4m to expose dry stone reliquary bridge & Reliquary Chime-Golem's exposed bronze resonator weakpoint!",
+                        "environmental_payoff": "Dynamic chamber drainage unlocks hidden dry walkway and grants +25% stagger efficiency against Bronze Sluice guardians.",
+                    }
                 if op == "unseal_marrow_ledger":
                     st["marrow_twist_unsealed"] = True
                     self._save(st)
@@ -1327,6 +1356,21 @@ class CampaignRuntimeStore:
                         "exploration_beat": "Only after surviving each tier's dark first descent and defeating its guardian do the Lantern-Brazier checkpoints drop the iron Rope-Elevator Shortcut linking Torchbearer Bastion to Obsidian Bedrock Sanctum!" if shortcut_unlocked else "Survive the dark descent and defeat each tier's guardian before unlocking its rope-elevator shortcut.",
                     }
             elif world_id == "founders_campus":
+                if op == "waterfront_drone_demo_trial":
+                    st["crowd_conviction"] = min(100, int(st.get("crowd_conviction", 50)) + 15)
+                    if "waterfront_drone_ace" not in st.setdefault("completed_challenges", []):
+                        st["completed_challenges"].append("waterfront_drone_ace")
+                    self._save(st)
+                    return {
+                        "ok": True,
+                        "trial_cleared": True,
+                        "flight_time_s": 38.4,
+                        "rings_cleared": 8,
+                        "rf_jammers_dodged": 4,
+                        "physical_skill_rank": "ACE_PILOT",
+                        "crowd_conviction": int(st.get("crowd_conviction", 50)),
+                        "kinetic_beat": "Piloted your autonomous hardware prototype live through all 8 sunlit Waterfront Plaza rings in 38.4s while weaving around 4 Slide Syndicate RF-jammer bursts — earning a standing ovation before Demo Day!",
+                    }
                 if op == "live_user_testimonial_recovery":
                     cur_s = int(st.get("credibility_strikes_remaining", 3))
                     new_s = min(3, cur_s + 1)
@@ -1810,6 +1854,16 @@ def run_self_test() -> dict[str, Any]:
                 and fc_rec.get("ok") and fc_rec.get("credibility_strikes_remaining") == 3
                 and len(fc_st.get("extra_state", {}).get("day_lighting_mood") or []) == 4
                 and cs_r5.get("covenant_charter_assembled") == "founders_covenant_charter"
+            )
+            # 14. Wave 11 checks: Venture real-time drone demo trial + 180ms timing window, Catacombs 6 clues + sluice puzzle + spatial audio tell, Neon 6 clues + instructive detective recovery hint
+            fc_dr = handle_campaign_api({"world_id": "founders_campus", "player_id": "p11", "action": "signature_activity", "op": "waterfront_drone_demo_trial"}, st)
+            sc_pz = handle_campaign_api({"world_id": "sunken_catacombs", "player_id": "p11", "action": "signature_activity", "op": "tune_sluice_floodgate"}, st)
+            checks["wave11_rpg_graduation_ok"] = bool(
+                fc_dr.get("trial_cleared") and fc_dr.get("rings_cleared") == 8 and fc_dr.get("physical_skill_rank") == "ACE_PILOT"
+                and sc_pz.get("puzzle_solved") and len(CAMPAIGN_WORLD_SPECS["sunken_catacombs"]["clues"]) == 6
+                and len(CAMPAIGN_WORLD_SPECS["neon_harbor"]["clues"]) == 6
+                and nh_b6.get("timing_window_ms") == 180 and nh_b6.get("audio_telegraph_cue")
+                and nh_wrong.get("detective_recovery_hint")
             )
         finally:
             st.close()
