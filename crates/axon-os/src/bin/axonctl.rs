@@ -94,10 +94,16 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
             let mut isolation: Option<String> = None;
             let mut fuel: Option<u64> = None;
             while idx < cmd.len() {
-                if cmd[idx] == "--isolation" && idx + 1 < cmd.len() {
+                if cmd[idx] == "--isolation" {
+                    if idx + 1 >= cmd.len() {
+                        return Err("task run: --isolation requires a value (landlock|pod_wasm|microvm)".into());
+                    }
                     isolation = Some(cmd[idx + 1].clone());
                     idx += 2;
-                } else if cmd[idx] == "--fuel" && idx + 1 < cmd.len() {
+                } else if cmd[idx] == "--fuel" {
+                    if idx + 1 >= cmd.len() {
+                        return Err("task run: --fuel requires an integer value".into());
+                    }
                     fuel = Some(cmd[idx + 1].parse::<u64>().map_err(|_| "invalid --fuel")?);
                     idx += 2;
                 } else {

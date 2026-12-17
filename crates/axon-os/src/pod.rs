@@ -328,6 +328,28 @@ pub fn run_wasm_pod(vfs: &mut PodVfs, spec: &WasmPodSpec) -> Result<WasmPodExit,
         .spawn()
         .map_err(|e| format!("spawn wasmtime failed: {e}"))?;
 
+    let drain_pipe = |mut r: Box<dyn std::io::Read + Send>| {
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match r.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if out.len() < 256 * 1024 {
+                            let take = (256 * 1024 - out.len()).min(n);
+                            out.extend_from_slice(&buf[..take]);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            out
+        })
+    };
+    let out_h = child.stdout.take().map(|r| drain_pipe(Box::new(r)));
+    let err_h = child.stderr.take().map(|r| drain_pipe(Box::new(r)));
+
     let deadline = Instant::now() + Duration::from_millis(spec.timeout_ms.max(50));
     let status = loop {
         match child.try_wait() {
@@ -350,16 +372,14 @@ pub fn run_wasm_pod(vfs: &mut PodVfs, spec: &WasmPodSpec) -> Result<WasmPodExit,
     };
     let elapsed_us = t0.elapsed().as_micros() as u64;
 
-    let mut stdout_str = String::new();
-    let mut stderr_str = String::new();
-    if let Some(mut out) = child.stdout.take() {
-        use std::io::Read as _;
-        let _ = out.read_to_string(&mut stdout_str);
-    }
-    if let Some(mut err) = child.stderr.take() {
-        use std::io::Read as _;
-        let _ = err.read_to_string(&mut stderr_str);
-    }
+    let stdout_str = String::from_utf8_lossy(
+        &out_h.and_then(|h| h.join().ok()).unwrap_or_default(),
+    )
+    .into_owned();
+    let stderr_str = String::from_utf8_lossy(
+        &err_h.and_then(|h| h.join().ok()).unwrap_or_default(),
+    )
+    .into_owned();
 
     if status.map(|s| s.success()).unwrap_or(false) {
         let mut next_vfs = PodVfs::new(vfs.max_total_bytes, vfs.max_files);
@@ -397,6 +417,9 @@ pub fn render_browser_pod_html(metal_target_hint: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;");
+    let js_target = serde_json::to_string(metal_target_hint)
+        .unwrap_or_else(|_| "\"x86_64\"".to_string())
+        .replace('<', "\\u003c");
 
     format!(
         r#"<!DOCTYPE html>
@@ -500,7 +523,7 @@ async function exportBlueprint() {{
   const bp = {{
     schema: "axon.os.blueprint/1",
     mode: "browser_pod",
-    metal_target_hint: "{safe_target}",
+    metal_target_hint: {js_target},
     active_profile: "axon-pod-browser",
     layer_digests: [merkle],
     ab_slot_a_sha256: merkle,

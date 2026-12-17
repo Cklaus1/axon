@@ -32,7 +32,7 @@ resolve_axond() {
     echo "$AXOND_PATH"
     return
   fi
-  for cand in "$REPO_ROOT/target/release/axond" "$REPO_ROOT/target/debug/axond"; do
+  for cand in "$REPO_ROOT/target/x86_64-unknown-linux-musl/release/axond" "$REPO_ROOT/target/release/axond" "$REPO_ROOT/target/debug/axond"; do
     if [[ -x "$cand" ]]; then
       echo "$cand"
       return
@@ -85,12 +85,12 @@ mknod -m 666 "$INITRD/dev/null" c 1 3
 cp "$AX" "$INITRD/sbin/axond"
 chmod 0755 "$INITRD/sbin/axond"
 
-# Bundle exact ldd shared libraries required by axond into initrd.
+# Bundle exact ldd shared libraries required by axond into initrd (no-op for static musl binary).
 while read -r lib; do
   [[ -n "$lib" && -f "$lib" ]] || continue
   mkdir -p "$INITRD$(dirname "$lib")"
   cp -L "$lib" "$INITRD$lib"
-done < <(ldd "$AX" 2>/dev/null | awk '/=> \//{print $3} /^[[:space:]]*\//{print $1}')
+done < <( (ldd "$AX" 2>/dev/null || true) | awk '/=> \//{print $3} /^[[:space:]]*\//{print $1}' )
 
 ( cd "$INITRD" && find . -print0 | cpio --null -o --format=newc --quiet | gzip -1 > "$TMP/initrd.cpio.gz" )
 INITRD_BYTES="$(stat -c %s "$TMP/initrd.cpio.gz")"

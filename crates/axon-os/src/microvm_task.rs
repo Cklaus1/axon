@@ -18,14 +18,28 @@ use crate::task::{TaskExit, TaskSpec};
 use crate::world::WorldManager;
 
 pub const VM_TASK_RESULT_MARKER: &str = "AXON_VM_TASK_RESULT ";
+pub const VM_TASK_CHUNK_MARKER: &str = "AXON_VM_TASK_CHUNK ";
 
 static MICROVM_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn default_guest_max_output() -> usize {
+    65_536
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuestTaskPayload {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: String,
+    #[serde(default = "default_guest_max_output")]
+    pub max_output_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuestTaskChunk {
+    pub stream: String,
+    pub seq: usize,
+    pub hex: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,10 +134,12 @@ pub fn resolve_axond_binary() -> Option<PathBuf> {
         .and_then(|p| p.parent())
         .map(Path::to_path_buf);
     let mut candidates = vec![
+        PathBuf::from("target/x86_64-unknown-linux-musl/release/axond"),
         PathBuf::from("target/release/axond"),
         PathBuf::from("target/debug/axond"),
     ];
     if let Some(root) = manifest_root {
+        candidates.push(root.join("target/x86_64-unknown-linux-musl/release/axond"));
         candidates.push(root.join("target/release/axond"));
         candidates.push(root.join("target/debug/axond"));
     }
@@ -136,6 +152,16 @@ fn bundle_ldd_libs(binary: &Path, initrd_root: &Path) -> Result<(), String> {
         .output()
         .map_err(|e| format!("ldd {} failed: {e}", binary.display()))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    // Static musl binaries have no dynamic library dependencies.
+    if !output.status.success()
+        || stdout.contains("not a dynamic executable")
+        || stdout.contains("statically linked")
+        || stderr.contains("not a dynamic executable")
+        || stderr.contains("statically linked")
+    {
+        return Ok(());
+    }
     for line in stdout.lines() {
         let trimmed = line.trim();
         let lib_path = if let Some((_, rhs)) = trimmed.split_once("=>") {
@@ -295,6 +321,7 @@ pub fn run_microvm_task(
             program: spec.program.clone(),
             args: spec.args.clone(),
             cwd: "/work".into(),
+            max_output_bytes: spec.max_output_bytes.clamp(1024, 65_536),
         };
         let payload_bytes = serde_json::to_vec(&payload).map_err(|e| e.to_string())?;
         fs::write(initrd.join("etc/axon_task.json"), payload_bytes)
@@ -322,7 +349,7 @@ pub fn run_microvm_task(
             "boot-source": {
                 "kernel_image_path": kernel_path.to_string_lossy(),
                 "initrd_path": initrd_gz.to_string_lossy(),
-                "boot_args": "console=ttyS0 reboot=k panic=1 pci=off nomodules quiet rdinit=/sbin/axond -- --pid1-exec"
+                "boot_args": "console=ttyS0 reboot=k panic=1 pci=off nomodules quiet printk.devkmsg=on rdinit=/sbin/axond -- --pid1-exec"
             },
             "drives": [],
             "machine-config": {
@@ -399,12 +426,32 @@ pub fn run_microvm_task(
             });
         }
 
-        // Parse AXON_VM_TASK_RESULT JSON marker from guest serial log
-        let parsed = serial_text.lines().find_map(|line| {
-            let idx = line.find(VM_TASK_RESULT_MARKER)?;
-            let json_part = line[idx + VM_TASK_RESULT_MARKER.len()..].trim();
-            serde_json::from_str::<GuestTaskResult>(json_part).ok()
-        });
+        // Parse multi-chunk AXON_VM_TASK_CHUNK records + final AXON_VM_TASK_RESULT marker
+        let mut out_chunks: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut err_chunks: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut parsed: Option<GuestTaskResult> = None;
+
+        for line in serial_text.lines() {
+            if let Some(idx) = line.find(VM_TASK_CHUNK_MARKER) {
+                let json_part = line[idx + VM_TASK_CHUNK_MARKER.len()..].trim();
+                if let Ok(chunk) = serde_json::from_str::<GuestTaskChunk>(json_part) {
+                    if let Ok(bytes) = hex_decode(&chunk.hex) {
+                        if chunk.stream == "out" {
+                            out_chunks.push((chunk.seq, bytes));
+                        } else if chunk.stream == "err" {
+                            err_chunks.push((chunk.seq, bytes));
+                        }
+                    }
+                }
+            } else if parsed.is_none() {
+                if let Some(idx) = line.find(VM_TASK_RESULT_MARKER) {
+                    let json_part = line[idx + VM_TASK_RESULT_MARKER.len()..].trim();
+                    if let Ok(res) = serde_json::from_str::<GuestTaskResult>(json_part) {
+                        parsed = Some(res);
+                    }
+                }
+            }
+        }
 
         let Some(res) = parsed else {
             return Err(format!(
@@ -413,9 +460,24 @@ pub fn run_microvm_task(
             ));
         };
 
+        out_chunks.sort_by_key(|(seq, _)| *seq);
+        err_chunks.sort_by_key(|(seq, _)| *seq);
+
         let cap = spec.max_output_bytes.max(1024);
-        let mut stdout_raw = hex_decode(&res.stdout_hex)?;
-        let mut stderr_raw = hex_decode(&res.stderr_hex)?;
+        let mut stdout_raw = Vec::new();
+        for (_, b) in out_chunks {
+            stdout_raw.extend_from_slice(&b);
+        }
+        if !res.stdout_hex.is_empty() {
+            stdout_raw.extend_from_slice(&hex_decode(&res.stdout_hex)?);
+        }
+        let mut stderr_raw = Vec::new();
+        for (_, b) in err_chunks {
+            stderr_raw.extend_from_slice(&b);
+        }
+        if !res.stderr_hex.is_empty() {
+            stderr_raw.extend_from_slice(&hex_decode(&res.stderr_hex)?);
+        }
         stdout_raw.truncate(cap);
         stderr_raw.truncate(cap);
 
@@ -488,6 +550,109 @@ mod tests {
             exit.stdout.contains("KVM_OK:hello_from_world"),
             "unexpected guest stdout: {:?}",
             exit.stdout
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_h1_microvm_multichunk_and_hardening() {
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_wave_h1_{pid}"));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Live Firecracker KVM multi-chunk output (> 2,000 bytes, well beyond old 320B cap)
+        if Path::new("/dev/kvm").exists()
+            && find_firecracker().is_some()
+            && resolve_default_kernel().is_some()
+            && resolve_axond_binary().is_some()
+        {
+            let mut worlds = WorldManager::open(tmp.join("vm_root"), None).expect("open worlds");
+            let w = worlds.fork(0, "multichunk", "sess_h1").expect("fork");
+            let exit = run_microvm_task(
+                &mut worlds,
+                &TaskSpec {
+                    world_id: w.world_id.clone(),
+                    program: "/bin/sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "i=0; while [ $i -lt 80 ]; do echo LINE_$i:0123456789abcdef0123456789; i=$((i+1)); done".into(),
+                    ],
+                    timeout_ms: 10_000,
+                    max_output_bytes: 16_384,
+                },
+                None,
+            )
+            .expect("multichunk microvm task");
+            assert_eq!(exit.exit_code, Some(0), "stderr: {}", exit.stderr);
+            assert!(
+                exit.stdout.len() >= 2000,
+                "expected >= 2000 bytes of reassembled stdout, got {}",
+                exit.stdout.len()
+            );
+            assert!(exit.stdout.contains("LINE_0:0123456789abcdef0123456789"));
+            assert!(exit.stdout.contains("LINE_79:0123456789abcdef0123456789"));
+        }
+
+        // 2. Strict JSON isolation type check + intermediate symlink guard on pod_wasm
+        let mut state = crate::axond::AxondState::new_for_root(&tmp.join("rpc_root"), None)
+            .expect("new_for_root");
+        let sid = state.session_for_peer_uid(1000);
+        let fork = state.dispatch(
+            &sid,
+            &crate::axond::RpcRequest {
+                schema: crate::axond::AXOND_RPC_SCHEMA.into(),
+                id: 1,
+                method: "world.fork".into(),
+                params: serde_json::json!({ "base_gen": 0, "label": "h1_sec" }),
+            },
+            1000,
+        );
+        assert!(fork.ok);
+        let wid = fork.result.unwrap()["world_id"].as_str().unwrap().to_string();
+
+        // Non-string isolation value MUST fail closed
+        let bad_iso = state.dispatch(
+            &sid,
+            &crate::axond::RpcRequest {
+                schema: crate::axond::AXOND_RPC_SCHEMA.into(),
+                id: 2,
+                method: "task.run".into(),
+                params: serde_json::json!({
+                    "world_id": wid,
+                    "isolation": 123,
+                    "program": "/bin/true"
+                }),
+            },
+            1001,
+        );
+        assert!(!bad_iso.ok, "non-string isolation must fail closed");
+
+        // Intermediate symlink directory inside world.work_dir pointing outside MUST fail closed
+        let outside_dir = tmp.join("outside_secret");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(outside_dir.join("evil.wat"), "(module (func (export \"_start\")))").unwrap();
+        let wdir = state.worlds.get_world(&wid).unwrap().work_dir.clone();
+        std::os::unix::fs::symlink(&outside_dir, wdir.join("link_dir")).unwrap();
+
+        let sym_escape = state.dispatch(
+            &sid,
+            &crate::axond::RpcRequest {
+                schema: crate::axond::AXOND_RPC_SCHEMA.into(),
+                id: 3,
+                method: "task.run".into(),
+                params: serde_json::json!({
+                    "world_id": wid,
+                    "isolation": "pod_wasm",
+                    "program": "link_dir/evil.wat"
+                }),
+            },
+            1002,
+        );
+        assert!(
+            !sym_escape.ok,
+            "intermediate symlink escape in pod_wasm must fail closed"
         );
 
         let _ = fs::remove_dir_all(&tmp);

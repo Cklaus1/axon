@@ -359,7 +359,10 @@ impl AxondState {
         let timeout_ms = params.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000);
         let max_output_bytes = params.get("max_output_bytes").and_then(|v| v.as_u64()).unwrap_or(65536) as usize;
 
-        let isolation_raw = params.get("isolation").and_then(|v| v.as_str());
+        let isolation_raw = match params.get("isolation") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(v.as_str().ok_or("isolation must be a string")?),
+        };
         if let Some(iso_str) = isolation_raw {
             let tier = crate::pod::TaskIsolationTier::from_str_cli(iso_str)?;
             match tier {
@@ -386,7 +389,14 @@ impl AxondState {
                         if meta.file_type().is_symlink() {
                             return Err("pod_wasm refuses symlinked module paths".into());
                         }
-                        std::fs::read(&p).map_err(|e| format!("read pod_wasm module `{rel}`: {e}"))?
+                        let canon_root = std::fs::canonicalize(&world.work_dir)
+                            .map_err(|e| format!("canonicalize world dir: {e}"))?;
+                        let canon_p = std::fs::canonicalize(&p)
+                            .map_err(|e| format!("canonicalize pod_wasm module `{rel}`: {e}"))?;
+                        if !canon_p.starts_with(&canon_root) {
+                            return Err("pod_wasm refuses symlink traversal outside world dir".into());
+                        }
+                        std::fs::read(&canon_p).map_err(|e| format!("read pod_wasm module `{rel}`: {e}"))?
                     };
                     let fuel_limit = params.get("fuel_limit").and_then(|v| v.as_u64()).unwrap_or(100_000);
                     let mut vfs = crate::pod::PodVfs::default();

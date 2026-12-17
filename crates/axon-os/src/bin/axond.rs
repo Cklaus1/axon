@@ -213,13 +213,39 @@ fn main() -> ExitCode {
                 let out = cmd
                     .output()
                     .map_err(|e| format!("exec `{}` failed: {e}", payload.program))?;
-                let max_raw = 320usize;
-                let out_slice = &out.stdout[..out.stdout.len().min(max_raw)];
-                let err_slice = &out.stderr[..out.stderr.len().min(max_raw)];
+                let cap = payload.max_output_bytes.clamp(1024, 65_536);
+                let out_slice = &out.stdout[..out.stdout.len().min(cap)];
+                let err_slice = &out.stderr[..out.stderr.len().min(cap)];
+                for (seq, chunk) in out_slice.chunks(300).enumerate() {
+                    let rec = axon_os::microvm_task::GuestTaskChunk {
+                        stream: "out".into(),
+                        seq,
+                        hex: axon_os::microvm_task::hex_encode(chunk),
+                    };
+                    let cline = format!(
+                        "{}{}",
+                        axon_os::microvm_task::VM_TASK_CHUNK_MARKER,
+                        serde_json::to_string(&rec).unwrap_or_default()
+                    );
+                    emit_pid1(&cline);
+                }
+                for (seq, chunk) in err_slice.chunks(300).enumerate() {
+                    let rec = axon_os::microvm_task::GuestTaskChunk {
+                        stream: "err".into(),
+                        seq,
+                        hex: axon_os::microvm_task::hex_encode(chunk),
+                    };
+                    let cline = format!(
+                        "{}{}",
+                        axon_os::microvm_task::VM_TASK_CHUNK_MARKER,
+                        serde_json::to_string(&rec).unwrap_or_default()
+                    );
+                    emit_pid1(&cline);
+                }
                 Ok(axon_os::microvm_task::GuestTaskResult {
                     exit_code: out.status.code(),
-                    stdout_hex: axon_os::microvm_task::hex_encode(out_slice),
-                    stderr_hex: axon_os::microvm_task::hex_encode(err_slice),
+                    stdout_hex: String::new(),
+                    stderr_hex: String::new(),
                 })
             })();
             let result_obj = match exec_res {
