@@ -146,7 +146,7 @@ pub fn resolve_axond_binary() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
-fn bundle_ldd_libs(binary: &Path, initrd_root: &Path) -> Result<(), String> {
+pub(crate) fn bundle_ldd_libs(binary: &Path, initrd_root: &Path) -> Result<(), String> {
     let output = Command::new("ldd")
         .arg(binary)
         .output()

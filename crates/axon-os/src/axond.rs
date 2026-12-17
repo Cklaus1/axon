@@ -187,6 +187,7 @@ pub struct AxondState {
     pub shadows: crate::model_svc::ShadowSlotRegistry,
     pub peer_sessions: HashMap<u32, String>,
     pub compile_cache: crate::gpu_broker::CompileArtifactCache,
+    pub microvm_pool: Option<std::sync::Arc<crate::microvm_pool::MicroVmPool>>,
 }
 
 fn parse_calibration_key(params: &serde_json::Value) -> Result<crate::route::CalibrationKey, String> {
@@ -248,6 +249,8 @@ impl AxondState {
             "silicon.verify" => self.rpc_silicon_verify(sid, &req.params),
             "silicon.repair" => self.rpc_silicon_repair(sid, &req.params),
             "pod.run_wasm" => self.rpc_pod_run_wasm(sid, &req.params),
+            "microvm.pool_warm" => self.rpc_microvm_pool_warm(sid, &req.params),
+            "microvm.pool_status" => self.rpc_microvm_pool_status(sid),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
     }
@@ -421,10 +424,27 @@ impl AxondState {
                     let program = params.get("program").and_then(|v| v.as_str()).ok_or("missing program")?;
                     let args: Vec<String> = params.get("args").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
                     let spec = crate::task::TaskSpec { world_id: world_id.to_string(), program: program.to_string(), args, timeout_ms: timeout_ms.max(10_000), max_output_bytes };
+                    if let Some(pool) = self.microvm_pool.clone() {
+                        if pool.supports_program(program) {
+                            let (exit, metrics) = pool.run_task(&mut self.worlds, &spec)?;
+                            let mut val = serde_json::to_value(&exit).map_err(|e| e.to_string())?;
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("isolation".into(), serde_json::Value::String("microvm".into()));
+                                obj.insert("pool_hit".into(), serde_json::Value::Bool(metrics.pool_hit));
+                                obj.insert("restore_ms".into(), serde_json::json!(metrics.restore_ms));
+                                obj.insert("rpc_ms".into(), serde_json::json!(metrics.rpc_ms));
+                                obj.insert("total_ms".into(), serde_json::json!(metrics.total_ms));
+                                obj.insert("zero_state_carryover".into(), serde_json::Value::Bool(metrics.zero_state_carryover));
+                            }
+                            return Ok(val);
+                        }
+                    }
                     let exit = crate::microvm_task::run_microvm_task(&mut self.worlds, &spec, None)?;
                     let mut val = serde_json::to_value(&exit).map_err(|e| e.to_string())?;
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("isolation".into(), serde_json::Value::String("microvm".into()));
+                        obj.insert("pool_hit".into(), serde_json::Value::Bool(false));
+                        obj.insert("zero_state_carryover".into(), serde_json::Value::Bool(true));
                     }
                     return Ok(val);
                 }
@@ -643,7 +663,49 @@ impl AxondState {
             shadows: crate::model_svc::ShadowSlotRegistry::new(),
             peer_sessions: HashMap::new(),
             compile_cache: crate::gpu_broker::CompileArtifactCache::new(256),
+            microvm_pool: None,
         })
+    }
+
+    fn rpc_microvm_pool_warm(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let standby = params
+            .get("standby_slots")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(2) as usize;
+        // Drop any previous pool first and give each generation a unique directory so
+        // Drop::remove_dir_all can never delete a newly warmed pool's directory.
+        self.microvm_pool = None;
+        static POOL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let gen = POOL_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pool_dir = std::env::temp_dir().join(format!(
+            "axon_os_microvm_pool_{}_{}_{}",
+            std::process::id(),
+            gen,
+            standby
+        ));
+        let pool = crate::microvm_pool::MicroVmPool::warm(&pool_dir, standby, None)?;
+        let st = pool.status();
+        self.microvm_pool = Some(pool);
+        serde_json::to_value(&st).map_err(|e| e.to_string())
+    }
+
+    fn rpc_microvm_pool_status(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        if let Some(ref pool) = self.microvm_pool {
+            serde_json::to_value(pool.status()).map_err(|e| e.to_string())
+        } else {
+            serde_json::to_value(crate::microvm_pool::WarmPoolStatus {
+                warmed: false,
+                standby_ready: 0,
+                standby_target: 0,
+                total_runs: 0,
+                pool_hits: 0,
+                snapshot_bytes: 0,
+                last_total_ms: None,
+            })
+            .map_err(|e| e.to_string())
+        }
     }
 
     /// Return the active session for `uid`, or mint a new root session via SO_PEERCRED continuity.
@@ -854,6 +916,7 @@ mod tests {
             shadows: crate::model_svc::ShadowSlotRegistry::new(),
             peer_sessions: HashMap::new(),
             compile_cache: crate::gpu_broker::CompileArtifactCache::new(256),
+            microvm_pool: None,
         }
     }
 

@@ -54,6 +54,7 @@ fn main() -> ExitCode {
     let mut pid1_simulate = false;
     let mut pid1_smoke = false;
     let mut pid1_exec = false;
+    let mut pid1_warm_agent = false;
     let mut task_file: Option<PathBuf> = None;
 
     let mut i = 1;
@@ -104,6 +105,10 @@ fn main() -> ExitCode {
                 pid1_mode = true;
                 pid1_exec = true;
             }
+            "--pid1-warm-agent" => {
+                pid1_mode = true;
+                pid1_warm_agent = true;
+            }
             "--task-file" => {
                 i += 1;
                 if i < args.len() {
@@ -113,6 +118,16 @@ fn main() -> ExitCode {
             _ => {}
         }
         i += 1;
+    }
+
+    if !pid1_warm_agent
+        && args
+            .first()
+            .map(|a| a.ends_with("axond_warm"))
+            .unwrap_or(false)
+    {
+        pid1_mode = true;
+        pid1_warm_agent = true;
     }
 
     if self_check {
@@ -138,6 +153,8 @@ fn main() -> ExitCode {
                 "silicon.verify",
                 "silicon.repair",
                 "pod.run_wasm",
+                "microvm.pool_warm",
+                "microvm.pool_status",
                 "promote.evaluate",
                 "promote.activate",
                 "ledger.put_artifact",
@@ -167,7 +184,7 @@ fn main() -> ExitCode {
             }
         };
 
-        let sim = pid1_simulate || ((pid1_smoke || pid1_exec) && !is_real_pid1);
+        let sim = pid1_simulate || ((pid1_smoke || pid1_exec || pid1_warm_agent) && !is_real_pid1);
         let receipt = match axon_os::ab_boot::boot_pid1_plan(
             sim,
             None,
@@ -182,6 +199,174 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+
+        if pid1_warm_agent {
+            #[cfg(target_os = "linux")]
+            {
+                use std::io::{Read as _, Seek as _, SeekFrom};
+                use std::os::unix::io::AsRawFd as _;
+
+                const REQ_MAGIC: &[u8; 12] = b"AXON_REQ_V1\0";
+                const RES_MAGIC: &[u8; 12] = b"AXON_RES_V1\0";
+                const RES_OFFSET: u64 = 2 * 1024 * 1024;
+                const MAX_MAILBOX_JSON: usize = 2 * 1024 * 1024 - 16;
+
+                let run_warm = || -> Result<(), String> {
+                    // Signal host that PID 1 + /dev/vda are ready so the golden snapshot can be captured.
+                    emit_pid1(&format!(
+                        "{} pid={}",
+                        axon_os::microvm_pool::WARM_POOL_READY_MARKER,
+                        std::process::id()
+                    ));
+
+                    // Poll /dev/vda offset 0 (re-opening with POSIX_FADV_DONTNEED so Linux page cache
+                    // never serves stale pre-snapshot zeroes after snapshot restore!).
+                    let req_json_bytes: Vec<u8> = loop {
+                        if let Ok(mut vda) = std::fs::OpenOptions::new().read(true).open("/dev/vda")
+                        {
+                            unsafe {
+                                let _ = libc::posix_fadvise(
+                                    vda.as_raw_fd(),
+                                    0,
+                                    0,
+                                    libc::POSIX_FADV_DONTNEED,
+                                );
+                            }
+                            let mut hdr = [0u8; 16];
+                            if vda.read_exact(&mut hdr).is_ok() && &hdr[..12] == REQ_MAGIC {
+                                let len = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]])
+                                    as usize;
+                                if len > 0 && len <= MAX_MAILBOX_JSON {
+                                    let mut payload = vec![0u8; len];
+                                    if vda.read_exact(&mut payload).is_ok() {
+                                        break payload;
+                                    }
+                                }
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_micros(250));
+                    };
+
+                    let res_obj = match serde_json::from_slice::<axon_os::microvm_pool::WarmTaskRequest>(
+                        &req_json_bytes,
+                    ) {
+                        Ok(req) => {
+                            let work_root = PathBuf::from("/work");
+                            let _ = std::fs::create_dir_all(&work_root);
+                            let mut mat_err = None;
+                            for wf in &req.world_files {
+                                match axon_os::pod::PodVfs::normalize_path(&wf.rel_path) {
+                                    Ok(rel) => match axon_os::microvm_task::hex_decode(&wf.bytes_hex) {
+                                        Ok(bytes) => {
+                                            let dst = work_root.join(rel);
+                                            if let Some(p) = dst.parent() {
+                                                let _ = std::fs::create_dir_all(p);
+                                            }
+                                            if let Err(e) = std::fs::write(&dst, &bytes) {
+                                                mat_err = Some(format!("write {}: {e}", dst.display()));
+                                                break;
+                                            }
+                                        }
+                                        Err(e) => {
+                                            mat_err = Some(e);
+                                            break;
+                                        }
+                                    },
+                                    Err(e) => {
+                                        mat_err = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(e) = mat_err {
+                                axon_os::microvm_task::GuestTaskResult {
+                                    exit_code: Some(126),
+                                    stdout_hex: String::new(),
+                                    stderr_hex: axon_os::microvm_task::hex_encode(e.as_bytes()),
+                                }
+                            } else {
+                                let mut cmd = std::process::Command::new(&req.program);
+                                cmd.args(&req.args)
+                                    .current_dir(&req.cwd)
+                                    .env_clear()
+                                    .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+                                    .stdin(std::process::Stdio::null())
+                                    .stdout(std::process::Stdio::piped())
+                                    .stderr(std::process::Stdio::piped());
+                                {
+                                    use std::os::unix::process::CommandExt;
+                                    unsafe {
+                                        cmd.pre_exec(|| {
+                                            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0
+                                            {
+                                                return Err(std::io::Error::last_os_error());
+                                            }
+                                            Ok(())
+                                        });
+                                    }
+                                }
+                                match cmd.output() {
+                                    Ok(out) => {
+                                        let cap = req.max_output_bytes.clamp(1024, 65_536);
+                                        let o = &out.stdout[..out.stdout.len().min(cap)];
+                                        let e = &out.stderr[..out.stderr.len().min(cap)];
+                                        axon_os::microvm_task::GuestTaskResult {
+                                            exit_code: out.status.code(),
+                                            stdout_hex: axon_os::microvm_task::hex_encode(o),
+                                            stderr_hex: axon_os::microvm_task::hex_encode(e),
+                                        }
+                                    }
+                                    Err(e) => axon_os::microvm_task::GuestTaskResult {
+                                        exit_code: Some(127),
+                                        stdout_hex: String::new(),
+                                        stderr_hex: axon_os::microvm_task::hex_encode(
+                                            format!("exec `{}` failed: {e}", req.program).as_bytes(),
+                                        ),
+                                    },
+                                }
+                            }
+                        }
+                        Err(e) => axon_os::microvm_task::GuestTaskResult {
+                            exit_code: Some(125),
+                            stdout_hex: String::new(),
+                            stderr_hex: axon_os::microvm_task::hex_encode(
+                                format!("invalid warm task json: {e}").as_bytes(),
+                            ),
+                        },
+                    };
+
+                    let res_bytes = serde_json::to_vec(&res_obj).unwrap_or_default();
+                    let mut vda_w = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open("/dev/vda")
+                        .map_err(|e| format!("open /dev/vda write failed: {e}"))?;
+                    vda_w
+                        .seek(SeekFrom::Start(RES_OFFSET))
+                        .map_err(|e| format!("seek /dev/vda: {e}"))?;
+                    let mut hdr = [0u8; 16];
+                    hdr[..12].copy_from_slice(RES_MAGIC);
+                    hdr[12..16].copy_from_slice(&(res_bytes.len() as u32).to_le_bytes());
+                    vda_w
+                        .write_all(&hdr)
+                        .and_then(|_| vda_w.write_all(&res_bytes))
+                        .and_then(|_| vda_w.sync_all())
+                        .map_err(|e| format!("write /dev/vda response: {e}"))?;
+
+                    emit_pid1(axon_os::microvm_pool::WARM_RESULT_MARKER);
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    Ok(())
+                };
+
+                if let Err(e) = run_warm() {
+                    emit_pid1(&format!("axond: warm-agent error: {e}"));
+                }
+            }
+            if is_real_pid1 {
+                let _ = axon_os::ab_boot::poweroff_if_pid1();
+            }
+            return ExitCode::SUCCESS;
+        }
 
         if pid1_exec {
             let payload_path = task_file.unwrap_or_else(|| PathBuf::from("/etc/axon_task.json"));
