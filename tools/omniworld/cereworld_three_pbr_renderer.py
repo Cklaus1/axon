@@ -76,6 +76,7 @@ import {
   getSpeedwayRivalCar,
 } from '/v1/media/vendor/cereworld_biome_maps.js';
 import { initAaaGameplaySystems, updateAaaGameplaySystems } from '/v1/media/vendor/cereworld_aaa_gameplay_systems.js';
+import '/v1/media/vendor/cereworld_tabletop_minigames.js';
 
 (function(){
 const C = document.getElementById('canvas');
@@ -2742,7 +2743,7 @@ if (_initWorldId === 'zen_sanctuary') { target = [0, 3.6, -6]; goalTarget = [0, 
 // Blockbuster Wave 5: cinematic eye-level hero arrival framing showcasing sculpted architecture, trees & skylines
 if (_initWorldId === 'neon_harbor') { target = [-0.6, 3.2, -13.5]; goalTarget = [-0.6, 3.2, -13.5]; dist = 16.0; pitch = 0.09; yaw = 0.08; }
 if (_initWorldId === 'founders_campus') { target = [0.0, 3.6, -11.5]; goalTarget = [0.0, 3.6, -11.5]; dist = 17.5; pitch = 0.14; yaw = 0.08; }
-if (_initWorldId === 'chat_sandbox') { target = [-2.0, 3.3, -10.5]; goalTarget = [-2.0, 3.3, -10.5]; dist = 19.0; pitch = 0.14; yaw = 0.15; }
+if (_initWorldId === 'chat_sandbox') { target = [0.0, 3.5, -10.5]; goalTarget = [0.0, 3.5, -10.5]; dist = 19.0; pitch = 0.14; yaw = 0.15; }
 // Wave 33B: Playable 3D Taste Arena Gallery Stage (360-degree rotating pedestals for 1, 2, or 4 options + Soundtrack Duel!)
 if (_initWorldId === 'taste_arena') {
   target = [0.0, 3.6, -12.0]; goalTarget = [0.0, 3.6, -12.0]; dist = 16.5; pitch = 0.12; yaw = 0.08;
@@ -5802,6 +5803,7 @@ const _WAVE2_GLB_MOUNTS = {
     { kind: 'vehicle',   label: 'Cedar River Skiff',     glb: 'cedar_river_skiff.glb',         pos: [-13, 0.08,  -5  ], clip: null,   targetHeight: 1.35 },
     { kind: 'prop',      label: 'Koto Zither',           glb: 'koto_instrument_prop.glb',      pos: [ -3,   0.22,  -9  ], clip: null,   targetHeight: 0.95, rotX: Math.PI / 2 },
     { kind: 'prop',      label: 'Matcha Tea Cart',       glb: 'sw_coffee_cart_01.glb',         pos: [11.5,  0,   -8.5], clip: null,   targetHeight: 2.20, propId: 'zen-tea-cart', propAction: 'Brew', propDesc: 'Steep fresh Uji matcha beside the koi pond (+15 Focus).' },
+    { kind: 'prop',      label: 'Koi Pond Stone Go & Chess', glb: 'sw_round_table_01.glb',       pos: [-8.2,  0,   -8.2], clip: null,   targetHeight: 1.05, propId: 'tabletop-zen', propAction: 'Play', tabletopGame: 'go', tabletopWorld: 'zen_sanctuary', propDesc: 'Play 9x9 Go or Chess beside the koi pond with Hana Shrine Keeper.' },
   ],
   sunset_speedway: [
     { kind: 'npc',       label: 'Marshal Vega',          glb: 'vega_marshal_npc.glb',          pos: [ -6,   0,  -18  ], clip: 'Idle', targetHeight: 1.82 },
@@ -5820,21 +5822,23 @@ const _WAVE2_GLB_MOUNTS = {
     { kind: 'landmark',  label: 'Aethergate Cottage W',  glb: 'fantasy_village_cottage_3d.glb', pos: [-20,  0,   14  ], clip: null,   targetHeight: 5.80, rotY: 0.35 },
     { kind: 'landmark',  label: 'Aethergate Cottage E',  glb: 'fantasy_village_cottage_3d.glb', pos: [ 22,  0,   12  ], clip: null,   targetHeight: 5.80, rotY: -0.70 },
     { kind: 'landmark',  label: 'Aethergate Cottage N',  glb: 'fantasy_village_cottage_3d.glb', pos: [-24,  0,  -16  ], clip: null,   targetHeight: 5.80, rotY: 0.90 },
+    { kind: 'prop',      label: 'Tavern Hearth Carved Board', glb: 'sw_round_table_01.glb',      pos: [-11.5, 0,  -5.5], clip: null,   targetHeight: 1.05, propId: 'tabletop-aethergate', propAction: 'Play', tabletopGame: 'chess', tabletopWorld: 'aethergate_frontier', propDesc: 'Challenge Sable Ironhand to carved basalt Chess or Checkers.' },
   ],
   chat_sandbox: [
     { kind: 'npc',  label: 'Hana Strolling Patron',  glb: 'hana_keeper_npc.glb',      pos: [-3.2, 0, -5.5], clip: 'Walk', targetHeight: 1.74, strolling: true, orbitRadius: 3.4, orbitSpeed: 0.42, orbitPhase: 0.0 },
     { kind: 'npc',  label: 'Kenji Strolling Patron', glb: 'kenji_artisan_npc.glb',    pos: [ 3.4, 0, -4.8], clip: 'Walk', targetHeight: 1.80, strolling: true, orbitRadius: 2.6, orbitSpeed: 0.55, orbitPhase: 2.1 },
     { kind: 'npc',  label: 'Vance Strolling Patron', glb: 'detective_vance_npc.glb',  pos: [ 0.4, 0, -8.2], clip: 'Walk', targetHeight: 1.84, strolling: true, orbitRadius: 4.2, orbitSpeed: 0.33, orbitPhase: 4.3 },
     { kind: 'prop', label: 'Courtyard Festoon Lights', glb: 'sw_string_lights_4m.glb', pos: [ 0.0, 0, -9.0], clip: null, targetHeight: 3.4, propId: 'plaza-lights', propAction: 'Toggle', propDesc: 'Warm amber Edison lantern archway lighting Fireside Plaza.' },
+    { kind: 'prop', label: 'Fireside Lantern Tabletop', glb: 'sw_round_table_01.glb', pos: [ 4.8, 0, -6.5], clip: null, targetHeight: 1.05, propId: 'tabletop-chat', propAction: 'Play', tabletopGame: 'chess', tabletopWorld: 'chat_sandbox', propDesc: 'Play Chess, Checkers, or 9x9 Go with Aria or an open seat.' },
   ],
   founders_campus: [
     { kind: 'prop',     label: 'Collaborative Whiteboard',    glb: 'sw_task_board_01.glb',     pos: [ -7.5, 0,  -8.5], clip: null, targetHeight: 2.10, propId: 'whiteboard',     propAction: 'Open',   propDesc: 'Sketch product flows, retention funnels, and live architecture with co-founders.' },
-    { kind: 'prop',     label: 'Sprint Bulletin Board',       glb: 'sw_task_board_01.glb',     pos: [  7.5, 0,  -8.5], clip: null, targetHeight: 2.10, propId: 'bulletin-board', propAction: 'Read',   propDesc: 'Weekly Demo Day milestones, ship logs, and campus launch announcements.' },
+    { kind: 'prop',     label: 'Sprint Bulletin Board',       glb: 'sw_task_board_01.glb',     pos: [  9.2, 0,  -7.8], clip: null, targetHeight: 2.10, propId: 'bulletin-board', propAction: 'Read',   propDesc: 'Weekly Demo Day milestones, ship logs, and campus launch announcements.' },
     { kind: 'prop',     label: 'Co-Founder & Hiring Board',   glb: 'sw_task_board_01.glb',     pos: [-12.0, 0,  -4.5], clip: null, targetHeight: 2.00, propId: 'help-wanted',    propAction: 'Read',   propDesc: 'Open founding engineer, 3D artist, and growth lead roles across Venture City.' },
     { kind: 'prop',     label: 'Investor Mailbox',            glb: 'sw_planter_box_01.glb',    pos: [ 11.5, 0,  -4.5], clip: null, targetHeight: 1.25, propId: 'mailbox',        propAction: 'Open',   propDesc: 'Term sheets, escrow payouts, and warm intro notes waiting in your inbox.' },
     { kind: 'prop',     label: 'Warm Intro Desk',             glb: 'sw_standing_table_01.glb', pos: [ -4.5, 0,  -6.5], clip: null, targetHeight: 1.15, propId: 'intro-desk',     propAction: 'Open',   propDesc: 'Request double-opt-in warm introductions to seed investors and design partners.' },
     { kind: 'landmark', label: 'Founder Playbook Library',    glb: 'sw_library_atrium_01.glb', pos: [-16.0, 0, -14.0], clip: null, targetHeight: 4.80, propId: 'library',        propAction: 'Browse', propDesc: 'Curated memos on pricing, retention cohorts, unit economics, and shipping fast.' },
-    { kind: 'landmark', label: 'Soundproof Mentor Pod',       glb: 'sw_gazebo_01.glb',         pos: [ 15.5, 0, -12.5], clip: null, targetHeight: 4.20, propId: 'meeting-door',   propAction: 'Open',   propDesc: 'Private acoustic pod for candid 1-on-1 feedback and live build reviews.' },
+    { kind: 'landmark', label: 'Soundproof Mentor Pod',       glb: 'sw_gazebo_01.glb',         pos: [ 13.5, 0, -10.5], clip: null, targetHeight: 5.00, propId: 'meeting-door',   propAction: 'Open',   propDesc: 'Private acoustic pod for candid 1-on-1 feedback and live build reviews.' },
     { kind: 'prop',     label: 'Espresso & Demo Kiosk',       glb: 'sw_coffee_cart_01.glb',    pos: [  5.0, 0,  -6.5], clip: null, targetHeight: 2.30, propId: 'demo-kiosk',     propAction: 'Open',   propDesc: 'Pull a cortado and test playable 60-second builds from fellow founders.' },
     { kind: 'prop',     label: 'Maya Chen Office Hours',      glb: 'sw_round_table_01.glb',    pos: [  9.5, 0, -11.5], clip: null, targetHeight: 1.05, propId: 'office-hours',   propAction: 'Book',   propDesc: 'Reserve a 10-minute slot with Maya Chen — bring a live build, zero buzzwords.' },
     { kind: 'landmark', label: 'Campus Teleporter Pad',       glb: 'sw_statue_founder_01.glb', pos: [  0.0, 0,   5.5], clip: null, targetHeight: 2.80, propId: 'teleporter',     propAction: 'Use',    propDesc: 'Instant hop between Waterfront Plaza, Demo Day Stage, and Mentor Pods.' },
@@ -5842,7 +5846,8 @@ const _WAVE2_GLB_MOUNTS = {
     { kind: 'landmark', label: 'Funded Startups Trophy Case', glb: 'sw_clock_tower_01.glb',    pos: [ 13.5, 0, -18.5], clip: null, targetHeight: 5.50, propId: 'trophy-case',    propAction: 'Open',   propDesc: 'Hall of shipped products, Demo Day winners, and verified launch milestones.' },
     { kind: 'prop',     label: 'Lo-Fi Focus Jukebox',         glb: 'sw_stool_01.glb',          pos: [ -9.5, 0, -11.5], clip: null, targetHeight: 1.10, propId: 'jukebox',        propAction: 'Play',   propDesc: 'Queue deep-work ambient beats or upbeat Demo Day walk-out anthems.' },
     { kind: 'landmark', label: 'Pitch Deck & Metrics Screen', glb: 'sw_step_seating_01.glb',   pos: [-11.5, 0, -16.5], clip: null, targetHeight: 2.20, propId: 'screen',         propAction: 'Open',   propDesc: 'Inspect live D1/D7 retention cohorts, burn runway, and Demo Day slide order.' },
-    { kind: 'vehicle',  label: 'Demo Day Ramblin Wreck',      glb: 'sw_vintage_car_01.glb',    pos: [  4.2, 0, -13.5], clip: null, targetHeight: 1.75, propId: 'stage',          propAction: 'Pitch',  propDesc: 'Take the Waterfront Demo Day spotlight and lock your slot in the pitch queue.' },
+    { kind: 'vehicle',  label: 'Demo Day Ramblin Wreck',      glb: 'sw_vintage_car_01.glb',    pos: [  9.8, 0,  -2.2], clip: null, targetHeight: 1.75, rotY: -0.68, propId: 'stage',          propAction: 'Pitch',  propDesc: 'Take the Waterfront Demo Day spotlight and lock your slot in the pitch queue.' },
+    { kind: 'prop',     label: 'Waterfront Blitz Chess & Checkers', glb: 'sw_round_table_01.glb', pos: [ -6.5, 0,  -3.5], clip: null, targetHeight: 1.05, propId: 'tabletop-founders', propAction: 'Play', tabletopGame: 'chess', tabletopWorld: 'founders_campus', propDesc: 'Challenge Maya Chen or an open seat to Blitz Chess & Checkers.' },
   ],
   taste_arena: [
     { kind: 'landmark',  label: 'Taste Arena Village Cottage',  glb: 'fantasy_village_cottage_3d.glb', pos: [-22,  0,  -16  ], clip: null,   targetHeight: 5.50 },
@@ -5995,7 +6000,7 @@ function _mountWave2GlbForWorld(worldId){
       holder.userData.propId = spec.propId;
       holder.userData.propAction = spec.propAction || 'Use';
       holder.userData.propDesc = spec.propDesc || '';
-      _vcPropSpots.push({ id: spec.propId, label: holder.userData.label, action: holder.userData.propAction, desc: holder.userData.propDesc, x, z });
+      _vcPropSpots.push({ id: spec.propId, label: holder.userData.label, action: holder.userData.propAction, desc: holder.userData.propDesc, x, z, tabletopGame: spec.tabletopGame || null, tabletopWorld: spec.tabletopWorld || null });
     }
     if (spec.kind === 'npc' || spec.kind === 'boss') {
       const np = _createDiegeticNameplate(holder.userData.label, spec.kind);
@@ -6100,6 +6105,10 @@ function _mountWave2GlbForWorld(worldId){
     activate: (propId) => {
       const sp = _vcPropSpots.find((s) => s.id === propId);
       if (!sp || typeof document === 'undefined') return { ok: false };
+      if (sp.tabletopGame && typeof window !== 'undefined' && window.__cereTabletopMinigames) {
+        window.__cereTabletopMinigames.open(sp.tabletopGame, { worldId: sp.tabletopWorld || _initWorldId });
+        return { ok: true, propId: sp.id, game: sp.tabletopGame };
+      }
       _propState[propId] = (_propState[propId] || 0) + 1;
       let card = document.getElementById('cereStartupPropCard');
       if (!card) {
@@ -7042,24 +7051,24 @@ const _SCULPTED_ARCH_KITS = {
       ], taxCategory: 'vehicles_mounts' },
   ],
   founders_campus: [
-    { glb: 'gothic_castle_keep.glb', placements: [
-        { pos: [0, 0, -58], h: 21.0, rotY: 0.0 },
-        { pos: [-34, 0, -48], h: 18.5, rotY: 0.35 },
-        { pos: [34, 0, -48], h: 18.5, rotY: -0.35 },
+    { glb: 'sw_computing_wings_01.glb', placements: [
+        { pos: [0, 0, -56], h: 14.5, rotY: 0.0 },
+        { pos: [-34, 0, -46], h: 12.5, rotY: 0.35 },
+        { pos: [34, 0, -46], h: 12.5, rotY: -0.35 },
       ], taxCategory: 'modular_towers' },
-    { glb: 'fantasy_village_cottage_3d.glb', placements: [
-        { pos: [-17, 0, -22], h: 7.2, rotY: 0.35 },
-        { pos: [17, 0, -22], h: 7.2, rotY: -0.35 },
-        { pos: [-9, 0, -26], h: 6.8, rotY: 0.2 },
-        { pos: [9, 0, -26], h: 6.8, rotY: -0.2 },
-        { pos: [-24, 0, -14], h: 7.0, rotY: 0.65 },
-        { pos: [24, 0, -14], h: 7.0, rotY: -0.65 },
+    { glb: 'sw_library_atrium_01.glb', placements: [
+        { pos: [-17, 0, -22], h: 7.4, rotY: 0.35 },
+        { pos: [17, 0, -22], h: 7.4, rotY: -0.35 },
+        { pos: [-9, 0, -26], h: 7.0, rotY: 0.2 },
+        { pos: [9, 0, -26], h: 7.0, rotY: -0.2 },
+        { pos: [-24, 0, -14], h: 7.2, rotY: 0.65 },
+        { pos: [24, 0, -14], h: 7.2, rotY: -0.65 },
       ], taxCategory: 'enterable_interiors' },
-    { glb: 'fantasy_watchtower_3d.glb', placements: [
-        { pos: [-15, 0, -34], h: 14.5, rotY: 0.2 },
-        { pos: [15, 0, -34], h: 14.5, rotY: -0.2 },
-        { pos: [-30, 0, -22], h: 13.5, rotY: 0.8 },
-        { pos: [30, 0, -22], h: 13.5, rotY: -0.8 },
+    { glb: 'sw_clock_tower_01.glb', placements: [
+        { pos: [-15, 0, -34], h: 14.0, rotY: 0.2 },
+        { pos: [15, 0, -34], h: 14.0, rotY: -0.2 },
+        { pos: [-30, 0, -22], h: 13.0, rotY: 0.8 },
+        { pos: [30, 0, -22], h: 13.0, rotY: -0.8 },
       ], taxCategory: 'modular_towers' },
     { glb: 'zen_machiya_teahouse_3d.glb', placements: [
         { pos: [-16, 0, -10], h: 6.4, rotY: 0.42 },
@@ -7075,7 +7084,7 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [-14, 0, 6], h: 4.2 },
         { pos: [14, 0, 6], h: 4.2 },
       ], taxCategory: 'commercial_shops' },
-    { glb: 'fantasy_stone_arch_3d.glb', placements: [
+    { glb: 'sw_gazebo_01.glb', placements: [
         { pos: [0, 0, -17], h: 8.2, rotY: 0.0 },
       ], taxCategory: 'transit_infra', walkable: true },
     { glb: 'speedway_grandstand_3d.glb', placements: [
