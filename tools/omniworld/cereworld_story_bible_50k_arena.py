@@ -348,10 +348,20 @@ def ends_cleanly(text: str) -> bool:
     return stripped[-1] in ".!?:;" or s.endswith("---")
 
 
+_REPETITION_LOOP_RE = re.compile(r"\b([A-Za-z]{3,})(?:\s+\1){5,}\b", re.I)
+
+
+def has_repetition_loop(text: str) -> bool:
+    return bool(_REPETITION_LOOP_RE.search(str(text or "")))
+
+
 def clean_model_prose(text: str) -> str:
     s = str(text or "")
     s = re.sub(r"<think>.*?</think>", "", s, flags=re.S | re.I)
     s = re.sub(r"^\s*FINAL_ANSWER:\s*", "", s, flags=re.I)
+    m = _REPETITION_LOOP_RE.search(s)
+    if m:
+        s = s[: m.start()].rstrip()
     # Remove any stray CLI spinner artifacts
     lines = [ln for ln in s.splitlines() if ln.strip() not in ("Working...", "Thinking...")]
     return "\n".join(lines).strip()
@@ -383,6 +393,8 @@ def build_mel_request_spec(
         "model": "fusen-local",
         "temperature": temperature,
         "max_tokens": int(max_tokens),
+        "repetition_penalty": 1.07,
+        "presence_penalty": 0.20,
         "chat_template_kwargs": {"enable_thinking": False},
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -1046,6 +1058,12 @@ def run_self_test() -> dict[str, Any]:
         mel_hdrs.get("X-Fusen-Strict-Max-Tokens") == "1"
         and mel_hdrs.get("X-Fusen-Adaptive-Budget") == "0"
         and mel_payload.get("max_tokens") == 6144
+        and float(mel_payload.get("repetition_penalty") or 0.0) >= 1.05
+    )
+    checks["repetition_loop_guard_ok"] = (
+        has_repetition_loop("hello dioramic dioramic dioramic dioramic dioramic dioramic")
+        and not has_repetition_loop("The limestone aqueduct spans the dry river canyon.")
+        and not has_repetition_loop(clean_model_prose("Clean prose. dioramic dioramic dioramic dioramic dioramic dioramic"))
     )
 
     # 3. Continuation guard recovers mid-sentence truncation and hits min_words cleanly
