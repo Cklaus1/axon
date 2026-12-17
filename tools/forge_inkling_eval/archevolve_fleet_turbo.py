@@ -356,6 +356,7 @@ def run_local_worker(
     generations: int = 6,
     min_free_mib: int = 10240,
     timeout_per_domain_s: int = 420,
+    candidate_dir: Path | None = None,
 ) -> list[Path]:
     """Run assigned domain shards sequentially inside a local GPU worker (CUDA_VISIBLE_DEVICES isolated)."""
     out_paths: list[Path] = []
@@ -388,6 +389,10 @@ def run_local_worker(
             "--out-dir", str(dom_dir),
             "--write", "--json",
         ]
+        if candidate_dir is not None and candidate_dir.is_dir():
+            cands = sorted(candidate_dir.glob("*.py"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if cands:
+                cmd.extend(["--candidate-dir", str(candidate_dir)])
         try:
             proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_per_domain_s, check=False)
             island_json = dom_dir / "ARCHEVOLVE_MAP_ELITES.json"
@@ -414,6 +419,7 @@ def run_remote_worker(
     cooldown_s: float = 0.0,
     omp_threads: int = 4,
     timeout_per_domain_s: int = 540,
+    candidate_dir: Path | None = None,
 ) -> list[Path]:
     """Sync code + archive to remote node (`megapc-wsl` or `evo`), run domains with PSU/VRAM guard, pull shards back."""
     out_paths: list[Path] = []
@@ -437,6 +443,26 @@ def run_remote_worker(
         if r_cp.returncode != 0:
             print(f"[{worker_id}] scp to {host} failed, skipping", flush=True)
             return out_paths
+
+        # Optionally sync candidates to remote if candidate_dir provided (prioritize llm_synth_*.py)
+        synced_cands = False
+        if candidate_dir is not None and candidate_dir.is_dir():
+            try:
+                llm_cands = sorted(candidate_dir.glob("llm_synth_*.py"), key=lambda p: p.stat().st_mtime, reverse=True)
+                other_cands = [p for p in sorted(candidate_dir.glob("*.py"), key=lambda p: p.stat().st_mtime, reverse=True) if not p.name.startswith("llm_synth_")]
+                cands = (llm_cands + other_cands)[:24]
+                if cands:
+                    subprocess.run(["ssh", *ssh_opts, host, f"mkdir -p {remote_root}/cands"], capture_output=True, text=True, timeout=10, check=False)
+                    r_cp2 = subprocess.run(
+                        ["scp", "-q", *ssh_opts, *[str(p) for p in cands], f"{host}:{remote_root}/cands/"],
+                        capture_output=True, text=True, timeout=30, check=False,
+                    )
+                    if r_cp2.returncode == 0:
+                        synced_cands = True
+                    else:
+                        print(f"[{worker_id}] scp cands to {host} failed (fail-open)", flush=True)
+            except Exception as exc:
+                print(f"[{worker_id}] cand sync fail-open on {host}: {exc}", flush=True)
     except Exception as exc:
         print(f"[{worker_id}] setup fail-open on {host}: {exc}", flush=True)
         return out_paths
@@ -453,6 +479,7 @@ def run_remote_worker(
                 )
                 eff_device = "cpu"
         r_dom = f"{remote_root}/dom_{dom}"
+        cand_flag = f" --candidate-dir {remote_root}/cands" if synced_cands else ""
         remote_cmd = (
             f"mkdir -p {r_dom} && "
             f"([ -f {remote_root}/ARCHEVOLVE_MAP_ELITES.json ] && cp {remote_root}/ARCHEVOLVE_MAP_ELITES.json {r_dom}/ || true) && "
@@ -460,7 +487,7 @@ def run_remote_worker(
             f"{shlex.quote(python_bin)} {remote_root}/archevolve_code.py "
             f"--device {eff_device} --mode {dom} --generations {int(generations)} "
             f"--budget {int(budget_per_domain)} --steps-s1 30 --steps-s2 60 "
-            f"--include-stage3 --resume --seed 0 --out-dir {r_dom} --write --json >/dev/null"
+            f"--include-stage3 --resume --seed 0 --out-dir {r_dom}{cand_flag} --write --json >/dev/null"
         )
         try:
             proc = subprocess.run(["ssh", *ssh_opts, host, remote_cmd], capture_output=True, text=True, timeout=timeout_per_domain_s, check=False)
@@ -499,6 +526,11 @@ def run_fleet_waves(
     evo_workers: int = 4,
     evo_python: str = DEFAULT_EVO_PYTHON,
     max_wall_s: float = 3600.0,
+    until_exhausted: bool = False,
+    patience_waves: int = 2,
+    min_wins_per_wave: int = 3,
+    llm_synth_every: int = 0,
+    candidate_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run N island-merge waves across all enabled fleet GPUs/nodes, merging after every wave."""
     t_all = time.perf_counter()
@@ -506,11 +538,26 @@ def run_fleet_waves(
     wave_reports: list[dict[str, Any]] = []
     grand_mutants = 0
     grand_wins = 0
+    dry_streak = 0
+    exhausted = False
 
     for w in range(1, max(1, int(waves)) + 1):
-        if time.perf_counter() - t_all >= max_wall_s:
+        if time.perf_counter() - t_all >= max_wall_s or exhausted:
             break
         t_w = time.perf_counter()
+
+        # Optional LLM topology injection before new wave (writes directly into active candidate dir)
+        wave_candidate_dir = candidate_dir
+        if llm_synth_every > 0 and w > 1 and (w - 1) % int(llm_synth_every) == 0:
+            try:
+                from archevolve_llm_topology_synth import run_synthesis_batch
+                rot_domains = [ALL_30_DOMAINS[(w * 13 + i) % len(ALL_30_DOMAINS)] for i in range(3)]
+                synth_out_dir = candidate_dir if candidate_dir is not None else (Path(master_dir) / "archevolve_rem_candidates")
+                run_synthesis_batch(rot_domains, n_per_domain=1, model="cereworld", out_dir=synth_out_dir)
+                wave_candidate_dir = synth_out_dir
+                print(f"[fleet-turbo] wave={w} injected LLM topologies for {rot_domains} into {synth_out_dir}", flush=True)
+            except Exception as exc:
+                print(f"[fleet-turbo] wave={w} LLM synth fail-open: {type(exc).__name__}: {exc}", flush=True)
         worker_specs: list[dict[str, Any]] = []
         for i in range(max(0, int(gpu0_workers))):
             worker_specs.append({"id": f"gpu0_w{i}", "kind": "local", "gpu_index": 0, "weight": 3, "min_free_mib": 10240})
@@ -558,6 +605,7 @@ def run_fleet_waves(
                             run_local_worker, spec["id"], spec["gpu_index"], doms, master_archive, work_dir,
                             budget_per_domain=budget_per_domain, generations=generations,
                             min_free_mib=spec["min_free_mib"],
+                            candidate_dir=wave_candidate_dir,
                         ))
                     else:
                         futs.append(pool.submit(
@@ -566,6 +614,7 @@ def run_fleet_waves(
                             budget_per_domain=budget_per_domain, generations=generations,
                             min_free_mib=spec["min_free_mib"], max_power_w=spec["max_power_w"],
                             cooldown_s=spec["cooldown_s"], omp_threads=spec["omp_threads"],
+                            candidate_dir=wave_candidate_dir,
                         ))
                 for fut in concurrent.futures.as_completed(futs):
                     try:
@@ -581,6 +630,17 @@ def run_fleet_waves(
             wave_reports.append(mrep)
             grand_mutants += int(mrep["mutants_evaluated"])
             grand_wins += int(mrep["new_niche_wins"])
+
+            # Empirical exhaustion stopping check
+            if until_exhausted:
+                if mrep["elites_after"] <= mrep["elites_before"] and mrep["new_niche_wins"] < min_wins_per_wave:
+                    dry_streak += 1
+                    if dry_streak >= patience_waves:
+                        exhausted = True
+                        print(f"[fleet-turbo] EXHAUSTED after wave={w}: dry_streak={dry_streak} >= {patience_waves}", flush=True)
+                else:
+                    dry_streak = 0
+
             print(
                 f"[fleet-turbo] wave={w} MERGED: islands={mrep['islands_merged']} "
                 f"mutants={mrep['mutants_evaluated']} elites={mrep['elites_before']}->{mrep['elites_after']} "
@@ -596,6 +656,8 @@ def run_fleet_waves(
         "grand_mutants_evaluated": grand_mutants,
         "grand_new_niche_wins": grand_wins,
         "total_wall_s": round(time.perf_counter() - t_all, 2),
+        "exhausted": exhausted,
+        "dry_streak": dry_streak,
         "waves": wave_reports,
     }
 
@@ -653,6 +715,15 @@ def run_self_test() -> dict[str, Any]:
         assert (Path(td) / "ARCHEVOLVE_LEADERBOARD.md").is_file()
         assert (Path(td) / "archevolve_rsi_ledger.jsonl").is_file()
 
+    # 4. Assert new parameters exist on run_fleet_waves
+    import inspect
+    sig = inspect.signature(run_fleet_waves)
+    assert "until_exhausted" in sig.parameters
+    assert "patience_waves" in sig.parameters
+    assert "min_wins_per_wave" in sig.parameters
+    assert "llm_synth_every" in sig.parameters
+    assert "candidate_dir" in sig.parameters
+
     return {
         "ok": True,
         "schema": "axon.archevolve_fleet_turbo.selftest/1",
@@ -661,6 +732,7 @@ def run_self_test() -> dict[str, Any]:
             "domain_assignment_30_complete_zero_dups",
             "evo_et_blackout_window_detection",
             "island_merge_max_iso_wrong_acc_rejection_and_atomic_write",
+            "new_params_exist_on_run_fleet_waves",
         ],
     }
 
@@ -684,6 +756,11 @@ def main() -> int:
     ap.add_argument("--evo-python", default=DEFAULT_EVO_PYTHON)
     ap.add_argument("--max-wall-s", type=float, default=3600.0)
     ap.add_argument("--master-dir", default=str(DEFAULT_MASTER_DIR))
+    ap.add_argument("--until-exhausted", action="store_true", help="Stop early when dry_streak >= patience_waves")
+    ap.add_argument("--patience-waves", type=int, default=2, help="Consecutive stagnant waves before exhaustion")
+    ap.add_argument("--min-wins-per-wave", type=int, default=3, help="Minimum new niche wins per wave to reset dry_streak")
+    ap.add_argument("--llm-synth-every", type=int, default=0, help="Inject LLM topologies every N waves (0=disable)")
+    ap.add_argument("--candidate-dir", default=None, help="Optional dir of candidate .py files to pass to archevolve")
     args = ap.parse_args()
 
     if args.self_test:
@@ -708,6 +785,11 @@ def main() -> int:
         evo_workers=args.evo_workers,
         evo_python=args.evo_python,
         max_wall_s=args.max_wall_s,
+        until_exhausted=args.until_exhausted,
+        patience_waves=args.patience_waves,
+        min_wins_per_wave=args.min_wins_per_wave,
+        llm_synth_every=args.llm_synth_every,
+        candidate_dir=Path(args.candidate_dir) if args.candidate_dir else None,
     )
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok") else 1

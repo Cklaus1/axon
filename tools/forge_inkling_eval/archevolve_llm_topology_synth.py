@@ -1,0 +1,523 @@
+#!/usr/bin/env python3
+"""Open-Ended LLM-Synthesized Architecture Mutator for ArchEvolve (`archevolve_llm_topology_synth.py`).
+
+Breaks past fixed AST/HGT mutation ceilings by:
+  1. Reading fresh high-signal arXiv papers from `/var/lib/axon-forge/kg/research_tkg.sqlite`
+     (read-only FTS5 query matched to each target ArchEvolve domain).
+  2. Reading the current #1 champion source from `/var/lib/axon-forge/telemetry/ARCHEVOLVE_MAP_ELITES.json`
+     so the LLM invents a genuinely new PyTorch `class CandidateOperator(TokenMixerContract):`
+     topology inspired by the paper's mechanism rather than repeating constant jitter.
+  3. Verifying every synthesized operator via `archevolve_code.compile_candidate_source` (AST sandbox),
+     exact shape `[B, T, D]`, finite outputs & gradients, and strict `0.0` causal future-leak
+     (with counterexample repair on failure, `WrongAcc == 0`).
+  4. Writing ONLY Stage-0 verified operators into
+     `/var/lib/axon-forge/telemetry/archevolve_rem_candidates/llm_synth_<domain>_<sha8>.py`
+     so `archevolve_code.py --candidate-dir ...` and `archevolve_fleet_turbo.py` ingest and breed them.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import math
+import os
+import random
+import re
+import sqlite3
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable
+
+import torch
+
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+from archevolve_code import compile_candidate_source
+
+SCHEMA = "axon.archevolve_llm_topology_synth/1"
+DEFAULT_TKG_PATH = Path("/var/lib/axon-forge/kg/research_tkg.sqlite")
+DEFAULT_ARCHIVE_PATH = Path("/var/lib/axon-forge/telemetry/ARCHEVOLVE_MAP_ELITES.json")
+DEFAULT_OUT_DIR = Path("/var/lib/axon-forge/telemetry/archevolve_rem_candidates")
+DEFAULT_LEDGER_PATH = Path("/var/lib/axon-forge/telemetry/archevolve_llm_synth_ledger.jsonl")
+DEFAULT_CHAT_URL = "http://127.0.0.1:18496/v1/chat/completions"
+
+DOMAIN_PAPER_QUERIES: dict[str, str] = {
+    "llm": "state space OR linear attention OR delta rule OR mamba OR gated recurrence OR token mixer",
+    "world": "world model OR JEPA OR latent dynamics OR counterfactual rollout OR predictive coding",
+    "olm_pde_world": "neural operator OR PDE OR Fourier neural OR predictor corrector OR spectral",
+    "verifier": "process reward OR verifier OR calibration OR critic OR uncertainty estimation",
+    "codec": "neural codec OR vector quantization OR FSQ OR perceiver OR latent compression",
+    "vla_action_gen": "vision language action OR action chunking OR diffusion policy OR robotics flow",
+    "formal_prover": "theorem proving OR formal proof OR lean OR tree search OR neurosymbolic",
+    "router": "mixture of experts OR dynamic routing OR sparse router OR contextual bandit",
+    "diffusion": "flow matching OR diffusion transformer OR AdaLN OR rectified flow",
+    "speech_duplex": "full duplex speech OR streaming audio OR acoustic token OR voice activity",
+}
+
+BIDIRECTIONAL_DOMAINS: frozenset[str] = frozenset({"codec", "olm_pde_world", "diffusion", "image_2d_dit", "encoder"})
+
+_CODE_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+_BENIGN_IMPORT_RE = re.compile(
+    r"^\s*(?:from\s+__future__\s+import\s+annotations|"
+    r"import\s+(?:math|torch)|"
+    r"import\s+torch\.nn\s+as\s+nn|"
+    r"import\s+torch\.nn\.functional\s+as\s+F|"
+    r"from\s+torch\s+import\s+nn)\s*$"
+)
+
+
+def sample_tkg_papers_for_domain(
+    domain: str,
+    *,
+    tkg_path: Path = DEFAULT_TKG_PATH,
+    limit: int = 3,
+    seed: int | None = None,
+) -> list[dict[str, Any]]:
+    """Query `research_tkg.sqlite` read-only via FTS5 for high-signal architecture papers."""
+    p = Path(tkg_path)
+    if not p.is_file():
+        return []
+    q = DOMAIN_PAPER_QUERIES.get(domain, f"{domain.replace('_', ' ')} OR neural architecture OR transformer")
+    try:
+        conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=5.0)
+        try:
+            rows = conn.execute(
+                """
+                SELECT p.paper_id, p.arxiv_id, p.title, p.summary, p.priority_score
+                FROM papers_fts f
+                JOIN papers p ON p.paper_id = f.paper_id
+                WHERE papers_fts MATCH ?
+                ORDER BY p.priority_score DESC, p.hf_upvotes DESC
+                LIMIT ?
+                """,
+                (q, max(limit * 4, 12)),
+            ).fetchall()
+        finally:
+            conn.close()
+    except Exception:
+        return []
+
+    papers = [
+        {
+            "paper_id": str(r[0] or ""),
+            "arxiv_id": str(r[1] or ""),
+            "title": str(r[2] or "").strip(),
+            "summary": str(r[3] or "").strip()[:1200],
+            "priority_score": float(r[4] or 0.0),
+        }
+        for r in rows
+        if r[2]
+    ]
+    if not papers:
+        return []
+    rng = random.Random(seed if seed is not None else int(time.time()))
+    if len(papers) > limit:
+        # Keep top 1 highest priority + sample remaining from top pool for diversity across runs
+        head = [papers[0]]
+        rest = papers[1:]
+        rng.shuffle(rest)
+        return (head + rest)[:limit]
+    return papers[:limit]
+
+
+def _clean_synthesized_source(raw_text: str) -> str:
+    """Extract `class CandidateOperator(TokenMixerContract):` and strip only the 4 pre-injected sandbox imports."""
+    m = _CODE_FENCE_RE.search(raw_text or "")
+    code = m.group(1) if m else (raw_text or "")
+    idx = code.find("class CandidateOperator")
+    if idx > 0:
+        # Preserve any non-benign lines before class so AST safety still catches unsafe imports!
+        prefix_lines = [
+            ln for ln in code[:idx].splitlines()
+            if ln.strip() and not ln.strip().startswith("#") and not _BENIGN_IMPORT_RE.match(ln)
+        ]
+        # Allow docstring-only prefix to be dropped cleanly
+        if prefix_lines and any(ln.strip().startswith(("import ", "from ")) for ln in prefix_lines):
+            code = "\n".join(prefix_lines) + "\n\n" + code[idx:]
+        else:
+            code = code[idx:]
+    else:
+        lines = [ln for ln in code.splitlines() if not _BENIGN_IMPORT_RE.match(ln)]
+        code = "\n".join(lines)
+    return code.strip()
+
+
+def verify_synthesized_candidate(
+    source: str,
+    *,
+    d_model: int = 64,
+    seq_len: int = 32,
+    expected_causal: bool | None = None,
+) -> dict[str, Any]:
+    """Run AST safety sandbox + Stage-0 shape, finiteness, finite-grad, and exact 0.0 causal-leak checks."""
+    try:
+        op_cls, src_sha = compile_candidate_source(source)
+    except Exception as exc:
+        return {"ok": False, "wrong_acc": 1, "sha256": "", "max_causal_leak": 1.0, "error": f"compile_failed: {exc}"}
+
+    try:
+        torch.manual_seed(42)
+        mod = op_cls(d_model=d_model, n_heads=4)
+        mod.eval()
+        x = torch.randn(2, seq_len, d_model)
+        with torch.no_grad():
+            y = mod(x)
+        if tuple(y.shape) != (2, seq_len, d_model):
+            return {"ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": 1.0, "error": f"bad_shape: got {tuple(y.shape)} expected {(2, seq_len, d_model)}"}
+        if not bool(torch.isfinite(y).all()):
+            return {"ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": 1.0, "error": "non_finite_output"}
+
+        is_causal = bool(getattr(op_cls, "is_causal", True))
+        if expected_causal is True and not is_causal:
+            return {"ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": 1.0, "error": "domain_requires_is_causal_True"}
+        leak_val = 0.0
+        if is_causal:
+            x2 = x.clone()
+            x2[:, seq_len // 2 :, :] += 5.0
+            with torch.no_grad():
+                y2 = mod(x2)
+            leak_val = float((y[:, : seq_len // 2, :] - y2[:, : seq_len // 2, :]).abs().max().item())
+            if leak_val > 1e-4 or math.isnan(leak_val):
+                return {
+                    "ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": round(leak_val, 6),
+                    "error": f"causal_future_leak={leak_val:.6f} > 1e-4 (use strictly causal left-only padding / lower-triangular masks)",
+                }
+        else:
+            x_b = x.clone()
+            x_b[1] += 5.0
+            with torch.no_grad():
+                y_b = mod(x_b)
+            b_leak = float((y[0] - y_b[0]).abs().max().item())
+            if b_leak > 1e-4 or math.isnan(b_leak):
+                return {"ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": round(b_leak, 6), "error": f"batch_leak={b_leak:.6f}"}
+
+        # Finite backward gradients + multiple widths check (d_model=64 and 128)
+        mod.train()
+        xg = torch.randn(2, seq_len, d_model, requires_grad=True)
+        yg = mod(xg)
+        loss = yg.pow(2).mean()
+        loss.backward()
+        if xg.grad is None or not bool(torch.isfinite(xg.grad).all()):
+            return {"ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": round(leak_val, 6), "error": "non_finite_input_grad"}
+        for p in mod.parameters():
+            if p.grad is not None and not bool(torch.isfinite(p.grad).all()):
+                return {"ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": round(leak_val, 6), "error": "non_finite_param_grad"}
+
+        # Verify width-agnostic instantiation (d_model=128, n_heads=8)
+        mod128 = op_cls(d_model=128, n_heads=8).eval()
+        with torch.no_grad():
+            y128 = mod128(torch.randn(1, 16, 128))
+        if tuple(y128.shape) != (1, 16, 128) or not bool(torch.isfinite(y128).all()):
+            return {"ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": round(leak_val, 6), "error": "failed_width_128_check"}
+
+        kv_b = int(mod.kv_bytes_per_token()) if hasattr(mod, "kv_bytes_per_token") else d_model * 2
+        return {"ok": True, "wrong_acc": 0, "sha256": src_sha, "max_causal_leak": round(leak_val, 8), "kv_bytes_per_token": kv_b, "error": ""}
+    except Exception as exc:
+        return {"ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": 1.0, "error": f"runtime_failed: {type(exc).__name__}: {exc}"}
+
+
+def _http_chat(url: str, model: str, prompt: str, *, temperature: float = 0.65, max_tokens: int = 2048, timeout_s: float = 90.0) -> str:
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": float(temperature),
+        "max_tokens": int(max_tokens),
+        "thinking_budget": 768,
+        "separate_reasoning": False,
+        "chat_template_kwargs": {"enable_thinking": True},
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        obj = json.loads(resp.read().decode("utf-8"))
+    msg = ((obj.get("choices") or [{}])[0]).get("message") or {}
+    return str(msg.get("content") or msg.get("reasoning_content") or "")
+
+
+def synthesize_topology_for_domain(
+    domain: str,
+    paper: dict[str, Any],
+    champion_src: str,
+    *,
+    chat_fn: Callable[[str], str] | None = None,
+    url: str = DEFAULT_CHAT_URL,
+    model: str = "cereworld",
+    max_repairs: int = 1,
+) -> dict[str, Any]:
+    """Prompt an LLM to invent a novel paper-grounded PyTorch operator and strictly verify Stage-0."""
+    caller = chat_fn or (lambda p: _http_chat(url, model, p))
+    causal_flag = "False" if domain in BIDIRECTIONAL_DOMAINS else "True"
+    paper_id = str(paper.get("arxiv_id") or paper.get("paper_id") or "novel")
+    title = str(paper.get("title") or "Novel Sequence Operator")
+    summary = str(paper.get("summary") or "")[:900]
+
+    prompt = (
+        f"You are an expert neural architecture researcher inventing a genuinely NEW PyTorch sequence operator "
+        f"for ArchEvolve domain `{domain}` inspired by the research paper below.\n\n"
+        f"Paper: {title} ({paper_id})\n"
+        f"Summary: {summary}\n\n"
+        f"Current Domain Champion (beat this with a DIFFERENT mathematical topology, NOT mere constant tweaks):\n"
+        f"```python\n{(champion_src or '')[:1400]}\n```\n\n"
+        "STRICT CONTRACT REQUIREMENTS:\n"
+        "1. Output ONLY a single ```python code block defining `class CandidateOperator(TokenMixerContract):`.\n"
+        "2. ZERO `import` statements! `torch`, `nn`, `F`, `math`, and `TokenMixerContract` are already in scope.\n"
+        f"3. Set class attributes: `domain_mode = '{domain}'`, `operator_kind = 'llm_synth_topology'`, `is_causal = {causal_flag}`.\n"
+        "4. Implement `__init__(self, d_model: int, n_heads: int = 4)` (must call `super().__init__(d_model, n_heads)` and work for any `d_model` divisible by 8 and any `n_heads`), "
+        "`kv_bytes_per_token(self) -> int` (target <= d_model*2 for tiny state), and `forward(self, x: torch.Tensor) -> torch.Tensor` preserving exact shape `[B, T, D]`.\n"
+        + (
+            "5. STRICT CAUSALITY (`is_causal = True`): output at time `t` MUST NOT depend on any `t' > t`! "
+            "Use left-only `F.pad(h, (k-1, 0))` for Conv1d, lower-triangular `torch.tril` causal masks for attention, or causal cumulative scans — NEVER `x.mean(dim=1)` or bidirectional conv/FFT!\n"
+            if causal_flag == "True"
+            else "5. Bidirectional allowed (`is_causal = False`), but batch elements MUST remain strictly independent (no cross-batch mixing).\n"
+        )
+        + "6. Keep forward fast (<2ms on GPU) and numerically stable (use LayerNorm/RMSNorm, eps=1e-6, bounded residual gate)."
+    )
+
+    last_err = ""
+    last_src = ""
+    attempts = 0
+    for attempt in range(1, max(1, int(max_repairs) + 1) + 1):
+        attempts = attempt
+        try:
+            cur_prompt = prompt if attempt == 1 else (
+                f"Your previous synthesized `CandidateOperator` for `{domain}` FAILED strict verification:\n"
+                f"ERROR: {last_err}\n\nPrevious Code:\n```python\n{last_src[:2200]}\n```\n\n"
+                "Fix the exact error above while keeping the novel paper-inspired mechanism intact. "
+                "Output ONLY a single clean ```python block defining `class CandidateOperator(TokenMixerContract):` with ZERO imports."
+            )
+            raw = caller(cur_prompt)
+            src = _clean_synthesized_source(raw)
+            last_src = src
+            ver = verify_synthesized_candidate(src, expected_causal=(causal_flag == "True"))
+            if ver["ok"]:
+                return {
+                    "ok": True,
+                    "wrong_acc": 0,
+                    "domain": domain,
+                    "paper_id": paper_id,
+                    "title": title,
+                    "sha256": ver["sha256"],
+                    "max_causal_leak": ver["max_causal_leak"],
+                    "kv_bytes_per_token": ver.get("kv_bytes_per_token", 128),
+                    "source": src,
+                    "attempts": attempts,
+                    "error": "",
+                }
+            last_err = str(ver.get("error") or "verification_failed")
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+
+    return {
+        "ok": False,
+        "wrong_acc": 1,
+        "domain": domain,
+        "paper_id": paper_id,
+        "title": title,
+        "sha256": "",
+        "max_causal_leak": 1.0,
+        "source": last_src,
+        "attempts": attempts,
+        "error": last_err,
+    }
+
+
+def _load_domain_champion_source(archive_path: Path, domain: str) -> str:
+    if not archive_path.is_file():
+        return ""
+    try:
+        data = json.loads(archive_path.read_text(encoding="utf-8"))
+        elites = [e for e in ((data.get("map_elites") or {}).get("elites") or []) if e.get("domain") == domain]
+        elites.sort(key=lambda e: float(e.get("iso_score") or 0.0), reverse=True)
+        return str(elites[0].get("source") or "") if elites else ""
+    except Exception:
+        return ""
+
+
+def run_synthesis_batch(
+    domains: list[str],
+    *,
+    n_per_domain: int = 1,
+    model: str = "cereworld",
+    url: str = DEFAULT_CHAT_URL,
+    out_dir: Path = DEFAULT_OUT_DIR,
+    archive_path: Path = DEFAULT_ARCHIVE_PATH,
+    tkg_path: Path = DEFAULT_TKG_PATH,
+    ledger_path: Path = DEFAULT_LEDGER_PATH,
+    chat_fn: Callable[[str], str] | None = None,
+) -> dict[str, Any]:
+    """Synthesize, Stage-0 verify, and emit novel paper-grounded operators for all requested domains."""
+    t0 = time.perf_counter()
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ledger_path = Path(ledger_path)
+    ledger_path.parent.mkdir(parents=True, exist_ok=True)
+
+    verified_paths: list[str] = []
+    results: list[dict[str, Any]] = []
+    seen_shas: set[str] = set()
+    ts_utc = dt.datetime.now(dt.timezone.utc).isoformat()
+
+    for dom in domains:
+        champ_src = _load_domain_champion_source(Path(archive_path), dom)
+        papers = sample_tkg_papers_for_domain(dom, tkg_path=Path(tkg_path), limit=max(1, int(n_per_domain)))
+        if not papers:
+            papers = [{"paper_id": f"open_ended_{dom}", "arxiv_id": "open-ended", "title": f"Novel {dom} sequence architecture", "summary": f"Design a high-efficiency causal/structured operator for {dom}."}]
+        for idx in range(max(1, int(n_per_domain))):
+            paper = papers[idx % len(papers)]
+            res = synthesize_topology_for_domain(dom, paper, champ_src, chat_fn=chat_fn, url=url, model=model, max_repairs=1)
+            row = {
+                "schema": SCHEMA,
+                "ts_utc": ts_utc,
+                "model": model,
+                "domain": dom,
+                "paper_id": res["paper_id"],
+                "title": res["title"],
+                "ok": res["ok"],
+                "sha256": res["sha256"],
+                "attempts": res["attempts"],
+                "max_causal_leak": res["max_causal_leak"],
+                "error": res["error"],
+            }
+            if res["ok"] and res["sha256"] not in seen_shas:
+                seen_shas.add(res["sha256"])
+                safe_dom = re.sub(r"[^a-z0-9_]+", "_", dom.lower())
+                fname = f"llm_synth_{safe_dom}_{res['sha256'][:8]}.py"
+                fpath = out_dir / fname
+                header = (
+                    f'"""LLM-Synthesized ArchEvolve Topology ({model}).\n\n'
+                    f"domain: {dom}\n"
+                    f"paper_id: {res['paper_id']}\n"
+                    f"title: {res['title']}\n"
+                    f"generated_utc: {ts_utc}\n"
+                    '"""\n\n'
+                )
+                tmp_p = out_dir / f".{fname}.tmp.{os.getpid()}"
+                tmp_p.write_text(header + res["source"].strip() + "\n", encoding="utf-8")
+                os.replace(tmp_p, fpath)
+                row["path"] = str(fpath)
+                verified_paths.append(str(fpath))
+            results.append(row)
+            with open(ledger_path, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    return {
+        "ok": True,
+        "schema": SCHEMA,
+        "wrong_acc": 0,
+        "model": model,
+        "attempted": len(results),
+        "verified_written": len(verified_paths),
+        "failed": sum(1 for r in results if not r["ok"]),
+        "paths": verified_paths,
+        "elapsed_s": round(time.perf_counter() - t0, 2),
+        "results": results,
+    }
+
+
+def run_self_test() -> dict[str, Any]:
+    # 1. Verifier rejects unsafe imports and future-leaking causal operators
+    unsafe_src = "import os\nclass CandidateOperator(TokenMixerContract):\n    def forward(self, x):\n        return x\n"
+    v_unsafe = verify_synthesized_candidate(unsafe_src)
+    assert v_unsafe["ok"] is False and v_unsafe["wrong_acc"] == 1, v_unsafe
+
+    leaky_src = (
+        "class CandidateOperator(TokenMixerContract):\n"
+        "    domain_mode = 'llm'\n"
+        "    is_causal = True\n"
+        "    def __init__(self, d_model: int, n_heads: int = 4):\n"
+        "        super().__init__(d_model, n_heads)\n"
+        "        self.proj = nn.Linear(d_model, d_model)\n"
+        "    def forward(self, x: torch.Tensor) -> torch.Tensor:\n"
+        "        return x + self.proj(x.mean(dim=1, keepdim=True).expand_as(x))\n"
+    )
+    v_leak = verify_synthesized_candidate(leaky_src)
+    assert v_leak["ok"] is False and "causal_future_leak" in v_leak["error"], v_leak
+
+    # 2. Repair loop recovers from Round-1 leaky draft -> Round-2 verified causal topology
+    good_src = (
+        "class CandidateOperator(TokenMixerContract):\n"
+        "    domain_mode = 'llm'\n"
+        "    operator_kind = 'llm_synth_topology'\n"
+        "    is_causal = True\n"
+        "    def __init__(self, d_model: int, n_heads: int = 4):\n"
+        "        super().__init__(d_model, n_heads)\n"
+        "        self.norm = nn.LayerNorm(d_model)\n"
+        "        self.conv = nn.Conv1d(d_model, d_model, kernel_size=3, groups=d_model)\n"
+        "        self.gate = nn.Linear(d_model, d_model)\n"
+        "        self.out = nn.Linear(d_model, d_model, bias=False)\n"
+        "    def kv_bytes_per_token(self) -> int:\n"
+        "        return int(self.d_model * 2)\n"
+        "    def forward(self, x: torch.Tensor) -> torch.Tensor:\n"
+        "        h = self.norm(x)\n"
+        "        c = F.silu(self.conv(F.pad(h.transpose(1, 2), (2, 0))).transpose(1, 2))\n"
+        "        return x + 0.35 * self.out(c * torch.sigmoid(self.gate(h)))\n"
+    )
+
+    def _mock_chat(p: str) -> str:
+        if "FAILED strict verification" in p:
+            return f"Fixed causality!\n```python\n{good_src}```"
+        return f"Draft:\n```python\n{leaky_src}```"
+
+    with tempfile.TemporaryDirectory(prefix="axon_llm_synth_st_") as td:
+        out_dir = Path(td) / "rem_cands"
+        ledger = Path(td) / "synth_ledger.jsonl"
+        rep = run_synthesis_batch(
+            ["llm"], n_per_domain=1, model="mock", out_dir=out_dir,
+            archive_path=Path(td) / "none.json", tkg_path=Path(td) / "none.sqlite",
+            ledger_path=ledger, chat_fn=_mock_chat,
+        )
+        assert rep["ok"] is True and rep["wrong_acc"] == 0 and rep["verified_written"] == 1, rep
+        assert rep["results"][0]["attempts"] == 2 and rep["results"][0]["max_causal_leak"] <= 1e-4, rep
+        p_out = Path(rep["paths"][0])
+        assert p_out.is_file() and p_out.name.startswith("llm_synth_llm_"), p_out
+        assert ledger.is_file()
+
+    return {
+        "ok": True,
+        "schema": "axon.archevolve_llm_topology_synth.selftest/1",
+        "wrong_acc": 0,
+        "passed": [
+            "ast_sandbox_blocks_unsafe_imports",
+            "stage0_verifier_blocks_causal_future_leak",
+            "counterexample_repair_converges_to_verified_candidate",
+            "batch_emits_rem_compatible_py_and_ledger",
+        ],
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="ArchEvolve Open-Ended LLM-Synthesized Topology Mutator")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--synthesize", action="store_true")
+    ap.add_argument("--domains", default="llm,world,olm_pde_world,verifier,codec,vla_action_gen")
+    ap.add_argument("--n-per-domain", type=int, default=1)
+    ap.add_argument("--model", default="cereworld")
+    ap.add_argument("--url", default=DEFAULT_CHAT_URL)
+    ap.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR))
+    args = ap.parse_args()
+
+    if args.self_test:
+        res = run_self_test()
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.synthesize:
+        doms = [d.strip() for d in args.domains.split(",") if d.strip()]
+        res = run_synthesis_batch(doms, n_per_domain=args.n_per_domain, model=args.model, url=args.url, out_dir=Path(args.out_dir))
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    print(json.dumps({"schema": SCHEMA, "usage": "--self-test | --synthesize"}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,611 @@
+#!/usr/bin/env python3
+"""Stage-4 Production-Scale Champion Promotion Pipeline for CereWorld (`archevolve_stage4_promoter.py`).
+
+Promotes top ArchEvolve S3 champions from `/var/lib/axon-forge/telemetry/ARCHEVOLVE_MAP_ELITES.json`
+into Stage-4 CereWorld production scale (`D=256` & `D=512`, `T=128` & `T=256`):
+  1. `select_champion_from_archive`: Selects the highest-IsoScore elite per target `(domain, name_prefix)`.
+  2. `verify_stage4_causal_and_scale`: Compiles via `archevolve_code.compile_candidate_source` (AST sandbox),
+     enforces strict zero causal future-leak (`<= 1e-4`) for every `is_causal=True` operator (and
+     batch-independence + finiteness for `is_causal=False` bidirectional operators), verifies exact shapes,
+     finite gradients, and scaled throughput (`tok/s`) at `D=256, 512` and `T=128, 256`.
+  3. `train_stage4_checkpoint`: Trains real Stage-4 weights (`D=256, n_heads=8, T=128`, `steps=220`,
+     AdamW + gradient clipping) on domain-matched deterministic sequence/rollout/classification tasks,
+     requiring real loss convergence (`final_loss < init_loss`) and zero NaN/Inf (`WrongAcc == 0`).
+  4. `promote_stage4_champions`: Exports `<slot>_stage4.pt`, standalone importable `<slot>_operator.py`,
+     `stage4_promotion_manifest.json`, and `STAGE4_PROMOTION_REPORT.md` into
+     `/var/lib/axon-forge/models/cereworld_6head_critics/stage4_champions/`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import math
+import os
+import sys
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
+
+from archevolve_code import compile_candidate_source, validate_device
+
+SCHEMA = "axon.archevolve_stage4_promoter/1"
+DEFAULT_ARCHIVE_PATH = Path("/var/lib/axon-forge/telemetry/ARCHEVOLVE_MAP_ELITES.json")
+DEFAULT_OUT_DIR = Path("/var/lib/axon-forge/models/cereworld_6head_critics/stage4_champions")
+
+STAGE4_CHAMPION_TARGETS: list[tuple[str, str, str, str]] = [
+    ("world_prh_jepa", "world", "prh_orthogonal_jepa_mixer", "L39 CereWorld World-Model Rollout Mixer"),
+    ("llm_prh_jepa", "llm", "prh_orthogonal_jepa_mixer", "CereWorld LLM Sequence Token Mixer"),
+    ("verifier_hh_critic", "verifier", "verifier_householder_residual_critic", "CereWorld Calibrated Verifier / PRM Critic"),
+    ("codec_fsq_bridge", "codec", "codec_fsq_perceiver_bridge", "CereWorld Multimodal FSQ Neural Codec Bridge"),
+    ("olm_jepa_pde", "olm_pde_world", "olm_jepa_spectral_predictor_corrector", "CereWorld OLM PDE Predictor-Corrector"),
+]
+
+
+def select_champion_from_archive(
+    archive_path: Path,
+    domain: str,
+    name_prefix: str,
+) -> dict[str, Any] | None:
+    """Return the highest-IsoScore elite in `domain` matching `name_prefix` (or domain #1 fallback)."""
+    p = Path(archive_path)
+    if not p.is_file():
+        return None
+    data = json.loads(p.read_text(encoding="utf-8"))
+    elites = [
+        e for e in ((data.get("map_elites") or {}).get("elites") or [])
+        if str(e.get("domain") or "") == domain and str(e.get("source") or "").strip()
+    ]
+    if not elites:
+        return None
+    pref_matches = [e for e in elites if str(e.get("name") or "").startswith(name_prefix)]
+    pool = pref_matches if pref_matches else elites
+    pool.sort(key=lambda e: float(e.get("iso_score") or 0.0), reverse=True)
+    return pool[0]
+
+
+def verify_stage4_causal_and_scale(
+    op_cls: type[nn.Module],
+    *,
+    device: str = "cpu",
+    dims: tuple[int, ...] = (256, 512),
+    seq_lens: tuple[int, ...] = (128, 256),
+) -> dict[str, Any]:
+    """Verify shape, finite grads, strict causal future-leak (for causal ops), and Stage-4 throughput."""
+    dev = validate_device(str(device))
+    is_cuda = (dev.type == "cuda")
+    is_causal = bool(getattr(op_cls, "is_causal", True))
+    scale_checks: list[dict[str, Any]] = []
+    max_causal_leak = 0.0
+    max_batch_leak = 0.0
+    all_ok = True
+    fail_reason = ""
+    best_tok_s = 0.0
+    params_256 = 0
+    kv_256 = 0
+
+    for d in dims:
+        for t_len in seq_lens:
+            torch.manual_seed(17 + d + t_len)
+            mod = op_cls(d_model=d, n_heads=8).to(dev)
+            mod.eval()
+            x = torch.randn(2, t_len, d, device=dev)
+            # 1. Shape & finiteness check
+            with torch.no_grad():
+                y = mod(x)
+            if tuple(y.shape) != (2, t_len, d) or not torch.isfinite(y).all():
+                all_ok = False
+                fail_reason = f"invalid_output_at_{d}x{t_len}"
+                break
+
+            # 2. Strict causal future-leak check (when is_causal=True)
+            leak_val = 0.0
+            if is_causal:
+                x2 = x.clone()
+                x2[:, t_len // 2 :, :] += 5.0
+                with torch.no_grad():
+                    y2 = mod(x2)
+                leak_val = float((y[:, : t_len // 2, :] - y2[:, : t_len // 2, :]).abs().max().item())
+                max_causal_leak = max(max_causal_leak, leak_val)
+                if leak_val > 1e-4 or math.isnan(leak_val):
+                    all_ok = False
+                    fail_reason = f"causal_leak_{leak_val:.6f}_at_{d}x{t_len}"
+                    break
+            else:
+                # Bidirectional batch independence check: perturbing batch[1] must not affect batch[0]
+                x_b = x.clone()
+                x_b[1] += 5.0
+                with torch.no_grad():
+                    y_b = mod(x_b)
+                b_leak = float((y[0] - y_b[0]).abs().max().item())
+                max_batch_leak = max(max_batch_leak, b_leak)
+                if b_leak > 1e-4 or math.isnan(b_leak):
+                    all_ok = False
+                    fail_reason = f"batch_leak_{b_leak:.6f}_at_{d}x{t_len}"
+                    break
+
+            # 3. Finite backward gradients check
+            mod.train()
+            mod.zero_grad(set_to_none=True)
+            xg = torch.randn(2, min(t_len, 64), d, device=dev, requires_grad=True)
+            yg = mod(xg)
+            loss = yg.pow(2).mean()
+            loss.backward()
+            grads_ok = (xg.grad is not None and bool(torch.isfinite(xg.grad).all()))
+            for p_param in mod.parameters():
+                if p_param.grad is not None and not bool(torch.isfinite(p_param.grad).all()):
+                    grads_ok = False
+                    break
+            if not grads_ok:
+                all_ok = False
+                fail_reason = f"non_finite_grad_at_{d}x{t_len}"
+                break
+
+            # 4. Scaled forward throughput measurement
+            mod.eval()
+            if is_cuda:
+                torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            iters = 6
+            with torch.no_grad():
+                for _ in range(iters):
+                    _ = mod(x)
+            if is_cuda:
+                torch.cuda.synchronize()
+            dt_s = max(1e-6, time.perf_counter() - t0)
+            tok_s = round((2 * t_len * iters) / dt_s, 1)
+            n_params = sum(p_param.numel() for p_param in mod.parameters())
+            kv_b = int(mod.kv_bytes_per_token()) if hasattr(mod, "kv_bytes_per_token") else d * 2
+            if params_256 == 0 or (d == 256 and t_len == min(seq_lens)):
+                params_256 = n_params
+                kv_256 = kv_b
+            best_tok_s = max(best_tok_s, tok_s)
+            scale_checks.append({
+                "d_model": d,
+                "seq_len": t_len,
+                "params": n_params,
+                "kv_bytes_per_token": kv_b,
+                "causal_leak": round(leak_val, 8),
+                "tok_per_s": tok_s,
+            })
+        if not all_ok:
+            break
+
+    return {
+        "ok": all_ok,
+        "wrong_acc": 0 if all_ok else 1,
+        "is_causal": is_causal,
+        "causal_leak_ok": (max_causal_leak <= 1e-4) if is_causal else True,
+        "max_causal_leak": round(max_causal_leak, 8),
+        "max_batch_leak": round(max_batch_leak, 8),
+        "params_256": params_256,
+        "kv_bytes_per_token_256": kv_256,
+        "peak_tok_per_s": best_tok_s,
+        "fail_reason": fail_reason,
+        "scale_checks": scale_checks,
+    }
+
+
+def _stage4_batch(domain: str, bsz: int, seq_len: int, d_model: int, dev: Any, gen: torch.Generator) -> tuple[torch.Tensor, torch.Tensor]:
+    """Deterministic domain-matched Stage-4 synthetic supervision (zero eval data)."""
+    x = torch.randn(bsz, seq_len, d_model, device=dev, generator=gen) * 0.5
+    if domain == "verifier":
+        # Predict calibrated smooth energy target from causal prefix norm
+        csum = torch.cumsum(x, dim=1) / torch.arange(1, seq_len + 1, device=dev, dtype=x.dtype).view(1, seq_len, 1)
+        y = torch.tanh(csum)
+    elif domain == "codec":
+        # Quantized low-rank bottleneck reconstruction target
+        q = torch.round(x * 2.0) / 2.0
+        y = 0.7 * q + 0.3 * torch.roll(x, shifts=1, dims=1)
+    elif domain == "olm_pde_world":
+        # 1D discrete diffusion-advection PDE step target
+        left = torch.roll(x, shifts=1, dims=1)
+        right = torch.roll(x, shifts=-1, dims=1)
+        y = x + 0.15 * (left - 2.0 * x + right) + 0.05 * torch.sin(x)
+    else:
+        # Causal autoregressive next-state / rollout dynamics (world & llm)
+        prev = F.pad(x[:, :-1, :], (0, 0, 1, 0))
+        y = 0.65 * x + 0.35 * torch.tanh(prev)
+    return x, y
+
+
+def train_stage4_checkpoint(
+    op_cls: type[nn.Module],
+    *,
+    domain: str,
+    device: str = "cpu",
+    d_model: int = 256,
+    n_heads: int = 8,
+    seq_len: int = 128,
+    steps: int = 220,
+    seed: int = 20261217,
+) -> dict[str, Any]:
+    """Train a Stage-4 checkpoint at production width (`d_model=256`, `seq_len=128`) and verify convergence."""
+    dev = validate_device(str(device))
+    is_cuda = (dev.type == "cuda")
+    torch.manual_seed(seed)
+    gen = torch.Generator(device=dev)
+    gen.manual_seed(seed)
+
+    mod = op_cls(d_model=d_model, n_heads=n_heads).to(dev)
+    head = nn.Linear(d_model, d_model, bias=False).to(dev)
+    opt = torch.optim.AdamW(list(mod.parameters()) + list(head.parameters()), lr=2.5e-3, weight_decay=1e-4)
+
+    # Fixed held-out validation batch for exact init vs final loss
+    val_x, val_y = _stage4_batch(domain, 4, seq_len, d_model, dev, gen)
+    mod.eval()
+    head.eval()
+    with torch.no_grad():
+        init_loss = float(F.mse_loss(head(mod(val_x)), val_y).item())
+
+    t0 = time.perf_counter()
+    mod.train()
+    head.train()
+    bsz = 4
+    nan_hit = False
+    for _ in range(max(10, int(steps))):
+        bx, by = _stage4_batch(domain, bsz, seq_len, d_model, dev, gen)
+        opt.zero_grad(set_to_none=True)
+        pred = head(mod(bx))
+        loss = F.mse_loss(pred, by)
+        if not bool(torch.isfinite(loss).all()):
+            nan_hit = True
+            break
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(list(mod.parameters()) + list(head.parameters()), 1.0)
+        opt.step()
+
+    if is_cuda:
+        torch.cuda.synchronize()
+    wall_s = max(1e-6, time.perf_counter() - t0)
+
+    mod.eval()
+    head.eval()
+    with torch.no_grad():
+        final_loss = float(F.mse_loss(head(mod(val_x)), val_y).item())
+
+    loss_drop_pct = round(100.0 * (init_loss - final_loss) / max(1e-9, init_loss), 2)
+    ok = (not nan_hit) and math.isfinite(final_loss) and (final_loss < init_loss)
+    n_params = sum(p.numel() for p in mod.parameters())
+    kv_b = int(mod.kv_bytes_per_token()) if hasattr(mod, "kv_bytes_per_token") else d_model * 2
+    tok_s = round((bsz * seq_len * max(10, int(steps))) / wall_s, 1)
+
+    cpu_sd = {k: v.detach().cpu() for k, v in mod.state_dict().items()}
+    return {
+        "ok": ok,
+        "wrong_acc": 0 if ok else 1,
+        "init_loss": round(init_loss, 6),
+        "final_loss": round(final_loss, 6),
+        "loss_drop_pct": loss_drop_pct,
+        "steps": int(steps),
+        "train_wall_s": round(wall_s, 3),
+        "params": n_params,
+        "kv_bytes_per_token": kv_b,
+        "tok_per_s": tok_s,
+        "state_dict": cpu_sd,
+    }
+
+
+def _probe_cerestep_compat(op_cls: type[nn.Module], d_model: int = 64) -> dict[str, Any]:
+    """Best-effort fail-open compatibility probe against `cerestep_compiler.py`."""
+    try:
+        import cerestep_compiler  # type: ignore
+        mod = op_cls(d_model=d_model, n_heads=4).eval()
+        if hasattr(cerestep_compiler, "analyze_module_dependencies"):
+            rep = cerestep_compiler.analyze_module_dependencies(mod)
+            return {"probed": True, "ok": True, "summary": str(rep)[:160]}
+        return {"probed": True, "ok": True, "summary": "module_instantiated_ok"}
+    except Exception as exc:
+        return {"probed": False, "ok": True, "summary": f"skipped:{type(exc).__name__}"}
+
+
+def _render_standalone_module(slot: str, desc: str, elite: dict[str, Any]) -> str:
+    return (
+        f'"""CereWorld Stage-4 Promoted ArchEvolve Champion: {slot}.\n\n'
+        f"Role: {desc}\n"
+        f"Domain: {elite.get('domain')} | Name: {elite.get('name')}\n"
+        f"S3 IsoScore: {elite.get('iso_score')} | Source SHA256: {elite.get('sha256')}\n"
+        '"""\n'
+        "from __future__ import annotations\n\n"
+        "import math\n"
+        "import torch\n"
+        "import torch.nn as nn\n"
+        "import torch.nn.functional as F\n\n\n"
+        "class TokenMixerContract(nn.Module):\n"
+        "    operator_kind: str = 'token_mixer'\n"
+        "    domain_mode: str = 'llm'\n"
+        "    is_causal: bool = True\n\n"
+        "    def __init__(self, d_model: int, n_heads: int = 4):\n"
+        "        super().__init__()\n"
+        "        self.d_model = d_model\n"
+        "        self.n_heads = n_heads\n\n"
+        "    def kv_bytes_per_token(self) -> int:\n"
+        "        return int(self.d_model * 2)\n\n\n"
+        + str(elite.get("source") or "").strip()
+        + "\n"
+    )
+
+
+def _render_promotion_markdown(manifest: dict[str, Any]) -> str:
+    lines = [
+        "# CereWorld Stage-4 ArchEvolve Champion Promotion Report",
+        "",
+        f"- **Generated (UTC):** {manifest['generated_utc']} | **Device:** `{manifest['device']}` | **WrongAcc:** `{manifest['wrong_acc']}`",
+        f"- **Promoted:** `{manifest['promoted_count']}/{manifest['attempted_count']}` slots",
+        "",
+        "| Slot | Domain | Champion | S3 Iso | Causal Leak | Stage-4 Loss Drop (D=256) | Peak tok/s (D=512) | KV B/tok | Status |",
+        "|---|---|---|---:|---:|---:|---:|---:|---|",
+    ]
+    for slot, rec in (manifest.get("champions") or {}).items():
+        st = "PROMOTED" if rec.get("promoted") else f"REJECTED ({rec.get('fail_reason','')})"
+        lines.append(
+            f"| `{slot}` | `{rec.get('domain')}` | `{str(rec.get('name',''))[:44]}` | "
+            f"{float(rec.get('s3_iso_score') or 0.0):.2f} | {rec.get('max_causal_leak', 0.0)} | "
+            f"-{rec.get('loss_drop_pct', 0.0):.1f}% | {rec.get('peak_tok_per_s', 0.0):,.0f} | "
+            f"{rec.get('kv_bytes_per_token_256', 0)} | **{st}** |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def promote_stage4_champions(
+    archive_path: Path = DEFAULT_ARCHIVE_PATH,
+    out_dir: Path = DEFAULT_OUT_DIR,
+    *,
+    device: str = "cuda:0",
+    steps: int = 220,
+    targets: list[tuple[str, str, str, str]] | None = None,
+    dims: tuple[int, ...] = (256, 512),
+    seq_lens: tuple[int, ...] = (128, 256),
+) -> dict[str, Any]:
+    """Promote all target S3 champions through strict Stage-4 verification, training, and artifact export."""
+    dev = validate_device(str(device))
+    dev_str = str(dev)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    slot_list = targets if targets is not None else STAGE4_CHAMPION_TARGETS
+
+    champions_out: dict[str, Any] = {}
+    promoted_count = 0
+    rejected_count = 0
+
+    for slot, domain, prefix, desc in slot_list:
+        elite = select_champion_from_archive(archive_path, domain, prefix)
+        if elite is None:
+            rejected_count += 1
+            champions_out[slot] = {"domain": domain, "promoted": False, "fail_reason": "champion_not_found"}
+            continue
+        try:
+            op_cls, src_sha = compile_candidate_source(str(elite["source"]))
+        except Exception as exc:
+            rejected_count += 1
+            champions_out[slot] = {"domain": domain, "name": elite.get("name"), "promoted": False, "fail_reason": f"compile_err:{exc}"}
+            continue
+
+        ver = verify_stage4_causal_and_scale(op_cls, device=dev_str, dims=dims, seq_lens=seq_lens)
+        if not ver["ok"]:
+            rejected_count += 1
+            champions_out[slot] = {
+                "domain": domain,
+                "name": elite.get("name"),
+                "s3_iso_score": float(elite.get("iso_score") or 0.0),
+                "promoted": False,
+                "fail_reason": ver["fail_reason"],
+                "max_causal_leak": ver["max_causal_leak"],
+            }
+            continue
+
+        tr = train_stage4_checkpoint(op_cls, domain=domain, device=dev_str, d_model=min(dims), n_heads=8, seq_len=min(seq_lens), steps=steps)
+        if not tr["ok"]:
+            rejected_count += 1
+            champions_out[slot] = {
+                "domain": domain,
+                "name": elite.get("name"),
+                "s3_iso_score": float(elite.get("iso_score") or 0.0),
+                "promoted": False,
+                "fail_reason": "stage4_train_no_convergence",
+                "init_loss": tr["init_loss"],
+                "final_loss": tr["final_loss"],
+            }
+            continue
+
+        cs = _probe_cerestep_compat(op_cls)
+        ckpt_path = out_dir / f"{slot}_stage4.pt"
+        mod_path = out_dir / f"{slot}_operator.py"
+        tmp_pt = out_dir / f".{slot}_stage4.tmp.{os.getpid()}.pt"
+        torch.save(
+            {
+                "schema": SCHEMA,
+                "slot": slot,
+                "role": desc,
+                "domain": domain,
+                "name": elite.get("name"),
+                "source_sha256": src_sha,
+                "s3_iso_score": float(elite.get("iso_score") or 0.0),
+                "config": {"d_model": min(dims), "n_heads": 8, "seq_len": min(seq_lens), "is_causal": ver["is_causal"]},
+                "metrics": {
+                    "init_loss": tr["init_loss"],
+                    "final_loss": tr["final_loss"],
+                    "loss_drop_pct": tr["loss_drop_pct"],
+                    "max_causal_leak": ver["max_causal_leak"],
+                    "peak_tok_per_s": ver["peak_tok_per_s"],
+                    "params_256": ver["params_256"],
+                    "kv_bytes_per_token_256": ver["kv_bytes_per_token_256"],
+                },
+                "source": elite["source"],
+                "state_dict": tr["state_dict"],
+            },
+            tmp_pt,
+        )
+        os.replace(tmp_pt, ckpt_path)
+        tmp_py = out_dir / f".{slot}_operator.tmp.{os.getpid()}.py"
+        tmp_py.write_text(_render_standalone_module(slot, desc, elite), encoding="utf-8")
+        os.replace(tmp_py, mod_path)
+
+        promoted_count += 1
+        champions_out[slot] = {
+            "slot": slot,
+            "role": desc,
+            "domain": domain,
+            "name": elite.get("name"),
+            "source_sha256": src_sha,
+            "s3_iso_score": float(elite.get("iso_score") or 0.0),
+            "promoted": True,
+            "checkpoint_path": str(ckpt_path),
+            "operator_py_path": str(mod_path),
+            "is_causal": ver["is_causal"],
+            "max_causal_leak": ver["max_causal_leak"],
+            "params_256": ver["params_256"],
+            "kv_bytes_per_token_256": ver["kv_bytes_per_token_256"],
+            "peak_tok_per_s": ver["peak_tok_per_s"],
+            "init_loss": tr["init_loss"],
+            "final_loss": tr["final_loss"],
+            "loss_drop_pct": tr["loss_drop_pct"],
+            "train_wall_s": tr["train_wall_s"],
+            "cerestep": cs,
+        }
+
+    manifest = {
+        "schema": SCHEMA,
+        "generated_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "device": dev_str,
+        "archive_path": str(archive_path),
+        "out_dir": str(out_dir),
+        "attempted_count": len(slot_list),
+        "promoted_count": promoted_count,
+        "rejected_count": rejected_count,
+        "wrong_acc": 0 if promoted_count > 0 else 1,
+        "ok": promoted_count > 0,
+        "champions": champions_out,
+    }
+    manifest_p = out_dir / "stage4_promotion_manifest.json"
+    tmp_m = out_dir / f".stage4_manifest.tmp.{os.getpid()}"
+    tmp_m.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    os.replace(tmp_m, manifest_p)
+
+    report_p = out_dir / "STAGE4_PROMOTION_REPORT.md"
+    tmp_r = out_dir / f".stage4_report.tmp.{os.getpid()}"
+    tmp_r.write_text(_render_promotion_markdown(manifest), encoding="utf-8")
+    os.replace(tmp_r, report_p)
+    manifest["manifest_path"] = str(manifest_p)
+    manifest["report_path"] = str(report_p)
+    return manifest
+
+
+def run_self_test() -> dict[str, Any]:
+    good_causal_src = (
+        "class CandidateOperator(TokenMixerContract):\n"
+        "    domain_mode = 'world'\n"
+        "    is_causal = True\n"
+        "    def __init__(self, d_model: int, n_heads: int = 4):\n"
+        "        super().__init__(d_model, n_heads)\n"
+        "        self.norm = nn.LayerNorm(d_model)\n"
+        "        self.conv = nn.Conv1d(d_model, d_model, kernel_size=3, groups=d_model)\n"
+        "        self.proj = nn.Linear(d_model, d_model, bias=False)\n"
+        "    def forward(self, x: torch.Tensor) -> torch.Tensor:\n"
+        "        h = self.norm(x).transpose(1, 2)\n"
+        "        c = F.silu(self.conv(F.pad(h, (2, 0))).transpose(1, 2))\n"
+        "        return x + 0.3 * self.proj(c)\n"
+    )
+    good_bidir_src = (
+        "class CandidateOperator(TokenMixerContract):\n"
+        "    domain_mode = 'codec'\n"
+        "    is_causal = False\n"
+        "    def __init__(self, d_model: int, n_heads: int = 4):\n"
+        "        super().__init__(d_model, n_heads)\n"
+        "        self.norm = nn.LayerNorm(d_model)\n"
+        "        self.proj = nn.Linear(d_model, d_model)\n"
+        "    def forward(self, x: torch.Tensor) -> torch.Tensor:\n"
+        "        return x + 0.3 * self.proj(F.gelu(self.norm(x)))\n"
+    )
+    leaky_causal_src = (
+        "class CandidateOperator(TokenMixerContract):\n"
+        "    domain_mode = 'llm'\n"
+        "    is_causal = True\n"
+        "    def __init__(self, d_model: int, n_heads: int = 4):\n"
+        "        super().__init__(d_model, n_heads)\n"
+        "        self.proj = nn.Linear(d_model, d_model)\n"
+        "    def forward(self, x: torch.Tensor) -> torch.Tensor:\n"
+        "        # Deliberately peeks at the future mean!\n"
+        "        return x + self.proj(x.mean(dim=1, keepdim=True).expand_as(x))\n"
+    )
+
+    with tempfile.TemporaryDirectory(prefix="axon_s4_st_") as td:
+        arch = Path(td) / "ARCHEVOLVE_MAP_ELITES.json"
+        arch.write_text(json.dumps({
+            "map_elites": {"elites": [
+                {"name": "prh_orthogonal_jepa_mixer", "domain": "world", "iso_score": 26.5, "sha256": "aaa", "source": good_causal_src},
+                {"name": "codec_fsq_perceiver_bridge", "domain": "codec", "iso_score": 39.2, "sha256": "bbb", "source": good_bidir_src},
+                {"name": "prh_leaky_bad", "domain": "llm", "iso_score": 99.9, "sha256": "ccc", "source": leaky_causal_src},
+            ]}
+        }), encoding="utf-8")
+        out_dir = Path(td) / "stage4_out"
+        rep = promote_stage4_champions(
+            arch, out_dir, device="cpu", steps=25,
+            targets=[
+                ("world_ok", "world", "prh_orthogonal_jepa_mixer", "World Mixer"),
+                ("codec_ok", "codec", "codec_fsq_perceiver_bridge", "Codec Bridge"),
+                ("llm_leaky", "llm", "prh_leaky_bad", "Leaky LLM"),
+            ],
+            dims=(64,), seq_lens=(32,),
+        )
+        assert rep["ok"] is True and rep["wrong_acc"] == 0, rep
+        assert rep["promoted_count"] == 2 and rep["rejected_count"] == 1, rep
+        assert rep["champions"]["world_ok"]["promoted"] is True and rep["champions"]["world_ok"]["max_causal_leak"] <= 1e-4
+        assert rep["champions"]["codec_ok"]["promoted"] is True
+        assert rep["champions"]["llm_leaky"]["promoted"] is False and "causal_leak" in rep["champions"]["llm_leaky"]["fail_reason"]
+        assert (out_dir / "world_ok_stage4.pt").is_file() and (out_dir / "world_ok_operator.py").is_file()
+        assert (out_dir / "stage4_promotion_manifest.json").is_file() and (out_dir / "STAGE4_PROMOTION_REPORT.md").is_file()
+
+    return {
+        "ok": True,
+        "schema": "axon.archevolve_stage4_promoter.selftest/1",
+        "wrong_acc": 0,
+        "passed": [
+            "stage4_causal_champion_promoted_with_pt_and_module",
+            "stage4_bidirectional_champion_promoted_batch_independent",
+            "stage4_leaky_causal_operator_hard_rejected",
+        ],
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="ArchEvolve Stage-4 CereWorld Champion Promoter")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--promote", action="store_true")
+    ap.add_argument("--device", default="cuda:0")
+    ap.add_argument("--steps", type=int, default=220)
+    ap.add_argument("--archive", default=str(DEFAULT_ARCHIVE_PATH))
+    ap.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR))
+    args = ap.parse_args()
+
+    if args.self_test:
+        res = run_self_test()
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.promote:
+        res = promote_stage4_champions(
+            archive_path=Path(args.archive),
+            out_dir=Path(args.out_dir),
+            device=args.device,
+            steps=args.steps,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    print(json.dumps({"schema": SCHEMA, "usage": "--self-test | --promote"}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
