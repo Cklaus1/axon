@@ -5401,7 +5401,7 @@ window.switchWorldPack = function(wid){
       window.__chatCfg = wp.chat || { chat_bubbles: true, bubble_duration_s: 6 };
       if (wp.world_id === 'sunset_speedway') { applyAtmosphere(1); activeMusicZone = 'speedway'; }
       else if (wp.world_id === 'zen_sanctuary') { applyAtmosphere(2); activeMusicZone = 'zen'; }
-      else if (wp.world_id === 'neon_harbor') { applyAtmosphere(3); activeMusicZone = 'neon_noir'; }
+      else if (wp.world_id === 'neon_harbor') { applyAtmosphere(4); activeMusicZone = 'neon_noir'; }
       else if (wp.world_id === 'sunken_catacombs') { applyAtmosphere(4); activeMusicZone = 'catacombs'; }
       const brand = document.getElementById('tbBrand');
       if (brand && wp.name) brand.textContent = wp.name.toUpperCase();
@@ -13588,7 +13588,7 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       const pfx = spec || { tone_mapping: 'ACESFilmicToneMapping', exposure: 1.12, bloom_strength: 0.6, volumetric_god_rays: { enabled: true, tint: '#fbbf24' }, dynamic_bounce_probes: 4 };
       if (typeof THREE !== 'undefined' && typeof renderer !== 'undefined' && renderer) {
         if (typeof THREE.ACESFilmicToneMapping !== 'undefined') renderer.toneMapping = THREE.ACESFilmicToneMapping;
-        renderer.toneMappingExposure = (_CERE_WID === 'neon_harbor') ? 1.48 : ((_CERE_WID === 'sunken_catacombs') ? Math.max(1.82, Number(pfx.exposure || 1.12)) : Number(pfx.exposure || 1.12));
+        renderer.toneMappingExposure = (_CERE_WID === 'neon_harbor') ? 1.24 : ((_CERE_WID === 'sunken_catacombs') ? Math.max(1.82, Number(pfx.exposure || 1.12)) : Number(pfx.exposure || 1.12));
       }
       if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
         if (!godRayMesh && pfx.volumetric_god_rays && pfx.volumetric_god_rays.enabled) {
