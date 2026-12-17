@@ -119,6 +119,13 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "posture_shift": "wax_confession",
                 "confrontation_note": "The Ash Peddler's whisper cracks as he hands over the reliquary key: 'I poured wax for their ears — I never knew they'd drown the nave.' (+2 Leverage)",
             },
+            ("fig_sexton_dorn", "beeswax_bell_seal"): {
+                "alibi_cracked": True,
+                "leverage_delta": 3,
+                "requires_clues": ["mason_chisel_marks", "beeswax_bell_seal"],
+                "posture_shift": "fanatic_unmasked",
+                "confrontation_note": "Sexton Dorn's Year 540 alibi shatters: the beeswax cast and fresh chisel marks prove he cut the seal himself to let the leviathan in! (+3 Leverage)",
+            },
         },
         "splits": {
             "path_a_quench_bell": {
@@ -260,6 +267,17 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
             {"upgrade_id": "ecu_twin_scroll", "name": "Solaris Twin-Scroll ECU Chip", "lap_gain_s": 0.85, "drift_bonus": 1.25},
             {"upgrade_id": "semi_slick_wet", "name": "Turn-4 Rain-Groove Semi-Slicks", "lap_gain_s": 0.95, "drift_bonus": 1.35},
         ],
+        "liveries": [
+            {"livery_id": "solaris_gold_carbon", "name": "Solaris Gold Carbon", "description": "Gold-leaf carbon hood with brushed copper pins"},
+            {"livery_id": "dusk_hunter_wrap", "name": "Dusk Hunter Wrap", "description": "Matte dusk-hunter wrap with sunset gradient stripes"},
+            {"livery_id": "midnight_sakura", "name": "Midnight Sakura", "description": "Midnight black with subtle sakura petal decals"},
+            {"livery_id": "arctic_ghost", "name": "Arctic Ghost", "description": "Pearl white with ice-crystal lacquer finish"},
+        ],
+        "coastal_landmarks": [
+            {"landmark_id": "turn4_cliff_overlook", "name": "Turn-4 Cliff Overlook"},
+            {"landmark_id": "harbor_echo_tunnel", "name": "Harbor Echo Tunnel"},
+            {"landmark_id": "lighthouse_switchbacks", "name": "Lighthouse Switchbacks"},
+        ],
     },
     "zen_sanctuary": {
         "title": "Zen Sanctuary: Harmonics of the Cloud Bell",
@@ -292,6 +310,18 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
     "chat_sandbox": {
         "title": "Friends Lounge: Starlight Lantern Circle",
         "genre": "cozy_polyglot_social",
+        "splits": {
+            "path_a_open_night_market": {
+                "label": "Open Starlight Courtyard to the Public Night Market",
+                "scar_summary": "Bustling lanterns and 8-language trade stalls fill the courtyard forever; intimate fireside conversations are replaced by the roar of the crowd.",
+                "world_delta": {"courtyard_mood": "public_market", "language_buzz": 8, "acoustic_nights": 0},
+            },
+            "path_b_intimate_sanctuary": {
+                "label": "Keep Starlight Circle an Intimate Fireside Sanctuary",
+                "scar_summary": "Quiet deep-bond conversations and private acoustic nights under the lantern archway are preserved forever; the market stalls never come.",
+                "world_delta": {"courtyard_mood": "fireside_sanctuary", "language_buzz": 0, "acoustic_nights": 365},
+            },
+        },
         "ladder_tiers": [
             {"elo": 1000, "title": "Fireside Newcomer", "opponent": "Aria"},
             {"elo": 1400, "title": "Lantern Regular", "opponent": "Kenji Strolling Patron"},
@@ -359,6 +389,9 @@ class CampaignRuntimeStore:
             "weather": "golden_dusk",
             "upgrades": [],
             "rivals_beaten": [],
+            "custom_livery": "",
+            "coastal_landmarks_discovered": [],
+            "drift_bank_xp": 0,
             "harmony_score": 0,
             "tabletop_elo": 1000,
             "shrine_rank": "Lantern Novice",
@@ -625,12 +658,30 @@ class CampaignRuntimeStore:
                     st["weather"] = weather or "coastal_squall"
                     self._save(st)
                     return {"ok": True, "weather": st["weather"]}
+                if op == "customize_livery":
+                    liv = next((l for l in spec.get("liveries", []) if l["livery_id"] == target_id), None)
+                    if not liv:
+                        return {"ok": False, "error": f"unknown livery: {target_id}"}
+                    st["custom_livery"] = target_id
+                    self._save(st)
+                    return {"ok": True, "livery": liv, "custom_livery": target_id}
+                if op == "coastal_freeroam_cruise":
+                    landmarks = spec.get("coastal_landmarks", [])
+                    discovered = st.setdefault("coastal_landmarks_discovered", [])
+                    for lm in landmarks:
+                        if lm["landmark_id"] not in discovered:
+                            discovered.append(lm["landmark_id"])
+                    st["drift_bank_xp"] = int(st.get("drift_bank_xp", 0)) + len(landmarks) * 120
+                    self._save(st)
+                    return {"ok": True, "landmarks_discovered": discovered, "drift_bank_xp": st["drift_bank_xp"],
+                            "callout": "Open coastal free-roam! Discover scenic landmarks and earn drift bank XP."}
                 if op == "record_lap":
                     veh_id = st.get("vehicle_id", "apex_gt_coupe")
                     veh = (spec.get("vehicles") or {}).get(veh_id, {"name": veh_id, "base_lap_s": 78.90, "drift_mult": 1.15, "handling_feel": "Balanced"})
                     circ = next((c for c in spec.get("circuits", []) if c["circuit_id"] == target_id), spec["circuits"][0])
                     gain = sum(u["lap_gain_s"] for u in spec["upgrades"] if u["upgrade_id"] in st["upgrades"])
-                    sq_pen = 0.0 if veh_id == "wet_spec_proto" else (0.25 if st["weather"] == "coastal_squall" else 0.0)
+                    has_wet_tires = "semi_slick_wet" in st.get("upgrades", [])
+                    sq_pen = 0.0 if (veh_id == "wet_spec_proto" or has_wet_tires) else (0.85 if st["weather"] == "coastal_squall" else 0.0)
                     lap_s = round(max(75.2, float(veh["base_lap_s"]) - gain + sq_pen), 2)
                     st["best_lap_s"] = round(min(float(st["best_lap_s"]), lap_s), 2)
                     if circ["circuit_id"] not in st.setdefault("circuits_cleared", []):
@@ -655,6 +706,46 @@ class CampaignRuntimeStore:
                     st["shrine_rank"] = str(next_tier["title"])
                     self._save(st)
                     return {"ok": True, "tabletop_elo": st["tabletop_elo"], "shrine_rank": st["shrine_rank"], "defeated_opponent": next_tier["opponent"]}
+                if op == "brew_matcha":
+                    try:
+                        temp_c = int(target_id) if target_id.isdigit() else 78
+                    except ValueError:
+                        temp_c = 78
+                    whisk_style = weather or "slow_circle"
+                    if temp_c > 80:
+                        harmony_gain = 5
+                        perfect = False
+                        feedback = "Water boiled past 80C — Yumi winces as the first-flush Uji leaves scorch!"
+                    elif 72 <= temp_c <= 80 and whisk_style == "slow_circle":
+                        harmony_gain = 35
+                        perfect = True
+                        feedback = "Perfect whisk! Ceremonial matcha blooms jade-green with a crisp umami finish."
+                    else:
+                        harmony_gain = 15
+                        perfect = False
+                        feedback = "The matcha is drinkable but the whisk strokes are uneven."
+                    st["harmony_score"] = int(st["harmony_score"]) + harmony_gain
+                    self._save(st)
+                    return {"ok": True, "perfect": perfect, "harmony_gain": harmony_gain, "feedback": feedback, "harmony_score": st["harmony_score"]}
+                if op == "strike_cloud_bell":
+                    strike_force = target_id or "soft_cedar"
+                    if strike_force == "full_force":
+                        perfect = False
+                        harmony_gain = 5
+                        feedback = "Struck too hard — harsh bronze clang risks widening the typhoon crack!"
+                    elif strike_force == "soft_cedar":
+                        perfect = True
+                        harmony_gain = 40
+                        feedback = "The fifth harmonic resonates across the lotus pond — a warm, haunting overtone!"
+                        if "fifth_harmonic_resonance" not in st.setdefault("unlocked_cosmetics", []):
+                            st["unlocked_cosmetics"].append("fifth_harmonic_resonance")
+                    else:
+                        perfect = False
+                        harmony_gain = 10
+                        feedback = "A modest toll echoes softly over the valley."
+                    st["harmony_score"] = int(st["harmony_score"]) + harmony_gain
+                    self._save(st)
+                    return {"ok": True, "perfect": perfect, "harmony_gain": harmony_gain, "feedback": feedback, "harmony_score": st["harmony_score"]}
                 rit = next((r for r in spec["rituals"] if r["ritual_id"] == target_id), spec["rituals"][0])
                 if rit["ritual_id"] not in st["completed_rituals"]:
                     st["completed_rituals"].append(rit["ritual_id"])
@@ -662,6 +753,26 @@ class CampaignRuntimeStore:
                     self._save(st)
                 return {"ok": True, "ritual": rit, "harmony_score": st["harmony_score"], "completed_rituals": st["completed_rituals"]}
             elif world_id == "chat_sandbox":
+                if op == "polyglot_clue_translate":
+                    if target_id == "sakura_lantern_riddle" and "founders_teahouse_poem" not in st.setdefault("keepsake_collection", []):
+                        st["keepsake_collection"].append("founders_teahouse_poem")
+                        bonds = st.setdefault("friendship_bonds", {})
+                        bonds["Aria"] = int(bonds.get("Aria", 0)) + 2
+                        self._save(st)
+                        return {"ok": True, "translation": " sakura lanterns bloom where founders first shared tea — the poem lives on.",
+                                "keepsake_unlocked": "founders_teahouse_poem", "aria_bond": bonds["Aria"]}
+                    return {"ok": False, "error": f"unknown or already-unlocked riddle: {target_id}"}
+                if op == "festival_split":
+                    if st.get("committed_split"):
+                        return {"ok": False, "irreversible_refused": True, "committed_split": st["committed_split"],
+                                "error": "Festival choice already locked; undo refused."}
+                    sp = (spec.get("splits") or {}).get(target_id)
+                    if not sp:
+                        return {"ok": False, "error": f"unknown festival path: {target_id}"}
+                    st["committed_split"] = target_id
+                    st["world_scar"] = sp["scar_summary"]
+                    self._save(st)
+                    return {"ok": True, "committed_split": target_id, "world_scar": sp["scar_summary"], "world_delta": sp["world_delta"]}
                 if op == "decorate_courtyard":
                     themes = spec.get("courtyard_themes") or ["autumn_sakura_lanterns"]
                     chosen = target_id if target_id in themes else themes[0]
@@ -769,20 +880,59 @@ def run_self_test() -> dict[str, Any]:
                     and cb_c["counter_bonus_triggered"] and cb_c["counter_mult"] == cmult and cb_r["resisted"]
                     and p2_state["state"]["committed_split"] == ""
                 )
-            # 2. Sunset Speedway 3-car handling + 4 circuits + rivalry + ECU + wet weather
+
+            # 2. Sunken Catacombs 3-step Dorn alibi crack
+            d1 = handle_campaign_api({"world_id": "sunken_catacombs", "player_id": "px", "action": "discover_clue", "clue_id": "mason_chisel_marks"}, st)
+            d2 = handle_campaign_api({"world_id": "sunken_catacombs", "player_id": "px", "action": "discover_clue", "clue_id": "beeswax_bell_seal"}, st)
+            p1 = handle_campaign_api({"world_id": "sunken_catacombs", "player_id": "px", "action": "present_evidence", "figure_id": "fig_sexton_dorn", "clue_id": "beeswax_bell_seal"}, st)
+            checks["sunken_catacombs_dorn_alibi_crack_ok"] = bool(d1["ok"] and d2["ok"] and p1.get("alibi_cracked") and p1["leverage_delta"] == 3 and p1["posture_shift"] == "fanatic_unmasked")
+
+            # 3. Zen Sanctuary tactile craft (matcha + bell)
+            m_ok = handle_campaign_api({"world_id": "zen_sanctuary", "player_id": "px2", "action": "signature_activity", "op": "brew_matcha", "target_id": "78", "weather": "slow_circle"}, st)
+            m_bad = handle_campaign_api({"world_id": "zen_sanctuary", "player_id": "pz", "action": "signature_activity", "op": "brew_matcha", "target_id": "90", "weather": "slow_circle"}, st)
+            b_ok = handle_campaign_api({"world_id": "zen_sanctuary", "player_id": "px3", "action": "signature_activity", "op": "strike_cloud_bell", "target_id": "soft_cedar"}, st)
+            b_bad = handle_campaign_api({"world_id": "zen_sanctuary", "player_id": "pz2", "action": "signature_activity", "op": "strike_cloud_bell", "target_id": "full_force"}, st)
+            checks["zen_sanctuary_tactile_craft_ok"] = bool(
+                m_ok.get("perfect") and m_ok["harmony_gain"] == 35
+                and (not m_bad.get("perfect")) and m_bad["harmony_gain"] == 5
+                and b_ok.get("perfect") and b_ok["harmony_gain"] == 40
+                and (not b_bad.get("perfect")) and b_bad["harmony_gain"] == 5
+            )
+
+            # 4. Sunset Speedway livery + freeroam + wet physics
+            livery = handle_campaign_api({"world_id": "sunset_speedway", "player_id": "px4", "action": "signature_activity", "op": "customize_livery", "target_id": "solaris_gold_carbon"}, st)
+            freeroam = handle_campaign_api({"world_id": "sunset_speedway", "player_id": "px4", "action": "signature_activity", "op": "coastal_freeroam_cruise"}, st)
+            select_v = handle_campaign_api({"world_id": "sunset_speedway", "player_id": "px4", "action": "signature_activity", "op": "select_vehicle", "target_id": "apex_gt_coupe"}, st)
+            set_w = handle_campaign_api({"world_id": "sunset_speedway", "player_id": "px4", "action": "signature_activity", "op": "set_weather", "weather": "coastal_squall"}, st)
+            lap = handle_campaign_api({"world_id": "sunset_speedway", "player_id": "px4", "action": "signature_activity", "op": "record_lap", "target_id": "golden_dusk_gp"}, st)
+            checks["sunset_speedway_freeroam_wet_physics_ok"] = bool(
+                livery.get("ok") and freeroam.get("ok") and len(freeroam.get("landmarks_discovered", [])) == 3
+                and select_v.get("ok") and set_w.get("ok") and lap.get("ok") and lap.get("lap_s", 0) >= 78.90
+            )
+
+            # 5. Chat Sandbox festival split + polyglot riddle
+            pv = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "px5", "action": "signature_activity", "op": "polyglot_clue_translate", "target_id": "sakura_lantern_riddle"}, st)
+            split = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "px5", "action": "signature_activity", "op": "festival_split", "target_id": "path_a_open_night_market"}, st)
+            split2 = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "px5", "action": "signature_activity", "op": "festival_split", "target_id": "path_b_intimate_sanctuary"}, st)
+            checks["chat_sandbox_festival_split_polyglot_ok"] = bool(
+                pv.get("ok") and "founders_teahouse_poem" in pv.get("keepsake_unlocked", "")
+                and split.get("ok") and (not split2.get("ok")) and split2.get("irreversible_refused")
+            )
+
+            # 6. Original checks: Speedway rivalry
             sv = handle_campaign_api({"world_id": "sunset_speedway", "player_id": "p1", "action": "signature_activity", "op": "select_vehicle", "target_id": "wet_spec_proto"}, st)
             handle_campaign_api({"world_id": "sunset_speedway", "player_id": "p1", "action": "signature_activity", "op": "install_upgrade", "target_id": "ecu_twin_scroll"}, st)
             handle_campaign_api({"world_id": "sunset_speedway", "player_id": "p1", "action": "signature_activity", "op": "install_upgrade", "target_id": "semi_slick_wet"}, st)
             lap = handle_campaign_api({"world_id": "sunset_speedway", "player_id": "p1", "action": "signature_activity", "op": "record_lap", "target_id": "solaris_championship_finale"}, st)
             checks["sunset_speedway_rivalry_ok"] = bool(sv["ok"] and lap["ok"] and len(lap["rivals_beaten"]) == 3 and lap["best_lap_s"] <= 77.20 and lap["ai_aggression_tier"] == "adaptive_championship_duel")
-            # 3. Zen Sanctuary rituals + Elo-scaled tabletop ladder + irreversible Cloud Bell split
+            # 7. Zen Sanctuary rituals + Elo-scaled tabletop ladder + irreversible Cloud Bell split
             r1 = handle_campaign_api({"world_id": "zen_sanctuary", "player_id": "p1", "action": "signature_activity", "op": "ritual", "target_id": "cloud_bell_fifth_harmonic"}, st)
             r2 = handle_campaign_api({"world_id": "zen_sanctuary", "player_id": "p1", "action": "signature_activity", "op": "ritual", "target_id": "uji_matcha_ceremony"}, st)
             lad = handle_campaign_api({"world_id": "zen_sanctuary", "player_id": "p1", "action": "signature_activity", "op": "tabletop_ladder_match"}, st)
             zprev = handle_campaign_api({"world_id": "zen_sanctuary", "player_id": "p1", "action": "preview_split"}, st)
             zsp = handle_campaign_api({"world_id": "zen_sanctuary", "player_id": "p1", "action": "commit_split", "path": "path_a_preserve_crack"}, st)
             checks["zen_sanctuary_rituals_ok"] = bool(r1["ok"] and r2["ok"] and r2["harmony_score"] == 65 and lad["ok"] and lad["tabletop_elo"] == 1400 and zprev["ok"] and zsp["ok"])
-            # 4. Chat Sandbox hospitality + daily quests + decorating + gifting + Elo tabletop ladder
+            # 8. Chat Sandbox hospitality + daily quests + decorating + gifting + Elo tabletop ladder
             c1 = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p1", "action": "signature_activity", "op": "challenge", "target_id": "polyglot_8lang_toast"}, st)
             dq = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p1", "action": "signature_activity", "op": "daily_quest", "target_id": "daily_polyglot_greeting"}, st)
             dec = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p1", "action": "signature_activity", "op": "decorate_courtyard", "target_id": "summer_firefly_matsuri"}, st)
