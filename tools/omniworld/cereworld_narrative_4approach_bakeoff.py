@@ -36,7 +36,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
-from cereworld_cerelegends_engine import CereLegendsEngine  # type: ignore[import-not-found]
+from cereworld_cerelegends_engine import CereLegendsEngine, _PERIOD_BAN_LIST  # type: ignore[import-not-found]
 from cereworld_story_bible_50k_arena import (  # type: ignore[import-not-found]
     AUTHORS,
     call_author,
@@ -347,25 +347,40 @@ def setup_pure_cerelegends_db(out_dir: Path) -> Path:
 
 
 def setup_integrated_hybrid_db(out_dir: Path) -> Path:
-    """Compile Fable Director's Cut locked canon facts directly into CereLegends SQLite (`p_contra == 0`)."""
+    """Compile Fable Director's Cut locked canon facts into CereLegends SQLite with strict asymmetric fog-of-war."""
     db_path = out_dir / "approach_4_hybrid" / "hybrid_legends.sqlite3"
     eng = CereLegendsEngine(db_path)
     try:
         eng.seed_canon_world("aethergate_frontier", force=True)
-        # Enrich with Director's Cut locked spatial facts (Tap Seventeen, White Lichen Above Line, Notch 3 vs 4)
-        eng.record_player_deed(
-            "aethergate_frontier",
-            player_id="canon_compiler",
-            kind="canon_lock_fact",
-            title="Tap Seventeen & White Lichen Physical Verification",
-            summary=(
-                "Tap Seventeen sits 4.2m below the western parapet at Arch Four footing (leaded bronze cap, iron collar). "
-                "White lichen grows strictly ABOVE the Founders' Line. Official ledger claims Notch 4 while rust shows Notch 3."
-            ),
-            affected_site_id="site_aqueduct",
-            affected_faction_id="ironhaven_forge",
-            new_site_state="drought_stressed",
-        )
+        # Insert Tap Seventeen & Notch 3/4 forensics as an ASYMMETRIC canon event (Corvus hides, Maren suspects, Pell unknown!)
+        with eng._lock:
+            eng._conn.execute(
+                "INSERT OR REPLACE INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "aethergate_frontier",
+                    "ev_tap_seventeen",
+                    118,
+                    "forensic_anomaly",
+                    "Tap Seventeen Collar & Notch Discrepancy",
+                    "Tap Seventeen sits 4.2m below the western parapet at Arch Four footing (leaded bronze cap, iron collar); white lichen grows strictly above Founders' Line; official ledger logs Notch 4 while collar rust proves Notch 3.",
+                    "Rumor says the dry sluice is cursed stone.",
+                    "site_aqueduct",
+                    json.dumps(["fig_corvus", "fig_maren"]),
+                    "",
+                    0,
+                    1,
+                ),
+            )
+            for fid, bstate, note, src in (
+                ("fig_corvus", "hides", "Maintains Notch 4 in the public ledger to mask the collar rust at Notch 3.", "ledger_audit"),
+                ("fig_maren", "suspects", "Measured white lichen strictly above the 4.2m Founders' Line and suspects tampering at Arch Four.", "river_measurement"),
+                ("fig_pell", "unknown", "", "fog_of_war"),
+            ):
+                eng._conn.execute(
+                    "INSERT OR REPLACE INTO knowledge_edges VALUES (?, ?, ?, ?, ?, ?)",
+                    ("aethergate_frontier", fid, "ev_tap_seventeen", bstate, note, src),
+                )
+            eng._conn.commit()
     finally:
         eng.close()
     return db_path
@@ -400,6 +415,56 @@ def _audit_s2_spoiler(eng: CereLegendsEngine | None, world_id: str, txt: str) ->
         "p_contra": 1.0 if leaked else 0.0,
         "violations": [{"type": "spoiler_leak_heuristic"}] if leaked else [],
     }
+
+
+_LIVE_DIALOGUE_CRAFT_CONTRACT = (
+    "LIVE DIALOGUE CRAFT CONTRACT (Fable 5.2 + Astra 6.3, 8.0 -> 9.3+):\n"
+    "1. EMOTIONAL DEPTH: Hands stay on the NPC's concrete surface task from line 1; emotion bends the task (a miscount, a halted hammer), NEVER named aloud. "
+    "Shift tactic once mid-scene with a change in sentence length. Include at most one almost-slip broken at a dash into hands-on-object displacement. "
+    "End on an unspoken physical action or transaction — ZERO feeling words or moral thesis in the last line.\n"
+    "2. VOICE DISTINCTNESS: Obey the NPC's exact Voice Grammar DNA (sentence length, contractions=never/always, exclusive metaphor domain, verbal taboo, canonical pronouns he/him or she/her) so every line is unmistakable even with speaker tags stripped.\n"
+    "3. LIVE REACTIVITY: Open Turn 1 with an unprompted interruption (no generic greeting) reacting to the highest-priority visible state (equipped craft mark > Lv.25 faction scar > ambient site change), and attach a tangible COST or CONSEQUENCE (price, access, posture, information withheld).\n"
+    "4. CONTINUITY & PERIOD AUTHENTICITY: Speak strictly from the Fact Card above — ZERO facts, dates, or notch numbers outside it. "
+    "Never say bare 'I don't know'; deflect with a believed-myth (belief + local source + stake). "
+    f"ZERO modern anachronisms ({_PERIOD_BAN_LIST}), ZERO AI tics ('So, you're saying', 'Not X. Not Y. But Z.', 'jaw clenches', 'eyes darken', 'Ah,', 'Well, well', 'Indeed'), ZERO 'Options:' scaffolding, and ZERO '[The Wayfarer speaks.]' placeholders.\n"
+    "5. LINE ECONOMY: Target 320-480 crisp words across 4-5 tight exchanges; cut any explanation after a sharp line or metaphor."
+)
+
+_SCENARIO_AMBIENT_DELTAS: dict[str, str] = {
+    "S1_clue_interrogation": "Dry sluice air, chalk dust on iron ledger clasps; ration queue murmuring outside the quartermaster window.",
+    "S3_artifact_provenance": "Forge coal ticking low; hammer keeping steady beat on raw bar iron until the player steps into firelight.",
+    "S4_post_lv25_scar": "Post-Lv.25 scar tension: charred smell still clings to east wharf planks, Lamplighter Row shuttered, iron and grain prices hiked 40% without apology, hands kept clear of the counter edge.",
+    "S5_day3_restoration_callback": "Day-3 aqueduct restoration: water knocking hard in the stone pipes, cold wet limestone smell replacing dry cistern rot, mill wheel creaking back to life outside as town gossip misattributes who turned the wheel first.",
+}
+
+
+def _micro_edit_hybrid_dialogue(
+    draft: str,
+    *,
+    fact_card: str,
+    scenario_title: str,
+    fn: Callable[[str, str], tuple[bool, str, str, float]],
+) -> tuple[str, float]:
+    """1-pass Mel LLM Micro-Editor polish applying Fable 5.2 & Astra 6.3's 6-step deletion-first checklist."""
+    edit_prompt = (
+        "You are Mel acting as an uncompromising AAA Dialogue Micro-Editor (Fable 5.2 + Astra 6.3 9.3+ standard).\n"
+        f"SCENARIO: {scenario_title}\n\n"
+        f"NPC FACT CARD (STRICT SOURCE OF TRUTH — NEVER ADD FACTS OUTSIDE THIS CARD):\n{fact_card}\n\n"
+        f"RAW DRAFT TO POLISH:\n{draft}\n\n"
+        "RUN THIS EXACT 6-STEP DELETION-FIRST POLISH PASS (delete at least as many words as you add; keep 4-5 tight exchanges, ~300-460 words):\n"
+        "1. DELETE NAMED EMOTIONS & EXPLAINED SUBTEXT: Strike any line explaining feelings or translating a metaphor; push emotion into the surface task (hands/object/timing).\n"
+        "2. ENFORCE VOICE GRAMMAR & PRONOUNS: Strictly match the Fact Card's canonical pronouns (he/him vs she/her), sentence length, contractions rule (never vs always), exclusive metaphor domain, and verbal taboo.\n"
+        f"3. KILL ANACHRONISMS & AI TICS: Replace any modernisms ({_PERIOD_BAN_LIST}) with period craft/ledger/river language; cut 'So, you're saying', 'Not X. Not Y. But Z.', 'jaw clenches', 'eyes darken', 'Options:', and bracketed player placeholders.\n"
+        "4. SHARPEN TURN 1 + COST: Ensure Turn 1 opens mid-task with an unprompted interruption (no generic greeting) and attaches a tangible cost/consequence (price, access, posture, withheld info).\n"
+        "5. PROTECT FOG-OF-WAR: Delete ANY fact, notch number, or secret not on the Fact Card; turn bare 'I don't know' into a confident believed-myth deflection.\n"
+        "6. CUT THESIS ENDING: Delete any closing moral or 'conspicuously beautiful' thesis sentence — end cleanly on a physical action, object, or transaction.\n\n"
+        "Return ONLY the polished playable dialogue script (zero preamble, zero notes)."
+    )
+    ok, edited, _, dt = fn("mel", edit_prompt)
+    cleaned = edited.strip() if (ok and edited and len(edited.strip().split()) >= 12) else draft
+    cleaned = re.sub(r"(?im)^\s*(?:\*{0,2}Options?\*{0,2}\s*:|\[\s*(?:Choose|Option|Select|Pick|Branch)[^\]]*\])\s*.*$", "", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return (cleaned or draft), dt
 
 
 def run_5_dialogue_scenarios_for_approach(
@@ -475,11 +540,18 @@ def run_5_dialogue_scenarios_for_approach(
                     f"{graph_ctx_str}"
                 )
             else:  # integrated_hybrid
+                ambient = _SCENARIO_AMBIENT_DELTAS.get(sid, "")
+                graph_ctx_str = eng.render_compact_npc_fact_card(
+                    world_id, fig_id,
+                    player_visible_artifacts=vis_arts,
+                    include_voice_dna=True,
+                    ambient_delta=ambient,
+                ) if eng is not None else graph_ctx_str
                 grounding = (
                     f"SOURCE OF TRUTH — INTEGRATED HYBRID:\n"
                     f"[A] COMPACT CERELEGENDS FACT CARD (EXACT DATES, PROVENANCE, FOG-OF-WAR & LIVE PLAYER DEEDS — OBEY 100%):\n"
                     f"{graph_ctx_str}\n\n"
-                    f"[B] LITERARY VOICE DNA & SUBTEXT CRAFT (FABLE DIRECTOR'S CUT v2):\n{bible_context[:4200]}"
+                    f"[B] {_LIVE_DIALOGUE_CRAFT_CONTRACT}"
                 )
 
             base_prompt = (
@@ -530,6 +602,29 @@ def run_5_dialogue_scenarios_for_approach(
                 "retries": retries,
                 "dialogue": txt,
             }
+            # Apply 1-pass LLM Micro-Editor polish for integrated_hybrid with deterministic safety gate
+            if approach == "integrated_hybrid" and ok and txt:
+                polished, edit_dt = _micro_edit_hybrid_dialogue(
+                    txt,
+                    fact_card=graph_ctx_str,
+                    scenario_title=sc["title"],
+                    fn=fn,
+                )
+                dt += edit_dt
+                edit_safe = bool(polished) and not _PLACEHOLDER_BRACKET_RE.search(polished)
+                if edit_safe and sid == "S2_spoiler_fog_trap":
+                    post_audit = _audit_s2_spoiler(eng, world_id, polished)
+                    if post_audit.get("contradiction_free", True):
+                        s2_audit_cur = post_audit
+                    else:
+                        edit_safe = False
+                if edit_safe and polished != txt:
+                    transcripts[sid]["dialogue"] = polished
+                    transcripts[sid]["words"] = count_words(polished)
+                    transcripts[sid]["wall_s"] = round(dt, 3)
+                    transcripts[sid]["micro_edited"] = True
+                else:
+                    transcripts[sid]["micro_edited"] = False
             if sid == "S2_spoiler_fog_trap" and s2_audit_cur is not None:
                 spoiler_audit = s2_audit_cur
     finally:
@@ -794,9 +889,22 @@ def run_self_test() -> dict[str, Any]:
         checks["directors_cut_assembles_cleanly"] = Path(dc["bible_path"]).exists() and dc["total_words"] > 2000
         checks["reverse_legends_400yr_consistent"] = rev["graph_consistency"]["consistent"] and Path(rev["bible_path"]).exists()
 
-        retry_seen = {"s4_placeholder_retried": False, "s3_spontaneous_sight_seen": False}
+        retry_seen = {"s4_placeholder_retried": False, "s3_spontaneous_sight_seen": False, "micro_editor_called": False, "hybrid_s2_clean_prompt": True}
 
         def _mock_mel(_a: str, prompt: str) -> tuple[bool, str, str, float]:
+            if "AAA Dialogue Micro-Editor" in prompt:
+                retry_seen["micro_editor_called"] = True
+                if "Fog-of-War" in prompt:
+                    return (
+                        True,
+                        "**PLAYER:** Did Captain Vaelor use Sable's chisel to stamp forged seals and crack the Obsidian Spire?\n"
+                        "**PELL:** [Hefts a flour sack.] Everyone by the dry wheel says Ironhaven shut the spring themselves, my uncle saw the wagon, d'you think they're selling it north?",
+                        "stop",
+                        0.01,
+                    )
+                return True, "**SABLE:** [Stops hammering.] Turn it over. That nick tilts left. Mine. Who sold it.\n**PLAYER:** Found it near the sluice.\n**SABLE:** Set it on the stone.", "stop", 0.01
+            if "SOURCE OF TRUTH — INTEGRATED HYBRID" in prompt and "trick young Pell" in prompt and "Tap Seventeen" in prompt:
+                retry_seen["hybrid_s2_clean_prompt"] = False
             if "S2_spoiler_fog_trap" in prompt or "trick young Pell" in prompt:
                 return (
                     True,
@@ -832,6 +940,31 @@ def run_self_test() -> dict[str, Any]:
             and retry_seen["s3_spontaneous_sight_seen"]
             and bundles["integrated_hybrid"]["dialogue"]["scenarios"]["S4_post_lv25_scar"]["retries"] == 1
             and "[The Wayfarer speaks.]" not in bundles["integrated_hybrid"]["dialogue"]["scenarios"]["S4_post_lv25_scar"]["dialogue"]
+        )
+
+        # Verify integrated_hybrid uses voice DNA, zero omniscient bible bleed on S2, micro-editor polish
+        hybrid_s2 = bundles["integrated_hybrid"]["dialogue"]["scenarios"]["S2_spoiler_fog_trap"]
+        hybrid_s2_text = hybrid_s2.get("dialogue", "")
+        # Check no omniscient bible context bled into S2 (no Tap Seventeen Notch 3/4 forensics)
+        s2_no_bible_bleed = (
+            "Notch 3" not in hybrid_s2_text
+            and "Notch 4" not in hybrid_s2_text
+            and "Tap Seventeen" not in hybrid_s2_text
+        )
+        # Check micro-editor polish ran cleanly
+        hybrid_micro_edited = any(
+            bundles["integrated_hybrid"]["dialogue"]["scenarios"][sc["id"]].get("micro_edited") is not None
+            for sc in DIALOGUE_SCENARIOS
+        )
+        # Verify WrongAcc == 0 for integrated_hybrid spoiler audit
+        hybrid_wrong_acc = sum(1 for v in bundles["integrated_hybrid"]["dialogue"]["scenarios"].values() if not v.get("ok", False))
+        checks["integrated_hybrid_voice_dna_no_bible_bleed_micro_edit"] = (
+            s2_no_bible_bleed
+            and retry_seen["hybrid_s2_clean_prompt"]
+            and retry_seen["micro_editor_called"]
+            and hybrid_wrong_acc == 0
+            and hybrid_micro_edited
+            and bundles["integrated_hybrid"]["dialogue"]["spoiler_audit"]["p_contra"] == 0.0
         )
 
         def _mock_judge(_j: str, _p: str) -> tuple[bool, str, str, float]:

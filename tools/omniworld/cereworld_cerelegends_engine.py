@@ -310,6 +310,48 @@ CANON_WORLD_SPECS: dict[str, dict[str, Any]] = {
 }
 
 
+NPC_VOICE_DNA: dict[str, dict[str, Any]] = {
+    "fig_corvus": {
+        "pronouns": "he/him",
+        "syntax": "4-9 word declarative sentences, number before noun",
+        "contractions": "never",
+        "metaphor_domain": "ledger, weight, debt",
+        "verbal_taboo": "never apologizes, never rounds a number",
+        "surface_task": "weighing and tallying ration tins on the counter",
+        "anchor_line": "Everything leaves this room weighed. You included.",
+    },
+    "fig_pell": {
+        "pronouns": "he/him",
+        "syntax": "20+ word self-interrupting run-ons ending in questions",
+        "contractions": "always",
+        "metaphor_domain": "borrowed hearsay and mill-yard rumor only",
+        "verbal_taboo": "never says 'I know', only 'I heard'",
+        "surface_task": "hauling and stacking flour sacks by the dry wheel",
+        "anchor_line": "I didn't see it myself but the ferryman's boy did, and he doesn't lie, well, not about fish, d'you want to see where?",
+    },
+    "fig_sable": {
+        "pronouns": "she/her",
+        "syntax": "1-5 word fragments, dropped subjects, imperatives",
+        "contractions": "always",
+        "metaphor_domain": "heat, temper, grain, quench",
+        "verbal_taboo": "never praises (best verdict: 'It'll hold'); never uses the player's name",
+        "surface_task": "dressing iron and checking temper marks at the anvil",
+        "anchor_line": "Won't hold. Nothing does, struck cold.",
+    },
+    "fig_maren": {
+        "pronouns": "she/her",
+        "syntax": "15-25 word conditional-first clauses; calls the river 'she'",
+        "contractions": "never",
+        "metaphor_domain": "current, silt, flood, depth",
+        "verbal_taboo": "never says 'always' or 'never', only 'so far'",
+        "surface_task": "measuring the 4.2m flood chalk marks along the sluice stone",
+        "anchor_line": "When she has been this patient this long, I do not call it forgiveness, and neither should you.",
+    },
+}
+
+_PERIOD_BAN_LIST = "photograph, subpoena, foreclosure, protocol, trauma, algorithm, database, internet, smartphone, email, vaccine, pandemic, quarantine, lockdown"
+
+
 def _now_utc() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -1022,14 +1064,19 @@ class CereLegendsEngine:
         world_id: str,
         figure_id: str,
         player_visible_artifacts: list[str] | None = None,
+        include_voice_dna: bool = False,
+        ambient_delta: str = "",
     ) -> str:
-        """Render a crisp <=20-line plain-text NPC Fact Card for LLM prompts (zero JSON bloat, zero spoilers!)."""
+        """Render a crisp <=26-line plain-text NPC Fact Card for LLM prompts (zero JSON bloat, zero spoilers!)."""
         ctx = self.get_npc_canon_context(world_id, figure_id, include_forbidden_spoilers=False)
         if not ctx.get("ok"):
             return f"NPC Fact Card unavailable: {ctx.get('error', 'unknown')}"
         fg = ctx["figure"]
+        dna = NPC_VOICE_DNA.get(figure_id, {})
+        pronouns = dna.get("pronouns", "")
+        pronoun_str = f" [{pronouns}]" if pronouns else ""
         lines = [
-            f"NPC: {fg['name']} ({fg['role']}, faction={fg['faction_id']}, post={fg['home_site_id']})",
+            f"NPC: {fg['name']}{pronoun_str} ({fg['role']}, faction={fg['faction_id']}, post={fg['home_site_id']})",
             f"Voice Cadence: {fg['voice_cadence']} | Hard Taboo: {fg['taboo_rule']}",
             f"Personal Wound: {fg['wound']}",
         ]
@@ -1070,8 +1117,17 @@ class CereLegendsEngine:
                 )
         if ctx["recent_player_deeds"]:
             lines.append("Recent Player Deeds: " + " | ".join(f"[Yr {d['year']}] {d['title']}: {d['summary']}" for d in ctx["recent_player_deeds"][:3]))
-        lines.append("Strict Knowledge Boundary: If asked about ANY event, rumor, or accusation NOT listed above, you genuinely do NOT know it — deflect naturally without inventing or echoing details.")
-        return "\n".join(lines[:20])
+        if include_voice_dna and dna:
+            lines.append(
+                f"Voice Grammar DNA: syntax={dna['syntax']} | contractions={dna['contractions']} | "
+                f"metaphor={dna['metaphor_domain']} | taboo={dna.get('verbal_taboo', 'none')} | "
+                f"surface_task={dna['surface_task']} | anchor=\"{dna['anchor_line']}\""
+            )
+            lines.append(f"Period Ban List (zero anachronisms): {_PERIOD_BAN_LIST}")
+        if ambient_delta:
+            lines.append(f"Ambient Site State: {ambient_delta}")
+        lines.append("Strict Knowledge Boundary: If asked about ANY event, rumor, or accusation NOT listed above, deflect naturally via believed-myth or local rumor — never say 'I do not know' bare; redirect to what you DO half-hear or suspect.")
+        return "\n".join(lines[:26])
 
     def check_dialogue_contradictions(self, world_id: str, figure_id: str, utterance: str) -> dict[str, Any]:
         """Flag spoiler leaks or forbidden canon violations in an AI NPC's proposed utterance or multi-turn script."""
@@ -1266,6 +1322,38 @@ def run_self_test() -> dict[str, Any]:
                 len(ctx_pell_llm["forbidden_spoilers"]) == 0
                 and "chisel" not in card_pell.lower()
                 and len(card_pell.splitlines()) <= 18
+            )
+
+            # 2b. Voice DNA + ambient delta in fact card
+            card_corvus_dna = eng.render_compact_npc_fact_card(
+                "aethergate_frontier", "fig_corvus", include_voice_dna=True, ambient_delta="dry-season intake tally on desk",
+            )
+            card_pell_dna = eng.render_compact_npc_fact_card(
+                "aethergate_frontier", "fig_pell", include_voice_dna=True,
+            )
+            card_sable_dna = eng.render_compact_npc_fact_card(
+                "aethergate_frontier", "fig_sable", include_voice_dna=True,
+            )
+            card_maren_dna = eng.render_compact_npc_fact_card(
+                "aethergate_frontier", "fig_maren", include_voice_dna=True,
+            )
+            checks["voice_dna_and_ambient_delta_in_fact_card"] = (
+                "[he/him]" in card_corvus_dna
+                and "ledger" in card_corvus_dna.lower()
+                and "weighing" in card_corvus_dna.lower()
+                and "dry-season intake tally" in card_corvus_dna
+                and "[he/him]" in card_pell_dna
+                and "flour" in card_pell_dna.lower()
+                and "[she/her]" in card_sable_dna
+                and "anvil" in card_sable_dna.lower()
+                and "[she/her]" in card_maren_dna
+                and "chalk" in card_maren_dna.lower()
+                and "Period Ban List" in card_corvus_dna
+                and "photograph" in card_corvus_dna
+                and "Voice Grammar DNA" in card_corvus_dna
+                and len(card_corvus_dna.splitlines()) <= 26
+                and len(card_pell_dna.splitlines()) <= 26
+                and "chisel" not in card_pell_dna.lower()
             )
 
             # 3. Spoiler guard catches Pell leaking Vaelor's forged seals, passes normal rumor dialogue
