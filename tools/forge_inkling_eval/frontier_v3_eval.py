@@ -826,7 +826,10 @@ def run_frontier_v3_suite(
     def _chat(msgs: list[dict[str, Any]], bench: str, item_id: str) -> dict[str, Any]:
         if mock_fn is not None:
             return mock_fn(msgs, bench, item_id)
-        return _http_chat_messages(chat_url, model, msgs, timeout_s=timeout_s)
+        try:
+            return _http_chat_messages(chat_url, model, msgs, timeout_s=timeout_s)
+        except Exception as exc:
+            return {"text": "", "latency_ms": 0.0, "tokens": 0, "error": f"{type(exc).__name__}: {exc}"}
 
     results: dict[str, Any] = {}
 

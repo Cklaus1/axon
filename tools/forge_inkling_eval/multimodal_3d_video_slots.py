@@ -571,6 +571,45 @@ def resolve_video_mme_keyframes(
     return {"ok": False, "frames": [], "image_blocks": [], "timeline_caption": ""}
 
 
+def downscale_image_blocks(
+    img_blocks: list[dict[str, Any]],
+    *,
+    max_side: int = 640,
+    quality: int = 84,
+) -> list[dict[str, Any]]:
+    """Downscale base64 image blocks so max(width, height) <= max_side and encode as compact JPEG.
+
+    Handles both OpenAI `image_url` (`{"type": "image_url", "image_url": {"url": "data:..."}}`)
+    and `input_image` / `image` dicts. Fail-open per block: unparseable or already-small blocks
+    pass through unchanged.
+    """
+    from PIL import Image
+
+    out: list[dict[str, Any]] = []
+    max_side_i = max(64, int(max_side))
+    qual_i = max(40, min(95, int(quality)))
+    for blk in img_blocks or []:
+        try:
+            raw = _decode_image_block_to_bytes(blk)
+            if not raw:
+                out.append(blk)
+                continue
+            with Image.open(io.BytesIO(raw)) as im:
+                w, h = im.size
+                if max(w, h) <= max_side_i:
+                    out.append(blk)
+                    continue
+                im_rgb = im.convert("RGB")
+                im_rgb.thumbnail((max_side_i, max_side_i), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                im_rgb.save(buf, format="JPEG", quality=qual_i, optimize=True)
+                data_url = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+            out.append({"type": "image_url", "image_url": {"url": data_url}})
+        except Exception:
+            out.append(blk)
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Hermetic Self-Test (WrongAcc == 0)
 # ---------------------------------------------------------------------------
@@ -646,12 +685,25 @@ def run_self_test() -> dict[str, Any]:
         assert all(b["image_url"]["url"].startswith("data:image/jpeg;base64,") for b in kf["image_blocks"])
         assert "Extracted Video Keyframes:" in kf["timeline_caption"]
 
+    # 4. Multi-image downscale guard (1200x900 PNG -> <=640px JPEG, small image preserved)
+    big_buf = io.BytesIO()
+    Image.new("RGBA", (1200, 900), color=(40, 120, 200, 255)).save(big_buf, format="PNG")
+    big_blk = {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(big_buf.getvalue()).decode()}}
+    small_blk = _arr_to_blk(base)
+    resized = downscale_image_blocks([big_blk, small_blk], max_side=640, quality=84)
+    assert len(resized) == 2
+    assert resized[0]["image_url"]["url"].startswith("data:image/jpeg;base64,"), resized[0]["image_url"]["url"][:40]
+    with Image.open(io.BytesIO(_decode_image_block_to_bytes(resized[0]))) as im_r:
+        assert max(im_r.size) == 640 and im_r.size == (640, 480), im_r.size
+    assert resized[1] == small_blk
+
     return {
         "ok": True,
         "schema": "axon.multimodal_3d_video_slots.selftest/1",
         "wrong_acc": 0,
         "passed": [
             "spatial_vlm_32b_auto_selection_and_fallback",
+            "downscale_image_blocks_max640_jpeg",
             "3d_multiview_yaw_left_physics",
             "3d_multiview_radial_zoom_forward_physics",
             "3d_multiview_static_zero_noise",

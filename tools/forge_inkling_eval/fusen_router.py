@@ -8035,6 +8035,9 @@ class FusenRouterEngine:
                             _img_blocks_vlm = _img_blocks
                         # Compute optical flow / 3D metric depth BEFORE the VLM call when >=2 images.
                         optical_flow = ""
+                        stage1_facts = ""
+                        _msgs = [m for m in (clean_body.get("messages") or []) if isinstance(m, dict) and m.get("role") != "user"]
+                        stage1_body: dict[str, Any] | None = None
                         if n_imgs >= 2 and "Video Transcript:" not in prompt:
                             try:
                                 from metric_3d_reconstructor_slot import reconstruct_multiview_topdown_map
@@ -8054,7 +8057,7 @@ class FusenRouterEngine:
                                 _direct_prompt = (optical_flow + "\n\n" if optical_flow else "") + prompt
                                 _direct_body = {
                                     "model": _primary_vlm,
-                                    "messages": [{"role": "user", "content": [{"type": "text", "text": _direct_prompt}] + _img_blocks_vlm}],
+                                    "messages": _msgs + [{"role": "user", "content": [{"type": "text", "text": _direct_prompt}] + _img_blocks_vlm}],
                                     "max_tokens": 1600, "temperature": 0.0,
                                 }
                                 c1d, ct1d, r1d = self._call_openai_compatible_and_adapt(
@@ -8073,14 +8076,10 @@ class FusenRouterEngine:
                                         return 200, "application/json", r1d, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": plan["tier"],
                                                           "X-Fusen-Target-Model": f"megapc-5090/{plan['upstream_model']}", **cost_hdrs}
                                     stage1_facts = _direct_txt
-                                else:
-                                    stage1_facts = ""
                             except Exception:
                                 stage1_facts = ""
                         if not stage1_facts:
                             stage1_prompt = build_visual_perception_prompt(prompt, n_imgs)
-                            # Build stage-1 body: keep non-user messages + last user msg with image blocks replaced by perception prompt
-                            _msgs = [m for m in (clean_body.get("messages") or []) if isinstance(m, dict) and m.get("role") != "user"]
                             if _last_user_msg is not None:
                                 stage1_body = {**clean_body, "messages": _msgs + [{"role": "user", "content": [{"type": "text", "text": stage1_prompt}] + _img_blocks_vlm}], "max_tokens": 1600, "temperature": 0.0}
                             else:
@@ -8100,27 +8099,14 @@ class FusenRouterEngine:
                                 except Exception:
                                     continue
                         stage1_facts_eye2 = ""
-                        # Multi-frame 3D Metric Depth + Camera-Frustum Grounding when >=2 images.
-                        if n_imgs >= 2:
-                            try:
-                                from metric_3d_reconstructor_slot import reconstruct_multiview_topdown_map
-                                _r3d = reconstruct_multiview_topdown_map(_img_blocks, use_neural=True)
-                                if _r3d.get("ok") and _r3d.get("report_text"):
-                                    optical_flow = str(_r3d["report_text"])
-                            except Exception:
-                                optical_flow = ""
-                            if not optical_flow:
-                                try:
-                                    optical_flow = compute_multiframe_ego_motion_sensor(_img_blocks) or ""
-                                except Exception:
-                                    optical_flow = ""
                         # Second independent VLM eye only when 32B is unavailable or first-pass facts are thin (avoids 32GB VRAM thrashing on MegaPC).
                         _want_eye2 = ((not _vlm_sel.get("has_32b")) and n_imgs >= 2) or (len(stage1_facts) < 120)
                         if _want_eye2 and _secondary_eye and _secondary_eye != _primary_vlm:
                             try:
+                                _eye2_msgs = stage1_body["messages"] if stage1_body is not None else (_msgs + [{"role": "user", "content": [{"type": "text", "text": build_visual_perception_prompt(prompt, n_imgs)}] + _img_blocks_vlm}])
                                 _eye2_body = {
                                     "model": _secondary_eye,
-                                    "messages": stage1_body["messages"],
+                                    "messages": _eye2_msgs,
                                     "max_tokens": 700,
                                     "temperature": 0.0,
                                 }
@@ -8943,24 +8929,25 @@ class FusenRouterEngine:
                     img_blocks = downscale_image_blocks(img_blocks, max_side=640, quality=84)
                 except Exception:
                     pass
+                _of = ""
+                _is_video_tr = ("Video Transcript:" in ctx_clean) or ("Video Transcript:" in q_and_opts)
+                if len(img_blocks) >= 2 and not _is_video_tr:
+                    try:
+                        from metric_3d_reconstructor_slot import reconstruct_multiview_topdown_map
+                        _r3d = reconstruct_multiview_topdown_map(img_blocks, use_neural=True)
+                        if _r3d.get("ok") and _r3d.get("report_text"):
+                            _of = str(_r3d["report_text"])
+                    except Exception:
+                        _of = ""
+                    if not _of:
+                        try:
+                            _of = compute_multiframe_ego_motion_sensor(img_blocks) or ""
+                        except Exception:
+                            _of = ""
                 # Direct pixel-grounded 32B fast path when >=2 images + 32B available: zero blind Stage-2 loss.
                 if len(img_blocks) >= 2 and _vlm_s2.get("has_32b"):
                     try:
-                        _of = ""
-                        if "Video Transcript:" not in ctx_clean:
-                            try:
-                                from metric_3d_reconstructor_slot import reconstruct_multiview_topdown_map
-                                _r3d = reconstruct_multiview_topdown_map(img_blocks, use_neural=True)
-                                if _r3d.get("ok") and _r3d.get("report_text"):
-                                    _of = str(_r3d["report_text"])
-                            except Exception:
-                                _of = ""
-                            if not _of:
-                                try:
-                                    _of = compute_multiframe_ego_motion_sensor(img_blocks) or ""
-                                except Exception:
-                                    _of = ""
-                        _dp = ("\n\n".join(x for x in [_of, q_and_opts] if x))
+                        _dp = "\n\n".join(x for x in [_of, ctx_clean[:8000] if ctx_clean else "", q_and_opts] if x)
                         _dbody = {"model": _p_vlm_s2, "messages": [{"role": "user", "content": [{"type": "text", "text": _dp}] + img_blocks}], "max_tokens": 1600, "temperature": 0.0}
                         c_d, _ctd, r_d = self._call_openai_compatible_and_adapt(
                             url=f"{self.megapc_url}/v1/chat/completions", model=_p_vlm_s2,
@@ -9006,20 +8993,6 @@ class FusenRouterEngine:
                     except Exception:
                         continue
                 stage1_facts2 = ""
-                _of = ""
-                if len(img_blocks) >= 2:
-                    try:
-                        from metric_3d_reconstructor_slot import reconstruct_multiview_topdown_map
-                        _r3d = reconstruct_multiview_topdown_map(img_blocks, use_neural=True)
-                        if _r3d.get("ok") and _r3d.get("report_text"):
-                            _of = str(_r3d["report_text"])
-                    except Exception:
-                        _of = ""
-                    if not _of:
-                        try:
-                            _of = compute_multiframe_ego_motion_sensor(img_blocks) or ""
-                        except Exception:
-                            _of = ""
                 if (((not _vlm_s2.get("has_32b")) and len(img_blocks) >= 2) or len(stage1_facts) < 120) and _s_eye_s2 and _s_eye_s2 != _p_vlm_s2:
                     try:
                         c_e, _cte, r_e = self._call_openai_compatible_and_adapt(
@@ -9035,8 +9008,9 @@ class FusenRouterEngine:
                     except Exception:
                         stage1_facts2 = ""
                 if stage1_facts or stage1_facts2:
+                    _s2_q = f"{ctx_clean[:8000]}\n\n{q_and_opts}" if ctx_clean else q_and_opts
                     prompt = build_visual_reasoning_prompt(
-                        q_and_opts, stage1_facts or stage1_facts2,
+                        _s2_q, stage1_facts or stage1_facts2,
                         second_facts=(stage1_facts2 if stage1_facts else ""),
                         optical_flow=_of,
                     )

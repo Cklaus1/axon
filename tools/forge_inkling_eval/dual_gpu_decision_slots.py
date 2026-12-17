@@ -293,6 +293,32 @@ def _parse_section_option_verdicts(text: str, n_opts: int) -> dict[str, str]:
     return verdicts
 
 
+def verify_extracted_quotes_in_document(document: str, section_notes: list[str]) -> dict[str, Any]:
+    """Scan quoted spans (len 15..240) in `section_notes` and check each exists in `document`.
+
+    Fail-open: returns counts and a concise verification line; never raises.
+    """
+    doc_norm = re.sub(r"\s+", " ", document or "").strip().lower()
+    total = 0
+    verified = 0
+    for note in section_notes:
+        for m in re.finditer(r'"([^"]{15,240})"', note or ""):
+            quote = m.group(1).strip()
+            if not quote:
+                continue
+            total += 1
+            if re.sub(r"\s+", " ", quote).strip().lower() in doc_norm:
+                verified += 1
+    unverified = total - verified
+    line = f"[QUOTE_VERIFICATION] verified={verified}/{total} unverified={unverified}"
+    return {
+        "verified_quotes": verified,
+        "unverified_quotes": unverified,
+        "total_quotes": total,
+        "verification_line": line,
+    }
+
+
 def run_hierarchical_mapreduce_extract(
     document: str,
     question: str,
@@ -378,12 +404,15 @@ def run_hierarchical_mapreduce_extract(
         + "\n\nSection-by-Section Extracted Facts:\n"
         + "\n\n".join(section_notes)
     )
+    quote_verif = verify_extracted_quotes_in_document(doc, section_notes)
+    evidence_block = evidence_block + "\n" + quote_verif["verification_line"]
     return {
         "ok": True,
         "n_sections": len(sections),
         "section_notes": section_notes,
         "support_matrix": support_matrix,
         "evidence_block": evidence_block,
+        "quote_verification": quote_verif,
         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         "tokens_generated": total_toks,
     }
@@ -480,6 +509,18 @@ def run_self_test() -> dict[str, Any]:
     assert len(mr["support_matrix"]["A"]["supported"]) == 1, mr["support_matrix"]
     assert "[HIERARCHICAL_MAP_REDUCE_EVIDENCE" in mr["evidence_block"]
     assert "gpu0" in mr_lanes and "gpu1" in mr_lanes, mr_lanes
+    # Quote verification runs cleanly on extracted notes (verified + fabricated quote detection)
+    qv = mr["quote_verification"]
+    assert qv["verified_quotes"] >= 0 and qv["unverified_quotes"] >= 0
+    assert "[QUOTE_VERIFICATION]" in qv["verification_line"]
+    assert qv["total_quotes"] == qv["verified_quotes"] + qv["unverified_quotes"]
+    qv2 = verify_extracted_quotes_in_document(
+        long_doc,
+        [
+            'Evidence: "cooperation between diverse teams solved the crisis" and "totally fabricated nonexistent quote phrase".',
+        ],
+    )
+    assert qv2["verified_quotes"] == 1 and qv2["unverified_quotes"] == 1 and qv2["total_quotes"] == 2, qv2
 
     return {
         "ok": True,

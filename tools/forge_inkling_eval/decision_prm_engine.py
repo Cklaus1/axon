@@ -25,6 +25,7 @@ import argparse
 import ast
 import json
 import math
+import os
 import re
 import sqlite3
 from pathlib import Path
@@ -1045,10 +1046,21 @@ def apply_decision_prm_enrichment(prompt: str) -> tuple[str, dict[str, Any]]:
         if type_hint:
             prefixes.append(type_hint)
         tkg = retrieve_multi_tkg_grounding(q_part, max_hits=2)
+        wiki_found = False
         if tkg.get("grounding_found") and tkg.get("snippet_text"):
             prefixes.append(f"[LOCAL_TKG_GROUNDING]\n{tkg['snippet_text']}")
+        elif not tkg.get("grounding_found") and os.environ.get("AXON_OFFLINE_EVAL", "") != "1":
+            # Fail-open: best-effort live Wikipedia grounding when local TKG has no hit.
+            try:
+                from live_web_wiki_grounding_slot import query_wikipedia_grounding
+                wiki = query_wikipedia_grounding(q_part, max_hits=2, timeout_s=3.5)
+                if wiki.get("grounding_found") and wiki.get("snippet_text"):
+                    prefixes.append(f"[LIVE_WIKIPEDIA_GROUNDING]\n{wiki['snippet_text']}")
+                    wiki_found = True
+            except Exception:
+                pass
         enriched = ("\n\n".join(prefixes) + "\n\n" + p) if prefixes else p
-        return enriched, {"active": True, "kind": "aa_omniscience", "abstain_enabled": True, "audit": {**tkg, "type_compatibility": bool(type_hint)}}
+        return enriched, {"active": True, "kind": "aa_omniscience", "abstain_enabled": True, "audit": {**tkg, "wiki_grounding_found": wiki_found, "type_compatibility": bool(type_hint)}}
 
     # (f) General Structured MCQ with TKG grounding
     if "Options:" in p and "FINAL_ANSWER:" in p and len(p) < 12000:

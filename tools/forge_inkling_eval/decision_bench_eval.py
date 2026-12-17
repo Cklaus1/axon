@@ -570,10 +570,16 @@ def query_cereworld_decision(
         f"FINAL_ANSWER: <LETTER from {valid}> (confidence: 0.XX)"
     )
     img_paths = [p for p in (item.get("image_paths") or []) if Path(p).is_file()]
-    if img_paths:
+    video_blocks = list(item.get("video_image_blocks") or [])[:6]
+    if img_paths or video_blocks:
         content_parts: list[dict[str, Any]] = []
         for p in img_paths[:4]:
             content_parts.append({"type": "image_url", "image_url": {"url": encode_image_data_url(p)}})
+        for blk in video_blocks:
+            if isinstance(blk, dict) and blk.get("type") in ("image", "image_url", "input_image"):
+                content_parts.append(blk)
+            elif isinstance(blk, str) and blk:
+                content_parts.append({"type": "image_url", "image_url": {"url": blk}})
         content_parts.append({"type": "text", "text": item["question"] + suffix})
         messages = [{"role": "user", "content": content_parts}]
     else:
@@ -615,6 +621,7 @@ def _call_fusen_decide_choice(
     mock_fn: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     tools_list: list | None = None,
     image_paths: list[str] | None = None,
+    video_image_blocks: list[Any] | None = None,
 ) -> dict[str, Any]:
     # Truncate option text cleanly so 1-token forward pass stays bounded and distinct
     clean_opts = [f"{chr(65+i)}: {str(o).strip()[:450]}" for i, o in enumerate(options)]
@@ -626,8 +633,17 @@ def _call_fusen_decide_choice(
     }
     if tools_list:
         payload["tools"] = tools_list
+    imgs: list[Any] = []
     if image_paths:
-        payload["images"] = [encode_image_data_url(p) for p in image_paths if Path(p).is_file()]
+        imgs.extend(encode_image_data_url(p) for p in image_paths if Path(p).is_file())
+    if video_image_blocks:
+        for blk in video_image_blocks[:6]:
+            if isinstance(blk, dict) and blk.get("type") in ("image", "image_url", "input_image"):
+                imgs.append(blk)
+            elif isinstance(blk, str) and blk:
+                imgs.append(blk)
+    if imgs:
+        payload["images"] = imgs
     if mock_fn is not None:
         return mock_fn("fusen-decision", payload)
     t0 = time.perf_counter()
@@ -665,10 +681,10 @@ def query_fusen_decision(
     ctx = str(item.get("context") or "")
     q = str(item.get("short_question") or item.get("question") or "")
 
-    if len(opts) <= 8 or (item.get("image_paths") and len(opts) <= 10):
+    if len(opts) <= 8 or ((item.get("image_paths") or item.get("video_image_blocks")) and len(opts) <= 10):
         # Single-shot for short option sets, and for multimodal items (≤10 opts) where a 2-round
         # tournament would duplicate image encoding cost across 3 API calls.
-        res = _call_fusen_decide_choice(decide_url, ctx, q, opts, timeout_s=timeout_s, mock_fn=mock_fn, tools_list=item.get("tools"), image_paths=item.get("image_paths"))
+        res = _call_fusen_decide_choice(decide_url, ctx, q, opts, timeout_s=timeout_s, mock_fn=mock_fn, tools_list=item.get("tools"), image_paths=item.get("image_paths"), video_image_blocks=item.get("video_image_blocks"))
         idx = max(0, min(len(valid) - 1, int(res["selected_idx"])))
         return {
             "letter": valid[idx],
@@ -680,13 +696,14 @@ def query_fusen_decision(
 
     # >8 options (e.g. 10-way MMLU-Pro): 2-round bracket tournament (3 single-token passes)
     mid = len(opts) // 2
-    r1 = _call_fusen_decide_choice(decide_url, ctx, q, opts[:mid], timeout_s=timeout_s, mock_fn=mock_fn, tools_list=item.get("tools"), image_paths=item.get("image_paths"))
-    r2 = _call_fusen_decide_choice(decide_url, ctx, q, opts[mid:], timeout_s=timeout_s, mock_fn=mock_fn, tools_list=item.get("tools"), image_paths=item.get("image_paths"))
+    r1 = _call_fusen_decide_choice(decide_url, ctx, q, opts[:mid], timeout_s=timeout_s, mock_fn=mock_fn, tools_list=item.get("tools"), image_paths=item.get("image_paths"), video_image_blocks=item.get("video_image_blocks"))
+    r2 = _call_fusen_decide_choice(decide_url, ctx, q, opts[mid:], timeout_s=timeout_s, mock_fn=mock_fn, tools_list=item.get("tools"), image_paths=item.get("image_paths"), video_image_blocks=item.get("video_image_blocks"))
     idx1 = max(0, min(mid - 1, int(r1["selected_idx"])))
     idx2 = mid + max(0, min(len(opts) - mid - 1, int(r2["selected_idx"])))
     rf = _call_fusen_decide_choice(
         decide_url, ctx, q, [opts[idx1], opts[idx2]], timeout_s=timeout_s, mock_fn=mock_fn, tools_list=item.get("tools"),
         image_paths=item.get("image_paths"),
+        video_image_blocks=item.get("video_image_blocks"),
     )
     win_idx = idx1 if int(rf["selected_idx"]) == 0 else idx2
     total_lat = round(r1["latency_ms"] + r2["latency_ms"] + rf["latency_ms"], 2)

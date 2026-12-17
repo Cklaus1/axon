@@ -82,6 +82,7 @@ def estimate_metric_depth_map(
     t0 = time.perf_counter()
     backend = "heuristic_prior"
     depth_m: np.ndarray | None = None
+    patch_desc: np.ndarray | None = None
 
     if use_neural:
         loaded = _load_neural_depth_model(model_id)
@@ -92,8 +93,30 @@ def estimate_metric_depth_map(
                 rgb = pil_img.convert("RGB")
                 inputs = proc(images=rgb, return_tensors="pt")
                 with torch.no_grad():
-                    out = mdl(**inputs)
+                    out = mdl(**inputs, output_hidden_states=True)
                 pred = out.predicted_depth
+                # Extract L2-normalized DINOv2 spatial patch descriptors (shape (H_p, W_p, C))
+                # by skipping the CLS token which occupies index 0 of hidden_states[-1].
+                try:
+                    hs = out.hidden_states[-1][0]  # (1 + N_patches, C)
+                    n_patches = int(hs.shape[0]) - 1
+                    patch_tokens = hs[1:]  # (N_patches, C)
+                    if n_patches > 0:
+                        d_dim = int(hs.shape[-1])
+                        pv_shape = inputs["pixel_values"].shape[-2:]
+                        hp = int(pv_shape[0]) // 14
+                        wp = int(pv_shape[1]) // 14
+                        arr = patch_tokens.detach().cpu().numpy().astype(np.float32)
+                        norms = np.linalg.norm(arr, axis=1, keepdims=True)
+                        norms = np.where(norms < 1e-8, 1.0, norms)
+                        arr = arr / norms
+                        if hp * wp == n_patches:
+                            patch_desc = arr.reshape(hp, wp, d_dim)
+                        else:
+                            side = int(round(math.sqrt(n_patches)))
+                            patch_desc = arr.reshape(side, side, d_dim) if side * side == n_patches else arr
+                except Exception:
+                    patch_desc = None
                 # Depth-Anything-V2 outputs inverse relative depth (higher value = closer)
                 inv_d = pred.squeeze().detach().cpu().numpy().astype(np.float32)
                 p5, p95 = float(np.percentile(inv_d, 5)), float(np.percentile(inv_d, 95))
@@ -124,6 +147,7 @@ def estimate_metric_depth_map(
         "backend": backend,
         "shape": [int(h), int(w)],
         "depth_map": depth_m,
+        "patch_desc": patch_desc,
         "zones_m": zones,
         "min_m": round(float(depth_m.min()), 2),
         "max_m": round(float(depth_m.max()), 2),
@@ -198,6 +222,184 @@ def _decode_pil_image(blk: Any) -> Image.Image | None:
         return None
 
 
+def solve_kabsch_3d_pose(pts_a: np.ndarray, pts_b: np.ndarray) -> dict[str, Any]:
+    """Solve rigid SE(3) alignment P_b ~= R @ P_a + t for N>=4 matched 3D points via centered SVD Kabsch.
+
+    Applies the determinant sign reflection guard so R is a proper rotation (det(R) = +1), then
+    extracts camera-relative yaw (around +Y up-axis), pitch, translation (tx_m, ty_m, tz_m), and
+    inlier RMSE in meters.
+    """
+    pts_a = np.asarray(pts_a, dtype=np.float64)
+    pts_b = np.asarray(pts_b, dtype=np.float64)
+    n = pts_a.shape[0]
+    if n < 4 or pts_a.shape != pts_b.shape or n != pts_b.shape[0]:
+        return {"ok": False, "yaw_deg": 0.0, "pitch_deg": 0.0, "tx_m": 0.0, "ty_m": 0.0, "tz_m": 0.0, "rmse_m": 0.0}
+
+    ca = pts_a.mean(axis=0)
+    cb = pts_b.mean(axis=0)
+    a_c = pts_a - ca
+    b_c = pts_b - cb
+
+    h = a_c.T @ b_c
+    u, s, vt = np.linalg.svd(h)
+    d = np.sign(np.linalg.det(vt.T @ u.T))
+    if d < 0:
+        u = u.copy()
+        u[:, -1] *= -1
+    r = vt.T @ u.T
+    t = cb - r @ ca
+
+    # Extract yaw around +Y (x,z plane), pitch around +X (y,z plane)
+    yaw = math.degrees(math.atan2(-r[2, 0], r[0, 0]))
+    pitch = math.degrees(math.asin(np.clip(-r[2, 1], -1.0, 1.0)))
+    recon = (r @ pts_a.T).T + t
+    rmse = float(np.sqrt(np.mean(np.sum((pts_b - recon) ** 2, axis=1))))
+    return {
+        "ok": True,
+        "yaw_deg": round(yaw, 3),
+        "pitch_deg": round(pitch, 3),
+        "tx_m": round(float(t[0]), 4),
+        "ty_m": round(float(t[1]), 4),
+        "tz_m": round(float(t[2]), 4),
+        "rmse_m": round(rmse, 6),
+        "R": r,
+        "t": t,
+    }
+
+
+def estimate_wide_baseline_pose_dinov2(
+    dres_a: dict[str, Any],
+    dres_b: dict[str, Any],
+    fov_h_deg: float = 65.0,
+) -> dict[str, Any]:
+    """Estimate wide-baseline relative 3D camera pose via DINOv2 patch matching + RANSAC Kabsch."""
+    da = dres_a.get("patch_desc")
+    db = dres_b.get("patch_desc")
+    if da is None or db is None:
+        return {"ok": False, "n_matches": 0, "inliers": 0, "yaw_deg": 0.0, "pitch_deg": 0.0,
+                "tx_m": 0.0, "tz_m": 0.0, "rmse_m": 0.0, "summary": "no patch descriptors"}
+
+    da = np.asarray(da, dtype=np.float32)
+    db = np.asarray(db, dtype=np.float32)
+    if da.ndim == 3:
+        hp_a, wp_a, c_a = da.shape
+    else:
+        hp_a, wp_a, c_a = 0, 0, da.shape[-1]
+    if db.ndim == 3:
+        hp_b, wp_b, c_b = db.shape
+    else:
+        hp_b, wp_b, c_b = 0, 0, db.shape[-1]
+
+    da_flat = da.reshape(-1, c_a).astype(np.float32)
+    db_flat = db.reshape(-1, c_b).astype(np.float32)
+    n_a, n_b = da_flat.shape[0], db_flat.shape[0]
+    if c_a != c_b or n_a == 0 or n_b == 0:
+        return {"ok": False, "n_matches": 0, "inliers": 0, "yaw_deg": 0.0, "pitch_deg": 0.0,
+                "tx_m": 0.0, "tz_m": 0.0, "rmse_m": 0.0, "summary": "incompatible patch shapes"}
+
+    da_flat /= np.maximum(np.linalg.norm(da_flat, axis=1, keepdims=True), 1e-8)
+    db_flat /= np.maximum(np.linalg.norm(db_flat, axis=1, keepdims=True), 1e-8)
+
+    sim = da_flat @ db_flat.T  # (n_a, n_b)
+    if sim.size == 0:
+        return {"ok": False, "n_matches": 0, "inliers": 0, "yaw_deg": 0.0, "pitch_deg": 0.0,
+                "tx_m": 0.0, "tz_m": 0.0, "rmse_m": 0.0, "summary": "empty similarity"}
+
+    a_best = sim.argmax(axis=1)
+    b_best = sim.argmax(axis=0)
+    matches: list[tuple[int, int, float]] = []
+    for i in range(n_a):
+        j = int(a_best[i])
+        if int(b_best[j]) == i and float(sim[i, j]) >= 0.62:
+            matches.append((i, j, float(sim[i, j])))
+
+    if len(matches) < 4:
+        return {"ok": False, "n_matches": len(matches), "inliers": 0, "yaw_deg": 0.0, "pitch_deg": 0.0,
+                "tx_m": 0.0, "tz_m": 0.0, "rmse_m": 0.0, "summary": f"only {len(matches)} matches"}
+
+    depth_a = np.asarray(dres_a["depth_map"], dtype=np.float32)
+    depth_b = np.asarray(dres_b["depth_map"], dtype=np.float32)
+    h_a, w_a = dres_a["shape"]
+    h_b, w_b = dres_b["shape"]
+    half_fov = math.radians(fov_h_deg / 2.0)
+    fx_a = (w_a / 2.0) / max(1e-4, math.tan(half_fov))
+    fx_b = (w_b / 2.0) / max(1e-4, math.tan(half_fov))
+
+    if hp_a <= 0 or wp_a <= 0:
+        s_a = max(1, int(round(math.sqrt(n_a))))
+        hp_a, wp_a = max(1, n_a // s_a), s_a
+    if hp_b <= 0 or wp_b <= 0:
+        s_b = max(1, int(round(math.sqrt(n_b))))
+        hp_b, wp_b = max(1, n_b // s_b), s_b
+
+    pts_a_list: list[np.ndarray] = []
+    pts_b_list: list[np.ndarray] = []
+    for (ia, ib, _sim) in matches:
+        ra, ca_ = divmod(ia, wp_a)
+        rb, cb_ = divmod(ib, wp_b)
+        pix_xa = min(w_a - 1.0, (ca_ + 0.5) * (w_a / float(wp_a)))
+        pix_ya = min(h_a - 1.0, (ra + 0.5) * (h_a / float(hp_a)))
+        pix_xb = min(w_b - 1.0, (cb_ + 0.5) * (w_b / float(wp_b)))
+        pix_yb = min(h_b - 1.0, (rb + 0.5) * (h_b / float(hp_b)))
+        za = float(depth_a[int(pix_ya), int(pix_xa)])
+        zb = float(depth_b[int(pix_yb), int(pix_xb)])
+        pts_a_list.append(np.array([(pix_xa - w_a / 2.0) * za / fx_a, (pix_ya - h_a / 2.0) * za / fx_a, za], dtype=np.float64))
+        pts_b_list.append(np.array([(pix_xb - w_b / 2.0) * zb / fx_b, (pix_yb - h_b / 2.0) * zb / fx_b, zb], dtype=np.float64))
+
+    pts_a_all = np.stack(pts_a_list)
+    pts_b_all = np.stack(pts_b_list)
+    n = len(pts_a_list)
+
+    # RANSAC: 30 iterations over 4-point subsets using exact Kabsch (R, t)
+    rng = np.random.default_rng(42)
+    best_mask: np.ndarray | None = None
+    best_inliers = 0
+    best_rmse = float("inf")
+    best_pose: dict[str, Any] | None = None
+    for _ in range(30):
+        idx = rng.choice(n, size=4, replace=False)
+        pose = solve_kabsch_3d_pose(pts_a_all[idx], pts_b_all[idx])
+        if not pose.get("ok"):
+            continue
+        r, t = pose["R"], pose["t"]
+        recon = (r @ pts_a_all.T).T + t
+        errs = np.linalg.norm(pts_b_all - recon, axis=1)
+        mask = errs < 0.65
+        inlier_ct = int(mask.sum())
+        inlier_rmse = float(np.sqrt(np.mean(errs[mask] ** 2))) if inlier_ct > 0 else float("inf")
+        if inlier_ct > best_inliers or (inlier_ct == best_inliers and inlier_rmse < best_rmse):
+            best_inliers = inlier_ct
+            best_rmse = inlier_rmse
+            best_mask = mask
+            best_pose = pose
+
+    if best_pose is None or best_mask is None or best_inliers < 4:
+        return {"ok": False, "n_matches": n, "inliers": best_inliers, "yaw_deg": 0.0, "pitch_deg": 0.0,
+                "tx_m": 0.0, "tz_m": 0.0, "rmse_m": 0.0, "summary": "ransac found insufficient inliers"}
+
+    # Refit Kabsch on full winning inlier set
+    refit = solve_kabsch_3d_pose(pts_a_all[best_mask], pts_b_all[best_mask])
+    if refit.get("ok"):
+        best_pose = refit
+        best_rmse = float(refit["rmse_m"])
+
+    return {
+        "ok": True,
+        "n_matches": n,
+        "inliers": best_inliers,
+        "yaw_deg": round(float(best_pose["yaw_deg"]), 3),
+        "pitch_deg": round(float(best_pose["pitch_deg"]), 3),
+        "tx_m": round(float(best_pose["tx_m"]), 4),
+        "tz_m": round(float(best_pose["tz_m"]), 4),
+        "rmse_m": round(best_rmse, 6),
+        "summary": (
+            f"Wide-baseline DINOv2 3D pose: {best_inliers}/{n} inliers, "
+            f"yaw={best_pose['yaw_deg']:+.1f}deg, tx={best_pose['tx_m']:+.2f}m, "
+            f"tz={best_pose['tz_m']:+.2f}m, rmse={best_rmse:.3f}m"
+        ),
+    }
+
+
 def reconstruct_multiview_topdown_map(
     img_blocks: list[Any],
     *,
@@ -217,6 +419,8 @@ def reconstruct_multiview_topdown_map(
     frames_summary: list[dict[str, Any]] = []
     world_points: list[tuple[float, float]] = []
     half_fov_rad = math.radians(fov_h_deg / 2.0)
+    _recon_prev_dres: dict[str, Any] | None = None
+    _recon_report_lines: list[str] = []
 
     for idx, blk in enumerate(img_blocks[:4]):
         im = _decode_pil_image(blk)
@@ -230,6 +434,24 @@ def reconstruct_multiview_topdown_map(
 
         pose = traj[idx] if idx < len(traj) else {"x_rel": 0.0, "y_rel": 0.0, "yaw_deg": 0.0}
         cam_x, cam_y, cam_yaw = float(pose["x_rel"]), float(pose["y_rel"]), float(pose["yaw_deg"])
+
+        # Wide-baseline DINOv2 3D pose fusion: when the current frame has patch descriptors and
+        # there is a preceding frame, run estimate_wide_baseline_pose_dinov2 and fuse the recovered
+        # relative pose (yaw_deg, tx_m, tz_m) into the cumulative camera trajectory.
+        prev_dres: dict[str, Any] | None = _recon_prev_dres
+        if use_neural and idx > 0 and dres.get("patch_desc") is not None and prev_dres is not None and prev_dres.get("patch_desc") is not None:
+            wb = estimate_wide_baseline_pose_dinov2(prev_dres, dres, fov_h_deg=fov_h_deg)
+            if wb.get("ok") and wb.get("n_matches", 0) >= 6 and wb.get("rmse_m", 1e9) <= 0.5:
+                prev_pose = traj[idx - 1] if idx - 1 < len(traj) else {"x_rel": 0.0, "y_rel": 0.0, "yaw_deg": 0.0}
+                cam_x = float(prev_pose["x_rel"]) + wb["tx_m"]
+                cam_yaw = float(prev_pose["yaw_deg"]) + wb["yaw_deg"]
+                cam_y = float(prev_pose["y_rel"]) - wb["tz_m"]
+                _recon_report_lines.append(
+                    f"[WIDE_BASELINE_DINOV2_3D_POSE] Frame {idx}->{idx + 1}: "
+                    f"yaw={wb['yaw_deg']:+.1f}deg, tx={wb['tx_m']:+.2f}m, tz={wb['tz_m']:+.2f}m, "
+                    f"inliers={wb['inliers']}/{wb['n_matches']}, rmse={wb['rmse_m']:.3f}m"
+                )
+
         rad = math.radians(cam_yaw)
         c, s = math.cos(rad), math.sin(rad)
 
@@ -256,6 +478,7 @@ def reconstruct_multiview_topdown_map(
             "near_floor_m": z["bot_center"],
             "far_upper_m": z["top_center"],
         })
+        _recon_prev_dres = dres
 
     if not frames_summary:
         return {"ok": False, "frames": [], "report_text": ""}
@@ -267,6 +490,8 @@ def reconstruct_multiview_topdown_map(
     )
 
     lines = ["[METRIC_3D_RECONSTRUCTION_MAP]"]
+    for line in _recon_report_lines:
+        lines.append(line)
     if geom.get("report_text"):
         lines.append(geom["report_text"])
     for fs in frames_summary:
@@ -332,6 +557,23 @@ def run_self_test(*, probe_neural: bool = False) -> dict[str, Any]:
     assert rec["ok"] is True and len(rec["frames"]) == 2 and rec["world_points_count"] >= 20, rec
     assert "[METRIC_3D_RECONSTRUCTION_MAP]" in rec["report_text"], rec["report_text"]
 
+    # 3. Kabsch rigid SE(3) 3D pose recovery on a synthetic asymmetric point cloud
+    #    (asymmetric so R = R.T sign ambiguity cannot occur; 45 deg yaw + (1.2, 0, 2.5)m translate)
+    pts_a = np.array([
+        [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0],
+        [2.5, 0.5, 0.2], [0.3, 1.8, 0.4], [0.1, 0.6, 2.2], [1.4, 1.1, 1.7],
+    ], dtype=np.float64)
+    theta = math.radians(45.0)
+    ry = np.array([[math.cos(theta), 0.0, math.sin(theta)], [0.0, 1.0, 0.0], [-math.sin(theta), 0.0, math.cos(theta)]])
+    t = np.array([1.2, 0.0, 2.5])
+    pts_b = (pts_a @ ry.T) + t
+    pose = solve_kabsch_3d_pose(pts_a, pts_b)
+    assert pose["ok"] is True
+    assert abs(pose["yaw_deg"] - 45.0) < 1.0, pose
+    assert abs(pose["tx_m"] - 1.2) < 0.05, pose
+    assert abs(pose["tz_m"] - 2.5) < 0.05, pose
+    assert pose["rmse_m"] < 1e-4, pose
+
     return {
         "ok": True,
         "schema": "axon.metric_3d_reconstructor_slot.selftest/1",
@@ -341,6 +583,7 @@ def run_self_test(*, probe_neural: bool = False) -> dict[str, Any]:
         "passed": [
             "exact_atan2_8sector_bearing_and_rotated_yaw",
             "multiview_3d_backprojection_topdown_map",
+            "kabsch_3d_rigid_pose_recovery_45deg_yaw",
         ],
     }
 

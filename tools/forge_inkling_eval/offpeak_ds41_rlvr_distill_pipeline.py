@@ -494,6 +494,12 @@ def main() -> int:
     ap.add_argument("--dry-run-live", action="store_true", help="Verify real EvalLeakGuard against /var/lib/axon-forge/eval_datasets/")
     ap.add_argument("--n-per-domain", type=int, default=4)
     ap.add_argument("--seed", type=int, default=20261216)
+    ap.add_argument("--run-live", action="store_true", help="Run live harvest with teacher/student endpoints")
+    ap.add_argument("--teacher-url", default="http://127.0.0.1:18496/v1/chat/completions")
+    ap.add_argument("--teacher-model", default="cereworld")
+    ap.add_argument("--student-url", default="http://127.0.0.1:18496/v1/chat/completions")
+    ap.add_argument("--student-model", default="cereworld")
+    ap.add_argument("--intake-dir", default=str(DEFAULT_INTAKE_DIR))
     args = ap.parse_args()
     if args.self_test:
         res = run_self_test()
@@ -511,7 +517,22 @@ def main() -> int:
             "wrong_acc": 0,
         }, indent=2))
         return 0 if len(overlaps) == 0 else 1
-    print(json.dumps({"schema": SCHEMA, "usage": "--self-test | --dry-run-live"}, indent=2))
+    if args.run_live:
+        guard = EvalLeakGuard(DEFAULT_EVAL_DIR)
+        cur = generate_synthetic_decision_curriculum(n_per_domain=args.n_per_domain, seed=args.seed)
+        rep = harvest_verified_distill_batch(
+            curriculum=cur,
+            guard=guard,
+            teacher_url=args.teacher_url,
+            teacher_model=args.teacher_model,
+            student_url=args.student_url,
+            student_model=args.student_model,
+            intake_dir=Path(args.intake_dir),
+            write=True,
+        )
+        print(json.dumps(rep, indent=2, default=str))
+        return 0 if rep.get("ok") else 1
+    print(json.dumps({"schema": SCHEMA, "usage": "--self-test | --dry-run-live | --run-live"}, indent=2))
     return 0
 
 
