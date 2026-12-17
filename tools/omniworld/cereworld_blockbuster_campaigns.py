@@ -530,7 +530,38 @@ class CampaignRuntimeStore:
             st["committed_split"] = path
             st["world_scar"] = sp["scar_summary"]
             self._save(st)
-        return {"ok": True, "committed_split": path, "label": sp["label"], "world_scar": sp["scar_summary"], "world_delta": sp["world_delta"]}
+        cinematics = {
+            "neon_harbor": {
+                "visual_mutation": "Pier 4 micro-grid lanterns blaze turquoise while Helix Skybridge billboards flicker dark across the rain." if "power_pier4" in path else "Helix Skybridge towers flare blinding magenta while metered toll-gates lock across Pier 4 docks.",
+                "audio_shift": "Harbor synthwave drops into warm dockside bassline" if "power_pier4" in path else "Corporate drone hum overtakes Pier 4 rain ambience",
+                "live_scene_beat": "Real-time harbor skyline light-switch visible from Kuro's Ramen counter.",
+            },
+            "sunken_catacombs": {
+                "visual_mutation": "Molten amber wax seals the great iron bell as black groundwater rises knee-deep around the East Nave gothic pillars." if "quench_bell" in path else "Twin golden braziers roar to life as floodwaters drain down Basin Three sluices.",
+                "audio_shift": "Dread bronze resonance falls permanently silent; slow water lap echoes" if "quench_bell" in path else "Crackling golden torchfire echoes cleanly across dry flagstones",
+                "live_scene_beat": "Real-time East Nave water-level and brazier illumination shift.",
+            },
+            "founders_campus": {
+                "visual_mutation": "Open-source live demo banners unfurl across Waterfront Plaza while Slide Syndicate billboards go blank." if "open_source" in path else "Glass Tower HQ illuminates above the Clock Tower while indie studio lights dim along the pier.",
+                "audio_shift": "Demo Day crowd cheers swell over acoustic waterfront chill" if "open_source" in path else "Sleek boardroom ambient score replaces dockside energy",
+                "live_scene_beat": "Real-time Demo Day Plaza screen & campus lighting shift.",
+            },
+            "zen_sanctuary": {
+                "visual_mutation": "Mossy cedar belfry keeps its storm-cracked bronze bell glowing in autumn twilight." if "preserve_crack" in path else "Freshly recast gilded bronze bell gleams beneath newly shingled pagoda eaves.",
+                "audio_shift": "Haunting wild fifth-harmonic overtone drifts across the lotus pond" if "preserve_crack" in path else "Pure classical bronze chime resonates cleanly across the valley",
+                "live_scene_beat": "Real-time Cloud Bell visual & harmonic transformation.",
+            },
+            "chat_sandbox": {
+                "visual_mutation": "Festival lanterns multiply across all 8 language market stalls under the Ancient Sakura Tree." if "open_night_market" in path else "Soft amber paper lanterns dim into an intimate fireside circle around the acoustic veranda.",
+                "audio_shift": "Lively polyglot night-market murmur and acoustic guitar" if "open_night_market" in path else "Quiet fireside acoustic strings and warm tea kettle steam",
+                "live_scene_beat": "Real-time courtyard lantern density & festival mood shift.",
+            },
+        }
+        return {
+            "ok": True, "committed_split": path, "label": sp["label"],
+            "world_scar": sp["scar_summary"], "world_delta": sp["world_delta"],
+            "world_scar_cinematic": cinematics.get(world_id, {"visual_mutation": sp["scar_summary"], "audio_shift": "ambient_layer_shifted", "live_scene_beat": "Real-time scene scar applied."}),
+        }
 
     def trigger_endgame(self, world_id: str, player_id: str) -> dict[str, Any]:
         spec = CAMPAIGN_WORLD_SPECS.get(world_id)
@@ -556,7 +587,13 @@ class CampaignRuntimeStore:
         boss = next((b for b in spec.get("bosses", []) if b["boss_id"] == boss_id), None)
         if not boss:
             return {"ok": False, "error": f"unknown boss_id: {boss_id}"}
-        mv = str(move or "light_combo").strip().lower()
+        raw_mv = str(move or "light_combo").strip().lower()
+        diegetic_aliases = {
+            "rebuttal_metrics": "parry",
+            "pivot_reframe": "dodge",
+            "live_demo_drop": "heavy_strike",
+        }
+        mv = diegetic_aliases.get(raw_mv, raw_mv)
         move_stats = {
             "light_combo": (0.14, 16, 0),
             "heavy_strike": (0.22, 24, 50),
@@ -565,7 +602,7 @@ class CampaignRuntimeStore:
             "finisher": (0.38, 0, 65),
         }
         if mv not in move_stats:
-            return {"ok": False, "error": f"unknown move: {mv}"}
+            return {"ok": False, "error": f"unknown move: {raw_mv}"}
         dmg_frac, stag_add, hit_stop_ms = move_stats[mv]
         with self._lock:
             st = self._get(world_id, player_id)
@@ -622,6 +659,7 @@ class CampaignRuntimeStore:
             "ok": True,
             "boss_id": boss_id,
             "move": mv,
+            "diegetic_move_used": raw_mv,
             "damage_dealt": dmg,
             "hit_stop_ms": hit_stop_ms,
             "active_tell": tell,
@@ -685,22 +723,64 @@ class CampaignRuntimeStore:
                     circ = next((c for c in spec.get("circuits", []) if c["circuit_id"] == target_id), spec["circuits"][0])
                     gain = sum(u["lap_gain_s"] for u in spec["upgrades"] if u["upgrade_id"] in st["upgrades"])
                     has_wet_tires = "semi_slick_wet" in st.get("upgrades", [])
-                    sq_pen = 0.0 if (veh_id == "wet_spec_proto" or has_wet_tires) else (0.85 if st["weather"] == "coastal_squall" else 0.0)
+                    is_squall = st["weather"] == "coastal_squall"
+                    sq_pen = 0.0 if (veh_id == "wet_spec_proto" or has_wet_tires) else (2.45 if is_squall else 0.0)
                     lap_s = round(max(75.2, float(veh["base_lap_s"]) - gain + sq_pen), 2)
                     st["best_lap_s"] = round(min(float(st["best_lap_s"]), lap_s), 2)
                     if circ["circuit_id"] not in st.setdefault("circuits_cleared", []):
                         st["circuits_cleared"].append(circ["circuit_id"])
                     beaten = [r["rival_id"] for r in spec["rivals"] if st["best_lap_s"] <= r["target_lap_s"]]
                     st["rivals_beaten"] = beaten
+                    drift_score = int((12400 + gain * 2500) * float(veh["drift_mult"]))
+                    if drift_score >= 21000:
+                        drift_tier, next_thr = "APEX_PLATINUM", None
+                    elif drift_score >= 16000:
+                        drift_tier, next_thr = "GOLD", 21000
+                    elif drift_score >= 12000:
+                        drift_tier, next_thr = "SILVER", 16000
+                    else:
+                        drift_tier, next_thr = "BRONZE", 12000
+                    lb_rank = "#1 Coastal Dusk" if st["best_lap_s"] <= 77.20 else ("#2 Podium" if st["best_lap_s"] <= 78.42 else "#4 Qualifier")
                     self._save(st)
                     return {
                         "ok": True, "lap_s": lap_s, "best_lap_s": st["best_lap_s"], "weather": st["weather"],
+                        "optimal_line_shift": "outer_wet_groove_turn4" if is_squall else "inner_dry_apex",
+                        "pit_strategy_note": "Rain-groove semi-slicks or AWD wet-spec eliminate the +2.45s coastal squall hydroplaning penalty.",
                         "vehicle_id": veh_id, "vehicle_handling_feel": veh["handling_feel"],
                         "circuit": circ["name"], "ai_aggression_tier": circ["ai_aggression_tier"],
                         "circuits_cleared": st["circuits_cleared"],
-                        "rivals_beaten": beaten, "drift_score": int((12400 + gain * 2500) * float(veh["drift_mult"])),
-                        "callout": f"Marshal Vega (Pit Radio): Clean {lap_s}s split on {circ['name']} in {veh['name']}! Rivals beaten: {len(beaten)}/3.",
+                        "rivals_beaten": beaten, "drift_score": drift_score,
+                        "drift_tier": drift_tier, "next_tier_threshold": next_thr,
+                        "multiplier_breakdown": f"base_drift(12400) + upgrades({int(gain*2500)}) x chassis({veh['drift_mult']}x)",
+                        "leaderboard_rank": lb_rank,
+                        "callout": f"Marshal Vega (Pit Radio): Clean {lap_s}s split ({lb_rank}, {drift_tier} drift) on {circ['name']} in {veh['name']}!",
                     }
+            elif world_id == "neon_harbor":
+                if op == "skybridge_hijack_heist":
+                    st.setdefault("completed_challenges", [])
+                    if "skybridge_hijack_heist" not in st["completed_challenges"]:
+                        st["completed_challenges"].append("skybridge_hijack_heist")
+                        self._save(st)
+                    return {
+                        "ok": True, "heist_ok": True, "broadcast_reach": "all_12_harbor_districts",
+                        "syndicate_morale_delta": 25,
+                        "setpiece_beat": "Echo-9 splices the 2087 Pier 4 brownout audit live onto every Helix skybridge billboard for 90 seconds while dodging patrol searchlights!",
+                    }
+            elif world_id == "founders_campus":
+                if op == "companion_quest":
+                    cquests = {
+                        "maya_chess_mentorship": {"npc": "Maya Chen", "assist": "blitz_composure_buff", "beat": "Beat Maya's 3-minute Waterfront Chess endgame to earn her Demo Day keynote endorsement."},
+                        "devon_overnight_ship": {"npc": "Devon Park", "assist": "zero_latency_live_demo", "beat": "Pair-program a zero-crash live WebGL build on the Computing Wings floor before sunrise."},
+                        "elena_open_hardware_pact": {"npc": "Elena Rostova", "assist": "open_silicon_crowd_rally", "beat": "Audit Sterling's liquidation clause with Elena and rally indie hardware builders to your stage."},
+                    }
+                    qid = target_id if target_id in cquests else "maya_chess_mentorship"
+                    cq = cquests[qid]
+                    bonds = st.setdefault("friendship_bonds", {})
+                    if qid not in st.setdefault("completed_challenges", []):
+                        st["completed_challenges"].append(qid)
+                        bonds[cq["npc"]] = int(bonds.get(cq["npc"], 0)) + 2
+                    self._save(st)
+                    return {"ok": True, "companion_quest": qid, "npc": cq["npc"], "unlocked_assist": cq["assist"], "bond_level": bonds.get(cq["npc"], 2), "story_beat": cq["beat"]}
             elif world_id == "zen_sanctuary":
                 if op == "tabletop_ladder_match":
                     tiers = spec.get("ladder_tiers") or []
@@ -757,15 +837,35 @@ class CampaignRuntimeStore:
                     self._save(st)
                 return {"ok": True, "ritual": rit, "harmony_score": st["harmony_score"], "completed_rituals": st["completed_rituals"]}
             elif world_id == "chat_sandbox":
+                if op == "tea_rest":
+                    st["social_energy"] = 100
+                    self._save(st)
+                    return {"ok": True, "social_energy": 100, "note": "Shared a warm pot of roasted barley tea with Kenji — social energy fully restored."}
                 if op == "polyglot_clue_translate":
-                    if target_id == "sakura_lantern_riddle" and "founders_teahouse_poem" not in st.setdefault("keepsake_collection", []):
-                        st["keepsake_collection"].append("founders_teahouse_poem")
-                        bonds = st.setdefault("friendship_bonds", {})
+                    riddles = {
+                        "sakura_lantern_riddle": ("JA", "Sakura lanterns bloom where twelve strangers first shared tea under rain.", "founders_teahouse_poem"),
+                        "torii_dusk_riddle": ("ES", "Between twin vermilion gates, no guest leaves carrying another's secret.", "vermilion_oath_charm"),
+                        "barley_tea_riddle": ("FR", "When the last chess clock stops at dawn, the kettle still remembers every voice.", "first_night_founder_chronicle"),
+                    }
+                    if target_id not in riddles:
+                        return {"ok": False, "error": f"unknown riddle: {target_id}"}
+                    lang, trans, keepsake = riddles[target_id]
+                    kc = st.setdefault("keepsake_collection", [])
+                    if keepsake not in kc:
+                        kc.append(keepsake)
+                    done_r = st.setdefault("translated_riddles", [])
+                    bonds = st.setdefault("friendship_bonds", {})
+                    if target_id not in done_r:
+                        done_r.append(target_id)
                         bonds["Aria"] = int(bonds.get("Aria", 0)) + 2
-                        self._save(st)
-                        return {"ok": True, "translation": " sakura lanterns bloom where founders first shared tea — the poem lives on.",
-                                "keepsake_unlocked": "founders_teahouse_poem", "aria_bond": bonds["Aria"]}
-                    return {"ok": False, "error": f"unknown or already-unlocked riddle: {target_id}"}
+                        st["social_energy"] = max(0, int(st.get("social_energy", 100)) - 15)
+                    self._save(st)
+                    return {
+                        "ok": True, "riddle_id": target_id, "language": lang, "translation": trans,
+                        "keepsake_unlocked": keepsake, "mystery_stage": len(done_r), "mystery_complete": len(done_r) >= 3,
+                        "aria_bond": bonds.get("Aria", 2), "social_energy": int(st.get("social_energy", 100)),
+                        "bond_tier": "Confidant" if bonds.get("Aria", 0) >= 4 else "Kindred Guest",
+                    }
                 if op == "festival_split":
                     if st.get("committed_split"):
                         return {"ok": False, "irreversible_refused": True, "committed_split": st["committed_split"],
@@ -943,6 +1043,20 @@ def run_self_test() -> dict[str, Any]:
             gft = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p1", "action": "signature_activity", "op": "trade_gift", "target_id": "calligraphy_fan", "weather": "Aria"}, st)
             clad = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p1", "action": "signature_activity", "op": "tabletop_ladder_match"}, st)
             checks["chat_sandbox_hospitality_ok"] = bool(c1["ok"] and dq["ok"] and dec["ok"] and gft["ok"] and clad["ok"] and clad["tabletop_elo"] == 1400)
+            # 9. Wave 6 checks: Speedway 2.45s squall + Drift Tiers, Neon Heist, Venture Diegetic Debate & Companion Quests, Chat 3-Riddle Mystery & Energy
+            nh_h = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p6", "action": "signature_activity", "op": "skybridge_hijack_heist"}, st)
+            fc_cq = handle_campaign_api({"world_id": "founders_campus", "player_id": "p6", "action": "signature_activity", "op": "companion_quest", "target_id": "maya_chess_mentorship"}, st)
+            fc_db = handle_campaign_api({"world_id": "founders_campus", "player_id": "p6", "action": "boss_combat_step", "boss_id": "boss_fc_pitch_skeptic", "move": "rebuttal_metrics"}, st)
+            cs_r1 = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p6", "action": "signature_activity", "op": "polyglot_clue_translate", "target_id": "sakura_lantern_riddle"}, st)
+            cs_r2 = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p6", "action": "signature_activity", "op": "polyglot_clue_translate", "target_id": "torii_dusk_riddle"}, st)
+            cs_r3 = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p6", "action": "signature_activity", "op": "polyglot_clue_translate", "target_id": "barley_tea_riddle"}, st)
+            cs_rest = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p6", "action": "signature_activity", "op": "tea_rest"}, st)
+            checks["wave6_graduation_systems_ok"] = bool(
+                nh_h.get("heist_ok") and fc_cq.get("unlocked_assist") == "blitz_composure_buff"
+                and fc_db.get("diegetic_move_used") == "rebuttal_metrics" and fc_db.get("counter_bonus_triggered")
+                and cs_r1.get("ok") and cs_r2.get("ok") and cs_r3.get("mystery_complete") and cs_rest.get("social_energy") == 100
+                and lap.get("drift_tier") in ("SILVER", "GOLD", "APEX_PLATINUM") and s1.get("world_scar_cinematic")
+            )
         finally:
             st.close()
     ok = all(checks.values())
