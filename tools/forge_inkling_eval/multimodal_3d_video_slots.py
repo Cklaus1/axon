@@ -551,7 +551,7 @@ def resolve_video_mme_keyframes(
     video_id: str,
     *,
     video_dir: str = DEFAULT_VIDEO_MME_DIR,
-    max_frames: int = 6,
+    max_frames: int = 10,
 ) -> dict[str, Any]:
     """Auto-resolve a cached Video-MME video file or frame directory into keyframe image blocks."""
     if not video_id:
@@ -567,7 +567,7 @@ def resolve_video_mme_keyframes(
         base / f"{video_id}.mov",
     ):
         if cand.exists():
-            return extract_video_keyframes(str(cand), max_frames=max_frames)
+            return extract_video_keyframes(str(cand), max_frames=max_frames, max_width=512)
     return {"ok": False, "frames": [], "image_blocks": [], "timeline_caption": ""}
 
 

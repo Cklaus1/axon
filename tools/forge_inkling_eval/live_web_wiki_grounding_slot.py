@@ -76,6 +76,69 @@ def _fail_open(latency_ms: float = 0.0) -> dict:
             "snippet_text": "", "latency_ms": latency_ms}
 
 
+def _extract_entity_queries(question: str) -> list[str]:
+    """Extract up to 2 multi-word capitalized proper-noun entity phrases."""
+    # Strip sentence-initial question words
+    text = re.sub(r"^(?:What|Which|Who|When|Where|Why|How|Factual|Research|Question)\b\s*", "", question.strip(), flags=re.I)
+    # Find quoted entity phrases
+    quoted = re.findall(r'"([^"]+)"', text)
+    results = [q.strip() for q in quoted if len(q.strip()) > 2]
+    # Find multi-word capitalized sequences (2+ capitalized words)
+    caps = re.findall(r"(?:[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+)", text)
+    results.extend(c.strip() for c in caps if len(c.strip()) > 4)
+    # Deduplicate and cap
+    seen: set[str] = set()
+    out: list[str] = []
+    for r in results:
+        key = r.lower()
+        if key not in seen and len(out) < 2:
+            seen.add(key)
+            out.append(r)
+    return out
+
+
+def query_multihop_wikipedia_grounding(
+    question: str,
+    *,
+    max_hits: int = 3,
+    timeout_s: float = 4.5,
+    fetch_fn=None,
+    _cache: _Cache | None = None,
+) -> dict:
+    """Multi-hop grounding: primary query + up to 2 entity phrase queries, merged & deduped."""
+    t0 = time.monotonic()
+    r = query_wikipedia_grounding(question, max_hits=2, timeout_s=timeout_s, fetch_fn=fetch_fn, _cache=_cache)
+    if not r.get("ok"):
+        return _fail_open(round((time.monotonic() - t0) * 1000, 2))
+    hits: list[dict] = list(r["hits"])
+    seen_titles: set[str] = {h["title"].lower() for h in hits}
+    queries = [question]
+    for ent in _extract_entity_queries(question):
+        queries.append(ent)
+        if len(queries) > 3:
+            break
+        er = query_wikipedia_grounding(ent, max_hits=1, timeout_s=timeout_s, fetch_fn=fetch_fn, _cache=_cache)
+        if er.get("ok") and er.get("grounding_found"):
+            for h in er["hits"]:
+                if h["title"].lower() not in seen_titles:
+                    seen_titles.add(h["title"].lower())
+                    hits.append(h)
+    if len(hits) > max_hits:
+        hits = hits[:max_hits]
+    snippet_text = _format_snippet(hits)
+    if len(snippet_text) > 1500:
+        snippet_text = snippet_text[:1500]
+    latency_ms = round((time.monotonic() - t0) * 1000, 2)
+    return {
+        "ok": True,
+        "grounding_found": bool(hits),
+        "hits": hits,
+        "snippet_text": snippet_text,
+        "queries": queries,
+        "latency_ms": latency_ms,
+    }
+
+
 def _format_snippet(hits: list[dict]) -> str:
     if not hits:
         return ""
@@ -250,6 +313,33 @@ def _self_test() -> dict:
 
     r4 = query_wikipedia_grounding("xyzzyblorple", fetch_fn=empty_fetch, _cache=_Cache())
     assert r4["ok"] is False
+    wrong += 0
+
+    # 6. Multi-hop entity grounding merges primary + entity hits
+    def multihop_mock(url: str, timeout_s: float = 4.0) -> dict:
+        if "list=search" in url:
+            if "Eiffel Tower" in url or "Paris" in url:
+                return {"query": {"search": [
+                    {"title": "Eiffel Tower", "snippet": "Eiffel Tower is a landmark in <b>Paris</b>."},
+                ]}}
+            if "France" in url or "capital" in url:
+                return {"query": {"search": [
+                    {"title": "France", "snippet": "France is in Europe; capital is Paris."},
+                ]}}
+            return {"query": {"search": []}}
+        return {"query": {"pages": {
+            "1": {"title": "Eiffel Tower", "extract": "Eiffel Tower is a landmark in Paris."},
+            "2": {"title": "France", "extract": "France is in Europe; capital is Paris."},
+        }}}
+
+    mh = query_multihop_wikipedia_grounding(
+        "What is the capital of France and what is the Eiffel Tower?",
+        fetch_fn=multihop_mock, _cache=_Cache(),
+    )
+    assert mh["ok"] is True
+    assert len(mh["hits"]) >= 1
+    assert "France" in mh["snippet_text"] or "Eiffel" in mh["snippet_text"]
+    assert len(mh["hits"]) <= 3
     wrong += 0
 
     return {"ok": True, "wrong_acc": wrong}

@@ -7482,6 +7482,27 @@ class FusenRouterEngine:
         # AA-Omniscience TKG).  No-ops (returns active=False) for ordinary chat turns.
         if not bool(body.get("tools") or clean_body.get("tools")) and not has_images and not is_stream and prompt:
             try:
+                # ARC-AGI-2 program synthesis: iterative dual-lane hypothesis verification on grid tasks
+                if ("Training Pairs:" in prompt) and ("Test Input Grid:" in prompt):
+                    from arc_grid_synthesis_slot import run_arc_program_synthesis_loop
+                    call_p, call_s = self._make_dual_gpu_lane_callers()
+                    res = run_arc_program_synthesis_loop(prompt, call_p, call_s, max_rounds=3, max_wall_s=65.0)
+                    if res.get("ok") and res.get("final_text"):
+                        resp_obj = {
+                            "id": f"chatcmpl-{trace_id}",
+                            "object": "chat.completion",
+                            "created": int(time.time()),
+                            "model": requested_model,
+                            "choices": [{"index": 0, "message": {"role": "assistant", "content": res["final_text"]}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": len(prompt) // 4, "completion_tokens": int(res.get("tokens_generated") or 0),
+                                      "total_tokens": (len(prompt) // 4) + int(res.get("tokens_generated") or 0)},
+                        }
+                        self._record_done(trace_id, requested_model, "arc_grid_synthesis", requested_model, t0)
+                        raw = json.dumps(resp_obj).encode("utf-8")
+                        return 200, "application/json", raw, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": "arc_grid_synthesis"}
+            except Exception:
+                pass
+            try:
                 from decision_prm_engine import apply_decision_prm_enrichment as _prm_enrich
                 enriched_p, prm_meta = _prm_enrich(prompt)
                 # Branch: academic MCQ -> verifier-gated best-of-N with dual lanes (fast-path on agreement, debate on split)
@@ -7520,10 +7541,7 @@ class FusenRouterEngine:
                             if len(opts_lb) >= 2:
                                 mr = run_hierarchical_mapreduce_extract(m_doc.group(1), q_lb, opts_lb, call_p, call_s)
                                 if mr.get("ok") and mr.get("evidence_block"):
-                                    if "Full Document Context:" in enriched_p:
-                                        enriched_p = mr["evidence_block"] + "\n\n" + enriched_p.split("Full Document Context:", 1)[0] + "\n\nQuestion:\n" + m_doc.group(2)
-                                    else:
-                                        enriched_p = mr["evidence_block"] + "\n\n" + enriched_p
+                                    enriched_p = mr["evidence_block"] + "\n\n" + enriched_p
                     except Exception:
                         pass
                 # Branch: rewardbench -> parallel dual-GPU pairwise judge elimination with swapped-order championship
@@ -8030,7 +8048,7 @@ class FusenRouterEngine:
                         _img_blocks_vlm = _img_blocks
                         try:
                             from multimodal_3d_video_slots import downscale_image_blocks
-                            _img_blocks_vlm = downscale_image_blocks(_img_blocks, max_side=640, quality=84)
+                            _img_blocks_vlm = downscale_image_blocks(_img_blocks, max_side=(768 if len(_img_blocks) == 1 else 640), quality=84)
                         except Exception:
                             _img_blocks_vlm = _img_blocks
                         # Compute optical flow / 3D metric depth BEFORE the VLM call when >=2 images.
@@ -8038,7 +8056,7 @@ class FusenRouterEngine:
                         stage1_facts = ""
                         _msgs = [m for m in (clean_body.get("messages") or []) if isinstance(m, dict) and m.get("role") != "user"]
                         stage1_body: dict[str, Any] | None = None
-                        if n_imgs >= 2 and "Video Transcript:" not in prompt:
+                        if n_imgs >= 2 and not any(_tok in prompt for _tok in ("Video Transcript:", "Video Domain:", "\nTranscript:")):
                             try:
                                 from metric_3d_reconstructor_slot import reconstruct_multiview_topdown_map
                                 _r3d = reconstruct_multiview_topdown_map(_img_blocks, use_neural=True)
@@ -8081,9 +8099,9 @@ class FusenRouterEngine:
                         if not stage1_facts:
                             stage1_prompt = build_visual_perception_prompt(prompt, n_imgs)
                             if _last_user_msg is not None:
-                                stage1_body = {**clean_body, "messages": _msgs + [{"role": "user", "content": [{"type": "text", "text": stage1_prompt}] + _img_blocks_vlm}], "max_tokens": 1600, "temperature": 0.0}
+                                stage1_body = {**clean_body, "messages": _msgs + [{"role": "user", "content": [{"type": "text", "text": stage1_prompt}] + _img_blocks_vlm}], "max_tokens": 1100, "temperature": 0.0}
                             else:
-                                stage1_body = {**clean_body, "messages": [{"role": "user", "content": stage1_prompt}], "max_tokens": 1600, "temperature": 0.0}
+                                stage1_body = {**clean_body, "messages": [{"role": "user", "content": stage1_prompt}], "max_tokens": 1100, "temperature": 0.0}
                             for _cand_vlm in ([_primary_vlm] if _primary_vlm == self.megapc_vision_model else [_primary_vlm, self.megapc_vision_model]):
                                 try:
                                     c1, ct1, r1 = self._call_openai_compatible_and_adapt(
@@ -8926,11 +8944,11 @@ class FusenRouterEngine:
                 _p_vlm_s2 = str(_vlm_s2.get("primary") or self.megapc_vision_model)
                 _s_eye_s2 = str(_vlm_s2.get("secondary") or "gemma4:e4b")
                 try:
-                    img_blocks = downscale_image_blocks(img_blocks, max_side=640, quality=84)
+                    img_blocks = downscale_image_blocks(img_blocks, max_side=(768 if len(img_blocks) == 1 else 640), quality=84)
                 except Exception:
                     pass
                 _of = ""
-                _is_video_tr = ("Video Transcript:" in ctx_clean) or ("Video Transcript:" in q_and_opts)
+                _is_video_tr = any(_tok in ctx_clean for _tok in ("Video Transcript:", "Video Domain:", "\nTranscript:")) or any(_tok in q_and_opts for _tok in ("Video Transcript:", "Video Domain:", "\nTranscript:"))
                 if len(img_blocks) >= 2 and not _is_video_tr:
                     try:
                         from metric_3d_reconstructor_slot import reconstruct_multiview_topdown_map
@@ -8948,7 +8966,7 @@ class FusenRouterEngine:
                 if len(img_blocks) >= 2 and _vlm_s2.get("has_32b"):
                     try:
                         _dp = "\n\n".join(x for x in [_of, ctx_clean[:8000] if ctx_clean else "", q_and_opts] if x)
-                        _dbody = {"model": _p_vlm_s2, "messages": [{"role": "user", "content": [{"type": "text", "text": _dp}] + img_blocks}], "max_tokens": 1600, "temperature": 0.0}
+                        _dbody = {"model": _p_vlm_s2, "messages": [{"role": "user", "content": [{"type": "text", "text": _dp}] + img_blocks}], "max_tokens": 1100, "temperature": 0.0}
                         c_d, _ctd, r_d = self._call_openai_compatible_and_adapt(
                             url=f"{self.megapc_url}/v1/chat/completions", model=_p_vlm_s2,
                             api_key="ollama", api_shape="openai", clean_body=_dbody,
@@ -8981,7 +8999,7 @@ class FusenRouterEngine:
                         c_p, _ct, r_p = self._call_openai_compatible_and_adapt(
                             url=f"{self.megapc_url}/v1/chat/completions", model=_cand_v,
                             api_key="ollama", api_shape="openai",
-                            clean_body={"model": _cand_v, "messages": msgs, "max_tokens": 1600, "temperature": 0.0},
+                            clean_body={"model": _cand_v, "messages": msgs, "max_tokens": 1100, "temperature": 0.0},
                             requested_model=_cand_v, trace_id="system2_decision",
                             tier="tier_2_megapc_5090_vision", is_stream=False,
                         )
@@ -9022,19 +9040,20 @@ class FusenRouterEngine:
                 try:
                     from dual_gpu_decision_slots import run_pairwise_judge_tournament
                     _cp, _cs = self._make_dual_gpu_lane_callers()
-                    res = run_pairwise_judge_tournament(str(context or "")[:2000], clean_opts, _cp, _cs)
+                    res = run_pairwise_judge_tournament(str(context or "")[:4000], clean_opts, _cp, _cs)
                     if res.get("ok"):
                         return (int(res["winner_idx"]), float(res["confidence"]), round((_time.perf_counter() - t0) * 1000.0, 2), int(res.get("tokens_generated") or 0))
                 except Exception:
                     pass
-            # Long-context: hierarchical map-reduce evidence extraction to avoid 60K noise burial.
+            # Long-context: hierarchical map-reduce evidence extraction + BM25/full context retention.
             if len(ctx_clean) >= 20000:
                 try:
                     from dual_gpu_decision_slots import run_hierarchical_mapreduce_extract
                     _cp, _cs = self._make_dual_gpu_lane_callers()
                     mr = run_hierarchical_mapreduce_extract(ctx_clean, str(question or ""), clean_opts, _cp, _cs)
                     if mr.get("ok") and mr.get("evidence_block"):
-                        prompt = mr["evidence_block"] + "\n\n" + q_and_opts
+                        _enr = apply_decision_prm_enrichment(prompt)[0]
+                        prompt = mr["evidence_block"] + "\n\n" + (_enr if len(_enr) <= 45000 else (_enr[:40000] + "\n\n" + q_and_opts))
                     else:
                         prompt = apply_decision_prm_enrichment(prompt)[0]
                 except Exception:
@@ -9156,12 +9175,14 @@ class FusenRouterEngine:
                         tools_list=body.get("tools"),
                     )
                     context_s = str(body.get("context") or "")
+                    _is_rb = ("User Prompt:" in context_s and len(options) == 4)
+                    _w_a, _w_b = (0.95, 0.05) if _is_rb else (0.82, 0.18)
                     probs_list = out.get("probs_list") or []
                     top1 = max(probs_list) if probs_list else 0.0
                     srt = sorted(probs_list, reverse=True)
                     margin = (srt[0] - srt[1]) if len(srt) >= 2 else 1.0
                     schema_sig = str(out.get("schema_signal") or "neutral")
-                    escalate = (len(context_s) > 3500) or (top1 < 0.72) or (margin < 0.30)
+                    escalate = (len(context_s) > 3500) or (top1 < 0.72) or (margin < 0.30) or _is_rb
                     if (
                         escalate
                         and schema_sig in ("tool_call_valid", "missing_tool", "missing_required_info")
@@ -9178,7 +9199,7 @@ class FusenRouterEngine:
                             rem2 = (1.0 - c2_clamped) / max(1, n - 1)
                             p_sys2 = [c2_clamped if i == idx2 else rem2 for i in range(n)]
                             base = probs_list if len(probs_list) == n else [1.0 / n] * n
-                            p_fused = [round(0.82 * a + 0.18 * b, 6) for a, b in zip(p_sys2, base)]
+                            p_fused = [round(_w_a * a + _w_b * b, 6) for a, b in zip(p_sys2, base)]
                             tot = sum(p_fused) or 1.0
                             p_fused = [round(p / tot, 6) for p in p_fused]
                             best = max(range(n), key=lambda i: p_fused[i])

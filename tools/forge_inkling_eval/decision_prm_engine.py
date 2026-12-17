@@ -963,7 +963,8 @@ def apply_decision_prm_enrichment(prompt: str) -> tuple[str, dict[str, Any]]:
     Non-decision prompts are returned completely untouched with `active=False`.
     """
     p = prompt or ""
-    abstain_enabled = "i do not know / abstain" in p.lower()
+    open_factual = ("factual research question:" in p.lower()) or ("reply exactly: i do not know" in p.lower())
+    abstain_enabled = ("i do not know / abstain" in p.lower()) or open_factual
 
     # (a) When2Call / Tool-Calling Decision PRM
     if "Available Tools:" in p and "[tool_call]" in p:
@@ -1041,6 +1042,9 @@ def apply_decision_prm_enrichment(prompt: str) -> tuple[str, dict[str, Any]]:
     # (e) Abstain-Enabled Factual QA (AA-Omniscience Decision) -> Multi-TKG Grounding + Type Compatibility
     if abstain_enabled:
         q_part = p.split("IMPORTANT:", 1)[0].strip()
+        # Strip boilerplate prefixes for open-ended factual research questions
+        q_part = re.sub(r"^Factual Research Question:\s*", "", q_part, flags=re.I).strip()
+        q_part = re.sub(r"^Answer concisely\b.*?\.", "", q_part, flags=re.I).strip()
         prefixes: list[str] = []
         type_hint = _check_option_type_compatibility(q_part, _parse_options_from_prompt(p))
         if type_hint:
@@ -1049,16 +1053,28 @@ def apply_decision_prm_enrichment(prompt: str) -> tuple[str, dict[str, Any]]:
         wiki_found = False
         if tkg.get("grounding_found") and tkg.get("snippet_text"):
             prefixes.append(f"[LOCAL_TKG_GROUNDING]\n{tkg['snippet_text']}")
-        elif not tkg.get("grounding_found") and os.environ.get("AXON_OFFLINE_EVAL", "") != "1":
-            # Fail-open: best-effort live Wikipedia grounding when local TKG has no hit.
-            try:
-                from live_web_wiki_grounding_slot import query_wikipedia_grounding
-                wiki = query_wikipedia_grounding(q_part, max_hits=2, timeout_s=3.5)
-                if wiki.get("grounding_found") and wiki.get("snippet_text"):
-                    prefixes.append(f"[LIVE_WIKIPEDIA_GROUNDING]\n{wiki['snippet_text']}")
-                    wiki_found = True
-            except Exception:
-                pass
+        elif open_factual:
+            # Open-ended factual research: always try live Wikipedia grounding
+            if os.environ.get("AXON_OFFLINE_EVAL", "") != "1":
+                try:
+                    from live_web_wiki_grounding_slot import query_multihop_wikipedia_grounding
+                    wiki = query_multihop_wikipedia_grounding(q_part, max_hits=3, timeout_s=4.5)
+                    if wiki.get("grounding_found") and wiki.get("snippet_text"):
+                        prefixes.append(f"[LIVE_WIKIPEDIA_GROUNDING]\n{wiki['snippet_text'][:1400]}")
+                        wiki_found = True
+                except Exception:
+                    pass
+        else:
+            # MCQ abstain: only Wikipedia fallback when local TKG misses, cap to 900 chars
+            if os.environ.get("AXON_OFFLINE_EVAL", "") != "1":
+                try:
+                    from live_web_wiki_grounding_slot import query_wikipedia_grounding
+                    wiki = query_wikipedia_grounding(q_part, max_hits=2, timeout_s=3.5)
+                    if wiki.get("grounding_found") and wiki.get("snippet_text"):
+                        prefixes.append(f"[LIVE_WIKIPEDIA_GROUNDING]\n{wiki['snippet_text'][:900]}")
+                        wiki_found = True
+                except Exception:
+                    pass
         enriched = ("\n\n".join(prefixes) + "\n\n" + p) if prefixes else p
         return enriched, {"active": True, "kind": "aa_omniscience", "abstain_enabled": True, "audit": {**tkg, "wiki_grounding_found": wiki_found, "type_compatibility": bool(type_hint)}}
 

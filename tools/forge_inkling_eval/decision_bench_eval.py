@@ -570,7 +570,7 @@ def query_cereworld_decision(
         f"FINAL_ANSWER: <LETTER from {valid}> (confidence: 0.XX)"
     )
     img_paths = [p for p in (item.get("image_paths") or []) if Path(p).is_file()]
-    video_blocks = list(item.get("video_image_blocks") or [])[:6]
+    video_blocks = list(item.get("video_image_blocks") or [])[:10]
     if img_paths or video_blocks:
         content_parts: list[dict[str, Any]] = []
         for p in img_paths[:4]:
@@ -624,7 +624,8 @@ def _call_fusen_decide_choice(
     video_image_blocks: list[Any] | None = None,
 ) -> dict[str, Any]:
     # Truncate option text cleanly so 1-token forward pass stays bounded and distinct
-    clean_opts = [f"{chr(65+i)}: {str(o).strip()[:450]}" for i, o in enumerate(options)]
+    opt_cap = 2200 if "User Prompt:" in context else 450
+    clean_opts = [f"{chr(65+i)}: {str(o).strip()[:opt_cap]}" for i, o in enumerate(options)]
     payload = {
         "kind": "choice",
         "context": context[:160_000],
@@ -637,7 +638,7 @@ def _call_fusen_decide_choice(
     if image_paths:
         imgs.extend(encode_image_data_url(p) for p in image_paths if Path(p).is_file())
     if video_image_blocks:
-        for blk in video_image_blocks[:6]:
+        for blk in video_image_blocks[:10]:
             if isinstance(blk, dict) and blk.get("type") in ("image", "image_url", "input_image"):
                 imgs.append(blk)
             elif isinstance(blk, str) and blk:
