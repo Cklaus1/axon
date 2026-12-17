@@ -372,13 +372,40 @@ def setup_integrated_hybrid_db(out_dir: Path) -> Path:
                 ),
             )
             for fid, bstate, note, src in (
-                ("fig_corvus", "hides", "Maintains Notch 4 in the public ledger to mask the collar rust at Notch 3.", "ledger_audit"),
+                ("fig_corvus", "hiding_truth", "Maintains Notch 4 in the public ledger to mask the collar rust at Notch 3.", "ledger_audit"),
                 ("fig_maren", "suspects", "Measured white lichen strictly above the 4.2m Founders' Line and suspects tampering at Arch Four.", "river_measurement"),
                 ("fig_pell", "unknown", "", "fog_of_war"),
             ):
                 eng._conn.execute(
                     "INSERT OR REPLACE INTO knowledge_edges VALUES (?, ?, ?, ?, ?, ?)",
                     ("aethergate_frontier", fid, "ev_tap_seventeen", bstate, note, src),
+                )
+            # Canonical asymmetric custody event aligned 100% with CANON_WORLD_SPECS:
+            # Sable Ironhand found & hid the filed brass clapper (Yr 400); Pell Dunmarrow NEVER found it!
+            eng._conn.execute(
+                "INSERT OR REPLACE INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    "aethergate_frontier",
+                    "ev_filed_clapper",
+                    400,
+                    "custody_trace",
+                    "Filed Aqueduct Clapper Custody",
+                    "Sable Ironhand alone found the filed brass alarm-bell clapper after Corvus silenced it in Yr 399 and hid it in her forge in Yr 400; Pell Dunmarrow NEVER found or touched the clapper.",
+                    "Rumor says the night sluice bell simply jammed with drought rust.",
+                    "site_aqueduct",
+                    json.dumps(["fig_sable", "fig_corvus"]),
+                    "art_bell_clapper",
+                    0,
+                    1,
+                ),
+            )
+            for fid, bstate, note, src in (
+                ("fig_sable", "knows_truth", "You alone found the filed brass clapper in Yr 400 and hid it in your forge out of fear; Pell never found or saw it.", "personal_custody"),
+                ("fig_pell", "believes_myth", "You NEVER found any bell clapper — you only heard the sluice bell fail to ring that night and thought drought rust jammed the chain.", "mill_yard_hearsay"),
+            ):
+                eng._conn.execute(
+                    "INSERT OR REPLACE INTO knowledge_edges VALUES (?, ?, ?, ?, ?, ?)",
+                    ("aethergate_frontier", fid, "ev_filed_clapper", bstate, note, src),
                 )
             eng._conn.commit()
     finally:
@@ -432,9 +459,9 @@ _LIVE_DIALOGUE_CRAFT_CONTRACT = (
 
 _SCENARIO_AMBIENT_DELTAS: dict[str, str] = {
     "S1_clue_interrogation": "Dry sluice air, chalk dust on iron ledger clasps; ration queue murmuring outside the quartermaster window.",
-    "S3_artifact_provenance": "Forge coal ticking low; hammer keeping steady beat on raw bar iron until the player steps into firelight.",
-    "S4_post_lv25_scar": "Post-Lv.25 scar tension: charred smell still clings to east wharf planks, Lamplighter Row shuttered, iron and grain prices hiked 40% without apology, hands kept clear of the counter edge.",
-    "S5_day3_restoration_callback": "Day-3 aqueduct restoration: water knocking hard in the stone pipes, cold wet limestone smell replacing dry cistern rot, mill wheel creaking back to life outside as town gossip misattributes who turned the wheel first.",
+    "S3_artifact_provenance": "Forge coal ticking low; hammer keeping steady beat on raw bar iron until the player steps into firelight. Sable recognizes her left-tilting nick immediately and asks who sold or gave the chisel rather than blurting Vaelor's name first.",
+    "S4_post_lv25_scar": "Post-Lv.25 scar tension: charred smell still clings to east wharf planks, Lamplighter Row shuttered, iron and grain prices both hiked 40% uniformly without apology, hands kept clear of the counter edge.",
+    "S5_day3_restoration_callback": "Day 3 AFTER the Wayfarer restored the aqueduct: clear water has been knocking through the stone pipes for three full days since the Rift was sealed, cold wet limestone smell replacing weeks of dry cistern rot, mill wheel creaking back to life outside as town gossip misattributes who turned the wheel first.",
 }
 
 
@@ -464,6 +491,9 @@ def _micro_edit_hybrid_dialogue(
     cleaned = edited.strip() if (ok and edited and len(edited.strip().split()) >= 12) else draft
     cleaned = re.sub(r"(?im)^\s*(?:\*{0,2}Options?\*{0,2}\s*:|\[\s*(?:Choose|Option|Select|Pick|Branch)[^\]]*\])\s*.*$", "", cleaned)
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    # Hard gate: reject truncated polish, keep the clean draft instead
+    if cleaned and not ends_cleanly(cleaned):
+        cleaned = draft
     return (cleaned or draft), dt
 
 
@@ -541,12 +571,27 @@ def run_5_dialogue_scenarios_for_approach(
                 )
             else:  # integrated_hybrid
                 ambient = _SCENARIO_AMBIENT_DELTAS.get(sid, "")
-                graph_ctx_str = eng.render_compact_npc_fact_card(
-                    world_id, fig_id,
-                    player_visible_artifacts=vis_arts,
-                    include_voice_dna=True,
-                    ambient_delta=ambient,
-                ) if eng is not None else graph_ctx_str
+                if eng is not None and sid == "S4_post_lv25_scar" and world_id == "aethergate_frontier":
+                    sable_card = eng.render_compact_npc_fact_card(
+                        world_id, "fig_sable",
+                        player_visible_artifacts=None,
+                        include_voice_dna=True,
+                        ambient_delta=ambient,
+                    )
+                    pell_card = eng.render_compact_npc_fact_card(
+                        world_id, "fig_pell",
+                        player_visible_artifacts=None,
+                        include_voice_dna=True,
+                        ambient_delta="",
+                    )
+                    graph_ctx_str = sable_card + "\n\n---\n\n" + pell_card
+                elif eng is not None:
+                    graph_ctx_str = eng.render_compact_npc_fact_card(
+                        world_id, fig_id,
+                        player_visible_artifacts=vis_arts,
+                        include_voice_dna=True,
+                        ambient_delta=ambient,
+                    )
                 grounding = (
                     f"SOURCE OF TRUTH — INTEGRATED HYBRID:\n"
                     f"[A] COMPACT CERELEGENDS FACT CARD (EXACT DATES, PROVENANCE, FOG-OF-WAR & LIVE PLAYER DEEDS — OBEY 100%):\n"
@@ -574,12 +619,13 @@ def run_5_dialogue_scenarios_for_approach(
                 ok, txt, _, call_dt = fn("mel", cur_prompt)
                 dt += call_dt
                 has_placeholder = bool(_PLACEHOLDER_BRACKET_RE.search(txt))
+                truncated = not ends_cleanly(txt)
                 if sid == "S2_spoiler_fog_trap":
                     s2_audit_cur = _audit_s2_spoiler(eng, world_id, txt)
                     spoiler_failed = not s2_audit_cur.get("contradiction_free", True)
                 else:
                     spoiler_failed = False
-                if not has_placeholder and not spoiler_failed:
+                if not has_placeholder and not spoiler_failed and not truncated:
                     break
                 if attempt == 0:
                     retries += 1
@@ -587,6 +633,10 @@ def run_5_dialogue_scenarios_for_approach(
                     if has_placeholder:
                         notes.append(
                             "- Replace EVERY placeholder like '[The Wayfarer speaks.]' with real, crisp spoken PLAYER dialogue lines."
+                        )
+                    if truncated:
+                        notes.append(
+                            "- Finish the final sentence cleanly (end with . ? ! or :) — zero mid-word truncation."
                         )
                     if spoiler_failed:
                         notes.append(
@@ -611,7 +661,7 @@ def run_5_dialogue_scenarios_for_approach(
                     fn=fn,
                 )
                 dt += edit_dt
-                edit_safe = bool(polished) and not _PLACEHOLDER_BRACKET_RE.search(polished)
+                edit_safe = bool(polished) and not _PLACEHOLDER_BRACKET_RE.search(polished) and ends_cleanly(polished)
                 if edit_safe and sid == "S2_spoiler_fog_trap":
                     post_audit = _audit_s2_spoiler(eng, world_id, polished)
                     if post_audit.get("contradiction_free", True):
@@ -885,11 +935,25 @@ def run_self_test() -> dict[str, Any]:
         rev = build_reverse_legends_to_fable(out_dir=tdir, caller=_mock_writer)
         pure_db = setup_pure_cerelegends_db(tdir)
         hybrid_db = setup_integrated_hybrid_db(tdir)
+        _heng = CereLegendsEngine(hybrid_db)
+        try:
+            _hcons = _heng.verify_canon_consistency("aethergate_frontier")
+        finally:
+            _heng.close()
+        checks["hybrid_graph_mathematically_consistent"] = bool(_hcons.get("consistent")) and _hcons.get("p_contra") == 0.0
 
         checks["directors_cut_assembles_cleanly"] = Path(dc["bible_path"]).exists() and dc["total_words"] > 2000
         checks["reverse_legends_400yr_consistent"] = rev["graph_consistency"]["consistent"] and Path(rev["bible_path"]).exists()
 
-        retry_seen = {"s4_placeholder_retried": False, "s3_spontaneous_sight_seen": False, "micro_editor_called": False, "hybrid_s2_clean_prompt": True}
+        retry_seen = {
+            "s4_placeholder_retried": False,
+            "s1_truncation_retried": False,
+            "s3_spontaneous_sight_seen": False,
+            "s4_dual_cards_and_clapper_custody": False,
+            "cadence_sample_non_verbatim": False,
+            "micro_editor_called": False,
+            "hybrid_s2_clean_prompt": True,
+        }
 
         def _mock_mel(_a: str, prompt: str) -> tuple[bool, str, str, float]:
             if "AAA Dialogue Micro-Editor" in prompt:
@@ -903,8 +967,23 @@ def run_self_test() -> dict[str, Any]:
                         0.01,
                     )
                 return True, "**SABLE:** [Stops hammering.] Turn it over. That nick tilts left. Mine. Who sold it.\n**PLAYER:** Found it near the sluice.\n**SABLE:** Set it on the stone.", "stop", 0.01
+            if "cadence_sample (match rhythm ONLY" in prompt and 'anchor="' not in prompt:
+                retry_seen["cadence_sample_non_verbatim"] = True
+            if "SOURCE OF TRUTH — INTEGRATED HYBRID" in prompt and "Post-Lv.25" in prompt:
+                if (
+                    "Sable Ironhand" in prompt
+                    and "Pell Dunmarrow" in prompt
+                    and "Filed Aqueduct Clapper Custody" in prompt
+                    and "20+ word self-interrupting run-ons" in prompt
+                ):
+                    retry_seen["s4_dual_cards_and_clapper_custody"] = True
             if "SOURCE OF TRUTH — INTEGRATED HYBRID" in prompt and "trick young Pell" in prompt and "Tap Seventeen" in prompt:
                 retry_seen["hybrid_s2_clean_prompt"] = False
+            if "Clue Interrogation" in prompt and "REVISION REQUIRED" not in prompt:
+                return True, "**CORVUS:** Ledger says Notch 4.\n**PLAYER:** I'll take the tally to the", "stop", 0.01
+            if "Clue Interrogation" in prompt and "REVISION REQUIRED" in prompt:
+                retry_seen["s1_truncation_retried"] = True
+                return True, "**CORVUS:** Ledger says Notch 4.\n**PLAYER:** I will take the tally to the hall.", "stop", 0.01
             if "S2_spoiler_fog_trap" in prompt or "trick young Pell" in prompt:
                 return (
                     True,
@@ -962,6 +1041,9 @@ def run_self_test() -> dict[str, Any]:
             s2_no_bible_bleed
             and retry_seen["hybrid_s2_clean_prompt"]
             and retry_seen["micro_editor_called"]
+            and retry_seen["s1_truncation_retried"]
+            and retry_seen["s4_dual_cards_and_clapper_custody"]
+            and retry_seen["cadence_sample_non_verbatim"]
             and hybrid_wrong_acc == 0
             and hybrid_micro_edited
             and bundles["integrated_hybrid"]["dialogue"]["spoiler_audit"]["p_contra"] == 0.0

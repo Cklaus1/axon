@@ -1121,7 +1121,7 @@ class CereLegendsEngine:
             lines.append(
                 f"Voice Grammar DNA: syntax={dna['syntax']} | contractions={dna['contractions']} | "
                 f"metaphor={dna['metaphor_domain']} | taboo={dna.get('verbal_taboo', 'none')} | "
-                f"surface_task={dna['surface_task']} | anchor=\"{dna['anchor_line']}\""
+                f"surface_task={dna['surface_task']} | cadence_sample (match rhythm ONLY, NEVER copy verbatim or repeat as a catchphrase)=\"{dna['anchor_line']}\""
             )
             lines.append(f"Period Ban List (zero anachronisms): {_PERIOD_BAN_LIST}")
         if ambient_delta:
