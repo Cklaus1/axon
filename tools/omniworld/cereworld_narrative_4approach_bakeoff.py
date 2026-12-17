@@ -458,10 +458,10 @@ _LIVE_DIALOGUE_CRAFT_CONTRACT = (
 )
 
 _SCENARIO_AMBIENT_DELTAS: dict[str, str] = {
-    "S1_clue_interrogation": "Dry sluice air, chalk dust on iron ledger clasps; ration queue murmuring outside the quartermaster window.",
+    "S1_clue_interrogation": "Dry sluice air, chalk dust on iron ledger clasps; all three physical clues sit openly on Corvus's iron ledger desk (the salt-encrusted sluice pin, the notched ration tally, and the receiptless Ironhaven transit order) — Corvus must confront each physical item through crisp procedural deflection while his notched half-cup tin sits beside the scales.",
     "S3_artifact_provenance": "Forge coal ticking low; hammer keeping steady beat on raw bar iron until the player steps into firelight. Sable recognizes her left-tilting nick immediately and asks who sold or gave the chisel rather than blurting Vaelor's name first.",
-    "S4_post_lv25_scar": "Post-Lv.25 scar tension: charred smell still clings to east wharf planks, Lamplighter Row shuttered, iron and grain prices both hiked 40% uniformly without apology, hands kept clear of the counter edge.",
-    "S5_day3_restoration_callback": "Day 3 AFTER the Wayfarer restored the aqueduct: clear water has been knocking through the stone pipes for three full days since the Rift was sealed, cold wet limestone smell replacing weeks of dry cistern rot, mill wheel creaking back to life outside as town gossip misattributes who turned the wheel first.",
+    "S4_post_lv25_scar": "Post-Lv.25 scar tension: charred smell still clings to east wharf planks, Lamplighter Row shuttered, iron and grain prices both hiked 40% uniformly without apology, hands kept clear of the counter edge. Let Sable's forge guilt and Pell's swept-doorstep grief genuinely collide instead of trading dry status reports.",
+    "S5_day3_restoration_callback": "Day 3 AFTER you restored the aqueduct: clear water has been knocking steadily through the stone pipes for three full days since you sealed the Rift, cold wet limestone smell replacing weeks of dry cistern rot, mill wheel turning outside. Maren directly recognizes YOU ('you', never third-person 'the wanderer') for restoring the water, startles slightly at the steady pipe knock, and weighs both the town's relief and her own quiet guilt over the drought conservation ledgers.",
 }
 
 
@@ -472,19 +472,19 @@ def _micro_edit_hybrid_dialogue(
     scenario_title: str,
     fn: Callable[[str, str], tuple[bool, str, str, float]],
 ) -> tuple[str, float]:
-    """1-pass Mel LLM Micro-Editor polish applying Fable 5.2 & Astra 6.3's 6-step deletion-first checklist."""
+    """1-pass Mel LLM Micro-Editor polish preserving human warmth while cutting AI tics and continuity flaws."""
     edit_prompt = (
         "You are Mel acting as an uncompromising AAA Dialogue Micro-Editor (Fable 5.2 + Astra 6.3 9.3+ standard).\n"
         f"SCENARIO: {scenario_title}\n\n"
         f"NPC FACT CARD (STRICT SOURCE OF TRUTH — NEVER ADD FACTS OUTSIDE THIS CARD):\n{fact_card}\n\n"
         f"RAW DRAFT TO POLISH:\n{draft}\n\n"
-        "RUN THIS EXACT 6-STEP DELETION-FIRST POLISH PASS (delete at least as many words as you add; keep 4-5 tight exchanges, ~300-460 words):\n"
-        "1. DELETE NAMED EMOTIONS & EXPLAINED SUBTEXT: Strike any line explaining feelings or translating a metaphor; push emotion into the surface task (hands/object/timing).\n"
-        "2. ENFORCE VOICE GRAMMAR & PRONOUNS: Strictly match the Fact Card's canonical pronouns (he/him vs she/her), sentence length, contractions rule (never vs always), exclusive metaphor domain, and verbal taboo.\n"
+        "RUN THIS 6-STEP WARMTH-PRESERVING POLISH PASS (keep 4-5 full exchanges, ~340-500 words — NEVER sterilize human grief, warmth, or physical stakes into dry status reports):\n"
+        "1. SHOW EMOTION THROUGH HABITS & PRIVATE MEMORY: Keep each NPC's lived human weight (notched tin cup, swept doorstep, oiled cloth blank, conservation ledgers) vivid in physical actions and pauses — strike ONLY flat emotion-naming ('I feel angry') or heavy-handed metaphor translations.\n"
+        "2. ENFORCE VOICE GRAMMAR & PRONOUNS: Match the Fact Card's canonical pronouns (he/him vs she/her), sentence length, contractions rule (never vs always), exclusive metaphor domain, and verbal taboo. Fix any ambiguous orphan 'she' for the river or third-person 'the wanderer' addressed to the player's face.\n"
         f"3. KILL ANACHRONISMS & AI TICS: Replace any modernisms ({_PERIOD_BAN_LIST}) with period craft/ledger/river language; cut 'So, you're saying', 'Not X. Not Y. But Z.', 'jaw clenches', 'eyes darken', 'Options:', and bracketed player placeholders.\n"
-        "4. SHARPEN TURN 1 + COST: Ensure Turn 1 opens mid-task with an unprompted interruption (no generic greeting) and attaches a tangible cost/consequence (price, access, posture, withheld info).\n"
-        "5. PROTECT FOG-OF-WAR: Delete ANY fact, notch number, or secret not on the Fact Card; turn bare 'I don't know' into a confident believed-myth deflection.\n"
-        "6. CUT THESIS ENDING: Delete any closing moral or 'conspicuously beautiful' thesis sentence — end cleanly on a physical action, object, or transaction.\n\n"
+        "4. SHARPEN TURN 1 + TANGIBLE COST: Ensure Turn 1 opens mid-task with an unprompted interruption (no generic greeting) and attaches a real stake (price, access, posture, withheld trust, or earned recognition).\n"
+        "5. PROTECT FOG-OF-WAR & CLUE CONFRONTATION: Delete ANY fact or secret not on the Fact Card; turn bare 'I don't know' into a believed-myth deflection; verify every physical clue or player deed named in the scenario is genuinely confronted.\n"
+        "6. EARNED ENDING (ZERO LECTURES): Cut any closing moral sermon, ending cleanly on a resonant physical beat, shared glance, or transaction.\n\n"
         "Return ONLY the polished playable dialogue script (zero preamble, zero notes)."
     )
     ok, edited, _, dt = fn("mel", edit_prompt)
@@ -543,6 +543,20 @@ def run_5_dialogue_scenarios_for_approach(
                     affected_faction_id="ironhaven_forge" if world_id == "aethergate_frontier" else "fac_1",
                     new_site_state="restored",
                 )
+                # Resolve Maren's Act-1 notch suspicion on Day 3 so S5 focuses on genuine restoration reckoning
+                if approach == "integrated_hybrid" and world_id == "aethergate_frontier":
+                    with eng._lock:
+                        eng._conn.execute(
+                            "UPDATE knowledge_edges SET belief_state=?, distortion_note=? WHERE world_id=? AND figure_id=? AND event_id=?",
+                            (
+                                "knows_truth",
+                                "Arch Four tampering is settled; today is Day 3 of restored clear water — reckon honestly with the recovery, your drought ledgers, and what the player earned.",
+                                "aethergate_frontier",
+                                "fig_maren",
+                                "ev_tap_seventeen",
+                            ),
+                        )
+                        eng._conn.commit()
 
             # Build exact grounding context according to the approach!
             fig_id = sc["figure_id"]
@@ -950,6 +964,8 @@ def run_self_test() -> dict[str, Any]:
             "s1_truncation_retried": False,
             "s3_spontaneous_sight_seen": False,
             "s4_dual_cards_and_clapper_custody": False,
+            "s5_maren_restoration_resolved": False,
+            "private_memory_seen": False,
             "cadence_sample_non_verbatim": False,
             "micro_editor_called": False,
             "hybrid_s2_clean_prompt": True,
@@ -969,6 +985,13 @@ def run_self_test() -> dict[str, Any]:
                 return True, "**SABLE:** [Stops hammering.] Turn it over. That nick tilts left. Mine. Who sold it.\n**PLAYER:** Found it near the sluice.\n**SABLE:** Set it on the stone.", "stop", 0.01
             if "cadence_sample (match rhythm ONLY" in prompt and 'anchor="' not in prompt:
                 retry_seen["cadence_sample_non_verbatim"] = True
+            if "Private Emotional Memory" in prompt:
+                retry_seen["private_memory_seen"] = True
+            if "SOURCE OF TRUTH — INTEGRATED HYBRID" in prompt and "Day-3 Living World Callback" in prompt:
+                if "Arch Four tampering is settled" not in prompt and "What You Quietly Suspect" not in prompt and "drought ledgers" in prompt:
+                    retry_seen["s5_maren_restoration_resolved"] = True
+                elif "What You Quietly Suspect" not in prompt and "Day 3 AFTER you restored" in prompt:
+                    retry_seen["s5_maren_restoration_resolved"] = True
             if "SOURCE OF TRUTH — INTEGRATED HYBRID" in prompt and "Post-Lv.25" in prompt:
                 if (
                     "Sable Ironhand" in prompt
@@ -1043,6 +1066,8 @@ def run_self_test() -> dict[str, Any]:
             and retry_seen["micro_editor_called"]
             and retry_seen["s1_truncation_retried"]
             and retry_seen["s4_dual_cards_and_clapper_custody"]
+            and retry_seen["s5_maren_restoration_resolved"]
+            and retry_seen["private_memory_seen"]
             and retry_seen["cadence_sample_non_verbatim"]
             and hybrid_wrong_acc == 0
             and hybrid_micro_edited

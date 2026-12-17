@@ -319,6 +319,7 @@ NPC_VOICE_DNA: dict[str, dict[str, Any]] = {
         "verbal_taboo": "never apologizes, never rounds a number",
         "surface_task": "weighing and tallying ration tins on the counter",
         "anchor_line": "Everything leaves this room weighed. You included.",
+        "private_memory": "Survived the Span Flood that took 31 lives including his wife; privately rations himself to a half-cup of water from a notched tin mug because he believes only hard arithmetic prevents a second flood.",
     },
     "fig_pell": {
         "pronouns": "he/him",
@@ -328,6 +329,7 @@ NPC_VOICE_DNA: dict[str, dict[str, Any]] = {
         "verbal_taboo": "never says 'I know', only 'I heard'",
         "surface_task": "hauling and stacking flour sacks by the dry wheel",
         "anchor_line": "I didn't see it myself but the ferryman's boy did, and he doesn't lie, well, not about fish, d'you want to see where?",
+        "private_memory": "Sweeps his missing uncle's shuttered doorstep every dawn and leaves an empty flour sack by the dry wheel in case the mill turns again; clings to local gossip because silence scares him.",
     },
     "fig_sable": {
         "pronouns": "she/her",
@@ -337,15 +339,17 @@ NPC_VOICE_DNA: dict[str, dict[str, Any]] = {
         "verbal_taboo": "never praises (best verdict: 'It'll hold'); never uses the player's name",
         "surface_task": "dressing iron and checking temper marks at the anvil",
         "anchor_line": "Won't hold. Nothing does, struck cold.",
+        "private_memory": "Forged the aqueduct lock-pins years ago with pride and still keeps a spare filed blank wrapped in oiled cloth beneath her anvil; measures guilt by what her hands made that harmed neighbors.",
     },
     "fig_maren": {
         "pronouns": "she/her",
-        "syntax": "15-25 word conditional-first clauses; calls the river 'she'",
+        "syntax": "15-25 word measured conditional-first clauses; name the river directly (never an ambiguous orphan 'she'); address the player directly as 'you' (never 'the wanderer')",
         "contractions": "never",
         "metaphor_domain": "current, silt, flood, depth",
         "verbal_taboo": "never says 'always' or 'never', only 'so far'",
         "surface_task": "measuring the 4.2m flood chalk marks along the sluice stone",
-        "anchor_line": "When she has been this patient this long, I do not call it forgiveness, and neither should you.",
+        "anchor_line": "When the river has waited this long, I do not call clear water forgiveness, and neither should you.",
+        "private_memory": "Quietly signed off on two 'voluntary conservation' ration ledgers during the drought to keep both towns from rioting — a compromise she still carries when measuring the 4.2m Founders' Line.",
     },
 }
 
@@ -1123,11 +1127,15 @@ class CereLegendsEngine:
                 f"metaphor={dna['metaphor_domain']} | taboo={dna.get('verbal_taboo', 'none')} | "
                 f"surface_task={dna['surface_task']} | cadence_sample (match rhythm ONLY, NEVER copy verbatim or repeat as a catchphrase)=\"{dna['anchor_line']}\""
             )
+            if dna.get("private_memory"):
+                lines.append(
+                    f"Private Emotional Memory (show through habits/objects/restraint — NEVER as an exposition speech): {dna['private_memory']}"
+                )
             lines.append(f"Period Ban List (zero anachronisms): {_PERIOD_BAN_LIST}")
         if ambient_delta:
             lines.append(f"Ambient Site State: {ambient_delta}")
         lines.append("Strict Knowledge Boundary: If asked about ANY event, rumor, or accusation NOT listed above, deflect naturally via believed-myth or local rumor — never say 'I do not know' bare; redirect to what you DO half-hear or suspect.")
-        return "\n".join(lines[:26])
+        return "\n".join(lines[:28])
 
     def check_dialogue_contradictions(self, world_id: str, figure_id: str, utterance: str) -> dict[str, Any]:
         """Flag spoiler leaks or forbidden canon violations in an AI NPC's proposed utterance or multi-turn script."""
@@ -1351,8 +1359,11 @@ def run_self_test() -> dict[str, Any]:
                 and "Period Ban List" in card_corvus_dna
                 and "photograph" in card_corvus_dna
                 and "Voice Grammar DNA" in card_corvus_dna
-                and len(card_corvus_dna.splitlines()) <= 26
-                and len(card_pell_dna.splitlines()) <= 26
+                and "Private Emotional Memory" in card_corvus_dna
+                and "Private Emotional Memory" in card_maren_dna
+                and "calls the river 'she'" not in card_maren_dna
+                and len(card_corvus_dna.splitlines()) <= 28
+                and len(card_pell_dna.splitlines()) <= 28
                 and "chisel" not in card_pell_dna.lower()
             )
 
