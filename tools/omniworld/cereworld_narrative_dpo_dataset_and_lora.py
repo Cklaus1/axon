@@ -58,6 +58,8 @@ DEFAULT_MASTER_DPO = Path("/var/lib/axon-forge/trainloop-intake/cereworld_narrat
 DEFAULT_ADAPTER_DIR = Path("/var/lib/axon-forge/adapters/qwen4-35b-a3b-narrative-taste-dpo-v1")
 DEFAULT_CERE_MIRROR = Path("/root/cere/lora/qwen4-35b-a3b-narrative-taste-dpo-v1")
 DEFAULT_RECEIPT = Path("/var/lib/axon-forge/telemetry/QWEN4_35B_NARRATIVE_TASTE_DPO_RECEIPT.json")
+FABLE_VS_MEL_DPO_PATH = Path("/var/lib/axon-forge/trainloop-intake/cereworld_fable_vs_mel_live_dialogue_dpo.jsonl")
+FABLE_5ARM_TRANSCRIPTS = BAKEOFF_DIR / "fable_ceiling_shootout" / "transcripts_5arm.json"
 
 
 def _now_utc() -> str:
@@ -112,6 +114,8 @@ def build_narrative_dpo_master_dataset(
     skills_dir: Path = SKILLS_DIR,
     antiloop_path: Path = ANTILOOP_DPO_PATH,
     bakeoff_dpo_path: Path = BAKEOFF_DPO_PATH,
+    fable_vs_mel_path: Path | None = None,
+    transcripts_5arm_path: Path | None = None,
     out_jsonl: Path = DEFAULT_MASTER_DPO,
 ) -> dict[str, Any]:
     """Decompose 50k Bibles + Director's Cut + Anti-Loop + Live Dialogues into 450+ clean DPO pairs."""
@@ -219,6 +223,88 @@ def build_narrative_dpo_master_dataset(
                 "rejected": str(obj.get("rejected") or "")[:2200],
             })
 
+    # 5. Fable-vs-Mel live dialogue DPO pairs (direct distillation)
+    if fable_vs_mel_path is not None and fable_vs_mel_path.exists():
+        for ln in fable_vs_mel_path.read_text(encoding="utf-8").splitlines():
+            if not ln.strip():
+                continue
+            obj = json.loads(ln)
+            ch_txt = str(obj.get("chosen") or obj.get("fable_response") or "")
+            rj_txt = str(obj.get("rejected") or obj.get("mel_response") or "")
+            if ch_txt and rj_txt:
+                raw_pairs.append({
+                    "category": "live_dialogue_fable_fix",
+                    "world_id": str(obj.get("world_id") or "aethergate_frontier"),
+                    "chapter": 0,
+                    "chosen_author": "fable_5_2",
+                    "rejected_author": "mel_before",
+                    "prompt": str(obj.get("prompt") or ""),
+                    "chosen": ch_txt[:2200],
+                    "rejected": rj_txt[:2200],
+                })
+
+    # 6. 5-arm ceiling shootout aligned scenario pairs (supports real arm-keyed transcripts_5arm.json + scenario-list format)
+    if transcripts_5arm_path is not None and transcripts_5arm_path.exists():
+        try:
+            t5 = json.loads(transcripts_5arm_path.read_text(encoding="utf-8"))
+            chosen_arms = ("mel_pure_fixed_by_fable", "fable_pure_cerelegends", "fable_integrated_hybrid")
+            rejected_arms = ("mel_pure_cerelegends", "fable_bible_directors_cut")
+            if isinstance(t5, dict) and any(k in t5 for k in chosen_arms + rejected_arms):
+                # Real arm-keyed schema: {arm_name: {"dialogue": {"scenarios": {sid: {"title": ..., "dialogue": ...}}}}}
+                arm_scens: dict[str, dict[str, dict[str, Any]]] = {}
+                for arm_name, bundle in t5.items():
+                    if isinstance(bundle, dict):
+                        sc_map = (bundle.get("dialogue") or {}).get("scenarios") or {}
+                        if isinstance(sc_map, dict):
+                            arm_scens[arm_name] = sc_map
+                for c_arm in chosen_arms:
+                    for r_arm in rejected_arms:
+                        if c_arm not in arm_scens or r_arm not in arm_scens:
+                            continue
+                        for sid, c_obj in arm_scens[c_arm].items():
+                            r_obj = arm_scens[r_arm].get(sid)
+                            if not isinstance(c_obj, dict) or not isinstance(r_obj, dict):
+                                continue
+                            c_txt = str(c_obj.get("dialogue") or "").strip()
+                            r_txt = str(r_obj.get("dialogue") or "").strip()
+                            if c_txt and r_txt and c_txt != r_txt:
+                                title = str(c_obj.get("title") or sid)
+                                raw_pairs.append({
+                                    "category": "live_dialogue_fable_fix",
+                                    "world_id": "aethergate_frontier",
+                                    "chapter": 0,
+                                    "chosen_author": c_arm,
+                                    "rejected_author": r_arm,
+                                    "prompt": f"Generate live AAA in-game NPC dialogue for `aethergate_frontier` ({sid}: {title}) obeying the CereLegends Fact Card with sharp subtext, distinct character voices, and zero spoiler leaks.",
+                                    "chosen": c_txt[:2200],
+                                    "rejected": r_txt[:2200],
+                                })
+            else:
+                scen_list = t5.get("scenarios", []) if isinstance(t5, dict) else (t5 if isinstance(t5, list) else [])
+                for scen in scen_list:
+                    if not isinstance(scen, dict):
+                        continue
+                    s_id = str(scen.get("scenario_id") or scen.get("id") or "")
+                    prompt = str(scen.get("prompt") or "")
+                    by_arm = scen.get("by_arm") or scen.get("transcripts") or {}
+                    for c_arm in chosen_arms:
+                        for r_arm in rejected_arms:
+                            c_txt = str(by_arm.get(c_arm) or "").strip()
+                            r_txt = str(by_arm.get(r_arm) or "").strip()
+                            if c_txt and r_txt and c_txt != r_txt:
+                                raw_pairs.append({
+                                    "category": "live_dialogue_fable_fix",
+                                    "world_id": "aethergate_frontier",
+                                    "chapter": 0,
+                                    "chosen_author": c_arm,
+                                    "rejected_author": r_arm,
+                                    "prompt": prompt or f"[scenario {s_id}]",
+                                    "chosen": c_txt[:2200],
+                                    "rejected": r_txt[:2200],
+                                })
+        except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+            pass  # best-effort ingestion
+
     # Deduplicate + Holdout-B filter + deterministic 85/15 train/val split
     deduped: list[dict[str, Any]] = []
     seen_hashes: set[str] = set()
@@ -314,27 +400,46 @@ def run_narrative_qlora_dpo(
     dev = next(model.parameters()).device
     rng = random.Random(seed)
 
-    # Evaluate BEFORE
+    # Stratified DPO bucket pools: ~45% live_dialogue, ~15% antiloop, ~40% general craft
+    ld_pool = [p for p in train_pairs if str(p.get("category", "")).startswith("live_dialogue")]
+    al_pool = [p for p in train_pairs if p.get("category") == "antiloop_guard"]
+    gc_pool = [p for p in train_pairs if p not in ld_pool and p not in al_pool]
+
+    # Evaluate BEFORE (held-out val_pairs for live_dialogue when present, zero train leak)
     dpo_before = evaluate_dpo_preference(model, tok, val_pairs, dev, max_len=max_len)
     antiloop_val = [p for p in list(train_pairs) + list(val_pairs) if p.get("category") == "antiloop_guard"]
     antiloop_before = evaluate_dpo_preference(model, tok, antiloop_val, dev, max_len=max_len, max_eval=24)
+    ld_val = [p for p in val_pairs if str(p.get("category", "")).startswith("live_dialogue")]
+    if not ld_val:
+        ld_val = list(ld_pool[:16])
+    ld_before = evaluate_dpo_preference(model, tok, ld_val, dev, max_len=max_len, max_eval=32) if ld_val else {"dpo_pref_acc": 0.0, "mean_margin": 0.0, "evaluated": 0}
 
-    # Stage 1: Brief SFT warmup on chosen craft passages
-    sft_train = [{"prompt": p["prompt"], "response": p["chosen"], "weight": 1.0} for p in train_pairs]
+    # Stage 1: Brief SFT warmup on chosen craft passages (upweight live dialogue 2x in SFT mix)
+    sft_train = [
+        {"prompt": p["prompt"], "response": p["chosen"], "weight": 1.0}
+        for p in (list(train_pairs) + ld_pool)
+    ]
     sft_val = [{"prompt": p["prompt"], "response": p["chosen"], "weight": 1.0} for p in val_pairs]
     sft_res = run_qlora_sft(
         model, tok, sft_train, sft_val,
-        steps=sft_steps, batch_size=4, max_len=max_len, lr=lr, seed=seed,
+        steps=sft_steps, batch_size=2 if max_len >= 384 else 4, max_len=max_len, lr=lr, seed=seed,
     )
 
-    # Stage 2: Reference-anchored Contrastive DPO updates (chosen AAA craft > rejected flaws/loops)
-    # Cache frozen reference margins on a working slice for fast clean DPO
-    pool_pairs = list(train_pairs)
+    # Stage 2: Reference-anchored Contrastive DPO updates with stratified 45/15/40 sampling
     opt = torch.optim.AdamW(model.trainable_lora_parameters(), lr=lr * 0.6, weight_decay=0.01)
     dpo_losses: list[float] = []
     model.train()
     for step in range(dpo_steps):
-        pair = pool_pairs[rng.randrange(len(pool_pairs))]
+        u = rng.random()
+        if u < 0.45 and ld_pool:
+            chosen_bucket = ld_pool
+        elif u < 0.60 and al_pool:
+            chosen_bucket = al_pool
+        elif gc_pool:
+            chosen_bucket = gc_pool
+        else:
+            chosen_bucket = list(train_pairs)
+        pair = chosen_bucket[rng.randrange(len(chosen_bucket))]
         bc, pc = _pack_batch(tok, [{"prompt": pair["prompt"], "response": pair["chosen"]}], max_len=max_len, device=dev)
         br, pr = _pack_batch(tok, [{"prompt": pair["prompt"], "response": pair["rejected"]}], max_len=max_len, device=dev)
         loss_c, lpc, _ = model.sequence_logprob_and_loss(bc, pc)
@@ -350,6 +455,7 @@ def run_narrative_qlora_dpo(
 
     dpo_after = evaluate_dpo_preference(model, tok, val_pairs, dev, max_len=max_len)
     antiloop_after = evaluate_dpo_preference(model, tok, antiloop_val, dev, max_len=max_len, max_eval=24)
+    ld_after = evaluate_dpo_preference(model, tok, ld_val, dev, max_len=max_len, max_eval=32) if ld_val else {"dpo_pref_acc": 0.0, "mean_margin": 0.0, "evaluated": 0}
     val_sft_after = evaluate_sft_val(model, tok, sft_val, dev, max_len=max_len)
     return {
         "sft_warmup": sft_res,
@@ -361,6 +467,8 @@ def run_narrative_qlora_dpo(
         "val_dpo_after": dpo_after,
         "antiloop_before": antiloop_before,
         "antiloop_after": antiloop_after,
+        "live_dialogue_before": ld_before,
+        "live_dialogue_after": ld_after,
     }
 
 
@@ -382,7 +490,11 @@ def train_real_gpu0(
     t0 = time.perf_counter()
 
     if not dataset_path.exists():
-        build_narrative_dpo_master_dataset(out_jsonl=dataset_path)
+        build_narrative_dpo_master_dataset(
+            out_jsonl=dataset_path,
+            fable_vs_mel_path=FABLE_VS_MEL_DPO_PATH,
+            transcripts_5arm_path=FABLE_5ARM_TRANSCRIPTS,
+        )
     rows = [json.loads(ln) for ln in dataset_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
     train_pairs = [r for r in rows if r.get("split") == "train"]
     val_pairs = [r for r in rows if r.get("split") == "val"]
@@ -417,6 +529,8 @@ def train_real_gpu0(
         "val_dpo_after": train_res["val_dpo_after"],
         "antiloop_before": train_res["antiloop_before"],
         "antiloop_after": train_res["antiloop_after"],
+        "live_dialogue_before": train_res["live_dialogue_before"],
+        "live_dialogue_after": train_res["live_dialogue_after"],
         "adapter_dir": abi_res["adapter_dir"],
         "abi_ok": abi_res["abi_ok"],
     }, indent=2), flush=True)
@@ -471,6 +585,63 @@ def run_self_test() -> dict[str, Any]:
             and abi["abi_ok"]
         )
 
+    # Test Fable-vs-Mel live-dialogue DPO ingestion
+    with tempfile.TemporaryDirectory() as td:
+        tdir = Path(td)
+        fvm_path = tdir / "fable_vs_mel.jsonl"
+        rows = [
+            {"chosen": "A clean fable response long enough to pass checks here yes", "rejected": "B a mel response that is clearly worse than the fable one for sure", "prompt": "test prompt", "world_id": "w1"},
+            {"chosen": "C another clean response definitely over forty chars ok", "rejected": "D worse rejected text for testing dedup", "prompt": "test prompt 2"},
+        ]
+        fvm_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        t5arm_path = tdir / "transcripts_5arm.json"
+        t5arm = {
+            "mel_pure_fixed_by_fable": {
+                "dialogue": {
+                    "scenarios": {
+                        "S1_clue_interrogation": {
+                            "title": "Clue Interrogation",
+                            "dialogue": "**CORVUS:** [Weighs the filed clapper on the brass pan.] Forty tins. Sign the line, not the rumor.",
+                        }
+                    }
+                }
+            },
+            "mel_pure_cerelegends": {
+                "dialogue": {
+                    "scenarios": {
+                        "S1_clue_interrogation": {
+                            "title": "Clue Interrogation",
+                            "dialogue": "**CORVUS:** I feel nervous about this clue and therefore I will explain my guilt to you now.",
+                        }
+                    }
+                }
+            },
+        }
+        t5arm_path.write_text(json.dumps(t5arm), encoding="utf-8")
+        out2 = tdir / "master2.jsonl"
+        ds2 = build_narrative_dpo_master_dataset(
+            duel_dir=tdir / "none", bakeoff_dir=tdir / "none", skills_dir=tdir / "none",
+            antiloop_path=tdir / "none.jsonl", bakeoff_dpo_path=tdir / "none.jsonl",
+            fable_vs_mel_path=fvm_path, transcripts_5arm_path=t5arm_path,
+            out_jsonl=out2,
+        )
+        ld_count = ds2.get("by_category", {}).get("live_dialogue_fable_fix", 0)
+        checks["fable_vs_mel_ingestion_ok"] = ds2["ok"] and ld_count >= 3
+        # Also verify run_narrative_qlora_dpo returns live_dialogue_after
+        torch.manual_seed(42)
+        mini_geom = Qwen4Geom(
+            vocab_size=512, hidden_size=64, num_attention_heads=4, num_key_value_heads=2,
+            head_dim=16, shared_expert_intermediate=32, full_attention_layers=(3, 7),
+            total_layers=8, lora_rank=4, lora_alpha=8.0,
+        )
+        tok2 = Qwen4Tokenizer(tokenizer_json=None, vocab_size=512)
+        model2 = Qwen4BackboneQLoRA(mini_geom, cerepack_dir=None, device="cpu")
+        rows2 = [json.loads(ln) for ln in out2.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        tr2 = [r for r in rows2 if r["split"] == "train"][:8]
+        va2 = [r for r in rows2 if r["split"] == "val"][:4] or tr2[:2]
+        res2 = run_narrative_qlora_dpo(model2, tok2, tr2, va2, sft_steps=4, dpo_steps=6, max_len=48, lr=4e-3)
+        checks["live_dialogue_after_metric_present"] = "live_dialogue_after" in res2 and res2["live_dialogue_after"]["dpo_pref_acc"] >= 0.0
+
     wrong = sum(1 for v in checks.values() if not v)
     return {"schema": SCHEMA, "self_test_pass": wrong == 0, "WrongAcc": wrong, "checks": checks}
 
@@ -482,18 +653,35 @@ def main() -> int:
     ap.add_argument("--train-gpu0", action="store_true")
     ap.add_argument("--sft-steps", type=int, default=50)
     ap.add_argument("--dpo-steps", type=int, default=120)
+    ap.add_argument("--max-len", type=int, default=192)
+    ap.add_argument("--version", choices=["v1", "v2"], default="v1")
     args = ap.parse_args()
+
+    if args.version == "v2":
+        adapter_dir = Path("/var/lib/axon-forge/adapters/qwen4-35b-a3b-narrative-taste-dpo-v2")
+        mirror_dir = Path("/root/cere/lora/qwen4-35b-a3b-narrative-taste-dpo-v2")
+        ds_path = Path("/var/lib/axon-forge/trainloop-intake/cereworld_narrative_taste_dpo_master_v2.jsonl")
+        receipt = Path("/var/lib/axon-forge/telemetry/QWEN4_35B_NARRATIVE_TASTE_DPO_V2_RECEIPT.json")
+    else:
+        adapter_dir = DEFAULT_ADAPTER_DIR
+        mirror_dir = DEFAULT_CERE_MIRROR
+        ds_path = DEFAULT_MASTER_DPO
+        receipt = DEFAULT_RECEIPT
 
     if args.self_test:
         res = run_self_test()
         print(json.dumps(res, indent=2))
         return 0 if res["self_test_pass"] else 1
     if args.build_dataset:
-        res = build_narrative_dpo_master_dataset()
+        res = build_narrative_dpo_master_dataset(out_jsonl=ds_path, fable_vs_mel_path=FABLE_VS_MEL_DPO_PATH, transcripts_5arm_path=FABLE_5ARM_TRANSCRIPTS)
         print(json.dumps(res, indent=2))
         return 0 if res["ok"] else 1
     if args.train_gpu0:
-        res = train_real_gpu0(sft_steps=args.sft_steps, dpo_steps=args.dpo_steps)
+        res = train_real_gpu0(
+            sft_steps=args.sft_steps, dpo_steps=args.dpo_steps, max_len=args.max_len,
+            dataset_path=ds_path, adapter_dir=adapter_dir, mirror_dir=mirror_dir, receipt_path=receipt,
+            device="cuda:0" if torch.cuda.is_available() else "cpu",
+        )
         return 0 if res["cered_abi"]["abi_ok"] else 1
     print(json.dumps({"schema": SCHEMA, "master_dpo": str(DEFAULT_MASTER_DPO), "adapter_dir": str(DEFAULT_ADAPTER_DIR)}, indent=2))
     return 0

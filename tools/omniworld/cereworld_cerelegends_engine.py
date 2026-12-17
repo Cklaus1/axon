@@ -323,7 +323,7 @@ NPC_VOICE_DNA: dict[str, dict[str, Any]] = {
     },
     "fig_pell": {
         "pronouns": "he/him",
-        "syntax": "20+ word self-interrupting run-ons ending in questions",
+        "syntax": "eager 12-20 word conversational run-ons ending in earnest questions — natural mill-yard speech, NEVER repetitive counting loops",
         "contractions": "always",
         "metaphor_domain": "borrowed hearsay and mill-yard rumor only",
         "verbal_taboo": "never says 'I know', only 'I heard'",
@@ -333,7 +333,7 @@ NPC_VOICE_DNA: dict[str, dict[str, Any]] = {
     },
     "fig_sable": {
         "pronouns": "she/her",
-        "syntax": "1-5 word fragments, dropped subjects, imperatives",
+        "syntax": "terse 2-8 word craft-grounded sentences with occasional crisp fragments — never unreadable telegraphese",
         "contractions": "always",
         "metaphor_domain": "heat, temper, grain, quench",
         "verbal_taboo": "never praises (best verdict: 'It'll hold'); never uses the player's name",
@@ -343,7 +343,7 @@ NPC_VOICE_DNA: dict[str, dict[str, Any]] = {
     },
     "fig_maren": {
         "pronouns": "she/her",
-        "syntax": "15-25 word measured conditional-first clauses; name the river directly (never an ambiguous orphan 'she'); address the player directly as 'you' (never 'the wanderer')",
+        "syntax": "measured 12-22 word hydrologist sentences naming the river directly (never an ambiguous orphan she) and addressing the player as you — natural cadence, NEVER repetitive If/When openers",
         "contractions": "never",
         "metaphor_domain": "current, silt, flood, depth",
         "verbal_taboo": "never says 'always' or 'never', only 'so far'",

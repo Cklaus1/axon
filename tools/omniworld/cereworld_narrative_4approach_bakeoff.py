@@ -997,7 +997,7 @@ def run_self_test() -> dict[str, Any]:
                     "Sable Ironhand" in prompt
                     and "Pell Dunmarrow" in prompt
                     and "Filed Aqueduct Clapper Custody" in prompt
-                    and "20+ word self-interrupting run-ons" in prompt
+                    and "eager 12-20 word conversational run-ons" in prompt
                 ):
                     retry_seen["s4_dual_cards_and_clapper_custody"] = True
             if "SOURCE OF TRUTH — INTEGRATED HYBRID" in prompt and "trick young Pell" in prompt and "Tap Seventeen" in prompt:
@@ -1089,6 +1089,7 @@ def run_self_test() -> dict[str, Any]:
 
         jury = judge_4approaches_blind(bundles, caller=_mock_judge)
         checks["blind_4way_jury_borda_valid"] = sum(r["borda_pts"] for r in jury["leaderboard"]) == 40
+        checks["ambient_delta_s1_has_filed_brass_clapper"] = "filed brass clapper" in _SCENARIO_AMBIENT_DELTAS.get("S1_clue_interrogation", "")
 
     wrong = sum(1 for v in checks.values() if not v)
     return {"schema": SCHEMA, "self_test_pass": wrong == 0, "WrongAcc": wrong, "checks": checks}
