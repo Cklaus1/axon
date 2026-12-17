@@ -33,6 +33,51 @@ VALID_RUMOR_SPREAD = ("instant", "delayed_distortion", "off")
 VALID_TONE_GUARDS = ("cozy", "heroic_pg13", "gritty")
 VALID_BELIEF_STATES = ("knows_truth", "believes_myth", "suspects", "unknown", "hiding_truth")
 VALID_SITE_STATES = ("intact", "drought_stressed", "burned", "shuttered", "restored", "ruined")
+VALID_NARRATIVE_TIERS = ("creator_bible", "blockbuster_bible", "instant_sandbox")
+HERO_BEAT_KINDS = ("hero_story", "companion_arc", "lv25_scar", "finale")
+
+NARRATIVE_PRODUCTION_TIERS: dict[str, dict[str, Any]] = {
+    "creator_bible": {
+        "label": "Creator Bible (Local Mel + Compiled Graph)",
+        "bible_author": "mel_base_skills_v2",
+        "bible_pipeline": "Base Mel (GPU 0) + Writing Skill v2 -> Self-Editor Skill v2 (2-pass, $0) -> compile_bible_spec()",
+        "runtime_ambient_model": "narrative-taste-dpo-v2",
+        "runtime_hero_beat_model": "narrative-taste-dpo-v2",
+        "use_fable_fix_on_hero": False,
+        "harvest_dpo_on_hero_fix": False,
+        "max_fact_card_lines": 16,
+        "include_voice_dna": True,
+    },
+    "blockbuster_bible": {
+        "label": "Blockbuster Bible (Frontier Bible + Compiled Graph + Hero Polish)",
+        "bible_author": "fable_5_2",
+        "bible_pipeline": "Fable 5.2 50k Bible + Council Director's Cut v2 -> compile_bible_spec()",
+        "runtime_ambient_model": "narrative-taste-dpo-v2",
+        "runtime_hero_beat_model": "fable_5_2_fix_on_mel_draft",
+        "use_fable_fix_on_hero": True,
+        "harvest_dpo_on_hero_fix": True,
+        "max_fact_card_lines": 20,
+        "include_voice_dna": True,
+    },
+    "instant_sandbox": {
+        "label": "Instant Sandbox (14ms Procedural Graph)",
+        "bible_author": "none",
+        "bible_pipeline": "simulate_creator_world() 200yr procedural SQLite graph (upgradeable to creator_bible or blockbuster_bible)",
+        "runtime_ambient_model": "narrative-taste-dpo-v2",
+        "runtime_hero_beat_model": "narrative-taste-dpo-v2",
+        "use_fable_fix_on_hero": False,
+        "harvest_dpo_on_hero_fix": False,
+        "max_fact_card_lines": 16,
+        "include_voice_dna": False,
+    },
+}
+
+DEFAULT_PRESET_NARRATIVE_TIER: dict[str, str] = {
+    "flagship_rpg": "blockbuster_bible",
+    "living_craft": "creator_bible",
+    "cozy_social": "creator_bible",
+    "arcade_racing": "instant_sandbox",
+}
 
 LEGENDS_PRESETS: dict[str, dict[str, Any]] = {
     "flagship_rpg": {
@@ -489,7 +534,21 @@ class CereLegendsEngine:
                 include_player_crafts INTEGER NOT NULL,
                 rumor_spread TEXT NOT NULL,
                 tone_guard TEXT NOT NULL,
+                narrative_tier TEXT NOT NULL DEFAULT 'creator_bible',
                 updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS npc_voice_dna (
+                world_id TEXT NOT NULL,
+                figure_id TEXT NOT NULL,
+                pronouns TEXT NOT NULL,
+                syntax TEXT NOT NULL,
+                contractions TEXT NOT NULL,
+                metaphor_domain TEXT NOT NULL,
+                verbal_taboo TEXT NOT NULL,
+                surface_task TEXT NOT NULL,
+                anchor_line TEXT NOT NULL,
+                private_memory TEXT NOT NULL,
+                PRIMARY KEY (world_id, figure_id)
             );
             CREATE TABLE IF NOT EXISTS factions (
                 world_id TEXT NOT NULL,
@@ -584,6 +643,12 @@ class CereLegendsEngine:
             );
             """
         )
+        # Backwards-compatible migration for existing SQLite databases missing narrative_tier
+        wc_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(world_configs)").fetchall()}
+        if "narrative_tier" not in wc_cols:
+            self._conn.execute(
+                "ALTER TABLE world_configs ADD COLUMN narrative_tier TEXT NOT NULL DEFAULT 'creator_bible'"
+            )
         self._conn.commit()
 
     # ------------------------------------------------------------------
@@ -598,11 +663,14 @@ class CereLegendsEngine:
                 d["history_locked"] = bool(d["history_locked"])
                 d["artifact_lineage"] = bool(d["artifact_lineage"])
                 d["include_player_crafts"] = bool(d["include_player_crafts"])
+                if not d.get("narrative_tier") or d["narrative_tier"] not in VALID_NARRATIVE_TIERS:
+                    d["narrative_tier"] = DEFAULT_PRESET_NARRATIVE_TIER.get(d["preset"], "creator_bible")
                 return d
-            preset_name = DEFAULT_WORLD_PRESET_MAP.get(wid, "flagship_rpg")
+            preset_name = DEFAULT_WORLD_PRESET_MAP.get(wid, "living_craft" if wid not in CANON_WORLD_SPECS else "flagship_rpg")
             base = dict(LEGENDS_PRESETS[preset_name])
+            default_tier = DEFAULT_PRESET_NARRATIVE_TIER.get(preset_name, "creator_bible")
             seed = int((CANON_WORLD_SPECS.get(wid) or {}).get("seed") or (int(hashlib.sha256(wid.encode()).hexdigest()[:8], 16) % 100000))
-            return self.set_world_config(wid, {"preset": preset_name, "world_seed": seed, **base})
+            return self.set_world_config(wid, {"preset": preset_name, "world_seed": seed, "narrative_tier": default_tier, **base})
 
     def set_world_config(self, world_id: str, updates: dict[str, Any]) -> dict[str, Any]:
         wid = str(world_id or "").strip()
@@ -610,17 +678,26 @@ class CereLegendsEngine:
             raise ValueError("world_id is required")
         with self._lock:
             cur_row = self._conn.execute("SELECT * FROM world_configs WHERE world_id=?", (wid,)).fetchone()
-            preset = str(updates.get("preset") or (cur_row["preset"] if cur_row else DEFAULT_WORLD_PRESET_MAP.get(wid, "flagship_rpg"))).strip()
+            default_preset = DEFAULT_WORLD_PRESET_MAP.get(wid, "living_craft" if wid not in CANON_WORLD_SPECS else "flagship_rpg")
+            preset = str(updates.get("preset") or (cur_row["preset"] if cur_row else default_preset)).strip()
             if preset not in LEGENDS_PRESETS:
                 preset = "flagship_rpg"
             if cur_row and "preset" not in updates:
                 cfg: dict[str, Any] = dict(cur_row)
             else:
-                cfg = {"world_id": wid, "preset": preset, "world_seed": cur_row["world_seed"] if cur_row else 42, **LEGENDS_PRESETS[preset]}
+                cfg = {
+                    "world_id": wid,
+                    "preset": preset,
+                    "world_seed": cur_row["world_seed"] if cur_row else 42,
+                    "narrative_tier": DEFAULT_PRESET_NARRATIVE_TIER.get(preset, "creator_bible"),
+                    **LEGENDS_PRESETS[preset],
+                }
             cfg["preset"] = preset
-            for k in ("mode", "fog_of_war", "deed_scope", "canon_strictness", "rumor_spread", "tone_guard"):
+            for k in ("mode", "fog_of_war", "deed_scope", "canon_strictness", "rumor_spread", "tone_guard", "narrative_tier"):
                 if k in updates and updates[k] is not None:
                     cfg[k] = str(updates[k]).strip()
+            if not cfg.get("narrative_tier"):
+                cfg["narrative_tier"] = DEFAULT_PRESET_NARRATIVE_TIER.get(preset, "creator_bible")
             if cfg["mode"] not in VALID_MODES:
                 raise ValueError(f"invalid mode: {cfg['mode']}")
             if cfg["fog_of_war"] not in VALID_FOG_MODES:
@@ -633,6 +710,8 @@ class CereLegendsEngine:
                 raise ValueError(f"invalid rumor_spread: {cfg['rumor_spread']}")
             if cfg["tone_guard"] not in VALID_TONE_GUARDS:
                 raise ValueError(f"invalid tone_guard: {cfg['tone_guard']}")
+            if cfg["narrative_tier"] not in VALID_NARRATIVE_TIERS:
+                raise ValueError(f"invalid narrative_tier: {cfg['narrative_tier']}")
             if "sim_years" in updates and updates["sim_years"] is not None:
                 cfg["sim_years"] = max(0, min(1000, int(updates["sim_years"])))
             if "world_seed" in updates and updates["world_seed"] is not None:
@@ -648,29 +727,138 @@ class CereLegendsEngine:
                 INSERT INTO world_configs (
                     world_id, preset, mode, sim_years, world_seed, history_locked,
                     fog_of_war, deed_scope, canon_strictness, artifact_lineage,
-                    include_player_crafts, rumor_spread, tone_guard, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    include_player_crafts, rumor_spread, tone_guard, narrative_tier, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(world_id) DO UPDATE SET
                     preset=excluded.preset, mode=excluded.mode, sim_years=excluded.sim_years,
                     world_seed=excluded.world_seed, history_locked=excluded.history_locked,
                     fog_of_war=excluded.fog_of_war, deed_scope=excluded.deed_scope,
                     canon_strictness=excluded.canon_strictness, artifact_lineage=excluded.artifact_lineage,
                     include_player_crafts=excluded.include_player_crafts, rumor_spread=excluded.rumor_spread,
-                    tone_guard=excluded.tone_guard, updated_at=excluded.updated_at
+                    tone_guard=excluded.tone_guard, narrative_tier=excluded.narrative_tier,
+                    updated_at=excluded.updated_at
                 """,
                 (
                     wid, cfg["preset"], cfg["mode"], int(cfg["sim_years"]), int(cfg["world_seed"]),
                     1 if cfg["history_locked"] else 0, cfg["fog_of_war"], cfg["deed_scope"],
                     cfg["canon_strictness"], 1 if cfg["artifact_lineage"] else 0,
-                    1 if cfg["include_player_crafts"] else 0, cfg["rumor_spread"], cfg["tone_guard"], now,
+                    1 if cfg["include_player_crafts"] else 0, cfg["rumor_spread"], cfg["tone_guard"],
+                    cfg["narrative_tier"], now,
                 ),
             )
             self._conn.commit()
             return self.get_world_config(wid)
 
     def _clear_world_unlocked(self, world_id: str) -> None:
-        for tbl in ("player_deeds", "knowledge_edges", "events", "artifacts", "historical_figures", "sites", "factions", "worlds"):
+        for tbl in ("npc_voice_dna", "player_deeds", "knowledge_edges", "events", "artifacts", "historical_figures", "sites", "factions", "worlds"):
             self._conn.execute(f"DELETE FROM {tbl} WHERE world_id=?", (world_id,))
+
+    def get_runtime_dialogue_route(self, world_id: str, beat_kind: str = "ambient") -> dict[str, Any]:
+        """Return the empirically validated runtime model & Fact Card route for a world and beat kind."""
+        wid = str(world_id or "aethergate_frontier").strip()
+        beat = str(beat_kind or "ambient").strip().lower()
+        cfg = self.get_world_config(wid)
+        tier = cfg.get("narrative_tier", "creator_bible")
+        tspec = NARRATIVE_PRODUCTION_TIERS.get(tier, NARRATIVE_PRODUCTION_TIERS["creator_bible"])
+        is_hero = beat in HERO_BEAT_KINDS
+        use_fable_fix = bool(tspec["use_fable_fix_on_hero"] and is_hero)
+        return {
+            "ok": True,
+            "world_id": wid,
+            "beat_kind": beat,
+            "narrative_tier": tier,
+            "bible_author": tspec["bible_author"],
+            "draft_model": tspec["runtime_ambient_model"],
+            "fix_model": "fable_5_2" if use_fable_fix else None,
+            "use_fable_fix_pass": use_fable_fix,
+            "harvest_dpo": bool(tspec["harvest_dpo_on_hero_fix"] and use_fable_fix),
+            "include_voice_dna": bool(tspec["include_voice_dna"]),
+            "max_card_lines": 20 if use_fable_fix else int(tspec["max_fact_card_lines"]),
+        }
+
+    def compile_bible_spec(
+        self,
+        world_id: str,
+        spec: dict[str, Any],
+        *,
+        narrative_tier: str | None = None,
+    ) -> dict[str, Any]:
+        """Compile a structured Story Bible spec (canon + Voice DNA + private memories) into SQLite (`p_contra == 0`)."""
+        wid = str(world_id or "").strip()
+        if not wid:
+            raise ValueError("world_id is required")
+        if narrative_tier is not None and narrative_tier not in VALID_NARRATIVE_TIERS:
+            raise ValueError(f"invalid narrative_tier: {narrative_tier}")
+        with self._lock:
+            self._clear_world_unlocked(wid)
+            self._conn.execute(
+                "INSERT INTO worlds VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    wid,
+                    str(spec.get("title") or wid),
+                    str(spec.get("genre") or "rpg"),
+                    int(spec.get("start_year", 1)),
+                    int(spec.get("current_year", 100)),
+                    int(spec.get("seed", 42)),
+                    _now_utc(),
+                ),
+            )
+            for f in spec.get("factions", []):
+                self._conn.execute("INSERT INTO factions VALUES (?, ?, ?, ?, ?, ?, ?, ?)", (wid, *f))
+            for s in spec.get("sites", []):
+                self._conn.execute("INSERT INTO sites VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (wid, *s))
+            for fg in spec.get("figures", []):
+                self._conn.execute(
+                    "INSERT INTO historical_figures VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (wid, *fg[:12], json.dumps(fg[12])),
+                )
+            for a in spec.get("artifacts", []):
+                self._conn.execute(
+                    "INSERT INTO artifacts VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (wid, *a[:8], json.dumps(a[8]), a[9]),
+                )
+            for ev in spec.get("events", []):
+                self._conn.execute(
+                    "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (wid, *ev[:7], json.dumps(ev[7]), ev[8], ev[9], ev[10]),
+                )
+            for ke in spec.get("knowledge", []):
+                self._conn.execute("INSERT INTO knowledge_edges VALUES (?, ?, ?, ?, ?, ?)", (wid, *ke))
+            compiled_vdna = 0
+            for fid, dna in (spec.get("voice_dna") or {}).items():
+                if not isinstance(dna, dict):
+                    continue
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO npc_voice_dna VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        wid,
+                        str(fid),
+                        str(dna.get("pronouns") or ""),
+                        str(dna.get("syntax") or ""),
+                        str(dna.get("contractions") or "natural"),
+                        str(dna.get("metaphor_domain") or ""),
+                        str(dna.get("verbal_taboo") or "none"),
+                        str(dna.get("surface_task") or ""),
+                        str(dna.get("anchor_line") or ""),
+                        str(dna.get("private_memory") or ""),
+                    ),
+                )
+                compiled_vdna += 1
+            self._conn.commit()
+            if narrative_tier is not None:
+                cfg = self.set_world_config(wid, {"narrative_tier": narrative_tier})
+            else:
+                cfg = self.get_world_config(wid)
+            cons = self.verify_canon_consistency(wid)
+            snap = self.get_world_snapshot(wid)
+            return {
+                "ok": bool(cons.get("consistent")),
+                "world_id": wid,
+                "narrative_tier": cfg["narrative_tier"],
+                "compiled_voice_dna": compiled_vdna,
+                "consistency": cons,
+                "snapshot": snap,
+            }
 
     # ------------------------------------------------------------------
     # Mode A: Seed Canon CereWorld History Graphs (All 8 Worlds)
@@ -1076,7 +1264,13 @@ class CereLegendsEngine:
         if not ctx.get("ok"):
             return f"NPC Fact Card unavailable: {ctx.get('error', 'unknown')}"
         fg = ctx["figure"]
-        dna = NPC_VOICE_DNA.get(figure_id, {})
+        wid = str(world_id or "").strip()
+        with self._lock:
+            db_dna_row = self._conn.execute(
+                "SELECT * FROM npc_voice_dna WHERE world_id=? AND figure_id=?",
+                (wid, figure_id),
+            ).fetchone()
+        dna = dict(db_dna_row) if db_dna_row else NPC_VOICE_DNA.get(figure_id, {})
         pronouns = dna.get("pronouns", "")
         pronoun_str = f" [{pronouns}]" if pronouns else ""
         lines = [
@@ -1292,10 +1486,24 @@ def handle_legends_api(payload: dict[str, Any], engine: CereLegendsEngine | None
         if action == "check_contradictions":
             return eng.check_dialogue_contradictions(wid, str(payload.get("figure_id") or ""), str(payload.get("utterance") or ""))
         if action == "get_config":
-            return {"ok": True, "world_id": wid, "config": eng.get_world_config(wid), "presets": LEGENDS_PRESETS}
+            return {
+                "ok": True,
+                "world_id": wid,
+                "config": eng.get_world_config(wid),
+                "presets": LEGENDS_PRESETS,
+                "narrative_tiers": NARRATIVE_PRODUCTION_TIERS,
+            }
         if action == "set_config":
             cfg = eng.set_world_config(wid, dict(payload.get("config") or payload))
             return {"ok": True, "world_id": wid, "config": cfg}
+        if action == "get_narrative_route":
+            return eng.get_runtime_dialogue_route(wid, str(payload.get("beat_kind") or "ambient"))
+        if action == "compile_bible_spec":
+            return eng.compile_bible_spec(
+                wid,
+                dict(payload.get("spec") or {}),
+                narrative_tier=payload.get("narrative_tier"),
+            )
         if action == "verify_consistency":
             return eng.verify_canon_consistency(wid)
         return {"ok": False, "error": f"unknown action: {action}"}
@@ -1442,14 +1650,85 @@ def run_self_test() -> dict[str, Any]:
                 deed["ok"] and deed["propagated_npcs"] >= 5 and aq_site["state"] == "restored"
             )
 
-            # 6. World Owner LegendsConfig & presets round-trip
+            # 6. World Owner LegendsConfig, presets & narrative_tier round-trip
             cfg_before = eng.get_world_config("sunset_speedway")
-            cfg_after = eng.set_world_config("sunset_speedway", {"preset": "living_craft", "sim_years": 75, "fog_of_war": "guided"})
+            cfg_after = eng.set_world_config(
+                "sunset_speedway",
+                {"preset": "living_craft", "sim_years": 75, "fog_of_war": "guided", "narrative_tier": "creator_bible"},
+            )
+            cfg_ag = eng.get_world_config("aethergate_frontier")
             checks["world_owner_config_presets_ok"] = (
                 cfg_before["mode"] == "off"
+                and cfg_before["narrative_tier"] == "instant_sandbox"
                 and cfg_after["mode"] == "full_legends"
                 and cfg_after["sim_years"] == 75
                 and cfg_after["fog_of_war"] == "guided"
+                and cfg_after["narrative_tier"] == "creator_bible"
+                and cfg_ag["narrative_tier"] == "blockbuster_bible"
+            )
+
+            # 7. Runtime dialogue routing across blockbuster_bible vs creator_bible
+            r_bb_amb = eng.get_runtime_dialogue_route("aethergate_frontier", "ambient")
+            r_bb_hero = eng.get_runtime_dialogue_route("aethergate_frontier", "hero_story")
+            r_cr_hero = eng.get_runtime_dialogue_route("sunset_speedway", "hero_story")
+            checks["narrative_tier_runtime_routing_ok"] = (
+                r_bb_amb["use_fable_fix_pass"] is False
+                and r_bb_amb["draft_model"] == "narrative-taste-dpo-v2"
+                and r_bb_hero["use_fable_fix_pass"] is True
+                and r_bb_hero["fix_model"] == "fable_5_2"
+                and r_bb_hero["harvest_dpo"] is True
+                and r_cr_hero["use_fable_fix_pass"] is False
+                and r_cr_hero["draft_model"] == "narrative-taste-dpo-v2"
+            )
+
+            # 8. Compile a custom Creator World Bible into SQLite with custom Voice DNA & Private Memory
+            custom_spec = {
+                "title": "Saltglass Harbor",
+                "genre": "maritime_mystery",
+                "start_year": 1,
+                "current_year": 120,
+                "seed": 9001,
+                "factions": [
+                    ("glass_guild", "Saltglass Blowers", "Kiln monopoly & lantern tariffs", "site_kiln", 75, 70, ""),
+                ],
+                "sites": [
+                    ("site_kiln", "Tide-Kiln Pier", "town", "glass_guild", 10, "intact", "Saltglass Bell", "Salt-crusted arches"),
+                ],
+                "figures": [
+                    ("fig_nora", "Nora Kilnwright", "Master Glassblower", "glass_guild", "site_kiln", 82, None, 1, 1, "Cracked the harbor lens during the storm of Yr 112", "Crisp glass-and-heat idioms", "Never admits heat-fatigue", ["guarded", "artisan"]),
+                ],
+                "artifacts": [
+                    ("art_lens", "Cracked Prism Lens", "optic", "saltglass", 104, "fig_nora", "fig_nora", "site_kiln", [{"year": 104, "action": "blown", "actor": "fig_nora"}], "Hairline fracture proves the storm beacon dimmed early."),
+                ],
+                "events": [
+                    ("ev_storm", 112, "disaster", "Storm of Year 112", "Beacon dimmed for six minutes when Nora's lens fractured.", "Sailors blame fog.", "site_kiln", ["fig_nora"], "art_lens", 0, 1),
+                ],
+                "knowledge": [
+                    ("fig_nora", "ev_storm", "hiding_truth", "Keeps the cracked lens locked in the annealing box.", "personal_action"),
+                ],
+                "voice_dna": {
+                    "fig_nora": {
+                        "pronouns": "she/her",
+                        "syntax": "6-12 word kiln-steady sentences",
+                        "contractions": "always",
+                        "metaphor_domain": "glass, anneal, tide, ember",
+                        "verbal_taboo": "never calls a crack an accident",
+                        "surface_task": "turning hot cullet on the marver table",
+                        "anchor_line": "Cool it too fast and it sings before it splits.",
+                        "private_memory": "Still keeps the brass lighthouse key hanging on a dry hook beside the annealing oven.",
+                    }
+                },
+            }
+            comp = eng.compile_bible_spec("saltglass_harbor", custom_spec, narrative_tier="creator_bible")
+            card_nora = eng.render_compact_npc_fact_card("saltglass_harbor", "fig_nora", include_voice_dna=True)
+            checks["compile_bible_spec_and_custom_voice_dna_ok"] = (
+                comp["ok"] is True
+                and comp["narrative_tier"] == "creator_bible"
+                and comp["compiled_voice_dna"] == 1
+                and comp["consistency"]["p_contra"] == 0.0
+                and "[she/her]" in card_nora
+                and "annealing oven" in card_nora
+                and "kiln-steady" in card_nora
             )
         finally:
             eng.close()
