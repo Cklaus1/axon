@@ -356,10 +356,73 @@ impl AxondState {
         let world_id = params.get("world_id").and_then(|v| v.as_str()).ok_or("missing world_id")?;
         let world = self.worlds.get_world(world_id).cloned().ok_or(format!("unknown world `{world_id}`"))?;
         if world.session_id != sid { return Err("cross-session world access denied".into()); }
-        let program = params.get("program").and_then(|v| v.as_str()).ok_or("missing program")?;
-        let args: Vec<String> = params.get("args").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
         let timeout_ms = params.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(5000);
         let max_output_bytes = params.get("max_output_bytes").and_then(|v| v.as_u64()).unwrap_or(65536) as usize;
+
+        let isolation_raw = params.get("isolation").and_then(|v| v.as_str());
+        if let Some(iso_str) = isolation_raw {
+            let tier = crate::pod::TaskIsolationTier::from_str_cli(iso_str)?;
+            match tier {
+                crate::pod::TaskIsolationTier::Landlock => {
+                    let program = params.get("program").and_then(|v| v.as_str()).ok_or("missing program")?;
+                    let args: Vec<String> = params.get("args").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+                    let spec = crate::task::TaskSpec { world_id: world_id.to_string(), program: program.to_string(), args, timeout_ms, max_output_bytes };
+                    let limits = crate::task::TaskLimits { enable_landlock: true, ..Default::default() };
+                    let exit = crate::task::run_sandboxed_task_with_limits(&mut self.worlds, &spec, &limits)?;
+                    let mut val = serde_json::to_value(&exit).map_err(|e| e.to_string())?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("isolation".into(), serde_json::Value::String("landlock".into()));
+                    }
+                    return Ok(val);
+                }
+                crate::pod::TaskIsolationTier::PodWasm => {
+                    let module_bytes = if let Some(wat) = params.get("wat_utf8").and_then(|v| v.as_str()) {
+                        wat.as_bytes().to_vec()
+                    } else {
+                        let program = params.get("program").and_then(|v| v.as_str()).ok_or("pod_wasm requires wat_utf8 or relative program path")?;
+                        let rel = crate::pod::PodVfs::normalize_path(program)?;
+                        let p = world.work_dir.join(&rel);
+                        let meta = std::fs::symlink_metadata(&p).map_err(|e| format!("pod_wasm module `{rel}`: {e}"))?;
+                        if meta.file_type().is_symlink() {
+                            return Err("pod_wasm refuses symlinked module paths".into());
+                        }
+                        std::fs::read(&p).map_err(|e| format!("read pod_wasm module `{rel}`: {e}"))?
+                    };
+                    let fuel_limit = params.get("fuel_limit").and_then(|v| v.as_u64()).unwrap_or(100_000);
+                    let mut vfs = crate::pod::PodVfs::default();
+                    let exit = crate::pod::run_wasm_pod(
+                        &mut vfs,
+                        &crate::pod::WasmPodSpec { module_bytes, fuel_limit, timeout_ms },
+                    )?;
+                    return Ok(serde_json::json!({
+                        "task_id": format!("pod_wasm_{}", world_id),
+                        "exit_code": exit.exit_code,
+                        "timed_out": false,
+                        "killed": false,
+                        "stdout": exit.stdout,
+                        "stderr": exit.stderr,
+                        "isolation": "pod_wasm",
+                        "fuel_limit": exit.fuel_limit,
+                        "elapsed_us": exit.elapsed_us,
+                        "vfs_merkle_sha256": exit.vfs_merkle_sha256,
+                    }));
+                }
+                crate::pod::TaskIsolationTier::MicroVm => {
+                    let program = params.get("program").and_then(|v| v.as_str()).ok_or("missing program")?;
+                    let args: Vec<String> = params.get("args").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
+                    let spec = crate::task::TaskSpec { world_id: world_id.to_string(), program: program.to_string(), args, timeout_ms: timeout_ms.max(10_000), max_output_bytes };
+                    let exit = crate::microvm_task::run_microvm_task(&mut self.worlds, &spec, None)?;
+                    let mut val = serde_json::to_value(&exit).map_err(|e| e.to_string())?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert("isolation".into(), serde_json::Value::String("microvm".into()));
+                    }
+                    return Ok(val);
+                }
+            }
+        }
+
+        let program = params.get("program").and_then(|v| v.as_str()).ok_or("missing program")?;
+        let args: Vec<String> = params.get("args").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect()).unwrap_or_default();
         let exit = crate::task::run_sandboxed_task(&mut self.worlds, &crate::task::TaskSpec { world_id: world_id.to_string(), program: program.to_string(), args, timeout_ms, max_output_bytes })?;
         serde_json::to_value(&exit).map_err(|e| e.to_string())
     }
@@ -1061,6 +1124,130 @@ kernel bad_raw(x: ptr<global, f64> @kernarg(0), y: ptr<global, f64> @kernarg(8),
         shutdown.store(true, Ordering::Relaxed);
         let handled = srv.join().expect("server thread join");
         assert_eq!(handled, 2);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_t2_axond_three_tier_task_run_rpc() {
+        use std::os::unix::net::UnixStream;
+
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_wave_t2_{pid}"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let seed = tmp.join("seed");
+        let root = tmp.join("root");
+        std::fs::create_dir_all(&seed).unwrap();
+        std::fs::write(seed.join("tag.txt"), "tier2_kvm\n").unwrap();
+
+        let mut state = AxondState::new_for_root(&root, Some(&seed)).expect("new_for_root");
+        let sid = state.session_for_peer_uid(1000);
+        let (mut client, mut server) = UnixStream::pair().expect("socketpair");
+
+        let has_wasmtime = crate::pod::find_wasmtime().is_some();
+        let has_microvm = std::path::Path::new("/dev/kvm").exists()
+            && crate::microvm_task::find_firecracker().is_some()
+            && crate::microvm_task::resolve_default_kernel().is_some()
+            && crate::microvm_task::resolve_axond_binary().is_some();
+
+        let h = std::thread::spawn(move || {
+            let r_fork = rpc_call(
+                &mut client,
+                &req(1, "world.fork", serde_json::json!({ "base_gen": 0, "label": "three_tier" })),
+            )
+            .unwrap();
+            assert!(r_fork.ok);
+            let wid = r_fork.result.unwrap()["world_id"].as_str().unwrap().to_string();
+
+            // Tier 1: Linux Landlock
+            let r_ll = rpc_call(
+                &mut client,
+                &req(
+                    2,
+                    "task.run",
+                    serde_json::json!({
+                        "world_id": wid,
+                        "isolation": "landlock",
+                        "program": "/bin/sh",
+                        "args": ["-c", "grep NoNewPrivs /proc/self/status"]
+                    }),
+                ),
+            )
+            .unwrap();
+            assert!(r_ll.ok, "landlock tier failed: {:?}", r_ll.error);
+            let b_ll = r_ll.result.unwrap();
+            assert_eq!(b_ll["isolation"], "landlock");
+            assert_eq!(b_ll["exit_code"], 0);
+            assert!(b_ll["stdout"].as_str().unwrap().contains("NoNewPrivs:\t1"));
+
+            // Tier 0: Fuel-capped WASI Pod
+            if has_wasmtime {
+                let r_pod = rpc_call(
+                    &mut client,
+                    &req(
+                        3,
+                        "task.run",
+                        serde_json::json!({
+                            "world_id": wid,
+                            "isolation": "pod_wasm",
+                            "wat_utf8": "(module (func (export \"_start\")))",
+                            "fuel_limit": 50000
+                        }),
+                    ),
+                )
+                .unwrap();
+                assert!(r_pod.ok, "pod_wasm tier failed: {:?}", r_pod.error);
+                let b_pod = r_pod.result.unwrap();
+                assert_eq!(b_pod["isolation"], "pod_wasm");
+                assert_eq!(b_pod["exit_code"], 0);
+            }
+
+            // Tier 2: Real Hardware Firecracker KVM MicroVM
+            if has_microvm {
+                let r_vm = rpc_call(
+                    &mut client,
+                    &req(
+                        4,
+                        "task.run",
+                        serde_json::json!({
+                            "world_id": wid,
+                            "isolation": "microvm",
+                            "program": "/bin/sh",
+                            "args": ["-c", "read x < tag.txt && echo MICROVM:$x"],
+                            "timeout_ms": 10000
+                        }),
+                    ),
+                )
+                .unwrap();
+                assert!(r_vm.ok, "microvm tier failed: {:?}", r_vm.error);
+                let b_vm = r_vm.result.unwrap();
+                assert_eq!(b_vm["isolation"], "microvm");
+                assert_eq!(b_vm["exit_code"], 0);
+                assert!(
+                    b_vm["stdout"].as_str().unwrap().contains("MICROVM:tier2_kvm"),
+                    "unexpected microvm stdout: {b_vm}"
+                );
+            }
+
+            // Unknown isolation tier fails closed
+            let r_bad = rpc_call(
+                &mut client,
+                &req(
+                    5,
+                    "task.run",
+                    serde_json::json!({
+                        "world_id": wid,
+                        "isolation": "bogus",
+                        "program": "/bin/true"
+                    }),
+                ),
+            )
+            .unwrap();
+            assert!(!r_bad.ok);
+        });
+
+        let served = serve_authenticated_stream(&mut state, &sid, &mut server, 1000).unwrap();
+        assert!(served >= 3);
+        h.join().expect("client thread");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

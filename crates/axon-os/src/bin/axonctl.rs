@@ -15,7 +15,7 @@ fn usage() {
            world seal <world_id> <tag>\n\
            world rollback <world_id>\n\
            world destroy <world_id>\n\
-           task run <world_id> <program> [args...]\n\
+           task run [--isolation <landlock|pod_wasm|microvm>] [--fuel <N>] <world_id> <program> [args...]\n\
            route decide <model_id> <model_rev> <task_class> <epoch> <conf>\n\
            route calibration <model_id> <model_rev> <task_class> <epoch>\n\
            silicon verify <path_or_inline_src>\n\
@@ -85,17 +85,46 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
         }
         "task" => {
             if cmd.len() < 4 || cmd[1] != "run" {
-                return Err("usage: task run <world_id> <program> [args...]".into());
+                return Err(
+                    "usage: task run [--isolation <landlock|pod_wasm|microvm>] [--fuel <N>] <world_id> <program> [args...]"
+                        .into(),
+                );
             }
-            let args: Vec<&str> = cmd[4..].iter().map(|s| s.as_str()).collect();
-            Ok((
-                "task.run".into(),
-                serde_json::json!({
-                    "world_id": cmd[2],
-                    "program": cmd[3],
-                    "args": args,
-                }),
-            ))
+            let mut idx = 2usize;
+            let mut isolation: Option<String> = None;
+            let mut fuel: Option<u64> = None;
+            while idx < cmd.len() {
+                if cmd[idx] == "--isolation" && idx + 1 < cmd.len() {
+                    isolation = Some(cmd[idx + 1].clone());
+                    idx += 2;
+                } else if cmd[idx] == "--fuel" && idx + 1 < cmd.len() {
+                    fuel = Some(cmd[idx + 1].parse::<u64>().map_err(|_| "invalid --fuel")?);
+                    idx += 2;
+                } else {
+                    break;
+                }
+            }
+            if idx + 2 > cmd.len() {
+                return Err(
+                    "usage: task run [--isolation <landlock|pod_wasm|microvm>] [--fuel <N>] <world_id> <program> [args...]"
+                        .into(),
+                );
+            }
+            let world_id = &cmd[idx];
+            let program = &cmd[idx + 1];
+            let args: Vec<&str> = cmd[idx + 2..].iter().map(|s| s.as_str()).collect();
+            let mut obj = serde_json::json!({
+                "world_id": world_id,
+                "program": program,
+                "args": args,
+            });
+            if let Some(iso) = isolation {
+                obj["isolation"] = serde_json::Value::String(iso);
+            }
+            if let Some(f) = fuel {
+                obj["fuel_limit"] = serde_json::Value::Number(f.into());
+            }
+            Ok(("task.run".into(), obj))
         }
         "route" => {
             if cmd.len() < 2 {
