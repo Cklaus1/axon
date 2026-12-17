@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CereWorld — Aethergate Frontier: The Founders' Line (Director's Cut v2 Complete Runtime & 3D World Module).
+"""CereWorld — Aethergate Frontier: The Founders\' Line (Director's Cut v2 Complete Runtime & 3D World Module).
 
 Implements ALL 3 Phases of the locked Fable 5.2 Director's Cut v2 Story Bible compiled into
 `CereLegends` (`narrative_tier = "blockbuster_bible"`, `p_contra == 0.0`):
@@ -52,10 +52,10 @@ FOUNDERS_LINE_FACTIONS: tuple[tuple[Any, ...], ...] = (
 
 FOUNDERS_LINE_SITES: tuple[tuple[Any, ...], ...] = (
     ("site_kestrel_teeth", "Kestrel Teeth Snowfields", "highland", "rift_wardens", 1, "drought_stressed", "Tobin's Snowline Cairns", "Three winters of retreating snowpack"),
-    ("site_ironhaven", "Ironhaven Upper Terrace", "town", "ironhaven_forge", 12, "drought_stressed", "Sable's Runic Forge", "Founders' Cistern down to bottom third"),
+    ("site_ironhaven", "Ironhaven Upper Terrace", "town", "ironhaven_forge", 12, "drought_stressed", "Sable's Runic Forge", "Founders\' Cistern down to bottom third"),
     ("site_toll_court", "Ironhaven Toll Court Hall", "interior", "ironhaven_forge", 15, "intact", "Magistrate's Clause 9 Ledger", "Filed order missing its expiry date"),
     ("site_sluice_house", "The Upper Sluice-House", "interior", "ironhaven_forge", 4, "drought_stressed", "Nine-Notch Oak & Iron Wheel", "Ledger says Notch 4; rust ring proves Notch 3"),
-    ("site_aqueduct", "Aethergate Nine-Arch Aqueduct", "landmark", "ironhaven_forge", 1, "drought_stressed", "Third & Fourth Arch Gauge-Stones", "White lichen strictly above Founders' Line"),
+    ("site_aqueduct", "Aethergate Nine-Arch Aqueduct", "landmark", "ironhaven_forge", 1, "drought_stressed", "Third & Fourth Arch Gauge-Stones", "White lichen strictly above Founders\' Line"),
     ("site_dry_tun", "The Dry Tun Tavern & Cellar", "interior", "ironhaven_forge", 45, "intact", "Carved Basalt Tabletop & Cellar", "Neutral Fifth-Arch ground; Kettleworth debt slates"),
     ("site_riverwatch", "Riverwatch Guildhall & Fulling Mill", "town", "riverwatch_mill", 18, "drought_stressed", "Fulling Mill & Dry Wharf", "Stalled waterwheel over cracked mud; under-race"),
     ("site_rift_archive", "The Rift Archive", "interior", "rift_wardens", 22, "drought_stressed", "Brass Crack Tell-Tales", "Water audible inside fracture beneath floor"),
@@ -69,7 +69,7 @@ FOUNDERS_LINE_INTERIORS: tuple[dict[str, Any], ...] = (
         "site_id": "site_ironhaven",
         "name": "Sable's Runic Forge",
         "district": "Ironhaven Upper Terrace (West)",
-        "pos": [-16.5, 0.0, -4.0],
+        "pos": [-11.0, 0.0, -8.0],
         "sightline_window": "Iron shutters frame the Kestrel Teeth snowfields NW and the First Arch parapet.",
         "ambient_audio": "Slow bellows sigh, anvil ping, cooling trough half-empty.",
         "npcs": ["fig_sable", "fig_aldous"],
@@ -81,7 +81,7 @@ FOUNDERS_LINE_INTERIORS: tuple[dict[str, Any], ...] = (
         "site_id": "site_toll_court",
         "name": "Ironhaven Toll Court Hall",
         "district": "Ironhaven Upper Terrace (West-North)",
-        "pos": [-12.0, 0.0, -14.5],
+        "pos": [-11.5, 0.0, -3.7],
         "sightline_window": "Tall lancet window looks directly across the Nine Arches toward Riverwatch.",
         "ambient_audio": "Quill scratch, brass scale clink, dry parchment turning.",
         "npcs": ["fig_corvus", "fig_nessa", "fig_bram"],
@@ -93,7 +93,7 @@ FOUNDERS_LINE_INTERIORS: tuple[dict[str, Any], ...] = (
         "site_id": "site_sluice_house",
         "name": "The Upper Sluice-House",
         "district": "Cistern Outflow (Center-West)",
-        "pos": [-6.5, 0.0, -12.5],
+        "pos": [-17.5, 0.0, -1.9],
         "sightline_window": "Iron grate frames the weeping downhill Cistern masonry and First Arch.",
         "ambient_audio": "Distant water groaning behind timber gate, iron pawl creak.",
         "npcs": ["fig_halloran"],
@@ -106,7 +106,7 @@ FOUNDERS_LINE_INTERIORS: tuple[dict[str, Any], ...] = (
         "site_id": "site_dry_tun",
         "name": "The Dry Tun Tavern & Cellar",
         "district": "Fifth Arch Footing (Center Neutral Ground)",
-        "pos": [-9.5, 0.0, -6.5],
+        "pos": [-17.0, 0.0, -8.0],
         "sightline_window": "Low arched doorway frames the Fifth Arch piers and Aether Spire rising overhead.",
         "ambient_audio": "Clinking pewter, hearth crackle, carved basalt pieces sliding on tabletop.",
         "npcs": ["fig_mags", "fig_garrick", "fig_henrick"],
@@ -119,7 +119,7 @@ FOUNDERS_LINE_INTERIORS: tuple[dict[str, Any], ...] = (
         "site_id": "site_riverwatch",
         "name": "Riverwatch Guildhall & Fulling Mill",
         "district": "Riverwatch Lower Wharf (East)",
-        "pos": [18.5, 0.0, 9.5],
+        "pos": [15.5, 0.0, 5.7],
         "sightline_window": "Hopper loft window frames the Fifth Arch Spire and the iron smoke-plume over Ironhaven.",
         "ambient_audio": "Dry oak axle wind-creak, violet dye vats dripping, faint hum from under-race.",
         "npcs": ["fig_ysolde", "fig_odile", "fig_pell", "fig_fenwick", "fig_lysbet"],
@@ -131,12 +131,51 @@ FOUNDERS_LINE_INTERIORS: tuple[dict[str, Any], ...] = (
         "site_id": "site_rift_archive",
         "name": "The Rift Archive",
         "district": "Aether Spire Footing (Northeast)",
-        "pos": [14.5, 0.0, -16.5],
+        "pos": [19.5, 0.0, -20.1],
         "sightline_window": "Narrow rock-cut embrasure frames the Nine-Arch arcade and Obsidian Colosseum.",
         "ambient_audio": "Low sub-aquifer rushing inside stone, brass caliper ticks.",
         "npcs": ["fig_ishmere", "fig_isaude", "fig_rook"],
         "clue_ids": ["clue_02_brass_telltales"],
         "props": ["Brass Crack Tell-Tales Across Fracture", "Unpublished Forge-Day / Tap-Night Correlation Charts", "Excised 143 AC Folio Case"],
+    },
+)
+
+# Canonical Aethergate Valley 5-district fast-travel waystones (>= 200m x 180m spread across the 900m valley)
+FOUNDERS_LINE_WAYSTONES: tuple[dict[str, Any], ...] = (
+    {
+        "waystone_id": "ws_ironhaven_forge",
+        "name": "Ironhaven Forge District Waystone",
+        "district": "Ironhaven Upper Terrace (West)",
+        "pos": [-200.0, 0.0, -90.0],
+        "dist_to_center_m": round(((200.0**2 + 90.0**2) ** 0.5), 1),
+    },
+    {
+        "waystone_id": "ws_bazaar_courtyard",
+        "name": "Lamplighter Row Bazaar Courtyard Waystone",
+        "district": "Lamplighter Row (North-Central)",
+        "pos": [-120.0, 0.0, 110.0],
+        "dist_to_center_m": round(((120.0**2 + 110.0**2) ** 0.5), 1),
+    },
+    {
+        "waystone_id": "ws_nine_arch_aqueduct",
+        "name": "Nine-Arch Aqueduct Central Waystone",
+        "district": "Aethergate Nine-Arch Aqueduct (Center)",
+        "pos": [0.0, 0.0, -13.5],
+        "dist_to_center_m": 13.5,
+    },
+    {
+        "waystone_id": "ws_riverwatch_wharf",
+        "name": "Riverwatch Lower Wharf Waystone",
+        "district": "Riverwatch Lower Wharf (East)",
+        "pos": [200.0, 0.0, 80.0],
+        "dist_to_center_m": round(((200.0**2 + 80.0**2) ** 0.5), 1),
+    },
+    {
+        "waystone_id": "ws_rift_spire",
+        "name": "Aether Spire & Rift Archive Waystone",
+        "district": "Aether Spire Footing (Northeast)",
+        "pos": [160.0, 0.0, -120.0],
+        "dist_to_center_m": round(((160.0**2 + 120.0**2) ** 0.5), 1),
     },
 )
 
@@ -180,7 +219,7 @@ FOUNDERS_LINE_NPCS: tuple[dict[str, Any], ...] = (
         "figure_id": "fig_corvus", "num": 3, "tier": 1, "name": "Magistrate Corvus Hale", "role": "Toll Court Magistrate & Aqueduct Arbiter",
         "faction_id": "ironhaven_forge", "home_site_id": "site_aqueduct", "birth_year": 344, "pos": [-4.5, 0.0, -10.5],
         "glb": "detective_vance_npc.glb", "portrait": "/v1/media/files/melete_avatar_layerB_zimage.png",
-        "secret": "Holds a masonry survey proving the Founders' Cistern wall is cracked; hides it because disclosure voids Ironhaven's credit and Watch pay.",
+        "secret": "Holds a masonry survey proving the Founders\' Cistern wall is cracked; hides it because disclosure voids Ironhaven's credit and Watch pay.",
         "wound": "Lost his wife Annick and 30 others in the 381 AC Span Flood; rations himself to a half-cup from a notched tin mug.",
         "voice_cadence": "Quiet, cites clause numbers, asks questions he can already answer.", "taboo_rule": "Never apologizes, never rounds a number.",
         "traits": ["austere", "legalistic", "haunted"],
@@ -205,7 +244,7 @@ FOUNDERS_LINE_NPCS: tuple[dict[str, Any], ...] = (
             "pronouns": "she/her", "syntax": "measured 12-22 word community-grounded sentences using 'we' and household counts",
             "contractions": "never", "metaphor_domain": "loaves, cistern-depth, current, silt, households",
             "verbal_taboo": "never blames her own millers aloud; never speaks in singular 'I' about town survival",
-            "surface_task": "checking the 4.2m Founders' Line chalk mark and counting grain-sacks at Riverwatch Wharf",
+            "surface_task": "checking the 4.2m Founders\' Line chalk mark and counting grain-sacks at Riverwatch Wharf",
             "anchor_line": "Four petitions returned unopened, and still forty-two ovens wait for flour tonight.",
             "private_memory": "Initialed all seventeen brass pins on the Guildhall chart ('Y.T.') after four lawful Compact petitions were rejected; carries Wenna's fever count quietly.",
         },
@@ -314,22 +353,22 @@ FOUNDERS_LINE_NPCS: tuple[dict[str, Any], ...] = (
         },
     },
     # Tier 3 — Craft & Commerce (11-18)
-    {"figure_id": "fig_bram", "num": 11, "tier": 3, "name": "Bram Kettleworth", "role": "Toll-Broker", "faction_id": "ironhaven_forge", "home_site_id": "site_toll_court", "birth_year": 355, "pos": [-10.5, 0.0, -13.0], "secret": "Bought 212 Riverwatch debt notes before Clause 9 was public, tipped off by Nessa.", "wound": "Measures towns in discount spreads.", "voice_cadence": "Jovial, rounds every figure upward.", "taboo_rule": "Never quotes below par.", "traits": ["opportunistic"]},
-    {"figure_id": "fig_nessa", "num": 12, "tier": 3, "name": "Nessa Quill", "role": "Toll Court Scribe", "faction_id": "ironhaven_forge", "home_site_id": "site_toll_court", "birth_year": 374, "pos": [-13.0, 0.0, -15.0], "secret": "Leaked the draft order to clear her brother's debt; does not know who struck the expiry line.", "wound": "Kept her desk copy ('to lapse Thawmoon 400') out of quiet dread.", "voice_cadence": "Quotes verbatim, corrects others' wording.", "taboo_rule": "Never alters a filed copy.", "traits": ["precise"]},
-    {"figure_id": "fig_teodora", "num": 13, "tier": 3, "name": "Teodora Pike", "role": "Gauge-Stone Mason", "faction_id": "ironhaven_forge", "home_site_id": "site_aqueduct", "birth_year": 360, "pos": [1.5, 0.0, -12.8], "secret": "Found the chiselled-out older 143 AC Line in 398 and limed white lichen back over it.", "wound": "Keeps the founders' myth intact in mortar.", "voice_cadence": "Blunt, measures in handspans.", "taboo_rule": "Never chisels above the lead.", "traits": ["blunt"]},
-    {"figure_id": "fig_fenwick", "num": 14, "tier": 3, "name": "Fenwick Arle", "role": "Master Miller", "faction_id": "riverwatch_mill", "home_site_id": "site_riverwatch", "birth_year": 353, "pos": [19.0, 0.0, 11.2], "secret": "Knows the grain is diverted Watch ration and re-sacks it by night.", "wound": "Stands beside a silent oak millstone.", "voice_cadence": "Shouts over a wheel that no longer turns.", "taboo_rule": "Never turns away hungry bakers.", "traits": ["boisterous"]},
-    {"figure_id": "fig_lysbet", "num": 15, "tier": 3, "name": "Lysbet Orrin", "role": "Master Dyer", "faction_id": "riverwatch_mill", "home_site_id": "site_riverwatch", "birth_year": 368, "pos": [17.2, 0.0, 12.5], "secret": "Her prized violet dye uses rift-salt mordant flushed into the lower canal.", "wound": "Dyes cloth bright while canal water turns bitter.", "voice_cadence": "Describes everything by colour.", "taboo_rule": "Never reveals her mordant salt.", "traits": ["artistic"]},
-    {"figure_id": "fig_dunstan", "num": 16, "tier": 3, "name": "Dunstan Crowe", "role": "Well-Borer", "faction_id": "riverwatch_mill", "home_site_id": "site_riverwatch", "birth_year": 359, "pos": [15.0, 0.0, 13.5], "secret": "Bored Tap Seventeen straight into a lit violet rift-seam, capped it in lead, and logged a 'dry hole'.", "wound": "Feels the warm tremor in his knuckles.", "voice_cadence": "Mumbles, gives depths in fathoms.", "taboo_rule": "Never speaks of Tap Seventeen.", "traits": ["nervous"]},
-    {"figure_id": "fig_cato", "num": 17, "tier": 3, "name": "Cato Brisbane", "role": "Bazaar Water-Seller", "faction_id": "ironhaven_forge", "home_site_id": "site_ironhaven", "birth_year": 376, "pos": [-11.5, 0.0, 3.2], "secret": "Inside man on the Bazaar toll heist to pay off his sister's water debt.", "wound": "Sells dipped bucketfuls at triple price.", "voice_cadence": "Hawker's patter, rhymes his prices.", "taboo_rule": "Never shorts a child's cup.", "traits": ["charming"]},
-    {"figure_id": "fig_aldous", "num": 18, "tier": 3, "name": "Aldous Ferrant", "role": "Sable's Journeyman", "faction_id": "ironhaven_forge", "home_site_id": "site_ironhaven", "birth_year": 380, "pos": [-17.5, 0.0, -2.5], "secret": "Takes off-book quench work from the toll-brokers Sable refuses.", "wound": "Desperate to prove he can inherit the Runic Forge.", "voice_cadence": "Eager, uses Sable's metaphors slightly wrong.", "taboo_rule": "Never touches Sable's oiled-cloth bundle.", "traits": ["eager"]},
+    {"figure_id": "fig_bram", "num": 11, "tier": 3, "name": "Bram Kettleworth", "role": "Toll-Broker", "faction_id": "ironhaven_forge", "home_site_id": "site_toll_court", "birth_year": 355, "pos": [-12.4, 0.0, -3.8], "secret": "Bought 212 Riverwatch debt notes before Clause 9 was public, tipped off by Nessa.", "wound": "Measures towns in discount spreads.", "voice_cadence": "Jovial, rounds every figure upward.", "taboo_rule": "Never quotes below par.", "traits": ["opportunistic"]},
+    {"figure_id": "fig_nessa", "num": 12, "tier": 3, "name": "Nessa Quill", "role": "Toll Court Scribe", "faction_id": "ironhaven_forge", "home_site_id": "site_toll_court", "birth_year": 374, "pos": [-12.4, 0.0, -3.8], "secret": "Leaked the draft order to clear her brother's debt; does not know who struck the expiry line.", "wound": "Kept her desk copy ('to lapse Thawmoon 400') out of quiet dread.", "voice_cadence": "Quotes verbatim, corrects others' wording.", "taboo_rule": "Never alters a filed copy.", "traits": ["precise"]},
+    {"figure_id": "fig_teodora", "num": 13, "tier": 3, "name": "Teodora Pike", "role": "Gauge-Stone Mason", "faction_id": "ironhaven_forge", "home_site_id": "site_aqueduct", "birth_year": 360, "pos": [2.4, 0.0, -12.8], "secret": "Found the chiselled-out older 143 AC Line in 398 and limed white lichen back over it.", "wound": "Keeps the founders' myth intact in mortar.", "voice_cadence": "Blunt, measures in handspans.", "taboo_rule": "Never chisels above the lead.", "traits": ["blunt"]},
+    {"figure_id": "fig_fenwick", "num": 14, "tier": 3, "name": "Fenwick Arle", "role": "Master Miller", "faction_id": "riverwatch_mill", "home_site_id": "site_riverwatch", "birth_year": 353, "pos": [20.4, 0.0, 10.7], "secret": "Knows the grain is diverted Watch ration and re-sacks it by night.", "wound": "Stands beside a silent oak millstone.", "voice_cadence": "Shouts over a wheel that no longer turns.", "taboo_rule": "Never turns away hungry bakers.", "traits": ["boisterous"]},
+    {"figure_id": "fig_lysbet", "num": 15, "tier": 3, "name": "Lysbet Orrin", "role": "Master Dyer", "faction_id": "riverwatch_mill", "home_site_id": "site_riverwatch", "birth_year": 368, "pos": [10.3, 0.0, 2.9], "secret": "Her prized violet dye uses rift-salt mordant flushed into the lower canal.", "wound": "Dyes cloth bright while canal water turns bitter.", "voice_cadence": "Describes everything by colour.", "taboo_rule": "Never reveals her mordant salt.", "traits": ["artistic"]},
+    {"figure_id": "fig_dunstan", "num": 16, "tier": 3, "name": "Dunstan Crowe", "role": "Well-Borer", "faction_id": "riverwatch_mill", "home_site_id": "site_riverwatch", "birth_year": 359, "pos": [21.7, 0.0, 7.5], "secret": "Bored Tap Seventeen straight into a lit violet rift-seam, capped it in lead, and logged a 'dry hole'.", "wound": "Feels the warm tremor in his knuckles.", "voice_cadence": "Mumbles, gives depths in fathoms.", "taboo_rule": "Never speaks of Tap Seventeen.", "traits": ["nervous"]},
+    {"figure_id": "fig_cato", "num": 17, "tier": 3, "name": "Cato Brisbane", "role": "Bazaar Water-Seller", "faction_id": "ironhaven_forge", "home_site_id": "site_ironhaven", "birth_year": 376, "pos": [-22.4, 0.0, -6.7], "secret": "Inside man on the Bazaar toll heist to pay off his sister's water debt.", "wound": "Sells dipped bucketfuls at triple price.", "voice_cadence": "Hawker's patter, rhymes his prices.", "taboo_rule": "Never shorts a child's cup.", "traits": ["charming"]},
+    {"figure_id": "fig_aldous", "num": 18, "tier": 3, "name": "Aldous Ferrant", "role": "Sable's Journeyman", "faction_id": "ironhaven_forge", "home_site_id": "site_ironhaven", "birth_year": 380, "pos": [-12.4, 0.0, -3.8], "secret": "Takes off-book quench work from the toll-brokers Sable refuses.", "wound": "Desperate to prove he can inherit the Runic Forge.", "voice_cadence": "Eager, uses Sable's metaphors slightly wrong.", "taboo_rule": "Never touches Sable's oiled-cloth bundle.", "traits": ["eager"]},
     # Tier 4 — Witnesses & Hearth (19-25)
-    {"figure_id": "fig_wenna", "num": 19, "tier": 4, "name": "Wenna Sallow", "role": "Midwife", "faction_id": "riverwatch_mill", "home_site_id": "site_riverwatch", "birth_year": 345, "pos": [12.0, 0.0, 11.5], "secret": "Keeps a knotted cord of 41 infant fevers since tap-water turned bitter; Ysolde asked her to stop counting.", "wound": "Ties a fresh knot every bitter week.", "voice_cadence": "Gentle imperatives.", "taboo_rule": "Never hides a fever count.", "traits": ["compassionate"]},
-    {"figure_id": "fig_garrick", "num": 20, "tier": 4, "name": "Sgt. Garrick Moll", "role": "Watch Quartermaster", "faction_id": "ironhaven_forge", "home_site_id": "site_dry_tun", "birth_year": 357, "pos": [-8.0, 0.0, -7.2], "secret": "Writes Vaelor's false grain manifests and skims Cistern water for Mags.", "wound": "Balances two sets of garrison books.", "voice_cadence": "Speaks in inventory lists.", "taboo_rule": "Never leaves a crate uncounted.", "traits": ["methodical"]},
-    {"figure_id": "fig_oriel", "num": 21, "tier": 4, "name": "Oriel Vane", "role": "Ridge Horn-Ringer", "faction_id": "ironhaven_forge", "home_site_id": "site_lamplighter", "birth_year": 369, "pos": [-19.5, 0.0, -10.5], "secret": "As a twelve-year-old apprentice she missed the 381 AC Span Flood surge call.", "wound": "Has never missed a single brass horn beat in nineteen years since.", "voice_cadence": "Counts beats and rests.", "taboo_rule": "Never sounds a false surge.", "traits": ["vigilant"]},
-    {"figure_id": "fig_tobin", "num": 22, "tier": 4, "name": "Tobin Reck", "role": "Kestrel Teeth Shepherd", "faction_id": "rift_wardens", "home_site_id": "site_kestrel_teeth", "birth_year": 350, "pos": [-22.5, 0.0, -18.5], "secret": "Grazes sheep in the Compact-forbidden Spire meadows since the snowline climbed.", "wound": "Stacked three slate cairns marking three failing winters.", "voice_cadence": "Sparse, slow weather-lore.", "taboo_rule": "Never lies about snowpack.", "traits": ["quiet"]},
-    {"figure_id": "fig_isaude", "num": 23, "tier": 4, "name": "Isaude Merrin", "role": "Schoolmistress-Chronicler", "faction_id": "rift_wardens", "home_site_id": "site_rift_archive", "birth_year": 342, "pos": [11.5, 0.0, -16.8], "secret": "Owns the excised 143 AC Chronicle page and still teaches the Founders' Line myth.", "wound": "Fears the valley will fracture if children learn the compact failed once before.", "voice_cadence": "Catechism rhythm, recites.", "taboo_rule": "Never burns an old page.", "traits": ["scholarly"]},
-    {"figure_id": "fig_rook", "num": 24, "tier": 4, "name": "Rook", "role": "Shard-Picker (14)", "faction_id": "rift_wardens", "home_site_id": "site_rift_archive", "birth_year": 386, "pos": [18.5, 0.0, -16.0], "secret": "Sells Spire shards to Forge, Archive, and dyer alike, and knows the scree path the Watch thinks is sealed.", "wound": "Survives in the cracks between all three factions.", "voice_cadence": "Slang, refers to self in third person.", "taboo_rule": "Never gives up the scree path.", "traits": ["nimble"]},
-    {"figure_id": "fig_henrick", "num": 25, "tier": 4, "name": "Henrick Dace", "role": "Retired Span-Mason (78)", "faction_id": "ironhaven_forge", "home_site_id": "site_dry_tun", "birth_year": 322, "pos": [-11.8, 0.0, -7.8], "secret": "Mortared the Fourth Arch's 381 AC repair with short lime on a cut budget and never reported it.", "wound": "Knows the Fourth Arch cannot survive full Ninth-Notch flow.", "voice_cadence": "Rambling, corrects his own dates.", "taboo_rule": "Never walks across the Fourth Arch.", "traits": ["fragile"]},
+    {"figure_id": "fig_wenna", "num": 19, "tier": 4, "name": "Wenna Sallow", "role": "Midwife", "faction_id": "riverwatch_mill", "home_site_id": "site_riverwatch", "birth_year": 345, "pos": [20.4, 0.0, 10.7], "secret": "Keeps a knotted cord of 41 infant fevers since tap-water turned bitter; Ysolde asked her to stop counting.", "wound": "Ties a fresh knot every bitter week.", "voice_cadence": "Gentle imperatives.", "taboo_rule": "Never hides a fever count.", "traits": ["compassionate"]},
+    {"figure_id": "fig_garrick", "num": 20, "tier": 4, "name": "Sgt. Garrick Moll", "role": "Watch Quartermaster", "faction_id": "ironhaven_forge", "home_site_id": "site_dry_tun", "birth_year": 357, "pos": [-22.4, 0.0, -6.7], "secret": "Writes Vaelor's false grain manifests and skims Cistern water for Mags.", "wound": "Balances two sets of garrison books.", "voice_cadence": "Speaks in inventory lists.", "taboo_rule": "Never leaves a crate uncounted.", "traits": ["methodical"]},
+    {"figure_id": "fig_oriel", "num": 21, "tier": 4, "name": "Oriel Vane", "role": "Ridge Horn-Ringer", "faction_id": "ironhaven_forge", "home_site_id": "site_lamplighter", "birth_year": 369, "pos": [-15.6, 0.0, 14.7], "secret": "As a twelve-year-old apprentice she missed the 381 AC Span Flood surge call.", "wound": "Has never missed a single brass horn beat in nineteen years since.", "voice_cadence": "Counts beats and rests.", "taboo_rule": "Never sounds a false surge.", "traits": ["vigilant"]},
+    {"figure_id": "fig_tobin", "num": 22, "tier": 4, "name": "Tobin Reck", "role": "Kestrel Teeth Shepherd", "faction_id": "rift_wardens", "home_site_id": "site_kestrel_teeth", "birth_year": 350, "pos": [-3.3, 0.0, -7.9], "secret": "Grazes sheep in the Compact-forbidden Spire meadows since the snowline climbed.", "wound": "Stacked three slate cairns marking three failing winters.", "voice_cadence": "Sparse, slow weather-lore.", "taboo_rule": "Never lies about snowpack.", "traits": ["quiet"]},
+    {"figure_id": "fig_isaude", "num": 23, "tier": 4, "name": "Isaude Merrin", "role": "Schoolmistress-Chronicler", "faction_id": "rift_wardens", "home_site_id": "site_rift_archive", "birth_year": 342, "pos": [16.2, 0.0, -16.5], "secret": "Owns the excised 143 AC Chronicle page and still teaches the Founders\' Line myth.", "wound": "Fears the valley will fracture if children learn the compact failed once before.", "voice_cadence": "Catechism rhythm, recites.", "taboo_rule": "Never burns an old page.", "traits": ["scholarly"]},
+    {"figure_id": "fig_rook", "num": 24, "tier": 4, "name": "Rook", "role": "Shard-Picker (14)", "faction_id": "rift_wardens", "home_site_id": "site_rift_archive", "birth_year": 386, "pos": [17.6, 0.0, -9.8], "secret": "Sells Spire shards to Forge, Archive, and dyer alike, and knows the scree path the Watch thinks is sealed.", "wound": "Survives in the cracks between all three factions.", "voice_cadence": "Slang, refers to self in third person.", "taboo_rule": "Never gives up the scree path.", "traits": ["nimble"]},
+    {"figure_id": "fig_henrick", "num": 25, "tier": 4, "name": "Henrick Dace", "role": "Retired Span-Mason (78)", "faction_id": "ironhaven_forge", "home_site_id": "site_dry_tun", "birth_year": 322, "pos": [-10.3, 0.0, -10.5], "secret": "Mortared the Fourth Arch's 381 AC repair with short lime on a cut budget and never reported it.", "wound": "Knows the Fourth Arch cannot survive full Ninth-Notch flow.", "voice_cadence": "Rambling, corrects his own dates.", "taboo_rule": "Never walks across the Fourth Arch.", "traits": ["fragile"]},
 )
 
 # ---------------------------------------------------------------------------
@@ -341,11 +380,11 @@ FOUNDERS_LINE_CLUES: tuple[dict[str, Any], ...] = (
         "location_id": "site_kestrel_teeth", "interior_id": None, "pos": [-21.0, 0.0, -17.5],
         "visual_hint": "Three waist-high slate cairns stacked progressively higher up the scree.",
         "shows": "The snowpack failed across three consecutive winters (396-399 AC) before anyone touched the sluice.",
-        "cannot_show": "Whether failed snow alone would have dropped the aqueduct below the Founders' Line.",
+        "cannot_show": "Whether failed snow alone would have dropped the aqueduct below the Founders\' Line.",
     },
     {
         "clue_id": "clue_02_brass_telltales", "num": 2, "name": "The Brass Tell-Tales",
-        "location_id": "site_rift_archive", "interior_id": "int_rift_archive", "pos": [14.0, 0.0, -15.8],
+        "location_id": "site_rift_archive", "interior_id": "int_rift_archive", "pos": [19.5, 0.0, -20.1],
         "visual_hint": "Brass crack-gauges pinned across the Rift Archive floor fracture, water audible inside stone.",
         "shows": "The aquifer drains into the Spire fracture; dated scratch clusters peak on Ironhaven forge-days and Riverwatch tap-nights.",
         "cannot_show": "Which town's draw triggered the initial fracture — correlation, not causation.",
@@ -353,48 +392,48 @@ FOUNDERS_LINE_CLUES: tuple[dict[str, Any], ...] = (
     {
         "clue_id": "clue_03_chiselled_line", "num": 3, "name": "The Chiselled-Out Line",
         "location_id": "site_aqueduct", "interior_id": None, "pos": [-1.5, 0.0, -12.6],
-        "visual_hint": "Third Arch gauge-stone: white lichen grows strictly ABOVE the Founders' Line, hiding an older recut mark one hand higher.",
+        "visual_hint": "Third Arch gauge-stone: white lichen grows strictly ABOVE the Founders\' Line, hiding an older recut mark one hand higher.",
         "shows": "The Founders' promise failed once before in 143-145 AC and the Line was quietly re-cut lower.",
         "cannot_show": "Who ordered the 143 AC page excised or who limed lichen over the older mark.",
     },
     {
         "clue_id": "clue_04_two_orders", "num": 4, "name": "The Two Orders",
-        "location_id": "site_toll_court", "interior_id": "int_toll_court", "pos": [-12.5, 0.0, -13.8],
+        "location_id": "site_toll_court", "interior_id": "int_toll_court", "pos": [-11.5, 0.0, -3.7],
         "visual_hint": "Filed Clause 9 parchment with a blank expiry line beside Nessa's desk copy reading 'to lapse Thawmoon 400'.",
         "shows": "The sluice throttle was originally drafted with an expiry date, and someone struck the expiry before filing.",
         "cannot_show": "Whose hand struck the expiry line — Corvus, Kettleworth, or another councilman.",
     },
     {
         "clue_id": "clue_05_notch_tally", "num": 5, "name": "The Notch Tally & Sluice Wheel",
-        "location_id": "site_sluice_house", "interior_id": "int_sluice_house", "pos": [-6.0, 0.0, -12.0],
+        "location_id": "site_sluice_house", "interior_id": "int_sluice_house", "pos": [-17.5, 0.0, -1.9],
         "visual_hint": "Official chalk slate logs Notch 4, while the iron pawl's clean rust-free seat proves the wheel sits at Notch 3; Sable's 388 hallmark sits inside the lock.",
         "shows": "The weeping Cistern crack is real, Halloran tightened the wheel to Notch 3, and Sable forged the lock housing.",
         "cannot_show": "Whether holding Notch 3 is life-saving prudence or starvation by stealth.",
     },
     {
         "clue_id": "clue_06_kettleworth_strongbox", "num": 6, "name": "Kettleworth's Strongbox",
-        "location_id": "site_dry_tun", "interior_id": "int_dry_tun", "pos": [-10.2, 0.0, -6.8],
+        "location_id": "site_dry_tun", "interior_id": "int_dry_tun", "pos": [-17.0, 0.0, -8.0],
         "visual_hint": "Iron-banded strongbox in The Dry Tun cellar holding 212 Riverwatch debt notes dated back to 21 Highsun 399.",
         "shows": "Ironhaven toll-brokers began buying Riverwatch debt months before the Clause 9 throttle became public.",
         "cannot_show": "Whether Magistrate Corvus knew about or profited from Kettleworth's early purchases.",
     },
     {
         "clue_id": "clue_07_pell_satchel", "num": 7, "name": "Pell's Satchel Flap",
-        "location_id": "site_ironhaven", "interior_id": "int_sable_forge", "pos": [-15.8, 0.0, -4.6],
+        "location_id": "site_ironhaven", "interior_id": "int_sable_forge", "pos": [-11.0, 0.0, -8.0],
         "visual_hint": "Stitched leather runner's satchel on Sable's mending hook with true gauge numbers scratched inside the leather flap.",
         "shows": "The true downstream readings diverge sharply from the sealed Riverwatch ledgers couriered in Act I.",
         "cannot_show": "Exactly when the canal truly began to fall or who ordered the first shaved entry.",
     },
     {
         "clue_id": "clue_08_tap_seventeen", "num": 8, "name": "Tap Seventeen",
-        "location_id": "site_riverwatch", "interior_id": "int_riverwatch_mill", "pos": [5.5, 0.0, -11.2],
+        "location_id": "site_riverwatch", "interior_id": "int_riverwatch_mill", "pos": [15.5, 0.0, 5.7],
         "visual_hint": "4.2m below the western parapet at Arch Four footing / mill under-race: warm leaded bronze cap with iron collar lit violet from below.",
         "shows": "Riverwatch's well-borer Dunstan Crowe drilled directly into an active violet rift-seam under Guild seal.",
         "cannot_show": "Whether the sub-aquifer rift-seam was already open before Tap Seventeen pierced it.",
     },
     {
         "clue_id": "clue_09_seventeen_pin_chart", "num": 9, "name": "The Seventeen-Pin Chart",
-        "location_id": "site_riverwatch", "interior_id": "int_riverwatch_mill", "pos": [18.0, 0.0, 8.8],
+        "location_id": "site_riverwatch", "interior_id": "int_riverwatch_mill", "pos": [15.5, 0.0, 5.7],
         "visual_hint": "Wall map in Riverwatch Guildhall studded with 17 brass pins dated 386-399 AC, each initialed 'Y.T.', five after drought onset.",
         "shows": "Guildmistress Ysolde Tarn authorized unlicensed bore-wells continuously even after the official 397 AC drought onset.",
         "cannot_show": "Whether stopping the drills would have saved the canal or starved Riverwatch sooner.",
@@ -413,7 +452,7 @@ LOCKED_AMBIGUITIES: tuple[str, ...] = (
 _CORE_ITEMS: tuple[tuple[str, str, str, str, str, str], ...] = (
     ("item_01_sable_key_rune", "Sable's Key-Rune", "key_relic", "quench-blued basalt iron", "Cut by a single hand in 388 AC to turn the Upper Sluice-House lock. Cold even at Highsun; never fits the Spire's Lockstone.", "Sable's Runic Forge"),
     ("item_02_runic_sluice_lock", "Runic Sluice-Lock Blueprint", "key_relic", "oiled linen parchment", "Shows Sable's guild hallmark tucked inside the ninth-notch housing. Separate in craft and lineage from the Spire's Lockstone.", "Upper Sluice-House"),
-    ("item_03_excised_143_page", "Excised 143 AC Chronicle Page", "lore_relic", "foxed vellum", "Torn cleanly from the Valley Chronicle: records the Erased Drought when the Founders' Line was secretly lowered by one handspan.", "Rift Archive / Isaude"),
+    ("item_03_excised_143_page", "Excised 143 AC Chronicle Page", "lore_relic", "foxed vellum", "Torn cleanly from the Valley Chronicle: records the Erased Drought when the Founders\' Line was secretly lowered by one handspan.", "Rift Archive / Isaude"),
     ("item_04_wenna_fever_cord", "Wenna's Knotted Fever Cord", "lore_relic", "unbleached hemp", "Forty-one tight thumb-knots tied since Riverwatch's bore-water turned bitter. Guildmistress Ysolde asked Wenna to stop counting at thirty.", "Riverwatch Midwife"),
     ("item_05_rift_salt_violet", "Rift-Salt Violet Dye Vial", "consumable", "blown saltglass", "Lysbet Orrin's prized purple pigment, mordanted with crystalline rift-salt whose runoff stains the lower canal mud.", "Riverwatch Dye Row"),
     ("item_06_corvus_tin_cup", "Corvus's Notched Tin Half-Cup", "lore_relic", "dented pewter-tin", "A thumb-nail file notch marks exact half-measure inside the rim. Corvus drinks no more than his own Clause 9 allowance.", "Toll Court Hall"),
@@ -425,7 +464,7 @@ _CORE_ITEMS: tuple[tuple[str, str, str, str, str, str], ...] = (
 
 _EXTRA_ITEM_SEEDS: tuple[tuple[str, str, str, str, str], ...] = (
     ("Founders' Lead Gauge-Plumb", "tool", "cast lead", "Weighted plumb bob stamped '0 AC'; hangs true along all nine aqueduct gauge-stones.", "Third Arch"),
-    ("Lichen-Scraped Lime Trowel", "tool", "forged steel", "Teodora Pike's flat blade, dusted with pale lime used to regrow white lichen strictly above the Founders' Line.", "Aqueduct Walk"),
+    ("Lichen-Scraped Lime Trowel", "tool", "forged steel", "Teodora Pike's flat blade, dusted with pale lime used to regrow white lichen strictly above the Founders\' Line.", "Aqueduct Walk"),
     ("Notch-Three Rust Rubbing", "evidence", "charcoal on rag", "Shows an unbroken rust skin inside Notch 4 and a burnished pawl-seat at Notch 3.", "Upper Sluice-House"),
     ("Nessa's Thawmoon Draft Copy", "evidence", "iron-gall ink", "Bears the margin line 'to lapse Thawmoon 400' absent from the sealed Toll Court filing.", "Toll Court Desk"),
     ("Kettleworth Debt Promissory #001", "evidence", "stamped cotton rag", "Dated 21 Highsun 399 AC — ten weeks before Clause 9 was posted on the courtyard board.", "Dry Tun Cellar"),
@@ -447,8 +486,8 @@ _EXTRA_ITEM_SEEDS: tuple[tuple[str, str, str, str, str], ...] = (
     ("Compact of Twin Arches Wax Seal", "lore_relic", "vermilion wax", "Commemorative 400th-anniversary seal cast on 1 Highsun 400 AC, cracked cleanly down the Fifth Arch.", "Aethergate Courtyard"),
     ("Obsidian Drake Shed Scale", "material", "vitreous obsidian", "Hums like a tuned bell when held over moving groundwater; sheds sparks under hammer blows.", "Obsidian Arena"),
     ("Aquifer Resonance Tuning Fork", "tool", "bell-bronze", "Used by Ishmere Dav to measure hollow groundwater caverns beneath the Fifth Arch.", "Rift Archive"),
-    ("Cistern Wall Hart's-Tongue Fern", "material", "pressed flora", "The only green leaf growing in Ironhaven — rooted directly in the weeping Cistern crack.", "Founders' Cistern"),
-    ("Repointing Closure Signboard", "evidence", "painted pine", "Reads 'CLOSED FOR REPOINTING' beside the Cistern stair where no mason or lime tub stands.", "Founders' Cistern"),
+    ("Cistern Wall Hart's-Tongue Fern", "material", "pressed flora", "The only green leaf growing in Ironhaven — rooted directly in the weeping Cistern crack.", "Founders\' Cistern"),
+    ("Repointing Closure Signboard", "evidence", "painted pine", "Reads 'CLOSED FOR REPOINTING' beside the Cistern stair where no mason or lime tub stands.", "Founders\' Cistern"),
     ("Aldous's Off-Book Tong Pair", "tool", "cheap iron", "Marked with a toll-broker's private cipher; hidden behind Sable's coal bin.", "Sable's Forge"),
     ("Odile's Weighted Gauge Twine", "tool", "tarred linen", "Knotted every handspan for forty years of honest river-measurement before the shaving began.", "Riverwatch Canal"),
     ("Cato's Rhyming Price-Slate", "curio", "cracked slate", "Lists water prices in cheerful couplets while his sister's debt climbs in the margins.", "Ironhaven Bazaar"),
@@ -461,7 +500,7 @@ _EXTRA_ITEM_SEEDS: tuple[tuple[str, str, str, str, str], ...] = (
     ("Bitter-Well Copper Dipper", "tool", "tarnished copper", "Green-stained inside from drawing rift-salted bore water in Riverwatch.", "Riverwatch Wharf"),
     ("Kestrel Teeth Ewe Bell", "curio", "tin-plated iron", "Tobin Reck's ewes lambed early three years running — older warning than any archive gauge.", "Kestrel Teeth"),
     ("Arch-Four Rope-Walk Shackle", "tool", "forged iron", "Watch contingency rigging stockpiled in case the short-limed Fourth Arch ever fails.", "Watch Armory"),
-    ("Founders' Cistern Depth Ring Token", "lore_relic", "stamped copper", "Names each exposed kettle-scale ring inside the Cistern by the last year it lay underwater.", "Founders' Cistern"),
+    ("Founders\' Cistern Depth Ring Token", "lore_relic", "stamped copper", "Names each exposed kettle-scale ring inside the Cistern by the last year it lay underwater.", "Founders\' Cistern"),
     ("Violet-Stained Mill Apron", "armor", "heavy linen", "Worn by Riverwatch dye-hands; proves rift-salt runoff reached the canal bed.", "Dye Row"),
     ("Ninth-Notch Oath Medallion", "key_relic", "bi-metal iron & brass", "Cast for the 400th Compact anniversary — splits cleanly in half along the aqueduct seam.", "Aethergate Courtyard"),
 )
@@ -515,7 +554,7 @@ _QUEST_SPECS: tuple[tuple[str, int, str, str, str], ...] = (
     # Act III: Lv.50-100 (Obsidian Drake, Aqueduct Flood Mutation & Endgame)
     ("Listening to the Fifth Arch", 55, "Act III", "fig_vaelor", "Seal three minor rift-vents beneath the Fifth Arch piers."),
     ("Salt-Glass and Bone", 60, "Act III", "fig_ishmere", "Harvest resonant obsidian shards from Rift-Wraith packs in the lower gorge."),
-    ("The Aquifer's Heartbeat", 65, "Act III", "fig_halloran", "Brace the Founders' Cistern masonry before the Rift Spire surges."),
+    ("The Aquifer's Heartbeat", 65, "Act III", "fig_halloran", "Brace the Founders\' Cistern masonry before the Rift Spire surges."),
     ("Ringing the High Call", 70, "Act III", "fig_oriel", "Coordinate Ironhaven and Riverwatch evacuation horns across the valley."),
     ("Descent to the Obsidian Floor", 75, "Act III", "fig_vaelor", "Breach the Obsidian Arena beneath the Fifth Arch spire."),
     ("The Obsidian Drake (Phase 1 & 2)", 80, "Act III", "fig_sable", "Defeat the Obsidian Drake nesting over the drained aquifer fracture using parry/dodge visual & radar parity."),
@@ -523,7 +562,7 @@ _QUEST_SPECS: tuple[tuple[str, int, str, str, str], ...] = (
     ("Day Three of Clear Water", 90, "Act III", "fig_ysolde", "Walk the flooded aqueduct three days after restoration as water rushes past your permanent Lv.25 scar."),
     ("No New Myth", 94, "Act III", "fig_corvus", "Cut an honest new water-mark into all nine gauge-stones without erasing the old scars."),
     ("The Basalt Rematch", 97, "Act III", "fig_mags", "Sit at The Dry Tun basalt board with survivors from both towns as trade resumes."),
-    ("The Founders' Line (Endgame / NG+)", 100, "Act III", "fig_sable", "Stand on the sunlit limestone ridge as valley brass horns sound across mended arches."),
+    ("The Founders\' Line (Endgame / NG+)", 100, "Act III", "fig_sable", "Stand on the sunlit limestone ridge as valley brass horns sound across mended arches."),
 )
 
 FOUNDERS_LINE_QUESTS: tuple[dict[str, Any], ...] = tuple(
@@ -547,7 +586,7 @@ RIDGE_HORN_CODES: tuple[dict[str, Any], ...] = (
     {"code_id": "horn_ration_wagon", "name": "Watch Wagon Passage", "pattern": "2 short crisp blasts", "meaning": "Frontier Watch wagon crossing Fifth Arch", "freqs_hz": [247, 294], "durations_ms": [280, 280], "radar_caption": "HORN: Watch Wagon Crossing Fifth Arch"},
     {"code_id": "horn_rift_tremor", "name": "Rift Tremor Warning", "pattern": "3 rising blasts", "meaning": "Sub-aquifer fracture tremor — clear the parapets", "freqs_hz": [220, 277, 330], "durations_ms": [300, 300, 500], "radar_caption": "ALERT HORN: Rift Tremor — Clear Parapets!"},
     {"code_id": "horn_surge_flood", "name": "Span Flood Surge", "pattern": "4 urgent alternating blasts", "meaning": "Emergency high-water surge (the call Oriel missed in 381 AC)", "freqs_hz": [294, 220, 294, 349], "durations_ms": [240, 240, 240, 620], "radar_caption": "URGENT HORN: Aqueduct Surge Flood!"},
-    {"code_id": "horn_clear_water", "name": "Founders' Line Restored", "pattern": "Swelling fifth harmonic chord", "meaning": "Clear water flowing across all nine arches (Lv.100)", "freqs_hz": [196, 294, 392], "durations_ms": [500, 500, 1100], "radar_caption": "HORN CHORD: Aqueduct Flow Restored Across 9 Arches"},
+    {"code_id": "horn_clear_water", "name": "Founders\' Line Restored", "pattern": "Swelling fifth harmonic chord", "meaning": "Clear water flowing across all nine arches (Lv.100)", "freqs_hz": [196, 294, 392], "durations_ms": [500, 500, 1100], "radar_caption": "HORN CHORD: Aqueduct Flow Restored Across 9 Arches"},
 )
 
 OBSIDIAN_DRAKE_TELEGRAPHS: tuple[dict[str, Any], ...] = (
@@ -574,10 +613,10 @@ LV25_SPLIT_OUTCOMES: dict[str, dict[str, Any]] = {
     "path_b_turn_ninth_notch": {
         "title": "Path B — Turn the Ninth Notch (Riverwatch)",
         "summary": "Full nine-notch flow is forced through the aqueduct; Riverwatch drinks for one season.",
-        "human_cost": "The surge splits the cracked Founders' Cistern wall. Lockmaster Halloran Greave drowns at the wheel trying to back it off; falling masonry takes Aldous Ferrant's hammer hand, leaving Sable's forge with no heir.",
+        "human_cost": "The surge splits the cracked Founders\' Cistern wall. Lockmaster Halloran Greave drowns at the wheel trying to back it off; falling masonry takes Aldous Ferrant's hammer hand, leaving Sable's forge with no heir.",
         "map_scar_3d": [
             "Short-limed Fourth Arch collapses into a Watch rope-walk gap",
-            "Founders' Cistern drains into a cracked dry bowl",
+            "Founders\' Cistern drains into a cracked dry bowl",
             "Ironhaven Bazaar lower terrace buried in silt with half-sunk red canopies",
         ],
         "affected_site_id": "site_aqueduct",
@@ -680,8 +719,8 @@ def build_founders_line_bible_spec() -> dict[str, Any]:
         ("art_sable_key_rune", "Sable's Key-Rune", "key_relic", "quench_blued_iron", 388, "fig_sable", "fig_sable", "site_ironhaven", [{"year": 388, "action": "forged", "actor": "fig_sable"}], "Turns the 388 AC runic sluice-lock in the Upper Sluice-House; distinct from the Spire's Lockstone."),
     ]
     events = [
-        ("ev_compact_000", 1, "treaty", "Compact of the Twin Arches", "Founders' Line chiselled into nine gauge-stones on the Aqueduct.", "Water will never fall below the Line.", "site_aqueduct", ["fig_corvus", "fig_ysolde"], "", 0, 1),
-        ("ev_erased_143", 143, "coverup", "The Erased Drought of 143 AC", "Flow fell below the Founders' Line; the mark was secretly re-cut one hand lower and the page excised.", "The Line has never failed in four centuries.", "site_aqueduct", ["fig_isaude", "fig_teodora"], "", 0, 1),
+        ("ev_compact_000", 1, "treaty", "Compact of the Twin Arches", "Founders\' Line chiselled into nine gauge-stones on the Aqueduct.", "Water will never fall below the Line.", "site_aqueduct", ["fig_corvus", "fig_ysolde"], "", 0, 1),
+        ("ev_erased_143", 143, "coverup", "The Erased Drought of 143 AC", "Flow fell below the Founders\' Line; the mark was secretly re-cut one hand lower and the page excised.", "The Line has never failed in four centuries.", "site_aqueduct", ["fig_isaude", "fig_teodora"], "", 0, 1),
         ("ev_span_flood_381", 381, "disaster", "The Span Flood of 381 AC", "Spring surge overtopped Arch Four killing 31 including Annick Hale; Arch Four repaired with short lime.", "A freak mountain surge.", "site_aqueduct", ["fig_corvus", "fig_henrick", "fig_oriel"], "art_ration_cup", 0, 1),
         ("ev_night_taps_386", 386, "secret_drilling", "Riverwatch Seventeen Night-Taps", "Ysolde Tarn authorized seventeen unlicensed bore-wells and Odile Marchand shaved ledgers for 11 years.", "Riverwatch wells simply ran deep.", "site_riverwatch", ["fig_ysolde", "fig_odile", "fig_dunstan"], "", 0, 2),
         ("ev_spire_crack_396", 396, "geological", "Rift Spire Sub-Aquifer Fracture", "Aquifer began draining into a widening fracture beneath the Fifth Arch across three failed snow winters.", "Dry winds stole the mountain snow.", "site_spire", ["fig_ishmere", "fig_tobin"], "", 0, 2),
@@ -725,7 +764,7 @@ def build_founders_line_bible_spec() -> dict[str, Any]:
         if isinstance(n.get("voice_dna"), dict)
     }
     return {
-        "title": "Aethergate Frontier: The Founders' Line",
+        "title": "Aethergate Frontier: The Founders\' Line",
         "genre": "heroic_fantasy_rpg",
         "start_year": 1,
         "current_year": 400,
@@ -751,7 +790,7 @@ def compile_aethergate_founders_line(engine: CereLegendsEngine | None = None) ->
 # 7. Thread-Safe Persistent Runtime Store (Clues, Interiors, Items, Quests, Splits)
 # ---------------------------------------------------------------------------
 class FoundersLineRuntimeStore:
-    """Thread-safe SQLite store for Aethergate Frontier: The Founders' Line campaign progression."""
+    """Thread-safe SQLite store for Aethergate Frontier: The Founders\' Line campaign progression."""
 
     def __init__(self, db_path: Path | str = DEFAULT_RUNTIME_DB) -> None:
         self.db_path = Path(db_path)
@@ -963,7 +1002,7 @@ class FoundersLineRuntimeStore:
                     "aethergate_frontier",
                     player_id=st["player_id"],
                     kind="lv100_aqueduct_flood",
-                    title="Lv.100 Founders' Line Aqueduct Restored",
+                    title="Lv.100 Founders\' Line Aqueduct Restored",
                     summary=f"The swallowed aquifer surged back across all nine arches. {scar_note}",
                     affected_site_id="site_aqueduct",
                     affected_faction_id="ironhaven_forge",
@@ -1048,7 +1087,7 @@ def handle_aethergate_founders_api(
     action = str(payload.get("action") or "state").strip().lower()
     player_id = str(payload.get("player_id") or "wayfarer").strip() or "wayfarer"
 
-    # Ensure Aethergate Founders' Line canon is compiled in CereLegends
+    # Ensure Aethergate Founders\' Line canon is compiled in CereLegends
     snap = eng.get_world_snapshot("aethergate_frontier")
     if not snap.get("ok") or not any(f["figure_id"] == "fig_ysolde" for f in snap.get("figures", [])):
         compile_aethergate_founders_line(eng)
@@ -1058,7 +1097,7 @@ def handle_aethergate_founders_api(
         return {
             "ok": True,
             "schema": SCHEMA,
-            "title": "Aethergate Frontier: The Founders' Line",
+            "title": "Aethergate Frontier: The Founders\' Line",
             "progress": prog,
             "clues": list(FOUNDERS_LINE_CLUES),
             "locked_ambiguities": list(LOCKED_AMBIGUITIES),
@@ -1095,6 +1134,12 @@ def handle_aethergate_founders_api(
         return st_store.commit_lv25_split(player_id, str(payload.get("path") or ""), engine=eng)
     if action == "trigger_lv100_flood":
         return st_store.trigger_lv100_flood(player_id, engine=eng)
+    if action == "fast_travel":
+        waystone_id = str(payload.get("waystone_id") or "").strip()
+        target = next((w for w in FOUNDERS_LINE_WAYSTONES if w["waystone_id"] == waystone_id), None)
+        if not target:
+            return {"ok": False, "error": f"unknown waystone_id: {waystone_id}"}
+        return {"ok": True, "arrived_at": target["name"], "pos": target["pos"], "district": target["district"]}
     if action == "sound_ridge_horn":
         return st_store.sound_ridge_horn(player_id, str(payload.get("code_id") or "horn_dawn_measure"))
     if action == "talk_npc":
@@ -1129,9 +1174,10 @@ def handle_aethergate_founders_api(
             player_visible_artifacts=vis_arts,
             include_voice_dna=bool(route.get("include_voice_dna", True)),
             ambient_delta=ambient,
+            player_id=player_id,
         )
         prompt = (
-            f"You are {npc_meta['name']} ({npc_meta['role']}) in `Aethergate Frontier: The Founders' Line`.\n"
+            f"You are {npc_meta['name']} ({npc_meta['role']}) in `Aethergate Frontier: The Founders\' Line`.\n"
             f"COMPACT CERELEGENDS FACT CARD (OBEY 100% — NEVER LEAK UNKNOWN FACTS):\n{card}\n\n"
             f"PLAYER SAYS: \"{player_line}\"\n\n"
             "Reply IN CHARACTER in 2 to 4 crisp, grounded sentences with one brief [physical action]. "
@@ -1172,7 +1218,8 @@ def render_aethergate_founders_js() -> str:
     drake_json = json.dumps(OBSIDIAN_DRAKE_TELEGRAPHS, ensure_ascii=False)
     banter_json = json.dumps(SABLE_COMPANION_BANTER, ensure_ascii=False)
     conseq_json = json.dumps(TOWN_CONSEQUENCE_PROFILES, ensure_ascii=False)
-    return f"""// CereWorld — Aethergate Frontier: The Founders' Line (3D Aqueduct, 6 Walk-In Rooms, 9 Hover/Click Clues, Companion Sable + 20 Voiced Banters, Live Town Consequences, Lv.25 Scars, Lv.100 Flood)
+    waystones_json = json.dumps(FOUNDERS_LINE_WAYSTONES, ensure_ascii=False)
+    return f"""// CereWorld — Aethergate Frontier: The Founders' Line (0.81km2 Valley, 5 Waystones, 60s Cold Open, 9-Arch Aqueduct, 6 Walk-In Rooms, 9 Clues, Companion Sable, Town Consequences)
 const FOUNDERS_CLUES = {clues_json};
 const FOUNDERS_INTERIORS = {interiors_json};
 const FOUNDERS_CORE_NPCS = {npcs_json};
@@ -1180,6 +1227,7 @@ const RIDGE_HORNS = {horns_json};
 const DRAKE_TELEGRAPHS = {drake_json};
 const SABLE_BANTER = {banter_json};
 const TOWN_CONSEQUENCES = {conseq_json};
+const FOUNDERS_WAYSTONES = {waystones_json};
 
 async function apiAction(payload) {{
   const r = await fetch('/v1/cereworld/aethergate/founders-line/action', {{
@@ -1261,7 +1309,7 @@ function speakCompanionBanter(banter) {{
 }}
 
 export function initAethergateFoundersLine(ctx) {{
-  const {{ THREE, scene, camera, renderer, groundHeightAt }} = ctx;
+  const {{ THREE, scene, camera, renderer, groundHeightAt, teleportPlayer }} = ctx;
   if (!THREE || !scene || window.__cereFoundersLineInitialized) return window.__cereFoundersLine;
   window.__cereFoundersLineInitialized = true;
 
@@ -1387,6 +1435,52 @@ export function initAethergateFoundersLine(ctx) {{
     frame.userData = {{ kind: 'founders_interior', interiorId: inter.interior_id, label: `Walk Inside: ${{inter.name}}`, mesh: arch }};
     root.add(frame);
     interactives.push(frame);
+  }}
+
+  // 4b. Five Clickable 3D Fast-Travel Waystone Obelisks + Valley Roads + District Compass HUD Pill
+  const roadMat = new THREE.MeshStandardMaterial({{ color: 0x6f685c, roughness: 0.94, metalness: 0.04 }});
+  for (const ws of FOUNDERS_WAYSTONES) {{
+    const wx = ws.pos[0], wz = ws.pos[2];
+    const wy = groundHeightAt ? groundHeightAt(wx, wz) : 0;
+    const g = new THREE.Group();
+    g.position.set(wx, wy, wz);
+    const mat = new THREE.MeshStandardMaterial({{ color: 0xd4af5f, emissive: 0x6b4c12, emissiveIntensity: 0.55, roughness: 0.3, metalness: 0.7 }});
+    const obelisk = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.38, 3.6, 6), mat);
+    obelisk.position.y = 1.8; obelisk.userData.baseEmissive = 0.55;
+    const cap = new THREE.Mesh(new THREE.OctahedronGeometry(0.32, 0), mat);
+    cap.position.y = 3.9; cap.userData.baseEmissive = 0.55;
+    g.add(obelisk, cap);
+    g.userData = {{ kind: 'founders_waystone', waystoneId: ws.waystone_id, label: `Fast-Travel Waystone: ${{ws.name}}`, mesh: obelisk }};
+    root.add(g);
+    interactives.push(g);
+    // Cobblestone road ribbon linking central valley plaza to each district waystone
+    const len = Math.hypot(wx, wz);
+    if (len > 10) {{
+      const road = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.08, len), roadMat);
+      road.position.set(wx * 0.5, (groundHeightAt ? groundHeightAt(wx * 0.5, wz * 0.5) : 0) + 0.03, wz * 0.5);
+      road.rotation.y = Math.atan2(wx, wz);
+      road.receiveShadow = true;
+      root.add(road);
+    }}
+  }}
+  const districtCompass = document.createElement('div');
+  districtCompass.id = 'foundersDistrictCompass';
+  districtCompass.style.cssText = 'position:fixed;bottom:16px;right:16px;z-index:82;padding:6px 12px;border-radius:10px;background:rgba(12,18,28,0.85);border:1px solid rgba(212,175,95,0.6);color:#f3e7c9;font:600 11px system-ui,sans-serif;pointer-events:none;backdrop-filter:blur(8px);';
+  districtCompass.textContent = 'Valley District: Bazaar Courtyard';
+  document.body.appendChild(districtCompass);
+
+  async function fastTravelToWaystone(waystoneId) {{
+    const ws = FOUNDERS_WAYSTONES.find(w => w.waystone_id === waystoneId) || FOUNDERS_WAYSTONES[0];
+    if (!ws) return {{ ok: false, error: 'waystone not found' }};
+    const [wx, , wz] = ws.pos;
+    if (typeof teleportPlayer === 'function') {{
+      teleportPlayer(wx, wz + 2.4);
+    }} else if (typeof window.__cereTeleportPlayer === 'function') {{
+      window.__cereTeleportPlayer(wx, wz + 2.4);
+    }}
+    const res = await apiAction({{ action: 'fast_travel', waystone_id: ws.waystone_id }});
+    showVisualSoundRadar(`🧭 Arrived: ${{ws.name}} (${{ws.district}})`);
+    return res;
   }}
 
   // 5. Feature 2: True Walk-Inside 3D Furnished Interior Rooms (elevated stage y=42, all 6 canonical chambers!)
@@ -1574,10 +1668,12 @@ export function initAethergateFoundersLine(ctx) {{
         hoverPill.style.display = 'block';
       }} else {{
         hoverPill.style.display = 'none';
+        renderer.domElement.style.cursor = '';
       }}
     }});
     renderer.domElement.addEventListener('pointerdown', async (ev) => {{
       if (ev.button !== 0) return;
+      if (window.__cereFoundersLine?.isCameraLocked?.()) return;
       const hit = pickFoundersInteractive(ev);
       if (!hit) return;
       const k = hit.userData.kind;
@@ -1589,12 +1685,113 @@ export function initAethergateFoundersLine(ctx) {{
         await refreshState();
       }} else if (k === 'founders_interior') {{
         await enterWalkInRoom3D(hit.userData.interiorId);
+      }} else if (k === 'founders_waystone') {{
+        await fastTravelToWaystone(hit.userData.waystoneId);
       }} else if (k === 'companion_sable') {{
         const b = SABLE_BANTER[Math.floor(Math.random() * SABLE_BANTER.length)];
         speakCompanionBanter(b);
       }}
     }});
   }}
+
+  // 10. Playable 60-Second Cold Open: "The Filed Bell" (transparent center cinema letterbox over live 3D valley!)
+  let coldOpenActive = false;
+  let coldOpenSkipped = false;
+  let coldOpenAudioCtx = null;
+  const coldOpenOverlay = document.createElement('div');
+  coldOpenOverlay.id = 'foundersColdOpenOverlay';
+  coldOpenOverlay.style.cssText = 'display:none;position:fixed;inset:0;z-index:95;pointer-events:none;flex-direction:column;justify-content:space-between;';
+  coldOpenOverlay.innerHTML = `
+    <div style="height:72px;background:linear-gradient(180deg,rgba(4,6,10,0.96),rgba(4,6,10,0.75));display:flex;align-items:center;justify-content:space-between;padding:0 24px;pointer-events:auto;">
+      <div style="font:600 11px/1.2 system-ui,sans-serif;letter-spacing:2.4px;color:#d4af5f;">AETHERGATE FRONTIER · ACT I COLD OPEN — THE FILED BELL</div>
+      <button id="coldOpenSkipBtn" style="padding:6px 14px;border-radius:8px;background:rgba(255,255,255,0.12);border:1px solid rgba(255,255,255,0.28);color:#f0e6c8;cursor:pointer;font:600 12px system-ui;">Skip Intro (Esc)</button>
+    </div>
+    <div style="flex:1;"></div>
+    <div style="min-height:112px;background:linear-gradient(0deg,rgba(4,6,10,0.96),rgba(4,6,10,0.72));display:flex;flex-direction:column;align-items:center;justify-content:center;padding:14px 24px;pointer-events:auto;">
+      <div id="coldOpenSpeaker" style="font:700 11px/1.2 system-ui,sans-serif;letter-spacing:1.6px;color:#f0cf85;text-transform:uppercase;margin-bottom:6px;"></div>
+      <div id="coldOpenText" style="max-width:680px;text-align:center;color:#f5ebd6;font:17px/1.55 Georgia,serif;"></div>
+    </div>`;
+  document.body.appendChild(coldOpenOverlay);
+  const coldOpenSpeaker = document.getElementById('coldOpenSpeaker');
+  const coldOpenText = document.getElementById('coldOpenText');
+  const coldOpenSkipBtn = document.getElementById('coldOpenSkipBtn');
+
+  function playColdOpenBellStroke() {{
+    try {{
+      if (!coldOpenAudioCtx) coldOpenAudioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (coldOpenAudioCtx.state === 'suspended') coldOpenAudioCtx.resume();
+      const t = coldOpenAudioCtx.currentTime;
+      // Dull filed-brass clapper thud (damped low-mid partials, no clean ring!)
+      const osc = coldOpenAudioCtx.createOscillator();
+      const sub = coldOpenAudioCtx.createOscillator();
+      const gain = coldOpenAudioCtx.createGain();
+      osc.type = 'triangle'; osc.frequency.setValueAtTime(168, t); osc.frequency.exponentialRampToValueAtTime(142, t + 0.85);
+      sub.type = 'sine'; sub.frequency.setValueAtTime(84, t);
+      gain.gain.setValueAtTime(0.28, t);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 0.95);
+      osc.connect(gain); sub.connect(gain); gain.connect(coldOpenAudioCtx.destination);
+      osc.start(t); sub.start(t); osc.stop(t + 1.0); sub.stop(t + 1.0);
+    }} catch (_) {{}}
+  }}
+
+  async function startColdOpen(forceReplay = false) {{
+    if (coldOpenActive) return;
+    const params = new URLSearchParams(window.location.search);
+    if (!forceReplay && (params.get('skip_intro') === '1' || params.get('autostart') === '1' || localStorage.getItem('cere_aethergate_cold_open_done') === '1')) {{
+      return;
+    }}
+    coldOpenActive = true; coldOpenSkipped = false;
+    coldOpenOverlay.style.display = 'flex';
+    const beats = [
+      {{
+        speaker: "Nine-Arch Aqueduct · 400 AC",
+        line: "Three dull strokes from the Ridge Bell — brass filed flat so the south shore won't wake.",
+        cam: [0, 12.5, 22], look: [0, 5.2, -13.5], ms: 3400, bell: true,
+      }},
+      {{
+        speaker: "Riverwatch Mill Race",
+        line: "Below the Fourth Arch, the fulling-wheel slows to a dead grind over cracked mud. Pell Marchand sprints past clutching his ledger satchel.",
+        cam: [18, 6.2, 16], look: [14, 2.0, 6], ms: 3800, bell: true,
+      }},
+      {{
+        speaker: "Sable Ironhand",
+        line: "Hear that bell? Water's cut again — and someone filed that clapper on purpose. Walk with me.",
+        cam: [-4.5, 2.6, 8.2], look: [-2.2, 1.5, 3.4], ms: 4200, bell: true,
+      }},
+      {{
+        speaker: "Objective Updated · Act I",
+        line: "Explore the 0.81 km² Aethergate Valley, inspect Tap Seventeen, or interrogate Magistrate Corvus Hale.",
+        cam: null, look: null, ms: 2400, bell: false,
+      }},
+    ];
+    for (const beat of beats) {{
+      if (coldOpenSkipped) break;
+      if (beat.bell) playColdOpenBellStroke();
+      if (camera && beat.cam && beat.look) {{
+        camera.position.set(beat.cam[0], beat.cam[1], beat.cam[2]);
+        camera.lookAt(beat.look[0], beat.look[1], beat.look[2]);
+      }}
+      coldOpenSpeaker.textContent = beat.speaker;
+      coldOpenText.textContent = beat.line;
+      showVisualSoundRadar(beat.speaker + " — " + beat.line.slice(0, 72));
+      await new Promise(r => setTimeout(r, beat.ms));
+    }}
+    coldOpenActive = false;
+    coldOpenOverlay.style.display = 'none';
+    try {{ localStorage.setItem('cere_aethergate_cold_open_done', '1'); }} catch (_) {{}}
+  }}
+
+  function skipColdOpen() {{
+    coldOpenSkipped = true;
+    coldOpenActive = false;
+    coldOpenOverlay.style.display = 'none';
+    try {{ localStorage.setItem('cere_aethergate_cold_open_done', '1'); }} catch (_) {{}}
+  }}
+  function isCameraLocked() {{ return Boolean(coldOpenActive || activeInteriorId !== null); }}
+
+  coldOpenSkipBtn.onclick = () => skipColdOpen();
+  document.addEventListener('keydown', (e) => {{ if (e.key === 'Escape' && coldOpenActive) skipColdOpen(); }});
+  setTimeout(() => startColdOpen(false), 900);
 
   // 9. Compact Journal & Story Drawer (single clean pill; zero arrival clutter!)
   let stateCache = null;
@@ -1614,8 +1811,8 @@ export function initAethergateFoundersLine(ctx) {{
 
   const pill = document.createElement('button');
   pill.id = 'foundersJournalBtn';
-  pill.textContent = "📜 Founders' Line";
-  pill.title = "Open Aethergate Frontier: The Founders' Line Journal (Clues, 3D Walk-In Interiors, NPCs, Items, Quests, Horns)";
+  pill.textContent = "📜 Founders\' Line";
+  pill.title = "Open Aethergate Frontier: The Founders\' Line Journal (Clues, 3D Walk-In Interiors, NPCs, Items, Quests, Horns)";
   pill.style.cssText = 'position:fixed;bottom:16px;left:16px;z-index:82;padding:7px 12px;border-radius:10px;border:1px solid rgba(212,175,95,0.65);background:rgba(12,18,28,0.86);color:#f3e7c9;font:600 12px system-ui,sans-serif;cursor:pointer;backdrop-filter:blur(8px);';
   document.body.appendChild(pill);
 
@@ -1624,10 +1821,11 @@ export function initAethergateFoundersLine(ctx) {{
   modal.style.cssText = 'display:none;position:fixed;inset:56px 24px 64px 24px;max-width:860px;margin:auto;z-index:92;background:rgba(10,15,24,0.95);border:1px solid rgba(212,175,95,0.55);border-radius:14px;color:#edf2f7;font:13px/1.45 system-ui,sans-serif;overflow:hidden;box-shadow:0 24px 64px rgba(0,0,0,0.7);backdrop-filter:blur(12px);';
   modal.innerHTML = `
     <div style="display:flex;align-items:center;justify-content:space-between;padding:10px 14px;border-bottom:1px solid rgba(255,255,255,0.1);background:rgba(20,28,42,0.9);">
-      <div><strong style="color:#f0cf85;">Aethergate Frontier: The Founders' Line</strong> <span id="flStatusBadge" style="margin-left:8px;font-size:11px;opacity:.85;"></span></div>
+      <div><strong style="color:#f0cf85;">Aethergate Frontier: The Founders\' Line</strong> <span id="flStatusBadge" style="margin-left:8px;font-size:11px;opacity:.85;"></span></div>
       <div style="display:flex;gap:6px;flex-wrap:wrap;">
         <button class="flTab" data-tab="clues">9 Clues</button>
         <button class="flTab" data-tab="interiors">6 3D Rooms</button>
+        <button class="flTab" data-tab="waystones">5 Waystones</button>
         <button class="flTab" data-tab="npcs">Live NPCs</button>
         <button class="flTab" data-tab="split">Lv.25 / Lv.100</button>
         <button class="flTab" data-tab="items">50 Items</button>
@@ -1679,6 +1877,21 @@ export function initAethergateFoundersLine(ctx) {{
       body.querySelectorAll('[data-enter]').forEach(btn => btn.onclick = async () => {{
         modal.style.display = 'none';
         await enterWalkInRoom3D(btn.dataset.enter);
+      }});
+    }} else if (activeTab === 'waystones') {{
+      body.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+        <div style="font-size:12px;opacity:.85;">0.81 km² Aethergate Valley · Click any Waystone to Fast-Travel</div>
+        <button id="flReplayColdOpenBtn" style="padding:5px 10px;border-radius:6px;background:rgba(212,175,95,0.22);border:1px solid rgba(212,175,95,0.55);color:#f3d89b;cursor:pointer;font-size:11px;">🎬 Replay Cold Open</button>
+      </div>` + FOUNDERS_WAYSTONES.map(w => `
+        <div style="border:1px solid rgba(255,255,255,0.12);border-radius:8px;padding:8px 10px;margin-bottom:8px;display:flex;justify-content:space-between;align-items:center;">
+          <div><strong>🧭 ${{w.name}}</strong> <span style="opacity:.75;">· ${{w.district}}</span><div style="font-size:11px;opacity:.7;">Coords: (${{w.pos[0]}}m, ${{w.pos[2]}}m)</div></div>
+          <button data-ws="${{w.waystone_id}}" style="padding:5px 12px;border-radius:6px;background:#2b4c7e;color:#fff;border:none;cursor:pointer;font-size:11px;">Fast-Travel</button>
+        </div>`).join('');
+      const rb = document.getElementById('flReplayColdOpenBtn');
+      if (rb) rb.onclick = () => {{ modal.style.display = 'none'; startColdOpen(true); }};
+      body.querySelectorAll('button[data-ws]').forEach(btn => btn.onclick = async () => {{
+        modal.style.display = 'none';
+        await fastTravelToWaystone(btn.dataset.ws);
       }});
     }} else if (activeTab === 'npcs') {{
       body.innerHTML = `<div style="display:flex;gap:8px;margin-bottom:10px;">
@@ -1766,8 +1979,30 @@ export function initAethergateFoundersLine(ctx) {{
   document.getElementById('flCloseBtn').onclick = () => {{ modal.style.display = 'none'; }};
   modal.querySelectorAll('.flTab').forEach(b => b.onclick = () => {{ activeTab = b.dataset.tab; renderTab(); }});
 
-  // Per-frame animation loop: Companion Sable follow + proximity banter + Consequence patrols + Lv.100 water shimmer + Sluice Wheel turn!
+  // Per-frame animation loop: Companion Sable follow + proximity banter + Consequence patrols + Lv.100 water shimmer + Sluice Wheel turn + LOD culling + district compass
   function updateFoundersLine(dt, tSec, playerState) {{
+    // Spatial LOD culling: keep waystones & companion always visible; cull distant micro-clues (>165m)
+    if (playerState && typeof playerState.x === 'number') {{
+      for (const obj of interactives) {{
+        const k = obj.userData?.kind;
+        if (k === 'companion_sable' || k === 'founders_waystone') {{
+          obj.visible = true;
+          continue;
+        }}
+        const dx = playerState.x - obj.position.x;
+        const dz = playerState.z - obj.position.z;
+        obj.visible = (dx * dx + dz * dz) < 165 * 165;
+      }}
+      let best = null, bestD = 1e9;
+      for (const ws of FOUNDERS_WAYSTONES) {{
+        const d = Math.hypot(playerState.x - ws.pos[0], playerState.z - ws.pos[2]);
+        if (d < bestD) {{ bestD = d; best = ws; }}
+      }}
+      if (best) {{
+        const el = document.getElementById('foundersDistrictCompass');
+        if (el) el.textContent = `🧭 ${{best.district}} · ${{Math.round(bestD)}}m to Waystone`;
+      }}
+    }}
     if (sluiceWheelMesh) sluiceWheelMesh.rotation.z = Math.sin(tSec * 0.45) * 0.14;
     if (floodStream.visible) floodMat.emissiveIntensity = 0.42 + Math.sin(tSec * 3.2) * 0.15;
     if (playerState && typeof playerState.x === 'number') {{
@@ -1812,6 +2047,7 @@ export function initAethergateFoundersLine(ctx) {{
     interactives,
     companionSable,
     patrolGuards,
+    waystones: FOUNDERS_WAYSTONES,
     clues: FOUNDERS_CLUES,
     interiors: FOUNDERS_INTERIORS,
     npcs: FOUNDERS_CORE_NPCS,
@@ -1820,6 +2056,10 @@ export function initAethergateFoundersLine(ctx) {{
     drakeTelegraphs: DRAKE_TELEGRAPHS,
     enterWalkInRoom3D,
     exitWalkInRoom3D,
+    fastTravel: fastTravelToWaystone,
+    startColdOpen,
+    skipColdOpen,
+    isCameraLocked,
     getActiveInterior: () => activeInteriorId,
     triggerBanter: (id) => {{ const b = SABLE_BANTER.find(x => x.trigger_id === id || x.zone_or_event === id) || SABLE_BANTER[0]; speakCompanionBanter(b); return b; }},
     openJournal: async (tab = 'clues') => {{ activeTab = tab; modal.style.display = 'block'; await refreshState(); }},
@@ -1923,6 +2163,25 @@ def run_self_test() -> dict[str, Any]:
                 and "updateFoundersLine" in js_src
                 and "foundersHoverPill" in js_src
             )
+            # Waystones & valley scale check
+            ws_count = len(FOUNDERS_LINE_WAYSTONES)
+            xs = [w["pos"][0] for w in FOUNDERS_LINE_WAYSTONES]
+            zs = [w["pos"][2] for w in FOUNDERS_LINE_WAYSTONES]
+            span_x = max(xs) - min(xs) if xs else 0
+            span_z = max(zs) - min(zs) if zs else 0
+            fast_travel_res = handle_aethergate_founders_api(
+                {"action": "fast_travel", "waystone_id": "ws_ironhaven_forge"}, store=store, engine=eng
+            )
+            checks["waystones_and_valley_scale_ok"] = (
+                ws_count == 5
+                and span_x >= 180.0
+                and span_z >= 150.0
+                and fast_travel_res.get("ok") is True
+                and "startColdOpen" in js_src
+                and "isCameraLocked" in js_src
+                and "foundersColdOpenOverlay" in js_src
+                and "skipColdOpen" in js_src
+            )
         finally:
             store.close()
             eng.close()
@@ -1932,7 +2191,7 @@ def run_self_test() -> dict[str, Any]:
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Aethergate Frontier: The Founders' Line Runtime & Compiler")
+    ap = argparse.ArgumentParser(description="Aethergate Frontier: The Founders\' Line Runtime & Compiler")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--compile-live", action="store_true")
     args = ap.parse_args()

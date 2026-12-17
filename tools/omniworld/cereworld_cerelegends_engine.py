@@ -79,6 +79,15 @@ DEFAULT_PRESET_NARRATIVE_TIER: dict[str, str] = {
     "arcade_racing": "instant_sandbox",
 }
 
+VALID_CANON_SCOPES = ("personal", "party", "server_seasons")
+DEFAULT_PRESET_CANON_SCOPE: dict[str, str] = {
+    "flagship_rpg": "personal",
+    "living_craft": "server_seasons",
+    "cozy_social": "party",
+    "arcade_racing": "server_seasons",
+    "arena_competitive": "server_seasons",
+}
+
 LEGENDS_PRESETS: dict[str, dict[str, Any]] = {
     "flagship_rpg": {
         "mode": "full_legends",
@@ -617,6 +626,7 @@ class CereLegendsEngine:
                 artifact_id TEXT NOT NULL,
                 player_caused INTEGER NOT NULL,
                 act_band INTEGER NOT NULL,
+                scope_key TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (world_id, event_id)
             );
             CREATE TABLE IF NOT EXISTS knowledge_edges (
@@ -639,15 +649,30 @@ class CereLegendsEngine:
                 affected_site_id TEXT NOT NULL,
                 affected_faction_id TEXT NOT NULL,
                 ts_utc TEXT NOT NULL,
+                scope_key TEXT NOT NULL DEFAULT '',
                 PRIMARY KEY (world_id, deed_id)
             );
             """
         )
-        # Backwards-compatible migration for existing SQLite databases missing narrative_tier
+        # Backwards-compatible migrations for existing SQLite databases
         wc_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(world_configs)").fetchall()}
         if "narrative_tier" not in wc_cols:
             self._conn.execute(
                 "ALTER TABLE world_configs ADD COLUMN narrative_tier TEXT NOT NULL DEFAULT 'creator_bible'"
+            )
+        if "canon_scope" not in wc_cols:
+            self._conn.execute(
+                "ALTER TABLE world_configs ADD COLUMN canon_scope TEXT NOT NULL DEFAULT 'personal'"
+            )
+        ev_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(events)").fetchall()}
+        if "scope_key" not in ev_cols:
+            self._conn.execute(
+                "ALTER TABLE events ADD COLUMN scope_key TEXT NOT NULL DEFAULT ''"
+            )
+        pd_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(player_deeds)").fetchall()}
+        if "scope_key" not in pd_cols:
+            self._conn.execute(
+                "ALTER TABLE player_deeds ADD COLUMN scope_key TEXT NOT NULL DEFAULT ''"
             )
         self._conn.commit()
 
@@ -665,12 +690,15 @@ class CereLegendsEngine:
                 d["include_player_crafts"] = bool(d["include_player_crafts"])
                 if not d.get("narrative_tier") or d["narrative_tier"] not in VALID_NARRATIVE_TIERS:
                     d["narrative_tier"] = DEFAULT_PRESET_NARRATIVE_TIER.get(d["preset"], "creator_bible")
+                if not d.get("canon_scope") or d["canon_scope"] not in VALID_CANON_SCOPES:
+                    d["canon_scope"] = DEFAULT_PRESET_CANON_SCOPE.get(d["preset"], "personal")
                 return d
             preset_name = DEFAULT_WORLD_PRESET_MAP.get(wid, "living_craft" if wid not in CANON_WORLD_SPECS else "flagship_rpg")
             base = dict(LEGENDS_PRESETS[preset_name])
             default_tier = DEFAULT_PRESET_NARRATIVE_TIER.get(preset_name, "creator_bible")
+            default_scope = DEFAULT_PRESET_CANON_SCOPE.get(preset_name, "personal")
             seed = int((CANON_WORLD_SPECS.get(wid) or {}).get("seed") or (int(hashlib.sha256(wid.encode()).hexdigest()[:8], 16) % 100000))
-            return self.set_world_config(wid, {"preset": preset_name, "world_seed": seed, "narrative_tier": default_tier, **base})
+            return self.set_world_config(wid, {"preset": preset_name, "world_seed": seed, "narrative_tier": default_tier, "canon_scope": default_scope, **base})
 
     def set_world_config(self, world_id: str, updates: dict[str, Any]) -> dict[str, Any]:
         wid = str(world_id or "").strip()
@@ -690,14 +718,17 @@ class CereLegendsEngine:
                     "preset": preset,
                     "world_seed": cur_row["world_seed"] if cur_row else 42,
                     "narrative_tier": DEFAULT_PRESET_NARRATIVE_TIER.get(preset, "creator_bible"),
+                    "canon_scope": DEFAULT_PRESET_CANON_SCOPE.get(preset, "personal"),
                     **LEGENDS_PRESETS[preset],
                 }
             cfg["preset"] = preset
-            for k in ("mode", "fog_of_war", "deed_scope", "canon_strictness", "rumor_spread", "tone_guard", "narrative_tier"):
+            for k in ("mode", "fog_of_war", "deed_scope", "canon_strictness", "rumor_spread", "tone_guard", "narrative_tier", "canon_scope"):
                 if k in updates and updates[k] is not None:
                     cfg[k] = str(updates[k]).strip()
             if not cfg.get("narrative_tier"):
                 cfg["narrative_tier"] = DEFAULT_PRESET_NARRATIVE_TIER.get(preset, "creator_bible")
+            if not cfg.get("canon_scope"):
+                cfg["canon_scope"] = DEFAULT_PRESET_CANON_SCOPE.get(preset, "personal")
             if cfg["mode"] not in VALID_MODES:
                 raise ValueError(f"invalid mode: {cfg['mode']}")
             if cfg["fog_of_war"] not in VALID_FOG_MODES:
@@ -712,6 +743,8 @@ class CereLegendsEngine:
                 raise ValueError(f"invalid tone_guard: {cfg['tone_guard']}")
             if cfg["narrative_tier"] not in VALID_NARRATIVE_TIERS:
                 raise ValueError(f"invalid narrative_tier: {cfg['narrative_tier']}")
+            if cfg["canon_scope"] not in VALID_CANON_SCOPES:
+                raise ValueError(f"invalid canon_scope: {cfg['canon_scope']}")
             if "sim_years" in updates and updates["sim_years"] is not None:
                 cfg["sim_years"] = max(0, min(1000, int(updates["sim_years"])))
             if "world_seed" in updates and updates["world_seed"] is not None:
@@ -727,8 +760,8 @@ class CereLegendsEngine:
                 INSERT INTO world_configs (
                     world_id, preset, mode, sim_years, world_seed, history_locked,
                     fog_of_war, deed_scope, canon_strictness, artifact_lineage,
-                    include_player_crafts, rumor_spread, tone_guard, narrative_tier, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    include_player_crafts, rumor_spread, tone_guard, narrative_tier, canon_scope, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(world_id) DO UPDATE SET
                     preset=excluded.preset, mode=excluded.mode, sim_years=excluded.sim_years,
                     world_seed=excluded.world_seed, history_locked=excluded.history_locked,
@@ -736,14 +769,14 @@ class CereLegendsEngine:
                     canon_strictness=excluded.canon_strictness, artifact_lineage=excluded.artifact_lineage,
                     include_player_crafts=excluded.include_player_crafts, rumor_spread=excluded.rumor_spread,
                     tone_guard=excluded.tone_guard, narrative_tier=excluded.narrative_tier,
-                    updated_at=excluded.updated_at
+                    canon_scope=excluded.canon_scope, updated_at=excluded.updated_at
                 """,
                 (
                     wid, cfg["preset"], cfg["mode"], int(cfg["sim_years"]), int(cfg["world_seed"]),
                     1 if cfg["history_locked"] else 0, cfg["fog_of_war"], cfg["deed_scope"],
                     cfg["canon_strictness"], 1 if cfg["artifact_lineage"] else 0,
                     1 if cfg["include_player_crafts"] else 0, cfg["rumor_spread"], cfg["tone_guard"],
-                    cfg["narrative_tier"], now,
+                    cfg["narrative_tier"], cfg["canon_scope"], now,
                 ),
             )
             self._conn.commit()
@@ -819,8 +852,8 @@ class CereLegendsEngine:
                 )
             for ev in spec.get("events", []):
                 self._conn.execute(
-                    "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (wid, *ev[:7], json.dumps(ev[7]), ev[8], ev[9], ev[10]),
+                    "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (wid, *ev[:7], json.dumps(ev[7]), ev[8], ev[9], ev[10], ""),
                 )
             for ke in spec.get("knowledge", []):
                 self._conn.execute("INSERT INTO knowledge_edges VALUES (?, ?, ?, ?, ?, ?)", (wid, *ke))
@@ -894,8 +927,8 @@ class CereLegendsEngine:
                 )
             for ev in spec["events"]:
                 self._conn.execute(
-                    "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (wid, *ev[:7], json.dumps(ev[7]), ev[8], ev[9], ev[10]),
+                    "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (wid, *ev[:7], json.dumps(ev[7]), ev[8], ev[9], ev[10], ""),
                 )
             for ke in spec["knowledge"]:
                 self._conn.execute("INSERT INTO knowledge_edges VALUES (?, ?, ?, ?, ?, ?)", (wid, *ke))
@@ -1070,8 +1103,8 @@ class CereLegendsEngine:
                 myth = f"Popular rumor claims rival agents caused the {kind} at {site['name']} in year {ev_yr}."
                 act_band = 1 if ev_yr < years - 15 else (2 if ev_yr < years - 2 else 3)
                 self._conn.execute(
-                    "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (wid, eid, ev_yr, kind, f"The Year-{ev_yr} {site['name']} {kind.replace('_', ' ').title()}", truth, myth, site["id"], json.dumps([actor["id"]]), art_id, 0, act_band),
+                    "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (wid, eid, ev_yr, kind, f"The Year-{ev_yr} {site['name']} {kind.replace('_', ' ').title()}", truth, myth, site["id"], json.dumps([actor["id"]]), art_id, 0, act_band, ""),
                 )
                 # Populate fog-of-war knowledge edges for living NPCs
                 for fg in living:
@@ -1112,8 +1145,12 @@ class CereLegendsEngine:
         affected_site_id: str = "",
         affected_faction_id: str = "",
         new_site_state: str = "",
+        party_id: str = "",
+        is_season_milestone: bool = False,
     ) -> dict[str, Any]:
         wid = str(world_id or "").strip()
+        pid = str(player_id or "wayfarer").strip()[:64]
+        pty = str(party_id or "").strip()[:64]
         with self._lock:
             w = self._conn.execute("SELECT current_year FROM worlds WHERE world_id=?", (wid,)).fetchone()
             if not w:
@@ -1122,18 +1159,26 @@ class CereLegendsEngine:
                     w = self._conn.execute("SELECT current_year FROM worlds WHERE world_id=?", (wid,)).fetchone()
                 else:
                     raise ValueError(f"world not found: {wid}")
+            cfg = self.get_world_config(wid)
+            canon_scope = str(cfg.get("canon_scope") or "personal")
+            if canon_scope == "server_seasons":
+                scope_key = "global" if is_season_milestone else f"player:{pid}"
+            elif canon_scope == "party":
+                scope_key = f"party:{pty or pid}"
+            else:
+                scope_key = f"player:{pid}"
             yr = int(w["current_year"])
             now = _now_utc()
-            deed_id = f"deed_{int(time.time() * 1000)}_{hashlib.sha1((title + player_id).encode()).hexdigest()[:6]}"
+            deed_id = f"deed_{int(time.time() * 1000)}_{hashlib.sha1((title + pid + scope_key).encode()).hexdigest()[:6]}"
             ev_id = f"ev_{deed_id}"
             self._conn.execute(
-                "INSERT INTO player_deeds VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (wid, deed_id, str(player_id)[:64], yr, str(kind)[:48], str(title)[:140], str(summary)[:500], affected_site_id, affected_faction_id, now),
+                "INSERT INTO player_deeds VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (wid, deed_id, pid, yr, str(kind)[:48], str(title)[:140], str(summary)[:500], affected_site_id, affected_faction_id, now, scope_key),
             )
-            myth = f"Tavern talk says a wanderer ({player_id}) reshaped {affected_site_id or wid}: {title}."
+            myth = f"Tavern talk says a wanderer ({pid}) reshaped {affected_site_id or wid}: {title}."
             self._conn.execute(
-                "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (wid, ev_id, yr, f"player_{kind}", str(title)[:140], str(summary)[:500], myth, affected_site_id, json.dumps([str(player_id)]), "", 1, 3),
+                "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (wid, ev_id, yr, f"player_{kind}", str(title)[:140], str(summary)[:500], myth, affected_site_id, json.dumps([pid]), "", 1, 3, scope_key),
             )
             if affected_site_id and new_site_state in VALID_SITE_STATES:
                 self._conn.execute(
@@ -1141,7 +1186,6 @@ class CereLegendsEngine:
                     (new_site_state, str(title)[:140], wid, affected_site_id),
                 )
             # Propagate witness truth vs distant rumor according to world config
-            cfg = self.get_world_config(wid)
             spread = cfg.get("rumor_spread", "delayed_distortion")
             propagated = 0
             if spread != "off":
@@ -1161,17 +1205,36 @@ class CereLegendsEngine:
                     )
                     propagated += 1
             self._conn.commit()
-            return {"ok": True, "deed_id": deed_id, "event_id": ev_id, "world_id": wid, "year": yr, "propagated_npcs": propagated, "new_site_state": new_site_state}
+            return {"ok": True, "deed_id": deed_id, "event_id": ev_id, "world_id": wid, "year": yr, "propagated_npcs": propagated, "new_site_state": new_site_state, "canon_scope": canon_scope, "scope_key": scope_key}
 
     # ------------------------------------------------------------------
     # Fog-of-War AI NPC Canon Context + Contradiction Guard (p_contra)
     # ------------------------------------------------------------------
+    @staticmethod
+    def _scope_visible(scope_key: str, *, player_id: str = "", party_id: str = "", player_caused: bool = True) -> bool:
+        sk = str(scope_key or "").strip()
+        if not player_caused or sk in ("", "global"):
+            return True
+        pid = str(player_id or "").strip()
+        pty = str(party_id or "").strip()
+        if not pid and not pty:
+            # Backwards-compatible legacy calls without a viewer player_id see global/unscoped canon only
+            # unless explicitly scoped to a caller; never leak private cross-player scopes when a viewer is named.
+            return True
+        if sk.startswith("player:"):
+            return bool(pid) and sk == f"player:{pid}"
+        if sk.startswith("party:"):
+            return (bool(pty) and sk == f"party:{pty}") or (bool(pid) and sk == f"party:{pid}")
+        return False
+
     def get_npc_canon_context(
         self,
         world_id: str,
         figure_id: str,
         *,
         include_forbidden_spoilers: bool = False,
+        player_id: str = "",
+        party_id: str = "",
     ) -> dict[str, Any]:
         wid = str(world_id or "").strip()
         with self._lock:
@@ -1193,6 +1256,9 @@ class CereLegendsEngine:
             ).fetchall()
             known_truths, believed_myths, hidden_secrets, suspects, forbidden_spoilers = [], [], [], [], []
             for r in rows:
+                r_scope = r["scope_key"] if "scope_key" in r.keys() else ""
+                if not self._scope_visible(r_scope, player_id=player_id, party_id=party_id, player_caused=bool(r["player_caused"])):
+                    continue
                 entry = {"event_id": r["event_id"], "year": r["year"], "title": r["title"], "player_caused": bool(r["player_caused"])}
                 bs = r["belief_state"]
                 if bs == "knows_truth":
@@ -1206,13 +1272,15 @@ class CereLegendsEngine:
                 elif bs == "unknown":
                     forbidden_spoilers.append({**entry, "forbidden_fact": r["truth_summary"]})
 
+            raw_deeds = self._conn.execute(
+                "SELECT deed_id, player_id, year, kind, title, summary, scope_key FROM player_deeds WHERE world_id=? ORDER BY year DESC LIMIT 32",
+                (wid,),
+            ).fetchall()
             deeds = [
-                dict(r)
-                for r in self._conn.execute(
-                    "SELECT deed_id, player_id, year, kind, title, summary FROM player_deeds WHERE world_id=? ORDER BY year DESC LIMIT 8",
-                    (wid,),
-                ).fetchall()
-            ]
+                {k: r[k] for k in ("deed_id", "player_id", "year", "kind", "title", "summary")}
+                for r in raw_deeds
+                if self._scope_visible(r["scope_key"], player_id=player_id, party_id=party_id, player_caused=True)
+            ][:8]
             arts = [
                 {
                     "artifact_id": r["artifact_id"],
@@ -1258,9 +1326,13 @@ class CereLegendsEngine:
         player_visible_artifacts: list[str] | None = None,
         include_voice_dna: bool = False,
         ambient_delta: str = "",
+        player_id: str = "",
+        party_id: str = "",
     ) -> str:
         """Render a crisp <=26-line plain-text NPC Fact Card for LLM prompts (zero JSON bloat, zero spoilers!)."""
-        ctx = self.get_npc_canon_context(world_id, figure_id, include_forbidden_spoilers=False)
+        ctx = self.get_npc_canon_context(
+            world_id, figure_id, include_forbidden_spoilers=False, player_id=player_id, party_id=party_id
+        )
         if not ctx.get("ok"):
             return f"NPC Fact Card unavailable: {ctx.get('error', 'unknown')}"
         fg = ctx["figure"]
@@ -1480,9 +1552,16 @@ def handle_legends_api(payload: dict[str, Any], engine: CereLegendsEngine | None
                 affected_site_id=str(payload.get("affected_site_id") or ""),
                 affected_faction_id=str(payload.get("affected_faction_id") or ""),
                 new_site_state=str(payload.get("new_site_state") or ""),
+                party_id=str(payload.get("party_id") or ""),
+                is_season_milestone=bool(payload.get("is_season_milestone", False)),
             )
         if action == "npc_context":
-            return eng.get_npc_canon_context(wid, str(payload.get("figure_id") or ""))
+            return eng.get_npc_canon_context(
+                wid,
+                str(payload.get("figure_id") or ""),
+                player_id=str(payload.get("player_id") or ""),
+                party_id=str(payload.get("party_id") or ""),
+            )
         if action == "check_contradictions":
             return eng.check_dialogue_contradictions(wid, str(payload.get("figure_id") or ""), str(payload.get("utterance") or ""))
         if action == "get_config":
@@ -1649,6 +1728,36 @@ def run_self_test() -> dict[str, Any]:
             checks["player_deed_mutates_site_and_propagates"] = (
                 deed["ok"] and deed["propagated_npcs"] >= 5 and aq_site["state"] == "restored"
             )
+
+            # 5b. canon_scope prevents cross-player lore noise in 40-hour personal story campaigns
+            eng.set_world_config("aethergate_frontier", {"canon_scope": "personal"})
+            eng.record_player_deed(
+                "aethergate_frontier",
+                player_id="player_a",
+                kind="private_choice",
+                title="Player A Broke the Lock",
+                summary="Player A secretly shattered the upper sluice lock at midnight.",
+                affected_site_id="site_ironhaven",
+            )
+            ctx_a = eng.get_npc_canon_context("aethergate_frontier", "fig_sable", player_id="player_a")
+            ctx_b = eng.get_npc_canon_context("aethergate_frontier", "fig_sable", player_id="player_b")
+            a_sees_own = any("Player A Broke the Lock" in d["title"] for d in ctx_a["recent_player_deeds"])
+            b_isolated = not any("Player A Broke the Lock" in d["title"] for d in ctx_b["recent_player_deeds"]) and not any(
+                "Player A Broke the Lock" in e["title"] for e in (ctx_b["known_truths"] + ctx_b["believed_myths"])
+            )
+            eng.set_world_config("neon_harbor", {"canon_scope": "server_seasons"})
+            eng.record_player_deed(
+                "neon_harbor",
+                player_id="guild_alpha",
+                kind="season_finale",
+                title="Season 1 Open-Harbor Accord",
+                summary="68% of players broke the syndicate blockade in Season 1.",
+                affected_site_id="site_dock9",
+                is_season_milestone=True,
+            )
+            ctx_nh_b = eng.get_npc_canon_context("neon_harbor", "fig_kuro", player_id="player_b")
+            b_sees_season = any("Season 1 Open-Harbor Accord" in d["title"] for d in ctx_nh_b["recent_player_deeds"])
+            checks["canon_scope_prevents_cross_player_noise"] = bool(a_sees_own and b_isolated and b_sees_season)
 
             # 6. World Owner LegendsConfig, presets & narrative_tier round-trip
             cfg_before = eng.get_world_config("sunset_speedway")

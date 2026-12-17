@@ -1657,7 +1657,7 @@ for (const n of townNpcs) {
 // Mount Aethergate Frontier: The Founders' Line (9-Arch Aqueduct, 6 Walk-In 3D Rooms, 9 Hover/Click Clues, Companion Sable, Town Consequences & Live CereLegends Chat)
 if (_initWorldId === 'aethergate_frontier') {
   try {
-    initAethergateFoundersLine({ THREE, scene, camera, renderer, groundHeightAt });
+    initAethergateFoundersLine({ THREE, scene, camera, renderer, groundHeightAt, teleportPlayer });
   } catch (err) {
     console.warn('FoundersLine init warning:', err);
   }
@@ -3326,8 +3326,9 @@ function _rebuildDynamicBiomeColliders(){
 function resolveWorldCollisions(nx, nz, entityRadius, skipId){
   const er = (typeof entityRadius === 'number' && entityRadius > 0) ? entityRadius : 0.48;
   const sid = skipId || 'player';
-  let rx = Math.max(-72, Math.min(72, Number(nx) || 0));
-  let rz = Math.max(-72, Math.min(72, Number(nz) || 0));
+  const _playBound = Math.max(72, Math.min(440, Number(_worldSpec && _worldSpec.play_radius_m) || 290));
+  let rx = Math.max(-_playBound, Math.min(_playBound, Number(nx) || 0));
+  let rz = Math.max(-_playBound, Math.min(_playBound, Number(nz) || 0));
   const avatars = _collectSolidAvatars(sid);
   const taPedestals = (_initWorldId === 'taste_arena' && window.__cereTasteStage && window.__cereTasteStage.pedestalsGroup)
     ? window.__cereTasteStage.pedestalsGroup.children : null;
@@ -3367,8 +3368,8 @@ function resolveWorldCollisions(nx, nz, entityRadius, skipId){
       const av = avatars[i];
       [rx, rz] = _pushOutCircle(rx, rz, av.x, av.z, av.r, er);
     }
-    rx = Math.max(-72, Math.min(72, rx));
-    rz = Math.max(-72, Math.min(72, rz));
+    rx = Math.max(-_playBound, Math.min(_playBound, rx));
+    rz = Math.max(-_playBound, Math.min(_playBound, rz));
   }
   return [rx, rz];
 }
@@ -5558,6 +5559,8 @@ window.__cereTasteProbes = () => {
 };
 
 function __cereSyncCameraPresetSync() {
+  // Skip orbit camera when founders-line walk-in room or cold-open owns the camera
+  if (window.__cereFoundersLine?.isCameraLocked?.()) return;
   camShake = 0;
   const tx = goalTarget[0], ty = goalTarget[1], tz = goalTarget[2];
   target[0] = tx; target[1] = ty; target[2] = tz;
@@ -5576,6 +5579,18 @@ function __cereSyncCameraPresetSync() {
     renderer.render(scene, camera);
   }
 }
+// Teleport player to world coords (respects collisions), used by fast-travel & scripted events
+function teleportPlayer(tx, tz) {
+  const [nx, nz] = resolveWorldCollisions(tx, tz);
+  playerX = nx; playerZ = nz;
+  playerY = groundHeightAt(nx, nz);
+  playerRig.position.set(playerX, playerY, playerZ);
+  goalTarget = [playerX, playerY + 1.4, playerZ];
+  target = goalTarget.slice();
+  __cereSyncCameraPresetSync();
+}
+window.__cereTeleportPlayer = teleportPlayer;
+
 
 window.__cereCameraPreset = (preset) => {
   autoOrbit = false;
@@ -8631,15 +8646,18 @@ function animate(now){
   tmpLook.set(target[0], target[1], target[2]);
   tmpCam.copy(avoidCameraOcclusion(new THREE.Vector3(cx, cy, cz), tmpLook));
 
+  const _flCamLocked = Boolean(window.__cereFoundersLine && typeof window.__cereFoundersLine.isCameraLocked === 'function' && window.__cereFoundersLine.isCameraLocked());
   // Smooth camera damping: snap cleanly on first frame, then frame-rate independent exponential decay.
   // Tighter follow while zone easing is active, looser otherwise.
-  if (!_cameraJuice.camInit) {
-    camera.position.copy(tmpCam);
-    _cameraJuice.camInit = true;
-  } else {
-    const dampK = _cameraJuice.zoneEaseT > 0 ? 14.0 : 8.0;
-    const dampFactor = 1 - Math.exp(-dampK * dt);
-    camera.position.lerp(tmpCam, dampFactor);
+  if (!_flCamLocked) {
+    if (!_cameraJuice.camInit) {
+      camera.position.copy(tmpCam);
+      _cameraJuice.camInit = true;
+    } else {
+      const dampK = _cameraJuice.zoneEaseT > 0 ? 14.0 : 8.0;
+      const dampFactor = 1 - Math.exp(-dampK * dt);
+      camera.position.lerp(tmpCam, dampFactor);
+    }
   }
 
   // Decay camera juice effects (frame-rate independent)
@@ -8695,7 +8713,9 @@ function animate(now){
     }
   }
 
-  camera.lookAt(tmpLook);
+  if (!_flCamLocked) {
+    camera.lookAt(tmpLook);
+  }
 
   // Animate active 3D Combat VFX (Slash Arcs, Spell Projectiles, Shockwaves, Pillars, Sparks) & Boss Telegraph Rings
   if (combatFlashLight.intensity > 0.05) {
