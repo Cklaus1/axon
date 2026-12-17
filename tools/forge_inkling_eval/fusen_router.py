@@ -10691,7 +10691,7 @@ def make_handler(engine: FusenRouterEngine):
                 if "\x00" in rel or ".." in rel or "\\" in rel or rel.startswith("/"):
                     self._send(404, "application/json", b'{"error":"not found"}')
                     return
-                if rel in ("cereworld_archetypes.js", "cereworld_biome_maps.js", "cereworld_aaa_gameplay_systems.js"):
+                if rel in ("cereworld_archetypes.js", "cereworld_biome_maps.js", "cereworld_aaa_gameplay_systems.js", "cereworld_tabletop_minigames.js"):
                     try:
                         _ensure_omniworld_path()
                         if rel == "cereworld_archetypes.js":
@@ -10700,6 +10700,9 @@ def make_handler(engine: FusenRouterEngine):
                         elif rel == "cereworld_aaa_gameplay_systems.js":
                             from cereworld_aaa_gameplay_systems import render_aaa_gameplay_systems_js  # type: ignore[import-not-found]
                             raw_js = render_aaa_gameplay_systems_js().encode("utf-8")
+                        elif rel == "cereworld_tabletop_minigames.js":
+                            from cereworld_tabletop_minigames import render_tabletop_widget_js  # type: ignore[import-not-found]
+                            raw_js = render_tabletop_widget_js().encode("utf-8")
                         else:
                             from cereworld_biome_maps import render_biome_maps_js  # type: ignore[import-not-found]
                             raw_js = render_biome_maps_js().encode("utf-8")
@@ -13801,6 +13804,29 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps({"ok": True, "result": res, "snapshot": snap}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"founders/conference: {exc}"}).encode("utf-8"))
+                return
+
+            if urllib.parse.urlsplit(self.path).path == "/v1/cereworld/tabletop/action":
+                if length > 262_144:
+                    self._send(413, "application/json", b'{"error":"payload_too_large"}')
+                    return
+                raw_in = self.rfile.read(length)
+                try:
+                    data = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(data, dict):
+                    self._send(400, "application/json", b'{"error":"JSON body must be an object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_tabletop_minigames import handle_tabletop_api  # type: ignore[import-not-found]
+                    res = handle_tabletop_api(data)
+                    status_code = 200 if res.get("ok") else 400
+                    self._send(status_code, "application/json", json.dumps(res).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"tabletop/action: {exc}"}).encode("utf-8"))
                 return
 
             if urllib.parse.urlsplit(self.path).path == "/v1/cereworld/onboarding/survey":

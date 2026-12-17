@@ -17,6 +17,8 @@ import argparse
 import json
 import subprocess
 import sys
+import threading
+import uuid
 from typing import Any
 
 SCHEMA = "cereworld.tabletop_minigames.v1"
@@ -106,6 +108,8 @@ class ChessEngine:
         ]
         self.turn: str = "w"  # 'w' uppercase, 'b' lowercase
         self.history: list[str] = []
+        # Captured piece tracking (uppercase = captured black, lowercase = captured white)
+        self.captured_pieces: list[str] = []
 
     @staticmethod
     def _is_side(piece: str, side: str) -> bool:
@@ -267,6 +271,10 @@ class ChessEngine:
         promo = uci[4:] if len(uci) > 4 else ""
         piece = self.board[r1][c1]
         self.board[r1][c1] = "."
+        # Record capture if destination had an enemy piece
+        victim = self.board[r2][c2]
+        if victim != ".":
+            self.captured_pieces.append(victim)
         if promo:
             self.board[r2][c2] = promo.upper() if self.turn == "w" else promo.lower()
         else:
@@ -307,6 +315,7 @@ class ChessEngine:
         for mv in moves:
             saved_board = [row[:] for row in self.board]
             saved_turn = self.turn
+            saved_caps = self.captured_pieces[:]
             self.apply_move(mv)
             st = self.status()
             if st == "checkmate":
@@ -325,6 +334,7 @@ class ChessEngine:
                     sc -= int(worst_reply * 0.75)
             self.board = saved_board
             self.turn = saved_turn
+            self.captured_pieces = saved_caps
             self.history.pop()
             if sc > best_sc:
                 best_sc = sc
@@ -349,6 +359,9 @@ class CheckersEngine:
                 if (r + c) % 2 == 1:
                     self.board[r][c] = "w"
         self.turn: str = "w"  # 'w'/'W' moves up (-1), 'b'/'B' moves down (+1)
+        # Captured piece counts per side: captured_counts[w] = white pieces lost
+        self.captured_counts: dict[str, int] = {"w": 0, "b": 0}
+        self.history: list[list[int]] = []  # [r1,c1,r2,c2,is_jump] per move
 
     @staticmethod
     def _is_side(p: str, side: str) -> bool:
@@ -389,12 +402,15 @@ class CheckersEngine:
         self.board[r1][c1] = "."
         if is_jump:
             self.board[(r1 + r2) // 2][(c1 + c2) // 2] = "."
+            # Track victim piece lost (captured_counts['w'] = white pieces lost, ['b'] = black lost)
+            self.captured_counts[self._opp(p.lower())] += 1
         if p == "w" and r2 == 0:
             p = "W"
         elif p == "b" and r2 == 7:
             p = "B"
         self.board[r2][c2] = p
         self.turn = self._opp(self.turn)
+        self.history.append([r1, c1, r2, c2, 1 if is_jump else 0])
         return True
 
     def status(self) -> str:
@@ -518,6 +534,11 @@ class Go9Engine:
         best = None
         best_sc = -10**9
         mid = self.size // 2
+        # Opening book: authentic 9x9 star points & komoku for the opening phase
+        hoshi = {(2, 2), (2, 6), (6, 2), (6, 6)}
+        komoku = {(2, 3), (3, 2), (2, 5), (5, 2), (6, 3), (3, 6), (6, 5), (5, 6)}
+        tengen = {(4, 4)}
+        stones_on_board = sum(row.count("B") + row.count("W") for row in self.board)
         for r in range(self.size):
             for c in range(self.size):
                 if not self.is_legal(r, c):
@@ -534,6 +555,14 @@ class Go9Engine:
                             cap += len(g)
                 _, my_l = self._group_and_liberties(nb, r, c)
                 sc = cap * 100 + len(my_l) * 8 - (abs(r - mid) + abs(c - mid)) * 3
+                # Opening: strongly prioritise authentic corner/star points
+                if stones_on_board <= 10:
+                    if (r, c) in hoshi:
+                        sc += 70
+                    elif (r, c) in komoku:
+                        sc += 52
+                    elif (r, c) in tengen:
+                        sc += 42
                 if sc > best_sc:
                     best_sc = sc
                     best = (r, c)
@@ -543,8 +572,10 @@ class Go9Engine:
 # ---------------------------------------------------------------------------
 # 4. Safe-DOM Browser Widget JS (Chess, Checkers, 9x9 Go vs AI NPCs)
 # ---------------------------------------------------------------------------
-TABLETOP_WIDGET_JS = r"""// CereWorld Playable Tabletop Minigames Widget (Chess, Checkers, 9x9 Go — Zero Slots)
+TABLETOP_WIDGET_JS = r"""// CereWorld Playable Tabletop Minigames Widget (Chess, Checkers, 9x9 Go — Zero Slots, Safe DOM)
 (function(){
+  'use strict';
+  const API = '/v1/cereworld/tabletop/action';
   const WORLD_TABLES = {
     chat_sandbox:        { games: ['chess', 'checkers', 'go'], host: 'Aria',               label: 'Fireside Lantern Tabletop' },
     founders_campus:     { games: ['chess', 'checkers'],       host: 'Maya Chen',          label: 'Waterfront Blitz Chess & Checkers' },
@@ -552,139 +583,276 @@ TABLETOP_WIDGET_JS = r"""// CereWorld Playable Tabletop Minigames Widget (Chess,
     aethergate_frontier: { games: ['chess', 'checkers'],       host: 'Sable Ironhand',     label: 'Tavern Hearth Carved Board' },
   };
   const CHESS_GLYPHS = { K:'♔', Q:'♕', R:'♖', B:'♗', N:'♘', P:'♙', k:'♚', q:'♛', r:'♜', b:'♝', n:'♞', p:'♟' };
+  let sessionId = null;
+  let lastState = null;
+  let selectedSq = null;
 
   function closeModal(){
     const el = document.getElementById('cereTabletopModal');
     if (el) el.remove();
+    sessionId = null;
+    lastState = null;
+    selectedSq = null;
   }
 
-  function openGame(game, opts){
+  function setTxt(el, s){ if (el) el.textContent = String(s); }
+
+  function rcToSq(r, c){ return String.fromCharCode(97 + c) + String(8 - r); }
+
+  function makeFallbackBoard(g){
+    if (g === 'chess') return ['rnbqkbnr','pppppppp','........','........','........','........','PPPPPPPP','RNBQKBNR'].map(r => r.split(''));
+    if (g === 'checkers') return Array.from({ length: 8 }, (_, r) => Array.from({ length: 8 }, (_, c) => ((r + c) % 2 === 1 ? (r < 3 ? 'b' : r > 4 ? 'w' : '.') : '.')));
+    return Array.from({ length: 9 }, () => Array.from({ length: 9 }, () => '.'));
+  }
+
+  async function callApi(body){
+    try {
+      const res = await fetch(API, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      if (!res.ok) return { ok: false, http_status: res.status };
+      return await res.json();
+    } catch (_e) {
+      return { ok: false, local_fallback: true };
+    }
+  }
+
+  function legalTargetsForSelection(st, sel){
+    const targets = new Set();
+    const legal = (st && Array.isArray(st.legal_moves)) ? st.legal_moves : [];
+    if (!sel) return targets;
+    const [sr, sc] = sel;
+    if (st.game === 'chess') {
+      const fromSq = rcToSq(sr, sc);
+      for (const uci of legal) {
+        if (typeof uci === 'string' && uci.slice(0, 2) === fromSq && uci.length >= 4) {
+          const tc = uci.charCodeAt(2) - 97;
+          const tr = 8 - parseInt(uci[3], 10);
+          targets.add(tr + ',' + tc);
+        }
+      }
+    } else if (st.game === 'checkers') {
+      for (const mv of legal) {
+        if (Array.isArray(mv) && mv[0] === sr && mv[1] === sc) {
+          targets.add(mv[2] + ',' + mv[3]);
+        }
+      }
+    }
+    return targets;
+  }
+
+  function renderBoard(grid, st, onCell){
+    grid.textContent = '';
+    const N = st.game === 'go' ? 9 : 8;
+    grid.style.cssText = 'display:grid;grid-template-columns:repeat(' + N + ',1fr);gap:1px;width:100%;aspect-ratio:1/1;background:#334155;border:2px solid #fbbf24;border-radius:6px;overflow:hidden;';
+    const board = st.board || makeFallbackBoard(st.game);
+    const targetSet = legalTargetsForSelection(st, selectedSq);
+    const goStarPts = new Set(['2,2','2,6','6,2','6,6','4,4']);
+    for (let r = 0; r < N; r++){
+      for (let c = 0; c < N; c++){
+        const cell = document.createElement('button');
+        cell.type = 'button';
+        const val = (board[r] && board[r][c]) || '.';
+        const isSel = !!(selectedSq && selectedSq[0] === r && selectedSq[1] === c);
+        const isLegalTarget = targetSet.has(r + ',' + c);
+        let bg = st.game === 'go' ? '#d4a359' : ((r + c) % 2 === 0 ? '#e2e8f0' : '#475569');
+        if (isSel) bg = '#38bdf8';
+        else if (isLegalTarget) bg = '#34d399';
+        cell.style.cssText = 'border:none;padding:0;cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:' + (st.game === 'go' ? '18px' : '22px') + ';background:' + bg + ';color:#0f172a;';
+        if (st.game === 'chess') setTxt(cell, CHESS_GLYPHS[val] || '');
+        else if (st.game === 'checkers') setTxt(cell, val === 'w' ? '⚪' : val === 'W' ? '👑' : val === 'b' ? '⚫' : val === 'B' ? '♚' : '');
+        else setTxt(cell, val === 'B' ? '⚫' : val === 'W' ? '⚪' : (goStarPts.has(r + ',' + c) ? '✦' : '·'));
+        cell.addEventListener('click', () => onCell(r, c));
+        grid.appendChild(cell);
+      }
+    }
+  }
+
+  function renderCaptured(tray, st){
+    if (!tray) return;
+    let txt = 'Captured: none yet';
+    if (st.game === 'chess' && Array.isArray(st.captured) && st.captured.length) {
+      txt = 'Captured: ' + st.captured.map(p => CHESS_GLYPHS[p] || p).join(' ');
+    } else if (st.game === 'checkers' && st.captured && typeof st.captured === 'object') {
+      txt = 'Checkers lost — White: ' + (st.captured.w || 0) + ' · Black: ' + (st.captured.b || 0);
+    } else if (st.game === 'go' && st.captured && typeof st.captured === 'object') {
+      txt = 'Stones captured — Black: ' + (st.captured.B || 0) + ' · White: ' + (st.captured.W || 0);
+    }
+    setTxt(tray, txt);
+  }
+
+  function renderHistory(strip, st){
+    if (!strip) return;
+    const h = Array.isArray(st.move_history) ? st.move_history : [];
+    const formatted = h.slice(-8).map(m => {
+      if (typeof m === 'string') return m;
+      if (m && typeof m === 'object' && 'r' in m && 'c' in m) return '(' + (m.r + 1) + ',' + (m.c + 1) + ')';
+      if (Array.isArray(m) && m.length >= 4) return m[0] + ',' + m[1] + '->' + m[2] + ',' + m[3];
+      return String(m);
+    });
+    setTxt(strip, formatted.length ? ('Moves: ' + formatted.join(' · ')) : 'Moves: opening position');
+  }
+
+  async function doMove(move){
+    if (!sessionId) return;
+    const res = await callApi({ action: 'move', session_id: sessionId, move: move });
+    if (res && res.ok && res.state){
+      selectedSq = null;
+      lastState = res.state;
+      render();
+    } else {
+      const status = document.getElementById('cereTabletopStatus');
+      if (status) setTxt(status, (res && res.error) ? ('Illegal move: ' + res.error) : 'Move rejected.');
+    }
+  }
+
+  function render(){
+    const st = lastState;
+    if (!st) return;
+    const grid = document.getElementById('cereTabletopGrid');
+    const status = document.getElementById('cereTabletopStatus');
+    const tray = document.getElementById('cereTabletopCaptured');
+    const strip = document.getElementById('cereTabletopHistory');
+    const modeBtn = document.getElementById('cereTabletopModeBtn');
+    const passBtn = document.getElementById('cereTabletopPassBtn');
+    const ttl = document.getElementById('cereTabletopTitle');
+    if (!grid) return;
+
+    const tbl = WORLD_TABLES[String(st.world_id)] || WORLD_TABLES.chat_sandbox;
+    setTxt(ttl, tbl.label + ' · ' + String(st.game || 'chess').toUpperCase());
+    if (modeBtn) setTxt(modeBtn, st.seat_b_mode === 'human' ? ('Seat B: ' + (st.seat_b_name || 'Open PvP')) : ('Seat B: ' + (st.host_npc || tbl.host) + ' (Click for PvP)'));
+    if (passBtn) passBtn.style.display = st.game === 'go' ? 'inline-block' : 'none';
+    document.querySelectorAll('[data-cere-tt-game]').forEach(btn => {
+      const active = btn.getAttribute('data-cere-tt-game') === st.game;
+      btn.style.background = active ? '#fbbf24' : 'transparent';
+      btn.style.color = active ? '#0f172a' : '#cbd5e1';
+    });
+
+    renderBoard(grid, st, (r, c) => {
+      if (st.status && st.status !== 'playing' && st.status !== 'check') return;
+      const legal = Array.isArray(st.legal_moves) ? st.legal_moves : [];
+      if (st.game === 'go') {
+        doMove([r, c]);
+        return;
+      }
+      if (selectedSq) {
+        const [sr, sc] = selectedSq;
+        if (sr === r && sc === c) { selectedSq = null; render(); return; }
+        if (st.game === 'chess') {
+          const prefix = rcToSq(sr, sc) + rcToSq(r, c);
+          const match = legal.find(u => typeof u === 'string' && (u === prefix || u.startsWith(prefix)));
+          if (match) { doMove(match); return; }
+        } else {
+          const match = legal.find(m => Array.isArray(m) && m[0] === sr && m[1] === sc && m[2] === r && m[3] === c);
+          if (match) { doMove(match); return; }
+        }
+      }
+      // Select piece if it has any legal move from (r, c)
+      const hasMove = st.game === 'chess'
+        ? legal.some(u => typeof u === 'string' && u.slice(0, 2) === rcToSq(r, c))
+        : legal.some(m => Array.isArray(m) && m[0] === r && m[1] === c);
+      selectedSq = hasMove ? [r, c] : null;
+      render();
+    });
+
+    const headline = st.banter || ((st.host_npc || tbl.host) + ': Your turn (' + st.turn + ').');
+    setTxt(status, (st.status && st.status !== 'playing' ? ('[' + st.status.toUpperCase() + '] ') : '') + headline);
+    renderCaptured(tray, st);
+    renderHistory(strip, st);
+  }
+
+  async function switchGame(sg){
+    if (!sessionId) return;
+    selectedSq = null;
+    const res = await callApi({ action: 'switch_game', session_id: sessionId, game: sg });
+    if (res && res.ok && res.state) { lastState = res.state; render(); }
+  }
+
+  async function openGame(game, opts){
     if (typeof document === 'undefined') return { ok: false };
     closeModal();
     const g = ['chess', 'checkers', 'go'].includes(String(game)) ? String(game) : 'chess';
-    const host = (opts && opts.host) || 'Aria';
+    const wid = (opts && (opts.worldId || opts.world)) || 'chat_sandbox';
+    const pvp = !!(opts && opts.pvp);
+    const tbl = WORLD_TABLES[String(wid)] || WORLD_TABLES.chat_sandbox;
+    const host = (opts && opts.host) || tbl.host;
+
     const wrap = document.createElement('div');
     wrap.id = 'cereTabletopModal';
     wrap.style.cssText = 'position:fixed;inset:0;z-index:9720;background:rgba(4,8,18,0.72);display:flex;align-items:center;justify-content:center;backdrop-filter:blur(6px);font-family:system-ui,sans-serif;';
-
     const box = document.createElement('div');
-    box.style.cssText = 'width:min(460px,94vw);background:rgba(10,18,34,0.97);border:1.5px solid rgba(251,191,36,0.65);border-radius:14px;padding:16px;color:#f8fafc;box-shadow:0 20px 50px rgba(0,0,0,0.65);';
+    box.style.cssText = 'width:min(520px,94vw);background:rgba(10,18,34,0.97);border:1.5px solid rgba(251,191,36,0.65);border-radius:14px;padding:16px;color:#f8fafc;box-shadow:0 20px 50px rgba(0,0,0,0.65);';
 
     const hdr = document.createElement('div');
-    hdr.style.cssText = 'display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;';
+    hdr.style.cssText = 'display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;';
     const ttl = document.createElement('strong');
+    ttl.id = 'cereTabletopTitle';
     ttl.style.cssText = 'color:#fde68a;font-size:15px;';
-    ttl.textContent = g.toUpperCase() + ' vs. ' + host;
+    ttl.textContent = tbl.label + ' · ' + g.toUpperCase();
+
+    const switcher = document.createElement('div');
+    switcher.style.cssText = 'display:flex;gap:4px;';
+    ['chess', 'checkers', 'go'].forEach(sg => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.setAttribute('data-cere-tt-game', sg);
+      b.textContent = sg === 'go' ? '9x9 GO' : sg.toUpperCase();
+      b.style.cssText = 'background:' + (sg === g ? '#fbbf24' : 'transparent') + ';color:' + (sg === g ? '#0f172a' : '#cbd5e1') + ';border:1px solid #475569;border-radius:6px;padding:2px 8px;cursor:pointer;font-size:11px;font-weight:600;';
+      b.addEventListener('click', () => { if (sessionId) switchGame(sg); else openGame(sg, opts); });
+      switcher.appendChild(b);
+    });
+
+    const modeBtn = document.createElement('button');
+    modeBtn.id = 'cereTabletopModeBtn';
+    modeBtn.type = 'button';
+    modeBtn.textContent = pvp ? 'Open Seat PvP' : ('Play vs ' + host);
+    modeBtn.style.cssText = 'background:transparent;border:1px solid #38bdf8;border-radius:6px;padding:2px 8px;color:#7dd3fc;cursor:pointer;font-size:11px;';
+    modeBtn.addEventListener('click', async () => {
+      if (!sessionId || !lastState) return;
+      if (lastState.seat_b_mode === 'ai') {
+        const j = await callApi({ action: 'join_seat_b', session_id: sessionId, player_name: 'Challenger' });
+        if (j && j.ok && j.state) { lastState = j.state; render(); }
+      }
+    });
+
+    const passBtn = document.createElement('button');
+    passBtn.id = 'cereTabletopPassBtn';
+    passBtn.type = 'button';
+    passBtn.textContent = 'Pass';
+    passBtn.style.cssText = 'display:' + (g === 'go' ? 'inline-block' : 'none') + ';background:transparent;border:1px solid #a78bfa;border-radius:6px;padding:2px 8px;color:#ddd6fe;cursor:pointer;font-size:11px;';
+    passBtn.addEventListener('click', () => doMove(null));
+
     const xBtn = document.createElement('button');
     xBtn.type = 'button';
     xBtn.textContent = 'Close';
     xBtn.style.cssText = 'background:transparent;border:1px solid #475569;border-radius:7px;padding:3px 10px;color:#cbd5e1;cursor:pointer;font-size:12px;';
     xBtn.addEventListener('click', closeModal);
-    hdr.append(ttl, xBtn);
+    hdr.append(ttl, switcher, modeBtn, passBtn, xBtn);
 
     const status = document.createElement('div');
-    status.style.cssText = 'font-size:12px;color:#93c5fd;margin-bottom:10px;';
-    status.textContent = host + ': Your move — click a piece or intersection to play.';
-
+    status.id = 'cereTabletopStatus';
+    status.style.cssText = 'font-size:12px;color:#93c5fd;margin-bottom:8px;min-height:18px;';
     const grid = document.createElement('div');
-    const N = g === 'go' ? 9 : 8;
-    grid.style.cssText = 'display:grid;grid-template-columns:repeat(' + N + ',1fr);gap:1px;width:100%;aspect-ratio:1/1;background:#334155;border:2px solid #fbbf24;border-radius:6px;overflow:hidden;';
+    grid.id = 'cereTabletopGrid';
+    const tray = document.createElement('div');
+    tray.id = 'cereTabletopCaptured';
+    tray.style.cssText = 'font-size:12px;color:#fca5a5;margin-top:8px;min-height:18px;';
+    const strip = document.createElement('div');
+    strip.id = 'cereTabletopHistory';
+    strip.style.cssText = 'font-size:11px;color:#94a3b8;margin-top:4px;min-height:14px;';
 
-    let board = [];
-    let selected = null;
-    if (g === 'chess') {
-      board = ['rnbqkbnr','pppppppp','........','........','........','........','PPPPPPPP','RNBQKBNR'].map(r => r.split(''));
-    } else if (g === 'checkers') {
-      board = Array.from({ length: 8 }, (_, r) => Array.from({ length: 8 }, (_, c) => ((r + c) % 2 === 1 ? (r < 3 ? 'b' : r > 4 ? 'w' : '.') : '.')));
-    } else {
-      board = Array.from({ length: 9 }, () => Array.from({ length: 9 }, () => '.'));
-    }
-
-    function aiReply(){
-      if (g === 'go') {
-        const empties = [];
-        for (let r = 0; r < 9; r++) for (let c = 0; c < 9; c++) if (board[r][c] === '.') empties.push([r, c]);
-        if (empties.length) {
-          empties.sort((a, b) => (Math.abs(a[0]-4)+Math.abs(a[1]-4)) - (Math.abs(b[0]-4)+Math.abs(b[1]-4)));
-          const pick = empties[0];
-          board[pick[0]][pick[1]] = 'W';
-          status.textContent = host + ' placed white at (' + (pick[0]+1) + ',' + (pick[1]+1) + '). Your move.';
-        }
-      } else {
-        const moves = [];
-        for (let r = 0; r < 8; r++) {
-          for (let c = 0; c < 8; c++) {
-            const p = board[r][c];
-            if (g === 'chess' && p >= 'a' && p <= 'z') {
-              const nr = r + 1;
-              if (nr < 8 && board[nr][c] === '.') moves.push([r, c, nr, c]);
-            } else if (g === 'checkers' && (p === 'b' || p === 'B')) {
-              for (const dc of [-1, 1]) {
-                if (r + 1 < 8 && c + dc >= 0 && c + dc < 8 && board[r + 1][c + dc] === '.') moves.push([r, c, r + 1, c + dc]);
-              }
-            }
-          }
-        }
-        if (moves.length) {
-          const m = moves[Math.floor(moves.length / 2)];
-          board[m[2]][m[3]] = board[m[0]][m[1]];
-          board[m[0]][m[1]] = '.';
-          status.textContent = host + ' responded cleanly — your turn!';
-        }
-      }
-      renderBoard();
-    }
-
-    function renderBoard(){
-      grid.textContent = '';
-      for (let r = 0; r < N; r++) {
-        for (let c = 0; c < N; c++) {
-          const cell = document.createElement('button');
-          cell.type = 'button';
-          const isSel = selected && selected[0] === r && selected[1] === c;
-          const bg = g === 'go' ? '#d4a359' : ((r + c) % 2 === 0 ? '#e2e8f0' : '#475569');
-          cell.style.cssText = 'border:none;padding:0;cursor:pointer;display:flex;align-items:center;justify-content:center;font-size:' + (g === 'go' ? '18px' : '22px') + ';background:' + (isSel ? '#38bdf8' : bg) + ';color:#0f172a;';
-          const val = board[r][c];
-          if (g === 'chess') cell.textContent = CHESS_GLYPHS[val] || '';
-          else if (g === 'checkers') cell.textContent = val === 'w' ? '⚪' : val === 'W' ? '👑' : val === 'b' ? '⚫' : val === 'B' ? '♚' : '';
-          else cell.textContent = val === 'B' ? '⚫' : val === 'W' ? '⚪' : '·';
-          cell.addEventListener('click', () => {
-            if (g === 'go') {
-              if (board[r][c] !== '.') return;
-              board[r][c] = 'B';
-              renderBoard();
-              setTimeout(aiReply, 220);
-              return;
-            }
-            if (!selected) {
-              if ((g === 'chess' && val >= 'A' && val <= 'Z') || (g === 'checkers' && (val === 'w' || val === 'W'))) {
-                selected = [r, c];
-                renderBoard();
-              }
-            } else {
-              const [sr, sc] = selected;
-              if (sr !== r || sc !== c) {
-                board[r][c] = board[sr][sc];
-                board[sr][sc] = '.';
-                selected = null;
-                renderBoard();
-                setTimeout(aiReply, 220);
-              } else {
-                selected = null;
-                renderBoard();
-              }
-            }
-          });
-          grid.appendChild(cell);
-        }
-      }
-    }
-
-    renderBoard();
-    box.append(hdr, status, grid);
+    box.append(hdr, status, grid, tray, strip);
     wrap.appendChild(box);
     document.body.appendChild(wrap);
-    return { ok: true, game: g, host };
+
+    const res = await callApi({ action: 'new_game', game: g, world_id: wid, seat_b_mode: pvp ? 'human' : 'ai' });
+    if (res && res.ok && res.session_id) {
+      sessionId = res.session_id;
+      lastState = res.state || (await callApi({ action: 'state', session_id: sessionId }));
+      if (lastState && lastState.ok) render();
+    } else {
+      lastState = { ok: true, game: g, world_id: wid, host_npc: host, seat_b_mode: 'ai', turn: g === 'go' ? 'B' : 'w', board: makeFallbackBoard(g), legal_moves: [], status: 'local', move_history: [], captured: [], banter: host + ': Server offline — viewing practice board.' };
+      render();
+    }
+    return { ok: !!(res && res.ok), game: g, host, sessionId };
   }
 
   window.__cereTabletopMinigames = {
@@ -698,6 +866,215 @@ TABLETOP_WIDGET_JS = r"""// CereWorld Playable Tabletop Minigames Widget (Chess,
 
 def render_tabletop_widget_js() -> str:
     return TABLETOP_WIDGET_JS
+
+
+# ---------------------------------------------------------------------------
+# 5. Thread-safe Tabletop Session Store + JSON API Handler
+# ---------------------------------------------------------------------------
+class TabletopSessionStore:
+    """Thread-safe store for live tabletop game sessions across one or more players."""
+
+    MAX_SESSIONS = 512
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._sessions: dict[str, dict[str, Any]] = {}
+
+    def _build_state_unlocked(self, session_id: str, banter: str = "") -> dict[str, Any]:
+        sess = self._sessions.get(session_id)
+        if not sess:
+            return {"ok": False, "error": "session not found"}
+        eng = sess["engine"]
+        if isinstance(eng, ChessEngine):
+            board = [row[:] for row in eng.board]
+            legal: Any = eng.legal_moves()
+            status = eng.status()
+            turn = eng.turn
+            captured: Any = list(eng.captured_pieces)
+        elif isinstance(eng, CheckersEngine):
+            board = [row[:] for row in eng.board]
+            legal = [list(m) for m in eng.legal_moves()]
+            status = eng.status()
+            turn = eng.turn
+            captured = dict(eng.captured_counts)
+        else:  # Go9Engine
+            board = [row[:] for row in eng.board]
+            legal = [[r, c] for r in range(eng.size) for c in range(eng.size) if eng.is_legal(r, c)]
+            status = "playing" if eng.passes < 2 else "ended"
+            turn = eng.turn
+            captured = dict(eng.captures)
+        line = banter or sess.get("last_banter") or get_npc_banter(sess["host_npc"], sess["game"], "start")
+        sess["last_banter"] = line
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "game": sess["game"],
+            "world_id": sess["world_id"],
+            "board": board,
+            "legal_moves": legal,
+            "move_history": list(sess["move_history"]),
+            "captured": captured,
+            "status": status,
+            "turn": turn,
+            "seat_b_mode": sess["seat_b_mode"],
+            "seat_b_name": sess["seat_b_name"],
+            "host_npc": sess["host_npc"],
+            "banter": line,
+        }
+
+    def new_game(self, game: str, world_id: str = "chat_sandbox", seat_b_mode: str = "ai") -> dict[str, Any]:
+        with self._lock:
+            if game == "chess":
+                engine: Any = ChessEngine()
+            elif game == "checkers":
+                engine = CheckersEngine()
+            elif game == "go":
+                engine = Go9Engine()
+            else:
+                return {"ok": False, "error": f"unknown game: {game}"}
+            if len(self._sessions) >= self.MAX_SESSIONS:
+                oldest = next(iter(self._sessions))
+                self._sessions.pop(oldest, None)
+            session_id = str(uuid.uuid4())
+            table = WORLD_TABLETOP_TABLES.get(world_id, WORLD_TABLETOP_TABLES["chat_sandbox"])
+            start_banter = get_npc_banter(table["host_npc"], game, "start")
+            self._sessions[session_id] = {
+                "game": game,
+                "world_id": world_id,
+                "engine": engine,
+                "seat_b_mode": seat_b_mode,
+                "seat_b_name": "Open Seat" if seat_b_mode == "human" else None,
+                "host_npc": table["host_npc"],
+                "move_history": [],
+                "last_banter": start_banter,
+            }
+            st = self._build_state_unlocked(session_id, start_banter)
+            return {**st, "state": st}
+
+    def state(self, session_id: str) -> dict[str, Any]:
+        with self._lock:
+            return self._build_state_unlocked(session_id)
+
+    def apply_move(self, session_id: str, move: Any) -> dict[str, Any]:
+        with self._lock:
+            sess = self._sessions.get(session_id)
+            if not sess:
+                return {"ok": False, "error": "session not found"}
+            eng = sess["engine"]
+            event = "start"
+            if isinstance(eng, ChessEngine):
+                pre_caps = len(eng.captured_pieces)
+                if not eng.apply_move(str(move or "")):
+                    return {"ok": False, "error": "illegal move"}
+                sess["move_history"].append(str(move))
+                if len(eng.captured_pieces) > pre_caps:
+                    event = "capture"
+                st_now = eng.status()
+                if st_now == "checkmate":
+                    event = "win"
+                elif st_now == "check":
+                    event = "check"
+                if sess["seat_b_mode"] == "ai" and st_now in ("playing", "check"):
+                    ai_reply = eng.pick_ai_move("sharp")
+                    if ai_reply and eng.apply_move(ai_reply):
+                        sess["move_history"].append(ai_reply)
+                        if eng.status() == "checkmate":
+                            event = "lose"
+                        elif eng.status() == "check":
+                            event = "check"
+            elif isinstance(eng, CheckersEngine):
+                if not isinstance(move, (list, tuple)) or len(move) not in (4, 5):
+                    return {"ok": False, "error": "illegal move"}
+                mv = (int(move[0]), int(move[1]), int(move[2]), int(move[3]), bool(move[4]) if len(move) == 5 else (abs(int(move[0]) - int(move[2])) == 2))
+                if not eng.apply_move(mv):
+                    return {"ok": False, "error": "illegal move"}
+                if mv[4]:
+                    event = "capture"
+                sess["move_history"].append(list(mv))
+                if sess["seat_b_mode"] == "ai" and eng.status() == "playing":
+                    ai_mv = eng.pick_ai_move()
+                    if ai_mv and eng.apply_move(ai_mv):
+                        sess["move_history"].append(list(ai_mv))
+                        if eng.status() != "playing":
+                            event = "lose"
+            else:  # Go9Engine
+                if isinstance(move, (list, tuple)) and len(move) == 2 and move[0] is not None and move[1] is not None:
+                    r, c = int(move[0]), int(move[1])
+                    res = eng.play(r, c)
+                else:
+                    res = eng.play(None, None)
+                if not res.get("ok"):
+                    return {"ok": False, "error": res.get("error", "illegal move")}
+                if int(res.get("captured") or 0) > 0:
+                    event = "capture"
+                sess["move_history"].append({"r": int(move[0]), "c": int(move[1])} if isinstance(move, (list, tuple)) and len(move) == 2 and move[0] is not None else "pass")
+                if sess["seat_b_mode"] == "ai" and eng.passes < 2:
+                    ai_mv = eng.pick_ai_move()
+                    if ai_mv:
+                        eng.play(ai_mv[0], ai_mv[1])
+                        sess["move_history"].append({"r": ai_mv[0], "c": ai_mv[1]})
+            banter = get_npc_banter(sess["host_npc"], sess["game"], event)
+            st = self._build_state_unlocked(session_id, banter)
+            return {**st, "state": st}
+
+    def join_seat_b(self, session_id: str, player_name: str) -> dict[str, Any]:
+        with self._lock:
+            sess = self._sessions.get(session_id)
+            if not sess:
+                return {"ok": False, "error": "session not found"}
+            clean_name = (str(player_name or "Player 2").strip() or "Player 2")[:64]
+            sess["seat_b_mode"] = "human"
+            sess["seat_b_name"] = clean_name
+            banter = f"[{sess['game'].upper()}] {sess['host_npc']}: Yielding Seat B to {clean_name} — enjoy the live match!"
+            st = self._build_state_unlocked(session_id, banter)
+            return {**st, "state": st}
+
+    def switch_game(self, session_id: str, game: str) -> dict[str, Any]:
+        with self._lock:
+            sess = self._sessions.get(session_id)
+            if not sess:
+                return {"ok": False, "error": "session not found"}
+            if game == "chess":
+                sess["engine"] = ChessEngine()
+            elif game == "checkers":
+                sess["engine"] = CheckersEngine()
+            elif game == "go":
+                sess["engine"] = Go9Engine()
+            else:
+                return {"ok": False, "error": f"unknown game: {game}"}
+            sess["game"] = game
+            sess["move_history"] = []
+            banter = get_npc_banter(sess["host_npc"], game, "start")
+            st = self._build_state_unlocked(session_id, banter)
+            return {**st, "state": st}
+
+
+# Module-level singleton store (thread-safe)
+_TABLETOP_STORE = TabletopSessionStore()
+
+
+def handle_tabletop_api(payload: dict[str, Any]) -> dict[str, Any]:
+    """Dispatch a tabletop minigame action over a JSON payload dict."""
+    action = str(payload.get("action", "")).strip().lower()
+    if action == "new_game":
+        game = str(payload.get("game", "chess")).strip().lower()
+        world_id = str(payload.get("world_id", "chat_sandbox")).strip()
+        seat_b_mode = str(payload.get("seat_b_mode", "ai")).strip().lower()
+        if seat_b_mode not in ("ai", "human"):
+            seat_b_mode = "ai"
+        return _TABLETOP_STORE.new_game(game, world_id, seat_b_mode)
+    session_id = str(payload.get("session_id", "")).strip()
+    if not session_id:
+        return {"ok": False, "error": "missing session_id"}
+    if action == "state":
+        return _TABLETOP_STORE.state(session_id)
+    if action == "move":
+        return _TABLETOP_STORE.apply_move(session_id, payload.get("move"))
+    if action == "join_seat_b":
+        return _TABLETOP_STORE.join_seat_b(session_id, str(payload.get("player_name", "Player 2")))
+    if action == "switch_game":
+        return _TABLETOP_STORE.switch_game(session_id, str(payload.get("game", "chess")).strip().lower())
+    return {"ok": False, "error": f"unknown action: {action}"}
 
 
 def run_self_test() -> dict[str, Any]:
@@ -750,6 +1127,21 @@ def run_self_test() -> dict[str, Any]:
     lower_all = (json.dumps(WORLD_TABLETOP_TABLES) + js).lower()
     checks["zero_slots_or_gambling"] = not any(tok in lower_all for tok in ("slot_machine", "jackpot", "gambl", "roulette", "wager"))
     checks["npc_banter_distinct"] = len({get_npc_banter(n, "chess", "start") for n in ("Aria", "Maya Chen", "Hana Shrine Keeper", "Sable Ironhand")}) == 4
+    # 5. Go opening corner/star-point: AI on empty board picks a hoshi point
+    go_open = Go9Engine()
+    go_open.turn = "B"
+    ai_first = go_open.pick_ai_move()
+    checks["go_opening_star_point"] = bool(ai_first and ai_first in ((2, 2), (2, 6), (6, 2), (6, 6), (4, 4)))
+    # 6. Thread-safe session store API: illegal move rejected, legal move + AI reply, AI->human handoff
+    api_new = handle_tabletop_api({"action": "new_game", "game": "chess", "seat_b_mode": "ai"})
+    checks["api_new_game_ok"] = bool(api_new.get("ok") and api_new.get("session_id"))
+    sid = api_new.get("session_id", "")
+    bad = handle_tabletop_api({"action": "move", "session_id": sid, "move": "e2e5"})
+    checks["api_illegal_move_rejected"] = bool(bad.get("ok") is False)
+    good = handle_tabletop_api({"action": "move", "session_id": sid, "move": "e2e4"})
+    checks["api_legal_move_ai_reply"] = bool(good.get("ok") and good.get("state", {}).get("move_history"))
+    handoff = handle_tabletop_api({"action": "join_seat_b", "session_id": sid, "player_name": "Alice"})
+    checks["api_ai_to_human_handoff"] = bool(handoff.get("ok") and handoff.get("seat_b_mode") == "human")
     p = subprocess.run(["node", "--check"], input=js.encode("utf-8"), capture_output=True)
     checks["widget_js_node_check_ok"] = p.returncode == 0
 
