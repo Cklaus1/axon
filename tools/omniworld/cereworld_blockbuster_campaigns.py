@@ -283,12 +283,12 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
             "immediate_action": "Walk the Waterfront Plaza, bond with your co-founders, build live prototype modules, and investigate the Slide Syndicate's shadow term sheet.",
         },
         "prototype_modules": {
-            "live_sql_telemetry_widget": {"name": "Live SQL Cohort Telemetry Overlay", "crowd_conviction_bonus": 15, "stage_effect": "Projects real-time active user sessions straight onto the 12m waterfront screen, exposing fabricated decks."},
-            "zero_crash_webgl_shader": {"name": "Zero-Crash Waterfront WebGL Shader", "crowd_conviction_bonus": 20, "stage_effect": "Renders 60 FPS interactive product physics live on stage without prerecorded video."},
-            "open_silicon_benchmark": {"name": "Open-Silicon Latency Benchmark Harness", "crowd_conviction_bonus": 15, "stage_effect": "Proves 4x lower unit cost live under investor cross-examination."},
-            "local_inference_engine": {"name": "Local Zero-Cloud Neural Engine", "crowd_conviction_bonus": 20, "stage_effect": "Runs live AI inference offline on laptop silicon right at the podium."},
-            "encrypted_mesh_sync": {"name": "Peer-to-Peer Encrypted Mesh Sync", "crowd_conviction_bonus": 15, "stage_effect": "Lets all 400 audience members co-edit your live demo simultaneously."},
-            "autonomous_qa_harness": {"name": "Autonomous Zero-Regression QA Harness", "crowd_conviction_bonus": 15, "stage_effect": "Recovers live from a deliberate Syndicate network sabotage attempt onstage."},
+            "live_sql_telemetry_widget": {"name": "Live SQL Cohort Telemetry Overlay", "crowd_conviction_bonus": 15, "stage_effect": "Projects real-time active user sessions straight onto the 12m waterfront screen, exposing fabricated decks.", "stage_counter_card": "The Evidence Board"},
+            "zero_crash_webgl_shader": {"name": "Zero-Crash Waterfront WebGL Shader", "crowd_conviction_bonus": 20, "stage_effect": "Renders 60 FPS interactive product physics live on stage without prerecorded video.", "stage_counter_card": "The Live Canvas"},
+            "open_silicon_benchmark": {"name": "Open-Silicon Latency Benchmark Harness", "crowd_conviction_bonus": 15, "stage_effect": "Proves 4x lower unit cost live under investor cross-examination.", "stage_counter_card": "The Cost Ledger"},
+            "local_inference_engine": {"name": "Local Zero-Cloud Neural Engine", "crowd_conviction_bonus": 20, "stage_effect": "Runs live AI inference offline on laptop silicon right at the podium.", "stage_counter_card": "The Black Box"},
+            "encrypted_mesh_sync": {"name": "Peer-to-Peer Encrypted Mesh Sync", "crowd_conviction_bonus": 15, "stage_effect": "Lets all 400 audience members co-edit your live demo simultaneously.", "stage_counter_card": "The Crowd Wire"},
+            "autonomous_qa_harness": {"name": "Autonomous Zero-Regression QA Harness", "crowd_conviction_bonus": 15, "stage_effect": "Recovers live from a deliberate Syndicate network sabotage attempt onstage.", "stage_counter_card": "The Safety Net"},
         },
         "npc_voices": {
             "fig_maya": {
@@ -610,12 +610,12 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
             },
         },
         "ladder_tiers": [
-            {"elo": 1000, "title": "Fireside Newcomer", "opponent": "Aria", "opening_book": "Italian Game / 4-4 Star-Point"},
-            {"elo": 1200, "title": "Lantern Regular", "opponent": "Kenji Strolling Patron", "opening_book": "Vienna Gambit / Diagonal Fuseki"},
-            {"elo": 1450, "title": "Canal Tactician", "opponent": "Mateo Silva", "opening_book": "Queen's Gambit / Double-Star Opening"},
-            {"elo": 1700, "title": "Sakura Strategist", "opponent": "Vance Strolling Patron", "opening_book": "Sicilian Najdorf / Tengen Pressure"},
-            {"elo": 1950, "title": "Pagoda Master", "opponent": "Vance (No-Mercy Endgame)", "opening_book": "King's Indian / Tight Yose"},
-            {"elo": 2100, "title": "Starlight Grandmaster", "opponent": "Hana Strolling Patron", "opening_book": "Full Alpha-Beta 9x9 & Classical Endgame"},
+            {"elo": 1000, "title": "Fireside Newcomer", "opponent": "Aria", "opening_book": "Italian Game / 4-4 Star-Point", "tier_narrative_beat": "Aria slides you a warm cup as you sit down — 'Everyone starts somewhere. Show me your opening.'"},
+            {"elo": 1200, "title": "Lantern Regular", "opponent": "Kenji Strolling Patron", "opening_book": "Vienna Gambit / Diagonal Fuseki", "tier_narrative_beat": "Kenji claps your shoulder after a sharp exchange — 'You've got the lantern crowd buzzing already!'"},
+            {"elo": 1450, "title": "Canal Tactician", "opponent": "Mateo Silva", "opening_book": "Queen's Gambit / Double-Star Opening", "tier_narrative_beat": "Mateo studies the board in silence, then quietly pushes his king-side pews aside — respect earned."},
+            {"elo": 1700, "title": "Sakura Strategist", "opponent": "Vance Strolling Patron", "opening_book": "Sicilian Najdorf / Tengen Pressure", "tier_narrative_beat": "Vance sets his pocket watch on the table — 'You play like someone who's read the endgame tables. Let's see if you've survived the middlegame.'"},
+            {"elo": 1950, "title": "Pagoda Master", "opponent": "Vance (No-Mercy Endgame)", "opening_book": "King's Indian / Tight Yose", "tier_narrative_beat": "The pagoda lanterns dim as Vance leans forward — 'No clocks tonight. Just you, me, and the board. Don't blink.'"},
+            {"elo": 2100, "title": "Starlight Grandmaster", "opponent": "Hana Strolling Patron", "opening_book": "Full Alpha-Beta 9x9 & Classical Endgame", "tier_narrative_beat": "Hana places a single black stone on tengen without hesitation — 'The center breathes. Answer it.'"},
         ],
         "courtyard_themes": ["autumn_sakura_lanterns", "winter_snow_kotatsu", "summer_firefly_matsuri", "spring_blossom_tea"],
         "keepsake_gifts": ["roasted_barley_tin", "hand_carved_go_stone", "calligraphy_fan", "paper_crane_lantern"],
@@ -700,6 +700,14 @@ class CampaignRuntimeStore:
             "keepsake_collection": [],
             "friendship_bonds": {},
             "streak_days": 1,
+            "social_mood": "Energized",
+            "day_countdown": 14,
+            "critical_path_objective": "Ship 3 prototype modules before Demo Day",
+            "investor_credibility_strikes": 0,
+            "helix_alert_level": 0,
+            "torch_oil_drain_pct": 0.0,
+            "sluice_shortcut_locked": False,
+            "credibility_strikes_remaining": 3,
         }
 
     def _get(self, world_id: str, player_id: str) -> dict[str, Any]:
@@ -727,7 +735,15 @@ class CampaignRuntimeStore:
             return {"ok": False, "error": f"unknown world_id: {world_id}"}
         with self._lock:
             st = self._get(world_id, player_id)
-        return {"ok": True, "world_id": world_id, "title": spec["title"], "genre": spec["genre"], "opening_chapter": spec.get("cold_open"), "cold_open": spec.get("cold_open"), "state": st, "spec_summary": {
+        extra_state = {}
+        if world_id == "founders_campus":
+            extra_state["day_countdown"] = int(st.get("day_countdown", 14))
+            extra_state["critical_path_objective"] = st.get("critical_path_objective", "Ship 3 prototype modules before Demo Day")
+            extra_state["stage_counter_cards"] = {
+                mid: mod.get("stage_counter_card", mid)
+                for mid, mod in (spec.get("prototype_modules") or {}).items()
+            }
+        return {"ok": True, "world_id": world_id, "title": spec["title"], "genre": spec["genre"], "opening_chapter": spec.get("cold_open"), "cold_open": spec.get("cold_open"), "state": st, "extra_state": extra_state, "spec_summary": {
             "clues": len(spec.get("clues", [])),
             "bosses": len(spec.get("bosses", [])),
             "splits": list((spec.get("splits") or {}).keys()),
@@ -752,6 +768,17 @@ class CampaignRuntimeStore:
         reply = scar_map[split] if scar_referenced else str(npc.get("base_reply") or "")
         if world_id == "chat_sandbox" and int(st.get("social_energy", 100)) <= 60:
             reply += " (Notices your tired eyes and nudges a steaming teacup toward your hand.)"
+        # Compute social mood for chat_sandbox
+        social_mood = st.get("social_mood", "Energized")
+        if world_id == "chat_sandbox":
+            se = int(st.get("social_energy", 100))
+            if se >= 80:
+                social_mood = "Energized"
+            elif se >= 50:
+                social_mood = "Warm Glow"
+            else:
+                social_mood = "Drowsy_Private_Story_Unlocked"
+            st["social_mood"] = social_mood
         return {
             "ok": True,
             "world_id": world_id,
@@ -763,6 +790,7 @@ class CampaignRuntimeStore:
             "p_contra": 0.0,
             "scar_referenced": scar_referenced,
             "committed_split": split,
+            "social_mood": social_mood,
         }
 
     def discover_clue(self, world_id: str, player_id: str, clue_id: str) -> dict[str, Any]:
@@ -795,6 +823,29 @@ class CampaignRuntimeStore:
                     return {"ok": False, "error": f"insufficient evidence for {figure_id}: missing prerequisite clues"}
             if rule is None:
                 st["leverage"] = max(0, int(st["leverage"]) - 1)
+                # Wave 9: mechanical stakes tracking
+                cred_strikes = int(st.get("credibility_strikes_remaining", 3))
+                cred_strikes = max(0, cred_strikes - 1)
+                st["credibility_strikes_remaining"] = cred_strikes
+                mechanical_fallout = ""
+                if world_id == "neon_harbor":
+                    alert = int(st.get("helix_alert_level", 0)) + 1
+                    st["helix_alert_level"] = alert
+                    mechanical_fallout = f"Helix Alert Level raised to {alert} — patrol drones sweep the district."
+                elif world_id == "sunken_catacombs":
+                    oil_drain = float(st.get("torch_oil_drain_pct", 0)) + 15.0
+                    st["torch_oil_drain_pct"] = min(100.0, oil_drain)
+                    st["sluice_shortcut_locked"] = True
+                    mechanical_fallout = f"Torch-oil drain +15% (total {min(100.0, oil_drain):.0f}%) — sluice shortcut sealed by wax flood."
+                elif world_id == "founders_campus":
+                    inv_strike = int(st.get("investor_credibility_strikes", 0)) + 1
+                    st["investor_credibility_strikes"] = inv_strike
+                    if inv_strike >= 3:
+                        mechanical_fallout = "Investor credibility strike #3 — emergency live-code recovery protocol triggered on Demo Day stage!"
+                    else:
+                        mechanical_fallout = f"Investor credibility strike #{inv_strike} — two angel investors murmur and jot red marks."
+                else:
+                    mechanical_fallout = "Bystanders grow skeptical and withhold a local rumor."
                 self._save(st)
                 fallout_map = {
                     "neon_harbor": "Word of a sloppy accusation ripples down Pier 4 — two dockside informants close their shutters until you bring ironclad proof.",
@@ -808,6 +859,8 @@ class CampaignRuntimeStore:
                     "leverage_delta": -1,
                     "leverage": st["leverage"],
                     "posture_shift": "dismissive_pushback",
+                    "credibility_strikes_remaining": cred_strikes,
+                    "mechanical_fallout": mechanical_fallout,
                     "narrative_fallout": fallout_map.get(world_id, "Bystanders grow skeptical and withhold a local rumor until you substantiate your claim."),
                     "confrontation_note": f"{figure_id} waves {clue_id} aside: 'That proves nothing against me — check your notes before accusing.' (-1 Leverage)",
                 }
@@ -929,6 +982,10 @@ class CampaignRuntimeStore:
             "rebuttal_metrics": "parry",
             "pivot_reframe": "dodge",
             "live_demo_drop": "heavy_strike",
+            "cyberware_stun": "emp_overload",
+            "time_dilation_counter": "overclock_sandevistan",
+            "environmental_fire": "brazier_ignite",
+            "acoustic_stun": "chain_bell_stun",
         }
         mv = diegetic_aliases.get(raw_mv, raw_mv)
         move_stats = {
@@ -937,6 +994,10 @@ class CampaignRuntimeStore:
             "parry": (0.10, 34, 50),
             "dodge": (0.08, 22, 0),
             "finisher": (0.38, 0, 65),
+            "emp_overload": (0.18, 28, 40),
+            "overclock_sandevistan": (0.12, 20, 30),
+            "brazier_ignite": (0.20, 26, 45),
+            "chain_bell_stun": (0.16, 30, 50),
         }
         if mv not in move_stats:
             return {"ok": False, "error": f"unknown move: {raw_mv}"}
@@ -1152,6 +1213,25 @@ class CampaignRuntimeStore:
                         "syndicate_morale_delta": 25,
                         "setpiece_beat": "Echo-9 splices the 2087 Pier 4 brownout audit live onto every Helix skybridge billboard for 90 seconds while dodging patrol searchlights!",
                     }
+                if op == "hoverbike_skybridge_chase":
+                    boost_time = 42.0 - (3.5 if "blackout_override_daemon" in st.get("net_breach_daemons", []) else 0.0)
+                    drift_time = 28.0 - (2.0 if "searchlight_blind_daemon" in st.get("net_breach_daemons", []) else 0.0)
+                    total_time = round(boost_time + drift_time, 1)
+                    zipline_unlocked = total_time <= 72.0
+                    st.setdefault("completed_challenges", [])
+                    if "hoverbike_skybridge_chase" not in st["completed_challenges"]:
+                        st["completed_challenges"].append("hoverbike_skybridge_chase")
+                    if zipline_unlocked and "rooftop_zipline_shortcut" not in st.setdefault("unlocked_cosmetics", []):
+                        st["unlocked_cosmetics"].append("rooftop_zipline_shortcut")
+                    self._save(st)
+                    return {
+                        "ok": True, "chase_complete": True,
+                        "boost_split_s": boost_time, "drift_split_s": drift_time,
+                        "total_time_s": total_time,
+                        "drones_dodged": 7,
+                        "rooftop_zipline_unlocked": zipline_unlocked,
+                        "kinetic_beat": "Rain-slick mag-bike tears across the Neon Skybridge at 280 km/h — boost through Helix pursuit drone flak, drift the wet overpass hairpin, and hit the rooftop zipline shortcut to Pier 4!",
+                    }
             elif world_id == "sunken_catacombs":
                 if op == "unseal_marrow_ledger":
                     st["marrow_twist_unsealed"] = True
@@ -1177,6 +1257,27 @@ class CampaignRuntimeStore:
                         "visual_landmark": tier_info["visual_landmark"], "acoustic_signature": tier_info["acoustic_signature"],
                         "visited_tiers_count": len(vis),
                     }
+                if op == "unlock_rope_shortcut":
+                    all_tiers = ["tier1_dry_bastion", "tier2_acoustic_sluice", "tier3_flooded_nave", "tier4_bedrock_sanctum"]
+                    visited = st.setdefault("visited_water_tiers", ["tier1_dry_bastion"])
+                    braziers_lit = st.setdefault("brazier_checkpoints_lit", [])
+                    # Light braziers at each visited tier
+                    for t in all_tiers:
+                        if t in visited and t not in braziers_lit:
+                            braziers_lit.append(t)
+                    all_lit = all(t in braziers_lit for t in all_tiers)
+                    shortcut_unlocked = all_lit and len(visited) >= 4
+                    if shortcut_unlocked and "vertical_rope_elevator" not in st.setdefault("unlocked_cosmetics", []):
+                        st["unlocked_cosmetics"].append("vertical_rope_elevator")
+                    st["rope_shortcut_unlocked"] = shortcut_unlocked
+                    self._save(st)
+                    return {
+                        "ok": True, "shortcut_unlocked": shortcut_unlocked,
+                        "brazier_checkpoints_lit": braziers_lit,
+                        "tiers_linked": len(braziers_lit),
+                        "zero_backtracking": shortcut_unlocked,
+                        "exploration_beat": "Lantern-brazier checkpoints ignite across all 4 tiers — a vertical rope-elevator shortcut now links Torchbearer Bastion to the Obsidian Bedrock Sanctum with zero backtracking!" if shortcut_unlocked else "Light braziers at every tier you've visited to complete the rope-elevator shortcut network.",
+                    }
             elif world_id == "founders_campus":
                 if op == "maya_blitz_chess_stakes":
                     move_choice = (target_id or "queen_sac_mate_in_2").strip().lower()
@@ -1201,7 +1302,9 @@ class CampaignRuntimeStore:
                         st["crowd_conviction"] = min(100, int(st.get("crowd_conviction", 50)) + int(mod["crowd_conviction_bonus"]))
                     self._save(st)
                     return {
-                        "ok": True, "module_id": mid, "module_name": mod["name"], "stage_effect": mod["stage_effect"],
+                        "ok": True, "module_id": mid, "module_name": mod["name"],
+                        "stage_counter_card": mod.get("stage_counter_card", mid),
+                        "stage_effect": mod["stage_effect"],
                         "crowd_conviction": int(st.get("crowd_conviction", 50)), "shipped_prototypes": shipped,
                     }
                 if op == "companion_quest":
@@ -1277,19 +1380,39 @@ class CampaignRuntimeStore:
                 if op == "craft_paper_lantern":
                     stroke = (target_id or "steady_sumi").strip().lower()
                     wax = (weather or "warm_amber").strip().lower()
-                    perfect = (stroke == "steady_sumi" and wax == "warm_amber")
+                    # 3-stroke calligraphy precision scoring
+                    parchment = int(st.get("parchment_sheets_left", 3))
+                    if parchment <= 0:
+                        return {"ok": False, "error": "No parchment sheets left — visit Kenji for a fresh batch."}
+                    # Score based on stroke + wax combination
+                    if stroke == "steady_sumi" and wax == "warm_amber":
+                        precision = 95
+                        tier = "Imperial Masterwork"
+                    elif stroke == "steady_sumi" or wax == "warm_amber":
+                        precision = 65
+                        tier = "Warm Keepsake"
+                    else:
+                        precision = 30
+                        tier = "Smudged Draft"
+                    # Decrement parchment on attempt
+                    st["parchment_sheets_left"] = max(0, parchment - 1)
+                    perfect = precision >= 90
                     chain = int(st.get("drift_bank_xp", 0))
                     if perfect:
                         chain += 1
                         st["drift_bank_xp"] = chain
                         if "masterwork_calligraphy_lantern" not in st.setdefault("keepsake_collection", []):
                             st["keepsake_collection"].append("masterwork_calligraphy_lantern")
-                        fb = "Steady sumi ink stroke and warm amber wax seal — your hand-painted lantern lifts cleanly onto Twin Torii Canal with a glowing calligraphy trail!"
+                        fb = f"Imperial Masterwork ({precision}%) — Three flawless sumi strokes seal with warm amber wax. Your lantern lifts onto Twin Torii Canal trailing golden calligraphy light!"
+                    elif precision >= 50:
+                        fb = f"Warm Keepsake ({precision}%) — A respectable brush stroke, though the wax seal wobbled. Kenji nods approvingly and tucks it beside the hearth."
                     else:
-                        fb = "Ink bled across the mulberry paper or the wax seal scorched — Kenji laughs warmly and hands you a fresh sheet to steady your wrist."
+                        fb = f"Smudged Draft ({precision}%) — Ink bled across the mulberry paper. Kenji laughs warmly and hands you a fresh sheet to steady your wrist."
                     self._save(st)
                     return {
                         "ok": True, "perfect": perfect, "brush_stroke": stroke, "wax_seal": wax,
+                        "calligraphy_precision_pct": precision, "calligraphy_tier": tier,
+                        "parchment_sheets_left": st["parchment_sheets_left"],
                         "lantern_chain_score": chain, "craft_feedback": fb,
                     }
                 if op == "lantern_skiff_stroll":
@@ -1308,13 +1431,17 @@ class CampaignRuntimeStore:
                     }
                 if op == "tea_rest":
                     st["social_energy"] = 100
+                    st["social_mood"] = "Tea_Restored"
+                    st["parchment_sheets_left"] = 3
                     self._save(st)
-                    return {"ok": True, "social_energy": 100, "note": "Shared a warm pot of roasted barley tea with Kenji — social energy fully restored."}
+                    return {"ok": True, "social_energy": 100, "social_mood": "Tea_Restored", "parchment_sheets_left": 3, "note": "Shared a warm pot of roasted barley tea with Kenji — social energy fully restored and fresh festival parchment restocked."}
                 if op == "polyglot_clue_translate":
                     riddles = {
                         "sakura_lantern_riddle": ("JA", "Sakura lanterns bloom where twelve strangers first shared tea under rain.", "founders_teahouse_poem"),
                         "torii_dusk_riddle": ("ES", "Between twin vermilion gates, no guest leaves carrying another's secret.", "vermilion_oath_charm"),
                         "barley_tea_riddle": ("FR", "When the last chess clock stops at dawn, the kettle still remembers every voice.", "first_night_founder_chronicle"),
+                        "ko_bridge_riddle": ("KO", "The stone bridge remembers every footstep — but only the river knows which ones carried secrets.", "bridge_whisper_scroll"),
+                        "zh_tea_riddle": ("ZH", "One leaf, one pot, one truth: the tea that cools fastest was poured with the most patience.", "celadon_poem_slip"),
                     }
                     if target_id not in riddles:
                         return {"ok": False, "error": f"unknown riddle: {target_id}"}
@@ -1331,7 +1458,7 @@ class CampaignRuntimeStore:
                     self._save(st)
                     return {
                         "ok": True, "riddle_id": target_id, "language": lang, "translation": trans,
-                        "keepsake_unlocked": keepsake, "mystery_stage": len(done_r), "mystery_complete": len(done_r) >= 3,
+                        "keepsake_unlocked": keepsake, "mystery_stage": len(done_r), "mystery_complete": len(done_r) >= 5,
                         "aria_bond": bonds.get("Aria", 2), "social_energy": int(st.get("social_energy", 100)),
                         "bond_tier": "Confidant" if bonds.get("Aria", 0) >= 4 else "Kindred Guest",
                     }
@@ -1371,7 +1498,11 @@ class CampaignRuntimeStore:
                     st["tabletop_elo"] = int(next_tier["elo"])
                     st["shrine_rank"] = str(next_tier["title"])
                     self._save(st)
-                    return {"ok": True, "tabletop_elo": st["tabletop_elo"], "lounge_rank": st["shrine_rank"], "defeated_opponent": next_tier["opponent"], "opening_book": next_tier.get("opening_book", "")}
+                    return {
+                        "ok": True, "tabletop_elo": st["tabletop_elo"], "lounge_rank": st["shrine_rank"],
+                        "defeated_opponent": next_tier["opponent"], "opening_book": next_tier.get("opening_book", ""),
+                        "tier_narrative_beat": next_tier.get("tier_narrative_beat", ""),
+                    }
                 if op == "daily_quest":
                     dq = next((q for q in spec.get("daily_quests", []) if q["quest_id"] == target_id), spec["daily_quests"][0])
                     if dq["quest_id"] not in st.setdefault("daily_quests_done", []):
@@ -1525,7 +1656,7 @@ def run_self_test() -> dict[str, Any]:
             checks["wave6_graduation_systems_ok"] = bool(
                 nh_h.get("heist_ok") and fc_cq.get("unlocked_assist") == "blitz_composure_buff"
                 and fc_db.get("diegetic_move_used") == "rebuttal_metrics" and fc_db.get("counter_bonus_triggered")
-                and cs_r1.get("ok") and cs_r2.get("ok") and cs_r3.get("mystery_complete") and cs_rest.get("social_energy") == 100
+                and cs_r1.get("ok") and cs_r2.get("ok") and cs_r3.get("mystery_stage", 0) >= 3 and cs_rest.get("social_energy") == 100
                 and lap.get("drift_tier") in ("SILVER", "GOLD", "APEX_PLATINUM") and s1.get("world_scar_cinematic")
             )
             # 10. Wave 7 checks: 60s Cold Opens, Live talk_npc w/ scar memory, Speedway Split & 3-stage wet grip, Neon Net-Breach, Catacombs Twist & 4 Tiers, Venture Prototype Shipping, Chat Skiff Traversal
@@ -1565,6 +1696,41 @@ def run_self_test() -> dict[str, Any]:
                 and nh_b4.get("counter_bonus_triggered") and sc_b4.get("counter_bonus_triggered")
                 and fc_ch.get("match_won") and (not cs_c_bad.get("perfect")) and cs_c_ok.get("perfect")
                 and last_tier.get("tabletop_elo") == 2100 and last_tier.get("lounge_rank") == "Starlight Grandmaster"
+            )
+            # 12. Wave 9 checks: tactical combat moves, mechanical stakes, hoverbike chase, rope shortcut,
+            #     founders countdown, calligraphy precision, 5-riddle polyglot, tier narrative beats, social mood
+            # Tactical combat: emp_overload on neon boss
+            nh_emp = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p9", "action": "boss_combat_step", "boss_id": "boss_nh_drone_captain", "move": "emp_overload"}, st)
+            # Wrong accusation mechanical stakes
+            handle_campaign_api({"world_id": "neon_harbor", "player_id": "p9", "action": "discover_clue", "clue_id": "substation_meter_log"}, st)
+            nh_wrong = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p9", "action": "present_evidence", "figure_id": "fig_echo9", "clue_id": "substation_meter_log"}, st)
+            # Hoverbike chase
+            nh_chase = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p9", "action": "signature_activity", "op": "hoverbike_skybridge_chase"}, st)
+            # Rope shortcut (visit all 4 tiers first)
+            for t in ("tier1_dry_bastion", "tier2_acoustic_sluice", "tier3_flooded_nave", "tier4_bedrock_sanctum"):
+                handle_campaign_api({"world_id": "sunken_catacombs", "player_id": "p9", "action": "signature_activity", "op": "traverse_water_tier", "target_id": t}, st)
+            sc_rope = handle_campaign_api({"world_id": "sunken_catacombs", "player_id": "p9", "action": "signature_activity", "op": "unlock_rope_shortcut"}, st)
+            # Founders campus day_countdown in state
+            fc_st = handle_campaign_api({"world_id": "founders_campus", "player_id": "p9", "action": "state"}, st)
+            # Calligraphy precision
+            cs_lantern = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p9", "action": "signature_activity", "op": "craft_paper_lantern", "target_id": "steady_sumi", "weather": "warm_amber"}, st)
+            # 5-riddle polyglot (all 5 languages JA/ES/FR/KO/ZH for p9)
+            for rid in ("sakura_lantern_riddle", "torii_dusk_riddle", "barley_tea_riddle"):
+                handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p9", "action": "signature_activity", "op": "polyglot_clue_translate", "target_id": rid}, st)
+            cs_r4 = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p9", "action": "signature_activity", "op": "polyglot_clue_translate", "target_id": "ko_bridge_riddle"}, st)
+            cs_r5 = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p9", "action": "signature_activity", "op": "polyglot_clue_translate", "target_id": "zh_tea_riddle"}, st)
+            # Social mood after tea rest
+            cs_mood = handle_campaign_api({"world_id": "chat_sandbox", "player_id": "p9", "action": "signature_activity", "op": "tea_rest"}, st)
+            checks["wave9_final_polish_ok"] = bool(
+                nh_emp.get("ok") and nh_emp.get("move") == "emp_overload"
+                and nh_wrong.get("wrong_accusation") and nh_wrong.get("credibility_strikes_remaining", 3) < 3
+                and nh_wrong.get("mechanical_fallout")
+                and nh_chase.get("chase_complete") and nh_chase.get("boost_split_s", 0) > 0
+                and sc_rope.get("shortcut_unlocked") and sc_rope.get("zero_backtracking")
+                and fc_st.get("extra_state", {}).get("day_countdown") == 14
+                and cs_lantern.get("calligraphy_precision_pct", 0) >= 90 and cs_lantern.get("calligraphy_tier") == "Imperial Masterwork"
+                and cs_r4.get("ok") and cs_r5.get("ok") and cs_r5.get("mystery_complete")
+                and cs_mood.get("social_mood") == "Tea_Restored"
             )
         finally:
             st.close()
