@@ -231,6 +231,20 @@ fn main() -> ExitCode {
                         .map_err(|e| format!("open /dev/vda failed: {e}"))?;
                     let vda_fd = vda.as_raw_fd();
 
+                    // Wave L-5: Best-effort in-guest warm-up right before golden Firecracker snapshot
+                    // capture so the guest kernel's fork/exec slabs and /bin/busybox ELF page cache
+                    // pages are already hot & resident inside the frozen snapshot.
+                    let _ = std::process::Command::new("/bin/busybox")
+                        .arg("echo").arg("warm")
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+                    let _ = std::process::Command::new("/bin/busybox")
+                        .arg("ls").arg("/")
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .status();
+
                     // Signal host that PID 1 + /dev/vda are ready so the golden snapshot can be captured.
                     emit_pid1(&format!(
                         "{} pid={}",

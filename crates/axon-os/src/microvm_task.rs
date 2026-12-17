@@ -139,7 +139,7 @@ pub fn resolve_axond_binary() -> Option<PathBuf> {
         musl_candidates.push(root.join("target/x86_64-unknown-linux-musl/release/axond"));
     }
     if let Some(p) = musl_candidates.into_iter().find(|p| p.is_file()) {
-        return Some(p);
+        return Some(fs::canonicalize(&p).unwrap_or(p));
     }
     if let Ok(cur) = std::env::current_exe() {
         if cur.file_name().and_then(|n| n.to_str()) == Some("axond") && cur.is_file() {
