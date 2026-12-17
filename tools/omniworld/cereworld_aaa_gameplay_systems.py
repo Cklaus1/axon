@@ -1124,21 +1124,22 @@ export function initAaaGameplaySystems(ctx){
   eventBeacon.userData.isUtilitySurface = true;
   aaa3dGroup.add(eventBeacon);
 
-  // #12 P12 Diegetic Active Quest Beacon (golden ring + light beam + spinning diamond)
+  // #12 P12 Diegetic Active Quest Beacon — sleek subtle halo, no harsh flat fill.
+  // S106 polish: low-opacity additive ring + faint beam + small octahedron.
   const questBeacon = new THREE.Group();
   const qbRing = new THREE.Mesh(
-    new THREE.RingGeometry(0.45, 1.35, 28),
-    new THREE.MeshBasicMaterial({ color: 0xfacc15, transparent: true, opacity: 0.55, side: THREE.DoubleSide, depthWrite: false })
+    new THREE.RingGeometry(0.68, 0.78, 32),
+    new THREE.MeshBasicMaterial({ color: 0xfacc15, transparent: true, opacity: 0.22, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
   );
   qbRing.rotation.x = -Math.PI / 2;
   qbRing.position.y = 0.06;
   const qbBeam = new THREE.Mesh(
     new THREE.CylinderGeometry(0.10, 0.24, 1.8, 12, 1, true),
-    new THREE.MeshBasicMaterial({ color: 0xfde68a, transparent: true, opacity: 0.08, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
+    new THREE.MeshBasicMaterial({ color: 0xfde68a, transparent: true, opacity: 0.04, side: THREE.DoubleSide, blending: THREE.AdditiveBlending, depthWrite: false })
   );
   qbBeam.position.y = 0.9;
   const qbDiamond = new THREE.Mesh(
-    new THREE.OctahedronGeometry(0.26, 0),
+    new THREE.OctahedronGeometry(0.14, 0),
     new THREE.MeshStandardMaterial({ color: 0xfacc15, emissive: 0xf59e0b, emissiveIntensity: 0.9, roughness: 0.25, metalness: 0.4 })
   );
   qbDiamond.position.y = 2.15;

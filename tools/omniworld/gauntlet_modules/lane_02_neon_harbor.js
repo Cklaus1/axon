@@ -344,16 +344,21 @@ if (G.worldId === 'neon_harbor') {
   scene.add(skylineRing);
 
   // ---- 8. BATCHED PUDDLES (22 puddles -> 1 InstancedMesh) ----
+  // S106 fix: harsh white z-fighting street puddles -> subtle reflective water.
+  // Lower opacity + polygon offset eliminates z-fighting with the ground plane.
   const puddleGeo = new THREE.CircleGeometry(4.5, 32);
   const puddleMat = new THREE.MeshStandardMaterial({
-    color: 0xffffff,
-    metalness: 0.98,
-    roughness: 0.05,
-    envMapIntensity: 6.0,
-    emissive: 0x0a1a26,
-    emissiveIntensity: 0.9,
+    color: 0x0b1628,
+    metalness: 0.85,
+    roughness: 0.12,
+    envMapIntensity: 1.4,
+    emissive: 0x0c2438,
+    emissiveIntensity: 0.45,
     transparent: true,
-    opacity: 0.96
+    opacity: 0.52,
+    polygonOffset: true,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -2
   });
   const puddleInst = new THREE.InstancedMesh(puddleGeo, puddleMat, 22);
   puddleInst.name = 'gauntlet_water_puddles_inst';
@@ -365,7 +370,7 @@ if (G.worldId === 'neon_harbor') {
     const r = 10 + Math.random() * 26;
     const px = Math.cos(a) * r;
     const pz = Math.sin(a) * r;
-    const py = (G.groundHeightAt ? G.groundHeightAt(px, pz) : 0) + 0.01;
+    const py = (G.groundHeightAt ? G.groundHeightAt(px, pz) : 0) + 0.03;
     puddleDummy.position.set(px, py, pz);
     puddleDummy.rotation.set(-Math.PI / 2, 0, 0);
     puddleDummy.scale.set(0.6 + Math.random() * 0.9, 0.6 + Math.random() * 0.9, 1);
