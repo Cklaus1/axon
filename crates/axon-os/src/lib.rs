@@ -23,6 +23,7 @@ pub mod killchan;
 pub mod latch;
 pub mod ledger;
 pub mod manifest;
+pub mod microvm_task;
 pub mod model_svc;
 pub mod monitor;
 pub mod pod;

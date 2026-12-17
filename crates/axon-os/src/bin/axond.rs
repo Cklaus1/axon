@@ -53,6 +53,8 @@ fn main() -> ExitCode {
     let mut pid1_mode = false;
     let mut pid1_simulate = false;
     let mut pid1_smoke = false;
+    let mut pid1_exec = false;
+    let mut task_file: Option<PathBuf> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -97,6 +99,16 @@ fn main() -> ExitCode {
             }
             "--smoke" => {
                 pid1_smoke = true;
+            }
+            "--pid1-exec" => {
+                pid1_mode = true;
+                pid1_exec = true;
+            }
+            "--task-file" => {
+                i += 1;
+                if i < args.len() {
+                    task_file = Some(PathBuf::from(&args[i]));
+                }
             }
             _ => {}
         }
@@ -155,7 +167,7 @@ fn main() -> ExitCode {
             }
         };
 
-        let sim = pid1_simulate || (pid1_smoke && !is_real_pid1);
+        let sim = pid1_simulate || ((pid1_smoke || pid1_exec) && !is_real_pid1);
         let receipt = match axon_os::ab_boot::boot_pid1_plan(
             sim,
             None,
@@ -170,6 +182,71 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+
+        if pid1_exec {
+            let payload_path = task_file.unwrap_or_else(|| PathBuf::from("/etc/axon_task.json"));
+            let exec_res = (|| -> Result<axon_os::microvm_task::GuestTaskResult, String> {
+                let raw = std::fs::read(&payload_path)
+                    .map_err(|e| format!("read {}: {e}", payload_path.display()))?;
+                let payload: axon_os::microvm_task::GuestTaskPayload =
+                    serde_json::from_slice(&raw).map_err(|e| format!("parse task json: {e}"))?;
+                let mut cmd = std::process::Command::new(&payload.program);
+                cmd.args(&payload.args)
+                    .current_dir(&payload.cwd)
+                    .env_clear()
+                    .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                #[cfg(target_os = "linux")]
+                {
+                    use std::os::unix::process::CommandExt;
+                    unsafe {
+                        cmd.pre_exec(|| {
+                            if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            Ok(())
+                        });
+                    }
+                }
+                let out = cmd
+                    .output()
+                    .map_err(|e| format!("exec `{}` failed: {e}", payload.program))?;
+                let max_raw = 320usize;
+                let out_slice = &out.stdout[..out.stdout.len().min(max_raw)];
+                let err_slice = &out.stderr[..out.stderr.len().min(max_raw)];
+                Ok(axon_os::microvm_task::GuestTaskResult {
+                    exit_code: out.status.code(),
+                    stdout_hex: axon_os::microvm_task::hex_encode(out_slice),
+                    stderr_hex: axon_os::microvm_task::hex_encode(err_slice),
+                })
+            })();
+            let result_obj = match exec_res {
+                Ok(r) => r,
+                Err(e) => axon_os::microvm_task::GuestTaskResult {
+                    exit_code: Some(127),
+                    stdout_hex: String::new(),
+                    stderr_hex: axon_os::microvm_task::hex_encode(
+                        &e.as_bytes()[..e.len().min(320)],
+                    ),
+                },
+            };
+            let line = format!(
+                "{}{}",
+                axon_os::microvm_task::VM_TASK_RESULT_MARKER,
+                serde_json::to_string(&result_obj).unwrap_or_default()
+            );
+            emit_pid1(&line);
+            if is_real_pid1 {
+                let _ = axon_os::ab_boot::poweroff_if_pid1();
+            }
+            return if result_obj.exit_code == Some(0) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
         let ab_state = if is_real_pid1 {
             PathBuf::from("/run/axon_boot_state.json")
         } else {
