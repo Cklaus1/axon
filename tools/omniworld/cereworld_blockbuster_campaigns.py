@@ -39,7 +39,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
         "cold_open": {
             "title": "Chapter I Opening: Pier 4 Before the Fog",
             "opening_hook": "Rain mist settles across Pier 4 as you walk past steaming ramen stalls and glowing neon docks. When the sodium lamps dim fourteen minutes before the salt-fog arrives, Kuro sets a warm bowl beside a scorched relay fuse and lets you explore the pier at your own pace before deciding how to investigate.",
-            "pacing_note": "Unhurried 4-District Cyberpunk Campaign (22-28 hrs across Pier 4, Sub-Level Neon Arcade, Skybridge Relay, and Helix Harbor Grid Spire).",
+            "pacing_note": "16-20 hr 4-District Cyberpunk Campaign across Pier 4, Sub-Level Neon Arcade, Skybridge Relay, and Helix Harbor Grid Spire.",
             "immediate_action": "Stroll Pier 4, talk with Kuro and Dr. Sera at your own rhythm, and inspect the Substation-4 relay.",
         },
         "npc_voices": {
@@ -123,6 +123,15 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "callout": "Cyan wing-arcs can be deflected cleanly; twin-rotor barrages sweep wide across the wet planks.",
             },
             {
+                "boss_id": "boss_nh_black_ice_hound", "name": "Black-ICE Stalker Hound", "level": 28, "max_hp": 710, "stagger_max": 115, "phases": 2,
+                "telegraph_tell": "Neural-spike optic array flares magenta across the wet market before pounce",
+                "phase2_tell": "Split-pack hologram lunge flanks from rain-slick shipping crates",
+                "phase_transition_callout": "Sub-level streetlights short out as the Stalker Hound splits into twin magenta optic silhouettes!",
+                "counter_move": "emp_overload", "phase2_counter_move": "dodge", "resist_move": "light_combo",
+                "counter_mult": 1.65, "counter_hit_stop_ms": 60, "counter_effect": "OPTIC_FRY",
+                "callout": "Discharge EMP Overload into the optic charge, then evade the split-pack hologram lunge.",
+            },
+            {
                 "boss_id": "boss_nh_chrome_ripper", "name": "Sub-Level Chrome Ripper", "level": 32, "max_hp": 840, "stagger_max": 125, "phases": 2,
                 "telegraph_tell": "Hydraulic mantis-blades spark neon crimson along wet arcade glass before blink-dash",
                 "phase2_tell": "Optical-camo flicker shifts behind arcade cabinets before overhead cleave",
@@ -141,6 +150,15 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "callout": "Slip under the kinetic rail lunge, then meet the electrified tether steel-on-steel to sever it.",
             },
             {
+                "boss_id": "boss_nh_syndicate_ronin", "name": "Helix Black-Market Ronin", "level": 68, "max_hp": 1820, "stagger_max": 180, "phases": 2,
+                "telegraph_tell": "Thermal mono-katana hisses in falling rain 0.35s before iai flash-step",
+                "phase2_tell": "Sandevistan afterimage triples across the upper rooftop helipad",
+                "phase_transition_callout": "Raindrops freeze mid-air as the Ronin triggers full Sandevistan time-dilation across the neon helipad!",
+                "counter_move": "overclock_sandevistan", "phase2_counter_move": "parry", "resist_move": "light_combo",
+                "counter_mult": 1.95, "counter_hit_stop_ms": 85, "counter_effect": "BLADE_LOCK",
+                "callout": "Match the flash-step with Sandevistan Overclock, then deflect the thermal mono-blade cleanly.",
+            },
+            {
                 "boss_id": "boss_nh_korrath_overlord", "name": "Korrath Kuro-Net Overlord", "level": 90, "max_hp": 2650, "stagger_max": 220, "phases": 3,
                 "telegraph_tell": "Reactor chest vents violet plasma before blackout shock-slam",
                 "phase2_tell": "Holographic decoy clones flank from upper neon gantries",
@@ -157,7 +175,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
         "cold_open": {
             "title": "Chapter I Opening: First Watch at the Torchbearer Bastion",
             "opening_hook": "Lantern smoke drifts across dry carved sandstone as scouts haul salvage carts out of the lower sluice. Before the tide ever rises, you walk the camp, trade dry humor with the Ash Peddler, examine the cracked Year 540 masonry with Vesper, and choose your descent route into the four subterranean tiers.",
-            "pacing_note": "Unhurried 4-Tier Dark Fantasy Delve (22-28 hrs across Torchbearer Bastion, Bronze Acoustic Sluice, Bioluminescent Flooded Nave, and Obsidian Bedrock Sanctum).",
+            "pacing_note": "16-20 hr 4-Tier Dark Fantasy Delve across Torchbearer Bastion, Bronze Acoustic Sluice, Bioluminescent Flooded Nave, and Obsidian Bedrock Sanctum.",
             "immediate_action": "Explore the Torchbearer Bastion, speak with Vesper and the Ash Peddler, and prepare lanterns for the descent.",
         },
         "water_tiers": {
@@ -254,6 +272,15 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "callout": "Slip the sweeping sonic slam, then crack the exposed bronze resonator core.",
             },
             {
+                "boss_id": "boss_sc_salt_wraith", "name": "Salt-Ash Reliquary Wraith", "level": 44, "max_hp": 1240, "stagger_max": 145, "phases": 2,
+                "telegraph_tell": "Pale salt-dust coils around drowned pews before blinding ash-reap",
+                "phase2_tell": "Brazier flames shrink as wraith-tethered lanterns darken the nave",
+                "phase_transition_callout": "Cold salt-ash gusts snuff the outer nave torches — ignite the central brazier to burn away the mist!",
+                "counter_move": "brazier_ignite", "phase2_counter_move": "parry", "resist_move": "light_combo",
+                "counter_mult": 1.78, "counter_hit_stop_ms": 72, "counter_effect": "ASH_PURGE",
+                "callout": "Ignite the salt-brazier to disperse the shroud, then deflect the scythe return.",
+            },
+            {
                 "boss_id": "boss_sc_bell_bearer", "name": "Bell-Bearer Warden", "level": 56, "max_hp": 1480, "stagger_max": 160, "phases": 2,
                 "telegraph_tell": "Iron clapper draws back with a low bronze hum 0.55s before shockwave toll",
                 "phase2_tell": "Double-toll resonance cracks wet stonework around the altar",
@@ -261,6 +288,15 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "counter_move": "parry", "phase2_counter_move": "dodge", "resist_move": "light_combo",
                 "counter_mult": 1.85, "counter_hit_stop_ms": 80, "counter_effect": "RESONANCE_MUTE",
                 "callout": "Meet the single bronze clapper head-on, then slip through the expanding flooded shockwave.",
+            },
+            {
+                "boss_id": "boss_sc_wax_seraph", "name": "Molten-Wax Choir Seraph", "level": 72, "max_hp": 2100, "stagger_max": 195, "phases": 2,
+                "telegraph_tell": "Amber wax wings harden over the chain-censers before resonant dive",
+                "phase2_tell": "Choir chains rattle across the obsidian floor in triple cadence",
+                "phase_transition_callout": "Suspended iron chain-bells shudder across the sanctum — strike the anchor chain to shatter the Seraph's hymn!",
+                "counter_move": "chain_bell_stun", "phase2_counter_move": "dodge", "resist_move": "light_combo",
+                "counter_mult": 1.98, "counter_hit_stop_ms": 88, "counter_effect": "HYMN_SHATTER",
+                "callout": "Trigger Chain-Bell Stun as the wings lock, then slip through the molten wax dive.",
             },
             {
                 "boss_id": "boss_sc_drowned_lich", "name": "Drowned Leviathan Lich", "level": 94, "max_hp": 2900, "stagger_max": 230, "phases": 3,
@@ -279,7 +315,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
         "cold_open": {
             "title": "Chapter I Opening: Morning Light on Waterfront Plaza",
             "opening_hook": "Sunlight glints off the harbor sails as builders set up prototype tables across the Waterfront Plaza and Library Atrium. Take your time grabbing espresso with Devon, playing an unhurried opening game of waterfront chess with Maya Chen, and choosing which live product features to ship as Demo Day approaches over four full chapters.",
-            "pacing_note": "Unhurried 4-Chapter Social-Strategy RPG (18-25 hrs across Waterfront Plaza, Computing Wings Labs, Playbook Library Atrium, and Glass Tower Amphitheater).",
+            "pacing_note": "12-15 hr 14-Day Demo Day Countdown RPG across Waterfront Plaza, Computing Wings Labs, Playbook Library Atrium, and Glass Tower Amphitheater.",
             "immediate_action": "Walk the Waterfront Plaza, bond with your co-founders, build live prototype modules, and investigate the Slide Syndicate's shadow term sheet.",
         },
         "prototype_modules": {
@@ -549,10 +585,10 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
         "title": "Friends Lounge: Starlight Lantern Circle",
         "genre": "cozy_polyglot_social",
         "cold_open": {
-            "title": "Evening Arrival Under the Sakura Lanterns",
-            "opening_hook": "Warm amber lanterns reflect softly off the canal beneath the ancient sakura tree as rain taps gently on cedar eaves. Unwind at your own pace — pole a lantern skiff through Twin Torii Canal, hand-paint a calligraphy paper lantern with real brush-and-wax craft, share a private hearthside memory with Aria, or climb the full 6-tier Chess & 9x9 Go ladder.",
-            "pacing_note": "Unhurried Cozy Social & Tabletop Sanctuary (evening-to-dawn lantern rituals, tactile calligraphy craft, 6-tier Elo Chess/Go ladder, 3-riddle polyglot mystery, and irreversible festival charter).",
-            "immediate_action": "Pole a lantern skiff along the canal, craft a calligraphy paper lantern, or sit across from Vance and Hana at the tabletop terrace.",
+            "title": "Dusk-to-Midnight Covenant Under the Sakura Lanterns",
+            "opening_hook": "Warm amber lanterns reflect softly off the canal as Kuroda Holdings posts a midnight lease-eviction notice on the Starlight Courtyard gate. You have from dusk until the midnight bell to decode all five multilingual Founders' Covenant seals (JA/ES/FR/KO/ZH), craft masterwork lanterns along Twin Torii Canal, climb the 6-tier Chess & 9x9 Go circle, and decide the courtyard's irreversible fate.",
+            "pacing_note": "Heartfelt Dusk-to-Midnight Social, Craft & Tabletop Mystery (Midnight Lease Covenant arc across 5 languages, 3-stroke calligraphy craft, 6-tier Elo Chess/Go ladder, and irreversible character-stakes split).",
+            "immediate_action": "Pole a cedar lantern skiff through Twin Torii Canal, decode the first Founders' Covenant seal, and speak with Aria, Vance, Hana, and Kenji before midnight.",
         },
         "skiff_waypoints": {
             "twin_torii_canal": {"name": "Twin Torii Lantern Canal", "activity": "Pole a hand-carved cedar skiff under twin vermilion arches and float a calligraphy paper lantern onto the water.", "acoustic_layer": "Gentle wooden oar lap and distant wind-chimes"},
@@ -599,14 +635,14 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
         },
         "splits": {
             "path_a_open_night_market": {
-                "label": "Open Starlight Courtyard to the Public Night Market",
-                "scar_summary": "Vibrant 8-language trade stalls and traveling keepsake merchants flood the pier forever — permanently sacrificing Aria's quiet midnight piano hours and driving Vance's chessboard up to the secluded pagoda terrace.",
-                "world_delta": {"courtyard_mood": "public_market", "language_buzz": 8, "acoustic_nights": 0, "aria_midnight_piano": "sacrificed_for_festival"},
+                "label": "Open Starlight Courtyard to the Public Night Market (Buy Out Kuroda's Lease)",
+                "scar_summary": "Market stall revenue pays off Kuroda Holdings and turns the pier into a vibrant 8-language festival forever — BUT Vance silently packs his brass chess clock and leaves the courtyard permanently, unable to bear the market din, while Aria gives up her quiet midnight piano hours.",
+                "world_delta": {"courtyard_mood": "public_market", "language_buzz": 8, "acoustic_nights": 0, "vance_departed": True, "lease_saved_via": "night_market_revenue"},
             },
             "path_b_intimate_sanctuary": {
-                "label": "Keep Starlight Circle an Intimate Fireside Sanctuary",
-                "scar_summary": "Aria's private midnight piano sessions and unhurried fireside confidences survive untouched forever — permanently forfeiting the traveling night-market merchants, street performers, and rare trade keepsakes.",
-                "world_delta": {"courtyard_mood": "fireside_sanctuary", "language_buzz": 0, "acoustic_nights": 365, "market_keepsake_trade": "forfeited_permanently"},
+                "label": "Invoke the 5-Language Founders' Covenant Charter (Preserve the Sanctuary)",
+                "scar_summary": "Presenting the decoded five-language Founders' Covenant blocks Kuroda Holdings legally and preserves Vance & Aria's quiet hearth untouched forever — BUT Kenji's lifelong dream of expanding his traveling tea-stall empire collapses as the pier stays closed to commercial merchants.",
+                "world_delta": {"courtyard_mood": "fireside_sanctuary", "language_buzz": 0, "acoustic_nights": 365, "kenji_expansion_lost": True, "lease_saved_via": "founders_covenant_charter"},
             },
         },
         "ladder_tiers": [
@@ -738,7 +774,14 @@ class CampaignRuntimeStore:
         extra_state = {}
         if world_id == "founders_campus":
             extra_state["day_countdown"] = int(st.get("day_countdown", 14))
+            extra_state["credibility_strikes_remaining"] = int(st.get("credibility_strikes_remaining", 3))
             extra_state["critical_path_objective"] = st.get("critical_path_objective", "Ship 3 prototype modules before Demo Day")
+            extra_state["day_lighting_mood"] = [
+                "Day 1-4: Morning Harbor Mist & Espresso Glow",
+                "Day 5-8: Computing Wings Late-Night Neon & Code Glow",
+                "Day 9-11: Golden Sunset Reckoning Over Waterfront Pier",
+                "Day 12-14: Spotlight Demo Day Amphitheater",
+            ]
             extra_state["stage_counter_cards"] = {
                 mid: mod.get("stage_counter_card", mid)
                 for mid, mod in (spec.get("prototype_modules") or {}).items()
@@ -1190,6 +1233,9 @@ class CampaignRuntimeStore:
                     daemons = st.setdefault("net_breach_daemons", [])
                     if solved and hit[1] not in daemons:
                         daemons.append(hit[1])
+                    if solved and int(st.get("helix_alert_level", 0)) > 0:
+                        st["helix_alert_level"] = max(0, int(st.get("helix_alert_level", 0)) - 1)
+                    if solved:
                         self._save(st)
                     return {
                         "ok": True,
@@ -1200,6 +1246,7 @@ class CampaignRuntimeStore:
                         "daemon_uploaded": hit[1] if solved else "",
                         "unlocked_intel": hit[2] if solved else "",
                         "adaptive_music_shift": hit[3] if solved else "ice_alarm_pulse",
+                        "helix_alert_level": int(st.get("helix_alert_level", 0)),
                         "daemons_total": len(daemons),
                         "tactical_effect": hit[4] if solved else "ICE trace snapped shut — match the 3-node hex sequence before trace hits 0.",
                     }
@@ -1276,9 +1323,22 @@ class CampaignRuntimeStore:
                         "brazier_checkpoints_lit": braziers_lit,
                         "tiers_linked": len(braziers_lit),
                         "zero_backtracking": shortcut_unlocked,
-                        "exploration_beat": "Lantern-brazier checkpoints ignite across all 4 tiers — a vertical rope-elevator shortcut now links Torchbearer Bastion to the Obsidian Bedrock Sanctum with zero backtracking!" if shortcut_unlocked else "Light braziers at every tier you've visited to complete the rope-elevator shortcut network.",
+                        "earned_after_first_descent": True,
+                        "exploration_beat": "Only after surviving each tier's dark first descent and defeating its guardian do the Lantern-Brazier checkpoints drop the iron Rope-Elevator Shortcut linking Torchbearer Bastion to Obsidian Bedrock Sanctum!" if shortcut_unlocked else "Survive the dark descent and defeat each tier's guardian before unlocking its rope-elevator shortcut.",
                     }
             elif world_id == "founders_campus":
+                if op == "live_user_testimonial_recovery":
+                    cur_s = int(st.get("credibility_strikes_remaining", 3))
+                    new_s = min(3, cur_s + 1)
+                    st["credibility_strikes_remaining"] = new_s
+                    st["crowd_conviction"] = min(100, int(st.get("crowd_conviction", 50)) + 10)
+                    self._save(st)
+                    return {
+                        "ok": True,
+                        "credibility_strikes_remaining": new_s,
+                        "crowd_conviction": int(st.get("crowd_conviction", 50)),
+                        "recovery_beat": "A real beta customer from Computing Wings steps up to the mic with live production receipts — restoring +1 Investor Credibility Strike and silencing the Slide Syndicate's whisper campaign!",
+                    }
                 if op == "maya_blitz_chess_stakes":
                     move_choice = (target_id or "queen_sac_mate_in_2").strip().lower()
                     won = move_choice in ("queen_sac_mate_in_2", "knight_fork_endgame")
@@ -1459,6 +1519,8 @@ class CampaignRuntimeStore:
                     return {
                         "ok": True, "riddle_id": target_id, "language": lang, "translation": trans,
                         "keepsake_unlocked": keepsake, "mystery_stage": len(done_r), "mystery_complete": len(done_r) >= 5,
+                        "covenant_charter_assembled": "founders_covenant_charter" if len(done_r) >= 5 else "",
+                        "midnight_lease_arc": "All 5 multilingual Founders' Covenant seals decoded before the midnight bell — you now hold legal proof to challenge Kuroda Holdings' eviction notice!" if len(done_r) >= 5 else f"Seal {len(done_r)}/5 decoded before Kuroda Holdings' midnight lease deadline.",
                         "aria_bond": bonds.get("Aria", 2), "social_energy": int(st.get("social_energy", 100)),
                         "bond_tier": "Confidant" if bonds.get("Aria", 0) >= 4 else "Kindred Guest",
                     }
@@ -1731,6 +1793,23 @@ def run_self_test() -> dict[str, Any]:
                 and cs_lantern.get("calligraphy_precision_pct", 0) >= 90 and cs_lantern.get("calligraphy_tier") == "Imperial Masterwork"
                 and cs_r4.get("ok") and cs_r5.get("ok") and cs_r5.get("mystery_complete")
                 and cs_mood.get("social_mood") == "Tea_Restored"
+            )
+            # 13. Wave 10 checks: consistent pacing notes, 6 bosses in Neon & Catacombs, alert recovery via Net-Breach, Venture credibility recovery & lighting mood, Chat Midnight Lease Covenant
+            nh_clear = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p9", "action": "signature_activity", "op": "net_breach_puzzle", "target_id": "0x7A-0xE4-0x19"}, st)
+            nh_b6 = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p10", "action": "boss_combat_step", "boss_id": "boss_nh_syndicate_ronin", "move": "overclock_sandevistan"}, st)
+            sc_b6 = handle_campaign_api({"world_id": "sunken_catacombs", "player_id": "p10", "action": "boss_combat_step", "boss_id": "boss_sc_wax_seraph", "move": "chain_bell_stun"}, st)
+            fc_rec = handle_campaign_api({"world_id": "founders_campus", "player_id": "p10", "action": "signature_activity", "op": "live_user_testimonial_recovery"}, st)
+            checks["wave10_consistency_depth_ok"] = bool(
+                len(CAMPAIGN_WORLD_SPECS["neon_harbor"]["bosses"]) == 6
+                and len(CAMPAIGN_WORLD_SPECS["sunken_catacombs"]["bosses"]) == 6
+                and "16-20 hr" in CAMPAIGN_WORLD_SPECS["neon_harbor"]["cold_open"]["pacing_note"]
+                and "16-20 hr" in CAMPAIGN_WORLD_SPECS["sunken_catacombs"]["cold_open"]["pacing_note"]
+                and "12-15 hr" in CAMPAIGN_WORLD_SPECS["founders_campus"]["cold_open"]["pacing_note"]
+                and nh_clear.get("helix_alert_level") == 0
+                and nh_b6.get("counter_bonus_triggered") and sc_b6.get("counter_bonus_triggered")
+                and fc_rec.get("ok") and fc_rec.get("credibility_strikes_remaining") == 3
+                and len(fc_st.get("extra_state", {}).get("day_lighting_mood") or []) == 4
+                and cs_r5.get("covenant_charter_assembled") == "founders_covenant_charter"
             )
         finally:
             st.close()
