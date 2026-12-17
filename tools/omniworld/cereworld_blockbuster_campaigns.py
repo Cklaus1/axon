@@ -117,7 +117,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
         "endgame_title": "Helix Harbor Grid Tower Climax",
         "bosses": [
             {
-                "boss_id": "boss_nh_drone_captain", "name": "Helix Arc-Drone Captain", "level": 18, "max_hp": 520, "stagger_max": 100, "phases": 2, "timing_window_ms": 230, "audio_telegraph_cue": "High-voltage capacitor whine pitches up 400Hz right before release — audible even in heavy neon rain.",
+                "boss_id": "boss_nh_drone_captain", "name": "Helix Arc-Drone Captain", "level": 18, "max_hp": 520, "stagger_max": 100, "phases": 2, "timing_window_ms": 340, "audio_telegraph_cue": "Twin rotor blades pitch-shift sharply as cyan arc-capacitors crackle over wet pier planks.",
                 "telegraph_tell": "Capacitor wings flare cyan 0.45s before rain-puddle EMP sweep",
                 "phase2_tell": "Overclocked twin-rotor barrage across wet pier planks",
                 "phase_transition_callout": "Armor plates shear away in sparks as twin shock-rotors whine to a high-pitched hum across the wet planks.",
@@ -126,7 +126,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "callout": "Cyan wing-arcs can be deflected cleanly; twin-rotor barrages sweep wide across the wet planks.",
             },
             {
-                "boss_id": "boss_nh_black_ice_hound", "name": "Black-ICE Stalker Hound", "level": 28, "max_hp": 710, "stagger_max": 115, "phases": 2, "timing_window_ms": 215, "audio_telegraph_cue": "3D Spatial Audio Cue: Sub-bass bronze resonance & hissing cistern steam cue the exact deflect/evade beat in the dark.",
+                "boss_id": "boss_nh_black_ice_hound", "name": "Black-ICE Stalker Hound", "level": 28, "max_hp": 710, "stagger_max": 115, "phases": 2, "timing_window_ms": 315, "audio_telegraph_cue": "Rapid triple servo-click and distorted optical target ping echo off wet shipping crates before the pounce.",
                 "telegraph_tell": "Neural-spike optic array flares magenta across the wet market before pounce",
                 "phase2_tell": "Split-pack hologram lunge flanks from rain-slick shipping crates",
                 "phase_transition_callout": "Sub-level streetlights short out as the Stalker Hound splits into twin magenta optic silhouettes!",
@@ -135,7 +135,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "callout": "Discharge EMP Overload into the optic charge, then evade the split-pack hologram lunge.",
             },
             {
-                "boss_id": "boss_nh_chrome_ripper", "name": "Sub-Level Chrome Ripper", "level": 32, "max_hp": 840, "stagger_max": 125, "phases": 2, "timing_window_ms": 200, "audio_telegraph_cue": "Auditorium mic-feedback chime & crowd hush signal the 180ms live rebuttal timing window.",
+                "boss_id": "boss_nh_chrome_ripper", "name": "Sub-Level Chrome Ripper", "level": 32, "max_hp": 840, "stagger_max": 125, "phases": 2, "timing_window_ms": 290, "audio_telegraph_cue": "Hydraulic mantis-blade unsheathe whine and shattering arcade cabinet glass cue the blink-dash flank.",
                 "telegraph_tell": "Hydraulic mantis-blades spark neon crimson along wet arcade glass before blink-dash",
                 "phase2_tell": "Optical-camo flicker shifts behind arcade cabinets before overhead cleave",
                 "phase_transition_callout": "Arcade cabinet glass shatters in crimson sparks as the Ripper triggers optical-camo flicker across the rain-slick sub-level!",
@@ -144,7 +144,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "callout": "Slip past the crimson blink-dash, then shatter the destabilized optical-camo frame.",
             },
             {
-                "boss_id": "boss_nh_skybridge_enforcer", "name": "Skybridge Relay Enforcer", "level": 48, "max_hp": 1180, "stagger_max": 145, "phases": 2, "timing_window_ms": 170, "audio_telegraph_cue": "Spatial audio cue: Servo motor whine and servo lock thud precede shield slam by 180ms.",
+                "boss_id": "boss_nh_skybridge_enforcer", "name": "Skybridge Relay Enforcer", "level": 48, "max_hp": 1180, "stagger_max": 145, "phases": 2, "timing_window_ms": 270, "audio_telegraph_cue": "Heavy magnetic rail-clamp clunk and live high-tension cable hum snap taut across the overpass.",
                 "telegraph_tell": "Magnetic grapple winch locks onto skybridge rail 0.5s before kinetic lunge",
                 "phase2_tell": "Electrified rail tether narrows the overpass lane",
                 "phase_transition_callout": "Magnetic rail clamps slam down with a metallic crack — live blue current snaps taut along the cable!",
@@ -153,7 +153,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "callout": "Slip under the kinetic rail lunge, then meet the electrified tether steel-on-steel to sever it.",
             },
             {
-                "boss_id": "boss_nh_syndicate_ronin", "name": "Helix Black-Market Ronin", "level": 68, "max_hp": 1820, "stagger_max": 180, "phases": 2, "timing_window_ms": 135, "audio_telegraph_cue": "Spatial audio cue: Monomolecular blade unsheath and cyberware overheat vent precede the 135ms dash window.",
+                "boss_id": "boss_nh_syndicate_ronin", "name": "Helix Black-Market Ronin", "level": 68, "max_hp": 1820, "stagger_max": 180, "phases": 2, "timing_window_ms": 245, "audio_telegraph_cue": "Falling raindrop hiss slows into a crisp thermal mono-katana draw chime across the rooftop helipad.",
                 "telegraph_tell": "Thermal mono-katana hisses in falling rain 0.35s before iai flash-step",
                 "phase2_tell": "Sandevistan afterimage triples across the upper rooftop helipad",
                 "phase_transition_callout": "Raindrops freeze mid-air as the Ronin triggers full Sandevistan time-dilation across the neon helipad!",
@@ -162,7 +162,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "callout": "Match the flash-step with Sandevistan Overclock, then deflect the thermal mono-blade cleanly.",
             },
             {
-                "boss_id": "boss_nh_korrath_overlord", "name": "Korrath Kuro-Net Overlord", "level": 90, "max_hp": 2650, "stagger_max": 220, "phases": 3, "timing_window_ms": 115, "audio_telegraph_cue": "Spatial audio cue: Plasma shield overload hum and overlord throne slam signal the 115ms counter window.",
+                "boss_id": "boss_nh_korrath_overlord", "name": "Korrath Kuro-Net Overlord", "level": 90, "max_hp": 2650, "stagger_max": 220, "phases": 3, "timing_window_ms": 225, "audio_telegraph_cue": "Reactor vent decompression roar and triple stereo holo-static burst echo from the upper neon gantries.",
                 "telegraph_tell": "Reactor chest vents violet plasma before blackout shock-slam",
                 "phase2_tell": "Holographic decoy clones flank from upper neon gantries",
                 "phase_transition_callout": "Korrath's reactor shutters snap shut as three violet holo-silhouettes drop silently from the rain-slick gantries!",
@@ -260,7 +260,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
         "endgame_title": "Abyssal Seal & Drowned Leviathan Climax",
         "bosses": [
             {
-                "boss_id": "boss_sc_crypt_warden", "name": "Abyssal Crypt Warden", "level": 22, "max_hp": 640, "stagger_max": 110, "phases": 2, "timing_window_ms": 220, "audio_telegraph_cue": "Sub-bass bronze resonance and hissing cistern steam cue the exact deflect/evade beat in the dark.",
+                "boss_id": "boss_sc_crypt_warden", "name": "Abyssal Crypt Warden", "level": 22, "max_hp": 640, "stagger_max": 110, "phases": 2, "timing_window_ms": 340, "audio_telegraph_cue": "Heavy iron tower-shield scrape across wet flagstones precedes a whistling steel halberd thrust.",
                 "telegraph_tell": "Tower shield slams flagstones 0.4s before halberd thrust",
                 "phase2_tell": "Brazier-snuffing sweep plunges the crypt into ember shadow",
                 "phase_transition_callout": "The Crypt Warden fractures his own tower shield on the flagstones as embers scatter across the dark floor!",
@@ -269,7 +269,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "callout": "Shatter the iron tower shield with raw weight, then meet the ember halberd arc steel-on-steel.",
             },
             {
-                "boss_id": "boss_sc_chime_golem", "name": "Reliquary Chime-Golem", "level": 38, "max_hp": 1020, "stagger_max": 135, "phases": 2, "timing_window_ms": 210, "audio_telegraph_cue": "Resonant bronze chime echoes through the flooded nave before the sonic slam.",
+                "boss_id": "boss_sc_chime_golem", "name": "Reliquary Chime-Golem", "level": 38, "max_hp": 1020, "stagger_max": 135, "phases": 2, "timing_window_ms": 315, "audio_telegraph_cue": "Pressurized verdigris cistern valves hiss in rising fifths before the bronze chest-chord slam.",
                 "telegraph_tell": "Suspended bronze cistern pipes flare teal along the walkway before sonic slam",
                 "phase2_tell": "Overlapping harmonic rings rattle loose masonry from the sluice ceiling",
                 "phase_transition_callout": "The Chime-Golem's bronze chest cavity swings open in a resonant chord as cistern valves vent cold mist!",
@@ -278,7 +278,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "callout": "Slip the sweeping sonic slam, then crack the exposed bronze resonator core.",
             },
             {
-                "boss_id": "boss_sc_salt_wraith", "name": "Salt-Ash Reliquary Wraith", "level": 44, "max_hp": 1240, "stagger_max": 145, "phases": 2, "timing_window_ms": 195, "audio_telegraph_cue": "Creaking stone and shifting salt-dust whisper across the drowned pews before the ash-reap.",
+                "boss_id": "boss_sc_salt_wraith", "name": "Salt-Ash Reliquary Wraith", "level": 44, "max_hp": 1240, "stagger_max": 145, "phases": 2, "timing_window_ms": 295, "audio_telegraph_cue": "Dry whispering salt-gusts snuff nearby flames right before a cold bone-scythe arc.",
                 "telegraph_tell": "Pale salt-dust coils around drowned pews before blinding ash-reap",
                 "phase2_tell": "Brazier flames shrink as wraith-tethered lanterns darken the nave",
                 "phase_transition_callout": "Cold salt-ash gusts snuff the outer nave torches — ignite the central brazier to burn away the mist!",
@@ -287,7 +287,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "callout": "Ignite the salt-brazier to disperse the shroud, then deflect the scythe return.",
             },
             {
-                "boss_id": "boss_sc_bell_bearer", "name": "Bell-Bearer Warden", "level": 56, "max_hp": 1480, "stagger_max": 160, "phases": 2, "timing_window_ms": 185, "audio_telegraph_cue": "Low bronze hum of the iron clapper draws back 0.55s before the shockwave toll.",
+                "boss_id": "boss_sc_bell_bearer", "name": "Bell-Bearer Warden", "level": 56, "max_hp": 1480, "stagger_max": 160, "phases": 2, "timing_window_ms": 275, "audio_telegraph_cue": "Hollow bronze clapper creak and twin water-ripple echoes ring off the flooded gothic ribs.",
                 "telegraph_tell": "Iron clapper draws back with a low bronze hum 0.55s before shockwave toll",
                 "phase2_tell": "Double-toll resonance cracks wet stonework around the altar",
                 "phase_transition_callout": "Vesper shouts over the roar: 'Water rings are doubling off the pillars — slip the bronze shockwave!'",
@@ -296,7 +296,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "callout": "Meet the single bronze clapper head-on, then slip through the expanding flooded shockwave.",
             },
             {
-                "boss_id": "boss_sc_wax_seraph", "name": "Molten-Wax Choir Seraph", "level": 72, "max_hp": 2100, "stagger_max": 195, "phases": 2, "timing_window_ms": 175, "audio_telegraph_cue": "Suspended chain-censers rattle across obsidian floor in triple cadence before the dive.",
+                "boss_id": "boss_sc_wax_seraph", "name": "Molten-Wax Choir Seraph", "level": 72, "max_hp": 2100, "stagger_max": 195, "phases": 2, "timing_window_ms": 250, "audio_telegraph_cue": "Rattling suspended iron chain-censers and crackling molten-amber drip signal the diving hymn.",
                 "telegraph_tell": "Amber wax wings harden over the chain-censers before resonant dive",
                 "phase2_tell": "Choir chains rattle across the obsidian floor in triple cadence",
                 "phase_transition_callout": "Suspended iron chain-bells shudder across the sanctum — strike the anchor chain to shatter the Seraph's hymn!",
@@ -305,7 +305,7 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "callout": "Trigger Chain-Bell Stun as the wings lock, then slip through the molten wax dive.",
             },
             {
-                "boss_id": "boss_sc_drowned_lich", "name": "Drowned Leviathan Lich", "level": 94, "max_hp": 2900, "stagger_max": 230, "phases": 3, "timing_window_ms": 160, "audio_telegraph_cue": "Floodwater swirls upward in eerie reverse currents before the abyssal deluge.",
+                "boss_id": "boss_sc_drowned_lich", "name": "Drowned Leviathan Lich", "level": 94, "max_hp": 2900, "stagger_max": 230, "phases": 3, "timing_window_ms": 230, "audio_telegraph_cue": "Sudden subterranean hush as black groundwater spirals upward before the abyssal sub-bass lance.",
                 "telegraph_tell": "Floodwater spirals upward around the reliquary crown before abyssal deluge",
                 "phase2_tell": "Sunken phylactery rings pulse across all four gothic pillars",
                 "phase_transition_callout": "Four obsidian phylactery rings ignite in pale teal light around the sanctum as the crown exposes its fracture!",
@@ -395,34 +395,34 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
         "endgame_title": "Waterfront Demo Day Series-A Showdown",
         "bosses": [
             {
-                "boss_id": "boss_fc_pitch_skeptic", "name": "Pitch Skeptic Bot", "level": 15, "max_hp": 480, "stagger_max": 95, "phases": 2, "timing_window_ms": 150, "audio_telegraph_cue": "Auditorium mic-feedback chime and crowd hush signal the live rebuttal timing window.",
-                "telegraph_tell": "Laser pointer locks onto TAM slide 0.4s before vanity-metric cross-exam",
-                "phase2_tell": "Rapid-fire unit-economics audit sweeps the amphitheater",
-                "phase_transition_callout": "The auditorium spotlight snaps crimson as rapid-fire unit-economics traps flood the Q&A mic!",
+                "boss_id": "boss_fc_pitch_skeptic", "name": "Pitch Skeptic Bot", "level": 15, "max_hp": 480, "stagger_max": 95, "phases": 2, "timing_window_ms": 340, "audio_telegraph_cue": "Projector shutter click and amphitheater hush cue the live stage rebuttal.",
+                "telegraph_tell": "Laser pointer locks onto fabricated user chart before staged cross-exam",
+                "phase2_tell": "Rapid-fire skeptical questions sweep across the waterfront amphitheater",
+                "phase_transition_callout": "The auditorium spotlight snaps crimson as rapid-fire trap questions flood the Q&A mic!",
                 "counter_move": "parry", "phase2_counter_move": "dodge", "resist_move": "light_combo",
                 "counter_mult": 1.55, "counter_hit_stop_ms": 55, "counter_effect": "METRICS_EXPOSED",
-                "callout": "Answer gotcha TAM claims with raw retention rebuttal, then sidestep loaded Q&A framing.",
+                "callout": "Answer fabricated user charts with real daily-builder proof, then sidestep loaded Q&A framing.",
             },
             {
-                "boss_id": "boss_fc_board_auditor", "name": "Due-Diligence Board Auditor", "level": 30, "max_hp": 780, "stagger_max": 120, "phases": 2, "timing_window_ms": 145, "audio_telegraph_cue": "Pages of the red-ink audit binder flip rapidly before the final audit question.",
-                "telegraph_tell": "Red-ink audit binder opens to fabricated customer-acquisition benchmarks",
+                "boss_id": "boss_fc_board_auditor", "name": "Due-Diligence Board Auditor", "level": 30, "max_hp": 780, "stagger_max": 120, "phases": 2, "timing_window_ms": 305, "audio_telegraph_cue": "Router rack power-down hum and sudden Wi-Fi disconnect chime signal the offline proof test.",
+                "telegraph_tell": "Red-ink audit binder opens to rigged rival growth claims",
                 "phase2_tell": "Surprise live-code stress test drops bandwidth across the demo booth",
                 "phase_transition_callout": "The Board Auditor cuts the venue Wi-Fi mid-audit to see whether your product is real code or smoke!",
                 "counter_move": "heavy_strike", "phase2_counter_move": "parry", "resist_move": "light_combo",
                 "counter_mult": 1.70, "counter_hit_stop_ms": 65, "counter_effect": "OFFLINE_PROOF",
-                "callout": "Drop the offline local build to crush the Wi-Fi ambush, then rebut the CAC claim with live cohort metrics.",
+                "callout": "Drop the offline local build to crush the Wi-Fi ambush, then answer rigged claims with real daily builders.",
             },
             {
-                "boss_id": "boss_fc_vanity_vc", "name": "Slide Syndicate Partner", "level": 45, "max_hp": 1120, "stagger_max": 140, "phases": 2, "timing_window_ms": 130, "audio_telegraph_cue": "Buzzword deck expands across the 12m pitch screen with a dramatic synth crescendo.",
-                "telegraph_tell": "Buzzword deck expands across the 12m pitch screen before hype wave",
-                "phase2_tell": "Exclusive lock-up clause traps your runway counter",
-                "phase_transition_callout": "Sterling snaps his leather folio shut and slides a velvet-bound lock-up clause across the podium!",
+                "boss_id": "boss_fc_vanity_vc", "name": "Slide Syndicate Partner", "level": 45, "max_hp": 1120, "stagger_max": 140, "phases": 2, "timing_window_ms": 275, "audio_telegraph_cue": "Leather folio snap and velvet-smooth pause precede the predatory buyout trap.",
+                "telegraph_tell": "Hype deck expands across the 12m waterfront screen before buyout pitch",
+                "phase2_tell": "Predatory buyout trap threatens to seize your studio's indie work",
+                "phase_transition_callout": "Sterling snaps his leather folio shut and slides a predatory buyout trap across the podium!",
                 "counter_move": "dodge", "phase2_counter_move": "parry", "resist_move": "light_combo",
                 "counter_mult": 1.80, "counter_hit_stop_ms": 75, "counter_effect": "MOAT_BREAK",
-                "callout": "Reframe the hype wave cleanly, then shatter the lock-up clause with raw cohort metrics.",
+                "callout": "Reframe the hype wave cleanly, then shatter the buyout trap with real daily-builder proof.",
             },
             {
-                "boss_id": "boss_fc_term_sheet_titan", "name": "Series-A Term-Sheet Titan", "level": 85, "max_hp": 2300, "stagger_max": 200, "phases": 3, "timing_window_ms": 120, "audio_telegraph_cue": "Gilded preference gavel rises above the Demo Day podium with a heavy ceremonial thud.",
+                "boss_id": "boss_fc_term_sheet_titan", "name": "Series-A Term-Sheet Titan", "level": 85, "max_hp": 2300, "stagger_max": 200, "phases": 3, "timing_window_ms": 245, "audio_telegraph_cue": "Gilded gavel strike echoes across 400 hushed waterfront seats before the final board veto.",
                 "telegraph_tell": "Gilded preference gavel rises above the Demo Day podium",
                 "phase2_tell": "Dilution storm drains unguarded founder equity",
                 "phase_transition_callout": "The amphitheater crowd rises to its feet as the gilded preference gavel slams and board-veto spotlights converge!",
@@ -782,6 +782,7 @@ class CampaignRuntimeStore:
             extra_state["day_countdown"] = int(st.get("day_countdown", 14))
             extra_state["credibility_strikes_remaining"] = int(st.get("credibility_strikes_remaining", 3))
             extra_state["critical_path_objective"] = st.get("critical_path_objective", "Ship 3 prototype modules before Demo Day")
+            extra_state["calm_prep_window"] = "Flexible unhurried waterfront morning before each reckoning — zero forced sprint"
             extra_state["day_lighting_mood"] = [
                 "Day 1-4: Morning Harbor Mist & Espresso Glow",
                 "Day 5-8: Computing Wings Late-Night Neon & Code Glow",
@@ -1275,6 +1276,16 @@ class CampaignRuntimeStore:
                         "syndicate_morale_delta": 25,
                         "setpiece_beat": "Echo-9 splices the 2087 Pier 4 brownout audit live onto every Helix skybridge billboard for 90 seconds while dodging patrol searchlights!",
                     }
+                if op == "skybridge_express_transit":
+                    if "skybridge_magrail_express" not in st.setdefault("completed_challenges", []):
+                        st["completed_challenges"].append("skybridge_magrail_express")
+                    self._save(st)
+                    return {
+                        "ok": True,
+                        "express_active": True,
+                        "route": "Pier 4 -> Skybridge Relay Heist Vantage (Direct Mag-Rail Express)",
+                        "transit_note": "Boarded the rooftop Mag-Rail Express directly to the Skybridge Relay heist vantage — zero overpass backtracking!",
+                    }
                 if op == "hoverbike_skybridge_chase":
                     boost_time = 42.0 - (3.5 if "blackout_override_daemon" in st.get("net_breach_daemons", []) else 0.0)
                     drift_time = 28.0 - (2.0 if "searchlight_blind_daemon" in st.get("net_breach_daemons", []) else 0.0)
@@ -1295,6 +1306,16 @@ class CampaignRuntimeStore:
                         "kinetic_beat": "Rain-slick mag-bike tears across the Neon Skybridge at 280 km/h — boost through Helix pursuit drone flak, drift the wet overpass hairpin, and hit the rooftop zipline shortcut to Pier 4!",
                     }
             elif world_id == "sunken_catacombs":
+                if op == "surface_cliff_sanctuary":
+                    st["torch_oil_drain_pct"] = 0.0
+                    st["sluice_shortcut_locked"] = False
+                    self._save(st)
+                    return {
+                        "ok": True,
+                        "surface_breather": True,
+                        "torch_oil_drain_pct": 0.0,
+                        "sanctuary_beat": "Rode the earned Rope-Elevator up to the Sunlit Alpine Cliff Overlook above Basin Three — open sky, crisp mountain air, warm camp hearth, and refilled torch oil before descending into Tier III!",
+                    }
                 if op == "tune_sluice_floodgate":
                     st["sluice_chamber_drained"] = True
                     st["sluice_shortcut_locked"] = False
@@ -1858,7 +1879,7 @@ def run_self_test() -> dict[str, Any]:
                 fc_dr.get("trial_cleared") and fc_dr.get("rings_cleared") == 8 and fc_dr.get("physical_skill_rank") == "ACE_PILOT"
                 and sc_pz.get("puzzle_solved") and len(CAMPAIGN_WORLD_SPECS["sunken_catacombs"]["clues"]) == 6
                 and len(CAMPAIGN_WORLD_SPECS["neon_harbor"]["clues"]) == 6
-                and nh_b6.get("timing_window_ms") == 135 and nh_b6.get("audio_telegraph_cue")
+                and nh_b6.get("timing_window_ms") == 245 and nh_b6.get("audio_telegraph_cue")
                 and nh_wrong.get("detective_recovery_hint")
             )
             # 15. Wave 12: unique boss signatures for every boss in neon_harbor, sunken_catacombs, founders_campus
@@ -1873,6 +1894,17 @@ def run_self_test() -> dict[str, Any]:
                 and len({b["timing_window_ms"] for b in fc_bosses}) == len(fc_bosses)
                 and len({b["audio_telegraph_cue"] for b in fc_bosses}) == len(fc_bosses)
                 and len(nh_bosses) == 6 and len(sc_bosses) == 6 and len(fc_bosses) == 4
+            )
+            # 16. Wave 13: human-fair >=220ms timing windows, plain-English Venture calm prep, Catacombs sunlit cliff sanctuary, Neon Skybridge Express
+            sc_surf = handle_campaign_api({"world_id": "sunken_catacombs", "player_id": "p13", "action": "signature_activity", "op": "surface_cliff_sanctuary"}, st)
+            nh_exp = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p13", "action": "signature_activity", "op": "skybridge_express_transit"}, st)
+            fc_st13 = handle_campaign_api({"world_id": "founders_campus", "player_id": "p13", "action": "state"}, st)
+            all_16_bosses = nh_bosses + sc_bosses + fc_bosses
+            checks["wave13_final_graduation_ok"] = bool(
+                all(b["timing_window_ms"] >= 220 for b in all_16_bosses)
+                and sc_surf.get("ok") and sc_surf.get("torch_oil_drain_pct") == 0.0
+                and nh_exp.get("ok") and nh_exp.get("express_active")
+                and bool((fc_st13.get("extra_state") or {}).get("calm_prep_window"))
             )
         finally:
             st.close()
