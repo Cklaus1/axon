@@ -7520,7 +7520,10 @@ class FusenRouterEngine:
                             if len(opts_lb) >= 2:
                                 mr = run_hierarchical_mapreduce_extract(m_doc.group(1), q_lb, opts_lb, call_p, call_s)
                                 if mr.get("ok") and mr.get("evidence_block"):
-                                    enriched_p = mr["evidence_block"] + "\n\n" + enriched_p
+                                    if "Full Document Context:" in enriched_p:
+                                        enriched_p = mr["evidence_block"] + "\n\n" + enriched_p.split("Full Document Context:", 1)[0] + "\n\nQuestion:\n" + m_doc.group(2)
+                                    else:
+                                        enriched_p = mr["evidence_block"] + "\n\n" + enriched_p
                     except Exception:
                         pass
                 # Branch: rewardbench -> parallel dual-GPU pairwise judge elimination with swapped-order championship
@@ -8023,29 +8026,79 @@ class FusenRouterEngine:
                             _img_blocks = [b for b in (_last_user_msg.get("content") or [])
                                            if isinstance(b, dict) and b.get("type") in ("image", "image_url", "input_image")]
                         n_imgs = len(_img_blocks)
-                        stage1_prompt = build_visual_perception_prompt(prompt, n_imgs)
-                        # Build stage-1 body: keep non-user messages + last user msg with image blocks replaced by perception prompt
-                        _msgs = [m for m in (clean_body.get("messages") or []) if isinstance(m, dict) and m.get("role") != "user"]
-                        if _last_user_msg is not None:
-                            stage1_body = {**clean_body, "messages": _msgs + [{"role": "user", "content": [{"type": "text", "text": stage1_prompt}] + _img_blocks}], "max_tokens": 900, "temperature": 0.0}
-                        else:
-                            stage1_body = {**clean_body, "messages": [{"role": "user", "content": stage1_prompt}], "max_tokens": 900, "temperature": 0.0}
-                        stage1_facts = ""
-                        for _cand_vlm in ([_primary_vlm] if _primary_vlm == self.megapc_vision_model else [_primary_vlm, self.megapc_vision_model]):
+                        # Downscale image blocks before the MegaPC VLM call to cut latency & avoid OOM.
+                        _img_blocks_vlm = _img_blocks
+                        try:
+                            from multimodal_3d_video_slots import downscale_image_blocks
+                            _img_blocks_vlm = downscale_image_blocks(_img_blocks, max_side=640, quality=84)
+                        except Exception:
+                            _img_blocks_vlm = _img_blocks
+                        # Compute optical flow / 3D metric depth BEFORE the VLM call when >=2 images.
+                        optical_flow = ""
+                        if n_imgs >= 2 and "Video Transcript:" not in prompt:
                             try:
-                                c1, ct1, r1 = self._call_openai_compatible_and_adapt(
-                                    url=f"{self.megapc_url}/v1/chat/completions", model=_cand_vlm,
-                                    api_key="ollama", api_shape="openai", clean_body=stage1_body,
+                                from metric_3d_reconstructor_slot import reconstruct_multiview_topdown_map
+                                _r3d = reconstruct_multiview_topdown_map(_img_blocks, use_neural=True)
+                                if _r3d.get("ok") and _r3d.get("report_text"):
+                                    optical_flow = str(_r3d["report_text"])
+                            except Exception:
+                                optical_flow = ""
+                            if not optical_flow:
+                                try:
+                                    optical_flow = compute_multiframe_ego_motion_sensor(_img_blocks) or ""
+                                except Exception:
+                                    optical_flow = ""
+                        # Direct pixel-grounded 32B fast path: one call, zero blind Stage-2 loss.
+                        if n_imgs >= 2 and _vlm_sel.get("has_32b"):
+                            try:
+                                _direct_prompt = (optical_flow + "\n\n" if optical_flow else "") + prompt
+                                _direct_body = {
+                                    "model": _primary_vlm,
+                                    "messages": [{"role": "user", "content": [{"type": "text", "text": _direct_prompt}] + _img_blocks_vlm}],
+                                    "max_tokens": 1600, "temperature": 0.0,
+                                }
+                                c1d, ct1d, r1d = self._call_openai_compatible_and_adapt(
+                                    url=f"{self.megapc_url}/v1/chat/completions", model=_primary_vlm,
+                                    api_key="ollama", api_shape="openai", clean_body=_direct_body,
                                     requested_model=requested_model, trace_id=trace_id, tier=plan["tier"], is_stream=False,
                                 )
-                                if c1 == 200:
-                                    _oai = json.loads(r1.decode("utf-8"))
-                                    stage1_facts = str(((_oai.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
-                                    if stage1_facts:
-                                        break
+                                if c1d == 200:
+                                    _oaid = json.loads(r1d.decode("utf-8"))
+                                    _direct_txt = str(((_oaid.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+                                    if "FINAL_ANSWER" in _direct_txt.upper():
+                                        with self._lock:
+                                            self.stats["tier2_megapc_5090_vision"] += 1
+                                        self._record_done(trace_id, requested_model, plan["tier"], f"megapc-5090/{plan['upstream_model']}", t0)
+                                        cost_hdrs = self._compute_cost_overlay(plan["tier"], orig_in_tokens, preprocess_tokens_saved)
+                                        return 200, "application/json", r1d, {fg.TRACE_HEADER_NAME: trace_id, "X-Fusen-Tier": plan["tier"],
+                                                          "X-Fusen-Target-Model": f"megapc-5090/{plan['upstream_model']}", **cost_hdrs}
+                                    stage1_facts = _direct_txt
+                                else:
+                                    stage1_facts = ""
                             except Exception:
-                                continue
-                        optical_flow = ""
+                                stage1_facts = ""
+                        if not stage1_facts:
+                            stage1_prompt = build_visual_perception_prompt(prompt, n_imgs)
+                            # Build stage-1 body: keep non-user messages + last user msg with image blocks replaced by perception prompt
+                            _msgs = [m for m in (clean_body.get("messages") or []) if isinstance(m, dict) and m.get("role") != "user"]
+                            if _last_user_msg is not None:
+                                stage1_body = {**clean_body, "messages": _msgs + [{"role": "user", "content": [{"type": "text", "text": stage1_prompt}] + _img_blocks_vlm}], "max_tokens": 1600, "temperature": 0.0}
+                            else:
+                                stage1_body = {**clean_body, "messages": [{"role": "user", "content": stage1_prompt}], "max_tokens": 1600, "temperature": 0.0}
+                            for _cand_vlm in ([_primary_vlm] if _primary_vlm == self.megapc_vision_model else [_primary_vlm, self.megapc_vision_model]):
+                                try:
+                                    c1, ct1, r1 = self._call_openai_compatible_and_adapt(
+                                        url=f"{self.megapc_url}/v1/chat/completions", model=_cand_vlm,
+                                        api_key="ollama", api_shape="openai", clean_body=stage1_body,
+                                        requested_model=requested_model, trace_id=trace_id, tier=plan["tier"], is_stream=False,
+                                    )
+                                    if c1 == 200:
+                                        _oai = json.loads(r1.decode("utf-8"))
+                                        stage1_facts = str(((_oai.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+                                        if stage1_facts:
+                                            break
+                                except Exception:
+                                    continue
                         stage1_facts_eye2 = ""
                         # Multi-frame 3D Metric Depth + Camera-Frustum Grounding when >=2 images.
                         if n_imgs >= 2:
@@ -8882,10 +8935,56 @@ class FusenRouterEngine:
                     img_blocks.append({"type": "image_url", "image_url": {"url": _url}})
         if img_blocks:
             try:
-                from multimodal_3d_video_slots import select_best_spatial_vlm
+                from multimodal_3d_video_slots import select_best_spatial_vlm, downscale_image_blocks
                 _vlm_s2 = select_best_spatial_vlm(self.megapc_url, fallback=self.megapc_vision_model)
                 _p_vlm_s2 = str(_vlm_s2.get("primary") or self.megapc_vision_model)
                 _s_eye_s2 = str(_vlm_s2.get("secondary") or "gemma4:e4b")
+                try:
+                    img_blocks = downscale_image_blocks(img_blocks, max_side=640, quality=84)
+                except Exception:
+                    pass
+                # Direct pixel-grounded 32B fast path when >=2 images + 32B available: zero blind Stage-2 loss.
+                if len(img_blocks) >= 2 and _vlm_s2.get("has_32b"):
+                    try:
+                        _of = ""
+                        if "Video Transcript:" not in ctx_clean:
+                            try:
+                                from metric_3d_reconstructor_slot import reconstruct_multiview_topdown_map
+                                _r3d = reconstruct_multiview_topdown_map(img_blocks, use_neural=True)
+                                if _r3d.get("ok") and _r3d.get("report_text"):
+                                    _of = str(_r3d["report_text"])
+                            except Exception:
+                                _of = ""
+                            if not _of:
+                                try:
+                                    _of = compute_multiframe_ego_motion_sensor(img_blocks) or ""
+                                except Exception:
+                                    _of = ""
+                        _dp = ("\n\n".join(x for x in [_of, q_and_opts] if x))
+                        _dbody = {"model": _p_vlm_s2, "messages": [{"role": "user", "content": [{"type": "text", "text": _dp}] + img_blocks}], "max_tokens": 1600, "temperature": 0.0}
+                        c_d, _ctd, r_d = self._call_openai_compatible_and_adapt(
+                            url=f"{self.megapc_url}/v1/chat/completions", model=_p_vlm_s2,
+                            api_key="ollama", api_shape="openai", clean_body=_dbody,
+                            requested_model=_p_vlm_s2, trace_id="system2_decision",
+                            tier="tier_2_megapc_5090_vision", is_stream=False,
+                        )
+                        if c_d == 200:
+                            _od = json.loads(r_d.decode("utf-8"))
+                            _dtxt = str(((_od.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
+                            if "FINAL_ANSWER" in _dtxt.upper():
+                                lat_ms = round((_time.perf_counter() - t0) * 1000.0, 2)
+                                toks = int((_od.get("usage") or {}).get("completion_tokens") or 0)
+                                try:
+                                    from decision_bench_eval import extract_choice_letter, extract_confidence
+                                    letter = extract_choice_letter(_dtxt, valid_letters=valid_letters)
+                                    if not letter:
+                                        m = re.search(r"FINAL_ANSWER\s*[:=]\s*\(?([A-J])\)?\b", _dtxt, re.IGNORECASE)
+                                        letter = (m.group(1).upper() if m and m.group(1).upper() in valid_letters else valid_letters[0])
+                                    return valid_letters.index(letter), extract_confidence(_dtxt, default=0.75), lat_ms, toks
+                                except Exception:
+                                    return 0, 0.5, lat_ms, toks
+                    except Exception:
+                        pass
                 stage1_prompt = build_visual_perception_prompt(q_and_opts, len(img_blocks))
                 user_content: list[Any] = [{"type": "text", "text": stage1_prompt}] + img_blocks
                 msgs: list[Any] = [{"role": "user", "content": user_content}]
@@ -8895,7 +8994,7 @@ class FusenRouterEngine:
                         c_p, _ct, r_p = self._call_openai_compatible_and_adapt(
                             url=f"{self.megapc_url}/v1/chat/completions", model=_cand_v,
                             api_key="ollama", api_shape="openai",
-                            clean_body={"model": _cand_v, "messages": msgs, "max_tokens": 900, "temperature": 0.0},
+                            clean_body={"model": _cand_v, "messages": msgs, "max_tokens": 1600, "temperature": 0.0},
                             requested_model=_cand_v, trace_id="system2_decision",
                             tier="tier_2_megapc_5090_vision", is_stream=False,
                         )
@@ -8944,7 +9043,30 @@ class FusenRouterEngine:
             except Exception:
                 prompt = apply_decision_prm_enrichment(prompt)[0]
         else:
-            prompt = apply_decision_prm_enrichment(prompt)[0]
+            # Non-image: try parallel dual-GPU pairwise judge tournament (4-option benchmark) first.
+            if "User Prompt:" in str(context or "") and len(clean_opts) == 4:
+                try:
+                    from dual_gpu_decision_slots import run_pairwise_judge_tournament
+                    _cp, _cs = self._make_dual_gpu_lane_callers()
+                    res = run_pairwise_judge_tournament(str(context or "")[:2000], clean_opts, _cp, _cs)
+                    if res.get("ok"):
+                        return (int(res["winner_idx"]), float(res["confidence"]), round((_time.perf_counter() - t0) * 1000.0, 2), int(res.get("tokens_generated") or 0))
+                except Exception:
+                    pass
+            # Long-context: hierarchical map-reduce evidence extraction to avoid 60K noise burial.
+            if len(ctx_clean) >= 20000:
+                try:
+                    from dual_gpu_decision_slots import run_hierarchical_mapreduce_extract
+                    _cp, _cs = self._make_dual_gpu_lane_callers()
+                    mr = run_hierarchical_mapreduce_extract(ctx_clean, str(question or ""), clean_opts, _cp, _cs)
+                    if mr.get("ok") and mr.get("evidence_block"):
+                        prompt = mr["evidence_block"] + "\n\n" + q_and_opts
+                    else:
+                        prompt = apply_decision_prm_enrichment(prompt)[0]
+                except Exception:
+                    prompt = apply_decision_prm_enrichment(prompt)[0]
+            else:
+                prompt = apply_decision_prm_enrichment(prompt)[0]
 
         body = {
             "model": "Qwen4-35B-A3B",
