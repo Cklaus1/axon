@@ -353,11 +353,11 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
             },
             "fig_sterling": {
                 "name": "Sterling Vance (Slide Syndicate Managing Partner)",
-                "voice_style": "Velvet-gloved VC menace — polite smiles wrapping predatory liquidation clauses",
-                "base_reply": "Live demos crash, my friend. Sign our term sheet before the bell, keep the waterfront spotlight, and let professionals manage your narrative.",
+                "voice_style": "Weary, haunted pragmatism — lost his own 2014 indie studio and 22 friends' mortgages, genuinely believing Glass Tower capital is the only shelter that survives",
+                "base_reply": "I built an open-source hardware studio in 2014 and swore I'd never take syndicate money. Six months later, twenty-two engineers lost their homes while I watched our patent get cloned overnight. Sign our shelter term sheet — don't repeat my mistake.",
                 "scar_replies": {
-                    "path_a_open_source_launch": "Charming theater for the indie pier. Let's see how loudly open-source applause pays your cloud bill in two weeks.",
-                    "path_b_mega_round_tower": "Wise decision. Your Glass Tower badge activates Monday — we've already assigned three syndicate advisors to oversee your roadmap.",
+                    "path_a_open_source_launch": "You kept your pride and your repo, just like I did in 2014. I genuinely hope Maya's payroll bridge holds long enough that you never have to look twenty-two families in the eye the way I did.",
+                    "path_b_mega_round_tower": "Devon walked out today — I know that silence well. Keep the payroll running from the Glass Tower; one day you'll decide whether surviving was worth what it cost.",
                 },
             },
         },
@@ -404,6 +404,15 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "callout": "Deflect the Syndicate drone ram with live counter-thrust, then dodge through the sweeping RF-jammer pulse.",
             },
             {
+                "boss_id": "boss_fc_swarm_carrier", "name": "Waterfront Autonomous Swarm-Carrier", "level": 24, "max_hp": 620, "stagger_max": 108, "phases": 2, "timing_window_ms": 320, "audio_telegraph_cue": "Six micro-rotors harmonize into a rising whine before deploying an interlocking harbor-net barrier.",
+                "telegraph_tell": "Hexagonal carrier bay splits open over the pier before coordinated micro-drone dive",
+                "phase2_tell": "Signal-relay tether links four hover-drones into a sweeping dockside laser grid",
+                "phase_transition_callout": "Devon calls on earpiece: 'Carrier bay just deployed four relay drones — slip the dive and shatter its central antenna!'",
+                "counter_move": "dodge", "phase2_counter_move": "heavy_strike", "resist_move": "light_combo",
+                "counter_mult": 1.62, "counter_hit_stop_ms": 60, "counter_effect": "SWARM_DISRUPT",
+                "callout": "Dodge the micro-drone dive, then crush the exposed carrier antenna with a heavy strike.",
+            },
+            {
                 "boss_id": "boss_fc_board_auditor", "name": "Due-Diligence Signal-Breaker Rig", "level": 30, "max_hp": 780, "stagger_max": 120, "phases": 2, "timing_window_ms": 305, "audio_telegraph_cue": "Router rack power-down hum and directional EMP discharge whine signal the offline arena clash.",
                 "telegraph_tell": "Armored audit chassis vents blue static before heavy kinetic shield charge",
                 "phase2_tell": "Venue Wi-Fi kill-switch drops while dual taser pylons encircle the demo arena",
@@ -420,6 +429,15 @@ CAMPAIGN_WORLD_SPECS: dict[str, dict[str, Any]] = {
                 "counter_move": "dodge", "phase2_counter_move": "parry", "resist_move": "light_combo",
                 "counter_mult": 1.80, "counter_hit_stop_ms": 75, "counter_effect": "MOAT_BREAK",
                 "callout": "Evade the holographic kinetic blitz, then parry the magnetic tether-clamp to crack its core.",
+            },
+            {
+                "boss_id": "boss_fc_clocktower_sentinel", "name": "Clock-Tower Autonomous Sentinel", "level": 62, "max_hp": 1640, "stagger_max": 170, "phases": 2, "timing_window_ms": 260, "audio_telegraph_cue": "Heavy brass pendulum chime echoes down the glass spire before the sentinel's shock-lance lunge.",
+                "telegraph_tell": "Mirrored clock-face shutters retract as twin arc-lances lock onto the terrace",
+                "phase2_tell": "Overclocked gyro-rings spin up a reflective barrier around the tower bell",
+                "phase_transition_callout": "Brass gears lock with a booming chime as the Clock-Tower Sentinel pivots into its high-speed gyro guard!",
+                "counter_move": "parry", "phase2_counter_move": "heavy_strike", "resist_move": "light_combo",
+                "counter_mult": 1.92, "counter_hit_stop_ms": 82, "counter_effect": "GYRO_SHATTER",
+                "callout": "Deflect the twin arc-lance thrust cleanly, then shatter the spinning gyro-guard with a heavy strike.",
             },
             {
                 "boss_id": "boss_fc_term_sheet_titan", "name": "Series-A Glass-Tower Goliath Mech", "level": 85, "max_hp": 2300, "stagger_max": 200, "phases": 3, "timing_window_ms": 245, "audio_telegraph_cue": "Gilded hydraulic piston lock and 400-seat waterfront gasp signal the 3-phase climax strike.",
@@ -1082,6 +1100,14 @@ class CampaignRuntimeStore:
                 hit_stop_ms = int(boss["counter_hit_stop_ms"])
             elif resisted:
                 mult *= 0.55
+            prototype_synergy = bool(world_id == "founders_campus" and st.get("shipped_prototypes"))
+            companion_assist = ""
+            if prototype_synergy:
+                mult *= 1.15
+                companion_assist = "Devon Local-Silicon Surge + Maya Blitz Focus"
+            elif world_id == "neon_harbor" and st.get("net_breach_daemons"):
+                mult *= 1.12
+                companion_assist = "Echo-9 Signal Disrupt + Nyx Zipline Flank"
             dmg = max(14, int(round(cur["max_hp"] * dmg_frac * mult)))
             cur["hp"] = max(0, cur["hp"] - dmg)
             cur["turns"] += 1
@@ -1126,6 +1152,9 @@ class CampaignRuntimeStore:
             "counter_effect": boss["counter_effect"],
             "counter_bonus_triggered": counter_bonus,
             "resisted": resisted,
+            "prototype_synergy_active": prototype_synergy,
+            "cofounder_assist_combo": companion_assist if prototype_synergy else "",
+            "companion_assist_active": companion_assist if (world_id == "neon_harbor" and companion_assist) else "",
             "tactical_feedback": feedback,
             "combat": cur,
         }
@@ -1275,6 +1304,21 @@ class CampaignRuntimeStore:
                         "ok": True, "heist_ok": True, "broadcast_reach": "all_12_harbor_districts",
                         "syndicate_morale_delta": 25,
                         "setpiece_beat": "Echo-9 splices the 2087 Pier 4 brownout audit live onto every Helix skybridge billboard for 90 seconds while dodging patrol searchlights!",
+                    }
+                if op == "upgrade_magbike_cyberware":
+                    mod_id = target_id if target_id in ("twin_rail_afterburner", "emp_chaff_dispenser") else "twin_rail_afterburner"
+                    route = weather if weather in ("low_dock_drain_route", "upper_skybridge_glass_run") else "upper_skybridge_glass_run"
+                    mods = st.setdefault("upgrades", [])
+                    if mod_id not in mods:
+                        mods.append(mod_id)
+                    self._save(st)
+                    return {
+                        "ok": True,
+                        "magbike_upgrade": mod_id,
+                        "branching_chase_route": route,
+                        "early_act1_magrail_unlocked": True,
+                        "installed_magbike_mods": mods,
+                        "upgrade_beat": f"Bolted {mod_id} onto your Mag-Bike in Pier 4 and locked in the branching {route} with immediate Act I Mag-Rail access across all 3 stacked harbor altitudes!",
                     }
                 if op == "skybridge_express_transit":
                     if "skybridge_magrail_express" not in st.setdefault("completed_challenges", []):
@@ -1893,7 +1937,7 @@ def run_self_test() -> dict[str, Any]:
                 and len({b["audio_telegraph_cue"] for b in sc_bosses}) == len(sc_bosses)
                 and len({b["timing_window_ms"] for b in fc_bosses}) == len(fc_bosses)
                 and len({b["audio_telegraph_cue"] for b in fc_bosses}) == len(fc_bosses)
-                and len(nh_bosses) == 6 and len(sc_bosses) == 6 and len(fc_bosses) == 4
+                and len(nh_bosses) == 6 and len(sc_bosses) == 6 and len(fc_bosses) == 6
             )
             # 16. Wave 13: human-fair >=220ms timing windows, plain-English Venture calm prep, Catacombs sunlit cliff sanctuary, Neon Skybridge Express
             sc_surf = handle_campaign_api({"world_id": "sunken_catacombs", "player_id": "p13", "action": "signature_activity", "op": "surface_cliff_sanctuary"}, st)
@@ -1905,6 +1949,19 @@ def run_self_test() -> dict[str, Any]:
                 and sc_surf.get("ok") and sc_surf.get("torch_oil_drain_pct") == 0.0
                 and nh_exp.get("ok") and nh_exp.get("express_active")
                 and bool((fc_st13.get("extra_state") or {}).get("calm_prep_window"))
+            )
+            # 17. Wave 18: Venture 6 bosses + prototype combat synergy + tragic Sterling, Neon mag-bike upgrades/branching routes + Echo-9/Nyx companion combat synergy
+            handle_campaign_api({"world_id": "founders_campus", "player_id": "p18", "action": "signature_activity", "op": "ship_prototype_feature", "target_id": "local_inference_engine"}, st)
+            fc_syn = handle_campaign_api({"world_id": "founders_campus", "player_id": "p18", "action": "boss_combat_step", "boss_id": "boss_fc_clocktower_sentinel", "move": "parry"}, st)
+            nh_mb = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p18", "action": "signature_activity", "op": "upgrade_magbike_cyberware", "target_id": "twin_rail_afterburner", "weather": "low_dock_drain_route"}, st)
+            handle_campaign_api({"world_id": "neon_harbor", "player_id": "p18", "action": "signature_activity", "op": "net_breach_puzzle", "target_id": "0x7A-0xE4-0x19"}, st)
+            nh_syn = handle_campaign_api({"world_id": "neon_harbor", "player_id": "p18", "action": "boss_combat_step", "boss_id": "boss_nh_drone_captain", "move": "parry"}, st)
+            checks["wave18_final_two_worlds_ok"] = bool(
+                len(fc_bosses) == 6
+                and fc_syn.get("prototype_synergy_active") and bool(fc_syn.get("cofounder_assist_combo"))
+                and nh_mb.get("ok") and nh_mb.get("branching_chase_route") == "low_dock_drain_route"
+                and bool(nh_syn.get("companion_assist_active"))
+                and "2014" in CAMPAIGN_WORLD_SPECS["founders_campus"]["npc_voices"]["fig_sterling"]["base_reply"]
             )
         finally:
             st.close()
