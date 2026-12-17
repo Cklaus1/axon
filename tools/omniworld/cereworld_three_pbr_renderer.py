@@ -7239,7 +7239,7 @@ function _hideLegacyKits(worldId) {
     });
   }
   // Wave 4C: hide unnamed legacy procedural primitives & pure-primitive groups sitting directly on scene
-  const _preserveRe = /^(playerRig|melGroup|starterCar|Wave2_|SculptedArchKit|CereWorldBiome_|CereWorldAaaSystems3D|TasteArenaStage|ground|terrain|sky)/i;
+  const _preserveRe = /^(playerRig|melGroup|starterCar|Wave2_|SculptedArchKit|CereWorldBiome_|CereWorldAaaSystems3D|TasteArenaStage|AethergateFoundersLineWorld|ground|terrain|sky)/i;
   const _procGeoRe = /^(BoxGeometry|CylinderGeometry|ConeGeometry|DodecahedronGeometry|SphereGeometry|TorusGeometry|OctahedronGeometry)$/;
   const _preserveObjs = new Set([
     typeof playerRig !== 'undefined' ? playerRig : null,
@@ -7249,6 +7249,7 @@ function _hideLegacyKits(worldId) {
     typeof _sculptedArchGroup !== 'undefined' ? _sculptedArchGroup : null,
     typeof window.__cereTasteStage !== 'undefined' && window.__cereTasteStage ? window.__cereTasteStage.stageGroup : null,
     typeof window.__cereTasteStage !== 'undefined' && window.__cereTasteStage ? window.__cereTasteStage.pedestalsGroup : null,
+    typeof window.__cereFoundersLine !== 'undefined' && window.__cereFoundersLine ? window.__cereFoundersLine.root : null,
   ]);
   for (const child of scene.children) {
     if (!child || !child.visible || child.isLight || child.isCamera) continue;

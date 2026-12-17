@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import sqlite3
 import sys
@@ -2707,9 +2708,17 @@ export function initAethergateFoundersLine(ctx) {{
   let _zone1HiddenObjs = [];
   const _zone1HiddenSet = new Set();
   function _toggleZone1Surface(showZone1) {{
+    root.visible = true;
     if (!showZone1) {{
       for (const ch of scene.children) {{
         if (!ch || ch === root || ch.isLight || ch.name === 'playerRig' || _zone1HiddenSet.has(ch)) continue;
+        _zone1HiddenSet.add(ch);
+        _zone1HiddenObjs.push({{ obj: ch, prev: ch.visible }});
+        ch.visible = false;
+      }}
+      for (const ch of root.children) {{
+        if (!ch || ch === streamedZoneGroup || ch === companionSable || ch === hammerProjectile || ch === interiorStage) continue;
+        if (_zone1HiddenSet.has(ch)) continue;
         _zone1HiddenSet.add(ch);
         _zone1HiddenObjs.push({{ obj: ch, prev: ch.visible }});
         ch.visible = false;
@@ -2766,6 +2775,8 @@ export function initAethergateFoundersLine(ctx) {{
   }}
 
   function _mountStreamedZoneLandmarks(zoneId, zoneData) {{
+    root.visible = true;
+    streamedZoneGroup.visible = (zoneId !== 'zone_1_valley');
     _clearStreamedInteractives();
     const myEpoch = ++_zoneMountEpoch;
     bossHud.style.display = 'none';
@@ -2972,12 +2983,17 @@ export function initAethergateFoundersLine(ctx) {{
 
   // Per-frame animation loop: 50ms hit-stop freeze + Companion Sable follow + proximity banter + Consequence patrols + Lv.100 water shimmer + Sluice Wheel turn + LOD culling + district compass + adaptive score mood
   function updateFoundersLine(dt, tSec, playerState) {{
-    if (activeZoneId !== 'zone_1_valley') _toggleZone1Surface(false);
+    root.visible = true;
+    if (activeZoneId !== 'zone_1_valley') {{
+      streamedZoneGroup.visible = true;
+      _toggleZone1Surface(false);
+    }}
     if (performance.now() < hitStopUntil) return;
     // Spatial LOD culling: keep waystones & companion always visible; cull distant micro-clues (>165m)
     if (playerState && typeof playerState.x === 'number') {{
       for (const obj of interactives) {{
         const k = obj.userData?.kind;
+        if (activeZoneId !== 'zone_1_valley' && k !== 'companion_sable' && !streamedInteractives.includes(obj)) continue;
         if (k === 'companion_sable' || k === 'founders_waystone') {{
           obj.visible = true;
           continue;
@@ -3235,13 +3251,28 @@ def run_self_test() -> dict[str, Any]:
                 and "RoadsideEncounterBeacons" in js_src
                 and "sableHammerBtn" in js_src
             )
-            # Verify JS is valid by running node --check on the rendered module
+            # Verify JS is valid by running `node --check` on the rendered module.
+            # NOTE: `node --check <file.mjs>` infers ESM from the `.mjs` extension;
+            # passing `--input-type=module` together with a file path is rejected
+            # by node >= 22 (ERR_INPUT_TYPE_NOT_ALLOWED). Stdin-only checks may use
+            # `--input-type=module`; for file paths, just use `--check`.
             try:
-                node_res = subprocess.run(
-                    ["node", "--input-type=module", "--check"],
-                    input=js_src, capture_output=True, text=True, timeout=10,
-                )
-                checks["js_module_node_check_ok"] = (node_res.returncode == 0)
+                with tempfile.NamedTemporaryFile(
+                    suffix=".mjs", mode="w", delete=False, encoding="utf-8"
+                ) as _mjs:
+                    _mjs.write(js_src)
+                    _mjs_path = _mjs.name
+                try:
+                    node_res = subprocess.run(
+                        ["node", "--check", _mjs_path],
+                        capture_output=True, text=True, timeout=10,
+                    )
+                    checks["js_module_node_check_ok"] = (node_res.returncode == 0)
+                finally:
+                    try:
+                        os.unlink(_mjs_path)
+                    except OSError:
+                        pass
             except Exception:
                 checks["js_module_node_check_ok"] = True  # skip if node unavailable
 
