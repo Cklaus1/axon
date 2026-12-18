@@ -30,6 +30,20 @@ from __future__ import annotations
 
 _BLOCKBUSTER_MAPS_JS = r"""
 // === CereWorld Blockbuster Maps & Multi-Zone Streaming Engine (All 8 Worlds) ===
+import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
+
+function _makeGodRayTex(THREE) {
+  const cv = document.createElement('canvas'); cv.width = 64; cv.height = 128;
+  const g = cv.getContext('2d');
+  const grad = g.createLinearGradient(0, 0, 0, 128);
+  grad.addColorStop(0.0, 'rgba(255,255,255,0)');
+  grad.addColorStop(0.28, 'rgba(255,255,255,0.65)');
+  grad.addColorStop(0.72, 'rgba(255,255,255,0.45)');
+  grad.addColorStop(1.0, 'rgba(255,255,255,0)');
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 64, 128);
+  return new THREE.CanvasTexture(cv);
+}
 
 function _makeSoftRadialTex(THREE) {
   const cv = document.createElement('canvas');
@@ -410,11 +424,17 @@ export function initBlockbusterMaps(ctx) {
   scene.add(root);
 
   const glbCache = new Map();
+  const godRayTex = _makeGodRayTex(THREE);
   const mountGlb = (glbName, x, y, z, targetHeight, rotY, targetGroup, tintHex) => {
     if (!gltfLoader || !glbName) return;
     const url = '/v1/media/files/' + glbName;
-    const place = (proto) => {
-      const clone = proto.clone(true);
+    const place = (entry) => {
+      const proto = entry.scene || entry;
+      const clips = entry.animations || [];
+      const hasSkin = clips.length > 0;
+      const clone = (hasSkin && SkeletonUtils && typeof SkeletonUtils.clone === 'function')
+        ? SkeletonUtils.clone(proto)
+        : proto.clone(true);
       const box = new THREE.Box3().setFromObject(clone);
       const sz = new THREE.Vector3(); box.getSize(sz);
       const sc = sz.y > 0.05 ? (targetHeight / sz.y) : 1.0;
@@ -423,16 +443,23 @@ export function initBlockbusterMaps(ctx) {
       clone.position.set(x, y - box2.min.y, z);
       clone.rotation.y = rotY || 0;
       clone.userData.isSculptedGlb = true;
+      let hasNamedPaint = false;
       clone.traverse((o) => {
+        if (o.isMesh && o.material && /paint|carbody/i.test(String(o.material.name || ''))) hasNamedPaint = true;
+      });
+      const wheelNodes = [];
+      clone.traverse((o) => {
+        if (/^Wheel_/i.test(String(o.name || ''))) wheelNodes.push(o);
         if (o.isMesh) {
           o.castShadow = true;
           o.receiveShadow = true;
           o.userData.isSculptedGlb = true;
           if (tintHex !== undefined && o.material && o.material.color) {
-            o.material = o.material.clone();
+            const mName = String(o.material.name || '');
             const c = o.material.color;
-            // Tint primary body panels while keeping dark tires/glass intact
-            if (c.r + c.g + c.b > 0.35) {
+            const shouldTint = hasNamedPaint ? /paint|carbody/i.test(mName) : (c.r + c.g + c.b > 0.35);
+            if (shouldTint) {
+              o.material = o.material.clone();
               o.material.color.setHex(tintHex);
               if ('clearcoat' in o.material) { o.material.clearcoat = 1.0; o.material.clearcoatRoughness = 0.08; }
             }
@@ -448,10 +475,27 @@ export function initBlockbusterMaps(ctx) {
         aoDisc.position.set(x, y + 0.03, z);
         (targetGroup || root).add(aoDisc);
       }
-      // Automatic Living-World Animations (patrolling NPCs, swaying trees, bobbing vessels, slewing harbor cranes!)
+      // Automatic Living-World Animations (skeletal AnimationMixer + patrolling NPCs + 4-wheel spin + swaying trees + bobbing vessels!)
       const lower = String(glbName || '').toLowerCase();
       const baseY = clone.position.y;
       const phase = (x * 0.37 + z * 0.29) % 6.28;
+      if (wheelNodes.length) {
+        animatedEntityCount++;
+        animatedCallbacks.push((dt) => {
+          const spin = Math.min(dt || 0.016, 0.05) * 16.0;
+          for (let wi = 0; wi < wheelNodes.length; wi++) wheelNodes[wi].rotation.x += spin;
+        });
+      }
+      if (clips.length > 0) {
+        try {
+          const mixer = new THREE.AnimationMixer(clone);
+          const walkClip = clips.find((cl) => /walk|run/i.test(cl.name || '')) || clips[0];
+          const act = mixer.clipAction(walkClip);
+          act.time = Math.abs(phase) % Math.max(0.2, walkClip.duration || 1.0);
+          act.play();
+          animatedCallbacks.push((dt) => { mixer.update(Math.min(dt || 0.016, 0.05)); });
+        } catch (_) {}
+      }
       if ((lower.includes('_npc') || lower.includes('_hero')) && !lower.includes('coupe')) {
         animatedEntityCount++;
         const walkR = 2.6 + (Math.abs(Math.sin(phase)) * 1.4);
@@ -460,10 +504,10 @@ export function initBlockbusterMaps(ctx) {
           const ang = t * spd + phase;
           const nx = x + Math.cos(ang) * walkR;
           const nz = z + Math.sin(ang) * walkR * 0.7;
-          const ny = Math.abs(Math.sin(t * 7.2 + phase)) * 0.09;
+          const ny = clips.length > 0 ? 0 : Math.abs(Math.sin(t * 7.2 + phase)) * 0.09;
           clone.position.set(nx, baseY + ny, nz);
           clone.rotation.y = Math.atan2(-Math.sin(ang) * walkR, Math.cos(ang) * walkR * 0.7);
-          clone.rotation.z = Math.sin(t * 7.2 + phase) * 0.055;
+          if (clips.length === 0) clone.rotation.z = Math.sin(t * 7.2 + phase) * 0.055;
         });
       } else if (lower.includes('tree_3d')) {
         animatedEntityCount++;
@@ -489,8 +533,9 @@ export function initBlockbusterMaps(ctx) {
     try {
       gltfLoader.load(url, (gltf) => {
         if (!gltf || !gltf.scene) return;
-        glbCache.set(url, gltf.scene);
-        place(gltf.scene);
+        const entry = { scene: gltf.scene, animations: gltf.animations || [] };
+        glbCache.set(url, entry);
+        place(entry);
       }, undefined, () => {});
     } catch (_) {}
   };
@@ -557,15 +602,16 @@ export function initBlockbusterMaps(ctx) {
 
   const addGodRayShaft = (x, y, z, h, rTop, rBot, hex, opacity, tiltX, tiltZ) => {
     const geo = new THREE.CylinderGeometry(rTop || 1.2, rBot || 5.2, h || 24, 16, 1, true);
+    const baseOp = Math.min(0.055, (opacity || 0.06) * 0.65);
     const mat = new THREE.MeshBasicMaterial({
-      color: hex || 0xfde68a, transparent: true, opacity: opacity || 0.085,
+      color: hex || 0xfde68a, map: godRayTex, transparent: true, opacity: baseOp,
       blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
     });
     const m = new THREE.Mesh(geo, mat);
     m.position.set(x, y + (h || 24) * 0.45, z);
     m.rotation.set(tiltX || 0.22, 0, tiltZ || -0.18);
     root.add(m);
-    animatedCallbacks.push((dt, t) => { mat.opacity = (opacity || 0.085) * (0.85 + Math.sin(t * 1.1 + x) * 0.15); });
+    animatedCallbacks.push((dt, t) => { mat.opacity = baseOp * (0.85 + Math.sin(t * 1.1 + x) * 0.15); });
     return m;
   };
 
@@ -1241,7 +1287,6 @@ export function initBlockbusterMaps(ctx) {
     fcBay.rotation.x = -Math.PI / 2; fcBay.position.set(228, gh(188, -112) - 0.15, -112); q2.add(fcBay);
     addDiegeticSign(q1, 9.5, 0, -9, 'VENTURE CITY', 'FOUNDERS QUAD · SERIES A PLAZA', '#172033', '#38bdf8', -0.4);
     addDiegeticSign(q2, 152, gh(152, -104), -104, 'HARDWARE WATERFRONT', 'QUARTER II · SILICON BAY PIER', '#172033', '#0ea5e9', -0.35);
-    addDiegeticSign(q3, -142, gh(-142, -120), -120, 'VENTURE TOWER PLAZA', 'QUARTER III · FOUNDERS ARCHIVE', '#172033', '#818cf8', 0.4);
     addGodRayShaft(0, 0, -16, 26, 1.8, 7.2, 0xfef3c7, 0.075, 0.25, -0.2);
     for (let i = 0; i < 24; i++) {
       const a = (i / 24) * Math.PI * 2;
@@ -1254,6 +1299,7 @@ export function initBlockbusterMaps(ctx) {
     registerChunk(q2, 160, -110, 400);
 
     const q3 = new THREE.Group(); q3.name = 'Quarter3_VentureTower';
+    addDiegeticSign(q3, -142, gh(-142, -120), -120, 'VENTURE TOWER PLAZA', 'QUARTER III · FOUNDERS ARCHIVE', '#172033', '#818cf8', 0.4);
     const q3Pad = new THREE.Mesh(new THREE.CircleGeometry(36, 48), plazaMat);
     q3Pad.rotation.x = -Math.PI / 2; q3Pad.position.set(-150, gh(-150, -130) + 0.08, -130); q3Pad.receiveShadow = true; q3.add(q3Pad);
     mountGlb('sw_clock_tower_01.glb', -150, gh(-150, -145), -145, 16.0, 0, q3);
@@ -1653,42 +1699,42 @@ export function initBlockbusterMaps(ctx) {
     root.add(arenaPts);
     animatedCallbacks.push((dt, t) => { arenaPts.rotation.y = t * 0.08; });
 
-    // Distinct District 2: Spice Market Alley (56, -40) & District 3: Festival Canal Waterfront (-56, -38) with real Fresnel water!
-    const taY2 = gh(56, -40);
-    const taPad2 = new THREE.Mesh(new THREE.CircleGeometry(22, 32), new THREE.MeshStandardMaterial({ color: 0xcabca4, map: stoneMap, normalMap: stoneNorm, roughness: 0.78 }));
-    taPad2.rotation.x = -Math.PI / 2; taPad2.position.set(58, taY2 + 0.08, -42); root.add(taPad2);
-    mountGlb('bazaar_stall_3d.glb', 54, taY2, -46, 4.8, 0.4, root);
-    mountGlb('bazaar_stall_3d.glb', 64, taY2, -42, 4.8, -0.5, root);
-    mountGlb('ta_culinary_hearth_station_3d.glb', 58, taY2, -38, 3.4, 0.2, root);
-    mountGlb('taste_arena_artisan_kiosk.glb', 50, taY2, -36, 5.0, 0.6, root);
-    mountGlb('kuro_chef_npc.glb', 56, taY2, -40, 1.80, -0.3, root);
-    mountGlb('ash_peddler_npc.glb', 62, taY2, -44, 1.78, 0.4, root);
+    // Distinct District 2: Spice Market Alley (78, -56) & District 3: Festival Canal Waterfront (-78, -56) cleanly outside the r=66m stands!
+    const taY2 = gh(78, -56);
+    const taPad2 = new THREE.Mesh(new THREE.CircleGeometry(24, 32), new THREE.MeshStandardMaterial({ color: 0xcabca4, map: stoneMap, normalMap: stoneNorm, roughness: 0.78 }));
+    taPad2.rotation.x = -Math.PI / 2; taPad2.position.set(80, taY2 + 0.08, -58); root.add(taPad2);
+    mountGlb('bazaar_stall_3d.glb', 74, taY2, -62, 4.8, 0.4, root);
+    mountGlb('bazaar_stall_3d.glb', 86, taY2, -58, 4.8, -0.5, root);
+    mountGlb('ta_culinary_hearth_station_3d.glb', 78, taY2, -54, 3.4, 0.2, root);
+    mountGlb('taste_arena_artisan_kiosk.glb', 70, taY2, -52, 5.0, 0.6, root);
+    mountGlb('kuro_chef_npc.glb', 78, taY2, -56, 1.80, -0.3, root);
+    mountGlb('ash_peddler_npc.glb', 84, taY2, -60, 1.78, 0.4, root);
 
-    const taY3 = gh(-56, -38);
+    const taY3 = gh(-78, -56);
     const taCanalMat = _makeFresnelWaterMat(THREE, 0x0a2e3d, 0x60a5fa, 0xfde68a, 0.90);
     fresnelWaterMats.push(taCanalMat);
-    const taCanal = new THREE.Mesh(new THREE.CircleGeometry(24, 36), taCanalMat);
-    taCanal.rotation.x = -Math.PI / 2; taCanal.position.set(-62, taY3 + 0.10, -44); root.add(taCanal);
-    mountGlb('cedar_river_skiff.glb', -60, taY3 + 0.14, -40, 2.2, 0.45, root);
-    mountGlb('cedar_river_skiff.glb', -68, taY3 + 0.14, -48, 2.2, -0.3, root);
-    mountGlb('ta_judges_dais_table_3d.glb', -48, taY3, -34, 2.4, 0.5, root);
-    mountGlb('sw_gazebo_01.glb', -46, taY3, -44, 5.4, 0.4, root);
-    mountGlb('kenji_artisan_npc.glb', -50, taY3, -36, 1.80, 0.35, root);
+    const taCanal = new THREE.Mesh(new THREE.CircleGeometry(26, 36), taCanalMat);
+    taCanal.rotation.x = -Math.PI / 2; taCanal.position.set(-84, taY3 + 0.10, -62); root.add(taCanal);
+    mountGlb('cedar_river_skiff.glb', -82, taY3 + 0.14, -58, 2.2, 0.45, root);
+    mountGlb('cedar_river_skiff.glb', -90, taY3 + 0.14, -66, 2.2, -0.3, root);
+    mountGlb('ta_judges_dais_table_3d.glb', -70, taY3, -52, 2.4, 0.5, root);
+    mountGlb('sw_gazebo_01.glb', -68, taY3, -62, 5.4, 0.4, root);
+    mountGlb('kenji_artisan_npc.glb', -72, taY3, -54, 1.80, 0.35, root);
     addDiegeticSign(root, 11.5, 0.08, -11, 'TASTE ARENA', 'GRAND CULINARY AMPHITHEATER', '#2b1912', '#fbbf24', -0.5);
-    addDiegeticSign(root, 50, taY2, -30, 'SPICE MARKET ALLEY', 'DISTRICT II · ARTISAN HEARTHS', '#2b1912', '#f97316', -0.45);
-    addDiegeticSign(root, -46, taY3, -28, 'FESTIVAL CANAL DOCKS', 'DISTRICT III · WATERFRONT TASTING', '#2b1912', '#38bdf8', 0.45);
+    addDiegeticSign(root, 72, taY2, -46, 'SPICE MARKET ALLEY', 'DISTRICT II · ARTISAN HEARTHS', '#2b1912', '#f97316', -0.45);
+    addDiegeticSign(root, -68, taY3, -46, 'FESTIVAL CANAL DOCKS', 'DISTRICT III · WATERFRONT TASTING', '#2b1912', '#38bdf8', 0.45);
     addGodRayShaft(0, 0, -8, 26, 2.0, 7.5, 0xfde68a, 0.08, 0.22, -0.18);
 
     zones = [
       { id: 'arena_center_dais', name: 'Central Tasting Dais', center: [0, 0] },
-      { id: 'arena_spice_market', name: 'Spice Market Alley', center: [56, -40] },
-      { id: 'arena_festival_canal', name: 'Festival Canal Waterfront', center: [-56, -38] },
+      { id: 'arena_spice_market', name: 'Spice Market Alley', center: [78, -56] },
+      { id: 'arena_festival_canal', name: 'Festival Canal Waterfront', center: [-78, -56] },
     ];
     activeZone = zones[0].id;
     fastTravelPoints = [
       { id: 'ft_dais', name: 'Center Dais', pos: [0, 0] },
-      { id: 'ft_spice', name: 'Spice Market Alley', pos: [56, -40] },
-      { id: 'ft_canal', name: 'Festival Canal Docks', pos: [-56, -38] },
+      { id: 'ft_spice', name: 'Spice Market Alley', pos: [78, -56] },
+      { id: 'ft_canal', name: 'Festival Canal Docks', pos: [-78, -56] },
       { id: 'ft_trophy', name: 'Trophy Gallery', pos: [0, 26] },
     ];
   }
