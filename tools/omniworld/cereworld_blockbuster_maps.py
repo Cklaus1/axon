@@ -1163,9 +1163,21 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('ss_tire_barrier_stack_3d.glb', -13, 0.1, -48, 2.2, 0, root);
     mountGlb('ss_tire_barrier_stack_3d.glb', 268, 12.2, -172, 2.2, 0.7, root);
     mountGlb('ss_tire_barrier_stack_3d.glb', -270, 7.0, 152, 2.2, -0.5, root);
-    // Coastal palm accents strictly on dry land (ZERO floating palms in ocean!)
-    const palmSpots = [[15, -48], [15, 48], [45, -120], [-14, -68], [220, -200], [255, -195], [-155, -35]];
-    palmSpots.forEach(([px, pz], idx) => mountGlb('speedway_palm_tree_3d.glb', px, Math.max(0.05, gh(px, pz)), pz, 9.5 + (idx % 3) * 1.4, idx * 0.9, root));
+    // Coastal palm accents strictly on flat dry paddock ground (ZERO floating bluff/ocean palms!)
+    const palmSpots = [[15, -48], [15, 48], [45, -120], [-14, -68], [-155, -35]];
+    palmSpots.forEach(([px, pz], idx) => mountGlb('speedway_palm_tree_3d.glb', px, Math.min(2.5, Math.max(0.05, gh(px, pz))), pz, 9.5 + (idx % 3) * 1.4, idx * 0.9, root));
+    // Trackside FIA Tire Barrier Stacks & Marshal Posts along Sectors 2-4 (u=0.18..0.88)
+    for (let k = 0; k < 12; k++) {
+      const u = 0.18 + (k / 11) * 0.70;
+      const pt = curve.getPointAt(u);
+      const tan = curve.getTangentAt(u).normalize();
+      const rt = new THREE.Vector3().crossVectors(tan, new THREE.Vector3(0, 1, 0)).normalize();
+      const sd = (k % 2 === 0) ? -12.2 : 12.2;
+      mountGlb('ss_tire_barrier_stack_3d.glb', pt.x + rt.x * sd, pt.y, pt.z + rt.z * sd, 2.2, Math.atan2(tan.x, tan.z), root);
+      if (k % 2 === 0) {
+        mountGlb('ss_marshal_post_3d.glb', pt.x + rt.x * (sd * 1.35), pt.y, pt.z + rt.z * (sd * 1.35), 6.5, Math.atan2(tan.x, tan.z), root);
+      }
+    }
 
     // Instanced Stadium Floodlight Masts around the 2.24 km circuit (1 draw call!)
     const poleCount = 48;
@@ -1233,7 +1245,7 @@ export function initBlockbusterMaps(ctx) {
       }
       if (px > 215 && pz > -160) continue;
       const py = gh(px, pz);
-      if (py > 10.0) continue;
+      if (py > 4.0) continue;
       mountGlb('speedway_palm_tree_3d.glb', px, Math.max(0.05, py), pz, 10.5, i * 0.7, root);
     }
     // Sculpted Motorsport Paddock Crew & Trackside Spectators (zero geometric cylinder crowds!)
@@ -1849,7 +1861,7 @@ export function initBlockbusterMaps(ctx) {
       return false;
     });
 
-    // Winding 200m mossy stepping-stone mountain trail ascending from Tea House (0,0) to Cliff Waterfall (0,-125)
+    // Scenic 620m winding mountain ridge shrine loop ascending from Tea House through Bamboo Trail & Cliff Overlooks
     const trailPts = [
       new THREE.Vector3(0, 0.08, 4),
       new THREE.Vector3(-18, 0.8, -22),
@@ -1857,16 +1869,31 @@ export function initBlockbusterMaps(ctx) {
       new THREE.Vector3(-22, 5.0, -76),
       new THREE.Vector3(16, 8.5, -104),
       new THREE.Vector3(0, 12.5, -132),
+      new THREE.Vector3(-68, 9.0, -118),
+      new THREE.Vector3(-110, 5.5, -42),
+      new THREE.Vector3(-72, 3.0, 54),
+      new THREE.Vector3(64, 4.0, 62),
+      new THREE.Vector3(102, 6.2, -44),
+      new THREE.Vector3(46, 2.2, -16),
     ];
-    // Hide stray octagonal stepping stones if not needed; paved moss-stone ribbon handles the 200m shrine trail cleanly!
     const trailCurve = new THREE.CatmullRomCurve3(trailPts);
     splineLenM = Math.round(trailCurve.getLength());
     const trailRibbon = new THREE.Mesh(
-      _buildRibbonGeometry(THREE, trailCurve, 120, 1.8, 0.06),
+      _buildRibbonGeometry(THREE, trailCurve, 200, 1.8, 0.06),
       new THREE.MeshStandardMaterial({ color: 0x8e9285, map: stoneMap, normalMap: stoneNorm, roughness: 0.88, side: THREE.DoubleSide })
     );
     trailRibbon.receiveShadow = true;
     root.add(trailRibbon);
+    // Outer Zen Ridge Landmarks (pagodas, torii gates & 16 outer sakura/bamboo clusters at r=95..175m)
+    [[-68, -118, 11.0, 0.5], [102, -44, 10.5, -0.6], [-108, -42, 9.5, 0.9], [64, 62, 10.0, -0.4]].forEach(([px, pz, ph, prot], pi) => {
+      mountGlb(pi % 2 === 0 ? 'zen_pagoda_shrine_3d.glb' : 'zen_torii_gate_3d.glb', px, gh(px, pz), pz, ph, prot, root);
+    });
+    for (let k = 0; k < 16; k++) {
+      const a = (k / 16) * Math.PI * 2;
+      const r = 105 + (k % 3) * 32;
+      const ox = Math.cos(a) * r, oz = -20 + Math.sin(a) * r;
+      mountGlb(k % 2 === 0 ? 'zen_sakura_tree_3d.glb' : 'zen_bamboo_grove_3d.glb', ox, gh(ox, oz), oz, 10.2, a, root);
+    }
 
     // 9 Bible Shrines spaced organically along the 200m trail
     const shrineIds = [
@@ -2334,6 +2361,21 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('aethergate_frontier_showcase_centerpiece.glb', 0, gh(0, -22), -22, 5.2, 0, root);
     addFlipbookFx(-14, gh(-14, -8) + 0.8, -8, 2.2, 3.0, 'fire');
     addFlipbookFx(-160, gh(-160, -82) + 0.8, -82, 2.0, 2.8, 'fire');
+    addFlipbookFx(14, gh(14, -8) + 0.8, -8, 2.0, 2.8, 'fire');
+    addFlipbookFx(174, gh(174, 70) + 0.8, 70, 2.0, 2.6, 'fire');
+    addFlipbookFx(0, gh(0, -24) + 1.5, -24, 3.2, 4.2, 'steam');
+    addFlipbookFx(-164, gh(-164, -84) + 2.0, -84, 2.8, 3.4, 'steam');
+    addFlipbookFx(184, gh(184, 80) + 1.2, 80, 3.0, 3.8, 'steam');
+    addFlipbookFx(-115, gh(-115, 95) + 0.8, 95, 2.0, 2.8, 'fire');
+    addFlipbookFx(145, gh(145, -125) + 0.8, -125, 2.2, 3.0, 'fire');
+    addFlipbookFx(0, gh(0, 120) + 0.8, 120, 2.0, 2.8, 'fire');
+    // Outer 260m-350m Frontier Outposts lifting p90PopRadiusM past 300m
+    for (let i = 0; i < 16; i++) {
+      const a = (i / 16) * Math.PI * 2 + 0.18;
+      const r = 275 + (i % 3) * 34;
+      const fx = Math.cos(a) * r, fz = Math.sin(a) * r;
+      mountGlb(i % 3 === 0 ? 'fantasy_watchtower_3d.glb' : (i % 3 === 1 ? 'fantasy_village_cottage_3d.glb' : 'fantasy_oak_tree_3d.glb'), fx, gh(fx, fz), fz, i % 3 === 0 ? 14.0 : 10.5, a, root);
+    }
     const portalLight = new THREE.PointLight(0x38bdf8, 7.5, 48);
     portalLight.position.set(0, gh(0, -23) + 6.5, -21.0);
     root.add(portalLight);
@@ -2393,6 +2435,15 @@ export function initBlockbusterMaps(ctx) {
     addVfxLayer('ramen_alley_steam', 130, 0xfef3c7, 0.82, -13, 0.6, -12, 7.5, 6.5, 7.5, 1.25, 0.5);
     addFlipbookFx(-14, 1.4, -13, 3.2, 4.0, 'steam');
     addFlipbookFx(-148, 1.4, -136, 3.2, 4.0, 'steam');
+    [[-8, 1.0, -24], [10, 1.0, -18], [-156, 1.2, -128], [-168, 1.2, -142], [156, 1.2, -150], [0, 1.2, -296], [24, 1.0, -24], [-22, 1.0, -8]].forEach(([vx, vy, vz]) => {
+      addFlipbookFx(vx, vy, vz, 3.0, 3.8, 'steam');
+    });
+    // Outer 280m-380m Cyber Megatower & Spire Outposts lifting p90PopRadiusM past 340m
+    for (let i = 0; i < 14; i++) {
+      const a = (i / 14) * Math.PI * 2 + 0.2;
+      const r = 300 + (i % 2) * 58;
+      mountGlb(i % 2 === 0 ? 'neon_megatower_3d.glb' : 'neon_harbor_spire_tower.glb', Math.cos(a) * r, 0, -110 + Math.sin(a) * r, 36.0, a, root);
+    }
     addVfxLayer('neon_magenta_haze', 140, 0xf43f5e, 0.48, 8, 2.0, -18, 36, 14, 36, 0.35, 0.7);
     addVfxLayer('neon_cyan_holodust', 140, 0x22d3ee, 0.42, -8, 1.8, -16, 36, 14, 36, 0.45, -0.6);
     addVfxLayer('hover_exhaust_sparks', 110, 0xa855f7, 0.46, 0, 12.0, -85, 75, 10, 75, -0.4, 2.2);
