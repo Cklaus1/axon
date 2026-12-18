@@ -807,13 +807,21 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
   rivalCar.userData.isPrimitivePlaceholder = true; // renderer may swap in a cloned GLB supercar
   root.add(rivalCar);
 
-  // Glowing Golden Horizon Sunset Sun-Disc (Speedway landmark vista)
-  const sunDisc = new THREE.Mesh(
-    new THREE.CircleGeometry(14.0, 32),
-    new THREE.MeshBasicMaterial({ color: 0xffb347, transparent: true, opacity: 0.92, fog: false })
-  );
-  sunDisc.position.set(0, 19.0, -118.0);
-  root.add(sunDisc);
+  // [Wave 3A] Volumetric radial-gradient golden sunset halo Sprite
+  { const sunCv = document.createElement('canvas'); sunCv.width = sunCv.height = 256;
+    const sctx = sunCv.getContext('2d');
+    const sgr = sctx.createRadialGradient(128, 128, 0, 128, 128, 128);
+    sgr.addColorStop(0.0, 'rgba(255,236,160,1.0)');
+    sgr.addColorStop(0.35, 'rgba(255,170,60,0.92)');
+    sgr.addColorStop(0.72, 'rgba(255,90,30,0.42)');
+    sgr.addColorStop(1.0, 'rgba(0,0,0,0)');
+    sctx.fillStyle = sgr; sctx.fillRect(0, 0, 256, 256);
+    const sunTex = new THREE.CanvasTexture(sunCv);
+    const sunMat = new THREE.SpriteMaterial({ map: sunTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
+    const sunDisc = new THREE.Sprite(sunMat);
+    sunDisc.scale.set(42, 42, 1);
+    sunDisc.position.set(0, 19.0, -118.0);
+    root.add(sunDisc); }
 
   _raceState = {
     checkpoints,
@@ -885,20 +893,21 @@ function _buildZenHistoricalBiome(THREE, root, groundHeightAt){
     g.putImageData(imgData, 0, 0);
   }, true);
   koiRippleNorm.colorSpace = THREE.NoColorSpace;
+  // [Wave 3A] Zen Sanctuary koi water upgraded to dark reflective mirror-jade
   const koiWater = new THREE.MeshPhysicalMaterial({
     map: koiWaterTex,
-    color: 0x2dd4bf,
+    color: 0x0b3b3c,
     normalMap: koiRippleNorm,
     normalScale: new THREE.Vector2(0.28, 0.28),
-    roughness: 0.16,
-    metalness: 0.08,
-    clearcoat: 0.50,
-    clearcoatRoughness: 0.14,
-    envMapIntensity: 0.65,
-    emissive: 0x0f766e,
-    emissiveIntensity: 0.34,
+    roughness: 0.08,
+    metalness: 0.72,
+    clearcoat: 0.90,
+    clearcoatRoughness: 0.04,
+    envMapIntensity: 1.2,
+    emissive: 0x042a2b,
+    emissiveIntensity: 0.18,
     transparent: true,
-    opacity: 0.93,
+    opacity: 0.96,
   });
   _koiWaterMat = koiWater;
   _koiWaterTex = koiWaterTex;

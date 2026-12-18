@@ -1829,14 +1829,7 @@ export function initAethergateFoundersLine(ctx) {{
     lichen.position.set(ax, gy + 2.12, -26.91);
     aqueductGroup.add(lichen);
   }}
-  for (let k = 0; k < 3; k++) {{
-    const peak = new THREE.Mesh(
-      new THREE.ConeGeometry(8.5 + k * 2.0, 22 + k * 4.5, 5),
-      new THREE.MeshStandardMaterial({{ color: k === 1 ? 0x6f7a88 : 0x56606d, roughness: 0.92 }})
-    );
-    peak.position.set(-48 + k * 11, 8, -56 - k * 5);
-    aqueductGroup.add(peak);
-  }}
+  // [Wave 3A] Removed 3 primitive ConeGeometry grey pyramids protruding from hills behind castle.
   // (Flat grey cylinder spire removed — it read as a placeholder slab against the sky.)
   root.add(aqueductGroup);
 
@@ -1948,14 +1941,19 @@ export function initAethergateFoundersLine(ctx) {{
     if (len > 18) {{
       const startR = 18.0;
       const dirX = wx / len, dirZ = wz / len;
-      const segLen = len - startR;
-      const midR = startR + segLen * 0.5;
-      const mx = dirX * midR, mz = dirZ * midR;
-      const road = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.08, segLen), roadMat);
-      road.position.set(mx, (groundHeightAt ? groundHeightAt(mx, mz) : 0) + 0.03, mz);
-      road.rotation.y = Math.atan2(wx, wz);
-      road.receiveShadow = true;
-      root.add(road);
+      const totalSeg = len - startR;
+      const nSeg = Math.max(1, Math.ceil(totalSeg / 16));
+      const segLen = totalSeg / nSeg;
+      for (let si = 0; si < nSeg; si++) {{
+        const rMid = startR + segLen * (si + 0.5);
+        const mx = dirX * rMid, mz = dirZ * rMid;
+        const gy = groundHeightAt ? groundHeightAt(mx, mz) : 0;
+        const road = new THREE.Mesh(new THREE.BoxGeometry(3.2, 0.08, segLen), roadMat);
+        road.position.set(mx, gy + 0.06, mz);
+        road.rotation.y = Math.atan2(wx, wz);
+        road.receiveShadow = true;
+        root.add(road);
+      }}
     }}
   }}
   const districtCompass = document.createElement('div');

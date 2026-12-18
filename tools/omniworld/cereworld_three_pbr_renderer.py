@@ -1962,25 +1962,7 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
   const headPool = new THREE.Mesh(headPoolGeo, new THREE.MeshBasicMaterial({ map: warmGlowTex, color: 0xfff4d6, transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false }));
   headPool.position.set(0, 0.035, 2.75);
   carWrap.add(headPool);
-  // Recessed forged gunmetal alloy rims tucked cleanly INSIDE matte rubber tires (zero protruding white toy-car discs!)
-  const tireMat = new THREE.MeshStandardMaterial({ color: 0x111317, roughness: 0.90, metalness: 0.05 });
-  const rimMat = new THREE.MeshStandardMaterial({ color: 0x333a45, roughness: 0.24, metalness: 0.88 });
-  const caliperMat = new THREE.MeshStandardMaterial({ color: 0xb91c1c, roughness: 0.30, metalness: 0.55 });
-  for (const tz of [-1.52, 1.32]) {
-    for (const tx of [-0.82, 0.82]) {
-      const tire = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.36, 0.30, 18), tireMat);
-      tire.rotation.z = Math.PI / 2;
-      tire.position.set(tx, 0.36, tz);
-      carWrap.add(tire);
-      const rim = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, 0.25, 16), rimMat);
-      rim.rotation.z = Math.PI / 2;
-      rim.position.set(tx, 0.36, tz);
-      carWrap.add(rim);
-      const cal = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.13, 0.13), caliperMat);
-      cal.position.set(tx * 0.90, 0.38, tz - 0.09);
-      carWrap.add(cal);
-    }
-  }
+  // [Wave 3A] Procedural tire/rim/caliper CylinderGeometry pucks removed — the glb carries its own sculpted alloy wheels.
   const tipMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.90, blending: THREE.AdditiveBlending, depthWrite: false });
   const flameFadeTex = (window._cereFlameFadeTex = window._cereFlameFadeTex || (function(){
     const fc = document.createElement('canvas'); fc.width = 32; fc.height = 128;
@@ -9627,15 +9609,24 @@ window.__cereApplySeasonalHoliday = function(holidayId) {
   try {
     scene.background = new THREE.Color(cfg.bgHex);
     scene.fog = new THREE.FogExp2(cfg.fogHex, cfg.fogDensity);
+    // [Wave 3A] Night/dusk holidays now genuinely darken the scene instead of staying at bright noon luminance
+    const nightHolidays = ['lunar_lantern', 'diwali_lights', 'harvest_haunt', 'winter_frost'];
+    const duskHolidays = ['sakura_golden_week'];
+    const isNight = nightHolidays.includes(holidayId);
+    const isDusk = duskHolidays.includes(holidayId);
+    const sunInt = isNight ? 0.28 : isDusk ? 0.55 : cfg.sunInt;
+    const hemiInt = isNight ? 0.36 : isDusk ? 0.58 : 1.05;
+    const envInt = isNight ? 0.38 : isDusk ? 0.65 : (scene.environmentIntensity || 1.0);
     if (sunLight) {
       sunLight.color.setHex(cfg.sunHex);
-      sunLight.intensity = cfg.sunInt;
+      sunLight.intensity = sunInt;
     }
     if (hemiLight) {
       hemiLight.color.setHex(cfg.hemiSky);
       hemiLight.groundColor.setHex(cfg.hemiGnd);
-      hemiLight.intensity = 1.05;
+      hemiLight.intensity = hemiInt;
     }
+    if (scene && scene.environment) scene.environmentIntensity = envInt;
     // Add warm festival accent light near player
     const px = typeof playerX === 'number' ? playerX : 0;
     const pz = typeof playerZ === 'number' ? playerZ : 0;
@@ -9643,6 +9634,16 @@ window.__cereApplySeasonalHoliday = function(holidayId) {
     const festLight = new THREE.PointLight(cfg.sunHex, 3.2, 48);
     festLight.position.set(px, gh + 8.5, pz - 6.0);
     seasonGroup.add(festLight);
+    // [Wave 3A] Spawn 6 warm glowing PointLights around the courtyard so ground & avatars pool in golden festival light
+    for (let li = 0; li < 6; li++) {
+      const ang = (li / 6) * Math.PI * 2;
+      const lx = px + Math.cos(ang) * 26;
+      const lz = pz + Math.sin(ang) * 26;
+      const y = groundHeightAt ? groundHeightAt(lx, lz) + 4.5 : gh + 4.5;
+      const pgl = new THREE.PointLight(0xffb347, 4.5, 38);
+      pgl.position.set(lx, y, lz);
+      seasonGroup.add(pgl);
+    }
 
     // 2. Immediate 320 soft radial-textured seasonal particles (map: warmGlowTex, alphaTest: 0.01)
     const pCount = 320;

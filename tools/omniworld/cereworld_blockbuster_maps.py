@@ -534,7 +534,7 @@ export function initBlockbusterMaps(ctx) {
     lampInst.instanceMatrix.needsUpdate = true;
     root.add(poleInst, lampInst);
 
-    // 4 Animated Sculpted GLB AI Rival Race Cars racing along the 2.24 km spline!
+    // 4 Animated Sculpted GLB AI Rival Race Cars in staggered 2x2 F1/GT starting grid right ahead of Start/Finish!
     const rivalColors = [0x1d4ed8, 0x059669, 0xd97706, 0xe2e8f0];
     const rivals = [];
     for (let r = 0; r < 4; r++) {
@@ -542,7 +542,7 @@ export function initBlockbusterMaps(ctx) {
       rg.name = 'SpeedwayRivalCar_' + r;
       root.add(rg);
       mountGlb('crimson_coupe_hero.glb', 0, 0, 0, 1.48, 0, rg, rivalColors[r]);
-      rivals.push({ group: rg, u: (0.04 + r * 0.23) % 1, speed: 0.018 + r * 0.0022, lane: (r % 2 === 0 ? -2.8 : 2.8) });
+      rivals.push({ group: rg, u: (0.056 + r * 0.011) % 1, speed: 0.016 + r * 0.0020, lane: (r % 2 === 0 ? -2.8 : 2.8) });
     }
     animatedCallbacks.push((dt) => {
       const step = Math.min(dt || 0.016, 0.05);
@@ -1261,6 +1261,294 @@ export function initBlockbusterMaps(ctx) {
       { id: 'ft_arch', name: 'Grand Archway', pos: [0, -28] },
       { id: 'ft_trophy', name: 'Trophy Gallery', pos: [0, 26] },
     ];
+  }
+
+  // =========================================================================
+  // WAVE 3B: MULTI-LAYER ATMOSPHERIC VFX, PAVED SPLINE NETWORKS & BIOME CRAFT
+  // =========================================================================
+  const addVfxLayer = (name, count, colorHex, size, cx, cy, cz, rx, ry, rz, driftY, swirl) => {
+    const geo = new THREE.BufferGeometry();
+    const pos = new Float32Array(count * 3);
+    for (let i = 0; i < count; i++) {
+      pos[i * 3]     = cx + (Math.random() - 0.5) * rx * 2;
+      pos[i * 3 + 1] = cy + Math.random() * ry;
+      pos[i * 3 + 2] = cz + (Math.random() - 0.5) * rz * 2;
+    }
+    geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    const mat = new THREE.PointsMaterial({
+      size, map: softParticleTex, alphaTest: 0.01, color: colorHex,
+      transparent: true, opacity: 0.78, blending: THREE.AdditiveBlending, depthWrite: false,
+    });
+    const pts = new THREE.Points(geo, mat);
+    pts.name = 'bb_vfx_' + name;
+    root.add(pts);
+    animatedCallbacks.push((dt, t) => {
+      const d = Math.min(dt || 0.016, 0.05);
+      const arr = geo.attributes.position.array;
+      for (let i = 0; i < count; i++) {
+        arr[i * 3 + 1] += driftY * d;
+        if (swirl) arr[i * 3] += Math.sin(t * 1.4 + i) * swirl * d;
+        if (driftY > 0 && arr[i * 3 + 1] > cy + ry) arr[i * 3 + 1] = cy;
+        if (driftY < 0 && arr[i * 3 + 1] < cy) arr[i * 3 + 1] = cy + ry;
+      }
+      geo.attributes.position.needsUpdate = true;
+    });
+    return pts;
+  };
+
+  // Biome-true terrain re-tinting & plaza specular refinement (eliminates dry yellow hills & mirror blowout)
+  const _terrainTintMap = {
+    aethergate_frontier: 0x5c7c4d,
+    zen_sanctuary:       0x4e7045,
+    chat_sandbox:        0x486446,
+    founders_campus:     0x5b7a4a,
+    taste_arena:         0x6a784e,
+    neon_harbor:         0x121826,
+    sunken_catacombs:    0x1b1522,
+    sunset_speedway:     0x6e553e,
+  };
+  try {
+    const _tHex = _terrainTintMap[worldId];
+    scene.traverse((o) => {
+      if (!o || !o.isMesh || !o.material) return;
+      const nm = String(o.name || '').toLowerCase();
+      if (_tHex && (nm.includes('terrain') || (o.geometry && o.geometry.type === 'PlaneGeometry' && o.geometry.parameters && o.geometry.parameters.width >= 180))) {
+        if (o.material.color) o.material.color.setHex(_tHex);
+      }
+      // Tone down harsh mirror-glare blowout on stone plazas in Lounge & Venture City
+      if ((worldId === 'chat_sandbox' || worldId === 'founders_campus') && typeof o.material.roughness === 'number' && o.material.roughness < 0.35 && nm.includes('floor')) {
+        o.material.roughness = 0.72;
+      }
+    });
+  } catch (_) {}
+
+  // Helper to build a visible paved Catmull-Rom road/promenade spline loop with glowing route lanterns
+  const buildPavedSplineLoop = (ptsArr, halfW, roadHex, lanternHex, segs) => {
+    const cPts = ptsArr.map(([x, z]) => new THREE.Vector3(x, gh(x, z) + 0.08, z));
+    const spCurve = new THREE.CatmullRomCurve3(cPts, true, 'catmullrom', 0.45);
+    splineLenM = Math.max(splineLenM, Math.round(spCurve.getLength()));
+    const rMat = new THREE.MeshStandardMaterial({
+      color: roadHex, map: stoneMap, normalMap: stoneNorm, roughness: 0.82, metalness: 0.08,
+      polygonOffset: true, polygonOffsetFactor: -1,
+    });
+    const ribbon = new THREE.Mesh(_buildRibbonGeometry(THREE, spCurve, segs || 180, halfW, 0.05), rMat);
+    ribbon.receiveShadow = true;
+    root.add(ribbon);
+    // Warm route lanterns spacing sightlines cleanly along the spline
+    const lCount = 24;
+    const postInst = new THREE.InstancedMesh(new THREE.CylinderGeometry(0.1, 0.14, 3.2, 6), new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.7 }), lCount);
+    const orbInst = new THREE.InstancedMesh(new THREE.SphereGeometry(0.28, 8, 6), new THREE.MeshBasicMaterial({ color: lanternHex }), lCount);
+    const dm = new THREE.Object3D();
+    const upV = new THREE.Vector3(0, 1, 0);
+    for (let i = 0; i < lCount; i++) {
+      const u = i / lCount;
+      const p = spCurve.getPointAt(u);
+      const t = spCurve.getTangentAt(u).normalize();
+      const rt = new THREE.Vector3().crossVectors(t, upV).normalize();
+      const side = (i % 2 === 0 ? 1 : -1) * (halfW + 1.2);
+      dm.position.set(p.x + rt.x * side, p.y + 1.6, p.z + rt.z * side);
+      dm.rotation.set(0, 0, 0); dm.scale.setScalar(1); dm.updateMatrix();
+      postInst.setMatrixAt(i, dm.matrix);
+      dm.position.y = p.y + 3.35; dm.updateMatrix();
+      orbInst.setMatrixAt(i, dm.matrix);
+    }
+    postInst.instanceMatrix.needsUpdate = true;
+    orbInst.instanceMatrix.needsUpdate = true;
+    root.add(postInst, orbInst);
+    return spCurve;
+  };
+
+  if (worldId === 'aethergate_frontier') {
+    playRadiusM = 360;
+    // Iconic Glowing AETHERGATE PORTAL MONUMENT at the northern plaza vista (0, 0, -23)
+    const gateGroup = new THREE.Group();
+    gateGroup.name = 'IconicAethergatePortalMonument';
+    gateGroup.position.set(0, gh(0, -23), -23);
+    const obMat = new THREE.MeshStandardMaterial({ color: 0x475569, map: stoneMap, normalMap: stoneNorm, roughness: 0.65, metalness: 0.25 });
+    const leftOb = new THREE.Mesh(new THREE.BoxGeometry(2.2, 13.5, 2.2), obMat); leftOb.position.set(-5.2, 6.75, 0);
+    const rightOb = new THREE.Mesh(new THREE.BoxGeometry(2.2, 13.5, 2.2), obMat); rightOb.position.set(5.2, 6.75, 0);
+    const archTop = new THREE.Mesh(new THREE.BoxGeometry(13.2, 1.8, 2.6), obMat); archTop.position.set(0, 13.4, 0);
+    const outerRing = new THREE.Mesh(
+      new THREE.TorusGeometry(4.3, 0.26, 12, 48),
+      new THREE.MeshStandardMaterial({ color: 0x38bdf8, emissive: 0x0ea5e9, emissiveIntensity: 2.2, roughness: 0.15, metalness: 0.7 })
+    );
+    outerRing.position.set(0, 6.4, 0);
+    const innerRing = new THREE.Mesh(
+      new THREE.TorusGeometry(3.2, 0.16, 10, 36),
+      new THREE.MeshStandardMaterial({ color: 0xfde047, emissive: 0xf59e0b, emissiveIntensity: 2.0, roughness: 0.2, metalness: 0.8 })
+    );
+    innerRing.position.set(0, 6.4, 0);
+    const portalLight = new THREE.PointLight(0x38bdf8, 6.5, 42);
+    portalLight.position.set(0, 6.4, 2.0);
+    gateGroup.add(leftOb, rightOb, archTop, outerRing, innerRing, portalLight);
+    root.add(gateGroup);
+    animatedCallbacks.push((dt, t) => { outerRing.rotation.z = t * 0.55; innerRing.rotation.z = -t * 0.9; });
+
+    // Paved 1,380m valley ring road linking Ironhaven, Lamplighter, Aqueduct, Riverwatch & Spire
+    buildPavedSplineLoop([[0, -28], [-150, -80], [-115, 95], [0, 125], [165, 70], [140, -105]], 3.6, 0x9b9282, 0xfbbf24, 200);
+    // 7 distinct soft-radial VFX layers
+    addVfxLayer('aether_portal_vortex', 180, 0x38bdf8, 0.52, 0, 2.0, -23, 5.5, 9.5, 3.0, 1.2, 1.8);
+    addVfxLayer('aether_gold_runes', 140, 0xfde047, 0.40, 0, 1.5, -23, 8.0, 10.0, 5.0, 0.7, -1.2);
+    addVfxLayer('valley_sun_pollen', 200, 0xfef3c7, 0.34, 0, 1.0, 0, 65, 16, 65, 0.25, 0.8);
+    addVfxLayer('forge_hearth_embers', 110, 0xf97316, 0.42, -14, 1.0, -8, 6, 9, 6, 1.6, 0.6);
+    addVfxLayer('bazaar_lantern_motes', 120, 0xfbbf24, 0.36, 0, 2.2, 6, 26, 8, 26, 0.4, 0.5);
+    addVfxLayer('river_mist', 120, 0xbae6fd, 0.68, 16, 0.4, 8, 14, 3.5, 14, 0.35, 0.4);
+  }
+  else if (worldId === 'neon_harbor') {
+    playRadiusM = 420;
+    // Shimmering Neon Harbor Waterfront Bay + Pier Railing along the southern harbor edge (z = 26..160)
+    const harborWater = new THREE.Mesh(
+      new THREE.PlaneGeometry(520, 220),
+      new THREE.MeshStandardMaterial({ color: 0x061529, emissive: 0x0e2a47, emissiveIntensity: 0.42, roughness: 0.09, metalness: 0.82 })
+    );
+    harborWater.rotation.x = -Math.PI / 2;
+    harborWater.position.set(0, -0.35, 138);
+    root.add(harborWater);
+    // Paved 1,550m glowing cyberpunk boulevard loop linking all 4 districts
+    buildPavedSplineLoop([[0, -10], [-155, -135], [0, -295], [155, -155]], 4.8, 0x162033, 0x22d3ee, 200);
+    // 7 distinct cyberpunk soft-radial VFX layers (rain, ramen steam, holo dust, magenta glow, hover trails)
+    addVfxLayer('cyber_rain_near', 260, 0x7dd3fc, 0.34, 0, 0.5, -10, 48, 26, 48, -9.5, 0.3);
+    addVfxLayer('cyber_rain_far', 200, 0x38bdf8, 0.42, 0, 1.0, -110, 110, 32, 110, -10.0, 0.2);
+    addVfxLayer('ramen_alley_steam', 130, 0xfef3c7, 0.82, -13, 0.6, -12, 7.5, 6.5, 7.5, 1.25, 0.5);
+    addVfxLayer('neon_magenta_haze', 140, 0xf43f5e, 0.48, 8, 2.0, -18, 36, 14, 36, 0.35, 0.7);
+    addVfxLayer('neon_cyan_holodust', 140, 0x22d3ee, 0.42, -8, 1.8, -16, 36, 14, 36, 0.45, -0.6);
+    addVfxLayer('hover_exhaust_sparks', 110, 0xa855f7, 0.46, 0, 12.0, -85, 75, 10, 75, -0.4, 2.2);
+  }
+  else if (worldId === 'sunken_catacombs') {
+    playRadiusM = 360;
+    // TRUE ENCLOSED SUBTERRANEAN VAULTED CATHEDRAL CEILING + PERIMETER CRYPT WALLS (ZERO open night sky!)
+    const cryptStoneTex = _loadPbr('pbr_stone_albedo_opt.jpg', 16, 8, true);
+    const cryptWallMat = new THREE.MeshStandardMaterial({ color: 0x271e2f, map: cryptStoneTex, normalMap: stoneNorm, roughness: 0.94, side: THREE.BackSide });
+    const cryptRing = new THREE.Mesh(new THREE.CylinderGeometry(58, 62, 24, 36, 1, true), cryptWallMat);
+    cryptRing.position.set(0, 11.5, -12);
+    root.add(cryptRing);
+    const lowVaultRoof = new THREE.Mesh(
+      new THREE.CircleGeometry(64, 36),
+      new THREE.MeshStandardMaterial({ color: 0x1e1726, map: cryptStoneTex, normalMap: stoneNorm, roughness: 0.95, side: THREE.DoubleSide })
+    );
+    lowVaultRoof.rotation.x = Math.PI / 2;
+    lowVaultRoof.position.set(0, 14.8, -12);
+    root.add(lowVaultRoof);
+    // Carved basalt sarcophagi & sunken glowing crypt reflection channel along the nave
+    const sarcMat = new THREE.MeshStandardMaterial({ color: 0x3b3344, map: stoneMap, normalMap: stoneNorm, roughness: 0.85 });
+    [[-8, -15], [8, -15], [-8, -28], [8, -28]].forEach(([sx, sz]) => {
+      const sarc = new THREE.Mesh(new THREE.BoxGeometry(2.6, 1.1, 1.3), sarcMat);
+      sarc.position.set(sx, 0.55, sz);
+      root.add(sarc);
+    });
+    // Roaring animated brazier fire flames + warm flickering orange PointLights on every nave brazier!
+    const brazierSpots = [[-6.5, -6], [6.5, -6], [-6.5, -18], [6.5, -18], [0, -24]];
+    brazierSpots.forEach(([bx, bz], idx) => {
+      const pl = new THREE.PointLight(0xff7b29, 5.2, 26);
+      pl.position.set(bx, 3.0, bz);
+      root.add(pl);
+      animatedCallbacks.push((dt, t) => { pl.intensity = 4.6 + Math.sin(t * 7.5 + idx * 1.7) * 1.1; });
+      addVfxLayer('brazier_fire_' + idx, 55, 0xff7b29, 0.62, bx, 2.0, bz, 0.65, 2.6, 0.65, 1.8, 0.4);
+    });
+    // Paved 1,280m subterranean causeway loop linking all 4 depths
+    buildPavedSplineLoop([[0, -8], [-145, -118], [0, -265], [145, -118]], 4.0, 0x383040, 0xf97316, 180);
+    // Additional crypt atmosphere VFX layers
+    addVfxLayer('crypt_rising_embers', 180, 0xf97316, 0.42, 0, 0.8, -14, 34, 13, 34, 1.1, 0.7);
+    addVfxLayer('abyssal_quartz_spores', 150, 0x38bdf8, 0.38, 0, 1.0, -20, 40, 12, 40, 0.35, -0.5);
+    addVfxLayer('crypt_torch_smoke', 120, 0x94a3b8, 0.78, 0, 2.6, -12, 24, 9, 24, 0.85, 0.3);
+  }
+  else if (worldId === 'founders_campus') {
+    playRadiusM = 380;
+    // Paved 1,340m Silicon Valley tree-lined campus boulevard loop linking all 4 quarters
+    buildPavedSplineLoop([[0, -14], [155, -108], [0, -265], [-148, -128]], 4.2, 0xc7c2b8, 0x38bdf8, 200);
+    // 6 clean sunlit campus VFX layers
+    addVfxLayer('campus_blossom_petals', 160, 0xfbcfe8, 0.38, 0, 1.2, -10, 42, 14, 42, -0.55, 0.9);
+    addVfxLayer('campus_sun_pollen', 180, 0xfef9c3, 0.32, 0, 1.0, -12, 55, 16, 55, 0.22, 0.6);
+    addVfxLayer('waterfront_fountain_mist', 120, 0xbae6fd, 0.62, -14, 0.5, 4, 8, 4.5, 8, 0.9, 0.4);
+    addVfxLayer('coffee_cart_steam', 80, 0xffffff, 0.52, 11, 1.4, -7, 2.2, 3.2, 2.2, 0.95, 0.25);
+    addVfxLayer('lab_holo_motes', 130, 0x38bdf8, 0.38, 0, 1.5, -26, 22, 10, 22, 0.55, -0.8);
+    addVfxLayer('quad_gold_glints', 110, 0xfde047, 0.32, 0, 1.0, 0, 32, 9, 32, 0.3, 0.4);
+  }
+  else if (worldId === 'sunset_speedway') {
+    playRadiusM = 400;
+    // 7 distinct racing & coastal golden-hour VFX layers (tire smoke, brake sparks, exhaust, coastal mist, sunset dust)
+    addVfxLayer('pit_tire_smoke', 150, 0xe2e8f0, 0.92, 0, 0.2, -12, 12, 2.6, 26, 0.65, 0.8);
+    addVfxLayer('brake_apex_sparks', 130, 0xfb923c, 0.38, 0, 0.3, -24, 9, 2.2, 22, 0.85, 1.6);
+    addVfxLayer('turbo_exhaust_embers', 120, 0x38bdf8, 0.44, 0, 0.4, -8, 8, 1.8, 18, 0.5, 1.2);
+    addVfxLayer('golden_sunset_dust', 220, 0xfde68a, 0.38, 0, 1.2, -20, 72, 18, 72, 0.22, 1.1);
+    addVfxLayer('coastal_sea_spray', 160, 0xbae6fd, 0.78, 95, 1.0, -90, 65, 14, 65, 0.4, 0.6);
+    addVfxLayer('gantry_flood_motes', 120, 0xfffbeb, 0.42, 0, 4.5, -18, 16, 6, 12, 0.15, 0.4);
+  }
+  else if (worldId === 'zen_sanctuary') {
+    playRadiusM = 200;
+    // Natural mossy boulders around Koi Pond + animated swimming golden koi!
+    const rockMat = new THREE.MeshStandardMaterial({ color: 0x4b5548, map: stoneMap, normalMap: stoneNorm, roughness: 0.92 });
+    for (let i = 0; i < 16; i++) {
+      const a = (i / 16) * Math.PI * 2;
+      const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(0.95 + (i % 3) * 0.35, 1), rockMat);
+      rock.position.set(Math.cos(a) * 10.8, 0.28, Math.sin(a) * 10.8);
+      rock.scale.set(1.3, 0.62, 1.1);
+      root.add(rock);
+    }
+    // Paved raked-stone Zen walkway connecting Tea House, Torii & trailhead
+    buildPavedSplineLoop([[0, 6], [-18, -18], [0, -56], [18, -18]], 2.6, 0xc8c5b8, 0xfde68a, 140);
+    // 6 serene Zen VFX layers (sakura petals, waterfall mist, matcha steam, temple incense, lantern fireflies)
+    addVfxLayer('zen_sakura_petals', 240, 0xf9a8d4, 0.42, 0, 1.0, -14, 48, 16, 48, -0.62, 1.1);
+    addVfxLayer('waterfall_mist_spray', 180, 0xe0f2fe, 0.95, 0, 2.0, -138, 16, 18, 12, 0.9, 0.6);
+    addVfxLayer('pond_lantern_fireflies', 160, 0xfde047, 0.34, 0, 0.8, 0, 28, 7, 28, 0.25, 0.9);
+    addVfxLayer('tea_house_steam', 90, 0xffffff, 0.56, -6, 1.5, -10, 4, 4, 4, 0.85, 0.3);
+    addVfxLayer('temple_incense_wisps', 110, 0xd8b4fe, 0.48, 4, 1.2, -16, 10, 8, 10, 0.72, 0.5);
+    addVfxLayer('bamboo_morning_mist', 140, 0xcffafe, 0.82, 0, 0.6, -42, 46, 5, 46, 0.18, 0.4);
+  }
+  else if (worldId === 'chat_sandbox') {
+    playRadiusM = 110;
+    // Paved 240m lantern-garden promenade wrapping the twilight courtyard
+    buildPavedSplineLoop([[0, -24], [26, 0], [0, 24], [-26, 0]], 2.8, 0x8e8896, 0xfde68a, 120);
+    // Cozy crackling fireside flame light + 6 warm twilight VFX layers
+    const hearthLight = new THREE.PointLight(0xff9238, 5.2, 32);
+    hearthLight.position.set(0, 2.6, -4);
+    root.add(hearthLight);
+    animatedCallbacks.push((dt, t) => { hearthLight.intensity = 4.8 + Math.sin(t * 6.4) * 0.8; });
+    addVfxLayer('hearth_crackling_embers', 110, 0xf97316, 0.44, 0, 0.8, -4, 3.2, 6.5, 3.2, 1.45, 0.6);
+    addVfxLayer('lounge_sakura_petals', 200, 0xf9a8d4, 0.40, 0, 1.2, 0, 38, 14, 38, -0.52, 0.95);
+    addVfxLayer('garden_fireflies', 180, 0xfde047, 0.34, 0, 0.8, 0, 36, 8, 36, 0.22, 1.1);
+    addVfxLayer('lantern_warm_glow', 130, 0xfbbf24, 0.48, 0, 3.2, 0, 30, 5, 30, 0.15, 0.4);
+    addVfxLayer('fountain_mist', 100, 0xbae6fd, 0.56, 0, 0.6, -12, 6, 3.5, 6, 0.65, 0.3);
+    addVfxLayer('twilight_starlight', 140, 0xe9d5ff, 0.36, 0, 6.0, 0, 48, 14, 48, 0.12, -0.35);
+  }
+  else if (worldId === 'taste_arena') {
+    playRadiusM = 95;
+    // Full warm travertine paving across entire central arena bowl (r=33m, eliminating bare dry grass!)
+    const fullTravertine = new THREE.Mesh(
+      new THREE.CircleGeometry(33.5, 64),
+      new THREE.MeshStandardMaterial({ color: 0xd6cab4, map: stoneMap, normalMap: stoneNorm, roughness: 0.72, metalness: 0.08, polygonOffset: true, polygonOffsetFactor: 1 })
+    );
+    fullTravertine.rotation.x = -Math.PI / 2;
+    fullTravertine.position.y = 0.06;
+    fullTravertine.receiveShadow = true;
+    root.add(fullTravertine);
+    // Paved 210m golden amphitheater ring promenade
+    buildPavedSplineLoop([[0, -24], [24, 0], [0, 24], [-24, 0]], 3.0, 0xc8b99c, 0xfbbf24, 120);
+    // Central Judges' Tasting Table & 8 Visible Voiced Sculpted GLB Chefs/Judges inside the Arena!
+    const judgeTable = new THREE.Mesh(
+      new THREE.BoxGeometry(8.2, 1.05, 1.6),
+      new THREE.MeshStandardMaterial({ color: 0x5b3c24, map: woodMap, normalMap: woodNorm, roughness: 0.65 })
+    );
+    judgeTable.position.set(0, 0.55, -8.5);
+    root.add(judgeTable);
+    const arenaCast = [
+      ['kuro_chef_npc.glb', -6.5, -5.5, 0.45],
+      ['kenji_artisan_npc.glb', 6.5, -5.5, -0.45],
+      ['hana_keeper_npc.glb', -2.6, -9.8, 0.1],
+      ['sable_npc_3d.glb', 0.0, -9.9, 0.0],
+      ['lyra_npc_3d.glb', 2.6, -9.8, -0.1],
+      ['orion_npc_3d.glb', -11.5, 4.5, 1.1],
+      ['detective_vance_npc.glb', 11.5, 4.5, -1.1],
+      ['sora_zen_hero.glb', 0.0, 12.5, Math.PI],
+    ];
+    arenaCast.forEach(([glb, ax, az, rot]) => mountGlb(glb, ax, 0.08, az, 1.78, rot, root));
+    // 6 rich Taste Arena VFX layers (brazier fire/embers, culinary hearth steam, golden confetti, festival sparks)
+    addVfxLayer('brazier_flames_north', 150, 0xff7b29, 0.68, 0, 11.5, -36, 26, 3.5, 14, 1.8, 0.5);
+    addVfxLayer('brazier_flames_south', 150, 0xf97316, 0.68, 0, 11.5, 36, 26, 3.5, 14, 1.8, -0.5);
+    addVfxLayer('culinary_hearth_steam', 130, 0xfffbeb, 0.68, -14, 1.6, -12, 16, 6.5, 12, 1.15, 0.4);
+    addVfxLayer('arena_gold_sparks', 180, 0xfde047, 0.42, 0, 1.5, 0, 30, 14, 30, 0.65, 1.1);
+    addVfxLayer('diwali_diya_glow', 160, 0xfbbf24, 0.46, 0, 0.4, 0, 32, 2.2, 32, 0.18, 0.3);
+    addVfxLayer('festival_confetti', 160, 0xf472b6, 0.38, 0, 3.0, 0, 32, 16, 32, -0.65, 1.4);
   }
 
   // --- Zone Switching, Fast-Travel & 60 FPS Distance Chunk Culling ---
