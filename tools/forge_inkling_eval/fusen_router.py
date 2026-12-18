@@ -12468,7 +12468,7 @@ def make_handler(engine: FusenRouterEngine):
             elif _p == "/v1/cereworld/godmode/snapshot":
                 try:
                     _ensure_omniworld_path()
-                    from tools.omniworld.cereworld_god_mode_ops import GodModeOpsStore
+                    from cereworld_god_mode_ops import GodModeOpsStore
                     _wid = _qs.get("world", ["neon_harbor"])[0]
                     _actor = _qs.get("actor", ["anon"])[0]
                     _snap = GodModeOpsStore().get_god_mode_snapshot(world_id=_wid, actor_id=_actor)
@@ -14755,7 +14755,7 @@ def make_handler(engine: FusenRouterEngine):
                     return
                 _gpath = urllib.parse.urlsplit(self.path).path
                 _ensure_omniworld_path()
-                from tools.omniworld.cereworld_god_mode_ops import GodModeOpsStore
+                from cereworld_god_mode_ops import GodModeOpsStore
                 _wid = str(_body.get("world_id", "neon_harbor"))
                 _actor = str(_body.get("actor_id", "anon"))
                 try:
