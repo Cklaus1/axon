@@ -56,7 +56,39 @@ PILLARS = (
     "motion_skeletal",
     "terrain_vfx",
     "audio_foley_spatial",
+    "terrain_foliage_grass",
+    "water_lighting_csm",
+    "crowd_mocap_gaze",
 )
+
+PILLAR_RUBRICS: dict[str, str] = {
+    "asset_turntable_3d": "Evaluate 360-degree silhouette, clean bevels, non-smeared side/back PBR textures, baked cavity AO, and ground-contact trim.",
+    "motion_skeletal": "Evaluate clean skins=1 bone deformation, foot grounding at Z=0, weight-shifted locomotion/combat NLA arcs, and readable 2-frame motion displacement.",
+    "terrain_vfx": "Evaluate 4-channel terrain splatmaps, seamless detail normals, 4x4 animated flipbook fire/steam VFX, and 0 untextured PointsMaterial.",
+    "audio_foley_spatial": "Evaluate -16 LUFS/-1 dBTP mix bus, 4-layer ACE-Step adaptive stems, 48kHz mono 4x round-robin TangoFlux foley, acoustic IR reverb, and 16+ 3D HRTF emitters.",
+    "terrain_foliage_grass": "Evaluate GPU-instanced wind-swaying grass/groundcover density, seamless macro-micro detail normals, alpha-feathered plaza skirts, and zero plastic hills.",
+    "water_lighting_csm": "Evaluate Fresnel/depth/foam shoreline water shaders, 2048x2048 player-tracking CSM directional shadows, Fresnel soft-edge god rays, and cohesive biome color grading.",
+    "crowd_mocap_gaze": "Evaluate GPU-instanced animated crowds (60+ spectators/citizens), active patrolling NPCs, NPC gaze IK, and contextual world activity (cooking/driving/cheering).",
+}
+
+NAS_STUDIO_MODELS: dict[str, Path] = {
+    "trellis_360_pbr": Path("/mnt/nas/Models/hf-research/microsoft--TRELLIS-image-large"),
+    "unirig_universal": Path("/mnt/nas/Models/hf-research/VAST-AI--UniRig"),
+    "flux2_2d_art": Path("/mnt/nas/Models/hf-research/black-forest-labs--FLUX.2-klein-4B"),
+    "zimage_turbo_2d": Path("/mnt/nas/Models/hf-research/Tongyi-MAI--Z-Image-Turbo"),
+    "acestep_music": Path("/mnt/nas/Models/hf-research/ACE-Step--ACE-Step-v1-3.5B"),
+}
+
+WORLD_ACOUSTIC_IRS: dict[str, str] = {
+    "aethergate_frontier": "ir_valley_stone_arch.wav",
+    "neon_harbor": "ir_wet_cyber_alley.wav",
+    "sunken_catacombs": "ir_cathedral_crypt.wav",
+    "founders_campus": "ir_open_glass_quad.wav",
+    "sunset_speedway": "ir_coastal_canyon.wav",
+    "zen_sanctuary": "ir_cedar_temple_grove.wav",
+    "chat_sandbox": "ir_twilight_courtyard.wav",
+    "taste_arena": "ir_stone_amphitheater.wav",
+}
 
 WORLDBUILDER_ASSET_SLOTS = (
     "worldbuilder_taste_prm_router",
@@ -672,10 +704,12 @@ def _call_mel_pillar(pillar: str, item_id: str, evidence: dict, taste_notes: str
 
 
 def _call_teacher_pillar(pillar: str, item_id: str, evidence: dict, image_path: Path | None = None) -> tuple[str, dict]:
-    """Use Fable 5.2 for 3D/Motion/TerrainVFX pillars and Neon for AudioFoley/Motion pillars."""
+    """Use Fable 5.2 for 3D/Motion/TerrainVFX/Lighting/Crowd pillars and Neon for AudioFoley."""
+    rubric = PILLAR_RUBRICS.get(pillar, "")
     prompt = (
-        f"You are {'Neon (Lead Audio/Foley/Spatial Sound Director)' if pillar == 'audio_foley_spatial' else 'Fable 5.2 (Lead AAA 3D Asset, Rigging & VFX Art Director)'}. "
+        f"You are {'Neon (Lead Audio/Foley/Spatial Sound Director)' if pillar == 'audio_foley_spatial' else 'Fable 5.2 (Lead AAA 3D Asset, Rigging, Lighting & World Art Director)'}. "
         f"Strictly score CereWorld Pipeline Pillar '{pillar}' for '{item_id}' (0-10 AAA standard; reject < 7.0). "
+        f"{rubric} "
         "NEVER soften scores. Return STRICT JSON ONLY: "
         '{"score": float, "pass_gate": bool, "why": "1-2 sharp sentences", "defects": ["..."], "fixes": ["..."]}.\n'
         f"EVIDENCE:\n{json.dumps(evidence, indent=2)}"
@@ -972,9 +1006,83 @@ def select_lod_decimation_pareto(tri_count: int, is_hero: bool = False, vram_bud
     }
 
 
+def check_nas_studio_models() -> dict:
+    """Verify local NAS open-weights 3D/2D/Rigging/Audio foundation models (TRELLIS, UniRig, FLUX.2, Z-Image, ACE-Step)."""
+    models: dict[str, dict] = {}
+    for key, mdir in NAS_STUDIO_MODELS.items():
+        exists = mdir.is_dir()
+        detail: dict[str, bool] = {"dir_exists": exists}
+        if key == "trellis_360_pbr":
+            detail["pipeline_json"] = (mdir / "pipeline.json").is_file()
+            detail["ckpts_dir"] = (mdir / "ckpts").is_dir()
+        elif key == "unirig_universal":
+            detail["skeleton_ckpt"] = (mdir / "skeleton").is_dir()
+            detail["skin_ckpt"] = (mdir / "skin").is_dir()
+        models[key] = {"path": str(mdir), "ready": all(detail.values()), "checks": detail}
+    return {
+        "ok": all(v["ready"] for v in models.values()),
+        "ready_count": sum(1 for v in models.values() if v["ready"]),
+        "total_count": len(models),
+        "models": models,
+    }
+
+
+def validate_style_palette(world_id: str) -> dict:
+    """Pre-Publish Style-Palette, 2D Diegetic Art, PBR Detail Normal & Acoustic IR Validator."""
+    from PIL import Image
+    import numpy as np
+
+    banner_path = MEDIA_DIR / f"art2d_banner_{world_id}.jpg"
+    detail_normals = [
+        MEDIA_DIR / "pbr_detail_grass_meadow_normal.jpg",
+        MEDIA_DIR / "pbr_detail_cobble_moss_normal.jpg",
+        MEDIA_DIR / "pbr_detail_wet_asphalt_normal.jpg",
+        MEDIA_DIR / "pbr_detail_crypt_flagstone_normal.jpg",
+    ]
+    ir_name = WORLD_ACOUSTIC_IRS.get(world_id, "ir_valley_stone_arch.wav")
+    ir_path = MEDIA_DIR / ir_name
+    banner_ok = False
+    banner_luma = 0.0
+    banner_sat = 0.0
+    if banner_path.is_file():
+        with Image.open(banner_path) as im:
+            w, h = im.size
+            arr = np.asarray(im.convert("RGB"), dtype=np.float32)
+            luma = 0.2126 * arr[:, :, 0] + 0.7152 * arr[:, :, 1] + 0.0722 * arr[:, :, 2]
+            banner_luma = round(float(luma.mean()), 2)
+            mx = arr.max(axis=2)
+            mn = arr.min(axis=2)
+            banner_sat = round(float(((mx - mn) / (mx + 1e-5)).mean()), 3)
+            banner_ok = (w >= 512 and h >= 512 and 15.0 <= banner_luma <= 245.0)
+    normals_ok = True
+    for np_path in detail_normals:
+        if not np_path.is_file():
+            normals_ok = False
+            break
+        with Image.open(np_path) as nim:
+            if nim.size[0] < 512 or nim.size[1] < 512:
+                normals_ok = False
+                break
+    checks = {
+        "banner_2d_art_ge_512_and_balanced": banner_ok,
+        "detail_pbr_normals_4x_ge_512": normals_ok,
+        "acoustic_ir_wav_present": ir_path.is_file() and ir_path.stat().st_size > 16000,
+    }
+    return {
+        "world_id": world_id,
+        "ok": all(checks.values()),
+        "checks": checks,
+        "banner_luma": banner_luma,
+        "banner_sat": banner_sat,
+        "ir_wav": ir_name,
+    }
+
+
 def compile_world_budget_check(world_id: str) -> dict:
     """Creator God Mode Pre-Publish World Compiler & Budget Governor."""
     guard = verify_exact_copy_guard()
+    nas = check_nas_studio_models()
+    style = validate_style_palette(world_id)
     opus_dir = AUDIO_MASTERS / "opus"
     bgm_wavs = [AUDIO_MASTERS / f"bgm_{world_id}_{layer}.wav" for layer in ("calm", "explore", "tension", "finale")]
     bgm_oggs = [opus_dir / f"bgm_{world_id}_{layer}.ogg" for layer in ("calm", "explore", "tension", "finale")]
@@ -992,11 +1100,15 @@ def compile_world_budget_check(world_id: str) -> dict:
         "simplex_noise_vendored": simplex_js.is_file(),
         "blender_installed": bool(shutil.which("blender")),
         "gltfpack_installed": bool(shutil.which("gltfpack")),
+        "style_palette_ok": bool(style["ok"]),
+        "nas_models_ready": bool(nas["ok"]),
     }
     return {
         "world_id": world_id,
         "ok": all(checks.values()),
         "checks": checks,
+        "style_palette": style,
+        "nas_models": {"ok": nas["ok"], "ready_count": nas["ready_count"], "total_count": nas["total_count"]},
         "foley_wav_count": len(foley_wavs),
         "foley_opus_count": len(foley_oggs),
         "arch_deployments": get_active_worldbuilder_asset_deployments(),
@@ -1049,12 +1161,15 @@ def run_self_test() -> dict:
         assert distilled["ok"] and distilled["total_dpo_pairs"] == 1
         assert "asset_turntable_3d" in (tdp / "notes.txt").read_text(encoding="utf-8")
     compiler_probe = compile_world_budget_check("aethergate_frontier")
+    nas_probe = check_nas_studio_models()
+    assert len(PILLARS) == 7 and all(p in PILLAR_RUBRICS for p in PILLARS), f"Expected 7 taste pillars, got {PILLARS}"
     return {
         "ok": True,
         "wrong_acc": 0,
         "exact_copy_guard": guard,
         "foley_verified_48k_mono_rr": len(FOLEY_SPECS) * 4,
         "pillars": list(PILLARS),
+        "nas_models": nas_probe,
         "arch_deployments": dep,
         "compile_world_probe": compiler_probe,
         "blender_installed": bool(shutil.which("blender")),
@@ -1101,6 +1216,11 @@ def main() -> int:
     p_cw = sub.add_parser("compile-world")
     p_cw.add_argument("worlds", nargs="+")
 
+    sub.add_parser("check-nas-models")
+
+    p_sp = sub.add_parser("validate-style-palette")
+    p_sp.add_argument("worlds", nargs="+")
+
     args = ap.parse_args()
     if args.self_test:
         print(json.dumps(run_self_test(), indent=2))
@@ -1146,6 +1266,14 @@ def main() -> int:
         return 0 if all(x["ok"] for x in out) else 1
     if args.cmd == "compile-world":
         out = [compile_world_budget_check(w) for w in args.worlds]
+        print(json.dumps({"ok": all(x["ok"] for x in out), "worlds": out}, indent=2))
+        return 0 if all(x["ok"] for x in out) else 1
+    if args.cmd == "check-nas-models":
+        res = check_nas_studio_models()
+        print(json.dumps(res, indent=2))
+        return 0 if res["ok"] else 1
+    if args.cmd == "validate-style-palette":
+        out = [validate_style_palette(w) for w in args.worlds]
         print(json.dumps({"ok": all(x["ok"] for x in out), "worlds": out}, indent=2))
         return 0 if all(x["ok"] for x in out) else 1
     ap.print_help()
