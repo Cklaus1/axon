@@ -17,8 +17,7 @@
     renderer.outputColorSpace = THREE.SRGBColorSpace;
   }
 
-  scene.fog = new THREE.FogExp2(0x141a26, 0.006);   // Cool twilight haze
-  scene.background = new THREE.Color(0x0c1220);
+  scene.fog = new THREE.FogExp2(0x3a2622, 0.0028);   // Warm golden-hour coastal haze (preserve equirectangular sunset skybox!)
 
   if (sunLight) {
     sunLight.color.setHex(0xeeddcc);   // Near-white warm — source of R/B wash neutralized

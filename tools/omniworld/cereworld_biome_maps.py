@@ -1720,6 +1720,7 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
     });
     const cone = new THREE.Mesh(new THREE.ConeGeometry(16, 44, 16, 1, true), coneMat);
     cone.userData.isUtilitySurface = true;
+    cone.visible = false;
     cone.position.set(0, -22, 0); cone.rotation.x = Math.PI; blimp.add(cone);
     root.add(blimp);
     _neonBlimps.push({ group: blimp, cone, shader: coneMat });
@@ -1863,6 +1864,7 @@ function _buildCyberpunkSciFiBiome(THREE, root, groundHeightAt){
       1000
     );
     clutter.name = 'NeonStreetClutterInstanced';
+    clutter.visible = false;
     clutter.castShadow = false;
     clutter.receiveShadow = true;
     clutter.userData.isUtilitySurface = true;

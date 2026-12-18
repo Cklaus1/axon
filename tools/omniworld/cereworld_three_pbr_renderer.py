@@ -9566,6 +9566,16 @@ requestAnimationFrame(() => { requestAnimationFrame(() => { window.__cereReady =
 setTimeout(() => { try { if (typeof window.__cereAutoRegisterBox3Colliders === 'function') window.__cereAutoRegisterBox3Colliders(); } catch(_) {} }, 2500);
 
 // === World Telemetry & Seasonal Holiday Prop & Weather Hook ===
+window.__cereStartShowcaseDrive = function(speed) {
+  if (typeof starterCar !== 'undefined' && starterCar) {
+    drivingEnt = starterCar;
+    driveSpeed = Number(speed || 26);
+    if (typeof playerRig !== 'undefined' && playerRig) playerRig.visible = false;
+    return true;
+  }
+  return false;
+};
+
 window.__cereWorldTelemetry = function() {
   const mz = window.__cereMultiZone || null;
   const rs = window.__cereLastRenderStats || {};
@@ -9607,19 +9617,21 @@ window.__cereApplySeasonalHoliday = function(holidayId) {
 
   // 1. Immediate dramatic lighting, fog, and atmosphere transformation (independent of GLB network load)
   try {
-    scene.background = new THREE.Color(cfg.bgHex);
+    const keepSkyTex = (holidayId === 'summer_solstice' && scene.background && scene.background.isTexture);
+    if (!keepSkyTex) scene.background = new THREE.Color(cfg.bgHex);
     scene.fog = new THREE.FogExp2(cfg.fogHex, cfg.fogDensity);
-    // [Wave 3A] Night/dusk holidays now genuinely darken the scene instead of staying at bright noon luminance
+    // [Wave 3A/4A] Night/dusk holidays darken scene realistically; daytime holidays restore 1.15 IBL & low golden sun
     const nightHolidays = ['lunar_lantern', 'diwali_lights', 'harvest_haunt', 'winter_frost'];
     const duskHolidays = ['sakura_golden_week'];
     const isNight = nightHolidays.includes(holidayId);
     const isDusk = duskHolidays.includes(holidayId);
     const sunInt = isNight ? 0.28 : isDusk ? 0.55 : cfg.sunInt;
     const hemiInt = isNight ? 0.36 : isDusk ? 0.58 : 1.05;
-    const envInt = isNight ? 0.38 : isDusk ? 0.65 : (scene.environmentIntensity || 1.0);
+    const envInt = isNight ? 0.38 : isDusk ? 0.65 : 1.15;
     if (sunLight) {
       sunLight.color.setHex(cfg.sunHex);
       sunLight.intensity = sunInt;
+      if (holidayId === 'summer_solstice') sunLight.position.set(55, 18, -32);
     }
     if (hemiLight) {
       hemiLight.color.setHex(cfg.hemiSky);
