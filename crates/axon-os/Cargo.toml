@@ -32,6 +32,10 @@ path = "src/bin/axon_launcher.rs"
 name = "axon-hud"
 path = "src/bin/axon_hud.rs"
 
+[[bin]]
+name = "axon-browser"
+path = "src/bin/axon_browser.rs"
+
 [lib]
 name = "axon_os"
 path = "src/lib.rs"
