@@ -363,43 +363,37 @@ def _default_rollback_cmd() -> list[str]:
 def _wait_health_and_smoke(port: int = CANARY_PORT, timeout_s: int = 120) -> tuple[bool, str]:
     deadline = time.monotonic() + timeout_s
     token = os.environ.get("CERE_TOKEN_NATIVE_A", "dev-a-token")
-    models_url = f"http://127.0.0.1:{port}/v1/models"
+    last_err = f"health timeout after {timeout_s}s"
     while time.monotonic() < deadline:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/v1/chat/completions",
+            data=json.dumps(
+                {
+                    "model": "Qwen4-35B-A3B",
+                    "messages": [{"role": "user", "content": "Reply with exactly OK."}],
+                    "max_tokens": 8,
+                    "temperature": 0.0,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                }
+            ).encode("utf-8"),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+                "X-Fusen-Eval": "1",
+            },
+            method="POST",
+        )
         try:
-            hreq = urllib.request.Request(models_url, headers={"Authorization": f"Bearer {token}"}, method="GET")
-            with urllib.request.urlopen(hreq, timeout=3.0) as resp:
-                if resp.status == 200:
-                    break
-        except Exception:
-            time.sleep(2.0)
-    else:
-        return False, f"health timeout after {timeout_s}s"
-
-    req = urllib.request.Request(
-        f"http://127.0.0.1:{port}/v1/chat/completions",
-        data=json.dumps(
-            {
-                "model": "Qwen4-35B-A3B",
-                "messages": [{"role": "user", "content": "Reply with exactly OK."}],
-                "max_tokens": 8,
-                "temperature": 0.0,
-            }
-        ).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {token}",
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=30.0) as resp:
-            body = json.loads(resp.read().decode("utf-8"))
-            choices = body.get("choices") or []
-            if resp.status == 200 and choices:
-                return True, "health_and_smoke_passed"
-            return False, f"empty choices: {body}"
-    except Exception as exc:
-        return False, f"smoke_error:{type(exc).__name__}:{exc}"
+            with urllib.request.urlopen(req, timeout=30.0) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+                choices = body.get("choices") or []
+                if resp.status == 200 and choices:
+                    return True, "health_and_smoke_passed"
+                last_err = f"empty choices: {body}"
+        except Exception as exc:
+            last_err = f"smoke_error:{type(exc).__name__}:{exc}"
+        time.sleep(3.0)
+    return False, last_err
 
 
 def rollback_to_baseline(plan: dict[str, Any] | None = None) -> dict[str, Any]:
