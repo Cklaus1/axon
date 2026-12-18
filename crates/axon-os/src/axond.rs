@@ -2026,7 +2026,7 @@ kernel bad_raw(x: ptr<global, f64> @kernarg(0), y: ptr<global, f64> @kernarg(8),
                                 "base_gen": 0,
                                 "isolation": "landlock",
                                 "program": "/bin/sh",
-                                "args": ["-c", format!("sleep 0.04 && echo CONC_{i}")]
+                                "args": ["-c", format!("sleep 0.08 && echo CONC_{i}")]
                             }),
                         };
                         rpc_call(&mut stream, &r).expect("rpc_call")
@@ -2045,8 +2045,8 @@ kernel bad_raw(x: ptr<global, f64> @kernarg(0), y: ptr<global, f64> @kernarg(8),
             assert_eq!(body["ephemeral_destroyed"], true);
         }
         assert!(
-            wall_ms < 280.0,
-            "8 concurrent 40ms tasks should run in parallel (<280ms vs ~350ms serialized), took {wall_ms:.1}ms"
+            wall_ms < 520.0,
+            "8 concurrent 80ms tasks should run in parallel (<520ms vs >=640ms serialized), took {wall_ms:.1}ms"
         );
 
         shutdown.store(true, Ordering::Relaxed);

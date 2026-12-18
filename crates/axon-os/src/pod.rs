@@ -540,6 +540,28 @@ let activeCancel = null;
 let axonTimeoutMs = 5000;
 let currentEngine = 'tree'; // 'vm' | 'tree'
 let axonWasmInstance = null;
+let bridgeUrl = null;
+let bridgeToken = null;
+let bridgeReqSeq = 1;
+
+async function bridgeRpc(method, params) {{
+  if (!bridgeUrl || !bridgeToken) {{
+    throw new Error('bridge not connected (run: bridge connect http://127.0.0.1:<port>/rpc <token>)');
+  }}
+  const resp = await fetch(bridgeUrl, {{
+    method: 'POST',
+    headers: {{
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + bridgeToken
+    }},
+    body: JSON.stringify({{ schema: 'axon.os.rpc/1', id: bridgeReqSeq++, method, params }})
+  }});
+  const data = await resp.json();
+  if (!resp.ok || !data.ok) {{
+    throw new Error(data.error || ('HTTP ' + resp.status));
+  }}
+  return data.result;
+}}
 
 function killAxonWorker() {{
   if (activeCancel) {{ const f = activeCancel; activeCancel = null; f(); }}
@@ -715,7 +737,7 @@ async function runCmd(raw) {{
   const parts = line.split(/\s+/);
   const cmd = parts[0];
   if (cmd === "help") {{
-    log("Commands: axon run [file] | axon eval <src> | axon engine <vm|tree> | status | ls | cat <file> | write <file> <text> | world seal [tag] | world rollback <id> | wasm run <a> <b> | export-blueprint");
+    log("Commands: axon run [file] | axon eval <src> | axon engine <vm|tree> | status | ls | cat <file> | write <file> <text> | world seal [tag] | world rollback <id> | wasm run <a> <b> | bridge connect <url> <token> | bridge status | bridge kvm <prog> [args...] | bridge verify <file> | export-blueprint");
   }} else if (cmd === "axon" && parts[1] === "run") {{
     const target = parts[2] || "main.ax";
     if (!vfs.has(target)) {{ log("not found: " + target); return; }}
@@ -775,6 +797,37 @@ async function runCmd(raw) {{
     const res = inst.instance.exports.add(a, b);
     const dt = (performance.now() - t0).toFixed(2);
     log("WebAssembly add(" + a + ", " + b + ") = " + res + " (" + dt + " ms)");
+  }} else if (cmd === "bridge" && parts[1] === "connect" && parts[2] && parts[3]) {{
+    const u = parts[2];
+    if (!/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])(:[0-9]+)?(\/.*)?$/.test(u)) {{
+      log("ERROR: bridge URL must be loopback http://127.0.0.1:<port>/rpc");
+      return;
+    }}
+    bridgeUrl = u;
+    bridgeToken = parts[3];
+    log("bridge configured -> " + bridgeUrl + " (run `bridge status` to test)");
+  }} else if (cmd === "bridge" && parts[1] === "status") {{
+    try {{
+      const res = await bridgeRpc("session.status", {{}});
+      log("[axond bridge] " + JSON.stringify(res, null, 2));
+    }} catch (err) {{ log("BRIDGE ERROR: " + err.message); }}
+  }} else if (cmd === "bridge" && parts[1] === "kvm" && parts[2]) {{
+    try {{
+      const t0 = performance.now();
+      const res = await bridgeRpc("world.ephemeral_run", {{
+        program: parts[2],
+        args: parts.slice(3),
+        isolation: "microvm"
+      }});
+      const dt = (performance.now() - t0).toFixed(2);
+      log("[axond warm-kvm] exit=" + res.exit_code + " (" + dt + " ms)\n" + (res.stdout || "").trimEnd());
+    }} catch (err) {{ log("BRIDGE ERROR: " + err.message); }}
+  }} else if (cmd === "bridge" && parts[1] === "verify" && parts[2]) {{
+    if (!vfs.has(parts[2])) {{ log("not found: " + parts[2]); return; }}
+    try {{
+      const res = await bridgeRpc("silicon.verify", {{ source: vfs.get(parts[2]) }});
+      log("[axond silicon.verify] passed=" + res.passed + " cache_hit=" + !!res.cache_hit);
+    }} catch (err) {{ log("BRIDGE ERROR: " + err.message); }}
   }} else if (cmd === "export-blueprint") {{
     await exportBlueprint();
   }} else {{

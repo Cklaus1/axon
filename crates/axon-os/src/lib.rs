@@ -28,6 +28,7 @@ pub mod microvm_task;
 pub mod model_svc;
 pub mod monitor;
 pub mod pod;
+pub mod pod_bridge;
 pub mod private_path;
 pub mod profile;
 pub mod pkg_store;

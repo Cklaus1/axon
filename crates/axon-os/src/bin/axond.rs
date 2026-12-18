@@ -5,6 +5,8 @@
 //!   --seed <DIR>              Seed directory for initial world generation
 //!   --socket <PATH>           AF_UNIX socket path to listen on (`0600`)
 //!   --max-connections <N>     Optional connection cap (useful for smoke tests)
+//!   --warm-pool <N>           Pre-warm N paused Firecracker KVM slots on startup
+//!   --pod-bridge <127.0.0.1:P> Opt-in localhost-only bearer-token HTTP bridge for Axon Pod
 //!   --self-check              Print JSON health/capabilities receipt and exit 0
 
 use std::path::PathBuf;
@@ -57,6 +59,7 @@ fn main() -> ExitCode {
     let mut pid1_warm_agent = false;
     let mut task_file: Option<PathBuf> = None;
     let mut warm_pool_slots: Option<usize> = None;
+    let mut pod_bridge_addr: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -120,6 +123,12 @@ fn main() -> ExitCode {
                 i += 1;
                 if i < args.len() {
                     warm_pool_slots = args[i].parse::<usize>().ok();
+                }
+            }
+            "--pod-bridge" => {
+                i += 1;
+                if i < args.len() {
+                    pod_bridge_addr = Some(args[i].clone());
                 }
             }
             _ => {}
@@ -231,6 +240,11 @@ fn main() -> ExitCode {
                         .open("/dev/vda")
                         .map_err(|e| format!("open /dev/vda failed: {e}"))?;
                     let vda_fd = vda.as_raw_fd();
+
+                    // Allow virtual address space reservations (e.g., 1 GiB thread stacks in
+                    // `axon-run` or 4 GiB WASM guard regions) inside the small ephemeral microVM;
+                    // physical RAM remains strictly bounded by Firecracker's `mem_size_mib`.
+                    let _ = std::fs::write("/proc/sys/vm/overcommit_memory", b"1");
 
                     // Wave L-5: Best-effort in-guest warm-up right before golden Firecracker snapshot
                     // capture so the guest kernel's fork/exec slabs and /bin/busybox ELF page cache
@@ -710,6 +724,43 @@ fn main() -> ExitCode {
     eprintln!("axond: listening on {} (mode 0600, multi-client concurrent)", sock.display());
     let state_arc = std::sync::Arc::new(std::sync::Mutex::new(state));
     let shutdown_arc = std::sync::Arc::new(AtomicBool::new(false));
+    let mut pod_bridge_handle = if let Some(ref addr) = pod_bridge_addr {
+        let explicit_tok = std::env::var("AXON_POD_BRIDGE_TOKEN").ok().filter(|t| !t.is_empty());
+        match axon_os::pod_bridge::PodBridgeServer::start(
+            addr,
+            explicit_tok,
+            std::sync::Arc::clone(&state_arc),
+            std::sync::Arc::clone(&shutdown_arc),
+        ) {
+            Ok(h) => {
+                use std::io::Write as _;
+                use std::os::unix::fs::OpenOptionsExt as _;
+                let tok_path = root_dir.join("pod_bridge.token");
+                let _ = std::fs::remove_file(&tok_path);
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tok_path)
+                {
+                    let _ = f.write_all(h.token().as_bytes());
+                }
+                eprintln!(
+                    "axond: pod-bridge listening on {} (token saved mode 0600 at {})",
+                    h.rpc_url(),
+                    tok_path.display()
+                );
+                Some(h)
+            }
+            Err(e) => {
+                eprintln!("axond: pod-bridge failed: {e}");
+                let _ = std::fs::remove_file(&sock);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let stop_watcher = std::sync::Arc::clone(&shutdown_arc);
     let watcher = std::thread::spawn(move || {
         while !stop_watcher.load(Ordering::Relaxed) {
@@ -727,6 +778,9 @@ fn main() -> ExitCode {
         max_connections,
     );
     shutdown_arc.store(true, Ordering::Relaxed);
+    if let Some(ref mut h) = pod_bridge_handle {
+        h.shutdown();
+    }
     let _ = watcher.join();
     if let Ok(guard) = state_arc.lock() {
         if let Some(ref pool) = guard.microvm_pool {

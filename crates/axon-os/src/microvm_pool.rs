@@ -310,10 +310,41 @@ fn sha256_bytes_hex(bytes: &[u8]) -> String {
     hex_encode(&d)
 }
 
+/// Resolve an optional statically linked `x86_64-unknown-linux-musl` `axon-run` binary so
+/// real `.ax` programs can execute natively inside the `< 15 ms` warm Firecracker KVM pool.
+pub fn resolve_axon_run_binary() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("AXON_RUN_STATIC_BIN") {
+        let pb = PathBuf::from(p);
+        if pb.is_file() {
+            return Some(fs::canonicalize(&pb).unwrap_or(pb));
+        }
+    }
+    let rel = Path::new("target/x86_64-unknown-linux-musl/release/axon-run");
+    if rel.is_file() {
+        return Some(fs::canonicalize(rel).unwrap_or_else(|_| rel.to_path_buf()));
+    }
+    if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
+        let cand = Path::new(&manifest_dir)
+            .join("../..")
+            .join("target/x86_64-unknown-linux-musl/release/axon-run");
+        if cand.is_file() {
+            return Some(fs::canonicalize(&cand).unwrap_or(cand));
+        }
+    }
+    let repo_cand = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("target/x86_64-unknown-linux-musl/release/axon-run");
+    if repo_cand.is_file() {
+        return Some(fs::canonicalize(&repo_cand).unwrap_or(repo_cand));
+    }
+    None
+}
+
 fn compute_golden_snapshot_key(
     kernel_path: &Path,
     axond_bin: &Path,
     busybox_host: Option<&Path>,
+    axon_run_host: Option<&Path>,
 ) -> Result<String, String> {
     use std::os::unix::fs::MetadataExt;
     let mut h = Sha256::new();
@@ -343,6 +374,12 @@ fn compute_golden_snapshot_key(
         let bb_bytes = fs::read(bb)
             .map_err(|e| format!("read busybox `{}`: {e}", bb.display()))?;
         h.update(&bb_bytes);
+    }
+    if let Some(ar) = axon_run_host {
+        h.update(b"\0axon_run\0");
+        let ar_bytes = fs::read(ar)
+            .map_err(|e| format!("read axon-run `{}`: {e}", ar.display()))?;
+        h.update(&ar_bytes);
     }
     Ok(hex_encode(&h.finalize()))
 }
@@ -410,6 +447,7 @@ impl MicroVmPool {
         let busybox_host = [Path::new("/bin/busybox"), Path::new("/usr/bin/busybox")]
             .into_iter()
             .find(|p| p.is_file());
+        let axon_run_host = resolve_axon_run_binary();
 
         let _ = fs::remove_dir_all(pool_dir);
         fs::create_dir_all(pool_dir)
@@ -417,7 +455,12 @@ impl MicroVmPool {
         fs::create_dir_all(cache_dir)
             .map_err(|e| format!("mkdir cache_dir `{}`: {e}", cache_dir.display()))?;
 
-        let snap_key = compute_golden_snapshot_key(&kernel_path, &axond_bin, busybox_host)?;
+        let snap_key = compute_golden_snapshot_key(
+            &kernel_path,
+            &axond_bin,
+            busybox_host,
+            axon_run_host.as_deref(),
+        )?;
         let cache_entry_dir = cache_dir.join(&snap_key[..24]);
 
         let (vmstate_path, mem_file_path, bundled_programs, snapshot_bytes, snapshot_cache_hit) =
@@ -490,6 +533,15 @@ impl MicroVmPool {
                     bundled_programs.insert("/bin/sh".to_string());
                 }
 
+                // Wave D: bundle static musl `axon-run` when present so real `.ax` scripts
+                // execute directly inside the `< 15 ms` warm Firecracker KVM pool.
+                if let Some(ref ar) = axon_run_host {
+                    if copy_guest_binary(ar, "/usr/bin/axon-run", &initrd)? {
+                        bundled_programs.insert("/usr/bin/axon-run".to_string());
+                        bundled_programs.insert("axon-run".to_string());
+                    }
+                }
+
                 // Pack template initrd.cpio.gz
                 let initrd_gz = template_dir.join("initrd.cpio.gz");
                 let pack_cmd = format!(
@@ -532,13 +584,14 @@ impl MicroVmPool {
 
                 let snap_res: Result<(), String> = (|| {
                     wait_for_unix_socket(&api_sock, Duration::from_secs(3))?;
+                    let guest_mem_mib: u64 = if axon_run_host.is_some() { 96 } else { 64 };
                     fc_api_request(
                         &api_sock,
                         "PUT",
                         "/machine-config",
                         &serde_json::json!({
                             "vcpu_count": 1,
-                            "mem_size_mib": 64,
+                            "mem_size_mib": guest_mem_mib,
                             "smt": false,
                             "track_dirty_pages": true
                         }),
@@ -1409,6 +1462,60 @@ mod tests {
         p3.shutdown();
         drop(p3);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_d_warm_kvm_native_ax_execution() {
+        if !Path::new("/dev/kvm").exists()
+            || find_firecracker().is_none()
+            || resolve_default_kernel().is_none()
+            || resolve_axond_binary().is_none()
+            || resolve_axon_run_binary().is_none()
+        {
+            return;
+        }
+
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_wave_d_ax_kvm_{pid}"));
+        let _ = fs::remove_dir_all(&tmp);
+        let work_dir = tmp.join("work");
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::write(
+            work_dir.join("fib.ax"),
+            "fn fib(n: i64) -> i64 {\n  if n <= 1 { return n; }\n  return fib(n - 1) + fib(n - 2);\n}\nfn main() -> i64 {\n  println(to_str(fib(10)));\n  return 0;\n}\n",
+        )
+        .unwrap();
+
+        let pool = MicroVmPool::warm(&tmp.join("pool"), 1, None).expect("warm pool with axon-run");
+        assert!(
+            pool.supports_program("axon-run") && pool.supports_program("/usr/bin/axon-run"),
+            "expected axon-run bundled in warm Firecracker KVM snapshot"
+        );
+
+        let (exit, metrics) = pool
+            .run_task_in_dir(
+                &work_dir,
+                &TaskSpec {
+                    world_id: "wd_ax".into(),
+                    program: "axon-run".into(),
+                    args: vec!["fib.ax".into()],
+                    timeout_ms: 10_000,
+                    max_output_bytes: 4096,
+                },
+                "wd_ax_1".into(),
+            )
+            .expect("warm kvm axon-run fib.ax");
+        assert_eq!(exit.exit_code, Some(0), "stderr: {}", exit.stderr);
+        assert_eq!(exit.stdout.trim(), "55");
+        assert!(metrics.pool_hit && metrics.zero_state_carryover);
+        eprintln!(
+            "WAVE_D_WARM_KVM_AX total_ms={:.2} rpc_ms={:.2} pool_hit={}",
+            metrics.total_ms, metrics.rpc_ms, metrics.pool_hit
+        );
+
+        pool.shutdown();
+        drop(pool);
         let _ = fs::remove_dir_all(&tmp);
     }
 }
