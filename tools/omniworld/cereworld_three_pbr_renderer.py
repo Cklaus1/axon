@@ -55,7 +55,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { SSAOPass } from 'three/addons/postprocessing/SSAOPass.js';
+import { SAOPass } from 'three/addons/postprocessing/SAOPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import {
   buildWeaponArchetype3D,
@@ -209,12 +209,13 @@ try {
   };
   composer.addPass(mainRenderPass);
   try {
-    const ssaoPass = new SSAOPass(scene, camera, window.innerWidth, window.innerHeight);
-    ssaoPass.kernelRadius = 10;
-    ssaoPass.minDistance = 0.002;
-    ssaoPass.maxDistance = 0.075;
-    composer.addPass(ssaoPass);
-  } catch (_) {}
+    const saoPass = new SAOPass(scene, camera);
+    saoPass.params.saoIntensity = 0.035;
+    saoPass.params.saoScale = 1.6;
+    saoPass.params.saoKernelRadius = 32;
+    saoPass.params.saoBlur = true;
+    composer.addPass(saoPass);
+  } catch (e) { console.warn('[cere] SAOPass init failed:', e && e.message || e); }
   bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.30, 0.52, 0.85);
   composer.addPass(bloomPass);
   const CinemaGradePass = new ShaderPass({
