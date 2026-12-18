@@ -11082,7 +11082,7 @@ def make_handler(engine: FusenRouterEngine):
                 if "\x00" in rel or ".." in rel or "\\" in rel or rel.startswith("/"):
                     self._send(404, "application/json", b'{"error":"not found"}')
                     return
-                if rel in ("cereworld_archetypes.js", "cereworld_biome_maps.js", "cereworld_aaa_gameplay_systems.js", "cereworld_tabletop_minigames.js", "cereworld_aethergate_founders_line.js"):
+                if rel in ("cereworld_archetypes.js", "cereworld_biome_maps.js", "cereworld_aaa_gameplay_systems.js", "cereworld_tabletop_minigames.js", "cereworld_aethergate_founders_line.js", "cereworld_blockbuster_maps.js"):
                     try:
                         _ensure_omniworld_path()
                         if rel == "cereworld_archetypes.js":
@@ -11097,6 +11097,9 @@ def make_handler(engine: FusenRouterEngine):
                         elif rel == "cereworld_aethergate_founders_line.js":
                             from cereworld_aethergate_founders_line import render_aethergate_founders_js  # type: ignore[import-not-found]
                             raw_js = render_aethergate_founders_js().encode("utf-8")
+                        elif rel == "cereworld_blockbuster_maps.js":
+                            from cereworld_blockbuster_maps import render_blockbuster_maps_js  # type: ignore[import-not-found]
+                            raw_js = render_blockbuster_maps_js().encode("utf-8")
                         else:
                             from cereworld_biome_maps import render_biome_maps_js  # type: ignore[import-not-found]
                             raw_js = render_biome_maps_js().encode("utf-8")

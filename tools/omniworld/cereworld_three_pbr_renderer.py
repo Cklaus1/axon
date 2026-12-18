@@ -78,6 +78,7 @@ import {
 import { initAaaGameplaySystems, updateAaaGameplaySystems } from '/v1/media/vendor/cereworld_aaa_gameplay_systems.js';
 import '/v1/media/vendor/cereworld_tabletop_minigames.js';
 import { initAethergateFoundersLine } from '/v1/media/vendor/cereworld_aethergate_founders_line.js';
+import { initBlockbusterMaps } from '/v1/media/vendor/cereworld_blockbuster_maps.js';
 
 (function(){
 const C = document.getElementById('canvas');
@@ -1663,6 +1664,13 @@ if (_initWorldId === 'aethergate_frontier') {
   } catch (err) {
     console.warn('FoundersLine init warning:', err);
   }
+}
+
+// Mount Blockbuster Maps (Genre-matched environments for all 8 worlds)
+try {
+  initBlockbusterMaps({ THREE, scene, camera, renderer, groundHeightAt, teleportPlayer, gltfLoader, worldId: _initWorldId });
+} catch (err) {
+  console.warn('BlockbusterMaps init warning:', err);
 }
 
 // Single shared InstancedMesh of soft radial ground contact shadows (+1 draw call total, zero floating feet!)
@@ -8449,8 +8457,34 @@ function animate(now){
       'player'
     );
     drivingEnt.x = nx; drivingEnt.z = nz;
-    // Sunset Speedway track realism: keep Crimson GT locked cleanly onto dark asphalt (never riding outer FIA curbs!)
+    // Sunset Speedway track realism: keep Crimson GT locked cleanly onto 2.24 km coastal spline asphalt!
+    let _speedwayTrackY = null;
     if (_initWorldId === 'sunset_speedway') {
+      if (window.__cereSpeedwaySpline && window.__cereSpeedwaySpline.projectPoint) {
+        const proj = window.__cereSpeedwaySpline.projectPoint(new THREE.Vector3(drivingEnt.x, 0, drivingEnt.z));
+        _speedwayTrackY = proj.y + 0.08;
+        const maxOff = (window.__cereSpeedwaySpline.halfWidth || 7.5) - 0.6;
+        if (proj.distance > maxOff) {
+          driveSpeed *= Math.pow(0.84, dt);
+          const pullT = Math.min(1, dt * 4.5);
+          drivingEnt.x += (proj.point.x - drivingEnt.x) * pullT;
+          drivingEnt.z += (proj.point.z - drivingEnt.z) * pullT;
+          const tangent = proj.tangent || window.__cereSpeedwaySpline.curve.getTangentAt(proj.t);
+          const targetRot = Math.atan2(tangent.x, tangent.z);
+          let diffR = targetRot - drivingEnt.rotY;
+          while (diffR > Math.PI) diffR -= Math.PI * 2;
+          while (diffR < -Math.PI) diffR += Math.PI * 2;
+          drivingEnt.rotY += diffR * Math.min(1, dt * 6.0);
+        } else if ((keys['w'] || keys['arrowup'] || touchMoveY < -0.2) && Math.abs(carSteer) < 0.18 && Math.abs(driveSpeed) > 4.0) {
+          const tangent = proj.tangent || window.__cereSpeedwaySpline.curve.getTangentAt(proj.t);
+          const targetRot = Math.atan2(tangent.x, tangent.z);
+          let diffC = targetRot - drivingEnt.rotY;
+          while (diffC > Math.PI) diffC -= Math.PI * 2;
+          while (diffC < -Math.PI) diffC += Math.PI * 2;
+          drivingEnt.rotY += diffC * Math.min(1, dt * 3.8);
+        }
+      } else {
+      // Fallback to old ring geometry logic
       let rad = Math.hypot(drivingEnt.x, drivingEnt.z);
       if (rad < 25.0 || rad > 36.0) {
         driveSpeed *= Math.pow(0.86, dt);
@@ -8481,6 +8515,7 @@ function animate(now){
         const cornerLean = Math.max(-0.14, Math.min(0.14, -0.065 + diffC * 0.18));
         drivingEnt.leanZ = (drivingEnt.leanZ || 0) + (cornerLean - (drivingEnt.leanZ || 0)) * Math.min(1, dt * 6.5);
       }
+      }
     }
     // Dynamically scale volumetric supersonic afterburner cones along -Z when speed > 4.0
     const fms = starterCar.flameMeshes;
@@ -8494,7 +8529,7 @@ function animate(now){
         fm.scale.set(0.75 + flameIntensity * 0.25 * flick, 0.75 + flameIntensity * 0.25, 0.65 + flameIntensity * 0.55 * flicker * flick);
       }
     }
-    const carY = groundHeightAt(drivingEnt.x, drivingEnt.z);
+    const carY = (typeof _speedwayTrackY === 'number') ? _speedwayTrackY : groundHeightAt(drivingEnt.x, drivingEnt.z);
     drivingEnt.obj3d.position.set(drivingEnt.x, carY, drivingEnt.z);
     drivingEnt.obj3d.rotation.y = drivingEnt.rotY;
     drivingEnt.obj3d.rotation.z = drivingEnt.leanZ || 0;
@@ -8827,6 +8862,11 @@ function animate(now){
     const _co = window.__cereCameraOverride;
     camera.position.set(_co.pos[0], _co.pos[1], _co.pos[2]);
     if (Array.isArray(_co.lookAt)) camera.lookAt(_co.lookAt[0], _co.lookAt[1], _co.lookAt[2]);
+  }
+
+  // Update MultiZone system
+  if (window.__cereMultiZone && window.__cereMultiZone.update) {
+    window.__cereMultiZone.update(dt, tSec, playerX, playerZ);
   }
 
   if (composer && WF.bloom_postfx) {
