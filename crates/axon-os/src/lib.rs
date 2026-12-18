@@ -41,6 +41,7 @@ pub mod route;
 pub mod rsi_loop;
 pub mod run_ledger;
 pub mod runtime;
+pub mod shell;
 pub mod supervisor;
 pub mod task;
 pub mod verdict;
