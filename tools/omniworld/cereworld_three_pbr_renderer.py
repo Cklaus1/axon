@@ -55,7 +55,7 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
-import { SAOPass } from 'three/addons/postprocessing/SAOPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import {
   buildWeaponArchetype3D,
@@ -211,15 +211,16 @@ try {
   // SAOPass removed: it clears buffers and breaks Vivid60 FPS on NVIDIA GPUs.
   bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.30, 0.52, 0.85);
   composer.addPass(bloomPass);
+  const outputPass = new OutputPass(); composer.addPass(outputPass);
   const CinemaGradePass = new ShaderPass({
     uniforms: {
       tDiffuse: { value: null },
-      uContrast: { value: 1.07 },
-      uSaturation: { value: 1.09 },
-      uVignette: { value: 0.20 }
+      uSaturation: { value: 1.07 },
+      uVignette: { value: 0.14 },
+      uFilmicCurve: { value: 0.14 }
     },
     vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
-    fragmentShader: 'uniform sampler2D tDiffuse; uniform float uContrast; uniform float uSaturation; uniform float uVignette; varying vec2 vUv; void main(){ vec4 tex = texture2D(tDiffuse, vUv); vec3 c = tex.rgb; float luma = dot(c, vec3(0.2126, 0.7152, 0.0722)); c = mix(vec3(luma), c, uSaturation); c = (c - 0.5) * uContrast + 0.5; vec3 warm = vec3(1.03, 1.01, 0.96); vec3 cool = vec3(0.95, 0.98, 1.04); c *= mix(cool, warm, smoothstep(0.15, 0.85, luma)); float d = distance(vUv, vec2(0.5)); c *= (1.0 - smoothstep(0.32, 0.92, d) * uVignette); gl_FragColor = vec4(clamp(c, 0.0, 1.0), tex.a); }'
+    fragmentShader: 'uniform sampler2D tDiffuse; uniform float uSaturation; uniform float uVignette; uniform float uFilmicCurve; varying vec2 vUv; void main(){ vec4 tex = texture2D(tDiffuse, vUv); vec3 c = clamp(tex.rgb, 0.0, 1.0); float luma = dot(c, vec3(0.2126, 0.7152, 0.0722)); c = mix(vec3(luma), c, uSaturation); c = mix(c, c * c * (3.0 - 2.0 * c), uFilmicCurve); vec3 warm = vec3(1.03, 1.01, 0.97); vec3 cool = vec3(0.97, 0.99, 1.03); c *= mix(cool, warm, smoothstep(0.2, 0.85, luma)); float d = distance(vUv, vec2(0.5)); c *= (1.0 - smoothstep(0.45, 0.98, d) * uVignette); gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0); }'
   });
   composer.addPass(CinemaGradePass);
 } catch (_) {
