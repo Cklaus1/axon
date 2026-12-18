@@ -921,8 +921,8 @@ function _makeFresnelWaterMat(THREE, deepHex, skyHex, specHex, opacity) {
         float estDepth = clamp(min(edgeDist * 2.2, radEdge) * 4.5, 0.02, 4.5);
         vec3 beerAbsorb = exp(-estDepth * vec3(0.46, 0.16, 0.09));
         float shoreProx = 1.0 - smoothstep(0.02, 0.22, min(edgeDist * 2.2, radEdge));
-        float foamWave = smoothstep(0.20, 0.78, sin(shoreProx * 24.0 - uTime * 2.9 + w3 * 2.6) * 0.5 + 0.5);
-        float foam = shoreProx * foamWave * 0.82 * distFade;
+        float foamWave = smoothstep(0.32, 0.85, sin(p.x * 0.22 + uTime * 1.4) * cos(p.y * 0.20 - uTime * 1.1) * 0.5 + 0.5);
+        float foam = smoothstep(0.55, 1.0, shoreProx) * foamWave * 0.72 * distFade;
         vec3 shallowTint = mix(uDeep, uDeep * 1.45 + vec3(0.08, 0.26, 0.28) * beerAbsorb, clamp(shoreProx * 0.80 + 0.15, 0.0, 1.0));
         vec3 col = clamp(mix(shallowTint, uSky, clamp(fresnel * 0.86 + 0.14, 0.0, 1.0)) + uSpec * (spec * 1.18 + caustic) + vec3(0.94, 0.97, 1.0) * foam, vec3(0.0), vec3(2.8));
         gl_FragColor = vec4(col, clamp(uAlpha * smoothstep(0.0, 0.05, min(edgeDist * 2.2, radEdge) + 0.02), 0.35, 1.0));
@@ -2261,7 +2261,7 @@ export function initBlockbusterMaps(ctx) {
     const riverWatch = new THREE.Mesh(new THREE.PlaneGeometry(86, 62), agWaterMat);
     riverWatch.rotation.x = -Math.PI / 2;
     const rwY = gh(172, 68);
-    riverWatch.position.set(228, rwY - 0.85, 106);
+    riverWatch.position.set(218, rwY + 0.08, 102);
     root.add(riverWatch);
     mountGlb('cedar_river_skiff.glb', 202, rwY + 0.16, 92, 2.2, 0.45, root);
     mountGlb('cedar_river_skiff.glb', 218, rwY + 0.16, 104, 2.2, -0.3, root);
@@ -2381,8 +2381,8 @@ export function initBlockbusterMaps(ctx) {
     // Spawn player cleanly on the dry stone shore overlooking the Vermilion Koi Bridge (NEVER standing on pond water!)
     setTimeout(() => {
       try {
-        if (typeof teleportPlayer === 'function') teleportPlayer(0, 14.2);
-        else if (typeof window.__cereTeleportPlayer === 'function') window.__cereTeleportPlayer(0, 14.2);
+        if (typeof teleportPlayer === 'function') teleportPlayer(0, 11.6);
+        else if (typeof window.__cereTeleportPlayer === 'function') window.__cereTeleportPlayer(0, 11.6);
       } catch (_) {}
     }, 450);
     // Animated Swimming Organic Koi Fish beneath the Koi Pond surface (sleek fish ellipses, zero flat triangles!)
@@ -3857,10 +3857,10 @@ export function initBlockbusterMaps(ctx) {
     vistaTex.wrapS = THREE.RepeatWrapping;
     const vistaRadius = Math.max(260, Math.min(480, playRadiusM * 1.15));
     const vistaMat = new THREE.MeshBasicMaterial({
-      map: vistaTex, side: THREE.BackSide, transparent: true, opacity: 0.72, depthWrite: false, fog: true,
+      map: vistaTex, side: THREE.BackSide, transparent: true, opacity: 0.94, depthWrite: false, fog: false,
     });
-    const vistaCyl = new THREE.Mesh(new THREE.CylinderGeometry(vistaRadius, vistaRadius, 195, 48, 1, true), vistaMat);
-    vistaCyl.position.y = 48;
+    const vistaCyl = new THREE.Mesh(new THREE.CylinderGeometry(vistaRadius, vistaRadius, 240, 48, 1, true), vistaMat);
+    vistaCyl.position.y = 62;
     vistaCyl.name = 'CereWorld_Hybrid360Vista';
     vistaCyl.renderOrder = -6;
     root.add(vistaCyl);
@@ -3880,7 +3880,7 @@ export function initBlockbusterMaps(ctx) {
       ['mod_trim_cyber_overpass.glb', 152, -142, 8.8, -0.4],
     ],
     sunken_catacombs: [
-      ['mod_trim_gothic_vault_bay.glb', 0, -16, 11.2, 0.0], ['mod_trim_gothic_vault_bay.glb', -150, -120, 11.2, 0.0],
+      ['mod_trim_gothic_vault_bay.glb', 0, -34, 11.2, 0.0], ['mod_trim_gothic_vault_bay.glb', -150, -120, 11.2, 0.0],
     ],
     taste_arena: [
       ['mod_trim_stone_wall_arch.glb', 74, -48, 6.0, -0.4], ['mod_trim_timber_quay_pier.glb', -74, -56, 2.6, 0.45],

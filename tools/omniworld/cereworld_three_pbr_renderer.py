@@ -1985,7 +1985,7 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
           o.material = new THREE.MeshStandardMaterial({ color: 0xff1e2d, emissive: 0xff1122, emissiveIntensity: 2.4, roughness: 0.10, metalness: 0.08 });
         }
       } else {
-        o.material = new THREE.MeshPhysicalMaterial({ map: srcMat.map || null, color: 0xffffff, roughness: 0.16, metalness: 0.68, clearcoat: 1.0, clearcoatRoughness: 0.05, envMapIntensity: 1.75 });
+        o.material = new THREE.MeshPhysicalMaterial({ map: srcMat.map || null, color: srcMat.map ? 0xffffff : (srcMat.color ? srcMat.color.getHex() : 0xc8102e), roughness: 0.16, metalness: 0.68, clearcoat: 1.0, clearcoatRoughness: 0.05, envMapIntensity: 1.75 });
       }
     }
   });
