@@ -8874,18 +8874,20 @@ function animate(now){
   }
 
   if (window.__cereShowcaseChaseCam && drivingEnt && !window.__cereCameraOverride) {
-    const dist = 6.8;
+    const dist = 7.2;
     const height = 2.6;
-    const lookAhead = 12.0;
+    const lookAhead = 14.0;
     const rotY = drivingEnt.rotY || 0;
-    const cx = drivingEnt.position.x - Math.sin(rotY) * dist;
-    const cz = drivingEnt.position.z - Math.cos(rotY) * dist;
-    const cy = drivingEnt.position.y + height;
-    camera.position.lerp(new THREE.Vector3(cx, cy, cz), 0.1);
-    const lx = drivingEnt.position.x + Math.sin(rotY) * lookAhead;
-    const lz = drivingEnt.position.z + Math.cos(rotY) * lookAhead;
-    const ly = drivingEnt.position.y + 1.5;
-    camera.lookAt(lx, ly, lz);
+    const ex = (drivingEnt.obj3d && drivingEnt.obj3d.position) ? drivingEnt.obj3d.position.x : (drivingEnt.x || 0);
+    const ey = (drivingEnt.obj3d && drivingEnt.obj3d.position) ? drivingEnt.obj3d.position.y : (typeof groundHeightAt === 'function' ? groundHeightAt(ex, drivingEnt.z || 0) : 0);
+    const ez = (drivingEnt.obj3d && drivingEnt.obj3d.position) ? drivingEnt.obj3d.position.z : (drivingEnt.z || 0);
+    const cx = ex - Math.sin(rotY) * dist;
+    const cz = ez - Math.cos(rotY) * dist;
+    const cy = ey + height;
+    const targetCam = new THREE.Vector3(cx, cy, cz);
+    if (camera.position.distanceTo(targetCam) > 16) camera.position.copy(targetCam);
+    else camera.position.lerp(targetCam, 0.16);
+    camera.lookAt(ex + Math.sin(rotY) * lookAhead, ey + 1.4, ez + Math.cos(rotY) * lookAhead);
   }
 
   // Update MultiZone system
