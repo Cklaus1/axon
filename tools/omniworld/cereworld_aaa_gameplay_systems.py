@@ -1147,6 +1147,8 @@ export function initAaaGameplaySystems(ctx){
   qbDiamond.position.y = 2.15;
   questBeacon.add(qbRing, qbBeam, qbDiamond);
   questBeacon.visible = false;
+  qbBeam.visible = false;
+  qbDiamond.visible = false;
   questBeacon.userData.isUtilitySurface = true;
   questBeacon.userData.diamond = qbDiamond;
   questBeacon.userData.ring = qbRing;

@@ -1616,6 +1616,7 @@ updateEquippedWeaponVisual(savedHeroWeapon);
 // Playable 3rd-person hero (real 9-bone skeletal-rigged kael_hero_3d.glb + visible in-hand weapon!)
 const _GLB_VER = '20261213w27face';
 const playerRig = new THREE.Group();
+playerRig.name = 'playerRig';
 playerRig.userData.isSculptedGlb = true;
 playerRig.add(playerHandWeapon);
 scene.add(playerRig);
@@ -9574,6 +9575,7 @@ window.__cereGauntlet = {
   THREE, scene, camera, renderer, sunLight, hemiLight, TerrainMesh, matGrass, matStone,
   starterCar, gltfLoader, worldId: _initWorldId, groundHeightAt, fantasyBiomeRefs,
   loadedModules: [], moduleErrors: [],
+  playerRig,
   registerTick: (fn) => { if (typeof fn === 'function') _gauntletTicks.push(fn); },
   runTicks: (dt, elapsed) => { for (const fn of _gauntletTicks) { try { fn(dt, elapsed); } catch(_) {} } },
 };

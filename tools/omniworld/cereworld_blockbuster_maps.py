@@ -98,22 +98,30 @@ function _makeKerbTex(THREE) {
 
 function _makeCyberWindowTex(THREE, accentHex) {
   const cv = document.createElement('canvas');
-  cv.width = 128; cv.height = 256;
+  cv.width = 512; cv.height = 1024;
   const g = cv.getContext('2d');
-  g.fillStyle = '#0c1324';
-  g.fillRect(0, 0, 128, 256);
-  for (let row = 0; row < 28; row++) {
-    for (let col = 0; col < 8; col++) {
-      const h = ((row * 31 + col * 17) % 100);
-      if (h < 52) {
-        g.fillStyle = h < 18 ? accentHex : (h < 34 ? '#38bdf8' : '#fef08a');
-        g.fillRect(6 + col * 15, 6 + row * 9, 10, 5);
+  g.fillStyle = '#090f1d';
+  g.fillRect(0, 0, 512, 1024);
+  // Subtle dark architectural mullion grid
+  g.fillStyle = '#111a2e';
+  for (let y = 0; y < 1024; y += 16) g.fillRect(0, y, 512, 2);
+  for (let x = 0; x < 512; x += 24) g.fillRect(x, 0, 2, 1024);
+  // Fine high-density skyscraper window strips (never blurry giant blocks!)
+  for (let row = 0; row < 62; row++) {
+    const floorLit = ((row * 17) % 10) < 7;
+    if (!floorLit) continue;
+    for (let col = 0; col < 20; col++) {
+      const h = ((row * 43 + col * 29) % 100);
+      if (h < 42) {
+        g.fillStyle = h < 10 ? accentHex : (h < 26 ? '#38bdf8' : '#e2e8f0');
+        g.fillRect(4 + col * 25, 4 + row * 16, 16, 7);
       }
     }
   }
   const tex = new THREE.CanvasTexture(cv);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(2, 2);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
@@ -338,15 +346,15 @@ export function initBlockbusterMaps(ctx) {
     worldSizeM = 1200;
     playRadiusM = 580;
 
-    // Hide the legacy 30m donut ring, stray yellow vertical event beacon, cyan sanctum ring & medieval castles
+    // Hide the legacy 30m donut ring, stray yellow vertical beacons, cyan sanctum ring & medieval castles/domes
     hideLegacyObjects((obj) => {
       const nm = String(obj.name || '').toLowerCase();
-      if (nm.includes('castle') || nm.includes('keep') || nm.includes('sanctum') || nm.includes('eventbeacon') || nm.includes('crystal')) return true;
+      if (nm.includes('castle') || nm.includes('keep') || nm.includes('sanctum') || nm.includes('eventbeacon') || nm.includes('crystal') || nm.includes('observatory') || nm.includes('pavilion') || nm.includes('pagoda')) return true;
       if (obj.isMesh && obj.geometry) {
         const gt = obj.geometry.type;
         if (gt === 'RingGeometry' && obj.geometry.parameters && obj.geometry.parameters.innerRadius >= 20 && obj.geometry.parameters.outerRadius <= 42) return true;
         // Stray tall glowing vertical laser pillar
-        if (gt === 'CylinderGeometry' && obj.geometry.parameters && obj.geometry.parameters.height >= 12 && obj.geometry.parameters.radiusTop <= 1.2 && obj.material && obj.material.transparent) return true;
+        if (gt === 'CylinderGeometry' && obj.geometry.parameters && obj.geometry.parameters.height >= 4.0 && obj.geometry.parameters.radiusTop <= 1.5 && obj.material && obj.material.transparent) return true;
       }
       return false;
     });
@@ -612,21 +620,27 @@ export function initBlockbusterMaps(ctx) {
       root.add(strip);
     });
 
-    // Instanced backlit Cyberpunk Megatower Skyline (48 towers framing all 4 districts — 1 draw call!)
+    // Instanced backlit Cyberpunk Megatower Skyline strictly on the outer perimeter (r >= 175m from origin — NEVER blocking spawn!)
     const winTex = _makeCyberWindowTex(THREE, '#f43f5e');
     const towerMat = new THREE.MeshStandardMaterial({
-      map: winTex, emissiveMap: winTex, emissive: 0xffffff, emissiveIntensity: 0.72,
-      roughness: 0.32, metalness: 0.65,
+      map: winTex, emissiveMap: winTex, emissive: 0xffffff, emissiveIntensity: 0.65,
+      roughness: 0.28, metalness: 0.72,
     });
     const towerInst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), towerMat, 48);
     const dm = new THREE.Object3D();
     for (let i = 0; i < 48; i++) {
       const ang = (i / 48) * Math.PI * 2;
-      const rad = 115 + (i % 4) * 68;
-      const tx = Math.cos(ang) * rad;
-      const tz = -120 + Math.sin(ang) * rad;
-      const th = 38 + ((i * 23) % 72);
-      const tw = 12 + ((i * 7) % 14);
+      const rad = 185 + (i % 4) * 58;
+      let tx = Math.cos(ang) * rad;
+      let tz = -110 + Math.sin(ang) * rad;
+      // Guarantee every skyscraper sits at least 150m clear of spawn (0, 0)
+      const distSpawn = Math.hypot(tx, tz);
+      if (distSpawn < 150) {
+        const push = 165 / Math.max(1, distSpawn);
+        tx *= push; tz *= push;
+      }
+      const th = 48 + ((i * 23) % 78);
+      const tw = 16 + ((i * 7) % 14);
       dm.position.set(tx, th * 0.5 - 0.5, tz);
       dm.rotation.set(0, (i % 4) * (Math.PI / 4), 0);
       dm.scale.set(tw, th, tw);
@@ -713,39 +727,44 @@ export function initBlockbusterMaps(ctx) {
     worldSizeM = 1480;
     playRadiusM = 700;
 
-    // Eliminate open starry blue sky AND hide stray floating orange crates in the outer void
-    scene.background = new THREE.Color(0x09050f);
-    scene.fog = new THREE.FogExp2(0x140b1c, 0.0048);
+    // Eliminate open starry blue sky AND hide stray floating orange crates & medieval cottages/stalls
+    scene.background = new THREE.Color(0x0c0712);
+    scene.fog = new THREE.FogExp2(0x160d20, 0.0062);
     hideLegacyObjects((obj) => {
       const nm = String(obj.name || '').toLowerCase();
-      if (nm.includes('sky') || nm.includes('star') || nm.includes('cloud') || nm.includes('horizon')) return true;
+      if (nm.includes('sky') || nm.includes('star') || nm.includes('cloud') || nm.includes('horizon') || nm.includes('cottage') || nm.includes('bazaar') || nm.includes('stall') || nm.includes('village')) return true;
       if (obj.isMesh && obj.geometry && obj.geometry.type === 'BoxGeometry') {
         const d = Math.hypot(obj.position.x || 0, obj.position.z || 0);
-        if (d > 28 && (obj.position.y || 0) > 0.45 && obj.geometry.parameters && obj.geometry.parameters.width < 3.0) return true;
+        if (d > 24 && (obj.position.y || 0) > 0.45 && obj.geometry.parameters && obj.geometry.parameters.width < 3.0) return true;
       }
       return false;
     });
 
-    // Colossal Vaulted Dark Gothic Stone Cavern Ceiling Dome (ZERO open sky from any angle!)
+    // Enclosed Vaulted Dark Gothic Stone Cavern Ceiling (low enough to be inside fog & 100% occlude any sky/stars!)
+    const vaultStoneTex = _loadPbr('pbr_stone_albedo_opt.jpg', 18, 12, true);
     const vaultMat = new THREE.MeshStandardMaterial({
-      color: 0x261d2e, map: stoneMap, normalMap: stoneNorm,
-      roughness: 0.94, metalness: 0.08, side: THREE.BackSide,
+      color: 0x241c2c, map: vaultStoneTex, normalMap: stoneNorm,
+      roughness: 0.96, metalness: 0.05, side: THREE.BackSide, fog: false,
     });
     const cavernDome = new THREE.Mesh(
-      new THREE.SphereGeometry(390, 32, 20, 0, Math.PI * 2, 0, Math.PI * 0.56),
+      new THREE.SphereGeometry(135, 32, 20, 0, Math.PI * 2, 0, Math.PI * 0.55),
       vaultMat
     );
-    cavernDome.position.set(0, -18, -110);
+    cavernDome.position.set(0, -10, -40);
     cavernDome.name = 'SunkenCatacombs_VaultedCavernCeiling';
     root.add(cavernDome);
-
-    // Overhead Gothic Stone Vault Ribs spanning across the Upper Nave
-    const ribMat = new THREE.MeshStandardMaterial({ color: 0x3b3146, map: stoneMap, normalMap: stoneNorm, roughness: 0.88 });
-    for (let z = 25; z >= -260; z -= 38) {
-      const rib = new THREE.Mesh(new THREE.TorusGeometry(26, 1.4, 8, 28, Math.PI), ribMat);
-      rib.position.set(0, 0, z);
-      root.add(rib);
-    }
+    // Overhead low stone cathedral ceiling slab directly above the Upper Nave for grounded architectural enclosure
+    const ceilingCanopy = new THREE.Mesh(
+      new THREE.PlaneGeometry(180, 260),
+      new THREE.MeshStandardMaterial({ color: 0x1d1624, map: vaultStoneTex, normalMap: stoneNorm, roughness: 0.95, side: THREE.DoubleSide })
+    );
+    ceilingCanopy.rotation.x = Math.PI / 2;
+    ceilingCanopy.position.set(0, 22.5, -60);
+    root.add(ceilingCanopy);
+    // Warm subterranean ceiling vault light so the carved stone roof is visibly atmospheric
+    const vaultWarm = new THREE.PointLight(0xff8c42, 3.8, 95);
+    vaultWarm.position.set(0, 17, -18);
+    root.add(vaultWarm);
 
     // Torchlit stone causeways linking all 4 subterranean depths
     const bridgeMat = new THREE.MeshStandardMaterial({ color: 0x4b4254, map: stoneMap, normalMap: stoneNorm, roughness: 0.86 });
@@ -837,22 +856,18 @@ export function initBlockbusterMaps(ctx) {
     bay.position.set(360, -1.6, -240);
     root.add(bay);
 
-    const glassMat = new THREE.MeshStandardMaterial({ color: 0xdbeafe, roughness: 0.2, metalness: 0.65 });
-    const skyInst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), glassMat, 40);
-    const dm = new THREE.Object3D();
-    for (let i = 0; i < 40; i++) {
-      const ang = (i / 40) * Math.PI * 2;
-      const rad = 165 + (i % 3) * 55;
-      const th = 22 + ((i * 19) % 48);
-      const tw = 12 + ((i * 5) % 12);
-      dm.position.set(Math.cos(ang) * rad, th * 0.5 - 1.0, -110 + Math.sin(ang) * rad);
-      dm.rotation.set(0, ang, 0);
-      dm.scale.set(tw, th, tw);
-      dm.updateMatrix();
-      skyInst.setMatrixAt(i, dm.matrix);
-    }
-    skyInst.instanceMatrix.needsUpdate = true;
-    root.add(skyInst);
+    // Lush sculpted California campus tree canopy (real GLBs!) framing outer hills + modern waterfront pavilions
+    const campusTrees = [
+      [-48, -32], [48, -34], [-58, 12], [58, 16], [-38, -68], [42, -72],
+      [-76, -54], [78, -50], [-88, -12], [88, -10], [0, -82], [-28, 44], [32, 42],
+      [-65, -95], [65, -92], [-105, -65], [105, -62],
+    ];
+    campusTrees.forEach(([tx, tz], idx) => {
+      const glb = idx % 3 === 0 ? 'zen_sakura_tree_3d.glb' : 'fantasy_oak_tree_3d.glb';
+      mountGlb(glb, tx, gh(tx, tz), tz, 9.2 + (idx % 4) * 1.4, idx * 0.85, root);
+    });
+    mountGlb('sw_library_atrium_01.glb', 56, gh(56, -58), -58, 10.5, -0.45, root);
+    mountGlb('sw_computing_wings_01.glb', -62, gh(-62, -62), -62, 11.0, 0.5, root);
 
     // Tree-lined paved limestone boulevards linking all 4 quarters
     const blvdMat = new THREE.MeshStandardMaterial({ color: 0xd6d3d1, map: stoneMap, normalMap: stoneNorm, roughness: 0.78 });
@@ -937,38 +952,14 @@ export function initBlockbusterMaps(ctx) {
     ];
     outerPois.forEach(([glb, x, z, h, rot]) => mountGlb(glb, x, gh(x, z), z, h, rot, root));
 
-    // 180 Instanced Alpine Pines framing the outer 125m-340m Kestrel Teeth valley ring
-    const pineCount = 180;
-    const trunkInst = new THREE.InstancedMesh(
-      new THREE.CylinderGeometry(0.32, 0.52, 4.0, 6),
-      new THREE.MeshStandardMaterial({ color: 0x4a3525, map: woodMap, roughness: 0.92 }),
-      pineCount
-    );
-    const crownInst = new THREE.InstancedMesh(
-      new THREE.ConeGeometry(3.4, 11.5, 7),
-      new THREE.MeshStandardMaterial({ color: 0x1f4d36, roughness: 0.88 }),
-      pineCount
-    );
-    const dm = new THREE.Object3D();
-    for (let i = 0; i < pineCount; i++) {
-      const ang = (i / pineCount) * Math.PI * 2 + (i % 5) * 0.04;
-      const rad = 110 + ((i * 37) % 210);
+    // Sculpted Fantasy Oak Forest Groves framing the outer 75m-210m Kestrel Teeth valley ring (zero geometric cones!)
+    for (let i = 0; i < 36; i++) {
+      const ang = (i / 36) * Math.PI * 2 + (i % 3) * 0.08;
+      const rad = 72 + ((i * 31) % 130);
       const px = Math.cos(ang) * rad;
       const pz = Math.sin(ang) * rad;
-      const py = gh(px, pz);
-      const sc = 0.85 + ((i * 13) % 7) * 0.12;
-      dm.position.set(px, py + 2.0 * sc, pz);
-      dm.rotation.set(0, ang, 0);
-      dm.scale.setScalar(sc);
-      dm.updateMatrix();
-      trunkInst.setMatrixAt(i, dm.matrix);
-      dm.position.set(px, py + 8.0 * sc, pz);
-      dm.updateMatrix();
-      crownInst.setMatrixAt(i, dm.matrix);
+      mountGlb('fantasy_oak_tree_3d.glb', px, gh(px, pz), pz, 9.5 + (i % 4) * 1.6, ang, root);
     }
-    trunkInst.instanceMatrix.needsUpdate = true;
-    crownInst.instanceMatrix.needsUpdate = true;
-    root.add(trunkInst, crownInst);
 
     zones = [
       { id: 'zone_1_aethergate_valley', name: 'Zone 1: Aethergate Valley', center: [0, 0] },
@@ -1060,50 +1051,36 @@ export function initBlockbusterMaps(ctx) {
     root.add(waterfall);
     animatedCallbacks.push((dt, t) => { waterfallMat.emissiveIntensity = 0.36 + Math.sin(t * 4.0) * 0.12; });
 
-    // 220 Instanced Tall Emerald Bamboo Stalks + 52 Blooming Sakura Canopies framing the entire valley
+    // Sculpted zen_sakura_tree_3d.glb & fantasy_oak_tree_3d.glb groves framing the entire 200m trail (ZERO pink marshmallow spheres!)
+    for (let i = 0; i < 34; i++) {
+      const ang = (i / 34) * Math.PI * 2;
+      const rad = 28 + ((i * 23) % 86);
+      const sx = Math.cos(ang) * rad;
+      const sz = -46 + Math.sin(ang) * rad;
+      // Keep direct spawn sightline in front of Tea House crystal clear
+      if (Math.hypot(sx, sz) < 20) continue;
+      const glb = i % 3 === 0 ? 'fantasy_oak_tree_3d.glb' : 'zen_sakura_tree_3d.glb';
+      mountGlb(glb, sx, gh(sx, sz), sz, 8.8 + (i % 4) * 1.5, ang, root);
+    }
+    // Natural outer bamboo grove clusters strictly along the mountain ridge perimeter (r >= 52m, never blocking Tea House!)
     const bamInst = new THREE.InstancedMesh(
-      new THREE.CylinderGeometry(0.14, 0.18, 14.0, 6),
-      new THREE.MeshStandardMaterial({ color: 0x2f6b3c, roughness: 0.65 }),
-      220
+      new THREE.CylinderGeometry(0.11, 0.15, 12.5, 6),
+      new THREE.MeshStandardMaterial({ color: 0x2f6b3c, roughness: 0.72 }),
+      140
     );
-    for (let i = 0; i < 220; i++) {
-      const ang = (i / 220) * Math.PI * 2;
-      const rad = 36 + ((i * 29) % 115);
+    for (let i = 0; i < 140; i++) {
+      const ang = (i / 140) * Math.PI * 2;
+      const rad = 54 + ((i * 29) % 85);
       const bx = Math.cos(ang) * rad;
-      const bz = -48 + Math.sin(ang) * rad;
-      dm.position.set(bx, gh(bx, bz) + 6.5, bz);
-      dm.rotation.set(((i % 5) - 2) * 0.03, ang, ((i % 3) - 1) * 0.03);
-      dm.scale.set(1, 0.8 + (i % 4) * 0.16, 1);
+      const bz = -58 + Math.sin(ang) * rad;
+      dm.position.set(bx, gh(bx, bz) + 5.8, bz);
+      dm.rotation.set(((i % 5) - 2) * 0.04, ang, ((i % 3) - 1) * 0.04);
+      dm.scale.set(1, 0.75 + (i % 4) * 0.16, 1);
       dm.updateMatrix();
       bamInst.setMatrixAt(i, dm.matrix);
     }
     bamInst.instanceMatrix.needsUpdate = true;
     root.add(bamInst);
-
-    const sakCrown = new THREE.InstancedMesh(
-      new THREE.DodecahedronGeometry(3.8, 1),
-      new THREE.MeshStandardMaterial({ color: 0xf4a8c4, roughness: 0.82 }),
-      52
-    );
-    const sakTrunk = new THREE.InstancedMesh(
-      new THREE.CylinderGeometry(0.28, 0.48, 4.4, 6),
-      new THREE.MeshStandardMaterial({ color: 0x4b3429, map: woodMap, roughness: 0.9 }),
-      52
-    );
-    for (let i = 0; i < 52; i++) {
-      const ang = (i / 52) * Math.PI * 2;
-      const rad = 30 + ((i * 19) % 85);
-      const sx = Math.cos(ang) * rad;
-      const sz = -42 + Math.sin(ang) * rad;
-      const sy = gh(sx, sz);
-      dm.position.set(sx, sy + 2.2, sz); dm.rotation.set(0, ang, 0); dm.scale.setScalar(1); dm.updateMatrix();
-      sakTrunk.setMatrixAt(i, dm.matrix);
-      dm.position.set(sx, sy + 5.6, sz); dm.scale.set(1.25, 0.85, 1.25); dm.updateMatrix();
-      sakCrown.setMatrixAt(i, dm.matrix);
-    }
-    sakTrunk.instanceMatrix.needsUpdate = true;
-    sakCrown.instanceMatrix.needsUpdate = true;
-    root.add(sakTrunk, sakCrown);
 
     zones = [
       { id: 'zen_tea_garden', name: 'Tea House & Koi Pond', center: [0, 0] },
@@ -1128,33 +1105,16 @@ export function initBlockbusterMaps(ctx) {
     gardenFloor.receiveShadow = true;
     root.add(gardenFloor);
 
-    // Dense Cherry-Blossom Grove Ring (120 instanced twilight sakura trees!)
-    const trunkInst = new THREE.InstancedMesh(
-      new THREE.CylinderGeometry(0.28, 0.5, 4.6, 6),
-      new THREE.MeshStandardMaterial({ color: 0x3b2620, map: woodMap, roughness: 0.9 }),
-      120
-    );
-    const blossomInst = new THREE.InstancedMesh(
-      new THREE.DodecahedronGeometry(4.2, 1),
-      new THREE.MeshStandardMaterial({ color: 0xf9a8d4, emissive: 0x4c1d45, emissiveIntensity: 0.25, roughness: 0.8 }),
-      120
-    );
+    // Lush Sculpted Cherry-Blossom & Oak Grove Ring (real GLBs, ZERO pink marshmallow spheres!)
     const dm = new THREE.Object3D();
-    for (let i = 0; i < 120; i++) {
-      const ang = (i / 120) * Math.PI * 2 + (i % 3) * 0.05;
-      const rad = 32 + ((i * 23) % 72);
+    for (let i = 0; i < 36; i++) {
+      const ang = (i / 36) * Math.PI * 2 + (i % 3) * 0.06;
+      const rad = 28 + ((i * 19) % 52);
       const x = Math.cos(ang) * rad;
       const z = Math.sin(ang) * rad;
-      const y = gh(x, z);
-      const sc = 0.85 + ((i * 7) % 5) * 0.14;
-      dm.position.set(x, y + 2.3 * sc, z); dm.rotation.set(0, ang, 0); dm.scale.setScalar(sc); dm.updateMatrix();
-      trunkInst.setMatrixAt(i, dm.matrix);
-      dm.position.set(x, y + 5.8 * sc, z); dm.scale.set(1.25 * sc, 0.85 * sc, 1.25 * sc); dm.updateMatrix();
-      blossomInst.setMatrixAt(i, dm.matrix);
+      const glb = i % 3 === 0 ? 'fantasy_oak_tree_3d.glb' : 'zen_sakura_tree_3d.glb';
+      mountGlb(glb, x, gh(x, z), z, 8.6 + (i % 4) * 1.5, ang, root);
     }
-    trunkInst.instanceMatrix.needsUpdate = true;
-    blossomInst.instanceMatrix.needsUpdate = true;
-    root.add(trunkInst, blossomInst);
 
     // Warm glowing twilight paper lanterns suspended around the courtyard perimeter
     const lanternInst = new THREE.InstancedMesh(
@@ -1206,39 +1166,40 @@ export function initBlockbusterMaps(ctx) {
     worldSizeM = 200;
     playRadiusM = 95;
 
-    // Hide distant medieval castles leaking behind the arena
+    // Hide distant medieval castle walls/turrets leaking behind the arena
     hideLegacyObjects((obj) => {
       const nm = String(obj.name || '').toLowerCase();
-      return nm.includes('castle') || nm.includes('keep');
+      if (nm.includes('castle') || nm.includes('keep') || nm.includes('turret') || nm.includes('fortress') || nm.includes('battlement')) return true;
+      return false;
     });
 
-    // Inlaid Golden-Mosaic Travertine Arena Floor (r = 38m, eliminating bare dirt foreground!)
+    // Inlaid Golden-Mosaic Travertine Arena Ring cleanly elevated above base stone plaza
     const mosaicTex = _makeArenaMosaicTex(THREE);
     const arenaFloor = new THREE.Mesh(
-      new THREE.CircleGeometry(38, 64),
-      new THREE.MeshStandardMaterial({ map: mosaicTex, normalMap: stoneNorm, roughness: 0.62, metalness: 0.14 })
+      new THREE.RingGeometry(15.5, 32.0, 64),
+      new THREE.MeshStandardMaterial({ map: mosaicTex, normalMap: stoneNorm, roughness: 0.56, metalness: 0.18, polygonOffset: true, polygonOffsetFactor: -1 })
     );
     arenaFloor.rotation.x = -Math.PI / 2;
-    arenaFloor.position.y = 0.04;
+    arenaFloor.position.y = 0.10;
     arenaFloor.receiveShadow = true;
     root.add(arenaFloor);
 
-    // 4-Tiered Stone Amphitheater Spectator Stands framing r = 36m..82m
-    const standMat = new THREE.MeshStandardMaterial({ color: 0xbcb09c, map: stoneMap, normalMap: stoneNorm, roughness: 0.82 });
-    const trimMat = new THREE.MeshStandardMaterial({ color: 0xc89b3c, roughness: 0.35, metalness: 0.72 });
+    // 4-Tiered Stone Amphitheater Spectator Stands tightly framing r = 32m..66m (masks outer hills & medieval walls!)
+    const standMat = new THREE.MeshStandardMaterial({ color: 0xbcb09c, map: stoneMap, normalMap: stoneNorm, roughness: 0.80 });
+    const trimMat = new THREE.MeshStandardMaterial({ color: 0xd4af37, roughness: 0.30, metalness: 0.78 });
     for (let t = 0; t < 4; t++) {
-      const innerR = 36 + t * 9.5;
-      const outerR = innerR + 9.2;
-      const tierH = 2.6 + t * 2.8;
-      // Stepped outer ring wall + seating deck
-      const wall = new THREE.Mesh(new THREE.CylinderGeometry(outerR, outerR + 0.6, tierH, 48, 1, true), standMat);
+      const innerR = 32 + t * 8.2;
+      const outerR = innerR + 8.0;
+      const tierH = 2.8 + t * 3.1;
+      const wall = new THREE.Mesh(new THREE.CylinderGeometry(innerR, innerR + 0.5, tierH, 48, 1, true), standMat);
       wall.position.y = tierH * 0.5;
+      wall.material.side = THREE.DoubleSide;
       const deck = new THREE.Mesh(new THREE.RingGeometry(innerR, outerR, 48), standMat);
       deck.rotation.x = -Math.PI / 2;
       deck.position.y = tierH;
       const goldRim = new THREE.Mesh(new THREE.TorusGeometry(innerR, 0.24, 8, 48), trimMat);
       goldRim.rotation.x = Math.PI / 2;
-      goldRim.position.y = tierH + 0.15;
+      goldRim.position.y = tierH + 0.14;
       root.add(wall, deck, goldRim);
     }
 
