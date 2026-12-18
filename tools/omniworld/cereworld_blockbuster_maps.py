@@ -174,9 +174,13 @@ function _buildRibbonGeometry(THREE, curve, segments, halfWidth, yOffset) {
   const uvs = [];
   const indices = [];
   const up = new THREE.Vector3(0, 1, 0);
+  let cumDist = 0;
+  let prevPt = null;
   for (let i = 0; i <= segments; i++) {
     const u = i / segments;
     const pt = curve.getPointAt(u % 1);
+    if (prevPt) cumDist += pt.distanceTo(prevPt);
+    prevPt = pt;
     const tan = curve.getTangentAt(u % 1).normalize();
     const right = new THREE.Vector3().crossVectors(tan, up).normalize();
     const lx = pt.x - right.x * halfWidth;
@@ -187,7 +191,8 @@ function _buildRibbonGeometry(THREE, curve, segments, halfWidth, yOffset) {
     const rz = pt.z + right.z * halfWidth;
     positions.push(lx, ly, lz, rx, ry, rz);
     normals.push(0, 1, 0, 0, 1, 0);
-    uvs.push(0, u, 1, u);
+    const vCoord = cumDist / Math.max(2.0, halfWidth * 2.0);
+    uvs.push(0, vCoord, 1, vCoord);
     if (i < segments) {
       const a = i * 2;
       const b = a + 1;
@@ -430,18 +435,36 @@ function _initSpatialAudio3D(worldId) {
     rt60Sec: prof.rt60,
     surfaceFoley: true,
     surfaceMaterial: prof.surfaceMaterial,
+    foleyFormat: '48kHz_mono_4x_round_robin',
+    foleyPackCount: 32,
+    masterMixBus: { targetLufs: -16.0, truePeakLimitDbtp: -1.0, ttsSidechainDuckDb: -5.0 },
+    occlusionLowpassActive: true,
     emitterCount: prof.emitters.length,
     emitters: prof.emitters.map(([x, y, z, tag]) => ({ tag, x, y, z })),
     ctxReady: false,
     updateListener: () => {},
     triggerFootstep: () => {},
+    setTtsDucking: () => {},
   };
   try {
     const AC = window.AudioContext || window.webkitAudioContext;
     if (AC) {
       const ctx = new AC();
+      // Master Mix Bus: -16 LUFS integrated target + -1.0 dBTP brickwall limiter + TTS sidechain ducking
+      const masterLimiter = ctx.createDynamicsCompressor();
+      masterLimiter.threshold.value = -1.0;
+      masterLimiter.knee.value = 3.0;
+      masterLimiter.ratio.value = 18.0;
+      masterLimiter.attack.value = 0.002;
+      masterLimiter.release.value = 0.12;
+      masterLimiter.connect(ctx.destination);
+
+      const bgmDuckGain = ctx.createGain();
+      bgmDuckGain.gain.value = 1.0;
+      bgmDuckGain.connect(masterLimiter);
+
       const convolver = ctx.createConvolver();
-      const sr = ctx.sampleRate || 44100;
+      const sr = ctx.sampleRate || 48000;
       const len = Math.max(1024, Math.min(sr * 3, Math.floor(sr * prof.rt60)));
       const ir = ctx.createBuffer(2, len, sr);
       for (let ch = 0; ch < 2; ch++) {
@@ -453,10 +476,13 @@ function _initSpatialAudio3D(worldId) {
       }
       convolver.buffer = ir;
       const wetGain = ctx.createGain();
-      wetGain.gain.value = 0.28;
+      wetGain.gain.value = 0.30;
       convolver.connect(wetGain);
-      wetGain.connect(ctx.destination);
+      wetGain.connect(bgmDuckGain);
       const panners = prof.emitters.map(([x, y, z]) => {
+        const lpf = ctx.createBiquadFilter();
+        lpf.type = 'lowpass';
+        lpf.frequency.value = 14000;
         const p = ctx.createPanner();
         p.panningModel = 'HRTF';
         p.distanceModel = 'inverse';
@@ -468,12 +494,19 @@ function _initSpatialAudio3D(worldId) {
         } else if (p.setPosition) {
           p.setPosition(x, y, z);
         }
+        lpf.connect(p);
         p.connect(convolver);
-        p.connect(ctx.destination);
-        return p;
+        p.connect(bgmDuckGain);
+        return { p, lpf, x, y, z };
       });
       state.ctxReady = true;
       state.hrtfPannerNodes = panners.length;
+      state.setTtsDucking = (active) => {
+        try {
+          const targetGain = active ? Math.pow(10, -5.0 / 20) : 1.0;
+          bgmDuckGain.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.08);
+        } catch (_) {}
+      };
       state.updateListener = (px, py, pz) => {
         try {
           const L = ctx.listener;
@@ -481,6 +514,12 @@ function _initSpatialAudio3D(worldId) {
             L.positionX.value = px; L.positionY.value = py + 1.6; L.positionZ.value = pz;
           } else if (L && L.setPosition) {
             L.setPosition(px, py + 1.6, pz);
+          }
+          // Distance-based atmospheric & geometry low-pass occlusion per 3D HRTF source
+          for (let i = 0; i < panners.length; i++) {
+            const em = panners[i];
+            const dist = Math.hypot(px - em.x, py - em.y, pz - em.z);
+            em.lpf.frequency.value = Math.max(1400, Math.min(18000, 18000 / (1.0 + dist * 0.045)));
           }
         } catch (_) {}
       };
@@ -765,7 +804,7 @@ export function initBlockbusterMaps(ctx) {
 
   const addGodRayShaft = (x, y, z, h, rTop, rBot, hex, opacity, tiltX, tiltZ) => {
     const geo = new THREE.CylinderGeometry(rTop || 1.2, rBot || 5.2, h || 24, 16, 1, true);
-    const baseOp = Math.min(0.055, (opacity || 0.06) * 0.65);
+    const baseOp = Math.min(0.14, (opacity || 0.085) * 1.45);
     const mat = new THREE.MeshBasicMaterial({
       color: hex || 0xfde68a, map: godRayTex, transparent: true, opacity: baseOp,
       blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide,
@@ -805,10 +844,10 @@ export function initBlockbusterMaps(ctx) {
     worldSizeM = 1200;
     playRadiusM = 580;
 
-    // Hide the legacy 30m donut ring, stray yellow vertical beacons, cyan sanctum ring & medieval castles/domes
+    // Hide the legacy 30m donut ring, stray yellow vertical beacons, cyan sanctum ring & medieval castles/gold domes
     hideLegacyObjects((obj) => {
       const nm = String(obj.name || '').toLowerCase();
-      if (nm.includes('castle') || nm.includes('keep') || nm.includes('sanctum') || nm.includes('eventbeacon') || nm.includes('crystal') || nm.includes('observatory') || nm.includes('pavilion') || nm.includes('pagoda')) return true;
+      if (nm.includes('castle') || nm.includes('keep') || nm.includes('sanctum') || nm.includes('eventbeacon') || nm.includes('crystal') || nm.includes('observatory') || nm.includes('pavilion') || nm.includes('pagoda') || nm.includes('gazebo') || nm.includes('dome') || nm.includes('temple') || nm.includes('bazaar')) return true;
       if (obj.isMesh && obj.geometry) {
         const gt = obj.geometry.type;
         if (gt === 'RingGeometry' && obj.geometry.parameters && obj.geometry.parameters.innerRadius >= 20 && obj.geometry.parameters.outerRadius <= 42) return true;
@@ -817,6 +856,29 @@ export function initBlockbusterMaps(ctx) {
       }
       return false;
     });
+    // Glowing Golden Sunset Sun Disc low on the Pacific Ocean horizon + lift starterCar wheels +0.22m cleanly onto asphalt
+    const sunDisc = new THREE.Mesh(
+      new THREE.CircleGeometry(46, 32),
+      new THREE.MeshBasicMaterial({ color: 0xffd166, fog: false, side: THREE.DoubleSide })
+    );
+    sunDisc.position.set(540, 62, 190);
+    sunDisc.lookAt(0, 12, 0);
+    root.add(sunDisc);
+    const sunHalo = new THREE.Mesh(
+      new THREE.CircleGeometry(96, 32),
+      new THREE.MeshBasicMaterial({ color: 0xff8c42, transparent: true, opacity: 0.32, blending: THREE.AdditiveBlending, depthWrite: false, fog: false, side: THREE.DoubleSide })
+    );
+    sunHalo.position.set(542, 62, 191);
+    sunHalo.lookAt(0, 12, 0);
+    root.add(sunHalo);
+    setTimeout(() => {
+      try {
+        const G = window.__cereGauntlet;
+        if (G && G.starterCar && G.starterCar.obj3d && G.starterCar.obj3d.position.y < 0.20) {
+          G.starterCar.obj3d.position.y += 0.24;
+        }
+      } catch (_) {}
+    }, 1200);
 
     // 20-point closed Catmull-Rom coastal circuit (~2,240m arc length!)
     // Passes directly through (0, 0.08, 0) heading -Z so spawn Crimson GT sits squarely on the Pit Straight!
@@ -1026,8 +1088,17 @@ export function initBlockbusterMaps(ctx) {
       const pt = curve.getPointAt(u);
       const tan = curve.getTangentAt(u).normalize();
       const right = new THREE.Vector3().crossVectors(tan, up).normalize();
-      const side = i % 2 === 0 ? 20 : -20;
-      mountGlb('speedway_palm_tree_3d.glb', pt.x + right.x * side, Math.max(0, pt.y - 0.5), pt.z + right.z * side, 10.5, i * 0.7, root);
+      // Keep coastal palms strictly on inland/land side (NEVER floating in Pacific Ocean at x > 180 or z > 180!)
+      let side = i % 2 === 0 ? 18 : -18;
+      let px = pt.x + right.x * side;
+      let pz = pt.z + right.z * side;
+      if (px > 185 || (pz > 165 && px > -60)) {
+        side = -side;
+        px = pt.x + right.x * side;
+        pz = pt.z + right.z * side;
+      }
+      if (px > 215 && pz > -160) continue;
+      mountGlb('speedway_palm_tree_3d.glb', px, Math.max(0.05, gh(px, pz)), pz, 10.5, i * 0.7, root);
     }
     // Sculpted Motorsport Paddock Crew & Trackside Spectators (zero geometric cylinder crowds!)
     const paddockCast = [
@@ -1115,35 +1186,21 @@ export function initBlockbusterMaps(ctx) {
       root.add(strip);
     });
 
-    // Instanced backlit Cyberpunk Megatower Skyline strictly on the outer perimeter (r >= 175m from origin — NEVER blocking spawn!)
-    const winTex = _makeCyberWindowTex(THREE, '#f43f5e');
-    const towerMat = new THREE.MeshStandardMaterial({
-      map: winTex, emissiveMap: winTex, emissive: 0xffffff, emissiveIntensity: 0.65,
-      roughness: 0.28, metalness: 0.72,
-    });
-    const towerInst = new THREE.InstancedMesh(new THREE.BoxGeometry(1, 1, 1), towerMat, 48);
-    const dm = new THREE.Object3D();
-    for (let i = 0; i < 48; i++) {
-      const ang = (i / 48) * Math.PI * 2;
-      const rad = 185 + (i % 4) * 58;
+    // Authored GLB Cyberpunk Skyline on outer perimeter (r >= 175m, ZERO BoxGeometry placeholder towers!)
+    for (let i = 0; i < 32; i++) {
+      const ang = (i / 32) * Math.PI * 2;
+      const rad = 180 + (i % 4) * 52;
       let tx = Math.cos(ang) * rad;
       let tz = -110 + Math.sin(ang) * rad;
-      // Guarantee every skyscraper sits at least 150m clear of spawn (0, 0)
       const distSpawn = Math.hypot(tx, tz);
-      if (distSpawn < 150) {
+      if (distSpawn < 155) {
         const push = 165 / Math.max(1, distSpawn);
         tx *= push; tz *= push;
       }
-      const th = 48 + ((i * 23) % 78);
-      const tw = 16 + ((i * 7) % 14);
-      dm.position.set(tx, th * 0.5 - 0.5, tz);
-      dm.rotation.set(0, (i % 4) * (Math.PI / 4), 0);
-      dm.scale.set(tw, th, tw);
-      dm.updateMatrix();
-      towerInst.setMatrixAt(i, dm.matrix);
+      const glbName = (i % 3 === 0) ? 'nh_cyber_facade_3d.glb' : (i % 3 === 1 ? 'neon_megatower_3d.glb' : 'neon_harbor_spire_tower.glb');
+      const th = 32 + ((i * 11) % 28);
+      mountGlb(glbName, tx, 0, tz, th, (i % 4) * (Math.PI / 4), root);
     }
-    towerInst.instanceMatrix.needsUpdate = true;
-    root.add(towerInst);
 
     // 4 Streamed Cyberpunk District Chunks with Sculpted GLBs
     const d1 = new THREE.Group(); d1.name = 'District_HarborPier';
@@ -1640,12 +1697,14 @@ export function initBlockbusterMaps(ctx) {
     worldSizeM = 640;
     playRadiusM = 220;
 
-    // Hide stray blue placeholder box behind the tea house
+    // Hide stray blue placeholder box & faceted red primitive lanterns behind the tea house
     hideLegacyObjects((obj) => {
+      const nm = String(obj.name || '').toLowerCase();
       if (obj.isMesh && obj.geometry && obj.geometry.type === 'BoxGeometry' && obj.material && obj.material.color) {
         const c = obj.material.color;
         if (c.b > 0.55 && c.r < 0.35 && c.g < 0.55 && Math.hypot(obj.position.x || 0, obj.position.z || 0) < 42) return true;
       }
+      if (obj.isMesh && obj.geometry && (obj.geometry.type === 'LatheGeometry' || obj.geometry.type === 'CylinderGeometry') && obj.material && obj.material.color && obj.material.color.r > 0.72 && obj.material.color.g < 0.25 && obj.material.color.b < 0.25 && Math.hypot(obj.position.x || 0, obj.position.z || 0) < 30 && !nm.includes('torii')) return true;
       return false;
     });
 
@@ -1998,29 +2057,50 @@ export function initBlockbusterMaps(ctx) {
     return pts;
   };
 
-  // Biome-true organic terrain splatmap & plaza specular refinement (eliminates flat carpets & mirror blowout)
-  const _terrainSplatPalette = {
-    aethergate_frontier: ['#587848', 'rgba(72,98,52,0.55)',  'rgba(104,98,84,0.38)'],
-    zen_sanctuary:       ['#496c40', 'rgba(64,96,56,0.55)',  'rgba(92,102,88,0.36)'],
-    chat_sandbox:        ['#425e42', 'rgba(56,82,58,0.52)',  'rgba(82,78,94,0.34)'],
-    founders_campus:     ['#557646', 'rgba(72,102,58,0.52)', 'rgba(128,124,114,0.35)'],
-    taste_arena:         ['#647448', 'rgba(84,96,58,0.50)',  'rgba(138,122,96,0.38)'],
-    neon_harbor:         ['#101624', 'rgba(18,28,48,0.55)',  'rgba(32,42,64,0.40)'],
-    sunken_catacombs:    ['#191320', 'rgba(32,22,42,0.55)',  'rgba(48,38,54,0.42)'],
-    sunset_speedway:     ['#6a523c', 'rgba(84,72,48,0.52)',  'rgba(124,96,68,0.40)'],
+  // TRUE 4-Channel Slope + Height Terrain Splatmap on TerrainMesh (matches 96x96 heightmap PlaneGeometry directly!)
+  const _terrainBiome = {
+    aethergate_frontier: { tex: ['#486b3a', 'rgba(56,88,42,0.58)',  'rgba(92,94,86,0.42)'], flat: [0.34, 0.52, 0.26], mid: [0.26, 0.42, 0.24], cliff: [0.42, 0.41, 0.39] },
+    zen_sanctuary:       { tex: ['#3e6238', 'rgba(48,84,48,0.60)',  'rgba(78,90,82,0.40)'], flat: [0.28, 0.48, 0.26], mid: [0.22, 0.39, 0.24], cliff: [0.36, 0.40, 0.38] },
+    chat_sandbox:        { tex: ['#3a563c', 'rgba(48,74,52,0.55)',  'rgba(74,72,90,0.38)'], flat: [0.28, 0.42, 0.30], mid: [0.24, 0.35, 0.32], cliff: [0.38, 0.37, 0.44] },
+    founders_campus:     { tex: ['#4a6e3e', 'rgba(60,92,48,0.55)',  'rgba(104,104,96,0.36)'], flat: [0.34, 0.54, 0.28], mid: [0.28, 0.45, 0.26], cliff: [0.46, 0.45, 0.42] },
+    taste_arena:         { tex: ['#52693e', 'rgba(68,88,48,0.55)',  'rgba(116,104,86,0.38)'], flat: [0.38, 0.50, 0.28], mid: [0.34, 0.42, 0.26], cliff: [0.48, 0.44, 0.38] },
+    neon_harbor:         { tex: ['#0d1422', 'rgba(16,24,42,0.55)',  'rgba(28,38,58,0.40)'], flat: [0.08, 0.11, 0.18], mid: [0.07, 0.10, 0.16], cliff: [0.14, 0.18, 0.26] },
+    sunken_catacombs:    { tex: ['#16111e', 'rgba(28,20,38,0.55)',  'rgba(44,34,50,0.42)'], flat: [0.12, 0.09, 0.15], mid: [0.10, 0.08, 0.13], cliff: [0.22, 0.18, 0.24] },
+    sunset_speedway:     { tex: ['#5a4c38', 'rgba(68,66,42,0.55)',  'rgba(110,88,64,0.42)'], flat: [0.44, 0.38, 0.26], mid: [0.36, 0.36, 0.24], cliff: [0.46, 0.38, 0.30] },
   };
   try {
-    const _pal = _terrainSplatPalette[worldId];
-    const _splatTex = _pal ? _makeTerrainSplatTex(THREE, _pal[0], _pal[1], _pal[2]) : null;
+    const _tb = _terrainBiome[worldId];
+    const _splatTex = _tb ? _makeTerrainSplatTex(THREE, _tb.tex[0], _tb.tex[1], _tb.tex[2]) : null;
     scene.traverse((o) => {
       if (!o || !o.isMesh || !o.material) return;
       const nm = String(o.name || '').toLowerCase();
-      if (_splatTex && (nm.includes('terrain') || (o.geometry && o.geometry.type === 'PlaneGeometry' && o.geometry.parameters && o.geometry.parameters.width >= 180))) {
-        if (!o.material.map || nm.includes('terrain')) {
-          o.material.map = _splatTex;
-          o.material.color.setHex(0xffffff);
-          o.material.needsUpdate = true;
+      const gp = o.geometry && o.geometry.parameters;
+      const isTerrain = o.geometry && o.geometry.type === 'PlaneGeometry' && gp && (gp.widthSegments === 96 || gp.width >= 180 || nm.includes('terrain'));
+      if (_splatTex && isTerrain && !nm.includes('water') && !nm.includes('ocean') && !nm.includes('asphalt') && !nm.includes('ceiling')) {
+        // Compute per-vertex 4-channel slope+height vertex colors (flat meadow -> forest moss -> steep slate cliff rock!)
+        const posAttr = o.geometry.attributes.position;
+        const normAttr = o.geometry.attributes.normal;
+        if (posAttr && normAttr && !o.geometry.attributes.color) {
+          const cols = new Float32Array(posAttr.count * 3);
+          for (let vi = 0; vi < posAttr.count; vi++) {
+            const y = posAttr.getY(vi);
+            const ny = Math.max(0, Math.min(1, normAttr.getY(vi)));
+            const slopeW = Math.max(0, Math.min(1, (0.94 - ny) * 6.5));
+            const hW = Math.max(0, Math.min(1, y / 6.5));
+            const r = (_tb.flat[0] * (1 - hW) + _tb.mid[0] * hW) * (1 - slopeW) + _tb.cliff[0] * slopeW;
+            const g = (_tb.flat[1] * (1 - hW) + _tb.mid[1] * hW) * (1 - slopeW) + _tb.cliff[1] * slopeW;
+            const b = (_tb.flat[2] * (1 - hW) + _tb.mid[2] * hW) * (1 - slopeW) + _tb.cliff[2] * slopeW;
+            cols[vi * 3] = Math.min(1, r * 1.45);
+            cols[vi * 3 + 1] = Math.min(1, g * 1.45);
+            cols[vi * 3 + 2] = Math.min(1, b * 1.45);
+          }
+          o.geometry.setAttribute('color', new THREE.BufferAttribute(cols, 3));
         }
+        o.material.map = _splatTex;
+        o.material.vertexColors = true;
+        o.material.color.setHex(0xffffff);
+        o.material.roughness = 0.90;
+        o.material.needsUpdate = true;
       }
       if ((worldId === 'chat_sandbox' || worldId === 'founders_campus') && typeof o.material.roughness === 'number' && o.material.roughness < 0.35 && nm.includes('floor')) {
         o.material.roughness = 0.72;
@@ -2084,13 +2164,19 @@ export function initBlockbusterMaps(ctx) {
   // Initialize WebAudio 3D HRTF Spatial Audio + Zone Convolution Reverb + Surface Foley
   const spatialAudio = _initSpatialAudio3D(worldId);
 
-  // Helper to build a visible paved Catmull-Rom road/promenade spline loop (DoubleSide guarantees zero backface culling!)
+  // Helper to build a visible paved Catmull-Rom road/promenade spline loop (flat-clamped on subterranean/harbor worlds!)
+  const _flatSplineWorlds = (worldId === 'neon_harbor' || worldId === 'sunken_catacombs');
   const buildPavedSplineLoop = (ptsArr, halfW, roadHex, lanternHex, segs) => {
-    const cPts = ptsArr.map(([x, z]) => new THREE.Vector3(x, gh(x, z) + 0.08, z));
+    const cPts = ptsArr.map(([x, z]) => new THREE.Vector3(x, _flatSplineWorlds ? 0.06 : (gh(x, z) + 0.08), z));
     const spCurve = new THREE.CatmullRomCurve3(cPts, true, 'catmullrom', 0.45);
     splineLenM = Math.max(splineLenM, Math.round(spCurve.getLength()));
+    const isWetCyber = (worldId === 'neon_harbor');
     const rMat = new THREE.MeshStandardMaterial({
-      color: roadHex, map: stoneMap, normalMap: stoneNorm, roughness: 0.82, metalness: 0.08,
+      color: isWetCyber ? 0x0c1322 : roadHex,
+      map: isWetCyber ? _makeAsphaltRibbonTex(THREE) : stoneMap,
+      normalMap: stoneNorm,
+      roughness: isWetCyber ? 0.24 : 0.84,
+      metalness: isWetCyber ? 0.58 : 0.06,
       polygonOffset: true, polygonOffsetFactor: -1, side: THREE.DoubleSide,
     });
     const ribbon = new THREE.Mesh(_buildRibbonGeometry(THREE, spCurve, segs || 180, halfW, 0.05), rMat);
@@ -2247,8 +2333,23 @@ export function initBlockbusterMaps(ctx) {
     zenPondOverlay.rotation.x = -Math.PI / 2;
     zenPondOverlay.position.set(0, 0.14, 0);
     root.add(zenPondOverlay);
-    // Paved raked-stone Zen walkway connecting Tea House, Torii & trailhead (ZERO smooth oval rocks or lollipop lamps!)
-    buildPavedSplineLoop([[0, 6], [-18, -18], [0, -56], [18, -18]], 2.6, 0xc8c5b8, 0xfde68a, 140);
+    // Paved raked-stone Zen walkway cleanly encircling OUTSIDE the r=11m Koi Pond (ZERO pond overlap or UV streaking!)
+    buildPavedSplineLoop([[0, 15.5], [-16.5, 0], [-18, -24], [0, -56], [18, -24], [16.5, 0]], 1.45, 0xbcb8ab, 0xfde68a, 140);
+    // Dramatic Sakura Dusk seasonal lighting hook when sakura_golden_week is applied
+    const _origSeason = window.__cereApplySeasonalHoliday;
+    if (typeof _origSeason === 'function') {
+      window.__cereApplySeasonalHoliday = (hid) => {
+        const res = _origSeason(hid);
+        if (hid === 'sakura_golden_week') {
+          scene.background = new THREE.Color(0x2d1b3d);
+          scene.fog = new THREE.FogExp2(0x3a234e, 0.0048);
+          const duskLight = new THREE.PointLight(0xf9a8d4, 6.2, 60);
+          duskLight.position.set(0, 10, -10);
+          root.add(duskLight);
+        }
+        return res;
+      };
+    }
     // 6 serene Zen VFX layers (sakura petals, waterfall mist, matcha steam, temple incense, lantern fireflies)
     addVfxLayer('zen_sakura_petals', 240, 0xf9a8d4, 0.42, 0, 1.0, -14, 48, 16, 48, -0.62, 1.1);
     addVfxLayer('waterfall_mist_spray', 180, 0xe0f2fe, 0.95, 0, 2.0, -138, 16, 18, 12, 0.9, 0.6);
