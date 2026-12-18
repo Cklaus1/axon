@@ -81,6 +81,19 @@ class HFWaveSpec:
 
 HF_WAVE_SPECS: tuple[HFWaveSpec, ...] = (
     HFWaveSpec(
+        slot="matrix_game_wan22_temporal",
+        wave=2,
+        model_name="Wan2.2-TI2V-5B (DiT Block 28)",
+        model_dir="/mnt/nas/Models/hf-research/Wan-AI--Wan2.2-TI2V-5B",
+        loader_kind="wan22_safetensors_block",
+        archevolve_domain="video_av_dit",
+        fallback_seed="video_av_factorized_dit",
+        layer_attr_path="self_attn",
+        require_causal=False,
+        min_free_vram_gib=2.0,
+        d_inner=256,
+    ),
+    HFWaveSpec(
         slot="acestep_music_temporal",
         wave=6,
         model_name="MusicGen-Medium (Audio Decoder)",
@@ -160,6 +173,7 @@ HF_WAVE_SPECS: tuple[HFWaveSpec, ...] = (
     ),
 )
 HF_WAVE_BY_SLOT: dict[str, HFWaveSpec] = {s.slot: s for s in HF_WAVE_SPECS}
+SPEC_BY_SLOT: dict[str, HFWaveSpec] = HF_WAVE_BY_SLOT
 
 
 class HFAttentionSurgicalAdapter(nn.Module):
@@ -507,6 +521,115 @@ def run_hf_wave_slot(
             val = [torch.randn(2, 96, d_enc, device=dev, dtype=torch.bfloat16) for _ in range(4)]
             fwd_fn = lambda m, x: m(x)
             layer_path = "layer.self_attn"
+        elif spec.loader_kind == "wan22_safetensors_block":
+            from safetensors import safe_open  # type: ignore
+
+            index_path = mdir / "diffusion_pytorch_model.safetensors.index.json"
+            config_path = mdir / "config.json"
+            if not index_path.is_file() or not config_path.is_file():
+                return {"ok": False, "slot": slot, "reason": "wan22_index_or_config_missing"}
+            index = json.loads(index_path.read_text(encoding="utf-8"))
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            weight_map = index.get("weight_map", {})
+            dim = int(config.get("dim", 3072))
+            ffn_dim = int(config.get("ffn_dim", 14336))
+            num_heads = int(config.get("num_heads", 24))
+            eps = float(config.get("eps", 1e-6))
+            block_prefix = "blocks.28."
+            wanted_prefixes = (f"{block_prefix}self_attn.", f"{block_prefix}ffn.", f"{block_prefix}norm3.")
+            wanted_keys = sorted(k for k in weight_map if k.startswith(wanted_prefixes))
+            if not wanted_keys:
+                return {"ok": False, "slot": slot, "reason": "wan22_block28_keys_missing"}
+            shard_names = sorted({weight_map[k] for k in wanted_keys})
+
+            class _Wan22RMSNorm(nn.Module):
+                def __init__(self, normalized_shape: int) -> None:
+                    super().__init__()
+                    self.weight = nn.Parameter(torch.ones(normalized_shape, dtype=torch.bfloat16))
+                    self.eps = eps
+
+                def forward(self, x: torch.Tensor) -> torch.Tensor:
+                    scale = torch.rsqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + self.eps).to(x.dtype)
+                    return x * scale * self.weight
+
+            class _Wan22SelfAttn(nn.Module):
+                def __init__(self, d_model: int, heads: int) -> None:
+                    super().__init__()
+                    self.num_heads = int(heads)
+                    self.head_dim = int(d_model // heads)
+                    self.q = nn.Linear(d_model, d_model, bias=True, dtype=torch.bfloat16)
+                    self.k = nn.Linear(d_model, d_model, bias=True, dtype=torch.bfloat16)
+                    self.v = nn.Linear(d_model, d_model, bias=True, dtype=torch.bfloat16)
+                    self.o = nn.Linear(d_model, d_model, bias=True, dtype=torch.bfloat16)
+                    # Wan2.2 applies full-dim RMSNorm across Q/K before head split
+                    self.norm_q = _Wan22RMSNorm(d_model)
+                    self.norm_k = _Wan22RMSNorm(d_model)
+
+                def forward(self, x: torch.Tensor) -> torch.Tensor:
+                    b, t, d = x.shape
+
+                    def split_heads(z: torch.Tensor) -> torch.Tensor:
+                        return z.reshape(b, t, self.num_heads, self.head_dim).transpose(1, 2)
+
+                    q = split_heads(self.norm_q(self.q(x)))
+                    k = split_heads(self.norm_k(self.k(x)))
+                    v = split_heads(self.v(x))
+                    y = F.scaled_dot_product_attention(q, k, v, is_causal=False)
+                    return self.o(y.transpose(1, 2).reshape(b, t, d))
+
+            class _Wan22DiTBlock(nn.Module):
+                def __init__(self, d_model: int, heads: int, d_ffn: int) -> None:
+                    super().__init__()
+                    self.self_attn = _Wan22SelfAttn(d_model, heads)
+                    self.norm3 = nn.LayerNorm(d_model, eps=eps, dtype=torch.bfloat16)
+                    self.ffn = nn.Sequential(
+                        nn.Linear(d_model, d_ffn, bias=True, dtype=torch.bfloat16),
+                        nn.GELU(),
+                        nn.Linear(d_ffn, d_model, bias=True, dtype=torch.bfloat16),
+                    )
+
+                def forward(self, x: torch.Tensor) -> torch.Tensor:
+                    h = self.self_attn(x)
+                    x = x + h
+                    return x + self.ffn(self.norm3(x))
+
+            model = _Wan22DiTBlock(dim, num_heads, ffn_dim).to(torch.bfloat16)
+            state = model.state_dict()
+            loaded_keys: list[str] = []
+            for shard_name in shard_names:
+                with safe_open(str(mdir / shard_name), framework="pt", device="cpu") as shard:
+                    available = set(shard.keys())
+                    for key in wanted_keys:
+                        if weight_map.get(key) != shard_name or key not in available:
+                            continue
+                        local_key = key.removeprefix(block_prefix)
+                        if local_key not in state:
+                            continue
+                        src_t = shard.get_tensor(key)
+                        if tuple(src_t.shape) != tuple(state[local_key].shape):
+                            continue
+                        with torch.no_grad():
+                            state[local_key].copy_(src_t.to(state[local_key].dtype))
+                        loaded_keys.append(key)
+            if len(loaded_keys) < 10:
+                return {"ok": False, "slot": slot, "reason": f"wan22_block28_insufficient_tensors:{len(loaded_keys)}"}
+            model.to(dev)
+
+            def _wan22_ar1_latents(batch: int, frames: int, generator: torch.Generator) -> torch.Tensor:
+                cur = torch.randn((batch, dim), generator=generator, dtype=torch.float32)
+                noise = torch.randn((batch, frames, dim), generator=generator, dtype=torch.float32)
+                seq = [cur]
+                for t_idx in range(1, frames):
+                    cur = 0.92 * cur + 0.39 * noise[:, t_idx, :]
+                    seq.append(cur)
+                return torch.stack(seq, dim=1).to(device=dev, dtype=torch.bfloat16)
+
+            gen = torch.Generator(device="cpu")
+            gen.manual_seed(123)
+            calib = [_wan22_ar1_latents(2, 96, gen) for _ in range(12)]
+            val = [_wan22_ar1_latents(2, 96, gen) for _ in range(4)]
+            fwd_fn = lambda m, x: m(x)
+            layer_path = "self_attn"
         else:
             return {"ok": False, "slot": slot, "reason": f"unsupported_loader:{spec.loader_kind}"}
 

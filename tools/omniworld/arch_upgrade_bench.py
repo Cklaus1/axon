@@ -140,9 +140,9 @@ UPGRADE_SYSTEM_REGISTRY: tuple[UpgradeTargetSpec, ...] = (
         target_layers="blocks[even].temporal_attn",
         conversion_mode="temporal_dit",
         soft_loss="velocity_flow_mse",
-        min_free_vram_gib=14.0,
+        min_free_vram_gib=2.0,
         require_causal=False,
-        live_runner_ready=False,
+        live_runner_ready=True,
     ),
     UpgradeTargetSpec(
         slot="sensevoice_omni_duplex",
@@ -544,10 +544,15 @@ class ActiveArchDeploymentRegistry:
         if promote:
             prev_active = slot_rec.get("active")
             next_ver = int(slot_rec.get("version", 0)) + 1
+            art_sha = (
+                hashlib.sha256(Path(artifact_path).read_bytes()).hexdigest()
+                if (artifact_path and Path(artifact_path).is_file())
+                else candidate_sha256
+            )
             new_active = {
                 "version": next_ver,
                 "artifact_path": artifact_path,
-                "artifact_sha256": candidate_sha256,
+                "artifact_sha256": art_sha,
                 "candidate_name": candidate_name,
                 "candidate_sha256": candidate_sha256,
                 "gate": gate,
@@ -1224,22 +1229,6 @@ def run_unified_upgrade_bench(
                 "verdict": g["verdict"],
             })
 
-    # Fail-open sim2real priors update
-    sim2real_count = 0
-    if not dry_run_no_deploy:
-        try:
-            from sim2real_archevolve_feedback import compute_sim2real_priors  # noqa: E402
-            priors_res = compute_sim2real_priors(
-                history_jsonl=history_jsonl,
-                master_json=report_dir / "ARCH_UPGRADE_BENCH_MASTER.json",
-                deploy_json=deploy_dir / "active_arch_deployments.json",
-                out_path=None,
-                tkg_path=None,
-            )
-            sim2real_count = int(priors_res.get("total_records", 0))
-        except Exception:
-            pass
-
     master = {
         "ok": all_wrong_acc == 0,
         "schema": f"{SCHEMA}.master",
@@ -1252,10 +1241,33 @@ def run_unified_upgrade_bench(
         "sections": sections,
         "deployments": reg.snapshot(),
         "rows": master_rows,
-        "sim2real_priors_updated": sim2real_count,
+        "sim2real_priors_updated": 0,
     }
     report_dir.mkdir(parents=True, exist_ok=True)
-    (report_dir / "ARCH_UPGRADE_BENCH_MASTER.json").write_text(json.dumps(master, indent=2), encoding="utf-8")
+    master_json_path = report_dir / "ARCH_UPGRADE_BENCH_MASTER.json"
+    master_json_path.write_text(json.dumps(master, indent=2), encoding="utf-8")
+
+    # Fail-open sim2real priors update AFTER writing current ARCH_UPGRADE_BENCH_MASTER.json
+    sim2real_count = 0
+    if not dry_run_no_deploy:
+        try:
+            from sim2real_archevolve_feedback import (  # noqa: E402
+                DEFAULT_PRIORS_OUT,
+                DEFAULT_TKG_PATH,
+                compute_sim2real_priors,
+            )
+            priors_res = compute_sim2real_priors(
+                history_jsonl=history_jsonl,
+                master_json=master_json_path,
+                deploy_json=deploy_dir / "active_arch_deployments.json",
+                out_path=DEFAULT_PRIORS_OUT,
+                tkg_path=DEFAULT_TKG_PATH,
+            )
+            sim2real_count = int(priors_res.get("total_records", 0))
+            master["sim2real_priors_updated"] = sim2real_count
+            master_json_path.write_text(json.dumps(master, indent=2), encoding="utf-8")
+        except Exception:
+            pass
     lines = [
         "# CereWorld Unified Master ArchUpgradeBench Report (Axon + Cere + LoopGate + Worlds + Compression + Media + Ecosystem)",
         "",

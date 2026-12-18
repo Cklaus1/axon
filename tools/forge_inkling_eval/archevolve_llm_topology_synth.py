@@ -222,6 +222,56 @@ def verify_synthesized_candidate(
         return {"ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": 1.0, "error": f"runtime_failed: {type(exc).__name__}: {exc}"}
 
 
+def _format_sim2real_guidance(priors_path: Path = Path('/var/lib/axon-forge/telemetry/ARCHEVOLVE_SIM2REAL_PRIORS.json')) -> str:
+    """Load sim-to-real priors and format a concise guidance block for the synthesizer."""
+    p = Path(priors_path)
+    if not p.is_file():
+        return ""
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        operators = data.get("operator_priors") or {}
+        if not isinstance(operators, dict):
+            return ""
+    except Exception:
+        return ""
+
+    promoted = []
+    penalized = []
+    for name, stats in operators.items():
+        if not isinstance(stats, dict):
+            continue
+        try:
+            mult = float(stats.get("prior_multiplier") or 1.0)
+            speed_pen = float(stats.get("speed_penalties") or 0.0)
+            mean_speedup = float(stats.get("mean_speedup") or 1.0)
+        except Exception:
+            continue
+
+        if mult >= 1.2:
+            promoted.append((name, mult))
+        if speed_pen > 0 or mean_speedup < 0.5:
+            penalized.append((name, speed_pen, mean_speedup))
+
+    if not promoted and not penalized:
+        return ""
+
+    promoted.sort(key=lambda x: x[1], reverse=True)
+    penalized.sort(key=lambda x: (x[1], x[2]))
+
+    lines = ["REAL-HARDWARE SIM-TO-REAL FEEDBACK:"]
+    if promoted:
+        top_promoted = [f"{n} (x{m:.2f})" for n, m in promoted[:3]]
+        lines.append(f"- Favor fused/vectorized primitives like {', '.join(top_promoted)} (e.g. Conv1d, GRU, Einsum/SDPA).")
+    if penalized:
+        top_penalized = [f"{n} (speedup {ms:.2f})" for n, _, ms in penalized[:2]]
+        lines.append(f"- Avoid eager Python per-token for-loops over T that cause slowdowns like {', '.join(top_penalized)}.")
+
+    if len(lines) > 1:
+        lines.append("- Use hardware-friendly batched operations to maximize throughput.")
+        return "\n".join(lines) + "\n"
+    return ""
+
+
 def _http_chat(url: str, model: str, prompt: str, *, temperature: float = 0.45, max_tokens: int = 3072, timeout_s: float = 90.0) -> str:
     payload = {
         "model": model,
@@ -261,6 +311,9 @@ def synthesize_topology_for_domain(
     title = str(paper.get("title") or "Novel Sequence Operator")
     summary = str(paper.get("summary") or "")[:900]
 
+    sim2real_guidance = _format_sim2real_guidance()
+    guidance_str = f"\n{sim2real_guidance}\n" if sim2real_guidance else ""
+
     prompt = (
         f"You are an expert neural architecture researcher inventing a genuinely NEW PyTorch sequence operator "
         f"for ArchEvolve domain `{domain}` inspired by the research paper below.\n\n"
@@ -268,6 +321,7 @@ def synthesize_topology_for_domain(
         f"Summary: {summary}\n\n"
         f"Current Domain Champion (beat this with a DIFFERENT mathematical topology, NOT mere constant tweaks):\n"
         f"```python\n{(champion_src or '')[:1400]}\n```\n\n"
+        f"{guidance_str}"
         "STRICT CONTRACT REQUIREMENTS:\n"
         "1. Output ONLY a single ```python code block defining `class CandidateOperator(TokenMixerContract):`.\n"
         "2. ZERO `import` statements! `torch`, `nn`, `F`, `math`, and `TokenMixerContract` are already in scope.\n"

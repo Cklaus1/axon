@@ -1,0 +1,453 @@
+#!/usr/bin/env python3
+"""SHA-256 Verified Production Runtime Deployment Loader for ArchUpgradeBench.
+
+Safely loads, cryptographically verifies (TOCTOU-free single read), and reversibly
+hot-patches promoted `.safetensors` (and verified `.pt`) adapters registered in:
+  `/var/lib/axon-forge/arch_deployments/active_arch_deployments.json`
+
+Invariants:
+  - GPU 0 / CPU ONLY (`validate_device` rejects forbidden GPU-1 devices).
+  - Fail-closed SHA-256 verification on the exact in-memory bytes before deserialization.
+  - Fail-closed full SHA-256 verification on resolved candidate source when `candidate_sha256` is set.
+  - Zero NaN / Inf tensor validation across all loaded parameters.
+  - Reversible `PatchHandle.unpatch()` restores original `nn.Module` submodules atomically.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn as nn
+from safetensors.torch import load as safetensors_load_bytes
+from safetensors.torch import save_file as safetensors_save_file
+
+THIS_DIR = Path(__file__).resolve().parent
+EVAL_DIR = THIS_DIR.parent / "forge_inkling_eval"
+for _p in (str(THIS_DIR), str(EVAL_DIR)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from arch_upgrade_bench import (  # noqa: E402
+    DEFAULT_ARCHIVE_PATH,
+    DEFAULT_DEPLOY_DIR,
+    SurgicalMixerAdapter,
+)
+from archevolve_code import SEED_SOURCES, compile_candidate_source, validate_device  # noqa: E402
+
+SCHEMA = "axon.omniworld.arch_deployment_loader/1"
+DEFAULT_MANIFEST_PATH = DEFAULT_DEPLOY_DIR / "active_arch_deployments.json"
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Compute SHA-256 hex digest of a file in streaming 1 MiB chunks."""
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _load_manifest(manifest_path: Path = DEFAULT_MANIFEST_PATH) -> dict[str, Any]:
+    p = Path(manifest_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"Deployment manifest not found: {p}")
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def _resolve_candidate_source(
+    candidate_name: str,
+    candidate_sha256: str = "",
+    archive_path: Path = DEFAULT_ARCHIVE_PATH,
+) -> str:
+    """Resolve exact operator Python source with fail-closed SHA-256 check when provided."""
+    expected_sha = str(candidate_sha256 or "").strip().lower()
+    candidates: list[str] = []
+
+    if candidate_name in SEED_SOURCES:
+        candidates.append(SEED_SOURCES[candidate_name])
+
+    ap = Path(archive_path)
+    if ap.is_file():
+        doc = json.loads(ap.read_text(encoding="utf-8"))
+        elites = doc.get("elites") or []
+        for e in elites:
+            src = e.get("source")
+            if not src:
+                continue
+            if expected_sha and str(e.get("sha256", "")).strip().lower() == expected_sha:
+                candidates.insert(0, str(src))
+            elif e.get("name") == candidate_name:
+                candidates.append(str(src))
+
+    base_name = candidate_name.split("__")[0]
+    if base_name in SEED_SOURCES and SEED_SOURCES[base_name] not in candidates:
+        candidates.append(SEED_SOURCES[base_name])
+
+    if expected_sha:
+        for src in candidates:
+            actual = hashlib.sha256(src.encode("utf-8")).hexdigest().lower()
+            if actual == expected_sha:
+                return src
+        raise ValueError(
+            f"Candidate source SHA-256 verification FAILED for candidate={candidate_name!r}: "
+            f"expected={expected_sha}"
+        )
+
+    if candidates:
+        return candidates[0]
+    raise KeyError(f"Unable to resolve ArchEvolve source for candidate={candidate_name!r}")
+
+
+def _extract_state_dict_from_pt(raw_bytes: bytes) -> dict[str, torch.Tensor]:
+    obj = torch.load(io.BytesIO(raw_bytes), map_location="cpu", weights_only=True)
+    if isinstance(obj, dict):
+        if "state_dict" in obj and isinstance(obj["state_dict"], dict):
+            obj = obj["state_dict"]
+        elif "model_state_dict" in obj and isinstance(obj["model_state_dict"], dict):
+            obj = obj["model_state_dict"]
+        return {str(k): v for k, v in obj.items() if isinstance(v, torch.Tensor)}
+    raise ValueError(f"Unsupported .pt payload type: {type(obj).__name__}")
+
+
+def load_deployment_state_dict(
+    slot: str,
+    *,
+    manifest_path: Path = DEFAULT_MANIFEST_PATH,
+    device: str = "cpu",
+) -> dict[str, Any]:
+    """TOCTOU-free fail-closed SHA-256 verify and load a promoted slot's artifact state_dict."""
+    dev = validate_device(str(device))
+    doc = _load_manifest(manifest_path)
+    slot_rec = (doc.get("slots") or {}).get(slot)
+    if not slot_rec or not slot_rec.get("active"):
+        raise KeyError(f"No active deployment found for slot={slot!r}")
+
+    active = slot_rec["active"]
+    art_str = str(active.get("artifact_path") or "").strip()
+    if not art_str:
+        raise ValueError(f"Slot {slot!r} is metadata-only (no artifact_path)")
+    art_path = Path(art_str)
+    if not art_path.is_file():
+        raise FileNotFoundError(f"Artifact file missing for slot={slot!r}: {art_path}")
+
+    expected_sha = str(active.get("artifact_sha256") or "").strip().lower()
+    if not expected_sha:
+        raise ValueError(f"Missing expected artifact_sha256 for slot={slot!r}")
+
+    # Single atomic read eliminates TOCTOU between digest verification and deserialization
+    raw_bytes = art_path.read_bytes()
+    actual_sha = hashlib.sha256(raw_bytes).hexdigest().lower()
+    if actual_sha != expected_sha:
+        raise ValueError(
+            f"SHA-256 verification FAILED for slot={slot!r}: expected={expected_sha} actual={actual_sha}"
+        )
+
+    suffix = art_path.suffix.lower()
+    if suffix == ".safetensors":
+        sd_cpu = safetensors_load_bytes(raw_bytes)
+    elif suffix == ".pt":
+        sd_cpu = _extract_state_dict_from_pt(raw_bytes)
+    else:
+        raise ValueError(f"Unsupported artifact extension {suffix!r} for slot={slot!r}")
+
+    sd: dict[str, torch.Tensor] = {}
+    total_params = 0
+    for k, tensor in sd_cpu.items():
+        if not torch.isfinite(tensor).all().item():
+            raise ValueError(f"Non-finite values detected in tensor {k!r} for slot={slot!r}")
+        total_params += int(tensor.numel())
+        sd[k] = tensor.to(dev) if dev.type != "cpu" else tensor
+
+    return {
+        "ok": True,
+        "slot": slot,
+        "version": int(active.get("version", 0)),
+        "candidate_name": str(active.get("candidate_name") or ""),
+        "candidate_sha256": str(active.get("candidate_sha256") or ""),
+        "artifact_path": str(art_path),
+        "artifact_sha256": expected_sha,
+        "verified_sha256": actual_sha,
+        "num_tensors": len(sd),
+        "total_params": total_params,
+        "state_dict": sd,
+        "extra_meta": dict(active.get("extra_meta") or {}),
+        "gate": dict(active.get("gate") or {}),
+    }
+
+
+def build_deployed_adapter(
+    slot: str,
+    *,
+    d_model: int,
+    d_inner: int | None = None,
+    manifest_path: Path = DEFAULT_MANIFEST_PATH,
+    archive_path: Path = DEFAULT_ARCHIVE_PATH,
+    device: str = "cpu",
+) -> tuple[nn.Module, dict[str, Any]]:
+    """Reconstruct and load a verified deployed adapter (`SurgicalMixerAdapter` or multi-layer `ModuleDict`)."""
+    dev = validate_device(str(device))
+    loaded = load_deployment_state_dict(slot, manifest_path=manifest_path, device=str(dev))
+    sd: dict[str, torch.Tensor] = loaded["state_dict"]
+    meta = loaded["extra_meta"]
+    eff_d_inner = int(
+        d_inner
+        or meta.get("d_inner")
+        or (meta.get("metrics") or {}).get("d_inner")
+        or 256
+    )
+
+    src = _resolve_candidate_source(
+        loaded["candidate_name"],
+        loaded["candidate_sha256"],
+        archive_path=archive_path,
+    )
+    op_cls, err = compile_candidate_source(src)
+    if op_cls is None:
+        raise RuntimeError(f"Failed to compile candidate {loaded['candidate_name']!r}: {err}")
+
+    keys = list(sd.keys())
+    layer_prefixes = sorted({k.split(".", 1)[0] for k in keys if "." in k and k.split(".", 1)[0].startswith("L")})
+    if layer_prefixes and all(k.split(".", 1)[0] in layer_prefixes for k in keys):
+        mod_dict = nn.ModuleDict()
+        for lp in layer_prefixes:
+            ad = SurgicalMixerAdapter(op_cls=op_cls, d_model=d_model, d_inner=eff_d_inner).to(dev)
+            sub_sd = {k[len(lp) + 1 :]: v for k, v in sd.items() if k.startswith(lp + ".")}
+            ad.load_state_dict(sub_sd, strict=True)
+            ad.eval()
+            mod_dict[lp] = ad
+        mod_dict.eval()
+        info = {k: v for k, v in loaded.items() if k != "state_dict"}
+        info["adapter_kind"] = "multi_layer_module_dict"
+        info["layers"] = layer_prefixes
+        return mod_dict, info
+
+    norm_sd = {k[5:] if k.startswith("core.") else k: v for k, v in sd.items()}
+    adapter = SurgicalMixerAdapter(op_cls=op_cls, d_model=d_model, d_inner=eff_d_inner).to(dev)
+    adapter.load_state_dict(norm_sd, strict=True)
+    adapter.eval()
+    info = {k: v for k, v in loaded.items() if k != "state_dict"}
+    info["adapter_kind"] = "single_layer_surgical_adapter"
+    return adapter, info
+
+
+class PatchHandle:
+    """Reversible handle for hot-patching a submodule attribute with instant rollback."""
+
+    def __init__(self, parent: nn.Module, attr_name: str, original: nn.Module, replacement: nn.Module) -> None:
+        self._parent = parent
+        self._attr_name = attr_name
+        self._original = original
+        self._replacement = replacement
+        self._patched = True
+
+    @property
+    def is_patched(self) -> bool:
+        return self._patched
+
+    def unpatch(self) -> bool:
+        if not self._patched:
+            return False
+        setattr(self._parent, self._attr_name, self._original)
+        self._patched = False
+        return True
+
+
+def patch_module_attr(parent_module: nn.Module, attr_name: str, replacement_module: nn.Module) -> PatchHandle:
+    """Replace `getattr(parent_module, attr_name)` atomically and return a reversible `PatchHandle`."""
+    if not hasattr(parent_module, attr_name):
+        raise AttributeError(f"{type(parent_module).__name__} has no attribute {attr_name!r}")
+    original = getattr(parent_module, attr_name)
+    if not isinstance(original, nn.Module):
+        raise TypeError(
+            f"Attribute {attr_name!r} on {type(parent_module).__name__} is {type(original).__name__}, expected nn.Module"
+        )
+    if not isinstance(replacement_module, nn.Module):
+        raise TypeError(f"replacement_module must be nn.Module, got {type(replacement_module).__name__}")
+    setattr(parent_module, attr_name, replacement_module)
+    return PatchHandle(parent_module, attr_name, original, replacement_module)
+
+
+def verify_all_active_deployments(
+    *,
+    manifest_path: Path = DEFAULT_MANIFEST_PATH,
+) -> dict[str, Any]:
+    """Cryptographically audit every active slot in `active_arch_deployments.json`."""
+    doc = _load_manifest(manifest_path)
+    slots = doc.get("slots") or {}
+    verified: list[dict[str, Any]] = []
+    metadata_only: list[str] = []
+    corrupt: list[dict[str, Any]] = []
+    total_active = 0
+
+    for slot_name in sorted(slots.keys()):
+        rec = slots[slot_name]
+        active = rec.get("active")
+        if not active:
+            continue
+        total_active += 1
+        art_str = str(active.get("artifact_path") or "").strip()
+        if not art_str:
+            metadata_only.append(slot_name)
+            continue
+        try:
+            res = load_deployment_state_dict(slot_name, manifest_path=manifest_path, device="cpu")
+            verified.append({
+                "slot": slot_name,
+                "version": res["version"],
+                "candidate_name": res["candidate_name"],
+                "sha256_prefix": res["verified_sha256"][:16],
+                "num_tensors": res["num_tensors"],
+                "total_params": res["total_params"],
+            })
+        except Exception as exc:
+            corrupt.append({"slot": slot_name, "error": f"{type(exc).__name__}: {exc}"})
+
+    ok = len(corrupt) == 0
+    return {
+        "ok": ok,
+        "schema": SCHEMA,
+        "manifest_path": str(manifest_path),
+        "total_active": total_active,
+        "verified_artifacts_count": len(verified),
+        "metadata_only_count": len(metadata_only),
+        "corrupt_count": len(corrupt),
+        "verified_artifacts": verified,
+        "metadata_only_slots": metadata_only,
+        "corrupt_slots": corrupt,
+        "wrong_acc": 0 if ok else len(corrupt),
+    }
+
+
+def run_self_test() -> dict[str, Any]:
+    """Verify SHA-256 load, tamper rejection, source SHA check, adapter build, and PatchHandle round-trip."""
+    with tempfile.TemporaryDirectory(prefix="arch_deploy_loader_test_") as td:
+        tdp = Path(td)
+        src = SEED_SOURCES["prh_orthogonal_jepa_mixer"]
+        src_sha = hashlib.sha256(src.encode("utf-8")).hexdigest()
+        op_cls, err = compile_candidate_source(src)
+        assert op_cls is not None, err
+        ad = SurgicalMixerAdapter(op_cls=op_cls, d_model=32, d_inner=16)
+        art_path = tdp / "test_slot_v1.safetensors"
+        safetensors_save_file({k: v.detach().cpu().contiguous() for k, v in ad.state_dict().items()}, str(art_path))
+        good_sha = compute_file_sha256(art_path)
+
+        manifest_path = tdp / "active_arch_deployments.json"
+        manifest = {
+            "slots": {
+                "test_slot": {
+                    "active": {
+                        "version": 1,
+                        "artifact_path": str(art_path),
+                        "artifact_sha256": good_sha,
+                        "candidate_name": "prh_orthogonal_jepa_mixer",
+                        "candidate_sha256": src_sha,
+                        "extra_meta": {"d_inner": 16},
+                        "gate": {"promote": True, "wrong_acc": 0},
+                    }
+                }
+            }
+        }
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        # 1. Valid build + exact output equivalence
+        rebuilt, info = build_deployed_adapter(
+            "test_slot", d_model=32, manifest_path=manifest_path, device="cpu"
+        )
+        assert info["verified_sha256"] == good_sha
+        x = torch.randn(2, 8, 32)
+        ad.eval()
+        with torch.no_grad():
+            diff = float((ad(x) - rebuilt(x)).abs().max().item())
+        assert diff < 1e-6, f"Loaded adapter output mismatch: {diff}"
+
+        # 2. PatchHandle hot-patch + instant unpatch round-trip + type safety
+        class _DummyHost(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.block = nn.Linear(32, 32)
+                self.not_a_module = 123
+
+        host = _DummyHost()
+        orig_block = host.block
+        handle = patch_module_attr(host, "block", rebuilt)
+        assert host.block is rebuilt and handle.is_patched
+        assert handle.unpatch() is True
+        assert host.block is orig_block and not handle.is_patched
+        non_mod_rejected = False
+        try:
+            patch_module_attr(host, "not_a_module", rebuilt)
+        except TypeError:
+            non_mod_rejected = True
+        assert non_mod_rejected
+
+        # 3. Fail-closed candidate source SHA-256 tamper rejection
+        src_tamper_caught = False
+        manifest["slots"]["test_slot"]["active"]["candidate_sha256"] = "f" * 64
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        try:
+            build_deployed_adapter("test_slot", d_model=32, manifest_path=manifest_path, device="cpu")
+        except ValueError as ve:
+            src_tamper_caught = "Candidate source SHA-256 verification FAILED" in str(ve)
+        assert src_tamper_caught
+
+        # 4. Fail-closed artifact SHA-256 tamper rejection
+        tamper_caught = False
+        manifest["slots"]["test_slot"]["active"]["candidate_sha256"] = src_sha
+        manifest["slots"]["test_slot"]["active"]["artifact_sha256"] = "0" * 64
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        try:
+            load_deployment_state_dict("test_slot", manifest_path=manifest_path, device="cpu")
+        except ValueError as ve:
+            tamper_caught = "SHA-256 verification FAILED" in str(ve)
+        assert tamper_caught, "Tamper detection did not trigger!"
+
+        audit = verify_all_active_deployments(manifest_path=manifest_path)
+        assert not audit["ok"] and audit["corrupt_count"] == 1
+
+    return {
+        "ok": True,
+        "schema": SCHEMA,
+        "max_reload_diff": round(diff, 9),
+        "tamper_rejected": tamper_caught,
+        "source_tamper_rejected": src_tamper_caught,
+        "patch_unpatch_ok": True,
+        "wrong_acc": 0,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="SHA-256 Verified Runtime Deployment Loader")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--verify-all", action="store_true")
+    ap.add_argument("--manifest", default=str(DEFAULT_MANIFEST_PATH))
+    args = ap.parse_args(argv)
+
+    if not args.self_test and not args.verify_all:
+        ap.print_help()
+        return 0
+
+    all_ok = True
+    if args.self_test:
+        res = run_self_test()
+        print(json.dumps(res, indent=2))
+        all_ok = all_ok and bool(res["ok"])
+    if args.verify_all:
+        res = verify_all_active_deployments(manifest_path=Path(args.manifest))
+        print(json.dumps(res, indent=2))
+        all_ok = all_ok and bool(res["ok"])
+    return 0 if all_ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
