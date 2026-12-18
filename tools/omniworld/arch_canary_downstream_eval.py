@@ -287,22 +287,25 @@ def run_qwen4_downstream_canary(
             return rep
 
     t0 = time.perf_counter()
-    from transformers import AutoTokenizer  # type: ignore
+    from tokenizers import Tokenizer  # type: ignore
+    from qwen4_35b_full40_aligned_trainer import load_qwen4_35b_full40  # type: ignore
 
-    # Load Qwen4-35B-A3B via AgentLoRAModel
-    agent_lora_dir = Path("/home/cklaus/projects/aicoding/cere/wt/tmp/agent-lora")
-    if str(agent_lora_dir) not in sys.path:
-        sys.path.insert(0, str(agent_lora_dir))
-    from model_loader import AgentLoRAModel  # type: ignore
-
-    tok = AutoTokenizer.from_pretrained(str(base_dir), local_files_only=True)
-    model = AgentLoRAModel(str(base_dir), device=str(dev))
-    d_model = int(model.hidden_size)
+    tok = Tokenizer.from_file(str(base_dir / "tokenizer.json"))
+    model, _cfg, dense_lora_params = load_qwen4_35b_full40(
+        base_dir, dev, lora_rank=8, lora_alpha=8.0, use_rslora=True,
+        use_flex=False, use_hc_compiled=True,
+    )
+    for p in model.parameters():
+        p.requires_grad_(False)
+    for p in dense_lora_params:
+        with torch.no_grad():
+            p.zero_()
+    d_model = int(getattr(model, "hidden_size", 2048))
 
     eval_items: list[dict[str, torch.Tensor]] = []
     for prompt in HELD_OUT_CANARY_PROMPTS:
-        enc = tok(prompt, return_tensors="pt", truncation=True, max_length=256)
-        eval_items.append({"ids": enc["input_ids"]})
+        ids = torch.tensor([tok.encode(prompt).ids[:256]], dtype=torch.long)
+        eval_items.append({"ids": ids})
 
     # Baseline metrics + top-1 logits on held-out prompts
     val_base = _eval_qwen4_val_loss(model, eval_items, dev)

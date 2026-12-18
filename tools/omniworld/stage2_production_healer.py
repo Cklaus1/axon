@@ -241,22 +241,24 @@ def heal_slot_production(
             return rep
 
     t0 = time.perf_counter()
-    from transformers import AutoTokenizer  # type: ignore
+    from tokenizers import Tokenizer  # type: ignore
+    from qwen4_35b_full40_aligned_trainer import load_qwen4_35b_full40  # type: ignore
 
-    agent_lora_dir = Path("/home/cklaus/projects/aicoding/cere/wt/tmp/agent-lora")
-    if str(agent_lora_dir) not in sys.path:
-        sys.path.insert(0, str(agent_lora_dir))
-    from model_loader import AgentLoRAModel  # type: ignore
-
-    tok = AutoTokenizer.from_pretrained(str(base_dir), local_files_only=True)
-    model = AgentLoRAModel(str(base_dir), device=str(dev))
-    d_model = int(model.hidden_size)
+    tok = Tokenizer.from_file(str(base_dir / "tokenizer.json"))
+    model, _cfg, dense_lora_params = load_qwen4_35b_full40(
+        base_dir, dev, lora_rank=8, lora_alpha=8.0, use_rslora=True,
+        use_flex=False, use_hc_compiled=True,
+    )
     for p in model.parameters():
         p.requires_grad_(False)
+    for p in dense_lora_params:
+        with torch.no_grad():
+            p.zero_()
+    d_model = int(getattr(model, "hidden_size", 2048))
 
     encoded: list[torch.Tensor] = []
     for txt in corpus:
-        ids = tok(txt, return_tensors="pt", truncation=True, max_length=max_seq_len)["input_ids"]
+        ids = torch.tensor([tok.encode(txt).ids[:max_seq_len]], dtype=torch.long)
         if ids.shape[1] >= 8:
             encoded.append(ids)
     split = max(4, int(len(encoded) * 0.85))
