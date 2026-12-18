@@ -753,6 +753,8 @@ impl AxondState {
                 pool_hits: 0,
                 snapshot_bytes: 0,
                 last_total_ms: None,
+                snapshot_cache_hit: false,
+                warm_ms: 0.0,
             })
             .map_err(|e| e.to_string())
         }
