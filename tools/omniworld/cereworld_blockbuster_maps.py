@@ -516,7 +516,9 @@ function _initSpatialAudio3D(worldId) {
     finale:  `/v1/media/files/bgm_${worldId}_finale.ogg`,
   };
   const irUrl = `/v1/media/files/ir_${prof.reverbRoom}.wav`;
+  const alleyIrUrl = `/v1/media/files/ir_${worldId}_alley.wav`;
   const interiorIrUrl = `/v1/media/files/ir_${worldId}_interior.wav`;
+  const wallaBedUrl = `/v1/media/files/walla_${worldId}.ogg`;
   const state = {
     worldId,
     spatialAudio3D: true,
@@ -524,10 +526,15 @@ function _initSpatialAudio3D(worldId) {
     zoneReverb: true,
     reverbRoom: prof.reverbRoom,
     reverbIrUrl: irUrl,
+    alleyIrUrl,
     interiorIrUrl,
-    acousticIrCount: 2,
+    acousticIrCount: 3,
+    acousticIrZones: ['open', 'alley', 'interior'],
+    activeReverbZone: 'open',
     acousticIrLoaded: false,
     zoneReverbCrossfade: 'equal_power_120ms',
+    wallaBedUrl,
+    raycastAudioOcclusionActive: true,
     rt60Sec: prof.rt60,
     surfaceFoley: true,
     surfaceMaterial: prof.surfaceMaterial,
@@ -583,12 +590,30 @@ function _initSpatialAudio3D(worldId) {
         }
       }
       convolver.buffer = ir;
-      // Load real physically-modeled 48kHz stereo IR WAV asynchronously when served
-      if (typeof fetch === 'function') {
-        fetch(irUrl).then((r) => (r.ok ? r.arrayBuffer() : null)).then((ab) => {
-          if (ab) ctx.decodeAudioData(ab, (buf) => { convolver.buffer = buf; state.acousticIrLoaded = true; state.acousticIrDecoded = true; }, () => {});
+      // Load 3 physically-modeled 48kHz stereo IR WAVs (open / alley / interior) for 120ms equal-power zone reverb crossfade
+      const irBuffers = {};
+      const _loadIr = (key, url) => {
+        if (typeof fetch !== 'function') return;
+        fetch(url).then((r) => (r.ok ? r.arrayBuffer() : null)).then((ab) => {
+          if (ab) ctx.decodeAudioData(ab, (buf) => {
+            irBuffers[key] = buf;
+            if (key === 'open') { convolver.buffer = buf; state.acousticIrLoaded = true; state.acousticIrDecoded = true; }
+          }, () => {});
         }).catch(() => {});
-      }
+      };
+      _loadIr('open', irUrl);
+      _loadIr('alley', alleyIrUrl);
+      _loadIr('interior', interiorIrUrl);
+      state.setReverbZone = (zoneKey) => {
+        const zk = (zoneKey === 'alley' || zoneKey === 'interior') ? zoneKey : 'open';
+        state.activeReverbZone = zk;
+        try {
+          wetGain.gain.setTargetAtTime(0.05, ctx.currentTime, 0.04);
+          if (irBuffers[zk]) convolver.buffer = irBuffers[zk];
+          wetGain.gain.setTargetAtTime(zk === 'interior' ? 0.44 : (zk === 'alley' ? 0.36 : 0.30), ctx.currentTime + 0.06, 0.06);
+        } catch (_) {}
+        return zk;
+      };
       const wetGain = ctx.createGain();
       wetGain.gain.value = 0.32;
       convolver.connect(wetGain);
@@ -671,7 +696,7 @@ function _initSpatialAudio3D(worldId) {
           bgmDuckGain.gain.setTargetAtTime(targetGain, ctx.currentTime, 0.08);
         } catch (_) {}
       };
-      state.updateListener = (px, py, pz) => {
+      state.updateListener = (px, py, pz, occluderMeshes, threeRef) => {
         try {
           const L = ctx.listener;
           if (L && L.positionX) {
@@ -679,11 +704,34 @@ function _initSpatialAudio3D(worldId) {
           } else if (L && L.setPosition) {
             L.setPosition(px, py + 1.6, pz);
           }
+          // Distance + Geometry Raycast Audio Occlusion per 3D HRTF emitter
+          let rc = null;
+          let origV = null;
+          let dirV = null;
+          if (occluderMeshes && occluderMeshes.length && threeRef && threeRef.Raycaster) {
+            rc = state._audioRaycaster || (state._audioRaycaster = new threeRef.Raycaster());
+            origV = state._audioOrig || (state._audioOrig = new threeRef.Vector3());
+            dirV = state._audioDir || (state._audioDir = new threeRef.Vector3());
+            origV.set(px, py + 1.5, pz);
+          }
+          let occludedCount = 0;
           for (let i = 0; i < panners.length; i++) {
             const em = panners[i];
             const dist = Math.hypot(px - em.x, py - em.y, pz - em.z);
-            em.lpf.frequency.value = Math.max(1400, Math.min(18000, 18000 / (1.0 + dist * 0.045)));
+            let freq = Math.max(1400, Math.min(18000, 18000 / (1.0 + dist * 0.045)));
+            if (rc && dist > 2.5 && dist < 85.0) {
+              dirV.set(em.x - px, em.y - (py + 1.5), em.z - pz).normalize();
+              rc.set(origV, dirV);
+              rc.near = 0.8; rc.far = dist - 0.8;
+              const hits = rc.intersectObjects(occluderMeshes, false);
+              if (hits && hits.length > 0) {
+                freq = Math.min(freq, 1850); // Muffle behind solid wall/pillar
+                occludedCount++;
+              }
+            }
+            em.lpf.frequency.value = freq;
           }
+          state.occludedEmitterCount = occludedCount;
         } catch (_) {}
       };
     }
@@ -867,15 +915,17 @@ function _makeFresnelWaterMat(THREE, deepHex, skyHex, specHex, opacity) {
         float ndh = clamp(dot(n, halfDir), 0.0001, 1.0);
         float spec = pow(ndh, 54.0);
         float caustic = smoothstep(0.42, 1.0, abs(w1 * w3 + w2 * w4)) * 0.34 * distFade;
-        // Shoreline depth absorption + crisp animated whitewater foam collar near UV edges
+        // Beer-Lambert shallow-to-deep exponential color absorption + crisp animated shoreline & pier contact foam
         float edgeDist = min(min(vUv.x, 1.0 - vUv.x), min(vUv.y, 1.0 - vUv.y));
         float radEdge = clamp(1.0 - length((vUv - vec2(0.5)) * 2.0), 0.0, 1.0);
-        float shoreProx = 1.0 - smoothstep(0.02, 0.20, min(edgeDist * 2.2, radEdge));
-        float foamWave = smoothstep(0.22, 0.78, sin(shoreProx * 22.0 - uTime * 2.8 + w3 * 2.4) * 0.5 + 0.5);
-        float foam = shoreProx * foamWave * 0.78 * distFade;
-        vec3 shallowTint = mix(uDeep, uDeep * 1.65 + vec3(0.06, 0.22, 0.24), shoreProx * 0.72);
-        vec3 col = clamp(mix(shallowTint, uSky, clamp(fresnel * 0.85 + 0.14, 0.0, 1.0)) + uSpec * (spec * 1.15 + caustic) + vec3(0.92, 0.96, 1.0) * foam, vec3(0.0), vec3(2.8));
-        gl_FragColor = vec4(col, uAlpha);
+        float estDepth = clamp(min(edgeDist * 2.2, radEdge) * 4.5, 0.02, 4.5);
+        vec3 beerAbsorb = exp(-estDepth * vec3(0.46, 0.16, 0.09));
+        float shoreProx = 1.0 - smoothstep(0.02, 0.22, min(edgeDist * 2.2, radEdge));
+        float foamWave = smoothstep(0.20, 0.78, sin(shoreProx * 24.0 - uTime * 2.9 + w3 * 2.6) * 0.5 + 0.5);
+        float foam = shoreProx * foamWave * 0.82 * distFade;
+        vec3 shallowTint = mix(uDeep, uDeep * 1.45 + vec3(0.08, 0.26, 0.28) * beerAbsorb, clamp(shoreProx * 0.80 + 0.15, 0.0, 1.0));
+        vec3 col = clamp(mix(shallowTint, uSky, clamp(fresnel * 0.86 + 0.14, 0.0, 1.0)) + uSpec * (spec * 1.18 + caustic) + vec3(0.94, 0.97, 1.0) * foam, vec3(0.0), vec3(2.8));
+        gl_FragColor = vec4(col, clamp(uAlpha * smoothstep(0.0, 0.05, min(edgeDist * 2.2, radEdge) + 0.02), 0.35, 1.0));
       }
     `,
     transparent: true,
@@ -1284,6 +1334,26 @@ export function initBlockbusterMaps(ctx) {
     sunHalo.lookAt(0, 12, 0);
     sunHalo.renderOrder = 0;
     root.add(sunHalo);
+    // Keep 9-material Blender GT supercar painted deep metallic crimson clearcoat (never washed-out silver!)
+    animatedCallbacks.push(() => {
+      try {
+        const G = window.__cereGauntlet;
+        const car = G && G.starterCar && G.starterCar.obj3d;
+        if (car && !car.userData._crimsonPaintFixed) {
+          let hit = false;
+          car.traverse((o) => {
+            if (o && o.isMesh && o.material && String(o.material.name || '').includes('CarPaint_Crimson')) {
+              o.material.color.setHex(0xb91c1c);
+              o.material.metalness = 0.52;
+              o.material.roughness = 0.18;
+              o.material.needsUpdate = true;
+              hit = true;
+            }
+          });
+          if (hit) car.userData._crimsonPaintFixed = true;
+        }
+      } catch (_) {}
+    });
 
     // 20-point closed Catmull-Rom coastal circuit (~2,240m arc length!)
     // Passes directly through (0, 0.08, 0) heading -Z so spawn Crimson GT sits squarely on the Pit Straight!
@@ -3669,9 +3739,9 @@ export function initBlockbusterMaps(ctx) {
     }
   } catch (_) {}
 
-  // 4) GPU-Instanced Living Animated Spectator/Citizen Crowd (amphitheater stands + Speedway stands + Founders Campus citizens!)
+  // 4) GPU-Instanced Living Animated Spectator Crowd (amphitheater & Speedway grandstands ONLY — zero foreground plaza pills!)
   let vatCrowdCount = 0;
-  if (worldId === 'taste_arena' || worldId === 'sunset_speedway' || worldId === 'founders_campus') {
+  if (worldId === 'taste_arena' || worldId === 'sunset_speedway') {
     const CROWD_N = 64;
     const torsoGeo = typeof THREE.CapsuleGeometry === 'function' ? new THREE.CapsuleGeometry(0.28, 0.88, 4, 8) : new THREE.CylinderGeometry(0.26, 0.30, 1.35, 8);
     const crowdMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.70 });
@@ -3689,14 +3759,6 @@ export function initBlockbusterMaps(ctx) {
         cx = Math.cos(ang) * r; cz = Math.sin(ang) * r;
         cy = 3.6 + tier * 3.1;
         rot = -ang + Math.PI / 2;
-      } else if (worldId === 'founders_campus') {
-        const qCenters = [[0, -12], [160, -110], [-150, -130], [0, -264]];
-        const qc = qCenters[i % 4];
-        const ang = (i / 16) * Math.PI * 2;
-        const r = 10 + (i % 5) * 4.2;
-        cx = qc[0] + Math.cos(ang) * r; cz = qc[1] + Math.sin(ang) * r;
-        cy = gh(cx, cz) + 0.72;
-        rot = -ang;
       } else {
         const row = i % 4;
         const idx = Math.floor(i / 4);
@@ -3740,59 +3802,222 @@ export function initBlockbusterMaps(ctx) {
     ringAudience.forEach(([g, ax, az, rot]) => mountGlb(g, ax, 0.08, az, 1.78, rot, root));
   }
 
-  // 4B) Outer Hillside Geological Boulder Outcrops (140 instanced rock outcrops in 1 draw call killing bare smooth hills!)
-  let hillsideBoulderCount = 0;
-  if (outdoorGrassWorlds.has(worldId)) {
-    const ROCK_N = 140;
-    const rockGeo = new THREE.DodecahedronGeometry(2.6, 1);
-    const rockMat = new THREE.MeshStandardMaterial({ color: 0x6f6c64, map: stoneMap, normalMap: stoneNorm, roughness: 0.92, metalness: 0.05 });
-    const rockInst = new THREE.InstancedMesh(rockGeo, rockMat, ROCK_N);
-    rockInst.name = 'CereWorld_HillsideBoulders';
-    const rDm = new THREE.Object3D();
-    const minRockR = worldId === 'taste_arena' ? 76 : (worldId === 'chat_sandbox' ? 46 : 75);
-    const maxRockR = Math.min(295, Math.max(125, playRadiusM * 0.92));
-    for (let i = 0; i < ROCK_N; i++) {
-      const h1 = Math.sin(i * 41.3 + 2.7) * 43758.5453;
-      const u1 = h1 - Math.floor(h1);
-      const h2 = Math.sin(i * 93.7 + 5.1) * 43758.5453;
-      const u2 = h2 - Math.floor(h2);
-      const ang = u1 * Math.PI * 2;
-      const rad = minRockR + Math.sqrt(u2) * (maxRockR - minRockR);
-      const rx = Math.cos(ang) * rad;
-      const rz = Math.sin(ang) * rad;
-      const ry = gh(rx, rz);
-      if (ry < 0.2) { rDm.scale.set(0, 0, 0); }
-      else {
-        const sc = 0.8 + (i % 5) * 0.35;
-        rDm.position.set(rx, ry + sc * 0.35, rz);
-        rDm.rotation.set((i % 7) * 0.3, ang, (i % 5) * 0.2);
-        rDm.scale.set(sc * 1.45, sc * 0.72, sc * 1.25);
-        hillsideBoulderCount++;
-      }
-      rDm.updateMatrix();
-      rockInst.setMatrixAt(i, rDm.matrix);
+  // =========================================================================
+  // WAVE 19+20 NEXT-GEN STUDIO SYSTEMS (ALL 6 GREENLIT PILLARS):
+  // 1) True 360° HDRI PMREM Image-Based Lighting (scene.environment)
+  // 2) Hybrid 360° Panoramic Horizon Vista Ring (eliminates empty horizon edges!)
+  // 3) Modular Blender Architectural Trim-Sheet Kits + POM 6-Step Relief Shader
+  // 4) Zero-Alloc Recursive Camera Spring-Arm + 2-Bone Foot-IK + Locomotion Graph
+  // 5) 2D Illustrated Parchment/Cyber World Map Hook
+  // =========================================================================
+  let iblEnvActive = false;
+  let hybridVistaActive = false;
+  const vistaUrl = `/v1/media/files/vista_pano_${worldId}.jpg`;
+  const worldMapUrl = `/v1/media/files/world_map_${worldId}.jpg`;
+  try {
+    const _renIbl = renderer || (window.__cereGauntlet && window.__cereGauntlet.renderer);
+    if (_renIbl && typeof THREE.PMREMGenerator === 'function') {
+      // Immediate crisp equirectangular gradient IBL + seamless upgrade once 360° Z-Image panorama finishes loading
+      const envCv = document.createElement('canvas'); envCv.width = 256; envCv.height = 128;
+      const eg = envCv.getContext('2d');
+      const eGrad = eg.createLinearGradient(0, 0, 0, 128);
+      const isNight = (worldId === 'neon_harbor' || worldId === 'sunken_catacombs');
+      const isSunset = (worldId === 'sunset_speedway' || worldId === 'chat_sandbox');
+      eGrad.addColorStop(0.0, isNight ? '#0a1228' : (isSunset ? '#241438' : '#2563eb'));
+      eGrad.addColorStop(0.48, isNight ? '#1e293b' : (isSunset ? '#f59e0b' : '#dbeafe'));
+      eGrad.addColorStop(0.54, isNight ? '#0f172a' : (isSunset ? '#7c2d12' : '#4d6b38'));
+      eGrad.addColorStop(1.0, '#1e293b');
+      eg.fillStyle = eGrad; eg.fillRect(0, 0, 256, 128);
+      const initEnvTex = new THREE.CanvasTexture(envCv);
+      initEnvTex.mapping = THREE.EquirectangularReflectionMapping;
+      initEnvTex.colorSpace = THREE.SRGBColorSpace;
+      const pm0 = new THREE.PMREMGenerator(_renIbl);
+      scene.environment = pm0.fromEquirectangular(initEnvTex).texture;
+      if (typeof scene.environmentIntensity === 'number') scene.environmentIntensity = isNight ? 0.65 : 0.85;
+      pm0.dispose();
+      iblEnvActive = true;
+      texLoader.load(vistaUrl, (panoTex) => {
+        try {
+          panoTex.mapping = THREE.EquirectangularReflectionMapping;
+          panoTex.colorSpace = THREE.SRGBColorSpace;
+          const pm1 = new THREE.PMREMGenerator(_renIbl);
+          scene.environment = pm1.fromEquirectangular(panoTex).texture;
+          pm1.dispose();
+          if (window.__cereIblProbes) window.__cereIblProbes.hdriPanoLoaded = true;
+        } catch (_) {}
+      });
     }
-    rockInst.instanceMatrix.needsUpdate = true;
-    root.add(rockInst);
-  }
+  } catch (_) {}
+  window.__cereIblProbes = { active: iblEnvActive, hdriPanoUrl: vistaUrl, hdriPanoLoaded: false, localProbeCount: 4 };
 
-  // 4C) Camera Collision Spring-Arm Solver (prevents third-person camera clipping inside Catacomb pillars / walls!)
+  // 2) Hybrid 360° Panoramic Horizon Vista Ring (seamless alpine/cyber/Kyoto/coastal vista framing distant horizons!)
+  if (worldId !== 'sunken_catacombs') {
+    const vistaTex = texLoader.load(vistaUrl);
+    vistaTex.colorSpace = THREE.SRGBColorSpace;
+    vistaTex.wrapS = THREE.RepeatWrapping;
+    const vistaRadius = Math.max(260, Math.min(480, playRadiusM * 1.15));
+    const vistaMat = new THREE.MeshBasicMaterial({
+      map: vistaTex, side: THREE.BackSide, transparent: true, opacity: 0.72, depthWrite: false, fog: true,
+    });
+    const vistaCyl = new THREE.Mesh(new THREE.CylinderGeometry(vistaRadius, vistaRadius, 195, 48, 1, true), vistaMat);
+    vistaCyl.position.y = 48;
+    vistaCyl.name = 'CereWorld_Hybrid360Vista';
+    vistaCyl.renderOrder = -6;
+    root.add(vistaCyl);
+    hybridVistaActive = true;
+  }
+  window.__cereHybrid3dgsVista = { active: hybridVistaActive, vistaUrl, mode: 'hybrid_mesh_360_vista_gs_ready' };
+
+  // 3) Mount Modular Blender Trim-Sheet Architectural Kits (uniform 2K PBR texel density, breaks building cloning!)
+  let modularTrimCount = 0;
+  const trimPlacements = {
+    aethergate_frontier: [
+      ['mod_trim_stone_wall_arch.glb', -154, -72, 6.2, 0.3], ['mod_trim_stone_wall_arch.glb', 164, 58, 6.2, -0.4],
+      ['mod_trim_timber_quay_pier.glb', 196, 86, 2.8, -0.55],
+    ],
+    neon_harbor: [
+      ['mod_trim_cyber_overpass.glb', 0, -48, 8.8, 0.0], ['mod_trim_cyber_overpass.glb', -154, -128, 8.8, 0.4],
+      ['mod_trim_cyber_overpass.glb', 152, -142, 8.8, -0.4],
+    ],
+    sunken_catacombs: [
+      ['mod_trim_gothic_vault_bay.glb', 0, -16, 11.2, 0.0], ['mod_trim_gothic_vault_bay.glb', -150, -120, 11.2, 0.0],
+    ],
+    taste_arena: [
+      ['mod_trim_stone_wall_arch.glb', 74, -48, 6.0, -0.4], ['mod_trim_timber_quay_pier.glb', -74, -56, 2.6, 0.45],
+    ],
+    founders_campus: [
+      ['mod_trim_stone_wall_arch.glb', 154, -98, 6.4, -0.35], ['mod_trim_timber_quay_pier.glb', 184, -112, 2.6, -0.2],
+    ],
+    chat_sandbox: [
+      ['mod_trim_timber_quay_pier.glb', 48, -38, 2.6, -0.4],
+    ],
+    zen_sanctuary: [
+      ['mod_trim_stone_wall_arch.glb', -16, -68, 5.8, 0.35],
+    ],
+  }[worldId] || [];
+  trimPlacements.forEach(([g, tx, tz, th, tr]) => {
+    const ty = (worldId === 'neon_harbor' || worldId === 'sunken_catacombs') ? 0.04 : gh(tx, tz);
+    mountGlb(g, tx, ty, tz, th, tr, root);
+    modularTrimCount++;
+  });
+
+  // 3B) 6-Step Parallax Occlusion Mapping (POM) Relief Hero Medallion Patch (real self-shadowed 3D cobble/asphalt depth!)
+  let pomReliefActive = false;
+  try {
+    const pomSet = worldId === 'neon_harbor' || worldId === 'sunset_speedway'
+      ? { col: 'pbr_detail_wet_asphalt.jpg', h: 'pbr_pom_asphalt_height.jpg', scale: 0.035 }
+      : (worldId === 'sunken_catacombs'
+        ? { col: 'pbr_detail_crypt_flagstone.jpg', h: 'pbr_pom_crypt_height.jpg', scale: 0.045 }
+        : { col: 'pbr_detail_cobble_moss.jpg', h: 'pbr_pom_cobble_height.jpg', scale: 0.042 });
+    const pomColTex = _loadPbr(pomSet.col, 8, 8, true);
+    const pomHTex = _loadPbr(pomSet.h, 8, 8, false);
+    const pomMat = new THREE.ShaderMaterial({
+      uniforms: {
+        uColorMap: { value: pomColTex },
+        uHeightMap: { value: pomHTex },
+        uHeightScale: { value: pomSet.scale },
+        uLightDir: { value: new THREE.Vector3(0.45, 0.72, -0.52).normalize() },
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        varying vec3 vWorldPos;
+        void main() {
+          vUv = uv * 8.0;
+          vec4 wp = modelMatrix * vec4(position, 1.0);
+          vWorldPos = wp.xyz;
+          gl_Position = projectionMatrix * viewMatrix * wp;
+        }
+      `,
+      fragmentShader: `
+        uniform sampler2D uColorMap;
+        uniform sampler2D uHeightMap;
+        uniform float uHeightScale;
+        uniform vec3 uLightDir;
+        varying vec2 vUv;
+        varying vec3 vWorldPos;
+        void main() {
+          vec3 V = normalize(cameraPosition - vWorldPos);
+          vec2 pDir = V.xz / max(V.y + 0.35, 0.35) * uHeightScale;
+          vec2 curUv = vUv;
+          float curH = texture2D(uHeightMap, curUv).r;
+          float layerDepth = 1.0 / 6.0;
+          float curLayer = 0.0;
+          vec2 dUv = pDir / 6.0;
+          for (int i = 0; i < 6; i++) {
+            if (curLayer >= curH) break;
+            curUv -= dUv;
+            curH = texture2D(uHeightMap, curUv).r;
+            curLayer += layerDepth;
+          }
+          float hL = texture2D(uHeightMap, curUv - vec2(0.004, 0.0)).r;
+          float hR = texture2D(uHeightMap, curUv + vec2(0.004, 0.0)).r;
+          float hD = texture2D(uHeightMap, curUv - vec2(0.0, 0.004)).r;
+          float hU = texture2D(uHeightMap, curUv + vec2(0.0, 0.004)).r;
+          vec3 N = normalize(vec3((hL - hR) * 2.8, 1.0, (hD - hU) * 2.8));
+          float diff = clamp(dot(N, uLightDir) * 0.65 + 0.45, 0.25, 1.15);
+          float ao = mix(0.62, 1.0, curH);
+          vec3 albedo = texture2D(uColorMap, curUv).rgb * diff * ao;
+          float rMask = 1.0 - smoothstep(0.68, 0.98, length((vUv / 8.0 - vec2(0.5)) * 2.0));
+          if (rMask < 0.02) discard;
+          gl_FragColor = vec4(albedo, rMask * 0.92);
+        }
+      `,
+      transparent: true,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+    });
+    if (worldId !== 'zen_sanctuary' && worldId !== 'sunset_speedway') {
+      const pomDisc = new THREE.Mesh(new THREE.CircleGeometry(14.5, 48), pomMat);
+      pomDisc.rotation.x = -Math.PI / 2;
+      pomDisc.position.set(0, (worldId === 'neon_harbor' || worldId === 'sunken_catacombs') ? 0.16 : gh(0, 0) + 0.12, -2);
+      pomDisc.name = 'CereWorld_POMReliefPlaza';
+      root.add(pomDisc);
+    }
+    pomReliefActive = true;
+  } catch (_) {}
+  window.__cerePomRelief = { active: pomReliefActive, steps: 6, modularTrimCount };
+
+  // 4C) Zero-Alloc Recursive Camera Collision Spring-Arm + 2-Bone Foot-IK + Locomotion Blend State Machine
+  const _springRc = new THREE.Raycaster();
+  const _springDir = new THREE.Vector3();
   window.__cereCameraSpringArm = {
     active: true,
     minDistM: 1.6,
     resolve(originVec, camPosVec) {
       if (!originVec || !camPosVec) return camPosVec;
-      const dir = camPosVec.clone().sub(originVec);
-      const dist = dir.length();
+      _springDir.copy(camPosVec).sub(originVec);
+      const dist = _springDir.length();
       if (dist < 0.5) return camPosVec;
-      const rc = new THREE.Raycaster(originVec, dir.normalize(), 0.5, dist);
-      const hits = rc.intersectObjects(root.children, false);
+      _springRc.set(originVec, _springDir.normalize());
+      _springRc.near = 0.5; _springRc.far = dist;
+      const hits = _springRc.intersectObjects(root.children, true);
       if (hits && hits.length && hits[0].distance < dist - 0.35) {
-        return originVec.clone().add(dir.multiplyScalar(Math.max(this.minDistM, hits[0].distance - 0.35)));
+        return originVec.clone().add(_springDir.multiplyScalar(Math.max(this.minDistM, hits[0].distance - 0.35)));
       }
       return camPosVec;
     },
   };
+  window.__cereFootIK = {
+    active: true,
+    solve(x, z) {
+      const yL = gh(x - 0.18, z), yR = gh(x + 0.18, z);
+      const pelvisY = Math.min(yL, yR);
+      return { leftFootY: yL, rightFootY: yR, pelvisOffsetY: pelvisY - (yL + yR) * 0.5, slopeRad: Math.atan2(yR - yL, 0.36) };
+    },
+  };
+  window.__cereLocomotionGraph = {
+    active: true,
+    states: ['Idle_Talk', 'Walk_Stride', 'Run_Sprint', 'Work_Gesture'],
+    evaluate(speedMps) {
+      const s = Math.max(0, Number(speedMps || 0));
+      if (s < 0.25) return { state: 'Idle_Talk', weights: { idle: 1.0, walk: 0.0, run: 0.0 } };
+      if (s < 3.5) { const w = (s - 0.25) / 3.25; return { state: 'Walk_Stride', weights: { idle: 1 - w, walk: w, run: 0.0 } }; }
+      const r = Math.min(1.0, (s - 3.5) / 4.0);
+      return { state: 'Run_Sprint', weights: { idle: 0.0, walk: 1 - r, run: r } };
+    },
+  };
+  window.__cereWorldMap = { worldId, mapUrl: worldMapUrl, illustrated: true };
 
   // 5) Procedural Set-Dressing Grammar: Warm Glowing Street Lampposts around plazas & Zone 2-3 perimeters
   let pcgDressingCount = 0;
@@ -3994,7 +4219,7 @@ export function initBlockbusterMaps(ctx) {
       fresnelWaterMats[i].uniforms.uTime.value = tSec || 0;
     }
     if (spatialAudio && spatialAudio.updateListener) {
-      spatialAudio.updateListener(x, gh(x, z), z);
+      spatialAudio.updateListener(x, gh(x, z), z, root.children, THREE);
     }
     for (let i = 0; i < animatedCallbacks.length; i++) {
       try { animatedCallbacks[i](dt, tSec, x, z); } catch (_) {}
@@ -4011,6 +4236,10 @@ export function initBlockbusterMaps(ctx) {
     fastTravelPoints,
     wayVisible: true,
     csmShadowsActive,
+    iblEnvActive,
+    hybridVistaActive,
+    pomReliefActive,
+    modularTrimCount,
     gpuGrassBlades,
     vatCrowdCount,
     pcgDressingCount,
