@@ -18,6 +18,7 @@ pub mod coalition;
 pub mod corrigible;
 pub mod desktop;
 pub mod desktop_apps;
+pub mod desktop_rsi;
 pub mod gate;
 pub mod gpu_broker;
 pub mod hw_drivers;

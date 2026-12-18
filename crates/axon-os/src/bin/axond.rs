@@ -192,6 +192,15 @@ fn main() -> ExitCode {
                 "pkg.install",
                 "pkg.list",
                 "pkg.rollback",
+                "rsi.inbox_push",
+                "rsi.inbox_list",
+                "rsi.idle_tick",
+                "rsi.pending_diffs",
+                "rsi.approve_diff",
+                "rsi.dismiss_diff",
+                "rsi.pause",
+                "rsi.resume",
+                "rsi.self_heal",
             ],
         };
         println!("{}", serde_json::to_string_pretty(&receipt).unwrap());

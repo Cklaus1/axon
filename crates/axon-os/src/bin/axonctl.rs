@@ -20,6 +20,8 @@ fn usage() {
            pool status\n\
            pool drain\n\
            rsi run <label> <verify_program> [args...]\n\
+           rsi pause|resume|pending|inbox|idle-tick\n\
+           rsi approve|dismiss <diff_id>\n\
            route decide <model_id> <model_rev> <task_class> <epoch> <conf>\n\
            route calibration <model_id> <model_rev> <task_class> <epoch>\n\
            silicon verify <path_or_inline_src>\n\
@@ -170,20 +172,48 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
             }
         }
         "rsi" => {
-            if cmd.len() < 4 || cmd[1] != "run" {
-                return Err("usage: rsi run <label> <verify_program> [args...]".into());
+            if cmd.len() < 2 {
+                return Err("rsi requires: run|pause|resume|pending|inbox|idle-tick|approve|dismiss".into());
             }
-            let label = &cmd[2];
-            let program = &cmd[3];
-            let args: Vec<&str> = cmd[4..].iter().map(|s| s.as_str()).collect();
-            Ok((
-                "rsi.run_candidate".into(),
-                serde_json::json!({
-                    "label": label,
-                    "verify_program": program,
-                    "verify_args": args,
-                }),
-            ))
+            match cmd[1].as_str() {
+                "run" => {
+                    if cmd.len() < 4 {
+                        return Err("usage: rsi run <label> <verify_program> [args...]".into());
+                    }
+                    let label = &cmd[2];
+                    let program = &cmd[3];
+                    let args: Vec<&str> = cmd[4..].iter().map(|s| s.as_str()).collect();
+                    Ok((
+                        "rsi.run_candidate".into(),
+                        serde_json::json!({
+                            "label": label,
+                            "verify_program": program,
+                            "verify_args": args,
+                        }),
+                    ))
+                }
+                "pause" => Ok(("rsi.pause".into(), serde_json::json!({}))),
+                "resume" => Ok(("rsi.resume".into(), serde_json::json!({}))),
+                "pending" => Ok(("rsi.pending_diffs".into(), serde_json::json!({}))),
+                "inbox" => Ok(("rsi.inbox_list".into(), serde_json::json!({}))),
+                "idle-tick" => Ok((
+                    "rsi.idle_tick".into(),
+                    serde_json::json!({ "screen_locked": true, "power_safe": true }),
+                )),
+                "approve" => {
+                    if cmd.len() < 3 {
+                        return Err("usage: rsi approve <diff_id>".into());
+                    }
+                    Ok(("rsi.approve_diff".into(), serde_json::json!({ "diff_id": cmd[2] })))
+                }
+                "dismiss" => {
+                    if cmd.len() < 3 {
+                        return Err("usage: rsi dismiss <diff_id>".into());
+                    }
+                    Ok(("rsi.dismiss_diff".into(), serde_json::json!({ "diff_id": cmd[2] })))
+                }
+                other => Err(format!("unknown rsi subcommand `{other}`")),
+            }
         }
         "route" => {
             if cmd.len() < 2 {

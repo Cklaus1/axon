@@ -71,15 +71,28 @@ pub fn scrub_secrets(input: &str) -> String {
         let mut tokens: Vec<String> = Vec::new();
         let mut raw_iter = line.split_whitespace().peekable();
         while let Some(tok) = raw_iter.next() {
-            if tok.eq_ignore_ascii_case("Bearer") || tok.eq_ignore_ascii_case("Authorization:") {
+            let clean = tok.trim_matches(|c| {
+                matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | ',' | ';')
+            });
+            if clean.eq_ignore_ascii_case("Bearer")
+                || clean.eq_ignore_ascii_case("Basic")
+                || clean.eq_ignore_ascii_case("Authorization:")
+            {
                 tokens.push(tok.to_string());
                 if let Some(next_tok) = raw_iter.peek() {
-                    if next_tok.eq_ignore_ascii_case("Bearer") {
+                    let next_clean = next_tok.trim_matches(|c| {
+                        matches!(c, '(' | ')' | '[' | ']' | '{' | '}' | '"' | '\'' | ',' | ';')
+                    });
+                    if next_clean.eq_ignore_ascii_case("Bearer")
+                        || next_clean.eq_ignore_ascii_case("Basic")
+                    {
                         tokens.push(raw_iter.next().unwrap().to_string());
                         if raw_iter.next().is_some() {
                             tokens.push("[REDACTED]".to_string());
                         }
-                    } else if tok.eq_ignore_ascii_case("Bearer") {
+                    } else if clean.eq_ignore_ascii_case("Bearer")
+                        || clean.eq_ignore_ascii_case("Basic")
+                    {
                         let _ = raw_iter.next();
                         tokens.push("[REDACTED]".to_string());
                     }
@@ -88,7 +101,7 @@ pub fn scrub_secrets(input: &str) -> String {
             }
 
             // Key=value sensitive assignments
-            if let Some((k, _v)) = tok.split_once('=') {
+            if let Some((k, _v)) = clean.split_once('=') {
                 let kl = k.to_ascii_lowercase();
                 if kl.contains("pass")
                     || kl.contains("token")
@@ -103,7 +116,6 @@ pub fn scrub_secrets(input: &str) -> String {
             }
 
             // Known secret prefixes
-            let clean = tok.trim_matches(|c| c == '"' || c == '\'' || c == ',' || c == ';');
             if clean.starts_with("sk-")
                 || clean.starts_with("ghp_")
                 || clean.starts_with("gho_")

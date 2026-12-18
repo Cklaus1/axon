@@ -193,6 +193,7 @@ pub struct AxondState {
     pub agent_rooms: crate::desktop::AgentRoomManager,
     pub desktop_ctx: crate::desktop::DesktopContext,
     pub pkg_manager: crate::desktop_apps::UnifiedPkgManager,
+    pub desktop_rsi: crate::desktop_rsi::DesktopRsiState,
 }
 
 fn parse_calibration_key(params: &serde_json::Value) -> Result<crate::route::CalibrationKey, String> {
@@ -271,6 +272,15 @@ impl AxondState {
             "pkg.install" => self.rpc_pkg_install(sid, &req.params),
             "pkg.list" => self.rpc_pkg_list(sid),
             "pkg.rollback" => self.rpc_pkg_rollback(sid),
+            "rsi.inbox_push" => self.rpc_rsi_inbox_push(sid, &req.params),
+            "rsi.inbox_list" => self.rpc_rsi_inbox_list(sid),
+            "rsi.idle_tick" => self.rpc_rsi_idle_tick(sid, &req.params),
+            "rsi.pending_diffs" => self.rpc_rsi_pending_diffs(sid),
+            "rsi.approve_diff" => self.rpc_rsi_approve_diff(sid, &req.params),
+            "rsi.dismiss_diff" => self.rpc_rsi_dismiss_diff(sid, &req.params),
+            "rsi.pause" => self.rpc_rsi_pause(sid, true),
+            "rsi.resume" => self.rpc_rsi_pause(sid, false),
+            "rsi.self_heal" => self.rpc_rsi_self_heal(sid, &req.params),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
     }
@@ -448,8 +458,8 @@ impl AxondState {
             self.agent_rooms.total_room_count(),
             kvm_ready,
             kvm_target,
-            0,
-            false,
+            self.desktop_rsi.pending_diffs_count(),
+            self.desktop_rsi.is_paused(),
         );
         serde_json::to_value(&snap).map_err(|e| e.to_string())
     }
@@ -503,6 +513,95 @@ impl AxondState {
         self.sessions.authorize(sid, Right::WorldFork)?;
         let pkgs = self.pkg_manager.rollback()?;
         Ok(serde_json::json!({ "rolled_back": true, "packages": pkgs }))
+    }
+
+    fn rpc_rsi_inbox_push(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let req: crate::desktop_rsi::RsiInboxPushRequest = serde_json::from_value(params.clone())
+            .map_err(|e| format!("invalid rsi.inbox_push params: {e}"))?;
+        let item = self.desktop_rsi.push_inbox(&req)?;
+        serde_json::to_value(&item).map_err(|e| e.to_string())
+    }
+
+    fn rpc_rsi_inbox_list(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let items = self.desktop_rsi.inbox_items();
+        Ok(serde_json::json!({ "count": items.len(), "items": items }))
+    }
+
+    fn rpc_rsi_idle_tick(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let screen_locked = params
+            .get("screen_locked")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let power_safe = params
+            .get("power_safe")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let rec = crate::desktop_rsi::run_idle_tick(self, sid, screen_locked, power_safe)?;
+        serde_json::to_value(&rec).map_err(|e| e.to_string())
+    }
+
+    fn rpc_rsi_pending_diffs(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let diffs = self.desktop_rsi.pending_diffs();
+        Ok(serde_json::json!({ "count": diffs.len(), "diffs": diffs }))
+    }
+
+    fn rpc_rsi_approve_diff(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let diff_id = params
+            .get("diff_id")
+            .and_then(|v| v.as_str())
+            .ok_or("missing diff_id")?;
+        crate::desktop_rsi::approve_morning_diff(self, sid, diff_id)
+    }
+
+    fn rpc_rsi_dismiss_diff(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let diff_id = params
+            .get("diff_id")
+            .and_then(|v| v.as_str())
+            .ok_or("missing diff_id")?;
+        crate::desktop_rsi::dismiss_morning_diff(self, sid, diff_id)
+    }
+
+    fn rpc_rsi_pause(&mut self, sid: &str, paused: bool) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        self.desktop_rsi.set_paused(paused);
+        Ok(serde_json::json!({ "paused": self.desktop_rsi.is_paused() }))
+    }
+
+    fn rpc_rsi_self_heal(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let component = params
+            .get("component")
+            .and_then(|v| v.as_str())
+            .ok_or("missing component")?;
+        let failed_wid = params.get("failed_world_id").and_then(|v| v.as_str());
+        let err_log = params
+            .get("error_log")
+            .and_then(|v| v.as_str())
+            .unwrap_or("startup failure");
+        let rec = crate::desktop_rsi::self_heal_startup(self, sid, component, failed_wid, err_log)?;
+        serde_json::to_value(&rec).map_err(|e| e.to_string())
     }
 
     fn rpc_world_fork(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -623,7 +722,7 @@ impl AxondState {
         }))
     }
 
-    fn require_active_session(&self, sid: &str) -> Result<&crate::promote::SessionRecord, String> {
+    pub(crate) fn require_active_session(&self, sid: &str) -> Result<&crate::promote::SessionRecord, String> {
         let rec = self.sessions.get(sid).ok_or_else(|| format!("unknown session `{sid}`"))?;
         if rec.revoked { return Err(format!("session `{sid}` is revoked")); }
         Ok(rec)
@@ -990,6 +1089,7 @@ impl AxondState {
             agent_rooms: crate::desktop::AgentRoomManager::new(),
             desktop_ctx: crate::desktop::DesktopContext::default(),
             pkg_manager,
+            desktop_rsi: crate::desktop_rsi::DesktopRsiState::new(),
         })
     }
 
@@ -1793,6 +1893,7 @@ mod tests {
             desktop_ctx: crate::desktop::DesktopContext::default(),
             pkg_manager: crate::desktop_apps::UnifiedPkgManager::open(&root)
                 .expect("open pkg_manager"),
+            desktop_rsi: crate::desktop_rsi::DesktopRsiState::new(),
         }
     }
 
