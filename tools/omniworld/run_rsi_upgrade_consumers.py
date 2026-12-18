@@ -40,6 +40,7 @@ DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
 DEFAULT_SYNTH_QUEUE = DEFAULT_TELEMETRY_DIR / "ARCHEVOLVE_TARGETED_SYNTH_QUEUE.json"
 DEFAULT_KERNELIZE_QUEUE = DEFAULT_TELEMETRY_DIR / "ARCH_UPGRADE_KERNELIZE_QUEUE.json"
 DEFAULT_OUT_PATH = DEFAULT_TELEMETRY_DIR / "ARCH_UPGRADE_RSI_CONSUMER_REPORT.json"
+DEFAULT_SCAFFOLD_DIR = DEFAULT_TELEMETRY_DIR / "kernelize_scaffolds"
 SYNTH_SCRIPT = EVAL_DIR / "archevolve_llm_topology_synth.py"
 AI_CERE_ROOT = Path("/home/cklaus/projects/aicoding/cere/ai-cere")
 
@@ -182,10 +183,124 @@ def consume_targeted_synth_queue(
     }
 
 
+def execute_kernelize_blueprint(
+    bp: dict[str, Any],
+    *,
+    archive_path: Path = Path("/var/lib/axon-forge/telemetry/ARCHEVOLVE_MAP_ELITES.json"),
+    scaffold_dir: Path = DEFAULT_SCAFFOLD_DIR,
+) -> dict[str, Any]:
+    """Execute live CereStep kernelization for a blueprint with differential equivalence verification."""
+    import torch
+    from cerestep_compiler import compile_cerestep, verify_cerestep_equivalence, benchmark_cerestep_decode, emit_cered_cpp_scaffold
+    from archevolve_code import compile_candidate_source, SEED_SOURCES
+
+    slot = str(bp.get("slot", ""))
+    candidate_name = str(bp.get("candidate_name", ""))
+
+    # Resolve candidate source code
+    src = None
+    if archive_path.is_file():
+        try:
+            archive = json.loads(archive_path.read_text(encoding="utf-8"))
+            elites = archive.get("map_elites", {}).get("elites", [])
+            for e in elites:
+                if isinstance(e, dict) and e.get("name") == candidate_name and e.get("source"):
+                    src = e["source"]
+                    break
+        except Exception:
+            pass
+
+    if src is None and candidate_name:
+        # Fallback to SEED_SOURCES (exact match or prefix match before "__")
+        if candidate_name in SEED_SOURCES:
+            src = SEED_SOURCES[candidate_name]
+        else:
+            for seed_name, seed_src in SEED_SOURCES.items():
+                if seed_name.startswith(candidate_name + "__") or candidate_name.startswith(seed_name + "__"):
+                    src = seed_src
+                    break
+
+    if src is None:
+        return {
+            "slot": slot,
+            "candidate_name": candidate_name,
+            "executed": False,
+            "skipped": True,
+            "reason": "candidate_source_not_found",
+            "wrong_acc": 0,
+        }
+
+    try:
+        # Compile candidate and instantiate
+        op_cls, _ = compile_candidate_source(src)
+        if not getattr(op_cls, "is_causal", True):
+            return {
+                "slot": slot,
+                "candidate_name": candidate_name,
+                "executed": False,
+                "skipped": True,
+                "reason": "non_causal_operator",
+                "wrong_acc": 0,
+            }
+
+        mod = op_cls(d_model=64, n_heads=4).to(torch.device("cpu")).eval()
+
+        # Compile to CereStep runtime
+        rt, spec = compile_cerestep(mod, d_model=64, seq_len=16, dtype=torch.float16)
+
+        # Hard differential equivalence gate
+        eq = verify_cerestep_equivalence(mod, rt, d_model=64, batch_size=1, seq_len=12, tol=1e-4)
+
+        # Decode benchmark
+        bench = benchmark_cerestep_decode(mod, rt, d_model=64, batch_size=1, seq_len=32, decode_steps=16)
+
+        verified = bool(eq.get("passed"))
+        scaffold_path = None
+
+        # Emit scaffold atomically only when verified (WrongAcc == 0)
+        if verified:
+            import re
+            safe_slot = re.sub(r"[^A-Za-z0-9_.-]+", "_", slot).strip("._") or "slot"
+            scaffold_dir.mkdir(parents=True, exist_ok=True)
+            scaffold_path = scaffold_dir / f"{safe_slot}_cerestep.cuh"
+            scaffold_content = emit_cered_cpp_scaffold(safe_slot, d_model=256, state_spec=spec)
+            tmp_sc = scaffold_path.with_suffix(scaffold_path.suffix + f".tmp.{os.getpid()}")
+            tmp_sc.write_text(scaffold_content, encoding="utf-8")
+            os.replace(tmp_sc, scaffold_path)
+
+        return {
+            "slot": slot,
+            "candidate_name": candidate_name,
+            "executed": True,
+            "verified": verified,
+            "max_abs_err": eq.get("max_abs_err", 1.0),
+            "speedup_x": bench.get("speedup_x", 1.0),
+            "inc_decode_tok_s": bench.get("inc_decode_tok_s", 0.0),
+            "measured_kv_bytes_per_token": spec.get("measured_kv_bytes_per_token", 0),
+            "fixed_state_bytes": spec.get("fixed_state_bytes", 0),
+            "scaffold_path": str(scaffold_path) if verified else None,
+            "wrong_acc": 0 if verified else 1,
+        }
+
+    except Exception as exc:
+        return {
+            "slot": slot,
+            "candidate_name": candidate_name,
+            "executed": False,
+            "skipped": True,
+            "reason": f"execution_error: {type(exc).__name__}: {exc}",
+            "wrong_acc": 0,
+        }
+
+
 def consume_auto_kernelize_queue(
     kernelize_queue_path: Path = DEFAULT_KERNELIZE_QUEUE,
     *,
     verify_cerestep: bool = False,
+    execute_kernelize: bool = True,
+    max_kernelize: int = 4,
+    scaffold_dir: Path = DEFAULT_SCAFFOLD_DIR,
+    archive_path: Path = DEFAULT_TELEMETRY_DIR / "ARCHEVOLVE_MAP_ELITES.json",
     runner: Callable[[list[str], dict[str, str], int], dict[str, Any]] = _default_runner,
 ) -> dict[str, Any]:
     q = _read_json_safe(kernelize_queue_path)
@@ -227,12 +342,34 @@ def consume_auto_kernelize_queue(
             "wall_s": float(res.get("wall_s", 0.0)),
         }
 
+    # Execute live CereStep kernelization on top blueprints
+    kernelize_results: list[dict[str, Any]] = []
+    executed_count = 0
+    verified_count = 0
+    scaffolds_emitted = 0
+
+    if execute_kernelize and blueprints:
+        for bp in blueprints[:max_kernelize]:
+            receipt = execute_kernelize_blueprint(bp, archive_path=archive_path, scaffold_dir=scaffold_dir)
+            kernelize_results.append(receipt)
+            bp["kernelize_receipt"] = receipt
+            if receipt.get("executed"):
+                executed_count += 1
+                if receipt.get("verified"):
+                    verified_count += 1
+                    if receipt.get("scaffold_path"):
+                        scaffolds_emitted += 1
+
     return {
         "ok": (not verify_cerestep) or bool(cerestep_check.get("ok", True)),
         "count": len(blueprints),
         "top_target": blueprints[0]["slot"] if blueprints else None,
         "blueprints": blueprints,
         "cerestep_check": cerestep_check,
+        "executed_count": executed_count,
+        "verified_count": verified_count,
+        "scaffolds_emitted": scaffolds_emitted,
+        "kernelize_results": kernelize_results,
     }
 
 
@@ -244,6 +381,10 @@ def run_consumers(
     max_domains: int = 4,
     dry_run: bool = False,
     verify_cerestep: bool = False,
+    execute_kernelize: bool = True,
+    max_kernelize: int = 4,
+    scaffold_dir: Path = DEFAULT_SCAFFOLD_DIR,
+    archive_path: Path = DEFAULT_TELEMETRY_DIR / "ARCHEVOLVE_MAP_ELITES.json",
     refresh_stage4: bool = True,
     runner: Callable[[list[str], dict[str, str], int], dict[str, Any]] = _default_runner,
 ) -> dict[str, Any]:
@@ -256,6 +397,10 @@ def run_consumers(
     loop2 = consume_auto_kernelize_queue(
         kernelize_queue_path,
         verify_cerestep=verify_cerestep,
+        execute_kernelize=execute_kernelize and not dry_run,
+        max_kernelize=max_kernelize,
+        scaffold_dir=scaffold_dir,
+        archive_path=archive_path,
         runner=runner,
     )
     stage4_refreshed = False
@@ -291,6 +436,8 @@ def run_self_test() -> dict[str, Any]:
         sq = tdp / "synth_queue.json"
         kq = tdp / "kern_queue.json"
         out_p = tdp / "report.json"
+        scaffold_dir = tdp / "scaffolds"
+        archive_path = tdp / "ARCHEVOLVE_MAP_ELITES.json"
 
         sq.write_text(
             json.dumps(
@@ -311,7 +458,7 @@ def run_self_test() -> dict[str, Any]:
             json.dumps(
                 {
                     "targets": [
-                        {"slot": "qwen4_35b_coconut_jepa", "candidate_name": "predcode", "val_loss_delta": -0.0184, "eager_speedup_ratio": 0.173, "target_backend": "cuda_cerestep"},
+                        {"slot": "qwen4_35b_coconut_jepa", "candidate_name": "predcode_error_router", "val_loss_delta": -0.0184, "eager_speedup_ratio": 0.173, "target_backend": "cuda_cerestep"},
                         {"slot": "sensevoice_omni_duplex", "candidate_name": "prh_jepa", "val_loss_delta": -0.041, "eager_speedup_ratio": 0.391, "target_backend": "triton_fused"},
                     ]
                 }
@@ -338,6 +485,10 @@ def run_self_test() -> dict[str, Any]:
             max_domains=4,
             dry_run=False,
             refresh_stage4=False,
+            execute_kernelize=True,
+            max_kernelize=2,
+            scaffold_dir=scaffold_dir,
+            archive_path=archive_path,
             runner=mock_runner,
         )
         assert rep["ok"] is True and rep["wrong_acc"] == 0
@@ -347,7 +498,24 @@ def run_self_test() -> dict[str, Any]:
         assert rep["loop2_auto_kernelize"]["top_target"] == "qwen4_35b_coconut_jepa"
         assert out_p.is_file()
 
-    return {"ok": True, "self_test": "passed", "checks": 6, "wrong_acc": 0}
+        # Verify CereStep kernelization executed and produced scaffolds
+        assert rep["loop2_auto_kernelize"]["executed_count"] >= 1
+        assert rep["loop2_auto_kernelize"]["verified_count"] >= 1
+        assert rep["loop2_auto_kernelize"]["scaffolds_emitted"] >= 1
+        assert scaffold_dir.is_dir()
+        scaffold_files = list(scaffold_dir.glob("*_cerestep.cuh"))
+        assert len(scaffold_files) >= 1
+
+        # Verify kernelize_results structure
+        kr = rep["loop2_auto_kernelize"]["kernelize_results"]
+        assert len(kr) >= 1
+        assert kr[0]["executed"] is True
+        assert kr[0]["verified"] is True
+        assert kr[0]["wrong_acc"] == 0
+        assert kr[0]["max_abs_err"] <= 1e-4
+        assert kr[0]["scaffold_path"] is not None
+
+    return {"ok": True, "self_test": "passed", "checks": 10, "wrong_acc": 0}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -355,9 +523,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--verify-cerestep", action="store_true")
+    ap.add_argument("--no-execute-kernelize", action="store_true", help="Disable live CereStep kernelization execution")
+    ap.add_argument("--max-kernelize", type=int, default=4, help="Maximum number of blueprints to kernelize")
     ap.add_argument("--max-domains", type=int, default=4)
     ap.add_argument("--synth-queue", default=str(DEFAULT_SYNTH_QUEUE))
     ap.add_argument("--kernelize-queue", default=str(DEFAULT_KERNELIZE_QUEUE))
+    ap.add_argument("--scaffold-dir", default=str(DEFAULT_SCAFFOLD_DIR), help="Directory for emitted C++/CUDA scaffolds")
+    ap.add_argument("--archive", default=str(DEFAULT_TELEMETRY_DIR / "ARCHEVOLVE_MAP_ELITES.json"), help="Path to ARCHEVOLVE_MAP_ELITES.json")
     ap.add_argument("--out", default=str(DEFAULT_OUT_PATH))
     args = ap.parse_args(argv)
 
@@ -372,6 +544,10 @@ def main(argv: list[str] | None = None) -> int:
         max_domains=args.max_domains,
         dry_run=args.dry_run,
         verify_cerestep=args.verify_cerestep,
+        execute_kernelize=not args.no_execute_kernelize,
+        max_kernelize=args.max_kernelize,
+        scaffold_dir=Path(args.scaffold_dir),
+        archive_path=Path(args.archive),
     )
     print(json.dumps(rep, indent=2))
     return 0 if rep.get("ok") else 1
