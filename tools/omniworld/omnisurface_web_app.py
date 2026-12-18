@@ -4185,6 +4185,15 @@ if ('serviceWorker' in navigator) {
     return r.json();
   }
 
+  function _escHtml(v) {
+    return String(v == null ? '' : v)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
   function renderRemoteState() {
     if (!_remoteState) return;
     const bar = document.getElementById('omniPeerSwitchBar');
@@ -4192,7 +4201,7 @@ if ('serviceWorker' in navigator) {
       bar.innerHTML = _remoteState.sessions.map((s, idx) => {
         const active = s.peer_id === _remoteState.active_peer;
         const badge = s.webrtc_state === 'connected_active' ? '60fps' : 'warm';
-        return `<button type="button" class="peer-tab ${active ? 'active' : ''}" onclick="window.omniRemoteSwitch.switchPeer('${s.peer_id}')">${s.label || s.peer_id} <small style="opacity:.75">${s.hotkey || ('#' + (idx + 1))} · ${badge}</small></button>`;
+        return `<button type="button" class="peer-tab ${active ? 'active' : ''}" data-peer-id="${_escHtml(s.peer_id)}">${_escHtml(s.label || s.peer_id)} <small style="opacity:.75">${_escHtml(s.hotkey || ('#' + (idx + 1)))} · ${badge}</small></button>`;
       }).join('');
     }
     const activeSess = (_remoteState.sessions || []).find(s => s.peer_id === _remoteState.active_peer);
@@ -4219,7 +4228,7 @@ if ('serviceWorker' in navigator) {
     if (tpEl) {
       const pins = _remoteState.teleport_pins || [];
       tpEl.innerHTML = pins.length ? pins.map(p =>
-        `<div class="omni-sec-row"><span>${p.peer_id} · <strong>${p.title}</strong> (${p.transport}, ${p.est_bandwidth_kbps} KB/s)</span><button type="button" class="btn sm ghost" onclick="window.omniRemoteSwitch.unpin('${p.pin_id}')">Unpin</button></div>`
+        `<div class="omni-sec-row"><span>${_escHtml(p.peer_id)} · <strong>${_escHtml(p.title)}</strong> (${_escHtml(p.transport)}, ${_escHtml(p.est_bandwidth_kbps)} KB/s)</span><button type="button" class="btn sm ghost" data-unpin-id="${_escHtml(p.pin_id)}">Unpin</button></div>`
       ).join('') : '<span style="color:#64748b">No windows teleported yet. Pin windows from multiple machines side-by-side.</span>';
     }
     const hc = document.getElementById('omniHumanCursor');
@@ -4249,10 +4258,10 @@ if ('serviceWorker' in navigator) {
       const diffs = (_axondState.morning_diffs && _axondState.morning_diffs.diffs) || [];
       mdList.innerHTML = diffs.length ? diffs.map(d =>
         `<div class="omni-sec-row" style="border:1px solid #334155;border-radius:8px;padding:6px;">
-          <span><strong>${d.label || d.diff_id}</strong> (${d.abba_speedup_x || 1.0}x) — ${d.summary || ''}</span>
+          <span><strong>${_escHtml(d.label || d.diff_id)}</strong> (${_escHtml(d.abba_speedup_x || 1.0)}x) — ${_escHtml(d.summary || '')}</span>
           <span style="display:flex;gap:4px;">
-            <button type="button" class="btn sm primary" onclick="window.omniAxondCockpit.approveDiff('${d.diff_id}')">Approve CAS</button>
-            <button type="button" class="btn sm ghost" onclick="window.omniAxondCockpit.dismissDiff('${d.diff_id}')">Dismiss</button>
+            <button type="button" class="btn sm primary" data-approve-diff="${_escHtml(d.diff_id)}">Approve CAS</button>
+            <button type="button" class="btn sm ghost" data-dismiss-diff="${_escHtml(d.diff_id)}">Dismiss</button>
           </span>
         </div>`
       ).join('') : '<span style="font-size:11px;color:#64748b">No pending Morning Diffs. Run Idle RSI Tick to stage verified wins.</span>';
@@ -4345,27 +4354,50 @@ if ('serviceWorker' in navigator) {
     async uploadChunkedFile(file) {
       if (!file) return;
       const st = document.getElementById('omniTransferStatus');
+      if (!window.crypto || !window.crypto.subtle) {
+        if (st) st.textContent = 'Transfer requires HTTPS or localhost WebCrypto SHA-256.';
+        return;
+      }
       const buf = new Uint8Array(await file.arrayBuffer());
-      const hashBuf = await crypto.subtle.digest('SHA-256', buf);
+      const hashBuf = await window.crypto.subtle.digest('SHA-256', buf);
       const sha = Array.from(new Uint8Array(hashBuf)).map(b => b.toString(16).padStart(2, '0')).join('');
       const chunkSize = 65536;
       const init = await postJson('/v1/omnisurface/remote/action', {
         action: 'chunk_init', peer_id: (_remoteState && _remoteState.active_peer) || 'local',
         rel_path: file.name, total_bytes: buf.length, expected_sha256: sha, chunk_size: chunkSize
       });
+      if (!init || !init.ok) {
+        if (st) st.textContent = `Init failed: ${(init && init.error) || 'unknown error'}`;
+        return;
+      }
       for (let i = 0; i < (init.total_chunks || 0); i++) {
         const slice = buf.slice(i * chunkSize, (i + 1) * chunkSize);
         let bin = '';
         for (let j = 0; j < slice.length; j++) bin += String.fromCharCode(slice[j]);
-        await postJson('/v1/omnisurface/remote/action', {
+        const putRes = await postJson('/v1/omnisurface/remote/action', {
           action: 'chunk_put', transfer_id: init.transfer_id, chunk_index: i, data_b64: btoa(bin)
         });
+        if (!putRes || !putRes.ok) {
+          if (st) st.textContent = `Chunk ${i} failed: ${(putRes && putRes.error) || 'unknown error'}`;
+          return;
+        }
       }
       const comm = await postJson('/v1/omnisurface/remote/action', { action: 'chunk_commit', transfer_id: init.transfer_id });
+      if (!comm || !comm.ok) {
+        if (st) st.textContent = `Commit failed: ${(comm && comm.error) || 'unknown error'}`;
+        return;
+      }
       _lastRollbackToken = comm.rollback_token || null;
       if (st) {
-        st.innerHTML = `Committed ${file.name} (${buf.length} B, sha256=${sha.slice(0, 12)}) ` +
-          (_lastRollbackToken ? `<button type="button" class="btn sm ghost" onclick="window.omniRemoteSwitch.rollbackLastTransfer()">Rollback</button>` : '');
+        st.textContent = `Committed ${file.name} (${buf.length} B, sha256=${sha.slice(0, 12)}) `;
+        if (_lastRollbackToken) {
+          const rbBtn = document.createElement('button');
+          rbBtn.type = 'button';
+          rbBtn.className = 'btn sm ghost';
+          rbBtn.textContent = 'Rollback';
+          rbBtn.addEventListener('click', () => window.omniRemoteSwitch.rollbackLastTransfer());
+          st.appendChild(rbBtn);
+        }
       }
       await refreshAll();
     },
@@ -4433,17 +4465,35 @@ if ('serviceWorker' in navigator) {
     }
   };
 
-  // Hotkeys: Alt+R opens Switcher/axond Drawer; Ctrl+Alt+1..9 switches peers; Shift+Escape triggers Panic Kill
+  // Delegated click handlers for dynamic peer tabs, teleport pins & Morning Diff cards (XSS-safe)
+  const drawerEl = document.getElementById('remoteAxondDrawer');
+  if (drawerEl) {
+    drawerEl.addEventListener('click', (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest('button') : null;
+      if (!btn) return;
+      if (btn.dataset.peerId) { window.omniRemoteSwitch.switchPeer(btn.dataset.peerId); return; }
+      if (btn.dataset.unpinId) { window.omniRemoteSwitch.unpin(btn.dataset.unpinId); return; }
+      if (btn.dataset.approveDiff) { window.omniAxondCockpit.approveDiff(btn.dataset.approveDiff); return; }
+      if (btn.dataset.dismissDiff) { window.omniAxondCockpit.dismissDiff(btn.dataset.dismissDiff); return; }
+    });
+  }
+
+  // Hotkeys: Alt+R opens Switcher/axond Drawer; Ctrl+Alt+1..9 switches peers (lazy-warms on cold start); Shift+Escape triggers Panic Kill
   window.addEventListener('keydown', (ev) => {
     if (ev.altKey && !ev.ctrlKey && (ev.key === 'r' || ev.key === 'R')) {
       ev.preventDefault();
       window.toggleRemoteAxondDrawer();
     } else if (ev.ctrlKey && ev.altKey && ev.key >= '1' && ev.key <= '9') {
+      ev.preventDefault();
       const idx = parseInt(ev.key, 10) - 1;
-      const sessions = (_remoteState && _remoteState.sessions) || [];
-      if (sessions[idx]) {
-        ev.preventDefault();
-        window.omniRemoteSwitch.switchPeer(sessions[idx].peer_id);
+      const doSwitch = () => {
+        const sessions = (_remoteState && _remoteState.sessions) || [];
+        if (sessions[idx]) window.omniRemoteSwitch.switchPeer(sessions[idx].peer_id);
+      };
+      if (_remoteState && Array.isArray(_remoteState.sessions)) {
+        doSwitch();
+      } else {
+        refreshAll().then(doSwitch);
       }
     } else if ((ev.metaKey || ev.shiftKey) && ev.key === 'Escape') {
       ev.preventDefault();
@@ -4451,14 +4501,27 @@ if ('serviceWorker' in navigator) {
     }
   });
 
-  // Z Fold7 Touch Trackpad -> Instant Human Takeover cursor routing
+  // Z Fold7 Touch Trackpad -> Throttled (30 Hz) clientX/clientY delta routing with Instant Human Takeover
   const pad = document.getElementById('omniTrackpad');
   if (pad) {
-    let lastX = 640, lastY = 360;
+    let lastX = 640, lastY = 360, prevClientX = null, prevClientY = null, lastSentMs = 0;
+    pad.addEventListener('pointerdown', (ev) => {
+      prevClientX = ev.clientX;
+      prevClientY = ev.clientY;
+    });
+    pad.addEventListener('pointerup', () => { prevClientX = null; prevClientY = null; });
+    pad.addEventListener('pointercancel', () => { prevClientX = null; prevClientY = null; });
     pad.addEventListener('pointermove', (ev) => {
       if (ev.buttons === 0 && ev.pointerType === 'mouse') return;
-      lastX = Math.max(0, Math.min(1920, Math.round(lastX + (ev.movementX || 0) * 2)));
-      lastY = Math.max(0, Math.min(1080, Math.round(lastY + (ev.movementY || 0) * 2)));
+      const dx = prevClientX == null ? (ev.movementX || 0) : (ev.clientX - prevClientX);
+      const dy = prevClientY == null ? (ev.movementY || 0) : (ev.clientY - prevClientY);
+      prevClientX = ev.clientX;
+      prevClientY = ev.clientY;
+      lastX = Math.max(0, Math.min(1920, Math.round(lastX + dx * 2)));
+      lastY = Math.max(0, Math.min(1080, Math.round(lastY + dy * 2)));
+      const now = performance.now();
+      if (now - lastSentMs < 33) return;
+      lastSentMs = now;
       postJson('/v1/omnisurface/remote/action', { action: 'cursor_move', owner: 'human', x: lastX, y: lastY, is_input_event: true }).catch(() => {});
     });
   }
