@@ -6541,9 +6541,9 @@ const _SCULPTED_ARCH_KITS = {
       })(), taxCategory: 'vehicles_mounts' },
   ],
   sunset_speedway: [
-    // speedway_start_gantry_3d — Start/Finish + 2 sector arches
+    // speedway_start_gantry_3d — Start/Finish + 2 sector arches (shifted past Pit Straight chase-cam!)
     { glb: 'speedway_start_gantry_3d.glb', placements: [
-        { pos: [0, 0, -24], h: 9.0 }, { pos: [-30, 0, 0], h: 8.0, rotY: 1.57 }, { pos: [30, 0, 12], h: 8.0, rotY: 1.57 },
+        { pos: [0, 0, -76], h: 9.0 }, { pos: [-30, 0, 0], h: 8.0, rotY: 1.57 }, { pos: [30, 0, 12], h: 8.0, rotY: 1.57 },
       ], taxCategory: 'transit_infra', walkable: true },
     // speedway_pit_garage_3d — 4 pit garages
     { glb: 'speedway_pit_garage_3d.glb', placements: [
@@ -6574,12 +6574,12 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [14, 0, -18], h: 1.42, rotY: 0.3 }, { pos: [18, 0, -18], h: 1.42, rotY: -0.2 },
         { pos: [22, 0, -18], h: 1.42, rotY: 0.6 }, { pos: [26, 0, -18], h: 1.42, rotY: -0.5 },
       ], taxCategory: 'vehicles_mounts' },
-    // Wave 6: speedway_start_gantry_3d — expand from 3 to 10 transit gantries
+    // Wave 6: speedway_start_gantry_3d — expand from 3 to 10 outer-sector transit gantries
     { glb: 'speedway_start_gantry_3d.glb', placements: (function(){
         const arr = []; const n = 7;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.4;
-          const r = 36 + (i % 4) * 8;
+          const r = 85 + (i % 4) * 18;
           arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 8.5, rotY: a });
         }
         return arr;
