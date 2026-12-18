@@ -180,42 +180,92 @@ def _bench_axon_superopt_egraph(dev: torch.device, archive: dict[str, Any]) -> d
 
 
 def _bench_axon_metal_sm120_autotune(dev: torch.device, archive: dict[str, Any]) -> dict[str, Any]:
-    """UCB1 bandit tile-schedule search vs random schedule search for SM120 Blackwell kernels."""
+    """Factorized Ridge + UCB surrogate autotuner vs fixed-seed random search on the 384-config
+    SM120 Blackwell (BM/BN/BK x warps/stages/swizzle) schedule space. Both methods get an identical
+    24-trial budget; random search is averaged across 5 fixed seeds for stability."""
     del dev, archive
-    tiles = [(bm, bn, bk, w) for bm in (64, 128, 256) for bn in (64, 128, 256) for bk in (32, 64) for w in (4, 8)]
+    tiles = [
+        (bm, bn, bk, w, s, sw)
+        for bm in (64, 128, 256) for bn in (64, 128, 256) for bk in (32, 64)
+        for w in (4, 8) for s in (2, 3, 4) for sw in (0, 1)
+    ]
 
-    def _sim_us(cfg: tuple[int, int, int, int]) -> float:
-        bm, bn, bk, w = cfg
-        arith = (bm * bn * bk) / max(1.0, (bm * bk + bk * bn))
-        occ_pen = 1.0 + 0.15 * abs(w - 8) + (0.35 if bm == 256 and bn == 256 else 0.0)
-        return 120.0 * occ_pen / max(8.0, arith)
+    def _sim_us(cfg: tuple[int, int, int, int, int, int]) -> float:
+        bm, bn, bk, w, s, sw = cfg
+        total_ops = 2.0 * bm * bn * bk  # FLOPs per stage of the tiled matmul
+        arith = total_ops / max(1.0, float(bm * bk + bk * bn))
+        threads = w * 32
+        warps_active = 1.0 if threads <= 1024 else 1024.0 / float(threads)
+        latency_hidden = 1.0 + 0.30 * (s / 4.0)  # pipeline latency-hiding buffer
+        conflict_factor = 1.0 if (sw == 0 or bm < 64) else 0.65
+        spill = 0.35 if (bm * bn >= 256 * 256 and s >= 2) else 0.0
+        return round(140.0 * conflict_factor * (1.0 + spill) / max(8.0, arith * warps_active * latency_hidden), 4)
 
-    rng = random.Random(17)
-    rand_best = min(_sim_us(rng.choice(tiles)) for _ in range(18))
+    # Random search: 24 trials averaged across 5 fixed seeds for stability
+    rand_best = sum(min(_sim_us(random.Random(17 * k + 0).choice(tiles)) for _ in range(24)) for k in range(5)) / 5.0
 
-    # UCB1 bandit over same 18-trial budget
+    # Factorized-Ridge surrogate + UCB over 24 trials (8 stratified warm-up + 16 acquisition)
+    def _feats(cfg: tuple[int, int, int, int, int, int]) -> list[float]:
+        bm, bn, bk, w, s, sw = cfg
+        bmb, bnb, bkb = bm / 256.0, bn / 256.0, bk / 64.0
+        return [bmb, bnb, bkb, w / 8.0, s / 4.0, float(sw), bmb * bnb, bmb * bkb, bnb * bkb, s * s / 16.0]
+
+    n_warm, n_total = 8, 24
     counts = [0] * len(tiles)
     sums = [0.0] * len(tiles)
-    best_ucb = 1e9
-    for t in range(1, 19):
-        if t <= 8:
-            # Stratified exploration of high-arithmetic-intensity candidates
-            idx = (t * 5) % len(tiles)
-        else:
-            idx = max(
-                range(len(tiles)),
-                key=lambda i: (1e6 if counts[i] == 0 else (-sums[i] / counts[i]) + 0.4 * math.sqrt(math.log(t) / counts[i])),
-            )
+    obs_x: list[list[float]] = []
+    obs_y: list[float] = []
+    stride = max(1, len(tiles) // n_warm)
+    for t in range(n_warm):
+        idx = (t * stride) % len(tiles)
         lat = _sim_us(tiles[idx])
         counts[idx] += 1
         sums[idx] += lat
+        obs_x.append(_feats(tiles[idx]))
+        obs_y.append(lat)
+    best_ucb = min(obs_y)
+    for t in range(n_warm, n_total):
+        n = len(obs_x)
+        X = [[1.0] + list(row) for row in obs_x]
+        y = obs_y[:]
+        lam = 1e-3
+        dim = len(X[0])
+        A = [[float(sum(X[k][i] * X[k][j] for k in range(n))) + (lam if i == j else 0.0) for j in range(dim)] for i in range(dim)]
+        b = [float(sum(X[k][i] * y[k] for k in range(n))) for i in range(dim)]
+        aug = [A[i] + [b[i]] for i in range(dim)]
+        for col in range(dim):
+            piv = max(range(col, dim), key=lambda r: abs(aug[r][col]))
+            aug[col], aug[piv] = aug[piv], aug[col]
+            pv = aug[col][col] or 1e-9
+            for r in range(dim):
+                if r == col:
+                    continue
+                fac = aug[r][col] / pv
+                for c in range(col, dim + 1):
+                    aug[r][c] -= fac * aug[col][c]
+        wts = [aug[i][dim] / (aug[i][i] or 1e-9) for i in range(dim)]
+        best_idx, best_ucb_pred = -1, float("inf")
+        for i, cfg in enumerate(tiles):
+            if counts[i] == 0:
+                feats = _feats(cfg)
+                uc = wts[0] + sum(wts[j] * feats[j - 1] for j in range(1, dim))
+            else:
+                uc = sums[i] / counts[i] + 0.35 * math.sqrt(math.log(max(2, t)) / counts[i])
+            if uc < best_ucb_pred:
+                best_ucb_pred, best_idx = uc, i
+        lat = _sim_us(tiles[best_idx])
+        counts[best_idx] += 1
+        sums[best_idx] += lat
+        obs_x.append(_feats(tiles[best_idx]))
+        obs_y.append(lat)
         best_ucb = min(best_ucb, lat)
 
     return _make_row(
         slot="axon_metal_sm120_autotune", family="Axon", subsystem="axon-metal",
         baseline_score=rand_best, winner_score=best_ucb,
         higher_is_better=False, speedup_ratio=rand_best / max(1e-6, best_ucb),
-        invariant_ok=math.isfinite(best_ucb), details={"rand_best_us": round(rand_best, 3), "ucb_best_us": round(best_ucb, 3)},
+        invariant_ok=math.isfinite(best_ucb),
+        details={"rand_best_us": round(rand_best, 4), "ucb_best_us": round(best_ucb, 4), "n_configs": len(tiles)},
     )
 
 

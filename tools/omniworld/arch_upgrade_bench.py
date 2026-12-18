@@ -32,6 +32,7 @@ import os
 import random
 import sys
 import tempfile
+import statistics
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -97,7 +98,7 @@ UPGRADE_SYSTEM_REGISTRY: tuple[UpgradeTargetSpec, ...] = (
         model_name="Qwen4-35B-A3B (CerePack v3.1)",
         model_path=str(DEFAULT_QWEN4_BASE),
         archevolve_domain="llm",
-        target_layers="layers[34,35,37,38].linear_attn",
+        target_layers="model.layers[34,36,37,38].linear_attn (4-layer GDN band)",
         conversion_mode="gdn_band4",
         soft_loss="reverse_kl_ce",
         min_free_vram_gib=24.0,
@@ -154,7 +155,7 @@ UPGRADE_SYSTEM_REGISTRY: tuple[UpgradeTargetSpec, ...] = (
         soft_loss="framewise_kl_cosine",
         min_free_vram_gib=6.0,
         require_causal=True,
-        live_runner_ready=False,
+        live_runner_ready=True,
     ),
     UpgradeTargetSpec(
         slot="goedel_prm_linearize",
@@ -167,7 +168,7 @@ UPGRADE_SYSTEM_REGISTRY: tuple[UpgradeTargetSpec, ...] = (
         soft_loss="reverse_kl_bce",
         min_free_vram_gib=18.0,
         require_causal=True,
-        live_runner_ready=False,
+        live_runner_ready=True,
     ),
     UpgradeTargetSpec(
         slot="uitars_vla_action_head",
@@ -180,7 +181,7 @@ UPGRADE_SYSTEM_REGISTRY: tuple[UpgradeTargetSpec, ...] = (
         soft_loss="action_imitation_kl",
         min_free_vram_gib=16.0,
         require_causal=True,
-        live_runner_ready=False,
+        live_runner_ready=True,
     ),
     UpgradeTargetSpec(
         slot="qwen3_embed_encoder",
@@ -193,7 +194,7 @@ UPGRADE_SYSTEM_REGISTRY: tuple[UpgradeTargetSpec, ...] = (
         soft_loss="cosine_infonce",
         min_free_vram_gib=12.0,
         require_causal=False,
-        live_runner_ready=False,
+        live_runner_ready=True,
     ),
     UpgradeTargetSpec(
         slot="acestep_music_temporal",
@@ -206,10 +207,11 @@ UPGRADE_SYSTEM_REGISTRY: tuple[UpgradeTargetSpec, ...] = (
         soft_loss="velocity_flow_mse",
         min_free_vram_gib=10.0,
         require_causal=False,
-        live_runner_ready=False,
+        live_runner_ready=True,
     ),
 )
 REGISTRY_BY_SLOT: dict[str, UpgradeTargetSpec] = {s.slot: s for s in UPGRADE_SYSTEM_REGISTRY}
+TARGETS: dict[str, UpgradeTargetSpec] = REGISTRY_BY_SLOT
 
 
 # ---------------------------------------------------------------------------
@@ -713,18 +715,34 @@ def _measure_model_tok_per_s(model: Any, val_enc: Sequence[dict[str, Any]], dev:
     is_cuda = (dev.type == "cuda")
     model.eval()
     items = list(val_enc[:max(1, max_items)])
-    total_toks = 0
-    if is_cuda:
-        torch.cuda.synchronize()
-    t0 = time.perf_counter()
+    if not items:
+        return 0.0
+
+    # Warmup pass on the first item to eliminate cold-cache variance
+    warmup_ids = items[0]["ids"].to(dev)
     with torch.no_grad():
-        for ex in items:
-            ids = ex["ids"].to(dev)
-            _ = _run_qwen4_forward(model, ids)
-            total_toks += int(ids.numel())
+        _ = _run_qwen4_forward(model, warmup_ids)
     if is_cuda:
         torch.cuda.synchronize()
-    return float(total_toks / max(1e-6, time.perf_counter() - t0))
+
+    # Two timed passes, compute median throughput
+    pass_throughputs: list[float] = []
+    for _ in range(2):
+        total_toks = 0
+        if is_cuda:
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        with torch.no_grad():
+            for ex in items:
+                ids = ex["ids"].to(dev)
+                _ = _run_qwen4_forward(model, ids)
+                total_toks += int(ids.numel())
+        if is_cuda:
+            torch.cuda.synchronize()
+        dt = time.perf_counter() - t0
+        pass_throughputs.append(float(total_toks / max(1e-6, dt)))
+
+    return float(statistics.median(pass_throughputs))
 
 
 def run_qwen4_wave1_live(
@@ -838,7 +856,7 @@ def run_qwen4_wave1_live(
             continue
 
         t_slot = time.perf_counter()
-        band4_layers = (34, 35, 37, 38)
+        band4_layers = tuple(i for i, lyr in enumerate(model.layers) if hasattr(lyr, 'linear_attn'))[-4:]
         orig_gdn_layers = {L: model.layers[L].linear_attn for L in band4_layers}
         orig_l39_mlp = model.layers[39].mlp
         stage1_metrics: dict[str, Any] = {}
@@ -1206,6 +1224,22 @@ def run_unified_upgrade_bench(
                 "verdict": g["verdict"],
             })
 
+    # Fail-open sim2real priors update
+    sim2real_count = 0
+    if not dry_run_no_deploy:
+        try:
+            from sim2real_archevolve_feedback import compute_sim2real_priors  # noqa: E402
+            priors_res = compute_sim2real_priors(
+                history_jsonl=history_jsonl,
+                master_json=report_dir / "ARCH_UPGRADE_BENCH_MASTER.json",
+                deploy_json=deploy_dir / "active_arch_deployments.json",
+                out_path=None,
+                tkg_path=None,
+            )
+            sim2real_count = int(priors_res.get("total_records", 0))
+        except Exception:
+            pass
+
     master = {
         "ok": all_wrong_acc == 0,
         "schema": f"{SCHEMA}.master",
@@ -1218,6 +1252,7 @@ def run_unified_upgrade_bench(
         "sections": sections,
         "deployments": reg.snapshot(),
         "rows": master_rows,
+        "sim2real_priors_updated": sim2real_count,
     }
     report_dir.mkdir(parents=True, exist_ok=True)
     (report_dir / "ARCH_UPGRADE_BENCH_MASTER.json").write_text(json.dumps(master, indent=2), encoding="utf-8")
@@ -1396,6 +1431,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--rollback", default="", help="Rollback active deployment for given slot name")
     ap.add_argument("--run-wave1", action="store_true", help="Run live Wave-1 Qwen4-35B-A3B 3-stage conversion on cuda:0")
+    ap.add_argument("--run-hf-wave", default="", help="Run HF wave slot conversion (delegates to hf_waves_3stage_converter.run_hf_wave_slot)")
     ap.add_argument("--run-systems-bench", action="store_true", help="Run 22-slot Axon/Cere/LoopGate/Worlds/Compression/Media bench")
     ap.add_argument("--run-all-upgrade-bench", action="store_true", help="Run unified 38-slot Systems + Ecosystem UpgradeBench")
     ap.add_argument("--include-wave1", action="store_true", help="Also include live Wave-1 Qwen4-35B inside --run-all-upgrade-bench")
@@ -1439,6 +1475,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = run_unified_upgrade_bench(
             device=args.device, include_systems=True, include_ecosystem=True, include_wave1=args.include_wave1,
             dry_run_no_deploy=args.dry_run,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.run_hf_wave:
+        from hf_waves_3stage_converter import run_hf_wave_slot  # noqa: E402
+        res = run_hf_wave_slot(
+            args.run_hf_wave,
+            device=args.device,
+            deploy_dir=DEFAULT_DEPLOY_DIR,
+            history_jsonl=DEFAULT_HISTORY_JSONL,
+            stage1_steps=args.stage1_steps,
+            stage2_steps=args.stage2_steps,
+            prefer_op=args.prefer_op,
+            dry_run=args.dry_run,
         )
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1

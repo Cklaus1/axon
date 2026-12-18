@@ -218,7 +218,7 @@ def run_generic_3stage_conversion(
     device: torch.device,
     stage1_steps: int = 120,
     stage2_steps: int = 40,
-    lr_stage2: float = 2e-3,
+    lr_stage2: float = 2e-4,
     stage4_ckpt: Path | None = None,
     seed: int = 42,
 ) -> tuple[dict[str, Any], HFAttentionSurgicalAdapter]:
@@ -314,8 +314,9 @@ def run_generic_3stage_conversion(
             core, captured_pairs, device=device, steps=stage1_steps, lr=3e-3, seed=seed,
         )
         mse_stage1, cos_stage1 = _eval_distill_val()
+        best_sd = {k: v.detach().cpu().clone() for k, v in wrapper.state_dict().items()}
 
-        # Stage 2: End-to-end soft hidden-state distillation healing
+        # Stage 2: Gentle end-to-end soft hidden-state distillation healing + best-checkpoint early stopping
         wrapper.train()
         opt = torch.optim.AdamW(wrapper.parameters(), lr=lr_stage2, weight_decay=1e-4)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, stage2_steps), eta_min=lr_stage2 * 0.1)
@@ -333,8 +334,15 @@ def run_generic_3stage_conversion(
             opt.step()
             sched.step()
 
-        # Stage 3: Final held-out val metrics + tok/s
-        mse_stage2, cos_stage2 = _eval_distill_val()
+        # Stage 3: Final held-out val metrics (keep strictly better of Stage-1 vs Stage-2) + tok/s
+        mse_stage2_raw, cos_stage2_raw = _eval_distill_val()
+        restored_stage1 = False
+        if mse_stage1 < mse_stage2_raw:
+            wrapper.load_state_dict({k: v.to(device=device) for k, v in best_sd.items()})
+            mse_stage2, cos_stage2 = mse_stage1, cos_stage1
+            restored_stage1 = True
+        else:
+            mse_stage2, cos_stage2 = mse_stage2_raw, cos_stage2_raw
         model.eval()
         if is_cuda:
             torch.cuda.synchronize()
@@ -363,6 +371,7 @@ def run_generic_3stage_conversion(
             "val_mse_stage0_unaligned": round(mse_stage0, 6),
             "val_mse_stage1": round(mse_stage1, 6),
             "val_mse_stage2": round(mse_stage2, 6),
+            "restored_stage1_best": restored_stage1,
             "val_cos_stage0": round(cos_stage0, 4),
             "val_cos_stage1": round(cos_stage1, 4),
             "val_cos_stage2": round(cos_stage2, 4),

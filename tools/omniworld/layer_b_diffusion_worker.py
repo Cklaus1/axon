@@ -147,6 +147,62 @@ def _aces_filmic(x: torch.Tensor) -> torch.Tensor:
     return torch.clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0)
 
 
+def flicker_score(frames: torch.Tensor) -> float:
+    """Mean absolute temporal second-difference of a (T, C, H, W) linear-RGB tensor."""
+    if frames.shape[0] < 3:
+        return 0.0
+    second_diff = frames[2:] - 2.0 * frames[1:-1] + frames[:-2]
+    return float(torch.abs(second_diff).mean().item())
+
+
+class TemporalFlowAntiFlickerRefiner(torch.nn.Module):
+    """4-step causal-safe / bidirectional-gated AdaLN temporal residual smoothing.
+
+    Blends each frame with a motion-aware adaptive weight toward its temporal
+    neighbours so static pixels suppress flicker sharply while moving edges stay
+    crisp.  Input/output: (T, C, H, W) linear-RGB float32 in [0, 1].
+    """
+
+    def __init__(self, steps: int = 4, strength: float = 0.45) -> None:
+        super().__init__()
+        self.steps = max(1, int(steps))
+        self.strength = float(np.clip(strength, 0.0, 1.0))
+
+    @staticmethod
+    def flicker_score(frames: torch.Tensor) -> float:
+        return flicker_score(frames)
+
+    def forward(self, frames: torch.Tensor) -> torch.Tensor:
+        """frames: (T, C, H, W) linear-RGB, values in [0, 1]."""
+        T, C, H, W = frames.shape
+        if T < 3:
+            return torch.clamp(frames, 0.0, 1.0)
+
+        x = torch.clamp(frames.clone(), 0.0, 1.0)
+        sigma_m = max(0.08, 0.35 * self.strength)
+        for _step in range(self.steps):
+            # Temporal neighbours (edge-replicated boundaries)
+            prev = torch.cat([x[:1], x[:-1]], dim=0)   # x[t-1]
+            nxt = torch.cat([x[1:], x[-1:]], dim=0)    # x[t+1]
+
+            # True motion proxy |x[t+1] - x[t-1]|: static flickering pixels have
+            # small |nxt - prev| while moving edges have large |nxt - prev|.
+            motion = (nxt - prev).abs().mean(dim=1, keepdim=True)  # (T, 1, H, W)
+            gate = torch.exp(-motion / sigma_m)
+
+            # CFL-stable AdaLN-style per-frame adaptive gain (strictly <= 0.48)
+            frame_std = x.std(dim=(1, 2, 3), keepdim=True)
+            adaln_scale = torch.clamp(
+                (0.45 * self.strength) * (1.0 + 0.25 * torch.tanh(frame_std)),
+                0.0,
+                0.48,
+            )
+            neighbour_avg = 0.5 * (prev + nxt)
+            x = torch.clamp(x + (adaln_scale * gate) * (neighbour_avg - x), 0.0, 1.0)
+
+        return x
+
+
 def run_gpu0_tensor_refine(
     input_png: Path,
     out_png: Path,
@@ -201,6 +257,95 @@ def run_gpu0_tensor_refine(
         "height": int(h),
         "bytes": int(out_png.stat().st_size),
         "latency_ms": round((time.perf_counter() - t0) * 1000.0, 3),
+    }
+
+
+def run_gpu0_temporal_sequence_refine(
+    input_pngs: Sequence[Path],
+    out_dir: Path,
+    *,
+    steps: int = 4,
+    strength: float = 0.45,
+    device: str = "cuda:0",
+) -> dict[str, Any]:
+    """Load a PNG sequence, apply TemporalFlowAntiFlickerRefiner + ACES filmic, save refined PNGs.
+
+    Returns ok, num_frames, flicker_before, flicker_after, flicker_drop_pct, latency_ms, out_paths.
+    """
+    assert_safe_device(device)
+    assert_safe_path(out_dir)
+
+    if not input_pngs:
+        raise ValueError("input_pngs must contain at least one path")
+
+    for p in input_pngs:
+        assert_safe_path(p)
+        if not p.exists():
+            raise FileNotFoundError(f"input PNG not found: {p}")
+
+    t0 = time.perf_counter()
+    use_cuda = device == "cuda:0" and torch.cuda.is_available()
+    dev = torch.device("cuda:0" if use_cuda else "cpu")
+
+    # Load all frames as (T, C, H, W) linear-RGB float32 in [0, 1]
+    tensors: list[torch.Tensor] = []
+    for p in input_pngs:
+        im = Image.open(p).convert("RGB")
+        arr = np.array(im, dtype=np.uint8, copy=True)
+        rgb = torch.from_numpy(np.ascontiguousarray(arr)).to(dev, dtype=torch.float32) / 255.0
+        # sRGB -> linear
+        lin = torch.pow(torch.clamp(rgb, 0.0, 1.0), 2.2)
+        tensors.append(lin.permute(2, 0, 1))  # (C, H, W)
+
+    # Stack to (T, C, H, W)
+    frames = torch.stack(tensors, dim=0)  # (T, C, H, W)
+    T = frames.shape[0]
+
+    flicker_before = flicker_score(frames)
+
+    # Apply temporal anti-flicker refiner
+    refiner = TemporalFlowAntiFlickerRefiner(steps=steps, strength=strength)
+    with torch.inference_mode():
+        refined = refiner(frames)
+
+    # ACES filmic tone-map + linear -> sRGB
+    with torch.inference_mode():
+        out_srgb = torch.pow(torch.clamp(_aces_filmic(refined), 0.0, 1.0), 1.0 / 2.2)
+
+    flicker_after = flicker_score(refined)
+    flicker_drop_pct = (
+        round((1.0 - flicker_after / (flicker_before + 1e-9)) * 100.0, 3)
+        if flicker_before > 1e-9
+        else 0.0
+    )
+
+    if use_cuda:
+        torch.cuda.synchronize(dev)
+
+    # Save refined PNGs
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_paths: list[str] = []
+    for i in range(T):
+        frame_u8 = torch.clamp(out_srgb[i] * 255.0, 0.0, 255.0).to(torch.uint8).cpu().numpy()
+        # (C, H, W) -> (H, W, C)
+        frame_u8 = frame_u8.transpose(1, 2, 0)
+        out_p = out_dir / f"refined_{i:04d}.png"
+        Image.fromarray(frame_u8, mode="RGB").save(str(out_p), format="PNG")
+        out_paths.append(str(out_p))
+
+    latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+
+    return {
+        "schema": SCHEMA,
+        "ok": True,
+        "mode": "gpu0_temporal_sequence_refine",
+        "device": str(dev),
+        "num_frames": int(T),
+        "flicker_before": round(flicker_before, 6),
+        "flicker_after": round(flicker_after, 6),
+        "flicker_drop_pct": flicker_drop_pct,
+        "latency_ms": latency_ms,
+        "out_paths": out_paths,
     }
 
 
