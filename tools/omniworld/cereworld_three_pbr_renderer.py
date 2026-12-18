@@ -50,6 +50,7 @@ def render_three_pbr_engine_js() -> str:
     _base_js = r"""
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
@@ -886,6 +887,7 @@ const archAngles = [0.45, 1.15, 2.00, 2.70, 3.60, 4.30, 5.15, 5.85];
 
 // Gothic Stone Castle Keeps (cached single fetch, framed so all 4 spires crown the skyline!)
 const gltfLoader = new GLTFLoader();
+gltfLoader.setMeshoptDecoder(MeshoptDecoder);
 const activeMixers = [];
 
 // Wave S3: Facial morph animation controller — blink pulse + jaw lip-sync + closeup catchlight
