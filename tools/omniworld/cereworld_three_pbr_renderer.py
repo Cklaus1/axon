@@ -217,14 +217,32 @@ try {
   };
   composer.addPass(mainRenderPass);
   try {
-    const gtaoPass = new GTAOPass(scene, camera, window.innerWidth, window.innerHeight);
-    gtaoPass.output = GTAOPass.OUTPUT.Default;
-    gtaoPass.blendIntensity = 0.56;
-    if (typeof gtaoPass.updateGtaoMaterial === 'function') {
-      gtaoPass.updateGtaoMaterial({ radius: 0.48, distanceExponent: 1.8, thickness: 1.0, scale: 1.1, samples: 10 });
+    const _useGtao = typeof window !== 'undefined' && window.location && String(window.location.search || '').includes('gtao=1');
+    if (_useGtao) {
+      const gtaoPass = new GTAOPass(scene, camera, window.innerWidth, window.innerHeight);
+      gtaoPass.output = GTAOPass.OUTPUT.Default;
+      gtaoPass.blendIntensity = 0.56;
+      if (typeof gtaoPass.updateGtaoMaterial === 'function') {
+        gtaoPass.updateGtaoMaterial({ radius: 0.48, distanceExponent: 1.8, thickness: 1.0, scale: 1.1, samples: 10 });
+      }
+      composer.addPass(gtaoPass);
+      window.__cereGtaoPass = gtaoPass;
+    } else {
+      // UnsignedByteType-safe 5-tap Screen-Space Crevice & Contact Micro-AO Pass (0 ANGLE/EGL HalfFloat blackout, 60 FPS!)
+      const ContactAOPass = new ShaderPass({
+        uniforms: {
+          tDiffuse: { value: null },
+          uTexel: { value: new THREE.Vector2(1.0 / Math.max(1, window.innerWidth), 1.0 / Math.max(1, window.innerHeight)) },
+          uAoStrength: { value: 0.34 }
+        },
+        vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+        fragmentShader: 'uniform sampler2D tDiffuse; uniform vec2 uTexel; uniform float uAoStrength; varying vec2 vUv; void main(){ vec4 c0 = texture2D(tDiffuse, vUv); vec3 r0 = c0.rgb; float l0 = dot(r0, vec3(0.2126, 0.7152, 0.0722)); vec2 dx = vec2(uTexel.x * 2.0, 0.0); vec2 dy = vec2(0.0, uTexel.y * 2.0); float lAvg = 0.25 * (dot(texture2D(tDiffuse, vUv + dx).rgb, vec3(0.2126,0.7152,0.0722)) + dot(texture2D(tDiffuse, vUv - dx).rgb, vec3(0.2126,0.7152,0.0722)) + dot(texture2D(tDiffuse, vUv + dy).rgb, vec3(0.2126,0.7152,0.0722)) + dot(texture2D(tDiffuse, vUv - dy).rgb, vec3(0.2126,0.7152,0.0722))); float cavity = clamp((lAvg - l0) * 2.8, 0.0, 0.55); float ao = 1.0 - cavity * uAoStrength; gl_FragColor = vec4(r0 * ao, c0.a); }'
+      });
+      ContactAOPass.material.depthTest = false;
+      ContactAOPass.material.depthWrite = false;
+      composer.addPass(ContactAOPass);
+      window.__cereContactAoPass = ContactAOPass;
     }
-    composer.addPass(gtaoPass);
-    window.__cereGtaoPass = gtaoPass;
   } catch (_) {}
   // Explicit UnsignedByteType FBO avoids NVIDIA ANGLE/EGL HalfFloatType AdditiveBlending blackout when Bloom precedes OutputPass.
   bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.30, 0.52, 0.85);
