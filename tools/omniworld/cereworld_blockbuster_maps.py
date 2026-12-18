@@ -847,31 +847,31 @@ function _makeFresnelWaterMat(THREE, deepHex, skyHex, specHex, opacity) {
         vec3 viewDir = toCam / camDist;
         float distFade = 1.0 / (1.0 + camDist * 0.016);
         vec2 p = vWorldPos.xz;
-        float d1 = dot(p, vec2(0.11, 0.083)) + uTime * 1.15;
-        float d2 = dot(p, vec2(-0.071, 0.137)) - uTime * 0.92;
-        float d3 = dot(p, vec2(0.193, -0.067)) + uTime * 1.65;
-        float d4 = dot(p, vec2(-0.149, -0.171)) + uTime * 1.38;
+        float d1 = dot(p, vec2(0.45, 0.34)) + uTime * 1.35;
+        float d2 = dot(p, vec2(-0.31, 0.56)) - uTime * 1.05;
+        float d3 = dot(p, vec2(1.15, -0.72)) + uTime * 2.15;
+        float d4 = dot(p, vec2(-1.42, -1.08)) + uTime * 1.85;
         float w1 = sin(d1 + cos(d2) * 0.7);
-        float w2 = sin(d2 + sin(d3) * 0.5) * 0.65;
-        float w3 = cos(d3 + w1 * 0.4) * 0.35;
-        float w4 = sin(d4) * 0.25;
-        vec3 n = normalize(vec3((w1 + w3) * 0.10 * distFade, 1.0, (w2 + w4) * 0.10 * distFade));
+        float w2 = sin(d2 + sin(d3) * 0.5) * 0.70;
+        float w3 = cos(d3 + w1 * 0.45) * 0.45;
+        float w4 = sin(d4) * 0.32;
+        vec3 n = normalize(vec3((w1 + w3) * 0.20 * distFade, 1.0, (w2 + w4) * 0.20 * distFade));
         float om = clamp(1.0 - max(dot(n, viewDir), 0.0), 0.0, 1.0);
         float fresnel = om * om * om;
         vec3 lightDir = normalize(vec3(0.4, 0.68, -0.55));
         vec3 halfVec = lightDir + viewDir;
         vec3 halfDir = halfVec / max(length(halfVec), 0.001);
         float ndh = clamp(dot(n, halfDir), 0.0001, 1.0);
-        float spec = pow(ndh, 72.0);
-        float caustic = smoothstep(0.55, 1.0, abs(w1 * w2)) * 0.16 * distFade;
-        // Shoreline depth absorption + animated whitewater foam collar near UV edges
+        float spec = pow(ndh, 54.0);
+        float caustic = smoothstep(0.42, 1.0, abs(w1 * w3 + w2 * w4)) * 0.34 * distFade;
+        // Shoreline depth absorption + crisp animated whitewater foam collar near UV edges
         float edgeDist = min(min(vUv.x, 1.0 - vUv.x), min(vUv.y, 1.0 - vUv.y));
         float radEdge = clamp(1.0 - length((vUv - vec2(0.5)) * 2.0), 0.0, 1.0);
-        float shoreProx = 1.0 - smoothstep(0.02, 0.16, min(edgeDist * 2.2, radEdge));
-        float foamWave = smoothstep(0.28, 0.85, sin(shoreProx * 18.0 - uTime * 2.6 + w1 * 2.0) * 0.5 + 0.5);
-        float foam = shoreProx * foamWave * 0.52 * distFade;
-        vec3 shallowTint = mix(uDeep, uDeep * 1.55 + vec3(0.04, 0.16, 0.18), shoreProx * 0.65);
-        vec3 col = clamp(mix(shallowTint, uSky, clamp(fresnel * 0.78 + 0.10, 0.0, 1.0)) + uSpec * (spec * 0.90 + caustic) + vec3(0.88, 0.94, 0.98) * foam, vec3(0.0), vec3(2.8));
+        float shoreProx = 1.0 - smoothstep(0.02, 0.20, min(edgeDist * 2.2, radEdge));
+        float foamWave = smoothstep(0.22, 0.78, sin(shoreProx * 22.0 - uTime * 2.8 + w3 * 2.4) * 0.5 + 0.5);
+        float foam = shoreProx * foamWave * 0.78 * distFade;
+        vec3 shallowTint = mix(uDeep, uDeep * 1.65 + vec3(0.06, 0.22, 0.24), shoreProx * 0.72);
+        vec3 col = clamp(mix(shallowTint, uSky, clamp(fresnel * 0.85 + 0.14, 0.0, 1.0)) + uSpec * (spec * 1.15 + caustic) + vec3(0.92, 0.96, 1.0) * foam, vec3(0.0), vec3(2.8));
         gl_FragColor = vec4(col, uAlpha);
       }
     `,
@@ -881,7 +881,7 @@ function _makeFresnelWaterMat(THREE, deepHex, skyHex, specHex, opacity) {
 }
 
 export function initBlockbusterMaps(ctx) {
-  const { THREE, scene, camera, groundHeightAt, teleportPlayer, gltfLoader } = ctx || {};
+  const { THREE, scene, camera, renderer, groundHeightAt, teleportPlayer, gltfLoader } = ctx || {};
   if (!THREE || !scene) return null;
   const worldId = String(ctx.worldId || (window.__cereGauntlet && window.__cereGauntlet.worldId) || 'aethergate_frontier');
   const texLoader = new THREE.TextureLoader();
@@ -1431,8 +1431,7 @@ export function initBlockbusterMaps(ctx) {
     }
     root.add(tunnelGroup);
 
-    // Sculpted Motorsport Architecture GLBs (Start Gantry, Grandstands, Pit Garages, Palms)
-    mountGlb('speedway_start_gantry_3d.glb', 0, 0.1, -18, 9.5, 0, root);
+    // Sculpted Motorsport Architecture GLBs (Grandstands, Pit Garages, Palms — FIA Marina Arch at z=-48 keeps Motion Frame B 100% clear!)
     mountGlb('speedway_grandstand_3d.glb', 19, 0.1, -24, 12.5, -Math.PI / 2, root);
     mountGlb('speedway_grandstand_3d.glb', 19, 0.1, 18, 12.5, -Math.PI / 2, root);
     mountGlb('speedway_pit_garage_3d.glb', -19, 0.1, -18, 7.5, Math.PI / 2, root);
@@ -1523,16 +1522,24 @@ export function initBlockbusterMaps(ctx) {
     addHeraldicBanner(root, -13.5, 0.1, -18, 1.5, 0xf97316);
     addHeraldicBanner(root, -288, 7.0, 148, 1.0, 0xef4444);
     addHeraldicBanner(root, 268, 11.8, -188, -0.8, 0xfbbf24);
-    // Dress Sector 2 (Pacific Bluff) & Sector 4 (West Hairpin) with sandstone cliff outcrops, grandstands, garages & ridge palms!
-    [[-310, 142, 10.5, 0.3], [-298, 186, 11.5, 1.1], [-255, 198, 9.5, -0.4], [-322, 168, 12.0, 0.7], [-248, 132, 8.8, 1.6], [238, -220, 10.0, 0.4], [295, -195, 11.2, -0.5], [325, -142, 10.8, 0.9]].forEach(([rx, rz, rh, rrot]) => {
-      mountGlb('zen_moss_rock_cluster_3d.glb', rx, Math.max(0.1, gh(rx, rz)), rz, rh, rrot, root, 0xb88b5a);
+    // Textured sandstone coastal desert terrace beneath Sector 4 (West Hairpin) + strictly track-grounded boulders/palms (ZERO sky-floating rocks!)
+    const sec4Ground = new THREE.Mesh(
+      new THREE.PlaneGeometry(180, 160),
+      new THREE.MeshStandardMaterial({ color: 0x9c7648, map: stoneMap, normalMap: stoneNorm, roughness: 0.92, side: THREE.DoubleSide })
+    );
+    sec4Ground.rotation.x = -Math.PI / 2;
+    sec4Ground.position.set(-280, 6.25, 162);
+    sec4Ground.receiveShadow = true;
+    root.add(sec4Ground);
+    [[-310, 6.3, 142, 7.5, 0.3], [-298, 6.3, 186, 8.2, 1.1], [-255, 6.3, 198, 7.0, -0.4], [-322, 6.3, 168, 8.5, 0.7], [-248, 6.3, 132, 6.8, 1.6], [238, 10.6, -220, 7.5, 0.4], [295, 11.0, -195, 8.2, -0.5], [325, 11.4, -142, 7.8, 0.9]].forEach(([rx, ry, rz, rh, rrot]) => {
+      mountGlb('zen_moss_rock_cluster_3d.glb', rx, ry, rz, rh, rrot, root, 0xb88b5a);
     });
-    mountGlb('speedway_grandstand_3d.glb', -252, 6.2, 182, 12.5, 0.7, root);
-    mountGlb('speedway_pit_garage_3d.glb', -296, 6.8, 138, 7.2, 1.2, root);
-    mountGlb('speedway_grandstand_3d.glb', 318, 12.5, -135, 12.5, -1.2, root);
-    mountGlb('speedway_pit_garage_3d.glb', 248, 11.2, -218, 7.2, -0.4, root);
+    mountGlb('speedway_grandstand_3d.glb', -252, 6.3, 182, 12.5, 0.7, root);
+    mountGlb('speedway_pit_garage_3d.glb', -296, 6.3, 138, 7.2, 1.2, root);
+    mountGlb('speedway_grandstand_3d.glb', 318, 11.8, -135, 12.5, -1.2, root);
+    mountGlb('speedway_pit_garage_3d.glb', 248, 10.8, -218, 7.2, -0.4, root);
     [[-295, 145], [-260, 185], [-315, 175], [-245, 168], [-275, 125], [-312, 154]].forEach(([px, pz], pi) => {
-      mountGlb('speedway_palm_tree_3d.glb', px, Math.max(0.2, gh(px, pz)), pz, 10.2 + (pi % 3) * 1.1, pi * 0.8, root);
+      mountGlb('speedway_palm_tree_3d.glb', px, 6.3, pz, 10.2 + (pi % 3) * 1.1, pi * 0.8, root);
     });
     addPatrolGlb('vega_marshal_npc.glb', 13, -10, 3.2, 0.55, 1.82, root, 0.4, 0.12);
     addPatrolGlb('torque_tuner_npc.glb', -13, -10, 3.2, 0.50, 1.82, root, 2.1, 0.12);
@@ -1833,8 +1840,8 @@ export function initBlockbusterMaps(ctx) {
     const z2 = new THREE.Group(); z2.name = 'Depth2_FloodedOssuary';
     // Fully closed dark basalt vaulted crypt sphere (ZERO open blue sky gap, ZERO floating ceiling disc!)
     const z2Dome = new THREE.Mesh(
-      new THREE.SphereGeometry(68, 32, 20, 0, Math.PI * 2, 0, Math.PI),
-      new THREE.MeshStandardMaterial({ color: 0x181120, map: vaultStoneTex, normalMap: stoneNorm, roughness: 0.96, side: THREE.BackSide, fog: false })
+      new THREE.SphereGeometry(54, 32, 20, 0, Math.PI * 2, 0, Math.PI),
+      new THREE.MeshBasicMaterial({ color: 0x1e1628, map: vaultStoneTex, side: THREE.BackSide, fog: false })
     );
     z2Dome.position.set(-150, 0, -120);
     z2.add(z2Dome);
@@ -3514,15 +3521,15 @@ export function initBlockbusterMaps(ctx) {
     }
   } catch (_) {}
 
-  // 2) GPU-Instanced Wind-Swaying Grass & Meadow Tuft Carpet (18,000 crossed blades in 1 draw call!)
+  // 2) GPU-Instanced Tapered Organic Wind-Swaying Grass & Meadow Tuft Carpet (12,000 pointed blades in 1 draw call!)
   let gpuGrassBlades = 0;
-  const outdoorGrassWorlds = new Set(['aethergate_frontier', 'zen_sanctuary', 'founders_campus', 'taste_arena', 'chat_sandbox', 'sunset_speedway']);
+  const outdoorGrassWorlds = new Set(['aethergate_frontier', 'zen_sanctuary', 'founders_campus', 'taste_arena', 'chat_sandbox']);
   if (outdoorGrassWorlds.has(worldId)) {
-    const BLADE_N = worldId === 'sunset_speedway' ? 8000 : 18000;
-    const gCol = worldId === 'sunset_speedway' ? 0x6e683e : (worldId === 'zen_sanctuary' ? 0x356436 : (worldId === 'chat_sandbox' ? 0x2f533a : 0x457336));
-    const gTip = worldId === 'sunset_speedway' ? 0xa38e52 : (worldId === 'zen_sanctuary' ? 0x6da352 : 0x7cb342);
-    const bladeGeo = new THREE.PlaneGeometry(0.42, 0.78, 1, 2);
-    bladeGeo.translate(0, 0.39, 0);
+    const BLADE_N = 12000;
+    const gCol = (worldId === 'zen_sanctuary' || worldId === 'chat_sandbox') ? 0x223b26 : 0x263f22;
+    const gTip = (worldId === 'zen_sanctuary' || worldId === 'chat_sandbox') ? 0x3f5e36 : 0x456332;
+    const bladeGeo = new THREE.PlaneGeometry(0.24, 0.42, 1, 2);
+    bladeGeo.translate(0, 0.21, 0);
     const grassMat = new THREE.ShaderMaterial({
       uniforms: {
         uTime: { value: 0 },
@@ -3535,10 +3542,12 @@ export function initBlockbusterMaps(ctx) {
         varying float vTint;
         void main() {
           vH = uv.y;
-          vec4 wp = instanceMatrix * vec4(position, 1.0);
-          float phase = wp.x * 0.14 + wp.z * 0.11;
+          vec3 pos = position;
+          pos.x *= (1.0 - uv.y * 0.92);
+          vec4 wp = instanceMatrix * vec4(pos, 1.0);
+          float phase = wp.x * 0.16 + wp.z * 0.13;
           vTint = fract(sin(wp.x * 12.9898 + wp.z * 78.233) * 43758.5453);
-          float sway = sin(uTime * 2.1 + phase) * 0.18 * vH * vH;
+          float sway = sin(uTime * 2.1 + phase) * 0.14 * vH * vH;
           wp.x += sway;
           wp.z += sway * 0.6;
           gl_Position = projectionMatrix * viewMatrix * wp;
@@ -3550,7 +3559,7 @@ export function initBlockbusterMaps(ctx) {
         varying float vH;
         varying float vTint;
         void main() {
-          vec3 c = mix(uBaseCol * 0.65, uTipCol * (0.85 + vTint * 0.30), smoothstep(0.0, 1.0, vH));
+          vec3 c = mix(uBaseCol * 0.72, uTipCol * (0.86 + vTint * 0.24), smoothstep(0.0, 1.0, vH));
           gl_FragColor = vec4(c, 1.0);
         }
       `,
@@ -3564,22 +3573,28 @@ export function initBlockbusterMaps(ctx) {
     const minR = worldId === 'taste_arena' ? 66 : (worldId === 'chat_sandbox' ? 28 : 22);
     let placed = 0;
     for (let i = 0; i < BLADE_N; i++) {
-      const ang = ((i * 2.3999632) % (Math.PI * 2));
-      const frac = Math.sqrt((i + 0.5) / BLADE_N);
-      const rad = minR + frac * (maxR - minR);
+      const h1 = Math.sin(i * 12.9898 + 1.23) * 43758.5453;
+      const u1 = h1 - Math.floor(h1);
+      const h2 = Math.sin(i * 78.233 + 4.56) * 43758.5453;
+      const u2 = h2 - Math.floor(h2);
+      const ang = u1 * Math.PI * 2;
+      const rad = minR + Math.sqrt(u2) * (maxR - minR);
       const gx = Math.cos(ang) * rad;
       const gz = Math.sin(ang) * rad;
-      if (worldId === 'sunset_speedway' && gx > 165) { gDm.scale.set(0, 0, 0); }
-      else {
-        const gy = gh(gx, gz);
-        if (gy < -0.2) { gDm.scale.set(0, 0, 0); }
-        else {
-          gDm.position.set(gx, gy - 0.04, gz);
-          gDm.rotation.set(0, (i * 1.618) % Math.PI, 0);
-          const sc = 0.75 + ((i * 17) % 10) * 0.09;
-          gDm.scale.set(sc, sc * (0.85 + (i % 5) * 0.14), sc);
-          placed++;
-        }
+      let skip = false;
+      if (worldId === 'chat_sandbox' && Math.hypot(gx - 56, gz + 44) < 30) skip = true;
+      if (worldId === 'taste_arena' && (Math.hypot(gx + 84, gz + 62) < 30 || Math.hypot(gx - 80, gz + 58) < 28)) skip = true;
+      if (worldId === 'aethergate_frontier' && (Math.hypot(gx + 164, gz + 84) < 28 || Math.hypot(gx - 174, gz - 70) < 28 || Math.hypot(gx - 214, gz - 98) < 46)) skip = true;
+      if (worldId === 'founders_campus' && (Math.hypot(gx - 160, gz + 110) < 38 || Math.hypot(gx + 150, gz + 130) < 38 || gx > 165)) skip = true;
+      const gy = skip ? -10 : gh(gx, gz);
+      if (skip || gy < -0.1) {
+        gDm.scale.set(0, 0, 0);
+      } else {
+        gDm.position.set(gx, gy - 0.03, gz);
+        gDm.rotation.set(0, (i * 1.618) % Math.PI, 0);
+        const sc = 0.72 + ((i * 17) % 10) * 0.06;
+        gDm.scale.set(sc, sc * (0.80 + (i % 5) * 0.12), sc);
+        placed++;
       }
       gDm.updateMatrix();
       grassInst.setMatrixAt(i, gDm.matrix);
@@ -3593,9 +3608,10 @@ export function initBlockbusterMaps(ctx) {
   // 3) Cascaded Shadow Rig (player-tracking crisp 2048x2048 directional shadow frustum)
   let csmShadowsActive = false;
   try {
-    if (renderer && renderer.shadowMap) {
-      renderer.shadowMap.enabled = true;
-      renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    const _ren = renderer || (window.__cereGauntlet && window.__cereGauntlet.renderer);
+    if (_ren && _ren.shadowMap) {
+      _ren.shadowMap.enabled = true;
+      _ren.shadowMap.type = THREE.PCFSoftShadowMap;
       const csmSun = new THREE.DirectionalLight(
         worldId === 'sunset_speedway' ? 0xffb86c : (worldId === 'neon_harbor' ? 0x67e8f9 : (worldId === 'sunken_catacombs' ? 0xff9238 : 0xfff5dc)),
         worldId === 'sunken_catacombs' || worldId === 'neon_harbor' ? 1.15 : 1.55
@@ -3622,12 +3638,12 @@ export function initBlockbusterMaps(ctx) {
     }
   } catch (_) {}
 
-  // 4) GPU-Instanced Living Animated Spectator/Citizen Crowd (64 cheering Taste Arena spectators + ambient crowds in 1 draw call!)
+  // 4) GPU-Instanced Living Animated Spectator/Citizen Crowd (96 visible ringside + amphitheater cheering spectators in 1 draw call!)
   let vatCrowdCount = 0;
   if (worldId === 'taste_arena' || worldId === 'sunset_speedway') {
-    const CROWD_N = 64;
-    const torsoGeo = typeof THREE.CapsuleGeometry === 'function' ? new THREE.CapsuleGeometry(0.24, 0.72, 4, 8) : new THREE.CylinderGeometry(0.22, 0.28, 1.15, 8);
-    const crowdMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.72 });
+    const CROWD_N = worldId === 'taste_arena' ? 96 : 64;
+    const torsoGeo = typeof THREE.CapsuleGeometry === 'function' ? new THREE.CapsuleGeometry(0.32, 0.95, 4, 8) : new THREE.CylinderGeometry(0.28, 0.34, 1.45, 8);
+    const crowdMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.68 });
     const crowdInst = new THREE.InstancedMesh(torsoGeo, crowdMat, CROWD_N);
     crowdInst.name = 'CereWorld_VATCrowd';
     const cDm = new THREE.Object3D();
@@ -3636,18 +3652,28 @@ export function initBlockbusterMaps(ctx) {
     for (let i = 0; i < CROWD_N; i++) {
       let cx = 0, cy = 0, cz = 0, rot = 0;
       if (worldId === 'taste_arena') {
-        const tier = i % 4;
-        const ang = (i / CROWD_N) * Math.PI * 2 + tier * 0.17;
-        const r = 34.5 + tier * 8.2;
-        cx = Math.cos(ang) * r; cz = Math.sin(ang) * r;
-        cy = 3.5 + tier * 3.1;
-        rot = -ang + Math.PI / 2;
+        if (i < 32) {
+          // 32 ringside spectators clustered right around the tasting ring & stalls (clearly visible in Hero & Motion panels!)
+          const ang = (i / 32) * Math.PI * 2 + 0.12;
+          const r = 16.5 + (i % 3) * 2.2;
+          cx = Math.cos(ang) * r; cz = Math.sin(ang) * r;
+          cy = 0.85;
+          rot = -ang + Math.PI / 2;
+        } else {
+          const j = i - 32;
+          const tier = j % 4;
+          const ang = (j / 64) * Math.PI * 2 + tier * 0.17;
+          const r = 34.5 + tier * 8.2;
+          cx = Math.cos(ang) * r; cz = Math.sin(ang) * r;
+          cy = 3.6 + tier * 3.1;
+          rot = -ang + Math.PI / 2;
+        }
       } else {
         const row = i % 4;
         const idx = Math.floor(i / 4);
         cx = 16.5 + row * 1.4;
         cz = -32 + idx * 4.0;
-        cy = 2.4 + row * 1.15;
+        cy = 2.5 + row * 1.15;
         rot = -Math.PI / 2;
       }
       basePos.push([cx, cy, cz, rot, 0.8 + (i % 5) * 0.15]);
