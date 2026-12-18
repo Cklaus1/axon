@@ -873,6 +873,8 @@ function _makeFresnelWaterMat(THREE, deepHex, skyHex, specHex, opacity) {
       uSky:  { value: new THREE.Color(skyHex) },
       uSpec: { value: new THREE.Color(specHex) },
       uAlpha: { value: opacity !== undefined ? opacity : 0.92 },
+      uEnvMap: { value: null },
+      uHasEnv: { value: 0.0 },
     },
     vertexShader: `
       varying vec3 vWorldPos;
@@ -890,6 +892,8 @@ function _makeFresnelWaterMat(THREE, deepHex, skyHex, specHex, opacity) {
       uniform vec3 uSky;
       uniform vec3 uSpec;
       uniform float uAlpha;
+      uniform sampler2D uEnvMap;
+      uniform float uHasEnv;
       varying vec3 vWorldPos;
       varying vec2 vUv;
       void main() {
@@ -924,7 +928,11 @@ function _makeFresnelWaterMat(THREE, deepHex, skyHex, specHex, opacity) {
         float foamWave = smoothstep(0.32, 0.85, sin(p.x * 0.22 + uTime * 1.4) * cos(p.y * 0.20 - uTime * 1.1) * 0.5 + 0.5);
         float foam = smoothstep(0.55, 1.0, shoreProx) * foamWave * 0.72 * distFade;
         vec3 shallowTint = mix(uDeep, uDeep * 1.45 + vec3(0.08, 0.26, 0.28) * beerAbsorb, clamp(shoreProx * 0.80 + 0.15, 0.0, 1.0));
-        vec3 col = clamp(mix(shallowTint, uSky, clamp(fresnel * 0.86 + 0.14, 0.0, 1.0)) + uSpec * (spec * 1.18 + caustic) + vec3(0.94, 0.97, 1.0) * foam, vec3(0.0), vec3(2.8));
+        vec3 refl = reflect(-viewDir, n);
+        vec2 envUv = vec2(atan(refl.z, refl.x) / 6.2831853 + 0.5, clamp(asin(clamp(refl.y, -1.0, 1.0)) / 3.1415926 + 0.5, 0.04, 0.96));
+        vec3 envCol = uHasEnv > 0.5 ? texture2D(uEnvMap, envUv).rgb * 1.15 : uSky;
+        vec3 skyRefl = mix(uSky, envCol, 0.72);
+        vec3 col = clamp(mix(shallowTint, skyRefl, clamp(fresnel * 0.86 + 0.14, 0.0, 1.0)) + uSpec * (spec * 1.18 + caustic) + vec3(0.94, 0.97, 1.0) * foam, vec3(0.0), vec3(2.8));
         gl_FragColor = vec4(col, clamp(uAlpha * smoothstep(0.0, 0.05, min(edgeDist * 2.2, radEdge) + 0.02), 0.35, 1.0));
       }
     `,
@@ -963,6 +971,15 @@ export function initBlockbusterMaps(ctx) {
   aoDiscGeo.rotateX(-Math.PI / 2);
   const aoDiscMat = new THREE.MeshBasicMaterial({ map: aoDiscTex, transparent: true, opacity: 0.42, depthWrite: false });
   const fresnelWaterMats = [];
+  const _bindFresnelEnv = (tex) => {
+    for (let i = 0; i < fresnelWaterMats.length; i++) {
+      const wm = fresnelWaterMats[i];
+      if (wm && wm.uniforms && wm.uniforms.uEnvMap && wm.uniforms.uHasEnv) {
+        wm.uniforms.uEnvMap.value = tex;
+        wm.uniforms.uHasEnv.value = 1.0;
+      }
+    }
+  };
   let animatedEntityCount = 0;
   let diegeticSignCount = 0;
 
@@ -1698,6 +1715,7 @@ export function initBlockbusterMaps(ctx) {
       const _rainM = new THREE.Matrix4();
       const _rainQ = new THREE.Quaternion();
       const _rainS = new THREE.Vector3(1, 1, 1);
+      const _rainP = new THREE.Vector3();
       for (let i = 0; i < 180; i++) {
         const rx = (Math.random() * 48) - 24;
         const rz = (Math.random() * 40) - 28;
@@ -1711,10 +1729,10 @@ export function initBlockbusterMaps(ctx) {
       animatedCallbacks.push((dt) => {
         for (let i = 0; i < 180; i++) {
           _rainMesh.getMatrixAt(i, _rainM);
-          const p = new THREE.Vector3(); _rainM.decompose(p, _rainQ, _rainS);
-          p.y -= dt * 8;
-          if (p.y < -2) { p.x = (Math.random() * 48) - 24; p.z = (Math.random() * 40) - 28; p.y = 16; }
-          _rainM.compose(p, _rainQ, _rainS);
+          _rainM.decompose(_rainP, _rainQ, _rainS);
+          _rainP.y -= dt * 8;
+          if (_rainP.y < -2) { _rainP.x = (Math.random() * 48) - 24; _rainP.z = (Math.random() * 40) - 28; _rainP.y = 16; }
+          _rainM.compose(_rainP, _rainQ, _rainS);
           _rainMesh.setMatrixAt(i, _rainM);
         }
         _rainMesh.instanceMatrix.needsUpdate = true;
@@ -3444,6 +3462,7 @@ export function initBlockbusterMaps(ctx) {
     if (typeof _prevSeasonFn === 'function' && !_prevSeasonFn.__skyHooked) {
       let _seasonLanternGroup = null;
       let _seasonLanternMat = null;
+      let _seasonLanternGlowMat = null;
       let _seasonFestLight = null;
       const _wrappedSeason = (hid) => {
         const res = _prevSeasonFn(hid);
@@ -3492,8 +3511,10 @@ export function initBlockbusterMaps(ctx) {
               rimB.position.set(px, py - 0.27, pz);
               _seasonLanternGroup.add(core); _seasonLanternGroup.add(rim); _seasonLanternGroup.add(rimB);
               if (_glowTex && THREE.Sprite) {
-                const sm = new THREE.SpriteMaterial({ map: _glowTex, color: lanC, transparent: true, opacity: 0.38, blending: THREE.AdditiveBlending, depthWrite: false });
-                const sp = new THREE.Sprite(sm); sp.scale.set(1.5, 1.5, 1); sp.position.set(px, py, pz);
+                if (!_seasonLanternGlowMat) {
+                  _seasonLanternGlowMat = new THREE.SpriteMaterial({ map: _glowTex, color: lanC, transparent: true, opacity: 0.38, blending: THREE.AdditiveBlending, depthWrite: false });
+                }
+                const sp = new THREE.Sprite(_seasonLanternGlowMat); sp.scale.set(1.5, 1.5, 1); sp.position.set(px, py, pz);
                 _seasonLanternGroup.add(sp);
               }
             }
@@ -3503,6 +3524,7 @@ export function initBlockbusterMaps(ctx) {
             root.add(_seasonLanternGroup);
           } else {
             if (_seasonLanternMat) { _seasonLanternMat.color.setHex(lanC); _seasonLanternMat.emissive.setHex(lanC); }
+            if (_seasonLanternGlowMat) { _seasonLanternGlowMat.color.setHex(lanC); }
             if (_seasonFestLight) _seasonFestLight.color.setHex(lanC);
           }
         }
@@ -4078,6 +4100,7 @@ export function initBlockbusterMaps(ctx) {
           scene.environment = pm1.fromEquirectangular(panoTex).texture;
           pm1.dispose();
           if (window.__cereIblProbes) window.__cereIblProbes.hdriPanoLoaded = true;
+          try { _bindFresnelEnv(panoTex); } catch (_) {}
         } catch (_) {}
       });
     }
@@ -4230,17 +4253,22 @@ export function initBlockbusterMaps(ctx) {
         : { col: 'pbr_detail_cobble_moss.jpg', h: 'pbr_pom_cobble_height.jpg', scale: 0.042 });
     const pomColTex = _loadPbr(pomSet.col, 8, 8, true);
     const pomHTex = _loadPbr(pomSet.h, 8, 8, false);
+    const giLightTex = texLoader.load('/v1/media/files/lightmap_gi_' + worldId + '.jpg');
+    giLightTex.colorSpace = THREE.SRGBColorSpace;
     const pomMat = new THREE.ShaderMaterial({
       uniforms: {
         uColorMap: { value: pomColTex },
         uHeightMap: { value: pomHTex },
         uHeightScale: { value: pomSet.scale },
         uLightDir: { value: new THREE.Vector3(0.45, 0.72, -0.52).normalize() },
+        uLightMap: { value: giLightTex },
       },
       vertexShader: `
         varying vec2 vUv;
         varying vec3 vWorldPos;
+        varying vec2 vBaseUv;
         void main() {
+          vBaseUv = uv;
           vUv = uv * 8.0;
           vec4 wp = modelMatrix * vec4(position, 1.0);
           vWorldPos = wp.xyz;
@@ -4250,9 +4278,11 @@ export function initBlockbusterMaps(ctx) {
       fragmentShader: `
         uniform sampler2D uColorMap;
         uniform sampler2D uHeightMap;
+        uniform sampler2D uLightMap;
         uniform float uHeightScale;
         uniform vec3 uLightDir;
         varying vec2 vUv;
+        varying vec2 vBaseUv;
         varying vec3 vWorldPos;
         void main() {
           vec3 V = normalize(cameraPosition - vWorldPos);
@@ -4276,6 +4306,7 @@ export function initBlockbusterMaps(ctx) {
           float diff = clamp(dot(N, uLightDir) * 0.65 + 0.45, 0.25, 1.15);
           float ao = mix(0.62, 1.0, curH);
           vec3 albedo = texture2D(uColorMap, curUv).rgb * diff * ao;
+          albedo *= mix(vec3(0.86), texture2D(uLightMap, vBaseUv).rgb * 1.42, 0.52);
           float rMask = 1.0 - smoothstep(0.68, 0.98, length((vUv / 8.0 - vec2(0.5)) * 2.0));
           if (rMask < 0.02) discard;
           gl_FragColor = vec4(albedo, rMask * 0.92);
