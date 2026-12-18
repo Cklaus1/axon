@@ -10518,6 +10518,8 @@ _MEDIA_MIME = {
     ".wasm": "application/wasm",
     ".json": "application/json",
     ".webm": "video/webm",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
 }
 
 
@@ -10555,7 +10557,7 @@ def _render_media_player_html(filename: str) -> bytes:
     ext = Path(filename).suffix.lower()
     if ext in (".mp4", ".mpg"):
         body = f"<video controls autoplay loop playsinline style='max-width:95vw;max-height:80vh' src='/v1/media/files/{esc}'></video>"
-    elif ext == ".png":
+    elif ext in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
         body = (
             f"<img src='/v1/media/files/{esc}' alt='{esc}' style='max-width:95vw;max-height:80vh'>"
             f"<div><a href='/v1/media/files/{esc}' download>Download</a></div>"
@@ -10569,6 +10571,157 @@ def _render_media_player_html(filename: str) -> bytes:
         "</head><body>" + body + "</body></html>"
     )
     return page.encode("utf-8")
+
+
+_VIEWER_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+
+
+def _render_media_viewer_html(
+    img: str | None = None,
+    before: str | None = None,
+    after: str | None = None,
+    title: str = "",
+    recent_images: tuple[str, ...] = (),
+) -> bytes:
+    """Return a self-contained dark-mode interactive image viewer page.
+
+    Supports three modes:
+    a) Before/After draggable split-screen slider (when both `before` and `after` are set).
+    b) Full-screen zoomable single image viewer (when `img` is set).
+    c) Clickable thumbnail gallery of recent images with auto-paired before/after compare links.
+    """
+    import html as _html
+    from urllib.parse import quote as _q
+    esc = lambda s: _html.escape(str(s), quote=True)
+    files = lambda s: _q(str(s), safe="")
+
+    css = (
+        "*,*::before,*::after{box-sizing:border-box}"
+        "body{margin:0;background:#0a0c12;color:#e2e4ea;font-family:system-ui,sans-serif;"
+        "min-height:100vh;display:flex;flex-direction:column;align-items:center}"
+        "h1{font-size:1.15rem;font-weight:600;margin:14px 0 6px;letter-spacing:.02em}"
+        ".toolbar{display:flex;gap:6px;margin:8px 0 10px;flex-wrap:wrap;justify-content:center}"
+        ".btn{background:#1a1f2e;color:#c8cad0;border:1px solid #2a3040;border-radius:6px;"
+        "padding:5px 13px;cursor:pointer;font-size:.82rem;transition:background .15s}"
+        ".btn:hover{background:#252d3e}"
+        ".btn.active{background:#1d3a5c;border-color:#3b82f6;color:#93c5fd}"
+        "a{color:#60a5fa;text-decoration:none}"
+        ".dl{display:inline-block;margin:8px 0}"
+        ".gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));"
+        "gap:12px;padding:12px;width:100%;max-width:1100px}"
+        ".card{background:#12151e;border:1px solid #1e2233;border-radius:8px;overflow:hidden;"
+        "display:flex;flex-direction:column;align-items:center;padding:8px}"
+        ".card img{width:100%;height:120px;object-fit:cover;border-radius:4px}"
+        ".card .name{font-size:.72rem;margin-top:4px;word-break:break-all;text-align:center;color:#8b8fa3}"
+        ".compare-links{margin-top:4px;display:flex;gap:6px;flex-wrap:wrap;justify-content:center}"
+        ".compare-links a{font-size:.72rem;color:#fde047;font-weight:600}"
+        "#slider{position:relative;max-width:95vw;max-height:80vh;overflow:hidden;border-radius:8px;"
+        "cursor:ew-resize;user-select:none;display:inline-block;border:1px solid #2a3040}"
+        "#slider img{display:block;max-width:95vw;max-height:80vh;pointer-events:none}"
+        "#slider .after-wrap{position:absolute;top:0;left:0;height:100%;overflow:hidden}"
+        "#slider .after-wrap img{max-width:none;max-height:none;height:100%;width:auto}"
+        "#slider .divider{position:absolute;top:0;width:3px;height:100%;background:#fbbf24;box-shadow:0 0 10px rgba(0,0,0,.8);z-index:2;pointer-events:none}"
+        "#slider .tag{position:absolute;top:10px;padding:4px 10px;border-radius:999px;font-size:.74rem;font-weight:700;z-index:3;pointer-events:none}"
+        "#slider .tag.b{left:10px;background:rgba(127,29,29,.85);color:#fecaca}"
+        "#slider .tag.a{right:10px;background:rgba(20,83,45,.85);color:#bbf7d0}"
+        "#viewer-img{max-width:95vw;max-height:80vh;cursor:zoom-in;display:block;margin:0 auto;border-radius:6px}"
+        "#viewer-img.native{cursor:zoom-out;max-width:none;max-height:none}"
+    )
+    base_js = (
+        "(function(){"
+        "var s=document.getElementById('slider');"
+        "if(s){"
+        "var aw=s.querySelector('.after-wrap'),dv=s.querySelector('.divider'),sb=document.getElementById('sidebyside'),drag=false;"
+        "function setPct(p){p=Math.max(0,Math.min(1,p));var r=s.getBoundingClientRect();"
+        "var w=r.width*p;aw.style.width=w+'px';dv.style.left=(w-1.5)+'px';}"
+        "function mv(x){var r=s.getBoundingClientRect();if(r.width>0)setPct((x-r.left)/r.width);}"
+        "s.addEventListener('mousedown',function(e){drag=true;mv(e.clientX);e.preventDefault();});"
+        "s.addEventListener('touchstart',function(e){drag=true;mv(e.touches[0].clientX);},{passive:true});"
+        "document.addEventListener('mousemove',function(e){if(drag)mv(e.clientX);});"
+        "document.addEventListener('touchmove',function(e){if(drag)mv(e.touches[0].clientX);},{passive:true});"
+        "document.addEventListener('mouseup',function(){drag=false;});"
+        "document.addEventListener('touchend',function(){drag=false;});"
+        "function setMode(m){"
+        "document.querySelectorAll('.mode-btn').forEach(function(b){b.classList.toggle('active',b.dataset.mode===m);});"
+        "if(m==='sidebyside'){s.style.display='none';if(sb)sb.style.display='flex';return;}"
+        "s.style.display='inline-block';if(sb)sb.style.display='none';"
+        "if(m==='before')setPct(1.0);else if(m==='after')setPct(0.0);else setPct(0.5);}"
+        "document.querySelectorAll('.mode-btn').forEach(function(b){b.addEventListener('click',function(){setMode(b.dataset.mode);});});"
+        "window.addEventListener('resize',function(){setPct(0.5);});"
+        "}"
+        "var img=document.getElementById('viewer-img');"
+        "if(img){img.addEventListener('click',function(){img.classList.toggle('native');});}"
+        "})()"
+    )
+
+    parts: list[str] = []
+    parts.append(
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>{esc(title or 'CereWorld Media Viewer')}</title>"
+        f"<style>{css}</style></head><body>"
+    )
+    parts.append(f"<h1>{esc(title or 'CereWorld Media Viewer')}</h1>")
+
+    # ---- Mode A: before/after slider ----
+    if before and after:
+        parts.append(
+            "<div class='toolbar'>"
+            "<a class='btn' href='/v1/media/viewer'>&larr; Gallery</a>"
+            "<button class='btn mode-btn' data-mode='before'>Before</button>"
+            "<button class='btn mode-btn active' data-mode='split'>50 / 50</button>"
+            "<button class='btn mode-btn' data-mode='after'>After</button>"
+            "<button class='btn mode-btn' data-mode='sidebyside'>Side-by-Side</button>"
+            "</div>"
+            "<div id='slider'>"
+            "<span class='tag b'>BEFORE</span><span class='tag a'>AFTER</span>"
+            f"<img src='/v1/media/files/{files(after)}' alt='{esc(after)}'>"
+            f"<div class='after-wrap' style='width:50%'><img src='/v1/media/files/{files(before)}' alt='{esc(before)}'></div>"
+            "<div class='divider' style='left:50%'></div></div>"
+            "<div id='sidebyside' style='display:none;gap:12px;justify-content:center;flex-wrap:wrap;padding:8px'>"
+            f"<img src='/v1/media/files/{files(before)}' alt='{esc(before)}' style='max-width:46vw;max-height:80vh;border-radius:6px'>"
+            f"<img src='/v1/media/files/{files(after)}' alt='{esc(after)}' style='max-width:46vw;max-height:80vh;border-radius:6px'>"
+            "</div>"
+        )
+    # ---- Mode B: single zoomable viewer ----
+    elif img:
+        parts.append(
+            "<div class='toolbar'>"
+            "<a class='btn' href='/v1/media/viewer'>&larr; Gallery</a>"
+            f"<a class='btn' href='/v1/media/files/{files(img)}' download>Download</a>"
+            "</div>"
+            f"<img id='viewer-img' src='/v1/media/files/{files(img)}' alt='{esc(img)}' title='Click to toggle 1:1 native zoom'>"
+        )
+    # ---- Mode C: gallery ----
+    elif recent_images:
+        recent_set = set(recent_images)
+        parts.append("<div class='gallery'>")
+        for name in recent_images:
+            parts.append(
+                "<div class='card'>"
+                f"<a href='/v1/media/viewer?img={files(name)}'><img src='/v1/media/files/{files(name)}' alt='{esc(name)}' loading='lazy'></a>"
+                f"<div class='name'>{esc(name)}</div>"
+                "<div class='compare-links'>"
+            )
+            pair_b, pair_a = None, None
+            if name.startswith("preview_before_"):
+                cand_a = "preview_after_" + name[len("preview_before_"):]
+                if cand_a in recent_set or _resolve_safe_media_file(cand_a):
+                    pair_b, pair_a = name, cand_a
+            elif name.startswith("preview_after_"):
+                cand_b = "preview_before_" + name[len("preview_after_"):]
+                if cand_b in recent_set or _resolve_safe_media_file(cand_b):
+                    pair_b, pair_a = cand_b, name
+            if pair_b and pair_a:
+                label = Path(pair_a[len("preview_after_"):]).stem.replace("_", " ").title()
+                parts.append(
+                    f"<a href='/v1/media/viewer?before={files(pair_b)}&amp;after={files(pair_a)}&amp;title={files(label)}'>&#x25b6; Compare Slider</a>"
+                )
+            parts.append("</div></div>")
+        parts.append("</div>")
+
+    parts.append(f"<script>{base_js}</script></body></html>")
+    return "".join(parts).encode("utf-8")
 
 
 def make_handler(engine: FusenRouterEngine):
@@ -10815,6 +10968,52 @@ def make_handler(engine: FusenRouterEngine):
                     **({"live_fleet_probe": live_probe} if live_probe is not None else {}),
                 }
                 self._send(200 if adapter_ok else 503, "application/json", json.dumps(payload, indent=2).encode("utf-8"))
+            elif self.path == "/v1/media/viewer" or self.path.startswith("/v1/media/viewer?"):
+                _split = urllib.parse.urlsplit(self.path)
+                _qs = urllib.parse.parse_qs(_split.query)
+                _img = _qs.get("img", [None])[0]
+                _before = _qs.get("before", [None])[0]
+                _after = _qs.get("after", [None])[0]
+                _title = _qs.get("title", [""])[0]
+
+                def _validate_viewer_image(name: str | None) -> str | None:
+                    if name is None:
+                        return None
+                    resolved = _resolve_safe_media_file(name)
+                    if resolved is None or resolved.suffix.lower() not in _VIEWER_IMAGE_EXTS:
+                        return None
+                    return name
+
+                _v_img = _validate_viewer_image(_img)
+                _v_before = _validate_viewer_image(_before)
+                _v_after = _validate_viewer_image(_after)
+                if (_img is not None and _v_img is None) or (_before is not None and _v_before is None) or (_after is not None and _v_after is None):
+                    self._send(404, "application/json", b'{"error":"not found"}')
+                    return
+
+                _media_dir = Path(os.environ.get("FUSEN_MEDIA_DIR", "/var/lib/axon-forge/media"))
+                _recent: list[str] = []
+                try:
+                    _candidates: list[tuple[float, str]] = []
+                    for _p in _media_dir.iterdir():
+                        if _p.is_file() and _p.suffix.lower() in _VIEWER_IMAGE_EXTS:
+                            try:
+                                _candidates.append((_p.stat().st_mtime, _p.name))
+                            except OSError:
+                                pass
+                    _candidates.sort(key=lambda t: (0 if t[1].startswith("preview_") else 1, -t[0]))
+                    _recent = [t[1] for t in _candidates[:48]]
+                except OSError:
+                    pass
+
+                _html = _render_media_viewer_html(
+                    img=_v_img,
+                    before=_v_before,
+                    after=_v_after,
+                    title=_title,
+                    recent_images=tuple(_recent),
+                )
+                self._send(200, "text/html; charset=utf-8", _html)
             elif self.path.startswith("/v1/media/files/") or self.path.startswith("/v1/media/file/"):
                 _prefix = "/v1/media/files/" if self.path.startswith("/v1/media/files/") else "/v1/media/file/"
                 filename = urllib.parse.unquote(self.path[len(_prefix):].split("?", 1)[0])
