@@ -179,6 +179,8 @@ fn main() -> ExitCode {
                 "ledger.get_artifact",
                 "ledger.harvest_clean",
                 "session.status",
+                "hw.probe",
+                "hw.plan",
             ],
         };
         println!("{}", serde_json::to_string_pretty(&receipt).unwrap());

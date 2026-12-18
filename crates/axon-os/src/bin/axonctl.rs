@@ -22,7 +22,9 @@ fn usage() {
            route decide <model_id> <model_rev> <task_class> <epoch> <conf>\n\
            route calibration <model_id> <model_rev> <task_class> <epoch>\n\
            silicon verify <path_or_inline_src>\n\
-           silicon repair <path_or_inline_src> [max_steps]"
+           silicon repair <path_or_inline_src> [max_steps]\n\
+           hw probe\n\
+           hw plan [--standalone]"
     );
 }
 
@@ -238,6 +240,24 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
                     ))
                 }
                 other => Err(format!("unknown silicon subcommand `{other}`")),
+            }
+        }
+        "hw" => {
+            if cmd.len() < 2 {
+                return Err("hw requires subcommand: probe|plan".into());
+            }
+            match cmd[1].as_str() {
+                "probe" => Ok(("hw.probe".into(), serde_json::json!({}))),
+                "plan" => {
+                    let standalone = cmd.get(2).map(|s| s.as_str()) == Some("--standalone")
+                        || cmd.contains(&"--standalone".to_string());
+                    let mut obj = serde_json::json!({});
+                    if standalone {
+                        obj["standalone"] = serde_json::Value::Bool(true);
+                    }
+                    Ok(("hw.plan".into(), obj))
+                }
+                other => Err(format!("unknown hw subcommand `{other}`")),
             }
         }
         other => Err(format!("unknown command `{other}`")),

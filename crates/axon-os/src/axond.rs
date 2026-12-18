@@ -255,8 +255,32 @@ impl AxondState {
             "microvm.pool_status" => self.rpc_microvm_pool_status(sid),
             "world.ephemeral_run" => self.rpc_world_ephemeral_run(sid, &req.params),
             "rsi.run_candidate" => self.rpc_rsi_run_candidate(sid, &req.params),
+            "hw.probe" => self.rpc_hw_probe(sid),
+            "hw.plan" => self.rpc_hw_plan(sid, &req.params),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
+    }
+
+    /// `hw.probe` — strictly read-only `/sys/bus/{pci,usb,hid,acpi}/devices/*/modalias` probe.
+    fn rpc_hw_probe(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let devices = crate::hw_drivers::probe_live_devices();
+        Ok(serde_json::json!({
+            "device_count": devices.len(),
+            "devices": devices,
+        }))
+    }
+
+    /// `hw.plan` — read-only content-addressed hardware driver, firmware, GPU ICD, and
+    /// A/B `hw-freeze` manifest planner (never mutates `/sys` or invokes `modprobe`).
+    fn rpc_hw_plan(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let standalone = params
+            .get("standalone")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let plan = crate::hw_drivers::plan_live_host(standalone);
+        serde_json::to_value(&plan).map_err(|e| e.to_string())
     }
 
     fn rpc_world_fork(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
