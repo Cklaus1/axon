@@ -37,6 +37,9 @@ enum Commands {
         machine: Option<String>,
         #[arg(long)]
         post_isel: bool,
+        /// Emit structured Zerolang-style JSON repair contract with handles and suggested IrPatches
+        #[arg(long)]
+        repair_contract: bool,
     },
     /// Compile & emit a verified `.metal`/`.json` module for `x86_64`, `gfx1151`, `sm_120`, or `sm_100a`
     Emit {
@@ -160,6 +163,33 @@ enum Commands {
         #[arg(long)]
         constant_time: bool,
     },
+    /// Query handle-addressed SSA-DAG nodes in a `.metal` or `axon.metal.ir/1` `.json` module
+    Query {
+        input: PathBuf,
+        #[arg(long)]
+        kernel: Option<String>,
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long)]
+        op: Option<String>,
+    },
+    /// Transactionally apply one or more `IrPatch` JSON edits with optional `--expect-sha256` & V1–V15 gate
+    Patch {
+        input: PathBuf,
+        /// Path to JSON file containing a single `IrPatch` or array `Vec<IrPatch>`
+        #[arg(long)]
+        patch_json: PathBuf,
+        #[arg(long)]
+        expect_sha256: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        no_verify: bool,
+    },
+    /// Run independent post-emission x86-64 machine-code byte & CFI boundary verifier on a binary or `.hex` file
+    VerifyBytes {
+        input: PathBuf,
+    },
     /// Run end-to-end self-test across x86_64 JIT+ABBA, gfx1151 V10 KFD blob, and sm_120/sm_100a
     SelfTest,
 }
@@ -253,12 +283,77 @@ fn source_unit_to_poly(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.cmd {
-        Commands::Verify { input, machine, post_isel } => {
+        Commands::Verify { input, machine, post_isel, repair_contract } => {
             let m = load_metal_module(&input)?;
             let mf = machine.as_deref().and_then(MachineFile::from_preset);
-            let rep = verify_module(&m, mf.as_ref(), post_isel);
+            if repair_contract {
+                let rep = axon_metal::agent_graph::build_repair_contract_report(&m, mf.as_ref(), post_isel);
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                if !rep.passed {
+                    std::process::exit(1);
+                }
+            } else {
+                let rep = verify_module(&m, mf.as_ref(), post_isel);
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                if !rep.passed {
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::Query { input, kernel, node, op } => {
+            let m = load_metal_module(&input)?;
+            let res = axon_metal::agent_graph::query_module_graph(
+                &m,
+                kernel.as_deref(),
+                node.as_deref(),
+                op.as_deref(),
+            );
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Patch { input, patch_json, expect_sha256, output, no_verify } => {
+            let mut m = load_metal_module(&input)?;
+            let raw_patch = fs::read_to_string(&patch_json)?;
+            let patches: Vec<axon_metal::ir::IrPatch> =
+                if let Ok(list) = serde_json::from_str::<Vec<axon_metal::ir::IrPatch>>(&raw_patch) {
+                    list
+                } else {
+                    vec![serde_json::from_str::<axon_metal::ir::IrPatch>(&raw_patch)?]
+                };
+            let res = axon_metal::agent_graph::apply_checked_patch_batch(
+                &mut m,
+                &patches,
+                expect_sha256.as_deref(),
+                None,
+                !no_verify,
+            );
+            if res.committed {
+                if let Some(out) = output {
+                    fs::write(&out, serde_json::to_string_pretty(&m)?)?;
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            if !res.ok {
+                std::process::exit(1);
+            }
+        }
+        Commands::VerifyBytes { input } => {
+            let raw = fs::read(&input)?;
+            let code_bytes: Vec<u8> = if input.extension().and_then(|e| e.to_str()) == Some("hex") {
+                let s = String::from_utf8_lossy(&raw);
+                let hex_only: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+                if hex_only.len() % 2 != 0 {
+                    return Err("odd number of hex digits in .hex file".into());
+                }
+                (0..hex_only.len())
+                    .step_by(2)
+                    .map(|idx| u8::from_str_radix(&hex_only[idx..idx + 2], 16))
+                    .collect::<Result<Vec<u8>, _>>()?
+            } else {
+                raw
+            };
+            let rep = axon_metal::agent_graph::verify_x86_64_machine_code(&code_bytes);
             println!("{}", serde_json::to_string_pretty(&rep)?);
-            if !rep.passed {
+            if !rep.ok {
                 std::process::exit(1);
             }
         }
@@ -273,6 +368,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match tgt {
                 TargetArch::X86_64 => {
                     let em = emit_metal_x86_64(&m, mf.as_ref())?;
+                    let byte_verify = axon_metal::agent_graph::verify_x86_64_machine_code(&em.artifact.code);
                     if let Some(out) = output {
                         fs::write(&out, &em.artifact.code)?;
                     }
@@ -283,6 +379,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "binary_sha256": em.binary_sha256,
                         "compile_us": em.artifact.compile_us,
                         "external_tools_invoked": em.artifact.external_tools_invoked,
+                        "x86_byte_verify": byte_verify,
                     });
                     println!("{}", serde_json::to_string_pretty(&summary)?);
                 }

@@ -6,6 +6,7 @@
 //!   - Phase 3: Zero-LLVM Multi-Target Emitters (`emit.rs`: `x86_64`, `gfx1151`, `sm_120`, `sm_100a`)
 //!   - Phase 4: Helion heuristics, RSI DAG mutators, `refines` `WrongAcc==0` + ABBA gate (`rsi.rs`)
 
+pub mod agent_graph;
 pub mod emit;
 pub mod error;
 pub mod evolve;
