@@ -520,9 +520,9 @@ export function initBlockbusterMaps(ctx) {
       const pierInst = new THREE.InstancedMesh(pierGeo, pierMat, pierPositions.length);
       const dm = new THREE.Object3D();
       pierPositions.forEach(({ p, tan }, idx) => {
-        dm.position.set(p.x, p.y * 0.5 - 1.5, p.z);
+        dm.position.set(p.x, p.y * 0.5 - 2.0, p.z);
         dm.rotation.set(0, Math.atan2(tan.x, tan.z), 0);
-        dm.scale.set(1, p.y + 3.2, 1);
+        dm.scale.set(1, Math.max(0.5, p.y + 2.6), 1);
         dm.updateMatrix();
         pierInst.setMatrixAt(idx, dm.matrix);
       });
@@ -530,11 +530,9 @@ export function initBlockbusterMaps(ctx) {
       root.add(pierInst);
     }
 
-    // Golden-Hour Pacific Ocean plane sweeping around the eastern & southern coastal cliffs
-    const oceanMat = new THREE.MeshStandardMaterial({
-      color: 0x0c4a6e, emissive: 0x1e3a5f, emissiveIntensity: 0.25,
-      roughness: 0.14, metalness: 0.72,
-    });
+    // Golden-Hour Fresnel Pacific Ocean plane sweeping around the eastern & southern coastal cliffs
+    const oceanMat = _makeFresnelWaterMat(THREE, 0x093556, 0xd97706, 0xfef08a, 0.96);
+    fresnelWaterMats.push(oceanMat);
     const ocean = new THREE.Mesh(new THREE.PlaneGeometry(1800, 1400), oceanMat);
     ocean.rotation.x = -Math.PI / 2;
     ocean.position.set(520, -2.4, 260);
@@ -569,10 +567,17 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('speedway_grandstand_3d.glb', 19, 0.1, 18, 12.5, -Math.PI / 2, root);
     mountGlb('speedway_pit_garage_3d.glb', -19, 0.1, -18, 7.5, Math.PI / 2, root);
     mountGlb('speedway_pit_garage_3d.glb', -19, 0.1, 16, 7.5, Math.PI / 2, root);
-    // Hairpin grandstand overlooking Tight 3rd Hairpin
+    // Hairpin & Pacific Bluff grandstands, bespoke marshal observation towers & FIA tire barrier stacks
     mountGlb('speedway_grandstand_3d.glb', -305, 6.8, 160, 13.0, Math.PI / 2, root);
-    // Coastal palm accents near paddock & Turn 1
-    const palmSpots = [[15, -48], [15, 48], [45, -120], [-14, -68], [220, -200], [-255, 190], [-155, -35]];
+    mountGlb('speedway_grandstand_3d.glb', 278, 11.5, -182, 12.5, -0.9, root);
+    mountGlb('ss_marshal_post_3d.glb', 17, 0.1, -36, 6.8, -Math.PI / 2, root);
+    mountGlb('ss_marshal_post_3d.glb', -295, 6.8, 172, 6.8, Math.PI / 2, root);
+    mountGlb('ss_tire_barrier_stack_3d.glb', 13, 0.1, -48, 2.2, 0, root);
+    mountGlb('ss_tire_barrier_stack_3d.glb', -13, 0.1, -48, 2.2, 0, root);
+    mountGlb('ss_tire_barrier_stack_3d.glb', 268, 12.2, -172, 2.2, 0.7, root);
+    mountGlb('ss_tire_barrier_stack_3d.glb', -270, 7.0, 152, 2.2, -0.5, root);
+    // Coastal palm accents near paddock, Turn 1, Pacific Bluff & Tight 3rd Hairpin
+    const palmSpots = [[15, -48], [15, 48], [45, -120], [-14, -68], [220, -200], [255, -195], [305, -145], [-255, 190], [-265, 180], [-305, 135], [-155, -35]];
     palmSpots.forEach(([px, pz], idx) => mountGlb('speedway_palm_tree_3d.glb', px, 0, pz, 9.5 + (idx % 3) * 1.4, idx * 0.9, root));
 
     // Instanced Stadium Floodlight Masts around the 2.24 km circuit (1 draw call!)
@@ -620,26 +625,16 @@ export function initBlockbusterMaps(ctx) {
       mountGlb('crimson_coupe_hero.glb', 0, 0, 0, 1.48, 0, rg, rivalColors[r]);
       rivals.push({ group: rg, u: (0.052 + r * 0.0085) % 1, speed: 0.015 + r * 0.0018, lane: (r % 2 === 0 ? -2.9 : 2.9) });
     }
-    // 180 Animated Cheering Grandstand Spectators lining the Pit Straight & Turn 1 stands (1 draw call!)
-    const crowdInst = new THREE.InstancedMesh(
-      new THREE.CylinderGeometry(0.22, 0.28, 1.25, 6),
-      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.7 }),
-      180
-    );
-    const crowdColors = [0xef4444, 0x3b82f6, 0xf59e0b, 0x10b981, 0xf8fafc, 0xa855f7];
-    const cDm = new THREE.Object3D();
-    for (let c = 0; c < 180; c++) {
-      const row = c % 4;
-      const seat = Math.floor(c / 4);
-      cDm.position.set(17.5 + row * 1.4, 2.2 + row * 1.25, -36 + seat * 1.65);
-      cDm.rotation.set(0, 0, 0); cDm.scale.setScalar(1); cDm.updateMatrix();
-      crowdInst.setMatrixAt(c, cDm.matrix);
-      crowdInst.setColorAt(c, new THREE.Color(crowdColors[c % crowdColors.length]));
-    }
-    crowdInst.instanceMatrix.needsUpdate = true;
-    if (crowdInst.instanceColor) crowdInst.instanceColor.needsUpdate = true;
-    root.add(crowdInst);
-    animatedCallbacks.push((dt, t) => { crowdInst.position.y = Math.abs(Math.sin(t * 4.2)) * 0.14; });
+    // Sculpted Motorsport Paddock Crew & Trackside Spectators (zero geometric cylinder crowds!)
+    const paddockCast = [
+      ['vega_marshal_npc.glb', 12.5, -14, -1.4],
+      ['torque_tuner_npc.glb', -12.5, -12, 1.4],
+      ['apex_racer_hero.glb', -11.5, -24, 1.2],
+      ['kael_hero_3d.glb', 13.2, -26, -1.5],
+      ['nyx_cyber_hero.glb', 13.2, -4, -1.3],
+      ['sora_zen_hero.glb', -12.8, 4, 1.4],
+    ];
+    paddockCast.forEach(([glb, px, pz, rot]) => mountGlb(glb, px, 0.08, pz, 1.82, rot, root));
     animatedCallbacks.push((dt) => {
       const step = Math.min(dt || 0.016, 0.05);
       for (const rv of rivals) {
@@ -758,10 +753,21 @@ export function initBlockbusterMaps(ctx) {
 
     const d2 = new THREE.Group(); d2.name = 'District_UndercityMarket';
     mountGlb('neon_cyber_clinic_3d.glb', -160, 0, -148, 8.8, 0.25, d2);
-    mountGlb('neon_harbor_market_stall.glb', -148, 0, -134, 4.6, -0.3, d2);
-    mountGlb('neon_harbor_artisan_kiosk.glb', -172, 0, -132, 4.8, 0.4, d2);
-    mountGlb('dr_sera_clinic_npc.glb', -156, 0, -138, 1.76, 0.2, d2);
+    mountGlb('neon_ramen_kiosk_3d.glb', -148, 0, -136, 5.4, -0.35, d2);
+    mountGlb('neon_street_arch_3d.glb', -160, 0, -128, 9.2, 0.15, d2);
+    mountGlb('neon_megatower_3d.glb', -178, 0, -168, 28.0, 0.3, d2);
+    mountGlb('neon_megatower_3d.glb', -140, 0, -172, 26.0, -0.25, d2);
+    mountGlb('cyber_vending_prop.glb', -154, 0, -144, 2.8, 0.4, d2);
+    mountGlb('cyber_vending_prop.glb', -168, 0, -138, 2.8, -0.4, d2);
+    mountGlb('cyber_vending_prop.glb', -145, 0, -146, 2.8, -0.8, d2);
+    mountGlb('spinner9_flying_car.glb', -152, 4.5, -132, 2.1, 0.5, d2);
+    mountGlb('neon_harbor_market_stall.glb', -146, 0, -126, 4.6, -0.3, d2);
+    mountGlb('neon_harbor_artisan_kiosk.glb', -172, 0, -130, 4.8, 0.4, d2);
+    mountGlb('dr_sera_clinic_npc.glb', -156, 0, -138, 1.78, 0.2, d2);
     mountGlb('detective_vance_npc.glb', -164, 0, -136, 1.82, -0.25, d2);
+    mountGlb('echo_synth_npc.glb', -154, 0, -130, 1.76, 0.15, d2);
+    const d2Cyan = new THREE.PointLight(0x22d3ee, 6.5, 52); d2Cyan.position.set(-154, 7.5, -134); d2.add(d2Cyan);
+    const d2Mag = new THREE.PointLight(0xf43f5e, 6.5, 52); d2Mag.position.set(-166, 7.5, -144); d2.add(d2Mag);
     addFastTravelSignpost(d2, -160, -130, 0xf43f5e);
     registerChunk(d2, -160, -140, 380);
 
@@ -884,19 +890,46 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('catacomb_gothic_pillar_3d.glb', 10, 0, -10, 8.2, -0.2, z1);
     mountGlb('catacomb_iron_brazier_3d.glb', -6.5, 0, -6, 2.4, 0, z1);
     mountGlb('catacomb_iron_brazier_3d.glb', 6.5, 0, -6, 2.4, 0, z1);
+    mountGlb('sc_stone_sarcophagus_3d.glb', -8.5, 0, -12, 1.8, 0.05, z1);
+    mountGlb('sc_stone_sarcophagus_3d.glb', 8.5, 0, -12, 1.8, -0.05, z1);
+    mountGlb('sc_stone_sarcophagus_3d.glb', -8.5, 0, -20, 1.8, 0.05, z1);
+    mountGlb('sc_stone_sarcophagus_3d.glb', 8.5, 0, -20, 1.8, -0.05, z1);
+    mountGlb('sc_crypt_niche_wall_3d.glb', -15, 0, -14, 6.5, Math.PI / 2, z1);
+    mountGlb('sc_crypt_niche_wall_3d.glb', 15, 0, -14, 6.5, -Math.PI / 2, z1);
     addFastTravelSignpost(z1, 9, -18, 0xf97316);
     registerChunk(z1, 0, 0, 380);
 
     const z2 = new THREE.Group(); z2.name = 'Depth2_FloodedOssuary';
-    const canal = new THREE.Mesh(
-      new THREE.CircleGeometry(55, 36),
-      new THREE.MeshStandardMaterial({ color: 0x0b2a3c, emissive: 0x083344, emissiveIntensity: 0.35, roughness: 0.12, metalness: 0.72 })
-    );
+    const z2WaterMat = _makeFresnelWaterMat(THREE, 0x051420, 0x261414, 0xff7b29, 0.84);
+    fresnelWaterMats.push(z2WaterMat);
+    const canal = new THREE.Mesh(new THREE.CircleGeometry(55, 36), z2WaterMat);
     canal.rotation.x = -Math.PI / 2;
-    canal.position.set(-150, -0.22, -120);
+    canal.position.set(-150, 0.06, -120);
     z2.add(canal);
-    mountGlb('cedar_river_skiff.glb', -144, -0.1, -116, 1.5, 0.5, z2);
-    mountGlb('catacomb_ruined_arch_3d.glb', -150, 0, -135, 9.0, 0.3, z2);
+    const z2Ceil = new THREE.Mesh(
+      new THREE.PlaneGeometry(95, 95),
+      new THREE.MeshStandardMaterial({ color: 0x1a1322, map: vaultStoneTex, normalMap: stoneNorm, roughness: 0.96, side: THREE.DoubleSide })
+    );
+    z2Ceil.rotation.x = Math.PI / 2;
+    z2Ceil.position.set(-150, 18.5, -120);
+    z2.add(z2Ceil);
+    mountGlb('cedar_river_skiff.glb', -144, 0.04, -116, 1.9, 0.5, z2);
+    mountGlb('catacomb_ruined_arch_3d.glb', -150, 0, -135, 9.2, 0.15, z2);
+    mountGlb('catacomb_ruined_arch_3d.glb', -162, 0, -124, 8.8, 0.9, z2);
+    mountGlb('catacomb_gothic_pillar_3d.glb', -142, 0, -128, 8.5, 0, z2);
+    mountGlb('catacomb_gothic_pillar_3d.glb', -158, 0, -128, 8.5, 0, z2);
+    mountGlb('catacomb_gothic_pillar_3d.glb', -142, 0, -114, 8.5, 0, z2);
+    mountGlb('catacomb_gothic_pillar_3d.glb', -158, 0, -114, 8.5, 0, z2);
+    mountGlb('catacomb_altar_3d.glb', -150, 0, -124, 4.2, 0, z2);
+    mountGlb('sc_stone_sarcophagus_3d.glb', -146, 0, -120, 1.8, 0.2, z2);
+    mountGlb('sc_stone_sarcophagus_3d.glb', -154, 0, -120, 1.8, -0.2, z2);
+    mountGlb('catacomb_iron_brazier_3d.glb', -145, 0, -126, 2.4, 0, z2);
+    mountGlb('catacomb_iron_brazier_3d.glb', -155, 0, -126, 2.4, 0, z2);
+    mountGlb('catacomb_iron_brazier_3d.glb', -145, 0, -116, 2.4, 0, z2);
+    mountGlb('catacomb_iron_brazier_3d.glb', -155, 0, -116, 2.4, 0, z2);
+    mountGlb('vesper_warden_hero.glb', -148, 0, -118, 1.82, 0.35, z2);
+    const z2LightA = new THREE.PointLight(0xff7b29, 6.2, 46); z2LightA.position.set(-146, 4.5, -122); z2.add(z2LightA);
+    const z2LightB = new THREE.PointLight(0xff8c42, 5.8, 46); z2LightB.position.set(-155, 4.5, -128); z2.add(z2LightB);
     addFastTravelSignpost(z2, -150, -112, 0x38bdf8);
     registerChunk(z2, -150, -120, 380);
 
@@ -983,22 +1016,40 @@ export function initBlockbusterMaps(ctx) {
     const q1 = new THREE.Group(); q1.name = 'Quarter1_FoundersQuad';
     mountGlb('sw_clock_tower_01.glb', 0, 0, -28, 16.0, 0, q1);
     mountGlb('sw_library_atrium_01.glb', -24, 0, -18, 9.5, 0.35, q1);
+    mountGlb('fc_glass_pavilion_3d.glb', 20, 0, -26, 8.0, -0.3, q1);
     mountGlb('sw_coffee_cart_01.glb', 11, 0, -7, 3.2, -0.4, q1);
     mountGlb('sw_gazebo_01.glb', 22, 0, -16, 5.2, 0, q1);
     addFastTravelSignpost(q1, 14, -14, 0x38bdf8);
     registerChunk(q1, 0, 0, 400);
 
+    const plazaMat = new THREE.MeshStandardMaterial({ color: 0xd6d3d1, map: stoneMap, normalMap: stoneNorm, roughness: 0.78 });
     const q2 = new THREE.Group(); q2.name = 'Quarter2_HardwareWaterfront';
-    mountGlb('sw_computing_wings_01.glb', 160, 0, -122, 11.5, -0.3, q2);
-    mountGlb('founders_campus_travel_vehicle.glb', 152, 0, -104, 2.6, 0.5, q2);
-    mountGlb('cedar_river_skiff.glb', 186, -1.3, -112, 1.8, 0.2, q2);
+    const q2Pad = new THREE.Mesh(new THREE.CircleGeometry(36, 48), plazaMat);
+    q2Pad.rotation.x = -Math.PI / 2; q2Pad.position.set(160, gh(160, -110) + 0.08, -110); q2Pad.receiveShadow = true; q2.add(q2Pad);
+    mountGlb('sw_computing_wings_01.glb', 162, gh(162, -124), -124, 11.5, -0.3, q2);
+    mountGlb('fc_glass_pavilion_3d.glb', 146, gh(146, -116), -116, 8.2, 0.4, q2);
+    mountGlb('sw_gazebo_01.glb', 176, gh(176, -106), -106, 5.4, -0.4, q2);
+    mountGlb('sw_coffee_cart_01.glb', 154, gh(154, -104), -104, 3.2, 0.3, q2);
+    mountGlb('sw_vintage_car_01.glb', 168, gh(168, -98), -98, 2.2, 0.5, q2);
+    [[140, -102], [182, -118], [150, -134], [174, -132], [142, -124], [178, -96]].forEach(([tx, tz], i) => {
+      mountGlb(i % 2 === 0 ? 'zen_sakura_tree_3d.glb' : 'fantasy_oak_tree_3d.glb', tx, gh(tx, tz), tz, 9.4, i * 0.7, q2);
+    });
+    mountGlb('cedar_river_skiff.glb', 188, -1.3, -112, 1.8, 0.2, q2);
     addFastTravelSignpost(q2, 156, -100, 0x0ea5e9);
     registerChunk(q2, 160, -110, 400);
 
     const q3 = new THREE.Group(); q3.name = 'Quarter3_VentureTower';
-    mountGlb('founders_campus_spire_tower.glb', -150, 0, -145, 28.0, 0, q3);
-    mountGlb('founders_campus_holo_billboard.glb', -138, 0, -124, 6.4, 0.35, q3);
-    mountGlb('sw_step_seating_01.glb', -162, 0, -126, 3.8, -0.4, q3);
+    const q3Pad = new THREE.Mesh(new THREE.CircleGeometry(36, 48), plazaMat);
+    q3Pad.rotation.x = -Math.PI / 2; q3Pad.position.set(-150, gh(-150, -130) + 0.08, -130); q3Pad.receiveShadow = true; q3.add(q3Pad);
+    mountGlb('sw_clock_tower_01.glb', -150, gh(-150, -145), -145, 16.0, 0, q3);
+    mountGlb('sw_library_atrium_01.glb', -168, gh(-168, -132), -132, 10.5, 0.45, q3);
+    mountGlb('fc_glass_pavilion_3d.glb', -136, gh(-136, -132), -132, 8.2, -0.35, q3);
+    mountGlb('sw_statue_founder_01.glb', -150, gh(-150, -126), -126, 3.6, 0, q3);
+    mountGlb('sw_vintage_car_01.glb', -140, gh(-140, -118), -118, 2.2, -0.5, q3);
+    mountGlb('sw_step_seating_01.glb', -162, gh(-162, -120), -120, 3.8, 0.4, q3);
+    [[-132, -116], [-170, -114], [-136, -148], [-168, -148], [-152, -158], [-128, -136]].forEach(([tx, tz], i) => {
+      mountGlb(i % 2 === 0 ? 'zen_sakura_tree_3d.glb' : 'fantasy_oak_tree_3d.glb', tx, gh(tx, tz), tz, 9.6, i * 0.8, q3);
+    });
     addFastTravelSignpost(q3, -146, -122, 0x6366f1);
     registerChunk(q3, -150, -130, 420);
 
@@ -1031,10 +1082,24 @@ export function initBlockbusterMaps(ctx) {
     worldSizeM = 1620;
     playRadiusM = 420;
 
-    // Outer 140m-350m wilderness POIs: watchtowers, cottages, stone bridges, alpine pine ridges
+    // Outer 140m-350m wilderness & district POIs (Zone 2 Ironhaven/Cisterns & Zone 3 Riverwatch/Ashen Ridge)
     const outerPois = [
       ['fantasy_watchtower_3d.glb', -165, -85, 14.5, 0.3],
+      ['fantasy_village_cottage_3d.glb', -178, -94, 6.8, 0.5],
+      ['fantasy_village_cottage_3d.glb', -154, -96, 6.6, -0.4],
+      ['bazaar_stall_3d.glb', -162, -74, 4.4, 0.2],
+      ['fantasy_stone_arch_3d.glb', -150, -76, 8.2, 0.4],
+      ['sable_npc_3d.glb', -160, -82, 1.82, 0.3],
+      ['fantasy_oak_tree_3d.glb', -182, -78, 10.2, 0.4],
+      ['fantasy_oak_tree_3d.glb', -144, -92, 10.0, 1.3],
       ['fantasy_watchtower_3d.glb', 175, 65, 14.0, -0.4],
+      ['fantasy_village_cottage_3d.glb', 188, 76, 6.8, -0.3],
+      ['fantasy_village_cottage_3d.glb', 164, 82, 6.5, 0.5],
+      ['bazaar_stall_3d.glb', 170, 58, 4.4, -0.2],
+      ['fantasy_stone_arch_3d.glb', 160, 62, 8.2, -0.4],
+      ['lyra_npc_3d.glb', 172, 68, 1.78, -0.35],
+      ['fantasy_oak_tree_3d.glb', 192, 60, 10.2, 0.9],
+      ['fantasy_oak_tree_3d.glb', 156, 86, 10.0, 2.1],
       ['fantasy_watchtower_3d.glb', 145, -130, 15.5, 0.15],
       ['fantasy_village_cottage_3d.glb', -135, 95, 6.4, 0.6],
       ['fantasy_village_cottage_3d.glb', -150, 112, 6.2, -0.3],
@@ -1126,6 +1191,12 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('hana_keeper_npc.glb', -6.5, 0, -8, 1.72, 0.4, root);
     mountGlb('sora_zen_hero.glb', 7.2, 0, -14, 1.74, -0.35, root);
     mountGlb('koto_instrument_prop.glb', -2.8, 0.1, -10, 1.1, 0.2, root);
+    // Bespoke Wave 6 Zen Moss Rock Clusters framing the Koi Pond + upper trail pagoda & torii landmarks
+    [[-10.5, 3, 0.4], [10.5, -4, -0.8], [-7.5, -9, 1.2], [8.5, 7, 2.1]].forEach(([rx, rz, rot]) => {
+      mountGlb('zen_moss_rock_cluster_3d.glb', rx, 0.1, rz, 2.1, rot, root);
+    });
+    mountGlb('zen_pagoda_shrine_3d.glb', -18, gh(-18, -74), -74, 11.0, 0.35, root);
+    mountGlb('zen_torii_gate_3d.glb', -10, gh(-10, -62), -62, 7.5, 0.2, root);
 
     // Dramatic Cliffside Waterfall Overlook at (0, 12.5, -148) + Misty Mountain Cliff Ring hiding bare yellow hills
     const cliffMat = new THREE.MeshStandardMaterial({ color: 0x33414a, map: stoneMap, normalMap: stoneNorm, roughness: 0.94 });
@@ -1422,35 +1493,31 @@ export function initBlockbusterMaps(ctx) {
   }
   else if (worldId === 'neon_harbor') {
     playRadiusM = 420;
-    // Animated Fresnel Reflective Neon Harbor Waterfront Bay + Real Harbor Shipping Containers & Gantry Cranes!
-    const nhWaterMat = _makeFresnelWaterMat(THREE, 0x041122, 0x1e1b4b, 0x38bdf8, 0.94);
+    // Animated Fresnel Reflective Neon Harbor Waterfront Bay + Bespoke Wave 6 Sculpted Cranes, Containers & Cargo Ship!
+    const nhWaterMat = _makeFresnelWaterMat(THREE, 0x041428, 0x1e2559, 0x38bdf8, 0.94);
     fresnelWaterMats.push(nhWaterMat);
-    const harborWater = new THREE.Mesh(new THREE.PlaneGeometry(520, 320), nhWaterMat);
+    const harborWater = new THREE.Mesh(new THREE.PlaneGeometry(240, 320), nhWaterMat);
     harborWater.rotation.x = -Math.PI / 2;
-    harborWater.position.set(110, -0.10, -70);
+    harborWater.position.set(148, 0.08, -65);
     root.add(harborWater);
-    // Ribbed Cyberpunk Harbor Shipping Containers & Gantry Cranes lining the waterfront pier (x=24..56, z=-48..10)
-    const contCols = [0xe11d48, 0x0284c7, 0xd97706, 0x0f766e, 0x4f46e5];
-    const contGeo = new THREE.BoxGeometry(2.6, 2.7, 6.4);
-    for (let c = 0; c < 14; c++) {
-      const cx = 28 + (c % 3) * 3.4;
-      const cz = -42 + Math.floor(c / 3) * 8.2;
-      const cy = 1.35 + (c % 2 === 1 && c > 5 ? 2.75 : 0);
-      const cont = new THREE.Mesh(contGeo, new THREE.MeshStandardMaterial({ color: contCols[c % contCols.length], map: stoneMap, roughness: 0.52, metalness: 0.65 }));
-      cont.position.set(cx, cy, cz);
-      cont.castShadow = true; cont.receiveShadow = true;
-      root.add(cont);
-    }
-    // Twin Steel Harbor Gantry Cranes overlooking the moored waterfront barge
-    const craneMat = new THREE.MeshStandardMaterial({ color: 0xf59e0b, roughness: 0.42, metalness: 0.72 });
-    [-34, -8].forEach((cz) => {
-      const leg1 = new THREE.Mesh(new THREE.BoxGeometry(0.9, 16, 0.9), craneMat); leg1.position.set(36, 8, cz - 3);
-      const leg2 = new THREE.Mesh(new THREE.BoxGeometry(0.9, 16, 0.9), craneMat); leg2.position.set(36, 8, cz + 3);
-      const boom = new THREE.Mesh(new THREE.BoxGeometry(22, 1.1, 1.4), craneMat); boom.position.set(42, 15.8, cz);
-      root.add(leg1, leg2, boom);
-    });
-    mountGlb('cedar_river_skiff.glb', 46, -0.02, -26, 2.6, 0.35, root);
-    mountGlb('cedar_river_skiff.glb', 54, -0.02, -6, 2.6, -0.25, root);
+    // Cohesive dark wet obsidian asphalt overlay covering the bright legacy stone patch at spawn
+    const spawnWetAsphalt = new THREE.Mesh(
+      new THREE.PlaneGeometry(36, 44),
+      new THREE.MeshStandardMaterial({ color: 0x0e1525, normalMap: stoneNorm, roughness: 0.22, metalness: 0.65, polygonOffset: true, polygonOffsetFactor: -1 })
+    );
+    spawnWetAsphalt.rotation.x = -Math.PI / 2;
+    spawnWetAsphalt.position.set(2, 0.05, -14);
+    spawnWetAsphalt.receiveShadow = true;
+    root.add(spawnWetAsphalt);
+    // Sculpted Wave 6 Harbor Gantry Cranes, Shipping Container Stacks & Moored Cargo Freighter (ZERO BoxGeometry placeholders!)
+    mountGlb('nh_harbor_crane_3d.glb', 34, 0, -34, 18.0, -Math.PI / 2, root);
+    mountGlb('nh_harbor_crane_3d.glb', 34, 0, -10, 18.0, -Math.PI / 2, root);
+    mountGlb('nh_shipping_container_stack_3d.glb', 24, 0, -38, 5.6, 0.08, root);
+    mountGlb('nh_shipping_container_stack_3d.glb', 24, 0, -24, 5.6, -0.05, root);
+    mountGlb('nh_shipping_container_stack_3d.glb', 24, 0, -10, 5.6, 0.04, root);
+    mountGlb('nh_cargo_ship_3d.glb', 54, 0.04, -24, 8.5, 0.15, root);
+    mountGlb('cedar_river_skiff.glb', 44, 0.06, -42, 2.6, 0.35, root);
+    mountGlb('cedar_river_skiff.glb', 48, 0.06, -4, 2.6, -0.25, root);
     // Paved 1,550m glowing cyberpunk boulevard loop linking all 4 districts
     buildPavedSplineLoop([[0, -10], [-155, -135], [0, -295], [155, -155]], 4.8, 0x162033, 0x22d3ee, 200);
     // 7 distinct cyberpunk soft-radial VFX layers (rain, ramen steam, holo dust, magenta glow, hover trails)
@@ -1522,7 +1589,7 @@ export function initBlockbusterMaps(ctx) {
     // 7 distinct racing & coastal golden-hour VFX layers (tire smoke, brake sparks, exhaust, coastal mist, sunset dust)
     addVfxLayer('pit_tire_smoke', 150, 0xe2e8f0, 0.92, 0, 0.2, -12, 12, 2.6, 26, 0.65, 0.8);
     addVfxLayer('brake_apex_sparks', 130, 0xfb923c, 0.38, 0, 0.3, -24, 9, 2.2, 22, 0.85, 1.6);
-    addVfxLayer('turbo_exhaust_embers', 120, 0x38bdf8, 0.44, 0, 0.4, -8, 8, 1.8, 18, 0.5, 1.2);
+    addVfxLayer('turbo_exhaust_embers', 120, 0xf97316, 0.40, 0, 0.35, -8, 8, 1.6, 18, 0.5, 1.2);
     addVfxLayer('golden_sunset_dust', 220, 0xfde68a, 0.38, 0, 1.2, -20, 72, 18, 72, 0.22, 1.1);
     addVfxLayer('coastal_sea_spray', 160, 0xbae6fd, 0.78, 95, 1.0, -90, 65, 14, 65, 0.4, 0.6);
     addVfxLayer('gantry_flood_motes', 120, 0xfffbeb, 0.42, 0, 4.5, -18, 16, 6, 12, 0.15, 0.4);
@@ -1556,7 +1623,8 @@ export function initBlockbusterMaps(ctx) {
       const r = 46 + (i % 3) * 18;
       mountGlb(i % 2 === 0 ? 'zen_sakura_tree_3d.glb' : 'fantasy_oak_tree_3d.glb', Math.cos(a) * r, gh(Math.cos(a) * r, Math.sin(a) * r), Math.sin(a) * r, 9.8, a, root);
     }
-    // Cozy crackling fireside flame light + 6 warm twilight VFX layers
+    // Bespoke Wave 6 Cozy River-Stone Hearth Firepit + crackling fireside flame light + 6 warm twilight VFX layers
+    mountGlb('cs_hearth_firepit_3d.glb', 0, 0.08, -4, 1.9, 0, root);
     const hearthLight = new THREE.PointLight(0xff9238, 5.2, 32);
     hearthLight.position.set(0, 2.6, -4);
     root.add(hearthLight);
@@ -1586,8 +1654,12 @@ export function initBlockbusterMaps(ctx) {
       const r = 68 + (i % 2) * 16;
       mountGlb(i % 2 === 0 ? 'zen_sakura_tree_3d.glb' : 'fantasy_oak_tree_3d.glb', Math.cos(a) * r, gh(Math.cos(a) * r, Math.sin(a) * r), Math.sin(a) * r, 10.5, a, root);
     }
-    // 8 Visible Voiced Sculpted GLB Chefs/Judges + Sculpted Tasting Table GLB inside the Arena (ZERO boxy planks!)
-    mountGlb('sw_picnic_table_01.glb', 0, 0.08, -8.5, 1.35, 0, root);
+    // Bespoke Wave 6 Culinary Hearth Stations, Judges' Dais Table & 12 Voiced Sculpted GLB Chefs/Judges/Spectators (ZERO cylinder crowds!)
+    mountGlb('ta_judges_dais_table_3d.glb', 0, 0.08, -8.5, 2.4, 0, root);
+    mountGlb('ta_culinary_hearth_station_3d.glb', -9.5, 0.08, -4.5, 3.4, 0.55, root);
+    mountGlb('ta_culinary_hearth_station_3d.glb', 9.5, 0.08, -4.5, 3.4, -0.55, root);
+    mountGlb('ta_culinary_hearth_station_3d.glb', -9.5, 0.08, 4.5, 3.4, 1.15, root);
+    mountGlb('ta_culinary_hearth_station_3d.glb', 9.5, 0.08, 4.5, 3.4, -1.15, root);
     const arenaCast = [
       ['kuro_chef_npc.glb', -6.5, -5.5, 0.45],
       ['kenji_artisan_npc.glb', 6.5, -5.5, -0.45],
@@ -1597,29 +1669,12 @@ export function initBlockbusterMaps(ctx) {
       ['orion_npc_3d.glb', -11.5, 4.5, 1.1],
       ['detective_vance_npc.glb', 11.5, 4.5, -1.1],
       ['sora_zen_hero.glb', 0.0, 12.5, Math.PI],
+      ['ash_peddler_npc.glb', -14.5, -11.0, 0.7],
+      ['nyx_cyber_hero.glb', 14.5, -11.0, -0.7],
+      ['vega_marshal_npc.glb', -15.5, 10.5, 2.2],
+      ['torque_tuner_npc.glb', 15.5, 10.5, -2.2],
     ];
     arenaCast.forEach(([glb, ax, az, rot]) => mountGlb(glb, ax, 0.08, az, 1.78, rot, root));
-    // 220 Animated Cheering Amphitheater Spectators seated across all 4 tiers of stone stands!
-    const specInst = new THREE.InstancedMesh(
-      new THREE.CylinderGeometry(0.24, 0.30, 1.35, 6),
-      new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.72 }),
-      220
-    );
-    const specCols = [0xdc2626, 0x2563eb, 0xf59e0b, 0x10b981, 0xf472b6, 0xf8fafc];
-    const sDm = new THREE.Object3D();
-    for (let s = 0; s < 220; s++) {
-      const tier = s % 4;
-      const ang = (s / 220) * Math.PI * 2;
-      const rad = 34.5 + tier * 8.2;
-      sDm.position.set(Math.cos(ang) * rad, 3.45 + tier * 3.1, Math.sin(ang) * rad);
-      sDm.rotation.set(0, -ang, 0); sDm.scale.setScalar(1); sDm.updateMatrix();
-      specInst.setMatrixAt(s, sDm.matrix);
-      specInst.setColorAt(s, new THREE.Color(specCols[s % specCols.length]));
-    }
-    specInst.instanceMatrix.needsUpdate = true;
-    if (specInst.instanceColor) specInst.instanceColor.needsUpdate = true;
-    root.add(specInst);
-    animatedCallbacks.push((dt, t) => { specInst.position.y = Math.abs(Math.sin(t * 3.8)) * 0.16; });
     // 6 rich Taste Arena VFX layers (brazier fire/embers, culinary hearth steam, golden confetti, festival sparks)
     addVfxLayer('brazier_flames_north', 150, 0xff7b29, 0.68, 0, 11.5, -36, 26, 3.5, 14, 1.8, 0.5);
     addVfxLayer('brazier_flames_south', 150, 0xf97316, 0.68, 0, 11.5, 36, 26, 3.5, 14, 1.8, -0.5);
