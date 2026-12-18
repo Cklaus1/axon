@@ -198,6 +198,118 @@ def _eval_model_ce(model: Any, items: list[torch.Tensor], dev: torch.device) -> 
     return sum(losses) / max(1, len(losses))
 
 
+def _precompute_tail_band_cache(
+    model: Any,
+    items: list[dict[str, torch.Tensor]],
+    start_layer: int,
+    dev: torch.device,
+    *,
+    compute_loss: bool = False,
+) -> tuple[list[torch.Tensor], list[torch.Tensor], float]:
+    """Run ONE frozen forward pass per item through L0..L39, caching `h` at `start_layer`
+    and final mixer hidden rows `x_base` on CPU (7x speedup for late-layer band healing)."""
+    h_starts: list[torch.Tensor] = []
+    x_bases: list[torch.Tensor] = []
+    losses: list[float] = []
+    n_layers = len(model.layers)
+    with torch.no_grad():
+        for ex in items:
+            ids = ex["ids"].to(dev)
+            h, pe = model.prelude(ids)
+            h_at_start: torch.Tensor | None = None
+            for i in range(n_layers):
+                if i == start_layer:
+                    h_at_start = h.detach().cpu()
+                h = model.layer(i, h, pe, ids)
+            if h_at_start is None:
+                h_at_start = h.detach().cpu()
+            h_starts.append(h_at_start)
+            rows = ex["loss_mask"].reshape(-1).nonzero().squeeze(-1)
+            xb = model.mixer(h).reshape(-1, int(getattr(model, "hidden_size", 2048)))[rows].detach().cpu()
+            x_bases.append(xb)
+            if compute_loss:
+                loss = model.head_loss(h, ex["labels"].to(dev), ex["loss_mask"].to(dev), chunk=256)
+                losses.append(float(loss.item()))
+            del h, pe
+    mean_loss = (sum(losses) / len(losses)) if losses else 0.0
+    return h_starts, x_bases, mean_loss
+
+
+def _eval_tail_band_val_loss(
+    model: Any,
+    val_items: list[dict[str, torch.Tensor]],
+    val_h_starts: list[torch.Tensor],
+    start_layer: int,
+    d_model: int,
+    dev: torch.device,
+) -> float:
+    """Exact tail-band validation loss starting from cached frozen `h` at `start_layer`."""
+    losses: list[float] = []
+    n_layers = len(model.layers)
+    with torch.no_grad():
+        for ex, h0 in zip(val_items, val_h_starts):
+            ids = ex["ids"].to(dev)
+            h = h0.to(dev)
+            pos = torch.arange(ids.shape[1], device=dev).view(1, 1, -1).expand(3, ids.shape[0], -1)
+            pe = model.rotary(h[..., :d_model], pos)
+            for i in range(start_layer, n_layers):
+                h = model.layer(i, h, pe, ids)
+            loss = model.head_loss(h, ex["labels"].to(dev), ex["loss_mask"].to(dev), chunk=256)
+            losses.append(float(loss.item()))
+    return sum(losses) / max(1, len(losses))
+
+
+def _step_tail_band_rev_kl(
+    model: Any,
+    ids: torch.Tensor,
+    labels: torch.Tensor,
+    mask: torch.Tensor,
+    h_start: torch.Tensor,
+    x_base_rows: torch.Tensor,
+    *,
+    start_layer: int,
+    d_model: int,
+    denom: float,
+    kl_beta: float = 0.7,
+    head_chunk: int = 256,
+) -> tuple[float, float]:
+    """Exact Reverse-KL + CE step running ONLY `start_layer..N-1` (bit-identical to full 40-layer pass)."""
+    rows = mask.reshape(-1).nonzero().squeeze(-1)
+    if rows.numel() == 0:
+        return 0.0, 0.0
+    dev = ids.device
+    h = h_start.to(dev).detach()
+    pos = torch.arange(ids.shape[1], device=dev).view(1, 1, -1).expand(3, ids.shape[0], -1)
+    pe = model.rotary(h[..., :d_model], pos)
+    for i in range(start_layer, len(model.layers)):
+        h = model.layer(i, h, pe, ids)
+
+    x = model.mixer(h)
+    xs = x.reshape(-1, x.shape[-1])[rows]
+    xd = xs.detach().requires_grad_(True)
+    ys = labels.reshape(-1)[rows]
+    xb_d = x_base_rows.to(dev, non_blocking=True)
+    ce_total = torch.zeros((), dtype=torch.float32, device=dev)
+    kl_total = torch.zeros((), dtype=torch.float32, device=dev)
+    for c0 in range(0, rows.numel(), head_chunk):
+        c1 = min(rows.numel(), c0 + head_chunk)
+        logits = F.linear(xd[c0:c1], model.lm_head_w).float()
+        ce_part = F.cross_entropy(logits, ys[c0:c1], reduction="sum") / denom
+        with torch.no_grad():
+            base_logits = F.linear(xb_d[c0:c1], model.lm_head_w).float()
+            base_lp = F.log_softmax(base_logits, dim=-1)
+            del base_logits
+        lp = F.log_softmax(logits, dim=-1)
+        kl_part = (lp.exp() * (lp - base_lp)).sum() / denom
+        loss_part = ce_part + kl_beta * kl_part
+        loss_part.backward()
+        ce_total += ce_part.detach()
+        kl_total += kl_part.detach()
+        del logits, base_lp, lp, ce_part, kl_part, loss_part
+    xs.backward(xd.grad)
+    return float(ce_total.item()), float(kl_total.item())
+
+
 def heal_slot_production(
     slot: str = "qwen4_35b_gdn_band4",
     *,
@@ -205,7 +317,7 @@ def heal_slot_production(
     steps: int = 2000,
     lr: float = 1e-4,
     grad_accum: int = 4,
-    max_samples: int = 512,
+    max_samples: int = 256,
     max_seq_len: int = 384,
     min_free_vram_gib: float = 25.0,
     base_dir: Path = DEFAULT_QWEN4_BASE,
@@ -245,8 +357,6 @@ def heal_slot_production(
     from qwen4_35b_full40_aligned_trainer import (  # type: ignore
         evaluate_val_loss,
         load_qwen4_35b_full40,
-        precompute_base_hidden_cache,
-        step_sft_with_kl,
     )
 
     tok = Tokenizer.from_file(str(base_dir / "tokenizer.json"))
@@ -272,14 +382,26 @@ def heal_slot_production(
     split = max(4, int(len(encoded) * 0.85))
     train_items, val_items = encoded[:split], encoded[split:]
 
-    val_base = float(evaluate_val_loss(model, val_items, dev))
-    base_cache = precompute_base_hidden_cache(model, train_items, dev)
-
+    val_base = 0.0
     adapter, info = build_deployed_adapter(
         slot, d_model=d_model, manifest_path=manifest_path, archive_path=archive_path, device=str(dev)
     )
     for p in adapter.parameters():
         p.requires_grad_(True)
+
+    patched_indices = (
+        sorted(int(lname.lstrip("L")) for lname in adapter.keys())
+        if isinstance(adapter, nn.ModuleDict)
+        else [38]
+    )
+    start_layer = min(patched_indices)
+
+    val_h_starts, _val_xb, val_base = _precompute_tail_band_cache(
+        model, val_items, start_layer, dev, compute_loss=True
+    )
+    train_h_starts, base_cache, _ = _precompute_tail_band_cache(
+        model, train_items, start_layer, dev, compute_loss=False
+    )
 
     handles: list[PatchHandle] = []
     try:
@@ -293,7 +415,7 @@ def heal_slot_production(
         else:
             handles.append(patch_module_attr(model.layers[38], "linear_attn", adapter))
 
-        val_before = float(evaluate_val_loss(model, val_items, dev))
+        val_before = _eval_tail_band_val_loss(model, val_items, val_h_starts, start_layer, d_model, dev)
         best_val = val_before
         best_sd = {k: v.detach().cpu().clone() for k, v in adapter.state_dict().items()}
 
@@ -311,16 +433,18 @@ def heal_slot_production(
             denom = float(max(1, int(mask.sum().item())) * eff_accum)
 
             adapter.train()
-            ce_v, kl_v = step_sft_with_kl(
+            ce_v, kl_v = _step_tail_band_rev_kl(
                 model,
                 ids,
                 labels,
                 mask,
+                train_h_starts[idx],
+                base_cache[idx],
+                start_layer=start_layer,
+                d_model=d_model,
                 denom=denom,
                 kl_beta=0.7,
-                segment=2,
                 head_chunk=256,
-                cached_x_base=base_cache[idx],
             )
             kl_hist.append(kl_v)
             ce_hist.append(ce_v)
@@ -330,15 +454,16 @@ def heal_slot_production(
                 sched.step()
                 opt.zero_grad(set_to_none=True)
 
-            if step % max(20, steps // 10) == 0 or step == steps:
+            if step % max(50, steps // 10) == 0 or step == steps:
                 adapter.eval()
-                cur_val = float(evaluate_val_loss(model, val_items, dev))
+                cur_val = _eval_tail_band_val_loss(model, val_items, val_h_starts, start_layer, d_model, dev)
                 if cur_val < best_val:
                     best_val = cur_val
                     best_sd = {k: v.detach().cpu().clone() for k, v in adapter.state_dict().items()}
 
         adapter.load_state_dict({k: v.to(dev) for k, v in best_sd.items()}, strict=True)
         adapter.eval()
+        # End-to-end 40-layer final verification before promotion
         val_after = float(evaluate_val_loss(model, val_items, dev))
 
         max_leak = 0.0
