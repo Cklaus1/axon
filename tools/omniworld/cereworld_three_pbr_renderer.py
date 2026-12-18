@@ -55,6 +55,8 @@ import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { SSAOPass } from 'three/addons/postprocessing/SSAOPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import {
   buildWeaponArchetype3D,
   buildVehicleArchetype3D,
@@ -206,8 +208,26 @@ try {
     lastSceneTriangles = r.info.render.triangles;
   };
   composer.addPass(mainRenderPass);
+  try {
+    const ssaoPass = new SSAOPass(scene, camera, window.innerWidth, window.innerHeight);
+    ssaoPass.kernelRadius = 10;
+    ssaoPass.minDistance = 0.002;
+    ssaoPass.maxDistance = 0.075;
+    composer.addPass(ssaoPass);
+  } catch (_) {}
   bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.30, 0.52, 0.85);
   composer.addPass(bloomPass);
+  const CinemaGradePass = new ShaderPass({
+    uniforms: {
+      tDiffuse: { value: null },
+      uContrast: { value: 1.07 },
+      uSaturation: { value: 1.09 },
+      uVignette: { value: 0.20 }
+    },
+    vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'uniform sampler2D tDiffuse; uniform float uContrast; uniform float uSaturation; uniform float uVignette; varying vec2 vUv; void main(){ vec4 tex = texture2D(tDiffuse, vUv); vec3 c = tex.rgb; float luma = dot(c, vec3(0.2126, 0.7152, 0.0722)); c = mix(vec3(luma), c, uSaturation); c = (c - 0.5) * uContrast + 0.5; vec3 warm = vec3(1.03, 1.01, 0.96); vec3 cool = vec3(0.95, 0.98, 1.04); c *= mix(cool, warm, smoothstep(0.15, 0.85, luma)); float d = distance(vUv, vec2(0.5)); c *= smoothstep(0.95, 0.28, d * (1.0 + uVignette)); gl_FragColor = vec4(clamp(c, 0.0, 1.0), tex.a); }'
+  });
+  composer.addPass(CinemaGradePass);
 } catch (_) {
   composer = null;
 }
@@ -337,8 +357,8 @@ sunLight.shadow.camera.left = -46;
 sunLight.shadow.camera.right = 46;
 sunLight.shadow.camera.top = 46;
 sunLight.shadow.camera.bottom = -46;
-sunLight.shadow.bias = -0.00035;
-sunLight.shadow.normalBias = 0.025;
+sunLight.shadow.bias = -0.0005;
+sunLight.shadow.normalBias = 0.03;
 scene.add(sunLight);
 
 const rimLight = new THREE.DirectionalLight(0xffcf78, 1.28);
@@ -8847,6 +8867,21 @@ function animate(now){
     if (Array.isArray(_co.lookAt)) camera.lookAt(_co.lookAt[0], _co.lookAt[1], _co.lookAt[2]);
   }
 
+  if (window.__cereShowcaseChaseCam && drivingEnt && !window.__cereCameraOverride) {
+    const dist = 6.8;
+    const height = 2.6;
+    const lookAhead = 12.0;
+    const rotY = drivingEnt.rotY || 0;
+    const cx = drivingEnt.position.x - Math.sin(rotY) * dist;
+    const cz = drivingEnt.position.z - Math.cos(rotY) * dist;
+    const cy = drivingEnt.position.y + height;
+    camera.position.lerp(new THREE.Vector3(cx, cy, cz), 0.1);
+    const lx = drivingEnt.position.x + Math.sin(rotY) * lookAhead;
+    const lz = drivingEnt.position.z + Math.cos(rotY) * lookAhead;
+    const ly = drivingEnt.position.y + 1.5;
+    camera.lookAt(lx, ly, lz);
+  }
+
   // Update MultiZone system
   if (window.__cereMultiZone && window.__cereMultiZone.update) {
     window.__cereMultiZone.update(dt, tSec, playerX, playerZ);
@@ -9571,6 +9606,7 @@ window.__cereStartShowcaseDrive = function(speed) {
     drivingEnt = starterCar;
     driveSpeed = Number(speed || 26);
     if (typeof playerRig !== 'undefined' && playerRig) playerRig.visible = false;
+    window.__cereShowcaseChaseCam = true;
     return true;
   }
   return false;
