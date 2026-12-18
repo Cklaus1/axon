@@ -55,6 +55,7 @@ import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
@@ -215,6 +216,16 @@ try {
     lastSceneTriangles = r.info.render.triangles;
   };
   composer.addPass(mainRenderPass);
+  try {
+    const gtaoPass = new GTAOPass(scene, camera, window.innerWidth, window.innerHeight);
+    gtaoPass.output = GTAOPass.OUTPUT.Default;
+    gtaoPass.blendIntensity = 0.56;
+    if (typeof gtaoPass.updateGtaoMaterial === 'function') {
+      gtaoPass.updateGtaoMaterial({ radius: 0.48, distanceExponent: 1.8, thickness: 1.0, scale: 1.1, samples: 10 });
+    }
+    composer.addPass(gtaoPass);
+    window.__cereGtaoPass = gtaoPass;
+  } catch (_) {}
   // Explicit UnsignedByteType FBO avoids NVIDIA ANGLE/EGL HalfFloatType AdditiveBlending blackout when Bloom precedes OutputPass.
   bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.30, 0.52, 0.85);
   composer.addPass(bloomPass);
