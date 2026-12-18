@@ -863,13 +863,15 @@ export function initBlockbusterMaps(ctx) {
     );
     sunDisc.position.set(540, 62, 190);
     sunDisc.lookAt(0, 12, 0);
+    sunDisc.renderOrder = 1;
     root.add(sunDisc);
     const sunHalo = new THREE.Mesh(
       new THREE.CircleGeometry(96, 32),
-      new THREE.MeshBasicMaterial({ color: 0xff8c42, transparent: true, opacity: 0.32, blending: THREE.AdditiveBlending, depthWrite: false, fog: false, side: THREE.DoubleSide })
+      new THREE.MeshBasicMaterial({ color: 0xff8c42, transparent: true, opacity: 0.30, blending: THREE.AdditiveBlending, depthWrite: false, fog: false, side: THREE.DoubleSide })
     );
-    sunHalo.position.set(542, 62, 191);
+    sunHalo.position.set(550, 62, 195);
     sunHalo.lookAt(0, 12, 0);
+    sunHalo.renderOrder = 0;
     root.add(sunHalo);
     setTimeout(() => {
       try {
@@ -1098,7 +1100,9 @@ export function initBlockbusterMaps(ctx) {
         pz = pt.z + right.z * side;
       }
       if (px > 215 && pz > -160) continue;
-      mountGlb('speedway_palm_tree_3d.glb', px, Math.max(0.05, gh(px, pz)), pz, 10.5, i * 0.7, root);
+      const py = gh(px, pz);
+      if (py > 10.0) continue;
+      mountGlb('speedway_palm_tree_3d.glb', px, Math.max(0.05, py), pz, 10.5, i * 0.7, root);
     }
     // Sculpted Motorsport Paddock Crew & Trackside Spectators (zero geometric cylinder crowds!)
     const paddockCast = [
@@ -2075,8 +2079,8 @@ export function initBlockbusterMaps(ctx) {
       if (!o || !o.isMesh || !o.material) return;
       const nm = String(o.name || '').toLowerCase();
       const gp = o.geometry && o.geometry.parameters;
-      const isTerrain = o.geometry && o.geometry.type === 'PlaneGeometry' && gp && (gp.widthSegments === 96 || gp.width >= 180 || nm.includes('terrain'));
-      if (_splatTex && isTerrain && !nm.includes('water') && !nm.includes('ocean') && !nm.includes('asphalt') && !nm.includes('ceiling')) {
+      const isTerrain = o.geometry && o.geometry.type === 'PlaneGeometry' && gp && (gp.widthSegments === 96 || (gp.width >= 260 && gp.widthSegments >= 16) || nm.includes('terrain'));
+      if (_splatTex && isTerrain && o.material.isMeshStandardMaterial && !nm.includes('water') && !nm.includes('ocean') && !nm.includes('asphalt') && !nm.includes('ceiling')) {
         // Compute per-vertex 4-channel slope+height vertex colors (flat meadow -> forest moss -> steep slate cliff rock!)
         const posAttr = o.geometry.attributes.position;
         const normAttr = o.geometry.attributes.normal;
@@ -2096,6 +2100,7 @@ export function initBlockbusterMaps(ctx) {
           }
           o.geometry.setAttribute('color', new THREE.BufferAttribute(cols, 3));
         }
+        o.material = o.material.clone();
         o.material.map = _splatTex;
         o.material.vertexColors = true;
         o.material.color.setHex(0xffffff);
