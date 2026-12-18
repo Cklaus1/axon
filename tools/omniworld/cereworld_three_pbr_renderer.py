@@ -208,14 +208,7 @@ try {
     lastSceneTriangles = r.info.render.triangles;
   };
   composer.addPass(mainRenderPass);
-  try {
-    const saoPass = new SAOPass(scene, camera);
-    saoPass.params.saoIntensity = 0.035;
-    saoPass.params.saoScale = 1.6;
-    saoPass.params.saoKernelRadius = 32;
-    saoPass.params.saoBlur = true;
-    composer.addPass(saoPass);
-  } catch (e) { console.warn('[cere] SAOPass init failed:', e && e.message || e); }
+  // SAOPass removed: it clears buffers and breaks Vivid60 FPS on NVIDIA GPUs.
   bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.30, 0.52, 0.85);
   composer.addPass(bloomPass);
   const CinemaGradePass = new ShaderPass({
@@ -226,7 +219,7 @@ try {
       uVignette: { value: 0.20 }
     },
     vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
-    fragmentShader: 'uniform sampler2D tDiffuse; uniform float uContrast; uniform float uSaturation; uniform float uVignette; varying vec2 vUv; void main(){ vec4 tex = texture2D(tDiffuse, vUv); vec3 c = tex.rgb; float luma = dot(c, vec3(0.2126, 0.7152, 0.0722)); c = mix(vec3(luma), c, uSaturation); c = (c - 0.5) * uContrast + 0.5; vec3 warm = vec3(1.03, 1.01, 0.96); vec3 cool = vec3(0.95, 0.98, 1.04); c *= mix(cool, warm, smoothstep(0.15, 0.85, luma)); float d = distance(vUv, vec2(0.5)); c *= smoothstep(0.95, 0.28, d * (1.0 + uVignette)); gl_FragColor = vec4(clamp(c, 0.0, 1.0), tex.a); }'
+    fragmentShader: 'uniform sampler2D tDiffuse; uniform float uContrast; uniform float uSaturation; uniform float uVignette; varying vec2 vUv; void main(){ vec4 tex = texture2D(tDiffuse, vUv); vec3 c = tex.rgb; float luma = dot(c, vec3(0.2126, 0.7152, 0.0722)); c = mix(vec3(luma), c, uSaturation); c = (c - 0.5) * uContrast + 0.5; vec3 warm = vec3(1.03, 1.01, 0.96); vec3 cool = vec3(0.95, 0.98, 1.04); c *= mix(cool, warm, smoothstep(0.15, 0.85, luma)); float d = distance(vUv, vec2(0.5)); c *= (1.0 - smoothstep(0.32, 0.92, d) * uVignette); gl_FragColor = vec4(clamp(c, 0.0, 1.0), tex.a); }'
   });
   composer.addPass(CinemaGradePass);
 } catch (_) {
