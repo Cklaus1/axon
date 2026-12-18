@@ -214,19 +214,41 @@ def verify_all_reconstructed_adapters(
     }
 
 
+def _qwen4_chunked_ce_and_top1(
+    model: Any,
+    ids: torch.Tensor,
+    dev: torch.device,
+    *,
+    head_chunk: int = 128,
+) -> tuple[float, torch.Tensor]:
+    """Compute exact shifted CE loss and top-1 vocab predictions via model.mixer + chunked lm_head_w."""
+    ids_d = ids.to(dev)
+    h = _run_qwen4_forward(model, ids_d)
+    x = model.mixer(h)  # [1, T, hidden]
+    t_len = int(x.shape[1]) - 1
+    if t_len <= 0:
+        return 0.0, torch.empty((1, 0), dtype=torch.long)
+    x_shift = x[0, :-1, :]  # [T-1, hidden]
+    y_shift = ids_d[0, 1:]  # [T-1]
+    ce_sum = 0.0
+    top1_parts: list[torch.Tensor] = []
+    for c0 in range(0, t_len, head_chunk):
+        c1 = min(t_len, c0 + head_chunk)
+        logits = F.linear(x_shift[c0:c1], model.lm_head_w).float()
+        ce_sum += float(F.cross_entropy(logits, y_shift[c0:c1], reduction="sum").item())
+        top1_parts.append(logits.argmax(dim=-1).cpu())
+        del logits
+    return ce_sum / max(1, t_len), torch.cat(top1_parts, dim=0).unsqueeze(0)
+
+
 def _eval_qwen4_val_loss(model: Any, eval_items: list[dict[str, torch.Tensor]], dev: torch.device) -> float:
     losses: list[float] = []
     with torch.no_grad():
         for ex in eval_items:
-            ids = ex["ids"].to(dev)
-            if ids.shape[1] < 2:
+            if ex["ids"].shape[1] < 2:
                 continue
-            logits = _run_qwen4_forward(model, ids)
-            loss = F.cross_entropy(
-                logits[:, :-1, :].float().reshape(-1, logits.shape[-1]),
-                ids[:, 1:].reshape(-1),
-            )
-            losses.append(float(loss.item()))
+            ce, _ = _qwen4_chunked_ce_and_top1(model, ex["ids"], dev)
+            losses.append(ce)
     return sum(losses) / max(1, len(losses))
 
 
@@ -308,13 +330,15 @@ def run_qwen4_downstream_canary(
         eval_items.append({"ids": ids})
 
     # Baseline metrics + top-1 logits on held-out prompts
-    val_base = _eval_qwen4_val_loss(model, eval_items, dev)
-    tok_s_base = _measure_model_tok_per_s(model, eval_items, dev)
+    base_losses: list[float] = []
     base_top1: list[torch.Tensor] = []
     with torch.no_grad():
         for ex in eval_items:
-            logits = _run_qwen4_forward(model, ex["ids"].to(dev))
-            base_top1.append(logits[:, :-1, :].argmax(dim=-1).cpu())
+            ce_i, p1_i = _qwen4_chunked_ce_and_top1(model, ex["ids"], dev)
+            base_losses.append(ce_i)
+            base_top1.append(p1_i)
+    val_base = sum(base_losses) / max(1, len(base_losses))
+    tok_s_base = _measure_model_tok_per_s(model, eval_items, dev)
 
     # Reconstruct verified deployed adapter & hot-patch
     deployed_mod, info = build_deployed_adapter(
@@ -329,16 +353,17 @@ def run_qwen4_downstream_canary(
         else:
             handles.append(patch_module_attr(model.layers[38], "linear_attn", deployed_mod))
 
-        val_after = _eval_qwen4_val_loss(model, eval_items, dev)
-        tok_s_after = _measure_model_tok_per_s(model, eval_items, dev)
+        after_losses: list[float] = []
         agree_hits = 0
         agree_tot = 0
         with torch.no_grad():
             for i, ex in enumerate(eval_items):
-                logits = _run_qwen4_forward(model, ex["ids"].to(dev))
-                p1 = logits[:, :-1, :].argmax(dim=-1).cpu()
+                ce_i, p1 = _qwen4_chunked_ce_and_top1(model, ex["ids"], dev)
+                after_losses.append(ce_i)
                 agree_hits += int((p1 == base_top1[i]).sum().item())
                 agree_tot += int(p1.numel())
+        val_after = sum(after_losses) / max(1, len(after_losses))
+        tok_s_after = _measure_model_tok_per_s(model, eval_items, dev)
         top1_agree = agree_hits / max(1, agree_tot)
     finally:
         for h in handles:

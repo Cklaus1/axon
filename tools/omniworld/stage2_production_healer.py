@@ -242,7 +242,12 @@ def heal_slot_production(
 
     t0 = time.perf_counter()
     from tokenizers import Tokenizer  # type: ignore
-    from qwen4_35b_full40_aligned_trainer import load_qwen4_35b_full40  # type: ignore
+    from qwen4_35b_full40_aligned_trainer import (  # type: ignore
+        evaluate_val_loss,
+        load_qwen4_35b_full40,
+        precompute_base_hidden_cache,
+        step_sft_with_kl,
+    )
 
     tok = Tokenizer.from_file(str(base_dir / "tokenizer.json"))
     model, _cfg, dense_lora_params = load_qwen4_35b_full40(
@@ -256,15 +261,19 @@ def heal_slot_production(
             p.zero_()
     d_model = int(getattr(model, "hidden_size", 2048))
 
-    encoded: list[torch.Tensor] = []
+    encoded: list[dict[str, torch.Tensor]] = []
     for txt in corpus:
-        ids = torch.tensor([tok.encode(txt).ids[:max_seq_len]], dtype=torch.long)
-        if ids.shape[1] >= 8:
-            encoded.append(ids)
+        full = list(tok.encode(txt).ids[:max_seq_len])
+        if len(full) >= 8:
+            ids_t = torch.tensor([full[:-1]], dtype=torch.long)
+            labels_t = torch.tensor([full[1:]], dtype=torch.long)
+            mask_t = torch.ones_like(labels_t, dtype=torch.bool)
+            encoded.append({"ids": ids_t, "labels": labels_t, "loss_mask": mask_t})
     split = max(4, int(len(encoded) * 0.85))
-    train_ids, val_ids = encoded[:split], encoded[split:]
+    train_items, val_items = encoded[:split], encoded[split:]
 
-    val_base = _eval_model_ce(model, val_ids, dev)
+    val_base = float(evaluate_val_loss(model, val_items, dev))
+    base_cache = precompute_base_hidden_cache(model, train_items, dev)
 
     adapter, info = build_deployed_adapter(
         slot, d_model=d_model, manifest_path=manifest_path, archive_path=archive_path, device=str(dev)
@@ -274,7 +283,6 @@ def heal_slot_production(
 
     handles: list[PatchHandle] = []
     try:
-        # Capture frozen teacher logits per step before patching, or keep unpatched teacher forward
         opt = torch.optim.AdamW(adapter.parameters(), lr=lr, weight_decay=1e-2)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=lr * 0.1)
 
@@ -285,36 +293,38 @@ def heal_slot_production(
         else:
             handles.append(patch_module_attr(model.layers[38], "linear_attn", adapter))
 
-        val_before = _eval_model_ce(model, val_ids, dev)
+        val_before = float(evaluate_val_loss(model, val_items, dev))
         best_val = val_before
         best_sd = {k: v.detach().cpu().clone() for k, v in adapter.state_dict().items()}
 
         kl_hist: list[float] = []
         ce_hist: list[float] = []
         opt.zero_grad(set_to_none=True)
+        n_train = max(1, len(train_items))
+        eff_accum = max(1, int(grad_accum))
         for step in range(1, max(1, steps) + 1):
-            ids = train_ids[(step - 1) % len(train_ids)].to(dev)
-            # Temporarily unpatch to compute frozen teacher logits cleanly
-            for h in handles:
-                h.unpatch()
-            with torch.no_grad():
-                t_logits = _run_qwen4_forward(model, ids)
-            # Re-patch for student forward
-            handles.clear()
-            if isinstance(adapter, nn.ModuleDict):
-                for lname, sub in adapter.items():
-                    idx = int(lname.lstrip("L"))
-                    handles.append(patch_module_attr(model.layers[idx], "linear_attn", sub))
-            else:
-                handles.append(patch_module_attr(model.layers[38], "linear_attn", adapter))
+            idx = (step - 1) % n_train
+            ex = train_items[idx]
+            ids = ex["ids"].to(dev)
+            labels = ex["labels"].to(dev)
+            mask = ex["loss_mask"].to(dev)
+            denom = float(max(1, int(mask.sum().item())) * eff_accum)
 
             adapter.train()
-            s_logits = _run_qwen4_forward(model, ids)
-            loss, kl_v, ce_v = reverse_kl_ce_loss(s_logits, t_logits, ids)
-            (loss / max(1, grad_accum)).backward()
+            ce_v, kl_v = step_sft_with_kl(
+                model,
+                ids,
+                labels,
+                mask,
+                denom=denom,
+                kl_beta=0.7,
+                segment=2,
+                head_chunk=256,
+                cached_x_base=base_cache[idx],
+            )
             kl_hist.append(kl_v)
             ce_hist.append(ce_v)
-            if step % max(1, grad_accum) == 0 or step == steps:
+            if step % eff_accum == 0 or step == steps:
                 torch.nn.utils.clip_grad_norm_(adapter.parameters(), 1.0)
                 opt.step()
                 sched.step()
@@ -322,14 +332,14 @@ def heal_slot_production(
 
             if step % max(20, steps // 10) == 0 or step == steps:
                 adapter.eval()
-                cur_val = _eval_model_ce(model, val_ids, dev)
+                cur_val = float(evaluate_val_loss(model, val_items, dev))
                 if cur_val < best_val:
                     best_val = cur_val
                     best_sd = {k: v.detach().cpu().clone() for k, v in adapter.state_dict().items()}
 
         adapter.load_state_dict({k: v.to(dev) for k, v in best_sd.items()}, strict=True)
         adapter.eval()
-        val_after = _eval_model_ce(model, val_ids, dev)
+        val_after = float(evaluate_val_loss(model, val_items, dev))
 
         max_leak = 0.0
         if isinstance(adapter, nn.ModuleDict):
