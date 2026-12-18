@@ -137,15 +137,7 @@ pub struct MicroVmPool {
 
 impl Drop for MicroVmPool {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::SeqCst);
-        if let Ok(mut q) = self.standby.lock() {
-            q.clear(); // Drops every StandbySlot, killing & reaping every Firecracker child.
-        }
-        if let Ok(mut handles) = self.bg_threads.lock() {
-            for h in handles.drain(..) {
-                let _ = h.join();
-            }
-        }
+        self.shutdown();
         let _ = fs::remove_dir_all(&self.pool_dir);
     }
 }
@@ -569,6 +561,10 @@ impl MicroVmPool {
         }
 
         let api_sock = slot_dir.join("fc.sock");
+        if self.shutdown.load(Ordering::SeqCst) {
+            let _ = fs::remove_dir_all(&slot_dir);
+            return Err("MicroVmPoolShutdown".into());
+        }
 
         let child = Command::new(&self.fc_bin)
             .current_dir(&slot_dir)
@@ -588,6 +584,10 @@ impl MicroVmPool {
             child,
             restore_ms: 0.0,
         };
+        // Re-check AFTER wrapping `child` in `StandbySlot` so `Drop` kills/reaps on early return!
+        if self.shutdown.load(Ordering::SeqCst) {
+            return Err("MicroVmPoolShutdown".into());
+        }
 
         wait_for_unix_socket(&api_sock, Duration::from_secs(2))?;
         // Keep standby slot PAUSED (0% idle CPU!) until a task arrives and resumes it.
@@ -608,6 +608,26 @@ impl MicroVmPool {
 
         slot.restore_ms = t0.elapsed().as_secs_f64() * 1000.0;
         Ok(slot)
+    }
+
+    /// Cleanly halt all background replenisher threads and kill/reap every standby Firecracker VM.
+    /// Must be called on daemon shutdown before `main()` exits so zero orphan Firecracker processes remain.
+    pub fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Ok(mut q) = self.standby.lock() {
+            q.clear();
+        }
+        let handles: Vec<std::thread::JoinHandle<()>> = self
+            .bg_threads
+            .lock()
+            .map(|mut h| h.drain(..).collect())
+            .unwrap_or_default();
+        for h in handles {
+            let _ = h.join();
+        }
+        if let Ok(mut q) = self.standby.lock() {
+            q.clear();
+        }
     }
 
     pub fn supports_program(&self, program: &str) -> bool {

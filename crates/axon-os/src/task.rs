@@ -344,6 +344,30 @@ pub fn run_sandboxed_task_with_limits(
     let task_id = format!("task_{}_{}", std::process::id(), seq);
     worlds.register_world_handle(&spec.world_id, &task_id)?;
 
+    run_sandboxed_task_in_dir(
+        &world.work_dir,
+        &world.target_dir,
+        &world.world_id,
+        task_id,
+        spec,
+        limits,
+    )
+}
+
+/// Lock-free sandboxed worker execution inside `(work_dir, target_dir)` without borrowing
+/// `WorldManager`, enabling true multi-client concurrent execution inside `axond`.
+pub fn run_sandboxed_task_in_dir(
+    work_dir: &Path,
+    target_dir: &Path,
+    world_id: &str,
+    task_id: String,
+    spec: &TaskSpec,
+    limits: &TaskLimits,
+) -> Result<TaskExit, String> {
+    if spec.program.trim().is_empty() {
+        return Err("TaskSpec.program cannot be empty".into());
+    }
+
     // Build Landlock ruleset FD in parent BEFORE spawn so `pre_exec` remains strictly async-signal-safe.
     #[cfg(target_os = "linux")]
     let landlock_fd: i32 = if limits.enable_landlock {
@@ -358,7 +382,7 @@ pub fn run_sandboxed_task_with_limits(
         ];
         ro_owned.extend(limits.landlock_read_only_roots.iter().cloned());
         let ro_refs: Vec<&Path> = ro_owned.iter().map(|p| p.as_path()).collect();
-        let rw_refs: Vec<&Path> = vec![world.work_dir.as_path(), world.target_dir.as_path()];
+        let rw_refs: Vec<&Path> = vec![work_dir, target_dir];
         match build_landlock_ruleset(&rw_refs, &ro_refs) {
             Ok(Some(fd)) => fd,
             Ok(None) => -1,
@@ -374,11 +398,11 @@ pub fn run_sandboxed_task_with_limits(
 
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
-        .current_dir(&world.work_dir)
+        .current_dir(work_dir)
         .env_clear()
         .env("PATH", "/usr/local/bin:/usr/bin:/bin")
-        .env("CARGO_TARGET_DIR", &world.target_dir)
-        .env("AXON_WORLD_ID", &world.world_id)
+        .env("CARGO_TARGET_DIR", target_dir)
+        .env("AXON_WORLD_ID", world_id)
         .env("AXON_TASK_ID", &task_id)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

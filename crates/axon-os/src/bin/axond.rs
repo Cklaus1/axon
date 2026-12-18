@@ -706,8 +706,32 @@ fn main() -> ExitCode {
         }
     };
 
-    eprintln!("axond: listening on {} (mode 0600)", sock.display());
-    let res = axon_os::axond::run_server_loop(&listener, &mut state, &SHUTDOWN, max_connections);
+    eprintln!("axond: listening on {} (mode 0600, multi-client concurrent)", sock.display());
+    let state_arc = std::sync::Arc::new(std::sync::Mutex::new(state));
+    let shutdown_arc = std::sync::Arc::new(AtomicBool::new(false));
+    let stop_watcher = std::sync::Arc::clone(&shutdown_arc);
+    let watcher = std::thread::spawn(move || {
+        while !stop_watcher.load(Ordering::Relaxed) {
+            if SHUTDOWN.load(Ordering::Relaxed) {
+                stop_watcher.store(true, Ordering::Relaxed);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+    let res = axon_os::axond::run_server_loop_concurrent(
+        &listener,
+        std::sync::Arc::clone(&state_arc),
+        &shutdown_arc,
+        max_connections,
+    );
+    shutdown_arc.store(true, Ordering::Relaxed);
+    let _ = watcher.join();
+    if let Ok(guard) = state_arc.lock() {
+        if let Some(ref pool) = guard.microvm_pool {
+            pool.shutdown();
+        }
+    }
     let _ = std::fs::remove_file(&sock);
 
     match res {
