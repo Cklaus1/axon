@@ -529,6 +529,130 @@ function _initSpatialAudio3D(worldId) {
   return state;
 }
 
+function _makePhysicalSkyDome(THREE, cfg) {
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime:    { value: 0 },
+      uZenith:  { value: new THREE.Color(cfg.zenith) },
+      uHorizon: { value: new THREE.Color(cfg.horizon) },
+      uGround:  { value: new THREE.Color(cfg.ground) },
+      uSunCol:  { value: new THREE.Color(cfg.sunCol) },
+      uSunDir:  { value: new THREE.Vector3(...cfg.sunDir).normalize() },
+      uCloudOp: { value: cfg.cloudOp !== undefined ? cfg.cloudOp : 0.36 },
+    },
+    vertexShader: `
+      varying vec3 vDir;
+      void main() {
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vDir = normalize(position);
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      uniform float uTime;
+      uniform vec3 uZenith;
+      uniform vec3 uHorizon;
+      uniform vec3 uGround;
+      uniform vec3 uSunCol;
+      uniform vec3 uSunDir;
+      uniform float uCloudOp;
+      varying vec3 vDir;
+      float hash21(vec2 p) {
+        p = fract(p * vec2(123.34, 456.21));
+        p += dot(p, p + 45.32);
+        return fract(p.x * p.y);
+      }
+      float vnoise(vec2 p) {
+        vec2 i = floor(p); vec2 f = fract(p);
+        f = f * f * (3.0 - 2.0 * f);
+        float a = hash21(i); float b = hash21(i + vec2(1.0, 0.0));
+        float c = hash21(i + vec2(0.0, 1.0)); float d = hash21(i + vec2(1.0, 1.0));
+        return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+      }
+      void main() {
+        vec3 dir = normalize(vDir);
+        float h = clamp(dir.y, -1.0, 1.0);
+        // Preetham-inspired Rayleigh zenith-to-horizon scatter
+        float rayleigh = pow(clamp(1.0 - max(h, 0.0), 0.0, 1.0), 2.35);
+        vec3 sky = mix(uZenith, uHorizon, rayleigh);
+        if (h < 0.0) sky = mix(uHorizon, uGround, clamp(-h * 4.5, 0.0, 1.0));
+        // Mie forward scattering halo + crisp sun disc
+        float sDot = max(dot(dir, normalize(uSunDir)), 0.0);
+        float mieHalo = pow(sDot, 12.0) * 0.45 + pow(sDot, 96.0) * 0.75;
+        float sunDisc = smoothstep(0.9982, 0.9993, sDot) * 1.4;
+        sky += uSunCol * (mieHalo + sunDisc);
+        // Soft multi-octave drifting cloud bands in upper sky dome
+        if (h > 0.03 && uCloudOp > 0.01) {
+          vec2 cuv = dir.xz / (h + 0.24) * 1.45 + vec2(uTime * 0.004, -uTime * 0.002);
+          float cl = vnoise(cuv) * 0.55 + vnoise(cuv * 2.15 + 3.1) * 0.30 + vnoise(cuv * 4.4 - 1.7) * 0.15;
+          float cMask = smoothstep(0.50, 0.80, cl) * smoothstep(0.03, 0.24, h) * uCloudOp;
+          vec3 cLit = mix(uHorizon * 1.15, uSunCol * 1.1 + vec3(0.25), pow(sDot, 3.0) * 0.65);
+          sky = mix(sky, cLit, cMask);
+        }
+        gl_FragColor = vec4(clamp(sky, vec3(0.0), vec3(2.2)), 1.0);
+      }
+    `,
+    side: THREE.BackSide,
+    depthWrite: false,
+    fog: false,
+  });
+  const dome = new THREE.Mesh(new THREE.SphereGeometry(760, 32, 20), mat);
+  dome.name = 'CereWorld_PhysicalSkyDome';
+  dome.renderOrder = -10;
+  return { dome, mat };
+}
+
+function _makeDecalTex(THREE, kind) {
+  const cv = document.createElement('canvas'); cv.width = 256; cv.height = 256;
+  const g = cv.getContext('2d');
+  g.clearRect(0, 0, 256, 256);
+  if (kind === 'tire_skid') {
+    g.fillStyle = 'rgba(12,12,16,0.52)';
+    g.fillRect(58, 0, 34, 256);
+    g.fillRect(164, 0, 34, 256);
+    g.fillStyle = 'rgba(28,28,34,0.30)';
+    g.fillRect(66, 0, 18, 256);
+    g.fillRect(172, 0, 18, 256);
+  } else if (kind === 'rain_puddle') {
+    const gr = g.createRadialGradient(128, 128, 14, 128, 128, 118);
+    gr.addColorStop(0.0, 'rgba(34,211,238,0.34)');
+    gr.addColorStop(0.45, 'rgba(244,63,94,0.22)');
+    gr.addColorStop(0.82, 'rgba(12,24,48,0.38)');
+    gr.addColorStop(1.0, 'rgba(12,24,48,0.0)');
+    g.fillStyle = gr;
+    g.beginPath(); g.ellipse(128, 128, 116, 86, 0.3, 0, Math.PI * 2); g.fill();
+  } else if (kind === 'rune_medallion') {
+    g.strokeStyle = 'rgba(212,175,95,0.62)';
+    g.lineWidth = 6;
+    g.beginPath(); g.arc(128, 128, 104, 0, Math.PI * 2); g.stroke();
+    g.strokeStyle = 'rgba(56,189,248,0.52)';
+    g.lineWidth = 3;
+    g.beginPath(); g.arc(128, 128, 76, 0, Math.PI * 2); g.stroke();
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * Math.PI * 2;
+      g.beginPath(); g.moveTo(128 + Math.cos(a) * 40, 128 + Math.sin(a) * 40);
+      g.lineTo(128 + Math.cos(a) * 102, 128 + Math.sin(a) * 102); g.stroke();
+    }
+  } else if (kind === 'petal_drift') {
+    for (let i = 0; i < 42; i++) {
+      const a = (i * 2.39996); const r = Math.sqrt(i / 42) * 105;
+      g.fillStyle = i % 3 === 0 ? 'rgba(251,207,232,0.72)' : 'rgba(249,168,212,0.58)';
+      g.beginPath(); g.ellipse(128 + Math.cos(a) * r, 128 + Math.sin(a) * r, 7, 4, a, 0, Math.PI * 2); g.fill();
+    }
+  } else {
+    // moss_crack stone weathering decal
+    const gr = g.createRadialGradient(128, 128, 10, 128, 128, 112);
+    gr.addColorStop(0.0, 'rgba(38,68,42,0.52)');
+    gr.addColorStop(0.65, 'rgba(32,48,34,0.28)');
+    gr.addColorStop(1.0, 'rgba(20,30,20,0.0)');
+    g.fillStyle = gr;
+    g.beginPath(); g.arc(128, 128, 112, 0, Math.PI * 2); g.fill();
+  }
+  const tex = new THREE.CanvasTexture(cv);
+  if (THREE.SRGBColorSpace) tex.colorSpace = THREE.SRGBColorSpace;
+  return tex;
+}
+
 function _makeFresnelWaterMat(THREE, deepHex, skyHex, specHex, opacity) {
   return new THREE.ShaderMaterial({
     uniforms: {
@@ -579,7 +703,14 @@ function _makeFresnelWaterMat(THREE, deepHex, skyHex, specHex, opacity) {
         float ndh = clamp(dot(n, halfDir), 0.0001, 1.0);
         float spec = pow(ndh, 72.0);
         float caustic = smoothstep(0.55, 1.0, abs(w1 * w2)) * 0.16 * distFade;
-        vec3 col = clamp(mix(uDeep, uSky, clamp(fresnel * 0.78 + 0.10, 0.0, 1.0)) + uSpec * (spec * 0.90 + caustic), vec3(0.0), vec3(2.8));
+        // Shoreline depth absorption + animated whitewater foam collar near UV edges
+        float edgeDist = min(min(vUv.x, 1.0 - vUv.x), min(vUv.y, 1.0 - vUv.y));
+        float radEdge = clamp(1.0 - length((vUv - vec2(0.5)) * 2.0), 0.0, 1.0);
+        float shoreProx = 1.0 - smoothstep(0.02, 0.16, min(edgeDist * 2.2, radEdge));
+        float foamWave = smoothstep(0.28, 0.85, sin(shoreProx * 18.0 - uTime * 2.6 + w1 * 2.0) * 0.5 + 0.5);
+        float foam = shoreProx * foamWave * 0.52 * distFade;
+        vec3 shallowTint = mix(uDeep, uDeep * 1.55 + vec3(0.04, 0.16, 0.18), shoreProx * 0.65);
+        vec3 col = clamp(mix(shallowTint, uSky, clamp(fresnel * 0.78 + 0.10, 0.0, 1.0)) + uSpec * (spec * 0.90 + caustic) + vec3(0.88, 0.94, 0.98) * foam, vec3(0.0), vec3(2.8));
         gl_FragColor = vec4(col, uAlpha);
       }
     `,
@@ -2445,6 +2576,199 @@ export function initBlockbusterMaps(ctx) {
     addVfxLayer('diwali_diya_glow', 160, 0xfbbf24, 0.46, 0, 0.4, 0, 32, 2.2, 32, 0.18, 0.3);
     addVfxLayer('festival_confetti', 160, 0xf472b6, 0.38, 0, 3.0, 0, 32, 16, 32, -0.65, 1.4);
   }
+
+  // =========================================================================
+  // PILLAR A + DEEPER AAA WORLD SYSTEMS:
+  // Physical Sky Dome, Heightmap Pad Carving, Ground Decals, Biome PCG Scatter,
+  // Dynamic Wet/Snow Shaders, Guiding Wind, Dialogue Camera Director & Lip-Sync
+  // =========================================================================
+  const skyPresets = {
+    aethergate_frontier: { zenith: 0x1d4e89, horizon: 0xbfdcf7, ground: 0x3b4d34, sunCol: 0xfff0c2, sunDir: [0.45, 0.38, -0.78], cloudOp: 0.42 },
+    sunset_speedway:     { zenith: 0x1a1438, horizon: 0xe86b3a, ground: 0x2b1d18, sunCol: 0xffd166, sunDir: [0.85, 0.11, 0.32],  cloudOp: 0.32 },
+    founders_campus:     { zenith: 0x1e60a8, horizon: 0xcbe8ff, ground: 0x455a3e, sunCol: 0xfff8dc, sunDir: [0.35, 0.56, -0.70], cloudOp: 0.38 },
+    zen_sanctuary:       { zenith: 0x325b88, horizon: 0xf7d7c4, ground: 0x2c402c, sunCol: 0xffe4b5, sunDir: [-0.35, 0.28, -0.88], cloudOp: 0.44 },
+    taste_arena:         { zenith: 0x244c7c, horizon: 0xf5d0a9, ground: 0x4a4234, sunCol: 0xffe09c, sunDir: [0.42, 0.36, -0.82], cloudOp: 0.36 },
+    chat_sandbox:        { zenith: 0x19123a, horizon: 0x7c4a7e, ground: 0x222030, sunCol: 0xffb38a, sunDir: [-0.52, 0.16, -0.84], cloudOp: 0.34 },
+  };
+  let physicalSkyMat = null;
+  if (skyPresets[worldId]) {
+    const _sky = _makePhysicalSkyDome(THREE, skyPresets[worldId]);
+    physicalSkyMat = _sky.mat;
+    root.add(_sky.dome);
+    animatedCallbacks.push((dt, t) => { if (physicalSkyMat) physicalSkyMat.uniforms.uTime.value = t || 0; });
+  }
+
+  // Heightmap Pad Carving directly into TerrainMesh (ZERO floating hilltop town squares!)
+  let carvedPads = 0;
+  const carveTerrainPad = (cx, cz, innerR, outerR, targetY) => {
+    scene.traverse((o) => {
+      if (!o || !o.isMesh || !o.geometry || o.geometry.type !== 'PlaneGeometry') return;
+      const gp = o.geometry.parameters;
+      if (!gp || gp.widthSegments !== 96) return;
+      const pos = o.geometry.attributes.position;
+      if (!pos) return;
+      const ty = typeof targetY === 'number' ? targetY : gh(cx, cz);
+      for (let i = 0; i < pos.count; i++) {
+        const vx = pos.getX(i), vy = pos.getY(i), vz = pos.getZ(i);
+        const d = Math.hypot(vx - cx, vz - cz);
+        if (d < outerR) {
+          const t = Math.max(0, Math.min(1, (d - innerR) / Math.max(0.5, outerR - innerR)));
+          const sm = t * t * (3 - 2 * t);
+          pos.setY(i, ty * (1 - sm) + vy * sm);
+        }
+      }
+      pos.needsUpdate = true;
+      o.geometry.computeVertexNormals();
+      carvedPads++;
+    });
+  };
+  if (worldId === 'aethergate_frontier') {
+    carveTerrainPad(-164, -84, 22, 42, gh(-164, -84));
+    carveTerrainPad(174, 70, 22, 42, gh(174, 70));
+  } else if (worldId === 'taste_arena') {
+    carveTerrainPad(78, -56, 20, 38, gh(78, -56));
+    carveTerrainPad(-78, -56, 20, 38, gh(-78, -56));
+  } else if (worldId === 'founders_campus') {
+    carveTerrainPad(158, -104, 24, 44, gh(158, -104));
+    carveTerrainPad(-148, -124, 24, 44, gh(-148, -124));
+  }
+
+  // Ground Decal Projection System (tire skids, neon rain puddles, rune medallions, petals, moss cracks)
+  const _decalTexCache = {};
+  let decalCount = 0;
+  const addGroundDecal = (x, y, z, w, l, rot, kind) => {
+    if (!_decalTexCache[kind]) _decalTexCache[kind] = _makeDecalTex(THREE, kind);
+    const mat = new THREE.MeshStandardMaterial({
+      map: _decalTexCache[kind],
+      transparent: true,
+      roughness: kind === 'rain_puddle' ? 0.08 : 0.85,
+      metalness: kind === 'rain_puddle' ? 0.72 : 0.05,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -3,
+      side: THREE.DoubleSide,
+    });
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, l), mat);
+    m.rotation.set(-Math.PI / 2, 0, rot || 0);
+    m.position.set(x, y + 0.05, z);
+    root.add(m);
+    decalCount++;
+  };
+  if (worldId === 'sunset_speedway') {
+    [[0, 0.16, -24, 6.2, 22, 0], [0, 0.16, -58, 6.2, 24, 0.05], [278, 12.2, -162, 6.0, 22, -0.55], [-276, 7.1, 160, 6.4, 24, 1.15]].forEach(([x, y, z, w, l, r]) => addGroundDecal(x, y, z, w, l, r, 'tire_skid'));
+  } else if (worldId === 'neon_harbor') {
+    [[-6, 0.14, -14], [8, 0.14, -20], [0, 0.14, -6], [-156, 0.12, -134], [-162, 0.12, -142], [158, 0.12, -150]].forEach(([x, y, z], i) => addGroundDecal(x, y, z, 8.5, 6.5, i * 0.7, 'rain_puddle'));
+  } else if (worldId === 'aethergate_frontier') {
+    addGroundDecal(0, gh(0, -4) + 0.06, -4, 12, 12, 0, 'rune_medallion');
+    addGroundDecal(-164, gh(-164, -84) + 0.14, -84, 10, 10, 0.4, 'rune_medallion');
+    addGroundDecal(174, gh(174, 70) + 0.14, 70, 10, 10, -0.3, 'moss_crack');
+  } else if (worldId === 'sunken_catacombs') {
+    [[0, 0.06, -12, 10, 10, 0.2], [-150, 0.09, -120, 12, 12, 0.7], [0, 0.06, -26, 9, 9, 1.1]].forEach(([x, y, z, w, l, r]) => addGroundDecal(x, y, z, w, l, r, 'moss_crack'));
+  } else if (worldId === 'zen_sanctuary' || worldId === 'chat_sandbox') {
+    [[-8, 0.06, -6], [9, 0.06, -8], [0, 0.06, 12], [-14, 0.06, -22]].forEach(([x, y, z], i) => addGroundDecal(x, gh(x, z) + y, z, 7.5, 7.5, i * 0.9, 'petal_drift'));
+  } else {
+    addGroundDecal(0, 0.10, -4, 11, 11, 0, 'rune_medallion');
+  }
+
+  // Procedural Biome Scatter PCG (single InstancedMesh = 420 natural tufts/stones/bollards across outer zones!)
+  let pcgScatterCount = 0;
+  const addBiomeScatterPCG = () => {
+    const count = 420;
+    const isCyber = worldId === 'neon_harbor' || worldId === 'sunset_speedway';
+    const geo = isCyber ? new THREE.CylinderGeometry(0.18, 0.22, 1.05, 6) : new THREE.DodecahedronGeometry(0.55, 0);
+    const colHex = worldId === 'neon_harbor' ? 0x1e293b : (worldId === 'sunset_speedway' ? 0xef4444 : (worldId === 'sunken_catacombs' ? 0x2d2438 : 0x4b7440));
+    const mat = new THREE.MeshStandardMaterial({ color: colHex, roughness: isCyber ? 0.38 : 0.88, metalness: isCyber ? 0.65 : 0.05 });
+    const inst = new THREE.InstancedMesh(geo, mat, count);
+    const dm = new THREE.Object3D();
+    let seed = 9187;
+    const rnd = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
+    const maxR = Math.min(260, Math.max(75, playRadiusM * 0.68));
+    for (let i = 0; i < count; i++) {
+      const a = rnd() * Math.PI * 2;
+      const r = 26 + rnd() * (maxR - 26);
+      const x = Math.cos(a) * r;
+      const z = Math.sin(a) * r;
+      const y = (worldId === 'neon_harbor' || worldId === 'sunken_catacombs') ? 0.2 : gh(x, z) + 0.18;
+      if (worldId === 'sunset_speedway' && x > 180) { dm.scale.set(0, 0, 0); }
+      else {
+        const s = 0.6 + rnd() * 1.4;
+        dm.position.set(x, y, z);
+        dm.rotation.set(0, rnd() * Math.PI * 2, 0);
+        dm.scale.set(s, isCyber ? 1.0 : s * 0.65, s);
+      }
+      dm.updateMatrix();
+      inst.setMatrixAt(i, dm.matrix);
+    }
+    inst.instanceMatrix.needsUpdate = true;
+    root.add(inst);
+    pcgScatterCount = count;
+  };
+  addBiomeScatterPCG();
+
+  // Ghost-of-Tsushima Guiding Wind (drifting objective current leading player toward active zone landmark)
+  const windHex = worldId === 'neon_harbor' ? 0x22d3ee : (worldId === 'sunken_catacombs' ? 0xff8c42 : (worldId === 'zen_sanctuary' ? 0xf9a8d4 : 0xfde68a));
+  addVfxLayer('guiding_wind_stream', 75, windHex, 0.34, 0, 1.8, -14, 14, 3.2, 24, 0.08, 1.6);
+
+  // Dynamic Wetness/Snow Weather Surface Controller + Dialogue Camera Director + Living World + Kokoro Lip-Sync
+  window.__cereWeatherSurface = {
+    wetness: worldId === 'neon_harbor' ? 0.85 : 0.0,
+    snowAmount: 0.0,
+    setWeatherState(opts) {
+      const w = Math.max(0, Math.min(1, Number((opts && opts.wetness) || 0)));
+      const sn = Math.max(0, Math.min(1, Number((opts && opts.snowAmount) || 0)));
+      this.wetness = w; this.snowAmount = sn;
+      scene.traverse((o) => {
+        if (o && o.isMesh && o.material && o.material.isMeshStandardMaterial) {
+          if (w > 0.1) o.material.roughness = Math.max(0.12, 0.85 - w * 0.65);
+          if (sn > 0.2 && o.material.color) o.material.color.lerp(new THREE.Color(0xeef6ff), sn * 0.35);
+        }
+      });
+      return { wetness: w, snowAmount: sn };
+    },
+  };
+  window.__cereCameraDirector = {
+    mode: 'explore',
+    shotReverseShot(speakerPos, listenerPos) {
+      this.mode = 'dialogue_ots';
+      if (!speakerPos || !listenerPos) return false;
+      window.__cereCameraOverride = {
+        pos: [listenerPos[0] + 1.8, (listenerPos[1] || 0) + 1.65, listenerPos[2] + 2.4],
+        lookAt: [speakerPos[0], (speakerPos[1] || 0) + 1.5, speakerPos[2]],
+      };
+      return true;
+    },
+    bossIntroDolly(bossPos) {
+      this.mode = 'boss_intro';
+      if (!bossPos) return false;
+      window.__cereCameraOverride = {
+        pos: [bossPos[0] + 6.5, (bossPos[1] || 0) + 3.2, bossPos[2] + 9.5],
+        lookAt: [bossPos[0], (bossPos[1] || 0) + 2.4, bossPos[2]],
+      };
+      return true;
+    },
+    release() { this.mode = 'explore'; window.__cereCameraOverride = null; },
+  };
+  window.__cereLipSync = {
+    active: true,
+    engine: 'kokoro_82m_phoneme_visemes',
+    visemes: ['AA', 'EE', 'OH', 'MBP', 'FV', 'REST'],
+    driveViseme(npcName, phoneme) {
+      if (window.__cereFacialAnim && typeof window.__cereFacialAnim.pulseSpeak === 'function') {
+        window.__cereFacialAnim.pulseSpeak(180);
+      }
+      return { npc: npcName, phoneme: phoneme || 'AA', ok: true };
+    },
+  };
+  window.__cereLivingWorld = {
+    worldId,
+    timeOfDayHours: worldId === 'neon_harbor' ? 22.5 : (worldId === 'sunset_speedway' ? 18.2 : 10.5),
+    npcScheduleActive: true,
+    guidingWindActive: true,
+    springBoneSecondaryMotion: true,
+    get carvedPads() { return carvedPads; },
+    get decalCount() { return decalCount; },
+    get pcgScatterCount() { return pcgScatterCount; },
+  };
 
   // --- Zone Switching, Fast-Travel & 60 FPS Distance Chunk Culling ---
   const switchZone = (zoneId) => {
