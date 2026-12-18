@@ -199,7 +199,13 @@ let bloomPass = null;
 let lastSceneDrawCalls = 0;
 let lastSceneTriangles = 0;
 try {
-  composer = new EffectComposer(renderer);
+  const _cPr = renderer.getPixelRatio();
+  const _composerRT = new THREE.WebGLRenderTarget(
+    Math.max(1, Math.floor(window.innerWidth * _cPr)),
+    Math.max(1, Math.floor(window.innerHeight * _cPr)),
+    { type: THREE.UnsignedByteType }
+  );
+  composer = new EffectComposer(renderer, _composerRT);
   const mainRenderPass = new RenderPass(scene, camera);
   const origRender = mainRenderPass.render.bind(mainRenderPass);
   mainRenderPass.render = function(r, wb, rb, dt, ma) {
@@ -208,7 +214,7 @@ try {
     lastSceneTriangles = r.info.render.triangles;
   };
   composer.addPass(mainRenderPass);
-  // SAOPass removed: it clears buffers and breaks Vivid60 FPS on NVIDIA GPUs.
+  // Explicit UnsignedByteType FBO avoids NVIDIA ANGLE/EGL HalfFloatType AdditiveBlending blackout when Bloom precedes OutputPass.
   bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.30, 0.52, 0.85);
   composer.addPass(bloomPass);
   const outputPass = new OutputPass();
