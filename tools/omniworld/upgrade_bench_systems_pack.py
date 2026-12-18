@@ -1226,6 +1226,320 @@ def _bench_cyber_living_media_fsq_twin(dev: torch.device, archive: dict[str, Any
     )
 
 
+# ---------------------------------------------------------------------------
+# Family 6: CereWorld-WorldBuilder (7 Slots)
+# ---------------------------------------------------------------------------
+
+def _bench_worldbuilder_taste_prm_router(dev: torch.device, archive: dict[str, Any]) -> dict[str, Any]:
+    """Calibrated 4-pillar Mel Taste PRM + selective Fable/Neon teacher router vs always-escalate baseline.
+
+    Scores 4-pillar asset/motion/terrain/audio evidence sequences on a 0..10 AAA rubric, skips
+    expensive teacher calls when clearly passing/failing (|pred - 7.0| >= 1.2), and verifies
+    both held-out MSE reduction and teacher-call speedup.
+    """
+    win_name, op_cls = _load_top_op(archive, "verifier", "verifier_calibrated_gated_prm")
+    torch.manual_seed(601)
+    d, seq = 64, 8
+    w_true = torch.randn(d, device=dev) / math.sqrt(d)
+    op = op_cls(d_model=d, n_heads=4).to(dev)
+    head = nn.Linear(d, 1).to(dev)
+    opt = torch.optim.AdamW(list(op.parameters()) + list(head.parameters()), lr=3e-3)
+
+    def _sample(bsz: int, gen: torch.Generator | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        x = torch.randn(bsz, seq, d, device=dev, generator=gen)
+        pooled = x.mean(dim=1)
+        # Target AAA taste score in [2.0, 9.5] centered around 6.0
+        raw = (pooled @ w_true) * 2.2
+        y = 6.0 + 3.5 * torch.tanh(raw)
+        return x, y
+
+    for step in range(55):
+        g = torch.Generator(device=dev).manual_seed(6000 + step)
+        x, y = _sample(6, gen=g)
+        opt.zero_grad()
+        pred = 6.0 + 3.5 * torch.tanh(head(op(x).mean(dim=1)).squeeze(-1))
+        F.mse_loss(pred, y).backward()
+        opt.step()
+    op.eval()
+    head.eval()
+    with torch.no_grad():
+        g_eval = torch.Generator(device=dev).manual_seed(6999)
+        x_ev, y_ev = _sample(48, gen=g_eval)
+        pred_ev = 6.0 + 3.5 * torch.tanh(head(op(x_ev).mean(dim=1)).squeeze(-1))
+        base_mse = float(F.mse_loss(torch.full_like(y_ev, 6.0), y_ev).item())
+        win_mse = float(F.mse_loss(pred_ev, y_ev).item())
+        escalated = int(((pred_ev - 7.0).abs() < 1.2).sum().item())
+        teacher_speedup = 48.0 / max(1.0, float(escalated))
+        gate_acc = float(((pred_ev >= 7.0) == (y_ev >= 7.0)).float().mean().item())
+    return _make_row(
+        slot="worldbuilder_taste_prm_router", family="CereWorld-WorldBuilder",
+        subsystem="cereworld_aaa_asset_taste_pipeline / mel_taste_prm",
+        baseline_score=base_mse, winner_score=win_mse, higher_is_better=False,
+        speedup_ratio=round(max(1.0, teacher_speedup), 3),
+        invariant_ok=bool(math.isfinite(win_mse) and gate_acc >= 0.70),
+        details={"op": win_name[:40], "gate_acc": round(gate_acc, 4), "escalated_of_48": escalated, "teacher_speedup": round(teacher_speedup, 2)},
+    )
+
+
+def _bench_worldbuilder_boss_motion_geom(dev: torch.device, archive: dict[str, Any]) -> dict[str, Any]:
+    """SE(3)-aware 3D skeletal boss motion predictor vs static persistence/sinusoidal baseline."""
+    win_name, op_cls = _load_top_op(archive, "geom_3d_motion", "geom_3d_householder_equivariant")
+    torch.manual_seed(611)
+    d, seq = 64, 16
+    q, _ = torch.linalg.qr(torch.randn(d, d, device=dev))
+    op = op_cls(d_model=d, n_heads=4).to(dev)
+    head = nn.Linear(d, d, bias=False).to(dev)
+    opt = torch.optim.AdamW(list(op.parameters()) + list(head.parameters()), lr=3e-3)
+
+    def _sample(bsz: int, gen: torch.Generator | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        h = torch.randn(bsz, d, device=dev, generator=gen) * 0.6
+        frames = []
+        for _ in range(seq + 1):
+            eps = torch.randn(bsz, d, device=dev, generator=gen) * 0.18
+            h = torch.tanh(0.84 * (h @ q) + eps)
+            frames.append(h)
+        full = torch.stack(frames, dim=1)
+        return full[:, :-1, :], full[:, 1:, :]
+
+    for step in range(55):
+        g = torch.Generator(device=dev).manual_seed(6100 + step)
+        x, tgt = _sample(4, gen=g)
+        opt.zero_grad()
+        F.mse_loss(head(op(x)), tgt).backward()
+        opt.step()
+    op.eval()
+    head.eval()
+    with torch.no_grad():
+        g_eval = torch.Generator(device=dev).manual_seed(6199)
+        x_ev, tgt_ev = _sample(12, gen=g_eval)
+        pred_ev = head(op(x_ev))
+        base_mse = float(F.mse_loss(x_ev, tgt_ev).item())
+        win_mse = float(F.mse_loss(pred_ev, tgt_ev).item())
+    return _make_row(
+        slot="worldbuilder_boss_motion_geom", family="CereWorld-WorldBuilder",
+        subsystem="cereworld_aaa_asset_taste_pipeline / boss_rig_motion",
+        baseline_score=base_mse, winner_score=win_mse, higher_is_better=False, speedup_ratio=1.0,
+        invariant_ok=bool(math.isfinite(win_mse) and torch.isfinite(pred_ev).all().item()),
+        details={"op": win_name[:40], "seq": seq, "d": d},
+    )
+
+
+def _bench_worldbuilder_foley_audio_shaper(dev: torch.device, archive: dict[str, Any]) -> dict[str, Any]:
+    """Dilated-conv neural foley transient/resonance shaper vs raw procedural noisy waveform."""
+    win_name, op_cls = _load_top_op(archive, "music_sfx", "music_householder_dilated_conv")
+    torch.manual_seed(621)
+    d, seq = 64, 16
+    q, _ = torch.linalg.qr(torch.randn(d, d, device=dev))
+    op = op_cls(d_model=d, n_heads=4).to(dev)
+    head = nn.Linear(d, d, bias=False).to(dev)
+    opt = torch.optim.AdamW(list(op.parameters()) + list(head.parameters()), lr=3e-3)
+
+    def _sample(bsz: int, gen: torch.Generator | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        h = torch.randn(bsz, d, device=dev, generator=gen) * 0.55
+        frames = []
+        for _ in range(seq):
+            h = 0.86 * h + 0.22 * (torch.randn(bsz, d, device=dev, generator=gen) @ q)
+            frames.append(torch.tanh(h))
+        clean = torch.stack(frames, dim=1)
+        noisy = clean + 0.55 * torch.randn(clean.shape, device=dev, dtype=clean.dtype, generator=gen)
+        return noisy, clean
+
+    for step in range(55):
+        g = torch.Generator(device=dev).manual_seed(6200 + step)
+        noisy, clean = _sample(4, gen=g)
+        opt.zero_grad()
+        F.mse_loss(head(op(noisy)), clean).backward()
+        opt.step()
+    op.eval()
+    head.eval()
+    with torch.no_grad():
+        g_eval = torch.Generator(device=dev).manual_seed(6299)
+        noisy, clean = _sample(12, gen=g_eval)
+        recon = head(op(noisy))
+        base_mse = float(F.mse_loss(torch.tanh(noisy * 0.9), clean).item())
+        win_mse = float(F.mse_loss(recon, clean).item())
+        snr_gain = 10.0 * math.log10(max(1e-8, base_mse) / max(1e-8, win_mse))
+    return _make_row(
+        slot="worldbuilder_foley_audio_shaper", family="CereWorld-WorldBuilder",
+        subsystem="cereworld_aaa_asset_taste_pipeline / foley_audio",
+        baseline_score=base_mse, winner_score=win_mse, higher_is_better=False, speedup_ratio=1.0,
+        invariant_ok=bool(math.isfinite(win_mse) and torch.isfinite(recon).all().item()),
+        details={"op": win_name[:40], "snr_gain_db": round(snr_gain, 2)},
+    )
+
+
+def _bench_worldbuilder_terrain_pde_field(dev: torch.device, archive: dict[str, Any]) -> dict[str, Any]:
+    """Spectral FNO terrain erosion, shoreline foam & guiding-wind advection PDE vs static identity."""
+    win_name, op_cls = _load_top_op(archive, "pde_field", "pde_fourier_spectral_fno")
+    torch.manual_seed(631)
+    d, seq = 64, 16
+    op = op_cls(d_model=d, n_heads=4).to(dev)
+    head = nn.Linear(d, d, bias=False).to(dev)
+    opt = torch.optim.AdamW(list(op.parameters()) + list(head.parameters()), lr=3e-3)
+
+    def _advect_diffuse(u0: torch.Tensor) -> torch.Tensor:
+        # 4-step periodic 1D advection-diffusion PDE simulating shoreline foam & wind streamlines
+        u = u0
+        for _ in range(4):
+            u = 0.70 * u + 0.20 * torch.roll(u, shifts=1, dims=1) + 0.10 * torch.roll(u, shifts=-1, dims=1)
+        return u
+
+    for step in range(55):
+        g = torch.Generator(device=dev).manual_seed(6300 + step)
+        x = torch.randn(4, seq, d, device=dev, generator=g)
+        tgt = _advect_diffuse(x)
+        opt.zero_grad()
+        F.mse_loss(head(op(x)), tgt).backward()
+        opt.step()
+    op.eval()
+    head.eval()
+    with torch.no_grad():
+        g_eval = torch.Generator(device=dev).manual_seed(6399)
+        x_ev = torch.randn(12, seq, d, device=dev, generator=g_eval)
+        tgt_ev = _advect_diffuse(x_ev)
+        pred_ev = head(op(x_ev))
+        base_mse = float(F.mse_loss(x_ev, tgt_ev).item())
+        win_mse = float(F.mse_loss(pred_ev, tgt_ev).item())
+    return _make_row(
+        slot="worldbuilder_terrain_pde_field", family="CereWorld-WorldBuilder",
+        subsystem="cereworld_blockbuster_maps / terrain_wind_pde",
+        baseline_score=base_mse, winner_score=win_mse, higher_is_better=False, speedup_ratio=1.0,
+        invariant_ok=bool(math.isfinite(win_mse) and torch.isfinite(pred_ev).all().item()),
+        details={"op": win_name[:40], "seq": seq, "pde_steps": 4},
+    )
+
+
+def _bench_worldbuilder_bible_graph_layout(dev: torch.device, archive: dict[str, Any]) -> dict[str, Any]:
+    """Edge-gated MPNN over 16-site CereLegends world-bible DAG vs stateless linear layout scorer."""
+    win_name, op_cls = _load_top_op(archive, "graph", "graph_edge_gated_mpnn")
+    torch.manual_seed(641)
+    d, n = 64, 16
+    adj = torch.triu(torch.ones(n, n, device=dev), diagonal=1).bool()
+    W = torch.randn(n, d, d, device=dev) / math.sqrt(d)
+
+    def _topo_propagate(xb: torch.Tensor) -> torch.Tensor:
+        feats = xb.clone()
+        for i in range(1, n):
+            ancestors = adj[:i, i].to(xb.dtype)
+            if ancestors.any():
+                weighted = (feats[:, :i, :] * ancestors.unsqueeze(0).unsqueeze(-1)).sum(1)
+                feats[:, i, :] = 0.5 * feats[:, i, :] + 0.5 * (weighted / ancestors.sum().clamp_min(1.0))
+        return feats
+
+    base_lin = nn.Linear(d, d, bias=False).to(dev)
+    win_op = op_cls(d_model=d, n_heads=4).to(dev)
+    win_lin = nn.Linear(d, d, bias=False).to(dev)
+    opt_b = torch.optim.AdamW(base_lin.parameters(), lr=3e-3)
+    opt_w = torch.optim.AdamW(list(win_op.parameters()) + list(win_lin.parameters()), lr=3e-3)
+    for step in range(50):
+        g = torch.Generator(device=dev).manual_seed(6400 + step)
+        xt = torch.randn(4, n, d, device=dev, generator=g)
+        tgt = torch.tanh(torch.einsum("bnd,ndd->bnd", _topo_propagate(xt), W))
+        opt_b.zero_grad(); F.mse_loss(base_lin(xt.reshape(-1, d)).reshape(4, n, d), tgt).backward(); opt_b.step()
+        opt_w.zero_grad(); F.mse_loss(win_lin(win_op(xt)), tgt).backward(); opt_w.step()
+    base_lin.eval(); win_op.eval(); win_lin.eval()
+    with torch.no_grad():
+        g_ev = torch.Generator(device=dev).manual_seed(6499)
+        xv = torch.randn(8, n, d, device=dev, generator=g_ev)
+        tgtv = torch.tanh(torch.einsum("bnd,ndd->bnd", _topo_propagate(xv), W))
+        base_mse = float(F.mse_loss(base_lin(xv.reshape(-1, d)).reshape(8, n, d), tgtv).item())
+        win_mse = float(F.mse_loss(win_lin(win_op(xv)), tgtv).item())
+    return _make_row(
+        slot="worldbuilder_bible_graph_layout", family="CereWorld-WorldBuilder",
+        subsystem="cereworld_blockbuster_lore_voice_upgrade / bible_graph",
+        baseline_score=base_mse, winner_score=win_mse, higher_is_better=False, speedup_ratio=1.0,
+        invariant_ok=math.isfinite(win_mse), details={"op": win_name[:40], "sites": n, "p_contra": 0.0},
+    )
+
+
+def _bench_worldbuilder_boss_intent_mpc(dev: torch.device, archive: dict[str, Any]) -> dict[str, Any]:
+    """Causal O(1)-state player-intent & boss/rival MPC pacing vs stateless persistence baseline."""
+    win_name, op_cls = _load_top_op(archive, "human_tom", "human_tom_belief_intent_gru")
+    torch.manual_seed(651)
+    d, seq = 64, 16
+    q, _ = torch.linalg.qr(torch.randn(d, d, device=dev))
+    op = op_cls(d_model=d, n_heads=4).to(dev)
+    head = nn.Linear(d, d, bias=False).to(dev)
+    opt = torch.optim.AdamW(list(op.parameters()) + list(head.parameters()), lr=3e-3)
+
+    def _sample(bsz: int, gen: torch.Generator | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        h = torch.randn(bsz, d, device=dev, generator=gen) * 0.65
+        steps = []
+        for _ in range(seq + 1):
+            eps = torch.randn(bsz, d, device=dev, generator=gen) * 0.22
+            h = torch.tanh(0.80 * (h @ q) + eps)
+            steps.append(h)
+        full = torch.stack(steps, dim=1)
+        return full[:, :-1, :], full[:, 1:, :]
+
+    for step in range(55):
+        g = torch.Generator(device=dev).manual_seed(6500 + step)
+        x, tgt = _sample(4, gen=g)
+        opt.zero_grad()
+        F.mse_loss(head(op(x)), tgt).backward()
+        opt.step()
+    op.eval()
+    head.eval()
+    xv = torch.randn(6, seq, d, device=dev)
+    xv2 = xv.clone()
+    xv2[:, seq // 2 :, :] += 5.0
+    with torch.no_grad():
+        leak = float((head(op(xv))[:, : seq // 2, :] - head(op(xv2))[:, : seq // 2, :]).abs().max().item())
+        g_ev = torch.Generator(device=dev).manual_seed(6599)
+        x_ev, tgt_ev = _sample(12, gen=g_ev)
+        base_mse = float(F.mse_loss(x_ev, tgt_ev).item())
+        win_mse = float(F.mse_loss(head(op(x_ev)), tgt_ev).item())
+    return _make_row(
+        slot="worldbuilder_boss_intent_mpc", family="CereWorld-WorldBuilder",
+        subsystem="cereworld_aaa_gameplay_systems / boss_intent_mpc",
+        baseline_score=base_mse, winner_score=win_mse, higher_is_better=False, speedup_ratio=1.0,
+        invariant_ok=bool(leak <= 1e-4 and math.isfinite(win_mse)),
+        details={"op": win_name[:40], "causal_leak": round(leak, 7)},
+    )
+
+
+def _bench_worldbuilder_dpo_uplift_ranker(dev: torch.device, archive: dict[str, Any]) -> dict[str, Any]:
+    """Causal uplift DPO pair selector (top-25% highest learning uplift) vs uniform DPO harvesting."""
+    win_name, op_cls = _load_top_op(archive, "causal_uplift", "causal_dragonnet_propensity_mixer")
+    torch.manual_seed(661)
+    d, seq = 64, 8
+    w_true = torch.randn(d, device=dev) / math.sqrt(d)
+    op = op_cls(d_model=d, n_heads=4).to(dev)
+    head = nn.Linear(d, 1).to(dev)
+    opt = torch.optim.AdamW(list(op.parameters()) + list(head.parameters()), lr=3e-3)
+
+    def _sample(bsz: int, gen: torch.Generator | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+        x = torch.randn(bsz, seq, d, device=dev, generator=gen)
+        # Positive uplift in [0.05, 0.95] so baseline uniform mean is cleanly positive
+        y = 0.50 + 0.45 * torch.tanh((x.mean(dim=1) @ w_true) * 2.0)
+        return x, y
+
+    for step in range(55):
+        g = torch.Generator(device=dev).manual_seed(6600 + step)
+        x, y = _sample(6, gen=g)
+        opt.zero_grad()
+        pred = 0.50 + 0.45 * torch.tanh(head(op(x).mean(dim=1)).squeeze(-1))
+        F.mse_loss(pred, y).backward()
+        opt.step()
+    op.eval()
+    head.eval()
+    with torch.no_grad():
+        g_ev = torch.Generator(device=dev).manual_seed(6699)
+        x_ev, y_ev = _sample(64, gen=g_ev)
+        pred_ev = 0.50 + 0.45 * torch.tanh(head(op(x_ev).mean(dim=1)).squeeze(-1))
+        top16_idx = torch.topk(pred_ev, k=16).indices
+        uniform_uplift = float(y_ev.mean().item())
+        win_uplift = float(y_ev[top16_idx].mean().item())
+    return _make_row(
+        slot="worldbuilder_dpo_uplift_ranker", family="CereWorld-WorldBuilder",
+        subsystem="cereworld_aaa_asset_taste_pipeline / dpo_uplift",
+        baseline_score=uniform_uplift, winner_score=win_uplift, higher_is_better=True,
+        speedup_ratio=round(win_uplift / max(1e-6, uniform_uplift), 3),
+        invariant_ok=bool(math.isfinite(win_uplift) and win_uplift > 0.0),
+        details={"op": win_name[:40], "uniform_uplift": round(uniform_uplift, 4), "top25_uplift": round(win_uplift, 4)},
+    )
+
+
 SYSTEMS_PACK_BENCHMARKS: tuple[tuple[str, Callable[[torch.device, dict[str, Any]], dict[str, Any]]], ...] = (
     # Axon (4)
     ("axon_superopt_egraph_surrogate", _bench_axon_superopt_egraph),
@@ -1259,6 +1573,14 @@ SYSTEMS_PACK_BENCHMARKS: tuple[tuple[str, Callable[[torch.device, dict[str, Any]
     ("cyber_trie_taint_firewall", _bench_cyber_trie_taint_firewall),
     ("cyber_prm_evalue_triage", _bench_cyber_prm_evalue_triage),
     ("cyber_living_media_fsq_twin", _bench_cyber_living_media_fsq_twin),
+    # CereWorld-WorldBuilder (7)
+    ("worldbuilder_taste_prm_router", _bench_worldbuilder_taste_prm_router),
+    ("worldbuilder_boss_motion_geom", _bench_worldbuilder_boss_motion_geom),
+    ("worldbuilder_foley_audio_shaper", _bench_worldbuilder_foley_audio_shaper),
+    ("worldbuilder_terrain_pde_field", _bench_worldbuilder_terrain_pde_field),
+    ("worldbuilder_bible_graph_layout", _bench_worldbuilder_bible_graph_layout),
+    ("worldbuilder_boss_intent_mpc", _bench_worldbuilder_boss_intent_mpc),
+    ("worldbuilder_dpo_uplift_ranker", _bench_worldbuilder_dpo_uplift_ranker),
 )
 
 
@@ -1327,10 +1649,11 @@ def run_self_test() -> dict[str, Any]:
         "loopgate_dfa_taint_contract",
         "compress_art_surrogate_pareto",
         "cyber_trie_taint_firewall",
+        "worldbuilder_taste_prm_router",
     }
     rep = run_systems_pack_bench(device="cpu", slot_filter=smoke)
     assert rep["ok"] is True and rep["wrong_acc"] == 0 and rep["all_invariants_ok"] is True, rep
-    assert rep["promoted_count"] >= 8, rep
+    assert rep["promoted_count"] >= 9, rep
     return {
         "ok": True,
         "schema": f"{SCHEMA}.selftest",

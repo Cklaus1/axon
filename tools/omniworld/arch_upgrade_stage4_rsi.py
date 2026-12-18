@@ -158,6 +158,30 @@ RUNTIME_CONSUMERS: tuple[RuntimeConsumerSpec, ...] = (
         reload_action="Auto-loads cyber_* defensive slots via arch_deployment_loader",
     ),
     RuntimeConsumerSpec(
+        slot_pattern="worldbuilder_boss_intent_mpc",
+        runtime_kind="python_worker",
+        source_hint=str(OMNIWORLD_DIR / "cereworld_aaa_gameplay_systems.py"),
+        reload_action="Auto-loads worldbuilder_boss_intent_mpc via arch_deployment_loader",
+    ),
+    RuntimeConsumerSpec(
+        slot_pattern="worldbuilder_bible_",
+        runtime_kind="python_worker",
+        source_hint=str(OMNIWORLD_DIR / "cereworld_blockbuster_lore_voice_upgrade.py"),
+        reload_action="Auto-loads worldbuilder_bible_graph_layout via arch_deployment_loader",
+    ),
+    RuntimeConsumerSpec(
+        slot_pattern="worldbuilder_terrain_",
+        runtime_kind="python_worker",
+        source_hint=str(OMNIWORLD_DIR / "cereworld_blockbuster_lore_voice_upgrade.py"),
+        reload_action="Auto-loads worldbuilder_terrain_pde_field via arch_deployment_loader",
+    ),
+    RuntimeConsumerSpec(
+        slot_pattern="worldbuilder_",
+        runtime_kind="python_worker",
+        source_hint=str(OMNIWORLD_DIR / "cereworld_aaa_asset_taste_pipeline.py"),
+        reload_action="Auto-loads worldbuilder_* asset/taste/motion/foley/uplift slots via arch_deployment_loader",
+    ),
+    RuntimeConsumerSpec(
         slot_pattern="goedel_",
         runtime_kind="specialist_hf",
         source_hint=str(OMNIWORLD_DIR / "system2_reasoning_amplifier.py"),

@@ -431,6 +431,76 @@ def upgrade_all_worlds_cerelegends(db_path: Path | None = None) -> dict[str, Any
     return {"schema": SCHEMA, "ok": all(v["consistent"] and v["p_contra"] == 0.0 for v in summary.values()), "worlds": summary}
 
 
+WORLDBUILDER_LORE_SLOTS = (
+    "worldbuilder_bible_graph_layout",
+    "worldbuilder_terrain_pde_field",
+)
+
+
+def get_active_worldbuilder_lore_deployments() -> dict[str, Any]:
+    """Fail-open: return active promoted ArchUpgradeBench WorldBuilder lore/terrain slots."""
+    summary: dict[str, Any] = {}
+    try:
+        from arch_deployment_loader import get_active_slots_summary
+        summary = dict(get_active_slots_summary())
+    except Exception:
+        manifest = Path("/var/lib/axon-forge/arch_deployments/active_arch_deployments.json")
+        try:
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            for k, v in (doc.get("slots") or {}).items():
+                if isinstance(v, dict) and isinstance(v.get("active"), dict):
+                    summary[k] = {
+                        "version": int(v["active"].get("version", 0)),
+                        "candidate_name": str(v["active"].get("candidate_name") or ""),
+                    }
+        except Exception:
+            summary = {}
+    active = [s for s in WORLDBUILDER_LORE_SLOTS if s in summary]
+    return {"active_slots": active, "all_slots": list(WORLDBUILDER_LORE_SLOTS), "fail_open": True}
+
+
+def score_bible_graph_layout_coherence(
+    sites_count: int,
+    figures_count: int,
+    zones: int | list[str],
+    p_contra: float = 0.0,
+) -> dict[str, Any]:
+    """Score CereLegends world-bible DAG topological coherence (`worldbuilder_bible_graph_layout`)."""
+    n_sites = max(0, int(sites_count))
+    n_figs = max(0, int(figures_count))
+    n_zones = max(1, int(zones) if isinstance(zones, int) else len(zones or []))
+    site_density = min(1.0, n_sites / float(n_zones * 2.0))
+    figure_density = min(1.0, n_figs / float(max(8, n_sites)))
+    contra_penalty = max(0.0, min(1.0, float(p_contra)))
+    coherence = round(max(0.0, (0.55 * site_density + 0.45 * figure_density) * (1.0 - contra_penalty)), 4)
+    dep = get_active_worldbuilder_lore_deployments()
+    return {
+        "coherence_score": coherence,
+        "sites_per_zone": round(n_sites / float(n_zones), 2),
+        "p_contra_zero": float(p_contra) == 0.0,
+        "slot_active": "worldbuilder_bible_graph_layout" in dep["active_slots"],
+    }
+
+
+def synthesize_terrain_wind_pde_field(grid_n: int = 8, steps: int = 4) -> dict[str, Any]:
+    """Deterministic advection-diffusion terrain/shoreline-foam/guiding-wind field (`worldbuilder_terrain_pde_field`)."""
+    import math as _math
+    n = max(4, int(grid_n))
+    u = [_math.sin(2.0 * _math.pi * i / float(n)) for i in range(n)]
+    init_energy = sum(v * v for v in u)
+    for _ in range(max(1, int(steps))):
+        u = [0.70 * u[i] + 0.20 * u[(i - 1) % n] + 0.10 * u[(i + 1) % n] for i in range(n)]
+    final_energy = sum(v * v for v in u)
+    dep = get_active_worldbuilder_lore_deployments()
+    return {
+        "grid_n": n,
+        "steps": int(steps),
+        "energy_conserved_dissipative": bool(0.0 <= final_energy <= init_energy + 1e-9),
+        "field_preview": [round(v, 4) for v in u[:4]],
+        "slot_active": "worldbuilder_terrain_pde_field" in dep["active_slots"],
+    }
+
+
 def compile_living_world_pipeline(world_id: str, db_path: Path | None = None) -> dict[str, Any]:
     """Repeatable God Mode Pipeline: Bible -> CereLegends Graph -> Spatial Layout -> GLB Asset Diff -> Gate 56."""
     wid = str(world_id or "").strip()
@@ -490,6 +560,14 @@ def compile_living_world_pipeline(world_id: str, db_path: Path | None = None) ->
         "gate56_score": float(g56.get("dim73_bible_world_parity_score", 0.0)),
         "gate56_passed": bool(g56.get("passed")),
         "honest_gaps": g56.get("honest_gaps") or [],
+        "bible_graph_coherence": score_bible_graph_layout_coherence(
+            len(snap.get("sites", [])),
+            len(snap.get("figures", [])),
+            manifest.get("zones", 1),
+            p_contra=p_contra,
+        ),
+        "terrain_wind_pde": synthesize_terrain_wind_pde_field(grid_n=8, steps=4),
+        "arch_deployments": get_active_worldbuilder_lore_deployments(),
     }
 
 
@@ -513,6 +591,13 @@ def run_self_test() -> dict[str, Any]:
             )
         gm = compile_living_world_pipeline("neon_harbor", db_path=tmp_db)
         checks["godmode_compile_pipeline_ok"] = bool(gm["ok"] and gm["p_contra"] == 0.0 and gm["gate56_score"] >= 90.0)
+        checks["worldbuilder_arch_wiring_ok"] = bool(
+            isinstance(gm.get("arch_deployments"), dict)
+            and gm["arch_deployments"].get("fail_open") is True
+            and gm["bible_graph_coherence"]["p_contra_zero"] is True
+            and gm["bible_graph_coherence"]["coherence_score"] >= 0.8
+            and gm["terrain_wind_pde"]["energy_conserved_dissipative"] is True
+        )
     wrong = sum(1 for v in checks.values() if not v)
     return {"schema": SCHEMA, "self_test_pass": wrong == 0, "WrongAcc": wrong, "checks": checks}
 

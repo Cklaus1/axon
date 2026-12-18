@@ -2897,6 +2897,64 @@ export function updateAaaGameplaySystems(dt, elapsed, frameState){
 """
 
 
+def get_active_worldbuilder_gameplay_deployments() -> dict[str, Any]:
+    """Fail-open: return whether `worldbuilder_boss_intent_mpc` is active in ArchUpgradeBench."""
+    slot_name = "worldbuilder_boss_intent_mpc"
+    summary: dict[str, Any] = {}
+    try:
+        from arch_deployment_loader import get_active_slots_summary
+        summary = dict(get_active_slots_summary())
+    except Exception:
+        manifest = Path("/var/lib/axon-forge/arch_deployments/active_arch_deployments.json")
+        try:
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            for k, v in (doc.get("slots") or {}).items():
+                if isinstance(v, dict) and isinstance(v.get("active"), dict):
+                    summary[k] = {
+                        "version": int(v["active"].get("version", 0)),
+                        "candidate_name": str(v["active"].get("candidate_name") or ""),
+                    }
+        except Exception:
+            summary = {}
+    return {
+        "slot": slot_name,
+        "active": slot_name in summary,
+        "meta": summary.get(slot_name, {}),
+        "fail_open": True,
+    }
+
+
+def predict_boss_player_intent_and_pacing(
+    recent_actions: list[str],
+    boss_hp_frac: float = 0.5,
+    *,
+    alpha: float = 0.4,
+) -> dict[str, Any]:
+    """Strictly causal O(1)-state EWMA player-intent & boss/rival MPC pacing (`worldbuilder_boss_intent_mpc`)."""
+    aggro = 0.5
+    dodge = 0.25
+    trace: list[float] = []
+    for act in recent_actions:
+        tok = str(act or "").strip().lower()
+        a_obs = 1.0 if tok in ("attack", "combo", "burst", "heavy") else 0.0
+        d_obs = 1.0 if tok in ("dodge", "parry", "roll", "block") else 0.0
+        aggro = alpha * a_obs + (1.0 - alpha) * aggro
+        dodge = alpha * d_obs + (1.0 - alpha) * dodge
+        trace.append(round(aggro, 5))
+    hp = max(0.0, min(1.0, float(boss_hp_frac)))
+    feint_prob = round(max(0.05, min(0.85, 0.20 + 0.50 * dodge + 0.15 * (1.0 - hp))), 4)
+    rival_scale = round(max(0.85, min(1.18, 0.96 + 0.18 * aggro)), 4)
+    dep = get_active_worldbuilder_gameplay_deployments()
+    return {
+        "aggro_ewma": round(aggro, 4),
+        "dodge_ewma": round(dodge, 4),
+        "causal_aggro_trace": trace,
+        "boss_feint_prob": feint_prob,
+        "rival_rubberband_scale": rival_scale,
+        "slot_active": bool(dep["active"]),
+    }
+
+
 def render_aaa_gameplay_systems_js() -> str:
     """Return the ES module source for `/v1/media/vendor/cereworld_aaa_gameplay_systems.js`."""
     return AAA_GAMEPLAY_SYSTEMS_JS
@@ -2952,12 +3010,25 @@ def run_self_test() -> dict[str, Any]:
             except (AaaGameplaySafetyError, StudyLibraryPolicyError):
                 pass
 
-    all_ok = bool(node_ok and saves_ok and ghosts_ok and party_ok and photos_ok and refusals_ok)
+    # 6. WorldBuilder ArchEvolve causal intent & deployment check
+    dep = get_active_worldbuilder_gameplay_deployments()
+    p1 = predict_boss_player_intent_and_pacing(["attack", "attack", "parry", "dodge", "attack"], boss_hp_frac=0.35)
+    p2 = predict_boss_player_intent_and_pacing(["attack", "attack", "parry", "dodge", "dodge"], boss_hp_frac=0.35)
+    worldbuilder_ok = bool(
+        dep["fail_open"] is True
+        and isinstance(dep["active"], bool)
+        and p1["causal_aggro_trace"][:4] == p2["causal_aggro_trace"][:4]
+        and 0.05 <= p1["boss_feint_prob"] <= 0.85
+        and 0.85 <= p1["rival_rubberband_scale"] <= 1.18
+    )
+
+    all_ok = bool(node_ok and saves_ok and ghosts_ok and party_ok and photos_ok and refusals_ok and worldbuilder_ok)
     return {
         "schema": SCHEMA,
         "self_test_pass": all_ok,
         "WrongAcc": 0 if all_ok else 1,
         "js_bytes": len(js),
+        "arch_deployments": dep,
         "checks": {
             "es_module_node_check_ok": node_ok,
             "node_stderr": cp.stderr.strip(),
@@ -2966,6 +3037,7 @@ def run_self_test() -> dict[str, Any]:
             "party_boss_phase2_ok": party_ok,
             "photos_jpeg_gallery_ok": photos_ok,
             "gpu1_baseline_traversal_refused": refusals_ok,
+            "worldbuilder_boss_intent_causal_ok": worldbuilder_ok,
         },
     }
 

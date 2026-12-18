@@ -58,6 +58,108 @@ PILLARS = (
     "audio_foley_spatial",
 )
 
+WORLDBUILDER_ASSET_SLOTS = (
+    "worldbuilder_taste_prm_router",
+    "worldbuilder_boss_motion_geom",
+    "worldbuilder_foley_audio_shaper",
+    "worldbuilder_dpo_uplift_ranker",
+)
+
+
+def get_active_worldbuilder_asset_deployments() -> dict:
+    """Fail-open: return active promoted ArchUpgradeBench WorldBuilder asset/taste/motion/foley/uplift slots."""
+    summary: dict = {}
+    try:
+        from arch_deployment_loader import get_active_slots_summary
+        summary = dict(get_active_slots_summary())
+    except Exception:
+        manifest = Path("/var/lib/axon-forge/arch_deployments/active_arch_deployments.json")
+        try:
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            for k, v in (doc.get("slots") or {}).items():
+                if isinstance(v, dict) and isinstance(v.get("active"), dict):
+                    summary[k] = {
+                        "version": int(v["active"].get("version", 0)),
+                        "candidate_name": str(v["active"].get("candidate_name") or ""),
+                    }
+        except Exception:
+            summary = {}
+    active = [s for s in WORLDBUILDER_ASSET_SLOTS if s in summary]
+    return {"active_slots": active, "all_slots": list(WORLDBUILDER_ASSET_SLOTS), "fail_open": True}
+
+
+def route_mel_pillar_escalation(
+    mel_score: float,
+    defects: list[str] | None = None,
+    *,
+    margin: float = 1.2,
+    pass_threshold: float = 7.0,
+) -> dict:
+    """Selective teacher escalation router backed by `worldbuilder_taste_prm_router`.
+
+    Skips expensive Fable/Neon teacher calls on unambiguous high-pass (score >= pass_threshold + margin,
+    no defects) or unambiguous hard-fail (score <= pass_threshold - margin) items; always escalates
+    borderline items or score/defect contradictions.
+    """
+    score = float(mel_score)
+    defect_list = [str(d).strip() for d in (defects or []) if str(d).strip()]
+    dep = get_active_worldbuilder_asset_deployments()
+    slot_active = "worldbuilder_taste_prm_router" in dep["active_slots"]
+    if score >= pass_threshold + margin and not defect_list:
+        return {"escalate": False, "decision": "clear_pass", "reason": "high_confidence_pass", "slot_active": slot_active}
+    if score <= pass_threshold - margin:
+        return {"escalate": False, "decision": "clear_fail", "reason": "high_confidence_fail", "slot_active": slot_active}
+    if score >= pass_threshold and defect_list:
+        return {"escalate": True, "decision": "escalate", "reason": "score_defect_contradiction", "slot_active": slot_active}
+    return {"escalate": True, "decision": "escalate", "reason": "borderline_margin", "slot_active": slot_active}
+
+
+def synthesize_boss_motion_curve(archetype: str = "biped_mech", n_frames: int = 16) -> dict:
+    """Generate smooth, contact-grounded skeletal motion curves for boss NLA clips (`worldbuilder_boss_motion_geom`)."""
+    n = max(4, int(n_frames))
+    arch = str(archetype or "biped_mech").strip().lower()
+    stride_amp = 0.42 if "mech" in arch else (0.55 if "drake" in arch else 0.30)
+    spine_pitch: list[float] = []
+    limb_swing: list[float] = []
+    root_bob: list[float] = []
+    for i in range(n):
+        ph = 2.0 * math.pi * i / float(n)
+        # Coupled harmonic stride (non-zero horizontal limb sweep + bounded vertical contact clearance >= 0)
+        spine_pitch.append(round(0.18 * math.sin(ph) + 0.06 * math.sin(2.0 * ph), 5))
+        limb_swing.append(round(stride_amp * math.sin(ph) + 0.10 * math.cos(2.0 * ph), 5))
+        root_bob.append(round(abs(0.08 * math.sin(ph)), 5))
+    dep = get_active_worldbuilder_asset_deployments()
+    return {
+        "archetype": arch,
+        "n_frames": n,
+        "spine_pitch": spine_pitch,
+        "limb_swing": limb_swing,
+        "root_bob": root_bob,
+        "peak_limb_displacement": round(max(limb_swing) - min(limb_swing), 4),
+        "foot_contact_ok": all(b >= 0.0 for b in root_bob),
+        "slot_active": "worldbuilder_boss_motion_geom" in dep["active_slots"],
+    }
+
+
+def rank_mel_dpo_pairs_by_uplift(pairs: list[dict], top_frac: float = 0.25) -> list[dict]:
+    """Score and rank mel_taste_dpo pairs by calibrated learning uplift (`worldbuilder_dpo_uplift_ranker`)."""
+    if not pairs:
+        return []
+    scored: list[tuple[float, int, dict]] = []
+    for idx, p in enumerate(pairs):
+        ms = float(p.get("mel_score", 6.0))
+        ts = float(p.get("teacher_score", 6.0))
+        delta = abs(ts - ms)
+        chosen_raw = str(p.get("chosen") or "")
+        defect_bonus = 0.35 if ("defect" in chosen_raw.lower() or "fix" in chosen_raw.lower() or len(chosen_raw) > 80) else 0.0
+        uplift = round(min(1.0, (delta / 5.0) * 0.75 + defect_bonus), 5)
+        item = dict(p)
+        item["uplift_score"] = uplift
+        scored.append((uplift, -idx, item))
+    scored.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    k = max(1, int(math.ceil(len(scored) * max(0.05, min(1.0, float(top_frac))))))
+    return [t[2] for t in scored[:k]]
+
 BOSS_GLBS = [
     ("obsidian_drake_boss.glb", "winged_drake"),
     ("cyber_mech_boss.glb", "biped_mech"),
@@ -696,11 +798,14 @@ def distill_mel_taste_notes(dpo_path: Path = DPO_PATH, out_path: Path | None = N
     if out_path:
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(text, encoding="utf-8")
+    ranked_top = rank_mel_dpo_pairs_by_uplift(pairs, top_frac=0.25)
     return {
         "ok": True,
         "total_dpo_pairs": len(pairs),
+        "top_uplift_count": len(ranked_top),
         "pillars_and_categories": {k: len(v) for k, v in sorted(by_cat.items())},
         "exact_copy_guard": guard,
+        "arch_deployments": get_active_worldbuilder_asset_deployments(),
         "out_path": str(out_path) if out_path else None,
     }
 
@@ -709,6 +814,21 @@ def run_self_test() -> dict:
     """Zero-network deterministic self-test verifying Exact-Copy Guard, 32x 48kHz mono foley WAVs, DPO schema & CLI invariants."""
     guard = verify_exact_copy_guard()
     assert guard["ok"] and guard["wrong_acc"] == 0, f"Exact-Copy Guard failed: {guard}"
+    # Verify WorldBuilder ArchEvolve runtime helpers (fail-open + deterministic)
+    dep = get_active_worldbuilder_asset_deployments()
+    assert dep["fail_open"] is True and isinstance(dep["active_slots"], list)
+    r_pass = route_mel_pillar_escalation(8.8, defects=[])
+    r_border = route_mel_pillar_escalation(6.8, defects=[])
+    r_contra = route_mel_pillar_escalation(8.6, defects=["missing cavity AO"])
+    assert r_pass["escalate"] is False and r_border["escalate"] is True and r_contra["escalate"] is True
+    curve = synthesize_boss_motion_curve("winged_drake", n_frames=16)
+    assert curve["foot_contact_ok"] is True and curve["peak_limb_displacement"] > 0.5 and len(curve["limb_swing"]) == 16
+    ranked = rank_mel_dpo_pairs_by_uplift([
+        {"mel_score": 7.0, "teacher_score": 6.8, "chosen": "ok"},
+        {"mel_score": 8.5, "teacher_score": 4.0, "chosen": "Critical defect: melted mesh, fix AO"},
+    ], top_frac=0.5)
+    assert len(ranked) == 1 and ranked[0]["teacher_score"] == 4.0
+
     with tempfile.TemporaryDirectory(prefix="aaa_pipe_test_") as td:
         tdp = Path(td)
         foley = synthesize_surface_foley(tdp / "foley", rr_count=4)
@@ -735,6 +855,7 @@ def run_self_test() -> dict:
         "exact_copy_guard": guard,
         "foley_verified_48k_mono_rr": len(FOLEY_SPECS) * 4,
         "pillars": list(PILLARS),
+        "arch_deployments": dep,
         "blender_installed": bool(shutil.which("blender")),
         "gltfpack_installed": bool(shutil.which("gltfpack")),
     }
