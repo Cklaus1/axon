@@ -269,13 +269,17 @@ function _makeFresnelWaterMat(THREE, deepHex, skyHex, specHex, opacity) {
         float w2 = sin((p.x + p.y) * 2.9 - uTime * 2.2) * 0.5;
         float w3 = cos(p.x * 4.5 - p.y * 3.8 + uTime * 2.8) * 0.25;
         vec3 n = normalize(vec3((w1 + w2) * 0.14, 1.0, (w2 + w3) * 0.14));
-        vec3 viewDir = normalize(cameraPosition - vWorldPos);
-        float fresnel = pow(1.0 - max(dot(n, viewDir), 0.0), 3.0);
+        vec3 toCam = cameraPosition - vWorldPos;
+        vec3 viewDir = toCam / max(length(toCam), 0.001);
+        float om = clamp(1.0 - max(dot(n, viewDir), 0.0), 0.0, 1.0);
+        float fresnel = om * om * om;
         vec3 lightDir = normalize(vec3(0.4, 0.7, -0.5));
-        vec3 halfDir = normalize(lightDir + viewDir);
-        float spec = pow(max(dot(n, halfDir), 0.0), 64.0);
+        vec3 halfVec = lightDir + viewDir;
+        vec3 halfDir = halfVec / max(length(halfVec), 0.001);
+        float ndh = clamp(dot(n, halfDir), 0.0001, 1.0);
+        float spec = pow(ndh, 64.0);
         float ripple = smoothstep(0.65, 1.0, abs(w1 * w2)) * 0.22;
-        vec3 col = mix(uDeep, uSky, clamp(fresnel * 0.85 + 0.12, 0.0, 1.0)) + uSpec * (spec * 0.95 + ripple);
+        vec3 col = clamp(mix(uDeep, uSky, clamp(fresnel * 0.85 + 0.12, 0.0, 1.0)) + uSpec * (spec * 0.95 + ripple), vec3(0.0), vec3(3.0));
         gl_FragColor = vec4(col, uAlpha);
       }
     `,
