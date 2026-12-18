@@ -8823,6 +8823,12 @@ function animate(now){
     camShake *= Math.pow(0.02, dt);
   }
 
+  if (window.__cereCameraOverride && Array.isArray(window.__cereCameraOverride.pos)) {
+    const _co = window.__cereCameraOverride;
+    camera.position.set(_co.pos[0], _co.pos[1], _co.pos[2]);
+    if (Array.isArray(_co.lookAt)) camera.lookAt(_co.lookAt[0], _co.lookAt[1], _co.lookAt[2]);
+  }
+
   if (composer && WF.bloom_postfx) {
     composer.render();
   } else {
@@ -8830,6 +8836,10 @@ function animate(now){
     lastSceneDrawCalls = renderer.info.render.calls;
     lastSceneTriangles = renderer.info.render.triangles;
   }
+  window.__cereLastRenderStats = {
+    drawCalls: lastSceneDrawCalls || renderer.info.render.calls || 0,
+    triangles: lastSceneTriangles || renderer.info.render.triangles || 0,
+  };
 
   renderChatBubbles3D();
   fpsFrames++;
@@ -9531,43 +9541,139 @@ window.__cereGauntlet = {
 requestAnimationFrame(() => { requestAnimationFrame(() => { window.__cereReady = true; }); });
 setTimeout(() => { try { if (typeof window.__cereAutoRegisterBox3Colliders === 'function') window.__cereAutoRegisterBox3Colliders(); } catch(_) {} }, 2500);
 
-// === Seasonal Holiday Prop & Weather Hook ===
+// === World Telemetry & Seasonal Holiday Prop & Weather Hook ===
+window.__cereWorldTelemetry = function() {
+  const mz = window.__cereMultiZone || null;
+  const rs = window.__cereLastRenderStats || {};
+  return {
+    worldId: _initWorldId,
+    worldSizeM: (mz && mz.worldSizeM) || (_worldSpec && _worldSpec.size_m) || 240,
+    playRadiusM: (mz && mz.playRadiusM) || (_worldSpec && _worldSpec.play_radius_m) || 100,
+    drawCalls: rs.drawCalls || lastSceneDrawCalls || 0,
+    triangles: rs.triangles || lastSceneTriangles || 0,
+    zones: (mz && Array.isArray(mz.zones)) ? mz.zones.length : 1,
+    activeZone: (mz && mz.activeZone) || 'main',
+    fastTravelCount: (mz && Array.isArray(mz.fastTravelPoints)) ? mz.fastTravelPoints.length : 0,
+    splineLenM: (mz && mz.splineLenM) || 0,
+    seasonalHoliday: (window.__cereSeasonalState && window.__cereSeasonalState.holidayId) || null,
+  };
+};
+
 const _SEASONAL_PROPS = {
-  winter_frost:     { glb: 'winter_snowman_3d.glb',     particle: 'snow',    color: [0.9, 0.95, 1.0] },
-  lunar_lantern:    { glb: 'lunar_festival_lantern_3d.glb', particle: 'lantern', color: [1.0, 0.6, 0.1] },
-  harvest_haunt:    { glb: 'harvest_jackolantern_3d.glb', particle: 'petal',  color: [1.0, 0.5, 0.0] },
-  summer_solstice:  { glb: 'solstice_sun_banner_3d.glb',  particle: 'confetti', color: [1.0, 0.9, 0.2] },
-  diwali_lights:    { glb: 'diwali_starlight_diya_3d.glb', particle: 'lantern', color: [1.0, 0.7, 0.1] },
-  sakura_golden_week:{ glb: 'sakura_blossom_arch_3d.glb', particle: 'petal',  color: [1.0, 0.7, 0.8] },
-  carnival_rio:     { glb: 'carnival_feather_plume_3d.glb', particle: 'confetti', color: [0.2, 0.8, 1.0] },
+  winter_frost:      { glb: 'winter_snowman_3d.glb',          particle: 'snow',     color: [0.85, 0.94, 1.0], fogHex: 0x162b4d, fogDensity: 0.0052, bgHex: 0x102240, sunHex: 0x99ccff, sunInt: 1.15, hemiSky: 0x6ba8ff, hemiGnd: 0x22334c, driftY: -1.4, size: 0.42 },
+  lunar_lantern:     { glb: 'lunar_festival_lantern_3d.glb',  particle: 'lantern',  color: [1.0, 0.62, 0.14], fogHex: 0x150e2b, fogDensity: 0.0048, bgHex: 0x0d0920, sunHex: 0xff9b3d, sunInt: 1.05, hemiSky: 0x45308a, hemiGnd: 0x3b1e10, driftY: 0.75, size: 0.65 },
+  harvest_haunt:     { glb: 'harvest_jackolantern_3d.glb',    particle: 'petal',    color: [1.0, 0.45, 0.08], fogHex: 0x2c160e, fogDensity: 0.0054, bgHex: 0x1e0e08, sunHex: 0xff7b29, sunInt: 1.25, hemiSky: 0x8c4218, hemiGnd: 0x2a1408, driftY: -0.65, size: 0.48 },
+  summer_solstice:   { glb: 'solstice_sun_banner_3d.glb',     particle: 'confetti', color: [1.0, 0.90, 0.28], fogHex: 0x7c5a2b, fogDensity: 0.0028, bgHex: 0x624822, sunHex: 0xffe28a, sunInt: 2.15, hemiSky: 0xffd27d, hemiGnd: 0x5c4220, driftY: 0.35, size: 0.45 },
+  diwali_lights:     { glb: 'diwali_starlight_diya_3d.glb',   particle: 'lantern',  color: [1.0, 0.75, 0.18], fogHex: 0x1d1130, fogDensity: 0.0046, bgHex: 0x120922, sunHex: 0xffbb44, sunInt: 1.15, hemiSky: 0x5e349c, hemiGnd: 0x3d220a, driftY: 0.55, size: 0.58 },
+  sakura_golden_week:{ glb: 'sakura_blossom_arch_3d.glb',     particle: 'petal',    color: [1.0, 0.72, 0.84], fogHex: 0x523149, fogDensity: 0.0036, bgHex: 0x3d2339, sunHex: 0xffc6d9, sunInt: 1.75, hemiSky: 0xffb3cf, hemiGnd: 0x452d36, driftY: -0.55, size: 0.52 },
+  carnival_rio:      { glb: 'carnival_feather_plume_3d.glb',  particle: 'confetti', color: [0.22, 0.86, 1.0], fogHex: 0x1b344d, fogDensity: 0.0032, bgHex: 0x13263a, sunHex: 0xffe07a, sunInt: 1.90, hemiSky: 0x5ce1e6, hemiGnd: 0x3a2540, driftY: -0.45, size: 0.48 },
 };
 window.__cereSeasonalState = null;
 window.__cereWebGLContextLostCount = 0;
 window.__cereApplySeasonalHoliday = function(holidayId) {
-  if (!_SEASONAL_PROPS[holidayId] || !scene || !gltfLoader) return;
+  if (!_SEASONAL_PROPS[holidayId] || !scene) return;
   const cfg = _SEASONAL_PROPS[holidayId];
-  const gh = groundHeightAt ? groundHeightAt(4.5, -6.0) : 0;
-  gltfLoader.load('/v1/media/seasonal/' + cfg.glb, function(gltf) {
-    const obj = gltf.scene || gltf.scenes[0];
-    if (!obj) return;
-    obj.position.set(4.5, gh, -6.0);
-    obj.scale.setScalar(0.5);
-    scene.add(obj);
-    // Lightweight particle group
-    const pCount = 200;
+  // Clean up any previous seasonal overlay
+  if (window.__cereSeasonalState && window.__cereSeasonalState.group) {
+    try { scene.remove(window.__cereSeasonalState.group); } catch (_) {}
+  }
+  const seasonGroup = new THREE.Group();
+  seasonGroup.name = 'SeasonalHolidayOverlay_' + holidayId;
+  scene.add(seasonGroup);
+
+  // 1. Immediate dramatic lighting, fog, and atmosphere transformation (independent of GLB network load)
+  try {
+    scene.background = new THREE.Color(cfg.bgHex);
+    scene.fog = new THREE.FogExp2(cfg.fogHex, cfg.fogDensity);
+    if (sunLight) {
+      sunLight.color.setHex(cfg.sunHex);
+      sunLight.intensity = cfg.sunInt;
+    }
+    if (hemiLight) {
+      hemiLight.color.setHex(cfg.hemiSky);
+      hemiLight.groundColor.setHex(cfg.hemiGnd);
+      hemiLight.intensity = 1.05;
+    }
+    // Add warm festival accent light near player
+    const px = typeof playerX === 'number' ? playerX : 0;
+    const pz = typeof playerZ === 'number' ? playerZ : 0;
+    const gh = groundHeightAt ? groundHeightAt(px, pz) : 0;
+    const festLight = new THREE.PointLight(cfg.sunHex, 3.2, 48);
+    festLight.position.set(px, gh + 8.5, pz - 6.0);
+    seasonGroup.add(festLight);
+
+    // 2. Immediate 320 soft radial-textured seasonal particles (map: warmGlowTex, alphaTest: 0.01)
+    const pCount = 320;
     const pGeo = new THREE.BufferGeometry();
     const pPos = new Float32Array(pCount * 3);
+    const pCol = new Float32Array(pCount * 3);
+    const baseC = new THREE.Color(...cfg.color);
     for (let i = 0; i < pCount; i++) {
-      pPos[i*3]   = 4.5 + (Math.random() - 0.5) * 30;
-      pPos[i*3+1] = gh + Math.random() * 15 + 2;
-      pPos[i*3+2] = -6.0 + (Math.random() - 0.5) * 30;
+      pPos[i * 3]     = px + (Math.random() - 0.5) * 65;
+      pPos[i * 3 + 1] = gh + 1.0 + Math.random() * 22;
+      pPos[i * 3 + 2] = pz + (Math.random() - 0.5) * 65;
+      const jitter = 0.85 + Math.random() * 0.3;
+      pCol[i * 3]     = Math.min(1, baseC.r * jitter);
+      pCol[i * 3 + 1] = Math.min(1, baseC.g * jitter);
+      pCol[i * 3 + 2] = Math.min(1, baseC.b * jitter);
     }
     pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
-    const pMat = new THREE.PointsMaterial({ color: new THREE.Color(...cfg.color), size: 0.18, map: warmGlowTex, alphaTest: 0.01, transparent: true, opacity: 0.82, blending: THREE.AdditiveBlending, depthWrite: false });
+    pGeo.setAttribute('color', new THREE.BufferAttribute(pCol, 3));
+    const pMat = new THREE.PointsMaterial({
+      size: cfg.size || 0.48,
+      map: warmGlowTex,
+      alphaTest: 0.01,
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.88,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
     const points = new THREE.Points(pGeo, pMat);
-    scene.add(points);
-    window.__cereSeasonalState = { holidayId, obj, points };
-  }, undefined, function() {});
+    points.name = 'seasonal_particles_' + holidayId;
+    seasonGroup.add(points);
+
+    // Floating warm lanterns / seasonal beacons for unmistakable festival silhouette
+    if (cfg.particle === 'lantern' || cfg.particle === 'petal') {
+      const orbGeo = new THREE.SphereGeometry(0.28, 10, 8);
+      const orbMat = new THREE.MeshBasicMaterial({ color: baseC, transparent: true, opacity: 0.92 });
+      for (let k = 0; k < 18; k++) {
+        const ang = (k / 18) * Math.PI * 2;
+        const rad = 7 + (k % 3) * 5.5;
+        const orb = new THREE.Mesh(orbGeo, orbMat);
+        orb.position.set(px + Math.cos(ang) * rad, gh + 3.2 + (k % 4) * 1.8, pz + Math.sin(ang) * rad - 4);
+        seasonGroup.add(orb);
+      }
+    }
+
+    window.__cereSeasonalState = { holidayId, group: seasonGroup, points, obj: null };
+    if (window.__cereGauntlet && typeof window.__cereGauntlet.registerTick === 'function') {
+      window.__cereGauntlet.registerTick((dt) => {
+        if (!window.__cereSeasonalState || window.__cereSeasonalState.points !== points) return;
+        const arr = points.geometry.attributes.position.array;
+        const dy = (cfg.driftY || -0.5) * Math.min(dt, 0.05);
+        for (let i = 0; i < pCount; i++) {
+          arr[i * 3 + 1] += dy;
+          if (arr[i * 3 + 1] < gh + 0.5) arr[i * 3 + 1] = gh + 22;
+          if (arr[i * 3 + 1] > gh + 23) arr[i * 3 + 1] = gh + 1.0;
+        }
+        points.geometry.attributes.position.needsUpdate = true;
+      });
+    }
+  } catch (_) {}
+
+  // 3. Optional sculpted seasonal centerpiece GLB (never blocks immediate particles/lighting)
+  if (gltfLoader) {
+    const ghProp = groundHeightAt ? groundHeightAt(4.5, -6.0) : 0;
+    gltfLoader.load('/v1/media/seasonal/' + cfg.glb, function(gltf) {
+      const obj = gltf && (gltf.scene || (gltf.scenes && gltf.scenes[0]));
+      if (!obj || !window.__cereSeasonalState || window.__cereSeasonalState.holidayId !== holidayId) return;
+      obj.position.set(4.5, ghProp, -6.0);
+      obj.scale.setScalar(0.5);
+      seasonGroup.add(obj);
+      window.__cereSeasonalState.obj = obj;
+    }, undefined, function() {});
+  }
 };
 // Auto-apply from URL query
 (function() {
