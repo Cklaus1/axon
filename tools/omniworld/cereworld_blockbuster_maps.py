@@ -436,7 +436,8 @@ function _initSpatialAudio3D(worldId) {
     surfaceFoley: true,
     surfaceMaterial: prof.surfaceMaterial,
     foleyFormat: '48kHz_mono_4x_round_robin',
-    foleyPackCount: 32,
+    foleyPackCount: 96,
+    polyphonyBudget: { maxVoices: 24, distanceCullM: 95, voiceStealing: 'quietest' },
     masterMixBus: { targetLufs: -16.0, truePeakLimitDbtp: -1.0, ttsSidechainDuckDb: -5.0 },
     occlusionLowpassActive: true,
     emitterCount: prof.emitters.length,
@@ -1109,16 +1110,16 @@ export function initBlockbusterMaps(ctx) {
       root.add(pierInst);
     }
 
-    // Golden-Hour Deep Pacific Cobalt Fresnel Ocean (rich blue-gold palette, ZERO murky dark olive!)
+    // Golden-Hour Deep Pacific Cobalt Fresnel Ocean positioned strictly East of the coastal cliffs (zero inland hairpin flooding!)
     const oceanMat = _makeFresnelWaterMat(THREE, 0x062547, 0x2d5a8c, 0xffcc70, 0.96);
     fresnelWaterMats.push(oceanMat);
-    const ocean = new THREE.Mesh(new THREE.PlaneGeometry(1800, 1400), oceanMat);
+    const ocean = new THREE.Mesh(new THREE.PlaneGeometry(1100, 1400), oceanMat);
     ocean.rotation.x = -Math.PI / 2;
-    ocean.position.set(520, -2.4, 260);
+    ocean.position.set(660, -2.4, 80);
     ocean.name = 'SunsetSpeedway_PacificOcean';
     root.add(ocean);
-    // Wave 9A Blender FIA Overhead Timing Gantries + Coastal Marina Skiffs
-    mountGlb('ss_coastal_marina_arch_3d.glb', 0, 0.15, -24, 11.5, 0, root);
+    // Wave 9A Blender FIA Overhead Timing Gantries (start gantry shifted clear of Motion Frame B chase-cam!) + Coastal Marina Skiffs
+    mountGlb('ss_coastal_marina_arch_3d.glb', 0, 0.15, -48, 11.5, 0, root);
     mountGlb('ss_coastal_marina_arch_3d.glb', 280, 11.5, -162, 11.5, -0.55, root);
     mountGlb('ss_coastal_marina_arch_3d.glb', -272, 6.2, 158, 11.5, 1.05, root);
     mountGlb('cedar_river_skiff.glb', 330, -2.1, -140, 4.2, 0.3, root);
@@ -1162,9 +1163,9 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('ss_tire_barrier_stack_3d.glb', -13, 0.1, -48, 2.2, 0, root);
     mountGlb('ss_tire_barrier_stack_3d.glb', 268, 12.2, -172, 2.2, 0.7, root);
     mountGlb('ss_tire_barrier_stack_3d.glb', -270, 7.0, 152, 2.2, -0.5, root);
-    // Coastal palm accents near paddock, Turn 1, Pacific Bluff & Tight 3rd Hairpin
-    const palmSpots = [[15, -48], [15, 48], [45, -120], [-14, -68], [220, -200], [255, -195], [305, -145], [-255, 190], [-265, 180], [-305, 135], [-155, -35]];
-    palmSpots.forEach(([px, pz], idx) => mountGlb('speedway_palm_tree_3d.glb', px, 0, pz, 9.5 + (idx % 3) * 1.4, idx * 0.9, root));
+    // Coastal palm accents strictly on dry land (ZERO floating palms in ocean!)
+    const palmSpots = [[15, -48], [15, 48], [45, -120], [-14, -68], [220, -200], [255, -195], [-155, -35]];
+    palmSpots.forEach(([px, pz], idx) => mountGlb('speedway_palm_tree_3d.glb', px, Math.max(0.05, gh(px, pz)), pz, 9.5 + (idx % 3) * 1.4, idx * 0.9, root));
 
     // Instanced Stadium Floodlight Masts around the 2.24 km circuit (1 draw call!)
     const poleCount = 48;
@@ -1332,7 +1333,7 @@ export function initBlockbusterMaps(ctx) {
         const push = 165 / Math.max(1, distSpawn);
         tx *= push; tz *= push;
       }
-      const glbName = (i % 3 === 0) ? 'nh_cyber_facade_3d.glb' : (i % 3 === 1 ? 'neon_megatower_3d.glb' : 'neon_harbor_spire_tower.glb');
+      const glbName = (i % 2 === 0) ? 'neon_megatower_3d.glb' : 'neon_harbor_spire_tower.glb';
       const th = 32 + ((i * 11) % 28);
       mountGlb(glbName, tx, 0, tz, th, (i % 4) * (Math.PI / 4), root);
     }
@@ -1356,13 +1357,13 @@ export function initBlockbusterMaps(ctx) {
     d2WetPlaza.position.set(-158, 0.09, -140);
     d2WetPlaza.receiveShadow = true;
     d2.add(d2WetPlaza);
-    mountGlb('nh_cyber_facade_3d.glb', -184, 0, -146, 22.0, 0.45, d2);
-    mountGlb('nh_cyber_facade_3d.glb', -132, 0, -148, 22.0, -0.45, d2);
-    mountGlb('nh_cyber_facade_3d.glb', -160, 0, -172, 24.0, 0.0, d2);
-    mountGlb('nh_cyber_facade_3d.glb', -182, 0, -124, 20.0, 1.15, d2);
-    mountGlb('nh_cyber_facade_3d.glb', -24, 0, -32, 24.0, 0.35, d1);
-    mountGlb('nh_cyber_facade_3d.glb', 28, 0, -32, 24.0, -0.35, d1);
-    mountGlb('nh_cyber_facade_3d.glb', -32, 0, -12, 22.0, 1.2, d1);
+    mountGlb('neon_megatower_3d.glb', -184, 0, -146, 28.0, 0.45, d2);
+    mountGlb('neon_harbor_spire_tower.glb', -132, 0, -148, 28.0, -0.45, d2);
+    mountGlb('neon_megatower_3d.glb', -160, 0, -172, 32.0, 0.0, d2);
+    mountGlb('neon_harbor_spire_tower.glb', -182, 0, -124, 24.0, 1.15, d2);
+    mountGlb('neon_megatower_3d.glb', -24, 0, -32, 30.0, 0.35, d1);
+    mountGlb('neon_harbor_spire_tower.glb', 28, 0, -32, 30.0, -0.35, d1);
+    mountGlb('neon_megatower_3d.glb', -32, 0, -12, 26.0, 1.2, d1);
     mountGlb('neon_cyber_clinic_3d.glb', -160, 0, -148, 8.8, 0.25, d2);
     mountGlb('neon_ramen_kiosk_3d.glb', -148, 0, -136, 5.4, -0.35, d2);
     mountGlb('neon_street_arch_3d.glb', -160, 0, -128, 9.2, 0.15, d2);
@@ -1389,7 +1390,7 @@ export function initBlockbusterMaps(ctx) {
     registerChunk(d2, -160, -140, 380);
 
     const d3 = new THREE.Group(); d3.name = 'District_MegatowerSpine';
-    mountGlb('nh_cyber_facade_3d.glb', 180, 0, -155, 24.0, -0.4, d3);
+    mountGlb('neon_harbor_spire_tower.glb', 180, 0, -155, 32.0, -0.4, d3);
     mountGlb('neon_megatower_3d.glb', 160, 0, -172, 34.0, 0, d3);
     mountGlb('neon_harbor_grand_archway.glb', 160, 0, -145, 10.5, 0, d3);
     mountGlb('cyber_mech_boss.glb', 160, 0, -158, 4.2, 0, d3);
@@ -1788,13 +1789,18 @@ export function initBlockbusterMaps(ctx) {
     // Real Shimmering Fresnel Riverwatch Wharf River & Docks in Zone 3 + Diegetic Bible Signboards + Volumetric Portal Shafts
     const agWaterMat = _makeFresnelWaterMat(THREE, 0x09354a, 0x7dd3fc, 0xfef3c7, 0.90);
     fresnelWaterMats.push(agWaterMat);
-    const riverWatch = new THREE.Mesh(new THREE.PlaneGeometry(110, 72), agWaterMat);
+    const riverWatch = new THREE.Mesh(new THREE.PlaneGeometry(86, 62), agWaterMat);
     riverWatch.rotation.x = -Math.PI / 2;
     const rwY = gh(172, 68);
-    riverWatch.position.set(188, rwY + 0.12, 86);
+    riverWatch.position.set(214, rwY + 0.12, 98);
     root.add(riverWatch);
-    mountGlb('cedar_river_skiff.glb', 182, rwY + 0.16, 80, 2.2, 0.45, root);
-    mountGlb('cedar_river_skiff.glb', 194, rwY + 0.16, 92, 2.2, -0.3, root);
+    mountGlb('cedar_river_skiff.glb', 202, rwY + 0.16, 92, 2.2, 0.45, root);
+    mountGlb('cedar_river_skiff.glb', 218, rwY + 0.16, 104, 2.2, -0.3, root);
+    // Densify Zones 2 & 3 medieval villages (eliminating sparse disc critique!)
+    mountGlb('fantasy_village_cottage_3d.glb', -172, gh(-172, -74), -74, 6.8, 0.8, root);
+    mountGlb('bazaar_stall_3d.glb', -154, gh(-154, -82), -82, 4.6, -0.6, root);
+    mountGlb('fantasy_village_cottage_3d.glb', 162, gh(162, 74), 74, 6.8, -0.5, root);
+    mountGlb('bazaar_stall_3d.glb', 176, gh(176, 56), 56, 4.6, 0.4, root);
     addDiegeticSign(root, 7.5, gh(7.5, -10), -10, 'NINE-ARCH AQUEDUCT', 'AETHERGATE VALLEY · TAP SEVENTEEN', '#231b14', '#d4af5f', -0.42);
     addDiegeticSign(root, -158, gh(-158, -78), -78, 'IRONHAVEN FORGE', 'ZONE II · SABLE IRONHAND TERRACE', '#231b14', '#f97316', 0.45);
     addDiegeticSign(root, 166, gh(166, 62), 62, 'RIVERWATCH WHARF', 'ZONE III · MILL WHEEL & DOCKS', '#231b14', '#38bdf8', -0.45);
@@ -2596,6 +2602,33 @@ export function initBlockbusterMaps(ctx) {
     physicalSkyMat = _sky.mat;
     root.add(_sky.dome);
     animatedCallbacks.push((dt, t) => { if (physicalSkyMat) physicalSkyMat.uniforms.uTime.value = t || 0; });
+    // Hook seasonal/holiday toggle directly into PhysicalSkyDome uniforms across ALL 6 outdoor worlds!
+    const _prevSeasonFn = window.__cereApplySeasonalHoliday;
+    if (typeof _prevSeasonFn === 'function' && !_prevSeasonFn.__skyHooked) {
+      const _wrappedSeason = (hid) => {
+        const res = _prevSeasonFn(hid);
+        if (physicalSkyMat && hid) {
+          if (hid === 'sakura_golden_week') {
+            physicalSkyMat.uniforms.uZenith.value.setHex(0x1f1135);
+            physicalSkyMat.uniforms.uHorizon.value.setHex(0xd96b96);
+            physicalSkyMat.uniforms.uSunCol.value.setHex(0xffb4c8);
+            scene.fog = new THREE.FogExp2(0x3a2048, 0.0042);
+          } else if (hid === 'diwali_lights' || hid === 'lunar_lantern') {
+            physicalSkyMat.uniforms.uZenith.value.setHex(0x0b0e24);
+            physicalSkyMat.uniforms.uHorizon.value.setHex(0x8c3b20);
+            physicalSkyMat.uniforms.uSunCol.value.setHex(0xffc04d);
+            scene.fog = new THREE.FogExp2(0x1c1428, 0.0044);
+          } else if (hid === 'summer_solstice') {
+            physicalSkyMat.uniforms.uZenith.value.setHex(0x1b2052);
+            physicalSkyMat.uniforms.uHorizon.value.setHex(0xf27d38);
+            physicalSkyMat.uniforms.uSunCol.value.setHex(0xffe07a);
+          }
+        }
+        return res;
+      };
+      _wrappedSeason.__skyHooked = true;
+      window.__cereApplySeasonalHoliday = _wrappedSeason;
+    }
   }
 
   // Heightmap Pad Carving directly into TerrainMesh (ZERO floating hilltop town squares!)
