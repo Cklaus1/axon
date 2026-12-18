@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import datetime
 import hashlib
 import json
@@ -1779,6 +1780,7 @@ def eval_operator_llm(
     batch_size: int = 16,
     vocab_size: int = 128,
     seed: int = 42,
+    use_bf16: bool = False,
 ) -> Dict[str, float]:
     torch.manual_seed(seed)
     gen_tr = torch.Generator().manual_seed(seed)
@@ -1791,16 +1793,18 @@ def eval_operator_llm(
 
     t0 = time.perf_counter()
     model.train()
+    _use_amp = bool(use_bf16 and device.type == "cuda" and torch.cuda.is_bf16_supported())
     for step_idx in range(steps):
         x, y = _make_induction_lm_batch(batch_size, seq_len, vocab_size, gen_tr, device)
         opt.zero_grad(set_to_none=True)
-        if sigreg_w > 0.0 and step_idx % 4 == 0:
-            logits, h_ln = model(x, return_hidden=True)
-        else:
-            logits = model(x)
-        loss = F.cross_entropy(logits.reshape(-1, vocab_size), y.reshape(-1))
-        if sigreg_w > 0.0 and step_idx % 4 == 0:
-            loss = loss + sigreg_w * compute_sigreg_loss(h_ln)
+        with (torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16) if _use_amp else contextlib.nullcontext()):
+            if sigreg_w > 0.0 and step_idx % 4 == 0:
+                logits, h_ln = model(x, return_hidden=True)
+            else:
+                logits = model(x)
+            loss = F.cross_entropy(logits.float().reshape(-1, vocab_size), y.reshape(-1))
+            if sigreg_w > 0.0 and step_idx % 4 == 0:
+                loss = loss + sigreg_w * compute_sigreg_loss(h_ln.float())
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
@@ -1856,6 +1860,7 @@ def eval_operator_world(
     state_dim: int = 16,
     n_actions: int = 8,
     seed: int = 42,
+    use_bf16: bool = False,
 ) -> Dict[str, float]:
     torch.manual_seed(seed)
     gen_tr = torch.Generator().manual_seed(seed)
@@ -1868,21 +1873,23 @@ def eval_operator_world(
 
     t0 = time.perf_counter()
     model.train()
+    _use_amp = bool(use_bf16 and device.type == "cuda" and torch.cuda.is_bf16_supported())
     for step_idx in range(steps):
         s, a, s_next = _make_world_batch(batch_size, seq_len, state_dim, n_actions, gen_tr, device)
         opt.zero_grad(set_to_none=True)
-        if sigreg_w > 0.0 and step_idx % 4 == 0:
-            pred, h_ln = model(s, a, return_hidden=True)
-        else:
-            pred = model(s, a)
-        loss = F.mse_loss(pred, s_next)
-        # Apply counterfactual controllability term if operator defines compute_ctrl_loss
-        if hasattr(model.blocks[0], "compute_ctrl_loss"):
-            a_alt = (a + 1) % n_actions
-            pred_alt = model(s, a_alt)
-            loss = loss + model.blocks[0].compute_ctrl_loss(pred, pred_alt)
-        if sigreg_w > 0.0 and step_idx % 4 == 0:
-            loss = loss + sigreg_w * compute_sigreg_loss(h_ln)
+        with (torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16) if _use_amp else contextlib.nullcontext()):
+            if sigreg_w > 0.0 and step_idx % 4 == 0:
+                pred, h_ln = model(s, a, return_hidden=True)
+            else:
+                pred = model(s, a)
+            loss = F.mse_loss(pred.float(), s_next.float())
+            # Apply counterfactual controllability term if operator defines compute_ctrl_loss
+            if hasattr(model.blocks[0], "compute_ctrl_loss"):
+                a_alt = (a + 1) % n_actions
+                pred_alt = model(s, a_alt)
+                loss = loss + model.blocks[0].compute_ctrl_loss(pred.float(), pred_alt.float())
+            if sigreg_w > 0.0 and step_idx % 4 == 0:
+                loss = loss + sigreg_w * compute_sigreg_loss(h_ln.float())
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
@@ -2203,6 +2210,8 @@ def run_evolution(
     telemetry_dir: Optional[Path] = None,
     quarantine_bad_external: bool = True,
     parallel_workers: int = 1,
+    bf16_autocast: bool = False,
+    early_prune_ratio: float = 0.0,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     prior_archive, prior_cycle_count = load_prior_archive(resume_path) if resume_path else (MapElitesArchive(), 0)
@@ -2283,8 +2292,8 @@ def run_evolution(
     else:
         active_domains = {mode}
 
-    # Effective parallel worker count: GPU parallelism only, clamped when VRAM is tight.
-    eff_workers = max(1, int(parallel_workers))
+    # Effective parallel worker count: GPU multi-stream parallelism only (avoid CPU OpenMP thread thrashing).
+    eff_workers = max(1, int(parallel_workers)) if device.type == "cuda" else 1
     if device.type == "cuda" and eff_workers > 1:
         try:
             free_bytes, _total = torch.cuda.mem_get_info(0)
@@ -2294,6 +2303,7 @@ def run_evolution(
             eff_workers = 1
 
     _records_lock = threading.Lock()
+    early_pruned_count = 0
 
     def _eval_stage0_stage1_worker(
         name: str,
@@ -2375,9 +2385,9 @@ def run_evolution(
 
     def _run_stage1_for_domain(eval_domain: str, cls, device, s1_d_model: int, s1_steps: int, s1_seq_len: int, seed_val: int) -> Dict[str, Any]:
         if eval_domain == "llm":
-            return eval_operator_llm(cls, device=device, d_model=s1_d_model, n_layers=2, steps=s1_steps, lr=3e-3, seq_len=s1_seq_len, seed=seed_val)
+            return eval_operator_llm(cls, device=device, d_model=s1_d_model, n_layers=2, steps=s1_steps, lr=3e-3, seq_len=s1_seq_len, seed=seed_val, use_bf16=bf16_autocast)
         if eval_domain == "world":
-            return eval_operator_world(cls, device=device, d_model=s1_d_model, n_layers=2, steps=s1_steps, lr=3e-3, seq_len=s1_seq_len, seed=seed_val)
+            return eval_operator_world(cls, device=device, d_model=s1_d_model, n_layers=2, steps=s1_steps, lr=3e-3, seq_len=s1_seq_len, seed=seed_val, use_bf16=bf16_autocast)
         return eval_operator_rsi_domain(
             eval_domain,
             cls,
@@ -2391,46 +2401,69 @@ def run_evolution(
             prh_fn=eval_prh_alignment,
         )
 
-    def evaluate_one(name: str, src: str, parent: Optional[str], mutation: str) -> Optional[EliteEntry]:
-        try:
-            cls, sha = compile_candidate_source(src)
-        except Exception as exc:
-            rec: Dict[str, Any] = {"name": name, "stage0_pass": False, "reason": f"compile_err:{exc}"}
-            if quarantine_bad_external and name in external_file_paths:
-                if sha:
-                    rejected_shas.add(sha)
-                if _quarantine_external_file(candidate_dir, name):
-                    rec["quarantined"] = True
-                    quarantined_count += 1
-            all_records.append(rec)
-            return None
-        if sha in seen_shas:
-            return None
-        seen_shas.add(sha)
-
-        dom = getattr(cls, "domain_mode", "llm")
-        if dom == "both":
-            if "world" in active_domains and "llm" not in active_domains:
-                eval_domain = "world"
-            elif "llm" in active_domains:
-                eval_domain = "llm"
+    def _prepare_batch_jobs(
+        raw_items: List[Tuple[str, str, Optional[str], str]],
+        *,
+        step_override: Optional[int] = None,
+        dedup_seen: bool = True,
+    ) -> List[Tuple[str, str, Optional[str], str, str, int, int, int]]:
+        nonlocal quarantined_count
+        jobs: List[Tuple[str, str, Optional[str], str, str, int, int, int]] = []
+        for name, src, parent, mut in raw_items:
+            try:
+                cls, sha = compile_candidate_source(src)
+            except Exception as exc:
+                rec: Dict[str, Any] = {"name": name, "stage0_pass": False, "reason": f"compile_err:{exc}"}
+                if quarantine_bad_external and name in external_file_paths:
+                    if _quarantine_external_file(candidate_dir, name):
+                        rec["quarantined"] = True
+                        quarantined_count += 1
+                all_records.append(rec)
+                continue
+            if dedup_seen:
+                if sha in seen_shas:
+                    continue
+                seen_shas.add(sha)
+            dom = getattr(cls, "domain_mode", "llm")
+            if dom == "both":
+                if "world" in active_domains and "llm" not in active_domains:
+                    eval_domain = "world"
+                elif "llm" in active_domains:
+                    eval_domain = "llm"
+                else:
+                    continue
             else:
-                return None
-        else:
-            if dom not in active_domains:
-                return None
-            eval_domain = dom
+                if dom not in active_domains:
+                    continue
+                eval_domain = dom
+            s1_d_model, s1_steps, s1_seq_len = _escalate_for_domain(eval_domain)
+            eff_steps = max(4, int(step_override)) if step_override is not None else s1_steps
+            jobs.append((name, src, parent, mut, eval_domain, s1_d_model, eff_steps, s1_seq_len))
+        return jobs
 
-        # Stage 0 + Stage 1 (parallel multi-stream on GPU when eff_workers > 1)
-        s1_d_model, s1_steps, s1_seq_len = _escalate_for_domain(eval_domain)
-        if eff_workers > 1:
-            with ThreadPoolExecutor(max_workers=eff_workers) as ex:
-                fut = ex.submit(_eval_stage0_stage1_worker, name, src, parent, mutation, eval_domain, s1_d_model, s1_steps, s1_seq_len, seed)
-            metrics, entry, fail = fut.result()
-        else:
-            metrics, entry, fail = _eval_stage0_stage1_worker(name, src, parent, mutation, eval_domain, s1_d_model, s1_steps, s1_seq_len, seed)
+    def _run_batch_workers(
+        jobs: List[Tuple[str, str, Optional[str], str, str, int, int, int]],
+    ) -> List[Tuple[Optional[Dict[str, Any]], Optional[EliteEntry], Optional[Dict[str, Any]]]]:
+        if not jobs:
+            return []
+        if eff_workers > 1 and len(jobs) > 1:
+            with ThreadPoolExecutor(max_workers=min(eff_workers, len(jobs))) as ex:
+                futs = [
+                    ex.submit(_eval_stage0_stage1_worker, nm, sr, pr, mt, ed, dm, st, sl, effective_seed)
+                    for (nm, sr, pr, mt, ed, dm, st, sl) in jobs
+                ]
+                return [f.result() for f in futs]
+        return [
+            _eval_stage0_stage1_worker(nm, sr, pr, mt, ed, dm, st, sl, effective_seed)
+            for (nm, sr, pr, mt, ed, dm, st, sl) in jobs
+        ]
 
-        # All shared-state mutation happens here, on the main thread, in deterministic order.
+    def _commit_worker_result(
+        name: str,
+        entry: Optional[EliteEntry],
+        fail: Optional[Dict[str, Any]],
+    ) -> Optional[EliteEntry]:
+        nonlocal quarantined_count
         if fail is not None:
             if fail.get("_sha"):
                 rejected_shas.add(fail["_sha"])
@@ -2443,20 +2476,20 @@ def run_evolution(
             return None
         if entry is None:
             return None
-
         inserted = archive.try_insert(entry)
         if not inserted:
             prev = archive.grid.get(entry.niche_key)
             if prev is not None and prev.stage_reached >= 2:
-                prev_s1 = float(prev.metrics.get('stage1', {}).get('iso_score', prev.iso_score))
+                prev_s1 = float(prev.metrics.get("stage1", {}).get("iso_score", prev.iso_score))
                 if entry.iso_score > prev_s1:
                     s1_challengers.append(entry)
         all_records.append({"name": name, "sha256": entry.sha256[:12], "domain": entry.domain, "stage0_pass": True, "iso_score": entry.iso_score, "niche": entry.niche_key})
         return entry
 
-    # Evaluate initial seed + external pool
-    for name, src, parent, mut in pool:
-        evaluate_one(name, src, parent, mut)
+    # Evaluate initial seed + external pool in parallel batches
+    pool_jobs = _prepare_batch_jobs(pool, dedup_seen=True)
+    for (nm, _sr, _pr, _mt, _ed, _dm, _st, _sl), (_m, entry, fail) in zip(pool_jobs, _run_batch_workers(pool_jobs)):
+        _commit_worker_result(nm, entry, fail)
 
     # Evolutionary mutation generations drawn from MAP-Elites archive (incl. prior elites)
     # Track only newly generated mutations this cycle (mut_evals_done), NOT prior archive + static seeds
@@ -2465,19 +2498,17 @@ def run_evolution(
         elites = [e for e in archive.top_elites(len(archive.grid)) if e.source]
         if not elites or mut_evals_done >= budget:
             break
-        # Compute per-gen target, accounting for remaining budget and generations left
         per_gen = max(1, (budget - mut_evals_done + max(0, generations - g)) // max(1, generations - g + 1))
-        attempts_cap = per_gen * 5  # avoid spinning if duplicates occur
-        gen_done = 0
+        attempts_cap = per_gen * 5
         sim2real_priors = _load_sim2real_priors()
-        for attempt in range(attempts_cap):
-            if gen_done >= per_gen or mut_evals_done >= budget:
+        gen_raw: List[Tuple[str, str, Optional[str], str]] = []
+        for _attempt in range(attempts_cap):
+            if len(gen_raw) >= per_gen or (mut_evals_done + len(gen_raw)) >= budget:
                 break
             parent = _select_parent_sim2real(elites, rng, sim2real_priors)
             mut_src, mut_tag = mutate_candidate_source(
                 parent.source, rng, bandit=bandit, archive=archive, parent_domain=parent.domain
             )
-            # 35% probability: apply a second stacked mutation for 2-step exploration
             if rng.random() < 0.35:
                 mut_src2, mut_tag2 = mutate_candidate_source(
                     mut_src, rng, bandit=bandit, archive=archive, parent_domain=parent.domain
@@ -2485,8 +2516,62 @@ def run_evolution(
                 if mut_src2 != mut_src:
                     mut_src = mut_src2
                     mut_tag = f"{mut_tag}__{mut_tag2}"
-            cand_name = f"{parent.name}__g{g}_{mut_tag}_{mut_evals_done}"
-            res = evaluate_one(cand_name, mut_src, parent.name, mut_tag)
+            cand_name = f"{parent.name}__g{g}_{mut_tag}_{mut_evals_done + len(gen_raw)}"
+            gen_raw.append((cand_name, mut_src, parent.name, mut_tag))
+
+        gen_jobs = _prepare_batch_jobs(gen_raw, dedup_seen=True)
+        if not gen_jobs:
+            continue
+
+        # 2-stage successive-halving early pruning: fast 1/3-step probe, keep top (1 - early_prune_ratio)
+        if 0.0 < early_prune_ratio <= 0.75 and len(gen_jobs) >= 4 and steps_s1 >= 12:
+            probe_steps = max(4, steps_s1 // 3)
+            probe_jobs = [
+                (nm, sr, pr, mt, ed, dm, min(st, probe_steps), sl)
+                for (nm, sr, pr, mt, ed, dm, st, sl) in gen_jobs
+            ]
+            probe_results = _run_batch_workers(probe_jobs)
+            passed_pairs: List[Tuple[Tuple[str, str, Optional[str], str, str, int, int, int], EliteEntry]] = []
+            for job, (_m, entry, fail) in zip(gen_jobs, probe_results):
+                if fail is not None or entry is None:
+                    _commit_worker_result(job[0], entry, fail)
+                    base_op = job[3].split("__", 1)[0]
+                    if base_op.startswith("const_"):
+                        base_op = "const_jitter"
+                    bandit.record(base_op, won=False)
+                else:
+                    passed_pairs.append((job, entry))
+
+            passed_pairs.sort(key=lambda pair: pair[1].iso_score, reverse=True)
+            keep_k = max(2, int(math.ceil(len(passed_pairs) * (1.0 - early_prune_ratio))))
+            kept_pairs = list(passed_pairs[:keep_k])
+            kept_ids = {id(pair[0]) for pair in kept_pairs}
+            doms_seen: set[str] = {pair[1].domain for pair in kept_pairs}
+            for pair in passed_pairs[keep_k:]:
+                if pair[1].domain not in doms_seen:
+                    doms_seen.add(pair[1].domain)
+                    kept_pairs.append(pair)
+                    kept_ids.add(id(pair[0]))
+
+            for job, entry in passed_pairs:
+                if id(job) not in kept_ids:
+                    early_pruned_count += 1
+                    all_records.append({
+                        "name": job[0], "sha256": entry.sha256[:12], "domain": entry.domain,
+                        "stage0_pass": True, "early_pruned": True, "probe_iso_score": entry.iso_score,
+                    })
+                    base_op = job[3].split("__", 1)[0]
+                    if base_op.startswith("const_"):
+                        base_op = "const_jitter"
+                    bandit.record(base_op, won=False)
+
+            final_jobs = [pair[0] for pair in kept_pairs]
+        else:
+            final_jobs = gen_jobs
+
+        for job, (_m, entry, fail) in zip(final_jobs, _run_batch_workers(final_jobs)):
+            res = _commit_worker_result(job[0], entry, fail)
+            mut_tag = job[3]
             base_op = mut_tag.split("__", 1)[0]
             if base_op.startswith("const_"):
                 base_op = "const_jitter"
@@ -2500,7 +2585,6 @@ def run_evolution(
             bandit.record(base_op, won=bool(won_archive))
             if res is not None:
                 mut_evals_done += 1
-                gen_done += 1
 
     # Stage 2: 3-point inner OptBench LR fairness check on Top-K elites (skip resume-only entries without compilable source)
     top3 = [e for e in archive.top_elites(stage2_top_k) if e.source]
@@ -2538,9 +2622,9 @@ def run_evolution(
             best_lr = lr_grid[0]
             for lr in lr_grid:
                 if elite.domain == "llm":
-                    r = eval_operator_llm(cls, device=device, d_model=128, n_layers=3, steps=steps_s2, lr=lr, seq_len=48, seed=seed)
+                    r = eval_operator_llm(cls, device=device, d_model=128, n_layers=3, steps=steps_s2, lr=lr, seq_len=48, seed=seed, use_bf16=bf16_autocast)
                 elif elite.domain == "world":
-                    r = eval_operator_world(cls, device=device, d_model=128, n_layers=3, steps=steps_s2, lr=lr, seq_len=24, seed=seed)
+                    r = eval_operator_world(cls, device=device, d_model=128, n_layers=3, steps=steps_s2, lr=lr, seq_len=24, seed=seed, use_bf16=bf16_autocast)
                 else:
                     r = eval_operator_rsi_domain(
                         elite.domain,
@@ -2699,6 +2783,9 @@ def run_evolution(
         "rejected_shas": sorted(rejected_shas)[-5000:],
         "quarantined_files": quarantined_count,
         "parallel_workers": eff_workers,
+        "bf16_autocast": bool(bf16_autocast),
+        "early_prune_ratio": float(early_prune_ratio),
+        "early_pruned_count": int(early_pruned_count),
         "cycle_latency_s": round(time.perf_counter() - t0, 4),
     }
 
@@ -3011,6 +3098,22 @@ class CandidateOperator(TokenMixerContract):
         assert rep_resume2["operator_bandit"]["trials"] == bandit_test.trials, "Resume did not restore bandit trials"
         assert rep_resume2["operator_bandit"]["wins"] == bandit_test.wins, "Resume did not restore bandit wins"
 
+    # 16. Early-prune-ratio: run_evolution with early_prune_ratio=0.5 succeeds and reports early_pruned_count
+    rep_prune = run_evolution(
+        device=torch.device("cpu"),
+        mode="router",
+        generations=1,
+        budget=4,
+        steps_s1=12,
+        steps_s2=2,
+        include_stage3=False,
+        seed=42,
+        parallel_workers=2,
+        early_prune_ratio=0.5,
+    )
+    assert rep_prune["wrong_acc"] == 0, f"Expected wrong_acc==0, got {rep_prune['wrong_acc']}"
+    assert "early_pruned_count" in rep_prune and rep_prune["early_pruned_count"] >= 1, rep_prune
+
     return {
         "self_test": "PASS",
         "gpu1_refused": refused_gpu1,
@@ -3062,6 +3165,9 @@ def main() -> int:
     ap.add_argument("--synthesize-rem", action="store_true", help="Run REM paper-to-candidate synthesis before loading external candidates")
     ap.add_argument("--telemetry-dir", type=Path, default=Path("/var/lib/axon-forge/telemetry"), help="Directory for stage3 real telemetry evaluation")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--parallel-workers", type=int, default=4, help="Parallel Stage-1 worker threads on GPU 0")
+    ap.add_argument("--bf16-autocast", action="store_true", help="Enable CUDA bfloat16 autocast during Stage 1/2 training on SM80+ GPUs")
+    ap.add_argument("--early-prune-ratio", type=float, default=0.0, help="Successive-halving Stage-1 prune ratio in [0.0, 0.75] (e.g. 0.5 prunes bottom 50%% at 1/3 steps)")
     args = ap.parse_args()
 
     if args.self_test:
@@ -3097,6 +3203,9 @@ def main() -> int:
         resume_report_path=resume_report_path,
         synthesize_rem=args.synthesize_rem,
         telemetry_dir=args.telemetry_dir if args.include_stage3 else None,
+        parallel_workers=args.parallel_workers,
+        bf16_autocast=args.bf16_autocast,
+        early_prune_ratio=args.early_prune_ratio,
     )
     md = render_markdown_leaderboard(report)
 
