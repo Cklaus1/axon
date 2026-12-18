@@ -14,6 +14,7 @@ Safety invariants:
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import subprocess
@@ -105,6 +106,23 @@ def _read_existing_status(path: Path) -> dict[str, Any] | None:
         return obj if isinstance(obj, dict) else None
     except Exception:
         return None
+
+
+def _extract_json_payload(stdout_text: str) -> dict[str, Any] | None:
+    """Parse the trailing JSON object from stdout, tolerating leading warnings/logs."""
+    if not stdout_text:
+        return None
+    s = stdout_text.strip()
+    # Try finding the last '{' that starts a JSON object we can parse from the end
+    for i in range(len(s) - 1, -1, -1):
+        if s[i] == '{':
+            try:
+                obj = json.loads(s[i:])
+                if isinstance(obj, dict):
+                    return obj
+            except (json.JSONDecodeError, ValueError):
+                continue
+    return None
 
 
 def _default_step_runner(cmd: list[str], env: dict[str, str]) -> dict[str, Any]:
@@ -235,6 +253,8 @@ def run_queue_once(
     step_results: list[dict[str, Any]] = []
     t_total = time.monotonic()
     failed_step: str | None = None
+    deferred_step: str | None = None
+    deferred_reason: str | None = None
     for name, cmd in pipeline:
         res = step_runner(cmd, env)
         rc = int(res.get("returncode", 1))
@@ -251,8 +271,36 @@ def run_queue_once(
         if rc != 0:
             failed_step = name
             break
+        # Check for deferred_low_vram signals in stdout JSON payload
+        payload = _extract_json_payload(str(res.get("stdout_tail", "")))
+        if payload is not None and payload.get("deferred") is True:
+            deferred_step = name
+            deferred_reason = str(payload.get("reason", "deferred"))
+            break
 
     ok = failed_step is None
+    if deferred_step is not None:
+        receipt = {
+            "status": "deferred_low_vram",
+            "deferred_step": deferred_step,
+            "deferred_reason": deferred_reason or "deferred",
+            "failed_step": None,
+            "slot": ident["slot"],
+            "version": ident["version"],
+            "artifact_sha256": ident["artifact_sha256"],
+            "candidate_name": ident["candidate_name"],
+            "device": dev,
+            "free_gib_at_start": free_gib,
+            "total_gib": total_gib,
+            "min_free_gib": float(min_free_gib),
+            "steps_requested": int(steps),
+            "total_wall_s": round(time.monotonic() - t_total, 3),
+            "step_results": step_results,
+            "wrong_acc": 0,
+            "timestamp": _utc_now(),
+        }
+        _atomic_write_json(status_path, receipt)
+        return 0, receipt
     receipt = {
         "status": "completed" if ok else "failed",
         "failed_step": failed_step,
@@ -370,7 +418,34 @@ def run_self_test() -> dict[str, Any]:
         assert rc_fail == 1 and out_fail["status"] == "failed" and out_fail["failed_step"] == "qwen4_canary"
         assert out_fail["wrong_acc"] == 1 and fail_calls == 2
 
-    return {"ok": True, "self_test": "passed", "checks": 5, "wrong_acc": 0}
+        # 6. Deferred low-vram signal from step 1 prevents steps 2 & 3 and returns status deferred_low_vram
+        deferred_calls: list[list[str]] = []
+
+        def mock_deferred_step1(cmd: list[str], env: dict[str, str]) -> dict[str, Any]:
+            nonlocal deferred_calls
+            deferred_calls.append(cmd)
+            return {
+                "returncode": 0,
+                "wall_s": 0.01,
+                "stdout_tail": '{"ok": true, "deferred": true, "reason": "low_vram"}',
+                "stderr_tail": "",
+            }
+
+        rc_def2, out_def2 = run_queue_once(
+            manifest_path=manifest,
+            status_path=status_p,
+            min_free_gib=26.0,
+            force=True,
+            vram_probe=lambda: (40.0, 96.0),
+            step_runner=mock_deferred_step1,
+        )
+        assert rc_def2 == 0, f"deferred step should return rc==0, got {rc_def2}"
+        assert out_def2["status"] == "deferred_low_vram", f"expected deferred_low_vram, got {out_def2['status']}"
+        assert out_def2["wrong_acc"] == 0
+        assert out_def2.get("deferred_step") == "stage2_heal"
+        assert len(deferred_calls) == 1, f"only 1 step should run when deferred, got {len(deferred_calls)}"
+
+    return {"ok": True, "self_test": "passed", "checks": 6, "wrong_acc": 0}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -390,6 +465,19 @@ def main(argv: list[str] | None = None) -> int:
         res = run_self_test()
         print(json.dumps(res, indent=2))
         return 0
+
+    # Non-blocking flock to prevent overlapping runs
+    if not args.check_only:
+        lock_path = Path("/var/lib/axon-forge/telemetry/qwen4_heal_canary.lock")
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            lock_fd = open(lock_path, "w")
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (OSError, BlockingIOError):
+            print(json.dumps({"status": "already_running"}))
+            return 0
+    else:
+        lock_fd = None
 
     rc, res = run_queue_once(
         slot=args.slot,

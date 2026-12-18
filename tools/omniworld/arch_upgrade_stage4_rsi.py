@@ -264,6 +264,35 @@ def _python_worker_wired(source_path: str) -> bool:
         return False
 
 
+def _live_cered_has_prh_jepa_gru(slot: str) -> bool:
+    """Return True if a live GPU-0 cered process has CERE_CEREV6_PRH_JEPA_GRU pointing to an existing .safetensors."""
+    try:
+        for pid_dir in Path("/proc").iterdir():
+            if not pid_dir.name.isdigit():
+                continue
+            try:
+                cmdline = (pid_dir / "cmdline").read_bytes().decode("utf-8", errors="ignore")
+                if "cered" not in cmdline:
+                    continue
+                env_data = (pid_dir / "environ").read_bytes().decode("utf-8", errors="ignore")
+                env_vars = dict(
+                    kv.split("=", 1) for kv in env_data.split("\0") if "=" in kv
+                )
+                # Check GPU-0 binding
+                cuda_dev = env_vars.get("CUDA_VISIBLE_DEVICES", "")
+                if cuda_dev and cuda_dev.strip() != "0":
+                    continue
+                safetensors_path = env_vars.get("CERE_CEREV6_PRH_JEPA_GRU", "")
+                if not safetensors_path or not Path(safetensors_path).is_file():
+                    continue
+                return True
+            except (OSError, PermissionError):
+                continue
+    except (OSError, PermissionError):
+        pass
+    return False
+
+
 def run_stage4_activation_audit(
     manifest_path: Path = DEFAULT_MANIFEST_PATH,
     *,
@@ -346,9 +375,17 @@ def run_stage4_activation_audit(
             if lib_p and lib_p.is_file() and src_p and src_p.is_file() and lib_p.stat().st_mtime < src_p.stat().st_mtime:
                 state = "DRIFT_DETECTED"
                 reason = "cuda_lib_older_than_source"
-            elif lib_p and lib_p.is_file() and healed_ok and svc_active(spec.service_unit):
+            elif (
+                lib_p and lib_p.is_file() and healed_ok
+                and not canary_rep.get("deferred", False)
+                and canary_rep.get("ok")
+                and _live_cered_has_prh_jepa_gru(slot)
+            ):
                 state = "LIVE_ACTIVE"
-                reason = "cuda_v4_healed_and_active"
+                reason = "cuda_v4_healed_and_live_cered_active"
+            elif lib_p and lib_p.is_file() and healed_ok:
+                state = "STAGED_PROMOTED"
+                reason = "awaiting_live_cered_v4_cutover"
             else:
                 state = "STAGED_PROMOTED"
                 reason = "awaiting_healed_v4_and_cered_canary_cutover"
