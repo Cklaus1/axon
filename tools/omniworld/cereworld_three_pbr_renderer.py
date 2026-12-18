@@ -233,7 +233,7 @@ try {
         uniforms: {
           tDiffuse: { value: null },
           uTexel: { value: new THREE.Vector2(1.0 / Math.max(1, window.innerWidth), 1.0 / Math.max(1, window.innerHeight)) },
-          uAoStrength: { value: 0.34 }
+          uAoStrength: { value: 0.56 }
         },
         vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
         fragmentShader: 'uniform sampler2D tDiffuse; uniform vec2 uTexel; uniform float uAoStrength; varying vec2 vUv; void main(){ vec4 c0 = texture2D(tDiffuse, vUv); vec3 r0 = c0.rgb; float l0 = dot(r0, vec3(0.2126, 0.7152, 0.0722)); vec2 dx = vec2(uTexel.x * 2.0, 0.0); vec2 dy = vec2(0.0, uTexel.y * 2.0); float lAvg = 0.25 * (dot(texture2D(tDiffuse, vUv + dx).rgb, vec3(0.2126,0.7152,0.0722)) + dot(texture2D(tDiffuse, vUv - dx).rgb, vec3(0.2126,0.7152,0.0722)) + dot(texture2D(tDiffuse, vUv + dy).rgb, vec3(0.2126,0.7152,0.0722)) + dot(texture2D(tDiffuse, vUv - dy).rgb, vec3(0.2126,0.7152,0.0722))); float cavity = clamp((lAvg - l0) * 2.8, 0.0, 0.55); float ao = 1.0 - cavity * uAoStrength; gl_FragColor = vec4(r0 * ao, c0.a); }'
@@ -245,7 +245,7 @@ try {
     }
   } catch (_) {}
   // Explicit UnsignedByteType FBO avoids NVIDIA ANGLE/EGL HalfFloatType AdditiveBlending blackout when Bloom precedes OutputPass.
-  bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.30, 0.52, 0.85);
+  bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.38, 0.56, 0.80);
   composer.addPass(bloomPass);
   const outputPass = new OutputPass();
   outputPass.material.depthTest = false;
@@ -254,9 +254,9 @@ try {
   const CinemaGradePass = new ShaderPass({
     uniforms: {
       tDiffuse: { value: null },
-      uSaturation: { value: 1.07 },
-      uVignette: { value: 0.14 },
-      uFilmicCurve: { value: 0.14 }
+      uSaturation: { value: 1.15 },
+      uVignette: { value: 0.16 },
+      uFilmicCurve: { value: 0.25 }
     },
     vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
     fragmentShader: 'uniform sampler2D tDiffuse; uniform float uSaturation; uniform float uVignette; uniform float uFilmicCurve; varying vec2 vUv; void main(){ vec4 tex = texture2D(tDiffuse, vUv); vec3 c = clamp(tex.rgb, 0.0, 1.0); float luma = dot(c, vec3(0.2126, 0.7152, 0.0722)); c = mix(vec3(luma), c, uSaturation); c = mix(c, c * c * (3.0 - 2.0 * c), uFilmicCurve); vec3 warm = vec3(1.03, 1.01, 0.97); vec3 cool = vec3(0.97, 0.99, 1.03); c *= mix(cool, warm, smoothstep(0.2, 0.85, luma)); float d = distance(vUv, vec2(0.5)); c *= (1.0 - smoothstep(0.45, 0.98, d) * uVignette); gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0); }'

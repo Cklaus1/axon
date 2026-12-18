@@ -1121,10 +1121,12 @@ export function initBlockbusterMaps(ctx) {
       const o = scene.getObjectByName(kn);
       if (o) o.visible = false;
     });
+    if (typeof window.__clearThemeCatalogSpawns === 'function') window.__clearThemeCatalogSpawns();
   };
   _hideWave0FlatKits();
   setTimeout(_hideWave0FlatKits, 350);
   setTimeout(_hideWave0FlatKits, 1200);
+  setTimeout(_hideWave0FlatKits, 3000);
 
   const addDiegeticSign = (parent, x, y, z, title, subtitle, bgHex, accentHex, rotY) => {
     const cv = document.createElement('canvas'); cv.width = 512; cv.height = 192;
@@ -1686,6 +1688,38 @@ export function initBlockbusterMaps(ctx) {
   else if (worldId === 'neon_harbor') {
     worldSizeM = 1600;
     playRadiusM = 780;
+
+    // 180 thin elongated diagonal rain streak meshes falling across the harbor basin.
+    if (typeof THREE !== 'undefined') {
+      const _rainGeo = new THREE.PlaneGeometry(0.035, 1.35);
+      const _rainMat = new THREE.MeshBasicMaterial({ color: 0x7dd3fc, transparent: true, opacity: 0.34, depthWrite: false, side: THREE.DoubleSide });
+      const _rainMesh = new THREE.InstancedMesh(_rainGeo, _rainMat, 180);
+      _rainMesh.frustumCulled = false;
+      const _rainM = new THREE.Matrix4();
+      const _rainQ = new THREE.Quaternion();
+      const _rainS = new THREE.Vector3(1, 1, 1);
+      for (let i = 0; i < 180; i++) {
+        const rx = (Math.random() * 48) - 24;
+        const rz = (Math.random() * 40) - 28;
+        const ry = 4 + Math.random() * 12;
+        _rainQ.setFromAxisAngle(new THREE.Vector3(0, 0, 1), Math.PI * 0.06);
+        _rainM.compose(new THREE.Vector3(rx, ry, rz), _rainQ, _rainS);
+        _rainMesh.setMatrixAt(i, _rainM);
+      }
+      _rainMesh.instanceMatrix.needsUpdate = true;
+      root.add(_rainMesh);
+      animatedCallbacks.push((dt) => {
+        for (let i = 0; i < 180; i++) {
+          _rainMesh.getMatrixAt(i, _rainM);
+          const p = new THREE.Vector3(); _rainM.decompose(p, _rainQ, _rainS);
+          p.y -= dt * 8;
+          if (p.y < -2) { p.x = (Math.random() * 48) - 24; p.z = (Math.random() * 40) - 28; p.y = 16; }
+          _rainM.compose(p, _rainQ, _rainS);
+          _rainMesh.setMatrixAt(i, _rainM);
+        }
+        _rainMesh.instanceMatrix.needsUpdate = true;
+      });
+    }
 
     // Hide bright white street patch / over-bright utility puddles near spawn
     hideLegacyObjects((obj) => {
@@ -3439,21 +3473,36 @@ export function initBlockbusterMaps(ctx) {
           if (!_seasonLanternGroup) {
             _seasonLanternGroup = new THREE.Group();
             _seasonLanternGroup.name = 'CereWorld_SeasonalFestivalLanterns';
-            const lGeo = new THREE.CylinderGeometry(0.32, 0.28, 0.58, 10);
-            _seasonLanternMat = new THREE.MeshBasicMaterial({ color: lanC });
+            // Crafted multi-part glowing paper lantern: core + bronze rims + additive glow sprite.
+            const lanternCoreGeo = new THREE.CylinderGeometry(0.24, 0.20, 0.48, 10);
+            const lanternTopGeo  = new THREE.CylinderGeometry(0.26, 0.26, 0.06, 10);
+            const lanternBotGeo  = new THREE.CylinderGeometry(0.26, 0.26, 0.06, 10);
+            const lanternBronze  = new THREE.MeshStandardMaterial({ color: 0x5c3a1e, roughness: 0.42, metalness: 0.88, emissive: 0x1a0c04, emissiveIntensity: 0.25 });
+            _seasonLanternMat    = new THREE.MeshStandardMaterial({ color: lanC, roughness: 0.55, metalness: 0.0, emissive: lanC, emissiveIntensity: 1.45 });
+            const _glowTex = (typeof softParticleTex !== 'undefined' && softParticleTex) ? softParticleTex : null;
             for (let li = 0; li < 40; li++) {
               const la = (li / 40) * Math.PI * 2;
               const lr = 6.5 + (li % 5) * 4.8;
-              const lm = new THREE.Mesh(lGeo, _seasonLanternMat);
-              lm.position.set(Math.cos(la) * lr, 3.4 + (li % 5) * 1.7, Math.sin(la) * lr - 7);
-              _seasonLanternGroup.add(lm);
+              const px = Math.cos(la) * lr, pz = Math.sin(la) * lr - 7, py = 3.4 + (li % 5) * 1.7;
+              const core = new THREE.Mesh(lanternCoreGeo, _seasonLanternMat);
+              core.position.set(px, py, pz);
+              const rim = new THREE.Mesh(lanternTopGeo, lanternBronze);
+              rim.position.set(px, py + 0.27, pz);
+              const rimB = new THREE.Mesh(lanternBotGeo, lanternBronze);
+              rimB.position.set(px, py - 0.27, pz);
+              _seasonLanternGroup.add(core); _seasonLanternGroup.add(rim); _seasonLanternGroup.add(rimB);
+              if (_glowTex && THREE.Sprite) {
+                const sm = new THREE.SpriteMaterial({ map: _glowTex, color: lanC, transparent: true, opacity: 0.38, blending: THREE.AdditiveBlending, depthWrite: false });
+                const sp = new THREE.Sprite(sm); sp.scale.set(1.5, 1.5, 1); sp.position.set(px, py, pz);
+                _seasonLanternGroup.add(sp);
+              }
             }
             _seasonFestLight = new THREE.PointLight(lanC, 6.2, 65);
             _seasonFestLight.position.set(0, 7.5, -8);
             _seasonLanternGroup.add(_seasonFestLight);
             root.add(_seasonLanternGroup);
           } else {
-            if (_seasonLanternMat) _seasonLanternMat.color.setHex(lanC);
+            if (_seasonLanternMat) { _seasonLanternMat.color.setHex(lanC); _seasonLanternMat.emissive.setHex(lanC); }
             if (_seasonFestLight) _seasonFestLight.color.setHex(lanC);
           }
         }
@@ -4288,6 +4337,69 @@ export function initBlockbusterMaps(ctx) {
     },
   };
   window.__cereWorldMap = { worldId, mapUrl: worldMapUrl, illustrated: true };
+
+  // 6) Diegetic 3D World-Map & CereLegends Quest Noticeboard (real Bible quests + illustrated world_map_<world>.jpg!)
+  {
+    const _questBoards = {
+      aethergate_frontier: { pos: [-8.2, -9.5], rot: 0.42, title: 'The Dry Aqueduct & Tap Seventeen', hook: 'Present physical evidence at Ironhaven Toll Court', npcs: ['Sable Ironhand · Runic Forge', 'Magistrate Corvus Hale · Toll Court', 'Guildmistress Ysolde · Riverwatch'] },
+      neon_harbor:         { pos: [-8.2, -9.5], rot: 0.42, title: 'The Syndicate Cipher & Pier 9', hook: 'Decrypt Kuro-Net ledger across 4 Neon Districts', npcs: ['Chef Kuro · Midnight Ramen', 'Dr. Sera · Chrome Cyber Clinic', 'Detective Vance · Harbor Pier'] },
+      sunken_catacombs:    { pos: [-6.5, -9.5], rot: 0.35, title: 'Tolling of the Abyssal Bell', hook: 'Descend 4 Flooded Depths to break the Wardens seal', npcs: ['Ash Peddler · Nave Sanctuary', 'Bell-Bearer Warden · Abyssal Vault', 'Relic Keeper · Sunken Cistern'] },
+      founders_campus:     { pos: [-8.2, -9.5], rot: 0.40, title: 'Series-A Demo Day Showdown', hook: 'Ship live prototype across 4 Venture Quarters', npcs: ['Maya Chen · Founders Quad', 'Hardware Lead · Waterfront Lab', 'Demo Judge · Venture Tower'] },
+      sunset_speedway:     { pos: [11.5, -12.0], rot: -0.45, title: 'Solaris 2.29km Coastal Grand Prix', hook: 'Beat 1:18.4 through Tunnel & Pacific Hairpin', npcs: ['Marshal Vega · Start Gantry', 'Torque Tuner · Pit Paddock', 'Apex Phantom · Coastal Rival'] },
+      zen_sanctuary:       { pos: [ 8.2, -9.2], rot: -0.45, title: 'Pilgrimage of the Nine Shrines', hook: 'Ring all 9 bells along the Kyoto Waterfall Trail', npcs: ['Hana · Shrine Keeper', 'Kenji · Koto & Tea Artisan', 'Elder Monk · Waterfall Overlook'] },
+      taste_arena:         { pos: [-8.5, -9.2], rot: 0.45, title: 'Grand Iron Wok Culinary Duel', hook: 'Win the Golden Laurel across Spice Alley & Canal', npcs: ['Curator Hana · Tasting Ring', 'Curator Vance · Spice Market', 'Chef Kuro · Open-Fire Kitchen'] },
+      chat_sandbox:        { pos: [-7.8, -8.5], rot: 0.42, title: 'Twilight Fireside Polyglot Salon', hook: 'Play 9x9 Go, brew tea & explore Cherry Groves', npcs: ['Aria · Polyglot Host', 'Hana · Sakura Terrace', 'Kenji · Lantern Tea Bar'] },
+    };
+    const _qb = _questBoards[worldId] || _questBoards.aethergate_frontier;
+    const _qx = _qb.pos[0], _qz = _qb.pos[1];
+    const _gy = (worldId === 'neon_harbor' || worldId === 'sunken_catacombs' || worldId === 'sunset_speedway') ? 0.08 : gh(_qx, _qz);
+    const _wmMapTex = texLoader.load(worldMapUrl);
+    if (_wmMapTex && THREE.SRGBColorSpace) _wmMapTex.colorSpace = THREE.SRGBColorSpace;
+    const _wmPanelL = new THREE.Mesh(
+      new THREE.PlaneGeometry(2.3, 1.45),
+      new THREE.MeshBasicMaterial({ map: _wmMapTex, toneMapped: false })
+    );
+    _wmPanelL.position.set(-1.22, 1.55, 0.095);
+    const _qcv = document.createElement('canvas'); _qcv.width = 512; _qcv.height = 320;
+    const _qg = _qcv.getContext('2d');
+    if (_qg) {
+      _qg.fillStyle = '#0f1420'; _qg.fillRect(0, 0, 512, 320);
+      _qg.strokeStyle = '#f59e0b'; _qg.lineWidth = 6; _qg.strokeRect(6, 6, 500, 308);
+      _qg.fillStyle = '#fbbf24'; _qg.font = 'bold 22px Georgia, serif'; _qg.textAlign = 'left';
+      _qg.fillText('CERELEGENDS • ' + worldId.toUpperCase().replace(/_/g, ' '), 20, 38);
+      _qg.fillStyle = '#fde68a'; _qg.font = 'bold 20px sans-serif';
+      _qg.fillText('ACT I: ' + _qb.title.slice(0, 38), 20, 78);
+      _qg.fillStyle = '#e2e8f0'; _qg.font = '16px sans-serif';
+      _qg.fillText(_qb.hook.slice(0, 52), 20, 112);
+      _qb.npcs.forEach((line, i) => {
+        _qg.fillStyle = '#cbd5e1';
+        _qg.fillText('  • ' + line, 20, 154 + i * 30);
+      });
+      _qg.fillStyle = '#22c55e'; _qg.font = 'bold 17px sans-serif';
+      _qg.fillText('◆ ACTIVE QUEST · CERELEGENDS P_CONTRA = 0.0', 20, 290);
+    }
+    const _wmQTex = new THREE.CanvasTexture(_qcv);
+    const _wmPanelR = new THREE.Mesh(
+      new THREE.PlaneGeometry(2.3, 1.45),
+      new THREE.MeshBasicMaterial({ map: _wmQTex, toneMapped: false })
+    );
+    _wmPanelR.position.set(1.22, 1.55, 0.095);
+    const _wmRoot = new THREE.Group();
+    _wmRoot.name = 'CereWorld_DiegeticQuestBoard';
+    const _wmFrame = new THREE.Mesh(
+      new THREE.BoxGeometry(5.0, 1.72, 0.16),
+      new THREE.MeshStandardMaterial({ color: 0x2a1810, roughness: 0.55, metalness: 0.42 })
+    );
+    _wmFrame.position.set(0, 1.55, 0);
+    const _wmLegL = new THREE.Mesh(new THREE.BoxGeometry(0.18, 1.55, 0.16), new THREE.MeshStandardMaterial({ color: 0x3a2510, roughness: 0.65 }));
+    _wmLegL.position.set(-2.1, 0.78, 0);
+    const _wmLegR = _wmLegL.clone(); _wmLegR.position.x = 2.1;
+    _wmRoot.add(_wmFrame, _wmLegL, _wmLegR, _wmPanelL, _wmPanelR);
+    _wmRoot.position.set(_qx, _gy, _qz);
+    _wmRoot.rotation.y = _qb.rot;
+    root.add(_wmRoot);
+    diegeticSignCount += 2;
+  }
 
   // 5) Procedural Set-Dressing Grammar: Warm Glowing Street Lampposts around plazas & Zone 2-3 perimeters
   let pcgDressingCount = 0;
