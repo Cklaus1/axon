@@ -1446,6 +1446,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--run-hf-wave", default="", help="Run HF wave slot conversion (delegates to hf_waves_3stage_converter.run_hf_wave_slot)")
     ap.add_argument("--run-systems-bench", action="store_true", help="Run 22-slot Axon/Cere/LoopGate/Worlds/Compression/Media bench")
     ap.add_argument("--run-all-upgrade-bench", action="store_true", help="Run unified 38-slot Systems + Ecosystem UpgradeBench")
+    ap.add_argument("--stage4-audit", action="store_true", help="Run Stage-4 Live Production Activation & Drift Audit")
+    ap.add_argument("--rsi-loops", action="store_true", help="Run all 4 ArchUpgradeBench RSI loops (Targeted Synth, Kernelize, Drift, Scorecard)")
+    ap.add_argument("--impact-scorecard", action="store_true", help="Emit 3-tier Before/After Upgrade Impact Scorecard")
     ap.add_argument("--include-wave1", action="store_true", help="Also include live Wave-1 Qwen4-35B inside --run-all-upgrade-bench")
     ap.add_argument("--targets", default="qwen4_35b_gdn_l38,qwen4_35b_coconut_jepa,qwen4_35b_l39_world_bridge")
     ap.add_argument("--prefer-op", default="", help="Optional SEED_SOURCES operator override (e.g. prh_orthogonal_jepa_mixer)")
@@ -1483,11 +1486,33 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
+    if args.stage4_audit or args.rsi_loops or args.impact_scorecard:
+        from arch_upgrade_stage4_rsi import (  # noqa: E402
+            DEFAULT_SCORECARD_PATH,
+            run_stage4_activation_audit,
+            run_upgrade_bench_rsi_loops,
+        )
+        audit = run_stage4_activation_audit(DEFAULT_DEPLOY_DIR / "active_arch_deployments.json", probe_live=True)
+        if args.rsi_loops or args.impact_scorecard:
+            rsi = run_upgrade_bench_rsi_loops(DEFAULT_DEPLOY_DIR / "active_arch_deployments.json", audit)
+            if args.impact_scorecard and not (args.rsi_loops or args.stage4_audit):
+                print(DEFAULT_SCORECARD_PATH.read_text(encoding="utf-8"))
+            else:
+                print(json.dumps({"stage4_audit_counts": audit["counts"], "rsi": rsi}, indent=2))
+        else:
+            print(json.dumps(audit, indent=2))
+        return 0
     if args.run_all_upgrade_bench:
         res = run_unified_upgrade_bench(
             device=args.device, include_systems=True, include_ecosystem=True, include_wave1=args.include_wave1,
             dry_run_no_deploy=args.dry_run,
         )
+        try:
+            from arch_upgrade_stage4_rsi import run_stage4_activation_audit, run_upgrade_bench_rsi_loops  # noqa: E402
+            s4 = run_stage4_activation_audit(DEFAULT_DEPLOY_DIR / "active_arch_deployments.json", probe_live=True)
+            res["stage4_rsi"] = run_upgrade_bench_rsi_loops(DEFAULT_DEPLOY_DIR / "active_arch_deployments.json", s4)
+        except Exception as _exc:
+            res["stage4_rsi_error"] = f"{type(_exc).__name__}: {_exc}"
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
     if args.run_hf_wave:

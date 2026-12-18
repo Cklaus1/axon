@@ -438,8 +438,18 @@ def _load_arch_upgrade_bench_manifest(
         "sim2real_operators_count": 0,
         "top_sim2real_operator": None,
         "downstream_canary": {"present": False},
+        "stage4_activation": {"present": False},
     }
     tdir = Path(telemetry_dir) if telemetry_dir else Path("/var/lib/axon-forge/telemetry")
+    s4_raw = _read_json_if_exists(tdir / "ARCH_UPGRADE_STAGE4_AUDIT.json")
+    if isinstance(s4_raw, dict):
+        empty["stage4_activation"] = {
+            "present": True,
+            "ok": bool(s4_raw.get("ok")),
+            "counts": s4_raw.get("counts") or {},
+            "qwen4_heal_status": s4_raw.get("qwen4_heal_status"),
+            "generated_utc": s4_raw.get("generated_utc"),
+        }
     priors = _load_sim2real_priors_summary(tdir / "ARCHEVOLVE_SIM2REAL_PRIORS.json")
     empty["sim2real_operators_count"] = priors["sim2real_operators_count"]
     empty["top_sim2real_operator"] = priors["top_sim2real_operator"]
@@ -504,6 +514,7 @@ def _load_arch_upgrade_bench_manifest(
         "sim2real_operators_count": empty["sim2real_operators_count"],
         "top_sim2real_operator": empty["top_sim2real_operator"],
         "downstream_canary": empty["downstream_canary"],
+        "stage4_activation": empty["stage4_activation"],
     }
 
 
