@@ -42,6 +42,8 @@ DEFAULT_CANARY_TOML = Path("/home/cklaus/projects/aicoding/cere/ai-cere/configs/
 DEFAULT_MANIFEST = Path("/var/lib/axon-forge/arch_deployments/active_arch_deployments.json")
 DEFAULT_PLAN_OUT = Path("/var/lib/axon-forge/telemetry/CERED_G0_CEREPACK_V4_CANARY_PLAN.json")
 DEFAULT_AB_RECEIPT = Path("/var/lib/axon-forge/telemetry/CERED_G0_CEREPACK_V4_AB_RECEIPT.json")
+DEFAULT_HEALER_REPORT = Path("/var/lib/axon-forge/eval_reports/arch_upgrade_bench/STAGE2_PRODUCTION_HEALER_REPORT.json")
+CANARY_DEPLOYMENT_REL = "configs/deployments/qwen4-35b-a3b-native-cerepack-v4-prhjepa"
 
 AB_PROBE_SUITE: tuple[dict[str, Any], ...] = (
     {
@@ -57,13 +59,13 @@ AB_PROBE_SUITE: tuple[dict[str, Any], ...] = (
         "max_tokens": 48,
     },
     {
-        "id": "python",
+        "id": "python_sum",
         "prompt": "Write a one-line Python expression to compute the sum of a list named nums. Reply with only the expression.",
         "expected_substrings": ["sum(nums)"],
         "max_tokens": 48,
     },
     {
-        "id": "math",
+        "id": "calculus_deriv",
         "prompt": "What is the derivative of x^2? Reply with only the derivative.",
         "expected_substrings": ["2x"],
         "max_tokens": 48,
@@ -78,6 +80,66 @@ AB_PROBE_SUITE: tuple[dict[str, Any], ...] = (
         "id": "causal_systems",
         "prompt": "In a feedback control loop, if the output is fed back and subtracted from the input, what is this called? Reply with the term only.",
         "expected_substrings": ["negative feedback"],
+        "max_tokens": 48,
+    },
+    {
+        "id": "algebra_solve",
+        "prompt": "Solve 3x + 7 = 22 for x. Reply with only the integer.",
+        "expected_substrings": ["5"],
+        "max_tokens": 48,
+    },
+    {
+        "id": "logic_contrapositive",
+        "prompt": "If P implies Q, what is its contrapositive? Reply concisely using P and Q.",
+        "expected_substrings": ["not q", "not p"],
+        "max_tokens": 48,
+    },
+    {
+        "id": "rust_ownership",
+        "prompt": "In Rust, what keyword creates a mutable variable binding? Reply with the single keyword.",
+        "expected_substrings": ["mut"],
+        "max_tokens": 48,
+    },
+    {
+        "id": "sql_filter",
+        "prompt": "In SQL, which clause filters rows before GROUP BY aggregation? Reply with the single keyword.",
+        "expected_substrings": ["where"],
+        "max_tokens": 48,
+    },
+    {
+        "id": "linear_algebra",
+        "prompt": "What is the determinant of the 2x2 identity matrix? Reply with only the integer.",
+        "expected_substrings": ["1"],
+        "max_tokens": 48,
+    },
+    {
+        "id": "probability_coin",
+        "prompt": "When flipping a fair coin twice, what is the probability of getting two heads? Reply as a simplified fraction.",
+        "expected_substrings": ["1/4"],
+        "max_tokens": 48,
+    },
+    {
+        "id": "networking_http",
+        "prompt": "Which HTTP status code means Not Found? Reply with only the 3-digit code.",
+        "expected_substrings": ["404"],
+        "max_tokens": 48,
+    },
+    {
+        "id": "os_atomic_rename",
+        "prompt": "In Python's os module, which function atomically replaces a destination file across POSIX and Windows? Reply with the function name.",
+        "expected_substrings": ["replace"],
+        "max_tokens": 48,
+    },
+    {
+        "id": "physics_newton",
+        "prompt": "According to Newton's second law, force F equals mass m times what quantity? Reply with one word.",
+        "expected_substrings": ["acceleration"],
+        "max_tokens": 48,
+    },
+    {
+        "id": "security_hash",
+        "prompt": "How many hexadecimal characters are in a SHA-256 digest? Reply with only the integer.",
+        "expected_substrings": ["64"],
         "max_tokens": 48,
     },
 )
@@ -222,6 +284,31 @@ def prepare_cerepack_v4_canary(
     )
     if n_sub != 1:
         raise ValueError(f"could not locate library_sha256 in {base_toml}")
+
+    canary_lock_path: Path | None = None
+    dep_match = re.search(r'deployment\s*=\s*"([^"]+)"', new_toml)
+    if dep_match:
+        base_dep_rel = dep_match.group(1)
+        repo_root = base_toml.parent.parent.parent
+        base_lock = repo_root / f"{base_dep_rel}.lock.json"
+        if base_lock.is_file():
+            canary_dep_base = repo_root / CANARY_DEPLOYMENT_REL
+            canary_dep_base.parent.mkdir(parents=True, exist_ok=True)
+            for ext in (".capabilities.json", ".recipe.json"):
+                src_f = repo_root / f"{base_dep_rel}{ext}"
+                if src_f.is_file():
+                    _atomic_write_text(repo_root / f"{CANARY_DEPLOYMENT_REL}{ext}", src_f.read_text(encoding="utf-8"))
+            lock_doc = json.loads(base_lock.read_text(encoding="utf-8"))
+            lock_doc["backend_build_sha256"] = lib_sha
+            canary_lock_path = repo_root / f"{CANARY_DEPLOYMENT_REL}.lock.json"
+            _atomic_write_text(canary_lock_path, json.dumps(lock_doc, indent=2, sort_keys=True) + "\n")
+            new_toml = re.sub(
+                r'deployment\s*=\s*"[^"]+"',
+                f'deployment = "{CANARY_DEPLOYMENT_REL}"',
+                new_toml,
+                count=1,
+            )
+
     _atomic_write_text(canary_toml, new_toml)
 
     boot_cmd = _build_docker_run_cmd(
@@ -251,6 +338,7 @@ def prepare_cerepack_v4_canary(
         "staged_lib_sha256": lib_sha,
         "staged_lib_copied": copied,
         "canary_toml_path": str(canary_toml),
+        "canary_deployment_lock": str(canary_lock_path) if canary_lock_path is not None else None,
         "canary_container": CANARY_CONTAINER,
         "baseline_container": BASELINE_CONTAINER,
         "boot_cmd": boot_cmd,
@@ -274,10 +362,12 @@ def _default_rollback_cmd() -> list[str]:
 
 def _wait_health_and_smoke(port: int = CANARY_PORT, timeout_s: int = 120) -> tuple[bool, str]:
     deadline = time.monotonic() + timeout_s
-    health_url = f"http://127.0.0.1:{port}/health"
+    token = os.environ.get("CERE_TOKEN_NATIVE_A", "dev-a-token")
+    models_url = f"http://127.0.0.1:{port}/v1/models"
     while time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen(health_url, timeout=3.0) as resp:
+            hreq = urllib.request.Request(models_url, headers={"Authorization": f"Bearer {token}"}, method="GET")
+            with urllib.request.urlopen(hreq, timeout=3.0) as resp:
                 if resp.status == 200:
                     break
         except Exception:
@@ -297,7 +387,7 @@ def _wait_health_and_smoke(port: int = CANARY_PORT, timeout_s: int = 120) -> tup
         ).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
-            "Authorization": "Bearer dev-a-token",
+            "Authorization": f"Bearer {token}",
         },
         method="POST",
     )
@@ -388,8 +478,8 @@ def run_uncached_probe_suite(
                 with urllib.request.urlopen(req, timeout=30.0) as resp:
                     body = json.loads(resp.read().decode("utf-8"))
                     choices = body.get("choices") or []
-                    text = choices[0].get("message", {}).get("content", "") if choices else ""
-                    completion_tokens = body.get("usage", {}).get("completion_tokens", 0)
+                    text = str(((choices[0].get("message") or {}).get("content")) or "") if choices else ""
+                    completion_tokens = int((body.get("usage") or {}).get("completion_tokens") or 0)
             except Exception:
                 text = ""
                 completion_tokens = 0
@@ -435,15 +525,53 @@ def run_matched_ab_canary(
     port: int = CANARY_PORT,
     timeout_s: int = 180,
     receipt_out: Path | None = DEFAULT_AB_RECEIPT,
+    healer_report_path: Path = DEFAULT_HEALER_REPORT,
+    require_healer_ready: bool = False,
     keep_on_pass: bool = True,
     probe_fn: Any | None = None,
     boot_fn: Any | None = None,
     rollback_fn: Any | None = None,
 ) -> dict[str, Any]:
-    """Run a matched A/B canary benchmark with automatic rollback on accuracy regression."""
+    """Run a matched A/B canary benchmark with healer readiness check & automatic rollback on accuracy regression."""
     probe = probe_fn or run_uncached_probe_suite
     boot = boot_fn or boot_canary_with_autorollback
     rollback = rollback_fn or rollback_to_baseline
+
+    healer_ready: bool | None = None
+    healer_unseen_delta: float | None = None
+    if healer_report_path.is_file():
+        try:
+            hdoc = json.loads(healer_report_path.read_text(encoding="utf-8"))
+            if isinstance(hdoc, dict):
+                if "ready_for_cutover" in hdoc:
+                    healer_ready = bool(hdoc["ready_for_cutover"])
+                if hdoc.get("unseen_canary_val_loss_delta") is not None:
+                    healer_unseen_delta = float(hdoc["unseen_canary_val_loss_delta"])
+        except Exception:
+            pass
+
+    if require_healer_ready and healer_ready is not True:
+        receipt = {
+            "schema": SCHEMA,
+            "generated_utc": _utc_now(),
+            "baseline": None,
+            "canary": None,
+            "acc_delta": 0.0,
+            "tok_per_s_ratio": 0.0,
+            "healer_ready_for_cutover": healer_ready,
+            "healer_unseen_delta": healer_unseen_delta,
+            "passed": False,
+            "reason": "healer_not_ready_for_cutover",
+            "rolled_back": False,
+            "kept_live": False,
+            "slot_version": plan.get("slot_version", 1),
+            "artifact_sha256": plan.get("artifact_sha256", ""),
+            "staged_lib_sha256": plan.get("staged_lib_sha256", ""),
+            "wrong_acc": 0,
+        }
+        if receipt_out is not None:
+            _atomic_write_text(receipt_out, json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+        return receipt
 
     # Step 1: Run baseline probe
     base = probe(port)
@@ -458,7 +586,10 @@ def run_matched_ab_canary(
             "canary": None,
             "acc_delta": -1.0,
             "tok_per_s_ratio": 0.0,
+            "healer_ready_for_cutover": healer_ready,
+            "healer_unseen_delta": healer_unseen_delta,
             "passed": False,
+            "reason": str(boot_res.get("reason") or "boot_failed"),
             "rolled_back": True,
             "kept_live": False,
             "slot_version": plan.get("slot_version", 1),
@@ -492,6 +623,8 @@ def run_matched_ab_canary(
         "canary": cand,
         "acc_delta": cand["accuracy"] - base["accuracy"],
         "tok_per_s_ratio": cand["mean_tok_per_s"] / base["mean_tok_per_s"] if base["mean_tok_per_s"] > 0 else 0.0,
+        "healer_ready_for_cutover": healer_ready,
+        "healer_unseen_delta": healer_unseen_delta,
         "passed": passed,
         "rolled_back": rolled_back,
         "kept_live": passed and not rolled_back,
@@ -627,7 +760,41 @@ def run_self_test() -> dict[str, Any]:
         assert res_regress["wrong_acc"] == 1
         assert rollback_called is True
 
-    return {"ok": True, "self_test": "passed", "checks": 9, "wrong_acc": 0}
+        # 6. Deployment lock sync & 16-probe suite & healer-readiness guard
+        assert len(AB_PROBE_SUITE) == 16
+        rt_dir = tdp / "repo" / "configs" / "runtime"
+        dep_dir = tdp / "repo" / "configs" / "deployments"
+        rt_dir.mkdir(parents=True, exist_ok=True)
+        dep_dir.mkdir(parents=True, exist_ok=True)
+        (dep_dir / "base_dep.lock.json").write_text(json.dumps({"backend_build_sha256": "0000abcd"}), encoding="utf-8")
+        (dep_dir / "base_dep.capabilities.json").write_text("{}", encoding="utf-8")
+        (dep_dir / "base_dep.recipe.json").write_text("{}", encoding="utf-8")
+        bt2 = rt_dir / "base.toml"
+        bt2.write_text('deployment = "configs/deployments/base_dep"\nlibrary_sha256 = "0000abcd"\n', encoding="utf-8")
+        ct2 = rt_dir / "canary.toml"
+        plan2 = prepare_cerepack_v4_canary(
+            built_lib=built, staged_lib=staged, base_toml=bt2, canary_toml=ct2,
+            manifest_path=manifest, plan_out=None,
+        )
+        assert plan2["canary_deployment_lock"] is not None
+        lock_written = json.loads(Path(plan2["canary_deployment_lock"]).read_text(encoding="utf-8"))
+        assert lock_written["backend_build_sha256"] == plan2["staged_lib_sha256"]
+        assert CANARY_DEPLOYMENT_REL in ct2.read_text(encoding="utf-8")
+
+        healer_not_ready = tdp / "healer_not_ready.json"
+        healer_not_ready.write_text(json.dumps({"ready_for_cutover": False, "unseen_canary_val_loss_delta": 0.15}), encoding="utf-8")
+        res_guard = run_matched_ab_canary(
+            plan2,
+            receipt_out=tdp / "guard_receipt.json",
+            healer_report_path=healer_not_ready,
+            require_healer_ready=True,
+            probe_fn=mock_probe_pass,
+            boot_fn=mock_boot_pass,
+            rollback_fn=mock_rollback,
+        )
+        assert res_guard["passed"] is False and res_guard["reason"] == "healer_not_ready_for_cutover" and res_guard["wrong_acc"] == 0
+
+    return {"ok": True, "self_test": "passed", "checks": 12, "wrong_acc": 0}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -638,6 +805,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--rollback", action="store_true")
     ap.add_argument("--ab-canary", action="store_true")
     ap.add_argument("--always-rollback", action="store_true")
+    ap.add_argument("--require-healer-ready", action="store_true")
     ap.add_argument("--slot", default="qwen4_35b_gdn_band4")
     ap.add_argument("--timeout-s", type=int, default=120)
     args = ap.parse_args(argv)
@@ -656,6 +824,7 @@ def main(argv: list[str] | None = None) -> int:
         res = run_matched_ab_canary(
             plan,
             timeout_s=args.timeout_s,
+            require_healer_ready=args.require_healer_ready,
             keep_on_pass=not args.always_rollback,
         )
         print(json.dumps(res, indent=2))

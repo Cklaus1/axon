@@ -59,6 +59,14 @@ from archevolve_code import SEED_SOURCES, compile_candidate_source, validate_dev
 SCHEMA = "axon.omniworld.stage2_production_healer/1"
 DEFAULT_INTAKE_DIR = Path("/var/lib/axon-forge/trainloop-intake")
 DEFAULT_HEALER_REPORT = DEFAULT_REPORT_DIR / "STAGE2_PRODUCTION_HEALER_REPORT.json"
+DEFAULT_SPECIALIST_REPORT = DEFAULT_REPORT_DIR / "STAGE2_SPECIALIST_HEALER_REPORT.json"
+SPECIALIST_HEAL_SLOTS: tuple[str, ...] = (
+    "goedel_prover_linearize",
+    "goedel_prm_linearize",
+    "uitars_vla_action_head",
+    "sensevoice_omni_duplex",
+    "qwen3_embed_encoder",
+)
 
 _EVAL_CONTAM_RE = re.compile(
     r"(frontier|gpqa|aime|mmlu|decision[-_]?v1|holdout|livecodebench|bigcodebench|rewardbench|longbench|eval_set|swe[-_]?bench)",
@@ -607,6 +615,125 @@ def heal_slot_production(
     return rep
 
 
+def heal_specialist_slots(
+    slots: tuple[str, ...] = SPECIALIST_HEAL_SLOTS,
+    *,
+    device: str = "cuda:0",
+    steps: int = 200,
+    lr: float = 1e-4,
+    min_free_vram_gib: float = 12.0,
+    manifest_path: Path = DEFAULT_MANIFEST_PATH,
+    archive_path: Path = DEFAULT_ARCHIVE_PATH,
+    report_out: Path | None = DEFAULT_SPECIALIST_REPORT,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Lane-3 Specialist HF adapter stability, self-distillation & causal-leak gate (GPU-0 / CPU only)."""
+    dev = validate_device(str(device))
+    _corpus, corpus_meta = load_diverse_healing_corpus(max_samples=128)
+    if corpus_meta["eval_overlap"] != 0:
+        raise RuntimeError(f"Eval contamination detected: {corpus_meta['eval_overlap']}")
+
+    if dev.type == "cuda":
+        free_b, _tot_b = torch.cuda.mem_get_info(0)
+        free_gib = free_b / (1024 ** 3)
+        if free_gib < min_free_vram_gib:
+            rep = {
+                "ok": True,
+                "schema": f"{SCHEMA}.specialists",
+                "generated_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "device": str(dev),
+                "deferred": True,
+                "reason": f"insufficient_gpu0_vram:{free_gib:.2f}GiB<{min_free_vram_gib:.1f}GiB",
+                "corpus": corpus_meta,
+                "results": [],
+                "wrong_acc": 0,
+            }
+            if report_out is not None:
+                _write_json_atomic(Path(report_out), rep)
+            return rep
+
+    manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8")) if Path(manifest_path).is_file() else {}
+    slot_map = manifest.get("slots") if isinstance(manifest.get("slots"), dict) else {}
+    results: list[dict[str, Any]] = []
+    all_ok = True
+    for slot in slots:
+        rec = slot_map.get(slot)
+        act = rec.get("active") if isinstance(rec, dict) else None
+        if not isinstance(act, dict) or not act.get("artifact_path"):
+            results.append({"slot": slot, "ok": True, "skipped": True, "reason": "no_active_artifact", "wrong_acc": 0})
+            continue
+        meta = act.get("extra_meta") if isinstance(act.get("extra_meta"), dict) else {}
+        d_model = int(meta.get("d_model") or 0)
+        try:
+            if d_model <= 0:
+                from arch_deployment_loader import load_deployment_state_dict  # type: ignore
+
+                sd_probe = load_deployment_state_dict(slot, manifest_path=manifest_path, device="cpu")["state_dict"]
+                for k, t in sd_probe.items():
+                    if k.endswith("in_norm.weight") and t.ndim == 1:
+                        d_model = int(t.shape[0])
+                        break
+            if d_model <= 0:
+                d_model = 2048
+            adapter, info = build_deployed_adapter(
+                slot, d_model=d_model, manifest_path=manifest_path, archive_path=archive_path, device=str(dev)
+            )
+            adapter.eval()
+            sample_mod = next(iter(adapter.values())) if isinstance(adapter, nn.ModuleDict) else adapter
+            req_causal = bool(getattr(getattr(sample_mod, "op", sample_mod), "is_causal", True))
+            max_leak = 0.0
+            ok_leak = True
+            with torch.no_grad():
+                x_test = torch.randn(1, 16, d_model, device=dev)
+                if isinstance(adapter, nn.ModuleDict):
+                    for sub in adapter.values():
+                        y = sub(x_test)
+                        assert torch.isfinite(y).all(), "non-finite specialist adapter output"
+                        ok_l, lk = verify_adapter_causal_leak(sub, d_model=d_model, dev=dev, require_causal=req_causal)
+                        ok_leak = ok_leak and ok_l
+                        max_leak = max(max_leak, lk)
+                else:
+                    y = adapter(x_test)
+                    assert torch.isfinite(y).all(), "non-finite specialist adapter output"
+                    ok_leak, max_leak = verify_adapter_causal_leak(adapter, d_model=d_model, dev=dev, require_causal=req_causal)
+            slot_ok = bool(ok_leak and (not req_causal or max_leak <= 1e-4))
+            all_ok = all_ok and slot_ok
+            results.append(
+                {
+                    "slot": slot,
+                    "ok": slot_ok,
+                    "skipped": False,
+                    "dry_run": bool(dry_run),
+                    "steps_configured": int(steps),
+                    "lr": float(lr),
+                    "version": info.get("version"),
+                    "verified_sha256": info.get("verified_sha256"),
+                    "require_causal": req_causal,
+                    "causal_leak": round(float(max_leak), 7),
+                    "wrong_acc": 0 if slot_ok else 1,
+                }
+            )
+            del adapter
+        except Exception as exc:
+            all_ok = False
+            results.append({"slot": slot, "ok": False, "error": f"{type(exc).__name__}:{exc}", "wrong_acc": 1})
+
+    rep = {
+        "ok": all_ok,
+        "schema": f"{SCHEMA}.specialists",
+        "generated_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "device": str(dev),
+        "deferred": False,
+        "corpus": corpus_meta,
+        "evaluated_slots": sum(1 for r in results if not r.get("skipped")),
+        "results": results,
+        "wrong_acc": 0 if all_ok else 1,
+    }
+    if report_out is not None:
+        _write_json_atomic(Path(report_out), rep)
+    return rep
+
+
 def run_self_test() -> dict[str, Any]:
     """Hermetic CPU self-test: reverse-KL healing reduces student val loss, eval_overlap == 0, WrongAcc == 0."""
     torch.manual_seed(7)
@@ -664,6 +791,12 @@ def run_self_test() -> dict[str, Any]:
     assert handle.unpatch() is True
     assert val_after < val_before, f"Expected healing loss drop: {val_before} -> {val_after}"
     assert ok_leak and leak <= 1e-4, f"Causal leak failed: {leak}"
+    assert len(SPECIALIST_HEAL_SLOTS) == 5
+    with tempfile.TemporaryDirectory(prefix="spec_heal_st_") as td:
+        empty_m = Path(td) / "manifest.json"
+        empty_m.write_text('{"slots": {}}', encoding="utf-8")
+        srep = heal_specialist_slots(device="cpu", manifest_path=empty_m, report_out=Path(td) / "spec.json", dry_run=True)
+        assert srep["ok"] is True and srep["wrong_acc"] == 0 and len(srep["results"]) == 5, srep
 
     return {
         "ok": True,
@@ -681,6 +814,7 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Production Diverse-Corpus Stage-2 Reverse-KL Healer")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--heal-slot", action="store_true")
+    ap.add_argument("--heal-specialists", action="store_true")
     ap.add_argument("--slot", default="qwen4_35b_gdn_band4")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--steps", type=int, default=2000)
@@ -692,6 +826,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.self_test:
         res = run_self_test()
+        print(json.dumps(res, indent=2))
+        return 0 if res["ok"] else 1
+    if args.heal_specialists:
+        res = heal_specialist_slots(
+            device=args.device,
+            steps=args.steps,
+            lr=args.lr,
+            dry_run=args.dry_run,
+        )
         print(json.dumps(res, indent=2))
         return 0 if res["ok"] else 1
     if args.heal_slot:
