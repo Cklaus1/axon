@@ -259,6 +259,19 @@ fn main() -> ExitCode {
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .status();
+                    // Wave E: pre-warm bundled `/usr/bin/axon-run` ELF pages into guest page cache
+                    // before golden Firecracker snapshot capture so warm `.ax` tasks avoid cold faults.
+                    if std::path::Path::new("/usr/bin/axon-run").is_file() {
+                        let warm_ax = "/tmp/_axon_warm.ax";
+                        if std::fs::write(warm_ax, b"fn main() -> i64 { return 0; }\n").is_ok() {
+                            let _ = std::process::Command::new("/usr/bin/axon-run")
+                                .arg(warm_ax)
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status();
+                            let _ = std::fs::remove_file(warm_ax);
+                        }
+                    }
 
                     // Signal host that PID 1 + /dev/vda are ready so the golden snapshot can be captured.
                     emit_pid1(&format!(

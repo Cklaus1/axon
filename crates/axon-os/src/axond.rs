@@ -880,6 +880,29 @@ pub fn dispatch_shared(
     req: &RpcRequest,
     now_ms: u64,
 ) -> RpcResponse {
+    if req.method == "rsi.run_candidate" {
+        let res = serde_json::from_value::<crate::rsi_loop::RsiCandidateRequest>(req.params.clone())
+            .map_err(|e| format!("invalid rsi.run_candidate params: {e}"))
+            .and_then(|r| crate::rsi_loop::run_rsi_candidate_shared(state, bound_session_id, &r))
+            .and_then(|rec| serde_json::to_value(&rec).map_err(|e| e.to_string()));
+        return match res {
+            Ok(value) => RpcResponse {
+                schema: AXOND_RPC_SCHEMA.to_string(),
+                id: req.id,
+                ok: true,
+                result: Some(value),
+                error: None,
+            },
+            Err(err) => RpcResponse {
+                schema: AXOND_RPC_SCHEMA.to_string(),
+                id: req.id,
+                ok: false,
+                result: None,
+                error: Some(err),
+            },
+        };
+    }
+
     if req.method != "task.run" && req.method != "world.ephemeral_run" {
         let mut guard = match state.lock() {
             Ok(g) => g,
