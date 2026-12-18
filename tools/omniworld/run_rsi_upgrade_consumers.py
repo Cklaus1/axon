@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 OMNIWORLD_DIR = Path(__file__).resolve().parent
+AXON_ROOT = OMNIWORLD_DIR.parent.parent
 EVAL_DIR = OMNIWORLD_DIR.parent / "forge_inkling_eval"
 for _p in (str(OMNIWORLD_DIR), str(EVAL_DIR)):
     if _p not in sys.path:
@@ -43,6 +44,30 @@ DEFAULT_OUT_PATH = DEFAULT_TELEMETRY_DIR / "ARCH_UPGRADE_RSI_CONSUMER_REPORT.jso
 DEFAULT_SCAFFOLD_DIR = DEFAULT_TELEMETRY_DIR / "kernelize_scaffolds"
 SYNTH_SCRIPT = EVAL_DIR / "archevolve_llm_topology_synth.py"
 AI_CERE_ROOT = Path("/home/cklaus/projects/aicoding/cere/ai-cere")
+
+DRIFT_REMEDIATION_ALLOWLIST: dict[str, dict[str, Any]] = {
+    "axon_superopt": {
+        "kind": "rust_bin",
+        "pkg": "axon-superopt",
+        "bin": "axon-superopt",
+        "install_path": "/usr/local/bin/axon-superopt",
+    },
+    "axon_metal": {
+        "kind": "rust_bin",
+        "pkg": "axon-metal",
+        "bin": "axon-metal",
+        "install_path": "/usr/local/bin/axon-metal",
+    },
+    "loopgate_": {
+        "kind": "rust_service",
+        "pkg": "axon-loopgate-tee",
+        "service": "axon-loopgate-tee.service",
+    },
+    "eco_fusen_router": {
+        "kind": "python_service",
+        "service": "axon-fusen-router.service",
+    },
+}
 
 SCHEMA = "axon.omniworld.arch_upgrade_rsi_consumers/1"
 
@@ -134,6 +159,91 @@ def _default_runner(cmd: list[str], env: dict[str, str], timeout_s: int = 600) -
             "stdout_tail": str(exc.stdout or "")[-1000:],
             "stderr_tail": f"timeout after {timeout_s}s",
         }
+
+
+def _match_allowlist_entry(slot: str) -> tuple[str, dict[str, Any]] | None:
+    for prefix, spec in DRIFT_REMEDIATION_ALLOWLIST.items():
+        if slot.startswith(prefix):
+            return prefix, spec
+    return None
+
+
+def _remediation_command(spec: dict[str, Any]) -> list[str]:
+    kind = str(spec.get("kind") or "")
+    if kind == "rust_bin":
+        pkg = str(spec["pkg"])
+        bin_name = str(spec["bin"])
+        install_path = str(spec["install_path"])
+        return [
+            "/bin/bash",
+            "-lc",
+            f"cd {AXON_ROOT} && PATH=/root/.cargo/bin:/home/cklaus/.cargo/bin:$PATH cargo test -p {pkg} --lib && cargo build --release -p {pkg} --bin {bin_name} && install -m 0755 target/release/{bin_name} {install_path}.tmp.$$ && mv -f {install_path}.tmp.$$ {install_path}",
+        ]
+    if kind == "rust_service":
+        pkg = str(spec["pkg"])
+        service = str(spec["service"])
+        return [
+            "/bin/bash",
+            "-lc",
+            f"cd {AXON_ROOT} && PATH=/root/.cargo/bin:/home/cklaus/.cargo/bin:$PATH cargo test -p {pkg} --lib && cargo build --release -p {pkg} && systemctl restart {service}",
+        ]
+    if kind == "python_service":
+        service = str(spec["service"])
+        return ["systemctl", "reload-or-restart", service]
+    raise ValueError(f"unsupported remediation kind: {kind}")
+
+
+def remediate_stage4_drift(
+    audit_report: dict[str, Any],
+    *,
+    dry_run: bool = False,
+    runner: Callable[[list[str], dict[str, str], int], dict[str, Any]] = _default_runner,
+) -> dict[str, Any]:
+    slots = audit_report.get("slots", {})
+    if not isinstance(slots, dict):
+        slots = {}
+    drifted = [slot for slot, rec in sorted(slots.items()) if isinstance(rec, dict) and rec.get("stage4_state") == "DRIFT_DETECTED"]
+    results: list[dict[str, Any]] = []
+    remediated_count = 0
+    for slot in drifted:
+        match = _match_allowlist_entry(str(slot))
+        if match is None:
+            results.append({"slot": slot, "remediated": False, "skipped": True, "reason": "not_in_allowlist", "wrong_acc": 0})
+            continue
+        prefix, spec = match
+        cmd = _remediation_command(spec)
+        env = dict(os.environ)
+        if dry_run:
+            results.append({"slot": slot, "prefix": prefix, "remediated": False, "dry_run": True, "cmd": cmd, "wrong_acc": 0})
+            continue
+        res = runner(cmd, env, 300)
+        rc = int(res.get("returncode", 1))
+        remediated = rc == 0
+        if remediated:
+            remediated_count += 1
+        results.append(
+            {
+                "slot": slot,
+                "prefix": prefix,
+                "remediated": remediated,
+                "dry_run": False,
+                "cmd": cmd,
+                "returncode": rc,
+                "wall_s": float(res.get("wall_s", 0.0)),
+                "stdout_tail": str(res.get("stdout_tail", ""))[-600:],
+                "stderr_tail": str(res.get("stderr_tail", ""))[-600:],
+                "wrong_acc": 0 if remediated else 1,
+            }
+        )
+    actionable = [r for r in results if not r.get("skipped")]
+    all_ok = remediated_count == len(actionable)
+    return {
+        "ok": all_ok,
+        "drift_found": len(drifted),
+        "remediated_count": remediated_count,
+        "results": results,
+        "wrong_acc": 0 if all_ok else 1,
+    }
 
 
 def consume_targeted_synth_queue(
@@ -386,6 +496,7 @@ def run_consumers(
     scaffold_dir: Path = DEFAULT_SCAFFOLD_DIR,
     archive_path: Path = DEFAULT_TELEMETRY_DIR / "ARCHEVOLVE_MAP_ELITES.json",
     refresh_stage4: bool = True,
+    auto_remediate_drift: bool = False,
     runner: Callable[[list[str], dict[str, str], int], dict[str, Any]] = _default_runner,
 ) -> dict[str, Any]:
     loop1 = consume_targeted_synth_queue(
@@ -404,17 +515,24 @@ def run_consumers(
         runner=runner,
     )
     stage4_refreshed = False
-    if refresh_stage4 and not dry_run:
+    loop3_drift_remediation: dict[str, Any] | None = None
+    if (refresh_stage4 or auto_remediate_drift) and not dry_run:
         try:
             from arch_upgrade_stage4_rsi import run_stage4_activation_audit, run_upgrade_bench_rsi_loops  # type: ignore
 
             audit = run_stage4_activation_audit(probe_live=True)
-            run_upgrade_bench_rsi_loops(audit_report=audit)
-            stage4_refreshed = True
+            if auto_remediate_drift:
+                loop3_drift_remediation = remediate_stage4_drift(audit, dry_run=False, runner=runner)
+                audit = run_stage4_activation_audit(probe_live=True)
+            if refresh_stage4:
+                run_upgrade_bench_rsi_loops(audit_report=audit)
+                stage4_refreshed = True
         except Exception:
             stage4_refreshed = False
 
     ok = bool(loop1.get("ok")) and bool(loop2.get("ok"))
+    if loop3_drift_remediation is not None:
+        ok = ok and bool(loop3_drift_remediation.get("ok"))
     report = {
         "ok": ok,
         "schema": SCHEMA,
@@ -422,6 +540,7 @@ def run_consumers(
         "dry_run": bool(dry_run),
         "loop1_targeted_synth": loop1,
         "loop2_auto_kernelize": loop2,
+        "loop3_drift_remediation": loop3_drift_remediation,
         "stage4_refreshed": stage4_refreshed,
         "wrong_acc": 0 if ok else 1,
     }
@@ -515,7 +634,38 @@ def run_self_test() -> dict[str, Any]:
         assert kr[0]["max_abs_err"] <= 1e-4
         assert kr[0]["scaffold_path"] is not None
 
-    return {"ok": True, "self_test": "passed", "checks": 10, "wrong_acc": 0}
+        # Upgrade #3: allowlisted Stage-4 drift remediation is hermetic and skips unknown slots.
+        remediation_calls: list[list[str]] = []
+
+        def remediation_mock_runner(cmd: list[str], env: dict[str, str], timeout_s: int) -> dict[str, Any]:
+            assert timeout_s == 300
+            remediation_calls.append(cmd)
+            return {"returncode": 0, "wall_s": 0.01, "stdout_tail": "ok", "stderr_tail": ""}
+
+        drift_audit = {
+            "slots": {
+                "axon_superopt_egraph_surrogate": {"stage4_state": "DRIFT_DETECTED"},
+                "unlisted_custom_slot": {"stage4_state": "DRIFT_DETECTED"},
+            }
+        }
+        drift_rep = remediate_stage4_drift(drift_audit, runner=remediation_mock_runner)
+        assert drift_rep["ok"] is True
+        assert drift_rep["drift_found"] == 2
+        assert drift_rep["remediated_count"] == 1
+        assert drift_rep["wrong_acc"] == 0
+        assert len(remediation_calls) == 1
+        assert remediation_calls[0][0] == "/bin/bash"
+        assert "cargo test -p axon-superopt --lib" in remediation_calls[0][2]
+        assert "install -m 0755 target/release/axon-superopt /usr/local/bin/axon-superopt.tmp.$$" in remediation_calls[0][2]
+        assert drift_rep["results"][1] == {
+            "slot": "unlisted_custom_slot",
+            "remediated": False,
+            "skipped": True,
+            "reason": "not_in_allowlist",
+            "wrong_acc": 0,
+        }
+
+    return {"ok": True, "self_test": "passed", "checks": 12, "wrong_acc": 0}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -524,6 +674,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--verify-cerestep", action="store_true")
     ap.add_argument("--no-execute-kernelize", action="store_true", help="Disable live CereStep kernelization execution")
+    ap.add_argument("--auto-remediate-drift", action="store_true", help="Run allowlisted Stage-4 drift remediation during Stage-4 refresh")
     ap.add_argument("--max-kernelize", type=int, default=4, help="Maximum number of blueprints to kernelize")
     ap.add_argument("--max-domains", type=int, default=4)
     ap.add_argument("--synth-queue", default=str(DEFAULT_SYNTH_QUEUE))
@@ -545,6 +696,7 @@ def main(argv: list[str] | None = None) -> int:
         dry_run=args.dry_run,
         verify_cerestep=args.verify_cerestep,
         execute_kernelize=not args.no_execute_kernelize,
+        auto_remediate_drift=args.auto_remediate_drift,
         max_kernelize=args.max_kernelize,
         scaffold_dir=Path(args.scaffold_dir),
         archive_path=Path(args.archive),
