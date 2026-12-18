@@ -28,6 +28,9 @@ atlas to match its Story Bible and CereLegends graph:
 """
 from __future__ import annotations
 
+import json
+from pathlib import Path
+
 _BLOCKBUSTER_MAPS_JS = r"""
 // === CereWorld Blockbuster Maps & Multi-Zone Streaming Engine (All 8 Worlds) ===
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
@@ -437,7 +440,7 @@ function _initSpatialAudio3D(worldId) {
     surfaceMaterial: prof.surfaceMaterial,
     foleyFormat: '48kHz_mono_4x_round_robin',
     foleyPackCount: 96,
-    polyphonyBudget: { maxVoices: 24, distanceCullM: 95, voiceStealing: 'quietest' },
+    polyphonyBudget: { maxVoices: 24, distanceCullM: 95, voiceStealing: 'salience_weighted', salienceWeights: { boss_telegraph: 3.0, dialogue: 2.5, combat_hit: 2.2, player_footstep: 2.0, ambient_foley: 0.7 } },
     masterMixBus: { targetLufs: -16.0, truePeakLimitDbtp: -1.0, ttsSidechainDuckDb: -5.0 },
     occlusionLowpassActive: true,
     emitterCount: prof.emitters.length,
@@ -2924,18 +2927,39 @@ export function initBlockbusterMaps(ctx) {
       if (start === goal) return [[x1, z1]];
       const came = new Int32Array(GRID_N * GRID_N).fill(-1);
       const gScore = new Float32Array(GRID_N * GRID_N).fill(1e9);
-      const open = [start];
-      gScore[start] = 0;
+      // O(log N) binary min-heap open list (lazy stale-entry skip) — exact A* shortest-path parity
+      const heapF = [];
       const dirs = [[1,0],[-1,0],[0,1],[0,-1],[1,1],[-1,1],[1,-1],[-1,-1]];
-      let iters = 0;
-      while (open.length && iters++ < 600) {
-        let bestI = 0, bestF = 1e9;
-        for (let i = 0; i < open.length; i++) {
-          const idx = open[i], cx = idx % GRID_N, cz = (idx / GRID_N) | 0;
-          const f = gScore[idx] + Math.hypot(cx - ex, cz - ez);
-          if (f < bestF) { bestF = f; bestI = i; }
+      const hcell = (i) => { const cx = i % GRID_N, cz = (i / GRID_N) | 0; return Math.hypot(cx - ex, cz - ez); };
+      const heapPush = (i, g, f) => {
+        heapF.push([f, g, i]);
+        let c = heapF.length - 1;
+        while (c > 0) { const p = (c - 1) >> 1; if (heapF[c][0] < heapF[p][0]) { const t = heapF[c]; heapF[c] = heapF[p]; heapF[p] = t; c = p; } else break; }
+      };
+      const heapPop = () => {
+        const top = heapF[0];
+        const last = heapF.pop();
+        if (heapF.length) {
+          heapF[0] = last;
+          let n = 0; const L = heapF.length;
+          while (true) {
+            const l = 2 * n + 1, r = 2 * n + 2; let s = n;
+            if (l < L && heapF[l][0] < heapF[s][0]) s = l;
+            if (r < L && heapF[r][0] < heapF[s][0]) s = r;
+            if (s === n) break;
+            const t = heapF[n]; heapF[n] = heapF[s]; heapF[s] = t; n = s;
+          }
         }
-        const cur = open.splice(bestI, 1)[0];
+        return top;
+      };
+      gScore[start] = 0;
+      heapPush(start, 0, hcell(start));
+      let iters = 0;
+      while (heapF.length && iters < 600) {
+        const top = heapPop();
+        const curG = top[1], cur = top[2];
+        if (curG > gScore[cur] + 1e-6) continue;
+        iters++;
         if (cur === goal) break;
         const cx = cur % GRID_N, cz = (cur / GRID_N) | 0;
         for (const [dx, dz] of dirs) {
@@ -2943,10 +2967,10 @@ export function initBlockbusterMaps(ctx) {
           if (nx < 0 || nz < 0 || nx >= GRID_N || nz >= GRID_N) continue;
           const ni = nz * GRID_N + nx;
           if (navGrid[ni] === 1 && ni !== goal) continue;
-          const ng = gScore[cur] + Math.hypot(dx, dz);
+          const ng = curG + Math.hypot(dx, dz);
           if (ng < gScore[ni]) {
             gScore[ni] = ng; came[ni] = cur;
-            if (!open.includes(ni)) open.push(ni);
+            heapPush(ni, ng, ng + hcell(ni));
           }
         }
       }
@@ -3036,3 +3060,107 @@ export function initBlockbusterMaps(ctx) {
 def render_blockbuster_maps_js() -> str:
     """Return the ES module JavaScript for all 8 CereWorld blockbuster maps."""
     return _BLOCKBUSTER_MAPS_JS
+
+
+WORLDBUILDER_MAPS_SLOTS = (
+    "worldbuilder_drift_mpc_control",
+    "worldbuilder_navmesh_polyphony",
+)
+
+
+def get_active_worldbuilder_maps_deployments() -> dict:
+    """Fail-open: return active promoted ArchUpgradeBench WorldBuilder maps/control/pathing slots."""
+    summary: dict = {}
+    try:
+        from arch_deployment_loader import get_active_slots_summary
+        summary = dict(get_active_slots_summary())
+    except Exception:
+        manifest = Path("/var/lib/axon-forge/arch_deployments/active_arch_deployments.json")
+        try:
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            for k, v in (doc.get("slots") or {}).items():
+                if isinstance(v, dict) and isinstance(v.get("active"), dict):
+                    summary[k] = {
+                        "version": int(v["active"].get("version", 0)),
+                        "candidate_name": str(v["active"].get("candidate_name") or ""),
+                    }
+        except Exception:
+            summary = {}
+    active = [s for s in WORLDBUILDER_MAPS_SLOTS if s in summary]
+    return {"active_slots": active, "all_slots": list(WORLDBUILDER_MAPS_SLOTS), "fail_open": True}
+
+
+SALIENCE_WEIGHTS = {
+    "boss_telegraph": 3.0,
+    "dialogue": 2.5,
+    "combat_hit": 2.2,
+    "player_footstep": 2.0,
+    "ambient_foley": 0.7,
+}
+
+
+def compute_drift_mpc_steering(speed_mps: float, heading_err_rad: float, curvature: float = 0.0) -> dict:
+    """Bounded spring-damper drift MPC steering (`worldbuilder_drift_mpc_control`).
+
+    Returns a clamped steer_rad, the target lateral slip, and whether the slot is active.
+    """
+    dep = get_active_worldbuilder_maps_deployments()
+    slot_active = "worldbuilder_drift_mpc_control" in dep["active_slots"]
+    speed = max(0.1, float(speed_mps))
+    err = float(heading_err_rad)
+    # Bounded proportional steering; clamp to +/- 0.6 rad, feed-forward curvature term.
+    steer = max(-0.6, min(0.6, err * 0.85 + float(curvature) * 0.25))
+    target_slip = round(min(0.42, (speed * speed * abs(steer)) / 24.0), 5)
+    return {
+        "steer_rad": round(steer, 5),
+        "target_slip": target_slip,
+        "speed_mps": round(speed, 3),
+        "heading_err_rad": round(err, 5),
+        "slot_active": bool(slot_active),
+    }
+
+
+def select_salience_voices(voices: list[dict], max_voices: int = 24) -> list[dict]:
+    """Retain the highest gain * salience voices within the polyphony budget (deterministic)."""
+    def _key(v: dict) -> float:
+        tag = str(v.get("tag") or "ambient_foley")
+        sal = float(SALIENCE_WEIGHTS.get(tag, 0.7))
+        gain = float(v.get("gain", 1.0))
+        return gain * sal
+    ranked = sorted(voices, key=lambda v: (_key(v), str(v.get("tag") or "")), reverse=True)
+    return ranked[:max(0, int(max_voices))]
+
+
+def run_self_test() -> dict:
+    """Verify node --check on the emitted ES module JS + deterministic helper invariants."""
+    js = render_blockbuster_maps_js()
+    import subprocess
+    import tempfile
+    with tempfile.NamedTemporaryFile("w", suffix=".mjs", delete=False) as f:
+        f.write(js)
+        js_path = f.name
+    try:
+        chk = subprocess.run(["node", "--check", js_path], capture_output=True, text=True)
+        js_ok = chk.returncode == 0
+    finally:
+        Path(js_path).unlink(missing_ok=True)
+    assert js_ok, "node --check failed on emitted JS"
+    dep = get_active_worldbuilder_maps_deployments()
+    assert dep["fail_open"] is True and isinstance(dep["active_slots"], list)
+    steer = compute_drift_mpc_steering(12.0, 0.3)
+    assert abs(steer["steer_rad"]) <= 0.6 and steer["target_slip"] >= 0.0
+    voices = [
+        {"tag": "ambient_foley", "gain": 1.0},
+        {"tag": "boss_telegraph", "gain": 0.5},
+        {"tag": "dialogue", "gain": 0.8},
+    ]
+    kept = select_salience_voices(voices, max_voices=2)
+    assert len(kept) == 2 and kept[0]["tag"] == "dialogue" and "ambient_foley" not in [v["tag"] for v in kept]
+    return {"ok": True, "js_check": js_ok, "active_slots": dep["active_slots"], "wrong_acc": 0}
+
+
+if __name__ == "__main__":
+    import sys
+    if "--self-test" in sys.argv:
+        print(json.dumps(run_self_test()))
+        raise SystemExit(0)

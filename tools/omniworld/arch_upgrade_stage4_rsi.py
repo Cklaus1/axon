@@ -176,6 +176,18 @@ RUNTIME_CONSUMERS: tuple[RuntimeConsumerSpec, ...] = (
         reload_action="Auto-loads worldbuilder_terrain_pde_field via arch_deployment_loader",
     ),
     RuntimeConsumerSpec(
+        slot_pattern="worldbuilder_drift_",
+        runtime_kind="python_worker",
+        source_hint=str(OMNIWORLD_DIR / "cereworld_blockbuster_maps.py"),
+        reload_action="Auto-loads worldbuilder_drift_mpc_control via arch_deployment_loader",
+    ),
+    RuntimeConsumerSpec(
+        slot_pattern="worldbuilder_navmesh_",
+        runtime_kind="python_worker",
+        source_hint=str(OMNIWORLD_DIR / "cereworld_blockbuster_maps.py"),
+        reload_action="Auto-loads worldbuilder_navmesh_polyphony via arch_deployment_loader",
+    ),
+    RuntimeConsumerSpec(
         slot_pattern="worldbuilder_",
         runtime_kind="python_worker",
         source_hint=str(OMNIWORLD_DIR / "cereworld_aaa_asset_taste_pipeline.py"),

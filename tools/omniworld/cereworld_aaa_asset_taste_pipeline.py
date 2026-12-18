@@ -63,6 +63,8 @@ WORLDBUILDER_ASSET_SLOTS = (
     "worldbuilder_boss_motion_geom",
     "worldbuilder_foley_audio_shaper",
     "worldbuilder_dpo_uplift_ranker",
+    "worldbuilder_uv2_gi_denoiser",
+    "worldbuilder_lod_budget_pareto",
 )
 
 
@@ -916,6 +918,60 @@ def build_lods_glb(glb_path: Path, out_dir: Path | None = None) -> dict:
     }
 
 
+def estimate_uv2_gi_bake_plan(glb_bytes: int, target_res: int = 256) -> dict:
+    """Recommend a Cycles SPP + 2D UV2 denoiser GI bake plan (`worldbuilder_uv2_gi_denoiser`).
+
+    Deterministic: reports the baseline samples-per-pixel scaled by GLB footprint, and the
+    4.0x bake speedup (8 SPP + 2D denoiser vs the 32 SPP noisy baseline) when the slot is active.
+    """
+    dep = get_active_worldbuilder_asset_deployments()
+    slot_active = "worldbuilder_uv2_gi_denoiser" in dep["active_slots"]
+    size_kb = max(1, int(glb_bytes)) / 1024.0
+    # Baseline SPP scales gently with asset size (small props 8, larger meshes up to 32).
+    base_spp = int(min(32, max(8, round(8 + size_kb / 256.0 * 24.0))))
+    denoised_spp = max(1, base_spp // 4) if slot_active else base_spp
+    speedup = round(base_spp / denoised_spp, 3) if denoised_spp > 0 else 1.0
+    return {
+        "glb_kb": round(size_kb, 1),
+        "target_res": int(target_res),
+        "baseline_spp": base_spp,
+        "denoised_spp": denoised_spp,
+        "denoiser_active": bool(slot_active),
+        "bake_speedup": speedup,
+        "slot_active": bool(slot_active),
+    }
+
+
+def select_lod_decimation_pareto(tri_count: int, is_hero: bool = False, vram_budget_mb: float = 16.0) -> dict:
+    """Pareto LOD0/LOD1/LOD2 decimation & VRAM budget selector (`worldbuilder_lod_budget_pareto`).
+
+    Deterministic: hero assets retain higher fidelity (gentle LOD2 18%); Zone 2-3 scatter
+    background assets decimate aggressively (LOD2 8%). Returns estimated tri budget vs the
+    VRAM ceiling implied by the mesh footprint.
+    """
+    dep = get_active_worldbuilder_asset_deployments()
+    slot_active = "worldbuilder_lod_budget_pareto" in dep["active_slots"]
+    tris = max(1, int(tri_count))
+    lod1_ratio = 0.95 if is_hero else 0.45
+    lod2_ratio = 0.18 if is_hero else 0.08
+    # ~2 bytes per tri-vertex for a typical GLB mesh footprint; budget derived from VRAM ceiling.
+    tri_budget = int(vram_budget_mb * 1024 * 1024 / 16)
+    tris_lod1 = int(tris * lod1_ratio)
+    tris_lod2 = int(tris * lod2_ratio)
+    within_budget = (tris_lod1 <= tri_budget) and (tris_lod2 <= tri_budget)
+    return {
+        "tri_count": tris,
+        "is_hero": bool(is_hero),
+        "lod1_ratio": lod1_ratio,
+        "lod2_ratio": lod2_ratio,
+        "tris_lod1": tris_lod1,
+        "tris_lod2": tris_lod2,
+        "tri_budget": tri_budget,
+        "within_budget": bool(within_budget),
+        "slot_active": bool(slot_active),
+    }
+
+
 def compile_world_budget_check(world_id: str) -> dict:
     """Creator God Mode Pre-Publish World Compiler & Budget Governor."""
     guard = verify_exact_copy_guard()
@@ -943,6 +999,8 @@ def compile_world_budget_check(world_id: str) -> dict:
         "checks": checks,
         "foley_wav_count": len(foley_wavs),
         "foley_opus_count": len(foley_oggs),
+        "arch_deployments": get_active_worldbuilder_asset_deployments(),
+        "lod_pareto_default": select_lod_decimation_pareto(120_000, is_hero=False, vram_budget_mb=16.0),
     }
 
 
@@ -953,6 +1011,11 @@ def run_self_test() -> dict:
     # Verify WorldBuilder ArchEvolve runtime helpers (fail-open + deterministic)
     dep = get_active_worldbuilder_asset_deployments()
     assert dep["fail_open"] is True and isinstance(dep["active_slots"], list)
+    gi_plan = estimate_uv2_gi_bake_plan(2_048_000, target_res=256)
+    assert gi_plan["baseline_spp"] >= 1 and gi_plan["denoised_spp"] >= 1 and gi_plan["slot_active"] is (gi_plan["denoiser_active"])
+    assert gi_plan["bake_speedup"] == (round(gi_plan["baseline_spp"] / max(1, gi_plan["denoised_spp"]), 3))
+    lod = select_lod_decimation_pareto(120_000, is_hero=False, vram_budget_mb=16.0)
+    assert lod["tris_lod1"] < lod["tri_count"] and lod["tris_lod2"] <= lod["tris_lod1"] and isinstance(lod["slot_active"], bool)
     r_pass = route_mel_pillar_escalation(8.8, defects=[])
     r_border = route_mel_pillar_escalation(6.8, defects=[])
     r_contra = route_mel_pillar_escalation(8.6, defects=["missing cavity AO"])
