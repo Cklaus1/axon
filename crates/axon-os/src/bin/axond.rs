@@ -188,6 +188,10 @@ fn main() -> ExitCode {
                 "desktop.context",
                 "desktop.panic_kill",
                 "desktop.hud",
+                "desktop.plumbing",
+                "pkg.install",
+                "pkg.list",
+                "pkg.rollback",
             ],
         };
         println!("{}", serde_json::to_string_pretty(&receipt).unwrap());

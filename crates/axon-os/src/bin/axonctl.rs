@@ -31,7 +31,11 @@ fn usage() {
            desktop room destroy <room_id>\n\
            desktop panic-kill\n\
            desktop hud\n\
-           desktop context"
+           desktop context\n\
+           desktop plumbing\n\
+           pkg install <name> [--backend pkg_store|flatpak|compat] [--source <dir>]\n\
+           pkg list\n\
+           pkg rollback"
     );
 }
 
@@ -276,6 +280,7 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
                 "panic-kill" => Ok(("desktop.panic_kill".into(), serde_json::json!({}))),
                 "hud" => Ok(("desktop.hud".into(), serde_json::json!({}))),
                 "context" => Ok(("desktop.context".into(), serde_json::json!({}))),
+                "plumbing" => Ok(("desktop.plumbing".into(), serde_json::json!({}))),
                 "room" => {
                     if cmd.len() < 3 {
                         return Err("desktop room requires: create|list|destroy".into());
@@ -306,6 +311,35 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
                     }
                 }
                 other => Err(format!("unknown desktop subcommand `{other}`")),
+            }
+        }
+        "pkg" => {
+            if cmd.len() < 2 {
+                return Err("pkg requires subcommand: install|list|rollback".into());
+            }
+            match cmd[1].as_str() {
+                "list" => Ok(("pkg.list".into(), serde_json::json!({}))),
+                "rollback" => Ok(("pkg.rollback".into(), serde_json::json!({}))),
+                "install" => {
+                    if cmd.len() < 3 {
+                        return Err("usage: pkg install <name> [--backend pkg_store|flatpak|compat] [--source <dir>]".into());
+                    }
+                    let mut obj = serde_json::json!({ "name": cmd[2] });
+                    let mut i = 3usize;
+                    while i < cmd.len() {
+                        if cmd[i] == "--backend" && i + 1 < cmd.len() {
+                            obj["backend"] = serde_json::Value::String(cmd[i + 1].clone());
+                            i += 2;
+                        } else if cmd[i] == "--source" && i + 1 < cmd.len() {
+                            obj["source_dir"] = serde_json::Value::String(cmd[i + 1].clone());
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    Ok(("pkg.install".into(), obj))
+                }
+                other => Err(format!("unknown pkg subcommand `{other}`")),
             }
         }
         other => Err(format!("unknown command `{other}`")),

@@ -192,6 +192,7 @@ pub struct AxondState {
     pub router_path: Option<std::path::PathBuf>,
     pub agent_rooms: crate::desktop::AgentRoomManager,
     pub desktop_ctx: crate::desktop::DesktopContext,
+    pub pkg_manager: crate::desktop_apps::UnifiedPkgManager,
 }
 
 fn parse_calibration_key(params: &serde_json::Value) -> Result<crate::route::CalibrationKey, String> {
@@ -266,6 +267,10 @@ impl AxondState {
             "desktop.context" => self.rpc_desktop_context(sid, &req.params),
             "desktop.panic_kill" => self.rpc_desktop_panic_kill(sid),
             "desktop.hud" => self.rpc_desktop_hud(sid),
+            "desktop.plumbing" => self.rpc_desktop_plumbing(sid),
+            "pkg.install" => self.rpc_pkg_install(sid, &req.params),
+            "pkg.list" => self.rpc_pkg_list(sid),
+            "pkg.rollback" => self.rpc_pkg_rollback(sid),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
     }
@@ -447,6 +452,57 @@ impl AxondState {
             false,
         );
         serde_json::to_value(&snap).map_err(|e| e.to_string())
+    }
+
+    fn rpc_desktop_plumbing(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let st = crate::desktop_apps::probe_desktop_plumbing();
+        serde_json::to_value(&st).map_err(|e| e.to_string())
+    }
+
+    fn rpc_pkg_install(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.sessions.authorize(sid, Right::WorldFork)?;
+        let name = params
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or("missing package name")?;
+        let version = params
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("1.0.0");
+        let backend = params
+            .get("backend")
+            .and_then(|v| v.as_str())
+            .unwrap_or("pkg_store");
+        let source_dir = params
+            .get("source_dir")
+            .and_then(|v| v.as_str())
+            .map(std::path::PathBuf::from);
+        let rec = self.pkg_manager.install(
+            name,
+            version,
+            backend,
+            source_dir.as_deref(),
+            &mut self.worlds,
+            sid,
+        )?;
+        serde_json::to_value(&rec).map_err(|e| e.to_string())
+    }
+
+    fn rpc_pkg_list(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let pkgs = self.pkg_manager.list();
+        Ok(serde_json::json!({ "count": pkgs.len(), "packages": pkgs }))
+    }
+
+    fn rpc_pkg_rollback(&mut self, sid: &str) -> Result<serde_json::Value, String> {
+        self.sessions.authorize(sid, Right::WorldFork)?;
+        let pkgs = self.pkg_manager.rollback()?;
+        Ok(serde_json::json!({ "rolled_back": true, "packages": pkgs }))
     }
 
     fn rpc_world_fork(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -915,6 +971,8 @@ impl AxondState {
         } else {
             crate::route::CalibrationRouter::new(crate::route::CalibrationPolicy::default())
         };
+        let pkg_manager = crate::desktop_apps::UnifiedPkgManager::open(root_dir)
+            .map_err(io::Error::other)?;
         Ok(Self {
             worlds,
             sessions: SessionTable::new(),
@@ -931,6 +989,7 @@ impl AxondState {
             router_path,
             agent_rooms: crate::desktop::AgentRoomManager::new(),
             desktop_ctx: crate::desktop::DesktopContext::default(),
+            pkg_manager,
         })
     }
 
@@ -1732,6 +1791,8 @@ mod tests {
             router_path: None,
             agent_rooms: crate::desktop::AgentRoomManager::new(),
             desktop_ctx: crate::desktop::DesktopContext::default(),
+            pkg_manager: crate::desktop_apps::UnifiedPkgManager::open(&root)
+                .expect("open pkg_manager"),
         }
     }
 
