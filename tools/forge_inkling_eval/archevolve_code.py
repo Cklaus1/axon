@@ -32,7 +32,9 @@ import random
 import re
 import subprocess
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type
@@ -1992,6 +1994,27 @@ def load_external_candidates(candidate_dir: Optional[str]) -> Dict[str, str]:
     return out
 
 
+def _quarantine_external_file(candidate_dir: Optional[str], name: str) -> bool:
+    """Atomically move a failing external candidate .py into <candidate_dir>/.quarantine/.
+
+    Fail-open: any OSError is swallowed (returns False); never break evolution.
+    """
+    if not candidate_dir:
+        return False
+    try:
+        p = Path(candidate_dir)
+        src = p / f"{name}.py"
+        if not src.exists():
+            return False
+        qdir = p / ".quarantine"
+        qdir.mkdir(parents=True, exist_ok=True)
+        dst = qdir / src.name
+        src.replace(dst)
+        return True
+    except OSError:
+        return False
+
+
 def load_prior_archive(archive_path: Path) -> Tuple[MapElitesArchive, int]:
     """Reconstruct a MapElitesArchive and cycle_count from a prior report JSON."""
     if archive_path is None or not archive_path.exists():
@@ -2178,6 +2201,8 @@ def run_evolution(
     resume_report_path: Optional[Path] = None,
     synthesize_rem: bool = False,
     telemetry_dir: Optional[Path] = None,
+    quarantine_bad_external: bool = True,
+    parallel_workers: int = 1,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     prior_archive, prior_cycle_count = load_prior_archive(resume_path) if resume_path else (MapElitesArchive(), 0)
@@ -2191,6 +2216,17 @@ def run_evolution(
     for e in prior_archive.grid.values():
         archive.try_insert(e)
     seen_shas: set[str] = {e.sha256 for e in prior_archive.grid.values()}
+    # Persistent rejection set: previously rejected SHAs are skipped in O(1) on resume.
+    rejected_shas: set[str] = set()
+    quarantined_count = 0
+    # Map ext_<stem> -> source Path for external candidates (for auto-quarantine).
+    external_file_paths: Dict[str, Path] = {}
+    if candidate_dir:
+        try:
+            for _f in sorted(Path(candidate_dir).glob("*.py")):
+                external_file_paths[f"ext_{_f.stem}"] = _f
+        except OSError:
+            pass
     prior_niche_best: Dict[str, float] = {k: e.iso_score for k, e in archive.grid.items()}
     new_niche_wins = 0
     all_records: List[Dict[str, Any]] = []
@@ -2204,6 +2240,10 @@ def run_evolution(
             bandit_doc = prior_report.get("operator_bandit")
             if isinstance(bandit_doc, dict):
                 bandit = MutationOperatorBandit.from_json(bandit_doc)
+            _rej = prior_report.get("rejected_shas", [])
+            if isinstance(_rej, list):
+                rejected_shas.update(str(s) for s in _rej)
+                seen_shas |= rejected_shas
         except Exception:
             pass
 
@@ -2243,11 +2283,126 @@ def run_evolution(
     else:
         active_domains = {mode}
 
+    # Effective parallel worker count: GPU parallelism only, clamped when VRAM is tight.
+    eff_workers = max(1, int(parallel_workers))
+    if device.type == "cuda" and eff_workers > 1:
+        try:
+            free_bytes, _total = torch.cuda.mem_get_info(0)
+            if free_bytes < 4 * 1024 ** 3:  # < 4 GiB free VRAM: never risk OOM
+                eff_workers = 1
+        except Exception:
+            eff_workers = 1
+
+    _records_lock = threading.Lock()
+
+    def _eval_stage0_stage1_worker(
+        name: str,
+        src: str,
+        parent: Optional[str],
+        mutation: str,
+        eval_domain: str,
+        s1_d_model: int,
+        s1_steps: int,
+        s1_seq_len: int,
+        seed_val: int,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[EliteEntry], Optional[Dict[str, Any]]]:
+        """Compile + Stage-0 + Stage-1 for one candidate. Pure: no shared-state mutation.
+
+        Returns (metrics, entry, failure_record). On CUDA with parallel workers, runs
+        inside a dedicated CUDA stream.
+        """
+        try:
+            cls, sha = compile_candidate_source(src)
+        except Exception as exc:
+            return None, None, {"name": name, "stage0_pass": False, "reason": f"compile_err:{exc}", "_sha": None}
+        dom = getattr(cls, "domain_mode", "llm")
+        if dom == "both":
+            if "world" in active_domains and "llm" not in active_domains:
+                eval_domain = "world"
+            elif "llm" in active_domains:
+                eval_domain = "llm"
+            else:
+                return None, None, None
+        else:
+            if dom not in active_domains:
+                return None, None, None
+            eval_domain = dom
+        try:
+            if device.type == "cuda" and eff_workers > 1:
+                with torch.cuda.stream(torch.cuda.Stream(device=device)):
+                    s0 = run_stage0_contract_gate(cls, device=device)
+                    if not s0.passed:
+                        return None, None, {"name": name, "sha256": sha[:12], "stage0_pass": False, "reason": s0.reason, "_sha": sha}
+                    s1 = _run_stage1_for_domain(eval_domain, cls, device, s1_d_model, s1_steps, s1_seq_len, seed_val)
+            else:
+                s0 = run_stage0_contract_gate(cls, device=device)
+                if not s0.passed:
+                    return None, None, {"name": name, "sha256": sha[:12], "stage0_pass": False, "reason": s0.reason, "_sha": sha}
+                s1 = _run_stage1_for_domain(eval_domain, cls, device, s1_d_model, s1_steps, s1_seq_len, seed_val)
+        except Exception as exc:
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            return None, None, {"name": name, "sha256": sha[:12], "domain": eval_domain, "stage0_pass": True, "stage1_pass": False, "reason": f"stage1_error:{type(exc).__name__}:{exc}", "_sha": sha}
+        metrics: Dict[str, Any] = {"stage0": asdict(s0), "stage1": s1}
+        metrics["prh_align"] = s1.get('prh_align', 0.0)
+        metrics["sigreg_iso"] = s1.get('sigreg_iso', 0.0)
+        if eval_domain == "llm":
+            speed = s1["tok_per_s"]
+            cap = s1["ind_acc"]
+        elif eval_domain == "world":
+            speed = s1["fps"]
+            cap = s1["ctrl_delta"]
+        else:
+            speed = s1["speed"]
+            cap = s1["capability"]
+        iso = s1["iso_score"]
+        niche = archive.compute_niche(eval_domain, s0.kv_bytes_per_token, speed, cap)
+        entry = EliteEntry(
+            name=name,
+            sha256=sha,
+            domain=eval_domain,
+            operator_kind=getattr(cls, "operator_kind", "token_mixer"),
+            parent=parent,
+            mutation=mutation,
+            kv_bytes_per_token=s0.kv_bytes_per_token,
+            niche_key=niche,
+            stage_reached=1,
+            iso_score=iso,
+            metrics=metrics,
+            source=src,
+        )
+        return metrics, entry, None
+
+    def _run_stage1_for_domain(eval_domain: str, cls, device, s1_d_model: int, s1_steps: int, s1_seq_len: int, seed_val: int) -> Dict[str, Any]:
+        if eval_domain == "llm":
+            return eval_operator_llm(cls, device=device, d_model=s1_d_model, n_layers=2, steps=s1_steps, lr=3e-3, seq_len=s1_seq_len, seed=seed_val)
+        if eval_domain == "world":
+            return eval_operator_world(cls, device=device, d_model=s1_d_model, n_layers=2, steps=s1_steps, lr=3e-3, seq_len=s1_seq_len, seed=seed_val)
+        return eval_operator_rsi_domain(
+            eval_domain,
+            cls,
+            device=device,
+            d_model=s1_d_model,
+            n_layers=2,
+            steps=s1_steps,
+            lr=3e-3,
+            seed=seed_val,
+            sigreg_fn=compute_sigreg_loss,
+            prh_fn=eval_prh_alignment,
+        )
+
     def evaluate_one(name: str, src: str, parent: Optional[str], mutation: str) -> Optional[EliteEntry]:
         try:
             cls, sha = compile_candidate_source(src)
         except Exception as exc:
-            all_records.append({"name": name, "stage0_pass": False, "reason": f"compile_err:{exc}"})
+            rec: Dict[str, Any] = {"name": name, "stage0_pass": False, "reason": f"compile_err:{exc}"}
+            if quarantine_bad_external and name in external_file_paths:
+                if sha:
+                    rejected_shas.add(sha)
+                if _quarantine_external_file(candidate_dir, name):
+                    rec["quarantined"] = True
+                    quarantined_count += 1
+            all_records.append(rec)
             return None
         if sha in seen_shas:
             return None
@@ -2266,65 +2421,29 @@ def run_evolution(
                 return None
             eval_domain = dom
 
-        # Stage 0: Fast Contract & Causality Gate
-        s0 = run_stage0_contract_gate(cls, device=device)
-        if not s0.passed:
-            all_records.append({"name": name, "sha256": sha[:12], "stage0_pass": False, "reason": s0.reason})
-            return None
-
-        # Stage 1: Fast screen (escalated d_model/steps/seq_len for saturated domains)
+        # Stage 0 + Stage 1 (parallel multi-stream on GPU when eff_workers > 1)
         s1_d_model, s1_steps, s1_seq_len = _escalate_for_domain(eval_domain)
-        try:
-            if eval_domain == "llm":
-                s1 = eval_operator_llm(cls, device=device, d_model=s1_d_model, n_layers=2, steps=s1_steps, lr=3e-3, seq_len=s1_seq_len, seed=seed)
-                speed = s1["tok_per_s"]
-                cap = s1["ind_acc"]
-                iso = s1["iso_score"]
-            elif eval_domain == "world":
-                s1 = eval_operator_world(cls, device=device, d_model=s1_d_model, n_layers=2, steps=s1_steps, lr=3e-3, seq_len=s1_seq_len, seed=seed)
-                speed = s1["fps"]
-                cap = s1["ctrl_delta"]
-                iso = s1["iso_score"]
-            else:
-                s1 = eval_operator_rsi_domain(
-                    eval_domain,
-                    cls,
-                    device=device,
-                    d_model=s1_d_model,
-                    n_layers=2,
-                    steps=s1_steps,
-                    lr=3e-3,
-                    seed=seed,
-                    sigreg_fn=compute_sigreg_loss,
-                    prh_fn=eval_prh_alignment,
-                )
-                speed = s1["speed"]
-                cap = s1["capability"]
-                iso = s1["iso_score"]
-        except Exception as exc:
-            if device.type == "cuda":
-                torch.cuda.empty_cache()
-            all_records.append({"name": name, "sha256": sha[:12], "domain": eval_domain, "stage0_pass": True, "stage1_pass": False, "reason": f"stage1_error:{type(exc).__name__}:{exc}"})
+        if eff_workers > 1:
+            with ThreadPoolExecutor(max_workers=eff_workers) as ex:
+                fut = ex.submit(_eval_stage0_stage1_worker, name, src, parent, mutation, eval_domain, s1_d_model, s1_steps, s1_seq_len, seed)
+            metrics, entry, fail = fut.result()
+        else:
+            metrics, entry, fail = _eval_stage0_stage1_worker(name, src, parent, mutation, eval_domain, s1_d_model, s1_steps, s1_seq_len, seed)
+
+        # All shared-state mutation happens here, on the main thread, in deterministic order.
+        if fail is not None:
+            if fail.get("_sha"):
+                rejected_shas.add(fail["_sha"])
+            fail.pop("_sha", None)
+            if fail.get("stage0_pass") is False and quarantine_bad_external and name in external_file_paths:
+                if _quarantine_external_file(candidate_dir, name):
+                    fail["quarantined"] = True
+                    quarantined_count += 1
+            all_records.append(fail)
+            return None
+        if entry is None:
             return None
 
-        metrics: Dict[str, Any] = {"stage0": asdict(s0), "stage1": s1}
-        metrics["prh_align"] = s1.get('prh_align', 0.0)
-        metrics["sigreg_iso"] = s1.get('sigreg_iso', 0.0)
-        niche = archive.compute_niche(eval_domain, s0.kv_bytes_per_token, speed, cap)
-        entry = EliteEntry(
-            name=name,
-            sha256=sha,
-            domain=eval_domain,
-            operator_kind=getattr(cls, "operator_kind", "token_mixer"),
-            parent=parent,
-            mutation=mutation,
-            kv_bytes_per_token=s0.kv_bytes_per_token,
-            niche_key=niche,
-            stage_reached=1,
-            iso_score=iso,
-            metrics=metrics,
-            source=src,
-        )
         inserted = archive.try_insert(entry)
         if not inserted:
             prev = archive.grid.get(entry.niche_key)
@@ -2332,7 +2451,7 @@ def run_evolution(
                 prev_s1 = float(prev.metrics.get('stage1', {}).get('iso_score', prev.iso_score))
                 if entry.iso_score > prev_s1:
                     s1_challengers.append(entry)
-        all_records.append({"name": name, "sha256": sha[:12], "domain": eval_domain, "stage0_pass": True, "iso_score": iso, "niche": niche})
+        all_records.append({"name": name, "sha256": entry.sha256[:12], "domain": entry.domain, "stage0_pass": True, "iso_score": entry.iso_score, "niche": entry.niche_key})
         return entry
 
     # Evaluate initial seed + external pool
@@ -2577,6 +2696,9 @@ def run_evolution(
         "records": all_records,
         "wrong_acc": 0,
         "mutants_evaluated": mut_evals_done,
+        "rejected_shas": sorted(rejected_shas)[-5000:],
+        "quarantined_files": quarantined_count,
+        "parallel_workers": eff_workers,
         "cycle_latency_s": round(time.perf_counter() - t0, 4),
     }
 
