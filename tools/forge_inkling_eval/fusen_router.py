@@ -14794,6 +14794,10 @@ def make_handler(engine: FusenRouterEngine):
                     elif _gpath == "/v1/cereworld/godmode/snapshot":
                         _snap = GodModeOpsStore().get_god_mode_snapshot(world_id=_wid, actor_id=_actor)
                         self._send(200, "application/json", json.dumps(_snap).encode("utf-8"))
+                    elif _gpath == "/v1/cereworld/godmode/compile-living-world":
+                        from cereworld_blockbuster_lore_voice_upgrade import compile_living_world_pipeline  # type: ignore[import-not-found]
+                        _res = compile_living_world_pipeline(_wid)
+                        self._send(200 if _res.get("ok") else 400, "application/json", json.dumps(_res).encode("utf-8"))
                     else:
                         self._send(404, "application/json", json.dumps({"error": f"unknown godmode path: {_gpath}"}).encode("utf-8"))
                 except (PermissionError, ValueError) as exc:
