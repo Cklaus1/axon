@@ -257,6 +257,26 @@ function _makeCanvasTex(THREE, w, h, repX, repY, drawFn, persistent){
   return tex;
 }
 
+let _softParticleTexCache = null;
+function _makeSoftParticleTex(THREE){
+  if (_softParticleTexCache) return _softParticleTexCache;
+  const cv = document.createElement('canvas');
+  cv.width = 64; cv.height = 64;
+  const ctx = cv.getContext('2d');
+  const grad = ctx.createRadialGradient(32, 32, 1, 32, 32, 30);
+  grad.addColorStop(0.0, 'rgba(255,255,255,1.0)');
+  grad.addColorStop(0.35, 'rgba(255,255,255,0.65)');
+  grad.addColorStop(0.75, 'rgba(255,255,255,0.12)');
+  grad.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, 64, 64);
+  const tex = new THREE.CanvasTexture(cv);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  _softParticleTexCache = tex;
+  return tex;
+}
+
 function _makeSharedPbrMaps(THREE){
   if (_sharedPbrCache) return _sharedPbrCache;
   // Memoized procedural PBR normalMap + roughnessMap generators (stone/wood/asphalt)
@@ -439,47 +459,59 @@ function _buildModernRacingBiome(THREE, root, groundHeightAt){
   paddockCanvas.height = 256;
   const paddockCtx = paddockCanvas.getContext('2d');
   
-  // Weathered asphalt base
-  paddockCtx.fillStyle = '#1c222d';
+  // Weathered dark motorsport asphalt base (blends naturally with circuit asphalt!)
+  paddockCtx.fillStyle = '#11151d';
   paddockCtx.fillRect(0, 0, 256, 256);
-  
-  // Add noise/grit texture
-  for(let i = 0; i < 2000; i++) {
+
+  // Subtle aggregate grit & oil-patch wear
+  for (let i = 0; i < 2400; i++) {
     const x = Math.random() * 256;
     const y = Math.random() * 256;
-    const shade = 28 + Math.random() * 12;
-    paddockCtx.fillStyle = `rgb(${shade}, ${shade}, ${shade})`;
-    paddockCtx.fillRect(x, y, 1.5, 1.5);
+    const shade = 14 + Math.random() * 14;
+    paddockCtx.fillStyle = `rgb(${shade}, ${shade + 2}, ${shade + 5})`;
+    paddockCtx.fillRect(x, y, 1.6, 1.6);
   }
-  
-  // Red/white painted kerbs on left and right edges
-  paddockCtx.fillStyle = '#dc2626';
-  paddockCtx.fillRect(0, 0, 16, 256);
-  paddockCtx.fillStyle = '#f8fafc';
-  for(let y = 0; y < 256; y += 32) {
-    paddockCtx.fillRect(0, y, 16, 16);
+  for (let p = 0; p < 14; p++) {
+    paddockCtx.fillStyle = `rgba(6,8,12,${0.18 + Math.random() * 0.16})`;
+    paddockCtx.beginPath();
+    paddockCtx.ellipse(Math.random() * 256, Math.random() * 256, 12 + Math.random() * 24, 6 + Math.random() * 14, Math.random() * Math.PI, 0, Math.PI * 2);
+    paddockCtx.fill();
   }
-  
-  // Yellow pit-lane stripe on right edge
-  paddockCtx.fillStyle = '#facc15';
-  paddockCtx.fillRect(240, 0, 16, 256);
-  
-  // Additional yellow dashed line down the center-right
-  paddockCtx.fillStyle = '#eab308';
-  for(let y = 0; y < 256; y += 40) {
-    paddockCtx.fillRect(200, y, 8, 24);
+  // Twin dark rubber tire-scuff racing tracks
+  for (const tx of [68, 126]) {
+    paddockCtx.fillStyle = 'rgba(4,6,10,0.48)';
+    paddockCtx.fillRect(tx, 0, 22, 256);
   }
-  
+
+  // Worn FIA red/white kerbs on left edge
+  paddockCtx.fillStyle = '#b91c1c';
+  paddockCtx.fillRect(0, 0, 12, 256);
+  paddockCtx.fillStyle = '#cbd5e1';
+  for (let y = 0; y < 256; y += 32) {
+    paddockCtx.fillRect(0, y, 12, 16);
+  }
+
+  // Weathered yellow pit-lane guide lines
+  paddockCtx.fillStyle = 'rgba(202,138,4,0.82)';
+  paddockCtx.fillRect(242, 0, 10, 256);
+  paddockCtx.fillStyle = 'rgba(202,138,4,0.58)';
+  for (let y = 0; y < 256; y += 44) {
+    paddockCtx.fillRect(202, y, 5, 22);
+  }
+
   const paddockTex = new THREE.CanvasTexture(paddockCanvas);
+  paddockTex.colorSpace = THREE.SRGBColorSpace;
   paddockTex.wrapS = THREE.RepeatWrapping;
   paddockTex.wrapT = THREE.RepeatWrapping;
   paddockTex.repeat.set(2, 5);
   _biomeTexRegistry.add(paddockTex);
-  
-  const paddockMat = new THREE.MeshStandardMaterial({ 
-    map: paddockTex, 
-    roughness: 0.85, 
-    metalness: 0.05 
+
+  const paddockMat = new THREE.MeshStandardMaterial({
+    map: paddockTex,
+    normalMap: _sharedPbr.asphaltNorm,
+    roughnessMap: _sharedPbr.asphaltRough,
+    roughness: 0.76,
+    metalness: 0.08,
   });
   
   const apron = new THREE.Mesh(new THREE.BoxGeometry(12, 0.14, 30), paddockMat);
@@ -2191,7 +2223,7 @@ function _buildStarlightLoungeBiome(THREE, root, groundHeightAt){
     ffPos[i * 3 + 2] = Math.sin(a) * r;
   }
   ffGeo.setAttribute('position', new THREE.BufferAttribute(ffPos, 3));
-  const ffPts = new THREE.Points(ffGeo, new THREE.PointsMaterial({ color: 0xfde68a, size: 0.22, transparent: true, opacity: 0.82, blending: THREE.AdditiveBlending, depthWrite: false }));
+  const ffPts = new THREE.Points(ffGeo, new THREE.PointsMaterial({ color: 0xfde68a, size: 0.24, map: _makeSoftParticleTex(THREE), alphaTest: 0.01, transparent: true, opacity: 0.82, blending: THREE.AdditiveBlending, depthWrite: false }));
   ffPts.userData.isUtilitySurface = true;
   kit.add(ffPts);
   root.add(kit);
@@ -2296,7 +2328,7 @@ function _populateBiomeWorldArchitecture(THREE, root, groundHeightAt, theme){
       driftPos[i * 3 + 2] = (Math.random() - 0.5) * 120;
     }
     driftGeo.setAttribute('position', new THREE.BufferAttribute(driftPos, 3));
-    const driftMat = new THREE.PointsMaterial({ size: 0.08, color: pal.accent, transparent: true, opacity: 0.15, blending: THREE.AdditiveBlending, depthWrite: false, sizeAttenuation: true });
+    const driftMat = new THREE.PointsMaterial({ size: 0.11, color: pal.accent, map: _makeSoftParticleTex(THREE), alphaTest: 0.01, transparent: true, opacity: 0.18, blending: THREE.AdditiveBlending, depthWrite: false, sizeAttenuation: true });
     const driftPoints = new THREE.Points(driftGeo, driftMat);
     driftPoints.name = 'BiomeAmbientDrift';
     driftPoints.userData.isUtilitySurface = true;

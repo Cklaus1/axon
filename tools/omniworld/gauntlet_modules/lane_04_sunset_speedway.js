@@ -385,9 +385,20 @@
     }
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+    const dustCv = document.createElement('canvas');
+    dustCv.width = 32; dustCv.height = 32;
+    const dustCtx = dustCv.getContext('2d');
+    const dustGrad = dustCtx.createRadialGradient(16, 16, 1, 16, 16, 15);
+    dustGrad.addColorStop(0.0, 'rgba(255,255,255,1.0)');
+    dustGrad.addColorStop(0.5, 'rgba(255,255,255,0.45)');
+    dustGrad.addColorStop(1.0, 'rgba(255,255,255,0.0)');
+    dustCtx.fillStyle = dustGrad;
+    dustCtx.fillRect(0, 0, 32, 32);
+    const dustTex = new THREE.CanvasTexture(dustCv);
     const mat = new THREE.PointsMaterial({
       color: 0x999aa0,
-      size: 0.05, transparent: true, opacity: 0.12,
+      map: dustTex, alphaTest: 0.01,
+      size: 0.07, transparent: true, opacity: 0.14,
       depthWrite: false, sizeAttenuation: true,
       name: 'gauntlet_vfx_dust_motes'
     });

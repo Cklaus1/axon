@@ -1232,6 +1232,7 @@ ffGeo.setAttribute('position', new THREE.BufferAttribute(ffPos, 3));
 const fireflies = new THREE.Points(ffGeo, new THREE.PointsMaterial({
   size: 0.34,
   map: warmGlowTex,
+  alphaTest: 0.01,
   transparent: true,
   blending: THREE.AdditiveBlending,
   depthWrite: false,
@@ -1906,19 +1907,19 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
       const srcMat = o.material;
       const nm = String(o.name || srcMat.name || '').toLowerCase();
       if (nm.includes('glass')) {
-        o.material = new THREE.MeshPhysicalMaterial({ color: 0x0a1120, roughness: 0.08, metalness: 0.85, clearcoat: 1.0, clearcoatRoughness: 0.05, envMapIntensity: 1.25 });
+        o.material = new THREE.MeshPhysicalMaterial({ color: 0x050914, roughness: 0.04, metalness: 0.92, clearcoat: 1.0, clearcoatRoughness: 0.04, envMapIntensity: 1.55 });
       } else if (nm.includes('tire') || nm.includes('carbon')) {
-        o.material = new THREE.MeshStandardMaterial({ color: 0x16181d, roughness: 0.88, metalness: 0.04 });
+        o.material = new THREE.MeshStandardMaterial({ color: 0x111317, roughness: 0.90, metalness: 0.04 });
       } else if (nm.includes('rim')) {
-        o.material = new THREE.MeshStandardMaterial({ color: 0xd8dee6, roughness: 0.18, metalness: 0.92 });
+        o.material = new THREE.MeshStandardMaterial({ color: 0x333a45, roughness: 0.24, metalness: 0.88 });
       } else if (nm.includes('light')) {
         if (nm.includes('head')) {
-          o.material = new THREE.MeshStandardMaterial({ color: 0xf4fbff, emissive: 0xe6f4ff, emissiveIntensity: 1.4, roughness: 0.12, metalness: 0.1 });
+          o.material = new THREE.MeshStandardMaterial({ color: 0xf4fbff, emissive: 0xe6f4ff, emissiveIntensity: 1.5, roughness: 0.10, metalness: 0.1 });
         } else {
-          o.material = new THREE.MeshStandardMaterial({ color: 0xff1e2d, emissive: 0xff1122, emissiveIntensity: 2.2, roughness: 0.10, metalness: 0.08 });
+          o.material = new THREE.MeshStandardMaterial({ color: 0xff1e2d, emissive: 0xff1122, emissiveIntensity: 2.4, roughness: 0.10, metalness: 0.08 });
         }
       } else {
-        o.material = new THREE.MeshPhysicalMaterial({ map: srcMat.map || null, color: 0xffffff, roughness: 0.14, metalness: 0.52, clearcoat: 0.94, clearcoatRoughness: 0.06, envMapIntensity: 1.45 });
+        o.material = new THREE.MeshPhysicalMaterial({ map: srcMat.map || null, color: 0xffffff, roughness: 0.16, metalness: 0.68, clearcoat: 1.0, clearcoatRoughness: 0.05, envMapIntensity: 1.75 });
       }
     }
   });
@@ -1935,29 +1936,39 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
       }
     });
   }
-  // (a) Soft dark underbody oval contact shadow at y=0.03
-  const underShadowGeo = new THREE.PlaneGeometry(2.8, 4.2);
+  // (a) Tight grounded dark underbody AO contact shadow + subtle asphalt head/taillight bounce pools
+  const underShadowGeo = new THREE.PlaneGeometry(2.6, 4.35);
   underShadowGeo.rotateX(-Math.PI / 2);
-  const underShadowMat = new THREE.MeshBasicMaterial({ map: contactShadowTex, transparent: true, depthWrite: false, opacity: 0.78 });
+  const underShadowMat = new THREE.MeshBasicMaterial({ map: contactShadowTex, transparent: true, depthWrite: false, opacity: 0.90 });
   const underShadow = new THREE.Mesh(underShadowGeo, underShadowMat);
-  underShadow.position.y = 0.03;
+  underShadow.position.y = 0.025;
   carWrap.add(underShadow);
-  // Wave 25B: sculpted wide tires + metallic chrome alloy rims + crimson brake calipers + volumetric supersonic nitro flame cones!
-  const tireMat = new THREE.MeshStandardMaterial({ color: 0x14161a, roughness: 0.85, metalness: 0.06 });
-  const rimMat = new THREE.MeshStandardMaterial({ color: 0xd8dee6, roughness: 0.16, metalness: 0.94 });
-  const caliperMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.32, metalness: 0.55 });
-  for (const tz of [-1.55, 1.35]) {
-    for (const tx of [-0.84, 0.84]) {
-      const tire = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.36, 0.28, 16), tireMat);
+  const tailPoolGeo = new THREE.PlaneGeometry(2.4, 2.2);
+  tailPoolGeo.rotateX(-Math.PI / 2);
+  const tailPool = new THREE.Mesh(tailPoolGeo, new THREE.MeshBasicMaterial({ map: warmGlowTex, color: 0xff2233, transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false }));
+  tailPool.position.set(0, 0.035, -2.35);
+  carWrap.add(tailPool);
+  const headPoolGeo = new THREE.PlaneGeometry(2.8, 3.6);
+  headPoolGeo.rotateX(-Math.PI / 2);
+  const headPool = new THREE.Mesh(headPoolGeo, new THREE.MeshBasicMaterial({ map: warmGlowTex, color: 0xfff4d6, transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false }));
+  headPool.position.set(0, 0.035, 2.75);
+  carWrap.add(headPool);
+  // Recessed forged gunmetal alloy rims tucked cleanly INSIDE matte rubber tires (zero protruding white toy-car discs!)
+  const tireMat = new THREE.MeshStandardMaterial({ color: 0x111317, roughness: 0.90, metalness: 0.05 });
+  const rimMat = new THREE.MeshStandardMaterial({ color: 0x333a45, roughness: 0.24, metalness: 0.88 });
+  const caliperMat = new THREE.MeshStandardMaterial({ color: 0xb91c1c, roughness: 0.30, metalness: 0.55 });
+  for (const tz of [-1.52, 1.32]) {
+    for (const tx of [-0.82, 0.82]) {
+      const tire = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.36, 0.30, 18), tireMat);
       tire.rotation.z = Math.PI / 2;
       tire.position.set(tx, 0.36, tz);
       carWrap.add(tire);
-      const rim = new THREE.Mesh(new THREE.CylinderGeometry(0.23, 0.23, 0.30, 14), rimMat);
+      const rim = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.22, 0.25, 16), rimMat);
       rim.rotation.z = Math.PI / 2;
       rim.position.set(tx, 0.36, tz);
       carWrap.add(rim);
-      const cal = new THREE.Mesh(new THREE.BoxGeometry(0.10, 0.14, 0.14), caliperMat);
-      cal.position.set(tx * 0.92, 0.38, tz - 0.10);
+      const cal = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.13, 0.13), caliperMat);
+      cal.position.set(tx * 0.90, 0.38, tz - 0.09);
       carWrap.add(cal);
     }
   }
@@ -9552,7 +9563,7 @@ window.__cereApplySeasonalHoliday = function(holidayId) {
       pPos[i*3+2] = -6.0 + (Math.random() - 0.5) * 30;
     }
     pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
-    const pMat = new THREE.PointsMaterial({ color: new THREE.Color(...cfg.color), size: 0.15, transparent: true, opacity: 0.8 });
+    const pMat = new THREE.PointsMaterial({ color: new THREE.Color(...cfg.color), size: 0.18, map: warmGlowTex, alphaTest: 0.01, transparent: true, opacity: 0.82, blending: THREE.AdditiveBlending, depthWrite: false });
     const points = new THREE.Points(pGeo, pMat);
     scene.add(points);
     window.__cereSeasonalState = { holidayId, obj, points };
