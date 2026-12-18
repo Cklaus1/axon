@@ -1124,6 +1124,7 @@ export function initBlockbusterMaps(ctx) {
   };
   _hideWave0FlatKits();
   setTimeout(_hideWave0FlatKits, 350);
+  setTimeout(_hideWave0FlatKits, 1200);
 
   const addDiegeticSign = (parent, x, y, z, title, subtitle, bgHex, accentHex, rotY) => {
     const cv = document.createElement('canvas'); cv.width = 512; cv.height = 192;
@@ -3590,46 +3591,54 @@ export function initBlockbusterMaps(ctx) {
         if (worldId === 'sunset_speedway' && tx > 170) continue;
         mountGlb(treeGlb, tx, gh(tx, tz), tz, 11.5 + (ti % 3) * 1.8, ta, root);
       }
-      // Wave 25: 2-Draw-Call Lush Instanced Outer-Hilltop Forest Canopies (380 dappled foliage crowns + bark trunks, zero bare hills!)
-      const FOR_N = 380;
-      const canopyGeo = new THREE.IcosahedronGeometry(3.2, 1);
-      const trunkGeo = new THREE.CylinderGeometry(0.32, 0.48, 4.6, 6);
-      const isBlossom = (worldId === 'zen_sanctuary' || worldId === 'chat_sandbox');
-      const canopyPal = isArid
-        ? [0x3d5434, 0x4b5e36, 0x2e452b]
-        : (isBlossom ? [0xf4a8c4, 0x355c34, 0x2b4d2c, 0xf8c4d8] : [0x2b4c28, 0x385e2e, 0x244222, 0x456b34]);
-      const canopyInst = new THREE.InstancedMesh(canopyGeo, new THREE.MeshStandardMaterial({ color: 0xffffff, map: stoneMap, roughness: 0.90, metalness: 0.02 }), FOR_N);
-      const trunkInst = new THREE.InstancedMesh(trunkGeo, new THREE.MeshStandardMaterial({ color: 0x4a3525, roughness: 0.92 }), FOR_N);
-      canopyInst.name = 'CereWorld_InstancedForestCanopy';
-      trunkInst.name = 'CereWorld_InstancedForestTrunks';
-      const fDm = new THREE.Object3D();
-      const fMinR = (worldId === 'taste_arena' || worldId === 'chat_sandbox' || worldId === 'zen_sanctuary') ? 82 : 112;
+      // Wave 26: 2-Draw-Call Real Blender GLB-Instanced Botanical Forest (240 true alpha-card oaks/sakuras/palms, ZERO primitive lollipops!)
+      const FOR_N = 240;
+      const fPts = [];
+      const fMinR = (worldId === 'taste_arena' || worldId === 'chat_sandbox' || worldId === 'zen_sanctuary') ? 88 : 118;
       const fMaxR = Math.min(355, Math.max(155, playRadiusM * 0.84));
       for (let fi = 0; fi < FOR_N; fi++) {
         const fa = rnd() * Math.PI * 2;
         const fr = fMinR + Math.pow(rnd(), 0.72) * (fMaxR - fMinR);
         const fx = Math.cos(fa) * fr, fz = Math.sin(fa) * fr;
-        const skipOcean = (worldId === 'sunset_speedway' && (fx > 165 || (Math.abs(fx) < 32 && fz > -95 && fz < 40)))
-          || (worldId === 'founders_campus' && fx > 150 && fz < -30)
-          || (worldId === 'aethergate_frontier' && (Math.hypot(fx + 164, fz + 84) < 34 || Math.hypot(fx - 174, fz - 70) < 34 || Math.hypot(fx - 214, fz - 98) < 52));
-        if (skipOcean) {
-          fDm.scale.set(0, 0, 0); fDm.updateMatrix();
-          canopyInst.setMatrixAt(fi, fDm.matrix);
-          trunkInst.setMatrixAt(fi, fDm.matrix);
-        } else {
-          const fy = gh(fx, fz);
-          const sc = 0.85 + rnd() * 1.15;
-          fDm.position.set(fx, fy + 2.2 * sc, fz); fDm.rotation.set(0, rnd() * Math.PI * 2, 0); fDm.scale.set(sc, sc, sc); fDm.updateMatrix();
-          trunkInst.setMatrixAt(fi, fDm.matrix);
-          fDm.position.set(fx, fy + 5.6 * sc, fz); fDm.scale.set(sc * 1.25, sc * 0.92, sc * 1.25); fDm.updateMatrix();
-          canopyInst.setMatrixAt(fi, fDm.matrix);
-          canopyInst.setColorAt(fi, new THREE.Color(canopyPal[fi % canopyPal.length]));
-        }
+        const skip = (worldId === 'sunset_speedway' && (fx > 165 || (Math.abs(fx) < 34 && fz > -98 && fz < 42)))
+          || (worldId === 'founders_campus' && ((fx > 145 && fz < -25) || Math.hypot(fx - 160, fz + 110) < 42 || Math.hypot(fx + 150, fz + 130) < 42))
+          || (worldId === 'aethergate_frontier' && (Math.hypot(fx + 164, fz + 84) < 38 || Math.hypot(fx - 174, fz - 70) < 38 || Math.hypot(fx - 214, fz - 98) < 56))
+          || (worldId === 'taste_arena' && (Math.hypot(fx - 80, fz + 58) < 36 || Math.hypot(fx + 84, fz + 62) < 38))
+          || (worldId === 'zen_sanctuary' && (Math.hypot(fx, fz + 138) < 36 || Math.hypot(fx + 10, fz + 74) < 32))
+          || (worldId === 'chat_sandbox' && (Math.hypot(fx - 54, fz + 42) < 34 || Math.hypot(fx + 52, fz + 46) < 34));
+        if (!skip) fPts.push([fx, gh(fx, fz), fz, rnd() * Math.PI * 2, 0.78 + rnd() * 0.65]);
       }
-      canopyInst.instanceMatrix.needsUpdate = true;
-      trunkInst.instanceMatrix.needsUpdate = true;
-      if (canopyInst.instanceColor) canopyInst.instanceColor.needsUpdate = true;
-      root.add(trunkInst, canopyInst);
+      if (fPts.length > 0 && gltfLoader && typeof gltfLoader.load === 'function') {
+        gltfLoader.load(`/v1/media/files/${treeGlb}`, (gltf) => {
+          try {
+            const src = gltf.scene;
+            src.updateMatrixWorld(true);
+            const box = new THREE.Box3().setFromObject(src);
+            const h = Math.max(0.1, box.max.y - box.min.y);
+            const baseScale = 10.8 / h;
+            const yOff = -box.min.y * baseScale;
+            const fDm = new THREE.Object3D();
+            src.traverse((child) => {
+              if (!child.isMesh || !child.geometry) return;
+              const g = child.geometry.clone();
+              g.applyMatrix4(child.matrixWorld);
+              const inst = new THREE.InstancedMesh(g, child.material, fPts.length);
+              inst.name = 'CereWorld_GLBInstancedForest';
+              inst.frustumCulled = false;
+              for (let idx = 0; idx < fPts.length; idx++) {
+                const [fx, fy, fz, rot, sc] = fPts[idx];
+                fDm.position.set(fx, fy + yOff * sc, fz);
+                fDm.rotation.set(0, rot, 0);
+                fDm.scale.setScalar(baseScale * sc);
+                fDm.updateMatrix();
+                inst.setMatrixAt(idx, fDm.matrix);
+              }
+              inst.instanceMatrix.needsUpdate = true;
+              root.add(inst);
+            });
+          } catch (_) {}
+        });
+      }
     }
   };
   addBiomeScatterPCG();
