@@ -1992,6 +1992,7 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
   // Grounded satin coupe; CAD GLB carries real sculpted emissive LED head/tail lights
   // Wave 4C: hide ALL primitive procedural children from the starter car placeholder
   const carWrap = new THREE.Group();
+  m.position.y += 0.16;
   carWrap.add(m);
   // Hide any procedural box/cylinder children that were part of the placeholder
   if (starterCar.obj3d && starterCar.obj3d !== carWrap) {
@@ -6259,13 +6260,13 @@ const _SCULPTED_ARCH_KITS = {
     { glb: 'neon_cyber_clinic_3d.glb', placements: [
         { pos: [9.5, 0, -10.5], h: 8.0, rotY: -0.35 }, { pos: [-10.5, 0, -21.0], h: 7.8, rotY: 0.45 }, { pos: [22, 0, 8], h: 5.8, rotY: -1.4 }, { pos: [-8, 0, 20], h: 5.5, rotY: 0.5 },
       ], taxCategory: 'enterable_interiors' },
-    // Wave 22: nh_cyber_lowrise_block_3d — 16 multi-material cyberpunk mid-rise shophouses ringed at R=34..55 (breaks needle-spire cloning!)
-    { glb: 'nh_cyber_lowrise_block_3d.glb', placements: (function(){
+    // Wave 25: neon_harbor_spire_tower — 16 textured sculpted cyber towers ringed at R=42..66 (zero untextured flat grey boxes!)
+    { glb: 'neon_harbor_spire_tower.glb', placements: (function(){
         const arr = []; const n = 16;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.15;
-          const r = 34 + (i % 4) * 7;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 13 + (i % 4) * 3.5, rotY: a + Math.PI });
+          const r = 42 + (i % 4) * 8;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 18 + (i % 4) * 5.0, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
@@ -6584,53 +6585,63 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'transit_infra', walkable: true },
-    // Wave 22: ss_coastal_pit_paddock_3d — 4 cantilevered F1 paddock hospitality buildings
+    // Wave 25: ss_coastal_pit_paddock_3d — 4 cantilevered F1 paddock buildings (cleared strictly outside Pit Straight |x|<26!)
     { glb: 'ss_coastal_pit_paddock_3d.glb', placements: (function(){
         const arr = []; const n = 4;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 1.2;
           const r = 34 + (i % 3) * 8;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 6.8, rotY: a + Math.PI });
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          if (Math.abs(px) < 26 && pz > -95 && pz < 35) px = px < 0 ? -30 : 30;
+          arr.push({ pos: [px, 0, pz], h: 6.8, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
-    // Wave 6: speedway_grandstand_3d — expand from 6 to 12 commercial shops
+    // Wave 6: speedway_grandstand_3d — expand from 6 to 12 commercial shops (Pit Straight cleared!)
     { glb: 'speedway_grandstand_3d.glb', placements: (function(){
         const arr = []; const n = 6;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.8;
           const r = 48 + (i % 3) * 7;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 9.5, rotY: a + Math.PI });
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          if (Math.abs(px) < 26 && pz > -95 && pz < 35) px = px < 0 ? -30 : 30;
+          arr.push({ pos: [px, 0, pz], h: 9.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'commercial_shops' },
-    // Wave 22: speedway_grandstand_3d — 18 cantilevered spectator grandstands (replaces mismatched gold observatory domes!)
+    // Wave 22: speedway_grandstand_3d — 18 cantilevered spectator grandstands (Pit Straight cleared!)
     { glb: 'speedway_grandstand_3d.glb', placements: (function(){
         const arr = []; const n = 18;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.15;
           const r = 52 + (i % 5) * 12;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 10.5 + (i % 3) * 1.5, rotY: a + Math.PI });
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          if (Math.abs(px) < 26 && pz > -95 && pz < 35) px = px < 0 ? -30 : 30;
+          arr.push({ pos: [px, 0, pz], h: 10.5 + (i % 3) * 1.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
-    // Wave 22: ss_coastal_pit_paddock_3d — 10 trackside marshal & hospitality bays (replaces cyber vending props!)
+    // Wave 22: ss_coastal_pit_paddock_3d — 10 trackside marshal & hospitality bays (Pit Straight cleared!)
     { glb: 'ss_coastal_pit_paddock_3d.glb', placements: (function(){
         const arr = []; const n = 10;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.3;
           const r = 44 + (i % 4) * 8;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 6.2, rotY: a + Math.PI });
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          if (Math.abs(px) < 26 && pz > -95 && pz < 35) px = px < 0 ? -30 : 30;
+          arr.push({ pos: [px, 0, pz], h: 6.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // Wave 22: speedway_palm_tree_3d — 28 coastal fan palms (replaces medieval treasure chests!)
+    // Wave 22: speedway_palm_tree_3d — 28 coastal fan palms (Pit Straight cleared!)
     { glb: 'speedway_palm_tree_3d.glb', placements: (function(){
         const arr = []; const n = 28;
         for (let i = 0; i < n; i++) {
           let a = (Math.PI * 2 / n) * i + 0.5;
           const r = 36 + (i % 5) * 10;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 10.2, rotY: a + Math.PI });
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          if (Math.abs(px) < 26 && pz > -95 && pz < 35) px = px < 0 ? -30 : 30;
+          arr.push({ pos: [px, 0, pz], h: 10.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'interactive_props' },

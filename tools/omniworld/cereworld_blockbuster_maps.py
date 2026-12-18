@@ -1115,6 +1115,15 @@ export function initBlockbusterMaps(ctx) {
       } catch (_) {}
     });
   };
+  // Wave 25: Synchronously hide all Wave 0 flat-box procedural kits before Panel 1 renders (zero P1/P2/P3 yellow pit boxes or dark Catacomb tents!)
+  const _hideWave0FlatKits = () => {
+    ['SpeedwayProceduralPits', 'SpeedwayProceduralKit', 'CatacombProceduralAltar', 'CatacombProceduralKit', 'NeonProceduralKit', 'KuroMidnightRamen', 'ChromeCyberClinic', 'ZenProceduralKit'].forEach((kn) => {
+      const o = scene.getObjectByName(kn);
+      if (o) o.visible = false;
+    });
+  };
+  _hideWave0FlatKits();
+  setTimeout(_hideWave0FlatKits, 350);
 
   const addDiegeticSign = (parent, x, y, z, title, subtitle, bgHex, accentHex, rotY) => {
     const cv = document.createElement('canvas'); cv.width = 512; cv.height = 192;
@@ -1780,9 +1789,9 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('nh_street_kiosk_clutter_3d.glb', 13.5, 0, -8.5, 2.0, -0.4, d1);
     mountGlb('nh_street_kiosk_clutter_3d.glb', -14.5, 0, -18.0, 2.0, 0.2, d1);
     mountGlb('nh_street_kiosk_clutter_3d.glb', 14.5, 0, -18.0, 2.0, -0.2, d1);
-    mountGlb('nh_cyber_lowrise_block_3d.glb', -138, 0, -128, 16.5, 0.35, d2);
-    mountGlb('nh_cyber_lowrise_block_3d.glb', -210, 0, -230, 17.5, 0.6, root);
-    mountGlb('nh_cyber_lowrise_block_3d.glb', 210, 0, -230, 17.5, -0.6, root);
+    mountGlb('neon_cyber_clinic_3d.glb', -138, 0, -128, 12.0, 0.35, d2);
+    mountGlb('neon_harbor_spire_tower.glb', -210, 0, -230, 26.0, 0.6, root);
+    mountGlb('neon_harbor_spire_tower.glb', 210, 0, -230, 26.0, -0.6, root);
     // Glowing cyan/magenta wet-asphalt street reflection strips framing Hero Boulevard
     const neonReflCyan = new THREE.MeshBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false });
     const neonReflMag = new THREE.MeshBasicMaterial({ color: 0xf43f5e, transparent: true, opacity: 0.26, blending: THREE.AdditiveBlending, depthWrite: false });
@@ -1796,7 +1805,7 @@ export function initBlockbusterMaps(ctx) {
     registerChunk(d2, -160, -140, 380);
 
     const d3 = new THREE.Group(); d3.name = 'District_MegatowerSpine';
-    mountGlb('nh_cyber_lowrise_block_3d.glb', 145, 0, -138, 16.5, -0.45, d3);
+    mountGlb('neon_cyber_clinic_3d.glb', 145, 0, -138, 12.0, -0.45, d3);
     mountGlb('neon_harbor_spire_tower.glb', 180, 0, -155, 32.0, -0.4, d3);
     mountGlb('neon_megatower_3d.glb', 160, 0, -172, 34.0, 0, d3);
     mountGlb('neon_harbor_grand_archway.glb', 160, 0, -145, 10.5, 0, d3);
@@ -2902,7 +2911,7 @@ export function initBlockbusterMaps(ctx) {
         o.material.roughness = 0.90;
         o.material.needsUpdate = true;
       }
-      if ((worldId === 'chat_sandbox' || worldId === 'founders_campus' || worldId === 'taste_arena') && typeof o.material.roughness === 'number' && o.material.roughness < 0.55 && (nm.includes('floor') || nm.includes('plaza') || nm.includes('ground'))) {
+      if ((worldId === 'chat_sandbox' || worldId === 'founders_campus' || worldId === 'taste_arena' || worldId === 'aethergate_frontier') && typeof o.material.roughness === 'number' && o.material.roughness < 0.72 && (nm.includes('floor') || nm.includes('plaza') || nm.includes('ground'))) {
         o.material.roughness = 0.78;
       }
     });
@@ -3393,47 +3402,58 @@ export function initBlockbusterMaps(ctx) {
     physicalSkyMat = _sky.mat;
     root.add(_sky.dome);
     animatedCallbacks.push((dt, t) => { if (physicalSkyMat) physicalSkyMat.uniforms.uTime.value = t || 0; });
-    // Hook seasonal/holiday toggle directly into PhysicalSkyDome, Fog, Lights, 3DGS Vista Tint & Floating Festival Lanterns!
+  }
+  // Wave 25: Unconditional Seasonal Spectacle Hook across ALL 8 WORLDS (dramatic sky, fog, lighting, 3DGS tint & 40 glowing festival lanterns!)
+  {
     const _prevSeasonFn = window.__cereApplySeasonalHoliday;
     if (typeof _prevSeasonFn === 'function' && !_prevSeasonFn.__skyHooked) {
       let _seasonLanternGroup = null;
+      let _seasonLanternMat = null;
+      let _seasonFestLight = null;
       const _wrappedSeason = (hid) => {
         const res = _prevSeasonFn(hid);
         if (hid) {
-          let skyZ = 0x10183a, skyH = 0xd96b96, sunC = 0xffc880, fogC = 0x241638, lanC = 0xffb347, tint = [1.05, 0.85, 0.98];
+          let skyZ = 0x10183a, skyH = 0xd96b96, sunC = 0xffc880, fogC = 0x241638, lanC = 0xffb347, tint = [1.05, 0.85, 0.98], dirC = 0xffb878;
           if (hid === 'sakura_golden_week') {
-            skyZ = 0x22103c; skyH = 0xe879a6; sunC = 0xffc0d4; fogC = 0x3b1f4c; lanC = 0xf9a8d4; tint = [1.18, 0.82, 0.98];
+            skyZ = 0x22103c; skyH = 0xe879a6; sunC = 0xffc0d4; fogC = 0x3b1f4c; lanC = 0xf9a8d4; tint = [1.18, 0.82, 0.98]; dirC = 0xffb4d0;
           } else if (hid === 'diwali_lights' || hid === 'lunar_lantern') {
-            skyZ = 0x090d24; skyH = 0xa8431e; sunC = 0xffc04d; fogC = 0x1b1228; lanC = 0xffae2b; tint = [1.22, 0.86, 0.62];
+            skyZ = 0x090d24; skyH = 0xa8431e; sunC = 0xffc04d; fogC = 0x1b1228; lanC = 0xffae2b; tint = [1.22, 0.86, 0.62]; dirC = 0xffa94d;
           } else if (hid === 'summer_solstice') {
-            skyZ = 0x18245e; skyH = 0xf97316; sunC = 0xffe484; fogC = 0x452218; lanC = 0xfde047; tint = [1.18, 0.92, 0.72];
+            skyZ = 0x121c52; skyH = 0xf97316; sunC = 0xffe484; fogC = 0x3d1e24; lanC = 0xfde047; tint = [1.20, 0.90, 0.68]; dirC = 0xffb74d;
           } else if (hid === 'harvest_haunt') {
-            skyZ = 0x140b24; skyH = 0x7c2d12; sunC = 0xff6b2b; fogC = 0x1e1026; lanC = 0xff7b29; tint = [1.15, 0.75, 0.60];
+            skyZ = 0x140b24; skyH = 0x7c2d12; sunC = 0xff6b2b; fogC = 0x1e1026; lanC = 0xff7b29; tint = [1.15, 0.75, 0.60]; dirC = 0xff7b29;
           }
+          scene.background = new THREE.Color(skyZ);
           if (physicalSkyMat) {
             physicalSkyMat.uniforms.uZenith.value.setHex(skyZ);
             physicalSkyMat.uniforms.uHorizon.value.setHex(skyH);
             physicalSkyMat.uniforms.uSunCol.value.setHex(sunC);
           }
           if (splatVistaUniforms && splatVistaUniforms.uTint) splatVistaUniforms.uTint.value.set(tint[0], tint[1], tint[2]);
-          scene.fog = new THREE.FogExp2(fogC, 0.0036);
-          // Spawn glowing floating festival paper lanterns visibly framing Panel 8!
+          scene.fog = new THREE.FogExp2(fogC, 0.0028);
+          scene.traverse((l) => {
+            if (l && l.isDirectionalLight) { l.color.setHex(dirC); l.intensity = 1.85; }
+            if (l && l.isHemisphereLight) { l.color.setHex(skyH); l.intensity = 0.42; }
+          });
           if (!_seasonLanternGroup) {
             _seasonLanternGroup = new THREE.Group();
             _seasonLanternGroup.name = 'CereWorld_SeasonalFestivalLanterns';
-            const lGeo = new THREE.CylinderGeometry(0.32, 0.28, 0.56, 10);
-            const lMat = new THREE.MeshBasicMaterial({ color: lanC });
-            for (let li = 0; li < 28; li++) {
-              const la = (li / 28) * Math.PI * 2;
-              const lr = 7 + (li % 4) * 5.5;
-              const lm = new THREE.Mesh(lGeo, lMat);
-              lm.position.set(Math.cos(la) * lr, 3.6 + (li % 5) * 1.6, Math.sin(la) * lr - 6);
+            const lGeo = new THREE.CylinderGeometry(0.32, 0.28, 0.58, 10);
+            _seasonLanternMat = new THREE.MeshBasicMaterial({ color: lanC });
+            for (let li = 0; li < 40; li++) {
+              const la = (li / 40) * Math.PI * 2;
+              const lr = 6.5 + (li % 5) * 4.8;
+              const lm = new THREE.Mesh(lGeo, _seasonLanternMat);
+              lm.position.set(Math.cos(la) * lr, 3.4 + (li % 5) * 1.7, Math.sin(la) * lr - 7);
               _seasonLanternGroup.add(lm);
             }
-            const festLight = new THREE.PointLight(lanC, 5.5, 55);
-            festLight.position.set(0, 7.5, -8);
-            _seasonLanternGroup.add(festLight);
+            _seasonFestLight = new THREE.PointLight(lanC, 6.2, 65);
+            _seasonFestLight.position.set(0, 7.5, -8);
+            _seasonLanternGroup.add(_seasonFestLight);
             root.add(_seasonLanternGroup);
+          } else {
+            if (_seasonLanternMat) _seasonLanternMat.color.setHex(lanC);
+            if (_seasonFestLight) _seasonFestLight.color.setHex(lanC);
           }
         }
         return res;
@@ -3570,6 +3590,46 @@ export function initBlockbusterMaps(ctx) {
         if (worldId === 'sunset_speedway' && tx > 170) continue;
         mountGlb(treeGlb, tx, gh(tx, tz), tz, 11.5 + (ti % 3) * 1.8, ta, root);
       }
+      // Wave 25: 2-Draw-Call Lush Instanced Outer-Hilltop Forest Canopies (380 dappled foliage crowns + bark trunks, zero bare hills!)
+      const FOR_N = 380;
+      const canopyGeo = new THREE.IcosahedronGeometry(3.2, 1);
+      const trunkGeo = new THREE.CylinderGeometry(0.32, 0.48, 4.6, 6);
+      const isBlossom = (worldId === 'zen_sanctuary' || worldId === 'chat_sandbox');
+      const canopyPal = isArid
+        ? [0x3d5434, 0x4b5e36, 0x2e452b]
+        : (isBlossom ? [0xf4a8c4, 0x355c34, 0x2b4d2c, 0xf8c4d8] : [0x2b4c28, 0x385e2e, 0x244222, 0x456b34]);
+      const canopyInst = new THREE.InstancedMesh(canopyGeo, new THREE.MeshStandardMaterial({ color: 0xffffff, map: stoneMap, roughness: 0.90, metalness: 0.02 }), FOR_N);
+      const trunkInst = new THREE.InstancedMesh(trunkGeo, new THREE.MeshStandardMaterial({ color: 0x4a3525, roughness: 0.92 }), FOR_N);
+      canopyInst.name = 'CereWorld_InstancedForestCanopy';
+      trunkInst.name = 'CereWorld_InstancedForestTrunks';
+      const fDm = new THREE.Object3D();
+      const fMinR = (worldId === 'taste_arena' || worldId === 'chat_sandbox' || worldId === 'zen_sanctuary') ? 82 : 112;
+      const fMaxR = Math.min(355, Math.max(155, playRadiusM * 0.84));
+      for (let fi = 0; fi < FOR_N; fi++) {
+        const fa = rnd() * Math.PI * 2;
+        const fr = fMinR + Math.pow(rnd(), 0.72) * (fMaxR - fMinR);
+        const fx = Math.cos(fa) * fr, fz = Math.sin(fa) * fr;
+        const skipOcean = (worldId === 'sunset_speedway' && (fx > 165 || (Math.abs(fx) < 32 && fz > -95 && fz < 40)))
+          || (worldId === 'founders_campus' && fx > 150 && fz < -30)
+          || (worldId === 'aethergate_frontier' && (Math.hypot(fx + 164, fz + 84) < 34 || Math.hypot(fx - 174, fz - 70) < 34 || Math.hypot(fx - 214, fz - 98) < 52));
+        if (skipOcean) {
+          fDm.scale.set(0, 0, 0); fDm.updateMatrix();
+          canopyInst.setMatrixAt(fi, fDm.matrix);
+          trunkInst.setMatrixAt(fi, fDm.matrix);
+        } else {
+          const fy = gh(fx, fz);
+          const sc = 0.85 + rnd() * 1.15;
+          fDm.position.set(fx, fy + 2.2 * sc, fz); fDm.rotation.set(0, rnd() * Math.PI * 2, 0); fDm.scale.set(sc, sc, sc); fDm.updateMatrix();
+          trunkInst.setMatrixAt(fi, fDm.matrix);
+          fDm.position.set(fx, fy + 5.6 * sc, fz); fDm.scale.set(sc * 1.25, sc * 0.92, sc * 1.25); fDm.updateMatrix();
+          canopyInst.setMatrixAt(fi, fDm.matrix);
+          canopyInst.setColorAt(fi, new THREE.Color(canopyPal[fi % canopyPal.length]));
+        }
+      }
+      canopyInst.instanceMatrix.needsUpdate = true;
+      trunkInst.instanceMatrix.needsUpdate = true;
+      if (canopyInst.instanceColor) canopyInst.instanceColor.needsUpdate = true;
+      root.add(trunkInst, canopyInst);
     }
   };
   addBiomeScatterPCG();
@@ -3704,11 +3764,11 @@ export function initBlockbusterMaps(ctx) {
 
   // 2) GPU-Instanced Tapered Organic Wind-Swaying Grass & Meadow Tuft Carpet (12,000 pointed blades in 1 draw call!)
   let gpuGrassBlades = 0;
-  const outdoorGrassWorlds = new Set(['aethergate_frontier', 'zen_sanctuary', 'founders_campus', 'taste_arena', 'chat_sandbox']);
+  const outdoorGrassWorlds = new Set(['aethergate_frontier', 'zen_sanctuary', 'founders_campus', 'taste_arena', 'chat_sandbox', 'sunset_speedway']);
   if (outdoorGrassWorlds.has(worldId)) {
     const BLADE_N = 12000;
-    const gCol = (worldId === 'zen_sanctuary' || worldId === 'chat_sandbox') ? 0x223b26 : 0x263f22;
-    const gTip = (worldId === 'zen_sanctuary' || worldId === 'chat_sandbox') ? 0x3f5e36 : 0x456332;
+    const gCol = worldId === 'sunset_speedway' ? 0x4c4a2e : ((worldId === 'zen_sanctuary' || worldId === 'chat_sandbox') ? 0x223b26 : 0x263f22);
+    const gTip = worldId === 'sunset_speedway' ? 0x7c7448 : ((worldId === 'zen_sanctuary' || worldId === 'chat_sandbox') ? 0x3f5e36 : 0x456332);
     const bladeGeo = new THREE.PlaneGeometry(0.24, 0.42, 1, 2);
     bladeGeo.translate(0, 0.21, 0);
     const grassMat = new THREE.ShaderMaterial({
@@ -3767,6 +3827,7 @@ export function initBlockbusterMaps(ctx) {
       if (worldId === 'taste_arena' && (Math.hypot(gx + 84, gz + 62) < 30 || Math.hypot(gx - 80, gz + 58) < 28)) skip = true;
       if (worldId === 'aethergate_frontier' && (Math.hypot(gx + 164, gz + 84) < 28 || Math.hypot(gx - 174, gz - 70) < 28 || Math.hypot(gx - 214, gz - 98) < 46)) skip = true;
       if (worldId === 'founders_campus' && (Math.hypot(gx - 160, gz + 110) < 38 || Math.hypot(gx + 150, gz + 130) < 38 || gx > 165)) skip = true;
+      if (worldId === 'sunset_speedway' && (gx > 175 || (Math.abs(gx) < 28 && gz > -95 && gz < 35) || rad < 48)) skip = true;
       const gy = skip ? -10 : gh(gx, gz);
       if (skip || gy < -0.1) {
         gDm.scale.set(0, 0, 0);
@@ -3965,15 +4026,26 @@ export function initBlockbusterMaps(ctx) {
   } catch (_) {}
   window.__cereIblProbes = { active: iblEnvActive, hdriPanoUrl: vistaUrl, hdriPanoLoaded: false, localProbeCount: 4 };
 
-  // 2) Hybrid Compiled Binary 3D Gaussian Splatting (.splat) Distant Vista Streamer + 360° Backdrop (r = 140m..490m!)
+  // 2) Hybrid Compiled Binary 3D Gaussian Splatting (.splat) Distant Vista Streamer + Soft-Feathered 360° Horizon (ZERO skybox seams!)
   const splatUrl = `/v1/media/files/vista_3dgs_${worldId}.splat`;
   if (worldId !== 'sunken_catacombs') {
     const vistaTex = texLoader.load(vistaUrl);
     vistaTex.colorSpace = THREE.SRGBColorSpace;
     vistaTex.wrapS = THREE.RepeatWrapping;
-    const vistaRadius = Math.max(260, Math.min(480, playRadiusM * 1.15));
-    const vistaMat = new THREE.MeshBasicMaterial({
-      map: vistaTex, side: THREE.BackSide, transparent: true, opacity: 0.72, depthWrite: false, fog: false,
+    const vistaRadius = Math.max(280, Math.min(500, playRadiusM * 1.18));
+    const vistaMat = new THREE.ShaderMaterial({
+      uniforms: { uMap: { value: vistaTex } },
+      vertexShader: `varying vec2 vUv; void main() { vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }`,
+      fragmentShader: `
+        uniform sampler2D uMap;
+        varying vec2 vUv;
+        void main() {
+          vec4 tex = texture2D(uMap, vUv);
+          float edgeFade = smoothstep(0.0, 0.22, vUv.y) * smoothstep(1.0, 0.68, vUv.y);
+          gl_FragColor = vec4(tex.rgb, edgeFade * 0.82);
+        }
+      `,
+      side: THREE.BackSide, transparent: true, depthWrite: false, fog: false,
     });
     const vistaCyl = new THREE.Mesh(new THREE.CylinderGeometry(vistaRadius, vistaRadius, 240, 48, 1, true), vistaMat);
     vistaCyl.position.y = 62;
