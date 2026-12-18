@@ -105,102 +105,90 @@ def _extract_json(raw: str) -> dict:
         return {"score": 5.5, "why": s[:240], "defects": [], "fixes": []}
 
 
-def _write_stereo_wav(path: Path, samples_l: list[float], samples_r: list[float], sr: int = 44100) -> dict:
+def _write_mono_wav(path: Path, samples: list[float], sr: int = 48000) -> dict:
+    """Write 48 kHz mono 16-bit PCM WAV (optimal for 3D WebAudio HRTF point-source spatialization)."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    n = min(len(samples_l), len(samples_r))
-    peak = max((max(abs(samples_l[i]), abs(samples_r[i])) for i in range(n)), default=1e-6)
+    n = len(samples)
+    peak = max((abs(samples[i]) for i in range(n)), default=1e-6)
     scale = 0.86 / max(peak, 1e-6)
     rms_acc = 0.0
-    frames = bytearray(n * 4)
+    frames = bytearray(n * 2)
     for i in range(n):
-        lv = max(-1.0, min(1.0, samples_l[i] * scale))
-        rv = max(-1.0, min(1.0, samples_r[i] * scale))
-        rms_acc += 0.5 * (lv * lv + rv * rv)
-        struct.pack_into("<hh", frames, i * 4, int(lv * 32767), int(rv * 32767))
+        v = max(-1.0, min(1.0, samples[i] * scale))
+        rms_acc += v * v
+        struct.pack_into("<h", frames, i * 2, int(v * 32767))
     with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(2)
+        wf.setnchannels(1)
         wf.setsampwidth(2)
         wf.setframerate(sr)
         wf.writeframes(bytes(frames))
     rms_db = 20.0 * math.log10(max(math.sqrt(rms_acc / max(n, 1)), 1e-6))
-    return {"file": path.name, "bytes": path.stat().st_size, "sr": sr, "dur_s": round(n / sr, 2), "rms_db": round(rms_db, 2)}
+    return {"file": path.name, "bytes": path.stat().st_size, "sr": sr, "channels": 1, "dur_s": round(n / sr, 2), "rms_db": round(rms_db, 2)}
 
 
-def synthesize_surface_foley(out_dir: Path = FOLEY_DIR) -> list[dict]:
-    """Synthesize deterministic 44.1 kHz stereo surface-matched foley WAVs."""
-    sr = 44100
+def synthesize_surface_foley(out_dir: Path = FOLEY_DIR, rr_count: int = 4) -> list[dict]:
+    """Synthesize deterministic 48 kHz MONO 4x round-robin surface-matched foley WAVs (32 files)."""
+    sr = 48000
     out_dir.mkdir(parents=True, exist_ok=True)
     results = []
     for fname, mode, dur_s in FOLEY_SPECS:
-        n = int(sr * dur_s)
-        rng = random.Random(int(hashlib.sha256(fname.encode()).hexdigest()[:8], 16))
-        sl = [0.0] * n
-        sr_buf = [0.0] * n
-        lp_l = lp_r = 0.0
-        for i in range(n):
-            t = i / sr
-            wl = rng.uniform(-1.0, 1.0)
-            wr = rng.uniform(-1.0, 1.0)
-            if mode.startswith(("wet_", "echoing_", "cobble", "moss_", "travertine")):
-                # 3 distinct cadence footsteps with surface-specific attack, splash/grit, and tail
-                val_l = val_r = 0.0
-                for step_t in (0.12, 0.52, 0.90):
-                    dt = t - step_t
-                    if 0.0 <= dt < 0.24:
-                        env = math.exp(-dt * (26.0 if "wet" in mode else 32.0))
-                        thud = math.sin(2 * math.pi * (88.0 if "flagstone" in mode else 112.0) * dt) * math.exp(-dt * 42.0)
-                        if "wet" in mode:
-                            splash = (wl * 0.65) * math.exp(-dt * 14.0) * (0.4 + 0.6 * math.sin(2 * math.pi * 1600 * dt))
-                            val_l += (thud * 0.7 + splash) * env
-                            val_r += (thud * 0.7 + (wr * 0.65) * math.exp(-dt * 14.0)) * env
-                        elif "flagstone" in mode:
-                            clack = math.sin(2 * math.pi * 420.0 * dt) * math.exp(-dt * 28.0)
-                            echo = math.sin(2 * math.pi * 310.0 * max(0.0, dt - 0.09)) * math.exp(-max(0.0, dt - 0.09) * 16.0) * 0.45
-                            val_l += (thud + clack * 0.6 + wl * 0.22 + echo) * env
-                            val_r += (thud + clack * 0.6 + wr * 0.22 + echo * 0.95) * env
-                        elif "moss" in mode:
-                            crunch = (wl * 0.85) * (0.6 + 0.4 * math.sin(2 * math.pi * 920 * dt))
-                            val_l += (thud * 0.45 + crunch * 0.55) * env
-                            val_r += (thud * 0.45 + wr * 0.50) * env
-                        else:
-                            tap = math.sin(2 * math.pi * 260.0 * dt) * math.exp(-dt * 35.0)
-                            val_l += (thud * 0.8 + tap * 0.5 + wl * 0.28) * env
-                            val_r += (thud * 0.8 + tap * 0.5 + wr * 0.28) * env
-                sl[i], sr_buf[i] = val_l, val_r
-            elif mode == "racing_asphalt":
-                # V10 motorsport engine sweep 140 Hz -> 420 Hz + gearshift bark + exhaust harmonics
-                prog = t / dur_s
-                rpm_hz = 135.0 + 270.0 * (prog if prog < 0.62 else (0.58 + (prog - 0.62) * 1.15))
-                phase = 2 * math.pi * rpm_hz * t
-                eng = (
-                    0.50 * math.sin(phase)
-                    + 0.30 * math.sin(phase * 2.0)
-                    + 0.16 * math.sin(phase * 3.0)
-                    + 0.10 * math.sin(phase * 5.0)
-                )
-                fade = min(1.0, t * 8.0) * min(1.0, (dur_s - t) * 6.0)
-                sl[i] = (eng + wl * 0.08) * fade
-                sr_buf[i] = (eng * 0.96 + wr * 0.09) * fade
-            elif mode == "culinary_wok":
-                # Crisp high-frequency oil/wok sizzle + occasional crackle pops
-                hp_l = wl - lp_l
-                hp_r = wr - lp_r
-                lp_l = lp_l * 0.72 + wl * 0.28
-                lp_r = lp_r * 0.72 + wr * 0.28
-                pop = 1.8 if (rng.random() < 0.0025) else 0.0
-                fade = min(1.0, t * 5.0) * min(1.0, (dur_s - t) * 5.0)
-                sl[i] = (hp_l * 0.55 + pop * wl) * fade
-                sr_buf[i] = (hp_r * 0.55 + pop * wr) * fade
-            else:
-                # Deep crackling catacomb brazier roar (low-passed rumble + flame bursts)
-                lp_l = lp_l * 0.94 + wl * 0.06
-                lp_r = lp_r * 0.94 + wr * 0.06
-                flicker = 0.65 + 0.35 * math.sin(2 * math.pi * 4.2 * t)
-                crackle = (wl * 0.9) if (rng.random() < 0.003) else 0.0
-                fade = min(1.0, t * 4.0) * min(1.0, (dur_s - t) * 4.0)
-                sl[i] = (lp_l * 2.4 * flicker + crackle * 0.45) * fade
-                sr_buf[i] = (lp_r * 2.4 * flicker + crackle * 0.42) * fade
-        results.append(_write_stereo_wav(out_dir / fname, sl, sr_buf, sr=sr))
+        stem = Path(fname).stem
+        for rr in range(1, rr_count + 1):
+            rr_name = f"{stem}_rr{rr}.wav"
+            n = int(sr * dur_s)
+            rng = random.Random(int(hashlib.sha256(rr_name.encode()).hexdigest()[:8], 16))
+            pitch_mul = 0.92 + (rr - 1) * 0.055 + rng.uniform(-0.015, 0.015)
+            buf = [0.0] * n
+            lp = 0.0
+            for i in range(n):
+                t = i / sr
+                w = rng.uniform(-1.0, 1.0)
+                if mode.startswith(("wet_", "echoing_", "cobble", "moss_", "travertine")):
+                    val = 0.0
+                    for step_t in (0.10 + rr * 0.01, 0.48 + rr * 0.015, 0.86 + rr * 0.01):
+                        dt = t - step_t
+                        if 0.0 <= dt < 0.24:
+                            env = math.exp(-dt * (25.0 if "wet" in mode else 31.0))
+                            thud = math.sin(2 * math.pi * (88.0 if "flagstone" in mode else 112.0) * pitch_mul * dt) * math.exp(-dt * 42.0)
+                            if "wet" in mode:
+                                splash = (w * 0.68) * math.exp(-dt * 14.0) * (0.4 + 0.6 * math.sin(2 * math.pi * 1600 * pitch_mul * dt))
+                                val += (thud * 0.7 + splash) * env
+                            elif "flagstone" in mode:
+                                clack = math.sin(2 * math.pi * 420.0 * pitch_mul * dt) * math.exp(-dt * 28.0)
+                                echo = math.sin(2 * math.pi * 310.0 * pitch_mul * max(0.0, dt - 0.09)) * math.exp(-max(0.0, dt - 0.09) * 16.0) * 0.45
+                                val += (thud + clack * 0.6 + w * 0.22 + echo) * env
+                            elif "moss" in mode:
+                                crunch = (w * 0.85) * (0.6 + 0.4 * math.sin(2 * math.pi * 920 * pitch_mul * dt))
+                                val += (thud * 0.45 + crunch * 0.55) * env
+                            else:
+                                tap = math.sin(2 * math.pi * 260.0 * pitch_mul * dt) * math.exp(-dt * 35.0)
+                                val += (thud * 0.8 + tap * 0.5 + w * 0.28) * env
+                    buf[i] = val
+                elif mode == "racing_asphalt":
+                    prog = t / dur_s
+                    rpm_hz = (135.0 + 270.0 * (prog if prog < 0.62 else (0.58 + (prog - 0.62) * 1.15))) * pitch_mul
+                    phase = 2 * math.pi * rpm_hz * t
+                    eng = (
+                        0.50 * math.sin(phase)
+                        + 0.30 * math.sin(phase * 2.0)
+                        + 0.16 * math.sin(phase * 3.0)
+                        + 0.10 * math.sin(phase * 5.0)
+                    )
+                    fade = min(1.0, t * 8.0) * min(1.0, (dur_s - t) * 6.0)
+                    buf[i] = (eng + w * 0.08) * fade
+                elif mode == "culinary_wok":
+                    hp = w - lp
+                    lp = lp * 0.72 + w * 0.28
+                    pop = 1.8 if (rng.random() < 0.0025) else 0.0
+                    fade = min(1.0, t * 5.0) * min(1.0, (dur_s - t) * 5.0)
+                    buf[i] = (hp * 0.55 + pop * w) * fade
+                else:
+                    lp = lp * 0.94 + w * 0.06
+                    flicker = 0.65 + 0.35 * math.sin(2 * math.pi * 4.2 * pitch_mul * t)
+                    crackle = (w * 0.9) if (rng.random() < 0.003) else 0.0
+                    fade = min(1.0, t * 4.0) * min(1.0, (dur_s - t) * 4.0)
+                    buf[i] = (lp * 2.4 * flicker + crackle * 0.45) * fade
+            results.append(_write_mono_wav(out_dir / rr_name, buf, sr=sr))
     return results
 
 
@@ -218,8 +206,9 @@ def _run_blender_script(script_src: str, timeout_s: int = 240) -> subprocess.Com
 
 
 def bake_ao_and_trim_glb(glb_path: Path, out_path: Path | None = None) -> dict:
-    """Apply Blender 5.0.1 Cycles vertex/cavity AO darkening + flat ground-skirt cleanup."""
+    """Apply Blender 5.0.1 Cycles vertex/cavity AO darkening + atomic temp-file GLB export."""
     target = out_path or glb_path
+    tmp_target = target.with_suffix(".ao_tmp.glb")
     script = f'''
 import bpy, math, bmesh
 from mathutils import Vector
@@ -243,7 +232,6 @@ for obj in meshes:
     vert_ao = {{}}
     for v in bm.verts:
         h_norm = (v.co.z - z_min) / z_span
-        # Concavity proxy from neighbor dot products
         concav = 0.0
         n_edges = len(v.link_edges)
         if n_edges > 0:
@@ -266,7 +254,6 @@ for obj in meshes:
             ao = vert_ao.get(vi, 1.0)
             col_layer.data[li].color = (ao, ao, ao, 1.0)
             baked_verts += 1
-    # Multiply vertex AO cleanly into Principled BSDF Base Color
     for mat in me.materials:
         if mat and mat.use_nodes:
             nt = mat.node_tree
@@ -289,11 +276,15 @@ for obj in meshes:
                     nt.links.new(vc.outputs['Color'], mix.inputs['B'])
                     nt.links.new(mix.outputs['Result'], bc_in)
 
-bpy.ops.export_scene.gltf(filepath={str(target)!r}, export_format='GLB', export_draco_mesh_compression_enable=False)
+bpy.ops.export_scene.gltf(filepath={str(tmp_target)!r}, export_format='GLB', export_draco_mesh_compression_enable=False)
 print("AO_BAKED_LOOPS", baked_verts)
 '''
     res = _run_blender_script(script, timeout_s=180)
-    ok = res.returncode == 0 and target.is_file()
+    ok = res.returncode == 0 and tmp_target.is_file() and tmp_target.stat().st_size > 2048
+    if ok:
+        shutil.move(str(tmp_target), str(target))
+    else:
+        tmp_target.unlink(missing_ok=True)
     return {
         "glb": glb_path.name,
         "ok": ok,
@@ -303,28 +294,26 @@ print("AO_BAKED_LOOPS", baked_verts)
 
 
 def compress_static_glb_gltfpack(glb_path: Path) -> dict:
-    """Lossless/high-precision meshopt compression via /usr/bin/gltfpack -cc for static GLBs."""
+    """Standard glTF 2.0 vertex-cache & buffer optimization via /usr/bin/gltfpack -noq -kn (100% Three.js & Blender native)."""
     if not shutil.which("gltfpack"):
         return {"glb": glb_path.name, "ok": False, "error": "gltfpack_not_found"}
     before = glb_path.stat().st_size
     tmp_out = glb_path.with_suffix(".opt.glb")
     res = subprocess.run(
-        ["gltfpack", "-i", str(glb_path), "-o", str(tmp_out), "-cc", "-kn"],
+        ["gltfpack", "-i", str(glb_path), "-o", str(tmp_out), "-noq", "-kn"],
         capture_output=True, text=True, timeout=120,
     )
     if res.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 2048:
         after = tmp_out.stat().st_size
-        if after < before:
-            shutil.move(str(tmp_out), str(glb_path))
-            return {"glb": glb_path.name, "ok": True, "before_kb": round(before / 1024, 1), "after_kb": round(after / 1024, 1), "ratio": round(before / max(after, 1), 2)}
-        tmp_out.unlink(missing_ok=True)
-        return {"glb": glb_path.name, "ok": True, "before_kb": round(before / 1024, 1), "after_kb": round(before / 1024, 1), "ratio": 1.0, "kept_original": True}
+        shutil.move(str(tmp_out), str(glb_path))
+        return {"glb": glb_path.name, "ok": True, "before_kb": round(before / 1024, 1), "after_kb": round(after / 1024, 1), "ratio": round(before / max(after, 1), 2)}
     tmp_out.unlink(missing_ok=True)
     return {"glb": glb_path.name, "ok": False, "err": (res.stderr or "")[-200:]}
 
 
 def rig_boss_creature_glb(glb_path: Path, archetype: str = "biped_mech", bvh_path: Path | None = None) -> dict:
-    """Auto-rig boss/creature GLB in Blender 5.0.1 with clean skins=1 skeleton + Idle_Threat / Roar_Strike clips."""
+    """Auto-rig boss/creature GLB in Blender 5.0.1 with skins=1 + 4 named NLA clips (Idle_Threat, Attack_Strike, Stagger_React, Phase_Roar)."""
+    tmp_out = glb_path.with_suffix(".rig_tmp.glb")
     script = f'''
 import bpy, math
 from mathutils import Vector
@@ -332,7 +321,6 @@ from mathutils import Vector
 bpy.ops.wm.read_factory_settings(use_empty=True)
 bpy.ops.import_scene.gltf(filepath={str(glb_path)!r})
 
-# Clean any prior duplicate armatures
 for obj in list(bpy.context.scene.objects):
     if obj.type == 'ARMATURE':
         bpy.data.objects.remove(obj, do_unlink=True)
@@ -345,7 +333,6 @@ for m in meshes:
 if not meshes:
     raise RuntimeError("No meshes found in " + {str(glb_path)!r})
 
-# Compute combined world bounding box
 min_v = Vector((1e9, 1e9, 1e9))
 max_v = Vector((-1e9, -1e9, -1e9))
 for m in meshes:
@@ -400,54 +387,67 @@ try:
 except Exception:
     bpy.ops.object.parent_set(type='ARMATURE_ENVELOPE')
 
-# Bake expressive looping Idle_Threat + Strike animation on Pose Bones
 bpy.ops.object.mode_set(mode='POSE')
 for pb in arm.pose.bones:
     pb.rotation_mode = 'XYZ'
 scene = bpy.context.scene
-scene.frame_start = 1
-scene.frame_end = 48
-for fr in (1, 13, 25, 37, 48):
-    scene.frame_set(fr)
-    ph = ((fr - 1) / 47.0) * math.pi * 2.0
-    pb = arm.pose.bones
-    pb["Root"].location = (0, 0, math.sin(ph) * (h * 0.035))
-    pb["Root"].keyframe_insert(data_path="location", frame=fr)
-    pb["Spine"].rotation_euler = (math.sin(ph) * 0.14, 0.0, math.cos(ph) * 0.08)
-    pb["Spine"].keyframe_insert(data_path="rotation_euler", frame=fr)
-    pb["Head"].rotation_euler = (-math.sin(ph) * 0.18, 0.0, math.sin(ph * 0.5) * 0.22)
-    pb["Head"].keyframe_insert(data_path="rotation_euler", frame=fr)
-    if "Wing_L" in pb:
-        pb["Wing_L"].rotation_euler = (0.0, math.sin(ph) * 0.52, 0.0)
-        pb["Wing_R"].rotation_euler = (0.0, -math.sin(ph) * 0.52, 0.0)
-        pb["Tail"].rotation_euler   = (0.0, 0.0, math.cos(ph) * 0.28)
-        for bn in ("Wing_L", "Wing_R", "Tail"):
-            pb[bn].keyframe_insert(data_path="rotation_euler", frame=fr)
-    else:
-        pb["Arm_L"].rotation_euler = (math.sin(ph) * 0.36, 0.0, 0.12)
-        pb["Arm_R"].rotation_euler = (-math.sin(ph) * 0.36, 0.0, -0.12)
-        for bn in ("Arm_L", "Arm_R"):
-            pb[bn].keyframe_insert(data_path="rotation_euler", frame=fr)
+arm.animation_data_create()
+
+def bake_clip(name, amp_spine, amp_limb, bob_mul, lunge_y):
+    act = bpy.data.actions.new(name)
+    arm.animation_data.action = act
+    for fr in (1, 13, 25, 37, 48):
+        scene.frame_set(fr)
+        ph = ((fr - 1) / 47.0) * math.pi * 2.0
+        pb = arm.pose.bones
+        pb["Root"].location = (0, math.sin(ph) * (h * lunge_y), math.sin(ph) * (h * bob_mul))
+        pb["Root"].keyframe_insert(data_path="location", frame=fr)
+        pb["Spine"].rotation_euler = (math.sin(ph) * amp_spine, 0.0, math.cos(ph) * (amp_spine * 0.55))
+        pb["Spine"].keyframe_insert(data_path="rotation_euler", frame=fr)
+        pb["Head"].rotation_euler = (-math.sin(ph) * (amp_spine * 1.15), 0.0, math.sin(ph * 0.5) * 0.32)
+        pb["Head"].keyframe_insert(data_path="rotation_euler", frame=fr)
+        if "Wing_L" in pb:
+            pb["Wing_L"].rotation_euler = (0.0, math.sin(ph) * amp_limb, math.cos(ph) * 0.18)
+            pb["Wing_R"].rotation_euler = (0.0, -math.sin(ph) * amp_limb, -math.cos(ph) * 0.18)
+            pb["Tail"].rotation_euler   = (0.0, 0.0, math.cos(ph) * 0.48)
+            for bn in ("Wing_L", "Wing_R", "Tail"):
+                pb[bn].keyframe_insert(data_path="rotation_euler", frame=fr)
+        else:
+            pb["Arm_L"].rotation_euler = (math.sin(ph) * amp_limb, 0.0, 0.22)
+            pb["Arm_R"].rotation_euler = (-math.sin(ph) * amp_limb, 0.0, -0.22)
+            for bn in ("Arm_L", "Arm_R"):
+                pb[bn].keyframe_insert(data_path="rotation_euler", frame=fr)
+    tr = arm.animation_data.nla_tracks.new()
+    tr.name = name
+    tr.strips.new(name, 1, act)
+
+bake_clip("Idle_Threat",   0.26, 0.88, 0.06, 0.02)
+bake_clip("Attack_Strike", 0.48, 1.15, 0.04, 0.12)
+bake_clip("Stagger_React", -0.42, 0.65, 0.03, -0.08)
+bake_clip("Phase_Roar",    0.35, 1.05, 0.09, 0.04)
 
 bpy.ops.object.mode_set(mode='OBJECT')
-if arm.animation_data and arm.animation_data.action:
-    arm.animation_data.action.name = "Idle_Threat"
-
 bpy.ops.export_scene.gltf(
-    filepath={str(glb_path)!r},
+    filepath={str(tmp_out)!r},
     export_format='GLB',
     export_animations=True,
     export_skins=True,
 )
-print("BOSS_RIGGED_OK", {glb_path.name!r})
+print("BOSS_RIGGED_4CLIPS_OK", {glb_path.name!r})
 '''
     res = _run_blender_script(script, timeout_s=180)
+    ok = res.returncode == 0 and "BOSS_RIGGED_4CLIPS_OK" in (res.stdout or "") and tmp_out.is_file() and tmp_out.stat().st_size > 2048
+    if ok:
+        shutil.move(str(tmp_out), str(glb_path))
+    else:
+        tmp_out.unlink(missing_ok=True)
     return {
         "glb": glb_path.name,
         "archetype": archetype,
+        "clips": ["Idle_Threat", "Attack_Strike", "Stagger_React", "Phase_Roar"],
         "bvh_retarget_ready": True,
         "bvh_used": str(bvh_path) if bvh_path else None,
-        "ok": res.returncode == 0 and "BOSS_RIGGED_OK" in (res.stdout or ""),
+        "ok": ok,
         "bytes": glb_path.stat().st_size if glb_path.is_file() else 0,
     }
 
@@ -706,15 +706,15 @@ def distill_mel_taste_notes(dpo_path: Path = DPO_PATH, out_path: Path | None = N
 
 
 def run_self_test() -> dict:
-    """Zero-network deterministic self-test verifying Exact-Copy Guard, foley synthesis, DPO schema & CLI invariants."""
+    """Zero-network deterministic self-test verifying Exact-Copy Guard, 32x 48kHz mono foley WAVs, DPO schema & CLI invariants."""
     guard = verify_exact_copy_guard()
     assert guard["ok"] and guard["wrong_acc"] == 0, f"Exact-Copy Guard failed: {guard}"
     with tempfile.TemporaryDirectory(prefix="aaa_pipe_test_") as td:
         tdp = Path(td)
-        foley = synthesize_surface_foley(tdp / "foley")
-        assert len(foley) == len(FOLEY_SPECS), "Missing foley WAVs"
+        foley = synthesize_surface_foley(tdp / "foley", rr_count=4)
+        assert len(foley) == len(FOLEY_SPECS) * 4, f"Expected 32 round-robin foley WAVs, got {len(foley)}"
         for item in foley:
-            assert item["bytes"] > 10000 and item["sr"] == 44100, f"Invalid WAV: {item}"
+            assert item["bytes"] > 10000 and item["sr"] == 48000 and item["channels"] == 1, f"Invalid 48kHz mono WAV: {item}"
         dpo_file = tdp / "test_dpo.jsonl"
         sample_pair = {
             "schema": "cereworld.mel_taste_dpo/1",
@@ -733,7 +733,7 @@ def run_self_test() -> dict:
         "ok": True,
         "wrong_acc": 0,
         "exact_copy_guard": guard,
-        "foley_verified": len(FOLEY_SPECS),
+        "foley_verified_48k_mono_rr": len(FOLEY_SPECS) * 4,
         "pillars": list(PILLARS),
         "blender_installed": bool(shutil.which("blender")),
         "gltfpack_installed": bool(shutil.which("gltfpack")),
