@@ -1627,8 +1627,13 @@ def run_stage0_contract_gate(
     x_pert[:, t_split:, :] = x_pert[:, t_split:, :] + 100.0
 
     with torch.no_grad():
-        y_clean = mod(x_clean)
-        y_pert = mod(x_pert)
+        try:
+            y_clean = mod(x_clean)
+            y_pert = mod(x_pert)
+        except Exception as exc:
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            return Stage0Result(False, f"forward_error:{type(exc).__name__}:{exc}", 1.0, 0.0, 0.0, kv_b, n_params, (time.perf_counter() - t0) * 1000.0)
 
     if tuple(y_clean.shape) != (2, seq_len, d_model):
         return Stage0Result(False, f"shape_mismatch:{tuple(y_clean.shape)}", 1.0, 0.0, 0.0, kv_b, n_params, (time.perf_counter() - t0) * 1000.0)
@@ -1642,7 +1647,10 @@ def run_stage0_contract_gate(
     # Effective rank check (catches representation collapse immediately)
     flat = y_clean.reshape(-1, d_model).float()
     flat = flat - flat.mean(dim=0, keepdim=True)
-    sv = torch.linalg.svdvals(flat)
+    try:
+        sv = torch.linalg.svdvals(flat)
+    except Exception as exc:
+        return Stage0Result(False, f"rank_error:{type(exc).__name__}:{exc}", leak, 0.0, 0.0, kv_b, n_params, (time.perf_counter() - t0) * 1000.0)
     p = sv / sv.sum().clamp(min=1e-8)
     ent = -(p * p.clamp(min=1e-12).log()).sum()
     eff_rank_ratio = float(torch.exp(ent).item() / max(1, min(flat.shape)))
@@ -1652,9 +1660,14 @@ def run_stage0_contract_gate(
     # Train-mode gradient flow check
     mod.train()
     x_tr = torch.randn(2, seq_len, d_model, device=device, requires_grad=True)
-    y_tr = mod(x_tr)
-    loss = y_tr.pow(2).mean()
-    loss.backward()
+    try:
+        y_tr = mod(x_tr)
+        loss = y_tr.pow(2).mean()
+        loss.backward()
+    except Exception as exc:
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        return Stage0Result(False, f"backward_error:{type(exc).__name__}:{exc}", leak, 0.0, eff_rank_ratio, kv_b, n_params, (time.perf_counter() - t0) * 1000.0)
     grad_sq = 0.0
     for param in mod.parameters():
         if param.grad is not None:
@@ -2261,32 +2274,38 @@ def run_evolution(
 
         # Stage 1: Fast screen (escalated d_model/steps/seq_len for saturated domains)
         s1_d_model, s1_steps, s1_seq_len = _escalate_for_domain(eval_domain)
-        if eval_domain == "llm":
-            s1 = eval_operator_llm(cls, device=device, d_model=s1_d_model, n_layers=2, steps=s1_steps, lr=3e-3, seq_len=s1_seq_len, seed=seed)
-            speed = s1["tok_per_s"]
-            cap = s1["ind_acc"]
-            iso = s1["iso_score"]
-        elif eval_domain == "world":
-            s1 = eval_operator_world(cls, device=device, d_model=s1_d_model, n_layers=2, steps=s1_steps, lr=3e-3, seq_len=s1_seq_len, seed=seed)
-            speed = s1["fps"]
-            cap = s1["ctrl_delta"]
-            iso = s1["iso_score"]
-        else:
-            s1 = eval_operator_rsi_domain(
-                eval_domain,
-                cls,
-                device=device,
-                d_model=s1_d_model,
-                n_layers=2,
-                steps=s1_steps,
-                lr=3e-3,
-                seed=seed,
-                sigreg_fn=compute_sigreg_loss,
-                prh_fn=eval_prh_alignment,
-            )
-            speed = s1["speed"]
-            cap = s1["capability"]
-            iso = s1["iso_score"]
+        try:
+            if eval_domain == "llm":
+                s1 = eval_operator_llm(cls, device=device, d_model=s1_d_model, n_layers=2, steps=s1_steps, lr=3e-3, seq_len=s1_seq_len, seed=seed)
+                speed = s1["tok_per_s"]
+                cap = s1["ind_acc"]
+                iso = s1["iso_score"]
+            elif eval_domain == "world":
+                s1 = eval_operator_world(cls, device=device, d_model=s1_d_model, n_layers=2, steps=s1_steps, lr=3e-3, seq_len=s1_seq_len, seed=seed)
+                speed = s1["fps"]
+                cap = s1["ctrl_delta"]
+                iso = s1["iso_score"]
+            else:
+                s1 = eval_operator_rsi_domain(
+                    eval_domain,
+                    cls,
+                    device=device,
+                    d_model=s1_d_model,
+                    n_layers=2,
+                    steps=s1_steps,
+                    lr=3e-3,
+                    seed=seed,
+                    sigreg_fn=compute_sigreg_loss,
+                    prh_fn=eval_prh_alignment,
+                )
+                speed = s1["speed"]
+                cap = s1["capability"]
+                iso = s1["iso_score"]
+        except Exception as exc:
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            all_records.append({"name": name, "sha256": sha[:12], "domain": eval_domain, "stage0_pass": True, "stage1_pass": False, "reason": f"stage1_error:{type(exc).__name__}:{exc}"})
+            return None
 
         metrics: Dict[str, Any] = {"stage0": asdict(s0), "stage1": s1}
         metrics["prh_align"] = s1.get('prh_align', 0.0)
@@ -2393,31 +2412,37 @@ def run_evolution(
     stage2_pool += unique_challengers
 
     for elite in stage2_pool:
-        cls, _ = compile_candidate_source(elite.source)
-        lr_grid = [1.5e-3, 3.0e-3, 4.5e-3]
-        best_s2: Optional[Dict[str, float]] = None
-        best_lr = lr_grid[0]
-        for lr in lr_grid:
-            if elite.domain == "llm":
-                r = eval_operator_llm(cls, device=device, d_model=128, n_layers=3, steps=steps_s2, lr=lr, seq_len=48, seed=seed)
-            elif elite.domain == "world":
-                r = eval_operator_world(cls, device=device, d_model=128, n_layers=3, steps=steps_s2, lr=lr, seq_len=24, seed=seed)
-            else:
-                r = eval_operator_rsi_domain(
-                    elite.domain,
-                    cls,
-                    device=device,
-                    d_model=128,
-                    n_layers=3,
-                    steps=steps_s2,
-                    lr=lr,
-                    seed=seed,
-                    sigreg_fn=compute_sigreg_loss,
-                    prh_fn=eval_prh_alignment,
-                )
-            if best_s2 is None or r["iso_score"] > best_s2["iso_score"]:
-                best_s2 = r
-                best_lr = lr
+        try:
+            cls, _ = compile_candidate_source(elite.source)
+            lr_grid = [1.5e-3, 3.0e-3, 4.5e-3]
+            best_s2: Optional[Dict[str, float]] = None
+            best_lr = lr_grid[0]
+            for lr in lr_grid:
+                if elite.domain == "llm":
+                    r = eval_operator_llm(cls, device=device, d_model=128, n_layers=3, steps=steps_s2, lr=lr, seq_len=48, seed=seed)
+                elif elite.domain == "world":
+                    r = eval_operator_world(cls, device=device, d_model=128, n_layers=3, steps=steps_s2, lr=lr, seq_len=24, seed=seed)
+                else:
+                    r = eval_operator_rsi_domain(
+                        elite.domain,
+                        cls,
+                        device=device,
+                        d_model=128,
+                        n_layers=3,
+                        steps=steps_s2,
+                        lr=lr,
+                        seed=seed,
+                        sigreg_fn=compute_sigreg_loss,
+                        prh_fn=eval_prh_alignment,
+                    )
+                if best_s2 is None or r["iso_score"] > best_s2["iso_score"]:
+                    best_s2 = r
+                    best_lr = lr
+        except Exception as exc:
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            elite.metrics["stage2_error"] = f"{type(exc).__name__}:{exc}"
+            continue
         if best_s2 is not None:
             elite.metrics["stage2_optbench"] = {"best_lr": best_lr, **best_s2}
             elite.stage_reached = 2
@@ -2482,39 +2507,45 @@ def run_evolution(
         s3_pool = _s3_pool
 
         for elite in s3_pool:
-            cls, _ = compile_candidate_source(elite.source)
-            lr = elite.metrics.get("stage2_optbench", {}).get("best_lr", 3.0e-3)
-            if elite.domain == "llm":
-                r_small = eval_operator_llm(cls, device=device, d_model=96, n_layers=2, steps=steps_s2, lr=lr, seq_len=48, seed=seed)
-                r_big = eval_operator_llm(cls, device=device, d_model=192, n_layers=4, steps=steps_s2, lr=lr, seq_len=64, seed=seed)
-                p1, p2 = max(1, r_small["params"]), max(2, r_big["params"])
-                l1, l2 = max(1e-4, r_small["val_bpb"]), max(1e-4, r_big["val_bpb"])
-                alpha = -(math.log(l2) - math.log(l1)) / max(1e-6, math.log(p2) - math.log(p1))
-                elite.metrics["stage3_scaling"] = {
-                    "bpb_small": r_small["val_bpb"],
-                    "bpb_big": r_big["val_bpb"],
-                    "ind_acc_big": r_big["ind_acc"],
-                    "tok_per_s_big": r_big["tok_per_s"],
-                    "alpha": round(alpha, 5),
-                }
-            elif elite.domain == "world":
-                r_big = eval_operator_world(cls, device=device, d_model=192, n_layers=4, steps=steps_s2, lr=lr, seq_len=32, seed=seed)
-                elite.metrics["stage3_world_scale"] = r_big
-            else:
-                r_big = eval_operator_rsi_domain(
-                    elite.domain,
-                    cls,
-                    device=device,
-                    d_model=192,
-                    n_layers=4,
-                    steps=steps_s2,
-                    lr=lr,
-                    seed=seed,
-                    sigreg_fn=compute_sigreg_loss,
-                    prh_fn=eval_prh_alignment,
-                )
-                elite.metrics[f"stage3_{elite.domain}_scale"] = r_big
-            elite.stage_reached = 3
+            try:
+                cls, _ = compile_candidate_source(elite.source)
+                lr = elite.metrics.get("stage2_optbench", {}).get("best_lr", 3.0e-3)
+                if elite.domain == "llm":
+                    r_small = eval_operator_llm(cls, device=device, d_model=96, n_layers=2, steps=steps_s2, lr=lr, seq_len=48, seed=seed)
+                    r_big = eval_operator_llm(cls, device=device, d_model=192, n_layers=4, steps=steps_s2, lr=lr, seq_len=64, seed=seed)
+                    p1, p2 = max(1, r_small["params"]), max(2, r_big["params"])
+                    l1, l2 = max(1e-4, r_small["val_bpb"]), max(1e-4, r_big["val_bpb"])
+                    alpha = -(math.log(l2) - math.log(l1)) / max(1e-6, math.log(p2) - math.log(p1))
+                    elite.metrics["stage3_scaling"] = {
+                        "bpb_small": r_small["val_bpb"],
+                        "bpb_big": r_big["val_bpb"],
+                        "ind_acc_big": r_big["ind_acc"],
+                        "tok_per_s_big": r_big["tok_per_s"],
+                        "alpha": round(alpha, 5),
+                    }
+                elif elite.domain == "world":
+                    r_big = eval_operator_world(cls, device=device, d_model=192, n_layers=4, steps=steps_s2, lr=lr, seq_len=32, seed=seed)
+                    elite.metrics["stage3_world_scale"] = r_big
+                else:
+                    r_big = eval_operator_rsi_domain(
+                        elite.domain,
+                        cls,
+                        device=device,
+                        d_model=192,
+                        n_layers=4,
+                        steps=steps_s2,
+                        lr=lr,
+                        seed=seed,
+                        sigreg_fn=compute_sigreg_loss,
+                        prh_fn=eval_prh_alignment,
+                    )
+                    elite.metrics[f"stage3_{elite.domain}_scale"] = r_big
+                elite.stage_reached = 3
+            except Exception as exc:
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+                elite.metrics["stage3_error"] = f"{type(exc).__name__}:{exc}"
+                continue
             # (C) Real telemetry evaluation for RSI sublayers
             if elite.domain in ("verifier", "router", "surrogate") and telemetry_dir is not None:
                 try:

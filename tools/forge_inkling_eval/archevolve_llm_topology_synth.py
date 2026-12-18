@@ -216,6 +216,21 @@ def verify_synthesized_candidate(
         if tuple(y128.shape) != (1, 16, 128) or not bool(torch.isfinite(y128).all()):
             return {"ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": round(leak_val, 6), "error": "failed_width_128_check"}
 
+        # Zero-VRAM meta-device check: catches hardcoded CPU tensors & unregistered tensor attributes
+        try:
+            mod_meta = op_cls(d_model=64, n_heads=4).to("meta").eval()
+            with torch.no_grad():
+                _ = mod_meta(torch.empty(2, 16, 64, device="meta"))
+        except NotImplementedError:
+            pass
+        except RuntimeError as exc:
+            if "device" in str(exc).lower():
+                return {
+                    "ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": round(leak_val, 6),
+                    "error": f"device_mismatch_meta: {exc} (create dynamic tensors with device=x.device and store learnable tensors directly as nn.Parameter/register_buffer)",
+                }
+            raise
+
         kv_b = int(mod.kv_bytes_per_token()) if hasattr(mod, "kv_bytes_per_token") else d_model * 2
         return {"ok": True, "wrong_acc": 0, "sha256": src_sha, "max_causal_leak": round(leak_val, 8), "kv_bytes_per_token": kv_b, "error": ""}
     except Exception as exc:
@@ -497,6 +512,36 @@ def run_self_test() -> dict[str, Any]:
     )
     v_leak = verify_synthesized_candidate(leaky_src)
     assert v_leak["ok"] is False and "causal_future_leak" in v_leak["error"], v_leak
+
+    cpu_tensor_src = (
+        "class CandidateOperator(TokenMixerContract):\n"
+        "    domain_mode = 'llm'\n"
+        "    is_causal = True\n"
+        "    def __init__(self, d_model: int, n_heads: int = 4):\n"
+        "        super().__init__(d_model, n_heads)\n"
+        "        self.proj = nn.Linear(d_model, d_model)\n"
+        "        self.bad_scale = -F.softplus(nn.Parameter(torch.zeros(d_model)))\n"
+        "    def forward(self, x: torch.Tensor) -> torch.Tensor:\n"
+        "        return x + self.proj(x) * self.bad_scale.view(1, 1, -1)\n"
+    )
+    v_dev = verify_synthesized_candidate(cpu_tensor_src)
+    assert v_dev["ok"] is False and "device_mismatch_meta" in v_dev["error"], v_dev
+
+    from archevolve_code import TokenMixerContract as _TMC, run_stage0_contract_gate  # type: ignore
+
+    class _CrashOp(_TMC):
+        def __init__(self, d_model: int = 64, n_heads: int = 4):
+            super().__init__(d_model, n_heads)
+            self.p = torch.nn.Linear(d_model, d_model)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            raise RuntimeError("simulated_device_mismatch")
+
+        def kv_bytes_per_token(self) -> int:
+            return int(self.d_model * 2)
+
+    s0_crash = run_stage0_contract_gate(_CrashOp, torch.device("cpu"))
+    assert s0_crash.passed is False and "forward_error" in s0_crash.reason, s0_crash
 
     # 2. Repair loop recovers from Round-1 leaky draft -> Round-2 verified causal topology
     good_src = (
