@@ -5952,12 +5952,12 @@ const _WAVE2_GLB_MOUNTS = {
     { kind: 'prop',     label: 'Waterfront Blitz Chess & Checkers', glb: 'sw_round_table_01.glb', pos: [ -6.5, 0,  -3.5], clip: null, targetHeight: 1.05, propId: 'tabletop-founders', propAction: 'Play', tabletopGame: 'chess', tabletopWorld: 'founders_campus', propDesc: 'Challenge Maya Chen or an open seat to Blitz Chess & Checkers.' },
   ],
   taste_arena: [
-    { kind: 'landmark',  label: 'Taste Arena Village Cottage',  glb: 'fantasy_village_cottage_3d.glb', pos: [-22,  0,  -16  ], clip: null,   targetHeight: 5.50 },
-    { kind: 'landmark',  label: 'Taste Arena Bazaar Stall',     glb: 'bazaar_stall_3d.glb',             pos: [ 22,  0,  -14  ], clip: null,   targetHeight: 4.50 },
-    { kind: 'landmark',  label: 'Taste Arena Observatory Tower', glb: 'observatory_tower_3d.glb',       pos: [  0,  0,  -34  ], clip: null,   targetHeight: 11.00 },
-    { kind: 'boss',      label: 'Taste Arena Cyber Mech Boss',  glb: 'cyber_mech_boss.glb',             pos: [ 18,  0,   12  ], clip: 'Idle', targetHeight: 3.40 },
-    { kind: 'npc',       label: 'Gallery Curator Hana',         glb: 'hana_keeper_npc.glb',             pos: [-14,  0,  -12  ], clip: 'Idle', targetHeight: 1.78 },
-    { kind: 'npc',       label: 'Gallery Curator Vance',        glb: 'detective_vance_npc.glb',         pos: [ 14,  0,  -12  ], clip: 'Idle', targetHeight: 1.78 },
+    { kind: 'landmark',  label: 'Taste Arena West Open-Fire Kitchen', glb: 'ta_grand_culinary_kitchen_3d.glb', pos: [-16,  0,  -14  ], clip: null,   targetHeight: 4.80 },
+    { kind: 'landmark',  label: 'Taste Arena Bazaar Stall',           glb: 'bazaar_stall_3d.glb',              pos: [ 22,  0,  -14  ], clip: null,   targetHeight: 4.50 },
+    { kind: 'landmark',  label: 'Taste Arena Grand Culinary Kitchen', glb: 'ta_grand_culinary_kitchen_3d.glb', pos: [  0,  0,  -24  ], clip: null,   targetHeight: 5.40 },
+    { kind: 'landmark',  label: 'Taste Arena Culinary Hearth',        glb: 'taste_arena_culinary_hearth.glb',  pos: [ 16,  0,  -14  ], clip: null,   targetHeight: 3.60 },
+    { kind: 'npc',       label: 'Gallery Curator Hana',               glb: 'hana_keeper_npc.glb',              pos: [-14,  0,  -12  ], clip: 'Idle', targetHeight: 1.78 },
+    { kind: 'npc',       label: 'Gallery Curator Vance',              glb: 'detective_vance_npc.glb',          pos: [ 14,  0,  -12  ], clip: 'Idle', targetHeight: 1.78 },
   ],
 };
 
@@ -6259,13 +6259,13 @@ const _SCULPTED_ARCH_KITS = {
     { glb: 'neon_cyber_clinic_3d.glb', placements: [
         { pos: [9.5, 0, -10.5], h: 8.0, rotY: -0.35 }, { pos: [-10.5, 0, -21.0], h: 7.8, rotY: 0.45 }, { pos: [22, 0, 8], h: 5.8, rotY: -1.4 }, { pos: [-8, 0, 20], h: 5.5, rotY: 0.5 },
       ], taxCategory: 'enterable_interiors' },
-    // neon_megatower_3d — 16 monumental skyline towers ringed at R=44..72
-    { glb: 'neon_megatower_3d.glb', placements: (function(){
+    // Wave 22: nh_cyber_lowrise_block_3d — 16 multi-material cyberpunk mid-rise shophouses ringed at R=34..55 (breaks needle-spire cloning!)
+    { glb: 'nh_cyber_lowrise_block_3d.glb', placements: (function(){
         const arr = []; const n = 16;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.15;
-          const r = 44 + (i % 4) * 9;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 28 + (i % 5) * 6, rotY: a + Math.PI });
+          const r = 34 + (i % 4) * 7;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 13 + (i % 4) * 3.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
@@ -6317,15 +6317,15 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // Wave 6: ornate_chest_3d — 30 interactive treasure chests (spawn-safe, r>=16)
-    { glb: 'ornate_chest_3d.glb', placements: (function(){
+    // Wave 22: nh_street_kiosk_clutter_3d — 30 multi-material holographic street kiosks & bollards (replaces medieval chests!)
+    { glb: 'nh_street_kiosk_clutter_3d.glb', placements: (function(){
         const arr = []; const n = 30;
         for (let i = 0; i < n; i++) {
           let a = (Math.PI * 2 / n) * i + 0.2;
-          const r = 16 + (i % 5) * 7;
+          const r = 13 + (i % 5) * 5.5;
           let px = Math.cos(a)*r, pz = Math.sin(a)*r;
           if (pz > 4 && Math.abs(px) < 6.5) { a += 0.5; px = Math.cos(a)*r; pz = Math.sin(a)*r; }
-          arr.push({ pos: [px, 0, pz], h: 1.05, rotY: a + Math.PI });
+          arr.push({ pos: [px, 0, pz], h: 2.8, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'interactive_props' },
@@ -6379,13 +6379,13 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // Wave 6F: ornate_chest_3d — 7 more outer treasure chests (r=24..40, spawn-safe)
-    { glb: 'ornate_chest_3d.glb', placements: (function(){
+    // Wave 22: nh_street_kiosk_clutter_3d — 7 more outer cyberpunk street kiosks (replaces chests!)
+    { glb: 'nh_street_kiosk_clutter_3d.glb', placements: (function(){
         const arr = []; const n = 7;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 2.7;
           const r = 24 + (i % 5) * 4;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 1.05, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 2.8, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'interactive_props' },
@@ -6399,8 +6399,8 @@ const _SCULPTED_ARCH_KITS = {
     { glb: 'zen_torii_gate_3d.glb', placements: [
         { pos: [0, 0, -11.5], h: 6.5 }, { pos: [-18, 0, 8], h: 5.8, rotY: 1.2 }, { pos: [16, 0, -6], h: 5.5, rotY: -0.8 }, { pos: [0, 0, 18], h: 5.5, rotY: 3.14 },
       ], taxCategory: 'transit_infra', walkable: true },
-    // zen_machiya_teahouse_3d — 6 Kyoto machiya tea pavilions (outside koi pond rim R >= 12.6m)
-    { glb: 'zen_machiya_teahouse_3d.glb', placements: (function(){
+    // Wave 22: zs_hinoki_teahouse_3d — 6 multi-material Kyoto hinoki & shoji tea pavilions (outside koi pond rim R >= 12.6m)
+    { glb: 'zs_hinoki_teahouse_3d.glb', placements: (function(){
         const arr = []; const n = 6;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.3;
@@ -6541,13 +6541,13 @@ const _SCULPTED_ARCH_KITS = {
       })(), taxCategory: 'vehicles_mounts' },
   ],
   sunset_speedway: [
-    // speedway_start_gantry_3d — Start/Finish + 2 sector arches (shifted past Pit Straight chase-cam!)
-    { glb: 'speedway_start_gantry_3d.glb', placements: [
-        { pos: [0, 0, -76], h: 9.0 }, { pos: [-30, 0, 0], h: 8.0, rotY: 1.57 }, { pos: [30, 0, 12], h: 8.0, rotY: 1.57 },
+    // Wave 22: ss_fia_carbon_gantry_3d — crisp multi-material FIA carbon timing gantries (shifted past Pit Straight chase-cam!)
+    { glb: 'ss_fia_carbon_gantry_3d.glb', placements: [
+        { pos: [0, 0, -76], h: 9.2 }, { pos: [-30, 0, 0], h: 8.4, rotY: 1.57 }, { pos: [30, 0, 12], h: 8.4, rotY: 1.57 },
       ], taxCategory: 'transit_infra', walkable: true },
-    // speedway_pit_garage_3d — 4 pit garages
-    { glb: 'speedway_pit_garage_3d.glb', placements: [
-        { pos: [20, 0, -14], h: 6.2 }, { pos: [26, 0, -14], h: 6.2 }, { pos: [32, 0, -14], h: 6.2 }, { pos: [38, 0, -14], h: 6.2 },
+    // Wave 22: ss_coastal_pit_paddock_3d — 4 cantilevered glass/carbon F1 pit paddocks
+    { glb: 'ss_coastal_pit_paddock_3d.glb', placements: [
+        { pos: [20, 0, -14], h: 6.8 }, { pos: [28, 0, -14], h: 6.8 }, { pos: [36, 0, -14], h: 6.8 }, { pos: [44, 0, -14], h: 6.8 },
       ], taxCategory: 'enterable_interiors' },
     // speedway_grandstand_3d — 6 cantilevered racing grandstands
     { glb: 'speedway_grandstand_3d.glb', placements: (function(){
@@ -6574,23 +6574,23 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [14, 0, -18], h: 1.42, rotY: 0.3 }, { pos: [18, 0, -18], h: 1.42, rotY: -0.2 },
         { pos: [22, 0, -18], h: 1.42, rotY: 0.6 }, { pos: [26, 0, -18], h: 1.42, rotY: -0.5 },
       ], taxCategory: 'vehicles_mounts' },
-    // Wave 6: speedway_start_gantry_3d — expand from 3 to 10 outer-sector transit gantries
-    { glb: 'speedway_start_gantry_3d.glb', placements: (function(){
+    // Wave 22: ss_fia_carbon_gantry_3d — outer-sector FIA carbon transit gantries
+    { glb: 'ss_fia_carbon_gantry_3d.glb', placements: (function(){
         const arr = []; const n = 7;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.4;
           const r = 85 + (i % 4) * 18;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 8.5, rotY: a });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 8.8, rotY: a });
         }
         return arr;
       })(), taxCategory: 'transit_infra', walkable: true },
-    // Wave 6: speedway_pit_garage_3d — expand from 4 to 8 enterable interiors
-    { glb: 'speedway_pit_garage_3d.glb', placements: (function(){
+    // Wave 22: ss_coastal_pit_paddock_3d — 4 cantilevered F1 paddock hospitality buildings
+    { glb: 'ss_coastal_pit_paddock_3d.glb', placements: (function(){
         const arr = []; const n = 4;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 1.2;
-          const r = 28 + (i % 3) * 6;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 6.2, rotY: a + Math.PI });
+          const r = 34 + (i % 3) * 8;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 6.8, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
@@ -6604,35 +6604,33 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'commercial_shops' },
-    // Wave 6: observatory_tower_3d — 18 modular towers
-    { glb: 'observatory_tower_3d.glb', placements: (function(){
+    // Wave 22: speedway_grandstand_3d — 18 cantilevered spectator grandstands (replaces mismatched gold observatory domes!)
+    { glb: 'speedway_grandstand_3d.glb', placements: (function(){
         const arr = []; const n = 18;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.15;
-          const r = 40 + (i % 5) * 10;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 14.0 + (i % 4) * 2, rotY: a + Math.PI });
+          const r = 52 + (i % 5) * 12;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 10.5 + (i % 3) * 1.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
-    // Wave 6: cyber_vending_prop — 16 hero story props
-    { glb: 'cyber_vending_prop.glb', placements: (function(){
-        const arr = []; const n = 16;
+    // Wave 22: ss_coastal_pit_paddock_3d — 10 trackside marshal & hospitality bays (replaces cyber vending props!)
+    { glb: 'ss_coastal_pit_paddock_3d.glb', placements: (function(){
+        const arr = []; const n = 10;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.3;
-          const r = 22 + (i % 4) * 5;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 2.5, rotY: a + Math.PI });
+          const r = 44 + (i % 4) * 8;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 6.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // Wave 6: ornate_chest_3d — 28 interactive treasure chests (spawn-safe)
-    { glb: 'ornate_chest_3d.glb', placements: (function(){
+    // Wave 22: speedway_palm_tree_3d — 28 coastal fan palms (replaces medieval treasure chests!)
+    { glb: 'speedway_palm_tree_3d.glb', placements: (function(){
         const arr = []; const n = 28;
         for (let i = 0; i < n; i++) {
           let a = (Math.PI * 2 / n) * i + 0.5;
-          const r = 16 + (i % 5) * 7;
-          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
-          if (pz > 4 && Math.abs(px) < 6.5) { a += 0.5; px = Math.cos(a)*r; pz = Math.sin(a)*r; }
-          arr.push({ pos: [px, 0, pz], h: 1.05, rotY: a + Math.PI });
+          const r = 36 + (i % 5) * 10;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 10.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'interactive_props' },
@@ -6678,31 +6676,31 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // gothic_castle_keep — 3 monumental dark crypt citadels
-    { glb: 'gothic_castle_keep.glb', placements: (function(){
+    // Wave 22: sc_abyssal_cathedral_arch_3d — 3 monumental Gothic basalt cathedral nave bays
+    { glb: 'sc_abyssal_cathedral_arch_3d.glb', placements: (function(){
         const arr = []; const n = 3;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.5;
-          const r = 48 + i * 7;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 18.0, rotY: a + Math.PI });
+          const r = 46 + i * 7;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 13.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'landmarks' },
-    // Wave 5: 4 sculpted crypt shrines (enterable interiors) at R=36m
-    { glb: 'fantasy_village_cottage_3d.glb', placements: (function(){
+    // Wave 22: mod_trim_gothic_vault_bay — 4 sculpted vaulted crypt alcoves (replaces sunlit cottages!)
+    { glb: 'mod_trim_gothic_vault_bay.glb', placements: (function(){
         const arr = []; const n = 4;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.7;
-          arr.push({ pos: [Math.cos(a)*36, 0, Math.sin(a)*36], h: 5.8, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*36, 0, Math.sin(a)*36], h: 11.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
-    // Wave 5: 4 sculpted relic stalls (commercial shops) at R=26m
-    { glb: 'bazaar_stall_3d.glb', placements: (function(){
+    // Wave 22: catacomb_gothic_pillar_3d — 4 sculpted crypt colonnade shrines (replaces bazaar tents!)
+    { glb: 'catacomb_gothic_pillar_3d.glb', placements: (function(){
         const arr = []; const n = 4;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 1.1;
-          arr.push({ pos: [Math.cos(a)*26, 0, Math.sin(a)*26], h: 4.2, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*26, 0, Math.sin(a)*26], h: 10.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'commercial_shops' },
@@ -6710,33 +6708,33 @@ const _SCULPTED_ARCH_KITS = {
     { glb: 'cedar_river_skiff.glb', placements: [
         { pos: [-18, 0, -28], h: 1.35 }, { pos: [18, 0, -28], h: 1.35, rotY: Math.PI },
       ], taxCategory: 'vehicles_mounts' },
-    // Wave 6: gothic_castle_keep — expand from 3 to 5 landmarks
-    { glb: 'gothic_castle_keep.glb', placements: (function(){
+    // Wave 22: sc_abyssal_cathedral_arch_3d — outer crypt nave arches
+    { glb: 'sc_abyssal_cathedral_arch_3d.glb', placements: (function(){
         const arr = []; const n = 2;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 1.8;
           const r = 62 + i * 8;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 18.0, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 13.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'landmarks' },
-    // Wave 6: fantasy_village_cottage_3d — expand from 4 to 9 enterable interiors
-    { glb: 'fantasy_village_cottage_3d.glb', placements: (function(){
+    // Wave 22: mod_trim_gothic_vault_bay — outer vaulted crypt chambers
+    { glb: 'mod_trim_gothic_vault_bay.glb', placements: (function(){
         const arr = []; const n = 5;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 1.3;
           const r = 42 + (i % 3) * 6;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 5.8, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 11.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
-    // Wave 6: bazaar_stall_3d — expand from 4 to 9 commercial shops
-    { glb: 'bazaar_stall_3d.glb', placements: (function(){
+    // Wave 22: catacomb_gothic_pillar_3d — outer relic pillars
+    { glb: 'catacomb_gothic_pillar_3d.glb', placements: (function(){
         const arr = []; const n = 5;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 1.7;
           const r = 30 + (i % 3) * 5;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 4.2, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 10.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'commercial_shops' },
@@ -6782,23 +6780,23 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
-    // Wave 6F: bazaar_stall_3d — 3 more outer relic stalls (r=36..42, spawn-safe)
-    { glb: 'bazaar_stall_3d.glb', placements: (function(){
+    // Wave 22: catacomb_gothic_pillar_3d — outer relic shrines (replaces bazaar stalls!)
+    { glb: 'catacomb_gothic_pillar_3d.glb', placements: (function(){
         const arr = []; const n = 3;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 2.0;
           const r = 36 + i * 3;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 4.2, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 10.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'commercial_shops' },
-    // Wave 6F: fantasy_village_cottage_3d — 3 more outer crypt cottages (r=46..54, spawn-safe)
-    { glb: 'fantasy_village_cottage_3d.glb', placements: (function(){
+    // Wave 22: mod_trim_gothic_vault_bay — outer crypt chambers (replaces village cottages!)
+    { glb: 'mod_trim_gothic_vault_bay.glb', placements: (function(){
         const arr = []; const n = 3;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 2.6;
           const r = 46 + i * 4;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 5.8, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 11.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
@@ -6842,13 +6840,13 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
-    // fantasy_village_cottage_3d — 8 half-timbered medieval cottages
-    { glb: 'fantasy_village_cottage_3d.glb', placements: (function(){
+    // Wave 22: ag_stone_guildhall_3d — 8 multi-material alpine half-timbered stone guildhalls
+    { glb: 'ag_stone_guildhall_3d.glb', placements: (function(){
         const arr = []; const n = 8;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.6;
-          const r = 16 + (i % 3) * 6;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 6.0, rotY: a + Math.PI });
+          const r = 18 + (i % 3) * 6;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 8.8, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
@@ -6986,33 +6984,33 @@ const _SCULPTED_ARCH_KITS = {
       })(), taxCategory: 'vehicles_mounts' },
   ],
   taste_arena: [
-    // Hero Culinary Citadel & Arrival Framing FIRST so they load in <300ms before perimeter rings
-    { glb: 'gothic_castle_keep.glb', placements: [
-        { pos: [0, 0, -56], h: 21.0, rotY: 0.0 },
-        { pos: [-34, 0, -48], h: 18.5, rotY: 0.35 },
-        { pos: [34, 0, -48], h: 18.5, rotY: -0.35 },
+    // Wave 22: 100% Cohesive Mediterranean Culinary Colosseum (ZERO medieval castles, pagodas, or sports cars!)
+    { glb: 'mod_trim_stone_wall_arch.glb', placements: [
+        { pos: [0, 0, -56], h: 11.5, rotY: 0.0 },
+        { pos: [-34, 0, -48], h: 11.0, rotY: 0.35 },
+        { pos: [34, 0, -48], h: 11.0, rotY: -0.35 },
       ], taxCategory: 'landmarks' },
     { glb: 'fantasy_stone_arch_3d.glb', placements: [
         { pos: [0, 0, -14.5], h: 8.2, rotY: 0.0 },
       ], taxCategory: 'landmarks', walkable: true },
-    { glb: 'zen_pagoda_shrine_3d.glb', placements: [
-        { pos: [0, 0, -24.5], h: 13.0, rotY: 0.0 },
+    { glb: 'ta_grand_culinary_kitchen_3d.glb', placements: [
+        { pos: [0, 0, -24.5], h: 5.2, rotY: 0.0 },
       ], taxCategory: 'landmarks' },
-    { glb: 'fantasy_village_cottage_3d.glb', placements: [
-        { pos: [-14, 0, -18], h: 7.2, rotY: 0.4 },
-        { pos: [14, 0, -18], h: 7.2, rotY: -0.4 },
-        { pos: [-20, 0, -11], h: 6.8, rotY: 0.65 },
-        { pos: [20, 0, -11], h: 6.8, rotY: -0.65 },
+    { glb: 'ta_grand_culinary_kitchen_3d.glb', placements: [
+        { pos: [-14, 0, -18], h: 4.8, rotY: 0.4 },
+        { pos: [14, 0, -18], h: 4.8, rotY: -0.4 },
+        { pos: [-20, 0, -11], h: 4.8, rotY: 0.65 },
+        { pos: [20, 0, -11], h: 4.8, rotY: -0.65 },
       ], taxCategory: 'enterable_interiors' },
     { glb: 'bazaar_stall_3d.glb', placements: [
         { pos: [-10.5, 0, -9.5], h: 4.5, rotY: 0.45 },
         { pos: [10.5, 0, -9.5], h: 4.5, rotY: -0.45 },
       ], taxCategory: 'commercial_shops' },
-    { glb: 'zen_machiya_teahouse_3d.glb', placements: [
-        { pos: [-16, 0, -14], h: 6.2, rotY: 0.38 },
-        { pos: [16, 0, -14], h: 6.2, rotY: -0.38 },
+    { glb: 'ta_grand_culinary_kitchen_3d.glb', placements: [
+        { pos: [-16, 0, -14], h: 4.8, rotY: 0.38 },
+        { pos: [16, 0, -14], h: 4.8, rotY: -0.38 },
       ], taxCategory: 'enterable_interiors' },
-    { glb: 'zen_sakura_tree_3d.glb', placements: [
+    { glb: 'fantasy_oak_tree_3d.glb', placements: [
         { pos: [-13, 0, -22], h: 9.2, rotY: 0.2 },
         { pos: [13, 0, -22], h: 9.2, rotY: -0.5 },
         { pos: [-22, 0, -4], h: 9.2, rotY: 1.1 },
@@ -7033,12 +7031,12 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'transit_infra', walkable: true },
-    // fantasy_watchtower_3d — 4 perimeter towers at R=48
-    { glb: 'fantasy_watchtower_3d.glb', placements: (function(){
+    // mod_trim_stone_wall_arch — 4 Mediterranean perimeter colosseum arch bays at R=48
+    { glb: 'mod_trim_stone_wall_arch.glb', placements: (function(){
         const arr = [];
         for (let i = 0; i < 4; i++) {
           const a = (Math.PI * 2 / 4) * i + Math.PI / 4;
-          arr.push({ pos: [Math.cos(a)*48, 0, Math.sin(a)*48], h: 13.5, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*48, 0, Math.sin(a)*48], h: 9.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
@@ -7070,17 +7068,17 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // Wave 33C: 2 parked showcase vehicles moved off arrival grass to [±38,0,-46]
-    { glb: 'crimson_coupe_hero.glb', placements: [
-        { pos: [-38, 0, -46], h: 1.42, rotY: 0.4 }, { pos: [38, 0, -46], h: 1.42, rotY: -0.6 },
+    // Wave 22: 2 docked spice-canal cedar skiffs (replaces out-of-place sports cars!)
+    { glb: 'cedar_river_skiff.glb', placements: [
+        { pos: [-58, 0, -48], h: 1.6, rotY: 0.4 }, { pos: [58, 0, -48], h: 1.6, rotY: -0.6 },
       ], taxCategory: 'vehicles_mounts' },
-    // Wave 6: gothic_castle_keep — 4 landmarks
-    { glb: 'gothic_castle_keep.glb', placements: (function(){
+    // Wave 22: mod_trim_stone_wall_arch — 4 outer colosseum arch landmarks
+    { glb: 'mod_trim_stone_wall_arch.glb', placements: (function(){
         const arr = []; const n = 4;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.7;
           const r = 56 + i * 6;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 18.0, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 11.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'landmarks' },
@@ -7094,13 +7092,13 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'transit_infra', walkable: true },
-    // Wave 6: fantasy_watchtower_3d — expand from 4 to 14 modular towers
-    { glb: 'fantasy_watchtower_3d.glb', placements: (function(){
+    // Wave 22: mod_trim_stone_wall_arch — 10 perimeter amphitheater arch bays
+    { glb: 'mod_trim_stone_wall_arch.glb', placements: (function(){
         const arr = []; const n = 10;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.5;
-          const r = 38 + (i % 4) * 8;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 13.5 + (i % 3), rotY: a + Math.PI });
+          const r = 46 + (i % 4) * 6;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 9.5 + (i % 3), rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
@@ -7114,13 +7112,13 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'commercial_shops' },
-    // Wave 6: zen_machiya_teahouse_3d — 6 enterable interiors
-    { glb: 'zen_machiya_teahouse_3d.glb', placements: (function(){
+    // Wave 22: ta_grand_culinary_kitchen_3d — 6 tasting kitchens (replaces Japanese teahouses!)
+    { glb: 'ta_grand_culinary_kitchen_3d.glb', placements: (function(){
         const arr = []; const n = 6;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.6;
           const r = 30 + (i % 3) * 5;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 5.8, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 4.8, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
@@ -7134,7 +7132,7 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // Wave 6: ornate_chest_3d — 20 interactive treasure chests (spawn-safe)
+    // Wave 6: ornate_chest_3d — 20 interactive spice chests (spawn-safe)
     { glb: 'ornate_chest_3d.glb', placements: (function(){
         const arr = []; const n = 20;
         for (let i = 0; i < n; i++) {
@@ -7146,17 +7144,17 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'interactive_props' },
-    // Wave 6: crimson_coupe_hero — tucked cleanly behind outer perimeter arches (zero grass clutter)
-    { glb: 'crimson_coupe_hero.glb', placements: [
-        { pos: [-44, 0, -48], h: 1.42, rotY: 0.6 },
-        { pos: [44, 0, -48], h: 1.42, rotY: -0.6 },
+    // Wave 22: 2 outer Spice Canal cedar skiffs
+    { glb: 'cedar_river_skiff.glb', placements: [
+        { pos: [-62, 0, -52], h: 1.6, rotY: 0.6 },
+        { pos: [62, 0, -52], h: 1.6, rotY: -0.6 },
       ], taxCategory: 'vehicles_mounts' },
   ],
   founders_campus: [
-    { glb: 'sw_computing_wings_01.glb', placements: [
+    { glb: 'fc_modern_campus_tower_3d.glb', placements: [
         { pos: [0, 0, -56], h: 14.5, rotY: 0.0 },
-        { pos: [-34, 0, -46], h: 12.5, rotY: 0.35 },
-        { pos: [34, 0, -46], h: 12.5, rotY: -0.35 },
+        { pos: [-34, 0, -46], h: 13.0, rotY: 0.35 },
+        { pos: [34, 0, -46], h: 13.0, rotY: -0.35 },
       ], taxCategory: 'modular_towers' },
     { glb: 'sw_library_atrium_01.glb', placements: [
         { pos: [-17, 0, -22], h: 7.4, rotY: 0.35 },
@@ -7172,7 +7170,8 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [-30, 0, -22], h: 13.0, rotY: 0.8 },
         { pos: [30, 0, -22], h: 13.0, rotY: -0.8 },
       ], taxCategory: 'modular_towers' },
-    { glb: 'zen_machiya_teahouse_3d.glb', placements: [
+    // Wave 22: fc_modern_campus_tower_3d & fc_glass_pavilion_3d (replaces Japanese teahouses, bazaar tents, grandstands & gold domes!)
+    { glb: 'fc_glass_pavilion_3d.glb', placements: [
         { pos: [-16, 0, -10], h: 6.4, rotY: 0.42 },
         { pos: [16, 0, -10], h: 6.4, rotY: -0.42 },
       ], taxCategory: 'enterable_interiors' },
@@ -7182,19 +7181,19 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [-18, 0, 4], h: 8.8 },
         { pos: [18, 0, 4], h: 8.8 },
       ], taxCategory: 'landmarks' },
-    { glb: 'bazaar_stall_3d.glb', placements: [
-        { pos: [-14, 0, 6], h: 4.2 },
-        { pos: [14, 0, 6], h: 4.2 },
+    { glb: 'fc_glass_pavilion_3d.glb', placements: [
+        { pos: [-14, 0, 6], h: 5.4 },
+        { pos: [14, 0, 6], h: 5.4 },
       ], taxCategory: 'commercial_shops' },
     { glb: 'sw_gazebo_01.glb', placements: [
         { pos: [0, 0, -17], h: 8.2, rotY: 0.0 },
       ], taxCategory: 'transit_infra', walkable: true },
-    { glb: 'speedway_grandstand_3d.glb', placements: [
-        { pos: [-23, 0, 10], h: 7.0, rotY: 1.2 },
-        { pos: [23, 0, 10], h: 7.0, rotY: -1.2 },
+    { glb: 'fc_modern_campus_tower_3d.glb', placements: [
+        { pos: [-26, 0, 14], h: 11.5, rotY: 1.2 },
+        { pos: [26, 0, 14], h: 11.5, rotY: -1.2 },
       ], taxCategory: 'landmarks' },
-    { glb: 'observatory_tower_3d.glb', placements: [
-        { pos: [0, 0, -31], h: 14.5, rotY: 0.0 },
+    { glb: 'fc_modern_campus_tower_3d.glb', placements: [
+        { pos: [0, 0, -34], h: 14.0, rotY: 0.0 },
       ], taxCategory: 'landmarks' },
     { glb: 'speedway_palm_tree_3d.glb', placements: [
         { pos: [-15, 0, -18], h: 7.8, rotY: 0.2 },

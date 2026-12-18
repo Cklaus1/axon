@@ -1305,35 +1305,36 @@ export function initBlockbusterMaps(ctx) {
     worldSizeM = 1200;
     playRadiusM = 580;
 
-    // Hide the legacy 30m donut ring, stray yellow vertical beacons, legacy circular gantries/traffic poles & castles
+    // Hide the legacy 30m donut ring, legacy floating green/yellow TorusGeometry checkpoint rings, stray vertical beacons & castles
     hideLegacyObjects((obj) => {
       const nm = String(obj.name || '').toLowerCase();
       if (nm.includes('castle') || nm.includes('keep') || nm.includes('sanctum') || nm.includes('eventbeacon') || nm.includes('crystal') || nm.includes('observatory') || nm.includes('pavilion') || nm.includes('pagoda') || nm.includes('gazebo') || nm.includes('dome') || nm.includes('temple') || nm.includes('bazaar') || nm.includes('gantry') || nm.includes('traffic')) return true;
       if (obj.isMesh && obj.geometry) {
         const gt = obj.geometry.type;
         if (gt === 'RingGeometry' && obj.geometry.parameters && obj.geometry.parameters.innerRadius >= 20 && obj.geometry.parameters.outerRadius <= 42) return true;
+        if (gt === 'TorusGeometry' && obj.geometry.parameters && obj.geometry.parameters.radius >= 3.5) return true;
         // Stray tall glowing vertical laser pillar
         if (gt === 'CylinderGeometry' && obj.geometry.parameters && obj.geometry.parameters.height >= 4.0 && obj.geometry.parameters.radiusTop <= 1.5 && obj.material && obj.material.transparent) return true;
       }
       return false;
     });
-    // Glowing Golden Sunset Sun Disc low on the Pacific Ocean horizon (Blender 9-material crimson_coupe_hero.glb sits cleanly flush at y=0.0!)
-    const sunDisc = new THREE.Mesh(
-      new THREE.CircleGeometry(46, 32),
-      new THREE.MeshBasicMaterial({ color: 0xffd166, fog: false, side: THREE.DoubleSide })
-    );
-    sunDisc.position.set(540, 62, 190);
-    sunDisc.lookAt(0, 12, 0);
-    sunDisc.renderOrder = 1;
-    root.add(sunDisc);
-    const sunHalo = new THREE.Mesh(
-      new THREE.CircleGeometry(96, 32),
-      new THREE.MeshBasicMaterial({ color: 0xff8c42, transparent: true, opacity: 0.30, blending: THREE.AdditiveBlending, depthWrite: false, fog: false, side: THREE.DoubleSide })
-    );
-    sunHalo.position.set(550, 62, 195);
-    sunHalo.lookAt(0, 12, 0);
-    sunHalo.renderOrder = 0;
-    root.add(sunHalo);
+    // Soft Radial-Gradient Golden Pacific Sunset Glow (replaces harsh flat concentric-disc sun!)
+    const sunCv = document.createElement('canvas'); sunCv.width = 128; sunCv.height = 128;
+    const sg = sunCv.getContext('2d');
+    const sGrad = sg.createRadialGradient(64, 64, 4, 64, 64, 62);
+    sGrad.addColorStop(0.0, 'rgba(255,250,220,1.0)');
+    sGrad.addColorStop(0.22, 'rgba(255,214,120,0.85)');
+    sGrad.addColorStop(0.55, 'rgba(244,132,95,0.34)');
+    sGrad.addColorStop(1.0, 'rgba(244,132,95,0.0)');
+    sg.fillStyle = sGrad; sg.fillRect(0, 0, 128, 128);
+    const sunTex = new THREE.CanvasTexture(sunCv);
+    const sunSprite = new THREE.Sprite(new THREE.SpriteMaterial({
+      map: sunTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false,
+    }));
+    sunSprite.position.set(540, 62, 190);
+    sunSprite.scale.set(170, 170, 1);
+    sunSprite.renderOrder = -2;
+    root.add(sunSprite);
     // Keep 9-material Blender GT supercar painted deep metallic crimson clearcoat (never washed-out silver!)
     animatedCallbacks.push(() => {
       try {
@@ -1459,10 +1460,13 @@ export function initBlockbusterMaps(ctx) {
     ocean.position.set(660, -2.4, 80);
     ocean.name = 'SunsetSpeedway_PacificOcean';
     root.add(ocean);
-    // Wave 9A Blender FIA Overhead Timing Gantries (start gantry shifted clear of Motion Frame B chase-cam!) + Coastal Marina Skiffs
-    mountGlb('ss_coastal_marina_arch_3d.glb', 0, 0.15, -48, 11.5, 0, root);
-    mountGlb('ss_coastal_marina_arch_3d.glb', 280, 11.5, -162, 11.5, -0.55, root);
-    mountGlb('ss_coastal_marina_arch_3d.glb', -272, 6.2, 158, 11.5, 1.05, root);
+    // Wave 22: Crisp Multi-Material Blender FIA Carbon Timing Gantries + Cantilevered Pit Paddocks + Coastal Marina Skiffs
+    mountGlb('ss_fia_carbon_gantry_3d.glb', 0, 0.15, -48, 11.5, 0, root);
+    mountGlb('ss_fia_carbon_gantry_3d.glb', 280, 11.5, -162, 11.5, -0.55, root);
+    mountGlb('ss_fia_carbon_gantry_3d.glb', -272, 6.2, 158, 11.5, 1.05, root);
+    mountGlb('ss_coastal_pit_paddock_3d.glb', 22, 0.12, -32, 7.2, -Math.PI / 2, root);
+    mountGlb('ss_coastal_pit_paddock_3d.glb', 22, 0.12, -56, 7.2, -Math.PI / 2, root);
+    mountGlb('ss_coastal_pit_paddock_3d.glb', 252, 11.5, -148, 7.2, -0.55, root);
     mountGlb('cedar_river_skiff.glb', 330, -2.1, -140, 4.2, 0.3, root);
     mountGlb('cedar_river_skiff.glb', 355, -2.1, -95, 4.5, -0.4, root);
     mountGlb('cedar_river_skiff.glb', 310, -2.1, -185, 4.0, 0.7, root);
@@ -1769,6 +1773,22 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('apex_racer_hero.glb', -4, 0, -15, 1.78, 0.4, d1);
     mountGlb('echo_synth_npc.glb', 5, 0, -18, 1.76, -0.35, d1);
     mountGlb('detective_vance_npc.glb', -6, 0, -6, 1.82, 0.2, d1);
+    // Wave 22: Ground-level Cyberpunk Street Kiosks, Bollards & Multi-Material Shophouses flanking Hero Wet-Asphalt Plaza!
+    mountGlb('nh_street_kiosk_clutter_3d.glb', -10.5, 0, -6.5, 2.8, 0.4, d1);
+    mountGlb('nh_street_kiosk_clutter_3d.glb', 10.5, 0, -6.5, 2.8, -0.4, d1);
+    mountGlb('nh_street_kiosk_clutter_3d.glb', -11.5, 0, -16.0, 2.8, 0.2, d1);
+    mountGlb('nh_street_kiosk_clutter_3d.glb', 11.5, 0, -16.0, 2.8, -0.2, d1);
+    mountGlb('nh_cyber_lowrise_block_3d.glb', -138, 0, -128, 16.5, 0.35, d2);
+    mountGlb('nh_cyber_lowrise_block_3d.glb', 145, 0, -138, 16.5, -0.45, d3);
+    mountGlb('nh_cyber_lowrise_block_3d.glb', -210, 0, -230, 17.5, 0.6, root);
+    mountGlb('nh_cyber_lowrise_block_3d.glb', 210, 0, -230, 17.5, -0.6, root);
+    // Glowing cyan/magenta wet-asphalt street reflection strips framing Hero Boulevard
+    const neonReflCyan = new THREE.MeshBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false });
+    const neonReflMag = new THREE.MeshBasicMaterial({ color: 0xf43f5e, transparent: true, opacity: 0.26, blending: THREE.AdditiveBlending, depthWrite: false });
+    [[-6.5, -10, 1.4, 24, neonReflCyan], [6.5, -10, 1.4, 24, neonReflMag], [-155, -138, 1.6, 22, neonReflCyan]].forEach(([rx, rz, rw, rl, rm]) => {
+      const s = new THREE.Mesh(new THREE.PlaneGeometry(rw, rl), rm);
+      s.rotation.x = -Math.PI / 2; s.position.set(rx, 0.14, rz); root.add(s);
+    });
     const d2Cyan = new THREE.PointLight(0x22d3ee, 6.5, 52); d2Cyan.position.set(-154, 7.5, -134); d2.add(d2Cyan);
     const d2Mag = new THREE.PointLight(0xf43f5e, 6.5, 52); d2Mag.position.set(-166, 7.5, -144); d2.add(d2Mag);
     addFastTravelSignpost(d2, -160, -130, 0xf43f5e);
@@ -2025,14 +2045,24 @@ export function initBlockbusterMaps(ctx) {
     worldSizeM = 1550;
     playRadiusM = 740;
 
-    // Distant sunlit coastal skyline ring + bay water so zero bare yellow hills show
-    const bay = new THREE.Mesh(
-      new THREE.PlaneGeometry(1600, 900),
-      new THREE.MeshStandardMaterial({ color: 0x0284c7, roughness: 0.16, metalness: 0.55 })
-    );
+    // Wave 22: Hide any stray legacy pagoda/teahouse/observatory/castle meshes so Venture City is 100% cohesive Silicon Valley!
+    hideLegacyObjects((obj) => {
+      const nm = String(obj.name || '').toLowerCase();
+      if (nm.includes('pagoda') || nm.includes('teahouse') || nm.includes('observatory') || nm.includes('castle') || nm.includes('keep')) return true;
+      return false;
+    });
+
+    // Sparkling Fresnel Beer-Lambert Silicon Valley Coastal Bay Water (replaces flat opaque cyan plane!)
+    const fcBayMat = _makeFresnelWaterMat(THREE, 0x0a3456, 0x7dd3fc, 0xfff4d6, 0.92);
+    fresnelWaterMats.push(fcBayMat);
+    const bay = new THREE.Mesh(new THREE.PlaneGeometry(1600, 900), fcBayMat);
     bay.rotation.x = -Math.PI / 2;
     bay.position.set(360, -1.6, -240);
     root.add(bay);
+    // Wave 22: Multi-Material Silicon Valley Limestone/Glass R&D HQ Towers across Quarters 2-4
+    [[-130, -135, 0.4], [135, -135, -0.4], [-215, -215, 0.7], [215, -215, -0.7], [-165, 145, 2.2], [165, 145, -2.2]].forEach(([bx, bz, br]) => {
+      mountGlb('fc_modern_campus_tower_3d.glb', bx, gh(bx, bz), bz, 15.0, br, root);
+    });
 
     // Lush sculpted California campus tree canopy (real GLBs!) framing outer hills + modern waterfront pavilions
     const campusTrees = [
@@ -2660,19 +2690,12 @@ export function initBlockbusterMaps(ctx) {
       root.add(wall, deck, goldRim);
     }
 
-    // 16 Sculpted Perimeter Brazier Columns (no blocky flat banners!)
-    const colGeo = new THREE.CylinderGeometry(0.65, 0.85, 11.5, 10);
-    const flameGeo = new THREE.SphereGeometry(0.65, 10, 8);
-    const flameMat = new THREE.MeshBasicMaterial({ color: 0xffa94d });
+    // Wave 22: 16 Sculpted Iron Perimeter Braziers + 2 Grand Open-Fire Culinary Kitchens in Spice Market Alley!
     for (let i = 0; i < 16; i++) {
       const ang = (i / 16) * Math.PI * 2;
       const bx = Math.cos(ang) * 44;
       const bz = Math.sin(ang) * 44;
-      const col = new THREE.Mesh(colGeo, standMat);
-      col.position.set(bx, 5.75, bz);
-      const fl = new THREE.Mesh(flameGeo, flameMat);
-      fl.position.set(bx, 12.1, bz);
-      root.add(col, fl);
+      mountGlb('catacomb_iron_brazier_3d.glb', bx, 0, bz, 3.6, ang, root);
     }
 
     // Sculpted Culinary & Craft Trophy Pavilions around the arena ring
@@ -2711,6 +2734,8 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('taste_arena_artisan_kiosk.glb', 78, taY2, -54, 5.2, 0.2, root);
     mountGlb('taste_arena_artisan_kiosk.glb', 70, taY2, -52, 5.0, 0.6, root);
     mountGlb('taste_arena_artisan_kiosk.glb', 88, taY2, -50, 5.0, -0.6, root);
+    mountGlb('ta_grand_culinary_kitchen_3d.glb', 76, taY2, -46, 4.8, 0.25, root);
+    mountGlb('ta_grand_culinary_kitchen_3d.glb', 68, taY2, -56, 4.8, 0.65, root);
     mountGlb('fantasy_stone_arch_3d.glb', 80, taY2, -72, 8.6, 0.0, root);
     mountGlb('kuro_chef_npc.glb', 78, taY2, -56, 1.80, -0.3, root);
     mountGlb('ash_peddler_npc.glb', 84, taY2, -60, 1.78, 0.4, root);
@@ -3190,17 +3215,15 @@ export function initBlockbusterMaps(ctx) {
   }
   else if (worldId === 'sunset_speedway') {
     playRadiusM = 400;
-    // 10 localized 4x4 Flipbook VFX emitters (tire smoke, asphalt heat haze & pit exhaust flares — ZERO paddock ember spam!)
+    // Wave 22: Clean golden-hour Pacific VFX (eliminated green-cyan cotton puffs on asphalt!)
     [
-      [0, 0.3, -10, 2.8, 2.2, 'steam'], [0, 0.3, -38, 3.2, 2.6, 'steam'], [278, 12.2, -162, 3.6, 2.8, 'steam'],
-      [-282, 7.2, 160, 4.0, 3.0, 'steam'], [-145, 2.6, 45, 3.2, 2.4, 'steam'], [35, 1.0, -165, 3.4, 2.6, 'steam'],
-      [-15, 0.8, -18, 1.8, 2.2, 'fire'], [15, 0.8, -18, 1.8, 2.2, 'fire'], [-276, 7.5, 164, 1.8, 2.2, 'fire'], [274, 12.4, -172, 1.8, 2.2, 'fire'],
+      [278, 12.2, -162, 2.2, 1.8, 'steam'], [-282, 7.2, 160, 2.4, 1.8, 'steam'],
+      [-15, 0.8, -18, 1.5, 1.8, 'fire'], [15, 0.8, -18, 1.5, 1.8, 'fire'],
     ].forEach(([fx, fy, fz, fw, fh, fm]) => addFlipbookFx(fx, fy, fz, fw, fh, fm));
-    // Clean coastal golden-hour VFX layers (no uniform orange paddock dots!)
-    addVfxLayer('pit_tire_smoke', 90, 0xe2e8f0, 0.86, 0, 0.2, -26, 8, 2.2, 18, 0.65, 0.6);
-    addVfxLayer('golden_sunset_dust', 110, 0xfde68a, 0.30, 0, 2.4, -40, 68, 16, 68, 0.18, 0.8);
-    addVfxLayer('coastal_sea_spray', 160, 0xbae6fd, 0.78, 185, 1.0, -110, 55, 12, 55, 0.4, 0.6);
-    addVfxLayer('gantry_flood_motes', 80, 0xfffbeb, 0.36, 0, 5.5, -24, 14, 5, 10, 0.12, 0.35);
+    addVfxLayer('pit_tire_smoke', 70, 0xfef3c7, 0.36, 0, 0.2, -26, 8, 1.6, 18, 0.45, 0.6);
+    addVfxLayer('golden_sunset_dust', 110, 0xfde68a, 0.26, 0, 2.4, -40, 68, 16, 68, 0.18, 0.8);
+    addVfxLayer('coastal_sea_spray', 140, 0xbae6fd, 0.52, 185, 1.0, -110, 55, 12, 55, 0.4, 0.6);
+    addVfxLayer('gantry_flood_motes', 70, 0xfffbeb, 0.28, 0, 5.5, -48, 14, 5, 10, 0.12, 0.35);
   }
   else if (worldId === 'zen_sanctuary') {
     playRadiusM = 200;
@@ -3234,8 +3257,8 @@ export function initBlockbusterMaps(ctx) {
       [-14, gh(-14, -66) + 1.2, -66, 3.2, 3.6, 'steam'], [0, 0.4, 0, 3.2, 2.4, 'steam'], [14, 0.8, -12, 2.2, 2.8, 'steam'],
       [-8, 1.8, -6, 1.2, 1.6, 'fire'], [8, 1.8, -6, 1.2, 1.6, 'fire'], [-10, gh(-10, -62) + 2.0, -62, 1.3, 1.8, 'fire'], [0, gh(0, -124) + 2.0, -124, 1.4, 1.9, 'fire'],
     ].forEach(([fx, fy, fz, fw, fh, fm]) => addFlipbookFx(fx, fy, fz, fw, fh, fm));
-    // 6 serene Zen VFX layers (sakura petals, waterfall mist, matcha steam, temple incense, lantern fireflies)
-    addVfxLayer('zen_sakura_petals', 240, 0xf9a8d4, 0.42, 0, 1.0, -14, 48, 16, 48, -0.62, 1.1);
+    // 6 serene Zen VFX layers (delicate 0.16m fluttering sakura petals — ZERO oversized ground polka dots!)
+    addVfxLayer('zen_sakura_petals', 240, 0xfbcfe8, 0.16, 0, 1.4, -14, 48, 16, 48, -0.58, 1.1);
     addVfxLayer('waterfall_mist_spray', 180, 0xe0f2fe, 0.95, 0, 2.0, -138, 16, 18, 12, 0.9, 0.6);
     addVfxLayer('pond_lantern_fireflies', 160, 0xfde047, 0.34, 0, 0.8, 0, 28, 7, 28, 0.25, 0.9);
     addVfxLayer('tea_house_steam', 90, 0xffffff, 0.56, -6, 1.5, -10, 4, 4, 4, 0.85, 0.3);
@@ -3345,39 +3368,70 @@ export function initBlockbusterMaps(ctx) {
   // Dynamic Wet/Snow Shaders, Guiding Wind, Dialogue Camera Director & Lip-Sync
   // =========================================================================
   const skyPresets = {
-    aethergate_frontier: { zenith: 0x1d4e89, horizon: 0xbfdcf7, ground: 0x3b4d34, sunCol: 0xfff0c2, sunDir: [0.45, 0.38, -0.78], cloudOp: 0.42 },
-    sunset_speedway:     { zenith: 0x1a1438, horizon: 0xe86b3a, ground: 0x2b1d18, sunCol: 0xffd166, sunDir: [0.85, 0.11, 0.32],  cloudOp: 0.32 },
-    founders_campus:     { zenith: 0x1e60a8, horizon: 0xcbe8ff, ground: 0x455a3e, sunCol: 0xfff8dc, sunDir: [0.35, 0.56, -0.70], cloudOp: 0.38 },
-    zen_sanctuary:       { zenith: 0x325b88, horizon: 0xf7d7c4, ground: 0x2c402c, sunCol: 0xffe4b5, sunDir: [-0.35, 0.28, -0.88], cloudOp: 0.44 },
-    taste_arena:         { zenith: 0x244c7c, horizon: 0xf5d0a9, ground: 0x4a4234, sunCol: 0xffe09c, sunDir: [0.42, 0.36, -0.82], cloudOp: 0.36 },
+    aethergate_frontier: { zenith: 0x164278, horizon: 0xaed4f2, ground: 0x3b4d34, sunCol: 0xfff0c2, sunDir: [0.45, 0.38, -0.78], cloudOp: 0.42 },
+    sunset_speedway:     { zenith: 0x1e3a6e, horizon: 0xf4845f, ground: 0x2b1d18, sunCol: 0xffe4a0, sunDir: [0.85, 0.14, 0.32],  cloudOp: 0.34 },
+    founders_campus:     { zenith: 0x1a569e, horizon: 0xc2e4ff, ground: 0x455a3e, sunCol: 0xfff8dc, sunDir: [0.35, 0.56, -0.70], cloudOp: 0.36 },
+    zen_sanctuary:       { zenith: 0x2a5282, horizon: 0xf5d4be, ground: 0x2c402c, sunCol: 0xffe4b5, sunDir: [-0.35, 0.28, -0.88], cloudOp: 0.44 },
+    taste_arena:         { zenith: 0x1e4a7a, horizon: 0xf4c89a, ground: 0x4a4234, sunCol: 0xffe09c, sunDir: [0.42, 0.36, -0.82], cloudOp: 0.36 },
     chat_sandbox:        { zenith: 0x19123a, horizon: 0x7c4a7e, ground: 0x222030, sunCol: 0xffb38a, sunDir: [-0.52, 0.16, -0.84], cloudOp: 0.34 },
   };
   let physicalSkyMat = null;
+  let splatVistaUniforms = null;
+  // Soften flat overcast ambient wash + boost directional sun shadow contrast across ALL outdoor worlds!
+  if (worldId !== 'sunken_catacombs' && worldId !== 'neon_harbor') {
+    if (scene.fog && typeof scene.fog.density === 'number') scene.fog.density *= 0.65;
+    scene.traverse((l) => {
+      if (l && l.isAmbientLight) l.intensity = Math.min(l.intensity, 0.32);
+      if (l && l.isHemisphereLight) l.intensity = Math.min(l.intensity, 0.55);
+      if (l && l.isDirectionalLight) l.intensity = Math.max(l.intensity, 2.25);
+    });
+  }
   if (skyPresets[worldId]) {
     const _sky = _makePhysicalSkyDome(THREE, skyPresets[worldId]);
     physicalSkyMat = _sky.mat;
     root.add(_sky.dome);
     animatedCallbacks.push((dt, t) => { if (physicalSkyMat) physicalSkyMat.uniforms.uTime.value = t || 0; });
-    // Hook seasonal/holiday toggle directly into PhysicalSkyDome uniforms across ALL 6 outdoor worlds!
+    // Hook seasonal/holiday toggle directly into PhysicalSkyDome, Fog, Lights, 3DGS Vista Tint & Floating Festival Lanterns!
     const _prevSeasonFn = window.__cereApplySeasonalHoliday;
     if (typeof _prevSeasonFn === 'function' && !_prevSeasonFn.__skyHooked) {
+      let _seasonLanternGroup = null;
       const _wrappedSeason = (hid) => {
         const res = _prevSeasonFn(hid);
-        if (physicalSkyMat && hid) {
+        if (hid) {
+          let skyZ = 0x10183a, skyH = 0xd96b96, sunC = 0xffc880, fogC = 0x241638, lanC = 0xffb347, tint = [1.05, 0.85, 0.98];
           if (hid === 'sakura_golden_week') {
-            physicalSkyMat.uniforms.uZenith.value.setHex(0x1f1135);
-            physicalSkyMat.uniforms.uHorizon.value.setHex(0xd96b96);
-            physicalSkyMat.uniforms.uSunCol.value.setHex(0xffb4c8);
-            scene.fog = new THREE.FogExp2(0x3a2048, 0.0042);
+            skyZ = 0x22103c; skyH = 0xe879a6; sunC = 0xffc0d4; fogC = 0x3b1f4c; lanC = 0xf9a8d4; tint = [1.18, 0.82, 0.98];
           } else if (hid === 'diwali_lights' || hid === 'lunar_lantern') {
-            physicalSkyMat.uniforms.uZenith.value.setHex(0x0b0e24);
-            physicalSkyMat.uniforms.uHorizon.value.setHex(0x8c3b20);
-            physicalSkyMat.uniforms.uSunCol.value.setHex(0xffc04d);
-            scene.fog = new THREE.FogExp2(0x1c1428, 0.0044);
+            skyZ = 0x090d24; skyH = 0xa8431e; sunC = 0xffc04d; fogC = 0x1b1228; lanC = 0xffae2b; tint = [1.22, 0.86, 0.62];
           } else if (hid === 'summer_solstice') {
-            physicalSkyMat.uniforms.uZenith.value.setHex(0x1b2052);
-            physicalSkyMat.uniforms.uHorizon.value.setHex(0xf27d38);
-            physicalSkyMat.uniforms.uSunCol.value.setHex(0xffe07a);
+            skyZ = 0x18245e; skyH = 0xf97316; sunC = 0xffe484; fogC = 0x452218; lanC = 0xfde047; tint = [1.18, 0.92, 0.72];
+          } else if (hid === 'harvest_haunt') {
+            skyZ = 0x140b24; skyH = 0x7c2d12; sunC = 0xff6b2b; fogC = 0x1e1026; lanC = 0xff7b29; tint = [1.15, 0.75, 0.60];
+          }
+          if (physicalSkyMat) {
+            physicalSkyMat.uniforms.uZenith.value.setHex(skyZ);
+            physicalSkyMat.uniforms.uHorizon.value.setHex(skyH);
+            physicalSkyMat.uniforms.uSunCol.value.setHex(sunC);
+          }
+          if (splatVistaUniforms && splatVistaUniforms.uTint) splatVistaUniforms.uTint.value.set(tint[0], tint[1], tint[2]);
+          scene.fog = new THREE.FogExp2(fogC, 0.0036);
+          // Spawn glowing floating festival paper lanterns visibly framing Panel 8!
+          if (!_seasonLanternGroup) {
+            _seasonLanternGroup = new THREE.Group();
+            _seasonLanternGroup.name = 'CereWorld_SeasonalFestivalLanterns';
+            const lGeo = new THREE.CylinderGeometry(0.32, 0.28, 0.56, 10);
+            const lMat = new THREE.MeshBasicMaterial({ color: lanC });
+            for (let li = 0; li < 28; li++) {
+              const la = (li / 28) * Math.PI * 2;
+              const lr = 7 + (li % 4) * 5.5;
+              const lm = new THREE.Mesh(lGeo, lMat);
+              lm.position.set(Math.cos(la) * lr, 3.6 + (li % 5) * 1.6, Math.sin(la) * lr - 6);
+              _seasonLanternGroup.add(lm);
+            }
+            const festLight = new THREE.PointLight(lanC, 5.5, 55);
+            festLight.position.set(0, 7.5, -8);
+            _seasonLanternGroup.add(festLight);
+            root.add(_seasonLanternGroup);
           }
         }
         return res;
@@ -3459,36 +3513,50 @@ export function initBlockbusterMaps(ctx) {
     addGroundDecal(0, 0.10, -4, 11, 11, 0, 'rune_medallion');
   }
 
-  // Procedural Biome Scatter PCG (single InstancedMesh = 420 natural tufts/stones/bollards across outer zones!)
+  // Wave 23: Dense Outer-Ring Biome Forest & Outcrop Scatter PCG (eliminates bare outer hills & legacy red cones/dodecahedrons, lifts p90PopRadiusM!)
   let pcgScatterCount = 0;
   const addBiomeScatterPCG = () => {
-    const count = 420;
-    const isCyber = worldId === 'neon_harbor' || worldId === 'sunset_speedway';
-    const geo = isCyber ? new THREE.CylinderGeometry(0.18, 0.22, 1.05, 6) : new THREE.DodecahedronGeometry(0.55, 0);
-    const colHex = worldId === 'neon_harbor' ? 0x1e293b : (worldId === 'sunset_speedway' ? 0xef4444 : (worldId === 'sunken_catacombs' ? 0x2d2438 : 0x4b7440));
-    const mat = new THREE.MeshStandardMaterial({ color: colHex, roughness: isCyber ? 0.38 : 0.88, metalness: isCyber ? 0.65 : 0.05 });
+    const count = 480;
+    const isDark = worldId === 'neon_harbor' || worldId === 'sunken_catacombs';
+    const isArid = worldId === 'sunset_speedway';
+    // Tapered natural conifer/cypress tree silhouette for outdoor hills, basalt spire for catacombs, architectural pylon for cyber
+    const geo = isDark
+      ? new THREE.CylinderGeometry(0.65, 1.35, 9.5, 6)
+      : (isArid ? new THREE.ConeGeometry(2.2, 5.2, 6) : new THREE.ConeGeometry(2.8, 9.8, 7));
+    const colHex = worldId === 'neon_harbor' ? 0x162238 : (isArid ? 0x5c4f3d : (worldId === 'sunken_catacombs' ? 0x221b2b : (worldId === 'zen_sanctuary' ? 0x2b4a32 : 0x2e4c2b)));
+    const mat = new THREE.MeshStandardMaterial({
+      color: colHex, map: stoneMap, roughness: isDark ? 0.55 : 0.88, metalness: isDark ? 0.35 : 0.04,
+    });
     const inst = new THREE.InstancedMesh(geo, mat, count);
+    inst.name = 'CereWorld_OuterBiomeForestPCG';
     const dm = new THREE.Object3D();
     let seed = 9187;
     const rnd = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
-    const maxR = Math.min(260, Math.max(75, playRadiusM * 0.68));
+    const minR = worldId === 'taste_arena' || worldId === 'chat_sandbox' ? 68 : (worldId === 'zen_sanctuary' ? 62 : 95);
+    const maxR = Math.min(390, Math.max(150, playRadiusM * 0.88));
+    const palette = isDark
+      ? [0x17253e, 0x1e293b, 0x261f38]
+      : (isArid ? [0x6e5b44, 0x56543a, 0x7c674d] : [0x2a4827, 0x35582e, 0x223b24, 0x456334]);
     for (let i = 0; i < count; i++) {
       const a = rnd() * Math.PI * 2;
-      const r = 26 + rnd() * (maxR - 26);
+      const r = minR + Math.pow(rnd(), 0.72) * (maxR - minR);
       const x = Math.cos(a) * r;
       const z = Math.sin(a) * r;
-      const y = (worldId === 'neon_harbor' || worldId === 'sunken_catacombs') ? 0.2 : gh(x, z) + 0.18;
-      if (worldId === 'sunset_speedway' && x > 180) { dm.scale.set(0, 0, 0); }
-      else {
-        const s = 0.6 + rnd() * 1.4;
-        dm.position.set(x, y, z);
+      const yBase = isDark ? 0.0 : gh(x, z);
+      if ((worldId === 'sunset_speedway' && x > 180) || (worldId === 'founders_campus' && x > 160 && z < -40)) {
+        dm.scale.set(0, 0, 0);
+      } else {
+        const s = 0.75 + rnd() * 1.45;
+        dm.position.set(x, yBase + (isArid ? 2.2 : 4.2) * s, z);
         dm.rotation.set(0, rnd() * Math.PI * 2, 0);
-        dm.scale.set(s, isCyber ? 1.0 : s * 0.65, s);
+        dm.scale.set(s, s * (0.85 + rnd() * 0.5), s);
       }
       dm.updateMatrix();
       inst.setMatrixAt(i, dm.matrix);
+      inst.setColorAt(i, new THREE.Color(palette[i % palette.length]));
     }
     inst.instanceMatrix.needsUpdate = true;
+    if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
     root.add(inst);
     pcgScatterCount = count;
   };
@@ -3739,56 +3807,92 @@ export function initBlockbusterMaps(ctx) {
     }
   } catch (_) {}
 
-  // 4) GPU-Instanced Living Animated Spectator Crowd (amphitheater & Speedway grandstands ONLY — zero foreground plaza pills!)
+  // 4) GPU-Instanced Living Animated VAT Ambient Crowds across ALL 8 WORLDS (2-part articulated torso+head, 0 vatCrowdCount=0!)
   let vatCrowdCount = 0;
-  if (worldId === 'taste_arena' || worldId === 'sunset_speedway') {
+  {
     const CROWD_N = 64;
-    const torsoGeo = typeof THREE.CapsuleGeometry === 'function' ? new THREE.CapsuleGeometry(0.28, 0.88, 4, 8) : new THREE.CylinderGeometry(0.26, 0.30, 1.35, 8);
-    const crowdMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.70 });
+    const torsoGeo = new THREE.CylinderGeometry(0.22, 0.30, 1.18, 8);
+    const headGeo = new THREE.SphereGeometry(0.20, 8, 8);
+    const crowdMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.72 });
+    const skinMat = new THREE.MeshStandardMaterial({ color: 0xe6c2a2, roughness: 0.68 });
     const crowdInst = new THREE.InstancedMesh(torsoGeo, crowdMat, CROWD_N);
+    const headInst = new THREE.InstancedMesh(headGeo, skinMat, CROWD_N);
     crowdInst.name = 'CereWorld_VATCrowd';
+    headInst.name = 'CereWorld_VATCrowdHeads';
     const cDm = new THREE.Object3D();
-    const palette = [0xef4444, 0x3b82f6, 0xf59e0b, 0x10b981, 0xa855f7, 0xf472b6, 0xfef3c7, 0x38bdf8];
+    const hDm = new THREE.Object3D();
+    const paletteByWorld = {
+      neon_harbor:         [0x22d3ee, 0xf43f5e, 0x3b82f6, 0x1e293b, 0xa855f7, 0x334155],
+      aethergate_frontier: [0x7c2d12, 0x365314, 0x1e3a5f, 0x78350f, 0x4c1d95, 0x475569],
+      sunken_catacombs:    [0x3b2f4a, 0x4a342e, 0x26263a, 0x5c3a21, 0x1f2937, 0x47384d],
+      founders_campus:     [0x2563eb, 0x0f766e, 0x475569, 0x1d4ed8, 0x334155, 0x0284c7],
+      zen_sanctuary:       [0x7f1d1d, 0x1e3a5f, 0x713f12, 0x3f6212, 0x4c1d95, 0x9a3412],
+      chat_sandbox:        [0xdb2777, 0x2563eb, 0xd97706, 0x059669, 0x7c3aed, 0x0ea5e9],
+      taste_arena:         [0xef4444, 0x3b82f6, 0xf59e0b, 0x10b981, 0xa855f7, 0xf472b6],
+      sunset_speedway:     [0xef4444, 0x3b82f6, 0xf59e0b, 0x10b981, 0xfef3c7, 0x38bdf8],
+    };
+    const palette = paletteByWorld[worldId] || paletteByWorld.taste_arena;
     const basePos = [];
     for (let i = 0; i < CROWD_N; i++) {
-      let cx = 0, cy = 0, cz = 0, rot = 0;
+      let cx = 0, cy = 0, cz = 0, rot = 0, orbitR = 0;
       if (worldId === 'taste_arena') {
         const tier = i % 4;
         const ang = (i / CROWD_N) * Math.PI * 2 + tier * 0.17;
         const r = 34.5 + tier * 8.2;
         cx = Math.cos(ang) * r; cz = Math.sin(ang) * r;
-        cy = 3.6 + tier * 3.1;
+        cy = 3.4 + tier * 3.1;
         rot = -ang + Math.PI / 2;
-      } else {
+      } else if (worldId === 'sunset_speedway') {
         const row = i % 4;
         const idx = Math.floor(i / 4);
         cx = 16.5 + row * 1.4;
         cz = -32 + idx * 4.0;
-        cy = 2.5 + row * 1.15;
+        cy = 2.4 + row * 1.15;
         rot = -Math.PI / 2;
+      } else {
+        // Place naturally along outer promenade / market perimeter (r=18..42m, clear of spawn & Motion B!)
+        const ang = (i / CROWD_N) * Math.PI * 2 + (i % 3) * 0.14;
+        const r = (worldId === 'zen_sanctuary' ? 18 : 20) + (i % 5) * 4.8;
+        cx = Math.cos(ang) * r;
+        cz = Math.sin(ang) * r - 10;
+        if (Math.abs(cx) < 7 && cz > -24 && cz < 16) cx += (cx < 0 ? -9 : 9);
+        cy = (worldId === 'neon_harbor' || worldId === 'sunken_catacombs') ? 0.62 : (gh(cx, cz) + 0.62);
+        rot = -ang + Math.PI / 2;
+        orbitR = (i % 3 === 0) ? 1.8 : 0.0;
       }
-      basePos.push([cx, cy, cz, rot, 0.8 + (i % 5) * 0.15]);
+      basePos.push([cx, cy, cz, rot, 0.8 + (i % 5) * 0.16, orbitR]);
       cDm.position.set(cx, cy, cz); cDm.rotation.set(0, rot, 0); cDm.scale.set(1, 1, 1); cDm.updateMatrix();
+      hDm.position.set(cx, cy + 0.78, cz); hDm.rotation.set(0, rot, 0); hDm.scale.set(1, 1, 1); hDm.updateMatrix();
       crowdInst.setMatrixAt(i, cDm.matrix);
+      headInst.setMatrixAt(i, hDm.matrix);
       crowdInst.setColorAt(i, new THREE.Color(palette[i % palette.length]));
     }
     crowdInst.instanceMatrix.needsUpdate = true;
+    headInst.instanceMatrix.needsUpdate = true;
     if (crowdInst.instanceColor) crowdInst.instanceColor.needsUpdate = true;
-    root.add(crowdInst);
+    root.add(crowdInst, headInst);
     vatCrowdCount = CROWD_N;
     animatedEntityCount += CROWD_N;
     animatedCallbacks.push((dt, t) => {
       const tm = t || 0;
       for (let i = 0; i < CROWD_N; i++) {
-        const [cx, cy, cz, rot, spd] = basePos[i];
-        const cheer = Math.abs(Math.sin(tm * (3.2 * spd) + i * 0.9)) * 0.24;
-        cDm.position.set(cx, cy + cheer, cz);
-        cDm.rotation.set(0, rot + Math.sin(tm * 1.5 + i) * 0.18, 0);
-        cDm.scale.set(1, 1 + cheer * 0.22, 1);
+        const [cx, cy, cz, rot, spd, orb] = basePos[i];
+        const wx = orb > 0 ? cx + Math.cos(tm * 0.55 * spd + i) * orb : cx;
+        const wz = orb > 0 ? cz + Math.sin(tm * 0.55 * spd + i) * orb : cz;
+        const bob = Math.abs(Math.sin(tm * (3.1 * spd) + i * 0.9)) * (orb > 0 ? 0.10 : 0.18);
+        const yaw = orb > 0 ? (tm * 0.55 * spd + i + Math.PI / 2) : (rot + Math.sin(tm * 1.4 + i) * 0.22);
+        cDm.position.set(wx, cy + bob, wz);
+        cDm.rotation.set(0, yaw, Math.sin(tm * 2.2 + i) * 0.04);
+        cDm.scale.set(1, 1 + bob * 0.14, 1);
         cDm.updateMatrix();
+        hDm.position.set(wx, cy + bob + 0.78, wz);
+        hDm.rotation.set(0, yaw + Math.sin(tm * 1.8 + i) * 0.25, 0);
+        hDm.updateMatrix();
         crowdInst.setMatrixAt(i, cDm.matrix);
+        headInst.setMatrixAt(i, hDm.matrix);
       }
       crowdInst.instanceMatrix.needsUpdate = true;
+      headInst.instanceMatrix.needsUpdate = true;
     });
   }
   // Sculpted GLB Ringside Audience Clusters in Taste Arena (zero capsule pills in foreground!)
@@ -3850,23 +3954,97 @@ export function initBlockbusterMaps(ctx) {
   } catch (_) {}
   window.__cereIblProbes = { active: iblEnvActive, hdriPanoUrl: vistaUrl, hdriPanoLoaded: false, localProbeCount: 4 };
 
-  // 2) Hybrid 360° Panoramic Horizon Vista Ring (seamless alpine/cyber/Kyoto/coastal vista framing distant horizons!)
+  // 2) Hybrid Compiled Binary 3D Gaussian Splatting (.splat) Distant Vista Streamer + 360° Backdrop (r = 140m..490m!)
+  const splatUrl = `/v1/media/files/vista_3dgs_${worldId}.splat`;
   if (worldId !== 'sunken_catacombs') {
     const vistaTex = texLoader.load(vistaUrl);
     vistaTex.colorSpace = THREE.SRGBColorSpace;
     vistaTex.wrapS = THREE.RepeatWrapping;
     const vistaRadius = Math.max(260, Math.min(480, playRadiusM * 1.15));
     const vistaMat = new THREE.MeshBasicMaterial({
-      map: vistaTex, side: THREE.BackSide, transparent: true, opacity: 0.94, depthWrite: false, fog: false,
+      map: vistaTex, side: THREE.BackSide, transparent: true, opacity: 0.72, depthWrite: false, fog: false,
     });
     const vistaCyl = new THREE.Mesh(new THREE.CylinderGeometry(vistaRadius, vistaRadius, 240, 48, 1, true), vistaMat);
     vistaCyl.position.y = 62;
     vistaCyl.name = 'CereWorld_Hybrid360Vista';
-    vistaCyl.renderOrder = -6;
+    vistaCyl.renderOrder = -7;
     root.add(vistaCyl);
     hybridVistaActive = true;
   }
-  window.__cereHybrid3dgsVista = { active: hybridVistaActive, vistaUrl, mode: 'hybrid_mesh_360_vista_gs_ready' };
+  window.__cereHybrid3dgsVista = { active: hybridVistaActive, vistaUrl, splatUrl, splatCount: 0, mode: 'compiled_3dgs_splat_hybrid_mesh' };
+  // Stream real binary 32-byte antimatter15 `.splat` file into 1-draw-call instanced 3D Gaussian ellipsoids!
+  if (worldId !== 'sunken_catacombs' && typeof fetch === 'function') {
+    fetch(splatUrl).then((r) => r.ok ? r.arrayBuffer() : null).then((buf) => {
+      if (!buf || buf.byteLength < 64) return;
+      const n = Math.floor(buf.byteLength / 32);
+      const dv = new DataView(buf);
+      const centers = new Float32Array(n * 3);
+      const scales = new Float32Array(n * 2);
+      const colors = new Float32Array(n * 4);
+      for (let i = 0; i < n; i++) {
+        const o = i * 32;
+        centers[i * 3]     = dv.getFloat32(o, true);
+        centers[i * 3 + 1] = dv.getFloat32(o + 4, true);
+        centers[i * 3 + 2] = dv.getFloat32(o + 8, true);
+        scales[i * 2]      = dv.getFloat32(o + 12, true);
+        scales[i * 2 + 1]  = dv.getFloat32(o + 16, true);
+        colors[i * 4]      = dv.getUint8(o + 24) / 255.0;
+        colors[i * 4 + 1]  = dv.getUint8(o + 25) / 255.0;
+        colors[i * 4 + 2]  = dv.getUint8(o + 26) / 255.0;
+        colors[i * 4 + 3]  = (dv.getUint8(o + 27) / 255.0) * 0.78;
+      }
+      const baseQuad = new THREE.PlaneGeometry(2.0, 2.0);
+      const ig = new THREE.InstancedBufferGeometry();
+      ig.index = baseQuad.index;
+      ig.attributes.position = baseQuad.attributes.position;
+      ig.setAttribute('aCenter', new THREE.InstancedBufferAttribute(centers, 3));
+      ig.setAttribute('aScale', new THREE.InstancedBufferAttribute(scales, 2));
+      ig.setAttribute('aColor', new THREE.InstancedBufferAttribute(colors, 4));
+      ig.instanceCount = n;
+      splatVistaUniforms = { uTint: { value: new THREE.Vector3(1.0, 1.0, 1.0) } };
+      const gsMat = new THREE.ShaderMaterial({
+        uniforms: splatVistaUniforms,
+        vertexShader: `
+          attribute vec3 aCenter;
+          attribute vec2 aScale;
+          attribute vec4 aColor;
+          varying vec2 vLocal;
+          varying vec4 vColor;
+          void main() {
+            vLocal = position.xy;
+            vColor = aColor;
+            vec4 mvCenter = modelViewMatrix * vec4(aCenter, 1.0);
+            mvCenter.xy += position.xy * aScale;
+            gl_Position = projectionMatrix * mvCenter;
+          }
+        `,
+        fragmentShader: `
+          uniform vec3 uTint;
+          varying vec2 vLocal;
+          varying vec4 vColor;
+          void main() {
+            float r2 = dot(vLocal, vLocal);
+            if (r2 > 1.0) discard;
+            float g = exp(-r2 * 2.8);
+            gl_FragColor = vec4(vColor.rgb * uTint, vColor.a * g);
+          }
+        `,
+        transparent: true,
+        depthWrite: false,
+        depthTest: true,
+        side: THREE.DoubleSide,
+      });
+      const gsMesh = new THREE.Mesh(ig, gsMat);
+      gsMesh.name = 'CereWorld_3DGSSplatVista';
+      gsMesh.frustumCulled = false;
+      gsMesh.renderOrder = -5;
+      root.add(gsMesh);
+      if (window.__cereHybrid3dgsVista) {
+        window.__cereHybrid3dgsVista.splatCount = n;
+        window.__cereHybrid3dgsVista.splatLoaded = true;
+      }
+    }).catch(() => {});
+  }
 
   // 3) Mount Modular Blender Trim-Sheet Architectural Kits (uniform 2K PBR texel density, breaks building cloning!)
   let modularTrimCount = 0;
