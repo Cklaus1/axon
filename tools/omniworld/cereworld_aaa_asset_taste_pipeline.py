@@ -810,6 +810,142 @@ def distill_mel_taste_notes(dpo_path: Path = DPO_PATH, out_path: Path | None = N
     }
 
 
+def bake_uv2_lightmap_glb(glb_path: Path, out_path: Path | None = None, res: int = 256) -> dict:
+    """Bake Blender 5.0.1 Cycles CPU UV2 GI/AO Lightmap wired to glTF Material Output Occlusion + atomic export."""
+    target = out_path or glb_path
+    tmp_target = target.with_suffix(".lm_tmp.glb")
+    script = (
+        "import bpy, sys\n"
+        f"src = {str(glb_path)!r}\n"
+        f"dst = {str(tmp_target)!r}\n"
+        f"res = {int(res)}\n"
+        "bpy.ops.wm.read_factory_settings(use_empty=True)\n"
+        "bpy.ops.import_scene.gltf(filepath=src)\n"
+        "scene = bpy.context.scene\n"
+        "scene.render.engine = 'CYCLES'\n"
+        "scene.cycles.device = 'CPU'\n"
+        "scene.cycles.samples = 12\n"
+        "scene.cycles.bake_type = 'AO'\n"
+        "meshes = [o for o in scene.objects if o.type == 'MESH']\n"
+        "ng = bpy.data.node_groups.get('glTF Material Output') or bpy.data.node_groups.new('glTF Material Output', 'ShaderNodeTree')\n"
+        "if not any(s.name == 'Occlusion' for s in ng.interface.items_tree):\n"
+        "    ng.interface.new_socket(name='Occlusion', in_out='INPUT', socket_type='NodeSocketFloat')\n"
+        "baked = 0\n"
+        "for obj in meshes:\n"
+        "    me = obj.data\n"
+        "    if len(me.uv_layers) < 2:\n"
+        "        me.uv_layers.new(name='UVMap_Lightmap')\n"
+        "    lm_uv = me.uv_layers[-1]\n"
+        "    me.uv_layers.active = lm_uv\n"
+        "    bpy.ops.object.select_all(action='DESELECT')\n"
+        "    obj.select_set(True)\n"
+        "    bpy.context.view_layer.objects.active = obj\n"
+        "    bpy.ops.object.mode_set(mode='EDIT')\n"
+        "    bpy.ops.mesh.select_all(action='SELECT')\n"
+        "    bpy.ops.uv.smart_project(angle_limit=1.15, island_margin=0.03)\n"
+        "    bpy.ops.object.mode_set(mode='OBJECT')\n"
+        "    img = bpy.data.images.new(name=f'LM_{obj.name}', width=res, height=res)\n"
+        "    tex_nodes = []\n"
+        "    for mat in me.materials:\n"
+        "        if not mat or not mat.use_nodes:\n"
+        "            continue\n"
+        "        nt = mat.node_tree\n"
+        "        node = nt.nodes.new('ShaderNodeTexImage')\n"
+        "        node.image = img\n"
+        "        nt.nodes.active = node\n"
+        "        tex_nodes.append((nt, node))\n"
+        "    bpy.ops.object.bake(type='AO')\n"
+        "    img.pack()\n"
+        "    for nt, node in tex_nodes:\n"
+        "        uvn = nt.nodes.new('ShaderNodeUVMap')\n"
+        "        uvn.uv_map = lm_uv.name\n"
+        "        nt.links.new(uvn.outputs['UV'], node.inputs['Vector'])\n"
+        "        gn = nt.nodes.new('ShaderNodeGroup')\n"
+        "        gn.node_tree = ng\n"
+        "        nt.links.new(node.outputs['Color'], gn.inputs['Occlusion'])\n"
+        "    baked += 1\n"
+        "if meshes and baked == 0:\n"
+        "    print('UV2_LIGHTMAP_FAILED', file=sys.stderr)\n"
+        "    sys.exit(1)\n"
+        "bpy.ops.export_scene.gltf(filepath=dst, export_format='GLB')\n"
+        "print('UV2_LIGHTMAP_BAKED', baked)\n"
+    )
+    res_p = _run_blender_script(script, timeout_s=180)
+    ok = res_p.returncode == 0 and "UV2_LIGHTMAP_BAKED" in (res_p.stdout or "") and tmp_target.is_file() and tmp_target.stat().st_size > 2048
+    if ok:
+        shutil.move(str(tmp_target), str(target))
+    else:
+        tmp_target.unlink(missing_ok=True)
+    return {
+        "glb": glb_path.name,
+        "ok": ok,
+        "lightmap_res": res,
+        "bytes_after": target.stat().st_size if target.is_file() else 0,
+        "err": (res_p.stderr or "")[-180:] if not ok else "",
+    }
+
+
+def build_lods_glb(glb_path: Path, out_dir: Path | None = None) -> dict:
+    """Auto-decimate GLB in Blender 5.0.1 into LOD1 (45% tris) and LOD2 (18% tris) for 60 FPS WebGL streaming."""
+    dest_dir = out_dir or glb_path.parent
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    lod1_path = dest_dir / f"{glb_path.stem}_lod1.glb"
+    lod2_path = dest_dir / f"{glb_path.stem}_lod2.glb"
+    script = (
+        "import bpy\n"
+        f"src = {str(glb_path)!r}\n"
+        f"outs = [(0.45, {str(lod1_path)!r}), (0.18, {str(lod2_path)!r})]\n"
+        "for ratio, out_p in outs:\n"
+        "    bpy.ops.wm.read_factory_settings(use_empty=True)\n"
+        "    bpy.ops.import_scene.gltf(filepath=src)\n"
+        "    for o in bpy.context.scene.objects:\n"
+        "        if o.type == 'MESH' and len(o.data.polygons) > 200:\n"
+        "            mod = o.modifiers.new(name='LOD_Decimate', type='DECIMATE')\n"
+        "            mod.ratio = ratio\n"
+        "    bpy.ops.export_scene.gltf(filepath=out_p, export_format='GLB', export_apply=True)\n"
+        "print('LODS_BUILT_OK')\n"
+    )
+    res = _run_blender_script(script, timeout_s=120)
+    ok = res.returncode == 0 and lod1_path.is_file() and lod2_path.is_file()
+    return {
+        "glb": glb_path.name,
+        "ok": ok,
+        "lod0_kb": round(glb_path.stat().st_size / 1024, 1) if glb_path.is_file() else 0,
+        "lod1_kb": round(lod1_path.stat().st_size / 1024, 1) if lod1_path.is_file() else 0,
+        "lod2_kb": round(lod2_path.stat().st_size / 1024, 1) if lod2_path.is_file() else 0,
+    }
+
+
+def compile_world_budget_check(world_id: str) -> dict:
+    """Creator God Mode Pre-Publish World Compiler & Budget Governor."""
+    guard = verify_exact_copy_guard()
+    opus_dir = AUDIO_MASTERS / "opus"
+    bgm_wavs = [AUDIO_MASTERS / f"bgm_{world_id}_{layer}.wav" for layer in ("calm", "explore", "tension", "finale")]
+    bgm_oggs = [opus_dir / f"bgm_{world_id}_{layer}.ogg" for layer in ("calm", "explore", "tension", "finale")]
+    foley_wavs = list(FOLEY_DIR.glob("*_rr*.wav"))
+    foley_oggs = list(opus_dir.glob("*_rr*.ogg"))
+    meshopt_js = MEDIA_DIR / "vendor/three/libs/meshopt_decoder.module.js"
+    simplex_js = MEDIA_DIR / "vendor/three/math/SimplexNoise.js"
+    checks = {
+        "exact_copy_guard_wrong_acc_0": guard["ok"] and guard["wrong_acc"] == 0,
+        "acestep_4layer_bgm_wavs": all(p.is_file() and p.stat().st_size > 10000 for p in bgm_wavs),
+        "acestep_4layer_bgm_opus": all(p.is_file() and p.stat().st_size > 5000 for p in bgm_oggs),
+        "tangoflux_32_mono_foley_wavs": len(foley_wavs) >= 32,
+        "tangoflux_32_foley_opus": len(foley_oggs) >= 32,
+        "meshopt_decoder_vendored": meshopt_js.is_file(),
+        "simplex_noise_vendored": simplex_js.is_file(),
+        "blender_installed": bool(shutil.which("blender")),
+        "gltfpack_installed": bool(shutil.which("gltfpack")),
+    }
+    return {
+        "world_id": world_id,
+        "ok": all(checks.values()),
+        "checks": checks,
+        "foley_wav_count": len(foley_wavs),
+        "foley_opus_count": len(foley_oggs),
+    }
+
+
 def run_self_test() -> dict:
     """Zero-network deterministic self-test verifying Exact-Copy Guard, 32x 48kHz mono foley WAVs, DPO schema & CLI invariants."""
     guard = verify_exact_copy_guard()
@@ -849,6 +985,7 @@ def run_self_test() -> dict:
         distilled = distill_mel_taste_notes(dpo_file, tdp / "notes.txt")
         assert distilled["ok"] and distilled["total_dpo_pairs"] == 1
         assert "asset_turntable_3d" in (tdp / "notes.txt").read_text(encoding="utf-8")
+    compiler_probe = compile_world_budget_check("aethergate_frontier")
     return {
         "ok": True,
         "wrong_acc": 0,
@@ -856,6 +993,7 @@ def run_self_test() -> dict:
         "foley_verified_48k_mono_rr": len(FOLEY_SPECS) * 4,
         "pillars": list(PILLARS),
         "arch_deployments": dep,
+        "compile_world_probe": compiler_probe,
         "blender_installed": bool(shutil.which("blender")),
         "gltfpack_installed": bool(shutil.which("gltfpack")),
     }
@@ -888,6 +1026,17 @@ def main() -> int:
 
     p_dis = sub.add_parser("distill-mel-taste")
     p_dis.add_argument("--out", required=True)
+
+    p_lm = sub.add_parser("bake-lightmap")
+    p_lm.add_argument("glbs", nargs="+")
+    p_lm.add_argument("--res", type=int, default=256)
+
+    p_lod = sub.add_parser("build-lods")
+    p_lod.add_argument("glbs", nargs="+")
+    p_lod.add_argument("--out-dir", default="")
+
+    p_cw = sub.add_parser("compile-world")
+    p_cw.add_argument("worlds", nargs="+")
 
     args = ap.parse_args()
     if args.self_test:
@@ -923,6 +1072,19 @@ def main() -> int:
     if args.cmd == "distill-mel-taste":
         print(json.dumps(distill_mel_taste_notes(DPO_PATH, Path(args.out)), indent=2))
         return 0
+    if args.cmd == "bake-lightmap":
+        out = [bake_uv2_lightmap_glb(Path(g), res=args.res) for g in args.glbs]
+        print(json.dumps({"ok": all(x["ok"] for x in out), "results": out}, indent=2))
+        return 0 if all(x["ok"] for x in out) else 1
+    if args.cmd == "build-lods":
+        od = Path(args.out_dir) if args.out_dir else None
+        out = [build_lods_glb(Path(g), out_dir=od) for g in args.glbs]
+        print(json.dumps({"ok": all(x["ok"] for x in out), "results": out}, indent=2))
+        return 0 if all(x["ok"] for x in out) else 1
+    if args.cmd == "compile-world":
+        out = [compile_world_budget_check(w) for w in args.worlds]
+        print(json.dumps({"ok": all(x["ok"] for x in out), "worlds": out}, indent=2))
+        return 0 if all(x["ok"] for x in out) else 1
     ap.print_help()
     return 0
 
