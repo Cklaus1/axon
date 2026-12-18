@@ -182,7 +182,7 @@ def _load_sim2real_priors(path: Path = Path("/var/lib/axon-forge/telemetry/ARCHE
     """Load sim-to-real hardware transfer priors; fail-open returns {} on missing/invalid."""
     try:
         doc = json.loads(Path(path).read_text(encoding="utf-8"))
-        ops = doc.get("operators", {})
+        ops = doc.get("operator_priors") or doc.get("operators") or {}
         out: Dict[str, float] = {}
         for name, meta in ops.items():
             if isinstance(meta, dict) and "prior_multiplier" in meta:

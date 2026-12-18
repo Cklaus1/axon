@@ -414,6 +414,7 @@ def run_hf_wave_slot(
     stage2_steps: int = 40,
     prefer_op: str = "",
     dry_run: bool = False,
+    d_inner_override: int = 0,
 ) -> dict[str, Any]:
     if slot not in HF_WAVE_BY_SLOT:
         raise ValueError(f"Unknown HF wave slot {slot!r}; valid={sorted(HF_WAVE_BY_SLOT)}")
@@ -643,7 +644,7 @@ def run_hf_wave_slot(
             calib_batches=calib,
             val_batches=val,
             op_cls=op_cls,
-            d_inner=spec.d_inner,
+            d_inner=d_inner_override if d_inner_override > 0 else spec.d_inner,
             require_causal=spec.require_causal,
             device=dev,
             stage1_steps=stage1_steps,
@@ -796,6 +797,7 @@ def main() -> int:
     ap.add_argument("--stage2-steps", type=int, default=40)
     ap.add_argument("--prefer-op", default="")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--d-inner", type=int, default=0, help='Optional d_inner override (0 uses spec default)')
     args = ap.parse_args()
     if args.self_test:
         res = run_self_test()
@@ -809,7 +811,7 @@ def main() -> int:
         rows = [
             run_hf_wave_slot(
                 sl, device=args.device, stage1_steps=args.stage1_steps, stage2_steps=args.stage2_steps,
-                prefer_op=args.prefer_op, dry_run=args.dry_run,
+                prefer_op=args.prefer_op, dry_run=args.dry_run, d_inner_override=args.d_inner,
             )
             for sl in slots
         ]

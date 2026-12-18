@@ -80,7 +80,20 @@ def _resolve_candidate_source(
     ap = Path(archive_path)
     if ap.is_file():
         doc = json.loads(ap.read_text(encoding="utf-8"))
-        elites = doc.get("elites") or []
+        elites: list[dict[str, Any]] = []
+        raw_elites = doc.get("elites")
+        if isinstance(raw_elites, list):
+            elites.extend(e for e in raw_elites if isinstance(e, dict))
+        me = doc.get("map_elites") or {}
+        if isinstance(me, dict):
+            me_grid = me.get("grid")
+            if isinstance(me_grid, dict):
+                elites.extend(e for e in me_grid.values() if isinstance(e, dict))
+            me_elites = me.get("elites")
+            if isinstance(me_elites, list):
+                elites.extend(e for e in me_elites if isinstance(e, dict))
+            elif isinstance(me_elites, dict):
+                elites.extend(e for e in me_elites.values() if isinstance(e, dict))
         for e in elites:
             src = e.get("source")
             if not src:

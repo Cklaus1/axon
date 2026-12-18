@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import collections
 import datetime
+import hashlib
 import json
 import re
 import sqlite3
@@ -337,14 +338,93 @@ def _read_json_if_exists(path: Path) -> dict[str, Any] | None:
         return None
 
 
+def _sha256_file_fast(path: Path) -> str | None:
+    """Return hex SHA-256 of a file, or None on any failure (fail-open)."""
+    try:
+        h = hashlib.sha256()
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except Exception:
+        return None
+
+
+def _load_sim2real_priors_summary(
+    priors_path: Path | str = Path("/var/lib/axon-forge/telemetry/ARCHEVOLVE_SIM2REAL_PRIORS.json"),
+) -> dict[str, Any]:
+    """Fail-open summary of sim2real operator priors: count + top operator by prior_multiplier."""
+    out: dict[str, Any] = {"sim2real_operators_count": 0, "top_sim2real_operator": None}
+    data = _read_json_if_exists(Path(priors_path))
+    if not isinstance(data, dict):
+        return out
+    ops = data.get("operator_priors") or data.get("operators")
+    if not isinstance(ops, dict):
+        return out
+    best_name: str | None = None
+    best_mult: float | None = None
+    for name, meta in ops.items():
+        try:
+            if isinstance(meta, dict):
+                m = float(meta.get("prior_multiplier", 1.0))
+            else:
+                m = float(meta)
+        except (TypeError, ValueError):
+            continue
+        if best_mult is None or m > best_mult:
+            best_mult = m
+            best_name = str(name)
+    out["sim2real_operators_count"] = len(ops)
+    out["top_sim2real_operator"] = best_name
+    return out
+
+
+def _load_downstream_canary_summary(
+    canary_path: Path | str = Path("/var/lib/axon-forge/eval_reports/arch_upgrade_bench/DOWNSTREAM_CANARY_REPORT.json"),
+) -> dict[str, Any]:
+    """Fail-open summary of the downstream canary report for the arch-upgrade bench."""
+    data = _read_json_if_exists(Path(canary_path))
+    if not isinstance(data, dict):
+        return {"present": False}
+    return {
+        "present": True,
+        "ok": bool(data.get("ok", data.get("passed", False))),
+        "slot": data.get("slot"),
+        "val_loss_delta": data.get("val_loss_delta"),
+        "speedup_ratio": data.get("speedup_ratio"),
+        "wrong_acc": data.get("wrong_acc", data.get("wrong_accepted", 0)),
+    }
+
+
+def _resolve_canary_path(telemetry_dir: Path) -> Path:
+    """Resolve the downstream canary report path from a telemetry dir."""
+    # If the path follows the canonical layout (/var/lib/axon-forge/telemetry/...),
+    # the canary report is at /var/lib/axon-forge/eval_reports/arch_upgrade_bench/...
+    default_canary = Path("/var/lib/axon-forge/eval_reports/arch_upgrade_bench/DOWNSTREAM_CANARY_REPORT.json")
+    default_telemetry = Path("/var/lib/axon-forge/telemetry")
+    try:
+        rel = telemetry_dir.relative_to(default_telemetry)
+        if not rel.is_absolute():
+            return default_canary.parent / rel / default_canary.name
+    except ValueError:
+        pass
+    # Fallback: sibling eval_reports dir
+    return telemetry_dir.parent / "eval_reports" / "arch_upgrade_bench" / "DOWNSTREAM_CANARY_REPORT.json"
+
+
 def _load_arch_upgrade_bench_manifest(
     manifest_path: Path | str,
+    telemetry_dir: str | Path | None = None,
+    canary_report_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Fail-open loader for the ActiveArchDeploymentRegistry manifest.
 
     Returns a summary dict `{present, active_slots_count, total_events, updated_utc,
-    slots}` where each `slots[slot]` maps to `{version, has_active, has_rollback,
-    candidate_name, val_loss_delta}`. Missing/malformed files yield `present=False`.
+    slots, artifacts_on_disk_count, verified_artifacts_count, corrupt_count,
+    sim2real_operators_count, top_sim2real_operator, downstream_canary}` where each
+    `slots[slot]` maps to `{version, has_active, has_rollback, candidate_name,
+    val_loss_delta, artifact_path, artifact_sha256}`. Missing/malformed files yield
+    `present=False`. All auxiliary telemetry reads are fail-open.
     """
     empty: dict[str, Any] = {
         "present": False,
@@ -352,13 +432,34 @@ def _load_arch_upgrade_bench_manifest(
         "total_events": 0,
         "updated_utc": "",
         "slots": {},
+        "artifacts_on_disk_count": 0,
+        "verified_artifacts_count": 0,
+        "corrupt_count": 0,
+        "sim2real_operators_count": 0,
+        "top_sim2real_operator": None,
+        "downstream_canary": {"present": False},
     }
+    tdir = Path(telemetry_dir) if telemetry_dir else Path("/var/lib/axon-forge/telemetry")
+    priors = _load_sim2real_priors_summary(tdir / "ARCHEVOLVE_SIM2REAL_PRIORS.json")
+    empty["sim2real_operators_count"] = priors["sim2real_operators_count"]
+    empty["top_sim2real_operator"] = priors["top_sim2real_operator"]
+    # Canary path: explicit override > telemetry_dir sibling > canonical location.
+    if canary_report_path is not None:
+        canary_path = Path(canary_report_path)
+    else:
+        canary_path = tdir.parent / "eval_reports" / "arch_upgrade_bench" / "DOWNSTREAM_CANARY_REPORT.json"
+        if not canary_path.is_file():
+            canary_path = Path("/var/lib/axon-forge/eval_reports/arch_upgrade_bench/DOWNSTREAM_CANARY_REPORT.json")
+    empty["downstream_canary"] = _load_downstream_canary_summary(canary_path)
     data = _read_json_if_exists(Path(manifest_path))
     if not isinstance(data, dict):
         return empty
     slots_raw = data.get("slots") or {}
     slots: dict[str, Any] = {}
     active_count = 0
+    artifacts_on_disk = 0
+    verified = 0
+    corrupt = 0
     if isinstance(slots_raw, dict):
         for slot, rec in slots_raw.items():
             if not isinstance(rec, dict):
@@ -369,12 +470,26 @@ def _load_arch_upgrade_bench_manifest(
                 active_count += 1
             gate = act.get("gate") if has_active else None
             vld = gate.get("val_loss_delta") if isinstance(gate, dict) else None
+            art_path = act.get("artifact_path") if has_active else None
+            art_sha = act.get("artifact_sha256") if has_active else None
+            if art_path:
+                ap = Path(str(art_path))
+                if ap.is_file():
+                    artifacts_on_disk += 1
+                    if art_sha:
+                        actual = _sha256_file_fast(ap)
+                        if actual == str(art_sha).strip().lower():
+                            verified += 1
+                        else:
+                            corrupt += 1
             slots[str(slot)] = {
                 "version": rec.get("version", 0),
                 "has_active": has_active,
                 "has_rollback": rec.get("previous") is not None,
                 "candidate_name": act.get("candidate_name") if has_active else None,
                 "val_loss_delta": vld,
+                "artifact_path": str(art_path) if art_path else None,
+                "artifact_sha256": str(art_sha) if art_sha else None,
             }
     history = data.get("history") or []
     return {
@@ -383,6 +498,12 @@ def _load_arch_upgrade_bench_manifest(
         "total_events": len(history) if isinstance(history, list) else 0,
         "updated_utc": str(data.get("updated_utc") or ""),
         "slots": slots,
+        "artifacts_on_disk_count": artifacts_on_disk,
+        "verified_artifacts_count": verified,
+        "corrupt_count": corrupt,
+        "sim2real_operators_count": empty["sim2real_operators_count"],
+        "top_sim2real_operator": empty["top_sim2real_operator"],
+        "downstream_canary": empty["downstream_canary"],
     }
 
 
@@ -394,6 +515,7 @@ def build_brain_cockpit_snapshot(
     memory_db_path: str | Path = DEFAULT_MEMORY_DB_PATH,
     goals_path: str | Path | None = None,
     deploy_manifest_path: str | Path | None = None,
+    canary_report_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """Single-pane Brain Cockpit aggregating Frontier-v1/v2, memory stats, goals, and reflex intake."""
     tdir = Path(telemetry_dir)
@@ -413,7 +535,9 @@ def build_brain_cockpit_snapshot(
     goal_eval = GoalWatchdog(gpath).evaluate_alerts()
 
     arch_manifest = _load_arch_upgrade_bench_manifest(
-        Path(deploy_manifest_path) if deploy_manifest_path else DEFAULT_ARCH_DEPLOYMENTS_MANIFEST
+        Path(deploy_manifest_path) if deploy_manifest_path else DEFAULT_ARCH_DEPLOYMENTS_MANIFEST,
+        telemetry_dir=tdir,
+        canary_report_path=Path(canary_report_path) if canary_report_path else None,
     )
 
     return {
@@ -500,9 +624,32 @@ def run_self_test() -> dict[str, Any]:
 
         # 6. Cockpit + Auto-Gate LoRA promotion
         (tdir / "CEREWORLD_FRONTIER_V2_REPORT.json").write_text(json.dumps({"overall_score_pct": 78.5}), encoding="utf-8")
-        cockpit = build_brain_cockpit_snapshot(tdir, db_p, deploy_manifest_path=tdir / "missing_arch_deployments.json")
+        # Seed sim2real priors + downstream canary in the temp telemetry dir
+        (tdir / "ARCHEVOLVE_SIM2REAL_PRIORS.json").write_text(
+            json.dumps({"operators": {"op_a": {"prior_multiplier": 1.8}, "op_b": {"prior_multiplier": 2.2}}}),
+            encoding="utf-8",
+        )
+        eval_dir = tdir / "eval_reports" / "arch_upgrade_bench"
+        eval_dir.mkdir(parents=True, exist_ok=True)
+        canary_file = eval_dir / "DOWNSTREAM_CANARY_REPORT.json"
+        canary_file.write_text(
+            json.dumps({"ok": True, "slot": "qwen4_35b_gdn_l38", "val_loss_delta": -0.05, "speedup_ratio": 1.42, "wrong_acc": 0}),
+            encoding="utf-8",
+        )
+
+        cockpit = build_brain_cockpit_snapshot(tdir, db_p, deploy_manifest_path=tdir / "missing_arch_deployments.json", canary_report_path=canary_file)
         assert cockpit["frontier_v2_score_pct"] == 78.5 and cockpit["memory"]["total"] >= 1, cockpit
         assert "arch_upgrade_bench" in cockpit and cockpit["arch_upgrade_bench"]["present"] is False, cockpit
+        assert cockpit["arch_upgrade_bench"]["sim2real_operators_count"] == 2, cockpit
+        assert cockpit["arch_upgrade_bench"]["top_sim2real_operator"] == "op_b", cockpit
+        assert cockpit["arch_upgrade_bench"]["downstream_canary"]["present"] is True, cockpit
+
+        # Create a real artifact file for SHA-256 verification
+        art_file = tdir / "artifact.bin"
+        art_file.write_bytes(b"test-artifact-content")
+        import hashlib as _hl
+        art_sha = _hl.sha256(b"test-artifact-content").hexdigest()
+
         pop_manifest = tdir / "active_arch_deployments.json"
         pop_manifest.write_text(
             json.dumps({
@@ -510,7 +657,12 @@ def run_self_test() -> dict[str, Any]:
                 "slots": {
                     "qwen4_35b_gdn_l38": {
                         "version": 1,
-                        "active": {"candidate_name": "prh_jepa", "gate": {"val_loss_delta": -0.05}},
+                        "active": {
+                            "candidate_name": "prh_jepa",
+                            "gate": {"val_loss_delta": -0.05},
+                            "artifact_path": str(art_file),
+                            "artifact_sha256": art_sha,
+                        },
                         "previous": None,
                     }
                 },
@@ -518,10 +670,18 @@ def run_self_test() -> dict[str, Any]:
             }),
             encoding="utf-8",
         )
-        cockpit_pop = build_brain_cockpit_snapshot(tdir, db_p, deploy_manifest_path=pop_manifest)
+        cockpit_pop = build_brain_cockpit_snapshot(tdir, db_p, deploy_manifest_path=pop_manifest, canary_report_path=canary_file)
         aub = cockpit_pop["arch_upgrade_bench"]
         assert aub["present"] is True and aub["active_slots_count"] == 1 and aub["total_events"] == 1, aub
         assert aub["slots"]["qwen4_35b_gdn_l38"]["val_loss_delta"] == -0.05, aub
+        assert aub["artifacts_on_disk_count"] == 1, aub
+        assert aub["verified_artifacts_count"] == 1, aub
+        assert aub["corrupt_count"] == 0, aub
+        assert aub["sim2real_operators_count"] == 2, aub
+        assert aub["top_sim2real_operator"] == "op_b", aub
+        assert aub["downstream_canary"]["present"] is True and aub["downstream_canary"]["ok"] is True, aub
+        assert aub["downstream_canary"]["speedup_ratio"] == 1.42, aub
+
         assert should_promote_lora_candidate(94.7, 94.7, 56.7, 72.0)["promote"] is True
         assert should_promote_lora_candidate(94.7, 92.0, 56.7, 75.0)["promote"] is False
 
