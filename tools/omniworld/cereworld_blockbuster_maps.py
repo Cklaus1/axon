@@ -848,8 +848,8 @@ function _makeDecalTex(THREE, kind) {
   } else if (kind === 'petal_drift') {
     for (let i = 0; i < 42; i++) {
       const a = (i * 2.39996); const r = Math.sqrt(i / 42) * 105;
-      g.fillStyle = i % 3 === 0 ? 'rgba(251,207,232,0.72)' : 'rgba(249,168,212,0.58)';
-      g.beginPath(); g.ellipse(128 + Math.cos(a) * r, 128 + Math.sin(a) * r, 7, 4, a, 0, Math.PI * 2); g.fill();
+      g.fillStyle = i % 3 === 0 ? 'rgba(251,207,232,0.44)' : 'rgba(249,168,212,0.34)';
+      g.beginPath(); g.ellipse(128 + Math.cos(a) * r, 128 + Math.sin(a) * r, 2.2, 1.3, a, 0, Math.PI * 2); g.fill();
     }
   } else {
     // moss_crack stone weathering decal
@@ -1331,10 +1331,12 @@ export function initBlockbusterMaps(ctx) {
     const sunSprite = new THREE.Sprite(new THREE.SpriteMaterial({
       map: sunTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false,
     }));
-    sunSprite.position.set(540, 62, 190);
-    sunSprite.scale.set(170, 170, 1);
+    sunSprite.position.set(720, 145, 260);
+    sunSprite.scale.set(95, 95, 1);
     sunSprite.renderOrder = -2;
     root.add(sunSprite);
+    scene.fog = new THREE.FogExp2(0x3a2622, 0.0012);
+    setTimeout(() => hideLegacyObjects((o) => !!(o && o.isMesh && o.geometry && o.geometry.type === 'TorusGeometry' && o.geometry.parameters && o.geometry.parameters.radius >= 3.5)), 500);
     // Keep 9-material Blender GT supercar painted deep metallic crimson clearcoat (never washed-out silver!)
     animatedCallbacks.push(() => {
       try {
@@ -1773,13 +1775,12 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('apex_racer_hero.glb', -4, 0, -15, 1.78, 0.4, d1);
     mountGlb('echo_synth_npc.glb', 5, 0, -18, 1.76, -0.35, d1);
     mountGlb('detective_vance_npc.glb', -6, 0, -6, 1.82, 0.2, d1);
-    // Wave 22: Ground-level Cyberpunk Street Kiosks, Bollards & Multi-Material Shophouses flanking Hero Wet-Asphalt Plaza!
-    mountGlb('nh_street_kiosk_clutter_3d.glb', -10.5, 0, -6.5, 2.8, 0.4, d1);
-    mountGlb('nh_street_kiosk_clutter_3d.glb', 10.5, 0, -6.5, 2.8, -0.4, d1);
-    mountGlb('nh_street_kiosk_clutter_3d.glb', -11.5, 0, -16.0, 2.8, 0.2, d1);
-    mountGlb('nh_street_kiosk_clutter_3d.glb', 11.5, 0, -16.0, 2.8, -0.2, d1);
+    // Wave 24: Ground-level Cyberpunk Street Kiosks, Bollards & Multi-Material Shophouses flanking Hero Wet-Asphalt Plaza!
+    mountGlb('nh_street_kiosk_clutter_3d.glb', -13.5, 0, -8.5, 2.0, 0.4, d1);
+    mountGlb('nh_street_kiosk_clutter_3d.glb', 13.5, 0, -8.5, 2.0, -0.4, d1);
+    mountGlb('nh_street_kiosk_clutter_3d.glb', -14.5, 0, -18.0, 2.0, 0.2, d1);
+    mountGlb('nh_street_kiosk_clutter_3d.glb', 14.5, 0, -18.0, 2.0, -0.2, d1);
     mountGlb('nh_cyber_lowrise_block_3d.glb', -138, 0, -128, 16.5, 0.35, d2);
-    mountGlb('nh_cyber_lowrise_block_3d.glb', 145, 0, -138, 16.5, -0.45, d3);
     mountGlb('nh_cyber_lowrise_block_3d.glb', -210, 0, -230, 17.5, 0.6, root);
     mountGlb('nh_cyber_lowrise_block_3d.glb', 210, 0, -230, 17.5, -0.6, root);
     // Glowing cyan/magenta wet-asphalt street reflection strips framing Hero Boulevard
@@ -1795,6 +1796,7 @@ export function initBlockbusterMaps(ctx) {
     registerChunk(d2, -160, -140, 380);
 
     const d3 = new THREE.Group(); d3.name = 'District_MegatowerSpine';
+    mountGlb('nh_cyber_lowrise_block_3d.glb', 145, 0, -138, 16.5, -0.45, d3);
     mountGlb('neon_harbor_spire_tower.glb', 180, 0, -155, 32.0, -0.4, d3);
     mountGlb('neon_megatower_3d.glb', 160, 0, -172, 34.0, 0, d3);
     mountGlb('neon_harbor_grand_archway.glb', 160, 0, -145, 10.5, 0, d3);
@@ -3513,30 +3515,27 @@ export function initBlockbusterMaps(ctx) {
     addGroundDecal(0, 0.10, -4, 11, 11, 0, 'rune_medallion');
   }
 
-  // Wave 23: Dense Outer-Ring Biome Forest & Outcrop Scatter PCG (eliminates bare outer hills & legacy red cones/dodecahedrons, lifts p90PopRadiusM!)
+  // Wave 24: Natural Low-Profile Outer Rock Outcrops + Sculpted GLB Hilltop Forest Trees (ZERO primitive cone spikes!)
   let pcgScatterCount = 0;
   const addBiomeScatterPCG = () => {
-    const count = 480;
+    const count = 320;
     const isDark = worldId === 'neon_harbor' || worldId === 'sunken_catacombs';
     const isArid = worldId === 'sunset_speedway';
-    // Tapered natural conifer/cypress tree silhouette for outdoor hills, basalt spire for catacombs, architectural pylon for cyber
-    const geo = isDark
-      ? new THREE.CylinderGeometry(0.65, 1.35, 9.5, 6)
-      : (isArid ? new THREE.ConeGeometry(2.2, 5.2, 6) : new THREE.ConeGeometry(2.8, 9.8, 7));
-    const colHex = worldId === 'neon_harbor' ? 0x162238 : (isArid ? 0x5c4f3d : (worldId === 'sunken_catacombs' ? 0x221b2b : (worldId === 'zen_sanctuary' ? 0x2b4a32 : 0x2e4c2b)));
+    const geo = new THREE.IcosahedronGeometry(0.85, 1);
+    const colHex = worldId === 'neon_harbor' ? 0x1e293b : (isArid ? 0x7c654c : (worldId === 'sunken_catacombs' ? 0x2a2232 : 0x565c4e));
     const mat = new THREE.MeshStandardMaterial({
-      color: colHex, map: stoneMap, roughness: isDark ? 0.55 : 0.88, metalness: isDark ? 0.35 : 0.04,
+      color: colHex, map: stoneMap, roughness: 0.90, metalness: 0.05,
     });
     const inst = new THREE.InstancedMesh(geo, mat, count);
-    inst.name = 'CereWorld_OuterBiomeForestPCG';
+    inst.name = 'CereWorld_OuterBiomeOutcropsPCG';
     const dm = new THREE.Object3D();
     let seed = 9187;
     const rnd = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
-    const minR = worldId === 'taste_arena' || worldId === 'chat_sandbox' ? 68 : (worldId === 'zen_sanctuary' ? 62 : 95);
-    const maxR = Math.min(390, Math.max(150, playRadiusM * 0.88));
+    const minR = 95;
+    const maxR = Math.min(370, Math.max(150, playRadiusM * 0.85));
     const palette = isDark
-      ? [0x17253e, 0x1e293b, 0x261f38]
-      : (isArid ? [0x6e5b44, 0x56543a, 0x7c674d] : [0x2a4827, 0x35582e, 0x223b24, 0x456334]);
+      ? [0x1c2538, 0x242c3e, 0x2a2238]
+      : (isArid ? [0x7c654c, 0x6b5742, 0x8a7256] : [0x545d4a, 0x626658, 0x485242, 0x6d695b]);
     for (let i = 0; i < count; i++) {
       const a = rnd() * Math.PI * 2;
       const r = minR + Math.pow(rnd(), 0.72) * (maxR - minR);
@@ -3546,10 +3545,10 @@ export function initBlockbusterMaps(ctx) {
       if ((worldId === 'sunset_speedway' && x > 180) || (worldId === 'founders_campus' && x > 160 && z < -40)) {
         dm.scale.set(0, 0, 0);
       } else {
-        const s = 0.75 + rnd() * 1.45;
-        dm.position.set(x, yBase + (isArid ? 2.2 : 4.2) * s, z);
+        const s = 0.8 + rnd() * 1.6;
+        dm.position.set(x, yBase + 0.12 * s, z);
         dm.rotation.set(0, rnd() * Math.PI * 2, 0);
-        dm.scale.set(s, s * (0.85 + rnd() * 0.5), s);
+        dm.scale.set(s * 1.3, s * 0.36, s);
       }
       dm.updateMatrix();
       inst.setMatrixAt(i, dm.matrix);
@@ -3559,6 +3558,19 @@ export function initBlockbusterMaps(ctx) {
     if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
     root.add(inst);
     pcgScatterCount = count;
+    // Scatter 18 real sculpted alpha-card GLB trees along distant outer hilltops (zero cones, lush skylines!)
+    if (!isDark) {
+      const treeGlb = isArid ? 'speedway_palm_tree_3d.glb' : ((worldId === 'zen_sanctuary' || worldId === 'chat_sandbox') ? 'zen_sakura_tree_3d.glb' : 'fantasy_oak_tree_3d.glb');
+      const tMinR = (worldId === 'taste_arena' || worldId === 'chat_sandbox' || worldId === 'zen_sanctuary') ? 92 : 135;
+      const tMaxR = Math.min(295, Math.max(135, playRadiusM * 0.75));
+      for (let ti = 0; ti < 18; ti++) {
+        const ta = (ti / 18) * Math.PI * 2 + 0.31;
+        const tr = tMinR + (ti % 3) * ((tMaxR - tMinR) / 2.5);
+        const tx = Math.cos(ta) * tr, tz = Math.sin(ta) * tr;
+        if (worldId === 'sunset_speedway' && tx > 170) continue;
+        mountGlb(treeGlb, tx, gh(tx, tz), tz, 11.5 + (ti % 3) * 1.8, ta, root);
+      }
+    }
   };
   addBiomeScatterPCG();
 
@@ -3850,12 +3862,11 @@ export function initBlockbusterMaps(ctx) {
         cy = 2.4 + row * 1.15;
         rot = -Math.PI / 2;
       } else {
-        // Place naturally along outer promenade / market perimeter (r=18..42m, clear of spawn & Motion B!)
+        // Wave 24: Place GPU VAT crowd along outer perimeter promenades (r=44..70m, ZERO foreground bowling pins on grass!)
         const ang = (i / CROWD_N) * Math.PI * 2 + (i % 3) * 0.14;
-        const r = (worldId === 'zen_sanctuary' ? 18 : 20) + (i % 5) * 4.8;
+        const r = 44 + (i % 5) * 6.5;
         cx = Math.cos(ang) * r;
         cz = Math.sin(ang) * r - 10;
-        if (Math.abs(cx) < 7 && cz > -24 && cz < 16) cx += (cx < 0 ? -9 : 9);
         cy = (worldId === 'neon_harbor' || worldId === 'sunken_catacombs') ? 0.62 : (gh(cx, cz) + 0.62);
         rot = -ang + Math.PI / 2;
         orbitR = (i % 3 === 0) ? 1.8 : 0.0;

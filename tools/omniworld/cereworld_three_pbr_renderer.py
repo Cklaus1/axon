@@ -2643,11 +2643,11 @@ function spawnCarExhaustVfx(exX, exY, exZ, rotY, speed){
   }
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(arr, 3));
-  const col = Math.abs(speed) > 16 ? 0x38bdf8 : 0xff9f1c;
-  const sz = Math.abs(speed) > 8.5 ? 0.72 : 0.38;
-  const pts = new THREE.Points(geo, new THREE.PointsMaterial({ color: col, size: sz, map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+  const col = Math.abs(speed) > 16 ? 0xff7b29 : 0xfbbf24;
+  const sz = Math.abs(speed) > 8.5 ? 0.28 : 0.18;
+  const pts = new THREE.Points(geo, new THREE.PointsMaterial({ color: col, size: sz, map: warmGlowTex, transparent: true, opacity: 0.44, blending: THREE.AdditiveBlending, depthWrite: false }));
   scene.add(pts);
-  activeVfx.push({ kind: 'sparks', mesh: pts, vels, age: 0, maxAge: 0.95, noGravity: true });
+  activeVfx.push({ kind: 'sparks', mesh: pts, vels, age: 0, maxAge: 0.42, noGravity: true });
 }
 
 function spawnHitSparksVfx(pos, colorHex, skipPillar){
@@ -6322,10 +6322,10 @@ const _SCULPTED_ARCH_KITS = {
         const arr = []; const n = 30;
         for (let i = 0; i < n; i++) {
           let a = (Math.PI * 2 / n) * i + 0.2;
-          const r = 13 + (i % 5) * 5.5;
+          const r = 17 + (i % 5) * 5.5;
           let px = Math.cos(a)*r, pz = Math.sin(a)*r;
           if (pz > 4 && Math.abs(px) < 6.5) { a += 0.5; px = Math.cos(a)*r; pz = Math.sin(a)*r; }
-          arr.push({ pos: [px, 0, pz], h: 2.8, rotY: a + Math.PI });
+          arr.push({ pos: [px, 0, pz], h: 2.0, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'interactive_props' },
@@ -6840,13 +6840,13 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
-    // Wave 22: ag_stone_guildhall_3d — 8 multi-material alpine half-timbered stone guildhalls
-    { glb: 'ag_stone_guildhall_3d.glb', placements: (function(){
+    // Wave 24: Restore mossy storybook stone cottages in Aethergate Hero Plaza
+    { glb: 'fantasy_village_cottage_3d.glb', placements: (function(){
         const arr = []; const n = 8;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.6;
           const r = 18 + (i % 3) * 6;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 8.8, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 6.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
