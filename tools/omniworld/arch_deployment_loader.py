@@ -500,6 +500,172 @@ def load_upgraded_hf_model(
     return model, handle, info
 
 
+SPECIALIST_HF_SLOT_SPECS: dict[str, dict[str, Any]] = {
+    "qwen3_embed_encoder": {
+        "model_dir_tokens": ("Qwen3-Embedding-4B",),
+        "layer_attr_paths": ("layers.18.self_attn", "model.layers.18.self_attn"),
+        "return_tuple_len": 2,
+        "d_model": 2560,
+    },
+    "goedel_prm_linearize": {
+        "model_dir_tokens": ("Qwen2.5-Math-PRM-7B",),
+        "layer_attr_paths": ("layers.14.self_attn", "model.layers.14.self_attn"),
+        "return_tuple_len": 2,
+        "d_model": 3584,
+    },
+    "goedel_prover_linearize": {
+        "model_dir_tokens": ("Goedel-Prover-V2-8B",),
+        "layer_attr_paths": ("layers.18.self_attn", "model.layers.18.self_attn"),
+        "return_tuple_len": 2,
+        "d_model": 4096,
+    },
+    "uitars_vla_action_head": {
+        "model_dir_tokens": ("UI-TARS-1.5-7B",),
+        "layer_attr_paths": ("language_model.layers.14.self_attn", "model.language_model.layers.14.self_attn"),
+        "return_tuple_len": 2,
+        "d_model": 3584,
+    },
+    "sensevoice_omni_duplex": {
+        "model_dir_tokens": ("SenseVoiceSmall",),
+        "layer_attr_paths": ("encoders.10", "encoder.encoders.10"),
+        "return_tuple_len": 2,
+        "d_model": 512,
+    },
+}
+
+
+class _TupleReturnAdapter(nn.Module):
+    """Wraps a tensor-returning SurgicalMixerAdapter to match HF attention `(hidden, None)` return tuples."""
+
+    def __init__(self, inner: nn.Module, return_tuple_len: int = 2) -> None:
+        super().__init__()
+        self.inner = inner
+        self.return_tuple_len = max(2, int(return_tuple_len))
+
+    def forward(self, hidden_states: torch.Tensor, *args: Any, **kwargs: Any) -> tuple[Any, ...]:
+        out = self.inner(hidden_states)
+        return (out,) + (None,) * (self.return_tuple_len - 1)
+
+
+def infer_specialist_slot(model_dir_or_slot: str | Path) -> str | None:
+    """Resolve a canonical specialist HF slot from an explicit slot name or local model directory path."""
+    raw = str(model_dir_or_slot).strip()
+    if raw in SPECIALIST_HF_SLOT_SPECS:
+        return raw
+    low = raw.lower()
+    for slot, spec in SPECIALIST_HF_SLOT_SPECS.items():
+        for tok in spec["model_dir_tokens"]:
+            if tok.lower() in low:
+                return slot
+    return None
+
+
+def _resolve_dotted_parent(root: Any, dotted_path: str) -> tuple[Any, str] | None:
+    parts = [p for p in str(dotted_path).split(".") if p]
+    if len(parts) < 2:
+        return None
+    cur: Any = root
+    for part in parts[:-1]:
+        if part.isdigit():
+            idx = int(part)
+            if not hasattr(cur, "__len__") or idx < 0 or idx >= len(cur):
+                return None
+            cur = cur[idx]
+        else:
+            if not hasattr(cur, part):
+                return None
+            cur = getattr(cur, part)
+    attr = parts[-1]
+    if not hasattr(cur, attr):
+        return None
+    return cur, attr
+
+
+def auto_patch_loaded_hf_model(
+    model: nn.Module,
+    model_dir_or_slot: str | Path,
+    *,
+    device: str | None = None,
+    manifest_path: Path = DEFAULT_MANIFEST_PATH,
+    archive_path: Path = DEFAULT_ARCHIVE_PATH,
+) -> tuple[PatchHandle | None, dict[str, Any]]:
+    """Fail-open SHA-256 verified surgical hot-patch for any already-loaded specialist HF model."""
+    slot = infer_specialist_slot(model_dir_or_slot)
+    if slot is None:
+        return None, {"applied": False, "reason": "unrecognized_specialist_model", "target": str(model_dir_or_slot)}
+    if not is_slot_active(slot, manifest_path=manifest_path):
+        return None, {"applied": False, "slot": slot, "reason": "slot_not_active"}
+
+    spec = SPECIALIST_HF_SLOT_SPECS[slot]
+    resolved: tuple[Any, str] | None = None
+    matched_path = ""
+    for cand_path in spec["layer_attr_paths"]:
+        r = _resolve_dotted_parent(model, cand_path)
+        if r is not None:
+            resolved = r
+            matched_path = cand_path
+            break
+    if resolved is None:
+        return None, {
+            "applied": False,
+            "slot": slot,
+            "reason": "layer_attr_path_not_found",
+            "tried_paths": list(spec["layer_attr_paths"]),
+        }
+
+    parent, attr_name = resolved
+    if device is None:
+        try:
+            dev_str = str(next(model.parameters()).device)
+        except StopIteration:
+            dev_str = "cpu"
+    else:
+        dev_str = str(device)
+    dev = validate_device(dev_str)
+
+    try:
+        eff_d = _infer_d_model(parent, attr_name, model=model)
+    except Exception:
+        eff_d = int(spec["d_model"])
+
+    adapter, info = build_deployed_adapter(
+        slot,
+        d_model=eff_d,
+        manifest_path=manifest_path,
+        archive_path=archive_path,
+        device=str(dev),
+    )
+    ret_len = int(spec.get("return_tuple_len", 1))
+    replacement: nn.Module = _TupleReturnAdapter(adapter, return_tuple_len=ret_len) if ret_len >= 2 else adapter
+    handle = patch_module_attr(parent, attr_name, replacement)
+    info.update(
+        {
+            "applied": True,
+            "layer_attr_path": matched_path,
+            "return_tuple_len": ret_len,
+            "device": str(dev),
+        }
+    )
+    return handle, info
+
+
+def get_specialist_slots_status(manifest_path: Path = DEFAULT_MANIFEST_PATH) -> dict[str, dict[str, Any]]:
+    """Return active deployment summary for all 5 specialist HF slots (fail-open)."""
+    manifest = _load_manifest(manifest_path)
+    slots_map = manifest.get("slots") if isinstance(manifest.get("slots"), dict) else {}
+    out: dict[str, dict[str, Any]] = {}
+    for slot in SPECIALIST_HF_SLOT_SPECS:
+        rec = slots_map.get(slot) if isinstance(slots_map, dict) else None
+        act = rec.get("active") if isinstance(rec, dict) else None
+        out[slot] = {
+            "active": isinstance(act, dict),
+            "version": int(act.get("version", 0)) if isinstance(act, dict) else 0,
+            "candidate_name": act.get("candidate_name") if isinstance(act, dict) else None,
+            "artifact_sha256": act.get("artifact_sha256") if isinstance(act, dict) else None,
+        }
+    return out
+
+
 def verify_all_active_deployments(
     *,
     manifest_path: Path = DEFAULT_MANIFEST_PATH,
@@ -685,6 +851,39 @@ def run_self_test() -> dict[str, Any]:
         finally:
             signal.signal(signal.SIGHUP, prev_sighup)
 
+        # 8. Specialist HF slot inference + auto_patch_loaded_hf_model with tuple return
+        assert infer_specialist_slot("/mnt/nas/Models/hf-research/Goedel-LM--Goedel-Prover-V2-8B") == "goedel_prover_linearize"
+        assert infer_specialist_slot("/mnt/nas/Models/hf-research/Qwen--Qwen2.5-Math-PRM-7B") == "goedel_prm_linearize"
+        assert infer_specialist_slot("/mnt/nas/Models/hf-research/ByteDance-Seed--UI-TARS-1.5-7B") == "uitars_vla_action_head"
+        assert infer_specialist_slot("/mnt/nas/Models/hf-research/FunAudioLLM--SenseVoiceSmall") == "sensevoice_omni_duplex"
+        assert infer_specialist_slot("/mnt/nas/Models/hf-research/Qwen--Qwen3-Embedding-4B") == "qwen3_embed_encoder"
+
+        manifest["slots"]["goedel_prover_linearize"] = manifest["slots"]["test_slot"]
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+        class _ToyAttnLayer(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.self_attn = nn.Linear(32, 32, bias=False)
+
+        class _ToyHFModel(nn.Module):
+            def __init__(self) -> None:
+                super().__init__()
+                self.layers = nn.ModuleList([_ToyAttnLayer() for _ in range(19)])
+
+        toy_hf = _ToyHFModel()
+        sp_handle, sp_info = auto_patch_loaded_hf_model(
+            toy_hf,
+            "/mnt/nas/Models/hf-research/Goedel-LM--Goedel-Prover-V2-8B",
+            device="cpu",
+            manifest_path=manifest_path,
+        )
+        assert sp_handle is not None and sp_info["applied"] is True
+        assert sp_info["layer_attr_path"] == "layers.18.self_attn"
+        tup_out = toy_hf.layers[18].self_attn(x)
+        assert isinstance(tup_out, tuple) and len(tup_out) == 2 and tup_out[0].shape == x.shape and tup_out[1] is None
+        assert sp_handle.unpatch() is True
+
     return {
         "ok": True,
         "schema": SCHEMA,
@@ -695,6 +894,7 @@ def run_self_test() -> dict[str, Any]:
         "is_slot_active_ok": True,
         "auto_apply_ok": True,
         "reloader_detects_version_change": True,
+        "specialist_hf_autopatch_ok": True,
         "wrong_acc": 0,
     }
 

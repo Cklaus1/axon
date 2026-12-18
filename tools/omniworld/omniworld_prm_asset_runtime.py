@@ -281,9 +281,17 @@ def run_prm_scorer(
     r_mean = sum(rejected_scores) / max(len(rejected_scores), 1)
     passed = pref_acc >= 0.95 and c_mean > r_mean
 
+    prm_arch_slot: dict[str, Any] = {"active": False}
+    try:
+        from arch_deployment_loader import get_specialist_slots_status  # type: ignore
+        prm_arch_slot = get_specialist_slots_status().get("goedel_prm_linearize", {"active": False})
+    except Exception:
+        pass
+
     return {
         "backend": backend,
         "prm_checkpoint_present": prm_dir.is_dir(),
+        "prm_arch_upgrade": prm_arch_slot,
         "tokenizer_loaded": tokenizer_loaded,
         "source": source,
         "n_pairs": len(pairs),
