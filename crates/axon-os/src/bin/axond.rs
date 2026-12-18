@@ -173,6 +173,7 @@ fn main() -> ExitCode {
                 "pod.run_wasm",
                 "microvm.pool_warm",
                 "microvm.pool_status",
+                "microvm.pool_drain",
                 "promote.evaluate",
                 "promote.activate",
                 "ledger.put_artifact",
@@ -181,6 +182,12 @@ fn main() -> ExitCode {
                 "session.status",
                 "hw.probe",
                 "hw.plan",
+                "desktop.room_create",
+                "desktop.room_list",
+                "desktop.room_destroy",
+                "desktop.context",
+                "desktop.panic_kill",
+                "desktop.hud",
             ],
         };
         println!("{}", serde_json::to_string_pretty(&receipt).unwrap());

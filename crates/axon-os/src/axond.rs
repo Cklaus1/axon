@@ -190,6 +190,8 @@ pub struct AxondState {
     pub microvm_pool: Option<std::sync::Arc<crate::microvm_pool::MicroVmPool>>,
     pub cache_path: Option<std::path::PathBuf>,
     pub router_path: Option<std::path::PathBuf>,
+    pub agent_rooms: crate::desktop::AgentRoomManager,
+    pub desktop_ctx: crate::desktop::DesktopContext,
 }
 
 fn parse_calibration_key(params: &serde_json::Value) -> Result<crate::route::CalibrationKey, String> {
@@ -253,10 +255,17 @@ impl AxondState {
             "pod.run_wasm" => self.rpc_pod_run_wasm(sid, &req.params),
             "microvm.pool_warm" => self.rpc_microvm_pool_warm(sid, &req.params),
             "microvm.pool_status" => self.rpc_microvm_pool_status(sid),
+            "microvm.pool_drain" => self.rpc_microvm_pool_drain(sid),
             "world.ephemeral_run" => self.rpc_world_ephemeral_run(sid, &req.params),
             "rsi.run_candidate" => self.rpc_rsi_run_candidate(sid, &req.params),
             "hw.probe" => self.rpc_hw_probe(sid),
             "hw.plan" => self.rpc_hw_plan(sid, &req.params),
+            "desktop.room_create" => self.rpc_desktop_room_create(sid, &req.params),
+            "desktop.room_list" => self.rpc_desktop_room_list(sid),
+            "desktop.room_destroy" => self.rpc_desktop_room_destroy(sid, &req.params),
+            "desktop.context" => self.rpc_desktop_context(sid, &req.params),
+            "desktop.panic_kill" => self.rpc_desktop_panic_kill(sid),
+            "desktop.hud" => self.rpc_desktop_hud(sid),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
     }
@@ -281,6 +290,163 @@ impl AxondState {
             .unwrap_or(false);
         let plan = crate::hw_drivers::plan_live_host(standalone);
         serde_json::to_value(&plan).map_err(|e| e.to_string())
+    }
+
+    fn rpc_microvm_pool_drain(&mut self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let drained_slots = if let Some(pool) = self.microvm_pool.take() {
+            let n = pool.status().standby_ready;
+            pool.shutdown();
+            n
+        } else {
+            0
+        };
+        Ok(serde_json::json!({
+            "drained": true,
+            "drained_slots": drained_slots,
+        }))
+    }
+
+    fn rpc_desktop_room_create(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.sessions.authorize(sid, Right::WorldFork)?;
+        let name = params
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or("missing room name")?;
+        let workspace_id = params
+            .get("workspace_id")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1) as u32;
+        let isolation = params
+            .get("isolation")
+            .and_then(|v| v.as_str())
+            .unwrap_or("landlock");
+        let budget_ms = params
+            .get("budget_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(60_000);
+        let base_gen = params
+            .get("base_gen")
+            .and_then(|v| v.as_u64())
+            .unwrap_or_else(|| self.worlds.current_gen());
+        let handle = self.worlds.fork(base_gen, &format!("room_{name}"), sid)?;
+        match self.agent_rooms.create_room(
+            name,
+            workspace_id,
+            handle.world_id.clone(),
+            sid,
+            isolation,
+            budget_ms,
+        ) {
+            Ok(room) => serde_json::to_value(&room).map_err(|e| e.to_string()),
+            Err(e) => {
+                let _ = self.worlds.destroy(&handle.world_id);
+                Err(e)
+            }
+        }
+    }
+
+    fn rpc_desktop_room_list(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let rooms = self.agent_rooms.list_rooms_for_session(sid);
+        Ok(serde_json::json!({
+            "count": rooms.len(),
+            "rooms": rooms,
+        }))
+    }
+
+    fn rpc_desktop_room_destroy(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let room_id = params
+            .get("room_id")
+            .and_then(|v| v.as_str())
+            .ok_or("missing room_id")?;
+        let room = self.agent_rooms.destroy_room(room_id, sid)?;
+        let _ = self.worlds.destroy(&room.world_id);
+        Ok(serde_json::json!({
+            "destroyed": true,
+            "room_id": room.room_id,
+            "world_id": room.world_id,
+        }))
+    }
+
+    fn rpc_desktop_context(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        if let Some(ws) = params.get("active_workspace").and_then(|v| v.as_u64()) {
+            self.desktop_ctx.active_workspace = ws as u32;
+        }
+        if let Some(title) = params.get("active_window_title").and_then(|v| v.as_str()) {
+            self.desktop_ctx.active_window_title = title.to_string();
+        }
+        if let Some(app_id) = params.get("active_app_id").and_then(|v| v.as_str()) {
+            self.desktop_ctx.active_app_id = app_id.to_string();
+        }
+        if let Some(room) = params.get("active_room_id") {
+            self.desktop_ctx.active_room_id = room.as_str().map(String::from);
+        }
+        serde_json::to_value(&self.desktop_ctx).map_err(|e| e.to_string())
+    }
+
+    fn rpc_desktop_panic_kill(&mut self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let (room_wids, panic_seq) = self.agent_rooms.trip_panic_kill();
+        let rooms_terminated = room_wids.len();
+        let mut worlds_destroyed = 0usize;
+        for wid in room_wids {
+            if self.worlds.destroy(&wid).is_ok() {
+                worlds_destroyed += 1;
+            }
+        }
+        let kvm_slots_drained = if let Some(pool) = self.microvm_pool.take() {
+            let n = pool.status().standby_ready;
+            pool.shutdown();
+            n
+        } else {
+            0
+        };
+        let rec = crate::desktop::PanicKillReceipt {
+            schema: crate::desktop::PANIC_KILL_SCHEMA.to_string(),
+            kill_latch_tripped: true,
+            rooms_terminated,
+            worlds_destroyed,
+            kvm_slots_drained,
+            desktop_session_preserved: true,
+            panic_seq,
+        };
+        serde_json::to_value(&rec).map_err(|e| e.to_string())
+    }
+
+    fn rpc_desktop_hud(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let (kvm_ready, kvm_target) = self
+            .microvm_pool
+            .as_ref()
+            .map(|p| {
+                let s = p.status();
+                (s.standby_ready, s.standby_target)
+            })
+            .unwrap_or((0, 0));
+        let snap = crate::desktop::build_hud_snapshot(
+            self.worlds.active_worlds_count(),
+            self.agent_rooms.total_room_count(),
+            kvm_ready,
+            kvm_target,
+            0,
+            false,
+        );
+        serde_json::to_value(&snap).map_err(|e| e.to_string())
     }
 
     fn rpc_world_fork(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -763,6 +929,8 @@ impl AxondState {
             microvm_pool: None,
             cache_path,
             router_path,
+            agent_rooms: crate::desktop::AgentRoomManager::new(),
+            desktop_ctx: crate::desktop::DesktopContext::default(),
         })
     }
 
@@ -1562,6 +1730,8 @@ mod tests {
             microvm_pool: None,
             cache_path: None,
             router_path: None,
+            agent_rooms: crate::desktop::AgentRoomManager::new(),
+            desktop_ctx: crate::desktop::DesktopContext::default(),
         }
     }
 

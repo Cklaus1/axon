@@ -24,6 +24,14 @@ path = "src/bin/axon_install.rs"
 name = "axon-sh"
 path = "src/bin/axon_sh.rs"
 
+[[bin]]
+name = "axon-launcher"
+path = "src/bin/axon_launcher.rs"
+
+[[bin]]
+name = "axon-hud"
+path = "src/bin/axon_hud.rs"
+
 [lib]
 name = "axon_os"
 path = "src/lib.rs"
