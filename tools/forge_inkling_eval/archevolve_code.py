@@ -178,6 +178,32 @@ def ast_safety_check(source: str) -> None:
                 raise ValueError(f"Disallowed call in sandbox: {node.func.id}")
 
 
+def _load_sim2real_priors(path: Path = Path("/var/lib/axon-forge/telemetry/ARCHEVOLVE_SIM2REAL_PRIORS.json")) -> Dict[str, float]:
+    """Load sim-to-real hardware transfer priors; fail-open returns {} on missing/invalid."""
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+        ops = doc.get("operators", {})
+        out: Dict[str, float] = {}
+        for name, meta in ops.items():
+            if isinstance(meta, dict) and "prior_multiplier" in meta:
+                m = float(meta.get("prior_multiplier", 1.0))
+                out[str(name)] = max(0.5, min(2.5, m))
+            else:
+                m = float(meta) if not isinstance(meta, (int, float)) or isinstance(meta, dict) else float(meta)
+                out[str(name)] = max(0.5, min(2.5, m))
+        return out
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        return {}
+
+
+def _select_parent_sim2real(elites: List[EliteEntry], rng: random.Random, priors: Dict[str, float]) -> EliteEntry:
+    """Select parent weighted by sim-to-real prior multiplier for each elite's base family."""
+    if not priors or len(elites) == 1:
+        return rng.choice(elites)
+    weights = [priors.get(e.name.split("__")[0] or e.name, 1.0) for e in elites]
+    return rng.choices(elites, weights=weights, k=1)[0]
+
+
 def compile_candidate_source(source: str) -> Tuple[Type[TokenMixerContract], str]:
     ast_safety_check(source)
     sha = canonical_source_sha256(source)
@@ -2305,10 +2331,11 @@ def run_evolution(
         per_gen = max(1, (budget - mut_evals_done + max(0, generations - g)) // max(1, generations - g + 1))
         attempts_cap = per_gen * 5  # avoid spinning if duplicates occur
         gen_done = 0
+        sim2real_priors = _load_sim2real_priors()
         for attempt in range(attempts_cap):
             if gen_done >= per_gen or mut_evals_done >= budget:
                 break
-            parent = rng.choice(elites)
+            parent = _select_parent_sim2real(elites, rng, sim2real_priors)
             mut_src, mut_tag = mutate_candidate_source(
                 parent.source, rng, bandit=bandit, archive=archive, parent_domain=parent.domain
             )
