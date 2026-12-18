@@ -19,8 +19,11 @@ import argparse
 import hashlib
 import io
 import json
+import os
+import signal
 import sys
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -291,6 +294,212 @@ def patch_module_attr(parent_module: nn.Module, attr_name: str, replacement_modu
     return PatchHandle(parent_module, attr_name, original, replacement_module)
 
 
+# ============================================================================
+# Lane-1 / Lane-3 production runtime hooks
+# ============================================================================
+
+
+def is_slot_active(slot: str, *, manifest_path: Path = DEFAULT_MANIFEST_PATH) -> bool:
+    """True iff `slot` has a non-null active record in the manifest.
+
+    Fail-open: returns False when the manifest is missing or unreadable.
+    """
+    try:
+        doc = _load_manifest(manifest_path)
+    except Exception:
+        return False
+    slot_rec = (doc.get("slots") or {}).get(slot)
+    if not isinstance(slot_rec, dict):
+        return False
+    return bool(slot_rec.get("active"))
+
+
+def get_active_slots_summary(
+    manifest_path: Path = DEFAULT_MANIFEST_PATH,
+) -> dict[str, dict[str, Any]]:
+    """Map each active slot to {version, candidate_name, artifact_path, promoted_utc}."""
+    try:
+        doc = _load_manifest(manifest_path)
+    except Exception:
+        return {}
+    slots = doc.get("slots") or {}
+    summary: dict[str, dict[str, Any]] = {}
+    for slot_name in sorted(slots.keys()):
+        rec = slots[slot_name]
+        if not isinstance(rec, dict):
+            continue
+        active = rec.get("active")
+        if not active:
+            continue
+        summary[slot_name] = {
+            "version": int(active.get("version", 0)),
+            "candidate_name": str(active.get("candidate_name") or ""),
+            "artifact_path": str(active.get("artifact_path") or ""),
+            "promoted_utc": str(active.get("promoted_utc") or ""),
+        }
+    return summary
+
+
+def auto_apply_deployed_slot(
+    parent_module: nn.Module,
+    attr_name: str,
+    slot: str,
+    *,
+    d_model: int,
+    d_inner: int | None = None,
+    manifest_path: Path = DEFAULT_MANIFEST_PATH,
+    archive_path: Path = DEFAULT_ARCHIVE_PATH,
+    device: str = "cpu",
+) -> tuple[PatchHandle | None, dict[str, Any]]:
+    """Hot-patch `parent_module.attr_name` with the SHA-256 verified adapter for `slot`.
+
+    Returns `(None, {'applied': False, 'reason': 'slot_not_active'})` when the slot
+    has no active record; otherwise `(handle, {'applied': True, **info})`.
+    """
+    if not is_slot_active(slot, manifest_path=manifest_path):
+        return None, {"applied": False, "reason": "slot_not_active"}
+    adapter, info = build_deployed_adapter(
+        slot,
+        d_model=d_model,
+        d_inner=d_inner,
+        manifest_path=manifest_path,
+        archive_path=archive_path,
+        device=device,
+    )
+    handle = patch_module_attr(parent_module, attr_name, adapter)
+    return handle, {"applied": True, **info}
+
+
+class DeploymentReloader:
+    """Tracks manifest mtime and active slot versions; detects changes for hot reload."""
+
+    def __init__(self, manifest_path: Path = DEFAULT_MANIFEST_PATH) -> None:
+        self.manifest_path = Path(manifest_path)
+        self._lock = threading.Lock()
+        self._reload_requested = False
+        self._last_mtime: float | None = None
+        self._last_summary: dict[str, dict[str, Any]] = {}
+        self._snapshot_state()
+
+    def _snapshot_state(self) -> None:
+        try:
+            mtime = self.manifest_path.stat().st_mtime
+        except OSError:
+            mtime = None
+        with self._lock:
+            self._last_mtime = mtime
+            self._last_summary = get_active_slots_summary(self.manifest_path)
+
+    def install_sighup_handler(self) -> None:
+        """Set the reload_requested flag on SIGHUP (async-signal-safe, lock-free)."""
+
+        def _handler(signum: int, frame: Any) -> None:
+            del signum, frame
+            self._reload_requested = True
+
+        signal.signal(signal.SIGHUP, _handler)
+
+    @property
+    def reload_requested(self) -> bool:
+        return bool(self._reload_requested)
+
+    def consume_reload_requested(self) -> bool:
+        flag = bool(self._reload_requested)
+        self._reload_requested = False
+        return flag
+
+    def poll_changed_slots(self) -> list[str]:
+        """Return slots whose version or active state changed since the last check.
+
+        Also refreshes the internal snapshot (mtime + active summary).
+        """
+        try:
+            mtime = self.manifest_path.stat().st_mtime
+        except OSError:
+            mtime = None
+        current = get_active_slots_summary(self.manifest_path)
+        with self._lock:
+            prev = self._last_summary
+            changed: list[str] = []
+            for slot in sorted(set(prev.keys()) | set(current.keys())):
+                if prev.get(slot) != current.get(slot):
+                    changed.append(slot)
+            self._last_mtime = mtime
+            self._last_summary = current
+        return changed
+
+
+def _infer_d_model(parent: nn.Module, attr_name: str, model: nn.Module | None = None) -> int:
+    """Infer model hidden dimension, preferring `model.config.{hidden_size,d_model}`."""
+    if model is not None:
+        cfg = getattr(model, "config", None)
+        for key in ("hidden_size", "d_model", "dim"):
+            val = getattr(cfg, key, None)
+            if isinstance(val, int) and val > 0:
+                return int(val)
+    attr = getattr(parent, attr_name)
+    for p in attr.parameters():
+        if p.ndim >= 2:
+            # Prefer input/residual dim (`shape[-1]`) over expanded QKV/MLP projection dim
+            return int(p.shape[-1])
+    raise ValueError(f"Cannot infer d_model for attribute {attr_name!r}")
+
+
+def load_upgraded_hf_model(
+    slot: str,
+    base_dir: str | Path,
+    *,
+    layer_attr_path: str,
+    d_model: int | None = None,
+    device: str = "cpu",
+    manifest_path: Path = DEFAULT_MANIFEST_PATH,
+    archive_path: Path = DEFAULT_ARCHIVE_PATH,
+) -> tuple[nn.Module, PatchHandle | None, dict[str, Any]]:
+    """Load a local HF model, then hot-patch the dotted `layer_attr_path` if `slot` is active.
+
+    `layer_attr_path` is e.g. `"layers.14.self_attn"`: numeric segments index sequence
+    containers (`nn.ModuleList`), and the final component is the attribute to replace.
+    """
+    from transformers import AutoModel  # type: ignore
+
+    dev = validate_device(str(device))
+    model = AutoModel.from_pretrained(str(base_dir), local_files_only=True, dtype=torch.bfloat16)
+    model = model.to(dev)
+    model.eval()
+
+    parts = [p for p in str(layer_attr_path).split(".") if p]
+    if len(parts) < 2:
+        raise ValueError(
+            f"layer_attr_path must be a dotted parent+attr path, got {layer_attr_path!r}"
+        )
+    attr_name = parts[-1]
+    parent: Any = model
+    for part in parts[:-1]:
+        parent = parent[int(part)] if part.isdigit() else getattr(parent, part)
+
+    if not is_slot_active(slot, manifest_path=manifest_path):
+        return model, None, {
+            "applied": False,
+            "reason": "slot_not_active",
+            "layer_attr_path": str(layer_attr_path),
+            "device": str(dev),
+        }
+
+    eff_d = int(d_model) if (d_model is not None and d_model > 0) else _infer_d_model(parent, attr_name, model=model)
+    handle, info = auto_apply_deployed_slot(
+        parent,
+        attr_name,
+        slot,
+        d_model=eff_d,
+        manifest_path=manifest_path,
+        archive_path=archive_path,
+        device=str(dev),
+    )
+    info["layer_attr_path"] = str(layer_attr_path)
+    info["device"] = str(dev)
+    return model, handle, info
+
+
 def verify_all_active_deployments(
     *,
     manifest_path: Path = DEFAULT_MANIFEST_PATH,
@@ -428,6 +637,54 @@ def run_self_test() -> dict[str, Any]:
         audit = verify_all_active_deployments(manifest_path=manifest_path)
         assert not audit["ok"] and audit["corrupt_count"] == 1
 
+        # 5. is_slot_active: active vs missing slot vs missing manifest
+        manifest["slots"]["test_slot"]["active"] = {
+            "version": 1,
+            "artifact_path": str(art_path),
+            "artifact_sha256": good_sha,
+            "candidate_name": "prh_orthogonal_jepa_mixer",
+            "candidate_sha256": src_sha,
+            "extra_meta": {"d_inner": 16},
+            "gate": {"promote": True, "wrong_acc": 0},
+        }
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        assert is_slot_active("test_slot", manifest_path=manifest_path) is True
+        assert is_slot_active("no_such_slot", manifest_path=manifest_path) is False
+        assert is_slot_active("test_slot", manifest_path=tdp / "missing.json") is False
+
+        # 6. auto_apply_deployed_slot: active + inactive paths
+        host2 = _DummyHost()
+        handle2, info2 = auto_apply_deployed_slot(
+            host2, "block", "test_slot", d_model=32, manifest_path=manifest_path, device="cpu"
+        )
+        assert handle2 is not None and info2["applied"] is True
+        assert host2.block is handle2._replacement
+        assert handle2.unpatch() is True
+        handle3, info3 = auto_apply_deployed_slot(
+            host2, "block", "no_such_slot", d_model=32, manifest_path=manifest_path, device="cpu"
+        )
+        assert handle3 is None and info3["applied"] is False
+        assert info3["reason"] == "slot_not_active"
+
+        # 7. DeploymentReloader version-change detection
+        reloader = DeploymentReloader(manifest_path)
+        assert reloader.poll_changed_slots() == []
+        manifest["slots"]["test_slot"]["active"]["version"] = 2
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+        changed = reloader.poll_changed_slots()
+        assert changed == ["test_slot"], f"Expected version-change detection, got {changed}"
+        assert reloader.poll_changed_slots() == []
+        prev_sighup = signal.getsignal(signal.SIGHUP)
+        try:
+            reloader.install_sighup_handler()
+            assert reloader.reload_requested is False
+            os.kill(os.getpid(), signal.SIGHUP)
+            assert reloader.reload_requested is True
+            assert reloader.consume_reload_requested() is True
+            assert reloader.reload_requested is False
+        finally:
+            signal.signal(signal.SIGHUP, prev_sighup)
+
     return {
         "ok": True,
         "schema": SCHEMA,
@@ -435,6 +692,9 @@ def run_self_test() -> dict[str, Any]:
         "tamper_rejected": tamper_caught,
         "source_tamper_rejected": src_tamper_caught,
         "patch_unpatch_ok": True,
+        "is_slot_active_ok": True,
+        "auto_apply_ok": True,
+        "reloader_detects_version_change": True,
         "wrong_acc": 0,
     }
 

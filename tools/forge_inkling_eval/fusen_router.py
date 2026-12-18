@@ -1598,6 +1598,60 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_ARCH_DEPLOYMENTS_KEY_SLOTS = (
+    "qwen4_35b_gdn_band4",
+    "qwen4_35b_gdn_l38",
+    "eco_fusen_router_bandit",
+    "goedel_prm_linearize",
+    "uitars_vla_action_head",
+)
+
+
+def _arch_deployments_health_summary(
+    manifest_path: Path = Path("/var/lib/axon-forge/arch_deployments/active_arch_deployments.json"),
+) -> dict[str, Any]:
+    """Fail-open health probe for active architecture deployments.
+
+    Reads *manifest_path* without ever raising.  Returns a summary dict with
+    ``present``, ``active_slots_count``, ``updated_utc``, and ``key_slots``
+    (slot → version) for the five key slots tracked by the router.
+    """
+    result: dict[str, Any] = {
+        "present": False,
+        "active_slots_count": 0,
+        "updated_utc": "",
+        "key_slots": {},
+    }
+    try:
+        if not manifest_path.is_file():
+            return result
+        raw = manifest_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return result
+        result["present"] = True
+        result["updated_utc"] = str(data.get("updated_utc", ""))
+        slots = data.get("slots") or data.get("active_slots") or {}
+        if isinstance(slots, dict):
+            result["active_slots_count"] = len(slots)
+            for key_slot in _ARCH_DEPLOYMENTS_KEY_SLOTS:
+                entry = slots.get(key_slot)
+                if isinstance(entry, dict):
+                    result["key_slots"][key_slot] = str(entry.get("version", ""))
+                elif entry is not None:
+                    result["key_slots"][key_slot] = str(entry)
+        elif isinstance(slots, list):
+            result["active_slots_count"] = len(slots)
+            for item in slots:
+                if isinstance(item, dict):
+                    name = item.get("name") or item.get("slot") or ""
+                    if name in _ARCH_DEPLOYMENTS_KEY_SLOTS:
+                        result["key_slots"][name] = str(item.get("version", ""))
+    except Exception:
+        pass
+    return result
+
+
 try:  # Pillar 1 #201-#210 opt-in hooks (clean stdlib module; never fatal)
     import hotpath_cutover_p201_210 as _p1
 except Exception:  # pragma: no cover
@@ -10609,6 +10663,7 @@ def make_handler(engine: FusenRouterEngine):
                         "path_a_cereworld_graft": True,
                         "cereworld_backbone": engine.cereworld_backbone_status(),
                         "wave6": engine.wave6_status(),
+                        "arch_deployments": _arch_deployments_health_summary(),
                     }
                 ).encode("utf-8")
                 self._send(200, "application/json", raw)
