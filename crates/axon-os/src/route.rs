@@ -9,10 +9,15 @@
 //!   carries a mandatory periodic `audit_sampled` flag so fast-path never loses observability.
 
 use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+const ROUTER_STATE_SCHEMA: &str = "axon.os.router_state/1";
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct CalibrationKey {
     pub model_id: String,
     pub model_rev: String,
@@ -72,6 +77,7 @@ pub struct RouteDecision {
     pub kind: RouteDecisionKind,
 }
 
+#[derive(Debug)]
 pub struct CalibrationRouter {
     policy: CalibrationPolicy,
     windows: HashMap<CalibrationKey, VecDeque<(f64, bool)>>,
@@ -246,6 +252,127 @@ impl CalibrationRouter {
             eligible_for_fastpath,
         }
     }
+
+    /// Atomically persist calibrated routing windows and policy to `path` with a
+    /// SHA-256 tamper-detection digest (`axon.os.router_state/1`).
+    pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
+        use std::io::Write as _;
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        let mut windows: Vec<(CalibrationKey, Vec<(f64, bool)>)> = self
+            .windows
+            .iter()
+            .map(|(k, v)| (k.clone(), v.iter().copied().collect()))
+            .collect();
+        windows.sort_by(|(ka, _), (kb, _)| ka.cmp(kb));
+
+        let body = serde_json::json!({
+            "schema": ROUTER_STATE_SCHEMA,
+            "policy": &self.policy,
+            "windows": &windows,
+            "decision_seq": self.decision_seq,
+            "fastpath_seq": self.fastpath_seq,
+        });
+        let body_bytes =
+            serde_json::to_vec(&body).map_err(|e| format!("serialize router body: {e}"))?;
+        let digest = sha256_hex(&body_bytes);
+
+        let full = serde_json::json!({
+            "schema": ROUTER_STATE_SCHEMA,
+            "policy": &self.policy,
+            "windows": &windows,
+            "decision_seq": self.decision_seq,
+            "fastpath_seq": self.fastpath_seq,
+            "digest_sha256": digest,
+        });
+        let full_bytes =
+            serde_json::to_vec(&full).map_err(|e| format!("serialize router file: {e}"))?;
+
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let fname = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("router_state.json");
+        let tmp_path = path.with_file_name(format!(".{fname}.{}.{}.tmp", std::process::id(), seq));
+        {
+            let mut f = std::fs::File::create(&tmp_path)
+                .map_err(|e| format!("create router tmp: {e}"))?;
+            f.write_all(&full_bytes)
+                .and_then(|_| f.sync_all())
+                .map_err(|e| format!("write/sync router tmp: {e}"))?;
+        }
+        std::fs::rename(&tmp_path, path).map_err(|e| format!("atomic rename router: {e}"))?;
+        Ok(())
+    }
+
+    /// Load and verify a persisted `CalibrationRouter` state file. Fails closed with
+    /// `RouterStateTampered` on schema or SHA-256 digest mismatch.
+    pub fn load_verified(path: &Path) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct RouterStateFile {
+            schema: String,
+            policy: CalibrationPolicy,
+            windows: Vec<(CalibrationKey, Vec<(f64, bool)>)>,
+            decision_seq: u64,
+            fastpath_seq: u64,
+            digest_sha256: String,
+        }
+
+        let bytes = std::fs::read(path).map_err(|e| format!("read router state: {e}"))?;
+        let parsed: RouterStateFile =
+            serde_json::from_slice(&bytes).map_err(|e| format!("parse router state: {e}"))?;
+        if parsed.schema != ROUTER_STATE_SCHEMA {
+            return Err(format!(
+                "RouterStateTampered: unsupported schema `{}`",
+                parsed.schema
+            ));
+        }
+        let body = serde_json::json!({
+            "schema": &parsed.schema,
+            "policy": &parsed.policy,
+            "windows": &parsed.windows,
+            "decision_seq": parsed.decision_seq,
+            "fastpath_seq": parsed.fastpath_seq,
+        });
+        let body_bytes =
+            serde_json::to_vec(&body).map_err(|e| format!("re-serialize router body: {e}"))?;
+        let computed = sha256_hex(&body_bytes);
+        if computed != parsed.digest_sha256 {
+            return Err(format!(
+                "RouterStateTampered: digest mismatch (expected {}, got {computed})",
+                parsed.digest_sha256
+            ));
+        }
+
+        let mut windows = HashMap::with_capacity(parsed.windows.len());
+        let win_cap = parsed.policy.window_size.max(1);
+        for (k, entries) in parsed.windows {
+            let mut q = VecDeque::with_capacity(entries.len().min(win_cap));
+            let skip = entries.len().saturating_sub(win_cap);
+            for item in entries.into_iter().skip(skip) {
+                q.push_back(item);
+            }
+            windows.insert(k, q);
+        }
+        Ok(Self {
+            policy: parsed.policy,
+            windows,
+            pending: HashMap::new(),
+            pending_order: VecDeque::new(),
+            decision_seq: parsed.decision_seq,
+            fastpath_seq: parsed.fastpath_seq,
+        })
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let d = Sha256::digest(bytes);
+    let mut out = String::with_capacity(d.len() * 2);
+    for b in d {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 pub fn apply_temperature_scaling(p: f64, temperature: f64) -> f64 {

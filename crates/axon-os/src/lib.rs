@@ -36,6 +36,7 @@ pub mod record;
 pub mod repair_envelope;
 pub mod replay;
 pub mod route;
+pub mod rsi_loop;
 pub mod run_ledger;
 pub mod runtime;
 pub mod supervisor;

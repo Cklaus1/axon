@@ -18,6 +18,7 @@ fn usage() {
            task run [--isolation <landlock|pod_wasm|microvm>] [--fuel <N>] <world_id> <program> [args...]\n\
            pool warm [standby_slots]\n\
            pool status\n\
+           rsi run <label> <verify_program> [args...]\n\
            route decide <model_id> <model_rev> <task_class> <epoch> <conf>\n\
            route calibration <model_id> <model_rev> <task_class> <epoch>\n\
            silicon verify <path_or_inline_src>\n\
@@ -153,6 +154,22 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
                 "status" => Ok(("microvm.pool_status".into(), serde_json::json!({}))),
                 other => Err(format!("unknown pool subcommand `{other}`")),
             }
+        }
+        "rsi" => {
+            if cmd.len() < 4 || cmd[1] != "run" {
+                return Err("usage: rsi run <label> <verify_program> [args...]".into());
+            }
+            let label = &cmd[2];
+            let program = &cmd[3];
+            let args: Vec<&str> = cmd[4..].iter().map(|s| s.as_str()).collect();
+            Ok((
+                "rsi.run_candidate".into(),
+                serde_json::json!({
+                    "label": label,
+                    "verify_program": program,
+                    "verify_args": args,
+                }),
+            ))
         }
         "route" => {
             if cmd.len() < 2 {

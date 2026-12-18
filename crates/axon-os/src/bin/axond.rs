@@ -149,6 +149,7 @@ fn main() -> ExitCode {
                 "world.rollback",
                 "world.destroy",
                 "world.ephemeral_run",
+                "rsi.run_candidate",
                 "task.run",
                 "route.decide",
                 "route.record_outcome",

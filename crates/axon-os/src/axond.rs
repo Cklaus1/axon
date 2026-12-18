@@ -189,6 +189,7 @@ pub struct AxondState {
     pub compile_cache: crate::gpu_broker::CompileArtifactCache,
     pub microvm_pool: Option<std::sync::Arc<crate::microvm_pool::MicroVmPool>>,
     pub cache_path: Option<std::path::PathBuf>,
+    pub router_path: Option<std::path::PathBuf>,
 }
 
 fn parse_calibration_key(params: &serde_json::Value) -> Result<crate::route::CalibrationKey, String> {
@@ -253,6 +254,7 @@ impl AxondState {
             "microvm.pool_warm" => self.rpc_microvm_pool_warm(sid, &req.params),
             "microvm.pool_status" => self.rpc_microvm_pool_status(sid),
             "world.ephemeral_run" => self.rpc_world_ephemeral_run(sid, &req.params),
+            "rsi.run_candidate" => self.rpc_rsi_run_candidate(sid, &req.params),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
     }
@@ -504,7 +506,17 @@ impl AxondState {
         let decision_id = params.get("decision_id").and_then(|v| v.as_str()).ok_or("missing decision_id")?;
         let ground_truth_ok = params.get("ground_truth_ok").and_then(|v| v.as_bool()).ok_or("missing ground_truth_ok")?;
         self.router.record_outcome(decision_id, &lineage, ground_truth_ok)?;
+        if let Some(ref rp) = self.router_path {
+            let _ = self.router.save_atomic(rp);
+        }
         Ok(serde_json::json!({ "ok": true }))
+    }
+
+    fn rpc_rsi_run_candidate(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let req: crate::rsi_loop::RsiCandidateRequest = serde_json::from_value(params.clone())
+            .map_err(|e| format!("invalid rsi.run_candidate params: {e}"))?;
+        let receipt = crate::rsi_loop::run_rsi_candidate(self, sid, &req)?;
+        serde_json::to_value(&receipt).map_err(|e| e.to_string())
     }
 
     fn rpc_route_calibration(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -701,19 +713,32 @@ impl AxondState {
         } else {
             crate::gpu_broker::CompileArtifactCache::new(256)
         };
+        let router_path = Some(root_dir.join("router_state.json"));
+        let router = if let Some(ref p) = router_path {
+            if p.exists() {
+                crate::route::CalibrationRouter::load_verified(p).unwrap_or_else(|_| {
+                    crate::route::CalibrationRouter::new(crate::route::CalibrationPolicy::default())
+                })
+            } else {
+                crate::route::CalibrationRouter::new(crate::route::CalibrationPolicy::default())
+            }
+        } else {
+            crate::route::CalibrationRouter::new(crate::route::CalibrationPolicy::default())
+        };
         Ok(Self {
             worlds,
             sessions: SessionTable::new(),
             slices: SlicePolicy::default(),
             promote,
             artifacts: ArtifactStore::new(),
-            router: crate::route::CalibrationRouter::new(crate::route::CalibrationPolicy::default()),
+            router,
             kv_registry: crate::model_svc::KvPrefixRegistry::new(),
             shadows: crate::model_svc::ShadowSlotRegistry::new(),
             peer_sessions: HashMap::new(),
             compile_cache,
             microvm_pool: None,
             cache_path,
+            router_path,
         })
     }
 
@@ -1489,6 +1514,7 @@ mod tests {
             compile_cache: crate::gpu_broker::CompileArtifactCache::new(256),
             microvm_pool: None,
             cache_path: None,
+            router_path: None,
         }
     }
 
