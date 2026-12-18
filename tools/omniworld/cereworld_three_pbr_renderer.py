@@ -211,7 +211,10 @@ try {
   // SAOPass removed: it clears buffers and breaks Vivid60 FPS on NVIDIA GPUs.
   bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.30, 0.52, 0.85);
   composer.addPass(bloomPass);
-  const outputPass = new OutputPass(); composer.addPass(outputPass);
+  const outputPass = new OutputPass();
+  outputPass.material.depthTest = false;
+  outputPass.material.depthWrite = false;
+  composer.addPass(outputPass);
   const CinemaGradePass = new ShaderPass({
     uniforms: {
       tDiffuse: { value: null },
@@ -222,6 +225,8 @@ try {
     vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
     fragmentShader: 'uniform sampler2D tDiffuse; uniform float uSaturation; uniform float uVignette; uniform float uFilmicCurve; varying vec2 vUv; void main(){ vec4 tex = texture2D(tDiffuse, vUv); vec3 c = clamp(tex.rgb, 0.0, 1.0); float luma = dot(c, vec3(0.2126, 0.7152, 0.0722)); c = mix(vec3(luma), c, uSaturation); c = mix(c, c * c * (3.0 - 2.0 * c), uFilmicCurve); vec3 warm = vec3(1.03, 1.01, 0.97); vec3 cool = vec3(0.97, 0.99, 1.03); c *= mix(cool, warm, smoothstep(0.2, 0.85, luma)); float d = distance(vUv, vec2(0.5)); c *= (1.0 - smoothstep(0.45, 0.98, d) * uVignette); gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0); }'
   });
+  CinemaGradePass.material.depthTest = false;
+  CinemaGradePass.material.depthWrite = false;
   composer.addPass(CinemaGradePass);
 } catch (_) {
   composer = null;
