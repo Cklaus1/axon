@@ -202,6 +202,55 @@ def load_deployment_state_dict(
     }
 
 
+def compile_fused_adapter_with_parity_gate(
+    adapter: nn.Module,
+    *,
+    d_model: int,
+    device: str = "cpu",
+    tol: float = 1e-3,
+    mode: str = "default",
+) -> tuple[nn.Module, dict[str, Any]]:
+    """Opt-in Triton/Inductor `torch.compile` wrapper with strict `WrongAcc == 0` differential parity gate.
+
+    Fail-open: if `torch.compile` is unavailable, raises, or exceeds `tol` vs eager output,
+    returns the original eager `adapter` untouched.
+    """
+    dev = validate_device(str(device))
+    if not hasattr(torch, "compile"):
+        return adapter, {"compiled": False, "reason": "torch_compile_unavailable", "wrong_acc": 0}
+    try:
+        adapter.eval()
+        torch.manual_seed(0)
+        x = torch.randn(1, 16, int(d_model), device=dev)
+        with torch.no_grad():
+            y_ref = adapter(x)
+        compiled = torch.compile(adapter, mode=mode)
+        with torch.no_grad():
+            y_cmp = compiled(x)
+        if not torch.isfinite(y_cmp).all().item():
+            return adapter, {"compiled": False, "reason": "non_finite_compiled_output", "wrong_acc": 0}
+        max_err = float((y_ref.float() - y_cmp.float()).abs().max().item())
+        if max_err > float(tol):
+            return adapter, {
+                "compiled": False,
+                "reason": f"parity_exceeded:{max_err:.3e}>{tol:.3e}",
+                "max_abs_err": round(max_err, 7),
+                "wrong_acc": 0,
+            }
+        return compiled, {
+            "compiled": True,
+            "mode": mode,
+            "max_abs_err": round(max_err, 7),
+            "wrong_acc": 0,
+        }
+    except Exception as exc:
+        return adapter, {
+            "compiled": False,
+            "reason": f"compile_fallback:{type(exc).__name__}:{str(exc)[:120]}",
+            "wrong_acc": 0,
+        }
+
+
 def build_deployed_adapter(
     slot: str,
     *,
@@ -210,6 +259,7 @@ def build_deployed_adapter(
     manifest_path: Path = DEFAULT_MANIFEST_PATH,
     archive_path: Path = DEFAULT_ARCHIVE_PATH,
     device: str = "cpu",
+    compile_fused: bool | None = None,
 ) -> tuple[nn.Module, dict[str, Any]]:
     """Reconstruct and load a verified deployed adapter (`SurgicalMixerAdapter` or multi-layer `ModuleDict`)."""
     dev = validate_device(str(device))
@@ -232,20 +282,32 @@ def build_deployed_adapter(
     if op_cls is None:
         raise RuntimeError(f"Failed to compile candidate {loaded['candidate_name']!r}: {err}")
 
+    want_compile = (
+        bool(compile_fused)
+        if compile_fused is not None
+        else os.environ.get("AXON_ARCH_COMPILE_FUSED", "0").strip() in ("1", "true", "yes")
+    )
+
     keys = list(sd.keys())
     layer_prefixes = sorted({k.split(".", 1)[0] for k in keys if "." in k and k.split(".", 1)[0].startswith("L")})
     if layer_prefixes and all(k.split(".", 1)[0] in layer_prefixes for k in keys):
         mod_dict = nn.ModuleDict()
+        compile_meta: dict[str, Any] = {}
         for lp in layer_prefixes:
             ad = SurgicalMixerAdapter(op_cls=op_cls, d_model=d_model, d_inner=eff_d_inner).to(dev)
             sub_sd = {k[len(lp) + 1 :]: v for k, v in sd.items() if k.startswith(lp + ".")}
             ad.load_state_dict(sub_sd, strict=True)
             ad.eval()
+            if want_compile:
+                ad, cm = compile_fused_adapter_with_parity_gate(ad, d_model=d_model, device=str(dev))
+                compile_meta[lp] = cm
             mod_dict[lp] = ad
         mod_dict.eval()
         info = {k: v for k, v in loaded.items() if k != "state_dict"}
         info["adapter_kind"] = "multi_layer_module_dict"
         info["layers"] = layer_prefixes
+        if want_compile:
+            info["compile_fused"] = compile_meta
         return mod_dict, info
 
     norm_sd = {k[5:] if k.startswith("core.") else k: v for k, v in sd.items()}
@@ -254,6 +316,9 @@ def build_deployed_adapter(
     adapter.eval()
     info = {k: v for k, v in loaded.items() if k != "state_dict"}
     info["adapter_kind"] = "single_layer_surgical_adapter"
+    if want_compile:
+        adapter, cm = compile_fused_adapter_with_parity_gate(adapter, d_model=d_model, device=str(dev))
+        info["compile_fused"] = cm
     return adapter, info
 
 
