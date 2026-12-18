@@ -146,6 +146,18 @@ RUNTIME_CONSUMERS: tuple[RuntimeConsumerSpec, ...] = (
         reload_action="Auto-loads via arch_deployment_loader on startup / SIGHUP",
     ),
     RuntimeConsumerSpec(
+        slot_pattern="cyber_living_media",
+        runtime_kind="python_worker",
+        source_hint=str(OMNIWORLD_DIR / "cereworld_cyber_living_media.py"),
+        reload_action="Auto-loads cyber_living_media_fsq_twin via arch_deployment_loader",
+    ),
+    RuntimeConsumerSpec(
+        slot_pattern="cyber_",
+        runtime_kind="python_worker",
+        source_hint=str(OMNIWORLD_DIR / "fusen_cyber_lanes.py"),
+        reload_action="Auto-loads cyber_* defensive slots via arch_deployment_loader",
+    ),
+    RuntimeConsumerSpec(
         slot_pattern="goedel_",
         runtime_kind="specialist_hf",
         source_hint=str(OMNIWORLD_DIR / "system2_reasoning_amplifier.py"),
