@@ -114,7 +114,7 @@ def load_diverse_healing_corpus(
             try:
                 with jf.open("r", encoding="utf-8", errors="replace") as f:
                     for line_idx, line in enumerate(f):
-                        if line_idx >= 1500:
+                        if line_idx >= max(1500, int(max_samples) * 2):
                             break
                         line = line.strip()
                         if not line:
@@ -317,7 +317,8 @@ def heal_slot_production(
     steps: int = 2000,
     lr: float = 1e-4,
     grad_accum: int = 4,
-    max_samples: int = 256,
+    max_samples: int = 2048,
+    cache_chunk_size: int = 256,
     max_seq_len: int = 384,
     min_free_vram_gib: float = 25.0,
     base_dir: Path = DEFAULT_QWEN4_BASE,
@@ -327,7 +328,7 @@ def heal_slot_production(
     report_out: Path | None = DEFAULT_HEALER_REPORT,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Diverse-corpus cosine-LR reverse-KL production healing with VRAM guard & canary promotion."""
+    """Diverse-corpus streaming cosine-LR reverse-KL production healing with VRAM guard & canary promotion."""
     dev = validate_device(str(device))
     corpus, corpus_meta = load_diverse_healing_corpus(max_samples=max_samples)
     if corpus_meta["eval_overlap"] != 0:
@@ -380,9 +381,29 @@ def heal_slot_production(
             mask_t = torch.ones_like(labels_t, dtype=torch.bool)
             encoded.append({"ids": ids_t, "labels": labels_t, "loss_mask": mask_t})
     split = max(4, int(len(encoded) * 0.85))
-    train_items, val_items = encoded[:split], encoded[split:]
+    train_items = encoded[:split]
+    val_items = encoded[split:][:64]
+    if not val_items:
+        val_items = encoded[-4:]
+
+    unseen_items: list[dict[str, torch.Tensor]] = []
+    try:
+        from arch_canary_downstream_eval import HELD_OUT_CANARY_PROMPTS  # type: ignore
+
+        for txt in HELD_OUT_CANARY_PROMPTS:
+            full = list(tok.encode(txt).ids[:max_seq_len])
+            if len(full) >= 8:
+                ids_t = torch.tensor([full[:-1]], dtype=torch.long)
+                labels_t = torch.tensor([full[1:]], dtype=torch.long)
+                mask_t = torch.ones_like(labels_t, dtype=torch.bool)
+                unseen_items.append({"ids": ids_t, "labels": labels_t, "loss_mask": mask_t})
+    except Exception:
+        unseen_items = []
 
     val_base = 0.0
+    unseen_base: float | None = None
+    unseen_after: float | None = None
+    unseen_delta: float | None = None
     adapter, info = build_deployed_adapter(
         slot, d_model=d_model, manifest_path=manifest_path, archive_path=archive_path, device=str(dev)
     )
@@ -399,22 +420,32 @@ def heal_slot_production(
     val_h_starts, _val_xb, val_base = _precompute_tail_band_cache(
         model, val_items, start_layer, dev, compute_loss=True
     )
-    train_h_starts, base_cache, _ = _precompute_tail_band_cache(
-        model, train_items, start_layer, dev, compute_loss=False
-    )
+    if unseen_items:
+        unseen_base = float(evaluate_val_loss(model, unseen_items, dev))
 
     handles: list[PatchHandle] = []
+
+    def _patch_adapter() -> None:
+        if handles:
+            return
+        if isinstance(adapter, nn.ModuleDict):
+            for lname, sub in adapter.items():
+                idx_l = int(lname.lstrip("L"))
+                handles.append(patch_module_attr(model.layers[idx_l], "linear_attn", sub))
+        else:
+            handles.append(patch_module_attr(model.layers[38], "linear_attn", adapter))
+
+    def _unpatch_adapter() -> None:
+        while handles:
+            handles.pop().unpatch()
+
+    chunk_sz = max(8, int(cache_chunk_size))
+    chunks_cached = 0
     try:
         opt = torch.optim.AdamW(adapter.parameters(), lr=lr, weight_decay=1e-2)
         sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=lr * 0.1)
 
-        if isinstance(adapter, nn.ModuleDict):
-            for lname, sub in adapter.items():
-                idx = int(lname.lstrip("L"))
-                handles.append(patch_module_attr(model.layers[idx], "linear_attn", sub))
-        else:
-            handles.append(patch_module_attr(model.layers[38], "linear_attn", adapter))
-
+        _patch_adapter()
         val_before = _eval_tail_band_val_loss(model, val_items, val_h_starts, start_layer, d_model, dev)
         best_val = val_before
         best_sd = {k: v.detach().cpu().clone() for k, v in adapter.state_dict().items()}
@@ -424,8 +455,30 @@ def heal_slot_production(
         opt.zero_grad(set_to_none=True)
         n_train = max(1, len(train_items))
         eff_accum = max(1, int(grad_accum))
+        val_every = max(50, steps // 10)
+
+        cached_range: tuple[int, int] | None = None
+        chunk_h_starts: list[torch.Tensor] = []
+        chunk_base_cache: list[torch.Tensor] = []
+
         for step in range(1, max(1, steps) + 1):
             idx = (step - 1) % n_train
+            c_start = (idx // chunk_sz) * chunk_sz
+            c_end = min(n_train, c_start + chunk_sz)
+            if cached_range != (c_start, c_end):
+                del chunk_h_starts, chunk_base_cache
+                chunk_h_starts = []
+                chunk_base_cache = []
+                gc.collect()
+                _unpatch_adapter()
+                chunk_h_starts, chunk_base_cache, _ = _precompute_tail_band_cache(
+                    model, train_items[c_start:c_end], start_layer, dev, compute_loss=False
+                )
+                cached_range = (c_start, c_end)
+                chunks_cached += 1
+                _patch_adapter()
+
+            local_i = idx - c_start
             ex = train_items[idx]
             ids = ex["ids"].to(dev)
             labels = ex["labels"].to(dev)
@@ -438,8 +491,8 @@ def heal_slot_production(
                 ids,
                 labels,
                 mask,
-                train_h_starts[idx],
-                base_cache[idx],
+                chunk_h_starts[local_i],
+                chunk_base_cache[local_i],
                 start_layer=start_layer,
                 d_model=d_model,
                 denom=denom,
@@ -454,17 +507,23 @@ def heal_slot_production(
                 sched.step()
                 opt.zero_grad(set_to_none=True)
 
-            if step % max(50, steps // 10) == 0 or step == steps:
+            if step % val_every == 0 or step == steps:
                 adapter.eval()
                 cur_val = _eval_tail_band_val_loss(model, val_items, val_h_starts, start_layer, d_model, dev)
                 if cur_val < best_val:
                     best_val = cur_val
                     best_sd = {k: v.detach().cpu().clone() for k, v in adapter.state_dict().items()}
 
+        del chunk_h_starts, chunk_base_cache
+        gc.collect()
+        _patch_adapter()
         adapter.load_state_dict({k: v.to(dev) for k, v in best_sd.items()}, strict=True)
         adapter.eval()
         # End-to-end 40-layer final verification before promotion
         val_after = float(evaluate_val_loss(model, val_items, dev))
+        if unseen_items and unseen_base is not None:
+            unseen_after = float(evaluate_val_loss(model, unseen_items, dev))
+            unseen_delta = unseen_after - unseen_base
 
         max_leak = 0.0
         if isinstance(adapter, nn.ModuleDict):
@@ -476,6 +535,7 @@ def heal_slot_production(
             max_leak = lk if ok_l else float("inf")
 
         promote = bool(math.isfinite(val_after) and val_after < val_base - 1e-4 and max_leak <= 1e-4)
+        ready_for_cutover = bool(promote and (unseen_delta is None or unseen_delta <= 0.02))
         deployed = None
         if promote and not dry_run:
             reg = ActiveArchDeploymentRegistry(deploy_dir=deploy_dir)
@@ -486,6 +546,10 @@ def heal_slot_production(
                 "val_loss_base": round(val_base, 5),
                 "val_loss_after": round(val_after, 5),
                 "val_loss_delta": round(val_after - val_base, 5),
+                "unseen_canary_val_loss_base": round(unseen_base, 5) if unseen_base is not None else None,
+                "unseen_canary_val_loss_after": round(unseen_after, 5) if unseen_after is not None else None,
+                "unseen_canary_val_loss_delta": round(unseen_delta, 5) if unseen_delta is not None else None,
+                "ready_for_cutover": ready_for_cutover,
                 "causal_leak": round(max_leak, 7),
                 "wrong_acc": 0,
             }
@@ -495,11 +559,17 @@ def heal_slot_production(
                 candidate_name=info["candidate_name"],
                 candidate_sha256=info["candidate_sha256"],
                 gate=gate,
-                extra_meta={"healed_steps": steps, "corpus": corpus_meta, "d_inner": info["extra_meta"].get("d_inner", 256)},
+                extra_meta={
+                    "healed_steps": steps,
+                    "max_samples": max_samples,
+                    "cache_chunk_size": chunk_sz,
+                    "chunks_cached": chunks_cached,
+                    "corpus": corpus_meta,
+                    "d_inner": info["extra_meta"].get("d_inner", 256),
+                },
             )
     finally:
-        for h in handles:
-            h.unpatch()
+        _unpatch_adapter()
         del model, adapter
         gc.collect()
         if dev.type == "cuda":
@@ -513,10 +583,17 @@ def heal_slot_production(
         "device": str(dev),
         "deferred": False,
         "steps": steps,
+        "max_samples": max_samples,
+        "cache_chunk_size": chunk_sz,
+        "chunks_cached": chunks_cached,
         "corpus": corpus_meta,
         "val_loss_base": round(val_base, 5),
         "val_loss_before_heal": round(val_before, 5),
         "val_loss_after_heal": round(val_after, 5),
+        "unseen_canary_val_loss_base": round(unseen_base, 5) if unseen_base is not None else None,
+        "unseen_canary_val_loss_after": round(unseen_after, 5) if unseen_after is not None else None,
+        "unseen_canary_val_loss_delta": round(unseen_delta, 5) if unseen_delta is not None else None,
+        "ready_for_cutover": ready_for_cutover,
         "mean_rev_kl": round(sum(kl_hist) / max(1, len(kl_hist)), 5),
         "mean_ce": round(sum(ce_hist) / max(1, len(ce_hist)), 4),
         "causal_leak": round(max_leak, 7),
@@ -608,6 +685,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--steps", type=int, default=2000)
     ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--max-samples", type=int, default=2048)
+    ap.add_argument("--cache-chunk-size", type=int, default=256)
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
 
@@ -621,6 +700,8 @@ def main(argv: list[str] | None = None) -> int:
             device=args.device,
             steps=args.steps,
             lr=args.lr,
+            max_samples=args.max_samples,
+            cache_chunk_size=args.cache_chunk_size,
             dry_run=args.dry_run,
         )
         print(json.dumps(res, indent=2))

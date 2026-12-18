@@ -221,6 +221,16 @@ def prepare_cerepack_v4_canary(
     return plan
 
 
+def _default_rollback_cmd() -> list[str]:
+    """Build baseline GPU-0 rollback command independently of any canary artifacts or manifest."""
+    return _build_docker_run_cmd(
+        container_name=BASELINE_CONTAINER,
+        lib_host_path=DEFAULT_BASE_LIB,
+        config_rel_in_src=f"configs/runtime/{DEFAULT_BASE_TOML.name}",
+        prh_jepa_gru_path=None,
+    )
+
+
 def _wait_health_and_smoke(port: int = CANARY_PORT, timeout_s: int = 120) -> tuple[bool, str]:
     deadline = time.monotonic() + timeout_s
     health_url = f"http://127.0.0.1:{port}/health"
@@ -244,7 +254,10 @@ def _wait_health_and_smoke(port: int = CANARY_PORT, timeout_s: int = 120) -> tup
                 "temperature": 0.0,
             }
         ).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer dev-a-token",
+        },
         method="POST",
     )
     try:
@@ -258,10 +271,11 @@ def _wait_health_and_smoke(port: int = CANARY_PORT, timeout_s: int = 120) -> tup
         return False, f"smoke_error:{type(exc).__name__}:{exc}"
 
 
-def rollback_to_baseline(plan: dict[str, Any]) -> dict[str, Any]:
+def rollback_to_baseline(plan: dict[str, Any] | None = None) -> dict[str, Any]:
+    rb_cmd = plan["rollback_cmd"] if (isinstance(plan, dict) and plan.get("rollback_cmd")) else _default_rollback_cmd()
     subprocess.run(["docker", "rm", "-f", CANARY_CONTAINER], capture_output=True, text=True, check=False)
     subprocess.run(["docker", "rm", "-f", BASELINE_CONTAINER], capture_output=True, text=True, check=False)
-    res = subprocess.run(plan["rollback_cmd"], capture_output=True, text=True, check=False)
+    res = subprocess.run(rb_cmd, capture_output=True, text=True, check=False)
     return {
         "ok": res.returncode == 0,
         "action": "rollback",
@@ -359,7 +373,11 @@ def run_self_test() -> dict[str, Any]:
         assert not any("CERE_CEREV6_PRH_JEPA_GRU" in tok for tok in plan["rollback_cmd"])
         assert plan_p.is_file()
 
-    return {"ok": True, "self_test": "passed", "checks": 6, "wrong_acc": 0}
+        # 3. Emergency rollback works independently of any canary files/manifest
+        em_rb = _default_rollback_cmd()
+        assert BASELINE_CONTAINER in em_rb and not any("CERE_CEREV6_PRH_JEPA_GRU" in tok for tok in em_rb)
+
+    return {"ok": True, "self_test": "passed", "checks": 7, "wrong_acc": 0}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -376,13 +394,14 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(run_self_test(), indent=2))
         return 0
 
+    if args.rollback:
+        res = rollback_to_baseline(None)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+
     plan = prepare_cerepack_v4_canary(slot=args.slot)
     if args.boot_canary:
         res = boot_canary_with_autorollback(plan, timeout_s=args.timeout_s)
-        print(json.dumps(res, indent=2))
-        return 0 if res.get("ok") else 1
-    if args.rollback:
-        res = rollback_to_baseline(plan)
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
 

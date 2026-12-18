@@ -194,8 +194,8 @@ def consume_auto_kernelize_queue(
     for t in raw_targets:
         if not isinstance(t, dict) or not t.get("slot"):
             continue
-        vd = float(t.get("val_loss_delta") or 0.0)
-        spd = float(t.get("eager_speedup_ratio") or 1.0)
+        vd = float(t["val_loss_delta"]) if t.get("val_loss_delta") is not None else 0.0
+        spd = float(t["eager_speedup_ratio"]) if t.get("eager_speedup_ratio") is not None else 1.0
         roi_score = round(abs(vd) / max(spd, 0.05), 5)
         backend = str(t.get("target_backend") or ("cuda_cerestep" if str(t["slot"]).startswith("qwen4_") else "triton_fused"))
         blueprints.append(
@@ -244,6 +244,7 @@ def run_consumers(
     max_domains: int = 4,
     dry_run: bool = False,
     verify_cerestep: bool = False,
+    refresh_stage4: bool = True,
     runner: Callable[[list[str], dict[str, str], int], dict[str, Any]] = _default_runner,
 ) -> dict[str, Any]:
     loop1 = consume_targeted_synth_queue(
@@ -258,7 +259,7 @@ def run_consumers(
         runner=runner,
     )
     stage4_refreshed = False
-    if not dry_run:
+    if refresh_stage4 and not dry_run:
         try:
             from arch_upgrade_stage4_rsi import run_stage4_activation_audit, run_upgrade_bench_rsi_loops  # type: ignore
 
@@ -336,6 +337,7 @@ def run_self_test() -> dict[str, Any]:
             out_path=out_p,
             max_domains=4,
             dry_run=False,
+            refresh_stage4=False,
             runner=mock_runner,
         )
         assert rep["ok"] is True and rep["wrong_acc"] == 0
