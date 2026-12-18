@@ -1465,6 +1465,28 @@ pub fn run_installer_cli(args: &[String]) -> Result<String, String> {
             let rec = execute_pod_install(&prefix_dir, &probe)?;
             serde_json::to_string_pretty(&rec).map_err(|e| e.to_string())
         }
+        "desktop" => {
+            let mut prefix: Option<PathBuf> = None;
+            let mut keymap = "ubuntu".to_string();
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--prefix" if i + 1 < args.len() => {
+                        i += 1;
+                        prefix = Some(PathBuf::from(&args[i]));
+                    }
+                    "--keymap" if i + 1 < args.len() => {
+                        i += 1;
+                        keymap = args[i].clone();
+                    }
+                    other => return Err(format!("desktop: unknown argument `{other}`")),
+                }
+                i += 1;
+            }
+            let prefix_dir = prefix.ok_or("desktop requires --prefix <DIR>")?;
+            let plan = stage_desktop_session_install(&prefix_dir, &keymap)?;
+            serde_json::to_string_pretty(&plan).map_err(|e| e.to_string())
+        }
         "rollback-ubuntu" => {
             let mut prefix: Option<PathBuf> = None;
             let mut purge = false;
@@ -1492,6 +1514,103 @@ pub fn run_installer_cli(args: &[String]) -> Result<String, String> {
         }
         other => Err(format!("unknown installer subcommand `{other}`\n{}", installer_usage())),
     }
+}
+
+// ============================================================================
+// Wave D6 — Non-Destructive Wayland Session Desktop Installer + Ubuntu Rollback
+// ============================================================================
+
+pub const DESKTOP_INSTALL_SCHEMA: &str = "axon.os.desktop_install/1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DesktopSessionStagePlan {
+    pub schema: String,
+    pub profile: String,
+    pub keymap_preset: String,
+    pub driver_mode: String,
+    pub staged_session_file: PathBuf,
+    pub target_system_session_path: String,
+    pub rollback_script_path: PathBuf,
+    pub ubuntu_rollback_preserved: bool,
+    pub hw_plan: crate::hw_drivers::HardwarePackPlan,
+    pub plan_sha256: String,
+}
+
+/// Stage a non-destructive Axon OS Wayland Desktop session strictly inside `prefix_dir`
+/// (never modifies host `/usr/share/wayland-sessions`, `/boot`, or user dotfiles).
+pub fn stage_desktop_session_install(
+    prefix_dir: &Path,
+    keymap_preset: &str,
+) -> Result<DesktopSessionStagePlan, String> {
+    let keymap = match keymap_preset.trim().to_ascii_lowercase().as_str() {
+        "ubuntu" => "ubuntu",
+        "vim" => "vim",
+        other => {
+            return Err(format!(
+                "DesktopInstallerInvalidKeymap: `{other}` (expected ubuntu|vim)"
+            ));
+        }
+    };
+    let ws_dir = prefix_dir.join("wayland-sessions");
+    fs::create_dir_all(&ws_dir).map_err(|e| format!("mkdir wayland-sessions: {e}"))?;
+
+    let staged_session_file = ws_dir.join("axon-desktop.desktop");
+    let desktop_entry = format!(
+        "[Desktop Entry]\n\
+         Name=Axon OS Desktop ({keymap})\n\
+         Comment=AI-Native Wayland Desktop backed by axond Worlds & Firecracker KVM\n\
+         Exec=/usr/local/bin/axon-desktop-session --keymap {keymap}\n\
+         Type=Application\n\
+         DesktopNames=AxonOS;Hyprland\n"
+    );
+    fs::write(&staged_session_file, desktop_entry.as_bytes())
+        .map_err(|e| format!("write axon-desktop.desktop: {e}"))?;
+
+    let rollback_script_path = prefix_dir.join("rollback_to_ubuntu.sh");
+    let rollback_script = "\
+#!/usr/bin/env bash
+# 1-click non-destructive rollback from Axon OS Desktop session back to stock Ubuntu.
+set -euo pipefail
+echo \"Axon OS Desktop rollback: select 'Ubuntu' at GDM/greetd login or remove staged session file.\"
+echo \"Zero host Ubuntu packages, /boot entries, or user dotfiles were modified.\"
+";
+    fs::write(&rollback_script_path, rollback_script.as_bytes())
+        .map_err(|e| format!("write rollback_to_ubuntu.sh: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&rollback_script_path, fs::Permissions::from_mode(0o755));
+    }
+
+    let hw_plan = crate::hw_drivers::plan_live_host(false);
+    let mut h = Sha256::new();
+    h.update(DESKTOP_INSTALL_SCHEMA.as_bytes());
+    h.update(b"\0");
+    h.update(keymap.as_bytes());
+    h.update(b"\0");
+    h.update(desktop_entry.as_bytes());
+    h.update(b"\0");
+    h.update(hw_plan.plan_sha256.as_bytes());
+    let plan_sha256 = crate::microvm_task::hex_encode(&h.finalize());
+
+    let plan = DesktopSessionStagePlan {
+        schema: DESKTOP_INSTALL_SCHEMA.to_string(),
+        profile: "desktop".to_string(),
+        keymap_preset: keymap.to_string(),
+        driver_mode: hw_plan.mode.clone(),
+        staged_session_file,
+        target_system_session_path: "/usr/share/wayland-sessions/axon-desktop.desktop".to_string(),
+        rollback_script_path,
+        ubuntu_rollback_preserved: true,
+        hw_plan,
+        plan_sha256,
+    };
+    fs::write(
+        prefix_dir.join("desktop_session_plan.json"),
+        serde_json::to_vec_pretty(&plan).map_err(|e| e.to_string())?,
+    )
+    .map_err(|e| format!("write desktop_session_plan.json: {e}"))?;
+    Ok(plan)
 }
 
 #[cfg(test)]
@@ -1772,6 +1891,39 @@ mod tests {
         let rb_val: serde_json::Value = serde_json::from_str(&rb).unwrap();
         assert_eq!(rb_val["host_ubuntu_restored"], true);
         assert!(!vm_prefix.exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_d6_desktop_session_installer_and_ubuntu_rollback() {
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_wave_d6_inst_{pid}"));
+        let _ = fs::remove_dir_all(&tmp);
+        let prefix = tmp.join("desktop_stage");
+        let sv = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        let out = run_installer_cli(&sv(&[
+            "desktop",
+            "--prefix",
+            prefix.to_str().unwrap(),
+            "--keymap",
+            "vim",
+        ]))
+        .expect("install desktop");
+        let plan: DesktopSessionStagePlan = serde_json::from_str(&out).unwrap();
+        assert_eq!(plan.schema, DESKTOP_INSTALL_SCHEMA);
+        assert_eq!(plan.profile, "desktop");
+        assert_eq!(plan.keymap_preset, "vim");
+        assert_eq!(plan.driver_mode, "ubuntu-host-inherit");
+        assert!(plan.ubuntu_rollback_preserved);
+        assert!(plan.staged_session_file.is_file());
+        assert!(plan.rollback_script_path.is_file());
+        assert!(prefix.join("desktop_session_plan.json").is_file());
+        assert_eq!(plan.plan_sha256.len(), 64);
+
+        // Invalid keymap fails closed
+        assert!(stage_desktop_session_install(&prefix, "invalid_km").is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }
