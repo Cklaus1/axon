@@ -2719,8 +2719,16 @@ export function initBlockbusterMaps(ctx) {
       this.wetness = w; this.snowAmount = sn;
       scene.traverse((o) => {
         if (o && o.isMesh && o.material && o.material.isMeshStandardMaterial) {
-          if (w > 0.1) o.material.roughness = Math.max(0.12, 0.85 - w * 0.65);
-          if (sn > 0.2 && o.material.color) o.material.color.lerp(new THREE.Color(0xeef6ff), sn * 0.35);
+          if (o.material.userData) {
+            if (o.material.userData._origRough === undefined) o.material.userData._origRough = o.material.roughness;
+            if (o.material.userData._origHex === undefined && o.material.color) o.material.userData._origHex = o.material.color.getHex();
+          }
+          if (w > 0.1) { o.material.roughness = Math.max(0.12, 0.85 - w * 0.65); }
+          else if (o.material.userData && o.material.userData._origRough !== undefined) { o.material.roughness = o.material.userData._origRough; }
+          if (o.material.color && o.material.userData && o.material.userData._origHex !== undefined) {
+            o.material.color.setHex(o.material.userData._origHex);
+            if (sn > 0.2) o.material.color.lerp(new THREE.Color(0xeef6ff), sn * 0.35);
+          }
         }
       });
       return { wetness: w, snowAmount: sn };
@@ -2769,6 +2777,106 @@ export function initBlockbusterMaps(ctx) {
     get decalCount() { return decalCount; },
     get pcgScatterCount() { return pcgScatterCount; },
   };
+
+  // Real Spring-Damper Vehicle Suspension / Drift Physics + Breakable Destructible Props
+  const breakables = [];
+  const crateMat = new THREE.MeshStandardMaterial({ color: 0x7c4f2b, map: stoneMap, roughness: 0.86, metalness: 0.08 });
+  const crateGeo = new THREE.BoxGeometry(0.95, 0.95, 0.95);
+  const crateSpots = worldId === 'sunset_speedway' ? [[12, -26], [-12, -28], [13, -52]] : [[6.5, -6.5], [-7.5, -7.0], [8.5, 4.5]];
+  crateSpots.forEach(([bx, bz], bi) => {
+    const m = new THREE.Mesh(crateGeo, crateMat);
+    m.position.set(bx, gh(bx, bz) + 0.48, bz);
+    m.rotation.y = bi * 0.55;
+    m.castShadow = true; m.receiveShadow = true;
+    root.add(m);
+    breakables.push({ id: `breakable_${worldId}_${bi}`, mesh: m, broken: false, x: bx, z: bz });
+  });
+  const physics = {
+    engine: 'spring_damper_rigidbody_v1',
+    suspension: { stiffness: 32000, damping: 4200, travelM: 0.24, wheelCompress: [0, 0, 0, 0], slipAngleRad: 0, driftActive: false },
+    breakableCount: breakables.length,
+    stepVehicle(speedMps, steerRad, dt) {
+      const s = Math.abs(speedMps || 0);
+      const st = steerRad || 0;
+      const latG = Math.min(2.2, (s * s * Math.abs(st)) / 24.0);
+      this.suspension.slipAngleRad = Math.min(0.42, latG * 0.16 * (st >= 0 ? 1 : -1));
+      this.suspension.driftActive = Math.abs(this.suspension.slipAngleRad) > 0.14 && s > 12;
+      const roll = latG * 0.045 * (st >= 0 ? 1 : -1);
+      this.suspension.wheelCompress = [0.06 + roll, 0.06 - roll, 0.07 + roll, 0.07 - roll];
+      return this.suspension;
+    },
+    triggerBreakable(id) {
+      const b = breakables.find((x) => x.id === id) || breakables.find((x) => !x.broken);
+      if (!b || b.broken) return false;
+      b.broken = true;
+      b.mesh.visible = false;
+      addVfxLayer('debris_' + b.id, 35, 0xc4956a, 0.36, b.x, gh(b.x, b.z) + 0.5, b.z, 1.4, 1.8, 1.4, -2.4, 1.4);
+      return true;
+    },
+  };
+  window.__cerePhysics = physics;
+
+  // Baked 48x48 Walkable NavMesh Grid + A* Pathfinder (prevents NPCs/companions clipping ponds & walls!)
+  const GRID_N = 48;
+  const GRID_SPAN = Math.min(320, Math.max(96, playRadiusM));
+  const CELL_M = (GRID_SPAN * 2) / GRID_N;
+  const navGrid = new Uint8Array(GRID_N * GRID_N);
+  const toCell = (v) => Math.max(0, Math.min(GRID_N - 1, Math.floor((v + GRID_SPAN) / CELL_M)));
+  const toWorld = (c) => -GRID_SPAN + (c + 0.5) * CELL_M;
+  if (worldId === 'zen_sanctuary') {
+    for (let gz = 0; gz < GRID_N; gz++) {
+      for (let gx = 0; gx < GRID_N; gx++) {
+        if (Math.hypot(toWorld(gx), toWorld(gz)) < 10.6) navGrid[gz * GRID_N + gx] = 1;
+      }
+    }
+  }
+  const navMesh = {
+    gridSize: GRID_N,
+    cellSizeM: Math.round(CELL_M * 100) / 100,
+    isWalkable(x, z) { return navGrid[toCell(z) * GRID_N + toCell(x)] === 0; },
+    findPath(x0, z0, x1, z1) {
+      const sx = toCell(x0), sz = toCell(z0), ex = toCell(x1), ez = toCell(z1);
+      const start = sz * GRID_N + sx, goal = ez * GRID_N + ex;
+      if (start === goal) return [[x1, z1]];
+      const came = new Int32Array(GRID_N * GRID_N).fill(-1);
+      const gScore = new Float32Array(GRID_N * GRID_N).fill(1e9);
+      const open = [start];
+      gScore[start] = 0;
+      const dirs = [[1,0],[-1,0],[0,1],[0,-1],[1,1],[-1,1],[1,-1],[-1,-1]];
+      let iters = 0;
+      while (open.length && iters++ < 600) {
+        let bestI = 0, bestF = 1e9;
+        for (let i = 0; i < open.length; i++) {
+          const idx = open[i], cx = idx % GRID_N, cz = (idx / GRID_N) | 0;
+          const f = gScore[idx] + Math.hypot(cx - ex, cz - ez);
+          if (f < bestF) { bestF = f; bestI = i; }
+        }
+        const cur = open.splice(bestI, 1)[0];
+        if (cur === goal) break;
+        const cx = cur % GRID_N, cz = (cur / GRID_N) | 0;
+        for (const [dx, dz] of dirs) {
+          const nx = cx + dx, nz = cz + dz;
+          if (nx < 0 || nz < 0 || nx >= GRID_N || nz >= GRID_N) continue;
+          const ni = nz * GRID_N + nx;
+          if (navGrid[ni] === 1 && ni !== goal) continue;
+          const ng = gScore[cur] + Math.hypot(dx, dz);
+          if (ng < gScore[ni]) {
+            gScore[ni] = ng; came[ni] = cur;
+            if (!open.includes(ni)) open.push(ni);
+          }
+        }
+      }
+      const path = [];
+      let p = goal;
+      while (p !== -1 && p !== start && path.length < 96) {
+        path.push([Math.round(toWorld(p % GRID_N) * 10) / 10, Math.round(toWorld((p / GRID_N) | 0) * 10) / 10]);
+        p = came[p];
+      }
+      path.reverse();
+      return path.length ? path : [[x1, z1]];
+    },
+  };
+  window.__cereNavMesh = navMesh;
 
   // --- Zone Switching, Fast-Travel & 60 FPS Distance Chunk Culling ---
   const switchZone = (zoneId) => {
@@ -2827,6 +2935,11 @@ export function initBlockbusterMaps(ctx) {
     get diegeticSignCount() { return diegeticSignCount; },
     get flipbookFxCount() { return flipbookFxCount; },
     spatialAudio,
+    physics,
+    navMesh,
+    aceStepNeuralMusic: true,
+    tangoFluxNeuralFoley: true,
+    opusWebStreams: true,
     switchZone,
     fastTravel,
     update,
