@@ -20,7 +20,7 @@ cleanup() { rm -rf --one-file-system "$TMP"; }
 trap cleanup EXIT
 
 echo "=== 1. Building Verified .ax Coreutils via \`axon build --native\` (Zero-LLVM, Zero-Glibc) ==="
-for util in axon_cat axon_wc axon_head; do
+for util in axon_cat axon_wc axon_head axon_nl axon_tee axon_tr_upper axon_cksum axon_uniq_count; do
   SRC="$REPO_ROOT/os/coreutils/${util}.ax"
   OUT="$TMP/$util"
   "$AXON_BIN" build --native "$SRC" -o "$OUT" >/dev/null
@@ -33,7 +33,7 @@ for util in axon_cat axon_wc axon_head; do
     echo "FAIL: $util unexpectedly links glibc" >&2
     exit 1
   fi
-  printf "  %-10s : %4d B (static zero-glibc ELF64)\n" "$util" "$SIZE"
+  printf "  %-16s : %4d B (static zero-glibc ELF64)\n" "$util" "$SIZE"
 done
 
 echo "=== 2. Byte-for-Byte Parity Check vs GNU coreutils (WrongAcc == 0) ==="
@@ -85,6 +85,61 @@ if ! cmp -s "$TMP/gnu_head.out" "$TMP/axon_head.out"; then
   exit 1
 fi
 echo "  axon_head first 10 lines: EXACT MATCH"
+
+# 2D. axon_nl parity against GNU nl -ba -w1 -s $'\t'
+/usr/bin/nl -ba -w1 -s $'\t' < "$SAMPLE" > "$TMP/gnu_nl.out"
+"$TMP/axon_nl" < "$SAMPLE" > "$TMP/axon_nl.out"
+if ! cmp -s "$TMP/gnu_nl.out" "$TMP/axon_nl.out"; then
+  echo "FAIL: axon_nl output differs from GNU nl -ba -w1" >&2
+  diff -u "$TMP/gnu_nl.out" "$TMP/axon_nl.out" >&2 || true
+  exit 1
+fi
+echo "  axon_nl   line numbers  : EXACT MATCH (1..12 via SROA [i64;16])"
+
+# 2E. axon_tee parity: stdout == stderr == stdin
+"$TMP/axon_tee" < "$SAMPLE" > "$TMP/tee_out.txt" 2> "$TMP/tee_err.txt"
+if ! cmp -s "$SAMPLE" "$TMP/tee_out.txt" || ! cmp -s "$SAMPLE" "$TMP/tee_err.txt"; then
+  echo "FAIL: axon_tee stdout/stderr mismatch" >&2
+  exit 1
+fi
+echo "  axon_tee  fd1+fd2 dup   : EXACT MATCH"
+
+# 2F. axon_tr_upper parity against GNU tr 'a-z' 'A-Z'
+/usr/bin/tr 'a-z' 'A-Z' < "$SAMPLE" > "$TMP/gnu_tr.out"
+"$TMP/axon_tr_upper" < "$SAMPLE" > "$TMP/axon_tr.out"
+if ! cmp -s "$TMP/gnu_tr.out" "$TMP/axon_tr.out"; then
+  echo "FAIL: axon_tr_upper output differs from GNU tr" >&2
+  exit 1
+fi
+echo "  axon_tr_upper ASCII a-z : EXACT MATCH"
+
+# 2G. axon_cksum parity against Python FNV-1a 63-bit reference
+python3 - "$SAMPLE" "$TMP/axon_cksum" <<'PY'
+import subprocess, sys
+data = open(sys.argv[1], "rb").read()
+h = 1469598103934665603
+for b in data:
+    h = ((h ^ b) * 1099511628211) & 0xffffffffffffffff
+want_h = h & 0x7fffffffffffffff
+want_n = len(data)
+out = subprocess.check_output([sys.argv[2]], input=data).decode().strip().splitlines()
+assert len(out) == 2 and int(out[0]) == want_h and int(out[1]) == want_n, f"got {out}, want {[want_h, want_n]}"
+print(f"  axon_cksum FNV-1a+bytes : EXACT MATCH ({want_h} / {want_n} B)")
+PY
+
+# 2H. axon_uniq_count parity against GNU uniq | wc -l and wc -l
+DUP_SAMPLE="$TMP/dup_sample.txt"
+printf "alpha\nalpha\nbeta\nbeta\nbeta\ngamma\nalpha\n" > "$DUP_SAMPLE"
+GNU_UNIQ_N="$(/usr/bin/uniq < "$DUP_SAMPLE" | /usr/bin/wc -l | tr -d ' ')"
+GNU_TOT_N="$(/usr/bin/wc -l < "$DUP_SAMPLE" | tr -d ' ')"
+AX_UQ_OUT="$("$TMP/axon_uniq_count" < "$DUP_SAMPLE")"
+AX_U="$(echo "$AX_UQ_OUT" | sed -n '1p')"
+AX_T="$(echo "$AX_UQ_OUT" | sed -n '2p')"
+if [[ "$AX_U" != "$GNU_UNIQ_N" || "$AX_T" != "$GNU_TOT_N" ]]; then
+  echo "FAIL: axon_uniq_count mismatch got ($AX_U,$AX_T) want ($GNU_UNIQ_N,$GNU_TOT_N)" >&2
+  exit 1
+fi
+echo "  axon_uniq_count dedup   : EXACT MATCH ($AX_U unique / $AX_T total)"
 
 echo "=== 3. Cold-Start + 1 MiB Throughput Benchmark: axon_cat vs GNU /usr/bin/cat ==="
 python3 - "$TMP/axon_cat" "$TMP/blob_1m.bin" <<'PY'
