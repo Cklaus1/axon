@@ -171,7 +171,7 @@ def compute_structural_ssim(src_img: Image.Image, out_img: Image.Image) -> float
 
 
 class BlackwellNeuralRelightLens:
-    def __init__(self, model_dir: Path | None = None, steps: int = 4) -> None:
+    def __init__(self, model_dir: Path | None = None, steps: int = 4, strength: float = 0.95) -> None:
         import torch
         from diffusers import Flux2KleinPipeline
 
@@ -188,9 +188,22 @@ class BlackwellNeuralRelightLens:
         self.pipe.to("cuda")
         self.pipe.set_progress_bar_config(disable=True)
         self.steps = int(steps)
+        self.strength = float(max(0.1, min(1.0, strength)))
         self.load_s = round(time.perf_counter() - t0, 2)
         self.free_gib_start = round(free_gib, 2)
         self.model_dir = str(src_dir)
+
+    def _encode_clean_4d_latent(self, inp: Image.Image, height: int, width: int, gen: Any) -> Any:
+        cond_t = self.pipe.image_processor.preprocess(inp, height=height, width=width, resize_mode="crop").to(
+            device="cuda", dtype=self.pipe.vae.dtype
+        )
+        return self.pipe._encode_vae_image(cond_t, generator=gen)
+
+    def _flow_sigmas(self, strength: float) -> list[float]:
+        n = max(1, int(self.steps))
+        if n == 1:
+            return [float(strength)]
+        return [round(float(x), 5) for x in np.linspace(float(strength), float(strength) * 0.18, n).tolist()]
 
     def relight_image(
         self,
@@ -199,23 +212,41 @@ class BlackwellNeuralRelightLens:
         width: int = 1024,
         height: int = 576,
         seed: int = 42,
+        strength: float | None = None,
     ) -> tuple[Image.Image, dict[str, Any]]:
         import torch
 
+        use_s = float(self.strength if strength is None else max(0.1, min(1.0, strength)))
         orig_size = src.size
         inp = src.convert("RGB").resize((width, height), Image.Resampling.LANCZOS)
         gen = torch.Generator(device="cuda").manual_seed(seed)
         t0 = time.perf_counter()
         with torch.inference_mode():
-            out = self.pipe(
-                image=inp,
-                prompt=prompt,
-                height=height,
-                width=width,
-                num_inference_steps=self.steps,
-                guidance_scale=1.0,
-                generator=gen,
-            ).images[0]
+            if use_s < 0.999:
+                clean_lat = self._encode_clean_4d_latent(inp, height, width, gen)
+                noise = torch.randn(clean_lat.shape, generator=gen, device="cuda", dtype=clean_lat.dtype)
+                init_lat = ((1.0 - use_s) * clean_lat + use_s * noise).to(self.pipe.transformer.dtype)
+                out = self.pipe(
+                    image=inp,
+                    prompt=prompt,
+                    height=height,
+                    width=width,
+                    num_inference_steps=self.steps,
+                    sigmas=self._flow_sigmas(use_s),
+                    latents=init_lat,
+                    guidance_scale=1.0,
+                    generator=gen,
+                ).images[0]
+            else:
+                out = self.pipe(
+                    image=inp,
+                    prompt=prompt,
+                    height=height,
+                    width=width,
+                    num_inference_steps=self.steps,
+                    guidance_scale=1.0,
+                    generator=gen,
+                ).images[0]
         ms = round((time.perf_counter() - t0) * 1000.0, 1)
         out_full = out.resize(orig_size, Image.Resampling.LANCZOS)
         edge_corr = compute_edge_correlation(src, out_full)
@@ -225,6 +256,7 @@ class BlackwellNeuralRelightLens:
             "edge_corr": edge_corr,
             "structural_ssim": struct_ssim,
             "steps": self.steps,
+            "strength": round(use_s, 3),
             "res": [width, height],
         }
 
@@ -234,42 +266,70 @@ class BlackwellNeuralRelightLens:
         src_b: Image.Image,
         prompt: str,
         seed: int = 777,
+        strength: float | None = None,
     ) -> tuple[Image.Image, Image.Image, dict[str, Any]]:
-        """2-Frame Joint Self-Attention Relight: processes [A|B] in ONE 4-step pass for locked temporal continuity!"""
+        """2-Frame Joint Self-Attention + Shared-Noise SDEdit Relight: locks static background across [A|B]."""
         import torch
 
+        use_s = float(self.strength if strength is None else max(0.1, min(1.0, strength)))
         orig_a, orig_b = src_a.size, src_b.size
         tile_w, tile_h = 768, 432
         canvas = Image.new("RGB", (tile_w * 2, tile_h))
         canvas.paste(src_a.convert("RGB").resize((tile_w, tile_h), Image.Resampling.LANCZOS), (0, 0))
         canvas.paste(src_b.convert("RGB").resize((tile_w, tile_h), Image.Resampling.LANCZOS), (tile_w, 0))
         joint_prompt = (
-            "Two consecutive gameplay frames side-by-side (left: t=0s, right: t=1.5s) from the EXACT same 3D scene. "
-            "Keep architecture, bridge, signs, trees, water, lighting, and sky 100% IDENTICAL across left and right "
-            "frames while strictly preserving each frame's exact camera movement and character pose. " + prompt
+            "Two consecutive gameplay frames side-by-side (left: t=0s, right: t=1.2s) from the EXACT same locked tripod camera. "
+            "Keep architecture, buildings, bridge, signs, road, trees, water, lighting, and sky 100% IDENTICAL across left and right "
+            "frames while strictly preserving each frame's exact character/vehicle position and pose. " + prompt
         )
         gen = torch.Generator(device="cuda").manual_seed(seed)
         t0 = time.perf_counter()
         with torch.inference_mode():
-            out = self.pipe(
-                image=canvas,
-                prompt=joint_prompt,
-                height=tile_h,
-                width=tile_w * 2,
-                num_inference_steps=self.steps,
-                guidance_scale=1.0,
-                generator=gen,
-            ).images[0]
+            if use_s < 0.999:
+                clean_lat = self._encode_clean_4d_latent(canvas, tile_h, tile_w * 2, gen)
+                half_w = clean_lat.shape[3] // 2
+                noise_half = torch.randn(
+                    (clean_lat.shape[0], clean_lat.shape[1], clean_lat.shape[2], half_w),
+                    generator=gen, device="cuda", dtype=clean_lat.dtype,
+                )
+                noise = torch.cat([noise_half, noise_half], dim=3)
+                if noise.shape[3] != clean_lat.shape[3]:
+                    noise = torch.nn.functional.pad(noise, (0, clean_lat.shape[3] - noise.shape[3]))
+                init_lat = ((1.0 - use_s) * clean_lat + use_s * noise).to(self.pipe.transformer.dtype)
+                out = self.pipe(
+                    image=canvas,
+                    prompt=joint_prompt,
+                    height=tile_h,
+                    width=tile_w * 2,
+                    num_inference_steps=self.steps,
+                    sigmas=self._flow_sigmas(use_s),
+                    latents=init_lat,
+                    guidance_scale=1.0,
+                    generator=gen,
+                ).images[0]
+            else:
+                out = self.pipe(
+                    image=canvas,
+                    prompt=joint_prompt,
+                    height=tile_h,
+                    width=tile_w * 2,
+                    num_inference_steps=self.steps,
+                    guidance_scale=1.0,
+                    generator=gen,
+                ).images[0]
         ms = round((time.perf_counter() - t0) * 1000.0, 1)
         out_a = out.crop((0, 0, tile_w, tile_h)).resize(orig_a, Image.Resampling.LANCZOS)
         out_b = out.crop((tile_w, 0, tile_w * 2, tile_h)).resize(orig_b, Image.Resampling.LANCZOS)
         ec_a, ec_b = compute_edge_correlation(src_a, out_a), compute_edge_correlation(src_b, out_b)
         ss_a, ss_b = compute_structural_ssim(src_a, out_a), compute_structural_ssim(src_b, out_b)
+        pair_ssim = compute_structural_ssim(out_a, out_b)
         return out_a, out_b, {
             "latency_ms_pair": ms,
             "latency_ms_each": round(ms / 2.0, 1),
             "edge_corr": round(0.5 * (ec_a + ec_b), 4),
             "structural_ssim": round(0.5 * (ss_a + ss_b), 4),
+            "pair_consistency_ssim": pair_ssim,
+            "strength": round(use_s, 3),
         }
 
 
@@ -281,11 +341,12 @@ def relight_capture_json(
     steps: int = 4,
     width: int = 1024,
     height: int = 576,
+    strength: float = 0.95,
 ) -> Path:
     data = json.loads(capture_json.read_text(encoding="utf-8"))
     out_dir.mkdir(parents=True, exist_ok=True)
-    lens = BlackwellNeuralRelightLens(steps=steps)
-    print(f"[NeuralLens] Loaded FLUX.2-klein-4B in {lens.load_s}s (free_gib_start={lens.free_gib_start})")
+    lens = BlackwellNeuralRelightLens(steps=steps, strength=strength)
+    print(f"[NeuralLens] Loaded FLUX.2-klein-4B in {lens.load_s}s (strength={lens.strength}, free_gib_start={lens.free_gib_start})")
 
     new_data: dict[str, Any] = {}
     for wid, entry in data.items():
@@ -297,9 +358,10 @@ def relight_capture_json(
         latencies: list[float] = []
         edge_corrs: list[float] = []
         ssims: list[float] = []
+        pair_consistency_ssim: float | None = None
         seen_map: dict[str, str] = {}
 
-        # Pre-process Motion A + Motion B together in ONE joint self-attention pass for locked temporal coherence!
+        # Pre-process Motion A + Motion B together in ONE joint self-attention pass with shared initial noise!
         raw_shots = list(entry.get("shots", []))
         mot_a = next((Path(s) for s in raw_shots if "03_motion_a" in Path(s).name), None)
         mot_b = next((Path(s) for s in raw_shots if "04_motion_b" in Path(s).name), None)
@@ -309,6 +371,7 @@ def relight_capture_json(
                 Image.open(mot_b).convert("RGB"),
                 prompts["day"],
                 seed=777,
+                strength=strength,
             )
             pa, pb = out_dir / f"{tag}_{mot_a.name}", out_dir / f"{tag}_{mot_b.name}"
             oa.save(pa, quality=93)
@@ -318,7 +381,8 @@ def relight_capture_json(
             latencies.extend([pstats["latency_ms_each"], pstats["latency_ms_each"]])
             edge_corrs.append(pstats["edge_corr"])
             ssims.append(pstats["structural_ssim"])
-            print(f"  [{wid}] JOINT MOTION PAIR ({mot_a.name} + {mot_b.name}) -> {pstats['latency_ms_each']}ms/ea edge_corr={pstats['edge_corr']} ssim={pstats['structural_ssim']}")
+            pair_consistency_ssim = pstats.get("pair_consistency_ssim")
+            print(f"  [{wid}] JOINT MOTION PAIR ({mot_a.name} + {mot_b.name}) -> {pstats['latency_ms_each']}ms/ea edge_corr={pstats['edge_corr']} ssim={pstats['structural_ssim']} pair_ssim={pair_consistency_ssim}")
 
         for idx, shot_path_s in enumerate(raw_shots):
             sp = Path(shot_path_s)
@@ -329,7 +393,7 @@ def relight_capture_json(
             prompt = prompts["season"] if is_season else prompts["day"]
             seed = 100 + idx
             src_img = Image.open(sp).convert("RGB")
-            out_img, stats = lens.relight_image(src_img, prompt, width=width, height=height, seed=seed)
+            out_img, stats = lens.relight_image(src_img, prompt, width=width, height=height, seed=seed, strength=strength)
             out_path = out_dir / f"{tag}_{sp.name}"
             out_img.save(out_path, quality=93)
             seen_map[str(sp)] = str(out_path)
@@ -344,7 +408,11 @@ def relight_capture_json(
         telem["neuralRelightLens"] = {
             "active": True,
             "model": "FLUX.2-klein-4B",
+            "structure_locked_sdedit": bool(strength < 0.999),
+            "strength": round(float(strength), 3),
             "temporal_joint_motion_pair": True,
+            "shared_noise_motion_pair": bool(strength < 0.999),
+            "pair_consistency_ssim": pair_consistency_ssim,
             "steps": steps,
             "mean_latency_ms": round(sum(latencies) / max(1, len(latencies)), 1),
             "mean_edge_corr": round(sum(edge_corrs) / max(1, len(edge_corrs)), 4),
@@ -358,9 +426,9 @@ def relight_capture_json(
     return out_json
 
 
-def serve_http(port: int, steps: int = 4) -> None:
-    lens = BlackwellNeuralRelightLens(steps=steps)
-    print(f"[NeuralLens] Serving HTTP relight endpoint on 127.0.0.1:{port} (load_s={lens.load_s})")
+def serve_http(port: int, steps: int = 4, strength: float = 0.95) -> None:
+    lens = BlackwellNeuralRelightLens(steps=steps, strength=strength)
+    print(f"[NeuralLens] Serving HTTP relight endpoint on 127.0.0.1:{port} (strength={lens.strength}, load_s={lens.load_s})")
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
@@ -375,12 +443,14 @@ def serve_http(port: int, steps: int = 4) -> None:
             wid = str(body.get("world_id", "zen_sanctuary"))
             mode = "season" if body.get("season") else "day"
             prompt = str(body.get("prompt") or LENS_PROMPTS.get(wid, LENS_PROMPTS["zen_sanctuary"])[mode])
+            req_strength = body.get("strength")
             out, stats = lens.relight_image(
                 src,
                 prompt,
                 width=int(body.get("width", 1024)),
                 height=int(body.get("height", 576)),
                 seed=int(body.get("seed", 42)),
+                strength=float(req_strength) if req_strength is not None else None,
             )
             buf = io.BytesIO()
             out.save(buf, format="JPEG", quality=90)
@@ -406,6 +476,7 @@ def main() -> int:
     ap.add_argument("--tag", type=str, default="lens_v1")
     ap.add_argument("--worlds", type=str, default="")
     ap.add_argument("--steps", type=int, default=4)
+    ap.add_argument("--strength", type=float, default=0.95)
     ap.add_argument("--width", type=int, default=1024)
     ap.add_argument("--height", type=int, default=576)
     ap.add_argument("--serve", action="store_true")
@@ -413,7 +484,7 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.serve:
-        serve_http(args.port, steps=args.steps)
+        serve_http(args.port, steps=args.steps, strength=args.strength)
         return 0
     if not args.capture_json or not args.out_dir:
         ap.error("--capture-json and --out-dir are required unless --serve is set")
@@ -426,6 +497,7 @@ def main() -> int:
         steps=args.steps,
         width=args.width,
         height=args.height,
+        strength=args.strength,
     )
     return 0
 
