@@ -86,15 +86,19 @@ pub fn optimize_poly_module(module: &PolyModule) -> (PolyModule, usize) {
         }
     }
 
-    // Pass C: Immutable integer constant propagation (unlocks IPSCCP + magic-multiplier division),
+    // Pass C: Immutable scalar constant propagation (unlocks IPSCCP + magic-multiplier division + FP strength reduction),
     // constant folding, E-Graph saturation, algebraic identities, if-conversion, and LICM
     for f in &mut out.functions {
         propagate_immutable_int_consts(&mut f.body, &mut folds);
         let mut int_vars: HashMap<String, bool> = HashMap::new();
+        let mut float_vars: std::collections::HashSet<String> = std::collections::HashSet::new();
         for p in &f.params {
             int_vars.insert(p.name.clone(), p.ty.is_int());
+            if p.ty.is_float() {
+                float_vars.insert(p.name.clone());
+            }
         }
-        f.body = opt_stmts(&f.body, &mut int_vars, &mut folds);
+        f.body = opt_stmts(&f.body, &mut int_vars, &mut float_vars, &mut folds);
     }
     (out, folds)
 }
@@ -115,6 +119,15 @@ fn propagate_immutable_int_consts(body: &mut [Stmt], folds: &mut usize) {
                 } => {
                     if count_writes_in_stmts(whole_fn, name) == 1 {
                         const_env.insert(name.clone(), Expr::IntLit { value: *value });
+                    }
+                }
+                Stmt::VarDecl {
+                    name,
+                    init: Expr::FloatLit { value },
+                    ..
+                } if value.is_finite() => {
+                    if count_writes_in_stmts(whole_fn, name) == 1 {
+                        const_env.insert(name.clone(), Expr::FloatLit { value: *value });
                     }
                 }
                 Stmt::If {
@@ -952,16 +965,53 @@ fn is_pure_int_expr(expr: &Expr, int_vars: &HashMap<String, bool>) -> bool {
     }
 }
 
-fn opt_stmts(stmts: &[Stmt], int_vars: &mut HashMap<String, bool>, folds: &mut usize) -> Vec<Stmt> {
+fn is_pure_float_expr(expr: &Expr, float_vars: &std::collections::HashSet<String>) -> bool {
+    match expr {
+        Expr::FloatLit { .. } => true,
+        Expr::Var { name } => float_vars.contains(name),
+        Expr::UnaryOp { op: UnaryOp::Neg, expr } => is_pure_float_expr(expr, float_vars),
+        Expr::Cast { target, .. } => target.is_float(),
+        Expr::BinOp { op, lhs, rhs } => {
+            matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div)
+                && (is_pure_float_expr(lhs, float_vars) || is_pure_float_expr(rhs, float_vars))
+        }
+        _ => false,
+    }
+}
+
+fn is_exact_pow2_f64_div(d: f64) -> bool {
+    d.is_finite()
+        && d != 0.0
+        && d != 1.0
+        && d != -1.0
+        && d.abs() >= 1e-100
+        && d.abs() <= 1e100
+        && (d.to_bits() & 0x000f_ffff_ffff_ffff) == 0
+}
+
+fn opt_stmts(
+    stmts: &[Stmt],
+    int_vars: &mut HashMap<String, bool>,
+    float_vars: &mut std::collections::HashSet<String>,
+    folds: &mut usize,
+) -> Vec<Stmt> {
     let mut out = Vec::with_capacity(stmts.len());
     for s in stmts {
         match s {
             Stmt::VarDecl { name, ty, init } => {
-                let opt_init = opt_expr(init, int_vars, folds);
+                let opt_init = opt_expr(init, int_vars, float_vars, folds);
                 let is_int = ty
                     .map(|t| t.is_int())
                     .unwrap_or_else(|| is_pure_int_expr(&opt_init, int_vars));
+                let is_flt = ty
+                    .map(|t| t.is_float())
+                    .unwrap_or_else(|| !is_int && is_pure_float_expr(&opt_init, float_vars));
                 int_vars.insert(name.clone(), is_int);
+                if is_flt {
+                    float_vars.insert(name.clone());
+                } else {
+                    float_vars.remove(name);
+                }
                 out.push(Stmt::VarDecl {
                     name: name.clone(),
                     ty: *ty,
@@ -969,9 +1019,14 @@ fn opt_stmts(stmts: &[Stmt], int_vars: &mut HashMap<String, bool>, folds: &mut u
                 });
             }
             Stmt::Assign { name, value } => {
-                let opt_val = opt_expr(value, int_vars, folds);
+                let opt_val = opt_expr(value, int_vars, float_vars, folds);
                 if !int_vars.contains_key(name) {
                     int_vars.insert(name.clone(), is_pure_int_expr(&opt_val, int_vars));
+                }
+                if is_pure_int_expr(&opt_val, int_vars) {
+                    float_vars.remove(name);
+                } else if is_pure_float_expr(&opt_val, float_vars) && int_vars.get(name) != Some(&true) {
+                    float_vars.insert(name.clone());
                 }
                 // Split associative `s = (s + A) + B` (pure i64, B doesn't read s) into
                 // `s = s + A; s = s + B;` so both halves hit zero-spill `reg_lhs + complex_rhs`.
@@ -1028,27 +1083,27 @@ fn opt_stmts(stmts: &[Stmt], int_vars: &mut HashMap<String, bool>, folds: &mut u
                 value,
             } => out.push(Stmt::IndexAssign {
                 array: array.clone(),
-                index: opt_expr(index, int_vars, folds),
-                value: opt_expr(value, int_vars, folds),
+                index: opt_expr(index, int_vars, float_vars, folds),
+                value: opt_expr(value, int_vars, float_vars, folds),
             }),
             Stmt::If {
                 cond,
                 then_body,
                 else_body,
             } => {
-                let c = opt_expr(cond, int_vars, folds);
+                let c = opt_expr(cond, int_vars, float_vars, folds);
                 match c {
                     Expr::BoolLit { value: true } => {
                         *folds += 1;
-                        out.extend(opt_stmts(then_body, int_vars, folds));
+                        out.extend(opt_stmts(then_body, int_vars, float_vars, folds));
                     }
                     Expr::BoolLit { value: false } => {
                         *folds += 1;
-                        out.extend(opt_stmts(else_body, int_vars, folds));
+                        out.extend(opt_stmts(else_body, int_vars, float_vars, folds));
                     }
                     other => {
-                        let tb = opt_stmts(then_body, int_vars, folds);
-                        let eb = opt_stmts(else_body, int_vars, folds);
+                        let tb = opt_stmts(then_body, int_vars, float_vars, folds);
+                        let eb = opt_stmts(else_body, int_vars, float_vars, folds);
                         // Pass 4a: Pure diamond if-conversion -> Select (enables branchless CMOVcc)
                         if tb.len() == 1 && eb.len() == 1 {
                             if let (
@@ -1083,12 +1138,12 @@ fn opt_stmts(stmts: &[Stmt], int_vars: &mut HashMap<String, bool>, folds: &mut u
                 }
             }
             Stmt::While { cond, body } => {
-                let c = opt_expr(cond, int_vars, folds);
+                let c = opt_expr(cond, int_vars, float_vars, folds);
                 if matches!(c, Expr::BoolLit { value: false }) {
                     *folds += 1;
                 } else {
                     let outer_snapshot = int_vars.clone();
-                    let ob = opt_stmts(body, int_vars, folds);
+                    let ob = opt_stmts(body, int_vars, float_vars, folds);
                     let (hoisted, rem_body) =
                         hoist_loop_invariants(ob, None, &outer_snapshot, folds);
                     out.extend(hoisted);
@@ -1107,26 +1162,27 @@ fn opt_stmts(stmts: &[Stmt], int_vars: &mut HashMap<String, bool>, folds: &mut u
             } => {
                 let outer_snapshot = int_vars.clone();
                 int_vars.insert(var.clone(), true);
-                let ob = opt_stmts(body, int_vars, folds);
+                float_vars.remove(var);
+                let ob = opt_stmts(body, int_vars, float_vars, folds);
                 let (hoisted, rem_body) =
                     hoist_loop_invariants(ob, Some(var.as_str()), &outer_snapshot, folds);
                 out.extend(hoisted);
                 out.push(Stmt::ForRange {
                     var: var.clone(),
-                    start: opt_expr(start, int_vars, folds),
-                    end: opt_expr(end, int_vars, folds),
-                    step: step.as_ref().map(|e| opt_expr(e, int_vars, folds)),
+                    start: opt_expr(start, int_vars, float_vars, folds),
+                    end: opt_expr(end, int_vars, float_vars, folds),
+                    step: step.as_ref().map(|e| opt_expr(e, int_vars, float_vars, folds)),
                     body: rem_body,
                 });
             }
             Stmt::Return { value } => {
                 out.push(Stmt::Return {
-                    value: value.as_ref().map(|e| opt_expr(e, int_vars, folds)),
+                    value: value.as_ref().map(|e| opt_expr(e, int_vars, float_vars, folds)),
                 });
                 break; // dead code after unconditional return
             }
             Stmt::ExprStmt { expr } => out.push(Stmt::ExprStmt {
-                expr: opt_expr(expr, int_vars, folds),
+                expr: opt_expr(expr, int_vars, float_vars, folds),
             }),
             other => out.push(other.clone()),
         }
@@ -1134,10 +1190,15 @@ fn opt_stmts(stmts: &[Stmt], int_vars: &mut HashMap<String, bool>, folds: &mut u
     out
 }
 
-fn opt_expr(expr: &Expr, int_vars: &HashMap<String, bool>, folds: &mut usize) -> Expr {
+fn opt_expr(
+    expr: &Expr,
+    int_vars: &HashMap<String, bool>,
+    float_vars: &std::collections::HashSet<String>,
+    folds: &mut usize,
+) -> Expr {
     match expr {
         Expr::UnaryOp { op, expr: inner } => {
-            let e = opt_expr(inner, int_vars, folds);
+            let e = opt_expr(inner, int_vars, float_vars, folds);
             match (*op, &e) {
                 (UnaryOp::Neg, Expr::IntLit { value }) => {
                     *folds += 1;
@@ -1164,8 +1225,8 @@ fn opt_expr(expr: &Expr, int_vars: &HashMap<String, bool>, folds: &mut usize) ->
             }
         }
         Expr::BinOp { op, lhs, rhs } => {
-            let l = opt_expr(lhs, int_vars, folds);
-            let r = opt_expr(rhs, int_vars, folds);
+            let l = opt_expr(lhs, int_vars, float_vars, folds);
+            let r = opt_expr(rhs, int_vars, float_vars, folds);
             if let (Expr::IntLit { value: a }, Expr::IntLit { value: b }) = (&l, &r) {
                 let folded = match op {
                     BinOp::Add => Some(Expr::IntLit {
@@ -1267,6 +1328,39 @@ fn opt_expr(expr: &Expr, int_vars: &HashMap<String, bool>, folds: &mut usize) ->
                         rhs: Box::new(Expr::IntLit { value: shift }),
                     };
                 }
+                // Wave A3 (Option C): strictly IEEE-754 bit-exact FP power-of-two strength reduction.
+                // Exact power-of-two reciprocal (`x / 2.0 -> x * 0.5`, `x / 4.0 -> x * 0.25`, etc.)
+                // preserves NaN/Inf/subnormal/±0.0 bits and mixed int->float promotion identically.
+                (BinOp::Div, _, Expr::FloatLit { value: d }) if is_exact_pow2_f64_div(*d) => {
+                    *folds += 1;
+                    return Expr::BinOp {
+                        op: BinOp::Mul,
+                        lhs: Box::new(l),
+                        rhs: Box::new(Expr::FloatLit { value: 1.0 / *d }),
+                    };
+                }
+                // `v * 2.0` / `2.0 * v` -> `v + v` strictly on provably float variables (zero subtree duplication,
+                // IEEE-754 exact for normals/subnormals/±0.0/Inf/NaN, never alters int->float promotion).
+                (BinOp::Mul, Expr::Var { name }, Expr::FloatLit { value: c })
+                    if c.to_bits() == 2.0_f64.to_bits() && float_vars.contains(name) =>
+                {
+                    *folds += 1;
+                    return Expr::BinOp {
+                        op: BinOp::Add,
+                        lhs: Box::new(Expr::var(name.clone())),
+                        rhs: Box::new(Expr::var(name.clone())),
+                    };
+                }
+                (BinOp::Mul, Expr::FloatLit { value: c }, Expr::Var { name })
+                    if c.to_bits() == 2.0_f64.to_bits() && float_vars.contains(name) =>
+                {
+                    *folds += 1;
+                    return Expr::BinOp {
+                        op: BinOp::Add,
+                        lhs: Box::new(Expr::var(name.clone())),
+                        rhs: Box::new(Expr::var(name.clone())),
+                    };
+                }
                 _ => {}
             }
             let built = Expr::BinOp {
@@ -1285,14 +1379,14 @@ fn opt_expr(expr: &Expr, int_vars: &HashMap<String, bool>, folds: &mut usize) ->
         }
         Expr::Call { callee, args } => Expr::Call {
             callee: callee.clone(),
-            args: args.iter().map(|a| opt_expr(a, int_vars, folds)).collect(),
+            args: args.iter().map(|a| opt_expr(a, int_vars, float_vars, folds)).collect(),
         },
         Expr::Index { base, index } => Expr::Index {
-            base: Box::new(opt_expr(base, int_vars, folds)),
-            index: Box::new(opt_expr(index, int_vars, folds)),
+            base: Box::new(opt_expr(base, int_vars, float_vars, folds)),
+            index: Box::new(opt_expr(index, int_vars, float_vars, folds)),
         },
         Expr::Cast { expr: e, target } => Expr::Cast {
-            expr: Box::new(opt_expr(e, int_vars, folds)),
+            expr: Box::new(opt_expr(e, int_vars, float_vars, folds)),
             target: *target,
         },
         Expr::Select {
@@ -1300,20 +1394,20 @@ fn opt_expr(expr: &Expr, int_vars: &HashMap<String, bool>, folds: &mut usize) ->
             then_expr,
             else_expr,
         } => {
-            let c = opt_expr(cond, int_vars, folds);
+            let c = opt_expr(cond, int_vars, float_vars, folds);
             match c {
                 Expr::BoolLit { value: true } => {
                     *folds += 1;
-                    opt_expr(then_expr, int_vars, folds)
+                    opt_expr(then_expr, int_vars, float_vars, folds)
                 }
                 Expr::BoolLit { value: false } => {
                     *folds += 1;
-                    opt_expr(else_expr, int_vars, folds)
+                    opt_expr(else_expr, int_vars, float_vars, folds)
                 }
                 other => Expr::Select {
                     cond: Box::new(other),
-                    then_expr: Box::new(opt_expr(then_expr, int_vars, folds)),
-                    else_expr: Box::new(opt_expr(else_expr, int_vars, folds)),
+                    then_expr: Box::new(opt_expr(then_expr, int_vars, float_vars, folds)),
+                    else_expr: Box::new(opt_expr(else_expr, int_vars, float_vars, folds)),
                 },
             }
         }
@@ -10506,6 +10600,69 @@ def licm_check(n: int, a: int, b: int) -> int:
             assert_eq!(sum_odd(0), 0, "0-trip ForRange");
             assert_eq!(sum_odd(-5), 0, "negative-bound 0-trip ForRange");
             assert_eq!(sum_odd(10), 1 + 3 + 5 + 7 + 9);
+        }
+    }
+
+    #[test]
+    fn test_wave_a3_fp_const_prop_and_pow2_strength_reduction() {
+        let mut m = PolyModule::new("wave_a3_fp_sr");
+        m.functions.push(PolyFunction {
+            name: "fp_sr".into(),
+            source_lang: crate::ir::SourceLang::Axon,
+            params: vec![crate::ir::Param::new("x", PolyType::F64)],
+            ret_type: PolyType::F64,
+            noalias: true,
+            pure: true,
+            fast_math: false,
+            gpu_kernel: false,
+            body: vec![
+                Stmt::VarDecl {
+                    name: "scale".into(),
+                    ty: Some(PolyType::F64),
+                    init: Expr::float(2.0),
+                },
+                Stmt::VarDecl {
+                    name: "half".into(),
+                    ty: Some(PolyType::F64),
+                    init: Expr::bin(BinOp::Div, Expr::var("x"), Expr::var("scale")),
+                },
+                Stmt::VarDecl {
+                    name: "dbl".into(),
+                    ty: Some(PolyType::F64),
+                    init: Expr::bin(BinOp::Mul, Expr::var("half"), Expr::var("scale")),
+                },
+                Stmt::Return {
+                    value: Some(Expr::var("dbl")),
+                },
+            ],
+        });
+        let (opt_m, folds) = optimize_poly_module(&m);
+        assert!(folds >= 4, "expected >= 4 folds (2 const props + div->mul + mul2->add), got {folds}");
+        let body = &opt_m.functions[0].body;
+        // Verify `half = x * 0.5` and `dbl = half + half`
+        assert!(matches!(
+            &body[1],
+            Stmt::VarDecl { name, init: Expr::BinOp { op: BinOp::Mul, rhs, .. }, .. }
+                if name == "half" && matches!(rhs.as_ref(), Expr::FloatLit { value } if value.to_bits() == 0.5_f64.to_bits())
+        ), "x / 2.0 must strength-reduce to x * 0.5: {:?}", body[1]);
+        assert!(matches!(
+            &body[2],
+            Stmt::VarDecl { name, init: Expr::BinOp { op: BinOp::Add, lhs, rhs }, .. }
+                if name == "dbl"
+                && matches!(lhs.as_ref(), Expr::Var { name: a } if a == "half")
+                && matches!(rhs.as_ref(), Expr::Var { name: b } if b == "half")
+        ), "half * 2.0 must strength-reduce to half + half: {:?}", body[2]);
+
+        let art = compile_module_to_x86_64(&m).expect("compile wave_a3_fp_sr");
+        let jit = NativeJitModule::from_artifact(&art).expect("jit");
+        unsafe {
+            let fp_sr: extern "C" fn(f64) -> f64 = jit.get_fn("fp_sr").unwrap();
+            for v in [0.0_f64, -0.0_f64, 3.25_f64, -42.5_f64, 1e-308_f64, f64::INFINITY] {
+                let got = fp_sr(v);
+                let want = (v / 2.0) * 2.0;
+                assert_eq!(got.to_bits(), want.to_bits(), "IEEE-754 bit-exact for {v:?}");
+            }
+            assert!(fp_sr(f64::NAN).is_nan());
         }
     }
 }

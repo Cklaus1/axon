@@ -95,10 +95,18 @@ fn tokenize(src: &str) -> Result<Vec<Tok>> {
         // Block comment `/* ... */`
         if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+            let mut closed = false;
+            while i + 1 < bytes.len() {
+                if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    i += 2;
+                    closed = true;
+                    break;
+                }
                 i += 1;
             }
-            i = (i + 2).min(bytes.len());
+            if !closed {
+                return Err(parse_err("unterminated block comment in .ax source"));
+            }
             continue;
         }
         // String literal
@@ -257,6 +265,9 @@ struct AxonParser {
     toks: Vec<Tok>,
     pos: usize,
     struct_ids: std::collections::HashMap<String, u32>,
+    struct_fields: std::collections::HashMap<String, Vec<(String, PolyType)>>,
+    sroa_locals: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
+    sroa_seq: usize,
 }
 
 impl AxonParser {
@@ -265,6 +276,9 @@ impl AxonParser {
             toks,
             pos: 0,
             struct_ids: std::collections::HashMap::new(),
+            struct_fields: std::collections::HashMap::new(),
+            sroa_locals: std::collections::HashMap::new(),
+            sroa_seq: 0,
         }
     }
 
@@ -493,6 +507,10 @@ impl AxonParser {
             }
         }
         let sid = module.structs.len() as u32;
+        self.struct_fields.insert(
+            name.clone(),
+            fields.iter().map(|f| (f.name.clone(), f.ty)).collect(),
+        );
         module.structs.push(StructDef {
             name: name.clone(),
             fields,
@@ -502,6 +520,8 @@ impl AxonParser {
     }
 
     fn parse_fn(&mut self, attrs: &[String]) -> Result<PolyFunction> {
+        self.sroa_locals.clear();
+        self.sroa_seq = 0;
         let name = self.expect_ident()?;
         self.expect(&Tok::LParen)?;
         let mut params = Vec::new();
@@ -569,19 +589,35 @@ impl AxonParser {
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>> {
         self.expect(&Tok::LBrace)?;
+        let saved_sroa = self.sroa_locals.clone();
         let mut stmts = Vec::new();
         while !matches!(self.peek(), Some(Tok::RBrace) | None) {
             if self.eat(&Tok::Semi) {
                 continue;
             }
-            stmts.push(self.parse_stmt()?);
+            self.parse_stmt_into(&mut stmts)?;
             self.eat(&Tok::Semi);
         }
         self.expect(&Tok::RBrace)?;
+        self.sroa_locals = saved_sroa;
         Ok(stmts)
     }
 
-    fn parse_stmt(&mut self) -> Result<Stmt> {
+    fn compound_assign_op(tok: &Tok) -> Option<BinOp> {
+        match tok {
+            Tok::PlusEq => Some(BinOp::Add),
+            Tok::MinusEq => Some(BinOp::Sub),
+            Tok::StarEq => Some(BinOp::Mul),
+            Tok::SlashEq => Some(BinOp::Div),
+            Tok::PercentEq => Some(BinOp::Mod),
+            Tok::AmpEq => Some(BinOp::BitAnd),
+            Tok::PipeEq => Some(BinOp::BitOr),
+            Tok::CaretEq => Some(BinOp::BitXor),
+            _ => None,
+        }
+    }
+
+    fn parse_stmt_into(&mut self, out: &mut Vec<Stmt>) -> Result<()> {
         match self.peek().cloned() {
             Some(Tok::Ident(kw)) if kw == "let" => {
                 self.bump();
@@ -595,18 +631,79 @@ impl AxonParser {
                     None
                 };
                 self.expect(&Tok::Eq)?;
+                // Wave A3 (Option B AOT SROA): lower local non-escaping struct literals
+                // `let [mut] v = StructName { f1: e1, f2: e2 }` directly into unboxed scalar
+                // register variables `__sroa_<seq>_<v>_<field>` with zero stack/heap allocation.
+                if let (Some(Tok::Ident(sname)), Some(Tok::LBrace)) =
+                    (self.peek().cloned(), self.peek_at(1).cloned())
+                {
+                    if let Some(schema) = self.struct_fields.get(&sname).cloned() {
+                        if let Some(explicit_ty) = ty {
+                            let expected = PolyType::Struct(self.struct_ids[&sname]);
+                            if explicit_ty != expected {
+                                return Err(parse_err(format!(
+                                    "type mismatch in SROA struct literal: expected {expected:?}, found {explicit_ty:?}"
+                                )));
+                            }
+                        }
+                        self.bump(); // StructName
+                        self.expect(&Tok::LBrace)?;
+                        let mut inits = std::collections::HashMap::<String, Expr>::new();
+                        while !matches!(self.peek(), Some(Tok::RBrace) | None) {
+                            let fname = self.expect_ident()?;
+                            self.expect(&Tok::Colon)?;
+                            let fexpr = self.parse_expr()?;
+                            if !schema.iter().any(|(sf, _)| sf == &fname) {
+                                return Err(parse_err(format!(
+                                    "unknown field `{fname}` in struct literal `{sname}`"
+                                )));
+                            }
+                            if inits.insert(fname.clone(), fexpr).is_some() {
+                                return Err(parse_err(format!(
+                                    "duplicate field `{fname}` in struct literal `{sname}`"
+                                )));
+                            }
+                            if !self.eat(&Tok::Comma) {
+                                break;
+                            }
+                        }
+                        self.expect(&Tok::RBrace)?;
+                        let seq = self.sroa_seq;
+                        self.sroa_seq += 1;
+                        let mut fmap = std::collections::HashMap::new();
+                        for (fname, fty) in schema {
+                            let init_expr = inits.remove(&fname).ok_or_else(|| {
+                                parse_err(format!(
+                                    "missing required field `{fname}` in struct literal `{sname}`"
+                                ))
+                            })?;
+                            let scalar_name = format!("__sroa_{seq}_{name}_{fname}");
+                            out.push(Stmt::VarDecl {
+                                name: scalar_name.clone(),
+                                ty: Some(fty),
+                                init: init_expr,
+                            });
+                            fmap.insert(fname, scalar_name);
+                        }
+                        self.sroa_locals.insert(name, fmap);
+                        return Ok(());
+                    }
+                }
                 let init = self.parse_expr()?;
-                Ok(Stmt::VarDecl { name, ty, init })
+                self.sroa_locals.remove(&name);
+                out.push(Stmt::VarDecl { name, ty, init });
+                Ok(())
             }
             Some(Tok::Ident(kw)) if kw == "return" => {
                 self.bump();
                 if matches!(self.peek(), Some(Tok::RBrace | Tok::Semi) | None) {
-                    Ok(Stmt::Return { value: None })
+                    out.push(Stmt::Return { value: None });
                 } else {
-                    Ok(Stmt::Return {
+                    out.push(Stmt::Return {
                         value: Some(self.parse_expr()?),
-                    })
+                    });
                 }
+                Ok(())
             }
             Some(Tok::Ident(kw)) if kw == "if" => {
                 self.bump();
@@ -615,24 +712,28 @@ impl AxonParser {
                 let else_body = if matches!(self.peek(), Some(Tok::Ident(s)) if s == "else") {
                     self.bump();
                     if matches!(self.peek(), Some(Tok::Ident(s)) if s == "if") {
-                        vec![self.parse_stmt()?]
+                        let mut eb = Vec::new();
+                        self.parse_stmt_into(&mut eb)?;
+                        eb
                     } else {
                         self.parse_block()?
                     }
                 } else {
                     Vec::new()
                 };
-                Ok(Stmt::If {
+                out.push(Stmt::If {
                     cond,
                     then_body,
                     else_body,
-                })
+                });
+                Ok(())
             }
             Some(Tok::Ident(kw)) if kw == "while" => {
                 self.bump();
                 let cond = self.parse_expr()?;
                 let body = self.parse_block()?;
-                Ok(Stmt::While { cond, body })
+                out.push(Stmt::While { cond, body });
+                Ok(())
             }
             Some(Tok::Ident(kw)) if kw == "for" => {
                 self.bump();
@@ -649,94 +750,114 @@ impl AxonParser {
                 self.expect(&Tok::DotDot)?;
                 let end = self.parse_expr()?;
                 let body = self.parse_block()?;
-                Ok(Stmt::ForRange {
+                out.push(Stmt::ForRange {
                     var,
                     start,
                     end,
                     step: None,
                     body,
-                })
+                });
+                Ok(())
             }
             Some(Tok::Ident(kw)) if kw == "break" => {
                 self.bump();
-                Ok(Stmt::Break)
+                out.push(Stmt::Break);
+                Ok(())
             }
             Some(Tok::Ident(kw)) if kw == "continue" => {
                 self.bump();
-                Ok(Stmt::Continue)
+                out.push(Stmt::Continue);
+                Ok(())
             }
             Some(Tok::Ident(name)) => {
-                // Check for assignment / compound assignment / index assign / field assign
+                // Check for direct variable assignment / compound assignment first
                 match self.peek_at(1).cloned() {
                     Some(Tok::Eq) => {
+                        if self.sroa_locals.contains_key(&name) {
+                            return Err(parse_err(format!(
+                                "SROA local struct `{name}` cannot be reassigned by value (assign individual fields `{name}.field`)"
+                            )));
+                        }
                         self.bump();
                         self.bump();
                         let value = self.parse_expr()?;
-                        Ok(Stmt::Assign { name, value })
+                        out.push(Stmt::Assign { name, value });
+                        Ok(())
                     }
-                    Some(
-                        op_tok @ (Tok::PlusEq
-                        | Tok::MinusEq
-                        | Tok::StarEq
-                        | Tok::SlashEq
-                        | Tok::PercentEq
-                        | Tok::AmpEq
-                        | Tok::PipeEq
-                        | Tok::CaretEq),
-                    ) => {
+                    Some(ref op_tok) if Self::compound_assign_op(op_tok).is_some() => {
+                        if self.sroa_locals.contains_key(&name) {
+                            return Err(parse_err(format!(
+                                "compound assignment is not valid on SROA struct `{name}`"
+                            )));
+                        }
+                        let bin = Self::compound_assign_op(op_tok).unwrap();
                         self.bump();
                         self.bump();
                         let rhs = self.parse_expr()?;
-                        let bin = match op_tok {
-                            Tok::PlusEq => BinOp::Add,
-                            Tok::MinusEq => BinOp::Sub,
-                            Tok::StarEq => BinOp::Mul,
-                            Tok::SlashEq => BinOp::Div,
-                            Tok::PercentEq => BinOp::Mod,
-                            Tok::AmpEq => BinOp::BitAnd,
-                            Tok::PipeEq => BinOp::BitOr,
-                            Tok::CaretEq => BinOp::BitXor,
-                            _ => unreachable!(),
-                        };
-                        Ok(Stmt::Assign {
+                        out.push(Stmt::Assign {
                             name: name.clone(),
                             value: Expr::bin(bin, Expr::var(name), rhs),
-                        })
+                        });
+                        Ok(())
                     }
                     _ => {
                         let expr = self.parse_expr()?;
-                        if self.eat(&Tok::Eq) {
-                            let val = self.parse_expr()?;
+                        let assign_op = if self.eat(&Tok::Eq) {
+                            Some(None)
+                        } else if let Some(bin) = self.peek().and_then(Self::compound_assign_op) {
+                            self.bump();
+                            Some(Some(bin))
+                        } else {
+                            None
+                        };
+                        if let Some(maybe_bin) = assign_op {
+                            let rhs = self.parse_expr()?;
+                            let val = match maybe_bin {
+                                Some(bin) => Expr::bin(bin, expr.clone(), rhs),
+                                None => rhs,
+                            };
                             match expr {
+                                // SROA-lowered `v.field = ...` / `v.field += ...` arrives as `Expr::Var("__sroa_...")`
+                                Expr::Var { name: scalar } => {
+                                    out.push(Stmt::Assign {
+                                        name: scalar,
+                                        value: val,
+                                    });
+                                    return Ok(());
+                                }
                                 Expr::Index { base, index } => {
                                     if let Expr::Var { name: arr } = *base {
-                                        return Ok(Stmt::IndexAssign {
+                                        out.push(Stmt::IndexAssign {
                                             array: arr,
                                             index: *index,
                                             value: val,
                                         });
+                                        return Ok(());
                                     }
                                 }
                                 Expr::Field { base, field } => {
                                     if let Expr::Var { name: tgt } = *base {
-                                        return Ok(Stmt::FieldAssign {
+                                        out.push(Stmt::FieldAssign {
                                             target: tgt,
                                             field,
                                             value: val,
                                         });
+                                        return Ok(());
                                     }
                                 }
                                 _ => {}
                             }
                             return Err(parse_err("unsupported assignment target in .ax"));
                         }
-                        Ok(Stmt::ExprStmt { expr })
+                        out.push(Stmt::ExprStmt { expr });
+                        Ok(())
                     }
                 }
             }
             _ => {
                 let expr = self.parse_expr()?;
-                Ok(Stmt::ExprStmt { expr })
+                out.push(Stmt::ExprStmt { expr });
+                Ok(())
             }
         }
     }
@@ -888,6 +1009,21 @@ impl AxonParser {
 
     fn parse_postfix(&mut self) -> Result<Expr> {
         let mut expr = self.parse_primary()?;
+        if let Expr::Var { ref name } = expr {
+            if let Some(fmap) = self.sroa_locals.get(name).cloned() {
+                if self.eat(&Tok::Dot) {
+                    let field = self.expect_ident()?;
+                    let scalar = fmap.get(&field).ok_or_else(|| {
+                        parse_err(format!("unknown field `{field}` on SROA struct `{name}`"))
+                    })?;
+                    expr = Expr::var(scalar.clone());
+                } else {
+                    return Err(parse_err(format!(
+                        "SROA local struct `{name}` cannot escape by value (access fields via `{name}.field`)"
+                    )));
+                }
+            }
+        }
         loop {
             if self.eat(&Tok::LBracket) {
                 let index = self.parse_expr()?;
@@ -1017,10 +1153,84 @@ fn compute_1m() -> i64
         assert!(art.external_tools_invoked.is_empty());
         assert!(!art.code.is_empty());
 
-        // Fail-closed checks: unknown type, unterminated string, and omitted return defaults to Void
+        // Fail-closed checks: unknown type, unterminated string, unterminated /* comment, and omitted return defaults to Void
         assert!(parse_axon_to_poly_module("bad_ty", "fn f(x: BogusType) -> i64 { x }").is_err());
         assert!(parse_axon_to_poly_module("bad_str", "fn f() { let s = \"unterminated }").is_err());
+        assert!(parse_axon_to_poly_module("bad_cmt", "/* unclosed comment\nfn f() -> i64 { 1 }").is_err());
         let void_mod = parse_axon_to_poly_module("v", "fn noop(x: i64) { let y = x + 1 }").unwrap();
         assert_eq!(void_mod.functions[0].ret_type, PolyType::Void);
+    }
+
+    #[test]
+    fn test_frontend_axon_sroa_unboxed_struct_and_compound_field_assign() {
+        let src = r#"
+type Vec2 = {
+    x: i64,
+    y: i64,
+    ghost non_neg: _.x >= 0,
+}
+
+@[verified]
+@[total]
+fn vec2_accum(n: i64) -> i64
+    requires { n >= 0 }
+{
+    let mut v = Vec2 { x: 1, y: 2 }
+    let mut i = 0
+    while i < n {
+        v.x += (i * 3 + 1)
+        v.y = v.y + (v.x ^ i)
+        i += 1
+    }
+    v.x + v.y
+}
+"#;
+        let m = parse_axon_to_poly_module("sroa_ax", src).expect("parse SROA .ax");
+        assert_eq!(m.structs.len(), 1);
+        assert_eq!(m.structs[0].fields.len(), 2, "ghost field erased");
+        let f = &m.functions[0];
+        // Verify zero FieldAssign / Struct allocations remain — pure scalar register ops!
+        fn has_field_op(stmts: &[Stmt]) -> bool {
+            stmts.iter().any(|s| match s {
+                Stmt::FieldAssign { .. } => true,
+                Stmt::While { body, .. } | Stmt::ForRange { body, .. } => has_field_op(body),
+                Stmt::If { then_body, else_body, .. } => {
+                    has_field_op(then_body) || has_field_op(else_body)
+                }
+                _ => false,
+            })
+        }
+        assert!(!has_field_op(&f.body), "SROA must eliminate FieldAssign");
+
+        let art = compile_module_to_x86_64(&m).expect("compile SROA .ax -> x86_64");
+        assert!(art.external_tools_invoked.is_empty());
+        let jit = crate::native_x86_64::NativeJitModule::from_artifact(&art).expect("jit");
+        unsafe {
+            let func: extern "C" fn(i64) -> i64 = jit.get_fn("vec2_accum").unwrap();
+            let mut vx = 1i64;
+            let mut vy = 2i64;
+            for i in 0..1000i64 {
+                vx = vx.wrapping_add(i * 3 + 1);
+                vy = vy.wrapping_add(vx ^ i);
+            }
+            assert_eq!(func(1000), vx.wrapping_add(vy), "SROA JIT output must match exact reference");
+        }
+
+        // Fail-closed: unknown field, missing field, and by-value escape must all error
+        assert!(parse_axon_to_poly_module(
+            "bad_fld",
+            "type P = { x: i64 } fn f() -> i64 { let p = P { x: 1, z: 2 } p.x }"
+        )
+        .is_err());
+        assert!(parse_axon_to_poly_module(
+            "miss_fld",
+            "type P = { x: i64, y: i64 } fn f() -> i64 { let p = P { x: 1 } p.x }"
+        )
+        .is_err());
+        assert!(parse_axon_to_poly_module(
+            "escape_sroa",
+            "type P = { x: i64 } fn f() -> i64 { let p = P { x: 1 } p }"
+        )
+        .is_err());
     }
 }
