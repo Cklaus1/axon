@@ -22,6 +22,7 @@ Safety invariants:
 """
 from __future__ import annotations
 
+import csv
 import argparse
 import hashlib
 import json
@@ -52,6 +53,11 @@ DEFAULT_CLIFF_PRM_OUT = Path("/var/lib/axon-forge/trainloop-intake/axon_math_cli
 DEFAULT_CROSS_DOMAIN_SFT_OUT = Path(
     "/var/lib/axon-forge/trainloop-intake/axon_cross_domain_math_metal_sft.jsonl"
 )
+DEFAULT_HISTORY_LEDGER = Path("/var/lib/axon-math/receipts/frontier_rsi_history.jsonl")
+DEFAULT_FORGE_HISTORY_LEDGER = Path("/var/lib/axon-forge/telemetry/axon_math_frontier_history.jsonl")
+DEFAULT_SNAPSHOTS_DIR = Path("/var/lib/axon-math/snapshots")
+DEFAULT_TREND_MD = Path("/var/lib/axon-forge/telemetry/AXON_MATH_FRONTIER_TREND_REPORT.md")
+DEFAULT_TREND_HTML = Path("/var/lib/axon-math/snapshots/trend_dashboard.html")
 
 # Live external conjecture / theorem feeds (all read-only, fail-open!)
 LEAN_WORKBOOK_SFT = Path("/var/lib/axon-forge/trainloop-intake/lean4_zero_english_tactics_sft.jsonl")
@@ -505,6 +511,162 @@ def _execute_single_microcycle(
     }
 
 
+def update_daily_snapshot(snapshots_dir: Path, entry: dict[str, Any], is_cooldown_skip: bool = False) -> None:
+    if not snapshots_dir.exists():
+        snapshots_dir.mkdir(parents=True, exist_ok=True)
+
+    date_et = str(entry.get("date_et", datetime.now(ET_TZ).strftime("%Y-%m-%d")))
+    ts_et = str(entry.get("ts_et", datetime.now(ET_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")))
+    snap_path = snapshots_dir / f"{date_et}.json"
+    if snap_path.exists():
+        try:
+            current = json.loads(snap_path.read_text(encoding="utf-8"))
+        except Exception:
+            current = {}
+    else:
+        current = {
+            "runs_today": 0, "boost_runs": 0, "cruise_runs": 0, "cooldown_skips": 0,
+            "first_ts_et": ts_et, "last_ts_et": ts_et, "max_total_unique_discoveries": 0,
+            "discoveries_added_today": 0, "sft_added_today": 0, "neg_rlvr_added_today": 0,
+            "cliff_prm_added_today": 0, "cross_domain_sft_added_today": 0, "horizon_novel_today": 0,
+            "max_synth_difficulty": 0, "avg_checks_per_sec": 0.0, "best_checks_per_sec": 0.0,
+            "min_o1_falsify_avg_ms": 10000.0, "avg_cold_amdb_load_ms": 0.0, "total_wrong_acc": 0,
+            "domain_counts_latest": {}, "perspective_wins_latest": {}
+        }
+
+    current["runs_today"] = int(current.get("runs_today", 0)) + 1
+    current["last_ts_et"] = ts_et
+
+    if is_cooldown_skip:
+        current["cooldown_skips"] = int(current.get("cooldown_skips", 0)) + 1
+    else:
+        mode = str(entry.get("scheduler_mode", "CRUISE"))
+        if mode == "BOOST":
+            current["boost_runs"] = int(current.get("boost_runs", 0)) + 1
+        else:
+            current["cruise_runs"] = int(current.get("cruise_runs", 0)) + 1
+
+        current["max_total_unique_discoveries"] = max(
+            int(current.get("max_total_unique_discoveries", 0)), int(entry.get("total_unique_discoveries", 0))
+        )
+        current["discoveries_added_today"] += int(entry.get("new_discoveries_logged", 0))
+        current["sft_added_today"] += int(entry.get("new_sft_harvested", 0))
+        current["neg_rlvr_added_today"] += int(entry.get("new_neg_only_rlvr_harvested", 0))
+        current["cliff_prm_added_today"] += int(entry.get("cliff_prm_harvested", 0))
+        current["cross_domain_sft_added_today"] += int(entry.get("cross_domain_sft_harvested", 0))
+        current["horizon_novel_today"] += int(entry.get("horizon_novel_discoveries", 0))
+        current["max_synth_difficulty"] = max(int(current.get("max_synth_difficulty", 0)), int(entry.get("synth_difficulty", 0)))
+        current["total_wrong_acc"] += int(entry.get("wrong_acc", 0))
+
+        if entry.get("domain_counts_last_cycle"):
+            current["domain_counts_latest"] = entry["domain_counts_last_cycle"]
+        if entry.get("perspective_wins_last_cycle"):
+            current["perspective_wins_latest"] = entry["perspective_wins_last_cycle"]
+
+        bench = entry.get("bench") or {}
+        if isinstance(bench, dict):
+            cps = float(bench.get("checks_per_sec", 0.0))
+            current["avg_checks_per_sec"] = round((current["avg_checks_per_sec"] * (current["runs_today"] - 1) + cps) / current["runs_today"], 2)
+            current["best_checks_per_sec"] = max(float(current.get("best_checks_per_sec", 0.0)), cps)
+            o1_ms = float(bench.get("o1_falsify_avg_ms", 10000.0))
+            current["min_o1_falsify_avg_ms"] = min(float(current.get("min_o1_falsify_avg_ms", 10000.0)), o1_ms)
+            current["avg_cold_amdb_load_ms"] = float(bench.get("cold_amdb_load_ms", 0.0))
+
+    _save_json_atomic(snap_path, current)
+
+    # Rebuild daily_snapshots.jsonl and daily_snapshots.csv
+    snaps = []
+    date_glob = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].json"
+    for f in sorted(snapshots_dir.glob(date_glob)):
+        try:
+            s = json.loads(f.read_text(encoding="utf-8"))
+            s["date_et"] = f.stem
+            snaps.append(s)
+        except Exception:
+            pass
+    snaps.sort(key=lambda x: str(x.get("date_et", "")))
+
+    jsonl_path = snapshots_dir / "daily_snapshots.jsonl"
+    with jsonl_path.open("w", encoding="utf-8") as fh:
+        for s in snaps:
+            fh.write(json.dumps(s, sort_keys=True) + "\n")
+
+    csv_path = snapshots_dir / "daily_snapshots.csv"
+    if snaps:
+        fields = sorted(set().union(*[d.keys() for d in snaps]))
+        with csv_path.open("w", newline="", encoding="utf-8") as fh:
+            writer = csv.DictWriter(fh, fieldnames=fields)
+            writer.writeheader()
+            for s in snaps:
+                writer.writerow(s)
+
+
+def generate_trend_report(snapshots_dir: Path, history_path: Path, md_out: Path, html_out: Path) -> dict[str, Any]:
+    snaps = []
+    if snapshots_dir.exists():
+        date_glob = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9].json"
+        for f in sorted(snapshots_dir.glob(date_glob)):
+            try:
+                s = json.loads(f.read_text(encoding="utf-8"))
+                s["date_et"] = f.stem
+                snaps.append(s)
+            except Exception:
+                pass
+    snaps.sort(key=lambda x: str(x.get("date_et", "")))
+
+    patterns = {"active_compounding": 0, "discovery_plateau": 0, "throughput_regression": 0, "soundness_ok": 1}
+    if len(snaps) >= 3:
+        disc = [s.get("discoveries_added_today", 0) for s in snaps]
+        cps = [s.get("best_checks_per_sec", 0.0) for s in snaps]
+        if disc[-1] > 0 or disc[-2] > 0:
+            patterns["active_compounding"] = 1
+        if disc[-1] == 0 and disc[-2] == 0 and disc[-3] == 0:
+            patterns["discovery_plateau"] = 1
+        if cps[-1] < cps[-2] * 0.85:
+            patterns["throughput_regression"] = 1
+
+    # ASCII Sparkline helper
+    def sparkline(vals: list[float]) -> str:
+        chars = " ▁▂▃▄▅▆▇█"
+        if not vals or max(vals) == min(vals):
+            return "_" * len(vals) if vals else ""
+        return "".join(chars[int((v - min(vals)) / (max(vals) - min(vals)) * 8)] for v in vals)
+
+    md_lines = ["# Axon Math Frontier RSI Trend Report", ""]
+    md_lines.append(f"| Date | Mode | New Discoveries | SFT Harvested | Diagnostics |")
+    md_lines.append(f"|---|---|---|---|---|")
+    for s in snaps:
+        md_lines.append(f"| {s['date_et']} | {s.get('scheduler_mode', 'N/A')} | {s.get('discoveries_added_today', 0)} | {s.get('sft_added_today', 0)} | Wrong Acc: {s.get('total_wrong_acc', 0)} |")
+
+    cum_disc = 0
+    disc_sparks = []
+    for s in snaps:
+        cum_disc += s.get("discoveries_added_today", 0)
+        disc_sparks.append(float(cum_disc))
+
+    throughput = [float(s.get("best_checks_per_sec", 0.0)) for s in snaps]
+    md_lines.append(f"\n**Cumulative Discoveries:** `{sparkline(disc_sparks)}`")
+    md_lines.append(f"**Checks/sec Throughput:** `{sparkline(throughput)}`")
+
+    md_out.parent.mkdir(parents=True, exist_ok=True)
+    md_out.write_text("\n".join(md_lines) + "\n", encoding="utf-8")
+
+    # Zero-dependency inline SVG HTML Dashboard
+    html = ["<!DOCTYPE html><html><head><title>Axon Math RSI Trends</title>",
+            "<style>body{font-family:sans-serif;padding:20px;background:#f4f4f9;} svg{background:#fff;border:1px solid #ccc;margin:10px;}</style></head><body>",
+            "<h1>Axon Math Frontier RSI Trends</h1>", "<svg width='600' height='200'>"]
+    if len(disc_sparks) >= 2:
+        x_step = 580 / max(1, len(disc_sparks) - 1)
+        max_d = max(disc_sparks) or 1
+        pts = " ".join(f"{10 + i * x_step:.1f},{190 - (d / max_d) * 180:.1f}" for i, d in enumerate(disc_sparks))
+        html.append(f"<text x='10' y='20' font-size='14'>Cumulative Discoveries</text><polyline points='{pts}' fill='none' stroke='blue' stroke-width='2' /></svg>")
+    html.append("</body></html>")
+    html_out.parent.mkdir(parents=True, exist_ok=True)
+    html_out.write_text("\n".join(html), encoding="utf-8")
+
+    return {"patterns": patterns, "snapshots_count": len(snaps)}
+
+
 def run_adaptive_daemon(
     amdb_path: Path,
     discoveries_path: Path,
@@ -522,6 +684,12 @@ def run_adaptive_daemon(
     max_burst: int = 5,
     run_bench: bool = True,
     force: bool = False,
+    history_ledger_path: Path = DEFAULT_HISTORY_LEDGER,
+    forge_history_ledger_path: Path = DEFAULT_FORGE_HISTORY_LEDGER,
+    snapshots_dir: Path = DEFAULT_SNAPSHOTS_DIR,
+    trend_md_out: Path = DEFAULT_TREND_MD,
+    trend_html_out: Path = DEFAULT_TREND_HTML,
+    generate_report: bool = False,
 ) -> dict[str, Any]:
     for p in (
         amdb_path,
@@ -533,6 +701,10 @@ def run_adaptive_daemon(
         neg_rlvr_out_path,
         cliff_prm_out_path,
         cross_domain_sft_out_path,
+        history_ledger_path,
+        forge_history_ledger_path,
+        trend_md_out,
+        trend_html_out,
     ):
         _guard_not_frozen(p)
 
@@ -546,15 +718,25 @@ def run_adaptive_daemon(
         sched["total_cooldown_skips"] = int(sched["total_cooldown_skips"]) + 1
         _save_json_atomic(sched_state_path, sched)
         remaining_s = round(float(sched["cooldown_until_epoch"]) - now_epoch, 1)
-        return {
+        skip_rec = {
             "schema": SCHEMA,
             "ts_et": ts_et,
+            "date_et": datetime.now(ET_TZ).strftime("%Y-%m-%d"),
             "scheduler_mode": "COOLDOWN_SKIP",
             "cooldown_remaining_s": remaining_s,
             "consecutive_zero_yield": sched["consecutive_zero_yield"],
             "wrong_acc": 0,
             "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
         }
+        for led in (history_ledger_path, forge_history_ledger_path):
+            try:
+                led.parent.mkdir(parents=True, exist_ok=True)
+                with led.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(skip_rec) + "\n")
+            except OSError:
+                pass
+        update_daily_snapshot(snapshots_dir, skip_rec, is_cooldown_skip=True)
+        return skip_rec
 
     bin_path = find_axon_proof_bin()
     for d in (
@@ -668,6 +850,7 @@ def run_adaptive_daemon(
     summary = {
         "schema": SCHEMA,
         "ts_et": ts_et,
+        "date_et": datetime.now(ET_TZ).strftime("%Y-%m-%d"),
         "axon_proof_bin": str(bin_path),
         "scheduler_mode": sched["mode"],
         "synth_difficulty": synth_difficulty,
@@ -700,8 +883,30 @@ def run_adaptive_daemon(
         "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
 
+    if bench_report:
+        summary["checks_per_sec"] = float(bench_report.get("checks_per_sec", 0.0))
+        summary["o1_falsify_avg_ms"] = float(bench_report.get("o1_falsify_avg_ms", 0.0))
+        summary["o1_falsify_recall_pct"] = float(bench_report.get("o1_falsify_recall_pct", 0.0))
+        summary["cold_amdb_load_ms"] = float(bench_report.get("cold_amdb_load_ms", 0.0))
+
     _save_json_atomic(receipt_path, summary)
     _save_json_atomic(local_receipt_path, summary)
+
+    # Append compact telemetry to history ledgers
+    for led in (history_ledger_path, forge_history_ledger_path):
+        try:
+            led.parent.mkdir(parents=True, exist_ok=True)
+            with led.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps(summary, sort_keys=True) + "\n")
+        except OSError:
+            pass
+
+    # Update daily snapshot file & rebuild indexes
+    update_daily_snapshot(snapshots_dir, summary)
+
+    if generate_report:
+        generate_trend_report(snapshots_dir, history_ledger_path, trend_md_out, trend_html_out)
+
     return summary
 
 
@@ -721,6 +926,12 @@ def self_test() -> int:
             + "\n",
             encoding="utf-8",
         )
+        h_led = root / "hist.jsonl"
+        f_led = root / "forge_hist.jsonl"
+        s_dir = root / "snaps"
+        m_out = root / "trend.md"
+        html_out = root / "trend.html"
+
         # Run 1: must enter BOOST and burst >1 microcycle!
         rep1 = run_adaptive_daemon(
             amdb_path=root / "test.amdb",
@@ -738,6 +949,12 @@ def self_test() -> int:
             seed=1,
             max_burst=3,
             run_bench=True,
+            history_ledger_path=h_led,
+            forge_history_ledger_path=f_led,
+            snapshots_dir=s_dir,
+            trend_md_out=m_out,
+            trend_html_out=html_out,
+            generate_report=True,
         )
         assert rep1["wrong_acc"] == 0
         assert rep1["scheduler_mode"] == "BOOST"
@@ -747,6 +964,8 @@ def self_test() -> int:
         assert rep1["cross_domain_sft_harvested"] >= 1
         assert rep1["horizon_novel_discoveries"] >= 5
         assert rep1["bench"]["o1_falsify_recall_pct"] == 100.0
+        assert h_led.exists()
+        assert f_led.exists()
 
         # Force exhaustion simulation (3 zero-yield runs -> COOLDOWN -> COOLDOWN_SKIP)
         st = _load_sched_state(root / "sched.json")
@@ -770,9 +989,19 @@ def self_test() -> int:
             seed=1,
             max_burst=2,
             run_bench=False,
+            history_ledger_path=h_led,
+            forge_history_ledger_path=f_led,
+            snapshots_dir=s_dir,
         )
         assert rep_skip["scheduler_mode"] == "COOLDOWN_SKIP"
         assert rep_skip["wall_ms"] < 100.0
+
+        # Verify trends & snapshots outputs
+        assert (s_dir / "daily_snapshots.jsonl").exists()
+        assert (s_dir / "daily_snapshots.csv").exists()
+        assert m_out.exists() and len(m_out.read_text(encoding="utf-8")) > 0
+        assert html_out.exists() and "<svg" in html_out.read_text(encoding="utf-8")
+
         print(json.dumps({"self_test": "PASS", "boost_run": rep1, "cooldown_skip": rep_skip}, indent=2))
     return 0
 
@@ -784,6 +1013,7 @@ def main() -> int:
     ap.add_argument("--max-burst", type=int, default=5, help="Max consecutive burst micro-cycles when learning is high")
     ap.add_argument("--no-bench", action="store_true", help="Skip FrontierMathBench")
     ap.add_argument("--force", action="store_true", help="Bypass COOLDOWN window for manual run")
+    ap.add_argument("--report", action="store_true", help="Generate Markdown + SVG trend dashboard report at run completion")
     args = ap.parse_args()
 
     if args.self_test:
@@ -804,6 +1034,12 @@ def main() -> int:
         max_burst=args.max_burst,
         run_bench=not args.no_bench,
         force=args.force,
+        history_ledger_path=DEFAULT_HISTORY_LEDGER,
+        forge_history_ledger_path=DEFAULT_FORGE_HISTORY_LEDGER,
+        snapshots_dir=DEFAULT_SNAPSHOTS_DIR,
+        trend_md_out=DEFAULT_TREND_MD,
+        trend_html_out=DEFAULT_TREND_HTML,
+        generate_report=args.report,
     )
     print(json.dumps(rep, indent=2))
     return 0
