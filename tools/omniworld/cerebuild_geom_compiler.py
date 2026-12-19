@@ -680,10 +680,13 @@ def _synth_gt_livery_jpeg() -> bytes:
         pd.rounded_rectangle([38, 50, 74, 110], radius=12, outline=(18, 20, 26, 255), width=10)
         pd.line([(86, 54), (122, 54)], fill=(18, 20, 26, 255), width=10)
         pd.line([(119, 54), (96, 110)], fill=(18, 20, 26, 255), width=10)
-        patch = patch.rotate(rot_deg, resample=Image.BICUBIC)
+        patch = patch.transpose(Image.FLIP_LEFT_RIGHT).rotate(rot_deg, resample=Image.BICUBIC)
         img.paste(patch, (cx - 80, cy - 80), patch)
-        # Gold championship pinstripe along lower door sill (runs along v longitudinal axis)
-        dr.rectangle([cx - 82, cy - 90, cx - 72, cy + 90], fill=(242, 192, 66))
+        # Gold championship pinstripe mirrored symmetrically along both lower door sills
+        if cx < 512:
+            dr.rectangle([cx - 82, cy - 90, cx - 72, cy + 90], fill=(242, 192, 66))
+        else:
+            dr.rectangle([cx + 72, cy - 90, cx + 82, cy + 90], fill=(242, 192, 66))
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=92)
     return buf.getvalue()
@@ -799,7 +802,17 @@ def _add_x_cylinder(mb: NativeMeshBuilder, mat: str, center: tuple[float, float,
             else:
                 tris.append([cidx, cidx + 1 + i, cidx + 1 + ni])
     pos_a = np.array(pos, dtype=np.float32) + np.array(center, dtype=np.float32)
-    mb.add_mesh(mat, pos_a, np.array(nrm, dtype=np.float32), np.array(uv, dtype=np.float32), np.array(tris, dtype=np.uint32))
+    nrm_a = np.array(nrm, dtype=np.float32)
+    tris_a = np.array(tris, dtype=np.uint32)
+    # Mathematically enforce outward triangle winding on barrel AND both caps (zero backface-culled tires!)
+    e1 = pos_a[tris_a[:, 1]] - pos_a[tris_a[:, 0]]
+    e2 = pos_a[tris_a[:, 2]] - pos_a[tris_a[:, 0]]
+    fn = np.cross(e1, e2)
+    vn_avg = nrm_a[tris_a[:, 0]] + nrm_a[tris_a[:, 1]] + nrm_a[tris_a[:, 2]]
+    flip = np.sum(fn * vn_avg, axis=-1) < 0.0
+    if np.any(flip):
+        tris_a[flip] = tris_a[flip][:, [0, 2, 1]]
+    mb.add_mesh(mat, pos_a, nrm_a, np.array(uv, dtype=np.float32), tris_a)
 
 
 def compile_gt_supercar_glb(out_glb: Path) -> dict[str, Any]:
