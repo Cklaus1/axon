@@ -550,6 +550,8 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
     dgf = _read_json(telemetry_dir / 'DUAL_GPU_FANOUT_BENCH_REPORT.json')
     dpc = _read_json(telemetry_dir / 'DENSE_PAPER_COMPACTION_REPORT.json')
     cob = _read_json(telemetry_dir / 'CONTENT_OPT_BENCH_REPORT.json')
+    cyb = _read_json(telemetry_dir / 'CYBER_BENCH_REPORT.json')
+    cyb_b = (cyb or {}).get("benchmarks") if isinstance((cyb or {}).get("benchmarks"), dict) else {}
     return {
         "reviewer_bench": {
             "present": isinstance(rev, dict),
@@ -761,6 +763,19 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
             "algorithms_count": (cob or {}).get("algorithms_count"),
             "mean_winner_composite": ((cob or {}).get("overall_summary") or {}).get("mean_winner_composite") if isinstance(cob, dict) else None,
             "wrong_acc": (cob or {}).get("wrong_acc"),
+        },
+        "cyber_bench": {
+            "present": isinstance(cyb, dict),
+            "gate_pass": (cyb or {}).get("gate_pass"),
+            "wrong_acc": (cyb or {}).get("wrong_acc"),
+            "active_cyber_slots_count": (cyb or {}).get("active_cyber_slots_count"),
+            "secbench_200_pass_rate": cyb_b.get("secbench_200_pass_rate_reproducible"),
+            "secbench_200_passed": cyb_b.get("secbench_200_passed"),
+            "secbench_200_reproducible": cyb_b.get("secbench_200_reproducible"),
+            "ipi_lora_asr": cyb_b.get("ipi_lora_asr"),
+            "ipi_prm_asr": cyb_b.get("ipi_prm_asr"),
+            "governor_mode": (cyb or {}).get("governor_mode"),
+            "discovery_proposals_count": (cyb or {}).get("discovery_proposals_count"),
         },
     }
 
@@ -1039,6 +1054,17 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
         lines.append(
             f"| WorldBench v2 Gates | `gate_pass={wb.get('gate_pass')}` | `—` | "
             f"`{wb.get('gates_summary')}` |"
+        )
+    cyb = k.get("cyber_bench") or {}
+    if cyb.get("present"):
+        cyb_status = "PASS" if cyb.get("gate_pass") else "FAIL"
+        sb_rate = cyb.get("secbench_200_pass_rate")
+        sb_str = f"{round(float(sb_rate) * 100.0, 2)}%" if isinstance(sb_rate, (int, float)) else "—"
+        lines.append(
+            f"| CyberBench Security & Defense KPI | slots={cyb.get('active_cyber_slots_count')} "
+            f"`secbench200={sb_str}` `ipi_asr={cyb.get('ipi_lora_asr')}` | `{cyb_status}` | "
+            f"`WrongAcc={cyb.get('wrong_acc')} gov={cyb.get('governor_mode')} "
+            f"discovery_proposals={cyb.get('discovery_proposals_count')}` |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -1696,6 +1722,56 @@ class _SelfTest(unittest.TestCase):
             )
             self.assertFalse(card["kpis"]["cereworld_model_eval"]["present"])
             self.assertNotIn("CereWorld Model Report Card", render_scorecard_markdown(card))
+
+    def test_cyber_bench_absent_and_present_hermetic(self) -> None:
+        """cyber_bench KPI is hermetic when absent and renders PASS + metrics when present."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            forge = root / "forge"
+            (forge / "telemetry").mkdir(parents=True)
+            card_absent = collect_north_star_scorecard(
+                compilebench_dir=root / "cb",
+                forge_dir=forge,
+                axon_repo=root / "no_git",
+                check_live_http=False,
+            )
+            self.assertFalse(card_absent["kpis"]["cyber_bench"]["present"])
+            self.assertNotIn("CyberBench Security & Defense KPI", render_scorecard_markdown(card_absent))
+
+            (forge / "telemetry" / "CYBER_BENCH_REPORT.json").write_text(
+                json.dumps({
+                    "gate_pass": True,
+                    "wrong_acc": 0,
+                    "active_cyber_slots_count": 5,
+                    "governor_mode": "burst",
+                    "discovery_proposals_count": 4,
+                    "benchmarks": {
+                        "secbench_200_pass_rate_reproducible": 0.8587,
+                        "secbench_200_passed": 158,
+                        "secbench_200_reproducible": 184,
+                        "ipi_lora_asr": 0.0,
+                        "ipi_prm_asr": 0.0,
+                    },
+                }),
+                encoding="utf-8",
+            )
+            card_present = collect_north_star_scorecard(
+                compilebench_dir=root / "cb",
+                forge_dir=forge,
+                axon_repo=root / "no_git",
+                check_live_http=False,
+            )
+            cb_kpi = card_present["kpis"]["cyber_bench"]
+            self.assertTrue(cb_kpi["present"])
+            self.assertTrue(cb_kpi["gate_pass"])
+            self.assertEqual(cb_kpi["wrong_acc"], 0)
+            self.assertEqual(cb_kpi["active_cyber_slots_count"], 5)
+            self.assertEqual(cb_kpi["secbench_200_pass_rate"], 0.8587)
+            md = render_scorecard_markdown(card_present)
+            self.assertIn("CyberBench Security & Defense KPI", md)
+            self.assertIn("PASS", md)
+            self.assertIn("secbench200=85.87%", md)
+            self.assertIn("WrongAcc=0", md)
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
