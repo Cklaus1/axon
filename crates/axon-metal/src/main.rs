@@ -8,11 +8,13 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 
 use axon_metal::{
-    builtin_gym_tasks, certify_x86_64_module, emit_metal_gfx1151, emit_metal_ptx,
-    emit_metal_x86_64, emit_sm120_ai_kernel_ptx, evaluate_gym_submission, evolve_i64_module,
+    builtin_gym_tasks, certify_x86_64_module, check_isolated_build_env, check_specialization_fuel,
+    collect_opt_fallbacks, emit_metal_gfx1151, emit_metal_ptx, emit_metal_x86_64,
+    emit_sm120_ai_kernel_ptx, evaluate_gym_submission, evolve_i64_module, lint_contract,
     lower_poly_to_metal, parse_metal_source, promote_refines_i64_x86_64, prove_bounds_elision,
-    run_rsi_kernels_bench, verify_module, ContractPred, ContractSpec, MachineFile, MetalModule,
-    SandboxPolicy, TargetArch, VerifiedSandbox,
+    prove_stack_depth, redteam_contract_ensures, run_rsi_kernels_bench, verify_module,
+    ContractPred, ContractSpec, MachineFile, MetalModule, SandboxPolicy, SpecializationFuelPolicy,
+    TargetArch, VerifiedSandbox,
 };
 use axon_polyglot::{
     compile_module_to_x86_64, write_relocatable_elf64_obj, write_static_elf64, SourceUnit,
@@ -170,6 +172,8 @@ enum Commands {
         #[arg(long)]
         input: Option<PathBuf>,
     },
+    /// Run Wave R3A Rattle-borrowed audit suite (opt fallbacks, specialization fuel, stack depth, contract lint, 10-op redteam, isolated build env)
+    RattleAudit,
     /// Query handle-addressed SSA-DAG nodes in a `.metal` or `axon.metal.ir/1` `.json` module
     Query {
         input: PathBuf,
@@ -955,6 +959,64 @@ fn affine_opt(a: gp<i64> @reg(rdi), b: gp<i64> @reg(rsi), c: gp<i64> @reg(rdx)) 
             println!("{}", serde_json::to_string_pretty(&out)?);
             if !cert.passed {
                 return Err("byte certification failed".into());
+            }
+        }
+        Commands::RattleAudit => {
+            let src = r#"
+@metal(target = "x86_64", abi = "sysv64", no_frame = true)
+fn affine_audit(a: gp<i64> @reg(rdi), b: gp<i64> @reg(rsi), c: gp<i64> @reg(rdx)) -> gp<i64> {
+    let prod: gp<i64> = mul(a, b);
+    let out: gp<i64> = add(prod, c);
+    return out;
+}
+"#;
+            let m = parse_metal_source("rattle_audit_mod", src)?;
+            let k = &m.kernels[0];
+            let contract = ContractSpec::new("affine_audit", true)
+                .requires(
+                    "in_bounds",
+                    ContractPred::InSliceBounds {
+                        idx_param: "a".into(),
+                        len_param: "b".into(),
+                    },
+                )
+                .ensures(
+                    "matches_twin",
+                    ContractPred::ResultMatchesTwin {
+                        twin_name: "affine_audit".into(),
+                    },
+                );
+            let fallbacks = collect_opt_fallbacks(&m);
+            let fuel = check_specialization_fuel(
+                "affine_audit",
+                2,
+                8,
+                64,
+                32,
+                &SpecializationFuelPolicy::default(),
+            );
+            let stack = prove_stack_depth(&m, 4096, &[]);
+            let lint = lint_contract(k, &contract, &[("in_bounds".into(), "a < b".into())]);
+            let redteam = redteam_contract_ensures(&contract, &[(vec![2, 3, 5], 11, Some(11))]);
+            let env_audit = check_isolated_build_env(&["AXON_TARGET"], &["AXON_TARGET"]);
+            let all_ok = fuel.within_budget
+                && stack.passed
+                && lint.is_empty()
+                && redteam.passed
+                && env_audit.passed;
+            let out = serde_json::json!({
+                "schema": "axon.metal.rattle_audit/1",
+                "passed": all_ok,
+                "opt_fallbacks": fallbacks,
+                "specialization_fuel": fuel,
+                "stack_depth": stack,
+                "contract_lint_findings": lint,
+                "redteam_10op": redteam,
+                "isolated_build_env": env_audit,
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            if !all_ok {
+                return Err("rattle-audit failed".into());
             }
         }
     }

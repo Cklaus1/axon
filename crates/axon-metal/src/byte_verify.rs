@@ -15,7 +15,7 @@
 //!    + CEGIS counterexamples + native `VerifiedSandbox` execution (`WrongAcc == 0`).
 //! 7. Machine-actionable `ProofFixHint`s for 1-shot AI agent self-repair.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1096,6 +1096,672 @@ pub fn certify_x86_64_module(
     })
 }
 
+// ============================================================================
+// 5. Wave R3A — Pass-2 Rattle Improvements (#1, #2, #3, #4, #8 + Red-Team)
+// ============================================================================
+
+/// #1: Structured optimization fallback telemetry (mirrors Rattle `backend/fallback/`).
+/// Feeds missed-optimization reasons directly into `desktop_rsi` / `SuperoptKnowledgeBase`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OptFallback {
+    pub kernel: String,
+    pub node_id: String,
+    pub pass: String,
+    pub reason: String,
+    pub rsi_action: String,
+}
+
+/// Inspect a `MetalModule` and report every optimization fallback opportunity.
+pub fn collect_opt_fallbacks(module: &MetalModule) -> Vec<OptFallback> {
+    let mut out = Vec::new();
+    for k in &module.kernels {
+        let mut has_call = false;
+        fn scan_nodes(
+            kname: &str,
+            nodes: &[MetalNode],
+            has_call: &mut bool,
+            out: &mut Vec<OptFallback>,
+        ) {
+            for n in nodes {
+                match &n.op {
+                    MetalOp::Call { callee, .. } => {
+                        *has_call = true;
+                        out.push(OptFallback {
+                            kernel: kname.into(),
+                            node_id: n.id.clone(),
+                            pass: "inline_and_vectorize".into(),
+                            reason: format!("opaque call `{callee}` blocks loop vectorization and leaf-frame elision"),
+                            rsi_action: format!("inline_or_specialize:{callee}"),
+                        });
+                    }
+                    MetalOp::Div { .. } | MetalOp::Rem { .. } => {
+                        out.push(OptFallback {
+                            kernel: kname.into(),
+                            node_id: n.id.clone(),
+                            pass: "strength_reduce".into(),
+                            reason: "runtime division/modulo in hot path (high latency, non-CT)".into(),
+                            rsi_action: "replace_div_with_magic_mul_shift".into(),
+                        });
+                    }
+                    MetalOp::Loop { body, .. } | MetalOp::WhileMask { body, .. } => {
+                        out.push(OptFallback {
+                            kernel: kname.into(),
+                            node_id: n.id.clone(),
+                            pass: "loop_vectorize".into(),
+                            reason: "unbounded loop lacks static trip count for SIMD unroll".into(),
+                            rsi_action: "lower_to_counted_loop_or_tile".into(),
+                        });
+                        scan_nodes(kname, body, has_call, out);
+                    }
+                    MetalOp::CountedLoop { body, .. } | MetalOp::Mask { body, .. } => {
+                        scan_nodes(kname, body, has_call, out);
+                    }
+                    MetalOp::If { then_body, else_body, .. } => {
+                        scan_nodes(kname, then_body, has_call, out);
+                        scan_nodes(kname, else_body, has_call, out);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        scan_nodes(&k.name, &k.body, &mut has_call, &mut out);
+        if !k.no_frame && !has_call && k.body.len() <= 32 {
+            out.push(OptFallback {
+                kernel: k.name.clone(),
+                node_id: "<prologue>".into(),
+                pass: "frame_elision".into(),
+                reason: "small leaf kernel uses full frame prologue instead of `no_frame = true`".into(),
+                rsi_action: "set_no_frame_true".into(),
+            });
+        }
+        if let Some(vgpr) = k.vgpr_limit {
+            if vgpr > 64 {
+                out.push(OptFallback {
+                    kernel: k.name.clone(),
+                    node_id: "<regalloc>".into(),
+                    pass: "occupancy_regalloc".into(),
+                    reason: format!("high VGPR limit ({vgpr} > 64) reduces GPU wave occupancy"),
+                    rsi_action: "reduce_live_ranges_or_rematerialize".into(),
+                });
+            }
+        }
+    }
+    out
+}
+
+/// #2: Per-function specialization fuel budget (mirrors Rattle `quick-specialize` fuel).
+/// Prevents monomorphization / code-size blowups (e.g. Wave P9 144-way expansion regression).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpecializationFuelPolicy {
+    pub max_specializations_per_fn: usize,
+    pub max_inlined_nodes: usize,
+    pub max_code_growth_x: f64,
+}
+
+impl Default for SpecializationFuelPolicy {
+    fn default() -> Self {
+        Self {
+            max_specializations_per_fn: 8,
+            max_inlined_nodes: 256,
+            max_code_growth_x: 3.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpecializationFuelReport {
+    pub fn_name: String,
+    pub within_budget: bool,
+    pub fallback_to_baseline: bool,
+    pub code_growth_x: f64,
+    pub reason: Option<String>,
+    pub fix_hint: Option<ProofFixHint>,
+}
+
+pub fn check_specialization_fuel(
+    fn_name: &str,
+    specialized_copies: usize,
+    inlined_nodes: usize,
+    specialized_bytes: usize,
+    baseline_bytes: usize,
+    policy: &SpecializationFuelPolicy,
+) -> SpecializationFuelReport {
+    let base = baseline_bytes.max(1) as f64;
+    let growth = (specialized_bytes as f64) / base;
+    let reason = if specialized_copies > policy.max_specializations_per_fn {
+        Some(format!(
+            "specialized copies ({specialized_copies}) exceed fuel cap ({})",
+            policy.max_specializations_per_fn
+        ))
+    } else if inlined_nodes > policy.max_inlined_nodes {
+        Some(format!(
+            "inlined nodes ({inlined_nodes}) exceed fuel cap ({})",
+            policy.max_inlined_nodes
+        ))
+    } else if growth > policy.max_code_growth_x {
+        Some(format!(
+            "code growth ({growth:.2}x) exceeds cap ({:.2}x)",
+            policy.max_code_growth_x
+        ))
+    } else {
+        None
+    };
+
+    let within = reason.is_none();
+    let fix_hint = reason.as_ref().map(|r| ProofFixHint {
+        code: "SPECIALIZATION_FUEL_EXCEEDED".into(),
+        message: format!("`{fn_name}` exceeded specialization fuel: {r}"),
+        suggested_patch: "Route cold instantiations through unified-ABI baseline codegen".into(),
+    });
+    SpecializationFuelReport {
+        fn_name: fn_name.into(),
+        within_budget: within,
+        fallback_to_baseline: !within,
+        code_growth_x: (growth * 100.0).round() / 100.0,
+        reason,
+        fix_hint,
+    }
+}
+
+/// #3: Static Whole-Program Call-Graph Stack-Depth Prover (mirrors Rattle `tools/stack-depth/`).
+/// Proves `max_stack_bytes <= stack_budget_bytes` statically (closing stack-overflow vacuity).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecursionBound {
+    pub cycle: Vec<String>,
+    pub max_depth: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StackDepthReport {
+    pub passed: bool,
+    pub max_stack_bytes: usize,
+    pub stack_budget_bytes: usize,
+    pub deepest_chain: Vec<String>,
+    pub per_kernel_frame_bytes: BTreeMap<String, usize>,
+    pub unannotated_cycles: Vec<Vec<String>>,
+    pub indirect_calls: Vec<String>,
+    pub fix_hints: Vec<ProofFixHint>,
+}
+
+fn estimate_kernel_frame_bytes(k: &MetalKernel) -> (usize, Vec<String>, Vec<String>) {
+    let mut callees = Vec::new();
+    let mut indirect = Vec::new();
+    let mut local_slots = 0usize;
+    fn walk(
+        nodes: &[MetalNode],
+        callees: &mut Vec<String>,
+        indirect: &mut Vec<String>,
+        slots: &mut usize,
+    ) {
+        for n in nodes {
+            *slots += 1;
+            match &n.op {
+                MetalOp::Call { callee, .. } => {
+                    if callee.starts_with('*') || callee.contains("dyn ") {
+                        indirect.push(callee.clone());
+                    } else {
+                        callees.push(callee.clone());
+                    }
+                }
+                MetalOp::If { then_body, else_body, .. } => {
+                    walk(then_body, callees, indirect, slots);
+                    walk(else_body, callees, indirect, slots);
+                }
+                MetalOp::Mask { body, .. }
+                | MetalOp::Loop { body, .. }
+                | MetalOp::CountedLoop { body, .. }
+                | MetalOp::WhileMask { body, .. } => {
+                    walk(body, callees, indirect, slots);
+                }
+                _ => {}
+            }
+        }
+    }
+    walk(&k.body, &mut callees, &mut indirect, &mut local_slots);
+    // Conservative SysV 16-byte-aligned frame estimate: return addr (8B) + optional rbp/spills
+    let raw = if k.no_frame && callees.is_empty() {
+        8
+    } else {
+        let spill_bytes = local_slots.saturating_sub(6) * 8;
+        let base = 16 + spill_bytes + (k.vgpr_limit.unwrap_or(0) as usize) * 4;
+        ((base + 15) / 16) * 16
+    };
+    (raw, callees, indirect)
+}
+
+pub fn prove_stack_depth(
+    module: &MetalModule,
+    stack_budget_bytes: usize,
+    recursion_bounds: &[RecursionBound],
+) -> StackDepthReport {
+    let mut frame_bytes: BTreeMap<String, usize> = BTreeMap::new();
+    let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut indirect_calls = Vec::new();
+
+    for k in &module.kernels {
+        let (fb, callees, ind) = estimate_kernel_frame_bytes(k);
+        frame_bytes.insert(k.name.clone(), fb);
+        adj.insert(k.name.clone(), callees);
+        for ic in ind {
+            indirect_calls.push(format!("{}:{ic}", k.name));
+        }
+    }
+
+    let mut unannotated_cycles: Vec<Vec<String>> = Vec::new();
+    let mut best_depth = 0usize;
+    let mut best_chain: Vec<String> = Vec::new();
+
+    fn find_bound(cycle: &[String], bounds: &[RecursionBound]) -> Option<usize> {
+        let cset: BTreeSet<&str> = cycle.iter().map(|s| s.as_str()).collect();
+        for b in bounds {
+            let bset: BTreeSet<&str> = b.cycle.iter().map(|s| s.as_str()).collect();
+            if bset == cset {
+                return Some(b.max_depth);
+            }
+        }
+        None
+    }
+
+    fn dfs(
+        cur: &str,
+        frame_bytes: &BTreeMap<String, usize>,
+        adj: &BTreeMap<String, Vec<String>>,
+        bounds: &[RecursionBound],
+        path: &mut Vec<String>,
+        acc_bytes: usize,
+        best_depth: &mut usize,
+        best_chain: &mut Vec<String>,
+        unannotated: &mut Vec<Vec<String>>,
+    ) {
+        let cur_frame = *frame_bytes.get(cur).unwrap_or(&64);
+        let next_bytes = acc_bytes.saturating_add(cur_frame);
+        path.push(cur.to_string());
+        if next_bytes > *best_depth {
+            *best_depth = next_bytes;
+            *best_chain = path.clone();
+        }
+        if let Some(callees) = adj.get(cur) {
+            for callee in callees {
+                if let Some(pos) = path.iter().position(|n| n == callee) {
+                    let cyc: Vec<String> = path[pos..].to_vec();
+                    if let Some(max_d) = find_bound(&cyc, bounds) {
+                        let cyc_frame: usize = cyc
+                            .iter()
+                            .map(|n| *frame_bytes.get(n).unwrap_or(&64))
+                            .sum();
+                        let total = next_bytes.saturating_add(cyc_frame.saturating_mul(max_d.saturating_sub(1)));
+                        if total > *best_depth {
+                            *best_depth = total;
+                            *best_chain = path.clone();
+                        }
+                    } else if !unannotated.contains(&cyc) {
+                        unannotated.push(cyc);
+                    }
+                } else {
+                    dfs(
+                        callee,
+                        frame_bytes,
+                        adj,
+                        bounds,
+                        path,
+                        next_bytes,
+                        best_depth,
+                        best_chain,
+                        unannotated,
+                    );
+                }
+            }
+        }
+        path.pop();
+    }
+
+    for k in &module.kernels {
+        let mut path = Vec::new();
+        dfs(
+            &k.name,
+            &frame_bytes,
+            &adj,
+            recursion_bounds,
+            &mut path,
+            0,
+            &mut best_depth,
+            &mut best_chain,
+            &mut unannotated_cycles,
+        );
+    }
+
+    let mut fix_hints = Vec::new();
+    if !unannotated_cycles.is_empty() {
+        fix_hints.push(ProofFixHint {
+            code: "UNBOUNDED_RECURSION_CYCLE".into(),
+            message: format!("Call graph contains unannotated recursion cycle(s): {:?}", unannotated_cycles),
+            suggested_patch: "Add explicit `RecursionBound { cycle, max_depth }` or convert recursion to CountedLoop".into(),
+        });
+    }
+    if !indirect_calls.is_empty() {
+        fix_hints.push(ProofFixHint {
+            code: "INDIRECT_CALL_UNBOUNDED_STACK".into(),
+            message: format!("Indirect calls prevent static stack proof: {:?}", indirect_calls),
+            suggested_patch: "Devirtualize call target or declare closed dispatch set".into(),
+        });
+    }
+    if best_depth > stack_budget_bytes {
+        fix_hints.push(ProofFixHint {
+            code: "STACK_BUDGET_EXCEEDED".into(),
+            message: format!(
+                "Proven max stack depth ({best_depth} B) exceeds budget ({stack_budget_bytes} B) along {:?}",
+                best_chain
+            ),
+            suggested_patch: "Reduce frame size / recursion bound or mark leaf helpers `no_frame = true`".into(),
+        });
+    }
+
+    let passed = unannotated_cycles.is_empty()
+        && indirect_calls.is_empty()
+        && best_depth <= stack_budget_bytes;
+
+    StackDepthReport {
+        passed,
+        max_stack_bytes: best_depth,
+        stack_budget_bytes,
+        deepest_chain: best_chain,
+        per_kernel_frame_bytes: frame_bytes,
+        unannotated_cycles,
+        indirect_calls,
+        fix_hints,
+    }
+}
+
+/// #4: Anti-Misleading-Contract Static Linter (catches Rattle `THREAT_MODEL_DETAILS.md` traps).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContractLintFinding {
+    pub code: String,
+    pub clause_name: String,
+    pub message: String,
+    pub suggested_patch: String,
+}
+
+fn has_shadowing_uppercase_pattern(text: &str) -> bool {
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.' && c != ':')
+        .filter(|w| !w.is_empty())
+        .collect();
+    for pair in words.windows(2) {
+        if matches!(pair[0], "Some" | "Ok" | "Err") {
+            let rhs = pair[1];
+            let all_upper = rhs.len() >= 2
+                && rhs.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                && rhs.chars().any(|c| c.is_ascii_uppercase());
+            if all_upper && !rhs.contains('.') && !rhs.contains("::") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Lint both structured `ContractSpec` clauses and optional raw `(clause_name, clause_text)` pairs.
+pub fn lint_contract(
+    kernel: &MetalKernel,
+    contract: &ContractSpec,
+    raw_clause_texts: &[(String, String)],
+) -> Vec<ContractLintFinding> {
+    let mut findings = Vec::new();
+    let param_set: BTreeSet<&str> = kernel.params.iter().map(|p| p.name.as_str()).collect();
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    let mut lower_bounds: BTreeMap<String, i64> = BTreeMap::new();
+    let mut upper_bounds: BTreeMap<String, i64> = BTreeMap::new();
+
+    for c in &contract.clauses {
+        let key = format!("{:?}:{}", c.kind, c.name);
+        if !seen_names.insert(key) {
+            findings.push(ContractLintFinding {
+                code: "DUPLICATE_CLAUSE_NAME".into(),
+                clause_name: c.name.clone(),
+                message: format!("Duplicate contract clause name `{}`", c.name),
+                suggested_patch: "Use unique clause names so proofs and diagnostics address each obligation unambiguously".into(),
+            });
+        }
+        match &c.pred {
+            ContractPred::InSliceBounds { idx_param, len_param } => {
+                for p in [idx_param, len_param] {
+                    if !param_set.contains(p.as_str()) {
+                        findings.push(ContractLintFinding {
+                            code: "UNKNOWN_CONTRACT_PARAM".into(),
+                            clause_name: c.name.clone(),
+                            message: format!("Parameter `{p}` in `{}` does not exist on kernel `{}` (makes requires unsatisfiable)", c.name, kernel.name),
+                            suggested_patch: format!("Rename `{p}` to one of {:?}", param_set),
+                        });
+                    }
+                }
+            }
+            ContractPred::NonZero { param } => {
+                if !param_set.contains(param.as_str()) {
+                    findings.push(ContractLintFinding {
+                        code: "UNKNOWN_CONTRACT_PARAM".into(),
+                        clause_name: c.name.clone(),
+                        message: format!("Parameter `{param}` not found on kernel `{}`", kernel.name),
+                        suggested_patch: format!("Use an actual parameter from {:?}", param_set),
+                    });
+                }
+            }
+            ContractPred::GeConst { param, min } => {
+                if !param_set.contains(param.as_str()) {
+                    findings.push(ContractLintFinding {
+                        code: "UNKNOWN_CONTRACT_PARAM".into(),
+                        clause_name: c.name.clone(),
+                        message: format!("Parameter `{param}` not found on kernel `{}`", kernel.name),
+                        suggested_patch: format!("Use an actual parameter from {:?}", param_set),
+                    });
+                }
+                lower_bounds
+                    .entry(param.clone())
+                    .and_modify(|v| *v = (*v).max(*min))
+                    .or_insert(*min);
+            }
+            ContractPred::LeConst { param, max } => {
+                if !param_set.contains(param.as_str()) {
+                    findings.push(ContractLintFinding {
+                        code: "UNKNOWN_CONTRACT_PARAM".into(),
+                        clause_name: c.name.clone(),
+                        message: format!("Parameter `{param}` not found on kernel `{}`", kernel.name),
+                        suggested_patch: format!("Use an actual parameter from {:?}", param_set),
+                    });
+                }
+                upper_bounds
+                    .entry(param.clone())
+                    .and_modify(|v| *v = (*v).min(*max))
+                    .or_insert(*max);
+            }
+            ContractPred::AlwaysTrue => {
+                findings.push(ContractLintFinding {
+                    code: "VACUOUS_ALWAYS_TRUE".into(),
+                    clause_name: c.name.clone(),
+                    message: "Clause `AlwaysTrue` provides zero behavioral guarantee".into(),
+                    suggested_patch: "Replace with a concrete postcondition or `ResultMatchesTwin`".into(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    for (p, lo) in &lower_bounds {
+        if let Some(hi) = upper_bounds.get(p) {
+            if lo > hi {
+                findings.push(ContractLintFinding {
+                    code: "CONTRADICTORY_BOUNDS".into(),
+                    clause_name: p.clone(),
+                    message: format!("Unsatisfiable precondition on `{p}`: {lo} <= {p} <= {hi}"),
+                    suggested_patch: format!("Fix contradictory requires bounds so min ({lo}) <= max ({hi})"),
+                });
+            }
+        }
+    }
+
+    for (cname, text) in raw_clause_texts {
+        let is_req = contract
+            .clauses
+            .iter()
+            .any(|c| c.name == *cname && c.kind == ContractKind::Requires)
+            || cname.starts_with("requires");
+        if is_req && text.contains(".new") {
+            findings.push(ContractLintFinding {
+                code: "NEW_IN_PRECONDITION".into(),
+                clause_name: cname.clone(),
+                message: "`.new` prophecy inside a `requires` clause can make the precondition vacuously empty".into(),
+                suggested_patch: "Use `.old` / entry state in `requires` and move `.new` checks to `ensures`".into(),
+            });
+        }
+        if has_shadowing_uppercase_pattern(text) {
+            findings.push(ContractLintFinding {
+                code: "SHADOWING_PATTERN_VAR".into(),
+                clause_name: cname.clone(),
+                message: format!("Pattern `{text}` binds an unprefixed uppercase constant as a wildcard variable"),
+                suggested_patch: "Qualify constants explicitly (e.g. `types.LIMIT` or `Self::LIMIT`) or use equality (`== LIMIT`)".into(),
+            });
+        }
+        if text.contains("#[cfg(") && !text.contains("#[cfg(test)]") {
+            findings.push(ContractLintFinding {
+                code: "CFG_TOGGLED_CONTRACT".into(),
+                clause_name: cname.clone(),
+                message: "Non-test `#[cfg(...)]` cannot silently add or strip verification contracts".into(),
+                suggested_patch: "Remove conditional compilation from contract clauses".into(),
+            });
+        }
+    }
+
+    findings
+}
+
+/// 10-Operator Adversarial Contract Red-Teamer (Option D):
+/// Attacks every `ensures` clause with 10 distinct output-corruption operators and fails closed
+/// if any clause lets all 10 corruptions slip through (vacuity survivor).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RedteamReport {
+    pub passed: bool,
+    pub operators_tested: usize,
+    pub killed_count: usize,
+    pub survivors: Vec<String>,
+    pub fix_hints: Vec<ProofFixHint>,
+}
+
+pub fn redteam_contract_ensures(
+    contract: &ContractSpec,
+    samples: &[(Vec<i64>, i64, Option<i64>)],
+) -> RedteamReport {
+    let mutators: [(&str, fn(i64) -> i64); 10] = [
+        ("bit0_flip", |v| v ^ 1),
+        ("plus_1", |v| v.wrapping_add(1)),
+        ("minus_1", |v| v.wrapping_sub(1)),
+        ("times_2", |v| v.wrapping_mul(2).wrapping_add(1)),
+        ("zero_out", |v| if v == 0 { 1 } else { 0 }),
+        ("negate", |v| if v == 0 { -1 } else { v.wrapping_neg() }),
+        ("add_large_prime", |v| v.wrapping_add(1_000_003)),
+        ("xor_high_bit", |v| v ^ (1i64 << 62)),
+        ("i64_max", |v| if v == i64::MAX { i64::MAX - 1 } else { i64::MAX }),
+        ("i64_min", |v| if v == i64::MIN { i64::MIN + 1 } else { i64::MIN }),
+    ];
+
+    let ensures_clauses: Vec<&ContractClause> = contract
+        .clauses
+        .iter()
+        .filter(|c| c.kind == ContractKind::Ensures)
+        .collect();
+
+    if ensures_clauses.is_empty() || samples.is_empty() {
+        return RedteamReport {
+            passed: false,
+            operators_tested: mutators.len(),
+            killed_count: 0,
+            survivors: vec!["no_ensures_or_samples".into()],
+            fix_hints: vec![ProofFixHint {
+                code: "REDTEAM_NO_ENSURES".into(),
+                message: "No `ensures` clauses or concrete witness samples provided for adversarial red-teaming".into(),
+                suggested_patch: "Add at least one non-trivial `ensures` postcondition".into(),
+            }],
+        };
+    }
+
+    let mut killed = 0usize;
+    let mut survivors = Vec::new();
+    for (mname, mfn) in &mutators {
+        let mut any_killed = false;
+        for (args, out, twin) in samples {
+            let bad_out = mfn(*out);
+            let all_still_pass = ensures_clauses
+                .iter()
+                .all(|c| eval_ensures_pred(&c.pred, args, bad_out, *twin));
+            if !all_still_pass {
+                any_killed = true;
+                break;
+            }
+        }
+        if any_killed {
+            killed += 1;
+        } else {
+            survivors.push((*mname).to_string());
+        }
+    }
+
+    let passed = survivors.is_empty();
+    let fix_hints = if passed {
+        Vec::new()
+    } else {
+        vec![ProofFixHint {
+            code: "REDTEAM_VACUITY_SURVIVOR".into(),
+            message: format!(
+                "Contract survived {} adversarial mutation(s): {:?}",
+                survivors.len(),
+                survivors
+            ),
+            suggested_patch: "Tighten `ensures` postcondition (e.g. exact twin equivalence or tight range)".into(),
+        }]
+    };
+
+    RedteamReport {
+        passed,
+        operators_tested: mutators.len(),
+        killed_count: killed,
+        survivors,
+        fix_hints,
+    }
+}
+
+/// #8: Isolated Build-Env Audit (mirrors Rattle `env!` reading ONLY declared `crate_env`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuildEnvAudit {
+    pub passed: bool,
+    pub undeclared_reads: Vec<String>,
+    pub fix_hints: Vec<ProofFixHint>,
+}
+
+pub fn check_isolated_build_env(
+    env_keys_read: &[&str],
+    declared_crate_env: &[&str],
+) -> BuildEnvAudit {
+    let allowed: BTreeSet<&str> = declared_crate_env.iter().copied().collect();
+    let undeclared_reads: Vec<String> = env_keys_read
+        .iter()
+        .filter(|k| !allowed.contains(**k))
+        .map(|k| (*k).to_string())
+        .collect();
+    let passed = undeclared_reads.is_empty();
+    let fix_hints = if passed {
+        Vec::new()
+    } else {
+        vec![ProofFixHint {
+            code: "AMBIENT_BUILD_ENV_LEAK".into(),
+            message: format!("Build/macro read undeclared host env var(s): {:?}", undeclared_reads),
+            suggested_patch: "Declare deterministic build inputs explicitly in `crate_env` (never read ambient host secrets)".into(),
+        }]
+    };
+    BuildEnvAudit {
+        passed,
+        undeclared_reads,
+        fix_hints,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1254,5 +1920,101 @@ mod tests {
         assert!(!cert.passed);
         assert!(!cert.vacuity_mutation_killed);
         assert!(cert.fix_hints.iter().any(|h| h.code == "VACUOUS_CONTRACT"));
+    }
+
+    #[test]
+    fn test_wave_r3a_opt_fallbacks_fuel_stack_depth_linter_redteam_and_build_env() {
+        // 1. Opt fallback telemetry (#1)
+        let mut m = make_affine_kernel("hot_leaf", false);
+        m.kernels[0].no_frame = false;
+        m.kernels[0].vgpr_limit = Some(96);
+        let fbs = collect_opt_fallbacks(&m);
+        assert!(fbs.iter().any(|f| f.pass == "frame_elision"));
+        assert!(fbs.iter().any(|f| f.pass == "occupancy_regalloc"));
+
+        // 2. Specialization fuel budget (#2)
+        let pol = SpecializationFuelPolicy::default();
+        let ok_fuel = check_specialization_fuel("dot_f64", 4, 64, 1024, 512, &pol);
+        assert!(ok_fuel.within_budget && !ok_fuel.fallback_to_baseline);
+        let blowup = check_specialization_fuel("mono_144", 144, 64, 20000, 1000, &pol);
+        assert!(!blowup.within_budget && blowup.fallback_to_baseline);
+        assert_eq!(blowup.fix_hint.unwrap().code, "SPECIALIZATION_FUEL_EXCEEDED");
+
+        // 3. Static call-graph stack-depth prover (#3)
+        let mut rec_mod = MetalModule::new("rec_demo");
+        let mut ka = make_affine_kernel("entry_a", false).kernels.remove(0);
+        ka.body.insert(
+            0,
+            MetalNode::new(
+                "c0",
+                MetalOp::Call {
+                    callee: "helper_b".into(),
+                    args: vec!["a".into()],
+                },
+            ),
+        );
+        let mut kb = make_affine_kernel("helper_b", false).kernels.remove(0);
+        kb.body.insert(
+            0,
+            MetalNode::new(
+                "c1",
+                MetalOp::Call {
+                    callee: "entry_a".into(),
+                    args: vec!["a".into()],
+                },
+            ),
+        );
+        rec_mod.kernels.push(ka);
+        rec_mod.kernels.push(kb);
+        let s_unbounded = prove_stack_depth(&rec_mod, 4096, &[]);
+        assert!(!s_unbounded.passed && !s_unbounded.unannotated_cycles.is_empty());
+        let s_bounded = prove_stack_depth(
+            &rec_mod,
+            4096,
+            &[RecursionBound {
+                cycle: vec!["entry_a".into(), "helper_b".into()],
+                max_depth: 10,
+            }],
+        );
+        assert!(s_bounded.passed && s_bounded.max_stack_bytes <= 4096);
+
+        // 4. Anti-misleading-contract linter (#4 + #8 cfg check)
+        let k = &m.kernels[0];
+        let bad_contract = ContractSpec::new("hot_leaf", true)
+            .requires("r1", ContractPred::GeConst { param: "a".into(), min: 100 })
+            .requires("r1", ContractPred::LeConst { param: "a".into(), max: 10 })
+            .requires("r_ghost", ContractPred::NonZero { param: "missing_p".into() });
+        let raw_clauses = vec![
+            ("r1".into(), "a.new >= 100".into()),
+            ("e1".into(), "Some LIMIT => true".into()),
+            ("e2".into(), "#[cfg(feature = \"fast\")] result >= 0".into()),
+        ];
+        let findings = lint_contract(k, &bad_contract, &raw_clauses);
+        let codes: BTreeSet<&str> = findings.iter().map(|f| f.code.as_str()).collect();
+        assert!(codes.contains("DUPLICATE_CLAUSE_NAME"));
+        assert!(codes.contains("CONTRADICTORY_BOUNDS"));
+        assert!(codes.contains("UNKNOWN_CONTRACT_PARAM"));
+        assert!(codes.contains("NEW_IN_PRECONDITION"));
+        assert!(codes.contains("SHADOWING_PATTERN_VAR"));
+        assert!(codes.contains("CFG_TOGGLED_CONTRACT"));
+
+        // 5. 10-Operator adversarial contract red-teamer
+        let strong = ContractSpec::new("hot_leaf", true).ensures(
+            "twin",
+            ContractPred::ResultMatchesTwin {
+                twin_name: "ref".into(),
+            },
+        );
+        let rt_pass = redteam_contract_ensures(&strong, &[(vec![2, 3, 5], 11, Some(11))]);
+        assert!(rt_pass.passed && rt_pass.killed_count == 10 && rt_pass.survivors.is_empty());
+        let weak = ContractSpec::new("hot_leaf", true).ensures("weak", ContractPred::AlwaysTrue);
+        let rt_fail = redteam_contract_ensures(&weak, &[(vec![2, 3, 5], 11, Some(11))]);
+        assert!(!rt_fail.passed && rt_fail.survivors.len() == 10);
+
+        // 6. Isolated build-env audit (#8)
+        let env_bad = check_isolated_build_env(&["AXON_VERSION", "AWS_SECRET_ACCESS_KEY"], &["AXON_VERSION"]);
+        assert!(!env_bad.passed && env_bad.undeclared_reads == vec!["AWS_SECRET_ACCESS_KEY"]);
+        let env_ok = check_isolated_build_env(&["AXON_VERSION"], &["AXON_VERSION", "TARGET_ARCH"]);
+        assert!(env_ok.passed);
     }
 }

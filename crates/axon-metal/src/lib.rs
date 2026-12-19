@@ -32,9 +32,13 @@ pub mod verify;
 pub mod world_kernels;
 
 pub use byte_verify::{
-    certify_x86_64_module, prove_bounds_elision, verify_x86_64_bytes, BoundElisionProof,
-    ByteProofCertificate, ByteVerifyReport, ContractClause, ContractKind, ContractPred,
-    ContractSpec, ProofFixHint, VerdictAxioms, BYTE_PROOF_SCHEMA,
+    certify_x86_64_module, check_isolated_build_env, check_specialization_fuel,
+    collect_opt_fallbacks, lint_contract, prove_bounds_elision, prove_stack_depth,
+    redteam_contract_ensures, verify_x86_64_bytes, BoundElisionProof, BuildEnvAudit,
+    ByteProofCertificate, ByteVerifyReport, ContractClause, ContractKind, ContractLintFinding,
+    ContractPred, ContractSpec, OptFallback, ProofFixHint, RecursionBound, RedteamReport,
+    SpecializationFuelPolicy, SpecializationFuelReport, StackDepthReport, VerdictAxioms,
+    BYTE_PROOF_SCHEMA,
 };
 pub use emit::{
     emit_gfx1151_ai_kernel_kfd, emit_metal_gfx1151, emit_metal_ptx, emit_metal_x86_64,
