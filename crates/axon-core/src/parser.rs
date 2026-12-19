@@ -4054,6 +4054,51 @@ fn rewrite_old_prophecy_expr(expr: Expr) -> Expr {
                 })
                 .collect(),
         ),
+        Expr::If { cond, then, else_ } => Expr::If {
+            cond: Box::new(rewrite_old_prophecy_expr(*cond)),
+            then: Box::new(rewrite_old_prophecy_expr(*then)),
+            else_: else_.map(|eb| Box::new(rewrite_old_prophecy_expr(*eb))),
+        },
+        Expr::Match { subject, arms } => Expr::Match {
+            subject: Box::new(rewrite_old_prophecy_expr(*subject)),
+            arms: arms
+                .into_iter()
+                .map(|mut arm| {
+                    arm.guard = arm.guard.map(rewrite_old_prophecy_expr);
+                    arm.body = rewrite_old_prophecy_expr(arm.body);
+                    arm
+                })
+                .collect(),
+        },
+        Expr::Tuple(items) => Expr::Tuple(items.into_iter().map(rewrite_old_prophecy_expr).collect()),
+        Expr::Array(items) => Expr::Array(items.into_iter().map(rewrite_old_prophecy_expr).collect()),
+        Expr::StructLit { name, fields } => Expr::StructLit {
+            name,
+            fields: fields
+                .into_iter()
+                .map(|(k, v)| (k, rewrite_old_prophecy_expr(v)))
+                .collect(),
+        },
+        Expr::Let { name, ty, value } => Expr::Let {
+            name,
+            ty,
+            value: Box::new(rewrite_old_prophecy_expr(*value)),
+        },
+        Expr::Own { name, ty, value } => Expr::Own {
+            name,
+            ty,
+            value: Box::new(rewrite_old_prophecy_expr(*value)),
+        },
+        Expr::RefBind { name, ty, value } => Expr::RefBind {
+            name,
+            ty,
+            value: Box::new(rewrite_old_prophecy_expr(*value)),
+        },
+        Expr::Return(e) => Expr::Return(e.map(|v| Box::new(rewrite_old_prophecy_expr(*v)))),
+        Expr::Ok(e) => Expr::Ok(Box::new(rewrite_old_prophecy_expr(*e))),
+        Expr::Err(e) => Expr::Err(Box::new(rewrite_old_prophecy_expr(*e))),
+        Expr::Some(e) => Expr::Some(Box::new(rewrite_old_prophecy_expr(*e))),
+        Expr::Question(e) => Expr::Question(Box::new(rewrite_old_prophecy_expr(*e))),
         other => other,
     }
 }
@@ -5566,5 +5611,35 @@ mod tests {
         };
         let row = f.effect_row.as_ref().expect("an (empty) row clause");
         assert!(row.effects.is_empty() && row.row_var.is_none());
+    }
+
+    #[test]
+    fn test_wave_a4_old_prophecy_in_if_match_and_tuple() {
+        let src = r#"
+fn step(x: i64, inc: bool) -> i64
+    ensures monotone {
+        if inc { result > old(x) } else { result == old(x) }
+    }
+    ensures matched {
+        match inc {
+            true => result == old(x) + 1,
+            false => result == old(x),
+        }
+    }
+{
+    if inc { x + 1 } else { x }
+}
+"#;
+        let prog = parse(src);
+        let Item::FnDef(f) = &prog.items[0] else {
+            panic!("not a FnDef");
+        };
+        assert_eq!(f.ensures.len(), 2);
+        let s0 = format!("{:?}", f.ensures[0].expr);
+        let s1 = format!("{:?}", f.ensures[1].expr);
+        assert!(s0.contains("__old_x"), "if ensures must rewrite old(x): {s0}");
+        assert!(!s0.contains("\"old\""), "no raw old() calls left in if ensures: {s0}");
+        assert!(s1.contains("__old_x"), "match ensures must rewrite old(x): {s1}");
+        assert!(!s1.contains("\"old\""), "no raw old() calls left in match ensures: {s1}");
     }
 }

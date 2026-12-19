@@ -654,6 +654,12 @@ pub struct CheckCtx {
     /// Cached once per `check_program` call so `sealed_at` never locks the
     /// global `SEALED_DIRS` mutex per function.
     sealed_dirs: Vec<std::path::PathBuf>,
+    /// Wave A4: transitive IO witness per user function (fn_name -> witness chain)
+    /// for `@[total]` / `@[verified]` call-graph enforcement.
+    rattle_fn_io_callee: HashMap<String, String>,
+    /// Wave A4: transitive panic witness per user function (fn_name -> witness chain)
+    /// for `@[total]` / `@[never_panics]` call-graph enforcement.
+    rattle_fn_panic_callee: HashMap<String, String>,
 }
 
 impl CheckCtx {
@@ -712,6 +718,8 @@ impl CheckCtx {
             taint_returning_params: HashMap::new(),
             sensitive_locals: HashMap::new(),
             sealed_dirs: Vec::new(),
+            rattle_fn_io_callee: HashMap::new(),
+            rattle_fn_panic_callee: HashMap::new(),
         }
     }
 
@@ -980,6 +988,10 @@ impl CheckCtx {
                 }
             }
         }
+
+        // Wave A4: Build module-level user-fn call graph and compute transitive
+        // fixed-point IO/panic reachability for @[total]/@[never_panics]/@[verified].
+        self.build_rattle_transitive_effects(program);
 
         // Phase 5 §2: collect @[pure] fn names, then enforce purity (P01/P02/P04).
         // A @[pure] fn may only call other @[pure] fns + the pure-builtin
@@ -9850,6 +9862,30 @@ fn collect_called_names(expr: &Expr, out: &mut Vec<String>) {
                 collect_called_names(&s.expr, out);
             }
         }
+        Expr::WhileLet { expr, body, .. } => {
+            collect_called_names(expr, out);
+            for s in body {
+                collect_called_names(&s.expr, out);
+            }
+        }
+        Expr::For {
+            start, end, body, ..
+        } => {
+            collect_called_names(start, out);
+            collect_called_names(end, out);
+            for s in body {
+                collect_called_names(&s.expr, out);
+            }
+        }
+        Expr::Lambda { body, .. } | Expr::WithHandler { body, .. } => {
+            collect_called_names(body, out);
+        }
+        Expr::Assign { value, .. } => collect_called_names(value, out),
+        Expr::AssignTo { place, value } => {
+            collect_called_names(place, out);
+            collect_called_names(value, out);
+        }
+        Expr::Spawn(e) | Expr::Comptime(e) => collect_called_names(e, out),
         Expr::BinOp { left, right, .. } => {
             collect_called_names(left, out);
             collect_called_names(right, out);
@@ -9884,6 +9920,62 @@ fn collect_called_names(expr: &Expr, out: &mut Vec<String>) {
 }
 
 impl CheckCtx {
+    fn build_rattle_transitive_effects(&mut self, program: &Program) {
+        self.rattle_fn_io_callee.clear();
+        self.rattle_fn_panic_callee.clear();
+        let mut edges: HashMap<String, Vec<String>> = HashMap::new();
+        for item in &program.items {
+            if let Item::FnDef(f) = item {
+                let mut direct = Vec::new();
+                collect_called_names(&f.body, &mut direct);
+                for callee in &direct {
+                    if RATTLE_IO_BUILTINS.contains(&callee.as_str()) {
+                        self.rattle_fn_io_callee
+                            .entry(f.name.clone())
+                            .or_insert_with(|| callee.clone());
+                    }
+                    if RATTLE_PANIC_BUILTINS.contains(&callee.as_str()) {
+                        self.rattle_fn_panic_callee
+                            .entry(f.name.clone())
+                            .or_insert_with(|| callee.clone());
+                    }
+                }
+                edges.insert(f.name.clone(), direct);
+            }
+        }
+        // Bounded fixed-point closure over user-fn call edges (terminates in <= |V| rounds).
+        loop {
+            let mut changed = false;
+            for (fname, callees) in &edges {
+                if !self.rattle_fn_io_callee.contains_key(fname) {
+                    if let Some((callee, wit)) = callees.iter().find_map(|c| {
+                        self.rattle_fn_io_callee
+                            .get(c)
+                            .map(|w| (c.clone(), w.clone()))
+                    }) {
+                        self.rattle_fn_io_callee
+                            .insert(fname.clone(), format!("{callee} -> {wit}"));
+                        changed = true;
+                    }
+                }
+                if !self.rattle_fn_panic_callee.contains_key(fname) {
+                    if let Some((callee, wit)) = callees.iter().find_map(|c| {
+                        self.rattle_fn_panic_callee
+                            .get(c)
+                            .map(|w| (c.clone(), w.clone()))
+                    }) {
+                        self.rattle_fn_panic_callee
+                            .insert(fname.clone(), format!("{callee} -> {wit}"));
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     fn check_rattle_surface_contracts(&mut self, f: &FnDef) {
         let has_total = f.attrs.iter().any(|a| a.name == "total");
         let has_never_panics = f.attrs.iter().any(|a| a.name == "never_panics");
@@ -9912,14 +10004,23 @@ impl CheckCtx {
 
         if has_total {
             for callee in &called {
-                if RATTLE_IO_BUILTINS.contains(&callee.as_str())
+                let witness = if RATTLE_IO_BUILTINS.contains(&callee.as_str())
                     || RATTLE_PANIC_BUILTINS.contains(&callee.as_str())
                 {
+                    Some(callee.clone())
+                } else if let Some(w) = self.rattle_fn_io_callee.get(callee) {
+                    Some(format!("{callee} -> {w}"))
+                } else if let Some(w) = self.rattle_fn_panic_callee.get(callee) {
+                    Some(format!("{callee} -> {w}"))
+                } else {
+                    None
+                };
+                if let Some(wit) = witness {
                     self.errors.push(
                         CheckError::new(
                             crate::error::E1620,
                             format!(
-                                "`@[total]` fn `{}` cannot call IO or panicking primitive `{callee}`",
+                                "`@[total]` fn `{}` cannot call IO or panicking primitive `{wit}`",
                                 f.name
                             ),
                         )
@@ -9932,12 +10033,19 @@ impl CheckCtx {
 
         if has_never_panics {
             for callee in &called {
-                if RATTLE_PANIC_BUILTINS.contains(&callee.as_str()) {
+                let witness = if RATTLE_PANIC_BUILTINS.contains(&callee.as_str()) {
+                    Some(callee.clone())
+                } else if let Some(w) = self.rattle_fn_panic_callee.get(callee) {
+                    Some(format!("{callee} -> {w}"))
+                } else {
+                    None
+                };
+                if let Some(wit) = witness {
                     self.errors.push(
                         CheckError::new(
                             crate::error::E1621,
                             format!(
-                                "`@[never_panics]` fn `{}` cannot call panicking primitive `{callee}`",
+                                "`@[never_panics]` fn `{}` cannot call panicking primitive `{wit}`",
                                 f.name
                             ),
                         )
@@ -9950,12 +10058,19 @@ impl CheckCtx {
 
         if has_verified && !has_unconfined {
             for callee in &called {
-                if RATTLE_IO_BUILTINS.contains(&callee.as_str()) {
+                let witness = if RATTLE_IO_BUILTINS.contains(&callee.as_str()) {
+                    Some(callee.clone())
+                } else if let Some(w) = self.rattle_fn_io_callee.get(callee) {
+                    Some(format!("{callee} -> {w}"))
+                } else {
+                    None
+                };
+                if let Some(wit) = witness {
                     self.errors.push(
                         CheckError::new(
                             crate::error::E1622,
                             format!(
-                                "`@[verified]` fn `{}` performs ambient IO `{callee}` without `@[unconfined]`",
+                                "`@[verified]` fn `{}` performs ambient IO `{wit}` without `@[unconfined]`",
                                 f.name
                             ),
                         )
@@ -11594,5 +11709,71 @@ fn bad_ver(x: i64) -> i64
         assert!(errs2.iter().any(|e| e.code == crate::error::E1620));
         assert!(errs2.iter().any(|e| e.code == crate::error::E1621));
         assert!(errs2.iter().filter(|e| e.code == crate::error::E1622).count() >= 2);
+    }
+
+    #[test]
+    fn test_wave_a4_transitive_total_never_panics_verified_and_for_loop() {
+        let src = r#"
+fn do_io(n: i64) -> i64 {
+    for i in 0..n {
+        println(to_str(i))
+    }
+    n
+}
+
+fn do_boom(x: i64) -> i64 {
+    let f = |v: i64| {
+        if v < 0 { panic("neg") }
+        v
+    }
+    f(x)
+}
+
+fn pure_helper(x: i64) -> i64 {
+    let mut s = 0
+    for i in 0..x {
+        s = s + i
+    }
+    s
+}
+
+@[total]
+fn bad_transitive_total(x: i64) -> i64 { do_io(x) }
+
+@[never_panics]
+fn bad_transitive_np(x: i64) -> i64 { do_boom(x) }
+
+@[verified]
+fn bad_transitive_ver(x: i64) -> i64 { do_io(x) }
+
+@[verified]
+@[total]
+@[never_panics]
+fn good_transitive(x: i64) -> i64 { pure_helper(x) }
+"#;
+        let tokens: Vec<_> = crate::lexer::Lexer::tokenize(src)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.0)
+            .collect();
+        let prog = crate::parser::Parser::new(tokens).parse_program().unwrap();
+        let mut tc = CheckCtx::new("transitive.ax", HashMap::new(), HashMap::new());
+        let errs = tc.check_program(&prog, HashMap::new());
+        assert!(
+            errs.iter().any(|e| e.code == crate::error::E1620 && e.message.contains("bad_transitive_total")),
+            "expected transitive E1620 on bad_transitive_total: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.code == crate::error::E1621 && e.message.contains("bad_transitive_np")),
+            "expected transitive E1621 on bad_transitive_np: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.code == crate::error::E1622 && e.message.contains("bad_transitive_ver")),
+            "expected transitive E1622 on bad_transitive_ver: {errs:?}"
+        );
+        assert!(
+            !errs.iter().any(|e| matches!(e.code, "E1620" | "E1621" | "E1622") && e.message.contains("good_transitive")),
+            "good_transitive must have zero E1620/E1621/E1622 errors: {errs:?}"
+        );
     }
 }
