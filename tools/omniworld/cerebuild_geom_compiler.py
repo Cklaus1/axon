@@ -376,7 +376,6 @@ def compile_world_ir_to_glb(ir: dict[str, Any], out_glb: Path) -> dict[str, Any]
 
     pos_cat = np.concatenate(all_pos, axis=0)
     nrm_cat = np.concatenate(all_nrm, axis=0)
-    uv0_cat = np.concatenate(all_uv0, axis=0)
     idx_cat = np.concatenate(all_idx, axis=0)
     part_cat = np.concatenate(all_part, axis=0)
 
@@ -428,13 +427,47 @@ def compile_world_ir_to_glb(ir: dict[str, Any], out_glb: Path) -> dict[str, Any]
         "Kyoto_RakedGravel": ([0.78, 0.76, 0.70, 1.0], 0.88, 0.0, None),
         "Kyoto_LanternFlame": ([1.0, 0.84, 0.46, 1.0], 0.25, 0.0, [1.0, 0.66, 0.20]),
     }
+    pbr_stems = {
+        "Kyoto_MossGarden": "zen_pbr_moss_garden_ground",
+        "Kyoto_BasaltCliff": "zen_pbr_basalt_cliff",
+        "Kyoto_MossFlagstone": "zen_pbr_moss_flagstone",
+        "Kyoto_HinokiCedar": "zen_pbr_hinoki_wood",
+        "Kyoto_AgedCedar": "zen_pbr_hinoki_wood",
+        "Kyoto_KawaraRoof": "zen_pbr_kawara_roof",
+        "Kyoto_RakedGravel": "zen_pbr_raked_gravel",
+    }
+    images_gltf: list[dict[str, Any]] = []
+    textures_gltf: list[dict[str, Any]] = []
+    tex_cache: dict[str, int] = {}
+
+    def embed_pbr_tex(path: Path) -> int | None:
+        if not path.is_file():
+            return None
+        key = path.name
+        if key in tex_cache:
+            return tex_cache[key]
+        bv = push_bytes(path.read_bytes(), target=None)
+        img_idx = len(images_gltf)
+        images_gltf.append({"bufferView": bv, "mimeType": "image/jpeg"})
+        tex_idx = len(textures_gltf)
+        textures_gltf.append({"sampler": 0, "source": img_idx})
+        tex_cache[key] = tex_idx
+        return tex_idx
+
     materials_gltf = []
     for mn in mat_names:
         col, rough, met, emis = mat_colors.get(mn, ([0.6, 0.6, 0.6, 1.0], 0.7, 0.0, None))
-        md: dict[str, Any] = {
-            "name": mn,
-            "pbrMetallicRoughness": {"baseColorFactor": col, "roughnessFactor": rough, "metallicFactor": met},
-        }
+        pbr_mr: dict[str, Any] = {"baseColorFactor": col, "roughnessFactor": rough, "metallicFactor": met}
+        md: dict[str, Any] = {"name": mn, "pbrMetallicRoughness": pbr_mr}
+        stem = pbr_stems.get(mn)
+        if stem:
+            alb_idx = embed_pbr_tex(PBR_DIR / f"{stem}_albedo.jpg")
+            if alb_idx is not None:
+                pbr_mr["baseColorTexture"] = {"index": alb_idx}
+                pbr_mr["baseColorFactor"] = [0.42, 0.30, 0.22, 1.0] if mn == "Kyoto_AgedCedar" else [1.0, 1.0, 1.0, 1.0]
+            nrm_idx = embed_pbr_tex(PBR_DIR / f"{stem}_normal.jpg")
+            if nrm_idx is not None:
+                md["normalTexture"] = {"index": nrm_idx, "scale": 0.85}
         if emis:
             md["emissiveFactor"] = emis
         materials_gltf.append(md)
@@ -464,8 +497,8 @@ def compile_world_ir_to_glb(ir: dict[str, Any], out_glb: Path) -> dict[str, Any]
 
     while len(bin_buf) % 4 != 0:
         bin_buf.append(0)
-    gltf = {
-        "asset": {"version": "2.0", "generator": "CereBuild Native Geometry Compiler v1.0 (Zero-Blender)"},
+    gltf: dict[str, Any] = {
+        "asset": {"version": "2.0", "generator": "CereBuild Native Geometry Compiler v1.1 (Zero-Blender + Embedded 1K PBR)"},
         "scene": 0,
         "scenes": [{"nodes": [0]}],
         "nodes": [{"name": "ZenSanctuary_CereBuildNative", "mesh": 0}],
@@ -475,6 +508,10 @@ def compile_world_ir_to_glb(ir: dict[str, Any], out_glb: Path) -> dict[str, Any]
         "accessors": accessors,
         "buffers": [{"byteLength": len(bin_buf)}],
     }
+    if textures_gltf:
+        gltf["samplers"] = [{"magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497}]
+        gltf["images"] = images_gltf
+        gltf["textures"] = textures_gltf
     json_bytes = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
     while len(json_bytes) % 4 != 0:
         json_bytes += b" "
@@ -496,6 +533,7 @@ def compile_world_ir_to_glb(ir: dict[str, Any], out_glb: Path) -> dict[str, Any]
         "out_glb": str(out_glb),
         "size_kb": round(out_glb.stat().st_size / 1024.0, 1),
         "materials": len(mat_names),
+        "embedded_textures": len(textures_gltf),
         "primitives": len(primitives),
         "triangles": int(len(p_idx)),
         "vertices": int(len(p_pos)),
