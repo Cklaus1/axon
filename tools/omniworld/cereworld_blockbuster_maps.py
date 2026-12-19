@@ -1854,7 +1854,7 @@ export function initBlockbusterMaps(ctx) {
         const push = 165 / Math.max(1, distSpawn);
         tx *= push; tz *= push;
       }
-      const cyberKit = ['neon_harbor_spire_tower.glb', 'nh_cyber_facade_3d.glb', 'fc_modern_campus_tower_3d.glb', 'nh_cyber_lowrise_block_3d.glb'];
+      const cyberKit = ['neon_megatower_3d.glb', 'nh_cyber_facade_3d.glb', 'fc_modern_campus_tower_3d.glb', 'nh_cyber_lowrise_block_3d.glb'];
       const glbName = cyberKit[i % cyberKit.length];
       const th = (glbName === 'nh_cyber_lowrise_block_3d.glb') ? (16 + (i % 4) * 3) : (26 + ((i * 11) % 24));
       const tint = (glbName === 'fc_modern_campus_tower_3d.glb') ? 0x1e293b : undefined;
@@ -1881,11 +1881,11 @@ export function initBlockbusterMaps(ctx) {
     d2WetPlaza.receiveShadow = true;
     d2.add(d2WetPlaza);
     mountGlb('nh_cyber_facade_3d.glb', -184, 0, -146, 24.0, 0.45, d2);
-    mountGlb('neon_harbor_spire_tower.glb', -132, 0, -148, 28.0, -0.45, d2);
+    mountGlb('neon_megatower_3d.glb', -132, 0, -148, 28.0, -0.45, d2);
     mountGlb('fc_modern_campus_tower_3d.glb', -160, 0, -172, 30.0, 0.0, d2, 0x1e293b);
-    mountGlb('neon_harbor_spire_tower.glb', -182, 0, -124, 24.0, 1.15, d2);
+    mountGlb('neon_megatower_3d.glb', -182, 0, -124, 24.0, 1.15, d2);
     mountGlb('nh_cyber_facade_3d.glb', -24, 0, -32, 24.0, 0.35, d1);
-    mountGlb('neon_harbor_spire_tower.glb', 28, 0, -32, 30.0, -0.35, d1);
+    mountGlb('neon_megatower_3d.glb', 28, 0, -32, 30.0, -0.35, d1);
     mountGlb('nh_cyber_lowrise_block_3d.glb', -32, 0, -12, 16.0, 1.2, d1);
     mountGlb('neon_cyber_clinic_3d.glb', -160, 0, -148, 8.8, 0.25, d2);
     mountGlb('neon_ramen_kiosk_3d.glb', -148, 0, -136, 5.4, -0.35, d2);
@@ -1913,8 +1913,8 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('nh_street_kiosk_clutter_3d.glb', -14.5, 0, -18.0, 2.0, 0.2, d1);
     mountGlb('nh_street_kiosk_clutter_3d.glb', 14.5, 0, -18.0, 2.0, -0.2, d1);
     mountGlb('neon_cyber_clinic_3d.glb', -138, 0, -128, 12.0, 0.35, d2);
-    mountGlb('neon_harbor_spire_tower.glb', -210, 0, -230, 26.0, 0.6, root);
-    mountGlb('neon_harbor_spire_tower.glb', 210, 0, -230, 26.0, -0.6, root);
+    mountGlb('neon_megatower_3d.glb', -210, 0, -230, 26.0, 0.6, root);
+    mountGlb('neon_megatower_3d.glb', 210, 0, -230, 26.0, -0.6, root);
     // Glowing cyan/magenta wet-asphalt street reflection strips framing Hero Boulevard
     const neonReflCyan = new THREE.MeshBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false });
     const neonReflMag = new THREE.MeshBasicMaterial({ color: 0xf43f5e, transparent: true, opacity: 0.26, blending: THREE.AdditiveBlending, depthWrite: false });
@@ -1929,7 +1929,7 @@ export function initBlockbusterMaps(ctx) {
 
     const d3 = new THREE.Group(); d3.name = 'District_MegatowerSpine';
     mountGlb('neon_cyber_clinic_3d.glb', 145, 0, -138, 12.0, -0.45, d3);
-    mountGlb('neon_harbor_spire_tower.glb', 180, 0, -155, 32.0, -0.4, d3);
+    mountGlb('neon_megatower_3d.glb', 180, 0, -155, 32.0, -0.4, d3);
     mountGlb('fc_modern_campus_tower_3d.glb', 160, 0, -172, 32.0, 0, d3, 0x1e293b);
     mountGlb('neon_harbor_grand_archway.glb', 160, 0, -145, 10.5, 0, d3);
     mountGlb('cyber_mech_boss.glb', 160, 0, -158, 4.2, 0, d3);
@@ -1937,7 +1937,7 @@ export function initBlockbusterMaps(ctx) {
     registerChunk(d3, 160, -160, 420);
 
     const d4 = new THREE.Group(); d4.name = 'District_OrbitalSpire';
-    mountGlb('neon_harbor_spire_tower.glb', 0, 0, -318, 36.0, 0, d4);
+    mountGlb('neon_megatower_3d.glb', 0, 0, -318, 36.0, 0, d4);
     mountGlb('neon_harbor_showcase_centerpiece.glb', 0, 0, -296, 6.2, 0, d4);
     mountGlb('echo_synth_npc.glb', 6, 0, -290, 1.76, -0.4, d4);
     addFastTravelSignpost(d4, -8, -288, 0x38bdf8);
@@ -3452,7 +3452,7 @@ export function initBlockbusterMaps(ctx) {
     for (let i = 0; i < 24; i++) {
       const a = (i / 24) * Math.PI * 2 + 0.15;
       const r = 380 + (i % 3) * 110;
-      const outKit = ['neon_harbor_spire_tower.glb', 'fc_modern_campus_tower_3d.glb', 'nh_cyber_facade_3d.glb', 'nh_harbor_crane_3d.glb'];
+      const outKit = ['neon_megatower_3d.glb', 'fc_modern_campus_tower_3d.glb', 'nh_cyber_facade_3d.glb', 'nh_harbor_crane_3d.glb'];
       const ok = outKit[i % outKit.length];
       mountGlb(ok, Math.cos(a) * r, 0, -110 + Math.sin(a) * r, ok === 'nh_harbor_crane_3d.glb' ? 22.0 : 36.0, a, root, ok === 'fc_modern_campus_tower_3d.glb' ? 0x1e293b : undefined);
     }
@@ -4135,7 +4135,7 @@ export function initBlockbusterMaps(ctx) {
   let gpuGrassBlades = 0;
   const outdoorGrassWorlds = new Set(['aethergate_frontier', 'zen_sanctuary', 'founders_campus', 'taste_arena', 'chat_sandbox', 'sunset_speedway']);
   if (outdoorGrassWorlds.has(worldId)) {
-    const BLADE_N = (worldId === 'aethergate_frontier' || worldId === 'founders_campus' || worldId === 'sunset_speedway') ? 96000 : 48000;
+    const BLADE_N = (worldId === 'aethergate_frontier' || worldId === 'founders_campus') ? 32000 : (worldId === 'sunset_speedway' ? 16000 : 24000);
     const gCol = worldId === 'sunset_speedway' ? 0x4c4a2e : ((worldId === 'zen_sanctuary' || worldId === 'chat_sandbox') ? 0x223b26 : 0x263f22);
     const gTip = worldId === 'sunset_speedway' ? 0x7c7448 : ((worldId === 'zen_sanctuary' || worldId === 'chat_sandbox') ? 0x3f5e36 : 0x456332);
     const bladeGeo = new THREE.PlaneGeometry(0.24, 0.42, 1, 2);

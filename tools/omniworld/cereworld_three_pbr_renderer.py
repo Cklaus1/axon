@@ -6262,7 +6262,7 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [9.5, 0, -10.5], h: 8.0, rotY: -0.35 }, { pos: [-10.5, 0, -21.0], h: 7.8, rotY: 0.45 }, { pos: [22, 0, 8], h: 5.8, rotY: -1.4 }, { pos: [-8, 0, 20], h: 5.5, rotY: 0.5 },
       ], taxCategory: 'enterable_interiors' },
     // Wave 25: neon_harbor_spire_tower — 16 textured sculpted cyber towers ringed at R=42..66 (zero untextured flat grey boxes!)
-    { glb: 'neon_harbor_spire_tower.glb', placements: (function(){
+    { glb: 'nh_cyber_facade_3d.glb', placements: (function(){
         const arr = []; const n = 16;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.15;
@@ -6290,7 +6290,7 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [-18, 0, -34], h: 22 }, { pos: [0, 0, -40], h: 26 }, { pos: [18, 0, -34], h: 24 },
       ], taxCategory: 'modular_towers' },
     // Wave 33: diverse cyberpunk skyline spires & lowrise blocks (outer ring R=56..92, zero repeated vase towers!)
-    { glb: 'neon_harbor_spire_tower.glb', placements: (function(){
+    { glb: 'neon_megatower_3d.glb', placements: (function(){
         const arr = []; const n = 12;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.35;
