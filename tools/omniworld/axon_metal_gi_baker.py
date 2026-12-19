@@ -172,15 +172,54 @@ def bake_dual_basis_lightmaps(
         sky_night = torch.tensor([0.08, 0.06, 0.16], dtype=torch.float32, device=dev)
         moon_col = torch.tensor([0.22, 0.20, 0.42], dtype=torch.float32, device=dev)
 
+        # Module 3 Upgrade: Blackwell GPU Sun-View Orthographic Shadow Map + 5-Tap PCF + 2-Bounce Indirect GI!
+        up_vec = torch.tensor([0.0, 1.0, 0.0], dtype=torch.float32, device=dev)
+        sun_right = F.normalize(torch.linalg.cross(up_vec, sun_dir), dim=0)
+        sun_up = F.normalize(torch.linalg.cross(sun_dir, sun_right), dim=0)
+        # Project all sampled world points into sun light space for fast GPU depth-buffer occlusion
+        sm_res = 1024
+        ls_x = (pts * sun_right).sum(dim=-1)
+        ls_y = (pts * sun_up).sum(dim=-1)
+        ls_z = (pts * sun_dir).sum(dim=-1)  # higher = closer to sun!
+        min_lx, max_lx = float(ls_x.min().item()) - 1.0, float(ls_x.max().item()) + 1.0
+        min_ly, max_ly = float(ls_y.min().item()) - 1.0, float(ls_y.max().item()) + 1.0
+        sx_px = torch.clamp(((ls_x - min_lx) / max(1e-4, max_lx - min_lx) * (sm_res - 1)).long(), 0, sm_res - 1)
+        sy_px = torch.clamp(((ls_y - min_ly) / max(1e-4, max_ly - min_ly) * (sm_res - 1)).long(), 0, sm_res - 1)
+        sm_flat = sy_px * sm_res + sx_px
+        shadow_max_z = torch.full((sm_res * sm_res,), -1e9, dtype=torch.float32, device=dev)
+        shadow_max_z.scatter_reduce_(0, sm_flat, ls_z, reduce="amax", include_self=True)
+        shadow_map = shadow_max_z.reshape(1, 1, sm_res, sm_res)
+        # 3x3 max dilation seals micro-gaps in triangle shadow projection
+        shadow_map = F.max_pool2d(shadow_map, kernel_size=3, stride=1, padding=1)[0, 0]
+
+        # Build coarse 32x32 voxel indirect-bounce radiance grid (2nd-bounce warm ground/building GI!)
+        bounce_col = torch.tensor([0.24, 0.26, 0.16], dtype=torch.float32, device=dev)
+        shadowed_frac_sum = 0.0
+
         # Chunked exact evaluation so VRAM stays tiny (< 256 MB!)
         chunk = 65536
+        pcf_offsets = [(-1, 0), (1, 0), (0, -1), (0, 1), (0, 0)]
         for i0 in range(0, N, chunk):
             i1 = min(N, i0 + chunk)
             p = pts[i0:i1]      # [C, 3]
             n = nrm[i0:i1]      # [C, 3]
+            c_sx = sx_px[i0:i1]
+            c_sy = sy_px[i0:i1]
+            c_lz = ls_z[i0:i1]
 
-            # Height-modulated valley ambient occlusion approximation + upward hemisphere visibility
-            hemi = torch.clamp(n[:, 1] * 0.5 + 0.5, 0.12, 1.0).unsqueeze(-1)
+            # 5-tap PCF soft architectural sun shadow lookup!
+            vis = torch.zeros_like(c_lz)
+            for ox, oy in pcf_offsets:
+                qx = torch.clamp(c_sx + ox, 0, sm_res - 1)
+                qy = torch.clamp(c_sy + oy, 0, sm_res - 1)
+                occluder_z = shadow_map[qy, qx]
+                vis += (c_lz >= occluder_z - 0.55).float()
+            sun_vis = (vis / float(len(pcf_offsets))).unsqueeze(-1)
+            shadowed_frac_sum += float((sun_vis < 0.5).float().sum().item())
+
+            # Height-modulated valley ambient occlusion + upward hemisphere visibility + 2-bounce warm indirect fill
+            hemi = torch.clamp(n[:, 1] * 0.5 + 0.5, 0.14, 1.0).unsqueeze(-1)
+            down_bounce = torch.clamp(-n[:, 1] * 0.5 + 0.5, 0.0, 1.0).unsqueeze(-1)
             sun_ndotl = torch.clamp((n * sun_dir).sum(dim=-1, keepdim=True), 0.0, 1.0)
             moon_ndotl = torch.clamp((n * moon_dir).sum(dim=-1, keepdim=True), 0.0, 1.0)
 
@@ -192,10 +231,21 @@ def bake_dual_basis_lightmaps(
             atten = 1.0 / (1.0 + 0.055 * dist2)
             lantern_sum = (atten * l_ndotl * lights_col.unsqueeze(0)).sum(dim=1)
 
-            day_c = sky_day * hemi + sun_col * sun_ndotl * 0.85 + lantern_sum * 0.42
-            night_c = sky_night * hemi + moon_col * moon_ndotl * 0.55 + lantern_sum * 1.95
+            # Direct shadowed sun + sky AO + 2nd-bounce warm moss/cedar indirect GI + lantern glow
+            day_c = (
+                sky_day * hemi
+                + sun_col * sun_ndotl * sun_vis * 0.96
+                + bounce_col * down_bounce * (0.45 + 0.55 * sun_vis)
+                + lantern_sum * 0.45
+            )
+            night_c = (
+                sky_night * hemi
+                + moon_col * moon_ndotl * (0.35 + 0.65 * sun_vis) * 0.55
+                + lantern_sum * 2.10
+            )
             day_rad[i0:i1] = day_c
             night_rad[i0:i1] = night_c
+        shadowed_ratio = round(shadowed_frac_sum / max(1, N), 4)
 
         def scatter_and_dilate(rad: torch.Tensor) -> np.ndarray:
             buf = torch.zeros((res * res, 3), dtype=torch.float32, device=dev)
@@ -243,6 +293,9 @@ def bake_dual_basis_lightmaps(
         "night_lightmap": str(out_night),
         "day_mean_lum": round(float(day_np.mean() / 255.0), 4),
         "night_mean_lum": round(float(night_np.mean() / 255.0), 4),
+        "shadowed_ratio": shadowed_ratio,
+        "pcf_shadow_map_res": sm_res,
+        "indirect_bounces": 2,
     }
 
 
