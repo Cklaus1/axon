@@ -10,8 +10,8 @@
 
 use crate::error::{PolyglotError, Result};
 use crate::ir::{
-    BinOp, Expr, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt, StructDef,
-    StructField, UnaryOp,
+    BinOp, Expr, ExternDecl, Param, PolyFunction, PolyModule, PolyType, SourceLang, Stmt,
+    StructDef, StructField, UnaryOp,
 };
 
 fn parse_err(msg: impl Into<String>) -> PolyglotError {
@@ -39,6 +39,7 @@ enum Tok {
     RBracket,
     Comma,
     Colon,
+    ColonColon,
     Semi,
     Dot,
     DotDot,
@@ -197,6 +198,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>> {
         // Two-char punctuation
         let next = bytes.get(i + 1).copied();
         let two = match (b, next) {
+            (b':', Some(b':')) => Some(Tok::ColonColon),
             (b'-', Some(b'>')) => Some(Tok::Arrow),
             (b'.', Some(b'.')) => Some(Tok::DotDot),
             (b'=', Some(b'=')) => Some(Tok::EqEq),
@@ -272,6 +274,14 @@ pub struct AxonBoundsReport {
     pub proved_facts: Vec<String>,
 }
 
+#[derive(Debug, Clone)]
+struct GenericFnTemplate {
+    attrs: Vec<String>,
+    type_params: Vec<String>,
+    /// Token slice starting at `(` through the matching closing `}` of the body.
+    rest_toks: Vec<Tok>,
+}
+
 struct AxonParser {
     toks: Vec<Tok>,
     pos: usize,
@@ -279,8 +289,15 @@ struct AxonParser {
     struct_fields: std::collections::HashMap<String, Vec<(String, PolyType)>>,
     sroa_locals: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
     sroa_seq: usize,
+    /// Wave B3: unboxed local `Option<T>` -> `(tag_var, val_var, inner_ty)`.
+    option_locals: std::collections::HashMap<String, (String, String, PolyType)>,
     slice_len_vars: std::collections::HashMap<String, String>,
     bounds_reports: Vec<AxonBoundsReport>,
+    /// Wave B3: generic function templates (`fn f<T>(...)`) & on-demand monomorphizations.
+    generic_fns: std::collections::HashMap<String, GenericFnTemplate>,
+    monomorphized_fns: Vec<PolyFunction>,
+    monomorphized_names: std::collections::HashSet<String>,
+    mono_depth: usize,
 }
 
 impl AxonParser {
@@ -292,8 +309,13 @@ impl AxonParser {
             struct_fields: std::collections::HashMap::new(),
             sroa_locals: std::collections::HashMap::new(),
             sroa_seq: 0,
+            option_locals: std::collections::HashMap::new(),
             slice_len_vars: std::collections::HashMap::new(),
             bounds_reports: Vec::new(),
+            generic_fns: std::collections::HashMap::new(),
+            monomorphized_fns: Vec::new(),
+            monomorphized_names: std::collections::HashSet::new(),
+            mono_depth: 0,
         }
     }
 
@@ -454,10 +476,16 @@ impl AxonParser {
                     self.bump();
                     self.parse_type_def(&mut module)?;
                 }
+                Some(Tok::Ident(kw)) if kw == "extern" => {
+                    self.bump();
+                    let ext = self.parse_extern_fn(&attrs)?;
+                    module.externs.push(ext);
+                }
                 Some(Tok::Ident(kw)) if kw == "fn" => {
                     self.bump();
-                    let func = self.parse_fn(&attrs)?;
-                    module.functions.push(func);
+                    if let Some(func) = self.parse_fn_or_generic(&attrs)? {
+                        module.functions.push(func);
+                    }
                 }
                 Some(Tok::Semi) => {
                     self.bump();
@@ -470,7 +498,155 @@ impl AxonParser {
                 None => break,
             }
         }
+        module.functions.extend(std::mem::take(&mut self.monomorphized_fns));
         Ok(module)
+    }
+
+    fn parse_extern_fn(&mut self, attrs: &[String]) -> Result<ExternDecl> {
+        if let Some(Tok::Str(abi)) = self.peek().cloned() {
+            if abi != "C" {
+                return Err(parse_err(format!("unsupported extern ABI `{abi}` (expected \"C\")")));
+            }
+            self.bump();
+        }
+        match self.bump() {
+            Some(Tok::Ident(kw)) if kw == "fn" => {}
+            other => {
+                return Err(parse_err(format!(
+                    "expected `fn` after `extern`, found {other:?}"
+                )))
+            }
+        }
+        let name = self.expect_ident()?;
+        self.expect(&Tok::LParen)?;
+        let mut params = Vec::new();
+        while !matches!(self.peek(), Some(Tok::RParen) | None) {
+            if matches!(self.peek(), Some(Tok::Ident(s)) if s == "mut") {
+                self.bump();
+            }
+            let pname = self.expect_ident()?;
+            self.expect(&Tok::Colon)?;
+            let pty = self.parse_type()?;
+            params.push(Param::new(pname, pty));
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(&Tok::RParen)?;
+        let ret_type = if self.eat(&Tok::Arrow) {
+            self.parse_type()?
+        } else {
+            PolyType::Void
+        };
+        self.eat(&Tok::Semi);
+        let pure = attrs
+            .iter()
+            .any(|a| matches!(a.as_str(), "pure" | "total" | "verified" | "never_panics"));
+        Ok(ExternDecl {
+            name,
+            source_lang: SourceLang::Axon,
+            params,
+            ret_type,
+            pure,
+        })
+    }
+
+    fn parse_fn_or_generic(&mut self, attrs: &[String]) -> Result<Option<PolyFunction>> {
+        // Peek ahead: `ident < ... > (` marks a generic function template.
+        if matches!(self.peek(), Some(Tok::Ident(_))) && self.peek_at(1) == Some(&Tok::Lt) {
+            let name = self.expect_ident()?;
+            self.expect(&Tok::Lt)?;
+            let mut type_params = Vec::new();
+            while !matches!(self.peek(), Some(Tok::Gt) | None) {
+                let tp = self.expect_ident()?;
+                // Optional trait bound `: Trait + ...` skipped cleanly
+                if self.eat(&Tok::Colon) {
+                    while !matches!(self.peek(), Some(Tok::Comma | Tok::Gt) | None) {
+                        self.bump();
+                    }
+                }
+                type_params.push(tp);
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Tok::Gt)?;
+            if type_params.is_empty() {
+                return Err(parse_err(format!("generic fn `{name}` has empty type parameter list")));
+            }
+            let start = self.pos;
+            // Capture tokens from `(` through the matching closing `}` of the body.
+            self.skip_balanced(&Tok::LParen, &Tok::RParen)?;
+            while !matches!(self.peek(), Some(Tok::LBrace) | None) {
+                if self.peek() == Some(&Tok::LParen) {
+                    self.skip_balanced(&Tok::LParen, &Tok::RParen)?;
+                } else {
+                    self.bump();
+                }
+            }
+            self.skip_balanced(&Tok::LBrace, &Tok::RBrace)?;
+            let rest_toks = self.toks[start..self.pos].to_vec();
+            self.generic_fns.insert(
+                name,
+                GenericFnTemplate {
+                    attrs: attrs.to_vec(),
+                    type_params,
+                    rest_toks,
+                },
+            );
+            return Ok(None);
+        }
+        self.parse_fn(attrs).map(Some)
+    }
+
+    fn instantiate_generic_fn(&mut self, name: &str, ty_names: &[String]) -> Result<String> {
+        let tmpl = self.generic_fns.get(name).cloned().ok_or_else(|| {
+            parse_err(format!("unknown generic function `{name}` in turbofish call"))
+        })?;
+        if tmpl.type_params.len() != ty_names.len() {
+            return Err(parse_err(format!(
+                "generic function `{name}` expects {} type arg(s), got {}",
+                tmpl.type_params.len(),
+                ty_names.len()
+            )));
+        }
+        if self.mono_depth >= 8 {
+            return Err(parse_err(format!(
+                "generic monomorphization depth cap exceeded for `{name}`"
+            )));
+        }
+        let mangled = format!("{name}__{}", ty_names.join("_"));
+        if self.monomorphized_names.contains(&mangled) {
+            return Ok(mangled);
+        }
+        self.monomorphized_names.insert(mangled.clone());
+        let mut subst = std::collections::HashMap::new();
+        for (tp, concrete) in tmpl.type_params.iter().zip(ty_names.iter()) {
+            subst.insert(tp.as_str(), concrete.as_str());
+        }
+        let mut mono_toks = Vec::with_capacity(tmpl.rest_toks.len() + 1);
+        mono_toks.push(Tok::Ident(mangled.clone()));
+        for tok in &tmpl.rest_toks {
+            if let Tok::Ident(id) = tok {
+                if let Some(&rep) = subst.get(id.as_str()) {
+                    mono_toks.push(Tok::Ident(rep.to_string()));
+                    continue;
+                }
+            }
+            mono_toks.push(tok.clone());
+        }
+        let mut sub = AxonParser::new(mono_toks);
+        sub.struct_ids = self.struct_ids.clone();
+        sub.struct_fields = self.struct_fields.clone();
+        sub.generic_fns = self.generic_fns.clone();
+        sub.monomorphized_names = self.monomorphized_names.clone();
+        sub.mono_depth = self.mono_depth + 1;
+        let func = sub.parse_fn(&tmpl.attrs)?;
+        self.monomorphized_names = sub.monomorphized_names;
+        self.monomorphized_fns.extend(sub.monomorphized_fns);
+        self.monomorphized_fns.push(func);
+        self.bounds_reports.extend(sub.bounds_reports);
+        Ok(mangled)
     }
 
     fn parse_type_def(&mut self, module: &mut PolyModule) -> Result<()> {
@@ -537,6 +713,7 @@ impl AxonParser {
     fn parse_fn(&mut self, attrs: &[String]) -> Result<PolyFunction> {
         self.sroa_locals.clear();
         self.sroa_seq = 0;
+        self.option_locals.clear();
         self.slice_len_vars.clear();
         let name = self.expect_ident()?;
         self.expect(&Tok::LParen)?;
@@ -604,15 +781,9 @@ impl AxonParser {
         }
 
         let mut body = self.parse_block()?;
-        // Support Axon's implicit trailing expression return (e.g. `fn f(x: i64) -> i64 { x + x }`)
+        // Support Axon's implicit trailing expression return (including `if c { a } else { b }`)
         if ret_type != PolyType::Void {
-            if let Some(Stmt::ExprStmt { expr }) = body.last().cloned() {
-                let is_void_call = matches!(&expr, Expr::Call { callee, .. } if callee == "println" || callee == "print");
-                if !is_void_call {
-                    body.pop();
-                    body.push(Stmt::Return { value: Some(expr) });
-                }
-            }
+            promote_tail_return(&mut body);
         }
 
         // Static slice bounds-elision & fail-closed hoisted guard pass (Wave B1)
@@ -688,6 +859,7 @@ impl AxonParser {
     fn parse_block(&mut self) -> Result<Vec<Stmt>> {
         self.expect(&Tok::LBrace)?;
         let saved_sroa = self.sroa_locals.clone();
+        let saved_opts = self.option_locals.clone();
         let mut stmts = Vec::new();
         while !matches!(self.peek(), Some(Tok::RBrace) | None) {
             if self.eat(&Tok::Semi) {
@@ -698,6 +870,7 @@ impl AxonParser {
         }
         self.expect(&Tok::RBrace)?;
         self.sroa_locals = saved_sroa;
+        self.option_locals = saved_opts;
         Ok(stmts)
     }
 
@@ -723,12 +896,53 @@ impl AxonParser {
                     self.bump();
                 }
                 let name = self.expect_ident()?;
+                // Wave B3: unboxed local `Option<T>` via SROA (`let [mut] o: Option<i64> = Some(e) | None`)
+                let mut option_inner_ty: Option<PolyType> = None;
                 let ty = if self.eat(&Tok::Colon) {
-                    Some(self.parse_type()?)
+                    if matches!(self.peek(), Some(Tok::Ident(s)) if s == "Option")
+                        && self.peek_at(1) == Some(&Tok::Lt)
+                    {
+                        self.bump(); // Option
+                        self.expect(&Tok::Lt)?;
+                        let inner = self.parse_type()?;
+                        self.expect(&Tok::Gt)?;
+                        if !matches!(
+                            inner,
+                            PolyType::I64 | PolyType::F64 | PolyType::I32 | PolyType::F32 | PolyType::Bool
+                        ) {
+                            return Err(parse_err(format!(
+                                "unboxed AOT Option<{inner:?}> only supports scalar primitive types"
+                            )));
+                        }
+                        option_inner_ty = Some(inner);
+                        None
+                    } else {
+                        Some(self.parse_type()?)
+                    }
                 } else {
                     None
                 };
                 self.expect(&Tok::Eq)?;
+                if let Some(inner_ty) = option_inner_ty {
+                    let (is_some, val_expr) = self.parse_option_rhs(inner_ty)?;
+                    let seq = self.sroa_seq;
+                    self.sroa_seq += 1;
+                    let tag_var = format!("__opt_{seq}_{name}_tag");
+                    let val_var = format!("__opt_{seq}_{name}_val");
+                    out.push(Stmt::VarDecl {
+                        name: tag_var.clone(),
+                        ty: Some(PolyType::Bool),
+                        init: Expr::bool(is_some),
+                    });
+                    out.push(Stmt::VarDecl {
+                        name: val_var.clone(),
+                        ty: Some(inner_ty),
+                        init: val_expr,
+                    });
+                    self.sroa_locals.remove(&name);
+                    self.option_locals.insert(name, (tag_var, val_var, inner_ty));
+                    return Ok(());
+                }
                 // Wave A3 (Option B AOT SROA): lower local non-escaping struct literals
                 // `let [mut] v = StructName { f1: e1, f2: e2 }` directly into unboxed scalar
                 // register variables `__sroa_<seq>_<v>_<field>` with zero stack/heap allocation.
@@ -789,6 +1003,7 @@ impl AxonParser {
                 }
                 let init = self.parse_expr()?;
                 self.sroa_locals.remove(&name);
+                self.option_locals.remove(&name);
                 out.push(Stmt::VarDecl { name, ty, init });
                 Ok(())
             }
@@ -871,6 +1086,20 @@ impl AxonParser {
                 // Check for direct variable assignment / compound assignment first
                 match self.peek_at(1).cloned() {
                     Some(Tok::Eq) => {
+                        if let Some((tag_var, val_var, inner_ty)) = self.option_locals.get(&name).cloned() {
+                            self.bump();
+                            self.bump();
+                            let (is_some, val_expr) = self.parse_option_rhs(inner_ty)?;
+                            out.push(Stmt::Assign {
+                                name: tag_var,
+                                value: Expr::bool(is_some),
+                            });
+                            out.push(Stmt::Assign {
+                                name: val_var,
+                                value: val_expr,
+                            });
+                            return Ok(());
+                        }
                         if self.sroa_locals.contains_key(&name) {
                             return Err(parse_err(format!(
                                 "SROA local struct `{name}` cannot be reassigned by value (assign individual fields `{name}.field`)"
@@ -1108,7 +1337,40 @@ impl AxonParser {
     fn parse_postfix(&mut self) -> Result<Expr> {
         let mut expr = self.parse_primary()?;
         if let Expr::Var { ref name } = expr {
-            if let Some(fmap) = self.sroa_locals.get(name).cloned() {
+            if let Some((tag_var, val_var, _)) = self.option_locals.get(name).cloned() {
+                if self.eat(&Tok::Dot) {
+                    let method = self.expect_ident()?;
+                    self.expect(&Tok::LParen)?;
+                    match method.as_str() {
+                        "is_some" => {
+                            self.expect(&Tok::RParen)?;
+                            expr = Expr::var(tag_var);
+                        }
+                        "is_none" => {
+                            self.expect(&Tok::RParen)?;
+                            expr = Expr::unary(UnaryOp::Not, Expr::var(tag_var));
+                        }
+                        "unwrap_or" => {
+                            let default_expr = self.parse_expr()?;
+                            self.expect(&Tok::RParen)?;
+                            expr = Expr::Select {
+                                cond: Box::new(Expr::var(tag_var)),
+                                then_expr: Box::new(Expr::var(val_var)),
+                                else_expr: Box::new(default_expr),
+                            };
+                        }
+                        other => {
+                            return Err(parse_err(format!(
+                                "unsupported method `{other}` on unboxed Option `{name}` (use is_some/is_none/unwrap_or)"
+                            )));
+                        }
+                    }
+                } else {
+                    return Err(parse_err(format!(
+                        "unboxed Option `{name}` cannot escape by value (use `{name}.is_some()`, `{name}.is_none()`, or `{name}.unwrap_or(default)`)"
+                    )));
+                }
+            } else if let Some(fmap) = self.sroa_locals.get(name).cloned() {
                 if self.eat(&Tok::Dot) {
                     let field = self.expect_ident()?;
                     let scalar = fmap.get(&field).ok_or_else(|| {
@@ -1175,6 +1437,32 @@ impl AxonParser {
                 Ok(e)
             }
             Some(Tok::Ident(name)) => {
+                // Wave B3: turbofish monomorphized generic call `name::<Ty1, Ty2>(args...)`
+                if self.eat(&Tok::ColonColon) {
+                    self.expect(&Tok::Lt)?;
+                    let mut ty_names = Vec::new();
+                    while !matches!(self.peek(), Some(Tok::Gt) | None) {
+                        ty_names.push(self.expect_ident()?);
+                        if !self.eat(&Tok::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&Tok::Gt)?;
+                    self.expect(&Tok::LParen)?;
+                    let mut args = Vec::new();
+                    while !matches!(self.peek(), Some(Tok::RParen) | None) {
+                        args.push(self.parse_expr()?);
+                        if !self.eat(&Tok::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&Tok::RParen)?;
+                    let mangled = self.instantiate_generic_fn(&name, &ty_names)?;
+                    return Ok(Expr::Call {
+                        callee: mangled,
+                        args,
+                    });
+                }
                 if self.eat(&Tok::LParen) {
                     let mut args = Vec::new();
                     while !matches!(self.peek(), Some(Tok::RParen) | None) {
@@ -1210,6 +1498,53 @@ impl AxonParser {
                 "unexpected expression token {other:?} in .ax"
             ))),
         }
+    }
+
+    fn parse_option_rhs(&mut self, inner_ty: PolyType) -> Result<(bool, Expr)> {
+        match self.bump() {
+            Some(Tok::Ident(s)) if s == "Some" => {
+                self.expect(&Tok::LParen)?;
+                let v = self.parse_expr()?;
+                self.expect(&Tok::RParen)?;
+                Ok((true, v))
+            }
+            Some(Tok::Ident(s)) if s == "None" => {
+                let zero = match inner_ty {
+                    PolyType::F64 | PolyType::F32 => Expr::float(0.0),
+                    PolyType::Bool => Expr::bool(false),
+                    _ => Expr::int(0),
+                };
+                Ok((false, zero))
+            }
+            other => Err(parse_err(format!(
+                "expected `Some(expr)` or `None` for Option value, found {other:?}"
+            ))),
+        }
+    }
+}
+
+fn promote_tail_return(body: &mut Vec<Stmt>) {
+    match body.last_mut() {
+        Some(Stmt::ExprStmt { expr }) => {
+            let is_void_call = matches!(
+                expr,
+                Expr::Call { callee, .. } if callee == "println" || callee == "print"
+            );
+            if !is_void_call {
+                let e = expr.clone();
+                body.pop();
+                body.push(Stmt::Return { value: Some(e) });
+            }
+        }
+        Some(Stmt::If {
+            then_body,
+            else_body,
+            ..
+        }) if !else_body.is_empty() => {
+            promote_tail_return(then_body);
+            promote_tail_return(else_body);
+        }
+        _ => {}
     }
 }
 
@@ -1682,5 +2017,69 @@ fn unguarded_sum(a: &[f64], n: i64) -> f64 {
                 assert_eq!(ung_fn(a.as_ptr(), n as i64, -1), 0.0);
             }
         }
+    }
+
+    #[test]
+    fn test_wave_b3_aot_generics_unboxed_option_and_extern_c() {
+        let src = r#"
+extern "C" fn host_tick(x: i64) -> i64;
+
+@[verified]
+fn clamp_hi<T>(a: T, b: T) -> T {
+    if a > b { a } else { b }
+}
+
+fn use_generics_i64(x: i64, y: i64) -> i64 {
+    clamp_hi::<i64>(x, y)
+}
+
+fn use_generics_f64(x: f64, y: f64) -> f64 {
+    clamp_hi::<f64>(x, y)
+}
+
+fn unboxed_opt_cmov(flag: i64, val: i64) -> i64 {
+    let mut o: Option<i64> = None
+    if flag > 0 {
+        o = Some(val)
+    }
+    o.unwrap_or(99)
+}
+"#;
+        let m = parse_axon_to_poly_module("wave_b3_sys", src).expect("parse wave_b3");
+        // 1. extern "C" lowered cleanly
+        assert_eq!(m.externs.len(), 1);
+        assert_eq!(m.externs[0].name, "host_tick");
+        assert_eq!(m.externs[0].ret_type, PolyType::I64);
+        // 2. Monomorphized generics materialized (`clamp_hi__i64` & `clamp_hi__f64`)
+        assert!(m.functions.iter().any(|f| f.name == "clamp_hi__i64"));
+        assert!(m.functions.iter().any(|f| f.name == "clamp_hi__f64"));
+
+        // Compile all pure functions (skip unlinked extern symbol) and JIT-execute!
+        let art = compile_module_to_x86_64(&m).expect("compile wave_b3 -> x86_64");
+        assert!(art.external_tools_invoked.is_empty());
+        let jit = crate::native_x86_64::NativeJitModule::from_artifact(&art).expect("jit");
+        unsafe {
+            let gi: extern "C" fn(i64, i64) -> i64 = jit.get_fn("use_generics_i64").unwrap();
+            let gf: extern "C" fn(f64, f64) -> f64 = jit.get_fn("use_generics_f64").unwrap();
+            let opt: extern "C" fn(i64, i64) -> i64 = jit.get_fn("unboxed_opt_cmov").unwrap();
+            assert_eq!(gi(10, 42), 42);
+            assert_eq!(gi(100, -5), 100);
+            assert_eq!(gf(1.5, 3.25), 3.25);
+            assert_eq!(gf(-2.0, -7.5), -2.0);
+            assert_eq!(opt(0, 777), 99);
+            assert_eq!(opt(1, 777), 777);
+        }
+
+        // Fail-closed: escaping unboxed Option by value or wrong generic arity must error
+        assert!(parse_axon_to_poly_module(
+            "opt_escape",
+            "fn f() -> i64 { let o: Option<i64> = Some(1) o }"
+        )
+        .is_err());
+        assert!(parse_axon_to_poly_module(
+            "bad_arity",
+            "fn id<T>(x: T) -> T { x } fn g() -> i64 { id::<i64, i64>(1) }"
+        )
+        .is_err());
     }
 }
