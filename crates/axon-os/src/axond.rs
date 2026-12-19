@@ -281,6 +281,8 @@ impl AxondState {
             "rsi.pause" => self.rpc_rsi_pause(sid, true),
             "rsi.resume" => self.rpc_rsi_pause(sid, false),
             "rsi.self_heal" => self.rpc_rsi_self_heal(sid, &req.params),
+            "axon.compile_native" => self.rpc_axon_compile_native(sid, &req.params),
+            "axon.check" => self.rpc_axon_check(sid, &req.params),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
     }
@@ -305,6 +307,186 @@ impl AxondState {
             .unwrap_or(false);
         let plan = crate::hw_drivers::plan_live_host(standalone);
         serde_json::to_value(&plan).map_err(|e| e.to_string())
+    }
+
+    /// `axon.compile_native` — Wave D3: Content-addressed zero-LLVM `.ax` → zero-glibc ELF64
+    /// compiler backed by `CompileArtifactCache` (sub-millisecond SHA-256 cache hits across restarts).
+    fn rpc_axon_compile_native(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let source = load_axon_source_param(params)?;
+        let print_i64 = params
+            .get("print_i64")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let entry = params
+            .get("entry")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main");
+        if entry.is_empty() || !entry.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(format!("invalid entry symbol `{entry}`"));
+        }
+
+        let target = "x86_64-linux-elf64-native";
+        let features = format!("entry={entry};print_i64={print_i64}");
+        let key = crate::gpu_broker::CompileArtifactCache::key_for(&source, target, &features);
+
+        // If a cached entry points to a binary deleted externally, invalidate and recompile cleanly.
+        if let Some(existing) = self.compile_cache.peek(&key) {
+            let still_exists = existing
+                .payload_json
+                .get("binary_path")
+                .and_then(|v| v.as_str())
+                .map(|p| std::path::Path::new(p).is_file())
+                .unwrap_or(false);
+            if !still_exists {
+                self.compile_cache.invalidate(&key);
+            }
+        }
+
+        let bin_dir = self
+            .cache_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|d| d.join("native_bin"))
+            .unwrap_or_else(|| std::env::temp_dir().join("axon_os_native_bin"));
+        let key_for_closure = key.clone();
+        let src_for_closure = source.clone();
+
+        let (entry_art, cache_hit) = self.compile_cache.get_or_insert_with(
+            &source,
+            target,
+            &features,
+            || {
+                let axon_bin = locate_axon_bin().ok_or_else(|| {
+                    "axon binary not found (set AXON_BIN or build target/release/axon)".to_string()
+                })?;
+                std::fs::create_dir_all(&bin_dir)
+                    .map_err(|e| format!("create native_bin dir: {e}"))?;
+                let seq = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let tmp_src = bin_dir.join(format!(".src_{}_{}.ax", std::process::id(), seq));
+                let tmp_elf = bin_dir.join(format!(".elf_{}_{}.tmp", std::process::id(), seq));
+                let final_elf = bin_dir.join(format!("{}.elf", &key_for_closure[..24]));
+
+                std::fs::write(&tmp_src, src_for_closure.as_bytes())
+                    .map_err(|e| format!("write temp .ax: {e}"))?;
+
+                let mut cmd = std::process::Command::new(&axon_bin);
+                cmd.arg("build").arg("--native");
+                if print_i64 {
+                    cmd.arg("--print-i64");
+                }
+                cmd.arg(&tmp_src).arg("-o").arg(&tmp_elf);
+                let output = cmd.output();
+                let _ = std::fs::remove_file(&tmp_src);
+
+                let output = match output {
+                    Ok(o) => o,
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp_elf);
+                        return Err(format!("launch axon build --native: {e}"));
+                    }
+                };
+                if !output.status.success() {
+                    let _ = std::fs::remove_file(&tmp_elf);
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    return Err(format!(
+                        "axon build --native failed (rc={:?}): {}",
+                        output.status.code(),
+                        stderr.trim()
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt as _;
+                    let _ = std::fs::set_permissions(&tmp_elf, std::fs::Permissions::from_mode(0o755));
+                }
+                std::fs::rename(&tmp_elf, &final_elf).map_err(|e| {
+                    let _ = std::fs::remove_file(&tmp_elf);
+                    format!("atomic install native elf: {e}")
+                })?;
+                let elf_bytes = std::fs::metadata(&final_elf).map(|m| m.len()).unwrap_or(0);
+                Ok((
+                    true,
+                    serde_json::json!({
+                        "binary_path": final_elf.to_string_lossy(),
+                        "elf_bytes": elf_bytes,
+                        "sha256": key_for_closure,
+                        "print_i64": print_i64,
+                        "entry": entry,
+                    }),
+                ))
+            },
+        )?;
+
+        if !cache_hit {
+            if let Some(ref p) = self.cache_path {
+                let _ = self.compile_cache.save_atomic(p);
+            }
+        }
+
+        Ok(serde_json::json!({
+            "cache_hit": cache_hit,
+            "sha256": entry_art.key_sha256,
+            "binary_path": entry_art.payload_json["binary_path"],
+            "elf_bytes": entry_art.payload_json["elf_bytes"],
+            "compile_us": entry_art.compile_us,
+            "hits": entry_art.hits,
+            "verified": entry_art.verified,
+        }))
+    }
+
+    /// `axon.check` — Wave D3: Run static contract verification (`axon check --diag-json`)
+    /// returning structured `axon.diag/1` diagnostics and `FixHint` auto-repairs.
+    fn rpc_axon_check(
+        &self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let axon_bin = locate_axon_bin().ok_or_else(|| {
+            "axon binary not found (set AXON_BIN or build target/release/axon)".to_string()
+        })?;
+
+        let (check_path, cleanup_tmp) = if let Some(p) = params.get("path").and_then(|v| v.as_str()) {
+            (std::path::PathBuf::from(p), false)
+        } else if let Some(src) = params.get("source").and_then(|v| v.as_str()) {
+            let seq = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp = std::env::temp_dir().join(format!("axon_check_{}_{}.ax", std::process::id(), seq));
+            std::fs::write(&tmp, src.as_bytes()).map_err(|e| format!("write temp .ax: {e}"))?;
+            (tmp, true)
+        } else {
+            return Err("axon.check requires `path` or `source`".into());
+        };
+
+        let out = std::process::Command::new(&axon_bin)
+            .arg("check")
+            .arg("--diag-json")
+            .arg(&check_path)
+            .output();
+        if cleanup_tmp {
+            let _ = std::fs::remove_file(&check_path);
+        }
+        let out = out.map_err(|e| format!("launch axon check --diag-json: {e}"))?;
+        let stdout_s = String::from_utf8_lossy(&out.stdout).to_string();
+        let stderr_s = String::from_utf8_lossy(&out.stderr).to_string();
+        let diag: serde_json::Value = serde_json::from_str(stdout_s.trim())
+            .unwrap_or_else(|_| serde_json::json!({ "raw_stdout": stdout_s }));
+        Ok(serde_json::json!({
+            "ok": out.status.success(),
+            "exit_code": out.status.code().unwrap_or(-1),
+            "diag": diag,
+            "stderr": stderr_s,
+        }))
     }
 
     fn rpc_microvm_pool_drain(&mut self, sid: &str) -> Result<serde_json::Value, String> {
@@ -1215,6 +1397,50 @@ pub fn rpc_call(
     let resp: RpcResponse = serde_json::from_slice(&frame)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(resp)
+}
+
+/// Locate the `axon` CLI binary supporting `--native` and `--diag-json`.
+pub fn locate_axon_bin() -> Option<std::path::PathBuf> {
+    if let Some(env_p) = std::env::var_os("AXON_BIN") {
+        let p = std::path::PathBuf::from(env_p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if let Some(grand) = dir.parent().and_then(|p| p.parent()) {
+                candidates.push(grand.join("release/axon"));
+            }
+            candidates.push(dir.join("axon"));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("axon"));
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("target/release/axon"));
+        candidates.push(cwd.join("target/debug/axon"));
+    }
+    candidates.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/release/axon"));
+    candidates.push(std::path::PathBuf::from("/usr/local/bin/axon"));
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            candidates.push(dir.join("axon"));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn load_axon_source_param(params: &serde_json::Value) -> Result<String, String> {
+    if let Some(src) = params.get("source").and_then(|v| v.as_str()) {
+        return Ok(src.to_string());
+    }
+    if let Some(path) = params.get("path").and_then(|v| v.as_str()) {
+        return std::fs::read_to_string(path).map_err(|e| format!("read `{path}`: {e}"));
+    }
+    Err("missing `source` or `path` parameter".into())
 }
 
 // ============================================================================
@@ -2433,6 +2659,73 @@ kernel bad_raw(x: ptr<global, f64> @kernarg(0), y: ptr<global, f64> @kernarg(8),
         assert_eq!(handled, 8);
         assert_eq!(state.lock().unwrap().worlds.active_worlds_count(), 0);
         eprintln!("WAVE_A_CONCURRENT_8WAY wall_ms={wall_ms:.2}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_d3_axon_compile_native_cache_hit_and_check() {
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_wave_d3_compile_{pid}"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("root");
+
+        let mut st = AxondState::new_for_root(&root, None).expect("state");
+        let sid = st.session_for_peer_uid(1000);
+
+        let src = "@[verified]\nfn main() -> i64 {\n    let mut r: Result<i64, i64> = Ok(41)\n    let v = r?\n    v + 1\n}\n";
+        let req1 = RpcRequest {
+            schema: AXOND_RPC_SCHEMA.to_string(),
+            id: 1,
+            method: "axon.compile_native".to_string(),
+            params: serde_json::json!({ "source": src, "print_i64": true }),
+        };
+        let r1 = st.dispatch(&sid, &req1, 100);
+        assert!(r1.ok, "1st compile failed: {:?}", r1.error);
+        let b1 = r1.result.unwrap();
+        assert_eq!(b1["cache_hit"], false);
+        assert_eq!(b1["verified"], true);
+        let bin_path = b1["binary_path"].as_str().expect("binary_path").to_string();
+        assert!(std::path::Path::new(&bin_path).is_file());
+        assert!(b1["elf_bytes"].as_u64().unwrap() < 2048);
+
+        // Execute the compiled zero-glibc ELF64 binary directly!
+        let run_out = std::process::Command::new(&bin_path)
+            .output()
+            .expect("exec compiled .ax ELF64");
+        assert!(run_out.status.success());
+        assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "42");
+
+        // 2nd identical compile must hit persistent SHA-256 CompileArtifactCache in sub-ms!
+        let t0 = std::time::Instant::now();
+        let req2 = RpcRequest {
+            schema: AXOND_RPC_SCHEMA.to_string(),
+            id: 2,
+            method: "axon.compile_native".to_string(),
+            params: serde_json::json!({ "source": src, "print_i64": true }),
+        };
+        let r2 = st.dispatch(&sid, &req2, 101);
+        let hit_us = t0.elapsed().as_micros();
+        assert!(r2.ok, "2nd compile failed: {:?}", r2.error);
+        let b2 = r2.result.unwrap();
+        assert_eq!(b2["cache_hit"], true);
+        assert_eq!(b2["sha256"], b1["sha256"]);
+        assert_eq!(b2["binary_path"], b1["binary_path"]);
+        assert!(hit_us < 5000, "cache hit took {hit_us}us, expected < 5ms");
+
+        // Verify `axon.check` returns structured `axon.diag/1` JSON with proved contract!
+        let check_src = "fn pos(x: i64) -> i64\n    requires p { x >= 0 && x <= 100 }\n    ensures ok { result >= 0 }\n{\n    x + 1\n}\n";
+        let req3 = RpcRequest {
+            schema: AXOND_RPC_SCHEMA.to_string(),
+            id: 3,
+            method: "axon.check".to_string(),
+            params: serde_json::json!({ "source": check_src }),
+        };
+        let r3 = st.dispatch(&sid, &req3, 102);
+        assert!(r3.ok, "axon.check failed: {:?}", r3.error);
+        let b3 = r3.result.unwrap();
+        assert_eq!(b3["ok"], true);
+        assert_eq!(b3["diag"]["schema"], "axon.diag/1");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

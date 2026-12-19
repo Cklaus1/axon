@@ -288,6 +288,8 @@ impl ShellState {
             self.eval_try(rest.trim(), t0)
         } else if let Some(rest) = expanded.strip_prefix("@kvm") {
             self.eval_kvm(rest.trim(), t0)
+        } else if let Some(rest) = expanded.strip_prefix("@ax") {
+            self.eval_ax(rest.trim(), t0)
         } else if let Some(rest) = expanded.strip_prefix('?') {
             self.eval_ai_assist(rest.trim(), t0)
         } else {
@@ -445,6 +447,124 @@ impl ShellState {
                 ai_proposal: None,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             },
+        }
+    }
+
+    fn eval_ax(&self, rest: &str, t0: Instant) -> ShellOutput {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if tokens.is_empty() {
+            return err_out(2, "usage: @ax [--print-i64] <file.ax> [args...]", t0);
+        }
+        let mut idx = 0usize;
+        let mut print_i64 = false;
+        if tokens[idx] == "--print-i64" {
+            print_i64 = true;
+            idx += 1;
+        }
+        if idx >= tokens.len() {
+            return err_out(2, "usage: @ax [--print-i64] <file.ax> [args...]", t0);
+        }
+        let raw_file = PathBuf::from(tokens[idx]);
+        let abs_file = if raw_file.is_absolute() {
+            raw_file
+        } else {
+            self.cwd.join(raw_file)
+        };
+        if !abs_file.is_file() {
+            return err_out(
+                1,
+                &format!("@ax: file not found `{}`", abs_file.display()),
+                t0,
+            );
+        }
+        let prog_args: Vec<&str> = tokens[idx + 1..].to_vec();
+
+        // Fast path: ask `axond` `axon.compile_native` (sub-ms SHA-256 CompileArtifactCache).
+        let bin_path: PathBuf = if self.socket_path.is_some() {
+            match self.call_axond(
+                "axon.compile_native",
+                serde_json::json!({
+                    "path": abs_file.to_string_lossy(),
+                    "print_i64": print_i64,
+                }),
+            ) {
+                Ok(resp) if resp.ok => {
+                    match resp
+                        .result
+                        .as_ref()
+                        .and_then(|v| v.get("binary_path"))
+                        .and_then(|v| v.as_str())
+                    {
+                        Some(p) => PathBuf::from(p),
+                        None => return err_out(1, "@ax: axond returned no binary_path", t0),
+                    }
+                }
+                Ok(resp) => {
+                    return err_out(
+                        1,
+                        &resp.error.unwrap_or_else(|| "@ax compile error".into()),
+                        t0,
+                    )
+                }
+                Err(e) => return err_out(1, &format!("@ax rpc error: {e}"), t0),
+            }
+        } else {
+            // Standalone offline fallback: local SHA-256 content-addressed cache.
+            let Some(axon_bin) = crate::axond::locate_axon_bin() else {
+                return err_out(1, "@ax: axon compiler binary not found", t0);
+            };
+            let src = match fs::read_to_string(&abs_file) {
+                Ok(s) => s,
+                Err(e) => return err_out(1, &format!("@ax: read failed: {e}"), t0),
+            };
+            let key = crate::gpu_broker::CompileArtifactCache::key_for(
+                &src,
+                "x86_64-linux-elf64-native",
+                &format!("entry=main;print_i64={print_i64}"),
+            );
+            let cache_dir = std::env::temp_dir().join("axon_sh_native_cache");
+            let _ = fs::create_dir_all(&cache_dir);
+            let out_bin = cache_dir.join(format!("{}.elf", &key[..24]));
+            if !out_bin.is_file() {
+                let mut cmd = Command::new(&axon_bin);
+                cmd.arg("build").arg("--native");
+                if print_i64 {
+                    cmd.arg("--print-i64");
+                }
+                cmd.arg(&abs_file).arg("-o").arg(&out_bin);
+                match cmd.output() {
+                    Ok(o) if o.status.success() => {}
+                    Ok(o) => {
+                        return err_out(
+                            1,
+                            &format!(
+                                "@ax build failed: {}",
+                                String::from_utf8_lossy(&o.stderr).trim()
+                            ),
+                            t0,
+                        )
+                    }
+                    Err(e) => return err_out(1, &format!("@ax launch failed: {e}"), t0),
+                }
+            }
+            out_bin
+        };
+
+        match Command::new(&bin_path)
+            .args(&prog_args)
+            .current_dir(&self.cwd)
+            .output()
+        {
+            Ok(out) => ShellOutput {
+                exit_code: out.status.code().unwrap_or(1),
+                stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+                stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+                taint: TaintClass::Clean,
+                world_diff: None,
+                ai_proposal: None,
+                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            },
+            Err(e) => err_out(1, &format!("@ax exec failed: {e}"), t0),
         }
     }
 
@@ -971,6 +1091,50 @@ mod tests {
             assert_eq!(r_kvm.stdout.trim(), "KVM_TAINT_OK");
             assert_eq!(r_kvm.taint, TaintClass::UntrustedExternal);
         }
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_d3_shell_at_ax_native_exec() {
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_wave_d3_sh_{pid}"));
+        let _ = fs::remove_dir_all(&tmp);
+        let root = tmp.join("root");
+        let work = tmp.join("work");
+        let sock = tmp.join("axond.sock");
+        fs::create_dir_all(&work).unwrap();
+        let ax_file = work.join("calc.ax");
+        fs::write(
+            &ax_file,
+            "@[verified]\nfn main() -> i64 {\n    let mut a: [i64; 3] = [10, 20, 12]\n    a[0] + a[1] + a[2]\n}\n",
+        )
+        .unwrap();
+
+        let st = AxondState::new_for_root(&root, None).expect("state");
+        let state = Arc::new(Mutex::new(st));
+        let listener = bind_secure_socket(&sock).expect("bind");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_state = Arc::clone(&state);
+        let srv_stop = Arc::clone(&shutdown);
+        let srv = std::thread::spawn(move || {
+            run_server_loop_concurrent(&listener, srv_state, &srv_stop, None)
+        });
+
+        let mut sh = ShellState::new(work.clone());
+        sh.socket_path = Some(sock.clone());
+
+        // 1st run compiles via axond -> cache miss; 2nd run hits axond SHA-256 cache!
+        let r1 = sh.eval_line("@ax --print-i64 calc.ax");
+        assert_eq!(r1.exit_code, 0, "r1 stderr={}", r1.stderr);
+        assert_eq!(r1.stdout.trim(), "42");
+        assert_eq!(r1.taint, TaintClass::Clean);
+
+        let r2 = sh.eval_line("@ax --print-i64 calc.ax");
+        assert_eq!(r2.exit_code, 0, "r2 stderr={}", r2.stderr);
+        assert_eq!(r2.stdout.trim(), "42");
 
         shutdown.store(true, Ordering::SeqCst);
         let _ = srv.join();

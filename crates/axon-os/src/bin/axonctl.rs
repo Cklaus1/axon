@@ -26,6 +26,8 @@ fn usage() {
            route calibration <model_id> <model_rev> <task_class> <epoch>\n\
            silicon verify <path_or_inline_src>\n\
            silicon repair <path_or_inline_src> [max_steps]\n\
+           compile [--print-i64] <file.ax>\n\
+           check <file.ax>\n\
            hw probe\n\
            hw plan [--standalone]\n\
            desktop room create <name> [workspace_id] [isolation]\n\
@@ -371,6 +373,38 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
                 }
                 other => Err(format!("unknown pkg subcommand `{other}`")),
             }
+        }
+        "compile" => {
+            let mut print_i64 = false;
+            let mut file_arg: Option<String> = None;
+            for arg in &cmd[1..] {
+                if arg == "--print-i64" {
+                    print_i64 = true;
+                } else if file_arg.is_none() {
+                    file_arg = Some(arg.clone());
+                } else {
+                    return Err(format!("unexpected argument `{arg}` for compile"));
+                }
+            }
+            let path = file_arg.ok_or("usage: compile [--print-i64] <file.ax>")?;
+            let abs = std::fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(&path));
+            Ok((
+                "axon.compile_native".into(),
+                serde_json::json!({
+                    "path": abs.to_string_lossy(),
+                    "print_i64": print_i64,
+                }),
+            ))
+        }
+        "check" => {
+            if cmd.len() < 2 {
+                return Err("usage: check <file.ax>".into());
+            }
+            let abs = std::fs::canonicalize(&cmd[1]).unwrap_or_else(|_| PathBuf::from(&cmd[1]));
+            Ok((
+                "axon.check".into(),
+                serde_json::json!({ "path": abs.to_string_lossy() }),
+            ))
         }
         other => Err(format!("unknown command `{other}`")),
     }

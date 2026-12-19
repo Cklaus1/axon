@@ -292,6 +292,16 @@ impl CompileArtifactCache {
         self.entries.is_empty()
     }
 
+    pub fn peek(&self, key: &str) -> Option<&CachedCompileArtifact> {
+        self.entries.get(key)
+    }
+
+    pub fn invalidate(&mut self, key: &str) {
+        if self.entries.remove(key).is_some() {
+            self.order.retain(|k| k != key);
+        }
+    }
+
     /// Look up by `(source, target, features)` SHA-256 key or invoke `compile_fn` once and cache.
     /// Returns `(entry, cache_hit)`.
     pub fn get_or_insert_with<F>(
