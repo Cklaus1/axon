@@ -41,6 +41,7 @@ for _p in (str(HERE), str(OMNIWORLD_DIR)):
 
 import axon_cyber_dreamer  # noqa: E402
 import cyber_bench  # noqa: E402
+import cyber_daily_snapshots  # noqa: E402
 import daily_research_intake as research_intake  # noqa: E402
 import rsi_roi_meta_scheduler as meta_sched  # noqa: E402
 
@@ -777,6 +778,11 @@ def run_cycle(
             out_dir=tdir,
             nas_bench_dir=nas_bench_dir,
             telemetry_dir=tdir,
+        )
+        # Update idempotent daily snapshot ledger + velocity dashboard + SVG charts
+        cyber_daily_snapshots.record_daily_snapshot(
+            telemetry_dir=tdir,
+            nas_bench_dir=nas_bench_dir,
         )
     return row
 
