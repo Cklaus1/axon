@@ -73,6 +73,7 @@ enum Tok {
     CaretEq,
     Bang,
     Tilde,
+    Question,
 }
 
 fn tokenize(src: &str) -> Result<Vec<Tok>> {
@@ -250,6 +251,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>> {
             b'^' => Tok::Caret,
             b'!' => Tok::Bang,
             b'~' => Tok::Tilde,
+            b'?' => Tok::Question,
             other => {
                 return Err(parse_err(format!(
                     "unexpected character '{}' in .ax source",
@@ -293,6 +295,10 @@ struct AxonParser {
     sroa_seq: usize,
     /// Wave B3: unboxed local `Option<T>` -> `(tag_var, val_var, inner_ty)`.
     option_locals: std::collections::HashMap<String, (String, String, PolyType)>,
+    /// Wave D1: unboxed local `Result<T, E>` -> `(tag_var, ok_var, err_var, ok_ty, err_ty)`.
+    result_locals: std::collections::HashMap<String, (String, String, String, PolyType, PolyType)>,
+    /// Wave D1: unboxed SROA fixed-size local arrays `[T; N]` -> `(elem_vars, elem_ty)`.
+    sroa_arrays: std::collections::HashMap<String, (Vec<String>, PolyType)>,
     slice_len_vars: std::collections::HashMap<String, String>,
     bounds_reports: Vec<AxonBoundsReport>,
     /// Wave B3: generic function templates (`fn f<T>(...)`) & on-demand monomorphizations.
@@ -312,6 +318,8 @@ impl AxonParser {
             sroa_locals: std::collections::HashMap::new(),
             sroa_seq: 0,
             option_locals: std::collections::HashMap::new(),
+            result_locals: std::collections::HashMap::new(),
+            sroa_arrays: std::collections::HashMap::new(),
             slice_len_vars: std::collections::HashMap::new(),
             bounds_reports: Vec::new(),
             generic_fns: std::collections::HashMap::new(),
@@ -716,6 +724,8 @@ impl AxonParser {
         self.sroa_locals.clear();
         self.sroa_seq = 0;
         self.option_locals.clear();
+        self.result_locals.clear();
+        self.sroa_arrays.clear();
         self.slice_len_vars.clear();
         let name = self.expect_ident()?;
         self.expect(&Tok::LParen)?;
@@ -901,7 +911,10 @@ impl AxonParser {
                 }
                 let name = self.expect_ident()?;
                 // Wave B3: unboxed local `Option<T>` via SROA (`let [mut] o: Option<i64> = Some(e) | None`)
+                // Wave D1: unboxed local `Result<T, E>` & fixed-size `[T; N]` stack arrays via SROA
                 let mut option_inner_ty: Option<PolyType> = None;
+                let mut result_tys: Option<(PolyType, PolyType)> = None;
+                let mut array_spec: Option<(PolyType, usize)> = None;
                 let ty = if self.eat(&Tok::Colon) {
                     if matches!(self.peek(), Some(Tok::Ident(s)) if s == "Option")
                         && self.peek_at(1) == Some(&Tok::Lt)
@@ -910,15 +923,48 @@ impl AxonParser {
                         self.expect(&Tok::Lt)?;
                         let inner = self.parse_type()?;
                         self.expect(&Tok::Gt)?;
-                        if !matches!(
-                            inner,
-                            PolyType::I64 | PolyType::F64 | PolyType::I32 | PolyType::F32 | PolyType::Bool
-                        ) {
+                        if !Self::is_scalar_sroa_ty(inner) {
                             return Err(parse_err(format!(
                                 "unboxed AOT Option<{inner:?}> only supports scalar primitive types"
                             )));
                         }
                         option_inner_ty = Some(inner);
+                        None
+                    } else if matches!(self.peek(), Some(Tok::Ident(s)) if s == "Result")
+                        && self.peek_at(1) == Some(&Tok::Lt)
+                    {
+                        self.bump(); // Result
+                        self.expect(&Tok::Lt)?;
+                        let ok_ty = self.parse_type()?;
+                        self.expect(&Tok::Comma)?;
+                        let err_ty = self.parse_type()?;
+                        self.expect(&Tok::Gt)?;
+                        if !Self::is_scalar_sroa_ty(ok_ty) || !Self::is_scalar_sroa_ty(err_ty) {
+                            return Err(parse_err(format!(
+                                "unboxed AOT Result<{ok_ty:?}, {err_ty:?}> only supports scalar primitive types"
+                            )));
+                        }
+                        result_tys = Some((ok_ty, err_ty));
+                        None
+                    } else if self.peek() == Some(&Tok::LBracket) {
+                        self.bump(); // [
+                        let elem_ty = self.parse_type()?;
+                        self.expect(&Tok::Semi)?;
+                        let n = match self.bump() {
+                            Some(Tok::Int(v)) if (1..=16).contains(&v) => v as usize,
+                            other => {
+                                return Err(parse_err(format!(
+                                    "unboxed AOT fixed-size array length must be integer 1..=16, found {other:?}"
+                                )));
+                            }
+                        };
+                        self.expect(&Tok::RBracket)?;
+                        if !Self::is_scalar_sroa_ty(elem_ty) {
+                            return Err(parse_err(format!(
+                                "unboxed AOT [{elem_ty:?}; {n}] only supports scalar primitive types"
+                            )));
+                        }
+                        array_spec = Some((elem_ty, n));
                         None
                     } else {
                         Some(self.parse_type()?)
@@ -944,8 +990,87 @@ impl AxonParser {
                         init: val_expr,
                     });
                     self.sroa_locals.remove(&name);
+                    self.result_locals.remove(&name);
+                    self.sroa_arrays.remove(&name);
                     self.option_locals.insert(name, (tag_var, val_var, inner_ty));
                     return Ok(());
+                }
+                if let Some((ok_ty, err_ty)) = result_tys {
+                    let (is_ok, ok_expr, err_expr) = self.parse_result_rhs(ok_ty, err_ty)?;
+                    let seq = self.sroa_seq;
+                    self.sroa_seq += 1;
+                    let tag_var = format!("__res_{seq}_{name}_tag");
+                    let ok_var = format!("__res_{seq}_{name}_ok");
+                    let err_var = format!("__res_{seq}_{name}_err");
+                    out.push(Stmt::VarDecl {
+                        name: tag_var.clone(),
+                        ty: Some(PolyType::Bool),
+                        init: Expr::bool(is_ok),
+                    });
+                    out.push(Stmt::VarDecl {
+                        name: ok_var.clone(),
+                        ty: Some(ok_ty),
+                        init: ok_expr,
+                    });
+                    out.push(Stmt::VarDecl {
+                        name: err_var.clone(),
+                        ty: Some(err_ty),
+                        init: err_expr,
+                    });
+                    self.sroa_locals.remove(&name);
+                    self.option_locals.remove(&name);
+                    self.sroa_arrays.remove(&name);
+                    self.result_locals
+                        .insert(name, (tag_var, ok_var, err_var, ok_ty, err_ty));
+                    return Ok(());
+                }
+                if let Some((elem_ty, n)) = array_spec {
+                    let init_exprs = self.parse_sroa_array_rhs(n)?;
+                    let seq = self.sroa_seq;
+                    self.sroa_seq += 1;
+                    let mut elem_vars = Vec::with_capacity(n);
+                    for (k, e) in init_exprs.into_iter().enumerate() {
+                        let ev = format!("__arr_{seq}_{name}_{k}");
+                        out.push(Stmt::VarDecl {
+                            name: ev.clone(),
+                            ty: Some(elem_ty),
+                            init: e,
+                        });
+                        elem_vars.push(ev);
+                    }
+                    self.sroa_locals.remove(&name);
+                    self.option_locals.remove(&name);
+                    self.result_locals.remove(&name);
+                    self.sroa_arrays.insert(name, (elem_vars, elem_ty));
+                    return Ok(());
+                }
+                // Wave D1: `let [mut] x = r?` early-return lowering for unboxed Result<T, E>
+                if let (Some(Tok::Ident(res_name)), Some(Tok::Question)) =
+                    (self.peek().cloned(), self.peek_at(1).cloned())
+                {
+                    if let Some((tag_var, ok_var, err_var, ok_ty, _)) =
+                        self.result_locals.get(&res_name).cloned()
+                    {
+                        self.bump(); // res_name
+                        self.bump(); // ?
+                        out.push(Stmt::If {
+                            cond: Expr::unary(UnaryOp::Not, Expr::var(tag_var)),
+                            then_body: vec![Stmt::Return {
+                                value: Some(Expr::var(err_var)),
+                            }],
+                            else_body: Vec::new(),
+                        });
+                        self.sroa_locals.remove(&name);
+                        self.option_locals.remove(&name);
+                        self.result_locals.remove(&name);
+                        self.sroa_arrays.remove(&name);
+                        out.push(Stmt::VarDecl {
+                            name,
+                            ty: ty.or(Some(ok_ty)),
+                            init: Expr::var(ok_var),
+                        });
+                        return Ok(());
+                    }
                 }
                 // Wave A3 (Option B AOT SROA): lower local non-escaping struct literals
                 // `let [mut] v = StructName { f1: e1, f2: e2 }` directly into unboxed scalar
@@ -1008,6 +1133,8 @@ impl AxonParser {
                 let init = self.parse_expr()?;
                 self.sroa_locals.remove(&name);
                 self.option_locals.remove(&name);
+                self.result_locals.remove(&name);
+                self.sroa_arrays.remove(&name);
                 out.push(Stmt::VarDecl { name, ty, init });
                 Ok(())
             }
@@ -1089,6 +1216,101 @@ impl AxonParser {
             Some(Tok::Ident(name)) => {
                 // Check for direct variable assignment / compound assignment first
                 match self.peek_at(1).cloned() {
+                    Some(Tok::Question) => {
+                        if let Some((tag_var, _ok_var, err_var, _, _)) =
+                            self.result_locals.get(&name).cloned()
+                        {
+                            self.bump(); // name
+                            self.bump(); // ?
+                            out.push(Stmt::If {
+                                cond: Expr::unary(UnaryOp::Not, Expr::var(tag_var)),
+                                then_body: vec![Stmt::Return {
+                                    value: Some(Expr::var(err_var)),
+                                }],
+                                else_body: Vec::new(),
+                            });
+                            return Ok(());
+                        }
+                        return Err(parse_err(format!(
+                            "`?` operator requires an unboxed Result<T, E> variable, found `{name}`"
+                        )));
+                    }
+                    Some(Tok::LBracket) if self.sroa_arrays.contains_key(&name) => {
+                        let saved_pos = self.pos;
+                        let (elem_vars, elem_ty) = self.sroa_arrays.get(&name).cloned().unwrap();
+                        self.bump(); // name
+                        self.bump(); // [
+                        let idx_expr = self.parse_expr()?;
+                        self.expect(&Tok::RBracket)?;
+                        let assign_op = if self.eat(&Tok::Eq) {
+                            Some(None)
+                        } else if let Some(bin) = self.peek().and_then(Self::compound_assign_op) {
+                            self.bump();
+                            Some(Some(bin))
+                        } else {
+                            None
+                        };
+                        let Some(maybe_bin) = assign_op else {
+                            self.pos = saved_pos;
+                            let expr = self.parse_expr()?;
+                            out.push(Stmt::ExprStmt { expr });
+                            return Ok(());
+                        };
+                        let rhs = self.parse_expr()?;
+                        if let Expr::IntLit { value: k } = idx_expr {
+                            if k < 0 || (k as usize) >= elem_vars.len() {
+                                return Err(parse_err(format!(
+                                    "compile-time out-of-bounds write `{name}[{k}]` (len={})",
+                                    elem_vars.len()
+                                )));
+                            }
+                            let slot = elem_vars[k as usize].clone();
+                            let new_val = match maybe_bin {
+                                Some(bin) => Expr::bin(bin, Expr::var(slot.clone()), rhs),
+                                None => rhs,
+                            };
+                            out.push(Stmt::Assign {
+                                name: slot,
+                                value: new_val,
+                            });
+                            return Ok(());
+                        }
+                        let seq = self.sroa_seq;
+                        self.sroa_seq += 1;
+                        let idx_var = format!("__arridx_{seq}");
+                        let rhs_var = format!("__arrrhs_{seq}");
+                        out.push(Stmt::VarDecl {
+                            name: idx_var.clone(),
+                            ty: Some(PolyType::I64),
+                            init: idx_expr,
+                        });
+                        out.push(Stmt::VarDecl {
+                            name: rhs_var.clone(),
+                            ty: Some(elem_ty),
+                            init: rhs,
+                        });
+                        for (k, slot) in elem_vars.iter().enumerate() {
+                            let updated = match maybe_bin {
+                                Some(bin) => {
+                                    Expr::bin(bin, Expr::var(slot.clone()), Expr::var(rhs_var.clone()))
+                                }
+                                None => Expr::var(rhs_var.clone()),
+                            };
+                            out.push(Stmt::Assign {
+                                name: slot.clone(),
+                                value: Expr::Select {
+                                    cond: Box::new(Expr::bin(
+                                        BinOp::Eq,
+                                        Expr::var(idx_var.clone()),
+                                        Expr::int(k as i64),
+                                    )),
+                                    then_expr: Box::new(updated),
+                                    else_expr: Box::new(Expr::var(slot.clone())),
+                                },
+                            });
+                        }
+                        Ok(())
+                    }
                     Some(Tok::Eq) => {
                         if let Some((tag_var, val_var, inner_ty)) = self.option_locals.get(&name).cloned() {
                             self.bump();
@@ -1104,6 +1326,31 @@ impl AxonParser {
                             });
                             return Ok(());
                         }
+                        if let Some((tag_var, ok_var, err_var, ok_ty, err_ty)) =
+                            self.result_locals.get(&name).cloned()
+                        {
+                            self.bump();
+                            self.bump();
+                            let (is_ok, ok_expr, err_expr) = self.parse_result_rhs(ok_ty, err_ty)?;
+                            out.push(Stmt::Assign {
+                                name: tag_var,
+                                value: Expr::bool(is_ok),
+                            });
+                            out.push(Stmt::Assign {
+                                name: ok_var,
+                                value: ok_expr,
+                            });
+                            out.push(Stmt::Assign {
+                                name: err_var,
+                                value: err_expr,
+                            });
+                            return Ok(());
+                        }
+                        if self.sroa_arrays.contains_key(&name) {
+                            return Err(parse_err(format!(
+                                "SROA fixed-size array `{name}` cannot be reassigned by value (assign elements via `{name}[i] = ...`)"
+                            )));
+                        }
                         if self.sroa_locals.contains_key(&name) {
                             return Err(parse_err(format!(
                                 "SROA local struct `{name}` cannot be reassigned by value (assign individual fields `{name}.field`)"
@@ -1111,6 +1358,28 @@ impl AxonParser {
                         }
                         self.bump();
                         self.bump();
+                        if let (Some(Tok::Ident(res_name)), Some(Tok::Question)) =
+                            (self.peek().cloned(), self.peek_at(1).cloned())
+                        {
+                            if let Some((tag_var, ok_var, err_var, _, _)) =
+                                self.result_locals.get(&res_name).cloned()
+                            {
+                                self.bump();
+                                self.bump();
+                                out.push(Stmt::If {
+                                    cond: Expr::unary(UnaryOp::Not, Expr::var(tag_var)),
+                                    then_body: vec![Stmt::Return {
+                                        value: Some(Expr::var(err_var)),
+                                    }],
+                                    else_body: Vec::new(),
+                                });
+                                out.push(Stmt::Assign {
+                                    name,
+                                    value: Expr::var(ok_var),
+                                });
+                                return Ok(());
+                            }
+                        }
                         let value = self.parse_expr()?;
                         out.push(Stmt::Assign { name, value });
                         Ok(())
@@ -1374,6 +1643,70 @@ impl AxonParser {
                         "unboxed Option `{name}` cannot escape by value (use `{name}.is_some()`, `{name}.is_none()`, or `{name}.unwrap_or(default)`)"
                     )));
                 }
+            } else if let Some((tag_var, ok_var, err_var, _, _)) =
+                self.result_locals.get(name).cloned()
+            {
+                if self.eat(&Tok::Dot) {
+                    let method = self.expect_ident()?;
+                    self.expect(&Tok::LParen)?;
+                    match method.as_str() {
+                        "is_ok" => {
+                            self.expect(&Tok::RParen)?;
+                            expr = Expr::var(tag_var);
+                        }
+                        "is_err" => {
+                            self.expect(&Tok::RParen)?;
+                            expr = Expr::unary(UnaryOp::Not, Expr::var(tag_var));
+                        }
+                        "unwrap_or" => {
+                            let default_expr = self.parse_expr()?;
+                            self.expect(&Tok::RParen)?;
+                            expr = Expr::Select {
+                                cond: Box::new(Expr::var(tag_var)),
+                                then_expr: Box::new(Expr::var(ok_var)),
+                                else_expr: Box::new(default_expr),
+                            };
+                        }
+                        "unwrap_err_or" => {
+                            let default_expr = self.parse_expr()?;
+                            self.expect(&Tok::RParen)?;
+                            expr = Expr::Select {
+                                cond: Box::new(Expr::var(tag_var)),
+                                then_expr: Box::new(default_expr),
+                                else_expr: Box::new(Expr::var(err_var)),
+                            };
+                        }
+                        other => {
+                            return Err(parse_err(format!(
+                                "unsupported method `{other}` on unboxed Result `{name}` (use is_ok/is_err/unwrap_or/unwrap_err_or)"
+                            )));
+                        }
+                    }
+                } else {
+                    return Err(parse_err(format!(
+                        "unboxed Result `{name}` cannot escape by value (use `{name}.is_ok()`, `{name}.is_err()`, `{name}.unwrap_or(d)`, `{name}.unwrap_err_or(d)`, or `{name}?`)"
+                    )));
+                }
+            } else if let Some((elem_vars, elem_ty)) = self.sroa_arrays.get(name).cloned() {
+                if self.eat(&Tok::LBracket) {
+                    let idx_expr = self.parse_expr()?;
+                    self.expect(&Tok::RBracket)?;
+                    expr = Self::build_sroa_array_read(&elem_vars, elem_ty, idx_expr)?;
+                } else if self.eat(&Tok::Dot) {
+                    let method = self.expect_ident()?;
+                    if method == "len" && self.eat(&Tok::LParen) {
+                        self.expect(&Tok::RParen)?;
+                        expr = Expr::int(elem_vars.len() as i64);
+                    } else {
+                        return Err(parse_err(format!(
+                            "unsupported method `{method}` on unboxed fixed-size array `{name}`"
+                        )));
+                    }
+                } else {
+                    return Err(parse_err(format!(
+                        "unboxed fixed-size array `{name}` cannot escape by value (use `{name}[i]` or `{name}.len()`)"
+                    )));
+                }
             } else if let Some(fmap) = self.sroa_locals.get(name).cloned() {
                 if self.eat(&Tok::Dot) {
                     let field = self.expect_ident()?;
@@ -1435,6 +1768,30 @@ impl AxonParser {
             Some(Tok::Float(v)) => Ok(Expr::float(v)),
             Some(Tok::Ident(s)) if s == "true" => Ok(Expr::bool(true)),
             Some(Tok::Ident(s)) if s == "false" => Ok(Expr::bool(false)),
+            Some(Tok::Ident(s)) if s == "if" => {
+                let cond = self.parse_expr()?;
+                self.expect(&Tok::LBrace)?;
+                let then_expr = self.parse_expr()?;
+                self.eat(&Tok::Semi);
+                self.expect(&Tok::RBrace)?;
+                match self.bump() {
+                    Some(Tok::Ident(ek)) if ek == "else" => {}
+                    other => {
+                        return Err(parse_err(format!(
+                            "expected `else` in `if` expression, found {other:?}"
+                        )));
+                    }
+                }
+                self.expect(&Tok::LBrace)?;
+                let else_expr = self.parse_expr()?;
+                self.eat(&Tok::Semi);
+                self.expect(&Tok::RBrace)?;
+                Ok(Expr::Select {
+                    cond: Box::new(cond),
+                    then_expr: Box::new(then_expr),
+                    else_expr: Box::new(else_expr),
+                })
+            }
             Some(Tok::LParen) => {
                 let e = self.parse_expr()?;
                 self.expect(&Tok::RParen)?;
@@ -1468,6 +1825,18 @@ impl AxonParser {
                     });
                 }
                 if self.eat(&Tok::LParen) {
+                    if name == "len" {
+                        if let (Some(Tok::Ident(arr_name)), Some(Tok::RParen)) =
+                            (self.peek().cloned(), self.peek_at(1).cloned())
+                        {
+                            if let Some((elem_vars, _)) = self.sroa_arrays.get(&arr_name) {
+                                let n = elem_vars.len() as i64;
+                                self.bump(); // arr_name
+                                self.bump(); // )
+                                return Ok(Expr::int(n));
+                            }
+                        }
+                    }
                     let mut args = Vec::new();
                     while !matches!(self.peek(), Some(Tok::RParen) | None) {
                         args.push(self.parse_expr()?);
@@ -1481,6 +1850,9 @@ impl AxonParser {
                         if let Expr::Var { ref name } = inner {
                             if let Some(len_var) = self.slice_len_vars.get(name) {
                                 return Ok(Expr::var(len_var.clone()));
+                            }
+                            if let Some((elem_vars, _)) = self.sroa_arrays.get(name) {
+                                return Ok(Expr::int(elem_vars.len() as i64));
                             }
                         }
                         return Ok(Expr::Len {
@@ -1504,6 +1876,21 @@ impl AxonParser {
         }
     }
 
+    fn is_scalar_sroa_ty(ty: PolyType) -> bool {
+        matches!(
+            ty,
+            PolyType::I64 | PolyType::F64 | PolyType::I32 | PolyType::F32 | PolyType::Bool
+        )
+    }
+
+    fn zero_expr_for_ty(ty: PolyType) -> Expr {
+        match ty {
+            PolyType::F64 | PolyType::F32 => Expr::float(0.0),
+            PolyType::Bool => Expr::bool(false),
+            _ => Expr::int(0),
+        }
+    }
+
     fn parse_option_rhs(&mut self, inner_ty: PolyType) -> Result<(bool, Expr)> {
         match self.bump() {
             Some(Tok::Ident(s)) if s == "Some" => {
@@ -1512,18 +1899,88 @@ impl AxonParser {
                 self.expect(&Tok::RParen)?;
                 Ok((true, v))
             }
-            Some(Tok::Ident(s)) if s == "None" => {
-                let zero = match inner_ty {
-                    PolyType::F64 | PolyType::F32 => Expr::float(0.0),
-                    PolyType::Bool => Expr::bool(false),
-                    _ => Expr::int(0),
-                };
-                Ok((false, zero))
-            }
+            Some(Tok::Ident(s)) if s == "None" => Ok((false, Self::zero_expr_for_ty(inner_ty))),
             other => Err(parse_err(format!(
                 "expected `Some(expr)` or `None` for Option value, found {other:?}"
             ))),
         }
+    }
+
+    fn parse_result_rhs(&mut self, ok_ty: PolyType, err_ty: PolyType) -> Result<(bool, Expr, Expr)> {
+        match self.bump() {
+            Some(Tok::Ident(s)) if s == "Ok" => {
+                self.expect(&Tok::LParen)?;
+                let v = self.parse_expr()?;
+                self.expect(&Tok::RParen)?;
+                Ok((true, v, Self::zero_expr_for_ty(err_ty)))
+            }
+            Some(Tok::Ident(s)) if s == "Err" => {
+                self.expect(&Tok::LParen)?;
+                let e = self.parse_expr()?;
+                self.expect(&Tok::RParen)?;
+                Ok((false, Self::zero_expr_for_ty(ok_ty), e))
+            }
+            other => Err(parse_err(format!(
+                "expected `Ok(expr)` or `Err(expr)` for Result value, found {other:?}"
+            ))),
+        }
+    }
+
+    fn parse_sroa_array_rhs(&mut self, expected_len: usize) -> Result<Vec<Expr>> {
+        self.expect(&Tok::LBracket)?;
+        let first = self.parse_expr()?;
+        if self.eat(&Tok::Semi) {
+            let count = match self.bump() {
+                Some(Tok::Int(v)) if v >= 0 && (v as usize) == expected_len => v as usize,
+                other => {
+                    return Err(parse_err(format!(
+                        "array repeat length mismatch: expected {expected_len}, found {other:?}"
+                    )));
+                }
+            };
+            self.expect(&Tok::RBracket)?;
+            return Ok(vec![first; count]);
+        }
+        let mut elems = vec![first];
+        while self.eat(&Tok::Comma) {
+            if self.peek() == Some(&Tok::RBracket) {
+                break;
+            }
+            elems.push(self.parse_expr()?);
+        }
+        self.expect(&Tok::RBracket)?;
+        if elems.len() != expected_len {
+            return Err(parse_err(format!(
+                "fixed-size array initializer length mismatch: expected {expected_len}, found {}",
+                elems.len()
+            )));
+        }
+        Ok(elems)
+    }
+
+    fn build_sroa_array_read(
+        elem_vars: &[String],
+        elem_ty: PolyType,
+        idx_expr: Expr,
+    ) -> Result<Expr> {
+        if let Expr::IntLit { value: k } = idx_expr {
+            if k < 0 || (k as usize) >= elem_vars.len() {
+                return Err(parse_err(format!(
+                    "compile-time out-of-bounds read at index {k} (len={})",
+                    elem_vars.len()
+                )));
+            }
+            return Ok(Expr::var(elem_vars[k as usize].clone()));
+        }
+        let mut acc = Self::zero_expr_for_ty(elem_ty);
+        for (k, ev) in elem_vars.iter().enumerate().rev() {
+            acc = Expr::Select {
+                cond: Box::new(Expr::bin(BinOp::Eq, idx_expr.clone(), Expr::int(k as i64))),
+                then_expr: Box::new(Expr::var(ev.clone())),
+                else_expr: Box::new(acc),
+            };
+        }
+        Ok(acc)
     }
 }
 
@@ -2198,5 +2655,96 @@ fn unboxed_opt_cmov(flag: i64, val: i64) -> i64 {
             let f: extern "C" fn(i64) -> i64 = jit.get_fn("run_calc").unwrap();
             assert_eq!(f(10), 31);
         }
+    }
+
+    #[test]
+    fn test_wave_d1_aot_result_question_sroa_arrays_and_syscalls() {
+        let src = r#"
+@[verified]
+fn try_div_nonzero(a: i64, b: i64) -> i64 {
+    let mut r: Result<i64, i64> = Err(-99)
+    if b != 0 {
+        r = Ok(a / b)
+    }
+    let q = r?
+    q + 1
+}
+
+@[verified]
+fn result_methods(flag: i64) -> i64 {
+    let mut r: Result<i64, i64> = Err(7)
+    if flag != 0 {
+        r = Ok(40)
+    }
+    let a = r.unwrap_or(10)
+    let b = r.unwrap_err_or(2)
+    let bonus = if r.is_ok() { 1 } else { 0 }
+    let pen = if r.is_err() { 100 } else { 0 }
+    a + b + bonus + pen
+}
+
+@[verified]
+fn sroa_array_dot(k: i64) -> i64 {
+    let mut buf: [i64; 4] = [10, 20, 30, 40]
+    buf[2] += 5
+    buf[k] = 99
+    let mut sum = 0
+    let mut i = 0
+    while i < buf.len() {
+        sum += buf[i]
+        i += 1
+    }
+    sum
+}
+
+@[verified]
+fn sroa_array_repeat() -> i64 {
+    let a: [i64; 5] = [7; 5]
+    a[0] + a[4] + len(a)
+}
+
+fn sys_ext_probe() -> i64 {
+    let w = sys_write_fd(1, 65)
+    if w < 0 {
+        sys_exit(1)
+    }
+    0
+}
+"#;
+        let m = parse_axon_to_poly_module("wave_d1", src).expect("parse wave_d1");
+        let art = compile_module_to_x86_64(&m).expect("compile wave_d1");
+        assert!(art.external_tools_invoked.is_empty());
+        let probe_off = art.symbols["sys_ext_probe"];
+        assert!(
+            art.code[probe_off..].windows(2).any(|w| w == [0x0F, 0x05]),
+            "sys_ext_probe must emit Linux x86-64 syscall instructions"
+        );
+        let jit = crate::native_x86_64::NativeJitModule::from_artifact(&art).expect("jit");
+        unsafe {
+            let f_div: extern "C" fn(i64, i64) -> i64 = jit.get_fn("try_div_nonzero").unwrap();
+            assert_eq!(f_div(20, 4), 6);
+            assert_eq!(f_div(20, 0), -99);
+
+            let f_res: extern "C" fn(i64) -> i64 = jit.get_fn("result_methods").unwrap();
+            assert_eq!(f_res(1), 40 + 2 + 1 + 0);
+            assert_eq!(f_res(0), 10 + 7 + 0 + 100);
+
+            let f_arr: extern "C" fn(i64) -> i64 = jit.get_fn("sroa_array_dot").unwrap();
+            assert_eq!(f_arr(1), 184);
+            assert_eq!(f_arr(9), 105);
+
+            let f_rep: extern "C" fn() -> i64 = jit.get_fn("sroa_array_repeat").unwrap();
+            assert_eq!(f_rep(), 7 + 7 + 5);
+        }
+        assert!(parse_axon_to_poly_module(
+            "oob_const",
+            "fn f() -> i64 { let a: [i64; 3] = [0; 3] a[3] }"
+        )
+        .is_err());
+        assert!(parse_axon_to_poly_module(
+            "res_escape",
+            "fn f() -> i64 { let r: Result<i64, i64> = Ok(1) r }"
+        )
+        .is_err());
     }
 }

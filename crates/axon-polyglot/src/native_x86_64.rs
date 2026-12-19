@@ -9078,6 +9078,62 @@ impl<'a> FnCompiler<'a> {
                     self.asm.add_rsp_imm8(16);
                     return Ok(PolyType::I64);
                 }
+                if callee == "sys_write_fd" && args.len() == 2 {
+                    let t0 = self.compile_expr(&args[0])?;
+                    if t0.is_float() {
+                        self.asm.cvttsd2si_rax_xmm0();
+                    }
+                    self.asm.push_r64(Reg64::Rax); // [rsp+8] after arg1 push = fd
+                    let t1 = self.compile_expr(&args[1])?;
+                    if t1.is_float() {
+                        self.asm.cvttsd2si_rax_xmm0();
+                    }
+                    self.asm.push_r64(Reg64::Rax); // [rsp] = byte
+                    for r in [
+                        Reg64::R11,
+                        Reg64::Rcx,
+                        Reg64::Rdi,
+                        Reg64::Rsi,
+                        Reg64::Rdx,
+                        Reg64::R8,
+                        Reg64::R9,
+                        Reg64::R10,
+                    ] {
+                        self.asm.push_r64(r);
+                    }
+                    // mov rdi, [rsp+72] (fd); lea rsi, [rsp+64] (&byte)
+                    self.asm.emit(&[0x48, 0x8B, 0x7C, 0x24, 72]);
+                    self.asm.emit(&[0x48, 0x8D, 0x74, 0x24, 64]);
+                    self.asm.mov_r64_imm64(Reg64::Rdx, 1);
+                    self.asm.mov_r64_imm64(Reg64::Rax, 1); // SYS_write
+                    self.asm.syscall();
+                    for r in [
+                        Reg64::R10,
+                        Reg64::R9,
+                        Reg64::R8,
+                        Reg64::Rdx,
+                        Reg64::Rsi,
+                        Reg64::Rdi,
+                        Reg64::Rcx,
+                        Reg64::R11,
+                    ] {
+                        self.asm.pop_r64(r);
+                    }
+                    self.asm.add_rsp_imm8(16);
+                    return Ok(PolyType::I64);
+                }
+                if callee == "sys_exit" && args.len() == 1 {
+                    let t0 = self.compile_expr(&args[0])?;
+                    if t0.is_float() {
+                        self.asm.cvttsd2si_rax_xmm0();
+                    }
+                    // and rax, 0xff; mov rdi, rax; mov rax, 231 (SYS_exit_group); syscall
+                    self.asm.emit(&[0x48, 0x25, 0xFF, 0x00, 0x00, 0x00]);
+                    self.asm.mov_r64_r64(Reg64::Rdi, Reg64::Rax);
+                    self.asm.mov_r64_imm64(Reg64::Rax, 231);
+                    self.asm.syscall();
+                    return Ok(PolyType::I64);
+                }
 
                 let (param_tys, ret_ty) = self
                     .fn_sigs

@@ -34,7 +34,7 @@ pub use crate_superopt::{
     CrateCandidateReport, CrateSuperoptOutcome,
 };
 pub use error::{PolyglotError, Result};
-pub use frontend_axon::parse_axon_to_poly_module;
+pub use frontend_axon::{parse_axon_file_to_poly_module, parse_axon_to_poly_module};
 pub use frontend_c::{compile_c_to_bitcode, parse_c_signatures};
 pub use frontend_python::parse_python;
 pub use frontend_rust::{
