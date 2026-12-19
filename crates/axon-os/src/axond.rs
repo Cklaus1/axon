@@ -281,6 +281,7 @@ impl AxondState {
             "rsi.pause" => self.rpc_rsi_pause(sid, true),
             "rsi.resume" => self.rpc_rsi_pause(sid, false),
             "rsi.self_heal" => self.rpc_rsi_self_heal(sid, &req.params),
+            "rsi.optimize_axon" => self.rpc_rsi_optimize_axon(sid, &req.params),
             "axon.compile_native" => self.rpc_axon_compile_native(sid, &req.params),
             "axon.check" => self.rpc_axon_check(sid, &req.params),
             _ => Err(format!("unknown method `{}`", req.method)),
@@ -486,6 +487,157 @@ impl AxondState {
             "exit_code": out.status.code().unwrap_or(-1),
             "diag": diag,
             "stderr": stderr_s,
+        }))
+    }
+
+    /// `rsi.optimize_axon` — Wave D4: Run proof-carrying `@[abba]` hardware ABBA
+    /// self-optimization via `axon-metal abba-opt --json`, enforce `WrongAcc == 0`
+    /// fail-closed, seal an audit World snapshot, and stage a `MorningDiffCard`
+    /// for human approval in `axon-hud`.
+    fn rpc_rsi_optimize_axon(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let sess = self.require_active_session(sid)?.clone();
+        if self.desktop_rsi.is_paused() {
+            return Err("DesktopRsiPaused: resume before running rsi.optimize_axon".into());
+        }
+        let metal_bin = locate_axon_metal_bin().ok_or_else(|| {
+            "axon-metal binary not found (set AXON_METAL_BIN or build target/release/axon-metal)"
+                .to_string()
+        })?;
+        let iters = params
+            .get("iters")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(50)
+            .clamp(5, 2000);
+        let label = params
+            .get("label")
+            .and_then(|v| v.as_str())
+            .unwrap_or("abba_axon_opt")
+            .to_string();
+
+        let (input_path, cleanup_tmp) = if let Some(p) = params.get("path").and_then(|v| v.as_str()) {
+            (std::path::PathBuf::from(p), false)
+        } else if let Some(src) = params.get("source").and_then(|v| v.as_str()) {
+            let seq = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp = std::env::temp_dir().join(format!(
+                "axon_abba_opt_{}_{}.ax",
+                std::process::id(),
+                seq
+            ));
+            std::fs::write(&tmp, src.as_bytes()).map_err(|e| format!("write temp .ax: {e}"))?;
+            (tmp, true)
+        } else {
+            return Err("rsi.optimize_axon requires `path` or `source`".into());
+        };
+
+        let cache_jsonl = self
+            .cache_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .map(|d| d.join("abba_cache.jsonl"));
+
+        let mut cmd = std::process::Command::new(&metal_bin);
+        cmd.arg("abba-opt")
+            .arg("--json")
+            .arg("--iters")
+            .arg(iters.to_string());
+        if let Some(ref c) = cache_jsonl {
+            cmd.arg("--cache").arg(c);
+        }
+        cmd.arg(&input_path);
+        let out = cmd.output();
+        if cleanup_tmp {
+            let _ = std::fs::remove_file(&input_path);
+        }
+        let out = out.map_err(|e| format!("launch axon-metal abba-opt: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "axon-metal abba-opt failed (rc={:?}): {}",
+                out.status.code(),
+                stderr.trim()
+            ));
+        }
+
+        let receipt: serde_json::Value = serde_json::from_slice(&out.stdout)
+            .map_err(|e| format!("parse abba-opt receipt JSON: {e}"))?;
+        let results = receipt
+            .get("functions")
+            .or_else(|| receipt.get("results"))
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "abba-opt receipt missing `functions` array".to_string())?;
+        if results.is_empty() {
+            return Err("abba-opt found zero @[abba]/@[self_opt] functions in input".into());
+        }
+
+        let mut max_speedup = 1.0_f64;
+        let mut fn_summaries = Vec::new();
+        for r in results {
+            let wrong_acc = r.get("wrong_acc").and_then(|v| v.as_u64()).unwrap_or(1);
+            if wrong_acc != 0 {
+                let fn_name = r.get("fn_name").and_then(|v| v.as_str()).unwrap_or("unknown");
+                return Err(format!(
+                    "AbbaVerificationFailed: `{fn_name}` had wrong_acc={wrong_acc} (must be 0)"
+                ));
+            }
+            let sp = r.get("speedup_x").and_then(|v| v.as_f64()).unwrap_or(1.0);
+            if sp > max_speedup {
+                max_speedup = sp;
+            }
+            let fn_name = r.get("fn_name").and_then(|v| v.as_str()).unwrap_or("fn");
+            let folds = r.get("folds").and_then(|v| v.as_u64()).unwrap_or(0);
+            let opt_ns = r.get("opt_ns").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            fn_summaries.push(format!("{fn_name}: {sp:.2}x ({opt_ns:.1}ns, folds={folds}, WrongAcc=0)"));
+        }
+
+        // Seal the verified ABBA receipt inside a speculative World for atomic CAS promotion.
+        let base_gen = self.worlds.current_gen();
+        let world = self
+            .worlds
+            .fork(base_gen, &label, sid)
+            .map_err(|e| format!("world.fork for abba receipt: {e}"))?;
+        let receipt_path = world.work_dir.join("abba_receipt.json");
+        let _ = std::fs::write(
+            &receipt_path,
+            serde_json::to_vec_pretty(&receipt).unwrap_or_default(),
+        );
+        let snap = self
+            .worlds
+            .seal(&world.world_id, "abba_verified")
+            .map_err(|e| format!("world.seal for abba receipt: {e}"))?;
+
+        let decision_id = format!(
+            "abba_{}",
+            snap.merkle_sha256.chars().take(12).collect::<String>()
+        );
+        let card = self.desktop_rsi.stage_morning_diff(
+            crate::desktop_rsi::MorningDiffCard {
+                schema: "axon.os.morning_diff/1".to_string(),
+                diff_id: String::new(),
+                item_id: format!("abba_{}", label),
+                label: label.clone(),
+                summary: format!("@[abba] self-opt verified: {}", fn_summaries.join("; ")),
+                base_gen,
+                world_id: world.world_id,
+                snapshot_id: snap.snapshot_id,
+                merkle_sha256: snap.merkle_sha256,
+                abba_speedup_x: max_speedup,
+                adjudicator_lineage: format!("abba_hw_verifier:{}", sess.lineage_root),
+                decision_id,
+                status: "pending".to_string(),
+            },
+        );
+
+        Ok(serde_json::json!({
+            "receipt": receipt,
+            "staged_diff": card,
+            "pending_diffs_count": self.desktop_rsi.pending_diffs_count(),
         }))
     }
 
@@ -1428,6 +1580,42 @@ pub fn locate_axon_bin() -> Option<std::path::PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             candidates.push(dir.join("axon"));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Locate the `axon-metal` CLI binary supporting `abba-opt` and `gpu-lower`.
+pub fn locate_axon_metal_bin() -> Option<std::path::PathBuf> {
+    if let Some(env_p) = std::env::var_os("AXON_METAL_BIN") {
+        let p = std::path::PathBuf::from(env_p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            if let Some(grand) = dir.parent().and_then(|p| p.parent()) {
+                candidates.push(grand.join("release/axon-metal"));
+            }
+            candidates.push(dir.join("axon-metal"));
+            if let Some(parent) = dir.parent() {
+                candidates.push(parent.join("axon-metal"));
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("target/release/axon-metal"));
+        candidates.push(cwd.join("target/debug/axon-metal"));
+    }
+    candidates.push(
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/release/axon-metal"),
+    );
+    candidates.push(std::path::PathBuf::from("/usr/local/bin/axon-metal"));
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            candidates.push(dir.join("axon-metal"));
         }
     }
     candidates.into_iter().find(|p| p.is_file())
@@ -2726,6 +2914,71 @@ kernel bad_raw(x: ptr<global, f64> @kernarg(0), y: ptr<global, f64> @kernarg(8),
         let b3 = r3.result.unwrap();
         assert_eq!(b3["ok"], true);
         assert_eq!(b3["diag"]["schema"], "axon.diag/1");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_d4_rsi_optimize_axon_stages_morning_diff() {
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_wave_d4_abba_{pid}"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("root");
+
+        let mut st = AxondState::new_for_root(&root, None).expect("state");
+        let sid = st.session_for_peer_uid(1000);
+
+        let src = "@[abba]\n@[verified]\nfn poly_hot(x: i64) -> i64 {\n    let a = (x * 8) + (2 + 3)\n    a + (4 * 5)\n}\n";
+        let req = RpcRequest {
+            schema: AXOND_RPC_SCHEMA.to_string(),
+            id: 1,
+            method: "rsi.optimize_axon".to_string(),
+            params: serde_json::json!({
+                "source": src,
+                "label": "poly_hot_opt",
+                "iters": 20,
+            }),
+        };
+        let resp = st.dispatch(&sid, &req, 200);
+        assert!(resp.ok, "rsi.optimize_axon failed: {:?}", resp.error);
+        let body = resp.result.unwrap();
+        assert_eq!(body["pending_diffs_count"], 1);
+        assert_eq!(body["receipt"]["schema"], "axon.abba.receipt/1");
+        assert_eq!(body["receipt"]["wrong_acc"], 0);
+        assert_eq!(body["receipt"]["functions"][0]["wrong_acc"], 0);
+        let diff_id = body["staged_diff"]["diff_id"]
+            .as_str()
+            .expect("diff_id")
+            .to_string();
+
+        // Confirm `desktop.hud` now reflects the staged Morning Diff Card!
+        let hud = st.dispatch(
+            &sid,
+            &RpcRequest {
+                schema: AXOND_RPC_SCHEMA.to_string(),
+                id: 2,
+                method: "desktop.hud".to_string(),
+                params: serde_json::json!({}),
+            },
+            201,
+        );
+        assert!(hud.ok);
+        assert_eq!(hud.result.unwrap()["pending_morning_diffs"], 1);
+
+        // Human approves the Morning Diff Card -> atomic CAS promotion gen_0 -> gen_1!
+        let appr = st.dispatch(
+            &sid,
+            &RpcRequest {
+                schema: AXOND_RPC_SCHEMA.to_string(),
+                id: 3,
+                method: "rsi.approve_diff".to_string(),
+                params: serde_json::json!({ "diff_id": diff_id }),
+            },
+            202,
+        );
+        assert!(appr.ok, "approve_diff failed: {:?}", appr.error);
+        assert_eq!(appr.result.unwrap()["new_gen"], 1);
+        assert_eq!(st.worlds.current_gen(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -20,6 +20,7 @@ fn usage() {
            pool status\n\
            pool drain\n\
            rsi run <label> <verify_program> [args...]\n\
+           rsi optimize <file.ax> [iters]\n\
            rsi pause|resume|pending|inbox|idle-tick\n\
            rsi approve|dismiss <diff_id>\n\
            route decide <model_id> <model_rev> <task_class> <epoch> <conf>\n\
@@ -191,6 +192,31 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
                             "label": label,
                             "verify_program": program,
                             "verify_args": args,
+                        }),
+                    ))
+                }
+                "optimize" => {
+                    if cmd.len() < 3 {
+                        return Err("usage: rsi optimize <file.ax> [iters]".into());
+                    }
+                    let abs = std::fs::canonicalize(&cmd[2])
+                        .unwrap_or_else(|_| PathBuf::from(&cmd[2]));
+                    let iters: u64 = if let Some(s) = cmd.get(3) {
+                        s.parse().map_err(|_| "invalid iters")?
+                    } else {
+                        100
+                    };
+                    let label = abs
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("abba_opt")
+                        .to_string();
+                    Ok((
+                        "rsi.optimize_axon".into(),
+                        serde_json::json!({
+                            "path": abs.to_string_lossy(),
+                            "label": label,
+                            "iters": iters,
                         }),
                     ))
                 }

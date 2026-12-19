@@ -154,6 +154,18 @@ impl DesktopRsiState {
         self.inbox.iter().cloned().collect()
     }
 
+    /// Wave D4: Stage a verified `MorningDiffCard` (e.g., from `rsi.optimize_axon`)
+    /// for human approval in `axon-hud`. Assigns a monotonic `diff_id` when empty.
+    pub fn stage_morning_diff(&mut self, mut card: MorningDiffCard) -> MorningDiffCard {
+        if card.diff_id.is_empty() {
+            self.next_diff_seq = self.next_diff_seq.saturating_add(1);
+            card.diff_id = format!("diff_{}", self.next_diff_seq);
+        }
+        card.status = "pending".to_string();
+        self.pending_diffs.insert(card.diff_id.clone(), card.clone());
+        card
+    }
+
     /// Push a local desktop friction/preference ticket into `rsi_inbox`.
     /// Rejects password-manager windows fail-closed and redacts secrets before storage.
     pub fn push_inbox(&mut self, req: &RsiInboxPushRequest) -> Result<RsiInboxItem, String> {
