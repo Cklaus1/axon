@@ -14855,6 +14855,42 @@ def make_handler(engine: FusenRouterEngine):
                 self._send(code, "application/json", json.dumps(res).encode("utf-8"), {"X-Fusen-Tier": "tier_0_fusen_decision"})
                 return
 
+            if self.path == "/v1/media/relight":
+                _MAX_RELIGHT = 8 * 1024 * 1024
+                length = int(self.headers.get("Content-Length", "0"))
+                if length <= 0 or length > _MAX_RELIGHT:
+                    self._send(400, "application/json", b'{"ok":false,"error":"invalid body size"}')
+                    return
+                raw_in = self.rfile.read(min(length, _MAX_RELIGHT))
+                try:
+                    body = json.loads(raw_in.decode("utf-8"))
+                except Exception:
+                    self._send(400, "application/json", b'{"ok":false,"error":"invalid JSON"}')
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"ok":false,"error":"body must be a JSON object"}')
+                    return
+                req = urllib.request.Request(
+                    "http://127.0.0.1:18508/v1/relight",
+                    data=raw_in,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=20) as resp:
+                        out_bytes = resp.read()
+                        ctype = resp.headers.get("Content-Type", "application/json")
+                        self._send(resp.status, ctype, out_bytes)
+                except urllib.error.HTTPError as exc:
+                    try:
+                        out_bytes = exc.read()
+                    except Exception:
+                        out_bytes = b'{"ok":false,"error":"upstream_error"}'
+                    self._send(exc.code, "application/json", out_bytes)
+                except (urllib.error.URLError, OSError, Exception):
+                    self._send(503, "application/json", b'{"ok":false,"error":"neural_relight_lens_offline"}')
+                return
+
             if self.path == "/v1/media/render":
                 raw_in = self.rfile.read(length)
                 try:
