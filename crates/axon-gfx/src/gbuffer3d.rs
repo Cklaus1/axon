@@ -20,6 +20,429 @@ pub struct Vertex3D {
     pub color: [f32; 3],
     pub uv2: [f32; 2],
 }
+
+// ─── Zero-dependency binary glTF 2.0 (.glb) loader ───────────────────────────
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum JsonVal {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<JsonVal>),
+    Obj(Vec<(String, JsonVal)>),
+}
+
+impl JsonVal {
+    pub fn get(&self, key: &str) -> Option<&JsonVal> {
+        if let JsonVal::Obj(entries) = self {
+            entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+        } else {
+            None
+        }
+    }
+
+    pub fn as_f64(&self) -> Option<f64> {
+        match self {
+            JsonVal::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonVal::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_arr(&self) -> Option<&Vec<JsonVal>> {
+        match self {
+            JsonVal::Arr(a) => Some(a),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            JsonVal::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+}
+
+struct JsonParser<'a> {
+    s: &'a [u8],
+    p: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(s: &'a [u8]) -> Self {
+        Self { s, p: 0 }
+    }
+
+    fn ws(&mut self) {
+        while self.p < self.s.len() && matches!(self.s[self.p], b' ' | b'\n' | b'\r' | b'\t') {
+            self.p += 1;
+        }
+    }
+
+    fn parse(&mut self) -> Result<JsonVal, String> {
+        self.ws();
+        if self.p >= self.s.len() {
+            return Err("unexpected EOF".into());
+        }
+        match self.s[self.p] {
+            b'{' => self.parse_obj(),
+            b'[' => self.parse_arr(),
+            b'"' => self.parse_str().map(JsonVal::Str),
+            b't' | b'f' => {
+                let lit = str::from_utf8(&self.s[self.p..]).map_err(|_| "bad utf8")?;
+                if lit.starts_with("true") {
+                    self.p += 4;
+                    Ok(JsonVal::Bool(true))
+                } else if lit.starts_with("false") {
+                    self.p += 5;
+                    Ok(JsonVal::Bool(false))
+                } else {
+                    Err("invalid bool".into())
+                }
+            }
+            b'n' => {
+                let lit = str::from_utf8(&self.s[self.p..]).map_err(|_| "bad utf8")?;
+                if lit.starts_with("null") {
+                    self.p += 4;
+                    Ok(JsonVal::Null)
+                } else {
+                    Err("invalid null".into())
+                }
+            }
+            _ => self.parse_num().map(JsonVal::Num),
+        }
+    }
+
+    fn parse_obj(&mut self) -> Result<JsonVal, String> {
+        self.p += 1;
+        let mut entries = Vec::new();
+        loop {
+            self.ws();
+            if self.p >= self.s.len() {
+                return Err("EOF in object".into());
+            }
+            if self.s[self.p] == b'}' {
+                self.p += 1;
+                break;
+            }
+            if !entries.is_empty() && self.s[self.p] == b',' {
+                self.p += 1;
+                self.ws();
+            }
+            if self.p >= self.s.len() || self.s[self.p] != b'"' {
+                return Err("expected key".into());
+            }
+            let k = self.parse_str()?;
+            self.ws();
+            if self.p >= self.s.len() || self.s[self.p] != b':' {
+                return Err("expected ':'".into());
+            }
+            self.p += 1;
+            let v = self.parse()?;
+            entries.push((k, v));
+        }
+        Ok(JsonVal::Obj(entries))
+    }
+
+    fn parse_arr(&mut self) -> Result<JsonVal, String> {
+        self.p += 1;
+        let mut items = Vec::new();
+        loop {
+            self.ws();
+            if self.p >= self.s.len() {
+                return Err("EOF in array".into());
+            }
+            if self.s[self.p] == b']' {
+                self.p += 1;
+                break;
+            }
+            if !items.is_empty() && self.s[self.p] == b',' {
+                self.p += 1;
+            }
+            let v = self.parse()?;
+            items.push(v);
+        }
+        Ok(JsonVal::Arr(items))
+    }
+
+    fn parse_str(&mut self) -> Result<String, String> {
+        self.p += 1;
+        let mut s = String::new();
+        loop {
+            if self.p >= self.s.len() {
+                return Err("EOF in string".into());
+            }
+            let ch = self.s[self.p];
+            if ch == b'\\' && self.p + 1 < self.s.len() {
+                let esc = self.s[self.p + 1];
+                match esc {
+                    b'"' => s.push('"'),
+                    b'\\' => s.push('\\'),
+                    b'/' => s.push('/'),
+                    b'n' => s.push('\n'),
+                    b'r' => s.push('\r'),
+                    b't' => s.push('\t'),
+                    b'u' => {
+                        let end = std::cmp::min(self.p + 6, self.s.len());
+                        let hex = str::from_utf8(&self.s[self.p + 2..end])
+                            .map_err(|_| "bad hex")?;
+                        let cp = u32::from_str_radix(hex, 16).map_err(|_| "bad unicode")?;
+                        s.push(char::from_u32(cp).unwrap_or('?'));
+                        self.p = end;
+                        continue;
+                    }
+                    _ => return Err("bad escape".into()),
+                }
+                self.p += 2;
+            } else if ch == b'"' {
+                self.p += 1;
+                break;
+            } else {
+                s.push(ch as char);
+                self.p += 1;
+            }
+        }
+        Ok(s)
+    }
+
+    fn parse_num(&mut self) -> Result<f64, String> {
+        let start = self.p;
+        while self.p < self.s.len() && matches!(self.s[self.p], b'0'..=b'9' | b'.' | b'-' | b'+' | b'e' | b'E') {
+            self.p += 1;
+        }
+        let txt = str::from_utf8(&self.s[start..self.p]).map_err(|_| "bad number")?;
+        txt.parse::<f64>().map_err(|e| format!("parse number: {e}"))
+    }
+}
+
+fn parse_json(s: &[u8]) -> Result<JsonVal, String> {
+    JsonParser::new(s).parse()
+}
+
+fn u32_le(bytes: &[u8], off: usize) -> Result<u32, String> {
+    if off + 4 > bytes.len() {
+        return Err("out of bounds u32".into());
+    }
+    Ok(u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()))
+}
+
+fn u16_le(bytes: &[u8], off: usize) -> Result<u16, String> {
+    if off + 2 > bytes.len() {
+        return Err("out of bounds u16".into());
+    }
+    Ok(u16::from_le_bytes(bytes[off..off + 2].try_into().unwrap()))
+}
+
+fn f32_le(bytes: &[u8], off: usize) -> Result<f32, String> {
+    if off + 4 > bytes.len() {
+        return Err("out of bounds f32".into());
+    }
+    Ok(f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()))
+}
+
+
+pub fn load_glb_mesh(path: &std::path::Path) -> Result<(Vec<Vertex3D>, Vec<u32>), String> {
+    let raw = std::fs::read(path).map_err(|e| format!("read glb: {e}"))?;
+    if raw.len() < 12 {
+        return Err("glb too small".into());
+    }
+    if &raw[0..4] != b"glTF" {
+        return Err("bad magic".into());
+    }
+    let version = u32_le(&raw, 4)?;
+    if version != 2 {
+        return Err(format!("unsupported glb version {version}"));
+    }
+
+    // Find JSON and BIN chunks
+    let mut json_bytes: &[u8] = &[];
+    let mut bin_bytes: &[u8] = &[];
+    let mut pos = 12;
+    while pos + 8 <= raw.len() {
+        let chunk_len = u32_le(&raw, pos)? as usize;
+        let chunk_type = u32_le(&raw, pos + 4)?;
+        let data_start = pos.checked_add(8).ok_or_else(|| "glb chunk offset overflow".to_string())?;
+        let data_end = data_start.checked_add(chunk_len).ok_or_else(|| "glb chunk length overflow".to_string())?;
+        if data_end > raw.len() {
+            return Err(format!("glb chunk out of bounds: {data_end} > {}", raw.len()));
+        }
+        let data = &raw[data_start..data_end];
+        if chunk_type == 0x4E4F534A {
+            json_bytes = data;
+        } else if chunk_type == 0x004E4942 {
+            bin_bytes = data;
+        }
+        pos = data_end;
+    }
+    if json_bytes.is_empty() {
+        return Err("no JSON chunk".into());
+    }
+
+    let doc = parse_json(json_bytes)?;
+    let buffers = doc.get("buffers").ok_or("no buffers")?;
+    let _ = buffers;
+
+    let buffer_views = doc.get("bufferViews").and_then(|v| v.as_arr()).cloned().unwrap_or_default();
+    let accessors = doc.get("accessors").and_then(|v| v.as_arr()).cloned().unwrap_or_default();
+    let materials = doc.get("materials").and_then(|v| v.as_arr()).cloned().unwrap_or_default();
+
+    // Helper to read accessor data from a specific buffer view
+    let read_acc_data = |acc_idx: usize| -> Result<Vec<f32>, String> {
+        let acc = accessors.get(acc_idx).ok_or_else(|| format!("accessor {acc_idx} missing"))?;
+        let bv_idx = acc.get("bufferView").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+        let off = acc.get("byteOffset").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+        let count = acc.get("count").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+        let comp = acc.get("componentType").and_then(|v| v.as_f64()).unwrap_or(0.0) as u32;
+        let dims = match acc.get("type").and_then(|v| v.as_str()) {
+            Some("SCALAR") => 1,
+            Some("VEC2") => 2,
+            Some("VEC3") => 3,
+            Some("VEC4") => 4,
+            _ => 1,
+        };
+        let elem_sz = match comp {
+            5120 | 5121 => 1,
+            5122 | 5123 => 2,
+            5124 | 5125 | 5126 => 4,
+            _ => 4,
+        };
+        let min_stride = dims * elem_sz;
+        let bv = buffer_views.get(bv_idx).ok_or_else(|| format!("bufferView {bv_idx} missing"))?;
+        let stride = bv.get("byteStride").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+        let eff_stride = if stride > 0 {
+            if stride < min_stride {
+                return Err(format!("bufferView {bv_idx} byteStride {stride} < {min_stride}"));
+            }
+            stride
+        } else {
+            min_stride
+        };
+
+        let base = bv.get("byteOffset").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+        let abs = base.checked_add(off).ok_or_else(|| format!("accessor {acc_idx} offset overflow"))?;
+        let byte_span = if count == 0 {
+            0
+        } else {
+            (count - 1)
+                .checked_mul(eff_stride)
+                .and_then(|s| s.checked_add(min_stride))
+                .ok_or_else(|| format!("accessor {acc_idx} size overflow"))?
+        };
+        let end = abs.checked_add(byte_span).ok_or_else(|| format!("accessor {acc_idx} end overflow"))?;
+        if end > bin_bytes.len() {
+            return Err(format!("accessor {acc_idx} out of bounds"));
+        }
+        let mut out = Vec::with_capacity(count * dims);
+        for i in 0..count {
+            let row = abs + i * eff_stride;
+            for d in 0..dims {
+                let o = row + d * elem_sz;
+                let v = match comp {
+                    5120 => bin_bytes[o] as i8 as f32,
+                    5121 => bin_bytes[o] as u8 as f32,
+                    5122 => i16::from_le_bytes([bin_bytes[o], bin_bytes[o + 1]]) as f32,
+                    5123 => u16_le(bin_bytes, o)? as f32,
+                    5124 => i32::from_le_bytes([bin_bytes[o], bin_bytes[o + 1], bin_bytes[o + 2], bin_bytes[o + 3]]) as f32,
+                    5125 => u32_le(bin_bytes, o)? as f32,
+                    _ => f32_le(bin_bytes, o)?,
+                };
+                out.push(v);
+            }
+        }
+        Ok(out)
+    };
+
+    // Get first mesh
+    let meshes = doc.get("meshes").and_then(|v| v.as_arr()).ok_or("no meshes")?;
+    let mesh0 = meshes.first().ok_or("empty meshes")?;
+    let prims = mesh0.get("primitives").and_then(|v| v.as_arr()).ok_or("no primitives")?;
+
+    let mut all_verts: Vec<Vertex3D> = Vec::new();
+    let mut all_idx: Vec<u32> = Vec::new();
+
+    for prim in prims {
+        let attrs = prim.get("attributes").ok_or("primitive has no attributes")?;
+
+        // POSITION
+        let pos_acc = attrs.get("POSITION").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+        let pos_data = read_acc_data(pos_acc)?;
+
+        // NORMAL (optional)
+        let has_normal = attrs.get("NORMAL").is_some();
+        let nrm_acc = attrs.get("NORMAL").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+        let nrm_data = if has_normal { read_acc_data(nrm_acc)? } else { vec![] };
+
+        // TEXCOORD_1 (preferred UV2 lightmap coords, falling back to TEXCOORD_0)
+        let uv_acc_opt = attrs.get("TEXCOORD_1").or_else(|| attrs.get("TEXCOORD_0")).and_then(|v| v.as_f64());
+        let has_uv = uv_acc_opt.is_some();
+        let uv_data = if let Some(uv_acc) = uv_acc_opt { read_acc_data(uv_acc as usize)? } else { vec![] };
+
+        // Material color
+        let base_color: [f32; 3] = prim.get("material")
+            .and_then(|m| m.as_f64())
+            .and_then(|idx| {
+                materials.get(idx as usize)
+                    .and_then(|mat| mat.get("pbrMetallicRoughness"))
+                    .and_then(|p| p.get("baseColorFactor"))
+                    .and_then(|f| f.as_arr())
+                    .and_then(|arr| {
+                        if arr.len() >= 3 {
+                            Some([
+                                arr[0].as_f64().unwrap_or(0.7) as f32,
+                                arr[1].as_f64().unwrap_or(0.7) as f32,
+                                arr[2].as_f64().unwrap_or(0.7) as f32,
+                            ])
+                        } else {
+                            None
+                        }
+                    })
+            })
+            .unwrap_or([0.7, 0.7, 0.7]);
+
+        let vert_base = all_verts.len() as u32;
+        let nv = pos_data.len() / 3;
+        for i in 0..nv {
+            let px = pos_data[i * 3];
+            let py = pos_data[i * 3 + 1];
+            let pz = pos_data[i * 3 + 2];
+            let has_n = has_normal && (i * 3 + 2) < nrm_data.len();
+            let nx = if has_n { nrm_data[i * 3] } else { 0.0 };
+            let ny = if has_n { nrm_data[i * 3 + 1] } else { 1.0 };
+            let nz = if has_n { nrm_data[i * 3 + 2] } else { 0.0 };
+            let u = if has_uv && uv_data.len() > i * 2 { uv_data[i * 2] } else { 0.0 };
+            let v = if has_uv && uv_data.len() > i * 2 + 1 { uv_data[i * 2 + 1] } else { 0.0 };
+            all_verts.push(Vertex3D {
+                position: [px, py, pz],
+                normal: [nx, ny, nz],
+                color: base_color,
+                uv2: [u, v],
+            });
+        }
+
+        // Indices
+        if let Some(id) = prim.get("indices") {
+            let idx_acc = id.as_f64().unwrap_or(0.0) as usize;
+            let idx_data = read_acc_data(idx_acc)?;
+            for &vi in &idx_data {
+                all_idx.push(vert_base + vi as u32);
+            }
+        } else {
+            for i in 0..nv as u32 {
+                all_idx.push(vert_base + i);
+            }
+        }
+    }
+
+    Ok((all_verts, all_idx))
+}
 // SAFETY: repr(C) packed float arrays with zero padding bytes.
 unsafe impl Zeroable for Vertex3D {}
 unsafe impl Pod for Vertex3D {}
@@ -445,5 +868,77 @@ mod tests {
         assert!(f_day.depth_motion_rgba[center] < 80);
         // Zero camera motion -> motion vector packed at center (127..128)
         assert!((f_day.depth_motion_rgba[center + 1] as i32 - 128).abs() <= 2);
+    }
+
+    #[test]
+    fn test_load_and_render_cerebuild_glb() {
+        let glb_path = std::path::PathBuf::from("/var/lib/axon-forge/media/zen_sanctuary_cerebuild_native.glb");
+
+        let (verts, idx) = if glb_path.exists() {
+            let (v, i) = load_glb_mesh(&glb_path).expect("load_glb_mesh must succeed on valid CereBuild GLB");
+            assert!(v.len() > 1000, "expected rich CereBuild world mesh, got {} verts", v.len());
+            assert!(i.len() >= 3000, "expected rich CereBuild indices, got {}", i.len());
+            (v, i)
+        } else {
+            // Synthetic in-memory GLB fallback so loader is always exercised even without host files
+            let tmp = std::env::temp_dir().join("axon_gfx_synthetic_test.glb");
+            let mut bin: Vec<u8> = Vec::new();
+            for f in [-0.5f32, -0.5, 0.5, 0.5, -0.5, 0.5, 0.0, 0.5, 0.5] {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+            for u in [0u16, 1, 2] {
+                bin.extend_from_slice(&u.to_le_bytes());
+            }
+            while bin.len() % 4 != 0 { bin.push(0); }
+            let json = format!(
+                r#"{{"asset":{{"version":"2.0"}},"buffers":[{{"byteLength":{}}}],"bufferViews":[{{"buffer":0,"byteOffset":0,"byteLength":36}},{{"buffer":0,"byteOffset":36,"byteLength":6}}],"accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1}}]}}]}}"#,
+                bin.len()
+            );
+            let mut jb = json.into_bytes();
+            while jb.len() % 4 != 0 { jb.push(b' '); }
+            let total = (12 + 8 + jb.len() + 8 + bin.len()) as u32;
+            let mut glb = Vec::with_capacity(total as usize);
+            glb.extend_from_slice(b"glTF");
+            glb.extend_from_slice(&2u32.to_le_bytes());
+            glb.extend_from_slice(&total.to_le_bytes());
+            glb.extend_from_slice(&(jb.len() as u32).to_le_bytes());
+            glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+            glb.extend_from_slice(&jb);
+            glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+            glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+            glb.extend_from_slice(&bin);
+            std::fs::write(&tmp, &glb).unwrap();
+            let loaded = load_glb_mesh(&tmp).expect("synthetic GLB must load cleanly");
+            let _ = std::fs::remove_file(&tmp);
+            loaded
+        };
+
+        let renderer = match GBufferRenderer3D::new() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("SKIP gbuffer3d glb test: {e}");
+                return;
+            }
+        };
+
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let uniforms = FrameUniforms {
+            view_proj: identity,
+            prev_view_proj: identity,
+            sun_dir_tod: [0.0, 1.0, 0.0, 0.0],
+            cam_pos_far: [0.0, 0.0, 5.0, 100.0],
+        };
+
+        let frame = renderer.render_mesh(640, 360, &verts, &idx, &uniforms).unwrap();
+
+        assert!(!frame.albedo_rgba.is_empty());
+        assert_eq!(frame.albedo_rgba.len(), 640 * 360 * 4);
+        assert!(!frame.normal_rgba.is_empty());
+        assert!(!frame.depth_motion_rgba.is_empty());
     }
 }
