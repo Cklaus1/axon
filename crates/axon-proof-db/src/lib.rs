@@ -11,7 +11,10 @@ pub use amdb::{
     DEFAULT_AMDB_PATH,
 };
 pub use bootstrap::build_core_mathdb;
-pub use lean4_export::{export_theorem_to_lean4, import_lean4_export, Lean4ImportReport};
+pub use lean4_export::{
+    export_theorem_to_lean4, import_lean4_export, import_motemath_modules_jsonl, Lean4ImportReport,
+    ModuleImportReport,
+};
 pub use retriever::{PremiseHit, PremiseIndex};
 
 #[cfg(test)]

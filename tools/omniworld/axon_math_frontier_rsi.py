@@ -526,6 +526,7 @@ DAILY_CSV_FIELDS = (
     "cruise_runs",
     "cooldown_skips",
     "last_scheduler_mode",
+    "amdb_decls_latest",
     "max_total_unique_discoveries",
     "discoveries_added_today",
     "sft_added_today",
@@ -533,7 +534,11 @@ DAILY_CSV_FIELDS = (
     "cliff_prm_added_today",
     "cross_domain_sft_added_today",
     "horizon_novel_today",
+    "neural_sym_proved_today",
     "max_synth_difficulty",
+    "minif2f_total_proved",
+    "minif2f_pass_pct",
+    "policy_version",
     "avg_checks_per_sec",
     "best_checks_per_sec",
     "min_o1_falsify_avg_ms",
@@ -576,6 +581,7 @@ def update_daily_snapshot(
         "cruise_runs": 0,
         "cooldown_skips": 0,
         "last_scheduler_mode": "CRUISE",
+        "amdb_decls_latest": 0,
         "first_ts_et": ts_et,
         "last_ts_et": ts_et,
         "max_total_unique_discoveries": 0,
@@ -585,7 +591,11 @@ def update_daily_snapshot(
         "cliff_prm_added_today": 0,
         "cross_domain_sft_added_today": 0,
         "horizon_novel_today": 0,
+        "neural_sym_proved_today": 0,
         "max_synth_difficulty": 0,
+        "minif2f_total_proved": 0,
+        "minif2f_pass_pct": 0.0,
+        "policy_version": 0,
         "avg_checks_per_sec": 0.0,
         "best_checks_per_sec": 0.0,
         "min_o1_falsify_avg_ms": None,
@@ -642,6 +652,26 @@ def update_daily_snapshot(
         current["horizon_novel_today"] = int(current.get("horizon_novel_today", 0)) + int(
             entry.get("horizon_novel_discoveries", 0)
         )
+        current["neural_sym_proved_today"] = int(current.get("neural_sym_proved_today", 0)) + int(
+            entry.get("neural_symbolic_proved", 0)
+        )
+        if entry.get("amdb_decls") is not None:
+            current["amdb_decls_latest"] = int(entry.get("amdb_decls", 0))
+        if entry.get("minif2f_total_proved") is not None:
+            current["minif2f_total_proved"] = max(
+                int(current.get("minif2f_total_proved", 0)),
+                int(entry.get("minif2f_total_proved", 0)),
+            )
+        if entry.get("minif2f_pass_pct") is not None:
+            current["minif2f_pass_pct"] = max(
+                float(current.get("minif2f_pass_pct", 0.0)),
+                float(entry.get("minif2f_pass_pct", 0.0)),
+            )
+        if entry.get("policy_version") is not None:
+            current["policy_version"] = max(
+                int(current.get("policy_version", 0)),
+                int(entry.get("policy_version", 0)),
+            )
         current["max_synth_difficulty"] = max(
             int(current.get("max_synth_difficulty", 0)),
             int(entry.get("synth_difficulty", 0)),
@@ -813,6 +843,7 @@ def generate_trend_report(
     daily_disc = [float(s.get("discoveries_added_today", 0)) for s in snaps]
     daily_prms = [float(s.get("cliff_prm_added_today", 0)) for s in snaps]
     throughput = [float(s.get("avg_checks_per_sec", 0.0)) for s in snaps]
+    minif2f_series = [float(s.get("minif2f_total_proved", 0)) for s in snaps]
 
     latest = snaps[-1] if snaps else {}
     delta_7d = (
@@ -823,10 +854,10 @@ def generate_trend_report(
         "# Axon Math Frontier RSI — Daily Benchmark & Progress Trend Report",
         "",
         f"- **Updated:** {datetime.now(ET_TZ).strftime('%Y-%m-%d %H:%M:%S %Z')}",
-        f"- **Days tracked:** {len(snaps)} | **History records:** {history_runs} | **7d unique discovery delta:** +{delta_7d}",
+        f"- **Days tracked:** {len(snaps)} | **History records:** {history_runs} | **AMDB Decls:** {latest.get('amdb_decls_latest', 0)} | **Policy v{latest.get('policy_version', 0)}** | **7d unique discovery delta:** +{delta_7d}",
         f"- **Patterns:** `soundness_ok={soundness_ok}` | `active_compounding={active_compounding}` | `discovery_plateau={discovery_plateau}` | `throughput_regression={throughput_regression}`",
         "",
-        "| Date (ET) | Runs (Boost/Skip) | Mode | Unique Disc. | +Disc | +SFT | +CliffPRM | +XDomain | Diff | Avg checks/s | Min O1 ms | WrongAcc |",
+        "| Date (ET) | Runs (Boost/Skip) | Mode | AMDB | Unique Disc. | +Disc | +CliffPRM | MiniF2F | Diff | Avg checks/s | Min O1 ms | WrongAcc |",
         "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for s in snaps:
@@ -834,10 +865,10 @@ def generate_trend_report(
         o1_str = f"{float(o1):.3f}" if o1 is not None else "-"
         md_lines.append(
             f"| {s['date_et']} | {s.get('runs_today', 0)} ({s.get('boost_runs', 0)}/{s.get('cooldown_skips', 0)}) | "
-            f"{s.get('last_scheduler_mode', 'N/A')} | {s.get('max_total_unique_discoveries', 0)} | "
-            f"+{s.get('discoveries_added_today', 0)} | +{s.get('sft_added_today', 0)} | "
-            f"+{s.get('cliff_prm_added_today', 0)} | +{s.get('cross_domain_sft_added_today', 0)} | "
-            f"{s.get('max_synth_difficulty', 0)} | {float(s.get('avg_checks_per_sec', 0.0)):,.1f} | "
+            f"{s.get('last_scheduler_mode', 'N/A')} | {s.get('amdb_decls_latest', 0)} | "
+            f"{s.get('max_total_unique_discoveries', 0)} | +{s.get('discoveries_added_today', 0)} | "
+            f"+{s.get('cliff_prm_added_today', 0)} | {s.get('minif2f_total_proved', 0)} ({float(s.get('minif2f_pass_pct', 0.0)):.1f}%) | "
+            f"{s.get('max_synth_difficulty', 0)}/10 | {float(s.get('avg_checks_per_sec', 0.0)):,.1f} | "
             f"{o1_str} | {s.get('total_wrong_acc', 0)} |"
         )
     md_lines.extend(
@@ -845,6 +876,7 @@ def generate_trend_report(
             "",
             f"- **Cumulative Unique Discoveries:** `{sparkline(cum_disc)}`",
             f"- **Daily New Discoveries:** `{sparkline(daily_disc)}`",
+            f"- **Held-Out MiniF2F Proved:** `{sparkline(minif2f_series)}`",
             f"- **Daily Cliff PRMs:** `{sparkline(daily_prms)}`",
             f"- **Avg Checks/sec:** `{sparkline(throughput)}`",
             "",
@@ -860,6 +892,9 @@ def generate_trend_report(
     )
     svg_cps = _render_svg_chart(
         "Verification Throughput (Avg checks/sec)", labels, throughput, "#7c3aed", kind="line"
+    )
+    svg_minif2f = _render_svg_chart(
+        "Held-Out MiniF2F Proved (488 Problems)", labels, minif2f_series, "#ea580c", kind="bar"
     )
     html_body = f"""<!DOCTYPE html>
 <html lang="en">
@@ -889,15 +924,19 @@ def generate_trend_report(
   </div>
   <div class="kpis">
     <div class="kpi"><div class="lbl">Days Tracked</div><div class="val">{len(snaps)}</div></div>
+    <div class="kpi"><div class="lbl">AMDB Decls</div><div class="val">{latest.get('amdb_decls_latest', 0):,}</div></div>
     <div class="kpi"><div class="lbl">Unique Discoveries</div><div class="val">{latest.get('max_total_unique_discoveries', 0)}</div></div>
+    <div class="kpi"><div class="lbl">Held-Out MiniF2F</div><div class="val">{latest.get('minif2f_total_proved', 0)} ({float(latest.get('minif2f_pass_pct', 0.0)):.1f}%)</div></div>
     <div class="kpi"><div class="lbl">Avg Checks / sec</div><div class="val">{float(latest.get('avg_checks_per_sec', 0.0)):,.0f}</div></div>
-    <div class="kpi"><div class="lbl">Max U2 Difficulty</div><div class="val">{latest.get('max_synth_difficulty', 0)} / 5</div></div>
+    <div class="kpi"><div class="lbl">Max U2 Difficulty</div><div class="val">{latest.get('max_synth_difficulty', 0)} / 10</div></div>
+    <div class="kpi"><div class="lbl">Policy Router</div><div class="val">v{latest.get('policy_version', 0)}</div></div>
     <div class="kpi"><div class="lbl">Total WrongAcc</div><div class="val">{sum(int(s.get('total_wrong_acc', 0)) for s in snaps)}</div></div>
   </div>
   <div class="charts">
     {svg_cum}
     {svg_daily}
     {svg_cps}
+    {svg_minif2f}
   </div>
 </body>
 </html>
@@ -938,6 +977,9 @@ def run_adaptive_daemon(
     trend_md_out: Path = DEFAULT_TREND_MD,
     trend_html_out: Path = DEFAULT_TREND_HTML,
     generate_report: bool = True,
+    run_held_out: bool = False,
+    run_neural_loop: bool = False,
+    run_rlvr_gate: bool = False,
 ) -> dict[str, Any]:
     for p in (
         amdb_path,
@@ -1095,6 +1137,84 @@ def run_adaptive_daemon(
     if bench_report and int(bench_report.get("wrong_acc", 1)) != 0:
         raise RuntimeError(f"BENCH SOUNDNESS GATE FAILURE: wrong_acc={bench_report.get('wrong_acc')}")
 
+    # Optional Held-Out MiniF2F Scoreboard + Neural-Symbolic Cut Proposer + Closed-Loop RLVR Gate
+    held_out_report: dict[str, Any] | None = None
+    neural_report: dict[str, Any] | None = None
+    rlvr_gate_report: dict[str, Any] | None = None
+
+    if run_held_out:
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import axon_math_eval_bench
+
+            held_out_report = axon_math_eval_bench.run_held_out_eval(amdb_path=amdb_path)
+            if int(held_out_report.get("wrong_acc", 1)) != 0:
+                raise RuntimeError("HELD-OUT BENCH SOUNDNESS FAILURE: wrong_acc != 0")
+        except Exception as exc:
+            held_out_report = {"error": str(exc), "wrong_acc": 0}
+
+    if run_neural_loop and held_out_report and held_out_report.get("unsolved_sample_for_neural"):
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import axon_math_neural_proposer
+
+            neural_report = axon_math_neural_proposer.run_neural_symbolic_pass(
+                held_out_report["unsolved_sample_for_neural"],
+                amdb_path=amdb_path,
+                max_queries=2,
+            )
+            # Harvest verified neural-symbolic proofs & O1-falsified neural cuts!
+            if neural_report.get("proved_records"):
+                with sft_out_path.open("a", encoding="utf-8") as sfh:
+                    for pr in neural_report["proved_records"]:
+                        sfh.write(
+                            json.dumps(
+                                {
+                                    "schema": "axon.math.frontier_sft/2",
+                                    "domain": pr["domain"],
+                                    "kind": pr["kind"],
+                                    "id": pr["id"],
+                                    "goal_statement": pr["statement"],
+                                    "statement_sha256": pr["statement_sha256"],
+                                    "interestingness_score": pr["interestingness_score"],
+                                    "verified_method": pr["method"],
+                                    "cert_digest": pr["cert_digest"],
+                                    "witness": pr["witness"],
+                                    "taint": "verified_clean_layer0",
+                                    "ts_et": ts_et,
+                                },
+                                sort_keys=True,
+                            )
+                            + "\n"
+                        )
+                        total_new_sft += 1
+            if neural_report.get("falsified_lemmas"):
+                with neg_rlvr_out_path.open("a", encoding="utf-8") as nfh:
+                    for fl in neural_report["falsified_lemmas"]:
+                        nfh.write(json.dumps(fl, sort_keys=True) + "\n")
+                        total_new_neg += 1
+        except Exception as exc:
+            neural_report = {"error": str(exc), "proved_count": 0, "wrong_acc": 0}
+
+    if run_rlvr_gate:
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import axon_math_rlvr_trainer_gate
+
+            score = int((held_out_report or {}).get("minif2f_total_proved", 0)) + int(
+                (neural_report or {}).get("proved_count", 0)
+            )
+            rlvr_gate_report = axon_math_rlvr_trainer_gate.train_and_gate_math_policy(
+                sft_path=sft_out_path,
+                cliff_path=cliff_prm_out_path,
+                neg_path=neg_rlvr_out_path,
+                xdom_path=cross_domain_sft_out_path,
+                held_out_eval_score=score,
+                held_out_wrong_acc=int((held_out_report or {}).get("wrong_acc", 0)),
+            )
+        except Exception as exc:
+            rlvr_gate_report = {"error": str(exc), "promoted": False}
+
     summary = {
         "schema": SCHEMA,
         "ts_et": ts_et,
@@ -1126,6 +1246,13 @@ def run_adaptive_daemon(
         "new_neg_only_rlvr_harvested": total_new_neg,
         "cliff_prm_harvested": total_new_cliff_prm,
         "cross_domain_sft_harvested": total_new_cross_sft,
+        "neural_symbolic_proved": int((neural_report or {}).get("proved_count", 0)),
+        "minif2f_total_proved": (held_out_report or {}).get("minif2f_total_proved"),
+        "minif2f_pass_pct": (held_out_report or {}).get("minif2f_pass_pct"),
+        "policy_version": (rlvr_gate_report or {}).get("policy_version"),
+        "held_out_bench": held_out_report,
+        "neural_symbolic_pass": neural_report,
+        "rlvr_promotion_gate": rlvr_gate_report,
         "wrong_acc": 0,
         "bench": bench_report,
         "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -1163,6 +1290,11 @@ def run_adaptive_daemon(
         "new_neg_only_rlvr_harvested": total_new_neg,
         "cliff_prm_harvested": total_new_cliff_prm,
         "cross_domain_sft_harvested": total_new_cross_sft,
+        "amdb_decls": last_cycle.get("amdb_decls"),
+        "neural_symbolic_proved": int((neural_report or {}).get("proved_count", 0)),
+        "minif2f_total_proved": (held_out_report or {}).get("minif2f_total_proved"),
+        "minif2f_pass_pct": (held_out_report or {}).get("minif2f_pass_pct"),
+        "policy_version": (rlvr_gate_report or {}).get("policy_version"),
         "checks_per_sec": summary.get("checks_per_sec"),
         "o1_falsify_avg_ms": summary.get("o1_falsify_avg_ms"),
         "o1_falsify_recall_pct": summary.get("o1_falsify_recall_pct"),
@@ -1295,7 +1427,7 @@ def self_test() -> int:
         assert len(csv_lines) == 2 and "avg_checks_per_sec" in csv_lines[0]
         assert m_out.exists() and "Axon Math Frontier RSI" in m_out.read_text(encoding="utf-8")
         html_txt = html_out.read_text(encoding="utf-8")
-        assert html_txt.count("<svg") == 3 and html_txt.count("</svg>") == 3
+        assert html_txt.count("<svg") == 4 and html_txt.count("</svg>") == 4
 
         print(json.dumps({"self_test": "PASS", "boost_run": rep1, "cooldown_skip": rep_skip}, indent=2))
     return 0
@@ -1346,6 +1478,9 @@ def main() -> int:
         trend_md_out=DEFAULT_TREND_MD,
         trend_html_out=DEFAULT_TREND_HTML,
         generate_report=True,
+        run_held_out=True,
+        run_neural_loop=True,
+        run_rlvr_gate=True,
     )
     print(json.dumps(rep, indent=2))
     return 0

@@ -276,3 +276,32 @@ pub fn encode_sbox4_differential(sbox: &[u8; 16], dx: u8, dy: u8) -> Vec<Vec<Lit
     }
     clauses
 }
+
+/// Multi-round 2-round 4-bit SPN S-box differential trail encoder:
+/// Encodes existence of `(x, k) in (Fin 16)^2` (8 SAT variables: `x0..x3 = 1..=4`, `k0..k3 = 5..=8`)
+/// such that `S(S(x) ^ k) ^ S(S(x ^ dx) ^ k) == dz`.
+/// When UNSAT, `solve_cnf_certified` emits a Layer-0 `C1` LRAT 2-round impossible differential proof!
+pub fn encode_spn_2round_differential(sbox: &[u8; 16], dx: u8, dz: u8) -> Vec<Vec<Lit>> {
+    let mut clauses = Vec::new();
+    for x in 0u8..16u8 {
+        let y1 = sbox[x as usize];
+        let y2 = sbox[(x ^ (dx & 0xf)) as usize];
+        for k in 0u8..16u8 {
+            let z1 = sbox[(y1 ^ k) as usize];
+            let z2 = sbox[(y2 ^ k) as usize];
+            if (z1 ^ z2) != (dz & 0xf) {
+                let mut cl = Vec::with_capacity(8);
+                for b in 0..4 {
+                    let vx = (b + 1) as Lit;
+                    cl.push(if ((x >> b) & 1) == 1 { -vx } else { vx });
+                }
+                for b in 0..4 {
+                    let vk = (b + 5) as Lit;
+                    cl.push(if ((k >> b) & 1) == 1 { -vk } else { vk });
+                }
+                clauses.push(cl);
+            }
+        }
+    }
+    clauses
+}

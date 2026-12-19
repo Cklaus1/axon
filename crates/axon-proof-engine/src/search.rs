@@ -24,12 +24,13 @@ pub enum SearchVerdict {
     Unsolved,
 }
 
-/// Four orthogonal proof search perspectives (`U3`: MPS-Prover `2505.10962`).
+/// Five orthogonal proof search perspectives (`U3`: MPS-Prover `2505.10962` + `O5`/`O6`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum SearchPerspective {
-    DirectNorm,       // Rfl, Exact, NormNum, Simp (e-graph)
+    DirectNorm,       // Rfl, Exact, NormNum, Simp/Rw (e-graph + O6c subst)
     AlgebraicRing,    // Ring / O4 polynomial cofactor C3
-    InequalitySos,    // Positivity, Linarith, Nlinarith / O2 exact Q SOS-Farkas C2
+    InequalitySos,    // Positivity, Linarith, Nlinarith / O2 exact Q SOS-Farkas C2 + O5 Real Analysis
+    NumberTheory,     // Omega / O6 Modular Obstruction + Bounded Finite-Domain Decide
     PropositionalSat, // TautoDecide / O3 CDCL SAT C1 LRAT
 }
 
@@ -48,6 +49,7 @@ impl SearchPerspective {
                 TacticKind::Linarith,
                 TacticKind::Nlinarith,
             ],
+            SearchPerspective::NumberTheory => &[TacticKind::Omega],
             SearchPerspective::PropositionalSat => &[TacticKind::TautoDecide],
         }
     }
@@ -56,7 +58,8 @@ impl SearchPerspective {
         match self {
             SearchPerspective::DirectNorm => "MPS:DirectNorm",
             SearchPerspective::AlgebraicRing => "MPS:AlgebraicRing(C3)",
-            SearchPerspective::InequalitySos => "MPS:InequalitySos(C2)",
+            SearchPerspective::InequalitySos => "MPS:InequalitySos(C2/O5)",
+            SearchPerspective::NumberTheory => "MPS:NumberTheory(O6)",
             SearchPerspective::PropositionalSat => "MPS:PropositionalSat(C1)",
         }
     }
@@ -399,24 +402,34 @@ impl ProofSession {
 }
 
 /// Heuristic perspective ordering (MPS-Prover): try the highest-prior perspective first while keeping
-/// all 4 perspectives available so multi-perspective fallback never misses a proof!
-fn order_perspectives_for_goal(goal: &MathPred) -> [SearchPerspective; 4] {
+/// all 5 perspectives available so multi-perspective fallback never misses a proof!
+fn order_perspectives_for_goal(goal: &MathPred) -> [SearchPerspective; 5] {
     match goal {
         MathPred::Ge(_, _) | MathPred::Le(_, _) | MathPred::Gt(_, _) | MathPred::Lt(_, _) => [
             SearchPerspective::DirectNorm,
             SearchPerspective::InequalitySos,
+            SearchPerspective::NumberTheory,
             SearchPerspective::AlgebraicRing,
             SearchPerspective::PropositionalSat,
         ],
         MathPred::Eq(_, _) => [
             SearchPerspective::DirectNorm,
             SearchPerspective::AlgebraicRing,
+            SearchPerspective::NumberTheory,
             SearchPerspective::InequalitySos,
             SearchPerspective::PropositionalSat,
+        ],
+        MathPred::Ne(_, _) => [
+            SearchPerspective::DirectNorm,
+            SearchPerspective::NumberTheory,
+            SearchPerspective::PropositionalSat,
+            SearchPerspective::InequalitySos,
+            SearchPerspective::AlgebraicRing,
         ],
         _ => [
             SearchPerspective::DirectNorm,
             SearchPerspective::PropositionalSat,
+            SearchPerspective::NumberTheory,
             SearchPerspective::InequalitySos,
             SearchPerspective::AlgebraicRing,
         ],

@@ -30,6 +30,16 @@ pub enum MathExpr {
     Pow(Box<MathExpr>, u32),
     Abs(Box<MathExpr>),
     Sqrt(Box<MathExpr>),
+    Exp(Box<MathExpr>),
+    Ln(Box<MathExpr>),
+    Sin(Box<MathExpr>),
+    Cos(Box<MathExpr>),
+    SumRange {
+        var: String,
+        lo: i64,
+        hi: i64,
+        body: Box<MathExpr>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,8 +102,24 @@ impl MathExpr {
                     out.push(v.clone());
                 }
             }
-            MathExpr::Neg(a) | MathExpr::Abs(a) | MathExpr::Sqrt(a) | MathExpr::Pow(a, _) => {
+            MathExpr::Neg(a)
+            | MathExpr::Abs(a)
+            | MathExpr::Sqrt(a)
+            | MathExpr::Exp(a)
+            | MathExpr::Ln(a)
+            | MathExpr::Sin(a)
+            | MathExpr::Cos(a)
+            | MathExpr::Pow(a, _) => {
                 a.vars(out);
+            }
+            MathExpr::SumRange { var, body, .. } => {
+                let mut inner = Vec::new();
+                body.vars(&mut inner);
+                for v in inner {
+                    if v != *var && !out.contains(&v) {
+                        out.push(v);
+                    }
+                }
             }
             MathExpr::Add(a, b)
             | MathExpr::Sub(a, b)
@@ -137,7 +163,24 @@ impl MathExpr {
                 }
                 Some(acc)
             }
-            MathExpr::Mod(_, _) | MathExpr::Abs(_) | MathExpr::Sqrt(_) => None,
+            MathExpr::SumRange { var, lo, hi, body } => {
+                if *hi < *lo || (hi - lo) > 128 {
+                    return None;
+                }
+                let mut acc = Poly::from_i64(0);
+                for k in *lo..=*hi {
+                    let inst = body.substitute(var, &MathExpr::IntLit(k));
+                    acc = acc.add(&inst.to_poly(var_idx)?);
+                }
+                Some(acc)
+            }
+            MathExpr::Mod(_, _)
+            | MathExpr::Abs(_)
+            | MathExpr::Sqrt(_)
+            | MathExpr::Exp(_)
+            | MathExpr::Ln(_)
+            | MathExpr::Sin(_)
+            | MathExpr::Cos(_) => None,
         }
     }
 
@@ -179,6 +222,28 @@ impl MathExpr {
                 }
                 x.max(0.0).sqrt()
             }
+            MathExpr::Exp(a) => a.eval_f64(env)?.exp(),
+            MathExpr::Ln(a) => {
+                let x = a.eval_f64(env)?;
+                if x <= 0.0 {
+                    return None;
+                }
+                x.ln()
+            }
+            MathExpr::Sin(a) => a.eval_f64(env)?.sin(),
+            MathExpr::Cos(a) => a.eval_f64(env)?.cos(),
+            MathExpr::SumRange { var, lo, hi, body } => {
+                if *hi < *lo || (hi - lo) > 1024 {
+                    return None;
+                }
+                let mut sub = env.clone();
+                let mut acc = 0.0f64;
+                for k in *lo..=*hi {
+                    sub.insert(var.clone(), k as f64);
+                    acc += body.eval_f64(&sub)?;
+                }
+                acc
+            }
         };
         if v.is_finite() { Some(v) } else { None }
     }
@@ -206,7 +271,71 @@ impl MathExpr {
                 let x = a.eval_exact(env)?;
                 Some(if x.is_neg() { -x } else { x })
             }
-            MathExpr::Mod(_, _) | MathExpr::Sqrt(_) => None,
+            MathExpr::Mod(a, b) => {
+                let va = a.eval_exact(env)?;
+                let vb = b.eval_exact(env)?;
+                if va.den().to_u64() != Some(1) || vb.den().to_u64() != Some(1) {
+                    return None;
+                }
+                let sa = va.num().to_i64()? as i128;
+                let sb = vb.num().to_i64()? as i128;
+                if sb == 0 {
+                    return None;
+                }
+                let rem = sa.rem_euclid(sb.abs());
+                Some(BigRat::from_i64(rem as i64))
+            }
+            MathExpr::SumRange { var, lo, hi, body } => {
+                if *hi < *lo || (hi - lo) > 1024 {
+                    return None;
+                }
+                let mut sub = env.clone();
+                let mut acc = BigRat::zero();
+                for k in *lo..=*hi {
+                    sub.insert(var.clone(), BigRat::from_i64(k));
+                    acc = acc + body.eval_exact(&sub)?;
+                }
+                Some(acc)
+            }
+            MathExpr::Sqrt(_)
+            | MathExpr::Exp(_)
+            | MathExpr::Ln(_)
+            | MathExpr::Sin(_)
+            | MathExpr::Cos(_) => None,
+        }
+    }
+
+    pub fn substitute(&self, var: &str, repl: &MathExpr) -> MathExpr {
+        match self {
+            MathExpr::Var(v) if v == var => repl.clone(),
+            MathExpr::Var(_) | MathExpr::IntLit(_) | MathExpr::RatLit(_, _) => self.clone(),
+            MathExpr::Neg(a) => MathExpr::Neg(Box::new(a.substitute(var, repl))),
+            MathExpr::Add(a, b) => MathExpr::add(a.substitute(var, repl), b.substitute(var, repl)),
+            MathExpr::Sub(a, b) => MathExpr::sub(a.substitute(var, repl), b.substitute(var, repl)),
+            MathExpr::Mul(a, b) => MathExpr::mul(a.substitute(var, repl), b.substitute(var, repl)),
+            MathExpr::Div(a, b) => MathExpr::div(a.substitute(var, repl), b.substitute(var, repl)),
+            MathExpr::Mod(a, b) => {
+                MathExpr::Mod(Box::new(a.substitute(var, repl)), Box::new(b.substitute(var, repl)))
+            }
+            MathExpr::Pow(a, e) => MathExpr::pow(a.substitute(var, repl), *e),
+            MathExpr::Abs(a) => MathExpr::Abs(Box::new(a.substitute(var, repl))),
+            MathExpr::Sqrt(a) => MathExpr::Sqrt(Box::new(a.substitute(var, repl))),
+            MathExpr::Exp(a) => MathExpr::Exp(Box::new(a.substitute(var, repl))),
+            MathExpr::Ln(a) => MathExpr::Ln(Box::new(a.substitute(var, repl))),
+            MathExpr::Sin(a) => MathExpr::Sin(Box::new(a.substitute(var, repl))),
+            MathExpr::Cos(a) => MathExpr::Cos(Box::new(a.substitute(var, repl))),
+            MathExpr::SumRange { var: bvar, lo, hi, body } => {
+                if bvar == var {
+                    self.clone()
+                } else {
+                    MathExpr::SumRange {
+                        var: bvar.clone(),
+                        lo: *lo,
+                        hi: *hi,
+                        body: Box::new(body.substitute(var, repl)),
+                    }
+                }
+            }
         }
     }
 
@@ -224,6 +353,13 @@ impl MathExpr {
             MathExpr::Pow(a, e) => format!("({} ^ {e})", a.format_lean()),
             MathExpr::Abs(a) => format!("|{}|", a.format_lean()),
             MathExpr::Sqrt(a) => format!("Real.sqrt ({})", a.format_lean()),
+            MathExpr::Exp(a) => format!("Real.exp ({})", a.format_lean()),
+            MathExpr::Ln(a) => format!("Real.log ({})", a.format_lean()),
+            MathExpr::Sin(a) => format!("Real.sin ({})", a.format_lean()),
+            MathExpr::Cos(a) => format!("Real.cos ({})", a.format_lean()),
+            MathExpr::SumRange { var, lo, hi, body } => {
+                format!("(∑ {var} ∈ Finset.Icc {lo} {hi}, {})", body.format_lean())
+            }
         }
     }
 }
@@ -293,6 +429,30 @@ impl MathPred {
         }
     }
 
+    pub fn substitute(&self, var: &str, repl: &MathExpr) -> MathPred {
+        match self {
+            MathPred::True => MathPred::True,
+            MathPred::False => MathPred::False,
+            MathPred::Eq(a, b) => MathPred::Eq(a.substitute(var, repl), b.substitute(var, repl)),
+            MathPred::Ne(a, b) => MathPred::Ne(a.substitute(var, repl), b.substitute(var, repl)),
+            MathPred::Le(a, b) => MathPred::Le(a.substitute(var, repl), b.substitute(var, repl)),
+            MathPred::Lt(a, b) => MathPred::Lt(a.substitute(var, repl), b.substitute(var, repl)),
+            MathPred::Ge(a, b) => MathPred::Ge(a.substitute(var, repl), b.substitute(var, repl)),
+            MathPred::Gt(a, b) => MathPred::Gt(a.substitute(var, repl), b.substitute(var, repl)),
+            MathPred::And(p, q) => {
+                MathPred::And(Box::new(p.substitute(var, repl)), Box::new(q.substitute(var, repl)))
+            }
+            MathPred::Or(p, q) => {
+                MathPred::Or(Box::new(p.substitute(var, repl)), Box::new(q.substitute(var, repl)))
+            }
+            MathPred::Not(p) => MathPred::Not(Box::new(p.substitute(var, repl))),
+            MathPred::Implies(p, q) => MathPred::Implies(
+                Box::new(p.substitute(var, repl)),
+                Box::new(q.substitute(var, repl)),
+            ),
+        }
+    }
+
     pub fn format_lean(&self) -> String {
         match self {
             MathPred::True => "True".into(),
@@ -327,6 +487,7 @@ enum Tok {
     Caret,
     LParen,
     RParen,
+    Comma,
     Eq,
     Ne,
     Le,
@@ -357,6 +518,7 @@ fn tokenize(input: &str) -> Result<Vec<Tok>, String> {
             '^' => { out.push(Tok::Caret); i += 1; }
             '(' => { out.push(Tok::LParen); i += 1; }
             ')' => { out.push(Tok::RParen); i += 1; }
+            ',' => { out.push(Tok::Comma); i += 1; }
             '≤' => { out.push(Tok::Le); i += 1; }
             '≥' => { out.push(Tok::Ge); i += 1; }
             '≠' => { out.push(Tok::Ne); i += 1; }
@@ -593,19 +755,65 @@ impl Parser {
         match self.bump() {
             Some(Tok::Int(n)) => Ok(MathExpr::IntLit(n)),
             Some(Tok::Ident(name)) => {
-                if (name == "sqrt" || name == "Real.sqrt" || name == "abs")
-                    && self.peek() == Some(&Tok::LParen)
+                if matches!(
+                    name.as_str(),
+                    "sqrt"
+                        | "Real.sqrt"
+                        | "abs"
+                        | "exp"
+                        | "Real.exp"
+                        | "ln"
+                        | "log"
+                        | "Real.log"
+                        | "sin"
+                        | "Real.sin"
+                        | "cos"
+                        | "Real.cos"
+                ) && self.peek() == Some(&Tok::LParen)
                 {
                     self.bump();
                     let inner = self.parse_expr()?;
                     if self.bump() != Some(Tok::RParen) {
                         return Err("expected ')'".into());
                     }
-                    if name == "abs" {
-                        Ok(MathExpr::Abs(Box::new(inner)))
-                    } else {
-                        Ok(MathExpr::Sqrt(Box::new(inner)))
+                    match name.as_str() {
+                        "abs" => Ok(MathExpr::Abs(Box::new(inner))),
+                        "sqrt" | "Real.sqrt" => Ok(MathExpr::Sqrt(Box::new(inner))),
+                        "exp" | "Real.exp" => Ok(MathExpr::Exp(Box::new(inner))),
+                        "ln" | "log" | "Real.log" => Ok(MathExpr::Ln(Box::new(inner))),
+                        "sin" | "Real.sin" => Ok(MathExpr::Sin(Box::new(inner))),
+                        "cos" | "Real.cos" => Ok(MathExpr::Cos(Box::new(inner))),
+                        _ => unreachable!(),
                     }
+                } else if name == "sum_range" && self.peek() == Some(&Tok::LParen) {
+                    // sum_range(var, lo, hi, body)
+                    self.bump();
+                    let var = match self.bump() {
+                        Some(Tok::Ident(v)) => v,
+                        other => return Err(format!("sum_range var expected, got {other:?}")),
+                    };
+                    if self.bump() != Some(Tok::Comma) {
+                        return Err("expected ',' after sum_range var".into());
+                    }
+                    let lo = match self.bump() {
+                        Some(Tok::Int(n)) => n,
+                        other => return Err(format!("sum_range lo expected, got {other:?}")),
+                    };
+                    if self.bump() != Some(Tok::Comma) {
+                        return Err("expected ',' after sum_range lo".into());
+                    }
+                    let hi = match self.bump() {
+                        Some(Tok::Int(n)) => n,
+                        other => return Err(format!("sum_range hi expected, got {other:?}")),
+                    };
+                    if self.bump() != Some(Tok::Comma) {
+                        return Err("expected ',' after sum_range hi".into());
+                    }
+                    let body = self.parse_expr()?;
+                    if self.bump() != Some(Tok::RParen) {
+                        return Err("expected ')' after sum_range body".into());
+                    }
+                    Ok(MathExpr::SumRange { var, lo, hi, body: Box::new(body) })
                 } else {
                     Ok(MathExpr::Var(name))
                 }

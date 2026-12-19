@@ -36,18 +36,18 @@ impl SplitMix64 {
     }
 }
 
-/// Synthesize `count` diverse frontier conjectures for `cycle_seed` at `difficulty_level` (`1..=5`).
+/// Synthesize `count` diverse frontier conjectures for `cycle_seed` at `difficulty_level` (`1..=10`).
 pub fn synthesize_frontier_conjectures(
     cycle_seed: u64,
     difficulty_level: u8,
     count: usize,
 ) -> Vec<Conjecture> {
     let mut rng = SplitMix64(cycle_seed ^ 0x5A17_F00D_D15C_07E5);
-    let diff = difficulty_level.clamp(1, 5);
+    let diff = difficulty_level.clamp(1, 10);
     let mut out = Vec::with_capacity(count);
 
     for idx in 0..count {
-        let template = idx % 6;
+        let template = if diff >= 6 { idx % 9 } else { idx % 6 };
         let a = rng.range(1, (diff as i64) * 3 + 2);
         let b = rng.range(1, (diff as i64) * 3 + 2);
         let c = rng.range(1, (diff as i64) * 2 + 2);
@@ -144,7 +144,7 @@ pub fn synthesize_frontier_conjectures(
                 }
             }
             // 5. Higher-degree quartic SOS (degree-4 frontier family)
-            _ => {
+            5 => {
                 let k = a + 1;
                 let k2 = k * k;
                 let two_k = 2 * k;
@@ -157,20 +157,62 @@ pub fn synthesize_frontier_conjectures(
                     description: format!("U2 quartic SOS u^4 + {k2} v^4 >= {two_k} u^2 v^2"),
                 }
             }
+            // 6. Level 6+: O6 Diophantine modular obstruction family (4*x^3 - 7*y^3 != 7*q + 1)
+            6 => {
+                let target_c = 7 * (a * 17 + b) + 1; // 4*x^3 in {0,3,4} mod 7 -> never == 1 mod 7!
+                Conjecture {
+                    name: format!("synth.u2.diophantine_mod7_s{cycle_seed}_i{idx}_c{target_c}"),
+                    domain: "frontier_math".into(),
+                    vars: vec![("x".into(), VarDomain::Int), ("y".into(), VarDomain::Int)],
+                    hypotheses: vec![],
+                    goal: parse_pred(&format!("4 * x^3 - 7 * y^3 != {target_c}")).unwrap(),
+                    description: format!("U2 Level-6+ Diophantine mod-7 obstruction: 4x^3 - 7y^3 != {target_c}"),
+                }
+            }
+            // 7. Level 7+: O5 Certified Real Analysis transcendental bound (AI softmax/KL family)
+            7 => {
+                let hi = (a % 4) + 1;
+                Conjecture {
+                    name: format!("synth.u2.analysis_exp_bound_s{cycle_seed}_i{idx}_h{hi}"),
+                    domain: "ai_arch".into(),
+                    vars: vec![("x".into(), VarDomain::NonNegReal)],
+                    hypotheses: vec![parse_pred(&format!("x <= {hi}")).unwrap()],
+                    goal: parse_pred("exp(x) >= 1 + x").unwrap(),
+                    description: format!("U2 Level-7+ O5 real-analysis convexity bound exp(x) >= 1 + x on [0,{hi}]"),
+                }
+            }
+            // 8. Level 8+: Symmetric ideal substitution & ArchEvolve/LoopGate exact identity
+            _ => {
+                let s_val = a + b;
+                let p_val = a * b;
+                let sq_sum = a * a + b * b;
+                Conjecture {
+                    name: format!("synth.u2.sym_subst_s{cycle_seed}_i{idx}_a{a}_b{b}"),
+                    domain: "ai_arch".into(),
+                    vars: vec![("u".into(), VarDomain::Real), ("v".into(), VarDomain::Real)],
+                    hypotheses: vec![
+                        parse_pred(&format!("u == {a}")).unwrap(),
+                        parse_pred(&format!("v == {b}")).unwrap(),
+                    ],
+                    goal: parse_pred(&format!("u^2 + v^2 + u * v == {}", sq_sum + p_val)).unwrap(),
+                    description: format!("U2 Level-8+ algebraic subst identity (sum={s_val}, prod={p_val})"),
+                }
+            }
         };
         out.push(conj);
     }
     out
 }
 
-/// Adjust difficulty level based on Absolute-Zero / SwS learnability sweet spot (`[0.25, 0.75]`).
+/// Adjust difficulty level based on Absolute-Zero / SwS learnability sweet spot (`[0.25, 0.75]`),
+/// now spanning `1..=10` (algebraic -> Diophantine -> real analysis -> multi-round crypto)!
 pub fn calibrate_next_difficulty(cur_level: u8, proved: usize, total: usize) -> (f64, u8) {
     if total == 0 {
         return (0.0, cur_level);
     }
     let rate = (proved as f64) / (total as f64);
     let next = if rate > 0.75 {
-        (cur_level + 1).min(5)
+        (cur_level + 1).min(10)
     } else if rate < 0.25 {
         cur_level.saturating_sub(1).max(1)
     } else {

@@ -4,7 +4,11 @@
 //! or structured machine-readable `ProofFixHint`s for 1-shot AI repair.
 
 use crate::ast_math::{Conjecture, MathExpr, MathPred, VarDomain};
+use crate::oracle_analysis::prove_interval_inequality;
 use crate::oracle_cas::prove_poly_ideal;
+use crate::oracle_number::{
+    prove_bounded_nat_decide, prove_diophantine_mod_obstruction, try_equality_subst_and_simplify,
+};
 use crate::oracle_sat::{solve_cnf_certified, SatOutcome};
 use crate::oracle_sos::prove_sos_or_farkas;
 use axon_proof_kernel::{BigRat, CertCheckReceipt, Poly};
@@ -195,7 +199,9 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
         }
         TacticKind::NormNum => {
             let empty = BTreeMap::new();
-            let ok = conj.vars.is_empty() && conj.goal.eval_exact(&empty) == Some(true);
+            let mut goal_vars = Vec::new();
+            conj.goal.vars(&mut goal_vars);
+            let ok = goal_vars.is_empty() && conj.goal.eval_exact(&empty) == Some(true);
             TacticOutcome {
                 proved: ok,
                 tactic_used: TacticKind::NormNum,
@@ -267,12 +273,80 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
                 MathPred::Eq(a, b) => eg.equiv(&a.format_lean(), &b.format_lean()),
                 _ => false,
             };
+            if ok {
+                return TacticOutcome {
+                    proved: true,
+                    tactic_used: tactic,
+                    lean4_tactic_script: "by simp_all".into(),
+                    cert_receipt: None,
+                    detail: "e-graph congruence closure".into(),
+                    fix_hints: vec![],
+                };
+            }
+            // O6c Iterative Algebraic Equality Substitution -> NormNum / Ring / SOS closure!
+            let (simplified, trace) = try_equality_subst_and_simplify(conj);
+            if !trace.is_empty() {
+                let empty = BTreeMap::new();
+                let mut gvars = Vec::new();
+                simplified.goal.vars(&mut gvars);
+                if gvars.is_empty() && simplified.goal.eval_exact(&empty) == Some(true) {
+                    return TacticOutcome {
+                        proved: true,
+                        tactic_used: tactic,
+                        lean4_tactic_script: "by subst_vars; norm_num".into(),
+                        cert_receipt: None,
+                        detail: format!("O6c equality subst ({}) -> exact BigRat", trace.join("; ")),
+                        fix_hints: vec![],
+                    };
+                }
+                let s_var_idx = build_var_map(&simplified);
+                if let MathPred::Eq(a, b) = &simplified.goal {
+                    if let (Some(pa), Some(pb)) = (a.to_poly(&s_var_idx), b.to_poly(&s_var_idx)) {
+                        let diff = pa.sub(&pb);
+                        let eq_gens: Vec<Poly> = simplified
+                            .hypotheses
+                            .iter()
+                            .filter_map(|h| match h {
+                                MathPred::Eq(x, y) => {
+                                    Some(x.to_poly(&s_var_idx)?.sub(&y.to_poly(&s_var_idx)?))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        let res = prove_poly_ideal(&diff, &eq_gens, None);
+                        if res.proved {
+                            return TacticOutcome {
+                                proved: true,
+                                tactic_used: tactic,
+                                lean4_tactic_script: "by subst_vars; ring".into(),
+                                cert_receipt: res.receipt,
+                                detail: format!("O6c equality subst ({}) -> C3 poly ideal", trace.join("; ")),
+                                fix_hints: vec![],
+                            };
+                        }
+                    }
+                }
+                if let Some(target) = simplified.goal.to_nonneg_poly(&s_var_idx) {
+                    let hyps = collect_nonneg_hyps(&simplified, &s_var_idx);
+                    let sos = prove_sos_or_farkas(&target, &hyps);
+                    if sos.proved {
+                        return TacticOutcome {
+                            proved: true,
+                            tactic_used: tactic,
+                            lean4_tactic_script: "by subst_vars; nlinarith".into(),
+                            cert_receipt: sos.receipt,
+                            detail: format!("O6c equality subst ({}) -> C2 ({})", trace.join("; "), sos.method),
+                            fix_hints: vec![],
+                        };
+                    }
+                }
+            }
             TacticOutcome {
-                proved: ok,
+                proved: false,
                 tactic_used: tactic,
                 lean4_tactic_script: "by simp_all".into(),
                 cert_receipt: None,
-                detail: if ok { "e-graph congruence closure".into() } else { "e-graph could not close".into() },
+                detail: "e-graph and equality substitution could not close".into(),
                 fix_hints: vec![],
             }
         }
@@ -304,6 +378,31 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
             }
         }
         TacticKind::Linarith | TacticKind::Omega | TacticKind::Nlinarith => {
+            // O6 Number Theory: Diophantine modular obstruction & bounded finite-domain decide (`Omega`)
+            if matches!(tactic, TacticKind::Omega) {
+                let mo = prove_diophantine_mod_obstruction(conj);
+                if mo.proved {
+                    return TacticOutcome {
+                        proved: true,
+                        tactic_used: TacticKind::Omega,
+                        lean4_tactic_script: "by omega -- O6 modular obstruction".into(),
+                        cert_receipt: mo.receipt,
+                        detail: format!("verified by {} ({})", mo.method, mo.witness.unwrap_or_default()),
+                        fix_hints: vec![],
+                    };
+                }
+                let bd = prove_bounded_nat_decide(conj);
+                if bd.proved {
+                    return TacticOutcome {
+                        proved: true,
+                        tactic_used: TacticKind::Omega,
+                        lean4_tactic_script: "by decide -- O6 bounded finite domain".into(),
+                        cert_receipt: bd.receipt,
+                        detail: format!("verified by {} ({})", bd.method, bd.witness.unwrap_or_default()),
+                        fix_hints: vec![],
+                    };
+                }
+            }
             if let Some(target) = conj.goal.to_nonneg_poly(&var_idx) {
                 let hyps = collect_nonneg_hyps(conj, &var_idx);
                 let sos = prove_sos_or_farkas(&target, &hyps);
@@ -323,15 +422,29 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
                     };
                 }
             }
+            // O5 Real Analysis Certified Outward-Rounded Interval Arithmetic (on `Nlinarith`)!
+            if matches!(tactic, TacticKind::Nlinarith) {
+                let an = prove_interval_inequality(conj, 512);
+                if an.proved {
+                    return TacticOutcome {
+                        proved: true,
+                        tactic_used: TacticKind::Nlinarith,
+                        lean4_tactic_script: "by nlinarith -- O5 certified interval analysis".into(),
+                        cert_receipt: an.receipt,
+                        detail: format!("verified by {} (boxes={})", an.method, an.boxes_checked),
+                        fix_hints: vec![],
+                    };
+                }
+            }
             TacticOutcome {
                 proved: false,
                 tactic_used: tactic,
                 lean4_tactic_script: "by nlinarith".into(),
                 cert_receipt: None,
-                detail: "C2 SOS/Farkas did not close goal".into(),
+                detail: "C2/O5/O6 did not close goal".into(),
                 fix_hints: vec![ProofFixHint::TryOracle {
-                    oracle: "O2:SOS_SDP".into(),
-                    reason: "try higher-degree basis or auxiliary lemma split".into(),
+                    oracle: "O2/O5/O6".into(),
+                    reason: "try auxiliary lemma split or neural blueprint".into(),
                 }],
             }
         }

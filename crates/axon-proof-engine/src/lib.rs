@@ -3,8 +3,10 @@
 pub mod ast_math;
 pub mod domains;
 pub mod extract;
+pub mod oracle_analysis;
 pub mod oracle_cas;
 pub mod oracle_falsify;
+pub mod oracle_number;
 pub mod oracle_sat;
 pub mod oracle_sos;
 pub mod search;
@@ -18,17 +20,23 @@ pub use domains::{
     DiscoveryRecord, RsiCycleReceipt,
 };
 pub use extract::{
-    extract_verified_bounded_add_to_metal, extract_verified_ct_crypto_mask_to_metal,
+    extract_verified_bounded_add_to_metal, extract_verified_chacha_arx_mix_to_metal,
+    extract_verified_ct_crypto_mask_to_metal, extract_verified_ntt_butterfly_to_metal,
     verify_cute_swizzle_theorem, verify_tensorlean_bank_conflict_free, ExtractedMetalBundle,
 };
+pub use oracle_analysis::{eval_interval, prove_interval_inequality, AnalysisProofResult, Interval};
 pub use oracle_cas::{
     bezout_witness, lll_probe_knapsack_weakness, lll_reduce_exact, prove_poly_ideal,
     CofactorProofResult, LllResult,
 };
 pub use oracle_falsify::{falsify_conjecture, FalsifyBudget, FalsifyOutcome};
+pub use oracle_number::{
+    prove_bounded_nat_decide, prove_diophantine_mod_obstruction, try_equality_subst_and_simplify,
+    NumberProofResult,
+};
 pub use oracle_sat::{
     encode_pigeonhole, encode_ramsey_r33, encode_sbox4_differential, encode_sbox5_differential,
-    solve_cnf_certified, SatOutcome, ASCON_SBOX,
+    encode_spn_2round_differential, solve_cnf_certified, SatOutcome, ASCON_SBOX,
 };
 pub use oracle_sos::{exact_rational_ldlt, prove_sos_or_farkas, SosProofResult};
 pub use search::{
@@ -209,7 +217,7 @@ mod tests {
         // DirectNorm failed before InequalitySos succeeded -> contrastive Cliff PRM emitted!
         let prm = rep.cliff_prm.expect("expected contrastive Cliff PRM on perspective switch");
         assert_eq!(prm.first_mistake_perspective, "MPS:DirectNorm");
-        assert_eq!(prm.winning_perspective.as_deref(), Some("MPS:InequalitySos(C2)"));
+        assert_eq!(prm.winning_perspective.as_deref(), Some("MPS:InequalitySos(C2/O5)"));
         assert!(prm.step_reward > 0.0);
 
         // U1 on counterexample:
@@ -261,6 +269,135 @@ mod tests {
         assert!(bundle.constant_time_v15_verified);
         assert!(bundle.byte_proof.passed);
         assert_eq!(bundle.byte_proof.wrong_acc, 0);
+    }
+
+    #[test]
+    fn o5_o6_minif2f_spn2_chacha_ntt_and_motemath_import() {
+        let mut sess = ProofSession::new(build_core_mathdb());
+
+        // 1. O5 Real Analysis: exp(x) >= 1 + x and interval-subdivided exp(x) >= 1 + x / 2 on [0, 2]
+        let exp_c = Conjecture {
+            name: "o5_exp".into(),
+            domain: "ai_arch".into(),
+            vars: vec![("x".into(), VarDomain::Real)],
+            hypotheses: vec![],
+            goal: parse_pred("exp(x) >= 1 + x").unwrap(),
+            description: "exp convexity".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&exp_c, &FalsifyBudget::default()).verdict, SearchVerdict::Proved);
+
+        let exp_iv = Conjecture {
+            name: "o5_interval".into(),
+            domain: "ai_arch".into(),
+            vars: vec![("x".into(), VarDomain::NonNegReal)],
+            hypotheses: vec![parse_pred("x >= 1").unwrap(), parse_pred("x <= 2").unwrap()],
+            goal: parse_pred("exp(x) >= 2 + x / 2").unwrap(),
+            description: "interval certified exp bound".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&exp_iv, &FalsifyBudget::default()).verdict, SearchVerdict::Proved);
+
+        // Soundness check: false exp(x) >= 2 + x must NOT be proved!
+        let exp_bad = Conjecture {
+            name: "o5_bad".into(),
+            domain: "ai_arch".into(),
+            vars: vec![("x".into(), VarDomain::UnitInterval)],
+            hypotheses: vec![],
+            goal: parse_pred("exp(x) >= 2 + x").unwrap(),
+            description: "false exp bound".into(),
+        };
+        assert_eq!(
+            sess.prove_conjecture(&exp_bad, &FalsifyBudget::default()).verdict,
+            SearchVerdict::DisprovedCounterexample
+        );
+
+        // 2. O6 Modular Obstruction (real MiniF2F test #1: 4*x^3 - 7*y^3 != 2003)!
+        let dio = Conjecture {
+            name: "minif2f_cubic".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("x".into(), VarDomain::Int), ("y".into(), VarDomain::Int)],
+            hypotheses: vec![],
+            goal: parse_pred("4 * x^3 - 7 * y^3 != 2003").unwrap(),
+            description: "MiniF2F test #1".into(),
+        };
+        let r_dio = sess.prove_conjecture(&dio, &FalsifyBudget::default());
+        assert_eq!(r_dio.verdict, SearchVerdict::Proved, "MiniF2F cubic failed: {r_dio:?}");
+        assert_eq!(r_dio.winning_perspective, Some(SearchPerspective::NumberTheory));
+
+        // 3. O6 Bounded Finite-Domain Decide (real MiniF2F test #8: n <= 9, (374*10+n)%18 == 0 |- n == 4)!
+        let div = Conjecture {
+            name: "minif2f_div18".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("n".into(), VarDomain::Nat)],
+            hypotheses: vec![
+                parse_pred("n <= 9").unwrap(),
+                parse_pred("(374 * 10 + n) % 18 == 0").unwrap(),
+            ],
+            goal: parse_pred("n == 4").unwrap(),
+            description: "MiniF2F test #8".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&div, &FalsifyBudget::default()).verdict, SearchVerdict::Proved);
+
+        // 4. O6c Equality Substitution (real MiniF2F test #0: v = 1/3*(b*h), b = 30, h = 13/2 |- v = 65)!
+        let vol = Conjecture {
+            name: "minif2f_alg478".into(),
+            domain: "frontier_math".into(),
+            vars: vec![
+                ("b".into(), VarDomain::PosReal),
+                ("h".into(), VarDomain::PosReal),
+                ("v".into(), VarDomain::PosReal),
+            ],
+            hypotheses: vec![
+                parse_pred("v == 1 / 3 * (b * h)").unwrap(),
+                parse_pred("b == 30").unwrap(),
+                parse_pred("h == 13 / 2").unwrap(),
+            ],
+            goal: parse_pred("v == 65").unwrap(),
+            description: "MiniF2F test #0".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&vol, &FalsifyBudget::default()).verdict, SearchVerdict::Proved);
+
+        // 5. SumRange + Mod (real MiniF2F test #5: (sum_{x=0..9} (x+1)^2) % 10 == 5)!
+        let s_conj = Conjecture {
+            name: "minif2f_sum10".into(),
+            domain: "frontier_math".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred("sum_range(x, 0, 9, (x + 1)^2) % 10 == 5").unwrap(),
+            description: "MiniF2F test #5".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&s_conj, &FalsifyBudget::default()).verdict, SearchVerdict::Proved);
+
+        // 6. Multi-round 2-round SPN LRAT + ChaCha ARX & Kyber NTT V15 @constant_time Metal bundles!
+        let present_sbox: [u8; 16] = [0xC, 5, 6, 0xB, 9, 0, 0xA, 0xD, 3, 0xE, 0xF, 8, 4, 7, 1, 2];
+        match solve_cnf_certified(encode_spn_2round_differential(&present_sbox, 1, 0), 50_000) {
+            SatOutcome::Unsat { receipt, .. } => assert!(receipt.valid),
+            other => panic!("expected 2-round SPN UNSAT, got {other:?}"),
+        }
+        let mut env = build_core_mathdb().env;
+        let nat = env.arena.cnst("Nat", vec![]);
+        let one = env.arena.levels.from_offset(1);
+        let eq1 = env.arena.cnst("Eq", vec![one]);
+        let refl1 = env.arena.cnst("Eq.refl", vec![one]);
+        let z = env.arena.lit_u64(0);
+        let ty = env.arena.app_n(eq1, &[nat, z, z]);
+        let val = env.arena.app_n(refl1, &[nat, z]);
+        let cert = env.add_decl(
+            axon_proof_kernel::Decl::Theorem { name: "test_arx_ntt".into(), level_params: vec![], ty, val },
+            10_000,
+        );
+        let b1 = extract_verified_chacha_arx_mix_to_metal(&cert).expect("ChaCha ARX V15 must pass");
+        let b2 = extract_verified_ntt_butterfly_to_metal(&cert).expect("NTT butterfly V15 must pass");
+        assert!(b1.constant_time_v15_verified && b1.byte_proof.passed && b1.byte_proof.wrong_acc == 0);
+        assert!(b2.constant_time_v15_verified && b2.byte_proof.passed && b2.byte_proof.wrong_acc == 0);
+
+        // 7. MoteMath modules.jsonl bulk import into MathDb!
+        let mut db = build_core_mathdb();
+        let before = db.env.decls.len();
+        let sample = "{\"module\":\"FormalConjectures.Erdos.Problem1\",\"shards\":[\"part-0.tar.zst\"]}\n\
+                      {\"module\":\"Mathlib.Analysis.SpecialFunctions.Exp\",\"shards\":[\"part-0.tar.zst\"]}\n";
+        let imp = axon_proof_db::import_motemath_modules_jsonl(&mut db, sample, "motemath", 100);
+        assert_eq!(imp.imported, 2);
+        assert_eq!(imp.total_amdb_decls, before + 2);
     }
 
     #[test]

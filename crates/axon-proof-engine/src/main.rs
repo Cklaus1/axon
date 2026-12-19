@@ -1,6 +1,9 @@
 //! `axon-proof` CLI — Frontier Math Verification, Falsification, Extraction, Benchmarking & RSI Cycle.
 
-use axon_proof_db::{build_core_mathdb, import_lean4_export, MathDb, DEFAULT_AMDB_PATH};
+use axon_proof_db::{
+    build_core_mathdb, import_lean4_export, import_motemath_modules_jsonl, MathDb,
+    DEFAULT_AMDB_PATH,
+};
 use axon_proof_engine::{
     falsify_conjecture, parse_pred, run_frontier_math_bench, run_frontier_rsi_cycle_with_difficulty,
     score_interestingness, statement_sha256, CliffPrmRecord, Conjecture, DiscoveryRecord,
@@ -42,7 +45,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!(
-            "usage: axon-proof <init-db|import-lean4export|falsify|prove|prove-batch|bench|rsi-cycle> [args]"
+            "usage: axon-proof <init-db|import-lean4export|import-modules|falsify|prove|prove-batch|bench|rsi-cycle> [args]"
         );
         std::process::exit(2);
     }
@@ -83,6 +86,26 @@ fn main() {
             let mut db = MathDb::load_from_file(&db_path).unwrap_or_else(|_| build_core_mathdb());
             let rep = import_lean4_export(&mut db.env, &text, 50_000);
             let _ = db.save_to_file(&db_path);
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+        }
+        "import-modules" => {
+            if args.len() < 2 {
+                eprintln!("usage: axon-proof import-modules <modules.jsonl> [amdb_path] [pack] [max_count]");
+                std::process::exit(2);
+            }
+            let text = std::fs::read_to_string(&args[1]).expect("read modules.jsonl");
+            let db_path = args
+                .get(2)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_AMDB_PATH));
+            let pack = args.get(3).map(|s| s.as_str()).unwrap_or("motemath");
+            let max_count: usize = args
+                .get(4)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(10_000);
+            let mut db = MathDb::load_from_file(&db_path).unwrap_or_else(|_| build_core_mathdb());
+            let rep = import_motemath_modules_jsonl(&mut db, &text, pack, max_count);
+            db.save_to_file(&db_path).expect("save amdb");
             println!("{}", serde_json::to_string_pretty(&rep).unwrap());
         }
         "falsify" => {

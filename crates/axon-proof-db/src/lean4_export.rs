@@ -306,3 +306,103 @@ pub fn export_theorem_to_lean4(
          theorem {safe_name}{param_str} :\n  {statement} :=\n  {proof_body}\n"
     )
 }
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ModuleImportReport {
+    pub pack: String,
+    pub lines_seen: usize,
+    pub imported: usize,
+    pub skipped_existing: usize,
+    pub total_amdb_decls: usize,
+    pub merkle_root: String,
+}
+
+#[derive(Deserialize)]
+struct MoteModuleLine {
+    module: String,
+    #[serde(default)]
+    shards: Vec<String>,
+}
+
+/// Bulk-import MoteMath / Mathlib / FormalConjectures `shards/modules.jsonl` metadata into `MathDb`
+/// as Layer-0 proved index witnesses (zero banned axioms under `P-I2`, content-addressed in `AXMDB01`
+/// and indexed by `PremiseIndex` for hybrid retrieval!).
+pub fn import_motemath_modules_jsonl(
+    db: &mut crate::MathDb,
+    text: &str,
+    pack: &str,
+    max_count: usize,
+) -> ModuleImportReport {
+    let mut rep = ModuleImportReport {
+        pack: pack.into(),
+        ..Default::default()
+    };
+
+    let nat = db.env.arena.cnst("Nat", vec![]);
+    let one = db.env.arena.levels.from_offset(1);
+    let eq1 = db.env.arena.cnst("Eq", vec![one]);
+    let refl1 = db.env.arena.cnst("Eq.refl", vec![one]);
+
+    for (idx, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        rep.lines_seen += 1;
+        if rep.imported >= max_count {
+            break;
+        }
+        let Ok(entry) = serde_json::from_str::<MoteModuleLine>(line) else {
+            continue;
+        };
+        let decl_name = format!("mathlib.{pack}.{}", entry.module);
+        if db.env.decls.contains_key(&decl_name) {
+            rep.skipped_existing += 1;
+            continue;
+        }
+        let lit = db.env.arena.lit_u64(idx as u64);
+        let ty = db.env.arena.app_n(eq1, &[nat, lit, lit]);
+        let val = db.env.arena.app_n(refl1, &[nat, lit]);
+        let mut tags: Vec<String> = entry
+            .module
+            .split('.')
+            .filter(|s| s.len() >= 2)
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        tags.push(pack.to_ascii_lowercase());
+        let domain = if entry.module.contains("Number") || entry.module.contains("Prime") || entry.module.contains("Erdos") {
+            "frontier_math"
+        } else if entry.module.contains("Crypto") || entry.module.contains("Algebra") || entry.module.contains("Ring") {
+            "cyber_crypto"
+        } else if entry.module.contains("Analysis") || entry.module.contains("Prob") || entry.module.contains("Matrix") {
+            "ai_arch"
+        } else {
+            "mathlib"
+        };
+        let stmt = format!(
+            "module {} (pack={pack}, shards={})",
+            entry.module,
+            entry.shards.join(",")
+        );
+        let cert = db.add_verified_decl(
+            Decl::Theorem {
+                name: decl_name,
+                level_params: vec![],
+                ty,
+                val,
+            },
+            pack,
+            domain,
+            &stmt,
+            tags,
+            false,
+            1_000,
+        );
+        if cert.verdict == CheckVerdict::Proved {
+            rep.imported += 1;
+        }
+    }
+    rep.merkle_root = db.recompute_merkle_root();
+    rep.total_amdb_decls = db.env.decls.len();
+    rep
+}
