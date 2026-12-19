@@ -1,0 +1,308 @@
+//! Bidirectional Lean 4 Bridge (`lean4export` kernel importer + `.lean` exporter, `P-I10`).
+//!
+//! Parses Lean 4's official `lean4export` text format (`#NS`, `#NI`, `#US`, `#UM`, `#UIM`,
+//! `#UP`, `#EV`, `#ES`, `#EC`, `#EA`, `#EL`, `#EP`, `#EZ`, `#EJ`, `#ELN`, `#ELS`, `#AX`,
+//! `#DEF`, `#THM`, `#IND`, `#QUOT`) and re-verifies every imported declaration directly
+//! inside Layer-0 `axon-proof-kernel`.
+
+use axon_proof_kernel::{
+    BigNat, BinderInfo, CheckVerdict, Decl, KernelEnv, LevelId, ProofCertificate,
+    ReducibilityHint, TermId,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct Lean4ImportReport {
+    pub parsed_decls: usize,
+    pub proved_decls: usize,
+    pub rejected_axioms: usize,
+    pub failed_decls: usize,
+    pub certificates: Vec<ProofCertificate>,
+    pub errors: Vec<String>,
+}
+
+/// Stream a `lean4export` document into `env`, re-verifying every declaration in Layer 0.
+pub fn import_lean4_export(
+    env: &mut KernelEnv,
+    export_text: &str,
+    step_budget_per_decl: u64,
+) -> Lean4ImportReport {
+    let mut report = Lean4ImportReport::default();
+    let mut names: HashMap<u64, String> = HashMap::new();
+    names.insert(0, String::new());
+
+    let mut levels: HashMap<u64, LevelId> = HashMap::new();
+    levels.insert(0, env.arena.levels.zero());
+
+    let mut exprs: HashMap<u64, TermId> = HashMap::new();
+
+    for (line_no, raw_line) in export_text.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with("--") {
+            continue;
+        }
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.is_empty() {
+            continue;
+        }
+        // Version header line (e.g. `0.1.3` or `3.1.0`)
+        if toks.len() == 1 && toks[0].contains('.') && toks[0].chars().all(|c| c.is_ascii_digit() || c == '.') {
+            continue;
+        }
+
+        // Declaration lines start with `#AX`, `#DEF`, `#THM`, `#QUOT`, `#IND`
+        if toks[0].starts_with('#') {
+            match toks[0] {
+                "#AX" => {
+                    // #AX <name_id> <type_id> [level_param_name_ids...]
+                    if toks.len() < 3 {
+                        report.errors.push(format!("line {}: malformed #AX", line_no + 1));
+                        continue;
+                    }
+                    let Ok(nid) = toks[1].parse::<u64>() else { continue };
+                    let Ok(tid) = toks[2].parse::<u64>() else { continue };
+                    let Some(name) = names.get(&nid).cloned() else { continue };
+                    let Some(&ty) = exprs.get(&tid) else { continue };
+                    let lps = parse_level_params(&toks[3..], &names);
+                    report.parsed_decls += 1;
+                    let cert = env.add_decl(
+                        Decl::Axiom { name, level_params: lps, ty },
+                        step_budget_per_decl,
+                    );
+                    record_cert(&mut report, cert);
+                }
+                "#DEF" => {
+                    // #DEF <name_id> <type_id> <val_id> <hint> [level_param_name_ids...]
+                    if toks.len() < 5 {
+                        report.errors.push(format!("line {}: malformed #DEF", line_no + 1));
+                        continue;
+                    }
+                    let Ok(nid) = toks[1].parse::<u64>() else { continue };
+                    let Ok(tid) = toks[2].parse::<u64>() else { continue };
+                    let Ok(vid) = toks[3].parse::<u64>() else { continue };
+                    let hint = match toks[4] {
+                        "O" => ReducibilityHint::Opaque,
+                        "A" => ReducibilityHint::Abbrev,
+                        h => ReducibilityHint::Regular(h.parse::<u32>().unwrap_or(1)),
+                    };
+                    let Some(name) = names.get(&nid).cloned() else { continue };
+                    let (Some(&ty), Some(&val)) = (exprs.get(&tid), exprs.get(&vid)) else {
+                        report.errors.push(format!("line {}: unknown expr in #DEF {name}", line_no + 1));
+                        continue;
+                    };
+                    let lps = parse_level_params(&toks[5..], &names);
+                    report.parsed_decls += 1;
+                    let cert = env.add_decl(
+                        Decl::Definition { name, level_params: lps, ty, val, hint },
+                        step_budget_per_decl,
+                    );
+                    record_cert(&mut report, cert);
+                }
+                "#THM" => {
+                    // #THM <name_id> <type_id> <val_id> [level_param_name_ids...]
+                    if toks.len() < 4 {
+                        report.errors.push(format!("line {}: malformed #THM", line_no + 1));
+                        continue;
+                    }
+                    let Ok(nid) = toks[1].parse::<u64>() else { continue };
+                    let Ok(tid) = toks[2].parse::<u64>() else { continue };
+                    let Ok(vid) = toks[3].parse::<u64>() else { continue };
+                    let Some(name) = names.get(&nid).cloned() else { continue };
+                    let (Some(&ty), Some(&val)) = (exprs.get(&tid), exprs.get(&vid)) else {
+                        report.errors.push(format!("line {}: unknown expr in #THM {name}", line_no + 1));
+                        continue;
+                    };
+                    let lps = parse_level_params(&toks[4..], &names);
+                    report.parsed_decls += 1;
+                    let cert = env.add_decl(
+                        Decl::Theorem { name, level_params: lps, ty, val },
+                        step_budget_per_decl,
+                    );
+                    record_cert(&mut report, cert);
+                }
+                "#QUOT" => {
+                    // Built-in Quot axioms are already initialized by `init_primitives`.
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        // Indexed node definition: `<id> <tag> <args...>`
+        if toks.len() < 2 {
+            continue;
+        }
+        let Ok(id) = toks[0].parse::<u64>() else {
+            continue;
+        };
+        match toks[1] {
+            "#NS" if toks.len() >= 4 => {
+                let parent = toks[2].parse::<u64>().ok().and_then(|p| names.get(&p)).cloned().unwrap_or_default();
+                let seg = toks[3];
+                let full = if parent.is_empty() { seg.to_string() } else { format!("{parent}.{seg}") };
+                names.insert(id, full);
+            }
+            "#NI" if toks.len() >= 4 => {
+                let parent = toks[2].parse::<u64>().ok().and_then(|p| names.get(&p)).cloned().unwrap_or_default();
+                let seg = toks[3];
+                let full = if parent.is_empty() { seg.to_string() } else { format!("{parent}.{seg}") };
+                names.insert(id, full);
+            }
+            "#US" if toks.len() >= 3 => {
+                if let Some(&inner) = toks[2].parse::<u64>().ok().and_then(|x| levels.get(&x)) {
+                    let s = env.arena.levels.succ(inner);
+                    levels.insert(id, s);
+                }
+            }
+            "#UM" if toks.len() >= 4 => {
+                if let (Some(&a), Some(&b)) = (
+                    toks[2].parse::<u64>().ok().and_then(|x| levels.get(&x)),
+                    toks[3].parse::<u64>().ok().and_then(|x| levels.get(&x)),
+                ) {
+                    let m = env.arena.levels.max(a, b);
+                    levels.insert(id, m);
+                }
+            }
+            "#UIM" if toks.len() >= 4 => {
+                if let (Some(&a), Some(&b)) = (
+                    toks[2].parse::<u64>().ok().and_then(|x| levels.get(&x)),
+                    toks[3].parse::<u64>().ok().and_then(|x| levels.get(&x)),
+                ) {
+                    let m = env.arena.levels.imax(a, b);
+                    levels.insert(id, m);
+                }
+            }
+            "#UP" if toks.len() >= 3 => {
+                if let Some(n) = toks[2].parse::<u64>().ok().and_then(|x| names.get(&x)).cloned() {
+                    let p = env.arena.levels.param(n);
+                    levels.insert(id, p);
+                }
+            }
+            "#EV" if toks.len() >= 3 => {
+                if let Ok(idx) = toks[2].parse::<u32>() {
+                    exprs.insert(id, env.arena.bvar(idx));
+                }
+            }
+            "#ES" if toks.len() >= 3 => {
+                if let Some(&l) = toks[2].parse::<u64>().ok().and_then(|x| levels.get(&x)) {
+                    exprs.insert(id, env.arena.sort(l));
+                }
+            }
+            "#EC" if toks.len() >= 3 => {
+                if let Some(n) = toks[2].parse::<u64>().ok().and_then(|x| names.get(&x)).cloned() {
+                    let mut ls = Vec::new();
+                    for tok in &toks[3..] {
+                        if let Some(&l) = tok.parse::<u64>().ok().and_then(|x| levels.get(&x)) {
+                            ls.push(l);
+                        }
+                    }
+                    exprs.insert(id, env.arena.cnst(n, ls));
+                }
+            }
+            "#EA" if toks.len() >= 4 => {
+                if let (Some(&f), Some(&a)) = (
+                    toks[2].parse::<u64>().ok().and_then(|x| exprs.get(&x)),
+                    toks[3].parse::<u64>().ok().and_then(|x| exprs.get(&x)),
+                ) {
+                    exprs.insert(id, env.arena.app(f, a));
+                }
+            }
+            "#EL" | "#EP" if toks.len() >= 6 => {
+                let bi = parse_binder_info(toks[2]);
+                let bname = toks[3].parse::<u64>().ok().and_then(|x| names.get(&x)).cloned().unwrap_or_else(|| "_".into());
+                if let (Some(&ty), Some(&body)) = (
+                    toks[4].parse::<u64>().ok().and_then(|x| exprs.get(&x)),
+                    toks[5].parse::<u64>().ok().and_then(|x| exprs.get(&x)),
+                ) {
+                    let t = if toks[1] == "#EL" {
+                        env.arena.lam(bname, ty, body, bi)
+                    } else {
+                        env.arena.pi(bname, ty, body, bi)
+                    };
+                    exprs.insert(id, t);
+                }
+            }
+            "#EZ" if toks.len() >= 6 => {
+                let bname = toks[2].parse::<u64>().ok().and_then(|x| names.get(&x)).cloned().unwrap_or_else(|| "_".into());
+                if let (Some(&ty), Some(&val), Some(&body)) = (
+                    toks[3].parse::<u64>().ok().and_then(|x| exprs.get(&x)),
+                    toks[4].parse::<u64>().ok().and_then(|x| exprs.get(&x)),
+                    toks[5].parse::<u64>().ok().and_then(|x| exprs.get(&x)),
+                ) {
+                    exprs.insert(id, env.arena.let_expr(bname, ty, val, body));
+                }
+            }
+            "#EJ" if toks.len() >= 5 => {
+                let sname = toks[2].parse::<u64>().ok().and_then(|x| names.get(&x)).cloned().unwrap_or_default();
+                let fidx = toks[3].parse::<u16>().unwrap_or(0);
+                if let Some(&target) = toks[4].parse::<u64>().ok().and_then(|x| exprs.get(&x)) {
+                    exprs.insert(id, env.arena.proj(sname, fidx, target));
+                }
+            }
+            "#ELN" if toks.len() >= 3 => {
+                if let Ok(n) = BigNat::parse_decimal(toks[2]) {
+                    exprs.insert(id, env.arena.lit_nat(n));
+                }
+            }
+            "#ELS" if toks.len() >= 3 => {
+                let s = toks[2..].join(" ");
+                exprs.insert(id, env.arena.lit_str(s));
+            }
+            _ => {}
+        }
+    }
+
+    report
+}
+
+fn parse_level_params(toks: &[&str], names: &HashMap<u64, String>) -> Vec<String> {
+    toks.iter()
+        .filter_map(|t| t.parse::<u64>().ok().and_then(|x| names.get(&x)).cloned())
+        .collect()
+}
+
+fn parse_binder_info(tok: &str) -> BinderInfo {
+    match tok {
+        "#BI" => BinderInfo::Implicit,
+        "#BS" => BinderInfo::StrictImplicit,
+        "#BC" => BinderInfo::InstImplicit,
+        _ => BinderInfo::Default,
+    }
+}
+
+fn record_cert(report: &mut Lean4ImportReport, cert: ProofCertificate) {
+    match cert.verdict {
+        CheckVerdict::Proved => report.proved_decls += 1,
+        CheckVerdict::RejectedAxiom => report.rejected_axioms += 1,
+        _ => {
+            if let Some(ref e) = cert.error {
+                report.errors.push(format!("{}: {e}", cert.decl_name));
+            }
+            report.failed_decls += 1;
+        }
+    }
+    report.certificates.push(cert);
+}
+
+/// Export a verified theorem (with optional proof body & certificate digest) to valid Lean 4 syntax.
+pub fn export_theorem_to_lean4(
+    name: &str,
+    params: &[(String, String)],
+    statement: &str,
+    proof_body: &str,
+    cert_digest: &str,
+) -> String {
+    let safe_name: String = name
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '.' { c } else { '_' })
+        .collect();
+    let param_str: String = params
+        .iter()
+        .map(|(n, ty)| format!(" ({n} : {ty})"))
+        .collect();
+    format!(
+        "-- Exported from axon-proof-kernel (cert={cert_digest})\n\
+         theorem {safe_name}{param_str} :\n  {statement} :=\n  {proof_body}\n"
+    )
+}

@@ -1,0 +1,12 @@
+[package]
+name = "axon-proof-kernel"
+version = "0.1.0"
+edition = "2021"
+authors = ["cklaus"]
+license = "MIT"
+description = "Layer-0 tiny trusted Lean 4 CIC proof kernel + C1(LRAT)/C2(SOS-Farkas)/C3(Cofactor) zero-solver certificate checkers (AXON-PROOF-AI-0.2)"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"

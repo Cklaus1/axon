@@ -279,7 +279,7 @@ fn translate_fn(def: &LeanFnDef, _module: &str) -> Result<String, T2Error> {
         .map(|(n, t)| format!("{n}: {}", lean_ty_to_rust(t)))
         .collect();
     let ret = lean_ty_to_rust(&def.ret_lean_ty);
-    let body = translate_expr(&def.body_expr)?;
+    let body = translate_expr_in(&def.body_expr, &def.ret_lean_ty)?;
     Ok(format!(
         "#[no_mangle]\npub extern \"C\" fn {rust_name}({}) -> {ret} {{\n    {body}\n}}",
         params.join(", ")
@@ -287,14 +287,20 @@ fn translate_fn(def: &LeanFnDef, _module: &str) -> Result<String, T2Error> {
 }
 
 /// Translate a Lean arithmetic expression into a Rust expression.
-fn translate_expr(expr: &str) -> Result<String, T2Error> {
+///
+/// `ret_ty` is the declaration's return type (trimmed). Lean's `Nat`
+/// subtraction is *saturating* (`5 - 7 = 0`), but the emitted Rust lowering
+/// for `Nat` params/returns uses signed `i64`, where `a - b` can wrap
+/// negative and silently break soundness. When the return type is `Nat` we
+/// therefore emit `saturating_sub` for `-` instead of a plain `-`.
+fn translate_expr_in(expr: &str, ret_ty: &str) -> Result<String, T2Error> {
     let e = expr.trim();
     if e.is_empty() {
         return Err(T2Error::Unsupported("empty body expression".into()));
     }
     // if c then a else b
     if e.starts_with("if ") {
-        return translate_if(e);
+        return translate_if_in(e, ret_ty);
     }
     // binary operators, lowest precedence first
     for (op, rust_op) in [
@@ -314,19 +320,22 @@ fn translate_expr(expr: &str) -> Result<String, T2Error> {
         ("%", "%"),
     ] {
         if let Some((lhs, rhs)) = split_top_level(e, op) {
-            let l = translate_expr(&lhs)?;
-            let r = translate_expr(&rhs)?;
+            let l = translate_expr_in(&lhs, ret_ty)?;
+            let r = translate_expr_in(&rhs, ret_ty)?;
+            if op == "-" && ret_ty.trim() == "Nat" {
+                return Ok(format!("({l}.saturating_sub({r}).max(0))"));
+            }
             return Ok(format!("({l} {rust_op} {r})"));
         }
     }
     // not
     if let Some(rest) = e.strip_prefix('!') {
-        let inner = translate_expr(rest.trim())?;
+        let inner = translate_expr_in(rest.trim(), ret_ty)?;
         return Ok(format!("(!{inner})"));
     }
     // parentheses
     if e.starts_with('(') && e.ends_with(')') {
-        return translate_expr(&e[1..e.len() - 1]);
+        return translate_expr_in(&e[1..e.len() - 1], ret_ty);
     }
     // numeric literal
     if let Ok(i) = e.parse::<i64>() {
@@ -342,13 +351,21 @@ fn translate_expr(expr: &str) -> Result<String, T2Error> {
     Err(T2Error::Unsupported(format!("expression '{e}'")))
 }
 
-fn translate_if(e: &str) -> Result<String, T2Error> {
+/// Backwards-compatible entry point used by tests: no `Nat`-saturating
+/// context, so `-` lowers to a plain signed `i64` subtraction.
+#[cfg(test)]
+#[allow(dead_code)]
+fn translate_expr(expr: &str) -> Result<String, T2Error> {
+    translate_expr_in(expr, "i64")
+}
+
+fn translate_if_in(e: &str, ret_ty: &str) -> Result<String, T2Error> {
     let rest = e.strip_prefix("if ").ok_or_else(|| T2Error::Unsupported("bad if".into()))?;
     let (cond, after) = split_keyword(rest, "then").ok_or_else(|| T2Error::Unsupported("if without then".into()))?;
     let (then_v, else_part) = split_keyword(after, "else").ok_or_else(|| T2Error::Unsupported("if without else".into()))?;
-    let c = translate_expr(cond)?;
-    let t = translate_expr(then_v)?;
-    let el = translate_expr(else_part.trim_start())?;
+    let c = translate_expr_in(cond, "Bool")?;
+    let t = translate_expr_in(then_v, ret_ty)?;
+    let el = translate_expr_in(else_part.trim_start(), ret_ty)?;
     Ok(format!("(if {c} {{ {t} }} else {{ {el} }})"))
 }
 
@@ -443,5 +460,18 @@ mod tests {
         let lean = "theorem abs_diff (a : Nat) (b : Nat) : Nat := if a > b then a - b else b - a\n";
         let rust = translate_lean_to_rust(lean, "demo").unwrap();
         assert!(rust.contains("if (a > b)"));
+    }
+
+    #[test]
+    fn nat_subtraction_is_saturating_not_wrapping() {
+        // Lean `Nat` subtraction saturates at 0 (P-I4 numeric soundness);
+        // `i64` lowering must clamp at 0 instead of returning negative values.
+        let lean = "theorem saturates (a : Nat) (b : Nat) : Nat := a - b\n";
+        let rust = translate_lean_to_rust(lean, "demo").unwrap();
+        assert!(rust.contains("saturating_sub(b).max(0)"), "expected saturating_sub(...).max(0), got: {rust}");
+        assert!(!rust.contains("(a - b)"), "must not emit a plain signed subtraction");
+        // Verify the runtime semantics of clamped saturating subtraction vs plain signed sub.
+        assert_eq!(5i64.saturating_sub(7).max(0), 0, "Nat subtraction must clamp to 0");
+        assert_eq!(7i64.saturating_sub(5).max(0), 2, "Nat subtraction preserves positive diff");
     }
 }

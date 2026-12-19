@@ -1,0 +1,13 @@
+[package]
+name = "axon-proof-db"
+version = "0.1.0"
+edition = "2021"
+authors = ["cklaus"]
+license = "MIT"
+description = "Content-addressed axon-math.amdb, Lean 4 lean4export bridge, diamond-free instance coherence (P-I8), and hybrid premise retriever (AXON-PROOF-AI-0.2)"
+
+[dependencies]
+axon-proof-kernel = { path = "../axon-proof-kernel" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
