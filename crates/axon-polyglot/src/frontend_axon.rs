@@ -1769,6 +1769,77 @@ fn apply_slice_bounds_elision(
     out
 }
 
+/// Wave C1 (Option A): resolve top-level `mod <name>;` / `use <name>;` directives
+/// by inlining the sibling `<dir>/<name>.ax` file. Cycle-safe via a canonicalized
+/// visited set (depth cap 16). Imported sources are concatenated so the combined
+/// program parses into a single `PolyModule`. Any `mod`/`use` directive that could
+/// not be resolved on disk is left in place for the parser to ignore.
+pub fn parse_axon_file_to_poly_module(
+    path: &std::path::Path,
+) -> Result<(PolyModule, Vec<AxonBoundsReport>)> {
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut seen: std::collections::HashSet<std::path::PathBuf> =
+        std::collections::HashSet::new();
+    seen.insert(canon.clone());
+    let src = std::fs::read_to_string(path)
+        .map_err(|e| parse_err(format!("cannot read .ax file `{}`: {e}", path.display())))?;
+    let module_name = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("anon")
+        .to_string();
+    let mut combined = src.clone();
+    inline_axon_mods(&path, &mut combined, &mut seen, 0)?;
+    parse_axon_with_bounds_report(&module_name, &combined)
+}
+
+fn inline_axon_mods(
+    current_file: &std::path::Path,
+    src: &mut String,
+    seen: &mut std::collections::HashSet<std::path::PathBuf>,
+    depth: usize,
+) -> Result<()> {
+    if depth >= 16 {
+        return Err(parse_err("module import depth cap (16) exceeded in .ax"));
+    }
+    let dir = current_file.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let mut out = String::with_capacity(src.len());
+    for raw_line in src.lines() {
+        let line = raw_line.trim();
+        let rest = line
+            .strip_prefix("mod ")
+            .or_else(|| line.strip_prefix("use "));
+        if let Some(rest) = rest {
+            let name = rest.trim_end_matches(';').trim();
+            let is_ident = !name.is_empty()
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if is_ident {
+                let child = dir.join(format!("{name}.ax"));
+                if !child.is_file() {
+                    return Err(parse_err(format!(
+                        "unresolved module `{name}`: `{}` not found",
+                        child.display()
+                    )));
+                }
+                let canon = std::fs::canonicalize(&child).unwrap_or_else(|_| child.clone());
+                if seen.insert(canon) {
+                    let mut sub = std::fs::read_to_string(&child).map_err(|e| {
+                        parse_err(format!("cannot read imported `.ax` `{}`: {e}", child.display()))
+                    })?;
+                    inline_axon_mods(&child, &mut sub, seen, depth + 1)?;
+                    out.push_str(&sub);
+                    out.push('\n');
+                }
+                continue;
+            }
+        }
+        out.push_str(raw_line);
+        out.push('\n');
+    }
+    *src = out;
+    Ok(())
+}
+
 /// Parse native Axon (`.ax`) source directly into a `PolyModule` plus per-function
 /// static slice bounds-elision reports (Wave B1).
 pub fn parse_axon_with_bounds_report(
@@ -2085,5 +2156,47 @@ fn unboxed_opt_cmov(flag: i64, val: i64) -> i64 {
             "fn id<T>(x: T) -> T { x } fn g() -> i64 { id::<i64, i64>(1) }"
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_wave_c1_multi_file_mod_and_aot_syscall_codegen() {
+        let tmp = std::env::temp_dir().join(format!("axon_wave_c1_mod_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        std::fs::write(
+            tmp.join("math_helper.ax"),
+            "fn triple(x: i64) -> i64 { x * 3 }\n",
+        )
+        .expect("write helper");
+        let main_path = tmp.join("main.ax");
+        std::fs::write(
+            &main_path,
+            "mod math_helper;\n\
+             fn run_calc(n: i64) -> i64 { triple(n) + 1 }\n\
+             fn io_probe() -> i64 {\n\
+                 let b = sys_read_byte()\n\
+                 if b >= 0 { sys_write_byte(b) }\n\
+                 sys_write_i64(42)\n\
+                 sys_copy_fd(0, 1)\n\
+             }\n",
+        )
+        .expect("write main");
+
+        let (m, _) = parse_axon_file_to_poly_module(&main_path).expect("parse multi-file .ax");
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let art = compile_module_to_x86_64(&m).expect("compile multi-file + syscalls");
+        assert!(art.external_tools_invoked.is_empty());
+        // Verify x86-64 `syscall` opcode (`0x0F, 0x05`) is emitted in `io_probe`
+        let io_off = art.symbols["io_probe"];
+        assert!(
+            art.code[io_off..].windows(2).any(|w| w == [0x0F, 0x05]),
+            "io_probe must emit real Linux x86-64 syscall instructions"
+        );
+        let jit = crate::native_x86_64::NativeJitModule::from_artifact(&art).expect("jit");
+        unsafe {
+            let f: extern "C" fn(i64) -> i64 = jit.get_fn("run_calc").unwrap();
+            assert_eq!(f(10), 31);
+        }
     }
 }

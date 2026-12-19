@@ -293,7 +293,11 @@ fn source_unit_to_poly(
             Ok(axon_polyglot::parse_typescript(&name, &source)?)
         }
         SourceUnit::Axon { name, source } => {
-            Ok(axon_polyglot::parse_axon_to_poly_module(&name, &source)?)
+            if input_path.is_file() {
+                Ok(axon_polyglot::parse_axon_file_to_poly_module(input_path)?.0)
+            } else {
+                Ok(axon_polyglot::parse_axon_to_poly_module(&name, &source)?)
+            }
         }
         SourceUnit::C { name, source } => {
             Ok(axon_polyglot::parse_c_to_poly_module(

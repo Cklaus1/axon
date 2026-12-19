@@ -8876,6 +8876,208 @@ impl<'a> FnCompiler<'a> {
                     self.asm.sub_r64_r64(Reg64::Rax, Reg64::Rcx);
                     return Ok(PolyType::I64);
                 }
+                // Wave C1 (Option A): Safe, stack-bounded zero-glibc Linux x86-64 syscall intrinsics
+                // for standalone `.ax` CLI utilities (`axon-cat`, `axon-wc`, `axon-head`).
+                if callee == "sys_read_byte" && args.is_empty() {
+                    self.asm.push_r64(Reg64::R11);
+                    self.asm.push_r64(Reg64::Rcx);
+                    self.asm.push_r64(Reg64::Rdi);
+                    self.asm.push_r64(Reg64::Rsi);
+                    self.asm.push_r64(Reg64::Rdx);
+                    self.asm.sub_rsp_imm8(8);
+                    self.asm.mov_r64_imm64(Reg64::Rax, 0); // SYS_read
+                    self.asm.mov_r64_imm64(Reg64::Rdi, 0); // stdin
+                    self.asm.mov_r64_r64(Reg64::Rsi, Reg64::Rsp);
+                    self.asm.mov_r64_imm64(Reg64::Rdx, 1);
+                    self.asm.syscall();
+                    self.asm.test_r64_r64(Reg64::Rax, Reg64::Rax);
+                    let jle_eof = self.asm.jcc_rel32_placeholder(0x8E);
+                    self.asm.emit(&[0x0F, 0xB6, 0x04, 0x24]); // movzx eax, byte ptr [rsp]
+                    let jmp_done = self.asm.jmp_rel32_placeholder();
+                    let eof_pos = self.asm.pos();
+                    self.asm.patch_rel32(jle_eof, eof_pos);
+                    self.asm.mov_r64_imm64(Reg64::Rax, -1i64 as u64);
+                    let done_pos = self.asm.pos();
+                    self.asm.patch_rel32(jmp_done, done_pos);
+                    self.asm.add_rsp_imm8(8);
+                    self.asm.pop_r64(Reg64::Rdx);
+                    self.asm.pop_r64(Reg64::Rsi);
+                    self.asm.pop_r64(Reg64::Rdi);
+                    self.asm.pop_r64(Reg64::Rcx);
+                    self.asm.pop_r64(Reg64::R11);
+                    return Ok(PolyType::I64);
+                }
+                if callee == "sys_write_byte" && args.len() == 1 {
+                    let t = self.compile_expr(&args[0])?;
+                    if t.is_float() {
+                        self.asm.cvttsd2si_rax_xmm0();
+                    }
+                    self.asm.push_r64(Reg64::R11);
+                    self.asm.push_r64(Reg64::Rcx);
+                    self.asm.push_r64(Reg64::Rdi);
+                    self.asm.push_r64(Reg64::Rsi);
+                    self.asm.push_r64(Reg64::Rdx);
+                    self.asm.sub_rsp_imm8(8);
+                    self.asm.emit(&[0x88, 0x04, 0x24]); // mov byte ptr [rsp], al
+                    self.asm.mov_r64_imm64(Reg64::Rax, 1); // SYS_write
+                    self.asm.mov_r64_imm64(Reg64::Rdi, 1); // stdout
+                    self.asm.mov_r64_r64(Reg64::Rsi, Reg64::Rsp);
+                    self.asm.mov_r64_imm64(Reg64::Rdx, 1);
+                    self.asm.syscall();
+                    self.asm.add_rsp_imm8(8);
+                    self.asm.pop_r64(Reg64::Rdx);
+                    self.asm.pop_r64(Reg64::Rsi);
+                    self.asm.pop_r64(Reg64::Rdi);
+                    self.asm.pop_r64(Reg64::Rcx);
+                    self.asm.pop_r64(Reg64::R11);
+                    return Ok(PolyType::I64);
+                }
+                if callee == "sys_write_i64" && args.len() == 1 {
+                    let t = self.compile_expr(&args[0])?;
+                    if t.is_float() {
+                        self.asm.cvttsd2si_rax_xmm0();
+                    }
+                    for r in [
+                        Reg64::R11,
+                        Reg64::Rcx,
+                        Reg64::Rdi,
+                        Reg64::Rsi,
+                        Reg64::Rdx,
+                        Reg64::R8,
+                        Reg64::R9,
+                        Reg64::R10,
+                    ] {
+                        self.asm.push_r64(r);
+                    }
+                    self.asm.sub_rsp_imm8(32);
+                    // r9 = sign flag; handle negative including i64::MIN via unsigned div
+                    self.asm.mov_r64_imm64(Reg64::R9, 0);
+                    self.asm.test_r64_r64(Reg64::Rax, Reg64::Rax);
+                    let jge_pos = self.asm.jcc_rel32_placeholder(0x8D);
+                    self.asm.mov_r64_imm64(Reg64::R9, 1);
+                    self.asm.emit(&[0x48, 0xF7, 0xD8]); // neg rax
+                    let pos_lbl = self.asm.pos();
+                    self.asm.patch_rel32(jge_pos, pos_lbl);
+                    // rsi = rsp + 31; *rsi = '\n'
+                    self.asm.emit(&[0x48, 0x8D, 0x74, 0x24, 31]); // lea rsi, [rsp+31]
+                    self.asm.emit(&[0xC6, 0x06, 10]); // mov byte ptr [rsi], '\n'
+                    self.asm.mov_r64_imm64(Reg64::R8, 10);
+                    let digit_loop = self.asm.pos();
+                    self.asm.emit(&[0x31, 0xD2]); // xor edx, edx
+                    self.asm.emit(&[0x49, 0xF7, 0xF0]); // div r8
+                    self.asm.emit(&[0x80, 0xC2, 48]); // add dl, '0'
+                    self.asm.emit(&[0x48, 0x83, 0xEE, 1]); // sub rsi, 1
+                    self.asm.emit(&[0x88, 0x16]); // mov byte ptr [rsi], dl
+                    self.asm.test_r64_r64(Reg64::Rax, Reg64::Rax);
+                    let jnz_dig = self.asm.jcc_rel32_placeholder(0x85);
+                    self.asm.patch_rel32(jnz_dig, digit_loop);
+                    self.asm.test_r64_r64(Reg64::R9, Reg64::R9);
+                    let jz_write = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.emit(&[0x48, 0x83, 0xEE, 1]); // sub rsi, 1
+                    self.asm.emit(&[0xC6, 0x06, b'-']); // mov byte ptr [rsi], '-'
+                    let write_lbl = self.asm.pos();
+                    self.asm.patch_rel32(jz_write, write_lbl);
+                    self.asm.emit(&[0x48, 0x8D, 0x54, 0x24, 32]); // lea rdx, [rsp+32]
+                    self.asm.sub_r64_r64(Reg64::Rdx, Reg64::Rsi);
+                    self.asm.mov_r64_imm64(Reg64::Rax, 1); // SYS_write
+                    self.asm.mov_r64_imm64(Reg64::Rdi, 1); // stdout
+                    self.asm.syscall();
+                    self.asm.add_rsp_imm8(32);
+                    for r in [
+                        Reg64::R10,
+                        Reg64::R9,
+                        Reg64::R8,
+                        Reg64::Rdx,
+                        Reg64::Rsi,
+                        Reg64::Rdi,
+                        Reg64::Rcx,
+                        Reg64::R11,
+                    ] {
+                        self.asm.pop_r64(r);
+                    }
+                    return Ok(PolyType::I64);
+                }
+                if callee == "sys_copy_fd" && args.len() == 2 {
+                    let t0 = self.compile_expr(&args[0])?;
+                    if t0.is_float() {
+                        self.asm.cvttsd2si_rax_xmm0();
+                    }
+                    self.asm.push_r64(Reg64::Rax); // [rsp+8] after arg1 push = in_fd
+                    let t1 = self.compile_expr(&args[1])?;
+                    if t1.is_float() {
+                        self.asm.cvttsd2si_rax_xmm0();
+                    }
+                    self.asm.push_r64(Reg64::Rax); // [rsp] = out_fd
+                    for r in [
+                        Reg64::R11,
+                        Reg64::Rcx,
+                        Reg64::Rdi,
+                        Reg64::Rsi,
+                        Reg64::Rdx,
+                        Reg64::R8,
+                        Reg64::R9,
+                        Reg64::R10,
+                    ] {
+                        self.asm.push_r64(r);
+                    }
+                    // mov r8, [rsp+72] (in_fd); mov r9, [rsp+64] (out_fd)
+                    self.asm.emit(&[0x4C, 0x8B, 0x44, 0x24, 72]);
+                    self.asm.emit(&[0x4C, 0x8B, 0x4C, 0x24, 64]);
+                    self.asm.mov_r64_imm64(Reg64::R10, 0); // total bytes copied
+                    // sub rsp, 4096
+                    self.asm.emit(&[0x48, 0x81, 0xEC, 0x00, 0x10, 0x00, 0x00]);
+                    let read_loop = self.asm.pos();
+                    self.asm.mov_r64_imm64(Reg64::Rax, 0); // SYS_read
+                    self.asm.mov_r64_r64(Reg64::Rdi, Reg64::R8);
+                    self.asm.mov_r64_r64(Reg64::Rsi, Reg64::Rsp);
+                    self.asm.mov_r64_imm64(Reg64::Rdx, 4096);
+                    self.asm.syscall();
+                    self.asm.test_r64_r64(Reg64::Rax, Reg64::Rax);
+                    let jz_done = self.asm.jcc_rel32_placeholder(0x84);
+                    let js_err = self.asm.jcc_rel32_placeholder(0x88);
+                    self.asm.add_r64_r64(Reg64::R10, Reg64::Rax);
+                    self.asm.mov_r64_r64(Reg64::Rdx, Reg64::Rax); // remaining
+                    self.asm.mov_r64_r64(Reg64::Rsi, Reg64::Rsp); // cursor
+                    let write_loop = self.asm.pos();
+                    self.asm.push_r64(Reg64::Rdx);
+                    self.asm.push_r64(Reg64::Rsi);
+                    self.asm.mov_r64_imm64(Reg64::Rax, 1); // SYS_write
+                    self.asm.mov_r64_r64(Reg64::Rdi, Reg64::R9);
+                    self.asm.syscall();
+                    self.asm.pop_r64(Reg64::Rsi);
+                    self.asm.pop_r64(Reg64::Rdx);
+                    self.asm.test_r64_r64(Reg64::Rax, Reg64::Rax);
+                    let jle_err = self.asm.jcc_rel32_placeholder(0x8E);
+                    self.asm.add_r64_r64(Reg64::Rsi, Reg64::Rax);
+                    self.asm.sub_r64_r64(Reg64::Rdx, Reg64::Rax);
+                    let jnz_write = self.asm.jcc_rel32_placeholder(0x85);
+                    self.asm.patch_rel32(jnz_write, write_loop);
+                    let jmp_read = self.asm.jmp_rel32_placeholder();
+                    self.asm.patch_rel32(jmp_read, read_loop);
+                    let err_lbl = self.asm.pos();
+                    self.asm.patch_rel32(js_err, err_lbl);
+                    self.asm.patch_rel32(jle_err, err_lbl);
+                    self.asm.mov_r64_imm64(Reg64::R10, -1i64 as u64);
+                    let done_lbl = self.asm.pos();
+                    self.asm.patch_rel32(jz_done, done_lbl);
+                    self.asm.mov_r64_r64(Reg64::Rax, Reg64::R10);
+                    // add rsp, 4096
+                    self.asm.emit(&[0x48, 0x81, 0xC4, 0x00, 0x10, 0x00, 0x00]);
+                    for r in [
+                        Reg64::R10,
+                        Reg64::R9,
+                        Reg64::R8,
+                        Reg64::Rdx,
+                        Reg64::Rsi,
+                        Reg64::Rdi,
+                        Reg64::Rcx,
+                        Reg64::R11,
+                    ] {
+                        self.asm.pop_r64(r);
+                    }
+                    self.asm.add_rsp_imm8(16);
+                    return Ok(PolyType::I64);
+                }
 
                 let (param_tys, ret_ty) = self
                     .fn_sigs
