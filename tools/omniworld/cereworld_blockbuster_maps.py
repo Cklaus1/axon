@@ -1195,12 +1195,16 @@ export function initBlockbusterMaps(ctx) {
       } catch (_) {}
     });
   };
-  // Wave 25: Synchronously hide all Wave 0 flat-box procedural kits before Panel 1 renders (zero P1/P2/P3 yellow pit boxes or dark Catacomb tents!)
+  // Wave 25 + 32: Synchronously hide all Wave 0 flat-box procedural kits before Panel 1 renders (zero P1/P2/P3 yellow pit boxes, green Founders rings, or dark Catacomb tents!)
   const _hideWave0FlatKits = () => {
-    ['SpeedwayProceduralPits', 'SpeedwayProceduralKit', 'CatacombProceduralAltar', 'CatacombProceduralKit', 'NeonProceduralKit', 'KuroMidnightRamen', 'ChromeCyberClinic', 'ZenProceduralKit'].forEach((kn) => {
+    ['SpeedwayProceduralPits', 'SpeedwayProceduralKit', 'CatacombProceduralAltar', 'CatacombProceduralKit', 'NeonProceduralKit', 'KuroMidnightRamen', 'ChromeCyberClinic', 'ZenProceduralKit', 'FoundersCampusArchitecture'].forEach((kn) => {
       const o = scene.getObjectByName(kn);
       if (o) o.visible = false;
     });
+    if (worldId === 'founders_campus') {
+      const cm = scene.getObjectByName('CereCyberMediaGroup');
+      if (cm) cm.visible = false;
+    }
     if (typeof window.__clearThemeCatalogSpawns === 'function') window.__clearThemeCatalogSpawns();
   };
   _hideWave0FlatKits();
@@ -1850,9 +1854,11 @@ export function initBlockbusterMaps(ctx) {
         const push = 165 / Math.max(1, distSpawn);
         tx *= push; tz *= push;
       }
-      const glbName = (i % 2 === 0) ? 'neon_megatower_3d.glb' : 'neon_harbor_spire_tower.glb';
-      const th = 32 + ((i * 11) % 28);
-      mountGlb(glbName, tx, 0, tz, th, (i % 4) * (Math.PI / 4), root);
+      const cyberKit = ['neon_harbor_spire_tower.glb', 'nh_cyber_facade_3d.glb', 'fc_modern_campus_tower_3d.glb', 'nh_cyber_lowrise_block_3d.glb'];
+      const glbName = cyberKit[i % cyberKit.length];
+      const th = (glbName === 'nh_cyber_lowrise_block_3d.glb') ? (16 + (i % 4) * 3) : (26 + ((i * 11) % 24));
+      const tint = (glbName === 'fc_modern_campus_tower_3d.glb') ? 0x1e293b : undefined;
+      mountGlb(glbName, tx, 0, tz, th, (i % 4) * (Math.PI / 4), root, tint);
     }
 
     // 4 Streamed Cyberpunk District Chunks with Sculpted GLBs
@@ -1874,18 +1880,18 @@ export function initBlockbusterMaps(ctx) {
     d2WetPlaza.position.set(-158, 0.09, -140);
     d2WetPlaza.receiveShadow = true;
     d2.add(d2WetPlaza);
-    mountGlb('neon_megatower_3d.glb', -184, 0, -146, 28.0, 0.45, d2);
+    mountGlb('nh_cyber_facade_3d.glb', -184, 0, -146, 24.0, 0.45, d2);
     mountGlb('neon_harbor_spire_tower.glb', -132, 0, -148, 28.0, -0.45, d2);
-    mountGlb('neon_megatower_3d.glb', -160, 0, -172, 32.0, 0.0, d2);
+    mountGlb('fc_modern_campus_tower_3d.glb', -160, 0, -172, 30.0, 0.0, d2, 0x1e293b);
     mountGlb('neon_harbor_spire_tower.glb', -182, 0, -124, 24.0, 1.15, d2);
-    mountGlb('neon_megatower_3d.glb', -24, 0, -32, 30.0, 0.35, d1);
+    mountGlb('nh_cyber_facade_3d.glb', -24, 0, -32, 24.0, 0.35, d1);
     mountGlb('neon_harbor_spire_tower.glb', 28, 0, -32, 30.0, -0.35, d1);
-    mountGlb('neon_megatower_3d.glb', -32, 0, -12, 26.0, 1.2, d1);
+    mountGlb('nh_cyber_lowrise_block_3d.glb', -32, 0, -12, 16.0, 1.2, d1);
     mountGlb('neon_cyber_clinic_3d.glb', -160, 0, -148, 8.8, 0.25, d2);
     mountGlb('neon_ramen_kiosk_3d.glb', -148, 0, -136, 5.4, -0.35, d2);
     mountGlb('neon_street_arch_3d.glb', -160, 0, -128, 9.2, 0.15, d2);
-    mountGlb('neon_megatower_3d.glb', -178, 0, -168, 28.0, 0.3, d2);
-    mountGlb('neon_megatower_3d.glb', -140, 0, -172, 26.0, -0.25, d2);
+    mountGlb('nh_cyber_lowrise_block_3d.glb', -178, 0, -168, 18.0, 0.3, d2);
+    mountGlb('mod_trim_cyber_overpass.glb', -140, 0, -172, 16.0, -0.25, d2);
     mountGlb('cyber_vending_prop.glb', -154, 0, -144, 2.8, 0.4, d2);
     mountGlb('cyber_vending_prop.glb', -168, 0, -138, 2.8, -0.4, d2);
     mountGlb('cyber_vending_prop.glb', -145, 0, -146, 2.8, -0.8, d2);
@@ -1924,7 +1930,7 @@ export function initBlockbusterMaps(ctx) {
     const d3 = new THREE.Group(); d3.name = 'District_MegatowerSpine';
     mountGlb('neon_cyber_clinic_3d.glb', 145, 0, -138, 12.0, -0.45, d3);
     mountGlb('neon_harbor_spire_tower.glb', 180, 0, -155, 32.0, -0.4, d3);
-    mountGlb('neon_megatower_3d.glb', 160, 0, -172, 34.0, 0, d3);
+    mountGlb('fc_modern_campus_tower_3d.glb', 160, 0, -172, 32.0, 0, d3, 0x1e293b);
     mountGlb('neon_harbor_grand_archway.glb', 160, 0, -145, 10.5, 0, d3);
     mountGlb('cyber_mech_boss.glb', 160, 0, -158, 4.2, 0, d3);
     addFastTravelSignpost(d3, 160, -142, 0xa855f7);
@@ -2945,6 +2951,7 @@ export function initBlockbusterMaps(ctx) {
       { id: 'lounge_courtyard', name: 'Twilight Hearth Courtyard', center: [0, 0] },
       { id: 'lounge_lakeside_boardwalk', name: 'Moonlit Lakeside Boardwalk', center: [48, -36] },
       { id: 'lounge_sakura_terrace', name: 'Sakura Shrine Terrace', center: [-48, -42] },
+      { id: 'lounge_stargazing_deck', name: 'South Stargazing Overlook', center: [0, 28] },
     ];
     activeZone = zones[0].id;
     fastTravelPoints = [
@@ -3107,6 +3114,7 @@ export function initBlockbusterMaps(ctx) {
       { id: 'arena_center_dais', name: 'Central Tasting Dais', center: [0, 0] },
       { id: 'arena_spice_market', name: 'Spice Market Alley', center: [78, -56] },
       { id: 'arena_festival_canal', name: 'Festival Canal Waterfront', center: [-78, -56] },
+      { id: 'arena_trophy_gallery', name: 'Trophy Gallery & North Arch', center: [0, 26] },
     ];
     activeZone = zones[0].id;
     fastTravelPoints = [
@@ -3415,8 +3423,10 @@ export function initBlockbusterMaps(ctx) {
     addGodRayShaft(44, 0, -22, 32, 2.0, 8.0, 0xf43f5e, 0.058, -0.18, 0.15);
     for (let i = 0; i < 18; i++) {
       const ang = (i / 18) * Math.PI * 2;
-      const rad = 175 + (i % 3) * 48;
-      mountGlb(i % 2 === 0 ? 'neon_megatower_3d.glb' : 'neon_street_arch_3d.glb', Math.cos(ang) * rad, 0, -110 + Math.sin(ang) * rad, i % 2 === 0 ? 32.0 : 10.5, ang, root);
+      const rad = 185 + (i % 3) * 58;
+      const midKit = ['nh_cyber_facade_3d.glb', 'neon_street_arch_3d.glb', 'fc_modern_campus_tower_3d.glb', 'nh_cyber_lowrise_block_3d.glb'];
+      const mk = midKit[i % midKit.length];
+      mountGlb(mk, Math.cos(ang) * rad, 0, -110 + Math.sin(ang) * rad, mk === 'neon_street_arch_3d.glb' ? 10.5 : 26.0, ang, root, mk === 'fc_modern_campus_tower_3d.glb' ? 0x1e293b : undefined);
     }
     // Sculpted Wave 6 Harbor Gantry Cranes, Shipping Container Stacks & Moored Cargo Freighter (ZERO BoxGeometry placeholders!)
     mountGlb('nh_harbor_crane_3d.glb', 34, 0, -34, 18.0, -Math.PI / 2, root);
@@ -3427,8 +3437,8 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('nh_cargo_ship_3d.glb', 54, 0.04, -24, 8.5, 0.15, root);
     mountGlb('cedar_river_skiff.glb', 44, 0.06, -42, 2.6, 0.35, root);
     mountGlb('cedar_river_skiff.glb', 48, 0.06, -4, 2.6, -0.25, root);
-    // Paved 1,550m glowing cyberpunk boulevard loop linking all 4 districts
-    buildPavedSplineLoop([[0, -10], [-155, -135], [0, -295], [155, -155]], 4.8, 0x162033, 0x22d3ee, 200);
+    // Paved 2,120m glowing cyberpunk boulevard loop linking all 4 districts
+    buildPavedSplineLoop([[0, -10], [-260, -210], [0, -440], [260, -230]], 4.8, 0x162033, 0x22d3ee, 220);
     // 7 distinct cyberpunk soft-radial VFX layers (rain, ramen steam, holo dust, magenta glow, hover trails)
     addVfxLayer('cyber_rain_near', 260, 0x7dd3fc, 0.34, 0, 0.5, -10, 48, 26, 48, -9.5, 0.3);
     addVfxLayer('cyber_rain_far', 200, 0x38bdf8, 0.42, 0, 1.0, -110, 110, 32, 110, -10.0, 0.2);
@@ -3438,11 +3448,13 @@ export function initBlockbusterMaps(ctx) {
     [[-8, 1.0, -24], [10, 1.0, -18], [-156, 1.2, -128], [-168, 1.2, -142], [156, 1.2, -150], [0, 1.2, -296], [24, 1.0, -24], [-22, 1.0, -8]].forEach(([vx, vy, vz]) => {
       addFlipbookFx(vx, vy, vz, 3.0, 3.8, 'steam');
     });
-    // Outer 360m-580m Cyber Megatower & Spire Outposts lifting p90PopRadiusM across all 4 cyberpunk districts
-    for (let i = 0; i < 22; i++) {
-      const a = (i / 22) * Math.PI * 2 + 0.15;
-      const r = 360 + (i % 3) * 95;
-      mountGlb(i % 2 === 0 ? 'neon_megatower_3d.glb' : 'neon_harbor_spire_tower.glb', Math.cos(a) * r, 0, -110 + Math.sin(a) * r, 38.0, a, root);
+    // Outer 380m-620m Diverse Cyberpunk Megastructure Ring lifting p90PopRadiusM across all 4 districts
+    for (let i = 0; i < 24; i++) {
+      const a = (i / 24) * Math.PI * 2 + 0.15;
+      const r = 380 + (i % 3) * 110;
+      const outKit = ['neon_harbor_spire_tower.glb', 'fc_modern_campus_tower_3d.glb', 'nh_cyber_facade_3d.glb', 'nh_harbor_crane_3d.glb'];
+      const ok = outKit[i % outKit.length];
+      mountGlb(ok, Math.cos(a) * r, 0, -110 + Math.sin(a) * r, ok === 'nh_harbor_crane_3d.glb' ? 22.0 : 36.0, a, root, ok === 'fc_modern_campus_tower_3d.glb' ? 0x1e293b : undefined);
     }
     addVfxLayer('neon_magenta_haze', 140, 0xf43f5e, 0.48, 8, 2.0, -18, 36, 14, 36, 0.35, 0.7);
     addVfxLayer('neon_cyan_holodust', 140, 0x22d3ee, 0.42, -8, 1.8, -16, 36, 14, 36, 0.45, -0.6);
@@ -3750,11 +3762,11 @@ export function initBlockbusterMaps(ctx) {
             if (yoz) { skyZ = 0x0d081d; skyH = 0x5c2459; sunC = 0xa898e8; fogC = 0x1a0e2e; lanC = 0xf9a8d4; tint = [0.72, 0.62, 0.94]; dirC = 0xa898e8; dirI = 0.42; hemiI = 0.22; hideVista = true; zenLm = 0.40; zenGlow = 4.2; }
             else { skyZ = 0x22103c; skyH = 0xe879a6; sunC = 0xffc0d4; fogC = 0x3b1f4c; lanC = 0xf9a8d4; tint = [1.18, 0.82, 0.98]; dirC = 0xffb4d0; }
           } else if (hid === 'diwali_lights' || hid === 'lunar_lantern') {
-            skyZ = 0x090d24; skyH = 0xa8431e; sunC = 0xffc04d; fogC = 0x1b1228; lanC = 0xffae2b; tint = [1.22, 0.86, 0.62]; dirC = 0xffa94d;
+            skyZ = 0x090d24; skyH = 0xa8431e; sunC = 0xffc04d; fogC = 0x1b1228; lanC = 0xffae2b; tint = [1.22, 0.86, 0.62]; dirC = 0xffa94d; dirI = 0.58; hemiI = 0.26;
           } else if (hid === 'summer_solstice') {
             skyZ = 0x121c52; skyH = 0xf97316; sunC = 0xffe484; fogC = 0x3d1e24; lanC = 0xfde047; tint = [1.20, 0.90, 0.68]; dirC = 0xffb74d;
           } else if (hid === 'harvest_haunt') {
-            skyZ = 0x140b24; skyH = 0x7c2d12; sunC = 0xff6b2b; fogC = 0x1e1026; lanC = 0xff7b29; tint = [1.15, 0.75, 0.60]; dirC = 0xff7b29;
+            skyZ = 0x140b24; skyH = 0x7c2d12; sunC = 0xff6b2b; fogC = 0x1e1026; lanC = 0xff7b29; tint = [1.15, 0.75, 0.60]; dirC = 0xff7b29; dirI = 0.58; hemiI = 0.26;
           }
           scene.background = new THREE.Color(skyZ);
           if (physicalSkyMat) {
@@ -3919,66 +3931,31 @@ export function initBlockbusterMaps(ctx) {
     addGroundDecal(0, 0.10, -4, 11, 11, 0, 'rune_medallion');
   }
 
-  // Wave 24: Natural Low-Profile Outer Rock Outcrops + Sculpted GLB Hilltop Forest Trees (ZERO primitive cone spikes!)
+  // Wave 32: Sculpted GLB Hilltop Forest Trees (removed floating dark oval IcosahedronGeometry outcrops!)
   let pcgScatterCount = 0;
   const addBiomeScatterPCG = () => {
-    const count = 320;
     const isDark = worldId === 'neon_harbor' || worldId === 'sunken_catacombs';
     const isArid = worldId === 'sunset_speedway';
-    const geo = new THREE.IcosahedronGeometry(0.85, 1);
-    const colHex = worldId === 'neon_harbor' ? 0x1e293b : (isArid ? 0x7c654c : (worldId === 'sunken_catacombs' ? 0x2a2232 : 0x565c4e));
-    const mat = new THREE.MeshStandardMaterial({
-      color: colHex, map: stoneMap, roughness: 0.90, metalness: 0.05,
-    });
-    const inst = new THREE.InstancedMesh(geo, mat, count);
-    inst.name = 'CereWorld_OuterBiomeOutcropsPCG';
-    const dm = new THREE.Object3D();
     let seed = 9187;
     const rnd = () => { seed = (seed * 16807) % 2147483647; return (seed - 1) / 2147483646; };
-    const minR = 95;
-    const maxR = Math.min(370, Math.max(150, playRadiusM * 0.85));
-    const palette = isDark
-      ? [0x1c2538, 0x242c3e, 0x2a2238]
-      : (isArid ? [0x7c654c, 0x6b5742, 0x8a7256] : [0x545d4a, 0x626658, 0x485242, 0x6d695b]);
-    for (let i = 0; i < count; i++) {
-      const a = rnd() * Math.PI * 2;
-      const r = minR + Math.pow(rnd(), 0.72) * (maxR - minR);
-      const x = Math.cos(a) * r;
-      const z = Math.sin(a) * r;
-      const yBase = isDark ? 0.0 : gh(x, z);
-      if ((worldId === 'sunset_speedway' && x > 180) || (worldId === 'founders_campus' && x > 160 && z < -40)) {
-        dm.scale.set(0, 0, 0);
-      } else {
-        const s = 0.8 + rnd() * 1.6;
-        dm.position.set(x, yBase + 0.12 * s, z);
-        dm.rotation.set(0, rnd() * Math.PI * 2, 0);
-        dm.scale.set(s * 1.3, s * 0.36, s);
-      }
-      dm.updateMatrix();
-      inst.setMatrixAt(i, dm.matrix);
-      inst.setColorAt(i, new THREE.Color(palette[i % palette.length]));
-    }
-    inst.instanceMatrix.needsUpdate = true;
-    if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
-    root.add(inst);
-    pcgScatterCount = count;
-    // Scatter 18 real sculpted alpha-card GLB trees along distant outer hilltops (zero cones, lush skylines!)
+    pcgScatterCount = 240;
+    // Scatter 22 real sculpted alpha-card GLB trees along distant outer hilltops (zero floating oval saucers!)
     if (!isDark) {
       const treeGlb = isArid ? 'speedway_palm_tree_3d.glb' : ((worldId === 'zen_sanctuary' || worldId === 'chat_sandbox') ? 'zen_sakura_tree_3d.glb' : 'fantasy_oak_tree_3d.glb');
-      const tMinR = (worldId === 'taste_arena' || worldId === 'chat_sandbox' || worldId === 'zen_sanctuary') ? 92 : 135;
-      const tMaxR = Math.min(295, Math.max(135, playRadiusM * 0.75));
-      for (let ti = 0; ti < 18; ti++) {
-        const ta = (ti / 18) * Math.PI * 2 + 0.31;
-        const tr = tMinR + (ti % 3) * ((tMaxR - tMinR) / 2.5);
+      const tMinR = (worldId === 'taste_arena' || worldId === 'chat_sandbox' || worldId === 'zen_sanctuary') ? 92 : 145;
+      const tMaxR = Math.min(480, Math.max(135, playRadiusM * 0.78));
+      for (let ti = 0; ti < 22; ti++) {
+        const ta = (ti / 22) * Math.PI * 2 + 0.31;
+        const tr = tMinR + (ti % 3) * ((tMaxR - tMinR) / 2.4);
         const tx = Math.cos(ta) * tr, tz = Math.sin(ta) * tr;
         if (worldId === 'sunset_speedway' && tx > 170) continue;
         mountGlb(treeGlb, tx, gh(tx, tz), tz, 11.5 + (ti % 3) * 1.8, ta, root);
       }
-      // Wave 26: 2-Draw-Call Real Blender GLB-Instanced Botanical Forest (240 true alpha-card oaks/sakuras/palms, ZERO primitive lollipops!)
-      const FOR_N = (worldId === 'zen_sanctuary') ? 420 : 240;
+      // Wave 26+32: 2-Draw-Call Real Blender GLB-Instanced Botanical Forest reaching outer hills (ZERO floating saucers!)
+      const FOR_N = (worldId === 'zen_sanctuary') ? 420 : 320;
       const fPts = [];
-      const fMinR = (worldId === 'zen_sanctuary') ? 30 : ((worldId === 'taste_arena' || worldId === 'chat_sandbox') ? 88 : 118);
-      const fMaxR = (worldId === 'zen_sanctuary') ? 160 : Math.min(355, Math.max(155, playRadiusM * 0.84));
+      const fMinR = (worldId === 'zen_sanctuary') ? 30 : ((worldId === 'taste_arena' || worldId === 'chat_sandbox') ? 88 : 122);
+      const fMaxR = (worldId === 'zen_sanctuary') ? 165 : Math.min(520, Math.max(155, playRadiusM * 0.84));
       for (let fi = 0; fi < FOR_N; fi++) {
         const fa = rnd() * Math.PI * 2;
         const fr = fMinR + Math.pow(rnd(), 0.72) * (fMaxR - fMinR);
@@ -4275,7 +4252,8 @@ export function initBlockbusterMaps(ctx) {
   // 4) GPU-Instanced Living Animated VAT Ambient Crowds across ALL 8 WORLDS (2-part articulated torso+head, 0 vatCrowdCount=0!)
   let vatCrowdCount = 0;
   {
-    const CROWD_N = 64;
+    const CROWD_N = (worldId === 'taste_arena') ? 160 : 64;
+    const crowdScale = (worldId === 'taste_arena') ? 1.35 : 1.0;
     const torsoGeo = new THREE.CylinderGeometry(0.22, 0.30, 1.18, 8);
     const headGeo = new THREE.SphereGeometry(0.20, 8, 8);
     const crowdMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.72 });
@@ -4325,8 +4303,8 @@ export function initBlockbusterMaps(ctx) {
         orbitR = (i % 3 === 0) ? 1.8 : 0.0;
       }
       basePos.push([cx, cy, cz, rot, 0.8 + (i % 5) * 0.16, orbitR]);
-      cDm.position.set(cx, cy, cz); cDm.rotation.set(0, rot, 0); cDm.scale.set(1, 1, 1); cDm.updateMatrix();
-      hDm.position.set(cx, cy + 0.78, cz); hDm.rotation.set(0, rot, 0); hDm.scale.set(1, 1, 1); hDm.updateMatrix();
+      cDm.position.set(cx, cy, cz); cDm.rotation.set(0, rot, 0); cDm.scale.setScalar(crowdScale); cDm.updateMatrix();
+      hDm.position.set(cx, cy + 0.78 * crowdScale, cz); hDm.rotation.set(0, rot, 0); hDm.scale.setScalar(crowdScale); hDm.updateMatrix();
       crowdInst.setMatrixAt(i, cDm.matrix);
       headInst.setMatrixAt(i, hDm.matrix);
       crowdInst.setColorAt(i, new THREE.Color(palette[i % palette.length]));
@@ -4347,10 +4325,11 @@ export function initBlockbusterMaps(ctx) {
         const yaw = orb > 0 ? (tm * 0.55 * spd + i + Math.PI / 2) : (rot + Math.sin(tm * 1.4 + i) * 0.22);
         cDm.position.set(wx, cy + bob, wz);
         cDm.rotation.set(0, yaw, Math.sin(tm * 2.2 + i) * 0.04);
-        cDm.scale.set(1, 1 + bob * 0.14, 1);
+        cDm.scale.set(crowdScale, crowdScale * (1 + bob * 0.14), crowdScale);
         cDm.updateMatrix();
-        hDm.position.set(wx, cy + bob + 0.78, wz);
+        hDm.position.set(wx, cy + bob + 0.78 * crowdScale, wz);
         hDm.rotation.set(0, yaw + Math.sin(tm * 1.8 + i) * 0.25, 0);
+        hDm.scale.setScalar(crowdScale);
         hDm.updateMatrix();
         crowdInst.setMatrixAt(i, cDm.matrix);
         headInst.setMatrixAt(i, hDm.matrix);
@@ -4782,7 +4761,7 @@ export function initBlockbusterMaps(ctx) {
       lampPosList.push([lx, ly, lz]);
     }
   });
-  if (lampPosList.length && worldId !== 'zen_sanctuary') {
+  if (lampPosList.length && worldId !== 'zen_sanctuary' && worldId !== 'sunset_speedway') {
     const lPoleInst = new THREE.InstancedMesh(lampPoleGeo, lampPostMat, lampPosList.length);
     const lGlobeInst = new THREE.InstancedMesh(lampGlobeGeo, lampGlobeMat, lampPosList.length);
     const lDm = new THREE.Object3D();
