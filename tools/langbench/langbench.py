@@ -387,6 +387,118 @@ def run_benchmark() -> dict[str, Any]:
             "passed": r3b_ok,
         }
 
+        # --- 7. Waves A3-A5 & B1-B4 Frontier `.ax` Suite (SROA + Generics + Option + @[abba] + axon_beats_all.ax) ---
+        frontier_ax = td_path / "frontier_sroa_opt_gen.ax"
+        frontier_out = td_path / "frontier_bin"
+        frontier_ax.write_text(
+            r"""type Vec2 = {
+    x: i64,
+    y: i64,
+    ghost non_neg: _.x >= 0,
+}
+
+@[verified]
+fn clamp_hi<T>(a: T, b: T) -> T {
+    if a > b { a } else { b }
+}
+
+@[abba]
+@[verified]
+@[total]
+fn abba_kernel(n: i64) -> i64 {
+    let k = 8
+    let mut v = Vec2 { x: 1, y: 2 }
+    let mut i = 0
+    while i < n {
+        v.x += (i * k + 0) + 1
+        v.y += (v.x ^ i)
+        i += 1
+    }
+    let mut o: Option<i64> = None
+    if v.x > 0 {
+        o = Some(v.y)
+    }
+    clamp_hi::<i64>(v.x, o.unwrap_or(0))
+}
+
+fn main() -> i64 {
+    abba_kernel(1000)
+}
+""",
+            encoding="utf-8",
+        )
+        t0 = time.perf_counter()
+        rc_fb = subprocess.run(
+            [str(axon_metal_bin), "build-bin", str(frontier_ax), "-o", str(frontier_out), "--entry", "main", "--print-i64", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        fb_compile_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        fb_run_ms, fb_stdout = _median_run_ms([str(frontier_out)], runs=3) if rc_fb.returncode == 0 else (0.0, "")
+        # Reference calculation for abba_kernel(1000)
+        vx, vy = 1, 2
+        for i in range(1000):
+            vx += i * 8 + 1
+            vy += vx ^ i
+        want_frontier = max(vx, vy)
+        fb_ok = rc_fb.returncode == 0 and int(fb_stdout.splitlines()[-1].strip()) == want_frontier
+
+        # 7B: First-class @[abba] self-opt cold + warm proof-carrying cache hit
+        abba_cache = td_path / "abba_cache.jsonl"
+        rc_abba_cold = subprocess.run(
+            [str(axon_metal_bin), "abba-opt", str(frontier_ax), "--cache", str(abba_cache), "--iters", "200", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        abba_cold = json.loads(rc_abba_cold.stdout) if rc_abba_cold.returncode == 0 else {}
+        t0 = time.perf_counter()
+        rc_abba_warm = subprocess.run(
+            [str(axon_metal_bin), "abba-opt", str(frontier_ax), "--cache", str(abba_cache), "--iters", "200", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        abba_warm_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        abba_warm = json.loads(rc_abba_warm.stdout) if rc_abba_warm.returncode == 0 else {}
+        cold_fn = (abba_cold.get("functions") or [{}])[0]
+        warm_fn = (abba_warm.get("functions") or [{}])[0]
+        abba_ok = (
+            rc_abba_cold.returncode == 0
+            and rc_abba_warm.returncode == 0
+            and abba_cold.get("wrong_acc") == 0
+            and cold_fn.get("folds", 0) > 0
+            and cold_fn.get("promoted") is True
+            and cold_fn.get("cache_hit") is False
+            and warm_fn.get("cache_hit") is True
+        )
+
+        # 7C: examples/asi/axon_beats_all.ax
+        beats_ax = REPO_ROOT / "examples" / "asi" / "axon_beats_all.ax"
+        rc_beats = subprocess.run([str(axon_bin), "run", str(beats_ax)], capture_output=True, text=True, timeout=30)
+        beats_ok = (
+            rc_beats.returncode == 0
+            and "fast_mix_100=15050" in rc_beats.stdout
+            and "tensor_dot=70" in rc_beats.stdout
+            and "AXON_BEATS_ALL_OK" in rc_beats.stdout
+        )
+        task7_ok = fb_ok and abba_ok and beats_ok
+        if not task7_ok:
+            wrong_acc += 1
+        checks["task7_wave_b_frontier_sroa_generics_option_abba_ok"] = task7_ok
+        task7_frontier = {
+            "passed": task7_ok,
+            "sroa_generics_option_compile_ms": fb_compile_ms,
+            "sroa_generics_option_run_ms": fb_run_ms,
+            "sroa_generics_option_binary_bytes": frontier_out.stat().st_size if frontier_out.is_file() else 0,
+            "abba_folds": cold_fn.get("folds", 0),
+            "abba_speedup_x": cold_fn.get("speedup_x", 0.0),
+            "abba_warm_cache_hit": warm_fn.get("cache_hit", False),
+            "abba_warm_cache_ms": abba_warm_ms,
+            "axon_beats_all_ok": beats_ok,
+        }
+
     # --- 5. Honest 8-Dimension Scoreboard (0-100) + Option D Intent2Bytes Composite ---
     # Derived transparently from measured host numbers + primary-source capability matrix.
     rattle_median_byte_tax = statistics.median([x["byte_ratio"] for x in RATTLE_EMPIRICAL_PROOF_TAX])
@@ -517,6 +629,7 @@ def run_benchmark() -> dict[str, Any]:
                 "redteam_killed": ra_json.get("redteam_10op", {}).get("killed_count"),
             },
             "task6_wave_r3b_surface_verified_axon": task6_surface,
+            "task7_wave_b_frontier_ax_suite": task7_frontier,
         },
         "rattle_empirical_proof_tax": RATTLE_EMPIRICAL_PROOF_TAX,
         "intent_to_verified_bytes": intent2bytes,

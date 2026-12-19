@@ -272,6 +272,8 @@ pub struct AxonBoundsReport {
     pub bounds_elided_loops: usize,
     pub guarded_loops: usize,
     pub proved_facts: Vec<String>,
+    /// Wave B4 (Option D): true when `@[abba]` or `@[self_opt]` is attached to this function.
+    pub abba_opt: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -814,6 +816,7 @@ impl AxonParser {
                 le_facts.insert(pair);
             }
         }
+        let abba_opt = attrs.iter().any(|a| a == "abba" || a == "self_opt");
         let mut report = AxonBoundsReport {
             fn_name: name.clone(),
             slice_params,
@@ -824,6 +827,7 @@ impl AxonParser {
                 .iter()
                 .map(|(a, b)| format!("{a} <= {b}"))
                 .collect(),
+            abba_opt,
         };
         if !self.slice_len_vars.is_empty() {
             body = apply_slice_bounds_elision(

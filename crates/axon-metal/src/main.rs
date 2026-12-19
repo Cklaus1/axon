@@ -174,6 +174,19 @@ enum Commands {
     },
     /// Run Wave R3A Rattle-borrowed audit suite (opt fallbacks, specialization fuel, stack depth, contract lint, 10-op redteam, isolated build env)
     RattleAudit,
+    /// Wave B4 (Option D): Differential-fuzz + interleaved hardware ABBA self-optimization for `@[abba]` / `@[self_opt]` `.ax` functions with proof-carrying cache
+    AbbaOpt {
+        input: PathBuf,
+        /// Optional proof-carrying JSONL cache path (keyed by ir_sha256)
+        #[arg(long)]
+        cache: Option<PathBuf>,
+        /// Hardware timing iterations per ABBA block
+        #[arg(long, default_value_t = 200)]
+        iters: usize,
+        /// Print structured JSON receipt (`axon.abba.receipt/1`)
+        #[arg(long)]
+        json: bool,
+    },
     /// Query handle-addressed SSA-DAG nodes in a `.metal` or `axon.metal.ir/1` `.json` module
     Query {
         input: PathBuf,
@@ -1020,6 +1033,233 @@ fn affine_audit(a: gp<i64> @reg(rdi), b: gp<i64> @reg(rsi), c: gp<i64> @reg(rdx)
             println!("{}", serde_json::to_string_pretty(&out)?);
             if !all_ok {
                 return Err("rattle-audit failed".into());
+            }
+        }
+        Commands::AbbaOpt {
+            input,
+            cache,
+            iters,
+            json,
+        } => {
+            use axon_polyglot::frontend_axon::parse_axon_with_bounds_report;
+            use axon_polyglot::ir::PolyType;
+            use axon_polyglot::native_x86_64::{
+                compile_module_to_x86_64, compile_module_to_x86_64_unoptimized,
+                optimize_poly_module, NativeJitModule,
+            };
+            use sha2::{Digest, Sha256};
+            use std::io::Write;
+            use std::time::Instant;
+
+            let src = std::fs::read_to_string(&input)?;
+            let mod_name = input
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("abba_mod");
+            let (module, reports) = parse_axon_with_bounds_report(mod_name, &src)?;
+            let report_map: std::collections::HashMap<String, _> = reports
+                .into_iter()
+                .map(|r| (r.fn_name.clone(), r))
+                .collect();
+
+            // Select `@[abba]` / `@[self_opt]` functions (or all 0/1-arg i64->i64 functions if none tagged)
+            let tagged: Vec<_> = module
+                .functions
+                .iter()
+                .filter(|f| report_map.get(&f.name).map_or(false, |r| r.abba_opt))
+                .collect();
+            let targets: Vec<_> = if !tagged.is_empty() {
+                tagged
+            } else {
+                module
+                    .functions
+                    .iter()
+                    .filter(|f| {
+                        f.ret_type == PolyType::I64
+                            && f.params.len() <= 1
+                            && f.params.iter().all(|p| p.ty == PolyType::I64)
+                    })
+                    .collect()
+            };
+            if targets.is_empty() {
+                return Err("abba-opt: no eligible @[abba] or i64->i64 functions found".into());
+            }
+
+            // Load optional proof-carrying cache (ir_sha256 -> receipt JSON)
+            let mut cache_map: std::collections::HashMap<String, serde_json::Value> =
+                std::collections::HashMap::new();
+            if let Some(ref cpath) = cache {
+                if let Ok(text) = std::fs::read_to_string(cpath) {
+                    for line in text.lines() {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+                            if val.get("wrong_acc").and_then(|v| v.as_u64()) == Some(0)
+                                && val.get("promoted").and_then(|v| v.as_bool()) == Some(true)
+                            {
+                                if let Some(sha) = val.get("ir_sha256").and_then(|v| v.as_str()) {
+                                    cache_map.insert(sha.to_string(), val);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut results = Vec::new();
+            let mut total_wrong_acc = 0u64;
+            let bench_iters = iters.max(10);
+
+            for func in targets {
+                if !(func.ret_type == PolyType::I64
+                    && func.params.len() <= 1
+                    && func.params.iter().all(|p| p.ty == PolyType::I64))
+                {
+                    return Err(format!(
+                        "abba-opt: function `{}` must have 0 or 1 i64 param and return i64",
+                        func.name
+                    )
+                    .into());
+                }
+                let mut hasher = Sha256::new();
+                hasher.update(serde_json::to_vec(func)?);
+                let ir_sha256 = format!("{:x}", hasher.finalize());
+                let bounds_elided_loops = report_map
+                    .get(&func.name)
+                    .map(|r| r.bounds_elided_loops)
+                    .unwrap_or(0);
+
+                if let Some(mut cached) = cache_map.get(&ir_sha256).cloned() {
+                    if let Some(obj) = cached.as_object_mut() {
+                        obj.insert("cache_hit".into(), serde_json::json!(true));
+                    }
+                    results.push(cached);
+                    continue;
+                }
+
+                // Compile the full module (preserving helper & monomorphized generic callees)
+                let (_, folds) = optimize_poly_module(&module);
+                let base_art = compile_module_to_x86_64_unoptimized(&module)?;
+                let opt_art = compile_module_to_x86_64(&module)?;
+                let base_jit = NativeJitModule::from_artifact(&base_art)?;
+                let opt_jit = NativeJitModule::from_artifact(&opt_art)?;
+
+                let mut wrong_acc = 0u64;
+                let (base_ns, opt_ns) = if func.params.is_empty() {
+                    let fb: extern "C" fn() -> i64 = unsafe { base_jit.get_fn(&func.name)? };
+                    let fo: extern "C" fn() -> i64 = unsafe { opt_jit.get_fn(&func.name)? };
+                    if fb() != fo() {
+                        wrong_acc += 1;
+                    }
+                    // Interleaved A-B-B-A hardware timing
+                    let t_a1 = Instant::now();
+                    let mut sink = 0i64;
+                    for _ in 0..bench_iters {
+                        sink = sink.wrapping_add(fb());
+                    }
+                    let a1 = t_a1.elapsed().as_nanos() as f64 / bench_iters as f64;
+                    let t_b1 = Instant::now();
+                    for _ in 0..bench_iters {
+                        sink = sink.wrapping_add(fo());
+                    }
+                    let b1 = t_b1.elapsed().as_nanos() as f64 / bench_iters as f64;
+                    let t_b2 = Instant::now();
+                    for _ in 0..bench_iters {
+                        sink = sink.wrapping_add(fo());
+                    }
+                    let b2 = t_b2.elapsed().as_nanos() as f64 / bench_iters as f64;
+                    let t_a2 = Instant::now();
+                    for _ in 0..bench_iters {
+                        sink = sink.wrapping_add(fb());
+                    }
+                    let a2 = t_a2.elapsed().as_nanos() as f64 / bench_iters as f64;
+                    std::hint::black_box(sink);
+                    ((a1 + a2) * 0.5, (b1 + b2) * 0.5)
+                } else {
+                    let fb: extern "C" fn(i64) -> i64 = unsafe { base_jit.get_fn(&func.name)? };
+                    let fo: extern "C" fn(i64) -> i64 = unsafe { opt_jit.get_fn(&func.name)? };
+                    for &inp in &[0i64, 1, 2, 7, 15, 32, 64, 100, 1000] {
+                        if fb(inp) != fo(inp) {
+                            wrong_acc += 1;
+                        }
+                    }
+                    let probe = 1000i64;
+                    let mut sink = 0i64;
+                    let t_a1 = Instant::now();
+                    for _ in 0..bench_iters {
+                        sink = sink.wrapping_add(fb(probe));
+                    }
+                    let a1 = t_a1.elapsed().as_nanos() as f64 / bench_iters as f64;
+                    let t_b1 = Instant::now();
+                    for _ in 0..bench_iters {
+                        sink = sink.wrapping_add(fo(probe));
+                    }
+                    let b1 = t_b1.elapsed().as_nanos() as f64 / bench_iters as f64;
+                    let t_b2 = Instant::now();
+                    for _ in 0..bench_iters {
+                        sink = sink.wrapping_add(fo(probe));
+                    }
+                    let b2 = t_b2.elapsed().as_nanos() as f64 / bench_iters as f64;
+                    let t_a2 = Instant::now();
+                    for _ in 0..bench_iters {
+                        sink = sink.wrapping_add(fb(probe));
+                    }
+                    let a2 = t_a2.elapsed().as_nanos() as f64 / bench_iters as f64;
+                    std::hint::black_box(sink);
+                    ((a1 + a2) * 0.5, (b1 + b2) * 0.5)
+                };
+
+                total_wrong_acc += wrong_acc;
+                let speedup_x = if opt_ns > 0.0 {
+                    (base_ns / opt_ns * 1000.0).round() / 1000.0
+                } else {
+                    1.0
+                };
+                let promoted = wrong_acc == 0 && (folds > 0 || opt_art.code.len() <= base_art.code.len()) && speedup_x >= 0.98;
+                let entry = serde_json::json!({
+                    "schema": "axon.abba.receipt/1",
+                    "fn_name": func.name,
+                    "ir_sha256": ir_sha256,
+                    "folds": folds,
+                    "base_code_bytes": base_art.code.len(),
+                    "opt_code_bytes": opt_art.code.len(),
+                    "wrong_acc": wrong_acc,
+                    "base_ns": (base_ns * 10.0).round() / 10.0,
+                    "opt_ns": (opt_ns * 10.0).round() / 10.0,
+                    "speedup_x": speedup_x,
+                    "promoted": promoted,
+                    "cache_hit": false,
+                    "bounds_elided_loops": bounds_elided_loops,
+                    "external_tools_invoked": [],
+                });
+                if promoted {
+                    if let Some(ref cpath) = cache {
+                        if let Some(parent) = cpath.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(cpath)
+                        {
+                            let _ = writeln!(f, "{}", serde_json::to_string(&entry)?);
+                        }
+                    }
+                }
+                results.push(entry);
+            }
+
+            let out = serde_json::json!({
+                "schema": "axon.abba.receipt/1",
+                "passed": total_wrong_acc == 0,
+                "wrong_acc": total_wrong_acc,
+                "functions": results,
+            });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            }
+            if total_wrong_acc != 0 {
+                return Err(format!("abba-opt failed: wrong_acc={total_wrong_acc}").into());
             }
         }
     }

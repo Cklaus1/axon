@@ -9220,8 +9220,22 @@ impl<'a> FnCompiler<'a> {
 
 /// Compile a `PolyModule` directly to x86_64 machine code with ZERO LLVM, ZERO clang, ZERO external tools.
 pub fn compile_module_to_x86_64(module: &PolyModule) -> Result<NativeX86Artifact> {
+    compile_module_to_x86_64_inner(module, true)
+}
+
+/// Wave B4 (Option D): Compile an unoptimized baseline `PolyModule` directly to x86_64 machine code
+/// for hardware A-B-B-A self-optimization comparison against `compile_module_to_x86_64`.
+pub fn compile_module_to_x86_64_unoptimized(module: &PolyModule) -> Result<NativeX86Artifact> {
+    compile_module_to_x86_64_inner(module, false)
+}
+
+fn compile_module_to_x86_64_inner(module: &PolyModule, run_opt: bool) -> Result<NativeX86Artifact> {
     let t0 = Instant::now();
-    let (opt_mod, opt_folds) = optimize_poly_module(module);
+    let (opt_mod, opt_folds) = if run_opt {
+        optimize_poly_module(module)
+    } else {
+        (module.clone(), 0)
+    };
 
     let mut fn_sigs: HashMap<String, (Vec<PolyType>, PolyType)> = HashMap::new();
     let mut ret_types: HashMap<String, PolyType> = HashMap::new();
