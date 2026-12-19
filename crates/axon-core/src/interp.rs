@@ -11717,4 +11717,86 @@ fn main() {
             );
         }
     }
+
+    #[test]
+    fn test_wave_a5_tensor_dot_f64_and_os_axond_rpc() {
+        let ok_src = r#"
+fn main() {
+    let d = tensor_dot_f64([1.0, 2.0, 3.0, 4.0, 5.0], [2.0, 3.0, 4.0, 5.0, 6.0])
+    println(to_str(d))
+}
+"#;
+        let tokens: Vec<_> = crate::lexer::Lexer::tokenize(ok_src)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.0)
+            .collect();
+        let prog = crate::parser::Parser::new(tokens).parse_program().unwrap();
+        let (code, out) = run_program_capturing(&prog);
+        assert_eq!(code, 0, "tensor_dot_f64 failed: {out}");
+        assert!(out.trim() == "70" || out.trim() == "70.0", "unexpected dot: {out}");
+
+        let bad_len = r#"
+fn main() {
+    let d = tensor_dot_f64([1.0, 2.0], [3.0])
+    println(to_str(d))
+}
+"#;
+        let tokens_b: Vec<_> = crate::lexer::Lexer::tokenize(bad_len)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.0)
+            .collect();
+        let prog_b = crate::parser::Parser::new(tokens_b).parse_program().unwrap();
+        let (code_b, _) = run_program_capturing(&prog_b);
+        assert_ne!(code_b, 0, "mismatched lengths must fail closed");
+
+        #[cfg(unix)]
+        {
+            use std::io::{Read, Write};
+            use std::os::unix::net::UnixListener;
+            let sock = std::env::temp_dir().join(format!(
+                "axon_wave_a5_rpc_{}.sock",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&sock);
+            let listener = UnixListener::bind(&sock).expect("bind mock axond sock");
+            let server = std::thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut lb = [0u8; 4];
+                    s.read_exact(&mut lb).unwrap();
+                    let n = u32::from_be_bytes(lb) as usize;
+                    let mut body = vec![0u8; n];
+                    s.read_exact(&mut body).unwrap();
+                    let req = String::from_utf8(body).unwrap();
+                    assert!(req.contains("desktop.hud"), "req={req}");
+                    let resp = br#"{"schema":"axon.os.rpc/1","id":1,"ok":true,"result":{"rooms":2}}"#;
+                    s.write_all(&(resp.len() as u32).to_be_bytes()).unwrap();
+                    s.write_all(resp).unwrap();
+                }
+            });
+
+            let rpc_src = format!(
+                "fn main() {{\n\
+                    let r1 = os_axond_rpc(\"{}\", \"desktop.hud\", \"{{{{}}}}\")\n\
+                    let r2 = os_axond_rpc(\"/tmp/nonexistent_axon_sock_999999.sock\", \"desktop.hud\", \"\")\n\
+                    println(r1)\n\
+                    println(r2)\n\
+                }}\n",
+                sock.display()
+            );
+            let toks: Vec<_> = crate::lexer::Lexer::tokenize(&rpc_src)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.0)
+                .collect();
+            let p_rpc = crate::parser::Parser::new(toks).parse_program().unwrap();
+            let (rc_rpc, out_rpc) = run_program_capturing(&p_rpc);
+            let _ = server.join();
+            let _ = std::fs::remove_file(&sock);
+            assert_eq!(rc_rpc, 0, "os_axond_rpc failed: {out_rpc}");
+            assert!(out_rpc.contains("\"rooms\":2"), "missing live RPC reply: {out_rpc}");
+            assert!(out_rpc.contains("\"ok\":false"), "missing fail-closed error JSON: {out_rpc}");
+        }
+    }
 }

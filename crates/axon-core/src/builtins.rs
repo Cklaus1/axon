@@ -2453,6 +2453,19 @@ pub const BUILTINS: &[BuiltinFn] = &[
         doc: "Wave F8: parses two @metal kernels and returns true iff mechanically proved BV64-equivalent \
               under metal-jit. Returns false (fail-closed) otherwise.",
     },
+    BuiltinFn {
+        name: "tensor_dot_f64",
+        params: &[("a", "[f64]"), ("b", "[f64]")],
+        ret: "f64",
+        doc: "Wave A5: computes the fast 4-way unrolled f64 dot product of two equal-length numeric arrays.",
+    },
+    BuiltinFn {
+        name: "os_axond_rpc",
+        params: &[("socket_path", "str"), ("method", "str"), ("params_json", "str")],
+        ret: "str",
+        doc: "Wave A5: sends a length-prefixed (>u32) axon.os.rpc/1 JSON request over AF_UNIX to axond \
+              and returns the JSON response string (or fail-closed error JSON).",
+    },
 ];
 
 // ── BuiltinSig (consumed by infer.rs) ────────────────────────────────────────
@@ -2601,8 +2614,8 @@ pub fn is_dict_type_str(s: &str) -> bool {
 pub fn is_browser_incompatible_builtin(name: &str) -> bool {
     matches!(
         name,
-        // No process model in a browser sandbox.
-        "exec"
+        // No process model or host AF_UNIX daemon in a browser sandbox.
+        "exec" | "os_axond_rpc"
             // R17 bare-metal HAL — raw hardware / privileged instructions.
             | "ptr_from_addr"
             | "volatile_load_u8" | "volatile_load_u16" | "volatile_load_u32" | "volatile_load_u64"
@@ -2665,7 +2678,7 @@ pub fn is_impure_builtin(name: &str) -> bool {
             | "println" | "print" | "eprintln" | "eprint"
             | "read_line" | "read_file" | "write_file" | "append_file" | "file_size"
             | "file_exists" | "dir_create" | "dir_list" | "file_copy" | "file_rename"
-            | "exec"
+            | "exec" | "os_axond_rpc"
             // network — raw HTTP
             | "http_get" | "http_post" | "http_sse" | "http_sse_post"
             // time / scheduling / randomness — non-deterministic
@@ -2812,7 +2825,7 @@ pub fn builtin_effect_row(name: &str) -> &'static [&'static str] {
         | "append_file" | "file_size" | "file_exists" | "dir_create" | "dir_list"
         | "file_copy" | "file_rename"
         | "env_var" | "exit" => &["IO"],
-        "exec" => &["IO"],
+        "exec" | "os_axond_rpc" => &["IO"],
 
         // Network — raw HTTP calls.
         "http_get" | "http_post" | "http_sse" | "http_sse_post" => &["Net"],
@@ -3002,11 +3015,13 @@ fn unclassified_io_axes(name: &str) -> Option<AdmissionAxes> {
         | "goal_clear"
         | "goal_count"
         | "sandbox_run" => Some(AdmissionAxes::NONE),
-        // Suspend-to-host: the HOST performs whatever I/O it likes on the
-        // program's behalf, so no axis can be ruled out.
-        "host_await" | "host_await_opt" | "host_await_val" | "host_await_val_opt" => {
-            Some(AdmissionAxes::ALL)
-        }
+        // Suspend-to-host and axond AF_UNIX RPC: the host daemon can perform
+        // privileged OS/world actions on the program's behalf, so require ALL axes.
+        "host_await"
+        | "host_await_opt"
+        | "host_await_val"
+        | "host_await_val_opt"
+        | "os_axond_rpc" => Some(AdmissionAxes::ALL),
         _ => None,
     }
 }

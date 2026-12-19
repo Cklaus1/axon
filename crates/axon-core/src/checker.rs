@@ -9808,6 +9808,7 @@ const RATTLE_IO_BUILTINS: &[&str] = &[
     "http_get",
     "http_post",
     "shell",
+    "os_axond_rpc",
     "exec",
     "env_get",
     "exit",
