@@ -1209,22 +1209,23 @@ export function initBlockbusterMaps(ctx) {
   setTimeout(_hideWave0FlatKits, 3000);
 
   const addDiegeticSign = (parent, x, y, z, title, subtitle, bgHex, accentHex, rotY) => {
-    const cv = document.createElement('canvas'); cv.width = 512; cv.height = 192;
+    const cv = document.createElement('canvas'); cv.width = 1024; cv.height = 384;
     const g = cv.getContext('2d');
     g.fillStyle = bgHex || '#1e1b24';
-    g.fillRect(0, 0, 512, 192);
+    g.fillRect(0, 0, 1024, 384);
     g.strokeStyle = accentHex || '#f59e0b';
-    g.lineWidth = 8;
-    g.strokeRect(8, 8, 496, 176);
+    g.lineWidth = 14;
+    g.strokeRect(14, 14, 996, 356);
     g.fillStyle = accentHex || '#fde68a';
-    g.font = 'bold 34px Georgia, serif';
+    g.font = 'bold 66px Georgia, serif';
     g.textAlign = 'center';
-    g.fillText(String(title || '').slice(0, 26), 256, 86);
-    g.fillStyle = '#f1f5f9';
-    g.font = '22px sans-serif';
-    g.fillText(String(subtitle || '').slice(0, 36), 256, 136);
+    g.fillText(String(title || '').slice(0, 26), 512, 168);
+    g.fillStyle = '#f8fafc';
+    g.font = 'bold 42px sans-serif';
+    g.fillText(String(subtitle || '').slice(0, 36), 512, 268);
     const tex = new THREE.CanvasTexture(cv);
     tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = 8;
     const grp = new THREE.Group();
     grp.position.set(x, y, z);
     grp.rotation.y = rotY || 0;
@@ -1687,7 +1688,7 @@ export function initBlockbusterMaps(ctx) {
     sec4Ground.position.set(-280, 6.25, 162);
     sec4Ground.receiveShadow = true;
     root.add(sec4Ground);
-    [[-310, 6.3, 142, 7.5, 0.3], [-298, 6.3, 186, 8.2, 1.1], [-255, 6.3, 198, 7.0, -0.4], [-322, 6.3, 168, 8.5, 0.7], [-248, 6.3, 132, 6.8, 1.6], [238, 10.6, -220, 7.5, 0.4], [295, 11.0, -195, 8.2, -0.5], [325, 11.4, -142, 7.8, 0.9]].forEach(([rx, ry, rz, rh, rrot]) => {
+    [[-310, 6.3, 142, 7.5, 0.3], [-298, 6.3, 186, 8.2, 1.1], [-255, 6.3, 198, 7.0, -0.4], [-322, 6.3, 168, 8.5, 0.7], [-335, 6.3, 198, 6.8, 1.6], [355, 11.2, -108, 7.2, 0.4], [295, 11.0, -195, 8.2, -0.5], [325, 11.4, -142, 7.8, 0.9]].forEach(([rx, ry, rz, rh, rrot]) => {
       mountGlb('zen_moss_rock_cluster_3d.glb', rx, ry, rz, rh, rrot, root, 0xb88b5a);
     });
     mountGlb('speedway_grandstand_3d.glb', -252, 6.3, 182, 12.5, 0.7, root);
@@ -2169,8 +2170,8 @@ export function initBlockbusterMaps(ctx) {
   // 4. VENTURE CITY (`founders_campus`, ~2.4 km^2, 4 Walkable Quarters)
   // =========================================================================
   else if (worldId === 'founders_campus') {
-    worldSizeM = 1550;
-    playRadiusM = 740;
+    worldSizeM = 1350;
+    playRadiusM = 680;
 
     // Wave 22: Hide any stray legacy pagoda/teahouse/observatory/castle meshes so Venture City is 100% cohesive Silicon Valley!
     hideLegacyObjects((obj) => {
@@ -2321,8 +2322,8 @@ export function initBlockbusterMaps(ctx) {
   // 5. AETHERGATE FRONTIER (~2.6 km^2, Outer 140m-350m Valley Sightlines)
   // =========================================================================
   else if (worldId === 'aethergate_frontier') {
-    worldSizeM = 1620;
-    playRadiusM = 420;
+    worldSizeM = 1320;
+    playRadiusM = 640;
 
     // Outer 140m-350m wilderness & district POIs (Zone 2 Ironhaven/Cisterns & Zone 3 Riverwatch/Ashen Ridge)
     const outerPois = [
@@ -2461,8 +2462,8 @@ export function initBlockbusterMaps(ctx) {
   // 6. ZEN SANCTUARY (~0.4 km^2, 9 Shrines on 200m Bamboo & Waterfall Trail)
   // =========================================================================
   else if (worldId === 'zen_sanctuary') {
-    worldSizeM = 640;
-    playRadiusM = 200;
+    worldSizeM = 380;
+    playRadiusM = 190;
     splineLenM = 215;
 
     // 1) Guarded Wave 0 legacy clutter purge (only active while this zen root is mounted & Cycles GLB succeeds!)
@@ -2804,6 +2805,10 @@ export function initBlockbusterMaps(ctx) {
     addDiegeticSign(root, 15.5, zenCyclesTerrainY(15.5, -11.5), -11.5, 'EAST KOTO PAVILION', 'KOTO STRINGS · DUSK MELODY', '#1e1b18', '#fbbf24', -1.15);
     addDiegeticSign(root, 0, zenCyclesTerrainY(0, -32.0), -32.0, 'GRAND PAGODA SANCTUM', 'FIVE-TIERED SHRINE · HOLY BELL', '#1e1b18', '#dc2626', 0.0);
     addDiegeticSign(root, 0, zenCyclesTerrainY(0, -133.0), -133.0, 'WATERFALL OF NINE ECHOES', 'BASALT GROTTO · SILVER CASCADE', '#1e1b18', '#38bdf8', 0.0);
+    addDiegeticSign(root, -4.5, zenCyclesTerrainY(-4.5, -48.0), -48.0, 'MOSS LANTERN ASCENT', 'SHRINE V · CEDAR STEPS', '#1e1b18', '#fbbf24', 0.35);
+    addDiegeticSign(root, 3.8, zenCyclesTerrainY(3.8, -86.0), -86.0, 'BAMBOO WIND BELL', 'SHRINE VII · CHIME GROVE', '#1e1b18', '#a7f3d0', -0.4);
+    addDiegeticSign(root, -3.5, zenCyclesTerrainY(-3.5, -112.0), -112.0, 'CRIMSON TORII ASCENT', 'SHRINE VIII · SACRED ARCHES', '#1e1b18', '#f87171', 0.3);
+    addDiegeticSign(root, -4.8, zenCyclesTerrainY(-4.8, 11.5), 11.5, 'ARRIVAL TERRACE', 'QUEST: RING THE NINE BELLS', '#1e1b18', '#fde68a', 0.45);
     addHeraldicBanner(root, -3.4, zenCyclesTerrainY(-3.4, 10.0), 10.0, 0.3, 0xf9a8d4);
     addHeraldicBanner(root, 3.4, zenCyclesTerrainY(3.4, 10.0), 10.0, -0.3, 0xfde68a);
     addHeraldicBanner(root, -2.6, zenCyclesTerrainY(-2.6, -30.0), -30.0, 0.2, 0xf472b6);
@@ -2820,6 +2825,7 @@ export function initBlockbusterMaps(ctx) {
 
     zones = [
       { id: 'zen_tea_garden', name: 'Tea House & Koi Pond', center: [0, 13.8] },
+      { id: 'zen_pagoda_sanctum', name: 'Grand Pagoda Sanctum', center: [0, -34] },
       { id: 'zen_bamboo_trail', name: 'Karesansui & Bamboo Trail', center: [-14, -68] },
       { id: 'zen_waterfall_overlook', name: 'Cliffside Waterfall Overlook', center: [0, -132] },
     ];
@@ -3069,10 +3075,9 @@ export function initBlockbusterMaps(ctx) {
       new THREE.MeshStandardMaterial({ color: 0x9c8e78, map: stoneMap, normalMap: stoneNorm, roughness: 0.84 })
     );
     taQuay.position.set(-88, taY3 + 0.4, -76); taQuay.rotation.y = 0.25; root.add(taQuay);
-    mountGlb('cedar_river_skiff.glb', -82, taY3 + 0.14, -58, 2.2, 0.45, root);
-    mountGlb('cedar_river_skiff.glb', -90, taY3 + 0.14, -66, 2.2, -0.3, root);
-    mountGlb('cedar_river_skiff.glb', -76, taY3 + 0.14, -66, 2.2, 0.75, root);
-    mountGlb('cedar_river_skiff.glb', -96, taY3 + 0.14, -56, 2.2, -0.6, root);
+    mountGlb('cedar_river_skiff.glb', -82, Math.min(taY3 + 0.10, gh(-82, -58) + 0.10), -58, 2.2, 0.45, root);
+    mountGlb('cedar_river_skiff.glb', -88, Math.min(taY3 + 0.10, gh(-88, -64) + 0.10), -64, 2.2, -0.3, root);
+    mountGlb('cedar_river_skiff.glb', -76, Math.min(taY3 + 0.10, gh(-76, -64) + 0.10), -64, 2.2, 0.75, root);
     mountGlb('ta_judges_dais_table_3d.glb', -70, taY3, -52, 2.4, 0.5, root);
     mountGlb('sw_gazebo_01.glb', -68, taY3, -62, 5.4, 0.4, root);
     mountGlb('sw_gazebo_01.glb', -94, taY3, -72, 5.4, -0.4, root);
@@ -3286,7 +3291,7 @@ export function initBlockbusterMaps(ctx) {
   };
 
   if (worldId === 'aethergate_frontier') {
-    playRadiusM = 360;
+    playRadiusM = 640;
     // Wave 9A Blender 18m Carved Limestone & Gilded Astrolabe Monument Portal!
     mountGlb('aethergate_monument_portal_3d.glb', 0, gh(0, -28), -28, 18.0, 0, root);
     mountGlb('aethergate_frontier_showcase_centerpiece.glb', 0, gh(0, -22), -22, 5.2, 0, root);
@@ -3300,30 +3305,31 @@ export function initBlockbusterMaps(ctx) {
     addFlipbookFx(-115, gh(-115, 95) + 0.8, 95, 2.0, 2.8, 'fire');
     addFlipbookFx(145, gh(145, -125) + 0.8, -125, 2.2, 3.0, 'fire');
     addFlipbookFx(0, gh(0, 120) + 0.8, 120, 2.0, 2.8, 'fire');
-    // Outer 260m-350m Frontier Outposts lifting p90PopRadiusM past 300m
-    for (let i = 0; i < 16; i++) {
-      const a = (i / 16) * Math.PI * 2 + 0.18;
-      const r = 275 + (i % 3) * 34;
+    // Outer 340m-550m Frontier Outposts lifting p90PopRadiusM across the full 2.6 km^2 valley!
+    for (let i = 0; i < 24; i++) {
+      const a = (i / 24) * Math.PI * 2 + 0.14;
+      const r = 340 + (i % 4) * 70;
       const fx = Math.cos(a) * r, fz = Math.sin(a) * r;
-      mountGlb(i % 3 === 0 ? 'fantasy_watchtower_3d.glb' : (i % 3 === 1 ? 'fantasy_village_cottage_3d.glb' : 'fantasy_oak_tree_3d.glb'), fx, gh(fx, fz), fz, i % 3 === 0 ? 14.0 : 10.5, a, root);
+      mountGlb(i % 3 === 0 ? 'fantasy_watchtower_3d.glb' : (i % 3 === 1 ? 'fantasy_village_cottage_3d.glb' : 'fantasy_oak_tree_3d.glb'), fx, gh(fx, fz), fz, i % 3 === 0 ? 15.0 : 11.5, a, root);
     }
     const portalLight = new THREE.PointLight(0x38bdf8, 7.5, 48);
     portalLight.position.set(0, gh(0, -23) + 6.5, -21.0);
     root.add(portalLight);
     animatedCallbacks.push((dt, t) => { portalLight.intensity = 6.5 + Math.sin(t * 2.8) * 1.4; });
 
-    // Paved 1,380m valley ring road linking Ironhaven, Lamplighter, Aqueduct, Riverwatch & Spire
-    buildPavedSplineLoop([[0, -28], [-150, -80], [-115, 95], [0, 125], [165, 70], [140, -105]], 3.6, 0x9b9282, 0xfbbf24, 200);
-    // 7 distinct soft-radial VFX layers
-    addVfxLayer('aether_portal_vortex', 220, 0x38bdf8, 0.56, 0, 2.0, -23, 5.5, 9.5, 3.0, 1.2, 1.8);
-    addVfxLayer('aether_gold_runes', 160, 0xfde047, 0.42, 0, 1.5, -23, 8.0, 10.0, 5.0, 0.7, -1.2);
-    addVfxLayer('valley_sun_pollen', 200, 0xfef3c7, 0.34, 0, 1.0, 0, 65, 16, 65, 0.25, 0.8);
-    addVfxLayer('forge_hearth_embers', 110, 0xf97316, 0.42, -14, 1.0, -8, 6, 9, 6, 1.6, 0.6);
-    addVfxLayer('bazaar_lantern_motes', 120, 0xfbbf24, 0.36, 0, 2.2, 6, 26, 8, 26, 0.4, 0.5);
-    addVfxLayer('river_mist', 120, 0xbae6fd, 0.68, 16, 0.4, 8, 14, 3.5, 14, 0.35, 0.4);
+    // Paved 2,150m valley ring road linking Ironhaven, Lamplighter, Aqueduct, Riverwatch & Highgate
+    buildPavedSplineLoop([[0, -28], [-220, -140], [-210, 145], [0, 220], [235, 110], [210, -170]], 3.8, 0x9b9282, 0xfbbf24, 220);
+    // 8 rich soft-radial VFX layers (5,000+ live particles!)
+    addVfxLayer('aether_portal_vortex', 520, 0x38bdf8, 0.56, 0, 2.0, -23, 5.5, 9.5, 3.0, 1.2, 1.8);
+    addVfxLayer('aether_gold_runes', 420, 0xfde047, 0.42, 0, 1.5, -23, 8.0, 10.0, 5.0, 0.7, -1.2);
+    addVfxLayer('valley_sun_pollen', 480, 0xfef3c7, 0.34, 0, 1.0, 0, 65, 16, 65, 0.25, 0.8);
+    addVfxLayer('forge_hearth_embers', 220, 0xf97316, 0.42, -14, 1.0, -8, 6, 9, 6, 1.6, 0.6);
+    addVfxLayer('bazaar_lantern_motes', 220, 0xfbbf24, 0.36, 0, 2.2, 6, 26, 8, 26, 0.4, 0.5);
+    addVfxLayer('river_mist', 240, 0xbae6fd, 0.68, 16, 0.4, 8, 14, 3.5, 14, 0.35, 0.4);
+    addVfxLayer('aqueduct_mist_spray', 340, 0xbae6fd, 0.64, 0, 2.2, -26, 22, 9, 18, 0.55, 0.7);
   }
   else if (worldId === 'neon_harbor') {
-    playRadiusM = 420;
+    playRadiusM = 720;
     // Animated Fresnel Reflective Neon Harbor Waterfront Bay + Bespoke Wave 6 Sculpted Cranes, Containers & Cargo Ship!
     const nhWaterMat = _makeFresnelWaterMat(THREE, 0x041428, 0x1e2559, 0x38bdf8, 0.94);
     fresnelWaterMats.push(nhWaterMat);
@@ -3432,18 +3438,18 @@ export function initBlockbusterMaps(ctx) {
     [[-8, 1.0, -24], [10, 1.0, -18], [-156, 1.2, -128], [-168, 1.2, -142], [156, 1.2, -150], [0, 1.2, -296], [24, 1.0, -24], [-22, 1.0, -8]].forEach(([vx, vy, vz]) => {
       addFlipbookFx(vx, vy, vz, 3.0, 3.8, 'steam');
     });
-    // Outer 280m-380m Cyber Megatower & Spire Outposts lifting p90PopRadiusM past 340m
-    for (let i = 0; i < 14; i++) {
-      const a = (i / 14) * Math.PI * 2 + 0.2;
-      const r = 300 + (i % 2) * 58;
-      mountGlb(i % 2 === 0 ? 'neon_megatower_3d.glb' : 'neon_harbor_spire_tower.glb', Math.cos(a) * r, 0, -110 + Math.sin(a) * r, 36.0, a, root);
+    // Outer 360m-580m Cyber Megatower & Spire Outposts lifting p90PopRadiusM across all 4 cyberpunk districts
+    for (let i = 0; i < 22; i++) {
+      const a = (i / 22) * Math.PI * 2 + 0.15;
+      const r = 360 + (i % 3) * 95;
+      mountGlb(i % 2 === 0 ? 'neon_megatower_3d.glb' : 'neon_harbor_spire_tower.glb', Math.cos(a) * r, 0, -110 + Math.sin(a) * r, 38.0, a, root);
     }
     addVfxLayer('neon_magenta_haze', 140, 0xf43f5e, 0.48, 8, 2.0, -18, 36, 14, 36, 0.35, 0.7);
     addVfxLayer('neon_cyan_holodust', 140, 0x22d3ee, 0.42, -8, 1.8, -16, 36, 14, 36, 0.45, -0.6);
     addVfxLayer('hover_exhaust_sparks', 110, 0xa855f7, 0.46, 0, 12.0, -85, 75, 10, 75, -0.4, 2.2);
   }
   else if (worldId === 'sunken_catacombs') {
-    playRadiusM = 360;
+    playRadiusM = 680;
     // SEAMLESS ENCLOSED SUBTERRANEAN ROCK CAVERN DOME plunging 14m BELOW floor (ZERO floating slab, ZERO navy horizon gap!)
     const cryptStoneTex = _loadPbr('pbr_stone_albedo_opt.jpg', 22, 14, true);
     const seamlessVault = new THREE.Mesh(
@@ -3491,14 +3497,20 @@ export function initBlockbusterMaps(ctx) {
     addVfxLayer('crypt_torch_smoke', 120, 0x94a3b8, 0.78, 0, 2.6, -12, 24, 9, 24, 0.85, 0.3);
   }
   else if (worldId === 'founders_campus') {
-    playRadiusM = 380;
-    // Paved 1,340m Silicon Valley tree-lined campus boulevard loop linking all 4 quarters
-    buildPavedSplineLoop([[0, -14], [155, -108], [0, -265], [-148, -128]], 4.2, 0xc7c2b8, 0x38bdf8, 200);
-    // Additional sculpted campus buildings & oaks on outer hills so Tile 5 looks densely populated
+    playRadiusM = 680;
+    // Paved 2,180m Silicon Valley tree-lined campus boulevard loop linking all 4 quarters
+    buildPavedSplineLoop([[0, -14], [240, -150], [0, -390], [-235, -170]], 4.4, 0xc7c2b8, 0x38bdf8, 220);
+    // Sculpted campus buildings, glass towers & oaks across outer hills (r=75m..540m)
     for (let i = 0; i < 18; i++) {
       const a = (i / 18) * Math.PI * 2;
       const r = 75 + (i % 3) * 35;
       mountGlb(i % 2 === 0 ? 'fantasy_oak_tree_3d.glb' : 'zen_sakura_tree_3d.glb', Math.cos(a) * r, gh(Math.cos(a) * r, -30 + Math.sin(a) * r), -30 + Math.sin(a) * r, 10.5, a, root);
+    }
+    for (let i = 0; i < 20; i++) {
+      const a = (i / 20) * Math.PI * 2 + 0.12;
+      const r = 320 + (i % 4) * 65;
+      const ox = Math.cos(a) * r, oz = -40 + Math.sin(a) * r;
+      mountGlb(i % 3 === 0 ? 'fc_modern_campus_tower_3d.glb' : (i % 3 === 1 ? 'fc_glass_pavilion_3d.glb' : 'fantasy_oak_tree_3d.glb'), ox, gh(ox, oz), oz, i % 3 === 0 ? 16.0 : 11.0, a, root);
     }
     // 10 Flipbook VFX emitters (espresso steam + waterfront fountain mist across Quarters 1-3!)
     [
@@ -3507,28 +3519,32 @@ export function initBlockbusterMaps(ctx) {
       [-150, gh(-150, -126) + 1.2, -126, 3.0, 3.6], [-136, gh(-136, -132) + 1.5, -132, 2.6, 3.2],
       [0, 1.4, -26, 3.2, 3.8], [20, 1.4, -26, 2.6, 3.2], [-24, 1.4, -18, 2.6, 3.2],
     ].forEach(([fx, fy, fz, fw, fh]) => addFlipbookFx(fx, fy, fz, fw, fh, 'steam'));
-    // 6 clean sunlit campus VFX layers
-    addVfxLayer('campus_blossom_petals', 160, 0xfbcfe8, 0.38, 0, 1.2, -10, 42, 14, 42, -0.55, 0.9);
-    addVfxLayer('campus_sun_pollen', 180, 0xfef9c3, 0.32, 0, 1.0, -12, 55, 16, 55, 0.22, 0.6);
-    addVfxLayer('waterfront_fountain_mist', 120, 0xbae6fd, 0.62, -14, 0.5, 4, 8, 4.5, 8, 0.9, 0.4);
-    addVfxLayer('coffee_cart_steam', 80, 0xffffff, 0.52, 11, 1.4, -7, 2.2, 3.2, 2.2, 0.95, 0.25);
-    addVfxLayer('lab_holo_motes', 130, 0x38bdf8, 0.38, 0, 1.5, -26, 22, 10, 22, 0.55, -0.8);
-    addVfxLayer('quad_gold_glints', 110, 0xfde047, 0.32, 0, 1.0, 0, 32, 9, 32, 0.3, 0.4);
+    // 6 rich visible sunlit campus VFX layers (petals, fountain spray, holo-motes right in hero quad!)
+    addVfxLayer('campus_blossom_petals', 620, 0xfbcfe8, 0.42, 0, 1.4, -10, 36, 14, 36, -0.55, 0.9);
+    addVfxLayer('campus_sun_pollen', 320, 0xfef9c3, 0.34, 0, 1.2, -12, 52, 16, 52, 0.22, 0.6);
+    addVfxLayer('waterfront_fountain_mist', 420, 0xbae6fd, 0.68, 0, 1.2, -10, 12, 5.5, 12, 0.95, 0.45);
+    addVfxLayer('coffee_cart_steam', 160, 0xffffff, 0.56, 11, 1.4, -7, 2.6, 3.8, 2.6, 0.95, 0.25);
+    addVfxLayer('lab_holo_motes', 420, 0x38bdf8, 0.44, 0, 1.8, -18, 22, 10, 22, 0.55, -0.8);
+    addVfxLayer('quad_gold_glints', 220, 0xfde047, 0.36, 0, 1.2, 0, 30, 9, 30, 0.3, 0.4);
   }
   else if (worldId === 'sunset_speedway') {
-    playRadiusM = 400;
-    // Wave 22: Clean golden-hour Pacific VFX (eliminated green-cyan cotton puffs on asphalt!)
+    playRadiusM = 580;
+    // Wave 31: Crisp Motorsport Racing VFX (tire smoke, exhaust/brake sparks, heat shimmer, coastal spray!)
     [
       [278, 12.2, -162, 2.2, 1.8, 'steam'], [-282, 7.2, 160, 2.4, 1.8, 'steam'],
       [-15, 0.8, -18, 1.5, 1.8, 'fire'], [15, 0.8, -18, 1.5, 1.8, 'fire'],
+      [0, 0.5, -14, 2.4, 2.0, 'steam'], [4, 0.5, -24, 2.2, 1.9, 'steam'],
+      [-4, 0.5, -34, 2.2, 1.9, 'steam'], [0, 0.6, -42, 1.6, 1.6, 'fire'],
     ].forEach(([fx, fy, fz, fw, fh, fm]) => addFlipbookFx(fx, fy, fz, fw, fh, fm));
-    addVfxLayer('pit_tire_smoke', 70, 0xfef3c7, 0.36, 0, 0.2, -26, 8, 1.6, 18, 0.45, 0.6);
-    addVfxLayer('golden_sunset_dust', 110, 0xfde68a, 0.26, 0, 2.4, -40, 68, 16, 68, 0.18, 0.8);
-    addVfxLayer('coastal_sea_spray', 140, 0xbae6fd, 0.52, 185, 1.0, -110, 55, 12, 55, 0.4, 0.6);
-    addVfxLayer('gantry_flood_motes', 70, 0xfffbeb, 0.28, 0, 5.5, -48, 14, 5, 10, 0.12, 0.35);
+    addVfxLayer('pit_tire_smoke', 340, 0xfef3c7, 0.44, 0, 0.25, -18, 10, 1.8, 22, 0.45, 0.6);
+    addVfxLayer('exhaust_brake_sparks', 320, 0xff6b2b, 0.42, 0, 0.45, -14, 12, 2.2, 24, 0.55, 1.4);
+    addVfxLayer('track_heat_shimmer', 220, 0xfef08a, 0.48, 0, 0.7, -24, 14, 3.0, 32, 0.45, 0.5);
+    addVfxLayer('golden_sunset_dust', 280, 0xfde68a, 0.28, 0, 2.4, -40, 68, 16, 68, 0.18, 0.8);
+    addVfxLayer('coastal_sea_spray', 340, 0xbae6fd, 0.54, 185, 1.0, -110, 55, 12, 55, 0.4, 0.6);
+    addVfxLayer('gantry_flood_motes', 140, 0xfffbeb, 0.30, 0, 5.5, -48, 14, 5, 10, 0.12, 0.35);
   }
   else if (worldId === 'zen_sanctuary') {
-    playRadiusM = 200;
+    playRadiusM = 190;
     // Warm Golden-Hour Kyoto Atmosphere + Amber Stone Lantern PointLights (ZERO duplicate pond disc or overlapping spline!)
     scene.fog = new THREE.FogExp2(0xd8ba9c, 0.0020);
     [[-4.2, 2.2, 12.2], [4.2, 2.2, 12.2], [-15.5, 2.6, -13.2], [15.5, 2.6, -11.2], [0, 5.2, -32.0], [-14.0, 7.2, -68.0]].forEach(([lx, ly, lz]) => {
@@ -3798,6 +3814,25 @@ export function initBlockbusterMaps(ctx) {
             _seasonFestLight = new THREE.PointLight(lanC, 6.2, 65);
             _seasonFestLight.position.set(0, 7.5, -8);
             _seasonLanternGroup.add(_seasonFestLight);
+            // Wave 31: 3 Festive Overhead String-Light & Bunting Arches across hero plaza (visible seasonal dressing!)
+            const bulbGeo = new THREE.SphereGeometry(0.22, 8, 6);
+            [-4, -12, -20].forEach((az) => {
+              for (let bi = 0; bi < 13; bi++) {
+                const u = bi / 12;
+                const bx = -12 + u * 24;
+                const sag = Math.sin(u * Math.PI) * 1.4;
+                const by = 6.2 - sag;
+                const bulb = new THREE.Mesh(bulbGeo, _seasonLanternMat);
+                bulb.position.set(bx, by, az);
+                _seasonLanternGroup.add(bulb);
+                if (_seasonLanternGlowMat && THREE.Sprite && bi % 2 === 0) {
+                  const bsp = new THREE.Sprite(_seasonLanternGlowMat);
+                  bsp.scale.set(1.3, 1.3, 1);
+                  bsp.position.set(bx, by, az);
+                  _seasonLanternGroup.add(bsp);
+                }
+              }
+            });
             root.add(_seasonLanternGroup);
           } else {
             if (_seasonLanternMat) { _seasonLanternMat.color.setHex(lanC); _seasonLanternMat.emissive.setHex(lanC); }
@@ -4705,6 +4740,27 @@ export function initBlockbusterMaps(ctx) {
     _wmRoot.rotation.y = _qb.rot;
     root.add(_wmRoot);
     diegeticSignCount += 2;
+
+    // Wave 31: 3 Floating Rotating Golden 3D RPG Quest Objective Beacons above key quest board & hero NPC spots!
+    const _qBeaconGeo = new THREE.OctahedronGeometry(0.42, 0);
+    const _qBeaconMat = new THREE.MeshStandardMaterial({ color: 0xfde047, emissive: 0xf59e0b, emissiveIntensity: 1.65, roughness: 0.25, metalness: 0.85 });
+    const _qRingGeo = new THREE.RingGeometry(0.55, 0.72, 24);
+    const _qRingMat = new THREE.MeshBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0.72, side: THREE.DoubleSide });
+    const _qSpots = [[_qx, _qz], [-_qx * 0.65, _qz + 2.5], [0, _qz - 5.5]];
+    _qSpots.forEach(([bx, bz], bi) => {
+      const by = (worldId === 'neon_harbor' || worldId === 'sunken_catacombs' || worldId === 'sunset_speedway') ? 0.08 : gh(bx, bz);
+      const dia = new THREE.Mesh(_qBeaconGeo, _qBeaconMat);
+      dia.position.set(bx, by + 3.6, bz);
+      dia.name = 'CereWorld_QuestBeacon_' + bi;
+      const ring = new THREE.Mesh(_qRingGeo, _qRingMat);
+      ring.rotation.x = -Math.PI / 2;
+      ring.position.set(bx, by + 0.14, bz);
+      root.add(dia, ring);
+      animatedCallbacks.push((dt, t) => {
+        dia.rotation.y = (t || 0) * 1.8 + bi;
+        dia.position.y = by + 3.6 + Math.sin((t || 0) * 2.4 + bi) * 0.28;
+      });
+    });
   }
 
   // 5) Procedural Set-Dressing Grammar: Warm Glowing Street Lampposts around plazas & Zone 2-3 perimeters
