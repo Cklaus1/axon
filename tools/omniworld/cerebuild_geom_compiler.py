@@ -671,18 +671,19 @@ def _synth_gt_livery_jpeg() -> bytes:
         dr.rounded_rectangle([vx, 680, vx + 34, 815], radius=6, fill=(20, 22, 26), outline=(80, 18, 22), width=2)
         for ly in range(692, 810, 14):
             dr.line([(vx + 4, ly), (vx + 30, ly)], fill=(65, 70, 78), width=3)
-    # White circular racing door roundels with crisp bold "07" on both doors (u ~ 0.24 and 0.76)
-    for cx in [240, 784]:
+    # White circular racing door roundels with crisp bold upright "07" on both doors (rotated to match longitudinal v-wrap!)
+    for cx, rot_deg in [(240, -90), (784, 90)]:
         cy = 530
-        dr.ellipse([cx - 64, cy - 64, cx + 64, cy + 64], fill=(246, 247, 250), outline=(24, 26, 32), width=5)
-        # Draw bold geometric "07" inside roundel (font-independent & ultra crisp)
-        # "0"
-        dr.rounded_rectangle([cx - 42, cy - 30, cx - 6, cy + 30], radius=12, outline=(18, 20, 26), width=10)
-        # "7"
-        dr.line([(cx + 6, cy - 26), (cx + 42, cy - 26)], fill=(18, 20, 26), width=10)
-        dr.line([(cx + 39, cy - 26), (cx + 16, cy + 30)], fill=(18, 20, 26), width=10)
-        # Gold sponsor pinstripe below door number
-        dr.rectangle([cx - 56, cy + 78, cx + 56, cy + 90], fill=(242, 192, 66))
+        patch = Image.new("RGBA", (160, 160), (0, 0, 0, 0))
+        pd = ImageDraw.Draw(patch)
+        pd.ellipse([16, 16, 144, 144], fill=(246, 247, 250, 255), outline=(24, 26, 32, 255), width=5)
+        pd.rounded_rectangle([38, 50, 74, 110], radius=12, outline=(18, 20, 26, 255), width=10)
+        pd.line([(86, 54), (122, 54)], fill=(18, 20, 26, 255), width=10)
+        pd.line([(119, 54), (96, 110)], fill=(18, 20, 26, 255), width=10)
+        patch = patch.rotate(rot_deg, resample=Image.BICUBIC)
+        img.paste(patch, (cx - 80, cy - 80), patch)
+        # Gold championship pinstripe along lower door sill (runs along v longitudinal axis)
+        dr.rectangle([cx - 82, cy - 90, cx - 72, cy + 90], fill=(242, 192, 66))
     buf = io.BytesIO()
     img.save(buf, format="JPEG", quality=92)
     return buf.getvalue()
@@ -876,17 +877,17 @@ def compile_gt_supercar_glb(out_glb: Path) -> dict[str, Any]:
     for tx in (-0.64, 0.64):
         chassis.add_beveled_box("LED_Taillights", (tx, 0.56, -2.03), (0.28, 0.12, 0.08), bevel=0.02)
 
-    # 6. Build shared Wheel mesh template (rubber tire + 10-spoke gunmetal alloy rim + slotted steel brake rotor + red Brembo caliper!)
+    # 6. Build shared Wheel mesh template (flush recessed deep-dish 10-spoke gunmetal alloy rim + slotted steel rotor + red Brembo caliper!)
     wheel_mb = NativeMeshBuilder()
-    _add_x_cylinder(wheel_mb, "Tire_Rubber", (0.0, 0.0, 0.0), 0.34, 0.29, segs=24)
-    _add_x_cylinder(wheel_mb, "Alloy_Rim", (0.0, 0.0, 0.0), 0.23, 0.30, segs=20)
-    _add_x_cylinder(wheel_mb, "Brake_Rotor", (0.0, 0.0, 0.0), 0.185, 0.24, segs=18)
-    # 10 forged alloy spokes + center lock nut + bright red Brembo caliper at 9-o'clock
+    _add_x_cylinder(wheel_mb, "Tire_Rubber", (0.0, 0.0, 0.0), 0.34, 0.30, segs=24)
+    _add_x_cylinder(wheel_mb, "Interior_Carbon", (0.0, 0.0, 0.0), 0.235, 0.285, segs=20)
+    _add_x_cylinder(wheel_mb, "Brake_Rotor", (0.0, 0.0, 0.0), 0.185, 0.25, segs=18)
+    # 10 forged alloy spokes recessed cleanly inside tire width (ZERO metal spokes poking past sidewall!)
     for si in range(5):
         ang = (si / 5.0) * math.pi
-        wheel_mb.add_beveled_box("Alloy_Rim", (0.0, 0.0, 0.0), (0.312, 0.44, 0.036), bevel=0.008, rot_x=ang)
-    _add_x_cylinder(wheel_mb, "Chrome_Trim", (0.0, 0.0, 0.0), 0.055, 0.32, segs=12)
-    wheel_mb.add_beveled_box("Brake_Caliper", (0.0, 0.06, -0.145), (0.27, 0.14, 0.085), bevel=0.02)
+        wheel_mb.add_beveled_box("Alloy_Rim", (0.0, 0.0, 0.0), (0.275, 0.41, 0.032), bevel=0.008, rot_x=ang)
+    _add_x_cylinder(wheel_mb, "Chrome_Trim", (0.0, 0.0, 0.0), 0.055, 0.288, segs=12)
+    wheel_mb.add_beveled_box("Brake_Caliper", (0.0, 0.06, -0.14), (0.26, 0.13, 0.08), bevel=0.02)
 
     # Assemble multi-node binary glTF 2.0 (Root -> Chassis + 4 named wheel nodes Wheel_FL/FR/RL/RR!)
     mat_defs: dict[str, dict[str, Any]] = {
