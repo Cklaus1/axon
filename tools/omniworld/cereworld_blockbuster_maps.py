@@ -1984,8 +1984,8 @@ export function initBlockbusterMaps(ctx) {
   // 3. SUNKEN RIFT CATACOMBS (~2.2 km^2, 4 Depths + Vaulted Cavern Dome!)
   // =========================================================================
   else if (worldId === 'sunken_catacombs') {
-    worldSizeM = 1480;
-    playRadiusM = 700;
+    worldSizeM = 640;
+    playRadiusM = 310;
 
     // Eliminate open starry blue sky AND hide stray floating orange crates & medieval cottages/stalls
     scene.background = new THREE.Color(0x0c0712);
@@ -3461,7 +3461,7 @@ export function initBlockbusterMaps(ctx) {
     addVfxLayer('hover_exhaust_sparks', 110, 0xa855f7, 0.46, 0, 12.0, -85, 75, 10, 75, -0.4, 2.2);
   }
   else if (worldId === 'sunken_catacombs') {
-    playRadiusM = 680;
+    playRadiusM = 310;
     // SEAMLESS ENCLOSED SUBTERRANEAN ROCK CAVERN DOME plunging 14m BELOW floor (ZERO floating slab, ZERO navy horizon gap!)
     const cryptStoneTex = _loadPbr('pbr_stone_albedo_opt.jpg', 22, 14, true);
     const seamlessVault = new THREE.Mesh(
@@ -3471,12 +3471,12 @@ export function initBlockbusterMaps(ctx) {
     seamlessVault.position.set(0, -14, -14);
     seamlessVault.name = 'SunkenCatacombs_SeamlessVaultDome';
     root.add(seamlessVault);
-    // Animated Fresnel Reflective Sunken Crypt Floodwater reflecting roaring orange brazier firelight!
-    const scWaterMat = _makeFresnelWaterMat(THREE, 0x050d16, 0x2a1410, 0xff7b29, 0.78);
+    // Animated Fresnel Reflective Sunken Crypt Floodwater with glowing turquoise-amber caustics!
+    const scWaterMat = _makeFresnelWaterMat(THREE, 0x08344a, 0x22d3ee, 0xff8c42, 0.86);
     fresnelWaterMats.push(scWaterMat);
-    const sunkenWater = new THREE.Mesh(new THREE.CircleGeometry(68, 48), scWaterMat);
+    const sunkenWater = new THREE.Mesh(new THREE.CircleGeometry(72, 48), scWaterMat);
     sunkenWater.rotation.x = -Math.PI / 2;
-    sunkenWater.position.set(0, 0.07, -14);
+    sunkenWater.position.set(0, 0.16, -14);
     root.add(sunkenWater);
     // Sculpted Gothic crypt shrines & ruined arches enclosing the hall
     [[-18, -18, 0.6], [18, -18, -0.6], [-22, -4, 1.2], [22, -4, -1.2], [0, -36, 0]].forEach(([gx, gz, rot]) => {
@@ -3948,19 +3948,19 @@ export function initBlockbusterMaps(ctx) {
         const ta = (ti / 22) * Math.PI * 2 + 0.31;
         const tr = tMinR + (ti % 3) * ((tMaxR - tMinR) / 2.4);
         const tx = Math.cos(ta) * tr, tz = Math.sin(ta) * tr;
-        if (worldId === 'sunset_speedway' && tx > 170) continue;
+        if (worldId === 'sunset_speedway' && (tx > 170 || tr > 210 || gh(tx, tz) > 10.0)) continue;
         mountGlb(treeGlb, tx, gh(tx, tz), tz, 11.5 + (ti % 3) * 1.8, ta, root);
       }
       // Wave 26+32: 2-Draw-Call Real Blender GLB-Instanced Botanical Forest reaching outer hills (ZERO floating saucers!)
       const FOR_N = (worldId === 'zen_sanctuary') ? 420 : 320;
       const fPts = [];
       const fMinR = (worldId === 'zen_sanctuary') ? 30 : ((worldId === 'taste_arena' || worldId === 'chat_sandbox') ? 88 : 122);
-      const fMaxR = (worldId === 'zen_sanctuary') ? 165 : Math.min(520, Math.max(155, playRadiusM * 0.84));
+      const fMaxR = (worldId === 'zen_sanctuary') ? 165 : (worldId === 'sunset_speedway' ? 210 : Math.min(520, Math.max(155, playRadiusM * 0.84)));
       for (let fi = 0; fi < FOR_N; fi++) {
         const fa = rnd() * Math.PI * 2;
         const fr = fMinR + Math.pow(rnd(), 0.72) * (fMaxR - fMinR);
         const fx = Math.cos(fa) * fr, fz = Math.sin(fa) * fr;
-        const skip = (worldId === 'sunset_speedway' && (fx > 165 || (Math.abs(fx) < 34 && fz > -98 && fz < 42)))
+        const skip = (worldId === 'sunset_speedway' && (fx > 165 || Math.hypot(fx, fz) > 215 || gh(fx, fz) > 10.0 || (Math.abs(fx) < 34 && fz > -98 && fz < 42)))
           || (worldId === 'founders_campus' && ((fx > 145 && fz < -25) || Math.hypot(fx - 160, fz + 110) < 42 || Math.hypot(fx + 150, fz + 130) < 42))
           || (worldId === 'aethergate_frontier' && (Math.hypot(fx + 164, fz + 84) < 38 || Math.hypot(fx - 174, fz - 70) < 38 || Math.hypot(fx - 214, fz - 98) < 56))
           || (worldId === 'taste_arena' && (Math.hypot(fx - 80, fz + 58) < 36 || Math.hypot(fx + 84, fz + 62) < 38))
@@ -4131,11 +4131,11 @@ export function initBlockbusterMaps(ctx) {
     }
   } catch (_) {}
 
-  // 2) GPU-Instanced Tapered Organic Wind-Swaying Grass & Meadow Tuft Carpet (12,000 pointed blades in 1 draw call!)
+  // 2) GPU-Instanced Tapered Organic Wind-Swaying Grass & Meadow Tuft Carpet (48k-96k blades in 1 draw call!)
   let gpuGrassBlades = 0;
   const outdoorGrassWorlds = new Set(['aethergate_frontier', 'zen_sanctuary', 'founders_campus', 'taste_arena', 'chat_sandbox', 'sunset_speedway']);
   if (outdoorGrassWorlds.has(worldId)) {
-    const BLADE_N = 12000;
+    const BLADE_N = (worldId === 'aethergate_frontier' || worldId === 'founders_campus' || worldId === 'sunset_speedway') ? 96000 : 48000;
     const gCol = worldId === 'sunset_speedway' ? 0x4c4a2e : ((worldId === 'zen_sanctuary' || worldId === 'chat_sandbox') ? 0x223b26 : 0x263f22);
     const gTip = worldId === 'sunset_speedway' ? 0x7c7448 : ((worldId === 'zen_sanctuary' || worldId === 'chat_sandbox') ? 0x3f5e36 : 0x456332);
     const bladeGeo = new THREE.PlaneGeometry(0.24, 0.42, 1, 2);
@@ -4179,7 +4179,7 @@ export function initBlockbusterMaps(ctx) {
     grassInst.name = 'CereWorld_GPUWindGrass';
     grassInst.frustumCulled = false;
     const gDm = new THREE.Object3D();
-    const maxR = Math.min(245, Math.max(88, playRadiusM * 0.85));
+    const maxR = (worldId === 'sunset_speedway') ? 210 : Math.min(380, Math.max(88, playRadiusM * 0.85));
     const minR = worldId === 'taste_arena' ? 66 : (worldId === 'chat_sandbox' ? 28 : 22);
     let placed = 0;
     for (let i = 0; i < BLADE_N; i++) {

@@ -6285,17 +6285,17 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // Close hero skyline megatowers framing the boulevard vista
-    { glb: 'neon_megatower_3d.glb', placements: [
-        { pos: [-18, 0, -34], h: 30 }, { pos: [0, 0, -40], h: 36 }, { pos: [18, 0, -34], h: 32 },
+    // Close hero skyline facades & cyberpunk spires framing the boulevard vista (ZERO cloned hourglass vases!)
+    { glb: 'nh_cyber_facade_3d.glb', placements: [
+        { pos: [-18, 0, -34], h: 22 }, { pos: [0, 0, -40], h: 26 }, { pos: [18, 0, -34], h: 24 },
       ], taxCategory: 'modular_towers' },
-    // Wave 6: neon_megatower_3d — expand from 16 to 28 modular towers (outer ring R=56..92)
-    { glb: 'neon_megatower_3d.glb', placements: (function(){
+    // Wave 33: diverse cyberpunk skyline spires & lowrise blocks (outer ring R=56..92, zero repeated vase towers!)
+    { glb: 'neon_harbor_spire_tower.glb', placements: (function(){
         const arr = []; const n = 12;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.35;
           const r = 56 + (i % 4) * 12;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 32 + (i % 5) * 5, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 30 + (i % 5) * 5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
