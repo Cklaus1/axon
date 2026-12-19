@@ -1432,9 +1432,9 @@ export function initBlockbusterMaps(ctx) {
           let hit = false;
           car.traverse((o) => {
             if (o && o.isMesh && o.material && String(o.material.name || '').includes('CarPaint_Crimson')) {
-              o.material.color.setHex(0xb91c1c);
-              o.material.metalness = 0.52;
-              o.material.roughness = 0.18;
+              o.material.color.setHex(o.material.map ? 0xffffff : 0xb91c1c);
+              o.material.metalness = 0.56;
+              o.material.roughness = 0.14;
               o.material.needsUpdate = true;
               hit = true;
             }
@@ -3530,13 +3530,18 @@ export function initBlockbusterMaps(ctx) {
       [-150, gh(-150, -126) + 1.2, -126, 3.0, 3.6], [-136, gh(-136, -132) + 1.5, -132, 2.6, 3.2],
       [0, 1.4, -26, 3.2, 3.8], [20, 1.4, -26, 2.6, 3.2], [-24, 1.4, -18, 2.6, 3.2],
     ].forEach(([fx, fy, fz, fw, fh]) => addFlipbookFx(fx, fy, fz, fw, fh, 'steam'));
-    // 6 rich visible sunlit campus VFX layers (petals, fountain spray, holo-motes right in hero quad!)
-    addVfxLayer('campus_blossom_petals', 620, 0xfbcfe8, 0.42, 0, 1.4, -10, 36, 14, 36, -0.55, 0.9);
+    // 6 rich visible sunlit campus VFX layers + 10 outer campus skyline landmarks framing Panel 7 Venture City hills!
+    addVfxLayer('campus_blossom_petals', 680, 0xfbcfe8, 0.56, 0, 1.4, -10, 36, 14, 36, -0.55, 0.9);
     addVfxLayer('campus_sun_pollen', 320, 0xfef9c3, 0.34, 0, 1.2, -12, 52, 16, 52, 0.22, 0.6);
-    addVfxLayer('waterfront_fountain_mist', 420, 0xbae6fd, 0.68, 0, 1.2, -10, 12, 5.5, 12, 0.95, 0.45);
+    addVfxLayer('waterfront_fountain_mist', 480, 0xbae6fd, 0.88, 0, 1.2, -10, 12, 5.5, 12, 0.95, 0.45);
     addVfxLayer('coffee_cart_steam', 160, 0xffffff, 0.56, 11, 1.4, -7, 2.6, 3.8, 2.6, 0.95, 0.25);
     addVfxLayer('lab_holo_motes', 420, 0x38bdf8, 0.44, 0, 1.8, -18, 22, 10, 22, 0.55, -0.8);
     addVfxLayer('quad_gold_glints', 220, 0xfde047, 0.36, 0, 1.2, 0, 30, 9, 30, 0.3, 0.4);
+    [[-165, -25], [-195, 55], [-120, 155], [20, 185], [140, 145], [185, 65], [-210, -145], [-95, -215], [55, -215], [-245, 125]].forEach(([bx, bz], bi) => {
+      const by = gh(bx, bz);
+      if (by < 0 || (bx > 145 && bz < -25)) return;
+      mountGlb(bi % 2 === 0 ? 'fc_modern_campus_tower_3d.glb' : 'fc_glass_pavilion_3d.glb', bx, by, bz, bi % 2 === 0 ? 16.0 : 10.5, bi * 0.6, root);
+    });
   }
   else if (worldId === 'sunset_speedway') {
     playRadiusM = 580;
@@ -3607,9 +3612,9 @@ export function initBlockbusterMaps(ctx) {
       [-14, gh(-14, -66) + 1.2, -66, 3.2, 3.6, 'steam'], [0, 0.4, 0, 3.2, 2.4, 'steam'], [14, 0.8, -12, 2.2, 2.8, 'steam'],
       [-8, 1.8, -6, 1.2, 1.6, 'fire'], [8, 1.8, -6, 1.2, 1.6, 'fire'], [-10, gh(-10, -62) + 2.0, -62, 1.3, 1.8, 'fire'], [0, gh(0, -124) + 2.0, -124, 1.4, 1.9, 'fire'],
     ].forEach(([fx, fy, fz, fw, fh, fm]) => addFlipbookFx(fx, fy, fz, fw, fh, fm));
-    // 6 serene Zen VFX layers (delicate 0.16m fluttering sakura petals — ZERO oversized ground polka dots!)
-    addVfxLayer('zen_sakura_petals', 240, 0xfbcfe8, 0.16, 0, 1.4, -14, 48, 16, 48, -0.58, 1.1);
-    addVfxLayer('waterfall_mist_spray', 180, 0xe0f2fe, 0.95, 0, 2.0, -138, 16, 18, 12, 0.9, 0.6);
+    // 6 serene Zen VFX layers (crisp fluttering sakura petals + rich waterfall plunge mist plumes!)
+    addVfxLayer('zen_sakura_petals', 380, 0xfbcfe8, 0.28, 0, 1.4, -14, 48, 16, 48, -0.58, 1.1);
+    addVfxLayer('waterfall_mist_spray', 280, 0xe0f2fe, 1.45, 0, 2.0, -138, 16, 18, 12, 0.9, 0.6);
     addVfxLayer('pond_lantern_fireflies', 160, 0xfde047, 0.34, 0, 0.8, 0, 28, 7, 28, 0.25, 0.9);
     addVfxLayer('tea_house_steam', 90, 0xffffff, 0.56, -6, 1.5, -10, 4, 4, 4, 0.85, 0.3);
     addVfxLayer('temple_incense_wisps', 110, 0xd8b4fe, 0.48, 4, 1.2, -16, 10, 8, 10, 0.72, 0.5);
