@@ -31,6 +31,7 @@
 //! live entirely inside this crate, keyed by the index — exactly the slice-4
 //! invariant, unchanged.
 
+pub mod gbuffer3d;
 pub use axon_gfx_mock::omnisurface_compositor;
 use axon_gfx_mock::{pack_rgba8, GfxArg, GfxResult, GfxValue};
 
