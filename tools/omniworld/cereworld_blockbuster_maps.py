@@ -1104,7 +1104,69 @@ export function initBlockbusterMaps(ctx) {
     } catch (_) {}
   };
 
-  const gh = (x, z) => (typeof groundHeightAt === 'function' ? groundHeightAt(x, z) : 0);
+  const zenCyclesTerrainY = (gx, gz) => {
+    if (Math.abs(gx) < 1.85 && Math.abs(gz) < 10.6) {
+      const frac = Math.max(0.0, Math.min(1.0, (10.6 - gz) / 21.2));
+      return 0.32 + Math.sin(frac * Math.PI) * 1.85;
+    }
+    const rPond = Math.hypot(gx / 1.08, gz / 0.96);
+    const pAng = Math.atan2(gz, gx);
+    const pondWobble = 1.0 + 0.12 * Math.sin(pAng * 3.0 + 0.6) + 0.06 * Math.cos(pAng * 5.0);
+    const pondREff = rPond / pondWobble;
+    if (pondREff < 10.6) {
+      const t = Math.max(0.0, Math.min(1.0, (10.6 - pondREff) / 3.4));
+      return -1.35 * (t * t * (3.0 - 2.0 * t));
+    }
+    let h = 0.0;
+    if (gz < -18.0) {
+      const climbT = Math.max(0.0, Math.min(1.0, (-18.0 - gz) / 118.0));
+      h += 12.2 * Math.pow(climbT, 1.15);
+    }
+    const sideD = Math.max(0.0, Math.abs(gx) - (22.0 + Math.max(0.0, -gz) * 0.06));
+    h += Math.pow(sideD, 1.28) * 0.14;
+    const distCenter = Math.hypot(gx, gz);
+    const hillBlend = Math.max(0.0, Math.min(1.0, (distCenter - 16.0) / 18.0));
+    const undul = 1.4 * Math.sin(gx * 0.048 + 0.5) * Math.cos(gz * 0.045 - 0.3)
+      + 0.75 * Math.sin(gx * 0.11 - gz * 0.09);
+    h += undul * hillBlend;
+    const pads = [
+      [0.0, 14.5, 6.5, 11.5, 0.08],
+      [-17.0, -14.0, 5.5, 10.5, 0.28],
+      [17.0, -12.0, 5.5, 10.5, 0.25],
+      [0.0, -34.0, 9.5, 15.5, 2.05],
+      [-14.0, -68.0, 8.5, 14.0, 5.20],
+      [0.0, -134.0, 10.0, 16.0, 11.40],
+    ];
+    for (let pi = 0; pi < pads.length; pi++) {
+      const [px, pz, rIn, rOut, targetH] = pads[pi];
+      const d = Math.hypot(gx - px, gz - pz);
+      if (d < rOut) {
+        const t = Math.max(0.0, Math.min(1.0, (d - rIn) / Math.max(0.5, rOut - rIn)));
+        const sm = t * t * (3.0 - 2.0 * t);
+        h = targetH * (1.0 - sm) + h * sm;
+      }
+    }
+    if (pondREff < 14.0) {
+      const st = Math.max(0.0, Math.min(1.0, (pondREff - 10.6) / 3.4));
+      const sm = st * st * (3.0 - 2.0 * st);
+      h = 0.04 * (1.0 - sm) + h * sm;
+    }
+    const dWf = Math.hypot(gx, gz + 141.0);
+    if (dWf < 9.5) {
+      const wt = Math.max(0.0, Math.min(1.0, (9.5 - dWf) / 3.5));
+      h -= 1.3 * (wt * wt * (3.0 - 2.0 * wt));
+    }
+    return h;
+  };
+  if (worldId === 'zen_sanctuary') {
+    window.__cereTerrainHeightOverride = zenCyclesTerrainY;
+  } else {
+    window.__cereTerrainHeightOverride = null;
+  }
+  const gh = (x, z) => {
+    if (worldId === 'zen_sanctuary') return zenCyclesTerrainY(x, z);
+    return typeof groundHeightAt === 'function' ? groundHeightAt(x, z) : 0;
+  };
 
   // Per-world metadata & streamed zone chunks for distance culling
   const chunks = []; // { group, cx, cz, cullDist }
@@ -2399,191 +2461,320 @@ export function initBlockbusterMaps(ctx) {
   // =========================================================================
   else if (worldId === 'zen_sanctuary') {
     worldSizeM = 640;
-    playRadiusM = 220;
+    playRadiusM = 200;
+    splineLenM = 215;
 
-    // Hide stray blue placeholder box & faceted red primitive lanterns behind the tea house
-    hideLegacyObjects((obj) => {
-      const nm = String(obj.name || '').toLowerCase();
-      if (obj.isMesh && obj.geometry && obj.geometry.type === 'BoxGeometry' && obj.material && obj.material.color) {
-        const c = obj.material.color;
-        if (c.b > 0.55 && c.r < 0.35 && c.g < 0.55 && Math.hypot(obj.position.x || 0, obj.position.z || 0) < 42) return true;
-      }
-      if (obj.isMesh && obj.geometry && (obj.geometry.type === 'LatheGeometry' || obj.geometry.type === 'CylinderGeometry') && obj.material && obj.material.color && obj.material.color.r > 0.72 && obj.material.color.g < 0.25 && obj.material.color.b < 0.25 && Math.hypot(obj.position.x || 0, obj.position.z || 0) < 30 && !nm.includes('torii')) return true;
-      return false;
-    });
+    // 1) Guarded Wave 0 legacy clutter purge (only active while this zen root is mounted & Cycles GLB succeeds!)
+    const _hiddenLegacyRefs = [];
+    const _purgeZenWave0Scene = () => {
+      if (!root.parent) return;
+      scene.children.forEach((ch) => {
+        if (!ch || ch === root || ch.isLight || ch.isCamera) return;
+        const nm = String(ch.name || '');
+        if (nm === 'playerRig' || nm === 'BlockbusterMapRoot' || nm.startsWith('CereWorld_') || nm.startsWith('ZenSanctuary_')) return;
+        if (ch.userData && ch.userData.keepInZenCycles) return;
+        if (ch.visible) {
+          ch.visible = false;
+          _hiddenLegacyRefs.push(ch);
+        }
+      });
+    };
+    const _restoreZenLegacy = () => {
+      _hiddenLegacyRefs.forEach((ch) => { try { ch.visible = true; } catch (_) {} });
+      _hiddenLegacyRefs.length = 0;
+    };
 
-    // Scenic 680m winding mountain ridge shrine loop routed cleanly AROUND the r=10.3m Koi Pond (NEVER slicing water!)
-    const trailPts = [
-      new THREE.Vector3(13.8, 0.12, 4),
-      new THREE.Vector3(13.2, 0.16, -11),
-      new THREE.Vector3(0, 0.35, -14.8),
-      new THREE.Vector3(-18, 0.8, -26),
-      new THREE.Vector3(14, 2.4, -48),
-      new THREE.Vector3(-22, 5.0, -76),
-      new THREE.Vector3(16, 8.5, -104),
-      new THREE.Vector3(0, 12.5, -132),
-      new THREE.Vector3(-68, 9.0, -118),
-      new THREE.Vector3(-110, 5.5, -42),
-      new THREE.Vector3(-72, 3.0, 54),
-      new THREE.Vector3(64, 4.0, 62),
-      new THREE.Vector3(102, 6.2, -44),
-      new THREE.Vector3(46, 2.2, -16),
-    ];
-    const trailCurve = new THREE.CatmullRomCurve3(trailPts);
-    splineLenM = Math.round(trailCurve.getLength());
-    const trailRibbon = new THREE.Mesh(
-      _buildRibbonGeometry(THREE, trailCurve, 220, 1.8, 0.06),
-      new THREE.MeshStandardMaterial({ color: 0x8e9285, map: stoneMap, normalMap: stoneNorm, roughness: 0.88, side: THREE.DoubleSide })
-    );
-    trailRibbon.receiveShadow = true;
-    root.add(trailRibbon);
-    // Graceful Arched Vermilion Wooden Footbridge spanning the Koi Pond (x = -10.5..+10.5, y = 0.25..1.55)
-    const bridgeGrp = new THREE.Group();
-    bridgeGrp.name = 'ZenSanctuary_VermilionKoiBridge';
-    const deckWoodMat = new THREE.MeshStandardMaterial({ color: 0x6b4226, map: woodMap, normalMap: woodNorm, roughness: 0.80 });
-    const railRedMat = new THREE.MeshStandardMaterial({ color: 0xb91c1c, roughness: 0.42, metalness: 0.12 });
-    const brassCapMat = new THREE.MeshStandardMaterial({ color: 0xd4af37, roughness: 0.28, metalness: 0.82 });
-    for (let bi = 0; bi < 15; bi++) {
-      const frac = bi / 14;
-      const bx = -10.5 + frac * 21.0;
-      const by = 0.28 + Math.sin(frac * Math.PI) * 1.35;
-      const slope = Math.cos(frac * Math.PI) * 0.20;
-      const plank = new THREE.Mesh(new THREE.BoxGeometry(1.58, 0.18, 2.6), deckWoodMat);
-      plank.position.set(bx, by, 0); plank.rotation.z = slope; plank.castShadow = true; plank.receiveShadow = true;
-      bridgeGrp.add(plank);
-      if (bi % 2 === 0) {
-        for (const sz of [-1.22, 1.22]) {
-          const post = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.09, 1.15, 8), railRedMat);
-          post.position.set(bx, by + 0.62, sz);
-          const cap = new THREE.Mesh(new THREE.SphereGeometry(0.11, 8, 8), brassCapMat);
-          cap.position.set(bx, by + 1.22, sz);
-          bridgeGrp.add(post, cap);
-        }
+    // 2) Mount Unified Blender 5.0.1 Cycles-Baked Kyoto World GLB + True 2048x2048 OIDN GI & AO Lightmaps on UV2!
+    const zenCyclesLmMats = [];
+    const zenGlowMats = [];
+    window.__cereZenCyclesWorld = { loaded: false, lightMapMats: zenCyclesLmMats, glowMats: zenGlowMats };
+    try {
+      const giLm = texLoader.load('/v1/media/files/zen_sanctuary_cycles_gi_lm.jpg?v=cycles2');
+      giLm.colorSpace = THREE.SRGBColorSpace;
+      giLm.flipY = false;
+      const aoLm = texLoader.load('/v1/media/files/zen_sanctuary_cycles_ao_lm.jpg?v=cycles2');
+      aoLm.flipY = false;
+      if (gltfLoader && typeof gltfLoader.load === 'function') {
+        gltfLoader.load('/v1/media/files/zen_sanctuary_cycles_world.glb?v=cycles2', (gltf) => {
+          if (!root.parent) return;
+          const wObj = gltf.scene;
+          wObj.name = 'ZenSanctuary_CyclesWorld';
+          wObj.traverse((node) => {
+            if (!node.isMesh) return;
+            node.castShadow = true;
+            node.receiveShadow = true;
+            const mats = Array.isArray(node.material) ? node.material : [node.material];
+            for (let mi = 0; mi < mats.length; mi++) {
+              const m = mats[mi];
+              if (!m) continue;
+              const mn = String(m.name || '');
+              if (node.geometry && node.geometry.attributes && node.geometry.attributes.uv1) {
+                m.lightMap = giLm;
+                m.lightMapIntensity = 1.45;
+                m.aoMap = aoLm;
+                m.aoMapIntensity = 0.85;
+                if (!zenCyclesLmMats.includes(m)) zenCyclesLmMats.push(m);
+              }
+              m.envMapIntensity = 0.72;
+              if (mn.includes('LanternFlame')) {
+                m.emissive = new THREE.Color(0xffb44c);
+                m.emissiveIntensity = 2.6;
+                if (!zenGlowMats.includes(m)) zenGlowMats.push(m);
+              } else if (mn.includes('WarmShoji')) {
+                m.emissive = new THREE.Color(0xffd28a);
+                m.emissiveIntensity = 1.25;
+                if (!zenGlowMats.includes(m)) zenGlowMats.push(m);
+              }
+              m.needsUpdate = true;
+            }
+          });
+          root.add(wObj);
+          window.__cereZenCyclesWorld.loaded = true;
+          _purgeZenWave0Scene();
+          setTimeout(_purgeZenWave0Scene, 600);
+          setTimeout(_purgeZenWave0Scene, 1800);
+        }, undefined, (err) => {
+          _restoreZenLegacy();
+          if (typeof console !== 'undefined' && console.warn) console.warn('[ZenCycles] GLB load failed, kept legacy scene:', err);
+        });
       }
-      if (bi < 14) {
-        const nx = -10.5 + ((bi + 1) / 14) * 21.0;
-        const ny = 0.28 + Math.sin(((bi + 1) / 14) * Math.PI) * 1.35;
-        for (const sz of [-1.22, 1.22]) {
-          const rail = new THREE.Mesh(new THREE.BoxGeometry(1.62, 0.11, 0.11), railRedMat);
-          rail.position.set((bx + nx) * 0.5, (by + ny) * 0.5 + 1.05, sz);
-          rail.rotation.z = Math.atan2(ny - by, nx - bx);
-          bridgeGrp.add(rail);
-        }
-      }
-    }
-    root.add(bridgeGrp);
-    // Spawn player cleanly on the dry stone shore overlooking the Vermilion Koi Bridge (NEVER standing on pond water!)
-    setTimeout(() => {
-      try {
-        if (typeof teleportPlayer === 'function') teleportPlayer(0, 11.6);
-        else if (typeof window.__cereTeleportPlayer === 'function') window.__cereTeleportPlayer(0, 11.6);
-      } catch (_) {}
-    }, 450);
-    // Animated Swimming Organic Koi Fish beneath the Koi Pond surface (sleek fish ellipses, zero flat triangles!)
-    const koiGeo = new THREE.SphereGeometry(0.15, 8, 6);
-    koiGeo.scale(0.65, 0.35, 2.3);
-    for (let ki = 0; ki < 10; ki++) {
-      const kCol = ki % 2 === 0 ? 0xd97706 : (ki % 3 === 0 ? 0xf59e0b : 0xb45309);
-      const km = new THREE.Mesh(koiGeo, new THREE.MeshStandardMaterial({ color: kCol, roughness: 0.35 }));
+    } catch (_) { _restoreZenLegacy(); }
+
+    // 3) Mirror-Reflective Koi Pond tucked cleanly INSIDE the carved -1.35m basin + 12 Swimming Koi + 14 Lotus Pads!
+    const zenPondMat = _makeFresnelWaterMat(THREE, 0x073335, 0x9ac6d4, 0xffe4b5, 0.86);
+    fresnelWaterMats.push(zenPondMat);
+    const zenPondMesh = new THREE.Mesh(new THREE.CircleGeometry(12.2, 64), zenPondMat);
+    zenPondMesh.name = 'ZenSanctuary_KoiPondWater';
+    zenPondMesh.rotation.x = -Math.PI / 2;
+    zenPondMesh.position.set(0, -0.06, 0);
+    root.add(zenPondMesh);
+
+    const koiGeo = new THREE.SphereGeometry(0.16, 10, 6);
+    koiGeo.scale(0.62, 0.32, 2.35);
+    const koiCols = [0xf97316, 0xfef3c7, 0xdc2626, 0xf59e0b];
+    for (let ki = 0; ki < 12; ki++) {
+      const km = new THREE.Mesh(koiGeo, new THREE.MeshStandardMaterial({ color: koiCols[ki % koiCols.length], roughness: 0.28, metalness: 0.08 }));
       root.add(km);
       animatedEntityCount++;
-      const kr = 2.6 + (ki % 4) * 1.7;
-      const ks = (ki % 2 === 0 ? 1 : -1) * (0.28 + (ki % 3) * 0.08);
+      const kr = 2.4 + (ki % 4) * 1.65;
+      const ks = (ki % 2 === 0 ? 1 : -1) * (0.26 + (ki % 3) * 0.07);
       animatedCallbacks.push((dt, t) => {
-        const ka = (t || 0) * ks + ki * 0.7;
-        km.position.set(Math.cos(ka) * kr, 0.08, Math.sin(ka) * kr);
-        km.rotation.y = -ka + (ks > 0 ? 0 : Math.PI);
+        const ka = (t || 0) * ks + ki * 0.58;
+        const kx = Math.cos(ka) * kr;
+        const kz = Math.sin(ka) * kr * 0.92;
+        km.position.set(kx, -0.22, kz);
+        km.rotation.y = -ka + (ks > 0 ? 0 : Math.PI) + Math.sin((t || 0) * 6.5 + ki) * 0.14;
       });
     }
-    // Densify Zones 2 & 3 (Bamboo Trail & Waterfall Overlook) + 10 more Shrine Lore Plaques + 4 Heraldic Silk Banners!
-    addHeraldicBanner(root, -11.5, 0, -6, 0.4, 0xf9a8d4);
-    addHeraldicBanner(root, 11.5, 0, -6, -0.4, 0xf9a8d4);
-    addHeraldicBanner(root, -14, gh(-14, -64), -64, 0.3, 0xfde68a);
-    addHeraldicBanner(root, 8, gh(8, -126), -126, -0.3, 0x38bdf8);
-    [[-8, -58], [-22, -62], [-6, -74], [-26, -80], [6, -68], [-16, -88], [-8, -124], [10, -128], [-18, -134], [18, -134], [-10, -140], [10, -140]].forEach(([zx, zz], zi) => {
-      const g = zi % 3 === 0 ? 'zen_bamboo_grove_3d.glb' : (zi % 3 === 1 ? 'zen_moss_rock_cluster_3d.glb' : 'zen_stone_lantern_3d.glb');
-      mountGlb(g, zx, gh(zx, zz), zz, zi % 3 === 0 ? 9.8 : (zi % 3 === 1 ? 3.2 : 3.4), zi * 0.6, root);
-    });
-    addPatrolGlb('hana_keeper_npc.glb', -14, -66, 4.5, 0.35, 1.74, root, 0.4);
-    addPatrolGlb('sora_zen_hero.glb', 0, -126, 4.8, 0.38, 1.76, root, 1.9);
-    addPatrolGlb('lyra_npc_3d.glb', 14, -8, 4.2, 0.34, 1.76, root, 3.2);
-    // Outer Zen Ridge Landmarks (pagodas, torii gates & 16 outer sakura/bamboo clusters at r=95..175m)
-    [[-68, -118, 11.0, 0.5], [102, -44, 10.5, -0.6], [-108, -42, 9.5, 0.9], [64, 62, 10.0, -0.4]].forEach(([px, pz, ph, prot], pi) => {
-      mountGlb(pi % 2 === 0 ? 'zen_pagoda_shrine_3d.glb' : 'zen_torii_gate_3d.glb', px, gh(px, pz), pz, ph, prot, root);
-    });
-    for (let k = 0; k < 16; k++) {
-      const a = (k / 16) * Math.PI * 2;
-      const r = 105 + (k % 3) * 32;
-      const ox = Math.cos(a) * r, oz = -20 + Math.sin(a) * r;
-      mountGlb(k % 2 === 0 ? 'zen_sakura_tree_3d.glb' : 'zen_bamboo_grove_3d.glb', ox, gh(ox, oz), oz, 10.2, a, root);
-    }
-
-    // 9 Bible Shrines spaced organically along the 200m trail
-    const shrineIds = [
-      'Shrine of Still Water', 'Cedar Tea Pavilion', 'Moss Lantern Gate',
-      'Bamboo Wind Bell', 'Koto Resonance Rock', 'Twin Koi Arch',
-      'Mist-Walker Overlook', 'Crimson Torii Ascent', 'Cliffside Waterfall Sanctum',
+    const padGeo = new THREE.CircleGeometry(0.46, 14, 0.18, Math.PI * 1.88);
+    const padMat = new THREE.MeshStandardMaterial({ color: 0x2d6a4f, roughness: 0.55, side: THREE.DoubleSide });
+    const lotusGeo = new THREE.ConeGeometry(0.14, 0.16, 7);
+    const lotusMat = new THREE.MeshStandardMaterial({ color: 0xfbcfe8, emissive: 0xf472b6, emissiveIntensity: 0.25, roughness: 0.45 });
+    const padSpots = [
+      [-5.2, 4.2], [-6.8, 2.4], [-4.4, -4.8], [-7.2, -3.2], [5.4, 4.6], [7.0, 2.1],
+      [4.8, -5.2], [6.8, -3.6], [-3.2, 6.2], [3.5, 6.0], [-5.8, -6.2], [6.1, -6.0], [-8.0, 0.4], [8.2, -0.5],
     ];
-    fastTravelPoints = [];
-    for (let i = 0; i < 9; i++) {
-      const p = trailCurve.getPointAt(i / 8);
-      const sx = p.x + (i % 2 === 0 ? 5.2 : -5.2);
-      const sz = p.z;
-      mountGlb(i % 2 === 0 ? 'zen_sanctuary_lantern_shrine.glb' : 'aethergate_frontier_lantern_shrine.glb', sx, p.y, sz, 3.6, i * 0.5, root);
-      addDiegeticSign(root, p.x + (i % 2 === 0 ? -3.4 : 3.4), p.y, p.z, `SHRINE ${i + 1}`, shrineIds[i].toUpperCase(), '#1d2622', '#fde68a', i * 0.4);
-      fastTravelPoints.push({ id: 'ft_shrine_' + (i + 1), name: shrineIds[i], pos: [Math.round(p.x), Math.round(p.z)] });
-    }
-    mountGlb('hana_keeper_npc.glb', -6.5, 0, -8, 1.72, 0.4, root);
-    mountGlb('sora_zen_hero.glb', 7.2, 0, -14, 1.74, -0.35, root);
-    mountGlb('koto_instrument_prop.glb', -2.8, 0.1, -10, 1.1, 0.2, root);
-    // Bespoke Wave 6 Zen Moss Rock Clusters framing the Koi Pond + upper trail pagoda & torii landmarks
-    [[-10.5, 3, 0.4], [10.5, -4, -0.8], [-7.5, -9, 1.2], [8.5, 7, 2.1]].forEach(([rx, rz, rot]) => {
-      mountGlb('zen_moss_rock_cluster_3d.glb', rx, 0.1, rz, 2.1, rot, root);
-    });
-    mountGlb('zen_pagoda_shrine_3d.glb', -18, gh(-18, -74), -74, 11.0, 0.35, root);
-    mountGlb('zen_torii_gate_3d.glb', -10, gh(-10, -62), -62, 7.5, 0.2, root);
-    mountGlb('zen_torii_gate_3d.glb', 12, gh(12, -100), -100, 7.8, -0.25, root);
-    mountGlb('zen_torii_gate_3d.glb', 0, gh(0, -124), -124, 8.2, 0.0, root);
-    // Wave 9A Blender Sculpted Bamboo Groves lining the 200m Mountain Shrine Trail
-    [[-14, -20], [16, -24], [-24, -46], [22, -48], [-28, -74], [24, -78], [-20, -104], [22, -108], [-14, -132], [14, -132]].forEach(([bx, bz], bi) => {
-      mountGlb('zen_bamboo_grove_3d.glb', bx, gh(bx, bz), bz, 9.2 + (bi % 3) * 1.4, bi * 0.7, root);
+    padSpots.forEach(([px, pz], idx) => {
+      const pad = new THREE.Mesh(padGeo, padMat);
+      pad.rotation.x = -Math.PI / 2;
+      pad.rotation.z = idx * 0.9;
+      pad.scale.setScalar(0.85 + (idx % 3) * 0.25);
+      pad.position.set(px, -0.04, pz);
+      root.add(pad);
+      if (idx % 2 === 0) {
+        const bl = new THREE.Mesh(lotusGeo, lotusMat);
+        bl.position.set(px, 0.03, pz);
+        bl.rotation.x = Math.PI;
+        root.add(bl);
+      }
     });
 
-    // Organic Sculpted Waterfall Cliffside (ZERO boxy gray BoxGeometry sky seam!)
-    [[-14, -148, 8.5, 0.3], [14, -148, 8.5, -0.4], [-22, -144, 7.2, 1.1], [22, -144, 7.2, -1.0], [0, -152, 9.8, 0.1]].forEach(([rx, rz, rh, rrot]) => {
-      mountGlb('zen_moss_rock_cluster_3d.glb', rx, Math.max(8, gh(rx, rz) - 1), rz, rh, rrot, root);
-    });
+    // 4) Animated Foaming Waterfall Cascade + Turquoise Plunge Pool inside the 24m Basalt Grotto!
+    const wfCv = document.createElement('canvas'); wfCv.width = 256; wfCv.height = 512;
+    const wfCtx = wfCv.getContext('2d');
+    const wfGrad = wfCtx.createLinearGradient(0, 0, 256, 0);
+    wfGrad.addColorStop(0.0, 'rgba(186,230,253,0.0)');
+    wfGrad.addColorStop(0.18, 'rgba(186,230,253,0.75)');
+    wfGrad.addColorStop(0.50, 'rgba(240,249,255,0.95)');
+    wfGrad.addColorStop(0.82, 'rgba(186,230,253,0.75)');
+    wfGrad.addColorStop(1.0, 'rgba(186,230,253,0.0)');
+    wfCtx.fillStyle = wfGrad; wfCtx.fillRect(0, 0, 256, 512);
+    for (let si = 0; si < 90; si++) {
+      wfCtx.fillStyle = si % 2 === 0 ? 'rgba(255,255,255,0.55)' : 'rgba(125,211,252,0.40)';
+      wfCtx.fillRect(28 + ((si * 37) % 200), (si * 53) % 512, 4 + (si % 7), 44 + (si % 60));
+    }
+    const wfTex = new THREE.CanvasTexture(wfCv);
+    wfTex.wrapS = THREE.RepeatWrapping; wfTex.wrapT = THREE.RepeatWrapping;
+    wfTex.colorSpace = THREE.SRGBColorSpace;
     const waterfallMat = new THREE.MeshStandardMaterial({
-      color: 0xbae6fd, emissive: 0x38bdf8, emissiveIntensity: 0.42,
-      roughness: 0.15, transparent: true, opacity: 0.84, side: THREE.DoubleSide,
+      map: wfTex, color: 0xe0f2fe, emissive: 0x7dd3fc, emissiveIntensity: 0.35,
+      roughness: 0.14, transparent: true, opacity: 0.88, side: THREE.DoubleSide, depthWrite: false,
     });
-    const waterfall = new THREE.Mesh(new THREE.PlaneGeometry(11.5, 22), waterfallMat);
-    waterfall.position.set(0, 13.5, -145.0);
+    const waterfall = new THREE.Mesh(new THREE.PlaneGeometry(9.6, 15.2), waterfallMat);
+    waterfall.position.set(0, 18.2, -144.2);
     root.add(waterfall);
-    animatedCallbacks.push((dt, t) => { waterfallMat.emissiveIntensity = 0.36 + Math.sin(t * 4.0) * 0.12; });
-    const wfPoolMat = _makeFresnelWaterMat(THREE, 0x0b3b42, 0xbae6fd, 0xffffff, 0.90);
+    animatedCallbacks.push((dt, t) => {
+      wfTex.offset.y = ((t || 0) * 0.85) % 1.0;
+      waterfallMat.emissiveIntensity = 0.32 + Math.sin((t || 0) * 4.2) * 0.08;
+    });
+    const wfPoolMat = _makeFresnelWaterMat(THREE, 0x0b4a52, 0xbae6fd, 0xffffff, 0.90);
     fresnelWaterMats.push(wfPoolMat);
-    const wfPool = new THREE.Mesh(new THREE.CircleGeometry(14, 32), wfPoolMat);
-    wfPool.rotation.x = -Math.PI / 2; wfPool.position.set(0, 12.3, -138); root.add(wfPool);
-    addDiegeticSign(root, 6.5, 0, -8, 'ZEN SANCTUARY', 'NINE SHRINES · STILL WATER POND', '#1d2622', '#f9a8d4', -0.45);
-    addDiegeticSign(root, -12, gh(-12, -68), -68, 'BAMBOO SHRINE TRAIL', 'ASCENT TO CLIFFSIDE WATERFALL', '#1d2622', '#fde68a', 0.35);
-    addGodRayShaft(0, 0, -14, 24, 1.8, 7.0, 0xfef3c7, 0.075, 0.24, -0.2);
+    const wfPool = new THREE.Mesh(new THREE.CircleGeometry(10.2, 48), wfPoolMat);
+    wfPool.rotation.x = -Math.PI / 2; wfPool.position.set(0, 11.32, -141.0);
+    root.add(wfPool);
 
-    // Sculpted zen_sakura_tree_3d.glb & fantasy_oak_tree_3d.glb groves framing the entire 200m trail (ZERO primitive bamboo poles or flat stepping discs!)
-    for (let i = 0; i < 44; i++) {
-      const ang = (i / 44) * Math.PI * 2;
-      const rad = 24 + ((i * 23) % 108);
-      const sx = Math.cos(ang) * rad;
-      const sz = -44 + Math.sin(ang) * rad;
-      if (Math.hypot(sx, sz) < 19) continue;
-      const glb = i % 3 === 0 ? 'fantasy_oak_tree_3d.glb' : 'zen_sakura_tree_3d.glb';
-      mountGlb(glb, sx, gh(sx, sz), sz, 9.2 + (i % 4) * 1.6, ang, root);
+    // 5) 8 Live Skeletal-Animated Rigged Kyoto NPCs (fresh gltfLoader.load per NPC — ZERO SkinnedMesh clone bug!)
+    let _zenNpcIdx = 0;
+    const mountLiveZenNpc = (glbName, x, z, targetH, rotY, clipRx, updateFn) => {
+      const idx = ++_zenNpcIdx;
+      const holder = new THREE.Group();
+      holder.name = 'ZenSanctuary_LiveNPC_' + idx;
+      holder.position.set(x, zenCyclesTerrainY(x, z), z);
+      holder.rotation.y = rotY || 0;
+      root.add(holder);
+      animatedEntityCount++;
+      if (gltfLoader && typeof gltfLoader.load === 'function') {
+        gltfLoader.load(`/v1/media/files/${glbName}?v=20261219rig2&i=${idx}`, (gltf) => {
+          const m = gltf.scene;
+          const b = new THREE.Box3().setFromObject(m);
+          const sz = b.getSize(new THREE.Vector3());
+          const sc = (targetH || 1.72) / Math.max(0.1, sz.y);
+          m.scale.setScalar(sc);
+          const b2 = new THREE.Box3().setFromObject(m);
+          m.position.y = -b2.min.y;
+          m.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; o.frustumCulled = false; } });
+          holder.add(m);
+          const clips = gltf.animations || [];
+          if (clips.length > 0) {
+            const mixer = new THREE.AnimationMixer(m);
+            const clip = clips.find((cl) => clipRx.test(cl.name || '')) || clips[0];
+            const act = mixer.clipAction(clip);
+            act.time = (idx * 0.41) % Math.max(0.2, clip.duration || 1.0);
+            act.play();
+            animatedCallbacks.push((dt) => { mixer.update(Math.min(dt || 0.016, 0.05)); });
+          }
+        }, undefined, () => {});
+      }
+      if (typeof updateFn === 'function') {
+        animatedCallbacks.push((dt, t) => updateFn(holder, dt, t || 0));
+      }
+      return holder;
+    };
+    // Bridge, Arrival Terrace, East/West Tea Pavilions, Grand Pagoda, Karesansui Garden & Waterfall Shrine!
+    mountLiveZenNpc('hana_keeper_npc.glb', -2.8, 11.6, 1.68, 0.45, /Idle_Talk/i, null);
+    mountLiveZenNpc('kenji_artisan_npc.glb', 0.35, 2.0, 1.76, Math.PI, /Walk_Stride|Walk/i, (h, dt, t) => {
+      const cyc = (t * 0.22) % 2.0;
+      const forward = cyc < 1.0;
+      const u = forward ? cyc : (2.0 - cyc);
+      const bz = 9.0 - u * 18.0;
+      h.position.set(0.35, zenCyclesTerrainY(0.35, bz), bz);
+      h.rotation.y = forward ? Math.PI : 0.0;
+    });
+    mountLiveZenNpc('hana_keeper_npc.glb', -15.5, -13.2, 1.68, 1.15, /Work_Gesture/i, null);
+    mountLiveZenNpc('kenji_artisan_npc.glb', 15.5, -11.2, 1.76, -1.15, /Work_Gesture/i, null);
+    mountLiveZenNpc('sora_zen_hero.glb', 2.6, -24.8, 1.76, -0.35, /Work_Gesture/i, null);
+    mountLiveZenNpc('hana_keeper_npc.glb', -11.5, -66.0, 1.68, 0.6, /Walk_Stride|Walk/i, (h, dt, t) => {
+      const ang = t * 0.32 + 0.5;
+      const px = -12.5 + Math.cos(ang) * 3.4;
+      const pz = -67.5 + Math.sin(ang) * 2.8;
+      h.position.set(px, zenCyclesTerrainY(px, pz), pz);
+      h.rotation.y = -ang;
+    });
+    mountLiveZenNpc('kenji_artisan_npc.glb', -14.8, -71.5, 1.76, 0.9, /Work_Gesture/i, null);
+    mountLiveZenNpc('sora_zen_hero.glb', 3.8, -130.5, 1.76, -0.5, /Idle_Talk/i, null);
+
+    // 6) 400 Curved 3D Tumbling Sakura Petals (InstancedMesh — zero flat polka-dot sprites!)
+    const PETAL_N = 400;
+    const petalGeo = new THREE.PlaneGeometry(0.11, 0.08, 2, 1);
+    const pPos = petalGeo.attributes.position;
+    for (let pi = 0; pi < pPos.count; pi++) {
+      const px = pPos.getX(pi);
+      pPos.setZ(pi, px * px * 1.4);
     }
+    petalGeo.computeVertexNormals();
+    const petalMat = new THREE.MeshStandardMaterial({
+      color: 0xfbcfe8, emissive: 0xf472b6, emissiveIntensity: 0.35,
+      roughness: 0.45, side: THREE.DoubleSide,
+    });
+    const petalInst = new THREE.InstancedMesh(petalGeo, petalMat, PETAL_N);
+    petalInst.name = 'ZenSanctuary_3DSakuraPetals';
+    petalInst.frustumCulled = false;
+    const pSeed = new Float32Array(PETAL_N * 4);
+    for (let i = 0; i < PETAL_N; i++) {
+      pSeed[i * 4 + 0] = (Math.sin(i * 12.9898) * 43758.5453 % 1) * 54.0;
+      pSeed[i * 4 + 1] = Math.abs(Math.sin(i * 78.233) * 43758.5453 % 1) * 14.0 + 1.2;
+      pSeed[i * 4 + 2] = -32.0 + (Math.sin(i * 39.346) * 43758.5453 % 1) * 62.0;
+      pSeed[i * 4 + 3] = i * 0.37;
+    }
+    const _petalDummy = new THREE.Object3D();
+    root.add(petalInst);
+    animatedCallbacks.push((dt, t) => {
+      const tt = t || 0;
+      for (let i = 0; i < PETAL_N; i++) {
+        const sx = pSeed[i * 4 + 0], sy = pSeed[i * 4 + 1], sz = pSeed[i * 4 + 2], ph = pSeed[i * 4 + 3];
+        const yFall = ((sy - tt * 0.62) % 14.0 + 14.0) % 14.0 + 0.3;
+        const xDrift = sx + Math.sin(tt * 0.9 + ph) * 2.4 + Math.cos(tt * 0.35 + ph) * 1.2;
+        const zDrift = sz + Math.cos(tt * 0.75 + ph) * 2.0;
+        _petalDummy.position.set(xDrift, zenCyclesTerrainY(xDrift, zDrift) + yFall, zDrift);
+        _petalDummy.rotation.set(tt * 1.8 + ph, tt * 1.3 + ph, Math.sin(tt * 2.1 + ph) * 0.9);
+        _petalDummy.scale.setScalar(0.85 + (i % 4) * 0.14);
+        _petalDummy.updateMatrix();
+        petalInst.setMatrixAt(i, _petalDummy.matrix);
+      }
+      petalInst.instanceMatrix.needsUpdate = true;
+    });
+
+    // 7) Hand-Composed Hero Sakura Trees & Bamboo Groves framing the sculpted Kyoto valley (ZERO overlaps!)
+    const heroSakuraSpots = [
+      [-12.5, 9.5, 9.4, 0.3], [12.5, 9.2, 9.8, -0.5], [-13.5, -2.5, 10.2, 1.1], [13.5, -2.2, 9.6, -1.2],
+      [-23.0, -18.5, 11.2, 0.7], [23.0, -16.5, 10.8, -0.8], [-11.5, -29.0, 10.6, 0.4], [11.5, -29.0, 10.4, -0.4],
+      [-12.5, -42.0, 11.0, 1.5], [12.5, -42.0, 11.2, -1.5], [-23.5, -62.0, 10.5, 0.6], [-4.5, -75.0, 9.8, -0.7],
+      [-21.0, -82.0, 10.8, 1.2], [15.0, -88.0, 11.4, -0.3], [-14.0, -124.0, 10.5, 0.9], [14.0, -124.0, 10.2, -0.9],
+    ];
+    heroSakuraSpots.forEach(([tx, tz, th, tr]) => {
+      mountGlb('zen_sakura_tree_3d.glb', tx, zenCyclesTerrainY(tx, tz) - 0.15, tz, th, tr, root);
+    });
+    const heroBambooSpots = [
+      [-18.5, -24.0, 9.8, 0.2], [18.5, -24.0, 9.6, -0.4], [-22.0, -48.0, 10.4, 0.8], [16.5, -50.0, 10.2, -0.6],
+      [-26.0, -68.0, 11.0, 1.1], [-24.0, -76.0, 10.6, 0.4], [8.5, -66.0, 9.8, -0.9], [12.5, -78.0, 10.4, 0.5],
+      [-14.5, -96.0, 10.8, 1.3], [14.5, -96.0, 10.5, -1.1], [-16.0, -112.0, 11.2, 0.7], [16.0, -112.0, 10.8, -0.7],
+      [-18.5, -132.0, 11.4, 0.3], [18.5, -132.0, 11.2, -0.3], [-15.5, -142.0, 10.6, 1.0], [15.5, -142.0, 10.6, -1.0],
+    ];
+    heroBambooSpots.forEach(([bx, bz, bh, br]) => {
+      mountGlb('zen_bamboo_grove_3d.glb', bx, zenCyclesTerrainY(bx, bz) - 0.12, bz, bh, br, root);
+    });
+
+    // 8) Fast-Travel Points (All 9 Bible Shrines) + Clean Calligraphic Shrine Plaques + Golden Sunbeam
+    const shrineSpots = [
+      ['Shrine of Still Water', 0, 14.2],
+      ['West Cedar Tea Pavilion', -17, -14],
+      ['East Koto Pavilion', 17, -12],
+      ['Grand Pagoda Sanctum', 0, -34],
+      ['Moss Lantern Ascent', -6, -50],
+      ['Karesansui Zen Garden', -14, -68],
+      ['Bamboo Wind Bell', -2, -92],
+      ['Crimson Torii Ascent', 0, -116],
+      ['Waterfall of Nine Echoes', 0, -134],
+    ];
+    fastTravelPoints = shrineSpots.map(([name, sx, sz], i) => ({
+      id: 'ft_shrine_' + (i + 1), name, pos: [sx, sz],
+    }));
+    addDiegeticSign(root, 4.8, zenCyclesTerrainY(4.8, 11.5), 11.5, 'ZEN SANCTUARY', 'STILL WATER POND · NINE SHRINES', '#1e1b18', '#f9a8d4', -0.45);
+    addDiegeticSign(root, -7.2, zenCyclesTerrainY(-7.2, -62.5), -62.5, 'KARESANSUI GARDEN', 'RAKED GRAVEL · BAMBOO ASCENT', '#1e1b18', '#fde68a', 0.35);
+    addGodRayShaft(0, 1.5, -16, 26, 2.2, 8.5, 0xffe4b5, 0.08, 0.28, -0.22);
+
+    // Spawn player cleanly on the dry mossy-flagstone arrival terrace overlooking the Vermilion Koi Bridge & Grand Pagoda!
+    setTimeout(() => {
+      try {
+        if (typeof teleportPlayer === 'function') teleportPlayer(0, 13.8);
+        else if (typeof window.__cereTeleportPlayer === 'function') window.__cereTeleportPlayer(0, 13.8);
+      } catch (_) {}
+    }, 450);
 
     zones = [
-      { id: 'zen_tea_garden', name: 'Tea House & Koi Pond', center: [0, 0] },
-      { id: 'zen_bamboo_trail', name: 'Bamboo Shrine Trail', center: [-14, -66] },
-      { id: 'zen_waterfall_overlook', name: 'Cliffside Waterfall Overlook', center: [0, -130] },
+      { id: 'zen_tea_garden', name: 'Tea House & Koi Pond', center: [0, 13.8] },
+      { id: 'zen_bamboo_trail', name: 'Karesansui & Bamboo Trail', center: [-14, -68] },
+      { id: 'zen_waterfall_overlook', name: 'Cliffside Waterfall Overlook', center: [0, -132] },
     ];
     activeZone = zones[0].id;
   }
@@ -3291,26 +3482,38 @@ export function initBlockbusterMaps(ctx) {
   }
   else if (worldId === 'zen_sanctuary') {
     playRadiusM = 200;
-    // Animated Fresnel Reflective Mirror-Jade Koi Pond surface cleanly over the pond basin!
-    const zenWaterMat = _makeFresnelWaterMat(THREE, 0x072d2f, 0x89a8b8, 0xfef3c7, 0.86);
-    fresnelWaterMats.push(zenWaterMat);
-    const zenPondOverlay = new THREE.Mesh(new THREE.CircleGeometry(10.3, 48), zenWaterMat);
-    zenPondOverlay.rotation.x = -Math.PI / 2;
-    zenPondOverlay.position.set(0, 0.14, 0);
-    root.add(zenPondOverlay);
-    // Paved raked-stone Zen walkway cleanly encircling OUTSIDE the r=11m Koi Pond (ZERO pond overlap or UV streaking!)
-    buildPavedSplineLoop([[0, 15.5], [-16.5, 0], [-18, -24], [0, -56], [18, -24], [16.5, 0]], 1.45, 0xbcb8ab, 0xfde68a, 140);
-    // Dramatic Sakura Dusk seasonal lighting hook when sakura_golden_week is applied
+    // Warm Golden-Hour Kyoto Atmosphere + Amber Stone Lantern PointLights (ZERO duplicate pond disc or overlapping spline!)
+    scene.fog = new THREE.FogExp2(0x3f4c58, 0.0026);
+    [[-4.2, 2.2, 12.2], [4.2, 2.2, 12.2], [-15.5, 2.6, -13.2], [15.5, 2.6, -11.2], [0, 5.2, -32.0], [-14.0, 7.2, -68.0]].forEach(([lx, ly, lz]) => {
+      const pl = new THREE.PointLight(0xffb85c, 2.8, 22);
+      pl.position.set(lx, ly, lz);
+      root.add(pl);
+    });
+    // Dramatic Kyoto Yozakura (Night Sakura Illumination) seasonal hook when sakura_golden_week is applied!
     const _origSeason = window.__cereApplySeasonalHoliday;
     if (typeof _origSeason === 'function') {
       window.__cereApplySeasonalHoliday = (hid) => {
         const res = _origSeason(hid);
         if (hid === 'sakura_golden_week') {
-          scene.background = new THREE.Color(0x2d1b3d);
-          scene.fog = new THREE.FogExp2(0x3a234e, 0.0048);
-          const duskLight = new THREE.PointLight(0xf9a8d4, 6.2, 60);
-          duskLight.position.set(0, 10, -10);
-          root.add(duskLight);
+          scene.background = new THREE.Color(0x1b1230);
+          scene.fog = new THREE.FogExp2(0x2b1942, 0.0042);
+          const cw = window.__cereZenCyclesWorld;
+          if (cw && Array.isArray(cw.lightMapMats)) {
+            cw.lightMapMats.forEach((m) => { m.lightMapIntensity = 0.58; m.needsUpdate = true; });
+          }
+          if (cw && Array.isArray(cw.glowMats)) {
+            cw.glowMats.forEach((m) => { m.emissiveIntensity = 3.6; m.needsUpdate = true; });
+          }
+          if (!root.getObjectByName('ZenSanctuary_YozakuraLights')) {
+            const yGrp = new THREE.Group();
+            yGrp.name = 'ZenSanctuary_YozakuraLights';
+            [[0, 6.5, 0, 0xf472b6, 7.5], [-12, 5.0, -14, 0xffb347, 6.0], [12, 5.0, -12, 0xffb347, 6.0], [0, 8.0, -30, 0xf9a8d4, 8.0]].forEach(([lx, ly, lz, col, en]) => {
+              const dl = new THREE.PointLight(col, en, 48);
+              dl.position.set(lx, ly, lz);
+              yGrp.add(dl);
+            });
+            root.add(yGrp);
+          }
         }
         return res;
       };
@@ -4233,9 +4436,7 @@ export function initBlockbusterMaps(ctx) {
     chat_sandbox: [
       ['mod_trim_timber_quay_pier.glb', 48, -38, 2.6, -0.4],
     ],
-    zen_sanctuary: [
-      ['mod_trim_stone_wall_arch.glb', -16, -68, 5.8, 0.35],
-    ],
+    zen_sanctuary: [],
   }[worldId] || [];
   trimPlacements.forEach(([g, tx, tz, th, tr]) => {
     const ty = (worldId === 'neon_harbor' || worldId === 'sunken_catacombs') ? 0.04 : gh(tx, tz);

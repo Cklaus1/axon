@@ -631,6 +631,7 @@ const tealGlowTex = makeGlowTexture('rgba(160,255,238,0.88)', 'rgba(32,218,192,0
 // 1. Sculpted Heightmap Terrain (TerrainMesh) + Courtyard + Reflective Water Moat
 // ---------------------------------------------------------------------------
 function groundHeightAt(x, z){
+  if (typeof window.__cereTerrainHeightOverride === 'function') return window.__cereTerrainHeightOverride(x, z);
   if (window.__cereActiveZoneFlat) return 0.0;
   const d = Math.hypot(x, z);
   if (_initWorldId === "taste_arena" && Math.hypot(x, z + 1.6) <= 8.95) {
@@ -1677,7 +1678,7 @@ playerRig.name = 'playerRig';
 playerRig.userData.isSculptedGlb = true;
 playerRig.add(playerHandWeapon);
 scene.add(playerRig);
-loadSkinnedCharacterGlb(_heroSpec.hero + '?v=20261213w45', playerRig, 'Idle');
+loadSkinnedCharacterGlb(_heroSpec.hero + '?v=20261219rig2', playerRig, 'Idle');
 let playerX = -2.2, playerY = 0.30, playerZ = 5.4, playerRotY = 0.0, playerStridePhase = 0;
 let playerVy = 0;
 
