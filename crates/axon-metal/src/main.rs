@@ -8,10 +8,11 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 
 use axon_metal::{
-    builtin_gym_tasks, emit_metal_gfx1151, emit_metal_ptx, emit_metal_x86_64,
-    emit_sm120_ai_kernel_ptx, evaluate_gym_submission, evolve_i64_module, lower_poly_to_metal,
-    parse_metal_source, promote_refines_i64_x86_64, run_rsi_kernels_bench, verify_module,
-    MachineFile, MetalModule, SandboxPolicy, TargetArch, VerifiedSandbox,
+    builtin_gym_tasks, certify_x86_64_module, emit_metal_gfx1151, emit_metal_ptx,
+    emit_metal_x86_64, emit_sm120_ai_kernel_ptx, evaluate_gym_submission, evolve_i64_module,
+    lower_poly_to_metal, parse_metal_source, promote_refines_i64_x86_64, prove_bounds_elision,
+    run_rsi_kernels_bench, verify_module, ContractPred, ContractSpec, MachineFile, MetalModule,
+    SandboxPolicy, TargetArch, VerifiedSandbox,
 };
 use axon_polyglot::{
     compile_module_to_x86_64, write_relocatable_elf64_obj, write_static_elf64, SourceUnit,
@@ -162,6 +163,12 @@ enum Commands {
         machine: Option<String>,
         #[arg(long)]
         constant_time: bool,
+    },
+    /// Run Rattle-inspired down-to-bytes verification (`axon.metal.byte_proof/1`) + twin SMT + bounds elision
+    ByteCert {
+        /// Optional `.metal` source file (uses built-in twin-verified kernel if omitted)
+        #[arg(long)]
+        input: Option<PathBuf>,
     },
     /// Query handle-addressed SSA-DAG nodes in a `.metal` or `axon.metal.ir/1` `.json` module
     Query {
@@ -874,6 +881,74 @@ fn collatz_step_metal(x: gp<i64> @reg(rdi)) -> gp<i64> {
                 0.0,
             )?;
             println!("{}", serde_json::to_string_pretty(&receipt)?);
+        }
+        Commands::ByteCert { input } => {
+            let t0 = Instant::now();
+            let (cand_mod, twin_mod, contract) = if let Some(path) = input {
+                let m = load_metal_module(&path)?;
+                let kname = m.kernels.first().map(|k| k.name.clone()).unwrap_or_default();
+                let c = ContractSpec::new(kname.clone(), true)
+                    .requires(
+                        "in_bounds",
+                        ContractPred::InSliceBounds {
+                            idx_param: "idx".into(),
+                            len_param: "len".into(),
+                        },
+                    )
+                    .ensures(
+                        "matches_twin",
+                        ContractPred::ResultMatchesTwin { twin_name: kname },
+                    );
+                let twin = m.clone();
+                (m, Some(twin), c)
+            } else {
+                let twin_src = r#"
+@metal(target = "x86_64", abi = "sysv64", no_frame = true)
+fn affine_twin(a: gp<i64> @reg(rdi), b: gp<i64> @reg(rsi), c: gp<i64> @reg(rdx)) -> gp<i64> {
+    let prod: gp<i64> = mul(a, b);
+    let out: gp<i64> = add(prod, c);
+    return out;
+}
+"#;
+                let opt_src = r#"
+@metal(target = "x86_64", abi = "sysv64", no_frame = true, refines = affine_twin)
+fn affine_opt(a: gp<i64> @reg(rdi), b: gp<i64> @reg(rsi), c: gp<i64> @reg(rdx)) -> gp<i64> {
+    let prod: gp<i64> = mul(b, a);
+    let out: gp<i64> = add(prod, c);
+    return out;
+}
+"#;
+                let twin = parse_metal_source("affine_twin", twin_src)?;
+                let opt = parse_metal_source("affine_opt", opt_src)?;
+                let c = ContractSpec::new("affine_opt", true)
+                    .requires(
+                        "in_bounds",
+                        ContractPred::InSliceBounds {
+                            idx_param: "a".into(),
+                            len_param: "b".into(),
+                        },
+                    )
+                    .ensures(
+                        "matches_twin",
+                        ContractPred::ResultMatchesTwin {
+                            twin_name: "affine_twin".into(),
+                        },
+                    );
+                (opt, Some(twin), c)
+            };
+            let bounds_elided = prove_bounds_elision(&contract, "a", "b");
+            let cert = certify_x86_64_module(&cand_mod, &contract, twin_mod.as_ref())?;
+            let total_us = t0.elapsed().as_micros() as u64;
+            let out = serde_json::json!({
+                "schema": "axon.metal.byte_cert_cli/1",
+                "total_us": total_us,
+                "bounds_elision": bounds_elided,
+                "certificate": cert,
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            if !cert.passed {
+                return Err("byte certification failed".into());
+            }
         }
     }
     Ok(())
