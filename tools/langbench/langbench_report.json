@@ -14,42 +14,51 @@
     "task1_compute_1m": {
       "expected": 1505653984608,
       "c_clang_o3": {
-        "compile_ms": 63.401,
-        "runtime_ms": 1.628,
+        "compile_ms": 91.238,
+        "runtime_ms": 0.743,
         "binary_bytes": 16000,
         "source_tokens": 80,
         "output": 1505653984608,
         "exact_match": true
       },
       "rust_o": {
-        "compile_ms": 100.341,
-        "runtime_ms": 0.614,
+        "compile_ms": 106.115,
+        "runtime_ms": 0.755,
         "binary_bytes": 4516512,
         "source_tokens": 72,
         "output": 1505653984608,
         "exact_match": true
       },
       "axon_interp": {
-        "check_ms": 1.951,
-        "runtime_ms": 8.075,
+        "check_ms": 2.189,
+        "runtime_ms": 8.514,
         "binary_bytes": 0,
         "source_tokens": 52,
         "output": 1505653984608,
         "exact_match": true
       },
+      "python3": {
+        "compile_ms": 0.0,
+        "runtime_ms": 47.586,
+        "binary_bytes": 0,
+        "source_tokens": 49,
+        "output": 1505653984608,
+        "exact_match": true
+      },
       "axon_metal_zero_llvm": {
-        "compile_ms": 1.017,
-        "runtime_ms": 0.407,
+        "compile_ms": 2.201,
+        "runtime_ms": 0.548,
         "binary_bytes": 568,
-        "source_tokens": 58,
+        "source_tokens": 56,
         "output": 1505653984608,
         "exact_match": true,
+        "direct_ax_frontend": true,
         "zero_external_toolchains": true
       }
     },
     "task2_down_to_bytes_cert": {
-      "total_us": 174,
-      "compile_verify_ms": 0.174,
+      "total_us": 232,
+      "compile_verify_ms": 0.232,
       "binary_bytes": 17,
       "decoded_insns": 6,
       "bounds_elided": true,
@@ -60,7 +69,7 @@
     },
     "task3_v15_constant_time_ok": true,
     "task4_ai_rsi_control_plane": {
-      "runtime_ms": 1.543,
+      "runtime_ms": 3.537,
       "source_tokens": 812,
       "passed": true
     },
@@ -70,7 +79,7 @@
       "redteam_killed": 10
     },
     "task6_wave_r3b_surface_verified_axon": {
-      "runtime_ms": 1.5,
+      "runtime_ms": 2.666,
       "source_tokens": 348,
       "passed": true
     }
@@ -124,7 +133,7 @@
   ],
   "intent_to_verified_bytes": {
     "c_clang_o3": {
-      "compile_verify_ms": 63.401,
+      "compile_verify_ms": 91.238,
       "tokens_for_task": 80,
       "memory_safe": false,
       "proof_to_bytes": false,
@@ -132,12 +141,20 @@
       "note": "Fastest raw compile/run, zero memory safety or formal proof guarantees"
     },
     "rust_o": {
-      "compile_verify_ms": 100.341,
+      "compile_verify_ms": 106.115,
       "tokens_for_task": 72,
       "memory_safe": true,
       "proof_to_bytes": false,
       "constant_time_checked": false,
       "note": "Memory-safe via borrow checker, slow LLVM compile, runtime bounds checks, no native byte proof"
+    },
+    "python3": {
+      "compile_verify_ms": 0.0,
+      "tokens_for_task": 49,
+      "memory_safe": true,
+      "proof_to_bytes": false,
+      "constant_time_checked": false,
+      "note": "Concise dynamic interpreter (~100x slower than native); no static proofs or constant-time checks"
     },
     "rattle_preview": {
       "compile_verify_ms": 2000.0,
@@ -149,14 +166,14 @@
       "note": "Full AnTT cubical proofs down to x86-64 bytes; 4.8x-27.1x byte proof tax, x86-64 Linux only"
     },
     "axon_with_rattle_upgrades": {
-      "compile_verify_ms": 0.174,
-      "tokens_for_task": 76,
+      "compile_verify_ms": 0.232,
+      "tokens_for_task": 74,
       "proof_contract_tax_x": 1.25,
       "memory_safe": true,
       "proof_to_bytes": true,
       "constant_time_checked": true,
       "vacuity_mutation_killed": true,
-      "tokens_x_ms": 13.22,
+      "tokens_x_ms": 17.17,
       "note": "Sub-ms zero-LLVM emit + raw x86-64 byte verify + BV64 SMT + bounds elision + V15 CT + multi-GPU/OS"
     }
   },
@@ -186,6 +203,16 @@
       "ai_rsi_governance": 18,
       "ecosystem_target_reach": 95
     },
+    "python3": {
+      "runtime_silicon_perf": 12,
+      "compile_rsi_velocity": 95,
+      "memory_hardware_security": 55,
+      "formal_proof_to_bytes": 0,
+      "ai_agent_authorability": 94,
+      "verified_token_density": 40,
+      "ai_rsi_governance": 20,
+      "ecosystem_target_reach": 100
+    },
     "rattle_preview": {
       "runtime_silicon_perf": 96,
       "compile_rsi_velocity": 68,
@@ -210,6 +237,7 @@
   "overall_8dim_average": {
     "c_clang_o3": 51.6,
     "rust_o": 60.8,
+    "python3": 52.0,
     "rattle_preview": 63.9,
     "axon_with_rattle_upgrades": 92.4
   }

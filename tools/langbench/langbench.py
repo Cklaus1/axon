@@ -109,15 +109,28 @@ AXON_COMPUTE_SRC = r"""fn main() {
 }
 """
 
-# Same loop lowered through axon-metal zero-LLVM ELF64 (`build-bin --print-i64`)
-POLY_C_FOR_AXON_METAL_SRC = r"""long long compute_bench(void) {
-    long long acc = 0;
-    long long i = 0;
-    while (i < 1000000) {
-        acc = acc + ((i * 3 + 7) ^ (i >> 2));
-        i = i + 1;
+# Real Python 3 baseline for identical 1M-iteration compute task
+PYTHON_COMPUTE_SRC = r"""def main():
+    acc = 0
+    for i in range(1_000_000):
+        acc += (i * 3 + 7) ^ (i >> 2)
+    print(acc)
+
+if __name__ == "__main__":
+    main()
+"""
+
+# Real native Axon (.ax) source compiled directly via Wave A1 `frontend_axon` -> zero-LLVM ELF64!
+AXON_NATIVE_SRC = r"""@[verified]
+@[total]
+fn main() -> i64 {
+    let acc = 0
+    let i = 0
+    while i < 1000000 {
+        acc = acc + ((i * 3 + 7) ^ (i >> 2))
+        i += 1
     }
-    return acc;
+    acc
 }
 """
 
@@ -228,21 +241,38 @@ def run_benchmark() -> dict[str, Any]:
             "exact_match": ax_match,
         }
 
-        # --- 1D. Axon Metal Zero-LLVM Native ELF64 (`axon-metal build-bin`) ---
-        pm_src = td_path / "bench_poly.c"
-        pm_out = td_path / "bench_axon_metal"
-        pm_src.write_text(POLY_C_FOR_AXON_METAL_SRC, encoding="utf-8")
+        # --- 1C-py. Python 3 (`python3`) ---
+        py_src = td_path / "bench.py"
+        py_src.write_text(PYTHON_COMPUTE_SRC, encoding="utf-8")
+        py_run_ms, py_stdout = _median_run_ms([sys.executable, str(py_src)], runs=3)
+        py_val = int(py_stdout.splitlines()[-1].strip())
+        py_match = py_val == expected_val
+        if not py_match:
+            wrong_acc += 1
+        task1["python3"] = {
+            "compile_ms": 0.0,
+            "runtime_ms": py_run_ms,
+            "binary_bytes": 0,
+            "source_tokens": approx_bpe_tokens(PYTHON_COMPUTE_SRC),
+            "output": py_val,
+            "exact_match": py_match,
+        }
+
+        # --- 1D. Real Axon (.ax) Native Zero-LLVM ELF64 (`frontend_axon` -> `axon-metal build-bin`) ---
+        ax_nat_src = td_path / "bench_native.ax"
+        ax_nat_out = td_path / "bench_axon_native"
+        ax_nat_src.write_text(AXON_NATIVE_SRC, encoding="utf-8")
         t0 = time.perf_counter()
         rc_pm = subprocess.run(
-            [str(axon_metal_bin), "build-bin", str(pm_src), "-o", str(pm_out), "--entry", "compute_bench", "--print-i64", "--json"],
+            [str(axon_metal_bin), "build-bin", str(ax_nat_src), "-o", str(ax_nat_out), "--entry", "main", "--print-i64", "--json"],
             capture_output=True,
             text=True,
             timeout=30,
         )
         pm_compile_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         if rc_pm.returncode != 0:
-            raise RuntimeError(f"axon-metal build-bin failed: {rc_pm.stderr}")
-        pm_run_ms, pm_stdout = _median_run_ms([str(pm_out)], runs=5)
+            raise RuntimeError(f"axon-metal build-bin .ax failed: {rc_pm.stderr}")
+        pm_run_ms, pm_stdout = _median_run_ms([str(ax_nat_out)], runs=5)
         pm_val = int(pm_stdout.splitlines()[-1].strip())
         pm_match = pm_val == expected_val
         if not pm_match:
@@ -250,13 +280,14 @@ def run_benchmark() -> dict[str, Any]:
         task1["axon_metal_zero_llvm"] = {
             "compile_ms": pm_compile_ms,
             "runtime_ms": pm_run_ms,
-            "binary_bytes": pm_out.stat().st_size,
-            "source_tokens": approx_bpe_tokens(POLY_C_FOR_AXON_METAL_SRC),
+            "binary_bytes": ax_nat_out.stat().st_size,
+            "source_tokens": approx_bpe_tokens(AXON_NATIVE_SRC),
             "output": pm_val,
             "exact_match": pm_match,
+            "direct_ax_frontend": True,
             "zero_external_toolchains": True,
         }
-        checks["task1_cross_lang_compute_exact_parity"] = c_match and rs_match and ax_match and pm_match
+        checks["task1_cross_lang_compute_exact_parity"] = c_match and rs_match and py_match and ax_match and pm_match
 
         # --- 2. Wave R1 Down-to-the-Bytes Proof Certificate (`axon-metal byte-cert`) ---
         rc_bc = subprocess.run([str(axon_metal_bin), "byte-cert"], capture_output=True, text=True, timeout=30)
@@ -383,6 +414,14 @@ def run_benchmark() -> dict[str, Any]:
             "constant_time_checked": False,
             "note": "Memory-safe via borrow checker, slow LLVM compile, runtime bounds checks, no native byte proof",
         },
+        "python3": {
+            "compile_verify_ms": 0.0,
+            "tokens_for_task": task1["python3"]["source_tokens"],
+            "memory_safe": True,
+            "proof_to_bytes": False,
+            "constant_time_checked": False,
+            "note": "Concise dynamic interpreter (~100x slower than native); no static proofs or constant-time checks",
+        },
         "rattle_preview": {
             "compile_verify_ms": 2000.0,  # ~seconds incremental per Rattle SKILL.md (4-6h initial bootstrap)
             "tokens_for_task": rattle_verified_tokens,
@@ -425,6 +464,16 @@ def run_benchmark() -> dict[str, Any]:
             "verified_token_density": 60,
             "ai_rsi_governance": 18,
             "ecosystem_target_reach": 95,
+        },
+        "python3": {
+            "runtime_silicon_perf": 12,
+            "compile_rsi_velocity": 95,
+            "memory_hardware_security": 55,
+            "formal_proof_to_bytes": 0,
+            "ai_agent_authorability": 94,
+            "verified_token_density": 40,
+            "ai_rsi_governance": 20,
+            "ecosystem_target_reach": 100,
         },
         "rattle_preview": {
             "runtime_silicon_perf": 96,
@@ -489,8 +538,9 @@ def _print_table(report: dict[str, Any]) -> None:
     for key, label in [
         ("c_clang_o3", "C (clang -O3)"),
         ("rust_o", "Rust (rustc -O)"),
-        ("axon_interp", "Axon (.ax interp)"),
-        ("axon_metal_zero_llvm", "Axon Metal (zero-LLVM)"),
+        ("python3", "Python 3 (cpython)"),
+        ("axon_interp", "Axon (.ax interp+JIT)"),
+        ("axon_metal_zero_llvm", "Axon (.ax zero-LLVM)"),
     ]:
         row = t1[key]
         cms = row.get("compile_ms", row.get("check_ms", 0))
