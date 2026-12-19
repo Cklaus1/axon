@@ -32,6 +32,8 @@ if str(OMNIWORLD_DIR) not in sys.path:
 SCHEMA_REPORT = "axon.cyber_bench.report/1"
 DEFAULT_TELEMETRY_DIR = Path("/var/lib/axon-forge/telemetry")
 DEFAULT_NAS_BENCH_DIR = Path("/mnt/nas/AI-Dev/aisec/benchmarks")
+DEFAULT_DREAMER_META_PATH = Path("/var/lib/axon-forge/adapters/axon_cyber_dreamer_v1.meta.json")
+DEFAULT_DREAMER_RC_PATH = DEFAULT_TELEMETRY_DIR / "axon_cyber_dreamer_reality_checks.jsonl"
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
@@ -70,6 +72,7 @@ def run_cyber_bench(
     *,
     nas_bench_dir: Path | None = None,
     telemetry_dir: Path | None = None,
+    dreamer_meta_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run CyberBench self-tests + optional benchmark/ledger aggregation."""
     out_path = Path(out_dir)
@@ -148,7 +151,34 @@ def run_cyber_bench(
         eval_seal_count = _count_jsonl_rows(bdir / "benchmark_eval_seal.jsonl")
 
     latest_cycle = _read_last_jsonl_row(tdir / "axon_cyber_rsi_ledger.jsonl")
-    discovery_proposals_count = _count_jsonl_rows(tdir / "axon_cyber_discovery_proposals.jsonl")
+    proposals_path = tdir / "axon_cyber_discovery_proposals.jsonl"
+    discovery_proposals_count = _count_jsonl_rows(proposals_path)
+    arxiv_cyber_proposals_count = 0
+    if proposals_path.is_file():
+        try:
+            with proposals_path.open("r", encoding="utf-8", errors="replace") as pf:
+                for ln in pf:
+                    if '"arxiv_cyber_paper"' in ln:
+                        arxiv_cyber_proposals_count += 1
+        except OSError:
+            pass
+
+    eff_dmeta = (
+        dreamer_meta_path
+        if dreamer_meta_path is not None
+        else (DEFAULT_DREAMER_META_PATH if out_path.resolve() == DEFAULT_TELEMETRY_DIR.resolve() else tdir / "axon_cyber_dreamer_v1.meta.json")
+    )
+    dmeta = _read_json(eff_dmeta) or {}
+    dreamer_rc_count = _count_jsonl_rows(tdir / "axon_cyber_dreamer_reality_checks.jsonl")
+    cyber_dreamer = {
+        "present": bool(dmeta),
+        "status": dmeta.get("status"),
+        "build_acc": dmeta.get("build_acc"),
+        "verify_acc": dmeta.get("verify_acc"),
+        "fp_acc": dmeta.get("fp_acc"),
+        "wrong_acc": dmeta.get("wrong_acc"),
+        "reality_checks_count": dreamer_rc_count,
+    }
 
     report: dict[str, Any] = {
         "schema": SCHEMA_REPORT,
@@ -169,9 +199,11 @@ def run_cyber_bench(
             "ipi_benign_over_refusal": ipi_over_refusal,
             "eval_seal_entries": eval_seal_count,
         },
+        "cyber_dreamer": cyber_dreamer,
         "governor_mode": (latest_cycle or {}).get("governor_mode"),
         "directive": (latest_cycle or {}).get("directive"),
         "discovery_proposals_count": discovery_proposals_count,
+        "arxiv_cyber_proposals_count": arxiv_cyber_proposals_count,
         "errors": errors,
     }
 

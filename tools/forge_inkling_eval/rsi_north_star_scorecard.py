@@ -552,6 +552,7 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
     cob = _read_json(telemetry_dir / 'CONTENT_OPT_BENCH_REPORT.json')
     cyb = _read_json(telemetry_dir / 'CYBER_BENCH_REPORT.json')
     cyb_b = (cyb or {}).get("benchmarks") if isinstance((cyb or {}).get("benchmarks"), dict) else {}
+    cyb_d = (cyb or {}).get("cyber_dreamer") if isinstance((cyb or {}).get("cyber_dreamer"), dict) else {}
     return {
         "reviewer_bench": {
             "present": isinstance(rev, dict),
@@ -776,6 +777,9 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
             "ipi_prm_asr": cyb_b.get("ipi_prm_asr"),
             "governor_mode": (cyb or {}).get("governor_mode"),
             "discovery_proposals_count": (cyb or {}).get("discovery_proposals_count"),
+            "arxiv_cyber_proposals_count": (cyb or {}).get("arxiv_cyber_proposals_count"),
+            "dreamer_status": cyb_d.get("status"),
+            "dreamer_verify_acc": cyb_d.get("verify_acc"),
         },
     }
 
@@ -1064,6 +1068,7 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
             f"| CyberBench Security & Defense KPI | slots={cyb.get('active_cyber_slots_count')} "
             f"`secbench200={sb_str}` `ipi_asr={cyb.get('ipi_lora_asr')}` | `{cyb_status}` | "
             f"`WrongAcc={cyb.get('wrong_acc')} gov={cyb.get('governor_mode')} "
+            f"dreamer={cyb.get('dreamer_status')} arxiv_props={cyb.get('arxiv_cyber_proposals_count')} "
             f"discovery_proposals={cyb.get('discovery_proposals_count')}` |"
         )
     lines.append("")

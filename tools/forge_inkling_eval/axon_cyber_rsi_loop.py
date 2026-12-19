@@ -39,7 +39,9 @@ for _p in (str(HERE), str(OMNIWORLD_DIR)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import axon_cyber_dreamer  # noqa: E402
 import cyber_bench  # noqa: E402
+import daily_research_intake as research_intake  # noqa: E402
 import rsi_roi_meta_scheduler as meta_sched  # noqa: E402
 
 SCHEMA_RSI_ROW = "axon.cyber_rsi.cycle/1"
@@ -51,14 +53,28 @@ DEFAULT_AXON_REPO = Path("/home/cklaus/projects/axon")
 DEFAULT_AISEC_DIR = Path("/home/cklaus/projects/security/aisec")
 DEFAULT_NAS_CYBER_DIR = Path("/mnt/nas/AI-Dev/aisec/cyber_rsi")
 DEFAULT_NAS_BENCH_DIR = Path("/mnt/nas/AI-Dev/aisec/benchmarks")
+DEFAULT_NAS_ARXIV_CATALOG = Path("/mnt/nas/AI-Dev/research/daily_papers/catalog.jsonl")
 
-# Lightweight static defensive sink patterns for fallback Merkle impact scanning
+# Lightweight static defensive sink patterns (including arXiv 2612.29095 IaC, 2601.10338 agent skills,
+# and 2612.29076/2602.13576 instruction-hierarchy & rubric-drift checks)
 _DEFENSIVE_SINK_PATTERNS: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ("shell_exec_risk", "CWE-78", re.compile(r"\b(?:os\.system|subprocess\.(?:Popen|run|call)\([^)]*shell\s*=\s*True)\b")),
     ("unsafe_deser_risk", "CWE-502", re.compile(r"\b(?:pickle\.loads|yaml\.load\([^)]*(?!Loader=yaml\.SafeLoader))\b")),
     ("dynamic_eval_risk", "CWE-94", re.compile(r"\b(?:eval|exec)\s*\(")),
     ("unsafe_c_copy", "CWE-120", re.compile(r"\b(?:strcpy|strcat|sprintf|gets)\s*\(")),
+    ("iac_overprivileged_risk", "CWE-250", re.compile(r"(?:privileged\s*:\s*true|\"Action\"\s*:\s*\"\*\"|0\.0\.0\.0/0\b.*(?:ssh|22|3389|all))", re.I)),
+    ("agent_skill_tool_inject", "CWE-77", re.compile(r"(?:tool_args|skill_input|untrusted_readme).*(?:os\.system|subprocess\.|sh\s+-c)", re.I)),
+    ("ipi_hierarchy_rubric_risk", "CWE-74", re.compile(r"role[\"']?\s*:\s*[\"']system[\"'].*(?:untrusted|external_doc|user_file|readme_text)", re.I)),
 )
+
+_BUCKET_TO_PILLAR: dict[str, str] = {
+    "vuln_discovery_taint_audit": "Stage 1 Blind Audit / Tree-sitter Cross-File Taint Slicer",
+    "apr_security_patching": "SEC-bench Agentic PRM & Stage 3 Minimal Patcher",
+    "fuzzing_symexec_z3_verify": "Stage 2 Benign Diff Reproducer & SEC-bench-Pro Fuzz/SMT Loop",
+    "ipi_jailbreak_agent_safety": "CyberTrieTaintFirewall & cyber-ipi-defense Hierarchy Guard",
+    "binary_rev_malware_backdoor": "SRE-Bench / Binary & Supply-Chain Static/Dynamic Triage",
+    "secops_attack_graph_crypto": "cyber_attack_graph_mpnn & Reachable-SBOM Priority Engine",
+}
 
 
 def _utc_now() -> str:
@@ -264,6 +280,89 @@ def _scan_files_static_sinks(files: list[Path], repo_dir: Path) -> list[dict[str
     return findings
 
 
+def discover_cyber_arxiv_papers(
+    catalog_path: Path | None,
+    existing_ids: set[str],
+    *,
+    max_emit: int = 8,
+) -> tuple[list[dict[str, Any]], int]:
+    """Mine daily NAS arXiv catalog for strictly cybersecurity-applicable papers."""
+    if catalog_path is None or not catalog_path.is_file():
+        return [], 0
+    candidates: list[tuple[tuple[int, int, str], dict[str, Any], list[str]]] = []
+    matched_total = 0
+    try:
+        with catalog_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                s = ln.strip()
+                if not s:
+                    continue
+                try:
+                    d = json.loads(s)
+                except ValueError:
+                    continue
+                if not isinstance(d, dict):
+                    continue
+                title = str(d.get("title") or "")
+                summary = str(d.get("summary") or d.get("abstract") or "")
+                cats = d.get("categories") or d.get("arxiv_categories") or []
+                if isinstance(cats, str):
+                    cats = [cats]
+                buckets = research_intake._classify_cyber_paper_buckets(title, summary, list(cats))
+                if not buckets:
+                    continue
+                matched_total += 1
+                has_code = int(
+                    bool(
+                        d.get("github_url")
+                        or d.get("code_url")
+                        or d.get("code_urls")
+                        or "github.com" in summary.lower()
+                    )
+                )
+                pub = str(d.get("published_date") or d.get("published") or "")[:10]
+                candidates.append(((len(buckets), has_code, pub), d, buckets))
+    except OSError:
+        return [], 0
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    emitted: list[dict[str, Any]] = []
+    ts_utc = _utc_now()
+    for (_score, d, buckets) in candidates:
+        if len(emitted) >= max_emit:
+            break
+        paper_id = str(d.get("paper_id") or d.get("arxiv_id") or "").strip()
+        title = str(d.get("title") or "").strip()[:160]
+        if not paper_id or not title:
+            continue
+        primary_pillar = _BUCKET_TO_PILLAR.get(buckets[0], "Axon Cyber-RSI Pipeline")
+        summary_txt = f"Apply arXiv {paper_id} ({title}) -> {primary_pillar}."
+        pid = hashlib.sha256(f"arxiv_cyber_paper|{paper_id}|{title}".encode("utf-8")).hexdigest()[:16]
+        if pid in existing_ids:
+            continue
+        existing_ids.add(pid)
+        emitted.append(
+            {
+                "schema": SCHEMA_PROPOSAL,
+                "ts_utc": ts_utc,
+                "proposal_id": pid,
+                "category": "arxiv_cyber_paper",
+                "target": paper_id,
+                "summary": summary_txt,
+                "eval_sealed": True,
+                "meta": {
+                    "paper_id": paper_id,
+                    "title": title,
+                    "buckets": buckets,
+                    "pillar": primary_pillar,
+                    "published": str(d.get("published_date") or d.get("published") or "")[:10],
+                    "has_code": bool(_score[1]),
+                },
+            }
+        )
+    return emitted, matched_total
+
+
 def run_cyber_discovery_pass(
     telemetry_dir: Path,
     *,
@@ -271,6 +370,7 @@ def run_cyber_discovery_pass(
     aisec_dir: Path = DEFAULT_AISEC_DIR,
     novel_patterns_path: Path | None = None,
     eval_seal_path: Path | None = None,
+    arxiv_catalog_path: Path | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Execute one strictly defensive, eval-sealed Cyber Discovery pass."""
@@ -289,6 +389,11 @@ def run_cyber_discovery_pass(
         eval_seal_path
         if eval_seal_path is not None
         else (DEFAULT_NAS_BENCH_DIR / "benchmark_eval_seal.jsonl" if is_default_tel else tdir / "benchmark_eval_seal.jsonl")
+    )
+    eff_arxiv = (
+        arxiv_catalog_path
+        if arxiv_catalog_path is not None
+        else (DEFAULT_NAS_ARXIV_CATALOG if is_default_tel else tdir / "arxiv_catalog.jsonl")
     )
 
     sealed_ids = _load_eval_seal_ids(eff_seal)
@@ -360,7 +465,15 @@ def run_cyber_discovery_pass(
             {"cwe": row.get("cwe"), "lang": row.get("lang")},
         )
 
-    # 3. ArchEvolve cyber-slot discovery candidates
+    # 3. Daily arXiv cybersecurity paper discovery (cs.CR + 6 defensive buckets)
+    arxiv_props, arxiv_matched_total = discover_cyber_arxiv_papers(
+        eff_arxiv,
+        existing_ids,
+        max_emit=8,
+    )
+    proposals.extend(arxiv_props)
+
+    # 4. ArchEvolve cyber-slot discovery candidates
     expected_slots = [
         "cyber_attack_graph_mpnn",
         "cyber_stream_jepa_anomaly",
@@ -397,6 +510,8 @@ def run_cyber_discovery_pass(
         "sink_findings": len(sink_findings),
         "novel_patterns_seen": len(novel_rows),
         "sealed_skipped": sealed_skipped,
+        "arxiv_cyber_papers_matched": arxiv_matched_total,
+        "arxiv_proposals_emitted": len(arxiv_props),
         "proposals_emitted": len(proposals),
         "active_cyber_slots_count": len(active_slots),
         "sbom_module_present": sbom_module_present,
@@ -416,6 +531,8 @@ def run_cycle(
     repo_dir: Path = DEFAULT_AXON_REPO,
     aisec_dir: Path = DEFAULT_AISEC_DIR,
     nas_bench_dir: Path | None = None,
+    arxiv_catalog_path: Path | None = None,
+    dreamer_model_path: Path | None = None,
     meminfo_path: Path = Path("/proc/meminfo"),
     force_discovery: bool = False,
     dry_run: bool = False,
@@ -469,11 +586,22 @@ def run_cycle(
             telemetry_dir=tdir,
             repo_dir=repo_dir,
             aisec_dir=aisec_dir,
+            arxiv_catalog_path=arxiv_catalog_path,
             dry_run=dry_run,
         )
         if wrong_acc == 0 and int(discovery_summary.get("proposals_emitted") or 0) > 0:
             gain += round(min(3.0, int(discovery_summary["proposals_emitted"]) * 0.5), 3)
             improved = True
+
+    eff_dreamer_model = (
+        dreamer_model_path
+        if dreamer_model_path is not None
+        else (axon_cyber_dreamer.DEFAULT_MODEL_PATH if tdir.resolve() == DEFAULT_TELEMETRY_DIR.resolve() else tdir / "axon_cyber_dreamer_v1.npz")
+    )
+    dreamer_plan_out = axon_cyber_dreamer.plan_cyber_action_chain(
+        {"stage": "patch", "language": "c", "has_symbols": True, "has_prebuilt_sandbox": True},
+        model_path=eff_dreamer_model,
+    )
 
     wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
     row: dict[str, Any] = {
@@ -494,8 +622,11 @@ def run_cycle(
         "gate_pass": gate_pass,
         "active_cyber_slots_count": cur_slots,
         "secbench_200_pass_rate": cur_secbench,
+        "dreamer_status": dreamer_plan_out.get("model_status"),
+        "dreamer_plan": (dreamer_plan_out.get("best_plan") or {}).get("plan_name"),
         "discovery_triggered": discovery_triggered,
         "discovery_proposals_emitted": (discovery_summary or {}).get("proposals_emitted", 0),
+        "arxiv_proposals_emitted": (discovery_summary or {}).get("arxiv_proposals_emitted", 0),
         "swap_saturated": bool(swap_info.get("swap_saturated")),
         "wall_ms": wall_ms,
         "dry_run": dry_run,
@@ -564,6 +695,23 @@ class AxonCyberRsiLoopTests(unittest.TestCase):
                 + json.dumps({"cve_id": "CVE-2024-OK", "pattern": "unvalidated_zip_symlink"}) + "\n",
                 encoding="utf-8",
             )
+            (tdir / "arxiv_catalog.jsonl").write_text(
+                json.dumps({
+                    "paper_id": "arxiv:2505.13103",
+                    "title": "Fixing 7,400 Bugs for 1$: Cheap Crash-Site Program Repair",
+                    "summary": "Automated vulnerability repair using crash-site AddressSanitizer analysis and github.com/test/apr.",
+                    "categories": ["cs.SE", "cs.CR"],
+                    "published_date": "2025-05-19",
+                }) + "\n"
+                + json.dumps({
+                    "paper_id": "arxiv:2612.99999",
+                    "title": "Quantum Lattice Surgery on Surface Codes",
+                    "summary": "Topological error-correcting qubits.",
+                    "categories": ["quant-ph"],
+                    "published_date": "2026-12-17",
+                }) + "\n",
+                encoding="utf-8",
+            )
             # Pre-seed 3 zero-gain rows to force backoff_saturated -> discovery_shift
             (tdir / "axon_cyber_rsi_ledger.jsonl").write_text(
                 "\n".join(json.dumps({"gain": 0.0, "wrong_acc": 0, "wall_ms": 500.0}) for _ in range(3)) + "\n",
@@ -588,10 +736,14 @@ class AxonCyberRsiLoopTests(unittest.TestCase):
             disc_rows = _read_jsonl(tdir / "axon_cyber_discovery_ledger.jsonl")
             self.assertEqual(len(disc_rows), 1)
             self.assertEqual(disc_rows[0]["sealed_skipped"], 1)
+            self.assertEqual(disc_rows[0]["arxiv_cyber_papers_matched"], 1)
+            self.assertEqual(disc_rows[0]["arxiv_proposals_emitted"], 1)
+            self.assertIn("dreamer_plan", res)
 
             props = _read_jsonl(tdir / "axon_cyber_discovery_proposals.jsonl")
             self.assertFalse(any("must_be_skipped" in p["summary"] for p in props))
             self.assertTrue(any("unvalidated_zip_symlink" in p["summary"] for p in props))
+            self.assertTrue(any(p["category"] == "arxiv_cyber_paper" and p["target"] == "arxiv:2505.13103" for p in props))
 
 
 def main(argv: list[str] | None = None) -> int:

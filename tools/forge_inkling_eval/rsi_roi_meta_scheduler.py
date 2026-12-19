@@ -350,6 +350,8 @@ def compute_roi_schedule(
         "autoresearch_micode": "micode_coding_tkg",
         "loopgate_rsi_fast": "micode_coding_tkg",
         "loopgate_rsi_nightly": "micode_coding_tkg",
+        "axon_cyber_rsi": "axon_cyber_rsi",
+        "axon_cyber_discovery": "axon_cyber_discovery",
     }
     _DEFAULT_QUEUE_KEY = "axon_archevolve"
 
