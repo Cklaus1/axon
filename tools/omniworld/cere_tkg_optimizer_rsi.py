@@ -1037,6 +1037,7 @@ def _select_probe_tokens(title: str) -> list[str]:
 
 def benchmark_tkg_pass(db_path: Path, sample_k: int = 16) -> dict[str, Any]:
     """Benchmark Recall@1, MRR, and p99 latency on a TKG DB (safe quoted AND-first FTS5)."""
+    db_path = db_path.resolve()
     if not db_path.exists():
         return {"queries": 0, "recall_at_1": 0.0, "mrr": 0.0, "p99_ms": 0.0}
 
