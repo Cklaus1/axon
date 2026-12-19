@@ -8,15 +8,18 @@ pub mod oracle_falsify;
 pub mod oracle_sat;
 pub mod oracle_sos;
 pub mod search;
+pub mod synthesizer;
 pub mod tactics;
 
 pub use ast_math::{parse_expr, parse_pred, Conjecture, MathExpr, MathPred, VarDomain};
 pub use domains::{
     build_5domain_conjectures, run_frontier_math_bench, run_frontier_rsi_cycle,
-    score_interestingness, statement_sha256, DiscoveryRecord, RsiCycleReceipt,
+    run_frontier_rsi_cycle_with_difficulty, score_interestingness, statement_sha256,
+    DiscoveryRecord, RsiCycleReceipt,
 };
 pub use extract::{
-    extract_verified_bounded_add_to_metal, verify_cute_swizzle_theorem, ExtractedMetalBundle,
+    extract_verified_bounded_add_to_metal, extract_verified_ct_crypto_mask_to_metal,
+    verify_cute_swizzle_theorem, verify_tensorlean_bank_conflict_free, ExtractedMetalBundle,
 };
 pub use oracle_cas::{
     bezout_witness, lll_probe_knapsack_weakness, lll_reduce_exact, prove_poly_ideal,
@@ -28,7 +31,11 @@ pub use oracle_sat::{
     solve_cnf_certified, SatOutcome, ASCON_SBOX,
 };
 pub use oracle_sos::{exact_rational_ldlt, prove_sos_or_farkas, SosProofResult};
-pub use search::{GoalState, GoalStateId, ProofSearchReport, ProofSession, SearchVerdict};
+pub use search::{
+    CliffPrmRecord, GoalState, GoalStateId, ProofSearchReport, ProofSession, SearchPerspective,
+    SearchVerdict,
+};
+pub use synthesizer::{calibrate_next_difficulty, synthesize_frontier_conjectures, SynthMetrics};
 pub use tactics::{
     check_hypotheses_vacuous, run_tactic, MiniEGraph, ProofFixHint, TacticKind, TacticOutcome,
 };
@@ -174,11 +181,86 @@ mod tests {
         let rec = run_frontier_rsi_cycle(&mut db, 1, None);
         assert_eq!(rec.wrong_acc, 0);
         assert!(rec.coherence_ok);
-        assert!(rec.theorems_proved >= 15, "proved={}", rec.theorems_proved);
-        assert!(rec.conjectures_disproved >= 2, "disproved={}", rec.conjectures_disproved);
+        assert!(rec.theorems_proved >= 20, "proved={}", rec.theorems_proved);
+        assert!(rec.conjectures_disproved >= 3, "disproved={}", rec.conjectures_disproved);
         assert!(rec.crypto_holes_found >= 2, "crypto_holes={}", rec.crypto_holes_found);
-        assert!(rec.metal_bundles_certified >= 1, "metal={}", rec.metal_bundles_certified);
+        assert!(rec.metal_bundles_certified >= 2, "metal={}", rec.metal_bundles_certified);
         assert_eq!(rec.vacuous_rejected, 1, "vacuous trap must be rejected by P-I11");
+        assert!(rec.horizon_novel_discoveries >= 5, "horizon={}", rec.horizon_novel_discoveries);
+        assert!(!rec.cliff_prms.is_empty(), "U1 Cliff PRMs must be emitted");
+        assert!(!rec.perspective_wins.is_empty(), "U3 perspective wins must be tracked");
+    }
+
+    #[test]
+    fn u1_u2_u3_u4_arxiv_top100_upgrades_verified() {
+        // U1 (Cliff PRM) + U3 (MPS-Prover 4-Perspective):
+        let mut sess = ProofSession::new(build_core_mathdb());
+        let cyc = Conjecture {
+            name: "u3_mps_sos".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("a".into(), VarDomain::Real), ("b".into(), VarDomain::Real)],
+            hypotheses: vec![],
+            goal: parse_pred("(a + b)^2 >= 4 * a * b").unwrap(),
+            description: "U3 MPS SOS perspective".into(),
+        };
+        let rep = sess.prove_conjecture(&cyc, &FalsifyBudget::default());
+        assert_eq!(rep.verdict, SearchVerdict::Proved);
+        assert_eq!(rep.winning_perspective, Some(SearchPerspective::InequalitySos));
+        // DirectNorm failed before InequalitySos succeeded -> contrastive Cliff PRM emitted!
+        let prm = rep.cliff_prm.expect("expected contrastive Cliff PRM on perspective switch");
+        assert_eq!(prm.first_mistake_perspective, "MPS:DirectNorm");
+        assert_eq!(prm.winning_perspective.as_deref(), Some("MPS:InequalitySos(C2)"));
+        assert!(prm.step_reward > 0.0);
+
+        // U1 on counterexample:
+        let bad = Conjecture {
+            name: "u1_bad".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("a".into(), VarDomain::NonNegReal), ("b".into(), VarDomain::NonNegReal)],
+            hypotheses: vec![],
+            goal: parse_pred("a^2 + b^2 >= 3 * a * b").unwrap(),
+            description: "false".into(),
+        };
+        let rep_bad = sess.prove_conjecture(&bad, &FalsifyBudget::default());
+        assert_eq!(rep_bad.verdict, SearchVerdict::DisprovedCounterexample);
+        let prm_bad = rep_bad.cliff_prm.expect("expected Cliff PRM on O1 falsification");
+        assert_eq!(prm_bad.first_mistake_perspective, "JudgeFirst:O1_Falsifier");
+        assert_eq!(prm_bad.step_reward, -1.0);
+        assert!(prm_bad.counterexample.is_some());
+
+        // U2 (Absolute Zero / SwS synthesizer + difficulty calibration):
+        let synth = synthesize_frontier_conjectures(77, 2, 6);
+        assert_eq!(synth.len(), 6);
+        let (rate_hi, next_up) = calibrate_next_difficulty(2, 5, 6);
+        assert!(rate_hi > 0.75);
+        assert_eq!(next_up, 3);
+        let (rate_lo, next_dn) = calibrate_next_difficulty(2, 1, 6);
+        assert!(rate_lo < 0.25);
+        assert_eq!(next_dn, 1);
+
+        // U4 (TensorLean V14 bank-conflict-free vs 32-way conflict):
+        let (ok_cf, _) = verify_tensorlean_bank_conflict_free(4, 32);
+        assert!(ok_cf, "stride=4B over 32 banks must be conflict-free");
+        let (ok_conf, _) = verify_tensorlean_bank_conflict_free(128, 32);
+        assert!(!ok_conf, "stride=128B over 32 banks must have 32-way bank conflict");
+
+        // U4 (s2n-bignum + V15 @constant_time branchless crypto select -> ByteProofCertificate):
+        let mut env = build_core_mathdb().env;
+        let nat = env.arena.cnst("Nat", vec![]);
+        let one = env.arena.levels.from_offset(1);
+        let eq1 = env.arena.cnst("Eq", vec![one]);
+        let refl1 = env.arena.cnst("Eq.refl", vec![one]);
+        let z = env.arena.lit_u64(0);
+        let ty = env.arena.app_n(eq1, &[nat, z, z]);
+        let val = env.arena.app_n(refl1, &[nat, z]);
+        let cert = env.add_decl(
+            axon_proof_kernel::Decl::Theorem { name: "test_ct_spec".into(), level_params: vec![], ty, val },
+            10_000,
+        );
+        let bundle = extract_verified_ct_crypto_mask_to_metal(&cert).expect("U4 V15 CT crypto bundle must pass");
+        assert!(bundle.constant_time_v15_verified);
+        assert!(bundle.byte_proof.passed);
+        assert_eq!(bundle.byte_proof.wrong_acc, 0);
     }
 
     #[test]

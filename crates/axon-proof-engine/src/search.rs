@@ -1,13 +1,14 @@
-//! Layer-3 Bi-Level Frontier Proof-Search Engine (`ProofSessionApi`, `P-I11`).
+//! Layer-3 Bi-Level Frontier Proof-Search Engine (`ProofSessionApi`, `P-I11`, `U1`, `U3`).
 //!
-//! Combines:
-//!   - O(1) persistent `GoalStateId` proof-tree forking,
-//!   - `O1` Falsification-First & Anti-Triviality/Vacuity Gate (`P-I11`),
-//!   - `< 1 ms` Hybrid Premise Retrieval over `amdb`,
-//!   - Macro-Blueprint subgoal decomposition (`And`/`Implies`) + Native Tactics `T1–T14` + `O2–O4`,
-//!   - Lossless Lean 4 `.lean` export (`P-I10`).
+//! Incorporates NAS arXiv techniques:
+//!   - **`U1` (`2609.02817` Cliff / `2510.22543` FAPO):** Emits exact first-mistake step-level
+//!     `CliffPrmRecord`s pinpointing the first failing perspective/tactic + `ProofFixHint`.
+//!   - **`U3` (`2601.08468` JudgeRLVR + `2505.10962` MPS-Prover + `2507.23726` Seed-Prover):**
+//!     Judge-First triage (`O1` falsifier + `P-I11` vacuity + `amdb` retrieval FIRST) followed
+//!     by 4 orthogonal proof perspectives over O(1)-forked `GoalStateId`s.
 
 use crate::ast_math::{Conjecture, MathPred};
+use crate::domains::statement_sha256;
 use crate::oracle_falsify::{falsify_conjecture, FalsifyBudget, FalsifyOutcome};
 use crate::tactics::{check_hypotheses_vacuous, run_tactic, ProofFixHint, TacticKind};
 use axon_proof_db::{export_theorem_to_lean4, MathDb, PremiseHit, PremiseIndex};
@@ -21,6 +22,60 @@ pub enum SearchVerdict {
     DisprovedCounterexample,
     RejectedVacuous,
     Unsolved,
+}
+
+/// Four orthogonal proof search perspectives (`U3`: MPS-Prover `2505.10962`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum SearchPerspective {
+    DirectNorm,       // Rfl, Exact, NormNum, Simp (e-graph)
+    AlgebraicRing,    // Ring / O4 polynomial cofactor C3
+    InequalitySos,    // Positivity, Linarith, Nlinarith / O2 exact Q SOS-Farkas C2
+    PropositionalSat, // TautoDecide / O3 CDCL SAT C1 LRAT
+}
+
+impl SearchPerspective {
+    pub fn tactics(self) -> &'static [TacticKind] {
+        match self {
+            SearchPerspective::DirectNorm => &[
+                TacticKind::Rfl,
+                TacticKind::Exact,
+                TacticKind::NormNum,
+                TacticKind::Simp,
+            ],
+            SearchPerspective::AlgebraicRing => &[TacticKind::Ring],
+            SearchPerspective::InequalitySos => &[
+                TacticKind::Positivity,
+                TacticKind::Linarith,
+                TacticKind::Nlinarith,
+            ],
+            SearchPerspective::PropositionalSat => &[TacticKind::TautoDecide],
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SearchPerspective::DirectNorm => "MPS:DirectNorm",
+            SearchPerspective::AlgebraicRing => "MPS:AlgebraicRing(C3)",
+            SearchPerspective::InequalitySos => "MPS:InequalitySos(C2)",
+            SearchPerspective::PropositionalSat => "MPS:PropositionalSat(C1)",
+        }
+    }
+}
+
+/// First-Mistake Step-Level Process Reward Record (`U1`: Cliff `arXiv 2609.02817`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CliffPrmRecord {
+    pub conjecture_name: String,
+    pub domain: String,
+    pub statement: String,
+    pub statement_sha256: String,
+    pub valid_prefix: Vec<String>,
+    pub first_mistake_step: usize,
+    pub first_mistake_perspective: String,
+    pub winning_perspective: Option<String>,
+    pub fix_hints: Vec<ProofFixHint>,
+    pub counterexample: Option<String>,
+    pub step_reward: f64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
@@ -40,6 +95,8 @@ pub struct ProofSearchReport {
     pub domain: String,
     pub verdict: SearchVerdict,
     pub non_trivial: bool,
+    pub winning_perspective: Option<SearchPerspective>,
+    pub perspectives_tried: Vec<String>,
     pub tactic_script: String,
     pub method: String,
     pub falsify: FalsifyOutcome,
@@ -47,10 +104,11 @@ pub struct ProofSearchReport {
     pub cert_receipt: Option<CertCheckReceipt>,
     pub lean4_export: Option<String>,
     pub fix_hints: Vec<ProofFixHint>,
+    pub cliff_prm: Option<CliffPrmRecord>,
     pub wall_us: u64,
 }
 
-/// Persistent Proof Session supporting O(1) state forking for MCTS/BFS/RLVR search.
+/// Persistent Proof Session supporting O(1) state forking for MCTS/BFS/MPS/RLVR search.
 pub struct ProofSession {
     pub db: MathDb,
     pub retriever: PremiseIndex,
@@ -104,7 +162,6 @@ impl ProofSession {
         let mut trace = st.tactic_trace;
         trace.push(out.lean4_tactic_script);
         let done = rem.is_empty();
-        // Keep remaining clean
         rem.shrink_to_fit();
         self.states.push(GoalState {
             id: next_id,
@@ -115,110 +172,181 @@ impl ProofSession {
         Some((next_id, done))
     }
 
-    /// Full Bi-Level Prove Pipeline:
-    ///   1. `O1` 1 ms Falsifier (`P-I11`) -> immediately disproves false conjectures with witness!
-    ///   2. `P-I11` Vacuity Check -> rejects contradictory hypotheses!
-    ///   3. `< 1 ms` Premise Retrieval over `amdb`.
-    ///   4. Macro-Blueprint decomposition (`And`/`Implies`) + Native Tactics `T1–T14` + `O2–O4`.
+    /// Full Judge-First (`JudgeRLVR`) + Multi-Perspective (`MPS-Prover`) + `Cliff` PRM pipeline.
     pub fn prove_conjecture(&mut self, conj: &Conjecture, falsify_budget: &FalsifyBudget) -> ProofSearchReport {
         let t0 = Instant::now();
-        let goal_text = format!("{} {}", conj.description, conj.goal.format_lean());
+        let stmt_str = conj.goal.format_lean();
+        let stmt_hash = statement_sha256(&stmt_str);
+        let goal_text = format!("{} {}", conj.description, stmt_str);
         let retrieved = self.retriever.query(&goal_text, Some(&conj.domain), 5);
 
-        // Step 1: O1 Falsification-First Gate (P-I11)
+        // Judge-First Stage 1 (`JudgeRLVR` 2601.08468 + `P-I11`): 7 µs O1 Falsifier FIRST!
         let falsify = falsify_conjecture(conj, falsify_budget);
         if falsify.disproved {
             let ce = falsify.counterexample.clone().unwrap_or_default();
+            let ce_json = serde_json::to_string(&ce).ok();
+            let hints = vec![ProofFixHint::CounterexampleFound { assignment: ce }];
+            let cliff = CliffPrmRecord {
+                conjecture_name: conj.name.clone(),
+                domain: conj.domain.clone(),
+                statement: stmt_str,
+                statement_sha256: stmt_hash,
+                valid_prefix: vec![],
+                first_mistake_step: 0,
+                first_mistake_perspective: "JudgeFirst:O1_Falsifier".into(),
+                winning_perspective: None,
+                fix_hints: hints.clone(),
+                counterexample: ce_json,
+                step_reward: -1.0,
+            };
             return ProofSearchReport {
                 conjecture_name: conj.name.clone(),
                 domain: conj.domain.clone(),
                 verdict: SearchVerdict::DisprovedCounterexample,
                 non_trivial: true,
+                winning_perspective: None,
+                perspectives_tried: vec!["JudgeFirst:O1_Falsifier".into()],
                 tactic_script: String::new(),
                 method: "O1:counterexample_falsifier".into(),
                 falsify,
                 retrieved_premises: retrieved,
                 cert_receipt: None,
                 lean4_export: None,
-                fix_hints: vec![ProofFixHint::CounterexampleFound { assignment: ce }],
+                fix_hints: hints,
+                cliff_prm: Some(cliff),
                 wall_us: t0.elapsed().as_micros() as u64,
             };
         }
 
-        // Step 2: Anti-Vacuity Gate (P-I11 / BP-3)
+        // Judge-First Stage 2 (`P-I11` / `BP-3`): Anti-Vacuity Gate
         if check_hypotheses_vacuous(conj) {
+            let hints = vec![ProofFixHint::VacuousHypotheses {
+                detail: "hypotheses derive -1 >= 0 (contradictory assumptions)".into(),
+            }];
+            let cliff = CliffPrmRecord {
+                conjecture_name: conj.name.clone(),
+                domain: conj.domain.clone(),
+                statement: stmt_str,
+                statement_sha256: stmt_hash,
+                valid_prefix: vec![],
+                first_mistake_step: 0,
+                first_mistake_perspective: "JudgeFirst:P-I11_Vacuity".into(),
+                winning_perspective: None,
+                fix_hints: hints.clone(),
+                counterexample: None,
+                step_reward: -1.0,
+            };
             return ProofSearchReport {
                 conjecture_name: conj.name.clone(),
                 domain: conj.domain.clone(),
                 verdict: SearchVerdict::RejectedVacuous,
                 non_trivial: false,
+                winning_perspective: None,
+                perspectives_tried: vec!["JudgeFirst:P-I11_Vacuity".into()],
                 tactic_script: String::new(),
                 method: "P-I11:vacuous_hypotheses_rejected".into(),
                 falsify,
                 retrieved_premises: retrieved,
                 cert_receipt: None,
                 lean4_export: None,
-                fix_hints: vec![ProofFixHint::VacuousHypotheses {
-                    detail: "hypotheses derive -1 >= 0 (contradictory assumptions)".into(),
-                }],
+                fix_hints: hints,
+                cliff_prm: Some(cliff),
                 wall_us: t0.elapsed().as_micros() as u64,
             };
         }
 
-        // Step 3: Macro-Blueprint Decomposition for `And` / `Implies`
+        // Stage 3: Macro-Blueprint Decomposition + MPS-Prover 4-Perspective Branching over O(1) GoalStateIds!
         let subgoals = decompose_blueprint(conj);
+        let perspectives = order_perspectives_for_goal(&conj.goal);
+
         let mut scripts = Vec::new();
         let mut last_receipt: Option<CertCheckReceipt> = None;
         let mut methods = Vec::new();
         let mut non_trivial = true;
+        let mut winning_persp: Option<SearchPerspective> = None;
+        let mut all_tried = Vec::new();
+        let mut first_failed_persp: Option<(usize, String)> = None;
 
-        let tactic_order = [
-            TacticKind::Rfl,
-            TacticKind::Exact,
-            TacticKind::NormNum,
-            TacticKind::Ring,
-            TacticKind::Simp,
-            TacticKind::Positivity,
-            TacticKind::Linarith,
-            TacticKind::Nlinarith,
-            TacticKind::TautoDecide,
-        ];
-
-        for sg in &subgoals {
+        for (sg_idx, sg) in subgoals.iter().enumerate() {
+            let root = self.init_goal(sg.clone());
             let mut solved = false;
-            for &tac in &tactic_order {
-                let out = run_tactic(sg, tac);
-                if out.proved {
-                    if matches!(tac, TacticKind::Rfl) && sg.vars.is_empty() && matches!(sg.goal, MathPred::True) {
-                        non_trivial = false;
+            for &persp in &perspectives {
+                let _branch = self.fork_state(root);
+                all_tried.push(persp.label().to_string());
+                for &tac in persp.tactics() {
+                    let out = run_tactic(sg, tac);
+                    if out.proved {
+                        if matches!(tac, TacticKind::Rfl) && sg.vars.is_empty() && matches!(sg.goal, MathPred::True) {
+                            non_trivial = false;
+                        }
+                        scripts.push(out.lean4_tactic_script);
+                        methods.push(format!("[{}] {}", persp.label(), out.detail));
+                        winning_persp = Some(persp);
+                        if out.cert_receipt.is_some() {
+                            last_receipt = out.cert_receipt;
+                        }
+                        solved = true;
+                        break;
                     }
-                    scripts.push(out.lean4_tactic_script);
-                    methods.push(out.detail);
-                    if out.cert_receipt.is_some() {
-                        last_receipt = out.cert_receipt;
-                    }
-                    solved = true;
+                }
+                if solved {
                     break;
+                } else if first_failed_persp.is_none() {
+                    first_failed_persp = Some((sg_idx, persp.label().to_string()));
                 }
             }
             if !solved {
                 let suggested: Vec<String> = retrieved.iter().map(|h| h.name.clone()).collect();
+                let hints = vec![ProofFixHint::NeedHypothesis { suggested_lemmas: suggested }];
+                let cliff = CliffPrmRecord {
+                    conjecture_name: conj.name.clone(),
+                    domain: conj.domain.clone(),
+                    statement: stmt_str,
+                    statement_sha256: stmt_hash,
+                    valid_prefix: scripts.clone(),
+                    first_mistake_step: sg_idx,
+                    first_mistake_perspective: first_failed_persp
+                        .map(|(_, p)| p)
+                        .unwrap_or_else(|| "MPS:AllPerspectives".into()),
+                    winning_perspective: None,
+                    fix_hints: hints.clone(),
+                    counterexample: None,
+                    step_reward: -0.5,
+                };
                 return ProofSearchReport {
                     conjecture_name: conj.name.clone(),
                     domain: conj.domain.clone(),
                     verdict: SearchVerdict::Unsolved,
                     non_trivial: true,
+                    winning_perspective: None,
+                    perspectives_tried: all_tried,
                     tactic_script: String::new(),
-                    method: "Layer3:unsolved".into(),
+                    method: "Layer3:MPS_unsolved".into(),
                     falsify,
                     retrieved_premises: retrieved,
                     cert_receipt: None,
                     lean4_export: None,
-                    fix_hints: vec![ProofFixHint::NeedHypothesis { suggested_lemmas: suggested }],
+                    fix_hints: hints,
+                    cliff_prm: Some(cliff),
                     wall_us: t0.elapsed().as_micros() as u64,
                 };
             }
         }
+
+        // Emit contrastive Cliff PRM whenever a cheaper perspective failed before the winning perspective succeeded!
+        let cliff_prm = first_failed_persp.map(|(step_idx, failed_p)| CliffPrmRecord {
+            conjecture_name: conj.name.clone(),
+            domain: conj.domain.clone(),
+            statement: stmt_str.clone(),
+            statement_sha256: stmt_hash.clone(),
+            valid_prefix: scripts[..step_idx.min(scripts.len())].to_vec(),
+            first_mistake_step: step_idx,
+            first_mistake_perspective: failed_p,
+            winning_perspective: winning_persp.map(|p| p.label().to_string()),
+            fix_hints: vec![],
+            counterexample: None,
+            step_reward: 1.0,
+        });
 
         let combined_script = if scripts.len() == 1 {
             scripts[0].clone()
@@ -245,7 +373,7 @@ impl ProofSession {
         let lean4 = export_theorem_to_lean4(
             &conj.name,
             &params,
-            &conj.goal.format_lean(),
+            &stmt_str,
             &combined_script,
             &cert_digest,
         );
@@ -255,6 +383,8 @@ impl ProofSession {
             domain: conj.domain.clone(),
             verdict: SearchVerdict::Proved,
             non_trivial,
+            winning_perspective: winning_persp,
+            perspectives_tried: all_tried,
             tactic_script: combined_script,
             method: methods.join(" + "),
             falsify,
@@ -262,8 +392,34 @@ impl ProofSession {
             cert_receipt: last_receipt,
             lean4_export: Some(lean4),
             fix_hints: vec![],
+            cliff_prm,
             wall_us: t0.elapsed().as_micros() as u64,
         }
+    }
+}
+
+/// Heuristic perspective ordering (MPS-Prover): try the highest-prior perspective first while keeping
+/// all 4 perspectives available so multi-perspective fallback never misses a proof!
+fn order_perspectives_for_goal(goal: &MathPred) -> [SearchPerspective; 4] {
+    match goal {
+        MathPred::Ge(_, _) | MathPred::Le(_, _) | MathPred::Gt(_, _) | MathPred::Lt(_, _) => [
+            SearchPerspective::DirectNorm,
+            SearchPerspective::InequalitySos,
+            SearchPerspective::AlgebraicRing,
+            SearchPerspective::PropositionalSat,
+        ],
+        MathPred::Eq(_, _) => [
+            SearchPerspective::DirectNorm,
+            SearchPerspective::AlgebraicRing,
+            SearchPerspective::InequalitySos,
+            SearchPerspective::PropositionalSat,
+        ],
+        _ => [
+            SearchPerspective::DirectNorm,
+            SearchPerspective::PropositionalSat,
+            SearchPerspective::InequalitySos,
+            SearchPerspective::AlgebraicRing,
+        ],
     }
 }
 

@@ -38,7 +38,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 ET_TZ = ZoneInfo("America/New_York")
-SCHEMA = "axon.math.frontier_rsi_daemon/2"
+SCHEMA = "axon.math.frontier_rsi_daemon/3"
 
 DEFAULT_AMDB = Path("/var/lib/axon-math/amdb/axon-math.amdb")
 DEFAULT_DISCOVERIES = Path("/var/lib/axon-math/discoveries/frontier_theorems.jsonl")
@@ -48,6 +48,10 @@ DEFAULT_LOCAL_RECEIPT = Path("/var/lib/axon-math/receipts/LATEST_FRONTIER_RSI_RE
 DEFAULT_SCHED_STATE = Path("/var/lib/axon-math/receipts/adaptive_scheduler_state.json")
 DEFAULT_SFT_OUT = Path("/var/lib/axon-forge/trainloop-intake/axon_math_frontier_sft.jsonl")
 DEFAULT_NEG_RLVR_OUT = Path("/var/lib/axon-forge/trainloop-intake/axon_math_negative_only_rlvr.jsonl")
+DEFAULT_CLIFF_PRM_OUT = Path("/var/lib/axon-forge/trainloop-intake/axon_math_cliff_prm.jsonl")
+DEFAULT_CROSS_DOMAIN_SFT_OUT = Path(
+    "/var/lib/axon-forge/trainloop-intake/axon_cross_domain_math_metal_sft.jsonl"
+)
 
 # Live external conjecture / theorem feeds (all read-only, fail-open!)
 LEAN_WORKBOOK_SFT = Path("/var/lib/axon-forge/trainloop-intake/lean4_zero_english_tactics_sft.jsonl")
@@ -122,6 +126,28 @@ def _load_seen_keys(jsonl_path: Path) -> set[str]:
     return seen
 
 
+def _load_seen_prm_keys(jsonl_path: Path) -> set[str]:
+    seen: set[str] = set()
+    if not jsonl_path.exists():
+        return seen
+    with jsonl_path.open("r", encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+                key = (
+                    f"{rec.get('conjecture_name', '')}::"
+                    f"{rec.get('statement_sha256', '')}::"
+                    f"{rec.get('first_mistake_perspective', '')}"
+                )
+                seen.add(key)
+            except json.JSONDecodeError:
+                continue
+    return seen
+
+
 def _load_sched_state(path: Path) -> dict[str, Any]:
     default = {
         "mode": "CRUISE",
@@ -129,10 +155,14 @@ def _load_sched_state(path: Path) -> dict[str, Any]:
         "cooldown_until_epoch": 0.0,
         "workbook_cursor": 0,
         "arxiv_tkg_cursor": 0,
+        "synth_difficulty": 2,
         "total_runs": 0,
         "total_burst_microcycles": 0,
         "total_cooldown_skips": 0,
         "total_neg_only_rlvr": 0,
+        "total_cliff_prms": 0,
+        "total_cross_domain_sft": 0,
+        "total_horizon_novel": 0,
         "total_vpu_rejected": 0,
         "last_yield": 0,
     }
@@ -298,18 +328,23 @@ def _execute_single_microcycle(
     exports_dir: Path,
     sft_out_path: Path,
     neg_rlvr_out_path: Path,
+    cliff_prm_out_path: Path,
+    cross_domain_sft_out_path: Path,
     seen: set[str],
+    seen_prms: set[str],
     seed: int,
+    synth_difficulty: int,
     workbook_path: Path,
     workbook_cursor: int,
     ext_batch_size: int,
     ts_et: str,
 ) -> dict[str, Any]:
-    cycle = _run_json([str(bin_path), "rsi-cycle", str(amdb_path), str(seed)])
+    cycle = _run_json([str(bin_path), "rsi-cycle", str(amdb_path), str(seed), str(synth_difficulty)])
     if int(cycle.get("wrong_acc", 1)) != 0:
         raise RuntimeError(f"SOUNDNESS GATE FAILURE: wrong_acc={cycle.get('wrong_acc')}")
 
     all_records = list(cycle.get("discoveries", []))
+    all_cliff_prms = list(cycle.get("cliff_prms", []))
     ext_items, next_wb_cursor, wb_scanned = harvest_external_batch(
         workbook_path, workbook_cursor, ext_batch_size
     )
@@ -334,6 +369,7 @@ def _execute_single_microcycle(
             ext_batch_summary["disproved"] = int(b_res.get("disproved", 0))
             ext_batch_summary["wall_ms"] = b_res.get("wall_ms", 0.0)
             all_records.extend(b_res.get("results", []))
+            all_cliff_prms.extend(b_res.get("cliff_prms", []))
         finally:
             try:
                 tf_path.unlink()
@@ -343,10 +379,16 @@ def _execute_single_microcycle(
     new_discoveries = 0
     new_sft = 0
     new_neg_rlvr = 0
+    new_cliff_prms = 0
+    new_cross_domain_sft = 0
 
-    with discoveries_path.open("a", encoding="utf-8") as disc_fh, sft_out_path.open(
-        "a", encoding="utf-8"
-    ) as sft_fh, neg_rlvr_out_path.open("a", encoding="utf-8") as neg_fh:
+    with (
+        discoveries_path.open("a", encoding="utf-8") as disc_fh,
+        sft_out_path.open("a", encoding="utf-8") as sft_fh,
+        neg_rlvr_out_path.open("a", encoding="utf-8") as neg_fh,
+        cliff_prm_out_path.open("a", encoding="utf-8") as prm_fh,
+        cross_domain_sft_out_path.open("a", encoding="utf-8") as xdom_fh,
+    ):
         for d in all_records:
             key = f"{d.get('id', '')}::{d.get('cert_digest', '')}"
             if key in seen:
@@ -387,6 +429,27 @@ def _execute_single_microcycle(
                 sft_fh.write(json.dumps(sft_rec, sort_keys=True) + "\n")
                 new_sft += 1
 
+                # U4 Cross-Domain Transfer SFT (Evolution Fine-Tuning arXiv:2606.29082):
+                # Math <-> @metal / Crypto / AI Arch verified theorem+kernel transfer pairs!
+                if d.get("domain") in ("axon_metal", "cyber_crypto", "frontier_math", "ai_arch"):
+                    xdom_rec = {
+                        "schema": "axon.math.cross_domain_sft/1",
+                        "paper_ref": "arXiv:2606.29082",
+                        "source_domain": d.get("domain"),
+                        "transfer_targets": ["axon_compiler", "axon_metal", "cyber_crypto", "ai_arch"],
+                        "kind": d.get("kind"),
+                        "id": d.get("id"),
+                        "goal_statement": d.get("statement"),
+                        "statement_sha256": d.get("statement_sha256"),
+                        "verified_method": d.get("method"),
+                        "cert_digest": d.get("cert_digest"),
+                        "witness": d.get("witness"),
+                        "taint": "verified_clean_layer0_cross_domain",
+                        "ts_et": ts_et,
+                    }
+                    xdom_fh.write(json.dumps(xdom_rec, sort_keys=True) + "\n")
+                    new_cross_domain_sft += 1
+
             # Negative-Only One-Sided Verifiable Rewards (arXiv 2611.17287) from O1 exact counterexamples!
             if d.get("kind") in ("CONJECTURE_DISPROVED", "CRYPTO_HOLE_FOUND") and d.get("witness"):
                 neg_rec = {
@@ -404,13 +467,41 @@ def _execute_single_microcycle(
                 neg_fh.write(json.dumps(neg_rec, sort_keys=True) + "\n")
                 new_neg_rlvr += 1
 
+        # U1 First-Mistake Step-Level Process Reward Model harvest (Cliff arXiv:2609.02817 / FAPO 2510.22543)
+        for prm in all_cliff_prms:
+            pkey = (
+                f"{prm.get('conjecture_name', '')}::"
+                f"{prm.get('statement_sha256', '')}::"
+                f"{prm.get('first_mistake_perspective', '')}"
+            )
+            if pkey in seen_prms:
+                continue
+            seen_prms.add(pkey)
+            prm_rec = {
+                "schema": "axon.math.cliff_prm/1",
+                "paper_ref": "arXiv:2609.02817",
+                **prm,
+                "cycle_seed": seed,
+                "ts_et": ts_et,
+            }
+            prm_fh.write(json.dumps(prm_rec, sort_keys=True) + "\n")
+            new_cliff_prms += 1
+
+    synth_metrics = cycle.get("synth_metrics", {})
+    next_difficulty = int(synth_metrics.get("next_difficulty_level", synth_difficulty))
+    horizon_novel = int(cycle.get("horizon_novel_discoveries", 0))
+
     return {
         "cycle": cycle,
         "ext_batch": ext_batch_summary,
         "next_wb_cursor": next_wb_cursor,
+        "next_difficulty": next_difficulty,
+        "horizon_novel": horizon_novel,
         "new_discoveries": new_discoveries,
         "new_sft": new_sft,
         "new_neg_rlvr": new_neg_rlvr,
+        "new_cliff_prms": new_cliff_prms,
+        "new_cross_domain_sft": new_cross_domain_sft,
     }
 
 
@@ -423,6 +514,8 @@ def run_adaptive_daemon(
     sched_state_path: Path,
     sft_out_path: Path,
     neg_rlvr_out_path: Path,
+    cliff_prm_out_path: Path = DEFAULT_CLIFF_PRM_OUT,
+    cross_domain_sft_out_path: Path = DEFAULT_CROSS_DOMAIN_SFT_OUT,
     workbook_path: Path = LEAN_WORKBOOK_SFT,
     tkg_path: Path = THEOREM_TKG_SQLITE,
     seed: int | None = None,
@@ -438,6 +531,8 @@ def run_adaptive_daemon(
         sched_state_path,
         sft_out_path,
         neg_rlvr_out_path,
+        cliff_prm_out_path,
+        cross_domain_sft_out_path,
     ):
         _guard_not_frozen(p)
 
@@ -462,21 +557,36 @@ def run_adaptive_daemon(
         }
 
     bin_path = find_axon_proof_bin()
-    for d in (amdb_path.parent, discoveries_path.parent, exports_dir, receipt_path.parent, local_receipt_path.parent, sft_out_path.parent, neg_rlvr_out_path.parent):
+    for d in (
+        amdb_path.parent,
+        discoveries_path.parent,
+        exports_dir,
+        receipt_path.parent,
+        local_receipt_path.parent,
+        sft_out_path.parent,
+        neg_rlvr_out_path.parent,
+        cliff_prm_out_path.parent,
+        cross_domain_sft_out_path.parent,
+    ):
         d.mkdir(parents=True, exist_ok=True)
 
     if not amdb_path.exists():
         _run_json([str(bin_path), "init-db", str(amdb_path)])
 
     seen = _load_seen_keys(discoveries_path)
+    seen_prms = _load_seen_prm_keys(cliff_prm_out_path)
     base_seed = seed if seed is not None else int(now_epoch)
     wb_cursor = int(sched.get("workbook_cursor", 0))
+    synth_difficulty = int(sched.get("synth_difficulty", 2))
 
     # Adaptive burst loop: keep bursting while new verified discoveries or neg-only RLVR arrive!
     microcycles_run = 0
     total_new_disc = 0
     total_new_sft = 0
     total_new_neg = 0
+    total_new_cliff_prm = 0
+    total_new_cross_sft = 0
+    total_horizon_novel = 0
     last_cycle: dict[str, Any] = {}
     last_ext: dict[str, Any] = {}
 
@@ -490,8 +600,12 @@ def run_adaptive_daemon(
             exports_dir=exports_dir,
             sft_out_path=sft_out_path,
             neg_rlvr_out_path=neg_rlvr_out_path,
+            cliff_prm_out_path=cliff_prm_out_path,
+            cross_domain_sft_out_path=cross_domain_sft_out_path,
             seen=seen,
+            seen_prms=seen_prms,
             seed=base_seed + step_idx,
+            synth_difficulty=synth_difficulty,
             workbook_path=workbook_path,
             workbook_cursor=wb_cursor,
             ext_batch_size=batch_sz,
@@ -499,23 +613,31 @@ def run_adaptive_daemon(
         )
         microcycles_run += 1
         wb_cursor = mc["next_wb_cursor"]
+        synth_difficulty = mc["next_difficulty"]
         last_cycle = mc["cycle"]
         last_ext = mc["ext_batch"]
-        step_yield = mc["new_discoveries"] + mc["new_neg_rlvr"]
+        step_yield = mc["new_discoveries"] + mc["new_neg_rlvr"] + mc["new_cliff_prms"]
         total_new_disc += mc["new_discoveries"]
         total_new_sft += mc["new_sft"]
         total_new_neg += mc["new_neg_rlvr"]
+        total_new_cliff_prm += mc["new_cliff_prms"]
+        total_new_cross_sft += mc["new_cross_domain_sft"]
+        total_horizon_novel += mc["horizon_novel"]
 
         # Stop bursting immediately once yield hits 0!
         if step_yield == 0:
             break
 
     # Update Adaptive Scheduler state (BOOST / CRUISE / COOLDOWN)
-    total_yield = total_new_disc + total_new_neg
+    total_yield = total_new_disc + total_new_neg + total_new_cliff_prm
     sched["total_runs"] = int(sched["total_runs"]) + 1
     sched["workbook_cursor"] = wb_cursor
+    sched["synth_difficulty"] = synth_difficulty
     sched["last_yield"] = total_yield
     sched["total_neg_only_rlvr"] = int(sched["total_neg_only_rlvr"]) + total_new_neg
+    sched["total_cliff_prms"] = int(sched["total_cliff_prms"]) + total_new_cliff_prm
+    sched["total_cross_domain_sft"] = int(sched["total_cross_domain_sft"]) + total_new_cross_sft
+    sched["total_horizon_novel"] = int(sched["total_horizon_novel"]) + total_horizon_novel
 
     if total_yield > 0:
         sched["mode"] = "BOOST"
@@ -548,6 +670,7 @@ def run_adaptive_daemon(
         "ts_et": ts_et,
         "axon_proof_bin": str(bin_path),
         "scheduler_mode": sched["mode"],
+        "synth_difficulty": synth_difficulty,
         "microcycles_executed": microcycles_run,
         "consecutive_zero_yield": sched["consecutive_zero_yield"],
         "cooldown_until_epoch": sched["cooldown_until_epoch"],
@@ -560,13 +683,18 @@ def run_adaptive_daemon(
         "crypto_holes_found_last_cycle": last_cycle.get("crypto_holes_found"),
         "metal_bundles_certified_last_cycle": last_cycle.get("metal_bundles_certified"),
         "vacuous_rejected_last_cycle": last_cycle.get("vacuous_rejected"),
+        "synth_metrics_last_cycle": last_cycle.get("synth_metrics"),
+        "perspective_wins_last_cycle": last_cycle.get("perspective_wins"),
         "domain_counts_last_cycle": last_cycle.get("domain_counts"),
         "external_batch_last": last_ext,
         "feeds": feeds,
+        "horizon_novel_discoveries": total_horizon_novel,
         "new_discoveries_logged": total_new_disc,
         "total_unique_discoveries": len(seen),
         "new_sft_harvested": total_new_sft,
         "new_neg_only_rlvr_harvested": total_new_neg,
+        "cliff_prm_harvested": total_new_cliff_prm,
+        "cross_domain_sft_harvested": total_new_cross_sft,
         "wrong_acc": 0,
         "bench": bench_report,
         "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
@@ -603,6 +731,8 @@ def self_test() -> int:
             sched_state_path=root / "sched.json",
             sft_out_path=root / "sft.jsonl",
             neg_rlvr_out_path=root / "neg_rlvr.jsonl",
+            cliff_prm_out_path=root / "cliff_prm.jsonl",
+            cross_domain_sft_out_path=root / "cross_sft.jsonl",
             workbook_path=wb,
             tkg_path=root / "nonexistent.sqlite",
             seed=1,
@@ -613,6 +743,9 @@ def self_test() -> int:
         assert rep1["scheduler_mode"] == "BOOST"
         assert rep1["microcycles_executed"] >= 2
         assert rep1["new_neg_only_rlvr_harvested"] >= 2
+        assert rep1["cliff_prm_harvested"] >= 1
+        assert rep1["cross_domain_sft_harvested"] >= 1
+        assert rep1["horizon_novel_discoveries"] >= 5
         assert rep1["bench"]["o1_falsify_recall_pct"] == 100.0
 
         # Force exhaustion simulation (3 zero-yield runs -> COOLDOWN -> COOLDOWN_SKIP)
@@ -630,6 +763,8 @@ def self_test() -> int:
             sched_state_path=root / "sched.json",
             sft_out_path=root / "sft.jsonl",
             neg_rlvr_out_path=root / "neg_rlvr.jsonl",
+            cliff_prm_out_path=root / "cliff_prm.jsonl",
+            cross_domain_sft_out_path=root / "cross_sft.jsonl",
             workbook_path=wb,
             tkg_path=root / "nonexistent.sqlite",
             seed=1,
@@ -663,6 +798,8 @@ def main() -> int:
         sched_state_path=DEFAULT_SCHED_STATE,
         sft_out_path=DEFAULT_SFT_OUT,
         neg_rlvr_out_path=DEFAULT_NEG_RLVR_OUT,
+        cliff_prm_out_path=DEFAULT_CLIFF_PRM_OUT,
+        cross_domain_sft_out_path=DEFAULT_CROSS_DOMAIN_SFT_OUT,
         seed=args.seed,
         max_burst=args.max_burst,
         run_bench=not args.no_bench,

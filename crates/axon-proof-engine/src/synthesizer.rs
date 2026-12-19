@@ -1,0 +1,180 @@
+//! `U2` — Self-Play Weakness-Driven & Zero-Data Conjecture Synthesizer
+//! (arXiv `2505.03335` Absolute Zero, `2506.08989` SwS, `2508.14029` Beyond Pass@1, `2507.02726` Bourbaki).
+//!
+//! Generates fresh, non-repetitive mathematical conjectures calibrated to the
+//! 25–75% learnability sweet spot:
+//!   - Tight provable SOS, weighted Young/Cauchy-Schwarz, multi-limb carry, and bounds families
+//!   - Adversarial +1 over-tightened boundary mutations (caught in 7 µs by `O1`, feeding
+//!     Negative-Only RLVR `2611.17287` and `Cliff` PRMs `2609.02817`).
+
+use crate::ast_math::{parse_pred, Conjecture, VarDomain};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SynthMetrics {
+    pub difficulty_level: u8,
+    pub generated: usize,
+    pub proved: usize,
+    pub disproved_sharp: usize,
+    pub unsolved: usize,
+    pub learnability_rate: f64,
+    pub next_difficulty_level: u8,
+}
+
+struct SplitMix64(u64);
+impl SplitMix64 {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+    fn range(&mut self, lo: i64, hi: i64) -> i64 {
+        let span = (hi - lo + 1).max(1) as u64;
+        lo + (self.next() % span) as i64
+    }
+}
+
+/// Synthesize `count` diverse frontier conjectures for `cycle_seed` at `difficulty_level` (`1..=5`).
+pub fn synthesize_frontier_conjectures(
+    cycle_seed: u64,
+    difficulty_level: u8,
+    count: usize,
+) -> Vec<Conjecture> {
+    let mut rng = SplitMix64(cycle_seed ^ 0x5A17_F00D_D15C_07E5);
+    let diff = difficulty_level.clamp(1, 5);
+    let mut out = Vec::with_capacity(count);
+
+    for idx in 0..count {
+        let template = idx % 6;
+        let a = rng.range(1, (diff as i64) * 3 + 2);
+        let b = rng.range(1, (diff as i64) * 3 + 2);
+        let c = rng.range(1, (diff as i64) * 2 + 2);
+
+        let conj = match template {
+            // 0. Weighted 2-var SOS / Young frontier inequality: a^2 x^2 + b^2 y^2 >= 2ab xy
+            0 => {
+                let a2 = a * a;
+                let b2 = b * b;
+                let two_ab = 2 * a * b;
+                Conjecture {
+                    name: format!("synth.u2.young_sos_s{cycle_seed}_i{idx}_a{a}_b{b}"),
+                    domain: "frontier_math".into(),
+                    vars: vec![("x".into(), VarDomain::Real), ("y".into(), VarDomain::Real)],
+                    hypotheses: vec![],
+                    goal: parse_pred(&format!("{a2} * x^2 + {b2} * y^2 >= {two_ab} * x * y")).unwrap(),
+                    description: format!("U2 Absolute-Zero weighted Young SOS ({a}^2 x^2 + {b}^2 y^2 >= {two_ab} xy)"),
+                }
+            }
+            // 1. Sharpness probe (+1 over-tightened false mutation -> O1 disproves & feeds Negative-Only RLVR!)
+            1 => {
+                let a2 = a * a;
+                let b2 = b * b;
+                let tight_plus_1 = 2 * a * b + 1;
+                Conjecture {
+                    name: format!("synth.u2.sharp_boundary_probe_s{cycle_seed}_i{idx}_a{a}_b{b}"),
+                    domain: "frontier_math".into(),
+                    vars: vec![("x".into(), VarDomain::NonNegReal), ("y".into(), VarDomain::NonNegReal)],
+                    hypotheses: vec![],
+                    goal: parse_pred(&format!("{a2} * x^2 + {b2} * y^2 >= {tight_plus_1} * x * y")).unwrap(),
+                    description: format!("U2 SwS +1 sharpness probe ({a2} x^2 + {b2} y^2 >= {tight_plus_1} xy; tests tightness)"),
+                }
+            }
+            // 2. 3-var weighted quadratic SOS (AI MoE / attention variance generalization)
+            2 => {
+                let s = a + b + c;
+                let aa = a * a;
+                let bb = b * b;
+                let cc = c * c;
+                let ab2 = 2 * a * b;
+                let bc2 = 2 * b * c;
+                let ca2 = 2 * c * a;
+                Conjecture {
+                    name: format!("synth.u2.ai_weighted_cs3_s{cycle_seed}_i{idx}_w{a}_{b}_{c}"),
+                    domain: "ai_arch".into(),
+                    vars: vec![
+                        ("x".into(), VarDomain::Real),
+                        ("y".into(), VarDomain::Real),
+                        ("z".into(), VarDomain::Real),
+                    ],
+                    hypotheses: vec![],
+                    goal: parse_pred(&format!(
+                        "{s} * ({a} * x^2 + {b} * y^2 + {c} * z^2) >= {aa} * x^2 + {bb} * y^2 + {cc} * z^2 + {ab2} * x * y + {bc2} * y * z + {ca2} * z * x"
+                    ))
+                    .unwrap(),
+                    description: format!("U2 weighted 3-expert Cauchy-Schwarz ({a},{b},{c})"),
+                }
+            }
+            // 3. Crypto Karatsuba / multi-limb exact polynomial ring identity (s2n-bignum family)
+            3 => {
+                let ab = a * b;
+                let two_a = 2 * a;
+                let two_b = 2 * b;
+                let rhs_quad = a * a;
+                let rhs_b2 = b * b;
+                Conjecture {
+                    name: format!("synth.u2.crypto_limb_ring_s{cycle_seed}_i{idx}_a{a}_b{b}"),
+                    domain: "cyber_crypto".into(),
+                    vars: vec![("x".into(), VarDomain::Int), ("y".into(), VarDomain::Int)],
+                    hypotheses: vec![],
+                    goal: parse_pred(&format!(
+                        "({a} * x + {b} * y)^2 - ({a} * x - {b} * y)^2 == 4 * {ab} * x * y"
+                    ))
+                    .unwrap(),
+                    description: format!(
+                        "U2 multi-limb crypto polarization identity ({two_a},{two_b},{rhs_quad},{rhs_b2})"
+                    ),
+                }
+            }
+            // 4. Axon Metal / OS multi-step bounds & budget elision (BP-2 / R20 family)
+            4 => {
+                let stride = a;
+                let pad = b;
+                Conjecture {
+                    name: format!("synth.u2.metal_tile_bound_s{cycle_seed}_i{idx}_st{stride}_p{pad}"),
+                    domain: "axon_metal".into(),
+                    vars: vec![
+                        ("idx".into(), VarDomain::Nat),
+                        ("len".into(), VarDomain::Nat),
+                    ],
+                    hypotheses: vec![parse_pred(&format!("idx + {stride} + {pad} <= len")).unwrap()],
+                    goal: parse_pred(&format!("idx + {stride} <= len")).unwrap(),
+                    description: format!("U2 TensorLean tile bounds elision (stride={stride}, pad={pad})"),
+                }
+            }
+            // 5. Higher-degree quartic SOS (degree-4 frontier family)
+            _ => {
+                let k = a + 1;
+                let k2 = k * k;
+                let two_k = 2 * k;
+                Conjecture {
+                    name: format!("synth.u2.quartic_sos_s{cycle_seed}_i{idx}_k{k}"),
+                    domain: "frontier_math".into(),
+                    vars: vec![("u".into(), VarDomain::Real), ("v".into(), VarDomain::Real)],
+                    hypotheses: vec![],
+                    goal: parse_pred(&format!("u^4 + {k2} * v^4 >= {two_k} * u^2 * v^2")).unwrap(),
+                    description: format!("U2 quartic SOS u^4 + {k2} v^4 >= {two_k} u^2 v^2"),
+                }
+            }
+        };
+        out.push(conj);
+    }
+    out
+}
+
+/// Adjust difficulty level based on Absolute-Zero / SwS learnability sweet spot (`[0.25, 0.75]`).
+pub fn calibrate_next_difficulty(cur_level: u8, proved: usize, total: usize) -> (f64, u8) {
+    if total == 0 {
+        return (0.0, cur_level);
+    }
+    let rate = (proved as f64) / (total as f64);
+    let next = if rate > 0.75 {
+        (cur_level + 1).min(5)
+    } else if rate < 0.25 {
+        cur_level.saturating_sub(1).max(1)
+    } else {
+        cur_level
+    };
+    ((rate * 1000.0).round() / 1000.0, next)
+}

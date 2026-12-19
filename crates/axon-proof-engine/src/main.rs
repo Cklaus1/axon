@@ -2,9 +2,9 @@
 
 use axon_proof_db::{build_core_mathdb, import_lean4_export, MathDb, DEFAULT_AMDB_PATH};
 use axon_proof_engine::{
-    falsify_conjecture, parse_pred, run_frontier_math_bench, run_frontier_rsi_cycle,
-    score_interestingness, statement_sha256, Conjecture, DiscoveryRecord, FalsifyBudget,
-    ProofSession, SearchVerdict, VarDomain,
+    falsify_conjecture, parse_pred, run_frontier_math_bench, run_frontier_rsi_cycle_with_difficulty,
+    score_interestingness, statement_sha256, CliffPrmRecord, Conjecture, DiscoveryRecord,
+    FalsifyBudget, ProofSession, SearchVerdict, VarDomain,
 };
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -146,6 +146,7 @@ fn main() {
             let mut vacuous = 0usize;
             let mut unsolved = 0usize;
             let mut results: Vec<DiscoveryRecord> = Vec::new();
+            let mut cliff_prms: Vec<CliffPrmRecord> = Vec::new();
 
             for line in raw.lines() {
                 let line = line.trim();
@@ -196,6 +197,9 @@ fn main() {
                     description: item.goal.clone(),
                 };
                 let rep = sess.prove_conjecture(&conj, &fbudget);
+                if let Some(prm) = rep.cliff_prm {
+                    cliff_prms.push(prm);
+                }
                 let stmt_str = conj.goal.format_lean();
                 let stmt_hash = statement_sha256(&stmt_str);
                 match rep.verdict {
@@ -259,6 +263,7 @@ fn main() {
                     "wrong_acc": 0,
                     "wall_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
                     "results": results,
+                    "cliff_prms": cliff_prms,
                 }))
                 .unwrap()
             );
@@ -285,9 +290,14 @@ fn main() {
                         .map(|d| d.as_secs())
                         .unwrap_or(1)
                 });
+            let difficulty: u8 = args
+                .get(3)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(2);
             let arxiv_dir = PathBuf::from("/var/lib/axon-forge/lean_theorems");
             let mut db = MathDb::load_from_file(&db_path).unwrap_or_else(|_| build_core_mathdb());
-            let receipt = run_frontier_rsi_cycle(&mut db, seed, Some(&arxiv_dir));
+            let receipt =
+                run_frontier_rsi_cycle_with_difficulty(&mut db, seed, difficulty, Some(&arxiv_dir));
             let _ = db.save_to_file(&db_path);
             println!("{}", serde_json::to_string_pretty(&receipt).unwrap());
         }
