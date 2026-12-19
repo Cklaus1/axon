@@ -36,21 +36,20 @@ NVME_MODEL_CACHE = Path("/var/lib/axon-forge/cache/models/black-forest-labs--FLU
 LENS_PROMPTS: dict[str, dict[str, str]] = {
     "zen_sanctuary": {
         "day": (
-            "Re-render this exact 3D game screenshot with Unreal Engine 5 and Ghost of Tsushima AAA filmic quality, "
-            "keeping the exact same camera angle, layout, buildings, bridge, characters, poses, rocks, pond, and trees. "
-            "Upgrade every surface to photorealistic PBR materials: lush velvety Kyoto moss with micro-ferns, sculpted wet "
-            "granite shoreline boulders, crisp weathered cedar bridge planks, vermilion lacquer reflections in mirror-like "
-            "emerald koi pond water, delicate translucent pink cherry blossom petals with subsurface sunlight, dramatic "
-            "golden-hour volumetric sun shafts, soft contact shadows under feet and eaves, billowing waterfall spray mist, "
-            "and cinematic natural depth of field. Preserve exact geometry and character positions."
+            "Strictly preserve every existing material boundary and exact 3D layout of this game screenshot: keep green "
+            "mossy grass as lush mossy grass, keep stone flagstones as mossy carved flagstones, keep water ONLY inside the "
+            "existing koi pond and waterfall, and preserve exact building positions, arched red bridge rails, banners, signs, "
+            "characters, poses, and trees. Upgrade rendering to Unreal Engine 5 Ghost of Tsushima AAA photorealistic PBR: "
+            "velvety Kyoto moss with micro-ferns, weathered cedar bridge deck, wet granite boulders, mirror pond reflections, "
+            "translucent sunlit cherry blossom petals, soft golden-hour volumetric sun rays, crisp grounded contact shadows, "
+            "and natural waterfall spray mist. Do NOT alter geometry, do NOT add extra water or docks."
         ),
         "season": (
-            "Re-render this exact 3D game screenshot at magical Kyoto Yozakura night illumination in Unreal Engine 5 AAA "
-            "quality, keeping the exact same camera angle, pagoda, arched vermilion bridge, banners, characters, pond, and "
-            "cherry blossom trees. Transform the sky into a deep starry midnight-indigo twilight, cast warm glowing amber "
-            "paper lantern light pools and glowing golden shoji screens reflecting vividly across the dark mirror koi pond, "
-            "with soft rose-pink uplights illuminating the cherry blossom canopies and delicate glowing floating sakura "
-            "petals in the night breeze. Preserve exact geometry and positions."
+            "Strictly preserve the exact 3D camera, pagoda, arched vermilion bridge, banners, characters, koi pond, rocks, "
+            "and cherry blossom trees of this game screenshot while transforming lighting into magical Kyoto Yozakura night "
+            "illumination in Unreal Engine 5 AAA quality: deep starry midnight-indigo sky, warm glowing amber paper lanterns "
+            "and illuminated golden shoji screens reflecting crisply in the dark mirror koi pond, rose-pink uplights on the "
+            "cherry blossoms, and delicate glowing petals drifting in the night air. Do NOT alter geometry or positions."
         ),
     },
     "aethergate_frontier": {
@@ -159,6 +158,18 @@ def compute_edge_correlation(src_img: Image.Image, out_img: Image.Image) -> floa
     return round(float(np.sum(s * o) / denom), 4)
 
 
+def compute_structural_ssim(src_img: Image.Image, out_img: Image.Image) -> float:
+    """Low-frequency structural luminance SSIM (measures 3D layout/silhouette fidelity cleanly)."""
+    s = np.asarray(src_img.convert("L").resize((256, 144)).filter(ImageFilter.GaussianBlur(1.5)), dtype=np.float32) / 255.0
+    o = np.asarray(out_img.convert("L").resize((256, 144)).filter(ImageFilter.GaussianBlur(1.5)), dtype=np.float32) / 255.0
+    mu_s, mu_o = float(s.mean()), float(o.mean())
+    var_s, var_o = float(s.var()), float(o.var())
+    cov = float(np.mean((s - mu_s) * (o - mu_o)))
+    c1, c2 = 0.01 ** 2, 0.03 ** 2
+    ssim = ((2 * mu_s * mu_o + c1) * (2 * cov + c2)) / ((mu_s ** 2 + mu_o ** 2 + c1) * (var_s + var_o + c2))
+    return round(max(0.0, min(1.0, ssim)), 4)
+
+
 class BlackwellNeuralRelightLens:
     def __init__(self, model_dir: Path | None = None, steps: int = 4) -> None:
         import torch
@@ -208,7 +219,58 @@ class BlackwellNeuralRelightLens:
         ms = round((time.perf_counter() - t0) * 1000.0, 1)
         out_full = out.resize(orig_size, Image.Resampling.LANCZOS)
         edge_corr = compute_edge_correlation(src, out_full)
-        return out_full, {"latency_ms": ms, "edge_corr": edge_corr, "steps": self.steps, "res": [width, height]}
+        struct_ssim = compute_structural_ssim(src, out_full)
+        return out_full, {
+            "latency_ms": ms,
+            "edge_corr": edge_corr,
+            "structural_ssim": struct_ssim,
+            "steps": self.steps,
+            "res": [width, height],
+        }
+
+    def relight_motion_pair(
+        self,
+        src_a: Image.Image,
+        src_b: Image.Image,
+        prompt: str,
+        seed: int = 777,
+    ) -> tuple[Image.Image, Image.Image, dict[str, Any]]:
+        """2-Frame Joint Self-Attention Relight: processes [A|B] in ONE 4-step pass for locked temporal continuity!"""
+        import torch
+
+        orig_a, orig_b = src_a.size, src_b.size
+        tile_w, tile_h = 768, 432
+        canvas = Image.new("RGB", (tile_w * 2, tile_h))
+        canvas.paste(src_a.convert("RGB").resize((tile_w, tile_h), Image.Resampling.LANCZOS), (0, 0))
+        canvas.paste(src_b.convert("RGB").resize((tile_w, tile_h), Image.Resampling.LANCZOS), (tile_w, 0))
+        joint_prompt = (
+            "Two consecutive gameplay frames side-by-side (left: t=0s, right: t=1.5s) from the EXACT same 3D scene. "
+            "Keep architecture, bridge, signs, trees, water, lighting, and sky 100% IDENTICAL across left and right "
+            "frames while strictly preserving each frame's exact camera movement and character pose. " + prompt
+        )
+        gen = torch.Generator(device="cuda").manual_seed(seed)
+        t0 = time.perf_counter()
+        with torch.inference_mode():
+            out = self.pipe(
+                image=canvas,
+                prompt=joint_prompt,
+                height=tile_h,
+                width=tile_w * 2,
+                num_inference_steps=self.steps,
+                guidance_scale=1.0,
+                generator=gen,
+            ).images[0]
+        ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        out_a = out.crop((0, 0, tile_w, tile_h)).resize(orig_a, Image.Resampling.LANCZOS)
+        out_b = out.crop((tile_w, 0, tile_w * 2, tile_h)).resize(orig_b, Image.Resampling.LANCZOS)
+        ec_a, ec_b = compute_edge_correlation(src_a, out_a), compute_edge_correlation(src_b, out_b)
+        ss_a, ss_b = compute_structural_ssim(src_a, out_a), compute_structural_ssim(src_b, out_b)
+        return out_a, out_b, {
+            "latency_ms_pair": ms,
+            "latency_ms_each": round(ms / 2.0, 1),
+            "edge_corr": round(0.5 * (ec_a + ec_b), 4),
+            "structural_ssim": round(0.5 * (ss_a + ss_b), 4),
+        }
 
 
 def relight_capture_json(
@@ -234,17 +296,38 @@ def relight_capture_json(
         relit_shots: list[str] = []
         latencies: list[float] = []
         edge_corrs: list[float] = []
+        ssims: list[float] = []
         seen_map: dict[str, str] = {}
 
-        for idx, shot_path_s in enumerate(entry.get("shots", [])):
+        # Pre-process Motion A + Motion B together in ONE joint self-attention pass for locked temporal coherence!
+        raw_shots = list(entry.get("shots", []))
+        mot_a = next((Path(s) for s in raw_shots if "03_motion_a" in Path(s).name), None)
+        mot_b = next((Path(s) for s in raw_shots if "04_motion_b" in Path(s).name), None)
+        if mot_a and mot_b and mot_a.exists() and mot_b.exists():
+            oa, ob, pstats = lens.relight_motion_pair(
+                Image.open(mot_a).convert("RGB"),
+                Image.open(mot_b).convert("RGB"),
+                prompts["day"],
+                seed=777,
+            )
+            pa, pb = out_dir / f"{tag}_{mot_a.name}", out_dir / f"{tag}_{mot_b.name}"
+            oa.save(pa, quality=93)
+            ob.save(pb, quality=93)
+            seen_map[str(mot_a)] = str(pa)
+            seen_map[str(mot_b)] = str(pb)
+            latencies.extend([pstats["latency_ms_each"], pstats["latency_ms_each"]])
+            edge_corrs.append(pstats["edge_corr"])
+            ssims.append(pstats["structural_ssim"])
+            print(f"  [{wid}] JOINT MOTION PAIR ({mot_a.name} + {mot_b.name}) -> {pstats['latency_ms_each']}ms/ea edge_corr={pstats['edge_corr']} ssim={pstats['structural_ssim']}")
+
+        for idx, shot_path_s in enumerate(raw_shots):
             sp = Path(shot_path_s)
             if str(sp) in seen_map:
                 relit_shots.append(seen_map[str(sp)])
                 continue
             is_season = "season" in sp.name.lower()
             prompt = prompts["season"] if is_season else prompts["day"]
-            # Keep deterministic seed across motion_a / motion_b for temporal style consistency!
-            seed = 777 if ("motion_a" in sp.name or "motion_b" in sp.name) else (100 + idx)
+            seed = 100 + idx
             src_img = Image.open(sp).convert("RGB")
             out_img, stats = lens.relight_image(src_img, prompt, width=width, height=height, seed=seed)
             out_path = out_dir / f"{tag}_{sp.name}"
@@ -253,16 +336,19 @@ def relight_capture_json(
             relit_shots.append(str(out_path))
             latencies.append(stats["latency_ms"])
             edge_corrs.append(stats["edge_corr"])
-            print(f"  [{wid}] {sp.name} -> {stats['latency_ms']}ms edge_corr={stats['edge_corr']}")
+            ssims.append(stats["structural_ssim"])
+            print(f"  [{wid}] {sp.name} -> {stats['latency_ms']}ms edge_corr={stats['edge_corr']} ssim={stats['structural_ssim']}")
 
         new_entry["shots"] = relit_shots
         telem = new_entry.setdefault("telemetry", {})
         telem["neuralRelightLens"] = {
             "active": True,
             "model": "FLUX.2-klein-4B",
+            "temporal_joint_motion_pair": True,
             "steps": steps,
             "mean_latency_ms": round(sum(latencies) / max(1, len(latencies)), 1),
             "mean_edge_corr": round(sum(edge_corrs) / max(1, len(edge_corrs)), 4),
+            "mean_structural_ssim": round(sum(ssims) / max(1, len(ssims)), 4),
         }
         new_data[wid] = new_entry
 
