@@ -890,17 +890,17 @@ def compile_gt_supercar_glb(out_glb: Path) -> dict[str, Any]:
     for tx in (-0.64, 0.64):
         chassis.add_beveled_box("LED_Taillights", (tx, 0.56, -2.03), (0.28, 0.12, 0.08), bevel=0.02)
 
-    # 6. Build shared Wheel mesh template (flush recessed deep-dish 10-spoke gunmetal alloy rim + slotted steel rotor + red Brembo caliper!)
+    # 6. Build shared Wheel mesh template (stepped outer rim face: rubber tire -> dark barrel -> slotted rotor -> gleaming 10-spoke alloy + red Brembo caliper!)
     wheel_mb = NativeMeshBuilder()
-    _add_x_cylinder(wheel_mb, "Tire_Rubber", (0.0, 0.0, 0.0), 0.34, 0.30, segs=24)
-    _add_x_cylinder(wheel_mb, "Interior_Carbon", (0.0, 0.0, 0.0), 0.235, 0.285, segs=20)
-    _add_x_cylinder(wheel_mb, "Brake_Rotor", (0.0, 0.0, 0.0), 0.185, 0.25, segs=18)
-    # 10 forged alloy spokes recessed cleanly inside tire width (ZERO metal spokes poking past sidewall!)
+    _add_x_cylinder(wheel_mb, "Tire_Rubber", (0.0, 0.0, 0.0), 0.34, 0.265, segs=24)
+    _add_x_cylinder(wheel_mb, "Interior_Carbon", (0.0, 0.0, 0.0), 0.24, 0.272, segs=20)
+    _add_x_cylinder(wheel_mb, "Brake_Rotor", (0.0, 0.0, 0.0), 0.185, 0.276, segs=18)
+    # 10 forged alloy spokes cleanly proud of the dark inner barrel on both wheel faces
     for si in range(5):
         ang = (si / 5.0) * math.pi
-        wheel_mb.add_beveled_box("Alloy_Rim", (0.0, 0.0, 0.0), (0.275, 0.41, 0.032), bevel=0.008, rot_x=ang)
-    _add_x_cylinder(wheel_mb, "Chrome_Trim", (0.0, 0.0, 0.0), 0.055, 0.288, segs=12)
-    wheel_mb.add_beveled_box("Brake_Caliper", (0.0, 0.06, -0.14), (0.26, 0.13, 0.08), bevel=0.02)
+        wheel_mb.add_beveled_box("Alloy_Rim", (0.0, 0.0, 0.0), (0.284, 0.43, 0.032), bevel=0.008, rot_x=ang)
+    _add_x_cylinder(wheel_mb, "Chrome_Trim", (0.0, 0.0, 0.0), 0.055, 0.294, segs=12)
+    wheel_mb.add_beveled_box("Brake_Caliper", (0.0, 0.06, -0.14), (0.280, 0.13, 0.08), bevel=0.02)
 
     # Assemble multi-node binary glTF 2.0 (Root -> Chassis + 4 named wheel nodes Wheel_FL/FR/RL/RR!)
     mat_defs: dict[str, dict[str, Any]] = {
