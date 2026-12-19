@@ -363,6 +363,10 @@ pub fn verify_x86_64_bytes(code: &[u8], is_total: bool) -> ByteVerifyReport {
             } else {
                 0
             };
+            if pc + 3 + mlen + imm > code.len() {
+                decode_failed = true;
+                break;
+            }
             pc += 3 + mlen + imm;
             continue;
         }
@@ -388,6 +392,10 @@ pub fn verify_x86_64_bytes(code: &[u8], is_total: bool) -> ByteVerifyReport {
             } else {
                 0
             };
+            if pc + 4 + mlen + imm > code.len() {
+                decode_failed = true;
+                break;
+            }
             pc += 4 + mlen + imm;
             continue;
         }
@@ -410,6 +418,10 @@ pub fn verify_x86_64_bytes(code: &[u8], is_total: bool) -> ByteVerifyReport {
             } else {
                 0
             };
+            if pc + 5 + mlen + imm > code.len() {
+                decode_failed = true;
+                break;
+            }
             pc += 5 + mlen + imm;
             continue;
         }
@@ -950,10 +962,10 @@ pub fn certify_x86_64_module(
         .any(|c| c.kind == ContractKind::Ensures);
 
     let sandbox = VerifiedSandbox::compile(module, &SandboxPolicy::default())?;
-    let twin_sandbox = match twin_module {
-        Some(tm) => Some((
+    let twin_sandbox = match twin_module.and_then(|tm| tm.kernels.first().map(|k| (tm, k.name.clone()))) {
+        Some((tm, kname)) => Some((
             VerifiedSandbox::compile(tm, &SandboxPolicy::default())?,
-            tm.kernels[0].name.clone(),
+            kname,
         )),
         None => None,
     };

@@ -884,23 +884,30 @@ fn collatz_step_metal(x: gp<i64> @reg(rdi)) -> gp<i64> {
         }
         Commands::ByteCert { input } => {
             let t0 = Instant::now();
-            let (cand_mod, twin_mod, contract) = if let Some(path) = input {
+            let (cand_mod, twin_mod, contract, p0, p1) = if let Some(path) = input {
                 let m = load_metal_module(&path)?;
-                let kname = m.kernels.first().map(|k| k.name.clone()).unwrap_or_default();
-                let c = ContractSpec::new(kname.clone(), true)
-                    .requires(
+                let (kname, p0, p1) = if let Some(k) = m.kernels.first() {
+                    let a = k.params.first().map(|p| p.name.clone());
+                    let b = k.params.get(1).map(|p| p.name.clone());
+                    (k.name.clone(), a, b)
+                } else {
+                    (String::new(), None, None)
+                };
+                let mut c = ContractSpec::new(kname.clone(), true).ensures(
+                    "matches_twin",
+                    ContractPred::ResultMatchesTwin { twin_name: kname },
+                );
+                if let (Some(ref a), Some(ref b)) = (&p0, &p1) {
+                    c = c.requires(
                         "in_bounds",
                         ContractPred::InSliceBounds {
-                            idx_param: "idx".into(),
-                            len_param: "len".into(),
+                            idx_param: a.clone(),
+                            len_param: b.clone(),
                         },
-                    )
-                    .ensures(
-                        "matches_twin",
-                        ContractPred::ResultMatchesTwin { twin_name: kname },
                     );
+                }
                 let twin = m.clone();
-                (m, Some(twin), c)
+                (m, Some(twin), c, p0.unwrap_or_else(|| "a".into()), p1.unwrap_or_else(|| "b".into()))
             } else {
                 let twin_src = r#"
 @metal(target = "x86_64", abi = "sysv64", no_frame = true)
@@ -934,9 +941,9 @@ fn affine_opt(a: gp<i64> @reg(rdi), b: gp<i64> @reg(rsi), c: gp<i64> @reg(rdx)) 
                             twin_name: "affine_twin".into(),
                         },
                     );
-                (opt, Some(twin), c)
+                (opt, Some(twin), c, "a".into(), "b".into())
             };
-            let bounds_elided = prove_bounds_elision(&contract, "a", "b");
+            let bounds_elided = prove_bounds_elision(&contract, &p0, &p1);
             let cert = certify_x86_64_module(&cand_mod, &contract, twin_mod.as_ref())?;
             let total_us = t0.elapsed().as_micros() as u64;
             let out = serde_json::json!({
