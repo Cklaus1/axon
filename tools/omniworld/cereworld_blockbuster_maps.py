@@ -2490,13 +2490,13 @@ export function initBlockbusterMaps(ctx) {
     const zenGlowMats = [];
     window.__cereZenCyclesWorld = { loaded: false, lightMapMats: zenCyclesLmMats, glowMats: zenGlowMats };
     try {
-      const giLm = texLoader.load('/v1/media/files/zen_sanctuary_cycles_gi_lm.jpg?v=cycles3');
+      const giLm = texLoader.load('/v1/media/files/zen_sanctuary_cycles_gi_lm.jpg?v=cycles4');
       giLm.colorSpace = THREE.SRGBColorSpace;
       giLm.flipY = false;
-      const aoLm = texLoader.load('/v1/media/files/zen_sanctuary_cycles_ao_lm.jpg?v=cycles3');
+      const aoLm = texLoader.load('/v1/media/files/zen_sanctuary_cycles_ao_lm.jpg?v=cycles4');
       aoLm.flipY = false;
       if (gltfLoader && typeof gltfLoader.load === 'function') {
-        gltfLoader.load('/v1/media/files/zen_sanctuary_cycles_world.glb?v=cycles3', (gltf) => {
+        gltfLoader.load('/v1/media/files/zen_sanctuary_cycles_world.glb?v=cycles4', (gltf) => {
           if (!root.parent) return;
           const wObj = gltf.scene;
           wObj.name = 'ZenSanctuary_CyclesWorld';
@@ -2517,6 +2517,26 @@ export function initBlockbusterMaps(ctx) {
                 m.aoMap = aoLm;
                 m.aoMapIntensity = 0.85;
                 if (!zenCyclesLmMats.includes(m)) zenCyclesLmMats.push(m);
+              }
+              if (mn.includes('Kyoto_MossGarden')) {
+                m.lightMapIntensity = 1.15;
+                m.onBeforeCompile = (shader) => {
+                  shader.uniforms.uZenWPos = { value: new THREE.Vector3() };
+                  shader.vertexShader = 'varying vec3 vZenWPos;\n' + shader.vertexShader;
+                  shader.vertexShader = shader.vertexShader.replace(
+                    '#include <begin_vertex>',
+                    '#include <begin_vertex>\nvZenWPos = (modelMatrix * vec4(position, 1.0)).xyz;'
+                  );
+                  shader.fragmentShader = 'varying vec3 vZenWPos;\n' + shader.fragmentShader;
+                  shader.fragmentShader = shader.fragmentShader.replace(
+                    'vec4 diffuseColor = vec4( diffuse, opacity );',
+                    `vec4 diffuseColor = vec4( diffuse, opacity );
+                    float macroWave = 0.5 + 0.5 * sin(vZenWPos.x * 0.21 + vZenWPos.z * 0.17) * cos(vZenWPos.z * 0.13 - vZenWPos.x * 0.11);
+                    vec3 ghibli = mix(vec3(0.76, 0.90, 0.72), vec3(1.16, 1.08, 0.84), macroWave);
+                    diffuseColor.rgb *= ghibli;`
+                  );
+                };
+                m.needsUpdate = true;
               }
               m.envMapIntensity = 0.72;
               if (mn.includes('LanternFlame')) {
@@ -2613,9 +2633,30 @@ export function initBlockbusterMaps(ctx) {
       map: wfTex, color: 0xe0f2fe, emissive: 0x7dd3fc, emissiveIntensity: 0.35,
       roughness: 0.14, transparent: true, opacity: 0.88, side: THREE.DoubleSide, depthWrite: false,
     });
-    const waterfall = new THREE.Mesh(new THREE.PlaneGeometry(9.6, 15.2), waterfallMat);
-    waterfall.position.set(0, 18.2, -144.2);
+    const waterfall = new THREE.Mesh(new THREE.PlaneGeometry(9.2, 8.8), waterfallMat);
+    waterfall.position.set(0, 15.0, -144.4);
     root.add(waterfall);
+    // 3 animated concentric foaming splash rings at waterfall base
+    for (let ri = 0; ri < 3; ri++) {
+      const ring = new THREE.Mesh(
+        new THREE.RingGeometry(0.6 + ri * 1.3, 1.0 + ri * 1.3, 32),
+        new THREE.MeshBasicMaterial({ color: 0xe0f2fe, transparent: true, opacity: 0.55, side: THREE.DoubleSide })
+      );
+      ring.rotation.x = -Math.PI / 2;
+      ring.position.set(0, 11.42, -141.4);
+      root.add(ring);
+      const ph = ri * 0.7;
+      animatedCallbacks.push((dt, t) => {
+        const k = ((t || 0) * 0.9 + ph) % 1.0;
+        ring.scale.setScalar(1.0 + k * 1.6);
+        ring.material.opacity = 0.55 * (1.0 - k);
+      });
+    }
+    // 4 billowing steam/mist flipbooks around waterfall base
+    addFlipbookFx(-2.2, 11.42, -141.0, 2.6, 3.2, 'steam');
+    addFlipbookFx(2.2, 11.42, -141.0, 2.6, 3.2, 'steam');
+    addFlipbookFx(0, 11.42, -140.0, 3.0, 3.4, 'steam');
+    addFlipbookFx(0, 11.42, -142.4, 2.4, 3.0, 'steam');
     animatedCallbacks.push((dt, t) => {
       wfTex.offset.y = ((t || 0) * 0.85) % 1.0;
       waterfallMat.emissiveIntensity = 0.32 + Math.sin((t || 0) * 4.2) * 0.08;
@@ -2729,7 +2770,7 @@ export function initBlockbusterMaps(ctx) {
 
     // 7) Hand-Composed Hero Sakura Trees & Bamboo Groves framing the sculpted Kyoto valley (ZERO overlaps!)
     const heroSakuraSpots = [
-      [-12.5, 9.5, 9.4, 0.3], [12.5, 9.2, 9.8, -0.5], [-13.5, -2.5, 10.2, 1.1], [13.5, -2.2, 9.6, -1.2],
+      [-18.0, 9.8, 9.4, 0.3], [18.0, 9.5, 9.8, -0.5], [-13.5, -2.5, 10.2, 1.1], [13.5, -2.2, 9.6, -1.2],
       [-23.0, -18.5, 11.2, 0.7], [23.0, -16.5, 10.8, -0.8], [-11.5, -29.0, 10.6, 0.4], [11.5, -29.0, 10.4, -0.4],
       [-12.5, -42.0, 11.0, 1.5], [12.5, -42.0, 11.2, -1.5], [-23.5, -62.0, 10.5, 0.6], [-4.5, -75.0, 9.8, -0.7],
       [-21.0, -82.0, 10.8, 1.2], [15.0, -88.0, 11.4, -0.3], [-14.0, -124.0, 10.5, 0.9], [14.0, -124.0, 10.2, -0.9],
@@ -2764,6 +2805,14 @@ export function initBlockbusterMaps(ctx) {
     }));
     addDiegeticSign(root, 4.8, zenCyclesTerrainY(4.8, 11.5), 11.5, 'ZEN SANCTUARY', 'STILL WATER POND · NINE SHRINES', '#1e1b18', '#f9a8d4', -0.45);
     addDiegeticSign(root, -7.2, zenCyclesTerrainY(-7.2, -62.5), -62.5, 'KARESANSUI GARDEN', 'RAKED GRAVEL · BAMBOO ASCENT', '#1e1b18', '#fde68a', 0.35);
+    addDiegeticSign(root, -15.5, zenCyclesTerrainY(-15.5, -13.0), -13.0, 'WEST TEA PAVILION', 'CEDAR DECK · MOONLIT TEA', '#1e1b18', '#f472b6', 1.15);
+    addDiegeticSign(root, 15.5, zenCyclesTerrainY(15.5, -11.5), -11.5, 'EAST KOTO PAVILION', 'KOTO STRINGS · DUSK MELODY', '#1e1b18', '#fbbf24', -1.15);
+    addDiegeticSign(root, 0, zenCyclesTerrainY(0, -32.0), -32.0, 'GRAND PAGODA SANCTUM', 'FIVE-TIERED SHRINE · HOLY BELL', '#1e1b18', '#dc2626', 0.0);
+    addDiegeticSign(root, 0, zenCyclesTerrainY(0, -133.0), -133.0, 'WATERFALL OF NINE ECHOES', 'BASALT GROTTO · SILVER CASCADE', '#1e1b18', '#38bdf8', 0.0);
+    addHeraldicBanner(root, -3.4, zenCyclesTerrainY(-3.4, 10.0), 10.0, 0.3, 0xf9a8d4);
+    addHeraldicBanner(root, 3.4, zenCyclesTerrainY(3.4, 10.0), 10.0, -0.3, 0xfde68a);
+    addHeraldicBanner(root, -2.6, zenCyclesTerrainY(-2.6, -30.0), -30.0, 0.2, 0xf472b6);
+    addHeraldicBanner(root, 2.6, zenCyclesTerrainY(2.6, -128.0), -128.0, -0.2, 0xbae6fd);
     addGodRayShaft(0, 1.5, -16, 26, 2.2, 8.5, 0xffe4b5, 0.08, 0.28, -0.22);
 
     // Spawn player cleanly on the dry mossy-flagstone arrival terrace overlooking the Vermilion Koi Bridge & Grand Pagoda!
@@ -3486,7 +3535,7 @@ export function initBlockbusterMaps(ctx) {
   else if (worldId === 'zen_sanctuary') {
     playRadiusM = 200;
     // Warm Golden-Hour Kyoto Atmosphere + Amber Stone Lantern PointLights (ZERO duplicate pond disc or overlapping spline!)
-    scene.fog = new THREE.FogExp2(0x3f4c58, 0.0026);
+    scene.fog = new THREE.FogExp2(0xd8ba9c, 0.0020);
     [[-4.2, 2.2, 12.2], [4.2, 2.2, 12.2], [-15.5, 2.6, -13.2], [15.5, 2.6, -11.2], [0, 5.2, -32.0], [-14.0, 7.2, -68.0]].forEach(([lx, ly, lz]) => {
       const pl = new THREE.PointLight(0xffb85c, 2.8, 22);
       pl.position.set(lx, ly, lz);
@@ -3498,14 +3547,23 @@ export function initBlockbusterMaps(ctx) {
       window.__cereApplySeasonalHoliday = (hid) => {
         const res = _origSeason(hid);
         if (hid === 'sakura_golden_week') {
-          scene.background = new THREE.Color(0x1b1230);
-          scene.fog = new THREE.FogExp2(0x2b1942, 0.0042);
+          scene.background = new THREE.Color(0x0d081d);
+          if (physicalSkyMat) {
+            physicalSkyMat.uniforms.uZenith.value.setHex(0x0d081d);
+            physicalSkyMat.uniforms.uHorizon.value.setHex(0x5c2459);
+          }
+          scene.fog = new THREE.FogExp2(0x1a0e2e, 0.0042);
+          scene.traverse((l) => {
+            if (l && l.isDirectionalLight) { l.color.setHex(0xa898e8); l.intensity = 0.42; }
+            if (l && l.isHemisphereLight) { l.intensity = 0.22; }
+          });
+          const _yv = scene.getObjectByName('CereWorld_Hybrid360Vista'); if (_yv) _yv.visible = false;
           const cw = window.__cereZenCyclesWorld;
           if (cw && Array.isArray(cw.lightMapMats)) {
-            cw.lightMapMats.forEach((m) => { m.lightMapIntensity = 0.58; m.needsUpdate = true; });
+            cw.lightMapMats.forEach((m) => { m.lightMapIntensity = 0.40; m.needsUpdate = true; });
           }
           if (cw && Array.isArray(cw.glowMats)) {
-            cw.glowMats.forEach((m) => { m.emissiveIntensity = 3.6; m.needsUpdate = true; });
+            cw.glowMats.forEach((m) => { m.emissiveIntensity = 4.2; m.needsUpdate = true; });
           }
           if (!root.getObjectByName('ZenSanctuary_YozakuraLights')) {
             const yGrp = new THREE.Group();
@@ -3641,7 +3699,7 @@ export function initBlockbusterMaps(ctx) {
     aethergate_frontier: { zenith: 0x164278, horizon: 0xaed4f2, ground: 0x3b4d34, sunCol: 0xfff0c2, sunDir: [0.45, 0.38, -0.78], cloudOp: 0.42 },
     sunset_speedway:     { zenith: 0x1e3a6e, horizon: 0xf4845f, ground: 0x2b1d18, sunCol: 0xffe4a0, sunDir: [0.85, 0.14, 0.32],  cloudOp: 0.34 },
     founders_campus:     { zenith: 0x1a569e, horizon: 0xc2e4ff, ground: 0x455a3e, sunCol: 0xfff8dc, sunDir: [0.35, 0.56, -0.70], cloudOp: 0.36 },
-    zen_sanctuary:       { zenith: 0x2a5282, horizon: 0xf5d4be, ground: 0x2c402c, sunCol: 0xffe4b5, sunDir: [-0.35, 0.28, -0.88], cloudOp: 0.44 },
+    zen_sanctuary:       { zenith: 0x1d4e89, horizon: 0xffcfa3, ground: 0x263f2a, sunCol: 0xffe09e, sunDir: [-0.38, 0.24, -0.86], cloudOp: 0.34 },
     taste_arena:         { zenith: 0x1e4a7a, horizon: 0xf4c89a, ground: 0x4a4234, sunCol: 0xffe09c, sunDir: [0.42, 0.36, -0.82], cloudOp: 0.36 },
     chat_sandbox:        { zenith: 0x19123a, horizon: 0x7c4a7e, ground: 0x222030, sunCol: 0xffb38a, sunDir: [-0.52, 0.16, -0.84], cloudOp: 0.34 },
   };
@@ -3674,8 +3732,11 @@ export function initBlockbusterMaps(ctx) {
         const res = _prevSeasonFn(hid);
         if (hid) {
           let skyZ = 0x10183a, skyH = 0xd96b96, sunC = 0xffc880, fogC = 0x241638, lanC = 0xffb347, tint = [1.05, 0.85, 0.98], dirC = 0xffb878;
+          let dirI = 1.85, hemiI = 0.42, hideVista = false, zenLm = 0, zenGlow = 0;
           if (hid === 'sakura_golden_week') {
-            skyZ = 0x22103c; skyH = 0xe879a6; sunC = 0xffc0d4; fogC = 0x3b1f4c; lanC = 0xf9a8d4; tint = [1.18, 0.82, 0.98]; dirC = 0xffb4d0;
+            const yoz = (worldId === 'zen_sanctuary');
+            if (yoz) { skyZ = 0x0d081d; skyH = 0x5c2459; sunC = 0xa898e8; fogC = 0x1a0e2e; lanC = 0xf9a8d4; tint = [0.72, 0.62, 0.94]; dirC = 0xa898e8; dirI = 0.42; hemiI = 0.22; hideVista = true; zenLm = 0.40; zenGlow = 4.2; }
+            else { skyZ = 0x22103c; skyH = 0xe879a6; sunC = 0xffc0d4; fogC = 0x3b1f4c; lanC = 0xf9a8d4; tint = [1.18, 0.82, 0.98]; dirC = 0xffb4d0; }
           } else if (hid === 'diwali_lights' || hid === 'lunar_lantern') {
             skyZ = 0x090d24; skyH = 0xa8431e; sunC = 0xffc04d; fogC = 0x1b1228; lanC = 0xffae2b; tint = [1.22, 0.86, 0.62]; dirC = 0xffa94d;
           } else if (hid === 'summer_solstice') {
@@ -3690,11 +3751,14 @@ export function initBlockbusterMaps(ctx) {
             physicalSkyMat.uniforms.uSunCol.value.setHex(sunC);
           }
           if (splatVistaUniforms && splatVistaUniforms.uTint) splatVistaUniforms.uTint.value.set(tint[0], tint[1], tint[2]);
-          scene.fog = new THREE.FogExp2(fogC, 0.0028);
+          scene.fog = new THREE.FogExp2(fogC, 0.0042);
           scene.traverse((l) => {
-            if (l && l.isDirectionalLight) { l.color.setHex(dirC); l.intensity = 1.85; }
-            if (l && l.isHemisphereLight) { l.color.setHex(skyH); l.intensity = 0.42; }
+            if (l && l.isDirectionalLight) { l.color.setHex(dirC); l.intensity = dirI; }
+            if (l && l.isHemisphereLight) { l.color.setHex(skyH); l.intensity = hemiI; }
           });
+          if (hideVista) { const _hv = scene.getObjectByName('CereWorld_Hybrid360Vista'); if (_hv) _hv.visible = false; }
+          if (zenLm > 0) { const cw = window.__cereZenCyclesWorld; if (cw && Array.isArray(cw.lightMapMats)) cw.lightMapMats.forEach((m) => { m.lightMapIntensity = zenLm; m.needsUpdate = true; }); }
+          if (zenGlow > 0) { const cw = window.__cereZenCyclesWorld; if (cw && Array.isArray(cw.glowMats)) cw.glowMats.forEach((m) => { m.emissiveIntensity = zenGlow; m.needsUpdate = true; }); }
           if (!_seasonLanternGroup) {
             _seasonLanternGroup = new THREE.Group();
             _seasonLanternGroup.name = 'CereWorld_SeasonalFestivalLanterns';
@@ -3869,10 +3933,10 @@ export function initBlockbusterMaps(ctx) {
         mountGlb(treeGlb, tx, gh(tx, tz), tz, 11.5 + (ti % 3) * 1.8, ta, root);
       }
       // Wave 26: 2-Draw-Call Real Blender GLB-Instanced Botanical Forest (240 true alpha-card oaks/sakuras/palms, ZERO primitive lollipops!)
-      const FOR_N = 240;
+      const FOR_N = (worldId === 'zen_sanctuary') ? 420 : 240;
       const fPts = [];
-      const fMinR = (worldId === 'taste_arena' || worldId === 'chat_sandbox' || worldId === 'zen_sanctuary') ? 88 : 118;
-      const fMaxR = Math.min(355, Math.max(155, playRadiusM * 0.84));
+      const fMinR = (worldId === 'zen_sanctuary') ? 30 : ((worldId === 'taste_arena' || worldId === 'chat_sandbox') ? 88 : 118);
+      const fMaxR = (worldId === 'zen_sanctuary') ? 160 : Math.min(355, Math.max(155, playRadiusM * 0.84));
       for (let fi = 0; fi < FOR_N; fi++) {
         const fa = rnd() * Math.PI * 2;
         const fr = fMinR + Math.pow(rnd(), 0.72) * (fMaxR - fMinR);
@@ -3881,7 +3945,7 @@ export function initBlockbusterMaps(ctx) {
           || (worldId === 'founders_campus' && ((fx > 145 && fz < -25) || Math.hypot(fx - 160, fz + 110) < 42 || Math.hypot(fx + 150, fz + 130) < 42))
           || (worldId === 'aethergate_frontier' && (Math.hypot(fx + 164, fz + 84) < 38 || Math.hypot(fx - 174, fz - 70) < 38 || Math.hypot(fx - 214, fz - 98) < 56))
           || (worldId === 'taste_arena' && (Math.hypot(fx - 80, fz + 58) < 36 || Math.hypot(fx + 84, fz + 62) < 38))
-          || (worldId === 'zen_sanctuary' && (Math.hypot(fx, fz + 138) < 36 || Math.hypot(fx + 10, fz + 74) < 32))
+          || (worldId === 'zen_sanctuary' && (Math.abs(fx) < 21 || Math.hypot(fx, fz) < 14 || Math.hypot(fx, fz + 138) < 12 || Math.hypot(fx + 10, fz + 74) < 8))
           || (worldId === 'chat_sandbox' && (Math.hypot(fx - 54, fz + 42) < 34 || Math.hypot(fx + 52, fz + 46) < 34));
         if (!skip) fPts.push([fx, gh(fx, fz), fz, rnd() * Math.PI * 2, 0.78 + rnd() * 0.65]);
       }
@@ -4315,7 +4379,7 @@ export function initBlockbusterMaps(ctx) {
 
   // 2) Hybrid Compiled Binary 3D Gaussian Splatting (.splat) Distant Vista Streamer + Soft-Feathered 360° Horizon (ZERO skybox seams!)
   const splatUrl = `/v1/media/files/vista_3dgs_${worldId}.splat`;
-  if (worldId !== 'sunken_catacombs') {
+  if (worldId !== 'sunken_catacombs' && worldId !== 'zen_sanctuary') {
     const vistaTex = texLoader.load(vistaUrl);
     vistaTex.colorSpace = THREE.SRGBColorSpace;
     vistaTex.wrapS = THREE.RepeatWrapping;
@@ -4655,7 +4719,7 @@ export function initBlockbusterMaps(ctx) {
       lampPosList.push([lx, ly, lz]);
     }
   });
-  if (lampPosList.length) {
+  if (lampPosList.length && worldId !== 'zen_sanctuary') {
     const lPoleInst = new THREE.InstancedMesh(lampPoleGeo, lampPostMat, lampPosList.length);
     const lGlobeInst = new THREE.InstancedMesh(lampGlobeGeo, lampGlobeMat, lampPosList.length);
     const lDm = new THREE.Object3D();
