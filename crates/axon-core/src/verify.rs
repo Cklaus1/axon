@@ -763,6 +763,8 @@ mod tests {
                 span: Span::dummy(),
             }),
             effect_row: None,
+            requires: vec![],
+            ensures: vec![],
             span: Span::dummy(),
         }
     }

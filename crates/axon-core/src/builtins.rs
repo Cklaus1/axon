@@ -3111,6 +3111,11 @@ pub const DEFERRED_ATTRS: &[&str] = &[
     // attributes here so they don't warn (W0001); the checker does the work.
     "pure",
     "total",
+    // Wave R3B (Rattle-inspired): 3-level ambient-IO / panic-freedom hierarchy and gradual dialect
+    "never_panics",
+    "unconfined",
+    "checked",
+    "verified",
     // R17 HAL attributes — substrate-only; checker enforces substrate context.
     // `@[hal]` grants the Hal capability to the fn's body (effects: `| {Hal}`).
     // `@[entry]` marks the bare-metal entry point (replaces host main/_start).

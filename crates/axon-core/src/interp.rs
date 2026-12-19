@@ -6538,6 +6538,31 @@ impl<'p> Interp<'p> {
             Some(cx) => self.bind_params_sealed(entry, &mut args, env, entry_t, cx)?,
             None => self.bind_params(entry, &mut args, env, 0),
         }
+        // Wave R3B (Rattle-inspired): snapshot entry param values for `old(p)` in `ensures`
+        // and enforce `requires` preconditions on function entry.
+        if !f.ensures.is_empty() {
+            for (p, psym) in f.params.iter().zip(params.iter()) {
+                if let Some(val) = env.get(*psym).cloned() {
+                    env.define(intern(&format!("__old_{}", p.name)), val, entry_t);
+                }
+            }
+        }
+        if !f.requires.is_empty() {
+            for (idx, req) in f.requires.iter().enumerate() {
+                if let Value::Bool(false) =
+                    contain_frame(self.eval(&req.expr, env), FrameEdge::Predicate)?
+                {
+                    let cname = req
+                        .name
+                        .as_deref()
+                        .map(|n| format!(" `{n}`"))
+                        .unwrap_or_else(|| format!(" #{idx}"));
+                    return Err(Flow::VerifyFailed(
+                        format!("requires{cname} failed on entry to `{}`", f.name).into(),
+                    ));
+                }
+            }
+        }
         args.clear();
         self.recycle_args(args);
         // Phase 5: refinement-type PRECONDITIONS. A parameter `p: T where P`
@@ -6971,6 +6996,28 @@ impl<'p> Interp<'p> {
         //    a normal Expr. Lets the user write
         //    `@[verify(value > 0 && confidence >= 0.8)]` and have it
         //    enforced at runtime — closing ROADMAP §9.5 F6.
+        if !f.ensures.is_empty() {
+            env.define(intern("result"), result.clone(), body_t);
+            for (idx, ens) in f.ensures.iter().enumerate() {
+                if let Value::Bool(false) =
+                    contain_frame(self.eval(&ens.expr, env), FrameEdge::Predicate)?
+                {
+                    let cname = ens
+                        .name
+                        .as_deref()
+                        .map(|n| format!(" `{n}`"))
+                        .unwrap_or_else(|| format!(" #{idx}"));
+                    return Err(Flow::VerifyFailed(
+                        format!(
+                            "ensures{cname} failed on return from `{}` (result = {})",
+                            f.name,
+                            value::display(&result)
+                        )
+                        .into(),
+                    ));
+                }
+            }
+        }
         if let Some(spec) = &f.verify {
             if let Value::Struct(sv) = &result {
                 let fields = &sv.fields;

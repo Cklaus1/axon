@@ -285,6 +285,24 @@ fn subst_fn(fndef: &FnDef, subst: &TypeSubst) -> FnDef {
         contained: fndef.contained.clone(),
         verify: fndef.verify.clone(),
         effect_row: fndef.effect_row.clone(),
+        requires: fndef
+            .requires
+            .iter()
+            .map(|c| crate::ast::FnContract {
+                name: c.name.clone(),
+                expr: Box::new(subst_expr(&c.expr, subst)),
+                span: c.span,
+            })
+            .collect(),
+        ensures: fndef
+            .ensures
+            .iter()
+            .map(|c| crate::ast::FnContract {
+                name: c.name.clone(),
+                expr: Box::new(subst_expr(&c.expr, subst)),
+                span: c.span,
+            })
+            .collect(),
         span: fndef.span,
     }
 }

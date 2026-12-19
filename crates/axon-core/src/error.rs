@@ -163,6 +163,10 @@ pub const E1500: &str = "E1500"; // metric must name an @[adaptive] fn
 pub const E1503: &str = "E1503"; // target/max_evals/holdout must parse as numbers
 pub const E1504: &str = "E1504"; // #[goal] fn must have zero params
 pub const E1505: &str = "E1505"; // unknown #[goal(strategy: …)] — not hill_climb|random|multistart|tournament|bayesian
+// Wave R3B — Rattle-inspired surface totality, panic-freedom & gradual dialect errors
+pub const E1620: &str = "E1620"; // @[total] fn performs ambient IO, may panic, or conflicts with @[unconfined]
+pub const E1621: &str = "E1621"; // @[never_panics] fn calls a panicking primitive (panic/assert/unwrap/expect)
+pub const E1622: &str = "E1622"; // @[verified] fn performs ambient IO without @[unconfined] or declares a vacuous `ensures { true }` contract
 pub const E1900: &str = "E1900"; // R19: integer literal out of range for its fixed-width/unsigned annotation
 
 // R42 stdlib gaps. E2200 appears in a runtime PANIC message and E2201/E2202/E2204
@@ -587,6 +591,9 @@ pub const ALL_CODES: &[(&str, &str)] = &[
     ("E2402", "a session cell is not a usable fragment — today this means it declares its own `fn main`, which collides with the one the session composes around the cell's statements"),
     ("E2403", "malformed `axon session --protocol jsonl` input frame"),
     ("E2404", "a session cell's import closure is not the one `AXON_REQUIRE_IMPORTS_DIGEST` names — the cell is refused before it executes and the session ends with exit 8; `use` the approved modules in the first cell"),
+    ("E1620", "@[total] fn performs ambient IO, may panic, or conflicts with @[unconfined]"),
+    ("E1621", "@[never_panics] fn calls a panicking primitive (panic/assert/unwrap/expect)"),
+    ("E1622", "@[verified] fn performs ambient IO without @[unconfined] or declares a vacuous `ensures { true }` contract"),
     ("W0001", "unknown attribute"),
     ("W0002", "variable shadowing"),
     ("W0003", "user fn shadows a builtin (builtin takes precedence)"),
@@ -772,7 +779,7 @@ mod tests {
             E0912, E1001, E1002, E1003, E1004, E1101, E1102, E1103, E1104, E1201, E1202, E1203,
             E1204, E1205, E1206, E1207, E1208, E1209, E1210, E1211, E1300, E1301, E1302, E1303,
             E1304, E1306, E1310, E1316, E1401, E1402, E1403, E1404, E1405, E1406, E1407, E1408,
-            E1409, E1411, E1412, E1413, E1500, E1503, E1504, E1505, E1700, E1701, E1702, E1703,
+            E1409, E1411, E1412, E1413, E1500, E1503, E1504, E1505, E1620, E1621, E1622, E1700, E1701, E1702, E1703,
             E1704, E1706, E1707, E1710, E1711, E1712, E1800, E1801, E1802, E1803, E1810, E1900,
             E2300, E2301, E2302, E2400, E2402, E2403, E2404, E2200, E2201, E2202, E2203, E2204,
             E2205, W0001, W0002, W0003, W0004, W0005, W0006, W0007, W0008, W0701, W0913, W1103,

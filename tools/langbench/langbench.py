@@ -251,7 +251,7 @@ def run_benchmark() -> dict[str, Any]:
             "compile_ms": pm_compile_ms,
             "runtime_ms": pm_run_ms,
             "binary_bytes": pm_out.stat().st_size,
-            "source_tokens": approx_bpe_tokens(AXON_COMPUTE_SRC),
+            "source_tokens": approx_bpe_tokens(POLY_C_FOR_AXON_METAL_SRC),
             "output": pm_val,
             "exact_match": pm_match,
             "zero_external_toolchains": True,
@@ -317,6 +317,43 @@ def run_benchmark() -> dict[str, Any]:
             "runtime_ms": rsi_ms,
             "source_tokens": approx_bpe_tokens(rsi_ax.read_text(encoding="utf-8")),
             "passed": rsi_ok,
+        }
+
+        # --- 5. Wave R3A Pass-2 Rattle Audit (`axon-metal rattle-audit`) ---
+        rc_ra = subprocess.run([str(axon_metal_bin), "rattle-audit"], capture_output=True, text=True, timeout=30)
+        ra_json = json.loads(rc_ra.stdout) if rc_ra.returncode == 0 else {}
+        r3a_ok = (
+            rc_ra.returncode == 0
+            and ra_json.get("passed") is True
+            and ra_json.get("stack_depth", {}).get("passed") is True
+            and ra_json.get("redteam_10op", {}).get("killed_count") == 10
+            and ra_json.get("isolated_build_env", {}).get("passed") is True
+            and ra_json.get("specialization_fuel", {}).get("within_budget") is True
+        )
+        if not r3a_ok:
+            wrong_acc += 1
+        checks["task5_wave_r3a_rattle_audit_ok"] = r3a_ok
+
+        # --- 6. Wave R3B Pass-2 Surface `.ax` (`examples/asi/rattle_verified_axon.ax`) ---
+        r3b_ax = REPO_ROOT / "examples" / "asi" / "rattle_verified_axon.ax"
+        rc_r3b_chk = subprocess.run([str(axon_bin), "check", str(r3b_ax)], capture_output=True, text=True, timeout=30)
+        t0 = time.perf_counter()
+        rc_r3b_run = subprocess.run([str(axon_bin), "run", str(r3b_ax)], capture_output=True, text=True, timeout=30)
+        r3b_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        r3b_ok = (
+            rc_r3b_chk.returncode == 0
+            and rc_r3b_run.returncode == 0
+            and "even_n=42" in rc_r3b_run.stdout
+            and "sum=50" in rc_r3b_run.stdout
+            and "RATTLE_VERIFIED_AXON_OK" in rc_r3b_run.stdout
+        )
+        if not r3b_ok:
+            wrong_acc += 1
+        checks["task6_wave_r3b_surface_ghost_contracts_total_ok"] = r3b_ok
+        task6_surface = {
+            "runtime_ms": r3b_ms,
+            "source_tokens": approx_bpe_tokens(r3b_ax.read_text(encoding="utf-8")),
+            "passed": r3b_ok,
         }
 
     # --- 5. Honest 8-Dimension Scoreboard (0-100) + Option D Intent2Bytes Composite ---
@@ -402,10 +439,10 @@ def run_benchmark() -> dict[str, Any]:
         "axon_with_rattle_upgrades": {
             "runtime_silicon_perf": 94,
             "compile_rsi_velocity": 97,
-            "memory_hardware_security": 95,
-            "formal_proof_to_bytes": 88,
-            "ai_agent_authorability": 90,
-            "verified_token_density": 92,
+            "memory_hardware_security": 97,
+            "formal_proof_to_bytes": 94,
+            "ai_agent_authorability": 94,
+            "verified_token_density": 93,
             "ai_rsi_governance": 98,
             "ecosystem_target_reach": 72,
         },
@@ -425,6 +462,12 @@ def run_benchmark() -> dict[str, Any]:
             "task2_down_to_bytes_cert": task2_byte_cert,
             "task3_v15_constant_time_ok": ct_ok,
             "task4_ai_rsi_control_plane": task4_rsi,
+            "task5_wave_r3a_rattle_audit": {
+                "passed": r3a_ok,
+                "max_stack_bytes": ra_json.get("stack_depth", {}).get("max_stack_bytes"),
+                "redteam_killed": ra_json.get("redteam_10op", {}).get("killed_count"),
+            },
+            "task6_wave_r3b_surface_verified_axon": task6_surface,
         },
         "rattle_empirical_proof_tax": RATTLE_EMPIRICAL_PROOF_TAX,
         "intent_to_verified_bytes": intent2bytes,

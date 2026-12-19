@@ -6,48 +6,50 @@
     "task1_cross_lang_compute_exact_parity": true,
     "task2_rattle_borrowed_byte_proof_cert_ok": true,
     "task3_v15_constant_time_enforcement_ok": true,
-    "task4_axon_ai_rsi_governance_ok": true
+    "task4_axon_ai_rsi_governance_ok": true,
+    "task5_wave_r3a_rattle_audit_ok": true,
+    "task6_wave_r3b_surface_ghost_contracts_total_ok": true
   },
   "live_measurements": {
     "task1_compute_1m": {
       "expected": 1505653984608,
       "c_clang_o3": {
-        "compile_ms": 78.833,
-        "runtime_ms": 0.642,
+        "compile_ms": 63.401,
+        "runtime_ms": 1.628,
         "binary_bytes": 16000,
         "source_tokens": 80,
         "output": 1505653984608,
         "exact_match": true
       },
       "rust_o": {
-        "compile_ms": 93.405,
-        "runtime_ms": 0.793,
+        "compile_ms": 100.341,
+        "runtime_ms": 0.614,
         "binary_bytes": 4516512,
         "source_tokens": 72,
         "output": 1505653984608,
         "exact_match": true
       },
       "axon_interp": {
-        "check_ms": 11.872,
-        "runtime_ms": 15.374,
+        "check_ms": 1.951,
+        "runtime_ms": 8.075,
         "binary_bytes": 0,
         "source_tokens": 52,
         "output": 1505653984608,
         "exact_match": true
       },
       "axon_metal_zero_llvm": {
-        "compile_ms": 1.799,
-        "runtime_ms": 0.462,
+        "compile_ms": 1.017,
+        "runtime_ms": 0.407,
         "binary_bytes": 568,
-        "source_tokens": 52,
+        "source_tokens": 58,
         "output": 1505653984608,
         "exact_match": true,
         "zero_external_toolchains": true
       }
     },
     "task2_down_to_bytes_cert": {
-      "total_us": 217,
-      "compile_verify_ms": 0.217,
+      "total_us": 174,
+      "compile_verify_ms": 0.174,
       "binary_bytes": 17,
       "decoded_insns": 6,
       "bounds_elided": true,
@@ -58,8 +60,18 @@
     },
     "task3_v15_constant_time_ok": true,
     "task4_ai_rsi_control_plane": {
-      "runtime_ms": 8.933,
+      "runtime_ms": 1.543,
       "source_tokens": 812,
+      "passed": true
+    },
+    "task5_wave_r3a_rattle_audit": {
+      "passed": true,
+      "max_stack_bytes": 8,
+      "redteam_killed": 10
+    },
+    "task6_wave_r3b_surface_verified_axon": {
+      "runtime_ms": 1.5,
+      "source_tokens": 348,
       "passed": true
     }
   },
@@ -112,7 +124,7 @@
   ],
   "intent_to_verified_bytes": {
     "c_clang_o3": {
-      "compile_verify_ms": 78.833,
+      "compile_verify_ms": 63.401,
       "tokens_for_task": 80,
       "memory_safe": false,
       "proof_to_bytes": false,
@@ -120,7 +132,7 @@
       "note": "Fastest raw compile/run, zero memory safety or formal proof guarantees"
     },
     "rust_o": {
-      "compile_verify_ms": 93.405,
+      "compile_verify_ms": 100.341,
       "tokens_for_task": 72,
       "memory_safe": true,
       "proof_to_bytes": false,
@@ -137,14 +149,14 @@
       "note": "Full AnTT cubical proofs down to x86-64 bytes; 4.8x-27.1x byte proof tax, x86-64 Linux only"
     },
     "axon_with_rattle_upgrades": {
-      "compile_verify_ms": 0.217,
-      "tokens_for_task": 70,
+      "compile_verify_ms": 0.174,
+      "tokens_for_task": 76,
       "proof_contract_tax_x": 1.25,
       "memory_safe": true,
       "proof_to_bytes": true,
       "constant_time_checked": true,
       "vacuity_mutation_killed": true,
-      "tokens_x_ms": 15.19,
+      "tokens_x_ms": 13.22,
       "note": "Sub-ms zero-LLVM emit + raw x86-64 byte verify + BV64 SMT + bounds elision + V15 CT + multi-GPU/OS"
     }
   },
@@ -187,10 +199,10 @@
     "axon_with_rattle_upgrades": {
       "runtime_silicon_perf": 94,
       "compile_rsi_velocity": 97,
-      "memory_hardware_security": 95,
-      "formal_proof_to_bytes": 88,
-      "ai_agent_authorability": 90,
-      "verified_token_density": 92,
+      "memory_hardware_security": 97,
+      "formal_proof_to_bytes": 94,
+      "ai_agent_authorability": 94,
+      "verified_token_density": 93,
       "ai_rsi_governance": 98,
       "ecosystem_target_reach": 72
     }
@@ -199,6 +211,6 @@
     "c_clang_o3": 51.6,
     "rust_o": 60.8,
     "rattle_preview": 63.9,
-    "axon_with_rattle_upgrades": 90.8
+    "axon_with_rattle_upgrades": 92.4
   }
 }

@@ -1169,6 +1169,43 @@ impl Parser {
         } else {
             None
         };
+        // Wave R3B (Rattle-inspired): optional contextual `requires [name] { expr }`
+        // and `ensures [name] { expr }` contract clauses before the function body.
+        let mut requires = Vec::new();
+        let mut ensures = Vec::new();
+        while let Some(Token::Ident(kw)) = self.peek() {
+            let is_req = kw == "requires";
+            let is_ens = kw == "ensures";
+            if !is_req && !is_ens {
+                break;
+            }
+            let c_start = self.current_span().start;
+            let _ = self.advance();
+            let clause_name = if matches!(self.peek(), Some(Token::Ident(_))) {
+                Some(self.expect_ident()?)
+            } else {
+                None
+            };
+            self.expect(&Token::LBrace)?;
+            let raw_expr = self.parse_expr()?;
+            self.expect(&Token::RBrace)?;
+            let c_end = self.current_span().end;
+            let expr = if is_ens {
+                rewrite_old_prophecy_expr(raw_expr)
+            } else {
+                raw_expr
+            };
+            let clause = crate::ast::FnContract {
+                name: clause_name,
+                expr: Box::new(expr),
+                span: self.sp(c_start, c_end),
+            };
+            if is_req {
+                requires.push(clause);
+            } else {
+                ensures.push(clause);
+            }
+        }
         let body = self.parse_block()?;
         let end = self.current_span().end;
         Ok(FnDef {
@@ -1183,6 +1220,8 @@ impl Parser {
             contained: None,
             verify: None,
             effect_row,
+            requires,
+            ensures,
             span: self.sp(start, end),
         })
     }
@@ -1724,10 +1763,31 @@ impl Parser {
             }));
         }
 
-        // Struct form: `type Name = { field: Type, ... }`.
+        // Struct form: `type Name = { field: Type, ..., ghost inv: <expr> }`.
         self.expect(&Token::LBrace)?;
         let mut fields = Vec::new();
+        let mut ghost_invariants: Vec<Expr> = Vec::new();
         while !self.at(&Token::RBrace) {
+            // Wave R3B (Rattle-inspired): zero-cost erased `ghost <inv_name>: <expr>` (or
+            // `ghost <inv_name>: { <expr> }`). Disambiguated from an ordinary field named
+            // `ghost: Type` by requiring an identifier immediately after `ghost`.
+            if matches!(self.peek(), Some(Token::Ident(s)) if s == "ghost")
+                && matches!(self.tokens.get(self.pos + 1), Some(Token::Ident(_)))
+            {
+                let _ = self.advance(); // consume `ghost`
+                let _inv_name = self.expect_ident()?;
+                self.expect(&Token::Colon)?;
+                let inv_expr = if self.eat(&Token::LBrace) {
+                    let e = self.parse_expr()?;
+                    self.expect(&Token::RBrace)?;
+                    e
+                } else {
+                    self.parse_expr()?
+                };
+                ghost_invariants.push(inv_expr);
+                self.eat(&Token::Comma);
+                continue;
+            }
             let fname = self.expect_ident()?;
             self.expect(&Token::Colon)?;
             let ty = self.parse_type()?;
@@ -1738,12 +1798,23 @@ impl Parser {
             self.eat(&Token::Comma);
         }
         self.expect(&Token::RBrace)?;
-        // Phase 5: an optional whole-struct refinement — `{ … } where <pred>`.
-        let refinement = if self.eat(&Token::Where) {
+        // Phase 5 + Wave R3B: combine zero-cost `ghost` struct invariants with any
+        // trailing `where <pred>` refinement via logical AND.
+        let mut refinement = if self.eat(&Token::Where) {
             Some(Box::new(self.parse_expr()?))
         } else {
             None
         };
+        for ginv in ghost_invariants.into_iter().rev() {
+            refinement = match refinement {
+                None => Some(Box::new(ginv)),
+                Some(prev) => Some(Box::new(Expr::BinOp {
+                    op: BinOp::And,
+                    left: Box::new(ginv),
+                    right: prev,
+                })),
+            };
+        }
         let end = self.current_span().end;
         Ok(Item::TypeDef(TypeDef {
             name,
@@ -3928,6 +3999,63 @@ fn letter_keyword(t: &Token) -> Option<&'static str> {
         Token::Asm => "asm",
         _ => return None,
     })
+}
+
+/// Wave R3B: rewrite `old(param)` prophecy calls inside `ensures { ... }` into
+/// `__old_<param>` identifiers so entry-value snapshots work in both checker and interp.
+fn rewrite_old_prophecy_expr(expr: Expr) -> Expr {
+    match expr {
+        Expr::Call { callee, args, tier } => {
+            if let Expr::Ident(ref cname) = *callee {
+                if cname == "old" && args.len() == 1 {
+                    if let Expr::Ident(ref pname) = args[0] {
+                        return Expr::Ident(format!("__old_{pname}"));
+                    }
+                }
+            }
+            Expr::Call {
+                callee: Box::new(rewrite_old_prophecy_expr(*callee)),
+                args: args.into_iter().map(rewrite_old_prophecy_expr).collect(),
+                tier,
+            }
+        }
+        Expr::BinOp { op, left, right } => Expr::BinOp {
+            op,
+            left: Box::new(rewrite_old_prophecy_expr(*left)),
+            right: Box::new(rewrite_old_prophecy_expr(*right)),
+        },
+        Expr::UnaryOp { op, operand } => Expr::UnaryOp {
+            op,
+            operand: Box::new(rewrite_old_prophecy_expr(*operand)),
+        },
+        Expr::FieldAccess { receiver, field } => Expr::FieldAccess {
+            receiver: Box::new(rewrite_old_prophecy_expr(*receiver)),
+            field,
+        },
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => Expr::MethodCall {
+            receiver: Box::new(rewrite_old_prophecy_expr(*receiver)),
+            method,
+            args: args.into_iter().map(rewrite_old_prophecy_expr).collect(),
+        },
+        Expr::Index { receiver, index } => Expr::Index {
+            receiver: Box::new(rewrite_old_prophecy_expr(*receiver)),
+            index: Box::new(rewrite_old_prophecy_expr(*index)),
+        },
+        Expr::Block(stmts) => Expr::Block(
+            stmts
+                .into_iter()
+                .map(|s| Stmt {
+                    expr: rewrite_old_prophecy_expr(s.expr),
+                    span: s.span,
+                })
+                .collect(),
+        ),
+        other => other,
+    }
 }
 
 #[cfg(test)]
