@@ -1591,10 +1591,10 @@ export function initBlockbusterMaps(ctx) {
     root.add(tunnelGroup);
 
     // Sculpted Motorsport Architecture GLBs (Grandstands, Pit Garages, Palms — FIA Marina Arch at z=-48 keeps Motion Frame B 100% clear!)
-    mountGlb('speedway_grandstand_3d.glb', 19, 0.1, -24, 12.5, -Math.PI / 2, root);
-    mountGlb('speedway_grandstand_3d.glb', 19, 0.1, 18, 12.5, -Math.PI / 2, root);
-    mountGlb('speedway_pit_garage_3d.glb', -19, 0.1, -18, 7.5, Math.PI / 2, root);
-    mountGlb('speedway_pit_garage_3d.glb', -19, 0.1, 16, 7.5, Math.PI / 2, root);
+    mountGlb('speedway_grandstand_3d.glb', 25.5, 0.1, -24, 12.5, -Math.PI / 2, root);
+    mountGlb('speedway_grandstand_3d.glb', 25.5, 0.1, 18, 12.5, -Math.PI / 2, root);
+    mountGlb('speedway_pit_garage_3d.glb', -22.5, 0.1, -18, 7.5, Math.PI / 2, root);
+    mountGlb('speedway_pit_garage_3d.glb', -22.5, 0.1, 16, 7.5, Math.PI / 2, root);
     // Hairpin & Pacific Bluff grandstands, bespoke marshal observation towers & FIA tire barrier stacks
     mountGlb('speedway_grandstand_3d.glb', -305, 6.8, 160, 13.0, Math.PI / 2, root);
     mountGlb('speedway_grandstand_3d.glb', 278, 11.5, -182, 12.5, -0.9, root);
@@ -1654,6 +1654,21 @@ export function initBlockbusterMaps(ctx) {
     poleInst.instanceMatrix.needsUpdate = true;
     lampInst.instanceMatrix.needsUpdate = true;
     root.add(poleInst, lampInst);
+
+    // 16 Outer Coastal Bluff Landmarks to expand spatial pop radius & silhouette
+    for (let b = 0; b < 16; b++) {
+      const ang = (b / 16) * Math.PI * 2;
+      const br = 340 + (b % 4) * 57.5;
+      const bx = Math.cos(ang) * br;
+      const bz = Math.sin(ang) * br;
+      if (bx < 180 || bz < -140) {
+        if (b % 2 === 0) {
+          mountGlb('speedway_grandstand_3d.glb', bx, Math.max(0.1, gh(bx, bz)), bz, 13.5 + (b % 3) * 1.4, ang + Math.PI / 2, root);
+        } else {
+          mountGlb('speedway_pit_garage_3d.glb', bx, Math.max(0.1, gh(bx, bz)), bz, 8.5 + (b % 2) * 1.2, ang, root);
+        }
+      }
+    }
 
     // 12 Animated Sculpted GLB AI Rival Race Cars across Pit Straight, Pacific Bluff & Hairpin!
     const rivalColors = [0x1d4ed8, 0x059669, 0xd97706, 0xe2e8f0, 0x7c3aed, 0x0ea5e9, 0xef4444, 0xfacc15, 0xec4899, 0x14b8a6, 0xf97316, 0x6366f1];
@@ -1749,10 +1764,14 @@ export function initBlockbusterMaps(ctx) {
     });
 
     zones = [
-      { id: 'sector_1_pit_straight', name: 'Sector 1: Pit Straight & Grid', center: [0, 0] },
-      { id: 'sector_2_pacific_bluff', name: 'Sector 2: Pacific Cliff S-Curves', center: [285, -165] },
-      { id: 'sector_3_coastal_tunnel', name: 'Sector 3: Coastal Rock Tunnel', center: [40, 305] },
-      { id: 'sector_4_third_hairpin', name: 'Sector 4: Tight 3rd Hairpin', center: [-275, 160] },
+      { id: 'gp_pit_straight', name: 'Grand Prix Sector 1: Pit Straight', center: [0, 0] },
+      { id: 'gp_turn_1_sweeper', name: 'Grand Prix Sector 2: Turn 1 Sweeper', center: [65, -90] },
+      { id: 'gp_pacific_bluff_crest', name: 'Grand Prix Sector 3: Pacific Bluff Crest', center: [285, -165] },
+      { id: 'gp_cliffside_s_curves', name: 'Grand Prix Sector 4: Cliffside S-Curves', center: [340, -230] },
+      { id: 'gp_coastal_rock_tunnel', name: 'Grand Prix Sector 5: Coastal Rock Tunnel', center: [40, 305] },
+      { id: 'gp_canyon_descent', name: 'Grand Prix Sector 6: Canyon Descent', center: [-120, 220] },
+      { id: 'gp_tight_3rd_hairpin', name: 'Grand Prix Sector 7: Tight 3rd Hairpin', center: [-275, 160] },
+      { id: 'gp_stadium_final_chicane', name: 'Grand Prix Sector 8: Stadium Final Chicane', center: [-85, -35] },
     ];
     activeZone = zones[0].id;
     fastTravelPoints = [
@@ -1959,11 +1978,23 @@ export function initBlockbusterMaps(ctx) {
       }
     });
 
+    // Wave 37: Expand outer harbor ring skyline & neon landmark footprints
+    for (let l = 0; l < 20; l++) {
+      const lAng = (l / 20) * Math.PI * 2;
+      const lRad = 210 + (l % 4) * 24.0;
+      const lx = Math.cos(lAng) * lRad, lz = Math.sin(lAng) * lRad;
+      mountGlb(l % 3 === 0 ? 'neon_megatower_block.glb' : 'neon_harbor_container.glb', lx, gh(lx, lz), lz, 12.5 + (l % 4) * 1.8, lAng, root);
+    }
+
     zones = [
       { id: 'zone_1_harbor_pier', name: 'District 1: Harbor Pier & Ramen Alley', center: [0, 0] },
       { id: 'zone_2_undercity_market', name: 'District 2: Undercity Rain Market', center: [-160, -140] },
       { id: 'zone_3_megatower_spine', name: 'District 3: Neon Megatower Spine', center: [160, -160] },
       { id: 'zone_4_orbital_spire', name: 'District 4: Orbital Spire Concourse', center: [0, -300] },
+      { id: 'zone_5_container_yard', name: 'District 5: East Dock Container Yard', center: [155, -155] },
+      { id: 'zone_6_clinic_district', name: 'District 6: Chrome Clinic District', center: [-95, 110] },
+      { id: 'zone_7_neon_kanban', name: 'District 7: Kanban Billboard Row', center: [210, 45] },
+      { id: 'zone_8_substation_gate', name: 'District 8: Arc Substation Gate', center: [-180, 60] },
     ];
     activeZone = zones[0].id;
     fastTravelPoints = [
@@ -2155,11 +2186,23 @@ export function initBlockbusterMaps(ctx) {
     addFastTravelSignpost(z4, 12, -252, 0xa855f7);
     registerChunk(z4, 0, -270, 420);
 
+    // Wave 37: Expand outer ring sculpted catacomb tombs & arches
+    for (let l = 0; l < 20; l++) {
+      const lAng = (l / 20) * Math.PI * 2;
+      const lRad = 190 + (l % 4) * 33.0;
+      const lx = Math.cos(lAng) * lRad, lz = Math.sin(lAng) * lRad;
+      mountGlb(l % 2 === 0 ? 'sunken_catacombs_ruin_pillar.glb' : 'sunken_catacombs_gargoyle_bust.glb', lx, gh(lx, lz), lz, 9.5 + (l % 3) * 1.4, lAng, root);
+    }
+
     zones = [
       { id: 'zone_1_upper_nave', name: 'Depth 1: Upper Nave & Torch Colonnade', center: [0, 0] },
       { id: 'zone_2_flooded_ossuary', name: 'Depth 2: Flooded Ossuary Canals', center: [-150, -120] },
       { id: 'zone_3_ember_cisterns', name: 'Depth 3: Ember Cisterns Viaduct', center: [150, -120] },
       { id: 'zone_4_abyssal_vault', name: 'Depth 4: Abyssal Vault Sanctum', center: [0, -270] },
+      { id: 'zone_5_whispering_reliquary', name: 'Depth 5: Whispering Reliquary', center: [-220, 90] },
+      { id: 'zone_6_stone_grotto', name: 'Depth 6: Sunken Stone Grotto', center: [210, 115] },
+      { id: 'zone_7_chapel_crypt', name: 'Depth 7: Bone Chapel Crypt', center: [0, 230] },
+      { id: 'zone_8_labyrinth_spiral', name: 'Depth 8: Labyrinth Spiral Stairs', center: [-240, -200] },
     ];
     activeZone = zones[0].id;
     fastTravelPoints = [
@@ -2307,11 +2350,23 @@ export function initBlockbusterMaps(ctx) {
     addFastTravelSignpost(q4, 0, -254, 0x10b981);
     registerChunk(q4, 0, -270, 420);
 
+    // Wave 37: Expand outer ring sculpted skyline & campus landmarks
+    for (let l = 0; l < 20; l++) {
+      const lAng = (l / 20) * Math.PI * 2;
+      const lRad = 380 + (l % 5) * 42.0;
+      const lx = Math.cos(lAng) * lRad, lz = Math.sin(lAng) * lRad;
+      mountGlb(l % 3 === 0 ? 'founders_campus_modular_bld.glb' : 'neon_megatower_block.glb', lx, gh(lx, lz), lz, 16.5 + (l % 4) * 2.4, lAng, root);
+    }
+
     zones = [
       { id: 'zone_1_founders_quad', name: 'Quarter 1: Founders Quad', center: [0, 0] },
       { id: 'zone_2_hardware_waterfront', name: 'Quarter 2: Hardware Waterfront', center: [160, -110] },
       { id: 'zone_3_venture_tower', name: 'Quarter 3: Venture Tower Plaza', center: [-150, -130] },
       { id: 'zone_4_underground_lab', name: 'Quarter 4: Skunkworks Lab', center: [0, -270] },
+      { id: 'zone_5_quantum_plaza', name: 'Quarter 5: Quantum Compute Plaza', center: [220, 85] },
+      { id: 'zone_6_aurora_park', name: 'Quarter 6: Aurora Civic Park', center: [-210, 120] },
+      { id: 'zone_7_east_gate', name: 'Quarter 7: East Transit Gate', center: [290, -45] },
+      { id: 'zone_8_innovation_boulevard', name: 'Quarter 8: Innovation Boulevard', center: [0, 240] },
     ];
     activeZone = zones[0].id;
     fastTravelPoints = [
@@ -2445,11 +2500,23 @@ export function initBlockbusterMaps(ctx) {
       mountGlb(i % 5 === 0 ? 'fantasy_stone_arch_3d.glb' : 'fantasy_oak_tree_3d.glb', ox, gh(ox, oz), oz, i % 5 === 0 ? 8.5 : 11.5, ang, root);
     }
 
+    // Wave 37: Expand outer ring sculpted skyline & landmark footprints
+    for (let l = 0; l < 20; l++) {
+      const lAng = (l / 20) * Math.PI * 2;
+      const lRad = 380 + (l % 5) * 52.5;
+      const lx = Math.cos(lAng) * lRad, lz = Math.sin(lAng) * lRad;
+      mountGlb(l % 3 === 0 ? 'fantasy_stone_arch_3d.glb' : 'fantasy_oak_tree_3d.glb', lx, gh(lx, lz), lz, 14.5 + (l % 4) * 1.8, lAng, root);
+    }
+
     zones = [
       { id: 'zone_1_aethergate_valley', name: 'Zone 1: Aethergate Valley', center: [0, 0] },
       { id: 'zone_2_sunken_cisterns', name: 'Zone 2: The Sunken Cisterns', center: [-190, -85] },
       { id: 'zone_3_ashen_ridge', name: 'Zone 3: Ashen Highland Ridge', center: [190, 75] },
       { id: 'zone_4_highgate_citadel', name: 'Zone 4: Highgate Citadel', center: [155, -115] },
+      { id: 'zone_5_lamplighter_row', name: 'Zone 5: Lamplighter Row Bazaar', center: [-115, 105] },
+      { id: 'zone_6_riverwatch_wharf', name: 'Zone 6: Riverwatch Wharf', center: [170, 95] },
+      { id: 'zone_7_pine_ridgeline', name: 'Zone 7: Pine Ridgeline Camp', center: [-240, -160] },
+      { id: 'zone_8_moonlit_steppe', name: 'Zone 8: Moonlit Steppe Outpost', center: [210, -210] },
     ];
     activeZone = zones[0].id;
     fastTravelPoints = [
@@ -3127,7 +3194,7 @@ export function initBlockbusterMaps(ctx) {
   // WAVE 3B: MULTI-LAYER ATMOSPHERIC VFX, PAVED SPLINE NETWORKS & BIOME CRAFT
   // =========================================================================
   const addVfxLayer = (name, count, colorHex, size, cx, cy, cz, rx, ry, rz, driftY, swirl) => {
-    const n = Math.round(count * 1.8);
+    const n = Math.round(count * 2.6);
     const geo = new THREE.BufferGeometry();
     const pos = new Float32Array(n * 3);
     for (let i = 0; i < n; i++) {
@@ -3767,7 +3834,7 @@ export function initBlockbusterMaps(ctx) {
           } else if (hid === 'diwali_lights' || hid === 'lunar_lantern') {
             skyZ = 0x090d24; skyH = 0xa8431e; sunC = 0xffc04d; fogC = 0x1b1228; lanC = 0xffae2b; tint = [1.22, 0.86, 0.62]; dirC = 0xffa94d; dirI = 0.58; hemiI = 0.26;
           } else if (hid === 'summer_solstice') {
-            skyZ = 0x121c52; skyH = 0xf97316; sunC = 0xffe484; fogC = 0x3d1e24; lanC = 0xfde047; tint = [1.20, 0.90, 0.68]; dirC = 0xffb74d;
+            skyZ = 0x121c52; skyH = 0xf97316; sunC = 0xffe484; fogC = 0x3d1e24; lanC = 0xfde047; tint = [1.20, 0.90, 0.68]; dirC = 0xffb74d; dirI = 0.72; hemiI = 0.30;
           } else if (hid === 'harvest_haunt') {
             skyZ = 0x140b24; skyH = 0x7c2d12; sunC = 0xff6b2b; fogC = 0x1e1026; lanC = 0xff7b29; tint = [1.15, 0.75, 0.60]; dirC = 0xff7b29; dirI = 0.58; hemiI = 0.26;
           }
@@ -4255,7 +4322,7 @@ export function initBlockbusterMaps(ctx) {
   // 4) GPU-Instanced Living Animated VAT Ambient Crowds across ALL 8 WORLDS (2-part articulated torso+head, 0 vatCrowdCount=0!)
   let vatCrowdCount = 0;
   {
-    const CROWD_N = (worldId === 'taste_arena') ? 160 : 64;
+    const CROWD_N = (worldId === 'taste_arena') ? 280 : ((worldId === 'sunset_speedway') ? 240 : ((worldId === 'neon_harbor' || worldId === 'aethergate_frontier' || worldId === 'founders_campus') ? 192 : 128));
     const crowdScale = (worldId === 'taste_arena') ? 1.35 : 1.0;
     const torsoGeo = new THREE.CylinderGeometry(0.22, 0.30, 1.18, 8);
     const headGeo = new THREE.SphereGeometry(0.20, 8, 8);
@@ -4291,8 +4358,8 @@ export function initBlockbusterMaps(ctx) {
       } else if (worldId === 'sunset_speedway') {
         const row = i % 4;
         const idx = Math.floor(i / 4);
-        cx = 16.5 + row * 1.4;
-        cz = -32 + idx * 4.0;
+        cx = 22.0 + row * 1.4;
+        cz = -42 + idx * 1.6;
         cy = 2.4 + row * 1.15;
         rot = -Math.PI / 2;
       } else {
