@@ -279,6 +279,9 @@ fn source_unit_to_poly(
         SourceUnit::TypeScript { name, source } => {
             Ok(axon_polyglot::parse_typescript(&name, &source)?)
         }
+        SourceUnit::Axon { name, source } => {
+            Ok(axon_polyglot::parse_axon_to_poly_module(&name, &source)?)
+        }
         SourceUnit::C { name, source } => {
             Ok(axon_polyglot::parse_c_to_poly_module(
                 &name,
