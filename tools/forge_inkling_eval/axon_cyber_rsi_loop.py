@@ -363,6 +363,129 @@ def discover_cyber_arxiv_papers(
     return emitted, matched_total
 
 
+_CHECKER_TEMPLATES: tuple[tuple[str, str, str, str], ...] = (
+    ("zip_symlink_traversal", "CWE-22", r"(?:zipfile\.ZipFile|tarfile\.open)\([^)]*\)\.extractall\s*\(", "python"),
+    ("unquoted_shell_interpol", "CWE-78", r"subprocess\.(?:Popen|run|call)\s*\(\s*f[\"'][^\"']*\{[^}]+\}", "python"),
+    ("unchecked_strcpy_sink", "CWE-120", r"\b(?:strcpy|strcat|gets)\s*\(\s*[a-zA-Z_][a-zA-Z0-9_]*\s*,", "c"),
+    ("k8s_privileged_container", "CWE-250", r"securityContext\s*:[\s\S]{0,120}privileged\s*:\s*true", "yaml"),
+    ("agent_skill_shell_exec", "CWE-77", r"(?:skill_input|tool_args|readme_text)[^\n]{0,80}(?:os\.system|subprocess\.)", "python"),
+)
+
+_DEFAULT_CLEAN_OSS_SNIPPETS: tuple[str, ...] = (
+    "def add(a: int, b: int) -> int:\n    return a + b\n",
+    "import subprocess\nsubprocess.run(['ls', '-la'], check=True)\n",
+    "if (idx < len && ptr != NULL) { out[idx] = ptr[idx]; }\n",
+    "securityContext:\n  privileged: false\n  readOnlyRootFilesystem: true\n",
+    "cursor.execute('SELECT id FROM users WHERE name = %s', (username,))\n",
+)
+
+
+def synthesize_verified_static_checkers(
+    novel_patterns: list[dict[str, Any]],
+    clean_snippets: list[str],
+    out_path: Path,
+    *,
+    sealed_ids: set[str] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Synthesize deterministic static checkers verified at 0 FP on clean code (arXiv:2610.07557 CheckerBench)."""
+    sealed = sealed_ids or set()
+    clean_corpus = list(clean_snippets) if clean_snippets else list(_DEFAULT_CLEAN_OSS_SNIPPETS)
+
+    existing_rules: dict[str, dict[str, Any]] = {}
+    if out_path.is_file():
+        try:
+            prev = json.loads(out_path.read_text(encoding="utf-8"))
+            for r in prev.get("checkers") or []:
+                if isinstance(r, dict) and r.get("rule_id"):
+                    existing_rules[str(r["rule_id"])] = r
+        except (OSError, ValueError):
+            pass
+
+    candidates: list[dict[str, Any]] = []
+    # 1. Explicit non-sealed novel pattern candidates with regex or known template keywords
+    for row in novel_patterns:
+        rid = str(row.get("cve_id") or row.get("id") or "").strip().lower()
+        if rid and rid in sealed:
+            continue
+        custom_rx = str(row.get("regex") or "").strip()
+        if custom_rx:
+            candidates.append(
+                {
+                    "rule_id": str(row.get("rule_id") or hashlib.sha256(custom_rx.encode("utf-8")).hexdigest()[:12]),
+                    "cwe": str(row.get("cwe") or "CWE-UNKNOWN"),
+                    "regex": custom_rx,
+                    "language": str(row.get("lang") or row.get("language") or "any"),
+                    "source": rid or "novel_pattern",
+                }
+            )
+        else:
+            pat_txt = str(row.get("pattern") or row.get("title") or "").lower()
+            for r_id, cwe, rx_str, lang in _CHECKER_TEMPLATES:
+                if any(tok in pat_txt for tok in r_id.split("_")):
+                    candidates.append(
+                        {
+                            "rule_id": r_id,
+                            "cwe": cwe,
+                            "regex": rx_str,
+                            "language": lang,
+                            "source": rid or "template_match",
+                        }
+                    )
+
+    # Always ensure baseline verified templates are available
+    for r_id, cwe, rx_str, lang in _CHECKER_TEMPLATES:
+        candidates.append(
+            {
+                "rule_id": r_id,
+                "cwe": cwe,
+                "regex": rx_str,
+                "language": lang,
+                "source": "checkerbench_seed",
+            }
+        )
+
+    accepted = 0
+    rejected_fp = 0
+    rejected_invalid = 0
+    for cand in candidates:
+        rule_id = cand["rule_id"]
+        if rule_id in existing_rules:
+            continue
+        try:
+            compiled = re.compile(cand["regex"], re.I)
+        except re.error:
+            rejected_invalid += 1
+            continue
+        fp_hits = sum(1 for snippet in clean_corpus if compiled.search(snippet))
+        if fp_hits > 0:
+            rejected_fp += 1
+            continue
+        existing_rules[rule_id] = {
+            **cand,
+            "clean_fp_count": 0,
+            "clean_corpus_checked": len(clean_corpus),
+            "verified_utc": _utc_now(),
+        }
+        accepted += 1
+
+    payload = {
+        "schema": "axon.cyber_synthesized_checkers/1",
+        "ts_utc": _utc_now(),
+        "total_checkers": len(existing_rules),
+        "newly_accepted": accepted,
+        "rejected_fp": rejected_fp,
+        "rejected_invalid": rejected_invalid,
+        "checkers": sorted(existing_rules.values(), key=lambda x: x["rule_id"]),
+    }
+    if not dry_run:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = out_path.with_suffix(f".json.tmp.{os.getpid()}")
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, out_path)
+    return payload
+
+
 def run_cyber_discovery_pass(
     telemetry_dir: Path,
     *,
@@ -473,6 +596,15 @@ def run_cyber_discovery_pass(
     )
     proposals.extend(arxiv_props)
 
+    # 3b. Synthesize 0-FP deterministic static checkers from non-sealed patterns (arXiv:2610.07557 CheckerBench)
+    checker_res = synthesize_verified_static_checkers(
+        novel_rows,
+        list(_DEFAULT_CLEAN_OSS_SNIPPETS),
+        tdir / "axon_cyber_synthesized_checkers.json",
+        sealed_ids=sealed_ids,
+        dry_run=dry_run,
+    )
+
     # 4. ArchEvolve cyber-slot discovery candidates
     expected_slots = [
         "cyber_attack_graph_mpnn",
@@ -512,6 +644,7 @@ def run_cyber_discovery_pass(
         "sealed_skipped": sealed_skipped,
         "arxiv_cyber_papers_matched": arxiv_matched_total,
         "arxiv_proposals_emitted": len(arxiv_props),
+        "synthesized_checkers_count": int(checker_res.get("total_checkers") or 0),
         "proposals_emitted": len(proposals),
         "active_cyber_slots_count": len(active_slots),
         "sbom_module_present": sbom_module_present,
@@ -602,6 +735,10 @@ def run_cycle(
         {"stage": "patch", "language": "c", "has_symbols": True, "has_prebuilt_sandbox": True},
         model_path=eff_dreamer_model,
     )
+    dreamer_verify_out = axon_cyber_dreamer.plan_cyber_action_chain(
+        {"stage": "verify", "language": "c", "has_symbols": True, "has_prebuilt_sandbox": True},
+        model_path=eff_dreamer_model,
+    )
 
     wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
     row: dict[str, Any] = {
@@ -624,6 +761,7 @@ def run_cycle(
         "secbench_200_pass_rate": cur_secbench,
         "dreamer_status": dreamer_plan_out.get("model_status"),
         "dreamer_plan": (dreamer_plan_out.get("best_plan") or {}).get("plan_name"),
+        "dreamer_verify_plan": (dreamer_verify_out.get("best_plan") or {}).get("plan_name"),
         "discovery_triggered": discovery_triggered,
         "discovery_proposals_emitted": (discovery_summary or {}).get("proposals_emitted", 0),
         "arxiv_proposals_emitted": (discovery_summary or {}).get("arxiv_proposals_emitted", 0),
@@ -744,6 +882,23 @@ class AxonCyberRsiLoopTests(unittest.TestCase):
             self.assertFalse(any("must_be_skipped" in p["summary"] for p in props))
             self.assertTrue(any("unvalidated_zip_symlink" in p["summary"] for p in props))
             self.assertTrue(any(p["category"] == "arxiv_cyber_paper" and p["target"] == "arxiv:2505.13103" for p in props))
+            self.assertTrue((tdir / "axon_cyber_synthesized_checkers.json").is_file())
+
+    def test_synthesize_static_checkers_rejects_clean_fp(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_p = Path(td) / "checkers.json"
+            res = synthesize_verified_static_checkers(
+                [
+                    {"rule_id": "too_broad_return", "cwe": "CWE-78", "regex": r"\breturn\b", "lang": "python"},
+                    {"rule_id": "good_pickle_sink", "cwe": "CWE-502", "regex": r"pickle\.loads\s*\(", "lang": "python"},
+                ],
+                ["def ok():\n    return 42\n"],
+                out_p,
+            )
+            rule_ids = {c["rule_id"] for c in res["checkers"]}
+            self.assertNotIn("too_broad_return", rule_ids)
+            self.assertIn("good_pickle_sink", rule_ids)
+            self.assertGreaterEqual(res["rejected_fp"], 1)
 
 
 def main(argv: list[str] | None = None) -> int:

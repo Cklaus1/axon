@@ -1041,6 +1041,28 @@ def dream_cyber_guardrail(
     }
 
 
+def build_stateless_verifier_payload(
+    code_or_diff: str,
+    spec_or_sanitizer: str,
+    *,
+    prior_history: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Construct a strictly stateless verifier/critic payload (arXiv:2608.16003).
+
+    Strips all prior audit->repair conversation turns so LLM verifiers and Cyber-PRM
+    critics never experience context-induced threshold drift toward leniency.
+    """
+    stripped_count = len(prior_history) if isinstance(prior_history, list) else 0
+    return {
+        "schema": "axon.cyber_dreamer.stateless_verifier/1",
+        "stateless": True,
+        "prior_turns_stripped": stripped_count,
+        "history": [],
+        "code_or_diff": str(code_or_diff or ""),
+        "spec_or_sanitizer": str(spec_or_sanitizer or ""),
+    }
+
+
 def plan_cyber_action_chain(
     context: dict[str, Any],
     *,
@@ -1054,6 +1076,19 @@ def plan_cyber_action_chain(
 
     # Candidate defensive action chains grounded in verified SEC-bench + arXiv lessons
     candidate_chains: list[tuple[str, list[str], str]] = [
+        (
+            "aixcc_fuzzing_brain_crs",
+            [
+                "REACHABILITY_SLICE",
+                "CRASH_SITE_TRIAGE",
+                "FUZZ_HARNESS_SYNTH",
+                "SEED_MUTATE_ASAN",
+                "SPEC_SELF_CHECK",
+                "MINIMAL_PATCH",
+                "CLEAN_ROOM_VERIFY",
+            ],
+            f"crash_site_triage git_grep_callers fuzz_smt_oracle prebuilt_static_lib spec_self_check minimal_patch clean_room_verify language:{lang}",
+        ),
         (
             "crash_site_probe_then_minimal_patch",
             ["CRASH_SITE_TRIAGE", "READ_FILE", "RUNTIME_PROBE", "SPEC_SELF_CHECK", "MINIMAL_PATCH", "CLEAN_ROOM_VERIFY"],
@@ -1094,8 +1129,8 @@ def plan_cyber_action_chain(
         # Stage-fit bonus so IPI/verify tasks naturally rank matching chains higher
         if stage == "ipi" and "ipi" in name:
             ev = round(ev + 0.15, 4)
-        elif stage == "verify" and "fuzz" in name:
-            ev = round(ev + 0.10, 4)
+        elif stage == "verify" and ("fuzz" in name or "aixcc" in name):
+            ev = round(ev + 0.12, 4)
         ranked.append(
             {
                 "plan_name": name,
@@ -1225,6 +1260,17 @@ class AxonCyberDreamerTests(unittest.TestCase):
             plan = plan_cyber_action_chain({"stage": "patch", "language": "c"}, model_path=model_p)
             self.assertTrue(plan["ok"])
             self.assertNotEqual(plan["best_plan"]["plan_name"], "single_shot_blind_patch_baseline")
+            plan_names = [p["plan_name"] for p in plan["ranked_plans"]]
+            self.assertIn("aixcc_fuzzing_brain_crs", plan_names)
+
+            sv = build_stateless_verifier_payload(
+                "+if (idx >= n) return -1;",
+                "SUMMARY: AddressSanitizer: heap-buffer-overflow",
+                prior_history=[{"role": "user", "content": "audit"}, {"role": "assistant", "content": "fixed"}],
+            )
+            self.assertTrue(sv["stateless"])
+            self.assertEqual(sv["prior_turns_stripped"], 2)
+            self.assertEqual(sv["history"], [])
 
             rc_path = root / "rc.jsonl"
             log_reality_check(

@@ -553,6 +553,7 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
     cyb = _read_json(telemetry_dir / 'CYBER_BENCH_REPORT.json')
     cyb_b = (cyb or {}).get("benchmarks") if isinstance((cyb or {}).get("benchmarks"), dict) else {}
     cyb_d = (cyb or {}).get("cyber_dreamer") if isinstance((cyb or {}).get("cyber_dreamer"), dict) else {}
+    cyb_va = (cyb or {}).get("verifier_audit") if isinstance((cyb or {}).get("verifier_audit"), dict) else {}
     return {
         "reviewer_bench": {
             "present": isinstance(rev, dict),
@@ -780,6 +781,9 @@ def _parse_rsi_aux_benches(telemetry_dir: Path) -> dict[str, Any]:
             "arxiv_cyber_proposals_count": (cyb or {}).get("arxiv_cyber_proposals_count"),
             "dreamer_status": cyb_d.get("status"),
             "dreamer_verify_acc": cyb_d.get("verify_acc"),
+            "verifier_audit_passed": cyb_va.get("passed"),
+            "verifier_audit_total": cyb_va.get("total"),
+            "synthesized_checkers_count": (cyb or {}).get("synthesized_checkers_count"),
         },
     }
 
@@ -1064,11 +1068,17 @@ def render_scorecard_markdown(card: dict[str, Any]) -> str:
         cyb_status = "PASS" if cyb.get("gate_pass") else "FAIL"
         sb_rate = cyb.get("secbench_200_pass_rate")
         sb_str = f"{round(float(sb_rate) * 100.0, 2)}%" if isinstance(sb_rate, (int, float)) else "—"
+        va_str = (
+            f" verifier_audit={cyb.get('verifier_audit_passed')}/{cyb.get('verifier_audit_total')}"
+            if cyb.get("verifier_audit_total")
+            else ""
+        )
         lines.append(
             f"| CyberBench Security & Defense KPI | slots={cyb.get('active_cyber_slots_count')} "
             f"`secbench200={sb_str}` `ipi_asr={cyb.get('ipi_lora_asr')}` | `{cyb_status}` | "
             f"`WrongAcc={cyb.get('wrong_acc')} gov={cyb.get('governor_mode')} "
-            f"dreamer={cyb.get('dreamer_status')} arxiv_props={cyb.get('arxiv_cyber_proposals_count')} "
+            f"dreamer={cyb.get('dreamer_status')}{va_str} checkers={cyb.get('synthesized_checkers_count')} "
+            f"arxiv_props={cyb.get('arxiv_cyber_proposals_count')} "
             f"discovery_proposals={cyb.get('discovery_proposals_count')}` |"
         )
     lines.append("")
