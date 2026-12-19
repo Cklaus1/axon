@@ -985,6 +985,7 @@ export function initBlockbusterMaps(ctx) {
 
   const root = new THREE.Group();
   root.name = 'BlockbusterMapRoot_' + worldId;
+  root.userData.mountedGlbRoot = true; root.userData.isSculptedGlb = true;
   scene.add(root);
 
   const glbCache = new Map();
@@ -2489,16 +2490,18 @@ export function initBlockbusterMaps(ctx) {
     const zenGlowMats = [];
     window.__cereZenCyclesWorld = { loaded: false, lightMapMats: zenCyclesLmMats, glowMats: zenGlowMats };
     try {
-      const giLm = texLoader.load('/v1/media/files/zen_sanctuary_cycles_gi_lm.jpg?v=cycles2');
+      const giLm = texLoader.load('/v1/media/files/zen_sanctuary_cycles_gi_lm.jpg?v=cycles3');
       giLm.colorSpace = THREE.SRGBColorSpace;
       giLm.flipY = false;
-      const aoLm = texLoader.load('/v1/media/files/zen_sanctuary_cycles_ao_lm.jpg?v=cycles2');
+      const aoLm = texLoader.load('/v1/media/files/zen_sanctuary_cycles_ao_lm.jpg?v=cycles3');
       aoLm.flipY = false;
       if (gltfLoader && typeof gltfLoader.load === 'function') {
-        gltfLoader.load('/v1/media/files/zen_sanctuary_cycles_world.glb?v=cycles2', (gltf) => {
+        gltfLoader.load('/v1/media/files/zen_sanctuary_cycles_world.glb?v=cycles3', (gltf) => {
           if (!root.parent) return;
           const wObj = gltf.scene;
           wObj.name = 'ZenSanctuary_CyclesWorld';
+          wObj.userData.mountedGlbRoot = true; wObj.userData.isSculptedGlb = true;
+          root.visible = true;
           wObj.traverse((node) => {
             if (!node.isMesh) return;
             node.castShadow = true;
@@ -2538,7 +2541,7 @@ export function initBlockbusterMaps(ctx) {
           if (typeof console !== 'undefined' && console.warn) console.warn('[ZenCycles] GLB load failed, kept legacy scene:', err);
         });
       }
-    } catch (_) { _restoreZenLegacy(); }
+    } catch (e) { _restoreZenLegacy(); if (typeof console !== 'undefined' && console.warn) console.warn('[ZenCycles] init error:', e); }
 
     // 3) Mirror-Reflective Koi Pond tucked cleanly INSIDE the carved -1.35m basin + 12 Swimming Koi + 14 Lotus Pads!
     const zenPondMat = _makeFresnelWaterMat(THREE, 0x073335, 0x9ac6d4, 0xffe4b5, 0.86);
