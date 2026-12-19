@@ -6540,7 +6540,7 @@ impl<'p> Interp<'p> {
         }
         // Wave R3B (Rattle-inspired): snapshot entry param values for `old(p)` in `ensures`
         // and enforce `requires` preconditions on function entry.
-        if !f.ensures.is_empty() {
+        if !f.ensures.is_empty() && !self.discharged.ensures_proven(&f.name) {
             for (p, psym) in f.params.iter().zip(params.iter()) {
                 if let Some(val) = env.get(*psym).cloned() {
                     env.define(intern(&format!("__old_{}", p.name)), val, entry_t);
@@ -6996,7 +6996,7 @@ impl<'p> Interp<'p> {
         //    a normal Expr. Lets the user write
         //    `@[verify(value > 0 && confidence >= 0.8)]` and have it
         //    enforced at runtime — closing ROADMAP §9.5 F6.
-        if !f.ensures.is_empty() {
+        if !f.ensures.is_empty() && !self.discharged.ensures_proven(&f.name) {
             env.define(intern("result"), result.clone(), body_t);
             for (idx, ens) in f.ensures.iter().enumerate() {
                 if let Value::Bool(false) =
