@@ -5275,6 +5275,14 @@ impl<'a> FnCompiler<'a> {
                 alpha: Option<String>,
                 is_mul: bool,
             },
+            /// Wave B1: `out[i] = a[i] * b[i] + c[i]` (or `c[i] + a[i] * b[i]`)
+            /// lowered to 16-wide AVX-512F / 4-wide AVX2 fused `vfmadd231pd`.
+            Fma3F64 {
+                out: String,
+                a: String,
+                b: String,
+                c: String,
+            },
             ReluClampF64 {
                 out: String,
                 src: String,
@@ -5590,7 +5598,43 @@ impl<'a> FnCompiler<'a> {
                                 None
                             }
                         };
-                        match_daxpy(lhs, rhs).or_else(|| match_daxpy(rhs, lhs))
+                        // Match 3-array FMA3: `a[i] * b[i] + c[i]` or `c[i] + a[i] * b[i]`
+                        let match_fma3 = |mul_side: &Expr, add_side: &Expr| -> Option<VecPattern> {
+                            let c = match_idx(add_side)?;
+                            let Expr::BinOp {
+                                op: BinOp::Mul,
+                                lhs: ml,
+                                rhs: mr,
+                            } = mul_side
+                            else {
+                                return None;
+                            };
+                            let (a, b) = (match_idx(ml)?, match_idx(mr)?);
+                            let ok = matches!(
+                                self.locals.get(&a),
+                                Some(&(LocalLoc::Reg(_), PolyType::PtrF64))
+                            ) && matches!(
+                                self.locals.get(&b),
+                                Some(&(LocalLoc::Reg(_), PolyType::PtrF64))
+                            ) && matches!(
+                                self.locals.get(&c),
+                                Some(&(LocalLoc::Reg(_), PolyType::PtrF64))
+                            );
+                            if ok && out != var && a != var && b != var && c != var {
+                                Some(VecPattern::Fma3F64 {
+                                    out: out.clone(),
+                                    a,
+                                    b,
+                                    c,
+                                })
+                            } else {
+                                None
+                            }
+                        };
+                        match_daxpy(lhs, rhs)
+                            .or_else(|| match_daxpy(rhs, lhs))
+                            .or_else(|| match_fma3(lhs, rhs))
+                            .or_else(|| match_fma3(rhs, lhs))
                     } else {
                         None
                     }
@@ -6658,6 +6702,117 @@ impl<'a> FnCompiler<'a> {
                 } else {
                     self.asm.addsd_xmm(0, 1);
                 }
+                self.asm.store_indexed_f64(rout, idx_reg, 0);
+                self.asm.add_r64_imm32(idx_reg, 1);
+                self.asm.sub_r64_imm32(Reg64::Rdi, 1);
+                let jnz_tail = self.asm.jcc_rel32_placeholder(0x85);
+                self.asm.patch_rel32(jnz_tail, tail_head);
+
+                let done_pos = self.asm.pos();
+                self.asm.patch_rel32(jge_done, done_pos);
+                self.asm.patch_rel32(jz_done, done_pos);
+            }
+            VecPattern::Fma3F64 { out, a, b, c } => {
+                let (LocalLoc::Reg(rout), _) = self.locals[&out] else {
+                    unreachable!()
+                };
+                let (LocalLoc::Reg(ra), _) = self.locals[&a] else {
+                    unreachable!()
+                };
+                let (LocalLoc::Reg(rb), _) = self.locals[&b] else {
+                    unreachable!()
+                };
+                let (LocalLoc::Reg(rc), _) = self.locals[&c] else {
+                    unreachable!()
+                };
+
+                let use_zmm = avx512f_supported();
+                let alias_width: i32 = if use_zmm { 128 } else { 32 };
+                // Unconditional runtime aliasing guard against all 3 inputs `a, b, c`.
+                let mut alias_fallback_patches = Vec::new();
+                for &src in &[ra, rb, rc] {
+                    if src != rout {
+                        self.asm.mov_r64_r64(Reg64::Rax, rout);
+                        self.asm.sub_r64_r64(Reg64::Rax, src);
+                        self.asm.test_r64_r64(Reg64::Rax, Reg64::Rax);
+                        let jz_exact = self.asm.jcc_rel32_placeholder(0x84);
+                        self.asm.cmp_r64_imm32(Reg64::Rax, alias_width);
+                        alias_fallback_patches.push(self.asm.jcc_rel32_placeholder(0x82));
+                        let ok_pos = self.asm.pos();
+                        self.asm.patch_rel32(jz_exact, ok_pos);
+                    }
+                }
+
+                if use_zmm {
+                    // AVX-512F 2x-unrolled 16-wide ZMM FMA3 (`out[i] = a[i] * b[i] + c[i]`)
+                    self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                    self.asm.shift_r64_imm8(5, Reg64::Rcx, 4); // shr rcx, 4 (16 f64/iter)
+                    self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                    let jz_rem8 = self.asm.jcc_rel32_placeholder(0x84);
+
+                    self.asm.align_to(32);
+                    let vec16_head = self.asm.pos();
+                    for chunk in 0..2i8 {
+                        self.asm.vmovupd_zmm_load_indexed_disp64(0, ra, idx_reg, chunk);
+                        self.asm.vmovupd_zmm_load_indexed_disp64(1, rb, idx_reg, chunk);
+                        self.asm.vmovupd_zmm_load_indexed_disp64(2, rc, idx_reg, chunk);
+                        self.asm.vfmadd231pd_zmm(2, 0, 1);
+                        self.asm.vmovupd_zmm_store_indexed_disp64(rout, idx_reg, 2, chunk);
+                    }
+                    self.asm.add_r64_imm32(idx_reg, 16);
+                    self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                    let jnz_vec16 = self.asm.jcc_rel32_placeholder(0x85);
+                    self.asm.patch_rel32(jnz_vec16, vec16_head);
+
+                    let rem8_pos = self.asm.pos();
+                    self.asm.patch_rel32(jz_rem8, rem8_pos);
+                    self.asm.test_r64_imm32(Reg64::Rdi, 8);
+                    let jz_tail = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.vmovupd_zmm_load_indexed_disp64(0, ra, idx_reg, 0);
+                    self.asm.vmovupd_zmm_load_indexed_disp64(1, rb, idx_reg, 0);
+                    self.asm.vmovupd_zmm_load_indexed_disp64(2, rc, idx_reg, 0);
+                    self.asm.vfmadd231pd_zmm(2, 0, 1);
+                    self.asm.vmovupd_zmm_store_indexed_disp64(rout, idx_reg, 2, 0);
+                    self.asm.add_r64_imm32(idx_reg, 8);
+
+                    let tail_pos = self.asm.pos();
+                    self.asm.patch_rel32(jz_tail, tail_pos);
+                    self.asm.vzeroupper();
+                    self.asm.alu_r64_imm32(4, Reg64::Rdi, 7); // and rdi, 7
+                } else {
+                    self.asm.mov_r64_r64(Reg64::Rcx, Reg64::Rdi);
+                    self.asm.shift_r64_imm8(5, Reg64::Rcx, 2); // shr rcx, 2 (4 f64/iter)
+                    self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                    let jz_tail = self.asm.jcc_rel32_placeholder(0x84);
+
+                    let vec_head = self.asm.pos();
+                    self.asm.vmovupd_load_indexed(0, ra, idx_reg);
+                    self.asm.vmovupd_load_indexed(1, rb, idx_reg);
+                    self.asm.vmovupd_load_indexed(2, rc, idx_reg);
+                    self.asm.vfmadd231pd_ymm(2, 0, 1);
+                    self.asm.vmovupd_store_indexed(rout, idx_reg, 2);
+                    self.asm.add_r64_imm32(idx_reg, 4);
+                    self.asm.sub_r64_imm32(Reg64::Rcx, 1);
+                    let jnz_vec = self.asm.jcc_rel32_placeholder(0x85);
+                    self.asm.patch_rel32(jnz_vec, vec_head);
+                    self.asm.vzeroupper();
+
+                    let tail_pos = self.asm.pos();
+                    self.asm.patch_rel32(jz_tail, tail_pos);
+                    self.asm.alu_r64_imm32(4, Reg64::Rdi, 3); // and rdi, 3
+                }
+                let jz_done = self.asm.jcc_rel32_placeholder(0x84);
+
+                let scalar_entry = self.asm.pos();
+                for p in alias_fallback_patches {
+                    self.asm.patch_rel32(p, scalar_entry);
+                }
+                let tail_head = self.asm.pos();
+                self.asm.load_indexed_f64(0, ra, idx_reg);
+                self.asm.load_indexed_f64(1, rb, idx_reg);
+                self.asm.load_indexed_f64(2, rc, idx_reg);
+                self.asm.mulsd_xmm(0, 1);
+                self.asm.addsd_xmm(0, 2);
                 self.asm.store_indexed_f64(rout, idx_reg, 0);
                 self.asm.add_r64_imm32(idx_reg, 1);
                 self.asm.sub_r64_imm32(Reg64::Rdi, 1);

@@ -261,6 +261,17 @@ fn tokenize(src: &str) -> Result<Vec<Tok>> {
     Ok(out)
 }
 
+/// Wave B1 (Option A): Per-function static slice bounds-elision audit report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AxonBoundsReport {
+    pub fn_name: String,
+    pub slice_params: Vec<String>,
+    pub loops_checked: usize,
+    pub bounds_elided_loops: usize,
+    pub guarded_loops: usize,
+    pub proved_facts: Vec<String>,
+}
+
 struct AxonParser {
     toks: Vec<Tok>,
     pos: usize,
@@ -268,6 +279,8 @@ struct AxonParser {
     struct_fields: std::collections::HashMap<String, Vec<(String, PolyType)>>,
     sroa_locals: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
     sroa_seq: usize,
+    slice_len_vars: std::collections::HashMap<String, String>,
+    bounds_reports: Vec<AxonBoundsReport>,
 }
 
 impl AxonParser {
@@ -279,6 +292,8 @@ impl AxonParser {
             struct_fields: std::collections::HashMap::new(),
             sroa_locals: std::collections::HashMap::new(),
             sroa_seq: 0,
+            slice_len_vars: std::collections::HashMap::new(),
+            bounds_reports: Vec::new(),
         }
     }
 
@@ -522,9 +537,11 @@ impl AxonParser {
     fn parse_fn(&mut self, attrs: &[String]) -> Result<PolyFunction> {
         self.sroa_locals.clear();
         self.sroa_seq = 0;
+        self.slice_len_vars.clear();
         let name = self.expect_ident()?;
         self.expect(&Tok::LParen)?;
         let mut params = Vec::new();
+        let mut slice_params = Vec::new();
         while !matches!(self.peek(), Some(Tok::RParen) | None) {
             if matches!(self.peek(), Some(Tok::Ident(s)) if s == "mut") {
                 self.bump();
@@ -532,7 +549,26 @@ impl AxonParser {
             let pname = self.expect_ident()?;
             self.expect(&Tok::Colon)?;
             let pty = self.parse_type()?;
-            params.push(Param::new(pname, pty));
+            // Wave B1: Lower slice params `&[T]` / `&mut [T]` to SysV64/Rust-compatible
+            // 2-register `(ptr: Ptr*, __len_<name>: I64)` ABI so native_x86_64 AVX-512/AVX2
+            // vectorizers optimize `.ax` slice loops directly.
+            let slice_ptr_ty = match pty {
+                PolyType::SliceF64 => Some(PolyType::PtrF64),
+                PolyType::SliceF32 => Some(PolyType::PtrF32),
+                PolyType::SliceI64 => Some(PolyType::PtrI64),
+                PolyType::SliceI32 => Some(PolyType::PtrI32),
+                PolyType::SliceU8 => Some(PolyType::PtrU8),
+                _ => None,
+            };
+            if let Some(ptr_ty) = slice_ptr_ty {
+                let len_name = format!("__len_{pname}");
+                params.push(Param::new(pname.clone(), ptr_ty));
+                params.push(Param::new(len_name.clone(), PolyType::I64));
+                self.slice_len_vars.insert(pname.clone(), len_name);
+                slice_params.push(pname);
+            } else {
+                params.push(Param::new(pname, pty));
+            }
             if !self.eat(&Tok::Comma) {
                 break;
             }
@@ -547,13 +583,24 @@ impl AxonParser {
         if self.eat(&Tok::Pipe) {
             self.skip_balanced(&Tok::LBrace, &Tok::RBrace)?;
         }
-        // Optional Wave R3B `requires [name] { ... }` / `ensures [name] { ... }` clauses
+        // Wave B1: Parse `requires [name] { <expr> }` into actual AST predicates for static
+        // slice bounds-elision proofs (while skipping `ensures` clauses safely).
+        let mut requires_exprs = Vec::new();
         while matches!(self.peek(), Some(Tok::Ident(s)) if s == "requires" || s == "ensures") {
+            let is_req = matches!(self.peek(), Some(Tok::Ident(s)) if s == "requires");
             self.bump();
             if matches!(self.peek(), Some(Tok::Ident(_))) {
                 self.bump();
             }
-            self.skip_balanced(&Tok::LBrace, &Tok::RBrace)?;
+            if is_req {
+                self.expect(&Tok::LBrace)?;
+                let req_expr = self.parse_expr()?;
+                self.eat(&Tok::Semi);
+                self.expect(&Tok::RBrace)?;
+                requires_exprs.push(req_expr);
+            } else {
+                self.skip_balanced(&Tok::LBrace, &Tok::RBrace)?;
+            }
         }
 
         let mut body = self.parse_block()?;
@@ -567,6 +614,57 @@ impl AxonParser {
                 }
             }
         }
+
+        // Static slice bounds-elision & fail-closed hoisted guard pass (Wave B1)
+        let mut le_facts: std::collections::BTreeSet<(String, String)> =
+            std::collections::BTreeSet::new();
+        let mut non_neg_vars: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        for len_var in self.slice_len_vars.values() {
+            non_neg_vars.insert(len_var.clone());
+        }
+        for req in &requires_exprs {
+            extract_bounds_facts(req, &mut le_facts, &mut non_neg_vars);
+        }
+        // Small transitive closure on `a <= b && b <= c => a <= c`
+        loop {
+            let mut added = Vec::new();
+            for (a, b) in &le_facts {
+                for (c, d) in &le_facts {
+                    if b == c && a != d && !le_facts.contains(&(a.clone(), d.clone())) {
+                        added.push((a.clone(), d.clone()));
+                    }
+                }
+            }
+            if added.is_empty() {
+                break;
+            }
+            for pair in added {
+                le_facts.insert(pair);
+            }
+        }
+        let mut report = AxonBoundsReport {
+            fn_name: name.clone(),
+            slice_params,
+            loops_checked: 0,
+            bounds_elided_loops: 0,
+            guarded_loops: 0,
+            proved_facts: le_facts
+                .iter()
+                .map(|(a, b)| format!("{a} <= {b}"))
+                .collect(),
+        };
+        if !self.slice_len_vars.is_empty() {
+            body = apply_slice_bounds_elision(
+                body,
+                ret_type,
+                &self.slice_len_vars,
+                &le_facts,
+                &non_neg_vars,
+                &mut report,
+            );
+        }
+        self.bounds_reports.push(report);
 
         let pure = attrs
             .iter()
@@ -1036,6 +1134,12 @@ impl AxonParser {
                 let field = self.expect_ident()?;
                 if field == "len" && self.eat(&Tok::LParen) {
                     self.expect(&Tok::RParen)?;
+                    if let Expr::Var { ref name } = expr {
+                        if let Some(len_var) = self.slice_len_vars.get(name) {
+                            expr = Expr::var(len_var.clone());
+                            continue;
+                        }
+                    }
                     expr = Expr::Len {
                         expr: Box::new(expr),
                     };
@@ -1081,8 +1185,14 @@ impl AxonParser {
                     }
                     self.expect(&Tok::RParen)?;
                     if name == "len" && args.len() == 1 {
+                        let inner = args.remove(0);
+                        if let Expr::Var { ref name } = inner {
+                            if let Some(len_var) = self.slice_len_vars.get(name) {
+                                return Ok(Expr::var(len_var.clone()));
+                            }
+                        }
                         return Ok(Expr::Len {
-                            expr: Box::new(args.remove(0)),
+                            expr: Box::new(inner),
                         });
                     }
                     Ok(Expr::Call {
@@ -1103,11 +1213,238 @@ impl AxonParser {
     }
 }
 
-/// Parse native Axon (`.ax`) source directly into a `PolyModule` (zero external tools).
-pub fn parse_axon_to_poly_module(module_name: &str, src: &str) -> Result<PolyModule> {
+fn extract_bounds_facts(
+    expr: &Expr,
+    le_facts: &mut std::collections::BTreeSet<(String, String)>,
+    non_neg_vars: &mut std::collections::BTreeSet<String>,
+) {
+    if let Expr::BinOp { op, lhs, rhs } = expr {
+        match op {
+            BinOp::And => {
+                extract_bounds_facts(lhs, le_facts, non_neg_vars);
+                extract_bounds_facts(rhs, le_facts, non_neg_vars);
+            }
+            BinOp::Le => {
+                if let (Expr::Var { name: a }, Expr::Var { name: b }) = (lhs.as_ref(), rhs.as_ref()) {
+                    le_facts.insert((a.clone(), b.clone()));
+                } else if let (Expr::IntLit { value: 0 }, Expr::Var { name: b }) = (lhs.as_ref(), rhs.as_ref()) {
+                    non_neg_vars.insert(b.clone());
+                }
+            }
+            BinOp::Ge => {
+                if let (Expr::Var { name: a }, Expr::Var { name: b }) = (lhs.as_ref(), rhs.as_ref()) {
+                    le_facts.insert((b.clone(), a.clone()));
+                } else if let (Expr::Var { name: a }, Expr::IntLit { value: 0 }) = (lhs.as_ref(), rhs.as_ref()) {
+                    non_neg_vars.insert(a.clone());
+                }
+            }
+            BinOp::Eq => {
+                if let (Expr::Var { name: a }, Expr::Var { name: b }) = (lhs.as_ref(), rhs.as_ref()) {
+                    le_facts.insert((a.clone(), b.clone()));
+                    le_facts.insert((b.clone(), a.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn collect_indexed_slices_in_expr(
+    expr: &Expr,
+    idx_var: &str,
+    slice_len_vars: &std::collections::HashMap<String, String>,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    match expr {
+        Expr::Index { base, index } => {
+            if let (Expr::Var { name: arr }, Expr::Var { name: iv }) = (base.as_ref(), index.as_ref()) {
+                if iv == idx_var && slice_len_vars.contains_key(arr) {
+                    out.insert(arr.clone());
+                }
+            }
+            collect_indexed_slices_in_expr(base, idx_var, slice_len_vars, out);
+            collect_indexed_slices_in_expr(index, idx_var, slice_len_vars, out);
+        }
+        Expr::BinOp { lhs, rhs, .. } => {
+            collect_indexed_slices_in_expr(lhs, idx_var, slice_len_vars, out);
+            collect_indexed_slices_in_expr(rhs, idx_var, slice_len_vars, out);
+        }
+        Expr::UnaryOp { expr: e, .. }
+        | Expr::Cast { expr: e, .. }
+        | Expr::Len { expr: e }
+        | Expr::Field { base: e, .. } => {
+            collect_indexed_slices_in_expr(e, idx_var, slice_len_vars, out);
+        }
+        Expr::Call { args, .. } => {
+            for a in args {
+                collect_indexed_slices_in_expr(a, idx_var, slice_len_vars, out);
+            }
+        }
+        Expr::Select { cond, then_expr, else_expr } => {
+            collect_indexed_slices_in_expr(cond, idx_var, slice_len_vars, out);
+            collect_indexed_slices_in_expr(then_expr, idx_var, slice_len_vars, out);
+            collect_indexed_slices_in_expr(else_expr, idx_var, slice_len_vars, out);
+        }
+        _ => {}
+    }
+}
+
+fn collect_indexed_slices_in_stmts(
+    stmts: &[Stmt],
+    idx_var: &str,
+    slice_len_vars: &std::collections::HashMap<String, String>,
+    out: &mut std::collections::BTreeSet<String>,
+) {
+    for s in stmts {
+        match s {
+            Stmt::VarDecl { init, .. } | Stmt::Assign { value: init, .. } | Stmt::ExprStmt { expr: init } => {
+                collect_indexed_slices_in_expr(init, idx_var, slice_len_vars, out);
+            }
+            Stmt::IndexAssign { array, index, value } => {
+                if matches!(index, Expr::Var { name: iv } if iv == idx_var) && slice_len_vars.contains_key(array) {
+                    out.insert(array.clone());
+                }
+                collect_indexed_slices_in_expr(index, idx_var, slice_len_vars, out);
+                collect_indexed_slices_in_expr(value, idx_var, slice_len_vars, out);
+            }
+            Stmt::FieldAssign { value, .. } => {
+                collect_indexed_slices_in_expr(value, idx_var, slice_len_vars, out);
+            }
+            Stmt::If { cond, then_body, else_body } => {
+                collect_indexed_slices_in_expr(cond, idx_var, slice_len_vars, out);
+                collect_indexed_slices_in_stmts(then_body, idx_var, slice_len_vars, out);
+                collect_indexed_slices_in_stmts(else_body, idx_var, slice_len_vars, out);
+            }
+            Stmt::While { cond, body } => {
+                collect_indexed_slices_in_expr(cond, idx_var, slice_len_vars, out);
+                collect_indexed_slices_in_stmts(body, idx_var, slice_len_vars, out);
+            }
+            Stmt::ForRange { start, end, body, .. } => {
+                collect_indexed_slices_in_expr(start, idx_var, slice_len_vars, out);
+                collect_indexed_slices_in_expr(end, idx_var, slice_len_vars, out);
+                collect_indexed_slices_in_stmts(body, idx_var, slice_len_vars, out);
+            }
+            Stmt::Return { value: Some(v) } => {
+                collect_indexed_slices_in_expr(v, idx_var, slice_len_vars, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn default_fail_closed_return(ret_type: PolyType) -> Stmt {
+    let val = match ret_type {
+        PolyType::Void => None,
+        PolyType::F64 | PolyType::F32 => Some(Expr::float(0.0)),
+        PolyType::Bool => Some(Expr::bool(false)),
+        _ => Some(Expr::int(0)),
+    };
+    Stmt::Return { value: val }
+}
+
+fn apply_slice_bounds_elision(
+    stmts: Vec<Stmt>,
+    ret_type: PolyType,
+    slice_len_vars: &std::collections::HashMap<String, String>,
+    le_facts: &std::collections::BTreeSet<(String, String)>,
+    non_neg_vars: &std::collections::BTreeSet<String>,
+    report: &mut AxonBoundsReport,
+) -> Vec<Stmt> {
+    let mut out = Vec::with_capacity(stmts.len());
+    for s in stmts {
+        match s {
+            Stmt::ForRange { var, start, end, step, body } => {
+                let rec_body = apply_slice_bounds_elision(
+                    body,
+                    ret_type,
+                    slice_len_vars,
+                    le_facts,
+                    non_neg_vars,
+                    report,
+                );
+                let mut indexed = std::collections::BTreeSet::new();
+                collect_indexed_slices_in_stmts(&rec_body, &var, slice_len_vars, &mut indexed);
+                if !indexed.is_empty() {
+                    report.loops_checked += 1;
+                    let start_non_neg = matches!(start, Expr::IntLit { value } if value >= 0);
+                    let mut unproved = Vec::new();
+                    for sname in &indexed {
+                        let len_var = &slice_len_vars[sname];
+                        let proved = start_non_neg
+                            && match &end {
+                                Expr::Var { name: ev } => {
+                                    (ev == len_var || le_facts.contains(&(ev.clone(), len_var.clone())))
+                                        && non_neg_vars.contains(ev)
+                                }
+                                _ => false,
+                            };
+                        if !proved {
+                            unproved.push(len_var.clone());
+                        }
+                    }
+                    if unproved.is_empty() {
+                        report.bounds_elided_loops += 1;
+                    } else {
+                        report.guarded_loops += 1;
+                        if !start_non_neg {
+                            out.push(Stmt::If {
+                                cond: Expr::bin(BinOp::Lt, start.clone(), Expr::int(0)),
+                                then_body: vec![default_fail_closed_return(ret_type)],
+                                else_body: Vec::new(),
+                            });
+                        }
+                        for len_var in unproved {
+                            let guard_cond = Expr::bin(
+                                BinOp::Or,
+                                Expr::bin(BinOp::Lt, end.clone(), Expr::int(0)),
+                                Expr::bin(BinOp::Gt, end.clone(), Expr::var(len_var)),
+                            );
+                            out.push(Stmt::If {
+                                cond: guard_cond,
+                                then_body: vec![default_fail_closed_return(ret_type)],
+                                else_body: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                out.push(Stmt::ForRange {
+                    var,
+                    start,
+                    end,
+                    step,
+                    body: rec_body,
+                });
+            }
+            Stmt::If { cond, then_body, else_body } => {
+                let tb = apply_slice_bounds_elision(then_body, ret_type, slice_len_vars, le_facts, non_neg_vars, report);
+                let eb = apply_slice_bounds_elision(else_body, ret_type, slice_len_vars, le_facts, non_neg_vars, report);
+                out.push(Stmt::If { cond, then_body: tb, else_body: eb });
+            }
+            Stmt::While { cond, body } => {
+                let wb = apply_slice_bounds_elision(body, ret_type, slice_len_vars, le_facts, non_neg_vars, report);
+                out.push(Stmt::While { cond, body: wb });
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Parse native Axon (`.ax`) source directly into a `PolyModule` plus per-function
+/// static slice bounds-elision reports (Wave B1).
+pub fn parse_axon_with_bounds_report(
+    module_name: &str,
+    src: &str,
+) -> Result<(PolyModule, Vec<AxonBoundsReport>)> {
     let toks = tokenize(src)?;
     let mut parser = AxonParser::new(toks);
-    parser.parse_module(module_name)
+    let module = parser.parse_module(module_name)?;
+    Ok((module, parser.bounds_reports))
+}
+
+/// Parse native Axon (`.ax`) source directly into a `PolyModule` (zero external tools).
+pub fn parse_axon_to_poly_module(module_name: &str, src: &str) -> Result<PolyModule> {
+    Ok(parse_axon_with_bounds_report(module_name, src)?.0)
 }
 
 #[cfg(test)]
@@ -1232,5 +1569,118 @@ fn vec2_accum(n: i64) -> i64
             "type P = { x: i64 } fn f() -> i64 { let p = P { x: 1 } p }"
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_wave_b1_axon_slice_bounds_elision_and_avx_fma3() {
+        let src = r#"
+@[verified]
+@[total]
+fn dot_f64(a: &[f64], b: &[f64]) -> f64
+    requires same_len { a.len() <= b.len() }
+{
+    let acc: f64 = 0.0
+    for i in 0..a.len() {
+        acc = acc + a[i] * b[i]
+    }
+    acc
+}
+
+@[verified]
+@[total]
+fn fma3_f64(out: &mut [f64], a: &[f64], b: &[f64], c: &[f64])
+    requires same_len { out.len() == a.len() && a.len() <= b.len() && a.len() <= c.len() }
+{
+    for i in 0..a.len() {
+        out[i] = a[i] * b[i] + c[i]
+    }
+}
+
+fn unguarded_sum(a: &[f64], n: i64) -> f64 {
+    let acc: f64 = 0.0
+    for i in 0..n {
+        acc = acc + a[i]
+    }
+    acc
+}
+"#;
+        let (m, reports) = parse_axon_with_bounds_report("wave_b1_vec", src).expect("parse wave_b1");
+        assert_eq!(reports.len(), 3);
+        assert_eq!(reports[0].fn_name, "dot_f64");
+        assert_eq!(reports[0].bounds_elided_loops, 1);
+        assert_eq!(reports[0].guarded_loops, 0);
+        assert_eq!(reports[1].fn_name, "fma3_f64");
+        assert_eq!(reports[1].bounds_elided_loops, 1);
+        assert_eq!(reports[1].guarded_loops, 0);
+        assert_eq!(reports[2].fn_name, "unguarded_sum");
+        assert_eq!(reports[2].bounds_elided_loops, 0);
+        assert_eq!(reports[2].guarded_loops, 1);
+
+        let art = compile_module_to_x86_64(&m).expect("compile wave_b1 -> x86_64");
+        assert!(art.external_tools_invoked.is_empty());
+        // Verify real SIMD VEX (0xC4/0xC5) or EVEX (0x62) bytes were emitted when AVX2/FMA is supported
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma") {
+            let dot_off = art.symbols["dot_f64"];
+            let fma_off = art.symbols["fma3_f64"];
+            let ung_off = art.symbols["unguarded_sum"];
+            let dot_bytes = &art.code[dot_off..fma_off];
+            let fma_bytes = &art.code[fma_off..ung_off];
+            assert!(
+                dot_bytes.iter().any(|&b| b == 0x62 || b == 0xC4 || b == 0xC5),
+                "dot_f64 must emit AVX2/AVX-512 SIMD bytes"
+            );
+            assert!(
+                fma_bytes.iter().any(|&b| b == 0x62 || b == 0xC4 || b == 0xC5),
+                "fma3_f64 must emit AVX2/AVX-512 FMA3 SIMD bytes"
+            );
+        }
+
+        let jit = crate::native_x86_64::NativeJitModule::from_artifact(&art).expect("jit");
+        unsafe {
+            let dot_fn: extern "C" fn(*const f64, i64, *const f64, i64) -> f64 =
+                jit.get_fn("dot_f64").unwrap();
+            let fma_fn: extern "C" fn(*mut f64, i64, *const f64, i64, *const f64, i64, *const f64, i64) =
+                jit.get_fn("fma3_f64").unwrap();
+            let ung_fn: extern "C" fn(*const f64, i64, i64) -> f64 =
+                jit.get_fn("unguarded_sum").unwrap();
+
+            for n in [0usize, 1, 7, 15, 33, 128] {
+                let a: Vec<f64> = (0..n).map(|i| (i as f64) * 0.5 + 1.0).collect();
+                let b: Vec<f64> = (0..n).map(|i| (i as f64) * 0.25 + 2.0).collect();
+                let c: Vec<f64> = (0..n).map(|i| (i as f64) * 0.125 - 0.5).collect();
+                let mut out = vec![0.0_f64; n];
+
+                let got_dot = dot_fn(a.as_ptr(), n as i64, b.as_ptr(), n as i64);
+                let want_dot: f64 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+                assert!(
+                    (got_dot - want_dot).abs() <= 1e-9 * want_dot.abs().max(1.0),
+                    "dot_f64(n={n}): got={got_dot} want={want_dot}"
+                );
+
+                fma_fn(
+                    out.as_mut_ptr(), n as i64,
+                    a.as_ptr(), n as i64,
+                    b.as_ptr(), n as i64,
+                    c.as_ptr(), n as i64,
+                );
+                for i in 0..n {
+                    let want = a[i] * b[i] + c[i];
+                    assert!(
+                        (out[i] - want).abs() <= 1e-12,
+                        "fma3_f64(n={n})[{i}]: got={} want={want}",
+                        out[i]
+                    );
+                }
+
+                // In-bounds unguarded_sum succeeds
+                let got_sum = ung_fn(a.as_ptr(), n as i64, n as i64);
+                let want_sum: f64 = a.iter().sum();
+                assert!((got_sum - want_sum).abs() <= 1e-9);
+                // Out-of-bounds unguarded_sum fails closed -> 0.0 (zero OOB read!)
+                assert_eq!(ung_fn(a.as_ptr(), n as i64, (n as i64) + 1), 0.0);
+                assert_eq!(ung_fn(a.as_ptr(), n as i64, -1), 0.0);
+            }
+        }
     }
 }
