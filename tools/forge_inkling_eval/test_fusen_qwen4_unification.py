@@ -296,7 +296,7 @@ class FusenQwen4UnificationTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td, mock.patch.dict(
                 os.environ, {"FUSEN_PREFER_NEON_ESCALATION": "0", "FUSEN_CERE_LOOP_GEAR_ENABLED": "0"}
             ), mock.patch.object(fr, "_load_gemini_api_key", return_value=""):
-                eng = self._engine(td, loopgate_url=f"http://127.0.0.1:{lg_port}")
+                eng = self._engine(td, loopgate_url=f"http://127.0.0.1:{lg_port}", gpu0_url=f"http://127.0.0.1:{lg_port}")
                 eng.qwen_tee_url = f"http://127.0.0.1:{tee_port}"
 
                 # Streaming Tier-3 turn hitting 401 on Loopgate must fail over to GPU-1 tee BEFORE committing headers

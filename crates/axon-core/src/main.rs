@@ -103,6 +103,10 @@ enum Command {
             help = "Print per-phase timings to stderr (`time: <phase> <ms>`)"
         )]
         time_passes: bool,
+
+        /// Emit the `axon.diag/1` static contract-discharge & FixHint JSON report.
+        #[arg(long, help = "Emit the `axon.diag/1` contract-discharge JSON report")]
+        diag_json: bool,
     },
 
     /// Write `axon.lock` pinning each `use`d module to its content hash (R6).
@@ -249,6 +253,14 @@ enum Command {
         /// Bypass LLVM, clang, lld, and glibc completely via Axon's zero-legacy x86_64+ELF64 compiler.
         #[arg(long, help = "Zero-legacy build (0 LLVM, 0 clang, 0 lld, 0 glibc)")]
         zero_legacy: bool,
+
+        /// Wave C1 (Option A): Compile `.ax` directly to a zero-LLVM standalone ELF64 binary via `axon-metal build-bin`.
+        #[arg(long, help = "Compile .ax directly to zero-LLVM standalone ELF64 binary")]
+        native: bool,
+
+        /// Print the i64 return value of the entry function to stdout (with `--native`).
+        #[arg(long, help = "Print i64 return value of entry fn in --native builds")]
+        print_i64: bool,
     },
 
     /// Zero-Legacy AI Compiler: compile .py / .ts / .c / .json directly to a static x86_64 ELF64
@@ -1405,12 +1417,13 @@ fn dispatch(command: Command) {
             effects_strict,
             require_contained,
             time_passes,
+            diag_json,
         } => {
             axon_core::capabilities::set_require_contained(require_contained);
             if time_passes {
                 axon_core::time_passes::enable();
             }
-            cmd_check(file, json, locked, effects_strict)
+            cmd_check(file, json, locked, effects_strict, diag_json)
         }
         Command::Lock { file } => cmd_lock(file),
         Command::VerifyLock { file } => cmd_verify_lock(file),
@@ -1434,7 +1447,45 @@ fn dispatch(command: Command) {
             include_dirs,
             link_libs,
             zero_legacy,
+            native,
+            print_i64,
         } => {
+            if native {
+                let first = files.first().unwrap_or_else(|| {
+                    eprintln!("error: `axon build --native` requires at least one `.ax` file");
+                    process::exit(1);
+                });
+                let out_path = out.unwrap_or_else(|| {
+                    first
+                        .file_stem()
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| PathBuf::from("a.out"))
+                });
+                let metal_bin = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.join("axon-metal")))
+                    .filter(|p| p.is_file())
+                    .unwrap_or_else(|| PathBuf::from("axon-metal"));
+                let mut cmd = std::process::Command::new(&metal_bin);
+                cmd.arg("build-bin")
+                    .arg(first)
+                    .arg("-o")
+                    .arg(&out_path)
+                    .arg("--json");
+                if print_i64 {
+                    cmd.arg("--print-i64");
+                }
+                match cmd.status() {
+                    Ok(st) => process::exit(st.code().unwrap_or(1)),
+                    Err(e) => {
+                        eprintln!(
+                            "error: failed to invoke `{}` for `axon build --native`: {e}",
+                            metal_bin.display()
+                        );
+                        process::exit(1);
+                    }
+                }
+            }
             if zero_legacy {
                 let mut zargs: Vec<String> = vec!["zero-build".into()];
                 for f in &files {
@@ -1947,7 +1998,7 @@ fn is_capability_code(code: &str) -> bool {
 
 // ── check ─────────────────────────────────────────────────────────────────────
 
-fn cmd_check(file: PathBuf, json_flag: bool, locked: bool, effects_strict: bool) {
+fn cmd_check(file: PathBuf, json_flag: bool, locked: bool, effects_strict: bool, diag_json: bool) {
     use axon_core::time_passes;
     // AX-36: `--time-passes` reports after the diagnostics, on every exit path.
     // JSON only on an explicit `--json` — the pipe auto-detection below is for
@@ -2076,7 +2127,13 @@ fn cmd_check(file: PathBuf, json_flag: bool, locked: bool, effects_strict: bool)
     }
 
     if located.is_empty() && string_errors.is_empty() {
-        // Print nothing on success (Unix convention).
+        // Wave C1 (Option A): when `--diag-json` is set, discharge every
+        // `requires`/`ensures` contract statically and print the `axon.diag/1`
+        // report to stdout. Otherwise print nothing on success (Unix convention).
+        if diag_json {
+            let report = axon_core::verify::discharge_requires_ensures(&program);
+            println!("{}", report.to_diag_json());
+        }
         exit(0);
     }
 

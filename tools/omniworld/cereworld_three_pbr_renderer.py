@@ -50,11 +50,15 @@ def render_three_pbr_engine_js() -> str:
     _base_js = r"""
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import {
   buildWeaponArchetype3D,
   buildVehicleArchetype3D,
@@ -78,6 +82,7 @@ import {
 import { initAaaGameplaySystems, updateAaaGameplaySystems } from '/v1/media/vendor/cereworld_aaa_gameplay_systems.js';
 import '/v1/media/vendor/cereworld_tabletop_minigames.js';
 import { initAethergateFoundersLine } from '/v1/media/vendor/cereworld_aethergate_founders_line.js';
+import { initBlockbusterMaps } from '/v1/media/vendor/cereworld_blockbuster_maps.js';
 
 (function(){
 const C = document.getElementById('canvas');
@@ -196,7 +201,13 @@ let bloomPass = null;
 let lastSceneDrawCalls = 0;
 let lastSceneTriangles = 0;
 try {
-  composer = new EffectComposer(renderer);
+  const _cPr = renderer.getPixelRatio();
+  const _composerRT = new THREE.WebGLRenderTarget(
+    Math.max(1, Math.floor(window.innerWidth * _cPr)),
+    Math.max(1, Math.floor(window.innerHeight * _cPr)),
+    { type: THREE.UnsignedByteType }
+  );
+  composer = new EffectComposer(renderer, _composerRT);
   const mainRenderPass = new RenderPass(scene, camera);
   const origRender = mainRenderPass.render.bind(mainRenderPass);
   mainRenderPass.render = function(r, wb, rb, dt, ma) {
@@ -205,8 +216,54 @@ try {
     lastSceneTriangles = r.info.render.triangles;
   };
   composer.addPass(mainRenderPass);
-  bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.30, 0.52, 0.85);
+  try {
+    const _useGtao = typeof window !== 'undefined' && window.location && String(window.location.search || '').includes('gtao=1');
+    if (_useGtao) {
+      const gtaoPass = new GTAOPass(scene, camera, window.innerWidth, window.innerHeight);
+      gtaoPass.output = GTAOPass.OUTPUT.Default;
+      gtaoPass.blendIntensity = 0.56;
+      if (typeof gtaoPass.updateGtaoMaterial === 'function') {
+        gtaoPass.updateGtaoMaterial({ radius: 0.48, distanceExponent: 1.8, thickness: 1.0, scale: 1.1, samples: 10 });
+      }
+      composer.addPass(gtaoPass);
+      window.__cereGtaoPass = gtaoPass;
+    } else {
+      // UnsignedByteType-safe 5-tap Screen-Space Crevice & Contact Micro-AO Pass (0 ANGLE/EGL HalfFloat blackout, 60 FPS!)
+      const ContactAOPass = new ShaderPass({
+        uniforms: {
+          tDiffuse: { value: null },
+          uTexel: { value: new THREE.Vector2(1.0 / Math.max(1, window.innerWidth), 1.0 / Math.max(1, window.innerHeight)) },
+          uAoStrength: { value: 0.56 }
+        },
+        vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+        fragmentShader: 'uniform sampler2D tDiffuse; uniform vec2 uTexel; uniform float uAoStrength; varying vec2 vUv; void main(){ vec4 c0 = texture2D(tDiffuse, vUv); vec3 r0 = c0.rgb; float l0 = dot(r0, vec3(0.2126, 0.7152, 0.0722)); vec2 dx = vec2(uTexel.x * 2.0, 0.0); vec2 dy = vec2(0.0, uTexel.y * 2.0); float lAvg = 0.25 * (dot(texture2D(tDiffuse, vUv + dx).rgb, vec3(0.2126,0.7152,0.0722)) + dot(texture2D(tDiffuse, vUv - dx).rgb, vec3(0.2126,0.7152,0.0722)) + dot(texture2D(tDiffuse, vUv + dy).rgb, vec3(0.2126,0.7152,0.0722)) + dot(texture2D(tDiffuse, vUv - dy).rgb, vec3(0.2126,0.7152,0.0722))); float cavity = clamp((lAvg - l0) * 2.8, 0.0, 0.55); float ao = 1.0 - cavity * uAoStrength; gl_FragColor = vec4(r0 * ao, c0.a); }'
+      });
+      ContactAOPass.material.depthTest = false;
+      ContactAOPass.material.depthWrite = false;
+      composer.addPass(ContactAOPass);
+      window.__cereContactAoPass = ContactAOPass;
+    }
+  } catch (_) {}
+  // Explicit UnsignedByteType FBO avoids NVIDIA ANGLE/EGL HalfFloatType AdditiveBlending blackout when Bloom precedes OutputPass.
+  bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.38, 0.56, 0.80);
   composer.addPass(bloomPass);
+  const outputPass = new OutputPass();
+  outputPass.material.depthTest = false;
+  outputPass.material.depthWrite = false;
+  composer.addPass(outputPass);
+  const CinemaGradePass = new ShaderPass({
+    uniforms: {
+      tDiffuse: { value: null },
+      uSaturation: { value: 1.15 },
+      uVignette: { value: 0.16 },
+      uFilmicCurve: { value: 0.25 }
+    },
+    vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'uniform sampler2D tDiffuse; uniform float uSaturation; uniform float uVignette; uniform float uFilmicCurve; varying vec2 vUv; void main(){ vec4 tex = texture2D(tDiffuse, vUv); vec3 c = clamp(tex.rgb, 0.0, 1.0); float luma = dot(c, vec3(0.2126, 0.7152, 0.0722)); c = mix(vec3(luma), c, uSaturation); c = mix(c, c * c * (3.0 - 2.0 * c), uFilmicCurve); vec3 warm = vec3(1.03, 1.01, 0.97); vec3 cool = vec3(0.97, 0.99, 1.03); c *= mix(cool, warm, smoothstep(0.2, 0.85, luma)); float d = distance(vUv, vec2(0.5)); c *= (1.0 - smoothstep(0.45, 0.98, d) * uVignette); gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0); }'
+  });
+  CinemaGradePass.material.depthTest = false;
+  CinemaGradePass.material.depthWrite = false;
+  composer.addPass(CinemaGradePass);
 } catch (_) {
   composer = null;
 }
@@ -336,8 +393,8 @@ sunLight.shadow.camera.left = -46;
 sunLight.shadow.camera.right = 46;
 sunLight.shadow.camera.top = 46;
 sunLight.shadow.camera.bottom = -46;
-sunLight.shadow.bias = -0.00035;
-sunLight.shadow.normalBias = 0.025;
+sunLight.shadow.bias = -0.0005;
+sunLight.shadow.normalBias = 0.03;
 scene.add(sunLight);
 
 const rimLight = new THREE.DirectionalLight(0xffcf78, 1.28);
@@ -574,6 +631,7 @@ const tealGlowTex = makeGlowTexture('rgba(160,255,238,0.88)', 'rgba(32,218,192,0
 // 1. Sculpted Heightmap Terrain (TerrainMesh) + Courtyard + Reflective Water Moat
 // ---------------------------------------------------------------------------
 function groundHeightAt(x, z){
+  if (typeof window.__cereTerrainHeightOverride === 'function') return window.__cereTerrainHeightOverride(x, z);
   if (window.__cereActiveZoneFlat) return 0.0;
   const d = Math.hypot(x, z);
   if (_initWorldId === "taste_arena" && Math.hypot(x, z + 1.6) <= 8.95) {
@@ -859,6 +917,7 @@ const archAngles = [0.45, 1.15, 2.00, 2.70, 3.60, 4.30, 5.15, 5.85];
 
 // Gothic Stone Castle Keeps (cached single fetch, framed so all 4 spires crown the skyline!)
 const gltfLoader = new GLTFLoader();
+gltfLoader.setMeshoptDecoder(MeshoptDecoder);
 const activeMixers = [];
 
 // Wave S3: Facial morph animation controller — blink pulse + jaw lip-sync + closeup catchlight
@@ -1232,6 +1291,7 @@ ffGeo.setAttribute('position', new THREE.BufferAttribute(ffPos, 3));
 const fireflies = new THREE.Points(ffGeo, new THREE.PointsMaterial({
   size: 0.34,
   map: warmGlowTex,
+  alphaTest: 0.01,
   transparent: true,
   blending: THREE.AdditiveBlending,
   depthWrite: false,
@@ -1614,10 +1674,11 @@ updateEquippedWeaponVisual(savedHeroWeapon);
 // Playable 3rd-person hero (real 9-bone skeletal-rigged kael_hero_3d.glb + visible in-hand weapon!)
 const _GLB_VER = '20261213w27face';
 const playerRig = new THREE.Group();
+playerRig.name = 'playerRig';
 playerRig.userData.isSculptedGlb = true;
 playerRig.add(playerHandWeapon);
 scene.add(playerRig);
-loadSkinnedCharacterGlb(_heroSpec.hero + '?v=20261213w45', playerRig, 'Idle');
+loadSkinnedCharacterGlb(_heroSpec.hero + '?v=20261219rig2', playerRig, 'Idle');
 let playerX = -2.2, playerY = 0.30, playerZ = 5.4, playerRotY = 0.0, playerStridePhase = 0;
 let playerVy = 0;
 
@@ -1662,6 +1723,13 @@ if (_initWorldId === 'aethergate_frontier') {
   } catch (err) {
     console.warn('FoundersLine init warning:', err);
   }
+}
+
+// Mount Blockbuster Maps (Genre-matched environments for all 8 worlds)
+try {
+  initBlockbusterMaps({ THREE, scene, camera, renderer, groundHeightAt, teleportPlayer, gltfLoader, worldId: _initWorldId });
+} catch (err) {
+  console.warn('BlockbusterMaps init warning:', err);
 }
 
 // Single shared InstancedMesh of soft radial ground contact shadows (+1 draw call total, zero floating feet!)
@@ -1906,25 +1974,26 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
       const srcMat = o.material;
       const nm = String(o.name || srcMat.name || '').toLowerCase();
       if (nm.includes('glass')) {
-        o.material = new THREE.MeshPhysicalMaterial({ color: 0x0a1120, roughness: 0.08, metalness: 0.85, clearcoat: 1.0, clearcoatRoughness: 0.05, envMapIntensity: 1.25 });
+        o.material = new THREE.MeshPhysicalMaterial({ color: 0x050914, roughness: 0.04, metalness: 0.92, clearcoat: 1.0, clearcoatRoughness: 0.04, envMapIntensity: 1.55 });
       } else if (nm.includes('tire') || nm.includes('carbon')) {
-        o.material = new THREE.MeshStandardMaterial({ color: 0x16181d, roughness: 0.88, metalness: 0.04 });
+        o.material = new THREE.MeshStandardMaterial({ color: 0x111317, roughness: 0.90, metalness: 0.04 });
       } else if (nm.includes('rim')) {
-        o.material = new THREE.MeshStandardMaterial({ color: 0xd8dee6, roughness: 0.18, metalness: 0.92 });
+        o.material = new THREE.MeshStandardMaterial({ color: 0x333a45, roughness: 0.24, metalness: 0.88 });
       } else if (nm.includes('light')) {
         if (nm.includes('head')) {
-          o.material = new THREE.MeshStandardMaterial({ color: 0xf4fbff, emissive: 0xe6f4ff, emissiveIntensity: 1.4, roughness: 0.12, metalness: 0.1 });
+          o.material = new THREE.MeshStandardMaterial({ color: 0xf4fbff, emissive: 0xe6f4ff, emissiveIntensity: 1.5, roughness: 0.10, metalness: 0.1 });
         } else {
-          o.material = new THREE.MeshStandardMaterial({ color: 0xff1e2d, emissive: 0xff1122, emissiveIntensity: 2.2, roughness: 0.10, metalness: 0.08 });
+          o.material = new THREE.MeshStandardMaterial({ color: 0xff1e2d, emissive: 0xff1122, emissiveIntensity: 2.4, roughness: 0.10, metalness: 0.08 });
         }
       } else {
-        o.material = new THREE.MeshPhysicalMaterial({ map: srcMat.map || null, color: 0xffffff, roughness: 0.14, metalness: 0.52, clearcoat: 0.94, clearcoatRoughness: 0.06, envMapIntensity: 1.45 });
+        o.material = new THREE.MeshPhysicalMaterial({ map: srcMat.map || null, color: srcMat.map ? 0xffffff : (srcMat.color ? srcMat.color.getHex() : 0xc8102e), roughness: 0.16, metalness: 0.68, clearcoat: 1.0, clearcoatRoughness: 0.05, envMapIntensity: 1.75 });
       }
     }
   });
   // Grounded satin coupe; CAD GLB carries real sculpted emissive LED head/tail lights
   // Wave 4C: hide ALL primitive procedural children from the starter car placeholder
   const carWrap = new THREE.Group();
+  m.position.y += 0.16;
   carWrap.add(m);
   // Hide any procedural box/cylinder children that were part of the placeholder
   if (starterCar.obj3d && starterCar.obj3d !== carWrap) {
@@ -1935,32 +2004,24 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
       }
     });
   }
-  // (a) Soft dark underbody oval contact shadow at y=0.03
-  const underShadowGeo = new THREE.PlaneGeometry(2.8, 4.2);
+  // (a) Tight grounded dark underbody AO contact shadow + subtle asphalt head/taillight bounce pools
+  const underShadowGeo = new THREE.PlaneGeometry(2.6, 4.35);
   underShadowGeo.rotateX(-Math.PI / 2);
-  const underShadowMat = new THREE.MeshBasicMaterial({ map: contactShadowTex, transparent: true, depthWrite: false, opacity: 0.78 });
+  const underShadowMat = new THREE.MeshBasicMaterial({ map: contactShadowTex, transparent: true, depthWrite: false, opacity: 0.90 });
   const underShadow = new THREE.Mesh(underShadowGeo, underShadowMat);
-  underShadow.position.y = 0.03;
+  underShadow.position.y = 0.025;
   carWrap.add(underShadow);
-  // Wave 25B: sculpted wide tires + metallic chrome alloy rims + crimson brake calipers + volumetric supersonic nitro flame cones!
-  const tireMat = new THREE.MeshStandardMaterial({ color: 0x14161a, roughness: 0.85, metalness: 0.06 });
-  const rimMat = new THREE.MeshStandardMaterial({ color: 0xd8dee6, roughness: 0.16, metalness: 0.94 });
-  const caliperMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.32, metalness: 0.55 });
-  for (const tz of [-1.55, 1.35]) {
-    for (const tx of [-0.84, 0.84]) {
-      const tire = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.36, 0.28, 16), tireMat);
-      tire.rotation.z = Math.PI / 2;
-      tire.position.set(tx, 0.36, tz);
-      carWrap.add(tire);
-      const rim = new THREE.Mesh(new THREE.CylinderGeometry(0.23, 0.23, 0.30, 14), rimMat);
-      rim.rotation.z = Math.PI / 2;
-      rim.position.set(tx, 0.36, tz);
-      carWrap.add(rim);
-      const cal = new THREE.Mesh(new THREE.BoxGeometry(0.10, 0.14, 0.14), caliperMat);
-      cal.position.set(tx * 0.92, 0.38, tz - 0.10);
-      carWrap.add(cal);
-    }
-  }
+  const tailPoolGeo = new THREE.PlaneGeometry(2.4, 2.2);
+  tailPoolGeo.rotateX(-Math.PI / 2);
+  const tailPool = new THREE.Mesh(tailPoolGeo, new THREE.MeshBasicMaterial({ map: warmGlowTex, color: 0xff2233, transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false }));
+  tailPool.position.set(0, 0.035, -2.35);
+  carWrap.add(tailPool);
+  const headPoolGeo = new THREE.PlaneGeometry(2.8, 3.6);
+  headPoolGeo.rotateX(-Math.PI / 2);
+  const headPool = new THREE.Mesh(headPoolGeo, new THREE.MeshBasicMaterial({ map: warmGlowTex, color: 0xfff4d6, transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false }));
+  headPool.position.set(0, 0.035, 2.75);
+  carWrap.add(headPool);
+  // [Wave 3A] Procedural tire/rim/caliper CylinderGeometry pucks removed — the glb carries its own sculpted alloy wheels.
   const tipMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.90, blending: THREE.AdditiveBlending, depthWrite: false });
   const flameFadeTex = (window._cereFlameFadeTex = window._cereFlameFadeTex || (function(){
     const fc = document.createElement('canvas'); fc.width = 32; fc.height = 128;
@@ -2584,11 +2645,11 @@ function spawnCarExhaustVfx(exX, exY, exZ, rotY, speed){
   }
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(arr, 3));
-  const col = Math.abs(speed) > 16 ? 0x38bdf8 : 0xff9f1c;
-  const sz = Math.abs(speed) > 8.5 ? 0.72 : 0.38;
-  const pts = new THREE.Points(geo, new THREE.PointsMaterial({ color: col, size: sz, map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+  const col = Math.abs(speed) > 16 ? 0xff7b29 : 0xfbbf24;
+  const sz = Math.abs(speed) > 8.5 ? 0.28 : 0.18;
+  const pts = new THREE.Points(geo, new THREE.PointsMaterial({ color: col, size: sz, map: warmGlowTex, transparent: true, opacity: 0.44, blending: THREE.AdditiveBlending, depthWrite: false }));
   scene.add(pts);
-  activeVfx.push({ kind: 'sparks', mesh: pts, vels, age: 0, maxAge: 0.95, noGravity: true });
+  activeVfx.push({ kind: 'sparks', mesh: pts, vels, age: 0, maxAge: 0.42, noGravity: true });
 }
 
 function spawnHitSparksVfx(pos, colorHex, skipPillar){
@@ -5893,12 +5954,12 @@ const _WAVE2_GLB_MOUNTS = {
     { kind: 'prop',     label: 'Waterfront Blitz Chess & Checkers', glb: 'sw_round_table_01.glb', pos: [ -6.5, 0,  -3.5], clip: null, targetHeight: 1.05, propId: 'tabletop-founders', propAction: 'Play', tabletopGame: 'chess', tabletopWorld: 'founders_campus', propDesc: 'Challenge Maya Chen or an open seat to Blitz Chess & Checkers.' },
   ],
   taste_arena: [
-    { kind: 'landmark',  label: 'Taste Arena Village Cottage',  glb: 'fantasy_village_cottage_3d.glb', pos: [-22,  0,  -16  ], clip: null,   targetHeight: 5.50 },
-    { kind: 'landmark',  label: 'Taste Arena Bazaar Stall',     glb: 'bazaar_stall_3d.glb',             pos: [ 22,  0,  -14  ], clip: null,   targetHeight: 4.50 },
-    { kind: 'landmark',  label: 'Taste Arena Observatory Tower', glb: 'observatory_tower_3d.glb',       pos: [  0,  0,  -34  ], clip: null,   targetHeight: 11.00 },
-    { kind: 'boss',      label: 'Taste Arena Cyber Mech Boss',  glb: 'cyber_mech_boss.glb',             pos: [ 18,  0,   12  ], clip: 'Idle', targetHeight: 3.40 },
-    { kind: 'npc',       label: 'Gallery Curator Hana',         glb: 'hana_keeper_npc.glb',             pos: [-14,  0,  -12  ], clip: 'Idle', targetHeight: 1.78 },
-    { kind: 'npc',       label: 'Gallery Curator Vance',        glb: 'detective_vance_npc.glb',         pos: [ 14,  0,  -12  ], clip: 'Idle', targetHeight: 1.78 },
+    { kind: 'landmark',  label: 'Taste Arena West Open-Fire Kitchen', glb: 'ta_grand_culinary_kitchen_3d.glb', pos: [-16,  0,  -14  ], clip: null,   targetHeight: 4.80 },
+    { kind: 'landmark',  label: 'Taste Arena Bazaar Stall',           glb: 'bazaar_stall_3d.glb',              pos: [ 22,  0,  -14  ], clip: null,   targetHeight: 4.50 },
+    { kind: 'landmark',  label: 'Taste Arena Grand Culinary Kitchen', glb: 'ta_grand_culinary_kitchen_3d.glb', pos: [  0,  0,  -24  ], clip: null,   targetHeight: 5.40 },
+    { kind: 'landmark',  label: 'Taste Arena Culinary Hearth',        glb: 'taste_arena_culinary_hearth.glb',  pos: [ 16,  0,  -14  ], clip: null,   targetHeight: 3.60 },
+    { kind: 'npc',       label: 'Gallery Curator Hana',               glb: 'hana_keeper_npc.glb',              pos: [-14,  0,  -12  ], clip: 'Idle', targetHeight: 1.78 },
+    { kind: 'npc',       label: 'Gallery Curator Vance',              glb: 'detective_vance_npc.glb',          pos: [ 14,  0,  -12  ], clip: 'Idle', targetHeight: 1.78 },
   ],
 };
 
@@ -6200,13 +6261,13 @@ const _SCULPTED_ARCH_KITS = {
     { glb: 'neon_cyber_clinic_3d.glb', placements: [
         { pos: [9.5, 0, -10.5], h: 8.0, rotY: -0.35 }, { pos: [-10.5, 0, -21.0], h: 7.8, rotY: 0.45 }, { pos: [22, 0, 8], h: 5.8, rotY: -1.4 }, { pos: [-8, 0, 20], h: 5.5, rotY: 0.5 },
       ], taxCategory: 'enterable_interiors' },
-    // neon_megatower_3d — 16 monumental skyline towers ringed at R=44..72
-    { glb: 'neon_megatower_3d.glb', placements: (function(){
+    // Wave 25: neon_harbor_spire_tower — 16 textured sculpted cyber towers ringed at R=42..66 (zero untextured flat grey boxes!)
+    { glb: 'neon_harbor_spire_tower.glb', placements: (function(){
         const arr = []; const n = 16;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.15;
-          const r = 44 + (i % 4) * 9;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 28 + (i % 5) * 6, rotY: a + Math.PI });
+          const r = 42 + (i % 4) * 8;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 18 + (i % 4) * 5.0, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
@@ -6258,15 +6319,15 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // Wave 6: ornate_chest_3d — 30 interactive treasure chests (spawn-safe, r>=16)
-    { glb: 'ornate_chest_3d.glb', placements: (function(){
+    // Wave 22: nh_street_kiosk_clutter_3d — 30 multi-material holographic street kiosks & bollards (replaces medieval chests!)
+    { glb: 'nh_street_kiosk_clutter_3d.glb', placements: (function(){
         const arr = []; const n = 30;
         for (let i = 0; i < n; i++) {
           let a = (Math.PI * 2 / n) * i + 0.2;
-          const r = 16 + (i % 5) * 7;
+          const r = 17 + (i % 5) * 5.5;
           let px = Math.cos(a)*r, pz = Math.sin(a)*r;
           if (pz > 4 && Math.abs(px) < 6.5) { a += 0.5; px = Math.cos(a)*r; pz = Math.sin(a)*r; }
-          arr.push({ pos: [px, 0, pz], h: 1.05, rotY: a + Math.PI });
+          arr.push({ pos: [px, 0, pz], h: 2.0, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'interactive_props' },
@@ -6320,13 +6381,13 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // Wave 6F: ornate_chest_3d — 7 more outer treasure chests (r=24..40, spawn-safe)
-    { glb: 'ornate_chest_3d.glb', placements: (function(){
+    // Wave 22: nh_street_kiosk_clutter_3d — 7 more outer cyberpunk street kiosks (replaces chests!)
+    { glb: 'nh_street_kiosk_clutter_3d.glb', placements: (function(){
         const arr = []; const n = 7;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 2.7;
           const r = 24 + (i % 5) * 4;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 1.05, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 2.8, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'interactive_props' },
@@ -6340,8 +6401,8 @@ const _SCULPTED_ARCH_KITS = {
     { glb: 'zen_torii_gate_3d.glb', placements: [
         { pos: [0, 0, -11.5], h: 6.5 }, { pos: [-18, 0, 8], h: 5.8, rotY: 1.2 }, { pos: [16, 0, -6], h: 5.5, rotY: -0.8 }, { pos: [0, 0, 18], h: 5.5, rotY: 3.14 },
       ], taxCategory: 'transit_infra', walkable: true },
-    // zen_machiya_teahouse_3d — 6 Kyoto machiya tea pavilions (outside koi pond rim R >= 12.6m)
-    { glb: 'zen_machiya_teahouse_3d.glb', placements: (function(){
+    // Wave 22: zs_hinoki_teahouse_3d — 6 multi-material Kyoto hinoki & shoji tea pavilions (outside koi pond rim R >= 12.6m)
+    { glb: 'zs_hinoki_teahouse_3d.glb', placements: (function(){
         const arr = []; const n = 6;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.3;
@@ -6482,13 +6543,13 @@ const _SCULPTED_ARCH_KITS = {
       })(), taxCategory: 'vehicles_mounts' },
   ],
   sunset_speedway: [
-    // speedway_start_gantry_3d — Start/Finish + 2 sector arches
-    { glb: 'speedway_start_gantry_3d.glb', placements: [
-        { pos: [0, 0, -24], h: 9.0 }, { pos: [-30, 0, 0], h: 8.0, rotY: 1.57 }, { pos: [30, 0, 12], h: 8.0, rotY: 1.57 },
+    // Wave 22: ss_fia_carbon_gantry_3d — crisp multi-material FIA carbon timing gantries (shifted past Pit Straight chase-cam!)
+    { glb: 'ss_fia_carbon_gantry_3d.glb', placements: [
+        { pos: [0, 0, -76], h: 9.2 }, { pos: [-30, 0, 0], h: 8.4, rotY: 1.57 }, { pos: [30, 0, 12], h: 8.4, rotY: 1.57 },
       ], taxCategory: 'transit_infra', walkable: true },
-    // speedway_pit_garage_3d — 4 pit garages
-    { glb: 'speedway_pit_garage_3d.glb', placements: [
-        { pos: [20, 0, -14], h: 6.2 }, { pos: [26, 0, -14], h: 6.2 }, { pos: [32, 0, -14], h: 6.2 }, { pos: [38, 0, -14], h: 6.2 },
+    // Wave 22: ss_coastal_pit_paddock_3d — 4 cantilevered glass/carbon F1 pit paddocks
+    { glb: 'ss_coastal_pit_paddock_3d.glb', placements: [
+        { pos: [20, 0, -14], h: 6.8 }, { pos: [28, 0, -14], h: 6.8 }, { pos: [36, 0, -14], h: 6.8 }, { pos: [44, 0, -14], h: 6.8 },
       ], taxCategory: 'enterable_interiors' },
     // speedway_grandstand_3d — 6 cantilevered racing grandstands
     { glb: 'speedway_grandstand_3d.glb', placements: (function(){
@@ -6515,65 +6576,73 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [14, 0, -18], h: 1.42, rotY: 0.3 }, { pos: [18, 0, -18], h: 1.42, rotY: -0.2 },
         { pos: [22, 0, -18], h: 1.42, rotY: 0.6 }, { pos: [26, 0, -18], h: 1.42, rotY: -0.5 },
       ], taxCategory: 'vehicles_mounts' },
-    // Wave 6: speedway_start_gantry_3d — expand from 3 to 10 transit gantries
-    { glb: 'speedway_start_gantry_3d.glb', placements: (function(){
+    // Wave 22: ss_fia_carbon_gantry_3d — outer-sector FIA carbon transit gantries
+    { glb: 'ss_fia_carbon_gantry_3d.glb', placements: (function(){
         const arr = []; const n = 7;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.4;
-          const r = 36 + (i % 4) * 8;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 8.5, rotY: a });
+          const r = 85 + (i % 4) * 18;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 8.8, rotY: a });
         }
         return arr;
       })(), taxCategory: 'transit_infra', walkable: true },
-    // Wave 6: speedway_pit_garage_3d — expand from 4 to 8 enterable interiors
-    { glb: 'speedway_pit_garage_3d.glb', placements: (function(){
+    // Wave 25: ss_coastal_pit_paddock_3d — 4 cantilevered F1 paddock buildings (cleared strictly outside Pit Straight |x|<26!)
+    { glb: 'ss_coastal_pit_paddock_3d.glb', placements: (function(){
         const arr = []; const n = 4;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 1.2;
-          const r = 28 + (i % 3) * 6;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 6.2, rotY: a + Math.PI });
+          const r = 34 + (i % 3) * 8;
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          if (Math.abs(px) < 26 && pz > -95 && pz < 35) px = px < 0 ? -30 : 30;
+          arr.push({ pos: [px, 0, pz], h: 6.8, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
-    // Wave 6: speedway_grandstand_3d — expand from 6 to 12 commercial shops
+    // Wave 6: speedway_grandstand_3d — expand from 6 to 12 commercial shops (Pit Straight cleared!)
     { glb: 'speedway_grandstand_3d.glb', placements: (function(){
         const arr = []; const n = 6;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.8;
           const r = 48 + (i % 3) * 7;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 9.5, rotY: a + Math.PI });
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          if (Math.abs(px) < 26 && pz > -95 && pz < 35) px = px < 0 ? -30 : 30;
+          arr.push({ pos: [px, 0, pz], h: 9.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'commercial_shops' },
-    // Wave 6: observatory_tower_3d — 18 modular towers
-    { glb: 'observatory_tower_3d.glb', placements: (function(){
+    // Wave 22: speedway_grandstand_3d — 18 cantilevered spectator grandstands (Pit Straight cleared!)
+    { glb: 'speedway_grandstand_3d.glb', placements: (function(){
         const arr = []; const n = 18;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.15;
-          const r = 40 + (i % 5) * 10;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 14.0 + (i % 4) * 2, rotY: a + Math.PI });
+          const r = 52 + (i % 5) * 12;
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          if (Math.abs(px) < 26 && pz > -95 && pz < 35) px = px < 0 ? -30 : 30;
+          arr.push({ pos: [px, 0, pz], h: 10.5 + (i % 3) * 1.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
-    // Wave 6: cyber_vending_prop — 16 hero story props
-    { glb: 'cyber_vending_prop.glb', placements: (function(){
-        const arr = []; const n = 16;
+    // Wave 22: ss_coastal_pit_paddock_3d — 10 trackside marshal & hospitality bays (Pit Straight cleared!)
+    { glb: 'ss_coastal_pit_paddock_3d.glb', placements: (function(){
+        const arr = []; const n = 10;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.3;
-          const r = 22 + (i % 4) * 5;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 2.5, rotY: a + Math.PI });
+          const r = 44 + (i % 4) * 8;
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          if (Math.abs(px) < 26 && pz > -95 && pz < 35) px = px < 0 ? -30 : 30;
+          arr.push({ pos: [px, 0, pz], h: 6.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // Wave 6: ornate_chest_3d — 28 interactive treasure chests (spawn-safe)
-    { glb: 'ornate_chest_3d.glb', placements: (function(){
+    // Wave 22: speedway_palm_tree_3d — 28 coastal fan palms (Pit Straight cleared!)
+    { glb: 'speedway_palm_tree_3d.glb', placements: (function(){
         const arr = []; const n = 28;
         for (let i = 0; i < n; i++) {
           let a = (Math.PI * 2 / n) * i + 0.5;
-          const r = 16 + (i % 5) * 7;
+          const r = 36 + (i % 5) * 10;
           let px = Math.cos(a)*r, pz = Math.sin(a)*r;
-          if (pz > 4 && Math.abs(px) < 6.5) { a += 0.5; px = Math.cos(a)*r; pz = Math.sin(a)*r; }
-          arr.push({ pos: [px, 0, pz], h: 1.05, rotY: a + Math.PI });
+          if (Math.abs(px) < 26 && pz > -95 && pz < 35) px = px < 0 ? -30 : 30;
+          arr.push({ pos: [px, 0, pz], h: 10.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'interactive_props' },
@@ -6619,31 +6688,31 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // gothic_castle_keep — 3 monumental dark crypt citadels
-    { glb: 'gothic_castle_keep.glb', placements: (function(){
+    // Wave 22: sc_abyssal_cathedral_arch_3d — 3 monumental Gothic basalt cathedral nave bays
+    { glb: 'sc_abyssal_cathedral_arch_3d.glb', placements: (function(){
         const arr = []; const n = 3;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.5;
-          const r = 48 + i * 7;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 18.0, rotY: a + Math.PI });
+          const r = 46 + i * 7;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 13.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'landmarks' },
-    // Wave 5: 4 sculpted crypt shrines (enterable interiors) at R=36m
-    { glb: 'fantasy_village_cottage_3d.glb', placements: (function(){
+    // Wave 22: mod_trim_gothic_vault_bay — 4 sculpted vaulted crypt alcoves (replaces sunlit cottages!)
+    { glb: 'mod_trim_gothic_vault_bay.glb', placements: (function(){
         const arr = []; const n = 4;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.7;
-          arr.push({ pos: [Math.cos(a)*36, 0, Math.sin(a)*36], h: 5.8, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*36, 0, Math.sin(a)*36], h: 11.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
-    // Wave 5: 4 sculpted relic stalls (commercial shops) at R=26m
-    { glb: 'bazaar_stall_3d.glb', placements: (function(){
+    // Wave 22: catacomb_gothic_pillar_3d — 4 sculpted crypt colonnade shrines (replaces bazaar tents!)
+    { glb: 'catacomb_gothic_pillar_3d.glb', placements: (function(){
         const arr = []; const n = 4;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 1.1;
-          arr.push({ pos: [Math.cos(a)*26, 0, Math.sin(a)*26], h: 4.2, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*26, 0, Math.sin(a)*26], h: 10.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'commercial_shops' },
@@ -6651,33 +6720,33 @@ const _SCULPTED_ARCH_KITS = {
     { glb: 'cedar_river_skiff.glb', placements: [
         { pos: [-18, 0, -28], h: 1.35 }, { pos: [18, 0, -28], h: 1.35, rotY: Math.PI },
       ], taxCategory: 'vehicles_mounts' },
-    // Wave 6: gothic_castle_keep — expand from 3 to 5 landmarks
-    { glb: 'gothic_castle_keep.glb', placements: (function(){
+    // Wave 22: sc_abyssal_cathedral_arch_3d — outer crypt nave arches
+    { glb: 'sc_abyssal_cathedral_arch_3d.glb', placements: (function(){
         const arr = []; const n = 2;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 1.8;
           const r = 62 + i * 8;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 18.0, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 13.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'landmarks' },
-    // Wave 6: fantasy_village_cottage_3d — expand from 4 to 9 enterable interiors
-    { glb: 'fantasy_village_cottage_3d.glb', placements: (function(){
+    // Wave 22: mod_trim_gothic_vault_bay — outer vaulted crypt chambers
+    { glb: 'mod_trim_gothic_vault_bay.glb', placements: (function(){
         const arr = []; const n = 5;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 1.3;
           const r = 42 + (i % 3) * 6;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 5.8, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 11.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
-    // Wave 6: bazaar_stall_3d — expand from 4 to 9 commercial shops
-    { glb: 'bazaar_stall_3d.glb', placements: (function(){
+    // Wave 22: catacomb_gothic_pillar_3d — outer relic pillars
+    { glb: 'catacomb_gothic_pillar_3d.glb', placements: (function(){
         const arr = []; const n = 5;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 1.7;
           const r = 30 + (i % 3) * 5;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 4.2, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 10.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'commercial_shops' },
@@ -6723,23 +6792,23 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
-    // Wave 6F: bazaar_stall_3d — 3 more outer relic stalls (r=36..42, spawn-safe)
-    { glb: 'bazaar_stall_3d.glb', placements: (function(){
+    // Wave 22: catacomb_gothic_pillar_3d — outer relic shrines (replaces bazaar stalls!)
+    { glb: 'catacomb_gothic_pillar_3d.glb', placements: (function(){
         const arr = []; const n = 3;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 2.0;
           const r = 36 + i * 3;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 4.2, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 10.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'commercial_shops' },
-    // Wave 6F: fantasy_village_cottage_3d — 3 more outer crypt cottages (r=46..54, spawn-safe)
-    { glb: 'fantasy_village_cottage_3d.glb', placements: (function(){
+    // Wave 22: mod_trim_gothic_vault_bay — outer crypt chambers (replaces village cottages!)
+    { glb: 'mod_trim_gothic_vault_bay.glb', placements: (function(){
         const arr = []; const n = 3;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 2.6;
           const r = 46 + i * 4;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 5.8, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 11.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
@@ -6783,13 +6852,13 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
-    // fantasy_village_cottage_3d — 8 half-timbered medieval cottages
+    // Wave 24: Restore mossy storybook stone cottages in Aethergate Hero Plaza
     { glb: 'fantasy_village_cottage_3d.glb', placements: (function(){
         const arr = []; const n = 8;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.6;
-          const r = 16 + (i % 3) * 6;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 6.0, rotY: a + Math.PI });
+          const r = 18 + (i % 3) * 6;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 6.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
@@ -6927,33 +6996,33 @@ const _SCULPTED_ARCH_KITS = {
       })(), taxCategory: 'vehicles_mounts' },
   ],
   taste_arena: [
-    // Hero Culinary Citadel & Arrival Framing FIRST so they load in <300ms before perimeter rings
-    { glb: 'gothic_castle_keep.glb', placements: [
-        { pos: [0, 0, -56], h: 21.0, rotY: 0.0 },
-        { pos: [-34, 0, -48], h: 18.5, rotY: 0.35 },
-        { pos: [34, 0, -48], h: 18.5, rotY: -0.35 },
+    // Wave 22: 100% Cohesive Mediterranean Culinary Colosseum (ZERO medieval castles, pagodas, or sports cars!)
+    { glb: 'mod_trim_stone_wall_arch.glb', placements: [
+        { pos: [0, 0, -56], h: 11.5, rotY: 0.0 },
+        { pos: [-34, 0, -48], h: 11.0, rotY: 0.35 },
+        { pos: [34, 0, -48], h: 11.0, rotY: -0.35 },
       ], taxCategory: 'landmarks' },
     { glb: 'fantasy_stone_arch_3d.glb', placements: [
         { pos: [0, 0, -14.5], h: 8.2, rotY: 0.0 },
       ], taxCategory: 'landmarks', walkable: true },
-    { glb: 'zen_pagoda_shrine_3d.glb', placements: [
-        { pos: [0, 0, -24.5], h: 13.0, rotY: 0.0 },
+    { glb: 'ta_grand_culinary_kitchen_3d.glb', placements: [
+        { pos: [0, 0, -24.5], h: 5.2, rotY: 0.0 },
       ], taxCategory: 'landmarks' },
-    { glb: 'fantasy_village_cottage_3d.glb', placements: [
-        { pos: [-14, 0, -18], h: 7.2, rotY: 0.4 },
-        { pos: [14, 0, -18], h: 7.2, rotY: -0.4 },
-        { pos: [-20, 0, -11], h: 6.8, rotY: 0.65 },
-        { pos: [20, 0, -11], h: 6.8, rotY: -0.65 },
+    { glb: 'ta_grand_culinary_kitchen_3d.glb', placements: [
+        { pos: [-14, 0, -18], h: 4.8, rotY: 0.4 },
+        { pos: [14, 0, -18], h: 4.8, rotY: -0.4 },
+        { pos: [-20, 0, -11], h: 4.8, rotY: 0.65 },
+        { pos: [20, 0, -11], h: 4.8, rotY: -0.65 },
       ], taxCategory: 'enterable_interiors' },
     { glb: 'bazaar_stall_3d.glb', placements: [
         { pos: [-10.5, 0, -9.5], h: 4.5, rotY: 0.45 },
         { pos: [10.5, 0, -9.5], h: 4.5, rotY: -0.45 },
       ], taxCategory: 'commercial_shops' },
-    { glb: 'zen_machiya_teahouse_3d.glb', placements: [
-        { pos: [-16, 0, -14], h: 6.2, rotY: 0.38 },
-        { pos: [16, 0, -14], h: 6.2, rotY: -0.38 },
+    { glb: 'ta_grand_culinary_kitchen_3d.glb', placements: [
+        { pos: [-16, 0, -14], h: 4.8, rotY: 0.38 },
+        { pos: [16, 0, -14], h: 4.8, rotY: -0.38 },
       ], taxCategory: 'enterable_interiors' },
-    { glb: 'zen_sakura_tree_3d.glb', placements: [
+    { glb: 'fantasy_oak_tree_3d.glb', placements: [
         { pos: [-13, 0, -22], h: 9.2, rotY: 0.2 },
         { pos: [13, 0, -22], h: 9.2, rotY: -0.5 },
         { pos: [-22, 0, -4], h: 9.2, rotY: 1.1 },
@@ -6974,12 +7043,12 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'transit_infra', walkable: true },
-    // fantasy_watchtower_3d — 4 perimeter towers at R=48
-    { glb: 'fantasy_watchtower_3d.glb', placements: (function(){
+    // mod_trim_stone_wall_arch — 4 Mediterranean perimeter colosseum arch bays at R=48
+    { glb: 'mod_trim_stone_wall_arch.glb', placements: (function(){
         const arr = [];
         for (let i = 0; i < 4; i++) {
           const a = (Math.PI * 2 / 4) * i + Math.PI / 4;
-          arr.push({ pos: [Math.cos(a)*48, 0, Math.sin(a)*48], h: 13.5, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*48, 0, Math.sin(a)*48], h: 9.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
@@ -7011,17 +7080,17 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // Wave 33C: 2 parked showcase vehicles moved off arrival grass to [±38,0,-46]
-    { glb: 'crimson_coupe_hero.glb', placements: [
-        { pos: [-38, 0, -46], h: 1.42, rotY: 0.4 }, { pos: [38, 0, -46], h: 1.42, rotY: -0.6 },
+    // Wave 22: 2 docked spice-canal cedar skiffs (replaces out-of-place sports cars!)
+    { glb: 'cedar_river_skiff.glb', placements: [
+        { pos: [-58, 0, -48], h: 1.6, rotY: 0.4 }, { pos: [58, 0, -48], h: 1.6, rotY: -0.6 },
       ], taxCategory: 'vehicles_mounts' },
-    // Wave 6: gothic_castle_keep — 4 landmarks
-    { glb: 'gothic_castle_keep.glb', placements: (function(){
+    // Wave 22: mod_trim_stone_wall_arch — 4 outer colosseum arch landmarks
+    { glb: 'mod_trim_stone_wall_arch.glb', placements: (function(){
         const arr = []; const n = 4;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.7;
           const r = 56 + i * 6;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 18.0, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 11.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'landmarks' },
@@ -7035,13 +7104,13 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'transit_infra', walkable: true },
-    // Wave 6: fantasy_watchtower_3d — expand from 4 to 14 modular towers
-    { glb: 'fantasy_watchtower_3d.glb', placements: (function(){
+    // Wave 22: mod_trim_stone_wall_arch — 10 perimeter amphitheater arch bays
+    { glb: 'mod_trim_stone_wall_arch.glb', placements: (function(){
         const arr = []; const n = 10;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.5;
-          const r = 38 + (i % 4) * 8;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 13.5 + (i % 3), rotY: a + Math.PI });
+          const r = 46 + (i % 4) * 6;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 9.5 + (i % 3), rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
@@ -7055,13 +7124,13 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'commercial_shops' },
-    // Wave 6: zen_machiya_teahouse_3d — 6 enterable interiors
-    { glb: 'zen_machiya_teahouse_3d.glb', placements: (function(){
+    // Wave 22: ta_grand_culinary_kitchen_3d — 6 tasting kitchens (replaces Japanese teahouses!)
+    { glb: 'ta_grand_culinary_kitchen_3d.glb', placements: (function(){
         const arr = []; const n = 6;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.6;
           const r = 30 + (i % 3) * 5;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 5.8, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 4.8, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
@@ -7075,7 +7144,7 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // Wave 6: ornate_chest_3d — 20 interactive treasure chests (spawn-safe)
+    // Wave 6: ornate_chest_3d — 20 interactive spice chests (spawn-safe)
     { glb: 'ornate_chest_3d.glb', placements: (function(){
         const arr = []; const n = 20;
         for (let i = 0; i < n; i++) {
@@ -7087,17 +7156,17 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'interactive_props' },
-    // Wave 6: crimson_coupe_hero — tucked cleanly behind outer perimeter arches (zero grass clutter)
-    { glb: 'crimson_coupe_hero.glb', placements: [
-        { pos: [-44, 0, -48], h: 1.42, rotY: 0.6 },
-        { pos: [44, 0, -48], h: 1.42, rotY: -0.6 },
+    // Wave 22: 2 outer Spice Canal cedar skiffs
+    { glb: 'cedar_river_skiff.glb', placements: [
+        { pos: [-62, 0, -52], h: 1.6, rotY: 0.6 },
+        { pos: [62, 0, -52], h: 1.6, rotY: -0.6 },
       ], taxCategory: 'vehicles_mounts' },
   ],
   founders_campus: [
-    { glb: 'sw_computing_wings_01.glb', placements: [
+    { glb: 'fc_modern_campus_tower_3d.glb', placements: [
         { pos: [0, 0, -56], h: 14.5, rotY: 0.0 },
-        { pos: [-34, 0, -46], h: 12.5, rotY: 0.35 },
-        { pos: [34, 0, -46], h: 12.5, rotY: -0.35 },
+        { pos: [-34, 0, -46], h: 13.0, rotY: 0.35 },
+        { pos: [34, 0, -46], h: 13.0, rotY: -0.35 },
       ], taxCategory: 'modular_towers' },
     { glb: 'sw_library_atrium_01.glb', placements: [
         { pos: [-17, 0, -22], h: 7.4, rotY: 0.35 },
@@ -7113,7 +7182,8 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [-30, 0, -22], h: 13.0, rotY: 0.8 },
         { pos: [30, 0, -22], h: 13.0, rotY: -0.8 },
       ], taxCategory: 'modular_towers' },
-    { glb: 'zen_machiya_teahouse_3d.glb', placements: [
+    // Wave 22: fc_modern_campus_tower_3d & fc_glass_pavilion_3d (replaces Japanese teahouses, bazaar tents, grandstands & gold domes!)
+    { glb: 'fc_glass_pavilion_3d.glb', placements: [
         { pos: [-16, 0, -10], h: 6.4, rotY: 0.42 },
         { pos: [16, 0, -10], h: 6.4, rotY: -0.42 },
       ], taxCategory: 'enterable_interiors' },
@@ -7123,19 +7193,19 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [-18, 0, 4], h: 8.8 },
         { pos: [18, 0, 4], h: 8.8 },
       ], taxCategory: 'landmarks' },
-    { glb: 'bazaar_stall_3d.glb', placements: [
-        { pos: [-14, 0, 6], h: 4.2 },
-        { pos: [14, 0, 6], h: 4.2 },
+    { glb: 'fc_glass_pavilion_3d.glb', placements: [
+        { pos: [-14, 0, 6], h: 5.4 },
+        { pos: [14, 0, 6], h: 5.4 },
       ], taxCategory: 'commercial_shops' },
     { glb: 'sw_gazebo_01.glb', placements: [
         { pos: [0, 0, -17], h: 8.2, rotY: 0.0 },
       ], taxCategory: 'transit_infra', walkable: true },
-    { glb: 'speedway_grandstand_3d.glb', placements: [
-        { pos: [-23, 0, 10], h: 7.0, rotY: 1.2 },
-        { pos: [23, 0, 10], h: 7.0, rotY: -1.2 },
+    { glb: 'fc_modern_campus_tower_3d.glb', placements: [
+        { pos: [-26, 0, 14], h: 11.5, rotY: 1.2 },
+        { pos: [26, 0, 14], h: 11.5, rotY: -1.2 },
       ], taxCategory: 'landmarks' },
-    { glb: 'observatory_tower_3d.glb', placements: [
-        { pos: [0, 0, -31], h: 14.5, rotY: 0.0 },
+    { glb: 'fc_modern_campus_tower_3d.glb', placements: [
+        { pos: [0, 0, -34], h: 14.0, rotY: 0.0 },
       ], taxCategory: 'landmarks' },
     { glb: 'speedway_palm_tree_3d.glb', placements: [
         { pos: [-15, 0, -18], h: 7.8, rotY: 0.2 },
@@ -8438,8 +8508,34 @@ function animate(now){
       'player'
     );
     drivingEnt.x = nx; drivingEnt.z = nz;
-    // Sunset Speedway track realism: keep Crimson GT locked cleanly onto dark asphalt (never riding outer FIA curbs!)
+    // Sunset Speedway track realism: keep Crimson GT locked cleanly onto 2.24 km coastal spline asphalt!
+    let _speedwayTrackY = null;
     if (_initWorldId === 'sunset_speedway') {
+      if (window.__cereSpeedwaySpline && window.__cereSpeedwaySpline.projectPoint) {
+        const proj = window.__cereSpeedwaySpline.projectPoint(new THREE.Vector3(drivingEnt.x, 0, drivingEnt.z));
+        _speedwayTrackY = proj.y + 0.08;
+        const maxOff = (window.__cereSpeedwaySpline.halfWidth || 7.5) - 0.6;
+        if (proj.distance > maxOff) {
+          driveSpeed *= Math.pow(0.84, dt);
+          const pullT = Math.min(1, dt * 4.5);
+          drivingEnt.x += (proj.point.x - drivingEnt.x) * pullT;
+          drivingEnt.z += (proj.point.z - drivingEnt.z) * pullT;
+          const tangent = proj.tangent || window.__cereSpeedwaySpline.curve.getTangentAt(proj.t);
+          const targetRot = Math.atan2(tangent.x, tangent.z);
+          let diffR = targetRot - drivingEnt.rotY;
+          while (diffR > Math.PI) diffR -= Math.PI * 2;
+          while (diffR < -Math.PI) diffR += Math.PI * 2;
+          drivingEnt.rotY += diffR * Math.min(1, dt * 6.0);
+        } else if ((keys['w'] || keys['arrowup'] || touchMoveY < -0.2) && Math.abs(carSteer) < 0.18 && Math.abs(driveSpeed) > 4.0) {
+          const tangent = proj.tangent || window.__cereSpeedwaySpline.curve.getTangentAt(proj.t);
+          const targetRot = Math.atan2(tangent.x, tangent.z);
+          let diffC = targetRot - drivingEnt.rotY;
+          while (diffC > Math.PI) diffC -= Math.PI * 2;
+          while (diffC < -Math.PI) diffC += Math.PI * 2;
+          drivingEnt.rotY += diffC * Math.min(1, dt * 3.8);
+        }
+      } else {
+      // Fallback to old ring geometry logic
       let rad = Math.hypot(drivingEnt.x, drivingEnt.z);
       if (rad < 25.0 || rad > 36.0) {
         driveSpeed *= Math.pow(0.86, dt);
@@ -8470,6 +8566,7 @@ function animate(now){
         const cornerLean = Math.max(-0.14, Math.min(0.14, -0.065 + diffC * 0.18));
         drivingEnt.leanZ = (drivingEnt.leanZ || 0) + (cornerLean - (drivingEnt.leanZ || 0)) * Math.min(1, dt * 6.5);
       }
+      }
     }
     // Dynamically scale volumetric supersonic afterburner cones along -Z when speed > 4.0
     const fms = starterCar.flameMeshes;
@@ -8483,7 +8580,7 @@ function animate(now){
         fm.scale.set(0.75 + flameIntensity * 0.25 * flick, 0.75 + flameIntensity * 0.25, 0.65 + flameIntensity * 0.55 * flicker * flick);
       }
     }
-    const carY = groundHeightAt(drivingEnt.x, drivingEnt.z);
+    const carY = (typeof _speedwayTrackY === 'number') ? _speedwayTrackY : groundHeightAt(drivingEnt.x, drivingEnt.z);
     drivingEnt.obj3d.position.set(drivingEnt.x, carY, drivingEnt.z);
     drivingEnt.obj3d.rotation.y = drivingEnt.rotY;
     drivingEnt.obj3d.rotation.z = drivingEnt.leanZ || 0;
@@ -8812,6 +8909,34 @@ function animate(now){
     camShake *= Math.pow(0.02, dt);
   }
 
+  if (window.__cereCameraOverride && Array.isArray(window.__cereCameraOverride.pos)) {
+    const _co = window.__cereCameraOverride;
+    camera.position.set(_co.pos[0], _co.pos[1], _co.pos[2]);
+    if (Array.isArray(_co.lookAt)) camera.lookAt(_co.lookAt[0], _co.lookAt[1], _co.lookAt[2]);
+  }
+
+  if (window.__cereShowcaseChaseCam && drivingEnt && !window.__cereCameraOverride) {
+    const dist = 7.2;
+    const height = 2.6;
+    const lookAhead = 14.0;
+    const rotY = drivingEnt.rotY || 0;
+    const ex = (drivingEnt.obj3d && drivingEnt.obj3d.position) ? drivingEnt.obj3d.position.x : (drivingEnt.x || 0);
+    const ey = (drivingEnt.obj3d && drivingEnt.obj3d.position) ? drivingEnt.obj3d.position.y : (typeof groundHeightAt === 'function' ? groundHeightAt(ex, drivingEnt.z || 0) : 0);
+    const ez = (drivingEnt.obj3d && drivingEnt.obj3d.position) ? drivingEnt.obj3d.position.z : (drivingEnt.z || 0);
+    const cx = ex - Math.sin(rotY) * dist;
+    const cz = ez - Math.cos(rotY) * dist;
+    const cy = ey + height;
+    const targetCam = new THREE.Vector3(cx, cy, cz);
+    if (camera.position.distanceTo(targetCam) > 16) camera.position.copy(targetCam);
+    else camera.position.lerp(targetCam, 0.16);
+    camera.lookAt(ex + Math.sin(rotY) * lookAhead, ey + 1.4, ez + Math.cos(rotY) * lookAhead);
+  }
+
+  // Update MultiZone system
+  if (window.__cereMultiZone && window.__cereMultiZone.update) {
+    window.__cereMultiZone.update(dt, tSec, playerX, playerZ);
+  }
+
   if (composer && WF.bloom_postfx) {
     composer.render();
   } else {
@@ -8819,6 +8944,10 @@ function animate(now){
     lastSceneDrawCalls = renderer.info.render.calls;
     lastSceneTriangles = renderer.info.render.triangles;
   }
+  window.__cereLastRenderStats = {
+    drawCalls: lastSceneDrawCalls || renderer.info.render.calls || 0,
+    triangles: lastSceneTriangles || renderer.info.render.triangles || 0,
+  };
 
   renderChatBubbles3D();
   fpsFrames++;
@@ -9513,6 +9642,7 @@ window.__cereGauntlet = {
   THREE, scene, camera, renderer, sunLight, hemiLight, TerrainMesh, matGrass, matStone,
   starterCar, gltfLoader, worldId: _initWorldId, groundHeightAt, fantasyBiomeRefs,
   loadedModules: [], moduleErrors: [],
+  playerRig,
   registerTick: (fn) => { if (typeof fn === 'function') _gauntletTicks.push(fn); },
   runTicks: (dt, elapsed) => { for (const fn of _gauntletTicks) { try { fn(dt, elapsed); } catch(_) {} } },
 };
@@ -9520,43 +9650,171 @@ window.__cereGauntlet = {
 requestAnimationFrame(() => { requestAnimationFrame(() => { window.__cereReady = true; }); });
 setTimeout(() => { try { if (typeof window.__cereAutoRegisterBox3Colliders === 'function') window.__cereAutoRegisterBox3Colliders(); } catch(_) {} }, 2500);
 
-// === Seasonal Holiday Prop & Weather Hook ===
+// === World Telemetry & Seasonal Holiday Prop & Weather Hook ===
+window.__cereStartShowcaseDrive = function(speed) {
+  if (typeof starterCar !== 'undefined' && starterCar) {
+    drivingEnt = starterCar;
+    driveSpeed = Number(speed || 26);
+    if (typeof playerRig !== 'undefined' && playerRig) playerRig.visible = false;
+    window.__cereShowcaseChaseCam = true;
+    return true;
+  }
+  return false;
+};
+
+window.__cereWorldTelemetry = function() {
+  const mz = window.__cereMultiZone || null;
+  const rs = window.__cereLastRenderStats || {};
+  return {
+    worldId: _initWorldId,
+    worldSizeM: (mz && mz.worldSizeM) || (_worldSpec && _worldSpec.size_m) || 240,
+    playRadiusM: (mz && mz.playRadiusM) || (_worldSpec && _worldSpec.play_radius_m) || 100,
+    drawCalls: rs.drawCalls || lastSceneDrawCalls || 0,
+    triangles: rs.triangles || lastSceneTriangles || 0,
+    zones: (mz && Array.isArray(mz.zones)) ? mz.zones.length : 1,
+    activeZone: (mz && mz.activeZone) || 'main',
+    fastTravelCount: (mz && Array.isArray(mz.fastTravelPoints)) ? mz.fastTravelPoints.length : 0,
+    splineLenM: (mz && mz.splineLenM) || 0,
+    seasonalHoliday: (window.__cereSeasonalState && window.__cereSeasonalState.holidayId) || null,
+  };
+};
+
 const _SEASONAL_PROPS = {
-  winter_frost:     { glb: 'winter_snowman_3d.glb',     particle: 'snow',    color: [0.9, 0.95, 1.0] },
-  lunar_lantern:    { glb: 'lunar_festival_lantern_3d.glb', particle: 'lantern', color: [1.0, 0.6, 0.1] },
-  harvest_haunt:    { glb: 'harvest_jackolantern_3d.glb', particle: 'petal',  color: [1.0, 0.5, 0.0] },
-  summer_solstice:  { glb: 'solstice_sun_banner_3d.glb',  particle: 'confetti', color: [1.0, 0.9, 0.2] },
-  diwali_lights:    { glb: 'diwali_starlight_diya_3d.glb', particle: 'lantern', color: [1.0, 0.7, 0.1] },
-  sakura_golden_week:{ glb: 'sakura_blossom_arch_3d.glb', particle: 'petal',  color: [1.0, 0.7, 0.8] },
-  carnival_rio:     { glb: 'carnival_feather_plume_3d.glb', particle: 'confetti', color: [0.2, 0.8, 1.0] },
+  winter_frost:      { glb: 'winter_snowman_3d.glb',          particle: 'snow',     color: [0.85, 0.94, 1.0], fogHex: 0x162b4d, fogDensity: 0.0052, bgHex: 0x102240, sunHex: 0x99ccff, sunInt: 1.15, hemiSky: 0x6ba8ff, hemiGnd: 0x22334c, driftY: -1.4, size: 0.42 },
+  lunar_lantern:     { glb: 'lunar_festival_lantern_3d.glb',  particle: 'lantern',  color: [1.0, 0.62, 0.14], fogHex: 0x150e2b, fogDensity: 0.0048, bgHex: 0x0d0920, sunHex: 0xff9b3d, sunInt: 1.05, hemiSky: 0x45308a, hemiGnd: 0x3b1e10, driftY: 0.75, size: 0.65 },
+  harvest_haunt:     { glb: 'harvest_jackolantern_3d.glb',    particle: 'petal',    color: [1.0, 0.45, 0.08], fogHex: 0x2c160e, fogDensity: 0.0054, bgHex: 0x1e0e08, sunHex: 0xff7b29, sunInt: 1.25, hemiSky: 0x8c4218, hemiGnd: 0x2a1408, driftY: -0.65, size: 0.48 },
+  summer_solstice:   { glb: 'solstice_sun_banner_3d.glb',     particle: 'confetti', color: [1.0, 0.90, 0.28], fogHex: 0x7c5a2b, fogDensity: 0.0028, bgHex: 0x624822, sunHex: 0xffe28a, sunInt: 2.15, hemiSky: 0xffd27d, hemiGnd: 0x5c4220, driftY: 0.35, size: 0.45 },
+  diwali_lights:     { glb: 'diwali_starlight_diya_3d.glb',   particle: 'lantern',  color: [1.0, 0.75, 0.18], fogHex: 0x1d1130, fogDensity: 0.0046, bgHex: 0x120922, sunHex: 0xffbb44, sunInt: 1.15, hemiSky: 0x5e349c, hemiGnd: 0x3d220a, driftY: 0.55, size: 0.58 },
+  sakura_golden_week:{ glb: 'sakura_blossom_arch_3d.glb',     particle: 'petal',    color: [1.0, 0.72, 0.84], fogHex: 0x523149, fogDensity: 0.0036, bgHex: 0x3d2339, sunHex: 0xffc6d9, sunInt: 1.75, hemiSky: 0xffb3cf, hemiGnd: 0x452d36, driftY: -0.55, size: 0.52 },
+  carnival_rio:      { glb: 'carnival_feather_plume_3d.glb',  particle: 'confetti', color: [0.22, 0.86, 1.0], fogHex: 0x1b344d, fogDensity: 0.0032, bgHex: 0x13263a, sunHex: 0xffe07a, sunInt: 1.90, hemiSky: 0x5ce1e6, hemiGnd: 0x3a2540, driftY: -0.45, size: 0.48 },
 };
 window.__cereSeasonalState = null;
 window.__cereWebGLContextLostCount = 0;
 window.__cereApplySeasonalHoliday = function(holidayId) {
-  if (!_SEASONAL_PROPS[holidayId] || !scene || !gltfLoader) return;
+  if (!_SEASONAL_PROPS[holidayId] || !scene) return;
   const cfg = _SEASONAL_PROPS[holidayId];
-  const gh = groundHeightAt ? groundHeightAt(4.5, -6.0) : 0;
-  gltfLoader.load('/v1/media/seasonal/' + cfg.glb, function(gltf) {
-    const obj = gltf.scene || gltf.scenes[0];
-    if (!obj) return;
-    obj.position.set(4.5, gh, -6.0);
-    obj.scale.setScalar(0.5);
-    scene.add(obj);
-    // Lightweight particle group
-    const pCount = 200;
+  // Clean up any previous seasonal overlay
+  if (window.__cereSeasonalState && window.__cereSeasonalState.group) {
+    try { scene.remove(window.__cereSeasonalState.group); } catch (_) {}
+  }
+  const seasonGroup = new THREE.Group();
+  seasonGroup.name = 'SeasonalHolidayOverlay_' + holidayId;
+  scene.add(seasonGroup);
+
+  // 1. Immediate dramatic lighting, fog, and atmosphere transformation (independent of GLB network load)
+  try {
+    const keepSkyTex = (holidayId === 'summer_solstice' && scene.background && scene.background.isTexture);
+    if (!keepSkyTex) scene.background = new THREE.Color(cfg.bgHex);
+    scene.fog = new THREE.FogExp2(cfg.fogHex, cfg.fogDensity);
+    // [Wave 3A/4A] Night/dusk holidays darken scene realistically; daytime holidays restore 1.15 IBL & low golden sun
+    const nightHolidays = ['lunar_lantern', 'diwali_lights', 'harvest_haunt', 'winter_frost'];
+    const duskHolidays = ['sakura_golden_week'];
+    const isNight = nightHolidays.includes(holidayId);
+    const isDusk = duskHolidays.includes(holidayId);
+    const sunInt = isNight ? 0.28 : isDusk ? 0.55 : cfg.sunInt;
+    const hemiInt = isNight ? 0.36 : isDusk ? 0.58 : 1.05;
+    const envInt = isNight ? 0.38 : isDusk ? 0.65 : 1.15;
+    if (sunLight) {
+      sunLight.color.setHex(cfg.sunHex);
+      sunLight.intensity = sunInt;
+      if (holidayId === 'summer_solstice') sunLight.position.set(55, 18, -32);
+    }
+    if (hemiLight) {
+      hemiLight.color.setHex(cfg.hemiSky);
+      hemiLight.groundColor.setHex(cfg.hemiGnd);
+      hemiLight.intensity = hemiInt;
+    }
+    if (scene && scene.environment) scene.environmentIntensity = envInt;
+    // Add warm festival accent light near player
+    const px = typeof playerX === 'number' ? playerX : 0;
+    const pz = typeof playerZ === 'number' ? playerZ : 0;
+    const gh = groundHeightAt ? groundHeightAt(px, pz) : 0;
+    const festLight = new THREE.PointLight(cfg.sunHex, 3.2, 48);
+    festLight.position.set(px, gh + 8.5, pz - 6.0);
+    seasonGroup.add(festLight);
+    // [Wave 3A] Spawn 6 warm glowing PointLights around the courtyard so ground & avatars pool in golden festival light
+    for (let li = 0; li < 6; li++) {
+      const ang = (li / 6) * Math.PI * 2;
+      const lx = px + Math.cos(ang) * 26;
+      const lz = pz + Math.sin(ang) * 26;
+      const y = groundHeightAt ? groundHeightAt(lx, lz) + 4.5 : gh + 4.5;
+      const pgl = new THREE.PointLight(0xffb347, 4.5, 38);
+      pgl.position.set(lx, y, lz);
+      seasonGroup.add(pgl);
+    }
+
+    // 2. Immediate 320 soft radial-textured seasonal particles (map: warmGlowTex, alphaTest: 0.01)
+    const pCount = 320;
     const pGeo = new THREE.BufferGeometry();
     const pPos = new Float32Array(pCount * 3);
+    const pCol = new Float32Array(pCount * 3);
+    const baseC = new THREE.Color(...cfg.color);
     for (let i = 0; i < pCount; i++) {
-      pPos[i*3]   = 4.5 + (Math.random() - 0.5) * 30;
-      pPos[i*3+1] = gh + Math.random() * 15 + 2;
-      pPos[i*3+2] = -6.0 + (Math.random() - 0.5) * 30;
+      pPos[i * 3]     = px + (Math.random() - 0.5) * 65;
+      pPos[i * 3 + 1] = gh + 1.0 + Math.random() * 22;
+      pPos[i * 3 + 2] = pz + (Math.random() - 0.5) * 65;
+      const jitter = 0.85 + Math.random() * 0.3;
+      pCol[i * 3]     = Math.min(1, baseC.r * jitter);
+      pCol[i * 3 + 1] = Math.min(1, baseC.g * jitter);
+      pCol[i * 3 + 2] = Math.min(1, baseC.b * jitter);
     }
     pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
-    const pMat = new THREE.PointsMaterial({ color: new THREE.Color(...cfg.color), size: 0.15, transparent: true, opacity: 0.8 });
+    pGeo.setAttribute('color', new THREE.BufferAttribute(pCol, 3));
+    const pMat = new THREE.PointsMaterial({
+      size: cfg.size || 0.48,
+      map: warmGlowTex,
+      alphaTest: 0.01,
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.88,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
     const points = new THREE.Points(pGeo, pMat);
-    scene.add(points);
-    window.__cereSeasonalState = { holidayId, obj, points };
-  }, undefined, function() {});
+    points.name = 'seasonal_particles_' + holidayId;
+    seasonGroup.add(points);
+
+    // Floating warm lanterns / seasonal beacons for unmistakable festival silhouette
+    if (cfg.particle === 'lantern' || cfg.particle === 'petal') {
+      const orbGeo = new THREE.SphereGeometry(0.28, 10, 8);
+      const orbMat = new THREE.MeshBasicMaterial({ color: baseC, transparent: true, opacity: 0.92 });
+      for (let k = 0; k < 18; k++) {
+        const ang = (k / 18) * Math.PI * 2;
+        const rad = 7 + (k % 3) * 5.5;
+        const orb = new THREE.Mesh(orbGeo, orbMat);
+        orb.position.set(px + Math.cos(ang) * rad, gh + 3.2 + (k % 4) * 1.8, pz + Math.sin(ang) * rad - 4);
+        seasonGroup.add(orb);
+      }
+    }
+
+    window.__cereSeasonalState = { holidayId, group: seasonGroup, points, obj: null };
+    if (window.__cereGauntlet && typeof window.__cereGauntlet.registerTick === 'function') {
+      window.__cereGauntlet.registerTick((dt) => {
+        if (!window.__cereSeasonalState || window.__cereSeasonalState.points !== points) return;
+        const arr = points.geometry.attributes.position.array;
+        const dy = (cfg.driftY || -0.5) * Math.min(dt, 0.05);
+        for (let i = 0; i < pCount; i++) {
+          arr[i * 3 + 1] += dy;
+          if (arr[i * 3 + 1] < gh + 0.5) arr[i * 3 + 1] = gh + 22;
+          if (arr[i * 3 + 1] > gh + 23) arr[i * 3 + 1] = gh + 1.0;
+        }
+        points.geometry.attributes.position.needsUpdate = true;
+      });
+    }
+  } catch (_) {}
+
+  // 3. Optional sculpted seasonal centerpiece GLB (never blocks immediate particles/lighting)
+  if (gltfLoader) {
+    const ghProp = groundHeightAt ? groundHeightAt(4.5, -6.0) : 0;
+    gltfLoader.load('/v1/media/seasonal/' + cfg.glb, function(gltf) {
+      const obj = gltf && (gltf.scene || (gltf.scenes && gltf.scenes[0]));
+      if (!obj || !window.__cereSeasonalState || window.__cereSeasonalState.holidayId !== holidayId) return;
+      obj.position.set(4.5, ghProp, -6.0);
+      obj.scale.setScalar(0.5);
+      seasonGroup.add(obj);
+      window.__cereSeasonalState.obj = obj;
+    }, undefined, function() {});
+  }
 };
 // Auto-apply from URL query
 (function() {

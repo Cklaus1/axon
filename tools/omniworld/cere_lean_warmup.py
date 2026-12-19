@@ -20,8 +20,23 @@ import sys
 import time
 from pathlib import Path
 
-MATHLIB_DIR = "/tmp/mathlib4"
-LEAN_BIN_DIR = "/tmp/elan-root/bin"
+import os
+
+
+def _resolve_persistent_dir(env_key: str, persistent: str, legacy_tmp: str) -> str:
+    val = os.environ.get(env_key)
+    if val:
+        return val
+    if Path(persistent).exists():
+        return persistent
+    if Path(legacy_tmp).exists():
+        return legacy_tmp
+    return persistent
+
+
+ELAN_HOME = _resolve_persistent_dir("AXON_ELAN_HOME", "/var/lib/axon-math/lean4-mirror/elan", "/tmp/elan-root")
+MATHLIB_DIR = _resolve_persistent_dir("AXON_MATHLIB_DIR", "/var/lib/axon-math/lean4-mirror/mathlib4", "/tmp/mathlib4")
+LEAN_BIN_DIR = f"{ELAN_HOME}/bin"
 SMOKE_SRC = """import Mathlib
 
 theorem warmup_smoke : (2 : ℝ) + 2 = 4 := by norm_num
@@ -40,7 +55,7 @@ def check_only() -> int:
     stats = olean_stats()
     print(f"olean files: {stats['olean']}, ilean files: {stats['ilean']}")
     if stats["olean"] < 1000:
-        print("WARN: olean cache looks sparse — run `lake build` in /tmp/mathlib4")
+        print(f"WARN: olean cache looks sparse — run `lake build` in {MATHLIB_DIR}")
         return 1
     print("OK: mathlib olean cache present")
     return 0
@@ -49,7 +64,7 @@ def check_only() -> int:
 def warm() -> int:
     import os
     env = {**os.environ, "PATH": f"{LEAN_BIN_DIR}:" + os.environ.get("PATH", ""),
-           "ELAN_HOME": "/tmp/elan-root", "ELAN_NO_OVERRIDE_NOTICE": "1"}
+           "ELAN_HOME": ELAN_HOME, "ELAN_NO_OVERRIDE_NOTICE": "1"}
     t0 = time.perf_counter()
     # Prime the page cache: read the largest olean blobs once.
     lib = Path(MATHLIB_DIR) / ".lake" / "build" / "lib" / "lean"

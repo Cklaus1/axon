@@ -444,6 +444,9 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                     SourceUnit::TypeScript { name, source } => {
                         merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
                     }
+                    SourceUnit::Axon { name, source } => {
+                        merged.merge(axon_polyglot::parse_axon_to_poly_module(&name, &source)?);
+                    }
                     SourceUnit::PolyIr(m) => merged.merge(m),
                     SourceUnit::C { source, .. } | SourceUnit::Cpp { source, .. } => {
                         if let Ok(sigs) = axon_polyglot::parse_c_signatures(&source) {
@@ -475,6 +478,9 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                     }
                     SourceUnit::TypeScript { name, source } => {
                         merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
+                    }
+                    SourceUnit::Axon { name, source } => {
+                        merged.merge(axon_polyglot::parse_axon_to_poly_module(&name, &source)?);
                     }
                     SourceUnit::PolyIr(m) => merged.merge(m),
                     SourceUnit::C { source, .. } | SourceUnit::Cpp { source, .. } => {
@@ -936,6 +942,9 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                     SourceUnit::TypeScript { name, source } => {
                         merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
                     }
+                    SourceUnit::Axon { name, source } => {
+                        merged.merge(axon_polyglot::parse_axon_to_poly_module(&name, &source)?);
+                    }
                     SourceUnit::PolyIr(m) => merged.merge(m),
                     other => {
                         return Err(PolyglotError::LinkError(format!(
@@ -1013,6 +1022,9 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                     SourceUnit::TypeScript { name, source } => {
                         merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
                     }
+                    SourceUnit::Axon { name, source } => {
+                        merged.merge(axon_polyglot::parse_axon_to_poly_module(&name, &source)?);
+                    }
                     SourceUnit::C { name, source } => {
                         merged.merge(parse_c_to_poly_module(&name, &source, p.parent())?);
                     }
@@ -1037,6 +1049,9 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                     }
                     SourceUnit::TypeScript { name, source } => {
                         merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
+                    }
+                    SourceUnit::Axon { name, source } => {
+                        merged.merge(axon_polyglot::parse_axon_to_poly_module(&name, &source)?);
                     }
                     SourceUnit::C { name, source } => {
                         merged.merge(parse_c_to_poly_module(&name, &source, p.parent())?);
@@ -1070,6 +1085,9 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                     }
                     SourceUnit::TypeScript { name, source } => {
                         merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
+                    }
+                    SourceUnit::Axon { name, source } => {
+                        merged.merge(axon_polyglot::parse_axon_to_poly_module(&name, &source)?);
                     }
                     SourceUnit::C { name, source } => {
                         merged.merge(parse_c_to_poly_module(&name, &source, p.parent())?);
@@ -1159,6 +1177,9 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                     }
                     SourceUnit::TypeScript { name, source } => {
                         merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
+                    }
+                    SourceUnit::Axon { name, source } => {
+                        merged.merge(axon_polyglot::parse_axon_to_poly_module(&name, &source)?);
                     }
                     SourceUnit::C { name, source } => {
                         merged.merge(parse_c_to_poly_module(&name, &source, p.parent())?);

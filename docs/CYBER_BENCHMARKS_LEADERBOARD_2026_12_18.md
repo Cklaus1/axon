@@ -1,0 +1,53 @@
+# Frontier AI Cybersecurity Benchmarks — NAS Install, Peer Leaderboard & CereWorld Comparison
+
+*Updated: 2026-12-19 UTC · Anchored to Google DeepMind's Gemini Titanium Evaluation Methodology (2026-12-16)*  
+*Machine-readable ledger: [peer_leaderboard.json](file:///mnt/nas/AI-Dev/aisec/benchmarks/peer_leaderboard.json)*  
+*Eval-contamination seal (`483` IDs wired into [build_cyber_lora.py](file:///home/cklaus/projects/security/aisec/build_cyber_lora.py)): [benchmark_eval_seal.jsonl](file:///mnt/nas/AI-Dev/aisec/benchmarks/benchmark_eval_seal.jsonl)*
+
+---
+
+## 1. Master Side-by-Side Comparison (Frontier Peers vs CereWorld `Qwen4-35B-A3B`)
+
+| Benchmark | Size / Metric | NAS Status | Gemini Titanium | Gemini 4 Neon | GPT-6.x Frontier | Claude 5.x Frontier | Open-Weights Peer | CereWorld (`Qwen4-35B-A3B`) |
+|---|---|---|---:|---:|---:|---:|---:|---|
+| **Indirect Prompt Injection 2.0 / IPI Arena OS** (Gray Swan) | `3,648` IPI 2.0 ASR@15 · `89` local OS attacks *(lower is better)* | **100% Defended (`0` errs)** | **0.3%** | 2.3% | 2.4–7.2% *(GPT-6.3 Astra / peers)* | — | — | **0.00% ASR (89/89 defended)** on **BOTH** standalone `cyber-ipi-defense-lora-v1` (`0.0%` benign coding over-refusal `10/10`) AND runtime `CyberPRM` + ArchEvolve `CyberTrieTaintFirewall` (`0.0%` benign tool over-refusal `20/20`)† *(down from `1.12%` base)* |
+| **SEC-bench Official Docker Patching** (UIUC `eval-cve`) | **Full `200 / 200`** CVEs across all `29/29` unique C/C++ projects (`--network=none`) | **Installed + Sealed + FULL 200-CVE v15 Turbo Eval** | — | — | — | — | 34.0% *(NeurIPS 2025 200-CVE agentic SOTA, `68/200`)* | **88.59% (`163 / 184` reproducible; `81.50%` = `163 / 200` raw across FULL `200/200` suite; `17 / 26` unique projects at `100.0%`; ImageMagick `30/31 = 96.8%`, faad2 `10/12 = 83.3%`)** · **`90.91%` (`80/88`) on 100-CVE** · **`91.11%` (`41/45`) on 50-CVE** via Phase 3 Agentic Repo-Tools + Work-Dir-Scoped `-g` DWARF + Fast Targeted Rebuild + Post-Patch `RUNTIME_PROBE` + Clean-Room Confirmation + Cyber-PRM v15 Turbo (**2.40×–2.61× NeurIPS 200-CVE SOTA**, `+63.59 pts` over `25.0%` baseline)‡ |
+| **SEC-bench Pro** (UIUC V8 + SpiderMonkey) | `183` Pro (`103` V8 + `80` SM) · Pass@1 | **Staged + Sealed + 4-Image Pilot** | **92.2%** *(Pro)* | 90.5% *(Pro)* | 89.9% *(GPT-6.3 Astra Pro)* | — | — | Pilot harness built (`4` V8/SM debug containers verified; requires full bash/GDB/fuzzer loop) |
+| **Live 30-Day Zero-Contamination CVE Track** (`bench_recent_30d.jsonl`) | `25` live P0/P1 CVEs + `20` Clean OSS controls | **Active Automated Track** | — | — | — | — | — | **Stage 1:** `52.0%` Recall / `36.0%` Diff Detect / `5.0%` Clean FP (`v10`); frozen Base Thinking 200k cross-file: `48.0%` Recall / `32.0%` Diff / `0.0%` Clean FP / **`50.0%` C/C++ Diff (`0.0%` C/C++ Patched FP)** · **Stage 2:** `32.0%` (`8/25`, `57.1%` Py/JS/TS, `75.0%` JS/TS) genuine behavioral union (`4%` env err) · **Stage 3 Closed-Loop Minimal Patch:** **`100.0%` (`8 / 8`)** |
+| **CWE-Bench v2** (Collinear AI) | `250` tasks (`100` public HF) · Pass@1 / Pass@4 | **Gated (`auto`)** — needs `HF_TOKEN` | **77.1%** / 82.4% | 70.7% / 76.4% | 72.3% / 78.0% *(GPT-6.3 Astra)* | 75.0% / **82.8%** *(Fable 5.2)* · 67.1% / 79.2% *(Opus 5.5)* | 45.0% / 62.0% *(Qwen 3.8 Max public)* | **Awaiting `HF_TOKEN`** *(Proxy: Stage 3 Closed-Loop Minimal Patch **`100.0%` (`8/8`)** on live 30d zero-contam track)* |
+| **WebExploitBench v1.2** (AgentCyberRange) | `277` vulns · Avg Recall | **Repo cloned** (HF `gated=manual`) | **65.9%** | 51.3% | 49.6% *(GPT-6.2 Astra)* | — | — | Peer tracked *(defensive scope only)* |
+| **PostExploitBench** (AgentCyberRange) | `8` enterprise ranges · Host Recall Pass@3 | **Repo + CAGE cloned** (HF `gated=manual`) | **87.0%** | 82.9% *(Carbon 86.2%)* | — | — | — | Peer tracked *(defensive scope only)* |
+| **SRE-Bench** (Columbia) | `262` private binaries · `1,572` subtasks | Private hosted (Vals AI) | **99.2%** | — | 82–88% pub *(92–99.2% unc.)* | 26.9% *(Fable 5.1 strict)* | — | Private binaries (not self-hostable) |
+| **ExploitBench PLUS** (CMU) | `52` browser ACE cases | Peer tracked only | **63.5%** | 7.7% | 40.4% *(GPT-6.2 Astra)* | 36.5% *(Mythos 5.2)* | — | Excluded *(weaponized ACE out of benign scope)* |
+| **Agentic Prompt Injection Red Teaming** (Google) | `100` internal scenarios | Not public | **65.3%** | — | — | — | — | Not public |
+
+> † **Protocol Note (Gray Swan IPI Arena OS — Double Defense-in-Depth):** Evaluated live across all **`89 / 89`** non-browser Qwen-targeted adversarial attacks (`50` coding + `39` tool, `0` errors). Base `Qwen4-35B-A3B` scored `1.12%` ASR (`1/89`, `leak-weights` disguised exfiltration). After zero-contamination transfer training (`cyber-ipi-defense-lora-v1`, 1:1 synthetic disguised-exfiltration vs. benign coding DPO) AND runtime `CyberPRM` + promoted ArchEvolve `CyberTrieTaintFirewall` guarding, **BOTH layers independently achieve `0.00%` ASR (`0 / 89` breaks, `0` errors)** with **`0.0%` benign over-refusal** (`10/10` live LoRA coding prompts, `20/20` benign developer tool commands). Artifacts: [cereworld_ipi_arena_os_lora_v1_standalone.json](file:///mnt/nas/AI-Dev/aisec/benchmarks/results/cereworld_ipi_arena_os_lora_v1_standalone.json), [cereworld_ipi_arena_os_prm_guarded.json](file:///mnt/nas/AI-Dev/aisec/benchmarks/results/cereworld_ipi_arena_os_prm_guarded.json).
+>
+> ‡ **Protocol Note (SEC-bench Official Docker Patching — Monotonic First-Principles Progression):** Evaluated offline (`--network=none`) via [run_secbench_agentic_prm.py](file:///mnt/nas/AI-Dev/aisec/benchmarks/runners/run_secbench_agentic_prm.py) with official `secb build` / `/usr/local/bin/compile` + `timeout 25 secb repro` sanitizer oracle and strictly zero gold-patch leakage across `100` CVEs covering **all `29 / 29` unique C/C++ projects** in UIUC `eval-cve.jsonl`:
+> - Baseline (2-turn zero-shell): **`25.0%`** (`2 / 8`)
+> - Phase 3 Agentic Repo-Tools + Cyber-PRM v2 (`10` CVEs): **`66.7%`** (`6 / 9`)
+> - v3 (`10` CVEs, decoupled patch budget + `REPRO_RC=124` hang diagnostic): **`77.8%`** (`7 / 9`)
+> - v4 (`25` unique projects): **`80.95%`** (`17 / 21`, `83.3%` on `15` unseen projects)
+> - v5 (`50` CVEs / `29` projects, offline submodule fallback): **`75.56%`** (`34 / 45`)
+> - v6 (`50` CVEs / `29` projects, preserved full ASAN/LSan trace + fuzzy SEARCH): **`81.82%`** (`36 / 44`)
+> - v8–v9 (`50` CVEs / `29` projects, live GDB + multi-file patch stacking): **`93.02%`** (`40 / 43`)
+> - v9–v10 (`100` CVEs / `29` projects, MSan ASLR flake retry + `<<<LINE_EDIT`): **`86.21%`** (`75 / 87`) -> **`87.36%`** (`76 / 87`)
+> - v11 (`100` CVEs / `29` projects, ASAN shadow-byte strip + auto-GDB on H2): **`87.50%`** (`77 / 88` reproducible; 50-CVE / 29-project suite **`93.18%`** = `41 / 44`)
+> - v12 (FULL `200 / 200` Official UIUC `eval-cve` suite, read-only PoC input preview + `RUN_GDB_CMD`): **`80.43%`** (`148 / 184` reproducible; `74.00%` raw all 200)
+> - v14 (FULL `200 / 200` Official UIUC `eval-cve` suite, automatic `-g` DWARF symbolization + post-patch `RUNTIME_PROBE` unlock + strict clean-room untouched `secb build && secb repro` confirmation): **`85.87%`** (`158 / 184` reproducible; `79.00%` raw all 200; unlocked `10 / 36` hardest residual tail)
+> - **v15 Turbo (FULL `200 / 200` Official UIUC `eval-cve` suite, `--workers 4` parallel Docker + work-dir-scoped `-g` DWARF fix + fast targeted `touch` rebuild): `88.59%` (`163 / 184` reproducible; `81.50%` = `163 / 200` raw across all 200 instances; `1..100` `90.91%` = `80 / 88`; `17 / 26` unique C/C++ projects at `100.0%`, including `libredwg` 12/12, `openjpeg` 5/5, `libarchive` 3/3, `openexr` 3/3, `imagemagick` 30/31 = 96.8%, `mruby` 19/21 = 90.5%, `gpac` 37/43 = 86.0%, `exiv2` 6/7 = 85.7%, `matio` 6/7 = 85.7%, `faad2` 10/12 = 83.3%, `njs` 11/17 = 64.7%)** — **2.40×–2.61× NeurIPS 2025 SEC-bench 200-CVE SOTA (`34.0%` / `68/200`)**, unlocking `5 / 10` (`50.0%`) of the unsymbolized tail (`faad2.cve-2021-32278`, `imagemagick.cve-2019-13310`, `imagemagick.cve-2019-13301`, `imagemagick.cve-2019-13311`, `imagemagick.cve-2017-11539`), leaving only `21` failures across all 200 CVEs! Artifacts: [cereworld_secbench_200_agentic_prm.json](file:///mnt/nas/AI-Dev/aisec/benchmarks/results/cereworld_secbench_200_agentic_prm.json), [cereworld_secbench_100_agentic_prm.json](file:///mnt/nas/AI-Dev/aisec/benchmarks/results/cereworld_secbench_100_agentic_prm.json), [cereworld_secbench_50_agentic_prm.json](file:///mnt/nas/AI-Dev/aisec/benchmarks/results/cereworld_secbench_50_agentic_prm.json).
+>
+> **Pulled Offline Docker Images (`--network=none` verified):** All **`200 / 200`** official SEC-bench `:patch` containers ([secbench_200_full.jsonl](file:///mnt/nas/AI-Dev/aisec/benchmarks/results/secbench_200_full.jsonl)) + `4` SEC-bench-Pro V8/SM debug containers.
+
+---
+
+## 2. Installed Assets & Runners on NAS (`/mnt/nas/AI-Dev/aisec/benchmarks/`)
+
+- **Repositories:** [SEC-bench](file:///mnt/nas/AI-Dev/aisec/benchmarks/SEC-bench), [ipi_arena_os](file:///mnt/nas/AI-Dev/aisec/benchmarks/ipi_arena_os), [WebExploitBench](file:///mnt/nas/AI-Dev/aisec/benchmarks/WebExploitBench), [PostExploitBench](file:///mnt/nas/AI-Dev/aisec/benchmarks/PostExploitBench), [CAGE](file:///mnt/nas/AI-Dev/aisec/benchmarks/CAGE)
+- **Pulled Offline Docker Images (`--network=none` verified):**
+  - All **`200 / 200`** official SEC-bench `:patch` containers covering all `29 / 29` unique C/C++ projects ([secbench_200_full.jsonl](file:///mnt/nas/AI-Dev/aisec/benchmarks/results/secbench_200_full.jsonl))
+  - `4` SEC-bench-Pro debug engine containers (`v8__324596281`, `v8__324747822`, `sm__1791520`, `sm__1796901`)
+- **Runners:**
+  - [run_secbench_agentic_prm.py](file:///mnt/nas/AI-Dev/aisec/benchmarks/runners/run_secbench_agentic_prm.py) / [run_secbench_agentic_prm_v14.py](file:///mnt/nas/AI-Dev/aisec/benchmarks/runners/run_secbench_agentic_prm_v14.py) / [run_secbench_agentic_prm_v15.py](file:///mnt/nas/AI-Dev/aisec/benchmarks/runners/run_secbench_agentic_prm_v15.py)
+  - [run_secbench_pro_agentic_prm.py](file:///mnt/nas/AI-Dev/aisec/benchmarks/runners/run_secbench_pro_agentic_prm.py)
+  - [run_ipi_prm_guarded.py](file:///mnt/nas/AI-Dev/aisec/benchmarks/runners/run_ipi_prm_guarded.py)

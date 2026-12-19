@@ -23,6 +23,7 @@ pub enum SourceUnit {
     Cpp { name: String, source: String },
     Rust { name: String, source: String },
     PolyIr(PolyModule),
+    Axon { name: String, source: String },
 }
 
 impl SourceUnit {
@@ -47,6 +48,7 @@ impl SourceUnit {
             "cpp" | "cc" | "cxx" => Ok(SourceUnit::Cpp { name, source }),
             "rs" => Ok(SourceUnit::Rust { name, source }),
             "json" => Ok(SourceUnit::PolyIr(PolyModule::from_json(&source)?)),
+            "ax" => Ok(SourceUnit::Axon { name, source }),
             other => Err(PolyglotError::LinkError(format!(
                 "unsupported source file extension '.{other}' for {}",
                 path.display()
@@ -328,6 +330,13 @@ impl LtoPipeline {
                 }
                 SourceUnit::TypeScript { name, source } => {
                     let m = parse_typescript(name, source)?;
+                    for f in &m.functions {
+                        all_known_fns.insert(f.name.clone());
+                    }
+                    merged_ir.merge(m);
+                }
+                SourceUnit::Axon { name, source } => {
+                    let m = crate::frontend_axon::parse_axon_to_poly_module(name, source)?;
                     for f in &m.functions {
                         all_known_fns.insert(f.name.clone());
                     }
@@ -736,6 +745,10 @@ impl LtoPipeline {
                 }
                 SourceUnit::TypeScript { name, source } => {
                     let m = parse_typescript(name, source)?;
+                    merged_ir.merge(m);
+                }
+                SourceUnit::Axon { name, source } => {
+                    let m = crate::frontend_axon::parse_axon_to_poly_module(name, source)?;
                     merged_ir.merge(m);
                 }
                 SourceUnit::PolyIr(m) => {

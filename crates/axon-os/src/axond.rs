@@ -189,6 +189,11 @@ pub struct AxondState {
     pub compile_cache: crate::gpu_broker::CompileArtifactCache,
     pub microvm_pool: Option<std::sync::Arc<crate::microvm_pool::MicroVmPool>>,
     pub cache_path: Option<std::path::PathBuf>,
+    pub router_path: Option<std::path::PathBuf>,
+    pub agent_rooms: crate::desktop::AgentRoomManager,
+    pub desktop_ctx: crate::desktop::DesktopContext,
+    pub pkg_manager: crate::desktop_apps::UnifiedPkgManager,
+    pub desktop_rsi: crate::desktop_rsi::DesktopRsiState,
 }
 
 fn parse_calibration_key(params: &serde_json::Value) -> Result<crate::route::CalibrationKey, String> {
@@ -252,9 +257,351 @@ impl AxondState {
             "pod.run_wasm" => self.rpc_pod_run_wasm(sid, &req.params),
             "microvm.pool_warm" => self.rpc_microvm_pool_warm(sid, &req.params),
             "microvm.pool_status" => self.rpc_microvm_pool_status(sid),
+            "microvm.pool_drain" => self.rpc_microvm_pool_drain(sid),
             "world.ephemeral_run" => self.rpc_world_ephemeral_run(sid, &req.params),
+            "rsi.run_candidate" => self.rpc_rsi_run_candidate(sid, &req.params),
+            "hw.probe" => self.rpc_hw_probe(sid),
+            "hw.plan" => self.rpc_hw_plan(sid, &req.params),
+            "desktop.room_create" => self.rpc_desktop_room_create(sid, &req.params),
+            "desktop.room_list" => self.rpc_desktop_room_list(sid),
+            "desktop.room_destroy" => self.rpc_desktop_room_destroy(sid, &req.params),
+            "desktop.context" => self.rpc_desktop_context(sid, &req.params),
+            "desktop.panic_kill" => self.rpc_desktop_panic_kill(sid),
+            "desktop.hud" => self.rpc_desktop_hud(sid),
+            "desktop.plumbing" => self.rpc_desktop_plumbing(sid),
+            "pkg.install" => self.rpc_pkg_install(sid, &req.params),
+            "pkg.list" => self.rpc_pkg_list(sid),
+            "pkg.rollback" => self.rpc_pkg_rollback(sid),
+            "rsi.inbox_push" => self.rpc_rsi_inbox_push(sid, &req.params),
+            "rsi.inbox_list" => self.rpc_rsi_inbox_list(sid),
+            "rsi.idle_tick" => self.rpc_rsi_idle_tick(sid, &req.params),
+            "rsi.pending_diffs" => self.rpc_rsi_pending_diffs(sid),
+            "rsi.approve_diff" => self.rpc_rsi_approve_diff(sid, &req.params),
+            "rsi.dismiss_diff" => self.rpc_rsi_dismiss_diff(sid, &req.params),
+            "rsi.pause" => self.rpc_rsi_pause(sid, true),
+            "rsi.resume" => self.rpc_rsi_pause(sid, false),
+            "rsi.self_heal" => self.rpc_rsi_self_heal(sid, &req.params),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
+    }
+
+    /// `hw.probe` — strictly read-only `/sys/bus/{pci,usb,hid,acpi}/devices/*/modalias` probe.
+    fn rpc_hw_probe(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let devices = crate::hw_drivers::probe_live_devices();
+        Ok(serde_json::json!({
+            "device_count": devices.len(),
+            "devices": devices,
+        }))
+    }
+
+    /// `hw.plan` — read-only content-addressed hardware driver, firmware, GPU ICD, and
+    /// A/B `hw-freeze` manifest planner (never mutates `/sys` or invokes `modprobe`).
+    fn rpc_hw_plan(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let standalone = params
+            .get("standalone")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let plan = crate::hw_drivers::plan_live_host(standalone);
+        serde_json::to_value(&plan).map_err(|e| e.to_string())
+    }
+
+    fn rpc_microvm_pool_drain(&mut self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let drained_slots = if let Some(pool) = self.microvm_pool.take() {
+            let n = pool.status().standby_ready;
+            pool.shutdown();
+            n
+        } else {
+            0
+        };
+        Ok(serde_json::json!({
+            "drained": true,
+            "drained_slots": drained_slots,
+        }))
+    }
+
+    fn rpc_desktop_room_create(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.sessions.authorize(sid, Right::WorldFork)?;
+        let name = params
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or("missing room name")?;
+        let workspace_id = params
+            .get("workspace_id")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1) as u32;
+        let isolation = params
+            .get("isolation")
+            .and_then(|v| v.as_str())
+            .unwrap_or("landlock");
+        let budget_ms = params
+            .get("budget_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(60_000);
+        let base_gen = params
+            .get("base_gen")
+            .and_then(|v| v.as_u64())
+            .unwrap_or_else(|| self.worlds.current_gen());
+        let handle = self.worlds.fork(base_gen, &format!("room_{name}"), sid)?;
+        match self.agent_rooms.create_room(
+            name,
+            workspace_id,
+            handle.world_id.clone(),
+            sid,
+            isolation,
+            budget_ms,
+        ) {
+            Ok(room) => serde_json::to_value(&room).map_err(|e| e.to_string()),
+            Err(e) => {
+                let _ = self.worlds.destroy(&handle.world_id);
+                Err(e)
+            }
+        }
+    }
+
+    fn rpc_desktop_room_list(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let rooms = self.agent_rooms.list_rooms_for_session(sid);
+        Ok(serde_json::json!({
+            "count": rooms.len(),
+            "rooms": rooms,
+        }))
+    }
+
+    fn rpc_desktop_room_destroy(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let room_id = params
+            .get("room_id")
+            .and_then(|v| v.as_str())
+            .ok_or("missing room_id")?;
+        let room = self.agent_rooms.destroy_room(room_id, sid)?;
+        let _ = self.worlds.destroy(&room.world_id);
+        Ok(serde_json::json!({
+            "destroyed": true,
+            "room_id": room.room_id,
+            "world_id": room.world_id,
+        }))
+    }
+
+    fn rpc_desktop_context(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        if let Some(ws) = params.get("active_workspace").and_then(|v| v.as_u64()) {
+            self.desktop_ctx.active_workspace = ws as u32;
+        }
+        if let Some(title) = params.get("active_window_title").and_then(|v| v.as_str()) {
+            self.desktop_ctx.active_window_title = title.to_string();
+        }
+        if let Some(app_id) = params.get("active_app_id").and_then(|v| v.as_str()) {
+            self.desktop_ctx.active_app_id = app_id.to_string();
+        }
+        if let Some(room) = params.get("active_room_id") {
+            self.desktop_ctx.active_room_id = room.as_str().map(String::from);
+        }
+        serde_json::to_value(&self.desktop_ctx).map_err(|e| e.to_string())
+    }
+
+    fn rpc_desktop_panic_kill(&mut self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let (room_wids, panic_seq) = self.agent_rooms.trip_panic_kill();
+        let rooms_terminated = room_wids.len();
+        let mut worlds_destroyed = 0usize;
+        for wid in room_wids {
+            if self.worlds.destroy(&wid).is_ok() {
+                worlds_destroyed += 1;
+            }
+        }
+        let kvm_slots_drained = if let Some(pool) = self.microvm_pool.take() {
+            let n = pool.status().standby_ready;
+            pool.shutdown();
+            n
+        } else {
+            0
+        };
+        let rec = crate::desktop::PanicKillReceipt {
+            schema: crate::desktop::PANIC_KILL_SCHEMA.to_string(),
+            kill_latch_tripped: true,
+            rooms_terminated,
+            worlds_destroyed,
+            kvm_slots_drained,
+            desktop_session_preserved: true,
+            panic_seq,
+        };
+        serde_json::to_value(&rec).map_err(|e| e.to_string())
+    }
+
+    fn rpc_desktop_hud(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let (kvm_ready, kvm_target) = self
+            .microvm_pool
+            .as_ref()
+            .map(|p| {
+                let s = p.status();
+                (s.standby_ready, s.standby_target)
+            })
+            .unwrap_or((0, 0));
+        let snap = crate::desktop::build_hud_snapshot(
+            self.worlds.active_worlds_count(),
+            self.agent_rooms.total_room_count(),
+            kvm_ready,
+            kvm_target,
+            self.desktop_rsi.pending_diffs_count(),
+            self.desktop_rsi.is_paused(),
+        );
+        serde_json::to_value(&snap).map_err(|e| e.to_string())
+    }
+
+    fn rpc_desktop_plumbing(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let st = crate::desktop_apps::probe_desktop_plumbing();
+        serde_json::to_value(&st).map_err(|e| e.to_string())
+    }
+
+    fn rpc_pkg_install(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.sessions.authorize(sid, Right::WorldFork)?;
+        let name = params
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or("missing package name")?;
+        let version = params
+            .get("version")
+            .and_then(|v| v.as_str())
+            .unwrap_or("1.0.0");
+        let backend = params
+            .get("backend")
+            .and_then(|v| v.as_str())
+            .unwrap_or("pkg_store");
+        let source_dir = params
+            .get("source_dir")
+            .and_then(|v| v.as_str())
+            .map(std::path::PathBuf::from);
+        let rec = self.pkg_manager.install(
+            name,
+            version,
+            backend,
+            source_dir.as_deref(),
+            &mut self.worlds,
+            sid,
+        )?;
+        serde_json::to_value(&rec).map_err(|e| e.to_string())
+    }
+
+    fn rpc_pkg_list(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let pkgs = self.pkg_manager.list();
+        Ok(serde_json::json!({ "count": pkgs.len(), "packages": pkgs }))
+    }
+
+    fn rpc_pkg_rollback(&mut self, sid: &str) -> Result<serde_json::Value, String> {
+        self.sessions.authorize(sid, Right::WorldFork)?;
+        let pkgs = self.pkg_manager.rollback()?;
+        Ok(serde_json::json!({ "rolled_back": true, "packages": pkgs }))
+    }
+
+    fn rpc_rsi_inbox_push(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let req: crate::desktop_rsi::RsiInboxPushRequest = serde_json::from_value(params.clone())
+            .map_err(|e| format!("invalid rsi.inbox_push params: {e}"))?;
+        let item = self.desktop_rsi.push_inbox(&req)?;
+        serde_json::to_value(&item).map_err(|e| e.to_string())
+    }
+
+    fn rpc_rsi_inbox_list(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let items = self.desktop_rsi.inbox_items();
+        Ok(serde_json::json!({ "count": items.len(), "items": items }))
+    }
+
+    fn rpc_rsi_idle_tick(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let screen_locked = params
+            .get("screen_locked")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let power_safe = params
+            .get("power_safe")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let rec = crate::desktop_rsi::run_idle_tick(self, sid, screen_locked, power_safe)?;
+        serde_json::to_value(&rec).map_err(|e| e.to_string())
+    }
+
+    fn rpc_rsi_pending_diffs(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let diffs = self.desktop_rsi.pending_diffs();
+        Ok(serde_json::json!({ "count": diffs.len(), "diffs": diffs }))
+    }
+
+    fn rpc_rsi_approve_diff(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let diff_id = params
+            .get("diff_id")
+            .and_then(|v| v.as_str())
+            .ok_or("missing diff_id")?;
+        crate::desktop_rsi::approve_morning_diff(self, sid, diff_id)
+    }
+
+    fn rpc_rsi_dismiss_diff(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let diff_id = params
+            .get("diff_id")
+            .and_then(|v| v.as_str())
+            .ok_or("missing diff_id")?;
+        crate::desktop_rsi::dismiss_morning_diff(self, sid, diff_id)
+    }
+
+    fn rpc_rsi_pause(&mut self, sid: &str, paused: bool) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        self.desktop_rsi.set_paused(paused);
+        Ok(serde_json::json!({ "paused": self.desktop_rsi.is_paused() }))
+    }
+
+    fn rpc_rsi_self_heal(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let component = params
+            .get("component")
+            .and_then(|v| v.as_str())
+            .ok_or("missing component")?;
+        let failed_wid = params.get("failed_world_id").and_then(|v| v.as_str());
+        let err_log = params
+            .get("error_log")
+            .and_then(|v| v.as_str())
+            .unwrap_or("startup failure");
+        let rec = crate::desktop_rsi::self_heal_startup(self, sid, component, failed_wid, err_log)?;
+        serde_json::to_value(&rec).map_err(|e| e.to_string())
     }
 
     fn rpc_world_fork(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -375,7 +722,7 @@ impl AxondState {
         }))
     }
 
-    fn require_active_session(&self, sid: &str) -> Result<&crate::promote::SessionRecord, String> {
+    pub(crate) fn require_active_session(&self, sid: &str) -> Result<&crate::promote::SessionRecord, String> {
         let rec = self.sessions.get(sid).ok_or_else(|| format!("unknown session `{sid}`"))?;
         if rec.revoked { return Err(format!("session `{sid}` is revoked")); }
         Ok(rec)
@@ -504,7 +851,17 @@ impl AxondState {
         let decision_id = params.get("decision_id").and_then(|v| v.as_str()).ok_or("missing decision_id")?;
         let ground_truth_ok = params.get("ground_truth_ok").and_then(|v| v.as_bool()).ok_or("missing ground_truth_ok")?;
         self.router.record_outcome(decision_id, &lineage, ground_truth_ok)?;
+        if let Some(ref rp) = self.router_path {
+            let _ = self.router.save_atomic(rp);
+        }
         Ok(serde_json::json!({ "ok": true }))
+    }
+
+    fn rpc_rsi_run_candidate(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let req: crate::rsi_loop::RsiCandidateRequest = serde_json::from_value(params.clone())
+            .map_err(|e| format!("invalid rsi.run_candidate params: {e}"))?;
+        let receipt = crate::rsi_loop::run_rsi_candidate(self, sid, &req)?;
+        serde_json::to_value(&receipt).map_err(|e| e.to_string())
     }
 
     fn rpc_route_calibration(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
@@ -701,19 +1058,38 @@ impl AxondState {
         } else {
             crate::gpu_broker::CompileArtifactCache::new(256)
         };
+        let router_path = Some(root_dir.join("router_state.json"));
+        let router = if let Some(ref p) = router_path {
+            if p.exists() {
+                crate::route::CalibrationRouter::load_verified(p).unwrap_or_else(|_| {
+                    crate::route::CalibrationRouter::new(crate::route::CalibrationPolicy::default())
+                })
+            } else {
+                crate::route::CalibrationRouter::new(crate::route::CalibrationPolicy::default())
+            }
+        } else {
+            crate::route::CalibrationRouter::new(crate::route::CalibrationPolicy::default())
+        };
+        let pkg_manager = crate::desktop_apps::UnifiedPkgManager::open(root_dir)
+            .map_err(io::Error::other)?;
         Ok(Self {
             worlds,
             sessions: SessionTable::new(),
             slices: SlicePolicy::default(),
             promote,
             artifacts: ArtifactStore::new(),
-            router: crate::route::CalibrationRouter::new(crate::route::CalibrationPolicy::default()),
+            router,
             kv_registry: crate::model_svc::KvPrefixRegistry::new(),
             shadows: crate::model_svc::ShadowSlotRegistry::new(),
             peer_sessions: HashMap::new(),
             compile_cache,
             microvm_pool: None,
             cache_path,
+            router_path,
+            agent_rooms: crate::desktop::AgentRoomManager::new(),
+            desktop_ctx: crate::desktop::DesktopContext::default(),
+            pkg_manager,
+            desktop_rsi: crate::desktop_rsi::DesktopRsiState::new(),
         })
     }
 
@@ -753,6 +1129,8 @@ impl AxondState {
                 pool_hits: 0,
                 snapshot_bytes: 0,
                 last_total_ms: None,
+                snapshot_cache_hit: false,
+                warm_ms: 0.0,
             })
             .map_err(|e| e.to_string())
         }
@@ -840,7 +1218,549 @@ pub fn rpc_call(
 }
 
 // ============================================================================
-// Server loop (Stage 1A)
+// Concurrent Lock-Free RPC Dispatch & Multi-Client Server Loop (Wave A)
+// ============================================================================
+
+/// Dispatch a single RPC against a shared `Arc<Mutex<AxondState>>`, releasing the
+/// global state lock while executing heavy `task.run` and `world.ephemeral_run`
+/// workloads (Landlock+seccomp, WASI `pod_wasm`, or warm Firecracker `MicroVmPool`)
+/// so multiple `AF_UNIX` clients execute truly in parallel.
+pub fn dispatch_shared(
+    state: &std::sync::Arc<std::sync::Mutex<AxondState>>,
+    bound_session_id: &str,
+    req: &RpcRequest,
+    now_ms: u64,
+) -> RpcResponse {
+    if req.method == "rsi.run_candidate" {
+        let res = serde_json::from_value::<crate::rsi_loop::RsiCandidateRequest>(req.params.clone())
+            .map_err(|e| format!("invalid rsi.run_candidate params: {e}"))
+            .and_then(|r| crate::rsi_loop::run_rsi_candidate_shared(state, bound_session_id, &r))
+            .and_then(|rec| serde_json::to_value(&rec).map_err(|e| e.to_string()));
+        return match res {
+            Ok(value) => RpcResponse {
+                schema: AXOND_RPC_SCHEMA.to_string(),
+                id: req.id,
+                ok: true,
+                result: Some(value),
+                error: None,
+            },
+            Err(err) => RpcResponse {
+                schema: AXOND_RPC_SCHEMA.to_string(),
+                id: req.id,
+                ok: false,
+                result: None,
+                error: Some(err),
+            },
+        };
+    }
+
+    if req.method != "task.run" && req.method != "world.ephemeral_run" {
+        let mut guard = match state.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                return RpcResponse {
+                    schema: AXOND_RPC_SCHEMA.to_string(),
+                    id: req.id,
+                    ok: false,
+                    result: None,
+                    error: Some("AxondState mutex poisoned".into()),
+                };
+            }
+        };
+        return guard.dispatch(bound_session_id, req, now_ms);
+    }
+
+    let is_ephemeral = req.method == "world.ephemeral_run";
+    let res: Result<serde_json::Value, String> = (|| {
+        let Some(param_map) = req.params.as_object() else {
+            return Err(format!("{} requires JSON object params", req.method));
+        };
+        let timeout_ms = param_map
+            .get("timeout_ms")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(5000);
+        let max_output_bytes = param_map
+            .get("max_output_bytes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(65536) as usize;
+        let isolation_raw = match param_map.get("isolation") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(v) => Some(v.as_str().ok_or("isolation must be a string")?.to_string()),
+        };
+        let tier = match isolation_raw.as_deref() {
+            Some(s) => Some(crate::pod::TaskIsolationTier::from_str_cli(s)?),
+            None => None,
+        };
+
+        static SHARED_TASK_SEQ: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(1);
+
+        // Phase 1 (brief lock): authorize, fork if ephemeral, validate world ownership,
+        // register handle, and snapshot paths + MicroVmPool handle.
+        let (world_id, work_dir, target_dir, task_id, pool_opt) = {
+            let mut guard = state
+                .lock()
+                .map_err(|_| "AxondState mutex poisoned".to_string())?;
+            guard.sessions.authorize(bound_session_id, Right::WorldFork)?;
+            let world = if is_ephemeral {
+                let base_gen = param_map
+                    .get("base_gen")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                guard.worlds.fork(base_gen, "ephemeral", bound_session_id)?
+            } else {
+                let wid = param_map
+                    .get("world_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or("missing world_id")?;
+                let w = guard
+                    .worlds
+                    .get_world(wid)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown world `{wid}`"))?;
+                if w.session_id != bound_session_id {
+                    return Err("cross-session world access denied".into());
+                }
+                w
+            };
+            let seq = SHARED_TASK_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tid = format!("conc_{}_{}", std::process::id(), seq);
+            guard.worlds.register_world_handle(&world.world_id, &tid)?;
+            (
+                world.world_id,
+                world.work_dir,
+                world.target_dir,
+                tid,
+                guard.microvm_pool.clone(),
+            )
+        };
+
+        // Phase 2 (UNLOCKED): execute heavy workload fully in parallel across clients!
+        let exec_res: Result<serde_json::Value, String> = match tier {
+            Some(crate::pod::TaskIsolationTier::PodWasm) => {
+                let module_bytes = if let Some(wat) =
+                    param_map.get("wat_utf8").and_then(|v| v.as_str())
+                {
+                    wat.as_bytes().to_vec()
+                } else {
+                    let program = param_map
+                        .get("program")
+                        .and_then(|v| v.as_str())
+                        .ok_or("pod_wasm requires wat_utf8 or relative program path")?;
+                    let rel = crate::pod::PodVfs::normalize_path(program)?;
+                    let p = work_dir.join(&rel);
+                    let meta = std::fs::symlink_metadata(&p)
+                        .map_err(|e| format!("pod_wasm module `{rel}`: {e}"))?;
+                    if meta.file_type().is_symlink() {
+                        return Err("pod_wasm refuses symlinked module paths".into());
+                    }
+                    let canon_root = std::fs::canonicalize(&work_dir)
+                        .map_err(|e| format!("canonicalize world dir: {e}"))?;
+                    let canon_p = std::fs::canonicalize(&p)
+                        .map_err(|e| format!("canonicalize pod_wasm module `{rel}`: {e}"))?;
+                    if !canon_p.starts_with(&canon_root) {
+                        return Err("pod_wasm refuses symlink traversal outside world dir".into());
+                    }
+                    std::fs::read(&canon_p)
+                        .map_err(|e| format!("read pod_wasm module `{rel}`: {e}"))?
+                };
+                let fuel_limit = param_map
+                    .get("fuel_limit")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(100_000);
+                let mut vfs = crate::pod::PodVfs::default();
+                crate::pod::run_wasm_pod(
+                    &mut vfs,
+                    &crate::pod::WasmPodSpec {
+                        module_bytes,
+                        fuel_limit,
+                        timeout_ms,
+                    },
+                )
+                .map(|exit| {
+                    serde_json::json!({
+                        "task_id": format!("pod_wasm_{}", world_id),
+                        "exit_code": exit.exit_code,
+                        "timed_out": false,
+                        "killed": false,
+                        "stdout": exit.stdout,
+                        "stderr": exit.stderr,
+                        "isolation": "pod_wasm",
+                        "fuel_limit": exit.fuel_limit,
+                        "elapsed_us": exit.elapsed_us,
+                        "vfs_merkle_sha256": exit.vfs_merkle_sha256,
+                    })
+                })
+            }
+            Some(crate::pod::TaskIsolationTier::MicroVm) => {
+                let program = param_map
+                    .get("program")
+                    .and_then(|v| v.as_str())
+                    .ok_or("missing program")?;
+                let args: Vec<String> = param_map
+                    .get("args")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let spec = crate::task::TaskSpec {
+                    world_id: world_id.clone(),
+                    program: program.to_string(),
+                    args,
+                    timeout_ms: timeout_ms.max(10_000),
+                    max_output_bytes,
+                };
+                if let Some(pool) = pool_opt {
+                    if pool.can_run_warm(program) {
+                        pool.run_task_in_dir(&work_dir, &spec, task_id)
+                            .and_then(|(exit, metrics)| {
+                                let mut val =
+                                    serde_json::to_value(&exit).map_err(|e| e.to_string())?;
+                                if let Some(obj) = val.as_object_mut() {
+                                    obj.insert(
+                                        "isolation".into(),
+                                        serde_json::Value::String("microvm".into()),
+                                    );
+                                    obj.insert(
+                                        "pool_hit".into(),
+                                        serde_json::Value::Bool(metrics.pool_hit),
+                                    );
+                                    obj.insert(
+                                        "restore_ms".into(),
+                                        serde_json::json!(metrics.restore_ms),
+                                    );
+                                    obj.insert("rpc_ms".into(), serde_json::json!(metrics.rpc_ms));
+                                    obj.insert(
+                                        "total_ms".into(),
+                                        serde_json::json!(metrics.total_ms),
+                                    );
+                                    obj.insert(
+                                        "zero_state_carryover".into(),
+                                        serde_json::Value::Bool(metrics.zero_state_carryover),
+                                    );
+                                }
+                                Ok(val)
+                            })
+                    } else {
+                        let mut guard = state
+                            .lock()
+                            .map_err(|_| "AxondState mutex poisoned".to_string())?;
+                        crate::microvm_task::run_microvm_task(&mut guard.worlds, &spec, None)
+                            .and_then(|exit| {
+                                let mut val =
+                                    serde_json::to_value(&exit).map_err(|e| e.to_string())?;
+                                if let Some(obj) = val.as_object_mut() {
+                                    obj.insert(
+                                        "isolation".into(),
+                                        serde_json::Value::String("microvm".into()),
+                                    );
+                                    obj.insert("pool_hit".into(), serde_json::Value::Bool(false));
+                                    obj.insert(
+                                        "zero_state_carryover".into(),
+                                        serde_json::Value::Bool(true),
+                                    );
+                                }
+                                Ok(val)
+                            })
+                    }
+                } else {
+                    let mut guard = state
+                        .lock()
+                        .map_err(|_| "AxondState mutex poisoned".to_string())?;
+                    crate::microvm_task::run_microvm_task(&mut guard.worlds, &spec, None).and_then(
+                        |exit| {
+                            let mut val =
+                                serde_json::to_value(&exit).map_err(|e| e.to_string())?;
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert(
+                                    "isolation".into(),
+                                    serde_json::Value::String("microvm".into()),
+                                );
+                                obj.insert("pool_hit".into(), serde_json::Value::Bool(false));
+                                obj.insert(
+                                    "zero_state_carryover".into(),
+                                    serde_json::Value::Bool(true),
+                                );
+                            }
+                            Ok(val)
+                        },
+                    )
+                }
+            }
+            Some(crate::pod::TaskIsolationTier::Landlock) => {
+                let program = param_map
+                    .get("program")
+                    .and_then(|v| v.as_str())
+                    .ok_or("missing program")?;
+                let args: Vec<String> = param_map
+                    .get("args")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let spec = crate::task::TaskSpec {
+                    world_id: world_id.clone(),
+                    program: program.to_string(),
+                    args,
+                    timeout_ms,
+                    max_output_bytes,
+                };
+                let limits = crate::task::TaskLimits {
+                    enable_landlock: true,
+                    enable_seccomp: true,
+                    ..Default::default()
+                };
+                crate::task::run_sandboxed_task_in_dir(
+                    &work_dir,
+                    &target_dir,
+                    &world_id,
+                    task_id,
+                    &spec,
+                    &limits,
+                )
+                .and_then(|exit| {
+                    let mut val = serde_json::to_value(&exit).map_err(|e| e.to_string())?;
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert(
+                            "isolation".into(),
+                            serde_json::Value::String("landlock".into()),
+                        );
+                        obj.insert(
+                            "seccomp_applied".into(),
+                            serde_json::Value::Bool(cfg!(all(
+                                target_os = "linux",
+                                target_arch = "x86_64"
+                            ))),
+                        );
+                    }
+                    Ok(val)
+                })
+            }
+            None => {
+                let program = param_map
+                    .get("program")
+                    .and_then(|v| v.as_str())
+                    .ok_or("missing program")?;
+                let args: Vec<String> = param_map
+                    .get("args")
+                    .and_then(|v| v.as_array())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|v| v.as_str().map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let spec = crate::task::TaskSpec {
+                    world_id: world_id.clone(),
+                    program: program.to_string(),
+                    args,
+                    timeout_ms,
+                    max_output_bytes,
+                };
+                crate::task::run_sandboxed_task_in_dir(
+                    &work_dir,
+                    &target_dir,
+                    &world_id,
+                    task_id,
+                    &spec,
+                    &crate::task::TaskLimits::default(),
+                )
+                .and_then(|exit| serde_json::to_value(&exit).map_err(|e| e.to_string()))
+            }
+        };
+
+        // Phase 3 (brief lock): unconditionally destroy ephemeral world even on task error.
+        if is_ephemeral {
+            if let Ok(mut guard) = state.lock() {
+                let _ = guard.worlds.destroy(&world_id);
+            }
+        }
+
+        match exec_res {
+            Ok(mut val) => {
+                if is_ephemeral {
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.insert(
+                            "ephemeral_destroyed".to_string(),
+                            serde_json::Value::Bool(true),
+                        );
+                    }
+                }
+                Ok(val)
+            }
+            Err(e) => Err(e),
+        }
+    })();
+
+    match res {
+        Ok(value) => RpcResponse {
+            schema: AXOND_RPC_SCHEMA.to_string(),
+            id: req.id,
+            ok: true,
+            result: Some(value),
+            error: None,
+        },
+        Err(err) => RpcResponse {
+            schema: AXOND_RPC_SCHEMA.to_string(),
+            id: req.id,
+            ok: false,
+            result: None,
+            error: Some(err),
+        },
+    }
+}
+
+pub fn serve_authenticated_stream_shared(
+    state: &std::sync::Arc<std::sync::Mutex<AxondState>>,
+    bound_session_id: &str,
+    stream: &mut std::os::unix::net::UnixStream,
+    shutdown: &AtomicBool,
+) -> io::Result<usize> {
+    let poll_timeout = Some(std::time::Duration::from_millis(150));
+    let _ = stream.set_read_timeout(poll_timeout);
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(30)));
+    let mut frames_served = 0usize;
+    let mut last_activity = std::time::Instant::now();
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        let frame = match read_frame(stream) {
+            Ok(Some(f)) => {
+                last_activity = std::time::Instant::now();
+                f
+            }
+            Ok(None) => break,
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                if shutdown.load(Ordering::Relaxed)
+                    || last_activity.elapsed() >= std::time::Duration::from_secs(30)
+                {
+                    break;
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let req: RpcRequest = serde_json::from_slice(&frame)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if req.schema != AXOND_RPC_SCHEMA {
+            let resp = RpcResponse {
+                schema: AXOND_RPC_SCHEMA.to_string(),
+                id: req.id,
+                ok: false,
+                result: None,
+                error: Some(format!(
+                    "SchemaMismatch: expected {AXOND_RPC_SCHEMA}, got `{}`",
+                    req.schema
+                )),
+            };
+            let out = serde_json::to_vec(&resp)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            write_frame(stream, &out)?;
+            continue;
+        }
+        let resp = dispatch_shared(state, bound_session_id, &req, now_epoch_ms());
+        let out = serde_json::to_vec(&resp)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        write_frame(stream, &out)?;
+        frames_served += 1;
+    }
+    Ok(frames_served)
+}
+
+/// Multi-client concurrent `axond` accept loop (Wave A).
+/// Spawns a bounded worker thread per accepted `AF_UNIX` client (up to 64 concurrent),
+/// authenticates each peer via `SO_PEERCRED`, and dispatches heavy task/KVM RPCs outside
+/// the `AxondState` mutex. Joins all worker threads and shuts down `MicroVmPool` cleanly on exit.
+pub fn run_server_loop_concurrent(
+    listener: &std::os::unix::net::UnixListener,
+    state: std::sync::Arc<std::sync::Mutex<AxondState>>,
+    shutdown: &std::sync::Arc<AtomicBool>,
+    max_connections: Option<usize>,
+) -> io::Result<usize> {
+    const MAX_ACTIVE_WORKERS: usize = 64;
+    listener.set_nonblocking(true)?;
+    let mut handled = 0usize;
+    let active_workers = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut joins: Vec<std::thread::JoinHandle<()>> = Vec::new();
+
+    loop {
+        if shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Some(max) = max_connections {
+            if handled >= max {
+                break;
+            }
+        }
+        joins.retain(|h| !h.is_finished());
+        if active_workers.load(Ordering::Relaxed) >= MAX_ACTIVE_WORKERS {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            continue;
+        }
+        match listener.accept() {
+            Ok((mut stream, _addr)) => {
+                handled += 1;
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
+                }
+                let Ok(cred) = get_peer_credentials(&stream) else {
+                    continue;
+                };
+                let sid = match state.lock() {
+                    Ok(mut guard) => guard.session_for_peer_uid(cred.uid),
+                    Err(_) => continue,
+                };
+                let st = std::sync::Arc::clone(&state);
+                let active = std::sync::Arc::clone(&active_workers);
+                let stop = std::sync::Arc::clone(shutdown);
+                active.fetch_add(1, Ordering::Relaxed);
+                let h = std::thread::spawn(move || {
+                    struct ActiveWorkerGuard(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+                    impl Drop for ActiveWorkerGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                    let _guard = ActiveWorkerGuard(active);
+                    let _ = serve_authenticated_stream_shared(&st, &sid, &mut stream, &stop);
+                });
+                joins.push(h);
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            Err(e) => {
+                for h in joins {
+                    let _ = h.join();
+                }
+                return Err(e);
+            }
+        }
+    }
+
+    for h in joins {
+        let _ = h.join();
+    }
+    if let Ok(guard) = state.lock() {
+        if let Some(ref pool) = guard.microvm_pool {
+            pool.shutdown();
+        }
+    }
+    Ok(handled)
+}
+
+// ============================================================================
+// Server loop (Stage 1A — sequential legacy entrypoint)
 // ============================================================================
 
 /// Run the axond accept loop. Sets listener nonblocking, polls for shutdown,
@@ -968,6 +1888,12 @@ mod tests {
             compile_cache: crate::gpu_broker::CompileArtifactCache::new(256),
             microvm_pool: None,
             cache_path: None,
+            router_path: None,
+            agent_rooms: crate::desktop::AgentRoomManager::new(),
+            desktop_ctx: crate::desktop::DesktopContext::default(),
+            pkg_manager: crate::desktop_apps::UnifiedPkgManager::open(&root)
+                .expect("open pkg_manager"),
+            desktop_rsi: crate::desktop_rsi::DesktopRsiState::new(),
         }
     }
 
@@ -1436,6 +2362,77 @@ kernel bad_raw(x: ptr<global, f64> @kernarg(0), y: ptr<global, f64> @kernarg(8),
         }).unwrap();
         assert!(hit, "persisted cache should hit");
         assert_eq!(entry.payload_json["result"], 42);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_a_concurrent_axond_server_8way() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::{Arc, Mutex};
+        use std::time::Instant;
+
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_wave_a_conc_{pid}"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let sock = tmp.join("axond.sock");
+        let root = tmp.join("root");
+
+        let state = Arc::new(Mutex::new(
+            AxondState::new_for_root(&root, None).expect("new_for_root"),
+        ));
+        let listener = bind_secure_socket(&sock).expect("bind socket");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_state = Arc::clone(&state);
+        let srv_stop = Arc::clone(&shutdown);
+        let srv = std::thread::spawn(move || {
+            run_server_loop_concurrent(&listener, srv_state, &srv_stop, Some(8))
+        });
+
+        let t0 = Instant::now();
+        let results: Vec<RpcResponse> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8usize)
+                .map(|i| {
+                    let sp = sock.clone();
+                    s.spawn(move || {
+                        let mut stream = UnixStream::connect(&sp).expect("connect client");
+                        let r = RpcRequest {
+                            schema: AXOND_RPC_SCHEMA.to_string(),
+                            id: 100 + i as u64,
+                            method: "world.ephemeral_run".to_string(),
+                            params: serde_json::json!({
+                                "base_gen": 0,
+                                "isolation": "landlock",
+                                "program": "/bin/sh",
+                                "args": ["-c", format!("sleep 0.08 && echo CONC_{i}")]
+                            }),
+                        };
+                        rpc_call(&mut stream, &r).expect("rpc_call")
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        for (i, resp) in results.iter().enumerate() {
+            assert!(resp.ok, "client {i} failed: {:?}", resp.error);
+            let body = resp.result.as_ref().unwrap();
+            assert_eq!(body["exit_code"], 0);
+            assert_eq!(body["stdout"].as_str().unwrap().trim(), format!("CONC_{i}"));
+            assert_eq!(body["ephemeral_destroyed"], true);
+        }
+        assert!(
+            wall_ms < 520.0,
+            "8 concurrent 80ms tasks should run in parallel (<520ms vs >=640ms serialized), took {wall_ms:.1}ms"
+        );
+
+        shutdown.store(true, Ordering::Relaxed);
+        let handled = srv.join().expect("server thread").expect("server ok");
+        assert_eq!(handled, 8);
+        assert_eq!(state.lock().unwrap().worlds.active_worlds_count(), 0);
+        eprintln!("WAVE_A_CONCURRENT_8WAY wall_ms={wall_ms:.2}");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

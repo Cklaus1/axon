@@ -1,0 +1,427 @@
+#!/usr/bin/env python3
+"""Held-Out External Math Benchmark Scoreboard (`MiniF2F` 488 = 244 val + 244 test).
+
+Reads real held-out Lean 4 benchmarks from NAS (`/mnt/nas/Models/hf-datasets/ChristianZ97--minif2f-satp-alphaproof`),
+lowers algebraic, number-theoretic (`≠`, `∣`, `%`, `Finset.range` sums), and real-analysis (`Real.exp`,
+`Real.log`, `Real.sqrt`) goals through a VPU faithfulness gate, evaluates them with `axon-proof prove-batch`
+(`WrongAcc == 0`), and writes `/var/lib/axon-forge/telemetry/AXON_MATH_HELD_OUT_BENCH.json`.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+ET_TZ = ZoneInfo("America/New_York")
+SCHEMA = "axon.math.held_out_bench/1"
+
+DEFAULT_MINIF2F_DIR = Path(
+    "/mnt/nas/Models/hf-datasets/ChristianZ97--minif2f-satp-alphaproof/data"
+)
+DEFAULT_AMDB = Path("/var/lib/axon-math/amdb/axon-math.amdb")
+DEFAULT_OUT = Path("/var/lib/axon-forge/telemetry/AXON_MATH_HELD_OUT_BENCH.json")
+
+CANDIDATE_BINS = (
+    Path("/usr/local/bin/axon-proof"),
+    Path("/home/cklaus/projects/axon/target/release/axon-proof"),
+    Path("/home/cklaus/projects/axon/target/debug/axon-proof"),
+)
+
+FROZEN_BASELINES = (
+    "axon_tools_perf_baseline.json",
+    "trainbench_baseline.json",
+    "trainbench_track_b_baseline.json",
+)
+
+_SUM_RANGE_RE = re.compile(
+    r"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*[∈in]+\s*Finset\.range\s+(\d+)\s*,\s*(.+)"
+)
+_SUM_ICC_RE = re.compile(
+    r"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*[∈in]+\s*Finset\.Icc\s+(\d+)\s+(\d+)\s*,\s*(.+)"
+)
+_DIVIDES_RE = re.compile(r"^([^∣]+)∣(.+)$")
+_ALLOWED_RE = re.compile(r"^[A-Za-z0-9_., \t\+\-\*/%\^\(\)<>=!≤≥≠∧∨→¬]+$")
+_UNSUPPORTED_TOKS = (
+    "ℂ",
+    "Complex",
+    "Finset",
+    "Set",
+    "Matrix",
+    "∫",
+    "∀",
+    "∃",
+    "∏",
+    "∑",
+    "≃",
+    "→",
+    "!",
+    "↑",
+    "Nat.card",
+    "Nat.Prime",
+    "Nat.gcd",
+    "Nat.lcm",
+    "Nat.choose",
+    "Polynomial",
+    "Filter",
+    "Tendsto",
+    "Continuous",
+    "Differentiable",
+    "Measurable",
+    "Irrational",
+    "Even",
+    "Odd",
+    "Prime",
+)
+
+
+def _guard_not_frozen(path: Path) -> None:
+    if path.name.lower() in FROZEN_BASELINES:
+        raise RuntimeError(f"Refusing to touch frozen baseline: {path}")
+
+
+def find_axon_proof_bin() -> Path:
+    env_bin = os.environ.get("AXON_PROOF_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return Path(env_bin)
+    for p in CANDIDATE_BINS:
+        if p.is_file():
+            return p
+    raise FileNotFoundError("axon-proof binary not found")
+
+
+def _rewrite_finset_sums(expr: str) -> str:
+    # Handle parenthesized `(∑ x ∈ Finset.range N, body)` and bare sums
+    out = expr
+    # Match `(∑ x ∈ Finset.range N, ...)` up to closing paren
+    def _repl_paren_range(m: re.Match[str]) -> str:
+        var, n_str, body = m.group(1), m.group(2), m.group(3)
+        hi = int(n_str) - 1
+        return f"sum_range({var}, 0, {hi}, {body})"
+
+    out = re.sub(
+        r"\(\s*∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*Finset\.range\s+(\d+)\s*,\s*([^()]+(?:\([^()]*\)[^()]*)*)\)",
+        _repl_paren_range,
+        out,
+    )
+    m = _SUM_RANGE_RE.match(out.strip())
+    if m:
+        hi = int(m.group(2)) - 1
+        out = f"sum_range({m.group(1)}, 0, {hi}, {m.group(3)})"
+    m2 = _SUM_ICC_RE.match(out.strip())
+    if m2:
+        out = f"sum_range({m2.group(1)}, {m2.group(2)}, {m2.group(3)}, {m2.group(4)})"
+    return out
+
+
+def _normalize_pred(raw: str) -> str | None:
+    s = raw.strip()
+    if not s:
+        return None
+    # Rewrite Lean divisibility `d ∣ expr` -> `(expr) % (d) == 0`
+    dm = _DIVIDES_RE.match(s)
+    if dm:
+        d_part = dm.group(1).strip()
+        e_part = dm.group(2).strip()
+        s = f"({e_part}) % ({d_part}) == 0"
+    s = _rewrite_finset_sums(s)
+    # Strip Lean casts like `(x : ℝ)` or `↑`
+    s = re.sub(r"↑([A-Za-z0-9_]+)", r"\1", s)
+    s = s.replace("Real.exp ", "exp ").replace("Real.log ", "ln ").replace("Real.sqrt ", "sqrt ")
+    s = s.replace("Real.sin ", "sin ").replace("Real.cos ", "cos ")
+    # Convert `exp x` -> `exp(x)` for simple atomic arguments
+    s = re.sub(r"\b(exp|ln|sqrt|sin|cos)\s+([A-Za-z0-9_]+)\b", r"\1(\2)", s)
+    if any(tok in s for tok in _UNSUPPORTED_TOKS):
+        return None
+    if not _ALLOWED_RE.match(s):
+        return None
+    return s
+
+
+def _split_top_and(pred: str) -> list[str]:
+    parts: list[str] = []
+    depth = 0
+    cur: list[str] = []
+    for ch in pred:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth = max(0, depth - 1)
+        if ch == "∧" and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        parts.append("".join(cur).strip())
+    return [p for p in parts if p]
+
+
+def parse_goal_state_to_batch_item(
+    name: str, goal_state: str, domain: str
+) -> dict[str, Any] | None:
+    """Parse a Lean 4 tactic `goal_state` (`vars \\n hyps \\n ⊢ goal`) into an `axon-proof` batch item."""
+    if "⊢" not in goal_state:
+        return None
+    ctx_part, goal_raw = goal_state.split("⊢", 1)
+    goal_norm = _normalize_pred(" ".join(goal_raw.splitlines()))
+    if not goal_norm:
+        return None
+
+    vars_out: list[list[str]] = []
+    hyps_out: list[str] = []
+
+    # Join wrapped continuation lines cleanly
+    merged_lines: list[str] = []
+    for raw_ln in ctx_part.splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if ":" in ln and not ln.startswith("("):
+            merged_lines.append(ln)
+        elif merged_lines:
+            merged_lines[-1] = merged_lines[-1] + " " + ln
+        else:
+            merged_lines.append(ln)
+
+    for ln in merged_lines:
+        if ":" not in ln:
+            continue
+        lhs, rhs = ln.split(":", 1)
+        lhs = lhs.strip()
+        rhs = rhs.strip()
+        if rhs in ("ℝ", "Real"):
+            for v in lhs.split():
+                if v.isidentifier():
+                    vars_out.append([v, "real"])
+        elif rhs in ("ℤ", "Int"):
+            for v in lhs.split():
+                if v.isidentifier():
+                    vars_out.append([v, "int"])
+        elif rhs in ("ℕ", "Nat"):
+            for v in lhs.split():
+                if v.isidentifier():
+                    vars_out.append([v, "nat"])
+        elif rhs in ("NNReal", "ℝ≥0"):
+            for v in lhs.split():
+                if v.isidentifier():
+                    vars_out.append([v, "nonneg"])
+        elif rhs in ("ℂ", "Complex"):
+            return None
+        elif any(op in rhs for op in ("=", "<", ">", "≤", "≥", "≠", "∣")):
+            for sub_h in _split_top_and(rhs):
+                nh = _normalize_pred(sub_h)
+                if nh is not None:
+                    hyps_out.append(nh)
+
+    return {
+        "name": name,
+        "domain": domain,
+        "vars": vars_out,
+        "hypotheses": hyps_out,
+        "goal": goal_norm,
+    }
+
+
+def _extract_theorem_name(formal_statement: str, fallback: str) -> str:
+    m = re.search(r"\btheorem\s+([A-Za-z0-9_'.]+)", formal_statement or "")
+    return m.group(1) if m else fallback
+
+
+def evaluate_minif2f_split(
+    parquet_path: Path,
+    split_name: str,
+    bin_path: Path,
+    amdb_path: Path,
+) -> dict[str, Any]:
+    if not parquet_path.exists():
+        return {
+            "available": False,
+            "total": 0,
+            "parsed": 0,
+            "proved": 0,
+            "disproved": 0,
+            "unsolved": 0,
+            "wrong_acc": 0,
+            "pass_pct": 0.0,
+            "proved_ids": [],
+            "unsolved_items": [],
+        }
+
+    import pyarrow.parquet as pq
+
+    table = pq.read_table(parquet_path)
+    uuids = table["uuid"].to_pylist()
+    stmts = table["formal_statement"].to_pylist()
+    goals = table["goal_state"].to_pylist()
+
+    items: list[dict[str, Any]] = []
+    for u, fs, gs in zip(uuids, stmts, goals):
+        tname = _extract_theorem_name(str(fs or ""), f"minif2f_{split_name}_{u}")
+        it = parse_goal_state_to_batch_item(tname, str(gs or ""), f"minif2f_{split_name}")
+        if it is not None:
+            items.append(it)
+
+    if not items:
+        return {
+            "available": True,
+            "total": len(uuids),
+            "parsed": 0,
+            "proved": 0,
+            "disproved": 0,
+            "unsolved": 0,
+            "wrong_acc": 0,
+            "pass_pct": 0.0,
+            "proved_ids": [],
+            "unsolved_items": [],
+        }
+
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tf:
+        for it in items:
+            tf.write(json.dumps(it) + "\n")
+        tf_path = Path(tf.name)
+    try:
+        res = subprocess.run(
+            [str(bin_path), "prove-batch", str(tf_path), str(amdb_path)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"prove-batch failed: {res.stderr[:400]}")
+        out = json.loads(res.stdout)
+    finally:
+        try:
+            tf_path.unlink()
+        except OSError:
+            pass
+
+    results = out.get("results", [])
+    proved_ids = [r["id"] for r in results if r.get("kind") == "THEOREM_PROVED"]
+    disproved_ids = {r["id"] for r in results if r.get("kind") == "CONJECTURE_DISPROVED"}
+    proved_set = set(proved_ids)
+    # Keep up to 12 algebraic unsolved items for the neural proposer!
+    unsolved_items = [
+        it for it in items if it["name"] not in proved_set and it["name"] not in disproved_ids
+    ][:12]
+
+    total = len(uuids)
+    proved = int(out.get("proved", 0))
+    return {
+        "available": True,
+        "total": total,
+        "parsed": int(out.get("parsed", 0)),
+        "proved": proved,
+        "disproved": int(out.get("disproved", 0)),
+        "vacuous_rejected": int(out.get("vacuous_rejected", 0)),
+        "unsolved": int(out.get("unsolved", 0)),
+        "wrong_acc": int(out.get("wrong_acc", 0)),
+        "pass_pct": round((proved / max(1, total)) * 100.0, 2),
+        "wall_ms": out.get("wall_ms", 0.0),
+        "proved_ids": proved_ids,
+        "unsolved_items": unsolved_items,
+    }
+
+
+def run_held_out_eval(
+    minif2f_dir: Path = DEFAULT_MINIF2F_DIR,
+    amdb_path: Path = DEFAULT_AMDB,
+    out_path: Path = DEFAULT_OUT,
+) -> dict[str, Any]:
+    _guard_not_frozen(out_path)
+    t0 = time.perf_counter()
+    bin_path = find_axon_proof_bin()
+    val = evaluate_minif2f_split(
+        minif2f_dir / "validation-00000-of-00001.parquet", "validation", bin_path, amdb_path
+    )
+    test = evaluate_minif2f_split(
+        minif2f_dir / "test-00000-of-00001.parquet", "test", bin_path, amdb_path
+    )
+    total_problems = val["total"] + test["total"]
+    total_proved = val["proved"] + test["proved"]
+    total_wrong_acc = val["wrong_acc"] + test["wrong_acc"]
+    report = {
+        "schema": SCHEMA,
+        "ts_et": datetime.now(ET_TZ).strftime("%Y-%m-%d %H:%M:%S %Z"),
+        "minif2f_val_total": val["total"],
+        "minif2f_val_parsed": val["parsed"],
+        "minif2f_val_proved": val["proved"],
+        "minif2f_val_pass_pct": val["pass_pct"],
+        "minif2f_test_total": test["total"],
+        "minif2f_test_parsed": test["parsed"],
+        "minif2f_test_proved": test["proved"],
+        "minif2f_test_pass_pct": test["pass_pct"],
+        "minif2f_total_problems": total_problems,
+        "minif2f_total_proved": total_proved,
+        "minif2f_pass_pct": round((total_proved / max(1, total_problems)) * 100.0, 2),
+        "wrong_acc": total_wrong_acc,
+        "val_proved_ids": val["proved_ids"],
+        "test_proved_ids": test["proved_ids"],
+        "unsolved_sample_for_neural": (test["unsolved_items"][:6] + val["unsolved_items"][:6]),
+        "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+    }
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(out_path)
+    return report
+
+
+def self_test() -> int:
+    # Hermetic parser + solver self-test using real MiniF2F goal_state formats!
+    samples = [
+        (
+            "mathd_algebra_478",
+            "b h v : ℝ\nh₀ : 0 < b ∧ 0 < h ∧ 0 < v\nh₁ : v = 1 / 3 * (b * h)\nh₂ : b = 30\nh₃ : h = 13 / 2\n⊢ v = 65",
+        ),
+        ("imo_cubic", "x y : ℤ\n⊢ 4 * x ^ 3 - 7 * y ^ 3 ≠ 2003"),
+        ("div18", "n : ℕ\nh₀ : n ≤ 9\nh₁ : 18 ∣ 374 * 10 + n\n⊢ n = 4"),
+        ("sum10", "⊢ (∑ x ∈ Finset.range 10, (x + 1) ^ 2) % 10 = 5"),
+    ]
+    bin_path = find_axon_proof_bin()
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        batch = root / "batch.jsonl"
+        parsed_items = [
+            parse_goal_state_to_batch_item(n, gs, "minif2f_self_test") for n, gs in samples
+        ]
+        assert all(it is not None for it in parsed_items), f"parse failed: {parsed_items}"
+        batch.write_text("\n".join(json.dumps(it) for it in parsed_items) + "\n", encoding="utf-8")
+        res = subprocess.run(
+            [str(bin_path), "prove-batch", str(batch), str(root / "t.amdb")],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        out = json.loads(res.stdout)
+        assert out["wrong_acc"] == 0
+        assert out["proved"] == 4, f"expected 4/4 proved, got {out}"
+        print(json.dumps({"self_test": "PASS", "proved": out["proved"], "wall_ms": out["wall_ms"]}))
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Axon Math Held-Out External Benchmark Scoreboard")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--minif2f-dir", type=Path, default=DEFAULT_MINIF2F_DIR)
+    ap.add_argument("--amdb", type=Path, default=DEFAULT_AMDB)
+    ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
+    args = ap.parse_args()
+    if args.self_test:
+        return self_test()
+    rep = run_held_out_eval(args.minif2f_dir, args.amdb, args.out)
+    print(json.dumps(rep, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

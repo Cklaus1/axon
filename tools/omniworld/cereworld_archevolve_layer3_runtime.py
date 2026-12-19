@@ -242,10 +242,38 @@ class OLMJepaSpectralFluidPDESolver(nn.Module):
         return u - self.dt * (div_x + div_y)
 
 
+LANE1_AUTOACTIVATE_SLOTS: Tuple[str, ...] = (
+    "worlds_prepublish_diff_pde",
+    "worlds_nova_duplex_grammar",
+    "eco_fluid_pde_solver",
+    "eco_speech_duplex_voice",
+)
+
+
+def _resolve_layer3_arch_v2(arch_v2: Optional[bool]) -> bool:
+    """Lane-1 live auto-activation: explicit True/False wins; None consults the
+    active deployment manifest (fail-open: any read error -> False, i.e. v1)."""
+    if arch_v2 is not None:
+        return bool(arch_v2)
+    try:
+        try:
+            from arch_deployment_loader import is_slot_active
+            return any(is_slot_active(s) for s in LANE1_AUTOACTIVATE_SLOTS)
+        except Exception:
+            manifest = Path("/var/lib/axon-forge/arch_deployments/active_arch_deployments.json")
+            if not manifest.is_file():
+                return False
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            slots = doc.get("slots") or {}
+            return any(bool((slots.get(s) or {}).get("active")) for s in LANE1_AUTOACTIVATE_SLOTS)
+    except Exception:
+        return False
+
+
 class Layer3RuntimeBundle(nn.Module):
-    def __init__(self, arch_v2: bool = False):
+    def __init__(self, arch_v2: Optional[bool] = None):
         super().__init__()
-        self.arch_v2 = bool(arch_v2)
+        self.arch_v2 = _resolve_layer3_arch_v2(arch_v2)
         self.duplex: nn.Module = SpeechDuplexDualGRUController() if self.arch_v2 else SpeechDuplexHouseholderController()
         self.pde: nn.Module = OLMJepaSpectralFluidPDESolver() if self.arch_v2 else PDEHouseholderFluidFieldSolver()
         self.control = ControlHouseholderEnergyPolicy()
@@ -271,7 +299,7 @@ def train_layer3_runtime(
     lr: float = 3e-3,
     ckpt_out: Path = DEFAULT_CKPT,
     receipt_out: Path = DEFAULT_RECEIPT,
-    arch_v2: bool = False,
+    arch_v2: Optional[bool] = None,
 ) -> Dict[str, Any]:
     devname = _resolve_device(device)
     dev = torch.device(devname)
@@ -481,7 +509,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--train", action="store_true")
     ap.add_argument("--bench", action="store_true")
-    ap.add_argument("--arch-v2", action="store_true", help="Use promoted ArchEvolve v2 Dual-GRU Speech & OLM Spectral PDE")
+    ap.add_argument("--arch-v2", action="store_true", default=None, help="Force ArchEvolve v2 Dual-GRU Speech & OLM Spectral PDE (default: auto-activate from active_arch_deployments.json)")
     ap.add_argument("--device", default="auto")
     ap.add_argument("--steps", type=int, default=180)
     args = ap.parse_args(argv)

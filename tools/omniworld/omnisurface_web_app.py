@@ -509,6 +509,47 @@ body[data-shell-skin] #cereVoiceFbBtn{display:none !important}
   body[data-shell-skin="desktop"] .win-tray-clock:hover{background:rgba(255,255,255,.09)}
   body[data-shell-skin="desktop"] .win-tray-date{font-size:10.5px;color:#cbd5e1}
 }
+/* Wave O4: RustDesk-Style Switcher, Native axond Cockpit, Multiplayer Cursors & Z Fold7 Thumb Deck */
+.omni-remote-drawer{
+  position:fixed;top:56px;right:12px;bottom:64px;width:min(540px,calc(100vw - 24px));z-index:88;
+  display:none;flex-direction:column;gap:10px;padding:12px;overflow:auto;
+  background:rgba(9,15,30,.96);border:1px solid rgba(79,209,197,.42);border-radius:14px;
+  box-shadow:0 18px 48px rgba(0,0,0,.6);backdrop-filter:blur(16px);color:#e6edf7;font-size:12px;
+}
+.omni-remote-drawer.open{display:flex}
+.peer-switch-bar{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.peer-tab{
+  min-height:34px;padding:4px 10px;border-radius:8px;border:1px solid #334155;
+  background:#111c33;color:#cbd5e1;cursor:pointer;font-size:11.5px;display:inline-flex;align-items:center;gap:6px;
+}
+.peer-tab.active{border-color:#4fd1c5;background:rgba(79,209,197,.18);color:#fff;font-weight:600}
+.omni-sec-box{background:rgba(15,23,42,.82);border:1px solid #24324d;border-radius:10px;padding:9px;display:flex;flex-direction:column;gap:6px}
+.omni-sec-row{display:flex;flex-wrap:wrap;gap:6px;align-items:center;justify-content:space-between}
+.omni-panic-btn{background:#991b1b!important;border-color:#ef4444!important;color:#fff!important;font-weight:700}
+.omni-cursor-layer{position:fixed;inset:0;pointer-events:none;z-index:95;display:none}
+.omni-cursor-layer.active{display:block}
+.omni-cursor-tag{
+  position:absolute;padding:2px 7px;border-radius:999px;font-size:10.5px;font-weight:700;
+  white-space:nowrap;transform:translate(8px,8px);box-shadow:0 4px 12px rgba(0,0,0,.45);
+}
+.omni-cursor-human{background:#4fd1c5;color:#04121f}
+.omni-cursor-agent{background:#f59e0b;color:#1a0f02}
+.omni-takeover-pill{
+  position:fixed;top:60px;left:50%;transform:translateX(-50%);z-index:96;display:none;
+  align-items:center;gap:8px;padding:6px 12px;border-radius:999px;
+  background:rgba(15,23,42,.95);border:1px solid #4fd1c5;color:#e6edf7;font-size:12px;pointer-events:auto;
+}
+.omni-takeover-pill.active{display:inline-flex}
+.omni-thumb-deck{
+  position:fixed;left:10px;right:10px;bottom:62px;z-index:89;display:none;flex-direction:column;gap:8px;
+  padding:10px;border-radius:14px;background:rgba(9,15,30,.96);border:1px solid rgba(56,189,248,.45);
+  box-shadow:0 12px 32px rgba(0,0,0,.6);
+}
+.omni-thumb-deck.open{display:flex}
+.omni-trackpad{
+  height:92px;border-radius:10px;border:1px dashed #38bdf8;background:rgba(14,165,233,.08);
+  display:flex;align-items:center;justify-content:center;color:#93c5fd;font-size:12px;touch-action:none;user-select:none;
+}
 </style>
 </head>
 <body data-mob-zone="canvas" data-shell-skin="desktop">
@@ -868,6 +909,7 @@ body[data-shell-skin] #cereVoiceFbBtn{display:none !important}
     <button type="button" class="dock-btn" data-app-dock="remote" data-action-id="dock_remote" onclick="setMobileZone('canvas');openRemoteStreamCard()"><span>&#128250; Remote</span><span class="dock-dot"></span></button>
   </div>
   <div class="win-tb-right">
+    <button type="button" class="win-tray-btn" id="winTraySwitchBtn" onclick="window.toggleRemoteAxondDrawer && window.toggleRemoteAxondDrawer()" title="RustDesk Fleet Switcher &amp; Native axond Cockpit (Alt+R)">&#9889; Switch / axond</button>
     <button type="button" class="win-tray-btn" id="winTrayDesk" onclick="toggleDrawer('deskDrawer')" title="Virtual Desktops">D1</button>
     <button type="button" class="win-tray-btn" onclick="toggleDesktopSidePanel('tl')" title="Timeline &amp; 1-Click Undo">History</button>
     <button type="button" class="win-tray-btn" onclick="toggleDrawer('controlCenterPanel')" title="Quick Settings &amp; Layout">&#128266; &#9881;</button>
@@ -898,6 +940,118 @@ body[data-shell-skin] #cereVoiceFbBtn{display:none !important}
     <button type="button" class="btn primary" onclick="unlockSessionNow()">Unlock Workspace</button>
   </div>
 </div>
+
+<!-- Wave O4: RustDesk-Style Fleet Switcher, Teleport Canvas & Native axond Cockpit Drawer -->
+<section id="remoteAxondDrawer" class="omni-remote-drawer" aria-label="RustDesk Switcher and axond Cockpit">
+  <div class="omni-sec-row">
+    <strong style="color:#4fd1c5;font-size:13px;">&#9889; RustDesk Fleet Switcher &amp; Native axond Cockpit</strong>
+    <div style="display:flex;gap:6px;">
+      <button type="button" class="btn sm ghost" onclick="window.toggleOmniThumbDeck && window.toggleOmniThumbDeck()" title="Z Fold7 / Mobile Thumb Control Deck">&#128241; Thumb Deck</button>
+      <button type="button" class="btn sm omni-panic-btn" onclick="window.omniAxondCockpit && window.omniAxondCockpit.panicKill()" title="Super+Escape Instant Kill-All">&#9940; Panic Kill</button>
+      <button type="button" class="btn sm ghost" onclick="window.toggleRemoteAxondDrawer && window.toggleRemoteAxondDrawer()" aria-label="Close">&times;</button>
+    </div>
+  </div>
+
+  <!-- 1. Instant Hotkey Peer Switcher Bar (Ctrl+Alt+1..9) -->
+  <div class="omni-sec-box">
+    <div class="omni-sec-row">
+      <span><strong>Peers</strong> (Ctrl+Alt+1..9 · &lt;50 ms IDR)</span>
+      <span id="omniSwitchLatencyBadge" class="pill ok">local · warm</span>
+    </div>
+    <div id="omniPeerSwitchBar" class="peer-switch-bar"></div>
+    <div class="omni-sec-row">
+      <label>Mon:
+        <select id="omniMonitorSel" onchange="window.omniRemoteSwitch && window.omniRemoteSwitch.configure({monitor:this.value})">
+          <option value="mon_1">Mon 1</option>
+          <option value="mon_2">Mon 2</option>
+          <option value="all">All</option>
+          <option value="virtual">Virtual</option>
+        </select>
+      </label>
+      <label>Mode:
+        <select id="omniStreamModeSel" onchange="window.omniRemoteSwitch && window.omniRemoteSwitch.configure({stream_mode:this.value})">
+          <option value="auto_hybrid">Auto Hybrid</option>
+          <option value="webrtc_60fps">60fps WebRTC</option>
+          <option value="semantic_vector">Semantic (&lt;10KB/s)</option>
+        </select>
+      </label>
+      <label>Handoff:
+        <select id="omniHandoffSel" onchange="window.omniRemoteSwitch && window.omniRemoteSwitch.setHandoff(this.value)">
+          <option value="local_desk">MiMouse Desk</option>
+          <option value="remote">Remote WebRTC</option>
+          <option value="mobile">Z Fold7 Mobile</option>
+        </select>
+      </label>
+    </div>
+    <div class="omni-sec-row">
+      <button type="button" class="btn sm ghost" id="omniViewOnlyBtn" onclick="window.omniRemoteSwitch && window.omniRemoteSwitch.toggleViewOnly()">View-Only: OFF</button>
+      <button type="button" class="btn sm ghost" id="omniCurtainBtn" onclick="window.omniRemoteSwitch && window.omniRemoteSwitch.toggleCurtain()">Privacy Curtain: OFF</button>
+      <button type="button" class="btn sm ghost" onclick="window.omniRemoteSwitch && window.omniRemoteSwitch.toggleCursors()">Cursors (Human+Agent)</button>
+    </div>
+    <div id="omniMediaPlaneMeta" style="font-size:11px;color:#94a3b8;">Media: PipeWire/VA-API GPU-0 · 60fps-&gt;5fps idle</div>
+  </div>
+
+  <!-- 2. Per-Window Teleport Canvas + Resumable Chunked File Transfer -->
+  <div class="omni-sec-box">
+    <div class="omni-sec-row">
+      <strong>Per-Window Teleport Canvas</strong>
+      <div style="display:flex;gap:4px;">
+        <button type="button" class="btn sm ghost" onclick="window.omniRemoteSwitch && window.omniRemoteSwitch.pinSample('local','w_term','gpumaster axon-sh','terminal')">+ Pin Term</button>
+        <button type="button" class="btn sm ghost" onclick="window.omniRemoteSwitch && window.omniRemoteSwitch.pinSample('megapc','w_ide','megapc IDE','graphical_desktop')">+ Pin megapc IDE</button>
+      </div>
+    </div>
+    <div id="omniTeleportList" style="display:flex;flex-direction:column;gap:4px;font-size:11.5px;"></div>
+    <div class="omni-sec-row" style="margin-top:4px;border-top:1px solid #24324d;padding-top:6px;">
+      <span><strong>Chunked File Transfer</strong> (SHA-256 + Undo)</span>
+      <label class="btn sm ghost" style="cursor:pointer;">Upload File<input id="omniChunkFileInput" type="file" style="display:none" onchange="window.omniRemoteSwitch && window.omniRemoteSwitch.uploadChunkedFile(this.files[0])" /></label>
+    </div>
+    <div id="omniTransferStatus" style="font-size:11px;color:#94a3b8;">Drop or select file for resumable SHA-256 transfer</div>
+  </div>
+
+  <!-- 3. Native axond Cockpit: Agent Rooms, Warm KVM, Morning Diff RSI Cards & Flight Recorder -->
+  <div class="omni-sec-box">
+    <div class="omni-sec-row">
+      <strong style="color:#f59e0b;">Native axond Cockpit</strong>
+      <span id="omniAxondHudBadge" class="pill ok">AXON HUD</span>
+    </div>
+    <div class="omni-sec-row">
+      <button type="button" class="btn sm ghost" onclick="window.omniAxondCockpit && window.omniAxondCockpit.createRoom()">+ Agent Room</button>
+      <button type="button" class="btn sm ghost" onclick="window.omniAxondCockpit && window.omniAxondCockpit.runWarmKvm()">Run Warm KVM</button>
+      <button type="button" class="btn sm ghost" onclick="window.omniAxondCockpit && window.omniAxondCockpit.triggerIdleRsi()">Idle RSI Tick</button>
+      <button type="button" class="btn sm ghost" id="omniRsiPauseBtn" onclick="window.omniAxondCockpit && window.omniAxondCockpit.togglePause()">Pause RSI</button>
+    </div>
+    <div id="omniMorningDiffsList" style="display:flex;flex-direction:column;gap:5px;"></div>
+    <div id="omniAxondLog" style="font-size:11px;color:#93c5fd;white-space:pre-wrap;max-height:90px;overflow:auto;"></div>
+  </div>
+</section>
+
+<!-- Wave O4: Click-Through Multiplayer Human (Teal) + Agent (Amber) Cursor Overlay -->
+<div id="omniCursorLayer" class="omni-cursor-layer" aria-hidden="true">
+  <div id="omniHumanCursor" class="omni-cursor-tag omni-cursor-human" style="left:640px;top:360px;">Human</div>
+  <div id="omniAgentCursor" class="omni-cursor-tag omni-cursor-agent" style="left:680px;top:380px;">Axon Agent</div>
+</div>
+<div id="omniTakeoverPill" class="omni-takeover-pill" role="status">
+  <span>&#128400; Human Takeover Active (Agent InjectInput preempted)</span>
+  <button type="button" class="btn sm primary" onclick="window.omniRemoteSwitch && window.omniRemoteSwitch.releaseTakeover()">Yield to Agent</button>
+</div>
+
+<!-- Wave O4: Z Fold7 / Mobile Thumb Control Deck -->
+<section id="omniThumbDeck" class="omni-thumb-deck" aria-label="Z Fold7 Mobile Thumb Control Deck">
+  <div class="omni-sec-row">
+    <strong style="color:#38bdf8;font-size:12px;">&#128241; Z Fold7 Thumb Control Deck</strong>
+    <button type="button" class="btn sm ghost" onclick="window.toggleOmniThumbDeck && window.toggleOmniThumbDeck()">&times;</button>
+  </div>
+  <div id="omniTrackpad" class="omni-trackpad">Touch Trackpad · Drag to move remote cursor (auto Human Takeover)</div>
+  <div class="omni-sec-row">
+    <button type="button" class="btn sm ghost" onclick="window.omniRemoteSwitch && window.omniRemoteSwitch.sendModKey('Control')">Ctrl</button>
+    <button type="button" class="btn sm ghost" onclick="window.omniRemoteSwitch && window.omniRemoteSwitch.sendModKey('Alt')">Alt</button>
+    <button type="button" class="btn sm ghost" onclick="window.omniRemoteSwitch && window.omniRemoteSwitch.sendModKey('Escape')">Esc</button>
+    <button type="button" class="btn sm ghost" onclick="window.omniRemoteSwitch && window.omniRemoteSwitch.sendModKey('Tab')">Tab</button>
+    <button type="button" class="btn sm ghost" onclick="document.getElementById('intentInput') && document.getElementById('intentInput').focus()">Cmd+K</button>
+    <button type="button" class="btn sm primary" onclick="window.omniAxondCockpit && window.omniAxondCockpit.approveFirstDiff()">Approve Diff</button>
+    <button type="button" class="btn sm omni-panic-btn" onclick="window.omniAxondCockpit && window.omniAxondCockpit.panicKill()">Panic Kill</button>
+  </div>
+</section>
 
 <script>
 const _bootStart = performance.now();
@@ -4013,6 +4167,365 @@ if ('serviceWorker' in navigator) {
   sendBrowserTelemetryBeacon();
   scheduleOmniSurfaceFlightRecord('boot', true);
 })();
+
+// ── Wave O4: RustDesk-Style Fleet Switcher, Multiplayer Cursors, axond Cockpit & Z Fold7 Thumb Deck ──
+(function initWaveO4RemoteAndAxond() {
+  let _remoteState = null;
+  let _axondState = null;
+  let _cursorsVisible = false;
+  let _lastRollbackToken = null;
+  let _rsiPaused = false;
+
+  async function postJson(url, body) {
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body || {})
+    });
+    return r.json();
+  }
+
+  function _escHtml(v) {
+    return String(v == null ? '' : v)
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;')
+      .replace(/'/g, '&#39;');
+  }
+
+  function renderRemoteState() {
+    if (!_remoteState) return;
+    const bar = document.getElementById('omniPeerSwitchBar');
+    if (bar && Array.isArray(_remoteState.sessions)) {
+      bar.innerHTML = _remoteState.sessions.map((s, idx) => {
+        const active = s.peer_id === _remoteState.active_peer;
+        const badge = s.webrtc_state === 'connected_active' ? '60fps' : 'warm';
+        return `<button type="button" class="peer-tab ${active ? 'active' : ''}" data-peer-id="${_escHtml(s.peer_id)}">${_escHtml(s.label || s.peer_id)} <small style="opacity:.75">${_escHtml(s.hotkey || ('#' + (idx + 1)))} · ${badge}</small></button>`;
+      }).join('');
+    }
+    const activeSess = (_remoteState.sessions || []).find(s => s.peer_id === _remoteState.active_peer);
+    const latBadge = document.getElementById('omniSwitchLatencyBadge');
+    if (latBadge && activeSess) {
+      latBadge.textContent = `${activeSess.peer_id} · ${activeSess.monitor} · ${activeSess.last_switch_ms || 0}ms`;
+    }
+    const monSel = document.getElementById('omniMonitorSel');
+    if (monSel && activeSess) monSel.value = activeSess.monitor || 'mon_1';
+    const modeSel = document.getElementById('omniStreamModeSel');
+    if (modeSel) modeSel.value = _remoteState.stream_mode || 'auto_hybrid';
+    const handSel = document.getElementById('omniHandoffSel');
+    if (handSel) handSel.value = _remoteState.handoff_context || 'local_desk';
+    const voBtn = document.getElementById('omniViewOnlyBtn');
+    if (voBtn && activeSess) voBtn.textContent = `View-Only: ${activeSess.view_only ? 'ON' : 'OFF'}`;
+    const curBtn = document.getElementById('omniCurtainBtn');
+    if (curBtn && activeSess) curBtn.textContent = `Privacy Curtain: ${activeSess.privacy_curtain ? 'ON' : 'OFF'}`;
+    const mpMeta = document.getElementById('omniMediaPlaneMeta');
+    if (mpMeta && _remoteState.media_plane) {
+      const mp = _remoteState.media_plane;
+      mpMeta.textContent = `Media: ${mp.capture_backend} · ${mp.video_encoder} (GPU ${mp.gpu_index}) · ${mp.active_fps}fps->${mp.idle_fps}fps idle`;
+    }
+    const tpEl = document.getElementById('omniTeleportList');
+    if (tpEl) {
+      const pins = _remoteState.teleport_pins || [];
+      tpEl.innerHTML = pins.length ? pins.map(p =>
+        `<div class="omni-sec-row"><span>${_escHtml(p.peer_id)} · <strong>${_escHtml(p.title)}</strong> (${_escHtml(p.transport)}, ${_escHtml(p.est_bandwidth_kbps)} KB/s)</span><button type="button" class="btn sm ghost" data-unpin-id="${_escHtml(p.pin_id)}">Unpin</button></div>`
+      ).join('') : '<span style="color:#64748b">No windows teleported yet. Pin windows from multiple machines side-by-side.</span>';
+    }
+    const hc = document.getElementById('omniHumanCursor');
+    const ac = document.getElementById('omniAgentCursor');
+    if (hc && _remoteState.cursors && _remoteState.cursors.human) {
+      hc.style.left = `${_remoteState.cursors.human.x}px`;
+      hc.style.top = `${_remoteState.cursors.human.y}px`;
+    }
+    if (ac && _remoteState.cursors && _remoteState.cursors.agent) {
+      ac.style.left = `${_remoteState.cursors.agent.x}px`;
+      ac.style.top = `${_remoteState.cursors.agent.y}px`;
+    }
+    const tpPill = document.getElementById('omniTakeoverPill');
+    if (tpPill) tpPill.classList.toggle('active', !!_remoteState.agent_input_preempted);
+  }
+
+  function renderAxondState() {
+    if (!_axondState) return;
+    const hud = _axondState.hud || {};
+    const badge = document.getElementById('omniAxondHudBadge');
+    if (badge) badge.textContent = hud.text || 'AXON HUD';
+    _rsiPaused = !!hud.rsi_paused;
+    const pBtn = document.getElementById('omniRsiPauseBtn');
+    if (pBtn) pBtn.textContent = _rsiPaused ? 'Resume RSI' : 'Pause RSI';
+    const mdList = document.getElementById('omniMorningDiffsList');
+    if (mdList) {
+      const diffs = (_axondState.morning_diffs && _axondState.morning_diffs.diffs) || [];
+      mdList.innerHTML = diffs.length ? diffs.map(d =>
+        `<div class="omni-sec-row" style="border:1px solid #334155;border-radius:8px;padding:6px;">
+          <span><strong>${_escHtml(d.label || d.diff_id)}</strong> (${_escHtml(d.abba_speedup_x || 1.0)}x) — ${_escHtml(d.summary || '')}</span>
+          <span style="display:flex;gap:4px;">
+            <button type="button" class="btn sm primary" data-approve-diff="${_escHtml(d.diff_id)}">Approve CAS</button>
+            <button type="button" class="btn sm ghost" data-dismiss-diff="${_escHtml(d.diff_id)}">Dismiss</button>
+          </span>
+        </div>`
+      ).join('') : '<span style="font-size:11px;color:#64748b">No pending Morning Diffs. Run Idle RSI Tick to stage verified wins.</span>';
+    }
+  }
+
+  function logAxond(msg) {
+    const el = document.getElementById('omniAxondLog');
+    if (el) el.textContent = msg;
+  }
+
+  async function refreshAll() {
+    try {
+      const [rs, ax] = await Promise.all([
+        fetch('/v1/omnisurface/remote/status').then(r => r.json()).catch(() => null),
+        fetch('/v1/omnisurface/axond/status').then(r => r.json()).catch(() => null)
+      ]);
+      if (rs && rs.sessions) { _remoteState = rs; renderRemoteState(); }
+      if (ax && ax.hud) { _axondState = ax; renderAxondState(); }
+    } catch (_) {}
+  }
+
+  window.toggleRemoteAxondDrawer = function () {
+    const el = document.getElementById('remoteAxondDrawer');
+    if (!el) return;
+    const willOpen = !el.classList.contains('open');
+    el.classList.toggle('open', willOpen);
+    if (willOpen) refreshAll();
+  };
+
+  window.toggleOmniThumbDeck = function () {
+    const el = document.getElementById('omniThumbDeck');
+    if (el) el.classList.toggle('open');
+  };
+
+  window.omniRemoteSwitch = {
+    refresh: refreshAll,
+    async switchPeer(peerId) {
+      const res = await postJson('/v1/omnisurface/remote/action', { action: 'switch_peer', peer_id: peerId });
+      await refreshAll();
+      return res;
+    },
+    async configure(opts) {
+      const res = await postJson('/v1/omnisurface/remote/action', Object.assign({ action: 'configure_session' }, opts));
+      await refreshAll();
+      return res;
+    },
+    async toggleViewOnly() {
+      const cur = ((_remoteState && _remoteState.sessions) || []).find(s => s.peer_id === _remoteState.active_peer);
+      return this.configure({ view_only: !(cur && cur.view_only) });
+    },
+    async toggleCurtain() {
+      const cur = ((_remoteState && _remoteState.sessions) || []).find(s => s.peer_id === _remoteState.active_peer);
+      return this.configure({ privacy_curtain: !(cur && cur.privacy_curtain) });
+    },
+    async setHandoff(ctx) {
+      const res = await postJson('/v1/omnisurface/remote/action', { action: 'handoff_mode', context: ctx });
+      if (ctx === 'mobile') {
+        const dk = document.getElementById('omniThumbDeck');
+        if (dk) dk.classList.add('open');
+      }
+      await refreshAll();
+      return res;
+    },
+    toggleCursors() {
+      _cursorsVisible = !_cursorsVisible;
+      const ly = document.getElementById('omniCursorLayer');
+      if (ly) ly.classList.toggle('active', _cursorsVisible);
+    },
+    async releaseTakeover() {
+      const res = await postJson('/v1/omnisurface/remote/action', { action: 'cursor_release_takeover' });
+      await refreshAll();
+      return res;
+    },
+    async pinSample(peerId, windowId, title, surfaceKind) {
+      const res = await postJson('/v1/omnisurface/remote/action', {
+        action: 'teleport_pin', peer_id: peerId, window_id: windowId, title, surface_kind: surfaceKind
+      });
+      await refreshAll();
+      return res;
+    },
+    async unpin(pinId) {
+      const res = await postJson('/v1/omnisurface/remote/action', { action: 'teleport_unpin', pin_id: pinId });
+      await refreshAll();
+      return res;
+    },
+    async sendModKey(key) {
+      return postJson('/v1/omnisurface/remote/action', { action: 'cursor_move', owner: 'human', x: 640, y: 360, is_input_event: true, key });
+    },
+    async uploadChunkedFile(file) {
+      if (!file) return;
+      const st = document.getElementById('omniTransferStatus');
+      if (!window.crypto || !window.crypto.subtle) {
+        if (st) st.textContent = 'Transfer requires HTTPS or localhost WebCrypto SHA-256.';
+        return;
+      }
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const hashBuf = await window.crypto.subtle.digest('SHA-256', buf);
+      const sha = Array.from(new Uint8Array(hashBuf)).map(b => b.toString(16).padStart(2, '0')).join('');
+      const chunkSize = 65536;
+      const init = await postJson('/v1/omnisurface/remote/action', {
+        action: 'chunk_init', peer_id: (_remoteState && _remoteState.active_peer) || 'local',
+        rel_path: file.name, total_bytes: buf.length, expected_sha256: sha, chunk_size: chunkSize
+      });
+      if (!init || !init.ok) {
+        if (st) st.textContent = `Init failed: ${(init && init.error) || 'unknown error'}`;
+        return;
+      }
+      for (let i = 0; i < (init.total_chunks || 0); i++) {
+        const slice = buf.slice(i * chunkSize, (i + 1) * chunkSize);
+        let bin = '';
+        for (let j = 0; j < slice.length; j++) bin += String.fromCharCode(slice[j]);
+        const putRes = await postJson('/v1/omnisurface/remote/action', {
+          action: 'chunk_put', transfer_id: init.transfer_id, chunk_index: i, data_b64: btoa(bin)
+        });
+        if (!putRes || !putRes.ok) {
+          if (st) st.textContent = `Chunk ${i} failed: ${(putRes && putRes.error) || 'unknown error'}`;
+          return;
+        }
+      }
+      const comm = await postJson('/v1/omnisurface/remote/action', { action: 'chunk_commit', transfer_id: init.transfer_id });
+      if (!comm || !comm.ok) {
+        if (st) st.textContent = `Commit failed: ${(comm && comm.error) || 'unknown error'}`;
+        return;
+      }
+      _lastRollbackToken = comm.rollback_token || null;
+      if (st) {
+        st.textContent = `Committed ${file.name} (${buf.length} B, sha256=${sha.slice(0, 12)}) `;
+        if (_lastRollbackToken) {
+          const rbBtn = document.createElement('button');
+          rbBtn.type = 'button';
+          rbBtn.className = 'btn sm ghost';
+          rbBtn.textContent = 'Rollback';
+          rbBtn.addEventListener('click', () => window.omniRemoteSwitch.rollbackLastTransfer());
+          st.appendChild(rbBtn);
+        }
+      }
+      await refreshAll();
+    },
+    async rollbackLastTransfer() {
+      if (!_lastRollbackToken) return;
+      const res = await postJson('/v1/omnisurface/remote/action', { action: 'chunk_rollback', rollback_token: _lastRollbackToken });
+      const st = document.getElementById('omniTransferStatus');
+      if (st) st.textContent = res.ok ? 'Rolled back transfer cleanly.' : (res.error || 'Rollback failed');
+      _lastRollbackToken = null;
+      await refreshAll();
+    }
+  };
+
+  window.omniAxondCockpit = {
+    refresh: refreshAll,
+    async createRoom() {
+      const res = await postJson('/v1/omnisurface/axond/action', { action: 'room_create', name: 'omni_room_' + Date.now().toString(36).slice(-4), workspace_id: 2, isolation: 'landlock' });
+      logAxond(JSON.stringify(res.result || res, null, 2));
+      await refreshAll();
+      return res;
+    },
+    async runWarmKvm() {
+      const res = await postJson('/v1/omnisurface/axond/action', { action: 'kvm_run', cmd: 'echo OMNISURFACE_KVM_OK' });
+      logAxond(JSON.stringify(res.result || res, null, 2));
+      return res;
+    },
+    async triggerIdleRsi() {
+      await postJson('/v1/omnisurface/axond/action', {
+        action: 'rsi_inbox_push', kind: 'slow_launch', source_app: 'omnisurface',
+        summary: 'Optimize remote peer switcher IDR warmup', label: 'omni_idr_opt', abba_speedup_x: 1.32
+      });
+      const res = await postJson('/v1/omnisurface/axond/action', { action: 'rsi_idle_tick', screen_locked: true, power_safe: true });
+      logAxond(JSON.stringify(res.result || res, null, 2));
+      await refreshAll();
+      return res;
+    },
+    async approveDiff(diffId) {
+      const res = await postJson('/v1/omnisurface/axond/action', { action: 'approve_diff', diff_id: diffId });
+      logAxond(JSON.stringify(res.result || res, null, 2));
+      await refreshAll();
+      return res;
+    },
+    async approveFirstDiff() {
+      const diffs = (_axondState && _axondState.morning_diffs && _axondState.morning_diffs.diffs) || [];
+      if (diffs.length) return this.approveDiff(diffs[0].diff_id);
+      logAxond('No pending Morning Diffs to approve.');
+    },
+    async dismissDiff(diffId) {
+      const res = await postJson('/v1/omnisurface/axond/action', { action: 'dismiss_diff', diff_id: diffId });
+      logAxond(JSON.stringify(res.result || res, null, 2));
+      await refreshAll();
+      return res;
+    },
+    async togglePause() {
+      const res = await postJson('/v1/omnisurface/axond/action', { action: _rsiPaused ? 'rsi_resume' : 'rsi_pause' });
+      logAxond(JSON.stringify(res.result || res, null, 2));
+      await refreshAll();
+      return res;
+    },
+    async panicKill() {
+      const res = await postJson('/v1/omnisurface/axond/action', { action: 'panic_kill' });
+      logAxond('PANIC KILL: ' + JSON.stringify(res.result || res));
+      await refreshAll();
+      return res;
+    }
+  };
+
+  // Delegated click handlers for dynamic peer tabs, teleport pins & Morning Diff cards (XSS-safe)
+  const drawerEl = document.getElementById('remoteAxondDrawer');
+  if (drawerEl) {
+    drawerEl.addEventListener('click', (ev) => {
+      const btn = ev.target && ev.target.closest ? ev.target.closest('button') : null;
+      if (!btn) return;
+      if (btn.dataset.peerId) { window.omniRemoteSwitch.switchPeer(btn.dataset.peerId); return; }
+      if (btn.dataset.unpinId) { window.omniRemoteSwitch.unpin(btn.dataset.unpinId); return; }
+      if (btn.dataset.approveDiff) { window.omniAxondCockpit.approveDiff(btn.dataset.approveDiff); return; }
+      if (btn.dataset.dismissDiff) { window.omniAxondCockpit.dismissDiff(btn.dataset.dismissDiff); return; }
+    });
+  }
+
+  // Hotkeys: Alt+R opens Switcher/axond Drawer; Ctrl+Alt+1..9 switches peers (lazy-warms on cold start); Shift+Escape triggers Panic Kill
+  window.addEventListener('keydown', (ev) => {
+    if (ev.altKey && !ev.ctrlKey && (ev.key === 'r' || ev.key === 'R')) {
+      ev.preventDefault();
+      window.toggleRemoteAxondDrawer();
+    } else if (ev.ctrlKey && ev.altKey && ev.key >= '1' && ev.key <= '9') {
+      ev.preventDefault();
+      const idx = parseInt(ev.key, 10) - 1;
+      const doSwitch = () => {
+        const sessions = (_remoteState && _remoteState.sessions) || [];
+        if (sessions[idx]) window.omniRemoteSwitch.switchPeer(sessions[idx].peer_id);
+      };
+      if (_remoteState && Array.isArray(_remoteState.sessions)) {
+        doSwitch();
+      } else {
+        refreshAll().then(doSwitch);
+      }
+    } else if ((ev.metaKey || ev.shiftKey) && ev.key === 'Escape') {
+      ev.preventDefault();
+      window.omniAxondCockpit.panicKill();
+    }
+  });
+
+  // Z Fold7 Touch Trackpad -> Throttled (30 Hz) clientX/clientY delta routing with Instant Human Takeover
+  const pad = document.getElementById('omniTrackpad');
+  if (pad) {
+    let lastX = 640, lastY = 360, prevClientX = null, prevClientY = null, lastSentMs = 0;
+    pad.addEventListener('pointerdown', (ev) => {
+      prevClientX = ev.clientX;
+      prevClientY = ev.clientY;
+    });
+    pad.addEventListener('pointerup', () => { prevClientX = null; prevClientY = null; });
+    pad.addEventListener('pointercancel', () => { prevClientX = null; prevClientY = null; });
+    pad.addEventListener('pointermove', (ev) => {
+      if (ev.buttons === 0 && ev.pointerType === 'mouse') return;
+      const dx = prevClientX == null ? (ev.movementX || 0) : (ev.clientX - prevClientX);
+      const dy = prevClientY == null ? (ev.movementY || 0) : (ev.clientY - prevClientY);
+      prevClientX = ev.clientX;
+      prevClientY = ev.clientY;
+      lastX = Math.max(0, Math.min(1920, Math.round(lastX + dx * 2)));
+      lastY = Math.max(0, Math.min(1080, Math.round(lastY + dy * 2)));
+      const now = performance.now();
+      if (now - lastSentMs < 33) return;
+      lastSentMs = now;
+      postJson('/v1/omnisurface/remote/action', { action: 'cursor_move', owner: 'human', x: lastX, y: lastY, is_input_event: true }).catch(() => {});
+    });
+  }
+})();
 </script>
 </body>
 </html>"""
@@ -4097,6 +4610,11 @@ def run_self_test() -> dict[str, Any]:
         and "/v1/omnisurface/mimouse/config" in html_s
         and "/v1/omnisurface/os-depth/search" in html_s
         and "/v1/omnisurface/os-depth/remote-input" in html_s
+        and "/v1/omnisurface/remote/action" in html_s
+        and "/v1/omnisurface/axond/action" in html_s
+        and "remoteAxondDrawer" in html_s
+        and "omniCursorLayer" in html_s
+        and "omniThumbDeck" in html_s
         and "/omnisurface/sw.js" in html_s
         and "alert(" not in html_s
         and "prompt(" not in html_s

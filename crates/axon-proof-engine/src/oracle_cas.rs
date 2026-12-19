@@ -1,0 +1,343 @@
+//! `O4` — Exact Native CAS, Gröbner/Multivariate Cofactor Prover (`C3`), and Exact LLL Lattice Reduction (`P-I12`).
+//!
+//! Capabilities:
+//!   1. **Exact Multivariate Polynomial Division & Cofactor Certificate (`prove_poly_ideal`)** -> verified by `C3`.
+//!   2. **Exact Rational LLL Lattice Basis Reduction (`lll_reduce_exact`)** -> zero floating-point instability!
+//!      Recovers short vectors for Diophantine integer relations and defensive cryptanalysis
+//!      (e.g., low-density subset-sum/knapsack & weak-parameter lattice hole detection),
+//!      with exact unimodular transform matrix `U` verified via `B_red == U * B_orig`.
+//!   3. **Extended Euclidean Bezout Witness (`bezout_witness`)** -> exact `a*u + b*v = gcd(a,b)`.
+
+use axon_proof_kernel::{
+    check_poly_cofactor, BigInt, BigRat, CertCheckReceipt, Monomial, Poly, PolyCofactorCert,
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CofactorProofResult {
+    pub proved: bool,
+    pub cert: Option<PolyCofactorCert>,
+    pub receipt: Option<CertCheckReceipt>,
+}
+
+fn leading_term(p: &Poly) -> Option<(Monomial, BigRat)> {
+    // Graded reverse-lex / degree-first leading monomial
+    p.terms
+        .iter()
+        .max_by(|(m1, _), (m2, _)| m1.degree().cmp(&m2.degree()).then_with(|| m1.cmp(m2)))
+        .map(|(m, c)| (m.clone(), c.clone()))
+}
+
+fn monomial_div(num: &Monomial, den: &Monomial) -> Option<Monomial> {
+    let mut rem = Vec::new();
+    let mut j = 0usize;
+    for &(v, e) in &num.0 {
+        while j < den.0.len() && den.0[j].0 < v {
+            return None; // `den` has a variable absent in `num`
+        }
+        if j < den.0.len() && den.0[j].0 == v {
+            if e < den.0[j].1 {
+                return None;
+            }
+            if e > den.0[j].1 {
+                rem.push((v, e - den.0[j].1));
+            }
+            j += 1;
+        } else {
+            rem.push((v, e));
+        }
+    }
+    if j < den.0.len() {
+        return None;
+    }
+    Some(Monomial::canonical(rem))
+}
+
+/// Exact multivariate polynomial division with cofactor tracking -> verified by Layer-0 `C3`.
+pub fn prove_poly_ideal(target: &Poly, generators: &[Poly], mod_p: Option<u64>) -> CofactorProofResult {
+    let mut rem = target.clone();
+    let mut cofactors = vec![Poly::zero(); generators.len()];
+
+    for _step in 0..256 {
+        let Some((lt_m, lt_c)) = leading_term(&rem) else {
+            break; // Reduced to 0!
+        };
+        let mut divided = false;
+        for (i, g) in generators.iter().enumerate() {
+            let Some((g_m, g_c)) = leading_term(g) else {
+                continue;
+            };
+            if let Some(q_m) = monomial_div(&lt_m, &g_m) {
+                if let Ok(q_c) = lt_c.clone() / g_c {
+                    let mut q_term = Poly::zero();
+                    q_term.add_term(q_m, q_c);
+                    cofactors[i] = cofactors[i].add(&q_term);
+                    rem = rem.sub(&q_term.mul(g));
+                    divided = true;
+                    break;
+                }
+            }
+        }
+        if !divided {
+            break;
+        }
+    }
+
+    let cert = PolyCofactorCert {
+        target: target.clone(),
+        generators: generators.to_vec(),
+        cofactors,
+        mod_p,
+    };
+    let receipt = check_poly_cofactor(&cert);
+    CofactorProofResult {
+        proved: receipt.valid,
+        cert: if receipt.valid { Some(cert) } else { None },
+        receipt: Some(receipt),
+    }
+}
+
+// ============================================================================
+// Exact Rational LLL Lattice Basis Reduction (Cryptanalysis & Diophantine)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LllResult {
+    pub reduced_basis: Vec<Vec<i64>>,
+    pub transform: Vec<Vec<i64>>,
+    pub shortest_vector: Vec<i64>,
+    pub shortest_norm_sq: i128,
+    pub original_min_norm_sq: i128,
+    pub exact_transform_verified: bool,
+    pub swaps: usize,
+}
+
+fn dot_rat(a: &[BigRat], b: &[BigRat]) -> BigRat {
+    let mut acc = BigRat::zero();
+    for (x, y) in a.iter().zip(b.iter()) {
+        acc = acc + x.clone() * y.clone();
+    }
+    acc
+}
+
+fn round_nearest_int(r: &BigRat) -> BigInt {
+    // Round `r = num / den` to nearest integer: floor(r + 1/2)
+    let half = BigRat::from_frac(1, 2).unwrap();
+    let shifted = r.clone() + half;
+    let neg = shifted.is_neg();
+    let (q, rem) = shifted.num().abs().div_rem(shifted.den());
+    if !neg {
+        BigInt::from_bignat(q, false)
+    } else if rem.is_zero() {
+        BigInt::from_bignat(q, true)
+    } else {
+        BigInt::from_bignat(q.add_ref(&axon_proof_kernel::BigNat::one()), true)
+    }
+}
+
+fn gram_schmidt(basis: &[Vec<BigRat>]) -> (Vec<Vec<BigRat>>, Vec<Vec<BigRat>>, Vec<BigRat>) {
+    let n = basis.len();
+    let m = basis[0].len();
+    let mut ortho: Vec<Vec<BigRat>> = vec![vec![BigRat::zero(); m]; n];
+    let mut mu: Vec<Vec<BigRat>> = vec![vec![BigRat::zero(); n]; n];
+    let mut norms: Vec<BigRat> = vec![BigRat::zero(); n];
+
+    for i in 0..n {
+        let mut v = basis[i].clone();
+        for j in 0..i {
+            if !norms[j].is_zero() {
+                let coeff = (dot_rat(&basis[i], &ortho[j]) / norms[j].clone()).unwrap();
+                mu[i][j] = coeff.clone();
+                for k in 0..m {
+                    v[k] = v[k].clone() - coeff.clone() * ortho[j][k].clone();
+                }
+            }
+        }
+        norms[i] = dot_rat(&v, &v);
+        ortho[i] = v;
+    }
+    (ortho, mu, norms)
+}
+
+/// Exact Lenstra-Lenstra-Lovasz (LLL) lattice basis reduction (`delta = 3/4`) over `BigRat`.
+/// Tracks unimodular integer transform `U` and verifies `B_red == U * B_orig` (`WrongAcc == 0`).
+pub fn lll_reduce_exact(basis_i64: &[Vec<i64>]) -> Result<LllResult, String> {
+    if basis_i64.is_empty() || basis_i64[0].is_empty() {
+        return Err("empty lattice basis".into());
+    }
+    let n = basis_i64.len();
+    let m = basis_i64[0].len();
+    if basis_i64.iter().any(|r| r.len() != m) {
+        return Err("ragged lattice basis".into());
+    }
+
+    let original_min_norm_sq = basis_i64
+        .iter()
+        .map(|row| row.iter().map(|&x| (x as i128) * (x as i128)).sum::<i128>())
+        .min()
+        .unwrap_or(0);
+
+    let mut b: Vec<Vec<BigRat>> = basis_i64
+        .iter()
+        .map(|row| row.iter().map(|&x| BigRat::from_i64(x)).collect())
+        .collect();
+    let mut u: Vec<Vec<BigInt>> = (0..n)
+        .map(|i| (0..n).map(|j| if i == j { BigInt::one() } else { BigInt::zero() }).collect())
+        .collect();
+
+    let delta = BigRat::from_frac(3, 4).unwrap();
+    let half = BigRat::from_frac(1, 2).unwrap();
+    let neg_half = BigRat::from_frac(-1, 2).unwrap();
+
+    let (_, mut mu, mut norms) = gram_schmidt(&b);
+    let mut k = 1usize;
+    let mut swaps = 0usize;
+    let max_iters = 4_000usize;
+    let mut iters = 0usize;
+
+    while k < n && iters < max_iters {
+        iters += 1;
+        // Size reduction
+        for j in (0..k).rev() {
+            if mu[k][j] > half || mu[k][j] < neg_half {
+                let q_int = round_nearest_int(&mu[k][j]);
+                let q_rat = BigRat::new(q_int.clone(), BigInt::one()).unwrap();
+                for col in 0..m {
+                    b[k][col] = b[k][col].clone() - q_rat.clone() * b[j][col].clone();
+                }
+                for col in 0..n {
+                    u[k][col] = u[k][col].clone() - q_int.clone() * u[j][col].clone();
+                }
+                let (_, new_mu, new_norms) = gram_schmidt(&b);
+                mu = new_mu;
+                norms = new_norms;
+            }
+        }
+        // Lovasz condition: norms[k] >= (delta - mu[k][k-1]^2) * norms[k-1]
+        let rhs = (delta.clone() - mu[k][k - 1].clone() * mu[k][k - 1].clone()) * norms[k - 1].clone();
+        if norms[k] >= rhs {
+            k += 1;
+        } else {
+            b.swap(k, k - 1);
+            u.swap(k, k - 1);
+            swaps += 1;
+            let (_, new_mu, new_norms) = gram_schmidt(&b);
+            mu = new_mu;
+            norms = new_norms;
+            k = k.saturating_sub(1).max(1);
+        }
+    }
+
+    let reduced_basis: Vec<Vec<i64>> = b
+        .iter()
+        .map(|row| row.iter().map(|r| r.num().to_i64().unwrap_or(0)).collect())
+        .collect();
+    let transform: Vec<Vec<i64>> = u
+        .iter()
+        .map(|row| row.iter().map(|x| x.to_i64().unwrap_or(0)).collect())
+        .collect();
+
+    // Verify exact transform `reduced_basis == transform * basis_i64`!
+    let mut exact_ok = true;
+    for i in 0..n {
+        for col in 0..m {
+            let mut sum = 0i128;
+            for j in 0..n {
+                sum += (transform[i][j] as i128) * (basis_i64[j][col] as i128);
+            }
+            if sum != reduced_basis[i][col] as i128 {
+                exact_ok = false;
+            }
+        }
+    }
+
+    let (best_idx, best_norm) = reduced_basis
+        .iter()
+        .enumerate()
+        .map(|(i, row)| (i, row.iter().map(|&x| (x as i128) * (x as i128)).sum::<i128>()))
+        .min_by_key(|&(_, norm)| norm)
+        .unwrap();
+
+    Ok(LllResult {
+        shortest_vector: reduced_basis[best_idx].clone(),
+        shortest_norm_sq: best_norm,
+        original_min_norm_sq,
+        reduced_basis,
+        transform,
+        exact_transform_verified: exact_ok,
+        swaps,
+    })
+}
+
+/// Defensive Cryptanalysis Demo (`O4` LLL):
+/// Given public weights `w_0..w_{n-1}` and target sum `S` of a low-density subset-sum/knapsack
+/// instance, uses Lagarias-Odlyzko / Coster LLL reduction to check if a short `{0,1}` solution
+/// witness can be recovered (proving parameter weakness!).
+pub fn lll_probe_knapsack_weakness(weights: &[i64], target: i64) -> Option<Vec<u8>> {
+    let n = weights.len();
+    if n == 0 || n > 12 {
+        return None;
+    }
+    let scale = 2i64.max((n as i64) + 1);
+    let mut basis = vec![vec![0i64; n + 1]; n + 1];
+    for i in 0..n {
+        basis[i][i] = 2;
+        basis[i][n] = scale * weights[i];
+    }
+    for j in 0..n {
+        basis[n][j] = 1;
+    }
+    basis[n][n] = scale * target;
+
+    let res = lll_reduce_exact(&basis).ok()?;
+    if !res.exact_transform_verified {
+        return None;
+    }
+    for row in &res.reduced_basis {
+        if row[n] != 0 {
+            continue;
+        }
+        // Check if every entry in 0..n is +/- 1 (corresponding to bit in {0, 1})
+        if row[..n].iter().all(|&x| x == 1 || x == -1) {
+            for sign in [1i64, -1i64] {
+                let bits: Vec<u8> = row[..n]
+                    .iter()
+                    .map(|&x| if x * sign == -1 { 1 } else { 0 })
+                    .collect();
+                let sum: i64 = bits
+                    .iter()
+                    .zip(weights.iter())
+                    .map(|(&b, &w)| (b as i64) * w)
+                    .sum();
+                if sum == target {
+                    return Some(bits);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Extended Euclidean Bezout witness: returns `(g, u, v)` with `a * u + b * v == g` and `g >= 0`.
+pub fn bezout_witness(a: i128, b: i128) -> (i128, i128, i128) {
+    let (mut old_r, mut r) = (a, b);
+    let (mut old_s, mut s) = (1i128, 0i128);
+    let (mut old_t, mut t) = (0i128, 1i128);
+    while r != 0 {
+        let q = old_r / r;
+        let nr = old_r - q * r;
+        old_r = r;
+        r = nr;
+        let ns = old_s - q * s;
+        old_s = s;
+        s = ns;
+        let nt = old_t - q * t;
+        old_t = t;
+        t = nt;
+    }
+    if old_r < 0 {
+        (-old_r, -old_s, -old_t)
+    } else {
+        (old_r, old_s, old_t)
+    }
+}

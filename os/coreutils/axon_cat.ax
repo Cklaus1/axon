@@ -1,0 +1,13 @@
+// os/coreutils/axon_cat.ax — Zero-glibc verified Axon OS `cat` utility (< 1 KB static ELF64).
+// Copies stdin (fd 0) to stdout (fd 1) in 4 KiB stack-buffered Linux syscalls.
+
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    let copied = sys_copy_fd(0, 1)
+    if copied < 0 {
+        1
+    } else {
+        0
+    }
+}

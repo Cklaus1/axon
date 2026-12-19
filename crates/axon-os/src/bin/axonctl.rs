@@ -18,10 +18,26 @@ fn usage() {
            task run [--isolation <landlock|pod_wasm|microvm>] [--fuel <N>] <world_id> <program> [args...]\n\
            pool warm [standby_slots]\n\
            pool status\n\
+           pool drain\n\
+           rsi run <label> <verify_program> [args...]\n\
+           rsi pause|resume|pending|inbox|idle-tick\n\
+           rsi approve|dismiss <diff_id>\n\
            route decide <model_id> <model_rev> <task_class> <epoch> <conf>\n\
            route calibration <model_id> <model_rev> <task_class> <epoch>\n\
            silicon verify <path_or_inline_src>\n\
-           silicon repair <path_or_inline_src> [max_steps]"
+           silicon repair <path_or_inline_src> [max_steps]\n\
+           hw probe\n\
+           hw plan [--standalone]\n\
+           desktop room create <name> [workspace_id] [isolation]\n\
+           desktop room list\n\
+           desktop room destroy <room_id>\n\
+           desktop panic-kill\n\
+           desktop hud\n\
+           desktop context\n\
+           desktop plumbing\n\
+           pkg install <name> [--backend pkg_store|flatpak|compat] [--source <dir>]\n\
+           pkg list\n\
+           pkg rollback"
     );
 }
 
@@ -151,7 +167,52 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
                     ))
                 }
                 "status" => Ok(("microvm.pool_status".into(), serde_json::json!({}))),
+                "drain" => Ok(("microvm.pool_drain".into(), serde_json::json!({}))),
                 other => Err(format!("unknown pool subcommand `{other}`")),
+            }
+        }
+        "rsi" => {
+            if cmd.len() < 2 {
+                return Err("rsi requires: run|pause|resume|pending|inbox|idle-tick|approve|dismiss".into());
+            }
+            match cmd[1].as_str() {
+                "run" => {
+                    if cmd.len() < 4 {
+                        return Err("usage: rsi run <label> <verify_program> [args...]".into());
+                    }
+                    let label = &cmd[2];
+                    let program = &cmd[3];
+                    let args: Vec<&str> = cmd[4..].iter().map(|s| s.as_str()).collect();
+                    Ok((
+                        "rsi.run_candidate".into(),
+                        serde_json::json!({
+                            "label": label,
+                            "verify_program": program,
+                            "verify_args": args,
+                        }),
+                    ))
+                }
+                "pause" => Ok(("rsi.pause".into(), serde_json::json!({}))),
+                "resume" => Ok(("rsi.resume".into(), serde_json::json!({}))),
+                "pending" => Ok(("rsi.pending_diffs".into(), serde_json::json!({}))),
+                "inbox" => Ok(("rsi.inbox_list".into(), serde_json::json!({}))),
+                "idle-tick" => Ok((
+                    "rsi.idle_tick".into(),
+                    serde_json::json!({ "screen_locked": true, "power_safe": true }),
+                )),
+                "approve" => {
+                    if cmd.len() < 3 {
+                        return Err("usage: rsi approve <diff_id>".into());
+                    }
+                    Ok(("rsi.approve_diff".into(), serde_json::json!({ "diff_id": cmd[2] })))
+                }
+                "dismiss" => {
+                    if cmd.len() < 3 {
+                        return Err("usage: rsi dismiss <diff_id>".into());
+                    }
+                    Ok(("rsi.dismiss_diff".into(), serde_json::json!({ "diff_id": cmd[2] })))
+                }
+                other => Err(format!("unknown rsi subcommand `{other}`")),
             }
         }
         "route" => {
@@ -221,6 +282,94 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
                     ))
                 }
                 other => Err(format!("unknown silicon subcommand `{other}`")),
+            }
+        }
+        "hw" => {
+            if cmd.len() < 2 {
+                return Err("hw requires subcommand: probe|plan".into());
+            }
+            match cmd[1].as_str() {
+                "probe" => Ok(("hw.probe".into(), serde_json::json!({}))),
+                "plan" => {
+                    let standalone = cmd.get(2).map(|s| s.as_str()) == Some("--standalone")
+                        || cmd.contains(&"--standalone".to_string());
+                    let mut obj = serde_json::json!({});
+                    if standalone {
+                        obj["standalone"] = serde_json::Value::Bool(true);
+                    }
+                    Ok(("hw.plan".into(), obj))
+                }
+                other => Err(format!("unknown hw subcommand `{other}`")),
+            }
+        }
+        "desktop" => {
+            if cmd.len() < 2 {
+                return Err("desktop requires subcommand: room|panic-kill|hud|context".into());
+            }
+            match cmd[1].as_str() {
+                "panic-kill" => Ok(("desktop.panic_kill".into(), serde_json::json!({}))),
+                "hud" => Ok(("desktop.hud".into(), serde_json::json!({}))),
+                "context" => Ok(("desktop.context".into(), serde_json::json!({}))),
+                "plumbing" => Ok(("desktop.plumbing".into(), serde_json::json!({}))),
+                "room" => {
+                    if cmd.len() < 3 {
+                        return Err("desktop room requires: create|list|destroy".into());
+                    }
+                    match cmd[2].as_str() {
+                        "create" => {
+                            if cmd.len() < 4 {
+                                return Err("usage: desktop room create <name> [workspace_id] [isolation]".into());
+                            }
+                            let ws: u64 = cmd.get(4).and_then(|s| s.parse().ok()).unwrap_or(1);
+                            let iso = cmd.get(5).map(|s| s.as_str()).unwrap_or("landlock");
+                            Ok((
+                                "desktop.room_create".into(),
+                                serde_json::json!({ "name": cmd[3], "workspace_id": ws, "isolation": iso }),
+                            ))
+                        }
+                        "list" => Ok(("desktop.room_list".into(), serde_json::json!({}))),
+                        "destroy" => {
+                            if cmd.len() < 4 {
+                                return Err("usage: desktop room destroy <room_id>".into());
+                            }
+                            Ok((
+                                "desktop.room_destroy".into(),
+                                serde_json::json!({ "room_id": cmd[3] }),
+                            ))
+                        }
+                        other => Err(format!("unknown desktop room subcommand `{other}`")),
+                    }
+                }
+                other => Err(format!("unknown desktop subcommand `{other}`")),
+            }
+        }
+        "pkg" => {
+            if cmd.len() < 2 {
+                return Err("pkg requires subcommand: install|list|rollback".into());
+            }
+            match cmd[1].as_str() {
+                "list" => Ok(("pkg.list".into(), serde_json::json!({}))),
+                "rollback" => Ok(("pkg.rollback".into(), serde_json::json!({}))),
+                "install" => {
+                    if cmd.len() < 3 {
+                        return Err("usage: pkg install <name> [--backend pkg_store|flatpak|compat] [--source <dir>]".into());
+                    }
+                    let mut obj = serde_json::json!({ "name": cmd[2] });
+                    let mut i = 3usize;
+                    while i < cmd.len() {
+                        if cmd[i] == "--backend" && i + 1 < cmd.len() {
+                            obj["backend"] = serde_json::Value::String(cmd[i + 1].clone());
+                            i += 2;
+                        } else if cmd[i] == "--source" && i + 1 < cmd.len() {
+                            obj["source_dir"] = serde_json::Value::String(cmd[i + 1].clone());
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    Ok(("pkg.install".into(), obj))
+                }
+                other => Err(format!("unknown pkg subcommand `{other}`")),
             }
         }
         other => Err(format!("unknown command `{other}`")),

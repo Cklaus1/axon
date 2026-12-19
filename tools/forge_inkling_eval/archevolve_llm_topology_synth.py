@@ -216,10 +216,75 @@ def verify_synthesized_candidate(
         if tuple(y128.shape) != (1, 16, 128) or not bool(torch.isfinite(y128).all()):
             return {"ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": round(leak_val, 6), "error": "failed_width_128_check"}
 
+        # Zero-VRAM meta-device check: catches hardcoded CPU tensors & unregistered tensor attributes
+        try:
+            mod_meta = op_cls(d_model=64, n_heads=4).to("meta").eval()
+            with torch.no_grad():
+                _ = mod_meta(torch.empty(2, 16, 64, device="meta"))
+        except NotImplementedError:
+            pass
+        except RuntimeError as exc:
+            if "device" in str(exc).lower():
+                return {
+                    "ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": round(leak_val, 6),
+                    "error": f"device_mismatch_meta: {exc} (create dynamic tensors with device=x.device and store learnable tensors directly as nn.Parameter/register_buffer)",
+                }
+            raise
+
         kv_b = int(mod.kv_bytes_per_token()) if hasattr(mod, "kv_bytes_per_token") else d_model * 2
         return {"ok": True, "wrong_acc": 0, "sha256": src_sha, "max_causal_leak": round(leak_val, 8), "kv_bytes_per_token": kv_b, "error": ""}
     except Exception as exc:
         return {"ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": 1.0, "error": f"runtime_failed: {type(exc).__name__}: {exc}"}
+
+
+def _format_sim2real_guidance(priors_path: Path = Path('/var/lib/axon-forge/telemetry/ARCHEVOLVE_SIM2REAL_PRIORS.json')) -> str:
+    """Load sim-to-real priors and format a concise guidance block for the synthesizer."""
+    p = Path(priors_path)
+    if not p.is_file():
+        return ""
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        operators = data.get("operator_priors") or {}
+        if not isinstance(operators, dict):
+            return ""
+    except Exception:
+        return ""
+
+    promoted = []
+    penalized = []
+    for name, stats in operators.items():
+        if not isinstance(stats, dict):
+            continue
+        try:
+            mult = float(stats.get("prior_multiplier") or 1.0)
+            speed_pen = float(stats.get("speed_penalties") or 0.0)
+            mean_speedup = float(stats.get("mean_speedup") or 1.0)
+        except Exception:
+            continue
+
+        if mult >= 1.2:
+            promoted.append((name, mult))
+        if speed_pen > 0 or mean_speedup < 0.5:
+            penalized.append((name, speed_pen, mean_speedup))
+
+    if not promoted and not penalized:
+        return ""
+
+    promoted.sort(key=lambda x: x[1], reverse=True)
+    penalized.sort(key=lambda x: (x[1], x[2]))
+
+    lines = ["REAL-HARDWARE SIM-TO-REAL FEEDBACK:"]
+    if promoted:
+        top_promoted = [f"{n} (x{m:.2f})" for n, m in promoted[:3]]
+        lines.append(f"- Favor fused/vectorized primitives like {', '.join(top_promoted)} (e.g. Conv1d, GRU, Einsum/SDPA).")
+    if penalized:
+        top_penalized = [f"{n} (speedup {ms:.2f})" for n, _, ms in penalized[:2]]
+        lines.append(f"- Avoid eager Python per-token for-loops over T that cause slowdowns like {', '.join(top_penalized)}.")
+
+    if len(lines) > 1:
+        lines.append("- Use hardware-friendly batched operations to maximize throughput.")
+        return "\n".join(lines) + "\n"
+    return ""
 
 
 def _http_chat(url: str, model: str, prompt: str, *, temperature: float = 0.45, max_tokens: int = 3072, timeout_s: float = 90.0) -> str:
@@ -261,6 +326,9 @@ def synthesize_topology_for_domain(
     title = str(paper.get("title") or "Novel Sequence Operator")
     summary = str(paper.get("summary") or "")[:900]
 
+    sim2real_guidance = _format_sim2real_guidance()
+    guidance_str = f"\n{sim2real_guidance}\n" if sim2real_guidance else ""
+
     prompt = (
         f"You are an expert neural architecture researcher inventing a genuinely NEW PyTorch sequence operator "
         f"for ArchEvolve domain `{domain}` inspired by the research paper below.\n\n"
@@ -268,6 +336,7 @@ def synthesize_topology_for_domain(
         f"Summary: {summary}\n\n"
         f"Current Domain Champion (beat this with a DIFFERENT mathematical topology, NOT mere constant tweaks):\n"
         f"```python\n{(champion_src or '')[:1400]}\n```\n\n"
+        f"{guidance_str}"
         "STRICT CONTRACT REQUIREMENTS:\n"
         "1. Output ONLY a single ```python code block defining `class CandidateOperator(TokenMixerContract):`.\n"
         "2. ZERO `import` statements! `torch`, `nn`, `F`, `math`, and `TokenMixerContract` are already in scope.\n"
@@ -443,6 +512,36 @@ def run_self_test() -> dict[str, Any]:
     )
     v_leak = verify_synthesized_candidate(leaky_src)
     assert v_leak["ok"] is False and "causal_future_leak" in v_leak["error"], v_leak
+
+    cpu_tensor_src = (
+        "class CandidateOperator(TokenMixerContract):\n"
+        "    domain_mode = 'llm'\n"
+        "    is_causal = True\n"
+        "    def __init__(self, d_model: int, n_heads: int = 4):\n"
+        "        super().__init__(d_model, n_heads)\n"
+        "        self.proj = nn.Linear(d_model, d_model)\n"
+        "        self.bad_scale = -F.softplus(nn.Parameter(torch.zeros(d_model)))\n"
+        "    def forward(self, x: torch.Tensor) -> torch.Tensor:\n"
+        "        return x + self.proj(x) * self.bad_scale.view(1, 1, -1)\n"
+    )
+    v_dev = verify_synthesized_candidate(cpu_tensor_src)
+    assert v_dev["ok"] is False and "device_mismatch_meta" in v_dev["error"], v_dev
+
+    from archevolve_code import TokenMixerContract as _TMC, run_stage0_contract_gate  # type: ignore
+
+    class _CrashOp(_TMC):
+        def __init__(self, d_model: int = 64, n_heads: int = 4):
+            super().__init__(d_model, n_heads)
+            self.p = torch.nn.Linear(d_model, d_model)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            raise RuntimeError("simulated_device_mismatch")
+
+        def kv_bytes_per_token(self) -> int:
+            return int(self.d_model * 2)
+
+    s0_crash = run_stage0_contract_gate(_CrashOp, torch.device("cpu"))
+    assert s0_crash.passed is False and "forward_error" in s0_crash.reason, s0_crash
 
     # 2. Repair loop recovers from Round-1 leaky draft -> Round-2 verified causal topology
     good_src = (

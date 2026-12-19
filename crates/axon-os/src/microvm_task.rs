@@ -110,8 +110,12 @@ pub fn resolve_default_kernel() -> Option<PathBuf> {
         .parent()
         .and_then(|p| p.parent())
         .map(Path::to_path_buf);
-    let mut candidates = vec![PathBuf::from("dist/guest-linux/vmlinux")];
+    let mut candidates = vec![
+        PathBuf::from("dist/guest-linux/vmlinux-axon-microvm"),
+        PathBuf::from("dist/guest-linux/vmlinux"),
+    ];
     if let Some(root) = manifest_root {
+        candidates.push(root.join("dist/guest-linux/vmlinux-axon-microvm"));
         candidates.push(root.join("dist/guest-linux/vmlinux"));
     }
     candidates

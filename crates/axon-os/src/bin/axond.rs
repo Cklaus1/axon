@@ -5,6 +5,8 @@
 //!   --seed <DIR>              Seed directory for initial world generation
 //!   --socket <PATH>           AF_UNIX socket path to listen on (`0600`)
 //!   --max-connections <N>     Optional connection cap (useful for smoke tests)
+//!   --warm-pool <N>           Pre-warm N paused Firecracker KVM slots on startup
+//!   --pod-bridge <127.0.0.1:P> Opt-in localhost-only bearer-token HTTP bridge for Axon Pod
 //!   --self-check              Print JSON health/capabilities receipt and exit 0
 
 use std::path::PathBuf;
@@ -57,6 +59,7 @@ fn main() -> ExitCode {
     let mut pid1_warm_agent = false;
     let mut task_file: Option<PathBuf> = None;
     let mut warm_pool_slots: Option<usize> = None;
+    let mut pod_bridge_addr: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -122,6 +125,12 @@ fn main() -> ExitCode {
                     warm_pool_slots = args[i].parse::<usize>().ok();
                 }
             }
+            "--pod-bridge" => {
+                i += 1;
+                if i < args.len() {
+                    pod_bridge_addr = Some(args[i].clone());
+                }
+            }
             _ => {}
         }
         i += 1;
@@ -149,6 +158,7 @@ fn main() -> ExitCode {
                 "world.rollback",
                 "world.destroy",
                 "world.ephemeral_run",
+                "rsi.run_candidate",
                 "task.run",
                 "route.decide",
                 "route.record_outcome",
@@ -163,12 +173,34 @@ fn main() -> ExitCode {
                 "pod.run_wasm",
                 "microvm.pool_warm",
                 "microvm.pool_status",
+                "microvm.pool_drain",
                 "promote.evaluate",
                 "promote.activate",
                 "ledger.put_artifact",
                 "ledger.get_artifact",
                 "ledger.harvest_clean",
                 "session.status",
+                "hw.probe",
+                "hw.plan",
+                "desktop.room_create",
+                "desktop.room_list",
+                "desktop.room_destroy",
+                "desktop.context",
+                "desktop.panic_kill",
+                "desktop.hud",
+                "desktop.plumbing",
+                "pkg.install",
+                "pkg.list",
+                "pkg.rollback",
+                "rsi.inbox_push",
+                "rsi.inbox_list",
+                "rsi.idle_tick",
+                "rsi.pending_diffs",
+                "rsi.approve_diff",
+                "rsi.dismiss_diff",
+                "rsi.pause",
+                "rsi.resume",
+                "rsi.self_heal",
             ],
         };
         println!("{}", serde_json::to_string_pretty(&receipt).unwrap());
@@ -231,6 +263,11 @@ fn main() -> ExitCode {
                         .map_err(|e| format!("open /dev/vda failed: {e}"))?;
                     let vda_fd = vda.as_raw_fd();
 
+                    // Allow virtual address space reservations (e.g., 1 GiB thread stacks in
+                    // `axon-run` or 4 GiB WASM guard regions) inside the small ephemeral microVM;
+                    // physical RAM remains strictly bounded by Firecracker's `mem_size_mib`.
+                    let _ = std::fs::write("/proc/sys/vm/overcommit_memory", b"1");
+
                     // Wave L-5: Best-effort in-guest warm-up right before golden Firecracker snapshot
                     // capture so the guest kernel's fork/exec slabs and /bin/busybox ELF page cache
                     // pages are already hot & resident inside the frozen snapshot.
@@ -244,6 +281,19 @@ fn main() -> ExitCode {
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .status();
+                    // Wave E: pre-warm bundled `/usr/bin/axon-run` ELF pages into guest page cache
+                    // before golden Firecracker snapshot capture so warm `.ax` tasks avoid cold faults.
+                    if std::path::Path::new("/usr/bin/axon-run").is_file() {
+                        let warm_ax = "/tmp/_axon_warm.ax";
+                        if std::fs::write(warm_ax, b"fn main() -> i64 { return 0; }\n").is_ok() {
+                            let _ = std::process::Command::new("/usr/bin/axon-run")
+                                .arg(warm_ax)
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status();
+                            let _ = std::fs::remove_file(warm_ax);
+                        }
+                    }
 
                     // Signal host that PID 1 + /dev/vda are ready so the golden snapshot can be captured.
                     emit_pid1(&format!(
@@ -706,8 +756,72 @@ fn main() -> ExitCode {
         }
     };
 
-    eprintln!("axond: listening on {} (mode 0600)", sock.display());
-    let res = axon_os::axond::run_server_loop(&listener, &mut state, &SHUTDOWN, max_connections);
+    eprintln!("axond: listening on {} (mode 0600, multi-client concurrent)", sock.display());
+    let state_arc = std::sync::Arc::new(std::sync::Mutex::new(state));
+    let shutdown_arc = std::sync::Arc::new(AtomicBool::new(false));
+    let mut pod_bridge_handle = if let Some(ref addr) = pod_bridge_addr {
+        let explicit_tok = std::env::var("AXON_POD_BRIDGE_TOKEN").ok().filter(|t| !t.is_empty());
+        match axon_os::pod_bridge::PodBridgeServer::start(
+            addr,
+            explicit_tok,
+            std::sync::Arc::clone(&state_arc),
+            std::sync::Arc::clone(&shutdown_arc),
+        ) {
+            Ok(h) => {
+                use std::io::Write as _;
+                use std::os::unix::fs::OpenOptionsExt as _;
+                let tok_path = root_dir.join("pod_bridge.token");
+                let _ = std::fs::remove_file(&tok_path);
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tok_path)
+                {
+                    let _ = f.write_all(h.token().as_bytes());
+                }
+                eprintln!(
+                    "axond: pod-bridge listening on {} (token saved mode 0600 at {})",
+                    h.rpc_url(),
+                    tok_path.display()
+                );
+                Some(h)
+            }
+            Err(e) => {
+                eprintln!("axond: pod-bridge failed: {e}");
+                let _ = std::fs::remove_file(&sock);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    let stop_watcher = std::sync::Arc::clone(&shutdown_arc);
+    let watcher = std::thread::spawn(move || {
+        while !stop_watcher.load(Ordering::Relaxed) {
+            if SHUTDOWN.load(Ordering::Relaxed) {
+                stop_watcher.store(true, Ordering::Relaxed);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    });
+    let res = axon_os::axond::run_server_loop_concurrent(
+        &listener,
+        std::sync::Arc::clone(&state_arc),
+        &shutdown_arc,
+        max_connections,
+    );
+    shutdown_arc.store(true, Ordering::Relaxed);
+    if let Some(ref mut h) = pod_bridge_handle {
+        h.shutdown();
+    }
+    let _ = watcher.join();
+    if let Ok(guard) = state_arc.lock() {
+        if let Some(ref pool) = guard.microvm_pool {
+            pool.shutdown();
+        }
+    }
     let _ = std::fs::remove_file(&sock);
 
     match res {

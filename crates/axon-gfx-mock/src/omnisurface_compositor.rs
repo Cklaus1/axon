@@ -41,6 +41,8 @@ pub enum SurfaceKind {
     MediaPlayer,
     SystemTray,
     AgentHud,
+    RemoteStream,
+    KvmTile,
 }
 
 impl SurfaceKind {
@@ -52,8 +54,25 @@ impl SurfaceKind {
             Self::MediaPlayer => "media_player",
             Self::SystemTray => "system_tray",
             Self::AgentHud => "agent_hud",
+            Self::RemoteStream => "remote_stream",
+            Self::KvmTile => "kvm_tile",
         }
     }
+}
+
+/// Multiplayer cursor owner (Human Teal vs. AI Agent Amber).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorOwner {
+    Human,
+    Agent,
+}
+
+/// Tracked cursor coordinates for multiplayer Human + Agent remote control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CursorState {
+    pub owner: CursorOwner,
+    pub x: i32,
+    pub y: i32,
 }
 
 /// Capability grants enforced on every compositor mutation.
@@ -157,6 +176,7 @@ pub enum CompositorError {
     MissingGrant(CapabilityGrant),
     InvalidBounds,
     UnknownPlane(u32),
+    HumanTakeoverPreempted,
 }
 
 impl fmt::Display for CompositorError {
@@ -167,6 +187,9 @@ impl fmt::Display for CompositorError {
             Self::MissingGrant(g) => write!(f, "missing required capability grant: {}", g.as_str()),
             Self::InvalidBounds => write!(f, "invalid surface bounds (width/height must be > 0)"),
             Self::UnknownPlane(pid) => write!(f, "unknown DRM-KMS plane: {pid}"),
+            Self::HumanTakeoverPreempted => {
+                write!(f, "agent InjectInput preempted by active Human Takeover")
+            }
         }
     }
 }
@@ -309,6 +332,9 @@ pub struct OmniSurfaceCompositor {
     surfaces: Vec<SurfaceNode>,
     planes: Vec<DrmKmsPlane>,
     rev: u64,
+    human_cursor: CursorState,
+    agent_cursor: CursorState,
+    human_takeover_active: bool,
 }
 
 impl OmniSurfaceCompositor {
@@ -326,7 +352,67 @@ impl OmniSurfaceCompositor {
             surfaces: Vec::new(),
             planes: vec![primary],
             rev: 0,
+            human_cursor: CursorState {
+                owner: CursorOwner::Human,
+                x: 0,
+                y: 0,
+            },
+            agent_cursor: CursorState {
+                owner: CursorOwner::Agent,
+                x: 0,
+                y: 0,
+            },
+            human_takeover_active: false,
         }
+    }
+
+    pub fn human_takeover_active(&self) -> bool {
+        self.human_takeover_active
+    }
+
+    pub fn cursors(&self) -> (CursorState, CursorState) {
+        (self.human_cursor, self.agent_cursor)
+    }
+
+    /// Move multiplayer Human or Agent cursor. Any Human input event immediately trips
+    /// `human_takeover_active`, preempting Agent `CapabilityGrant::InjectInput` until released.
+    pub fn move_cursor(
+        &mut self,
+        owner: CursorOwner,
+        x: i32,
+        y: i32,
+        is_input_event: bool,
+        grants: &[CapabilityGrant],
+    ) -> Result<(), CompositorError> {
+        match owner {
+            CursorOwner::Human => {
+                if is_input_event {
+                    self.human_takeover_active = true;
+                }
+                self.human_cursor = CursorState { owner, x, y };
+                self.rev += 1;
+                Ok(())
+            }
+            CursorOwner::Agent => {
+                if is_input_event {
+                    if !grants.contains(&CapabilityGrant::InjectInput) {
+                        return Err(CompositorError::MissingGrant(CapabilityGrant::InjectInput));
+                    }
+                    if self.human_takeover_active {
+                        return Err(CompositorError::HumanTakeoverPreempted);
+                    }
+                }
+                self.agent_cursor = CursorState { owner, x, y };
+                self.rev += 1;
+                Ok(())
+            }
+        }
+    }
+
+    /// Explicitly yield Human Takeover back to allow capability-gated Agent input injection.
+    pub fn release_human_takeover(&mut self) {
+        self.human_takeover_active = false;
+        self.rev += 1;
     }
 
     pub fn revision(&self) -> u64 {
@@ -755,5 +841,55 @@ mod tests {
         assert!(js.contains(&after_drm));
         assert!(js.contains("3D World"));
         assert!(js.contains("Co-Pilot"));
+    }
+
+    #[test]
+    fn test_wave_o2_remote_stream_kvm_tile_and_human_takeover_preemption() {
+        let mut comp = OmniSurfaceCompositor::new(2560, 1440, 120);
+        let grants = vec![
+            CapabilityGrant::ReadScene,
+            CapabilityGrant::WriteLayout,
+            CapabilityGrant::InjectInput,
+        ];
+        let remote = comp
+            .create_surface(
+                SurfaceKind::RemoteStream,
+                "megapc (60fps WebRTC)",
+                Rect::new(0, 0, 1280, 720),
+                5,
+                grants.clone(),
+            )
+            .unwrap();
+        let kvm = comp
+            .create_surface(
+                SurfaceKind::KvmTile,
+                "axon-kvm-warm (<16ms)",
+                Rect::new(1280, 0, 1280, 720),
+                6,
+                grants.clone(),
+            )
+            .unwrap();
+        assert_eq!(comp.get_surface(remote).unwrap().kind.as_str(), "remote_stream");
+        assert_eq!(comp.get_surface(kvm).unwrap().kind.as_str(), "kvm_tile");
+
+        // Agent injection allowed before human takeover (requires InjectInput grant)
+        assert_eq!(
+            comp.move_cursor(CursorOwner::Agent, 100, 100, true, &[]),
+            Err(CompositorError::MissingGrant(CapabilityGrant::InjectInput))
+        );
+        assert!(comp.move_cursor(CursorOwner::Agent, 100, 100, true, &grants).is_ok());
+
+        // Human input immediately preempts agent InjectInput!
+        assert!(comp.move_cursor(CursorOwner::Human, 320, 240, true, &[]).is_ok());
+        assert!(comp.human_takeover_active());
+        assert_eq!(
+            comp.move_cursor(CursorOwner::Agent, 150, 150, true, &grants),
+            Err(CompositorError::HumanTakeoverPreempted)
+        );
+
+        // Explicit release restores agent InjectInput
+        comp.release_human_takeover();
+        assert!(!comp.human_takeover_active());
+        assert!(comp.move_cursor(CursorOwner::Agent, 150, 150, true, &grants).is_ok());
     }
 }

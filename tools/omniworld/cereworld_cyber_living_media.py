@@ -251,6 +251,87 @@ class SpatialRadioNetwork:
         }
 
 
+def get_active_cyber_media_deployments() -> Dict[str, Any]:
+    """Fail-open: return whether the `cyber_living_media_fsq_twin` slot has an active promoted deployment.
+
+    Reads the ArchUpgradeBench manifest via arch_deployment_loader when importable;
+    otherwise falls back to reading the JSON directly without requiring torch.
+    Never raises.
+    """
+    slot_name = "cyber_living_media_fsq_twin"
+    summary: Dict[str, Any] = {}
+    try:
+        from arch_deployment_loader import get_active_slots_summary
+        summary = dict(get_active_slots_summary())
+    except Exception:
+        manifest = Path("/var/lib/axon-forge/arch_deployments/active_arch_deployments.json")
+        try:
+            doc = json.loads(manifest.read_text(encoding="utf-8"))
+            for k, v in (doc.get("slots") or {}).items():
+                if isinstance(v, dict) and isinstance(v.get("active"), dict):
+                    summary[k] = {
+                        "version": int(v["active"].get("version", 0)),
+                        "candidate_name": str(v["active"].get("candidate_name") or ""),
+                    }
+        except Exception:
+            summary = {}
+    active = slot_name in summary
+    return {
+        "slot": slot_name,
+        "active": bool(active),
+        "meta": summary.get(slot_name, {}),
+        "fail_open": True,
+    }
+
+
+def encode_cyber_twin_fsq_frame(
+    robots: List[Dict[str, Any]],
+    tv_snap: Dict[str, Any],
+    radio_snap: Dict[str, Any],
+    levels: int = 4,
+) -> Dict[str, Any]:
+    """Deterministically pack live robot positions/states + TV/radio telemetry into compact
+    FSQ discrete codes; report exact bit-packed compression ratio vs raw FP32 bytes."""
+    n_levels = max(2, int(levels))
+    bits_per_code = max(1, (n_levels - 1).bit_length())
+
+    def _quant(x: float, lo: float, hi: float) -> int:
+        if hi <= lo:
+            return 0
+        t = (x - lo) / (hi - lo)
+        t = max(0.0, min(1.0, t))
+        return int(t * (n_levels - 1) + 0.5)
+
+    codes: List[int] = []
+    for r in robots:
+        pos = r.get("pos") or [r.get("x", 0.0), r.get("y", 0.0), r.get("z", 0.0)]
+        px = float(pos[0]) if len(pos) > 0 else 0.0
+        pz = float(pos[2]) if len(pos) > 2 else 0.0
+        state_val = (2.0 if r.get("yielding") else 0.0) + (1.0 if r.get("sheltered") else 0.0)
+        codes.append(_quant(px, -15.0, 15.0))
+        codes.append(_quant(pz, -15.0, 15.0))
+        codes.append(_quant(state_val, 0.0, 3.0))
+    for scr in (tv_snap.get("screens") or {}).values():
+        ch_hash = float(sum(ord(c) for c in str(scr.get("channel", ""))) % 8)
+        codes.append(_quant(ch_hash, 0.0, 7.0))
+    for rad in (radio_snap.get("radios") or {}).values():
+        gain = float((rad.get("spatial") or {}).get("gain", 0.0))
+        codes.append(_quant(gain, 0.0, 1.0))
+    raw_bytes = len(codes) * 4
+    packed_bytes = (len(codes) * bits_per_code + 7) // 8
+    ratio = round(raw_bytes / max(packed_bytes, 1), 3)
+    return {
+        "fsq_codes": codes,
+        "n_codes": len(codes),
+        "levels": n_levels,
+        "bits_per_code": bits_per_code,
+        "raw_bytes": raw_bytes,
+        "packed_bytes": packed_bytes,
+        "compression_ratio": ratio,
+        "slot_active": bool(get_active_cyber_media_deployments().get("active", False)),
+    }
+
+
 def get_cyber_media_snapshot(
     *,
     player_pos: Sequence[float] = (0.0, 0.0, 0.0),
@@ -265,6 +346,7 @@ def get_cyber_media_snapshot(
     robots = fleet.step_fleet(dt=0.1, player_pos=player_pos, weather=weather)
     tv_snap = tvs.snapshot()
     radio_snap = radios.snapshot(listener_pos=player_pos, weather=weather, recent_event=tv_snap["live_headline"])
+    fsq_packet = encode_cyber_twin_fsq_frame(robots, tv_snap, radio_snap)
     return {
         "schema": SCHEMA,
         "ts_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -272,7 +354,27 @@ def get_cyber_media_snapshot(
         "robots": robots,
         "tv_network": tv_snap,
         "radio_network": radio_snap,
+        "fsq_twin_packet": fsq_packet,
+        "arch_deployments": get_active_cyber_media_deployments(),
     }
+
+
+def _check_fsq_and_deployments(robots: List[Dict[str, Any]], tv_snap: Dict[str, Any], radio_snap: Dict[str, Any]) -> bool:
+    try:
+        packet = encode_cyber_twin_fsq_frame(robots, tv_snap, radio_snap, levels=4)
+        dep = get_active_cyber_media_deployments()
+        expected_packed = (packet["n_codes"] * 2 + 7) // 8
+        return (
+            packet["n_codes"] > 0
+            and packet["bits_per_code"] == 2
+            and packet["packed_bytes"] == expected_packed
+            and len(set(packet["fsq_codes"])) >= 2
+            and 1.0 < packet["compression_ratio"] < 1e6
+            and dep["fail_open"] is True
+            and isinstance(dep["active"], bool)
+        )
+    except Exception:
+        return False
 
 
 def run_self_test() -> Dict[str, Any]:
@@ -312,6 +414,7 @@ def run_self_test() -> Dict[str, Any]:
         "spatial_radio_attenuation": g_close["gain"] == 1.0 and 0.0 < g_mid["gain"] < 1.0 and g_far["gain"] == 0.0,
         "radio_tuning_and_ai_dj": tuned["station_id"] == "synthwave_fm_104" and "Speedway" in dj_line and "rain" in dj_line,
         "safety_guard_refusal": baseline_refused,
+        "fsq_twin_packet_and_deployments": _check_fsq_and_deployments(step_clear, tv_snap, radios.snapshot(listener_pos=(0.0, 0.0, 0.0), weather="clear", recent_event=ev_headline)),
     }
     wrong_acc = sum(1 for ok in checks.values() if not ok)
     return {

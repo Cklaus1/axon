@@ -55,6 +55,16 @@ from omnisurface_node_agent import (  # type: ignore[import-not-found]
     create_node_http_server,
     probe_sys_metrics,
 )
+from omnisurface_remote_switch import (  # type: ignore[import-not-found]
+    OmniSurfaceRemoteSwitch,
+    RemoteSwitchPolicyError,
+    clipboard_prepare_sync,
+    route_surface_stream,
+)
+from omnisurface_axond_bridge import (  # type: ignore[import-not-found]
+    AxondBridgePolicyError,
+    OmniSurfaceAxondBridge,
+)
 
 SCHEMA = "axon.omniworld.omnisurface_fleet_hub/1"
 DEFAULT_STATE_DIR = Path("/var/lib/axon-forge/omnisurface")
@@ -136,6 +146,8 @@ class OmniSurfaceFleetHub:
         self._lock = threading.RLock()
         self.local_host = socket.gethostname()
         self.local_engine = OmniSurfaceNodeEngine()
+        self.remote_switch = OmniSurfaceRemoteSwitch(state_dir=self.state_dir / "remote_switch")
+        self.axond_bridge = OmniSurfaceAxondBridge()
         self._data: dict[str, Any] = self._load()
 
     def _load(self) -> dict[str, Any]:
@@ -180,6 +192,168 @@ class OmniSurfaceFleetHub:
         """Return a defensive copy of the persisted Focus/Do-Not-Disturb state."""
         with self._lock:
             return copy.deepcopy(self._data.get("focus") or _default_focus_state())
+
+    # ─── Wave O3: RustDesk-Style Remote Switcher & Native axond Bridge ───
+    def handle_remote_action(self, action: str, body: dict[str, Any]) -> dict[str, Any]:
+        act = str(action or "status").strip().lower()
+        sw = self.remote_switch
+        if act == "status":
+            return sw.status_snapshot()
+        if act == "switch_peer":
+            return sw.switch_peer(str(body.get("peer_id") or "local"))
+        if act == "register_peer":
+            return sw.register_peer(
+                str(body.get("peer_id") or ""),
+                label=str(body.get("label") or ""),
+                kind=str(body.get("kind") or "tailscale_peer"),
+            )
+        if act == "configure_session":
+            return sw.configure_session(
+                peer_id=str(body["peer_id"]) if body.get("peer_id") else None,
+                monitor=str(body["monitor"]) if body.get("monitor") else None,
+                view_only=bool(body["view_only"]) if "view_only" in body else None,
+                privacy_curtain=bool(body["privacy_curtain"]) if "privacy_curtain" in body else None,
+                stream_mode=str(body["stream_mode"]) if body.get("stream_mode") else None,
+            )
+        if act == "handoff_mode":
+            return sw.set_handoff_context(
+                str(body.get("context") or "local_desk"),
+                peer_id=str(body["peer_id"]) if body.get("peer_id") else None,
+            )
+        if act == "route_stream":
+            return route_surface_stream(
+                str(body.get("surface_kind") or "terminal"),
+                str(body.get("stream_mode") or sw.status_snapshot().get("stream_mode", "auto_hybrid")),
+            )
+        if act == "chunk_init":
+            return sw.chunk_init(
+                str(body.get("peer_id") or "local"),
+                str(body.get("rel_path") or "upload.bin"),
+                int(body.get("total_bytes") or 0),
+                str(body.get("expected_sha256") or ""),
+                int(body.get("chunk_size") or 65536),
+            )
+        if act == "chunk_put":
+            return sw.chunk_put(
+                str(body.get("transfer_id") or ""),
+                int(body.get("chunk_index") or 0),
+                str(body.get("data_b64") or ""),
+            )
+        if act == "chunk_commit":
+            return sw.chunk_commit(str(body.get("transfer_id") or ""), dry_run=bool(body.get("dry_run", False)))
+        if act == "chunk_rollback":
+            return sw.rollback_transfer(str(body.get("rollback_token") or ""))
+        if act == "clipboard_prepare":
+            return clipboard_prepare_sync(
+                str(body.get("content") or ""),
+                mime_type=str(body.get("mime_type") or "text/plain;charset=utf-8"),
+                explicit_sensitive=bool(body.get("sensitive", False)),
+            )
+        if act == "pair_challenge":
+            return sw.create_pairing_challenge(
+                str(body.get("peer_id") or ""),
+                tailscale_user=str(body.get("tailscale_user") or "local-owner"),
+            )
+        if act == "pair_verify":
+            return sw.verify_pairing_response(
+                str(body.get("challenge_id") or ""),
+                str(body.get("signature_hex") or ""),
+                attended_approved=bool(body.get("attended_approved", True)),
+            )
+        if act == "cursor_move":
+            return sw.move_cursor(
+                str(body.get("owner") or "human"),
+                int(body.get("x") or 0),
+                int(body.get("y") or 0),
+                peer_id=str(body["peer_id"]) if body.get("peer_id") else None,
+                is_input_event=bool(body.get("is_input_event", False)),
+            )
+        if act == "cursor_release_takeover":
+            return sw.release_human_takeover()
+        if act == "teleport_pin":
+            return sw.teleport_pin(
+                str(body.get("peer_id") or "local"),
+                str(body.get("window_id") or "w1"),
+                str(body.get("title") or "Window"),
+                surface_kind=str(body.get("surface_kind") or "terminal"),
+                bounds=body.get("bounds") if isinstance(body.get("bounds"), list) else None,
+            )
+        if act == "teleport_unpin":
+            return sw.teleport_unpin(str(body.get("pin_id") or ""))
+        if act == "timeline":
+            return {"ok": True, "timeline": sw.timeline(limit=int(body.get("limit") or 50))}
+        raise ValueError(f"Unsupported remote action {act!r}")
+
+    def axond_status_snapshot(self) -> dict[str, Any]:
+        br = self.axond_bridge
+        return {
+            "ok": True,
+            "live_axond": br.is_live_connected(),
+            "hud": br.hud().get("result", {}),
+            "rooms": br.rooms_list().get("result", {}),
+            "morning_diffs": br.morning_diffs().get("result", {}),
+        }
+
+    def handle_axond_action(self, action: str, body: dict[str, Any]) -> dict[str, Any]:
+        act = str(action or "status").strip().lower()
+        br = self.axond_bridge
+        if act == "status":
+            return self.axond_status_snapshot()
+        if act == "hud":
+            return br.hud()
+        if act == "room_create":
+            return br.room_create(
+                str(body.get("name") or "agent_room"),
+                workspace_id=int(body.get("workspace_id") or 2),
+                isolation=str(body.get("isolation") or "landlock"),
+            )
+        if act == "room_list":
+            return br.rooms_list()
+        if act == "room_destroy":
+            return br.room_destroy(str(body.get("room_id") or ""))
+        if act == "kvm_run":
+            return br.kvm_run(str(body.get("cmd") or "echo ok"))
+        if act == "rsi_inbox_push":
+            return br.rsi_inbox_push(
+                kind=str(body.get("kind") or "slow_launch"),
+                source_app=str(body.get("source_app") or "omnisurface"),
+                summary=str(body.get("summary") or "desktop optimization"),
+                label=str(body.get("label") or "omni_opt"),
+                abba_speedup_x=float(body.get("abba_speedup_x") or 1.25),
+                min_speedup_x=float(body.get("min_speedup_x") or 1.05),
+            )
+        if act == "rsi_idle_tick":
+            return br.rsi_idle_tick(
+                screen_locked=bool(body.get("screen_locked", True)),
+                power_safe=bool(body.get("power_safe", True)),
+            )
+        if act == "morning_diffs":
+            return br.morning_diffs()
+        if act == "approve_diff":
+            return br.approve_diff(str(body.get("diff_id") or ""))
+        if act == "dismiss_diff":
+            return br.dismiss_diff(str(body.get("diff_id") or ""))
+        if act == "rsi_pause":
+            return br.rsi_pause(True)
+        if act == "rsi_resume":
+            return br.rsi_pause(False)
+        if act == "panic_kill":
+            return br.fleet_panic_kill()
+        if act == "copilot_plan":
+            return br.copilot.plan_cross_machine_workflow(
+                str(body.get("goal") or "inspect peer"),
+                source_peer=str(body.get("source_peer") or "megapc"),
+                sandbox_peer=str(body.get("sandbox_peer") or "local"),
+            )
+        if act == "copilot_authorize":
+            return br.copilot.authorize_action(
+                str(body.get("source_taint") or "untrusted_external"),
+                str(body.get("action_kind") or "inspect"),
+                str(body.get("target_peer") or "megapc"),
+                str(body.get("target_spec") or ""),
+                grant=body.get("grant") if isinstance(body.get("grant"), dict) else None,
+            )
+        raise ValueError(f"Unsupported axond action {act!r}")
 
     # ─── Virtual Desktops ────────────────────────────────────────────────
     def _get_vd(self) -> dict[str, Any]:
@@ -1056,6 +1230,21 @@ def run_self_test() -> dict[str, Any]:
         notif_ok = (n_suppressed is True and n_crit_not is False and clr == [])
         checks["virtual_desktops_and_notifications_ok"] = desk_ok and notif_ok
         if not checks["virtual_desktops_and_notifications_ok"]:
+            wrong_acc += 1
+
+        # Wave O3: RustDesk-style remote switcher + axond bridge integration
+        sw_res = hub.handle_remote_action("switch_peer", {"peer_id": "megapc"})
+        tp_res = hub.handle_remote_action("teleport_pin", {"peer_id": "megapc", "window_id": "w_ide", "title": "IDE", "surface_kind": "graphical_desktop"})
+        rm_res = hub.handle_axond_action("room_create", {"name": "hub_room", "workspace_id": 4})
+        pk_res = hub.handle_axond_action("panic_kill", {})
+        checks["remote_switch_and_axond_bridge_ok"] = (
+            sw_res.get("ok") is True
+            and sw_res.get("active_peer") == "megapc"
+            and tp_res.get("pin", {}).get("transport") == "webrtc_60fps"
+            and rm_res.get("ok") is True
+            and pk_res.get("result", {}).get("kill_latch_tripped") is True
+        )
+        if not checks["remote_switch_and_axond_bridge_ok"]:
             wrong_acc += 1
 
     return {

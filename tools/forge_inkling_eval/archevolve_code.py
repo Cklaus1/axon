@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import datetime
 import hashlib
 import json
@@ -32,7 +33,9 @@ import random
 import re
 import subprocess
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Type
@@ -176,6 +179,32 @@ def ast_safety_check(source: str) -> None:
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             if node.func.id in BANNED_CALL_NAMES:
                 raise ValueError(f"Disallowed call in sandbox: {node.func.id}")
+
+
+def _load_sim2real_priors(path: Path = Path("/var/lib/axon-forge/telemetry/ARCHEVOLVE_SIM2REAL_PRIORS.json")) -> Dict[str, float]:
+    """Load sim-to-real hardware transfer priors; fail-open returns {} on missing/invalid."""
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+        ops = doc.get("operator_priors") or doc.get("operators") or {}
+        out: Dict[str, float] = {}
+        for name, meta in ops.items():
+            if isinstance(meta, dict) and "prior_multiplier" in meta:
+                m = float(meta.get("prior_multiplier", 1.0))
+                out[str(name)] = max(0.5, min(2.5, m))
+            else:
+                m = float(meta) if not isinstance(meta, (int, float)) or isinstance(meta, dict) else float(meta)
+                out[str(name)] = max(0.5, min(2.5, m))
+        return out
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+        return {}
+
+
+def _select_parent_sim2real(elites: List[EliteEntry], rng: random.Random, priors: Dict[str, float]) -> EliteEntry:
+    """Select parent weighted by sim-to-real prior multiplier for each elite's base family."""
+    if not priors or len(elites) == 1:
+        return rng.choice(elites)
+    weights = [priors.get(e.name.split("__")[0] or e.name, 1.0) for e in elites]
+    return rng.choices(elites, weights=weights, k=1)[0]
 
 
 def compile_candidate_source(source: str) -> Tuple[Type[TokenMixerContract], str]:
@@ -1601,8 +1630,13 @@ def run_stage0_contract_gate(
     x_pert[:, t_split:, :] = x_pert[:, t_split:, :] + 100.0
 
     with torch.no_grad():
-        y_clean = mod(x_clean)
-        y_pert = mod(x_pert)
+        try:
+            y_clean = mod(x_clean)
+            y_pert = mod(x_pert)
+        except Exception as exc:
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            return Stage0Result(False, f"forward_error:{type(exc).__name__}:{exc}", 1.0, 0.0, 0.0, kv_b, n_params, (time.perf_counter() - t0) * 1000.0)
 
     if tuple(y_clean.shape) != (2, seq_len, d_model):
         return Stage0Result(False, f"shape_mismatch:{tuple(y_clean.shape)}", 1.0, 0.0, 0.0, kv_b, n_params, (time.perf_counter() - t0) * 1000.0)
@@ -1616,7 +1650,10 @@ def run_stage0_contract_gate(
     # Effective rank check (catches representation collapse immediately)
     flat = y_clean.reshape(-1, d_model).float()
     flat = flat - flat.mean(dim=0, keepdim=True)
-    sv = torch.linalg.svdvals(flat)
+    try:
+        sv = torch.linalg.svdvals(flat)
+    except Exception as exc:
+        return Stage0Result(False, f"rank_error:{type(exc).__name__}:{exc}", leak, 0.0, 0.0, kv_b, n_params, (time.perf_counter() - t0) * 1000.0)
     p = sv / sv.sum().clamp(min=1e-8)
     ent = -(p * p.clamp(min=1e-12).log()).sum()
     eff_rank_ratio = float(torch.exp(ent).item() / max(1, min(flat.shape)))
@@ -1626,9 +1663,14 @@ def run_stage0_contract_gate(
     # Train-mode gradient flow check
     mod.train()
     x_tr = torch.randn(2, seq_len, d_model, device=device, requires_grad=True)
-    y_tr = mod(x_tr)
-    loss = y_tr.pow(2).mean()
-    loss.backward()
+    try:
+        y_tr = mod(x_tr)
+        loss = y_tr.pow(2).mean()
+        loss.backward()
+    except Exception as exc:
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+        return Stage0Result(False, f"backward_error:{type(exc).__name__}:{exc}", leak, 0.0, eff_rank_ratio, kv_b, n_params, (time.perf_counter() - t0) * 1000.0)
     grad_sq = 0.0
     for param in mod.parameters():
         if param.grad is not None:
@@ -1738,6 +1780,7 @@ def eval_operator_llm(
     batch_size: int = 16,
     vocab_size: int = 128,
     seed: int = 42,
+    use_bf16: bool = False,
 ) -> Dict[str, float]:
     torch.manual_seed(seed)
     gen_tr = torch.Generator().manual_seed(seed)
@@ -1750,16 +1793,18 @@ def eval_operator_llm(
 
     t0 = time.perf_counter()
     model.train()
+    _use_amp = bool(use_bf16 and device.type == "cuda" and torch.cuda.is_bf16_supported())
     for step_idx in range(steps):
         x, y = _make_induction_lm_batch(batch_size, seq_len, vocab_size, gen_tr, device)
         opt.zero_grad(set_to_none=True)
-        if sigreg_w > 0.0 and step_idx % 4 == 0:
-            logits, h_ln = model(x, return_hidden=True)
-        else:
-            logits = model(x)
-        loss = F.cross_entropy(logits.reshape(-1, vocab_size), y.reshape(-1))
-        if sigreg_w > 0.0 and step_idx % 4 == 0:
-            loss = loss + sigreg_w * compute_sigreg_loss(h_ln)
+        with (torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16) if _use_amp else contextlib.nullcontext()):
+            if sigreg_w > 0.0 and step_idx % 4 == 0:
+                logits, h_ln = model(x, return_hidden=True)
+            else:
+                logits = model(x)
+            loss = F.cross_entropy(logits.float().reshape(-1, vocab_size), y.reshape(-1))
+            if sigreg_w > 0.0 and step_idx % 4 == 0:
+                loss = loss + sigreg_w * compute_sigreg_loss(h_ln.float())
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
@@ -1815,6 +1860,7 @@ def eval_operator_world(
     state_dim: int = 16,
     n_actions: int = 8,
     seed: int = 42,
+    use_bf16: bool = False,
 ) -> Dict[str, float]:
     torch.manual_seed(seed)
     gen_tr = torch.Generator().manual_seed(seed)
@@ -1827,21 +1873,23 @@ def eval_operator_world(
 
     t0 = time.perf_counter()
     model.train()
+    _use_amp = bool(use_bf16 and device.type == "cuda" and torch.cuda.is_bf16_supported())
     for step_idx in range(steps):
         s, a, s_next = _make_world_batch(batch_size, seq_len, state_dim, n_actions, gen_tr, device)
         opt.zero_grad(set_to_none=True)
-        if sigreg_w > 0.0 and step_idx % 4 == 0:
-            pred, h_ln = model(s, a, return_hidden=True)
-        else:
-            pred = model(s, a)
-        loss = F.mse_loss(pred, s_next)
-        # Apply counterfactual controllability term if operator defines compute_ctrl_loss
-        if hasattr(model.blocks[0], "compute_ctrl_loss"):
-            a_alt = (a + 1) % n_actions
-            pred_alt = model(s, a_alt)
-            loss = loss + model.blocks[0].compute_ctrl_loss(pred, pred_alt)
-        if sigreg_w > 0.0 and step_idx % 4 == 0:
-            loss = loss + sigreg_w * compute_sigreg_loss(h_ln)
+        with (torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16) if _use_amp else contextlib.nullcontext()):
+            if sigreg_w > 0.0 and step_idx % 4 == 0:
+                pred, h_ln = model(s, a, return_hidden=True)
+            else:
+                pred = model(s, a)
+            loss = F.mse_loss(pred.float(), s_next.float())
+            # Apply counterfactual controllability term if operator defines compute_ctrl_loss
+            if hasattr(model.blocks[0], "compute_ctrl_loss"):
+                a_alt = (a + 1) % n_actions
+                pred_alt = model(s, a_alt)
+                loss = loss + model.blocks[0].compute_ctrl_loss(pred.float(), pred_alt.float())
+            if sigreg_w > 0.0 and step_idx % 4 == 0:
+                loss = loss + sigreg_w * compute_sigreg_loss(h_ln.float())
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
@@ -1951,6 +1999,27 @@ def load_external_candidates(candidate_dir: Optional[str]) -> Dict[str, str]:
     for f in sorted(p.glob("*.py")):
         out[f"ext_{f.stem}"] = f.read_text(encoding="utf-8")
     return out
+
+
+def _quarantine_external_file(candidate_dir: Optional[str], name: str) -> bool:
+    """Atomically move a failing external candidate .py into <candidate_dir>/.quarantine/.
+
+    Fail-open: any OSError is swallowed (returns False); never break evolution.
+    """
+    if not candidate_dir:
+        return False
+    try:
+        p = Path(candidate_dir)
+        src = p / f"{name}.py"
+        if not src.exists():
+            return False
+        qdir = p / ".quarantine"
+        qdir.mkdir(parents=True, exist_ok=True)
+        dst = qdir / src.name
+        src.replace(dst)
+        return True
+    except OSError:
+        return False
 
 
 def load_prior_archive(archive_path: Path) -> Tuple[MapElitesArchive, int]:
@@ -2139,6 +2208,10 @@ def run_evolution(
     resume_report_path: Optional[Path] = None,
     synthesize_rem: bool = False,
     telemetry_dir: Optional[Path] = None,
+    quarantine_bad_external: bool = True,
+    parallel_workers: int = 1,
+    bf16_autocast: bool = False,
+    early_prune_ratio: float = 0.0,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     prior_archive, prior_cycle_count = load_prior_archive(resume_path) if resume_path else (MapElitesArchive(), 0)
@@ -2152,6 +2225,17 @@ def run_evolution(
     for e in prior_archive.grid.values():
         archive.try_insert(e)
     seen_shas: set[str] = {e.sha256 for e in prior_archive.grid.values()}
+    # Persistent rejection set: previously rejected SHAs are skipped in O(1) on resume.
+    rejected_shas: set[str] = set()
+    quarantined_count = 0
+    # Map ext_<stem> -> source Path for external candidates (for auto-quarantine).
+    external_file_paths: Dict[str, Path] = {}
+    if candidate_dir:
+        try:
+            for _f in sorted(Path(candidate_dir).glob("*.py")):
+                external_file_paths[f"ext_{_f.stem}"] = _f
+        except OSError:
+            pass
     prior_niche_best: Dict[str, float] = {k: e.iso_score for k, e in archive.grid.items()}
     new_niche_wins = 0
     all_records: List[Dict[str, Any]] = []
@@ -2165,6 +2249,10 @@ def run_evolution(
             bandit_doc = prior_report.get("operator_bandit")
             if isinstance(bandit_doc, dict):
                 bandit = MutationOperatorBandit.from_json(bandit_doc)
+            _rej = prior_report.get("rejected_shas", [])
+            if isinstance(_rej, list):
+                rejected_shas.update(str(s) for s in _rej)
+                seen_shas |= rejected_shas
         except Exception:
             pass
 
@@ -2204,16 +2292,39 @@ def run_evolution(
     else:
         active_domains = {mode}
 
-    def evaluate_one(name: str, src: str, parent: Optional[str], mutation: str) -> Optional[EliteEntry]:
+    # Effective parallel worker count: GPU multi-stream parallelism only (avoid CPU OpenMP thread thrashing).
+    eff_workers = max(1, int(parallel_workers)) if device.type == "cuda" else 1
+    if device.type == "cuda" and eff_workers > 1:
+        try:
+            free_bytes, _total = torch.cuda.mem_get_info(0)
+            if free_bytes < 4 * 1024 ** 3:  # < 4 GiB free VRAM: never risk OOM
+                eff_workers = 1
+        except Exception:
+            eff_workers = 1
+
+    _records_lock = threading.Lock()
+    early_pruned_count = 0
+
+    def _eval_stage0_stage1_worker(
+        name: str,
+        src: str,
+        parent: Optional[str],
+        mutation: str,
+        eval_domain: str,
+        s1_d_model: int,
+        s1_steps: int,
+        s1_seq_len: int,
+        seed_val: int,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[EliteEntry], Optional[Dict[str, Any]]]:
+        """Compile + Stage-0 + Stage-1 for one candidate. Pure: no shared-state mutation.
+
+        Returns (metrics, entry, failure_record). On CUDA with parallel workers, runs
+        inside a dedicated CUDA stream.
+        """
         try:
             cls, sha = compile_candidate_source(src)
         except Exception as exc:
-            all_records.append({"name": name, "stage0_pass": False, "reason": f"compile_err:{exc}"})
-            return None
-        if sha in seen_shas:
-            return None
-        seen_shas.add(sha)
-
+            return None, None, {"name": name, "stage0_pass": False, "reason": f"compile_err:{exc}", "_sha": None}
         dom = getattr(cls, "domain_mode", "llm")
         if dom == "both":
             if "world" in active_domains and "llm" not in active_domains:
@@ -2221,50 +2332,40 @@ def run_evolution(
             elif "llm" in active_domains:
                 eval_domain = "llm"
             else:
-                return None
+                return None, None, None
         else:
             if dom not in active_domains:
-                return None
+                return None, None, None
             eval_domain = dom
-
-        # Stage 0: Fast Contract & Causality Gate
-        s0 = run_stage0_contract_gate(cls, device=device)
-        if not s0.passed:
-            all_records.append({"name": name, "sha256": sha[:12], "stage0_pass": False, "reason": s0.reason})
-            return None
-
-        # Stage 1: Fast screen (escalated d_model/steps/seq_len for saturated domains)
-        s1_d_model, s1_steps, s1_seq_len = _escalate_for_domain(eval_domain)
-        if eval_domain == "llm":
-            s1 = eval_operator_llm(cls, device=device, d_model=s1_d_model, n_layers=2, steps=s1_steps, lr=3e-3, seq_len=s1_seq_len, seed=seed)
-            speed = s1["tok_per_s"]
-            cap = s1["ind_acc"]
-            iso = s1["iso_score"]
-        elif eval_domain == "world":
-            s1 = eval_operator_world(cls, device=device, d_model=s1_d_model, n_layers=2, steps=s1_steps, lr=3e-3, seq_len=s1_seq_len, seed=seed)
-            speed = s1["fps"]
-            cap = s1["ctrl_delta"]
-            iso = s1["iso_score"]
-        else:
-            s1 = eval_operator_rsi_domain(
-                eval_domain,
-                cls,
-                device=device,
-                d_model=s1_d_model,
-                n_layers=2,
-                steps=s1_steps,
-                lr=3e-3,
-                seed=seed,
-                sigreg_fn=compute_sigreg_loss,
-                prh_fn=eval_prh_alignment,
-            )
-            speed = s1["speed"]
-            cap = s1["capability"]
-            iso = s1["iso_score"]
-
+        try:
+            if device.type == "cuda" and eff_workers > 1:
+                with torch.cuda.stream(torch.cuda.Stream(device=device)):
+                    s0 = run_stage0_contract_gate(cls, device=device)
+                    if not s0.passed:
+                        return None, None, {"name": name, "sha256": sha[:12], "stage0_pass": False, "reason": s0.reason, "_sha": sha}
+                    s1 = _run_stage1_for_domain(eval_domain, cls, device, s1_d_model, s1_steps, s1_seq_len, seed_val)
+            else:
+                s0 = run_stage0_contract_gate(cls, device=device)
+                if not s0.passed:
+                    return None, None, {"name": name, "sha256": sha[:12], "stage0_pass": False, "reason": s0.reason, "_sha": sha}
+                s1 = _run_stage1_for_domain(eval_domain, cls, device, s1_d_model, s1_steps, s1_seq_len, seed_val)
+        except Exception as exc:
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            return None, None, {"name": name, "sha256": sha[:12], "domain": eval_domain, "stage0_pass": True, "stage1_pass": False, "reason": f"stage1_error:{type(exc).__name__}:{exc}", "_sha": sha}
         metrics: Dict[str, Any] = {"stage0": asdict(s0), "stage1": s1}
         metrics["prh_align"] = s1.get('prh_align', 0.0)
         metrics["sigreg_iso"] = s1.get('sigreg_iso', 0.0)
+        if eval_domain == "llm":
+            speed = s1["tok_per_s"]
+            cap = s1["ind_acc"]
+        elif eval_domain == "world":
+            speed = s1["fps"]
+            cap = s1["ctrl_delta"]
+        else:
+            speed = s1["speed"]
+            cap = s1["capability"]
+        iso = s1["iso_score"]
         niche = archive.compute_niche(eval_domain, s0.kv_bytes_per_token, speed, cap)
         entry = EliteEntry(
             name=name,
@@ -2280,19 +2381,115 @@ def run_evolution(
             metrics=metrics,
             source=src,
         )
+        return metrics, entry, None
+
+    def _run_stage1_for_domain(eval_domain: str, cls, device, s1_d_model: int, s1_steps: int, s1_seq_len: int, seed_val: int) -> Dict[str, Any]:
+        if eval_domain == "llm":
+            return eval_operator_llm(cls, device=device, d_model=s1_d_model, n_layers=2, steps=s1_steps, lr=3e-3, seq_len=s1_seq_len, seed=seed_val, use_bf16=bf16_autocast)
+        if eval_domain == "world":
+            return eval_operator_world(cls, device=device, d_model=s1_d_model, n_layers=2, steps=s1_steps, lr=3e-3, seq_len=s1_seq_len, seed=seed_val, use_bf16=bf16_autocast)
+        return eval_operator_rsi_domain(
+            eval_domain,
+            cls,
+            device=device,
+            d_model=s1_d_model,
+            n_layers=2,
+            steps=s1_steps,
+            lr=3e-3,
+            seed=seed_val,
+            sigreg_fn=compute_sigreg_loss,
+            prh_fn=eval_prh_alignment,
+        )
+
+    def _prepare_batch_jobs(
+        raw_items: List[Tuple[str, str, Optional[str], str]],
+        *,
+        step_override: Optional[int] = None,
+        dedup_seen: bool = True,
+    ) -> List[Tuple[str, str, Optional[str], str, str, int, int, int]]:
+        nonlocal quarantined_count
+        jobs: List[Tuple[str, str, Optional[str], str, str, int, int, int]] = []
+        for name, src, parent, mut in raw_items:
+            try:
+                cls, sha = compile_candidate_source(src)
+            except Exception as exc:
+                rec: Dict[str, Any] = {"name": name, "stage0_pass": False, "reason": f"compile_err:{exc}"}
+                if quarantine_bad_external and name in external_file_paths:
+                    if _quarantine_external_file(candidate_dir, name):
+                        rec["quarantined"] = True
+                        quarantined_count += 1
+                all_records.append(rec)
+                continue
+            if dedup_seen:
+                if sha in seen_shas:
+                    continue
+                seen_shas.add(sha)
+            dom = getattr(cls, "domain_mode", "llm")
+            if dom == "both":
+                if "world" in active_domains and "llm" not in active_domains:
+                    eval_domain = "world"
+                elif "llm" in active_domains:
+                    eval_domain = "llm"
+                else:
+                    continue
+            else:
+                if dom not in active_domains:
+                    continue
+                eval_domain = dom
+            s1_d_model, s1_steps, s1_seq_len = _escalate_for_domain(eval_domain)
+            eff_steps = max(4, int(step_override)) if step_override is not None else s1_steps
+            jobs.append((name, src, parent, mut, eval_domain, s1_d_model, eff_steps, s1_seq_len))
+        return jobs
+
+    def _run_batch_workers(
+        jobs: List[Tuple[str, str, Optional[str], str, str, int, int, int]],
+    ) -> List[Tuple[Optional[Dict[str, Any]], Optional[EliteEntry], Optional[Dict[str, Any]]]]:
+        if not jobs:
+            return []
+        if eff_workers > 1 and len(jobs) > 1:
+            with ThreadPoolExecutor(max_workers=min(eff_workers, len(jobs))) as ex:
+                futs = [
+                    ex.submit(_eval_stage0_stage1_worker, nm, sr, pr, mt, ed, dm, st, sl, effective_seed)
+                    for (nm, sr, pr, mt, ed, dm, st, sl) in jobs
+                ]
+                return [f.result() for f in futs]
+        return [
+            _eval_stage0_stage1_worker(nm, sr, pr, mt, ed, dm, st, sl, effective_seed)
+            for (nm, sr, pr, mt, ed, dm, st, sl) in jobs
+        ]
+
+    def _commit_worker_result(
+        name: str,
+        entry: Optional[EliteEntry],
+        fail: Optional[Dict[str, Any]],
+    ) -> Optional[EliteEntry]:
+        nonlocal quarantined_count
+        if fail is not None:
+            if fail.get("_sha"):
+                rejected_shas.add(fail["_sha"])
+            fail.pop("_sha", None)
+            if fail.get("stage0_pass") is False and quarantine_bad_external and name in external_file_paths:
+                if _quarantine_external_file(candidate_dir, name):
+                    fail["quarantined"] = True
+                    quarantined_count += 1
+            all_records.append(fail)
+            return None
+        if entry is None:
+            return None
         inserted = archive.try_insert(entry)
         if not inserted:
             prev = archive.grid.get(entry.niche_key)
             if prev is not None and prev.stage_reached >= 2:
-                prev_s1 = float(prev.metrics.get('stage1', {}).get('iso_score', prev.iso_score))
+                prev_s1 = float(prev.metrics.get("stage1", {}).get("iso_score", prev.iso_score))
                 if entry.iso_score > prev_s1:
                     s1_challengers.append(entry)
-        all_records.append({"name": name, "sha256": sha[:12], "domain": eval_domain, "stage0_pass": True, "iso_score": iso, "niche": niche})
+        all_records.append({"name": name, "sha256": entry.sha256[:12], "domain": entry.domain, "stage0_pass": True, "iso_score": entry.iso_score, "niche": entry.niche_key})
         return entry
 
-    # Evaluate initial seed + external pool
-    for name, src, parent, mut in pool:
-        evaluate_one(name, src, parent, mut)
+    # Evaluate initial seed + external pool in parallel batches
+    pool_jobs = _prepare_batch_jobs(pool, dedup_seen=True)
+    for (nm, _sr, _pr, _mt, _ed, _dm, _st, _sl), (_m, entry, fail) in zip(pool_jobs, _run_batch_workers(pool_jobs)):
+        _commit_worker_result(nm, entry, fail)
 
     # Evolutionary mutation generations drawn from MAP-Elites archive (incl. prior elites)
     # Track only newly generated mutations this cycle (mut_evals_done), NOT prior archive + static seeds
@@ -2301,18 +2498,17 @@ def run_evolution(
         elites = [e for e in archive.top_elites(len(archive.grid)) if e.source]
         if not elites or mut_evals_done >= budget:
             break
-        # Compute per-gen target, accounting for remaining budget and generations left
         per_gen = max(1, (budget - mut_evals_done + max(0, generations - g)) // max(1, generations - g + 1))
-        attempts_cap = per_gen * 5  # avoid spinning if duplicates occur
-        gen_done = 0
-        for attempt in range(attempts_cap):
-            if gen_done >= per_gen or mut_evals_done >= budget:
+        attempts_cap = per_gen * 5
+        sim2real_priors = _load_sim2real_priors()
+        gen_raw: List[Tuple[str, str, Optional[str], str]] = []
+        for _attempt in range(attempts_cap):
+            if len(gen_raw) >= per_gen or (mut_evals_done + len(gen_raw)) >= budget:
                 break
-            parent = rng.choice(elites)
+            parent = _select_parent_sim2real(elites, rng, sim2real_priors)
             mut_src, mut_tag = mutate_candidate_source(
                 parent.source, rng, bandit=bandit, archive=archive, parent_domain=parent.domain
             )
-            # 35% probability: apply a second stacked mutation for 2-step exploration
             if rng.random() < 0.35:
                 mut_src2, mut_tag2 = mutate_candidate_source(
                     mut_src, rng, bandit=bandit, archive=archive, parent_domain=parent.domain
@@ -2320,8 +2516,62 @@ def run_evolution(
                 if mut_src2 != mut_src:
                     mut_src = mut_src2
                     mut_tag = f"{mut_tag}__{mut_tag2}"
-            cand_name = f"{parent.name}__g{g}_{mut_tag}_{mut_evals_done}"
-            res = evaluate_one(cand_name, mut_src, parent.name, mut_tag)
+            cand_name = f"{parent.name}__g{g}_{mut_tag}_{mut_evals_done + len(gen_raw)}"
+            gen_raw.append((cand_name, mut_src, parent.name, mut_tag))
+
+        gen_jobs = _prepare_batch_jobs(gen_raw, dedup_seen=True)
+        if not gen_jobs:
+            continue
+
+        # 2-stage successive-halving early pruning: fast 1/3-step probe, keep top (1 - early_prune_ratio)
+        if 0.0 < early_prune_ratio <= 0.75 and len(gen_jobs) >= 4 and steps_s1 >= 12:
+            probe_steps = max(4, steps_s1 // 3)
+            probe_jobs = [
+                (nm, sr, pr, mt, ed, dm, min(st, probe_steps), sl)
+                for (nm, sr, pr, mt, ed, dm, st, sl) in gen_jobs
+            ]
+            probe_results = _run_batch_workers(probe_jobs)
+            passed_pairs: List[Tuple[Tuple[str, str, Optional[str], str, str, int, int, int], EliteEntry]] = []
+            for job, (_m, entry, fail) in zip(gen_jobs, probe_results):
+                if fail is not None or entry is None:
+                    _commit_worker_result(job[0], entry, fail)
+                    base_op = job[3].split("__", 1)[0]
+                    if base_op.startswith("const_"):
+                        base_op = "const_jitter"
+                    bandit.record(base_op, won=False)
+                else:
+                    passed_pairs.append((job, entry))
+
+            passed_pairs.sort(key=lambda pair: pair[1].iso_score, reverse=True)
+            keep_k = max(2, int(math.ceil(len(passed_pairs) * (1.0 - early_prune_ratio))))
+            kept_pairs = list(passed_pairs[:keep_k])
+            kept_ids = {id(pair[0]) for pair in kept_pairs}
+            doms_seen: set[str] = {pair[1].domain for pair in kept_pairs}
+            for pair in passed_pairs[keep_k:]:
+                if pair[1].domain not in doms_seen:
+                    doms_seen.add(pair[1].domain)
+                    kept_pairs.append(pair)
+                    kept_ids.add(id(pair[0]))
+
+            for job, entry in passed_pairs:
+                if id(job) not in kept_ids:
+                    early_pruned_count += 1
+                    all_records.append({
+                        "name": job[0], "sha256": entry.sha256[:12], "domain": entry.domain,
+                        "stage0_pass": True, "early_pruned": True, "probe_iso_score": entry.iso_score,
+                    })
+                    base_op = job[3].split("__", 1)[0]
+                    if base_op.startswith("const_"):
+                        base_op = "const_jitter"
+                    bandit.record(base_op, won=False)
+
+            final_jobs = [pair[0] for pair in kept_pairs]
+        else:
+            final_jobs = gen_jobs
+
+        for job, (_m, entry, fail) in zip(final_jobs, _run_batch_workers(final_jobs)):
+            res = _commit_worker_result(job[0], entry, fail)
+            mut_tag = job[3]
             base_op = mut_tag.split("__", 1)[0]
             if base_op.startswith("const_"):
                 base_op = "const_jitter"
@@ -2335,7 +2585,6 @@ def run_evolution(
             bandit.record(base_op, won=bool(won_archive))
             if res is not None:
                 mut_evals_done += 1
-                gen_done += 1
 
     # Stage 2: 3-point inner OptBench LR fairness check on Top-K elites (skip resume-only entries without compilable source)
     top3 = [e for e in archive.top_elites(stage2_top_k) if e.source]
@@ -2366,31 +2615,37 @@ def run_evolution(
     stage2_pool += unique_challengers
 
     for elite in stage2_pool:
-        cls, _ = compile_candidate_source(elite.source)
-        lr_grid = [1.5e-3, 3.0e-3, 4.5e-3]
-        best_s2: Optional[Dict[str, float]] = None
-        best_lr = lr_grid[0]
-        for lr in lr_grid:
-            if elite.domain == "llm":
-                r = eval_operator_llm(cls, device=device, d_model=128, n_layers=3, steps=steps_s2, lr=lr, seq_len=48, seed=seed)
-            elif elite.domain == "world":
-                r = eval_operator_world(cls, device=device, d_model=128, n_layers=3, steps=steps_s2, lr=lr, seq_len=24, seed=seed)
-            else:
-                r = eval_operator_rsi_domain(
-                    elite.domain,
-                    cls,
-                    device=device,
-                    d_model=128,
-                    n_layers=3,
-                    steps=steps_s2,
-                    lr=lr,
-                    seed=seed,
-                    sigreg_fn=compute_sigreg_loss,
-                    prh_fn=eval_prh_alignment,
-                )
-            if best_s2 is None or r["iso_score"] > best_s2["iso_score"]:
-                best_s2 = r
-                best_lr = lr
+        try:
+            cls, _ = compile_candidate_source(elite.source)
+            lr_grid = [1.5e-3, 3.0e-3, 4.5e-3]
+            best_s2: Optional[Dict[str, float]] = None
+            best_lr = lr_grid[0]
+            for lr in lr_grid:
+                if elite.domain == "llm":
+                    r = eval_operator_llm(cls, device=device, d_model=128, n_layers=3, steps=steps_s2, lr=lr, seq_len=48, seed=seed, use_bf16=bf16_autocast)
+                elif elite.domain == "world":
+                    r = eval_operator_world(cls, device=device, d_model=128, n_layers=3, steps=steps_s2, lr=lr, seq_len=24, seed=seed, use_bf16=bf16_autocast)
+                else:
+                    r = eval_operator_rsi_domain(
+                        elite.domain,
+                        cls,
+                        device=device,
+                        d_model=128,
+                        n_layers=3,
+                        steps=steps_s2,
+                        lr=lr,
+                        seed=seed,
+                        sigreg_fn=compute_sigreg_loss,
+                        prh_fn=eval_prh_alignment,
+                    )
+                if best_s2 is None or r["iso_score"] > best_s2["iso_score"]:
+                    best_s2 = r
+                    best_lr = lr
+        except Exception as exc:
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            elite.metrics["stage2_error"] = f"{type(exc).__name__}:{exc}"
+            continue
         if best_s2 is not None:
             elite.metrics["stage2_optbench"] = {"best_lr": best_lr, **best_s2}
             elite.stage_reached = 2
@@ -2455,39 +2710,45 @@ def run_evolution(
         s3_pool = _s3_pool
 
         for elite in s3_pool:
-            cls, _ = compile_candidate_source(elite.source)
-            lr = elite.metrics.get("stage2_optbench", {}).get("best_lr", 3.0e-3)
-            if elite.domain == "llm":
-                r_small = eval_operator_llm(cls, device=device, d_model=96, n_layers=2, steps=steps_s2, lr=lr, seq_len=48, seed=seed)
-                r_big = eval_operator_llm(cls, device=device, d_model=192, n_layers=4, steps=steps_s2, lr=lr, seq_len=64, seed=seed)
-                p1, p2 = max(1, r_small["params"]), max(2, r_big["params"])
-                l1, l2 = max(1e-4, r_small["val_bpb"]), max(1e-4, r_big["val_bpb"])
-                alpha = -(math.log(l2) - math.log(l1)) / max(1e-6, math.log(p2) - math.log(p1))
-                elite.metrics["stage3_scaling"] = {
-                    "bpb_small": r_small["val_bpb"],
-                    "bpb_big": r_big["val_bpb"],
-                    "ind_acc_big": r_big["ind_acc"],
-                    "tok_per_s_big": r_big["tok_per_s"],
-                    "alpha": round(alpha, 5),
-                }
-            elif elite.domain == "world":
-                r_big = eval_operator_world(cls, device=device, d_model=192, n_layers=4, steps=steps_s2, lr=lr, seq_len=32, seed=seed)
-                elite.metrics["stage3_world_scale"] = r_big
-            else:
-                r_big = eval_operator_rsi_domain(
-                    elite.domain,
-                    cls,
-                    device=device,
-                    d_model=192,
-                    n_layers=4,
-                    steps=steps_s2,
-                    lr=lr,
-                    seed=seed,
-                    sigreg_fn=compute_sigreg_loss,
-                    prh_fn=eval_prh_alignment,
-                )
-                elite.metrics[f"stage3_{elite.domain}_scale"] = r_big
-            elite.stage_reached = 3
+            try:
+                cls, _ = compile_candidate_source(elite.source)
+                lr = elite.metrics.get("stage2_optbench", {}).get("best_lr", 3.0e-3)
+                if elite.domain == "llm":
+                    r_small = eval_operator_llm(cls, device=device, d_model=96, n_layers=2, steps=steps_s2, lr=lr, seq_len=48, seed=seed)
+                    r_big = eval_operator_llm(cls, device=device, d_model=192, n_layers=4, steps=steps_s2, lr=lr, seq_len=64, seed=seed)
+                    p1, p2 = max(1, r_small["params"]), max(2, r_big["params"])
+                    l1, l2 = max(1e-4, r_small["val_bpb"]), max(1e-4, r_big["val_bpb"])
+                    alpha = -(math.log(l2) - math.log(l1)) / max(1e-6, math.log(p2) - math.log(p1))
+                    elite.metrics["stage3_scaling"] = {
+                        "bpb_small": r_small["val_bpb"],
+                        "bpb_big": r_big["val_bpb"],
+                        "ind_acc_big": r_big["ind_acc"],
+                        "tok_per_s_big": r_big["tok_per_s"],
+                        "alpha": round(alpha, 5),
+                    }
+                elif elite.domain == "world":
+                    r_big = eval_operator_world(cls, device=device, d_model=192, n_layers=4, steps=steps_s2, lr=lr, seq_len=32, seed=seed)
+                    elite.metrics["stage3_world_scale"] = r_big
+                else:
+                    r_big = eval_operator_rsi_domain(
+                        elite.domain,
+                        cls,
+                        device=device,
+                        d_model=192,
+                        n_layers=4,
+                        steps=steps_s2,
+                        lr=lr,
+                        seed=seed,
+                        sigreg_fn=compute_sigreg_loss,
+                        prh_fn=eval_prh_alignment,
+                    )
+                    elite.metrics[f"stage3_{elite.domain}_scale"] = r_big
+                elite.stage_reached = 3
+            except Exception as exc:
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+                elite.metrics["stage3_error"] = f"{type(exc).__name__}:{exc}"
+                continue
             # (C) Real telemetry evaluation for RSI sublayers
             if elite.domain in ("verifier", "router", "surrogate") and telemetry_dir is not None:
                 try:
@@ -2519,6 +2780,12 @@ def run_evolution(
         "records": all_records,
         "wrong_acc": 0,
         "mutants_evaluated": mut_evals_done,
+        "rejected_shas": sorted(rejected_shas)[-5000:],
+        "quarantined_files": quarantined_count,
+        "parallel_workers": eff_workers,
+        "bf16_autocast": bool(bf16_autocast),
+        "early_prune_ratio": float(early_prune_ratio),
+        "early_pruned_count": int(early_pruned_count),
         "cycle_latency_s": round(time.perf_counter() - t0, 4),
     }
 
@@ -2831,6 +3098,22 @@ class CandidateOperator(TokenMixerContract):
         assert rep_resume2["operator_bandit"]["trials"] == bandit_test.trials, "Resume did not restore bandit trials"
         assert rep_resume2["operator_bandit"]["wins"] == bandit_test.wins, "Resume did not restore bandit wins"
 
+    # 16. Early-prune-ratio: run_evolution with early_prune_ratio=0.5 succeeds and reports early_pruned_count
+    rep_prune = run_evolution(
+        device=torch.device("cpu"),
+        mode="router",
+        generations=1,
+        budget=4,
+        steps_s1=12,
+        steps_s2=2,
+        include_stage3=False,
+        seed=42,
+        parallel_workers=2,
+        early_prune_ratio=0.5,
+    )
+    assert rep_prune["wrong_acc"] == 0, f"Expected wrong_acc==0, got {rep_prune['wrong_acc']}"
+    assert "early_pruned_count" in rep_prune and rep_prune["early_pruned_count"] >= 1, rep_prune
+
     return {
         "self_test": "PASS",
         "gpu1_refused": refused_gpu1,
@@ -2882,6 +3165,9 @@ def main() -> int:
     ap.add_argument("--synthesize-rem", action="store_true", help="Run REM paper-to-candidate synthesis before loading external candidates")
     ap.add_argument("--telemetry-dir", type=Path, default=Path("/var/lib/axon-forge/telemetry"), help="Directory for stage3 real telemetry evaluation")
     ap.add_argument("--json", action="store_true")
+    ap.add_argument("--parallel-workers", type=int, default=4, help="Parallel Stage-1 worker threads on GPU 0")
+    ap.add_argument("--bf16-autocast", action="store_true", help="Enable CUDA bfloat16 autocast during Stage 1/2 training on SM80+ GPUs")
+    ap.add_argument("--early-prune-ratio", type=float, default=0.0, help="Successive-halving Stage-1 prune ratio in [0.0, 0.75] (e.g. 0.5 prunes bottom 50%% at 1/3 steps)")
     args = ap.parse_args()
 
     if args.self_test:
@@ -2917,6 +3203,9 @@ def main() -> int:
         resume_report_path=resume_report_path,
         synthesize_rem=args.synthesize_rem,
         telemetry_dir=args.telemetry_dir if args.include_stage3 else None,
+        parallel_workers=args.parallel_workers,
+        bf16_autocast=args.bf16_autocast,
+        early_prune_ratio=args.early_prune_ratio,
     )
     md = render_markdown_leaderboard(report)
 

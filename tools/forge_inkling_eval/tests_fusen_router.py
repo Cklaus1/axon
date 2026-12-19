@@ -868,6 +868,141 @@ class SafeMediaFileTests(unittest.TestCase):
                 else:
                     os.environ["FUSEN_MEDIA_DIR"] = old_dir
 
+    def test_viewer_gallery_returns_200_html(self) -> None:
+        import http.client
+        from http.server import ThreadingHTTPServer
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "preview_alpha.png").write_bytes(b"x")
+            (base / "preview_beta.jpg").write_bytes(b"x")
+            old_dir = os.environ.get("FUSEN_MEDIA_DIR")
+            os.environ["FUSEN_MEDIA_DIR"] = str(base)
+            eng = fr.FusenRouterEngine(gpu0_url="http://127.0.0.1:18309", loopgate_url="http://127.0.0.1:1")
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), fr.make_handler(eng))
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/v1/media/viewer")
+                r = c.getresponse()
+                body = r.read()
+                self.assertEqual(r.status, 200)
+                self.assertIn("text/html", r.getheader("Content-Type", ""))
+                self.assertIn(b"<img", body)
+                self.assertIn(b"preview_alpha.png", body)
+                c.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                if old_dir is None:
+                    os.environ.pop("FUSEN_MEDIA_DIR", None)
+                else:
+                    os.environ["FUSEN_MEDIA_DIR"] = old_dir
+
+    def test_viewer_single_img_returns_200_with_img_tag(self) -> None:
+        import http.client
+        from http.server import ThreadingHTTPServer
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "ok.jpg").write_bytes(b"x")
+            old_dir = os.environ.get("FUSEN_MEDIA_DIR")
+            os.environ["FUSEN_MEDIA_DIR"] = str(base)
+            eng = fr.FusenRouterEngine(gpu0_url="http://127.0.0.1:18309", loopgate_url="http://127.0.0.1:1")
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), fr.make_handler(eng))
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/v1/media/viewer?img=ok.jpg")
+                r = c.getresponse()
+                body = r.read()
+                self.assertEqual(r.status, 200)
+                self.assertIn(b"<img", body)
+                self.assertIn(b"ok.jpg", body)
+                c.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                if old_dir is None:
+                    os.environ.pop("FUSEN_MEDIA_DIR", None)
+                else:
+                    os.environ["FUSEN_MEDIA_DIR"] = old_dir
+
+    def test_viewer_before_after_returns_200_with_slider(self) -> None:
+        import http.client
+        from http.server import ThreadingHTTPServer
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            (base / "b.png").write_bytes(b"x")
+            (base / "a.png").write_bytes(b"x")
+            old_dir = os.environ.get("FUSEN_MEDIA_DIR")
+            os.environ["FUSEN_MEDIA_DIR"] = str(base)
+            eng = fr.FusenRouterEngine(gpu0_url="http://127.0.0.1:18309", loopgate_url="http://127.0.0.1:1")
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), fr.make_handler(eng))
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/v1/media/viewer?before=b.png&after=a.png")
+                r = c.getresponse()
+                body = r.read()
+                self.assertEqual(r.status, 200)
+                self.assertIn(b"slider", body)
+                self.assertIn(b"divider", body)
+                self.assertIn(b"b.png", body)
+                self.assertIn(b"a.png", body)
+                c.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                if old_dir is None:
+                    os.environ.pop("FUSEN_MEDIA_DIR", None)
+                else:
+                    os.environ["FUSEN_MEDIA_DIR"] = old_dir
+
+    def test_viewer_traversal_returns_404(self) -> None:
+        import http.client
+        from http.server import ThreadingHTTPServer
+        import threading
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            old_dir = os.environ.get("FUSEN_MEDIA_DIR")
+            os.environ["FUSEN_MEDIA_DIR"] = str(base)
+            eng = fr.FusenRouterEngine(gpu0_url="http://127.0.0.1:18309", loopgate_url="http://127.0.0.1:1")
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), fr.make_handler(eng))
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                c.request("GET", "/v1/media/viewer?img=../etc/passwd")
+                r = c.getresponse()
+                body = r.read()
+                self.assertEqual(r.status, 404)
+                self.assertIn(b"not found", body)
+                c.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                if old_dir is None:
+                    os.environ.pop("FUSEN_MEDIA_DIR", None)
+                else:
+                    os.environ["FUSEN_MEDIA_DIR"] = old_dir
+
+
+# Alias so the verification command `unittest ... TestFusenRouterMedia` resolves.
+TestFusenRouterMedia = SafeMediaFileTests
+
 
 import json as _json
 import urllib.error

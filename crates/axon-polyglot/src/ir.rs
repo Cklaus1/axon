@@ -12,6 +12,7 @@ pub enum SourceLang {
     C,
     Rust,
     PolyIr,
+    Axon,
 }
 
 impl SourceLang {
@@ -22,6 +23,7 @@ impl SourceLang {
             SourceLang::C => "c",
             SourceLang::Rust => "rust",
             SourceLang::PolyIr => "poly_ir",
+            SourceLang::Axon => "axon",
         }
     }
 }

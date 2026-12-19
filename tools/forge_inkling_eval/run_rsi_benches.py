@@ -23,6 +23,7 @@ sys.path.insert(0, str(HERE))
 
 import calibration_bench  # noqa: E402
 import convergence_bench  # noqa: E402
+import cyber_bench  # noqa: E402
 import distill_bench  # noqa: E402
 import edit_precision_bench  # noqa: E402
 import fleet_bench  # noqa: E402
@@ -429,6 +430,12 @@ def run_all_rsi_benches(
             "gates_summary": wbv2_payload.get("gates_summary") or wbv2_payload.get("checks"),
             "mode": wbv2_mode,
         }
+
+    # Bench #23 — CyberBench (CereWorld / Axon Defensive Security & Cyber-Slots Gate).
+    results["cyber_bench"] = cyber_bench.run_cyber_bench(
+        out_dir=telemetry_dir,
+        telemetry_dir=telemetry_dir,
+    )
 
     if refresh_scorecard:
         card = scorecard.collect_north_star_scorecard(forge_dir=forge_dir, check_live_http=check_live_http)

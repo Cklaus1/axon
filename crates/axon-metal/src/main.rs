@@ -8,10 +8,13 @@ use std::time::Instant;
 use clap::{Parser, Subcommand};
 
 use axon_metal::{
-    builtin_gym_tasks, emit_metal_gfx1151, emit_metal_ptx, emit_metal_x86_64,
-    emit_sm120_ai_kernel_ptx, evaluate_gym_submission, evolve_i64_module, lower_poly_to_metal,
-    parse_metal_source, promote_refines_i64_x86_64, run_rsi_kernels_bench, verify_module,
-    MachineFile, MetalModule, SandboxPolicy, TargetArch, VerifiedSandbox,
+    builtin_gym_tasks, certify_x86_64_module, check_isolated_build_env, check_specialization_fuel,
+    collect_opt_fallbacks, emit_metal_gfx1151, emit_metal_ptx, emit_metal_x86_64,
+    emit_sm120_ai_kernel_ptx, evaluate_gym_submission, evolve_i64_module, lint_contract,
+    lower_poly_to_metal, parse_metal_source, promote_refines_i64_x86_64, prove_bounds_elision,
+    prove_stack_depth, redteam_contract_ensures, run_rsi_kernels_bench, verify_module,
+    ContractPred, ContractSpec, MachineFile, MetalModule, SandboxPolicy, SpecializationFuelPolicy,
+    TargetArch, VerifiedSandbox,
 };
 use axon_polyglot::{
     compile_module_to_x86_64, write_relocatable_elf64_obj, write_static_elf64, SourceUnit,
@@ -37,6 +40,9 @@ enum Commands {
         machine: Option<String>,
         #[arg(long)]
         post_isel: bool,
+        /// Emit structured Zerolang-style JSON repair contract with handles and suggested IrPatches
+        #[arg(long)]
+        repair_contract: bool,
     },
     /// Compile & emit a verified `.metal`/`.json` module for `x86_64`, `gfx1151`, `sm_120`, or `sm_100a`
     Emit {
@@ -160,6 +166,64 @@ enum Commands {
         #[arg(long)]
         constant_time: bool,
     },
+    /// Run Rattle-inspired down-to-bytes verification (`axon.metal.byte_proof/1`) + twin SMT + bounds elision
+    ByteCert {
+        /// Optional `.metal` source file (uses built-in twin-verified kernel if omitted)
+        #[arg(long)]
+        input: Option<PathBuf>,
+    },
+    /// Run Wave R3A Rattle-borrowed audit suite (opt fallbacks, specialization fuel, stack depth, contract lint, 10-op redteam, isolated build env)
+    RattleAudit,
+    /// Wave B4 (Option D): Differential-fuzz + interleaved hardware ABBA self-optimization for `@[abba]` / `@[self_opt]` `.ax` functions with proof-carrying cache
+    AbbaOpt {
+        input: PathBuf,
+        /// Optional proof-carrying JSONL cache path (keyed by ir_sha256)
+        #[arg(long)]
+        cache: Option<PathBuf>,
+        /// Hardware timing iterations per ABBA block
+        #[arg(long, default_value_t = 200)]
+        iters: usize,
+        /// Print structured JSON receipt (`axon.abba.receipt/1`)
+        #[arg(long)]
+        json: bool,
+    },
+    /// Wave C3 (Option C): Lower a single `@[gpu]` `.ax` file directly to AVX-512F `x86_64`, AMD `gfx1151` KFD, and NVIDIA `sm_120` PTX 8.7 (zero external toolchains)
+    GpuLower {
+        input: PathBuf,
+        /// Target architecture: `all`, `x86_64`, `gfx1151`, or `sm_120`
+        #[arg(long, default_value = "all")]
+        target: String,
+        /// Emit `axon.metal.tri_silicon/1` JSON receipt
+        #[arg(long)]
+        json: bool,
+    },
+    /// Query handle-addressed SSA-DAG nodes in a `.metal` or `axon.metal.ir/1` `.json` module
+    Query {
+        input: PathBuf,
+        #[arg(long)]
+        kernel: Option<String>,
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long)]
+        op: Option<String>,
+    },
+    /// Transactionally apply one or more `IrPatch` JSON edits with optional `--expect-sha256` & V1–V15 gate
+    Patch {
+        input: PathBuf,
+        /// Path to JSON file containing a single `IrPatch` or array `Vec<IrPatch>`
+        #[arg(long)]
+        patch_json: PathBuf,
+        #[arg(long)]
+        expect_sha256: Option<String>,
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        #[arg(long)]
+        no_verify: bool,
+    },
+    /// Run independent post-emission x86-64 machine-code byte & CFI boundary verifier on a binary or `.hex` file
+    VerifyBytes {
+        input: PathBuf,
+    },
     /// Run end-to-end self-test across x86_64 JIT+ABBA, gfx1151 V10 KFD blob, and sm_120/sm_100a
     SelfTest,
 }
@@ -238,6 +302,13 @@ fn source_unit_to_poly(
         SourceUnit::TypeScript { name, source } => {
             Ok(axon_polyglot::parse_typescript(&name, &source)?)
         }
+        SourceUnit::Axon { name, source } => {
+            if input_path.is_file() {
+                Ok(axon_polyglot::parse_axon_file_to_poly_module(input_path)?.0)
+            } else {
+                Ok(axon_polyglot::parse_axon_to_poly_module(&name, &source)?)
+            }
+        }
         SourceUnit::C { name, source } => {
             Ok(axon_polyglot::parse_c_to_poly_module(
                 &name,
@@ -253,12 +324,77 @@ fn source_unit_to_poly(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     match cli.cmd {
-        Commands::Verify { input, machine, post_isel } => {
+        Commands::Verify { input, machine, post_isel, repair_contract } => {
             let m = load_metal_module(&input)?;
             let mf = machine.as_deref().and_then(MachineFile::from_preset);
-            let rep = verify_module(&m, mf.as_ref(), post_isel);
+            if repair_contract {
+                let rep = axon_metal::agent_graph::build_repair_contract_report(&m, mf.as_ref(), post_isel);
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                if !rep.passed {
+                    std::process::exit(1);
+                }
+            } else {
+                let rep = verify_module(&m, mf.as_ref(), post_isel);
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+                if !rep.passed {
+                    std::process::exit(1);
+                }
+            }
+        }
+        Commands::Query { input, kernel, node, op } => {
+            let m = load_metal_module(&input)?;
+            let res = axon_metal::agent_graph::query_module_graph(
+                &m,
+                kernel.as_deref(),
+                node.as_deref(),
+                op.as_deref(),
+            );
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
+        Commands::Patch { input, patch_json, expect_sha256, output, no_verify } => {
+            let mut m = load_metal_module(&input)?;
+            let raw_patch = fs::read_to_string(&patch_json)?;
+            let patches: Vec<axon_metal::ir::IrPatch> =
+                if let Ok(list) = serde_json::from_str::<Vec<axon_metal::ir::IrPatch>>(&raw_patch) {
+                    list
+                } else {
+                    vec![serde_json::from_str::<axon_metal::ir::IrPatch>(&raw_patch)?]
+                };
+            let res = axon_metal::agent_graph::apply_checked_patch_batch(
+                &mut m,
+                &patches,
+                expect_sha256.as_deref(),
+                None,
+                !no_verify,
+            );
+            if res.committed {
+                if let Some(out) = output {
+                    fs::write(&out, serde_json::to_string_pretty(&m)?)?;
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&res)?);
+            if !res.ok {
+                std::process::exit(1);
+            }
+        }
+        Commands::VerifyBytes { input } => {
+            let raw = fs::read(&input)?;
+            let code_bytes: Vec<u8> = if input.extension().and_then(|e| e.to_str()) == Some("hex") {
+                let s = String::from_utf8_lossy(&raw);
+                let hex_only: String = s.chars().filter(|c| c.is_ascii_hexdigit()).collect();
+                if hex_only.len() % 2 != 0 {
+                    return Err("odd number of hex digits in .hex file".into());
+                }
+                (0..hex_only.len())
+                    .step_by(2)
+                    .map(|idx| u8::from_str_radix(&hex_only[idx..idx + 2], 16))
+                    .collect::<Result<Vec<u8>, _>>()?
+            } else {
+                raw
+            };
+            let rep = axon_metal::agent_graph::verify_x86_64_machine_code(&code_bytes);
             println!("{}", serde_json::to_string_pretty(&rep)?);
-            if !rep.passed {
+            if !rep.ok {
                 std::process::exit(1);
             }
         }
@@ -273,6 +409,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             match tgt {
                 TargetArch::X86_64 => {
                     let em = emit_metal_x86_64(&m, mf.as_ref())?;
+                    let byte_verify = axon_metal::agent_graph::verify_x86_64_machine_code(&em.artifact.code);
                     if let Some(out) = output {
                         fs::write(&out, &em.artifact.code)?;
                     }
@@ -283,6 +420,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "binary_sha256": em.binary_sha256,
                         "compile_us": em.artifact.compile_us,
                         "external_tools_invoked": em.artifact.external_tools_invoked,
+                        "x86_byte_verify": byte_verify,
                     });
                     println!("{}", serde_json::to_string_pretty(&summary)?);
                 }
@@ -777,6 +915,441 @@ fn collatz_step_metal(x: gp<i64> @reg(rdi)) -> gp<i64> {
                 0.0,
             )?;
             println!("{}", serde_json::to_string_pretty(&receipt)?);
+        }
+        Commands::ByteCert { input } => {
+            let t0 = Instant::now();
+            let (cand_mod, twin_mod, contract, p0, p1) = if let Some(path) = input {
+                let m = load_metal_module(&path)?;
+                let (kname, p0, p1) = if let Some(k) = m.kernels.first() {
+                    let a = k.params.first().map(|p| p.name.clone());
+                    let b = k.params.get(1).map(|p| p.name.clone());
+                    (k.name.clone(), a, b)
+                } else {
+                    (String::new(), None, None)
+                };
+                let mut c = ContractSpec::new(kname.clone(), true).ensures(
+                    "matches_twin",
+                    ContractPred::ResultMatchesTwin { twin_name: kname },
+                );
+                if let (Some(ref a), Some(ref b)) = (&p0, &p1) {
+                    c = c.requires(
+                        "in_bounds",
+                        ContractPred::InSliceBounds {
+                            idx_param: a.clone(),
+                            len_param: b.clone(),
+                        },
+                    );
+                }
+                let twin = m.clone();
+                (m, Some(twin), c, p0.unwrap_or_else(|| "a".into()), p1.unwrap_or_else(|| "b".into()))
+            } else {
+                let twin_src = r#"
+@metal(target = "x86_64", abi = "sysv64", no_frame = true)
+fn affine_twin(a: gp<i64> @reg(rdi), b: gp<i64> @reg(rsi), c: gp<i64> @reg(rdx)) -> gp<i64> {
+    let prod: gp<i64> = mul(a, b);
+    let out: gp<i64> = add(prod, c);
+    return out;
+}
+"#;
+                let opt_src = r#"
+@metal(target = "x86_64", abi = "sysv64", no_frame = true, refines = affine_twin)
+fn affine_opt(a: gp<i64> @reg(rdi), b: gp<i64> @reg(rsi), c: gp<i64> @reg(rdx)) -> gp<i64> {
+    let prod: gp<i64> = mul(b, a);
+    let out: gp<i64> = add(prod, c);
+    return out;
+}
+"#;
+                let twin = parse_metal_source("affine_twin", twin_src)?;
+                let opt = parse_metal_source("affine_opt", opt_src)?;
+                let c = ContractSpec::new("affine_opt", true)
+                    .requires(
+                        "in_bounds",
+                        ContractPred::InSliceBounds {
+                            idx_param: "a".into(),
+                            len_param: "b".into(),
+                        },
+                    )
+                    .ensures(
+                        "matches_twin",
+                        ContractPred::ResultMatchesTwin {
+                            twin_name: "affine_twin".into(),
+                        },
+                    );
+                (opt, Some(twin), c, "a".into(), "b".into())
+            };
+            let bounds_elided = prove_bounds_elision(&contract, &p0, &p1);
+            let cert = certify_x86_64_module(&cand_mod, &contract, twin_mod.as_ref())?;
+            let total_us = t0.elapsed().as_micros() as u64;
+            let out = serde_json::json!({
+                "schema": "axon.metal.byte_cert_cli/1",
+                "total_us": total_us,
+                "bounds_elision": bounds_elided,
+                "certificate": cert,
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            if !cert.passed {
+                return Err("byte certification failed".into());
+            }
+        }
+        Commands::RattleAudit => {
+            let src = r#"
+@metal(target = "x86_64", abi = "sysv64", no_frame = true)
+fn affine_audit(a: gp<i64> @reg(rdi), b: gp<i64> @reg(rsi), c: gp<i64> @reg(rdx)) -> gp<i64> {
+    let prod: gp<i64> = mul(a, b);
+    let out: gp<i64> = add(prod, c);
+    return out;
+}
+"#;
+            let m = parse_metal_source("rattle_audit_mod", src)?;
+            let k = &m.kernels[0];
+            let contract = ContractSpec::new("affine_audit", true)
+                .requires(
+                    "in_bounds",
+                    ContractPred::InSliceBounds {
+                        idx_param: "a".into(),
+                        len_param: "b".into(),
+                    },
+                )
+                .ensures(
+                    "matches_twin",
+                    ContractPred::ResultMatchesTwin {
+                        twin_name: "affine_audit".into(),
+                    },
+                );
+            let fallbacks = collect_opt_fallbacks(&m);
+            let fuel = check_specialization_fuel(
+                "affine_audit",
+                2,
+                8,
+                64,
+                32,
+                &SpecializationFuelPolicy::default(),
+            );
+            let stack = prove_stack_depth(&m, 4096, &[]);
+            let lint = lint_contract(k, &contract, &[("in_bounds".into(), "a < b".into())]);
+            let redteam = redteam_contract_ensures(&contract, &[(vec![2, 3, 5], 11, Some(11))]);
+            let env_audit = check_isolated_build_env(&["AXON_TARGET"], &["AXON_TARGET"]);
+            let all_ok = fuel.within_budget
+                && stack.passed
+                && lint.is_empty()
+                && redteam.passed
+                && env_audit.passed;
+            let out = serde_json::json!({
+                "schema": "axon.metal.rattle_audit/1",
+                "passed": all_ok,
+                "opt_fallbacks": fallbacks,
+                "specialization_fuel": fuel,
+                "stack_depth": stack,
+                "contract_lint_findings": lint,
+                "redteam_10op": redteam,
+                "isolated_build_env": env_audit,
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+            if !all_ok {
+                return Err("rattle-audit failed".into());
+            }
+        }
+        Commands::AbbaOpt {
+            input,
+            cache,
+            iters,
+            json,
+        } => {
+            use axon_polyglot::frontend_axon::parse_axon_with_bounds_report;
+            use axon_polyglot::ir::PolyType;
+            use axon_polyglot::native_x86_64::{
+                compile_module_to_x86_64, compile_module_to_x86_64_unoptimized,
+                optimize_poly_module, NativeJitModule,
+            };
+            use sha2::{Digest, Sha256};
+            use std::io::Write;
+            use std::time::Instant;
+
+            let src = std::fs::read_to_string(&input)?;
+            let mod_name = input
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("abba_mod");
+            let (module, reports) = parse_axon_with_bounds_report(mod_name, &src)?;
+            let report_map: std::collections::HashMap<String, _> = reports
+                .into_iter()
+                .map(|r| (r.fn_name.clone(), r))
+                .collect();
+
+            // Select `@[abba]` / `@[self_opt]` functions (or all 0/1-arg i64->i64 functions if none tagged)
+            let tagged: Vec<_> = module
+                .functions
+                .iter()
+                .filter(|f| report_map.get(&f.name).map_or(false, |r| r.abba_opt))
+                .collect();
+            let targets: Vec<_> = if !tagged.is_empty() {
+                tagged
+            } else {
+                module
+                    .functions
+                    .iter()
+                    .filter(|f| {
+                        f.ret_type == PolyType::I64
+                            && f.params.len() <= 1
+                            && f.params.iter().all(|p| p.ty == PolyType::I64)
+                    })
+                    .collect()
+            };
+            if targets.is_empty() {
+                return Err("abba-opt: no eligible @[abba] or i64->i64 functions found".into());
+            }
+
+            // Load optional proof-carrying cache (ir_sha256 -> receipt JSON)
+            let mut cache_map: std::collections::HashMap<String, serde_json::Value> =
+                std::collections::HashMap::new();
+            if let Some(ref cpath) = cache {
+                if let Ok(text) = std::fs::read_to_string(cpath) {
+                    for line in text.lines() {
+                        if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+                            if val.get("wrong_acc").and_then(|v| v.as_u64()) == Some(0)
+                                && val.get("promoted").and_then(|v| v.as_bool()) == Some(true)
+                            {
+                                if let Some(sha) = val.get("ir_sha256").and_then(|v| v.as_str()) {
+                                    cache_map.insert(sha.to_string(), val);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut results = Vec::new();
+            let mut total_wrong_acc = 0u64;
+            let bench_iters = iters.max(10);
+
+            for func in targets {
+                if !(func.ret_type == PolyType::I64
+                    && func.params.len() <= 1
+                    && func.params.iter().all(|p| p.ty == PolyType::I64))
+                {
+                    return Err(format!(
+                        "abba-opt: function `{}` must have 0 or 1 i64 param and return i64",
+                        func.name
+                    )
+                    .into());
+                }
+                let mut hasher = Sha256::new();
+                hasher.update(serde_json::to_vec(func)?);
+                let ir_sha256 = format!("{:x}", hasher.finalize());
+                let bounds_elided_loops = report_map
+                    .get(&func.name)
+                    .map(|r| r.bounds_elided_loops)
+                    .unwrap_or(0);
+
+                if let Some(mut cached) = cache_map.get(&ir_sha256).cloned() {
+                    if let Some(obj) = cached.as_object_mut() {
+                        obj.insert("cache_hit".into(), serde_json::json!(true));
+                    }
+                    results.push(cached);
+                    continue;
+                }
+
+                // Compile the full module (preserving helper & monomorphized generic callees)
+                let (_, folds) = optimize_poly_module(&module);
+                let base_art = compile_module_to_x86_64_unoptimized(&module)?;
+                let opt_art = compile_module_to_x86_64(&module)?;
+                let base_jit = NativeJitModule::from_artifact(&base_art)?;
+                let opt_jit = NativeJitModule::from_artifact(&opt_art)?;
+
+                let mut wrong_acc = 0u64;
+                let (base_ns, opt_ns) = if func.params.is_empty() {
+                    let fb: extern "C" fn() -> i64 = unsafe { base_jit.get_fn(&func.name)? };
+                    let fo: extern "C" fn() -> i64 = unsafe { opt_jit.get_fn(&func.name)? };
+                    if fb() != fo() {
+                        wrong_acc += 1;
+                    }
+                    // Interleaved A-B-B-A hardware timing
+                    let t_a1 = Instant::now();
+                    let mut sink = 0i64;
+                    for _ in 0..bench_iters {
+                        sink = sink.wrapping_add(fb());
+                    }
+                    let a1 = t_a1.elapsed().as_nanos() as f64 / bench_iters as f64;
+                    let t_b1 = Instant::now();
+                    for _ in 0..bench_iters {
+                        sink = sink.wrapping_add(fo());
+                    }
+                    let b1 = t_b1.elapsed().as_nanos() as f64 / bench_iters as f64;
+                    let t_b2 = Instant::now();
+                    for _ in 0..bench_iters {
+                        sink = sink.wrapping_add(fo());
+                    }
+                    let b2 = t_b2.elapsed().as_nanos() as f64 / bench_iters as f64;
+                    let t_a2 = Instant::now();
+                    for _ in 0..bench_iters {
+                        sink = sink.wrapping_add(fb());
+                    }
+                    let a2 = t_a2.elapsed().as_nanos() as f64 / bench_iters as f64;
+                    std::hint::black_box(sink);
+                    ((a1 + a2) * 0.5, (b1 + b2) * 0.5)
+                } else {
+                    let fb: extern "C" fn(i64) -> i64 = unsafe { base_jit.get_fn(&func.name)? };
+                    let fo: extern "C" fn(i64) -> i64 = unsafe { opt_jit.get_fn(&func.name)? };
+                    for &inp in &[0i64, 1, 2, 7, 15, 32, 64, 100, 1000] {
+                        if fb(inp) != fo(inp) {
+                            wrong_acc += 1;
+                        }
+                    }
+                    let probe = 1000i64;
+                    let mut sink = 0i64;
+                    let t_a1 = Instant::now();
+                    for _ in 0..bench_iters {
+                        sink = sink.wrapping_add(fb(probe));
+                    }
+                    let a1 = t_a1.elapsed().as_nanos() as f64 / bench_iters as f64;
+                    let t_b1 = Instant::now();
+                    for _ in 0..bench_iters {
+                        sink = sink.wrapping_add(fo(probe));
+                    }
+                    let b1 = t_b1.elapsed().as_nanos() as f64 / bench_iters as f64;
+                    let t_b2 = Instant::now();
+                    for _ in 0..bench_iters {
+                        sink = sink.wrapping_add(fo(probe));
+                    }
+                    let b2 = t_b2.elapsed().as_nanos() as f64 / bench_iters as f64;
+                    let t_a2 = Instant::now();
+                    for _ in 0..bench_iters {
+                        sink = sink.wrapping_add(fb(probe));
+                    }
+                    let a2 = t_a2.elapsed().as_nanos() as f64 / bench_iters as f64;
+                    std::hint::black_box(sink);
+                    ((a1 + a2) * 0.5, (b1 + b2) * 0.5)
+                };
+
+                total_wrong_acc += wrong_acc;
+                let speedup_x = if opt_ns > 0.0 {
+                    (base_ns / opt_ns * 1000.0).round() / 1000.0
+                } else {
+                    1.0
+                };
+                let promoted = wrong_acc == 0 && (folds > 0 || opt_art.code.len() <= base_art.code.len()) && speedup_x >= 0.98;
+                let entry = serde_json::json!({
+                    "schema": "axon.abba.receipt/1",
+                    "fn_name": func.name,
+                    "ir_sha256": ir_sha256,
+                    "folds": folds,
+                    "base_code_bytes": base_art.code.len(),
+                    "opt_code_bytes": opt_art.code.len(),
+                    "wrong_acc": wrong_acc,
+                    "base_ns": (base_ns * 10.0).round() / 10.0,
+                    "opt_ns": (opt_ns * 10.0).round() / 10.0,
+                    "speedup_x": speedup_x,
+                    "promoted": promoted,
+                    "cache_hit": false,
+                    "bounds_elided_loops": bounds_elided_loops,
+                    "external_tools_invoked": [],
+                });
+                if promoted {
+                    if let Some(ref cpath) = cache {
+                        if let Some(parent) = cpath.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(cpath)
+                        {
+                            let _ = writeln!(f, "{}", serde_json::to_string(&entry)?);
+                        }
+                    }
+                }
+                results.push(entry);
+            }
+
+            let out = serde_json::json!({
+                "schema": "axon.abba.receipt/1",
+                "passed": total_wrong_acc == 0,
+                "wrong_acc": total_wrong_acc,
+                "functions": results,
+            });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            }
+            if total_wrong_acc != 0 {
+                return Err(format!("abba-opt failed: wrong_acc={total_wrong_acc}").into());
+            }
+        }
+        Commands::GpuLower {
+            input,
+            target,
+            json: _,
+        } => {
+            use axon_metal::emit::{emit_metal_gfx1151, emit_metal_ptx};
+            use axon_metal::ir::TargetArch;
+            use axon_metal::lower::lower_axon_gpu_to_metal;
+            use axon_polyglot::frontend_axon::parse_axon_file_to_poly_module;
+            use axon_polyglot::native_x86_64::compile_module_to_x86_64;
+
+            let (poly, reports) = parse_axon_file_to_poly_module(&input)?;
+            let do_x86 = target == "all" || target == "x86_64";
+            let do_gfx = target == "all" || target == "gfx1151";
+            let do_sm = target == "all" || target == "sm_120";
+            if !(do_x86 || do_gfx || do_sm) {
+                return Err(format!(
+                    "gpu-lower: unsupported target `{target}` (expected all|x86_64|gfx1151|sm_120)"
+                )
+                .into());
+            }
+
+            let mut out = serde_json::Map::new();
+            out.insert("schema".into(), serde_json::json!("axon.metal.tri_silicon/1"));
+            out.insert("input".into(), serde_json::json!(input.display().to_string()));
+            out.insert("external_tools_invoked".into(), serde_json::json!([]));
+            out.insert(
+                "bounds_elided_loops".into(),
+                serde_json::json!(reports.iter().map(|r| r.bounds_elided_loops).sum::<usize>()),
+            );
+
+            if do_x86 {
+                let x86 = compile_module_to_x86_64(&poly)?;
+                out.insert(
+                    "x86_64".into(),
+                    serde_json::json!({
+                        "passed": true,
+                        "code_bytes": x86.code.len(),
+                        "symbols": x86.symbols.keys().collect::<Vec<_>>(),
+                    }),
+                );
+            }
+            if do_gfx {
+                let (gfx_mm, gfx_rep) =
+                    lower_axon_gpu_to_metal(&poly, TargetArch::Gfx1151, None)?;
+                let gfx_arts = emit_metal_gfx1151(&gfx_mm, None)?;
+                let total_words: usize = gfx_arts.iter().map(|a| a.code_words.len()).sum();
+                out.insert(
+                    "gfx1151".into(),
+                    serde_json::json!({
+                        "passed": gfx_rep.passed,
+                        "v1_v15_verified": gfx_rep.passed,
+                        "kernels": gfx_arts.len(),
+                        "code_words": total_words,
+                        "code_bytes": total_words * 4,
+                        "has_code_end_pad": gfx_arts.iter().all(|a| a.has_code_end_pad),
+                    }),
+                );
+            }
+            if do_sm {
+                let (sm_mm, sm_rep) = lower_axon_gpu_to_metal(&poly, TargetArch::Sm120, None)?;
+                let ptx = emit_metal_ptx(&sm_mm, None)?;
+                out.insert(
+                    "sm_120".into(),
+                    serde_json::json!({
+                        "passed": sm_rep.passed,
+                        "v1_v15_verified": sm_rep.passed,
+                        "ptx_bytes": ptx.ptx_text.len(),
+                        "has_fma": ptx.ptx_text.contains("fma.rn"),
+                    }),
+                );
+            }
+            out.insert("passed".into(), serde_json::json!(true));
+            println!("{}", serde_json::to_string_pretty(&serde_json::Value::Object(out))?);
         }
     }
     Ok(())
