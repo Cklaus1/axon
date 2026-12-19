@@ -7,7 +7,7 @@
 //!     Judge-First triage (`O1` falsifier + `P-I11` vacuity + `amdb` retrieval FIRST) followed
 //!     by 4 orthogonal proof perspectives over O(1)-forked `GoalStateId`s.
 
-use crate::ast_math::{Conjecture, MathPred};
+use crate::ast_math::{Conjecture, MathExpr, MathPred};
 use crate::domains::statement_sha256;
 use crate::oracle_falsify::{falsify_conjecture, FalsifyBudget, FalsifyOutcome};
 use crate::tactics::{check_hypotheses_vacuous, run_tactic, ProofFixHint, TacticKind};
@@ -43,7 +43,7 @@ impl SearchPerspective {
                 TacticKind::NormNum,
                 TacticKind::Simp,
             ],
-            SearchPerspective::AlgebraicRing => &[TacticKind::Ring],
+            SearchPerspective::AlgebraicRing => &[TacticKind::Ring, TacticKind::FieldSimp],
             SearchPerspective::InequalitySos => &[
                 TacticKind::Positivity,
                 TacticKind::Linarith,
@@ -258,7 +258,7 @@ impl ProofSession {
             };
         }
 
-        // Stage 3: Macro-Blueprint Decomposition + MPS-Prover 4-Perspective Branching over O(1) GoalStateIds!
+        // Stage 3: Macro-Blueprint Decomposition + `abs(u)` Case Splitting + MPS-Prover 5-Perspective Branching!
         let subgoals = decompose_blueprint(conj);
         let perspectives = order_perspectives_for_goal(&conj.goal);
 
@@ -296,6 +296,18 @@ impl ProofSession {
                     break;
                 } else if first_failed_persp.is_none() {
                     first_failed_persp = Some((sg_idx, persp.label().to_string()));
+                }
+            }
+            // Piecewise `abs(u)` case split (`u >= 0` and `u <= 0`) when direct perspectives didn't close!
+            if !solved {
+                if let Some((script_abs, detail_abs, rcpt_abs)) = try_prove_by_abs_split(sg, &perspectives, 2) {
+                    scripts.push(script_abs);
+                    methods.push(format!("[MPS:AbsCaseSplit] {detail_abs}"));
+                    winning_persp = Some(SearchPerspective::InequalitySos);
+                    if rcpt_abs.is_some() {
+                        last_receipt = rcpt_abs;
+                    }
+                    solved = true;
                 }
             }
             if !solved {
@@ -455,4 +467,68 @@ fn decompose_blueprint(conj: &Conjecture) -> Vec<Conjecture> {
         }
         _ => vec![conj.clone()],
     }
+}
+
+/// Piecewise `abs(u)` case split (`u >= 0` -> `u`, `u <= 0` -> `-u`) up to `depth`.
+/// Soundness: outer conjecture already passed `P-I11` non-vacuity; an impossible branch
+/// (`check_hypotheses_vacuous(branch) == true`) is legitimately discharged by `ex falso`.
+fn try_prove_by_abs_split(
+    conj: &Conjecture,
+    perspectives: &[SearchPerspective; 5],
+    depth: usize,
+) -> Option<(String, String, Option<CertCheckReceipt>)> {
+    if depth == 0 {
+        return None;
+    }
+    let inner = conj
+        .goal
+        .find_first_abs()
+        .or_else(|| conj.hypotheses.iter().find_map(|h| h.find_first_abs()))?;
+    let abs_node = MathExpr::Abs(Box::new(inner.clone()));
+
+    let mut pos_branch = conj.clone();
+    pos_branch.hypotheses = pos_branch
+        .hypotheses
+        .iter()
+        .map(|h| h.replace_subexpr(&abs_node, &inner))
+        .collect();
+    pos_branch.hypotheses.push(MathPred::Ge(inner.clone(), MathExpr::IntLit(0)));
+    pos_branch.goal = pos_branch.goal.replace_subexpr(&abs_node, &inner);
+
+    let neg_inner = MathExpr::neg(inner.clone());
+    let mut neg_branch = conj.clone();
+    neg_branch.hypotheses = neg_branch
+        .hypotheses
+        .iter()
+        .map(|h| h.replace_subexpr(&abs_node, &neg_inner))
+        .collect();
+    neg_branch.hypotheses.push(MathPred::Le(inner.clone(), MathExpr::IntLit(0)));
+    neg_branch.goal = neg_branch.goal.replace_subexpr(&abs_node, &neg_inner);
+
+    let r_pos = prove_branch_or_vacuous(&pos_branch, perspectives, depth - 1)?;
+    let r_neg = prove_branch_or_vacuous(&neg_branch, perspectives, depth - 1)?;
+    Some((
+        format!("by cases le_total 0 ({}) <;> [({}), ({})]", inner.format_lean(), r_pos.0, r_neg.0),
+        format!("abs_split({}): pos=[{}] | neg=[{}]", inner.format_lean(), r_pos.1, r_neg.1),
+        r_pos.2.or(r_neg.2),
+    ))
+}
+
+fn prove_branch_or_vacuous(
+    branch: &Conjecture,
+    perspectives: &[SearchPerspective; 5],
+    depth: usize,
+) -> Option<(String, String, Option<CertCheckReceipt>)> {
+    if check_hypotheses_vacuous(branch) {
+        return Some(("by linarith".into(), "impossible abs branch eliminated".into(), None));
+    }
+    for &persp in perspectives {
+        for &tac in persp.tactics() {
+            let out = run_tactic(branch, tac);
+            if out.proved {
+                return Some((out.lean4_tactic_script, out.detail, out.cert_receipt));
+            }
+        }
+    }
+    try_prove_by_abs_split(branch, perspectives, depth)
 }

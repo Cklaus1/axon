@@ -111,31 +111,44 @@ fn hyps_satisfied(conj: &Conjecture, env: &BTreeMap<String, f64>) -> bool {
     true
 }
 
-fn confirm_exact_counterexample(conj: &Conjecture, env: &BTreeMap<String, f64>) -> Option<BTreeMap<String, String>> {
+enum ExactCheck {
+    ConfirmedFalse(BTreeMap<String, String>),
+    ConfirmedTrue,
+    Inconclusive,
+}
+
+fn confirm_exact_counterexample(conj: &Conjecture, env: &BTreeMap<String, f64>) -> ExactCheck {
     // Snap each variable to exact rational `round(v * 1000) / 1000` (or exact integer for Nat/Int).
     let mut exact_env = BTreeMap::new();
     let mut pretty = BTreeMap::new();
     for (name, dom) in &conj.vars {
-        let val = *env.get(name)?;
+        let Some(&val) = env.get(name) else {
+            return ExactCheck::Inconclusive;
+        };
         let r = match dom {
             VarDomain::Nat | VarDomain::Int | VarDomain::BitVec64 => BigRat::from_i64(val.round() as i64),
             _ => {
                 let scaled = (val * 1000.0).round() as i64;
-                BigRat::from_frac(scaled, 1000).ok()?
+                match BigRat::from_frac(scaled, 1000) {
+                    Ok(v) => v,
+                    Err(_) => return ExactCheck::Inconclusive,
+                }
             }
         };
         pretty.insert(name.clone(), r.to_string());
         exact_env.insert(name.clone(), r);
     }
     for h in &conj.hypotheses {
-        if !h.eval_exact(&exact_env)? {
-            return None;
+        match h.eval_exact(&exact_env) {
+            Some(true) => {}
+            Some(false) => return ExactCheck::ConfirmedTrue,
+            None => return ExactCheck::Inconclusive,
         }
     }
-    if !conj.goal.eval_exact(&exact_env)? {
-        Some(pretty)
-    } else {
-        None
+    match conj.goal.eval_exact(&exact_env) {
+        Some(false) => ExactCheck::ConfirmedFalse(pretty),
+        Some(true) => ExactCheck::ConfirmedTrue,
+        None => ExactCheck::Inconclusive,
     }
 }
 
@@ -154,16 +167,31 @@ pub fn falsify_conjecture(conj: &Conjecture, budget: &FalsifyBudget) -> FalsifyO
             valid_samples = 1;
             let m = conj.goal.margin_f64(&empty).unwrap_or(0.0);
             if m < -1e-9 {
-                let exact = confirm_exact_counterexample(conj, &empty);
-                return FalsifyOutcome {
-                    disproved: true,
-                    exact_confirmed: exact.is_some(),
-                    counterexample: exact.or(Some(BTreeMap::new())),
-                    violation_margin: m,
-                    valid_samples_checked: 1,
-                    tight_points: vec![],
-                    wall_us: t0.elapsed().as_micros() as u64,
-                };
+                match confirm_exact_counterexample(conj, &empty) {
+                    ExactCheck::ConfirmedFalse(ce) => {
+                        return FalsifyOutcome {
+                            disproved: true,
+                            exact_confirmed: true,
+                            counterexample: Some(ce),
+                            violation_margin: m,
+                            valid_samples_checked: 1,
+                            tight_points: vec![],
+                            wall_us: t0.elapsed().as_micros() as u64,
+                        };
+                    }
+                    ExactCheck::ConfirmedTrue => {}
+                    ExactCheck::Inconclusive => {
+                        return FalsifyOutcome {
+                            disproved: true,
+                            exact_confirmed: false,
+                            counterexample: Some(BTreeMap::new()),
+                            violation_margin: m,
+                            valid_samples_checked: 1,
+                            tight_points: vec![],
+                            wall_us: t0.elapsed().as_micros() as u64,
+                        };
+                    }
+                }
             }
         }
         return FalsifyOutcome {
@@ -184,19 +212,37 @@ pub fn falsify_conjecture(conj: &Conjecture, budget: &FalsifyBudget) -> FalsifyO
         let m = conj.goal.margin_f64(env)?;
         valid_samples += 1;
         if m < -1e-7 {
-            let exact = confirm_exact_counterexample(conj, env);
-            let ce = exact.clone().unwrap_or_else(|| {
-                env.iter().map(|(k, v)| (k.clone(), format!("{v:.6}"))).collect()
-            });
-            return Some(FalsifyOutcome {
-                disproved: true,
-                exact_confirmed: exact.is_some(),
-                counterexample: Some(ce),
-                violation_margin: m,
-                valid_samples_checked: valid_samples,
-                tight_points: vec![],
-                wall_us: t0.elapsed().as_micros() as u64,
-            });
+            match confirm_exact_counterexample(conj, env) {
+                ExactCheck::ConfirmedFalse(ce) => {
+                    return Some(FalsifyOutcome {
+                        disproved: true,
+                        exact_confirmed: true,
+                        counterexample: Some(ce),
+                        violation_margin: m,
+                        valid_samples_checked: valid_samples,
+                        tight_points: vec![],
+                        wall_us: t0.elapsed().as_micros() as u64,
+                    });
+                }
+                ExactCheck::ConfirmedTrue => {
+                    // Float mirage rejected by exact BigRat evaluation!
+                    return None;
+                }
+                ExactCheck::Inconclusive => {
+                    if m < -1e-4 {
+                        let ce = env.iter().map(|(k, v)| (k.clone(), format!("{v:.6}"))).collect();
+                        return Some(FalsifyOutcome {
+                            disproved: true,
+                            exact_confirmed: false,
+                            counterexample: Some(ce),
+                            violation_margin: m,
+                            valid_samples_checked: valid_samples,
+                            tight_points: vec![],
+                            wall_us: t0.elapsed().as_micros() as u64,
+                        });
+                    }
+                }
+            }
         }
         if m < best_margin {
             best_margin = m;
@@ -266,19 +312,36 @@ pub fn falsify_conjecture(conj: &Conjecture, budget: &FalsifyBudget) -> FalsifyO
                     if hyps_satisfied(conj, &cur) {
                         if let Some(m) = conj.goal.margin_f64(&cur) {
                             if m < -1e-7 {
-                                let exact = confirm_exact_counterexample(conj, &cur);
-                                let ce = exact.clone().unwrap_or_else(|| {
-                                    cur.iter().map(|(k, v)| (k.clone(), format!("{v:.6}"))).collect()
-                                });
-                                return FalsifyOutcome {
-                                    disproved: true,
-                                    exact_confirmed: exact.is_some(),
-                                    counterexample: Some(ce),
-                                    violation_margin: m,
-                                    valid_samples_checked: valid_samples,
-                                    tight_points: vec![],
-                                    wall_us: t0.elapsed().as_micros() as u64,
-                                };
+                                match confirm_exact_counterexample(conj, &cur) {
+                                    ExactCheck::ConfirmedFalse(ce) => {
+                                        return FalsifyOutcome {
+                                            disproved: true,
+                                            exact_confirmed: true,
+                                            counterexample: Some(ce),
+                                            violation_margin: m,
+                                            valid_samples_checked: valid_samples,
+                                            tight_points: vec![],
+                                            wall_us: t0.elapsed().as_micros() as u64,
+                                        };
+                                    }
+                                    ExactCheck::ConfirmedTrue => {}
+                                    ExactCheck::Inconclusive if m < -1e-4 => {
+                                        let ce = cur
+                                            .iter()
+                                            .map(|(k, v)| (k.clone(), format!("{v:.6}")))
+                                            .collect();
+                                        return FalsifyOutcome {
+                                            disproved: true,
+                                            exact_confirmed: false,
+                                            counterexample: Some(ce),
+                                            violation_margin: m,
+                                            valid_samples_checked: valid_samples,
+                                            tight_points: vec![],
+                                            wall_us: t0.elapsed().as_micros() as u64,
+                                        };
+                                    }
+                                    ExactCheck::Inconclusive => {}
+                                }
                             }
                             if m < best_margin - 1e-10 {
                                 best_margin = m;

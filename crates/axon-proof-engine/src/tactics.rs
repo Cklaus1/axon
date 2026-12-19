@@ -7,7 +7,8 @@ use crate::ast_math::{Conjecture, MathExpr, MathPred, VarDomain};
 use crate::oracle_analysis::prove_interval_inequality;
 use crate::oracle_cas::prove_poly_ideal;
 use crate::oracle_number::{
-    prove_bounded_nat_decide, prove_diophantine_mod_obstruction, try_equality_subst_and_simplify,
+    prove_bounded_nat_decide, prove_diophantine_mod_obstruction, prove_field_simp_or_linear_elim,
+    prove_periodic_mod_induction, try_equality_subst_and_simplify,
 };
 use crate::oracle_sat::{solve_cnf_certified, SatOutcome};
 use crate::oracle_sos::prove_sos_or_farkas;
@@ -402,6 +403,17 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
                         fix_hints: vec![],
                     };
                 }
+                let ind = prove_periodic_mod_induction(conj);
+                if ind.proved {
+                    return TacticOutcome {
+                        proved: true,
+                        tactic_used: TacticKind::Induction,
+                        lean4_tactic_script: "by induction n -- O6e periodic modular induction".into(),
+                        cert_receipt: ind.receipt,
+                        detail: format!("verified by {} ({})", ind.method, ind.witness.unwrap_or_default()),
+                        fix_hints: vec![],
+                    };
+                }
             }
             if let Some(target) = conj.goal.to_nonneg_poly(&var_idx) {
                 let hyps = collect_nonneg_hyps(conj, &var_idx);
@@ -471,7 +483,22 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
                 fix_hints: vec![],
             }
         }
-        TacticKind::Intro | TacticKind::Induction | TacticKind::FieldSimp => TacticOutcome {
+        TacticKind::FieldSimp => {
+            let fs = prove_field_simp_or_linear_elim(conj);
+            TacticOutcome {
+                proved: fs.proved,
+                tactic_used: TacticKind::FieldSimp,
+                lean4_tactic_script: "by field_simp; linarith".into(),
+                cert_receipt: fs.receipt,
+                detail: if fs.proved {
+                    format!("verified by {} ({})", fs.method, fs.witness.unwrap_or_default())
+                } else {
+                    "field_simp / linear elimination did not close goal".into()
+                },
+                fix_hints: vec![],
+            }
+        }
+        TacticKind::Intro | TacticKind::Induction => TacticOutcome {
             proved: false,
             tactic_used: tactic,
             lean4_tactic_script: format!("by {tactic:?}").to_lowercase(),

@@ -23,6 +23,7 @@ import subprocess
 import tempfile
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -70,27 +71,36 @@ def query_local_llm_for_cut_lemmas(
     item: dict[str, Any],
     policy: dict[str, Any],
     timeout_s: float = 12.0,
+    reflexion_feedback: str | None = None,
+    endpoint_offset: int = 0,
 ) -> tuple[list[str], str]:
-    """Ask local GPU1/GPU0 LLM for 1-3 intermediate algebraic/analytic cut lemmas."""
+    """Ask local GPU1/GPU0 LLM for 1-3 intermediate algebraic/analytic cut lemmas (supports O1 Reflexion!)."""
     domain = item.get("domain", "frontier_math")
     domain_hints = policy.get("domain_hints", {}).get(domain, "")
     sys_msg = (
         "You are an expert formal math cut-lemma proposer for Axon Proof Engine. "
         "Given variables, hypotheses, and a target goal, output ONLY a JSON array of 1 to 3 "
-        "short intermediate predicate strings using ASCII math operators (+, -, *, /, ^, %, ==, !=, <=, >=, <, >, exp(), ln(), sqrt()). "
+        "short intermediate predicate strings using ASCII math operators (+, -, *, /, ^, %, ==, !=, <=, >=, <, >, abs(), exp(), ln(), sqrt()). "
         "Each candidate lemma L should be provable from the hypotheses and make the target goal easier to prove. "
         "No prose, no markdown fences, ONLY the JSON array."
     )
-    user_msg = json.dumps(
-        {
-            "vars": item.get("vars", []),
-            "hypotheses": item.get("hypotheses", []),
-            "goal": item.get("goal", ""),
-            "policy_hint": domain_hints,
-        }
-    )
+    user_payload: dict[str, Any] = {
+        "vars": item.get("vars", []),
+        "hypotheses": item.get("hypotheses", []),
+        "goal": item.get("goal", ""),
+        "policy_hint": domain_hints,
+    }
+    if reflexion_feedback:
+        user_payload["previous_attempt_counterexample_feedback"] = reflexion_feedback
+    user_msg = json.dumps(user_payload)
 
-    for url, model in DEFAULT_ENDPOINTS:
+    # Rotate across dual GPU1 lanes (:18307, :18308) then GPU0 (:18309) for balanced throughput!
+    ordered = (
+        list(DEFAULT_ENDPOINTS[endpoint_offset % 2 : 2])
+        + list(DEFAULT_ENDPOINTS[: endpoint_offset % 2])
+        + list(DEFAULT_ENDPOINTS[2:])
+    )
+    for url, model in ordered:
         payload = json.dumps(
             {
                 "model": model,
@@ -200,70 +210,126 @@ def verify_cut_lemma_pair(
     }
 
 
-def run_neural_symbolic_pass(
-    unsolved_items: list[dict[str, Any]],
-    amdb_path: Path = DEFAULT_AMDB,
-    policy_path: Path = DEFAULT_POLICY_PATH,
-    max_queries: int = 3,
+def _solve_one_neural_item(
+    idx: int,
+    item: dict[str, Any],
+    policy: dict[str, Any],
+    bin_path: Path,
+    amdb_path: Path,
+    ts_et: str,
     proposer_fn: Any = None,
 ) -> dict[str, Any]:
-    bin_path = find_axon_proof_bin()
-    policy = load_policy_router(policy_path)
-    ts_et = datetime.now(ET_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
-
-    proved_records: list[dict[str, Any]] = []
+    """Run up to 2 rounds (initial + O1-counterexample Reflexion) for a single unsolved goal."""
     falsified_lemmas: list[dict[str, Any]] = []
     cliff_prms: list[dict[str, Any]] = []
-    queried = 0
     backend_used = "none"
+    reflexion_feedback: str | None = None
 
-    for item in unsolved_items[:max_queries]:
-        queried += 1
+    for round_idx in range(2):
         if proposer_fn is not None:
-            lemmas, backend = proposer_fn(item, policy)
+            try:
+                lemmas, backend = proposer_fn(item, policy, reflexion_feedback)
+            except TypeError:
+                lemmas, backend = proposer_fn(item, policy)
         else:
-            lemmas, backend = query_local_llm_for_cut_lemmas(item, policy)
+            lemmas, backend = query_local_llm_for_cut_lemmas(
+                item, policy, reflexion_feedback=reflexion_feedback, endpoint_offset=idx + round_idx
+            )
         if backend != "none_available":
             backend_used = backend
+        if not lemmas:
+            break
+
+        round_feedback_parts: list[str] = []
         for cut in lemmas:
             ver = verify_cut_lemma_pair(item, cut, bin_path, amdb_path)
             if ver.get("proved"):
-                proved_records.append(
-                    {
+                return {
+                    "backend": backend_used,
+                    "proved_record": {
                         "id": f"neural_sym.{item['name']}",
                         "domain": item.get("domain", "frontier_math"),
                         "kind": "THEOREM_PROVED",
                         "statement": item["goal"],
                         "statement_sha256": hashlib.sha256(item["goal"].encode()).hexdigest(),
-                        "interestingness_score": 0.92,
-                        "method": f"O_neural({backend}) cut[{cut}] -> Layer0 Verified",
+                        "interestingness_score": 0.94,
+                        "method": f"O_neural({backend}, r{round_idx + 1}) cut[{cut}] -> Layer0 Verified",
                         "layer0_verified": True,
                         "non_trivial": True,
                         "cert_digest": ver["cert_digest"],
                         "witness": f"cut_lemma={cut}",
                         "ts_et": ts_et,
-                    }
-                )
-                break
+                    },
+                    "falsified_lemmas": falsified_lemmas,
+                    "cliff_prms": cliff_prms,
+                }
             elif ver.get("step1_disproved"):
+                ce = ver.get("step1_witness")
+                round_feedback_parts.append(f"Rejected lemma `{cut}`: false at counterexample {ce}.")
                 falsified_lemmas.append(
                     {
                         "schema": "axon.math.negative_only_rlvr/1",
                         "paper_ref": "arXiv:2611.17287",
                         "domain": item.get("domain", "frontier_math"),
-                        "id": f"neural_bad_cut.{item['name']}",
+                        "id": f"neural_bad_cut.{item['name']}.r{round_idx + 1}",
                         "falsified_statement": cut,
-                        "exact_counterexample": ver.get("step1_witness"),
+                        "exact_counterexample": ce,
                         "reward": -1.0,
                         "taint": "verified_o1_counterexample",
                         "ts_et": ts_et,
                     }
                 )
                 cliff_prms.extend(ver.get("cliff_prms", []))
+            else:
+                round_feedback_parts.append(f"Lemma `{cut}` did not close both cut steps; try a simpler algebraic relation.")
+
+        if not round_feedback_parts:
+            break
+        reflexion_feedback = " ".join(round_feedback_parts[:2])
 
     return {
-        "schema": "axon.math.neural_symbolic_pass/1",
-        "queried": queried,
+        "backend": backend_used,
+        "proved_record": None,
+        "falsified_lemmas": falsified_lemmas,
+        "cliff_prms": cliff_prms,
+    }
+
+
+def run_neural_symbolic_pass(
+    unsolved_items: list[dict[str, Any]],
+    amdb_path: Path = DEFAULT_AMDB,
+    policy_path: Path = DEFAULT_POLICY_PATH,
+    max_queries: int = 4,
+    proposer_fn: Any = None,
+) -> dict[str, Any]:
+    bin_path = find_axon_proof_bin()
+    policy = load_policy_router(policy_path)
+    ts_et = datetime.now(ET_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+    batch = unsolved_items[:max_queries]
+    proved_records: list[dict[str, Any]] = []
+    falsified_lemmas: list[dict[str, Any]] = []
+    cliff_prms: list[dict[str, Any]] = []
+    backend_used = "none"
+
+    workers = 1 if proposer_fn is not None else min(2, max(1, len(batch)))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        futs = [
+            ex.submit(_solve_one_neural_item, i, it, policy, bin_path, amdb_path, ts_et, proposer_fn)
+            for i, it in enumerate(batch)
+        ]
+        for fut in futs:
+            res = fut.result()
+            if res["backend"] != "none":
+                backend_used = res["backend"]
+            if res["proved_record"] is not None:
+                proved_records.append(res["proved_record"])
+            falsified_lemmas.extend(res["falsified_lemmas"])
+            cliff_prms.extend(res["cliff_prms"])
+
+    return {
+        "schema": "axon.math.neural_symbolic_pass/2",
+        "queried": len(batch),
         "backend": backend_used,
         "proved_count": len(proved_records),
         "falsified_cut_count": len(falsified_lemmas),

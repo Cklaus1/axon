@@ -168,11 +168,11 @@ impl Interval {
     }
 
     pub fn cos(self) -> Option<Self> {
-        let shifted = Self::new(
-            self.lo + std::f64::consts::FRAC_PI_2,
-            self.hi + std::f64::consts::FRAC_PI_2,
+        let half_pi = Self::new(
+            widen_down(std::f64::consts::FRAC_PI_2),
+            widen_up(std::f64::consts::FRAC_PI_2),
         )?;
-        shifted.sin()
+        self.add(half_pi)?.sin()
     }
 }
 
@@ -212,7 +212,14 @@ pub fn eval_interval(expr: &MathExpr, env: &BTreeMap<String, Interval>) -> Optio
             }
             Some(acc)
         }
-        MathExpr::Mod(_, _) => None,
+        MathExpr::Mod(_, _)
+        | MathExpr::PowExpr(_, _)
+        | MathExpr::ProdRange { .. }
+        | MathExpr::Gcd(_, _)
+        | MathExpr::Lcm(_, _)
+        | MathExpr::Fact(_)
+        | MathExpr::Choose(_, _)
+        | MathExpr::Floor(_) => None,
     }
 }
 

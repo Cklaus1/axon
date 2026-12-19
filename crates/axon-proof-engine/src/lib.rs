@@ -31,8 +31,8 @@ pub use oracle_cas::{
 };
 pub use oracle_falsify::{falsify_conjecture, FalsifyBudget, FalsifyOutcome};
 pub use oracle_number::{
-    prove_bounded_nat_decide, prove_diophantine_mod_obstruction, try_equality_subst_and_simplify,
-    NumberProofResult,
+    prove_bounded_nat_decide, prove_diophantine_mod_obstruction, prove_field_simp_or_linear_elim,
+    prove_periodic_mod_induction, try_equality_subst_and_simplify, NumberProofResult,
 };
 pub use oracle_sat::{
     encode_pigeonhole, encode_ramsey_r33, encode_sbox4_differential, encode_sbox5_differential,
@@ -398,6 +398,123 @@ mod tests {
         let imp = axon_proof_db::import_motemath_modules_jsonl(&mut db, sample, "motemath", 100);
         assert_eq!(imp.imported, 2);
         assert_eq!(imp.total_amdb_decls, before + 2);
+    }
+
+    #[test]
+    fn wave3_field_simp_modexp_induction_abs_and_amdb_preserve() {
+        let mut sess = ProofSession::new(build_core_mathdb());
+
+        // 1. Fast modular exponentiation: 5 ^ 999999 % 7 == 6 (MiniF2F mathd_numbertheory_328)!
+        let modexp = Conjecture {
+            name: "mathd_numbertheory_328".into(),
+            domain: "frontier_math".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred("5 ^ 999999 % 7 == 6").unwrap(),
+            description: "big modexp".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&modexp, &FalsifyBudget::default()).verdict, SearchVerdict::Proved);
+
+        // 2. T12 FieldSimp + O6d linear elimination: 2*x == 5*y, 7*y == 10*z, x != 0 |- z / x == 7 / 25!
+        let ratio = Conjecture {
+            name: "mathd_algebra_33".into(),
+            domain: "frontier_math".into(),
+            vars: vec![
+                ("x".into(), VarDomain::Real),
+                ("y".into(), VarDomain::Real),
+                ("z".into(), VarDomain::Real),
+            ],
+            hypotheses: vec![
+                parse_pred("x != 0").unwrap(),
+                parse_pred("2 * x == 5 * y").unwrap(),
+                parse_pred("7 * y == 10 * z").unwrap(),
+            ],
+            goal: parse_pred("z / x == 7 / 25").unwrap(),
+            description: "MiniF2F mathd_algebra_33".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&ratio, &FalsifyBudget::default()).verdict, SearchVerdict::Proved);
+
+        // 3. T12 FieldSimp nested continued fraction: amc12b_2021_p3!
+        let cfrac = Conjecture {
+            name: "amc12b_2021_p3".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("x".into(), VarDomain::Real)],
+            hypotheses: vec![parse_pred("2 + 1 / (1 + 1 / (2 + 2 / (3 + x))) == 144 / 53").unwrap()],
+            goal: parse_pred("x == 3 / 4").unwrap(),
+            description: "MiniF2F amc12b_2021_p3".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&cfrac, &FalsifyBudget::default()).verdict, SearchVerdict::Proved);
+
+        // 4. O6e Periodic Modular Induction on Nat: (4 ^ (n + 1) + 20) % 12 == 0!
+        let ind = Conjecture {
+            name: "induction_12dvd4expnp1p20".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("n".into(), VarDomain::Nat)],
+            hypotheses: vec![],
+            goal: parse_pred("(4 ^ (n + 1) + 20) % 12 == 0").unwrap(),
+            description: "MiniF2F induction_12dvd4expnp1p20".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&ind, &FalsifyBudget::default()).verdict, SearchVerdict::Proved);
+
+        // Adversarial soundness checks on O6e: `(4^(n+1)+20) % 12 == 12` and `n % 5 == n` MUST NOT be proved!
+        let ind_bad1 = Conjecture {
+            name: "ind_bad_eq12".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("n".into(), VarDomain::Nat)],
+            hypotheses: vec![],
+            goal: parse_pred("(4 ^ (n + 1) + 20) % 12 == 12").unwrap(),
+            description: "false mod equality".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&ind_bad1, &FalsifyBudget::default()).verdict, SearchVerdict::Proved);
+        let ind_bad2 = Conjecture {
+            name: "ind_bad_nmod5".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("n".into(), VarDomain::Nat)],
+            hypotheses: vec![],
+            goal: parse_pred("n % 5 == n").unwrap(),
+            description: "false n%5==n".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&ind_bad2, &FalsifyBudget::default()).verdict, SearchVerdict::Proved);
+
+        // 5. Piecewise `abs(u)` case-splitting!
+        let abs_pos = Conjecture {
+            name: "abs_nonneg".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("x".into(), VarDomain::Real)],
+            hypotheses: vec![],
+            goal: parse_pred("abs(x) >= 0").unwrap(),
+            description: "abs >= 0".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&abs_pos, &FalsifyBudget::default()).verdict, SearchVerdict::Proved);
+
+        let abs_eq = Conjecture {
+            name: "abs_case_elim".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("x".into(), VarDomain::Real)],
+            hypotheses: vec![
+                parse_pred("abs(x - 3) == 5").unwrap(),
+                parse_pred("x >= 3").unwrap(),
+            ],
+            goal: parse_pred("x == 8").unwrap(),
+            description: "abs split with branch elimination".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&abs_eq, &FalsifyBudget::default()).verdict, SearchVerdict::Proved);
+
+        // 6. AMDB preservation bugfix: run_frontier_math_bench must NOT overwrite extra decls!
+        let tmp = std::env::temp_dir().join("axon_wave3_amdb_preserve_test.amdb");
+        let mut db = build_core_mathdb();
+        let imp = axon_proof_db::import_motemath_modules_jsonl(
+            &mut db,
+            "{\"module\":\"FormalConjectures.TestPreserve\",\"shards\":[\"p0\"]}\n",
+            "test",
+            10,
+        );
+        let expected_decls = imp.total_amdb_decls;
+        db.save_to_file(&tmp).unwrap();
+        let _ = run_frontier_math_bench(&tmp);
+        let reloaded = axon_proof_db::MathDb::load_from_file(&tmp).unwrap();
+        assert_eq!(reloaded.env.decls.len(), expected_decls, "bench must not clobber existing AMDB!");
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]

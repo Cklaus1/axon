@@ -28,13 +28,25 @@ pub enum MathExpr {
     Div(Box<MathExpr>, Box<MathExpr>),
     Mod(Box<MathExpr>, Box<MathExpr>),
     Pow(Box<MathExpr>, u32),
+    PowExpr(Box<MathExpr>, Box<MathExpr>),
     Abs(Box<MathExpr>),
     Sqrt(Box<MathExpr>),
     Exp(Box<MathExpr>),
     Ln(Box<MathExpr>),
     Sin(Box<MathExpr>),
     Cos(Box<MathExpr>),
+    Gcd(Box<MathExpr>, Box<MathExpr>),
+    Lcm(Box<MathExpr>, Box<MathExpr>),
+    Fact(Box<MathExpr>),
+    Choose(Box<MathExpr>, Box<MathExpr>),
+    Floor(Box<MathExpr>),
     SumRange {
+        var: String,
+        lo: i64,
+        hi: i64,
+        body: Box<MathExpr>,
+    },
+    ProdRange {
         var: String,
         lo: i64,
         hi: i64,
@@ -109,10 +121,12 @@ impl MathExpr {
             | MathExpr::Ln(a)
             | MathExpr::Sin(a)
             | MathExpr::Cos(a)
+            | MathExpr::Fact(a)
+            | MathExpr::Floor(a)
             | MathExpr::Pow(a, _) => {
                 a.vars(out);
             }
-            MathExpr::SumRange { var, body, .. } => {
+            MathExpr::SumRange { var, body, .. } | MathExpr::ProdRange { var, body, .. } => {
                 let mut inner = Vec::new();
                 body.vars(&mut inner);
                 for v in inner {
@@ -125,7 +139,11 @@ impl MathExpr {
             | MathExpr::Sub(a, b)
             | MathExpr::Mul(a, b)
             | MathExpr::Div(a, b)
-            | MathExpr::Mod(a, b) => {
+            | MathExpr::Mod(a, b)
+            | MathExpr::PowExpr(a, b)
+            | MathExpr::Gcd(a, b)
+            | MathExpr::Lcm(a, b)
+            | MathExpr::Choose(a, b) => {
                 a.vars(out);
                 b.vars(out);
             }
@@ -174,13 +192,80 @@ impl MathExpr {
                 }
                 Some(acc)
             }
+            MathExpr::ProdRange { var, lo, hi, body } => {
+                if *hi < *lo || (hi - lo) > 32 {
+                    return None;
+                }
+                let mut acc = Poly::from_i64(1);
+                for k in *lo..=*hi {
+                    let inst = body.substitute(var, &MathExpr::IntLit(k));
+                    acc = acc.mul(&inst.to_poly(var_idx)?);
+                }
+                Some(acc)
+            }
+            MathExpr::Gcd(_, _)
+            | MathExpr::Lcm(_, _)
+            | MathExpr::Fact(_)
+            | MathExpr::Choose(_, _)
+            | MathExpr::Floor(_) => {
+                let empty = BTreeMap::new();
+                self.eval_exact(&empty).map(Poly::constant)
+            }
             MathExpr::Mod(_, _)
+            | MathExpr::PowExpr(_, _)
             | MathExpr::Abs(_)
             | MathExpr::Sqrt(_)
             | MathExpr::Exp(_)
             | MathExpr::Ln(_)
             | MathExpr::Sin(_)
             | MathExpr::Cos(_) => None,
+        }
+    }
+
+    /// Lower rational function expression into exact polynomial fraction `(num, den)` (`T12: FieldSimp`).
+    pub fn to_rat_poly(&self, var_idx: &BTreeMap<String, u16>) -> Option<(Poly, Poly)> {
+        if let Some(p) = self.to_poly(var_idx) {
+            return Some((p, Poly::from_i64(1)));
+        }
+        match self {
+            MathExpr::Neg(a) => {
+                let (n, d) = a.to_rat_poly(var_idx)?;
+                Some((n.scale(&BigRat::from_i64(-1)), d))
+            }
+            MathExpr::Add(a, b) => {
+                let (n1, d1) = a.to_rat_poly(var_idx)?;
+                let (n2, d2) = b.to_rat_poly(var_idx)?;
+                Some((n1.mul(&d2).add(&n2.mul(&d1)), d1.mul(&d2)))
+            }
+            MathExpr::Sub(a, b) => {
+                let (n1, d1) = a.to_rat_poly(var_idx)?;
+                let (n2, d2) = b.to_rat_poly(var_idx)?;
+                Some((n1.mul(&d2).sub(&n2.mul(&d1)), d1.mul(&d2)))
+            }
+            MathExpr::Mul(a, b) => {
+                let (n1, d1) = a.to_rat_poly(var_idx)?;
+                let (n2, d2) = b.to_rat_poly(var_idx)?;
+                Some((n1.mul(&n2), d1.mul(&d2)))
+            }
+            MathExpr::Div(a, b) => {
+                let (n1, d1) = a.to_rat_poly(var_idx)?;
+                let (n2, d2) = b.to_rat_poly(var_idx)?;
+                if n2.is_zero() {
+                    return None;
+                }
+                Some((n1.mul(&d2), d1.mul(&n2)))
+            }
+            MathExpr::Pow(a, e) => {
+                let (n, d) = a.to_rat_poly(var_idx)?;
+                let mut an = Poly::from_i64(1);
+                let mut ad = Poly::from_i64(1);
+                for _ in 0..*e {
+                    an = an.mul(&n);
+                    ad = ad.mul(&d);
+                }
+                Some((an, ad))
+            }
+            _ => None,
         }
     }
 
@@ -207,13 +292,47 @@ impl MathExpr {
                 a.eval_f64(env)? / d
             }
             MathExpr::Mod(a, b) => {
+                let lhs = a.eval_f64(env)?;
                 let d = b.eval_f64(env)?;
-                if d.abs() < 1e-15 {
+                if d.abs() < 1e-15 || lhs.abs() > 1e14 {
                     return None;
                 }
-                a.eval_f64(env)? % d
+                lhs.rem_euclid(d.abs())
             }
             MathExpr::Pow(a, e) => a.eval_f64(env)?.powi(*e as i32),
+            MathExpr::PowExpr(a, b) => a.eval_f64(env)?.powf(b.eval_f64(env)?),
+            MathExpr::Gcd(a, b) => {
+                let x = a.eval_f64(env)?.round() as i64;
+                let y = b.eval_f64(env)?.round() as i64;
+                gcd_i128(x as i128, y as i128) as f64
+            }
+            MathExpr::Lcm(a, b) => {
+                let x = a.eval_f64(env)?.round() as i64;
+                let y = b.eval_f64(env)?.round() as i64;
+                lcm_i128(x as i128, y as i128)? as f64
+            }
+            MathExpr::Fact(a) => {
+                let n = a.eval_f64(env)?.round() as i64;
+                fact_i128(n)? as f64
+            }
+            MathExpr::Choose(a, b) => {
+                let n = a.eval_f64(env)?.round() as i64;
+                let k = b.eval_f64(env)?.round() as i64;
+                choose_i128(n, k)? as f64
+            }
+            MathExpr::Floor(a) => a.eval_f64(env)?.floor(),
+            MathExpr::ProdRange { var, lo, hi, body } => {
+                if *hi < *lo || (hi - lo) > 128 {
+                    return None;
+                }
+                let mut sub = env.clone();
+                let mut acc = 1.0f64;
+                for k in *lo..=*hi {
+                    sub.insert(var.clone(), k as f64);
+                    acc *= body.eval_f64(&sub)?;
+                }
+                acc
+            }
             MathExpr::Abs(a) => a.eval_f64(env)?.abs(),
             MathExpr::Sqrt(a) => {
                 let x = a.eval_f64(env)?;
@@ -272,18 +391,97 @@ impl MathExpr {
                 Some(if x.is_neg() { -x } else { x })
             }
             MathExpr::Mod(a, b) => {
+                let vb = b.eval_exact(env)?;
+                if vb.den().to_u64() != Some(1) {
+                    return None;
+                }
+                let sb = vb.num().to_i64()? as i128;
+                if sb == 0 {
+                    return None;
+                }
+                let m = sb.abs();
+                // Fast exact modular evaluation (handles 5 ^ 999999 % 7 in <1 us!)
+                if let Some(rem) = a.eval_exact_mod(env, m) {
+                    return Some(BigRat::from_i64(rem as i64));
+                }
+                let va = a.eval_exact(env)?;
+                if va.den().to_u64() != Some(1) {
+                    return None;
+                }
+                let sa = va.num().to_i64()? as i128;
+                Some(BigRat::from_i64(sa.rem_euclid(m) as i64))
+            }
+            MathExpr::PowExpr(a, b) => {
+                let vb = b.eval_exact(env)?;
+                if vb.den().to_u64() != Some(1) {
+                    return None;
+                }
+                let e = vb.num().to_i64()?;
+                if !(0..=32).contains(&e) {
+                    return None;
+                }
+                let base = a.eval_exact(env)?;
+                let mut acc = BigRat::one();
+                for _ in 0..e {
+                    acc = acc * base.clone();
+                }
+                Some(acc)
+            }
+            MathExpr::Gcd(a, b) => {
                 let va = a.eval_exact(env)?;
                 let vb = b.eval_exact(env)?;
                 if va.den().to_u64() != Some(1) || vb.den().to_u64() != Some(1) {
                     return None;
                 }
-                let sa = va.num().to_i64()? as i128;
-                let sb = vb.num().to_i64()? as i128;
-                if sb == 0 {
+                let g = gcd_i128(va.num().to_i64()? as i128, vb.num().to_i64()? as i128);
+                Some(BigRat::from_i64(g as i64))
+            }
+            MathExpr::Lcm(a, b) => {
+                let va = a.eval_exact(env)?;
+                let vb = b.eval_exact(env)?;
+                if va.den().to_u64() != Some(1) || vb.den().to_u64() != Some(1) {
                     return None;
                 }
-                let rem = sa.rem_euclid(sb.abs());
-                Some(BigRat::from_i64(rem as i64))
+                let l = lcm_i128(va.num().to_i64()? as i128, vb.num().to_i64()? as i128)?;
+                i64::try_from(l).ok().map(BigRat::from_i64)
+            }
+            MathExpr::Fact(a) => {
+                let va = a.eval_exact(env)?;
+                if va.den().to_u64() != Some(1) {
+                    return None;
+                }
+                let f = fact_i128(va.num().to_i64()?)?;
+                i64::try_from(f).ok().map(BigRat::from_i64)
+            }
+            MathExpr::Choose(a, b) => {
+                let va = a.eval_exact(env)?;
+                let vb = b.eval_exact(env)?;
+                if va.den().to_u64() != Some(1) || vb.den().to_u64() != Some(1) {
+                    return None;
+                }
+                let c = choose_i128(va.num().to_i64()?, vb.num().to_i64()?)?;
+                i64::try_from(c).ok().map(BigRat::from_i64)
+            }
+            MathExpr::Floor(a) => {
+                let va = a.eval_exact(env)?;
+                let num = va.num().to_i64()? as i128;
+                let den = va.den().to_u64()? as i128;
+                if den == 0 {
+                    return None;
+                }
+                Some(BigRat::from_i64(num.div_euclid(den) as i64))
+            }
+            MathExpr::ProdRange { var, lo, hi, body } => {
+                if *hi < *lo || (hi - lo) > 64 {
+                    return None;
+                }
+                let mut sub = env.clone();
+                let mut acc = BigRat::one();
+                for k in *lo..=*hi {
+                    sub.insert(var.clone(), BigRat::from_i64(k));
+                    acc = acc * body.eval_exact(&sub)?;
+                }
+                Some(acc)
             }
             MathExpr::SumRange { var, lo, hi, body } => {
                 if *hi < *lo || (hi - lo) > 1024 {
@@ -318,6 +516,36 @@ impl MathExpr {
                 MathExpr::Mod(Box::new(a.substitute(var, repl)), Box::new(b.substitute(var, repl)))
             }
             MathExpr::Pow(a, e) => MathExpr::pow(a.substitute(var, repl), *e),
+            MathExpr::PowExpr(a, b) => MathExpr::PowExpr(
+                Box::new(a.substitute(var, repl)),
+                Box::new(b.substitute(var, repl)),
+            ),
+            MathExpr::Gcd(a, b) => MathExpr::Gcd(
+                Box::new(a.substitute(var, repl)),
+                Box::new(b.substitute(var, repl)),
+            ),
+            MathExpr::Lcm(a, b) => MathExpr::Lcm(
+                Box::new(a.substitute(var, repl)),
+                Box::new(b.substitute(var, repl)),
+            ),
+            MathExpr::Fact(a) => MathExpr::Fact(Box::new(a.substitute(var, repl))),
+            MathExpr::Choose(a, b) => MathExpr::Choose(
+                Box::new(a.substitute(var, repl)),
+                Box::new(b.substitute(var, repl)),
+            ),
+            MathExpr::Floor(a) => MathExpr::Floor(Box::new(a.substitute(var, repl))),
+            MathExpr::ProdRange { var: bvar, lo, hi, body } => {
+                if bvar == var {
+                    self.clone()
+                } else {
+                    MathExpr::ProdRange {
+                        var: bvar.clone(),
+                        lo: *lo,
+                        hi: *hi,
+                        body: Box::new(body.substitute(var, repl)),
+                    }
+                }
+            }
             MathExpr::Abs(a) => MathExpr::Abs(Box::new(a.substitute(var, repl))),
             MathExpr::Sqrt(a) => MathExpr::Sqrt(Box::new(a.substitute(var, repl))),
             MathExpr::Exp(a) => MathExpr::Exp(Box::new(a.substitute(var, repl))),
@@ -339,6 +567,161 @@ impl MathExpr {
         }
     }
 
+    /// Fast exact integer evaluation modulo `m > 0` (handles `5 ^ 999999 % 7` in O(log exp)!).
+    pub fn eval_exact_mod(&self, env: &BTreeMap<String, BigRat>, m: i128) -> Option<i128> {
+        if m <= 0 {
+            return None;
+        }
+        let r = match self {
+            MathExpr::IntLit(n) => (*n as i128).rem_euclid(m),
+            MathExpr::Var(v) => {
+                let br = env.get(v)?;
+                if br.den().to_u64() != Some(1) {
+                    return None;
+                }
+                (br.num().to_i64()? as i128).rem_euclid(m)
+            }
+            MathExpr::Neg(a) => (-a.eval_exact_mod(env, m)?).rem_euclid(m),
+            MathExpr::Add(a, b) => (a.eval_exact_mod(env, m)? + b.eval_exact_mod(env, m)?).rem_euclid(m),
+            MathExpr::Sub(a, b) => (a.eval_exact_mod(env, m)? - b.eval_exact_mod(env, m)?).rem_euclid(m),
+            MathExpr::Mul(a, b) => (a.eval_exact_mod(env, m)? * b.eval_exact_mod(env, m)?).rem_euclid(m),
+            MathExpr::Pow(a, e) => pow_mod_i128(a.eval_exact_mod(env, m)?, *e as u64, m),
+            MathExpr::PowExpr(a, b) => {
+                let vb = b.eval_exact(env)?;
+                if vb.den().to_u64() != Some(1) {
+                    return None;
+                }
+                let e = vb.num().to_i64()?;
+                if e < 0 {
+                    return None;
+                }
+                pow_mod_i128(a.eval_exact_mod(env, m)?, e as u64, m)
+            }
+            MathExpr::SumRange { var, lo, hi, body } => {
+                if *hi < *lo || (hi - lo) > 2048 {
+                    return None;
+                }
+                let mut sub = env.clone();
+                let mut acc = 0i128;
+                for k in *lo..=*hi {
+                    sub.insert(var.clone(), BigRat::from_i64(k));
+                    acc = (acc + body.eval_exact_mod(&sub, m)?).rem_euclid(m);
+                }
+                acc
+            }
+            MathExpr::ProdRange { var, lo, hi, body } => {
+                if *hi < *lo || (hi - lo) > 2048 {
+                    return None;
+                }
+                let mut sub = env.clone();
+                let mut acc = 1i128 % m;
+                for k in *lo..=*hi {
+                    sub.insert(var.clone(), BigRat::from_i64(k));
+                    acc = (acc * body.eval_exact_mod(&sub, m)?).rem_euclid(m);
+                }
+                acc
+            }
+            MathExpr::Fact(_) | MathExpr::Gcd(_, _) | MathExpr::Lcm(_, _) | MathExpr::Choose(_, _) => {
+                let v = self.eval_exact(env)?;
+                if v.den().to_u64() != Some(1) {
+                    return None;
+                }
+                (v.num().to_i64()? as i128).rem_euclid(m)
+            }
+            _ => return None,
+        };
+        Some(r)
+    }
+
+    pub fn find_first_abs(&self) -> Option<MathExpr> {
+        match self {
+            MathExpr::Abs(inner) => inner.find_first_abs().or_else(|| Some((**inner).clone())),
+            MathExpr::Neg(a)
+            | MathExpr::Sqrt(a)
+            | MathExpr::Exp(a)
+            | MathExpr::Ln(a)
+            | MathExpr::Sin(a)
+            | MathExpr::Cos(a)
+            | MathExpr::Fact(a)
+            | MathExpr::Floor(a)
+            | MathExpr::Pow(a, _) => a.find_first_abs(),
+            MathExpr::Add(a, b)
+            | MathExpr::Sub(a, b)
+            | MathExpr::Mul(a, b)
+            | MathExpr::Div(a, b)
+            | MathExpr::Mod(a, b)
+            | MathExpr::PowExpr(a, b)
+            | MathExpr::Gcd(a, b)
+            | MathExpr::Lcm(a, b)
+            | MathExpr::Choose(a, b) => a.find_first_abs().or_else(|| b.find_first_abs()),
+            MathExpr::SumRange { body, .. } | MathExpr::ProdRange { body, .. } => body.find_first_abs(),
+            MathExpr::IntLit(_) | MathExpr::RatLit(_, _) | MathExpr::Var(_) => None,
+        }
+    }
+
+    pub fn replace_subexpr(&self, target: &MathExpr, repl: &MathExpr) -> MathExpr {
+        if self == target {
+            return repl.clone();
+        }
+        match self {
+            MathExpr::IntLit(_) | MathExpr::RatLit(_, _) | MathExpr::Var(_) => self.clone(),
+            MathExpr::Neg(a) => MathExpr::Neg(Box::new(a.replace_subexpr(target, repl))),
+            MathExpr::Add(a, b) => {
+                MathExpr::add(a.replace_subexpr(target, repl), b.replace_subexpr(target, repl))
+            }
+            MathExpr::Sub(a, b) => {
+                MathExpr::sub(a.replace_subexpr(target, repl), b.replace_subexpr(target, repl))
+            }
+            MathExpr::Mul(a, b) => {
+                MathExpr::mul(a.replace_subexpr(target, repl), b.replace_subexpr(target, repl))
+            }
+            MathExpr::Div(a, b) => {
+                MathExpr::div(a.replace_subexpr(target, repl), b.replace_subexpr(target, repl))
+            }
+            MathExpr::Mod(a, b) => MathExpr::Mod(
+                Box::new(a.replace_subexpr(target, repl)),
+                Box::new(b.replace_subexpr(target, repl)),
+            ),
+            MathExpr::Pow(a, e) => MathExpr::pow(a.replace_subexpr(target, repl), *e),
+            MathExpr::PowExpr(a, b) => MathExpr::PowExpr(
+                Box::new(a.replace_subexpr(target, repl)),
+                Box::new(b.replace_subexpr(target, repl)),
+            ),
+            MathExpr::Abs(a) => MathExpr::Abs(Box::new(a.replace_subexpr(target, repl))),
+            MathExpr::Sqrt(a) => MathExpr::Sqrt(Box::new(a.replace_subexpr(target, repl))),
+            MathExpr::Exp(a) => MathExpr::Exp(Box::new(a.replace_subexpr(target, repl))),
+            MathExpr::Ln(a) => MathExpr::Ln(Box::new(a.replace_subexpr(target, repl))),
+            MathExpr::Sin(a) => MathExpr::Sin(Box::new(a.replace_subexpr(target, repl))),
+            MathExpr::Cos(a) => MathExpr::Cos(Box::new(a.replace_subexpr(target, repl))),
+            MathExpr::Gcd(a, b) => MathExpr::Gcd(
+                Box::new(a.replace_subexpr(target, repl)),
+                Box::new(b.replace_subexpr(target, repl)),
+            ),
+            MathExpr::Lcm(a, b) => MathExpr::Lcm(
+                Box::new(a.replace_subexpr(target, repl)),
+                Box::new(b.replace_subexpr(target, repl)),
+            ),
+            MathExpr::Fact(a) => MathExpr::Fact(Box::new(a.replace_subexpr(target, repl))),
+            MathExpr::Choose(a, b) => MathExpr::Choose(
+                Box::new(a.replace_subexpr(target, repl)),
+                Box::new(b.replace_subexpr(target, repl)),
+            ),
+            MathExpr::Floor(a) => MathExpr::Floor(Box::new(a.replace_subexpr(target, repl))),
+            MathExpr::SumRange { var, lo, hi, body } => MathExpr::SumRange {
+                var: var.clone(),
+                lo: *lo,
+                hi: *hi,
+                body: Box::new(body.replace_subexpr(target, repl)),
+            },
+            MathExpr::ProdRange { var, lo, hi, body } => MathExpr::ProdRange {
+                var: var.clone(),
+                lo: *lo,
+                hi: *hi,
+                body: Box::new(body.replace_subexpr(target, repl)),
+            },
+        }
+    }
+
     pub fn format_lean(&self) -> String {
         match self {
             MathExpr::IntLit(n) => n.to_string(),
@@ -351,6 +734,15 @@ impl MathExpr {
             MathExpr::Div(a, b) => format!("({} / {})", a.format_lean(), b.format_lean()),
             MathExpr::Mod(a, b) => format!("({} % {})", a.format_lean(), b.format_lean()),
             MathExpr::Pow(a, e) => format!("({} ^ {e})", a.format_lean()),
+            MathExpr::PowExpr(a, b) => format!("({} ^ ({}))", a.format_lean(), b.format_lean()),
+            MathExpr::Gcd(a, b) => format!("Nat.gcd ({}) ({})", a.format_lean(), b.format_lean()),
+            MathExpr::Lcm(a, b) => format!("Nat.lcm ({}) ({})", a.format_lean(), b.format_lean()),
+            MathExpr::Fact(a) => format!("({})!", a.format_lean()),
+            MathExpr::Choose(a, b) => format!("Nat.choose ({}) ({})", a.format_lean(), b.format_lean()),
+            MathExpr::Floor(a) => format!("Int.floor ({})", a.format_lean()),
+            MathExpr::ProdRange { var, lo, hi, body } => {
+                format!("(∏ {var} ∈ Finset.Icc {lo} {hi}, {})", body.format_lean())
+            }
             MathExpr::Abs(a) => format!("|{}|", a.format_lean()),
             MathExpr::Sqrt(a) => format!("Real.sqrt ({})", a.format_lean()),
             MathExpr::Exp(a) => format!("Real.exp ({})", a.format_lean()),
@@ -449,6 +841,60 @@ impl MathPred {
             MathPred::Implies(p, q) => MathPred::Implies(
                 Box::new(p.substitute(var, repl)),
                 Box::new(q.substitute(var, repl)),
+            ),
+        }
+    }
+
+    pub fn find_first_abs(&self) -> Option<MathExpr> {
+        match self {
+            MathPred::True | MathPred::False => None,
+            MathPred::Eq(a, b)
+            | MathPred::Ne(a, b)
+            | MathPred::Le(a, b)
+            | MathPred::Lt(a, b)
+            | MathPred::Ge(a, b)
+            | MathPred::Gt(a, b) => a.find_first_abs().or_else(|| b.find_first_abs()),
+            MathPred::And(p, q) | MathPred::Or(p, q) | MathPred::Implies(p, q) => {
+                p.find_first_abs().or_else(|| q.find_first_abs())
+            }
+            MathPred::Not(p) => p.find_first_abs(),
+        }
+    }
+
+    pub fn replace_subexpr(&self, target: &MathExpr, repl: &MathExpr) -> MathPred {
+        match self {
+            MathPred::True => MathPred::True,
+            MathPred::False => MathPred::False,
+            MathPred::Eq(a, b) => {
+                MathPred::Eq(a.replace_subexpr(target, repl), b.replace_subexpr(target, repl))
+            }
+            MathPred::Ne(a, b) => {
+                MathPred::Ne(a.replace_subexpr(target, repl), b.replace_subexpr(target, repl))
+            }
+            MathPred::Le(a, b) => {
+                MathPred::Le(a.replace_subexpr(target, repl), b.replace_subexpr(target, repl))
+            }
+            MathPred::Lt(a, b) => {
+                MathPred::Lt(a.replace_subexpr(target, repl), b.replace_subexpr(target, repl))
+            }
+            MathPred::Ge(a, b) => {
+                MathPred::Ge(a.replace_subexpr(target, repl), b.replace_subexpr(target, repl))
+            }
+            MathPred::Gt(a, b) => {
+                MathPred::Gt(a.replace_subexpr(target, repl), b.replace_subexpr(target, repl))
+            }
+            MathPred::And(p, q) => MathPred::And(
+                Box::new(p.replace_subexpr(target, repl)),
+                Box::new(q.replace_subexpr(target, repl)),
+            ),
+            MathPred::Or(p, q) => MathPred::Or(
+                Box::new(p.replace_subexpr(target, repl)),
+                Box::new(q.replace_subexpr(target, repl)),
+            ),
+            MathPred::Not(p) => MathPred::Not(Box::new(p.replace_subexpr(target, repl))),
+            MathPred::Implies(p, q) => MathPred::Implies(
+                Box::new(p.replace_subexpr(target, repl)),
+                Box::new(q.replace_subexpr(target, repl)),
             ),
         }
     }
@@ -742,10 +1188,14 @@ impl Parser {
         let base = self.parse_primary()?;
         if self.peek() == Some(&Tok::Caret) {
             self.bump();
-            match self.bump() {
-                Some(Tok::Int(e)) if (0..=16).contains(&e) => Ok(MathExpr::pow(base, e as u32)),
-                other => Err(format!("expected small nonneg int exponent, got {other:?}")),
+            if let Some(Tok::Int(e)) = self.peek().cloned() {
+                if (0..=16).contains(&e) {
+                    self.bump();
+                    return Ok(MathExpr::pow(base, e as u32));
+                }
             }
+            let exp_expr = self.parse_unary()?;
+            Ok(MathExpr::PowExpr(Box::new(base), Box::new(exp_expr)))
         } else {
             Ok(base)
         }
@@ -769,6 +1219,9 @@ impl Parser {
                         | "Real.sin"
                         | "cos"
                         | "Real.cos"
+                        | "fact"
+                        | "floor"
+                        | "Int.floor"
                 ) && self.peek() == Some(&Tok::LParen)
                 {
                     self.bump();
@@ -783,37 +1236,64 @@ impl Parser {
                         "ln" | "log" | "Real.log" => Ok(MathExpr::Ln(Box::new(inner))),
                         "sin" | "Real.sin" => Ok(MathExpr::Sin(Box::new(inner))),
                         "cos" | "Real.cos" => Ok(MathExpr::Cos(Box::new(inner))),
+                        "fact" => Ok(MathExpr::Fact(Box::new(inner))),
+                        "floor" | "Int.floor" => Ok(MathExpr::Floor(Box::new(inner))),
                         _ => unreachable!(),
                     }
-                } else if name == "sum_range" && self.peek() == Some(&Tok::LParen) {
-                    // sum_range(var, lo, hi, body)
+                } else if matches!(
+                    name.as_str(),
+                    "gcd" | "Nat.gcd" | "lcm" | "Nat.lcm" | "choose" | "Nat.choose"
+                ) && self.peek() == Some(&Tok::LParen)
+                {
+                    self.bump();
+                    let a = self.parse_expr()?;
+                    if self.bump() != Some(Tok::Comma) {
+                        return Err("expected ',' in 2-arg math function".into());
+                    }
+                    let b = self.parse_expr()?;
+                    if self.bump() != Some(Tok::RParen) {
+                        return Err("expected ')' in 2-arg math function".into());
+                    }
+                    match name.as_str() {
+                        "gcd" | "Nat.gcd" => Ok(MathExpr::Gcd(Box::new(a), Box::new(b))),
+                        "lcm" | "Nat.lcm" => Ok(MathExpr::Lcm(Box::new(a), Box::new(b))),
+                        _ => Ok(MathExpr::Choose(Box::new(a), Box::new(b))),
+                    }
+                } else if (name == "sum_range" || name == "prod_range")
+                    && self.peek() == Some(&Tok::LParen)
+                {
+                    let is_prod = name == "prod_range";
                     self.bump();
                     let var = match self.bump() {
                         Some(Tok::Ident(v)) => v,
-                        other => return Err(format!("sum_range var expected, got {other:?}")),
+                        other => return Err(format!("{name} var expected, got {other:?}")),
                     };
                     if self.bump() != Some(Tok::Comma) {
-                        return Err("expected ',' after sum_range var".into());
+                        return Err("expected ',' after range var".into());
                     }
                     let lo = match self.bump() {
                         Some(Tok::Int(n)) => n,
-                        other => return Err(format!("sum_range lo expected, got {other:?}")),
+                        other => return Err(format!("{name} lo expected, got {other:?}")),
                     };
                     if self.bump() != Some(Tok::Comma) {
-                        return Err("expected ',' after sum_range lo".into());
+                        return Err("expected ',' after range lo".into());
                     }
                     let hi = match self.bump() {
                         Some(Tok::Int(n)) => n,
-                        other => return Err(format!("sum_range hi expected, got {other:?}")),
+                        other => return Err(format!("{name} hi expected, got {other:?}")),
                     };
                     if self.bump() != Some(Tok::Comma) {
-                        return Err("expected ',' after sum_range hi".into());
+                        return Err("expected ',' after range hi".into());
                     }
                     let body = self.parse_expr()?;
                     if self.bump() != Some(Tok::RParen) {
-                        return Err("expected ')' after sum_range body".into());
+                        return Err("expected ')' after range body".into());
                     }
-                    Ok(MathExpr::SumRange { var, lo, hi, body: Box::new(body) })
+                    if is_prod {
+                        Ok(MathExpr::ProdRange { var, lo, hi, body: Box::new(body) })
+                    } else {
+                        Ok(MathExpr::SumRange { var, lo, hi, body: Box::new(body) })
+                    }
                 } else {
                     Ok(MathExpr::Var(name))
                 }
@@ -848,4 +1328,65 @@ pub fn parse_expr(s: &str) -> Result<MathExpr, String> {
         return Err(format!("trailing tokens starting at {:?}", &p.toks[p.pos..]));
     }
     Ok(e)
+}
+
+pub(crate) fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
+    a = a.abs();
+    b = b.abs();
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+pub(crate) fn lcm_i128(a: i128, b: i128) -> Option<i128> {
+    if a == 0 || b == 0 {
+        return Some(0);
+    }
+    let g = gcd_i128(a, b);
+    (a.abs() / g).checked_mul(b.abs())
+}
+
+pub(crate) fn fact_i128(n: i64) -> Option<i128> {
+    if !(0..=20).contains(&n) {
+        return None;
+    }
+    let mut acc = 1i128;
+    for k in 2..=(n as i128) {
+        acc = acc.checked_mul(k)?;
+    }
+    Some(acc)
+}
+
+pub(crate) fn choose_i128(n: i64, k: i64) -> Option<i128> {
+    if n < 0 || n > 60 || k < 0 {
+        return None;
+    }
+    if k > n {
+        return Some(0);
+    }
+    let k = k.min(n - k) as i128;
+    let mut acc = 1i128;
+    for i in 1..=k {
+        acc = acc.checked_mul((n as i128) - k + i)? / i;
+    }
+    Some(acc)
+}
+
+pub(crate) fn pow_mod_i128(mut base: i128, mut exp: u64, m: i128) -> i128 {
+    if m == 1 {
+        return 0;
+    }
+    base = base.rem_euclid(m);
+    let mut acc = 1i128;
+    while exp > 0 {
+        if (exp & 1) == 1 {
+            acc = (acc * base).rem_euclid(m);
+        }
+        base = (base * base).rem_euclid(m);
+        exp >>= 1;
+    }
+    acc
 }

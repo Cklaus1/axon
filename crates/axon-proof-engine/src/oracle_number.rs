@@ -10,8 +10,8 @@
 //!      hypotheses into the goal and remaining hypotheses (e.g., MiniF2F test #0:
 //!      `v = 1/3*(b*h), b = 30, h = 13/2 |- v = 65`!).
 
-use crate::ast_math::{Conjecture, MathExpr, MathPred, VarDomain};
-use axon_proof_kernel::{BigRat, CertCheckReceipt};
+use crate::ast_math::{gcd_i128, lcm_i128, Conjecture, MathExpr, MathPred, VarDomain};
+use axon_proof_kernel::{BigRat, CertCheckReceipt, Monomial, Poly};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -122,7 +122,7 @@ pub fn prove_diophantine_mod_obstruction(conj: &Conjecture) -> NumberProofResult
         _ => return fail,
     };
 
-    let mut vars = Vec::new();
+    let mut vars: Vec<String> = Vec::new();
     lhs.vars(&mut vars);
     rhs.vars(&mut vars);
     if vars.is_empty() || vars.len() > 4 {
@@ -462,4 +462,402 @@ fn try_solve_side(lhs: &MathExpr, rhs: &MathExpr) -> Option<(String, MathExpr)> 
         }
         _ => None,
     }
+}
+
+/// `O6e`: Certified Periodic Modular Induction on `Nat` (`T4: Induction`).
+///
+/// Proves universally quantified `n : Nat` modular identities such as `(4^(n + 1) + 20) % 12 == 0`
+/// by computing exact Euler/Carmichael preperiod `P` and period `T` of every exponential base mod `m`
+/// and verifying ALL `n in 0..=(P + T)` via exact integer `eval_exact_mod`.
+/// Soundness: every term `b^(a*n + c) mod m` satisfies `f(n + T) == f(n)` for `n >= P` and
+/// every polynomial occurrence of `n` satisfies `(n + m) == n (mod m)`, so checking `0..=(P + T)`
+/// yields an exact strong-induction proof for all `n : Nat`!
+pub fn prove_periodic_mod_induction(conj: &Conjecture) -> NumberProofResult {
+    let fail = NumberProofResult {
+        proved: false,
+        method: "O6e:periodic_mod_induction_none".into(),
+        steps_checked: 0,
+        witness: None,
+        receipt: None,
+    };
+    if !conj.hypotheses.is_empty() {
+        return fail;
+    }
+    let (lhs_mod_expr, mod_expr, rhs_expr) = match &conj.goal {
+        MathPred::Eq(MathExpr::Mod(a, m), rhs) => (a.as_ref(), m.as_ref(), rhs),
+        MathPred::Eq(rhs, MathExpr::Mod(a, m)) => (a.as_ref(), m.as_ref(), rhs),
+        _ => return fail,
+    };
+    let Some(m) = eval_const_i64(mod_expr) else { return fail };
+    if !(2..=256).contains(&m) {
+        return fail;
+    }
+
+    // Soundness (`WrongAcc == 0`): `a % m == rhs` is equality (NOT congruence mod m)!
+    // Accept ONLY either:
+    //   (a) `rhs` is `r_inner % m` (same modulus `m`), or
+    //   (b) `rhs` is a constant integer `c` with `0 <= c < m`.
+    enum ModRhs<'a> {
+        ConstResidue(i128),
+        ModExpr(&'a MathExpr),
+    }
+    let rhs_mode = match rhs_expr {
+        MathExpr::Mod(r_inner, r_m) if eval_const_i64(r_m) == Some(m) => {
+            ModRhs::ModExpr(r_inner.as_ref())
+        }
+        other => match eval_const_i64(other) {
+            Some(c) if (0..m).contains(&c) => ModRhs::ConstResidue(c as i128),
+            _ => return fail,
+        },
+    };
+
+    let mut vars: Vec<String> = Vec::new();
+    lhs_mod_expr.vars(&mut vars);
+    if let ModRhs::ModExpr(ri) = rhs_mode {
+        ri.vars(&mut vars);
+    }
+    if vars.len() != 1 {
+        return fail;
+    }
+    let var = &vars[0];
+    let is_nat = conj.vars.iter().any(|(n, d)| n == var && *d == VarDomain::Nat);
+    if !is_nat {
+        return fail;
+    }
+
+    // Collect exponential bases + check expression structure is strictly periodic mod m!
+    let mut bases = Vec::new();
+    let mut has_poly_var = false;
+    if !collect_periodic_mod_terms(lhs_mod_expr, var, &mut bases, &mut has_poly_var) {
+        return fail;
+    }
+    if let ModRhs::ModExpr(ri) = rhs_mode {
+        if !collect_periodic_mod_terms(ri, var, &mut bases, &mut has_poly_var) {
+            return fail;
+        }
+    }
+
+    let mut preperiod: i64 = 0;
+    let mut period: i64 = if has_poly_var { m } else { 1 };
+    for b in bases {
+        let Some((pre, per)) = find_power_period(b, m) else { return fail };
+        preperiod = preperiod.max(pre);
+        let Some(next_p) = lcm_i128(period as i128, per as i128) else { return fail };
+        if next_p > 1024 {
+            return fail;
+        }
+        period = next_p as i64;
+    }
+
+    let max_n = preperiod + period;
+    if max_n > 2048 {
+        return fail;
+    }
+    let mut env = BTreeMap::new();
+    for n in 0..=max_n {
+        env.insert(var.clone(), BigRat::from_i64(n));
+        let Some(lv) = lhs_mod_expr.eval_exact_mod(&env, m as i128) else { return fail };
+        let rv = match rhs_mode {
+            ModRhs::ConstResidue(c) => c,
+            ModRhs::ModExpr(ri) => match ri.eval_exact_mod(&env, m as i128) {
+                Some(v) => v,
+                None => return fail,
+            },
+        };
+        if lv != rv {
+            return fail;
+        }
+    }
+    let _ = gcd_i128(period as i128, m as i128);
+    make_o6_receipt(
+        conj,
+        &format!("O6e:PeriodicModInduction(mod={m}, pre={preperiod}, per={period})"),
+        (max_n + 1) as usize,
+        format!("strong_induction_verified_n=0..={max_n}_period={period}_mod={m}"),
+    )
+}
+
+fn find_power_period(base: i64, m: i64) -> Option<(i64, i64)> {
+    let mut seen: BTreeMap<i64, i64> = BTreeMap::new();
+    let mut cur = 1i64.rem_euclid(m);
+    let b = base.rem_euclid(m);
+    for k in 0..=(m + 1) {
+        if let Some(&prev_k) = seen.get(&cur) {
+            return Some((prev_k, k - prev_k));
+        }
+        seen.insert(cur, k);
+        cur = ((cur as i128 * b as i128) % (m as i128)) as i64;
+    }
+    None
+}
+
+fn is_nonneg_linear_in(expr: &MathExpr, var: &str) -> bool {
+    match expr {
+        MathExpr::IntLit(c) => *c >= 0,
+        MathExpr::Var(v) => v == var,
+        MathExpr::Add(a, b) => is_nonneg_linear_in(a, var) && is_nonneg_linear_in(b, var),
+        MathExpr::Mul(a, b) => match (a.as_ref(), b.as_ref()) {
+            (MathExpr::IntLit(c), x) | (x, MathExpr::IntLit(c)) => *c >= 0 && is_nonneg_linear_in(x, var),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn collect_periodic_mod_terms(
+    expr: &MathExpr,
+    var: &str,
+    bases: &mut Vec<i64>,
+    has_poly_var: &mut bool,
+) -> bool {
+    match expr {
+        MathExpr::IntLit(_) => true,
+        MathExpr::Var(v) if v == var => {
+            *has_poly_var = true;
+            true
+        }
+        MathExpr::Neg(a) | MathExpr::Pow(a, _) => {
+            collect_periodic_mod_terms(a, var, bases, has_poly_var)
+        }
+        MathExpr::Add(a, b) | MathExpr::Sub(a, b) | MathExpr::Mul(a, b) => {
+            collect_periodic_mod_terms(a, var, bases, has_poly_var)
+                && collect_periodic_mod_terms(b, var, bases, has_poly_var)
+        }
+        MathExpr::PowExpr(base, exp) => {
+            let Some(b) = eval_const_i64(base) else { return false };
+            if b < 0 || !is_nonneg_linear_in(exp, var) {
+                return false;
+            }
+            bases.push(b);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `T12: FieldSimp` + `O6d` Rational-Function Clearing & Linear Polynomial Elimination.
+///
+/// Clears denominators of rational equalities (`A/B == C/D` -> `A*D - C*B == 0`) with strict
+/// denominator non-zero verification, then performs exact `BigRat` linear polynomial elimination
+/// across all equality hypotheses to close linear systems, ratios, and continued fractions!
+pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
+    let fail = NumberProofResult {
+        proved: false,
+        method: "T12:field_simp_unsolved".into(),
+        steps_checked: 0,
+        witness: None,
+        receipt: None,
+    };
+    let MathPred::Eq(ga, gb) = &conj.goal else {
+        return fail;
+    };
+
+    // Build variable index map
+    let mut var_idx: BTreeMap<String, u16> = BTreeMap::new();
+    for (i, (v, _)) in conj.vars.iter().enumerate() {
+        var_idx.insert(v.clone(), i as u16);
+    }
+    let mut extra = Vec::new();
+    for h in &conj.hypotheses {
+        h.vars(&mut extra);
+    }
+    conj.goal.vars(&mut extra);
+    for v in extra {
+        let next = var_idx.len() as u16;
+        var_idx.entry(v).or_insert(next);
+    }
+
+    let Some((nga, dga)) = ga.to_rat_poly(&var_idx) else { return fail };
+    let Some((ngb, dgb)) = gb.to_rat_poly(&var_idx) else { return fail };
+
+    // Collect nonzero-known variables (`x != 0`, `x > 0`, `0 < x`, `PosReal`)
+    let mut nonzero_vars: Vec<u16> = Vec::new();
+    for (v, d) in &conj.vars {
+        if *d == VarDomain::PosReal {
+            if let Some(&vid) = var_idx.get(v) {
+                nonzero_vars.push(vid);
+            }
+        }
+    }
+    let mut flat_hyps = Vec::new();
+    fn push_flat_h(p: &MathPred, out: &mut Vec<MathPred>) {
+        match p {
+            MathPred::And(a, b) => {
+                push_flat_h(a, out);
+                push_flat_h(b, out);
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    for h in &conj.hypotheses {
+        push_flat_h(h, &mut flat_hyps);
+    }
+    for h in &flat_hyps {
+        match h {
+            MathPred::Ne(MathExpr::Var(v), MathExpr::IntLit(0))
+            | MathPred::Ne(MathExpr::IntLit(0), MathExpr::Var(v))
+            | MathPred::Gt(MathExpr::Var(v), MathExpr::IntLit(0))
+            | MathPred::Lt(MathExpr::IntLit(0), MathExpr::Var(v))
+            | MathPred::Lt(MathExpr::Var(v), MathExpr::IntLit(0))
+            | MathPred::Gt(MathExpr::IntLit(0), MathExpr::Var(v)) => {
+                if let Some(&vid) = var_idx.get(v) {
+                    if !nonzero_vars.contains(&vid) {
+                        nonzero_vars.push(vid);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Soundness check on goal denominators: must be non-zero constant OR product of known nonzero vars!
+    if !poly_is_known_nonzero(&dga, &nonzero_vars) || !poly_is_known_nonzero(&dgb, &nonzero_vars) {
+        return fail;
+    }
+
+    let mut target = nga.mul(&dgb).sub(&ngb.mul(&dga));
+    let mut eq_polys: Vec<Poly> = Vec::new();
+    for h in &flat_hyps {
+        if let MathPred::Eq(a, b) = h {
+            if let (Some((na, da)), Some((nb, db))) = (a.to_rat_poly(&var_idx), b.to_rat_poly(&var_idx)) {
+                let p = na.mul(&db).sub(&nb.mul(&da));
+                if !p.is_zero() {
+                    eq_polys.push(p);
+                }
+            }
+        }
+    }
+
+    // Exact BigRat iterative linear elimination (O6d):
+    // Find any polynomial `c_v * v + rest == 0` where `v` appears linearly with constant coeff `c_v != 0`
+    // and substitute `v := -rest / c_v` across `target` and all remaining `eq_polys`!
+    let mut elim_steps = 0usize;
+    for _ in 0..16 {
+        if target.is_zero() {
+            return make_o6_receipt(
+                conj,
+                "T12:FieldSimp+O6d:ExactLinearElim",
+                elim_steps + 1,
+                format!("eliminated={elim_steps}, target_reduced_to_0"),
+            );
+        }
+        let mut chosen: Option<(usize, u16, Poly)> = None;
+        for (i, p) in eq_polys.iter().enumerate() {
+            if let Some((vid, repl_poly)) = solve_poly_linear_var(p) {
+                chosen = Some((i, vid, repl_poly));
+                break;
+            }
+        }
+        let Some((idx, vid, repl_poly)) = chosen else {
+            break;
+        };
+        elim_steps += 1;
+        target = poly_substitute_var(&target, vid, &repl_poly);
+        let mut next_eqs = Vec::with_capacity(eq_polys.len());
+        for (i, p) in eq_polys.iter().enumerate() {
+            if i == idx {
+                continue;
+            }
+            let np = poly_substitute_var(p, vid, &repl_poly);
+            if !np.is_zero() {
+                next_eqs.push(np);
+            }
+        }
+        eq_polys = next_eqs;
+    }
+
+    if target.is_zero() {
+        return make_o6_receipt(
+            conj,
+            "T12:FieldSimp+O6d:ExactLinearElim",
+            elim_steps + 1,
+            format!("eliminated={elim_steps}, target_reduced_to_0"),
+        );
+    }
+    fail
+}
+
+fn poly_is_known_nonzero(p: &Poly, nonzero_vars: &[u16]) -> bool {
+    if p.is_zero() || p.terms.len() != 1 {
+        return false;
+    }
+    let (mon, coeff) = p.terms.iter().next().unwrap();
+    if coeff.is_zero() {
+        return false;
+    }
+    // Single monomial `c * x1^e1 * ... * xk^ek` is nonzero iff `c != 0` and all `xi` are known nonzero!
+    mon.0.iter().all(|(vid, _)| nonzero_vars.contains(vid))
+}
+
+/// If `p` is strictly linear in some variable `vid` with a non-zero CONSTANT coefficient `c`,
+/// return `(vid, repl)` where `vid == repl` is equivalent to `p == 0`.
+fn solve_poly_linear_var(p: &Poly) -> Option<(u16, Poly)> {
+    // Gather all variables in `p`
+    let mut vars: Vec<u16> = Vec::new();
+    for mon in p.terms.keys() {
+        for &(v, _) in &mon.0 {
+            if !vars.contains(&v) {
+                vars.push(v);
+            }
+        }
+    }
+    for vid in vars {
+        let mut coeff_v: Option<BigRat> = None;
+        let mut linear_ok = true;
+        let mut rest = Poly::zero();
+        for (mon, c) in &p.terms {
+            let deg_v = mon.0.iter().find(|(v, _)| *v == vid).map(|(_, e)| *e).unwrap_or(0);
+            if deg_v == 0 {
+                rest = rest.add(&poly_single_term(mon.clone(), c.clone()));
+            } else if deg_v == 1 && mon.0.len() == 1 {
+                coeff_v = Some(c.clone());
+            } else {
+                linear_ok = false;
+                break;
+            }
+        }
+        if linear_ok {
+            if let Some(cv) = coeff_v {
+                if !cv.is_zero() {
+                    if let Ok(neg_inv) = BigRat::from_i64(-1) / cv {
+                        return Some((vid, rest.scale(&neg_inv)));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn poly_single_term(mon: Monomial, c: BigRat) -> Poly {
+    if c.is_zero() {
+        return Poly::zero();
+    }
+    let mut terms = BTreeMap::new();
+    terms.insert(mon, c);
+    Poly { terms }
+}
+
+fn poly_substitute_var(p: &Poly, vid: u16, repl: &Poly) -> Poly {
+    let mut acc = Poly::zero();
+    for (mon, c) in &p.terms {
+        let mut term = Poly::constant(c.clone());
+        let mut other_factors = Vec::new();
+        let mut deg_v = 0u32;
+        for &(v, e) in &mon.0 {
+            if v == vid {
+                deg_v = e as u32;
+            } else {
+                other_factors.push((v, e));
+            }
+        }
+        if !other_factors.is_empty() {
+            term = term.mul(&poly_single_term(Monomial(other_factors), BigRat::one()));
+        }
+        for _ in 0..deg_v {
+            term = term.mul(repl);
+        }
+        acc = acc.add(&term);
+    }
+    acc
 }

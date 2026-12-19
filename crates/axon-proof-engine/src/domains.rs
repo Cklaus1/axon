@@ -955,8 +955,11 @@ pub fn run_frontier_rsi_cycle_with_difficulty(
 /// Run `FrontierMathBench` measuring cold DB load, 1,000-check throughput, O1 falsification recall,
 /// and adversarial `WrongAcc == 0` soundness!
 pub fn run_frontier_math_bench(amdb_path: &Path) -> serde_json::Value {
-    let mut db = build_core_mathdb();
-    let _ = db.save_to_file(amdb_path);
+    // Non-destructive: never overwrite an existing AMDB; only bootstrap if missing!
+    if !amdb_path.exists() {
+        let mut fresh = build_core_mathdb();
+        let _ = fresh.save_to_file(amdb_path);
+    }
 
     // 1. Cold AMDB load latency
     let t_load = Instant::now();

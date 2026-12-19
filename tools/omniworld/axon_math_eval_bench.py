@@ -47,6 +47,12 @@ _SUM_RANGE_RE = re.compile(
 _SUM_ICC_RE = re.compile(
     r"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*[∈in]+\s*Finset\.Icc\s+(\d+)\s+(\d+)\s*,\s*(.+)"
 )
+_PROD_RANGE_RE = re.compile(
+    r"∏\s+([A-Za-z_][A-Za-z0-9_]*)\s*[∈in]+\s*Finset\.range\s+(\d+)\s*,\s*(.+)"
+)
+_PROD_ICC_RE = re.compile(
+    r"∏\s+([A-Za-z_][A-Za-z0-9_]*)\s*[∈in]+\s*Finset\.Icc\s+(\d+)\s+(\d+)\s*,\s*(.+)"
+)
 _DIVIDES_RE = re.compile(r"^([^∣]+)∣(.+)$")
 _ALLOWED_RE = re.compile(r"^[A-Za-z0-9_., \t\+\-\*/%\^\(\)<>=!≤≥≠∧∨→¬]+$")
 _UNSUPPORTED_TOKS = (
@@ -62,13 +68,9 @@ _UNSUPPORTED_TOKS = (
     "∑",
     "≃",
     "→",
-    "!",
     "↑",
     "Nat.card",
     "Nat.Prime",
-    "Nat.gcd",
-    "Nat.lcm",
-    "Nat.choose",
     "Polynomial",
     "Filter",
     "Tendsto",
@@ -98,27 +100,53 @@ def find_axon_proof_bin() -> Path:
 
 
 def _rewrite_finset_sums(expr: str) -> str:
-    # Handle parenthesized `(∑ x ∈ Finset.range N, body)` and bare sums
+    # Handle parenthesized `(∑/∏ x ∈ Finset.range/Icc ..., body)` and bare sums/products
     out = expr
-    # Match `(∑ x ∈ Finset.range N, ...)` up to closing paren
+
     def _repl_paren_range(m: re.Match[str]) -> str:
-        var, n_str, body = m.group(1), m.group(2), m.group(3)
+        fn = "prod_range" if m.group(1) == "∏" else "sum_range"
+        var, n_str, body = m.group(2), m.group(3), m.group(4)
         hi = int(n_str) - 1
-        return f"sum_range({var}, 0, {hi}, {body})"
+        return f"{fn}({var}, 0, {hi}, {body})"
+
+    def _repl_paren_icc(m: re.Match[str]) -> str:
+        fn = "prod_range" if m.group(1) == "∏" else "sum_range"
+        var, lo_s, hi_s, body = m.group(2), m.group(3), m.group(4), m.group(5)
+        return f"{fn}({var}, {lo_s}, {hi_s}, {body})"
 
     out = re.sub(
-        r"\(\s*∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*Finset\.range\s+(\d+)\s*,\s*([^()]+(?:\([^()]*\)[^()]*)*)\)",
+        r"\(\s*([∑∏])\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*Finset\.range\s+(\d+)\s*,\s*([^()]+(?:\([^()]*\)[^()]*)*)\)",
         _repl_paren_range,
         out,
     )
-    m = _SUM_RANGE_RE.match(out.strip())
-    if m:
-        hi = int(m.group(2)) - 1
-        out = f"sum_range({m.group(1)}, 0, {hi}, {m.group(3)})"
-    m2 = _SUM_ICC_RE.match(out.strip())
-    if m2:
-        out = f"sum_range({m2.group(1)}, {m2.group(2)}, {m2.group(3)}, {m2.group(4)})"
+    out = re.sub(
+        r"\(\s*([∑∏])\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*Finset\.Icc\s+(\d+)\s+(\d+)\s*,\s*([^()]+(?:\([^()]*\)[^()]*)*)\)",
+        _repl_paren_icc,
+        out,
+    )
+    for rx, fn, is_range in (
+        (_SUM_RANGE_RE, "sum_range", True),
+        (_SUM_ICC_RE, "sum_range", False),
+        (_PROD_RANGE_RE, "prod_range", True),
+        (_PROD_ICC_RE, "prod_range", False),
+    ):
+        m = rx.match(out.strip())
+        if m:
+            if is_range:
+                out = f"{fn}({m.group(1)}, 0, {int(m.group(2)) - 1}, {m.group(3)})"
+            else:
+                out = f"{fn}({m.group(1)}, {m.group(2)}, {m.group(3)}, {m.group(4)})"
     return out
+
+
+def _rewrite_abs_bars(s: str) -> str:
+    # Convert non-nested `|expr|` (not `||`) to `abs(expr)` cleanly
+    prev = None
+    cur = s
+    while prev != cur and "|" in cur:
+        prev = cur
+        cur = re.sub(r"(?<!\|)\|([^|]+)\|(?!\|)", r"abs(\1)", cur)
+    return cur
 
 
 def _normalize_pred(raw: str) -> str | None:
@@ -132,12 +160,24 @@ def _normalize_pred(raw: str) -> str | None:
         e_part = dm.group(2).strip()
         s = f"({e_part}) % ({d_part}) == 0"
     s = _rewrite_finset_sums(s)
-    # Strip Lean casts like `(x : ℝ)` or `↑`
+    s = _rewrite_abs_bars(s)
+    # Rewrite Lean `Nat.gcd a b`, `Nat.lcm a b`, `Nat.choose n k`, `N!`, `Int.floor x`, `⌊x⌋`
+    s = re.sub(r"\bNat\.gcd\s+(\([^()]+\)|[A-Za-z0-9_]+)\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"gcd(\1, \2)", s)
+    s = re.sub(r"\bNat\.lcm\s+(\([^()]+\)|[A-Za-z0-9_]+)\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"lcm(\1, \2)", s)
+    s = re.sub(r"\bNat\.choose\s+(\([^()]+\)|[A-Za-z0-9_]+)\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"choose(\1, \2)", s)
+    s = re.sub(r"(\d+)\s*!", r"fact(\1)", s)
+    s = re.sub(r"⌊([^⌋]+)⌋", r"floor(\1)", s)
+    # Strip Lean casts like `↑x` or `(↑x : ℝ)`
     s = re.sub(r"↑([A-Za-z0-9_]+)", r"\1", s)
+    s = re.sub(r"↑(\([^()]+\))", r"\1", s)
     s = s.replace("Real.exp ", "exp ").replace("Real.log ", "ln ").replace("Real.sqrt ", "sqrt ")
     s = s.replace("Real.sin ", "sin ").replace("Real.cos ", "cos ")
+    s = s.replace("Int.floor ", "floor ")
     # Convert `exp x` -> `exp(x)` for simple atomic arguments
-    s = re.sub(r"\b(exp|ln|sqrt|sin|cos)\s+([A-Za-z0-9_]+)\b", r"\1(\2)", s)
+    s = re.sub(r"\b(exp|ln|sqrt|sin|cos|abs|floor)\s+([A-Za-z0-9_]+)\b", r"\1(\2)", s)
+    # Reject lone `!` that isn't `!=`
+    if re.search(r"!(?!=)", s):
+        return None
     if any(tok in s for tok in _UNSUPPORTED_TOKS):
         return None
     if not _ALLOWED_RE.match(s):
@@ -308,10 +348,19 @@ def evaluate_minif2f_split(
     proved_ids = [r["id"] for r in results if r.get("kind") == "THEOREM_PROVED"]
     disproved_ids = {r["id"] for r in results if r.get("kind") == "CONJECTURE_DISPROVED"}
     proved_set = set(proved_ids)
-    # Keep up to 12 algebraic unsolved items for the neural proposer!
-    unsolved_items = [
-        it for it in items if it["name"] not in proved_set and it["name"] not in disproved_ids
-    ][:12]
+    # Curriculum-sort unsolved items so neural cut-lemma proposer sees highest-ROI
+    # 1-3 variable algebraic/equality/inequality goals first (before IMO P6)!
+    def _curriculum_key(it: dict[str, Any]) -> tuple[int, int, int]:
+        n_vars = len(it.get("vars", []))
+        goal = str(it.get("goal", ""))
+        has_eq_hyps = sum(1 for h in it.get("hypotheses", []) if "=" in h)
+        is_hard_olymp = 1 if ("imo" in it.get("name", "").lower() or "aime" in it.get("name", "").lower()) else 0
+        return (is_hard_olymp, abs(n_vars - 2), len(goal) - min(20, has_eq_hyps * 5))
+
+    unsolved_items = sorted(
+        [it for it in items if it["name"] not in proved_set and it["name"] not in disproved_ids],
+        key=_curriculum_key,
+    )[:12]
 
     total = len(uuids)
     proved = int(out.get("proved", 0))
