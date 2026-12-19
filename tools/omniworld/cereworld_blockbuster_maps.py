@@ -3613,8 +3613,8 @@ export function initBlockbusterMaps(ctx) {
       [-8, 1.8, -6, 1.2, 1.6, 'fire'], [8, 1.8, -6, 1.2, 1.6, 'fire'], [-10, gh(-10, -62) + 2.0, -62, 1.3, 1.8, 'fire'], [0, gh(0, -124) + 2.0, -124, 1.4, 1.9, 'fire'],
     ].forEach(([fx, fy, fz, fw, fh, fm]) => addFlipbookFx(fx, fy, fz, fw, fh, fm));
     // 6 serene Zen VFX layers (crisp fluttering sakura petals + rich waterfall plunge mist plumes!)
-    addVfxLayer('zen_sakura_petals', 380, 0xfbcfe8, 0.28, 0, 1.4, -14, 48, 16, 48, -0.58, 1.1);
-    addVfxLayer('waterfall_mist_spray', 280, 0xe0f2fe, 1.45, 0, 2.0, -138, 16, 18, 12, 0.9, 0.6);
+    addVfxLayer('zen_sakura_petals', 260, 0xfbcfe8, 0.22, 0, 1.4, -14, 48, 16, 48, -0.58, 1.1);
+    addVfxLayer('waterfall_mist_spray', 190, 0xe0f2fe, 0.95, 0, 2.0, -138, 16, 18, 12, 0.9, 0.6);
     addVfxLayer('pond_lantern_fireflies', 160, 0xfde047, 0.34, 0, 0.8, 0, 28, 7, 28, 0.25, 0.9);
     addVfxLayer('tea_house_steam', 90, 0xffffff, 0.56, -6, 1.5, -10, 4, 4, 4, 0.85, 0.3);
     addVfxLayer('temple_incense_wisps', 110, 0xd8b4fe, 0.48, 4, 1.2, -16, 10, 8, 10, 0.72, 0.5);
@@ -3955,7 +3955,7 @@ export function initBlockbusterMaps(ctx) {
         mountGlb(treeGlb, tx, gh(tx, tz), tz, 11.5 + (ti % 3) * 1.8, ta, root);
       }
       // Wave 26+32+34: Dense 2-Draw-Call Blender GLB-Instanced Botanical Forest carpeting outer hills (ZERO Play-Doh slopes!)
-      const FOR_N = (worldId === 'sunset_speedway') ? 320 : ((worldId === 'taste_arena' || worldId === 'chat_sandbox') ? 520 : 680);
+      const FOR_N = (worldId === 'zen_sanctuary') ? 420 : ((worldId === 'sunset_speedway') ? 320 : ((worldId === 'taste_arena' || worldId === 'chat_sandbox') ? 520 : 680));
       const fPts = [];
       const fMinR = (worldId === 'zen_sanctuary') ? 26 : ((worldId === 'taste_arena' || worldId === 'chat_sandbox') ? 68 : 98);
       const fMaxR = (worldId === 'zen_sanctuary') ? 175 : (worldId === 'sunset_speedway' ? 210 : Math.min(520, Math.max(155, playRadiusM * 0.84)));
@@ -4944,6 +4944,13 @@ export function initBlockbusterMaps(ctx) {
     }
   };
 
+  window.__cereTeleportMotion = (x, z, yaw) => {
+    try {
+      if (typeof teleportPlayer === "function") teleportPlayer(x, z);
+      const G = window.__cereGauntlet;
+      if (G && G.playerRig && yaw !== undefined) G.playerRig.rotation.y = yaw;
+    } catch (_) {}
+  };
   window.__cereMultiZone = {
     worldId,
     worldSizeM,
