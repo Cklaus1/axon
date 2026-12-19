@@ -3131,9 +3131,10 @@ pub const DEFERRED_ATTRS: &[&str] = &[
     "unconfined",
     "checked",
     "verified",
-    // Wave B4 (Option D): first-class self-optimizing & ABBA-verified function markers
+    // Wave B4 (Option D) + Wave C3 (Option C): self-opt, ABBA & tri-silicon GPU offload markers
     "abba",
     "self_opt",
+    "gpu",
     // R17 HAL attributes — substrate-only; checker enforces substrate context.
     // `@[hal]` grants the Hal capability to the fn's body (effects: `| {Hal}`).
     // `@[entry]` marks the bare-metal entry point (replaces host main/_start).

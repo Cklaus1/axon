@@ -845,7 +845,7 @@ impl AxonParser {
             .iter()
             .any(|a| matches!(a.as_str(), "pure" | "total" | "verified" | "never_panics"));
         let fast_math = attrs.iter().any(|a| a == "fast_math");
-        let gpu_kernel = attrs.iter().any(|a| a == "kernel");
+        let gpu_kernel = attrs.iter().any(|a| a == "kernel" || a == "gpu");
 
         Ok(PolyFunction {
             name,
