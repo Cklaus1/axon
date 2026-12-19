@@ -79,6 +79,17 @@ def _scalar_height(x: float, z: float, ir: dict[str, Any]) -> float:
     return float(terrain_height_ir(np.array([x], dtype=np.float32), np.array([z], dtype=np.float32), ir)[0])
 
 
+def compute_vertex_ao(pos: np.ndarray, nrm: np.ndarray) -> np.ndarray:
+    """Compile-time per-vertex AO (COLOR_0 VEC4) in [0.52, 1.0]."""
+    pos_f = np.asarray(pos, dtype=np.float32)
+    nrm_f = np.asarray(nrm, dtype=np.float32)
+    up_bias = 0.72 + 0.28 * np.clip(nrm_f[:, 1], -0.4, 1.0)
+    y_above = np.maximum(pos_f[:, 1], 0.0)
+    contact = np.clip(1.0 - 0.14 * np.exp(-(y_above * y_above) / 0.36), 0.86, 1.0)
+    ao = np.clip(up_bias * contact, 0.52, 1.0).astype(np.float32)
+    return np.column_stack([ao, ao, ao, np.ones_like(ao, dtype=np.float32)])
+
+
 class NativeMeshBuilder:
     """Zero-Blender vectorized geometry assembler grouped by material name."""
 
@@ -101,6 +112,83 @@ class NativeMeshBuilder:
         self.buckets.setdefault(mat, []).append(
             (pos.astype(np.float32), nrm.astype(np.float32), uv0.astype(np.float32), tris.astype(np.uint32), part_id)
         )
+
+    def add_beveled_box(
+        self,
+        mat: str,
+        center: tuple[float, float, float],
+        size: tuple[float, float, float],
+        bevel: float = 0.04,
+        rot_y: float = 0.0,
+        rot_x: float = 0.0,
+        uv_scale: float = 0.35,
+    ) -> None:
+        """Watertight chamfered/beveled hard-surface box with exact smooth outward normals."""
+        sx, sy, sz = size[0] * 0.5, size[1] * 0.5, size[2] * 0.5
+        b = min(float(bevel), min(sx, sy, sz) * 0.42)
+        if b <= 1e-5:
+            return self.add_box(mat, center, size, rot_y=rot_y, rot_x=rot_x, uv_scale=uv_scale)
+        ix, iy, iz = max(1e-4, sx - b), max(1e-4, sy - b), max(1e-4, sz - b)
+        # 6 subdivided cube faces (3x3 grid each) projected onto rounded-box SDF surface
+        grid = np.array([-1.0, -0.72, 0.72, 1.0], dtype=np.float32)
+        u_g, v_g = np.meshgrid(grid, grid)
+        faces = [
+            (np.stack([u_g * sx, v_g * sy, np.full_like(u_g, sz)], axis=-1), (0, 1)),
+            (np.stack([-u_g * sx, v_g * sy, np.full_like(u_g, -sz)], axis=-1), (0, 1)),
+            (np.stack([u_g * sx, np.full_like(u_g, sy), -v_g * sz], axis=-1), (0, 2)),
+            (np.stack([u_g * sx, np.full_like(u_g, -sy), v_g * sz], axis=-1), (0, 2)),
+            (np.stack([np.full_like(u_g, sx), v_g * sy, -u_g * sz], axis=-1), (2, 1)),
+            (np.stack([np.full_like(u_g, -sx), v_g * sy, u_g * sz], axis=-1), (2, 1)),
+        ]
+        all_p, all_n, all_u, all_t = [], [], [], []
+        vo = 0
+        inner = np.array([ix, iy, iz], dtype=np.float32)
+        for pts_grid, (ua, va) in faces:
+            p_raw = pts_grid.reshape(-1, 3)
+            clamped = np.clip(p_raw, -inner, inner)
+            diff = p_raw - clamped
+            dlen = np.linalg.norm(diff, axis=-1, keepdims=True)
+            n = np.where(dlen > 1e-6, diff / np.maximum(dlen, 1e-6), np.sign(p_raw))
+            p = clamped + n * b
+            uv = np.column_stack([p[:, ua] + [sx, sy, sz][ua], p[:, va] + [sx, sy, sz][va]]) * uv_scale
+            t_list = []
+            for r in range(3):
+                for c in range(3):
+                    i0 = vo + r * 4 + c
+                    i1 = i0 + 1
+                    i2 = i0 + 4
+                    i3 = i2 + 1
+                    t_list.append([i0, i1, i3])
+                    t_list.append([i0, i3, i2])
+            all_p.append(p)
+            all_n.append(n)
+            all_u.append(uv)
+            all_t.append(np.array(t_list, dtype=np.uint32))
+            vo += len(p)
+        v = np.concatenate(all_p, axis=0).astype(np.float32)
+        n = np.concatenate(all_n, axis=0).astype(np.float32)
+        uv = np.concatenate(all_u, axis=0).astype(np.float32)
+        tris = np.concatenate(all_t, axis=0).astype(np.uint32)
+        # Verify outward winding against outward vertex normals
+        e1 = v[tris[:, 1]] - v[tris[:, 0]]
+        e2 = v[tris[:, 2]] - v[tris[:, 0]]
+        fn = np.cross(e1, e2)
+        vn_avg = n[tris[:, 0]] + n[tris[:, 1]] + n[tris[:, 2]]
+        flip = np.sum(fn * vn_avg, axis=-1) < 0.0
+        if np.any(flip):
+            tris[flip] = tris[flip][:, [0, 2, 1]]
+        if abs(rot_x) > 1e-5:
+            cx, sx_r = math.cos(rot_x), math.sin(rot_x)
+            rx = np.array([[1, 0, 0], [0, cx, -sx_r], [0, sx_r, cx]], dtype=np.float32)
+            v = v @ rx.T
+            n = n @ rx.T
+        if abs(rot_y) > 1e-5:
+            cy, sy_r = math.cos(rot_y), math.sin(rot_y)
+            ry = np.array([[cy, 0, sy_r], [0, 1, 0], [-sy_r, 0, cy]], dtype=np.float32)
+            v = v @ ry.T
+            n = n @ ry.T
+        v += np.array(center, dtype=np.float32)
+        self.add_mesh(mat, v, n, uv, tris)
 
     def add_box(self, mat: str, center: tuple[float, float, float], size: tuple[float, float, float], rot_y: float = 0.0, rot_x: float = 0.0, uv_scale: float = 0.35) -> None:
         sx, sy, sz = size[0] * 0.5, size[1] * 0.5, size[2] * 0.5
@@ -472,7 +560,8 @@ def compile_world_ir_to_glb(ir: dict[str, Any], out_glb: Path) -> dict[str, Any]
             md["emissiveFactor"] = emis
         materials_gltf.append(md)
 
-    # Reconstruct exact per-material primitives with compact per-material vertex slices (cleanest glTF 2.0 + exact normal isolation!)
+    # Reconstruct exact per-material primitives with compact per-material vertex slices + COLOR_0 Vertex AO + uint16 packing!
+    p_ao = compute_vertex_ao(p_pos, p_nrm)
     tri_counts_per_mat = [int(np.sum(part_cat == mi)) for mi in range(len(mat_names))]
     primitives = []
     cursor = 0
@@ -486,10 +575,14 @@ def compile_world_ir_to_glb(ir: dict[str, Any], out_glb: Path) -> dict[str, Any]
         an = push_accessor(p_nrm[uniq_v], 5126, "VEC3", 34962)
         au0 = push_accessor(p_uv0[uniq_v], 5126, "VEC2", 34962)
         au2 = push_accessor(p_uv2[uniq_v], 5126, "VEC2", 34962)
-        acc_i = push_accessor(inv.astype(np.uint32), 5125, "SCALAR", 34963)
+        ac0 = push_accessor(p_ao[uniq_v], 5126, "VEC4", 34962)
+        if len(uniq_v) < 65535:
+            acc_i = push_accessor(inv.astype(np.uint16), 5123, "SCALAR", 34963)
+        else:
+            acc_i = push_accessor(inv.astype(np.uint32), 5125, "SCALAR", 34963)
         primitives.append(
             {
-                "attributes": {"POSITION": ap, "NORMAL": an, "TEXCOORD_0": au0, "TEXCOORD_1": au2},
+                "attributes": {"POSITION": ap, "NORMAL": an, "TEXCOORD_0": au0, "TEXCOORD_1": au2, "COLOR_0": ac0},
                 "indices": acc_i,
                 "material": mi,
             }
@@ -498,7 +591,7 @@ def compile_world_ir_to_glb(ir: dict[str, Any], out_glb: Path) -> dict[str, Any]
     while len(bin_buf) % 4 != 0:
         bin_buf.append(0)
     gltf: dict[str, Any] = {
-        "asset": {"version": "2.0", "generator": "CereBuild Native Geometry Compiler v1.1 (Zero-Blender + Embedded 1K PBR)"},
+        "asset": {"version": "2.0", "generator": "CereBuild Native Geometry Compiler v2.0 (Zero-Blender + Bevel + Vertex AO + 1K PBR)"},
         "scene": 0,
         "scenes": [{"nodes": [0]}],
         "nodes": [{"name": "ZenSanctuary_CereBuildNative", "mesh": 0}],
@@ -543,13 +636,446 @@ def compile_world_ir_to_glb(ir: dict[str, Any], out_glb: Path) -> dict[str, Any]
     }
 
 
+def _synth_gt_livery_jpeg() -> bytes:
+    """Synthesize a crisp 1024x1024 GT7 crimson metallic racing livery texture with Le Mans stripes, panel seams & #07 roundel."""
+    import io
+    from PIL import Image, ImageDraw
+
+    w, h = 1024, 1024
+    img = Image.new("RGB", (w, h), (156, 14, 24))
+    dr = ImageDraw.Draw(img)
+    # Subtle metallic longitudinal shading gradient across body wrap (v = longitudinal rear->front, u = radial wrap)
+    for x in range(w):
+        # u around 0.5 is top hood/roof centerline, 0.25/0.75 are left/right doors
+        d_top = abs(x / w - 0.5)
+        shade = 1.0 - 0.26 * min(1.0, d_top * 2.1)
+        col = (int(168 * shade), int(15 * shade), int(25 * shade))
+        dr.line([(x, 0), (x, h)], fill=col)
+    # Twin Le Mans pearl-white & championship-gold racing stripes along hood/roof/deck (u centered at 0.5)
+    dr.rectangle([476, 0, 502, h], fill=(242, 244, 248))
+    dr.rectangle([522, 0, 548, h], fill=(242, 244, 248))
+    dr.rectangle([466, 0, 472, h], fill=(238, 186, 62))
+    dr.rectangle([552, 0, 558, h], fill=(238, 186, 62))
+    # Dark carbon-fiber lower rocker accent strips along left/right flanks
+    for x0, x1 in [(0, 118), (906, 1024)]:
+        dr.rectangle([x0, 0, x1, h], fill=(24, 27, 32))
+        for yy in range(0, h, 8):
+            dr.line([(x0, yy), (x1, yy + 4)], fill=(38, 42, 50), width=2)
+    # Crisp dark body panel seam lines (door cuts, hood shutline, engine deck seam)
+    for y_seam in [190, 395, 690, 860]:
+        dr.line([(120, y_seam), (904, y_seam)], fill=(42, 6, 10), width=4)
+    for x_seam in [245, 360, 664, 779]:
+        dr.line([(x_seam, 180), (x_seam, 860)], fill=(48, 8, 12), width=3)
+    # Hood vent louvers (dark slatted carbon openings)
+    for vx in [405, 585]:
+        dr.rounded_rectangle([vx, 680, vx + 34, 815], radius=6, fill=(20, 22, 26), outline=(80, 18, 22), width=2)
+        for ly in range(692, 810, 14):
+            dr.line([(vx + 4, ly), (vx + 30, ly)], fill=(65, 70, 78), width=3)
+    # White circular racing door roundels with crisp bold "07" on both doors (u ~ 0.24 and 0.76)
+    for cx in [240, 784]:
+        cy = 530
+        dr.ellipse([cx - 64, cy - 64, cx + 64, cy + 64], fill=(246, 247, 250), outline=(24, 26, 32), width=5)
+        # Draw bold geometric "07" inside roundel (font-independent & ultra crisp)
+        # "0"
+        dr.rounded_rectangle([cx - 42, cy - 30, cx - 6, cy + 30], radius=12, outline=(18, 20, 26), width=10)
+        # "7"
+        dr.line([(cx + 6, cy - 26), (cx + 42, cy - 26)], fill=(18, 20, 26), width=10)
+        dr.line([(cx + 39, cy - 26), (cx + 16, cy + 30)], fill=(18, 20, 26), width=10)
+        # Gold sponsor pinstripe below door number
+        dr.rectangle([cx - 56, cy + 78, cx + 56, cy + 90], fill=(242, 192, 66))
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=92)
+    return buf.getvalue()
+
+
+def _make_loft_mesh(slices: list[tuple[float, float, float, float, float]], n_rad: int = 20) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Loft smooth widebody GT car hull along +Z (front=+2.08, rear=-2.08) with exact outward smooth normals."""
+    z_raw = np.array([s[0] for s in slices], dtype=np.float32)
+    hw_raw = np.array([s[1] for s in slices], dtype=np.float32)
+    yb_raw = np.array([s[2] for s in slices], dtype=np.float32)
+    yt_raw = np.array([s[3] for s in slices], dtype=np.float32)
+    tp_raw = np.array([s[4] for s in slices], dtype=np.float32)
+    # Dense smooth interpolation along longitudinal axis
+    t_in = np.linspace(0.0, 1.0, len(slices), dtype=np.float32)
+    t_out = np.linspace(0.0, 1.0, 24, dtype=np.float32)
+    zs = np.interp(t_out, t_in, z_raw)
+    hws = np.interp(t_out, t_in, hw_raw)
+    ybs = np.interp(t_out, t_in, yb_raw)
+    yts = np.interp(t_out, t_in, yt_raw)
+    tps = np.interp(t_out, t_in, tp_raw)
+
+    # Radial loop around cross-section (theta=0 bottom-center -> pi/2 right -> pi top-center -> 3pi/2 left)
+    thetas = np.linspace(0.0, math.tau, n_rad, endpoint=False, dtype=np.float32)
+    pts, uvs = [], []
+    for iz in range(len(zs)):
+        z, hw, yb, yt, tp = float(zs[iz]), float(hws[iz]), float(ybs[iz]), float(yts[iz]), float(tps[iz])
+        yc = 0.5 * (yb + yt)
+        ry = 0.5 * (yt - yb)
+        v_coord = float(t_out[iz])
+        for ir, th in enumerate(thetas):
+            # Superellipse cross-section with wider flared lower fenders and tapered upper greenhouse deck
+            sn = math.sin(th)
+            cs = -math.cos(th)  # -1 at bottom, +1 at top
+            s_pow = math.copysign(abs(sn) ** 0.72, sn)
+            c_pow = math.copysign(abs(cs) ** 0.78, cs)
+            taper = 1.0 - (1.0 - tp) * max(0.0, c_pow)
+            # Subtle wheel-arch fender flare near z = +/-1.30
+            flare = 1.0 + 0.055 * (math.exp(-((z - 1.30) ** 2) / 0.16) + math.exp(-((z + 1.30) ** 2) / 0.16)) * max(0.0, 1.0 - abs(c_pow))
+            x = hw * taper * flare * s_pow
+            y = yc + ry * c_pow + (0.035 if c_pow > 0.85 else 0.0)
+            pts.append([x, y, z])
+            uvs.append([ir / n_rad, v_coord])
+    pts_a = np.array(pts, dtype=np.float32)
+    uvs_a = np.array(uvs, dtype=np.float32)
+    tris = []
+    nz = len(zs)
+    for iz in range(nz - 1):
+        for ir in range(n_rad):
+            nir = (ir + 1) % n_rad
+            i0 = iz * n_rad + ir
+            i1 = iz * n_rad + nir
+            i2 = (iz + 1) * n_rad + ir
+            i3 = (iz + 1) * n_rad + nir
+            tris.append([i0, i2, i3])
+            tris.append([i0, i3, i1])
+    # End caps (rear z=min, front z=max)
+    c_rear = len(pts_a)
+    c_front = c_rear + 1
+    pts_a = np.vstack([pts_a, [[0.0, 0.5 * (ybs[0] + yts[0]), zs[0]], [0.0, 0.5 * (ybs[-1] + yts[-1]), zs[-1]]]]).astype(np.float32)
+    uvs_a = np.vstack([uvs_a, [[0.5, 0.0], [0.5, 1.0]]]).astype(np.float32)
+    for ir in range(n_rad):
+        nir = (ir + 1) % n_rad
+        tris.append([c_rear, ir, nir])
+        b = (nz - 1) * n_rad
+        tris.append([c_front, b + nir, b + ir])
+    tris_a = np.array(tris, dtype=np.uint32)
+    # Enforce outward orientation relative to hull center (0, 0.52, 0)
+    center = np.array([0.0, 0.52, 0.0], dtype=np.float32)
+    e1 = pts_a[tris_a[:, 1]] - pts_a[tris_a[:, 0]]
+    e2 = pts_a[tris_a[:, 2]] - pts_a[tris_a[:, 0]]
+    fn = np.cross(e1, e2)
+    tri_c = (pts_a[tris_a[:, 0]] + pts_a[tris_a[:, 1]] + pts_a[tris_a[:, 2]]) / 3.0 - center
+    flip = np.sum(fn * tri_c, axis=-1) < 0.0
+    if np.any(flip):
+        tris_a[flip] = tris_a[flip][:, [0, 2, 1]]
+        fn[flip] = -fn[flip]
+    nrm_a = np.zeros_like(pts_a)
+    for c in range(3):
+        np.add.at(nrm_a, tris_a[:, c], fn)
+    nrm_a /= np.maximum(1e-6, np.linalg.norm(nrm_a, axis=-1, keepdims=True))
+    return pts_a, nrm_a, uvs_a, tris_a
+
+
+def _add_x_cylinder(mb: NativeMeshBuilder, mat: str, center: tuple[float, float, float], radius: float, width: float, segs: int = 24) -> None:
+    """Horizontal wheel/rotor/hub cylinder oriented along the X axle axis."""
+    angs = np.linspace(0.0, math.tau, segs, endpoint=False, dtype=np.float32)
+    ca, sa = np.cos(angs), np.sin(angs)
+    hx = width * 0.5
+    pos, nrm, uv, tris = [], [], [], []
+    for i in range(segs):
+        ni = (i + 1) % segs
+        base = len(pos)
+        pos.extend([[-hx, radius * ca[i], radius * sa[i]], [hx, radius * ca[i], radius * sa[i]],
+                    [hx, radius * ca[ni], radius * sa[ni]], [-hx, radius * ca[ni], radius * sa[ni]]])
+        n0 = [0.0, float(ca[i]), float(sa[i])]
+        n1 = [0.0, float(ca[ni]), float(sa[ni])]
+        nrm.extend([n0, n0, n1, n1])
+        uv.extend([[0, i / segs], [1, i / segs], [1, (i + 1) / segs], [0, (i + 1) / segs]])
+        tris.extend([[base, base + 1, base + 2], [base, base + 2, base + 3]])
+    for side in (-1.0, 1.0):
+        cidx = len(pos)
+        pos.append([side * hx, 0.0, 0.0])
+        nrm.append([side, 0.0, 0.0])
+        uv.append([0.5, 0.5])
+        for i in range(segs):
+            pos.append([side * hx, radius * ca[i], radius * sa[i]])
+            nrm.append([side, 0.0, 0.0])
+            uv.append([0.5 + 0.5 * ca[i], 0.5 + 0.5 * sa[i]])
+        for i in range(segs):
+            ni = (i + 1) % segs
+            if side > 0:
+                tris.append([cidx, cidx + 1 + ni, cidx + 1 + i])
+            else:
+                tris.append([cidx, cidx + 1 + i, cidx + 1 + ni])
+    pos_a = np.array(pos, dtype=np.float32) + np.array(center, dtype=np.float32)
+    mb.add_mesh(mat, pos_a, np.array(nrm, dtype=np.float32), np.array(uv, dtype=np.float32), np.array(tris, dtype=np.uint32))
+
+
+def compile_gt_supercar_glb(out_glb: Path) -> dict[str, Any]:
+    """Zero-Blender GT7-grade widebody supercar compiler (+Z forward, y=0 ground, 4 separate spinning wheel nodes)."""
+    t0 = time.perf_counter()
+    chassis = NativeMeshBuilder()
+
+    # 1. Smooth aerodynamic lofted widebody hull (+Z front nose -> -Z rear deck)
+    body_slices = [
+        (-2.08, 0.78, 0.26, 0.76, 0.80),
+        (-1.80, 0.94, 0.20, 0.84, 0.84),
+        (-1.28, 0.98, 0.16, 0.86, 0.86),
+        (-0.55, 0.97, 0.15, 0.85, 0.84),
+        ( 0.20, 0.95, 0.15, 0.83, 0.82),
+        ( 0.85, 0.94, 0.15, 0.80, 0.84),
+        ( 1.38, 0.96, 0.15, 0.74, 0.86),
+        ( 1.84, 0.86, 0.14, 0.56, 0.82),
+        ( 2.08, 0.64, 0.15, 0.34, 0.70),
+    ]
+    bp, bn, bu, bt = _make_loft_mesh(body_slices, n_rad=24)
+    chassis.add_mesh("CarPaint_Crimson", bp, bn, bu, bt)
+
+    # 2. Teardrop tinted glass canopy greenhouse (transparent so interior seats & rollbar show!)
+    canopy_slices = [
+        (-1.46, 0.44, 0.78, 0.86, 0.68),
+        (-0.92, 0.60, 0.78, 1.02, 0.72),
+        (-0.24, 0.72, 0.76, 1.18, 0.76),
+        ( 0.36, 0.72, 0.76, 1.14, 0.76),
+        ( 0.88, 0.60, 0.74, 0.84, 0.72),
+    ]
+    cp, cn, cu, ct = _make_loft_mesh(canopy_slices, n_rad=18)
+    chassis.add_mesh("TintedGlass_Canopy", cp, cn, cu, ct)
+
+    # 3. Visible racing interior inside canopy (dark carbon tub, twin bucket seats with red bolsters, dashboard, steering wheel, titanium rollbar!)
+    chassis.add_beveled_box("Interior_Carbon", (0.0, 0.66, -0.05), (1.12, 0.18, 1.35), bevel=0.03)
+    for sx in (-0.30, 0.30):
+        chassis.add_beveled_box("Interior_Carbon", (sx, 0.86, -0.26), (0.38, 0.36, 0.12), bevel=0.03, rot_x=-0.22)
+        chassis.add_beveled_box("Seat_RedBolster", (sx - 0.17, 0.88, -0.22), (0.08, 0.34, 0.18), bevel=0.02, rot_x=-0.22)
+        chassis.add_beveled_box("Seat_RedBolster", (sx + 0.17, 0.88, -0.22), (0.08, 0.34, 0.18), bevel=0.02, rot_x=-0.22)
+        chassis.add_beveled_box("Interior_Carbon", (sx, 0.74, -0.04), (0.36, 0.10, 0.38), bevel=0.02)
+    chassis.add_beveled_box("Interior_Carbon", (0.0, 0.82, 0.42), (1.08, 0.18, 0.28), bevel=0.03)
+    chassis.add_cylinder("Chrome_Trim", (-0.30, 0.90, 0.30), 0.13, 0.13, 0.04, 14)
+    # Titanium cockpit rollbar behind seats
+    chassis.add_cylinder("Chrome_Trim", (-0.42, 0.94, -0.44), 0.03, 0.03, 0.34, 8)
+    chassis.add_cylinder("Chrome_Trim", (0.42, 0.94, -0.44), 0.03, 0.03, 0.34, 8)
+    chassis.add_beveled_box("Chrome_Trim", (0.0, 1.09, -0.44), (0.86, 0.05, 0.05), bevel=0.015)
+
+    # 4. Carbon-fiber aero package (front splitter, side skirts, side air scoops, rear diffuser fins, swan-neck GT rear wing)
+    chassis.add_beveled_box("CarbonFiber_Aero", (0.0, 0.14, 1.98), (1.92, 0.06, 0.46), bevel=0.018)
+    chassis.add_beveled_box("CarbonFiber_Aero", (-0.96, 0.17, 0.0), (0.12, 0.08, 2.35), bevel=0.02)
+    chassis.add_beveled_box("CarbonFiber_Aero", (0.96, 0.17, 0.0), (0.12, 0.08, 2.35), bevel=0.02)
+    for sx in (-0.93, 0.93):
+        chassis.add_beveled_box("CarbonFiber_Aero", (sx, 0.48, -0.42), (0.12, 0.28, 0.56), bevel=0.02)
+    # Rear diffuser + 5 vertical aero strakes + quad titanium exhaust tips
+    chassis.add_beveled_box("CarbonFiber_Aero", (0.0, 0.22, -1.96), (1.72, 0.22, 0.34), bevel=0.025)
+    for fx in (-0.64, -0.32, 0.0, 0.32, 0.64):
+        chassis.add_beveled_box("CarbonFiber_Aero", (fx, 0.20, -2.06), (0.035, 0.18, 0.28), bevel=0.008)
+    for ex in (-0.42, -0.26, 0.26, 0.42):
+        chassis.add_beveled_box("Chrome_Trim", (ex, 0.32, -2.06), (0.10, 0.10, 0.16), bevel=0.03)
+    # Swan-neck GT rear wing + twin pylons + sculpted endplates
+    chassis.add_beveled_box("CarbonFiber_Aero", (0.0, 1.09, -1.90), (1.88, 0.06, 0.32), bevel=0.015, rot_x=0.10)
+    for px in (-0.46, 0.46):
+        chassis.add_beveled_box("CarbonFiber_Aero", (px, 0.94, -1.84), (0.055, 0.32, 0.16), bevel=0.012, rot_x=-0.16)
+    for epx in (-0.95, 0.95):
+        chassis.add_beveled_box("CarPaint_Crimson", (epx, 1.08, -1.90), (0.04, 0.24, 0.38), bevel=0.01)
+    # Aero side mirrors
+    for mx in (-0.88, 0.88):
+        chassis.add_beveled_box("CarbonFiber_Aero", (mx, 0.84, 0.46), (0.18, 0.09, 0.14), bevel=0.025)
+
+    # 5. Glowing LED DRL Headlights + Full-Width Crimson LED Taillight Bar + Front Grille
+    chassis.add_beveled_box("CarbonFiber_Aero", (0.0, 0.26, 2.04), (1.16, 0.16, 0.08), bevel=0.02)
+    for hx in (-0.68, 0.68):
+        chassis.add_beveled_box("LED_Headlights", (hx, 0.46, 1.92), (0.34, 0.075, 0.16), bevel=0.02, rot_y=0.25 if hx < 0 else -0.25)
+    chassis.add_beveled_box("LED_Taillights", (0.0, 0.62, -2.04), (1.56, 0.075, 0.08), bevel=0.02)
+    for tx in (-0.64, 0.64):
+        chassis.add_beveled_box("LED_Taillights", (tx, 0.56, -2.03), (0.28, 0.12, 0.08), bevel=0.02)
+
+    # 6. Build shared Wheel mesh template (rubber tire + 10-spoke gunmetal alloy rim + slotted steel brake rotor + red Brembo caliper!)
+    wheel_mb = NativeMeshBuilder()
+    _add_x_cylinder(wheel_mb, "Tire_Rubber", (0.0, 0.0, 0.0), 0.34, 0.29, segs=24)
+    _add_x_cylinder(wheel_mb, "Alloy_Rim", (0.0, 0.0, 0.0), 0.23, 0.30, segs=20)
+    _add_x_cylinder(wheel_mb, "Brake_Rotor", (0.0, 0.0, 0.0), 0.185, 0.24, segs=18)
+    # 10 forged alloy spokes + center lock nut + bright red Brembo caliper at 9-o'clock
+    for si in range(5):
+        ang = (si / 5.0) * math.pi
+        wheel_mb.add_beveled_box("Alloy_Rim", (0.0, 0.0, 0.0), (0.312, 0.44, 0.036), bevel=0.008, rot_x=ang)
+    _add_x_cylinder(wheel_mb, "Chrome_Trim", (0.0, 0.0, 0.0), 0.055, 0.32, segs=12)
+    wheel_mb.add_beveled_box("Brake_Caliper", (0.0, 0.06, -0.145), (0.27, 0.14, 0.085), bevel=0.02)
+
+    # Assemble multi-node binary glTF 2.0 (Root -> Chassis + 4 named wheel nodes Wheel_FL/FR/RL/RR!)
+    mat_defs: dict[str, dict[str, Any]] = {
+        "CarPaint_Crimson": {
+            "name": "CarPaint_Crimson",
+            "pbrMetallicRoughness": {"baseColorFactor": [1.0, 1.0, 1.0, 1.0], "metallicFactor": 0.58, "roughnessFactor": 0.14},
+            "extensions": {"KHR_materials_clearcoat": {"clearcoatFactor": 1.0, "clearcoatRoughnessFactor": 0.05}},
+        },
+        "CarbonFiber_Aero": {
+            "name": "CarbonFiber_Aero",
+            "pbrMetallicRoughness": {"baseColorFactor": [0.055, 0.06, 0.072, 1.0], "metallicFactor": 0.36, "roughnessFactor": 0.30},
+        },
+        "TintedGlass_Canopy": {
+            "name": "TintedGlass_Canopy",
+            "pbrMetallicRoughness": {"baseColorFactor": [0.04, 0.07, 0.13, 0.46], "metallicFactor": 0.22, "roughnessFactor": 0.04},
+            "alphaMode": "BLEND",
+        },
+        "Interior_Carbon": {
+            "name": "Interior_Carbon",
+            "pbrMetallicRoughness": {"baseColorFactor": [0.07, 0.075, 0.085, 1.0], "metallicFactor": 0.15, "roughnessFactor": 0.65},
+        },
+        "Seat_RedBolster": {
+            "name": "Seat_RedBolster",
+            "pbrMetallicRoughness": {"baseColorFactor": [0.76, 0.08, 0.08, 1.0], "metallicFactor": 0.05, "roughnessFactor": 0.58},
+        },
+        "Tire_Rubber": {
+            "name": "Tire_Rubber",
+            "pbrMetallicRoughness": {"baseColorFactor": [0.05, 0.052, 0.056, 1.0], "metallicFactor": 0.02, "roughnessFactor": 0.88},
+        },
+        "Alloy_Rim": {
+            "name": "Alloy_Rim",
+            "pbrMetallicRoughness": {"baseColorFactor": [0.78, 0.81, 0.86, 1.0], "metallicFactor": 0.95, "roughnessFactor": 0.16},
+        },
+        "Brake_Rotor": {
+            "name": "Brake_Rotor",
+            "pbrMetallicRoughness": {"baseColorFactor": [0.62, 0.64, 0.68, 1.0], "metallicFactor": 0.92, "roughnessFactor": 0.28},
+        },
+        "Brake_Caliper": {
+            "name": "Brake_Caliper",
+            "pbrMetallicRoughness": {"baseColorFactor": [0.92, 0.06, 0.05, 1.0], "metallicFactor": 0.42, "roughnessFactor": 0.24},
+        },
+        "LED_Headlights": {
+            "name": "LED_Headlights",
+            "pbrMetallicRoughness": {"baseColorFactor": [1.0, 0.97, 0.90, 1.0], "metallicFactor": 0.1, "roughnessFactor": 0.1},
+            "emissiveFactor": [1.0, 0.96, 0.86],
+        },
+        "LED_Taillights": {
+            "name": "LED_Taillights",
+            "pbrMetallicRoughness": {"baseColorFactor": [1.0, 0.06, 0.06, 1.0], "metallicFactor": 0.1, "roughnessFactor": 0.12},
+            "emissiveFactor": [1.0, 0.05, 0.05],
+        },
+        "Chrome_Trim": {
+            "name": "Chrome_Trim",
+            "pbrMetallicRoughness": {"baseColorFactor": [0.90, 0.92, 0.96, 1.0], "metallicFactor": 0.98, "roughnessFactor": 0.10},
+        },
+    }
+    mat_order = list(mat_defs.keys())
+    mat_idx_map = {k: i for i, k in enumerate(mat_order)}
+
+    bin_buf = bytearray()
+    buffer_views: list[dict[str, Any]] = []
+    accessors: list[dict[str, Any]] = []
+
+    def push_bytes(raw: bytes, target: int | None = None) -> int:
+        while len(bin_buf) % 4 != 0:
+            bin_buf.append(0)
+        off = len(bin_buf)
+        bin_buf.extend(raw)
+        bv: dict[str, Any] = {"buffer": 0, "byteOffset": off, "byteLength": len(raw)}
+        if target is not None:
+            bv["target"] = target
+        buffer_views.append(bv)
+        return len(buffer_views) - 1
+
+    def push_accessor(arr: np.ndarray, comp_type: int, acc_type: str, target: int, include_minmax: bool = False) -> int:
+        bv_idx = push_bytes(np.ascontiguousarray(arr).tobytes(), target=target)
+        acc: dict[str, Any] = {"bufferView": bv_idx, "componentType": comp_type, "count": int(len(arr)), "type": acc_type}
+        if include_minmax:
+            acc["min"] = [float(x) for x in arr.min(axis=0)]
+            acc["max"] = [float(x) for x in arr.max(axis=0)]
+        accessors.append(acc)
+        return len(accessors) - 1
+
+    livery_bv = push_bytes(_synth_gt_livery_jpeg(), target=None)
+    mat_defs["CarPaint_Crimson"]["pbrMetallicRoughness"]["baseColorTexture"] = {"index": 0}
+
+    total_tris = 0
+    total_verts = 0
+
+    def emit_primitives(builder: NativeMeshBuilder) -> list[dict[str, Any]]:
+        nonlocal total_tris, total_verts
+        prims: list[dict[str, Any]] = []
+        for mn, items in builder.buckets.items():
+            ps, ns, us, ts = [], [], [], []
+            vo = 0
+            for p, n, u0, idx, _ in items:
+                ps.append(p)
+                ns.append(n)
+                us.append(u0)
+                ts.append(idx + vo)
+                vo += len(p)
+            p_cat = np.concatenate(ps, axis=0)
+            n_cat = np.concatenate(ns, axis=0)
+            u_cat = np.concatenate(us, axis=0)
+            t_cat = np.concatenate(ts, axis=0).reshape(-1)
+            c_cat = compute_vertex_ao(p_cat, n_cat)
+            total_tris += len(t_cat) // 3
+            total_verts += len(p_cat)
+            ap = push_accessor(p_cat, 5126, "VEC3", 34962, include_minmax=True)
+            an = push_accessor(n_cat, 5126, "VEC3", 34962)
+            au = push_accessor(u_cat, 5126, "VEC2", 34962)
+            ac = push_accessor(c_cat, 5126, "VEC4", 34962)
+            if len(p_cat) < 65535:
+                ai = push_accessor(t_cat.astype(np.uint16), 5123, "SCALAR", 34963)
+            else:
+                ai = push_accessor(t_cat.astype(np.uint32), 5125, "SCALAR", 34963)
+            prims.append({"attributes": {"POSITION": ap, "NORMAL": an, "TEXCOORD_0": au, "COLOR_0": ac}, "indices": ai, "material": mat_idx_map[mn]})
+        return prims
+
+    chassis_prims = emit_primitives(chassis)
+    wheel_prims = emit_primitives(wheel_mb)
+    while len(bin_buf) % 4 != 0:
+        bin_buf.append(0)
+
+    gltf: dict[str, Any] = {
+        "asset": {"version": "2.0", "generator": "CereBuild Native Geometry Compiler v2.0 (GT7 Supercar)"},
+        "extensionsUsed": ["KHR_materials_clearcoat"],
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [
+            {"name": "SolarisGT_Supercar", "children": [1, 2, 3, 4, 5]},
+            {"name": "SupercarBody", "mesh": 0},
+            {"name": "Wheel_FL", "mesh": 1, "translation": [-0.86, 0.34,  1.30]},
+            {"name": "Wheel_FR", "mesh": 1, "translation": [ 0.86, 0.34,  1.30]},
+            {"name": "Wheel_RL", "mesh": 1, "translation": [-0.86, 0.34, -1.30]},
+            {"name": "Wheel_RR", "mesh": 1, "translation": [ 0.86, 0.34, -1.30]},
+        ],
+        "meshes": [
+            {"name": "SupercarBodyMesh", "primitives": chassis_prims},
+            {"name": "ForgedWheelMesh", "primitives": wheel_prims},
+        ],
+        "materials": [mat_defs[k] for k in mat_order],
+        "samplers": [{"magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497}],
+        "images": [{"bufferView": livery_bv, "mimeType": "image/jpeg"}],
+        "textures": [{"sampler": 0, "source": 0}],
+        "bufferViews": buffer_views,
+        "accessors": accessors,
+        "buffers": [{"byteLength": len(bin_buf)}],
+    }
+    json_bytes = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    while len(json_bytes) % 4 != 0:
+        json_bytes += b" "
+    total_len = 12 + 8 + len(json_bytes) + 8 + len(bin_buf)
+    out_glb.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_glb, "wb") as f:
+        f.write(struct.pack("<4sII", b"glTF", 2, total_len))
+        f.write(struct.pack("<II", len(json_bytes), 0x4E4F534A))
+        f.write(json_bytes)
+        f.write(struct.pack("<II", len(bin_buf), 0x004E4942))
+        f.write(bin_buf)
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    return {
+        "schema": SCHEMA,
+        "ok": True,
+        "wrong_acc": 0,
+        "asset": "gt_supercar",
+        "out_glb": str(out_glb),
+        "size_kb": round(out_glb.stat().st_size / 1024.0, 1),
+        "nodes": len(gltf["nodes"]),
+        "materials": len(mat_order),
+        "embedded_textures": 1,
+        "triangles": int(total_tris),
+        "vertices": int(total_verts),
+        "elapsed_ms": elapsed_ms,
+    }
+
+
 def main() -> int:
-    ap = argparse.ArgumentParser(description="CereBuild Native Zero-Blender Geometry Compiler")
+    ap = argparse.ArgumentParser(description="CereBuild Native Zero-Blender Geometry Compiler v2.0")
+    ap.add_argument("--asset", choices=("world", "gt_supercar"), default="world")
     ap.add_argument("--ir", type=Path, default=DEFAULT_IR)
     ap.add_argument("--out-glb", type=Path, default=MEDIA_DIR / "zen_sanctuary_cerebuild_native.glb")
     args = ap.parse_args()
-    ir = json.loads(args.ir.read_text(encoding="utf-8"))
-    res = compile_world_ir_to_glb(ir, args.out_glb)
+    if args.asset == "gt_supercar":
+        res = compile_gt_supercar_glb(args.out_glb)
+    else:
+        ir = json.loads(args.ir.read_text(encoding="utf-8"))
+        res = compile_world_ir_to_glb(ir, args.out_glb)
     print(json.dumps(res, indent=2, ensure_ascii=True))
     return 0
 
