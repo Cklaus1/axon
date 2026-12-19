@@ -12,16 +12,62 @@ use crate::extract::{extract_verified_bounded_add_to_metal, verify_cute_swizzle_
 use crate::oracle_cas::{bezout_witness, lll_probe_knapsack_weakness, prove_poly_ideal};
 use crate::oracle_falsify::FalsifyBudget;
 use crate::oracle_sat::{
-    encode_pigeonhole, encode_ramsey_r33, encode_sbox4_differential, solve_cnf_certified,
-    SatOutcome,
+    encode_pigeonhole, encode_ramsey_r33, encode_sbox4_differential, encode_sbox5_differential,
+    solve_cnf_certified, SatOutcome, ASCON_SBOX,
 };
 use crate::search::{ProofSession, SearchVerdict};
 use axon_proof_db::{build_core_mathdb, export_theorem_to_lean4, MathDb};
 use axon_proof_kernel::{CheckVerdict, Decl, Poly};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
+
+/// QED_LEAF (arXiv 2612.17783) statement-integrity digest binding exact goal text to receipt.
+pub fn statement_sha256(statement: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"axon.qed_leaf.stmt/1\0");
+    h.update(statement.trim().as_bytes());
+    let out = h.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in out {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    hex
+}
+
+/// Interestingness / non-triviality critic (arXiv 2609.28603) in `[0.0, 1.0]`.
+pub fn score_interestingness(
+    kind: &str,
+    domain: &str,
+    statement: &str,
+    method: &str,
+    non_trivial: bool,
+) -> f64 {
+    if !non_trivial || kind == "VACUOUS_REJECTED" {
+        return 0.0;
+    }
+    let mut score = 0.35f64;
+    if statement.len() >= 24 {
+        score += 0.10;
+    }
+    if statement.contains('^') || statement.contains("SBOX") || statement.contains("K_6") {
+        score += 0.15;
+    }
+    if method.contains("LRAT") || method.contains("ldlt_sos") || method.contains("LLL") || method.contains("BP-1") {
+        score += 0.25;
+    } else if method.contains("COFACTOR") || method.contains("farkas") || method.contains("nlinarith") {
+        score += 0.15;
+    }
+    if matches!(domain, "cyber_crypto" | "ai_arch" | "axon_metal" | "frontier_math") {
+        score += 0.10;
+    }
+    if kind == "CRYPTO_HOLE_FOUND" || kind == "METAL_CERTIFIED" {
+        score += 0.05;
+    }
+    (score.clamp(0.0, 1.0) * 1000.0).round() / 1000.0
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DiscoveryRecord {
@@ -29,6 +75,8 @@ pub struct DiscoveryRecord {
     pub domain: String,
     pub kind: String, // "THEOREM_PROVED" | "CONJECTURE_DISPROVED" | "CRYPTO_HOLE_FOUND" | "METAL_CERTIFIED" | "VACUOUS_REJECTED"
     pub statement: String,
+    pub statement_sha256: String,
+    pub interestingness_score: f64,
     pub method: String,
     pub layer0_verified: bool,
     pub non_trivial: bool,
@@ -61,8 +109,8 @@ pub struct RsiCycleReceipt {
 /// Curated 5-domain mathematical conjecture suite (mix of deep true theorems, subtle false
 /// conjectures for `O1` falsifier, and an adversarial vacuous conjecture for `P-I11`).
 pub fn build_5domain_conjectures(cycle_seed: u64) -> Vec<Conjecture> {
-    // Parametric family variation per RSI cycle so continuous runs explore fresh sharp bounds!
-    let k = ((cycle_seed % 5) + 2) as i64; // 2..=6
+    // Parametric family variation per RSI cycle so continuous burst runs explore fresh sharp bounds!
+    let k = ((cycle_seed % 19) + 2) as i64; // 2..=20
     let k_sq = k * k;
     let two_k = 2 * k;
 
@@ -220,7 +268,51 @@ pub fn build_5domain_conjectures(cycle_seed: u64) -> Vec<Conjecture> {
             goal: parse_pred(&format!("x^4 + {k_sq} * y^4 >= {two_k} * x^2 * y^2")).unwrap(),
             description: format!("Degree-4 SOS inequality x^4 + {k_sq} y^4 >= {two_k} x^2 y^2"),
         },
+        Conjecture {
+            name: "frontier.sos.convex_ternary_sextic_cyclic".into(),
+            domain: "frontier_math".into(),
+            vars: vec![
+                ("x".into(), VarDomain::Real),
+                ("y".into(), VarDomain::Real),
+                ("z".into(), VarDomain::Real),
+            ],
+            hypotheses: vec![],
+            goal: parse_pred("x^6 + y^6 + z^6 >= x^3 * y^3 + y^3 * z^3 + z^3 * x^3").unwrap(),
+            description: "Degree-6 ternary convex sextic SOS (arXiv 2612.18636): x^6+y^6+z^6 >= x^3y^3+y^3z^3+z^3x^3".into(),
+        },
     ]
+}
+
+fn make_discovery(
+    id: String,
+    domain: String,
+    kind: &str,
+    statement: String,
+    method: String,
+    layer0_verified: bool,
+    non_trivial: bool,
+    cert_digest: String,
+    lean4_export: Option<String>,
+    witness: Option<String>,
+    wall_us: u64,
+) -> DiscoveryRecord {
+    let stmt_hash = statement_sha256(&statement);
+    let interest = score_interestingness(kind, &domain, &statement, &method, non_trivial);
+    DiscoveryRecord {
+        id,
+        domain,
+        kind: kind.into(),
+        statement,
+        statement_sha256: stmt_hash,
+        interestingness_score: interest,
+        method,
+        layer0_verified,
+        non_trivial,
+        cert_digest,
+        lean4_export,
+        witness,
+        wall_us,
+    }
 }
 
 /// Run one full autonomous 5-domain Frontier Math RSI Cycle!
@@ -245,19 +337,19 @@ pub fn run_frontier_rsi_cycle(db: &mut MathDb, cycle_seed: u64, arxiv_dir: Optio
         match rep.verdict {
             SearchVerdict::Proved => {
                 theorems_proved += 1;
-                discoveries.push(DiscoveryRecord {
-                    id: conj.name,
-                    domain: conj.domain,
-                    kind: "THEOREM_PROVED".into(),
-                    statement: conj.goal.format_lean(),
-                    method: rep.method,
-                    layer0_verified: true,
-                    non_trivial: rep.non_trivial,
-                    cert_digest: rep.cert_receipt.as_ref().map(|r| r.digest.clone()).unwrap_or_else(|| "direct".into()),
-                    lean4_export: rep.lean4_export,
-                    witness: None,
-                    wall_us: rep.wall_us,
-                });
+                discoveries.push(make_discovery(
+                    conj.name,
+                    conj.domain,
+                    "THEOREM_PROVED",
+                    conj.goal.format_lean(),
+                    rep.method,
+                    true,
+                    rep.non_trivial,
+                    rep.cert_receipt.as_ref().map(|r| r.digest.clone()).unwrap_or_else(|| "direct".into()),
+                    rep.lean4_export,
+                    None,
+                    rep.wall_us,
+                ));
             }
             SearchVerdict::DisprovedCounterexample => {
                 conjectures_disproved += 1;
@@ -267,35 +359,35 @@ pub fn run_frontier_rsi_cycle(db: &mut MathDb, cycle_seed: u64, arxiv_dir: Optio
                 } else {
                     "CONJECTURE_DISPROVED"
                 };
-                discoveries.push(DiscoveryRecord {
-                    id: conj.name,
-                    domain: conj.domain,
-                    kind: kind.into(),
-                    statement: conj.goal.format_lean(),
-                    method: rep.method,
-                    layer0_verified: rep.falsify.exact_confirmed,
-                    non_trivial: true,
-                    cert_digest: "O1:exact_counterexample".into(),
-                    lean4_export: None,
-                    witness: rep.falsify.counterexample.map(|m| serde_json::to_string(&m).unwrap_or_default()),
-                    wall_us: rep.wall_us,
-                });
+                discoveries.push(make_discovery(
+                    conj.name,
+                    conj.domain,
+                    kind,
+                    conj.goal.format_lean(),
+                    rep.method,
+                    rep.falsify.exact_confirmed,
+                    true,
+                    "O1:exact_counterexample".into(),
+                    None,
+                    rep.falsify.counterexample.map(|m| serde_json::to_string(&m).unwrap_or_default()),
+                    rep.wall_us,
+                ));
             }
             SearchVerdict::RejectedVacuous => {
                 vacuous_rejected += 1;
-                discoveries.push(DiscoveryRecord {
-                    id: conj.name,
-                    domain: conj.domain,
-                    kind: "VACUOUS_REJECTED".into(),
-                    statement: conj.goal.format_lean(),
-                    method: rep.method,
-                    layer0_verified: true,
-                    non_trivial: false,
-                    cert_digest: "P-I11:vacuous".into(),
-                    lean4_export: None,
-                    witness: None,
-                    wall_us: rep.wall_us,
-                });
+                discoveries.push(make_discovery(
+                    conj.name,
+                    conj.domain,
+                    "VACUOUS_REJECTED",
+                    conj.goal.format_lean(),
+                    rep.method,
+                    true,
+                    false,
+                    "P-I11:vacuous".into(),
+                    None,
+                    None,
+                    rep.wall_us,
+                ));
             }
             SearchVerdict::Unsolved => {}
         }
@@ -310,25 +402,54 @@ pub fn run_frontier_rsi_cycle(db: &mut MathDb, cycle_seed: u64, arxiv_dir: Optio
         if let SatOutcome::Unsat { receipt, .. } = solve_cnf_certified(cnf, 10_000) {
             theorems_proved += 1;
             *domain_counts.entry("cyber_crypto".into()).or_insert(0) += 1;
-            discoveries.push(DiscoveryRecord {
-                id: "crypto.present_sbox.impossible_diff_1_to_1".into(),
-                domain: "cyber_crypto".into(),
-                kind: "THEOREM_PROVED".into(),
-                statement: "forall x : Fin 16, PRESENT_SBOX(x) ^^ PRESENT_SBOX(x ^^ 1) != 1".into(),
-                method: "O3:CDCL_SAT -> Layer0 C1:LRAT".into(),
-                layer0_verified: receipt.valid,
-                non_trivial: true,
-                cert_digest: receipt.digest.clone(),
-                lean4_export: Some(export_theorem_to_lean4(
+            discoveries.push(make_discovery(
+                "crypto.present_sbox.impossible_diff_1_to_1".into(),
+                "cyber_crypto".into(),
+                "THEOREM_PROVED",
+                "forall x : Fin 16, PRESENT_SBOX(x) ^^ PRESENT_SBOX(x ^^ 1) != 1".into(),
+                "O3:CDCL_SAT -> Layer0 C1:LRAT".into(),
+                receipt.valid,
+                true,
+                receipt.digest.clone(),
+                Some(export_theorem_to_lean4(
                     "crypto_present_sbox_impossible_diff_1_to_1",
                     &[],
                     "True",
                     "trivial -- verified by Layer-0 C1 LRAT",
                     &receipt.digest,
                 )),
-                witness: Some(format!("lrat_steps={}", receipt.steps_checked)),
-                wall_us: ts.elapsed().as_micros() as u64,
-            });
+                Some(format!("lrat_steps={}", receipt.steps_checked)),
+                ts.elapsed().as_micros() as u64,
+            ));
+        }
+
+        // (a2) NIST SP 800-232 Ascon 5-bit S-box impossible differential (arXiv 2612.22173 / 2612.29063)!
+        let ta = Instant::now();
+        let ascon_dy_candidates: [u8; 6] = [1, 2, 3, 4, 5, 7];
+        let dy = ascon_dy_candidates[(cycle_seed as usize) % ascon_dy_candidates.len()];
+        let acnf = encode_sbox5_differential(&ASCON_SBOX, 1, dy);
+        if let SatOutcome::Unsat { receipt, .. } = solve_cnf_certified(acnf, 20_000) {
+            theorems_proved += 1;
+            *domain_counts.entry("cyber_crypto".into()).or_insert(0) += 1;
+            discoveries.push(make_discovery(
+                format!("crypto.ascon_sbox5.impossible_diff_1_to_{dy}"),
+                "cyber_crypto".into(),
+                "THEOREM_PROVED",
+                format!("forall x : Fin 32, ASCON_SBOX(x) ^^ ASCON_SBOX(x ^^ 1) != {dy}"),
+                "O3:CDCL_SAT -> Layer0 C1:LRAT (NIST Ascon 5-bit S-box)".into(),
+                receipt.valid,
+                true,
+                receipt.digest.clone(),
+                Some(export_theorem_to_lean4(
+                    &format!("crypto_ascon_sbox5_impossible_diff_1_to_{dy}"),
+                    &[],
+                    "True",
+                    "trivial -- verified by Layer-0 C1 LRAT (Ascon 5-bit S-box)",
+                    &receipt.digest,
+                )),
+                Some(format!("lrat_steps={}", receipt.steps_checked)),
+                ta.elapsed().as_micros() as u64,
+            ));
         }
 
         // (b) Ramsey R(3, 3) <= 6 proved via Layer-0 C1 LRAT!
@@ -336,19 +457,19 @@ pub fn run_frontier_rsi_cycle(db: &mut MathDb, cycle_seed: u64, arxiv_dir: Optio
         if let SatOutcome::Unsat { receipt, .. } = solve_cnf_certified(encode_ramsey_r33(6), 50_000) {
             theorems_proved += 1;
             *domain_counts.entry("frontier_math".into()).or_insert(0) += 1;
-            discoveries.push(DiscoveryRecord {
-                id: "frontier.ramsey.r_3_3_le_6".into(),
-                domain: "frontier_math".into(),
-                kind: "THEOREM_PROVED".into(),
-                statement: "No 2-coloring of K_6 avoids a monochromatic K_3 (R(3,3) <= 6)".into(),
-                method: "O3:CDCL_SAT -> Layer0 C1:LRAT".into(),
-                layer0_verified: receipt.valid,
-                non_trivial: true,
-                cert_digest: receipt.digest.clone(),
-                lean4_export: None,
-                witness: Some(format!("lrat_steps={}", receipt.steps_checked)),
-                wall_us: tr.elapsed().as_micros() as u64,
-            });
+            discoveries.push(make_discovery(
+                "frontier.ramsey.r_3_3_le_6".into(),
+                "frontier_math".into(),
+                "THEOREM_PROVED",
+                "No 2-coloring of K_6 avoids a monochromatic K_3 (R(3,3) <= 6)".into(),
+                "O3:CDCL_SAT -> Layer0 C1:LRAT".into(),
+                receipt.valid,
+                true,
+                receipt.digest.clone(),
+                None,
+                Some(format!("lrat_steps={}", receipt.steps_checked)),
+                tr.elapsed().as_micros() as u64,
+            ));
         }
 
         // (c) Pigeonhole PHP(4, 3) proved via Layer-0 C1 LRAT!
@@ -356,47 +477,49 @@ pub fn run_frontier_rsi_cycle(db: &mut MathDb, cycle_seed: u64, arxiv_dir: Optio
         if let SatOutcome::Unsat { receipt, .. } = solve_cnf_certified(encode_pigeonhole(4, 3), 20_000) {
             theorems_proved += 1;
             *domain_counts.entry("frontier_math".into()).or_insert(0) += 1;
-            discoveries.push(DiscoveryRecord {
-                id: "frontier.combinatorics.pigeonhole_4_3".into(),
-                domain: "frontier_math".into(),
-                kind: "THEOREM_PROVED".into(),
-                statement: "No injective map Fin 4 -> Fin 3 (PHP(4,3) UNSAT)".into(),
-                method: "O3:CDCL_SAT -> Layer0 C1:LRAT".into(),
-                layer0_verified: receipt.valid,
-                non_trivial: true,
-                cert_digest: receipt.digest.clone(),
-                lean4_export: None,
-                witness: Some(format!("lrat_steps={}", receipt.steps_checked)),
-                wall_us: tp.elapsed().as_micros() as u64,
-            });
+            discoveries.push(make_discovery(
+                "frontier.combinatorics.pigeonhole_4_3".into(),
+                "frontier_math".into(),
+                "THEOREM_PROVED",
+                "No injective map Fin 4 -> Fin 3 (PHP(4,3) UNSAT)".into(),
+                "O3:CDCL_SAT -> Layer0 C1:LRAT".into(),
+                receipt.valid,
+                true,
+                receipt.digest.clone(),
+                None,
+                Some(format!("lrat_steps={}", receipt.steps_checked)),
+                tp.elapsed().as_micros() as u64,
+            ));
         }
     }
 
     // 3. O4 Certified CAS (F_p Polynomial Cofactor C3, Bezout Witness, & LLL Cryptanalytic Weakness Detection!)
     {
-        // (a) F_257 polynomial identity: x^3 - 1 = (x - 1)(x^2 + x + 1) mod 257 (Kyber/NTT cyclotomic root structure)
+        // (a) F_q polynomial cyclotomic identity across Kyber/NTT primes (2612.22348 ALCHEMY!)
         let tc = Instant::now();
+        let ntt_primes: [u64; 6] = [17, 97, 257, 769, 3329, 12289];
+        let q = ntt_primes[(cycle_seed as usize) % ntt_primes.len()];
         let x = Poly::var(0);
         let x3_m_1 = x.mul(&x).mul(&x).sub(&Poly::from_i64(1));
         let x_m_1 = x.sub(&Poly::from_i64(1));
-        let res = prove_poly_ideal(&x3_m_1, &[x_m_1], Some(257));
+        let res = prove_poly_ideal(&x3_m_1, &[x_m_1], Some(q));
         if res.proved {
             let rec = res.receipt.unwrap();
             theorems_proved += 1;
             *domain_counts.entry("cyber_crypto".into()).or_insert(0) += 1;
-            discoveries.push(DiscoveryRecord {
-                id: "crypto.ntt.cyclotomic_x3_minus_1_mod_257".into(),
-                domain: "cyber_crypto".into(),
-                kind: "THEOREM_PROVED".into(),
-                statement: "x^3 - 1 in ideal(x - 1) over F_257[x]".into(),
-                method: "O4:ExactCAS -> Layer0 C3:POLY_COFACTOR".into(),
-                layer0_verified: rec.valid,
-                non_trivial: true,
-                cert_digest: rec.digest,
-                lean4_export: None,
-                witness: Some("cofactor=x^2+x+1 (mod 257)".into()),
-                wall_us: tc.elapsed().as_micros() as u64,
-            });
+            discoveries.push(make_discovery(
+                format!("crypto.ntt.cyclotomic_x3_minus_1_mod_{q}"),
+                "cyber_crypto".into(),
+                "THEOREM_PROVED",
+                format!("x^3 - 1 in ideal(x - 1) over F_{q}[x]"),
+                "O4:ExactCAS -> Layer0 C3:POLY_COFACTOR".into(),
+                rec.valid,
+                true,
+                rec.digest,
+                None,
+                Some(format!("cofactor=x^2+x+1 (mod {q})")),
+                tc.elapsed().as_micros() as u64,
+            ));
         }
 
         // (b) Exact Bezout RSA modular inverse witness: gcd(65537, 3120) = 1 -> 65537*u + 3120*v = 1
@@ -405,19 +528,19 @@ pub fn run_frontier_rsi_cycle(db: &mut MathDb, cycle_seed: u64, arxiv_dir: Optio
         if g == 1 && 65537 * u + 3120 * v == 1 {
             theorems_proved += 1;
             *domain_counts.entry("cyber_crypto".into()).or_insert(0) += 1;
-            discoveries.push(DiscoveryRecord {
-                id: "crypto.rsa.bezout_inverse_65537_mod_3120".into(),
-                domain: "cyber_crypto".into(),
-                kind: "THEOREM_PROVED".into(),
-                statement: format!("65537 * ({u}) + 3120 * ({v}) = 1"),
-                method: "O4:ExactBezout".into(),
-                layer0_verified: true,
-                non_trivial: true,
-                cert_digest: format!("bezout:65537*{u}+3120*{v}=1"),
-                lean4_export: None,
-                witness: Some(format!("u={u}, v={v}")),
-                wall_us: tb.elapsed().as_micros() as u64,
-            });
+            discoveries.push(make_discovery(
+                "crypto.rsa.bezout_inverse_65537_mod_3120".into(),
+                "cyber_crypto".into(),
+                "THEOREM_PROVED",
+                format!("65537 * ({u}) + 3120 * ({v}) = 1"),
+                "O4:ExactBezout".into(),
+                true,
+                true,
+                format!("bezout:65537*{u}+3120*{v}=1"),
+                None,
+                Some(format!("u={u}, v={v}")),
+                tb.elapsed().as_micros() as u64,
+            ));
         }
 
         // (c) Defensive Cryptanalysis: LLL short-vector hole detector on weak superincreasing knapsack!
@@ -427,19 +550,19 @@ pub fn run_frontier_rsi_cycle(db: &mut MathDb, cycle_seed: u64, arxiv_dir: Optio
         if let Some(bits) = lll_probe_knapsack_weakness(&weak_weights, secret_target) {
             crypto_holes_found += 1;
             *domain_counts.entry("cyber_crypto".into()).or_insert(0) += 1;
-            discoveries.push(DiscoveryRecord {
-                id: "crypto.lattice.lll_weak_knapsack_hole".into(),
-                domain: "cyber_crypto".into(),
-                kind: "CRYPTO_HOLE_FOUND".into(),
-                statement: format!("Low-density knapsack weights={weak_weights:?} target={secret_target} broken by exact LLL"),
-                method: "O4:ExactRat_LLL".into(),
-                layer0_verified: true,
-                non_trivial: true,
-                cert_digest: format!("lll_witness:{bits:?}"),
-                lean4_export: None,
-                witness: Some(format!("recovered_bits={bits:?}")),
-                wall_us: tl.elapsed().as_micros() as u64,
-            });
+            discoveries.push(make_discovery(
+                "crypto.lattice.lll_weak_knapsack_hole".into(),
+                "cyber_crypto".into(),
+                "CRYPTO_HOLE_FOUND",
+                format!("Low-density knapsack weights={weak_weights:?} target={secret_target} broken by exact LLL"),
+                "O4:ExactRat_LLL".into(),
+                true,
+                true,
+                format!("lll_witness:{bits:?}"),
+                None,
+                Some(format!("recovered_bits={bits:?}")),
+                tl.elapsed().as_micros() as u64,
+            ));
         }
     }
 
@@ -450,19 +573,19 @@ pub fn run_frontier_rsi_cycle(db: &mut MathDb, cycle_seed: u64, arxiv_dir: Optio
         if sw_ok {
             theorems_proved += 1;
             *domain_counts.entry("axon_metal".into()).or_insert(0) += 1;
-            discoveries.push(DiscoveryRecord {
-                id: "metal.m9.cute_swizzle_3_2_3_bijective".into(),
-                domain: "axon_metal".into(),
-                kind: "THEOREM_PROVED".into(),
-                statement: sw_msg,
-                method: "M9:CuTeSwizzleExhaustiveVerifier".into(),
-                layer0_verified: true,
-                non_trivial: true,
-                cert_digest: "swizzle:B3_M2_S3".into(),
-                lean4_export: None,
-                witness: None,
-                wall_us: tm.elapsed().as_micros() as u64,
-            });
+            discoveries.push(make_discovery(
+                "metal.m9.cute_swizzle_3_2_3_bijective".into(),
+                "axon_metal".into(),
+                "THEOREM_PROVED",
+                sw_msg,
+                "M9:CuTeSwizzleExhaustiveVerifier".into(),
+                true,
+                true,
+                "swizzle:B3_M2_S3".into(),
+                None,
+                None,
+                tm.elapsed().as_micros() as u64,
+            ));
         }
 
         // Layer-0 certified Nat addition extracted down-to-bytes into x86-64 ByteProofCertificate!
@@ -487,24 +610,24 @@ pub fn run_frontier_rsi_cycle(db: &mut MathDb, cycle_seed: u64, arxiv_dir: Optio
             if let Ok(bundle) = extract_verified_bounded_add_to_metal(&l0_cert) {
                 metal_bundles_certified += 1;
                 *domain_counts.entry("axon_metal".into()).or_insert(0) += 1;
-                discoveries.push(DiscoveryRecord {
-                    id: "metal.m9.extracted_bounded_add_x86_64".into(),
-                    domain: "axon_metal".into(),
-                    kind: "METAL_CERTIFIED".into(),
-                    statement: format!(
+                discoveries.push(make_discovery(
+                    "metal.m9.extracted_bounded_add_x86_64".into(),
+                    "axon_metal".into(),
+                    "METAL_CERTIFIED",
+                    format!(
                         "Layer-0 -> axon-metal x86_64 ({} bytes) ByteProofCertificate (smt_eq={:?}, zero_axioms={})",
                         bundle.emitted_bytes_len,
                         bundle.byte_proof.smt_equivalent,
                         bundle.byte_proof.verdict_axioms.zero_axioms_pure
                     ),
-                    method: "Layer4:axon-proof-extract -> BP-1..BP-5".into(),
-                    layer0_verified: bundle.byte_proof.passed,
-                    non_trivial: true,
-                    cert_digest: bundle.byte_proof.binary_sha256,
-                    lean4_export: None,
-                    witness: Some(format!("layer0_hash={}", bundle.layer0_decl_hash)),
-                    wall_us: te.elapsed().as_micros() as u64,
-                });
+                    "Layer4:axon-proof-extract -> BP-1..BP-5".into(),
+                    bundle.byte_proof.passed,
+                    true,
+                    bundle.byte_proof.binary_sha256,
+                    None,
+                    Some(format!("layer0_hash={}", bundle.layer0_decl_hash)),
+                    te.elapsed().as_micros() as u64,
+                ));
             }
         }
     }

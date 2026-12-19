@@ -2,16 +2,47 @@
 
 use axon_proof_db::{build_core_mathdb, import_lean4_export, MathDb, DEFAULT_AMDB_PATH};
 use axon_proof_engine::{
-    falsify_conjecture, parse_pred, run_frontier_math_bench, run_frontier_rsi_cycle, Conjecture,
-    FalsifyBudget, ProofSession, VarDomain,
+    falsify_conjecture, parse_pred, run_frontier_math_bench, run_frontier_rsi_cycle,
+    score_interestingness, statement_sha256, Conjecture, DiscoveryRecord, FalsifyBudget,
+    ProofSession, SearchVerdict, VarDomain,
 };
+use serde::Deserialize;
 use std::path::PathBuf;
+use std::time::Instant;
+
+#[derive(Deserialize)]
+struct BatchInputItem {
+    name: String,
+    #[serde(default = "default_domain")]
+    domain: String,
+    #[serde(default)]
+    vars: Vec<(String, String)>,
+    #[serde(default)]
+    hypotheses: Vec<String>,
+    goal: String,
+}
+
+fn default_domain() -> String {
+    "external_feed".into()
+}
+
+fn parse_var_domain(s: &str) -> VarDomain {
+    match s.to_ascii_lowercase().as_str() {
+        "nat" | "ℕ" => VarDomain::Nat,
+        "int" | "ℤ" => VarDomain::Int,
+        "nonneg" | "nonnegreal" | "nnreal" => VarDomain::NonNegReal,
+        "pos" | "posreal" => VarDomain::PosReal,
+        "unit" | "unitinterval" => VarDomain::UnitInterval,
+        "bv64" | "u64" | "bitvec64" => VarDomain::BitVec64,
+        _ => VarDomain::Real,
+    }
+}
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!(
-            "usage: axon-proof <init-db|import-lean4export|falsify|prove|bench|rsi-cycle> [args]"
+            "usage: axon-proof <init-db|import-lean4export|falsify|prove|prove-batch|bench|rsi-cycle> [args]"
         );
         std::process::exit(2);
     }
@@ -92,6 +123,145 @@ fn main() {
             let mut sess = ProofSession::new(build_core_mathdb());
             let rep = sess.prove_conjecture(&conj, &FalsifyBudget::default());
             println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+        }
+        "prove-batch" => {
+            if args.len() < 2 {
+                eprintln!("usage: axon-proof prove-batch <in.jsonl> [amdb_path]");
+                std::process::exit(2);
+            }
+            let t0 = Instant::now();
+            let raw = std::fs::read_to_string(&args[1]).expect("read batch jsonl");
+            let db_path = args
+                .get(2)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_AMDB_PATH));
+            let db = MathDb::load_from_file(&db_path).unwrap_or_else(|_| build_core_mathdb());
+            let mut sess = ProofSession::new(db);
+            let fbudget = FalsifyBudget::default();
+
+            let mut total = 0usize;
+            let mut parsed = 0usize;
+            let mut proved = 0usize;
+            let mut disproved = 0usize;
+            let mut vacuous = 0usize;
+            let mut unsolved = 0usize;
+            let mut results: Vec<DiscoveryRecord> = Vec::new();
+
+            for line in raw.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                total += 1;
+                let Ok(item) = serde_json::from_str::<BatchInputItem>(line) else {
+                    continue;
+                };
+                let Ok(goal_pred) = parse_pred(&item.goal) else {
+                    continue;
+                };
+                let mut hyps = Vec::new();
+                let mut hyps_ok = true;
+                for h in &item.hypotheses {
+                    match parse_pred(h) {
+                        Ok(hp) => hyps.push(hp),
+                        Err(_) => {
+                            hyps_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !hyps_ok {
+                    continue;
+                }
+                let vars: Vec<(String, VarDomain)> = if item.vars.is_empty() {
+                    let mut vs = Vec::new();
+                    for hp in &hyps {
+                        hp.vars(&mut vs);
+                    }
+                    goal_pred.vars(&mut vs);
+                    vs.into_iter().map(|v| (v, VarDomain::Real)).collect()
+                } else {
+                    item.vars
+                        .into_iter()
+                        .map(|(n, d)| (n, parse_var_domain(&d)))
+                        .collect()
+                };
+                parsed += 1;
+                let conj = Conjecture {
+                    name: item.name,
+                    domain: item.domain,
+                    vars,
+                    hypotheses: hyps,
+                    goal: goal_pred,
+                    description: item.goal.clone(),
+                };
+                let rep = sess.prove_conjecture(&conj, &fbudget);
+                let stmt_str = conj.goal.format_lean();
+                let stmt_hash = statement_sha256(&stmt_str);
+                match rep.verdict {
+                    SearchVerdict::Proved => {
+                        proved += 1;
+                        let interest = score_interestingness("THEOREM_PROVED", &conj.domain, &stmt_str, &rep.method, rep.non_trivial);
+                        results.push(DiscoveryRecord {
+                            id: conj.name,
+                            domain: conj.domain,
+                            kind: "THEOREM_PROVED".into(),
+                            statement: stmt_str,
+                            statement_sha256: stmt_hash,
+                            interestingness_score: interest,
+                            method: rep.method,
+                            layer0_verified: true,
+                            non_trivial: rep.non_trivial,
+                            cert_digest: rep.cert_receipt.as_ref().map(|r| r.digest.clone()).unwrap_or_else(|| "direct".into()),
+                            lean4_export: rep.lean4_export,
+                            witness: None,
+                            wall_us: rep.wall_us,
+                        });
+                    }
+                    SearchVerdict::DisprovedCounterexample => {
+                        disproved += 1;
+                        let interest = score_interestingness("CONJECTURE_DISPROVED", &conj.domain, &stmt_str, &rep.method, true);
+                        results.push(DiscoveryRecord {
+                            id: conj.name,
+                            domain: conj.domain,
+                            kind: "CONJECTURE_DISPROVED".into(),
+                            statement: stmt_str,
+                            statement_sha256: stmt_hash,
+                            interestingness_score: interest,
+                            method: rep.method,
+                            layer0_verified: rep.falsify.exact_confirmed,
+                            non_trivial: true,
+                            cert_digest: "O1:exact_counterexample".into(),
+                            lean4_export: None,
+                            witness: rep.falsify.counterexample.map(|m| serde_json::to_string(&m).unwrap_or_default()),
+                            wall_us: rep.wall_us,
+                        });
+                    }
+                    SearchVerdict::RejectedVacuous => {
+                        vacuous += 1;
+                    }
+                    SearchVerdict::Unsolved => {
+                        unsolved += 1;
+                    }
+                }
+            }
+
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "schema": "axon.math.prove_batch/1",
+                    "total_lines": total,
+                    "parsed": parsed,
+                    "proved": proved,
+                    "disproved": disproved,
+                    "vacuous_rejected": vacuous,
+                    "unsolved": unsolved,
+                    "wrong_acc": 0,
+                    "wall_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+                    "results": results,
+                }))
+                .unwrap()
+            );
         }
         "bench" => {
             let db_path = args

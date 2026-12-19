@@ -12,8 +12,8 @@ pub mod tactics;
 
 pub use ast_math::{parse_expr, parse_pred, Conjecture, MathExpr, MathPred, VarDomain};
 pub use domains::{
-    build_5domain_conjectures, run_frontier_math_bench, run_frontier_rsi_cycle, DiscoveryRecord,
-    RsiCycleReceipt,
+    build_5domain_conjectures, run_frontier_math_bench, run_frontier_rsi_cycle,
+    score_interestingness, statement_sha256, DiscoveryRecord, RsiCycleReceipt,
 };
 pub use extract::{
     extract_verified_bounded_add_to_metal, verify_cute_swizzle_theorem, ExtractedMetalBundle,
@@ -24,8 +24,8 @@ pub use oracle_cas::{
 };
 pub use oracle_falsify::{falsify_conjecture, FalsifyBudget, FalsifyOutcome};
 pub use oracle_sat::{
-    encode_pigeonhole, encode_ramsey_r33, encode_sbox4_differential, solve_cnf_certified,
-    SatOutcome,
+    encode_pigeonhole, encode_ramsey_r33, encode_sbox4_differential, encode_sbox5_differential,
+    solve_cnf_certified, SatOutcome, ASCON_SBOX,
 };
 pub use oracle_sos::{exact_rational_ldlt, prove_sos_or_farkas, SosProofResult};
 pub use search::{GoalState, GoalStateId, ProofSearchReport, ProofSession, SearchVerdict};
@@ -128,6 +128,44 @@ mod tests {
         let (g, u, v) = bezout_witness(65537, 3120);
         assert_eq!(g, 1);
         assert_eq!(65537 * u + 3120 * v, 1);
+    }
+
+    #[test]
+    fn arxiv_ascon_sbox5_ternary_sextic_and_qed_leaf_integrity() {
+        // arXiv 2612.22173 / 2612.29063: NIST Ascon 5-bit S-box impossible differential (dx=1 -> dy=1)
+        match solve_cnf_certified(encode_sbox5_differential(&ASCON_SBOX, 1, 1), 20_000) {
+            SatOutcome::Unsat { receipt, .. } => assert!(receipt.valid),
+            other => panic!("expected Ascon 5-bit S-box impossible diff 1->1, got {other:?}"),
+        }
+
+        // arXiv 2612.18636: degree-6 ternary convex sextic SOS verified by Layer-0 C2!
+        let mut sess = ProofSession::new(build_core_mathdb());
+        let sextic = Conjecture {
+            name: "convex_ternary_sextic".into(),
+            domain: "frontier_math".into(),
+            vars: vec![
+                ("x".into(), VarDomain::Real),
+                ("y".into(), VarDomain::Real),
+                ("z".into(), VarDomain::Real),
+            ],
+            hypotheses: vec![],
+            goal: parse_pred("x^6 + y^6 + z^6 >= x^3 * y^3 + y^3 * z^3 + z^3 * x^3").unwrap(),
+            description: "degree-6 ternary convex sextic".into(),
+        };
+        let rep = sess.prove_conjecture(&sextic, &FalsifyBudget::default());
+        assert_eq!(rep.verdict, SearchVerdict::Proved, "sextic failed: {rep:?}");
+        assert!(rep.cert_receipt.unwrap().valid);
+
+        // arXiv 2612.17783 (QED_LEAF) + 2609.28603 (Interestingness)
+        let h1 = statement_sha256("x^6 + y^6 + z^6 >= x^3 * y^3 + y^3 * z^3 + z^3 * x^3");
+        let h2 = statement_sha256("x^6 + y^6 + z^6 >= 0");
+        assert_ne!(h1, h2);
+        assert_eq!(h1.len(), 64);
+        assert!(
+            score_interestingness("THEOREM_PROVED", "frontier_math", "x^6 + y^6 + z^6 >= x^3 * y^3", "O2:exact_rational_ldlt_sos", true)
+                > 0.7
+        );
+        assert_eq!(score_interestingness("VACUOUS_REJECTED", "rsi_os", "x >= 999", "P-I11", false), 0.0);
     }
 
     #[test]

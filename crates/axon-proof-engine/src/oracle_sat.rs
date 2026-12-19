@@ -228,6 +228,33 @@ pub fn encode_ramsey_r33(n: usize) -> Vec<Vec<Lit>> {
     clauses
 }
 
+/// Official NIST SP 800-232 Ascon 5-bit S-box (arXiv `2612.22173` / `2612.29063`).
+pub const ASCON_SBOX: [u8; 32] = [
+    0x04, 0x0b, 0x1f, 0x14, 0x1a, 0x15, 0x09, 0x02,
+    0x1b, 0x05, 0x08, 0x12, 0x1d, 0x03, 0x06, 0x1c,
+    0x1e, 0x13, 0x07, 0x0e, 0x00, 0x0d, 0x11, 0x18,
+    0x10, 0x0c, 0x01, 0x19, 0x16, 0x0a, 0x0f, 0x17,
+];
+
+/// Defensive Cryptanalysis Encoder: encode existence of an input `x` (5-bit) such that
+/// `S(x) ^ S(x ^ dx) == dy` for a 5-bit S-box `sbox[32]` (e.g. NIST `ASCON_SBOX`).
+/// When UNSAT, `solve_cnf_certified` emits a Layer-0 `C1` LRAT impossible-differential proof!
+pub fn encode_sbox5_differential(sbox: &[u8; 32], dx: u8, dy: u8) -> Vec<Vec<Lit>> {
+    let mut clauses = Vec::new();
+    for x in 0u8..32u8 {
+        if (sbox[x as usize] ^ sbox[(x ^ (dx & 0x1f)) as usize]) != (dy & 0x1f) {
+            let cl: Vec<Lit> = (0..5)
+                .map(|b| {
+                    let v = (b + 1) as Lit;
+                    if ((x >> b) & 1) == 1 { -v } else { v }
+                })
+                .collect();
+            clauses.push(cl);
+        }
+    }
+    clauses
+}
+
 /// Defensive Cryptanalysis Encoder: encode existence of an input `x` (4-bit) such that
 /// `S(x) ^ S(x ^ dx) == dy` for a 4-bit S-box `sbox[16]`.
 /// When UNSAT, `solve_cnf_certified` produces a Layer-0 LRAT proof that `(dx -> dy)` is an
