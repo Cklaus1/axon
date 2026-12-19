@@ -902,37 +902,34 @@ function _makeFresnelWaterMat(THREE, deepHex, skyHex, specHex, opacity) {
         vec3 viewDir = toCam / camDist;
         float distFade = 1.0 / (1.0 + camDist * 0.016);
         vec2 p = vWorldPos.xz;
-        float d1 = dot(p, vec2(0.45, 0.34)) + uTime * 1.35;
-        float d2 = dot(p, vec2(-0.31, 0.56)) - uTime * 1.05;
-        float d3 = dot(p, vec2(1.15, -0.72)) + uTime * 2.15;
-        float d4 = dot(p, vec2(-1.42, -1.08)) + uTime * 1.85;
-        float w1 = sin(d1 + cos(d2) * 0.7);
-        float w2 = sin(d2 + sin(d3) * 0.5) * 0.70;
-        float w3 = cos(d3 + w1 * 0.45) * 0.45;
-        float w4 = sin(d4) * 0.32;
-        vec3 n = normalize(vec3((w1 + w3) * 0.20 * distFade, 1.0, (w2 + w4) * 0.20 * distFade));
+        // Multi-octave fine capillary Gerstner ripples (zero low-freq tie-dye bullseye loops!)
+        float w1 = sin(dot(p, vec2(1.65, 1.15)) + uTime * 1.45);
+        float w2 = cos(dot(p, vec2(-1.28, 2.05)) - uTime * 1.18) * 0.72;
+        float w3 = sin(dot(p, vec2(3.40, -2.35)) + uTime * 2.10) * 0.44;
+        float w4 = cos(dot(p, vec2(-4.15, -3.20)) + uTime * 1.85) * 0.28;
+        vec3 n = normalize(vec3((w1 + w3) * 0.042 * distFade, 1.0, (w2 + w4) * 0.042 * distFade));
         float om = clamp(1.0 - max(dot(n, viewDir), 0.0), 0.0, 1.0);
         float fresnel = om * om * om;
         vec3 lightDir = normalize(vec3(0.4, 0.68, -0.55));
         vec3 halfVec = lightDir + viewDir;
         vec3 halfDir = halfVec / max(length(halfVec), 0.001);
         float ndh = clamp(dot(n, halfDir), 0.0001, 1.0);
-        float spec = pow(ndh, 54.0);
-        float caustic = smoothstep(0.42, 1.0, abs(w1 * w3 + w2 * w4)) * 0.34 * distFade;
-        // Beer-Lambert shallow-to-deep exponential color absorption + crisp animated shoreline & pier contact foam
+        float spec = pow(ndh, 96.0);
+        float caustic = smoothstep(0.62, 1.0, abs(w1 * w3 + w2 * w4)) * 0.16 * distFade;
+        // Beer-Lambert shallow-to-deep exponential absorption + subtle shoreline contact foam
         float edgeDist = min(min(vUv.x, 1.0 - vUv.x), min(vUv.y, 1.0 - vUv.y));
         float radEdge = clamp(1.0 - length((vUv - vec2(0.5)) * 2.0), 0.0, 1.0);
         float estDepth = clamp(min(edgeDist * 2.2, radEdge) * 4.5, 0.02, 4.5);
         vec3 beerAbsorb = exp(-estDepth * vec3(0.46, 0.16, 0.09));
-        float shoreProx = 1.0 - smoothstep(0.02, 0.22, min(edgeDist * 2.2, radEdge));
-        float foamWave = smoothstep(0.32, 0.85, sin(p.x * 0.22 + uTime * 1.4) * cos(p.y * 0.20 - uTime * 1.1) * 0.5 + 0.5);
-        float foam = smoothstep(0.55, 1.0, shoreProx) * foamWave * 0.72 * distFade;
-        vec3 shallowTint = mix(uDeep, uDeep * 1.45 + vec3(0.08, 0.26, 0.28) * beerAbsorb, clamp(shoreProx * 0.80 + 0.15, 0.0, 1.0));
+        float shoreProx = 1.0 - smoothstep(0.02, 0.16, min(edgeDist * 2.2, radEdge));
+        float foamWave = smoothstep(0.45, 0.88, sin(p.x * 1.4 + uTime * 1.4) * cos(p.y * 1.3 - uTime * 1.1) * 0.5 + 0.5);
+        float foam = smoothstep(0.65, 1.0, shoreProx) * foamWave * 0.42 * distFade;
+        vec3 shallowTint = mix(uDeep, uDeep * 1.32 + vec3(0.06, 0.20, 0.22) * beerAbsorb, clamp(shoreProx * 0.70 + 0.12, 0.0, 1.0));
         vec3 refl = reflect(-viewDir, n);
         vec2 envUv = vec2(atan(refl.z, refl.x) / 6.2831853 + 0.5, clamp(asin(clamp(refl.y, -1.0, 1.0)) / 3.1415926 + 0.5, 0.04, 0.96));
-        vec3 envCol = uHasEnv > 0.5 ? texture2D(uEnvMap, envUv).rgb * 1.15 : uSky;
-        vec3 skyRefl = mix(uSky, envCol, 0.72);
-        vec3 col = clamp(mix(shallowTint, skyRefl, clamp(fresnel * 0.86 + 0.14, 0.0, 1.0)) + uSpec * (spec * 1.18 + caustic) + vec3(0.94, 0.97, 1.0) * foam, vec3(0.0), vec3(2.8));
+        vec3 envCol = uHasEnv > 0.5 ? texture2D(uEnvMap, envUv).rgb * 0.95 : uSky;
+        vec3 skyRefl = mix(uSky, envCol, 0.55);
+        vec3 col = clamp(mix(shallowTint, skyRefl, clamp(fresnel * 0.72 + 0.12, 0.0, 1.0)) + uSpec * (spec * 1.25 + caustic) + vec3(0.94, 0.97, 1.0) * foam, vec3(0.0), vec3(2.4));
         gl_FragColor = vec4(col, clamp(uAlpha * smoothstep(0.0, 0.05, min(edgeDist * 2.2, radEdge) + 0.02), 0.35, 1.0));
       }
     `,
@@ -1195,9 +1192,9 @@ export function initBlockbusterMaps(ctx) {
       } catch (_) {}
     });
   };
-  // Wave 25 + 32: Synchronously hide all Wave 0 flat-box procedural kits before Panel 1 renders (zero P1/P2/P3 yellow pit boxes, green Founders rings, or dark Catacomb tents!)
+  // Wave 25 + 32 + 34: Synchronously hide Wave 0 flat-box procedural kits & flat horizon billboard walls before Panel 1 renders!
   const _hideWave0FlatKits = () => {
-    ['SpeedwayProceduralPits', 'SpeedwayProceduralKit', 'CatacombProceduralAltar', 'CatacombProceduralKit', 'NeonProceduralKit', 'KuroMidnightRamen', 'ChromeCyberClinic', 'ZenProceduralKit', 'FoundersCampusArchitecture'].forEach((kn) => {
+    ['SpeedwayProceduralPits', 'SpeedwayProceduralKit', 'CatacombProceduralAltar', 'CatacombProceduralKit', 'NeonProceduralKit', 'KuroMidnightRamen', 'ChromeCyberClinic', 'ZenProceduralKit', 'FoundersCampusArchitecture', 'gauntlet_fog_mountain_horizon_0', 'gauntlet_fog_mountain_horizon_1', 'gauntlet_fog_mountain_horizon_2'].forEach((kn) => {
       const o = scene.getObjectByName(kn);
       if (o) o.visible = false;
     });
@@ -1317,14 +1314,6 @@ export function initBlockbusterMaps(ctx) {
     pad.position.set(cx, py + 0.11, cz);
     pad.receiveShadow = true;
     (parent || root).add(pad);
-    // Low stone curb rim around inner edge + 8 perimeter boulders for grounded organic transition
-    const curb = new THREE.Mesh(
-      new THREE.TorusGeometry(radius * 0.78, 0.24, 6, 42),
-      new THREE.MeshStandardMaterial({ color: 0x6f685c, map: stoneMap, roughness: 0.88 })
-    );
-    curb.rotation.x = Math.PI / 2;
-    curb.position.set(cx, py + 0.14, cz);
-    (parent || root).add(curb);
     return pad;
   };
 
@@ -1377,7 +1366,7 @@ export function initBlockbusterMaps(ctx) {
 
   // Helper to mount a carved glowing fast-travel signpost at a landmark
   const addFastTravelSignpost = (parent, x, z, accentHex) => {
-    const y = gh(x, z);
+    const y = (worldId === 'sunken_catacombs' || worldId === 'neon_harbor') ? 0.04 : gh(x, z);
     const g = new THREE.Group();
     g.position.set(x, y, z);
     const post = new THREE.Mesh(
@@ -1559,6 +1548,15 @@ export function initBlockbusterMaps(ctx) {
     ocean.position.set(660, -2.4, 80);
     ocean.name = 'SunsetSpeedway_PacificOcean';
     root.add(ocean);
+    // Wave 34: Sculpted Big Sur sandstone coastal headland cliff mesa grounding Sector 2 Pacific Bluff above the ocean!
+    const sec2Bluff = new THREE.Mesh(
+      new THREE.CylinderGeometry(98, 132, 15.0, 28),
+      new THREE.MeshStandardMaterial({ color: 0x9c7648, map: stoneMap, normalMap: stoneNorm, roughness: 0.92 })
+    );
+    sec2Bluff.position.set(280, 3.6, -172);
+    sec2Bluff.receiveShadow = true;
+    sec2Bluff.name = 'SunsetSpeedway_PacificBluffCliff';
+    root.add(sec2Bluff);
     // Wave 22: Crisp Multi-Material Blender FIA Carbon Timing Gantries + Cantilevered Pit Paddocks + Coastal Marina Skiffs
     mountGlb('ss_fia_carbon_gantry_3d.glb', 0, 0.15, -48, 11.5, 0, root);
     mountGlb('ss_fia_carbon_gantry_3d.glb', 280, 11.5, -162, 11.5, -0.55, root);
@@ -2059,8 +2057,8 @@ export function initBlockbusterMaps(ctx) {
     const z2 = new THREE.Group(); z2.name = 'Depth2_FloodedOssuary';
     // Fully closed dark basalt vaulted crypt sphere (ZERO open blue sky gap, ZERO floating ceiling disc!)
     const z2Dome = new THREE.Mesh(
-      new THREE.SphereGeometry(54, 32, 20, 0, Math.PI * 2, 0, Math.PI),
-      new THREE.MeshBasicMaterial({ color: 0x1e1628, map: vaultStoneTex, side: THREE.BackSide, fog: false })
+      new THREE.SphereGeometry(88, 32, 20, 0, Math.PI * 2, 0, Math.PI),
+      new THREE.MeshBasicMaterial({ color: 0x120c1a, map: vaultStoneTex, side: THREE.BackSide, fog: false })
     );
     z2Dome.position.set(-150, 0, -120);
     z2.add(z2Dome);
@@ -2115,19 +2113,19 @@ export function initBlockbusterMaps(ctx) {
     addPatrolGlb('ash_peddler_npc.glb', -154, -122, 4.0, 0.48, 1.78, z2, 2.4, 0.08);
     addPatrolGlb('orion_npc_3d.glb', -144, -124, 3.8, 0.52, 1.80, z2, 4.0, 0.08);
     addPatrolGlb('sable_npc_3d.glb', -152, -114, 4.0, 0.58, 1.82, z2, 5.1, 0.08);
-    const censerGeo = new THREE.OctahedronGeometry(0.32, 0);
+    const censerGeo = new THREE.SphereGeometry(0.06, 6, 6);
     for (let ci = 0; ci < 16; ci++) {
       const cCol = ci % 2 === 0 ? 0xff7b29 : 0x38bdf8;
-      const cm = new THREE.Mesh(censerGeo, new THREE.MeshStandardMaterial({ color: cCol, emissive: cCol, emissiveIntensity: 1.8, roughness: 0.2 }));
+      const cm = new THREE.Mesh(censerGeo, new THREE.MeshStandardMaterial({ color: cCol, emissive: cCol, emissiveIntensity: 1.3, roughness: 0.3 }));
       const cx0 = ci < 8 ? ((ci - 3.5) * 4.2) : (-150 + Math.cos(ci) * 14);
       const cz0 = ci < 8 ? (-6 - (ci % 4) * 7) : (-120 + Math.sin(ci) * 14);
-      cm.position.set(cx0, 3.4, cz0);
+      const cy0 = 6.2 + (ci % 3) * 0.6;
+      cm.position.set(cx0, cy0, cz0);
       (ci < 8 ? z1 : z2).add(cm);
       animatedEntityCount++;
       animatedCallbacks.push((dt, t) => {
-        cm.position.y = 3.2 + Math.sin((t || 0) * 1.9 + ci) * 0.55;
-        cm.position.x = cx0 + Math.cos((t || 0) * 0.9 + ci) * 1.2;
-        cm.rotation.y = (t || 0) * 1.6;
+        cm.position.y = cy0 + Math.sin((t || 0) * 1.9 + ci) * 0.35;
+        cm.position.x = cx0 + Math.cos((t || 0) * 0.9 + ci) * 0.8;
       });
     }
     const z2LightA = new THREE.PointLight(0xff7b29, 7.2, 52); z2LightA.position.set(-146, 5.2, -122); z2.add(z2LightA);
@@ -3139,16 +3137,17 @@ export function initBlockbusterMaps(ctx) {
     }
     geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
     const ln = String(name || '').toLowerCase();
+    const isSoftAmbient = ln.includes('pollen') || ln.includes('dust') || ln.includes('motes') || ln.includes('wind') || ln.includes('shimmer') || ln.includes('glints') || ln.includes('starlight') || ln.includes('spark') || ln.includes('firefl');
     const spriteTex = (ln.includes('fire') || ln.includes('flame') || ln.includes('brazier') || ln.includes('ember') || ln.includes('hearth') || ln.includes('diya')) ? flameTex
       : (ln.includes('petal') || ln.includes('blossom') || ln.includes('confetti')) ? petalTex
       : (ln.includes('rain')) ? rainStreakTex
       : (ln.includes('steam') || ln.includes('mist') || ln.includes('smoke') || ln.includes('spray') || ln.includes('haze') || ln.includes('incense')) ? smokeTex
-      : starSparkTex;
+      : (isSoftAmbient ? softParticleTex : starSparkTex);
     const isSmoke = spriteTex === smokeTex;
     const mat = new THREE.PointsMaterial({
-      size: isSmoke ? size * 1.35 : size * 0.92,
+      size: isSmoke ? size * 1.25 : (isSoftAmbient ? size * 0.52 : size * 0.88),
       map: spriteTex, alphaTest: 0.01, color: colorHex,
-      transparent: true, opacity: isSmoke ? 0.44 : 0.84,
+      transparent: true, opacity: isSmoke ? 0.38 : (isSoftAmbient ? 0.34 : 0.78),
       blending: isSmoke ? THREE.NormalBlending : THREE.AdditiveBlending,
       depthWrite: false,
     });
@@ -3330,11 +3329,11 @@ export function initBlockbusterMaps(ctx) {
     // 8 rich soft-radial VFX layers (5,000+ live particles!)
     addVfxLayer('aether_portal_vortex', 520, 0x38bdf8, 0.56, 0, 2.0, -23, 5.5, 9.5, 3.0, 1.2, 1.8);
     addVfxLayer('aether_gold_runes', 420, 0xfde047, 0.42, 0, 1.5, -23, 8.0, 10.0, 5.0, 0.7, -1.2);
-    addVfxLayer('valley_sun_pollen', 480, 0xfef3c7, 0.34, 0, 1.0, 0, 65, 16, 65, 0.25, 0.8);
-    addVfxLayer('forge_hearth_embers', 220, 0xf97316, 0.42, -14, 1.0, -8, 6, 9, 6, 1.6, 0.6);
-    addVfxLayer('bazaar_lantern_motes', 220, 0xfbbf24, 0.36, 0, 2.2, 6, 26, 8, 26, 0.4, 0.5);
-    addVfxLayer('river_mist', 240, 0xbae6fd, 0.68, 16, 0.4, 8, 14, 3.5, 14, 0.35, 0.4);
-    addVfxLayer('aqueduct_mist_spray', 340, 0xbae6fd, 0.64, 0, 2.2, -26, 22, 9, 18, 0.55, 0.7);
+    addVfxLayer('valley_sun_pollen', 320, 0xfef3c7, 0.18, 0, 1.0, 0, 65, 16, 65, 0.22, 0.7);
+    addVfxLayer('forge_hearth_embers', 220, 0xf97316, 0.38, -14, 1.0, -8, 6, 9, 6, 1.6, 0.6);
+    addVfxLayer('bazaar_lantern_motes', 200, 0xfbbf24, 0.24, 0, 2.2, 6, 26, 8, 26, 0.35, 0.5);
+    addVfxLayer('river_mist', 220, 0xbae6fd, 0.54, 16, 0.4, 8, 14, 3.5, 14, 0.35, 0.4);
+    addVfxLayer('aqueduct_mist_spray', 240, 0xbae6fd, 0.36, 0, 2.2, -26, 22, 9, 18, 0.50, 0.6);
   }
   else if (worldId === 'neon_harbor') {
     playRadiusM = 720;
@@ -3548,12 +3547,11 @@ export function initBlockbusterMaps(ctx) {
       [0, 0.5, -14, 2.4, 2.0, 'steam'], [4, 0.5, -24, 2.2, 1.9, 'steam'],
       [-4, 0.5, -34, 2.2, 1.9, 'steam'], [0, 0.6, -42, 1.6, 1.6, 'fire'],
     ].forEach(([fx, fy, fz, fw, fh, fm]) => addFlipbookFx(fx, fy, fz, fw, fh, fm));
-    addVfxLayer('pit_tire_smoke', 340, 0xfef3c7, 0.44, 0, 0.25, -18, 10, 1.8, 22, 0.45, 0.6);
-    addVfxLayer('exhaust_brake_sparks', 320, 0xff6b2b, 0.42, 0, 0.45, -14, 12, 2.2, 24, 0.55, 1.4);
-    addVfxLayer('track_heat_shimmer', 220, 0xfef08a, 0.48, 0, 0.7, -24, 14, 3.0, 32, 0.45, 0.5);
-    addVfxLayer('golden_sunset_dust', 280, 0xfde68a, 0.28, 0, 2.4, -40, 68, 16, 68, 0.18, 0.8);
-    addVfxLayer('coastal_sea_spray', 340, 0xbae6fd, 0.54, 185, 1.0, -110, 55, 12, 55, 0.4, 0.6);
-    addVfxLayer('gantry_flood_motes', 140, 0xfffbeb, 0.30, 0, 5.5, -48, 14, 5, 10, 0.12, 0.35);
+    addVfxLayer('pit_tire_smoke', 180, 0xe2e8f0, 0.42, 0, 0.22, -6, 3.0, 0.85, 6.0, 0.42, 0.5);
+    addVfxLayer('track_heat_haze', 140, 0xfef08a, 0.36, 0, 0.6, -24, 12, 2.2, 28, 0.38, 0.4);
+    addVfxLayer('golden_sunset_dust', 220, 0xfde68a, 0.20, 0, 3.2, -40, 68, 16, 68, 0.16, 0.7);
+    addVfxLayer('coastal_sea_spray', 320, 0xbae6fd, 0.52, 210, 1.0, -110, 55, 12, 55, 0.4, 0.6);
+    addVfxLayer('gantry_flood_motes', 110, 0xfffbeb, 0.22, 0, 6.0, -48, 14, 5, 10, 0.12, 0.35);
   }
   else if (worldId === 'zen_sanctuary') {
     playRadiusM = 190;
@@ -3951,11 +3949,11 @@ export function initBlockbusterMaps(ctx) {
         if (worldId === 'sunset_speedway' && (tx > 170 || tr > 210 || gh(tx, tz) > 10.0)) continue;
         mountGlb(treeGlb, tx, gh(tx, tz), tz, 11.5 + (ti % 3) * 1.8, ta, root);
       }
-      // Wave 26+32: 2-Draw-Call Real Blender GLB-Instanced Botanical Forest reaching outer hills (ZERO floating saucers!)
-      const FOR_N = (worldId === 'zen_sanctuary') ? 420 : 320;
+      // Wave 26+32+34: Dense 2-Draw-Call Blender GLB-Instanced Botanical Forest carpeting outer hills (ZERO Play-Doh slopes!)
+      const FOR_N = (worldId === 'sunset_speedway') ? 320 : ((worldId === 'taste_arena' || worldId === 'chat_sandbox') ? 520 : 680);
       const fPts = [];
-      const fMinR = (worldId === 'zen_sanctuary') ? 30 : ((worldId === 'taste_arena' || worldId === 'chat_sandbox') ? 88 : 122);
-      const fMaxR = (worldId === 'zen_sanctuary') ? 165 : (worldId === 'sunset_speedway' ? 210 : Math.min(520, Math.max(155, playRadiusM * 0.84)));
+      const fMinR = (worldId === 'zen_sanctuary') ? 26 : ((worldId === 'taste_arena' || worldId === 'chat_sandbox') ? 68 : 98);
+      const fMaxR = (worldId === 'zen_sanctuary') ? 175 : (worldId === 'sunset_speedway' ? 210 : Math.min(520, Math.max(155, playRadiusM * 0.84)));
       for (let fi = 0; fi < FOR_N; fi++) {
         const fa = rnd() * Math.PI * 2;
         const fr = fMinR + Math.pow(rnd(), 0.72) * (fMaxR - fMinR);
@@ -4609,7 +4607,8 @@ export function initBlockbusterMaps(ctx) {
     if (worldId !== 'zen_sanctuary' && worldId !== 'sunset_speedway') {
       const pomDisc = new THREE.Mesh(new THREE.CircleGeometry(14.5, 48), pomMat);
       pomDisc.rotation.x = -Math.PI / 2;
-      pomDisc.position.set(0, (worldId === 'neon_harbor' || worldId === 'sunken_catacombs') ? 0.16 : gh(0, 0) + 0.12, -2);
+      const pomY = (worldId === 'neon_harbor' || worldId === 'sunken_catacombs') ? 0.16 : ((worldId === 'founders_campus' || worldId === 'chat_sandbox' || worldId === 'taste_arena') ? 0.28 : gh(0, 0) + 0.04);
+      pomDisc.position.set(0, pomY, -2);
       pomDisc.name = 'CereWorld_POMReliefPlaza';
       root.add(pomDisc);
     }
@@ -4720,25 +4719,16 @@ export function initBlockbusterMaps(ctx) {
     root.add(_wmRoot);
     diegeticSignCount += 2;
 
-    // Wave 31: 3 Floating Rotating Golden 3D RPG Quest Objective Beacons above key quest board & hero NPC spots!
-    const _qBeaconGeo = new THREE.OctahedronGeometry(0.42, 0);
-    const _qBeaconMat = new THREE.MeshStandardMaterial({ color: 0xfde047, emissive: 0xf59e0b, emissiveIntensity: 1.65, roughness: 0.25, metalness: 0.85 });
-    const _qRingGeo = new THREE.RingGeometry(0.55, 0.72, 24);
-    const _qRingMat = new THREE.MeshBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0.72, side: THREE.DoubleSide });
+    // Wave 34: Subtle diegetic ground interaction rings only (removed floating flat yellow OctahedronGeometry diamonds!)
+    const _qRingGeo = new THREE.RingGeometry(0.48, 0.58, 28);
+    const _qRingMat = new THREE.MeshBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0.34, side: THREE.DoubleSide });
     const _qSpots = [[_qx, _qz], [-_qx * 0.65, _qz + 2.5], [0, _qz - 5.5]];
-    _qSpots.forEach(([bx, bz], bi) => {
+    _qSpots.forEach(([bx, bz]) => {
       const by = (worldId === 'neon_harbor' || worldId === 'sunken_catacombs' || worldId === 'sunset_speedway') ? 0.08 : gh(bx, bz);
-      const dia = new THREE.Mesh(_qBeaconGeo, _qBeaconMat);
-      dia.position.set(bx, by + 3.6, bz);
-      dia.name = 'CereWorld_QuestBeacon_' + bi;
       const ring = new THREE.Mesh(_qRingGeo, _qRingMat);
       ring.rotation.x = -Math.PI / 2;
-      ring.position.set(bx, by + 0.14, bz);
-      root.add(dia, ring);
-      animatedCallbacks.push((dt, t) => {
-        dia.rotation.y = (t || 0) * 1.8 + bi;
-        dia.position.y = by + 3.6 + Math.sin((t || 0) * 2.4 + bi) * 0.28;
-      });
+      ring.position.set(bx, by + 0.12, bz);
+      root.add(ring);
     });
   }
 
@@ -4761,7 +4751,7 @@ export function initBlockbusterMaps(ctx) {
       lampPosList.push([lx, ly, lz]);
     }
   });
-  if (lampPosList.length && worldId !== 'zen_sanctuary' && worldId !== 'sunset_speedway') {
+  if (lampPosList.length && worldId !== 'zen_sanctuary' && worldId !== 'sunset_speedway' && worldId !== 'sunken_catacombs') {
     const lPoleInst = new THREE.InstancedMesh(lampPoleGeo, lampPostMat, lampPosList.length);
     const lGlobeInst = new THREE.InstancedMesh(lampGlobeGeo, lampGlobeMat, lampPosList.length);
     const lDm = new THREE.Object3D();
