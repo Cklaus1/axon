@@ -2652,11 +2652,6 @@ export function initBlockbusterMaps(ctx) {
         ring.material.opacity = 0.55 * (1.0 - k);
       });
     }
-    // 4 billowing steam/mist flipbooks around waterfall base
-    addFlipbookFx(-2.2, 11.42, -141.0, 2.6, 3.2, 'steam');
-    addFlipbookFx(2.2, 11.42, -141.0, 2.6, 3.2, 'steam');
-    addFlipbookFx(0, 11.42, -140.0, 3.0, 3.4, 'steam');
-    addFlipbookFx(0, 11.42, -142.4, 2.4, 3.0, 'steam');
     animatedCallbacks.push((dt, t) => {
       wfTex.offset.y = ((t || 0) * 0.85) % 1.0;
       waterfallMat.emissiveIntensity = 0.32 + Math.sin((t || 0) * 4.2) * 0.08;
@@ -3579,9 +3574,10 @@ export function initBlockbusterMaps(ctx) {
         return res;
       };
     }
-    // 10 Zen Sanctuary 4x4 Flipbook VFX emitters (incense smoke, tea-house steam, waterfall mist, shrine lantern flames!)
+    // 14 Zen Sanctuary 4x4 Flipbook VFX emitters (incense smoke, tea-house steam, waterfall plunge mist, shrine lantern flames!)
     [
       [-6, 1.5, -10, 2.4, 3.0, 'steam'], [4, 1.2, -16, 2.2, 3.0, 'steam'], [0, 12.6, -138, 6.0, 5.2, 'steam'],
+      [-2.2, 11.42, -141.0, 3.2, 3.6, 'steam'], [2.2, 11.42, -141.0, 3.2, 3.6, 'steam'], [0, 11.42, -140.0, 3.6, 3.8, 'steam'], [0, 11.42, -142.4, 3.0, 3.4, 'steam'],
       [-14, gh(-14, -66) + 1.2, -66, 3.2, 3.6, 'steam'], [0, 0.4, 0, 3.2, 2.4, 'steam'], [14, 0.8, -12, 2.2, 2.8, 'steam'],
       [-8, 1.8, -6, 1.2, 1.6, 'fire'], [8, 1.8, -6, 1.2, 1.6, 'fire'], [-10, gh(-10, -62) + 2.0, -62, 1.3, 1.8, 'fire'], [0, gh(0, -124) + 2.0, -124, 1.4, 1.9, 'fire'],
     ].forEach(([fx, fy, fz, fw, fh, fm]) => addFlipbookFx(fx, fy, fz, fw, fh, fm));
@@ -3757,7 +3753,18 @@ export function initBlockbusterMaps(ctx) {
             if (l && l.isHemisphereLight) { l.color.setHex(skyH); l.intensity = hemiI; }
           });
           if (hideVista) { const _hv = scene.getObjectByName('CereWorld_Hybrid360Vista'); if (_hv) _hv.visible = false; }
-          if (zenLm > 0) { const cw = window.__cereZenCyclesWorld; if (cw && Array.isArray(cw.lightMapMats)) cw.lightMapMats.forEach((m) => { m.lightMapIntensity = zenLm; m.needsUpdate = true; }); }
+          if (zenLm > 0) {
+            const cw = window.__cereZenCyclesWorld;
+            if (cw && Array.isArray(cw.lightMapMats)) {
+              if (!cw._nightGiLm) {
+                const nlm = texLoader.load('/v1/media/files/zen_sanctuary_metal_night_gi_lm.jpg?v=m1');
+                nlm.colorSpace = THREE.SRGBColorSpace;
+                nlm.flipY = false;
+                cw._nightGiLm = nlm;
+              }
+              cw.lightMapMats.forEach((m) => { m.lightMap = cw._nightGiLm; m.lightMapIntensity = 1.25; m.needsUpdate = true; });
+            }
+          }
           if (zenGlow > 0) { const cw = window.__cereZenCyclesWorld; if (cw && Array.isArray(cw.glowMats)) cw.glowMats.forEach((m) => { m.emissiveIntensity = zenGlow; m.needsUpdate = true; }); }
           if (!_seasonLanternGroup) {
             _seasonLanternGroup = new THREE.Group();
