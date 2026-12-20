@@ -107,7 +107,7 @@ STYLE_LENSES: dict[str, dict[str, Any]] = {
         "name": "Arcane Sculpted Oilpaint",
         "category": "anime_painterly",
         "reference": "Arcane (Fortiche Studio) / Dishonored",
-        "prompt_prefix": "Stylized Arcane Fortiche hand-painted 3D frame with bold visible oil-paint strokes, chiseled architectural planes, vibrant rim lighting, rich subsurface skin warmth, and painterly atmospheric dust.",
+        "prompt_prefix": "Stylized Arcane Fortiche hand-painted 3D full-bleed borderless gameplay view (no wooden picture frame or border) with bold visible oil-paint strokes, chiseled architectural planes, vibrant rim lighting, rich subsurface skin warmth, and painterly atmospheric dust.",
         "prompt_suffix": "Crisp geometric brushwork, dramatic teal-and-gold complementary lighting.",
         "negative_guidance": "generic smooth airbrush, noisy photo grain",
         "recommended_worlds": ["aethergate_frontier", "neon_harbor", "taste_arena"],

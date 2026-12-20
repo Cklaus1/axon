@@ -11081,6 +11081,38 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps(_out, indent=2, ensure_ascii=True).encode("utf-8"))
                 else:
                     self._send(200, "application/json", json.dumps(_snap, indent=2, ensure_ascii=True).encode("utf-8"))
+            elif self.path == "/v1/cereworld/sensory/lenses" or self.path.startswith("/v1/cereworld/sensory/lenses?"):
+                _split = urllib.parse.urlsplit(self.path)
+                _qs = urllib.parse.parse_qs(_split.query)
+                _lens_id = str((_qs.get("lens") or [""])[0] or "").strip()
+                _repo_root = str(Path(__file__).resolve().parents[2])
+                if _repo_root not in sys.path:
+                    sys.path.insert(0, _repo_root)
+                from tools.omniworld.cereworld_sensory_engine import (
+                    SCHEMA as _SENSORY_SCHEMA,
+                    AsyncReprojectedShadingLoop,
+                    get_style_lens,
+                    list_style_lenses,
+                )
+                if _lens_id:
+                    _payload = {
+                        "schema": _SENSORY_SCHEMA,
+                        "lens": get_style_lens(_lens_id),
+                        "fp8_config": AsyncReprojectedShadingLoop.fp8_config(),
+                        "preview_lenses_url": "/v1/media/viewer?img=preview_style_lenses_grid.jpg",
+                        "preview_identity_roi_url": "/v1/media/viewer?img=preview_identity_locked_roi_grid.jpg",
+                    }
+                else:
+                    _lenses = list_style_lenses()
+                    _payload = {
+                        "schema": _SENSORY_SCHEMA,
+                        "count": len(_lenses),
+                        "lenses": _lenses,
+                        "fp8_config": AsyncReprojectedShadingLoop.fp8_config(),
+                        "preview_lenses_url": "/v1/media/viewer?img=preview_style_lenses_grid.jpg",
+                        "preview_identity_roi_url": "/v1/media/viewer?img=preview_identity_locked_roi_grid.jpg",
+                    }
+                self._send(200, "application/json", json.dumps(_payload, indent=2, ensure_ascii=True).encode("utf-8"))
             elif self.path == "/v1/media/viewer" or self.path.startswith("/v1/media/viewer?"):
                 _split = urllib.parse.urlsplit(self.path)
                 _qs = urllib.parse.parse_qs(_split.query)
