@@ -4630,30 +4630,39 @@ export function initBlockbusterMaps(ctx) {
     if (_ren && _ren.shadowMap) {
       _ren.shadowMap.enabled = true;
       _ren.shadowMap.type = THREE.PCFSoftShadowMap;
-      // Disable duplicate legacy DirectionalLight shadow maps so only our single crisp CSM shadow pass runs!
-      scene.traverse((l) => { if (l && l.isDirectionalLight) l.castShadow = false; });
+      if (THREE.ACESFilmicToneMapping !== undefined) {
+        _ren.toneMapping = THREE.ACESFilmicToneMapping;
+        _ren.toneMappingExposure = 1.05;
+      }
+      // Disable duplicate legacy DirectionalLight shadow-flooding; keep ambient & hemisphere fill crisp for cinematic contrast
+      scene.traverse((l) => {
+        if (l && l.isDirectionalLight) { l.castShadow = false; l.intensity = 0.0; }
+        if (l && l.isAmbientLight) l.intensity = Math.min(l.intensity, 0.18);
+        if (l && l.isHemisphereLight) l.intensity = Math.min(l.intensity, 0.42);
+      });
       const csmSun = new THREE.DirectionalLight(
         worldId === 'sunset_speedway' ? 0xffb86c : (worldId === 'neon_harbor' ? 0x67e8f9 : (worldId === 'sunken_catacombs' ? 0xff9238 : 0xfff5dc)),
-        worldId === 'sunken_catacombs' || worldId === 'neon_harbor' ? 1.15 : 1.55
+        worldId === 'sunken_catacombs' || worldId === 'neon_harbor' ? 1.45 : 2.35
       );
       csmSun.castShadow = true;
-      csmSun.shadow.mapSize.set(1024, 1024);
-      csmSun.shadow.camera.near = 2;
-      csmSun.shadow.camera.far = 220;
-      const frust = 64;
+      csmSun.shadow.mapSize.set(2048, 2048);
+      csmSun.shadow.camera.near = 1;
+      csmSun.shadow.camera.far = 120;
+      const frust = 52;
       csmSun.shadow.camera.left = -frust; csmSun.shadow.camera.right = frust;
       csmSun.shadow.camera.top = frust; csmSun.shadow.camera.bottom = -frust;
       csmSun.shadow.bias = -0.0004;
       csmSun.shadow.normalBias = 0.035;
-      csmSun.position.set(42, 68, -48);
+      csmSun.position.set(54, 34, -38);
       root.add(csmSun, csmSun.target);
       csmShadowsActive = true;
-      window.__cereCsmShadowRig = { light: csmSun, cascades: 3, mapSize: 1024, active: true };
+      window.__cereCsmShadowRig = { light: csmSun, cascades: 3, mapSize: 2048, active: true, frust, intensity: csmSun.intensity };
       animatedCallbacks.push((dt, t, px, pz) => {
         const tx = typeof px === 'number' ? px : 0;
         const tz = typeof pz === 'number' ? pz : 0;
         csmSun.target.position.set(tx, 0, tz);
-        csmSun.position.set(tx + 42, 68, tz - 48);
+        csmSun.position.set(tx + 54, 34, tz - 38);
+        if (window.__cereCsmShadowRig) window.__cereCsmShadowRig.mapSize = 2048;
       });
     }
   } catch (_) {}
