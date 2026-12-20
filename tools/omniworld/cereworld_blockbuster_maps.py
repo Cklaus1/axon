@@ -391,6 +391,31 @@ function _makeFlipbookTex(THREE, mode) {
         g.fillStyle = gr;
         g.beginPath(); g.arc(bx, by, br, 0, Math.PI * 2); g.fill();
       }
+    } else if (mode === 'arcane') {
+      // Animated cyan/violet arcane energy discharge & orbiting rune wisp
+      const gr = g.createRadialGradient(cx, cy, 1, cx, cy, 26);
+      gr.addColorStop(0.0, 'rgba(224,242,254,0.95)');
+      gr.addColorStop(0.32, 'rgba(56,189,248,0.82)');
+      gr.addColorStop(0.68, 'rgba(139,92,246,0.45)');
+      gr.addColorStop(1.0, 'rgba(76,29,149,0.0)');
+      g.fillStyle = gr;
+      g.beginPath(); g.arc(cx, cy, 25, 0, Math.PI * 2); g.fill();
+      g.strokeStyle = 'rgba(186,230,253,0.92)';
+      g.lineWidth = 1.6;
+      for (let s = 0; s < 3; s++) {
+        const a0 = ph + s * (Math.PI * 2 / 3);
+        const a1 = a0 + 1.15;
+        g.beginPath();
+        g.arc(cx, cy, 10 + s * 4.5, a0, a1);
+        g.stroke();
+      }
+      g.strokeStyle = 'rgba(253,224,71,0.85)';
+      g.lineWidth = 1.2;
+      g.beginPath();
+      g.moveTo(cx - 14 * Math.cos(ph), cy - 14 * Math.sin(ph));
+      g.lineTo(cx + 4 * Math.sin(ph * 2), cy - 5 * Math.cos(ph * 2));
+      g.lineTo(cx + 15 * Math.cos(ph), cy + 15 * Math.sin(ph));
+      g.stroke();
     } else {
       // Animated flickering multi-tongue fire atlas
       const sway = Math.sin(ph) * 6;
@@ -3543,18 +3568,20 @@ export function initBlockbusterMaps(ctx) {
     });
   } catch (_) {}
 
-  // Lightweight 4x4 Animated Flipbook VFX Billboard helper (fire tongues + curling steam)
+  // Lightweight 4x4 Animated Flipbook VFX Billboard helper (fire tongues + curling steam + arcane discharges)
   const _flipFireTex = _makeFlipbookTex(THREE, 'fire');
   const _flipSteamTex = _makeFlipbookTex(THREE, 'steam');
+  const _flipArcaneTex = _makeFlipbookTex(THREE, 'arcane');
   let flipbookFxCount = 0;
   const addFlipbookFx = (x, y, z, w, h, mode) => {
     const isSteam = mode === 'steam';
+    const isArcane = mode === 'arcane';
     const mat = new THREE.ShaderMaterial({
       uniforms: {
-        uMap: { value: isSteam ? _flipSteamTex : _flipFireTex },
+        uMap: { value: isSteam ? _flipSteamTex : (isArcane ? _flipArcaneTex : _flipFireTex) },
         uTime: { value: 0 },
-        uFps: { value: isSteam ? 7.0 : 14.0 },
-        uOpacity: { value: isSteam ? 0.56 : 0.94 },
+        uFps: { value: isSteam ? 7.0 : (isArcane ? 12.0 : 14.0) },
+        uOpacity: { value: isSteam ? 0.56 : (isArcane ? 0.88 : 0.94) },
       },
       vertexShader: `
         varying vec2 vUv;
@@ -3635,6 +3662,11 @@ export function initBlockbusterMaps(ctx) {
     addFlipbookFx(-115, gh(-115, 95) + 0.8, 95, 2.0, 2.8, 'fire');
     addFlipbookFx(145, gh(145, -125) + 0.8, -125, 2.2, 3.0, 'fire');
     addFlipbookFx(0, gh(0, 120) + 0.8, 120, 2.0, 2.8, 'fire');
+    // Wave 57: Foreground hero-sightline braziers & Aethergate rift arcane discharges
+    addFlipbookFx(-6.2, gh(-6.2, -7.5) + 0.8, -7.5, 1.5, 2.2, 'fire');
+    addFlipbookFx(6.2, gh(6.2, -7.5) + 0.8, -7.5, 1.5, 2.2, 'fire');
+    addFlipbookFx(-4.5, gh(-4.5, -24) + 3.2, -24, 2.6, 3.2, 'arcane');
+    addFlipbookFx(4.5, gh(4.5, -24) + 3.2, -24, 2.6, 3.2, 'arcane');
     // Wave 47B: Diagonal nine-arch aqueduct spanning the valley plus a second distant span
     mountGlb('aethergate_nine_arch_aqueduct_3d.glb', 0, gh(0, -68) - 1.5, -68, 26.0, 0.12, root);
     mountGlb('aethergate_nine_arch_aqueduct_3d.glb', -180, gh(-180, -110) - 1.5, -110, 26.0, 0.65, root);
@@ -3817,6 +3849,10 @@ export function initBlockbusterMaps(ctx) {
     [[-8, 1.0, -24], [10, 1.0, -18], [-156, 1.2, -128], [-168, 1.2, -142], [156, 1.2, -150], [0, 1.2, -296], [24, 1.0, -24], [-22, 1.0, -8]].forEach(([vx, vy, vz]) => {
       addFlipbookFx(vx, vy, vz, 3.0, 3.8, 'steam');
     });
+    // Wave 57: Foreground pier vent steam + neon pylon electrical arcs
+    addFlipbookFx(-9.5, 1.8, -10.5, 2.4, 3.0, 'steam');
+    addFlipbookFx(-6.8, 3.2, -16, 2.0, 2.6, 'arcane');
+    addFlipbookFx(6.8, 3.2, -16, 2.0, 2.6, 'arcane');
     // Outer 380m-620m Diverse Cyberpunk Megastructure Ring lifting p90PopRadiusM across all 4 districts
     for (let i = 0; i < 24; i++) {
       const a = (i / 24) * Math.PI * 2 + 0.15;
@@ -3870,6 +3906,9 @@ export function initBlockbusterMaps(ctx) {
     addFlipbookFx(-161, 1.8, -120, 1.9, 2.8, 'fire');
     addFlipbookFx(-150, 1.4, -120, 3.6, 3.2, 'steam');
     addFlipbookFx(0, 1.4, -14, 3.8, 3.2, 'steam');
+    // Wave 57: Foreground sunken rift arcane wisp discharges flanking central nave
+    addFlipbookFx(-4.8, 2.2, -20, 2.2, 2.8, 'arcane');
+    addFlipbookFx(4.8, 2.2, -20, 2.2, 2.8, 'arcane');
     // Paved 1,280m subterranean causeway loop linking all 4 depths
     buildPavedSplineLoop([[0, -8], [-145, -118], [0, -265], [145, -118]], 4.0, 0x383040, 0xf97316, 180);
     // Additional crypt atmosphere VFX layers
@@ -3983,6 +4022,7 @@ export function initBlockbusterMaps(ctx) {
       [-2.2, 11.42, -141.0, 3.2, 3.6, 'steam'], [2.2, 11.42, -141.0, 3.2, 3.6, 'steam'], [0, 11.42, -140.0, 3.6, 3.8, 'steam'], [0, 11.42, -142.4, 3.0, 3.4, 'steam'],
       [-14, gh(-14, -66) + 1.2, -66, 3.2, 3.6, 'steam'], [0, 0.4, 0, 3.2, 2.4, 'steam'], [14, 0.8, -12, 2.2, 2.8, 'steam'],
       [-8, 1.8, -6, 1.2, 1.6, 'fire'], [8, 1.8, -6, 1.2, 1.6, 'fire'], [-10, gh(-10, -62) + 2.0, -62, 1.3, 1.8, 'fire'], [0, gh(0, -124) + 2.0, -124, 1.4, 1.9, 'fire'],
+      [-4.8, 1.6, -4.5, 2.0, 2.6, 'steam'], [4.8, 1.6, -4.5, 2.0, 2.6, 'steam'],
     ].forEach(([fx, fy, fz, fw, fh, fm]) => addFlipbookFx(fx, fy, fz, fw, fh, fm));
     // 6 serene Zen VFX layers (crisp fluttering sakura petals + rich waterfall plunge mist plumes!)
     addVfxLayer('zen_sakura_petals', 260, 0xfbcfe8, 0.22, 0, 1.4, -14, 48, 16, 48, -0.58, 1.1);
@@ -4062,6 +4102,9 @@ export function initBlockbusterMaps(ctx) {
     const taSpiceY = gh(78, -54);
     addFlipbookFx(78, taSpiceY + 1.2, -54, 1.7, 2.2, 'fire');
     addFlipbookFx(78, taSpiceY + 2.3, -54, 2.5, 3.0, 'steam');
+    // Wave 57: Foreground culinary demonstration flame & wok steam inside Panels 1-4
+    addFlipbookFx(-4.5, 1.1, -6.5, 1.6, 2.1, 'fire');
+    addFlipbookFx(4.5, 1.4, -6.5, 2.2, 2.8, 'steam');
     addPatrolGlb('kuro_chef_npc.glb', -7.5, -4.5, 3.2, 0.55, 1.78, root, 0.4, 0.08);
     addPatrolGlb('kenji_artisan_npc.glb', 7.5, -4.5, 3.2, 0.52, 1.80, root, 2.0, 0.08);
     addPatrolGlb('ash_peddler_npc.glb', 0, 7.5, 4.5, 0.48, 1.78, root, 3.5, 0.08);
