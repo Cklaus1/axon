@@ -11106,6 +11106,13 @@ def make_handler(engine: FusenRouterEngine):
                     get_style_lens,
                     list_style_lenses,
                 )
+                _sensory_v3 = {
+                    "schema": "cereworld.sensory_v3.v1",
+                    "capabilities": ["instep_archevolve_dit_graft", "world_space_radiance_cache", "explicit_6buf_lighting", "foveated_1080p_dual_stream", "causal_temporal_kv_cache", "cinematic_aces_optics_glass_water"],
+                    "preview_optics_url": "/v1/media/viewer?img=preview_sensory_v3_optics_grid.jpg",
+                    "preview_instep_1step_url": "/v1/media/viewer?img=preview_sensory_v3_instep_1step.jpg",
+                    "preview_wan22_motion_url": "/v1/media/viewer?img=preview_wan22_motion_8worlds.jpg",
+                }
                 if _lens_id:
                     _payload = {
                         "schema": _SENSORY_SCHEMA,
@@ -11113,6 +11120,7 @@ def make_handler(engine: FusenRouterEngine):
                         "fp8_config": AsyncReprojectedShadingLoop.fp8_config(),
                         "preview_lenses_url": "/v1/media/viewer?img=preview_style_lenses_grid.jpg",
                         "preview_identity_roi_url": "/v1/media/viewer?img=preview_identity_locked_roi_grid.jpg",
+                        "sensory_v3": _sensory_v3,
                     }
                 else:
                     _lenses = list_style_lenses()
@@ -11123,6 +11131,7 @@ def make_handler(engine: FusenRouterEngine):
                         "fp8_config": AsyncReprojectedShadingLoop.fp8_config(),
                         "preview_lenses_url": "/v1/media/viewer?img=preview_style_lenses_grid.jpg",
                         "preview_identity_roi_url": "/v1/media/viewer?img=preview_identity_locked_roi_grid.jpg",
+                        "sensory_v3": _sensory_v3,
                     }
                 self._send(200, "application/json", json.dumps(_payload, indent=2, ensure_ascii=True).encode("utf-8"))
             elif self.path == "/v1/media/viewer" or self.path.startswith("/v1/media/viewer?"):
