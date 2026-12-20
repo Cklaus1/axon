@@ -43,6 +43,7 @@ DEFAULT_STATE_PATH = Path("/var/lib/axon-forge/telemetry/cereworld_leaderboards_
 DEFAULT_SNAPSHOT_PATH = Path("/var/lib/axon-forge/telemetry/cereworld_leaderboards.json")
 CAMPAIGN_DIR = Path("/root/.gemini/antigravity-cli/brain/03c27059-7111-468f-be8c-0eb5af9b72cc/scratch/blockbuster_campaign")
 SENSORY_LB_PATH = CAMPAIGN_DIR / "sensory_leaderboard_v1" / "sensory_leaderboard_v1.json"
+PEOPLE_LB_PATH = CAMPAIGN_DIR / "people_npc_leaderboard_v1" / "people_npc_leaderboard_v1.json"
 GATE56_PATH = Path("/var/lib/axon-forge/telemetry/cereworld_gate56_bible_parity.json")
 CERELEGENDS_DB = Path("/var/lib/axon-forge/telemetry/cereworld_cerelegends.sqlite3")
 DPO_PATH = Path("/var/lib/axon-forge/trainloop-intake/mel_taste_dpo.jsonl")
@@ -368,6 +369,41 @@ def _collect_renderer_efficiency() -> dict[str, Any]:
     }
 
 
+def _collect_people_npc() -> dict[str, Any]:
+    raw = _load_json(PEOPLE_LB_PATH)
+    ranked = raw.get("ranked") if isinstance(raw.get("ranked"), list) else []
+    if not ranked:
+        ranked = raw.get("rows") if isinstance(raw.get("rows"), list) else []
+    rows: list[dict[str, Any]] = []
+    for i, r in enumerate(ranked, 1):
+        if not isinstance(r, dict):
+            continue
+        rows.append({
+            "rank": i,
+            "model": r.get("label") or r.get("model") or r.get("id", ""),
+            "id": r.get("id", ""),
+            "steps": r.get("steps", 0),
+            "latency_ms": float(r.get("avg_ms", r.get("latency_ms", 0.0))),
+            "fps": float(r.get("fps", 0.0)),
+            "vram_gib": float(r.get("peak_vram_gib", r.get("vram_gib", 0.0))),
+            "face_eyes_skin": r.get("face_eyes_skin"),
+            "hands_costume": r.get("hands_costume"),
+            "identity_lock": r.get("identity_lock"),
+            "fable_overall": r.get("fable_overall"),
+            "mel_overall": r.get("mel_overall"),
+        })
+    return {
+        "id": "people_npc_portraits",
+        "pillar": "generative_models",
+        "title": "People, Faces & NPC Close-Up Sensory",
+        "subtitle": "512x512 Character-ROI Dialogue Close-Ups (Sable, Vance, Ash Peddler, Hana) — Blind Fable 5.2 + Mel",
+        "viewer_url": raw.get("viewer_url") or "/v1/media/viewer?img=preview_people_npc_leaderboard_4x6.jpg",
+        "columns": ["rank", "model", "steps", "latency_ms", "fps", "vram_gib", "face_eyes_skin", "hands_costume", "identity_lock", "fable_overall", "mel_overall"],
+        "rows": rows,
+        "submittable": False,
+    }
+
+
 def _collect_critic_calibration() -> dict[str, Any]:
     dpo_count = 0
     if DPO_PATH.is_file():
@@ -451,6 +487,7 @@ def build_leaderboards_snapshot(
     player_state = _load_player_state(state_path)
     boards: dict[str, dict[str, Any]] = {
         "sensory_render": _collect_sensory_render(),
+        "people_npc_portraits": _collect_people_npc(),
         "temporal_video": _collect_temporal_video(),
         "sculpt_3d_pbr": _collect_sculpt_3d(),
         "rigging_mocap": _collect_rigging_mocap(),
@@ -626,8 +663,10 @@ def run_self_test() -> int:
 
         snap = build_leaderboards_snapshot(state_path=st_p, persist=True, snapshot_path=sn_p)
         assert snap["schema"] == SCHEMA
-        assert snap["total_boards"] == 14, snap["total_boards"]
+        assert snap["total_boards"] == 15, snap["total_boards"]
         assert sn_p.is_file()
+        if PEOPLE_LB_PATH.is_file():
+            assert len(snap["boards"]["people_npc_portraits"]["rows"]) >= 6
 
         # Valid submission (faster Speedway lap beats par 78.40 -> rank 1)
         r_ok = submit_leaderboard_entry(
