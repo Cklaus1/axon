@@ -1682,6 +1682,19 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('ss_marshal_post_3d.glb', -295, 6.8, 172, 6.8, Math.PI / 2, root);
     // Wave 60E: CereBuild v2.7 sculpted steel truss motorsport light-bridge gantry & outer coastal landmarks (r=410..540m)
     mountGlb('speedway_start_gantry_3d.glb', 0, 0.08, -22, 9.5, 0, root);
+    // Wave 63: Warm sunlit Pacific coastal cliff fill + terracotta sandstone boulders & palms across Panel 7 mountain face
+    root.add(new THREE.HemisphereLight(0xffd6a5, 0x8c5a38, 1.25));
+    for (let cb = 0; cb < 18; cb++) {
+      const cbx = -105 + (cb % 6) * 42 + ((cb * 11) % 13);
+      const cbz = -185 + Math.floor(cb / 6) * 38;
+      const cby = gh(cbx, cbz);
+      if (Math.abs(cbx) < 18 && cbz > -110) continue;
+      if (cb % 2 === 0) {
+        mountGlb('zen_moss_rock_cluster_3d.glb', cbx, Math.max(0.2, cby), cbz, 9.5 + (cb % 3) * 2.0, cb * 0.7, root, 0xc48b5a);
+      } else {
+        mountGlb('speedway_palm_tree_3d.glb', cbx, Math.max(0.2, cby), cbz, 11.5, cb * 0.9, root);
+      }
+    }
     for (let sp = 0; sp < 36; sp++) {
       const spa = (sp / 36) * Math.PI * 2 + 0.27;
       const spr = 410 + (sp % 5) * 32;
@@ -3690,6 +3703,20 @@ export function initBlockbusterMaps(ctx) {
     // Wave 57: Foreground hero-sightline braziers & Aethergate rift arcane discharges
     addFlipbookFx(-4.5, gh(-4.5, -24) + 3.2, -24, 2.6, 3.2, 'arcane');
     addFlipbookFx(4.5, gh(4.5, -24) + 3.2, -24, 2.6, 3.2, 'arcane');
+    // Wave 63: Shimmering Fresnel Riverwatch River, skiffs, stone bridge & village groves inside Panel 5 & Panel 6 sightlines
+    const rwWaterMat = _makeFresnelWaterMat(THREE, 0x0b3a54, 0x38bdf8, 0xfef08a, 0.90);
+    fresnelWaterMats.push(rwWaterMat);
+    const rwRiver = new THREE.Mesh(new THREE.PlaneGeometry(58, 190), rwWaterMat);
+    rwRiver.rotation.x = -Math.PI / 2;
+    rwRiver.rotation.z = -0.55;
+    rwRiver.position.set(206, gh(204, 92) + 0.18, 94);
+    root.add(rwRiver);
+    mountGlb('cedar_river_skiff.glb', 196, gh(204, 92) + 0.24, 86, 3.2, 0.45, root);
+    mountGlb('cedar_river_skiff.glb', 212, gh(204, 92) + 0.24, 98, 3.2, -0.35, root);
+    mountGlb('fantasy_stone_arch_3d.glb', 192, gh(192, 82), 82, 8.5, 0.55, root);
+    [[182, 74, 'fantasy_village_cottage_3d.glb', 9.2], [224, 88, 'fantasy_oak_tree_3d.glb', 11.5], [186, 108, 'fantasy_oak_tree_3d.glb', 12.0], [226, 112, 'fantasy_village_cottage_3d.glb', 9.0], [216, 70, 'fantasy_oak_tree_3d.glb', 11.0], [-186, -74, 'fantasy_oak_tree_3d.glb', 11.5], [-148, -104, 'fantasy_village_cottage_3d.glb', 9.2], [-182, -104, 'fantasy_oak_tree_3d.glb', 12.0], [-144, -68, 'fantasy_oak_tree_3d.glb', 11.0], [-190, -88, 'fantasy_village_cottage_3d.glb', 9.0]].forEach(([px, pz, pglb, ph], pi) => {
+      mountGlb(pglb, px, gh(px, pz), pz, ph, pi * 0.65, root);
+    });
     // Wave 47B: Diagonal nine-arch aqueduct spanning the valley plus a second distant span
     mountGlb('aethergate_nine_arch_aqueduct_3d.glb', 0, gh(0, -68) - 1.5, -68, 26.0, 0.12, root);
     mountGlb('aethergate_nine_arch_aqueduct_3d.glb', -180, gh(-180, -110) - 1.5, -110, 26.0, 0.65, root);
@@ -4087,11 +4114,20 @@ export function initBlockbusterMaps(ctx) {
       const zng = zn % 3 === 0 ? 'zen_sakura_tree_3d.glb' : (zn % 3 === 1 ? 'fantasy_oak_tree_3d.glb' : 'zen_torii_gate_3d.glb');
       mountGlb(zng, znx, gh(znx, znz), znz, zn % 3 === 2 ? 7.2 : 11.0, zna, root);
     }
+    // Wave 63: 640m paved stone Mistpeak mountain pilgrimage loop + 24 hillside sakura/oak groves cloaking terraced slopes
+    buildPavedSplineLoop([[0, -14], [-65, -55], [-55, -135], [0, -155], [65, -125], [60, -45]], 2.8, 0x8b8678, 0xffb85c, 180);
+    for (let zf = 0; zf < 24; zf++) {
+      const zfx = -82 + (zf % 6) * 32 + ((zf * 7) % 11);
+      const zfz = -142 + Math.floor(zf / 6) * 34;
+      if (Math.abs(zfx) < 16 && zfz > -42) continue;
+      mountGlb(zf % 2 === 0 ? 'zen_sakura_tree_3d.glb' : 'fantasy_oak_tree_3d.glb', zfx, gh(zfx, zfz), zfz, 10.5 + (zf % 3) * 1.4, zf * 0.5, root);
+    }
   }
   else if (worldId === 'chat_sandbox') {
     playRadiusM = 110;
-    // Paved 240m lantern-garden promenade wrapping the twilight courtyard
+    // Paved 240m lantern-garden promenade wrapping the twilight courtyard + Wave 63 440m outer lakeside walking loop
     buildPavedSplineLoop([[0, -24], [26, 0], [0, 24], [-26, 0]], 2.8, 0x8e8896, 0xfde68a, 120);
+    buildPavedSplineLoop([[0, -34], [52, -38], [68, 14], [0, 62], [-66, 12], [-50, -42]], 2.6, 0x7e7688, 0xfde68a, 160);
     // Dense sculpted sakura/oak hillside frame (r=42..92m) so outer hills look lush in Tile 5
     for (let i = 0; i < 20; i++) {
       const a = (i / 20) * Math.PI * 2;
