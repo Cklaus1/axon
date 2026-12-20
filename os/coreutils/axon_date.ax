@@ -1,0 +1,7 @@
+// os/coreutils/axon_date.ax — Zero-glibc verified Axon OS `date` (epoch seconds).
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    sys_write_i64(sys_clock_realtime_sec())
+    0
+}

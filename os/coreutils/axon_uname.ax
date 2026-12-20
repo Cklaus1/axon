@@ -1,0 +1,40 @@
+// os/coreutils/axon_uname.ax — Zero-glibc verified Axon OS `uname [-a|-m|-r|-n]`.
+@[verified]
+@[never_panics]
+fn print_field(buf: i64, off: i64) -> i64 {
+    let mut i = 0
+    while i < 64 && sys_mem_get_u8(buf, off + i) != 0 {
+        sys_write_byte(sys_mem_get_u8(buf, off + i))
+        i += 1
+    }
+    0
+}
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    let buf = sys_mmap_anon(4096)
+    if buf <= 0 { return 1 }
+    if sys_uname(buf) < 0 { sys_munmap(buf, 4096); return 1 }
+    let mut mode = 0
+    if argc >= 2 && sys_argv_byte(argv, 1, 0) == 45 {
+        let c = sys_argv_byte(argv, 1, 1)
+        if c == 97 { mode = 1 } else if c == 109 { mode = 2 } else if c == 114 { mode = 3 } else if c == 110 { mode = 4 }
+    }
+    if mode == 1 {
+        print_field(buf, 0); sys_write_byte(32)
+        print_field(buf, 65); sys_write_byte(32)
+        print_field(buf, 130); sys_write_byte(32)
+        print_field(buf, 195); sys_write_byte(32)
+        print_field(buf, 260); sys_write_byte(10)
+    } else if mode == 2 {
+        print_field(buf, 260); sys_write_byte(10)
+    } else if mode == 3 {
+        print_field(buf, 130); sys_write_byte(10)
+    } else if mode == 4 {
+        print_field(buf, 65); sys_write_byte(10)
+    } else {
+        print_field(buf, 0); sys_write_byte(10)
+    }
+    sys_munmap(buf, 4096)
+    0
+}

@@ -1,0 +1,53 @@
+// os/coreutils/axon_nproc.ax — Zero-glibc verified Axon OS `nproc` via `/proc/cpuinfo`.
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    let arena_sz = 1048576
+    let arena = sys_mmap_anon(arena_sz)
+    if arena <= 0 { return 1 }
+    let path = arena
+    let data = arena + 4096
+    let cap = 1044480
+    // "/proc/cpuinfo\0"
+    sys_mem_set_u8(path, 0, 47)
+    sys_mem_set_u8(path, 1, 112)
+    sys_mem_set_u8(path, 2, 114)
+    sys_mem_set_u8(path, 3, 111)
+    sys_mem_set_u8(path, 4, 99)
+    sys_mem_set_u8(path, 5, 47)
+    sys_mem_set_u8(path, 6, 99)
+    sys_mem_set_u8(path, 7, 112)
+    sys_mem_set_u8(path, 8, 117)
+    sys_mem_set_u8(path, 9, 105)
+    sys_mem_set_u8(path, 10, 110)
+    sys_mem_set_u8(path, 11, 102)
+    sys_mem_set_u8(path, 12, 111)
+    sys_mem_set_u8(path, 13, 0)
+
+    let fd = sys_open_cstr(path, 0, 0)
+    if fd < 0 {
+        sys_munmap(arena, arena_sz)
+        return 1
+    }
+    let mut total = 0
+    while total < cap {
+        let mut want = 65536
+        if cap - total < want { want = cap - total }
+        let n = sys_read_buf(fd, data + total, want)
+        if n <= 0 { break }
+        total += n
+    }
+    sys_close(fd)
+
+    let mut count = 0
+    let mut i = 0
+    while i + 9 <= total {
+        if (i == 0 || sys_mem_get_u8(data, i - 1) == 10) && sys_mem_get_u8(data, i) == 112 && sys_mem_get_u8(data, i + 1) == 114 && sys_mem_get_u8(data, i + 2) == 111 && sys_mem_get_u8(data, i + 3) == 99 && sys_mem_get_u8(data, i + 4) == 101 && sys_mem_get_u8(data, i + 5) == 115 && sys_mem_get_u8(data, i + 6) == 115 && sys_mem_get_u8(data, i + 7) == 111 && sys_mem_get_u8(data, i + 8) == 114 {
+            count += 1
+        }
+        i += 1
+    }
+    sys_munmap(arena, arena_sz)
+    sys_write_i64(count)
+    0
+}
