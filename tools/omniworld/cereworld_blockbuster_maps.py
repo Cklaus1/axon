@@ -1396,6 +1396,7 @@ export function initBlockbusterMaps(ctx) {
     hideLegacyObjects((obj) => {
       const nm = String(obj.name || '').toLowerCase();
       if (nm.includes('castle') || nm.includes('keep') || nm.includes('sanctum') || nm.includes('eventbeacon') || nm.includes('crystal') || nm.includes('observatory') || nm.includes('pavilion') || nm.includes('pagoda') || nm.includes('gazebo') || nm.includes('dome') || nm.includes('temple') || nm.includes('bazaar') || nm.includes('gantry') || nm.includes('traffic')) return true;
+      if ((obj.isLine || obj.isLineLoop || obj.isLineSegments) && (!obj.position || obj.position.y < 2.5)) return true;
       if (obj.isMesh && obj.geometry) {
         const gt = obj.geometry.type;
         if (gt === 'RingGeometry' && obj.geometry.parameters && obj.geometry.parameters.innerRadius >= 20 && obj.geometry.parameters.outerRadius <= 42) return true;
@@ -1423,6 +1424,18 @@ export function initBlockbusterMaps(ctx) {
     sunSprite.renderOrder = -2;
     root.add(sunSprite);
     scene.fog = new THREE.FogExp2(0x3a2622, 0.0012);
+    // Wave 45: Twin dark charcoal rubber tire skidmark strips on Pit Straight braking/drift zone
+    {
+      const skidMat = new THREE.MeshStandardMaterial({ color: 0x111318, roughness: 0.92, metalness: 0.02, transparent: true, opacity: 0.68, depthWrite: false });
+      [-2.1, -0.5].forEach((sx) => {
+        const sk = new THREE.Mesh(new THREE.PlaneGeometry(0.36, 18.0), skidMat);
+        sk.rotation.x = -Math.PI / 2;
+        sk.rotation.z = -0.14;
+        sk.position.set(sx, 0.06, -1.8);
+        sk.name = 'SunsetSpeedway_RubberSkidmark';
+        root.add(sk);
+      });
+    }
     setTimeout(() => hideLegacyObjects((o) => !!(o && o.isMesh && o.geometry && o.geometry.type === 'TorusGeometry' && o.geometry.parameters && o.geometry.parameters.radius >= 3.5)), 500);
     // Keep 9-material Blender GT supercar painted deep metallic crimson clearcoat (never washed-out silver!)
     animatedCallbacks.push(() => {
@@ -2313,6 +2326,22 @@ export function initBlockbusterMaps(ctx) {
     const fcPlaza = new THREE.Mesh(new THREE.CircleGeometry(24, 48), new THREE.MeshStandardMaterial({ color: 0xd6d3d1, map: stoneMap, normalMap: stoneNorm, roughness: 0.80, metalness: 0.04, side: THREE.DoubleSide }));
     fcPlaza.rotation.x = -Math.PI / 2; fcPlaza.position.set(0, 0.24, -4); fcPlaza.receiveShadow = true; fcPlaza.name = 'FoundersCampus_TravertinePlaza';
     root.add(fcPlaza);
+    // Wave 45: Sculpted granite centerpiece reflecting fountain + rising mist & drifting pink sakura blossoms (visible in Panels 1-4!)
+    {
+      const basinRim = new THREE.Mesh(
+        new THREE.CylinderGeometry(3.2, 3.6, 0.48, 32, 1, true),
+        new THREE.MeshStandardMaterial({ color: 0x78716c, map: stoneMap, normalMap: stoneNorm, roughness: 0.68, metalness: 0.08, side: THREE.DoubleSide })
+      );
+      basinRim.position.set(0, 0.48, -11.5); basinRim.receiveShadow = true; basinRim.name = 'FoundersCampus_FountainRim';
+      root.add(basinRim);
+      const fntWaterMat = _makeFresnelWaterMat(THREE, 0x0c4a6e, 0x38bdf8, 0xfef9c3, 0.88);
+      fresnelWaterMats.push(fntWaterMat);
+      const fntWater = new THREE.Mesh(new THREE.CircleGeometry(3.15, 32), fntWaterMat);
+      fntWater.rotation.x = -Math.PI / 2; fntWater.position.set(0, 0.64, -11.5); fntWater.name = 'FoundersCampus_FountainWater';
+      root.add(fntWater);
+      addVfxLayer('campus_fountain_spray', 220, 0xbae6fd, 0.42, 0, 0.75, -11.5, 3.2, 3.4, 3.2, 1.35, 0.5);
+      addVfxLayer('campus_sakura_drift', 260, 0xf9a8d4, 0.34, 0, 2.2, -10.0, 24, 9, 24, -0.35, 0.9);
+    }
     // Wave 40: 28 extra outer hillside sculpted trees (r = 95..195, skipping the bay) so Panel 7 hills read lush
     for (let oi = 0; oi < 28; oi++) {
       const oa = (oi / 28) * Math.PI * 2;
@@ -5148,6 +5177,12 @@ export function initBlockbusterMaps(ctx) {
               delete b.userData.__burstRot0;
             }
           });
+          if (r0.userData && r0.userData.mixer) {
+            try {
+              ['walkAction', 'attackAction', 'dodgeAction'].forEach((k) => { if (r0.userData[k]) r0.userData[k].stop(); });
+              if (r0.userData.idleAction) r0.userData.idleAction.reset().play();
+            } catch (_) {}
+          }
         }
         return;
       }
@@ -5198,10 +5233,24 @@ export function initBlockbusterMaps(ctx) {
         if (rig) {
           if (rig.userData.__burstY0 === undefined) rig.userData.__burstY0 = rig.position.y;
           if (rig.userData.__burstYaw0 === undefined) rig.userData.__burstYaw0 = rig.rotation.y;
+          // Wave 45: Play & seek real skeletal glTF AnimationClips (Walk / AttackSlash / DodgeJump) on playerRig.userData.mixer!
+          if (rig.userData && rig.userData.mixer) {
+            try {
+              const ud = rig.userData;
+              if (ud.idleAction) ud.idleAction.stop();
+              ['walkAction', 'attackAction', 'dodgeAction'].forEach((k) => { if (ud[k]) ud[k].stop(); });
+              const act = (stepIdx === 2 && ud.attackAction) ? ud.attackAction : ((stepIdx === 3 && ud.dodgeAction) ? ud.dodgeAction : ud.walkAction);
+              if (act) {
+                act.reset().play();
+                ud.mixer.setTime(0.15 + stepIdx * 0.24);
+                ud.mixer.update(0);
+              }
+            } catch (_) {}
+          }
           rig.rotation.x = leans[stepIdx];
           rig.position.y = rig.userData.__burstY0 + bob[stepIdx];
           rig.rotation.y = rig.userData.__burstYaw0 + yaws[stepIdx];
-          // Wave 43B: Articulate actual skeletal leg/arm/spine bones into unmistakable high-amplitude locomotion keyframes!
+          // Wave 43B+45: Articulate actual skeletal leg/arm/spine bones (incl. ArmL/ArmR/LegL/LegR) into high-amplitude locomotion keyframes!
           const legSwings = [-0.25, 0.65, -0.58, 0.42];
           const armSwings = [0.22, -0.72, 0.68, -0.45];
           const spineTwists = [-0.08, 0.22, -0.24, 0.14];
@@ -5209,8 +5258,8 @@ export function initBlockbusterMaps(ctx) {
             if (!b || !b.rotation) return;
             const bn = String(b.name || '').toLowerCase();
             if (!bn) return;
-            const isL = bn.includes('left') || bn.endsWith('_l') || bn.includes('.l');
-            const isR = bn.includes('right') || bn.endsWith('_r') || bn.includes('.r');
+            const isL = bn.includes('left') || bn.endsWith('_l') || bn.includes('.l') || bn === 'arml' || bn === 'legl';
+            const isR = bn.includes('right') || bn.endsWith('_r') || bn.includes('.r') || bn === 'armr' || bn === 'legr';
             const isLeg = bn.includes('upleg') || bn.includes('thigh') || bn.includes('leg');
             const isArm = bn.includes('arm') || bn.includes('shoulder');
             const isSpine = bn.includes('spine') || bn.includes('chest') || bn.includes('torso');
