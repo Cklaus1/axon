@@ -1948,6 +1948,9 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('spinner9_flying_car.glb', -152, 4.5, -132, 2.1, 0.5, d2);
     mountGlb('neon_harbor_market_stall.glb', -146, 0, -126, 4.6, -0.3, d2);
     mountGlb('neon_harbor_artisan_kiosk.glb', -172, 0, -130, 4.8, 0.4, d2);
+    // Wave 47B: Bespoke CereBuild v2.5 Titanium & Glass Bio-Clinic Pavilion in d1 & Dr. Sera's Undercity d2
+    mountGlb('neon_cyber_clinic_3d.glb', -20, 0, -24, 9.5, 0.38, d1);
+    mountGlb('neon_cyber_clinic_3d.glb', -162, 0, -142, 10.5, 0.22, d2);
     mountGlb('dr_sera_clinic_npc.glb', -156, 0, -138, 1.78, 0.2, d2);
     mountGlb('detective_vance_npc.glb', -164, 0, -136, 1.82, -0.25, d2);
     mountGlb('echo_synth_npc.glb', -154, 0, -130, 1.76, 0.15, d2);
@@ -2318,6 +2321,9 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('fc_glass_pavilion_3d.glb', 20, 0, -26, 8.0, -0.3, q1);
     mountGlb('sw_coffee_cart_01.glb', 11, 0, -7, 3.2, -0.4, q1);
     mountGlb('sw_gazebo_01.glb', 22, 0, -16, 5.2, 0, q1);
+    // Wave 47B: Bespoke CereBuild v2.5 AI Hardware & Robotics Tech Demo Pavilions
+    mountGlb('fc_tech_demo_booth_3d.glb', -15, 0, -12, 5.6, 0.45, q1);
+    mountGlb('fc_tech_demo_booth_3d.glb', 15, 0, -12, 5.6, -0.45, q1);
     addFastTravelSignpost(q1, 14, -14, 0x38bdf8);
     registerChunk(q1, 0, 0, 400);
 
@@ -2355,6 +2361,7 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('fc_glass_pavilion_3d.glb', 146, gh(146, -116), -116, 8.2, 0.4, q2);
     mountGlb('sw_gazebo_01.glb', 176, gh(176, -106), -106, 5.4, -0.4, q2);
     mountGlb('sw_coffee_cart_01.glb', 154, gh(154, -104), -104, 3.2, 0.3, q2);
+    mountGlb('fc_tech_demo_booth_3d.glb', 156, gh(156, -108), -108, 5.8, -0.3, q2);
     mountGlb('sw_vintage_car_01.glb', 168, gh(168, -98), -98, 2.2, 0.5, q2);
     mountGlb('sw_step_seating_01.glb', 148, gh(148, -98), -98, 3.6, 0.6, q2);
     [[140, -102], [182, -118], [150, -134], [174, -132], [142, -124], [178, -96], [134, -114], [186, -132]].forEach(([tx, tz], i) => {
@@ -2405,6 +2412,7 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('sw_statue_founder_01.glb', -150, gh(-150, -126), -126, 3.6, 0, q3);
     mountGlb('sw_vintage_car_01.glb', -140, gh(-140, -118), -118, 2.2, -0.5, q3);
     mountGlb('sw_step_seating_01.glb', -162, gh(-162, -120), -120, 3.8, 0.4, q3);
+    mountGlb('fc_tech_demo_booth_3d.glb', -146, gh(-146, -124), -124, 5.8, 0.35, q3);
     addPatrolGlb('orion_npc_3d.glb', -150, -128, 6.5, 0.44, 1.80, q3, 0.5);
     addPatrolGlb('sora_zen_hero.glb', -144, -124, 5.2, 0.48, 1.76, q3, 2.1);
     addPatrolGlb('kuro_chef_npc.glb', -158, -124, 4.8, 0.42, 1.78, q3, 3.8);
@@ -3475,10 +3483,13 @@ export function initBlockbusterMaps(ctx) {
     addFlipbookFx(-115, gh(-115, 95) + 0.8, 95, 2.0, 2.8, 'fire');
     addFlipbookFx(145, gh(145, -125) + 0.8, -125, 2.2, 3.0, 'fire');
     addFlipbookFx(0, gh(0, 120) + 0.8, 120, 2.0, 2.8, 'fire');
-    // Outer 380m-590m Frontier Outposts lifting p90PopRadiusM across the full 2.6 km^2 valley!
-    for (let i = 0; i < 40; i++) {
-      const a = (i / 40) * Math.PI * 2 + 0.14;
-      const r = 380 + (i % 4) * 68;
+    // Wave 47B: Diagonal nine-arch aqueduct spanning the valley plus a second distant span
+    mountGlb('aethergate_nine_arch_aqueduct_3d.glb', 0, gh(0, -68) - 1.5, -68, 26.0, 0.12, root);
+    mountGlb('aethergate_nine_arch_aqueduct_3d.glb', -180, gh(-180, -110) - 1.5, -110, 26.0, 0.65, root);
+    // Wave 47B: 56 outer Frontier Outposts lifting p90PopRadiusM past 480m
+    for (let i = 0; i < 56; i++) {
+      const a = (i / 56) * Math.PI * 2 + 0.14;
+      const r = 420 + (i % 6) * 36;
       const fx = Math.cos(a) * r, fz = Math.sin(a) * r;
       mountGlb(i % 3 === 0 ? 'fantasy_watchtower_3d.glb' : (i % 3 === 1 ? 'fantasy_village_cottage_3d.glb' : 'fantasy_oak_tree_3d.glb'), fx, gh(fx, fz), fz, i % 3 === 0 ? 15.0 : 11.5, a, root);
     }
@@ -3945,11 +3956,13 @@ export function initBlockbusterMaps(ctx) {
       let _seasonLanternMat = null;
       let _seasonLanternGlowMat = null;
       let _seasonFestLight = null;
+      let _winterSnowLayer = null;
       const _wrappedSeason = (hid) => {
         const res = _prevSeasonFn(hid);
         if (hid) {
           let skyZ = 0x10183a, skyH = 0xd96b96, sunC = 0xffc880, fogC = 0x241638, lanC = 0xffb347, tint = [1.05, 0.85, 0.98], dirC = 0xffb878;
           let dirI = 1.85, hemiI = 0.42, hideVista = false, zenLm = 0, zenGlow = 0;
+          const isWinter = (hid === 'winter_frost');
           if (hid === 'sakura_golden_week') {
             const yoz = (worldId === 'zen_sanctuary');
             if (yoz) { skyZ = 0x0d081d; skyH = 0x5c2459; sunC = 0xa898e8; fogC = 0x1a0e2e; lanC = 0xf9a8d4; tint = [0.72, 0.62, 0.94]; dirC = 0xa898e8; dirI = 0.42; hemiI = 0.22; hideVista = true; zenLm = 0.40; zenGlow = 4.2; }
@@ -3964,6 +3977,8 @@ export function initBlockbusterMaps(ctx) {
             }
           } else if (hid === 'harvest_haunt') {
             skyZ = 0x140b24; skyH = 0x7c2d12; sunC = 0xff6b2b; fogC = 0x1e1026; lanC = 0xff7b29; tint = [1.15, 0.75, 0.60]; dirC = 0xff7b29; dirI = 0.58; hemiI = 0.26;
+          } else if (isWinter) {
+            skyZ = 0x162b4d; skyH = 0xa8cceb; sunC = 0xf0f8ff; fogC = 0x89a9c8; lanC = 0x93c5fd; tint = [0.86, 0.94, 1.12]; dirC = 0xdbeafe; dirI = 1.15; hemiI = 0.65;
           }
           scene.background = new THREE.Color(skyZ);
           if (physicalSkyMat) {
@@ -3972,11 +3987,58 @@ export function initBlockbusterMaps(ctx) {
             physicalSkyMat.uniforms.uSunCol.value.setHex(sunC);
           }
           if (splatVistaUniforms && splatVistaUniforms.uTint) splatVistaUniforms.uTint.value.set(tint[0], tint[1], tint[2]);
-          scene.fog = new THREE.FogExp2(fogC, 0.0042);
+          scene.fog = new THREE.FogExp2(fogC, isWinter ? 0.0036 : 0.0042);
           scene.traverse((l) => {
             if (l && l.isDirectionalLight) { l.color.setHex(dirC); l.intensity = dirI; }
             if (l && l.isHemisphereLight) { l.color.setHex(skyH); l.intensity = hemiI; }
+            if (l && l.isMesh && l.geometry && l.geometry.type === 'PlaneGeometry' && l.material && l.material.color) {
+              const gp = l.geometry.parameters;
+              if (gp && gp.widthSegments >= 48) {
+                if (!l.material.userData._preWinterHex) l.material.userData._preWinterHex = l.material.color.getHex();
+                if (isWinter) {
+                  l.material.color.setHex(l.material.userData._preWinterHex).lerp(new THREE.Color(0xdbe6f2), 0.72);
+                } else {
+                  l.material.color.setHex(l.material.userData._preWinterHex);
+                }
+              }
+            }
           });
+          if (isWinter && !_winterSnowLayer) {
+            const snowCount = 550;
+            const snowPos = new Float32Array(snowCount * 3);
+            for (let si = 0; si < snowCount; si++) {
+              snowPos[si * 3] = (Math.random() - 0.5) * 90;
+              snowPos[si * 3 + 1] = 0.5 + Math.random() * 26;
+              snowPos[si * 3 + 2] = -10 + (Math.random() - 0.5) * 90;
+            }
+            const snowGeo = new THREE.BufferGeometry();
+            snowGeo.setAttribute('position', new THREE.BufferAttribute(snowPos, 3));
+            const snowMat = new THREE.PointsMaterial({
+              color: 0xf8fafc,
+              size: 0.48,
+              map: (typeof softParticleTex !== 'undefined' && softParticleTex) ? softParticleTex : null,
+              transparent: true,
+              opacity: 0.85,
+              depthWrite: false,
+            });
+            _winterSnowLayer = new THREE.Points(snowGeo, snowMat);
+            _winterSnowLayer.name = 'CereWorld_WinterSnowfall';
+            root.add(_winterSnowLayer);
+            animatedCallbacks.push((dt, t) => {
+              if (!_winterSnowLayer || !_winterSnowLayer.visible) return;
+              const pa = _winterSnowLayer.geometry.attributes.position;
+              const d = Math.min(0.08, Math.max(0.01, dt || 0.016));
+              for (let si = 0; si < snowCount; si++) {
+                let ny = pa.getY(si) - (2.2 + (si % 5) * 0.35) * d;
+                const nx = pa.getX(si) + Math.sin((t || 0) * 1.1 + si) * 0.45 * d;
+                if (ny < 0.2) ny = 24.0 + (si % 4);
+                pa.setXY(si, nx, ny);
+              }
+              pa.needsUpdate = true;
+            });
+          }
+          if (_winterSnowLayer) _winterSnowLayer.visible = isWinter;
+          if (_seasonLanternGroup) _seasonLanternGroup.visible = !isWinter;
           if (hideVista) { const _hv = scene.getObjectByName('CereWorld_Hybrid360Vista'); if (_hv) _hv.visible = false; }
           if (zenLm > 0) {
             const cw = window.__cereZenCyclesWorld;
@@ -3991,7 +4053,7 @@ export function initBlockbusterMaps(ctx) {
             }
           }
           if (zenGlow > 0) { const cw = window.__cereZenCyclesWorld; if (cw && Array.isArray(cw.glowMats)) cw.glowMats.forEach((m) => { m.emissiveIntensity = zenGlow; m.needsUpdate = true; }); }
-          if (!_seasonLanternGroup) {
+          if (!isWinter && !_seasonLanternGroup) {
             _seasonLanternGroup = new THREE.Group();
             _seasonLanternGroup.name = 'CereWorld_SeasonalFestivalLanterns';
             // Crafted multi-part glowing paper lantern: core + bronze rims + additive glow sprite.
