@@ -201,6 +201,8 @@ pub struct AxondState {
     pub memory: crate::memory_fabric::SemanticMemoryFabric,
     pub scheduler: crate::compute_sched::SiliconScheduler,
     pub sensor_bus: crate::sensor_bus::SensorBus,
+    pub settings: crate::mission_control::SystemSettings,
+    pub room_budgets: crate::mission_control::RoomBudgetLedger,
 }
 
 fn parse_calibration_key(params: &serde_json::Value) -> Result<crate::route::CalibrationKey, String> {
@@ -324,6 +326,11 @@ impl AxondState {
             "attest.tpm_quote" => self.rpc_tpm_quote(sid, &req.params),
             "attest.tpm_verify" => self.rpc_tpm_verify(sid, &req.params),
             "os.doctor" => self.rpc_os_doctor(sid),
+            "mc.snapshot" => self.rpc_mc_snapshot(sid),
+            "mc.settings_update" => self.rpc_mc_settings_update(sid, &req.params),
+            "mc.budget_set" => self.rpc_mc_budget_set(sid, &req.params),
+            "mc.budget_record" => self.rpc_mc_budget_record(sid, &req.params),
+            "mc.files_list" => self.rpc_mc_files_list(sid, &req.params),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
     }
@@ -1996,9 +2003,49 @@ impl AxondState {
             memory: crate::memory_fabric::SemanticMemoryFabric::new(),
             scheduler: crate::compute_sched::SiliconScheduler::new(),
             sensor_bus: crate::sensor_bus::SensorBus::new(),
+            settings: crate::mission_control::SystemSettings::default(),
+            room_budgets: crate::mission_control::RoomBudgetLedger::new(),
         })
     }
 
+
+    fn rpc_mc_snapshot(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let snap = crate::mission_control::MissionControlSnapshot::new(self.settings.clone(), &self.room_budgets, self.agent_rooms.total_room_count(), self.desktop_rsi.pending_diffs_count(), 0, self.focus_mode);
+        serde_json::to_value(&snap).map_err(|e| e.to_string())
+    }
+    fn rpc_mc_settings_update(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let next: crate::mission_control::SystemSettings = serde_json::from_value(params.clone()).map_err(|e| e.to_string())?;
+        self.settings.apply_update(next)?;
+        serde_json::to_value(&self.settings).map_err(|e| e.to_string())
+    }
+    fn rpc_mc_budget_set(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let room = params.get("room").and_then(|v| v.as_str()).ok_or("missing room")?.to_string();
+        let usd_cap = params.get("usd_cap").and_then(|v| v.as_f64()).ok_or("missing usd_cap")?;
+        let token_cap = params.get("token_cap").and_then(|v| v.as_u64()).ok_or("missing token_cap")?;
+        let wall_s_cap = params.get("wall_s_cap").and_then(|v| v.as_u64()).unwrap_or(0);
+        self.room_budgets.set_budget(&room, usd_cap, token_cap, wall_s_cap)?;
+        serde_json::to_value(self.room_budgets.get(&room)).map_err(|e| e.to_string())
+    }
+    fn rpc_mc_budget_record(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let room = params.get("room").and_then(|v| v.as_str()).ok_or("missing room")?.to_string();
+        let usd = params.get("usd").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let tokens = params.get("tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+        let wall_s = params.get("wall_s").and_then(|v| v.as_u64()).unwrap_or(0);
+        let is_cloud = params.get("is_cloud").and_then(|v| v.as_bool()).unwrap_or(false);
+        let b = self.room_budgets.record_usage(&room, usd, tokens, wall_s, is_cloud)?;
+        serde_json::to_value(b).map_err(|e| e.to_string())
+    }
+    fn rpc_mc_files_list(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let dir = params.get("dir").and_then(|v| v.as_str()).ok_or("missing dir")?;
+        let max_entries = params.get("max_entries").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
+        let entries = crate::mission_control::files_list_with_provenance(std::path::Path::new(dir), &self.provenance, max_entries)?;
+        serde_json::to_value(&entries).map_err(|e| e.to_string())
+    }
     fn rpc_microvm_pool_warm(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         let _sess = self.require_active_session(sid)?;
         let standby = params
@@ -2898,6 +2945,8 @@ mod tests {
             memory: crate::memory_fabric::SemanticMemoryFabric::new(),
             scheduler: crate::compute_sched::SiliconScheduler::new(),
             sensor_bus: crate::sensor_bus::SensorBus::new(),
+            settings: crate::mission_control::SystemSettings::default(),
+            room_budgets: crate::mission_control::RoomBudgetLedger::new(),
         }
     }
 

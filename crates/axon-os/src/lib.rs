@@ -36,6 +36,7 @@ pub mod manifest;
 pub mod memfd_ipc;
 pub mod memory_fabric;
 pub mod microvm_pool;
+pub mod mission_control;
 pub mod microvm_task;
 pub mod model_svc;
 pub mod monitor;

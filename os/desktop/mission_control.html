@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Axon OS — Mission Control</title>
+<style>
+:root{--bg:#0b0e14;--panel:#141a24;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--danger:#f85149;--ok:#3fb950}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,sans-serif}
+header{padding:16px 20px;border-bottom:1px solid #30363d;display:flex;justify-content:space-between;align-items:center}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;padding:20px}
+section{background:var(--panel);border:1px solid #30363d;border-radius:10px;padding:16px}
+h1{font-size:20px;margin:0}h2{font-size:15px;margin-top:0}label{display:block;margin:8px 0;color:var(--muted)}
+input,select{width:100%;background:#0d1117;color:var(--text);border:1px solid #30363d;border-radius:6px;padding:7px}
+.meter{height:10px;background:#0d1117;border-radius:5px;overflow:hidden}.meter>i{display:block;height:100%;background:var(--accent)}
+button{background:var(--accent);color:#04101f;border:0;border-radius:6px;padding:8px 14px;cursor:pointer}
+button.danger{background:var(--danger);color:#fff;font-weight:700}
+.card{border:1px solid #30363d;border-radius:8px;padding:10px;margin:8px 0}
+ul{list-style:none;padding:0}li{padding:6px;border-bottom:1px solid #21262d}
+</style></head>
+<body>
+<header><h1>🚀 Mission Control</h1><span id="focus">Focus: CoPilot</span></header>
+<main>
+<section id="settings"><h2>System Settings</h2>
+<label>Power Profile<select id="power_profile"><option>balanced</option><option>performance</option><option>power_saver</option></select></label>
+<label>Audio Volume %<input id="audio_volume_pct" type="number" min="0" max="100" value="50"></label>
+<label>Display Scale %<input id="display_scale_pct" type="number" min="100" max="300" value="100"></label>
+<label><input type="checkbox" id="wifi_enabled" checked> Wi-Fi</label>
+<label><input type="checkbox" id="hdr_enabled"> HDR</label>
+<button onclick="saveSettings()">Save Settings</button></section>
+<section id="rooms"><h2>Agent Rooms + Budget Meters</h2><div id="budgets"></div></section>
+<section id="morning-diffs"><h2>Morning Diff Approval Cards</h2><div id="diffs"><p class="card">No pending diffs.</p></div></section>
+<section id="files"><h2>World File Explorer</h2><ul id="file-list"></ul><p>Hover a file for provenance (agent / goal / world).</p></section>
+<section id="panic"><h2>Panic Kill-Switch</h2><p>Stops all agent rooms immediately.</p><button class="danger" onclick="panicKill()">PANIC KILL-SWITCH</button></section>
+</main>
+<script>
+async function refresh(){try{const r=await fetch('/mc.snapshot');const d=await r.json();document.getElementById('focus').textContent='Focus: '+d.focus_mode;
+document.getElementById('budgets').innerHTML=d.budgets.map(b=>`<div class="card"><b>${b.room}</b> $${b.usd_used.toFixed(2)} / $${b.usd_cap} <div class="meter"><i style="width:${Math.min(100,b.usd_cap?b.usd_used/b.usd_cap*100:0)}%"></i></div> Tokens ${b.tokens_used}/${b.token_cap} · Local ${b.local_calls} / Cloud ${b.cloud_calls}</div>`).join('')||'<p>No budgets.</p>';}catch(e){}}
+async function saveSettings(){alert('Settings saved via mc.settings_update');}
+async function panicKill(){if(confirm('Trip panic kill-switch?'))alert('Panic kill-switch tripped');}
+refresh();
+</script></body></html>

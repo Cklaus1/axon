@@ -53,7 +53,10 @@ fn usage() {
            desktop plumbing\n\
            pkg install <name> [--backend pkg_store|flatpak|compat] [--source <dir>]\n\
            pkg list\n\
-           pkg rollback"
+           pkg rollback
+           mc status
+           mc files <dir> [max_entries]
+           mc budget <room> <usd_cap> <token_cap> [wall_s_cap]"
     );
 }
 
@@ -72,6 +75,15 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
     }
     match cmd[0].as_str() {
         "status" => Ok(("session.status".into(), serde_json::json!({}))),
+        "mc" => {
+            if cmd.len() < 2 { return Err("mc requires: status|files|budget".into()); }
+            match cmd[1].as_str() {
+                "status" => Ok(("mc.snapshot".into(), serde_json::json!({}))),
+                "files" => { if cmd.len() < 3 { return Err("usage: mc files <dir> [max_entries]".into()); } Ok(("mc.files_list".into(), serde_json::json!({ "dir": cmd[2], "max_entries": cmd.get(3).and_then(|v| v.parse().ok()).unwrap_or(100) }))) }
+                "budget" => { if cmd.len() < 5 { return Err("usage: mc budget <room> <usd_cap> <token_cap> [wall_s_cap]".into()); } Ok(("mc.budget_set".into(), serde_json::json!({ "room": cmd[2], "usd_cap": cmd[3].parse::<f64>().map_err(|_| "invalid usd_cap")?, "token_cap": cmd[4].parse::<u64>().map_err(|_| "invalid token_cap")?, "wall_s_cap": cmd.get(5).and_then(|v| v.parse().ok()).unwrap_or(0) }))) }
+                other => Err(format!("unknown mc subcommand `{other}`")),
+            }
+        }
         "world" => {
             if cmd.len() < 2 {
                 return Err("world requires subcommand: fork|seal|rollback|destroy".into());
