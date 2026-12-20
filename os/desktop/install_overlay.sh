@@ -31,8 +31,8 @@ BIN_DIR="$PREFIX/bin"
 DESKTOP_DST="$SHARE_DIR/axon-os/desktop"
 SESSIONS_DST="$SHARE_DIR/wayland-sessions/axon-desktop.desktop"
 
-BINS=(axond axonctl axon-sh axon-launcher axon-hud axon-browser)
-COREUTILS=(axon_cat axon_wc axon_head axon_nl axon_tee axon_tr_upper axon_cksum axon_uniq_count axon_echo axon_grep axon_true axon_false axon_yes axon_cp axon_mv axon_rm axon_mkdir axon_chmod axon_ln axon_tail axon_ls axon_stat axon_cut axon_env axon_mktemp axon_sha256sum axon_sort axon_find axon_diff axon_patch axon_timeout axon_sed axon_box)
+BINS=(axond axonctl axon-sh axon-launcher axon-hud axon-browser axon-shield)
+COREUTILS=(axon_arch axon_b2sum axon_base32 axon_base64 axon_basename axon_box axon_cat axon_chgrp axon_chmod axon_chown axon_cksum axon_comm axon_cp axon_cut axon_date axon_dd axon_df axon_diff axon_dirname axon_du axon_echo axon_env axon_expand axon_expr axon_false axon_find axon_fold axon_grep axon_head axon_hostname axon_id axon_install axon_join axon_kill axon_link axon_ln axon_ls axon_md5sum axon_mkdir axon_mkfifo axon_mknod axon_mktemp axon_mv axon_nice axon_nl axon_nohup axon_nproc axon_od axon_paste axon_patch axon_printf axon_ps axon_pwd axon_readlink axon_realpath axon_rev axon_rm axon_rmdir axon_sed axon_seq axon_sha256sum axon_shuf axon_sleep axon_sort axon_split axon_stat axon_sync axon_tac axon_tail axon_tar axon_tee axon_test axon_timeout axon_touch axon_true axon_truncate axon_tr_upper axon_uname axon_unexpand axon_uniq_count axon_unlink axon_uptime axon_wc axon_whoami axon_xargs axon_yes)
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
   echo "=== Uninstalling Axon OS Desktop Overlay (preserving Ubuntu & dotfiles) ==="
@@ -81,6 +81,7 @@ for f in hyprland.conf sway.conf kitty.conf mako.conf portals.conf kanshi.conf a
 done
 install -m 0644 "$REPO_ROOT/os/desktop/keymaps/ubuntu.conf" "$DESKTOP_DST/keymaps/ubuntu.conf"
 install -m 0644 "$REPO_ROOT/os/desktop/keymaps/vim.conf" "$DESKTOP_DST/keymaps/vim.conf"
+install -m 0644 "$REPO_ROOT/os/desktop/mission_control.html" "$DESKTOP_DST/mission_control.html"
 install -m 0755 "$REPO_ROOT/os/desktop/plumbing/axon_plumbing.sh" "$DESKTOP_DST/plumbing/axon_plumbing.sh"
 
 # Install non-destructive GDM Wayland session entry (ubuntu.desktop stays untouched)

@@ -13,40 +13,93 @@ use serde::{Deserialize, Serialize};
 pub const DOCTOR_SCHEMA: &str = "axon.os.doctor/1";
 pub const DOCTOR_SPEC_VERSION: &str = "v0.2";
 
-const COREUTILS_BINS: [&str; 33] = [
-    "axon-cat",
-    "axon-wc",
-    "axon-head",
-    "axon-nl",
-    "axon-tee",
-    "axon-tr-upper",
-    "axon-cksum",
-    "axon-uniq-count",
-    "axon-echo",
-    "axon-grep",
-    "axon-true",
-    "axon-false",
-    "axon-yes",
-    "axon-cp",
-    "axon-mv",
-    "axon-rm",
-    "axon-mkdir",
-    "axon-chmod",
-    "axon-ln",
-    "axon-tail",
-    "axon-ls",
-    "axon-stat",
-    "axon-cut",
-    "axon-env",
-    "axon-mktemp",
-    "axon-sha256sum",
-    "axon-sort",
-    "axon-find",
-    "axon-diff",
-    "axon-patch",
-    "axon-timeout",
-    "axon-sed",
+const COREUTILS_BINS: [&str; 86] = [
+    "axon-arch",
+    "axon-b2sum",
+    "axon-base32",
+    "axon-base64",
+    "axon-basename",
     "axon-box",
+    "axon-cat",
+    "axon-chgrp",
+    "axon-chmod",
+    "axon-chown",
+    "axon-cksum",
+    "axon-comm",
+    "axon-cp",
+    "axon-cut",
+    "axon-date",
+    "axon-dd",
+    "axon-df",
+    "axon-diff",
+    "axon-dirname",
+    "axon-du",
+    "axon-echo",
+    "axon-env",
+    "axon-expand",
+    "axon-expr",
+    "axon-false",
+    "axon-find",
+    "axon-fold",
+    "axon-grep",
+    "axon-head",
+    "axon-hostname",
+    "axon-id",
+    "axon-install",
+    "axon-join",
+    "axon-kill",
+    "axon-link",
+    "axon-ln",
+    "axon-ls",
+    "axon-md5sum",
+    "axon-mkdir",
+    "axon-mkfifo",
+    "axon-mknod",
+    "axon-mktemp",
+    "axon-mv",
+    "axon-nice",
+    "axon-nl",
+    "axon-nohup",
+    "axon-nproc",
+    "axon-od",
+    "axon-paste",
+    "axon-patch",
+    "axon-printf",
+    "axon-ps",
+    "axon-pwd",
+    "axon-readlink",
+    "axon-realpath",
+    "axon-rev",
+    "axon-rm",
+    "axon-rmdir",
+    "axon-sed",
+    "axon-seq",
+    "axon-sha256sum",
+    "axon-shuf",
+    "axon-sleep",
+    "axon-sort",
+    "axon-split",
+    "axon-stat",
+    "axon-sync",
+    "axon-tac",
+    "axon-tail",
+    "axon-tar",
+    "axon-tee",
+    "axon-test",
+    "axon-timeout",
+    "axon-touch",
+    "axon-true",
+    "axon-truncate",
+    "axon-tr-upper",
+    "axon-uname",
+    "axon-unexpand",
+    "axon-uniq-count",
+    "axon-unlink",
+    "axon-uptime",
+    "axon-wc",
+    "axon-whoami",
+    "axon-xargs",
+    "axon-yes",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -198,14 +251,15 @@ pub fn run_doctor_audit(
     let root = find_repo_root(repo_root_hint);
     let mut checks = Vec::with_capacity(15);
 
-    // 1. OS-SEC: Zero-Trust Capability, Taint & Secret-Broker readiness (Wave F6 live-verify)
+    // 1. OS-SEC: Zero-Trust Capability, Taint & Secret-Broker readiness (Wave F6 live-verify + ShieldEngine)
     let sec_ok = live_vault_broker_admission();
+    let shield_ok = { use crate::shield::{ShieldEngine, HashChainedSiemLedger, Severity}; let e = ShieldEngine::new(); let dga = e.dns.evaluate_domain("xkqzjwmv.com").blocked; let mut ledger = HashChainedSiemLedger::default(); ledger.append(1, crate::shield::ShieldAlert { plugin: "test".into(), rule_id: "r1".into(), severity: Severity::Low, mitre_tactic: None, summary: "a".into(), peer_id: None, recommended_action: "block".into() }); let chain_ok = ledger.verify_chain().is_ok(); dga && chain_ok };
     checks.push(DoctorCheck {
         id: "OS-SEC".into(),
         subsystem: "Zero-Trust Capability, Taint & Approval".into(),
-        status: if sec_ok { "pass" } else { "warn" }.into(),
-        detail: if sec_ok {
-            "live: VaultStore::admit rejects untrusted/unpinned/unapproved secrets, admits clean pinned".into()
+        status: if sec_ok && shield_ok { "pass" } else { "warn" }.into(),
+        detail: if sec_ok && shield_ok {
+            "live: VaultStore::admit rejects untrusted/unpinned/unapproved secrets; ShieldEngine blocks DGA + SIEM chain valid".into()
         } else {
             "SO_PEERCRED + Landlock/seccomp + TaintClass::UntrustedExternal enforced".into()
         },
@@ -368,6 +422,8 @@ pub fn run_doctor_audit(
             r.join("crates/axon-os/src/pod_bridge.rs").is_file()
                 && r.join("tools/omniworld/omnisurface_node_agent.py").is_file()
                 && r.join("tools/omniworld/omnisurface_webrtc_sidecar.py").is_file()
+                && r.join("os/appliance/axon_edge_appliance.sh").is_file()
+                && r.join("os/desktop/mission_control.html").is_file()
         })
         .unwrap_or(false);
     checks.push(DoctorCheck {
@@ -470,8 +526,8 @@ mod tests {
             bus.admit("camera", crate::sensor_bus::SensorAccessLevel::Raw).is_err(),
             "OS-SENSOR must deny raw sensor when hw-led off"
         );
-        // 33 zero-glibc .ax coreutils are declared in the scorecard.
-        assert_eq!(COREUTILS_BINS.len(), 33);
+        // 86 zero-glibc .ax coreutils are declared in the scorecard.
+        assert_eq!(COREUTILS_BINS.len(), 86);
 
         // OS-IPC: memfd_ipc live-verify sealed memfd creation + sealing check.
         let fd = crate::memfd_ipc::create_sealed_memfd("axon_doctor_probe", b"ok")
