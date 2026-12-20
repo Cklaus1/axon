@@ -1526,6 +1526,19 @@ function mountSkinnedFromGltf(gltf, targetHolder, defaultClip, opts){
     targetHolder.userData.dodgeAction = dodgeAction;
     if (defaultClip === 'Walk') { walkAction.play(); targetHolder.userData.isWalking = true; }
     else { idleAction.play(); targetHolder.userData.isWalking = false; }
+    // CereBuild v2: spring-bone and viseme rig metadata from GLB extras.
+    const rigMeta = (gltf && gltf.parser && gltf.parser.json && gltf.parser.json.extras && gltf.parser.json.extras.cerebuild_rig_meta) || null;
+    if (rigMeta) {
+      targetHolder.userData.cerebuildRigMeta = rigMeta;
+      window.__cereSpringBoneRigs = window.__cereSpringBoneRigs || [];
+      for (const chain of (rigMeta.spring_bone_chains || [])) {
+        window.__cereSpringBoneRigs.push({ holder: targetHolder, chain: chain, idx: window.__cereSpringBoneRigs.length });
+      }
+      window.__cereDriveViseme = window.__cereDriveViseme || function(charId, weights) {
+        window.__cereActiveVisemes = window.__cereActiveVisemes || {};
+        window.__cereActiveVisemes[charId] = weights;
+      };
+    }
     // Apply natural downward arm rest pose via model.traverse so ZERO NPCs stand in T-pose.
     if (strippedFlatIdle) {
       const restBones = [];
@@ -8370,6 +8383,16 @@ function animate(now){
 
   // Update all skeletal AnimationMixers (Hero, Aurelia, Town NPCs, Remote Players, Bosses)
   for (const mx of activeMixers) mx.update(dt);
+  const nowSec = performance.now() / 1000;
+  const springRigs = window.__cereSpringBoneRigs || [];
+  for (const sr of springRigs) {
+    const chain = sr.chain;
+    if (!chain || !chain.bones) continue;
+    const sway = Math.sin(nowSec * 3.1 + sr.idx) * (0.06 / Math.max(0.2, chain.stiffness || 0.45));
+    const nm = String(chain.bones[0] || '');
+    const obj = sr.holder && sr.holder.getObjectByName(nm);
+    if (obj) { obj.rotation.x = sway; }
+  }
 
   // Fix Wave E1: subtle idle breathing sway for GLB mounts without baked animations (anti T-pose).
   if (window._cereIdleSwayHolders) {
