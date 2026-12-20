@@ -179,8 +179,8 @@ const WORLD_HERO_ROSTER = {
   zen_sanctuary:       { hero: "/v1/media/files/sora_zen_hero.glb",    showGuide: false, showFantasyNpcs: false, showSword: false },
   sunset_speedway:     { hero: "/v1/media/files/apex_racer_hero.glb",  showGuide: false, showFantasyNpcs: false, showSword: false },
   sunken_catacombs:    { hero: "/v1/media/files/vesper_warden_hero.glb", showGuide: false, showFantasyNpcs: false, showSword: false },
-  taste_arena:         { hero: "/v1/media/files/kael_hero_3d.glb",     showGuide: false, showFantasyNpcs: false, showSword: false },
-  founders_campus:     { hero: "/v1/media/files/nyx_cyber_hero.glb",   showGuide: false, showFantasyNpcs: false, showSword: false },
+  taste_arena:         { hero: "/v1/media/files/kuro_chef_npc.glb",     showGuide: false, showFantasyNpcs: false, showSword: false },
+  founders_campus:     { hero: "/v1/media/files/detective_vance_npc.glb",   showGuide: false, showFantasyNpcs: false, showSword: false },
   chat_sandbox:        { hero: "/v1/media/files/sora_zen_hero.glb",    showGuide: false, showFantasyNpcs: false, showSword: false },
 };
 const _heroSpec = WORLD_HERO_ROSTER[_initWorldId] || WORLD_HERO_ROSTER.aethergate_frontier;
@@ -5960,7 +5960,7 @@ const _WAVE2_GLB_MOUNTS = {
     { kind: 'landmark', label: 'Soundproof Mentor Pod',       glb: 'sw_gazebo_01.glb',         pos: [ 13.5, 0, -10.5], clip: null, targetHeight: 5.00, propId: 'meeting-door',   propAction: 'Open',   propDesc: 'Private acoustic pod for candid 1-on-1 feedback and live build reviews.' },
     { kind: 'prop',     label: 'Espresso & Demo Kiosk',       glb: 'sw_coffee_cart_01.glb',    pos: [  5.0, 0,  -6.5], clip: null, targetHeight: 2.30, propId: 'demo-kiosk',     propAction: 'Open',   propDesc: 'Pull a cortado and test playable 60-second builds from fellow founders.' },
     { kind: 'prop',     label: 'Maya Chen Office Hours',      glb: 'sw_round_table_01.glb',    pos: [  9.5, 0, -11.5], clip: null, targetHeight: 1.05, propId: 'office-hours',   propAction: 'Book',   propDesc: 'Reserve a 10-minute slot with Maya Chen — bring a live build, zero buzzwords.' },
-    { kind: 'landmark', label: 'Campus Teleporter Pad',       glb: 'sw_statue_founder_01.glb', pos: [  0.0, 0,   5.5], clip: null, targetHeight: 2.80, propId: 'teleporter',     propAction: 'Use',    propDesc: 'Instant hop between Waterfront Plaza, Demo Day Stage, and Mentor Pods.' },
+    { kind: 'landmark', label: 'Campus Teleporter Pad',       glb: 'sw_standing_table_01.glb', pos: [  0.0, 0,   5.5], clip: null, targetHeight: 2.80, propId: 'teleporter',     propAction: 'Use',    propDesc: 'Instant hop between Waterfront Plaza, Demo Day Stage, and Mentor Pods.' },
     { kind: 'prop',     label: 'Office Monstera Plant',       glb: 'sw_plant_tall_01.glb',     pos: [ -3.2, 0,  -9.8], clip: null, targetHeight: 1.80, propId: 'plant',          propAction: 'Water',  propDesc: 'Water the studio monstera to keep team morale thriving (+15 XP).' },
     { kind: 'landmark', label: 'Funded Startups Trophy Case', glb: 'sw_clock_tower_01.glb',    pos: [ 13.5, 0, -18.5], clip: null, targetHeight: 5.50, propId: 'trophy-case',    propAction: 'Open',   propDesc: 'Hall of shipped products, Demo Day winners, and verified launch milestones.' },
     { kind: 'prop',     label: 'Lo-Fi Focus Jukebox',         glb: 'sw_stool_01.glb',          pos: [ -9.5, 0, -11.5], clip: null, targetHeight: 1.10, propId: 'jukebox',        propAction: 'Play',   propDesc: 'Queue deep-work ambient beats or upbeat Demo Day walk-out anthems.' },
@@ -9801,44 +9801,69 @@ window.__cerePersonalScars = async function(playerId, scarKey, scarKind, payload
 
 (function _registerCereDistanceCuller() {
   if (!window.__cereGauntlet || typeof window.__cereGauntlet.registerTick !== 'function') return;
+  const _denseWorlds = new Set(['neon_harbor', 'founders_campus']);
   const _compactWorlds = new Set(['zen_sanctuary', 'taste_arena', 'chat_sandbox']);
-  const _cullDist = _compactWorlds.has(_initWorldId) ? 130 : 230;
+  const _cullDist = _denseWorlds.has(_initWorldId) ? 145 : (_compactWorlds.has(_initWorldId) ? 130 : 230);
   const _cullDistSq = _cullDist * _cullDist;
   const _tmpBox = new THREE.Box3();
   const _tmpSphere = new THREE.Sphere();
   const _tmpPos = new THREE.Vector3();
   let _lastCullT = -1;
+  const _cullObj = (obj, camPos) => {
+    if (!obj || obj.isLight || obj.isCamera || obj === TerrainMesh) return;
+    if (typeof playerRig !== 'undefined' && obj === playerRig) return;
+    if (typeof starterCar !== 'undefined' && obj === starterCar) return;
+    if (obj.userData && obj.userData.keepAlwaysVisible) return;
+    if (obj.isInstancedMesh || obj.isSkinnedMesh) return;
+    if (typeof obj.userData.__cereCachedRadius !== 'number') {
+      try {
+        _tmpBox.setFromObject(obj);
+        _tmpBox.getBoundingSphere(_tmpSphere);
+        obj.userData.__cereCachedRadius = Number.isFinite(_tmpSphere.radius) ? _tmpSphere.radius : 999;
+      } catch (_) {
+        obj.userData.__cereCachedRadius = 999;
+      }
+    }
+    if (obj.userData.__cereCachedRadius >= 14.0) return;
+    obj.getWorldPosition(_tmpPos);
+    const distSq = camPos.distanceToSquared(_tmpPos);
+    if (distSq > _cullDistSq) {
+      if (obj.visible) {
+        obj.visible = false;
+        obj.userData.__cereCulledByDist = true;
+      }
+    } else if (obj.userData.__cereCulledByDist) {
+      obj.visible = true;
+      obj.userData.__cereCulledByDist = false;
+    }
+  };
   window.__cereGauntlet.registerTick((_dt, elapsed) => {
     if (!scene || !camera || (elapsed - _lastCullT) < 0.35) return;
     _lastCullT = elapsed;
     const camPos = camera.position;
     for (let i = 0; i < scene.children.length; i++) {
       const obj = scene.children[i];
-      if (!obj || obj.isLight || obj.isCamera || obj === TerrainMesh) continue;
-      if (typeof playerRig !== 'undefined' && obj === playerRig) continue;
-      if (typeof starterCar !== 'undefined' && obj === starterCar) continue;
-      if (obj.userData && obj.userData.keepAlwaysVisible) continue;
-      if (typeof obj.userData.__cereCachedRadius !== 'number') {
-        try {
-          _tmpBox.setFromObject(obj);
-          _tmpBox.getBoundingSphere(_tmpSphere);
-          obj.userData.__cereCachedRadius = Number.isFinite(_tmpSphere.radius) ? _tmpSphere.radius : 999;
-        } catch (_) {
-          obj.userData.__cereCachedRadius = 999;
+      if (!obj) continue;
+      if (obj.isGroup && obj.children.length >= 4) {
+        // Protected groups must never have their children culled.
+        if (typeof playerRig !== 'undefined' && obj === playerRig) { _cullObj(obj, camPos); continue; }
+        if (typeof starterCar !== 'undefined' && obj === starterCar) { _cullObj(obj, camPos); continue; }
+        if (obj.userData && obj.userData.keepAlwaysVisible) { _cullObj(obj, camPos); continue; }
+        if (typeof obj.userData.__cereCachedRadius !== 'number') {
+          try {
+            _tmpBox.setFromObject(obj);
+            _tmpBox.getBoundingSphere(_tmpSphere);
+            obj.userData.__cereCachedRadius = Number.isFinite(_tmpSphere.radius) ? _tmpSphere.radius : 999;
+          } catch (_) {
+            obj.userData.__cereCachedRadius = 999;
+          }
+        }
+        if (obj.userData.__cereCachedRadius >= 12.0) {
+          for (let j = 0; j < obj.children.length; j++) _cullObj(obj.children[j], camPos);
+          continue;
         }
       }
-      if (obj.userData.__cereCachedRadius >= 12.0) continue;
-      obj.getWorldPosition(_tmpPos);
-      const distSq = camPos.distanceToSquared(_tmpPos);
-      if (distSq > _cullDistSq) {
-        if (obj.visible) {
-          obj.visible = false;
-          obj.userData.__cereCulledByDist = true;
-        }
-      } else if (obj.userData.__cereCulledByDist) {
-        obj.visible = true;
-        obj.userData.__cereCulledByDist = false;
-      }
+      _cullObj(obj, camPos);
     }
   });
 })();

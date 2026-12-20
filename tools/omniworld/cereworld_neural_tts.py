@@ -74,8 +74,12 @@ WORLD_CHARACTER_VOICES: dict[str, dict[str, Any]] = {
 }
 
 VALID_KOKORO_VOICES = frozenset({
-    "bf_emma", "bm_george", "af_bella", "am_michael", "am_adam", "af_heart",
-    "af_sarah", "af_nicole", "bf_isabella", "bm_lewis", "am_fenrir", "af_sky",
+    "af_alloy", "af_aoede", "af_bella", "af_heart", "af_jessica", "af_kore",
+    "af_nicole", "af_nova", "af_river", "af_sarah", "af_sky",
+    "am_adam", "am_echo", "am_eric", "am_fenrir", "am_liam", "am_michael",
+    "am_onyx", "am_puck", "am_santa",
+    "bf_alice", "bf_emma", "bf_isabella", "bf_lily",
+    "bm_daniel", "bm_fable", "bm_george", "bm_lewis",
 })
 
 _WORKER_SCRIPT = r"""
