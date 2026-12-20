@@ -42,95 +42,95 @@ DEFAULT_PORTRAIT_BANK_DIR = Path("/var/lib/axon-forge/media/npc_canon_portraits"
 # ─── 6. Creator God-Mode Style Lenses (16 Curated Art-Direction Lenses) ───────
 
 STYLE_LENSES: dict[str, dict[str, Any]] = {
-    "ue5_photoreal": {
-        "id": "ue5_photoreal",
-        "name": "UE5 Photoreal AAA",
+    "photoreal_cinema": {
+        "id": "photoreal_cinema",
+        "name": "Photoreal Cinema AAA",
         "category": "photoreal",
-        "reference": "Unreal Engine 5 / Baldur's Gate 3 / Ghost of Tsushima",
-        "prompt_prefix": "Photorealistic Unreal Engine 5 AAA gameplay frame with physically based materials, natural atmospheric lighting, crisp micro-textures, and grounded contact shadows.",
+        "reference": "Photorealistic AAA cinematic gameplay",
+        "prompt_prefix": "Photorealistic AAA cinematic gameplay frame with physically based materials, natural atmospheric lighting, crisp micro-textures, and grounded contact shadows.",
         "prompt_suffix": "Natural dry stone and foliage, physically accurate lighting rolloff, zero plastic sheen.",
         "negative_guidance": "cartoonish outlines, oversaturated neon bloom, smeared textures, AI gibberish text",
         "recommended_worlds": ["aethergate_frontier", "zen_sanctuary", "founders_campus", "taste_arena"],
         "strength_scale": 1.0,
         "color_grade_hint": "filmic_aces_natural",
     },
-    "gt7_motorsport": {
-        "id": "gt7_motorsport",
-        "name": "GT7 Motorsport Clearcoat",
+    "motorsport_clearcoat": {
+        "id": "motorsport_clearcoat",
+        "name": "Motorsport Clearcoat Telephoto",
         "category": "photoreal",
-        "reference": "Gran Turismo 7 / Forza Horizon 5",
-        "prompt_prefix": "Photorealistic Gran Turismo 7 motorsport gameplay frame with gleaming multi-layer metallic automotive clearcoat reflections, micro-textured weathered racing asphalt, crisp apex curbs, and telephoto lens optics.",
+        "reference": "Motorsport racing telephoto photography",
+        "prompt_prefix": "Photorealistic motorsport gameplay frame with gleaming multi-layer metallic automotive clearcoat reflections, micro-textured weathered racing asphalt, crisp apex curbs, and telephoto lens optics.",
         "prompt_suffix": "Grounded tire contact shadows, realistic sky specular reflection on bodywork, clean horizon depth.",
         "negative_guidance": "melted wheels, cartoon shading, orange sky clipping",
         "recommended_worlds": ["sunset_speedway"],
         "strength_scale": 1.0,
         "color_grade_hint": "motorsport_golden_telephoto",
     },
-    "elden_darkfantasy": {
-        "id": "elden_darkfantasy",
-        "name": "Elden Dark Fantasy",
+    "gothic_dark_fantasy": {
+        "id": "gothic_dark_fantasy",
+        "name": "Gothic Dark Fantasy",
         "category": "photoreal",
-        "reference": "Elden Ring / Demon's Souls Remake",
-        "prompt_prefix": "Atmospheric Elden Ring / Demon's Souls dark-fantasy AAA gameplay frame with weathered ancient stonework, flickering volumetric torchlight, deep chiaroscuro shadows, and drifting subterranean mist.",
+        "reference": "Gothic dark-fantasy atmosphere",
+        "prompt_prefix": "Atmospheric dark-fantasy AAA gameplay frame with weathered ancient stonework, flickering volumetric torchlight, deep chiaroscuro shadows, and drifting subterranean mist.",
         "prompt_suffix": "Rich tarnished iron and mossy masonry, dramatic warm-versus-cool rim lighting.",
         "negative_guidance": "flat bright ambient fill, plastic materials, neon pop colors",
         "recommended_worlds": ["sunken_catacombs", "aethergate_frontier"],
         "strength_scale": 1.05,
         "color_grade_hint": "chiaroscuro_torch_slate",
     },
-    "blade_runner_anamorphic": {
-        "id": "blade_runner_anamorphic",
-        "name": "Blade Runner Anamorphic",
+    "rain_neon_anamorphic": {
+        "id": "rain_neon_anamorphic",
+        "name": "Rain Neon Anamorphic",
         "category": "photoreal",
-        "reference": "Blade Runner 2049 / Cyberpunk 2077 Path-Tracing",
-        "prompt_prefix": "Cinematic Blade Runner 2049 anamorphic gameplay frame with rain-slicked wet asphalt, volumetric cyan and amber neon haze, subtle horizontal lens streaks, and deep midnight indigo contrast.",
+        "reference": "Rain-soaked neon anamorphic cinema",
+        "prompt_prefix": "Cinematic anamorphic gameplay frame with rain-slicked wet asphalt, volumetric cyan and amber neon haze, subtle horizontal lens streaks, and deep midnight indigo contrast.",
         "prompt_suffix": "Crisp puddle reflections, weathered industrial steel, atmospheric rain vapor.",
         "negative_guidance": "washed-out daytime sky, dry flat ground, cartoonish cel lines",
         "recommended_worlds": ["neon_harbor"],
         "strength_scale": 1.05,
         "color_grade_hint": "cyan_amber_anamorphic",
     },
-    "ghibli_painterly": {
-        "id": "ghibli_painterly",
-        "name": "Studio Ghibli Painterly",
+    "gouache_storybook": {
+        "id": "gouache_storybook",
+        "name": "Gouache Storybook Painterly",
         "category": "anime_painterly",
-        "reference": "Studio Ghibli (Spirited Away / Princess Mononoke)",
-        "prompt_prefix": "Lush hand-painted Studio Ghibli feature-film frame with luminous gouache cumulus skies, warm sunlit watercolor foliage, expressive hand-inked architectural details, and gentle nostalgic atmosphere.",
+        "reference": "Hand-painted gouache storybook illustration",
+        "prompt_prefix": "Lush hand-painted gouache storybook feature-film frame with luminous cumulus skies, warm sunlit watercolor foliage, expressive hand-inked architectural details, and gentle nostalgic atmosphere.",
         "prompt_suffix": "Rich painterly brushwork on stone, grass, and timber; soft golden sunlight bounce.",
         "negative_guidance": "harsh photoreal noise, muddy desaturated browns, 3D plastic gloss",
         "recommended_worlds": ["zen_sanctuary", "chat_sandbox", "aethergate_frontier", "taste_arena"],
         "strength_scale": 1.1,
-        "color_grade_hint": "ghibli_warm_gouache",
+        "color_grade_hint": "warm_gouache_painterly",
     },
-    "arcane_oilpaint": {
-        "id": "arcane_oilpaint",
-        "name": "Arcane Sculpted Oilpaint",
+    "sculpted_oilpaint": {
+        "id": "sculpted_oilpaint",
+        "name": "Sculpted Brushwork Oilpaint",
         "category": "anime_painterly",
-        "reference": "Arcane (Fortiche Studio) / Dishonored",
-        "prompt_prefix": "Stylized Arcane Fortiche hand-painted 3D full-bleed borderless gameplay view (no wooden picture frame or border) with bold visible oil-paint strokes, chiseled architectural planes, vibrant rim lighting, rich subsurface skin warmth, and painterly atmospheric dust.",
+        "reference": "Sculpted hand-painted oilbrush 3D cinema",
+        "prompt_prefix": "Stylized hand-painted 3D full-bleed borderless gameplay view (no wooden picture frame or border) with bold visible oil-paint strokes, chiseled architectural planes, vibrant rim lighting, rich subsurface skin warmth, and painterly atmospheric dust.",
         "prompt_suffix": "Crisp geometric brushwork, dramatic teal-and-gold complementary lighting.",
         "negative_guidance": "generic smooth airbrush, noisy photo grain",
         "recommended_worlds": ["aethergate_frontier", "neon_harbor", "taste_arena"],
         "strength_scale": 1.1,
-        "color_grade_hint": "fortiche_teal_gold_oil",
+        "color_grade_hint": "teal_gold_oilpaint",
     },
-    "breath_of_the_wild_cel": {
-        "id": "breath_of_the_wild_cel",
-        "name": "Breath of the Wild Cel",
+    "sunlit_pastoral_cel": {
+        "id": "sunlit_pastoral_cel",
+        "name": "Sunlit Pastoral Cel-Shade",
         "category": "anime_painterly",
-        "reference": "The Legend of Zelda: Breath of the Wild / Tears of the Kingdom",
-        "prompt_prefix": "Crisp sunlit Breath of the Wild stylized open-world RPG frame with clean two-tone cel shading, airy pastel horizon haze, vibrant sunlit emerald grass, and delicate wind-swept atmosphere.",
+        "reference": "Sunlit pastoral cel-shaded open world",
+        "prompt_prefix": "Crisp sunlit stylized open-world RPG frame with clean two-tone cel shading, airy pastel horizon haze, vibrant sunlit emerald grass, and delicate wind-swept atmosphere.",
         "prompt_suffix": "Clean readable silhouettes, soft sky-blue ambient shadows, inviting pastoral clarity.",
         "negative_guidance": "heavy grimdark grit, harsh black ink crosshatching",
         "recommended_worlds": ["aethergate_frontier", "zen_sanctuary", "founders_campus"],
         "strength_scale": 1.05,
-        "color_grade_hint": "hyrule_pastel_sunlit",
+        "color_grade_hint": "pastel_sunlit_cel",
     },
     "ukiyo_e_woodblock": {
         "id": "ukiyo_e_woodblock",
         "name": "Ukiyo-e Woodblock Print",
         "category": "anime_painterly",
-        "reference": "Hokusai / Hiroshige Edo Woodblock Prints",
+        "reference": "Edo woodblock prints",
         "prompt_prefix": "Authentic Japanese Ukiyo-e Edo woodblock print illustration rendered on textured washi paper with crisp sumi-e ink contours, Prussian blue skies, vermilion lacquer accents, and mineral pigment gradients.",
         "prompt_suffix": "Flat decorative color planes with subtle woodgrain texture and poetic mountain mist.",
         "negative_guidance": "glossy CGI speculars, modern neon glare",
@@ -138,23 +138,23 @@ STYLE_LENSES: dict[str, dict[str, Any]] = {
         "strength_scale": 1.15,
         "color_grade_hint": "edo_prussian_vermilion",
     },
-    "spiderverse_comic": {
-        "id": "spiderverse_comic",
-        "name": "Spider-Verse Halftone Comic",
+    "halftone_comic_pop": {
+        "id": "halftone_comic_pop",
+        "name": "Halftone Comic Ink",
         "category": "comic_graphic",
-        "reference": "Spider-Man: Into the Spider-Verse",
-        "prompt_prefix": "Dynamic Into-the-Spider-Verse stylized 3D comic-book frame with crisp hand-drawn ink hatching, subtle Ben-Day halftone dots in shadows, bold chromatic offset highlights, and energetic graphic color contrast.",
+        "reference": "Halftone comic-book ink illustration",
+        "prompt_prefix": "Dynamic stylized 3D comic-book frame with crisp hand-drawn ink hatching, subtle halftone dots in shadows, bold chromatic offset highlights, and energetic graphic color contrast.",
         "prompt_suffix": "Expressive linework on characters and buildings, vivid pop-art sky gradients.",
         "negative_guidance": "flat desaturated realism, blurry smudge",
         "recommended_worlds": ["neon_harbor", "sunset_speedway", "taste_arena"],
         "strength_scale": 1.15,
         "color_grade_hint": "comic_halftone_pop",
     },
-    "cyberpunk_noir": {
-        "id": "cyberpunk_noir",
-        "name": "Cyberpunk Detective Noir",
+    "midnight_neon_noir": {
+        "id": "midnight_neon_noir",
+        "name": "Midnight Neon Noir",
         "category": "comic_graphic",
-        "reference": "Hardboiled Neo-Noir / Rainy Midnight Detective",
+        "reference": "Hardboiled neo-noir / rainy midnight detective",
         "prompt_prefix": "Moody neo-noir detective thriller frame in rain-soaked twilight with deep charcoal shadows, high-contrast wet rim light, selective cyan and crimson neon accents, and moody street steam.",
         "prompt_suffix": "Dramatic venetian-blind shadow geometry, glistening dark cobblestones and trench coats.",
         "negative_guidance": "cheerful bright pastel daylight",
@@ -162,11 +162,11 @@ STYLE_LENSES: dict[str, dict[str, Any]] = {
         "strength_scale": 1.05,
         "color_grade_hint": "neonoir_charcoal_cyan",
     },
-    "sin_city_ink": {
-        "id": "sin_city_ink",
-        "name": "Sin City High-Contrast Ink",
+    "crimson_ink_noir": {
+        "id": "crimson_ink_noir",
+        "name": "High-Contrast Crimson Ink",
         "category": "comic_graphic",
-        "reference": "Frank Miller Sin City Graphic Novel",
+        "reference": "High-contrast graphic-novel ink",
         "prompt_prefix": "Stark high-contrast black-and-white graphic-novel ink illustration with dramatic stark white highlights, deep obsidian shadows, rain streaks, and selective crimson-red accents on key focal elements.",
         "prompt_suffix": "Razor-sharp graphic ink silhouettes, zero muddy mid-grey haze.",
         "negative_guidance": "full rainbow color palette, soft low-contrast watercolor",
@@ -174,35 +174,35 @@ STYLE_LENSES: dict[str, dict[str, Any]] = {
         "strength_scale": 1.2,
         "color_grade_hint": "monochrome_crimson_accent",
     },
-    "pixar_stylized": {
-        "id": "pixar_stylized",
-        "name": "Pixar Stylized Cinema",
+    "storybook_3d_cinema": {
+        "id": "storybook_3d_cinema",
+        "name": "Storybook Stylized 3D Cinema",
         "category": "stylized_cinema",
-        "reference": "Pixar / DreamWorks Animated Feature Film",
-        "prompt_prefix": "Warm Pixar animated feature-film frame with appealing softly beveled architecture, lush global-illumination bounce light, gentle subsurface skin glow, rich tactile fabrics, and inviting golden sunlight.",
+        "reference": "Stylized storybook 3D animated cinema",
+        "prompt_prefix": "Warm stylized animated feature-film frame with appealing softly beveled architecture, lush global-illumination bounce light, gentle subsurface skin glow, rich tactile fabrics, and inviting golden sunlight.",
         "prompt_suffix": "Crisp cinematic depth-of-field bokeh, charming storybook material richness.",
         "negative_guidance": "gritty desaturated horror, harsh jagged noise",
         "recommended_worlds": ["taste_arena", "chat_sandbox", "founders_campus"],
         "strength_scale": 1.05,
-        "color_grade_hint": "pixar_warm_gi",
+        "color_grade_hint": "warm_storybook_gi",
     },
-    "wes_anderson_pastel": {
-        "id": "wes_anderson_pastel",
-        "name": "Wes Anderson Pastel Cinema",
+    "pastel_35mm_cinema": {
+        "id": "pastel_35mm_cinema",
+        "name": "Pastel 35mm Analog Cinema",
         "category": "stylized_cinema",
-        "reference": "The Grand Budapest Hotel / Asteroid City",
-        "prompt_prefix": "Meticulously composed Wes Anderson 35mm Kodak film frame with curated pastel coral, sage, ochre, and powder-blue color harmony, crisp matte architectural surfaces, and warm nostalgic daylight.",
+        "reference": "Pastel 35mm analog film cinema",
+        "prompt_prefix": "Meticulously composed 35mm analog film frame with curated pastel coral, sage, ochre, and powder-blue color harmony, crisp matte architectural surfaces, and warm nostalgic daylight.",
         "prompt_suffix": "Fine 35mm analog film grain, pristine geometric framing and sunlit charm.",
-        "negative_guidance": "harsh cyberpunk neon, dark gritty murk",
+        "negative_guidance": "harsh neon, dark gritty murk",
         "recommended_worlds": ["founders_campus", "taste_arena", "chat_sandbox"],
         "strength_scale": 1.1,
-        "color_grade_hint": "kodak_pastel_35mm",
+        "color_grade_hint": "pastel_35mm_analog",
     },
-    "claymation_stopmotion": {
-        "id": "claymation_stopmotion",
-        "name": "Stop-Motion Claymation",
+    "stopmotion_clay_diorama": {
+        "id": "stopmotion_clay_diorama",
+        "name": "Stop-Motion Clay Diorama",
         "category": "stylized_cinema",
-        "reference": "Laika / Aardman Handcrafted Miniature Cinema",
+        "reference": "Handcrafted stop-motion miniature cinema",
         "prompt_prefix": "Tactile handcrafted stop-motion miniature diorama frame sculpted from matte polymer clay, felt fabrics, miniature balsa timber, and warm practical studio tungsten lamps with shallow tilt-shift depth of field.",
         "prompt_suffix": "Subtle handmade fingerprint texture on clay surfaces and charming miniature lighting.",
         "negative_guidance": "flat digital vector art, sterile smooth CGI",
@@ -210,24 +210,24 @@ STYLE_LENSES: dict[str, dict[str, Any]] = {
         "strength_scale": 1.15,
         "color_grade_hint": "miniature_tungsten_tiltshift",
     },
-    "octopath_hd2d": {
-        "id": "octopath_hd2d",
-        "name": "Octopath HD-2D Diorama",
+    "hd2d_tiltshift_diorama": {
+        "id": "hd2d_tiltshift_diorama",
+        "name": "HD-2D Tilt-Shift Diorama",
         "category": "retro_indie",
-        "reference": "Octopath Traveler II / Triangle Strategy HD-2D",
-        "prompt_prefix": "Gorgeous Square Enix HD-2D diorama RPG frame combining crisp pixel-textured stonework and timber with modern volumetric god rays, golden lantern bloom, realistic water shimmer, and strong miniature tilt-shift depth of field.",
+        "reference": "HD-2D tilt-shift diorama RPG",
+        "prompt_prefix": "Gorgeous HD-2D diorama RPG frame combining crisp pixel-textured stonework and timber with modern volumetric god rays, golden lantern bloom, realistic water shimmer, and strong miniature tilt-shift depth of field.",
         "prompt_suffix": "Luminous warm atmospheric particles, crisp shadowed diorama charm.",
         "negative_guidance": "blurry smeared textures, flat unlit geometry",
         "recommended_worlds": ["aethergate_frontier", "sunken_catacombs", "zen_sanctuary"],
         "strength_scale": 1.1,
         "color_grade_hint": "hd2d_tiltshift_bloom",
     },
-    "ps1_crt_retro": {
-        "id": "ps1_crt_retro",
-        "name": "PS1 / Dreamcast CRT Retro",
+    "crt_90s_retro": {
+        "id": "crt_90s_retro",
+        "name": "Late-90s CRT Dither Retro",
         "category": "retro_indie",
-        "reference": "PlayStation 1 / Sega Dreamcast 1999 Cult Classic",
-        "prompt_prefix": "Authentic nostalgic late-1990s PS1/Dreamcast 3D game frame with crisp low-resolution dithered textures, stylized gouraud vertex lighting, atmospheric distance fog, and subtle warm phosphor CRT scanlines.",
+        "reference": "Late-1990s CRT retro 3D games",
+        "prompt_prefix": "Authentic nostalgic late-1990s 3D game frame with crisp low-resolution dithered textures, stylized gouraud vertex lighting, atmospheric distance fog, and subtle warm phosphor CRT scanlines.",
         "prompt_suffix": "Charming retro hardware color quantization with clear readable geometry.",
         "negative_guidance": "modern 8K raytraced realism, smooth airbrushed gradients",
         "recommended_worlds": ["neon_harbor", "sunset_speedway", "sunken_catacombs"],
@@ -243,9 +243,26 @@ def list_style_lenses() -> list[dict[str, Any]]:
 
 
 def get_style_lens(lens_id: str | None) -> dict[str, Any]:
-    """Return a Style Lens spec by id, gracefully falling back to `ue5_photoreal`."""
-    key = str(lens_id or "").strip().lower()
-    return dict(STYLE_LENSES.get(key) or STYLE_LENSES["ue5_photoreal"])
+    """Return a Style Lens spec by id, gracefully falling back to `photoreal_cinema`."""
+    _LEGACY_LENS_ALIASES: dict[str, str] = {
+        "ue5_photoreal": "photoreal_cinema",
+        "gt7_motorsport": "motorsport_clearcoat",
+        "elden_darkfantasy": "gothic_dark_fantasy",
+        "blade_runner_anamorphic": "rain_neon_anamorphic",
+        "ghibli_painterly": "gouache_storybook",
+        "arcane_oilpaint": "sculpted_oilpaint",
+        "breath_of_the_wild_cel": "sunlit_pastoral_cel",
+        "spiderverse_comic": "halftone_comic_pop",
+        "cyberpunk_noir": "midnight_neon_noir",
+        "sin_city_ink": "crimson_ink_noir",
+        "pixar_stylized": "storybook_3d_cinema",
+        "wes_anderson_pastel": "pastel_35mm_cinema",
+        "claymation_stopmotion": "stopmotion_clay_diorama",
+        "octopath_hd2d": "hd2d_tiltshift_diorama",
+        "ps1_crt_retro": "crt_90s_retro",
+    }
+    key = _LEGACY_LENS_ALIASES.get(str(lens_id or "").strip().lower(), str(lens_id or "").strip().lower())
+    return dict(STYLE_LENSES.get(key) or STYLE_LENSES["photoreal_cinema"])
 
 
 def apply_lens_prompt(lens_id: str | None, base_prompt: str) -> str:
@@ -372,7 +389,7 @@ def build_identity_locked_roi_prompt(
     base_prompt: str,
     canon_portrait_path: Path | str | None,
     *,
-    lens_id: str = "ue5_photoreal",
+    lens_id: str = "photoreal_cinema",
 ) -> dict[str, Any]:
     """Construct 4-buffer `[RGB, Depth, Edge, Canonical_Portrait]` identity-lock prompt & metadata."""
     has_canon = bool(canon_portrait_path and Path(canon_portrait_path).is_file())
@@ -407,7 +424,7 @@ def build_identity_locked_roi_inputs(
     base_prompt: str,
     *,
     bank: IdentityPortraitBank | None = None,
-    lens_id: str = "ue5_photoreal",
+    lens_id: str = "photoreal_cinema",
     roi_px: int = 512,
 ) -> dict[str, Any]:
     """Convenience helper assembling cropped ROI, box coordinates, canonical portrait, and 4-buf prompt."""
@@ -758,10 +775,11 @@ def run_self_test() -> dict[str, Any]:
     # 6. Creator God-Mode Style Lenses (16 lenses + safe fallback)
     lenses = list_style_lenses()
     assert len(lenses) == 16
-    assert get_style_lens("gt7_motorsport")["id"] == "gt7_motorsport"
-    assert get_style_lens("nonexistent_lens_xyz")["id"] == "ue5_photoreal"
-    p_txt = apply_lens_prompt("ghibli_painterly", "Sakura bridge over koi pond")
-    assert "Ghibli" in p_txt and "Sakura bridge" in p_txt
+    assert get_style_lens("motorsport_clearcoat")["id"] == "motorsport_clearcoat"
+    assert get_style_lens("gt7_motorsport")["id"] == "motorsport_clearcoat"
+    assert get_style_lens("nonexistent_lens_xyz")["id"] == "photoreal_cinema"
+    p_txt = apply_lens_prompt("gouache_storybook", "Sakura bridge over koi pond")
+    assert "gouache" in p_txt.lower() and "Sakura bridge" in p_txt
 
     return {
         "ok": True,
