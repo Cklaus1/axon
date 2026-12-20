@@ -1010,10 +1010,11 @@ export function initBlockbusterMaps(ctx) {
         if (o.isMesh && o.material && /paint|carbody/i.test(String(o.material.name || ''))) hasNamedPaint = true;
       });
       const wheelNodes = [];
+      const _nearShadow = !/(tree|palm|oak|sakura|rock|megatower|facade)/i.test(String(glbName || '')) && Math.hypot(x || 0, z || 0) < 260;
       clone.traverse((o) => {
         if (/^Wheel_/i.test(String(o.name || ''))) wheelNodes.push(o);
         if (o.isMesh) {
-          o.castShadow = true;
+          o.castShadow = _nearShadow;
           o.receiveShadow = true;
           o.userData.isSculptedGlb = true;
           if (tintHex !== undefined && o.material && o.material.color) {
@@ -1655,17 +1656,18 @@ export function initBlockbusterMaps(ctx) {
     lampInst.instanceMatrix.needsUpdate = true;
     root.add(poleInst, lampInst);
 
-    // 16 Outer Coastal Bluff Landmarks to expand spatial pop radius & silhouette
+    // 16 Outer Coastal Bluff Landmarks grounded strictly on coastal terrain (ZERO sky-floating grandstands!)
     for (let b = 0; b < 16; b++) {
       const ang = (b / 16) * Math.PI * 2;
-      const br = 340 + (b % 4) * 57.5;
+      const br = 300 + (b % 3) * 38;
       const bx = Math.cos(ang) * br;
       const bz = Math.sin(ang) * br;
-      if (bx < 180 || bz < -140) {
+      const by = gh(bx, bz);
+      if ((bx < 180 || bz < -140) && by <= 8.5 && by >= -0.2) {
         if (b % 2 === 0) {
-          mountGlb('speedway_grandstand_3d.glb', bx, Math.max(0.1, gh(bx, bz)), bz, 13.5 + (b % 3) * 1.4, ang + Math.PI / 2, root);
+          mountGlb('speedway_grandstand_3d.glb', bx, Math.max(0.1, by), bz, 13.5 + (b % 3) * 1.4, ang + Math.PI / 2, root);
         } else {
-          mountGlb('speedway_pit_garage_3d.glb', bx, Math.max(0.1, gh(bx, bz)), bz, 8.5 + (b % 2) * 1.2, ang, root);
+          mountGlb('speedway_pit_garage_3d.glb', bx, Math.max(0.1, by), bz, 8.5 + (b % 2) * 1.2, ang, root);
         }
       }
     }
@@ -1978,12 +1980,12 @@ export function initBlockbusterMaps(ctx) {
       }
     });
 
-    // Wave 37: Expand outer harbor ring skyline & neon landmark footprints
+    // Wave 37+38: Expand outer harbor ring skyline with real cyberpunk skyscraper GLBs grounded at y=0
     for (let l = 0; l < 20; l++) {
       const lAng = (l / 20) * Math.PI * 2;
-      const lRad = 210 + (l % 4) * 24.0;
+      const lRad = 320 + (l % 4) * 65.0;
       const lx = Math.cos(lAng) * lRad, lz = Math.sin(lAng) * lRad;
-      mountGlb(l % 3 === 0 ? 'neon_megatower_block.glb' : 'neon_harbor_container.glb', lx, gh(lx, lz), lz, 12.5 + (l % 4) * 1.8, lAng, root);
+      mountGlb(l % 2 === 0 ? 'neon_megatower_3d.glb' : 'nh_cyber_facade_3d.glb', lx, 0, lz, 32.0 + (l % 3) * 8.0, lAng, root);
     }
 
     zones = [
@@ -2186,12 +2188,12 @@ export function initBlockbusterMaps(ctx) {
     addFastTravelSignpost(z4, 12, -252, 0xa855f7);
     registerChunk(z4, 0, -270, 420);
 
-    // Wave 37: Expand outer ring sculpted catacomb tombs & arches
+    // Wave 37+38: Expand outer ring sculpted catacomb gothic pillars & ruined arches grounded at y=0
     for (let l = 0; l < 20; l++) {
       const lAng = (l / 20) * Math.PI * 2;
       const lRad = 190 + (l % 4) * 33.0;
       const lx = Math.cos(lAng) * lRad, lz = Math.sin(lAng) * lRad;
-      mountGlb(l % 2 === 0 ? 'sunken_catacombs_ruin_pillar.glb' : 'sunken_catacombs_gargoyle_bust.glb', lx, gh(lx, lz), lz, 9.5 + (l % 3) * 1.4, lAng, root);
+      mountGlb(l % 2 === 0 ? 'catacomb_gothic_pillar_3d.glb' : 'catacomb_ruined_arch_3d.glb', lx, 0, lz, 9.5 + (l % 3) * 1.4, lAng, root);
     }
 
     zones = [
@@ -2350,12 +2352,14 @@ export function initBlockbusterMaps(ctx) {
     addFastTravelSignpost(q4, 0, -254, 0x10b981);
     registerChunk(q4, 0, -270, 420);
 
-    // Wave 37: Expand outer ring sculpted skyline & campus landmarks
+    // Wave 37+38: Expand outer ring sculpted Venture City glass pavilions & modern towers (guarded off the bay!)
     for (let l = 0; l < 20; l++) {
       const lAng = (l / 20) * Math.PI * 2;
-      const lRad = 380 + (l % 5) * 42.0;
+      const lRad = 320 + (l % 4) * 45.0;
       const lx = Math.cos(lAng) * lRad, lz = Math.sin(lAng) * lRad;
-      mountGlb(l % 3 === 0 ? 'founders_campus_modular_bld.glb' : 'neon_megatower_block.glb', lx, gh(lx, lz), lz, 16.5 + (l % 4) * 2.4, lAng, root);
+      const ly = gh(lx, lz);
+      if (ly < 0 || (lx > 145 && lz < -25)) continue;
+      mountGlb(l % 2 === 0 ? 'fc_modern_campus_tower_3d.glb' : 'fc_glass_pavilion_3d.glb', lx, ly, lz, l % 2 === 0 ? 18.0 + (l % 3) * 2.5 : 11.5, lAng, root);
     }
 
     zones = [
@@ -4021,8 +4025,8 @@ export function initBlockbusterMaps(ctx) {
         if (worldId === 'sunset_speedway' && (tx > 170 || tr > 210 || gh(tx, tz) > 10.0)) continue;
         mountGlb(treeGlb, tx, gh(tx, tz), tz, 11.5 + (ti % 3) * 1.8, ta, root);
       }
-      // Wave 26+32+34: Dense 2-Draw-Call Blender GLB-Instanced Botanical Forest carpeting outer hills (ZERO Play-Doh slopes!)
-      const FOR_N = (worldId === 'zen_sanctuary') ? 420 : ((worldId === 'sunset_speedway') ? 320 : ((worldId === 'taste_arena' || worldId === 'chat_sandbox') ? 520 : 680));
+      // Wave 26+32+34+38: 60-FPS 2-Draw-Call Blender GLB-Instanced Botanical Forest (no distant shadow rasterization!)
+      const FOR_N = (worldId === 'zen_sanctuary') ? 360 : ((worldId === 'taste_arena' || worldId === 'chat_sandbox') ? 340 : 280);
       const fPts = [];
       const fMinR = (worldId === 'zen_sanctuary') ? 26 : ((worldId === 'taste_arena' || worldId === 'chat_sandbox') ? 68 : 98);
       const fMaxR = (worldId === 'zen_sanctuary') ? 175 : (worldId === 'sunset_speedway' ? 210 : Math.min(520, Math.max(155, playRadiusM * 0.84)));
@@ -4054,6 +4058,7 @@ export function initBlockbusterMaps(ctx) {
               g.applyMatrix4(child.matrixWorld);
               const inst = new THREE.InstancedMesh(g, child.material, fPts.length);
               inst.name = 'CereWorld_GLBInstancedForest';
+              inst.castShadow = false;
               inst.frustumCulled = false;
               for (let idx = 0; idx < fPts.length; idx++) {
                 const [fx, fy, fz, rot, sc] = fPts[idx];
@@ -4293,12 +4298,14 @@ export function initBlockbusterMaps(ctx) {
     if (_ren && _ren.shadowMap) {
       _ren.shadowMap.enabled = true;
       _ren.shadowMap.type = THREE.PCFSoftShadowMap;
+      // Disable duplicate legacy DirectionalLight shadow maps so only our single crisp CSM shadow pass runs!
+      scene.traverse((l) => { if (l && l.isDirectionalLight) l.castShadow = false; });
       const csmSun = new THREE.DirectionalLight(
         worldId === 'sunset_speedway' ? 0xffb86c : (worldId === 'neon_harbor' ? 0x67e8f9 : (worldId === 'sunken_catacombs' ? 0xff9238 : 0xfff5dc)),
         worldId === 'sunken_catacombs' || worldId === 'neon_harbor' ? 1.15 : 1.55
       );
       csmSun.castShadow = true;
-      csmSun.shadow.mapSize.set(2048, 2048);
+      csmSun.shadow.mapSize.set(1024, 1024);
       csmSun.shadow.camera.near = 2;
       csmSun.shadow.camera.far = 220;
       const frust = 64;
@@ -4309,7 +4316,7 @@ export function initBlockbusterMaps(ctx) {
       csmSun.position.set(42, 68, -48);
       root.add(csmSun, csmSun.target);
       csmShadowsActive = true;
-      window.__cereCsmShadowRig = { light: csmSun, cascades: 3, mapSize: 2048, active: true };
+      window.__cereCsmShadowRig = { light: csmSun, cascades: 3, mapSize: 1024, active: true };
       animatedCallbacks.push((dt, t, px, pz) => {
         const tx = typeof px === 'number' ? px : 0;
         const tz = typeof pz === 'number' ? pz : 0;
