@@ -2339,8 +2339,6 @@ export function initBlockbusterMaps(ctx) {
       const fntWater = new THREE.Mesh(new THREE.CircleGeometry(3.15, 32), fntWaterMat);
       fntWater.rotation.x = -Math.PI / 2; fntWater.position.set(0, 0.64, -11.5); fntWater.name = 'FoundersCampus_FountainWater';
       root.add(fntWater);
-      addVfxLayer('campus_fountain_spray', 220, 0xbae6fd, 0.42, 0, 0.75, -11.5, 3.2, 3.4, 3.2, 1.35, 0.5);
-      addVfxLayer('campus_sakura_drift', 260, 0xf9a8d4, 0.34, 0, 2.2, -10.0, 24, 9, 24, -0.35, 0.9);
     }
     // Wave 40: 28 extra outer hillside sculpted trees (r = 95..195, skipping the bay) so Panel 7 hills read lush
     for (let oi = 0; oi < 28; oi++) {
@@ -3720,6 +3718,8 @@ export function initBlockbusterMaps(ctx) {
     addVfxLayer('campus_blossom_petals', 680, 0xfbcfe8, 0.56, 0, 1.4, -10, 36, 14, 36, -0.55, 0.9);
     addVfxLayer('campus_sun_pollen', 320, 0xfef9c3, 0.34, 0, 1.2, -12, 52, 16, 52, 0.22, 0.6);
     addVfxLayer('waterfront_fountain_mist', 480, 0xbae6fd, 0.88, 0, 1.2, -10, 12, 5.5, 12, 0.95, 0.45);
+    addVfxLayer('campus_fountain_spray', 220, 0xbae6fd, 0.42, 0, 0.75, -11.5, 3.2, 3.4, 3.2, 1.35, 0.5);
+    addVfxLayer('campus_sakura_drift', 260, 0xf9a8d4, 0.34, 0, 2.2, -10.0, 24, 9, 24, -0.35, 0.9);
     addVfxLayer('coffee_cart_steam', 160, 0xffffff, 0.56, 11, 1.4, -7, 2.6, 3.8, 2.6, 0.95, 0.25);
     addVfxLayer('lab_holo_motes', 420, 0x38bdf8, 0.44, 0, 1.8, -18, 22, 10, 22, 0.55, -0.8);
     addVfxLayer('quad_gold_glints', 220, 0xfde047, 0.36, 0, 1.2, 0, 30, 9, 30, 0.3, 0.4);
