@@ -646,15 +646,19 @@ fn fs_main(in: VsOut) -> FsOut {
     let id_water = vec4<f32>(0.10, 0.45, 0.95, 1.0);
     let id_grass = vec4<f32>(0.15, 0.85, 0.20, 1.0);
     let id_wood = vec4<f32>(0.90, 0.25, 0.15, 1.0);
+    let id_signage = vec4<f32>(0.98, 0.85, 0.12, 1.0);
     let base = in.base_col;
     let is_water = base.b > base.r * 1.25 && base.b > base.g * 1.05;
     let is_grass = base.g > base.r * 1.15 && base.g > base.b * 1.05;
     let is_wood = base.r > base.g * 1.35 && base.r > base.b * 1.35;
+    let is_signage = base.r > 0.90 && base.g > 0.78 && base.b < 0.25;
     var id: vec4<f32> = id_stone;
     if is_wood { id = id_wood; }
     else if is_grass { id = id_grass; }
     else if is_water { id = id_water; }
-    out.material_id = select(id_sky, id, is_up);
+    // Vertical signage (taverns, street signs, banners) overrides up/water/grass
+    // classification: they are walls (n.y == 0) yet must emit `signage_text`.
+    out.material_id = select(select(id_sky, id, is_up), id_signage, is_signage);
     return out;
 }
 "#;
@@ -1341,5 +1345,146 @@ mod tests {
             f_day.albedo_rgba[gpix],
             f_night.albedo_rgba[gpix]
         );
+    }
+}
+
+// ─── Native Rust Motion-Vector Reprojection & Disocclusion Mask (Item 2) ───
+/// Result of warp-and-composite: blended RGB image + per-pixel disocclusion mask
+/// + the fraction of pixels reused from the previous frame's sensory buffer.
+#[derive(Debug, Clone)]
+pub struct ReprojectionResult {
+    pub rgb_rgba: Vec<u8>,
+    pub disoccluded: Vec<bool>,
+    pub reuse_ratio: f32,
+}
+
+/// Backward-warp `prev_sensory_rgba` into current camera space using the current
+/// frame's motion vectors (`cur_depth_motion_rgba`: `G = mv_x`, `B = mv_y`, `128 == 0`).
+/// Out-of-bounds samples or `|cur_depth - warped_prev_depth| > depth_thresh` are
+/// marked disoccluded and filled from `cur_raw_rgba`. Returns `reuse_ratio` =
+/// fraction of pixels that were successfully reused (not disoccluded).
+pub fn reproject_sensory_rgb(
+    width: u32,
+    height: u32,
+    prev_sensory_rgba: &[u8],
+    cur_raw_rgba: &[u8],
+    cur_depth_motion_rgba: &[u8],
+    prev_depth_motion_rgba: Option<&[u8]>,
+    depth_thresh: u8,
+) -> Result<ReprojectionResult, String> {
+    if width == 0 || height == 0 {
+        return Err("reproject_sensory_rgb requires non-zero width and height".into());
+    }
+    let n = (width as usize).checked_mul(height as usize).ok_or("reproject_sensory_rgb dimension overflow")?;
+    let want = n.checked_mul(4).ok_or("reproject_sensory_rgb byte size overflow")?;
+    if prev_sensory_rgba.len() < want { return Err(format!("prev_sensory_rgba len {} < {} bytes", prev_sensory_rgba.len(), want)); }
+    if cur_raw_rgba.len() < want { return Err(format!("cur_raw_rgba len {} < {} bytes", cur_raw_rgba.len(), want)); }
+    if cur_depth_motion_rgba.len() < want { return Err(format!("cur_depth_motion_rgba len {} < {} bytes", cur_depth_motion_rgba.len(), want)); }
+    if let Some(prev) = prev_depth_motion_rgba {
+        if prev.len() < want {
+            return Err(format!("prev_depth_motion_rgba len {} < {} bytes", prev.len(), want));
+        }
+    }
+    let w = width as f32;
+    let h = height as f32;
+    let wi = width as i32;
+    let hi = height as i32;
+    let mut out = vec![0u8; want];
+    let mut disoccl = vec![false; n];
+    let mut reused = 0usize;
+    for py in 0..height as usize {
+        for px in 0..width as usize {
+            let d = (py * width as usize + px) * 4;
+            let mv_x = cur_depth_motion_rgba[d + 1] as f32;
+            let mv_y = cur_depth_motion_rgba[d + 2] as f32;
+            let cur_depth = cur_depth_motion_rgba[d] as i16;
+            let dx = ((mv_x - 128.0) / 127.5) * (w * 0.5);
+            let dy = -((mv_y - 128.0) / 127.5) * (h * 0.5);
+            let sx = (px as f32 - dx).round() as i32;
+            let sy = (py as f32 - dy).round() as i32;
+            let in_bounds = sx >= 0 && sx < wi && sy >= 0 && sy < hi;
+            let depth_ok = if in_bounds {
+                let si = (sy as usize) * (width as usize) + (sx as usize);
+                match prev_depth_motion_rgba {
+                    Some(prev) => (cur_depth - prev[si * 4] as i16).abs() <= depth_thresh as i16,
+                    None => true,
+                }
+            } else {
+                false
+            };
+            if in_bounds && depth_ok {
+                let sd = ((sy as usize) * (width as usize) + (sx as usize)) * 4;
+                out[d..d + 4].copy_from_slice(&prev_sensory_rgba[sd..sd + 4]);
+                disoccl[py * width as usize + px] = false;
+                reused += 1;
+            } else {
+                out[d..d + 4].copy_from_slice(&cur_raw_rgba[d..d + 4]);
+                disoccl[py * width as usize + px] = true;
+            }
+        }
+    }
+    Ok(ReprojectionResult { rgb_rgba: out, disoccluded: disoccl, reuse_ratio: reused as f32 / n as f32 })
+}
+
+#[cfg(test)]
+mod reprojection_tests {
+    use super::*;
+
+    #[test]
+    fn test_signage_text_material_id_and_mv_reprojection() {
+        // ── Part 1: GPU-verified vertical gold-yellow signage quad emits signage_text even with n.y == 0 ──
+        if let Ok(renderer) = GBufferRenderer3D::new() {
+            let identity = [
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            let verts = [
+                Vertex3D { position: [-0.6, -0.6, 0.5], normal: [0.0, 0.0, 1.0], color: [0.98, 0.86, 0.10], uv2: [0.0, 0.0] },
+                Vertex3D { position: [ 0.6, -0.6, 0.5], normal: [0.0, 0.0, 1.0], color: [0.98, 0.86, 0.10], uv2: [1.0, 0.0] },
+                Vertex3D { position: [ 0.6,  0.6, 0.5], normal: [0.0, 0.0, 1.0], color: [0.98, 0.86, 0.10], uv2: [1.0, 1.0] },
+                Vertex3D { position: [-0.6,  0.6, 0.5], normal: [0.0, 0.0, 1.0], color: [0.98, 0.86, 0.10], uv2: [0.0, 1.0] },
+            ];
+            let idx = [0u32, 1, 2, 0, 2, 3];
+            let u = FrameUniforms {
+                view_proj: identity,
+                prev_view_proj: identity,
+                sun_dir_tod: [0.0, 1.0, 0.0, 0.0],
+                cam_pos_far: [0.0, 0.0, 2.0, 10.0],
+            };
+            let frame = renderer.render_mesh(64, 64, &verts, &idx, &u).unwrap();
+            let c = ((32 * 64) + 32) * 4;
+            assert!(
+                frame.material_id_rgba[c] >= 235 && frame.material_id_rgba[c + 1] >= 200 && frame.material_id_rgba[c + 2] <= 50,
+                "vertical signage quad must emit signage_text (R>=235,G>=200,B<=50), got {:?}",
+                &frame.material_id_rgba[c..c + 4]
+            );
+        }
+
+        // ── Part 2: reproject_sensory_rgb reuses static pixels, rejects horizontal OOB wrap-around, and flags depth jumps ──
+        let w = 8u32; let h = 8u32;
+        let n = (w * h) as usize;
+        let prev_rgb = vec![100u8; n * 4];
+        let cur_raw = vec![255u8; n * 4];
+        let zero_mv = vec![128u8; n * 4]; // mv_x = mv_y = 128 => dx = dy = 0 (static)
+        let res = reproject_sensory_rgb(w, h, &prev_rgb, &cur_raw, &zero_mv, Some(&zero_mv), 16).unwrap();
+        assert!(res.reuse_ratio > 0.75, "static camera must reuse > 0.75 of pixels, got {:.3}", res.reuse_ratio);
+        assert_eq!(res.rgb_rgba[0], 100);
+        assert_eq!(res.disoccluded.iter().filter(|&&x| x).count(), 0);
+
+        // Foreground depth jump at top-left 4x4 block -> disoccluded and filled from cur_raw_rgba
+        let mut cur_dm2 = zero_mv.clone();
+        for y in 0..4 { for x in 0..4 { cur_dm2[(y * w as usize + x) * 4] = 200; } }
+        let res2 = reproject_sensory_rgb(w, h, &prev_rgb, &cur_raw, &cur_dm2, Some(&zero_mv), 16).unwrap();
+        assert!(res2.disoccluded[0] && res2.rgb_rgba[0] == 255);
+        assert!(res2.disoccluded.iter().filter(|&&x| x).count() == 16 && res2.reuse_ratio == 0.75);
+
+        // Horizontal OOB rightward shift (mv_x = 192 -> dx ~= +2px): leftmost columns must NOT wrap onto previous scanline!
+        let mut cur_shift = zero_mv.clone();
+        for i in 0..n { cur_shift[i * 4 + 1] = 192; }
+        let res3 = reproject_sensory_rgb(w, h, &prev_rgb, &cur_raw, &cur_shift, None, 16).unwrap();
+        assert!(res3.disoccluded[w as usize], "row 1 col 0 must be disoccluded (no horizontal wrap-around!)");
+        assert!(!res3.disoccluded[w as usize + 4], "interior shifted pixel must reuse prev_sensory");
     }
 }
