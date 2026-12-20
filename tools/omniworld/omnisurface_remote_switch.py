@@ -167,6 +167,13 @@ def probe_media_plane() -> dict[str, Any]:
         encoder = "cpu_jpeg_webp_delta"
         audio = "none"
 
+    sidecar_info: dict[str, Any] = {}
+    try:
+        from omnisurface_webrtc_sidecar import select_safe_vaapi_device  # type: ignore[import-not-found]
+        sidecar_info = select_safe_vaapi_device()
+    except Exception:
+        sidecar_info = {}
+
     return {
         "schema": "axon.omniworld.webrtc_media_plane/1",
         "os": sys_name,
@@ -182,6 +189,10 @@ def probe_media_plane() -> dict[str, Any]:
         "fallback_backend": "window.capture_tile",
         "ffmpeg_available": bool(shutil.which("ffmpeg")),
         "gst_available": bool(shutil.which("gst-launch-1.0")),
+        "sidecar_available": bool(sidecar_info),
+        "vaapi_render_device": sidecar_info.get("render_device"),
+        "vaapi_vendor": sidecar_info.get("vendor"),
+        "sidecar_encoder": sidecar_info.get("encoder"),
     }
 
 

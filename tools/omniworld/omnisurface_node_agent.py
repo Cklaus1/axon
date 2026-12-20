@@ -868,7 +868,15 @@ class OmniSurfaceNodeEngine:
             from omnisurface_remote_switch import probe_media_plane, route_surface_stream  # type: ignore[import-not-found]
             mp = probe_media_plane()
             rt = route_surface_stream(str(pl.get("surface_kind") or "graphical_desktop"), str(pl.get("stream_mode") or "auto_hybrid"))
-            result = {"media_plane": mp, "routing": rt}
+            if act == "sdp_offer":
+                from omnisurface_webrtc_sidecar import build_sdp_answer  # type: ignore[import-not-found]
+                ans = build_sdp_answer(str(pl.get("sdp") or ""), codec=str(pl.get("codec") or "H264"))
+                result = {"media_plane": mp, "routing": rt, "sdp_answer": ans}
+            elif act == "benchmark_idr":
+                from omnisurface_webrtc_sidecar import select_safe_vaapi_device  # type: ignore[import-not-found]
+                result = {"media_plane": mp, "routing": rt, "sidecar_probe": select_safe_vaapi_device()}
+            else:
+                result = {"media_plane": mp, "routing": rt}
         elif cap in ("remote.session_switch", "remote.monitor_select", "remote.privacy_curtain", "window.teleport_crop"):
             with self._lock:
                 self._rev += 1
