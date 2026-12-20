@@ -727,6 +727,8 @@ DEFAULT_MEGAPC_VISION_MODEL = "qwen2.5vl:7b"
 DEFAULT_MEGAPC_VISION_FALLBACK_MODEL = "gemma4:e4b"
 DEFAULT_MEGAPC_VLLM_URL = "http://100.119.214.115:11435"
 DEFAULT_MEGAPC_VLLM_MODEL = "Qwen4-35B-A3B"
+DEFAULT_MUSE_LOCAL_URL = "http://127.0.0.1:18315"
+DEFAULT_MUSE_LOCAL_MODEL = "glimmer_1_5"
 DEFAULT_WHISPER_URL = "http://100.119.214.115:8882/v1/audio/transcriptions"
 DEFAULT_TTS_URL = "http://100.119.214.115:8881/v1/audio/speech"
 DEFAULT_EVO_URL = "http://127.0.0.1:18351"
@@ -878,6 +880,10 @@ FUSEN_MODELS = [
         "description": "Claude Code picker alias for Google Gemini 2.5 Flash",
         "mode": "gemini-flash",
     },
+    {"id": "muse-1.5", "display_name": "Muse Glimmer 1.5-30B (Local)", "description": "Meta Muse Glimmer 1.5 30B NVFP4 local $0 coding & vision specialist", "mode": "muse"},
+    {"id": "muse-glimmer-1.5", "display_name": "Muse Glimmer 1.5-30B (Local)", "description": "Meta Muse Glimmer 1.5 30B NVFP4 local $0 coding & vision specialist", "mode": "muse"},
+    {"id": "fusen-muse", "display_name": "Fusen Muse (Local)", "description": "Fusen routing to local $0 Muse Glimmer 1.5 30B NVFP4 specialist", "mode": "muse"},
+    {"id": "claude-fusen-muse", "display_name": "Claude Fusen Muse (Local)", "description": "Claude Fusen routing to local $0 Muse Glimmer 1.5 30B NVFP4 specialist", "mode": "muse"},
 ]
 
 _FUSEN_MODE_RE = re.compile(r"^(?:claude-)?fusen(?:-(fast|max|local|decision|plan))?$", re.IGNORECASE)
@@ -900,6 +906,7 @@ TIER_CAPABILITIES: dict[str, dict[str, Any]] = {
     "tier_3_gemini": {"supports_tools": True, "max_ctx_tokens": 1000000, "supports_effort_high": True},
     "tier_3_frontier": {"supports_tools": True, "max_ctx_tokens": 200000, "supports_effort_high": True},
     "tier_3_agy_neon": {"supports_tools": True, "max_ctx_tokens": 200000, "supports_effort_high": True},
+    "tier_2_muse_local": {"supports_tools": True, "max_ctx_tokens": 131072, "supports_effort_high": True},
 }
 
 
@@ -1844,6 +1851,8 @@ def _parse_fusen_mode_py(model_id: str) -> str:
         return "fast"
     if clean_id == "cereworld-max":
         return "max"
+    if clean_id in ("muse-1.5", "muse-glimmer-1.5", "fusen-muse", "claude-fusen-muse"):
+        return "muse"
 
     m = _FUSEN_MODE_RE.match(clean_id)
     if not m:
@@ -1901,6 +1910,8 @@ try:
                     return "fast"
                 if clean_id == "cereworld-max":
                     return "max"
+                if clean_id in ("muse-1.5", "muse-glimmer-1.5", "fusen-muse", "claude-fusen-muse"):
+                    return "muse"
                 return _polyglot_parse_mode(model_id)
 
             parse_fusen_mode = _parse_fusen_mode_accel
@@ -4146,6 +4157,7 @@ class FusenRouterEngine:
             "tool_guard_repairs": 0,
             "mcq_redteam_resolutions": 0,
             "code_branch_wins": 0,
+            "tier2_muse_local": 0,
         }
         self.tool_dpo_path = Path(
             os.environ.get(
@@ -4196,6 +4208,8 @@ class FusenRouterEngine:
         # #70 Direct Tailscale WireGuard RTX 5090 vLLM endpoint (`Qwen/Qwen3.5-4B`)
         self.megapc_vllm_url = os.environ.get("FUSEN_MEGAPC_VLLM_URL", DEFAULT_MEGAPC_VLLM_URL).rstrip("/")
         self.megapc_vllm_model = os.environ.get("FUSEN_MEGAPC_VLLM_MODEL", DEFAULT_MEGAPC_VLLM_MODEL)
+        self.muse_local_url = os.environ.get("FUSEN_MUSE_URL", DEFAULT_MUSE_LOCAL_URL).rstrip("/")
+        self.muse_local_model = os.environ.get("FUSEN_MUSE_MODEL", DEFAULT_MUSE_LOCAL_MODEL)
         self.cere_vision_url = os.environ.get("FUSEN_CERE_VISION_URL", "").rstrip("/")
         self.cere_vision_model = os.environ.get("FUSEN_CERE_VISION_MODEL", "")
         self.whisper_url = os.environ.get("FUSEN_WHISPER_URL", DEFAULT_WHISPER_URL)
@@ -4209,6 +4223,7 @@ class FusenRouterEngine:
                 "megapc_5090_vllm": (f"{self.megapc_vllm_url}/v1/models", {}),
                 "megapc_5090_ollama": (f"{self.megapc_url}/api/tags", {}),
                 "gpu1_cere_t4": ("http://127.0.0.1:18307/readyz", {}),
+                "muse_local": (f"{self.muse_local_url}/v1/models", {}),
             },
             poll_interval_s=5.0,
             overload_threshold=2,
@@ -4568,6 +4583,19 @@ class FusenRouterEngine:
                     "upstream": "google_gemini",
                     "upstream_model": g_model,
                     "fallback_model": "claude-sonnet-5-5",
+                }
+            )
+
+        if mode == "muse":
+            return _finalize(
+                {
+                    "mode": "muse",
+                    "tier": "tier_2_muse_local",
+                    "phase": phase,
+                    "domain": cascade["domain"],
+                    "allow_cloud": False,
+                    "upstream": "muse_local",
+                    "upstream_model": self.muse_local_model,
                 }
             )
 
@@ -5310,7 +5338,7 @@ class FusenRouterEngine:
         if t_low.startswith("tier_0"):
             tokens_saved = in_tok + est_out_tokens + pre_tok
             saved_usd = (in_tok + pre_tok) * FRONTIER_INPUT_USD_PER_TOKEN + est_out_tokens * FRONTIER_OUTPUT_USD_PER_TOKEN
-        elif t_low.startswith("tier_1") or t_low.startswith("tier_2_qwen") or t_low.startswith("tier_2_megapc") or t_low.startswith("tier_2_cere"):
+        elif t_low.startswith("tier_1") or t_low.startswith("tier_2_qwen") or t_low.startswith("tier_2_megapc") or t_low.startswith("tier_2_cere") or t_low.startswith("tier_2_muse"):
             tokens_saved = in_tok + est_out_tokens + pre_tok
             saved_usd = in_tok * FRONTIER_INPUT_USD_PER_TOKEN + est_out_tokens * FRONTIER_OUTPUT_USD_PER_TOKEN
         elif t_low.startswith("tier_2_5"):
@@ -8063,6 +8091,30 @@ class FusenRouterEngine:
                     **gemini_extra_hdrs,
                 }
 
+            if plan["upstream"] == "muse_local":
+                code, ctype, raw = self._call_openai_compatible_and_adapt(
+                    url=f"{self.muse_local_url}/v1/chat/completions",
+                    model=self.muse_local_model,
+                    api_key="local",
+                    api_shape=api_shape,
+                    clean_body=clean_body,
+                    requested_model=requested_model,
+                    trace_id=trace_id,
+                    tier="tier_2_muse_local",
+                    is_stream=is_stream,
+                )
+                with self._lock:
+                    self.stats["tier2_muse_local"] += 1
+                self._record_done(trace_id, requested_model, "tier_2_muse_local", f"muse-local/{self.muse_local_model}", t0)
+                cost_hdrs = self._compute_cost_overlay("tier_2_muse_local", orig_in_tokens, preprocess_tokens_saved)
+                return code, ctype, raw, {
+                    fg.TRACE_HEADER_NAME: trace_id,
+                    "X-Fusen-Tier": "tier_2_muse_local",
+                    "X-Fusen-Target-Model": f"muse-local/{self.muse_local_model}",
+                    **({"X-Loopgate-Compliance": "local_only"} if local_only_enforced else {}),
+                    **cost_hdrs,
+                }
+
             if plan["upstream"] == "evo_vllm":
                 evo_in_blackout, _evo_meta = is_evo_blackout_et()
                 if evo_in_blackout:
@@ -8738,6 +8790,34 @@ class FusenRouterEngine:
                         **cost_hdrs,
                     }
                 except Exception as loc_exc:
+                    # Last-resort: try local Muse Glimmer specialist if healthy and not already used
+                    if self.muse_local_url and self.load_balancer.is_healthy("muse_local") and plan["upstream"] != "muse_local":
+                        try:
+                            code, ctype, raw = self._call_openai_compatible_and_adapt(
+                                url=f"{self.muse_local_url}/v1/chat/completions",
+                                model=self.muse_local_model,
+                                api_key="local",
+                                api_shape=api_shape,
+                                clean_body=clean_body,
+                                requested_model=requested_model,
+                                trace_id=trace_id,
+                                tier="tier_2_muse_local",
+                                is_stream=is_stream,
+                            )
+                            with self._lock:
+                                self.stats["tier2_muse_local"] += 1
+                                self.stats["fallbacks"] += 1
+                            self._record_done(trace_id, requested_model, "tier_2_muse_local", f"muse-local/{self.muse_local_model}", t0)
+                            cost_hdrs = self._compute_cost_overlay("tier_2_muse_local", orig_in_tokens, preprocess_tokens_saved)
+                            return code, ctype, raw, {
+                                fg.TRACE_HEADER_NAME: trace_id,
+                                "X-Fusen-Tier": "tier_2_muse_local",
+                                "X-Fusen-Target-Model": f"muse-local/{self.muse_local_model}",
+                                **({"X-Loopgate-Compliance": "local_only"} if local_only_enforced else {}),
+                                **cost_hdrs,
+                            }
+                        except Exception:
+                            pass
                     with self._lock:
                         self.stats["errors"] += 1
                     err_body = json.dumps(
