@@ -1845,6 +1845,7 @@ export function initBlockbusterMaps(ctx) {
         const gt = obj.geometry.type;
         if (gt === 'OctahedronGeometry' || gt === 'IcosahedronGeometry' || gt === 'ConeGeometry') return true;
       }
+      if (obj.isMesh && obj.geometry && obj.geometry.type === 'BoxGeometry' && obj.geometry.parameters && Number(obj.geometry.parameters.height || 0) >= 14) return true;
       if (obj.isMesh && obj.geometry && obj.geometry.type === 'CircleGeometry' && obj.position && obj.position.length() < 45 && obj.material && obj.material.color && (obj.material.color.r > 0.65 && obj.material.color.g > 0.65 && obj.material.color.b > 0.65)) return true;
       return false;
     });
@@ -1947,8 +1948,18 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('nh_street_kiosk_clutter_3d.glb', -14.5, 0, -18.0, 2.0, 0.2, d1);
     mountGlb('nh_street_kiosk_clutter_3d.glb', 14.5, 0, -18.0, 2.0, -0.2, d1);
     mountGlb('neon_harbor_artisan_kiosk.glb', -138, 0, -128, 4.8, 0.35, d2);
-    mountGlb('neon_megatower_3d.glb', -210, 0, -230, 26.0, 0.6, root);
-    mountGlb('neon_megatower_3d.glb', 210, 0, -230, 26.0, -0.6, root);
+    mountGlb('neon_megatower_3d.glb', -210, 0, -230, 32.0, 0.6, root);
+    mountGlb('neon_megatower_3d.glb', 210, 0, -230, 32.0, -0.6, root);
+    // Wave 43B: 20 CereBuild v2.4 Art-Deco multi-material Cyberpunk Megatowers framing Neon Harbor skyline (replaces flat boxes!)
+    for (let mt = 0; mt < 20; mt++) {
+      const mAng = (mt / 20) * Math.PI * 2 + 0.12;
+      const mRad = 82 + (mt % 4) * 58;
+      const mx = Math.cos(mAng) * mRad;
+      const mz = -75 + Math.sin(mAng) * mRad;
+      if (mx > 18 && mx < 120 && mz > -120 && mz < 40) continue; // Keep open harbor water bay clear!
+      const mh = 28.0 + (mt % 4) * 5.2;
+      mountGlb('neon_megatower_3d.glb', mx, 0, mz, mh, mAng * 0.5, root);
+    }
     // Glowing cyan/magenta wet-asphalt street reflection strips framing Hero Boulevard
     const neonReflCyan = new THREE.MeshBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false });
     const neonReflMag = new THREE.MeshBasicMaterial({ color: 0xf43f5e, transparent: true, opacity: 0.26, blending: THREE.AdditiveBlending, depthWrite: false });
@@ -4104,11 +4115,12 @@ export function initBlockbusterMaps(ctx) {
         if (worldId === 'sunset_speedway' && (tx > 170 || tr > 210 || gh(tx, tz) > 10.0)) continue;
         mountGlb(treeGlb, tx, gh(tx, tz), tz, 11.5 + (ti % 3) * 1.8, ta, root);
       }
-      // Wave 26+32+34+38: 60-FPS 2-Draw-Call Blender GLB-Instanced Botanical Forest (no distant shadow rasterization!)
-      const FOR_N = (worldId === 'zen_sanctuary') ? 360 : ((worldId === 'taste_arena' || worldId === 'chat_sandbox') ? 340 : 280);
+      // Wave 26+32+34+38+43B: 60-FPS 1-Draw-Call Lush GPU-Instanced Botanical Forest (eliminates bare outer hills!)
+      const FOR_N = (worldId === 'aethergate_frontier' || worldId === 'founders_campus') ? 1600
+        : (worldId === 'sunset_speedway' ? 950 : ((worldId === 'taste_arena' || worldId === 'chat_sandbox') ? 650 : 380));
       const fPts = [];
-      const fMinR = (worldId === 'zen_sanctuary') ? 26 : ((worldId === 'taste_arena' || worldId === 'chat_sandbox') ? 68 : 98);
-      const fMaxR = (worldId === 'zen_sanctuary') ? 175 : (worldId === 'sunset_speedway' ? 210 : Math.min(520, Math.max(155, playRadiusM * 0.84)));
+      const fMinR = (worldId === 'zen_sanctuary') ? 26 : ((worldId === 'taste_arena' || worldId === 'chat_sandbox') ? 56 : 78);
+      const fMaxR = (worldId === 'zen_sanctuary') ? 175 : (worldId === 'sunset_speedway' ? 215 : Math.min(560, Math.max(165, playRadiusM * 0.88)));
       for (let fi = 0; fi < FOR_N; fi++) {
         const fa = rnd() * Math.PI * 2;
         const fr = fMinR + Math.pow(rnd(), 0.72) * (fMaxR - fMinR);
@@ -5125,6 +5137,13 @@ export function initBlockbusterMaps(ctx) {
           r0.rotation.x = 0;
           if (r0.userData.__burstY0 !== undefined) { r0.position.y = r0.userData.__burstY0; delete r0.userData.__burstY0; }
           if (r0.userData.__burstYaw0 !== undefined) { r0.rotation.y = r0.userData.__burstYaw0; delete r0.userData.__burstYaw0; }
+          r0.traverse((b) => {
+            if (b && b.userData && b.userData.__burstRot0) {
+              b.rotation.x = b.userData.__burstRot0[0];
+              b.rotation.y = b.userData.__burstRot0[1];
+              delete b.userData.__burstRot0;
+            }
+          });
         }
         return;
       }
@@ -5178,6 +5197,26 @@ export function initBlockbusterMaps(ctx) {
           rig.rotation.x = leans[stepIdx];
           rig.position.y = rig.userData.__burstY0 + bob[stepIdx];
           rig.rotation.y = rig.userData.__burstYaw0 + yaws[stepIdx];
+          // Wave 43B: Articulate actual skeletal leg/arm/spine bones into unmistakable high-amplitude locomotion keyframes!
+          const legSwings = [-0.25, 0.65, -0.58, 0.42];
+          const armSwings = [0.22, -0.72, 0.68, -0.45];
+          const spineTwists = [-0.08, 0.22, -0.24, 0.14];
+          rig.traverse((b) => {
+            if (!b || !b.rotation) return;
+            const bn = String(b.name || '').toLowerCase();
+            if (!bn) return;
+            const isL = bn.includes('left') || bn.endsWith('_l') || bn.includes('.l');
+            const isR = bn.includes('right') || bn.endsWith('_r') || bn.includes('.r');
+            const isLeg = bn.includes('upleg') || bn.includes('thigh') || bn.includes('leg');
+            const isArm = bn.includes('arm') || bn.includes('shoulder');
+            const isSpine = bn.includes('spine') || bn.includes('chest') || bn.includes('torso');
+            if ((isLeg && (isL || isR)) || (isArm && (isL || isR)) || isSpine) {
+              if (!b.userData.__burstRot0) b.userData.__burstRot0 = [b.rotation.x, b.rotation.y];
+              if (isLeg) b.rotation.x = b.userData.__burstRot0[0] + (isL ? legSwings[stepIdx] : -legSwings[stepIdx]);
+              else if (isArm) b.rotation.x = b.userData.__burstRot0[0] + (isL ? armSwings[stepIdx] : -armSwings[stepIdx]);
+              else if (isSpine) b.rotation.y = b.userData.__burstRot0[1] + spineTwists[stepIdx];
+            }
+          });
         }
         let fx = scene && scene.getObjectByName('CereWorld_BurstActionFx');
         if (!fx && rig && _spTex && THREE.Sprite) {
@@ -5197,6 +5236,11 @@ export function initBlockbusterMaps(ctx) {
           scene.add(fx);
         }
         if (fx && rig) { fx.visible = stepIdx >= 1; fx.position.copy(rig.position); }
+      }
+      // Advance world animated callbacks (patrolling NPCs, VAT crowds, spinners, banners, waterfalls) cleanly across burst steps!
+      const tStep = 3.0 + stepIdx * 0.35;
+      for (let ai = 0; ai < animatedCallbacks.length; ai++) {
+        try { animatedCallbacks[ai](0.35, tStep, 0, 0); } catch (_) {}
       }
     } catch (_) {}
   };
