@@ -755,12 +755,117 @@ fn fs_main(in: VsOut) -> FsOut {
 }
 "#;
 
+const COMPUTE_OPTICS_WGSL: &str = r#"
+struct OpticsParams {
+    width: u32,
+    height: u32,
+    crt_scanlines: u32,
+    _pad: u32,
+};
+
+@group(0) @binding(0) var<uniform> params: OpticsParams;
+@group(0) @binding(1) var<storage, read> sensory_in: array<u32>;
+@group(0) @binding(2) var<storage, read> raw_in: array<u32>;
+@group(0) @binding(3) var<storage, read> mat_in: array<u32>;
+@group(0) @binding(4) var<storage, read_write> out_rgba: array<u32>;
+
+fn unpack_u8x4(v: u32) -> vec4<f32> {
+    return vec4<f32>(
+        f32(v & 255u),
+        f32((v >> 8u) & 255u),
+        f32((v >> 16u) & 255u),
+        f32((v >> 24u) & 255u),
+    );
+}
+
+fn pack_u8x4(c: vec4<f32>) -> u32 {
+    let r = u32(clamp(round(c.x), 0.0, 255.0));
+    let g = u32(clamp(round(c.y), 0.0, 255.0));
+    let b = u32(clamp(round(c.z), 0.0, 255.0));
+    let a = u32(clamp(round(c.w), 0.0, 255.0));
+    return r | (g << 8u) | (b << 16u) | (a << 24u);
+}
+
+fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
+    return clamp((x * (2.51 * x + vec3<f32>(0.03))) / (x * (2.43 * x + vec3<f32>(0.59)) + vec3<f32>(0.14)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_optics(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if gid.x >= params.width || gid.y >= params.height {
+        return;
+    }
+    let idx = gid.y * params.width + gid.x;
+    let s = unpack_u8x4(sensory_in[idx]);
+    let r = unpack_u8x4(raw_in[idx]);
+    let m = unpack_u8x4(mat_in[idx]);
+
+    var rgb = s.xyz / 255.0;
+    let raw_rgb = r.xyz / 255.0;
+    let is_glass = m.x >= 140.0 && m.y >= 215.0 && m.z >= 220.0;
+    let is_mirror = m.x <= 45.0 && m.y >= 160.0 && m.z >= 220.0;
+    if is_glass {
+        rgb = mix(rgb, raw_rgb, 0.50);
+    } else if is_mirror {
+        rgb = mix(rgb, raw_rgb, 0.38);
+    }
+    var mapped = aces_filmic(rgb * 1.08);
+    if params.crt_scanlines != 0u && ((gid.y & 1u) == 1u) {
+        mapped = mapped * 0.82;
+    }
+    out_rgba[idx] = pack_u8x4(vec4<f32>(mapped * 255.0, s.w));
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct OpticsParamsUniform {
+    width: u32,
+    height: u32,
+    crt_scanlines: u32,
+    _pad: u32,
+}
+// SAFETY: repr(C) packed u32 scalars with zero padding bytes.
+unsafe impl Zeroable for OpticsParamsUniform {}
+unsafe impl Pod for OpticsParamsUniform {}
+
+/// Retained GPU-resident triangle mesh uploaded once to Blackwell VRAM.
+pub struct GpuMeshHandle {
+    vbuf: wgpu::Buffer,
+    ibuf: wgpu::Buffer,
+    index_count: u32,
+}
+
+/// Reusable offscreen G-Buffer MRT textures, uniform buffer, and readback staging buffers.
+pub struct FrameSurfacePool {
+    width: u32,
+    height: u32,
+    padded_bpr: u32,
+    tex_alb: wgpu::Texture,
+    tex_nrm: wgpu::Texture,
+    tex_dep: wgpu::Texture,
+    tex_mat: wgpu::Texture,
+    v_alb: wgpu::TextureView,
+    v_nrm: wgpu::TextureView,
+    v_dep: wgpu::TextureView,
+    v_mat: wgpu::TextureView,
+    v_z: wgpu::TextureView,
+    ubuf: wgpu::Buffer,
+    bg: wgpu::BindGroup,
+    rb_alb: wgpu::Buffer,
+    rb_nrm: wgpu::Buffer,
+    rb_dep: wgpu::Buffer,
+    rb_mat: wgpu::Buffer,
+}
+
 pub struct GBufferRenderer3D {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
     splat_pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
+    optics_compute_pipeline: wgpu::ComputePipeline,
+    optics_bgl: wgpu::BindGroupLayout,
 }
 
 impl GBufferRenderer3D {
@@ -911,7 +1016,349 @@ impl GBufferRenderer3D {
             cache: None,
         });
 
-        Ok(Self { device, queue, pipeline, splat_pipeline, bgl })
+        let optics_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gbuffer3d-optics-compute-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(COMPUTE_OPTICS_WGSL.into()),
+        });
+        let optics_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gbuffer3d-optics-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
+        });
+        let optics_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gbuffer3d-optics-pl"),
+            bind_group_layouts: &[&optics_bgl],
+            push_constant_ranges: &[],
+        });
+        let optics_compute_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gbuffer3d-optics-compute"),
+            layout: Some(&optics_pl),
+            module: &optics_shader,
+            entry_point: "cs_optics",
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
+        Ok(Self { device, queue, pipeline, splat_pipeline, bgl, optics_compute_pipeline, optics_bgl })
+    }
+
+    /// Upload a triangle mesh once into retained VRAM for zero-allocation multi-frame rendering.
+    pub fn upload_mesh(&self, vertices: &[Vertex3D], indices: &[u32]) -> Result<GpuMeshHandle, String> {
+        if vertices.is_empty() || indices.is_empty() {
+            return Err("upload_mesh requires non-empty vertices and indices".into());
+        }
+        let vbuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("retained_vbuf"),
+            size: std::mem::size_of_val(vertices) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&vbuf, 0, bytemuck::cast_slice(vertices));
+        let ibuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("retained_ibuf"),
+            size: std::mem::size_of_val(indices) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&ibuf, 0, bytemuck::cast_slice(indices));
+        Ok(GpuMeshHandle { vbuf, ibuf, index_count: indices.len() as u32 })
+    }
+
+    /// Allocate a persistent offscreen G-Buffer MRT & staging pool for `(width, height)`.
+    pub fn create_surface_pool(&self, width: u32, height: u32) -> Result<FrameSurfacePool, String> {
+        if width == 0 || height == 0 {
+            return Err("create_surface_pool requires non-zero width and height".into());
+        }
+        let make_color_tex = |label: &str| {
+            self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        };
+        let tex_alb = make_color_tex("pool_albedo");
+        let tex_nrm = make_color_tex("pool_normal");
+        let tex_dep = make_color_tex("pool_depth_motion");
+        let tex_mat = make_color_tex("pool_material_id");
+        let tex_z = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pool_z"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let v_alb = tex_alb.create_view(&wgpu::TextureViewDescriptor::default());
+        let v_nrm = tex_nrm.create_view(&wgpu::TextureViewDescriptor::default());
+        let v_dep = tex_dep.create_view(&wgpu::TextureViewDescriptor::default());
+        let v_mat = tex_mat.create_view(&wgpu::TextureViewDescriptor::default());
+        let v_z = tex_z.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pool_ubuf"),
+            size: std::mem::size_of::<FrameUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pool_bg"),
+            layout: &self.bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() }],
+        });
+        let unpadded_bpr = width.checked_mul(4).ok_or("surface pool width overflow")?;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let copy_size = (padded_bpr as u64).checked_mul(height as u64).ok_or("surface pool size overflow")?;
+        let make_rb = |label: &str| {
+            self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: copy_size,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+        };
+        Ok(FrameSurfacePool {
+            width,
+            height,
+            padded_bpr,
+            tex_alb,
+            tex_nrm,
+            tex_dep,
+            tex_mat,
+            v_alb,
+            v_nrm,
+            v_dep,
+            v_mat,
+            v_z,
+            ubuf,
+            bg,
+            rb_alb: make_rb("pool_rb_alb"),
+            rb_nrm: make_rb("pool_rb_nrm"),
+            rb_dep: make_rb("pool_rb_dep"),
+            rb_mat: make_rb("pool_rb_mat"),
+        })
+    }
+
+    /// Render a retained `GpuMeshHandle` into a persistent `FrameSurfacePool` with ZERO per-frame VRAM allocations.
+    pub fn render_retained_mesh(
+        &self,
+        pool: &FrameSurfacePool,
+        mesh: &GpuMeshHandle,
+        uniforms: &FrameUniforms,
+    ) -> Result<GBufferFrame, String> {
+        self.queue.write_buffer(&pool.ubuf, 0, bytemuck::bytes_of(uniforms));
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pool_enc"),
+        });
+        {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pool_pass"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &pool.v_alb,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.11, g: 0.30, b: 0.54, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &pool.v_nrm,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.5, g: 0.5, b: 1.0, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &pool.v_dep,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 1.0, g: 0.5, b: 0.5, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &pool.v_mat,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    }),
+                ],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &pool.v_z,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rp.set_pipeline(&self.pipeline);
+            rp.set_bind_group(0, &pool.bg, &[]);
+            rp.set_vertex_buffer(0, mesh.vbuf.slice(..));
+            rp.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            rp.draw_indexed(0..mesh.index_count, 0, 0..1);
+        }
+        let ext = wgpu::Extent3d { width: pool.width, height: pool.height, depth_or_array_layers: 1 };
+        let layout = wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(pool.padded_bpr), rows_per_image: Some(pool.height) };
+        for (tex, rb) in [
+            (&pool.tex_alb, &pool.rb_alb),
+            (&pool.tex_nrm, &pool.rb_nrm),
+            (&pool.tex_dep, &pool.rb_dep),
+            (&pool.tex_mat, &pool.rb_mat),
+        ] {
+            enc.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::ImageCopyBuffer { buffer: rb, layout },
+                ext,
+            );
+        }
+        self.queue.submit(Some(enc.finish()));
+        let unpadded_bpr = (pool.width * 4) as usize;
+        let read_rb = |rb: &wgpu::Buffer| -> Result<Vec<u8>, String> {
+            let slice = rb.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+            self.device.poll(wgpu::Maintain::Wait);
+            rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("{e:?}"))?;
+            let data = slice.get_mapped_range();
+            let mut out = Vec::with_capacity(unpadded_bpr * pool.height as usize);
+            for row in 0..pool.height as usize {
+                let start = row * pool.padded_bpr as usize;
+                out.extend_from_slice(&data[start..start + unpadded_bpr]);
+            }
+            drop(data);
+            rb.unmap();
+            Ok(out)
+        };
+        Ok(GBufferFrame {
+            width: pool.width,
+            height: pool.height,
+            albedo_rgba: read_rb(&pool.rb_alb)?,
+            normal_rgba: read_rb(&pool.rb_nrm)?,
+            depth_motion_rgba: read_rb(&pool.rb_dep)?,
+            material_id_rgba: read_rb(&pool.rb_mat)?,
+        })
+    }
+
+    /// Execute hardware WGSL `@compute` ACES Filmic + Glass/Water Specular Optics pass on GPU.
+    pub fn run_gpu_aces_optics_compute(
+        &self,
+        width: u32,
+        height: u32,
+        sensory_rgba: &[u8],
+        raw_rgba: &[u8],
+        material_id_rgba: &[u8],
+        crt_scanlines: bool,
+    ) -> Result<Vec<u8>, String> {
+        if width == 0 || height == 0 {
+            return Err("run_gpu_aces_optics_compute requires non-zero dimensions".into());
+        }
+        let n = (width as usize).checked_mul(height as usize).ok_or("optics compute dim overflow")?;
+        let want = n.checked_mul(4).ok_or("optics compute byte size overflow")?;
+        if sensory_rgba.len() < want || raw_rgba.len() < want || material_id_rgba.len() < want {
+            return Err("run_gpu_aces_optics_compute input buffer too small".into());
+        }
+        let params = OpticsParamsUniform {
+            width,
+            height,
+            crt_scanlines: if crt_scanlines { 1 } else { 0 },
+            _pad: 0,
+        };
+        let pbuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("optics_params"),
+            size: std::mem::size_of::<OpticsParamsUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&pbuf, 0, bytemuck::bytes_of(&params));
+        let make_ro = |label: &str, bytes: &[u8]| {
+            let b = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: want as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&b, 0, &bytes[..want]);
+            b
+        };
+        let b_sens = make_ro("optics_sens", sensory_rgba);
+        let b_raw = make_ro("optics_raw", raw_rgba);
+        let b_mat = make_ro("optics_mat", material_id_rgba);
+        let b_out = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("optics_out"),
+            size: want as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let b_rb = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("optics_rb"),
+            size: want as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("optics_bg"),
+            layout: &self.optics_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: pbuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: b_sens.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: b_raw.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: b_mat.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: b_out.as_entire_binding() },
+            ],
+        });
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("optics_enc"),
+        });
+        {
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("optics_pass"),
+                timestamp_writes: None,
+            });
+            cp.set_pipeline(&self.optics_compute_pipeline);
+            cp.set_bind_group(0, &bg, &[]);
+            cp.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+        }
+        enc.copy_buffer_to_buffer(&b_out, 0, &b_rb, 0, want as u64);
+        self.queue.submit(Some(enc.finish()));
+        let slice = b_rb.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("{e:?}"))?;
+        let data = slice.get_mapped_range();
+        let out = data[..want].to_vec();
+        drop(data);
+        b_rb.unmap();
+        Ok(out)
     }
 
     pub fn render_mesh(
@@ -1583,5 +2030,54 @@ mod glass_water_tests {
         let (v, i) = quad([0.0, 1.0, 0.0], [0.10, 0.78, 0.95]);
         let f = renderer.render_mesh(64, 64, &v, &i, &u).unwrap();
         assert!(f.material_id_rgba[c] <= 45 && f.material_id_rgba[c+1] >= 160 && f.material_id_rgba[c+2] >= 220, "mirror_water id: {:?}", &f.material_id_rgba[c..c+4]);
+    }
+
+    #[test]
+    fn test_retained_vram_pool_and_gpu_compute_optics() {
+        let renderer = match GBufferRenderer3D::new() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("SKIP retained pool / compute optics test: {e}");
+                return;
+            }
+        };
+        let identity = [[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0],[0.0,0.0,0.0,1.0]];
+        let (verts, idx) = quad([0.0, 1.0, 0.0], [0.85, 0.15, 0.10]);
+        let mesh = renderer.upload_mesh(&verts, &idx).unwrap();
+        let pool = renderer.create_surface_pool(128, 128).unwrap();
+
+        let mut day_r = 0u8;
+        let mut night_r = 0u8;
+        for step in 0..5 {
+            let tod = (step as f32) / 4.0;
+            let u = FrameUniforms {
+                view_proj: identity,
+                prev_view_proj: identity,
+                sun_dir_tod: [0.0, 1.0, 0.0, tod],
+                cam_pos_far: [0.0, 0.0, 2.0, 10.0],
+            };
+            let frame = renderer.render_retained_mesh(&pool, &mesh, &u).unwrap();
+            assert_eq!(frame.albedo_rgba.len(), 128 * 128 * 4);
+            let center = ((64 * 128) + 64) * 4;
+            if step == 0 { day_r = frame.albedo_rgba[center]; }
+            if step == 4 { night_r = frame.albedo_rgba[center]; }
+        }
+        assert!(day_r > night_r + 40, "retained pool Day ({day_r}) > Night ({night_r})");
+
+        // GPU WGSL @compute ACES + Glass specular + CRT scanlines on 64x64
+        let n = 64 * 64;
+        let sensory = vec![128u8; n * 4];
+        let raw = vec![255u8; n * 4];
+        let mut mat = vec![166u8; n * 4];
+        // Tag pixel (0, 0) as transparent_glass
+        mat[0..4].copy_from_slice(&[166, 242, 250, 255]);
+        let gpu_clean = renderer.run_gpu_aces_optics_compute(64, 64, &sensory, &raw, &mat, false).unwrap();
+        let gpu_crt = renderer.run_gpu_aces_optics_compute(64, 64, &sensory, &raw, &mat, true).unwrap();
+        assert_eq!(gpu_clean.len(), n * 4);
+        let stone_even = 4; // pixel (1, 0)
+        let stone_odd = (64 + 1) * 4; // pixel (1, 1)
+        assert!(gpu_clean[0] > gpu_clean[stone_even] + 20, "GPU glass specular boost: {} vs {}", gpu_clean[0], gpu_clean[stone_even]);
+        assert_eq!(gpu_crt[stone_even], gpu_clean[stone_even], "GPU CRT even row unchanged");
+        assert!(gpu_crt[stone_odd] < gpu_clean[stone_odd], "GPU CRT odd row darkened: {} vs {}", gpu_crt[stone_odd], gpu_clean[stone_odd]);
     }
 }
