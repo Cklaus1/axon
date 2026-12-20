@@ -27,7 +27,7 @@ from typing import Any
 
 import numpy as np
 
-SCHEMA = "cereworld.ue5_systems.v1"
+SCHEMA = "cerecore.systems.v1"
 DEFAULT_BVH_DIR = Path("/var/lib/axon-forge/media/mocap_bank/beat_bvh")
 
 

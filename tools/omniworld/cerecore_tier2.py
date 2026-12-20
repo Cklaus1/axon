@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-SCHEMA = "cereworld.ue5_tier2.v1"
+SCHEMA = "cerecore.tier2.v1"
 
 Vec3 = tuple[float, float, float]
 

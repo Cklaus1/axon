@@ -32,7 +32,7 @@ if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
 from tools.omniworld.cerebuild_character_forge import retarget_bvh_clip
-from tools.omniworld.cereworld_ue5_systems import parse_bvh_summary
+from tools.omniworld.cerecore_systems import parse_bvh_summary
 
 SCHEMA = "cereworld.mocap_rsi.v1"
 HY_MOTION_DIR = Path("/var/lib/axon-forge/cache/models/tencent--HY-Motion-1.0")
