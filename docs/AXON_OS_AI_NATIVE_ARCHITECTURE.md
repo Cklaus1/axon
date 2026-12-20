@@ -1,6 +1,6 @@
-# Axon OS AI-Native Master Architecture (`AXON_OS_AI_NATIVE_ARCHITECTURE` v0.1)
+# Axon OS AI-Native Master Architecture (`AXON_OS_AI_NATIVE_ARCHITECTURE` v0.2)
 
-> **Status:** Master Architectural Specification (Option B + D: Unified 8-Subsystem Blueprint + Executable `@[verified]` Contracts in [spec/os/invariants.ax](../spec/os/invariants.ax))  
+> **Status:** Master Architectural Specification (15 Subsystems: Part I Core Backbone + Part II Human/Hardware/Continuity/Trust + Executable `@[verified]` Contracts in [spec/os/invariants.ax](../spec/os/invariants.ax))  
 > **Companion Specs:** [AXON_OS_AI_RSI_SPEC.md](AXON_OS_AI_RSI_SPEC.md) · [AXON_COREUTILS_SPEC.md](AXON_COREUTILS_SPEC.md) · [AXON_METAL_SPEC.md](AXON_METAL_SPEC.md) · [AXON_PROOF_AI_SPEC.md](AXON_PROOF_AI_SPEC.md)
 
 ---
@@ -180,12 +180,99 @@ Ubuntu scatters state across `apt`/`dpkg`, `snapd`, `flatpak`, `pip`, `cargo`, H
 
 ---
 
-## 10. Executable Architectural Invariants (`spec/os/invariants.ax`)
+## 10. Part II — Human Agency, Sensors, Power, Continuity & Trust (Subsystems 9–15)
 
-Per **Option D (Spec-as-Code)**, core invariants for Security/Secret-Broker admission, Silicon Scheduler isolation, and Constitutional RSI Governance are encoded as statically discharged `@[verified]` Axon contracts in **[spec/os/invariants.ax](../spec/os/invariants.ax)** and verified continuously via:
+### 11. Subsystem 9 — Human Agency, Risk-Tiered Approval Calculus & Cognitive Ergonomics
+
+#### Problem
+Autonomous OSes fail in practice through **cognitive overload and approval fatigue**: 20 agents firing noisy toasts cause humans to click "Allow" blindly or disable automation altogether.
+
+#### Architecture
+- **3-Tier Risk & Approval Calculus (`OS-HUMAN-1`):**
+  - **Tier 0 (Read-Only / Speculative World):** Auto-runs silently inside an isolated World or Landlock/KVM sandbox; zero interruptions.
+  - **Tier 1 (Reversible Local Mutation):** Batched into a concise **Morning Diff Card** in `axon-hud` (diff summary, benchmark delta, 1-click approve or rollback); never steals window focus.
+  - **Tier 2 (Irreversible / External Blast Radius — `git push`, outbound network, spend, `axon-vault` secret use):** Requires explicit human approval outside the untrusted surface with a structured **blast-radius preview** and rollback plan.
+- **OS Focus Modes (`OS-HUMAN-2`):**
+  - `Deep Work (0)` — suppresses all non-critical notifications; batches Tier 1 cards until break/unlock.
+  - `Co-Pilot (1)` — inline terminal/IDE previews and lightweight status pulses.
+  - `Overnight Autopilot (2)` — bounded `/goal` execution inside hard token/wall-time/safety rails, producing a single Morning Diff Digest.
+- **Provenance-on-Hover (`OS-HUMAN-3`):**
+  - Every modified file, window, process, and GPU slice exposes `(agent_id, goal_id, world_id, merkle_diff)` on hover or `axonctl provenance <path>`.
+
+---
+
+### 12. Subsystem 10 — OS-Level Multimodal Sensor & Voice Bus
+
+#### Problem
+Legacy Linux exposes mic, camera, and screen capture as raw binary devices (`/dev/video0`, full framebuffer) with no semantic attenuation or taint labeling.
+
+#### Architecture
+- **Hardware-Indicator Gating (`OS-SENSOR-1`):** No agent or app may open mic, camera, or live screen streams unless the OS hardware/HUD indicator latch is active.
+- **Selective Sensor Attenuation (`OS-SENSOR-2`):** Capabilities attenuate raw sensors into minimal semantic representations before crossing into an Agent Room:
+  - Mic → *"local Whisper transcript only (no raw audio / voiceprint)"*,
+  - Screen → *"Merkle semantic tree with privacy-zone windows redacted"*,
+  - Camera → *"single anonymized frame or OCR text only"*.
+- **Always-Local `P0` Voice & Multimodal Routing (`OS-SENSOR-3`):** Push-to-talk / local wake-word routes directly to `P0` local ASR (`< 150 ms`) with zero cloud egress unless explicitly granted.
+
+---
+
+### 13. Subsystem 11 — Power, Thermal, Acoustic & Suspend/Resume Intelligence
+
+#### Problem
+Local model serving and background RSI quickly drain laptop batteries, overheat VRMs, and spin fans at 100% unless power/thermal telemetry is first-class in the scheduler.
+
+#### Architecture
+- **Thermal & Battery RSI Gate (`OS-THERM-1`):** Background `P3` RSI (`rsi.idle_tick`, `rsi.optimize_axon`, training harvest) is **automatically paused** whenever:
+  - On battery with SoC `< 80%`, OR
+  - CPU/GPU package temperature `> 78 °C`, OR
+  - Any `P0` interactive human inference request is active.
+- **Graceful Acoustic/Thermal Scaling (`OS-THERM-2`):** Under sustained thermal pressure, `axond` automatically steps down quantization/batch size or offloads `P2` swarms to AC-powered fleet peers (`gpumaster`/`megapc`) rather than throttling human UI FPS.
+- **Zero-Glitch Suspend/Resume (`OS-THERM-3`):** Pre-suspend hook invokes `microvm.pool_drain` cleanly (`0` orphan Firecracker VMs) and re-warms standby KVM slots in `< 25 ms` from persistent golden snapshots upon wake.
+
+---
+
+### 14. Subsystem 12 — Built-In Immutable OS Benchmark & Regression Suite
+
+#### Architecture
+- **Canonical Frozen OS KPIs (`OS-BENCH-1`):** Every kernel, compiler, coreutil, driver, model adapter, or RSI wave is evaluated against one immutable suite:
+  - `TTFT_P0_ms`, `World_Fork_ms`, `KVM_Warm_ms`, `Coreutil_Spawn_ms`, `Compile_Cache_us`, `WrongAcc` (must be `0`), `Taint_Escape_Count` (must be `0`), `Boot_to_HUD_ms`, and `Idle_Watts`.
+- **Promotion Gate Binding (`OS-BENCH-2`):** Frozen baselines are mounted read-only; no Morning Diff Card may be staged if any safety KPI regresses or perf gain falls below policy threshold.
+
+---
+
+### 15. Subsystem 13 — Cross-Device Continuity & Ephemeral Edge Pods
+
+#### Architecture
+- **Semantic-First Multi-Device Handoff (`OS-CONT-1`):** Start an Agent Room on `gpumaster`, inspect/approve Morning Diff Cards on `Z Fold7` over `< 10 KB/s` semantic streams (switching to 60 fps WebRTC only on demand), or teleport a sealed World snapshot to `megapc`/`evo` over Ed25519/Tailscale.
+- **Zero-Install Browser Edge Pods (`OS-CONT-2`):** Any borrowed machine with a modern browser opens `axon_pod.html` (`685 KiB` Web Worker WASM) for instant local `.ax` execution, authenticating via short-lived token to sync verified Worlds back to the home fleet.
+
+---
+
+### 16. Subsystem 14 — Hardware Attestation, Measured Boot & Supply-Chain Provenance
+
+#### Architecture
+- **Measured Boot Chain (`OS-ATTEST-1`):** TPM 2.0 PCR measurements bind UEFI firmware → stripped modern Linux kernel → `axond --pid1` → frozen baseline digests; A/B boot refuses unmeasured or tampered Slot A promotions.
+- **Reproducible Hermetic Builds & Signed Provenance (`OS-ATTEST-2`):** Every `.ax` zero-glibc ELF64 (`elf_sha256`), driver pack, model weight, and LoRA adapter carries an Ed25519 provenance receipt linking source hash, compiler hash, `axon check --diag-json` verification proof, and `WrongAcc == 0` test receipt.
+
+---
+
+### 17. Subsystem 15 — Zero-Lock-In Compatibility, Migration & Export Contract
+
+#### Architecture
+- **Day-1 Ecosystem Compatibility (`OS-INTEROP-1`):**
+  - 1-click Ubuntu Compat World (`os/compat/`) + non-destructive GDM overlay (`1-click` Ubuntu rollback at login).
+  - OCI/Docker image import directly into content-addressed Axon Worlds.
+  - Full Wayland/XWayland, PipeWire screen-share (`xdg-desktop-portal`), Bluetooth, CUPS printing, and Steam/Proton compatibility.
+- **Guaranteed Lossless Export (`OS-INTEROP-2`):** Every Axon World, semantic memory index, shell history, and config exports cleanly to standard POSIX files, Git repositories, and open JSONL — **zero proprietary lock-in**.
+
+---
+
+### 18. Executable Architectural Invariants & Live Compliance Scorecard (`spec/os/invariants.ax` + `axonctl doctor`)
+
+Per **Option A + D (Spec-as-Code + Live Compliance)**, all core architectural invariants across Security, Silicon Isolation, RSI Governance, Human Agency Risk Tiers, Sensor Attenuation, and Thermal/Battery RSI Gating are encoded as statically discharged `@[verified]` Axon contracts in **[spec/os/invariants.ax](../spec/os/invariants.ax)** and verified continuously via:
 
 ```bash
 axon check --diag-json spec/os/invariants.ax
 ```
 
-Any architectural change that weakens taint monotonicity, secret-broker host pinning, GPU 1 production isolation, or disjoint RSI adjudication fails static verification at compile time.
+Upcoming `axonctl doctor --json` evaluates every invariant (`OS-SEC`, `OS-SCHED`, `OS-MEM`, `OS-UI`, `OS-RSI`, `OS-IPC`, `OS-NET`, `OS-PKG`, `OS-HUMAN`, `OS-SENSOR`, `OS-THERM`, `OS-BENCH`, `OS-CONT`, `OS-ATTEST`, `OS-INTEROP`) live on the host and emits a structured readiness percentage.
