@@ -171,7 +171,7 @@ def run_mocap_rsi_cycle(audit_json: Path | None = None, write_dpo: bool = False)
     if write_dpo and len(public_scored) >= 2:
         best, worst = public_scored[0], public_scored[-1]
         pair = {
-            "schema": "cereworld.mel_taste_dpo.v1",
+            "schema": "cereworld.mel_taste_dpo/1",
             "pillar": "animations_motion_mocap",
             "ts_utc": datetime.now(timezone.utc).isoformat(),
             "prompt": f"Evaluate BVH mocap candidates for CereWorld locomotion weight shift & smoothness: {best['clip']} vs {worst['clip']}",
