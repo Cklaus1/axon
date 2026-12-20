@@ -3703,18 +3703,18 @@ export function initBlockbusterMaps(ctx) {
     // Wave 57: Foreground hero-sightline braziers & Aethergate rift arcane discharges
     addFlipbookFx(-4.5, gh(-4.5, -24) + 3.2, -24, 2.6, 3.2, 'arcane');
     addFlipbookFx(4.5, gh(4.5, -24) + 3.2, -24, 2.6, 3.2, 'arcane');
-    // Wave 63: Shimmering Fresnel Riverwatch River, skiffs, stone bridge & village groves inside Panel 5 & Panel 6 sightlines
+    // Wave 63 + Wave 64A: Shimmering Fresnel Riverwatch River, skiffs, stone bridge & dry-bank village groves inside Panel 5 & Panel 6 sightlines
     const rwWaterMat = _makeFresnelWaterMat(THREE, 0x0b3a54, 0x38bdf8, 0xfef08a, 0.90);
     fresnelWaterMats.push(rwWaterMat);
-    const rwRiver = new THREE.Mesh(new THREE.PlaneGeometry(58, 190), rwWaterMat);
+    const rwRiver = new THREE.Mesh(new THREE.PlaneGeometry(40, 180), rwWaterMat);
     rwRiver.rotation.x = -Math.PI / 2;
     rwRiver.rotation.z = -0.55;
-    rwRiver.position.set(206, gh(204, 92) + 0.18, 94);
+    rwRiver.position.set(222, gh(204, 92) + 0.14, 114);
     root.add(rwRiver);
-    mountGlb('cedar_river_skiff.glb', 196, gh(204, 92) + 0.24, 86, 3.2, 0.45, root);
-    mountGlb('cedar_river_skiff.glb', 212, gh(204, 92) + 0.24, 98, 3.2, -0.35, root);
-    mountGlb('fantasy_stone_arch_3d.glb', 192, gh(192, 82), 82, 8.5, 0.55, root);
-    [[182, 74, 'fantasy_village_cottage_3d.glb', 9.2], [224, 88, 'fantasy_oak_tree_3d.glb', 11.5], [186, 108, 'fantasy_oak_tree_3d.glb', 12.0], [226, 112, 'fantasy_village_cottage_3d.glb', 9.0], [216, 70, 'fantasy_oak_tree_3d.glb', 11.0], [-186, -74, 'fantasy_oak_tree_3d.glb', 11.5], [-148, -104, 'fantasy_village_cottage_3d.glb', 9.2], [-182, -104, 'fantasy_oak_tree_3d.glb', 12.0], [-144, -68, 'fantasy_oak_tree_3d.glb', 11.0], [-190, -88, 'fantasy_village_cottage_3d.glb', 9.0]].forEach(([px, pz, pglb, ph], pi) => {
+    mountGlb('cedar_river_skiff.glb', 214, gh(204, 92) + 0.22, 106, 3.2, 0.45, root);
+    mountGlb('cedar_river_skiff.glb', 228, gh(204, 92) + 0.22, 118, 3.2, -0.35, root);
+    mountGlb('fantasy_stone_arch_3d.glb', 210, gh(204, 92) + 0.14, 102, 10.5, 0.55, root);
+    [[182, 74, 'fantasy_village_cottage_3d.glb', 9.2], [238, 76, 'fantasy_oak_tree_3d.glb', 11.5], [176, 98, 'fantasy_oak_tree_3d.glb', 12.0], [248, 128, 'fantasy_village_cottage_3d.glb', 9.0], [216, 70, 'fantasy_oak_tree_3d.glb', 11.0], [-186, -74, 'fantasy_oak_tree_3d.glb', 11.5], [-148, -104, 'fantasy_village_cottage_3d.glb', 9.2], [-182, -104, 'fantasy_oak_tree_3d.glb', 12.0], [-144, -68, 'fantasy_oak_tree_3d.glb', 11.0], [-190, -88, 'fantasy_village_cottage_3d.glb', 9.0]].forEach(([px, pz, pglb, ph], pi) => {
       mountGlb(pglb, px, gh(px, pz), pz, ph, pi * 0.65, root);
     });
     // Wave 47B: Diagonal nine-arch aqueduct spanning the valley plus a second distant span
@@ -4754,7 +4754,7 @@ export function initBlockbusterMaps(ctx) {
     grassInst.name = 'CereWorld_GPUWindGrass';
     grassInst.frustumCulled = false;
     const gDm = new THREE.Object3D();
-    const maxR = (worldId === 'sunset_speedway') ? 210 : Math.min(380, Math.max(88, playRadiusM * 0.85));
+    const maxR = (worldId === 'sunset_speedway') ? 210 : (worldId === 'zen_sanctuary' ? 44 : Math.min(380, Math.max(88, playRadiusM * 0.85)));
     const minR = worldId === 'taste_arena' ? 66 : (worldId === 'chat_sandbox' ? 28 : 22);
     let placed = 0;
     for (let i = 0; i < BLADE_N; i++) {
@@ -5307,11 +5307,19 @@ export function initBlockbusterMaps(ctx) {
     root.add(_wmRoot);
     diegeticSignCount += 2;
 
-    // Wave 34 + Wave 59: Hide legacy bright yellow TorusGeometry ground waypoint ring across all worlds
-    setTimeout(() => hideLegacyObjects((o) => !!(
-      o && o.isMesh && o.geometry && o.geometry.type === 'TorusGeometry' &&
-      o.geometry.parameters && Math.abs(o.geometry.parameters.radius - 1.22) < 0.08
-    )), 600);
+    // Wave 34 + Wave 59 + Wave 64A: Hide legacy bright yellow ground waypoint rings (Torus 1.22, questBeacon Ring 0.68..0.78, Lv3UnlockHoloBeacon)
+    const _hideYellowWaypointRings = () => hideLegacyObjects((o) => {
+      if (!o || !o.isMesh) return false;
+      if (o.name === 'Lv3UnlockHoloBeacon') return true;
+      if (!o.geometry || !o.geometry.parameters) return false;
+      const gt = o.geometry.type;
+      const p = o.geometry.parameters;
+      if (gt === 'TorusGeometry' && Math.abs((p.radius || 0) - 1.22) < 0.08) return true;
+      if (gt === 'RingGeometry' && Math.abs((p.innerRadius || 0) - 0.68) < 0.05 && Math.abs((p.outerRadius || 0) - 0.78) < 0.05) return true;
+      return false;
+    });
+    setTimeout(_hideYellowWaypointRings, 600);
+    setTimeout(_hideYellowWaypointRings, 1800);
   }
 
   // 5) Procedural Set-Dressing Grammar: Warm Glowing Street Lampposts around plazas & Zone 2-3 perimeters
