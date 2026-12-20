@@ -112,9 +112,10 @@ LENS_PROMPTS: dict[str, dict[str, str]] = {
             "detailed textured asphalt with rubber tire marks, crashing coastal ocean waves, crisp shadows, and dynamic motion."
         ),
         "season": (
-            "Re-render this exact 3D coastal speedway screenshot at blazing golden-crimson Summer Solstice dusk in Forza "
-            "Horizon AAA quality, keeping exact car, track, and cliffs. Glowing warm headlights, fiery amber coastal horizon, "
-            "and illuminated trackside festival gantries."
+            "Re-render this exact 3D coastal speedway screenshot at crisp Mediterranean Le Mans blue-hour twilight in Gran "
+            "Turismo 7 AAA quality, keeping exact car, track, and cliffs. Deep sapphire-indigo twilight sky over the calm Pacific "
+            "ocean, crisp warm-white pit-lane floodlights reflecting off dark damp asphalt, twin glowing white-gold GT car headlights, "
+            "and softly illuminated coastal grandstands with zero orange clipping."
         ),
     },
     "taste_arena": {
