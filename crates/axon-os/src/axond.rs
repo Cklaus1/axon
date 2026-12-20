@@ -285,8 +285,21 @@ impl AxondState {
             "axon.compile_native" => self.rpc_axon_compile_native(sid, &req.params),
             "axon.check" => self.rpc_axon_check(sid, &req.params),
             "axon.gpu_lower" => self.rpc_axon_gpu_lower(sid, &req.params),
+            "os.doctor" => self.rpc_os_doctor(sid),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
+    }
+
+    /// `os.doctor` — Wave E5 (Option D): Live read-only 15-subsystem AI-native OS compliance scorecard.
+    fn rpc_os_doctor(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let report = crate::doctor::run_doctor_audit(
+            None,
+            self.worlds.active_worlds_count(),
+            self.desktop_rsi.pending_diffs_count(),
+            self.desktop_rsi.is_paused(),
+        );
+        serde_json::to_value(&report).map_err(|e| e.to_string())
     }
 
     /// `hw.probe` — strictly read-only `/sys/bus/{pci,usb,hid,acpi}/devices/*/modalias` probe.

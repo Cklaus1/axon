@@ -30,6 +30,7 @@ fn usage() {
            compile [--print-i64] <file.ax>\n\
            check <file.ax>\n\
            gpu-lower [--target all|x86_64|gfx1151|sm_120] <file.ax>\n\
+           doctor [--standalone]\n\
            hw probe\n\
            hw plan [--standalone]\n\
            desktop room create <name> [workspace_id] [isolation]\n\
@@ -461,6 +462,7 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
                 }),
             ))
         }
+        "doctor" => Ok(("os.doctor".into(), serde_json::json!({}))),
         other => Err(format!("unknown command `{other}`")),
     }
 }
@@ -484,6 +486,15 @@ fn main() -> ExitCode {
             cmd.push(raw[i].clone());
         }
         i += 1;
+    }
+
+    // Wave E5 (Option D): Allow `axonctl doctor --standalone` without a running axond socket.
+    if cmd.first().map(|s| s.as_str()) == Some("doctor")
+        && cmd.iter().any(|a| a == "--standalone")
+    {
+        let report = axon_os::doctor::run_doctor_audit(None, 0, 0, false);
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        return ExitCode::SUCCESS;
     }
 
     let Some(sock) = socket_path else {
