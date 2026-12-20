@@ -55,6 +55,7 @@ STAGE4_CHAMPION_TARGETS: list[tuple[str, str, str, str]] = [
     ("temporal_video_av_dit", "video_av_dit", "video_av_factorized_dit", "CereWorld Temporal Video+Audio Spatiotemporal Sensory Operator"),
     ("rigging_geom_3d_motion", "geom_3d_motion", "geom_3d_kinematic_attn", "CereWorld 3D Skeletal Rigging & Bone-Length Mocap Operator"),
     ("audio_music_sfx_hh", "music_sfx", "music_householder_dilated_conv", "CereWorld Adaptive Multi-Stem Music & Foley Operator"),
+    ("sensory_gbuffer_dit", "sensory_gbuffer_dit", "sensory_gbuffer_", "CereWorld AxonGFX 5-Channel G-Buffer Edge-Locked Sensory Operator"),
 ]
 
 
