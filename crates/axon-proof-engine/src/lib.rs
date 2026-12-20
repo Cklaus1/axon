@@ -1,6 +1,7 @@
 //! `axon-proof-engine` — Phases 2–4 Frontier Math Discovery & Verification Engine (`AXON-PROOF-AI-0.2`).
 
 pub mod ast_math;
+pub mod crypto_verifier;
 pub mod domains;
 pub mod extract;
 pub mod frontier_hunter;
@@ -24,6 +25,13 @@ pub use extract::{
     extract_verified_bounded_add_to_metal, extract_verified_chacha_arx_mix_to_metal,
     extract_verified_ct_crypto_mask_to_metal, extract_verified_ntt_butterfly_to_metal,
     verify_cute_swizzle_theorem, verify_tensorlean_bank_conflict_free, ExtractedMetalBundle,
+};
+pub use crypto_verifier::{
+    audit_hnp_biased_nonce_lll, audit_multi_round_trails, audit_pqc_ntt_metal_verification,
+    audit_zk_r1cs_circuits, certify_multiround_trail_bound, encode_multiround_active_sboxes,
+    run_wave7_crypto_suite, speck16_xdp_plus_weight, verify_speck32_differential_trail,
+    HnpLatticeAudit, MultiRoundTrailBound, PqcMetalNttAudit, SpeckTrailCheck, Wave7CryptoReceipt,
+    ZkCircuitAudit,
 };
 pub use frontier_hunter::{
     audit_rsa_fermat_close_primes, audit_rsa_wiener_weakness, audit_sbox5_uniformity,
@@ -643,8 +651,37 @@ mod tests {
         // Graceful Tree Conjecture SAT/LRAT + progressive n=8..12 Prufer hunter (7 verified trees!)
         assert_eq!(rep.graceful_trees_verified, 7, "graceful={:?}", rep.graceful_discoveries);
         assert_eq!(rep.graceful_counterexamples_found, 0);
-        // Defensive cryptanalysis audits: Wiener RSA, Fermat close-prime RSA, Ascon 5-bit S-box DDT=8 + LRAT!
-        assert_eq!(rep.crypto_audits_verified, 3, "crypto={:?}", rep.crypto_audits);
+        // Defensive cryptanalysis audits: Wiener RSA, Fermat close-prime RSA, Ascon 5-bit S-box DDT=8 + LRAT
+        // + Wave 7 multi-round SAT/LRAT trails, Speck32 xdp+, synthetic HNP LLL, ZK R1CS C3/collisions, PQC NTT @metal!
+        assert!(rep.crypto_audits_verified >= 18, "crypto={:?}", rep.crypto_audits);
+    }
+
+    #[test]
+    fn wave7_formal_crypto_multiround_hnp_zk_pqc_metal() {
+        let db = build_core_mathdb();
+        let rep = run_wave7_crypto_suite(&db);
+        assert_eq!(rep.wrong_acc, 0);
+        // 1. Multi-round SAT + Layer-0 C1 LRAT active S-box lower bounds + tight witnesses (5/5) + Speck32 trails (2/2)
+        assert_eq!(
+            rep.multiround_bounds_verified, rep.multiround_bounds_total,
+            "multiround bounds failed: {:?}",
+            rep.multiround_bounds
+        );
+        assert_eq!(rep.multiround_bounds_total, 5);
+        assert_eq!(rep.speck_trails_verified, 2, "speck={:?}", rep.speck_trails);
+        // 2. Defensive synthetic HNP biased-nonce LLL audit (exact_transform_verified && secret recovered)
+        assert!(rep.hnp_lll_verified, "hnp={:?}", rep.hnp_audit);
+        assert_eq!(rep.hnp_audit.recovered_secret, Some(41_927));
+        // 3. ZK R1CS soundness (IsZero + Poseidon x^5 via C3) + under-constraint forging witness collisions (2)
+        assert_eq!(rep.zk_soundness_proved, 2, "zk={:?}", rep.zk_audits);
+        assert_eq!(rep.zk_underconstrained_holes_found, 2, "zk={:?}", rep.zk_audits);
+        // 4. ML-KEM (Kyber q=3329) & ML-DSA (Dilithium q=8380417) NTT overflow-free & constant-time @metal proofs (6/6)
+        assert_eq!(
+            rep.pqc_metal_proofs_verified, rep.pqc_metal_proofs_total,
+            "pqc_metal={:?}",
+            rep.pqc_metal_audits
+        );
+        assert_eq!(rep.pqc_metal_proofs_total, 6);
     }
 
     #[test]

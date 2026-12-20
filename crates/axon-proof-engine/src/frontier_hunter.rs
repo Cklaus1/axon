@@ -1236,6 +1236,14 @@ pub fn run_frontier_hunter_suite(db: &MathDb, cycle_seed: u64) -> FrontierHuntRe
         });
     }
 
+    // 5. Wave 7 Formal Cryptanalysis, ZK-Circuit R1CS Soundness & PQC ML-KEM/ML-DSA `@metal` Suite
+    let w7 = crate::crypto_verifier::run_wave7_crypto_suite(db);
+    crypto_audits.extend(w7.crypto_audit_records);
+    discoveries.extend(w7.discoveries);
+    for (dom, cnt) in w7.domain_counts {
+        *domain_counts.entry(dom).or_insert(0) += cnt;
+    }
+
     FrontierHuntReceipt {
         schema: "axon.math.frontier_hunter/1".into(),
         cycle_seed,
