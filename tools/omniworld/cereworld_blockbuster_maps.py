@@ -5550,14 +5550,14 @@ export function initBlockbusterMaps(ctx) {
       if (isSpeedway) {
         const car = (G && G.starterCar && G.starterCar.obj3d) || (scene && scene.getObjectByName('CrimsonGTCoupe')) || (G && G.playerRig);
         if (car) {
-          const steers = [-0.26, -0.44, -0.34, 0.22];
-          const rolls = [0.025, 0.092, 0.078, -0.052];
-          const pitchs = [-0.018, 0.032, 0.022, -0.024];
+          const steers = [-0.30, -0.52, -0.40, 0.25];
+          const rolls = [0.025, 0.115, 0.095, -0.058];
+          const pitchs = [-0.022, 0.040, 0.028, -0.028];
           car.traverse((o) => {
             const nm = String(o.name || '');
             if (nm === 'Wheel_FL' || nm === 'Wheel_FR' || nm === 'Wheel_RL' || nm === 'Wheel_RR') {
               if (nm === 'Wheel_FL' || nm === 'Wheel_FR') o.rotation.y = steers[stepIdx];
-              o.rotation.x = stepIdx * 1.35;
+              o.rotation.x = stepIdx * 1.65;
             }
           });
           if (car.rotation) { car.rotation.z = rolls[stepIdx]; car.rotation.x = pitchs[stepIdx]; }
@@ -5597,7 +5597,7 @@ export function initBlockbusterMaps(ctx) {
         const rig = G && G.playerRig;
         const leans = [0.24, 0.34, 0.14, -0.06];
         const yaws = [0.0, 0.22, -0.26, 0.18];
-        const bob = [-0.14, 0.06, 0.56, 0.0];
+        const bob = [-0.05, 0.0, 0.06, -0.02];
         if (rig) {
           if (rig.userData.__burstY0 === undefined) rig.userData.__burstY0 = rig.position.y;
           if (rig.userData.__burstYaw0 === undefined) rig.userData.__burstYaw0 = rig.rotation.y;
@@ -5664,6 +5664,11 @@ export function initBlockbusterMaps(ctx) {
             streak.scale.set(0.14, 0.14, 1);
             fx.add(streak);
           }
+          const slashArc = new THREE.Mesh(new THREE.TorusGeometry(1.12, 0.065, 8, 28, Math.PI * 0.85), new THREE.MeshBasicMaterial({ color: accentHex, transparent: true, opacity: 0.72, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
+          slashArc.name = 'CereWorld_BurstSlashArc';
+          slashArc.position.set(0, 1.18, 0.25);
+          slashArc.rotation.set(0.35, -0.4, 0.5);
+          fx.add(slashArc);
           scene.add(fx);
         }
         if (fx && rig) {
