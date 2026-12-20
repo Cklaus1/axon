@@ -3064,4 +3064,101 @@ fn main(argc: i64, argv: i64) -> i64 {
         }
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn test_axon_wave_g3a_tier1_syscalls_elf() {
+        let src = r#"
+@[verified]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 3 { return 2 }
+    let buf = sys_mmap_anon(65536)
+    if buf <= 0 { return 10 }
+    // Copy argv[1] (file path) into buf[0..]
+    let mut i = 0
+    while i < 512 {
+        let b = sys_argv_byte(argv, 1, i)
+        if b < 0 {
+            sys_mem_set_u8(buf, i, 0)
+            break
+        }
+        sys_mem_set_u8(buf, i, b)
+        i = i + 1
+    }
+    // Create file via sys_open_cstr (O_WRONLY|O_CREAT|O_TRUNC = 577, mode 0644 = 420)
+    let wfd = sys_open_cstr(buf, 577, 420)
+    if wfd < 0 { return 11 }
+    // Write payload via sys_mem_set_u8 + sys_write_buf
+    let p = buf + 1024
+    sys_mem_set_u8(p, 0, 71) // G
+    sys_mem_set_u8(p, 1, 51) // 3
+    sys_mem_set_u8(p, 2, 65) // A
+    sys_mem_set_u8(p, 3, 10) // \n
+    if sys_write_buf(wfd, p, 4) != 4 { return 12 }
+    sys_close(wfd)
+
+    // Verify i64 arena read/write
+    let arr = buf + 2048
+    sys_mem_set_i64(arr, 3, 123456789)
+    if sys_mem_get_i64(arr, 3) != 123456789 { return 13 }
+
+    // Verify sys_read_buf
+    let rfd = sys_open_cstr(buf, 0, 0)
+    if rfd < 0 { return 14 }
+    let rd = buf + 4096
+    if sys_read_buf(rfd, rd, 16) != 4 { return 15 }
+    sys_close(rfd)
+    if sys_mem_get_u8(rd, 0) != 71 || sys_mem_get_u8(rd, 2) != 65 { return 16 }
+
+    // Verify sys_statx_cstr (stx_size at byte offset 40 = i64 index 5)
+    let st = buf + 8192
+    if sys_statx_cstr(buf, 0, st) != 0 { return 17 }
+    if sys_mem_get_i64(st, 5) != 4 { return 18 }
+
+    // Verify sys_getdents64 on argv[2] (dir)
+    let dfd = sys_open_argv_ro(argv, 2)
+    if dfd < 0 { return 19 }
+    let nent = sys_getdents64(dfd, buf + 16384, 4096)
+    sys_close(dfd)
+    if nent <= 0 { return 20 }
+
+    // Verify sys_getrandom + sys_nanosleep_ms
+    if sys_getrandom(buf + 24576, 16) != 16 { return 21 }
+    if sys_nanosleep_ms(1) < 0 { return 22 }
+
+    // Verify sys_fork + sys_wait4_status
+    let pid = sys_fork()
+    if pid < 0 { return 23 }
+    if pid == 0 {
+        sys_exit(7)
+    }
+    let wst = sys_wait4_status(pid, 0)
+    if wst != 8 { return 24 } // 1 + exit_code(7)
+
+    sys_write_str(1, "G3A_SYSCALLS_OK\n")
+    sys_munmap(buf, 65536)
+    0
+}
+"#;
+        let m = parse_axon_to_poly_module("wave_g3a_sys", src).expect("parse wave_g3a_sys");
+        let art = compile_module_to_x86_64(&m).expect("compile wave_g3a_sys");
+        let tmp = std::env::temp_dir().join(format!("axon_wave_g3a_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let elf = tmp.join("g3a_probe");
+        crate::native_elf64::write_static_elf64(&art, "main", &elf, false).expect("write elf64");
+
+        let fpath = tmp.join("probe.txt");
+        let out = std::process::Command::new(&elf)
+            .args([&fpath, &tmp])
+            .output()
+            .expect("exec g3a_probe");
+        assert!(
+            out.status.success(),
+            "g3a_probe failed rc={:?} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "G3A_SYSCALLS_OK\n");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
