@@ -1,0 +1,88 @@
+// os/coreutils/axon_base64.ax — Zero-glibc verified Axon OS RFC 4648 `base64` (encode & `-d` decode).
+@[verified]
+@[never_panics]
+fn b64_enc_char(v: i64) -> i64 {
+    if v < 26 { return 65 + v }
+    if v < 52 { return 97 + (v - 26) }
+    if v < 62 { return 48 + (v - 52) }
+    if v == 62 { return 43 }
+    47
+}
+
+@[verified]
+@[never_panics]
+fn b64_dec_val(ch: i64) -> i64 {
+    if ch >= 65 && ch <= 90 { return ch - 65 }
+    if ch >= 97 && ch <= 122 { return ch - 97 + 26 }
+    if ch >= 48 && ch <= 57 { return ch - 48 + 52 }
+    if ch == 43 { return 62 }
+    if ch == 47 { return 63 }
+    -1
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    let mut decode = 0
+    if argc >= 2 && sys_argv_byte(argv, 1, 0) == 45 && sys_argv_byte(argv, 1, 1) == 100 && sys_argv_byte(argv, 1, 2) <= 0 {
+        decode = 1
+    }
+    let arena_sz = 8388608
+    let arena = sys_mmap_anon(arena_sz)
+    if arena <= 0 { return 1 }
+    let cap = arena_sz
+    let mut total = 0
+    while total < cap {
+        let mut w = 65536
+        if cap - total < w { w = cap - total }
+        let n = sys_read_buf(0, arena + total, w)
+        if n <= 0 { break }
+        total += n
+    }
+
+    if decode == 0 {
+        let mut i = 0
+        while i < total {
+            let b0 = sys_mem_get_u8(arena, i)
+            let has1 = if i + 1 < total { 1 } else { 0 }
+            let has2 = if i + 2 < total { 1 } else { 0 }
+            let b1 = if has1 == 1 { sys_mem_get_u8(arena, i + 1) } else { 0 }
+            let b2 = if has2 == 1 { sys_mem_get_u8(arena, i + 2) } else { 0 }
+            let triple = (b0 << 16) | (b1 << 8) | b2
+            sys_write_byte(b64_enc_char((triple >> 18) & 63))
+            sys_write_byte(b64_enc_char((triple >> 12) & 63))
+            if has1 == 1 {
+                sys_write_byte(b64_enc_char((triple >> 6) & 63))
+            } else {
+                sys_write_byte(61)
+            }
+            if has2 == 1 {
+                sys_write_byte(b64_enc_char(triple & 63))
+            } else {
+                sys_write_byte(61)
+            }
+            i += 3
+        }
+        if total > 0 { sys_write_byte(10) }
+    } else {
+        let mut acc = 0
+        let mut bits = 0
+        let mut i = 0
+        while i < total {
+            let ch = sys_mem_get_u8(arena, i)
+            if ch == 61 { break }
+            let v = b64_dec_val(ch)
+            if v >= 0 {
+                acc = (acc << 6) | v
+                bits += 6
+                if bits >= 8 {
+                    bits -= 8
+                    sys_write_byte((acc >> bits) & 255)
+                }
+            }
+            i += 1
+        }
+    }
+    sys_munmap(arena, arena_sz)
+    0
+}

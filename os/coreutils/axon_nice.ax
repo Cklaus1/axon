@@ -1,0 +1,35 @@
+// os/coreutils/axon_nice.ax — Zero-glibc verified Axon OS `nice` (`nice [-n PRIO] <abs_cmd> [args...]`).
+@[verified]
+@[never_panics]
+fn parse_i64(argv: i64, idx: i64) -> i64 {
+    let mut off = 0
+    let mut neg = 0
+    if sys_argv_byte(argv, idx, 0) == 45 { neg = 1; off = 1 }
+    let mut v = 0
+    while off < 16 {
+        let ch = sys_argv_byte(argv, idx, off)
+        if ch < 48 || ch > 57 { break }
+        v = v * 10 + (ch - 48)
+        off += 1
+    }
+    if neg == 1 { 0 - v } else { v }
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 2 {
+        sys_write_str(2, "usage: axon-nice [-n prio] <abs_cmd> [args...]\n")
+        return 125
+    }
+    let mut prio = 10
+    let mut cmd_idx = 1
+    if argc >= 4 && sys_argv_byte(argv, 1, 0) == 45 && sys_argv_byte(argv, 1, 1) == 110 && sys_argv_byte(argv, 1, 2) <= 0 {
+        prio = parse_i64(argv, 2)
+        cmd_idx = 3
+    }
+    sys_setpriority(prio)
+    sys_execve_argv(argv, cmd_idx)
+    sys_write_str(2, "axon-nice: execve failed\n")
+    127
+}
