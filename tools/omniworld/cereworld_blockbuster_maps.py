@@ -1496,6 +1496,7 @@ export function initBlockbusterMaps(ctx) {
     }
     // Wave 53: Hide ALL Line/LineLoop/LineSegments (eliminates stray blue wire across supercar)
     setTimeout(() => hideLegacyObjects((o) => !!(o && (o.isLine || o.isLineLoop || o.isLineSegments))), 500);
+    setTimeout(() => hideLegacyObjects((o) => !!(o && (o.isLine || o.isLineLoop || o.isLineSegments))), 2200);
     // Wave 48B: Bespoke CereBuild v2.6 Harbor Echo Coastal Highway Tunnel Portals & Coastal Lighthouses
     mountGlb('speedway_tunnel_portal_3d.glb', 0, 0.0, -56, 11.0, 0.0, root);
     mountGlb('speedway_tunnel_portal_3d.glb', 118, 3.0, 274, 11.0, 1.2, root);
@@ -4072,7 +4073,7 @@ export function initBlockbusterMaps(ctx) {
       [-4.8, 1.6, -4.5, 2.0, 2.6, 'steam'], [4.8, 1.6, -4.5, 2.0, 2.6, 'steam'],
     ].forEach(([fx, fy, fz, fw, fh, fm]) => addFlipbookFx(fx, fy, fz, fw, fh, fm));
     // 6 serene Zen VFX layers (crisp fluttering sakura petals + rich waterfall plunge mist plumes!)
-    addVfxLayer('zen_sakura_petals', 260, 0xfbcfe8, 0.22, 0, 1.4, -14, 48, 16, 48, -0.58, 1.1);
+    addVfxLayer('zen_sakura_petals', 180, 0xfbcfe8, 0.24, 0, 1.0, -10, 32, 7, 32, -0.45, 0.9);
     addVfxLayer('waterfall_mist_spray', 190, 0xe0f2fe, 0.95, 0, 2.0, -138, 16, 18, 12, 0.9, 0.6);
     addVfxLayer('pond_lantern_fireflies', 160, 0xfde047, 0.34, 0, 0.8, 0, 28, 7, 28, 0.25, 0.9);
     addVfxLayer('tea_house_steam', 90, 0xffffff, 0.56, -6, 1.5, -10, 4, 4, 4, 0.85, 0.3);
@@ -4099,8 +4100,8 @@ export function initBlockbusterMaps(ctx) {
     }
     // Bespoke Wave 6 Cozy River-Stone Hearth Firepit + 8 Flipbook VFX (hearth flames, chimney/fountain/lakeside mist!)
     mountGlb('cs_hearth_firepit_3d.glb', 0, 0.08, -4, 1.9, 0, root);
-    addFlipbookFx(0, 0.55, -4, 2.1, 2.7, 'fire');
-    addFlipbookFx(0, 1.8, -4, 2.4, 3.0, 'steam');
+    addFlipbookFx(0, 0.48, -4, 1.35, 1.75, 'fire');
+    addFlipbookFx(0, 1.9, -4, 1.5, 1.8, 'steam');
     addFlipbookFx(0, 0.9, -12, 2.8, 3.2, 'steam');
     addFlipbookFx(24, 2.2, -20, 1.3, 1.7, 'fire');
     addFlipbookFx(-26, 1.8, -18, 1.3, 1.7, 'fire');
@@ -4164,8 +4165,8 @@ export function initBlockbusterMaps(ctx) {
     addPatrolGlb('kenji_artisan_npc.glb', 7.5, -4.5, 3.2, 0.52, 1.80, root, 2.0, 0.08);
     addPatrolGlb('ash_peddler_npc.glb', 0, 7.5, 4.5, 0.48, 1.78, root, 3.5, 0.08);
     const arenaCast = [
-      ['kuro_chef_npc.glb', -6.5, -5.5, 0.45],
-      ['kenji_artisan_npc.glb', 6.5, -5.5, -0.45],
+      ['kuro_chef_npc.glb', -9.5, -8.5, 0.45],
+      ['kenji_artisan_npc.glb', 9.5, -8.5, -0.45],
       ['hana_keeper_npc.glb', -2.6, -9.8, 0.1],
       ['sable_npc_3d.glb', 0.0, -9.9, 0.0],
       ['lyra_npc_3d.glb', 2.6, -9.8, -0.1],
