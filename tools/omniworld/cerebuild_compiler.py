@@ -112,6 +112,194 @@ def default_zen_sanctuary_ir() -> dict[str, Any]:
     }
 
 
+ALL_WORLD_IDS = [
+    "aethergate_frontier", "neon_harbor", "sunken_catacombs", "founders_campus",
+    "sunset_speedway", "zen_sanctuary", "taste_arena", "chat_sandbox",
+]
+
+def _lighting(day_name: str, night_name: str, day_sun: float, night_sun: float,
+              day_sky: str, night_sky: str, day_fog: float, night_fog: float) -> dict[str, Any]:
+    return {
+        "day": {"name": day_name, "sun_elevation_deg": day_sun, "sun_color": [1.0, 0.85, 0.6],
+                "sky_zenith_hex": day_sky, "sky_horizon_hex": "0xffd9a8", "fog_hex": "0xd8c8b0",
+                "fog_density": day_fog, "lightmap_file": "day_gi_lm.jpg", "lightmap_intensity": 1.15},
+        "night": {"name": night_name, "sun_elevation_deg": night_sun, "sun_color": [0.6, 0.65, 0.95],
+                  "sky_zenith_hex": night_sky, "sky_horizon_hex": "0x3a2459", "fog_hex": "0x14102a",
+                  "fog_density": night_fog, "lightmap_file": "night_gi_lm.jpg", "lightmap_intensity": 1.05,
+                  "lantern_emissive_boost": 4.0},
+    }
+
+def _preset(world_id: str, arch: str, bounds: dict[str, Any], day: str, night: str,
+            day_sun: float, night_sun: float, day_sky: str, night_sky: str,
+            day_fog: float, night_fog: float, corridor_w: float = 7.0,
+            interiors: list | None = None, signage: list | None = None) -> dict[str, Any]:
+    return {
+        "schema": SCHEMA, "world_id": world_id, "art_architecture": arch, "version": 1,
+        "parent_sha256": None, "world_bounds_m": bounds,
+        "terrain": {"carved_basins": [], "terrace_pads": [], "macro_noise_variation": 0.38,
+                    "uv_scale": 0.16, "enforce_outward_normals": True, "max_skirt_gap_m": 0.0,
+                    "texel_density_px_per_m": 256},
+        "constraints": {"clear_corridors": [
+            {"id": "main_corridor", "from": [-corridor_w / 2, 10.0], "to": [corridor_w / 2, 10.0], "width_m": corridor_w}],
+            "tree_min_clearance_m": 12.0, "disable_generic_pcg_pole_lamps": True,
+            "clip_paths_outside_terraces": True},
+        "foliage": {"hillside_forest_count": 200, "hillside_min_r_m": 30.0, "hillside_max_r_m": 140.0,
+                    "hero_sakura_count": 0, "hero_bamboo_count": 0, "tumbling_3d_petals": 0},
+        "lighting_profiles": _lighting(day, night, day_sun, night_sun, day_sky, night_sky, day_fog, night_fog),
+        "cast": [], "structures": [], "props": [], "lanterns": [],
+        "walk_in_interiors": interiors or [], "signage_boards": signage or [],
+        "qa": {"max_skirt_gap_m": 0.0, "texel_density_px_per_m": 256, "signage_protected": True,
+               "enforce_outward_normals": True},
+    }
+
+_PRESETS: dict[str, Any] = {
+    "aethergate_frontier": lambda: _preset("aethergate_frontier", "frontier_gate_stone_steel",
+        {"x": [-120.0, 120.0], "z": [-120.0, 120.0]}, "dawn_frontier", "gate_twilight", 18.0, 3.0,
+        "0x2a5a8a", "0x120a2a", 0.0018, 0.0038, 8.0,
+        interiors=[{"id": "gatehouse", "center": [0.0, -20.0], "radius_m": 8.0, "walk_in": True}],
+        signage=[{"id": "gate_sign", "pos": [0.0, 12.0], "text": "AETHERGATE", "signage_protected": True}]),
+    "neon_harbor": lambda: _preset("neon_harbor", "neon_harbor_cyber_docks",
+        {"x": [-100.0, 100.0], "z": [-100.0, 100.0]}, "harbor_noon", "neon_night", 35.0, 2.0,
+        "0x1a6a9a", "0x0a0a2e", 0.0015, 0.0045, 7.5,
+        interiors=[{"id": "dock_shed", "center": [-20.0, -10.0], "radius_m": 6.0, "walk_in": True}],
+        signage=[{"id": "harbor_sign", "pos": [0.0, 10.0], "text": "NEON HARBOR", "signage_protected": True}]),
+    "sunken_catacombs": lambda: _preset("sunken_catacombs", "sunken_stone_catacombs",
+        {"x": [-80.0, 80.0], "z": [-80.0, 80.0]}, "flooded_day", "catacomb_gloom", 12.0, 1.0,
+        "0x2a4a3a", "0x050a08", 0.0030, 0.0060, 6.5,
+        interiors=[{"id": "crypt_hall", "center": [0.0, -15.0], "radius_m": 10.0, "walk_in": True}],
+        signage=[{"id": "crypt_sign", "pos": [0.0, 10.0], "text": "SUNKEN CATACOMBS", "signage_protected": True}]),
+    "founders_campus": lambda: _preset("founders_campus", "founders_campus_classical",
+        {"x": [-110.0, 110.0], "z": [-90.0, 90.0]}, "campus_day", "campus_dusk", 30.0, 5.0,
+        "0x3a7ab8", "0x1a1430", 0.0012, 0.0030, 8.0,
+        interiors=[{"id": "great_hall", "center": [0.0, -25.0], "radius_m": 12.0, "walk_in": True}],
+        signage=[{"id": "campus_sign", "pos": [0.0, 10.0], "text": "FOUNDERS CAMPUS", "signage_protected": True}]),
+    "sunset_speedway": lambda: _preset("sunset_speedway", "sunset_speedway_asphalt",
+        {"x": [-130.0, 130.0], "z": [-90.0, 90.0]}, "sunset_race", "night_race", 15.0, 3.0,
+        "0xb85a2a", "0x140a20", 0.0016, 0.0035, 9.0,
+        interiors=[{"id": "pit_garage", "center": [-30.0, -10.0], "radius_m": 9.0, "walk_in": True}],
+        signage=[{"id": "speedway_sign", "pos": [0.0, 10.0], "text": "SUNSET SPEEDWAY", "signage_protected": True}]),
+    "taste_arena": lambda: _preset("taste_arena", "taste_arena_festival",
+        {"x": [-70.0, 70.0], "z": [-70.0, 70.0]}, "festival_day", "festival_night", 32.0, 4.0,
+        "0x4a9ab8", "0x201030", 0.0014, 0.0032, 7.0,
+        interiors=[{"id": "tasting_hall", "center": [0.0, -18.0], "radius_m": 9.0, "walk_in": True}],
+        signage=[{"id": "taste_sign", "pos": [0.0, 10.0], "text": "TASTE ARENA", "signage_protected": True}]),
+    "chat_sandbox": lambda: _preset("chat_sandbox", "chat_sandbox_playful",
+        {"x": [-60.0, 60.0], "z": [-60.0, 60.0]}, "sandbox_day", "sandbox_night", 28.0, 6.0,
+        "0x5ab8d8", "0x1a2440", 0.0010, 0.0025, 6.5,
+        interiors=[{"id": "chat_pavilion", "center": [0.0, -12.0], "radius_m": 7.0, "walk_in": True}],
+        signage=[{"id": "chat_sign", "pos": [0.0, 10.0], "text": "CHAT SANDBOX", "signage_protected": True}]),
+}
+
+def default_world_ir(world_id: str) -> dict[str, Any]:
+    if world_id == "zen_sanctuary":
+        ir = default_zen_sanctuary_ir()
+        if not ir.get("walk_in_interiors"):
+            ir["walk_in_interiors"] = [{"id": "zen_pagoda", "center": [0.0, -34.0], "radius_m": 9.5, "walk_in": True}]
+        if not ir.get("signage_boards"):
+            ir["signage_boards"] = [{"id": "zen_sign", "pos": [0.0, 12.0], "text": "ZEN SANCTUARY", "signage_protected": True}]
+        ir.setdefault("structures", []); ir.setdefault("props", []); ir.setdefault("lanterns", [])
+        ir.setdefault("qa", {"max_skirt_gap_m": 0.0, "texel_density_px_per_m": 256,
+                             "signage_protected": True, "enforce_outward_normals": True})
+        ir["terrain"].setdefault("max_skirt_gap_m", 0.0)
+        ir["terrain"].setdefault("texel_density_px_per_m", 256)
+        return ir
+    if world_id not in _PRESETS:
+        raise ValueError(f"unknown world_id: {world_id!r} (expected one of {ALL_WORLD_IDS})")
+    return _PRESETS[world_id]()
+
+def _qa_value(ir: dict[str, Any], *keys: str, default: Any = None) -> Any:
+    for src in (ir.get("qa") if isinstance(ir.get("qa"), dict) else {},
+                ir.get("terrain") if isinstance(ir.get("terrain"), dict) else {}, ir):
+        for k in keys:
+            if isinstance(src, dict) and k in src:
+                return src[k]
+    return default
+
+def validate_world_ir_and_assets(ir: dict[str, Any], metrics: dict[str, Any] | None = None) -> dict[str, Any]:
+    checks: list[dict[str, Any]] = []; reasons: list[str] = []
+    def chk(name: str, ok: bool, detail: str = "") -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+        if not ok: reasons.append(f"{name}: {detail or 'failed'}")
+    m = metrics or {}
+    chk("schema", isinstance(ir, dict) and ir.get("schema") == SCHEMA, str(ir.get("schema") if isinstance(ir, dict) else type(ir)))
+    chk("world_id", isinstance(ir, dict) and ir.get("world_id") in ALL_WORLD_IDS, str(ir.get("world_id") if isinstance(ir, dict) else ""))
+    bounds = ir.get("world_bounds_m") if isinstance(ir, dict) else None
+    chk("world_bounds_m", isinstance(bounds, dict) and "x" in bounds and "z" in bounds, str(bounds))
+    chk("enforce_outward_normals", _qa_value(ir, "enforce_outward_normals", default=False) is True,
+        str(_qa_value(ir, "enforce_outward_normals", default=None)))
+    gap = m.get("max_skirt_gap_m", _qa_value(ir, "max_skirt_gap_m", default=0.0))
+    chk("max_skirt_gap_m", isinstance(gap, (int, float)) and gap <= 0.05, str(gap))
+    tex = m.get("texel_density_px_per_m", _qa_value(ir, "texel_density_px_per_m", default=256))
+    chk("texel_density_px_per_m", isinstance(tex, (int, float)) and tex >= 128, str(tex))
+    boards = ir.get("signage_boards") if isinstance(ir, dict) else []
+    prot = _qa_value(ir, "signage_protected", default=True)
+    if isinstance(boards, list) and boards:
+        prot = bool(prot) and all(isinstance(b, dict) and b.get("signage_protected", True) is True for b in boards)
+    chk("signage_protected", prot is True, str(prot))
+    corridors = (ir.get("constraints") or {}).get("clear_corridors") if isinstance(ir, dict) else None
+    chk("clear_corridor_width_m", isinstance(corridors, list) and len(corridors) > 0 and all(isinstance(c, dict) and float(c.get("width_m", 0)) >= 6.0 for c in corridors),
+        str(corridors))
+    return {"ok": not reasons, "checks": checks, "reject_reasons": reasons}
+
+def compile_nl_instruction_to_ir_diff(ir: dict[str, Any], instruction: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    prev = ir_sha256(ir); updated = copy.deepcopy(ir); ops: list[dict[str, Any]] = []; dirty: set[str] = set()
+    text = instruction.lower()
+    def add(key: str, item: dict[str, Any], op: str) -> None:
+        updated.setdefault(key, []).append(item); ops.append({"op": op, "key": key, "id": item.get("id")}); dirty.add(key)
+    if re.search(r"stone\s+arch|arch", text):
+        add("structures", {"id": f"stone_arch_{len(updated.get('structures', [])) + 1}", "type": "stone_arch", "pos": [0.0, -5.0]}, "add_stone_arch")
+    if re.search(r"bridge", text):
+        add("structures", {"id": f"stone_bridge_{len(updated.get('structures', [])) + 1}", "type": "stone_bridge", "pos": [0.0, -8.0]}, "add_stone_bridge")
+    if re.search(r"glowing\s+lantern|lantern", text):
+        add("lanterns", {"id": f"glowing_lantern_{len(updated.get('lanterns', [])) + 1}", "pos": [2.0, -3.0], "emissive": True, "glow": True}, "add_glowing_lantern")
+    if re.search(r"walk[- ]?in\s+interior|interior", text):
+        add("walk_in_interiors", {"id": f"walk_in_interior_{len(updated.get('walk_in_interiors', [])) + 1}", "center": [5.0, -10.0], "radius_m": 6.0, "walk_in": True}, "add_walk_in_interior")
+    if re.search(r"snow|winter", text):
+        updated.setdefault("weather", {})["season"] = "winter"; updated["weather"]["snow"] = True
+        updated.setdefault("lighting_profiles", {}).setdefault("day", {})["snow_lighting"] = True
+        ops.append({"op": "set_winter_weather", "key": "weather"}); dirty.update({"weather", "lighting_profiles"})
+    if re.search(r"signage|sign\s+board|signage\s+board", text):
+        add("signage_boards", {"id": f"signage_board_{len(updated.get('signage_boards', [])) + 1}", "pos": [0.0, 8.0], "text": "WELCOME", "signage_protected": True}, "add_signage_board")
+    if ops:
+        updated["version"] = int(updated.get("version", 1)) + 1; updated["parent_sha256"] = prev
+        dirty.update({"version", "parent_sha256"})
+    return updated, {"prev_sha256": prev, "new_sha256": ir_sha256(updated), "dirty_chunks": sorted(dirty), "ops_applied": ops}
+
+def _pos_of(item: dict[str, Any]) -> list | None:
+    for k in ("pos", "center"):
+        if isinstance(item.get(k), list) and len(item[k]) >= 2: return item[k]
+    return None
+
+def merge_parallel_district_irs(base_ir: dict[str, Any], branch_irs: list[dict[str, Any]]) -> tuple[dict[str, Any], dict[str, Any]]:
+    merged = copy.deepcopy(base_ir); conflicts = 0
+    def merge_lists(dst: list, src: list) -> None:
+        nonlocal conflicts
+        for item in src:
+            if not isinstance(item, dict): continue
+            existing = next((e for e in dst if isinstance(e, dict) and item.get("id") and e.get("id") == item["id"]), None)
+            if existing is not None:
+                if existing != item: conflicts += 1
+                continue
+            new_item = copy.deepcopy(item); p = _pos_of(new_item)
+            if p is not None:
+                for e in dst:
+                    ep = _pos_of(e) if isinstance(e, dict) else None
+                    if ep and abs(ep[0] - p[0]) < 2.0 and abs(ep[1] - p[1]) < 2.0:
+                        p[0] = round(float(p[0]) + 3.0, 2); conflicts += 1; break
+            dst.append(new_item)
+    def merge_into(dst: dict, src: dict) -> None:
+        for k, v in src.items():
+            if k in ("version", "parent_sha256", "schema"): continue
+            if isinstance(v, dict) and isinstance(dst.get(k), dict): merge_into(dst[k], v)
+            elif isinstance(v, list) and isinstance(dst.get(k), list): merge_lists(dst[k], v)
+            elif k not in dst: dst[k] = copy.deepcopy(v)
+            elif dst[k] != v: conflicts += 1  # scalar conflict: keep base deterministically
+    for branch in branch_irs:
+        if isinstance(branch, dict): merge_into(merged, branch)
+    merged["version"] = max([int(merged.get("version", 1))] + [int(b.get("version", 1)) for b in branch_irs if isinstance(b, dict)]) + 1
+    merged["parent_sha256"] = ir_sha256(base_ir)
+    return merged, {"branches_merged": len(branch_irs), "conflicts_resolved": conflicts, "merged_sha256": ir_sha256(merged)}
+
 def ir_sha256(ir: dict[str, Any]) -> str:
     payload = copy.deepcopy(ir)
     payload.pop("parent_sha256", None)
@@ -206,6 +394,49 @@ def run_self_test() -> int:
     assert patched["foliage"]["hillside_forest_count"] > base["foliage"]["hillside_forest_count"]
     # Verify idempotent hash determinism
     assert ir_sha256(base) == h0
+
+    # All-8 worlds + QA gate (pass & reject)
+    assert len(ALL_WORLD_IDS) == 8 and set(ALL_WORLD_IDS) == {
+        "aethergate_frontier", "neon_harbor", "sunken_catacombs", "founders_campus",
+        "sunset_speedway", "zen_sanctuary", "taste_arena", "chat_sandbox"}
+    for wid in ALL_WORLD_IDS:
+        w = default_world_ir(wid)
+        assert w["world_id"] == wid and w["schema"] == SCHEMA and w["world_bounds_m"]
+        assert w["art_architecture"] and w["lighting_profiles"]["day"] and w["lighting_profiles"]["night"]
+        assert w["constraints"]["clear_corridors"] and w["walk_in_interiors"] and w["signage_boards"]
+        assert validate_world_ir_and_assets(w)["ok"], wid
+    assert default_world_ir("zen_sanctuary")["world_id"] == "zen_sanctuary"
+    try:
+        default_world_ir("nope"); raise AssertionError("unknown world accepted")
+    except ValueError:
+        pass
+    bad = copy.deepcopy(default_world_ir("neon_harbor"))
+    bad["qa"]["texel_density_px_per_m"] = 64; bad["qa"]["max_skirt_gap_m"] = 0.5
+    res = validate_world_ir_and_assets(bad)
+    assert not res["ok"] and res["reject_reasons"] and len(res["checks"]) >= 6, res
+    assert not validate_world_ir_and_assets(default_world_ir("zen_sanctuary"), {"texel_density_px_per_m": 10})["ok"]
+
+    # NL -> IR diff
+    src = default_world_ir("zen_sanctuary"); prev = ir_sha256(src)
+    upd, receipt = compile_nl_instruction_to_ir_diff(
+        src, "Add a stone arch, a stone bridge, glowing lanterns, a walk-in interior, winter snow, and a signage board")
+    assert receipt["prev_sha256"] == prev and receipt["new_sha256"] == ir_sha256(upd) != prev
+    assert receipt["dirty_chunks"] and len(receipt["ops_applied"]) >= 5, receipt
+    assert upd["version"] == src["version"] + 1 and upd["parent_sha256"] == prev
+    assert upd["structures"] and upd["lanterns"] and upd["walk_in_interiors"] and upd["signage_boards"]
+    assert upd["weather"]["snow"] is True and src["structures"] == []  # input untouched
+
+    # Multi-agent merge: 2 branches, overlapping prop resolved, both kept
+    b1 = copy.deepcopy(default_world_ir("zen_sanctuary"))
+    b1["props"] = [{"id": "prop_a", "pos": [10.0, -20.0]}]; b1["version"] = 4
+    b2 = copy.deepcopy(default_world_ir("zen_sanctuary"))
+    b2["props"] = [{"id": "prop_b", "pos": [10.5, -20.5]}]; b2["version"] = 4  # overlaps prop_a
+    b2["lanterns"] = [{"id": "lantern_b", "pos": [-5.0, -5.0]}]
+    merged, report = merge_parallel_district_irs(default_world_ir("zen_sanctuary"), [b1, b2])
+    assert report["branches_merged"] == 2 and report["merged_sha256"] == ir_sha256(merged), report
+    ids = {p["id"] for p in merged["props"]}
+    assert ids == {"prop_a", "prop_b"} and merged["lanterns"], merged
+    assert report["conflicts_resolved"] >= 1, report
 
     print(
         json.dumps(
