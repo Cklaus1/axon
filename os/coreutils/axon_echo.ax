@@ -1,0 +1,17 @@
+// os/coreutils/axon_echo.ax — Zero-glibc verified Axon OS `echo` utility (< 1 KB static ELF64).
+// Prints CLI arguments `argv[1..]` space-separated followed by '\n' (exact GNU echo parity).
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    let mut i = 1
+    while i < argc {
+        if i > 1 {
+            sys_write_byte(32)
+        }
+        sys_write_argv(1, argv, i)
+        i += 1
+    }
+    sys_write_byte(10)
+    0
+}

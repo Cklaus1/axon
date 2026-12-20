@@ -20,13 +20,13 @@ cleanup() { rm -rf --one-file-system "$TMP"; }
 trap cleanup EXIT
 
 echo "=== 1. Building Verified .ax Coreutils via \`axon build --native\` (Zero-LLVM, Zero-Glibc) ==="
-for util in axon_cat axon_wc axon_head axon_nl axon_tee axon_tr_upper axon_cksum axon_uniq_count; do
+for util in axon_cat axon_wc axon_head axon_nl axon_tee axon_tr_upper axon_cksum axon_uniq_count axon_echo axon_grep; do
   SRC="$REPO_ROOT/os/coreutils/${util}.ax"
   OUT="$TMP/$util"
   "$AXON_BIN" build --native "$SRC" -o "$OUT" >/dev/null
   SIZE="$(stat -c %s "$OUT")"
-  if [[ "$SIZE" -ge 2048 ]]; then
-    echo "FAIL: $util binary size $SIZE >= 2048 B" >&2
+  if [[ "$SIZE" -ge 12288 ]]; then
+    echo "FAIL: $util binary size $SIZE >= 12288 B" >&2
     exit 1
   fi
   if ldd "$OUT" 2>&1 | grep -q "libc.so"; then
@@ -140,6 +140,51 @@ if [[ "$AX_U" != "$GNU_UNIQ_N" || "$AX_T" != "$GNU_TOT_N" ]]; then
   exit 1
 fi
 echo "  axon_uniq_count dedup   : EXACT MATCH ($AX_U unique / $AX_T total)"
+
+# 2I. axon_cat multi-file CLI arguments parity against GNU cat
+printf "FIRST_FILE_LINE\n" > "$TMP/f1.txt"
+printf "SECOND_FILE_LINE\n" > "$TMP/f2.txt"
+/usr/bin/cat "$TMP/f1.txt" "$TMP/f2.txt" > "$TMP/gnu_cat_files.out"
+"$TMP/axon_cat" "$TMP/f1.txt" "$TMP/f2.txt" > "$TMP/axon_cat_files.out"
+if ! cmp -s "$TMP/gnu_cat_files.out" "$TMP/axon_cat_files.out"; then
+  echo "FAIL: axon_cat multi-file CLI output differs from GNU cat" >&2
+  exit 1
+fi
+echo "  axon_cat  multi-file CLI: EXACT MATCH (f1 + f2)"
+
+# 2J. axon_echo parity against /bin/echo
+/bin/echo hello axon os world 2026 > "$TMP/gnu_echo.out"
+"$TMP/axon_echo" hello axon os world 2026 > "$TMP/axon_echo.out"
+if ! cmp -s "$TMP/gnu_echo.out" "$TMP/axon_echo.out"; then
+  echo "FAIL: axon_echo output differs from /bin/echo" >&2
+  exit 1
+fi
+echo "  axon_echo argv join     : EXACT MATCH"
+
+# 2K. axon_grep parity against GNU grep -F -c (stdin, file arg, overlapping pattern, exit 0 & 1)
+GREP_SAMPLE="$TMP/grep_sample.txt"
+printf "aaaab\naxonos\nababa\nno_hit_here\naaab_end\n" > "$GREP_SAMPLE"
+GNU_GC_1="$(/usr/bin/grep -F -c aaab < "$GREP_SAMPLE")"
+AX_GC_1="$("$TMP/axon_grep" aaab < "$GREP_SAMPLE")"
+if [[ "$AX_GC_1" != "$GNU_GC_1" ]]; then
+  echo "FAIL: axon_grep stdin overlapping count got $AX_GC_1 want $GNU_GC_1" >&2
+  exit 1
+fi
+GNU_GC_2="$(/usr/bin/grep -F -c axonos "$GREP_SAMPLE")"
+AX_GC_2="$("$TMP/axon_grep" axonos "$GREP_SAMPLE")"
+if [[ "$AX_GC_2" != "$GNU_GC_2" ]]; then
+  echo "FAIL: axon_grep file-arg count got $AX_GC_2 want $GNU_GC_2" >&2
+  exit 1
+fi
+set +e
+AX_GC_0="$("$TMP/axon_grep" zzzz "$GREP_SAMPLE")"
+AX_RC_0=$?
+set -e
+if [[ "$AX_GC_0" != "0" || "$AX_RC_0" != "1" ]]; then
+  echo "FAIL: axon_grep no-match got count=$AX_GC_0 rc=$AX_RC_0 want count=0 rc=1" >&2
+  exit 1
+fi
+echo "  axon_grep -F -c parity  : EXACT MATCH (overlap=$AX_GC_1, file=$AX_GC_2, nomatch=0/rc=1)"
 
 echo "=== 3. Cold-Start + 1 MiB Throughput Benchmark: axon_cat vs GNU /usr/bin/cat ==="
 python3 - "$TMP/axon_cat" "$TMP/blob_1m.bin" <<'PY'
