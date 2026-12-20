@@ -5,9 +5,10 @@ use axon_proof_db::{
     DEFAULT_AMDB_PATH,
 };
 use axon_proof_engine::{
-    falsify_conjecture, parse_pred, run_frontier_math_bench, run_frontier_rsi_cycle_with_difficulty,
-    score_interestingness, statement_sha256, CliffPrmRecord, Conjecture, DiscoveryRecord,
-    FalsifyBudget, ProofSession, SearchVerdict, VarDomain,
+    falsify_conjecture, parse_pred, run_frontier_hunter_suite, run_frontier_math_bench,
+    run_frontier_rsi_cycle_with_difficulty, score_interestingness, statement_sha256,
+    CliffPrmRecord, Conjecture, DiscoveryRecord, FalsifyBudget, ProofSession, SearchVerdict,
+    VarDomain,
 };
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -45,7 +46,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!(
-            "usage: axon-proof <init-db|import-lean4export|import-modules|falsify|prove|prove-batch|bench|rsi-cycle> [args]"
+            "usage: axon-proof <init-db|import-lean4export|import-modules|falsify|prove|prove-batch|bench|rsi-cycle|hunt-frontier> [args]"
         );
         std::process::exit(2);
     }
@@ -323,6 +324,24 @@ fn main() {
                 run_frontier_rsi_cycle_with_difficulty(&mut db, seed, difficulty, Some(&arxiv_dir));
             let _ = db.save_to_file(&db_path);
             println!("{}", serde_json::to_string_pretty(&receipt).unwrap());
+        }
+        "hunt-frontier" => {
+            let db_path = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_AMDB_PATH));
+            let seed: u64 = args
+                .get(2)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(|| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(1)
+                });
+            let db = MathDb::load_from_file(&db_path).unwrap_or_else(|_| build_core_mathdb());
+            let rep = run_frontier_hunter_suite(&db, seed);
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
         }
         other => {
             eprintln!("unknown subcommand '{other}'");

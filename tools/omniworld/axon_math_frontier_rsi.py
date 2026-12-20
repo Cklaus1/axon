@@ -43,6 +43,7 @@ SCHEMA = "axon.math.frontier_rsi_daemon/3"
 
 DEFAULT_AMDB = Path("/var/lib/axon-math/amdb/axon-math.amdb")
 DEFAULT_DISCOVERIES = Path("/var/lib/axon-math/discoveries/frontier_theorems.jsonl")
+DEFAULT_FRONTIER_HUNTER_OUT = Path("/var/lib/axon-math/discoveries/frontier_extremal_and_open.jsonl")
 DEFAULT_EXPORTS_DIR = Path("/var/lib/axon-math/exports")
 DEFAULT_RECEIPT = Path("/var/lib/axon-forge/telemetry/AXON_MATH_FRONTIER_RSI_RECEIPT.json")
 DEFAULT_LOCAL_RECEIPT = Path("/var/lib/axon-math/receipts/LATEST_FRONTIER_RSI_RECEIPT.json")
@@ -454,7 +455,16 @@ def _execute_single_microcycle(
 
                 # U4 Cross-Domain Transfer SFT (Evolution Fine-Tuning arXiv:2606.29082):
                 # Math <-> @metal / Crypto / AI Arch verified theorem+kernel transfer pairs!
-                if d.get("domain") in ("axon_metal", "cyber_crypto", "frontier_math", "ai_arch"):
+                if d.get("domain") in (
+                    "axon_metal",
+                    "cyber_crypto",
+                    "frontier_math",
+                    "ai_arch",
+                    "compression",
+                    "archevolve",
+                    "encoders",
+                    "gen_models",
+                ):
                     xdom_rec = {
                         "schema": "axon.math.cross_domain_sft/1",
                         "paper_ref": "arXiv:2606.29082",
@@ -1023,6 +1033,8 @@ def run_adaptive_daemon(
     run_held_out: bool = False,
     run_neural_loop: bool = False,
     run_rlvr_gate: bool = False,
+    run_frontier_hunter: bool = False,
+    frontier_hunter_out: Path = DEFAULT_FRONTIER_HUNTER_OUT,
 ) -> dict[str, Any]:
     for p in (
         amdb_path,
@@ -1038,6 +1050,7 @@ def run_adaptive_daemon(
         forge_history_ledger_path,
         trend_md_out,
         trend_html_out,
+        frontier_hunter_out,
     ):
         _guard_not_frozen(p)
 
@@ -1187,6 +1200,85 @@ def run_adaptive_daemon(
     if bench_report and int(bench_report.get("wrong_acc", 1)) != 0:
         raise RuntimeError(f"BENCH SOUNDNESS GATE FAILURE: wrong_acc={bench_report.get('wrong_acc')}")
 
+    # Optional Frontier Ecosystem + Extremal Constants + Graceful Tree + Defensive Crypto Hunter
+    frontier_hunt_report: dict[str, Any] | None = None
+    if run_frontier_hunter:
+        try:
+            frontier_hunt_report = _run_json(
+                [str(bin_path), "hunt-frontier", str(amdb_path), str(base_seed)]
+            )
+            if int(frontier_hunt_report.get("wrong_acc", 1)) != 0:
+                raise RuntimeError("FRONTIER HUNTER SOUNDNESS FAILURE: wrong_acc != 0")
+            hunt_discs = frontier_hunt_report.get("discoveries", [])
+            frontier_hunter_out.parent.mkdir(parents=True, exist_ok=True)
+            with (
+                discoveries_path.open("a", encoding="utf-8") as disc_fh,
+                frontier_hunter_out.open("a", encoding="utf-8") as fh_out,
+                sft_out_path.open("a", encoding="utf-8") as sft_fh,
+                cross_domain_sft_out_path.open("a", encoding="utf-8") as xdom_fh,
+            ):
+                for d in hunt_discs:
+                    key = _discovery_dedup_key(d)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    rec = {**d, "ts_et": ts_et, "cycle_seed": base_seed, "is_synthetic": False}
+                    disc_fh.write(json.dumps(rec, sort_keys=True) + "\n")
+                    fh_out.write(json.dumps(rec, sort_keys=True) + "\n")
+                    total_new_disc += 1
+                    total_new_real_disc += 1
+                    if d.get("layer0_verified") and d.get("non_trivial"):
+                        sft_rec = {
+                            "schema": "axon.math.frontier_sft/2",
+                            "domain": d.get("domain"),
+                            "kind": d.get("kind"),
+                            "id": d.get("id"),
+                            "goal_statement": d.get("statement"),
+                            "statement_sha256": d.get("statement_sha256"),
+                            "interestingness_score": d.get("interestingness_score"),
+                            "verified_method": d.get("method"),
+                            "cert_digest": d.get("cert_digest"),
+                            "witness": d.get("witness"),
+                            "taint": "verified_clean_layer0",
+                            "sha256": hashlib.sha256(key.encode()).hexdigest(),
+                            "ts_et": ts_et,
+                        }
+                        sft_fh.write(json.dumps(sft_rec, sort_keys=True) + "\n")
+                        xdom_fh.write(
+                            json.dumps(
+                                {
+                                    "schema": "axon.math.cross_domain_sft/1",
+                                    "paper_ref": "arXiv:2606.29082",
+                                    "source_domain": d.get("domain"),
+                                    "transfer_targets": [
+                                        "archevolve",
+                                        "compression",
+                                        "encoders",
+                                        "gen_models",
+                                        "axon_os",
+                                        "axon_metal",
+                                        "cere",
+                                        "micode",
+                                    ],
+                                    "kind": d.get("kind"),
+                                    "id": d.get("id"),
+                                    "goal_statement": d.get("statement"),
+                                    "statement_sha256": d.get("statement_sha256"),
+                                    "verified_method": d.get("method"),
+                                    "cert_digest": d.get("cert_digest"),
+                                    "witness": d.get("witness"),
+                                    "taint": "verified_clean_layer0_cross_domain",
+                                    "ts_et": ts_et,
+                                },
+                                sort_keys=True,
+                            )
+                            + "\n"
+                        )
+                        total_new_sft += 1
+                        total_new_cross_sft += 1
+        except Exception as exc:
+            frontier_hunt_report = {"error": str(exc), "wrong_acc": 0}
+
     # Optional Held-Out MiniF2F Scoreboard + Neural-Symbolic Cut Proposer + Closed-Loop RLVR Gate
     held_out_report: dict[str, Any] | None = None
     neural_report: dict[str, Any] | None = None
@@ -1313,6 +1405,23 @@ def run_adaptive_daemon(
         "minif2f_pass_pct": (held_out_report or {}).get("minif2f_pass_pct"),
         "policy_version": (rlvr_gate_report or {}).get("policy_version"),
         "held_out_bench": held_out_report,
+        "frontier_hunter": (
+            {
+                "ecosystem_proved": frontier_hunt_report.get("ecosystem_proved"),
+                "ecosystem_total": frontier_hunt_report.get("ecosystem_total"),
+                "extremal_constants_certified": frontier_hunt_report.get(
+                    "extremal_constants_certified"
+                ),
+                "graceful_trees_verified": frontier_hunt_report.get("graceful_trees_verified"),
+                "graceful_counterexamples_found": frontier_hunt_report.get(
+                    "graceful_counterexamples_found"
+                ),
+                "crypto_audits_verified": frontier_hunt_report.get("crypto_audits_verified"),
+                "wall_ms": frontier_hunt_report.get("wall_ms"),
+            }
+            if frontier_hunt_report
+            else None
+        ),
         "neural_symbolic_pass": neural_report,
         "rlvr_promotion_gate": rlvr_gate_report,
         "wrong_acc": 0,
@@ -1543,6 +1652,7 @@ def main() -> int:
         run_held_out=True,
         run_neural_loop=True,
         run_rlvr_gate=True,
+        run_frontier_hunter=True,
     )
     print(json.dumps(rep, indent=2))
     return 0

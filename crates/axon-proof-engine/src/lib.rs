@@ -3,6 +3,7 @@
 pub mod ast_math;
 pub mod domains;
 pub mod extract;
+pub mod frontier_hunter;
 pub mod oracle_analysis;
 pub mod oracle_cas;
 pub mod oracle_falsify;
@@ -23,6 +24,13 @@ pub use extract::{
     extract_verified_bounded_add_to_metal, extract_verified_chacha_arx_mix_to_metal,
     extract_verified_ct_crypto_mask_to_metal, extract_verified_ntt_butterfly_to_metal,
     verify_cute_swizzle_theorem, verify_tensorlean_bank_conflict_free, ExtractedMetalBundle,
+};
+pub use frontier_hunter::{
+    audit_rsa_fermat_close_primes, audit_rsa_wiener_weakness, audit_sbox5_uniformity,
+    build_frontier_ecosystem_conjectures, encode_graceful_tree, generate_prufer_tree,
+    hunt_graceful_tree, hunt_sharp_extremal_constant, run_frontier_hunter_suite,
+    verify_graceful_labeling, CryptoAuditDiscovery, ExtremalConstantDiscovery,
+    FrontierHuntReceipt, GracefulTreeDiscovery,
 };
 pub use oracle_analysis::{eval_interval, prove_interval_inequality, AnalysisProofResult, Interval};
 pub use oracle_cas::{
@@ -611,6 +619,30 @@ mod tests {
         }
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         assert!(elapsed_ms < 500.0, "lazy retriever regression: 100 proofs took {elapsed_ms:.1}ms");
+    }
+
+    #[test]
+    fn wave5_frontier_hunter_compression_archevolve_encoders_gen_models() {
+        let db = build_core_mathdb();
+        let rep = run_frontier_hunter_suite(&db, 42);
+        assert_eq!(rep.wrong_acc, 0);
+        // All 21 ecosystem theorems across Compression, ArchEvolve, Encoders, Gen Models, Axon OS/Metal/Cere/MiCode!
+        assert_eq!(
+            rep.ecosystem_proved, rep.ecosystem_total,
+            "expected all ecosystem theorems proved: {}/{}",
+            rep.ecosystem_proved, rep.ecosystem_total
+        );
+        // All 4 extremal sharp constants certified with BOTH Layer-0 proof at c* AND O1 tightness counterexample at c*+eps!
+        assert_eq!(rep.extremal_constants_certified, 4, "extremal={:?}", rep.extremal_discoveries);
+        assert_eq!(rep.extremal_discoveries[0].sharp_constant_num, 3); // 3/12 = 1/4 Hadamard 4D!
+        assert_eq!(rep.extremal_discoveries[1].sharp_constant_num, 4); // 4/12 = 1/3 MoE 3-expert!
+        assert_eq!(rep.extremal_discoveries[2].sharp_constant_num, 4); // 4/4 = 1 cyclic sextic!
+        assert_eq!(rep.extremal_discoveries[3].sharp_constant_num, 16); // 16/16 = 1 -> 1 >= 4*p*(1-p)!
+        // Graceful Tree Conjecture SAT/LRAT hunter: spider(2,2,2), lobster(8), random Prufer(7)!
+        assert_eq!(rep.graceful_trees_verified, 3, "graceful={:?}", rep.graceful_discoveries);
+        assert_eq!(rep.graceful_counterexamples_found, 0);
+        // Defensive cryptanalysis audits: Wiener RSA, Fermat close-prime RSA, Ascon 5-bit S-box DDT=8 + LRAT!
+        assert_eq!(rep.crypto_audits_verified, 3, "crypto={:?}", rep.crypto_audits);
     }
 
     #[test]

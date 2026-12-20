@@ -355,12 +355,62 @@ pub fn prove_sos_or_farkas(target: &Poly, hyps: &[Poly]) -> SosProofResult {
         }
     }
 
-    // Also try pairwise hypothesis products `h_i * h_j >= 0` (nlinarith pattern!)
-    if hyps.len() >= 2 && hyps.len() <= 8 {
+    // Also try pairwise hypothesis products `h_i * h_j >= 0` & Putinar square-cone products (nlinarith!)
+    if hyps.len() >= 2 && hyps.len() <= 10 {
+        let poly_max_degree = |p: &Poly| -> u32 {
+            p.terms
+                .keys()
+                .map(|m| m.0.iter().map(|(_, e)| *e as u32).sum::<u32>())
+                .max()
+                .unwrap_or(0)
+        };
         let mut aug_hyps: Vec<Poly> = hyps.to_vec();
         for i in 0..hyps.len() {
             for j in i..hyps.len() {
-                aug_hyps.push(hyps[i].mul(&hyps[j]));
+                if poly_max_degree(&hyps[i]) + poly_max_degree(&hyps[j]) <= 4 {
+                    aug_hyps.push(hyps[i].mul(&hyps[j]));
+                }
+            }
+        }
+        // For degree-4 convex/contraction targets (e.g. DeltaNet `u*(2-u)*s^2`, Flow-Matching `t*(1-t)*(x0-x1)^2`),
+        // augment with Putinar square-multiplied products `h_i * h_j * q^2` where `q` is a single var or var diff!
+        let target_deg = poly_max_degree(target);
+        if target_deg >= 3 && aug_hyps.len() <= 48 {
+            let mut tvars: Vec<u16> = Vec::new();
+            for m in target.terms.keys() {
+                for &(v, _) in &m.0 {
+                    if !tvars.contains(&v) {
+                        tvars.push(v);
+                    }
+                }
+            }
+            let mut sq_factors: Vec<Poly> = Vec::new();
+            for &v in tvars.iter().take(4) {
+                let pv = Poly::var(v);
+                sq_factors.push(pv.mul(&pv));
+            }
+            for a in 0..tvars.len().min(3) {
+                for b in (a + 1)..tvars.len().min(3) {
+                    let diff = Poly::var(tvars[a]).sub(&Poly::var(tvars[b]));
+                    sq_factors.push(diff.mul(&diff));
+                }
+            }
+            let pair_start = hyps.len();
+            let pair_end = aug_hyps.len();
+            'putinar: for pi in pair_start..pair_end {
+                let prod_deg = poly_max_degree(&aug_hyps[pi]);
+                if prod_deg == 0 || prod_deg + 2 > target_deg {
+                    continue;
+                }
+                for sq in &sq_factors {
+                    let cand = aug_hyps[pi].mul(sq);
+                    if poly_max_degree(&cand) <= target_deg {
+                        aug_hyps.push(cand);
+                        if aug_hyps.len() >= 64 {
+                            break 'putinar;
+                        }
+                    }
+                }
             }
         }
         if let Some((weights, const_rem)) = solve_exact_farkas(target, &aug_hyps) {
@@ -377,7 +427,7 @@ pub fn prove_sos_or_farkas(target: &Poly, hyps: &[Poly]) -> SosProofResult {
                     proved: true,
                     cert: Some(cert),
                     receipt: Some(rec),
-                    method: "O2:nlinarith_hyp_products".into(),
+                    method: "O2:nlinarith_putinar_cone".into(),
                 };
             }
         }
@@ -466,32 +516,38 @@ fn solve_exact_farkas(target: &Poly, hyps: &[Poly]) -> Option<(Vec<BigRat>, BigR
         }
     }
 
-    // Set free variables to 0 (basic feasible solution) and read off pivot weights
+    // Set free variables to 0 (fast basic feasible solution) and read off pivot weights
     let mut weights = vec![BigRat::zero(); cols];
+    let mut all_nonneg = true;
     for &(pr, pc) in &pivot_cols {
         let w = mat[pr][cols].clone();
         if w.is_neg() {
-            return None;
+            all_nonneg = false;
+            break;
         }
         weights[pc] = w;
     }
 
-    // Check constant remainder `c0 = target(0) - sum w_i h_i(0) >= 0`
-    let mut c0 = target.terms.get(&Monomial::one()).cloned().unwrap_or_else(BigRat::zero);
-    for (i, h) in hyps.iter().enumerate() {
-        let hc = h.terms.get(&Monomial::one()).cloned().unwrap_or_else(BigRat::zero);
-        c0 = c0 - weights[i].clone() * hc;
+    if all_nonneg {
+        // Check constant remainder `c0 = target(0) - sum w_i h_i(0) >= 0`
+        let mut c0 = target.terms.get(&Monomial::one()).cloned().unwrap_or_else(BigRat::zero);
+        for (i, h) in hyps.iter().enumerate() {
+            let hc = h.terms.get(&Monomial::one()).cloned().unwrap_or_else(BigRat::zero);
+            c0 = c0 - weights[i].clone() * hc;
+        }
+        if c0.is_nonneg() {
+            return Some((weights, c0));
+        }
     }
-    if c0.is_nonneg() {
-        Some((weights, c0))
-    } else {
-        // Fallback when free variables exist (e.g., vacuity `x - 10 >= 0, 5 - x >= 0 |- -1 >= 0`):
-        // include `Monomial::one()` in the exact linear system so `sum w_i h_i == target` exactly (`c0 = 0`).
-        solve_exact_farkas_with_const(target, hyps)
-    }
+
+    // Fallback: exact `BigRat` Phase-1 Simplex (Bland's rule) for underdetermined Farkas systems
+    // `sum w_i h_i + c0 * 1 == target` with `w_i >= 0, c0 >= 0`!
+    solve_exact_farkas_simplex(target, hyps)
 }
 
-fn solve_exact_farkas_with_const(target: &Poly, hyps: &[Poly]) -> Option<(Vec<BigRat>, BigRat)> {
+/// Exact `BigRat` Phase-1 Simplex (Bland's anti-cycling rule) solving `sum w_i h_i + c0 == target`
+/// with `w_i >= 0, c0 >= 0` (no floating point; result is always verified by Layer-0 `check_sos_farkas`).
+fn solve_exact_farkas_simplex(target: &Poly, hyps: &[Poly]) -> Option<(Vec<BigRat>, BigRat)> {
     let mut mons: BTreeSet<Monomial> = BTreeSet::new();
     mons.insert(Monomial::one());
     for m in target.terms.keys() {
@@ -503,56 +559,121 @@ fn solve_exact_farkas_with_const(target: &Poly, hyps: &[Poly]) -> Option<(Vec<Bi
         }
     }
     let mon_list: Vec<Monomial> = mons.into_iter().collect();
-    let rows = mon_list.len();
-    let cols = hyps.len();
-    let mut mat: Vec<Vec<BigRat>> = Vec::with_capacity(rows);
-    for m in &mon_list {
-        let mut row = Vec::with_capacity(cols + 1);
-        for h in hyps {
-            row.push(h.terms.get(m).cloned().unwrap_or_else(BigRat::zero));
-        }
-        row.push(target.terms.get(m).cloned().unwrap_or_else(BigRat::zero));
-        mat.push(row);
+    let m = mon_list.len(); // number of equality constraints
+    let n_orig = hyps.len() + 1; // w_0..w_{k-1} plus slack c0 >= 0 on Monomial::one()
+    if m == 0 || m > 64 || n_orig > 72 {
+        return None;
     }
-    let mut pivot_cols = Vec::new();
-    let mut r = 0usize;
-    for c in 0..cols {
-        if r >= rows {
+    let total_vars = n_orig + m; // original vars + m artificial vars
+
+    // Tableau has `m + 1` rows (constraints 0..m, Phase-1 objective row m) and `total_vars + 1` cols (last = RHS).
+    // Objective: minimize sum(artificials) <=> maximize -sum(artificials).
+    let mut tab = vec![vec![BigRat::zero(); total_vars + 1]; m + 1];
+    let mut basis = vec![0usize; m];
+
+    for (r, mon) in mon_list.iter().enumerate() {
+        let rhs = target.terms.get(mon).cloned().unwrap_or_else(BigRat::zero);
+        let flip = rhs.is_neg();
+        for (c, h) in hyps.iter().enumerate() {
+            let mut v = h.terms.get(mon).cloned().unwrap_or_else(BigRat::zero);
+            if flip {
+                v = -v;
+            }
+            tab[r][c] = v;
+        }
+        // Column `hyps.len()` is `c0 >= 0` (coefficient 1 on Monomial::one())
+        if *mon == Monomial::one() {
+            tab[r][hyps.len()] = if flip { BigRat::from_i64(-1) } else { BigRat::one() };
+        }
+        // Artificial variable for row `r`
+        let art_col = n_orig + r;
+        tab[r][art_col] = BigRat::one();
+        tab[r][total_vars] = if flip { -rhs } else { rhs };
+        basis[r] = art_col;
+    }
+
+    // Initialize Phase-1 objective row: row[m] = -sum_{r=0..m-1} row[r] (eliminating basic artificials)
+    // Wait: we want reduced costs `c_j - c_B^T B^{-1} A_j`. For minimizing `sum(art)`,
+    // `z - sum(art) = 0`, eliminate basic artificials by adding `-row[r]` to objective row:
+    // Actually: let `obj` track `sum(art)` = `RHS_obj - sum_{nonbasic} coeff_j * x_j`,
+    // so initially `tab[m][j] = -sum_r tab[r][j]` for `j < n_orig`, `tab[m][art] = 0`, `tab[m][total_vars] = -sum_r rhs_r`.
+    // Then a variable `j` with `tab[m][j] < 0` reduces `sum(art)` when entering!
+    for r in 0..m {
+        for j in 0..n_orig {
+            tab[m][j] = tab[m][j].clone() - tab[r][j].clone();
+        }
+        tab[m][total_vars] = tab[m][total_vars].clone() - tab[r][total_vars].clone();
+    }
+
+    let max_pivots = 96;
+    for _ in 0..max_pivots {
+        // Bland's rule: pick smallest column index with strictly negative reduced cost `tab[m][j] < 0`
+        let entering = (0..total_vars).find(|&j| tab[m][j].is_neg());
+        let Some(enter_col) = entering else {
             break;
-        }
-        let Some(piv) = (r..rows).find(|&i| !mat[i][c].is_zero()) else {
-            continue;
         };
-        mat.swap(r, piv);
-        let pv = mat[r][c].clone();
-        for j in c..=cols {
-            mat[r][j] = (mat[r][j].clone() / pv.clone()).ok()?;
+
+        // Minimum ratio test (Bland tie-break: smallest basis index)
+        let mut leave_row: Option<usize> = None;
+        let mut best_ratio: Option<BigRat> = None;
+        for r in 0..m {
+            if tab[r][enter_col].is_pos() {
+                if let Ok(ratio) = tab[r][total_vars].clone() / tab[r][enter_col].clone() {
+                    let take = match &best_ratio {
+                        None => true,
+                        Some(br) => {
+                            ratio < *br
+                                || (ratio == *br && basis[r] < basis[leave_row.unwrap()])
+                        }
+                    };
+                    if take {
+                        best_ratio = Some(ratio);
+                        leave_row = Some(r);
+                    }
+                }
+            }
         }
-        for i in 0..rows {
-            if i == r || mat[i][c].is_zero() {
+        let Some(lr) = leave_row else {
+            return None;
+        };
+
+        // Pivot on (lr, enter_col)
+        let piv = tab[lr][enter_col].clone();
+        for j in 0..=total_vars {
+            tab[lr][j] = (tab[lr][j].clone() / piv.clone()).ok()?;
+        }
+        for i in 0..=m {
+            if i == lr || tab[i][enter_col].is_zero() {
                 continue;
             }
-            let factor = mat[i][c].clone();
-            for j in c..=cols {
-                let sub = factor.clone() * mat[r][j].clone();
-                mat[i][j] = mat[i][j].clone() - sub;
+            let factor = tab[i][enter_col].clone();
+            for j in 0..=total_vars {
+                let sub = factor.clone() * tab[lr][j].clone();
+                tab[i][j] = tab[i][j].clone() - sub;
             }
         }
-        pivot_cols.push((r, c));
-        r += 1;
+        basis[lr] = enter_col;
     }
-    for row in mat.iter().skip(r) {
-        if !row[cols].is_zero() {
+
+    // Feasible iff sum of artificial variables == 0 (`tab[m][total_vars] == 0`)
+    if !tab[m][total_vars].is_zero() {
+        return None;
+    }
+
+    let mut weights = vec![BigRat::zero(); hyps.len()];
+    let mut c0 = BigRat::zero();
+    for (r, &bcol) in basis.iter().enumerate() {
+        let val = tab[r][total_vars].clone();
+        if val.is_neg() {
+            return None;
+        }
+        if bcol < hyps.len() {
+            weights[bcol] = val;
+        } else if bcol == hyps.len() {
+            c0 = val;
+        } else if !val.is_zero() {
             return None;
         }
     }
-    let mut weights = vec![BigRat::zero(); cols];
-    for &(pr, pc) in &pivot_cols {
-        let w = mat[pr][cols].clone();
-        if w.is_neg() {
-            return None;
-        }
-        weights[pc] = w;
-    }
-    Some((weights, BigRat::zero()))
+    Some((weights, c0))
 }
