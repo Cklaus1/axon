@@ -3988,6 +3988,7 @@ export function initBlockbusterMaps(ctx) {
     const outerPillarMat = new THREE.MeshStandardMaterial({ color: 0x261e30, roughness: 0.92, metalness: 0.08 });
     const outerPillars = new THREE.InstancedMesh(outerPillarGeo, outerPillarMat, 120);
     outerPillars.name = 'SunkenCatacombs_OuterVaultPillars';
+    outerPillars.frustumCulled = false;
     const _opDummy = new THREE.Object3D();
     for (let i = 0; i < 120; i++) {
       const a = (i / 120) * Math.PI * 2 + (i % 3) * 0.04;
@@ -4000,6 +4001,21 @@ export function initBlockbusterMaps(ctx) {
     }
     outerPillars.instanceMatrix.needsUpdate = true;
     root.add(outerPillars);
+    const outerCapGeo = new THREE.BoxGeometry(5.2, 2.2, 2.4);
+    const outerCaps = new THREE.InstancedMesh(outerCapGeo, outerPillarMat, 120);
+    outerCaps.name = 'SunkenCatacombs_OuterVaultCapstones';
+    outerCaps.frustumCulled = false;
+    for (let i = 0; i < 120; i++) {
+      const a = (i / 120) * Math.PI * 2 + (i % 3) * 0.04;
+      const r = 230 + (i % 5) * 19;
+      _opDummy.position.set(Math.cos(a) * r, 16.5, Math.sin(a) * r);
+      _opDummy.rotation.set(0, a, 0);
+      _opDummy.scale.set(1.0, 1.0, 1.0);
+      _opDummy.updateMatrix();
+      outerCaps.setMatrixAt(i, _opDummy.matrix);
+    }
+    outerCaps.instanceMatrix.needsUpdate = true;
+    root.add(outerCaps);
   }
   else if (worldId === 'founders_campus') {
     playRadiusM = 680;
