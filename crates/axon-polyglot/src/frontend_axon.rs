@@ -44,6 +44,7 @@ enum Tok {
     Dot,
     DotDot,
     Arrow,
+    FatArrow,
     Eq,
     EqEq,
     Ne,
@@ -124,6 +125,18 @@ fn tokenize(src: &str) -> Result<Vec<Tok>> {
                 }
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
                     i += 1;
+                    let esc = match bytes[i] {
+                        b'n' => '\n',
+                        b't' => '\t',
+                        b'r' => '\r',
+                        b'0' => '\0',
+                        b'\\' => '\\',
+                        b'"' => '"',
+                        other => other as char,
+                    };
+                    s.push(esc);
+                    i += 1;
+                    continue;
                 }
                 s.push(bytes[i] as char);
                 i += 1;
@@ -201,6 +214,7 @@ fn tokenize(src: &str) -> Result<Vec<Tok>> {
         let two = match (b, next) {
             (b':', Some(b':')) => Some(Tok::ColonColon),
             (b'-', Some(b'>')) => Some(Tok::Arrow),
+            (b'=', Some(b'>')) => Some(Tok::FatArrow),
             (b'.', Some(b'.')) => Some(Tok::DotDot),
             (b'=', Some(b'=')) => Some(Tok::EqEq),
             (b'!', Some(b'=')) => Some(Tok::Ne),
@@ -291,6 +305,9 @@ struct AxonParser {
     pos: usize,
     struct_ids: std::collections::HashMap<String, u32>,
     struct_fields: std::collections::HashMap<String, Vec<(String, PolyType)>>,
+    /// Wave E1: unboxed C-like `enum Name { A, B, ... }` types & variant integer tags.
+    enum_names: std::collections::HashSet<String>,
+    enum_variants: std::collections::HashMap<String, i64>,
     sroa_locals: std::collections::HashMap<String, std::collections::HashMap<String, String>>,
     sroa_seq: usize,
     /// Wave B3: unboxed local `Option<T>` -> `(tag_var, val_var, inner_ty)`.
@@ -315,6 +332,8 @@ impl AxonParser {
             pos: 0,
             struct_ids: std::collections::HashMap::new(),
             struct_fields: std::collections::HashMap::new(),
+            enum_names: std::collections::HashSet::new(),
+            enum_variants: std::collections::HashMap::new(),
             sroa_locals: std::collections::HashMap::new(),
             sroa_seq: 0,
             option_locals: std::collections::HashMap::new(),
@@ -466,6 +485,8 @@ impl AxonParser {
                     } else {
                         PolyType::Struct(sid)
                     }
+                } else if self.enum_names.contains(other) {
+                    PolyType::I64
                 } else {
                     return Err(parse_err(format!("unknown type `{other}` in .ax")));
                 }
@@ -485,6 +506,10 @@ impl AxonParser {
                 Some(Tok::Ident(kw)) if kw == "type" => {
                     self.bump();
                     self.parse_type_def(&mut module)?;
+                }
+                Some(Tok::Ident(kw)) if kw == "enum" => {
+                    self.bump();
+                    self.parse_enum_def()?;
                 }
                 Some(Tok::Ident(kw)) if kw == "extern" => {
                     self.bump();
@@ -657,6 +682,36 @@ impl AxonParser {
         self.monomorphized_fns.push(func);
         self.bounds_reports.extend(sub.bounds_reports);
         Ok(mangled)
+    }
+
+    fn parse_enum_def(&mut self) -> Result<()> {
+        let ename = self.expect_ident()?;
+        self.expect(&Tok::LBrace)?;
+        let mut next_tag: i64 = 0;
+        while !matches!(self.peek(), Some(Tok::RBrace) | None) {
+            let vname = self.expect_ident()?;
+            let tag = if self.eat(&Tok::Eq) {
+                let neg = self.eat(&Tok::Minus);
+                match self.bump() {
+                    Some(Tok::Int(v)) => if neg { -v } else { v },
+                    other => {
+                        return Err(parse_err(format!(
+                            "expected integer discriminant in enum `{ename}::{vname}`, found {other:?}"
+                        )));
+                    }
+                }
+            } else {
+                next_tag
+            };
+            self.enum_variants.insert(format!("{ename}::{vname}"), tag);
+            next_tag = tag.saturating_add(1);
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        self.expect(&Tok::RBrace)?;
+        self.enum_names.insert(ename);
+        Ok(())
     }
 
     fn parse_type_def(&mut self, module: &mut PolyModule) -> Result<()> {
@@ -1214,6 +1269,39 @@ impl AxonParser {
                 Ok(())
             }
             Some(Tok::Ident(name)) => {
+                // Wave E1: `sys_write_str(fd, "utf8 literal")` inline PIC byte emitter
+                if name == "sys_write_str" && self.peek_at(1) == Some(&Tok::LParen) {
+                    self.bump(); // sys_write_str
+                    self.bump(); // (
+                    let fd_expr = self.parse_expr()?;
+                    self.expect(&Tok::Comma)?;
+                    let literal = match self.bump() {
+                        Some(Tok::Str(s)) => s,
+                        other => {
+                            return Err(parse_err(format!(
+                                "sys_write_str expects a string literal as 2nd arg, found {other:?}"
+                            )));
+                        }
+                    };
+                    self.expect(&Tok::RParen)?;
+                    let seq = self.sroa_seq;
+                    self.sroa_seq += 1;
+                    let fd_var = format!("__wstr_fd_{seq}");
+                    out.push(Stmt::VarDecl {
+                        name: fd_var.clone(),
+                        ty: Some(PolyType::I64),
+                        init: fd_expr,
+                    });
+                    for &byte in literal.as_bytes() {
+                        out.push(Stmt::ExprStmt {
+                            expr: Expr::Call {
+                                callee: "sys_write_fd".to_string(),
+                                args: vec![Expr::var(fd_var.clone()), Expr::int(byte as i64)],
+                            },
+                        });
+                    }
+                    return Ok(());
+                }
                 // Check for direct variable assignment / compound assignment first
                 match self.peek_at(1).cloned() {
                     Some(Tok::Question) => {
@@ -1768,6 +1856,84 @@ impl AxonParser {
             Some(Tok::Float(v)) => Ok(Expr::float(v)),
             Some(Tok::Ident(s)) if s == "true" => Ok(Expr::bool(true)),
             Some(Tok::Ident(s)) if s == "false" => Ok(Expr::bool(false)),
+            Some(Tok::Ident(s)) if s == "match" => {
+                let scrutinee = self.parse_expr()?;
+                self.expect(&Tok::LBrace)?;
+                let mut arms: Vec<(Option<i64>, Expr)> = Vec::new();
+                while !matches!(self.peek(), Some(Tok::RBrace) | None) {
+                    let pat = match self.peek().cloned() {
+                        Some(Tok::Ident(w)) if w == "_" => {
+                            self.bump();
+                            None
+                        }
+                        Some(Tok::Minus) => {
+                            self.bump();
+                            match self.bump() {
+                                Some(Tok::Int(v)) => Some(-v),
+                                other => {
+                                    return Err(parse_err(format!(
+                                        "expected integer after `-` in match pattern, found {other:?}"
+                                    )));
+                                }
+                            }
+                        }
+                        Some(Tok::Int(v)) => {
+                            self.bump();
+                            Some(v)
+                        }
+                        Some(Tok::Ident(ename)) => {
+                            self.bump();
+                            self.expect(&Tok::ColonColon)?;
+                            let vname = self.expect_ident()?;
+                            let key = format!("{ename}::{vname}");
+                            let tag = *self.enum_variants.get(&key).ok_or_else(|| {
+                                parse_err(format!("unknown enum variant `{key}` in match arm"))
+                            })?;
+                            Some(tag)
+                        }
+                        other => {
+                            return Err(parse_err(format!(
+                                "unsupported match pattern token {other:?} in .ax"
+                            )));
+                        }
+                    };
+                    self.expect(&Tok::FatArrow)?;
+                    let body = if self.eat(&Tok::LBrace) {
+                        let e = self.parse_expr()?;
+                        self.eat(&Tok::Semi);
+                        self.expect(&Tok::RBrace)?;
+                        e
+                    } else {
+                        self.parse_expr()?
+                    };
+                    arms.push((pat, body));
+                    let _ = self.eat(&Tok::Comma);
+                }
+                self.expect(&Tok::RBrace)?;
+                if arms.is_empty() {
+                    return Err(parse_err("empty match expression in .ax"));
+                }
+                let default_expr = if let Some(pos) = arms.iter().position(|(p, _)| p.is_none()) {
+                    arms.remove(pos).1
+                } else {
+                    arms.pop().unwrap().1
+                };
+                let mut acc = default_expr;
+                for (pat, arm_expr) in arms.into_iter().rev() {
+                    if let Some(tag) = pat {
+                        acc = Expr::Select {
+                            cond: Box::new(Expr::bin(
+                                BinOp::Eq,
+                                scrutinee.clone(),
+                                Expr::int(tag),
+                            )),
+                            then_expr: Box::new(arm_expr),
+                            else_expr: Box::new(acc),
+                        };
+                    }
+                }
+                Ok(acc)
+            }
             Some(Tok::Ident(s)) if s == "if" => {
                 let cond = self.parse_expr()?;
                 self.expect(&Tok::LBrace)?;
@@ -1798,8 +1964,16 @@ impl AxonParser {
                 Ok(e)
             }
             Some(Tok::Ident(name)) => {
+                // Wave E1: Enum variant literal `EnumName::Variant`
                 // Wave B3: turbofish monomorphized generic call `name::<Ty1, Ty2>(args...)`
                 if self.eat(&Tok::ColonColon) {
+                    if let Some(Tok::Ident(vname)) = self.peek().cloned() {
+                        let key = format!("{name}::{vname}");
+                        if let Some(&tag) = self.enum_variants.get(&key) {
+                            self.bump();
+                            return Ok(Expr::int(tag));
+                        }
+                    }
                     self.expect(&Tok::Lt)?;
                     let mut ty_names = Vec::new();
                     while !matches!(self.peek(), Some(Tok::Gt) | None) {
@@ -2746,5 +2920,83 @@ fn sys_ext_probe() -> i64 {
             "fn f() -> i64 { let r: Result<i64, i64> = Ok(1) r }"
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_wave_e1_enum_match_cli_argv_file_io_and_str() {
+        // 1. Test unboxed enum + match JIT execution
+        let enum_src = r#"
+enum Op { Add = 1, Sub = 2, Mul = 3 }
+
+@[verified]
+fn apply_op(op: Op, a: i64, b: i64) -> i64 {
+    match op {
+        Op::Add => a + b,
+        Op::Sub => a - b,
+        Op::Mul => a * b,
+        _ => 0,
+    }
+}
+
+fn test_enum() -> i64 {
+    apply_op(Op::Add, 10, 5) + apply_op(Op::Mul, 3, 9)
+}
+"#;
+        let em = parse_axon_to_poly_module("wave_e1_enum", enum_src).expect("parse enum");
+        let eart = compile_module_to_x86_64(&em).expect("compile enum");
+        let ejit = crate::native_x86_64::NativeJitModule::from_artifact(&eart).expect("jit");
+        unsafe {
+            let f: extern "C" fn() -> i64 = ejit.get_fn("test_enum").unwrap();
+            assert_eq!(f(), 15 + 27);
+        }
+
+        // 2. Test real standalone zero-glibc ELF64 binary with argc/argv + file I/O + sys_write_str!
+        let cli_src = r#"
+@[verified]
+fn main(argc: i64, argv: i64) -> i64 {
+    sys_write_str(1, "ARGS=")
+    sys_write_i64(argc)
+    if argc >= 2 {
+        sys_write_str(1, "ARG1=")
+        sys_write_argv(1, argv, 1)
+        sys_write_str(1, "\nB0=")
+        let b0 = sys_argv_byte(argv, 1, 0)
+        sys_write_byte(b0)
+        sys_write_str(1, "\nFILE=")
+        let fd = sys_open_argv_ro(argv, 1)
+        if fd >= 0 {
+            let mut ch = sys_read_fd_byte(fd)
+            while ch >= 0 {
+                sys_write_byte(ch)
+                ch = sys_read_fd_byte(fd)
+            }
+            sys_close(fd)
+        }
+    }
+    0
+}
+"#;
+        let cm = parse_axon_to_poly_module("wave_e1_cli", cli_src).expect("parse cli");
+        let cart = compile_module_to_x86_64(&cm).expect("compile cli");
+        let tmp = std::env::temp_dir().join(format!("axon_wave_e1_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let elf_path = tmp.join("cli_probe");
+        let data_path = tmp.join("hello.txt");
+        std::fs::write(&data_path, b"AXON_E1_FILE_OK\n").unwrap();
+        crate::native_elf64::write_static_elf64(&cart, "main", &elf_path, false)
+            .expect("write elf64");
+
+        let out = std::process::Command::new(&elf_path)
+            .arg(&data_path)
+            .output()
+            .expect("exec elf64");
+        assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("ARGS=2\n"), "stdout={stdout:?}");
+        assert!(stdout.contains(&format!("ARG1={}\n", data_path.display())), "stdout={stdout:?}");
+        assert!(stdout.contains("B0=/\n"), "stdout={stdout:?}");
+        assert!(stdout.contains("FILE=AXON_E1_FILE_OK\n"), "stdout={stdout:?}");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

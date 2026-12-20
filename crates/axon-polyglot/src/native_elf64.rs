@@ -46,6 +46,10 @@ fn emit_start_trampoline(
     print_i64_stdout: bool,
 ) -> (Vec<u8>, usize) {
     let mut asm = X86Asm::default();
+    // Wave E1: Pass Linux initial stack `(argc, argv)` in SysV64 `(rdi, rsi)` before
+    // aligning RSP; 0-arg `fn main() -> i64` safely ignores rdi/rsi.
+    asm.emit(&[0x48, 0x8B, 0x3C, 0x24]); // mov rdi, [rsp]      (argc)
+    asm.emit(&[0x48, 0x8D, 0x74, 0x24, 0x08]); // lea rsi, [rsp + 8]  (argv)
     // Ensure 16-byte stack alignment (`and rsp, -16`)
     asm.emit(&[0x48, 0x83, 0xE4, 0xF0]);
     // Placeholder `call rel32` to entry function
