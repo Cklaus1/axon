@@ -228,17 +228,21 @@ def _collect_sculpt_3d() -> dict[str, Any]:
 
 
 def _collect_rigging_mocap() -> dict[str, Any]:
+    hy_ckpt = Path("/var/lib/axon-forge/cache/models/tencent--HY-Motion-1.0/HY-Motion-1.0/latest.ckpt")
+    bvh_dir = Path("/var/lib/axon-forge/media/mocap_bank")
+    bvh_n = len(list(bvh_dir.rglob("*.bvh"))) if bvh_dir.is_dir() else 0
+    hy_status = "live_installed" if hy_ckpt.is_file() else "on_nas_queued"
     rows = [
-        {"rank": 1, "model": "ArchEvolve geom_3d_kinematic_attn (IsoScore 23.19)", "metric": "bone=0.128, grft=0.01", "speed": "66,103 m3d/s", "status": "evolved_operator"},
-        {"rank": 2, "model": "Rigged Hero GLBs (kael_hero / melete_guardian)", "metric": "skins=1, anims=5", "speed": "60 FPS WebGL", "status": "production"},
-        {"rank": 3, "model": "Procedural Kinematic Limb / Wheel-Steer Solver", "metric": "Fable 4.12 / Neon 6.34", "speed": "60 FPS WebGL", "status": "baseline_active"},
-        {"rank": 4, "model": "VAST-AI/UniRig + HY-Motion / RigMo (Queued)", "metric": "Universal auto-skin", "speed": "Blackwell GPU 1", "status": "on_nas_queued"},
+        {"rank": 1, "model": "tencent/HY-Motion-1.0 (1.0B + Lite) + Closed-Loop Mocap-RSI", "metric": f"6.03 GB NVMe, {bvh_n} real BVHs", "speed": "Blackwell GPU 1", "status": hy_status},
+        {"rank": 2, "model": "CereBuild Rig v2 + Character Forge (22-joint / Dragon / Mech)", "metric": "52 ARKit, DQS, 2-bone IK", "speed": "0.12ms 10k ECS", "status": "live_installed"},
+        {"rank": 3, "model": "ArchEvolve geom_3d_kinematic_attn (IsoScore 23.19)", "metric": "bone=0.128, grft=0.01", "speed": "66,103 m3d/s", "status": "evolved_operator"},
+        {"rank": 4, "model": "VAST-AI/UniRig + BEAT BVH Motion Matching (PoseSearchDB)", "metric": f"{bvh_n} indexed BVH clips", "speed": "60 FPS WebGL", "status": "live_installed"},
     ]
     return {
         "id": "rigging_mocap",
         "pillar": "generative_models",
         "title": "Auto-Rigging & Text-to-Mocap Motion",
-        "subtitle": "Skeletal skinning, combat/locomotion weight shift & bone-length fidelity",
+        "subtitle": "Skeletal skinning, HY-Motion-1.0 BVH synthesis, 52-channel ARKit & Motion Matching",
         "columns": ["rank", "model", "metric", "speed", "status"],
         "rows": rows,
         "submittable": False,
