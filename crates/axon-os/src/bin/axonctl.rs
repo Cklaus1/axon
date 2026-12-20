@@ -29,6 +29,7 @@ fn usage() {
            silicon repair <path_or_inline_src> [max_steps]\n\
            compile [--print-i64] <file.ax>\n\
            check <file.ax>\n\
+           gpu-lower [--target all|x86_64|gfx1151|sm_120] <file.ax>\n\
            hw probe\n\
            hw plan [--standalone]\n\
            desktop room create <name> [workspace_id] [isolation]\n\
@@ -430,6 +431,34 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
             Ok((
                 "axon.check".into(),
                 serde_json::json!({ "path": abs.to_string_lossy() }),
+            ))
+        }
+        "gpu-lower" => {
+            let mut target = "all".to_string();
+            let mut file_arg: Option<String> = None;
+            let mut idx = 1usize;
+            while idx < cmd.len() {
+                if cmd[idx] == "--target" {
+                    if idx + 1 >= cmd.len() {
+                        return Err("gpu-lower: --target requires all|x86_64|gfx1151|sm_120".into());
+                    }
+                    target = cmd[idx + 1].clone();
+                    idx += 2;
+                } else if file_arg.is_none() {
+                    file_arg = Some(cmd[idx].clone());
+                    idx += 1;
+                } else {
+                    return Err(format!("unexpected argument `{}` for gpu-lower", cmd[idx]));
+                }
+            }
+            let path = file_arg.ok_or("usage: gpu-lower [--target all|x86_64|gfx1151|sm_120] <file.ax>")?;
+            let abs = std::fs::canonicalize(&path).unwrap_or_else(|_| PathBuf::from(&path));
+            Ok((
+                "axon.gpu_lower".into(),
+                serde_json::json!({
+                    "path": abs.to_string_lossy(),
+                    "target": target,
+                }),
             ))
         }
         other => Err(format!("unknown command `{other}`")),

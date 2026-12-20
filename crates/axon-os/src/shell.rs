@@ -290,6 +290,8 @@ impl ShellState {
             self.eval_kvm(rest.trim(), t0)
         } else if let Some(rest) = expanded.strip_prefix("@ax") {
             self.eval_ax(rest.trim(), t0)
+        } else if let Some(rest) = expanded.strip_prefix("@gpu") {
+            self.eval_gpu(rest.trim(), t0)
         } else if let Some(rest) = expanded.strip_prefix('?') {
             self.eval_ai_assist(rest.trim(), t0)
         } else {
@@ -394,15 +396,89 @@ impl ShellState {
 
     fn eval_kvm(&self, cmd_str: &str, t0: Instant) -> ShellOutput {
         if cmd_str.is_empty() {
-            return err_out(2, "usage: @kvm <command>", t0);
+            return err_out(2, "usage: @kvm [--print-i64] <command|file.ax> [args...]", t0);
         }
+        // Wave E3: If first argument is a readable `.ax` file, compile it via `axon.compile_native`
+        // (zero-glibc static ELF64, SHA-256 cached) and execute directly inside Firecracker KVM!
+        let tokens: Vec<&str> = cmd_str.split_whitespace().collect();
+        let (print_i64, first_idx) = if tokens.first() == Some(&"--print-i64") {
+            (true, 1usize)
+        } else {
+            (false, 0usize)
+        };
+        let (program, args): (String, Vec<String>) = if let Some(tok) = tokens.get(first_idx) {
+            let candidate = {
+                let p = PathBuf::from(tok);
+                if p.is_absolute() { p } else { self.cwd.join(p) }
+            };
+            if tok.ends_with(".ax") && candidate.is_file() {
+                match self.call_axond(
+                    "axon.compile_native",
+                    serde_json::json!({
+                        "path": candidate.to_string_lossy(),
+                        "print_i64": print_i64,
+                    }),
+                ) {
+                    Ok(resp) if resp.ok => {
+                        let Some(bp) = resp
+                            .result
+                            .as_ref()
+                            .and_then(|v| v.get("binary_path"))
+                            .and_then(|v| v.as_str())
+                        else {
+                            return ShellOutput {
+                                exit_code: 1,
+                                stdout: String::new(),
+                                stderr: "@kvm .ax: axond returned no binary_path".into(),
+                                taint: TaintClass::UntrustedExternal,
+                                world_diff: None,
+                                ai_proposal: None,
+                                elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                            };
+                        };
+                        let rest_args: Vec<String> = tokens[first_idx + 1..]
+                            .iter()
+                            .map(|s| (*s).to_string())
+                            .collect();
+                        (bp.to_string(), rest_args)
+                    }
+                    Ok(resp) => {
+                        return ShellOutput {
+                            exit_code: 1,
+                            stdout: String::new(),
+                            stderr: resp.error.unwrap_or_else(|| "@kvm .ax compile failed".into()),
+                            taint: TaintClass::UntrustedExternal,
+                            world_diff: None,
+                            ai_proposal: None,
+                            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        };
+                    }
+                    Err(e) => {
+                        return ShellOutput {
+                            exit_code: 1,
+                            stdout: String::new(),
+                            stderr: e,
+                            taint: TaintClass::UntrustedExternal,
+                            world_diff: None,
+                            ai_proposal: None,
+                            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        };
+                    }
+                }
+            } else {
+                ("/bin/sh".to_string(), vec!["-c".to_string(), cmd_str.to_string()])
+            }
+        } else {
+            ("/bin/sh".to_string(), vec!["-c".to_string(), cmd_str.to_string()])
+        };
+
         match self.call_axond(
             "world.ephemeral_run",
             serde_json::json!({
                 "base_gen": 0,
                 "isolation": "microvm",
-                "program": "/bin/sh",
-                "args": ["-c", cmd_str],
+                "program": program,
+                "args": args,
             }),
         ) {
             Ok(resp) if resp.ok => {
@@ -565,6 +641,95 @@ impl ShellState {
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
             },
             Err(e) => err_out(1, &format!("@ax exec failed: {e}"), t0),
+        }
+    }
+
+    fn eval_gpu(&self, rest: &str, t0: Instant) -> ShellOutput {
+        let tokens: Vec<&str> = rest.split_whitespace().collect();
+        if tokens.is_empty() {
+            return err_out(
+                2,
+                "usage: @gpu [--target all|x86_64|gfx1151|sm_120] <file.ax>",
+                t0,
+            );
+        }
+        let mut target = "all";
+        let mut file_tok: Option<&str> = None;
+        let mut idx = 0usize;
+        while idx < tokens.len() {
+            if tokens[idx] == "--target" {
+                if idx + 1 >= tokens.len() {
+                    return err_out(2, "@gpu: --target requires all|x86_64|gfx1151|sm_120", t0);
+                }
+                target = tokens[idx + 1];
+                idx += 2;
+            } else if file_tok.is_none() {
+                file_tok = Some(tokens[idx]);
+                idx += 1;
+            } else {
+                return err_out(2, &format!("@gpu: unexpected arg `{}`", tokens[idx]), t0);
+            }
+        }
+        let Some(ft) = file_tok else {
+            return err_out(
+                2,
+                "usage: @gpu [--target all|x86_64|gfx1151|sm_120] <file.ax>",
+                t0,
+            );
+        };
+        let abs_file = {
+            let p = PathBuf::from(ft);
+            if p.is_absolute() { p } else { self.cwd.join(p) }
+        };
+        if !abs_file.is_file() {
+            return err_out(1, &format!("@gpu: file not found `{}`", abs_file.display()), t0);
+        }
+
+        if self.socket_path.is_some() {
+            match self.call_axond(
+                "axon.gpu_lower",
+                serde_json::json!({
+                    "path": abs_file.to_string_lossy(),
+                    "target": target,
+                }),
+            ) {
+                Ok(resp) if resp.ok => ShellOutput {
+                    exit_code: 0,
+                    stdout: serde_json::to_string_pretty(&resp.result.unwrap_or_default())
+                        .unwrap_or_default(),
+                    stderr: String::new(),
+                    taint: TaintClass::Clean,
+                    world_diff: None,
+                    ai_proposal: None,
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                },
+                Ok(resp) => err_out(
+                    1,
+                    &resp.error.unwrap_or_else(|| "@gpu lower error".into()),
+                    t0,
+                ),
+                Err(e) => err_out(1, &format!("@gpu rpc error: {e}"), t0),
+            }
+        } else {
+            let Some(metal_bin) = crate::axond::locate_axon_metal_bin() else {
+                return err_out(1, "@gpu: axon-metal binary not found", t0);
+            };
+            match Command::new(&metal_bin)
+                .args(["gpu-lower", "--json", "--target", target])
+                .arg(&abs_file)
+                .output()
+            {
+                Ok(o) => ShellOutput {
+                    exit_code: o.status.code().unwrap_or(1),
+                    stdout: String::from_utf8_lossy(&o.stdout).to_string(),
+                    stderr: String::from_utf8_lossy(&o.stderr).to_string(),
+                    taint: TaintClass::Clean,
+                    world_diff: None,
+                    ai_proposal: None,
+                    elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                },
+                Err(e) => err_out(1, &format!("@gpu launch failed: {e}"), t0),
+            }
         }
     }
 
@@ -1135,6 +1300,51 @@ mod tests {
         let r2 = sh.eval_line("@ax --print-i64 calc.ax");
         assert_eq!(r2.exit_code, 0, "r2 stderr={}", r2.stderr);
         assert_eq!(r2.stdout.trim(), "42");
+
+        shutdown.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_e3_shell_at_gpu_tri_silicon() {
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_wave_e3_sh_{pid}"));
+        let _ = fs::remove_dir_all(&tmp);
+        let root = tmp.join("root");
+        let work = tmp.join("work");
+        let sock = tmp.join("axond.sock");
+        fs::create_dir_all(&work).unwrap();
+        let gpu_file = work.join("fma3.ax");
+        fs::write(
+            &gpu_file,
+            "@[gpu]\n@[verified]\n@[total]\nfn fma3_f64(out: &mut [f64], a: &[f64], b: &[f64], c: &[f64])\n    requires same_len { out.len() == a.len() && a.len() <= b.len() && a.len() <= c.len() }\n{\n    for i in 0..a.len() {\n        out[i] = a[i] * b[i] + c[i]\n    }\n}\n",
+        )
+        .unwrap();
+
+        let st = AxondState::new_for_root(&root, None).expect("state");
+        let state = Arc::new(Mutex::new(st));
+        let listener = bind_secure_socket(&sock).expect("bind");
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let srv_state = Arc::clone(&state);
+        let srv_stop = Arc::clone(&shutdown);
+        let srv = std::thread::spawn(move || {
+            run_server_loop_concurrent(&listener, srv_state, &srv_stop, None)
+        });
+
+        let mut sh = ShellState::new(work.clone());
+        sh.socket_path = Some(sock.clone());
+
+        let r1 = sh.eval_line("@gpu fma3.ax");
+        assert_eq!(r1.exit_code, 0, "r1 stderr={}", r1.stderr);
+        let j1: serde_json::Value = serde_json::from_str(&r1.stdout).expect("json r1");
+        assert_eq!(j1["cache_hit"], false);
+        assert_eq!(j1["receipt"]["schema"], "axon.metal.tri_silicon/1");
+
+        let r2 = sh.eval_line("@gpu fma3.ax");
+        assert_eq!(r2.exit_code, 0, "r2 stderr={}", r2.stderr);
+        let j2: serde_json::Value = serde_json::from_str(&r2.stdout).expect("json r2");
+        assert_eq!(j2["cache_hit"], true);
 
         shutdown.store(true, Ordering::SeqCst);
         let _ = srv.join();

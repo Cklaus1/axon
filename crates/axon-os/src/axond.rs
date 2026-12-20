@@ -284,6 +284,7 @@ impl AxondState {
             "rsi.optimize_axon" => self.rpc_rsi_optimize_axon(sid, &req.params),
             "axon.compile_native" => self.rpc_axon_compile_native(sid, &req.params),
             "axon.check" => self.rpc_axon_check(sid, &req.params),
+            "axon.gpu_lower" => self.rpc_axon_gpu_lower(sid, &req.params),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
     }
@@ -487,6 +488,105 @@ impl AxondState {
             "exit_code": out.status.code().unwrap_or(-1),
             "diag": diag,
             "stderr": stderr_s,
+        }))
+    }
+
+    /// `axon.gpu_lower` — Wave E3: Content-addressed tri-silicon `@[gpu]` lowering
+    /// (`x86_64` AVX-512F + AMD `gfx1151` RDNA3.5 + NVIDIA `sm_120` PTX 8.7) cached in
+    /// persistent SHA-256 `CompileArtifactCache` with zero external toolchains.
+    fn rpc_axon_gpu_lower(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let source = load_axon_source_param(params)?;
+        let target = params
+            .get("target")
+            .and_then(|v| v.as_str())
+            .unwrap_or("all");
+        if !matches!(target, "all" | "x86_64" | "gfx1151" | "sm_120") {
+            return Err(format!(
+                "invalid gpu_lower target `{target}` (expected all|x86_64|gfx1151|sm_120)"
+            ));
+        }
+
+        let src_for_closure = source.clone();
+        let target_owned = target.to_string();
+        let (entry_art, cache_hit) = self.compile_cache.get_or_insert_with(
+            &source,
+            "tri-silicon-gpu-lower",
+            target,
+            || {
+                let metal_bin = locate_axon_metal_bin().ok_or_else(|| {
+                    "axon-metal binary not found (set AXON_METAL_BIN or build target/release/axon-metal)"
+                        .to_string()
+                })?;
+                let seq = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0);
+                let tmp_src = std::env::temp_dir().join(format!(
+                    "axon_gpu_lower_{}_{}.ax",
+                    std::process::id(),
+                    seq
+                ));
+                std::fs::write(&tmp_src, src_for_closure.as_bytes())
+                    .map_err(|e| format!("write temp .ax: {e}"))?;
+
+                let out = std::process::Command::new(&metal_bin)
+                    .arg("gpu-lower")
+                    .arg("--json")
+                    .arg("--target")
+                    .arg(&target_owned)
+                    .arg(&tmp_src)
+                    .output();
+                let _ = std::fs::remove_file(&tmp_src);
+
+                let out = out.map_err(|e| format!("launch axon-metal gpu-lower: {e}"))?;
+                if !out.status.success() {
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    return Err(format!(
+                        "axon-metal gpu-lower failed (rc={:?}): {}",
+                        out.status.code(),
+                        stderr.trim()
+                    ));
+                }
+                let receipt: serde_json::Value = serde_json::from_slice(&out.stdout)
+                    .map_err(|e| format!("parse gpu-lower JSON receipt: {e}"))?;
+                let ext_empty = receipt
+                    .get("external_tools_invoked")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.is_empty())
+                    .unwrap_or(false);
+                if !ext_empty {
+                    return Err("tri-silicon gpu-lower violated zero-external-toolchain invariant".into());
+                }
+                let passed = receipt
+                    .get("passed")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !passed {
+                    return Err("tri-silicon gpu-lower verification failed".into());
+                }
+                Ok((true, receipt))
+            },
+        )?;
+
+        if !cache_hit {
+            if let Some(ref p) = self.cache_path {
+                let _ = self.compile_cache.save_atomic(p);
+            }
+        }
+
+        Ok(serde_json::json!({
+            "cache_hit": cache_hit,
+            "sha256": entry_art.key_sha256,
+            "target": target,
+            "compile_us": entry_art.compile_us,
+            "hits": entry_art.hits,
+            "verified": entry_art.verified,
+            "receipt": entry_art.payload_json,
         }))
     }
 
@@ -2979,6 +3079,76 @@ kernel bad_raw(x: ptr<global, f64> @kernarg(0), y: ptr<global, f64> @kernarg(8),
         assert!(appr.ok, "approve_diff failed: {:?}", appr.error);
         assert_eq!(appr.result.unwrap()["new_gen"], 1);
         assert_eq!(st.worlds.current_gen(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_e3_axon_gpu_lower_cached_tri_silicon() {
+        let pid = std::process::id();
+        let tmp = std::env::temp_dir().join(format!("axon_os_wave_e3_gpu_{pid}"));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("root");
+
+        let mut st = AxondState::new_for_root(&root, None).expect("state");
+        let sid = st.session_for_peer_uid(1000);
+
+        let src = r#"
+@[gpu]
+@[verified]
+@[total]
+fn fma3_f64(out: &mut [f64], a: &[f64], b: &[f64], c: &[f64])
+    requires same_len { out.len() == a.len() && a.len() <= b.len() && a.len() <= c.len() }
+{
+    for i in 0..a.len() {
+        out[i] = a[i] * b[i] + c[i]
+    }
+}
+"#;
+        let req1 = RpcRequest {
+            schema: AXOND_RPC_SCHEMA.to_string(),
+            id: 1,
+            method: "axon.gpu_lower".to_string(),
+            params: serde_json::json!({ "source": src, "target": "all" }),
+        };
+        let r1 = st.dispatch(&sid, &req1, 300);
+        assert!(r1.ok, "1st gpu_lower failed: {:?}", r1.error);
+        let b1 = r1.result.unwrap();
+        assert_eq!(b1["cache_hit"], false);
+        assert_eq!(b1["verified"], true);
+        assert_eq!(b1["receipt"]["schema"], "axon.metal.tri_silicon/1");
+        assert_eq!(b1["receipt"]["x86_64"]["passed"], true);
+        assert_eq!(b1["receipt"]["gfx1151"]["v1_v15_verified"], true);
+        assert_eq!(b1["receipt"]["sm_120"]["v1_v15_verified"], true);
+
+        // 2nd identical lowering hits SHA-256 CompileArtifactCache in < 5ms!
+        let t0 = std::time::Instant::now();
+        let req2 = RpcRequest {
+            schema: AXOND_RPC_SCHEMA.to_string(),
+            id: 2,
+            method: "axon.gpu_lower".to_string(),
+            params: serde_json::json!({ "source": src, "target": "all" }),
+        };
+        let r2 = st.dispatch(&sid, &req2, 301);
+        let hit_us = t0.elapsed().as_micros();
+        assert!(r2.ok);
+        let b2 = r2.result.unwrap();
+        assert_eq!(b2["cache_hit"], true);
+        assert_eq!(b2["sha256"], b1["sha256"]);
+        assert!(hit_us < 5000, "gpu_lower cache hit took {hit_us}us");
+
+        // Fail-closed on unsupported target
+        let r_bad = st.dispatch(
+            &sid,
+            &RpcRequest {
+                schema: AXOND_RPC_SCHEMA.to_string(),
+                id: 3,
+                method: "axon.gpu_lower".to_string(),
+                params: serde_json::json!({ "source": src, "target": "invalid_arch" }),
+            },
+            302,
+        );
+        assert!(!r_bad.ok);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
