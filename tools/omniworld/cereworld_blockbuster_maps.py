@@ -2020,8 +2020,8 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('nh_cyber_lowrise_block_3d.glb', -178, 0, -168, 18.0, 0.3, d2);
     mountGlb('mod_trim_cyber_overpass.glb', -140, 0, -172, 16.0, -0.25, d2);
     mountGlb('spinner9_flying_car.glb', -152, 4.5, -132, 2.1, 0.5, d2);
-    mountGlb('neon_harbor_market_stall.glb', -146, 0, -126, 4.6, -0.3, d2);
-    mountGlb('neon_harbor_market_stall.glb', -172, 0, -130, 4.8, 0.4, d2);
+    mountGlb('nh_street_kiosk_clutter_3d.glb', -146, 0, -126, 2.4, -0.3, d2);
+    mountGlb('neon_ramen_kiosk_3d.glb', -172, 0, -130, 5.2, 0.4, d2);
     // Wave 47B: Bespoke CereBuild v2.5 Titanium & Glass Bio-Clinic Pavilion in d1 & Dr. Sera's Undercity d2
     mountGlb('neon_cyber_clinic_3d.glb', -20, 0, -24, 9.5, 0.38, d1);
     mountGlb('neon_cyber_clinic_3d.glb', -162, 0, -142, 10.5, 0.22, d2);
@@ -2039,7 +2039,7 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('nh_street_kiosk_clutter_3d.glb', 13.5, 0, -8.5, 2.0, -0.4, d1);
     mountGlb('nh_street_kiosk_clutter_3d.glb', -14.5, 0, -18.0, 2.0, 0.2, d1);
     mountGlb('nh_street_kiosk_clutter_3d.glb', 14.5, 0, -18.0, 2.0, -0.2, d1);
-    mountGlb('neon_harbor_market_stall.glb', -138, 0, -128, 4.8, 0.35, d2);
+    mountGlb('nh_street_kiosk_clutter_3d.glb', -138, 0, -128, 2.4, 0.35, d2);
     mountGlb('neon_megatower_3d.glb', -210, 0, -230, 32.0, 0.6, root);
     mountGlb('neon_megatower_3d.glb', 210, 0, -230, 32.0, -0.6, root);
     // Wave 43B: 20 CereBuild v2.4 Art-Deco multi-material Cyberpunk Megatowers framing Neon Harbor skyline (replaces flat boxes!)
@@ -3877,18 +3877,18 @@ export function initBlockbusterMaps(ctx) {
     // Animated Fresnel Reflective Sunken Crypt Floodwater with glowing turquoise-amber caustics!
     const scWaterMat = _makeFresnelWaterMat(THREE, 0x08344a, 0x22d3ee, 0xff8c42, 0.86);
     fresnelWaterMats.push(scWaterMat);
-    const sunkenWater = new THREE.Mesh(new THREE.RingGeometry(17.5, 72, 48), scWaterMat);
+    const sunkenWater = new THREE.Mesh(new THREE.RingGeometry(25.0, 72, 48), scWaterMat);
     sunkenWater.rotation.x = -Math.PI / 2;
-    sunkenWater.position.set(0, 0.14, -14);
+    sunkenWater.position.set(0, 0.22, -14);
     root.add(sunkenWater);
     const pbrTexCobbleMoss = _loadPbr('pbr_detail_cobble_moss.jpg', 8, 8, true);
     const pbrNormCobbleMoss = _loadPbr('pbr_detail_cobble_moss_normal.jpg', 8, 8, false);
     const naveFloor = new THREE.Mesh(
-      new THREE.CircleGeometry(18.5, 48),
+      new THREE.CircleGeometry(26.0, 48),
       new THREE.MeshStandardMaterial({ color: 0x3b3545, map: pbrTexCobbleMoss, normalMap: pbrNormCobbleMoss, roughness: 0.72 })
     );
     naveFloor.rotation.x = -Math.PI / 2;
-    naveFloor.position.set(0, 0.17, -14);
+    naveFloor.position.set(0, 0.28, -14);
     naveFloor.receiveShadow = true;
     root.add(naveFloor);
     // Sculpted Gothic crypt shrines & ruined arches enclosing the hall
@@ -5223,7 +5223,11 @@ export function initBlockbusterMaps(ctx) {
     root.add(_wmRoot);
     diegeticSignCount += 2;
 
-    // Wave 34: removed bright yellow ground interaction circles (no debug rings on plaza floors)
+    // Wave 34 + Wave 59: Hide legacy bright yellow TorusGeometry ground waypoint ring across all worlds
+    setTimeout(() => hideLegacyObjects((o) => !!(
+      o && o.isMesh && o.geometry && o.geometry.type === 'TorusGeometry' &&
+      o.geometry.parameters && Math.abs(o.geometry.parameters.radius - 1.22) < 0.08
+    )), 600);
   }
 
   // 5) Procedural Set-Dressing Grammar: Warm Glowing Street Lampposts around plazas & Zone 2-3 perimeters
