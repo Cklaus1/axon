@@ -1736,7 +1736,7 @@ export function initBlockbusterMaps(ctx) {
       rg.name = 'SpeedwayRivalCar_' + r;
       root.add(rg);
       mountGlb('crimson_coupe_hero.glb', 0, 0, 0, 1.48, 0, rg, rivalColors[r]);
-      const baseU = r < 6 ? (0.048 + r * 0.0085) : (0.22 + (r - 6) * 0.115);
+      const baseU = r < 6 ? (0.095 + r * 0.0085) : (0.22 + (r - 6) * 0.115);
       rivals.push({ group: rg, u: baseU % 1, speed: 0.016 + (r % 4) * 0.0022, lane: (r % 2 === 0 ? -3.1 : 3.1) });
       animatedEntityCount++;
     }
@@ -5360,15 +5360,27 @@ export function initBlockbusterMaps(ctx) {
               s.scale.set(sc, sc, 1);
               fx.add(s);
             }
+            // 12 crisp thin glowing orange-gold directional undercarriage apex spark streaks
+            const carSparkGeo = new THREE.BoxGeometry(0.03, 0.03, 0.48);
+            const carSparkMat = new THREE.MeshBasicMaterial({ color: 0xfbbf24 });
+            for (let ki = 0; ki < 12; ki++) {
+              const angle = (ki / 12) * Math.PI * 2;
+              const sx = Math.sin(angle) * 0.8;
+              const sz = -1.9 - (ki % 3) * 0.3;
+              const streak = new THREE.Mesh(carSparkGeo, carSparkMat);
+              streak.position.set(sx, 0.14 + (ki % 4) * 0.08, sz);
+              streak.rotation.x = -0.2; streak.rotation.z = angle * 0.5;
+              fx.add(streak);
+            }
             car.add(fx);
           }
           if (fx) { fx.visible = stepIdx >= 1; fx.scale.setScalar(0.95 + stepIdx * 0.14); }
         }
       } else {
         const rig = G && G.playerRig;
-        const leans = [0.06, 0.22, 0.16, 0.10];
+        const leans = [0.24, 0.34, 0.14, -0.06];
         const yaws = [0.0, 0.22, -0.26, 0.18];
-        const bob = [0.0, 0.08, 0.48, 0.0];
+        const bob = [-0.14, 0.06, 0.56, 0.0];
         if (rig) {
           if (rig.userData.__burstY0 === undefined) rig.userData.__burstY0 = rig.position.y;
           if (rig.userData.__burstYaw0 === undefined) rig.userData.__burstYaw0 = rig.rotation.y;
@@ -5389,10 +5401,10 @@ export function initBlockbusterMaps(ctx) {
           rig.rotation.x = leans[stepIdx];
           rig.position.y = rig.userData.__burstY0 + bob[stepIdx];
           rig.rotation.y = rig.userData.__burstYaw0 + yaws[stepIdx];
-          // Wave 43B+45: Articulate actual skeletal leg/arm/spine bones (incl. ArmL/ArmR/LegL/LegR) into high-amplitude locomotion keyframes!
-          const legSwings = [-0.25, 0.65, -0.58, 0.42];
-          const armSwings = [0.22, -0.72, 0.68, -0.45];
-          const spineTwists = [-0.08, 0.22, -0.24, 0.14];
+          // Wave 43B+45+50: High-amplitude AAA action keyframes (crouch wind-up -> lunge -> mid-air strike apex -> guard recovery)
+          const legSwings = [-0.48, 0.88, -0.78, 0.36];
+          const armSwings = [-0.55, -0.95, 1.15, -0.35];
+          const spineTwists = [-0.26, 0.32, -0.38, 0.12];
           rig.traverse((b) => {
             if (!b || !b.rotation) return;
             const bn = String(b.name || '').toLowerCase();
@@ -5425,9 +5437,35 @@ export function initBlockbusterMaps(ctx) {
             spr.scale.set(sz, sz, 1);
             fx.add(spr);
           }
+          // 18 crisp directional spark streaks + shockwave ring (toggled strictly on strike apex & follow-through!)
+          const accentHex = worldId === 'neon_harbor' ? 0x22d3ee : (worldId === 'sunken_catacombs' ? 0x38bdf8 : 0xfbbf24);
+          const sparkGeo = new THREE.BoxGeometry(0.025, 0.025, 0.36);
+          const sparkMat = new THREE.MeshBasicMaterial({ color: accentHex });
+          for (let si = 0; si < 18; si++) {
+            const sa = (si / 18) * Math.PI * 2;
+            const pitch = 0.2 + (si % 3) * 0.15;
+            const streak = new THREE.Mesh(sparkGeo, sparkMat);
+            streak.position.set(Math.cos(sa) * 0.42, 0.35 + (si % 4) * 0.38, Math.sin(sa) * 0.42);
+            streak.rotation.y = sa; streak.rotation.x = pitch;
+            fx.add(streak);
+          }
+          const ring = new THREE.Mesh(
+            new THREE.RingGeometry(0.55, 0.92, 24),
+            new THREE.MeshBasicMaterial({ color: accentHex, transparent: true, opacity: 0.48, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, depthWrite: false })
+          );
+          ring.name = 'CereWorld_BurstShockRing';
+          ring.rotation.x = -Math.PI / 2;
+          ring.position.set(0, 0.12, 0);
+          ring.visible = false;
+          fx.add(ring);
           scene.add(fx);
         }
-        if (fx && rig) { fx.visible = stepIdx >= 1; fx.position.copy(rig.position); }
+        if (fx && rig) {
+          fx.visible = stepIdx >= 1;
+          fx.position.copy(rig.position);
+          const ringObj = fx.getObjectByName('CereWorld_BurstShockRing');
+          if (ringObj) ringObj.visible = (stepIdx === 2 || stepIdx === 3);
+        }
       }
       // Wave 48B: Advance patrolling NPCs, VAT crowds, spinners & banners with visible 2-3m stride + articulate nearby NPC gestures!
       const tStep = 3.0 + stepIdx * 1.15;
