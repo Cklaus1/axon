@@ -55,6 +55,21 @@ DEFAULT_FUSEN_MODEL = "claude-fusen-local"
 DEFAULT_LORA_SIDECAR_ENDPOINT = "http://127.0.0.1:18499/v1/chat/completions"
 DEFAULT_LORA_SIDECAR_MODEL = "axon-reviewer-lora"
 DEFAULT_CALIBRATION_REPORT_PATH = Path("/var/lib/axon-forge/telemetry/CALIBRATION_BENCH_REPORT.json")
+DEFAULT_PRM_HEADS_PATH = Path("/var/lib/axon-forge/telemetry/prm_calibrated_heads.json")
+
+
+def _score_calibrated_dual_review_prm(row: dict[str, Any], heads_path: Path = DEFAULT_PRM_HEADS_PATH) -> float | None:
+    """Score a dual-review receipt using the calibrated PRM weights from heads_path.
+    Returns None cleanly if the file is missing or invalid."""
+    try:
+        from calibrate_prm_heads import predict_dual_review_prm
+        heads = json.loads(heads_path.read_text(encoding="utf-8"))
+        if "dual_review_prm" not in heads:
+            return None
+        weights = heads["dual_review_prm"]["weights"]
+        return predict_dual_review_prm(weights, row)
+    except Exception:
+        return None
 FASTPATH_MIN_ACTIVE_SAMPLES = 100
 FASTPATH_MIN_ACTIVE_AUC = 0.72
 FASTPATH_MAX_ACTIVE_ECE = 0.12
@@ -1128,6 +1143,29 @@ def run_dual_review(
     raw_lv = str(local_res.get("verdict") or ndv.VERDICT_WARN)
     nv = str(neon_res.get("verdict") or ndv.VERDICT_WARN)
 
+    # --- Calibrated PRM (live path only) ---------------------------------------------------
+    calibrated_prm_prob: float | None = None
+    smallmodel_veto_suppressed_uncalibrated = False
+    if local_fn is None:
+        _prm_row: dict[str, Any] = {
+            "static_ok": bool(static_report.get("ok")),
+            "verify_ok": bool(verify_report and verify_report.get("ok")),
+            "local_raw_verdict": raw_lv,
+            "diff_bytes": len(diff_text.encode("utf-8", errors="replace")),
+            "large_diff_abstained": False,
+            "smallmodel_shadow": smallmodel_shadow or {},
+        }
+        calibrated_prm_prob = _score_calibrated_dual_review_prm(_prm_row)
+
+    # Determine whether the active smallmodel head is calibrated
+    smallmodel_uncalibrated = False
+    if isinstance(cal_report, dict):
+        av = cal_report.get("active_version_smallmodel_shadow")
+        if isinstance(av, dict):
+            auc = float(av.get("roc_auc") or 0.0)
+            ece = float(av.get("ece") if av.get("ece") is not None else 1.0)
+            smallmodel_uncalibrated = (auc < FASTPATH_MIN_ACTIVE_AUC) or (ece > FASTPATH_MAX_ACTIVE_ECE)
+
     smallmodel_veto_applied = False
     lv = raw_lv
     conf_raw = smallmodel_shadow.get("confidence") if isinstance(smallmodel_shadow, dict) else None
@@ -1146,8 +1184,18 @@ def run_dual_review(
         and math.isfinite(thresh_val)
         and conf_val >= thresh_val
     ):
-        lv = ndv.VERDICT_CHANGES_REQUESTED
-        smallmodel_veto_applied = True
+        # Suppress uncalibrated smallmodel veto when static+verify pass and calibrated PRM is confident
+        if (
+            smallmodel_uncalibrated
+            and bool(static_report.get("ok"))
+            and (verify_report is None or bool(verify_report.get("ok")))
+            and calibrated_prm_prob is not None
+            and calibrated_prm_prob >= 0.75
+        ):
+            smallmodel_veto_suppressed_uncalibrated = True
+        else:
+            lv = ndv.VERDICT_CHANGES_REQUESTED
+            smallmodel_veto_applied = True
 
     # Deterministic fail-closed floor: static blockers or verify failures override lv,
     # so a local APPROVE on a statically-broken or verify-failed diff can never
@@ -1216,6 +1264,8 @@ def run_dual_review(
         "false_approve": false_approve,
         "false_reject": false_reject,
         "distill_harvested": harvested,
+        "calibrated_prm_prob": calibrated_prm_prob,
+        "smallmodel_veto_suppressed_uncalibrated": smallmodel_veto_suppressed_uncalibrated,
         "final_verdict": final_verdict,
     }
     history_path.parent.mkdir(parents=True, exist_ok=True)
