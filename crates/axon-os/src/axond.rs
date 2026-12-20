@@ -350,6 +350,7 @@ impl AxondState {
             "pool.seal_weight" => self.rpc_pool_seal_weight(sid, &req.params),
             "pool.reserve_kv" => self.rpc_pool_reserve_kv(sid, &req.params),
             "registry.status" => self.rpc_registry_status(sid),
+            "appliance.plan" => self.rpc_appliance_plan(sid, &req.params),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
     }
@@ -2231,6 +2232,16 @@ impl AxondState {
     fn rpc_registry_status(&self, sid: &str) -> Result<serde_json::Value, String> {
         let _sess = self.require_active_session(sid)?;
         serde_json::to_value(&self.signed_registry.status()).map_err(|e| e.to_string())
+    }
+
+    fn rpc_appliance_plan(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let raw_platform = params.get("platform").and_then(|v| v.as_str()).unwrap_or("linux");
+        let bind_address = params.get("bind_address").and_then(|v| v.as_str()).unwrap_or("127.0.0.1");
+        let platform = crate::appliance::TargetPlatform::parse(raw_platform)?;
+        let kvm_available = std::path::Path::new("/dev/kvm").exists();
+        let plan = crate::appliance::build_appliance_plan(platform, bind_address, kvm_available)?;
+        serde_json::to_value(&plan).map_err(|e| e.to_string())
     }
     fn rpc_microvm_pool_warm(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         let _sess = self.require_active_session(sid)?;

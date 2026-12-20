@@ -686,6 +686,14 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
                 other => Err(format!("unknown ecosystem subcommand `{other}`")),
             }
         }
+        "appliance" => {
+            if cmd.len() < 2 || cmd[1] != "plan" {
+                return Err("usage: appliance plan [linux|wsl2|macos|windows|android_fold7] [bind_ip]".into());
+            }
+            let platform = cmd.get(2).cloned().unwrap_or_else(|| "linux".into());
+            let bind_address = cmd.get(3).cloned().unwrap_or_else(|| "127.0.0.1".into());
+            Ok(("appliance.plan".into(), serde_json::json!({ "platform": platform, "bind_address": bind_address })))
+        }
         other => Err(format!("unknown command `{other}`")),
     }
 }
