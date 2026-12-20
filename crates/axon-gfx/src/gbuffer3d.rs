@@ -1,10 +1,11 @@
 //! Spec 3 Phase 2: Axon-GFX-Metal Native `wgpu 22` 3D PBR + Multi-Target G-Buffer Renderer.
 //!
 //! Renders indexed 3D triangle meshes (`Vertex3D`: position, normal, color, uv2) headlessly
-//! into three synchronized offscreen GPU targets in a single render pass:
+//! into four synchronized offscreen GPU targets in a single render pass:
 //!   - Attachment 0 (`albedo_lit`): Dual-basis Day/Night GI lit PBR color (`Rgba8Unorm`)
 //!   - Attachment 1 (`world_normal`): Encoded world-space normals (`n * 0.5 + 0.5`, `Rgba8Unorm`)
-//!   - Attachment 2 (`linear_depth`): Normalized view-space depth & velocity hint (`Rgba8Unorm`)
+//!   - Attachment 2 (`depth_motion`): Normalized linear depth + screen-space motion vector (`Rgba8Unorm`)
+//!   - Attachment 3 (`material_id`): Semantic surface class id encoded from base color & upward normal
 //!   - Depth buffer (`Depth32Float`) for hardware Z-testing
 //!
 //! Zero external dependencies beyond `wgpu 22`, `bytemuck`, and `pollster`. Runs identically
@@ -465,6 +466,7 @@ pub struct GBufferFrame {
     pub albedo_rgba: Vec<u8>,
     pub normal_rgba: Vec<u8>,
     pub depth_motion_rgba: Vec<u8>,
+    pub material_id_rgba: Vec<u8>,
 }
 
 const GBUFFER_WGSL: &str = r#"
@@ -513,6 +515,7 @@ struct FsOut {
     @location(0) albedo_lit: vec4<f32>,
     @location(1) world_normal: vec4<f32>,
     @location(2) depth_motion: vec4<f32>,
+    @location(3) material_id: vec4<f32>,
 };
 
 @fragment
@@ -540,6 +543,24 @@ fn fs_main(in: VsOut) -> FsOut {
     out.albedo_lit = vec4<f32>(lit, 1.0);
     out.world_normal = vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0);
     out.depth_motion = vec4<f32>(lin_depth, mv.x, mv.y, 1.0);
+
+    // Semantic surface class id (Neural Sensory Engine): sky = black clear;
+    // otherwise classified from base color and upward-facing normal
+    let is_up = n.y > 0.15;
+    let id_sky = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    let id_stone = vec4<f32>(0.65, 0.65, 0.65, 1.0);
+    let id_water = vec4<f32>(0.10, 0.45, 0.95, 1.0);
+    let id_grass = vec4<f32>(0.15, 0.85, 0.20, 1.0);
+    let id_wood = vec4<f32>(0.90, 0.25, 0.15, 1.0);
+    let base = in.base_col;
+    let is_water = base.b > base.r * 1.25 && base.b > base.g * 1.05;
+    let is_grass = base.g > base.r * 1.15 && base.g > base.b * 1.05;
+    let is_wood = base.r > base.g * 1.35 && base.r > base.b * 1.35;
+    var id: vec4<f32> = id_stone;
+    if is_wood { id = id_wood; }
+    else if is_grass { id = id_grass; }
+    else if is_water { id = id_water; }
+    out.material_id = select(id_sky, id, is_up);
     return out;
 }
 "#;
@@ -633,7 +654,7 @@ impl GBufferRenderer3D {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: "fs_main",
-                targets: &[target.clone(), target.clone(), target],
+                targets: &[target.clone(), target.clone(), target.clone(), target],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
             primitive: wgpu::PrimitiveState {
@@ -683,6 +704,7 @@ impl GBufferRenderer3D {
         let tex_alb = make_color_tex("gbuf_albedo");
         let tex_nrm = make_color_tex("gbuf_normal");
         let tex_dep = make_color_tex("gbuf_depth_motion");
+        let tex_mat = make_color_tex("gbuf_material_id");
         let tex_z = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("gbuf_z"),
             size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
@@ -727,6 +749,7 @@ impl GBufferRenderer3D {
         let v_alb = tex_alb.create_view(&wgpu::TextureViewDescriptor::default());
         let v_nrm = tex_nrm.create_view(&wgpu::TextureViewDescriptor::default());
         let v_dep = tex_dep.create_view(&wgpu::TextureViewDescriptor::default());
+        let v_mat = tex_mat.create_view(&wgpu::TextureViewDescriptor::default());
         let v_z = tex_z.create_view(&wgpu::TextureViewDescriptor::default());
 
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -750,6 +773,11 @@ impl GBufferRenderer3D {
                         view: &v_dep,
                         resolve_target: None,
                         ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 1.0, g: 0.5, b: 0.5, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &v_mat,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }), store: wgpu::StoreOp::Store },
                     }),
                 ],
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
@@ -783,8 +811,9 @@ impl GBufferRenderer3D {
         let rb_alb = make_readback("rb_alb");
         let rb_nrm = make_readback("rb_nrm");
         let rb_dep = make_readback("rb_dep");
+        let rb_mat = make_readback("rb_mat");
 
-        for (tex, rb) in [(&tex_alb, &rb_alb), (&tex_nrm, &rb_nrm), (&tex_dep, &rb_dep)] {
+        for (tex, rb) in [(&tex_alb, &rb_alb), (&tex_nrm, &rb_nrm), (&tex_dep, &rb_dep), (&tex_mat, &rb_mat)] {
             enc.copy_texture_to_buffer(
                 wgpu::ImageCopyTexture { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                 wgpu::ImageCopyBuffer { buffer: rb, layout: wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(padded_bpr), rows_per_image: Some(height) } },
@@ -817,6 +846,7 @@ impl GBufferRenderer3D {
             albedo_rgba: read_buf(&rb_alb)?,
             normal_rgba: read_buf(&rb_nrm)?,
             depth_motion_rgba: read_buf(&rb_dep)?,
+            material_id_rgba: read_buf(&rb_mat)?,
         })
     }
 }
@@ -868,6 +898,13 @@ mod tests {
         assert!(f_day.depth_motion_rgba[center] < 80);
         // Zero camera motion -> motion vector packed at center (127..128)
         assert!((f_day.depth_motion_rgba[center + 1] as i32 - 128).abs() <= 2);
+        // 4th G-Buffer attachment: semantic material id (red lacquer quad -> wood_vermilion
+        // = (0.90, 0.25, 0.15, 1.0), quantized to u8: 230, 64, 38)
+        assert_eq!(f_day.material_id_rgba.len(), 64 * 64 * 4);
+        assert_eq!(f_day.material_id_rgba.len(), f_day.albedo_rgba.len());
+        assert!(f_day.material_id_rgba[center] >= 200);
+        assert_eq!(f_day.material_id_rgba[center + 1], 64);
+        assert_eq!(f_day.material_id_rgba[center + 2], 38);
     }
 
     #[test]
@@ -940,5 +977,6 @@ mod tests {
         assert_eq!(frame.albedo_rgba.len(), 640 * 360 * 4);
         assert!(!frame.normal_rgba.is_empty());
         assert!(!frame.depth_motion_rgba.is_empty());
+        assert_eq!(frame.material_id_rgba.len(), 640 * 360 * 4);
     }
 }
