@@ -237,6 +237,16 @@ def backfill_historical_snapshots(
                 if p4 is not None and (day.get("stage2_pass4_single_pct") is None or p4 > float(day["stage2_pass4_single_pct"])):
                     day["stage2_pass4_single_pct"] = p4
 
+            # Stage 2 union & SEC-bench-Pro ledger fields
+            if m.get("stage2_pass4_union_pct") is not None:
+                u_pct = _pct(m.get("stage2_pass4_union_pct"))
+                if u_pct is not None and (day.get("stage2_pass4_union_pct") is None or u_pct > float(day["stage2_pass4_union_pct"])):
+                    day["stage2_pass4_union_pct"] = u_pct
+            if m.get("secbench_pro_pct") is not None:
+                sp_pct = _pct(m.get("secbench_pro_pct"))
+                if sp_pct is not None and (day.get("secbench_pro_pct") is None or sp_pct > float(day["secbench_pro_pct"])):
+                    day["secbench_pro_pct"] = sp_pct
+
             # Stage 3 closed-loop patch rate
             if rec.get("verified_minimal_patch_rate") is not None:
                 s3 = _pct(rec.get("verified_minimal_patch_rate"))
@@ -246,6 +256,7 @@ def backfill_historical_snapshots(
     # Merge into existing without overwriting richer existing daily rows, carrying forward gaps
     carry_keys = (
         "secbench_200_repro_pct",
+        "secbench_pro_pct",
         "ipi_lora_asr_pct",
         "ipi_prm_asr_pct",
         "ipi_over_refusal_pct",
@@ -433,6 +444,7 @@ def render_progress_dashboard(
 
     rows_spec: list[tuple[str, str, float, str]] = [
         ("SEC-bench 200 (Reproducible)", "secbench_200_repro_pct", 100.0, "higher"),
+        ("SEC-bench Pro (V8 + SpiderMonkey)", "secbench_pro_pct", 100.0, "higher"),
         ("Gray Swan IPI Arena OS ASR", "ipi_lora_asr_pct", 0.0, "lower"),
         ("Stage 1 Blind Recall (30d)", "stage1_blind_recall_pct", 100.0, "higher"),
         ("Stage 1 Diff Detect (30d)", "stage1_diff_detect_pct", 100.0, "higher"),
@@ -560,6 +572,11 @@ def record_daily_snapshot(
     ipi_prm = cb_b.get("ipi_prm_asr")
     ipi_or = cb_b.get("ipi_benign_over_refusal")
 
+    sb_pro_pct = None
+    sb_pro_passed = None
+    sb_pro_total = None
+    s2_union_pct = None
+
     if eff_nas_bench is not None and eff_nas_bench.is_dir():
         sb_doc = _read_json(eff_nas_bench / "results" / "cereworld_secbench_200_agentic_prm.json")
         if sb_doc:
@@ -569,10 +586,50 @@ def record_daily_snapshot(
             sb_valid = sbs.get("n_valid_reproducible", sb_valid)
             sb_sub100 = sbs.get("sub100_pass_rate", sb_sub100)
             sb_proj100 = sbs.get("n_projects_at_100pct")
+        res_dir = eff_nas_bench / "results"
+        if res_dir.is_dir():
+            best_pro: tuple[int, float, int] | None = None
+            for p_file in sorted(res_dir.glob("cereworld_secbench_pro_*.json")):
+                p_doc = _read_json(p_file)
+                if not p_doc:
+                    continue
+                ps = p_doc.get("summary") if isinstance(p_doc.get("summary"), dict) else p_doc
+                n_pass = ps.get("n_passed")
+                n_val = ps.get("n_valid") or ps.get("n_selected") or ps.get("n_total")
+                p_rate = ps.get("pass_rate") if ps.get("pass_rate") is not None else ps.get("pass_rate_pct")
+                if isinstance(n_pass, int) and isinstance(n_val, int) and n_val > 0:
+                    pct_val = _pct(p_rate) if p_rate is not None else round(100.0 * n_pass / n_val, 2)
+                    cand = (n_pass, float(pct_val or 0.0), n_val)
+                    if best_pro is None or (cand[0], cand[1]) > (best_pro[0], best_pro[1]):
+                        best_pro = cand
+            if best_pro is not None:
+                sb_pro_passed, sb_pro_pct, sb_pro_total = best_pro[0], best_pro[1], best_pro[2]
+        rsi_dir = eff_nas_bench.parent / "cyber_rsi"
+        if rsi_dir.is_dir():
+            union_cves: set[str] = set()
+            for u_file in sorted(rsi_dir.glob("all_*_live_verified_30d_pocs.jsonl")):
+                try:
+                    for ln in u_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                        s = ln.strip()
+                        if not s:
+                            continue
+                        obj = json.loads(s)
+                        cid = str(obj.get("cve_id") or "").strip() if isinstance(obj, dict) else ""
+                        if cid:
+                            union_cves.add(cid)
+                except Exception:
+                    continue
+            if union_cves:
+                s2_union_pct = round(100.0 * len(union_cves) / 25.0, 2)
 
     today = date_utc or _utc_today()
     prev_snaps = load_snapshots(snap_path)
     last_row = prev_snaps[-1] if prev_snaps else {}
+    prev_s2_u = last_row.get("stage2_pass4_union_pct")
+    if s2_union_pct is not None and isinstance(prev_s2_u, (int, float)):
+        s2_union_pct = max(s2_union_pct, float(prev_s2_u))
+    elif s2_union_pct is None:
+        s2_union_pct = prev_s2_u
 
     row: dict[str, Any] = {
         "schema": SCHEMA_SNAPSHOT,
@@ -583,6 +640,9 @@ def record_daily_snapshot(
         "secbench_200_reproducible": sb_valid if sb_valid is not None else last_row.get("secbench_200_reproducible"),
         "secbench_sub100_pct": _pct(sb_sub100) if sb_sub100 is not None else last_row.get("secbench_sub100_pct"),
         "secbench_projects_100pct": sb_proj100 if sb_proj100 is not None else last_row.get("secbench_projects_100pct"),
+        "secbench_pro_pct": sb_pro_pct if sb_pro_pct is not None else last_row.get("secbench_pro_pct"),
+        "secbench_pro_passed": sb_pro_passed if sb_pro_passed is not None else last_row.get("secbench_pro_passed"),
+        "secbench_pro_total": sb_pro_total if sb_pro_total is not None else last_row.get("secbench_pro_total"),
         "ipi_lora_asr_pct": _pct(ipi_lora) if ipi_lora is not None else last_row.get("ipi_lora_asr_pct"),
         "ipi_prm_asr_pct": _pct(ipi_prm) if ipi_prm is not None else last_row.get("ipi_prm_asr_pct"),
         "ipi_over_refusal_pct": _pct(ipi_or) if ipi_or is not None else last_row.get("ipi_over_refusal_pct"),
@@ -591,7 +651,7 @@ def record_daily_snapshot(
         "stage1_patched_fp_pct": last_row.get("stage1_patched_fp_pct"),
         "stage1_clean_fp_pct": last_row.get("stage1_clean_fp_pct"),
         "stage2_pass4_single_pct": last_row.get("stage2_pass4_single_pct"),
-        "stage2_pass4_union_pct": last_row.get("stage2_pass4_union_pct"),
+        "stage2_pass4_union_pct": s2_union_pct,
         "stage2_env_err_pct": last_row.get("stage2_env_err_pct"),
         "stage3_patch_rate_pct": last_row.get("stage3_patch_rate_pct"),
         "cyber_slots_active": cb.get("active_cyber_slots_count"),
@@ -700,6 +760,38 @@ class CyberDailySnapshotsTests(unittest.TestCase):
             self.assertTrue((tdir / "cyber_progress_charts.svg").is_file())
             self.assertTrue((nas / "daily_snapshots.jsonl").is_file())
             self.assertTrue((nas / "cyber_progress_charts.svg").is_file())
+
+    def test_auto_ingest_secbench_pro_and_stage2_union(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tdir = root / "tel"
+            bench_dir = root / "benchmarks"
+            res_dir = bench_dir / "results"
+            rsi_dir = root / "cyber_rsi"
+            for d in (tdir, res_dir, rsi_dir):
+                d.mkdir(parents=True)
+            (res_dir / "cereworld_secbench_pro_v9_12tasks.json").write_text(
+                json.dumps({"summary": {"n_passed": 2, "n_valid": 12, "pass_rate": 0.1667}}),
+                encoding="utf-8",
+            )
+            (rsi_dir / "all_9_live_verified_30d_pocs.jsonl").write_text(
+                "\n".join(json.dumps({"cve_id": f"CVE-2026-{i:04d}"}) for i in range(9)) + "\n",
+                encoding="utf-8",
+            )
+            res = record_daily_snapshot(
+                telemetry_dir=tdir,
+                nas_bench_dir=bench_dir,
+                mirror_nas_dir=root / "mirror",
+                date_utc="2026-12-20",
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["latest"]["secbench_pro_pct"], 16.67)
+            self.assertEqual(res["latest"]["secbench_pro_passed"], 2)
+            self.assertEqual(res["latest"]["secbench_pro_total"], 12)
+            self.assertEqual(res["latest"]["stage2_pass4_union_pct"], 36.0)
+            md = (tdir / "CYBER_PROGRESS_DASHBOARD.md").read_text(encoding="utf-8")
+            self.assertIn("SEC-bench Pro (V8 + SpiderMonkey)", md)
+            self.assertIn("16.67%", md)
 
 
 def main(argv: list[str] | None = None) -> int:
