@@ -1334,13 +1334,23 @@ def compile_nine_arch_aqueduct_glb(out_glb: Path) -> dict[str, Any]:
         # Buttress ribs on front/back faces
         for sz in (-2.55, 2.55):
             b.add_beveled_box("Weathered_Limestone", (px, 8.0, sz), (1.4, 15.0, 0.7), bevel=0.08)
-    # 9 stepped corbelled stone arches bridging each pier
+    # 9 smooth curved Romanesque voussoir arches bridging each pier
     for ai in range(9):
         cx = -36.8 + ai * span
-        for side in (-1.0, 1.0):
-            b.add_beveled_box("Weathered_Limestone", (cx + side * 2.5, 17.8, 0.0), (2.2, 2.2, 4.6), bevel=0.08)
-            b.add_beveled_box("Weathered_Limestone", (cx + side * 1.4, 19.6, 0.0), (2.2, 1.8, 4.6), bevel=0.08)
-        b.add_beveled_box("Dark_Basalt_Trim", (cx, 20.8, 0.0), (3.4, 1.4, 4.8), bevel=0.08)
+        r = 3.25
+        ang_start = 0.15
+        ang_end = math.pi - 0.15
+        n_vous = 9
+        for vi in range(n_vous):
+            t = vi / max(n_vous - 1, 1)
+            ang = ang_start + (ang_end - ang_start) * t
+            sx = cx + r * math.cos(ang)
+            sy = 16.5 + r * math.sin(ang)
+            mat = "Dark_Basalt_Trim" if vi == 4 else "Weathered_Limestone"
+            bw = 0.55 + 0.10 * (1.0 - abs(t - 0.5) * 2.0)
+            b.add_beveled_box(mat, (sx, sy, 0.0), (bw, 0.40, 0.35), bevel=0.04)
+        # Crown keystone accent
+        b.add_beveled_box("Dark_Basalt_Trim", (cx, 16.5 + r, 0.0), (0.70, 0.50, 0.40), bevel=0.04)
         b.add_beveled_box("Weathered_Limestone", (cx, 21.6, 0.0), (span, 1.2, 4.9), bevel=0.08)
     # Continuous water channel deck + stone parapets + flowing azure aqueduct ribbon
     b.add_beveled_box("Dark_Basalt_Trim", (0.0, 22.3, 0.0), (92.0, 0.9, 5.4), bevel=0.08)
@@ -1353,7 +1363,8 @@ def compile_nine_arch_aqueduct_glb(out_glb: Path) -> dict[str, Any]:
     b.add_beveled_box("Bronze_Gear", (gx, 24.4, 3.05), (2.2, 2.2, 0.35), bevel=0.06)
     b.add_beveled_box("Bronze_Gear", (gx, 24.4, 3.20), (0.35, 2.6, 0.35), bevel=0.04)
     b.add_beveled_box("Bronze_Gear", (gx, 24.4, 3.20), (2.6, 0.35, 0.35), bevel=0.04)
-    b.add_beveled_box("Rift_Violet", (gx, 14.5, 2.75), (0.55, 16.5, 0.45), bevel=0.05)
+    b.add_cylinder("Bronze_Gear", (gx, 11.2, 2.65), 0.72, 0.72, 0.6, segs=16)
+    b.add_cylinder("Rift_Violet", (gx, 11.2, 2.95), 0.46, 0.46, 0.25, segs=16)
 
     mat_defs = {
         "Weathered_Limestone": {"name": "Weathered_Limestone", "pbrMetallicRoughness": {"baseColorFactor": [0.68, 0.63, 0.54, 1.0], "metallicFactor": 0.04, "roughnessFactor": 0.84}},
@@ -1581,11 +1592,110 @@ def compile_culinary_hearth_urn_glb(out_glb: Path) -> dict[str, Any]:
     return _export_builder_glb(b, mat_defs, out_glb, "culinary_hearth_urn", "CulinaryHearthUrn", t0)
 
 
+
+def compile_speedway_start_gantry_glb(out_glb: Path) -> dict[str, Any]:
+    """Zero-Blender CereBuild v2.7 Wide 22m Motorsport Start/Finish Steel Truss Gantry."""
+    t0 = time.perf_counter()
+    b = NativeMeshBuilder()
+    for x in (-10.5, 10.5):
+        b.add_beveled_box("Concrete_Base", (x, 0.15, 0.0), (1.6, 0.30, 1.6), bevel=0.06)
+        for dx, dz in ((-0.4, -0.4), (-0.4, 0.4), (0.4, -0.4), (0.4, 0.4)):
+            b.add_box("Brushed_Steel", (x + dx, 4.4, dz), (0.10, 8.8, 0.10))
+        for fy in (0.4, 2.2, 4.0, 5.8, 7.4):
+            for dz in (-0.4, 0.4):
+                b.add_box("Brushed_Steel", (x, fy, dz), (0.90, 0.08, 0.08))
+    b.add_box("Carbon_Fascia", (0.0, 8.4, 0.0), (22.0, 0.40, 0.60))
+    b.add_box("Brushed_Steel", (0.0, 7.0, 0.0), (21.0, 0.20, 0.30))
+    for i in range(5):
+        px = -9.0 + i * 4.5
+        b.add_box("LED_Signal_Red", (px, 7.4, 0.0), (0.30, 0.30, 0.30))
+    b.add_box("LED_Board_Amber", (0.0, 7.8, -0.60), (6.0, 0.80, 0.10))
+    b.add_box("Brushed_Steel", (11.6, 3.6, 0.0), (0.14, 7.2, 0.14))
+    b.add_box("Tinted_Glass", (12.2, 4.6, 0.0), (1.8, 2.4, 2.0))
+    b.add_box("Concrete_Base", (12.2, 3.4, 0.0), (2.0, 0.20, 2.2))
+    mat_defs = {
+        "Brushed_Steel": {"name": "Brushed_Steel", "pbrMetallicRoughness": {"baseColorFactor": [0.72, 0.74, 0.78, 1.0], "metallicFactor": 0.85, "roughnessFactor": 0.32}},
+        "Carbon_Fascia": {"name": "Carbon_Fascia", "pbrMetallicRoughness": {"baseColorFactor": [0.10, 0.10, 0.12, 1.0], "metallicFactor": 0.30, "roughnessFactor": 0.55}},
+        "LED_Signal_Red": {"name": "LED_Signal_Red", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 0.12, 0.08, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.40}, "emissiveFactor": [1.0, 0.08, 0.04]},
+        "LED_Board_Amber": {"name": "LED_Board_Amber", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 0.78, 0.10, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.40}, "emissiveFactor": [1.0, 0.70, 0.06]},
+        "Tinted_Glass": {"name": "Tinted_Glass", "pbrMetallicRoughness": {"baseColorFactor": [0.18, 0.22, 0.30, 0.85], "metallicFactor": 0.10, "roughnessFactor": 0.10}, "alphaMode": "BLEND"},
+        "Concrete_Base": {"name": "Concrete_Base", "pbrMetallicRoughness": {"baseColorFactor": [0.50, 0.50, 0.50, 1.0], "metallicFactor": 0.02, "roughnessFactor": 0.82}},
+    }
+    return _export_builder_glb(b, mat_defs, out_glb, "speedway_start_gantry", "SpeedwayStartGantry", t0)
+
+
+def compile_catacombs_vault_canopy_glb(out_glb: Path) -> dict[str, Any]:
+    """Zero-Blender CereBuild v2.7 Gothic Ribbed Stone Barrel-Vault Catacomb Canopy."""
+    t0 = time.perf_counter()
+    b = NativeMeshBuilder()
+    n_ribs = 7
+    for ri in range(n_ribs):
+        z = -20.0 + ri * (40.0 / max(n_ribs - 1, 1))
+        for si in range(8):
+            t0s = si / 8.0
+            t1s = (si + 1) / 8.0
+            xa = -20.0 + t0s * 40.0
+            xb = -20.0 + t1s * 40.0
+            ya = 14.0 + 10.0 * math.sin(math.pi * t0s)
+            yb = 14.0 + 10.0 * math.sin(math.pi * t1s)
+            cx, cy = (xa + xb) / 2.0, (ya + yb) / 2.0
+            seg = math.hypot(xb - xa, yb - ya)
+            b.add_box("Mossy_Rib_Stone", (cx, cy, z), (max(seg / 2.0, 0.05), 0.25, 0.30))
+    for ci in range(6):
+        for cj in range(6):
+            cx = -18.0 + ci * 7.2
+            cz = -18.0 + cj * 7.2
+            t = (cx + 20.0) / 40.0
+            crown = 14.0 + 10.0 * math.sin(math.pi * max(0.0, min(1.0, t)))
+            b.add_box("Crypt_Basalt", (cx, crown - 0.20, cz), (1.2, 0.20, 1.2))
+    for bx, bz in ((-8.0, 0.0), (8.0, 0.0), (0.0, -8.0), (0.0, 8.0)):
+        t = (bx + 20.0) / 40.0
+        crown = 14.0 + 10.0 * math.sin(math.pi * max(0.0, min(1.0, t)))
+        b.add_box("Wrought_Iron", (bx, crown - 1.5, bz), (0.06, 3.0, 0.06))
+        b.add_box("Ember_Glow", (bx, crown - 3.2, bz), (0.40, 0.30, 0.40))
+    mat_defs = {
+        "Crypt_Basalt": {"name": "Crypt_Basalt", "pbrMetallicRoughness": {"baseColorFactor": [0.18, 0.18, 0.20, 1.0], "metallicFactor": 0.04, "roughnessFactor": 0.82}},
+        "Mossy_Rib_Stone": {"name": "Mossy_Rib_Stone", "pbrMetallicRoughness": {"baseColorFactor": [0.42, 0.48, 0.38, 1.0], "metallicFactor": 0.02, "roughnessFactor": 0.78}},
+        "Wrought_Iron": {"name": "Wrought_Iron", "pbrMetallicRoughness": {"baseColorFactor": [0.22, 0.20, 0.18, 1.0], "metallicFactor": 0.80, "roughnessFactor": 0.40}},
+        "Ember_Glow": {"name": "Ember_Glow", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 0.42, 0.10, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.60}, "emissiveFactor": [1.0, 0.38, 0.08]},
+    }
+    return _export_builder_glb(b, mat_defs, out_glb, "catacombs_vault_canopy", "CatacombsVaultCanopy", t0)
+
+
+def compile_taste_canal_barge_glb(out_glb: Path) -> dict[str, Any]:
+    """Zero-Blender CereBuild v2.7 Mediterranean Wooden Spice-Cargo Canal Barge."""
+    t0 = time.perf_counter()
+    b = NativeMeshBuilder()
+    for pi in range(8):
+        t = pi / 7.0
+        taper = 0.55 + 0.45 * math.sin(math.pi * t)
+        x = -4.75 + (pi + 0.5) * 9.5 / 8.0
+        b.add_box("Carved_Cedar", (x, 0.20, 0.0), (9.5 / 8.0, 0.40, 1.8 * taper))
+    for side in (-1, 1):
+        b.add_box("Carved_Cedar", (0.0, 0.80, side * 1.53), (9.1, 0.15, 0.15))
+    for si in range(4):
+        for lv in range(2):
+            b.add_box("Saffron_Sack", (-2.5 + si * 1.4, 0.55 + lv * 0.30, 0.0), (0.50, 0.28, 0.50))
+    b.add_box("Hammered_Copper", (4.0, 0.60, 0.0), (0.40, 0.50, 0.40))
+    b.add_box("Lantern_Glow", (4.0, 0.85, 0.0), (0.20, 0.20, 0.20))
+    for px, pz in ((-2.0, -1.2), (-2.0, 1.2), (2.0, -1.2), (2.0, 1.2)):
+        b.add_box("Carved_Cedar", (px, 1.20, pz), (0.08, 1.60, 0.08))
+    b.add_box("Crimson_Canopy", (0.0, 2.10, 0.0), (4.4, 0.10, 2.6))
+    mat_defs = {
+        "Carved_Cedar": {"name": "Carved_Cedar", "pbrMetallicRoughness": {"baseColorFactor": [0.52, 0.34, 0.18, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.74}},
+        "Saffron_Sack": {"name": "Saffron_Sack", "pbrMetallicRoughness": {"baseColorFactor": [0.90, 0.70, 0.18, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.82}},
+        "Hammered_Copper": {"name": "Hammered_Copper", "pbrMetallicRoughness": {"baseColorFactor": [0.82, 0.44, 0.24, 1.0], "metallicFactor": 0.92, "roughnessFactor": 0.34}},
+        "Lantern_Glow": {"name": "Lantern_Glow", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 0.82, 0.30, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.40}, "emissiveFactor": [1.0, 0.72, 0.18]},
+        "Crimson_Canopy": {"name": "Crimson_Canopy", "pbrMetallicRoughness": {"baseColorFactor": [0.72, 0.12, 0.14, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.78}},
+    }
+    return _export_builder_glb(b, mat_defs, out_glb, "taste_canal_barge", "TasteCanalBarge", t0)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="CereBuild Native Zero-Blender Geometry Compiler v2.5")
     ap.add_argument(
         "--asset",
-        choices=("world", "gt_supercar", "cyber_megatower", "nine_arch_aqueduct", "cyber_clinic_pavilion", "tech_demo_pavilion", "speedway_tunnel_portal", "speedway_lighthouse", "catacombs_cistern_wall", "culinary_hearth_urn"),
+        choices=("world", "gt_supercar", "cyber_megatower", "nine_arch_aqueduct", "cyber_clinic_pavilion", "tech_demo_pavilion", "speedway_tunnel_portal", "speedway_lighthouse", "catacombs_cistern_wall", "culinary_hearth_urn", "speedway_start_gantry", "catacombs_vault_canopy", "taste_canal_barge"),
         default="world",
     )
     ap.add_argument("--ir", type=Path, default=DEFAULT_IR)
@@ -1609,6 +1719,12 @@ def main() -> int:
         res = compile_catacombs_cistern_wall_glb(args.out_glb)
     elif args.asset == "culinary_hearth_urn":
         res = compile_culinary_hearth_urn_glb(args.out_glb)
+    elif args.asset == "speedway_start_gantry":
+        res = compile_speedway_start_gantry_glb(args.out_glb)
+    elif args.asset == "catacombs_vault_canopy":
+        res = compile_catacombs_vault_canopy_glb(args.out_glb)
+    elif args.asset == "taste_canal_barge":
+        res = compile_taste_canal_barge_glb(args.out_glb)
     else:
         ir = json.loads(args.ir.read_text(encoding="utf-8"))
         res = compile_world_ir_to_glb(ir, args.out_glb)
