@@ -450,6 +450,100 @@ unsafe impl Pod for Vertex3D {}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
+pub struct GaussianSplat3D {
+    pub center: [f32; 3],
+    pub radius: f32,
+    pub normal: [f32; 3],
+    pub opacity: f32,
+    pub color: [f32; 3],
+    pub _pad: f32,
+}
+// SAFETY: repr(C) packed float arrays/scalars with zero uninitialized padding bytes.
+unsafe impl Zeroable for GaussianSplat3D {}
+unsafe impl Pod for GaussianSplat3D {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct SplatVertex3D {
+    position: [f32; 3],
+    normal: [f32; 3],
+    color: [f32; 3],
+    uv_opacity: [f32; 3], // xy = local quad [-1, 1]^2, z = opacity
+}
+// SAFETY: repr(C) packed float arrays with zero padding bytes.
+unsafe impl Zeroable for SplatVertex3D {}
+unsafe impl Pod for SplatVertex3D {}
+
+pub fn sort_splats_back_to_front(splats: &[GaussianSplat3D], cam_pos: [f32; 3]) -> Vec<GaussianSplat3D> {
+    let mut out = splats.to_vec();
+    out.sort_by(|a, b| {
+        let da = (a.center[0] - cam_pos[0]).powi(2)
+            + (a.center[1] - cam_pos[1]).powi(2)
+            + (a.center[2] - cam_pos[2]).powi(2);
+        let db = (b.center[0] - cam_pos[0]).powi(2)
+            + (b.center[1] - cam_pos[1]).powi(2)
+            + (b.center[2] - cam_pos[2]).powi(2);
+        db.total_cmp(&da)
+    });
+    out
+}
+
+fn expand_splats_to_billboards(
+    splats: &[GaussianSplat3D],
+    cam_pos: [f32; 3],
+) -> (Vec<SplatVertex3D>, Vec<u32>) {
+    let sorted = sort_splats_back_to_front(splats, cam_pos);
+    let mut verts = Vec::with_capacity(sorted.len() * 4);
+    let mut indices = Vec::with_capacity(sorted.len() * 6);
+    for s in &sorted {
+        let r = s.radius.max(1e-4);
+        let vx = cam_pos[0] - s.center[0];
+        let vy = cam_pos[1] - s.center[1];
+        let vz = cam_pos[2] - s.center[2];
+        let vlen = (vx * vx + vy * vy + vz * vz).sqrt();
+        let fwd = if vlen > 1e-5 { [vx / vlen, vy / vlen, vz / vlen] } else { [0.0, 0.0, 1.0] };
+        let up_ref = if fwd[1].abs() > 0.95 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        // right = normalize(cross(up_ref, fwd))
+        let rx = up_ref[1] * fwd[2] - up_ref[2] * fwd[1];
+        let ry = up_ref[2] * fwd[0] - up_ref[0] * fwd[2];
+        let rz = up_ref[0] * fwd[1] - up_ref[1] * fwd[0];
+        let rlen = (rx * rx + ry * ry + rz * rz).sqrt().max(1e-5);
+        let right = [rx / rlen, ry / rlen, rz / rlen];
+        // up = cross(fwd, right)
+        let up = [
+            fwd[1] * right[2] - fwd[2] * right[1],
+            fwd[2] * right[0] - fwd[0] * right[2],
+            fwd[0] * right[1] - fwd[1] * right[0],
+        ];
+        let nlen = (s.normal[0] * s.normal[0] + s.normal[1] * s.normal[1] + s.normal[2] * s.normal[2]).sqrt();
+        let nrm = if nlen > 1e-5 {
+            [s.normal[0] / nlen, s.normal[1] / nlen, s.normal[2] / nlen]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let op = s.opacity.clamp(0.0, 1.0);
+        let base = verts.len() as u32;
+        let corners: [(f32, f32); 4] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        for (lx, ly) in corners {
+            let pos = [
+                s.center[0] + (right[0] * lx + up[0] * ly) * r,
+                s.center[1] + (right[1] * lx + up[1] * ly) * r,
+                s.center[2] + (right[2] * lx + up[2] * ly) * r,
+            ];
+            verts.push(SplatVertex3D {
+                position: pos,
+                normal: nrm,
+                color: s.color,
+                uv_opacity: [lx, ly, op],
+            });
+        }
+        indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    (verts, indices)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub struct FrameUniforms {
     pub view_proj: [[f32; 4]; 4],
     pub prev_view_proj: [[f32; 4]; 4],
@@ -565,10 +659,99 @@ fn fs_main(in: VsOut) -> FsOut {
 }
 "#;
 
+const SPLAT_GBUFFER_WGSL: &str = r#"
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
+    sun_dir_tod: vec4<f32>,
+    cam_pos_far: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u: Uniforms;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) nrm: vec3<f32>,
+    @location(2) col: vec3<f32>,
+    @location(3) uv_opacity: vec3<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_nrm: vec3<f32>,
+    @location(2) base_col: vec3<f32>,
+    @location(3) cur_clip: vec4<f32>,
+    @location(4) prev_clip: vec4<f32>,
+    @location(5) uv_opacity: vec3<f32>,
+};
+
+@vertex
+fn vs_main(v: VsIn) -> VsOut {
+    var out: VsOut;
+    let wp = vec4<f32>(v.pos, 1.0);
+    let cp = u.view_proj * wp;
+    let pp = u.prev_view_proj * wp;
+    out.clip_pos = cp;
+    out.world_pos = v.pos;
+    out.world_nrm = normalize(v.nrm);
+    out.base_col = v.col;
+    out.cur_clip = cp;
+    out.prev_clip = pp;
+    out.uv_opacity = v.uv_opacity;
+    return out;
+}
+
+struct FsOut {
+    @location(0) albedo_lit: vec4<f32>,
+    @location(1) world_normal: vec4<f32>,
+    @location(2) depth_motion: vec4<f32>,
+    @location(3) material_id: vec4<f32>,
+};
+
+@fragment
+fn fs_main(in: VsOut) -> FsOut {
+    let uv = in.uv_opacity.xy;
+    let opacity = clamp(in.uv_opacity.z, 0.0, 1.0);
+    let g = exp(-2.5 * dot(uv, uv)) * opacity;
+    if g < 0.08 {
+        discard;
+    }
+
+    var out: FsOut;
+    let n = normalize(in.world_nrm);
+    let sun = normalize(u.sun_dir_tod.xyz);
+    let night = clamp(u.sun_dir_tod.w, 0.0, 1.0);
+
+    // Dual-basis Day/Night dynamic relighting for 3DGS / 2DGS vista Gaussians
+    let ndotl = max(dot(n, sun), 0.0);
+    let hemi = clamp(n.y * 0.5 + 0.5, 0.14, 1.0);
+    let day_light = vec3<f32>(0.34, 0.42, 0.56) * hemi + vec3<f32>(1.08, 0.86, 0.58) * ndotl * 0.92;
+    let night_light = vec3<f32>(0.09, 0.07, 0.22) * hemi + vec3<f32>(0.42, 0.34, 0.72) * ndotl * 0.45;
+    let gi = mix(day_light, night_light, night);
+    let lit = clamp(in.base_col * gi * (0.78 + 0.22 * g), vec3<f32>(0.0), vec3<f32>(1.0));
+
+    let dist = length(in.world_pos - u.cam_pos_far.xyz);
+    let lin_depth = clamp(dist / max(u.cam_pos_far.w, 1.0), 0.0, 1.0);
+    let cur_ndc = in.cur_clip.xy / max(abs(in.cur_clip.w), 1e-4);
+    let prev_ndc = in.prev_clip.xy / max(abs(in.prev_clip.w), 1e-4);
+    let mv = clamp((cur_ndc - prev_ndc) * 0.5 + vec2<f32>(0.5, 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+
+    out.albedo_lit = vec4<f32>(lit, 1.0);
+    out.world_normal = vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0);
+    out.depth_motion = vec4<f32>(lin_depth, mv.x, mv.y, 1.0);
+    // Dedicated violet semantic class: `3dgs_vista`
+    out.material_id = vec4<f32>(0.55, 0.20, 0.90, 1.0);
+    return out;
+}
+"#;
+
 pub struct GBufferRenderer3D {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
+    splat_pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
 }
 
@@ -654,6 +837,52 @@ impl GBufferRenderer3D {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: "fs_main",
+                targets: &[target.clone(), target.clone(), target.clone(), target.clone()],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let splat_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gbuffer3d-splat-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(SPLAT_GBUFFER_WGSL.into()),
+        });
+        let splat_vbuf_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<SplatVertex3D>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 12, shader_location: 1, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 24, shader_location: 2, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 36, shader_location: 3, format: wgpu::VertexFormat::Float32x3 },
+            ],
+        };
+        let splat_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("gbuffer3d-splat-pipeline"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &splat_shader,
+                entry_point: "vs_main",
+                buffers: &[splat_vbuf_layout],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &splat_shader,
+                entry_point: "fs_main",
                 targets: &[target.clone(), target.clone(), target.clone(), target],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
@@ -674,7 +903,7 @@ impl GBufferRenderer3D {
             cache: None,
         });
 
-        Ok(Self { device, queue, pipeline, bgl })
+        Ok(Self { device, queue, pipeline, splat_pipeline, bgl })
     }
 
     pub fn render_mesh(
@@ -685,8 +914,25 @@ impl GBufferRenderer3D {
         indices: &[u32],
         uniforms: &FrameUniforms,
     ) -> Result<GBufferFrame, String> {
-        if width == 0 || height == 0 || vertices.is_empty() || indices.is_empty() {
+        if vertices.is_empty() || indices.is_empty() {
             return Err("invalid render_mesh dimensions or empty geometry".into());
+        }
+        self.render_hybrid_mesh_and_splats(width, height, vertices, indices, &[], uniforms)
+    }
+
+    pub fn render_hybrid_mesh_and_splats(
+        &self,
+        width: u32,
+        height: u32,
+        vertices: &[Vertex3D],
+        indices: &[u32],
+        splats: &[GaussianSplat3D],
+        uniforms: &FrameUniforms,
+    ) -> Result<GBufferFrame, String> {
+        let has_mesh = !vertices.is_empty() && !indices.is_empty();
+        let has_splats = !splats.is_empty();
+        if width == 0 || height == 0 || (!has_mesh && !has_splats) {
+            return Err("invalid render_hybrid_mesh_and_splats dimensions or empty geometry".into());
         }
 
         let make_color_tex = |label: &str| {
@@ -716,21 +962,47 @@ impl GBufferRenderer3D {
             view_formats: &[],
         });
 
-        let vbuf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("gbuf_vbuf"),
-            size: (std::mem::size_of_val(vertices)) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&vbuf, 0, bytemuck::cast_slice(vertices));
+        let mesh_bufs = if has_mesh {
+            let vbuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gbuf_vbuf"),
+                size: (std::mem::size_of_val(vertices)) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&vbuf, 0, bytemuck::cast_slice(vertices));
+            let ibuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gbuf_ibuf"),
+                size: (std::mem::size_of_val(indices)) as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&ibuf, 0, bytemuck::cast_slice(indices));
+            Some((vbuf, ibuf, indices.len() as u32))
+        } else {
+            None
+        };
 
-        let ibuf = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("gbuf_ibuf"),
-            size: (std::mem::size_of_val(indices)) as u64,
-            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.queue.write_buffer(&ibuf, 0, bytemuck::cast_slice(indices));
+        let splat_bufs = if has_splats {
+            let cam_pos = [uniforms.cam_pos_far[0], uniforms.cam_pos_far[1], uniforms.cam_pos_far[2]];
+            let (sverts, sidx) = expand_splats_to_billboards(splats, cam_pos);
+            let svbuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gbuf_splat_vbuf"),
+                size: (std::mem::size_of_val(sverts.as_slice())) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&svbuf, 0, bytemuck::cast_slice(&sverts));
+            let sibuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("gbuf_splat_ibuf"),
+                size: (std::mem::size_of_val(sidx.as_slice())) as u64,
+                usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&sibuf, 0, bytemuck::cast_slice(&sidx));
+            Some((svbuf, sibuf, sidx.len() as u32))
+        } else {
+            None
+        };
 
         let ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gbuf_ubuf"),
@@ -788,11 +1060,20 @@ impl GBufferRenderer3D {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            rp.set_pipeline(&self.pipeline);
-            rp.set_bind_group(0, &bg, &[]);
-            rp.set_vertex_buffer(0, vbuf.slice(..));
-            rp.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
-            rp.draw_indexed(0..indices.len() as u32, 0, 0..1);
+            if let Some((ref vbuf, ref ibuf, n_idx)) = mesh_bufs {
+                rp.set_pipeline(&self.pipeline);
+                rp.set_bind_group(0, &bg, &[]);
+                rp.set_vertex_buffer(0, vbuf.slice(..));
+                rp.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
+                rp.draw_indexed(0..n_idx, 0, 0..1);
+            }
+            if let Some((ref svbuf, ref sibuf, n_sidx)) = splat_bufs {
+                rp.set_pipeline(&self.splat_pipeline);
+                rp.set_bind_group(0, &bg, &[]);
+                rp.set_vertex_buffer(0, svbuf.slice(..));
+                rp.set_index_buffer(sibuf.slice(..), wgpu::IndexFormat::Uint32);
+                rp.draw_indexed(0..n_sidx, 0, 0..1);
+            }
         }
 
         let unpadded_bpr = width * 4;
@@ -978,5 +1259,87 @@ mod tests {
         assert!(!frame.normal_rgba.is_empty());
         assert!(!frame.depth_motion_rgba.is_empty());
         assert_eq!(frame.material_id_rgba.len(), 640 * 360 * 4);
+    }
+
+    #[test]
+    fn test_hybrid_mesh_and_gaussian_splats_gbuffer() {
+        let renderer = match GBufferRenderer3D::new() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("SKIP hybrid 3dgs test: {e}");
+                return;
+            }
+        };
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        // Foreground red lacquer quad covering center [-0.35..0.35] at z = 0.2
+        let verts = [
+            Vertex3D { position: [-0.35, -0.35, 0.2], normal: [0.0, 1.0, 0.0], color: [0.85, 0.15, 0.10], uv2: [0.0, 0.0] },
+            Vertex3D { position: [ 0.35, -0.35, 0.2], normal: [0.0, 1.0, 0.0], color: [0.85, 0.15, 0.10], uv2: [1.0, 0.0] },
+            Vertex3D { position: [ 0.35,  0.35, 0.2], normal: [0.0, 1.0, 0.0], color: [0.85, 0.15, 0.10], uv2: [1.0, 1.0] },
+            Vertex3D { position: [-0.35,  0.35, 0.2], normal: [0.0, 1.0, 0.0], color: [0.85, 0.15, 0.10], uv2: [0.0, 1.0] },
+        ];
+        let idx = [0u32, 1, 2, 0, 2, 3];
+        // Two 3DGS vista splats at z = 0.7: one behind foreground mesh (occluded) and one unoccluded at x = 0.65
+        let splats = [
+            GaussianSplat3D {
+                center: [0.0, 0.0, 0.7],
+                radius: 0.28,
+                normal: [0.0, 1.0, 0.0],
+                opacity: 0.95,
+                color: [0.35, 0.72, 0.45],
+                _pad: 0.0,
+            },
+            GaussianSplat3D {
+                center: [0.65, 0.0, 0.7],
+                radius: 0.24,
+                normal: [0.0, 1.0, 0.0],
+                opacity: 0.95,
+                color: [0.75, 0.80, 0.65],
+                _pad: 0.0,
+            },
+        ];
+        // Verify deterministic back-to-front sorting
+        let sorted = sort_splats_back_to_front(&splats, [0.0, 0.0, 2.0]);
+        assert_eq!(sorted.len(), 2);
+        assert!((sorted[0].center[0] - 0.65).abs() < 1e-5);
+
+        let u_day = FrameUniforms {
+            view_proj: identity,
+            prev_view_proj: identity,
+            sun_dir_tod: [0.0, 1.0, 0.0, 0.0],
+            cam_pos_far: [0.0, 0.0, 2.0, 10.0],
+        };
+        let u_night = FrameUniforms { sun_dir_tod: [0.0, 1.0, 0.0, 1.0], ..u_day };
+
+        let f_day = renderer.render_hybrid_mesh_and_splats(64, 64, &verts, &idx, &splats, &u_day).unwrap();
+        let f_night = renderer.render_hybrid_mesh_and_splats(64, 64, &verts, &idx, &splats, &u_night).unwrap();
+
+        // 1) Center pixel (x=0.0, y=0.0 -> px 32, py 32): foreground mesh occludes z=0.7 Gaussian!
+        let center = ((32 * 64) + 32) * 4;
+        assert!(f_day.material_id_rgba[center] >= 200, "center must be wood_vermilion, got {:?}", &f_day.material_id_rgba[center..center+4]);
+        assert!(f_day.material_id_rgba[center + 2] < 80, "center must NOT be 3dgs_vista");
+
+        // 2) Right unoccluded Gaussian splat (x=0.65, y=0.0 -> px ~53, py 32)
+        let gx = ((0.65f32 * 0.5 + 0.5) * 64.0) as usize;
+        let gpix = ((32 * 64) + gx) * 4;
+        // Dedicated 3dgs_vista semantic ID: (0.55, 0.20, 0.90) -> (~140, ~51, ~230)
+        assert!(f_day.material_id_rgba[gpix] >= 120, "3dgs_vista R >= 120, got {}", f_day.material_id_rgba[gpix]);
+        assert!(f_day.material_id_rgba[gpix + 2] >= 200, "3dgs_vista B >= 200, got {}", f_day.material_id_rgba[gpix + 2]);
+        // Valid 2DGS +Y normal encoded -> G >= 250
+        assert!(f_day.normal_rgba[gpix + 1] >= 250);
+        // Non-sky linear depth (< 250)
+        assert!(f_day.depth_motion_rgba[gpix] < 250);
+        // Dual-basis dynamic relighting on 3DGS splat: Day > Night!
+        assert!(
+            f_day.albedo_rgba[gpix] > f_night.albedo_rgba[gpix] + 30,
+            "3DGS splat must relight Day ({}) > Night ({})",
+            f_day.albedo_rgba[gpix],
+            f_night.albedo_rgba[gpix]
+        );
     }
 }
