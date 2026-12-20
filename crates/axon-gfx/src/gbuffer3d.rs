@@ -647,18 +647,22 @@ fn fs_main(in: VsOut) -> FsOut {
     let id_grass = vec4<f32>(0.15, 0.85, 0.20, 1.0);
     let id_wood = vec4<f32>(0.90, 0.25, 0.15, 1.0);
     let id_signage = vec4<f32>(0.98, 0.85, 0.12, 1.0);
+    let id_mirror_water = vec4<f32>(0.05, 0.72, 0.98, 1.0);
+    let id_glass = vec4<f32>(0.65, 0.95, 0.98, 1.0);
     let base = in.base_col;
     let is_water = base.b > base.r * 1.25 && base.b > base.g * 1.05;
+    let is_mirror_water = base.b > 0.85 && base.g > 0.65 && base.r < 0.25;
+    let is_glass = base.b > 0.85 && base.g > 0.85 && base.r > 0.55;
     let is_grass = base.g > base.r * 1.15 && base.g > base.b * 1.05;
     let is_wood = base.r > base.g * 1.35 && base.r > base.b * 1.35;
     let is_signage = base.r > 0.90 && base.g > 0.78 && base.b < 0.25;
     var id: vec4<f32> = id_stone;
     if is_wood { id = id_wood; }
     else if is_grass { id = id_grass; }
+    else if is_mirror_water { id = id_mirror_water; }
     else if is_water { id = id_water; }
-    // Vertical signage (taverns, street signs, banners) overrides up/water/grass
-    // classification: they are walls (n.y == 0) yet must emit `signage_text`.
-    out.material_id = select(select(id_sky, id, is_up), id_signage, is_signage);
+    // Priority: signage > glass (any orientation) > up-facing id (mirror_water before water).
+    out.material_id = select(select(select(id_sky, id, is_up), id_glass, is_glass), id_signage, is_signage);
     return out;
 }
 "#;
@@ -1136,6 +1140,55 @@ impl GBufferRenderer3D {
     }
 }
 
+/// Deterministic ACES filmic optics pass with specular preservation.
+/// Blends raw hardware speculars for mirror_water / transparent_glass
+/// material_id pixels, then applies ACES tone mapping (and optional CRT
+/// odd-row darkening) to the result. Alpha is preserved from sensory.
+pub fn apply_aces_optics_rgba(
+    sensory_rgba: &[u8],
+    raw_rgba: &[u8],
+    material_id_rgba: &[u8],
+    crt_scanlines: bool,
+    width: u32,
+    height: u32,
+) -> Result<Vec<u8>, String> {
+    if width == 0 || height == 0 {
+        return Err("apply_aces_optics_rgba: width and height must be > 0".to_string());
+    }
+    let pixel_count = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or("apply_aces_optics_rgba: dimensions overflow")?;
+    let byte_count = pixel_count
+        .checked_mul(4)
+        .ok_or("apply_aces_optics_rgba: dimensions overflow")?;
+    if sensory_rgba.len() < byte_count || raw_rgba.len() < byte_count || material_id_rgba.len() < byte_count {
+        return Err("apply_aces_optics_rgba: input buffers shorter than width*height*4".to_string());
+    }
+    let mut out = Vec::with_capacity(byte_count);
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let i = (y * width as usize + x) * 4;
+            let (mr, mg, mb) = (material_id_rgba[i], material_id_rgba[i + 1], material_id_rgba[i + 2]);
+            let is_mirror = mr <= 45 && mg >= 160 && mb >= 220;
+            let is_glass = mr >= 140 && mg >= 215 && mb >= 220;
+            let blend = if is_glass { 0.50 } else if is_mirror { 0.38 } else { 0.0 };
+            for c in 0..3 {
+                let s = sensory_rgba[i + c] as f32 / 255.0;
+                let r = raw_rgba[i + c] as f32 / 255.0;
+                let mut v = s * (1.0 - blend) + r * blend;
+                // ACES filmic (Narkowicz approximation)
+                v = (v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14);
+                if crt_scanlines && y % 2 == 1 {
+                    v *= 0.82;
+                }
+                out.push((v.clamp(0.0, 1.0) * 255.0).round() as u8);
+            }
+            out.push(sensory_rgba[i + 3]);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1486,5 +1539,49 @@ mod reprojection_tests {
         let res3 = reproject_sensory_rgb(w, h, &prev_rgb, &cur_raw, &cur_shift, None, 16).unwrap();
         assert!(res3.disoccluded[w as usize], "row 1 col 0 must be disoccluded (no horizontal wrap-around!)");
         assert!(!res3.disoccluded[w as usize + 4], "interior shifted pixel must reuse prev_sensory");
+    }
+}
+
+#[cfg(test)]
+mod glass_water_tests {
+    use super::*;
+    fn quad(normal: [f32; 3], color: [f32; 3]) -> ([Vertex3D; 4], [u32; 6]) {
+        let verts = [
+            Vertex3D { position: [-0.8, -0.8, 0.5], normal, color, uv2: [0.0, 0.0] },
+            Vertex3D { position: [ 0.8, -0.8, 0.5], normal, color, uv2: [1.0, 0.0] },
+            Vertex3D { position: [ 0.8,  0.8, 0.5], normal, color, uv2: [1.0, 1.0] },
+            Vertex3D { position: [-0.8,  0.8, 0.5], normal, color, uv2: [0.0, 1.0] },
+        ];
+        ([verts[0], verts[1], verts[2], verts[3]], [0, 1, 2, 0, 2, 3])
+    }
+    #[test]
+    fn test_glass_water_semantic_ids_and_aces_optics() {
+        // Pure ACES / validation / CRT checks (no GPU needed)
+        assert!(apply_aces_optics_rgba(&[], &[], &[], false, 0, 1).is_err());
+        assert!(apply_aces_optics_rgba(&[0; 4], &[0; 4], &[0; 4], false, 1, 1).is_ok());
+        // 2x2: sensory 128 grey, raw 255 white, material glass at (0,0), mirror at (1,0), stone elsewhere
+        let sensory = vec![128u8; 16]; let raw = vec![255u8; 16];
+        let mut mid = vec![166u8, 166, 166, 255, 166, 166, 166, 255, 166, 166, 166, 255, 166, 166, 166, 255];
+        mid[0..4].copy_from_slice(&[166, 242, 250, 255]); // glass
+        mid[4..8].copy_from_slice(&[13, 184, 250, 255]); // mirror_water
+        let out = apply_aces_optics_rgba(&sensory, &raw, &mid, false, 2, 2).unwrap();
+        // glass blends 50% raw -> brighter than stone pixel (ACES(0.5) vs ACES(128/255))
+        assert!(out[0] > out[8], "glass specular blend: {} vs {}", out[0], out[8]);
+        assert!(out[4] > out[8], "mirror specular blend");
+        // CRT: odd row (y=1) darker than even row for identical stone pixels
+        let out_crt = apply_aces_optics_rgba(&sensory, &raw, &mid, true, 2, 2).unwrap();
+        assert_eq!(out_crt[0], out[0], "CRT even row unchanged");
+        assert!(out_crt[8] < out[8], "CRT odd row darkening: {} vs {}", out_crt[8], out[8]);
+        // GPU semantic ids
+        let renderer = match GBufferRenderer3D::new() { Ok(r) => r, Err(e) => { eprintln!("SKIP: {e}"); return; } };
+        let identity = [[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0],[0.0,0.0,0.0,1.0]];
+        let u = FrameUniforms { view_proj: identity, prev_view_proj: identity, sun_dir_tod: [0.0,1.0,0.0,0.0], cam_pos_far: [0.0,0.0,2.0,10.0] };
+        let c = ((32*64)+32)*4;
+        let (v, i) = quad([0.0, 0.0, 1.0], [0.70, 0.92, 0.96]);
+        let f = renderer.render_mesh(64, 64, &v, &i, &u).unwrap();
+        assert!(f.material_id_rgba[c] >= 140 && f.material_id_rgba[c+1] >= 215 && f.material_id_rgba[c+2] >= 220, "glass id: {:?}", &f.material_id_rgba[c..c+4]);
+        let (v, i) = quad([0.0, 1.0, 0.0], [0.10, 0.78, 0.95]);
+        let f = renderer.render_mesh(64, 64, &v, &i, &u).unwrap();
+        assert!(f.material_id_rgba[c] <= 45 && f.material_id_rgba[c+1] >= 160 && f.material_id_rgba[c+2] >= 220, "mirror_water id: {:?}", &f.material_id_rgba[c..c+4]);
     }
 }
