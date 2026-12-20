@@ -39,6 +39,7 @@ DEFAULT_ENDPOINTS = (
 DEFAULT_POLICY_PATH = Path("/var/lib/axon-math/models/math_policy_router.json")
 DEFAULT_AMDB = Path("/var/lib/axon-math/amdb/axon-math.amdb")
 DEFAULT_NEURAL_TRACE = Path("/var/lib/axon-math/receipts/neural_proposer_trace.jsonl")
+DEFAULT_NEURAL_PROOF_CACHE = Path("/var/lib/axon-math/discoveries/minif2f_neural_proofs.json")
 
 FROZEN_BASELINES = (
     "axon_tools_perf_baseline.json",
@@ -165,6 +166,7 @@ def query_local_llm_for_cut_lemmas(
                 ],
                 "temperature": 0.2,
                 "max_tokens": 512,
+                "chat_template_kwargs": {"enable_thinking": False},
             }
         ).encode("utf-8")
         req = urllib.request.Request(
@@ -380,6 +382,10 @@ def _solve_one_neural_item(
                         "non_trivial": True,
                         "cert_digest": full_digest,
                         "witness": f"cut_chain={json.dumps(winning_chain)}",
+                        "cut_chain": winning_chain,
+                        "item_name": item["name"],
+                        "vars": item.get("vars", []),
+                        "hypotheses": list(item.get("hypotheses", [])),
                         "ts_et": ts_et,
                     },
                     "falsified_lemmas": falsified_lemmas,
@@ -453,6 +459,48 @@ def _solve_one_neural_item(
     }
 
 
+def record_verified_neural_proofs(
+    proved_records: list[dict[str, Any]],
+    cache_path: Path = DEFAULT_NEURAL_PROOF_CACHE,
+) -> int:
+    """Persist Layer-0 verified neural cut-chain proofs atomically for monotonic held-out eval re-verification."""
+    if not proved_records:
+        return 0
+    _guard_not_frozen(cache_path)
+    existing: dict[str, Any] = {}
+    if cache_path.exists():
+        try:
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except Exception:
+            existing = {}
+    added = 0
+    for pr in proved_records:
+        nm = str(pr.get("item_name") or str(pr.get("id", "")).removeprefix("neural_sym."))
+        chain = pr.get("cut_chain")
+        if not nm or not isinstance(chain, list) or not chain:
+            continue
+        existing[nm] = {
+            "name": nm,
+            "domain": pr.get("domain", "frontier_math"),
+            "vars": pr.get("vars", []),
+            "hypotheses": pr.get("hypotheses", []),
+            "goal": pr.get("statement", ""),
+            "cut_chain": [str(c) for c in chain],
+            "method": pr.get("method", ""),
+            "cert_digest": pr.get("cert_digest", ""),
+            "ts_et": pr.get("ts_et", ""),
+        }
+        added += 1
+    if added > 0:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(existing, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, cache_path)
+    return added
+
+
 def run_neural_symbolic_pass(
     unsolved_items: list[dict[str, Any]],
     amdb_path: Path = DEFAULT_AMDB,
@@ -460,10 +508,13 @@ def run_neural_symbolic_pass(
     max_queries: int = 4,
     cursor: int = 0,
     trace_log_path: Path | None = DEFAULT_NEURAL_TRACE,
+    proof_cache_path: Path | None = DEFAULT_NEURAL_PROOF_CACHE,
     proposer_fn: Any = None,
 ) -> dict[str, Any]:
     if trace_log_path is not None:
         _guard_not_frozen(trace_log_path)
+    if proof_cache_path is not None:
+        _guard_not_frozen(proof_cache_path)
     bin_path = find_axon_proof_bin()
     policy = load_policy_router(policy_path)
     ts_et = datetime.now(ET_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
@@ -526,6 +577,12 @@ def run_neural_symbolic_pass(
         except OSError:
             pass
 
+    if proof_cache_path is not None and proved_records:
+        try:
+            record_verified_neural_proofs(proved_records, proof_cache_path)
+        except OSError:
+            pass
+
     return {
         "schema": "axon.math.neural_symbolic_pass/3",
         "queried": len(batch),
@@ -580,6 +637,7 @@ def self_test() -> int:
 
     with tempfile.TemporaryDirectory() as td:
         trace_p = Path(td) / "trace.jsonl"
+        cache_p = Path(td) / "neural_cache.json"
         rep = run_neural_symbolic_pass(
             [hard_item, chain_item],
             amdb_path=Path(td) / "t.amdb",
@@ -587,6 +645,7 @@ def self_test() -> int:
             max_queries=2,
             cursor=0,
             trace_log_path=trace_p,
+            proof_cache_path=cache_p,
             proposer_fn=mock_proposer,
         )
         assert rep["wrong_acc"] == 0
@@ -594,6 +653,8 @@ def self_test() -> int:
         chain_rec = [r for r in rep["proved_records"] if r["id"] == "neural_sym.minif2f_two_cut_chain"]
         assert chain_rec and "chain=2" in chain_rec[0]["method"], f"expected chain=2 proof, got {chain_rec}"
         assert trace_p.exists() and len(trace_p.read_text(encoding="utf-8").strip().splitlines()) >= 2
+        cached = json.loads(cache_p.read_text(encoding="utf-8"))
+        assert "minif2f_two_cut_chain" in cached and len(cached["minif2f_two_cut_chain"]["cut_chain"]) == 2
         print(json.dumps({"self_test": "PASS", "report": rep}, indent=2))
     return 0
 

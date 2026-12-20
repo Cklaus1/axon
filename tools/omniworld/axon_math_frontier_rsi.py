@@ -44,6 +44,7 @@ SCHEMA = "axon.math.frontier_rsi_daemon/3"
 DEFAULT_AMDB = Path("/var/lib/axon-math/amdb/axon-math.amdb")
 DEFAULT_DISCOVERIES = Path("/var/lib/axon-math/discoveries/frontier_theorems.jsonl")
 DEFAULT_FRONTIER_HUNTER_OUT = Path("/var/lib/axon-math/discoveries/frontier_extremal_and_open.jsonl")
+DEFAULT_DREAMED_THEOREMS = Path("/var/lib/axon-math/discoveries/dreamed_theorems.jsonl")
 DEFAULT_EXPORTS_DIR = Path("/var/lib/axon-math/exports")
 DEFAULT_RECEIPT = Path("/var/lib/axon-forge/telemetry/AXON_MATH_FRONTIER_RSI_RECEIPT.json")
 DEFAULT_LOCAL_RECEIPT = Path("/var/lib/axon-math/receipts/LATEST_FRONTIER_RSI_RECEIPT.json")
@@ -121,6 +122,56 @@ def _discovery_dedup_key(rec: dict[str, Any]) -> str:
         # Canonical dedup by statement digest so seed-stamped U2 clones don't inflate yield!
         return f"synth_canon::{rec.get('domain', '')}::{rec.get('statement_sha256', '')}"
     return f"{rid}::{rec.get('cert_digest', '')}"
+
+
+def _load_open_dream_conjectures(dreamed_path: Path, max_items: int = 20) -> list[dict[str, Any]]:
+    """Load unresolved `OPEN_DREAM_CONJECTURE`s so the neural proposer closes the Dreamer -> Prover loop."""
+    if not dreamed_path.exists():
+        return []
+    proved_ids: set[str] = set()
+    proved_hashes: set[str] = set()
+    open_items: list[dict[str, Any]] = []
+    try:
+        for line in dreamed_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            kind = rec.get("kind")
+            if kind == "THEOREM_PROVED":
+                rid = str(rec.get("id", "")).removeprefix("neural_sym.")
+                if rid:
+                    proved_ids.add(rid)
+                sh = rec.get("statement_sha256")
+                if sh:
+                    proved_hashes.add(str(sh))
+            elif kind == "OPEN_DREAM_CONJECTURE" and rec.get("vars") and rec.get("statement"):
+                open_items.append(rec)
+    except OSError:
+        return []
+    out: list[dict[str, Any]] = []
+    seen_local: set[str] = set()
+    for rec in reversed(open_items):
+        rid = str(rec.get("id", ""))
+        sh = str(rec.get("statement_sha256", ""))
+        if not rid or rid in proved_ids or (sh and sh in proved_hashes) or rid in seen_local:
+            continue
+        seen_local.add(rid)
+        out.append(
+            {
+                "name": rid,
+                "domain": rec.get("domain", "frontier_math"),
+                "vars": rec.get("vars", []),
+                "hypotheses": rec.get("hypotheses", []),
+                "goal": rec.get("statement", ""),
+            }
+        )
+        if len(out) >= max_items:
+            break
+    return out
 
 
 def _load_seen_keys(jsonl_path: Path) -> set[str]:
@@ -1324,12 +1375,13 @@ def run_adaptive_daemon(
             if held_out_report
             else []
         )
-        # Interleave MiniF2F unsolved goals with rolling Lean-Workbook unsolved goals!
+        open_dream_unsolved = _load_open_dream_conjectures(DEFAULT_DREAMED_THEOREMS, max_items=16)
+        # Interleave MiniF2F unsolved goals, open dreamed conjectures, and rolling Lean-Workbook unsolved goals!
         combined_unsolved: list[dict[str, Any]] = []
         seen_names: set[str] = set()
-        max_len = max(len(minif2f_unsolved), len(ext_unsolved_pool))
+        max_len = max(len(minif2f_unsolved), len(open_dream_unsolved), len(ext_unsolved_pool))
         for k in range(max_len):
-            for pool in (minif2f_unsolved, ext_unsolved_pool):
+            for pool in (minif2f_unsolved, open_dream_unsolved, ext_unsolved_pool):
                 if k < len(pool):
                     nm = str(pool[k].get("name", ""))
                     if nm and nm not in seen_names:
@@ -1372,6 +1424,20 @@ def run_adaptive_daemon(
                                 )
                                 total_new_disc += 1
                                 total_new_real_disc += 1
+                            if str(pr.get("id", "")).startswith("neural_sym.dream."):
+                                try:
+                                    _guard_not_frozen(DEFAULT_DREAMED_THEOREMS)
+                                    DEFAULT_DREAMED_THEOREMS.parent.mkdir(parents=True, exist_ok=True)
+                                    with DEFAULT_DREAMED_THEOREMS.open("a", encoding="utf-8") as dr_fh:
+                                        dr_fh.write(
+                                            json.dumps(
+                                                {**pr, "dream_origin": "NEURAL_PROVED_OPEN_DREAM", "is_synthetic": False},
+                                                sort_keys=True,
+                                            )
+                                            + "\n"
+                                        )
+                                except OSError:
+                                    pass
                             sfh.write(
                                 json.dumps(
                                     {

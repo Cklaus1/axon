@@ -241,7 +241,7 @@ def sanitize_dream_candidate(raw: dict[str, Any], bridge: dict[str, Any], idx: i
         return None, "constant_only_trivial"
 
     raw_vars = raw.get("vars", [])
-    if not isinstance(raw_vars, list) or not (1 <= len(raw_vars) <= 5):
+    if not isinstance(raw_vars, list) or not (1 <= len(raw_vars) <= 6):
         return None, "invalid_var_count"
     clean_vars: list[list[str]] = []
     seen_v: set[str] = set()
@@ -259,15 +259,22 @@ def sanitize_dream_candidate(raw: dict[str, Any], bridge: dict[str, Any], idx: i
     raw_hyps = raw.get("hypotheses", [])
     if raw_hyps is None:
         raw_hyps = []
-    if not isinstance(raw_hyps, list) or len(raw_hyps) > 6:
+    if not isinstance(raw_hyps, list) or len(raw_hyps) > 8:
         return None, "invalid_hyps"
     clean_hyps: list[str] = []
+    chained_re = re.compile(r"^([^<>≤≥=]+?)\s*(<=|<|≤|>=|>|≥)\s*([^<>≤≥=]+?)\s*(<=|<|≤|>=|>|≥)\s*([^<>≤≥=]+)$")
     for h in raw_hyps:
         hs = str(h).strip()
         if not hs:
             continue
         if len(hs) > 160 or not _SAFE_PRED_RE.match(hs):
             return None, "invalid_hyp_syntax"
+        cm = chained_re.match(hs)
+        if cm:
+            lhs, op1, mid, op2, rhs = (g.strip() for g in cm.groups())
+            clean_hyps.append(f"{lhs} {op1} {mid}")
+            clean_hyps.append(f"{mid} {op2} {rhs}")
+            continue
         if not any(op in hs for op in ("==", "=", "<=", ">=", "<", ">", "!=")):
             return None, "hyp_missing_op"
         clean_hyps.append(hs)
@@ -319,6 +326,7 @@ def _call_llm_json(
                 ],
                 "temperature": 0.45,
                 "max_tokens": max_tokens,
+                "chat_template_kwargs": {"enable_thinking": False},
             }
         ).encode("utf-8")
         req = urllib.request.Request(
@@ -833,6 +841,20 @@ def run_math_dream_cycle(
 
 
 def self_test() -> int:
+    # Verify chained-inequality auto-splitting and 6-variable acceptance
+    br_stub = {"bridge_id": "b0", "domain_a": "gen_models", "domain_b": "compression"}
+    c_chain, r_chain = sanitize_dream_candidate(
+        {
+            "name": "chain_6var_check",
+            "vars": [["a", "real"], ["b", "real"], ["c", "real"], ["d", "real"], ["p", "real"], ["q", "real"]],
+            "hypotheses": ["0 < q < 1"],
+            "goal": "a^2 + b^2 + c^2 + d^2 + p^2 + q^2 >= 0",
+        },
+        br_stub,
+        0,
+    )
+    assert c_chain is not None and r_chain == "ok" and c_chain["hypotheses"] == ["0 < q", "q < 1"], (c_chain, r_chain)
+
     def mock_dreamer(_bridge: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
         return [
             {

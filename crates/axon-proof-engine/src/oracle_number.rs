@@ -699,12 +699,16 @@ pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
     let Some((nga, dga)) = ga.to_rat_poly(&var_idx) else { return fail };
     let Some((ngb, dgb)) = gb.to_rat_poly(&var_idx) else { return fail };
 
-    // Collect nonzero-known variables (`x != 0`, `x > 0`, `0 < x`, `PosReal`)
+    // Collect nonzero-known variables (`x != 0`, `x > 0`, `0 < x`, `PosReal`),
+    // strictly positive variables (`pos_vars`), and `< 1` variables (`lt1_vars`).
     let mut nonzero_vars: Vec<u16> = Vec::new();
+    let mut pos_vars: Vec<u16> = Vec::new();
+    let mut lt1_vars: Vec<u16> = Vec::new();
     for (v, d) in &conj.vars {
         if *d == VarDomain::PosReal {
             if let Some(&vid) = var_idx.get(v) {
                 nonzero_vars.push(vid);
+                pos_vars.push(vid);
             }
         }
     }
@@ -725,8 +729,6 @@ pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
         match h {
             MathPred::Ne(MathExpr::Var(v), MathExpr::IntLit(0))
             | MathPred::Ne(MathExpr::IntLit(0), MathExpr::Var(v))
-            | MathPred::Gt(MathExpr::Var(v), MathExpr::IntLit(0))
-            | MathPred::Lt(MathExpr::IntLit(0), MathExpr::Var(v))
             | MathPred::Lt(MathExpr::Var(v), MathExpr::IntLit(0))
             | MathPred::Gt(MathExpr::IntLit(0), MathExpr::Var(v)) => {
                 if let Some(&vid) = var_idx.get(v) {
@@ -735,12 +737,62 @@ pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
                     }
                 }
             }
+            MathPred::Gt(MathExpr::Var(v), MathExpr::IntLit(c)) if *c >= 0 => {
+                if let Some(&vid) = var_idx.get(v) {
+                    if !nonzero_vars.contains(&vid) {
+                        nonzero_vars.push(vid);
+                    }
+                    if !pos_vars.contains(&vid) {
+                        pos_vars.push(vid);
+                    }
+                }
+            }
+            MathPred::Lt(MathExpr::IntLit(c), MathExpr::Var(v)) if *c >= 0 => {
+                if let Some(&vid) = var_idx.get(v) {
+                    if !nonzero_vars.contains(&vid) {
+                        nonzero_vars.push(vid);
+                    }
+                    if !pos_vars.contains(&vid) {
+                        pos_vars.push(vid);
+                    }
+                }
+            }
+            MathPred::Ge(MathExpr::Var(v), MathExpr::IntLit(c)) if *c > 0 => {
+                if let Some(&vid) = var_idx.get(v) {
+                    if !nonzero_vars.contains(&vid) {
+                        nonzero_vars.push(vid);
+                    }
+                    if !pos_vars.contains(&vid) {
+                        pos_vars.push(vid);
+                    }
+                }
+            }
+            MathPred::Le(MathExpr::IntLit(c), MathExpr::Var(v)) if *c > 0 => {
+                if let Some(&vid) = var_idx.get(v) {
+                    if !nonzero_vars.contains(&vid) {
+                        nonzero_vars.push(vid);
+                    }
+                    if !pos_vars.contains(&vid) {
+                        pos_vars.push(vid);
+                    }
+                }
+            }
+            MathPred::Lt(MathExpr::Var(v), MathExpr::IntLit(1))
+            | MathPred::Gt(MathExpr::IntLit(1), MathExpr::Var(v)) => {
+                if let Some(&vid) = var_idx.get(v) {
+                    if !lt1_vars.contains(&vid) {
+                        lt1_vars.push(vid);
+                    }
+                }
+            }
             _ => {}
         }
     }
 
-    // Soundness check on goal denominators: must be non-zero constant OR product of known nonzero vars!
-    if !poly_is_known_nonzero(&dga, &nonzero_vars) || !poly_is_known_nonzero(&dgb, &nonzero_vars) {
+    // Soundness check on goal denominators: must be known strictly positive OR product of known nonzero vars!
+    if !poly_is_known_nonzero(&dga, &nonzero_vars, &pos_vars, &lt1_vars)
+        || !poly_is_known_nonzero(&dgb, &nonzero_vars, &pos_vars, &lt1_vars)
+    {
         return fail;
     }
 
@@ -994,7 +1046,91 @@ fn root_satisfies_single_var_hyps(vname: &str, root: &BigRat, hyps: &[MathPred])
     true
 }
 
-fn poly_is_known_nonzero(p: &Poly, nonzero_vars: &[u16]) -> bool {
+fn poly_is_known_pos(p: &Poly, pos_vars: &[u16], lt1_vars: &[u16]) -> bool {
+    if p.is_zero() {
+        return false;
+    }
+    // 1. Non-empty sum of strictly positive monomials over `pos_vars` (covers constants > 0, `x`, `m + a`, `x^2 + 1`, `x*y`)
+    let all_pos_terms = p
+        .terms
+        .iter()
+        .all(|(mon, c)| !c.is_neg() && !c.is_zero() && mon.0.iter().all(|(vid, _)| pos_vars.contains(vid)));
+    if all_pos_terms {
+        return true;
+    }
+    // 2. Check exact polynomial factorization by `(1 - v)` for `v in lt1_vars` (handles `1 - q`, `q*(1 - q)`, `c*(1-p)*(1-q)`)!
+    for &v in lt1_vars {
+        // Test if substituting `v := 1` kills `p`, and divide `p` by `(1 - v)` via exact univariate synthetic division on `v`!
+        let at_one = poly_substitute_var(p, v, &Poly::constant(BigRat::one()));
+        if at_one.is_zero() {
+            // Divide `p` by `(1 - v)` = `-(v - 1)`: exact quotient `q_poly` satisfies `p == (1 - v) * q_poly`
+            if let Some(q_poly) = poly_div_by_one_minus_var(p, v) {
+                if poly_is_known_pos(&q_poly, pos_vars, lt1_vars) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Exact polynomial division by `(1 - v)` when `p(v = 1) == 0`.
+fn poly_div_by_one_minus_var(p: &Poly, vid: u16) -> Option<Poly> {
+    // Group terms by monomial without `vid`: `p = sum_m c_{m, d} * m * v^d`.
+    let mut by_rest: BTreeMap<Monomial, BTreeMap<u32, BigRat>> = BTreeMap::new();
+    for (mon, c) in &p.terms {
+        let mut deg = 0u32;
+        let mut rest_v = Vec::new();
+        for &(v, e) in &mon.0 {
+            if v == vid {
+                deg = e as u32;
+            } else {
+                rest_v.push((v, e));
+            }
+        }
+        let entry = by_rest.entry(Monomial::canonical(rest_v)).or_default();
+        let cur = entry.entry(deg).or_insert_with(BigRat::zero);
+        *cur = cur.clone() + c.clone();
+    }
+
+    let mut quot = Poly::zero();
+    for (rest_m, deg_map) in by_rest {
+        let max_d = *deg_map.keys().max().unwrap_or(&0);
+        if max_d == 0 {
+            // Non-zero constant in `v` cannot be divisible by `(1 - v)`
+            let c0 = deg_map.get(&0).cloned().unwrap_or_else(BigRat::zero);
+            if !c0.is_zero() {
+                return None;
+            }
+            continue;
+        }
+        // Synthetic division by `(v - 1)` gives `p_m = (v - 1) * r`, so `p_m / (1 - v) = -r`!
+        let mut carry = BigRat::zero();
+        for d in (1..=max_d).rev() {
+            let cd = deg_map.get(&d).cloned().unwrap_or_else(BigRat::zero);
+            let q_coeff = cd + carry; // coeff of v^{d-1} in r = p_m / (v - 1)
+            carry = q_coeff.clone();
+            let neg_q = -q_coeff;
+            if !neg_q.is_zero() {
+                let mut m_terms = rest_m.0.clone();
+                if d - 1 > 0 {
+                    m_terms.push((vid, (d - 1) as u16));
+                }
+                quot = quot.add(&poly_single_term(Monomial::canonical(m_terms), neg_q));
+            }
+        }
+        let rem = deg_map.get(&0).cloned().unwrap_or_else(BigRat::zero) + carry;
+        if !rem.is_zero() {
+            return None;
+        }
+    }
+    Some(quot)
+}
+
+fn poly_is_known_nonzero(p: &Poly, nonzero_vars: &[u16], pos_vars: &[u16], lt1_vars: &[u16]) -> bool {
+    if poly_is_known_pos(p, pos_vars, lt1_vars) {
+        return true;
+    }
     if p.is_zero() || p.terms.len() != 1 {
         return false;
     }
@@ -1004,6 +1140,244 @@ fn poly_is_known_nonzero(p: &Poly, nonzero_vars: &[u16]) -> bool {
     }
     // Single monomial `c * x1^e1 * ... * xk^ek` is nonzero iff `c != 0` and all `xi` are known nonzero!
     mon.0.iter().all(|(vid, _)| nonzero_vars.contains(vid))
+}
+
+fn expr_has_div(e: &MathExpr) -> bool {
+    match e {
+        MathExpr::Div(_, _) => true,
+        MathExpr::Neg(a) | MathExpr::Abs(a) | MathExpr::Exp(a) | MathExpr::Ln(a) | MathExpr::Sqrt(a) | MathExpr::Pow(a, _) => expr_has_div(a),
+        MathExpr::Add(a, b) | MathExpr::Sub(a, b) | MathExpr::Mul(a, b) | MathExpr::Mod(a, b) | MathExpr::PowExpr(a, b) => expr_has_div(a) || expr_has_div(b),
+        _ => false,
+    }
+}
+
+/// `T12` Inequality Positive-Denominator Clearing:
+/// For rational inequalities `A/B >= C/D` or `A/B <= C/D`, if BOTH `B > 0` and `D > 0` are
+/// formally certified by `poly_is_known_pos`, returns the equivalent non-negative polynomial
+/// target `A*D - C*B` (for `Ge`) or `C*B - A*D` (for `Le`) for Layer-0 `C2` SOS/Farkas!
+pub fn clear_pos_denoms_ineq_target(conj: &Conjecture, var_idx: &BTreeMap<String, u16>) -> Option<Poly> {
+    let (ga, gb, is_ge) = match &conj.goal {
+        MathPred::Ge(a, b) => (a, b, true),
+        MathPred::Le(a, b) => (a, b, false),
+        _ => return None,
+    };
+    if !expr_has_div(ga) && !expr_has_div(gb) {
+        return None;
+    }
+    let (nga, dga) = ga.to_rat_poly(var_idx)?;
+    let (ngb, dgb) = gb.to_rat_poly(var_idx)?;
+
+    let mut pos_vars: Vec<u16> = Vec::new();
+    let mut lt1_vars: Vec<u16> = Vec::new();
+    for (v, d) in &conj.vars {
+        if *d == VarDomain::PosReal {
+            if let Some(&vid) = var_idx.get(v) {
+                pos_vars.push(vid);
+            }
+        }
+    }
+    let mut flat_hyps = Vec::new();
+    fn push_flat_pos(p: &MathPred, out: &mut Vec<MathPred>) {
+        match p {
+            MathPred::And(a, b) => {
+                push_flat_pos(a, out);
+                push_flat_pos(b, out);
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    for h in &conj.hypotheses {
+        push_flat_pos(h, &mut flat_hyps);
+    }
+    for h in &flat_hyps {
+        match h {
+            MathPred::Gt(MathExpr::Var(v), MathExpr::IntLit(c)) if *c >= 0 => {
+                if let Some(&vid) = var_idx.get(v) {
+                    if !pos_vars.contains(&vid) { pos_vars.push(vid); }
+                }
+            }
+            MathPred::Lt(MathExpr::IntLit(c), MathExpr::Var(v)) if *c >= 0 => {
+                if let Some(&vid) = var_idx.get(v) {
+                    if !pos_vars.contains(&vid) { pos_vars.push(vid); }
+                }
+            }
+            MathPred::Ge(MathExpr::Var(v), MathExpr::IntLit(c)) if *c > 0 => {
+                if let Some(&vid) = var_idx.get(v) {
+                    if !pos_vars.contains(&vid) { pos_vars.push(vid); }
+                }
+            }
+            MathPred::Le(MathExpr::IntLit(c), MathExpr::Var(v)) if *c > 0 => {
+                if let Some(&vid) = var_idx.get(v) {
+                    if !pos_vars.contains(&vid) { pos_vars.push(vid); }
+                }
+            }
+            MathPred::Lt(MathExpr::Var(v), MathExpr::IntLit(1))
+            | MathPred::Gt(MathExpr::IntLit(1), MathExpr::Var(v)) => {
+                if let Some(&vid) = var_idx.get(v) {
+                    if !lt1_vars.contains(&vid) { lt1_vars.push(vid); }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if !poly_is_known_pos(&dga, &pos_vars, &lt1_vars) || !poly_is_known_pos(&dgb, &pos_vars, &lt1_vars) {
+        return None;
+    }
+    if is_ge {
+        Some(nga.mul(&dgb).sub(&ngb.mul(&dga)))
+    } else {
+        Some(ngb.mul(&dga).sub(&nga.mul(&dgb)))
+    }
+}
+
+/// `O6g`: Exact Modular Congruence Ring Decider (`Z / mZ` exhaustive residue verification).
+///
+/// Proves `Nat`/`Int` goals of the form `lhs % m == c` or `lhs % m == rhs % m` (`2 <= m <= 256`)
+/// from modular congruence hypotheses `h_lhs % hm == h_rhs` (`m | hm`), enforcing:
+///   - `0 <= c < m` whenever a non-mod constant `c` appears as a mod target (zero mirage proofs!),
+///   - anti-vacuity (`sat_count >= 1`, `P-I11`),
+///   - fail-closed on any unsupported/non-domain extra hypotheses (`WrongAcc == 0`).
+pub fn prove_mod_congruence_ring(conj: &Conjecture) -> NumberProofResult {
+    let fail = NumberProofResult {
+        proved: false,
+        method: "O6g:mod_congruence_unsolved".into(),
+        steps_checked: 0,
+        witness: None,
+        receipt: None,
+    };
+
+    // Extract `(goal_lhs, goal_rhs, m)` from `Mod(lhs, m) == rhs`, `rhs == Mod(lhs, m)`, or `Mod(lhs, m) == Mod(rhs, m)`
+    let MathPred::Eq(ga, gb) = &conj.goal else {
+        return fail;
+    };
+    let (goal_lhs, goal_rhs, m): (&MathExpr, &MathExpr, i64) = match (ga, gb) {
+        (MathExpr::Mod(a, m1), MathExpr::Mod(b, m2)) => {
+            let (Some(v1), Some(v2)) = (eval_const_i64(m1), eval_const_i64(m2)) else { return fail };
+            if v1 != v2 || !(2..=256).contains(&v1) { return fail; }
+            (a.as_ref(), b.as_ref(), v1)
+        }
+        (MathExpr::Mod(a, m1), other) | (other, MathExpr::Mod(a, m1)) => {
+            let Some(mv) = eval_const_i64(m1) else { return fail };
+            if !(2..=256).contains(&mv) { return fail; }
+            // Non-mod side MUST be a constant in `[0, mv)` (e.g. rejects `n % 7 == 11` and `n % 5 == n`!)
+            let Some(c) = eval_const_i64(other) else { return fail };
+            if c < 0 || c >= mv { return fail; }
+            (a.as_ref(), other, mv)
+        }
+        _ => return fail,
+    };
+
+    // Flatten hypotheses and validate that every non-mod hyp is a harmless lower domain bound
+    let mut flat_hyps = Vec::new();
+    fn push_flat_m(p: &MathPred, out: &mut Vec<MathPred>) {
+        match p {
+            MathPred::And(a, b) => {
+                push_flat_m(a, out);
+                push_flat_m(b, out);
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    for h in &conj.hypotheses {
+        push_flat_m(h, &mut flat_hyps);
+    }
+
+    let mut mod_hyps: Vec<(&MathExpr, &MathExpr, i64)> = Vec::new();
+    for h in &flat_hyps {
+        match h {
+            MathPred::Eq(MathExpr::Mod(a, m1), MathExpr::Mod(b, m2)) => {
+                let (Some(v1), Some(v2)) = (eval_const_i64(m1), eval_const_i64(m2)) else { return fail };
+                if v1 != v2 || v1 < 2 || v1 % m != 0 { return fail; }
+                mod_hyps.push((a.as_ref(), b.as_ref(), v1));
+            }
+            MathPred::Eq(MathExpr::Mod(a, m1), other) | MathPred::Eq(other, MathExpr::Mod(a, m1)) => {
+                let Some(mv) = eval_const_i64(m1) else { return fail };
+                if mv < 2 || mv % m != 0 { return fail; }
+                if let Some(c) = eval_const_i64(other) {
+                    if c < 0 || c >= mv { return fail; }
+                } else {
+                    return fail;
+                }
+                mod_hyps.push((a.as_ref(), other, mv));
+            }
+            // Harmless lower-bound domain constraints on Z/N (every residue class mod m contains arbitrarily large integers)
+            MathPred::Ge(MathExpr::Var(_), MathExpr::IntLit(_))
+            | MathPred::Gt(MathExpr::Var(_), MathExpr::IntLit(_))
+            | MathPred::Le(MathExpr::IntLit(_), MathExpr::Var(_))
+            | MathPred::Lt(MathExpr::IntLit(_), MathExpr::Var(_)) => {}
+            _ => return fail,
+        }
+    }
+
+    // Gather all variables and enforce Nat/Int domain + bounded product space `m^k <= 4096`
+    let mut all_vars: Vec<String> = Vec::new();
+    goal_lhs.vars(&mut all_vars);
+    goal_rhs.vars(&mut all_vars);
+    for (hl, hr, _) in &mod_hyps {
+        hl.vars(&mut all_vars);
+        hr.vars(&mut all_vars);
+    }
+    all_vars.sort();
+    all_vars.dedup();
+    if all_vars.is_empty() || all_vars.len() > 3 {
+        return fail;
+    }
+    for v in &all_vars {
+        let dom = conj.vars.iter().find(|(n, _)| n == v).map(|(_, d)| *d);
+        if !matches!(dom, Some(VarDomain::Nat) | Some(VarDomain::Int)) {
+            return fail;
+        }
+    }
+
+    let mut total_tuples = 1usize;
+    for _ in 0..all_vars.len() {
+        total_tuples = total_tuples.saturating_mul(m as usize);
+        if total_tuples > 4096 {
+            return fail;
+        }
+    }
+
+    let mut sat_count = 0usize;
+    let mut env = BTreeMap::new();
+    for mut idx in 0..total_tuples {
+        for v in &all_vars {
+            let r = (idx % (m as usize)) as i64;
+            idx /= m as usize;
+            env.insert(v.clone(), r);
+        }
+        let mut hyps_ok = true;
+        for &(hl, hr, _) in &mod_hyps {
+            let (Some(lv), Some(rv)) = (eval_mod(hl, &env, m), eval_mod(hr, &env, m)) else {
+                return fail;
+            };
+            if lv != rv {
+                hyps_ok = false;
+                break;
+            }
+        }
+        if !hyps_ok {
+            continue;
+        }
+        sat_count += 1;
+        let (Some(gl), Some(gr)) = (eval_mod(goal_lhs, &env, m), eval_mod(goal_rhs, &env, m)) else {
+            return fail;
+        };
+        if gl != gr {
+            return fail;
+        }
+    }
+
+    if sat_count == 0 {
+        return fail; // Anti-vacuity P-I11!
+    }
+
+    make_o6_receipt(
+        conj,
+        &format!("O6g:ModCongruenceRing(mod {m})"),
+        total_tuples,
+        format!("modulus={m}, tuples_checked={total_tuples}, feasible_residues={sat_count}"),
+    )
 }
 
 /// If `p` is strictly linear in some variable `vid` with a non-zero CONSTANT coefficient `c`,

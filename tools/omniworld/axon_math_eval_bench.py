@@ -28,6 +28,7 @@ DEFAULT_MINIF2F_DIR = Path(
 )
 DEFAULT_AMDB = Path("/var/lib/axon-math/amdb/axon-math.amdb")
 DEFAULT_OUT = Path("/var/lib/axon-forge/telemetry/AXON_MATH_HELD_OUT_BENCH.json")
+DEFAULT_NEURAL_PROOF_CACHE = Path("/var/lib/axon-math/discoveries/minif2f_neural_proofs.json")
 
 CANDIDATE_BINS = (
     Path("/usr/local/bin/axon-proof"),
@@ -314,11 +315,77 @@ def _extract_theorem_name(formal_statement: str, fallback: str) -> str:
     return m.group(1) if m else fallback
 
 
+def _norm_goal_str(s: str) -> str:
+    return re.sub(r"\s+", " ", str(s).replace("==", "=")).strip()
+
+
+def verify_cached_neural_chain(
+    item: dict[str, Any],
+    cut_chain: list[str],
+    bin_path: Path,
+    amdb_path: Path,
+) -> bool:
+    """Zero-trust Layer-0 re-verification of a cached cut chain `[L_1, ..., L_m] |- goal`."""
+    if not cut_chain:
+        return False
+    subgoals: list[dict[str, Any]] = []
+    acc_hyps = list(item.get("hypotheses", []))
+    for k, cut in enumerate(cut_chain):
+        subgoals.append(
+            {
+                "name": f"{item['name']}__cache_step_{k}",
+                "domain": item.get("domain", "minif2f"),
+                "vars": item.get("vars", []),
+                "hypotheses": list(acc_hyps),
+                "goal": str(cut),
+            }
+        )
+        acc_hyps.append(str(cut))
+    subgoals.append(
+        {
+            "name": f"{item['name']}__cache_final",
+            "domain": item.get("domain", "minif2f"),
+            "vars": item.get("vars", []),
+            "hypotheses": list(acc_hyps),
+            "goal": item["goal"],
+        }
+    )
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tf:
+        for sg in subgoals:
+            tf.write(json.dumps(sg) + "\n")
+        tf_path = Path(tf.name)
+    try:
+        res = subprocess.run(
+            [str(bin_path), "prove-batch", str(tf_path), str(amdb_path)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        if res.returncode != 0:
+            return False
+        out = json.loads(res.stdout)
+    finally:
+        try:
+            tf_path.unlink()
+        except OSError:
+            pass
+    if int(out.get("wrong_acc", 1)) != 0:
+        raise RuntimeError("SOUNDNESS FAILURE in verify_cached_neural_chain: wrong_acc != 0")
+    by_id = {r["id"]: r for r in out.get("results", [])}
+    return all(
+        (by_id.get(sg["name"]) or {}).get("kind") == "THEOREM_PROVED"
+        and bool((by_id.get(sg["name"]) or {}).get("layer0_verified"))
+        for sg in subgoals
+    )
+
+
 def evaluate_minif2f_split(
     parquet_path: Path,
     split_name: str,
     bin_path: Path,
     amdb_path: Path,
+    neural_proof_cache: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     if not parquet_path.exists():
         return {
@@ -387,6 +454,27 @@ def evaluate_minif2f_split(
     proved_ids = [r["id"] for r in results if r.get("kind") == "THEOREM_PROVED"]
     disproved_ids = {r["id"] for r in results if r.get("kind") == "CONJECTURE_DISPROVED"}
     proved_set = set(proved_ids)
+
+    # Zero-trust Layer-0 re-verification of any cached neural-symbolic cut-chain proofs!
+    neural_cache_reverified = 0
+    if neural_proof_cache:
+        for it in items:
+            nm = it["name"]
+            if nm in proved_set or nm in disproved_ids:
+                continue
+            cached = neural_proof_cache.get(nm)
+            if not isinstance(cached, dict):
+                continue
+            chain = cached.get("cut_chain")
+            if not isinstance(chain, list) or not chain:
+                continue
+            if cached.get("goal") and _norm_goal_str(cached["goal"]) != _norm_goal_str(it["goal"]):
+                continue
+            if verify_cached_neural_chain(it, chain, bin_path, amdb_path):
+                proved_set.add(nm)
+                proved_ids.append(nm)
+                neural_cache_reverified += 1
+
     # Curriculum-sort unsolved items so neural cut-lemma proposer sees highest-ROI
     # 1-3 variable algebraic/equality/inequality goals first (before IMO P6)!
     def _curriculum_key(it: dict[str, Any]) -> tuple[int, int, int]:
@@ -402,15 +490,16 @@ def evaluate_minif2f_split(
     )[:80]
 
     total = len(uuids)
-    proved = int(out.get("proved", 0))
+    proved = int(out.get("proved", 0)) + neural_cache_reverified
     return {
         "available": True,
         "total": total,
         "parsed": int(out.get("parsed", 0)),
         "proved": proved,
+        "neural_cache_reverified": neural_cache_reverified,
         "disproved": int(out.get("disproved", 0)),
         "vacuous_rejected": int(out.get("vacuous_rejected", 0)),
-        "unsolved": int(out.get("unsolved", 0)),
+        "unsolved": max(0, int(out.get("unsolved", 0)) - neural_cache_reverified),
         "wrong_acc": int(out.get("wrong_acc", 0)),
         "pass_pct": round((proved / max(1, total)) * 100.0, 2),
         "wall_ms": out.get("wall_ms", 0.0),
@@ -423,15 +512,32 @@ def run_held_out_eval(
     minif2f_dir: Path = DEFAULT_MINIF2F_DIR,
     amdb_path: Path = DEFAULT_AMDB,
     out_path: Path = DEFAULT_OUT,
+    neural_cache_path: Path = DEFAULT_NEURAL_PROOF_CACHE,
 ) -> dict[str, Any]:
     _guard_not_frozen(out_path)
     t0 = time.perf_counter()
     bin_path = find_axon_proof_bin()
+    neural_cache: dict[str, Any] = {}
+    if neural_cache_path.exists():
+        try:
+            loaded = json.loads(neural_cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                neural_cache = loaded
+        except Exception:
+            neural_cache = {}
     val = evaluate_minif2f_split(
-        minif2f_dir / "validation-00000-of-00001.parquet", "validation", bin_path, amdb_path
+        minif2f_dir / "validation-00000-of-00001.parquet",
+        "validation",
+        bin_path,
+        amdb_path,
+        neural_proof_cache=neural_cache,
     )
     test = evaluate_minif2f_split(
-        minif2f_dir / "test-00000-of-00001.parquet", "test", bin_path, amdb_path
+        minif2f_dir / "test-00000-of-00001.parquet",
+        "test",
+        bin_path,
+        amdb_path,
+        neural_proof_cache=neural_cache,
     )
     total_problems = val["total"] + test["total"]
     total_proved = val["proved"] + test["proved"]
@@ -449,6 +555,7 @@ def run_held_out_eval(
         "minif2f_test_pass_pct": test["pass_pct"],
         "minif2f_total_problems": total_problems,
         "minif2f_total_proved": total_proved,
+        "minif2f_neural_cache_reverified": val.get("neural_cache_reverified", 0) + test.get("neural_cache_reverified", 0),
         "minif2f_pass_pct": round((total_proved / max(1, total_problems)) * 100.0, 2),
         "wrong_acc": total_wrong_acc,
         "val_proved_ids": val["proved_ids"],

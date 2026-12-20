@@ -47,8 +47,9 @@ pub use oracle_cas::{
 };
 pub use oracle_falsify::{falsify_conjecture, FalsifyBudget, FalsifyOutcome};
 pub use oracle_number::{
-    prove_bounded_nat_decide, prove_diophantine_mod_obstruction, prove_field_simp_or_linear_elim,
-    prove_periodic_mod_induction, try_equality_subst_and_simplify, NumberProofResult,
+    clear_pos_denoms_ineq_target, prove_bounded_nat_decide, prove_diophantine_mod_obstruction,
+    prove_field_simp_or_linear_elim, prove_mod_congruence_ring, prove_periodic_mod_induction,
+    try_equality_subst_and_simplify, NumberProofResult,
 };
 pub use oracle_sat::{
     encode_pigeonhole, encode_ramsey_r33, encode_sbox4_differential, encode_sbox5_differential,
@@ -682,6 +683,91 @@ mod tests {
             rep.pqc_metal_audits
         );
         assert_eq!(rep.pqc_metal_proofs_total, 6);
+    }
+
+    #[test]
+    fn wave9_mod_congruence_and_field_simp_ineq() {
+        let mut sess = ProofSession::new(build_core_mathdb());
+        let fb = FalsifyBudget::default();
+
+        // 1. O6g Modular congruence ring: MiniF2F mathd_numbertheory_335!
+        let nt335 = Conjecture {
+            name: "mathd_numbertheory_335".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("n".into(), VarDomain::Nat)],
+            hypotheses: vec![parse_pred("n % 7 == 5").unwrap()],
+            goal: parse_pred("(5 * n) % 7 == 4").unwrap(),
+            description: "MiniF2F mathd_numbertheory_335".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&nt335, &fb).verdict, SearchVerdict::Proved);
+
+        // Adversarial O6g checks: invalid remainder >= m, wrong remainder, and contradictory hyps MUST NOT prove!
+        for (nm, hyps, goal) in [
+            ("o6g_bad_ge_m", vec!["n % 7 == 5"], "(5 * n) % 7 == 11"),
+            ("o6g_bad_wrong_r", vec!["n % 7 == 5"], "(5 * n) % 7 == 3"),
+            ("o6g_bad_vacuous", vec!["n % 7 == 5", "n % 7 == 6"], "(5 * n) % 7 == 0"),
+        ] {
+            let bad = Conjecture {
+                name: nm.into(),
+                domain: "frontier_math".into(),
+                vars: vec![("n".into(), VarDomain::Nat)],
+                hypotheses: hyps.iter().map(|s| parse_pred(s).unwrap()).collect(),
+                goal: parse_pred(goal).unwrap(),
+                description: "adversarial O6g".into(),
+            };
+            assert_ne!(sess.prove_conjecture(&bad, &fb).verdict, SearchVerdict::Proved, "must reject {nm}");
+        }
+
+        // 2. T12 FieldSimp positive-sum denominator: MiniF2F amc12b_2021_p4!
+        let amc = Conjecture {
+            name: "amc12b_2021_p4".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("m".into(), VarDomain::Real), ("a".into(), VarDomain::Real)],
+            hypotheses: vec![
+                parse_pred("0 < m").unwrap(),
+                parse_pred("0 < a").unwrap(),
+                parse_pred("m / a == 3 / 4").unwrap(),
+            ],
+            goal: parse_pred("(84 * m + 70 * a) / (m + a) == 76").unwrap(),
+            description: "MiniF2F amc12b_2021_p4".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&amc, &fb).verdict, SearchVerdict::Proved);
+
+        // 3. T12 FieldSimp positive-denominator inequality: `x > 0 |- x + 1/x >= 2`
+        let am_gm_div = Conjecture {
+            name: "wave9_pos_recip".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("x".into(), VarDomain::Real)],
+            hypotheses: vec![parse_pred("x > 0").unwrap()],
+            goal: parse_pred("x + 1 / x >= 2").unwrap(),
+            description: "AM-GM reciprocal".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&am_gm_div, &fb).verdict, SearchVerdict::Proved);
+
+        // 4. Dreamed chi-square divergence identity with denominator `q * (1 - q) > 0`!
+        let chi2 = Conjecture {
+            name: "wave9_dreamed_chi2_div".into(),
+            domain: "gen_models".into(),
+            vars: vec![("p".into(), VarDomain::Real), ("q".into(), VarDomain::Real)],
+            hypotheses: vec![
+                parse_pred("0 < q").unwrap(),
+                parse_pred("q < 1").unwrap(),
+            ],
+            goal: parse_pred("p * (p / q) + (1 - p) * ((1 - p) / (1 - q)) >= 1 + (p - q)^2 / (q * (1 - q))").unwrap(),
+            description: "Dreamed chi-square divergence exact bound".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&chi2, &fb).verdict, SearchVerdict::Proved);
+
+        // Adversarial: without `x > 0`, `x + 1/x >= 2` is FALSE at `x = -1`!
+        let bad_div = Conjecture {
+            name: "wave9_bad_neg_recip".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("x".into(), VarDomain::Real)],
+            hypotheses: vec![parse_pred("x != 0").unwrap()],
+            goal: parse_pred("x + 1 / x >= 2").unwrap(),
+            description: "false for negative x".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&bad_div, &fb).verdict, SearchVerdict::Proved);
     }
 
     #[test]
