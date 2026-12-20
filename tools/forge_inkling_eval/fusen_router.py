@@ -11048,6 +11048,39 @@ def make_handler(engine: FusenRouterEngine):
                     **({"live_fleet_probe": live_probe} if live_probe is not None else {}),
                 }
                 self._send(200 if adapter_ok else 503, "application/json", json.dumps(payload, indent=2).encode("utf-8"))
+            elif self.path == "/v1/media/leaderboards" or self.path.startswith("/v1/media/leaderboards?"):
+                _split = urllib.parse.urlsplit(self.path)
+                _qs = urllib.parse.parse_qs(_split.query)
+                _board = str((_qs.get("board") or [""])[0] or "").strip()
+                _repo_root = str(Path(__file__).resolve().parents[2])
+                if _repo_root not in sys.path:
+                    sys.path.insert(0, _repo_root)
+                from tools.omniworld.cereworld_leaderboards import (
+                    build_leaderboards_snapshot,
+                    render_leaderboards_html,
+                )
+                _snap = build_leaderboards_snapshot(persist=False)
+                _html = render_leaderboards_html(_snap, selected_board=_board)
+                self._send(200, "text/html; charset=utf-8", _html.encode("utf-8"))
+            elif self.path == "/v1/cereworld/leaderboards" or self.path.startswith("/v1/cereworld/leaderboards?"):
+                _split = urllib.parse.urlsplit(self.path)
+                _qs = urllib.parse.parse_qs(_split.query)
+                _board = str((_qs.get("board") or [""])[0] or "").strip()
+                _refresh = str((_qs.get("refresh") or ["0"])[0] or "0").strip() in ("1", "true", "yes")
+                _repo_root = str(Path(__file__).resolve().parents[2])
+                if _repo_root not in sys.path:
+                    sys.path.insert(0, _repo_root)
+                from tools.omniworld.cereworld_leaderboards import build_leaderboards_snapshot
+                _snap = build_leaderboards_snapshot(persist=_refresh)
+                if _board:
+                    _bd = (_snap.get("boards") or {}).get(_board)
+                    if not isinstance(_bd, dict):
+                        self._send(404, "application/json", b'{"error":"board not found"}')
+                        return
+                    _out = {"schema": _snap.get("schema"), "ts_utc": _snap.get("ts_utc"), "board": _bd}
+                    self._send(200, "application/json", json.dumps(_out, indent=2, ensure_ascii=True).encode("utf-8"))
+                else:
+                    self._send(200, "application/json", json.dumps(_snap, indent=2, ensure_ascii=True).encode("utf-8"))
             elif self.path == "/v1/media/viewer" or self.path.startswith("/v1/media/viewer?"):
                 _split = urllib.parse.urlsplit(self.path)
                 _qs = urllib.parse.parse_qs(_split.query)
@@ -13188,6 +13221,28 @@ def make_handler(engine: FusenRouterEngine):
             in_hdrs = {k.lower(): v for k, v in self.headers.items()}
 
             _post_path = urllib.parse.urlsplit(self.path).path
+            if _post_path == "/v1/cereworld/leaderboards/submit":
+                if length <= 0 or length > 16384:
+                    self._send(413 if length > 16384 else 400, "application/json", b'{"ok":false,"error":"invalid payload size"}')
+                    return
+                raw_lb = self.rfile.read(length)
+                try:
+                    body_lb = json.loads(raw_lb.decode("utf-8"))
+                except Exception:
+                    self._send(400, "application/json", b'{"ok":false,"error":"invalid json"}')
+                    return
+                if not isinstance(body_lb, dict):
+                    self._send(400, "application/json", b'{"ok":false,"error":"body must be a json object"}')
+                    return
+                _repo_root = str(Path(__file__).resolve().parents[2])
+                if _repo_root not in sys.path:
+                    sys.path.insert(0, _repo_root)
+                from tools.omniworld.cereworld_leaderboards import submit_leaderboard_entry
+                _bid = str(body_lb.get("board_id") or "").strip()
+                _entry = body_lb.get("entry") if isinstance(body_lb.get("entry"), dict) else {k: v for k, v in body_lb.items() if k != "board_id"}
+                _res_lb = submit_leaderboard_entry(_bid, _entry)
+                self._send(200 if _res_lb.get("ok") else 400, "application/json", json.dumps(_res_lb, ensure_ascii=True).encode("utf-8"))
+                return
             if (
                 _post_path in (
                     "/v1/season/track", "/v1/guilds", "/v1/auction-house", "/v1/gifts",
