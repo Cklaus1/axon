@@ -79,6 +79,44 @@ def load_policy_router(policy_path: Path = DEFAULT_POLICY_PATH) -> dict[str, Any
         return {"preferred_perspectives": [], "avoid_patterns": []}
 
 
+_UNSUPPORTED_RE = re.compile(
+    r"\.[A-Za-z_]|\b(?:sum_range|prod_range|floor|ceil|sin|cos|tan|logb|choose|fact|gcd|lcm)\b"
+    r"|[\u2200\u2203\u2227\u2228\u00ac\u21d2\u21d4\u2192]"
+)
+_SINGLE_VAR_EQ_CONST_RE = re.compile(
+    r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*==?\s*[\-\+]?\s*[0-9][0-9\s\.\+\-\*/\(\)]*\s*$"
+)
+
+
+def is_axon_ast_compatible_item(item: dict[str, Any]) -> bool:
+    texts = [str(item.get("goal", ""))] + [str(h) for h in item.get("hypotheses", []) or []]
+    if any(_UNSUPPORTED_RE.search(t) for t in texts):
+        return False
+    hyps = [str(h) for h in item.get("hypotheses", []) or []]
+    m = _SINGLE_VAR_EQ_CONST_RE.match(str(item.get("goal", "")))
+    if m and hyps:
+        var = m.group(1)
+        if not any(re.search(rf"\b{re.escape(var)}\b", h) for h in hyps):
+            return False
+    return True
+
+
+def _normalize_stmt(s: str) -> str:
+    return re.sub(r"\s+", " ", str(s).replace("==", "=")).strip()
+
+
+def _is_trivial_or_duplicate_cut(cut: str, goal: str, active_hyps: list[str]) -> bool:
+    c, g = _normalize_stmt(cut), _normalize_stmt(goal)
+    if c and c == g:
+        return True
+    if any(c and c == _normalize_stmt(h) for h in active_hyps or []):
+        return True
+    m = re.match(r"^(.*?)\s*(<=|>=|=)\s*(.*?)$", c)
+    if m and _normalize_stmt(m.group(1)) == _normalize_stmt(m.group(3)):
+        return True
+    return False
+
+
 def query_local_llm_for_cut_lemmas(
     item: dict[str, Any],
     policy: dict[str, Any],
@@ -126,7 +164,7 @@ def query_local_llm_for_cut_lemmas(
                     {"role": "user", "content": user_msg},
                 ],
                 "temperature": 0.2,
-                "max_tokens": 220,
+                "max_tokens": 512,
             }
         ).encode("utf-8")
         req = urllib.request.Request(
@@ -141,6 +179,8 @@ def query_local_llm_for_cut_lemmas(
             content = body["choices"][0]["message"]["content"].strip()
             # Strip think blocks or markdown fences if any
             content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
+            content = re.sub(r"<think>.*$", "", content, flags=re.S).strip()
+            content = re.sub(r"^.*?</think>", "", content, flags=re.S).strip()
             content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.S).strip()
             m = re.search(r"\[.*\]", content, flags=re.S)
             if not m:
@@ -295,6 +335,9 @@ def _solve_one_neural_item(
         round_gained_cut = False
 
         for cut in lemmas:
+            if _is_trivial_or_duplicate_cut(cut, item.get("goal", ""), active_hyps):
+                round_outcomes.append({"cut": cut, "status": "trivial_or_duplicate_skipped"})
+                continue
             if cut in active_hyps_set:
                 round_outcomes.append({"cut": cut, "status": "already_known_skipped"})
                 continue
@@ -441,6 +484,12 @@ def run_neural_symbolic_pass(
             "wrong_acc": 0,
         }
 
+    filtered_items = [it for it in unsolved_items if is_axon_ast_compatible_item(it)]
+    filtered_out_count = len(unsolved_items) - len(filtered_items)
+    if not filtered_items:
+        return {"schema": "axon.math.neural_symbolic_pass/3", "queried": 0, "cursor_start": cursor, "next_cursor": cursor, "backend": "none", "proved_count": 0, "falsified_cut_count": 0, "proved_records": [], "falsified_lemmas": [], "cliff_prms": [], "wrong_acc": 0, "filtered_out_count": filtered_out_count}
+    unsolved_items = filtered_items
+    n_items = len(unsolved_items)
     start = cursor % n_items
     take = min(max_queries, n_items)
     batch = [unsolved_items[(start + k) % n_items] for k in range(take)]
@@ -490,10 +539,15 @@ def run_neural_symbolic_pass(
         "falsified_lemmas": falsified_lemmas,
         "cliff_prms": cliff_prms,
         "wrong_acc": 0,
+        "filtered_out_count": filtered_out_count,
     }
 
 
 def self_test() -> int:
+    assert not is_axon_ast_compatible_item({"name": "t", "hypotheses": [], "goal": "S.card = 6"})
+    assert is_axon_ast_compatible_item({"name": "t", "hypotheses": [], "goal": "m / a = 3 / 4"})
+    assert _is_trivial_or_duplicate_cut("x == x", "x == 1", [])
+    assert _is_trivial_or_duplicate_cut("x == 1", "x == 1", [])
     # Test 1: 1 false cut lemma (caught by O1!) + 1 valid cut lemma proving quadratic identity
     hard_item = {
         "name": "minif2f_quad_cut",

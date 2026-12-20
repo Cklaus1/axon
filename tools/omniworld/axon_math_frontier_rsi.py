@@ -82,7 +82,7 @@ FROZEN_BASELINES = (
     "trainbench_track_b_baseline.json",
 )
 
-COOLDOWN_SCHEDULE_S = (1800, 7200, 21600)  # 30m -> 2h -> 6h backoff on exhaustion
+COOLDOWN_SCHEDULE_S = (600, 1200, 1800)  # 10m -> 20m -> 30m backoff on exhaustion
 
 _SIMPLE_LEAN_THEOREM_RE = re.compile(
     r"theorem\s+([A-Za-z0-9_'.]+)\s*(.*?)\s*:\s*(.+)$", re.S
@@ -1225,6 +1225,7 @@ def run_adaptive_daemon(
             if int(frontier_hunt_report.get("wrong_acc", 1)) != 0:
                 raise RuntimeError("FRONTIER HUNTER SOUNDNESS FAILURE: wrong_acc != 0")
             hunt_discs = frontier_hunt_report.get("discoveries", [])
+            non_prufer_new_real = 0
             frontier_hunter_out.parent.mkdir(parents=True, exist_ok=True)
             with (
                 discoveries_path.open("a", encoding="utf-8") as disc_fh,
@@ -1242,6 +1243,8 @@ def run_adaptive_daemon(
                     fh_out.write(json.dumps(rec, sort_keys=True) + "\n")
                     total_new_disc += 1
                     total_new_real_disc += 1
+                    if not str(d.get("id", "")).startswith("graceful.prufer_"):
+                        non_prufer_new_real += 1
                     if d.get("layer0_verified") and d.get("non_trivial"):
                         sft_rec = {
                             "schema": "axon.math.frontier_sft/2",
@@ -1291,6 +1294,11 @@ def run_adaptive_daemon(
                         )
                         total_new_sft += 1
                         total_new_cross_sft += 1
+            if non_prufer_new_real:
+                sched["mode"] = "BOOST"
+                sched["consecutive_zero_yield"] = 0
+                sched["cooldown_until_epoch"] = 0.0
+                _save_json_atomic(sched_state_path, sched)
         except Exception as exc:
             frontier_hunt_report = {"error": str(exc), "wrong_acc": 0}
 
