@@ -2068,6 +2068,17 @@ pub fn locate_axon_bin() -> Option<std::path::PathBuf> {
         }
     }
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    // Prefer an in-repo fresh `--diag-json` axon CLI over any stale /usr/local/bin copy:
+    // cwd target/ first, then the CARGO_MANIFEST_DIR workspace target, then the invoking
+    // exe's sibling/parent `axon`. `system_cand` (/usr/local/bin/axon) and a PATH sweep are
+    // pushed LAST so a repo-local build always wins when invoked from within the repo.
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("target/release/axon"));
+        candidates.push(cwd.join("target/debug/axon"));
+    }
+    let manifest_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    candidates.push(manifest_root.join("../../target/release/axon"));
+    candidates.push(manifest_root.join("../../target/debug/axon"));
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             if let Some(grand) = dir.parent().and_then(|p| p.parent()) {
@@ -2079,17 +2090,17 @@ pub fn locate_axon_bin() -> Option<std::path::PathBuf> {
             }
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("target/release/axon"));
-        candidates.push(cwd.join("target/debug/axon"));
-    }
-    candidates.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/release/axon"));
-    candidates.push(std::path::PathBuf::from("/usr/local/bin/axon"));
+    let system_cand = std::path::PathBuf::from("/usr/local/bin/axon");
+    candidates.push(system_cand.clone());
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            candidates.push(dir.join("axon"));
+            let p = dir.join("axon");
+            if p != system_cand {
+                candidates.push(p);
+            }
         }
     }
+    // Fail closed on a missing binary instead of silently preferring a stale /usr/local/bin copy.
     candidates.into_iter().find(|p| p.is_file())
 }
 
