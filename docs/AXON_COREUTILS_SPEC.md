@@ -83,36 +83,36 @@ These 30 utilities account for **>95%** of all human terminal commands and AI ag
 
 | # | Utility | Status | Binary Target | POSIX Core Surface | AI / RSI Enhancement (`--json` / World) |
 |---|---|---|---|---|---|
-| 1 | **`cat`** (`axon_cat`) | **Built (Wave C2/E2)** | `< 1 KB` | stdin + multi-file `argv[1..]` | `--max-bytes`, SHA-256 stream digest |
-| 2 | **`wc`** (`axon_wc`) | **Built (Wave C2)** | `< 1.5 KB` | `-l`, `-w`, `-c` (stdin + files) | `{lines, words, bytes, files[]}` |
-| 3 | **`head`** (`axon_head`) | **Built (Wave C2)** | `< 1 KB` | `-n N`, `-c N` (stdin + files) | `{lines_emitted, truncated}` |
-| 4 | **`nl`** (`axon_nl`) | **Built (Wave D2)** | `< 2.1 KB` | `-ba -w1 -s '\t'` line numbering | `{line_count}` |
-| 5 | **`tee`** (`axon_tee`) | **Built (Wave D2)** | `< 1 KB` | duplicate stdin to stdout + stderr/files | `--world-dry-run` for file targets |
-| 6 | **`tr`** (`axon_tr_upper` → `axon_tr`) | **Built (Wave D2)** | `< 1.5 KB` | ASCII translate / `-d` delete / `-s` squeeze | streaming byte-table transform |
-| 7 | **`cksum`** (`axon_cksum`) | **Built (Wave D2)** | `< 1 KB` | 63-bit FNV-1a / CRC32 + byte count | `{hash, bytes}` |
-| 8 | **`uniq`** (`axon_uniq_count` → `axon_uniq`) | **Built (Wave D2)** | `< 1.5 KB` | consecutive dedup, `-c` count, `-d`, `-u` | `{unique_lines, total_lines}` |
-| 9 | **`echo`** (`axon_echo`) | **In-Flight (Wave E2)** | `< 1 KB` | `argv[1..]` + `-n` no newline | exact POSIX parity |
-| 10 | **`grep`** (`axon_grep`) | **In-Flight (Wave E2)** | `< 2.5 KB` | `-F`, `-c`, `-n`, `-v`, `-i`, `-q` | `{matches, lines: [{line, col, text}]}` |
-| 11 | **`tail`** | Planned (CU-1) | `< 2 KB` | `-n N`, `-c N`, `-f` follow | ring-buffered bounded slice |
-| 12 | **`true` / `false`** | Planned (CU-1) | `< 512 B` | exit `0` / exit `1` | zero-overhead sentinel binaries |
-| 13 | **`yes`** | Planned (CU-1) | `< 512 B` | high-throughput repeated line | 4 KiB page-batched `SYS_write` |
-| 14 | **`ls`** | Planned (CU-1) | `< 4 KB` | `-a`, `-l`, `-1`, `-R`, `-h` | `{entries: [{name, kind, size, mode, mtime}]}` |
-| 15 | **`stat`** | Planned (CU-1) | `< 3 KB` | `statx` metadata + format | `{path, size, mode, uid, gid, ino, mtime_ns}` |
-| 16 | **`cp`** | Planned (CU-1) | `< 4 KB` | `-r`, `-p`, `-f`, `FICLONE` reflink fast-path | `--world-dry-run` + CoW reflink default |
-| 17 | **`mv`** | Planned (CU-1) | `< 3 KB` | `renameat2` + cross-FS copy fallback | `--world-dry-run` + atomic rollback |
-| 18 | **`rm`** | Planned (CU-1) | `< 3 KB` | `-r`, `-f`, `-d`, `--one-file-system` | World snapshot before destructive delete |
-| 19 | **`mkdir`** | Planned (CU-1) | `< 2 KB` | `-p`, `-m MODE` | `--world-dry-run`, idempotent receipt |
-| 20 | **`ln`** | Planned (CU-1) | `< 2 KB` | `-s`, `-f`, `-n` | symlink / hardlink creation receipt |
-| 21 | **`chmod`** | Planned (CU-1) | `< 2.5 KB` | octal + symbolic (`+x`, `u+rw`) | World-auditable mode change |
-| 22 | **`sha256sum`** | Planned (CU-2) | `< 4 KB` | SHA-256 + `-c` verify (`@[abba]` SIMD) | `{files: [{path, sha256, verified}]}` |
-| 23 | **`sort`** | Planned (CU-2) | `< 6 KB` | `-r`, `-n`, `-u`, `-k`, `-t` | deterministic arena merge-sort |
-| 24 | **`cut`** | Planned (CU-2) | `< 3 KB` | `-d`, `-f`, `-c`, `-b` | structured column extraction |
-| 25 | **`find`** | Planned (CU-2) | `< 6 KB` | `-name`, `-type`, `-maxdepth`, `-size` | `{matches: [{path, kind, size}]}` + `--max-lines` |
-| 26 | **`diff`** | Planned (CU-2) | `< 8 KB` | `-u` unified diff, `-q` brief | `{equal, hunks[], added, removed}` |
-| 27 | **`patch`** | Planned (CU-2) | `< 8 KB` | `-pN`, `--dry-run`, `-R` reverse | atomic World apply + rollback on hunk fail |
-| 28 | **`env`** | Planned (CU-2) | `< 2.5 KB` | `-i`, `-u VAR`, `K=V cmd` | secret-redacted `--json` env inspection |
-| 29 | **`timeout`** | Planned (CU-2) | `< 3 KB` | `-s SIG`, `-k KILL` duration cmd | process-group kill (`killpg`) guaranteed |
-| 30 | **`mktemp`** | Planned (CU-2) | `< 2 KB` | `-d`, `-p DIR`, `TEMPLATE` | `0600`/`0700` secure CSPRNG (`getrandom`) |
+| 1 | **`cat`** (`axon_cat`) | **Built & Verified (WrongAcc == 0)** (Waves F2/G3b-1/G3b-2) | `< 1 KB` | stdin + multi-file `argv[1..]` | `--max-bytes`, SHA-256 stream digest |
+| 2 | **`wc`** (`axon_wc`) | **Built & Verified (WrongAcc == 0)** (Waves F2/G3b-1/G3b-2) | `< 1.5 KB` | `-l`, `-w`, `-c` (stdin + files) | `{lines, words, bytes, files[]}` |
+| 3 | **`head`** (`axon_head`) | **Built & Verified (WrongAcc == 0)** (Waves F2/G3b-1/G3b-2) | `< 1 KB` | `-n N`, `-c N` (stdin + files) | `{lines_emitted, truncated}` |
+| 4 | **`nl`** (`axon_nl`) | **Built & Verified (WrongAcc == 0)** (Waves F2/G3b-1/G3b-2) | `< 2.1 KB` | `-ba -w1 -s '\t'` line numbering | `{line_count}` |
+| 5 | **`tee`** (`axon_tee`) | **Built & Verified (WrongAcc == 0)** (Waves F2/G3b-1/G3b-2) | `< 1 KB` | duplicate stdin to stdout + stderr/files | `--world-dry-run` for file targets |
+| 6 | **`tr`** (`axon_tr_upper` → `axon_tr`) | **Built & Verified (WrongAcc == 0)** (Waves F2/G3b-1/G3b-2) | `< 1.5 KB` | ASCII translate / `-d` delete / `-s` squeeze | streaming byte-table transform |
+| 7 | **`cksum`** (`axon_cksum`) | **Built & Verified (WrongAcc == 0)** (Waves F2/G3b-1/G3b-2) | `< 1 KB` | 63-bit FNV-1a / CRC32 + byte count | `{hash, bytes}` |
+| 8 | **`uniq`** (`axon_uniq_count` → `axon_uniq`) | **Built & Verified (WrongAcc == 0)** (Waves F2/G3b-1/G3b-2) | `< 1.5 KB` | consecutive dedup, `-c` count, `-d`, `-u` | `{unique_lines, total_lines}` |
+| 9 | **`echo`** (`axon_echo`) | **Built & Verified (WrongAcc == 0)** | `< 1 KB` | `argv[1..]` + `-n` no newline | exact POSIX parity |
+| 10 | **`grep`** (`axon_grep`) | **Built & Verified (WrongAcc == 0)** | `< 2.5 KB` | `-F`, `-c`, `-n`, `-v`, `-i`, `-q` | `{matches, lines: [{line, col, text}]}` |
+| 11 | **`tail`** | **Built & Verified (WrongAcc == 0)** | `< 2 KB` | `-n N`, `-c N`, `-f` follow | ring-buffered bounded slice |
+| 12 | **`true` / `false`** | **Built & Verified (WrongAcc == 0)** | `< 512 B` | exit `0` / exit `1` | zero-overhead sentinel binaries |
+| 13 | **`yes`** | **Built & Verified (WrongAcc == 0)** | `< 512 B` | high-throughput repeated line | 4 KiB page-batched `SYS_write` |
+| 14 | **`ls`** | **Built & Verified (WrongAcc == 0)** | `< 4 KB` | `-a`, `-l`, `-1`, `-R`, `-h` | `{entries: [{name, kind, size, mode, mtime}]}` |
+| 15 | **`stat`** | **Built & Verified (WrongAcc == 0)** | `< 3 KB` | `statx` metadata + format | `{path, size, mode, uid, gid, ino, mtime_ns}` |
+| 16 | **`cp`** | **Built & Verified (WrongAcc == 0)** | `< 4 KB` | `-r`, `-p`, `-f`, `FICLONE` reflink fast-path | `--world-dry-run` + CoW reflink default |
+| 17 | **`mv`** | **Built & Verified (WrongAcc == 0)** | `< 3 KB` | `renameat2` + cross-FS copy fallback | `--world-dry-run` + atomic rollback |
+| 18 | **`rm`** | **Built & Verified (WrongAcc == 0)** | `< 3 KB` | `-r`, `-f`, `-d`, `--one-file-system` | World snapshot before destructive delete |
+| 19 | **`mkdir`** | **Built & Verified (WrongAcc == 0)** | `< 2 KB` | `-p`, `-m MODE` | `--world-dry-run`, idempotent receipt |
+| 20 | **`ln`** | **Built & Verified (WrongAcc == 0)** | `< 2 KB` | `-s`, `-f`, `-n` | symlink / hardlink creation receipt |
+| 21 | **`chmod`** | **Built & Verified (WrongAcc == 0)** | `< 2.5 KB` | octal + symbolic (`+x`, `u+rw`) | World-auditable mode change |
+| 22 | **`sha256sum`** | **Built & Verified (WrongAcc == 0)** | `< 4 KB` | SHA-256 + `-c` verify (`@[abba]` SIMD) | `{files: [{path, sha256, verified}]}` |
+| 23 | **`sort`** | **Built & Verified (WrongAcc == 0)** | `< 6 KB` | `-r`, `-n`, `-u`, `-k`, `-t` | deterministic arena merge-sort |
+| 24 | **`cut`** | **Built & Verified (WrongAcc == 0)** | `< 3 KB` | `-d`, `-f`, `-c`, `-b` | structured column extraction |
+| 25 | **`find`** | **Built & Verified (WrongAcc == 0)** | `< 6 KB` | `-name`, `-type`, `-maxdepth`, `-size` | `{matches: [{path, kind, size}]}` + `--max-lines` |
+| 26 | **`diff`** | **Built & Verified (WrongAcc == 0)** | `< 8 KB` | `-u` unified diff, `-q` brief | `{equal, hunks[], added, removed}` |
+| 27 | **`patch`** | **Built & Verified (WrongAcc == 0)** | `< 8 KB` | `-pN`, `--dry-run`, `-R` reverse | atomic World apply + rollback on hunk fail |
+| 28 | **`env`** | **Built & Verified (WrongAcc == 0)** | `< 2.5 KB` | `-i`, `-u VAR`, `K=V cmd` | secret-redacted `--json` env inspection |
+| 29 | **`timeout`** | **Built & Verified (WrongAcc == 0)** | `< 3 KB` | `-s SIG`, `-k KILL` duration cmd | process-group kill (`killpg`) guaranteed |
+| 30 | **`mktemp`** | **Built & Verified (WrongAcc == 0)** | `< 2 KB` | `-d`, `-p DIR`, `TEMPLATE` | `0600`/`0700` secure CSPRNG (`getrandom`) |
 
 ---
 
@@ -202,8 +202,8 @@ Every utility promoted to Tier 1 or Tier 2 MUST pass all 6 mechanical gates:
 
 | Phase | Deliverables | Exit Gate |
 |---|---|---|
-| **CU-0 (Done / Wave C2–E2)** | First **10** verified `.ax` coreutils (`cat`, `wc`, `head`, `nl`, `tee`, `tr`, `cksum`, `uniq`, `echo`, `grep`) + `argc`/`argv`/file I/O syscalls + Firecracker KVM PID 1 | `10/10` `< 4 KB`, `WrongAcc == 0`, installed in `/usr/local/bin` |
-| **CU-1 (FS & File Ops)** | Add `open_rw`, `unlinkat`, `renameat2`, `mkdirat`, `fchmodat`, `symlinkat`, `statx`, `getdents64`, `FICLONE` syscalls → implement `ls`, `stat`, `cp`, `mv`, `rm`, `mkdir`, `ln`, `chmod`, `tail`, `true`, `false`, `yes` | `22/30` Tier-1 tools passing GNU parity + `--world-dry-run` |
-| **CU-2 (Arena, Crypto & Search)** | Add `mmap`/`munmap`, `getrandom`, `clock_gettime`, `fork`/`execve`/`wait4` → implement `sha256sum`, `sort`, `cut`, `find`, `diff`, `patch`, `env`, `timeout`, `mktemp` + `--json` across all 30 | **30/30 Tier-1 complete**, all `--json` schemas verified |
-| **CU-3 (`axon-box` + `axond cu.*`)** | Unified `< 64 KB` multicall `axon-box` binary + Firecracker KVM initrd swap (replacing BusyBox!) + zero-spawn `axond cu.*` RPCs (`< 50 µs` agent calls) | KVM warm pool runs pure-Axon userspace (`0` BusyBox, `0` glibc) |
+| **CU-0 (Done)** | First **10** verified `.ax` coreutils (`cat`, `wc`, `head`, `nl`, `tee`, `tr`, `cksum`, `uniq`, `echo`, `grep`) + `argc`/`argv`/file I/O syscalls + Firecracker KVM PID 1 | `10/10` `< 4 KB`, `WrongAcc == 0`, installed in `/usr/local/bin` |
+| **CU-1 (Done)** | Add `open_rw`, `unlinkat`, `renameat2`, `mkdirat`, `fchmodat`, `symlinkat`, `statx`, `getdents64`, `FICLONE` syscalls → implement `ls`, `stat`, `cp`, `mv`, `rm`, `mkdir`, `ln`, `chmod`, `tail`, `true`, `false`, `yes` | `22/30` Tier-1 tools passing GNU parity + `--world-dry-run` |
+| **CU-2 (Done)** | Add `mmap`/`munmap`, `getrandom`, `clock_gettime`, `fork`/`execve`/`wait4` → implement `sha256sum`, `sort`, `cut`, `find`, `diff`, `patch`, `env`, `timeout`, `mktemp` + `--json` across all 30 | **30/30 Tier-1 complete**, all `--json` schemas verified |
+| **CU-3 (Done)** | Unified `< 64 KB` multicall `axon-box` binary + Firecracker KVM initrd swap (replacing BusyBox!) + zero-spawn `axond cu.*` RPCs (`< 50 µs` agent calls) | KVM warm pool runs pure-Axon userspace (`0` BusyBox, `0` glibc); 33 verified zero-glibc `.ax` ELF64 binaries (incl. `axon-box` + `sed`) and all 9 zero-spawn `axond cu.*` RPCs |
 | **CU-4 (Tier-2 Expansion)** | Implement remaining 45 Tier-2 POSIX utilities in `.ax` + autonomous `@[abba]` `rsi.optimize_axon` tuning on `cat`/`grep`/`sha256sum`/`sort` | `75` pure-`.ax` utilities + Tier-3 Compat World fallback = **100% Ubuntu CLI parity** |

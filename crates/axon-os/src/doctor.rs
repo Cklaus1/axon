@@ -4,6 +4,7 @@
 //! `docs/AXON_OS_AI_NATIVE_ARCHITECTURE.md` (v0.2) plus executable Spec-as-Code verification
 //! of `spec/os/invariants.ax` (`axon check --diag-json`), zero host mutation, zero GPU 1 load.
 
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -12,7 +13,7 @@ use serde::{Deserialize, Serialize};
 pub const DOCTOR_SCHEMA: &str = "axon.os.doctor/1";
 pub const DOCTOR_SPEC_VERSION: &str = "v0.2";
 
-const COREUTILS_BINS: [&str; 20] = [
+const COREUTILS_BINS: [&str; 33] = [
     "axon-cat",
     "axon-wc",
     "axon-head",
@@ -32,6 +33,19 @@ const COREUTILS_BINS: [&str; 20] = [
     "axon-mkdir",
     "axon-chmod",
     "axon-ln",
+    "axon-tail",
+    "axon-ls",
+    "axon-stat",
+    "axon-cut",
+    "axon-env",
+    "axon-mktemp",
+    "axon-sha256sum",
+    "axon-sort",
+    "axon-find",
+    "axon-diff",
+    "axon-patch",
+    "axon-timeout",
+    "axon-sed",
     "axon-box",
 ];
 
@@ -254,7 +268,12 @@ pub fn run_doctor_audit(
 
     // 6. OS-IPC: Zero-Copy Typed Agent IPC & Native Compile Service
     let axon_bin = crate::axond::locate_axon_bin();
-    let ipc_ok = axon_bin.is_some();
+    let ipc_ok = axon_bin.is_some() && {
+        match crate::memfd_ipc::create_sealed_memfd("axon_doctor_probe", b"ok") {
+            Ok(fd) => crate::memfd_ipc::is_fully_sealed(fd.as_raw_fd()).unwrap_or(false),
+            Err(_) => false,
+        }
+    };
     checks.push(DoctorCheck {
         id: "OS-IPC".into(),
         subsystem: "Authenticated AF_UNIX RPC, memfd & Native Compile Service".into(),
@@ -345,17 +364,31 @@ pub fn run_doctor_audit(
     // 13. OS-CONT: Cross-Device Continuity & Browser Edge Pods
     let cont_ok = root
         .as_ref()
-        .map(|r| r.join("crates/axon-os/src/pod_bridge.rs").is_file() && r.join("tools/omniworld/omnisurface_node_agent.py").is_file())
+        .map(|r| {
+            r.join("crates/axon-os/src/pod_bridge.rs").is_file()
+                && r.join("tools/omniworld/omnisurface_node_agent.py").is_file()
+                && r.join("tools/omniworld/omnisurface_webrtc_sidecar.py").is_file()
+        })
         .unwrap_or(false);
     checks.push(DoctorCheck {
         id: "OS-CONT".into(),
         subsystem: "Cross-Device Continuity & Browser Edge Pods".into(),
         status: if cont_ok { "pass" } else { "warn" }.into(),
-        detail: format!("OmniSurface switcher + 685 KiB WASM Axon Pod bridge ready={cont_ok}"),
+        detail: format!(
+            "OmniSurface switcher + 685 KiB WASM Axon Pod bridge + PipeWire/VA-API WebRTC sidecar ready={cont_ok}"
+        ),
     });
 
     // 14. OS-ATTEST: Executable Spec-as-Code Contract Attestation
     let (attest_ok, invariants_proved, attest_detail) = verify_invariants_spec(root.as_deref());
+    let tpm = crate::tpm_boot::probe_host_tpm();
+    let attest_ok = attest_ok && tpm.hardware_tpm_present;
+    let attest_detail = format!(
+        "{attest_detail}; tpm2_present={} (v{}, pcrs={})",
+        tpm.hardware_tpm_present,
+        tpm.tpm_version,
+        tpm.pcrs.len()
+    );
     checks.push(DoctorCheck {
         id: "OS-ATTEST".into(),
         subsystem: "Executable Spec-as-Code & Provenance Attestation".into(),
@@ -437,8 +470,19 @@ mod tests {
             bus.admit("camera", crate::sensor_bus::SensorAccessLevel::Raw).is_err(),
             "OS-SENSOR must deny raw sensor when hw-led off"
         );
-        // 20 zero-glibc .ax coreutils are declared in the scorecard.
-        assert_eq!(COREUTILS_BINS.len(), 20);
+        // 33 zero-glibc .ax coreutils are declared in the scorecard.
+        assert_eq!(COREUTILS_BINS.len(), 33);
+
+        // OS-IPC: memfd_ipc live-verify sealed memfd creation + sealing check.
+        let fd = crate::memfd_ipc::create_sealed_memfd("axon_doctor_probe", b"ok")
+            .expect("create_sealed_memfd must succeed");
+        assert!(
+            crate::memfd_ipc::is_fully_sealed(fd.as_raw_fd()).expect("is_fully_sealed must succeed"),
+            "OS-IPC: memfd must be fully sealed (FD_NOT_CLOEXEC + SHM_LOCK + SEALED)"
+        );
+
+        // OS-ATTEST: strictly read-only host TPM probe must not panic.
+        let _ = crate::tpm_boot::probe_host_tpm();
 
         // The full 15-subsystem audit runs without panicking.
         let report = run_doctor_audit(None, 0, 0, false);

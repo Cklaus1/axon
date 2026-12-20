@@ -32,7 +32,7 @@ DESKTOP_DST="$SHARE_DIR/axon-os/desktop"
 SESSIONS_DST="$SHARE_DIR/wayland-sessions/axon-desktop.desktop"
 
 BINS=(axond axonctl axon-sh axon-launcher axon-hud axon-browser)
-COREUTILS=(axon_cat axon_wc axon_head axon_nl axon_tee axon_tr_upper axon_cksum axon_uniq_count axon_echo axon_grep axon_true axon_false axon_yes axon_cp axon_mv axon_rm axon_mkdir axon_chmod axon_ln axon_box)
+COREUTILS=(axon_cat axon_wc axon_head axon_nl axon_tee axon_tr_upper axon_cksum axon_uniq_count axon_echo axon_grep axon_true axon_false axon_yes axon_cp axon_mv axon_rm axon_mkdir axon_chmod axon_ln axon_tail axon_ls axon_stat axon_cut axon_env axon_mktemp axon_sha256sum axon_sort axon_find axon_diff axon_patch axon_timeout axon_sed axon_box)
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
   echo "=== Uninstalling Axon OS Desktop Overlay (preserving Ubuntu & dotfiles) ==="
@@ -50,7 +50,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "  desktop assets : $DESKTOP_DST"
   echo "  GDM session    : $SESSIONS_DST (preserves ubuntu.desktop)"
   echo "  OS binaries    : ${BINS[*]} axon-desktop-session"
-  echo "  .ax coreutils  : 19 zero-glibc ELF64 tools (${COREUTILS[*]})"
+  echo "  .ax coreutils  : ${#COREUTILS[@]} zero-glibc ELF64 tools (${COREUTILS[*]})"
   for b in "${BINS[@]}"; do
     [[ -x "$REPO_ROOT/target/release/$b" ]] || { echo "FAIL: missing $REPO_ROOT/target/release/$b" >&2; exit 1; }
   done
