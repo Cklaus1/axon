@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use crate::gbuffer3d::{GBufferRenderer3D, Vertex3D};
+use crate::gbuffer3d::{FrameUniforms, GBufferFrame, GBufferRenderer3D, Vertex3D};
 use crate::tier2::{
     build_meshlets, trace_gpu_shadows_and_ao, GpuTriangle, MaterialDescriptor, MaterialHeap,
     Meshlet64,
@@ -885,12 +885,127 @@ pub fn compile_spline_streetscape(
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
+// Bridge A: Direct CereBuild CompiledAsset -> AxonGFX 4-Target Hardware G-Buffer
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Right-handed perspective * look_at view-projection matrix in column-major `[[f32; 4]; 4]`
+/// matching wgpu NDC depth `[0, 1]`.
+pub fn make_look_at_view_proj(
+    eye: [f32; 3],
+    target: [f32; 3],
+    aspect: f32,
+    fov_y_rad: f32,
+    near: f32,
+    far: f32,
+) -> [[f32; 4]; 4] {
+    let f_raw = [target[0] - eye[0], target[1] - eye[1], target[2] - eye[2]];
+    let fl = (f_raw[0] * f_raw[0] + f_raw[1] * f_raw[1] + f_raw[2] * f_raw[2])
+        .sqrt()
+        .max(1e-6);
+    let f = [f_raw[0] / fl, f_raw[1] / fl, f_raw[2] / fl];
+    let up_ref = if f[1].abs() > 0.98 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    // s = normalize(cross(f, up_ref))
+    let s_raw = [
+        f[1] * up_ref[2] - f[2] * up_ref[1],
+        f[2] * up_ref[0] - f[0] * up_ref[2],
+        f[0] * up_ref[1] - f[1] * up_ref[0],
+    ];
+    let sl = (s_raw[0] * s_raw[0] + s_raw[1] * s_raw[1] + s_raw[2] * s_raw[2])
+        .sqrt()
+        .max(1e-6);
+    let s = [s_raw[0] / sl, s_raw[1] / sl, s_raw[2] / sl];
+    // u = cross(s, f)
+    let u = [
+        s[1] * f[2] - s[2] * f[1],
+        s[2] * f[0] - s[0] * f[2],
+        s[0] * f[1] - s[1] * f[0],
+    ];
+
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let view = [
+        [s[0], u[0], -f[0], 0.0],
+        [s[1], u[1], -f[1], 0.0],
+        [s[2], u[2], -f[2], 0.0],
+        [-dot(s, eye), -dot(u, eye), dot(f, eye), 1.0],
+    ];
+
+    let fy = 1.0 / (fov_y_rad.clamp(0.1, 2.8) * 0.5).tan();
+    let fx = fy / aspect.max(0.1);
+    let n = near.max(0.01);
+    let fa = far.max(n + 1.0);
+    let nf = 1.0 / (n - fa);
+    let proj = [
+        [fx, 0.0, 0.0, 0.0],
+        [0.0, fy, 0.0, 0.0],
+        [0.0, 0.0, fa * nf, -1.0],
+        [0.0, 0.0, fa * n * nf, 0.0],
+    ];
+
+    let mut vp = [[0.0f32; 4]; 4];
+    for c in 0..4 {
+        for r in 0..4 {
+            vp[c][r] = proj[0][r] * view[c][0]
+                + proj[1][r] * view[c][1]
+                + proj[2][r] * view[c][2]
+                + proj[3][r] * view[c][3];
+        }
+    }
+    vp
+}
+
+/// Bridge A: Render any `CereBuild` `CompiledAsset` directly into `AxonGFX`'s 4-target Vulkan G-Buffer
+/// (`albedo_rgba`, `normal_rgba`, `depth_motion_rgba`, `material_id_rgba`).
+pub fn render_compiled_asset_to_gbuffer(
+    renderer: &GBufferRenderer3D,
+    asset: &CompiledAsset,
+    width: u32,
+    height: u32,
+    uniforms: &FrameUniforms,
+) -> Result<GBufferFrame, String> {
+    renderer.render_mesh(width, height, &asset.vertices, &asset.indices, uniforms)
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
 // Unit Tests (Blackwell Vulkan GPU Lightmap + Meshlets + CBG2 + LOD + SDF + Spline)
 // ──────────────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_bridge_a_cerebuild_asset_to_axongfx_gbuffer() {
+        let renderer = GBufferRenderer3D::new().expect("Blackwell Vulkan GBufferRenderer3D");
+        let bldg = generate_parametric_building(42, ArchStyle::MedievalTimber, 3, 8.0, 6.0);
+        let w = 128u32;
+        let h = 72u32;
+        let eye = [0.0, 5.0, 12.5];
+        let vp = make_look_at_view_proj(eye, [0.0, 4.5, 0.0], w as f32 / h as f32, 0.9, 0.1, 120.0);
+        let uniforms = FrameUniforms {
+            view_proj: vp,
+            prev_view_proj: vp,
+            sun_dir_tod: [0.35, 0.85, 0.40, 0.0],
+            cam_pos_far: [eye[0], eye[1], eye[2], 120.0],
+        };
+        let frame = render_compiled_asset_to_gbuffer(&renderer, &bldg, w, h, &uniforms)
+            .expect("Bridge A Vulkan 4-target G-Buffer render");
+        assert_eq!(frame.albedo_rgba.len(), (w * h * 4) as usize);
+        assert_eq!(frame.normal_rgba.len(), (w * h * 4) as usize);
+        assert_eq!(frame.depth_motion_rgba.len(), (w * h * 4) as usize);
+        assert_eq!(frame.material_id_rgba.len(), (w * h * 4) as usize);
+        let lit_pixels = frame
+            .albedo_rgba
+            .chunks_exact(4)
+            .filter(|px| px[0] > 10 || px[1] > 10 || px[2] > 10)
+            .count();
+        assert!(lit_pixels > 200, "expected rendered building pixels, got {lit_pixels}");
+        let non_bg_mat = frame
+            .material_id_rgba
+            .chunks_exact(4)
+            .filter(|px| px[0] > 5 || px[1] > 5 || px[2] > 5)
+            .count();
+        assert!(non_bg_mat > 100, "expected semantic material_id pixels, got {non_bg_mat}");
+    }
 
     #[test]
     fn test_parametric_building_meshlets_and_cbg_roundtrip() {
