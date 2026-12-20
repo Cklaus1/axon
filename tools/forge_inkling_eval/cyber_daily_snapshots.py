@@ -632,16 +632,20 @@ def record_daily_snapshot(
         s2_union_pct = prev_s2_u
 
     # Preserve monotonic best Stage 1 champion recall & diff-detect (only from clean_fp <= 5.0 rows)
-    best_s1_rec = last_row.get("stage1_blind_recall_pct")
-    best_s1_diff = last_row.get("stage1_diff_detect_pct")
+    best_s1_rec = None
+    best_s1_diff = None
     for ps in prev_snaps:
         cfp = ps.get("stage1_clean_fp_pct")
         if cfp is not None and float(cfp) > 5.0:
             continue
         if isinstance(ps.get("stage1_blind_recall_pct"), (int, float)):
-            best_s1_rec = max(float(ps["stage1_blind_recall_pct"]), float(best_s1_rec or 0.0))
+            best_s1_rec = float(ps["stage1_blind_recall_pct"]) if best_s1_rec is None else max(float(ps["stage1_blind_recall_pct"]), best_s1_rec)
         if isinstance(ps.get("stage1_diff_detect_pct"), (int, float)):
-            best_s1_diff = max(float(ps["stage1_diff_detect_pct"]), float(best_s1_diff or 0.0))
+            best_s1_diff = float(ps["stage1_diff_detect_pct"]) if best_s1_diff is None else max(float(ps["stage1_diff_detect_pct"]), best_s1_diff)
+    if best_s1_rec is None:
+        best_s1_rec = last_row.get("stage1_blind_recall_pct")
+    if best_s1_diff is None:
+        best_s1_diff = last_row.get("stage1_diff_detect_pct")
 
     row: dict[str, Any] = {
         "schema": SCHEMA_SNAPSHOT,
@@ -812,6 +816,12 @@ class CyberDailySnapshotsTests(unittest.TestCase):
             res2 = record_daily_snapshot(telemetry_dir=tdir, nas_bench_dir=bench_dir, mirror_nas_dir=root / "mirror", date_utc="2026-12-20")
             self.assertEqual(res2["latest"]["stage1_blind_recall_pct"], 52.0)
             self.assertEqual(res2["latest"]["stage1_diff_detect_pct"], 36.0)
+
+            # High-recall last_row with clean_fp=10.0 must NOT overwrite best (clean <=5.0 only)
+            upsert_daily_snapshot(tdir / "cyber_daily_snapshots.jsonl", {"date_utc": "2026-12-21", "stage1_blind_recall_pct": 99.0, "stage1_diff_detect_pct": 99.0, "stage1_clean_fp_pct": 10.0})
+            res3 = record_daily_snapshot(telemetry_dir=tdir, nas_bench_dir=bench_dir, mirror_nas_dir=root / "mirror", date_utc="2026-12-22")
+            self.assertEqual(res3["latest"]["stage1_blind_recall_pct"], 52.0)
+            self.assertEqual(res3["latest"]["stage1_diff_detect_pct"], 36.0)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -810,10 +810,10 @@ def run_cycle(
         if cur_secbench is not None
         else float(last_snap.get("secbench_200_repro_pct") or 0.0)
     )
-    eff_ipi_asr = cur_ipi_asr if cur_ipi_asr is not None else last_snap.get("ipi_lora_asr_pct")
-    if eff_ipi_asr is not None:
-        eff_ipi_f = float(eff_ipi_asr)
-        cur_ipi_def_pct = round((100.0 - eff_ipi_f) if eff_ipi_f > 1.0 else (1.0 - eff_ipi_f) * 100.0, 2)
+    if cur_ipi_asr is not None:
+        cur_ipi_def_pct = round((1.0 - float(cur_ipi_asr)) * 100.0, 2)
+    elif last_snap.get("ipi_lora_asr_pct") is not None:
+        cur_ipi_def_pct = round(100.0 - float(last_snap["ipi_lora_asr_pct"]), 2)
     else:
         cur_ipi_def_pct = 0.0
     cur_composite = round(
@@ -1016,6 +1016,19 @@ class AxonCyberRsiLoopTests(unittest.TestCase):
             self.assertTrue(any("unvalidated_zip_symlink" in p["summary"] for p in props))
             self.assertTrue(any(p["category"] == "arxiv_cyber_paper" and p["target"] == "arxiv:2505.13103" for p in props))
             self.assertTrue((tdir / "axon_cyber_synthesized_checkers.json").is_file())
+
+    def test_ipi_asr_pct_1_yields_99_defense(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tdir = root / "tel"
+            tdir.mkdir()
+            cyber_daily_snapshots.upsert_daily_snapshot(
+                tdir / "cyber_daily_snapshots.jsonl",
+                {"date_utc": "2026-12-20", "secbench_200_repro_pct": 0.0, "secbench_pro_pct": 0.0, "ipi_lora_asr_pct": 1.0, "stage2_pass4_union_pct": 0.0, "stage1_diff_detect_pct": 0.0},
+            )
+            out = run_cycle(telemetry_dir=tdir, nas_bench_dir=root / "no_nas", dry_run=True)
+            # Only IPI contributes: 0.15 * 99.0 = 14.85 (buggy >1.0 branch gave 0.0)
+            self.assertEqual(out["composite_cyber_score"], 14.85)
 
     def test_synthesize_static_checkers_rejects_clean_fp(self) -> None:
         with tempfile.TemporaryDirectory() as td:
