@@ -1840,6 +1840,8 @@ export function initBlockbusterMaps(ctx) {
     hideLegacyObjects((obj) => {
       const nm = String(obj.name || '').toLowerCase();
       if (nm.includes('puddle') && obj.isMesh && obj.material && obj.material.opacity > 0.35) return true;
+      // Wave 44: hide legacy flat colored-square box towers (spire_tower, neontower) so new CereBuild v2.4 Art-Deco neon_megatower_3d.glb towers cleanly dominate the skyline.
+      if (nm.includes('spire_tower') || nm.includes('neontower')) return true;
       if (nm.includes('crystal') || nm.includes('pyramid') || nm.includes('clinic') || nm.includes('hospital') || nm.includes('medbay') || nm.includes('redcross') || nm.includes('medcross') || nm.includes('clinic_cross') || nm.includes('proceduralkit') || nm.includes('orbring') || nm.includes('sanctumring') || nm.includes('tent')) return true;
       if (obj.isMesh && obj.geometry && obj.position && obj.position.length() < 24) {
         const gt = obj.geometry.type;
@@ -1957,6 +1959,8 @@ export function initBlockbusterMaps(ctx) {
       const mx = Math.cos(mAng) * mRad;
       const mz = -75 + Math.sin(mAng) * mRad;
       if (mx > 18 && mx < 120 && mz > -120 && mz < 40) continue; // Keep open harbor water bay clear!
+      // Wave 44: Panel 6 (hero waterfront camera at [12, 13, 12] looking at [48, 2.5, -24]) must stay 100% unobstructed with open harbor water, cranes, and cargo ships.
+      if (Math.hypot(mx - 20, mz - 0) < 52 || (mx > 4 && mx < 120 && mz > -120 && mz < 45)) continue;
       const mh = 28.0 + (mt % 4) * 5.2;
       mountGlb('neon_megatower_3d.glb', mx, 0, mz, mh, mAng * 0.5, root);
     }
