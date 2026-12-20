@@ -1170,6 +1170,85 @@ class CandidateOperator(TokenMixerContract):
 
         return x + 0.5 * (out + gru_out) + self.rot_scale * (rot_out - out)
 ''',
+
+    "muse_glimmer_swa_nope_gated_mixer": '''
+class CandidateOperator(TokenMixerContract):
+    """Meta Muse-Glimmer-1.5 attention motif: 3:1 Local SWA-RoPE + Global NoPE, extreme GQA, QK-norm/scale, softcap, gated output."""
+    operator_kind = "token_mixer"
+    domain_mode = "llm"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.n_q = max(4, self.n_heads)
+        self.n_global = max(1, self.n_q // 4)
+        self.n_local = self.n_q - self.n_global
+        self.hd = max(4, d_model // self.n_q)
+        self.rope_dim = (self.hd // 2) * 2
+        self.local_window = 8
+        self.norm = nn.LayerNorm(d_model)
+        self.q_proj = nn.Linear(d_model, self.n_q * self.hd, bias=False)
+        self.k_proj = nn.Linear(d_model, self.hd, bias=False)
+        self.v_proj = nn.Linear(d_model, self.hd, bias=False)
+        self.attn_gate = nn.Linear(d_model, self.n_q * self.hd, bias=False)
+        self.o_proj = nn.Linear(self.n_q * self.hd, d_model, bias=False)
+        self.qk_scale = nn.Parameter(torch.full((1,), 3.87))
+        self.out_mult = nn.Parameter(torch.full((1,), 0.5))
+
+    def kv_bytes_per_token(self) -> int:
+        return self.hd * 4
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        q = self.q_proj(h).view(B, T, self.n_q, self.hd).transpose(1, 2)
+        k = self.k_proj(h).view(B, T, 1, self.hd).transpose(1, 2)
+        v = self.v_proj(h).view(B, T, 1, self.hd).transpose(1, 2)
+
+        q_loc = q[:, : self.n_local]
+        q_glob = q[:, self.n_local :]
+
+        # Apply RoPE (theta=500000) to local SWA heads only; global heads stay NoPE
+        half_r = self.rope_dim // 2
+        pos = torch.arange(T, device=x.device, dtype=h.dtype)
+        inv_freq = 1.0 / (500000.0 ** (torch.arange(0, half_r, device=x.device, dtype=h.dtype) / max(1, half_r)))
+        freqs = torch.outer(pos, inv_freq)
+        cos = torch.cos(freqs).view(1, 1, T, half_r)
+        sin = torch.sin(freqs).view(1, 1, T, half_r)
+
+        ql1 = q_loc[..., :half_r]
+        ql2 = q_loc[..., half_r : self.rope_dim]
+        q_loc_rot = torch.cat([ql1 * cos - ql2 * sin, ql1 * sin + ql2 * cos, q_loc[..., self.rope_dim :]], dim=-1)
+
+        kl1 = k[..., :half_r]
+        kl2 = k[..., half_r : self.rope_dim]
+        k_loc_rot = torch.cat([kl1 * cos - kl2 * sin, kl1 * sin + kl2 * cos, k[..., self.rope_dim :]], dim=-1)
+
+        # QK normalization + learnable qk_scale (Muse-Glimmer qk_scale_factor=3.87) + logit softcap=20.0
+        q_loc_n = F.normalize(q_loc_rot, dim=-1, eps=1e-6)
+        k_loc_n = F.normalize(k_loc_rot, dim=-1, eps=1e-6)
+        q_glob_n = F.normalize(q_glob, dim=-1, eps=1e-6)
+        k_glob_n = F.normalize(k, dim=-1, eps=1e-6)
+
+        idx = torch.arange(T, device=x.device)
+        dist = idx.unsqueeze(1) - idx.unsqueeze(0)
+        causal_mask = dist >= 0
+        swa_mask = causal_mask & (dist < self.local_window)
+
+        s_loc = torch.matmul(q_loc_n, k_loc_n.transpose(-2, -1)) * self.qk_scale
+        s_loc = 20.0 * torch.tanh(s_loc / 20.0)
+        s_loc = s_loc.masked_fill(~swa_mask.unsqueeze(0).unsqueeze(0), -1e4)
+        out_loc = torch.matmul(torch.softmax(s_loc, dim=-1), v)
+
+        s_glob = torch.matmul(q_glob_n, k_glob_n.transpose(-2, -1)) * self.qk_scale
+        s_glob = 20.0 * torch.tanh(s_glob / 20.0)
+        s_glob = s_glob.masked_fill(~causal_mask.unsqueeze(0).unsqueeze(0), -1e4)
+        out_glob = torch.matmul(torch.softmax(s_glob, dim=-1), v)
+
+        merged = torch.cat([out_loc, out_glob], dim=1).transpose(1, 2).contiguous().view(B, T, self.n_q * self.hd)
+        gated = merged * torch.sigmoid(self.attn_gate(h))
+        return x + self.out_mult * self.o_proj(gated)
+''',
 }
 
 # Merge in the 10 specialized RSI domain seeds (verifier, surrogate, router, encoder, diffusion).
