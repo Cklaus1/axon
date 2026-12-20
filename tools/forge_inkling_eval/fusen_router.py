@@ -906,7 +906,10 @@ TIER_CAPABILITIES: dict[str, dict[str, Any]] = {
     "tier_3_gemini": {"supports_tools": True, "max_ctx_tokens": 1000000, "supports_effort_high": True},
     "tier_3_frontier": {"supports_tools": True, "max_ctx_tokens": 200000, "supports_effort_high": True},
     "tier_3_agy_neon": {"supports_tools": True, "max_ctx_tokens": 200000, "supports_effort_high": True},
-    "tier_2_muse_local": {"supports_tools": True, "max_ctx_tokens": 131072, "supports_effort_high": True},
+    # tier_2_muse_local hard context budget = 32768 (muse-glimmer-15.service /v1/chat/completions).
+    # Declaring 131072 here would allow `max_tokens` overflows on large contexts and trigger an
+    # HTTP 400 "input length + max_tokens exceeds max context length (32768)". Cap to 32768.
+    "tier_2_muse_local": {"supports_tools": True, "max_ctx_tokens": 32768, "supports_effort_high": True},
 }
 
 
@@ -1211,6 +1214,10 @@ _CERED_OPENAI_TOP_KEYS = frozenset({
 
 CERED_MAX_TOKENS = 32768  # cered hard max_tokens limit; requests above clamp to avoid HTTP 400
 CERED_DEFAULT_MAX_TOKENS = 32768  # match hard cap — local thinking models (cereworld) need full budget for write/edit JSON tool calls
+# Hard output-token cap for the local Muse-Glimmer-1.5 endpoint (`muse-glimmer-15.service` on :18315
+# uses `--context 32768`). Combined input+output must fit 32768; we cap output at 8192 so a
+# `max_tokens` lifted by `CERED_DEFAULT_MAX_TOKENS` (32768) cannot overflow the KV budget.
+MUSE_LOCAL_MAX_TOKENS = 8192
 
 _CERED_MSG_KEYS_BY_ROLE: dict[str, frozenset[str]] = {
     "system": frozenset({"role", "content", "name"}),
@@ -4966,16 +4973,21 @@ class FusenRouterEngine:
             _oai_mt = _raw_mt
         else:
             _oai_mt = CERED_DEFAULT_MAX_TOKENS if oai_tools else 8192
-        if oai_tools and 1024 <= _oai_mt < CERED_MAX_TOKENS:
+        if tier == "tier_2_muse_local":
+            _oai_mt = min(_oai_mt, MUSE_LOCAL_MAX_TOKENS)
+        elif oai_tools and 1024 <= _oai_mt < CERED_MAX_TOKENS:
             # lift mid-sized caps for tool-bearing calls (preserves tiny canary caps < 1024)
             _oai_mt = CERED_MAX_TOKENS
         oai_payload: dict[str, Any] = {
             "model": model,
             "messages": oai_msgs,
-            "max_tokens": min(_oai_mt, CERED_MAX_TOKENS),
+            "max_tokens": min(_oai_mt, MUSE_LOCAL_MAX_TOKENS if tier == "tier_2_muse_local" else CERED_MAX_TOKENS),
             "temperature": float(clean_body.get("temperature", 0.2)),
             "stream": False,
         }
+        if tier == "tier_2_muse_local" and not isinstance(clean_body.get("reasoning"), dict):
+            _re = clean_body.get("reasoning_effort")
+            oai_payload["reasoning_effort"] = _re if isinstance(_re, str) and _re.strip() else "low"
         if isinstance(clean_body.get("chat_template_kwargs"), dict):
             oai_payload["chat_template_kwargs"] = dict(clean_body["chat_template_kwargs"])
         elif _is_thinking_disabled(clean_body):
