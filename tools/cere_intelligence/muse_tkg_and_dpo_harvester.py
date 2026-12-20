@@ -329,6 +329,8 @@ def harvest_from_escalations(
                     "chosen": chosen_text,
                     "rejected": rejected_text,
                     "split": "train",
+                    "verified": True,
+                    "wrong_accepted": False,
                     "chosen_chars": len(chosen_text),
                     "rejected_chars": len(rejected_text),
                     "ts_et": now_et(),
@@ -480,6 +482,8 @@ def run_self_test() -> dict[str, Any]:
         for row in dpo_lines:
             assert row["schema"] == SCHEMA_DPO
             assert row["teacher"] == "muse-glimmer-1.5-30b-nvfp4"
+            assert row["verified"] is True
+            assert row["wrong_accepted"] is False
             assert not HOLDOUT_B_RE.search(json.dumps(row))
 
         return {
