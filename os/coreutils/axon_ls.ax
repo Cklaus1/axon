@@ -1,0 +1,144 @@
+// os/coreutils/axon_ls.ax — Zero-glibc verified Axon OS `ls` (`ls [-a] [dir]`).
+// Uses Linux `SYS_getdents64` + `mmap` arena lexicographic sort; matches `LC_ALL=C ls -1`.
+
+@[verified]
+@[never_panics]
+fn cmp_cstr(a: i64, b: i64) -> i64 {
+    let mut k = 0
+    while k < 512 {
+        let ca = sys_mem_get_u8(a, k)
+        let cb = sys_mem_get_u8(b, k)
+        if ca != cb {
+            return ca - cb
+        }
+        if ca == 0 {
+            return 0
+        }
+        k += 1
+    }
+    0
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    let mut show_all = 0
+    let mut dir_idx = -1
+    let mut i = 1
+    while i < argc {
+        let b0 = sys_argv_byte(argv, i, 0)
+        let b1 = sys_argv_byte(argv, i, 1)
+        let b2 = sys_argv_byte(argv, i, 2)
+        if b0 == 45 && b1 == 97 && b2 == 0 {
+            show_all = 1
+        } else {
+            dir_idx = i
+        }
+        i += 1
+    }
+
+    let arena = sys_mmap_anon(2097152)
+    if arena <= 0 {
+        return 1
+    }
+    let path_buf = arena
+    let dent_buf = arena + 4096
+    let names_buf = arena + 69632
+    let ptrs_buf = arena + 1048576
+
+    if dir_idx < 0 {
+        sys_mem_set_u8(path_buf, 0, 46)
+        sys_mem_set_u8(path_buf, 1, 0)
+    } else {
+        let mut k = 0
+        while k < 4095 {
+            let ch = sys_argv_byte(argv, dir_idx, k)
+            if ch <= 0 {
+                break
+            }
+            sys_mem_set_u8(path_buf, k, ch)
+            k += 1
+        }
+        sys_mem_set_u8(path_buf, k, 0)
+    }
+
+    let fd = sys_open_cstr(path_buf, 65536, 0)
+    if fd < 0 {
+        sys_write_str(2, "axon-ls: cannot open directory\n")
+        sys_munmap(arena, 2097152)
+        return 1
+    }
+
+    let mut count = 0
+    let mut names_used = 0
+    let mut nread = sys_getdents64(fd, dent_buf, 65536)
+    while nread > 0 {
+        let mut off = 0
+        while off < nread {
+            let lo = sys_mem_get_u8(dent_buf, off + 16)
+            let hi = sys_mem_get_u8(dent_buf, off + 17)
+            let reclen = lo + hi * 256
+            if reclen <= 0 {
+                break
+            }
+            let first = sys_mem_get_u8(dent_buf, off + 19)
+            if show_all == 1 || first != 46 {
+                if count < 65536 && names_used < 900000 {
+                    let dst = names_buf + names_used
+                    let mut j = 0
+                    while j < 512 {
+                        let ch = sys_mem_get_u8(dent_buf, off + 19 + j)
+                        sys_mem_set_u8(dst, j, ch)
+                        j += 1
+                        if ch == 0 {
+                            break
+                        }
+                    }
+                    sys_mem_set_i64(ptrs_buf, count, dst)
+                    count += 1
+                    names_used += j
+                }
+            }
+            off += reclen
+        }
+        nread = sys_getdents64(fd, dent_buf, 65536)
+    }
+    sys_close(fd)
+
+    // Deterministic insertion sort in C locale byte order.
+    let mut s = 1
+    while s < count {
+        let key = sys_mem_get_i64(ptrs_buf, s)
+        let mut j = s - 1
+        while j >= 0 {
+            let cur = sys_mem_get_i64(ptrs_buf, j)
+            if cmp_cstr(cur, key) > 0 {
+                sys_mem_set_i64(ptrs_buf, j + 1, cur)
+                j -= 1
+            } else {
+                break
+            }
+        }
+        sys_mem_set_i64(ptrs_buf, j + 1, key)
+        s += 1
+    }
+
+    let mut idx = 0
+    while idx < count {
+        let p = sys_mem_get_i64(ptrs_buf, idx)
+        let mut len = 0
+        while len < 512 {
+            if sys_mem_get_u8(p, len) == 0 {
+                break
+            }
+            len += 1
+        }
+        if len > 0 {
+            sys_write_buf(1, p, len)
+        }
+        sys_write_byte(10)
+        idx += 1
+    }
+    sys_munmap(arena, 2097152)
+    0
+}

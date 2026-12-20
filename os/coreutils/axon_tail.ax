@@ -1,0 +1,101 @@
+// os/coreutils/axon_tail.ax — Zero-glibc verified Axon OS `tail` (`tail [-n N] [file]`).
+// Exact byte-for-byte parity with GNU `tail` on stdin and files up to 16 MiB.
+
+@[verified]
+@[never_panics]
+fn parse_u64_arg(argv: i64, idx: i64) -> i64 {
+    let mut val = 0
+    let mut off = 0
+    while off < 20 {
+        let ch = sys_argv_byte(argv, idx, off)
+        if ch < 48 || ch > 57 {
+            break
+        }
+        val = val * 10 + (ch - 48)
+        off += 1
+    }
+    val
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    let mut n_lines = 10
+    let mut file_idx = -1
+    let mut i = 1
+    while i < argc {
+        let b0 = sys_argv_byte(argv, i, 0)
+        let b1 = sys_argv_byte(argv, i, 1)
+        let b2 = sys_argv_byte(argv, i, 2)
+        if b0 == 45 && b1 == 110 && b2 == 0 && i + 1 < argc {
+            n_lines = parse_u64_arg(argv, i + 1)
+            i += 2
+        } else {
+            file_idx = i
+            i += 1
+        }
+    }
+    if n_lines <= 0 {
+        return 0
+    }
+    let mut fd = 0
+    if file_idx >= 0 {
+        fd = sys_open_argv_ro(argv, file_idx)
+        if fd < 0 {
+            sys_write_str(2, "axon-tail: open failed\n")
+            return 1
+        }
+    }
+    let cap = 16777216
+    let buf = sys_mmap_anon(cap)
+    if buf <= 0 {
+        if file_idx >= 0 { sys_close(fd) }
+        return 1
+    }
+    let mut total = 0
+    while total < cap {
+        let mut want = 65536
+        if cap - total < want {
+            want = cap - total
+        }
+        let n = sys_read_buf(fd, buf + total, want)
+        if n <= 0 {
+            break
+        }
+        total += n
+    }
+    if file_idx >= 0 {
+        sys_close(fd)
+    }
+    if total == 0 {
+        sys_munmap(buf, cap)
+        return 0
+    }
+    let mut pos = total - 1
+    if sys_mem_get_u8(buf, pos) == 10 {
+        pos -= 1
+    }
+    let mut found = 0
+    let mut start = 0
+    while pos >= 0 {
+        if sys_mem_get_u8(buf, pos) == 10 {
+            found += 1
+            if found == n_lines {
+                start = pos + 1
+                break
+            }
+        }
+        pos -= 1
+    }
+    let mut sent = start
+    while sent < total {
+        let w = sys_write_buf(1, buf + sent, total - sent)
+        if w <= 0 {
+            sys_munmap(buf, cap)
+            return 1
+        }
+        sent += w
+    }
+    sys_munmap(buf, cap)
+    0
+}

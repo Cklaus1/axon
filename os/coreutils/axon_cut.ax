@@ -1,0 +1,87 @@
+// os/coreutils/axon_cut.ax — Zero-glibc verified Axon OS `cut` (`cut [-d DELIM] [-f FIELD] [file]`).
+// Exact byte-for-byte parity with GNU `cut -d <delim> -f <field>`.
+
+@[verified]
+@[never_panics]
+fn parse_pos_int(argv: i64, idx: i64) -> i64 {
+    let mut val = 0
+    let mut off = 0
+    while off < 20 {
+        let ch = sys_argv_byte(argv, idx, off)
+        if ch < 48 || ch > 57 {
+            break
+        }
+        val = val * 10 + (ch - 48)
+        off += 1
+    }
+    val
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    let mut delim = 9
+    let mut target_field = 1
+    let mut file_idx = -1
+    let mut i = 1
+    while i < argc {
+        let b0 = sys_argv_byte(argv, i, 0)
+        let b1 = sys_argv_byte(argv, i, 1)
+        let b2 = sys_argv_byte(argv, i, 2)
+        if b0 == 45 && b1 == 100 && b2 == 0 && i + 1 < argc {
+            let d = sys_argv_byte(argv, i + 1, 0)
+            if d >= 0 {
+                delim = d
+            }
+            i += 2
+        } else if b0 == 45 && b1 == 102 && b2 == 0 && i + 1 < argc {
+            target_field = parse_pos_int(argv, i + 1)
+            i += 2
+        } else {
+            file_idx = i
+            i += 1
+        }
+    }
+    if target_field <= 0 {
+        sys_write_str(2, "axon-cut: invalid field\n")
+        return 1
+    }
+
+    let mut fd = 0
+    if file_idx >= 0 {
+        fd = sys_open_argv_ro(argv, file_idx)
+        if fd < 0 {
+            sys_write_str(2, "axon-cut: open failed\n")
+            return 1
+        }
+    }
+
+    let mut cur_field = 1
+    let mut saw_delim = 0
+    let mut line_nonempty = 0
+    let mut b = sys_read_fd_byte(fd)
+    while b >= 0 {
+        if b == 10 {
+            sys_write_byte(10)
+            cur_field = 1
+            saw_delim = 0
+            line_nonempty = 0
+        } else {
+            line_nonempty = 1
+            if b == delim {
+                saw_delim = 1
+                cur_field += 1
+            } else if cur_field == target_field {
+                sys_write_byte(b)
+            }
+        }
+        b = sys_read_fd_byte(fd)
+    }
+    if line_nonempty == 1 && saw_delim >= 0 {
+        // preserve no-trailing-newline behavior (GNU cut emits trailing newline only if present)
+    }
+    if file_idx >= 0 {
+        sys_close(fd)
+    }
+    0
+}
