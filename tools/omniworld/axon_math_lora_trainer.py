@@ -47,6 +47,8 @@ DEFAULT_DPO_OUT = Path("/var/lib/axon-forge/trainloop-intake/axon_math_lora_dpo_
 DEFAULT_ADAPTER_DIR = Path("/var/lib/axon-forge/adapters/qwen4-35b-axon-math-lora-v1")
 DEFAULT_CERE_MIRROR = Path("/root/cere/lora/qwen4-35b-axon-math-lora-v1")
 DEFAULT_RECEIPT = Path("/var/lib/axon-forge/telemetry/AXON_MATH_LORA_TRAINER_RECEIPT.json")
+DEFAULT_NEURAL_TRACE = Path("/var/lib/axon-math/receipts/neural_proposer_trace.jsonl")
+DEFAULT_DREAMER_ROLLOUTS = Path("/var/lib/axon-forge/telemetry/axon_math_dreamer_rollouts.jsonl")
 
 
 def _now_utc() -> str:
@@ -279,6 +281,50 @@ def build_math_lora_datasets(
     }
 
 
+def summarize_ab_lift(
+    trace_path: Path = DEFAULT_NEURAL_TRACE,
+    rollout_path: Path = DEFAULT_DREAMER_ROLLOUTS,
+) -> dict[str, Any]:
+    """Aggregate LoRA (`math_lora`) vs `base` solve/proof rates across neural proposer and dreamer logs."""
+    neural_arms: dict[str, dict[str, int]] = {"base": {"total": 0, "proved": 0}, "math_lora": {"total": 0, "proved": 0}}
+    for rec in _iter_jsonl(trace_path):
+        arm = str(rec.get("adapter_arm") or "base")
+        if arm not in neural_arms:
+            neural_arms[arm] = {"total": 0, "proved": 0}
+        neural_arms[arm]["total"] += 1
+        if rec.get("outcome") == "proved":
+            neural_arms[arm]["proved"] += 1
+
+    dreamer_arms: dict[str, dict[str, int]] = {"base": {"total": 0, "proved": 0}, "math_lora": {"total": 0, "proved": 0}}
+    for rec in _iter_jsonl(rollout_path):
+        arm = str(rec.get("adapter_arm") or "base")
+        if arm not in dreamer_arms:
+            dreamer_arms[arm] = {"total": 0, "proved": 0}
+        dreamer_arms[arm]["total"] += 1
+        if rec.get("decision") in ("VERIFIED_NOVEL_THEOREM", "SHARPENED_AFTER_O1"):
+            dreamer_arms[arm]["proved"] += 1
+
+    def _rate(d: dict[str, int]) -> float | None:
+        return round(d["proved"] / d["total"], 4) if d["total"] > 0 else None
+
+    n_base_r = _rate(neural_arms["base"])
+    n_lora_r = _rate(neural_arms["math_lora"])
+    d_base_r = _rate(dreamer_arms["base"])
+    d_lora_r = _rate(dreamer_arms["math_lora"])
+    return {
+        "neural_proposer": {
+            "base": {**neural_arms["base"], "rate": n_base_r},
+            "math_lora": {**neural_arms["math_lora"], "rate": n_lora_r},
+            "lift_delta": round(n_lora_r - n_base_r, 4) if (n_base_r is not None and n_lora_r is not None) else None,
+        },
+        "math_dreamer": {
+            "base": {**dreamer_arms["base"], "rate": d_base_r},
+            "math_lora": {**dreamer_arms["math_lora"], "rate": d_lora_r},
+            "lift_delta": round(d_lora_r - d_base_r, 4) if (d_base_r is not None and d_lora_r is not None) else None,
+        },
+    }
+
+
 def run_math_lora_pipeline(
     sft_src: Path = DEFAULT_SFT_SRC,
     neg_src: Path = DEFAULT_NEG_SRC,
@@ -290,6 +336,8 @@ def run_math_lora_pipeline(
     adapter_dir: Path = DEFAULT_ADAPTER_DIR,
     cere_mirror_dir: Path = DEFAULT_CERE_MIRROR,
     receipt_path: Path = DEFAULT_RECEIPT,
+    trace_path: Path = DEFAULT_NEURAL_TRACE,
+    rollout_path: Path = DEFAULT_DREAMER_ROLLOUTS,
     train: bool = False,
     min_free_vram_gb: float = 24.0,
     allow_blackout: bool = False,
@@ -407,6 +455,7 @@ def run_math_lora_pipeline(
                 status = "TRAIN_FAILED_SAFE"
                 reason = f"Safe abort before promotion: {str(exc)[:240]}"
 
+    ab_lift = summarize_ab_lift(trace_path=trace_path, rollout_path=rollout_path)
     receipt = {
         "schema": SCHEMA,
         "ts_et": _now_et(),
@@ -419,6 +468,7 @@ def run_math_lora_pipeline(
         "promoted": promoted,
         "reason": reason,
         "dataset": ds_stats,
+        "ab_lift": ab_lift,
         "train_metrics": train_metrics,
         "adapter_dir": str(adapter_dir),
         "wrong_acc": 0,
@@ -489,6 +539,32 @@ def self_test() -> int:
             encoding="utf-8",
         )
 
+        # Seed synthetic A/B trace & rollout logs to verify summarize_ab_lift()
+        trace_p = root / "trace.jsonl"
+        trace_p.write_text(
+            "\n".join(
+                [
+                    json.dumps({"adapter_arm": "base", "outcome": "unsolved_round"}),
+                    json.dumps({"adapter_arm": "base", "outcome": "proved"}),
+                    json.dumps({"adapter_arm": "math_lora", "outcome": "proved"}),
+                    json.dumps({"adapter_arm": "math_lora", "outcome": "proved"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        rollout_p = root / "rollouts.jsonl"
+        rollout_p.write_text(
+            "\n".join(
+                [
+                    json.dumps({"adapter_arm": "base", "decision": "FALSIFIED_BY_O1"}),
+                    json.dumps({"adapter_arm": "math_lora", "decision": "VERIFIED_NOVEL_THEOREM"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
         # Verify VRAM guard defers safely when GPU 0 free VRAM is below threshold!
         rep = run_math_lora_pipeline(
             sft_src=sft_src,
@@ -501,6 +577,8 @@ def self_test() -> int:
             adapter_dir=root / "adapter",
             cere_mirror_dir=root / "mirror",
             receipt_path=root / "receipt.json",
+            trace_path=trace_p,
+            rollout_path=rollout_p,
             train=True,
             min_free_vram_gb=24.0,
             allow_blackout=True,
@@ -510,6 +588,8 @@ def self_test() -> int:
         assert rep["status"] == "DEFERRED_VRAM_HEADROOM", rep
         assert rep["dataset"]["sft_count"] == 2, rep
         assert rep["dataset"]["dpo_count"] == 2, rep
+        assert rep["ab_lift"]["neural_proposer"]["lift_delta"] == 0.5, rep["ab_lift"]
+        assert rep["ab_lift"]["math_dreamer"]["lift_delta"] == 1.0, rep["ab_lift"]
         assert (root / "sft_out.jsonl").exists() and (root / "dpo_out.jsonl").exists()
         assert (root / "receipt.json").exists()
         print(json.dumps({"self_test": "PASS", "receipt": rep}, indent=2))

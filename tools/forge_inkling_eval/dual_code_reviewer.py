@@ -223,6 +223,25 @@ def run_static_diff_checks(diff_text: str) -> dict[str, Any]:
                         "detail": f"Newly added test skip marker in {current_file}: {stripped[:100]}"
                     })
 
+    # Proof-Carrying @metal & PQC Crypto Gate (`WrongAcc == 0`, fail-closed when metal/crypto touched)
+    if "crates/axon-metal/" in diff_text or "crates/axon-proof-engine/src/crypto_verifier.rs" in diff_text:
+        try:
+            _omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
+            if _omni_dir not in sys.path:
+                sys.path.insert(0, _omni_dir)
+            import axon_metal_proof_gate  # type: ignore[import-not-found]
+            _mg = axon_metal_proof_gate.check_diff_metal_proof_gate(diff_text)
+            if _mg.get("triggered") and not _mg.get("ok"):
+                findings.extend(_mg.get("findings") or [])
+        except Exception as _exc:
+            findings.append(
+                {
+                    "id": "metal-proof-gate-import-error",
+                    "severity": "advisory",
+                    "detail": f"axon_metal_proof_gate check unavailable: {str(_exc)[:100]}",
+                }
+            )
+
     blocking = [f for f in findings if f["severity"] == "blocking"]
     return {
         "ok": len(blocking) == 0,

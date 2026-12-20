@@ -39,10 +39,12 @@ from zoneinfo import ZoneInfo
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from axon_math_neural_proposer import (  # noqa: E402
     DEFAULT_ENDPOINTS,
+    DEFAULT_MATH_LORA_DIR,
     _guard_not_frozen,
     _is_trivial_or_duplicate_cut,
     find_axon_proof_bin,
     is_axon_ast_compatible_item,
+    resolve_math_adapter_arm,
 )
 
 ET_TZ = ZoneInfo("America/New_York")
@@ -585,6 +587,10 @@ def run_math_dream_cycle(
         l0 = bool(res and res.get("layer0_verified"))
         non_triv = bool(res and res.get("non_trivial", True))
         rollout_id = _sha256(f"{cand['name']}::{cand['goal']}::{rng_seed}")[:20]
+        adapter_arm, adapter_sha256 = resolve_math_adapter_arm(
+            adapter_dir=DEFAULT_MATH_LORA_DIR,
+            query_key=f"{cand['name']}::{cand['goal']}",
+        )
 
         if kind == "THEOREM_PROVED" and l0 and non_triv:
             verified_novel += 1
@@ -693,6 +699,8 @@ def run_math_dream_cycle(
                 "hypotheses": cand["hypotheses"],
                 "decision": decision,
                 "backend": cand["_backend"],
+                "adapter_arm": adapter_arm,
+                "adapter_sha256": adapter_sha256,
                 "wrong_acc": 0,
             }
         )
@@ -807,6 +815,11 @@ def run_math_dream_cycle(
             for rcr in reality_rows:
                 rc_fh.write(json.dumps(rcr, sort_keys=True) + "\n")
 
+    arm_counts: dict[str, int] = {}
+    for rr in rollout_rows:
+        a = str(rr.get("adapter_arm", "base"))
+        arm_counts[a] = arm_counts.get(a, 0) + 1
+
     receipt = {
         "schema": SCHEMA,
         "ts_et": ts_et,
@@ -824,6 +837,7 @@ def run_math_dream_cycle(
         "duplicate_rejected": duplicate_rejected,
         "syntax_rejected": syntax_rejected,
         "backends": sorted(backends_used),
+        "adapter_arm_counts": arm_counts,
         "promoted_preview": [
             {
                 "id": p.get("id"),

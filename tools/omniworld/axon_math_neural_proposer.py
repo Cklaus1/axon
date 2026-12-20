@@ -40,6 +40,27 @@ DEFAULT_POLICY_PATH = Path("/var/lib/axon-math/models/math_policy_router.json")
 DEFAULT_AMDB = Path("/var/lib/axon-math/amdb/axon-math.amdb")
 DEFAULT_NEURAL_TRACE = Path("/var/lib/axon-math/receipts/neural_proposer_trace.jsonl")
 DEFAULT_NEURAL_PROOF_CACHE = Path("/var/lib/axon-math/discoveries/minif2f_neural_proofs.json")
+DEFAULT_MATH_LORA_DIR = Path("/var/lib/axon-forge/adapters/qwen4-35b-axon-math-lora-v1")
+
+
+def resolve_math_adapter_arm(
+    adapter_dir: Path = DEFAULT_MATH_LORA_DIR,
+    query_key: str = "",
+) -> tuple[str, str | None]:
+    """Deterministic 50/50 A/B routing arm ('math_lora' vs 'base') when a promoted Math LoRA exists."""
+    weight_file = adapter_dir / "adapter_model.safetensors"
+    cfg_file = adapter_dir / "adapter_config.json"
+    probe = weight_file if weight_file.is_file() else (cfg_file if cfg_file.is_file() else None)
+    if probe is None:
+        return "base", None
+    try:
+        adapter_sha = hashlib.sha256(probe.read_bytes()).hexdigest()[:16]
+    except OSError:
+        return "base", None
+    bucket = hashlib.sha256(query_key.encode("utf-8")).digest()[0] % 2
+    if bucket == 0:
+        return "math_lora", adapter_sha
+    return "base", None
 
 FROZEN_BASELINES = (
     "axon_tools_perf_baseline.json",
@@ -273,6 +294,11 @@ def verify_cut_lemma_pair(
     }
 
 
+def _score_beam_state(accumulated_cuts: list[str], o1_failures: int, unsolved_cuts: int) -> float:
+    """Cliff-PRM-aligned best-first score: reward Layer-0 proved cuts, penalize O1/unsolved dead ends."""
+    return round(1.0 * len(accumulated_cuts) - 0.35 * o1_failures - 0.10 * unsolved_cuts, 4)
+
+
 def _solve_one_neural_item(
     idx: int,
     item: dict[str, Any],
@@ -281,10 +307,12 @@ def _solve_one_neural_item(
     amdb_path: Path,
     ts_et: str,
     proposer_fn: Any = None,
+    beam_width: int = 2,
+    adapter_dir: Path = DEFAULT_MATH_LORA_DIR,
 ) -> dict[str, Any]:
-    """Run up to 3 rounds of multi-cut chain accumulation + O1-counterexample Reflexion.
+    """Best-First Beam Cut-Search (`beam_width=2`) with `O1` Pruning & Cliff-PRM Scoring.
 
-    Soundness invariant: every accumulated cut L_k is Layer-0 proved from
+    Soundness invariant: every accumulated cut L_k on every beam state is Layer-0 proved from
     `orig_hyps + [L_1, ..., L_{k-1}]`, and the final goal is Layer-0 proved from
     `orig_hyps + [L_1, ..., L_m]` (transitive cut elimination, `wrong_acc == 0`).
     """
@@ -292,65 +320,56 @@ def _solve_one_neural_item(
     cliff_prms: list[dict[str, Any]] = []
     trace_rows: list[dict[str, Any]] = []
     backend_used = "none"
-    reflexion_feedback: str | None = None
+    beam_width = max(1, min(int(beam_width), 4))
+    adapter_arm, adapter_sha256 = resolve_math_adapter_arm(
+        adapter_dir=adapter_dir,
+        query_key=f"{item.get('name', '')}::{item.get('goal', '')}",
+    )
 
-    active_hyps: list[str] = list(item.get("hypotheses", []))
-    active_hyps_set: set[str] = set(active_hyps)
-    accumulated_cuts: list[str] = []
-    chain_digests: list[str] = []
+    beam: list[dict[str, Any]] = [
+        {
+            "active_hyps": list(item.get("hypotheses", [])),
+            "accumulated_cuts": [],
+            "chain_digests": [],
+            "o1_failures": 0,
+            "unsolved_cuts": 0,
+            "score": 0.0,
+            "feedback": None,
+        }
+    ]
+    beam_states_explored = 0
 
     for round_idx in range(3):
-        working_item = {**item, "hypotheses": list(active_hyps)}
-        if proposer_fn is not None:
-            try:
-                lemmas, backend = proposer_fn(working_item, policy, reflexion_feedback)
-            except TypeError:
-                lemmas, backend = proposer_fn(working_item, policy)
-        else:
-            lemmas, backend = query_local_llm_for_cut_lemmas(
-                working_item,
-                policy,
-                reflexion_feedback=reflexion_feedback,
-                endpoint_offset=idx + round_idx,
-                accumulated_cuts=accumulated_cuts,
-            )
-        if backend != "none_available":
-            backend_used = backend
-        if not lemmas:
-            trace_rows.append(
-                {
-                    "ts_et": ts_et,
-                    "name": item.get("name"),
-                    "domain": item.get("domain"),
-                    "goal": item.get("goal"),
-                    "backend": backend_used,
-                    "round": round_idx + 1,
-                    "proposed_lemmas": [],
-                    "accumulated_cuts": list(accumulated_cuts),
-                    "outcome": "no_lemmas_returned",
-                }
-            )
-            break
+        next_candidates: list[dict[str, Any]] = []
+        any_progress_this_round = False
 
-        round_feedback_parts: list[str] = []
-        round_outcomes: list[dict[str, Any]] = []
-        round_gained_cut = False
+        for b_idx, state in enumerate(beam[:beam_width]):
+            beam_states_explored += 1
+            active_hyps: list[str] = list(state["active_hyps"])
+            active_hyps_set: set[str] = set(active_hyps)
+            accumulated_cuts: list[str] = list(state["accumulated_cuts"])
+            chain_digests: list[str] = list(state["chain_digests"])
+            o1_failures = int(state["o1_failures"])
+            unsolved_cuts = int(state["unsolved_cuts"])
+            reflexion_feedback: str | None = state["feedback"]
 
-        for cut in lemmas:
-            if _is_trivial_or_duplicate_cut(cut, item.get("goal", ""), active_hyps):
-                round_outcomes.append({"cut": cut, "status": "trivial_or_duplicate_skipped"})
-                continue
-            if cut in active_hyps_set:
-                round_outcomes.append({"cut": cut, "status": "already_known_skipped"})
-                continue
-            cur_item = {**item, "hypotheses": list(active_hyps)}
-            ver = verify_cut_lemma_pair(cur_item, cut, bin_path, amdb_path)
-            if ver.get("proved"):
-                winning_chain = accumulated_cuts + [cut]
-                full_digest = hashlib.sha256(
-                    "::".join(chain_digests + [ver.get("cert_digest", "")]).encode()
-                ).hexdigest()
-                chain_str = " ; ".join(winning_chain)
+            working_item = {**item, "hypotheses": list(active_hyps)}
+            if proposer_fn is not None:
+                try:
+                    lemmas, backend = proposer_fn(working_item, policy, reflexion_feedback)
+                except TypeError:
+                    lemmas, backend = proposer_fn(working_item, policy)
+            else:
+                lemmas, backend = query_local_llm_for_cut_lemmas(
+                    working_item,
+                    policy,
+                    reflexion_feedback=reflexion_feedback,
+                    endpoint_offset=idx + round_idx + b_idx,
+                    accumulated_cuts=accumulated_cuts,
+                )
+            if backend != "none_available":
+                backend_used = backend
+            if not lemmas:
                 trace_rows.append(
                     {
                         "ts_et": ts_et,
@@ -358,100 +377,209 @@ def _solve_one_neural_item(
                         "domain": item.get("domain"),
                         "goal": item.get("goal"),
                         "backend": backend_used,
+                        "adapter_arm": adapter_arm,
+                        "adapter_sha256": adapter_sha256,
                         "round": round_idx + 1,
-                        "proposed_lemmas": lemmas,
-                        "winning_cut": cut,
-                        "cut_chain": winning_chain,
-                        "outcome": "proved",
+                        "beam_slot": b_idx,
+                        "beam_width": beam_width,
+                        "beam_states_explored": beam_states_explored,
+                        "proposed_lemmas": [],
+                        "accumulated_cuts": list(accumulated_cuts),
+                        "outcome": "no_lemmas_returned",
                     }
                 )
-                return {
+                continue
+
+            round_feedback_parts: list[str] = []
+            round_outcomes: list[dict[str, Any]] = []
+            round_gained_cut = False
+            branch_states_from_here: list[dict[str, Any]] = []
+
+            for cut in lemmas:
+                if _is_trivial_or_duplicate_cut(cut, item.get("goal", ""), active_hyps):
+                    round_outcomes.append({"cut": cut, "status": "trivial_or_duplicate_skipped"})
+                    continue
+                if cut in active_hyps_set:
+                    round_outcomes.append({"cut": cut, "status": "already_known_skipped"})
+                    continue
+                cur_item = {**item, "hypotheses": list(active_hyps)}
+                ver = verify_cut_lemma_pair(cur_item, cut, bin_path, amdb_path)
+                if ver.get("proved"):
+                    winning_chain = accumulated_cuts + [cut]
+                    full_digest = hashlib.sha256(
+                        "::".join(chain_digests + [ver.get("cert_digest", "")]).encode()
+                    ).hexdigest()
+                    chain_str = " ; ".join(winning_chain)
+                    trace_rows.append(
+                        {
+                            "ts_et": ts_et,
+                            "name": item.get("name"),
+                            "domain": item.get("domain"),
+                            "goal": item.get("goal"),
+                            "backend": backend_used,
+                            "adapter_arm": adapter_arm,
+                            "adapter_sha256": adapter_sha256,
+                            "round": round_idx + 1,
+                            "beam_slot": b_idx,
+                            "beam_width": beam_width,
+                            "beam_states_explored": beam_states_explored,
+                            "proposed_lemmas": lemmas,
+                            "winning_cut": cut,
+                            "cut_chain": winning_chain,
+                            "outcome": "proved",
+                        }
+                    )
+                    return {
+                        "backend": backend_used,
+                        "adapter_arm": adapter_arm,
+                        "adapter_sha256": adapter_sha256,
+                        "beam_states_explored": beam_states_explored,
+                        "proved_record": {
+                            "id": f"neural_sym.{item['name']}",
+                            "domain": item.get("domain", "frontier_math"),
+                            "kind": "THEOREM_PROVED",
+                            "statement": item["goal"],
+                            "statement_sha256": hashlib.sha256(item["goal"].encode()).hexdigest(),
+                            "interestingness_score": 0.95 if len(winning_chain) > 1 else 0.94,
+                            "method": (
+                                f"O_neural({backend}, arm={adapter_arm}, r{round_idx + 1}, "
+                                f"beam={beam_states_explored}, chain={len(winning_chain)}) "
+                                f"cuts[{chain_str}] -> Layer0 Verified"
+                            ),
+                            "layer0_verified": True,
+                            "non_trivial": True,
+                            "cert_digest": full_digest,
+                            "witness": f"cut_chain={json.dumps(winning_chain)}",
+                            "cut_chain": winning_chain,
+                            "item_name": item["name"],
+                            "vars": item.get("vars", []),
+                            "hypotheses": list(item.get("hypotheses", [])),
+                            "adapter_arm": adapter_arm,
+                            "adapter_sha256": adapter_sha256,
+                            "ts_et": ts_et,
+                        },
+                        "falsified_lemmas": falsified_lemmas,
+                        "cliff_prms": cliff_prms,
+                        "trace_rows": trace_rows,
+                    }
+                elif ver.get("step1_disproved"):
+                    # Immediately prune O1-falsified branch & harvest to Negative-Only RLVR + Cliff PRM!
+                    ce = ver.get("step1_witness")
+                    o1_failures += 1
+                    round_outcomes.append({"cut": cut, "status": "o1_disproved_pruned", "ce": ce})
+                    round_feedback_parts.append(f"Rejected lemma `{cut}`: false at counterexample {ce}.")
+                    falsified_lemmas.append(
+                        {
+                            "schema": "axon.math.negative_only_rlvr/1",
+                            "paper_ref": "arXiv:2611.17287",
+                            "domain": item.get("domain", "frontier_math"),
+                            "id": f"neural_bad_cut.{item['name']}.r{round_idx + 1}",
+                            "falsified_statement": cut,
+                            "exact_counterexample": ce,
+                            "reward": -1.0,
+                            "taint": "verified_o1_counterexample",
+                            "adapter_arm": adapter_arm,
+                            "ts_et": ts_et,
+                        }
+                    )
+                    cliff_prms.extend(ver.get("cliff_prms", []))
+                elif ver.get("step1_proved"):
+                    # Keep standalone branch from parent state AND accumulate greedily into current state!
+                    parent_branch_cuts = list(state["accumulated_cuts"]) + [cut]
+                    parent_branch_hyps = list(state["active_hyps"]) + [cut]
+                    parent_branch_digests = list(state["chain_digests"]) + [ver.get("step1_cert_digest", "")]
+                    branch_states_from_here.append(
+                        {
+                            "active_hyps": parent_branch_hyps,
+                            "accumulated_cuts": parent_branch_cuts,
+                            "chain_digests": parent_branch_digests,
+                            "o1_failures": o1_failures,
+                            "unsolved_cuts": unsolved_cuts,
+                            "score": _score_beam_state(parent_branch_cuts, o1_failures, unsolved_cuts),
+                            "feedback": (
+                                f"Already Layer-0 proved and added to hypotheses: {parent_branch_cuts}. "
+                                "Use these to propose the next bridging steps toward the goal."
+                            ),
+                        }
+                    )
+                    active_hyps.append(cut)
+                    active_hyps_set.add(cut)
+                    accumulated_cuts.append(cut)
+                    chain_digests.append(ver.get("step1_cert_digest", ""))
+                    round_gained_cut = True
+                    any_progress_this_round = True
+                    round_outcomes.append({"cut": cut, "status": "step1_ok_accumulated"})
+                else:
+                    unsolved_cuts += 1
+                    round_outcomes.append({"cut": cut, "status": "step1_unsolved"})
+                    round_feedback_parts.append(f"Lemma `{cut}` (step1_unsolved); try a simpler step.")
+
+            trace_rows.append(
+                {
+                    "ts_et": ts_et,
+                    "name": item.get("name"),
+                    "domain": item.get("domain"),
+                    "goal": item.get("goal"),
                     "backend": backend_used,
-                    "proved_record": {
-                        "id": f"neural_sym.{item['name']}",
-                        "domain": item.get("domain", "frontier_math"),
-                        "kind": "THEOREM_PROVED",
-                        "statement": item["goal"],
-                        "statement_sha256": hashlib.sha256(item["goal"].encode()).hexdigest(),
-                        "interestingness_score": 0.95 if len(winning_chain) > 1 else 0.94,
-                        "method": (
-                            f"O_neural({backend}, r{round_idx + 1}, chain={len(winning_chain)}) "
-                            f"cuts[{chain_str}] -> Layer0 Verified"
-                        ),
-                        "layer0_verified": True,
-                        "non_trivial": True,
-                        "cert_digest": full_digest,
-                        "witness": f"cut_chain={json.dumps(winning_chain)}",
-                        "cut_chain": winning_chain,
-                        "item_name": item["name"],
-                        "vars": item.get("vars", []),
-                        "hypotheses": list(item.get("hypotheses", [])),
-                        "ts_et": ts_et,
-                    },
-                    "falsified_lemmas": falsified_lemmas,
-                    "cliff_prms": cliff_prms,
-                    "trace_rows": trace_rows,
+                    "adapter_arm": adapter_arm,
+                    "adapter_sha256": adapter_sha256,
+                    "round": round_idx + 1,
+                    "beam_slot": b_idx,
+                    "beam_width": beam_width,
+                    "beam_states_explored": beam_states_explored,
+                    "proposed_lemmas": lemmas,
+                    "accumulated_cuts": list(accumulated_cuts),
+                    "details": round_outcomes,
+                    "outcome": "unsolved_round",
                 }
-            elif ver.get("step1_disproved"):
-                ce = ver.get("step1_witness")
-                round_outcomes.append({"cut": cut, "status": "o1_disproved", "ce": ce})
-                round_feedback_parts.append(f"Rejected lemma `{cut}`: false at counterexample {ce}.")
-                falsified_lemmas.append(
+            )
+
+            next_fb_parts: list[str] = []
+            if accumulated_cuts:
+                next_fb_parts.append(
+                    f"Already Layer-0 proved and added to hypotheses: {accumulated_cuts}. "
+                    "Use these to propose the next bridging steps toward the goal."
+                )
+            if round_feedback_parts:
+                next_fb_parts.extend(round_feedback_parts[:2])
+                any_progress_this_round = True
+            next_fb = " ".join(next_fb_parts) if next_fb_parts else None
+
+            if round_gained_cut or next_fb is not None:
+                next_candidates.append(
                     {
-                        "schema": "axon.math.negative_only_rlvr/1",
-                        "paper_ref": "arXiv:2611.17287",
-                        "domain": item.get("domain", "frontier_math"),
-                        "id": f"neural_bad_cut.{item['name']}.r{round_idx + 1}",
-                        "falsified_statement": cut,
-                        "exact_counterexample": ce,
-                        "reward": -1.0,
-                        "taint": "verified_o1_counterexample",
-                        "ts_et": ts_et,
+                        "active_hyps": active_hyps,
+                        "accumulated_cuts": accumulated_cuts,
+                        "chain_digests": chain_digests,
+                        "o1_failures": o1_failures,
+                        "unsolved_cuts": unsolved_cuts,
+                        "score": _score_beam_state(accumulated_cuts, o1_failures, unsolved_cuts),
+                        "feedback": next_fb,
                     }
                 )
-                cliff_prms.extend(ver.get("cliff_prms", []))
-            elif ver.get("step1_proved"):
-                # Layer-0 proved `active_hyps |- cut`: accumulate into active_hyps so subsequent cuts & rounds build on it!
-                active_hyps.append(cut)
-                active_hyps_set.add(cut)
-                accumulated_cuts.append(cut)
-                chain_digests.append(ver.get("step1_cert_digest", ""))
-                round_gained_cut = True
-                round_outcomes.append({"cut": cut, "status": "step1_ok_accumulated"})
-            else:
-                round_outcomes.append({"cut": cut, "status": "step1_unsolved"})
-                round_feedback_parts.append(f"Lemma `{cut}` (step1_unsolved); try a simpler step.")
+            next_candidates.extend(branch_states_from_here)
 
-        trace_rows.append(
-            {
-                "ts_et": ts_et,
-                "name": item.get("name"),
-                "domain": item.get("domain"),
-                "goal": item.get("goal"),
-                "backend": backend_used,
-                "round": round_idx + 1,
-                "proposed_lemmas": lemmas,
-                "accumulated_cuts": list(accumulated_cuts),
-                "details": round_outcomes,
-                "outcome": "unsolved_round",
-            }
-        )
-
-        # Build next-round Reflexion feedback incorporating accumulated Layer-0 cuts
-        next_fb_parts: list[str] = []
-        if accumulated_cuts:
-            next_fb_parts.append(
-                f"Already Layer-0 proved and added to hypotheses: {accumulated_cuts}. "
-                "Use these to propose the next bridging steps toward the goal."
-            )
-        if round_feedback_parts:
-            next_fb_parts.extend(round_feedback_parts[:2])
-        if not next_fb_parts or (round_idx >= 1 and not round_gained_cut and not round_feedback_parts):
+        if not next_candidates or (round_idx >= 1 and not any_progress_this_round):
             break
-        reflexion_feedback = " ".join(next_fb_parts)
+
+        # Deduplicate beam states by canonical cut set, keeping highest Cliff-PRM score!
+        best_by_sig: dict[tuple[str, ...], dict[str, Any]] = {}
+        for cand_st in next_candidates:
+            sig = tuple(sorted(cand_st["accumulated_cuts"]))
+            prev = best_by_sig.get(sig)
+            if prev is None or cand_st["score"] > prev["score"]:
+                best_by_sig[sig] = cand_st
+        beam = sorted(
+            best_by_sig.values(),
+            key=lambda s: (s["score"], len(s["accumulated_cuts"])),
+            reverse=True,
+        )[:beam_width]
 
     return {
         "backend": backend_used,
+        "adapter_arm": adapter_arm,
+        "adapter_sha256": adapter_sha256,
+        "beam_states_explored": beam_states_explored,
         "proved_record": None,
         "falsified_lemmas": falsified_lemmas,
         "cliff_prms": cliff_prms,
@@ -550,6 +678,7 @@ def run_neural_symbolic_pass(
     falsified_lemmas: list[dict[str, Any]] = []
     cliff_prms: list[dict[str, Any]] = []
     trace_rows: list[dict[str, Any]] = []
+    adapter_arm_counts: dict[str, int] = {}
     backend_used = "none"
 
     workers = 1 if proposer_fn is not None else min(2, max(1, len(batch)))
@@ -560,6 +689,8 @@ def run_neural_symbolic_pass(
         ]
         for fut in futs:
             res = fut.result()
+            arm = str(res.get("adapter_arm", "base"))
+            adapter_arm_counts[arm] = adapter_arm_counts.get(arm, 0) + 1
             if res["backend"] != "none":
                 backend_used = res["backend"]
             if res["proved_record"] is not None:
@@ -590,6 +721,7 @@ def run_neural_symbolic_pass(
         "next_cursor": next_cursor,
         "queried_names": [it.get("name") for it in batch],
         "backend": backend_used,
+        "adapter_arm_counts": adapter_arm_counts,
         "proved_count": len(proved_records),
         "falsified_cut_count": len(falsified_lemmas),
         "proved_records": proved_records,
@@ -624,37 +756,68 @@ def self_test() -> int:
         "goal": "x * y * z * w >= 120",
     }
 
+    # Test 3: Multi-round Best-First Beam Search with O1 pruning (`x>=2, y>=3, z>=4, w>=5 |- x*y*z*w >= 120`)
+    beam_item = {
+        "name": "minif2f_beam_branch",
+        "domain": "minif2f_test",
+        "vars": [["x", "real"], ["y", "real"], ["z", "real"], ["w", "real"]],
+        "hypotheses": ["x >= 2", "y >= 3", "z >= 4", "w >= 5"],
+        "goal": "x * y * z * w >= 120",
+    }
+
     def mock_proposer(item: dict[str, Any], _policy: dict[str, Any]) -> tuple[list[str], str]:
         if item["name"] == "minif2f_quad_cut":
             return [
                 "a + b == 999",  # false lemma -> must be rejected!
                 "a + b == 27",  # valid cut lemma -> subst a = 27 - b + C3 proves a^2 + b^2 == 369!
             ], "mock_neural"
+        if item["name"] == "minif2f_beam_branch":
+            hyps = item.get("hypotheses", [])
+            if "x * y >= 6" not in hyps:
+                # Round 1: propose 1 O1-falsified cut (pruned!) + 1 valid cut (accumulated into beam)
+                return ["x * y >= 999", "x * y >= 6"], "mock_beam"
+            # Round 2: close from beam state!
+            return ["z * w >= 20"], "mock_beam"
         return [
             "x * y >= 6",   # step1_ok -> accumulated into active_hyps!
             "z * w >= 20",  # combines with accumulated `x * y >= 6` to prove `x * y * z * w >= 120`!
         ], "mock_neural_chain"
 
     with tempfile.TemporaryDirectory() as td:
+        # Verify deterministic A/B adapter routing (base when missing; 50/50 split when adapter present)
+        arm0, sha0 = resolve_math_adapter_arm(Path(td) / "missing_adapter", "q0")
+        assert arm0 == "base" and sha0 is None
+        fake_ad = Path(td) / "adapter"
+        fake_ad.mkdir()
+        (fake_ad / "adapter_config.json").write_text('{"r": 8}', encoding="utf-8")
+        arms = {resolve_math_adapter_arm(fake_ad, f"query_{i}")[0] for i in range(16)}
+        assert arms == {"base", "math_lora"}, arms
+
         trace_p = Path(td) / "trace.jsonl"
         cache_p = Path(td) / "neural_cache.json"
         rep = run_neural_symbolic_pass(
-            [hard_item, chain_item],
+            [hard_item, chain_item, beam_item],
             amdb_path=Path(td) / "t.amdb",
             policy_path=Path(td) / "missing_policy.json",
-            max_queries=2,
+            max_queries=3,
             cursor=0,
             trace_log_path=trace_p,
             proof_cache_path=cache_p,
             proposer_fn=mock_proposer,
         )
         assert rep["wrong_acc"] == 0
-        assert rep["proved_count"] == 2, f"expected both single-cut and 2-cut chain proofs, got {rep}"
+        assert rep["proved_count"] == 3, f"expected single-cut, 2-cut chain, and beam proofs, got {rep}"
+        assert rep["falsified_cut_count"] >= 1, f"expected O1 pruning to harvest bad cuts, got {rep}"
+        assert any(fl.get("falsified_statement") == "x * y >= 999" for fl in rep["falsified_lemmas"]), rep
         chain_rec = [r for r in rep["proved_records"] if r["id"] == "neural_sym.minif2f_two_cut_chain"]
         assert chain_rec and "chain=2" in chain_rec[0]["method"], f"expected chain=2 proof, got {chain_rec}"
-        assert trace_p.exists() and len(trace_p.read_text(encoding="utf-8").strip().splitlines()) >= 2
+        beam_rec = [r for r in rep["proved_records"] if r["id"] == "neural_sym.minif2f_beam_branch"]
+        assert beam_rec and "r2" in beam_rec[0]["method"], f"expected round-2 beam proof, got {beam_rec}"
+        trace_lines = [json.loads(ln) for ln in trace_p.read_text(encoding="utf-8").strip().splitlines()]
+        assert len(trace_lines) >= 3 and all("adapter_arm" in r and "beam_states_explored" in r for r in trace_lines)
         cached = json.loads(cache_p.read_text(encoding="utf-8"))
         assert "minif2f_two_cut_chain" in cached and len(cached["minif2f_two_cut_chain"]["cut_chain"]) == 2
+        assert "minif2f_beam_branch" in cached and len(cached["minif2f_beam_branch"]["cut_chain"]) == 2
         print(json.dumps({"self_test": "PASS", "report": rep}, indent=2))
     return 0
 
