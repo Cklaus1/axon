@@ -740,6 +740,7 @@ def run_cyber_discovery_pass(
         "synthesized_checkers_count": int(checker_res.get("total_checkers") or 0),
         "proposals_emitted": len(proposals),
         "top_action_count": int(queue_res.get("top_k") or 0),
+        "actions": queue_res.get("actions") or [],
         "active_cyber_slots_count": len(active_slots),
         "sbom_module_present": sbom_module_present,
         "gain": round(len(proposals) * 1.5, 3),
@@ -750,6 +751,76 @@ def run_cyber_discovery_pass(
     if not dry_run:
         _append_jsonl(tdir / "axon_cyber_discovery_ledger.jsonl", summary_row)
     return summary_row
+
+
+_WORK_ORDER_GAP_MAP: dict[str, tuple[str, list[str], str]] = {
+    "secbench_pro_jit_fuzz": ("__NAS_RUNNERS__", ["run_secbench_pro_agentic_prm_v14.py"], "python3 -m py_compile /mnt/nas/AI-Dev/aisec/benchmarks/runners/run_secbench_pro_agentic_prm_v14.py"),
+    "secbench_pro_browser_fuzz": ("__NAS_RUNNERS__", ["run_secbench_pro_agentic_prm_v14.py"], "python3 -m py_compile /mnt/nas/AI-Dev/aisec/benchmarks/runners/run_secbench_pro_agentic_prm_v14.py"),
+    "stage2_c_go_fuzz": ("__AISEC__", ["cyber_repo_sandbox.py", "cyber_rsi_bench.py"], "python3 /home/cklaus/projects/security/aisec/cyber_repo_sandbox.py --self-test"),
+    "stage2_c_go_poc_verify": ("__AISEC__", ["cyber_repo_sandbox.py", "cyber_rsi_bench.py"], "python3 /home/cklaus/projects/security/aisec/cyber_repo_sandbox.py --self-test"),
+    "stage1_long_context_detect": ("__AISEC__", ["cyber_rsi_bench.py"], "cd /home/cklaus/projects/security/aisec && CUDA_VISIBLE_DEVICES='' python3 -m pytest -q tests/test_cyber_rsi_bench.py"),
+    "secbench_200_final_tail": ("__NAS_RUNNERS__", ["run_secbench_agentic_prm_v22.py"], "python3 -m py_compile /mnt/nas/AI-Dev/aisec/benchmarks/runners/run_secbench_agentic_prm_v22.py"),
+    "secbench_200_c_patch": ("__NAS_RUNNERS__", ["run_secbench_agentic_prm_v22.py"], "python3 -m py_compile /mnt/nas/AI-Dev/aisec/benchmarks/runners/run_secbench_agentic_prm_v22.py"),
+}
+_WORK_ORDER_DEFAULT: tuple[str, list[str], str] = ("__AISEC__", ["cyber_rsi_bench.py"], "cd /home/cklaus/projects/security/aisec && CUDA_VISIBLE_DEVICES='' python3 -m pytest -q tests/test_cyber_rsi_bench.py")
+
+
+def materialize_cyber_work_orders(ranked_actions: list[dict], telemetry_dir: Path, aisec_dir: Path, nas_bench_dir: Path, current_metrics: dict, *, dry_run: bool = False) -> dict:
+    """Translate ranked action-queue items into concrete executable work orders."""
+    tdir = Path(telemetry_dir)
+    status_path = tdir / "axon_cyber_work_order_status.json"
+    statuses: dict[str, str] = {}
+    if status_path.is_file():
+        try:
+            loaded = json.loads(status_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                statuses = {str(k): str(v) for k, v in loaded.items()}
+        except (OSError, ValueError):
+            statuses = {}
+    work_orders: list[dict[str, Any]] = []
+    shipped: list[dict[str, Any]] = []
+    for action in ranked_actions or []:
+        if not isinstance(action, dict):
+            continue
+        pid = str(action.get("proposal_id") or action.get("work_order_id") or "")
+        gap = str(action.get("target_gap") or "")
+        repo_kind, files, verify_cmd = _WORK_ORDER_GAP_MAP.get(gap, _WORK_ORDER_DEFAULT)
+        repo = str(Path(nas_bench_dir) / "runners") if repo_kind == "__NAS_RUNNERS__" else str(Path(aisec_dir))
+        status = statuses.get(pid, "pending") if pid else "pending"
+        wo: dict[str, Any] = {
+            "work_order_id": pid or f"wo-{len(work_orders) + len(shipped) + 1}",
+            "proposal_id": pid,
+            "target_gap": gap,
+            "category": action.get("category"),
+            "target": action.get("target"),
+            "summary": action.get("summary"),
+            "roi_priority_score": action.get("roi_priority_score"),
+            "repo": repo,
+            "files": list(files),
+            "verify_cmd": verify_cmd,
+            "status": status,
+        }
+        if status == "shipped_verified":
+            shipped.append(wo)
+        else:
+            wo["micode_first_runner"] = (
+                f"micode run --repo {repo} --files {' '.join(files)} "
+                f"--proposal-id {pid} --verify-cmd \"{verify_cmd}\""
+            )
+            work_orders.append(wo)
+    payload: dict[str, Any] = {
+        "schema": "axon.cyber_work_orders/1",
+        "ts_utc": _utc_now(),
+        "current_metrics": dict(current_metrics or {}),
+        "work_orders": work_orders,
+        "shipped_verified": shipped,
+        "work_orders_pending": len(work_orders),
+        "top_work_order_id": work_orders[0]["work_order_id"] if work_orders else None,
+    }
+    if not dry_run:
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "axon_cyber_work_orders.json").write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
+    return payload
 
 
 def run_cycle(
@@ -867,6 +938,21 @@ def run_cycle(
         model_path=eff_dreamer_model,
     )
 
+    # Materialize work orders right after the action queue (written by discovery pass).
+    _ranked_actions: list[dict] = list((discovery_summary or {}).get("actions") or [])
+    if not _ranked_actions:
+        _q = tdir / "axon_cyber_action_queue.json"
+        if _q.is_file():
+            try:
+                _qd = json.loads(_q.read_text(encoding="utf-8"))
+                _ranked_actions = list(_qd.get("actions") or [])
+            except (OSError, ValueError):
+                _ranked_actions = []
+    _wo = materialize_cyber_work_orders(
+        _ranked_actions, tdir, Path(aisec_dir), Path(nas_bench_dir) if nas_bench_dir else DEFAULT_NAS_BENCH_DIR,
+        {"secbench_200_pct": cur_sb200_pct, "secbench_pro_pct": cur_pro_pct, "stage1_diff_pct": cur_s1_pct, "stage2_union_pct": cur_s2_pct, "ipi_asr_pct": round(100.0 - cur_ipi_def_pct, 2)},
+        dry_run=dry_run,
+    )
     wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
     row: dict[str, Any] = {
         "schema": SCHEMA_RSI_ROW,
@@ -896,6 +982,8 @@ def run_cycle(
         "swap_saturated": bool(swap_info.get("swap_saturated")),
         "wall_ms": wall_ms,
         "dry_run": dry_run,
+        "work_orders_pending": int(_wo.get("work_orders_pending") or 0),
+        "top_work_order_id": _wo.get("top_work_order_id"),
     }
 
     if not dry_run:
@@ -1077,6 +1165,31 @@ class AxonCyberRsiLoopTests(unittest.TestCase):
             self.assertTrue(out["improved"])
             self.assertGreater(out["gain"], 0.0)
             self.assertEqual(out["zero_gain_streak"], 0)
+
+
+    def test_materialize_cyber_work_orders_filters_shipped(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); tdir = root / "tel"; tdir.mkdir()
+            (tdir / "axon_cyber_work_order_status.json").write_text(json.dumps({"p_done": "shipped_verified", "p_prog": "in_progress"}), encoding="utf-8")
+            actions = [
+                {"proposal_id": "p_done", "category": "c", "target": "t", "summary": "done", "target_gap": "stage1_long_context_detect", "roi_priority_score": 99.0},
+                {"proposal_id": "p_prog", "category": "c", "target": "t", "summary": "prog", "target_gap": "stage2_c_go_fuzz", "roi_priority_score": 50.0},
+                {"proposal_id": "p_new", "category": "c", "target": "t", "summary": "new", "target_gap": "secbench_pro_jit_fuzz", "roi_priority_score": 40.0},
+                {"proposal_id": "p_fb", "category": "c", "target": "t", "summary": "fb", "target_gap": "unknown_gap", "roi_priority_score": 10.0},
+            ]
+            out = materialize_cyber_work_orders(actions, tdir, root / "aisec", root / "bench", {"secbench_pro_pct": 1.0})
+            self.assertEqual(out["schema"], "axon.cyber_work_orders/1")
+            self.assertEqual(out["work_orders_pending"], 3)
+            self.assertEqual(out["top_work_order_id"], "p_prog")
+            self.assertEqual([w["proposal_id"] for w in out["shipped_verified"]], ["p_done"])
+            self.assertEqual(out["work_orders"][0]["repo"], str(root / "aisec"))
+            self.assertEqual(out["work_orders"][0]["files"], ["cyber_repo_sandbox.py", "cyber_rsi_bench.py"])
+            self.assertIn("micode_first_runner", out["work_orders"][0])
+            self.assertEqual(out["work_orders"][1]["repo"], str(root / "bench" / "runners"))
+            self.assertEqual(out["work_orders"][2]["files"], ["cyber_rsi_bench.py"])
+            saved = json.loads((tdir / "axon_cyber_work_orders.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["schema"], "axon.cyber_work_orders/1")
+            self.assertEqual(saved["work_orders_pending"], 3)
 
 
 def main(argv: list[str] | None = None) -> int:
