@@ -3987,7 +3987,7 @@ export function initBlockbusterMaps(ctx) {
     const outerPillarGeo = new THREE.CylinderGeometry(1.4, 1.8, 16, 7);
     const outerPillarMat = new THREE.MeshStandardMaterial({ color: 0x261e30, roughness: 0.92, metalness: 0.08 });
     const outerPillars = new THREE.InstancedMesh(outerPillarGeo, outerPillarMat, 120);
-    outerPillars.name = 'SunkenCatacombs_OuterVaultPillars';
+    outerPillars.name = 'Catacombs_OuterVaultPillars';
     outerPillars.frustumCulled = false;
     const _opDummy = new THREE.Object3D();
     for (let i = 0; i < 120; i++) {
@@ -4003,7 +4003,7 @@ export function initBlockbusterMaps(ctx) {
     root.add(outerPillars);
     const outerCapGeo = new THREE.BoxGeometry(5.2, 2.2, 2.4);
     const outerCaps = new THREE.InstancedMesh(outerCapGeo, outerPillarMat, 120);
-    outerCaps.name = 'SunkenCatacombs_OuterVaultCapstones';
+    outerCaps.name = 'Catacombs_OuterVaultCapstones';
     outerCaps.frustumCulled = false;
     for (let i = 0; i < 120; i++) {
       const a = (i / 120) * Math.PI * 2 + (i % 3) * 0.04;
