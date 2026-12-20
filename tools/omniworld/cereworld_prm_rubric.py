@@ -146,7 +146,7 @@ def evaluate_hard_prm_rungs(world_pkg: dict[str, Any]) -> dict[str, dict[str, An
     wm = tel.get("wan22_3d_motion_metrics") or {}
     ssim = float(wm.get("identity_ssim_mean") or tel.get("burstIdentitySsim") or 0.0)
     ec = float(wm.get("edge_corr_mean") or tel.get("burstEdgeCorr") or 0.0)
-    ml1 = float(wm.get("motion_delta_l1_mean") or tel.get("motionDeltaL1") or 0.0)
+    ml1 = float(wm.get("motion_delta_l1_mean") or tel.get("burstMotionDeltaL1") or tel.get("motionDeltaL1") or 0.0)
     using_offline_video = "wan2.2" in str(wm.get("temporal_generator") or "").lower()
     r6_an = ml1 >= 0.015
     r7_an = r6_an and ssim >= 0.80 and ec >= 0.75
@@ -356,6 +356,15 @@ def run_self_test() -> dict[str, Any]:
     # Passing Rungs 6-9 allows 9.2
     capped_pass = enforce_contiguous_rung_cap(hard["music_sfx_voices"], {"r6": True, "r7": True, "r8": True, "r9": True, "r10": False}, 9.2)
     assert capped_pass["capped_score"] == 9.2 and capped_pass["highest_contiguous_rung"] == 9, capped_pass
+
+    # Test burstMotionDeltaL1 lookup for animations_motion (prefers burst over legacy key)
+    burst_pkg = dict(pkg)
+    burst_tel = dict(pkg["telemetry"])
+    burst_tel["motionDeltaL1"] = 0.001  # legacy key fails Rung 6
+    burst_tel["burstMotionDeltaL1"] = 0.07  # burst key passes Rung 6
+    burst_pkg["telemetry"] = burst_tel
+    burst_hard = evaluate_hard_prm_rungs(burst_pkg)
+    assert burst_hard["animations_motion"]["r6"] is True, f"burstMotionDeltaL1=0.07 must pass Rung 6: {burst_hard['animations_motion']}"
 
     prompt_blk = render_prm_prompt_block(hard)
     assert "DETERMINISTIC 0-10 BAND-GATED PRM RUBRIC" in prompt_blk and "music_sfx_voices" in prompt_blk
