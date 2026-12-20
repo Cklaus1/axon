@@ -32,7 +32,7 @@ DESKTOP_DST="$SHARE_DIR/axon-os/desktop"
 SESSIONS_DST="$SHARE_DIR/wayland-sessions/axon-desktop.desktop"
 
 BINS=(axond axonctl axon-sh axon-launcher axon-hud axon-browser)
-COREUTILS=(axon_cat axon_wc axon_head axon_nl axon_tee axon_tr_upper axon_cksum axon_uniq_count axon_echo axon_grep axon_true axon_false axon_yes axon_cp axon_mv axon_rm axon_mkdir axon_chmod axon_ln)
+COREUTILS=(axon_cat axon_wc axon_head axon_nl axon_tee axon_tr_upper axon_cksum axon_uniq_count axon_echo axon_grep axon_true axon_false axon_yes axon_cp axon_mv axon_rm axon_mkdir axon_chmod axon_ln axon_box)
 
 if [[ "$UNINSTALL" -eq 1 ]]; then
   echo "=== Uninstalling Axon OS Desktop Overlay (preserving Ubuntu & dotfiles) ==="

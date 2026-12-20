@@ -296,6 +296,12 @@ impl AxondState {
             "human.provenance_record" => self.rpc_provenance_record(sid, &req.params),
             "human.provenance_query" => self.rpc_provenance_query(sid, &req.params),
             "therm.gate_check" => self.rpc_therm_gate_check(sid, &req.params),
+            "cu.read_slice" => self.rpc_cu_read_slice(sid, &req.params),
+            "cu.wc" => self.rpc_cu_wc(sid, &req.params),
+            "cu.grep" => self.rpc_cu_grep(sid, &req.params),
+            "cu.stat" => self.rpc_cu_stat(sid, &req.params),
+            "cu.ls" => self.rpc_cu_ls(sid, &req.params),
+            "cu.hash" => self.rpc_cu_hash(sid, &req.params),
             "os.doctor" => self.rpc_os_doctor(sid),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
@@ -474,6 +480,60 @@ impl AxondState {
             "reason": reason,
             "telemetry": telemetry,
         }))
+    }
+
+    fn parse_cu_taint(params: &serde_json::Value) -> TaintClass {
+        match params.get("taint").and_then(|v| v.as_str()) {
+            Some("untrusted") | Some("untrusted_external") => TaintClass::UntrustedExternal,
+            _ => TaintClass::Clean,
+        }
+    }
+
+    fn rpc_cu_read_slice(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let path = params.get("path").and_then(|v| v.as_str()).ok_or("cu.read_slice: missing `path`")?;
+        let max_bytes = params.get("max_bytes").and_then(|v| v.as_u64()).unwrap_or(65536) as usize;
+        let max_lines = params.get("max_lines").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let env = crate::coreutils_rpc::cu_read_slice(std::path::Path::new(path), max_bytes, max_lines, Self::parse_cu_taint(params))?;
+        serde_json::to_value(&env).map_err(|e| e.to_string())
+    }
+
+    fn rpc_cu_wc(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let path = params.get("path").and_then(|v| v.as_str()).ok_or("cu.wc: missing `path`")?;
+        let env = crate::coreutils_rpc::cu_wc(std::path::Path::new(path), Self::parse_cu_taint(params))?;
+        serde_json::to_value(&env).map_err(|e| e.to_string())
+    }
+
+    fn rpc_cu_grep(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let path = params.get("path").and_then(|v| v.as_str()).ok_or("cu.grep: missing `path`")?;
+        let pattern = params.get("pattern").and_then(|v| v.as_str()).ok_or("cu.grep: missing `pattern`")?;
+        let max_lines = params.get("max_lines").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+        let env = crate::coreutils_rpc::cu_grep(std::path::Path::new(path), pattern, max_lines, Self::parse_cu_taint(params))?;
+        serde_json::to_value(&env).map_err(|e| e.to_string())
+    }
+
+    fn rpc_cu_stat(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let path = params.get("path").and_then(|v| v.as_str()).ok_or("cu.stat: missing `path`")?;
+        let env = crate::coreutils_rpc::cu_stat(std::path::Path::new(path), Self::parse_cu_taint(params))?;
+        serde_json::to_value(&env).map_err(|e| e.to_string())
+    }
+
+    fn rpc_cu_ls(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let dir = params.get("dir").or_else(|| params.get("path")).and_then(|v| v.as_str()).ok_or("cu.ls: missing `dir`")?;
+        let max_entries = params.get("max_entries").and_then(|v| v.as_u64()).unwrap_or(256) as usize;
+        let env = crate::coreutils_rpc::cu_ls(std::path::Path::new(dir), max_entries, Self::parse_cu_taint(params))?;
+        serde_json::to_value(&env).map_err(|e| e.to_string())
+    }
+
+    fn rpc_cu_hash(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let path = params.get("path").and_then(|v| v.as_str()).ok_or("cu.hash: missing `path`")?;
+        let env = crate::coreutils_rpc::cu_hash(std::path::Path::new(path), Self::parse_cu_taint(params))?;
+        serde_json::to_value(&env).map_err(|e| e.to_string())
     }
 
     /// `os.doctor` — Wave E5 (Option D): Live read-only 15-subsystem AI-native OS compliance scorecard.
@@ -2656,6 +2716,40 @@ mod tests {
         state.thermal_override = Some(crate::human_agency::ThermalTelemetry { on_ac_power: true, battery_pct: 100, max_temp_c: 90.0, p0_active: false });
         let r = state.dispatch(sid, &req(1, "rsi.optimize_axon", serde_json::json!({"path":"x.ax"})), 1);
         assert!(!r.ok && r.error.as_deref().unwrap_or("").contains("ThermalRsiGateBlocked"), "{:?}", r);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_f3_axond_cu_rpcs_sub_ms() {
+        let tmp = std::env::temp_dir().join(format!("axon-f3-cu-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let f = tmp.join("doc.txt");
+        std::fs::write(&f, "hello axon\nzero spawn cu rpc\nhello again\n").unwrap();
+        let mut state = build_state(&tmp);
+        let sid = state.session_for_peer_uid(1000);
+
+        let r_wc = state.dispatch(&sid, &req(1, "cu.wc", serde_json::json!({"path": f.to_string_lossy()})), 1);
+        assert!(r_wc.ok, "{:?}", r_wc);
+        assert_eq!(r_wc.result.as_ref().unwrap()["result"]["lines"], 3);
+
+        let r_grep = state.dispatch(&sid, &req(2, "cu.grep", serde_json::json!({"path": f.to_string_lossy(), "pattern": "hello"})), 1);
+        assert!(r_grep.ok);
+        assert_eq!(r_grep.result.as_ref().unwrap()["result"]["matches"], 2);
+
+        let r_stat = state.dispatch(&sid, &req(3, "cu.stat", serde_json::json!({"path": f.to_string_lossy()})), 1);
+        assert!(r_stat.ok && r_stat.result.as_ref().unwrap()["result"]["is_file"] == true);
+
+        let r_ls = state.dispatch(&sid, &req(4, "cu.ls", serde_json::json!({"dir": tmp.to_string_lossy()})), 1);
+        assert!(r_ls.ok && r_ls.result.as_ref().unwrap()["result"]["count"].as_u64().unwrap() >= 1);
+
+        let r_hash = state.dispatch(&sid, &req(5, "cu.hash", serde_json::json!({"path": f.to_string_lossy()})), 1);
+        assert!(r_hash.ok);
+        assert_eq!(r_hash.result.as_ref().unwrap()["result"]["sha256"], r_wc.result.as_ref().unwrap()["result"]["sha256"]);
+
+        let r_slice = state.dispatch(&sid, &req(6, "cu.read_slice", serde_json::json!({"path": f.to_string_lossy(), "max_bytes": 10})), 1);
+        assert!(r_slice.ok && r_slice.result.as_ref().unwrap()["truncated"] == true);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

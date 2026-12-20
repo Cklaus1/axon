@@ -15,6 +15,7 @@ pub mod axond;
 pub mod browser;
 pub mod cli;
 pub mod coalition;
+pub mod coreutils_rpc;
 pub mod corrigible;
 pub mod desktop;
 pub mod desktop_apps;

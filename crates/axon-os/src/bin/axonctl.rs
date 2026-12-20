@@ -35,6 +35,7 @@ fn usage() {
            vault admit <handle> <host> [--taint untrusted] [--approved]\n\
            provenance <path>\n\
            therm check\n\
+           cu read|wc|grep|stat|ls|hash <args...>\n\
            hw probe\n\
            hw plan [--standalone]\n\
            desktop room create <name> [workspace_id] [isolation]\n\
@@ -529,6 +530,42 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
                 return Err("usage: therm check".into());
             }
             Ok(("therm.gate_check".into(), serde_json::json!({})))
+        }
+        "cu" => {
+            if cmd.len() < 3 {
+                return Err("usage: cu read|wc|grep|stat|ls|hash <args...>".into());
+            }
+            match cmd[1].as_str() {
+                "read" => {
+                    let mut max_bytes: u64 = 65536;
+                    let mut path: Option<String> = None;
+                    let mut idx = 2usize;
+                    while idx < cmd.len() {
+                        if cmd[idx] == "--max-bytes" && idx + 1 < cmd.len() {
+                            max_bytes = cmd[idx + 1].parse().map_err(|_| "invalid max-bytes")?;
+                            idx += 2;
+                        } else if path.is_none() {
+                            path = Some(cmd[idx].clone());
+                            idx += 1;
+                        } else {
+                            return Err(format!("unexpected arg `{}` for cu read", cmd[idx]));
+                        }
+                    }
+                    let p = path.ok_or("usage: cu read <path> [--max-bytes N]")?;
+                    Ok(("cu.read_slice".into(), serde_json::json!({ "path": p, "max_bytes": max_bytes })))
+                }
+                "wc" => Ok(("cu.wc".into(), serde_json::json!({ "path": cmd[2] }))),
+                "grep" => {
+                    if cmd.len() < 4 {
+                        return Err("usage: cu grep <pattern> <path>".into());
+                    }
+                    Ok(("cu.grep".into(), serde_json::json!({ "pattern": cmd[2], "path": cmd[3] })))
+                }
+                "stat" => Ok(("cu.stat".into(), serde_json::json!({ "path": cmd[2] }))),
+                "ls" => Ok(("cu.ls".into(), serde_json::json!({ "dir": cmd[2] }))),
+                "hash" => Ok(("cu.hash".into(), serde_json::json!({ "path": cmd[2] }))),
+                other => Err(format!("unknown cu subcommand `{other}`")),
+            }
         }
         other => Err(format!("unknown command `{other}`")),
     }
