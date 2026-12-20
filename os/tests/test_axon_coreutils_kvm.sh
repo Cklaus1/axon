@@ -20,7 +20,7 @@ cleanup() { rm -rf --one-file-system "$TMP"; }
 trap cleanup EXIT
 
 echo "=== 1. Building Verified .ax Coreutils via \`axon build --native\` (Zero-LLVM, Zero-Glibc) ==="
-for util in axon_cat axon_wc axon_head axon_nl axon_tee axon_tr_upper axon_cksum axon_uniq_count axon_echo axon_grep; do
+for util in axon_cat axon_wc axon_head axon_nl axon_tee axon_tr_upper axon_cksum axon_uniq_count axon_echo axon_grep axon_true axon_false axon_yes axon_cp axon_mv axon_rm axon_mkdir axon_chmod axon_ln; do
   SRC="$REPO_ROOT/os/coreutils/${util}.ax"
   OUT="$TMP/$util"
   "$AXON_BIN" build --native "$SRC" -o "$OUT" >/dev/null
@@ -185,6 +185,38 @@ if [[ "$AX_GC_0" != "0" || "$AX_RC_0" != "1" ]]; then
   exit 1
 fi
 echo "  axon_grep -F -c parity  : EXACT MATCH (overlap=$AX_GC_1, file=$AX_GC_2, nomatch=0/rc=1)"
+
+# 2L. Wave F2 FS & utility parity: true, false, yes, mkdir, cp (FICLONE/fallback), chmod, mv, ln -s, rm
+"$TMP/axon_true"
+set +e
+"$TMP/axon_false"
+FALSE_RC=$?
+set -e
+if [[ "$FALSE_RC" -ne 1 ]]; then
+  echo "FAIL: axon_false exited $FALSE_RC (want 1)" >&2
+  exit 1
+fi
+YES_OUT="$( ("$TMP/axon_yes" ok_yes || true) | "$TMP/axon_head" | /usr/bin/wc -l | tr -d ' ' )"
+if [[ "$YES_OUT" != "10" ]]; then
+  echo "FAIL: axon_yes | axon_head produced $YES_OUT lines (want 10)" >&2
+  exit 1
+fi
+"$TMP/axon_mkdir" "$TMP/fs_dir"
+"$TMP/axon_cp" "$TMP/f1.txt" "$TMP/fs_dir/copied.txt"
+cmp -s "$TMP/f1.txt" "$TMP/fs_dir/copied.txt"
+"$TMP/axon_chmod" 755 "$TMP/fs_dir/copied.txt"
+MODE_OCT="$(stat -c %a "$TMP/fs_dir/copied.txt")"
+if [[ "$MODE_OCT" != "755" ]]; then
+  echo "FAIL: axon_chmod mode got $MODE_OCT want 755" >&2
+  exit 1
+fi
+"$TMP/axon_mv" "$TMP/fs_dir/copied.txt" "$TMP/fs_dir/moved.txt"
+[[ ! -e "$TMP/fs_dir/copied.txt" && -f "$TMP/fs_dir/moved.txt" ]]
+"$TMP/axon_ln" -s "$TMP/fs_dir/moved.txt" "$TMP/fs_dir/link.txt"
+cmp -s "$TMP/f1.txt" "$TMP/fs_dir/link.txt"
+"$TMP/axon_rm" "$TMP/fs_dir/link.txt" "$TMP/fs_dir/moved.txt"
+[[ ! -e "$TMP/fs_dir/link.txt" && ! -e "$TMP/fs_dir/moved.txt" ]]
+echo "  axon_fs 9-tool parity   : EXACT MATCH (true/false/yes/mkdir/cp/chmod/mv/ln/rm)"
 
 echo "=== 3. Cold-Start + 1 MiB Throughput Benchmark: axon_cat vs GNU /usr/bin/cat ==="
 python3 - "$TMP/axon_cat" "$TMP/blob_1m.bin" <<'PY'

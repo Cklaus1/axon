@@ -9436,6 +9436,287 @@ impl<'a> FnCompiler<'a> {
                     self.asm.add_rsp_imm8(24);
                     return Ok(PolyType::I64);
                 }
+                if callee == "sys_open_argv_create" && args.len() == 3 {
+                    let t0 = self.compile_expr(&args[0])?;
+                    if t0.is_float() { self.asm.cvttsd2si_rax_xmm0(); }
+                    self.asm.push_r64(Reg64::Rax); // argv -> [rsp+80]
+                    let t1 = self.compile_expr(&args[1])?;
+                    if t1.is_float() { self.asm.cvttsd2si_rax_xmm0(); }
+                    self.asm.push_r64(Reg64::Rax); // idx -> [rsp+72]
+                    let t2 = self.compile_expr(&args[2])?;
+                    if t2.is_float() { self.asm.cvttsd2si_rax_xmm0(); }
+                    self.asm.push_r64(Reg64::Rax); // mode -> [rsp+64]
+                    for r in [Reg64::R11, Reg64::Rcx, Reg64::Rdi, Reg64::Rsi, Reg64::Rdx, Reg64::R8, Reg64::R9, Reg64::R10] {
+                        self.asm.push_r64(r);
+                    }
+                    self.asm.emit(&[0x4C, 0x8B, 0x44, 0x24, 80]); // mov r8,  [rsp+80] (argv)
+                    self.asm.emit(&[0x4C, 0x8B, 0x4C, 0x24, 72]); // mov r9,  [rsp+72] (idx)
+                    self.asm.emit(&[0x4C, 0x8B, 0x54, 0x24, 64]); // mov r10, [rsp+64] (mode)
+                    self.asm.test_r64_r64(Reg64::R8, Reg64::R8);
+                    let jz_e1 = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.test_r64_r64(Reg64::R9, Reg64::R9);
+                    let js_e2 = self.asm.jcc_rel32_placeholder(0x88);
+                    self.asm.emit(&[0x4B, 0x8B, 0x34, 0xC8]); // mov rsi, [r8 + r9*8]
+                    self.asm.test_r64_r64(Reg64::Rsi, Reg64::Rsi);
+                    let jz_e3 = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.mov_r64_imm64(Reg64::Rax, 257); // SYS_openat
+                    self.asm.mov_r64_imm64(Reg64::Rdi, -100i64 as u64); // AT_FDCWD
+                    self.asm.mov_r64_imm64(Reg64::Rdx, 0x241); // O_WRONLY|O_CREAT|O_TRUNC
+                    self.asm.syscall();
+                    let jmp_done = self.asm.jmp_rel32_placeholder();
+                    let err_lbl = self.asm.pos();
+                    self.asm.patch_rel32(jz_e1, err_lbl);
+                    self.asm.patch_rel32(js_e2, err_lbl);
+                    self.asm.patch_rel32(jz_e3, err_lbl);
+                    self.asm.mov_r64_imm64(Reg64::Rax, -1i64 as u64);
+                    let done_lbl = self.asm.pos();
+                    self.asm.patch_rel32(jmp_done, done_lbl);
+                    for r in [Reg64::R10, Reg64::R9, Reg64::R8, Reg64::Rdx, Reg64::Rsi, Reg64::Rdi, Reg64::Rcx, Reg64::R11] {
+                        self.asm.pop_r64(r);
+                    }
+                    self.asm.add_rsp_imm8(24);
+                    return Ok(PolyType::I64);
+                }
+                if callee == "sys_unlink_argv" && args.len() == 2 {
+                    let t0 = self.compile_expr(&args[0])?;
+                    if t0.is_float() { self.asm.cvttsd2si_rax_xmm0(); }
+                    self.asm.push_r64(Reg64::Rax); // argv -> [rsp+72]
+                    let t1 = self.compile_expr(&args[1])?;
+                    if t1.is_float() { self.asm.cvttsd2si_rax_xmm0(); }
+                    self.asm.push_r64(Reg64::Rax); // idx -> [rsp+64]
+                    for r in [Reg64::R11, Reg64::Rcx, Reg64::Rdi, Reg64::Rsi, Reg64::Rdx, Reg64::R8, Reg64::R9, Reg64::R10] {
+                        self.asm.push_r64(r);
+                    }
+                    self.asm.emit(&[0x4C, 0x8B, 0x44, 0x24, 72]); // mov r8, [rsp+72]
+                    self.asm.emit(&[0x4C, 0x8B, 0x4C, 0x24, 64]); // mov r9, [rsp+64]
+                    self.asm.test_r64_r64(Reg64::R8, Reg64::R8);
+                    let jz_e1 = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.test_r64_r64(Reg64::R9, Reg64::R9);
+                    let js_e2 = self.asm.jcc_rel32_placeholder(0x88);
+                    self.asm.emit(&[0x4B, 0x8B, 0x34, 0xC8]); // mov rsi, [r8 + r9*8]
+                    self.asm.test_r64_r64(Reg64::Rsi, Reg64::Rsi);
+                    let jz_e3 = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.mov_r64_imm64(Reg64::Rax, 263); // SYS_unlinkat
+                    self.asm.mov_r64_imm64(Reg64::Rdi, -100i64 as u64);
+                    self.asm.mov_r64_imm64(Reg64::Rdx, 0);
+                    self.asm.syscall();
+                    let jmp_done = self.asm.jmp_rel32_placeholder();
+                    let err_lbl = self.asm.pos();
+                    self.asm.patch_rel32(jz_e1, err_lbl);
+                    self.asm.patch_rel32(js_e2, err_lbl);
+                    self.asm.patch_rel32(jz_e3, err_lbl);
+                    self.asm.mov_r64_imm64(Reg64::Rax, -1i64 as u64);
+                    let done_lbl = self.asm.pos();
+                    self.asm.patch_rel32(jmp_done, done_lbl);
+                    for r in [Reg64::R10, Reg64::R9, Reg64::R8, Reg64::Rdx, Reg64::Rsi, Reg64::Rdi, Reg64::Rcx, Reg64::R11] {
+                        self.asm.pop_r64(r);
+                    }
+                    self.asm.add_rsp_imm8(16);
+                    return Ok(PolyType::I64);
+                }
+                if callee == "sys_rename_argv" && args.len() == 3 {
+                    let t0 = self.compile_expr(&args[0])?;
+                    if t0.is_float() { self.asm.cvttsd2si_rax_xmm0(); }
+                    self.asm.push_r64(Reg64::Rax); // argv -> [rsp+80]
+                    let t1 = self.compile_expr(&args[1])?;
+                    if t1.is_float() { self.asm.cvttsd2si_rax_xmm0(); }
+                    self.asm.push_r64(Reg64::Rax); // src_idx -> [rsp+72]
+                    let t2 = self.compile_expr(&args[2])?;
+                    if t2.is_float() { self.asm.cvttsd2si_rax_xmm0(); }
+                    self.asm.push_r64(Reg64::Rax); // dst_idx -> [rsp+64]
+                    for r in [Reg64::R11, Reg64::Rcx, Reg64::Rdi, Reg64::Rsi, Reg64::Rdx, Reg64::R8, Reg64::R9, Reg64::R10] {
+                        self.asm.push_r64(r);
+                    }
+                    self.asm.emit(&[0x4C, 0x8B, 0x44, 0x24, 80]); // mov r8,  [rsp+80]
+                    self.asm.emit(&[0x4C, 0x8B, 0x4C, 0x24, 72]); // mov r9,  [rsp+72]
+                    self.asm.emit(&[0x4C, 0x8B, 0x54, 0x24, 64]); // mov r10, [rsp+64]
+                    self.asm.test_r64_r64(Reg64::R8, Reg64::R8);
+                    let jz_e1 = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.test_r64_r64(Reg64::R9, Reg64::R9);
+                    let js_e2 = self.asm.jcc_rel32_placeholder(0x88);
+                    self.asm.test_r64_r64(Reg64::R10, Reg64::R10);
+                    let js_e3 = self.asm.jcc_rel32_placeholder(0x88);
+                    self.asm.emit(&[0x4B, 0x8B, 0x34, 0xC8]); // mov rsi, [r8 + r9*8]
+                    self.asm.test_r64_r64(Reg64::Rsi, Reg64::Rsi);
+                    let jz_e4 = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.emit(&[0x4B, 0x8B, 0x0C, 0xD0]); // mov rcx, [r8 + r10*8]
+                    self.asm.test_r64_r64(Reg64::Rcx, Reg64::Rcx);
+                    let jz_e5 = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.mov_r64_imm64(Reg64::Rax, 316); // SYS_renameat2
+                    self.asm.mov_r64_imm64(Reg64::Rdi, -100i64 as u64);
+                    self.asm.mov_r64_imm64(Reg64::Rdx, -100i64 as u64);
+                    self.asm.mov_r64_r64(Reg64::R10, Reg64::Rcx);
+                    self.asm.mov_r64_imm64(Reg64::R8, 0);
+                    self.asm.syscall();
+                    let jmp_done = self.asm.jmp_rel32_placeholder();
+                    let err_lbl = self.asm.pos();
+                    self.asm.patch_rel32(jz_e1, err_lbl);
+                    self.asm.patch_rel32(js_e2, err_lbl);
+                    self.asm.patch_rel32(js_e3, err_lbl);
+                    self.asm.patch_rel32(jz_e4, err_lbl);
+                    self.asm.patch_rel32(jz_e5, err_lbl);
+                    self.asm.mov_r64_imm64(Reg64::Rax, -1i64 as u64);
+                    let done_lbl = self.asm.pos();
+                    self.asm.patch_rel32(jmp_done, done_lbl);
+                    for r in [Reg64::R10, Reg64::R9, Reg64::R8, Reg64::Rdx, Reg64::Rsi, Reg64::Rdi, Reg64::Rcx, Reg64::R11] {
+                        self.asm.pop_r64(r);
+                    }
+                    self.asm.add_rsp_imm8(24);
+                    return Ok(PolyType::I64);
+                }
+                if callee == "sys_mkdir_argv" && args.len() == 3 {
+                    let t0 = self.compile_expr(&args[0])?;
+                    if t0.is_float() { self.asm.cvttsd2si_rax_xmm0(); }
+                    self.asm.push_r64(Reg64::Rax); // argv -> [rsp+80]
+                    let t1 = self.compile_expr(&args[1])?;
+                    if t1.is_float() { self.asm.cvttsd2si_rax_xmm0(); }
+                    self.asm.push_r64(Reg64::Rax); // idx -> [rsp+72]
+                    let t2 = self.compile_expr(&args[2])?;
+                    if t2.is_float() { self.asm.cvttsd2si_rax_xmm0(); }
+                    self.asm.push_r64(Reg64::Rax); // mode -> [rsp+64]
+                    for r in [Reg64::R11, Reg64::Rcx, Reg64::Rdi, Reg64::Rsi, Reg64::Rdx, Reg64::R8, Reg64::R9, Reg64::R10] {
+                        self.asm.push_r64(r);
+                    }
+                    self.asm.emit(&[0x4C, 0x8B, 0x44, 0x24, 80]);
+                    self.asm.emit(&[0x4C, 0x8B, 0x4C, 0x24, 72]);
+                    self.asm.emit(&[0x4C, 0x8B, 0x54, 0x24, 64]);
+                    self.asm.test_r64_r64(Reg64::R8, Reg64::R8);
+                    let jz_e1 = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.test_r64_r64(Reg64::R9, Reg64::R9);
+                    let js_e2 = self.asm.jcc_rel32_placeholder(0x88);
+                    self.asm.emit(&[0x4B, 0x8B, 0x34, 0xC8]); // mov rsi, [r8 + r9*8]
+                    self.asm.test_r64_r64(Reg64::Rsi, Reg64::Rsi);
+                    let jz_e3 = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.mov_r64_imm64(Reg64::Rax, 258); // SYS_mkdirat
+                    self.asm.mov_r64_imm64(Reg64::Rdi, -100i64 as u64);
+                    self.asm.mov_r64_r64(Reg64::Rdx, Reg64::R10);
+                    self.asm.syscall();
+                    let jmp_done = self.asm.jmp_rel32_placeholder();
+                    let err_lbl = self.asm.pos();
+                    self.asm.patch_rel32(jz_e1, err_lbl);
+                    self.asm.patch_rel32(js_e2, err_lbl);
+                    self.asm.patch_rel32(jz_e3, err_lbl);
+                    self.asm.mov_r64_imm64(Reg64::Rax, -1i64 as u64);
+                    let done_lbl = self.asm.pos();
+                    self.asm.patch_rel32(jmp_done, done_lbl);
+                    for r in [Reg64::R10, Reg64::R9, Reg64::R8, Reg64::Rdx, Reg64::Rsi, Reg64::Rdi, Reg64::Rcx, Reg64::R11] {
+                        self.asm.pop_r64(r);
+                    }
+                    self.asm.add_rsp_imm8(24);
+                    return Ok(PolyType::I64);
+                }
+                if callee == "sys_chmod_argv" && args.len() == 3 {
+                    let t0 = self.compile_expr(&args[0])?;
+                    if t0.is_float() { self.asm.cvttsd2si_rax_xmm0(); }
+                    self.asm.push_r64(Reg64::Rax); // argv -> [rsp+80]
+                    let t1 = self.compile_expr(&args[1])?;
+                    if t1.is_float() { self.asm.cvttsd2si_rax_xmm0(); }
+                    self.asm.push_r64(Reg64::Rax); // idx -> [rsp+72]
+                    let t2 = self.compile_expr(&args[2])?;
+                    if t2.is_float() { self.asm.cvttsd2si_rax_xmm0(); }
+                    self.asm.push_r64(Reg64::Rax); // mode -> [rsp+64]
+                    for r in [Reg64::R11, Reg64::Rcx, Reg64::Rdi, Reg64::Rsi, Reg64::Rdx, Reg64::R8, Reg64::R9, Reg64::R10] {
+                        self.asm.push_r64(r);
+                    }
+                    self.asm.emit(&[0x4C, 0x8B, 0x44, 0x24, 80]);
+                    self.asm.emit(&[0x4C, 0x8B, 0x4C, 0x24, 72]);
+                    self.asm.emit(&[0x4C, 0x8B, 0x54, 0x24, 64]);
+                    self.asm.test_r64_r64(Reg64::R8, Reg64::R8);
+                    let jz_e1 = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.test_r64_r64(Reg64::R9, Reg64::R9);
+                    let js_e2 = self.asm.jcc_rel32_placeholder(0x88);
+                    self.asm.emit(&[0x4B, 0x8B, 0x34, 0xC8]); // mov rsi, [r8 + r9*8]
+                    self.asm.test_r64_r64(Reg64::Rsi, Reg64::Rsi);
+                    let jz_e3 = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.mov_r64_imm64(Reg64::Rax, 268); // SYS_fchmodat
+                    self.asm.mov_r64_imm64(Reg64::Rdi, -100i64 as u64);
+                    self.asm.mov_r64_r64(Reg64::Rdx, Reg64::R10);
+                    self.asm.mov_r64_imm64(Reg64::R10, 0);
+                    self.asm.syscall();
+                    let jmp_done = self.asm.jmp_rel32_placeholder();
+                    let err_lbl = self.asm.pos();
+                    self.asm.patch_rel32(jz_e1, err_lbl);
+                    self.asm.patch_rel32(js_e2, err_lbl);
+                    self.asm.patch_rel32(jz_e3, err_lbl);
+                    self.asm.mov_r64_imm64(Reg64::Rax, -1i64 as u64);
+                    let done_lbl = self.asm.pos();
+                    self.asm.patch_rel32(jmp_done, done_lbl);
+                    for r in [Reg64::R10, Reg64::R9, Reg64::R8, Reg64::Rdx, Reg64::Rsi, Reg64::Rdi, Reg64::Rcx, Reg64::R11] {
+                        self.asm.pop_r64(r);
+                    }
+                    self.asm.add_rsp_imm8(24);
+                    return Ok(PolyType::I64);
+                }
+                if callee == "sys_symlink_argv" && args.len() == 3 {
+                    let t0 = self.compile_expr(&args[0])?;
+                    if t0.is_float() { self.asm.cvttsd2si_rax_xmm0(); }
+                    self.asm.push_r64(Reg64::Rax); // argv -> [rsp+80]
+                    let t1 = self.compile_expr(&args[1])?;
+                    if t1.is_float() { self.asm.cvttsd2si_rax_xmm0(); }
+                    self.asm.push_r64(Reg64::Rax); // tgt_idx -> [rsp+72]
+                    let t2 = self.compile_expr(&args[2])?;
+                    if t2.is_float() { self.asm.cvttsd2si_rax_xmm0(); }
+                    self.asm.push_r64(Reg64::Rax); // lnk_idx -> [rsp+64]
+                    for r in [Reg64::R11, Reg64::Rcx, Reg64::Rdi, Reg64::Rsi, Reg64::Rdx, Reg64::R8, Reg64::R9, Reg64::R10] {
+                        self.asm.push_r64(r);
+                    }
+                    self.asm.emit(&[0x4C, 0x8B, 0x44, 0x24, 80]);
+                    self.asm.emit(&[0x4C, 0x8B, 0x4C, 0x24, 72]);
+                    self.asm.emit(&[0x4C, 0x8B, 0x54, 0x24, 64]);
+                    self.asm.test_r64_r64(Reg64::R8, Reg64::R8);
+                    let jz_e1 = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.test_r64_r64(Reg64::R9, Reg64::R9);
+                    let js_e2 = self.asm.jcc_rel32_placeholder(0x88);
+                    self.asm.test_r64_r64(Reg64::R10, Reg64::R10);
+                    let js_e3 = self.asm.jcc_rel32_placeholder(0x88);
+                    self.asm.emit(&[0x4B, 0x8B, 0x3C, 0xC8]); // mov rdi, [r8 + r9*8] (tgt)
+                    self.asm.test_r64_r64(Reg64::Rdi, Reg64::Rdi);
+                    let jz_e4 = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.emit(&[0x4B, 0x8B, 0x14, 0xD0]); // mov rdx, [r8 + r10*8] (lnk)
+                    self.asm.test_r64_r64(Reg64::Rdx, Reg64::Rdx);
+                    let jz_e5 = self.asm.jcc_rel32_placeholder(0x84);
+                    self.asm.mov_r64_imm64(Reg64::Rax, 266); // SYS_symlinkat
+                    self.asm.mov_r64_imm64(Reg64::Rsi, -100i64 as u64); // AT_FDCWD
+                    self.asm.syscall();
+                    let jmp_done = self.asm.jmp_rel32_placeholder();
+                    let err_lbl = self.asm.pos();
+                    self.asm.patch_rel32(jz_e1, err_lbl);
+                    self.asm.patch_rel32(js_e2, err_lbl);
+                    self.asm.patch_rel32(js_e3, err_lbl);
+                    self.asm.patch_rel32(jz_e4, err_lbl);
+                    self.asm.patch_rel32(jz_e5, err_lbl);
+                    self.asm.mov_r64_imm64(Reg64::Rax, -1i64 as u64);
+                    let done_lbl = self.asm.pos();
+                    self.asm.patch_rel32(jmp_done, done_lbl);
+                    for r in [Reg64::R10, Reg64::R9, Reg64::R8, Reg64::Rdx, Reg64::Rsi, Reg64::Rdi, Reg64::Rcx, Reg64::R11] {
+                        self.asm.pop_r64(r);
+                    }
+                    self.asm.add_rsp_imm8(24);
+                    return Ok(PolyType::I64);
+                }
+                if callee == "sys_ioctl_ficlone" && args.len() == 2 {
+                    let t0 = self.compile_expr(&args[0])?;
+                    if t0.is_float() { self.asm.cvttsd2si_rax_xmm0(); }
+                    self.asm.push_r64(Reg64::Rax); // dst_fd -> [rsp+72]
+                    let t1 = self.compile_expr(&args[1])?;
+                    if t1.is_float() { self.asm.cvttsd2si_rax_xmm0(); }
+                    self.asm.push_r64(Reg64::Rax); // src_fd -> [rsp+64]
+                    for r in [Reg64::R11, Reg64::Rcx, Reg64::Rdi, Reg64::Rsi, Reg64::Rdx, Reg64::R8, Reg64::R9, Reg64::R10] {
+                        self.asm.push_r64(r);
+                    }
+                    self.asm.emit(&[0x4C, 0x8B, 0x44, 0x24, 72]); // mov r8, [rsp+72] (dst_fd)
+                    self.asm.emit(&[0x4C, 0x8B, 0x4C, 0x24, 64]); // mov r9, [rsp+64] (src_fd)
+                    self.asm.mov_r64_r64(Reg64::Rdi, Reg64::R8);
+                    self.asm.mov_r64_imm64(Reg64::Rsi, 0x40049409); // FICLONE
+                    self.asm.mov_r64_r64(Reg64::Rdx, Reg64::R9);
+                    self.asm.mov_r64_imm64(Reg64::Rax, 16); // SYS_ioctl
+                    self.asm.syscall();
+                    for r in [Reg64::R10, Reg64::R9, Reg64::R8, Reg64::Rdx, Reg64::Rsi, Reg64::Rdi, Reg64::Rcx, Reg64::R11] {
+                        self.asm.pop_r64(r);
+                    }
+                    self.asm.add_rsp_imm8(16);
+                    return Ok(PolyType::I64);
+                }
 
                 let (param_tys, ret_ty) = self
                     .fn_sigs

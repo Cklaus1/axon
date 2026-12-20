@@ -2999,4 +2999,69 @@ fn main(argc: i64, argv: i64) -> i64 {
         assert!(stdout.contains("FILE=AXON_E1_FILE_OK\n"), "stdout={stdout:?}");
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn test_wave_f2_fs_syscalls() {
+        let src = r#"
+@[verified]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 6 { return 2 }
+    // argv: 1=dir, 2=src, 3=copy, 4=moved, 5=link
+    if sys_mkdir_argv(argv, 1, 493) < 0 { return 10 }
+    let fd = sys_open_argv_create(argv, 2, 420)
+    if fd < 0 { return 11 }
+    sys_write_str(fd, "AXON_F2_FS_OK")
+    sys_close(fd)
+
+    let rfd = sys_open_argv_ro(argv, 2)
+    let wfd = sys_open_argv_create(argv, 3, 420)
+    if rfd < 0 || wfd < 0 { return 12 }
+    if sys_ioctl_ficlone(wfd, rfd) < 0 {
+        sys_copy_fd(rfd, wfd)
+    }
+    sys_close(rfd)
+    sys_close(wfd)
+
+    if sys_chmod_argv(argv, 3, 493) < 0 { return 13 }
+    if sys_rename_argv(argv, 3, 4) < 0 { return 14 }
+    if sys_symlink_argv(argv, 4, 5) < 0 { return 15 }
+    if sys_unlink_argv(argv, 2) < 0 { return 16 }
+    0
+}
+"#;
+        let m = parse_axon_to_poly_module("wave_f2_fs", src).expect("parse wave_f2_fs");
+        let art = compile_module_to_x86_64(&m).expect("compile wave_f2_fs");
+        let tmp = std::env::temp_dir().join(format!("axon_wave_f2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let elf = tmp.join("fs_probe");
+        crate::native_elf64::write_static_elf64(&art, "main", &elf, false).expect("write elf64");
+
+        let d = tmp.join("sub");
+        let f_src = d.join("src.txt");
+        let f_cpy = d.join("cpy.txt");
+        let f_mov = d.join("mov.txt");
+        let f_lnk = d.join("lnk.txt");
+        let out = std::process::Command::new(&elf)
+            .args([&d, &f_src, &f_cpy, &f_mov, &f_lnk])
+            .output()
+            .expect("exec fs_probe");
+        assert!(
+            out.status.success(),
+            "fs_probe failed rc={:?}",
+            out.status.code()
+        );
+        assert!(d.is_dir());
+        assert!(!f_src.exists(), "src should be unlinked");
+        assert!(!f_cpy.exists(), "cpy should be renamed");
+        assert_eq!(std::fs::read_to_string(&f_mov).unwrap(), "AXON_F2_FS_OK");
+        assert_eq!(std::fs::read_to_string(&f_lnk).unwrap(), "AXON_F2_FS_OK");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&f_mov).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o755);
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

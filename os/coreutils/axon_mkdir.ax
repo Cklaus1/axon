@@ -1,0 +1,20 @@
+// os/coreutils/axon_mkdir.ax — Zero-glibc verified Axon OS `mkdir` (SYS_mkdirat, mode 0755).
+// Usage: axon-mkdir <dir1> [dir2...]
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 2 {
+        sys_write_str(2, "usage: axon-mkdir <dir>...\n")
+        return 2
+    }
+    let mut rc = 0
+    let mut i = 1
+    while i < argc {
+        if sys_mkdir_argv(argv, i, 493) < 0 {
+            rc = 1
+        }
+        i += 1
+    }
+    rc
+}
