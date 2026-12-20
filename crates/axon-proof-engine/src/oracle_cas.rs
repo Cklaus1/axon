@@ -97,6 +97,170 @@ pub fn prove_poly_ideal(target: &Poly, generators: &[Poly], mod_p: Option<u64>) 
     }
 }
 
+fn monomial_lcm(a: &Monomial, b: &Monomial) -> Monomial {
+    let mut map = std::collections::BTreeMap::<u16, u16>::new();
+    for &(v, e) in &a.0 {
+        map.insert(v, e);
+    }
+    for &(v, e) in &b.0 {
+        let entry = map.entry(v).or_insert(0);
+        if e > *entry {
+            *entry = e;
+        }
+    }
+    Monomial::canonical(map.into_iter().collect())
+}
+
+fn poly_max_deg(p: &Poly) -> u32 {
+    p.terms.keys().map(|m| m.degree()).max().unwrap_or(0)
+}
+
+fn reduce_with_cofactors(
+    p: &Poly,
+    p_cofs: &[Poly],
+    basis: &[(Poly, Vec<Poly>)],
+    max_steps: usize,
+) -> (Poly, Vec<Poly>) {
+    let mut rem = p.clone();
+    let mut cofs = p_cofs.to_vec();
+    for _ in 0..max_steps {
+        let Some((lt_m, lt_c)) = leading_term(&rem) else {
+            break;
+        };
+        let mut divided = false;
+        for (g, g_cofs) in basis {
+            let Some((g_m, g_c)) = leading_term(g) else {
+                continue;
+            };
+            if let Some(q_m) = monomial_div(&lt_m, &g_m) {
+                if let Ok(q_c) = lt_c.clone() / g_c {
+                    let mut q_term = Poly::zero();
+                    q_term.add_term(q_m, q_c);
+                    rem = rem.sub(&q_term.mul(g));
+                    for (acc, gc) in cofs.iter_mut().zip(g_cofs.iter()) {
+                        if !gc.is_zero() {
+                            *acc = acc.sub(&q_term.mul(gc));
+                        }
+                    }
+                    divided = true;
+                    break;
+                }
+            }
+        }
+        if !divided {
+            break;
+        }
+    }
+    (rem, cofs)
+}
+
+/// `O4b`: Degree-Capped Exact `BigRat` Buchberger Gröbner Basis Ideal Membership with
+/// Full Cofactor Tracking -> Independently Verified by Layer-0 `C3` `check_poly_cofactor`!
+pub fn prove_poly_ideal_groebner(
+    target: &Poly,
+    generators: &[Poly],
+    mod_p: Option<u64>,
+    max_spolys: usize,
+    max_deg: u32,
+) -> CofactorProofResult {
+    let n_gen = generators.len();
+    if n_gen == 0 || n_gen > 12 {
+        return prove_poly_ideal(target, generators, mod_p);
+    }
+
+    // Initialize basis `(g_i, e_i)` maintaining invariant `g_k == sum_j cof_k[j] * generators[j]`!
+    let mut basis: Vec<(Poly, Vec<Poly>)> = Vec::new();
+    for (i, g) in generators.iter().enumerate() {
+        if g.is_zero() || poly_max_deg(g) > max_deg {
+            continue;
+        }
+        let mut e = vec![Poly::zero(); n_gen];
+        e[i] = Poly::from_i64(1);
+        basis.push((g.clone(), e));
+    }
+
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for i in 0..basis.len() {
+        for j in (i + 1)..basis.len() {
+            pairs.push((i, j));
+        }
+    }
+
+    let mut spoly_done = 0usize;
+    let mut p_idx = 0usize;
+    while p_idx < pairs.len() && spoly_done < max_spolys && basis.len() < 28 {
+        let (i, j) = pairs[p_idx];
+        p_idx += 1;
+        let (Some((m_i, c_i)), Some((m_j, c_j))) =
+            (leading_term(&basis[i].0), leading_term(&basis[j].0))
+        else {
+            continue;
+        };
+        let lcm = monomial_lcm(&m_i, &m_j);
+        if lcm.degree() > max_deg {
+            continue;
+        }
+        let (Some(q_i), Some(q_j)) = (monomial_div(&lcm, &m_i), monomial_div(&lcm, &m_j)) else {
+            continue;
+        };
+        let (Ok(inv_i), Ok(inv_j)) = (BigRat::one() / c_i, BigRat::one() / c_j) else {
+            continue;
+        };
+        let mut t_i = Poly::zero();
+        t_i.add_term(q_i, inv_i);
+        let mut t_j = Poly::zero();
+        t_j.add_term(q_j, inv_j);
+
+        let sp = t_i.mul(&basis[i].0).sub(&t_j.mul(&basis[j].0));
+        if sp.is_zero() || poly_max_deg(&sp) > max_deg {
+            continue;
+        }
+        spoly_done += 1;
+        let mut sp_cofs = vec![Poly::zero(); n_gen];
+        for k in 0..n_gen {
+            sp_cofs[k] = t_i.mul(&basis[i].1[k]).sub(&t_j.mul(&basis[j].1[k]));
+        }
+
+        let (rem, rem_cofs) = reduce_with_cofactors(&sp, &sp_cofs, &basis, 64);
+        if !rem.is_zero() && poly_max_deg(&rem) <= max_deg && rem.terms.len() <= 24 {
+            let new_idx = basis.len();
+            for old in 0..new_idx {
+                pairs.push((old, new_idx));
+            }
+            basis.push((rem, rem_cofs));
+        }
+    }
+
+    // Reduce `target` against the Gröbner basis, accumulating `final_cofs` such that
+    // `target - rem == sum_i final_cofs[i] * generators[i]`!
+    let zero_cofs = vec![Poly::zero(); n_gen];
+    let (rem, neg_cofs) = reduce_with_cofactors(target, &zero_cofs, &basis, 128);
+    if !rem.is_zero() {
+        return CofactorProofResult {
+            proved: false,
+            cert: None,
+            receipt: None,
+        };
+    }
+    let final_cofs: Vec<Poly> = neg_cofs
+        .into_iter()
+        .map(|c| c.scale(&BigRat::from_i64(-1)))
+        .collect();
+
+    let cert = PolyCofactorCert {
+        target: target.clone(),
+        generators: generators.to_vec(),
+        cofactors: final_cofs,
+        mod_p,
+    };
+    let receipt = check_poly_cofactor(&cert);
+    CofactorProofResult {
+        proved: receipt.valid,
+        cert: if receipt.valid { Some(cert) } else { None },
+        receipt: Some(receipt),
+    }
+}
+
 // ============================================================================
 // Exact Rational LLL Lattice Basis Reduction (Cryptanalysis & Diophantine)
 // ============================================================================

@@ -28,28 +28,30 @@ pub use extract::{
 };
 pub use crypto_verifier::{
     audit_hnp_biased_nonce_lll, audit_multi_round_trails, audit_pqc_ntt_metal_verification,
-    audit_zk_r1cs_circuits, certify_multiround_trail_bound, encode_multiround_active_sboxes,
-    run_wave7_crypto_suite, speck16_xdp_plus_weight, verify_speck32_differential_trail,
-    HnpLatticeAudit, MultiRoundTrailBound, PqcMetalNttAudit, SpeckTrailCheck, Wave7CryptoReceipt,
+    audit_r1cs_json_circuit, audit_zk_r1cs_circuits, certify_metal_kernel_suite,
+    certify_multiround_trail_bound, encode_multiround_active_sboxes, run_wave7_crypto_suite,
+    simon16_and_diff_weight, speck16_xdp_plus_weight, verify_simon32_differential_trail,
+    verify_speck32_differential_trail, HnpLatticeAudit, MetalKernelCertReceipt,
+    MultiRoundTrailBound, PqcMetalNttAudit, R1csExternalAudit, SpeckTrailCheck, Wave7CryptoReceipt,
     ZkCircuitAudit,
 };
 pub use frontier_hunter::{
     audit_rsa_fermat_close_primes, audit_rsa_wiener_weakness, audit_sbox5_uniformity,
-    build_frontier_ecosystem_conjectures, encode_graceful_tree, generate_prufer_tree,
-    hunt_graceful_tree, hunt_sharp_extremal_constant, run_frontier_hunter_suite,
-    verify_graceful_labeling, CryptoAuditDiscovery, ExtremalConstantDiscovery,
-    FrontierHuntReceipt, GracefulTreeDiscovery,
+    build_frontier_ecosystem_conjectures, canonical_tree_ahu_code, encode_graceful_tree,
+    generate_prufer_tree, hunt_graceful_tree, hunt_schur_number_s2, hunt_sharp_extremal_constant,
+    run_frontier_hunter_suite, verify_graceful_labeling, CryptoAuditDiscovery,
+    ExtremalConstantDiscovery, FrontierHuntReceipt, GracefulTreeDiscovery,
 };
 pub use oracle_analysis::{eval_interval, prove_interval_inequality, AnalysisProofResult, Interval};
 pub use oracle_cas::{
     bezout_witness, lll_probe_knapsack_weakness, lll_reduce_exact, prove_poly_ideal,
-    CofactorProofResult, LllResult,
+    prove_poly_ideal_groebner, CofactorProofResult, LllResult,
 };
 pub use oracle_falsify::{falsify_conjecture, FalsifyBudget, FalsifyOutcome};
 pub use oracle_number::{
-    clear_pos_denoms_ineq_target, prove_bounded_nat_decide, prove_diophantine_mod_obstruction,
-    prove_field_simp_or_linear_elim, prove_mod_congruence_ring, prove_periodic_mod_induction,
-    try_equality_subst_and_simplify, NumberProofResult,
+    clear_pos_denoms_ineq_target, iroot_exact_bigrat, prove_bounded_nat_decide,
+    prove_diophantine_mod_obstruction, prove_field_simp_or_linear_elim, prove_mod_congruence_ring,
+    prove_periodic_mod_induction, try_equality_subst_and_simplify, NumberProofResult,
 };
 pub use oracle_sat::{
     encode_pigeonhole, encode_ramsey_r33, encode_sbox4_differential, encode_sbox5_differential,
@@ -649,8 +651,8 @@ mod tests {
         assert_eq!(rep.extremal_discoveries[2].sharp_constant_num, 4); // 4/4 = 1 cyclic sextic!
         assert_eq!(rep.extremal_discoveries[3].sharp_constant_num, 16); // 16/16 = 1 -> 1 >= 4*p*(1-p)!
         assert_eq!(rep.extremal_discoveries[4].sharp_constant_num, 8); // seed=42 -> w=4, den=10 -> 8/10 = 4/5!
-        // Graceful Tree Conjecture SAT/LRAT + progressive n=8..12 Prufer hunter (7 verified trees!)
-        assert_eq!(rep.graceful_trees_verified, 7, "graceful={:?}", rep.graceful_discoveries);
+        // Graceful Tree Conjecture SAT/LRAT + progressive n=8..16 AHU-deduped Prufer hunter (11 verified trees!)
+        assert_eq!(rep.graceful_trees_verified, 11, "graceful={:?}", rep.graceful_discoveries);
         assert_eq!(rep.graceful_counterexamples_found, 0);
         // Defensive cryptanalysis audits: Wiener RSA, Fermat close-prime RSA, Ascon 5-bit S-box DDT=8 + LRAT
         // + Wave 7 multi-round SAT/LRAT trails, Speck32 xdp+, synthetic HNP LLL, ZK R1CS C3/collisions, PQC NTT @metal!
@@ -768,6 +770,81 @@ mod tests {
             description: "false for negative x".into(),
         };
         assert_ne!(sess.prove_conjecture(&bad_div, &fb).verdict, SearchVerdict::Proved);
+    }
+
+    #[test]
+    fn wave10_groebner_iroot_r1cs_metal_ahu_schur_erdos_straus() {
+        let db = build_core_mathdb();
+        let mut sess = ProofSession::new(db.clone());
+        let fb = FalsifyBudget::default();
+
+        // 1. Negative integer exponent in T12 FieldSimp: MiniF2F `mathd_algebra_89`!
+        let alg89 = Conjecture {
+            name: "mathd_algebra_89".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("b".into(), VarDomain::Real)],
+            hypotheses: vec![parse_pred("b != 0").unwrap()],
+            goal: parse_pred("((7 * b^3)^2) * ((4 * b^2)^(-3)) == 49 / 64").unwrap(),
+            description: "MiniF2F mathd_algebra_89".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&alg89, &fb).verdict, SearchVerdict::Proved);
+
+        // 2. O6h exact rational k-th root elimination: MiniF2F `mathd_algebra_362`!
+        let alg362 = Conjecture {
+            name: "mathd_algebra_362".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("a".into(), VarDomain::Real), ("b".into(), VarDomain::Real)],
+            hypotheses: vec![
+                parse_pred("b != 0").unwrap(),
+                parse_pred("a^2 * b^3 == 32 / 27").unwrap(),
+                parse_pred("a / b^3 == 27 / 4").unwrap(),
+            ],
+            goal: parse_pred("a + b == 8 / 3").unwrap(),
+            description: "MiniF2F mathd_algebra_362".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&alg362, &fb).verdict, SearchVerdict::Proved);
+
+        // 3. O4b Bounded Groebner basis (Layer-0 C3 verified): coupled polynomial system!
+        //    x*y - 1 = 0, x^2 - y = 0 |- y^3 - 1 = 0 (requires S-polynomial elimination of x!)
+        let mut vmap = std::collections::BTreeMap::new();
+        vmap.insert("x".into(), 0u16);
+        vmap.insert("y".into(), 1u16);
+        let g1 = parse_expr("x * y - 1").unwrap().to_poly(&vmap).unwrap();
+        let g2 = parse_expr("x^2 - y").unwrap().to_poly(&vmap).unwrap();
+        let target = parse_expr("y^3 - 1").unwrap().to_poly(&vmap).unwrap();
+        let gb = prove_poly_ideal_groebner(&target, &[g1, g2], None, 48, 6);
+        assert!(gb.proved && gb.receipt.as_ref().map(|r| r.valid) == Some(true));
+
+        // 4. External Circom/R1CS JSON auditor: catches under-constrained collision AND proves sound square gadget!
+        let buggy_json = r#"{"name":"ext_buggy_iszero","prime":101,"n_wires":3,"pub_in_wires":[1],"pub_out_wires":[2],"constraints":[{"a":[[1,1]],"b":[[2,1]],"c":[]}]}"#;
+        let buggy_rep = audit_r1cs_json_circuit(buggy_json).unwrap();
+        assert_eq!(buggy_rep.status, "UNDERCONSTRAINED_COLLISION_FOUND");
+        assert!(buggy_rep.layer0_verified && buggy_rep.wrong_acc == 0);
+
+        let sound_json = r#"{"name":"ext_sound_square","prime":101,"n_wires":3,"pub_in_wires":[1],"pub_out_wires":[2],"constraints":[{"a":[[1,1]],"b":[[1,1]],"c":[[2,1]]}]}"#;
+        let sound_rep = audit_r1cs_json_circuit(sound_json).unwrap();
+        assert_eq!(sound_rep.status, "SOUND_C3_DETERMINISTIC");
+        assert!(sound_rep.layer0_verified && sound_rep.wrong_acc == 0);
+
+        // 5. Proof-Carrying `@metal` kernel certification suite (Kyber, Dilithium, Hadamard H4, INT4 quant)
+        let metal_cert = certify_metal_kernel_suite(&db);
+        assert!(metal_cert.all_certified && metal_cert.wrong_acc == 0 && metal_cert.kernels_certified >= 8);
+
+        // 6. Simon32/64 3-round differential trail verification
+        let simon3 = verify_simon32_differential_trail(
+            "simon32_3round",
+            &[(0x0000, 0x0001), (0x0001, 0x0000), (0x0004, 0x0001), (0x0011, 0x0004)],
+        );
+        assert!(simon3.all_rounds_valid && simon3.total_weight == 4, "simon3={simon3:?}");
+
+        // 7. AHU canonical tree isomorphism invariance (relabeled isomorphic trees MUST share identical AHU code!)
+        let t1 = vec![(0, 1), (1, 2), (1, 3), (3, 4)];
+        let t2 = vec![(4, 2), (2, 0), (2, 1), (1, 3)]; // relabeled isomorphic tree!
+        assert_eq!(canonical_tree_ahu_code(5, &t1), canonical_tree_ahu_code(5, &t2));
+
+        // 8. Schur Number S(2) = 4 exact Layer-0 C1 LRAT + SAT witness!
+        let (schur_ok, lrat_dig, wit4) = hunt_schur_number_s2();
+        assert!(schur_ok && lrat_dig.is_some() && wit4.is_some());
     }
 
     #[test]

@@ -265,6 +265,33 @@ impl MathExpr {
                 }
                 Some((an, ad))
             }
+            MathExpr::PowExpr(a, exp) => {
+                let empty = BTreeMap::new();
+                let ev = exp.eval_exact(&empty)?;
+                if ev.den().to_u64() != Some(1) {
+                    return None;
+                }
+                let k = ev.num().to_i64()?;
+                if !(-12..=12).contains(&k) {
+                    return None;
+                }
+                let (n, d) = a.to_rat_poly(var_idx)?;
+                let abs_k = k.unsigned_abs() as usize;
+                let mut an = Poly::from_i64(1);
+                let mut ad = Poly::from_i64(1);
+                for _ in 0..abs_k {
+                    an = an.mul(&n);
+                    ad = ad.mul(&d);
+                }
+                if k >= 0 {
+                    Some((an, ad))
+                } else {
+                    if an.is_zero() {
+                        return None;
+                    }
+                    Some((ad, an))
+                }
+            }
             _ => None,
         }
     }

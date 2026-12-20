@@ -5,7 +5,7 @@
 
 use crate::ast_math::{Conjecture, MathExpr, MathPred, VarDomain};
 use crate::oracle_analysis::prove_interval_inequality;
-use crate::oracle_cas::prove_poly_ideal;
+use crate::oracle_cas::{prove_poly_ideal, prove_poly_ideal_groebner};
 use crate::oracle_number::{
     clear_pos_denoms_ineq_target, prove_bounded_nat_decide, prove_diophantine_mod_obstruction,
     prove_field_simp_or_linear_elim, prove_mod_congruence_ring, prove_periodic_mod_induction,
@@ -249,6 +249,19 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
                                 detail: "exact polynomial cofactor ideal membership (C3 verified)".into(),
                                 fix_hints: vec![],
                             };
+                        }
+                        if !eq_gens.is_empty() {
+                            let gb = prove_poly_ideal_groebner(&diff, &eq_gens, None, 48, 6);
+                            if gb.proved {
+                                return TacticOutcome {
+                                    proved: true,
+                                    tactic_used: TacticKind::Ring,
+                                    lean4_tactic_script: "by groebner; linear_combination".into(),
+                                    cert_receipt: gb.receipt,
+                                    detail: "O4b Groebner basis ideal membership (Layer-0 C3 verified)".into(),
+                                    fix_hints: vec![],
+                                };
+                            }
                         }
                     }
                 }

@@ -5,10 +5,10 @@ use axon_proof_db::{
     DEFAULT_AMDB_PATH,
 };
 use axon_proof_engine::{
-    falsify_conjecture, parse_pred, run_frontier_hunter_suite, run_frontier_math_bench,
-    run_frontier_rsi_cycle_with_difficulty, score_interestingness, statement_sha256,
-    CliffPrmRecord, Conjecture, DiscoveryRecord, FalsifyBudget, ProofSession, SearchVerdict,
-    VarDomain,
+    audit_r1cs_json_circuit, certify_metal_kernel_suite, falsify_conjecture, parse_pred,
+    run_frontier_hunter_suite, run_frontier_math_bench, run_frontier_rsi_cycle_with_difficulty,
+    score_interestingness, statement_sha256, CliffPrmRecord, Conjecture, DiscoveryRecord,
+    FalsifyBudget, ProofSession, SearchVerdict, VarDomain,
 };
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -342,6 +342,32 @@ fn main() {
             let db = MathDb::load_from_file(&db_path).unwrap_or_else(|_| build_core_mathdb());
             let rep = run_frontier_hunter_suite(&db, seed);
             println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+        }
+        "audit-r1cs" => {
+            if args.len() < 2 {
+                eprintln!("usage: axon-proof audit-r1cs <circuit.json>");
+                std::process::exit(2);
+            }
+            let text = std::fs::read_to_string(&args[1]).expect("read R1CS JSON");
+            match audit_r1cs_json_circuit(&text) {
+                Ok(rep) => println!("{}", serde_json::to_string_pretty(&rep).unwrap()),
+                Err(e) => {
+                    eprintln!("audit-r1cs error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "certify-metal-kernel" => {
+            let db_path = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_AMDB_PATH));
+            let db = MathDb::load_from_file(&db_path).unwrap_or_else(|_| build_core_mathdb());
+            let rep = certify_metal_kernel_suite(&db);
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+            if !rep.all_certified || rep.wrong_acc != 0 {
+                std::process::exit(1);
+            }
         }
         other => {
             eprintln!("unknown subcommand '{other}'");

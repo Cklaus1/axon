@@ -191,6 +191,11 @@ def _normalize_pred(raw: str) -> str | None:
     s = raw.strip()
     if not s:
         return None
+    # Rewrite Lean modular congruence `a ≡ b [MOD m]` or `a ≡ b [ZMOD m]` -> `((a) % (m)) == ((b) % (m))`
+    mm = re.match(r"^(.+?)\s*≡\s*(.+?)\s*\[\s*(?:Z?MOD)\s+(.+?)\s*\]\s*$", s)
+    if mm:
+        a_part, b_part, m_part = (g.strip() for g in mm.groups())
+        s = f"(({a_part}) % ({m_part})) == (({b_part}) % ({m_part}))"
     # Rewrite Lean divisibility `d ∣ expr` -> `(expr) % (d) == 0`
     dm = _DIVIDES_RE.match(s)
     if dm:
@@ -199,15 +204,29 @@ def _normalize_pred(raw: str) -> str | None:
         s = f"({e_part}) % ({d_part}) == 0"
     s = _rewrite_finset_sums(s)
     s = _rewrite_abs_bars(s)
+    # Strip Lean casts like `↑x` or `(↑x : ℝ)` BEFORE factorial/sqrt rewrites so `↑3!` -> `fact(3)`!
+    s = re.sub(r"↑([A-Za-z0-9_]+)", r"\1", s)
+    s = re.sub(r"↑(\([^()]+\))", r"\1", s)
+    # Rewrite `x⁻¹` -> `(1 / (x))`
+    s = re.sub(r"(\([^()]+\)|[A-Za-z0-9_]+)⁻¹", r"(1 / (\1))", s)
+    # Rewrite `√expr` -> `sqrt(expr)`
+    s = re.sub(r"√(\([^()]+\)|[A-Za-z0-9_]+)", r"sqrt(\1)", s)
+    # Rewrite `Real.logb A B` -> `(ln(B) / ln(A))`
+    s = re.sub(
+        r"\bReal\.logb\s+(\([^()]+\)|[A-Za-z0-9_]+)\s+(\([^()]+\)|[A-Za-z0-9_]+)",
+        r"(ln(\2) / ln(\1))",
+        s,
+    )
+    # Rewrite dot-syntax `x.gcd y`, `x.lcm y`, `Int.natAbs x`
+    s = re.sub(r"\b([A-Za-z0-9_]+)\.gcd\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"gcd(\1, \2)", s)
+    s = re.sub(r"\b([A-Za-z0-9_]+)\.lcm\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"lcm(\1, \2)", s)
+    s = re.sub(r"\bInt\.natAbs\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"abs(\1)", s)
     # Rewrite Lean `Nat.gcd a b`, `Nat.lcm a b`, `Nat.choose n k`, `N!`, `Int.floor x`, `⌊x⌋`
     s = re.sub(r"\bNat\.gcd\s+(\([^()]+\)|[A-Za-z0-9_]+)\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"gcd(\1, \2)", s)
     s = re.sub(r"\bNat\.lcm\s+(\([^()]+\)|[A-Za-z0-9_]+)\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"lcm(\1, \2)", s)
     s = re.sub(r"\bNat\.choose\s+(\([^()]+\)|[A-Za-z0-9_]+)\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"choose(\1, \2)", s)
     s = re.sub(r"(\d+)\s*!", r"fact(\1)", s)
     s = re.sub(r"⌊([^⌋]+)⌋", r"floor(\1)", s)
-    # Strip Lean casts like `↑x` or `(↑x : ℝ)`
-    s = re.sub(r"↑([A-Za-z0-9_]+)", r"\1", s)
-    s = re.sub(r"↑(\([^()]+\))", r"\1", s)
     s = s.replace("Real.exp ", "exp ").replace("Real.log ", "ln ").replace("Real.sqrt ", "sqrt ")
     s = s.replace("Real.sin ", "sin ").replace("Real.cos ", "cos ")
     s = s.replace("Int.floor ", "floor ")
@@ -295,7 +314,7 @@ def parse_goal_state_to_batch_item(
                     vars_out.append([v, "nonneg"])
         elif rhs in ("ℂ", "Complex"):
             return None
-        elif any(op in rhs for op in ("=", "<", ">", "≤", "≥", "≠", "∣")):
+        elif any(op in rhs for op in ("=", "<", ">", "≤", "≥", "≠", "∣", "≡")):
             for sub_h in _split_top_and(rhs):
                 nh = _normalize_pred(sub_h)
                 if nh is not None:

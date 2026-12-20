@@ -930,6 +930,76 @@ pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
         }
     }
 
+    // `O6h`: Exact 1-Variable Pure-Power Root Solver (`c * v^k + d == 0`, `k in 2..=10`) over `BigRat`!
+    // Unlocks coupled monomial-ratio systems like MiniF2F `mathd_algebra_362` (`b^9 = 512/19683 -> b = 2/3`)!
+    for (p_idx, p) in eq_polys.iter().enumerate() {
+        if let Some((vid, roots)) = solve_poly_pure_power_exact_roots(p) {
+            let vname = id_to_var.get(&vid).cloned().unwrap_or_default();
+            let vdom = conj.vars.iter().find(|(n, _)| *n == vname).map(|(_, d)| *d);
+            let mut feasible_count = 0usize;
+            let mut all_feasible_prove = true;
+
+            for root in &roots {
+                if !root_satisfies_domain(root, vdom) {
+                    continue;
+                }
+                if !root_satisfies_single_var_hyps(&vname, root, &flat_hyps) {
+                    continue;
+                }
+                let r_poly = Poly::constant(root.clone());
+                let mut t_branch = poly_substitute_var(&target, vid, &r_poly);
+                let mut eq_branch: Vec<Poly> = eq_polys
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != p_idx)
+                    .map(|(_, e)| poly_substitute_var(e, vid, &r_poly))
+                    .collect();
+
+                let mut branch_contradiction = false;
+                for _ in 0..8 {
+                    if eq_branch.iter().any(|e| is_nonzero_const_poly(e)) {
+                        branch_contradiction = true;
+                        break;
+                    }
+                    if t_branch.is_zero() {
+                        break;
+                    }
+                    let next_lin = eq_branch
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, e)| solve_poly_linear_var(e).map(|(v2, rp)| (i, v2, rp)));
+                    let Some((i2, v2, rp2)) = next_lin else {
+                        break;
+                    };
+                    t_branch = poly_substitute_var(&t_branch, v2, &rp2);
+                    eq_branch = eq_branch
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, _)| *j != i2)
+                        .map(|(_, e)| poly_substitute_var(e, v2, &rp2))
+                        .collect();
+                }
+                if branch_contradiction || eq_branch.iter().any(|e| is_nonzero_const_poly(e)) {
+                    continue;
+                }
+                feasible_count += 1;
+                if !t_branch.is_zero() {
+                    all_feasible_prove = false;
+                    break;
+                }
+            }
+
+            if feasible_count >= 1 && all_feasible_prove {
+                return make_o6_receipt(
+                    conj,
+                    "T12:FieldSimp+O6h:ExactPowerRoots",
+                    elim_steps + feasible_count + 1,
+                    format!("var={vname}, feasible_roots={feasible_count}, all_satisfy_target"),
+                );
+            }
+        }
+    }
+
     fail
 }
 
@@ -974,6 +1044,109 @@ fn sqrt_exact_bigrat(r: &BigRat) -> Option<BigRat> {
     let sn = isqrt_u128(num as u128)? as i64;
     let sd = isqrt_u128(den as u128)? as i64;
     BigRat::from_frac(sn, sd).ok()
+}
+
+fn iroot_u128(n: u128, k: u32) -> Option<u128> {
+    if k == 0 {
+        return None;
+    }
+    if n <= 1 || k == 1 {
+        return Some(n);
+    }
+    let mut lo = 1u128;
+    let mut hi = ((n as f64).powf(1.0 / (k as f64)).ceil() as u128).saturating_add(2);
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let mut p = 1u128;
+        let mut overflow = false;
+        for _ in 0..k {
+            match p.checked_mul(mid) {
+                Some(v) => p = v,
+                None => {
+                    overflow = true;
+                    break;
+                }
+            }
+        }
+        if overflow || p > n {
+            if mid == 0 {
+                return None;
+            }
+            hi = mid - 1;
+        } else if p < n {
+            lo = mid + 1;
+        } else {
+            return Some(mid);
+        }
+    }
+    None
+}
+
+/// Exact rational `k`-th root (`k in 2..=10`), handling negative radicands for odd `k`.
+pub fn iroot_exact_bigrat(r: &BigRat, k: u32) -> Option<BigRat> {
+    if !(2..=10).contains(&k) {
+        return None;
+    }
+    let neg = r.is_neg();
+    if neg && k % 2 == 0 {
+        return None;
+    }
+    let abs_num = r.num().abs();
+    let num_u = abs_num.to_u64()? as u128;
+    let den_u = r.den().to_u64()? as u128;
+    let rn = iroot_u128(num_u, k)?;
+    let rd = iroot_u128(den_u, k)?;
+    if rn > i64::MAX as u128 || rd > i64::MAX as u128 {
+        return None;
+    }
+    let signed_n = if neg { -(rn as i64) } else { rn as i64 };
+    BigRat::from_frac(signed_n, rd as i64).ok()
+}
+
+/// Solve a univariate pure-power equation `c * v^k + d == 0` (`k in 2..=10`) for exact real rational root(s).
+fn solve_poly_pure_power_exact_roots(p: &Poly) -> Option<(u16, Vec<BigRat>)> {
+    let mut vid_opt: Option<u16> = None;
+    let mut power_k: Option<u32> = None;
+    let mut c_pow = BigRat::zero();
+    let mut c_const = BigRat::zero();
+
+    for (mon, coeff) in &p.terms {
+        if mon.0.is_empty() {
+            c_const = c_const + coeff.clone();
+            continue;
+        }
+        if mon.0.len() != 1 {
+            return None;
+        }
+        let (v, e) = mon.0[0];
+        if !(2..=10).contains(&(e as u32)) {
+            return None;
+        }
+        match vid_opt {
+            None => vid_opt = Some(v),
+            Some(prev) if prev == v => {}
+            _ => return None,
+        }
+        match power_k {
+            None => power_k = Some(e as u32),
+            Some(pk) if pk == e as u32 => {}
+            _ => return None,
+        }
+        c_pow = c_pow + coeff.clone();
+    }
+
+    let vid = vid_opt?;
+    let k = power_k?;
+    if c_pow.is_zero() {
+        return None;
+    }
+    let rhs = ((-c_const) / c_pow).ok()?;
+    let root = iroot_exact_bigrat(&rhs, k)?;
+    let mut roots = vec![root.clone()];
+    if k % 2 == 0 && !root.is_zero() {
+        roots.push(-root);
+    }
+    Some((vid, roots))
 }
 
 /// If `p` is a univariate quadratic `A*v^2 + B*v + C == 0` with `A != 0` and exact rational
