@@ -53,6 +53,7 @@ GEN_DOMAINS: Tuple[str, ...] = (
     "physio_ode",
     "neuro_spiking",
     "virtual_cell",
+    "sensory_gbuffer_dit",
 )
 
 # ---------------------------------------------------------------------------
@@ -191,6 +192,75 @@ class CandidateOperator(TokenMixerContract):
         rot = rot - 2.0 * (rot * v2).sum(dim=-1, keepdim=True) * v2
         g = torch.sigmoid(self.layout_gate(h.mean(dim=1, keepdim=True)))
         return x + 0.4 * self.out_proj(rot * g)
+''',
+
+    # --- 2B. SENSORY_GBUFFER_DIT (AxonGFX 5-channel hardware G-buffer neural sensory shader; is_causal=False) ---
+    "sensory_gbuffer_adaln_householder": '''
+class CandidateOperator(TokenMixerContract):
+    """AxonGFX G-buffer neural sensory DiT block: AdaLN SDPA + Householder orthogonal rotation + Mish edge gate."""
+    operator_kind = "token_mixer"
+    domain_mode = "sensory_gbuffer_dit"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.adaln = nn.Linear(d_model, 3 * d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.edge_conv = nn.Conv1d(d_model, d_model, kernel_size=3, padding=1, groups=d_model)
+        self.house_v = nn.Parameter(torch.randn(d_model))
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        self.sigreg_weight = 0.01
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        shift, scale, gate = self.adaln(h.mean(dim=1, keepdim=True)).chunk(3, dim=-1)
+        h_mod = h * (1.0 + 0.5 * torch.tanh(scale)) + 0.5 * shift
+        H = self.n_heads
+        hd = D // H
+        q, k, v = self.qkv(h_mod).chunk(3, dim=-1)
+        attn = F.scaled_dot_product_attention(
+            q.view(B, T, H, hd).transpose(1, 2),
+            k.view(B, T, H, hd).transpose(1, 2),
+            v.view(B, T, H, hd).transpose(1, 2),
+            is_causal=False,
+        ).transpose(1, 2).contiguous().view(B, T, D)
+        e = F.mish(self.edge_conv(h_mod.transpose(1, 2)).transpose(1, 2))
+        y = 0.65 * attn + 0.35 * e
+        v_h = F.normalize(self.house_v, dim=-1, eps=1e-6).to(y.dtype)
+        y = y - 2.0 * (y * v_h).sum(dim=-1, keepdim=True) * v_h
+        return x + 0.42 * (0.5 + 0.5 * torch.tanh(gate)) * self.out_proj(y)
+''',
+
+    "sensory_gbuffer_edge_locked_conv": '''
+class CandidateOperator(TokenMixerContract):
+    """Ultra-fast edge-locked G-buffer sensory conv mixer with Mish gating and spatial residual damping."""
+    operator_kind = "token_mixer"
+    domain_mode = "sensory_gbuffer_dit"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.conv_local = nn.Conv1d(d_model, d_model, kernel_size=3, padding=1, groups=d_model)
+        self.conv_wide = nn.Conv1d(d_model, d_model, kernel_size=3, padding=2, dilation=2, groups=d_model)
+        self.gbuf_gate = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        h = self.norm(x)
+        ht = h.transpose(1, 2)
+        loc = F.mish(self.conv_local(ht).transpose(1, 2))
+        wide = F.mish(self.conv_wide(ht).transpose(1, 2))
+        g = torch.sigmoid(self.gbuf_gate(h))
+        return x + 0.40 * self.out_proj((0.6 * loc + 0.4 * wide) * g)
 ''',
 
     # --- 3. VIDEO_AV_DIT (is_causal=False) ---
@@ -1178,6 +1248,23 @@ def _make_flow_signal(
         x0 = torch.sin(math.pi * (gx * w + gy * b)) + 0.25 * torch.cos(2.0 * math.pi * gx + b)
         return x0.to(device), torch.zeros(batch_size, T, 0, device=device)
 
+    if domain == "sensory_gbuffer_dit":
+        # 4x4 spatial grid (T=16), 8-dim AxonGFX G-buffer cond: [albedo(3), normal(2), depth(1), mat_id(1), motion(1)]
+        T = 16
+        gx = torch.arange(4, dtype=torch.float32).repeat(4).view(1, T, 1) / 3.0
+        gy = torch.arange(4, dtype=torch.float32).repeat_interleave(4).view(1, T, 1) / 3.0
+        albedo = torch.randn(batch_size, T, 3, generator=gen) * 0.5
+        normal = F.normalize(torch.randn(batch_size, T, 2, generator=gen), dim=-1, eps=1e-5)
+        depth = torch.clamp(0.2 + 0.6 * gy + 0.2 * torch.randn(batch_size, T, 1, generator=gen), 0.0, 1.0)
+        mat_id = ((gx > 0.45).float() * 2.0 - 1.0).expand(batch_size, T, 1)  # crisp matte (-1) vs specular (+1) semantic boundary
+        motion = 0.2 * torch.randn(batch_size, 1, 1, generator=gen).expand(batch_size, T, 1)
+        cond = torch.cat([albedo, normal, depth, mat_id, motion], dim=-1)  # [B, 16, 8]
+        # Physically lit PBR target respecting depth edges, normal shading, and material_id boundary
+        lit_rgb = albedo * (0.65 + 0.35 * normal[:, :, :1]) + 0.20 * mat_id * torch.cos(math.pi * depth)
+        edge_term = 0.35 * (depth - torch.roll(depth, shifts=1, dims=1))
+        x0 = torch.cat([lit_rgb, normal * (1.0 - 0.3 * depth), depth + edge_term, mat_id * 0.5, motion * 0.8], dim=-1)
+        return x0.to(device), cond.to(device)
+
     if domain == "video_av_dit":
         # 4 frames x 4 spatial/audio tokens (T=16): 8 video + 4 frame-locked audio = 12
         T = 16
@@ -1496,6 +1583,7 @@ def eval_operator_gen_domain(
         "physio_ode": (8, 6, 16, "ode/s"),
         "neuro_spiking": (12, 8, 16, "spk/s"),
         "virtual_cell": (10, 6, 12, "cel/s"),
+        "sensory_gbuffer_dit": (17, 8, 16, "gbf/s"),
     }
     in_dim, out_dim, seq_tokens, speed_unit = dims[domain]
     model = MiniGenBackbone(op_cls, in_dim=in_dim, out_dim=out_dim, d_model=d_model, n_layers=n_layers, n_heads=4).to(device)
@@ -1732,6 +1820,12 @@ def eval_operator_gen_domain(
                 aux_bonus = max(0.0, 1.0 - bone_err) * 2.0
                 primary_str = f"mse2={mse_2:.4f} bone={bone_err:.3f} grft={graft['graft_gain']:.2f}"
                 extra = {"mse_2step": round(mse_2, 5), "bone_err": round(bone_err, 4)}
+            elif domain == "sensory_gbuffer_dit":
+                # Spatial G-buffer edge-gradient correlation + photoreal reconstruction
+                edge_corr = max(0.0, _corr(x_hat[:, 1:, :] - x_hat[:, :-1, :], x0[:, 1:, :] - x0[:, :-1, :]))
+                aux_bonus = aux_corr * 1.5 + edge_corr * 2.0
+                primary_str = f"mse2={mse_2:.4f} edge={edge_corr:.3f} grft={graft['graft_gain']:.2f}"
+                extra = {"mse_2step": round(mse_2, 5), "edge_corr": round(edge_corr, 4)}
             elif domain == "vla_action_gen":
                 # Smoothness (low jerk = second finite difference)
                 jerk = float((x_hat[:, 2:, :] - 2.0 * x_hat[:, 1:-1, :] + x_hat[:, :-2, :]).abs().mean().item())
@@ -1809,6 +1903,7 @@ def run_self_test() -> Dict[str, Any]:
         "physio_ode": "physio_stoichiometric_ode_gru",
         "neuro_spiking": "neuro_lif_surrogate_snn",
         "virtual_cell": "cell_ot_perturbation_set_attn",
+        "sensory_gbuffer_dit": "sensory_gbuffer_adaln_householder",
     }
     domain_reps: Dict[str, Any] = {}
     for dom, sname in sample_by_domain.items():
