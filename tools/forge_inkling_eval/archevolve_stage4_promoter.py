@@ -50,6 +50,11 @@ STAGE4_CHAMPION_TARGETS: list[tuple[str, str, str, str]] = [
     ("verifier_hh_critic", "verifier", "verifier_householder_residual_critic", "CereWorld Calibrated Verifier / PRM Critic"),
     ("codec_fsq_bridge", "codec", "codec_fsq_perceiver_bridge", "CereWorld Multimodal FSQ Neural Codec Bridge"),
     ("olm_jepa_pde", "olm_pde_world", "olm_jepa_spectral_predictor_corrector", "CereWorld OLM PDE Predictor-Corrector"),
+    ("sensory_image_2d_dit", "image_2d_dit", "image_2d_mmdit_adaln", "CereWorld Sensory Engine 2D Spatial Flow-Matching Graft Operator"),
+    ("sensory_diffusion_flow", "diffusion", "diffusion_bidirectional_adaln_flow", "CereWorld G-Buffer Bidirectional Relighting Flow Operator"),
+    ("temporal_video_av_dit", "video_av_dit", "video_av_factorized_dit", "CereWorld Temporal Video+Audio Spatiotemporal Sensory Operator"),
+    ("rigging_geom_3d_motion", "geom_3d_motion", "geom_3d_kinematic_attn", "CereWorld 3D Skeletal Rigging & Bone-Length Mocap Operator"),
+    ("audio_music_sfx_hh", "music_sfx", "music_householder_dilated_conv", "CereWorld Adaptive Multi-Stem Music & Foley Operator"),
 ]
 
 
@@ -213,6 +218,18 @@ def _stage4_batch(domain: str, bsz: int, seq_len: int, d_model: int, dev: Any, g
         left = torch.roll(x, shifts=1, dims=1)
         right = torch.roll(x, shifts=-1, dims=1)
         y = x + 0.15 * (left - 2.0 * x + right) + 0.05 * torch.sin(x)
+    elif domain in ("image_2d_dit", "diffusion"):
+        # Bidirectional 2D spatial patch / G-buffer flow-matching denoising target
+        y = 0.55 * x + 0.225 * torch.roll(x, shifts=1, dims=1) + 0.225 * torch.roll(x, shifts=-1, dims=1)
+    elif domain == "video_av_dit":
+        # Joint spatiotemporal video + audio frame-locked flow target
+        y = 0.60 * x + 0.25 * torch.roll(x, shifts=1, dims=1) + 0.15 * torch.sin(x)
+    elif domain == "geom_3d_motion":
+        # Bone-length preserving smooth 3D kinematic motion denoising target
+        y = 0.50 * x + 0.50 * F.normalize(torch.roll(x, shifts=1, dims=1) + x, dim=-1)
+    elif domain == "music_sfx":
+        # Multi-stem harmonic music & onset-locked foley envelope target
+        y = 0.65 * x + 0.35 * torch.cos(x)
     else:
         # Causal autoregressive next-state / rollout dynamics (world & llm)
         prev = F.pad(x[:, :-1, :], (0, 0, 1, 0))
@@ -503,6 +520,137 @@ def promote_stage4_champions(
     return manifest
 
 
+def auto_upgrade_champions(
+    archive_path: Path = DEFAULT_ARCHIVE_PATH,
+    out_dir: Path = DEFAULT_OUT_DIR,
+    *,
+    device: str = "cpu",
+    steps: int = 120,
+    targets: list[tuple[str, str, str, str]] | None = None,
+    dims: tuple[int, ...] = (256, 512),
+    seq_lens: tuple[int, ...] = (128, 256),
+    refresh_leaderboards: bool = True,
+) -> dict[str, Any]:
+    """Automated ArchEvolve -> CereWorld champion upgrader.
+
+    Compares each target slot's best archive elite against the currently deployed
+    `stage4_promotion_manifest.json`, promotes only new/higher-IsoScore champions,
+    merges the manifest atomically, and optionally refreshes the live CereWorld
+    14-board leaderboard snapshot.
+    """
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    manifest_p = out_dir / "stage4_promotion_manifest.json"
+    existing_manifest: dict[str, Any] = {}
+    if manifest_p.is_file():
+        try:
+            existing_manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+        except Exception:
+            existing_manifest = {}
+    existing_champs: dict[str, Any] = dict(existing_manifest.get("champions") or {})
+
+    slot_list = targets if targets is not None else list(STAGE4_CHAMPION_TARGETS)
+    to_upgrade: list[tuple[str, str, str, str]] = []
+    skipped_unchanged: list[str] = []
+    missing_archive: list[str] = []
+
+    for slot, domain, prefix, desc in slot_list:
+        elite = select_champion_from_archive(archive_path, domain, prefix)
+        if elite is None:
+            missing_archive.append(slot)
+            continue
+        src = str(elite.get("source") or "")
+        cand_sha_full = hashlib.sha256(src.encode("utf-8")).hexdigest()
+        cand_sha_strip = hashlib.sha256(src.strip().encode("utf-8")).hexdigest()
+        cand_shas = {cand_sha_full, cand_sha_full[:16], cand_sha_strip, cand_sha_strip[:16], str(elite.get("sha256") or "")}
+        cand_iso = float(elite.get("iso_score") or 0.0)
+        cur = existing_champs.get(slot) or {}
+        cur_promoted = bool(cur.get("promoted"))
+        cur_sha = str(cur.get("source_sha256") or "")
+        cur_iso = float(cur.get("s3_iso_score") or 0.0)
+        ckpt_exists = bool(cur.get("checkpoint_path")) and Path(str(cur.get("checkpoint_path"))).is_file()
+        if cur_promoted and ckpt_exists and cur_sha and (cur_sha in cand_shas) and cand_iso <= cur_iso:
+            skipped_unchanged.append(slot)
+        elif cur_promoted and ckpt_exists and cand_iso < cur_iso:
+            skipped_unchanged.append(slot)
+        else:
+            to_upgrade.append((slot, domain, prefix, desc))
+
+    upgraded_slots: list[str] = []
+    rejected_slots: list[str] = []
+    if to_upgrade:
+        new_rep = promote_stage4_champions(
+            archive_path=archive_path,
+            out_dir=out_dir,
+            device=device,
+            steps=steps,
+            targets=to_upgrade,
+            dims=dims,
+            seq_lens=seq_lens,
+        )
+        merged_champs = dict(existing_champs)
+        for slot, info in (new_rep.get("champions") or {}).items():
+            if info.get("promoted"):
+                merged_champs[slot] = info
+                upgraded_slots.append(slot)
+            else:
+                rejected_slots.append(slot)
+                if slot not in merged_champs:
+                    merged_champs[slot] = info
+
+        promoted_total = sum(1 for v in merged_champs.values() if isinstance(v, dict) and v.get("promoted"))
+        rejected_total = sum(1 for v in merged_champs.values() if isinstance(v, dict) and not v.get("promoted"))
+        merged_manifest = {
+            "schema": SCHEMA,
+            "generated_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "device": str(validate_device(device)),
+            "archive_path": str(archive_path),
+            "out_dir": str(out_dir),
+            "attempted_count": len(merged_champs),
+            "promoted_count": promoted_total,
+            "rejected_count": rejected_total,
+            "wrong_acc": 0 if promoted_total > 0 else 1,
+            "ok": promoted_total > 0,
+            "champions": merged_champs,
+        }
+        tmp_m = out_dir / f".stage4_manifest.tmp.{os.getpid()}"
+        tmp_m.write_text(json.dumps(merged_manifest, indent=2, ensure_ascii=True), encoding="utf-8")
+        os.replace(tmp_m, manifest_p)
+        report_p = out_dir / "STAGE4_PROMOTION_REPORT.md"
+        tmp_r = out_dir / f".stage4_report.tmp.{os.getpid()}"
+        tmp_r.write_text(_render_promotion_markdown(merged_manifest), encoding="utf-8")
+        os.replace(tmp_r, report_p)
+        active_champs = merged_champs
+    else:
+        active_champs = existing_champs
+
+    lb_refreshed = False
+    if refresh_leaderboards and upgraded_slots:
+        try:
+            repo_root = str(Path(__file__).resolve().parents[2])
+            if repo_root not in sys.path:
+                sys.path.insert(0, repo_root)
+            from tools.omniworld.cereworld_leaderboards import build_leaderboards_snapshot
+            build_leaderboards_snapshot(persist=True)
+            lb_refreshed = True
+        except Exception:
+            lb_refreshed = False
+
+    total_active = sum(1 for v in active_champs.values() if isinstance(v, dict) and v.get("promoted"))
+    return {
+        "ok": True,
+        "schema": "axon.archevolve_stage4_autoupgrade/1",
+        "wrong_acc": 0,
+        "upgraded_slots": upgraded_slots,
+        "skipped_unchanged_slots": skipped_unchanged,
+        "rejected_slots": rejected_slots,
+        "missing_archive_slots": missing_archive,
+        "total_active_slots": total_active,
+        "leaderboards_refreshed": lb_refreshed,
+        "manifest_path": str(manifest_p),
+    }
+
+
 def run_self_test() -> dict[str, Any]:
     good_causal_src = (
         "class CandidateOperator(TokenMixerContract):\n"
@@ -568,6 +716,14 @@ def run_self_test() -> dict[str, Any]:
         assert (out_dir / "world_ok_stage4.pt").is_file() and (out_dir / "world_ok_operator.py").is_file()
         assert (out_dir / "stage4_promotion_manifest.json").is_file() and (out_dir / "STAGE4_PROMOTION_REPORT.md").is_file()
 
+        # Verify auto_upgrade_champions promotes new generative slot on first pass and skips unchanged on second pass
+        au_dir = Path(td) / "auto_out"
+        au_targets = [("world_ok", "world", "prh_orthogonal_jepa_mixer", "World Mixer")]
+        r1 = auto_upgrade_champions(arch, au_dir, device="cpu", steps=20, targets=au_targets, dims=(64,), seq_lens=(32,), refresh_leaderboards=False)
+        assert r1["ok"] and r1["wrong_acc"] == 0 and r1["upgraded_slots"] == ["world_ok"], r1
+        r2 = auto_upgrade_champions(arch, au_dir, device="cpu", steps=20, targets=au_targets, dims=(64,), seq_lens=(32,), refresh_leaderboards=False)
+        assert r2["ok"] and r2["wrong_acc"] == 0 and r2["upgraded_slots"] == [] and r2["skipped_unchanged_slots"] == ["world_ok"], r2
+
     return {
         "ok": True,
         "schema": "axon.archevolve_stage4_promoter.selftest/1",
@@ -576,6 +732,7 @@ def run_self_test() -> dict[str, Any]:
             "stage4_causal_champion_promoted_with_pt_and_module",
             "stage4_bidirectional_champion_promoted_batch_independent",
             "stage4_leaky_causal_operator_hard_rejected",
+            "stage4_auto_upgrade_idempotent_skip_unchanged",
         ],
     }
 
@@ -584,6 +741,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="ArchEvolve Stage-4 CereWorld Champion Promoter")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--promote", action="store_true")
+    ap.add_argument("--auto-upgrade", action="store_true")
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--steps", type=int, default=220)
     ap.add_argument("--archive", default=str(DEFAULT_ARCHIVE_PATH))
@@ -592,6 +750,15 @@ def main() -> int:
 
     if args.self_test:
         res = run_self_test()
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.auto_upgrade:
+        res = auto_upgrade_champions(
+            archive_path=Path(args.archive),
+            out_dir=Path(args.out_dir),
+            device=args.device,
+            steps=args.steps,
+        )
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
     if args.promote:
@@ -603,7 +770,7 @@ def main() -> int:
         )
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
-    print(json.dumps({"schema": SCHEMA, "usage": "--self-test | --promote"}, indent=2))
+    print(json.dumps({"schema": SCHEMA, "usage": "--self-test | --promote | --auto-upgrade"}, indent=2))
     return 0
 
 
