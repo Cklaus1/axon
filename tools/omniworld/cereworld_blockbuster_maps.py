@@ -65,29 +65,30 @@ function _makeSoftRadialTex(THREE) {
 
 function _makeAsphaltRibbonTex(THREE) {
   const cv = document.createElement('canvas');
-  cv.width = 256; cv.height = 512;
+  cv.width = 512; cv.height = 512;
   const g = cv.getContext('2d');
   g.fillStyle = '#171c26';
-  g.fillRect(0, 0, 256, 512);
-  // Subtle aggregate grain + dark racing-line tire rubber grooves
-  for (let i = 0; i < 4200; i++) {
-    const x = (i * 97) % 256;
+  g.fillRect(0, 0, 512, 512);
+  // 9000 fine 1x1 micro-grain speckles
+  for (let i = 0; i < 9000; i++) {
+    const x = (i * 97) % 512;
     const y = (i * 193) % 512;
     const v = 18 + ((i * 29) % 24);
     g.fillStyle = `rgb(${v},${v + 2},${v + 6})`;
-    g.fillRect(x, y, 2, 2);
+    g.fillRect(x, y, 1, 1);
   }
+  // Darker rubber racing grooves
   g.fillStyle = 'rgba(8,10,14,0.42)';
-  g.fillRect(58, 0, 34, 512);
-  g.fillRect(164, 0, 34, 512);
-  // Crisp white track-edge shoulder lines
+  g.fillRect(116, 0, 68, 512);
+  g.fillRect(328, 0, 68, 512);
+  // Crisp white shoulder lines
   g.fillStyle = '#e5e9f0';
-  g.fillRect(10, 0, 8, 512);
-  g.fillRect(238, 0, 8, 512);
+  g.fillRect(18, 0, 14, 512);
+  g.fillRect(480, 0, 14, 512);
   // Dashed warm amber center guide line
   g.fillStyle = 'rgba(251,191,36,0.72)';
   for (let y = 0; y < 512; y += 64) {
-    g.fillRect(125, y + 8, 6, 30);
+    g.fillRect(250, y + 8, 12, 30);
   }
   const tex = new THREE.CanvasTexture(cv);
   tex.wrapS = THREE.RepeatWrapping;
@@ -2093,6 +2094,18 @@ export function initBlockbusterMaps(ctx) {
       }
     }
 
+    // Wave 56: 36 outer-ring neon megatower & harbor-crane landmarks across r=480..680m
+    for (let xr = 0; xr < 36; xr++) {
+      const xa = (xr / 36) * Math.PI * 2 + 0.87;
+      const xrad = 480 + (xr % 5) * 40.0;
+      const xxx = Math.cos(xa) * xrad, xzz = Math.sin(xa) * xrad;
+      if (xr % 2 === 0) {
+        mountGlb('neon_megatower_3d.glb', xxx, 0, xzz, 44.0 + (xr % 3) * 10.0, xa, root);
+      } else {
+        mountGlb('nh_harbor_crane_3d.glb', xxx, 0, xzz, 26.0 + (xr % 3) * 5.0, xa, root);
+      }
+    }
+
     zones = [
       { id: 'zone_1_harbor_pier', name: 'District 1: Harbor Pier & Ramen Alley', center: [0, 0] },
       { id: 'zone_2_undercity_market', name: 'District 2: Undercity Rain Market', center: [-160, -140] },
@@ -2816,6 +2829,21 @@ export function initBlockbusterMaps(ctx) {
         } else {
           mountGlb('sw_gazebo_01.glb', sx - 2.0, gy, sz - 1.5, 5.5, ang - 0.3, root);
         }
+      }
+    }
+
+    // Wave 56: 18 outer mountain shrine lanterns, torii gates & gazebos across r=145..235m
+    for (let xi = 0; xi < 18; xi++) {
+      const xang = (xi / 18) * Math.PI * 2 + 0.61;
+      const xrad = 145 + (xi % 3) * 45;
+      const xxs = Math.cos(xang) * xrad, xzz = Math.sin(xang) * xrad;
+      const xgy = gh(xxs, xzz);
+      if (xi % 3 === 0) {
+        mountGlb('zen_torii_gate_3d.glb', xxs, xgy, xzz, 7.2, xang + 0.3, root);
+      } else if (xi % 3 === 1) {
+        mountGlb('zen_stone_lantern_3d.glb', xxs, xgy, xzz, 3.4, xang + 0.6, root);
+      } else {
+        mountGlb('sw_gazebo_01.glb', xxs, xgy, xzz, 5.8, xang - 0.2, root);
       }
     }
 
@@ -3629,6 +3657,16 @@ export function initBlockbusterMaps(ctx) {
       const r = 420 + (i % 6) * 36;
       const fx = Math.cos(a) * r, fz = Math.sin(a) * r;
       mountGlb(i % 3 === 0 ? 'fantasy_watchtower_3d.glb' : (i % 3 === 1 ? 'fantasy_village_cottage_3d.glb' : 'fantasy_oak_tree_3d.glb'), fx, gh(fx, fz), fz, i % 3 === 0 ? 15.0 : 11.5, a, root);
+    }
+    // Wave 56: 36 outer valley cottages, watchtowers & stone arches across r=460..600m
+    const valleyOuterPool = ['fantasy_village_cottage_3d.glb', 'fantasy_watchtower_3d.glb', 'fantasy_stone_arch_3d.glb'];
+    for (let oi = 0; oi < 36; oi++) {
+      const oa = (oi / 36) * Math.PI * 2 + 1.17;
+      const or = 460 + (oi % 5) * 28;
+      const ox = Math.cos(oa) * or, oz = Math.sin(oa) * or;
+      const oglb = valleyOuterPool[oi % 3];
+      const oh = oglb.includes('watchtower') ? 16.0 : (oglb.includes('arch') ? 7.0 : 10.0);
+      mountGlb(oglb, ox, gh(ox, oz), oz, oh, oa + 0.3, root);
     }
     const portalLight = new THREE.PointLight(0x38bdf8, 7.5, 48);
     portalLight.position.set(0, gh(0, -23) + 6.5, -21.0);
@@ -5552,34 +5590,42 @@ export function initBlockbusterMaps(ctx) {
         const npcLimbs = [-0.45, 0.55, -0.50, 0.40];
         const pRig = G && G.playerRig;
         let npcIdx = 0;
+        // Wave 56: Animate NPC bursts with camera-clear occlusion guard
+        const _hasSkinnedDesc = (obj) => { let ok = false; obj.traverse((c) => { if (c && c.isSkinnedMesh) ok = true; }); return ok; };
         scene.traverse((no) => {
           if (!no || !no.rotation || no === pRig) return;
           const nn = String(no.name || '');
           const low = nn.toLowerCase();
-          if (nn.startsWith('AnimatedPatrol_') || low.includes('_npc') || low.includes('companion') || low.startsWith('npc_')) {
-            const ph = (npcIdx++) % 4;
-            const k = (stepIdx + ph) % 4;
-            if (!no.userData.__npcBurstRot0) no.userData.__npcBurstRot0 = [no.rotation.x, no.rotation.y];
-            if (!no.userData.__npcBurstPos0 && no.position) no.userData.__npcBurstPos0 = [no.position.x, no.position.y, no.position.z];
-            no.rotation.x = no.userData.__npcBurstRot0[0] + npcLeans[k];
-            no.rotation.y = no.userData.__npcBurstRot0[1] + npcYaws[k];
-            if (no.userData.__npcBurstPos0) {
-              const dx = [0.0, 0.45, 0.95, 1.40][k];
-              no.position.x = no.userData.__npcBurstPos0[0] + Math.sin(no.userData.__npcBurstRot0[1]) * dx;
-              no.position.z = no.userData.__npcBurstPos0[2] + Math.cos(no.userData.__npcBurstRot0[1]) * dx;
+          const isNamedNpc = nn.startsWith('AnimatedPatrol_') || low.includes('_npc') || low.includes('companion') || low.startsWith('npc_');
+          const isUnnamedNpc = no.isGroup && no !== pRig && no !== root && no.parent === scene && no.position && no.position.length() < 26 && _hasSkinnedDesc(no);
+          if (!isNamedNpc && !isUnnamedNpc) return;
+          const ph = (npcIdx++) % 4;
+          const k = (stepIdx + ph) % 4;
+          if (!no.userData.__npcBurstRot0) no.userData.__npcBurstRot0 = [no.rotation.x, no.rotation.y];
+          if (!no.userData.__npcBurstPos0 && no.position) no.userData.__npcBurstPos0 = [no.position.x, no.position.y, no.position.z];
+          no.rotation.x = no.userData.__npcBurstRot0[0] + npcLeans[k];
+          no.rotation.y = no.userData.__npcBurstRot0[1] + npcYaws[k];
+          if (no.userData.__npcBurstPos0) {
+            const dx = [0.0, 0.45, 0.95, 1.40][k];
+            const nx = no.userData.__npcBurstPos0[0] + Math.sin(no.userData.__npcBurstRot0[1]) * dx;
+            const nz = no.userData.__npcBurstPos0[2] + Math.cos(no.userData.__npcBurstRot0[1]) * dx;
+            const camP = (G && G.camera && G.camera.position) ? G.camera.position : null;
+            if (!camP || Math.hypot(nx - camP.x, nz - camP.z) > 2.6) {
+              no.position.x = nx;
+              no.position.z = nz;
             }
-            no.traverse((nb) => {
-              if (!nb || !nb.rotation || nb === no) return;
-              const bbn = String(nb.name || '').toLowerCase();
-              if (!bbn) return;
-              const isL = bbn.includes('left') || bbn.endsWith('_l') || bbn === 'arml' || bbn === 'legl';
-              const isR = bbn.includes('right') || bbn.endsWith('_r') || bbn === 'armr' || bbn === 'legr';
-              if ((bbn.includes('arm') || bbn.includes('leg') || bbn.includes('thigh')) && (isL || isR)) {
-                if (!nb.userData.__npcBurstRot0) nb.userData.__npcBurstRot0 = [nb.rotation.x, nb.rotation.y];
-                nb.rotation.x = nb.userData.__npcBurstRot0[0] + (isL ? npcLimbs[k] : -npcLimbs[k]);
-              }
-            });
           }
+          no.traverse((nb) => {
+            if (!nb || !nb.rotation || nb === no) return;
+            const bbn = String(nb.name || '').toLowerCase();
+            if (!bbn) return;
+            const isL = bbn.includes('left') || bbn.endsWith('_l') || bbn === 'arml' || bbn === 'legl';
+            const isR = bbn.includes('right') || bbn.endsWith('_r') || bbn === 'armr' || bbn === 'legr';
+            if ((bbn.includes('arm') || bbn.includes('leg') || bbn.includes('thigh')) && (isL || isR)) {
+              if (!nb.userData.__npcBurstRot0) nb.userData.__npcBurstRot0 = [nb.rotation.x, nb.rotation.y];
+              nb.rotation.x = nb.userData.__npcBurstRot0[0] + (isL ? npcLimbs[k] : -npcLimbs[k]);
+            }
+          });
         });
       }
     } catch (_) {}
