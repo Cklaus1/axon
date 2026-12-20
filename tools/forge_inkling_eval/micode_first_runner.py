@@ -3028,6 +3028,10 @@ def run_micode_first(
     attempt_prompt = "\n\n".join([*ctx_blocks, prompt])
     last_diff = ""
     last_error = ""
+    attempt_errors: list[str] = []
+    def _record_attempt_error() -> None:
+        if last_error:
+            attempt_errors.append(f"attempt {attempts_used}: {last_error[:300]}")
     cereworld_prescreen: dict[str, Any] | None = None
     # Compute active graft URL: explicit kwarg wins, otherwise default for host forge_dir
     active_graft_url = cereworld_graft_url if cereworld_graft_url is not None else (DEFAULT_CEREWORLD_GRAFT_URL if forge_dir == DEFAULT_FORGE_DIR else None)
@@ -3104,6 +3108,7 @@ def run_micode_first(
                         or last_review_verdict
                     )[:MAX_ERROR_CHARS]
                     last_error = f"dual_review={last_review_verdict}: {last_review_feedback}"[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
                     attempt_prompt = (
                         f"{prompt}\n\nParallel search candidate passed tests but failed Dual Code Review "
                         f"({last_review_verdict}):\n{last_review_feedback}\nAddress every issue."
@@ -3114,6 +3119,7 @@ def run_micode_first(
         else:
             last_diff = ps_res.get("winning_diff", "")
             last_error = ps_res.get("last_error", "")
+            _record_attempt_error()
             attempt_prompt = _extract_exact_traceback_repair_prompt(
                 prompt, 1, verify_cmd, last_error
             )
@@ -3125,6 +3131,7 @@ def run_micode_first(
             remaining = max(1, int(effective_timeout_s - elapsed))
             if elapsed >= effective_timeout_s and attempt > 1:
                 last_error = f"total time budget {effective_timeout_s}s exhausted before attempt {attempt}"
+                _record_attempt_error()
                 break
 
             # Tier-1.5 Local Muse-1.5 Specialist Hand-off on Attempt >= 2 (replaces GPU-0 K=4 stampede, auto-graduates OFF)
@@ -3185,6 +3192,7 @@ def run_micode_first(
                             or last_review_verdict
                         )[:MAX_ERROR_CHARS]
                         last_error = f"dual_review={last_review_verdict}: {last_review_feedback}"[:MAX_ERROR_CHARS]
+                        _record_attempt_error()
                         attempt_prompt = (
                             f"{prompt}\n\nParallel K4 escalation passed tests but failed Dual Code Review "
                             f"({last_review_verdict}):\n{last_review_feedback}\nAddress every issue."
@@ -3196,6 +3204,7 @@ def run_micode_first(
                 else:
                     last_diff = ps_res.get("winning_diff", "")
                     last_error = ps_res.get("last_error", "parallel K4 escalation failed")[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
                     attempt_prompt = (
                         f"{prompt}\n\nAttempt {attempt-1} with parallel K4 escalation failed.\n"
                         f"Error: {last_error}\nFix cleanly and verify."
@@ -3262,6 +3271,7 @@ def run_micode_first(
                 safe, issues = _audit_diff_safety(last_diff, repo, _TOOLKIT_AVAILABLE)
                 if not safe:
                     last_error = f"safety audit failed: {'; '.join(issues)}"[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
                     # Skip this attempt and retry without the unsafe changes
                     attempt_prompt = (
                         f"{prompt}\n\nPrevious attempt {attempt} produced unsafe changes: {'; '.join(issues)}.\n"
@@ -3273,6 +3283,7 @@ def run_micode_first(
                 evex_issues = _check_emit_rs_evex_invariants(last_diff)
                 if evex_issues:
                     last_error = f"emit.rs EVEX invariant check failed: {'; '.join(evex_issues)}"[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
                     attempt_prompt = (
                         f"{prompt}\n\nPrevious attempt {attempt} introduced fatal EVEX encoder "
                         f"bugs in crates/axon-metal/src/emit.rs: {'; '.join(evex_issues)}.\n"
@@ -3285,6 +3296,7 @@ def run_micode_first(
                     cereworld_prescreen = _cereworld_prescreen_diff(last_diff, repo, target_files, task_class, prompt=prompt, graft_url=active_graft_url)
                     if cereworld_prescreen['fast_rejected']:
                         last_error = f'cereworld AST pre-screen failed: {cereworld_prescreen["syntax_error"]}'[:MAX_ERROR_CHARS]
+                        _record_attempt_error()
                         attempt_prompt = (
                             f"{prompt}\n\nPrevious attempt {attempt} produced files with syntax errors:\n"
                             f"{cereworld_prescreen['syntax_error']}\n"
@@ -3294,6 +3306,7 @@ def run_micode_first(
 
             if rc != 0 and not last_diff.strip():
                 last_error = f"micode rc={rc}: {(err_tail or out_tail).strip()}"[:MAX_ERROR_CHARS]
+                _record_attempt_error()
                 # Failfast: greenfield_large timeout with empty diff -> break immediately
                 if auto_failfast and task_class == 'greenfield_large' and rc == 124 and attempt == 1:
                     break
@@ -3324,6 +3337,7 @@ def run_micode_first(
                     last_error = (
                         f"merkle pre-check failed ({len(merkle_cone['impacted_tests'])} impacted tests): {pf_out}"
                     )[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
                     attempt_prompt = _extract_exact_traceback_repair_prompt(prompt, attempt, pre_cmd, last_error)
                     continue
 
@@ -3334,8 +3348,10 @@ def run_micode_first(
                 if triage_block:
                     # Prepend triage block to error message
                     last_error = f"verify failed:\n{triage_block}\n\n{verify_out}"[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
                 else:
                     last_error = f"verify failed: {verify_out}"[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
 
                 attempt_prompt = _extract_exact_traceback_repair_prompt(prompt, attempt, verify_cmd, last_error)
                 continue
@@ -3343,6 +3359,7 @@ def run_micode_first(
             if not last_diff.strip():
                 verify_ok = False
                 last_error = "verify passed but diff was empty"
+                _record_attempt_error()
                 continue
 
             # Airtight OmniWorld / CereWorld Content QA Gate (file completeness + JS syntax + live Chrome PBR/Squint/Head-Fidelity/LoRA-v4)
@@ -3355,6 +3372,7 @@ def run_micode_first(
             if not qa_ok:
                 verify_ok = False
                 last_error = f"omniworld_qa_failed: {qa_feedback}"[:MAX_ERROR_CHARS]
+                _record_attempt_error()
                 attempt_prompt = (
                     f"{prompt}\n\nPrevious attempt {attempt} failed CereWorld Airtight Visual/Content QA:\n"
                     f"{qa_feedback}\nFix EVERY visual, PBR, lighting, and missing-file defect completely."
@@ -3371,6 +3389,7 @@ def run_micode_first(
                         or last_review_verdict
                     )[:MAX_ERROR_CHARS]
                     last_error = f"dual_review={last_review_verdict}: {last_review_feedback}"[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
                     attempt_prompt = (
                         f"{prompt}\n\nPrevious attempt {attempt} passed tests but failed Dual Code Review "
                         f"({last_review_verdict}):\n{last_review_feedback}\nAddress every issue."
@@ -3537,6 +3556,9 @@ def run_micode_first(
         "attempts": attempts_used,
         "latency_ms": latency_ms,
         "diff_chars": len(last_diff),
+        "error": last_error[:400],
+        "attempt_1_error": attempt_errors[0] if len(attempt_errors) >= 1 else "",
+        "attempt_2_error": attempt_errors[1] if len(attempt_errors) >= 2 else "",
         "error_tail": last_error[:500],
         "task_class": task_class,
         "effective_timeout_s": effective_timeout_s,
@@ -3573,6 +3595,8 @@ def run_micode_first(
         "latency_ms": latency_ms,
         "review_verdict": last_review_verdict,
         "error": last_error[:500],
+        "attempt_1_error": attempt_errors[0] if len(attempt_errors) >= 1 else "",
+        "attempt_2_error": attempt_errors[1] if len(attempt_errors) >= 2 else "",
         "task_class": task_class,
         "effective_timeout_s": effective_timeout_s,
         "failfast_saved_s": failfast_saved_s,

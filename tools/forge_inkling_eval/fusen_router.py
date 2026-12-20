@@ -4974,7 +4974,9 @@ class FusenRouterEngine:
         else:
             _oai_mt = CERED_DEFAULT_MAX_TOKENS if oai_tools else 8192
         if tier == "tier_2_muse_local":
-            _oai_mt = min(_oai_mt, MUSE_LOCAL_MAX_TOKENS)
+            _est_in_toks = len(json.dumps({"m": oai_msgs, "t": oai_tools}, ensure_ascii=False, default=str)) // 3 + 256
+            _muse_budget = max(256, 32768 - _est_in_toks - 512)
+            _oai_mt = min(_oai_mt, MUSE_LOCAL_MAX_TOKENS, _muse_budget)
         elif oai_tools and 1024 <= _oai_mt < CERED_MAX_TOKENS:
             # lift mid-sized caps for tool-bearing calls (preserves tiny canary caps < 1024)
             _oai_mt = CERED_MAX_TOKENS
