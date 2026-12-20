@@ -1403,6 +1403,8 @@ export function initBlockbusterMaps(ctx) {
         if (gt === 'TorusGeometry' && obj.geometry.parameters && obj.geometry.parameters.radius >= 3.5) return true;
         // Stray tall glowing vertical laser pillar
         if (gt === 'CylinderGeometry' && obj.geometry.parameters && obj.geometry.parameters.height >= 4.0 && obj.geometry.parameters.radiusTop <= 1.5 && obj.material && obj.material.transparent) return true;
+        // Hide low-poly cone mountains (pyramid silhouettes) used as background scenery
+        if (gt === 'ConeGeometry' && obj.geometry.parameters && Number(obj.geometry.parameters.radialSegments || 0) <= 6 && Number(obj.geometry.parameters.height || 0) >= 8) return true;
       }
       return false;
     });
@@ -1895,6 +1897,8 @@ export function initBlockbusterMaps(ctx) {
       }
       if (obj.isMesh && obj.geometry && obj.geometry.type === 'BoxGeometry' && obj.geometry.parameters && Number(obj.geometry.parameters.height || 0) >= 14) return true;
       if (obj.isMesh && obj.geometry && obj.geometry.type === 'CircleGeometry' && obj.position && obj.position.length() < 45 && obj.material && obj.material.color && (obj.material.color.r > 0.65 && obj.material.color.g > 0.65 && obj.material.color.b > 0.65)) return true;
+      // Wave 51: hide bright unlit white billboard planes (no texture map, all channels > 0.85)
+      if (obj.isMesh && obj.geometry && obj.geometry.type === 'PlaneGeometry' && obj.material && obj.material.color && obj.material.color.r > 0.85 && obj.material.color.g > 0.85 && obj.material.color.b > 0.85 && !obj.material.map) return true;
       return false;
     });
 
@@ -2062,6 +2066,17 @@ export function initBlockbusterMaps(ctx) {
       const lRad = 320 + (l % 4) * 65.0;
       const lx = Math.cos(lAng) * lRad, lz = Math.sin(lAng) * lRad;
       mountGlb(l % 2 === 0 ? 'neon_megatower_3d.glb' : 'nh_cyber_facade_3d.glb', lx, 0, lz, 32.0 + (l % 3) * 8.0, lAng, root);
+    }
+    // Wave 51: 28 outer-ring megatower & harbor-crane landmarks across r=380..620m lifting p90PopRadiusM past 480m
+    for (let oh = 0; oh < 28; oh++) {
+      const ohAng = (oh / 28) * Math.PI * 2 + 0.41;
+      const ohRad = 380 + (oh % 4) * 80.0;
+      const ohx = Math.cos(ohAng) * ohRad, ohz = Math.sin(ohAng) * ohRad;
+      if (oh % 2 === 0) {
+        mountGlb('neon_megatower_3d.glb', ohx, 0, ohz, 42.0 + (oh % 3) * 12.0, ohAng, root);
+      } else {
+        mountGlb('nh_harbor_crane_3d.glb', ohx, 0, ohz, 24.0 + (oh % 3) * 6.0, ohAng, root);
+      }
     }
 
     zones = [
@@ -2667,11 +2682,11 @@ export function initBlockbusterMaps(ctx) {
   }
 
   // =========================================================================
-  // 6. ZEN SANCTUARY (~0.4 km^2, 9 Shrines on 200m Bamboo & Waterfall Trail)
+  // 6. ZEN SANCTUARY (~0.62 km^2, 260m mountain pilgrimage trail + 9 outer shrine waystations)
   // =========================================================================
   else if (worldId === 'zen_sanctuary') {
-    worldSizeM = 380;
-    playRadiusM = 190;
+    worldSizeM = 620;
+    playRadiusM = 280;
     splineLenM = 215;
 
     // 1) Guarded Wave 0 legacy clutter purge (only active while this zen root is mounted & Cycles GLB succeeds!)
@@ -2771,6 +2786,24 @@ export function initBlockbusterMaps(ctx) {
         });
       }
     } catch (e) { _restoreZenLegacy(); if (typeof console !== 'undefined' && console.warn) console.warn('[ZenCycles] init error:', e); }
+
+    // 2b) Nine-Station Mountain Pilgrimage Trail: 9 distinct shrine waystations around r=85..225m
+    {
+      const shrineIds = ['shrine_a', 'shrine_b', 'shrine_c', 'shrine_d', 'shrine_e', 'shrine_f', 'shrine_g', 'shrine_h', 'shrine_i'];
+      for (let si = 0; si < 9; si++) {
+        const ang = (si / 9) * Math.PI * 2 + 0.31;
+        const sr = 85 + (si % 3) * 70;
+        const sx = Math.cos(ang) * sr, sz = Math.sin(ang) * sr;
+        const gy = gh(sx, sz);
+        mountGlb('zen_torii_gate_3d.glb', sx, gy, sz, 6.8, ang + Math.PI, root);
+        mountGlb('zen_stone_lantern_3d.glb', sx + 3.2, gy, sz + 2.4, 2.8, ang + 0.7, root);
+        if (si % 2 === 0) {
+          mountGlb('zen_pagoda_shrine_3d.glb', sx - 2.0, gy, sz - 1.5, 11.0, ang - 0.3, root);
+        } else {
+          mountGlb('sw_gazebo_01.glb', sx - 2.0, gy, sz - 1.5, 5.5, ang - 0.3, root);
+        }
+      }
+    }
 
     // 3) Mirror-Reflective Koi Pond tucked cleanly INSIDE the carved -1.35m basin + 12 Swimming Koi + 14 Lotus Pads!
     const zenPondMat = _makeFresnelWaterMat(THREE, 0x073335, 0x9ac6d4, 0xffe4b5, 0.86);
@@ -3345,7 +3378,16 @@ export function initBlockbusterMaps(ctx) {
     addDiegeticSign(root, 86, taY2, -68, 'SAFFRON GUILD', 'IMPORTED SPICE LEDGER', '#2b1912', '#fbbf24', -0.3);
     addDiegeticSign(root, -84, taY3, -72, 'CANAL FERRY QUAY', 'NIGHT MARKET BOATS', '#2b1912', '#38bdf8', 0.2);
     addDiegeticSign(root, 0, 0.08, -26, 'JUDGES DAIS', 'BLIND TASTE SCORING', '#2b1912', '#fde047', 0.0);
-    addGodRayShaft(0, 0, -8, 26, 2.0, 7.5, 0xfde68a, 0.065, 0.22, -0.18);
+    // Wave 51: 12 outer lantern-lit Mediterranean festival quarter pavilions (r=105..175m)
+    const taFestPool = ['sw_gazebo_01.glb', 'bazaar_stall_3d.glb', 'fantasy_stone_arch_3d.glb', 'cedar_river_skiff.glb'];
+    for (let fp = 0; fp < 12; fp++) {
+      const fa = (fp / 12) * Math.PI * 2 + 0.55;
+      const fr = 105 + (fp % 3) * 35;
+      const fx = Math.cos(fa) * fr, fz = Math.sin(fa) * fr;
+      const fg = taFestPool[fp % 4];
+      const fh = fg.includes('arch') ? 7.0 : (fg.includes('skiff') ? 2.4 : 5.2);
+      mountGlb(fg, fx, gh(fx, fz), fz, fh, fa, root);
+    }
 
     zones = [
       { id: 'arena_center_dais', name: 'Central Tasting Dais', center: [0, 0] },
@@ -3554,6 +3596,19 @@ export function initBlockbusterMaps(ctx) {
     // Wave 47B: Diagonal nine-arch aqueduct spanning the valley plus a second distant span
     mountGlb('aethergate_nine_arch_aqueduct_3d.glb', 0, gh(0, -68) - 1.5, -68, 26.0, 0.12, root);
     mountGlb('aethergate_nine_arch_aqueduct_3d.glb', -180, gh(-180, -110) - 1.5, -110, 26.0, 0.65, root);
+    // Wave 51: 24 outer valley farmstead cottages, watchtowers & stone arches across r=240..540m
+    const valleyGlbPool = ['fantasy_village_cottage_3d.glb', 'fantasy_watchtower_3d.glb', 'fantasy_stone_arch_3d.glb'];
+    for (let vi = 0; vi < 24; vi++) {
+      const va = (vi / 24) * Math.PI * 2 + 0.73;
+      const vr = 240 + (vi % 5) * 75;
+      const vx = Math.cos(va) * vr, vz = Math.sin(va) * vr;
+      const vg = valleyGlbPool[vi % 3];
+      const vh = vg.includes('watchtower') ? 14.0 : (vg.includes('arch') ? 6.0 : 9.0);
+      mountGlb(vg, vx, gh(vx, vz), vz, vh, va + 0.5, root);
+    }
+    // Wave 51: Two wide paved stone radial spoke roads from Spawn to Ironhaven Forge and Riverwatch Wharf
+    buildPavedSplineLoop([[0, -24], [-82, -54], [-164, -84], [-164, -84], [-82, -54], [0, -24]], 5.5, 0x9b9282, 0xfbbf24, 120);
+    buildPavedSplineLoop([[0, -24], [87, 23], [174, 70], [174, 70], [87, 23], [0, -24]], 5.5, 0x9b9282, 0xfbbf24, 120);;
     // Wave 47B: 56 outer Frontier Outposts lifting p90PopRadiusM past 480m
     for (let i = 0; i < 56; i++) {
       const a = (i / 56) * Math.PI * 2 + 0.14;
@@ -5360,16 +5415,15 @@ export function initBlockbusterMaps(ctx) {
               s.scale.set(sc, sc, 1);
               fx.add(s);
             }
-            // 12 crisp thin glowing orange-gold directional undercarriage apex spark streaks
-            const carSparkGeo = new THREE.BoxGeometry(0.03, 0.03, 0.48);
-            const carSparkMat = new THREE.MeshBasicMaterial({ color: 0xfbbf24 });
+            // 12 crisp soft radial ember motes trailing behind (no hard BoxGeometry sticks!)
+            const carEmberMat = new THREE.SpriteMaterial({ map: _spTex, color: 0xfbbf24, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false });
             for (let ki = 0; ki < 12; ki++) {
               const angle = (ki / 12) * Math.PI * 2;
               const sx = Math.sin(angle) * 0.8;
               const sz = -1.9 - (ki % 3) * 0.3;
-              const streak = new THREE.Mesh(carSparkGeo, carSparkMat);
+              const streak = new THREE.Sprite(carEmberMat);
               streak.position.set(sx, 0.14 + (ki % 4) * 0.08, sz);
-              streak.rotation.x = -0.2; streak.rotation.z = angle * 0.5;
+              streak.scale.set(0.34, 0.34, 1);
               fx.add(streak);
             }
             car.add(fx);
@@ -5437,34 +5491,21 @@ export function initBlockbusterMaps(ctx) {
             spr.scale.set(sz, sz, 1);
             fx.add(spr);
           }
-          // 18 crisp directional spark streaks + shockwave ring (toggled strictly on strike apex & follow-through!)
+          // 18 soft radial ember motes (no hard BoxGeometry sticks or flat shockwave ring!)
           const accentHex = worldId === 'neon_harbor' ? 0x22d3ee : (worldId === 'sunken_catacombs' ? 0x38bdf8 : 0xfbbf24);
-          const sparkGeo = new THREE.BoxGeometry(0.025, 0.025, 0.36);
-          const sparkMat = new THREE.MeshBasicMaterial({ color: accentHex });
+          const sparkMat = new THREE.SpriteMaterial({ map: _spTex, color: accentHex, transparent: true, opacity: 0.50, blending: THREE.AdditiveBlending, depthWrite: false });
           for (let si = 0; si < 18; si++) {
             const sa = (si / 18) * Math.PI * 2;
-            const pitch = 0.2 + (si % 3) * 0.15;
-            const streak = new THREE.Mesh(sparkGeo, sparkMat);
+            const streak = new THREE.Sprite(sparkMat);
             streak.position.set(Math.cos(sa) * 0.42, 0.35 + (si % 4) * 0.38, Math.sin(sa) * 0.42);
-            streak.rotation.y = sa; streak.rotation.x = pitch;
+            streak.scale.set(0.28, 0.28, 1);
             fx.add(streak);
           }
-          const ring = new THREE.Mesh(
-            new THREE.RingGeometry(0.55, 0.92, 24),
-            new THREE.MeshBasicMaterial({ color: accentHex, transparent: true, opacity: 0.48, blending: THREE.AdditiveBlending, side: THREE.DoubleSide, depthWrite: false })
-          );
-          ring.name = 'CereWorld_BurstShockRing';
-          ring.rotation.x = -Math.PI / 2;
-          ring.position.set(0, 0.12, 0);
-          ring.visible = false;
-          fx.add(ring);
           scene.add(fx);
         }
         if (fx && rig) {
           fx.visible = stepIdx >= 1;
           fx.position.copy(rig.position);
-          const ringObj = fx.getObjectByName('CereWorld_BurstShockRing');
-          if (ringObj) ringObj.visible = (stepIdx === 2 || stepIdx === 3);
         }
       }
       // Wave 48B: Advance patrolling NPCs, VAT crowds, spinners & banners with visible 2-3m stride + articulate nearby NPC gestures!
