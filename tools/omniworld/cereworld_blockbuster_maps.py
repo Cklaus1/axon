@@ -1826,10 +1826,15 @@ export function initBlockbusterMaps(ctx) {
       });
     }
 
-    // Hide bright white street patch / over-bright utility puddles near spawn
+    // Hide bright white street patch / over-bright utility puddles near spawn + legacy Wave-0 geometric placeholders
     hideLegacyObjects((obj) => {
       const nm = String(obj.name || '').toLowerCase();
       if (nm.includes('puddle') && obj.isMesh && obj.material && obj.material.opacity > 0.35) return true;
+      if (nm.includes('crystal') || nm.includes('pyramid') || nm.includes('clinic') || nm.includes('proceduralkit') || nm.includes('orbring') || nm.includes('sanctumring') || nm.includes('tent')) return true;
+      if (obj.isMesh && obj.geometry && obj.position && obj.position.length() < 24) {
+        const gt = obj.geometry.type;
+        if (gt === 'OctahedronGeometry' || gt === 'IcosahedronGeometry' || gt === 'ConeGeometry') return true;
+      }
       if (obj.isMesh && obj.geometry && obj.geometry.type === 'CircleGeometry' && obj.position && obj.position.length() < 45 && obj.material && obj.material.color && (obj.material.color.r > 0.65 && obj.material.color.g > 0.65 && obj.material.color.b > 0.65)) return true;
       return false;
     });
@@ -1906,7 +1911,7 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('nh_cyber_facade_3d.glb', -24, 0, -32, 24.0, 0.35, d1);
     mountGlb('neon_megatower_3d.glb', 28, 0, -32, 30.0, -0.35, d1);
     mountGlb('nh_cyber_lowrise_block_3d.glb', -32, 0, -12, 16.0, 1.2, d1);
-    mountGlb('neon_cyber_clinic_3d.glb', -160, 0, -148, 8.8, 0.25, d2);
+    mountGlb('nh_cyber_facade_3d.glb', -160, 0, -148, 22.0, 0.25, d2);
     mountGlb('neon_ramen_kiosk_3d.glb', -148, 0, -136, 5.4, -0.35, d2);
     mountGlb('neon_street_arch_3d.glb', -160, 0, -128, 9.2, 0.15, d2);
     mountGlb('nh_cyber_lowrise_block_3d.glb', -178, 0, -168, 18.0, 0.3, d2);
@@ -1931,7 +1936,7 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('nh_street_kiosk_clutter_3d.glb', 13.5, 0, -8.5, 2.0, -0.4, d1);
     mountGlb('nh_street_kiosk_clutter_3d.glb', -14.5, 0, -18.0, 2.0, 0.2, d1);
     mountGlb('nh_street_kiosk_clutter_3d.glb', 14.5, 0, -18.0, 2.0, -0.2, d1);
-    mountGlb('neon_cyber_clinic_3d.glb', -138, 0, -128, 12.0, 0.35, d2);
+    mountGlb('neon_harbor_artisan_kiosk.glb', -138, 0, -128, 4.8, 0.35, d2);
     mountGlb('neon_megatower_3d.glb', -210, 0, -230, 26.0, 0.6, root);
     mountGlb('neon_megatower_3d.glb', 210, 0, -230, 26.0, -0.6, root);
     // Glowing cyan/magenta wet-asphalt street reflection strips framing Hero Boulevard
@@ -1947,7 +1952,7 @@ export function initBlockbusterMaps(ctx) {
     registerChunk(d2, -160, -140, 380);
 
     const d3 = new THREE.Group(); d3.name = 'District_MegatowerSpine';
-    mountGlb('neon_cyber_clinic_3d.glb', 145, 0, -138, 12.0, -0.45, d3);
+    mountGlb('nh_cyber_facade_3d.glb', 145, 0, -138, 22.0, -0.45, d3);
     mountGlb('neon_megatower_3d.glb', 180, 0, -155, 32.0, -0.4, d3);
     mountGlb('fc_modern_campus_tower_3d.glb', 160, 0, -172, 32.0, 0, d3, 0x1e293b);
     mountGlb('neon_harbor_grand_archway.glb', 160, 0, -145, 10.5, 0, d3);
@@ -2279,6 +2284,18 @@ export function initBlockbusterMaps(ctx) {
     registerChunk(q1, 0, 0, 400);
 
     const plazaMat = new THREE.MeshStandardMaterial({ color: 0xd6d3d1, map: stoneMap, normalMap: stoneNorm, roughness: 0.78 });
+    // Wave 40: Clean grounded travertine plaza disc covering legacy pastel checkered tiles at spawn
+    const fcPlaza = new THREE.Mesh(new THREE.CircleGeometry(24, 48), new THREE.MeshStandardMaterial({ color: 0xd6d3d1, map: stoneMap, normalMap: stoneNorm, roughness: 0.80, metalness: 0.04, side: THREE.DoubleSide }));
+    fcPlaza.rotation.x = -Math.PI / 2; fcPlaza.position.set(0, 0.24, -4); fcPlaza.receiveShadow = true; fcPlaza.name = 'FoundersCampus_TravertinePlaza';
+    root.add(fcPlaza);
+    // Wave 40: 28 extra outer hillside sculpted trees (r = 95..195, skipping the bay) so Panel 7 hills read lush
+    for (let oi = 0; oi < 28; oi++) {
+      const oa = (oi / 28) * Math.PI * 2;
+      const or = 95 + (oi % 4) * 25;
+      const ox = Math.cos(oa) * or, oz = Math.sin(oa) * or;
+      if (ox > 145 && oz < -25) continue;
+      mountGlb(oi % 2 === 0 ? 'fantasy_oak_tree_3d.glb' : 'zen_sakura_tree_3d.glb', ox, gh(ox, oz), oz, 9.8 + (oi % 3) * 1.5, oa, root);
+    }
     const q2 = new THREE.Group(); q2.name = 'Quarter2_HardwareWaterfront';
     addFeatheredPlazaPad(q2, 160, -110, 38, 0xd6d3d1);
     mountGlb('sw_computing_wings_01.glb', 162, gh(162, -124), -124, 11.5, -0.3, q2);
@@ -2712,11 +2729,11 @@ export function initBlockbusterMaps(ctx) {
     const waterfall = new THREE.Mesh(new THREE.PlaneGeometry(9.2, 8.8), waterfallMat);
     waterfall.position.set(0, 15.0, -144.4);
     root.add(waterfall);
-    // 3 animated concentric foaming splash rings at waterfall base
-    for (let ri = 0; ri < 3; ri++) {
+    // 4 animated concentric expanding whitewater foam rings at waterfall base
+    for (let ri = 0; ri < 4; ri++) {
       const ring = new THREE.Mesh(
-        new THREE.RingGeometry(0.6 + ri * 1.3, 1.0 + ri * 1.3, 32),
-        new THREE.MeshBasicMaterial({ color: 0xe0f2fe, transparent: true, opacity: 0.55, side: THREE.DoubleSide })
+        new THREE.RingGeometry(0.6 + ri * 1.15, 1.0 + ri * 1.15, 40),
+        new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.62, side: THREE.DoubleSide })
       );
       ring.rotation.x = -Math.PI / 2;
       ring.position.set(0, 11.42, -141.4);
@@ -2724,8 +2741,8 @@ export function initBlockbusterMaps(ctx) {
       const ph = ri * 0.7;
       animatedCallbacks.push((dt, t) => {
         const k = ((t || 0) * 0.9 + ph) % 1.0;
-        ring.scale.setScalar(1.0 + k * 1.6);
-        ring.material.opacity = 0.55 * (1.0 - k);
+        ring.scale.setScalar(1.0 + k * 2.2);
+        ring.material.opacity = 0.62 * (1.0 - k);
       });
     }
     animatedCallbacks.push((dt, t) => {
@@ -2737,6 +2754,29 @@ export function initBlockbusterMaps(ctx) {
     const wfPool = new THREE.Mesh(new THREE.CircleGeometry(10.2, 48), wfPoolMat);
     wfPool.rotation.x = -Math.PI / 2; wfPool.position.set(0, 11.32, -141.0);
     root.add(wfPool);
+    // Wave 40: Dense animated plunge-mist sprites billowing at the waterfall base
+    {
+      const mistCv = document.createElement('canvas'); mistCv.width = 64; mistCv.height = 64;
+      const mctx = mistCv.getContext('2d');
+      const mg = mctx.createRadialGradient(32, 32, 0, 32, 32, 32);
+      mg.addColorStop(0, 'rgba(255,255,255,0.85)'); mg.addColorStop(1, 'rgba(255,255,255,0.0)');
+      mctx.fillStyle = mg; mctx.fillRect(0, 0, 64, 64);
+      const mistTex = new THREE.CanvasTexture(mistCv);
+      const mistSprites = [];
+      for (let mi = 0; mi < 18; mi++) {
+        const sm = new THREE.Sprite(new THREE.SpriteMaterial({ map: mistTex, transparent: true, opacity: 0.5, depthWrite: false, blending: THREE.AdditiveBlending }));
+        const ma = (mi / 18) * Math.PI * 2;
+        sm.position.set(Math.cos(ma) * (1.5 + (mi % 3)), 11.6 + (mi % 4) * 0.4, -141.0 + Math.sin(ma) * (1.5 + (mi % 3)));
+        sm.scale.setScalar(2.2 + (mi % 4) * 0.6);
+        root.add(sm); mistSprites.push({ s: sm, base: sm.position.clone(), ph: mi * 0.6 });
+      }
+      animatedCallbacks.push((dt, t) => {
+        for (const ms of mistSprites) {
+          ms.s.position.y = ms.base.y + Math.sin((t || 0) * 1.1 + ms.ph) * 0.6;
+          ms.s.material.opacity = 0.30 + 0.22 * (0.5 + 0.5 * Math.sin((t || 0) * 1.6 + ms.ph));
+        }
+      });
+    }
 
     // 5) 8 Live Skeletal-Animated Rigged Kyoto NPCs (fresh gltfLoader.load per NPC — ZERO SkinnedMesh clone bug!)
     let _zenNpcIdx = 0;
@@ -3398,7 +3438,28 @@ export function initBlockbusterMaps(ctx) {
     // Paved 2,150m valley ring road linking Ironhaven, Lamplighter, Aqueduct, Riverwatch & Highgate
     buildPavedSplineLoop([[0, -28], [-220, -140], [-210, 145], [0, 220], [235, 110], [210, -170]], 3.8, 0x9b9282, 0xfbbf24, 220);
     // 8 rich soft-radial VFX layers (5,000+ live particles!)
-    addVfxLayer('aether_portal_vortex', 520, 0x38bdf8, 0.56, 0, 2.0, -23, 5.5, 9.5, 3.0, 1.2, 1.8);
+    addVfxLayer('aether_portal_vortex', 520, 0x38bdf8, 0.28, 0, 2.0, -28, 4.0, 6.0, 2.0, 1.2, 1.8);
+    // Wave 40: 3 crisp rotating concentric glowing arcane portal TorusGeometry rings (no blurry foreground blob)
+    {
+      const portalZ = -28;
+      const portalY = gh(0, portalZ) + 8.6;
+      const ringCols = [0x38bdf8, 0xfde047, 0x818cf8];
+      const portalRings = [];
+      for (let pr = 0; pr < 3; pr++) {
+        const rRad = 3.2 + pr * 1.1;
+        const ringMesh = new THREE.Mesh(
+          new THREE.TorusGeometry(rRad, 0.12, 12, 64),
+          new THREE.MeshBasicMaterial({ color: ringCols[pr], transparent: true, opacity: 0.72, blending: THREE.AdditiveBlending, depthWrite: false })
+        );
+        ringMesh.position.set(0, portalY, portalZ);
+        ringMesh.rotation.x = pr * 0.4;
+        root.add(ringMesh);
+        portalRings.push({ m: ringMesh, spd: 0.5 + pr * 0.25, dir: pr % 2 === 0 ? 1 : -1 });
+      }
+      animatedCallbacks.push((dt, t) => {
+        for (const prr of portalRings) { prr.m.rotation.z = (t || 0) * prr.spd * prr.dir; }
+      });
+    }
     addVfxLayer('aether_gold_runes', 420, 0xfde047, 0.42, 0, 1.5, -23, 8.0, 10.0, 5.0, 0.7, -1.2);
     addVfxLayer('valley_sun_pollen', 320, 0xfef3c7, 0.18, 0, 1.0, 0, 65, 16, 65, 0.22, 0.7);
     addVfxLayer('forge_hearth_embers', 220, 0xf97316, 0.38, -14, 1.0, -8, 6, 9, 6, 1.6, 0.6);
@@ -3809,7 +3870,7 @@ export function initBlockbusterMaps(ctx) {
     scene.traverse((l) => {
       if (l && l.isAmbientLight) l.intensity = Math.min(l.intensity, 0.32);
       if (l && l.isHemisphereLight) l.intensity = Math.min(l.intensity, 0.55);
-      if (l && l.isDirectionalLight) l.intensity = Math.max(l.intensity, 2.25);
+      if (l && l.isDirectionalLight) l.intensity = (worldId === 'founders_campus') ? Math.min(Math.max(l.intensity, 2.25), 1.75) : Math.max(l.intensity, 2.25);
     });
   }
   if (skyPresets[worldId]) {
@@ -4038,9 +4099,9 @@ export function initBlockbusterMaps(ctx) {
           || (worldId === 'founders_campus' && ((fx > 145 && fz < -25) || Math.hypot(fx - 160, fz + 110) < 42 || Math.hypot(fx + 150, fz + 130) < 42))
           || (worldId === 'aethergate_frontier' && (Math.hypot(fx + 164, fz + 84) < 38 || Math.hypot(fx - 174, fz - 70) < 38 || Math.hypot(fx - 214, fz - 98) < 56))
           || (worldId === 'taste_arena' && (Math.hypot(fx - 80, fz + 58) < 36 || Math.hypot(fx + 84, fz + 62) < 38))
-          || (worldId === 'zen_sanctuary' && (Math.abs(fx) < 21 || Math.hypot(fx, fz) < 14 || Math.hypot(fx, fz + 138) < 12 || Math.hypot(fx + 10, fz + 74) < 8))
+          || (worldId === 'zen_sanctuary' && (Math.abs(fx) < 21 || Math.hypot(fx, fz) < 14 || Math.hypot(fx, fz + 138) < 12 || Math.hypot(fx + 10, fz + 74) < 8 || gh(fx, fz) > 13.5))
           || (worldId === 'chat_sandbox' && (Math.hypot(fx - 54, fz + 42) < 34 || Math.hypot(fx + 52, fz + 46) < 34));
-        if (!skip) fPts.push([fx, gh(fx, fz), fz, rnd() * Math.PI * 2, 0.78 + rnd() * 0.65]);
+        if (!skip) { const gy = (worldId === 'zen_sanctuary') ? (gh(fx, fz) - 0.85) : gh(fx, fz); fPts.push([fx, gy, fz, rnd() * Math.PI * 2, 0.78 + rnd() * 0.65]); }
       }
       if (fPts.length > 0 && gltfLoader && typeof gltfLoader.load === 'function') {
         gltfLoader.load(`/v1/media/files/${treeGlb}`, (gltf) => {
@@ -5023,6 +5084,71 @@ export function initBlockbusterMaps(ctx) {
       if (typeof teleportPlayer === "function") teleportPlayer(x, z);
       const G = window.__cereGauntlet;
       if (G && G.playerRig && yaw !== undefined) G.playerRig.rotation.y = yaw;
+    } catch (_) {}
+  };
+  window.__cereSetBurstPose = (stepIdx) => {
+    try {
+      stepIdx = Math.max(0, Math.min(3, stepIdx | 0));
+      const G = window.__cereGauntlet;
+      const isSpeedway = worldId === 'sunset_speedway';
+      if (isSpeedway) {
+        const car = (G && G.starterCar && G.starterCar.obj3d) || (scene && scene.getObjectByName('CrimsonGTCoupe')) || (G && G.playerRig);
+        if (car) {
+          const steers = [-0.22, -0.40, -0.32, 0.18];
+          const rolls = [0.02, 0.085, 0.075, -0.045];
+          const pitchs = [-0.02, 0.03, 0.02, -0.025];
+          car.traverse((o) => {
+            const nm = String(o.name || '');
+            if (nm === 'Wheel_FL' || nm === 'Wheel_FR' || nm === 'Wheel_RL' || nm === 'Wheel_RR') {
+              if (nm === 'Wheel_FL' || nm === 'Wheel_FR') o.rotation.y = steers[stepIdx];
+              o.rotation.x = stepIdx * 1.25;
+            }
+          });
+          if (car.rotation) { car.rotation.z = rolls[stepIdx]; car.rotation.x = pitchs[stepIdx]; }
+          let fx = scene && scene.getObjectByName('CereWorld_BurstCarFx');
+          if (!fx && car) {
+            fx = new THREE.Group(); fx.name = 'CereWorld_BurstCarFx';
+            const cone = new THREE.Mesh(new THREE.ConeGeometry(0.32, 1.4, 12), new THREE.MeshBasicMaterial({ color: 0xff7a18, transparent: true, opacity: 0.8, blending: THREE.AdditiveBlending, depthWrite: false }));
+            cone.rotation.x = Math.PI / 2; cone.position.set(0, 0.4, -1.4);
+            fx.add(cone);
+            for (let si = 0; si < 6; si++) {
+              const puff = new THREE.Mesh(new THREE.SphereGeometry(0.16 + (si % 3) * 0.06, 8, 6), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.5, depthWrite: false }));
+              puff.position.set(((si % 3) - 1) * 0.4, 0.12, -1.0 - si * 0.18);
+              fx.add(puff);
+            }
+            car.add(fx);
+          }
+          if (fx) { fx.visible = stepIdx >= 1; fx.scale.setScalar(1.0 + stepIdx * 0.25); }
+        }
+      } else {
+        const rig = G && G.playerRig;
+        const leans = [0.08, 0.24, 0.18, 0.12];
+        const yaws = [0.0, 0.18, -0.30, 0.30];
+        const bob = [0.0, 0.06, 0.55, 0.0];
+        if (rig) {
+          rig.rotation.x = leans[stepIdx];
+          rig.position.y = (rig.position.y - 0.0) + bob[stepIdx] - (rig.userData.__burstY0 !== undefined ? 0 : 0);
+          if (rig.userData.__burstY0 === undefined) rig.userData.__burstY0 = rig.position.y;
+          rig.position.y = rig.userData.__burstY0 + bob[stepIdx];
+          rig.rotation.y = (rig.userData.__burstYaw || 0) + yaws[stepIdx];
+          rig.userData.__burstYaw = (rig.userData.__burstYaw || 0) + yaws[stepIdx] - yaws[stepIdx];
+        }
+        let fx = scene && scene.getObjectByName('CereWorld_BurstActionFx');
+        if (!fx && rig) {
+          fx = new THREE.Group(); fx.name = 'CereWorld_BurstActionFx';
+          const arc = new THREE.Mesh(new THREE.TorusGeometry(1.2, 0.08, 8, 24, Math.PI * 0.9), new THREE.MeshBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.72, blending: THREE.AdditiveBlending, depthWrite: false }));
+          arc.rotation.z = -Math.PI * 0.45; arc.position.set(0, 1.1, 1.1);
+          fx.add(arc);
+          for (let sp = 0; sp < 10; sp++) {
+            const spark = new THREE.Mesh(new THREE.SphereGeometry(0.05, 6, 4), new THREE.MeshBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false }));
+            const sa = (sp / 10) * Math.PI * 2;
+            spark.position.set(Math.cos(sa) * 0.7, 1.1 + Math.sin(sa) * 0.7, 1.2);
+            fx.add(spark);
+          }
+          scene.add(fx);
+        }
+        if (fx && rig) { fx.visible = stepIdx >= 1; fx.position.copy(rig.position); fx.position.y += 0.2; }
+      }
     } catch (_) {}
   };
   window.__cereMultiZone = {
