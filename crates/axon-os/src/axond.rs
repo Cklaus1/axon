@@ -200,6 +200,7 @@ pub struct AxondState {
     pub thermal_override: Option<crate::human_agency::ThermalTelemetry>,
     pub memory: crate::memory_fabric::SemanticMemoryFabric,
     pub scheduler: crate::compute_sched::SiliconScheduler,
+    pub sensor_bus: crate::sensor_bus::SensorBus,
 }
 
 fn parse_calibration_key(params: &serde_json::Value) -> Result<crate::route::CalibrationKey, String> {
@@ -310,6 +311,12 @@ impl AxondState {
             "sched.submit" => self.rpc_sched_submit(sid, &req.params),
             "sched.complete" => self.rpc_sched_complete(sid, &req.params),
             "sched.status" => self.rpc_sched_status(sid),
+            "interop.import_oci" => self.rpc_interop_import_oci(sid, &req.params),
+            "interop.export" => self.rpc_interop_export(sid, &req.params),
+            "sensor.set_led" => self.rpc_sensor_set_led(sid, &req.params),
+            "sensor.grant" => self.rpc_sensor_grant(sid, &req.params),
+            "sensor.admit" => self.rpc_sensor_admit(sid, &req.params),
+            "attest.sign" => self.rpc_attest_sign(sid, &req.params),
             "os.doctor" => self.rpc_os_doctor(sid),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
@@ -595,6 +602,69 @@ impl AxondState {
     fn rpc_sched_status(&self, sid: &str) -> Result<serde_json::Value, String> {
         let _sess = self.require_active_session(sid)?;
         serde_json::to_value(&self.scheduler.status()).map_err(|e| e.to_string())
+    }
+
+    fn rpc_interop_import_oci(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let oci_dir = params.get("oci_dir").and_then(|v| v.as_str()).ok_or("interop.import_oci: missing `oci_dir`")?;
+        let dst_dir = params.get("dst_dir").and_then(|v| v.as_str()).ok_or("interop.import_oci: missing `dst_dir`")?;
+        let rec = crate::interop::import_oci_layout(std::path::Path::new(oci_dir), std::path::Path::new(dst_dir))?;
+        serde_json::to_value(&rec).map_err(|e| e.to_string())
+    }
+
+    fn rpc_interop_export(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let out_dir = params.get("out_dir").and_then(|v| v.as_str()).ok_or("interop.export: missing `out_dir`")?;
+        let mem_entries = self.memory.export_entries();
+        let rec = crate::interop::export_lossless_bundle(
+            std::path::Path::new(out_dir),
+            &mem_entries,
+            self.provenance.all_records(),
+            self.focus_mode,
+        )?;
+        serde_json::to_value(&rec).map_err(|e| e.to_string())
+    }
+
+    fn rpc_sensor_set_led(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let active = params.get("active").and_then(|v| v.as_bool()).ok_or("sensor.set_led: missing `active`")?;
+        self.sensor_bus.set_hw_led(active);
+        Ok(serde_json::json!({ "hw_led_active": self.sensor_bus.hw_led_active() }))
+    }
+
+    fn rpc_sensor_grant(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let sensor = params.get("sensor").and_then(|v| v.as_str()).ok_or("sensor.grant: missing `sensor`")?;
+        let raw_lvl = params.get("level").and_then(|v| v.as_str()).ok_or("sensor.grant: missing `level`")?;
+        let level = crate::sensor_bus::SensorAccessLevel::parse(raw_lvl)
+            .ok_or_else(|| format!("invalid sensor level `{raw_lvl}`"))?;
+        self.sensor_bus.grant(sensor, level);
+        Ok(serde_json::json!({ "sensor": sensor, "level": level }))
+    }
+
+    fn rpc_sensor_admit(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let sensor = params.get("sensor").and_then(|v| v.as_str()).ok_or("sensor.admit: missing `sensor`")?;
+        let raw_lvl = params.get("requested").and_then(|v| v.as_str()).ok_or("sensor.admit: missing `requested`")?;
+        let level = crate::sensor_bus::SensorAccessLevel::parse(raw_lvl)
+            .ok_or_else(|| format!("invalid sensor level `{raw_lvl}`"))?;
+        let admitted = self.sensor_bus.admit(sensor, level)?;
+        Ok(serde_json::json!({ "sensor": sensor, "requested": level, "admitted": admitted }))
+    }
+
+    fn rpc_attest_sign(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let path = params.get("path").and_then(|v| v.as_str()).ok_or("attest.sign: missing `path`")?;
+        let compiler_id = params.get("compiler_id").and_then(|v| v.as_str()).unwrap_or("axon-metal");
+        let verified_contracts = params.get("verified_contracts").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let key_env = std::env::var("AXON_ATTEST_KEY").unwrap_or_else(|_| "axon-os-local-dev-attest-key".into());
+        let man = crate::sensor_bus::sign_artifact_provenance(
+            std::path::Path::new(path),
+            compiler_id,
+            verified_contracts,
+            key_env.as_bytes(),
+        )?;
+        serde_json::to_value(&man).map_err(|e| e.to_string())
     }
 
     /// `os.doctor` — Wave E5 (Option D): Live read-only 15-subsystem AI-native OS compliance scorecard.
@@ -1861,6 +1931,7 @@ impl AxondState {
             thermal_override: None,
             memory: crate::memory_fabric::SemanticMemoryFabric::new(),
             scheduler: crate::compute_sched::SiliconScheduler::new(),
+            sensor_bus: crate::sensor_bus::SensorBus::new(),
         })
     }
 
@@ -2751,6 +2822,7 @@ mod tests {
             thermal_override: None,
             memory: crate::memory_fabric::SemanticMemoryFabric::new(),
             scheduler: crate::compute_sched::SiliconScheduler::new(),
+            sensor_bus: crate::sensor_bus::SensorBus::new(),
         }
     }
 
@@ -2843,6 +2915,36 @@ mod tests {
         assert!(r_p0.ok);
         let r_st = state.dispatch(&sid, &req(6, "sched.status", serde_json::json!({})), 1);
         assert!(r_st.ok && r_st.result.as_ref().unwrap()["preempted_total"] == 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_f5_axond_interop_sensor_attest() {
+        let tmp = std::env::temp_dir().join(format!("axon-f5-rpc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let bin = tmp.join("artifact.elf");
+        std::fs::write(&bin, b"AXON_ELF64").unwrap();
+
+        let mut state = build_state(&tmp);
+        let sid = state.session_for_peer_uid(1000);
+
+        let _ = state.dispatch(&sid, &req(1, "sensor.grant", serde_json::json!({"sensor":"mic","level":"attenuated"})), 1);
+        let r_off = state.dispatch(&sid, &req(2, "sensor.admit", serde_json::json!({"sensor":"mic","requested":"attenuated"})), 1);
+        assert!(!r_off.ok);
+        let _ = state.dispatch(&sid, &req(3, "sensor.set_led", serde_json::json!({"active":true})), 1);
+        let r_ok = state.dispatch(&sid, &req(4, "sensor.admit", serde_json::json!({"sensor":"mic","requested":"attenuated"})), 1);
+        assert!(r_ok.ok && r_ok.result.as_ref().unwrap()["admitted"] == true);
+        let r_raw = state.dispatch(&sid, &req(5, "sensor.admit", serde_json::json!({"sensor":"mic","requested":"raw"})), 1);
+        assert!(!r_raw.ok);
+
+        let r_att = state.dispatch(&sid, &req(6, "attest.sign", serde_json::json!({"path": bin.to_string_lossy(), "verified_contracts": 7})), 1);
+        assert!(r_att.ok && r_att.result.as_ref().unwrap()["schema"] == "axon.os.provenance/1");
+
+        let exp_dir = tmp.join("exp");
+        let r_exp = state.dispatch(&sid, &req(7, "interop.export", serde_json::json!({"out_dir": exp_dir.to_string_lossy()})), 1);
+        assert!(r_exp.ok && exp_dir.join("manifest.json").is_file());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

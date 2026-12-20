@@ -30,6 +30,7 @@ pub struct ProvenanceIndex { records: Vec<ProvenanceRecord> }
 impl ProvenanceIndex {
     pub fn new() -> Self { Self::default() }
     pub fn record(&mut self, r: ProvenanceRecord) { self.records.push(r); }
+    pub fn all_records(&self) -> &[ProvenanceRecord] { &self.records }
     pub fn query_path(&self, path: &str) -> Vec<ProvenanceRecord> { self.records.iter().filter(|r| r.path == path).cloned().collect() }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

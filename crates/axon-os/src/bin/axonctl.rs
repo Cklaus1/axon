@@ -38,6 +38,9 @@ fn usage() {
            cu read|wc|grep|stat|ls|hash <args...>\n\
            mem index <dir> [gen_id] | mem query <query> [--clean-only]\n\
            sched status\n\
+           export <out_dir>\n\
+           oci import <oci_dir> <dst_dir>\n\
+           attest <artifact_path>\n\
            hw probe\n\
            hw plan [--standalone]\n\
            desktop room create <name> [workspace_id] [isolation]\n\
@@ -590,6 +593,27 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
                 return Err("usage: sched status".into());
             }
             Ok(("sched.status".into(), serde_json::json!({})))
+        }
+        "export" => {
+            if cmd.len() < 2 {
+                return Err("usage: export <out_dir>".into());
+            }
+            Ok(("interop.export".into(), serde_json::json!({ "out_dir": cmd[1] })))
+        }
+        "oci" => {
+            if cmd.len() < 4 || cmd[1] != "import" {
+                return Err("usage: oci import <oci_dir> <dst_dir>".into());
+            }
+            Ok((
+                "interop.import_oci".into(),
+                serde_json::json!({ "oci_dir": cmd[2], "dst_dir": cmd[3] }),
+            ))
+        }
+        "attest" => {
+            if cmd.len() < 2 {
+                return Err("usage: attest <artifact_path>".into());
+            }
+            Ok(("attest.sign".into(), serde_json::json!({ "path": cmd[1] })))
         }
         other => Err(format!("unknown command `{other}`")),
     }
