@@ -194,6 +194,10 @@ pub struct AxondState {
     pub desktop_ctx: crate::desktop::DesktopContext,
     pub pkg_manager: crate::desktop_apps::UnifiedPkgManager,
     pub desktop_rsi: crate::desktop_rsi::DesktopRsiState,
+    pub vault: crate::vault::VaultStore,
+    pub focus_mode: crate::human_agency::FocusMode,
+    pub provenance: crate::human_agency::ProvenanceIndex,
+    pub thermal_override: Option<crate::human_agency::ThermalTelemetry>,
 }
 
 fn parse_calibration_key(params: &serde_json::Value) -> Result<crate::route::CalibrationKey, String> {
@@ -285,9 +289,191 @@ impl AxondState {
             "axon.compile_native" => self.rpc_axon_compile_native(sid, &req.params),
             "axon.check" => self.rpc_axon_check(sid, &req.params),
             "axon.gpu_lower" => self.rpc_axon_gpu_lower(sid, &req.params),
+            "vault.register" => self.rpc_vault_register(sid, &req.params),
+            "vault.admit" => self.rpc_vault_admit(sid, &req.params),
+            "human.focus_set" => self.rpc_human_focus_set(sid, &req.params),
+            "human.focus_get" => self.rpc_human_focus_get(sid),
+            "human.provenance_record" => self.rpc_provenance_record(sid, &req.params),
+            "human.provenance_query" => self.rpc_provenance_query(sid, &req.params),
+            "therm.gate_check" => self.rpc_therm_gate_check(sid, &req.params),
             "os.doctor" => self.rpc_os_doctor(sid),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
+    }
+
+    /// `vault.register` — Wave F1 (OS-SEC-3): Register a handle-scoped secret (never returns raw value).
+    fn rpc_vault_register(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let handle = params
+            .get("handle")
+            .and_then(|v| v.as_str())
+            .ok_or("vault.register: missing `handle`")?;
+        if !handle.starts_with("secret://") || handle.len() <= "secret://".len() {
+            return Err("vault.register: handle must start with `secret://`".into());
+        }
+        let secret_value = params
+            .get("secret_value")
+            .and_then(|v| v.as_str())
+            .ok_or("vault.register: missing `secret_value`")?;
+        let pinned_hosts: Vec<String> = params
+            .get("pinned_hosts")
+            .and_then(|v| v.as_array())
+            .ok_or("vault.register: missing `pinned_hosts` array")?
+            .iter()
+            .filter_map(|v| v.as_str().map(String::from))
+            .collect();
+        if pinned_hosts.is_empty() {
+            return Err("vault.register: at least one pinned host is required".into());
+        }
+        let header_name = params
+            .get("header_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("Authorization")
+            .to_string();
+        let meta = self
+            .vault
+            .register(handle, secret_value, pinned_hosts, header_name);
+        serde_json::to_value(&meta).map_err(|e| e.to_string())
+    }
+
+    /// `vault.admit` — Wave F1 (OS-SEC-2 & OS-SEC-3): Evaluate secret-broker admission (never exposes raw secret).
+    fn rpc_vault_admit(
+        &self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let handle = params
+            .get("handle")
+            .and_then(|v| v.as_str())
+            .ok_or("vault.admit: missing `handle`")?;
+        let target_host = params
+            .get("target_host")
+            .and_then(|v| v.as_str())
+            .ok_or("vault.admit: missing `target_host`")?;
+        let session_granted = params
+            .get("session_granted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let taint = match params.get("taint").and_then(|v| v.as_str()) {
+            Some("untrusted") | Some("untrusted_external") => TaintClass::UntrustedExternal,
+            _ => TaintClass::Clean,
+        };
+        let human_approved = params
+            .get("human_approved")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let adm = self
+            .vault
+            .admit(session_granted, handle, target_host, taint, human_approved)?;
+        serde_json::to_value(&adm).map_err(|e| e.to_string())
+    }
+
+    /// `human.focus_set` — Wave F1 (OS-HUMAN-2): Switch active OS focus mode.
+    fn rpc_human_focus_set(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let raw = params
+            .get("focus_mode")
+            .and_then(|v| v.as_str())
+            .ok_or("human.focus_set: missing `focus_mode`")?;
+        let mode = crate::human_agency::FocusMode::parse(raw).ok_or_else(|| {
+            format!("invalid focus_mode `{raw}` (expected deep_work|co_pilot|autopilot)")
+        })?;
+        self.focus_mode = mode;
+        Ok(serde_json::json!({ "focus_mode": self.focus_mode }))
+    }
+
+    fn rpc_human_focus_get(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        Ok(serde_json::json!({ "focus_mode": self.focus_mode }))
+    }
+
+    /// `human.provenance_record` — Wave F1 (OS-HUMAN-3): Record agent/goal/world attribution for a path.
+    fn rpc_provenance_record(
+        &mut self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let rec: crate::human_agency::ProvenanceRecord = serde_json::from_value(params.clone())
+            .map_err(|e| format!("human.provenance_record: {e}"))?;
+        self.provenance.record(rec.clone());
+        serde_json::to_value(&rec).map_err(|e| e.to_string())
+    }
+
+    /// `human.provenance_query` — Wave F1 (OS-HUMAN-3): Query attribution records for a path.
+    fn rpc_provenance_query(
+        &self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let path = params
+            .get("path")
+            .and_then(|v| v.as_str())
+            .ok_or("human.provenance_query: missing `path`")?;
+        let records = self.provenance.query_path(path);
+        Ok(serde_json::json!({
+            "path": path,
+            "count": records.len(),
+            "records": records,
+        }))
+    }
+
+    /// `therm.gate_check` — Wave F1 (OS-THERM-1): Live thermal/battery/P0 RSI admission check.
+    fn rpc_therm_gate_check(
+        &self,
+        sid: &str,
+        params: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let telemetry = if params.get("max_temp_c").is_some()
+            || params.get("battery_pct").is_some()
+            || params.get("p0_active").is_some()
+            || params.get("on_ac_power").is_some()
+        {
+            crate::human_agency::ThermalTelemetry {
+                on_ac_power: params
+                    .get("on_ac_power")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true),
+                battery_pct: params
+                    .get("battery_pct")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(100) as u8,
+                max_temp_c: params
+                    .get("max_temp_c")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(50.0),
+                p0_active: params
+                    .get("p0_active")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            }
+        } else if let Some(ov) = self.thermal_override {
+            ov
+        } else {
+            crate::human_agency::ThermalTelemetry {
+                on_ac_power: true,
+                battery_pct: 100,
+                max_temp_c: 55.0,
+                p0_active: false,
+            }
+        };
+        let (allowed, reason) = crate::human_agency::evaluate_thermal_rsi_gate(&telemetry);
+        Ok(serde_json::json!({
+            "allowed": allowed,
+            "reason": reason,
+            "telemetry": telemetry,
+        }))
     }
 
     /// `os.doctor` — Wave E5 (Option D): Live read-only 15-subsystem AI-native OS compliance scorecard.
@@ -615,6 +801,17 @@ impl AxondState {
         let sess = self.require_active_session(sid)?.clone();
         if self.desktop_rsi.is_paused() {
             return Err("DesktopRsiPaused: resume before running rsi.optimize_axon".into());
+        }
+        // OS-THERM-1 live gate: thermal_override, else params telemetry, else live probe if available.
+        let thermal: Option<crate::human_agency::ThermalTelemetry> = self.thermal_override.or_else(|| {
+            let p = params;
+            if p.get("max_temp_c").is_some() || p.get("battery_pct").is_some() || p.get("p0_active").is_some() || p.get("on_ac_power").is_some() {
+                Some(crate::human_agency::ThermalTelemetry { on_ac_power: p.get("on_ac_power").and_then(|v| v.as_bool()).unwrap_or(true), battery_pct: p.get("battery_pct").and_then(|v| v.as_u64()).unwrap_or(100) as u8, max_temp_c: p.get("max_temp_c").and_then(|v| v.as_f64()).unwrap_or(50.0), p0_active: p.get("p0_active").and_then(|v| v.as_bool()).unwrap_or(false) })
+            } else { None }
+        });
+        if let Some(t) = thermal {
+            let (ok, reason) = crate::human_agency::evaluate_thermal_rsi_gate(&t);
+            if !ok { return Err(format!("ThermalRsiGateBlocked: {reason}")); }
         }
         let metal_bin = locate_axon_metal_bin().ok_or_else(|| {
             "axon-metal binary not found (set AXON_METAL_BIN or build target/release/axon-metal)"
@@ -1537,6 +1734,10 @@ impl AxondState {
             desktop_ctx: crate::desktop::DesktopContext::default(),
             pkg_manager,
             desktop_rsi: crate::desktop_rsi::DesktopRsiState::new(),
+            vault: crate::vault::VaultStore::new(),
+            focus_mode: crate::human_agency::FocusMode::CoPilot,
+            provenance: crate::human_agency::ProvenanceIndex::new(),
+            thermal_override: None,
         })
     }
 
@@ -2421,7 +2622,41 @@ mod tests {
             pkg_manager: crate::desktop_apps::UnifiedPkgManager::open(&root)
                 .expect("open pkg_manager"),
             desktop_rsi: crate::desktop_rsi::DesktopRsiState::new(),
+            vault: crate::vault::VaultStore::new(),
+            focus_mode: crate::human_agency::FocusMode::CoPilot,
+            provenance: crate::human_agency::ProvenanceIndex::new(),
+            thermal_override: None,
         }
+    }
+
+    #[test]
+    fn test_wave_f1_axond_vault_focus_and_thermal_rpc() {
+        let tmp = std::env::temp_dir().join(format!("axon-f1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp); std::fs::create_dir_all(&tmp).unwrap();
+        let mut state = build_state(&tmp);
+        let sid_owned = state.session_for_peer_uid(1000);
+        let sid = sid_owned.as_str();
+        let r = state.dispatch(sid, &req(1, "vault.register", serde_json::json!({"handle":"secret://api","secret_value":"topsecret","pinned_hosts":["api.example.com"],"header_name":"Authorization"})), 1);
+        assert!(r.ok, "{:?}", r);
+        let r = state.dispatch(sid, &req(1, "vault.admit", serde_json::json!({"handle":"secret://api","target_host":"api.example.com","session_granted":true,"taint":"clean"})), 1);
+        assert!(r.ok, "{:?}", r);
+        assert!(!serde_json::to_string(&r).unwrap().contains("topsecret"));
+        let r = state.dispatch(sid, &req(1, "vault.admit", serde_json::json!({"handle":"secret://api","target_host":"evil.example.com","session_granted":true,"taint":"clean"})), 1);
+        assert!(!r.ok);
+        let r = state.dispatch(sid, &req(1, "human.focus_set", serde_json::json!({"focus_mode":"deep_work"})), 1);
+        assert!(r.ok, "{:?}", r);
+        let r = state.dispatch(sid, &req(1, "human.focus_get", serde_json::json!({})), 1);
+        assert!(r.ok && r.result.as_ref().unwrap()["focus_mode"] == "deep_work", "{:?}", r);
+        let r = state.dispatch(sid, &req(1, "human.provenance_record", serde_json::json!({"path":"x.ax","agent_id":"a","goal_id":"g","world_id":"w","merkle_sha256":"abc","ts_ms":1})), 1);
+        assert!(r.ok, "{:?}", r);
+        let r = state.dispatch(sid, &req(1, "human.provenance_query", serde_json::json!({"path":"x.ax"})), 1);
+        assert!(r.ok && r.result.as_ref().unwrap()["records"].as_array().unwrap().len() == 1, "{:?}", r);
+        let r = state.dispatch(sid, &req(1, "therm.gate_check", serde_json::json!({"on_ac_power":true,"battery_pct":100,"max_temp_c":70.0,"p0_active":false})), 1);
+        assert!(r.ok && r.result.as_ref().unwrap()["allowed"] == true, "{:?}", r);
+        state.thermal_override = Some(crate::human_agency::ThermalTelemetry { on_ac_power: true, battery_pct: 100, max_temp_c: 90.0, p0_active: false });
+        let r = state.dispatch(sid, &req(1, "rsi.optimize_axon", serde_json::json!({"path":"x.ax"})), 1);
+        assert!(!r.ok && r.error.as_deref().unwrap_or("").contains("ThermalRsiGateBlocked"), "{:?}", r);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

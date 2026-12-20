@@ -22,6 +22,7 @@ pub mod desktop_rsi;
 pub mod doctor;
 pub mod gate;
 pub mod gpu_broker;
+pub mod human_agency;
 pub mod hw_drivers;
 pub mod installer;
 pub mod grant;
@@ -49,6 +50,7 @@ pub mod runtime;
 pub mod shell;
 pub mod supervisor;
 pub mod task;
+pub mod vault;
 pub mod verdict;
 pub mod world;
 

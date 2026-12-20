@@ -31,6 +31,10 @@ fn usage() {
            check <file.ax>\n\
            gpu-lower [--target all|x86_64|gfx1151|sm_120] <file.ax>\n\
            doctor [--standalone]\n\
+           focus get|set <deep_work|co_pilot|autopilot>\n\
+           vault admit <handle> <host> [--taint untrusted] [--approved]\n\
+           provenance <path>\n\
+           therm check\n\
            hw probe\n\
            hw plan [--standalone]\n\
            desktop room create <name> [workspace_id] [isolation]\n\
@@ -463,6 +467,69 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
             ))
         }
         "doctor" => Ok(("os.doctor".into(), serde_json::json!({}))),
+        "focus" => {
+            if cmd.len() < 2 {
+                return Err("usage: focus get|set <deep_work|co_pilot|autopilot>".into());
+            }
+            match cmd[1].as_str() {
+                "get" => Ok(("human.focus_get".into(), serde_json::json!({}))),
+                "set" => {
+                    if cmd.len() < 3 {
+                        return Err("usage: focus set <deep_work|co_pilot|autopilot>".into());
+                    }
+                    Ok((
+                        "human.focus_set".into(),
+                        serde_json::json!({ "focus_mode": cmd[2] }),
+                    ))
+                }
+                other => Err(format!("unknown focus subcommand `{other}`")),
+            }
+        }
+        "vault" => {
+            if cmd.len() < 4 || cmd[1] != "admit" {
+                return Err("usage: vault admit <handle> <host> [--taint untrusted] [--approved]".into());
+            }
+            let handle = &cmd[2];
+            let host = &cmd[3];
+            let mut taint = "clean";
+            let mut approved = false;
+            let mut idx = 4usize;
+            while idx < cmd.len() {
+                if cmd[idx] == "--taint" && idx + 1 < cmd.len() {
+                    taint = cmd[idx + 1].as_str();
+                    idx += 2;
+                } else if cmd[idx] == "--approved" {
+                    approved = true;
+                    idx += 1;
+                } else {
+                    return Err(format!("unexpected arg `{}` for vault admit", cmd[idx]));
+                }
+            }
+            Ok((
+                "vault.admit".into(),
+                serde_json::json!({
+                    "handle": handle,
+                    "target_host": host,
+                    "taint": taint,
+                    "human_approved": approved,
+                }),
+            ))
+        }
+        "provenance" => {
+            if cmd.len() < 2 {
+                return Err("usage: provenance <path>".into());
+            }
+            Ok((
+                "human.provenance_query".into(),
+                serde_json::json!({ "path": cmd[1] }),
+            ))
+        }
+        "therm" => {
+            if cmd.len() < 2 || cmd[1] != "check" {
+                return Err("usage: therm check".into());
+            }
+            Ok(("therm.gate_check".into(), serde_json::json!({})))
+        }
         other => Err(format!("unknown command `{other}`")),
     }
 }
