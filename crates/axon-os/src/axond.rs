@@ -203,6 +203,11 @@ pub struct AxondState {
     pub sensor_bus: crate::sensor_bus::SensorBus,
     pub settings: crate::mission_control::SystemSettings,
     pub room_budgets: crate::mission_control::RoomBudgetLedger,
+    pub keyring: crate::ecosystem::KeyringBridge,
+    pub voice_copilot: crate::ecosystem::VoiceCopilotRuntime,
+    pub intent_bus: crate::ecosystem::OsIntentBus,
+    pub weight_pool: crate::ecosystem::ResidentWeightPool,
+    pub signed_registry: crate::ecosystem::SignedRegistryClient,
 }
 
 fn parse_calibration_key(params: &serde_json::Value) -> Result<crate::route::CalibrationKey, String> {
@@ -335,6 +340,16 @@ impl AxondState {
             "ship.backup_world" => self.rpc_ship_backup_world(sid, &req.params),
             "ship.restore_world" => self.rpc_ship_restore_world(sid, &req.params),
             "ship.recovery_screen" => self.rpc_ship_recovery_screen(sid, &req.params),
+            "keyring.status" => self.rpc_keyring_status(sid),
+            "keyring.unlock" => self.rpc_keyring_unlock(sid, &req.params),
+            "keyring.lock" => self.rpc_keyring_lock(sid),
+            "voice.status" => self.rpc_voice_status(sid),
+            "voice.dispatch" => self.rpc_voice_dispatch(sid, &req.params),
+            "intent.register" => self.rpc_intent_register(sid, &req.params),
+            "intent.invoke" => self.rpc_intent_invoke(sid, &req.params),
+            "pool.seal_weight" => self.rpc_pool_seal_weight(sid, &req.params),
+            "pool.reserve_kv" => self.rpc_pool_reserve_kv(sid, &req.params),
+            "registry.status" => self.rpc_registry_status(sid),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
     }
@@ -2009,6 +2024,11 @@ impl AxondState {
             sensor_bus: crate::sensor_bus::SensorBus::new(),
             settings: crate::mission_control::SystemSettings::default(),
             room_budgets: crate::mission_control::RoomBudgetLedger::new(),
+            keyring: crate::ecosystem::KeyringBridge::default(),
+            voice_copilot: crate::ecosystem::VoiceCopilotRuntime::new(),
+            intent_bus: crate::ecosystem::OsIntentBus::new(),
+            weight_pool: crate::ecosystem::ResidentWeightPool::new(4096),
+            signed_registry: crate::ecosystem::SignedRegistryClient::default(),
         })
     }
 
@@ -2131,6 +2151,86 @@ impl AxondState {
         };
         let screen = crate::ship_ready::build_recovery_screen(&ab_state, reason, diff_summary);
         serde_json::to_value(&screen).map_err(|e| e.to_string())
+    }
+
+    fn rpc_keyring_status(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        serde_json::to_value(&self.keyring.status()).map_err(|e| e.to_string())
+    }
+
+    fn rpc_keyring_unlock(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let passphrase = params.get("passphrase").and_then(|v| v.as_str()).ok_or("keyring.unlock: missing `passphrase`")?;
+        self.keyring.unlock(passphrase)?;
+        serde_json::to_value(&self.keyring.status()).map_err(|e| e.to_string())
+    }
+
+    fn rpc_keyring_lock(&mut self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        self.keyring.lock();
+        serde_json::to_value(&self.keyring.status()).map_err(|e| e.to_string())
+    }
+
+    fn rpc_voice_status(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        serde_json::to_value(&self.voice_copilot.status()).map_err(|e| e.to_string())
+    }
+
+    fn rpc_voice_dispatch(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        if let Some(led) = params.get("hw_led").and_then(|v| v.as_bool()) {
+            self.voice_copilot.set_hw_led(led);
+        }
+        if let Some(pz) = params.get("privacy_zone").and_then(|v| v.as_bool()) {
+            self.voice_copilot.set_privacy_zone(pz);
+        }
+        let mode = params.get("mode").and_then(|v| v.as_str()).unwrap_or("asr");
+        let payload = params.get("payload").and_then(|v| v.as_str()).ok_or("voice.dispatch: missing `payload`")?;
+        let receipt = self.voice_copilot.dispatch(mode, payload)?;
+        serde_json::to_value(&receipt).map_err(|e| e.to_string())
+    }
+
+    fn rpc_intent_register(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let name = params.get("name").and_then(|v| v.as_str()).ok_or("intent.register: missing `name`")?;
+        let event_trigger = params.get("event_trigger").and_then(|v| v.as_str());
+        let capability = params.get("capability").and_then(|v| v.as_str()).ok_or("intent.register: missing `capability`")?;
+        let write_or_exec = params.get("write_or_exec").and_then(|v| v.as_bool()).unwrap_or(false);
+        let taint = params.get("taint").and_then(|v| v.as_str()).unwrap_or("clean");
+        let def = self.intent_bus.register(name, event_trigger, capability, write_or_exec, taint)?;
+        serde_json::to_value(&def).map_err(|e| e.to_string())
+    }
+
+    fn rpc_intent_invoke(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let name = params.get("name").and_then(|v| v.as_str()).ok_or("intent.invoke: missing `name`")?;
+        let caller_taint = params.get("caller_taint").and_then(|v| v.as_str());
+        let approval_token = params.get("approval_token").and_then(|v| v.as_str());
+        let receipt = self.intent_bus.invoke(name, caller_taint, approval_token)?;
+        serde_json::to_value(&receipt).map_err(|e| e.to_string())
+    }
+
+    fn rpc_pool_seal_weight(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let weight_name = params.get("weight_name").and_then(|v| v.as_str()).ok_or("pool.seal_weight: missing `weight_name`")?;
+        let payload = params.get("payload").and_then(|v| v.as_str()).ok_or("pool.seal_weight: missing `payload`")?;
+        let slab = self.weight_pool.seal_weight(weight_name, payload.as_bytes())?;
+        serde_json::to_value(&slab).map_err(|e| e.to_string())
+    }
+
+    fn rpc_pool_reserve_kv(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let scope_key = params.get("scope_key").and_then(|v| v.as_str()).ok_or("pool.reserve_kv: missing `scope_key`")?;
+        let device = params.get("device").and_then(|v| v.as_str()).unwrap_or("gpu0");
+        let pages = params.get("pages").and_then(|v| v.as_u64()).unwrap_or(16);
+        let weight_name = params.get("weight_name").and_then(|v| v.as_str()).ok_or("pool.reserve_kv: missing `weight_name`")?;
+        let res = self.weight_pool.reserve_kv(scope_key, device, pages, weight_name)?;
+        serde_json::to_value(&res).map_err(|e| e.to_string())
+    }
+
+    fn rpc_registry_status(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        serde_json::to_value(&self.signed_registry.status()).map_err(|e| e.to_string())
     }
     fn rpc_microvm_pool_warm(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         let _sess = self.require_active_session(sid)?;
@@ -3033,6 +3133,11 @@ mod tests {
             sensor_bus: crate::sensor_bus::SensorBus::new(),
             settings: crate::mission_control::SystemSettings::default(),
             room_budgets: crate::mission_control::RoomBudgetLedger::new(),
+            keyring: crate::ecosystem::KeyringBridge::default(),
+            voice_copilot: crate::ecosystem::VoiceCopilotRuntime::new(),
+            intent_bus: crate::ecosystem::OsIntentBus::new(),
+            weight_pool: crate::ecosystem::ResidentWeightPool::new(4096),
+            signed_registry: crate::ecosystem::SignedRegistryClient::default(),
         }
     }
 

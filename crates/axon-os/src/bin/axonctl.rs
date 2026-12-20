@@ -671,6 +671,21 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
                 other => Err(format!("unknown ship subcommand `{other}`")),
             }
         }
+        "ecosystem" => {
+            if cmd.len() < 2 {
+                return Err("usage: ecosystem keyring | ecosystem voice | ecosystem intent <name> | ecosystem registry".into());
+            }
+            match cmd[1].as_str() {
+                "keyring" => Ok(("keyring.status".into(), serde_json::json!({}))),
+                "voice" => Ok(("voice.status".into(), serde_json::json!({}))),
+                "intent" => {
+                    let name = cmd.get(2).ok_or("usage: ecosystem intent <name>")?;
+                    Ok(("intent.invoke".into(), serde_json::json!({ "name": name })))
+                }
+                "registry" => Ok(("registry.status".into(), serde_json::json!({}))),
+                other => Err(format!("unknown ecosystem subcommand `{other}`")),
+            }
+        }
         other => Err(format!("unknown command `{other}`")),
     }
 }

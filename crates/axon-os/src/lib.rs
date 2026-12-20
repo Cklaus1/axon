@@ -22,6 +22,7 @@ pub mod desktop;
 pub mod desktop_apps;
 pub mod desktop_rsi;
 pub mod doctor;
+pub mod ecosystem;
 pub mod gate;
 pub mod gpu_broker;
 pub mod human_agency;
