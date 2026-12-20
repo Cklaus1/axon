@@ -50,8 +50,9 @@ pub use oracle_cas::{
 pub use oracle_falsify::{falsify_conjecture, FalsifyBudget, FalsifyOutcome};
 pub use oracle_number::{
     clear_pos_denoms_ineq_target, iroot_exact_bigrat, prove_bounded_nat_decide,
-    prove_diophantine_mod_obstruction, prove_field_simp_or_linear_elim, prove_mod_congruence_ring,
-    prove_periodic_mod_induction, try_equality_subst_and_simplify, NumberProofResult,
+    prove_diophantine_mod_obstruction, prove_field_simp_or_linear_elim, prove_log_algebraic,
+    prove_mod_congruence_ring, prove_periodic_mod_induction, prove_structural_nat_induction,
+    try_equality_subst_and_simplify, NumberProofResult,
 };
 pub use oracle_sat::{
     encode_pigeonhole, encode_ramsey_r33, encode_sbox4_differential, encode_sbox5_differential,
@@ -845,6 +846,119 @@ mod tests {
         // 8. Schur Number S(2) = 4 exact Layer-0 C1 LRAT + SAT witness!
         let (schur_ok, lrat_dig, wit4) = hunt_schur_number_s2();
         assert!(schur_ok && lrat_dig.is_some() && wit4.is_some());
+    }
+
+    #[test]
+    fn wave12_prod_gcd_lcm_sqrt_log_bernoulli_groebner() {
+        let mut sess = ProofSession::new(build_core_mathdb());
+        let fb = FalsifyBudget::default();
+
+        // 1. ProdRange up to 2048: MiniF2F `amc12a_2008_p4`!
+        let prod501 = Conjecture {
+            name: "amc12a_2008_p4".into(),
+            domain: "frontier_math".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred("prod_range(k, 1, 501, (4 * k + 4) / (4 * k)) == 502").unwrap(),
+            description: "MiniF2F amc12a_2008_p4".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&prod501, &fb).verdict, SearchVerdict::Proved);
+
+        // 2. gcd * lcm == a * b: MiniF2F `mathd_numbertheory_100`!
+        let nt100 = Conjecture {
+            name: "mathd_numbertheory_100".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("n".into(), VarDomain::Nat)],
+            hypotheses: vec![
+                parse_pred("0 < n").unwrap(),
+                parse_pred("gcd(n, 40) == 10").unwrap(),
+                parse_pred("lcm(n, 40) == 280").unwrap(),
+            ],
+            goal: parse_pred("n == 70").unwrap(),
+            description: "MiniF2F mathd_numbertheory_100".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&nt100, &fb).verdict, SearchVerdict::Proved);
+
+        // 3. O6i symbolic log homomorphism: MiniF2F `mathd_algebra_484` & `amc12a_2019_p12`!
+        let alg484 = Conjecture {
+            name: "mathd_algebra_484".into(),
+            domain: "frontier_math".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred("ln(27) / ln(3) == 3").unwrap(),
+            description: "MiniF2F mathd_algebra_484".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&alg484, &fb).verdict, SearchVerdict::Proved);
+
+        let amc19 = Conjecture {
+            name: "amc12a_2019_p12".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("x".into(), VarDomain::Real), ("y".into(), VarDomain::Real)],
+            hypotheses: vec![
+                parse_pred("x != 1").unwrap(),
+                parse_pred("y != 1").unwrap(),
+                parse_pred("ln(x) / ln(2) == ln(16) / ln(y)").unwrap(),
+                parse_pred("x * y == 64").unwrap(),
+            ],
+            goal: parse_pred("(ln(x / y) / ln(2))^2 == 20").unwrap(),
+            description: "MiniF2F amc12a_2019_p12".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&amc19, &fb).verdict, SearchVerdict::Proved);
+
+        // 4. T4 Structural Nat Induction: Bernoulli's inequality `induction_1pxpownlt1pnx`!
+        let bern = Conjecture {
+            name: "induction_1pxpownlt1pnx".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("x".into(), VarDomain::Real), ("n".into(), VarDomain::Nat)],
+            hypotheses: vec![parse_pred("-1 < x").unwrap(), parse_pred("0 < n").unwrap()],
+            goal: parse_pred("1 + n * x <= (1 + x) ^ n").unwrap(),
+            description: "MiniF2F induction_1pxpownlt1pnx".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&bern, &fb).verdict, SearchVerdict::Proved);
+
+        // Adversarial Bernoulli check: `-2 < x` is FALSE (at x = -1.5, n = 3)! MUST NOT prove!
+        let bern_bad = Conjecture {
+            name: "induction_bernoulli_bad".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("x".into(), VarDomain::Real), ("n".into(), VarDomain::Nat)],
+            hypotheses: vec![parse_pred("-2 < x").unwrap(), parse_pred("0 < n").unwrap()],
+            goal: parse_pred("1 + n * x <= (1 + x) ^ n").unwrap(),
+            description: "false Bernoulli when x < -1".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&bern_bad, &fb).verdict, SearchVerdict::Proved);
+
+        // 5. O4b Groebner double-root inside T12 FieldSimp: MiniF2F `amc12_2000_p20`!
+        let amc00 = Conjecture {
+            name: "amc12_2000_p20".into(),
+            domain: "frontier_math".into(),
+            vars: vec![
+                ("x".into(), VarDomain::Real),
+                ("y".into(), VarDomain::Real),
+                ("z".into(), VarDomain::Real),
+            ],
+            hypotheses: vec![
+                parse_pred("0 < x").unwrap(),
+                parse_pred("0 < y").unwrap(),
+                parse_pred("0 < z").unwrap(),
+                parse_pred("x + 1 / y == 4").unwrap(),
+                parse_pred("y + 1 / z == 1").unwrap(),
+                parse_pred("z + 1 / x == 7 / 3").unwrap(),
+            ],
+            goal: parse_pred("x * y * z == 1").unwrap(),
+            description: "MiniF2F amc12_2000_p20".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&amc00, &fb).verdict, SearchVerdict::Proved);
+
+        // 6. Radical squaring (`sqrt(5)` -> `s^2 == 5`)!
+        let rad = Conjecture {
+            name: "wave12_sqrt_sq".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("a".into(), VarDomain::Real)],
+            hypotheses: vec![parse_pred("a == sqrt(5) + 1").unwrap()],
+            goal: parse_pred("(a - 1)^2 == 5").unwrap(),
+            description: "radical squaring elimination".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&rad, &fb).verdict, SearchVerdict::Proved);
     }
 
     #[test]

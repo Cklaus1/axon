@@ -356,7 +356,7 @@ pub fn prove_sos_or_farkas(target: &Poly, hyps: &[Poly]) -> SosProofResult {
     }
 
     // Also try pairwise hypothesis products `h_i * h_j >= 0` & Putinar square-cone products (nlinarith!)
-    if hyps.len() >= 2 && hyps.len() <= 10 {
+    if !hyps.is_empty() && hyps.len() <= 10 {
         let poly_max_degree = |p: &Poly| -> u32 {
             p.terms
                 .keys()
@@ -372,8 +372,9 @@ pub fn prove_sos_or_farkas(target: &Poly, hyps: &[Poly]) -> SosProofResult {
                 }
             }
         }
-        // For degree-4 convex/contraction targets (e.g. DeltaNet `u*(2-u)*s^2`, Flow-Matching `t*(1-t)*(x0-x1)^2`),
-        // augment with Putinar square-multiplied products `h_i * h_j * q^2` where `q` is a single var or var diff!
+        // For degree>=3 convex/contraction/induction targets (e.g. Bernoulli `n*x^2`, DeltaNet `u*(2-u)*s^2`,
+        // Flow-Matching `t*(1-t)*(x0-x1)^2`), augment with Putinar square-multiplied terms `h * q^2`
+        // (for both single hypotheses `h_i` and products `h_i * h_j`) where `q` is a single var or var diff!
         let target_deg = poly_max_degree(target);
         if target_deg >= 3 && aug_hyps.len() <= 48 {
             let mut tvars: Vec<u16> = Vec::new();
@@ -395,9 +396,8 @@ pub fn prove_sos_or_farkas(target: &Poly, hyps: &[Poly]) -> SosProofResult {
                     sq_factors.push(diff.mul(&diff));
                 }
             }
-            let pair_start = hyps.len();
             let pair_end = aug_hyps.len();
-            'putinar: for pi in pair_start..pair_end {
+            'putinar: for pi in 0..pair_end {
                 let prod_deg = poly_max_degree(&aug_hyps[pi]);
                 if prod_deg == 0 || prod_deg + 2 > target_deg {
                     continue;
@@ -406,7 +406,7 @@ pub fn prove_sos_or_farkas(target: &Poly, hyps: &[Poly]) -> SosProofResult {
                     let cand = aug_hyps[pi].mul(sq);
                     if poly_max_degree(&cand) <= target_deg {
                         aug_hyps.push(cand);
-                        if aug_hyps.len() >= 64 {
+                        if aug_hyps.len() >= 80 {
                             break 'putinar;
                         }
                     }

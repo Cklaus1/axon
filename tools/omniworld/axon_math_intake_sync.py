@@ -42,9 +42,11 @@ from axon_math_dreamer import (  # noqa: E402
     reality_check_dreams,
     sanitize_dream_candidate,
 )
+from axon_math_eval_bench import _normalize_pred, _split_top_and  # noqa: E402
 from axon_math_neural_proposer import (  # noqa: E402
     _guard_not_frozen,
     find_axon_proof_bin,
+    is_axon_ast_compatible_item,
 )
 
 ET_TZ = ZoneInfo("America/New_York")
@@ -148,6 +150,133 @@ def _fetch_arxiv_query(query: str, max_results: int = 8, timeout_s: float = 12.0
         return parse_arxiv_atom_xml(xml_text, source_tag="arxiv_api")
     except (urllib.error.URLError, TimeoutError, OSError):
         return []
+
+
+def extract_lean_theorems_from_source(
+    lean_src: str,
+    repo: str,
+    file_path: str,
+    max_items: int = 8,
+) -> list[dict[str, Any]]:
+    """Deterministically extract Lean 4 `theorem`/`lemma` declarations directly into Axon AST items (zero LLM error)."""
+    header_re = re.compile(r"\b(?:theorem|lemma)\s+([A-Za-z0-9_'.]+)\b")
+    binder_re = re.compile(r"\(([^():]+):\s*([^()]+)\)")
+    items: list[dict[str, Any]] = []
+    for m in header_re.finditer(lean_src):
+        if len(items) >= max_items:
+            break
+        tname = m.group(1).strip()
+        # Scan from end of theorem name to find the top-level `:` (depth 0) and matching `:=`!
+        pos = m.end()
+        n = len(lean_src)
+        depth = 0
+        colon_pos = -1
+        assign_pos = -1
+        while pos < n and pos - m.end() < 2000:
+            ch = lean_src[pos]
+            if ch in "([{":
+                depth += 1
+            elif ch in ")]}":
+                depth = max(0, depth - 1)
+            elif depth == 0:
+                if lean_src[pos : pos + 2] == ":=":
+                    assign_pos = pos
+                    break
+                if ch == ":" and colon_pos == -1:
+                    colon_pos = pos
+            pos += 1
+        if colon_pos == -1 or assign_pos == -1 or assign_pos <= colon_pos:
+            continue
+        binders_raw = lean_src[m.end() : colon_pos].strip()
+        goal_raw = re.sub(r"\s+", " ", lean_src[colon_pos + 1 : assign_pos]).strip()
+        goal_norm = _normalize_pred(goal_raw)
+        if not goal_norm:
+            continue
+        vars_out: list[list[str]] = []
+        hyps_out: list[str] = []
+        bad_binder = False
+        for bm in binder_re.finditer(binders_raw):
+            lhs, rhs = bm.group(1).strip(), bm.group(2).strip()
+            if rhs in ("ℝ", "Real"):
+                for v in lhs.split():
+                    if v.isidentifier():
+                        vars_out.append([v, "real"])
+            elif rhs in ("ℤ", "Int"):
+                for v in lhs.split():
+                    if v.isidentifier():
+                        vars_out.append([v, "int"])
+            elif rhs in ("ℕ", "Nat"):
+                for v in lhs.split():
+                    if v.isidentifier():
+                        vars_out.append([v, "nat"])
+            elif rhs in ("NNReal", "ℝ≥0"):
+                for v in lhs.split():
+                    if v.isidentifier():
+                        vars_out.append([v, "nonneg_real"])
+            elif any(op in rhs for op in ("=", "<", ">", "≤", "≥", "≠", "∣", "≡")):
+                for sub_h in _split_top_and(rhs):
+                    nh = _normalize_pred(sub_h)
+                    if nh:
+                        hyps_out.append(nh)
+            else:
+                bad_binder = True
+                break
+        if bad_binder:
+            continue
+        safe_repo = re.sub(r"[^A-Za-z0-9_]+", "_", repo)[:24]
+        safe_thm = re.sub(r"[^A-Za-z0-9_]+", "_", tname)[:36]
+        cand = {
+            "name": f"lean_pull.{safe_repo}.{safe_thm}",
+            "domain": "frontier_math",
+            "vars": vars_out,
+            "hypotheses": hyps_out,
+            "goal": goal_norm,
+            "paper_id": f"github:{repo}:{file_path}",
+            "paper_title": f"{repo}/{file_path}::{tname}",
+            "lab_tags": ["deepmind" if "deepmind" in repo.lower() else "putnam", "lean"],
+            "_paper": {"paper_id": f"github:{repo}:{file_path}", "title": f"{repo}/{file_path}"},
+        }
+        if is_axon_ast_compatible_item(cand):
+            items.append(cand)
+    return items
+
+
+def fetch_github_lean_conjectures(
+    repo: str,
+    head_sha: str,
+    max_files: int = 3,
+    timeout_s: float = 10.0,
+) -> tuple[list[dict[str, Any]], int]:
+    """Fetch changed `.lean` files from a GitHub commit and extract deterministic formal conjectures."""
+    url = f"https://api.github.com/repos/{repo}/commits/{head_sha}"
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "AxonMathIntakeSync/1.0", "Accept": "application/vnd.github+json"},
+    )
+    extracted: list[dict[str, Any]] = []
+    files_fetched = 0
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            detail = json.loads(resp.read().decode("utf-8", errors="ignore"))
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+        return [], 0
+
+    for fobj in (detail.get("files") or []):
+        if files_fetched >= max_files:
+            break
+        fname = str(fobj.get("filename", ""))
+        raw_url = str(fobj.get("raw_url", ""))
+        if not fname.endswith(".lean") or not raw_url:
+            continue
+        try:
+            r2 = urllib.request.Request(raw_url, headers={"User-Agent": "AxonMathIntakeSync/1.0"})
+            with urllib.request.urlopen(r2, timeout=timeout_s) as resp2:
+                src = resp2.read().decode("utf-8", errors="ignore")[:65_536]
+            files_fetched += 1
+            extracted.extend(extract_lean_theorems_from_source(src, repo, fname, max_items=6))
+        except (urllib.error.URLError, TimeoutError, OSError):
+            continue
+    return extracted, files_fetched
 
 
 def _fetch_github_repo_heads(timeout_s: float = 8.0) -> list[dict[str, Any]]:
@@ -368,10 +497,18 @@ def run_math_intake_sync(
         except OSError:
             continue
 
-    # Stage 2: Autoformalize newly synced papers into AST-clean conjectures
+    # Stage 2: Autoformalize newly synced papers + deterministically pull real GitHub `.lean` diffs!
     candidates: list[dict[str, Any]] = []
     backends_used: set[str] = set()
     syntax_rejected = 0
+    lean_files_pulled = 0
+    lean_theorems_extracted = 0
+
+    for gh in github_heads:
+        lean_items, n_files = fetch_github_lean_conjectures(gh["repo"], gh["head_sha"], max_files=3)
+        lean_files_pulled += n_files
+        lean_theorems_extracted += len(lean_items)
+        candidates.extend(lean_items)
 
     for idx, paper in enumerate(new_papers):
         if autoformalize_fn is not None:
@@ -537,6 +674,8 @@ def run_math_intake_sync(
         "ts_utc": ts_utc,
         "new_papers_synced": len(new_papers),
         "github_formal_heads": github_heads,
+        "github_lean_files_pulled": lean_files_pulled,
+        "github_lean_theorems_extracted": lean_theorems_extracted,
         "candidates_autoformalized": len(candidates),
         "syntax_rejected": syntax_rejected,
         "layer0_proved": proved_cnt,
@@ -564,6 +703,14 @@ def self_test() -> int:
     </feed>"""
     parsed = parse_arxiv_atom_xml(sample_xml)
     assert len(parsed) == 1 and "deepmind" in parsed[0]["lab_tags"] and "anthropic" in parsed[0]["lab_tags"]
+
+    # Verify deterministic Lean 4 theorem extraction from DeepMind formal-conjectures `.lean` source!
+    sample_lean = """
+    theorem erdos_sample_ineq (x y : ℝ) (hx : 0 ≤ x) (hy : 0 ≤ y) : (x + y) ^ 2 ≥ 4 * x * y := by
+      sorry
+    """
+    lean_items = extract_lean_theorems_from_source(sample_lean, "google-deepmind/formal-conjectures", "Erdos/Sample.lean")
+    assert len(lean_items) == 1 and lean_items[0]["name"].endswith("erdos_sample_ineq"), lean_items
 
     def mock_autoformalize(_paper: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
         return [

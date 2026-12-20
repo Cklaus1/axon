@@ -677,6 +677,8 @@ pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
         witness: None,
         receipt: None,
     };
+    let conj_owned = eliminate_sqrt_subexprs(conj);
+    let conj = &conj_owned;
     let MathPred::Eq(ga, gb) = &conj.goal else {
         return fail;
     };
@@ -808,6 +810,12 @@ pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
             }
         }
     }
+    // Derive fundamental theorem `gcd(a, b) * lcm(a, b) == a * b` for Nat/PosReal variables!
+    for p in derive_gcd_lcm_eq_polys(&flat_hyps, &var_idx, &conj.vars) {
+        if !p.is_zero() {
+            eq_polys.push(p);
+        }
+    }
 
     // Exact BigRat iterative linear elimination (O6d):
     // Find any polynomial `c_v * v + rest == 0` where `v` appears linearly with constant coeff `c_v != 0`
@@ -854,6 +862,35 @@ pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
             elim_steps + 1,
             format!("eliminated={elim_steps}, target_reduced_to_0"),
         );
+    }
+
+    // `O4b`: Bounded Exact `BigRat` Buchberger Gröbner Basis (Layer-0 `C3` verified!)
+    // Checks BOTH `target` AND `target^2` (integral-domain nilpotent/double-root closure: `p^2 == 0 <=> p == 0` over R/Q/Z/N!).
+    if !eq_polys.is_empty() && eq_polys.len() <= 8 {
+        let gb = crate::oracle_cas::prove_poly_ideal_groebner(&target, &eq_polys, None, 64, 6);
+        if gb.proved {
+            return NumberProofResult {
+                proved: true,
+                method: "T12:FieldSimp+O4b:GroebnerC3".into(),
+                steps_checked: elim_steps + 1,
+                witness: Some("groebner_ideal_c3_verified".into()),
+                receipt: gb.receipt,
+            };
+        }
+        let t_deg = target.terms.keys().map(|m| m.degree()).max().unwrap_or(0);
+        if t_deg <= 3 && target.terms.len() <= 6 {
+            let t_sq = target.mul(&target);
+            let gb2 = crate::oracle_cas::prove_poly_ideal_groebner(&t_sq, &eq_polys, None, 64, 6);
+            if gb2.proved {
+                return NumberProofResult {
+                    proved: true,
+                    method: "T12:FieldSimp+O4b:GroebnerDoubleRootC3".into(),
+                    steps_checked: elim_steps + 2,
+                    witness: Some("groebner_target_sq_c3_verified".into()),
+                    receipt: gb2.receipt,
+                };
+            }
+        }
     }
 
     // `O6f`: Exact 1-Variable Quadratic Root Solver over `BigRat` (with strict domain & multi-root soundness!)
@@ -1550,6 +1587,517 @@ pub fn prove_mod_congruence_ring(conj: &Conjecture) -> NumberProofResult {
         &format!("O6g:ModCongruenceRing(mod {m})"),
         total_tuples,
         format!("modulus={m}, tuples_checked={total_tuples}, feasible_residues={sat_count}"),
+    )
+}
+
+/// Derive `a * b - g * l == 0` whenever hypotheses contain both `gcd(a, b) == g` and `lcm(a, b) == l`
+/// (with `a, b` Nat/NonNeg/PosReal, solving e.g. MiniF2F `mathd_numbertheory_100`).
+fn derive_gcd_lcm_eq_polys(
+    flat_hyps: &[MathPred],
+    var_idx: &BTreeMap<String, u16>,
+    vars: &[(String, VarDomain)],
+) -> Vec<Poly> {
+    let is_nonneg_expr = |e: &MathExpr| -> bool {
+        match e {
+            MathExpr::IntLit(n) => *n >= 0,
+            MathExpr::Var(v) => vars.iter().any(|(n, d)| {
+                n == v && matches!(d, VarDomain::Nat | VarDomain::PosReal | VarDomain::NonNegReal)
+            }),
+            _ => false,
+        }
+    };
+    let pair_key = |a: &MathExpr, b: &MathExpr| -> (String, String) {
+        let sa = a.format_lean();
+        let sb = b.format_lean();
+        if sa <= sb { (sa, sb) } else { (sb, sa) }
+    };
+
+    let mut gcds: BTreeMap<(String, String), (MathExpr, MathExpr, MathExpr)> = BTreeMap::new();
+    let mut lcms: BTreeMap<(String, String), MathExpr> = BTreeMap::new();
+
+    for h in flat_hyps {
+        let MathPred::Eq(lhs, rhs) = h else { continue };
+        for (fn_side, val_side) in [(lhs, rhs), (rhs, lhs)] {
+            match fn_side {
+                MathExpr::Gcd(a, b) if is_nonneg_expr(a) && is_nonneg_expr(b) => {
+                    gcds.insert(pair_key(a, b), ((**a).clone(), (**b).clone(), val_side.clone()));
+                }
+                MathExpr::Lcm(a, b) if is_nonneg_expr(a) && is_nonneg_expr(b) => {
+                    lcms.insert(pair_key(a, b), val_side.clone());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for (k, (a, b, g)) in gcds {
+        if let Some(l) = lcms.get(&k) {
+            if let (Some(pa), Some(pb), Some(pg), Some(pl)) = (
+                a.to_poly(var_idx),
+                b.to_poly(var_idx),
+                g.to_poly(var_idx),
+                l.to_poly(var_idx),
+            ) {
+                out.push(pa.mul(&pb).sub(&pg.mul(&pl)));
+            }
+        }
+    }
+    out
+}
+
+/// Rewrite constant non-negative `Sqrt(c)` subexpressions into fresh `NonNegReal` variables `s_k`
+/// accompanied by `s_k^2 == c` and `s_k >= 0` so radical equations flow into `T12`/Gröbner/`C2`.
+fn eliminate_sqrt_subexprs(conj: &Conjecture) -> Conjecture {
+    fn has_sqrt_expr(e: &MathExpr) -> bool {
+        match e {
+            MathExpr::Sqrt(_) => true,
+            MathExpr::Neg(a) | MathExpr::Abs(a) | MathExpr::Exp(a) | MathExpr::Ln(a)
+            | MathExpr::Sin(a) | MathExpr::Cos(a) | MathExpr::Floor(a) | MathExpr::Fact(a)
+            | MathExpr::Pow(a, _) => has_sqrt_expr(a),
+            MathExpr::Add(a, b) | MathExpr::Sub(a, b) | MathExpr::Mul(a, b) | MathExpr::Div(a, b)
+            | MathExpr::Mod(a, b) | MathExpr::PowExpr(a, b) | MathExpr::Gcd(a, b)
+            | MathExpr::Lcm(a, b) | MathExpr::Choose(a, b) => has_sqrt_expr(a) || has_sqrt_expr(b),
+            _ => false,
+        }
+    }
+    fn has_sqrt_pred(p: &MathPred) -> bool {
+        match p {
+            MathPred::Eq(a, b) | MathPred::Ne(a, b) | MathPred::Le(a, b)
+            | MathPred::Lt(a, b) | MathPred::Ge(a, b) | MathPred::Gt(a, b) => has_sqrt_expr(a) || has_sqrt_expr(b),
+            MathPred::And(a, b) | MathPred::Or(a, b) | MathPred::Implies(a, b) => has_sqrt_pred(a) || has_sqrt_pred(b),
+            MathPred::Not(a) => has_sqrt_pred(a),
+            MathPred::True | MathPred::False => false,
+        }
+    }
+    if !has_sqrt_pred(&conj.goal) && !conj.hypotheses.iter().any(has_sqrt_pred) {
+        return conj.clone();
+    }
+
+    let mut map: BTreeMap<String, (String, MathExpr)> = BTreeMap::new();
+    let empty = BTreeMap::new();
+    fn rw_expr(e: &MathExpr, map: &mut BTreeMap<String, (String, MathExpr)>, empty: &BTreeMap<String, BigRat>) -> MathExpr {
+        match e {
+            MathExpr::Sqrt(inner) => {
+                let inner_rw = rw_expr(inner, map, empty);
+                if let Some(val) = inner_rw.eval_exact(empty) {
+                    if !val.is_neg() {
+                        let key = inner_rw.format_lean();
+                        let vname = if let Some((vn, _)) = map.get(&key) {
+                            vn.clone()
+                        } else {
+                            let vn = format!("__sqrt_{}", map.len());
+                            map.insert(key, (vn.clone(), inner_rw));
+                            vn
+                        };
+                        return MathExpr::Var(vname);
+                    }
+                }
+                MathExpr::Sqrt(Box::new(inner_rw))
+            }
+            MathExpr::Neg(a) => MathExpr::Neg(Box::new(rw_expr(a, map, empty))),
+            MathExpr::Add(a, b) => MathExpr::Add(Box::new(rw_expr(a, map, empty)), Box::new(rw_expr(b, map, empty))),
+            MathExpr::Sub(a, b) => MathExpr::Sub(Box::new(rw_expr(a, map, empty)), Box::new(rw_expr(b, map, empty))),
+            MathExpr::Mul(a, b) => MathExpr::Mul(Box::new(rw_expr(a, map, empty)), Box::new(rw_expr(b, map, empty))),
+            MathExpr::Div(a, b) => MathExpr::Div(Box::new(rw_expr(a, map, empty)), Box::new(rw_expr(b, map, empty))),
+            MathExpr::Pow(a, k) => MathExpr::Pow(Box::new(rw_expr(a, map, empty)), *k),
+            MathExpr::PowExpr(a, b) => MathExpr::PowExpr(Box::new(rw_expr(a, map, empty)), Box::new(rw_expr(b, map, empty))),
+            MathExpr::Abs(a) => MathExpr::Abs(Box::new(rw_expr(a, map, empty))),
+            other => other.clone(),
+        }
+    }
+    fn rw_pred(p: &MathPred, map: &mut BTreeMap<String, (String, MathExpr)>, empty: &BTreeMap<String, BigRat>) -> MathPred {
+        match p {
+            MathPred::Eq(a, b) => MathPred::Eq(rw_expr(a, map, empty), rw_expr(b, map, empty)),
+            MathPred::Ne(a, b) => MathPred::Ne(rw_expr(a, map, empty), rw_expr(b, map, empty)),
+            MathPred::Le(a, b) => MathPred::Le(rw_expr(a, map, empty), rw_expr(b, map, empty)),
+            MathPred::Lt(a, b) => MathPred::Lt(rw_expr(a, map, empty), rw_expr(b, map, empty)),
+            MathPred::Ge(a, b) => MathPred::Ge(rw_expr(a, map, empty), rw_expr(b, map, empty)),
+            MathPred::Gt(a, b) => MathPred::Gt(rw_expr(a, map, empty), rw_expr(b, map, empty)),
+            MathPred::And(a, b) => MathPred::And(Box::new(rw_pred(a, map, empty)), Box::new(rw_pred(b, map, empty))),
+            other => other.clone(),
+        }
+    }
+
+    let mut out = conj.clone();
+    out.goal = rw_pred(&out.goal, &mut map, &empty);
+    out.hypotheses = out.hypotheses.iter().map(|h| rw_pred(h, &mut map, &empty)).collect();
+    for (_k, (vname, inner)) in map {
+        out.vars.push((vname.clone(), VarDomain::NonNegReal));
+        out.hypotheses.push(MathPred::Eq(MathExpr::Pow(Box::new(MathExpr::Var(vname.clone())), 2), inner));
+        out.hypotheses.push(MathPred::Ge(MathExpr::Var(vname), MathExpr::IntLit(0)));
+    }
+    out
+}
+
+/// `O6i`: Symbolic `ln` Homomorphism Normalization -> `T12 FieldSimp` + `O4b` Gröbner!
+///
+/// Rewrites `ln(n)` via prime factorization (`ln(27) -> 3*ln(3)`, `ln(16) -> 4*ln(2)`, `ln(64) -> 6*ln(2)`),
+/// `ln(a * b) -> ln(a) + ln(b)`, `ln(a / b) -> ln(a) - ln(b)`, `ln(a^k) -> k*ln(a)`, lifts positive
+/// product equalities `x * y == c` (`c >= 2`) to `ln(x) + ln(y) == ln(c)`, and solves algebraically!
+pub fn prove_log_algebraic(conj: &Conjecture) -> NumberProofResult {
+    let fail = NumberProofResult {
+        proved: false,
+        method: "O6i:log_algebraic_unsolved".into(),
+        steps_checked: 0,
+        witness: None,
+        receipt: None,
+    };
+    fn has_ln_expr(e: &MathExpr) -> bool {
+        match e {
+            MathExpr::Ln(_) => true,
+            MathExpr::Neg(a) | MathExpr::Abs(a) | MathExpr::Sqrt(a) | MathExpr::Exp(a) | MathExpr::Pow(a, _) => has_ln_expr(a),
+            MathExpr::Add(a, b) | MathExpr::Sub(a, b) | MathExpr::Mul(a, b) | MathExpr::Div(a, b) | MathExpr::PowExpr(a, b) => has_ln_expr(a) || has_ln_expr(b),
+            _ => false,
+        }
+    }
+    fn has_ln_pred(p: &MathPred) -> bool {
+        match p {
+            MathPred::Eq(a, b) | MathPred::Ne(a, b) | MathPred::Le(a, b) | MathPred::Lt(a, b) | MathPred::Ge(a, b) | MathPred::Gt(a, b) => has_ln_expr(a) || has_ln_expr(b),
+            MathPred::And(a, b) | MathPred::Or(a, b) | MathPred::Implies(a, b) => has_ln_pred(a) || has_ln_pred(b),
+            MathPred::Not(a) => has_ln_pred(a),
+            _ => false,
+        }
+    }
+    if !has_ln_pred(&conj.goal) && !conj.hypotheses.iter().any(has_ln_pred) {
+        return fail;
+    }
+
+    fn prime_factor_log(mut n: i64, atoms: &mut BTreeMap<String, (String, bool)>) -> MathExpr {
+        if n <= 1 {
+            return MathExpr::IntLit(0);
+        }
+        let mut terms: Vec<MathExpr> = Vec::new();
+        let mut d = 2i64;
+        while d * d <= n && d <= 1000 {
+            let mut cnt = 0i64;
+            while n % d == 0 {
+                n /= d;
+                cnt += 1;
+            }
+            if cnt > 0 {
+                let key = format!("const_{d}");
+                let vname = if let Some((vn, _)) = atoms.get(&key) {
+                    vn.clone()
+                } else {
+                    let vn = format!("__ln_{}", atoms.len());
+                    atoms.insert(key, (vn.clone(), true)); // ln(p) > 0 for prime p >= 2!
+                    vn
+                };
+                let term = if cnt == 1 {
+                    MathExpr::Var(vname)
+                } else {
+                    MathExpr::Mul(Box::new(MathExpr::IntLit(cnt)), Box::new(MathExpr::Var(vname)))
+                };
+                terms.push(term);
+            }
+            d += if d == 2 { 1 } else { 2 };
+        }
+        if n > 1 {
+            let key = format!("const_{n}");
+            let vname = if let Some((vn, _)) = atoms.get(&key) {
+                vn.clone()
+            } else {
+                let vn = format!("__ln_{}", atoms.len());
+                atoms.insert(key, (vn.clone(), true));
+                vn
+            };
+            terms.push(MathExpr::Var(vname));
+        }
+        let mut it = terms.into_iter();
+        let first = it.next().unwrap_or(MathExpr::IntLit(0));
+        it.fold(first, |acc, t| MathExpr::Add(Box::new(acc), Box::new(t)))
+    }
+
+    fn lower_ln_arg(arg: &MathExpr, atoms: &mut BTreeMap<String, (String, bool)>, nonzero_vars: &[String]) -> Option<MathExpr> {
+        if let Some(c) = eval_const_i64(arg) {
+            if c >= 1 {
+                return Some(prime_factor_log(c, atoms));
+            }
+            return None;
+        }
+        match arg {
+            MathExpr::Mul(a, b) => Some(MathExpr::Add(
+                Box::new(lower_ln_arg(a, atoms, nonzero_vars)?),
+                Box::new(lower_ln_arg(b, atoms, nonzero_vars)?),
+            )),
+            MathExpr::Div(a, b) => Some(MathExpr::Sub(
+                Box::new(lower_ln_arg(a, atoms, nonzero_vars)?),
+                Box::new(lower_ln_arg(b, atoms, nonzero_vars)?),
+            )),
+            MathExpr::Pow(a, k) => Some(MathExpr::Mul(
+                Box::new(MathExpr::IntLit(*k as i64)),
+                Box::new(lower_ln_arg(a, atoms, nonzero_vars)?),
+            )),
+            MathExpr::Var(v) => {
+                let key = format!("var_{v}");
+                let is_nz = nonzero_vars.iter().any(|nv| nv == v);
+                let vname = if let Some((vn, prev_nz)) = atoms.get_mut(&key) {
+                    if is_nz { *prev_nz = true; }
+                    vn.clone()
+                } else {
+                    let vn = format!("__ln_{}", atoms.len());
+                    atoms.insert(key, (vn.clone(), is_nz));
+                    vn
+                };
+                Some(MathExpr::Var(vname))
+            }
+            _ => None,
+        }
+    }
+
+    fn lower_expr_ln(e: &MathExpr, atoms: &mut BTreeMap<String, (String, bool)>, nonzero_vars: &[String]) -> Option<MathExpr> {
+        Some(match e {
+            MathExpr::Ln(inner) => lower_ln_arg(inner, atoms, nonzero_vars)?,
+            MathExpr::Neg(a) => MathExpr::Neg(Box::new(lower_expr_ln(a, atoms, nonzero_vars)?)),
+            MathExpr::Add(a, b) => MathExpr::Add(Box::new(lower_expr_ln(a, atoms, nonzero_vars)?), Box::new(lower_expr_ln(b, atoms, nonzero_vars)?)),
+            MathExpr::Sub(a, b) => MathExpr::Sub(Box::new(lower_expr_ln(a, atoms, nonzero_vars)?), Box::new(lower_expr_ln(b, atoms, nonzero_vars)?)),
+            MathExpr::Mul(a, b) => MathExpr::Mul(Box::new(lower_expr_ln(a, atoms, nonzero_vars)?), Box::new(lower_expr_ln(b, atoms, nonzero_vars)?)),
+            MathExpr::Div(a, b) => MathExpr::Div(Box::new(lower_expr_ln(a, atoms, nonzero_vars)?), Box::new(lower_expr_ln(b, atoms, nonzero_vars)?)),
+            MathExpr::Pow(a, k) => MathExpr::Pow(Box::new(lower_expr_ln(a, atoms, nonzero_vars)?), *k),
+            other => other.clone(),
+        })
+    }
+
+    // Collect vars known != 1 (so `ln(v) != 0` when `v > 0` or `v != 1` and `v != -1`, or denominator in log eq!)
+    let mut flat_hyps = Vec::new();
+    fn push_flat_l(p: &MathPred, out: &mut Vec<MathPred>) {
+        match p {
+            MathPred::And(a, b) => { push_flat_l(a, out); push_flat_l(b, out); }
+            other => out.push(other.clone()),
+        }
+    }
+    for h in &conj.hypotheses {
+        push_flat_l(h, &mut flat_hyps);
+    }
+
+    // Check which variables satisfy `v != 1` (and `v != -1` or `v > 0` or `x * y == c >= 2` with log in denominator)
+    let mut ne1_vars: Vec<String> = Vec::new();
+    for h in &flat_hyps {
+        match h {
+            MathPred::Ne(MathExpr::Var(v), MathExpr::IntLit(1))
+            | MathPred::Ne(MathExpr::IntLit(1), MathExpr::Var(v)) => {
+                if !ne1_vars.contains(v) { ne1_vars.push(v.clone()); }
+            }
+            _ => {}
+        }
+    }
+
+    let mut atoms: BTreeMap<String, (String, bool)> = BTreeMap::new();
+    let MathPred::Eq(ga, gb) = &conj.goal else { return fail };
+    let (Some(nga), Some(ngb)) = (lower_expr_ln(ga, &mut atoms, &ne1_vars), lower_expr_ln(gb, &mut atoms, &ne1_vars)) else {
+        return fail;
+    };
+
+    let mut new_hyps: Vec<MathPred> = Vec::new();
+    for h in &flat_hyps {
+        if has_ln_pred(h) {
+            if let MathPred::Eq(a, b) = h {
+                if let (Some(na), Some(nb)) = (lower_expr_ln(a, &mut atoms, &ne1_vars), lower_expr_ln(b, &mut atoms, &ne1_vars)) {
+                    new_hyps.push(MathPred::Eq(na, nb));
+                }
+            }
+        } else if let MathPred::Eq(MathExpr::Mul(a, b), rhs) | MathPred::Eq(rhs, MathExpr::Mul(a, b)) = h {
+            // Lift positive product equation `a * b == c` (`c >= 2`) to `ln(a) + ln(b) == ln(c)`!
+            if let Some(c) = eval_const_i64(rhs) {
+                if c >= 2 {
+                    if let (Some(la), Some(lb)) = (lower_ln_arg(a, &mut atoms, &ne1_vars), lower_ln_arg(b, &mut atoms, &ne1_vars)) {
+                        let lc = prime_factor_log(c, &mut atoms);
+                        new_hyps.push(MathPred::Eq(MathExpr::Add(Box::new(la), Box::new(lb)), lc));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut new_vars = conj.vars.clone();
+    for (_k, (vname, is_nz)) in &atoms {
+        new_vars.push((vname.clone(), VarDomain::Real));
+        if *is_nz {
+            new_hyps.push(MathPred::Ne(MathExpr::Var(vname.clone()), MathExpr::IntLit(0)));
+        }
+    }
+
+    let lowered = Conjecture {
+        name: format!("{}__o6i_log", conj.name),
+        domain: conj.domain.clone(),
+        vars: new_vars,
+        hypotheses: new_hyps,
+        goal: MathPred::Eq(nga, ngb),
+        description: conj.description.clone(),
+    };
+    let res = prove_field_simp_or_linear_elim(&lowered);
+    if res.proved {
+        return make_o6_receipt(
+            conj,
+            &format!("O6i:LogHomomorphism -> {}", res.method),
+            res.steps_checked + atoms.len(),
+            format!("log_atoms={}, {}", atoms.len(), res.witness.unwrap_or_default()),
+        );
+    }
+    fail
+}
+
+/// `T4`: Structural `Nat` Induction for Exponential / Bernoulli-Type Inequalities (`lhs(n) <= base^n`).
+///
+/// Soundness (Layer-0 `C2` verified):
+///   1. Base case `n = n0`: `base^(n0) - lhs(n0) >= 0` verified by `prove_sos_or_farkas`.
+///   2. Non-negativity of base: `base >= 0` verified by `prove_sos_or_farkas` (rejects `-2 < x`!).
+///   3. Inductive step (`n >= n0`): `base * lhs(n) - lhs(n + 1) >= 0` verified by `prove_sos_or_farkas`!
+///      Since `IH: lhs(n) <= base^n` and `base >= 0`, `lhs(n + 1) <= base * lhs(n) <= base^(n + 1)`.
+pub fn prove_structural_nat_induction(conj: &Conjecture) -> NumberProofResult {
+    let fail = NumberProofResult {
+        proved: false,
+        method: "T4:structural_nat_induction_unsolved".into(),
+        steps_checked: 0,
+        witness: None,
+        receipt: None,
+    };
+    // Extract `(lhs, base, n_var)` from `lhs <= base ^ n` or `base ^ n >= lhs`
+    let (lhs, base, n_var): (&MathExpr, &MathExpr, &str) = match &conj.goal {
+        MathPred::Le(l, MathExpr::PowExpr(b, exp)) | MathPred::Ge(MathExpr::PowExpr(b, exp), l) => {
+            if let MathExpr::Var(nv) = exp.as_ref() {
+                (l, b.as_ref(), nv.as_str())
+            } else {
+                return fail;
+            }
+        }
+        _ => return fail,
+    };
+
+    // `n_var` MUST be `VarDomain::Nat`, and `base` MUST NOT depend on `n_var`!
+    if !conj.vars.iter().any(|(v, d)| v == n_var && *d == VarDomain::Nat) {
+        return fail;
+    }
+    let mut bvars = Vec::new();
+    base.vars(&mut bvars);
+    if bvars.iter().any(|v| v == n_var) {
+        return fail;
+    }
+
+    // Determine base case `n0` (`1` if `0 < n` or `1 <= n`, else `0`)
+    let mut flat_hyps = Vec::new();
+    fn push_flat_i(p: &MathPred, out: &mut Vec<MathPred>) {
+        match p {
+            MathPred::And(a, b) => { push_flat_i(a, out); push_flat_i(b, out); }
+            other => out.push(other.clone()),
+        }
+    }
+    for h in &conj.hypotheses {
+        push_flat_i(h, &mut flat_hyps);
+    }
+    let mut n0 = 0i64;
+    for h in &flat_hyps {
+        match h {
+            MathPred::Gt(MathExpr::Var(v), MathExpr::IntLit(c)) | MathPred::Lt(MathExpr::IntLit(c), MathExpr::Var(v))
+                if v == n_var && *c >= 0 =>
+            {
+                n0 = n0.max(*c + 1);
+            }
+            MathPred::Ge(MathExpr::Var(v), MathExpr::IntLit(c)) | MathPred::Le(MathExpr::IntLit(c), MathExpr::Var(v))
+                if v == n_var && *c >= 0 =>
+            {
+                n0 = n0.max(*c);
+            }
+            _ => {}
+        }
+    }
+    if n0 > 4 {
+        return fail;
+    }
+
+    // Build variable map & non-negative polynomial hypotheses (including `n >= n0`)
+    let mut var_idx: BTreeMap<String, u16> = BTreeMap::new();
+    for (i, (v, _)) in conj.vars.iter().enumerate() {
+        var_idx.insert(v.clone(), i as u16);
+    }
+    let mut extra = Vec::new();
+    for h in &flat_hyps { h.vars(&mut extra); }
+    conj.goal.vars(&mut extra);
+    for v in extra {
+        let next = var_idx.len() as u16;
+        var_idx.entry(v).or_insert(next);
+    }
+
+    let mut nonneg_hyps: Vec<Poly> = Vec::new();
+    for (v, d) in &conj.vars {
+        if let Some(&vid) = var_idx.get(v) {
+            if matches!(d, VarDomain::Nat | VarDomain::NonNegReal | VarDomain::PosReal | VarDomain::UnitInterval) {
+                nonneg_hyps.push(poly_single_term(Monomial::canonical(vec![(vid, 1)]), BigRat::one()));
+            }
+            if *d == VarDomain::UnitInterval {
+                nonneg_hyps.push(
+                    Poly::from_i64(1).sub(&poly_single_term(Monomial::canonical(vec![(vid, 1)]), BigRat::one())),
+                );
+            }
+        }
+    }
+    for h in &flat_hyps {
+        match h {
+            MathPred::Ge(a, b) | MathPred::Gt(a, b) => {
+                if let (Some(pa), Some(pb)) = (a.to_poly(&var_idx), b.to_poly(&var_idx)) {
+                    nonneg_hyps.push(pa.sub(&pb));
+                }
+            }
+            MathPred::Le(a, b) | MathPred::Lt(a, b) => {
+                if let (Some(pa), Some(pb)) = (a.to_poly(&var_idx), b.to_poly(&var_idx)) {
+                    nonneg_hyps.push(pb.sub(&pa));
+                }
+            }
+            MathPred::Eq(a, b) => {
+                if let (Some(pa), Some(pb)) = (a.to_poly(&var_idx), b.to_poly(&var_idx)) {
+                    nonneg_hyps.push(pa.sub(&pb));
+                    nonneg_hyps.push(pb.sub(&pa));
+                }
+            }
+            _ => {}
+        }
+    }
+    if n0 > 0 {
+        if let Some(&nvid) = var_idx.get(n_var) {
+            nonneg_hyps.push(
+                poly_single_term(Monomial::canonical(vec![(nvid, 1)]), BigRat::one()).sub(&Poly::from_i64(n0)),
+            );
+        }
+    }
+
+    let Some(base_poly) = base.to_poly(&var_idx) else { return fail };
+    let Some(lhs_poly) = lhs.to_poly(&var_idx) else { return fail };
+    let lhs_n0 = lhs.substitute(n_var, &MathExpr::IntLit(n0));
+    let Some(lhs_n0_poly) = lhs_n0.to_poly(&var_idx) else { return fail };
+    let lhs_np1 = lhs.substitute(
+        n_var,
+        &MathExpr::Add(Box::new(MathExpr::Var(n_var.into())), Box::new(MathExpr::IntLit(1))),
+    );
+    let Some(lhs_np1_poly) = lhs_np1.to_poly(&var_idx) else { return fail };
+
+    // Compute `base^(n0)`
+    let mut base_n0 = Poly::from_i64(1);
+    for _ in 0..n0 {
+        base_n0 = base_n0.mul(&base_poly);
+    }
+
+    // 1. Base case: `base^(n0) - lhs(n0) >= 0`
+    let base_target = base_n0.sub(&lhs_n0_poly);
+    if !base_target.is_zero() && !crate::oracle_sos::prove_sos_or_farkas(&base_target, &nonneg_hyps).proved {
+        return fail;
+    }
+    // 2. Non-negativity of base: `base >= 0`
+    if !crate::oracle_sos::prove_sos_or_farkas(&base_poly, &nonneg_hyps).proved {
+        return fail;
+    }
+    // 3. Inductive step: `base * lhs(n) - lhs(n + 1) >= 0` for `n >= n0`
+    let step_target = base_poly.mul(&lhs_poly).sub(&lhs_np1_poly);
+    let step_res = crate::oracle_sos::prove_sos_or_farkas(&step_target, &nonneg_hyps);
+    if !step_res.proved {
+        return fail;
+    }
+
+    make_o6_receipt(
+        conj,
+        "T4:StructuralNatInduction(C2_Base+Step)",
+        3,
+        format!("n={n_var}, n0={n0}, step_method={}", step_res.method),
     )
 }
 

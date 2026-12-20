@@ -8,8 +8,8 @@ use crate::oracle_analysis::prove_interval_inequality;
 use crate::oracle_cas::{prove_poly_ideal, prove_poly_ideal_groebner};
 use crate::oracle_number::{
     clear_pos_denoms_ineq_target, prove_bounded_nat_decide, prove_diophantine_mod_obstruction,
-    prove_field_simp_or_linear_elim, prove_mod_congruence_ring, prove_periodic_mod_induction,
-    try_equality_subst_and_simplify,
+    prove_field_simp_or_linear_elim, prove_log_algebraic, prove_mod_congruence_ring,
+    prove_periodic_mod_induction, prove_structural_nat_induction, try_equality_subst_and_simplify,
 };
 use crate::oracle_sat::{solve_cnf_certified, SatOutcome};
 use crate::oracle_sos::prove_sos_or_farkas;
@@ -439,6 +439,17 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
                         fix_hints: vec![],
                     };
                 }
+                let sind = prove_structural_nat_induction(conj);
+                if sind.proved {
+                    return TacticOutcome {
+                        proved: true,
+                        tactic_used: TacticKind::Induction,
+                        lean4_tactic_script: "by induction n -- T4 structural Nat induction (C2)".into(),
+                        cert_receipt: sind.receipt,
+                        detail: format!("verified by {} ({})", sind.method, sind.witness.unwrap_or_default()),
+                        fix_hints: vec![],
+                    };
+                }
             }
             if let Some(target) = conj
                 .goal
@@ -465,6 +476,17 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
             }
             // O5 Real Analysis Certified Outward-Rounded Interval Arithmetic (on `Nlinarith`)!
             if matches!(tactic, TacticKind::Nlinarith) {
+                let sind = prove_structural_nat_induction(conj);
+                if sind.proved {
+                    return TacticOutcome {
+                        proved: true,
+                        tactic_used: TacticKind::Induction,
+                        lean4_tactic_script: "by induction n -- T4 structural Nat induction (C2)".into(),
+                        cert_receipt: sind.receipt,
+                        detail: format!("verified by {} ({})", sind.method, sind.witness.unwrap_or_default()),
+                        fix_hints: vec![],
+                    };
+                }
                 let an = prove_interval_inequality(conj, 512);
                 if an.proved {
                     return TacticOutcome {
@@ -521,6 +543,17 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
                     lean4_tactic_script: "by field_simp; linarith".into(),
                     cert_receipt: fs.receipt,
                     detail: format!("verified by {} ({})", fs.method, fs.witness.unwrap_or_default()),
+                    fix_hints: vec![],
+                };
+            }
+            let lg = prove_log_algebraic(conj);
+            if lg.proved {
+                return TacticOutcome {
+                    proved: true,
+                    tactic_used: TacticKind::FieldSimp,
+                    lean4_tactic_script: "by simp [Real.log_mul, Real.log_div, Real.log_pow]; field_simp".into(),
+                    cert_receipt: lg.receipt,
+                    detail: format!("verified by {} ({})", lg.method, lg.witness.unwrap_or_default()),
                     fix_hints: vec![],
                 };
             }

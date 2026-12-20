@@ -349,7 +349,7 @@ impl MathExpr {
             }
             MathExpr::Floor(a) => a.eval_f64(env)?.floor(),
             MathExpr::ProdRange { var, lo, hi, body } => {
-                if *hi < *lo || (hi - lo) > 128 {
+                if *hi < *lo || (hi - lo) > 2048 {
                     return None;
                 }
                 let mut sub = env.clone();
@@ -379,7 +379,7 @@ impl MathExpr {
             MathExpr::Sin(a) => a.eval_f64(env)?.sin(),
             MathExpr::Cos(a) => a.eval_f64(env)?.cos(),
             MathExpr::SumRange { var, lo, hi, body } => {
-                if *hi < *lo || (hi - lo) > 1024 {
+                if *hi < *lo || (hi - lo) > 2048 {
                     return None;
                 }
                 let mut sub = env.clone();
@@ -499,7 +499,7 @@ impl MathExpr {
                 Some(BigRat::from_i64(num.div_euclid(den) as i64))
             }
             MathExpr::ProdRange { var, lo, hi, body } => {
-                if *hi < *lo || (hi - lo) > 64 {
+                if *hi < *lo || (hi - lo) > 2048 {
                     return None;
                 }
                 let mut sub = env.clone();
@@ -511,7 +511,7 @@ impl MathExpr {
                 Some(acc)
             }
             MathExpr::SumRange { var, lo, hi, body } => {
-                if *hi < *lo || (hi - lo) > 1024 {
+                if *hi < *lo || (hi - lo) > 2048 {
                     return None;
                 }
                 let mut sub = env.clone();
