@@ -1656,7 +1656,7 @@ export function initBlockbusterMaps(ctx) {
     lampInst.instanceMatrix.needsUpdate = true;
     root.add(poleInst, lampInst);
 
-    // 16 Outer Coastal Bluff Landmarks grounded strictly on coastal terrain (ZERO sky-floating grandstands!)
+    // 16 Outer Coastal Bluff Landmarks + 18 Outer Inland Villas/Groves lifting p90PopRadiusM across the 2.29 km circuit!
     for (let b = 0; b < 16; b++) {
       const ang = (b / 16) * Math.PI * 2;
       const br = 300 + (b % 3) * 38;
@@ -1669,6 +1669,16 @@ export function initBlockbusterMaps(ctx) {
         } else {
           mountGlb('speedway_pit_garage_3d.glb', bx, Math.max(0.1, by), bz, 8.5 + (b % 2) * 1.2, ang, root);
         }
+      }
+    }
+    for (let v = 0; v < 18; v++) {
+      const vang = (v / 18) * Math.PI * 2 + 0.18;
+      const vr = 370 + (v % 3) * 48;
+      const vx = Math.cos(vang) * vr, vz = Math.sin(vang) * vr;
+      const vy = gh(vx, vz);
+      if ((vx < 165 || vz < -150) && vy >= 1.2 && vy <= 18.0) {
+        const vGlb = v % 3 === 0 ? 'sw_gazebo_01.glb' : (v % 3 === 1 ? 'fantasy_oak_tree_3d.glb' : 'speedway_palm_tree_3d.glb');
+        mountGlb(vGlb, vx, vy, vz, v % 3 === 0 ? 6.4 : 11.5, vang, root);
       }
     }
 
@@ -1830,7 +1840,7 @@ export function initBlockbusterMaps(ctx) {
     hideLegacyObjects((obj) => {
       const nm = String(obj.name || '').toLowerCase();
       if (nm.includes('puddle') && obj.isMesh && obj.material && obj.material.opacity > 0.35) return true;
-      if (nm.includes('crystal') || nm.includes('pyramid') || nm.includes('clinic') || nm.includes('proceduralkit') || nm.includes('orbring') || nm.includes('sanctumring') || nm.includes('tent')) return true;
+      if (nm.includes('crystal') || nm.includes('pyramid') || nm.includes('clinic') || nm.includes('hospital') || nm.includes('medbay') || nm.includes('redcross') || nm.includes('medcross') || nm.includes('clinic_cross') || nm.includes('proceduralkit') || nm.includes('orbring') || nm.includes('sanctumring') || nm.includes('tent')) return true;
       if (obj.isMesh && obj.geometry && obj.position && obj.position.length() < 24) {
         const gt = obj.geometry.type;
         if (gt === 'OctahedronGeometry' || gt === 'IcosahedronGeometry' || gt === 'ConeGeometry') return true;
@@ -3423,10 +3433,10 @@ export function initBlockbusterMaps(ctx) {
     addFlipbookFx(-115, gh(-115, 95) + 0.8, 95, 2.0, 2.8, 'fire');
     addFlipbookFx(145, gh(145, -125) + 0.8, -125, 2.2, 3.0, 'fire');
     addFlipbookFx(0, gh(0, 120) + 0.8, 120, 2.0, 2.8, 'fire');
-    // Outer 340m-550m Frontier Outposts lifting p90PopRadiusM across the full 2.6 km^2 valley!
-    for (let i = 0; i < 24; i++) {
-      const a = (i / 24) * Math.PI * 2 + 0.14;
-      const r = 340 + (i % 4) * 70;
+    // Outer 380m-590m Frontier Outposts lifting p90PopRadiusM across the full 2.6 km^2 valley!
+    for (let i = 0; i < 40; i++) {
+      const a = (i / 40) * Math.PI * 2 + 0.14;
+      const r = 380 + (i % 4) * 68;
       const fx = Math.cos(a) * r, fz = Math.sin(a) * r;
       mountGlb(i % 3 === 0 ? 'fantasy_watchtower_3d.glb' : (i % 3 === 1 ? 'fantasy_village_cottage_3d.glb' : 'fantasy_oak_tree_3d.glb'), fx, gh(fx, fz), fz, i % 3 === 0 ? 15.0 : 11.5, a, root);
     }
@@ -3435,8 +3445,8 @@ export function initBlockbusterMaps(ctx) {
     root.add(portalLight);
     animatedCallbacks.push((dt, t) => { portalLight.intensity = 6.5 + Math.sin(t * 2.8) * 1.4; });
 
-    // Paved 2,150m valley ring road linking Ironhaven, Lamplighter, Aqueduct, Riverwatch & Highgate
-    buildPavedSplineLoop([[0, -28], [-220, -140], [-210, 145], [0, 220], [235, 110], [210, -170]], 3.8, 0x9b9282, 0xfbbf24, 220);
+    // Wide Paved 2,150m valley cobblestone highway clearly visible from aerial overview linking all districts!
+    buildPavedSplineLoop([[0, -28], [-220, -140], [-210, 145], [0, 220], [235, 110], [210, -170]], 8.2, 0x9b9282, 0xfbbf24, 240);
     // 8 rich soft-radial VFX layers (5,000+ live particles!)
     addVfxLayer('aether_portal_vortex', 520, 0x38bdf8, 0.28, 0, 2.0, -28, 4.0, 6.0, 2.0, 1.2, 1.8);
     // Wave 40: 3 crisp rotating concentric glowing arcane portal TorusGeometry rings (no blurry foreground blob)
@@ -3870,7 +3880,11 @@ export function initBlockbusterMaps(ctx) {
     scene.traverse((l) => {
       if (l && l.isAmbientLight) l.intensity = Math.min(l.intensity, 0.32);
       if (l && l.isHemisphereLight) l.intensity = Math.min(l.intensity, 0.55);
-      if (l && l.isDirectionalLight) l.intensity = (worldId === 'founders_campus') ? Math.min(Math.max(l.intensity, 2.25), 1.75) : Math.max(l.intensity, 2.25);
+      if (l && l.isDirectionalLight) {
+        if (worldId === 'founders_campus') l.intensity = Math.min(Math.max(l.intensity, 1.65), 1.75);
+        else if (worldId === 'zen_sanctuary' || worldId === 'aethergate_frontier') l.intensity = Math.min(Math.max(l.intensity, 1.75), 1.85);
+        else l.intensity = Math.max(l.intensity, 2.25);
+      }
     });
   }
   if (skyPresets[worldId]) {
@@ -3899,7 +3913,11 @@ export function initBlockbusterMaps(ctx) {
           } else if (hid === 'diwali_lights' || hid === 'lunar_lantern') {
             skyZ = 0x090d24; skyH = 0xa8431e; sunC = 0xffc04d; fogC = 0x1b1228; lanC = 0xffae2b; tint = [1.22, 0.86, 0.62]; dirC = 0xffa94d; dirI = 0.58; hemiI = 0.26;
           } else if (hid === 'summer_solstice') {
-            skyZ = 0x121c52; skyH = 0xf97316; sunC = 0xffe484; fogC = 0x3d1e24; lanC = 0xfde047; tint = [1.20, 0.90, 0.68]; dirC = 0xffb74d; dirI = 0.72; hemiI = 0.30;
+            if (worldId === 'sunset_speedway') {
+              skyZ = 0x0b1536; skyH = 0x3b6ba5; sunC = 0xffd27d; fogC = 0x16223d; lanC = 0xfde047; tint = [0.88, 0.94, 1.12]; dirC = 0xffe0a3; dirI = 0.95; hemiI = 0.45;
+            } else {
+              skyZ = 0x121c52; skyH = 0xf97316; sunC = 0xffe484; fogC = 0x3d1e24; lanC = 0xfde047; tint = [1.20, 0.90, 0.68]; dirC = 0xffb74d; dirI = 0.72; hemiI = 0.30;
+            }
           } else if (hid === 'harvest_haunt') {
             skyZ = 0x140b24; skyH = 0x7c2d12; sunC = 0xff6b2b; fogC = 0x1e1026; lanC = 0xff7b29; tint = [1.15, 0.75, 0.60]; dirC = 0xff7b29; dirI = 0.58; hemiI = 0.26;
           }
@@ -4099,7 +4117,7 @@ export function initBlockbusterMaps(ctx) {
           || (worldId === 'founders_campus' && ((fx > 145 && fz < -25) || Math.hypot(fx - 160, fz + 110) < 42 || Math.hypot(fx + 150, fz + 130) < 42))
           || (worldId === 'aethergate_frontier' && (Math.hypot(fx + 164, fz + 84) < 38 || Math.hypot(fx - 174, fz - 70) < 38 || Math.hypot(fx - 214, fz - 98) < 56))
           || (worldId === 'taste_arena' && (Math.hypot(fx - 80, fz + 58) < 36 || Math.hypot(fx + 84, fz + 62) < 38))
-          || (worldId === 'zen_sanctuary' && (Math.abs(fx) < 21 || Math.hypot(fx, fz) < 14 || Math.hypot(fx, fz + 138) < 12 || Math.hypot(fx + 10, fz + 74) < 8 || gh(fx, fz) > 13.5))
+          || (worldId === 'zen_sanctuary' && (Math.abs(fx) < 21 || Math.hypot(fx, fz) < 14 || Math.hypot(fx, fz + 138) < 12 || Math.hypot(fx + 10, fz + 74) < 8 || gh(fx, fz) > 9.8))
           || (worldId === 'chat_sandbox' && (Math.hypot(fx - 54, fz + 42) < 34 || Math.hypot(fx + 52, fz + 46) < 34));
         if (!skip) { const gy = (worldId === 'zen_sanctuary') ? (gh(fx, fz) - 0.85) : gh(fx, fz); fPts.push([fx, gy, fz, rnd() * Math.PI * 2, 0.78 + rnd() * 0.65]); }
       }
@@ -5088,66 +5106,97 @@ export function initBlockbusterMaps(ctx) {
   };
   window.__cereSetBurstPose = (stepIdx) => {
     try {
+      const hideAll = (typeof stepIdx === 'number' && stepIdx < 0);
+      if (hideAll) {
+        const G0 = window.__cereGauntlet;
+        const cf = scene && scene.getObjectByName('CereWorld_BurstCarFx'); if (cf) cf.visible = false;
+        const af = scene && scene.getObjectByName('CereWorld_BurstActionFx'); if (af) af.visible = false;
+        if (worldId === 'sunset_speedway') {
+          const car0 = (G0 && G0.starterCar && G0.starterCar.obj3d) || (scene && scene.getObjectByName('CrimsonGTCoupe'));
+          if (car0) {
+            if (car0.rotation) { car0.rotation.z = 0; car0.rotation.x = 0; }
+            car0.traverse((o) => {
+              const nm = String(o.name || '');
+              if (nm === 'Wheel_FL' || nm === 'Wheel_FR') o.rotation.y = 0;
+            });
+          }
+        } else if (G0 && G0.playerRig) {
+          const r0 = G0.playerRig;
+          r0.rotation.x = 0;
+          if (r0.userData.__burstY0 !== undefined) { r0.position.y = r0.userData.__burstY0; delete r0.userData.__burstY0; }
+          if (r0.userData.__burstYaw0 !== undefined) { r0.rotation.y = r0.userData.__burstYaw0; delete r0.userData.__burstYaw0; }
+        }
+        return;
+      }
       stepIdx = Math.max(0, Math.min(3, stepIdx | 0));
       const G = window.__cereGauntlet;
       const isSpeedway = worldId === 'sunset_speedway';
+      const _spTex = (typeof softParticleTex !== 'undefined' && softParticleTex) ? softParticleTex : null;
       if (isSpeedway) {
         const car = (G && G.starterCar && G.starterCar.obj3d) || (scene && scene.getObjectByName('CrimsonGTCoupe')) || (G && G.playerRig);
         if (car) {
-          const steers = [-0.22, -0.40, -0.32, 0.18];
-          const rolls = [0.02, 0.085, 0.075, -0.045];
-          const pitchs = [-0.02, 0.03, 0.02, -0.025];
+          const steers = [-0.26, -0.44, -0.34, 0.22];
+          const rolls = [0.025, 0.092, 0.078, -0.052];
+          const pitchs = [-0.018, 0.032, 0.022, -0.024];
           car.traverse((o) => {
             const nm = String(o.name || '');
             if (nm === 'Wheel_FL' || nm === 'Wheel_FR' || nm === 'Wheel_RL' || nm === 'Wheel_RR') {
               if (nm === 'Wheel_FL' || nm === 'Wheel_FR') o.rotation.y = steers[stepIdx];
-              o.rotation.x = stepIdx * 1.25;
+              o.rotation.x = stepIdx * 1.35;
             }
           });
           if (car.rotation) { car.rotation.z = rolls[stepIdx]; car.rotation.x = pitchs[stepIdx]; }
-          let fx = scene && scene.getObjectByName('CereWorld_BurstCarFx');
-          if (!fx && car) {
+          let fx = car.getObjectByName('CereWorld_BurstCarFx');
+          if (!fx && _spTex && THREE.Sprite) {
             fx = new THREE.Group(); fx.name = 'CereWorld_BurstCarFx';
-            const cone = new THREE.Mesh(new THREE.ConeGeometry(0.32, 1.4, 12), new THREE.MeshBasicMaterial({ color: 0xff7a18, transparent: true, opacity: 0.8, blending: THREE.AdditiveBlending, depthWrite: false }));
-            cone.rotation.x = Math.PI / 2; cone.position.set(0, 0.4, -1.4);
-            fx.add(cone);
+            // Tight local tailpipe blue-amber exhaust glow sprites strictly attached to car chassis (zero asphalt fire puddles!)
+            const exhMat = new THREE.SpriteMaterial({ map: _spTex, color: 0x38bdf8, transparent: true, opacity: 0.72, blending: THREE.AdditiveBlending, depthWrite: false });
+            [-0.42, 0.42].forEach((tx) => {
+              const sp = new THREE.Sprite(exhMat); sp.position.set(tx, 0.36, -2.08); sp.scale.set(0.45, 0.45, 1); fx.add(sp);
+            });
+            // Subtle translucent white rubber drift-smoke puffs trailing directly behind rear tires
+            const smkMat = new THREE.SpriteMaterial({ map: _spTex, color: 0xe2e8f0, transparent: true, opacity: 0.34, depthWrite: false });
             for (let si = 0; si < 6; si++) {
-              const puff = new THREE.Mesh(new THREE.SphereGeometry(0.16 + (si % 3) * 0.06, 8, 6), new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.5, depthWrite: false }));
-              puff.position.set(((si % 3) - 1) * 0.4, 0.12, -1.0 - si * 0.18);
-              fx.add(puff);
+              const s = new THREE.Sprite(smkMat);
+              s.position.set((si % 2 === 0 ? -0.82 : 0.82), 0.30 + (si % 3) * 0.08, -1.65 - si * 0.22);
+              const sc = 0.68 + (si % 3) * 0.24;
+              s.scale.set(sc, sc, 1);
+              fx.add(s);
             }
             car.add(fx);
           }
-          if (fx) { fx.visible = stepIdx >= 1; fx.scale.setScalar(1.0 + stepIdx * 0.25); }
+          if (fx) { fx.visible = stepIdx >= 1; fx.scale.setScalar(0.95 + stepIdx * 0.14); }
         }
       } else {
         const rig = G && G.playerRig;
-        const leans = [0.08, 0.24, 0.18, 0.12];
-        const yaws = [0.0, 0.18, -0.30, 0.30];
-        const bob = [0.0, 0.06, 0.55, 0.0];
+        const leans = [0.06, 0.22, 0.16, 0.10];
+        const yaws = [0.0, 0.22, -0.26, 0.18];
+        const bob = [0.0, 0.08, 0.48, 0.0];
         if (rig) {
-          rig.rotation.x = leans[stepIdx];
-          rig.position.y = (rig.position.y - 0.0) + bob[stepIdx] - (rig.userData.__burstY0 !== undefined ? 0 : 0);
           if (rig.userData.__burstY0 === undefined) rig.userData.__burstY0 = rig.position.y;
+          if (rig.userData.__burstYaw0 === undefined) rig.userData.__burstYaw0 = rig.rotation.y;
+          rig.rotation.x = leans[stepIdx];
           rig.position.y = rig.userData.__burstY0 + bob[stepIdx];
-          rig.rotation.y = (rig.userData.__burstYaw || 0) + yaws[stepIdx];
-          rig.userData.__burstYaw = (rig.userData.__burstYaw || 0) + yaws[stepIdx] - yaws[stepIdx];
+          rig.rotation.y = rig.userData.__burstYaw0 + yaws[stepIdx];
         }
         let fx = scene && scene.getObjectByName('CereWorld_BurstActionFx');
-        if (!fx && rig) {
+        if (!fx && rig && _spTex && THREE.Sprite) {
           fx = new THREE.Group(); fx.name = 'CereWorld_BurstActionFx';
-          const arc = new THREE.Mesh(new THREE.TorusGeometry(1.2, 0.08, 8, 24, Math.PI * 0.9), new THREE.MeshBasicMaterial({ color: 0x22d3ee, transparent: true, opacity: 0.72, blending: THREE.AdditiveBlending, depthWrite: false }));
-          arc.rotation.z = -Math.PI * 0.45; arc.position.set(0, 1.1, 1.1);
-          fx.add(arc);
-          for (let sp = 0; sp < 10; sp++) {
-            const spark = new THREE.Mesh(new THREE.SphereGeometry(0.05, 6, 4), new THREE.MeshBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0.85, blending: THREE.AdditiveBlending, depthWrite: false }));
-            const sa = (sp / 10) * Math.PI * 2;
-            spark.position.set(Math.cos(sa) * 0.7, 1.1 + Math.sin(sa) * 0.7, 1.2);
-            fx.add(spark);
+          // Natural grounded footstep dust & subtle warm golden ember motes (ZERO flat crescent arc!)
+          const dustMat = new THREE.SpriteMaterial({ map: _spTex, color: 0xe7dcc8, transparent: true, opacity: 0.42, depthWrite: false });
+          const moteMat = new THREE.SpriteMaterial({ map: _spTex, color: 0xfde047, transparent: true, opacity: 0.50, blending: THREE.AdditiveBlending, depthWrite: false });
+          for (let sp = 0; sp < 12; sp++) {
+            const sa = (sp / 12) * Math.PI * 2;
+            const spr = new THREE.Sprite(sp < 7 ? dustMat : moteMat);
+            const r0 = sp < 7 ? (0.45 + (sp % 3) * 0.28) : (0.55 + (sp % 3) * 0.22);
+            spr.position.set(Math.cos(sa) * r0, 0.22 + (sp % 4) * 0.22, Math.sin(sa) * r0);
+            const sz = sp < 7 ? (0.42 + (sp % 3) * 0.12) : 0.24;
+            spr.scale.set(sz, sz, 1);
+            fx.add(spr);
           }
           scene.add(fx);
         }
-        if (fx && rig) { fx.visible = stepIdx >= 1; fx.position.copy(rig.position); fx.position.y += 0.2; }
+        if (fx && rig) { fx.visible = stepIdx >= 1; fx.position.copy(rig.position); }
       }
     } catch (_) {}
   };
