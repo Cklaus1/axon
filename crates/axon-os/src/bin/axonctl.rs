@@ -36,6 +36,8 @@ fn usage() {
            provenance <path>\n\
            therm check\n\
            cu read|wc|grep|stat|ls|hash <args...>\n\
+           mem index <dir> [gen_id] | mem query <query> [--clean-only]\n\
+           sched status\n\
            hw probe\n\
            hw plan [--standalone]\n\
            desktop room create <name> [workspace_id] [isolation]\n\
@@ -566,6 +568,28 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
                 "hash" => Ok(("cu.hash".into(), serde_json::json!({ "path": cmd[2] }))),
                 other => Err(format!("unknown cu subcommand `{other}`")),
             }
+        }
+        "mem" => {
+            if cmd.len() < 3 {
+                return Err("usage: mem index <dir> [gen_id] | mem query <query> [--clean-only]".into());
+            }
+            match cmd[1].as_str() {
+                "index" => {
+                    let gen_id: u64 = cmd.get(3).and_then(|s| s.parse().ok()).unwrap_or(0);
+                    Ok(("mem.index_dir".into(), serde_json::json!({ "dir": cmd[2], "gen_id": gen_id })))
+                }
+                "query" => {
+                    let clean_only = cmd.iter().any(|a| a == "--clean-only");
+                    Ok(("mem.query".into(), serde_json::json!({ "query": cmd[2], "clean_only": clean_only })))
+                }
+                other => Err(format!("unknown mem subcommand `{other}`")),
+            }
+        }
+        "sched" => {
+            if cmd.len() < 2 || cmd[1] != "status" {
+                return Err("usage: sched status".into());
+            }
+            Ok(("sched.status".into(), serde_json::json!({})))
         }
         other => Err(format!("unknown command `{other}`")),
     }

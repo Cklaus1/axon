@@ -198,6 +198,8 @@ pub struct AxondState {
     pub focus_mode: crate::human_agency::FocusMode,
     pub provenance: crate::human_agency::ProvenanceIndex,
     pub thermal_override: Option<crate::human_agency::ThermalTelemetry>,
+    pub memory: crate::memory_fabric::SemanticMemoryFabric,
+    pub scheduler: crate::compute_sched::SiliconScheduler,
 }
 
 fn parse_calibration_key(params: &serde_json::Value) -> Result<crate::route::CalibrationKey, String> {
@@ -302,6 +304,12 @@ impl AxondState {
             "cu.stat" => self.rpc_cu_stat(sid, &req.params),
             "cu.ls" => self.rpc_cu_ls(sid, &req.params),
             "cu.hash" => self.rpc_cu_hash(sid, &req.params),
+            "mem.index_dir" => self.rpc_mem_index_dir(sid, &req.params),
+            "mem.query" => self.rpc_mem_query(sid, &req.params),
+            "mem.diff_gens" => self.rpc_mem_diff_gens(sid, &req.params),
+            "sched.submit" => self.rpc_sched_submit(sid, &req.params),
+            "sched.complete" => self.rpc_sched_complete(sid, &req.params),
+            "sched.status" => self.rpc_sched_status(sid),
             "os.doctor" => self.rpc_os_doctor(sid),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
@@ -534,6 +542,59 @@ impl AxondState {
         let path = params.get("path").and_then(|v| v.as_str()).ok_or("cu.hash: missing `path`")?;
         let env = crate::coreutils_rpc::cu_hash(std::path::Path::new(path), Self::parse_cu_taint(params))?;
         serde_json::to_value(&env).map_err(|e| e.to_string())
+    }
+
+    fn rpc_mem_index_dir(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let dir = params.get("dir").or_else(|| params.get("path")).and_then(|v| v.as_str()).ok_or("mem.index_dir: missing `dir`")?;
+        let gen_id = params.get("gen_id").and_then(|v| v.as_u64()).unwrap_or_else(|| self.worlds.current_gen());
+        let world_id = params.get("world_id").and_then(|v| v.as_str()).unwrap_or("gen_root");
+        let merkle = params.get("merkle_sha256").and_then(|v| v.as_str()).unwrap_or("live");
+        let ts_ms = params.get("ts_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+        let rec = self.memory.index_directory(std::path::Path::new(dir), gen_id, world_id, merkle, Self::parse_cu_taint(params), ts_ms)?;
+        serde_json::to_value(&rec).map_err(|e| e.to_string())
+    }
+
+    fn rpc_mem_query(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let q = params.get("query").or_else(|| params.get("q")).and_then(|v| v.as_str()).ok_or("mem.query: missing `query`")?;
+        let max_results = params.get("max_results").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+        let clean_only = params.get("clean_only").and_then(|v| v.as_bool()).unwrap_or(true);
+        let hits = self.memory.query(q, max_results, clean_only);
+        Ok(serde_json::json!({ "query": q, "count": hits.len(), "hits": hits }))
+    }
+
+    fn rpc_mem_diff_gens(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let gen_a = params.get("gen_a").and_then(|v| v.as_u64()).ok_or("mem.diff_gens: missing `gen_a`")?;
+        let gen_b = params.get("gen_b").and_then(|v| v.as_u64()).ok_or("mem.diff_gens: missing `gen_b`")?;
+        let changed = self.memory.diff_gens(gen_a, gen_b);
+        Ok(serde_json::json!({ "gen_a": gen_a, "gen_b": gen_b, "changed_paths": changed }))
+    }
+
+    fn rpc_sched_submit(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let pri_s = params.get("priority").and_then(|v| v.as_str()).unwrap_or("p1");
+        let pri = crate::compute_sched::PriorityClass::parse(pri_s)
+            .ok_or_else(|| format!("invalid priority `{pri_s}`"))?;
+        let kind_s = params.get("kind").and_then(|v| v.as_str()).unwrap_or("interactive_dev");
+        let kind = crate::compute_sched::WorkloadKind::parse(kind_s)
+            .ok_or_else(|| format!("invalid kind `{kind_s}`"))?;
+        let target_gpu = params.get("target_gpu").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+        let label = params.get("label").and_then(|v| v.as_str()).unwrap_or("job");
+        let job = self.scheduler.submit(pri, kind, target_gpu, label)?;
+        serde_json::to_value(&job).map_err(|e| e.to_string())
+    }
+
+    fn rpc_sched_complete(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let job_id = params.get("job_id").and_then(|v| v.as_str()).ok_or("sched.complete: missing `job_id`")?;
+        Ok(serde_json::json!({ "job_id": job_id, "completed": self.scheduler.complete(job_id) }))
+    }
+
+    fn rpc_sched_status(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        serde_json::to_value(&self.scheduler.status()).map_err(|e| e.to_string())
     }
 
     /// `os.doctor` — Wave E5 (Option D): Live read-only 15-subsystem AI-native OS compliance scorecard.
@@ -1798,6 +1859,8 @@ impl AxondState {
             focus_mode: crate::human_agency::FocusMode::CoPilot,
             provenance: crate::human_agency::ProvenanceIndex::new(),
             thermal_override: None,
+            memory: crate::memory_fabric::SemanticMemoryFabric::new(),
+            scheduler: crate::compute_sched::SiliconScheduler::new(),
         })
     }
 
@@ -2686,6 +2749,8 @@ mod tests {
             focus_mode: crate::human_agency::FocusMode::CoPilot,
             provenance: crate::human_agency::ProvenanceIndex::new(),
             thermal_override: None,
+            memory: crate::memory_fabric::SemanticMemoryFabric::new(),
+            scheduler: crate::compute_sched::SiliconScheduler::new(),
         }
     }
 
@@ -2749,6 +2814,35 @@ mod tests {
 
         let r_slice = state.dispatch(&sid, &req(6, "cu.read_slice", serde_json::json!({"path": f.to_string_lossy(), "max_bytes": 10})), 1);
         assert!(r_slice.ok && r_slice.result.as_ref().unwrap()["truncated"] == true);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_f4_axond_mem_and_sched_rpcs() {
+        let tmp = std::env::temp_dir().join(format!("axon-f4-rpc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("sched.ax"), "fn preempt_p3_on_p0() { ok }").unwrap();
+        std::fs::write(tmp.join(".env"), "API_KEY=secret123").unwrap();
+
+        let mut state = build_state(&tmp);
+        let sid = state.session_for_peer_uid(1000);
+
+        let r_idx = state.dispatch(&sid, &req(1, "mem.index_dir", serde_json::json!({"dir": tmp.to_string_lossy(), "gen_id": 1})), 1);
+        assert!(r_idx.ok && r_idx.result.as_ref().unwrap()["skipped_privacy"] == 1);
+        let r_q = state.dispatch(&sid, &req(2, "mem.query", serde_json::json!({"query": "preempt_p3_on_p0", "clean_only": true})), 1);
+        assert!(r_q.ok && r_q.result.as_ref().unwrap()["count"] == 1);
+
+        let r_bad = state.dispatch(&sid, &req(3, "sched.submit", serde_json::json!({"priority":"p3","kind":"rsi","target_gpu":1,"label":"bad"})), 1);
+        assert!(!r_bad.ok && r_bad.error.as_deref().unwrap_or("").contains("GpuIsolationDenied"));
+
+        let r_p3 = state.dispatch(&sid, &req(4, "sched.submit", serde_json::json!({"priority":"p3","kind":"rsi","target_gpu":0,"label":"bg"})), 1);
+        assert!(r_p3.ok);
+        let r_p0 = state.dispatch(&sid, &req(5, "sched.submit", serde_json::json!({"priority":"p0","kind":"dev","target_gpu":0,"label":"ui"})), 1);
+        assert!(r_p0.ok);
+        let r_st = state.dispatch(&sid, &req(6, "sched.status", serde_json::json!({})), 1);
+        assert!(r_st.ok && r_st.result.as_ref().unwrap()["preempted_total"] == 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
