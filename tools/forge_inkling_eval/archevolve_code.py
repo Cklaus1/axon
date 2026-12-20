@@ -1198,6 +1198,37 @@ class CandidateOperator(TokenMixerContract):
     def kv_bytes_per_token(self) -> int:
         return self.hd * 4
 
+    def _cache_key(self, T, device, dtype):
+        return (T, device.type, device.index or 0, dtype)
+
+    def _rope_tables(self, T, device, dtype):
+        key = self._cache_key(T, device, dtype)
+        if getattr(self, "_rope_cache_key", None) != key:
+            half_r = self.rope_dim // 2
+            pos = torch.arange(T, device=device, dtype=dtype)
+            inv_freq = 1.0 / (500000.0 ** (torch.arange(0, half_r, device=device, dtype=dtype) / max(1, half_r)))
+            freqs = torch.outer(pos, inv_freq)
+            self._rope_cache_key = key
+            self._rope_cos = torch.cos(freqs).view(1, 1, T, half_r)
+            self._rope_sin = torch.sin(freqs).view(1, 1, T, half_r)
+        return self._rope_cos, self._rope_sin
+
+    def _unified_mask(self, T, device):
+        key = self._cache_key(T, device, torch.float32)
+        if getattr(self, "_mask_cache_key", None) != key:
+            idx = torch.arange(T, device=device)
+            dist = idx.unsqueeze(1) - idx.unsqueeze(0)
+            causal = dist >= 0
+            swa = causal & (dist < self.local_window)
+            # [1, n_q, T, T]: first n_local heads use SWA mask, remaining n_global use causal
+            swa_m = swa.unsqueeze(0).unsqueeze(0).expand(1, self.n_q, T, T).clone()
+            causal_m = causal.unsqueeze(0).unsqueeze(0).expand(1, self.n_q, T, T).clone()
+            mask = swa_m
+            mask[:, self.n_local :] = causal_m[:, self.n_local :]
+            self._mask_cache_key = key
+            self._mask_cache = mask
+        return self._mask_cache
+
     def forward(self, x):
         B, T, D = x.shape
         h = self.norm(x)
@@ -1205,47 +1236,43 @@ class CandidateOperator(TokenMixerContract):
         k = self.k_proj(h).view(B, T, 1, self.hd).transpose(1, 2)
         v = self.v_proj(h).view(B, T, 1, self.hd).transpose(1, 2)
 
+        half_r = self.rope_dim // 2
+        cos, sin = self._rope_tables(T, x.device, h.dtype)
+
         q_loc = q[:, : self.n_local]
         q_glob = q[:, self.n_local :]
-
-        # Apply RoPE (theta=500000) to local SWA heads only; global heads stay NoPE
-        half_r = self.rope_dim // 2
-        pos = torch.arange(T, device=x.device, dtype=h.dtype)
-        inv_freq = 1.0 / (500000.0 ** (torch.arange(0, half_r, device=x.device, dtype=h.dtype) / max(1, half_r)))
-        freqs = torch.outer(pos, inv_freq)
-        cos = torch.cos(freqs).view(1, 1, T, half_r)
-        sin = torch.sin(freqs).view(1, 1, T, half_r)
-
         ql1 = q_loc[..., :half_r]
         ql2 = q_loc[..., half_r : self.rope_dim]
         q_loc_rot = torch.cat([ql1 * cos - ql2 * sin, ql1 * sin + ql2 * cos, q_loc[..., self.rope_dim :]], dim=-1)
-
         kl1 = k[..., :half_r]
         kl2 = k[..., half_r : self.rope_dim]
         k_loc_rot = torch.cat([kl1 * cos - kl2 * sin, kl1 * sin + kl2 * cos, k[..., self.rope_dim :]], dim=-1)
 
-        # QK normalization + learnable qk_scale (Muse-Glimmer qk_scale_factor=3.87) + logit softcap=20.0
         q_loc_n = F.normalize(q_loc_rot, dim=-1, eps=1e-6)
         k_loc_n = F.normalize(k_loc_rot, dim=-1, eps=1e-6)
         q_glob_n = F.normalize(q_glob, dim=-1, eps=1e-6)
         k_glob_n = F.normalize(k, dim=-1, eps=1e-6)
 
-        idx = torch.arange(T, device=x.device)
-        dist = idx.unsqueeze(1) - idx.unsqueeze(0)
-        causal_mask = dist >= 0
-        swa_mask = causal_mask & (dist < self.local_window)
+        # Broadcast k and v to [B, n_q, T, hd] by repeating over heads
+        k_all = k_glob_n.expand(B, self.n_q, T, self.hd).contiguous()
+        v_all = v.expand(B, self.n_q, T, self.hd).contiguous()
 
-        s_loc = torch.matmul(q_loc_n, k_loc_n.transpose(-2, -1)) * self.qk_scale
-        s_loc = 20.0 * torch.tanh(s_loc / 20.0)
-        s_loc = s_loc.masked_fill(~swa_mask.unsqueeze(0).unsqueeze(0), -1e4)
-        out_loc = torch.matmul(torch.softmax(s_loc, dim=-1), v)
+        # RoPE-rotate the first n_local heads of k and q in-place on the broadcast tensors
+        k_loc_rot_full = k_all.clone()
+        k_loc_rot_full[:, : self.n_local, :, :half_r] = k_loc_n[..., :half_r]
+        k_loc_rot_full[:, : self.n_local, :, half_r : self.rope_dim] = k_loc_n[..., half_r : self.rope_dim]
+        k_all = k_loc_rot_full
 
-        s_glob = torch.matmul(q_glob_n, k_glob_n.transpose(-2, -1)) * self.qk_scale
-        s_glob = 20.0 * torch.tanh(s_glob / 20.0)
-        s_glob = s_glob.masked_fill(~causal_mask.unsqueeze(0).unsqueeze(0), -1e4)
-        out_glob = torch.matmul(torch.softmax(s_glob, dim=-1), v)
+        q_all = torch.cat([q_loc_n, q_glob_n], dim=1)
 
-        merged = torch.cat([out_loc, out_glob], dim=1).transpose(1, 2).contiguous().view(B, T, self.n_q * self.hd)
+        mask = self._unified_mask(T, x.device)
+
+        scores = torch.matmul(q_all, k_all.transpose(-2, -1)) * self.qk_scale
+        scores = 20.0 * torch.tanh(scores / 20.0)
+        scores = scores.masked_fill(~mask, -1e4)
+        out = torch.matmul(torch.softmax(scores, dim=-1), v_all)
+
+        merged = out.transpose(1, 2).contiguous().view(B, T, self.n_q * self.hd)
         gated = merged * torch.sigmoid(self.attn_gate(h))
         return x + self.out_mult * self.o_proj(gated)
 ''',
