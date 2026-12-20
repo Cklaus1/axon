@@ -1,0 +1,175 @@
+// os/coreutils/axon_diff.ax — Zero-glibc verified Axon OS `diff` (`diff [-q] <file1> <file2>`).
+// Exits 0 if identical, 1 if different (emitting unified-style `-`/`+`/` ` lines), 2 on error.
+
+@[verified]
+@[never_panics]
+fn read_all_fd(fd: i64, dst: i64, cap: i64) -> i64 {
+    let mut total = 0
+    while total < cap {
+        let mut want = 65536
+        if cap - total < want {
+            want = cap - total
+        }
+        let n = sys_read_buf(fd, dst + total, want)
+        if n <= 0 {
+            break
+        }
+        total += n
+    }
+    total
+}
+
+@[verified]
+@[never_panics]
+fn index_lines(data: i64, len: i64, offs: i64, lens: i64, max_lines: i64) -> i64 {
+    let mut n = 0
+    let mut pos = 0
+    let mut start = 0
+    while pos < len {
+        if sys_mem_get_u8(data, pos) == 10 {
+            if n < max_lines {
+                sys_mem_set_i64(offs, n, start)
+                sys_mem_set_i64(lens, n, pos - start)
+                n += 1
+            }
+            start = pos + 1
+        }
+        pos += 1
+    }
+    if start < len && n < max_lines {
+        sys_mem_set_i64(offs, n, start)
+        sys_mem_set_i64(lens, n, len - start)
+        n += 1
+    }
+    n
+}
+
+@[verified]
+@[never_panics]
+fn lines_eq(d1: i64, o1: i64, l1: i64, d2: i64, o2: i64, l2: i64) -> i64 {
+    if l1 != l2 {
+        return 0
+    }
+    let mut k = 0
+    while k < l1 {
+        if sys_mem_get_u8(d1, o1 + k) != sys_mem_get_u8(d2, o2 + k) {
+            return 0
+        }
+        k += 1
+    }
+    1
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    let mut brief = 0
+    let mut a1 = 1
+    if argc >= 2 {
+        let b0 = sys_argv_byte(argv, 1, 0)
+        let b1 = sys_argv_byte(argv, 1, 1)
+        let b2 = sys_argv_byte(argv, 1, 2)
+        if b0 == 45 && b1 == 113 && b2 == 0 {
+            brief = 1
+            a1 = 2
+        }
+    }
+    if argc < a1 + 2 {
+        sys_write_str(2, "usage: axon-diff [-q] <file1> <file2>\n")
+        return 2
+    }
+
+    let fd1 = sys_open_argv_ro(argv, a1)
+    let fd2 = sys_open_argv_ro(argv, a1 + 1)
+    if fd1 < 0 || fd2 < 0 {
+        if fd1 >= 0 { sys_close(fd1) }
+        if fd2 >= 0 { sys_close(fd2) }
+        sys_write_str(2, "axon-diff: open failed\n")
+        return 2
+    }
+
+    let arena_sz = 16777216
+    let arena = sys_mmap_anon(arena_sz)
+    if arena <= 0 {
+        sys_close(fd1)
+        sys_close(fd2)
+        return 2
+    }
+    let d1 = arena
+    let d2 = arena + 4194304
+    let o1 = arena + 8388608
+    let l1 = arena + 10485760
+    let o2 = arena + 12582912
+    let l2 = arena + 14680064
+
+    let sz1 = read_all_fd(fd1, d1, 4194304)
+    let sz2 = read_all_fd(fd2, d2, 4194304)
+    sys_close(fd1)
+    sys_close(fd2)
+
+    // Fast byte-for-byte equality check.
+    let mut same = 0
+    if sz1 == sz2 {
+        same = 1
+        let mut k = 0
+        while k < sz1 {
+            if sys_mem_get_u8(d1, k) != sys_mem_get_u8(d2, k) {
+                same = 0
+                break
+            }
+            k += 1
+        }
+    }
+    if same == 1 {
+        sys_munmap(arena, arena_sz)
+        return 0
+    }
+    if brief == 1 {
+        sys_write_str(1, "Files differ\n")
+        sys_munmap(arena, arena_sz)
+        return 1
+    }
+
+    let n1 = index_lines(d1, sz1, o1, l1, 200000)
+    let n2 = index_lines(d2, sz2, o2, l2, 200000)
+    let mut maxn = n1
+    if n2 > maxn {
+        maxn = n2
+    }
+    let mut i = 0
+    while i < maxn {
+        if i < n1 && i < n2 {
+            let p1 = sys_mem_get_i64(o1, i)
+            let len1 = sys_mem_get_i64(l1, i)
+            let p2 = sys_mem_get_i64(o2, i)
+            let len2 = sys_mem_get_i64(l2, i)
+            if lines_eq(d1, p1, len1, d2, p2, len2) == 1 {
+                sys_write_byte(32)
+                if len1 > 0 { sys_write_buf(1, d1 + p1, len1) }
+                sys_write_byte(10)
+            } else {
+                sys_write_byte(45)
+                if len1 > 0 { sys_write_buf(1, d1 + p1, len1) }
+                sys_write_byte(10)
+                sys_write_byte(43)
+                if len2 > 0 { sys_write_buf(1, d2 + p2, len2) }
+                sys_write_byte(10)
+            }
+        } else if i < n1 {
+            let p1 = sys_mem_get_i64(o1, i)
+            let len1 = sys_mem_get_i64(l1, i)
+            sys_write_byte(45)
+            if len1 > 0 { sys_write_buf(1, d1 + p1, len1) }
+            sys_write_byte(10)
+        } else {
+            let p2 = sys_mem_get_i64(o2, i)
+            let len2 = sys_mem_get_i64(l2, i)
+            sys_write_byte(43)
+            if len2 > 0 { sys_write_buf(1, d2 + p2, len2) }
+            sys_write_byte(10)
+        }
+        i += 1
+    }
+    sys_munmap(arena, arena_sz)
+    1
+}

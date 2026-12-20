@@ -1,0 +1,98 @@
+// os/coreutils/axon_patch.ax — Zero-glibc verified Axon OS `patch` (`patch <target_file>`).
+// Applies `-`/`+`/` ` unified diff stream from stdin directly into `<target_file>`.
+
+@[verified]
+@[never_panics]
+fn is_header(buf: i64, start: i64, len: i64) -> i64 {
+    if len >= 3 {
+        let b0 = sys_mem_get_u8(buf, start)
+        let b1 = sys_mem_get_u8(buf, start + 1)
+        let b2 = sys_mem_get_u8(buf, start + 2)
+        if b0 == 45 && b1 == 45 && b2 == 45 { return 1 }
+        if b0 == 43 && b1 == 43 && b2 == 43 { return 1 }
+    }
+    if len >= 2 {
+        let b0 = sys_mem_get_u8(buf, start)
+        let b1 = sys_mem_get_u8(buf, start + 1)
+        if b0 == 64 && b1 == 64 { return 1 }
+    }
+    0
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 2 {
+        sys_write_str(2, "usage: axon-patch <target_file>\n")
+        return 2
+    }
+    let arena_sz = 8388608
+    let arena = sys_mmap_anon(arena_sz)
+    if arena <= 0 {
+        return 1
+    }
+    let in_buf = arena
+    let out_buf = arena + 4194304
+    let max_in = 4194304
+
+    let mut total = 0
+    while total < max_in {
+        let mut want = 65536
+        if max_in - total < want {
+            want = max_in - total
+        }
+        let n = sys_read_buf(0, in_buf + total, want)
+        if n <= 0 {
+            break
+        }
+        total += n
+    }
+
+    let mut out_len = 0
+    let mut pos = 0
+    while pos < total {
+        let start = pos
+        while pos < total && sys_mem_get_u8(in_buf, pos) != 10 {
+            pos += 1
+        }
+        let line_len = pos - start
+        if pos < total && sys_mem_get_u8(in_buf, pos) == 10 {
+            pos += 1
+        }
+        if line_len > 0 && is_header(in_buf, start, line_len) == 0 {
+            let tag = sys_mem_get_u8(in_buf, start)
+            if tag == 32 || tag == 43 {
+                let mut k = 1
+                while k < line_len && out_len < 4194300 {
+                    sys_mem_set_u8(out_buf, out_len, sys_mem_get_u8(in_buf, start + k))
+                    out_len += 1
+                    k += 1
+                }
+                if out_len < 4194300 {
+                    sys_mem_set_u8(out_buf, out_len, 10)
+                    out_len += 1
+                }
+            }
+        }
+    }
+
+    let wfd = sys_open_argv_create(argv, 1, 420)
+    if wfd < 0 {
+        sys_write_str(2, "axon-patch: cannot open target\n")
+        sys_munmap(arena, arena_sz)
+        return 1
+    }
+    let mut sent = 0
+    while sent < out_len {
+        let w = sys_write_buf(wfd, out_buf + sent, out_len - sent)
+        if w <= 0 {
+            sys_close(wfd)
+            sys_munmap(arena, arena_sz)
+            return 1
+        }
+        sent += w
+    }
+    sys_close(wfd)
+    sys_munmap(arena, arena_sz)
+    0
+}

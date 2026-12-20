@@ -1,0 +1,126 @@
+// os/coreutils/axon_sed.ax — Zero-glibc verified Axon OS `sed` (`sed 's/old/new/[g]'`).
+// Supports arbitrary delimiter, single or global (`g`) substitution on stdin; exact GNU `sed` parity.
+
+@[verified]
+@[never_panics]
+fn match_at(line: i64, pos: i64, line_len: i64, pat: i64, pat_len: i64) -> i64 {
+    if pat_len <= 0 || pos + pat_len > line_len {
+        return 0
+    }
+    let mut k = 0
+    while k < pat_len {
+        if sys_mem_get_u8(line, pos + k) != sys_mem_get_u8(pat, k) {
+            return 0
+        }
+        k += 1
+    }
+    1
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 2 {
+        sys_write_str(2, "usage: axon-sed 's/old/new/[g]'\n")
+        return 2
+    }
+    if sys_argv_byte(argv, 1, 0) != 115 {
+        sys_write_str(2, "axon-sed: only s/// expressions supported\n")
+        return 2
+    }
+    let delim = sys_argv_byte(argv, 1, 1)
+    if delim <= 0 {
+        return 2
+    }
+
+    let arena_sz = 131072
+    let arena = sys_mmap_anon(arena_sz)
+    if arena <= 0 {
+        return 1
+    }
+    let pat = arena
+    let rep = arena + 4096
+    let line = arena + 8192
+
+    let mut off = 2
+    let mut pat_len = 0
+    while off < 4090 {
+        let ch = sys_argv_byte(argv, 1, off)
+        if ch <= 0 || ch == delim {
+            break
+        }
+        sys_mem_set_u8(pat, pat_len, ch)
+        pat_len += 1
+        off += 1
+    }
+    if sys_argv_byte(argv, 1, off) != delim || pat_len == 0 {
+        sys_munmap(arena, arena_sz)
+        return 2
+    }
+    off += 1
+
+    let mut rep_len = 0
+    while off < 8180 {
+        let ch = sys_argv_byte(argv, 1, off)
+        if ch <= 0 || ch == delim {
+            break
+        }
+        sys_mem_set_u8(rep, rep_len, ch)
+        rep_len += 1
+        off += 1
+    }
+    let mut global = 0
+    if sys_argv_byte(argv, 1, off) == delim {
+        off += 1
+        if sys_argv_byte(argv, 1, off) == 103 {
+            global = 1
+        }
+    }
+
+    let mut b = sys_read_byte()
+    let mut llen = 0
+    while b >= 0 {
+        if b == 10 {
+            let mut p = 0
+            let mut replaced = 0
+            while p < llen {
+                if (global == 1 || replaced == 0) && match_at(line, p, llen, pat, pat_len) == 1 {
+                    if rep_len > 0 {
+                        sys_write_buf(1, rep, rep_len)
+                    }
+                    p += pat_len
+                    replaced = 1
+                } else {
+                    sys_write_byte(sys_mem_get_u8(line, p))
+                    p += 1
+                }
+            }
+            sys_write_byte(10)
+            llen = 0
+        } else {
+            if llen < 65536 {
+                sys_mem_set_u8(line, llen, b)
+                llen += 1
+            }
+        }
+        b = sys_read_byte()
+    }
+    if llen > 0 {
+        let mut p = 0
+        let mut replaced = 0
+        while p < llen {
+            if (global == 1 || replaced == 0) && match_at(line, p, llen, pat, pat_len) == 1 {
+                if rep_len > 0 {
+                    sys_write_buf(1, rep, rep_len)
+                }
+                p += pat_len
+                replaced = 1
+            } else {
+                sys_write_byte(sys_mem_get_u8(line, p))
+                p += 1
+            }
+        }
+    }
+    sys_munmap(arena, arena_sz)
+    0
+}

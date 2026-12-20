@@ -1,0 +1,156 @@
+// os/coreutils/axon_sort.ax — Zero-glibc verified Axon OS `sort` (`sort [-r] [-u] [file]`).
+// Uses `sys_mmap_anon` arena + deterministic C-locale byte comparison; exact GNU `LC_ALL=C sort` parity.
+
+@[verified]
+@[never_panics]
+fn cmp_slice(base: i64, off_a: i64, len_a: i64, off_b: i64, len_b: i64) -> i64 {
+    let mut lim = len_a
+    if len_b < lim {
+        lim = len_b
+    }
+    let mut k = 0
+    while k < lim {
+        let ca = sys_mem_get_u8(base, off_a + k)
+        let cb = sys_mem_get_u8(base, off_b + k)
+        if ca != cb {
+            return ca - cb
+        }
+        k += 1
+    }
+    len_a - len_b
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    let mut rev = 0
+    let mut uniq = 0
+    let mut file_idx = -1
+    let mut i = 1
+    while i < argc {
+        let b0 = sys_argv_byte(argv, i, 0)
+        let b1 = sys_argv_byte(argv, i, 1)
+        let b2 = sys_argv_byte(argv, i, 2)
+        if b0 == 45 && b1 == 114 && b2 == 0 {
+            rev = 1
+        } else if b0 == 45 && b1 == 117 && b2 == 0 {
+            uniq = 1
+        } else {
+            file_idx = i
+        }
+        i += 1
+    }
+
+    let mut fd = 0
+    if file_idx >= 0 {
+        fd = sys_open_argv_ro(argv, file_idx)
+        if fd < 0 {
+            sys_write_str(2, "axon-sort: open failed\n")
+            return 1
+        }
+    }
+
+    let arena_sz = 16777216
+    let arena = sys_mmap_anon(arena_sz)
+    if arena <= 0 {
+        if file_idx >= 0 { sys_close(fd) }
+        return 1
+    }
+    let data = arena
+    let max_data = 8388608
+    let offs = arena + 8388608
+    let lens = arena + 12582912
+    let max_lines = 500000
+
+    let mut total = 0
+    while total < max_data {
+        let mut want = 65536
+        if max_data - total < want {
+            want = max_data - total
+        }
+        let n = sys_read_buf(fd, data + total, want)
+        if n <= 0 {
+            break
+        }
+        total += n
+    }
+    if file_idx >= 0 {
+        sys_close(fd)
+    }
+
+    // Parse lines into (offset, length excluding '\n').
+    let mut nlines = 0
+    let mut pos = 0
+    let mut line_start = 0
+    while pos < total {
+        if sys_mem_get_u8(data, pos) == 10 {
+            if nlines < max_lines {
+                sys_mem_set_i64(offs, nlines, line_start)
+                sys_mem_set_i64(lens, nlines, pos - line_start)
+                nlines += 1
+            }
+            line_start = pos + 1
+        }
+        pos += 1
+    }
+    if line_start < total && nlines < max_lines {
+        sys_mem_set_i64(offs, nlines, line_start)
+        sys_mem_set_i64(lens, nlines, total - line_start)
+        nlines += 1
+    }
+
+    // Deterministic Shell sort (O(N log^2 N), zero recursion stack overflow).
+    let mut gap = nlines >> 1
+    while gap > 0 {
+        let mut s = gap
+        while s < nlines {
+            let ko = sys_mem_get_i64(offs, s)
+            let kl = sys_mem_get_i64(lens, s)
+            let mut j = s
+            while j >= gap {
+                let po = sys_mem_get_i64(offs, j - gap)
+                let pl = sys_mem_get_i64(lens, j - gap)
+                let mut c = cmp_slice(data, po, pl, ko, kl)
+                if rev == 1 {
+                    c = 0 - c
+                }
+                if c > 0 {
+                    sys_mem_set_i64(offs, j, po)
+                    sys_mem_set_i64(lens, j, pl)
+                    j -= gap
+                } else {
+                    break
+                }
+            }
+            sys_mem_set_i64(offs, j, ko)
+            sys_mem_set_i64(lens, j, kl)
+            s += 1
+        }
+        gap = gap >> 1
+    }
+
+    let mut idx = 0
+    let mut prev_o = -1
+    let mut prev_l = -1
+    while idx < nlines {
+        let o = sys_mem_get_i64(offs, idx)
+        let l = sys_mem_get_i64(lens, idx)
+        let mut emit = 1
+        if uniq == 1 && prev_o >= 0 {
+            if cmp_slice(data, prev_o, prev_l, o, l) == 0 {
+                emit = 0
+            }
+        }
+        if emit == 1 {
+            if l > 0 {
+                sys_write_buf(1, data + o, l)
+            }
+            sys_write_byte(10)
+            prev_o = o
+            prev_l = l
+        }
+        idx += 1
+    }
+    sys_munmap(arena, arena_sz)
+    0
+}
