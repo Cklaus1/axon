@@ -293,12 +293,27 @@ def run_full_rsi_tick(
     if refresh_leaderboards:
         try:
             import cereworld_leaderboards as _lb
-            if hasattr(_lb, "build_all_leaderboards"):
+            if hasattr(_lb, "build_leaderboards_snapshot"):
+                try:
+                    lres = _lb.build_leaderboards_snapshot(write=True)
+                except TypeError:
+                    lres = _lb.build_leaderboards_snapshot(persist=True)
+                total_boards = lres.get("total_boards")
+                if not isinstance(total_boards, int):
+                    total_boards = len(lres.get("boards") or {})
+                lb_summary = {"refreshed": True, "total_boards": total_boards}
+            elif hasattr(_lb, "build_all_leaderboards"):
                 lres = _lb.build_all_leaderboards(write=True)
-                lb_summary = {"refreshed": True, "total_boards": lres.get("total_boards")}
+                total_boards = lres.get("total_boards")
+                if not isinstance(total_boards, int):
+                    total_boards = len(lres.get("leaderboards") or {})
+                lb_summary = {"refreshed": True, "total_boards": total_boards}
             elif hasattr(_lb, "generate_leaderboards"):
                 lres = _lb.generate_leaderboards(write=True)
-                lb_summary = {"refreshed": True, "total_boards": lres.get("total_boards")}
+                total_boards = lres.get("total_boards")
+                if not isinstance(total_boards, int):
+                    total_boards = len(lres.get("leaderboards") or {})
+                lb_summary = {"refreshed": True, "total_boards": total_boards}
         except Exception as exc:
             lb_summary = {"refreshed": False, "error": str(exc)}
 
