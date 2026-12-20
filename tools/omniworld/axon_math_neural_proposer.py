@@ -38,6 +38,18 @@ DEFAULT_ENDPOINTS = (
 )
 DEFAULT_POLICY_PATH = Path("/var/lib/axon-math/models/math_policy_router.json")
 DEFAULT_AMDB = Path("/var/lib/axon-math/amdb/axon-math.amdb")
+DEFAULT_NEURAL_TRACE = Path("/var/lib/axon-math/receipts/neural_proposer_trace.jsonl")
+
+FROZEN_BASELINES = (
+    "axon_tools_perf_baseline.json",
+    "trainbench_baseline.json",
+    "trainbench_track_b_baseline.json",
+)
+
+
+def _guard_not_frozen(path: Path) -> None:
+    if path.name.lower() in FROZEN_BASELINES:
+        raise RuntimeError(f"Refusing to touch frozen baseline: {path}")
 
 CANDIDATE_BINS = (
     Path("/usr/local/bin/axon-proof"),
@@ -222,6 +234,7 @@ def _solve_one_neural_item(
     """Run up to 2 rounds (initial + O1-counterexample Reflexion) for a single unsolved goal."""
     falsified_lemmas: list[dict[str, Any]] = []
     cliff_prms: list[dict[str, Any]] = []
+    trace_rows: list[dict[str, Any]] = []
     backend_used = "none"
     reflexion_feedback: str | None = None
 
@@ -238,12 +251,38 @@ def _solve_one_neural_item(
         if backend != "none_available":
             backend_used = backend
         if not lemmas:
+            trace_rows.append(
+                {
+                    "ts_et": ts_et,
+                    "name": item.get("name"),
+                    "domain": item.get("domain"),
+                    "goal": item.get("goal"),
+                    "backend": backend_used,
+                    "round": round_idx + 1,
+                    "proposed_lemmas": [],
+                    "outcome": "no_lemmas_returned",
+                }
+            )
             break
 
         round_feedback_parts: list[str] = []
+        round_outcomes: list[dict[str, Any]] = []
         for cut in lemmas:
             ver = verify_cut_lemma_pair(item, cut, bin_path, amdb_path)
             if ver.get("proved"):
+                trace_rows.append(
+                    {
+                        "ts_et": ts_et,
+                        "name": item.get("name"),
+                        "domain": item.get("domain"),
+                        "goal": item.get("goal"),
+                        "backend": backend_used,
+                        "round": round_idx + 1,
+                        "proposed_lemmas": lemmas,
+                        "winning_cut": cut,
+                        "outcome": "proved",
+                    }
+                )
                 return {
                     "backend": backend_used,
                     "proved_record": {
@@ -262,9 +301,11 @@ def _solve_one_neural_item(
                     },
                     "falsified_lemmas": falsified_lemmas,
                     "cliff_prms": cliff_prms,
+                    "trace_rows": trace_rows,
                 }
             elif ver.get("step1_disproved"):
                 ce = ver.get("step1_witness")
+                round_outcomes.append({"cut": cut, "status": "o1_disproved", "ce": ce})
                 round_feedback_parts.append(f"Rejected lemma `{cut}`: false at counterexample {ce}.")
                 falsified_lemmas.append(
                     {
@@ -281,8 +322,27 @@ def _solve_one_neural_item(
                 )
                 cliff_prms.extend(ver.get("cliff_prms", []))
             else:
-                round_feedback_parts.append(f"Lemma `{cut}` did not close both cut steps; try a simpler algebraic relation.")
+                st = (
+                    "step1_ok_step2_unsolved"
+                    if ver.get("step1_proved")
+                    else "step1_unsolved"
+                )
+                round_outcomes.append({"cut": cut, "status": st})
+                round_feedback_parts.append(f"Lemma `{cut}` ({st}); try a simpler algebraic relation.")
 
+        trace_rows.append(
+            {
+                "ts_et": ts_et,
+                "name": item.get("name"),
+                "domain": item.get("domain"),
+                "goal": item.get("goal"),
+                "backend": backend_used,
+                "round": round_idx + 1,
+                "proposed_lemmas": lemmas,
+                "details": round_outcomes,
+                "outcome": "unsolved_round",
+            }
+        )
         if not round_feedback_parts:
             break
         reflexion_feedback = " ".join(round_feedback_parts[:2])
@@ -292,6 +352,7 @@ def _solve_one_neural_item(
         "proved_record": None,
         "falsified_lemmas": falsified_lemmas,
         "cliff_prms": cliff_prms,
+        "trace_rows": trace_rows,
     }
 
 
@@ -300,16 +361,41 @@ def run_neural_symbolic_pass(
     amdb_path: Path = DEFAULT_AMDB,
     policy_path: Path = DEFAULT_POLICY_PATH,
     max_queries: int = 4,
+    cursor: int = 0,
+    trace_log_path: Path | None = DEFAULT_NEURAL_TRACE,
     proposer_fn: Any = None,
 ) -> dict[str, Any]:
+    if trace_log_path is not None:
+        _guard_not_frozen(trace_log_path)
     bin_path = find_axon_proof_bin()
     policy = load_policy_router(policy_path)
     ts_et = datetime.now(ET_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
 
-    batch = unsolved_items[:max_queries]
+    n_items = len(unsolved_items)
+    if n_items == 0 or max_queries <= 0:
+        return {
+            "schema": "axon.math.neural_symbolic_pass/3",
+            "queried": 0,
+            "cursor_start": cursor,
+            "next_cursor": cursor,
+            "backend": "none",
+            "proved_count": 0,
+            "falsified_cut_count": 0,
+            "proved_records": [],
+            "falsified_lemmas": [],
+            "cliff_prms": [],
+            "wrong_acc": 0,
+        }
+
+    start = cursor % n_items
+    take = min(max_queries, n_items)
+    batch = [unsolved_items[(start + k) % n_items] for k in range(take)]
+    next_cursor = (start + take) % n_items
+
     proved_records: list[dict[str, Any]] = []
     falsified_lemmas: list[dict[str, Any]] = []
     cliff_prms: list[dict[str, Any]] = []
+    trace_rows: list[dict[str, Any]] = []
     backend_used = "none"
 
     workers = 1 if proposer_fn is not None else min(2, max(1, len(batch)))
@@ -326,10 +412,23 @@ def run_neural_symbolic_pass(
                 proved_records.append(res["proved_record"])
             falsified_lemmas.extend(res["falsified_lemmas"])
             cliff_prms.extend(res["cliff_prms"])
+            trace_rows.extend(res.get("trace_rows", []))
+
+    if trace_log_path is not None and trace_rows:
+        try:
+            trace_log_path.parent.mkdir(parents=True, exist_ok=True)
+            with trace_log_path.open("a", encoding="utf-8") as tfh:
+                for tr in trace_rows:
+                    tfh.write(json.dumps(tr, sort_keys=True) + "\n")
+        except OSError:
+            pass
 
     return {
-        "schema": "axon.math.neural_symbolic_pass/2",
+        "schema": "axon.math.neural_symbolic_pass/3",
         "queried": len(batch),
+        "cursor_start": start,
+        "next_cursor": next_cursor,
+        "queried_names": [it.get("name") for it in batch],
         "backend": backend_used,
         "proved_count": len(proved_records),
         "falsified_cut_count": len(falsified_lemmas),
@@ -358,15 +457,19 @@ def self_test() -> int:
         ], "mock_neural"
 
     with tempfile.TemporaryDirectory() as td:
+        trace_p = Path(td) / "trace.jsonl"
         rep = run_neural_symbolic_pass(
             [hard_item],
             amdb_path=Path(td) / "t.amdb",
             policy_path=Path(td) / "missing_policy.json",
             max_queries=1,
+            cursor=0,
+            trace_log_path=trace_p,
             proposer_fn=mock_proposer,
         )
         assert rep["wrong_acc"] == 0
         assert rep["proved_count"] == 1, f"expected neural cut proof to succeed, got {rep}"
+        assert trace_p.exists() and len(trace_p.read_text(encoding="utf-8").strip().splitlines()) >= 1
         print(json.dumps({"self_test": "PASS", "report": rep}, indent=2))
     return 0
 

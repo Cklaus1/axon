@@ -171,34 +171,56 @@ def train_and_gate_math_policy(
     )
     tmp_pack.replace(unified_pack_out)
 
-    # 3. Strict Held-Out Promotion Gate (`WrongAcc == 0` AND `score >= prev_best`)
+    # 3. Strict Held-Out Promotion Gate (`WrongAcc == 0`, NO version inflation on flat ties!)
     prev_best = 0
     prev_version = 0
+    prev_real_corpus = 0
     if policy_out.exists():
         try:
             old = json.loads(policy_out.read_text(encoding="utf-8"))
             prev_best = int(old.get("held_out_best_score", 0))
             prev_version = int(old.get("policy_version", 0))
+            prev_real_corpus = int(old.get("last_promoted_real_corpus_count", 0))
         except Exception:
             pass
 
-    promoted = bool(held_out_wrong_acc == 0 and held_out_eval_score >= prev_best)
-    reason = (
-        "PROMOTED: zero WrongAcc and held-out score >= previous best"
-        if promoted
-        else f"BLOCKED: wrong_acc={held_out_wrong_acc}, score={held_out_eval_score} < prev_best={prev_best}"
-    )
+    real_corpus_count = sum(
+        1 for r in sft_rows if not str(r.get("id", "")).startswith("synth.u2.")
+    ) + sum(1 for r in neg_rows if not str(r.get("id", "")).startswith("synth.u2."))
+
+    if held_out_wrong_acc != 0:
+        promoted = False
+        status = "BLOCKED_WRONG_ACC"
+        reason = f"BLOCKED: wrong_acc={held_out_wrong_acc} != 0"
+    elif held_out_eval_score < prev_best:
+        promoted = False
+        status = "BLOCKED_REGRESSION"
+        reason = f"BLOCKED: score={held_out_eval_score} < prev_best={prev_best}"
+    elif prev_version == 0 or held_out_eval_score > prev_best:
+        promoted = True
+        status = "PROMOTED_GAIN"
+        reason = f"PROMOTED_GAIN: zero WrongAcc and held-out score improved ({prev_best} -> {held_out_eval_score})"
+    elif real_corpus_count >= prev_real_corpus + 50:
+        promoted = True
+        status = "PROMOTED_CORPUS_MILESTONE"
+        reason = f"PROMOTED_CORPUS_MILESTONE: zero WrongAcc, held-out steady ({held_out_eval_score}), real corpus +{real_corpus_count - prev_real_corpus}"
+    else:
+        promoted = False
+        status = "UNCHANGED_NO_REGRESSION"
+        reason = f"UNCHANGED_NO_REGRESSION: score steady at {held_out_eval_score} (real_corpus={real_corpus_count}, next milestone at {prev_real_corpus + 50})"
 
     candidate_policy = {
-        "schema": "axon.math.policy_router/1",
-        "policy_version": prev_version + 1,
+        "schema": "axon.math.policy_router/2",
+        "policy_version": prev_version + 1 if promoted else prev_version,
         "ts_et": ts_et,
         "held_out_best_score": max(prev_best, held_out_eval_score),
+        "last_promoted_real_corpus_count": real_corpus_count if promoted else prev_real_corpus,
         "corpus_counts": {
             "sft": len(sft_rows),
             "cliff_prm": len(cliff_rows),
             "neg_only_rlvr": len(neg_rows),
             "cross_domain_sft": len(xdom_rows),
+            "real_non_synth_records": real_corpus_count,
             "unified_pack_unique": len(unified_records),
         },
         "perspective_priors": perspective_priors,
@@ -210,9 +232,10 @@ def train_and_gate_math_policy(
     receipt = {
         "schema": SCHEMA,
         "ts_et": ts_et,
+        "status": status,
         "promoted": promoted,
         "reason": reason,
-        "policy_version": candidate_policy["policy_version"] if promoted else prev_version,
+        "policy_version": candidate_policy["policy_version"],
         "held_out_eval_score": held_out_eval_score,
         "previous_best_score": prev_best,
         "wrong_acc": held_out_wrong_acc,
@@ -280,20 +303,24 @@ def self_test() -> int:
         )
         xdom.write_text("", encoding="utf-8")
 
-        # 1. Valid promotion (score=10, wrong_acc=0)
+        # 1. Valid initial promotion (score=10, wrong_acc=0)
         r1 = train_and_gate_math_policy(sft, cliff, neg, xdom, pack, pol, rec, 10, 0)
-        assert r1["promoted"] is True and r1["policy_version"] == 1
+        assert r1["promoted"] is True and r1["policy_version"] == 1 and r1["status"] == "PROMOTED_GAIN"
         assert pol.exists() and pack.exists()
 
-        # 2. Regression must be BLOCKED (score=8 < prev_best=10)!
+        # 2. Flat tie without real corpus milestone -> UNCHANGED_NO_REGRESSION (no version inflation!)
+        r_tie = train_and_gate_math_policy(sft, cliff, neg, xdom, pack, pol, rec, 10, 0)
+        assert r_tie["promoted"] is False and r_tie["policy_version"] == 1 and r_tie["status"] == "UNCHANGED_NO_REGRESSION"
+
+        # 3. Regression must be BLOCKED (score=8 < prev_best=10)!
         r2 = train_and_gate_math_policy(sft, cliff, neg, xdom, pack, pol, rec, 8, 0)
-        assert r2["promoted"] is False and r2["policy_version"] == 1
+        assert r2["promoted"] is False and r2["policy_version"] == 1 and r2["status"] == "BLOCKED_REGRESSION"
 
-        # 3. Non-zero WrongAcc must be BLOCKED!
+        # 4. Non-zero WrongAcc must be BLOCKED!
         r3 = train_and_gate_math_policy(sft, cliff, neg, xdom, pack, pol, rec, 20, 1)
-        assert r3["promoted"] is False
+        assert r3["promoted"] is False and r3["status"] == "BLOCKED_WRONG_ACC"
 
-        print(json.dumps({"self_test": "PASS", "r1": r1, "r2": r2, "r3": r3}, indent=2))
+        print(json.dumps({"self_test": "PASS", "r1": r1, "r_tie": r_tie, "r2": r2, "r3": r3}, indent=2))
     return 0
 
 

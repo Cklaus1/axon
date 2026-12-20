@@ -42,17 +42,43 @@ FROZEN_BASELINES = (
 )
 
 _SUM_RANGE_RE = re.compile(
-    r"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*[∈in]+\s*Finset\.range\s+(\d+)\s*,\s*(.+)"
+    r"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*[∈in]+\s*Finset\.range\s+(\d+)\s*,\s*([^=<>≤≥≠]+)"
 )
 _SUM_ICC_RE = re.compile(
-    r"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*[∈in]+\s*Finset\.Icc\s+(\d+)\s+(\d+)\s*,\s*(.+)"
+    r"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*[∈in]+\s*Finset\.Icc\s+(\d+)\s+(\d+)\s*,\s*([^=<>≤≥≠]+)"
 )
 _PROD_RANGE_RE = re.compile(
-    r"∏\s+([A-Za-z_][A-Za-z0-9_]*)\s*[∈in]+\s*Finset\.range\s+(\d+)\s*,\s*(.+)"
+    r"∏\s+([A-Za-z_][A-Za-z0-9_]*)\s*[∈in]+\s*Finset\.range\s+(\d+)\s*,\s*([^=<>≤≥≠]+)"
 )
 _PROD_ICC_RE = re.compile(
-    r"∏\s+([A-Za-z_][A-Za-z0-9_]*)\s*[∈in]+\s*Finset\.Icc\s+(\d+)\s+(\d+)\s*,\s*(.+)"
+    r"∏\s+([A-Za-z_][A-Za-z0-9_]*)\s*[∈in]+\s*Finset\.Icc\s+(\d+)\s+(\d+)\s*,\s*([^=<>≤≥≠]+)"
 )
+_KNOWN_FN_WORDS = frozenset(
+    {
+        "and",
+        "or",
+        "not",
+        "true",
+        "false",
+        "True",
+        "False",
+        "exp",
+        "ln",
+        "log",
+        "sqrt",
+        "sin",
+        "cos",
+        "abs",
+        "floor",
+        "fact",
+        "gcd",
+        "lcm",
+        "choose",
+        "sum_range",
+        "prod_range",
+    }
+)
+_FN_APP_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s+(?:[0-9]+|[A-Za-z_][A-Za-z0-9_]*|\()")
 _DIVIDES_RE = re.compile(r"^([^∣]+)∣(.+)$")
 _ALLOWED_RE = re.compile(r"^[A-Za-z0-9_., \t\+\-\*/%\^\(\)<>=!≤≥≠∧∨→¬]+$")
 _UNSUPPORTED_TOKS = (
@@ -130,13 +156,24 @@ def _rewrite_finset_sums(expr: str) -> str:
         (_PROD_RANGE_RE, "prod_range", True),
         (_PROD_ICC_RE, "prod_range", False),
     ):
-        m = rx.match(out.strip())
-        if m:
-            if is_range:
-                out = f"{fn}({m.group(1)}, 0, {int(m.group(2)) - 1}, {m.group(3)})"
-            else:
-                out = f"{fn}({m.group(1)}, {m.group(2)}, {m.group(3)}, {m.group(4)})"
-    return out
+        if is_range:
+            out = rx.sub(
+                lambda m, _fn=fn: f"{_fn}({m.group(1)}, 0, {int(m.group(2)) - 1}, {m.group(3).strip()}) ",
+                out,
+            )
+        else:
+            out = rx.sub(
+                lambda m, _fn=fn: f"{_fn}({m.group(1)}, {m.group(2)}, {m.group(3)}, {m.group(4).strip()}) ",
+                out,
+            )
+    return out.strip()
+
+
+def _has_unparseable_fn_app(s: str) -> bool:
+    for m in _FN_APP_RE.finditer(s):
+        if m.group(1) not in _KNOWN_FN_WORDS:
+            return True
+    return False
 
 
 def _rewrite_abs_bars(s: str) -> str:
@@ -179,6 +216,8 @@ def _normalize_pred(raw: str) -> str | None:
     if re.search(r"!(?!=)", s):
         return None
     if any(tok in s for tok in _UNSUPPORTED_TOKS):
+        return None
+    if _has_unparseable_fn_app(s):
         return None
     if not _ALLOWED_RE.match(s):
         return None
@@ -360,7 +399,7 @@ def evaluate_minif2f_split(
     unsolved_items = sorted(
         [it for it in items if it["name"] not in proved_set and it["name"] not in disproved_ids],
         key=_curriculum_key,
-    )[:12]
+    )[:80]
 
     total = len(uuids)
     proved = int(out.get("proved", 0))
@@ -414,7 +453,7 @@ def run_held_out_eval(
         "wrong_acc": total_wrong_acc,
         "val_proved_ids": val["proved_ids"],
         "test_proved_ids": test["proved_ids"],
-        "unsolved_sample_for_neural": (test["unsolved_items"][:6] + val["unsolved_items"][:6]),
+        "unsolved_sample_for_neural": (test["unsolved_items"][:60] + val["unsolved_items"][:60]),
         "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)

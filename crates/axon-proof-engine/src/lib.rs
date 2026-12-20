@@ -518,6 +518,102 @@ mod tests {
     }
 
     #[test]
+    fn wave4_lazy_retriever_quadratic_roots_and_power_eq() {
+        let mut sess = ProofSession::new(build_core_mathdb());
+
+        // 1. O6f Exact Quadratic Roots: mathd_numbertheory_521 (`m - n == 2, m * n == 288 |- m == 18` over Nat)!
+        let q1 = Conjecture {
+            name: "mathd_numbertheory_521".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("m".into(), VarDomain::Nat), ("n".into(), VarDomain::Nat)],
+            hypotheses: vec![
+                parse_pred("m - n == 2").unwrap(),
+                parse_pred("m * n == 288").unwrap(),
+            ],
+            goal: parse_pred("m == 18").unwrap(),
+            description: "MiniF2F quadratic Nat system".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&q1, &FalsifyBudget::default()).verdict, SearchVerdict::Proved);
+
+        // 2. Power equation substitution: mathd_algebra_756 (`2^a == 32, a^b == 125 |- b^a == 243`)!
+        let p1 = Conjecture {
+            name: "mathd_algebra_756".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("a".into(), VarDomain::Real), ("b".into(), VarDomain::Real)],
+            hypotheses: vec![
+                parse_pred("2 ^ a == 32").unwrap(),
+                parse_pred("a ^ b == 125").unwrap(),
+            ],
+            goal: parse_pred("b ^ a == 243").unwrap(),
+            description: "MiniF2F power equations".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&p1, &FalsifyBudget::default()).verdict, SearchVerdict::Proved);
+
+        // 3. Linear sum_range system: mathd_algebra_342!
+        let s1 = Conjecture {
+            name: "mathd_algebra_342".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("a".into(), VarDomain::Real), ("d".into(), VarDomain::Real)],
+            hypotheses: vec![
+                parse_pred("sum_range(k, 0, 4, a + k * d) == 70").unwrap(),
+                parse_pred("sum_range(k, 0, 9, a + k * d) == 210").unwrap(),
+            ],
+            goal: parse_pred("a == 42 / 5").unwrap(),
+            description: "MiniF2F arithmetic series".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&s1, &FalsifyBudget::default()).verdict, SearchVerdict::Proved);
+
+        // 4. Adversarial soundness on O6f: `x^2 == 4 |- x == 2` over Real MUST NOT be proved!
+        let bad_quad = Conjecture {
+            name: "bad_quad_real".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("x".into(), VarDomain::Real)],
+            hypotheses: vec![parse_pred("x^2 == 4").unwrap()],
+            goal: parse_pred("x == 2").unwrap(),
+            description: "false over Real because x=-2".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&bad_quad, &FalsifyBudget::default()).verdict, SearchVerdict::Proved);
+
+        // Over PosReal, x = 2 IS the unique feasible root -> Proved!
+        let good_quad = Conjecture {
+            name: "good_quad_pos".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("x".into(), VarDomain::PosReal)],
+            hypotheses: vec![parse_pred("x^2 == 4").unwrap()],
+            goal: parse_pred("x == 2").unwrap(),
+            description: "true over PosReal".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&good_quad, &FalsifyBudget::default()).verdict, SearchVerdict::Proved);
+
+        // 5. Lazy retriever throughput over a 2,000-decl AMDB (no 28x O(N) retrieval regression!)
+        let mut big_db = build_core_mathdb();
+        let mut lines = String::new();
+        for i in 0..2_000 {
+            lines.push_str(&format!("{{\"module\":\"FormalConjectures.Bench.Mod{i}\",\"shards\":[\"p0\"]}}\n"));
+        }
+        let imp = axon_proof_db::import_motemath_modules_jsonl(&mut big_db, &lines, "bench", 2_000);
+        assert!(imp.total_amdb_decls >= 2_000);
+        let mut big_sess = ProofSession::new(big_db);
+        let am_gm = Conjecture {
+            name: "speed_am_gm".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("a".into(), VarDomain::Real), ("b".into(), VarDomain::Real)],
+            hypotheses: vec![],
+            goal: parse_pred("(a + b)^2 >= 4 * a * b").unwrap(),
+            description: "AM-GM speed".into(),
+        };
+        let t0 = std::time::Instant::now();
+        for _ in 0..100 {
+            assert_eq!(
+                big_sess.prove_conjecture(&am_gm, &FalsifyBudget { random_samples: 16, refine_steps: 2, seed: 1 }).verdict,
+                SearchVerdict::Proved
+            );
+        }
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(elapsed_ms < 500.0, "lazy retriever regression: 100 proofs took {elapsed_ms:.1}ms");
+    }
+
+    #[test]
     fn persistent_goal_state_o1_fork_and_egraph_simp() {
         let mut sess = ProofSession::new(build_core_mathdb());
         let g = Conjecture {

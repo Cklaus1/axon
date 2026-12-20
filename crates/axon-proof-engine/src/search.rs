@@ -181,7 +181,6 @@ impl ProofSession {
         let stmt_str = conj.goal.format_lean();
         let stmt_hash = statement_sha256(&stmt_str);
         let goal_text = format!("{} {}", conj.description, stmt_str);
-        let retrieved = self.retriever.query(&goal_text, Some(&conj.domain), 5);
 
         // Judge-First Stage 1 (`JudgeRLVR` 2601.08468 + `P-I11`): 7 µs O1 Falsifier FIRST!
         let falsify = falsify_conjecture(conj, falsify_budget);
@@ -212,7 +211,7 @@ impl ProofSession {
                 tactic_script: String::new(),
                 method: "O1:counterexample_falsifier".into(),
                 falsify,
-                retrieved_premises: retrieved,
+                retrieved_premises: Vec::new(),
                 cert_receipt: None,
                 lean4_export: None,
                 fix_hints: hints,
@@ -249,7 +248,7 @@ impl ProofSession {
                 tactic_script: String::new(),
                 method: "P-I11:vacuous_hypotheses_rejected".into(),
                 falsify,
-                retrieved_premises: retrieved,
+                retrieved_premises: Vec::new(),
                 cert_receipt: None,
                 lean4_export: None,
                 fix_hints: hints,
@@ -311,6 +310,8 @@ impl ProofSession {
                 }
             }
             if !solved {
+                // Lazy premise retrieval: only pay TF-IDF query cost when fast symbolic search did not close!
+                let retrieved = self.retriever.query(&goal_text, Some(&conj.domain), 5);
                 let suggested: Vec<String> = retrieved.iter().map(|h| h.name.clone()).collect();
                 let hints = vec![ProofFixHint::NeedHypothesis { suggested_lemmas: suggested }];
                 let cliff = CliffPrmRecord {
@@ -403,7 +404,7 @@ impl ProofSession {
             tactic_script: combined_script,
             method: methods.join(" + "),
             falsify,
-            retrieved_premises: retrieved,
+            retrieved_premises: Vec::new(),
             cert_receipt: last_receipt,
             lean4_export: Some(lean4),
             fix_hints: vec![],

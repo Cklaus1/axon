@@ -105,12 +105,16 @@ impl PremiseIndex {
         let mut q_norm_sq = 0.0f64;
         let mut candidates = HashSet::new();
 
+        let n_entries = self.entries.len();
         for (feat, tf) in raw_q {
             let w = tf * self.idf.get(&feat).copied().unwrap_or(1.0);
             q_norm_sq += w * w;
             if let Some(list) = self.inverted.get(&feat) {
-                for &idx in list {
-                    candidates.insert(idx);
+                // Prune ultra-high-DF stop tokens (>20% of corpus) on large AMDBs to avoid O(N) fanout!
+                if n_entries < 100 || list.len() * 5 <= n_entries {
+                    for &idx in list {
+                        candidates.insert(idx);
+                    }
                 }
             }
             q_vec.insert(feat, w);

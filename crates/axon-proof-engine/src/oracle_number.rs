@@ -460,8 +460,37 @@ fn try_solve_side(lhs: &MathExpr, rhs: &MathExpr) -> Option<(String, MathExpr)> 
             }
             None
         }
+        MathExpr::PowExpr(base, exp) => {
+            // Exact constant-base integer power equation: `b ^ exp == c` (b >= 2, c == b^k) -> `exp == k`!
+            let b = eval_const_i64(base)?;
+            let c = eval_const_i64(rhs)?;
+            if b >= 2 && c >= 1 {
+                if let Some(k) = exact_int_log(c, b) {
+                    return try_solve_side(exp, &MathExpr::IntLit(k));
+                }
+            }
+            None
+        }
         _ => None,
     }
+}
+
+fn exact_int_log(mut value: i64, base: i64) -> Option<i64> {
+    if base < 2 || value < 1 {
+        return None;
+    }
+    let mut k = 0i64;
+    while value > 1 {
+        if value % base != 0 {
+            return None;
+        }
+        value /= base;
+        k += 1;
+        if k > 62 {
+            return None;
+        }
+    }
+    Some(k)
 }
 
 /// `O6e`: Certified Periodic Modular Induction on `Nat` (`T4: Induction`).
@@ -774,7 +803,195 @@ pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
             format!("eliminated={elim_steps}, target_reduced_to_0"),
         );
     }
+
+    // `O6f`: Exact 1-Variable Quadratic Root Solver over `BigRat` (with strict domain & multi-root soundness!)
+    let mut id_to_var: BTreeMap<u16, String> = BTreeMap::new();
+    for (name, &vid) in &var_idx {
+        id_to_var.insert(vid, name.clone());
+    }
+    for (q_idx, p) in eq_polys.iter().enumerate() {
+        if let Some((vid, roots)) = solve_poly_quadratic_exact_roots(p) {
+            let vname = id_to_var.get(&vid).cloned().unwrap_or_default();
+            let vdom = conj.vars.iter().find(|(n, _)| *n == vname).map(|(_, d)| *d);
+            let mut feasible_count = 0usize;
+            let mut all_feasible_prove = true;
+
+            for root in &roots {
+                if !root_satisfies_domain(root, vdom) {
+                    continue;
+                }
+                if !root_satisfies_single_var_hyps(&vname, root, &flat_hyps) {
+                    continue;
+                }
+                let r_poly = Poly::constant(root.clone());
+                let mut t_branch = poly_substitute_var(&target, vid, &r_poly);
+                let mut eq_branch: Vec<Poly> = eq_polys
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| *i != q_idx)
+                    .map(|(_, e)| poly_substitute_var(e, vid, &r_poly))
+                    .collect();
+
+                // Run linear elimination on remaining equations in this root branch
+                let mut branch_contradiction = false;
+                for _ in 0..8 {
+                    if eq_branch.iter().any(|e| is_nonzero_const_poly(e)) {
+                        branch_contradiction = true;
+                        break;
+                    }
+                    if t_branch.is_zero() {
+                        break;
+                    }
+                    let next_lin = eq_branch
+                        .iter()
+                        .enumerate()
+                        .find_map(|(i, e)| solve_poly_linear_var(e).map(|(v2, rp)| (i, v2, rp)));
+                    let Some((i2, v2, rp2)) = next_lin else {
+                        break;
+                    };
+                    t_branch = poly_substitute_var(&t_branch, v2, &rp2);
+                    eq_branch = eq_branch
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, _)| *j != i2)
+                        .map(|(_, e)| poly_substitute_var(e, v2, &rp2))
+                        .collect();
+                }
+                if branch_contradiction || eq_branch.iter().any(|e| is_nonzero_const_poly(e)) {
+                    continue;
+                }
+                feasible_count += 1;
+                if !t_branch.is_zero() {
+                    all_feasible_prove = false;
+                    break;
+                }
+            }
+
+            if feasible_count >= 1 && all_feasible_prove {
+                return make_o6_receipt(
+                    conj,
+                    "T12:FieldSimp+O6f:ExactQuadraticRoots",
+                    elim_steps + feasible_count + 1,
+                    format!("var={vname}, feasible_roots={feasible_count}, all_satisfy_target"),
+                );
+            }
+        }
+    }
+
     fail
+}
+
+fn is_nonzero_const_poly(p: &Poly) -> bool {
+    if p.terms.len() != 1 {
+        return false;
+    }
+    let (mon, c) = p.terms.iter().next().unwrap();
+    mon.0.is_empty() && !c.is_zero()
+}
+
+fn isqrt_u128(n: u128) -> Option<u128> {
+    if n == 0 {
+        return Some(0);
+    }
+    let mut x = (n as f64).sqrt() as u128;
+    while x.saturating_mul(x) < n {
+        x += 1;
+    }
+    while x.saturating_mul(x) > n {
+        x -= 1;
+    }
+    if x.checked_mul(x) == Some(n) {
+        Some(x)
+    } else {
+        None
+    }
+}
+
+fn sqrt_exact_bigrat(r: &BigRat) -> Option<BigRat> {
+    if r.is_neg() {
+        return None;
+    }
+    if r.is_zero() {
+        return Some(BigRat::zero());
+    }
+    let num = r.num().to_i64()?;
+    let den = r.den().to_u64()?;
+    if num < 0 || den == 0 {
+        return None;
+    }
+    let sn = isqrt_u128(num as u128)? as i64;
+    let sd = isqrt_u128(den as u128)? as i64;
+    BigRat::from_frac(sn, sd).ok()
+}
+
+/// If `p` is a univariate quadratic `A*v^2 + B*v + C == 0` with `A != 0` and exact rational
+/// discriminant square root `s = sqrt(B^2 - 4AC)`, return `(v, exact_roots)`.
+fn solve_poly_quadratic_exact_roots(p: &Poly) -> Option<(u16, Vec<BigRat>)> {
+    let mut vars: Vec<u16> = Vec::new();
+    for mon in p.terms.keys() {
+        for &(v, _) in &mon.0 {
+            if !vars.contains(&v) {
+                vars.push(v);
+            }
+        }
+    }
+    if vars.len() != 1 {
+        return None;
+    }
+    let vid = vars[0];
+    let mut a = BigRat::zero();
+    let mut b = BigRat::zero();
+    let mut c = BigRat::zero();
+    for (mon, coeff) in &p.terms {
+        let deg = mon.0.iter().find(|(v, _)| *v == vid).map(|(_, e)| *e).unwrap_or(0);
+        match deg {
+            0 => c = c + coeff.clone(),
+            1 => b = b + coeff.clone(),
+            2 => a = a + coeff.clone(),
+            _ => return None,
+        }
+    }
+    if a.is_zero() {
+        return None;
+    }
+    let disc = (b.clone() * b.clone()) - (BigRat::from_i64(4) * a.clone() * c);
+    let s = sqrt_exact_bigrat(&disc)?;
+    let two_a = BigRat::from_i64(2) * a;
+    let r1 = ((-b.clone()) + s.clone()) / two_a.clone();
+    let r2 = ((-b) - s) / two_a;
+    let r1 = r1.ok()?;
+    let r2 = r2.ok()?;
+    let mut roots = vec![r1.clone()];
+    if r2 != r1 {
+        roots.push(r2);
+    }
+    Some((vid, roots))
+}
+
+fn root_satisfies_domain(root: &BigRat, dom: Option<VarDomain>) -> bool {
+    match dom {
+        Some(VarDomain::Nat) => root.den().to_u64() == Some(1) && !root.is_neg(),
+        Some(VarDomain::Int) => root.den().to_u64() == Some(1),
+        Some(VarDomain::PosReal) => !root.is_neg() && !root.is_zero(),
+        Some(VarDomain::NonNegReal) => !root.is_neg(),
+        Some(VarDomain::UnitInterval) => !root.is_neg() && *root <= BigRat::one(),
+        _ => true,
+    }
+}
+
+fn root_satisfies_single_var_hyps(vname: &str, root: &BigRat, hyps: &[MathPred]) -> bool {
+    let mut env = BTreeMap::new();
+    env.insert(vname.to_string(), root.clone());
+    for h in hyps {
+        let mut hvars = Vec::new();
+        h.vars(&mut hvars);
+        if hvars.len() == 1 && hvars[0] == vname {
+            if h.eval_exact(&env) == Some(false) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn poly_is_known_nonzero(p: &Poly, nonzero_vars: &[u16]) -> bool {

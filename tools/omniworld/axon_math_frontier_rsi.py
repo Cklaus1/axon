@@ -114,6 +114,14 @@ def _run_json(cmd: list[str], timeout_s: float = 120.0) -> dict[str, Any]:
     return json.loads(res.stdout)
 
 
+def _discovery_dedup_key(rec: dict[str, Any]) -> str:
+    rid = str(rec.get("id", ""))
+    if rid.startswith("synth.u2."):
+        # Canonical dedup by statement digest so seed-stamped U2 clones don't inflate yield!
+        return f"synth_canon::{rec.get('domain', '')}::{rec.get('statement_sha256', '')}"
+    return f"{rid}::{rec.get('cert_digest', '')}"
+
+
 def _load_seen_keys(jsonl_path: Path) -> set[str]:
     seen: set[str] = set()
     if not jsonl_path.exists():
@@ -125,8 +133,7 @@ def _load_seen_keys(jsonl_path: Path) -> set[str]:
                 continue
             try:
                 rec = json.loads(line)
-                key = f"{rec.get('id', '')}::{rec.get('cert_digest', '')}"
-                seen.add(key)
+                seen.add(_discovery_dedup_key(rec))
             except json.JSONDecodeError:
                 continue
     return seen
@@ -161,6 +168,7 @@ def _load_sched_state(path: Path) -> dict[str, Any]:
         "cooldown_until_epoch": 0.0,
         "workbook_cursor": 0,
         "arxiv_tkg_cursor": 0,
+        "neural_cursor": 0,
         "synth_difficulty": 2,
         "total_runs": 0,
         "total_burst_microcycles": 0,
@@ -383,8 +391,11 @@ def _execute_single_microcycle(
                 pass
 
     new_discoveries = 0
+    new_real_discoveries = 0
+    new_synth_discoveries = 0
     new_sft = 0
     new_neg_rlvr = 0
+    new_real_neg_rlvr = 0
     new_cliff_prms = 0
     new_cross_domain_sft = 0
 
@@ -396,16 +407,22 @@ def _execute_single_microcycle(
         cross_domain_sft_out_path.open("a", encoding="utf-8") as xdom_fh,
     ):
         for d in all_records:
-            key = f"{d.get('id', '')}::{d.get('cert_digest', '')}"
+            is_synth = str(d.get("id", "")).startswith("synth.u2.")
+            key = _discovery_dedup_key(d)
             if key in seen:
                 continue
             seen.add(key)
-            rec = {**d, "ts_et": ts_et, "cycle_seed": seed}
+            rec = {**d, "ts_et": ts_et, "cycle_seed": seed, "is_synthetic": is_synth}
             disc_fh.write(json.dumps(rec, sort_keys=True) + "\n")
             new_discoveries += 1
+            if is_synth:
+                new_synth_discoveries += 1
+            else:
+                new_real_discoveries += 1
 
             lean_src = d.get("lean4_export")
-            if lean_src:
+            # Export .lean files only for non-synthetic real theorems to prevent directory bloat!
+            if lean_src and not is_synth:
                 safe = "".join(c if (c.isalnum() or c in "_-") else "_" for c in d.get("id", "thm"))
                 (exports_dir / f"{safe}.lean").write_text(lean_src, encoding="utf-8")
 
@@ -472,6 +489,8 @@ def _execute_single_microcycle(
                 }
                 neg_fh.write(json.dumps(neg_rec, sort_keys=True) + "\n")
                 new_neg_rlvr += 1
+                if not is_synth:
+                    new_real_neg_rlvr += 1
 
         # U1 First-Mistake Step-Level Process Reward Model harvest (Cliff arXiv:2609.02817 / FAPO 2510.22543)
         for prm in all_cliff_prms:
@@ -504,8 +523,11 @@ def _execute_single_microcycle(
         "next_difficulty": next_difficulty,
         "horizon_novel": horizon_novel,
         "new_discoveries": new_discoveries,
+        "new_real_discoveries": new_real_discoveries,
+        "new_synth_discoveries": new_synth_discoveries,
         "new_sft": new_sft,
         "new_neg_rlvr": new_neg_rlvr,
+        "new_real_neg_rlvr": new_real_neg_rlvr,
         "new_cliff_prms": new_cliff_prms,
         "new_cross_domain_sft": new_cross_domain_sft,
     }
@@ -529,6 +551,8 @@ DAILY_CSV_FIELDS = (
     "amdb_decls_latest",
     "max_total_unique_discoveries",
     "discoveries_added_today",
+    "real_discoveries_today",
+    "synth_discoveries_today",
     "sft_added_today",
     "neg_rlvr_added_today",
     "cliff_prm_added_today",
@@ -536,8 +560,10 @@ DAILY_CSV_FIELDS = (
     "horizon_novel_today",
     "neural_sym_proved_today",
     "max_synth_difficulty",
+    "minif2f_parsed_total",
     "minif2f_total_proved",
     "minif2f_pass_pct",
+    "exports_file_count",
     "policy_version",
     "avg_checks_per_sec",
     "best_checks_per_sec",
@@ -586,6 +612,8 @@ def update_daily_snapshot(
         "last_ts_et": ts_et,
         "max_total_unique_discoveries": 0,
         "discoveries_added_today": 0,
+        "real_discoveries_today": 0,
+        "synth_discoveries_today": 0,
         "sft_added_today": 0,
         "neg_rlvr_added_today": 0,
         "cliff_prm_added_today": 0,
@@ -593,8 +621,10 @@ def update_daily_snapshot(
         "horizon_novel_today": 0,
         "neural_sym_proved_today": 0,
         "max_synth_difficulty": 0,
+        "minif2f_parsed_total": 0,
         "minif2f_total_proved": 0,
         "minif2f_pass_pct": 0.0,
+        "exports_file_count": 0,
         "policy_version": 0,
         "avg_checks_per_sec": 0.0,
         "best_checks_per_sec": 0.0,
@@ -637,6 +667,19 @@ def update_daily_snapshot(
         current["discoveries_added_today"] = int(current.get("discoveries_added_today", 0)) + int(
             entry.get("new_discoveries_logged", 0)
         )
+        current["real_discoveries_today"] = int(current.get("real_discoveries_today", 0)) + int(
+            entry.get("new_real_discoveries", 0)
+        )
+        current["synth_discoveries_today"] = int(current.get("synth_discoveries_today", 0)) + int(
+            entry.get("new_synth_discoveries", 0)
+        )
+        if entry.get("minif2f_parsed_total") is not None:
+            current["minif2f_parsed_total"] = max(
+                int(current.get("minif2f_parsed_total", 0)),
+                int(entry.get("minif2f_parsed_total", 0)),
+            )
+        if entry.get("exports_file_count") is not None:
+            current["exports_file_count"] = int(entry.get("exports_file_count", 0))
         current["sft_added_today"] = int(current.get("sft_added_today", 0)) + int(
             entry.get("new_sft_harvested", 0)
         )
@@ -1054,8 +1097,11 @@ def run_adaptive_daemon(
     # Adaptive burst loop: keep bursting while new verified discoveries or neg-only RLVR arrive!
     microcycles_run = 0
     total_new_disc = 0
+    total_new_real_disc = 0
+    total_new_synth_disc = 0
     total_new_sft = 0
     total_new_neg = 0
+    total_new_real_neg = 0
     total_new_cliff_prm = 0
     total_new_cross_sft = 0
     total_horizon_novel = 0
@@ -1088,30 +1134,34 @@ def run_adaptive_daemon(
         synth_difficulty = mc["next_difficulty"]
         last_cycle = mc["cycle"]
         last_ext = mc["ext_batch"]
-        step_yield = mc["new_discoveries"] + mc["new_neg_rlvr"] + mc["new_cliff_prms"]
+        # Gate burst continuation strictly on REAL non-synthetic yield (prevents U2 seed-clone BOOST lock!)
+        step_real_yield = mc["new_real_discoveries"] + mc["new_real_neg_rlvr"]
         total_new_disc += mc["new_discoveries"]
+        total_new_real_disc += mc["new_real_discoveries"]
+        total_new_synth_disc += mc["new_synth_discoveries"]
         total_new_sft += mc["new_sft"]
         total_new_neg += mc["new_neg_rlvr"]
+        total_new_real_neg += mc["new_real_neg_rlvr"]
         total_new_cliff_prm += mc["new_cliff_prms"]
         total_new_cross_sft += mc["new_cross_domain_sft"]
         total_horizon_novel += mc["horizon_novel"]
 
-        # Stop bursting immediately once yield hits 0!
-        if step_yield == 0:
+        # Stop bursting immediately once real yield hits 0!
+        if step_real_yield == 0:
             break
 
-    # Update Adaptive Scheduler state (BOOST / CRUISE / COOLDOWN)
-    total_yield = total_new_disc + total_new_neg + total_new_cliff_prm
+    # Update Adaptive Scheduler state (BOOST / CRUISE / COOLDOWN) on REAL yield!
+    total_real_yield = total_new_real_disc + total_new_real_neg
     sched["total_runs"] = int(sched["total_runs"]) + 1
     sched["workbook_cursor"] = wb_cursor
     sched["synth_difficulty"] = synth_difficulty
-    sched["last_yield"] = total_yield
+    sched["last_yield"] = total_real_yield
     sched["total_neg_only_rlvr"] = int(sched["total_neg_only_rlvr"]) + total_new_neg
     sched["total_cliff_prms"] = int(sched["total_cliff_prms"]) + total_new_cliff_prm
     sched["total_cross_domain_sft"] = int(sched["total_cross_domain_sft"]) + total_new_cross_sft
     sched["total_horizon_novel"] = int(sched["total_horizon_novel"]) + total_horizon_novel
 
-    if total_yield > 0:
+    if total_real_yield > 0:
         sched["mode"] = "BOOST"
         sched["consecutive_zero_yield"] = 0
         sched["cooldown_until_epoch"] = 0.0
@@ -1161,8 +1211,11 @@ def run_adaptive_daemon(
             neural_report = axon_math_neural_proposer.run_neural_symbolic_pass(
                 held_out_report["unsolved_sample_for_neural"],
                 amdb_path=amdb_path,
-                max_queries=2,
+                max_queries=4,
+                cursor=int(sched.get("neural_cursor", 0)),
             )
+            sched["neural_cursor"] = int(neural_report.get("next_cursor", 0))
+            _save_json_atomic(sched_state_path, sched)
             # Harvest verified neural-symbolic proofs & O1-falsified neural cuts!
             if neural_report.get("proved_records"):
                 with sft_out_path.open("a", encoding="utf-8") as sfh:
@@ -1241,12 +1294,21 @@ def run_adaptive_daemon(
         "feeds": feeds,
         "horizon_novel_discoveries": total_horizon_novel,
         "new_discoveries_logged": total_new_disc,
+        "new_real_discoveries": total_new_real_disc,
+        "new_synth_discoveries": total_new_synth_disc,
         "total_unique_discoveries": len(seen),
+        "exports_file_count": sum(1 for _ in exports_dir.glob("*.lean")) if exports_dir.exists() else 0,
         "new_sft_harvested": total_new_sft,
         "new_neg_only_rlvr_harvested": total_new_neg,
         "cliff_prm_harvested": total_new_cliff_prm,
         "cross_domain_sft_harvested": total_new_cross_sft,
         "neural_symbolic_proved": int((neural_report or {}).get("proved_count", 0)),
+        "minif2f_parsed_total": (
+            int((held_out_report or {}).get("minif2f_val_parsed", 0))
+            + int((held_out_report or {}).get("minif2f_test_parsed", 0))
+            if held_out_report and "minif2f_val_parsed" in held_out_report
+            else None
+        ),
         "minif2f_total_proved": (held_out_report or {}).get("minif2f_total_proved"),
         "minif2f_pass_pct": (held_out_report or {}).get("minif2f_pass_pct"),
         "policy_version": (rlvr_gate_report or {}).get("policy_version"),
