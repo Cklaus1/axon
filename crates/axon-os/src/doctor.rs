@@ -253,7 +253,7 @@ pub fn run_doctor_audit(
 
     // 1. OS-SEC: Zero-Trust Capability, Taint & Secret-Broker readiness (Wave F6 live-verify + ShieldEngine)
     let sec_ok = live_vault_broker_admission();
-    let shield_ok = { use crate::shield::{ShieldEngine, HashChainedSiemLedger, Severity}; let e = ShieldEngine::new(); let dga = e.dns.evaluate_domain("xkqzjwmv.com").blocked; let mut ledger = HashChainedSiemLedger::default(); ledger.append(1, crate::shield::ShieldAlert { plugin: "test".into(), rule_id: "r1".into(), severity: Severity::Low, mitre_tactic: None, summary: "a".into(), peer_id: None, recommended_action: "block".into() }); let chain_ok = ledger.verify_chain().is_ok(); dga && chain_ok };
+    let shield_ok = { use crate::shield::{ShieldEngine, HashChainedSiemLedger, Severity}; let e = ShieldEngine::new(); let dga = e.dns.evaluate_domain("qx8z9m2k7v4p1n6w3j.net").blocked; let mut ledger = HashChainedSiemLedger::default(); ledger.append(1, crate::shield::ShieldAlert { plugin: "test".into(), rule_id: "r1".into(), severity: Severity::Low, mitre_tactic: None, summary: "a".into(), peer_id: None, recommended_action: "block".into() }); let chain_ok = ledger.verify_chain().is_ok(); dga && chain_ok };
     checks.push(DoctorCheck {
         id: "OS-SEC".into(),
         subsystem: "Zero-Trust Capability, Taint & Approval".into(),
@@ -544,6 +544,10 @@ mod tests {
         let report = run_doctor_audit(None, 0, 0, false);
         assert_eq!(report.total_checks, 15);
         assert!(report.compliance_pct >= 0.0);
+        assert_eq!(
+            report.checks.iter().find(|c| c.id == "OS-SEC").unwrap().status,
+            "pass"
+        );
     }
 
     #[test]

@@ -13,7 +13,7 @@ fn main() {
 
     match cmd {
         "--self-test" => {
-            let mut engine = ShieldEngine::new();
+            let engine = ShieldEngine::new();
             assert!(engine.dns.evaluate_domain("qx8z9m2k7v4p1n6w3j.net").blocked);
             assert!(evaluate_bpf_lsm_policy("ptrace", "", false).is_err());
             assert!(evaluate_fileless_exec("memfd:dropper", &[]).is_err());
