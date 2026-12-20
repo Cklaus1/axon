@@ -5403,6 +5403,12 @@ export function initBlockbusterMaps(ctx) {
               no.rotation.y = no.userData.__npcBurstRot0[1];
               delete no.userData.__npcBurstRot0;
             }
+            if (no && no.userData && no.userData.__npcBurstPos0 && no.position) {
+              no.position.x = no.userData.__npcBurstPos0[0];
+              no.position.y = no.userData.__npcBurstPos0[1];
+              no.position.z = no.userData.__npcBurstPos0[2];
+              delete no.userData.__npcBurstPos0;
+            }
           });
         }
         return;
@@ -5554,8 +5560,14 @@ export function initBlockbusterMaps(ctx) {
             const ph = (npcIdx++) % 4;
             const k = (stepIdx + ph) % 4;
             if (!no.userData.__npcBurstRot0) no.userData.__npcBurstRot0 = [no.rotation.x, no.rotation.y];
+            if (!no.userData.__npcBurstPos0 && no.position) no.userData.__npcBurstPos0 = [no.position.x, no.position.y, no.position.z];
             no.rotation.x = no.userData.__npcBurstRot0[0] + npcLeans[k];
             no.rotation.y = no.userData.__npcBurstRot0[1] + npcYaws[k];
+            if (no.userData.__npcBurstPos0) {
+              const dx = [0.0, 0.45, 0.95, 1.40][k];
+              no.position.x = no.userData.__npcBurstPos0[0] + Math.sin(no.userData.__npcBurstRot0[1]) * dx;
+              no.position.z = no.userData.__npcBurstPos0[2] + Math.cos(no.userData.__npcBurstRot0[1]) * dx;
+            }
             no.traverse((nb) => {
               if (!nb || !nb.rotation || nb === no) return;
               const bbn = String(nb.name || '').toLowerCase();
