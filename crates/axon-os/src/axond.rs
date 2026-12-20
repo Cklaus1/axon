@@ -331,6 +331,10 @@ impl AxondState {
             "mc.budget_set" => self.rpc_mc_budget_set(sid, &req.params),
             "mc.budget_record" => self.rpc_mc_budget_record(sid, &req.params),
             "mc.files_list" => self.rpc_mc_files_list(sid, &req.params),
+            "ship.luks_seal_status" => self.rpc_ship_luks_seal_status(sid),
+            "ship.backup_world" => self.rpc_ship_backup_world(sid, &req.params),
+            "ship.restore_world" => self.rpc_ship_restore_world(sid, &req.params),
+            "ship.recovery_screen" => self.rpc_ship_recovery_screen(sid, &req.params),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
     }
@@ -2045,6 +2049,88 @@ impl AxondState {
         let max_entries = params.get("max_entries").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
         let entries = crate::mission_control::files_list_with_provenance(std::path::Path::new(dir), &self.provenance, max_entries)?;
         serde_json::to_value(&entries).map_err(|e| e.to_string())
+    }
+
+    fn rpc_ship_luks_seal_status(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let hw = crate::tpm_boot::probe_host_tpm();
+        let pcr7_ready = hw.pcrs.contains_key(&7);
+        let pcr8_ready = hw.pcrs.contains_key(&8);
+        Ok(serde_json::json!({
+            "schema": crate::ship_ready::LUKS_TPM_SEAL_SCHEMA,
+            "hardware_tpm_present": hw.hardware_tpm_present,
+            "tpm_version": hw.tpm_version,
+            "tpmrm_device": hw.tpmrm_device,
+            "pcr7_ready": pcr7_ready,
+            "pcr8_ready": pcr8_ready,
+            "policy_pcrs": [7, 8],
+            "seal_ready": hw.hardware_tpm_present && pcr7_ready && pcr8_ready,
+        }))
+    }
+
+    fn rpc_ship_backup_world(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let src_dir = params.get("src_dir").and_then(|v| v.as_str()).ok_or("ship.backup_world: missing `src_dir`")?;
+        let bundle_path = params.get("bundle_path").and_then(|v| v.as_str()).ok_or("ship.backup_world: missing `bundle_path`")?;
+        let key = params
+            .get("passphrase")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| std::env::var("AXON_BACKUP_KEY").ok())
+            .unwrap_or_else(|| "axon-os-local-backup-key".into());
+        let receipt = crate::ship_ready::backup_world_encrypted(
+            std::path::Path::new(src_dir),
+            std::path::Path::new(bundle_path),
+            key.as_bytes(),
+        )?;
+        serde_json::to_value(&receipt).map_err(|e| e.to_string())
+    }
+
+    fn rpc_ship_restore_world(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let bundle_path = params.get("bundle_path").and_then(|v| v.as_str()).ok_or("ship.restore_world: missing `bundle_path`")?;
+        let dst_dir = params.get("dst_dir").and_then(|v| v.as_str()).ok_or("ship.restore_world: missing `dst_dir`")?;
+        let key = params
+            .get("passphrase")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .or_else(|| std::env::var("AXON_BACKUP_KEY").ok())
+            .unwrap_or_else(|| "axon-os-local-backup-key".into());
+        let receipt = crate::ship_ready::restore_world_encrypted(
+            std::path::Path::new(bundle_path),
+            std::path::Path::new(dst_dir),
+            key.as_bytes(),
+        )?;
+        serde_json::to_value(&receipt).map_err(|e| e.to_string())
+    }
+
+    fn rpc_ship_recovery_screen(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let reason = params.get("crash_reason").and_then(|v| v.as_str()).unwrap_or("none (healthy)");
+        let diff_summary = params.get("diff_summary").and_then(|v| v.as_str()).unwrap_or("no pending crash diff");
+        let ab_state = crate::ab_boot::AbBootState {
+            active_slot: crate::ab_boot::BootSlot::A,
+            pending_slot: None,
+            slot_a: crate::ab_boot::SlotMetadata {
+                slot: crate::ab_boot::BootSlot::A,
+                generation: 1,
+                rootfs_sha256: String::new(),
+                kernel_sha256: String::new(),
+                healthy: true,
+                tries_remaining: 0,
+            },
+            slot_b: crate::ab_boot::SlotMetadata {
+                slot: crate::ab_boot::BootSlot::B,
+                generation: 0,
+                rootfs_sha256: String::new(),
+                kernel_sha256: String::new(),
+                healthy: false,
+                tries_remaining: 0,
+            },
+            rollback_count: 0,
+        };
+        let screen = crate::ship_ready::build_recovery_screen(&ab_state, reason, diff_summary);
+        serde_json::to_value(&screen).map_err(|e| e.to_string())
     }
     fn rpc_microvm_pool_warm(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         let _sess = self.require_active_session(sid)?;

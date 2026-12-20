@@ -653,6 +653,24 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
             }
             Ok(("attest.sign".into(), serde_json::json!({ "path": cmd[1] })))
         }
+        "ship" => {
+            if cmd.len() < 2 {
+                return Err("usage: ship backup <src_dir> <bundle> | ship restore <bundle> <dst_dir> | ship recovery | ship luks".into());
+            }
+            match cmd[1].as_str() {
+                "backup" => {
+                    if cmd.len() < 4 { return Err("usage: ship backup <src_dir> <bundle>".into()); }
+                    Ok(("ship.backup_world".into(), serde_json::json!({ "src_dir": cmd[2], "bundle_path": cmd[3] })))
+                }
+                "restore" => {
+                    if cmd.len() < 4 { return Err("usage: ship restore <bundle> <dst_dir>".into()); }
+                    Ok(("ship.restore_world".into(), serde_json::json!({ "bundle_path": cmd[2], "dst_dir": cmd[3] })))
+                }
+                "recovery" => Ok(("ship.recovery_screen".into(), serde_json::json!({}))),
+                "luks" => Ok(("ship.luks_seal_status".into(), serde_json::json!({}))),
+                other => Err(format!("unknown ship subcommand `{other}`")),
+            }
+        }
         other => Err(format!("unknown command `{other}`")),
     }
 }
