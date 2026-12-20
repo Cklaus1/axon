@@ -1435,7 +1435,30 @@ export function initBlockbusterMaps(ctx) {
         sk.name = 'SunsetSpeedway_RubberSkidmark';
         root.add(sk);
       });
+      // Wave 48B: Painted red-and-white racing apex kerbs & start/finish grid stripes along Pit Straight
+      const kerbRed = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.72, metalness: 0.05 });
+      const kerbWht = new THREE.MeshStandardMaterial({ color: 0xf1f5f9, roughness: 0.72, metalness: 0.05 });
+      const kerbGeo = new THREE.BoxGeometry(0.65, 0.10, 2.8);
+      for (let ki = 0; ki < 14; ki++) {
+        const kz = -30 + ki * 3.0;
+        const km = ki % 2 === 0 ? kerbRed : kerbWht;
+        [-7.4, 7.4].forEach((kx) => {
+          const kb = new THREE.Mesh(kerbGeo, km);
+          kb.position.set(kx, 0.06, kz);
+          kb.receiveShadow = true;
+          root.add(kb);
+        });
+      }
+      const sfLine = new THREE.Mesh(new THREE.BoxGeometry(13.6, 0.04, 0.95), kerbWht);
+      sfLine.position.set(0, 0.07, -14);
+      sfLine.receiveShadow = true;
+      root.add(sfLine);
     }
+    // Wave 48B: Bespoke CereBuild v2.6 Harbor Echo Coastal Highway Tunnel Portals & Coastal Lighthouses
+    mountGlb('speedway_tunnel_portal_3d.glb', 0, 0.0, -56, 11.0, 0.0, root);
+    mountGlb('speedway_tunnel_portal_3d.glb', 118, 3.0, 274, 11.0, 1.2, root);
+    mountGlb('speedway_lighthouse_3d.glb', 238, 10.5, -185, 26.0, -0.5, root);
+    mountGlb('speedway_lighthouse_3d.glb', -260, 6.3, 145, 26.0, 0.6, root);
     setTimeout(() => hideLegacyObjects((o) => !!(o && o.isMesh && o.geometry && o.geometry.type === 'TorusGeometry' && o.geometry.parameters && o.geometry.parameters.radius >= 3.5)), 500);
     // Keep 9-material Blender GT supercar painted deep metallic crimson clearcoat (never washed-out silver!)
     animatedCallbacks.push(() => {
@@ -1923,11 +1946,11 @@ export function initBlockbusterMaps(ctx) {
 
     const d2 = new THREE.Group(); d2.name = 'District_UndercityMarket';
     const d2WetPlaza = new THREE.Mesh(
-      new THREE.CircleGeometry(46, 48),
+      new THREE.CircleGeometry(64, 48),
       new THREE.MeshStandardMaterial({ color: 0x0c1424, normalMap: stoneNorm, roughness: 0.22, metalness: 0.62, side: THREE.DoubleSide })
     );
     d2WetPlaza.rotation.x = -Math.PI / 2;
-    d2WetPlaza.position.set(-158, 0.09, -140);
+    d2WetPlaza.position.set(-158, 0.15, -140);
     d2WetPlaza.receiveShadow = true;
     d2.add(d2WetPlaza);
     mountGlb('nh_cyber_facade_3d.glb', -184, 0, -146, 24.0, 0.45, d2);
@@ -1942,9 +1965,6 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('neon_street_arch_3d.glb', -160, 0, -128, 9.2, 0.15, d2);
     mountGlb('nh_cyber_lowrise_block_3d.glb', -178, 0, -168, 18.0, 0.3, d2);
     mountGlb('mod_trim_cyber_overpass.glb', -140, 0, -172, 16.0, -0.25, d2);
-    mountGlb('cyber_vending_prop.glb', -154, 0, -144, 2.8, 0.4, d2);
-    mountGlb('cyber_vending_prop.glb', -168, 0, -138, 2.8, -0.4, d2);
-    mountGlb('cyber_vending_prop.glb', -145, 0, -146, 2.8, -0.8, d2);
     mountGlb('spinner9_flying_car.glb', -152, 4.5, -132, 2.1, 0.5, d2);
     mountGlb('neon_harbor_market_stall.glb', -146, 0, -126, 4.6, -0.3, d2);
     mountGlb('neon_harbor_artisan_kiosk.glb', -172, 0, -130, 4.8, 0.4, d2);
@@ -2069,6 +2089,7 @@ export function initBlockbusterMaps(ctx) {
     scene.fog = new THREE.FogExp2(0x160d20, 0.0062);
     hideLegacyObjects((obj) => {
       const nm = String(obj.name || '').toLowerCase();
+      if (obj.isGridHelper || nm.includes('grid') || ((obj.isLine || obj.isLineSegments) && (!obj.position || obj.position.y < 1.2))) return true;
       if (nm.includes('sky') || nm.includes('star') || nm.includes('cloud') || nm.includes('horizon') || nm.includes('cottage') || nm.includes('bazaar') || nm.includes('stall') || nm.includes('village')) return true;
       if (obj.isMesh && obj.geometry && obj.geometry.type === 'BoxGeometry') {
         const d = Math.hypot(obj.position.x || 0, obj.position.z || 0);
@@ -2076,6 +2097,14 @@ export function initBlockbusterMaps(ctx) {
       }
       return false;
     });
+    // Wave 48B: 16 monumental CereBuild v2.6 tiered Sunken Cistern Retaining Walls & Upper Gallery Arcades enclosing perimeter
+    for (let wi = 0; wi < 8; wi++) {
+      const wa = (wi / 8) * Math.PI * 2 + 0.22;
+      const ix = Math.cos(wa) * 52, iz = -22 + Math.sin(wa) * 52;
+      mountGlb('catacombs_cistern_wall_3d.glb', ix, 0, iz, 18.0, Math.atan2(-ix, -(iz + 22)), root);
+      const ox = Math.cos(wa) * 168, oz = -80 + Math.sin(wa) * 168;
+      mountGlb('catacombs_cistern_wall_3d.glb', ox, 0, oz, 18.0, Math.atan2(-ox, -(oz + 80)), root);
+    }
 
     // Enclosed Vaulted Dark Gothic Stone Cavern Ceiling (NO floating flat ceiling slab!)
     const vaultStoneTex = _loadPbr('pbr_stone_albedo_opt.jpg', 18, 12, true);
@@ -2328,9 +2357,9 @@ export function initBlockbusterMaps(ctx) {
     registerChunk(q1, 0, 0, 400);
 
     const plazaMat = new THREE.MeshStandardMaterial({ color: 0xd6d3d1, map: stoneMap, normalMap: stoneNorm, roughness: 0.78 });
-    // Wave 40: Clean grounded travertine plaza disc covering legacy pastel checkered tiles at spawn
-    const fcPlaza = new THREE.Mesh(new THREE.CircleGeometry(24, 48), new THREE.MeshStandardMaterial({ color: 0xd6d3d1, map: stoneMap, normalMap: stoneNorm, roughness: 0.80, metalness: 0.04, side: THREE.DoubleSide }));
-    fcPlaza.rotation.x = -Math.PI / 2; fcPlaza.position.set(0, 0.24, -4); fcPlaza.receiveShadow = true; fcPlaza.name = 'FoundersCampus_TravertinePlaza';
+    // Wave 40+48B: Matte warm grounded travertine plaza disc covering legacy pastel checkered tiles without sun clipping
+    const fcPlaza = new THREE.Mesh(new THREE.CircleGeometry(24, 48), new THREE.MeshStandardMaterial({ color: 0xb8b2a6, map: stoneMap, normalMap: stoneNorm, roughness: 0.90, metalness: 0.02, side: THREE.DoubleSide }));
+    fcPlaza.rotation.x = -Math.PI / 2; fcPlaza.position.set(0, 0.30, -4); fcPlaza.receiveShadow = true; fcPlaza.name = 'FoundersCampus_TravertinePlaza';
     root.add(fcPlaza);
     // Wave 45: Sculpted granite centerpiece reflecting fountain + rising mist & drifting pink sakura blossoms (visible in Panels 1-4!)
     {
@@ -3066,8 +3095,8 @@ export function initBlockbusterMaps(ctx) {
     const csLakeMat = _makeFresnelWaterMat(THREE, 0x0a1c38, 0x4c1d95, 0xfde68a, 0.92);
     fresnelWaterMats.push(csLakeMat);
     const csLake = new THREE.Mesh(new THREE.CircleGeometry(28, 36), csLakeMat);
-    const csY2 = gh(50, -38);
-    csLake.rotation.x = -Math.PI / 2; csLake.position.set(56, csY2 + 0.10, -44); root.add(csLake);
+    const csY2 = Math.max(gh(56, -44), gh(50, -38));
+    csLake.rotation.x = -Math.PI / 2; csLake.position.set(56, csY2 + 0.55, -44); root.add(csLake);
     const csPier = new THREE.Mesh(new THREE.BoxGeometry(12, 0.45, 6.0), deckMat);
     csPier.position.set(46, csY2 + 0.35, -36); csPier.rotation.y = -0.4; root.add(csPier);
     [[-5.2, -2.4], [5.2, -2.4], [-5.2, 2.4], [5.2, 2.4]].forEach(([px, pz]) => {
@@ -3084,9 +3113,21 @@ export function initBlockbusterMaps(ctx) {
     [[54, -64], [74, -46], [68, -62], [38, -48], [62, -26], [76, -34]].forEach(([bx, bz], bi) => {
       mountGlb(bi % 2 === 0 ? 'zen_sakura_tree_3d.glb' : 'zen_bamboo_grove_3d.glb', bx, gh(bx, bz), bz, 9.8, bi * 0.7, root);
     });
-    // Distinct District 3: Sakura Shrine Terrace (-48, -42) framed by dense bamboo, sakura, stone lanterns & torii!
+    // Distinct District 3: Sakura Shrine Terrace (-48, -42) + Wave 48B Fresnel Sakura Koi Pond & Cedar Footbridge!
     const csY3 = gh(-48, -42);
     addFeatheredPlazaPad(root, -48, -42, 22, 0x9b92a6);
+    {
+      const koiY = Math.max(gh(-34, -34), csY3);
+      const csKoiPond = new THREE.Mesh(new THREE.CircleGeometry(18, 36), csLakeMat);
+      csKoiPond.rotation.x = -Math.PI / 2;
+      csKoiPond.position.set(-34, koiY + 0.45, -34);
+      root.add(csKoiPond);
+      const csBridge = new THREE.Mesh(new THREE.BoxGeometry(8.5, 0.35, 3.2), deckMat);
+      csBridge.position.set(-40, koiY + 0.72, -36);
+      csBridge.rotation.y = 0.52;
+      csBridge.receiveShadow = true;
+      root.add(csBridge);
+    }
     mountGlb('zen_pagoda_shrine_3d.glb', -52, csY3, -46, 11.0, 0.45, root);
     mountGlb('zen_torii_gate_3d.glb', -42, csY3, -36, 7.2, 0.55, root);
     mountGlb('zen_stone_lantern_3d.glb', -46, csY3, -38, 3.2, 0.2, root);
@@ -4516,7 +4557,7 @@ export function initBlockbusterMaps(ctx) {
   let vatCrowdCount = 0;
   {
     const CROWD_N = (worldId === 'taste_arena') ? 280 : ((worldId === 'sunset_speedway') ? 240 : ((worldId === 'neon_harbor' || worldId === 'aethergate_frontier' || worldId === 'founders_campus') ? 192 : 128));
-    const crowdScale = (worldId === 'taste_arena') ? 1.35 : 1.0;
+    const crowdScale = (worldId === 'taste_arena') ? 0.85 : 1.0;
     const torsoGeo = new THREE.CylinderGeometry(0.22, 0.30, 1.18, 8);
     const headGeo = new THREE.SphereGeometry(0.20, 8, 8);
     const crowdMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.72 });
@@ -4534,7 +4575,7 @@ export function initBlockbusterMaps(ctx) {
       founders_campus:     [0x2563eb, 0x0f766e, 0x475569, 0x1d4ed8, 0x334155, 0x0284c7],
       zen_sanctuary:       [0x7f1d1d, 0x1e3a5f, 0x713f12, 0x3f6212, 0x4c1d95, 0x9a3412],
       chat_sandbox:        [0xdb2777, 0x2563eb, 0xd97706, 0x059669, 0x7c3aed, 0x0ea5e9],
-      taste_arena:         [0xef4444, 0x3b82f6, 0xf59e0b, 0x10b981, 0xa855f7, 0xf472b6],
+      taste_arena:         [0x7c2d12, 0x334155, 0x78350f, 0x3f6212, 0x57534e, 0x1e3a5f],
       sunset_speedway:     [0xef4444, 0x3b82f6, 0xf59e0b, 0x10b981, 0xfef3c7, 0x38bdf8],
     };
     const palette = paletteByWorld[worldId] || paletteByWorld.taste_arena;
@@ -4872,7 +4913,7 @@ export function initBlockbusterMaps(ctx) {
     if (worldId !== 'zen_sanctuary' && worldId !== 'sunset_speedway') {
       const pomDisc = new THREE.Mesh(new THREE.CircleGeometry(14.5, 48), pomMat);
       pomDisc.rotation.x = -Math.PI / 2;
-      const pomY = (worldId === 'neon_harbor' || worldId === 'sunken_catacombs') ? 0.16 : ((worldId === 'founders_campus' || worldId === 'chat_sandbox' || worldId === 'taste_arena') ? 0.28 : gh(0, 0) + 0.04);
+      const pomY = (worldId === 'neon_harbor' || worldId === 'sunken_catacombs') ? 0.16 : (worldId === 'chat_sandbox' ? 0.02 : ((worldId === 'founders_campus' || worldId === 'taste_arena') ? 0.28 : gh(0, 0) + 0.04));
       pomDisc.position.set(0, pomY, -2);
       pomDisc.name = 'CereWorld_POMReliefPlaza';
       root.add(pomDisc);
@@ -5246,6 +5287,15 @@ export function initBlockbusterMaps(ctx) {
             } catch (_) {}
           }
         }
+        if (scene) {
+          scene.traverse((no) => {
+            if (no && no.userData && no.userData.__npcBurstRot0) {
+              no.rotation.x = no.userData.__npcBurstRot0[0];
+              no.rotation.y = no.userData.__npcBurstRot0[1];
+              delete no.userData.__npcBurstRot0;
+            }
+          });
+        }
         return;
       }
       stepIdx = Math.max(0, Math.min(3, stepIdx | 0));
@@ -5352,10 +5402,40 @@ export function initBlockbusterMaps(ctx) {
         }
         if (fx && rig) { fx.visible = stepIdx >= 1; fx.position.copy(rig.position); }
       }
-      // Advance world animated callbacks (patrolling NPCs, VAT crowds, spinners, banners, waterfalls) cleanly across burst steps!
-      const tStep = 3.0 + stepIdx * 0.35;
+      // Wave 48B: Advance patrolling NPCs, VAT crowds, spinners & banners with visible 2-3m stride + articulate nearby NPC gestures!
+      const tStep = 3.0 + stepIdx * 1.15;
       for (let ai = 0; ai < animatedCallbacks.length; ai++) {
         try { animatedCallbacks[ai](0.35, tStep, 0, 0); } catch (_) {}
+      }
+      if (scene) {
+        const npcYaws = [-0.28, 0.24, -0.32, 0.30];
+        const npcLeans = [0.04, 0.12, 0.08, -0.05];
+        const npcLimbs = [-0.45, 0.55, -0.50, 0.40];
+        const pRig = G && G.playerRig;
+        let npcIdx = 0;
+        scene.traverse((no) => {
+          if (!no || !no.rotation || no === pRig) return;
+          const nn = String(no.name || '');
+          const low = nn.toLowerCase();
+          if (nn.startsWith('AnimatedPatrol_') || low.includes('_npc') || low.includes('companion') || low.startsWith('npc_')) {
+            const ph = (npcIdx++) % 4;
+            const k = (stepIdx + ph) % 4;
+            if (!no.userData.__npcBurstRot0) no.userData.__npcBurstRot0 = [no.rotation.x, no.rotation.y];
+            no.rotation.x = no.userData.__npcBurstRot0[0] + npcLeans[k];
+            no.rotation.y = no.userData.__npcBurstRot0[1] + npcYaws[k];
+            no.traverse((nb) => {
+              if (!nb || !nb.rotation || nb === no) return;
+              const bbn = String(nb.name || '').toLowerCase();
+              if (!bbn) return;
+              const isL = bbn.includes('left') || bbn.endsWith('_l') || bbn === 'arml' || bbn === 'legl';
+              const isR = bbn.includes('right') || bbn.endsWith('_r') || bbn === 'armr' || bbn === 'legr';
+              if ((bbn.includes('arm') || bbn.includes('leg') || bbn.includes('thigh')) && (isL || isR)) {
+                if (!nb.userData.__npcBurstRot0) nb.userData.__npcBurstRot0 = [nb.rotation.x, nb.rotation.y];
+                nb.rotation.x = nb.userData.__npcBurstRot0[0] + (isL ? npcLimbs[k] : -npcLimbs[k]);
+              }
+            });
+          }
+        });
       }
     } catch (_) {}
   };
