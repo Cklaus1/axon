@@ -3161,4 +3161,113 @@ fn main(argc: i64, argv: i64) -> i64 {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "G3A_SYSCALLS_OK\n");
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn test_axon_wave_t2_0_syscalls_elf() {
+        let src = r#"
+@[verified]
+fn copy_argv_cstr(argv: i64, idx: i64, dst: i64) -> i64 {
+    let mut k = 0
+    while k < 511 {
+        let ch = sys_argv_byte(argv, idx, k)
+        if ch <= 0 { break }
+        sys_mem_set_u8(dst, k, ch)
+        k += 1
+    }
+    sys_mem_set_u8(dst, k, 0)
+    k
+}
+
+@[verified]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 7 { return 2 }
+    // argv: 1=file, 2=hardlink, 3=symlink, 4=empty_dir, 5=fifo_path, 6=/bin/true
+    let arena = sys_mmap_anon(65536)
+    if arena <= 0 { return 10 }
+
+    // 1. getcwd + uname + uid/gid/euid/egid + clock + statfs
+    if sys_getcwd(arena, 4096) <= 0 { return 11 }
+    if sys_uname(arena + 4096) != 0 { return 12 }
+    if sys_getuid() < 0 || sys_getgid() < 0 || sys_geteuid() < 0 || sys_getegid() < 0 { return 13 }
+    if sys_clock_realtime_sec() < 1700000000 { return 14 }
+
+    let p_file = arena + 8192
+    copy_argv_cstr(argv, 1, p_file)
+    if sys_statfs_cstr(p_file, arena + 12288) != 0 { return 15 }
+    if sys_utimensat_now(p_file) != 0 { return 16 }
+
+    // 2. truncate to 3 bytes + hardlink + readlink on symlink + rmdir + mkfifo
+    if sys_truncate_argv(argv, 1, 3) != 0 { return 17 }
+    if sys_link_argv(argv, 1, 2) != 0 { return 18 }
+    let p_sym = arena + 16384
+    copy_argv_cstr(argv, 3, p_sym)
+    if sys_readlink_cstr(p_sym, arena + 20480, 512) <= 0 { return 19 }
+    if sys_rmdir_argv(argv, 4) != 0 { return 20 }
+    // S_IFIFO | 0600 = 0x1000 | 0o600 = 4096 + 384 = 4480
+    if sys_mknod_argv(argv, 5, 4480, 0) != 0 { return 21 }
+
+    // 3. ignore SIGHUP + setpriority + chown no-op (-1, -1)
+    if sys_ignore_sighup() != 0 { return 22 }
+    if sys_setpriority(0) < -100 { return 23 }
+    if sys_chown_argv(argv, 1, -1, -1) != 0 { return 24 }
+
+    // 4. fork + sys_execve_vec running argv[6] (/bin/true)
+    let p_true = arena + 24576
+    copy_argv_cstr(argv, 6, p_true)
+    let vec_ptr = arena + 28672
+    sys_mem_set_i64(vec_ptr, 0, p_true)
+    sys_mem_set_i64(vec_ptr, 1, 0)
+    let pid = sys_fork()
+    if pid < 0 { return 25 }
+    if pid == 0 {
+        sys_execve_vec(p_true, vec_ptr, argv)
+        sys_exit(127)
+    }
+    if sys_wait4_status(pid, 0) != 1 { return 26 }
+
+    sys_write_str(1, "T2_0_SYSCALLS_OK\n")
+    sys_munmap(arena, 65536)
+    0
+}
+"#;
+        let m = parse_axon_to_poly_module("wave_t2_0_sys", src).expect("parse wave_t2_0_sys");
+        let art = compile_module_to_x86_64(&m).expect("compile wave_t2_0_sys");
+        let tmp = std::env::temp_dir().join(format!("axon_wave_t2_0_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("empty_sub")).unwrap();
+        let f_orig = tmp.join("orig.txt");
+        let f_hard = tmp.join("hard.txt");
+        let f_sym = tmp.join("sym.txt");
+        let d_empty = tmp.join("empty_sub");
+        let f_fifo = tmp.join("pipe.fifo");
+        std::fs::write(&f_orig, "ABCDEFGHIJ").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&f_orig, &f_sym).unwrap();
+
+        let elf = tmp.join("t2_0_probe");
+        crate::native_elf64::write_static_elf64(&art, "main", &elf, false).expect("write elf64");
+        let out = std::process::Command::new(&elf)
+            .args([
+                f_orig.to_str().unwrap(),
+                f_hard.to_str().unwrap(),
+                f_sym.to_str().unwrap(),
+                d_empty.to_str().unwrap(),
+                f_fifo.to_str().unwrap(),
+                "/bin/true",
+            ])
+            .output()
+            .expect("exec t2_0_probe");
+        assert!(
+            out.status.success(),
+            "t2_0_probe failed rc={:?} stderr={}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "T2_0_SYSCALLS_OK\n");
+        assert_eq!(std::fs::read_to_string(&f_orig).unwrap(), "ABC");
+        assert_eq!(std::fs::read_to_string(&f_hard).unwrap(), "ABC");
+        assert!(!d_empty.exists());
+        assert!(f_fifo.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
