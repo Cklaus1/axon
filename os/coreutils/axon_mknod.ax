@@ -1,0 +1,20 @@
+// os/coreutils/axon_mknod.ax — Zero-glibc verified Axon OS `mknod` (`mknod <path> p`).
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 3 {
+        sys_write_str(2, "usage: axon-mknod <path> p\n")
+        return 1
+    }
+    let kind = sys_argv_byte(argv, 2, 0)
+    if kind != 112 {
+        sys_write_str(2, "axon-mknod: only FIFO type 'p' supported unprivileged\n")
+        return 1
+    }
+    // S_IFIFO | 0o666 = 4534
+    if sys_mknod_argv(argv, 1, 4534, 0) < 0 {
+        sys_write_str(2, "axon-mknod: failed\n")
+        return 1
+    }
+    0
+}

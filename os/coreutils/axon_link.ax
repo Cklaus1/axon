@@ -1,0 +1,14 @@
+// os/coreutils/axon_link.ax — Zero-glibc verified Axon OS `link` (`link <src> <dst>`).
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 3 {
+        sys_write_str(2, "usage: axon-link <file1> <file2>\n")
+        return 1
+    }
+    if sys_link_argv(argv, 1, 2) < 0 {
+        sys_write_str(2, "axon-link: failed\n")
+        return 1
+    }
+    0
+}

@@ -1,0 +1,30 @@
+// os/coreutils/axon_readlink.ax — Zero-glibc verified Axon OS `readlink` via `SYS_readlinkat`.
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 2 {
+        sys_write_str(2, "usage: axon-readlink <path>\n")
+        return 1
+    }
+    let buf = sys_mmap_anon(8192)
+    if buf <= 0 { return 1 }
+    let p = buf
+    let out = buf + 4096
+    let mut k = 0
+    while k < 4095 {
+        let ch = sys_argv_byte(argv, 1, k)
+        if ch <= 0 { break }
+        sys_mem_set_u8(p, k, ch)
+        k += 1
+    }
+    sys_mem_set_u8(p, k, 0)
+    let n = sys_readlink_cstr(p, out, 4095)
+    if n < 0 {
+        sys_munmap(buf, 8192)
+        return 1
+    }
+    if n > 0 { sys_write_buf(1, out, n) }
+    sys_write_byte(10)
+    sys_munmap(buf, 8192)
+    0
+}
