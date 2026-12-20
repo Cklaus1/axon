@@ -1444,21 +1444,31 @@ export function initBlockbusterMaps(ctx) {
         const km = ki % 2 === 0 ? kerbRed : kerbWht;
         [-7.4, 7.4].forEach((kx) => {
           const kb = new THREE.Mesh(kerbGeo, km);
-          kb.position.set(kx, 0.06, kz);
+          kb.position.set(kx, 0.16, kz);
           kb.receiveShadow = true;
           root.add(kb);
         });
       }
       const sfLine = new THREE.Mesh(new THREE.BoxGeometry(13.6, 0.04, 0.95), kerbWht);
-      sfLine.position.set(0, 0.07, -14);
+      sfLine.position.set(0, 0.14, -14);
       sfLine.receiveShadow = true;
       root.add(sfLine);
+    }
+
+    // Wave 49: Clean dark asphalt ribbon on Pit Straight to eliminate cobble/stone normal bleed
+    {
+      const asphaltMat = new THREE.MeshStandardMaterial({ color: 0x181b22, roughness: 0.86, metalness: 0.04 });
+      const asphaltRibbon = new THREE.Mesh(new THREE.BoxGeometry(14.0, 0.08, 64.0), asphaltMat);
+      asphaltRibbon.position.set(0, 0.08, -12);
+      asphaltRibbon.receiveShadow = true;
+      asphaltRibbon.name = 'SunsetSpeedway_AsphaltRibbon';
+      root.add(asphaltRibbon);
     }
     // Wave 48B: Bespoke CereBuild v2.6 Harbor Echo Coastal Highway Tunnel Portals & Coastal Lighthouses
     mountGlb('speedway_tunnel_portal_3d.glb', 0, 0.0, -56, 11.0, 0.0, root);
     mountGlb('speedway_tunnel_portal_3d.glb', 118, 3.0, 274, 11.0, 1.2, root);
     mountGlb('speedway_lighthouse_3d.glb', 238, 10.5, -185, 26.0, -0.5, root);
-    mountGlb('speedway_lighthouse_3d.glb', -260, 6.3, 145, 26.0, 0.6, root);
+    mountGlb('speedway_lighthouse_3d.glb', -298, 6.3, 118, 26.0, 0.6, root);
     setTimeout(() => hideLegacyObjects((o) => !!(o && o.isMesh && o.geometry && o.geometry.type === 'TorusGeometry' && o.geometry.parameters && o.geometry.parameters.radius >= 3.5)), 500);
     // Keep 9-material Blender GT supercar painted deep metallic crimson clearcoat (never washed-out silver!)
     animatedCallbacks.push(() => {
@@ -2130,6 +2140,23 @@ export function initBlockbusterMaps(ctx) {
       rib.position.set(0, 7.5, rz);
       root.add(rib);
     });
+
+    // Wave 49: Glowing cyan subterranean flooded-cistern water channels flanking the Upper Nave
+    const ccWaterMat = _makeFresnelWaterMat(THREE, 0x051829, 0x0ea5e9, 0x38bdf8, 0.88);
+    fresnelWaterMats.push(ccWaterMat);
+    [-14, 14].forEach((wx) => {
+      const wch = new THREE.Mesh(new THREE.PlaneGeometry(10, 86), ccWaterMat);
+      wch.rotation.x = -Math.PI / 2;
+      wch.position.set(wx, 0.08, -22);
+      wch.name = 'SunkenCatacombs_WaterChannel';
+      root.add(wch);
+    });
+    // Expansive outer flooded cistern water basin
+    const basinWater = new THREE.Mesh(new THREE.CircleGeometry(145, 48), ccWaterMat);
+    basinWater.rotation.x = -Math.PI / 2;
+    basinWater.position.set(0, -0.06, -60);
+    basinWater.name = 'SunkenCatacombs_OuterCisternBasin';
+    root.add(basinWater);
 
     // Torchlit stone causeways linking all 4 subterranean depths
     const bridgeMat = new THREE.MeshStandardMaterial({ color: 0x4b4254, map: stoneMap, normalMap: stoneNorm, roughness: 0.86 });
