@@ -85,15 +85,18 @@ def query_local_llm_for_cut_lemmas(
     timeout_s: float = 12.0,
     reflexion_feedback: str | None = None,
     endpoint_offset: int = 0,
+    accumulated_cuts: list[str] | None = None,
 ) -> tuple[list[str], str]:
-    """Ask local GPU1/GPU0 LLM for 1-3 intermediate algebraic/analytic cut lemmas (supports O1 Reflexion!)."""
+    """Ask local GPU1/GPU0 LLM for 1-4 ordered intermediate cut lemmas (supports chain accumulation + O1 Reflexion!)."""
     domain = item.get("domain", "frontier_math")
     domain_hints = policy.get("domain_hints", {}).get(domain, "")
     sys_msg = (
         "You are an expert formal math cut-lemma proposer for Axon Proof Engine. "
-        "Given variables, hypotheses, and a target goal, output ONLY a JSON array of 1 to 3 "
-        "short intermediate predicate strings using ASCII math operators (+, -, *, /, ^, %, ==, !=, <=, >=, <, >, abs(), exp(), ln(), sqrt()). "
-        "Each candidate lemma L should be provable from the hypotheses and make the target goal easier to prove. "
+        "Given variables, hypotheses, and a target goal, output ONLY a JSON array of 1 to 4 "
+        "short ORDERED intermediate predicate strings using ASCII math operators "
+        "(+, -, *, /, ^, %, ==, !=, <=, >=, <, >, abs(), exp(), ln(), sqrt()). "
+        "Each proved lemma is automatically added to hypotheses for the next lemma and the final goal, "
+        "so build a step-by-step algebraic chain (e.g. isolate one variable or simplify one sub-expression per step). "
         "No prose, no markdown fences, ONLY the JSON array."
     )
     user_payload: dict[str, Any] = {
@@ -102,8 +105,10 @@ def query_local_llm_for_cut_lemmas(
         "goal": item.get("goal", ""),
         "policy_hint": domain_hints,
     }
+    if accumulated_cuts:
+        user_payload["already_proved_and_in_hypotheses"] = accumulated_cuts
     if reflexion_feedback:
-        user_payload["previous_attempt_counterexample_feedback"] = reflexion_feedback
+        user_payload["previous_attempt_feedback"] = reflexion_feedback
     user_msg = json.dumps(user_payload)
 
     # Rotate across dual GPU1 lanes (:18307, :18308) then GPU0 (:18309) for balanced throughput!
@@ -121,7 +126,7 @@ def query_local_llm_for_cut_lemmas(
                     {"role": "user", "content": user_msg},
                 ],
                 "temperature": 0.2,
-                "max_tokens": 180,
+                "max_tokens": 220,
             }
         ).encode("utf-8")
         req = urllib.request.Request(
@@ -149,7 +154,7 @@ def query_local_llm_for_cut_lemmas(
                 and _SAFE_LEMMA_RE.match(x.strip())
                 and any(op in x for op in ("==", "=", "<=", ">=", "<", ">", "!="))
             ]
-            return clean[:3], f"{model}@{url.split('/')[2]}"
+            return clean[:4], f"{model}@{url.split('/')[2]}"
         except (urllib.error.URLError, TimeoutError, KeyError, ValueError, OSError):
             continue
     return [], "none_available"
@@ -206,14 +211,18 @@ def verify_cut_lemma_pair(
     step1_proved = bool(r1 and r1.get("kind") == "THEOREM_PROVED" and r1.get("layer0_verified"))
     step2_proved = bool(r2 and r2.get("kind") == "THEOREM_PROVED" and r2.get("layer0_verified"))
     step1_disproved = bool(r1 and r1.get("kind") == "CONJECTURE_DISPROVED")
+    step1_digest = (r1 or {}).get("cert_digest", "") if step1_proved else ""
+    step2_digest = (r2 or {}).get("cert_digest", "") if step2_proved else ""
     return {
         "proved": step1_proved and step2_proved,
         "step1_proved": step1_proved,
         "step2_proved": step2_proved,
         "step1_disproved": step1_disproved,
         "step1_witness": r1.get("witness") if r1 else None,
+        "step1_cert_digest": step1_digest,
+        "step2_cert_digest": step2_digest,
         "cert_digest": hashlib.sha256(
-            f"{(r1 or {}).get('cert_digest', '')}::{(r2 or {}).get('cert_digest', '')}".encode()
+            f"{step1_digest}::{step2_digest}".encode()
         ).hexdigest()
         if (step1_proved and step2_proved)
         else "",
@@ -231,22 +240,37 @@ def _solve_one_neural_item(
     ts_et: str,
     proposer_fn: Any = None,
 ) -> dict[str, Any]:
-    """Run up to 2 rounds (initial + O1-counterexample Reflexion) for a single unsolved goal."""
+    """Run up to 3 rounds of multi-cut chain accumulation + O1-counterexample Reflexion.
+
+    Soundness invariant: every accumulated cut L_k is Layer-0 proved from
+    `orig_hyps + [L_1, ..., L_{k-1}]`, and the final goal is Layer-0 proved from
+    `orig_hyps + [L_1, ..., L_m]` (transitive cut elimination, `wrong_acc == 0`).
+    """
     falsified_lemmas: list[dict[str, Any]] = []
     cliff_prms: list[dict[str, Any]] = []
     trace_rows: list[dict[str, Any]] = []
     backend_used = "none"
     reflexion_feedback: str | None = None
 
-    for round_idx in range(2):
+    active_hyps: list[str] = list(item.get("hypotheses", []))
+    active_hyps_set: set[str] = set(active_hyps)
+    accumulated_cuts: list[str] = []
+    chain_digests: list[str] = []
+
+    for round_idx in range(3):
+        working_item = {**item, "hypotheses": list(active_hyps)}
         if proposer_fn is not None:
             try:
-                lemmas, backend = proposer_fn(item, policy, reflexion_feedback)
+                lemmas, backend = proposer_fn(working_item, policy, reflexion_feedback)
             except TypeError:
-                lemmas, backend = proposer_fn(item, policy)
+                lemmas, backend = proposer_fn(working_item, policy)
         else:
             lemmas, backend = query_local_llm_for_cut_lemmas(
-                item, policy, reflexion_feedback=reflexion_feedback, endpoint_offset=idx + round_idx
+                working_item,
+                policy,
+                reflexion_feedback=reflexion_feedback,
+                endpoint_offset=idx + round_idx,
+                accumulated_cuts=accumulated_cuts,
             )
         if backend != "none_available":
             backend_used = backend
@@ -260,6 +284,7 @@ def _solve_one_neural_item(
                     "backend": backend_used,
                     "round": round_idx + 1,
                     "proposed_lemmas": [],
+                    "accumulated_cuts": list(accumulated_cuts),
                     "outcome": "no_lemmas_returned",
                 }
             )
@@ -267,9 +292,20 @@ def _solve_one_neural_item(
 
         round_feedback_parts: list[str] = []
         round_outcomes: list[dict[str, Any]] = []
+        round_gained_cut = False
+
         for cut in lemmas:
-            ver = verify_cut_lemma_pair(item, cut, bin_path, amdb_path)
+            if cut in active_hyps_set:
+                round_outcomes.append({"cut": cut, "status": "already_known_skipped"})
+                continue
+            cur_item = {**item, "hypotheses": list(active_hyps)}
+            ver = verify_cut_lemma_pair(cur_item, cut, bin_path, amdb_path)
             if ver.get("proved"):
+                winning_chain = accumulated_cuts + [cut]
+                full_digest = hashlib.sha256(
+                    "::".join(chain_digests + [ver.get("cert_digest", "")]).encode()
+                ).hexdigest()
+                chain_str = " ; ".join(winning_chain)
                 trace_rows.append(
                     {
                         "ts_et": ts_et,
@@ -280,6 +316,7 @@ def _solve_one_neural_item(
                         "round": round_idx + 1,
                         "proposed_lemmas": lemmas,
                         "winning_cut": cut,
+                        "cut_chain": winning_chain,
                         "outcome": "proved",
                     }
                 )
@@ -291,12 +328,15 @@ def _solve_one_neural_item(
                         "kind": "THEOREM_PROVED",
                         "statement": item["goal"],
                         "statement_sha256": hashlib.sha256(item["goal"].encode()).hexdigest(),
-                        "interestingness_score": 0.94,
-                        "method": f"O_neural({backend}, r{round_idx + 1}) cut[{cut}] -> Layer0 Verified",
+                        "interestingness_score": 0.95 if len(winning_chain) > 1 else 0.94,
+                        "method": (
+                            f"O_neural({backend}, r{round_idx + 1}, chain={len(winning_chain)}) "
+                            f"cuts[{chain_str}] -> Layer0 Verified"
+                        ),
                         "layer0_verified": True,
                         "non_trivial": True,
-                        "cert_digest": ver["cert_digest"],
-                        "witness": f"cut_lemma={cut}",
+                        "cert_digest": full_digest,
+                        "witness": f"cut_chain={json.dumps(winning_chain)}",
                         "ts_et": ts_et,
                     },
                     "falsified_lemmas": falsified_lemmas,
@@ -321,14 +361,17 @@ def _solve_one_neural_item(
                     }
                 )
                 cliff_prms.extend(ver.get("cliff_prms", []))
+            elif ver.get("step1_proved"):
+                # Layer-0 proved `active_hyps |- cut`: accumulate into active_hyps so subsequent cuts & rounds build on it!
+                active_hyps.append(cut)
+                active_hyps_set.add(cut)
+                accumulated_cuts.append(cut)
+                chain_digests.append(ver.get("step1_cert_digest", ""))
+                round_gained_cut = True
+                round_outcomes.append({"cut": cut, "status": "step1_ok_accumulated"})
             else:
-                st = (
-                    "step1_ok_step2_unsolved"
-                    if ver.get("step1_proved")
-                    else "step1_unsolved"
-                )
-                round_outcomes.append({"cut": cut, "status": st})
-                round_feedback_parts.append(f"Lemma `{cut}` ({st}); try a simpler algebraic relation.")
+                round_outcomes.append({"cut": cut, "status": "step1_unsolved"})
+                round_feedback_parts.append(f"Lemma `{cut}` (step1_unsolved); try a simpler step.")
 
         trace_rows.append(
             {
@@ -339,13 +382,24 @@ def _solve_one_neural_item(
                 "backend": backend_used,
                 "round": round_idx + 1,
                 "proposed_lemmas": lemmas,
+                "accumulated_cuts": list(accumulated_cuts),
                 "details": round_outcomes,
                 "outcome": "unsolved_round",
             }
         )
-        if not round_feedback_parts:
+
+        # Build next-round Reflexion feedback incorporating accumulated Layer-0 cuts
+        next_fb_parts: list[str] = []
+        if accumulated_cuts:
+            next_fb_parts.append(
+                f"Already Layer-0 proved and added to hypotheses: {accumulated_cuts}. "
+                "Use these to propose the next bridging steps toward the goal."
+            )
+        if round_feedback_parts:
+            next_fb_parts.extend(round_feedback_parts[:2])
+        if not next_fb_parts or (round_idx >= 1 and not round_gained_cut and not round_feedback_parts):
             break
-        reflexion_feedback = " ".join(round_feedback_parts[:2])
+        reflexion_feedback = " ".join(next_fb_parts)
 
     return {
         "backend": backend_used,
@@ -440,8 +494,7 @@ def run_neural_symbolic_pass(
 
 
 def self_test() -> int:
-    # Hermetic test: mock proposer returns 1 false cut lemma (caught by O1!) and 1 valid cut lemma
-    # proving a multi-step quadratic identity `(a + b == 27, a * b == 180 |- a^2 + b^2 == 369)`!
+    # Test 1: 1 false cut lemma (caught by O1!) + 1 valid cut lemma proving quadratic identity
     hard_item = {
         "name": "minif2f_quad_cut",
         "domain": "minif2f_test",
@@ -449,27 +502,44 @@ def self_test() -> int:
         "hypotheses": ["2 * (a + b) == 54", "a * b == 180"],
         "goal": "a^2 + b^2 == 369",
     }
+    # Test 2: Genuine 2-cut Putinar chain (`x>=2, y>=3, z>=4, w>=5 |- x*y*z*w >= 120`):
+    # Cut 1 (`x * y >= 6`) is Layer-0 proved (`step1_ok`) but cannot close the 4-factor goal alone;
+    # Cut 2 (`z * w >= 20`) combines with accumulated Cut 1 to close `x * y * z * w >= 120` via pairwise Putinar!
+    chain_item = {
+        "name": "minif2f_two_cut_chain",
+        "domain": "minif2f_test",
+        "vars": [["x", "real"], ["y", "real"], ["z", "real"], ["w", "real"]],
+        "hypotheses": ["x >= 2", "y >= 3", "z >= 4", "w >= 5"],
+        "goal": "x * y * z * w >= 120",
+    }
 
-    def mock_proposer(_item: dict[str, Any], _policy: dict[str, Any]) -> tuple[list[str], str]:
+    def mock_proposer(item: dict[str, Any], _policy: dict[str, Any]) -> tuple[list[str], str]:
+        if item["name"] == "minif2f_quad_cut":
+            return [
+                "a + b == 999",  # false lemma -> must be rejected!
+                "a + b == 27",  # valid cut lemma -> subst a = 27 - b + C3 proves a^2 + b^2 == 369!
+            ], "mock_neural"
         return [
-            "a + b == 999",  # false lemma -> must be rejected!
-            "a + b == 27",  # valid cut lemma -> subst a = 27 - b + C3 proves a^2 + b^2 == 369!
-        ], "mock_neural"
+            "x * y >= 6",   # step1_ok -> accumulated into active_hyps!
+            "z * w >= 20",  # combines with accumulated `x * y >= 6` to prove `x * y * z * w >= 120`!
+        ], "mock_neural_chain"
 
     with tempfile.TemporaryDirectory() as td:
         trace_p = Path(td) / "trace.jsonl"
         rep = run_neural_symbolic_pass(
-            [hard_item],
+            [hard_item, chain_item],
             amdb_path=Path(td) / "t.amdb",
             policy_path=Path(td) / "missing_policy.json",
-            max_queries=1,
+            max_queries=2,
             cursor=0,
             trace_log_path=trace_p,
             proposer_fn=mock_proposer,
         )
         assert rep["wrong_acc"] == 0
-        assert rep["proved_count"] == 1, f"expected neural cut proof to succeed, got {rep}"
-        assert trace_p.exists() and len(trace_p.read_text(encoding="utf-8").strip().splitlines()) >= 1
+        assert rep["proved_count"] == 2, f"expected both single-cut and 2-cut chain proofs, got {rep}"
+        chain_rec = [r for r in rep["proved_records"] if r["id"] == "neural_sym.minif2f_two_cut_chain"]
+        assert chain_rec and "chain=2" in chain_rec[0]["method"], f"expected chain=2 proof, got {chain_rec}"
+        assert trace_p.exists() and len(trace_p.read_text(encoding="utf-8").strip().splitlines()) >= 2
         print(json.dumps({"self_test": "PASS", "report": rep}, indent=2))
     return 0
 

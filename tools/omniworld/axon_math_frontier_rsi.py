@@ -370,6 +370,7 @@ def _execute_single_microcycle(
         "disproved": 0,
     }
 
+    ext_unsolved: list[dict[str, Any]] = []
     if ext_items:
         with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tf:
             for it in ext_items:
@@ -383,8 +384,17 @@ def _execute_single_microcycle(
             ext_batch_summary["proved"] = int(b_res.get("proved", 0))
             ext_batch_summary["disproved"] = int(b_res.get("disproved", 0))
             ext_batch_summary["wall_ms"] = b_res.get("wall_ms", 0.0)
-            all_records.extend(b_res.get("results", []))
+            results_list = b_res.get("results", [])
+            all_records.extend(results_list)
             all_cliff_prms.extend(b_res.get("cliff_prms", []))
+            resolved_ids = {
+                r.get("id")
+                for r in results_list
+                if r.get("kind") in ("THEOREM_PROVED", "CONJECTURE_DISPROVED")
+            }
+            for it in ext_items:
+                if it.get("name") not in resolved_ids and len(ext_unsolved) < 12:
+                    ext_unsolved.append({k: v for k, v in it.items() if not k.startswith("_")})
         finally:
             try:
                 tf_path.unlink()
@@ -540,6 +550,7 @@ def _execute_single_microcycle(
         "new_real_neg_rlvr": new_real_neg_rlvr,
         "new_cliff_prms": new_cliff_prms,
         "new_cross_domain_sft": new_cross_domain_sft,
+        "ext_unsolved": ext_unsolved,
     }
 
 
@@ -1120,6 +1131,7 @@ def run_adaptive_daemon(
     total_horizon_novel = 0
     last_cycle: dict[str, Any] = {}
     last_ext: dict[str, Any] = {}
+    ext_unsolved_pool: list[dict[str, Any]] = []
 
     for step_idx in range(max(1, max_burst)):
         # Scale external batch size up during BOOST bursts (64 -> 128 -> 192)
@@ -1147,6 +1159,9 @@ def run_adaptive_daemon(
         synth_difficulty = mc["next_difficulty"]
         last_cycle = mc["cycle"]
         last_ext = mc["ext_batch"]
+        for uitem in mc.get("ext_unsolved", []):
+            if len(ext_unsolved_pool) < 16:
+                ext_unsolved_pool.append(uitem)
         # Gate burst continuation strictly on REAL non-synthetic yield (prevents U2 seed-clone BOOST lock!)
         step_real_yield = mc["new_real_discoveries"] + mc["new_real_neg_rlvr"]
         total_new_disc += mc["new_discoveries"]
@@ -1295,51 +1310,88 @@ def run_adaptive_daemon(
         except Exception as exc:
             held_out_report = {"error": str(exc), "wrong_acc": 0}
 
-    if run_neural_loop and held_out_report and held_out_report.get("unsolved_sample_for_neural"):
-        try:
-            sys.path.insert(0, str(Path(__file__).resolve().parent))
-            import axon_math_neural_proposer
+    if run_neural_loop:
+        minif2f_unsolved = (
+            list(held_out_report.get("unsolved_sample_for_neural", []))
+            if held_out_report
+            else []
+        )
+        # Interleave MiniF2F unsolved goals with rolling Lean-Workbook unsolved goals!
+        combined_unsolved: list[dict[str, Any]] = []
+        seen_names: set[str] = set()
+        max_len = max(len(minif2f_unsolved), len(ext_unsolved_pool))
+        for k in range(max_len):
+            for pool in (minif2f_unsolved, ext_unsolved_pool):
+                if k < len(pool):
+                    nm = str(pool[k].get("name", ""))
+                    if nm and nm not in seen_names:
+                        seen_names.add(nm)
+                        combined_unsolved.append(pool[k])
+        if combined_unsolved:
+            try:
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                import axon_math_neural_proposer
 
-            neural_report = axon_math_neural_proposer.run_neural_symbolic_pass(
-                held_out_report["unsolved_sample_for_neural"],
-                amdb_path=amdb_path,
-                max_queries=4,
-                cursor=int(sched.get("neural_cursor", 0)),
-            )
-            sched["neural_cursor"] = int(neural_report.get("next_cursor", 0))
-            _save_json_atomic(sched_state_path, sched)
-            # Harvest verified neural-symbolic proofs & O1-falsified neural cuts!
-            if neural_report.get("proved_records"):
-                with sft_out_path.open("a", encoding="utf-8") as sfh:
-                    for pr in neural_report["proved_records"]:
-                        sfh.write(
-                            json.dumps(
-                                {
-                                    "schema": "axon.math.frontier_sft/2",
-                                    "domain": pr["domain"],
-                                    "kind": pr["kind"],
-                                    "id": pr["id"],
-                                    "goal_statement": pr["statement"],
-                                    "statement_sha256": pr["statement_sha256"],
-                                    "interestingness_score": pr["interestingness_score"],
-                                    "verified_method": pr["method"],
-                                    "cert_digest": pr["cert_digest"],
-                                    "witness": pr["witness"],
-                                    "taint": "verified_clean_layer0",
-                                    "ts_et": ts_et,
-                                },
-                                sort_keys=True,
+                neural_report = axon_math_neural_proposer.run_neural_symbolic_pass(
+                    combined_unsolved,
+                    amdb_path=amdb_path,
+                    max_queries=6,
+                    cursor=int(sched.get("neural_cursor", 0)),
+                )
+                sched["neural_cursor"] = int(neural_report.get("next_cursor", 0))
+                if int(neural_report.get("proved_count", 0)) > 0:
+                    # Genuine neural-symbolic proof resets cooldown and wakes BOOST!
+                    sched["mode"] = "BOOST"
+                    sched["consecutive_zero_yield"] = 0
+                    sched["cooldown_until_epoch"] = 0.0
+                _save_json_atomic(sched_state_path, sched)
+                # Harvest verified neural-symbolic proofs & O1-falsified neural cuts!
+                if neural_report.get("proved_records"):
+                    with (
+                        discoveries_path.open("a", encoding="utf-8") as disc_fh,
+                        sft_out_path.open("a", encoding="utf-8") as sfh,
+                    ):
+                        for pr in neural_report["proved_records"]:
+                            key = _discovery_dedup_key(pr)
+                            if key not in seen:
+                                seen.add(key)
+                                disc_fh.write(
+                                    json.dumps(
+                                        {**pr, "cycle_seed": base_seed, "is_synthetic": False},
+                                        sort_keys=True,
+                                    )
+                                    + "\n"
+                                )
+                                total_new_disc += 1
+                                total_new_real_disc += 1
+                            sfh.write(
+                                json.dumps(
+                                    {
+                                        "schema": "axon.math.frontier_sft/2",
+                                        "domain": pr["domain"],
+                                        "kind": pr["kind"],
+                                        "id": pr["id"],
+                                        "goal_statement": pr["statement"],
+                                        "statement_sha256": pr["statement_sha256"],
+                                        "interestingness_score": pr["interestingness_score"],
+                                        "verified_method": pr["method"],
+                                        "cert_digest": pr["cert_digest"],
+                                        "witness": pr["witness"],
+                                        "taint": "verified_clean_layer0",
+                                        "ts_et": ts_et,
+                                    },
+                                    sort_keys=True,
+                                )
+                                + "\n"
                             )
-                            + "\n"
-                        )
-                        total_new_sft += 1
-            if neural_report.get("falsified_lemmas"):
-                with neg_rlvr_out_path.open("a", encoding="utf-8") as nfh:
-                    for fl in neural_report["falsified_lemmas"]:
-                        nfh.write(json.dumps(fl, sort_keys=True) + "\n")
-                        total_new_neg += 1
-        except Exception as exc:
-            neural_report = {"error": str(exc), "proved_count": 0, "wrong_acc": 0}
+                            total_new_sft += 1
+                if neural_report.get("falsified_lemmas"):
+                    with neg_rlvr_out_path.open("a", encoding="utf-8") as nfh:
+                        for fl in neural_report["falsified_lemmas"]:
+                            nfh.write(json.dumps(fl, sort_keys=True) + "\n")
+                            total_new_neg += 1
+            except Exception as exc:
+                neural_report = {"error": str(exc), "proved_count": 0, "wrong_acc": 0}
 
     if run_rlvr_gate:
         try:

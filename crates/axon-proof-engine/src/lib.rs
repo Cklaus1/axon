@@ -626,20 +626,22 @@ mod tests {
         let db = build_core_mathdb();
         let rep = run_frontier_hunter_suite(&db, 42);
         assert_eq!(rep.wrong_acc, 0);
-        // All 21 ecosystem theorems across Compression, ArchEvolve, Encoders, Gen Models, Axon OS/Metal/Cere/MiCode!
+        // All 23 ecosystem + analytic graceful-tree theorems proved!
         assert_eq!(
             rep.ecosystem_proved, rep.ecosystem_total,
             "expected all ecosystem theorems proved: {}/{}",
             rep.ecosystem_proved, rep.ecosystem_total
         );
-        // All 4 extremal sharp constants certified with BOTH Layer-0 proof at c* AND O1 tightness counterexample at c*+eps!
-        assert_eq!(rep.extremal_constants_certified, 4, "extremal={:?}", rep.extremal_discoveries);
+        assert!(rep.ecosystem_total >= 23);
+        // All 5 extremal sharp constants (4 fixed + 1 rotating parametric w=4) certified with Layer-0 proof + O1 tightness!
+        assert_eq!(rep.extremal_constants_certified, 5, "extremal={:?}", rep.extremal_discoveries);
         assert_eq!(rep.extremal_discoveries[0].sharp_constant_num, 3); // 3/12 = 1/4 Hadamard 4D!
         assert_eq!(rep.extremal_discoveries[1].sharp_constant_num, 4); // 4/12 = 1/3 MoE 3-expert!
         assert_eq!(rep.extremal_discoveries[2].sharp_constant_num, 4); // 4/4 = 1 cyclic sextic!
         assert_eq!(rep.extremal_discoveries[3].sharp_constant_num, 16); // 16/16 = 1 -> 1 >= 4*p*(1-p)!
-        // Graceful Tree Conjecture SAT/LRAT hunter: spider(2,2,2), lobster(8), random Prufer(7)!
-        assert_eq!(rep.graceful_trees_verified, 3, "graceful={:?}", rep.graceful_discoveries);
+        assert_eq!(rep.extremal_discoveries[4].sharp_constant_num, 8); // seed=42 -> w=4, den=10 -> 8/10 = 4/5!
+        // Graceful Tree Conjecture SAT/LRAT + progressive n=8..12 Prufer hunter (7 verified trees!)
+        assert_eq!(rep.graceful_trees_verified, 7, "graceful={:?}", rep.graceful_discoveries);
         assert_eq!(rep.graceful_counterexamples_found, 0);
         // Defensive cryptanalysis audits: Wiener RSA, Fermat close-prime RSA, Ascon 5-bit S-box DDT=8 + LRAT!
         assert_eq!(rep.crypto_audits_verified, 3, "crypto={:?}", rep.crypto_audits);

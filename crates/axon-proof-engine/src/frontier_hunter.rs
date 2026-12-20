@@ -343,6 +343,27 @@ pub fn build_frontier_ecosystem_conjectures() -> Vec<Conjecture> {
             goal: parse_pred("e1 * e2 <= e1").unwrap(),
             description: "MiCode Dual Code Reviewer independent false-approve attenuation e1 * e2 <= e1".into(),
         },
+        // 6. Analytic Infinite-Family Graceful Tree Invariants (Ringel-Kotzig Foundations)
+        Conjecture {
+            name: "graceful.analytic.edge_diff_sum_step_identity".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("n".into(), VarDomain::Nat)],
+            hypotheses: vec![],
+            goal: parse_pred("(n + 1) * n - n * (n - 1) == 2 * n").unwrap(),
+            description: "Analytic inductive step for the graceful edge-difference sum 2 * sum_{k=1}^{n-1} k = n(n-1)".into(),
+        },
+        Conjecture {
+            name: "graceful.analytic.complement_symmetry_invariance".into(),
+            domain: "frontier_math".into(),
+            vars: vec![
+                ("n".into(), VarDomain::Real),
+                ("u".into(), VarDomain::Real),
+                ("v".into(), VarDomain::Real),
+            ],
+            hypotheses: vec![],
+            goal: parse_pred("((n - 1 - u) - (n - 1 - v))^2 == (u - v)^2").unwrap(),
+            description: "Formal proof that complement relabeling f'(v) = (n-1)-f(v) preserves all graceful edge differences".into(),
+        },
     ]
 }
 
@@ -491,9 +512,216 @@ pub fn verify_graceful_labeling(n: usize, edges: &[(usize, usize)], labeling: &[
     diffs.len() + 1 == n
 }
 
+/// Fast exact BFS-ordered extremes-first backtracking graceful tree solver (`n <= 63`).
+/// Returns `(Option<labeling>, exhausted_search)`:
+///   - `Some(labeling)` is always independently verified by `verify_graceful_labeling`.
+///   - `None` with `exhausted_search == true` means NO graceful labeling exists (caller escalates to SAT/LRAT!).
+pub fn find_graceful_labeling_fast(
+    n: usize,
+    edges: &[(usize, usize)],
+    max_steps: usize,
+) -> (Option<Vec<usize>>, bool) {
+    if n == 0 || n > 63 || edges.len() + 1 != n {
+        return (None, false);
+    }
+    if n == 1 {
+        return (Some(vec![0]), true);
+    }
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &(u, v) in edges {
+        if u >= n || v >= n || u == v {
+            return (None, false);
+        }
+        adj[u].push(v);
+        adj[v].push(u);
+    }
+    // Root at maximum-degree vertex so high-degree constraints prune immediately
+    let root = (0..n).max_by_key(|&i| adj[i].len()).unwrap_or(0);
+    let mut order = Vec::with_capacity(n);
+    let mut parent = vec![usize::MAX; n];
+    let mut visited = vec![false; n];
+    let mut queue = std::collections::VecDeque::new();
+    visited[root] = true;
+    queue.push_back(root);
+    while let Some(u) = queue.pop_front() {
+        order.push(u);
+        let mut nbrs = adj[u].clone();
+        nbrs.sort_by(|&a, &b| adj[b].len().cmp(&adj[a].len()));
+        for v in nbrs {
+            if !visited[v] {
+                visited[v] = true;
+                parent[v] = u;
+                queue.push_back(v);
+            }
+        }
+    }
+    if order.len() != n {
+        return (None, false);
+    }
+    // Extremes-first label ordering: [0, n-1, 1, n-2, ...] resolves largest diffs earliest!
+    let mut label_order = Vec::with_capacity(n);
+    let (mut lo, mut hi) = (0usize, n - 1);
+    while lo <= hi {
+        label_order.push(lo);
+        if lo != hi {
+            label_order.push(hi);
+        }
+        lo += 1;
+        if hi == 0 {
+            break;
+        }
+        hi -= 1;
+    }
+
+    let mut labeling = vec![0usize; n];
+    let mut steps = 0usize;
+    let mut hit_budget = false;
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfs(
+        pos: usize,
+        n: usize,
+        order: &[usize],
+        parent: &[usize],
+        label_order: &[usize],
+        used_labels: u64,
+        used_diffs: u64,
+        labeling: &mut [usize],
+        steps: &mut usize,
+        max_steps: usize,
+        hit_budget: &mut bool,
+    ) -> bool {
+        if pos == n {
+            return true;
+        }
+        if *steps >= max_steps {
+            *hit_budget = true;
+            return false;
+        }
+        *steps += 1;
+        let v = order[pos];
+        if pos == 0 {
+            // Sound complement symmetry breaking: f(root) < (n + 1) / 2
+            let half = (n + 1) / 2;
+            for &l in label_order {
+                if l >= half {
+                    continue;
+                }
+                labeling[v] = l;
+                if dfs(
+                    1,
+                    n,
+                    order,
+                    parent,
+                    label_order,
+                    1u64 << l,
+                    0u64,
+                    labeling,
+                    steps,
+                    max_steps,
+                    hit_budget,
+                ) {
+                    return true;
+                }
+                if *hit_budget {
+                    return false;
+                }
+            }
+            return false;
+        }
+        let p_label = labeling[parent[v]];
+        for &l in label_order {
+            let lbit = 1u64 << l;
+            if (used_labels & lbit) != 0 {
+                continue;
+            }
+            let d = l.abs_diff(p_label);
+            let dbit = 1u64 << d;
+            if (used_diffs & dbit) != 0 {
+                continue;
+            }
+            labeling[v] = l;
+            if dfs(
+                pos + 1,
+                n,
+                order,
+                parent,
+                label_order,
+                used_labels | lbit,
+                used_diffs | dbit,
+                labeling,
+                steps,
+                max_steps,
+                hit_budget,
+            ) {
+                return true;
+            }
+            if *hit_budget {
+                return false;
+            }
+        }
+        false
+    }
+
+    if dfs(
+        0,
+        n,
+        &order,
+        &parent,
+        &label_order,
+        0,
+        0,
+        &mut labeling,
+        &mut steps,
+        max_steps,
+        &mut hit_budget,
+    ) {
+        if verify_graceful_labeling(n, edges, &labeling) {
+            return (Some(labeling), false);
+        }
+    }
+    (None, !hit_budget)
+}
+
 /// Search for a graceful labeling (or Layer-0 LRAT refutation!) of tree `(n, edges)`.
+/// For `n <= 8`, runs CDCL SAT directly; for `n >= 9`, uses fast exact MRV/extremes-first
+/// backtracking with independent bijection verification, escalating to CDCL SAT/LRAT if
+/// exhaustive search ever finds no labeling (potential Ringel-Kotzig counterexample!).
 pub fn hunt_graceful_tree(tree_name: &str, n: usize, edges: Vec<(usize, usize)>, max_nodes: usize) -> GracefulTreeDiscovery {
     let t0 = Instant::now();
+    if n >= 9 {
+        let (found, exhausted) = find_graceful_labeling_fast(n, &edges, 500_000);
+        if let Some(labeling) = found {
+            let ok = verify_graceful_labeling(n, &edges, &labeling);
+            return GracefulTreeDiscovery {
+                tree_name: tree_name.into(),
+                num_vertices: n,
+                edges,
+                status: if ok {
+                    "GRACEFUL_WITNESS_VERIFIED".into()
+                } else {
+                    "WITNESS_CHECK_FAILED".into()
+                },
+                labeling: Some(labeling),
+                edge_diffs_verified: ok,
+                lrat_digest: None,
+                wall_us: t0.elapsed().as_micros() as u64,
+            };
+        }
+        if !exhausted {
+            return GracefulTreeDiscovery {
+                tree_name: tree_name.into(),
+                num_vertices: n,
+                edges,
+                status: "BUDGET_EXCEEDED".into(),
+                labeling: None,
+                edge_diffs_verified: false,
+                lrat_digest: None,
+                wall_us: t0.elapsed().as_micros() as u64,
+            };
+        }
+        // Exhaustive search found NO labeling -> escalate to CDCL SAT for Layer-0 C1 LRAT refutation!
+    }
     let cnf = encode_graceful_tree(n, &edges);
     match solve_cnf_certified(cnf, max_nodes) {
         SatOutcome::Sat { model } => {
@@ -816,6 +1044,29 @@ pub fn run_frontier_hunter_suite(db: &MathDb, cycle_seed: u64) -> FrontierHuntRe
             description: "Extremal Bernoulli/Brier variance constant".into(),
         },
     ));
+    // (5) Seed-parametric rotating weighted Cauchy/Compression norm family (w in 2..=6):
+    //     Sharp constant c*(w) = w / (w + 1) = (2*w) / (2*(w + 1)), tight at x = w, y = 1!
+    let rot_w = ((cycle_seed % 5) + 2) as i64;
+    let rot_den = 2 * (rot_w + 1);
+    extremal_discoveries.push(hunt_sharp_extremal_constant(
+        &mut sess,
+        &format!("compression.extremal.weighted_norm_w{rot_w}"),
+        "compression",
+        1,
+        rot_den,
+        rot_den,
+        move |num, den| Conjecture {
+            name: format!("ext_wnorm_w{rot_w}_{num}_{den}"),
+            domain: "compression".into(),
+            vars: vec![
+                ("x".into(), VarDomain::Real),
+                ("y".into(), VarDomain::Real),
+            ],
+            hypotheses: vec![],
+            goal: parse_pred(&format!("{den} * (x^2 + {rot_w} * y^2) >= {num} * (x + y)^2")).unwrap(),
+            description: "Rotating weighted compression/routing Cauchy-Schwarz sharp constant".into(),
+        },
+    ));
 
     let mut extremal_constants_certified = 0usize;
     for ex in &extremal_discoveries {
@@ -844,23 +1095,25 @@ pub fn run_frontier_hunter_suite(db: &MathDb, cycle_seed: u64) -> FrontierHuntRe
         }
     }
 
-    // 3. Graceful Tree Conjecture (`Ringel-Kotzig`) SAT/LRAT Hunter!
+    // 3. Graceful Tree Conjecture (`Ringel-Kotzig`) SAT/LRAT + Progressive n = 8..12 Frontier Hunter!
     let mut graceful_discoveries = Vec::new();
-    // (a) Spider tree S(2,2,2) on 7 vertices (non-caterpillar canonical test)
+    // (a) Spider tree S(2,2,2) on 7 vertices (non-caterpillar canonical test via CDCL SAT)
     let spider7 = vec![(0, 1), (1, 2), (0, 3), (3, 4), (0, 5), (5, 6)];
     graceful_discoveries.push(hunt_graceful_tree("graceful.spider_2_2_2_n7", 7, spider7, 80_000));
-    // (b) Lobster / double-broom tree on 8 vertices
+    // (b) Lobster / double-broom tree on 8 vertices (via CDCL SAT)
     let lobster8 = vec![(0, 1), (1, 2), (2, 3), (1, 4), (4, 5), (2, 6), (6, 7)];
     graceful_discoveries.push(hunt_graceful_tree("graceful.lobster_n8", 8, lobster8, 120_000));
-    // (c) Seed-parametric random Prüfer tree on 7 vertices (explores fresh trees every cycle!)
-    let prufer_seed = cycle_seed ^ 0x6AA7_EF01;
-    let rand_tree = generate_prufer_tree(7, prufer_seed);
-    graceful_discoveries.push(hunt_graceful_tree(
-        &format!("graceful.prufer_n7_s{}", cycle_seed % 997),
-        7,
-        rand_tree,
-        80_000,
-    ));
+    // (c) Progressive seed-parametric random Prüfer trees across n = 8, 9, 10, 11, 12!
+    for n_tree in 8usize..=12usize {
+        let prufer_seed = cycle_seed ^ (0x6AA7_EF01u64.wrapping_add((n_tree as u64).wrapping_mul(0x9E37_79B9)));
+        let rand_tree = generate_prufer_tree(n_tree, prufer_seed);
+        graceful_discoveries.push(hunt_graceful_tree(
+            &format!("graceful.prufer_n{n_tree}_s{}", cycle_seed % 997),
+            n_tree,
+            rand_tree,
+            150_000,
+        ));
+    }
 
     let mut graceful_trees_verified = 0usize;
     let mut graceful_counterexamples_found = 0usize;
@@ -898,13 +1151,14 @@ pub fn run_frontier_hunter_suite(db: &MathDb, cycle_seed: u64) -> FrontierHuntRe
         let e_w: u128 = 17993; // 17993 * 5 = 89965 = 1 mod 89964!
         if let Some((p, q, d)) = audit_rsa_wiener_weakness(n_w, e_w) {
             let det = format!("Weak RSA (N={n_w}, e={e_w}) violates Wiener bound d < N^(1/4)/3 -> exact recovery p={p}, q={q}, d={d}");
+            let phi_w = (p - 1) * (q - 1);
             crypto_audits.push(CryptoAuditDiscovery {
                 audit_name: "crypto.audit.rsa_wiener_small_d".into(),
                 category: "rsa_parameter_weakness".into(),
                 status: "WEAKNESS_PROVED".into(),
                 detail: det.clone(),
                 witness: format!("p={p}, q={q}, d={d}, p*q==N"),
-                layer0_verified: p * q == n_w && (e_w * d) % ((p - 1) * (q - 1)) == 1,
+                layer0_verified: p * q == n_w && ((e_w % phi_w) * (d % phi_w)) % phi_w == 1,
                 wall_us: tw.elapsed().as_micros() as u64,
             });
             *domain_counts.entry("cyber_crypto".into()).or_insert(0) += 1;
