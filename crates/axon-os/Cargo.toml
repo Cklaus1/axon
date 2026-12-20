@@ -40,6 +40,10 @@ path = "src/bin/axon_browser.rs"
 name = "axon-app"
 path = "src/bin/axon_app.rs"
 
+[[bin]]
+name = "axon-shield"
+path = "src/bin/axon_shield.rs"
+
 [lib]
 name = "axon_os"
 path = "src/lib.rs"

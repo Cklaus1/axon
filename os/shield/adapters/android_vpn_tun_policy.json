@@ -1,0 +1,33 @@
+{
+  "schema": "axon.os.shield_android_vpn_tun/1",
+  "mode": "always_on_zero_root_vpnservice_tun",
+  "tailscale_compat": true,
+  "layers": {
+    "layer_1_arm_mte": {
+      "required_mode": "sync",
+      "mitigates": "zero_click_memory_corruption"
+    },
+    "layer_2_hardening_aapm": {
+      "require_aapm": true,
+      "disable_2g": true,
+      "lock_usb_data_when_locked": true,
+      "require_selinux_enforcing": true,
+      "daily_auto_reboot_hours": 24
+    },
+    "layer_3_vpn_tun_c2_killswitch": {
+      "dns_dga_entropy_threshold": 3.6,
+      "block_ja4_denylist": [
+        "t13d1516h2_badc0ffee001_deadbeef0001"
+      ],
+      "block_spyware_domains": [
+        "pegasus-c2.invalid",
+        "predator-stage.invalid",
+        "graphite-relay.invalid"
+      ]
+    },
+    "layer_4_mobile_mvt_scanner": {
+      "stix2_compat": true,
+      "inspect": ["bugreport", "packages", "sms_links", "dns_logs", "processes"]
+    }
+  }
+}

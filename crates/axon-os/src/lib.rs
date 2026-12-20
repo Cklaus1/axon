@@ -57,6 +57,7 @@ pub mod run_ledger;
 pub mod runtime;
 pub mod sensor_bus;
 pub mod shell;
+pub mod shield;
 pub mod ship_ready;
 pub mod supervisor;
 pub mod task;

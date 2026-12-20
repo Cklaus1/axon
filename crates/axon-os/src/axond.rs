@@ -208,6 +208,7 @@ pub struct AxondState {
     pub intent_bus: crate::ecosystem::OsIntentBus,
     pub weight_pool: crate::ecosystem::ResidentWeightPool,
     pub signed_registry: crate::ecosystem::SignedRegistryClient,
+    pub shield: crate::shield::ShieldEngine,
 }
 
 fn parse_calibration_key(params: &serde_json::Value) -> Result<crate::route::CalibrationKey, String> {
@@ -351,6 +352,10 @@ impl AxondState {
             "pool.reserve_kv" => self.rpc_pool_reserve_kv(sid, &req.params),
             "registry.status" => self.rpc_registry_status(sid),
             "appliance.plan" => self.rpc_appliance_plan(sid, &req.params),
+            "shield.status" => self.rpc_shield_status(sid),
+            "shield.scan_event" => self.rpc_shield_scan_event(sid, &req.params),
+            "shield.quarantine_peer" => self.rpc_shield_quarantine_peer(sid, &req.params),
+            "shield.mobile_audit" => self.rpc_shield_mobile_audit(sid, &req.params),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
     }
@@ -2030,6 +2035,7 @@ impl AxondState {
             intent_bus: crate::ecosystem::OsIntentBus::new(),
             weight_pool: crate::ecosystem::ResidentWeightPool::new(4096),
             signed_registry: crate::ecosystem::SignedRegistryClient::default(),
+            shield: crate::shield::ShieldEngine::new(),
         })
     }
 
@@ -2242,6 +2248,89 @@ impl AxondState {
         let kvm_available = std::path::Path::new("/dev/kvm").exists();
         let plan = crate::appliance::build_appliance_plan(platform, bind_address, kvm_available)?;
         serde_json::to_value(&plan).map_err(|e| e.to_string())
+    }
+
+    fn rpc_shield_status(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        serde_json::to_value(&self.shield.status()).map_err(|e| e.to_string())
+    }
+
+    fn rpc_shield_scan_event(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let kind = params.get("kind").and_then(|v| v.as_str()).unwrap_or("dns");
+        let ts = now_epoch_ms();
+        match kind {
+            "dns" => {
+                let domain = params.get("domain").and_then(|v| v.as_str()).ok_or("shield.scan_event: missing `domain`")?;
+                let verdict = self.shield.dns.evaluate_domain(domain);
+                if verdict.blocked {
+                    self.shield.record_alert(
+                        ts,
+                        crate::shield::ShieldAlert {
+                            plugin: "ai_dns_sinkhole".into(),
+                            rule_id: format!("DNS-{}", verdict.reason.to_uppercase()),
+                            severity: verdict.severity,
+                            mitre_tactic: Some("TA0011:CommandAndControl".into()),
+                            summary: format!("Blocked domain `{}` ({})", verdict.domain, verdict.reason),
+                            peer_id: params.get("peer_id").and_then(|v| v.as_str()).map(str::to_string),
+                            recommended_action: "sinkhole_nxdomain".into(),
+                        },
+                    );
+                }
+                serde_json::to_value(&verdict).map_err(|e| e.to_string())
+            }
+            "egress" => {
+                let payload = params.get("payload").and_then(|v| v.as_str()).unwrap_or("");
+                let peer_id = params.get("peer_id").and_then(|v| v.as_str());
+                if let Some(alert) = self.shield.exfil.inspect_egress(payload, peer_id) {
+                    let rec = self.shield.record_alert(ts, alert);
+                    serde_json::to_value(&rec).map_err(|e| e.to_string())
+                } else {
+                    Ok(serde_json::json!({ "clean": true }))
+                }
+            }
+            other => Err(format!("shield.scan_event: unsupported kind `{other}`")),
+        }
+    }
+
+    fn rpc_shield_quarantine_peer(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let peer_id = params.get("peer_id").and_then(|v| v.as_str()).ok_or("shield.quarantine_peer: missing `peer_id`")?;
+        let reason = params.get("reason").and_then(|v| v.as_str()).unwrap_or("operator_rtr_quarantine");
+        self.shield.firewall.quarantine_peer(peer_id, reason);
+        let plan = crate::shield::build_rtr_containment_plan(peer_id, &[], reason);
+        serde_json::to_value(&plan).map_err(|e| e.to_string())
+    }
+
+    fn rpc_shield_mobile_audit(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let model = params.get("device_model").and_then(|v| v.as_str()).unwrap_or("Android-Fold7");
+        let mte_mode = match params.get("mte_mode").and_then(|v| v.as_str()).unwrap_or("sync") {
+            "async" => crate::shield::ArmMteMode::Async,
+            "disabled" => crate::shield::ArmMteMode::Disabled,
+            "unsupported" => crate::shield::ArmMteMode::Unsupported,
+            _ => crate::shield::ArmMteMode::Sync,
+        };
+        let str_list = |key: &str| -> Vec<String> {
+            params
+                .get(key)
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+                .unwrap_or_default()
+        };
+        let posture = crate::shield::AndroidDevicePosture {
+            device_model: model.to_string(),
+            mte_mode,
+            aapm_enabled: params.get("aapm_enabled").and_then(|v| v.as_bool()).unwrap_or(true),
+            two_g_disabled: params.get("two_g_disabled").and_then(|v| v.as_bool()).unwrap_or(true),
+            usb_data_locked_while_locked: params.get("usb_data_locked").and_then(|v| v.as_bool()).unwrap_or(true),
+            selinux_enforcing: params.get("selinux_enforcing").and_then(|v| v.as_bool()).unwrap_or(true),
+            rogue_accessibility_services: str_list("rogue_accessibility_services"),
+            rogue_device_admins: str_list("rogue_device_admins"),
+            hours_since_last_reboot: params.get("hours_since_reboot").and_then(|v| v.as_u64()).unwrap_or(8) as u32,
+        };
+        let report = crate::shield::audit_android_hardening(&posture);
+        serde_json::to_value(&report).map_err(|e| e.to_string())
     }
     fn rpc_microvm_pool_warm(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         let _sess = self.require_active_session(sid)?;
@@ -3149,6 +3238,7 @@ mod tests {
             intent_bus: crate::ecosystem::OsIntentBus::new(),
             weight_pool: crate::ecosystem::ResidentWeightPool::new(4096),
             signed_registry: crate::ecosystem::SignedRegistryClient::default(),
+            shield: crate::shield::ShieldEngine::new(),
         }
     }
 

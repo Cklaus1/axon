@@ -694,6 +694,28 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
             let bind_address = cmd.get(3).cloned().unwrap_or_else(|| "127.0.0.1".into());
             Ok(("appliance.plan".into(), serde_json::json!({ "platform": platform, "bind_address": bind_address })))
         }
+        "shield" => {
+            if cmd.len() < 2 {
+                return Err("usage: shield status | shield dns <domain> | shield quarantine <peer_id> [reason] | shield mobile-audit [model]".into());
+            }
+            match cmd[1].as_str() {
+                "status" => Ok(("shield.status".into(), serde_json::json!({}))),
+                "dns" => {
+                    let domain = cmd.get(2).ok_or("usage: shield dns <domain>")?;
+                    Ok(("shield.scan_event".into(), serde_json::json!({ "kind": "dns", "domain": domain })))
+                }
+                "quarantine" => {
+                    let peer = cmd.get(2).ok_or("usage: shield quarantine <peer_id> [reason]")?;
+                    let reason = cmd.get(3).cloned().unwrap_or_else(|| "operator_rtr_quarantine".into());
+                    Ok(("shield.quarantine_peer".into(), serde_json::json!({ "peer_id": peer, "reason": reason })))
+                }
+                "mobile-audit" => {
+                    let model = cmd.get(2).cloned().unwrap_or_else(|| "Android-Fold7".into());
+                    Ok(("shield.mobile_audit".into(), serde_json::json!({ "device_model": model })))
+                }
+                other => Err(format!("unknown shield subcommand `{other}`")),
+            }
+        }
         other => Err(format!("unknown command `{other}`")),
     }
 }
