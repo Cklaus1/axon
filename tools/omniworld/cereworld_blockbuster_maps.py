@@ -1271,7 +1271,7 @@ export function initBlockbusterMaps(ctx) {
 
   const addGodRayShaft = (x, y, z, h, rTop, rBot, hex, opacity, tiltX, tiltZ) => {
     const geo = new THREE.CylinderGeometry(rTop || 1.2, rBot || 5.2, h || 24, 24, 1, true);
-    const baseOp = Math.min(0.11, (opacity || 0.075) * 1.15);
+    const baseOp = Math.min(0.022, (opacity || 0.04) * 0.35);
     const mat = new THREE.ShaderMaterial({
       uniforms: {
         uColor: { value: new THREE.Color(hex || 0xfde68a) },
@@ -2021,7 +2021,7 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('mod_trim_cyber_overpass.glb', -140, 0, -172, 16.0, -0.25, d2);
     mountGlb('spinner9_flying_car.glb', -152, 4.5, -132, 2.1, 0.5, d2);
     mountGlb('neon_harbor_market_stall.glb', -146, 0, -126, 4.6, -0.3, d2);
-    mountGlb('neon_harbor_artisan_kiosk.glb', -172, 0, -130, 4.8, 0.4, d2);
+    mountGlb('neon_harbor_market_stall.glb', -172, 0, -130, 4.8, 0.4, d2);
     // Wave 47B: Bespoke CereBuild v2.5 Titanium & Glass Bio-Clinic Pavilion in d1 & Dr. Sera's Undercity d2
     mountGlb('neon_cyber_clinic_3d.glb', -20, 0, -24, 9.5, 0.38, d1);
     mountGlb('neon_cyber_clinic_3d.glb', -162, 0, -142, 10.5, 0.22, d2);
@@ -2039,7 +2039,7 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('nh_street_kiosk_clutter_3d.glb', 13.5, 0, -8.5, 2.0, -0.4, d1);
     mountGlb('nh_street_kiosk_clutter_3d.glb', -14.5, 0, -18.0, 2.0, 0.2, d1);
     mountGlb('nh_street_kiosk_clutter_3d.glb', 14.5, 0, -18.0, 2.0, -0.2, d1);
-    mountGlb('neon_harbor_artisan_kiosk.glb', -138, 0, -128, 4.8, 0.35, d2);
+    mountGlb('neon_harbor_market_stall.glb', -138, 0, -128, 4.8, 0.35, d2);
     mountGlb('neon_megatower_3d.glb', -210, 0, -230, 32.0, 0.6, root);
     mountGlb('neon_megatower_3d.glb', 210, 0, -230, 32.0, -0.6, root);
     // Wave 43B: 20 CereBuild v2.4 Art-Deco multi-material Cyberpunk Megatowers framing Neon Harbor skyline (replaces flat boxes!)
@@ -3663,8 +3663,6 @@ export function initBlockbusterMaps(ctx) {
     addFlipbookFx(145, gh(145, -125) + 0.8, -125, 2.2, 3.0, 'fire');
     addFlipbookFx(0, gh(0, 120) + 0.8, 120, 2.0, 2.8, 'fire');
     // Wave 57: Foreground hero-sightline braziers & Aethergate rift arcane discharges
-    addFlipbookFx(-6.2, gh(-6.2, -7.5) + 0.8, -7.5, 1.5, 2.2, 'fire');
-    addFlipbookFx(6.2, gh(6.2, -7.5) + 0.8, -7.5, 1.5, 2.2, 'fire');
     addFlipbookFx(-4.5, gh(-4.5, -24) + 3.2, -24, 2.6, 3.2, 'arcane');
     addFlipbookFx(4.5, gh(4.5, -24) + 3.2, -24, 2.6, 3.2, 'arcane');
     // Wave 47B: Diagonal nine-arch aqueduct spanning the valley plus a second distant span
@@ -3734,7 +3732,7 @@ export function initBlockbusterMaps(ctx) {
     addVfxLayer('valley_sun_pollen', 320, 0xfef3c7, 0.18, 0, 1.0, 0, 65, 16, 65, 0.22, 0.7);
     addVfxLayer('forge_hearth_embers', 220, 0xf97316, 0.38, -14, 1.0, -8, 6, 9, 6, 1.6, 0.6);
     addVfxLayer('bazaar_lantern_motes', 200, 0xfbbf24, 0.24, 0, 2.2, 6, 26, 8, 26, 0.35, 0.5);
-    addVfxLayer('river_mist', 220, 0xbae6fd, 0.54, 16, 0.4, 8, 14, 3.5, 14, 0.35, 0.4);
+    addVfxLayer('river_mist', 220, 0xbae6fd, 0.54, 28, 0.4, 22, 14, 3.5, 14, 0.35, 0.4);
     addVfxLayer('aqueduct_mist_spray', 240, 0xbae6fd, 0.36, 0, 2.2, -26, 22, 9, 18, 0.50, 0.6);
   }
   else if (worldId === 'neon_harbor') {
@@ -3879,10 +3877,20 @@ export function initBlockbusterMaps(ctx) {
     // Animated Fresnel Reflective Sunken Crypt Floodwater with glowing turquoise-amber caustics!
     const scWaterMat = _makeFresnelWaterMat(THREE, 0x08344a, 0x22d3ee, 0xff8c42, 0.86);
     fresnelWaterMats.push(scWaterMat);
-    const sunkenWater = new THREE.Mesh(new THREE.CircleGeometry(72, 48), scWaterMat);
+    const sunkenWater = new THREE.Mesh(new THREE.RingGeometry(17.5, 72, 48), scWaterMat);
     sunkenWater.rotation.x = -Math.PI / 2;
-    sunkenWater.position.set(0, 0.16, -14);
+    sunkenWater.position.set(0, 0.14, -14);
     root.add(sunkenWater);
+    const pbrTexCobbleMoss = _loadPbr('pbr_detail_cobble_moss.jpg', 8, 8, true);
+    const pbrNormCobbleMoss = _loadPbr('pbr_detail_cobble_moss_normal.jpg', 8, 8, false);
+    const naveFloor = new THREE.Mesh(
+      new THREE.CircleGeometry(18.5, 48),
+      new THREE.MeshStandardMaterial({ color: 0x3b3545, map: pbrTexCobbleMoss, normalMap: pbrNormCobbleMoss, roughness: 0.72 })
+    );
+    naveFloor.rotation.x = -Math.PI / 2;
+    naveFloor.position.set(0, 0.17, -14);
+    naveFloor.receiveShadow = true;
+    root.add(naveFloor);
     // Sculpted Gothic crypt shrines & ruined arches enclosing the hall
     [[-18, -18, 0.6], [18, -18, -0.6], [-22, -4, 1.2], [22, -4, -1.2], [0, -36, 0]].forEach(([gx, gz, rot]) => {
       mountGlb('catacomb_ruined_arch_3d.glb', gx, 0, gz, 9.2, rot, root);
@@ -3960,8 +3968,8 @@ export function initBlockbusterMaps(ctx) {
     [
       [278, 12.2, -162, 2.2, 1.8, 'steam'], [-282, 7.2, 160, 2.4, 1.8, 'steam'],
       [-15, 0.8, -18, 1.5, 1.8, 'fire'], [15, 0.8, -18, 1.5, 1.8, 'fire'],
-      [0, 0.5, -14, 2.4, 2.0, 'steam'], [4, 0.5, -24, 2.2, 1.9, 'steam'],
-      [-4, 0.5, -34, 2.2, 1.9, 'steam'], [0, 0.6, -42, 1.6, 1.6, 'fire'],
+      [-15.2, 0.6, -14, 2.4, 2.0, 'steam'], [15.2, 0.6, -24, 2.2, 1.9, 'steam'],
+      [-15.2, 0.6, -34, 2.2, 1.9, 'steam'], [15.2, 0.6, -42, 1.6, 1.6, 'fire'],
     ].forEach(([fx, fy, fz, fw, fh, fm]) => addFlipbookFx(fx, fy, fz, fw, fh, fm));
     addVfxLayer('pit_tire_smoke', 180, 0xe2e8f0, 0.42, 0, 0.22, -6, 3.0, 0.85, 6.0, 0.42, 0.5);
     addVfxLayer('track_heat_haze', 140, 0xfef08a, 0.36, 0, 0.6, -24, 12, 2.2, 28, 0.38, 0.4);
@@ -5032,7 +5040,7 @@ export function initBlockbusterMaps(ctx) {
     const pomSet = worldId === 'neon_harbor' || worldId === 'sunset_speedway'
       ? { col: 'pbr_detail_wet_asphalt.jpg', h: 'pbr_pom_asphalt_height.jpg', scale: 0.035 }
       : (worldId === 'sunken_catacombs'
-        ? { col: 'pbr_detail_crypt_flagstone.jpg', h: 'pbr_pom_crypt_height.jpg', scale: 0.045 }
+        ? { col: 'pbr_detail_cobble_moss.jpg', h: 'pbr_pom_cobble_height.jpg', scale: 0.042 }
         : { col: 'pbr_detail_cobble_moss.jpg', h: 'pbr_pom_cobble_height.jpg', scale: 0.042 });
     const pomColTex = _loadPbr(pomSet.col, 8, 8, true);
     const pomHTex = _loadPbr(pomSet.h, 8, 8, false);
@@ -5103,7 +5111,7 @@ export function initBlockbusterMaps(ctx) {
     if (worldId !== 'zen_sanctuary' && worldId !== 'sunset_speedway') {
       const pomDisc = new THREE.Mesh(new THREE.CircleGeometry(14.5, 48), pomMat);
       pomDisc.rotation.x = -Math.PI / 2;
-      const pomY = (worldId === 'neon_harbor' || worldId === 'sunken_catacombs') ? 0.16 : (worldId === 'chat_sandbox' ? 0.02 : ((worldId === 'founders_campus' || worldId === 'taste_arena') ? 0.28 : gh(0, 0) + 0.04));
+      const pomY = (worldId === 'neon_harbor' || worldId === 'sunken_catacombs') ? 0.16 : (worldId === 'chat_sandbox' ? -0.02 : ((worldId === 'founders_campus' || worldId === 'taste_arena') ? 0.28 : gh(0, 0) + 0.04));
       pomDisc.position.set(0, pomY, -2);
       pomDisc.name = 'CereWorld_POMReliefPlaza';
       root.add(pomDisc);
@@ -5181,7 +5189,7 @@ export function initBlockbusterMaps(ctx) {
       _qg.fillStyle = '#0f1420'; _qg.fillRect(0, 0, 512, 320);
       _qg.strokeStyle = '#f59e0b'; _qg.lineWidth = 6; _qg.strokeRect(6, 6, 500, 308);
       _qg.fillStyle = '#fbbf24'; _qg.font = 'bold 22px Georgia, serif'; _qg.textAlign = 'left';
-      _qg.fillText('CERELEGENDS • ' + worldId.toUpperCase().replace(/_/g, ' '), 20, 38);
+      _qg.fillText(worldId.toUpperCase().replace(/_/g, ' ') + ' • GUILD BOARD', 20, 38);
       _qg.fillStyle = '#fde68a'; _qg.font = 'bold 20px sans-serif';
       _qg.fillText('ACT I: ' + _qb.title.slice(0, 38), 20, 78);
       _qg.fillStyle = '#e2e8f0'; _qg.font = '16px sans-serif';
@@ -5191,7 +5199,7 @@ export function initBlockbusterMaps(ctx) {
         _qg.fillText('  • ' + line, 20, 154 + i * 30);
       });
       _qg.fillStyle = '#22c55e'; _qg.font = 'bold 17px sans-serif';
-      _qg.fillText('◆ ACTIVE QUEST · CERELEGENDS P_CONTRA = 0.0', 20, 290);
+      _qg.fillText('◆ ACTIVE CONTRACT · SEEK DISTRICT KEEPER', 20, 290);
     }
     const _wmQTex = new THREE.CanvasTexture(_qcv);
     const _wmPanelR = new THREE.Mesh(
@@ -5215,17 +5223,7 @@ export function initBlockbusterMaps(ctx) {
     root.add(_wmRoot);
     diegeticSignCount += 2;
 
-    // Wave 34: Subtle diegetic ground interaction rings only (removed floating flat yellow OctahedronGeometry diamonds!)
-    const _qRingGeo = new THREE.RingGeometry(0.48, 0.58, 28);
-    const _qRingMat = new THREE.MeshBasicMaterial({ color: 0xfde047, transparent: true, opacity: 0.34, side: THREE.DoubleSide });
-    const _qSpots = [[_qx, _qz], [-_qx * 0.65, _qz + 2.5], [0, _qz - 5.5]];
-    _qSpots.forEach(([bx, bz]) => {
-      const by = (worldId === 'neon_harbor' || worldId === 'sunken_catacombs' || worldId === 'sunset_speedway') ? 0.08 : gh(bx, bz);
-      const ring = new THREE.Mesh(_qRingGeo, _qRingMat);
-      ring.rotation.x = -Math.PI / 2;
-      ring.position.set(bx, by + 0.12, bz);
-      root.add(ring);
-    });
+    // Wave 34: removed bright yellow ground interaction circles (no debug rings on plaza floors)
   }
 
   // 5) Procedural Set-Dressing Grammar: Warm Glowing Street Lampposts around plazas & Zone 2-3 perimeters
