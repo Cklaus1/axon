@@ -539,7 +539,7 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
         }
         "cu" => {
             if cmd.len() < 3 {
-                return Err("usage: cu read|wc|grep|stat|ls|hash <args...>".into());
+                return Err("usage: cu read|wc|grep|stat|ls|hash|find|diff|mutate <args...>".into());
             }
             match cmd[1].as_str() {
                 "read" => {
@@ -569,7 +569,15 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
                 }
                 "stat" => Ok(("cu.stat".into(), serde_json::json!({ "path": cmd[2] }))),
                 "ls" => Ok(("cu.ls".into(), serde_json::json!({ "dir": cmd[2] }))),
-                "hash" => Ok(("cu.hash".into(), serde_json::json!({ "path": cmd[2] }))),
+                 "hash" => Ok(("cu.hash".into(), serde_json::json!({ "path": cmd[2] }))),
+                "find" => Ok(("cu.find".into(), serde_json::json!({ "root": cmd[2] }))),
+                "diff" => { if cmd.len() < 4 { return Err("usage: cu diff <a> <b>".into()); } Ok(("cu.diff".into(), serde_json::json!({ "path_a": cmd[2], "path_b": cmd[3] }))) }
+                "mutate" => {
+                    if cmd.len() < 4 { return Err("usage: cu mutate <op> <src> [dst] [--dry-run]".into()); }
+                    let dry = cmd.iter().any(|a| a == "--dry-run");
+                    let dst = cmd.iter().skip(4).find(|a| *a != "--dry-run").cloned();
+                    Ok(("cu.mutate".into(), serde_json::json!({ "op": cmd[2], "src": cmd[3], "dst": dst, "dry_run": dry })))
+                }
                 other => Err(format!("unknown cu subcommand `{other}`")),
             }
         }

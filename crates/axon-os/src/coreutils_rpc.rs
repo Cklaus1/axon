@@ -250,6 +250,104 @@ pub fn cu_hash(path: &Path, taint: TaintClass) -> Result<CuEnvelope, String> {
     })
 }
 
+pub fn cu_find(root: &Path, name_contains: Option<&str>, kind_filter: Option<&str>, max_entries: usize, taint: TaintClass) -> Result<CuEnvelope, String> {
+    let t0 = Instant::now();
+    let cap = if max_entries == 0 { 256 } else { max_entries.min(4096) };
+    let mut stack = vec![root.to_path_buf()];
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    let mut truncated = false;
+    while let Some(dir) = stack.pop() {
+        let rd = match fs::read_dir(&dir) { Ok(r) => r, Err(_) => continue };
+        let mut entries: Vec<_> = rd.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            let meta = fs::symlink_metadata(&path).ok();
+            let kind = match meta.as_ref() {
+                Some(m) if m.is_dir() => "dir",
+                Some(m) if m.is_file() => "file",
+                Some(m) if m.file_type().is_symlink() => "symlink",
+                _ => "other",
+            };
+            // Always traverse subdirectories even when name_contains or kind_filter excludes the dir itself.
+            if kind == "dir" {
+                stack.push(path.clone());
+            }
+            if let Some(needle) = name_contains {
+                if !name.contains(needle) {
+                    continue;
+                }
+            }
+            if let Some(k) = kind_filter {
+                if k != kind {
+                    continue;
+                }
+            }
+            if rows.len() >= cap {
+                truncated = true;
+                break;
+            }
+            rows.push(serde_json::json!({
+                "path": path.to_string_lossy(),
+                "kind": kind,
+                "size": meta.map(|m| m.len()).unwrap_or(0),
+            }));
+        }
+        if truncated { break; }
+    }
+    rows.sort_by(|a,b| a["path"].as_str().unwrap_or("").cmp(b["path"].as_str().unwrap_or("")));
+    Ok(CuEnvelope{ schema:"axon.cu.find/1".into(), ok:true, taint:taint_str(taint).into(), truncated, elapsed_us:t0.elapsed().as_micros() as u64,
+        result: serde_json::json!({"root": root.to_string_lossy(), "count": rows.len(), "matches": rows}) })
+}
+
+pub fn cu_diff(path_a: &Path, path_b: &Path, max_hunks: usize, taint: TaintClass) -> Result<CuEnvelope, String> {
+    let t0 = Instant::now();
+    let ta = fs::read_to_string(path_a).map_err(|e| format!("cu.diff read a: {e}"))?;
+    let tb = fs::read_to_string(path_b).map_err(|e| format!("cu.diff read b: {e}"))?;
+    let a: Vec<&str> = ta.lines().collect();
+    let b: Vec<&str> = tb.lines().collect();
+    let cap = if max_hunks == 0 { 100 } else { max_hunks.min(1000) };
+    let mut hunks = Vec::new(); let mut added=0usize; let mut removed=0usize; let mut truncated=false;
+    for i in 0..a.len().max(b.len()) {
+        let (old,new) = (a.get(i).copied(), b.get(i).copied());
+        if old != new {
+            match (old,new) { (Some(_),None)=>removed+=1, (None,Some(_))=>added+=1, _=>{added+=1; removed+=1;} }
+            if hunks.len() < cap { hunks.push(serde_json::json!({"line": i+1, "old": old.unwrap_or(""), "new": new.unwrap_or("")})); } else { truncated=true; }
+        }
+    }
+    Ok(CuEnvelope{ schema:"axon.cu.diff/1".into(), ok:true, taint:taint_str(taint).into(), truncated, elapsed_us:t0.elapsed().as_micros() as u64,
+        result: serde_json::json!({"equal": a==b, "added": added, "removed": removed, "hunks": hunks}) })
+}
+
+pub fn cu_mutate(op: &str, src: &Path, dst: Option<&Path>, mode: Option<u32>, dry_run: bool, taint: TaintClass) -> Result<CuEnvelope, String> {
+    let t0 = Instant::now();
+    if matches!(taint, TaintClass::UntrustedExternal) && !dry_run { return Err("cu.mutate: untrusted taint refused (dry_run only)".into()); }
+    if !matches!(op, "cp"|"mv"|"rm"|"mkdir"|"chmod"|"ln") { return Err(format!("cu.mutate: unknown op `{op}`")); }
+    if matches!(op, "cp" | "mv" | "ln") && dst.is_none() {
+        return Err(format!("cu.mutate {op}: missing dst"));
+    }
+    if op == "chmod" && mode.is_none() {
+        return Err("cu.mutate chmod: missing mode".into());
+    }
+    if !dry_run {
+        match op {
+            "cp" => { let d = dst.unwrap(); fs::copy(src, d).map_err(|e| format!("cu.mutate cp: {e}"))?; }
+            "mv" => { let d = dst.unwrap(); fs::rename(src, d).map_err(|e| format!("cu.mutate mv: {e}"))?; }
+            "rm" => {
+                let meta = fs::symlink_metadata(src).map_err(|e| format!("cu.mutate rm: {e}"))?;
+                if meta.is_dir() { fs::remove_dir_all(src).map_err(|e| format!("cu.mutate rm: {e}"))?; } else { fs::remove_file(src).map_err(|e| format!("cu.mutate rm: {e}"))?; }
+            }
+            "mkdir" => fs::create_dir_all(src).map_err(|e| format!("cu.mutate mkdir: {e}"))?,
+            "chmod" => { let m = mode.unwrap(); #[cfg(unix)] { use std::os::unix::fs::PermissionsExt as _; fs::set_permissions(src, fs::Permissions::from_mode(m)).map_err(|e| format!("cu.mutate chmod: {e}"))?; } #[cfg(not(unix))] { let _ = m; } }
+            "ln" => { let d = dst.unwrap(); #[cfg(unix)] std::os::unix::fs::symlink(src, d).map_err(|e| format!("cu.mutate ln: {e}"))?; #[cfg(not(unix))] return Err("cu.mutate ln: unix only".into()); }
+            _ => unreachable!(),
+        }
+    }
+    Ok(CuEnvelope{ schema:"axon.cu.mutate/1".into(), ok:true, taint:taint_str(taint).into(), truncated:false, elapsed_us:t0.elapsed().as_micros() as u64,
+        result: serde_json::json!({"op": op, "src": src.to_string_lossy(), "dst": dst.map(|d| d.to_string_lossy().to_string()), "dry_run": dry_run, "applied": !dry_run}) })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,6 +383,34 @@ mod tests {
         let r_hash = cu_hash(&f, TaintClass::Clean).unwrap();
         assert_eq!(r_hash.result["sha256"], r_wc.result["sha256"]);
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_wave_g4_cu_find_diff_and_mutate() {
+        let tmp = std::env::temp_dir().join(format!("axon_cu_g4_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp); fs::create_dir_all(&tmp.join("sub")).unwrap();
+        fs::write(tmp.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        fs::write(tmp.join("sub").join("b.txt"), "one\nTWO\nthree\nfour\n").unwrap();
+        let f = cu_find(&tmp, Some("b"), Some("file"), 10, TaintClass::Clean).unwrap();
+        assert_eq!(f.schema, "axon.cu.find/1"); assert_eq!(f.result["count"], 1);
+        let d = cu_diff(&tmp.join("a.txt"), &tmp.join("sub").join("b.txt"), 10, TaintClass::Clean).unwrap();
+        assert_eq!(d.result["equal"], false); assert_eq!(d.result["added"], 2); assert_eq!(d.result["removed"], 1);
+        // dry-run: no mutation
+        let dry = cu_mutate("cp", &tmp.join("a.txt"), Some(&tmp.join("c.txt")), None, true, TaintClass::Clean).unwrap();
+        assert_eq!(dry.result["applied"], false); assert!(!tmp.join("c.txt").exists());
+        // untrusted refusal
+        assert!(cu_mutate("cp", &tmp.join("a.txt"), Some(&tmp.join("c.txt")), None, false, TaintClass::UntrustedExternal).is_err());
+        // real ops
+        cu_mutate("cp", &tmp.join("a.txt"), Some(&tmp.join("c.txt")), None, false, TaintClass::Clean).unwrap();
+        assert!(tmp.join("c.txt").exists());
+        cu_mutate("mkdir", &tmp.join("newdir"), None, None, false, TaintClass::Clean).unwrap();
+        assert!(tmp.join("newdir").is_dir());
+        cu_mutate("chmod", &tmp.join("c.txt"), None, Some(0o600), false, TaintClass::Clean).unwrap();
+        cu_mutate("mv", &tmp.join("c.txt"), Some(&tmp.join("moved.txt")), None, false, TaintClass::Clean).unwrap();
+        assert!(tmp.join("moved.txt").exists() && !tmp.join("c.txt").exists());
+        cu_mutate("rm", &tmp.join("moved.txt"), None, None, false, TaintClass::Clean).unwrap();
+        assert!(!tmp.join("moved.txt").exists());
         let _ = fs::remove_dir_all(&tmp);
     }
 }

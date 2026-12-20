@@ -305,6 +305,9 @@ impl AxondState {
             "cu.stat" => self.rpc_cu_stat(sid, &req.params),
             "cu.ls" => self.rpc_cu_ls(sid, &req.params),
             "cu.hash" => self.rpc_cu_hash(sid, &req.params),
+            "cu.find" => self.rpc_cu_find(sid, &req.params),
+            "cu.diff" => self.rpc_cu_diff(sid, &req.params),
+            "cu.mutate" => self.rpc_cu_mutate(sid, &req.params),
             "mem.index_dir" => self.rpc_mem_index_dir(sid, &req.params),
             "mem.query" => self.rpc_mem_query(sid, &req.params),
             "mem.diff_gens" => self.rpc_mem_diff_gens(sid, &req.params),
@@ -554,6 +557,27 @@ impl AxondState {
         serde_json::to_value(&env).map_err(|e| e.to_string())
     }
 
+
+    fn rpc_cu_find(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let root = params.get("root").or_else(|| params.get("dir")).or_else(|| params.get("path")).and_then(|v| v.as_str()).ok_or("cu.find: missing `root`")?;
+        let env = crate::coreutils_rpc::cu_find(std::path::Path::new(root), params.get("name_contains").and_then(|v| v.as_str()), params.get("kind_filter").and_then(|v| v.as_str()), params.get("max_entries").and_then(|v| v.as_u64()).unwrap_or(256) as usize, Self::parse_cu_taint(params))?;
+        serde_json::to_value(&env).map_err(|e| e.to_string())
+    }
+    fn rpc_cu_diff(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let a = params.get("path_a").or_else(|| params.get("a")).and_then(|v| v.as_str()).ok_or("cu.diff: missing `path_a`")?;
+        let b = params.get("path_b").or_else(|| params.get("b")).and_then(|v| v.as_str()).ok_or("cu.diff: missing `path_b`")?;
+        let env = crate::coreutils_rpc::cu_diff(std::path::Path::new(a), std::path::Path::new(b), params.get("max_hunks").and_then(|v| v.as_u64()).unwrap_or(100) as usize, Self::parse_cu_taint(params))?;
+        serde_json::to_value(&env).map_err(|e| e.to_string())
+    }
+    fn rpc_cu_mutate(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let op = params.get("op").and_then(|v| v.as_str()).ok_or("cu.mutate: missing `op`")?;
+        let src = params.get("src").or_else(|| params.get("path")).and_then(|v| v.as_str()).ok_or("cu.mutate: missing `src`")?;
+        let env = crate::coreutils_rpc::cu_mutate(op, std::path::Path::new(src), params.get("dst").and_then(|v| v.as_str()).map(std::path::Path::new), params.get("mode").and_then(|v| v.as_u64()).map(|m| m as u32), params.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false), Self::parse_cu_taint(params))?;
+        serde_json::to_value(&env).map_err(|e| e.to_string())
+    }
     fn rpc_mem_index_dir(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         let _sess = self.require_active_session(sid)?;
         let dir = params.get("dir").or_else(|| params.get("path")).and_then(|v| v.as_str()).ok_or("mem.index_dir: missing `dir`")?;
