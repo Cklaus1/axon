@@ -41,6 +41,7 @@ fn usage() {
            export <out_dir>\n\
            oci import <oci_dir> <dst_dir>\n\
            attest <artifact_path>\n\
+           attest tpm [--standalone] [--quote] [--nonce <hex>]\n\
            hw probe\n\
            hw plan [--standalone]\n\
            desktop room create <name> [workspace_id] [isolation]\n\
@@ -611,7 +612,24 @@ fn parse_request(cmd: &[String]) -> Result<(String, serde_json::Value), String> 
         }
         "attest" => {
             if cmd.len() < 2 {
-                return Err("usage: attest <artifact_path>".into());
+                return Err("usage: attest <artifact_path> | attest tpm [--quote] [--nonce <hex>]".into());
+            }
+            if cmd[1] == "tpm" {
+                let mut quote = false;
+                let mut nonce = "00".to_string();
+                let mut i = 2;
+                while i < cmd.len() {
+                    match cmd[i].as_str() {
+                        "--quote" => quote = true,
+                        "--nonce" => { i += 1; if i >= cmd.len() { return Err("attest tpm: --nonce needs value".into()); } nonce = cmd[i].clone(); }
+                        other => return Err(format!("attest tpm: unknown flag {other}")),
+                    }
+                    i += 1;
+                }
+                if quote {
+                    return Ok(("attest.tpm_quote".into(), serde_json::json!({ "nonce_hex": nonce })));
+                }
+                return Ok(("attest.tpm_status".into(), serde_json::json!({})));
             }
             Ok(("attest.sign".into(), serde_json::json!({ "path": cmd[1] })))
         }
@@ -638,6 +656,54 @@ fn main() -> ExitCode {
             cmd.push(raw[i].clone());
         }
         i += 1;
+    }
+
+    // Wave G1: Allow `axonctl attest tpm --standalone [--quote] [--nonce <hex>]` without axond.
+    if cmd.len() >= 2
+        && cmd[0] == "attest"
+        && cmd[1] == "tpm"
+        && cmd.iter().any(|a| a == "--standalone")
+    {
+        let mut quote = false;
+        let mut nonce = "00".to_string();
+        let mut i = 2;
+        while i < cmd.len() {
+            match cmd[i].as_str() {
+                "--standalone" => {}
+                "--quote" => quote = true,
+                "--nonce" => {
+                    i += 1;
+                    if i >= cmd.len() {
+                        eprintln!("axonctl: attest tpm: --nonce needs value");
+                        return ExitCode::FAILURE;
+                    }
+                    nonce = cmd[i].clone();
+                }
+                other => {
+                    eprintln!("axonctl: attest tpm: unknown flag {other}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            i += 1;
+        }
+        let hw = axon_os::tpm_boot::probe_host_tpm();
+        if quote {
+            let input = axon_os::tpm_boot::BootMeasurementInput {
+                slot: "A".into(),
+                generation: 1,
+                kernel_sha256: "00".repeat(32),
+                rootfs_sha256: "00".repeat(32),
+                invariants_sha256: "00".repeat(32),
+                policy_tag: "axon-os-standalone".into(),
+            };
+            let key = std::env::var("AXON_ATTEST_KEY")
+                .unwrap_or_else(|_| "axon-os-local-dev-attest-key".into());
+            let q = axon_os::tpm_boot::create_boot_quote(&input, &nonce, key.as_bytes(), Some(&hw));
+            println!("{}", serde_json::to_string_pretty(&q).unwrap());
+        } else {
+            println!("{}", serde_json::to_string_pretty(&hw).unwrap());
+        }
+        return ExitCode::SUCCESS;
     }
 
     // Wave E5 (Option D): Allow `axonctl doctor --standalone` without a running axond socket.

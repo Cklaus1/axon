@@ -55,6 +55,7 @@ pub mod sensor_bus;
 pub mod shell;
 pub mod supervisor;
 pub mod task;
+pub mod tpm_boot;
 pub mod vault;
 pub mod verdict;
 pub mod world;

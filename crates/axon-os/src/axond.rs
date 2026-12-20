@@ -317,6 +317,9 @@ impl AxondState {
             "sensor.grant" => self.rpc_sensor_grant(sid, &req.params),
             "sensor.admit" => self.rpc_sensor_admit(sid, &req.params),
             "attest.sign" => self.rpc_attest_sign(sid, &req.params),
+            "attest.tpm_status" => self.rpc_tpm_status(sid),
+            "attest.tpm_quote" => self.rpc_tpm_quote(sid, &req.params),
+            "attest.tpm_verify" => self.rpc_tpm_verify(sid, &req.params),
             "os.doctor" => self.rpc_os_doctor(sid),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
@@ -665,6 +668,43 @@ impl AxondState {
             key_env.as_bytes(),
         )?;
         serde_json::to_value(&man).map_err(|e| e.to_string())
+    }
+
+    fn rpc_tpm_status(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        serde_json::to_value(crate::tpm_boot::probe_host_tpm()).map_err(|e| e.to_string())
+    }
+    fn rpc_tpm_quote(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let get = |k: &str, d: &str| params.get(k).and_then(|v| v.as_str()).unwrap_or(d).to_string();
+        let input = crate::tpm_boot::BootMeasurementInput {
+            slot: get("slot", "A"), generation: params.get("generation").and_then(|v| v.as_u64()).unwrap_or(0),
+            kernel_sha256: get("kernel_sha256", &"00".repeat(32)), rootfs_sha256: get("rootfs_sha256", &"00".repeat(32)),
+            invariants_sha256: get("invariants_sha256", &"00".repeat(32)), policy_tag: get("policy_tag", "default"),
+        };
+        let nonce = get("nonce_hex", "00");
+        let key = std::env::var("AXON_ATTEST_KEY").unwrap_or_else(|_| "axon-os-local-dev-attest-key".into());
+        let hw = crate::tpm_boot::probe_host_tpm();
+        let quote = crate::tpm_boot::create_boot_quote(&input, &nonce, key.as_bytes(), Some(&hw));
+        serde_json::to_value(&quote).map_err(|e| e.to_string())
+    }
+    fn rpc_tpm_verify(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let quote: crate::tpm_boot::TpmBootQuote = serde_json::from_value(
+            params.get("quote").cloned().unwrap_or(serde_json::Value::Null),
+        )
+        .map_err(|e| format!("attest.tpm_verify: bad quote: {e}"))?;
+        let expected = params
+            .get("expected_nonce_hex")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .ok_or("attest.tpm_verify: missing or empty `expected_nonce_hex`")?;
+        let key = std::env::var("AXON_ATTEST_KEY")
+            .unwrap_or_else(|_| "axon-os-local-dev-attest-key".into());
+        match crate::tpm_boot::verify_boot_quote(&quote, expected, key.as_bytes()) {
+            Ok(()) => Ok(serde_json::json!({ "valid": true, "error": null })),
+            Err(e) => Ok(serde_json::json!({ "valid": false, "error": e })),
+        }
     }
 
     /// `os.doctor` — Wave E5 (Option D): Live read-only 15-subsystem AI-native OS compliance scorecard.
