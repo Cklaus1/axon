@@ -98,7 +98,7 @@ def _post_chat(
     system_prompt: str,
     user_prompt: str,
     *,
-    max_tokens: int = 512,
+    max_tokens: int = 1024,
     temperature: float = 0.2,
     timeout_s: float = 120.0,
 ) -> str:
@@ -111,6 +111,7 @@ def _post_chat(
         ],
         "max_tokens": max_tokens,
         "temperature": temperature,
+        "reasoning_effort": "low",
     }
     req = urllib.request.Request(
         url,
@@ -261,7 +262,11 @@ def harvest_from_escalations(
             f"Prior local failure: {verify_err[:400]}\n"
             "Extract the reusable debugging playbook & stopping rule."
         )
-        playbook_text = muse_call(playbook_sys, playbook_query)
+        playbook_text = ""
+        try:
+            playbook_text = muse_call(playbook_sys, playbook_query)
+        except Exception:
+            continue
         if is_sealed_or_refusal(playbook_text):
             sealed_dropped += 1
             continue
@@ -288,7 +293,11 @@ def harvest_from_escalations(
         )
 
         # Build failure-only / reasoning-compression DPO pair
-        chosen_text = muse_call(solution_sys, prompt[:2400])
+        chosen_text = ""
+        try:
+            chosen_text = muse_call(solution_sys, prompt[:2400])
+        except Exception:
+            continue
         if is_sealed_or_refusal(chosen_text):
             sealed_dropped += 1
             continue
