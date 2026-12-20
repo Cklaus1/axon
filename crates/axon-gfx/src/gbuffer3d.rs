@@ -1264,6 +1264,16 @@ impl GBufferRenderer3D {
         Ok(Self { device, queue, pipeline, splat_pipeline, instanced_pipeline, bgl, optics_compute_pipeline, optics_bgl })
     }
 
+    /// Expose the underlying wgpu device (for Tier-2 compute passes).
+    pub fn device(&self) -> &wgpu::Device {
+        &self.device
+    }
+
+    /// Expose the underlying wgpu queue (for Tier-2 compute passes).
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.queue
+    }
+
     /// Render thousands of culled `InstanceTransform3D` objects from one retained `GpuMeshHandle` in a single GPU draw call.
     pub fn render_instanced_mesh(
         &self,
