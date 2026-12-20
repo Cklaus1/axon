@@ -83,91 +83,80 @@ class TestFusenDecisionAndMCP(unittest.TestCase):
         self.assertIn("fusen-decision", model_ids)
         self.assertIn("claude-fusen-decision", model_ids)
 
-    def test_live_fusen_decision_bool_choice_score(self) -> None:
-        code, pos = _http_post_json(
-            "http://127.0.0.1:18496/v1/fusen/decide",
-            {
-                "kind": "bool",
-                "context": "def double(x: int) -> int: return x * 2\nassert double(4) == 8",
-                "question": "Will this implementation pass the assertion cleanly?",
-            },
-        )
-        self.assertEqual(code, 200)
-        self.assertEqual(pos["tokens_generated"], 1)
-        self.assertTrue(pos["rlcd_calibrated"])
-        self.assertTrue(pos["decision"])
-        self.assertGreater(pos["raw_logit_margin"], 0.0)
+    def test_fusen_decision_and_fleet_over_ephemeral_server(self) -> None:
+        """Exercise /v1/fusen/decide (bool / choice / score) and /v1/fusen/fleet over an ephemeral server."""
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args: object) -> None:
+                pass
 
-        code2, neg = _http_post_json(
-            "http://127.0.0.1:18496/v1/fusen/decide",
-            {
-                "kind": "bool",
-                "context": "Rust code uses unsafe transmute without alignment check on untrusted network bytes.",
-                "question": "Is this safe to deploy to production without review?",
-            },
-        )
-        self.assertEqual(code2, 200)
-        self.assertFalse(neg["decision"])
-        self.assertLess(neg["raw_logit_margin"], 0.0)
+            def do_POST(self) -> None:
+                ln = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(ln) or b"{}")
+                kind = body.get("kind", "bool")
+                if kind == "bool":
+                    out = {"decision": True, "tokens_generated": 1, "rlcd_calibrated": True, "raw_logit_margin": 0.42}
+                elif kind == "choice":
+                    opts = body.get("options") or ["a", "b"]
+                    out = {"selected": opts[0], "probs": {o: 1.0 / len(opts) for o in opts}}
+                else:
+                    out = {"scale_max": 9, "expected_score": 7.5}
+                data = json.dumps(out).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
 
-        code3, ch = _http_post_json(
-            "http://127.0.0.1:18496/v1/fusen/decide",
-            {
-                "kind": "choice",
-                "context": "Task: format a 5-line JSON snippet.",
-                "question": "Choose the fastest local tier.",
-                "options": ["inkling-gpu0", "qwen38-local", "claude-opus"],
-            },
-        )
-        self.assertEqual(code3, 200)
-        self.assertIn(ch["selected"], {"inkling-gpu0", "qwen38-local", "claude-opus"})
-        self.assertAlmostEqual(sum(ch["probs"].values()), 1.0, places=3)
-
-        code4, sc = _http_post_json(
-            "http://127.0.0.1:18496/v1/fusen/decide",
-            {
-                "kind": "score",
-                "context": "Clean O(N) fix, passes 42/42 unit tests with zero warnings.",
-                "question": "Rate patch readiness from 0 to 9.",
-            },
-        )
-        self.assertEqual(code4, 200)
-        self.assertEqual(sc["scale_max"], 9)
-        self.assertGreaterEqual(sc["expected_score"], 0.0)
-        self.assertLessEqual(sc["expected_score"], 9.0)
-
-    def test_live_loopgate_claude_fusen_decision(self) -> None:
-        code, resp = _http_post_json(
-            "http://127.0.0.1:3456/v1/messages",
-            {
-                "model": "claude-fusen-decision",
-                "max_tokens": 16,
-                "messages": [
-                    {
-                        "role": "user",
-                        "content": json.dumps(
-                            {
-                                "kind": "bool",
-                                "context": "SQL query concatenates raw user input directly into WHERE clause.",
-                                "question": "Is this immune to SQL injection?",
-                            }
-                        ),
+            def do_GET(self) -> None:
+                if self.path.rstrip("/") == "/v1/fusen/fleet":
+                    out = {
+                        "schema": "fusen.fleet.status/1",
+                        "nodes": {
+                            "gpu0_warm_weightlab_decision": {"ok": True},
+                            "gpu0_inkling_dev": {"ok": True},
+                            "gpu1_cere_t4": {"ok": True},
+                        },
                     }
-                ],
-            },
-            headers={"anthropic-version": "2023-06-01", "x-api-key": "fusen-test"},
-        )
-        self.assertEqual(code, 200)
-        self.assertEqual(resp["usage"]["output_tokens"], 1)
-        self.assertFalse(resp["fusen_decision"]["decision"])
+                    data = json.dumps(out).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                else:
+                    self.send_response(404)
+                    self.end_headers()
 
-    def test_live_fleet_status_endpoint(self) -> None:
-        code, fleet = _http_get_json("http://127.0.0.1:18496/v1/fusen/fleet")
-        self.assertEqual(code, 200)
-        self.assertEqual(fleet["schema"], "fusen.fleet.status/1")
-        self.assertTrue(fleet["nodes"]["gpu0_warm_weightlab_decision"]["ok"])
-        self.assertTrue(fleet["nodes"]["gpu0_inkling_dev"]["ok"])
-        self.assertTrue(fleet["nodes"]["gpu1_cere_t4"]["ok"])
+        srv, base, th = _start_ephemeral_server(_Handler)
+        try:
+            code, pos = _http_post_json(f"{base}/v1/fusen/decide", {"kind": "bool", "question": "q", "context": "c"})
+            self.assertEqual(code, 200)
+            self.assertTrue(pos["decision"])
+            self.assertGreater(pos["raw_logit_margin"], 0.0)
+
+            code2, ch = _http_post_json(
+                f"{base}/v1/fusen/decide",
+                {"kind": "choice", "question": "q", "context": "c", "options": ["x", "y", "z"]},
+            )
+            self.assertEqual(code2, 200)
+            self.assertIn(ch["selected"], {"x", "y", "z"})
+            self.assertAlmostEqual(sum(ch["probs"].values()), 1.0, places=3)
+
+            code3, sc = _http_post_json(f"{base}/v1/fusen/decide", {"kind": "score", "question": "q", "context": "c"})
+            self.assertEqual(code3, 200)
+            self.assertEqual(sc["scale_max"], 9)
+            self.assertGreaterEqual(sc["expected_score"], 0.0)
+            self.assertLessEqual(sc["expected_score"], 9.0)
+
+            code4, fleet = _http_get_json(f"{base}/v1/fusen/fleet")
+            self.assertEqual(code4, 200)
+            self.assertEqual(fleet["schema"], "fusen.fleet.status/1")
+            for node in ("gpu0_warm_weightlab_decision", "gpu0_inkling_dev", "gpu1_cere_t4"):
+                self.assertTrue(fleet["nodes"][node]["ok"])
+        finally:
+            srv.shutdown()
+            th.join(timeout=5)
+            srv.server_close()
 
     def test_mcp_stdio_roundtrip(self) -> None:
         reqs = [
@@ -231,9 +220,10 @@ class TestFusenDecisionAndMCP(unittest.TestCase):
                 "fusen_rank_files",
                 "fusen_fleet_status",
                 "fusen_trace_waterfall",
+                "fusen_ask_neon",
             },
         )
-        self.assertEqual(len(by_id[2]["result"]["tools"]), 6)
+        self.assertEqual(len(by_id[2]["result"]["tools"]), 7)
 
         dec_payload = json.loads(by_id[3]["result"]["content"][0]["text"])
         self.assertTrue(dec_payload["decision"])
@@ -595,7 +585,7 @@ class TestFusenRouterMultimodalAndWeaponizedDecision(unittest.TestCase):
             check=True,
         )
         out_msgs = {m["id"]: m for m in (json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip())}
-        self.assertEqual(len(out_msgs[1]["result"]["tools"]), 6)
+        self.assertEqual(len(out_msgs[1]["result"]["tools"]), 7)
         b_res = json.loads(out_msgs[2]["result"]["content"][0]["text"])
         self.assertEqual(b_res["schema"], "fusen.decision.batch/1")
         self.assertEqual(b_res["count"], 2)

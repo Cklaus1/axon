@@ -41,6 +41,7 @@ members = [
   "crates/axon-polyglot",
   "crates/axon-metal",
   "crates/axon-superopt",
+  "crates/axon-compiler",
 ]
 resolver = "2"
 
