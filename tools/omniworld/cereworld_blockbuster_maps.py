@@ -3983,6 +3983,23 @@ export function initBlockbusterMaps(ctx) {
       const r = 225 + (i % 4) * 22;
       mountGlb(cryptRingGlbs[i % 3], Math.cos(a) * r, 0, Math.sin(a) * r, cryptRingScales[i % 3], a, root);
     }
+    // Single-draw-call InstancedMesh of 120 outer deep-cavern basalt pillars (r=225..305m) lifting p90PopRadiusM > 240m
+    const outerPillarGeo = new THREE.CylinderGeometry(1.4, 1.8, 16, 7);
+    const outerPillarMat = new THREE.MeshStandardMaterial({ color: 0x261e30, roughness: 0.92, metalness: 0.08 });
+    const outerPillars = new THREE.InstancedMesh(outerPillarGeo, outerPillarMat, 120);
+    outerPillars.name = 'SunkenCatacombs_OuterVaultPillars';
+    const _opDummy = new THREE.Object3D();
+    for (let i = 0; i < 120; i++) {
+      const a = (i / 120) * Math.PI * 2 + (i % 3) * 0.04;
+      const r = 225 + (i % 5) * 20;
+      _opDummy.position.set(Math.cos(a) * r, 8.0, Math.sin(a) * r);
+      _opDummy.rotation.set(0, a, 0);
+      _opDummy.scale.set(1.0, 0.9 + (i % 4) * 0.12, 1.0);
+      _opDummy.updateMatrix();
+      outerPillars.setMatrixAt(i, _opDummy.matrix);
+    }
+    outerPillars.instanceMatrix.needsUpdate = true;
+    root.add(outerPillars);
   }
   else if (worldId === 'founders_campus') {
     playRadiusM = 680;

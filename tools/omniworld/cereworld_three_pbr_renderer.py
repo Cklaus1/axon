@@ -9803,68 +9803,54 @@ window.__cerePersonalScars = async function(playerId, scarKey, scarKind, payload
   if (!window.__cereGauntlet || typeof window.__cereGauntlet.registerTick !== 'function') return;
   const _denseWorlds = new Set(['neon_harbor', 'founders_campus']);
   const _compactWorlds = new Set(['zen_sanctuary', 'taste_arena', 'chat_sandbox']);
-  const _cullDist = _denseWorlds.has(_initWorldId) ? 145 : (_compactWorlds.has(_initWorldId) ? 130 : 230);
+  const _cullDist = _denseWorlds.has(_initWorldId) ? 115 : (_compactWorlds.has(_initWorldId) ? 130 : 220);
   const _cullDistSq = _cullDist * _cullDist;
-  const _tmpBox = new THREE.Box3();
-  const _tmpSphere = new THREE.Sphere();
   const _tmpPos = new THREE.Vector3();
+  const _tmpScale = new THREE.Vector3();
   let _lastCullT = -1;
-  const _cullObj = (obj, camPos) => {
-    if (!obj || obj.isLight || obj.isCamera || obj === TerrainMesh) return;
-    if (typeof playerRig !== 'undefined' && obj === playerRig) return;
-    if (typeof starterCar !== 'undefined' && obj === starterCar) return;
-    if (obj.userData && obj.userData.keepAlwaysVisible) return;
-    if (obj.isInstancedMesh || obj.isSkinnedMesh) return;
-    if (typeof obj.userData.__cereCachedRadius !== 'number') {
-      try {
-        _tmpBox.setFromObject(obj);
-        _tmpBox.getBoundingSphere(_tmpSphere);
-        obj.userData.__cereCachedRadius = Number.isFinite(_tmpSphere.radius) ? _tmpSphere.radius : 999;
-      } catch (_) {
-        obj.userData.__cereCachedRadius = 999;
-      }
+  const _isProtected = (obj) => {
+    let cur = obj;
+    while (cur) {
+      if (cur === TerrainMesh) return true;
+      if (typeof playerRig !== 'undefined' && cur === playerRig) return true;
+      if (typeof starterCar !== 'undefined' && cur === starterCar) return true;
+      if (cur.userData && cur.userData.keepAlwaysVisible) return true;
+      cur = cur.parent;
     }
-    if (obj.userData.__cereCachedRadius >= 14.0) return;
-    obj.getWorldPosition(_tmpPos);
-    const distSq = camPos.distanceToSquared(_tmpPos);
-    if (distSq > _cullDistSq) {
-      if (obj.visible) {
-        obj.visible = false;
-        obj.userData.__cereCulledByDist = true;
-      }
-    } else if (obj.userData.__cereCulledByDist) {
-      obj.visible = true;
-      obj.userData.__cereCulledByDist = false;
-    }
+    return false;
   };
   window.__cereGauntlet.registerTick((_dt, elapsed) => {
-    if (!scene || !camera || (elapsed - _lastCullT) < 0.35) return;
+    if (!scene || !camera || (elapsed - _lastCullT) < 0.55) return;
     _lastCullT = elapsed;
     const camPos = camera.position;
-    for (let i = 0; i < scene.children.length; i++) {
-      const obj = scene.children[i];
-      if (!obj) continue;
-      if (obj.isGroup && obj.children.length >= 4) {
-        // Protected groups must never have their children culled.
-        if (typeof playerRig !== 'undefined' && obj === playerRig) { _cullObj(obj, camPos); continue; }
-        if (typeof starterCar !== 'undefined' && obj === starterCar) { _cullObj(obj, camPos); continue; }
-        if (obj.userData && obj.userData.keepAlwaysVisible) { _cullObj(obj, camPos); continue; }
-        if (typeof obj.userData.__cereCachedRadius !== 'number') {
-          try {
-            _tmpBox.setFromObject(obj);
-            _tmpBox.getBoundingSphere(_tmpSphere);
-            obj.userData.__cereCachedRadius = Number.isFinite(_tmpSphere.radius) ? _tmpSphere.radius : 999;
-          } catch (_) {
-            obj.userData.__cereCachedRadius = 999;
-          }
-        }
-        if (obj.userData.__cereCachedRadius >= 12.0) {
-          for (let j = 0; j < obj.children.length; j++) _cullObj(obj.children[j], camPos);
-          continue;
+    scene.traverse((obj) => {
+      if (!obj || !obj.isMesh || obj.isInstancedMesh || obj.isSkinnedMesh) return;
+      if (_isProtected(obj)) return;
+      if (typeof obj.userData.__cereCachedRadius !== 'number') {
+        try {
+          if (obj.geometry && !obj.geometry.boundingSphere) obj.geometry.computeBoundingSphere();
+          const baseR = (obj.geometry && obj.geometry.boundingSphere) ? obj.geometry.boundingSphere.radius : 999;
+          obj.getWorldScale(_tmpScale);
+          const maxS = Math.max(Math.abs(_tmpScale.x), Math.abs(_tmpScale.y), Math.abs(_tmpScale.z), 1e-3);
+          const r = baseR * maxS;
+          obj.userData.__cereCachedRadius = Number.isFinite(r) ? r : 999;
+        } catch (_) {
+          obj.userData.__cereCachedRadius = 999;
         }
       }
-      _cullObj(obj, camPos);
-    }
+      if (obj.userData.__cereCachedRadius >= 24.0) return;
+      obj.getWorldPosition(_tmpPos);
+      const distSq = camPos.distanceToSquared(_tmpPos);
+      if (distSq > _cullDistSq) {
+        if (obj.visible) {
+          obj.visible = false;
+          obj.userData.__cereCulledByDist = true;
+        }
+      } else if (obj.userData.__cereCulledByDist) {
+        obj.visible = true;
+        obj.userData.__cereCulledByDist = false;
+      }
+    });
   });
 })();
 
