@@ -92,7 +92,8 @@ function _makeAsphaltRibbonTex(THREE) {
   const tex = new THREE.CanvasTexture(cv);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(1, 96);
+  tex.repeat.set(1, 1);
+  tex.anisotropy = 8;
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
@@ -108,7 +109,7 @@ function _makeKerbTex(THREE) {
   const tex = new THREE.CanvasTexture(cv);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(1, 210);
+  tex.repeat.set(1, 2);
   tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
@@ -1446,34 +1447,24 @@ export function initBlockbusterMaps(ctx) {
         const km = ki % 2 === 0 ? kerbRed : kerbWht;
         [-7.4, 7.4].forEach((kx) => {
           const kb = new THREE.Mesh(kerbGeo, km);
-          kb.position.set(kx, 0.16, kz);
+          kb.position.set(kx, 0.35, kz);
           kb.receiveShadow = true;
           root.add(kb);
         });
       }
       const sfLine = new THREE.Mesh(new THREE.BoxGeometry(13.6, 0.04, 0.95), kerbWht);
-      sfLine.position.set(0, 0.14, -14);
+      sfLine.position.set(0, 0.34, -14);
       sfLine.receiveShadow = true;
       root.add(sfLine);
     }
 
-    // Wave 53: Clean dark wet obsidian tarmac ribbon on Pit Straight (top at y=0.23 above legacy floor)
+    // Wave 53+54: 6 crisp white dashed center-lane stripes along Pit Straight
     {
-      const asphaltMat = new THREE.MeshStandardMaterial({ color: 0x1a1e26, roughness: 0.88, metalness: 0.04 });
-      const asphaltRibbon = new THREE.Mesh(new THREE.BoxGeometry(15.2, 0.14, 78.0), asphaltMat);
-      asphaltRibbon.position.set(0, 0.16, -16);
-      asphaltRibbon.receiveShadow = true;
-      asphaltRibbon.name = 'SunsetSpeedway_AsphaltRibbon';
-      root.add(asphaltRibbon);
-    }
-    // Wave 53: 6 crisp white dashed center-lane stripes along Pit Straight
-    {
+      const dashGeo = new THREE.BoxGeometry(0.28, 0.03, 3.8);
+      const dashMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.30 });
       for (let di = 0; di < 6; di++) {
-        const dash = new THREE.Mesh(
-          new THREE.BoxGeometry(0.28, 0.03, 3.8),
-          new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.30 })
-        );
-        dash.position.set(0, 0.24, -44 + di * 9);
+        const dash = new THREE.Mesh(dashGeo, dashMat);
+        dash.position.set(0, 0.34, -44 + di * 9);
         root.add(dash);
       }
     }
@@ -1564,14 +1555,14 @@ export function initBlockbusterMaps(ctx) {
     // Continuous 17m-wide motorsport asphalt ribbon + red/white FIA kerbs + Armco guardrails (DoubleSide fixes elevated visibility!)
     const asphaltTex = _makeAsphaltRibbonTex(THREE);
     const asphaltMat = new THREE.MeshStandardMaterial({ map: asphaltTex, roughness: 0.68, metalness: 0.14, side: THREE.DoubleSide });
-    const trackRibbon = new THREE.Mesh(_buildRibbonGeometry(THREE, curve, 400, 8.6, 0.18), asphaltMat);
+    const trackRibbon = new THREE.Mesh(_buildRibbonGeometry(THREE, curve, 400, 8.6, 0.22), asphaltMat);
     trackRibbon.name = 'SunsetSpeedway_2240m_SplineAsphalt';
     trackRibbon.receiveShadow = true;
     root.add(trackRibbon);
 
     const kerbTex = _makeKerbTex(THREE);
     const kerbMat = new THREE.MeshStandardMaterial({ map: kerbTex, roughness: 0.65, metalness: 0.08, side: THREE.DoubleSide });
-    const innerKerb = new THREE.Mesh(_buildRibbonGeometry(THREE, curve, 400, 9.8, 0.12), kerbMat);
+    const innerKerb = new THREE.Mesh(_buildRibbonGeometry(THREE, curve, 400, 9.8, 0.19), kerbMat);
     innerKerb.receiveShadow = true;
     root.add(innerKerb);
 
@@ -1870,7 +1861,7 @@ export function initBlockbusterMaps(ctx) {
     {
       const harborDeck = new THREE.Mesh(new THREE.PlaneGeometry(68, 92), new THREE.MeshStandardMaterial({ color: 0x0b1120, roughness: 0.24, metalness: 0.62 }));
       harborDeck.rotation.x = -Math.PI / 2;
-      harborDeck.position.set(0, 0.14, -36);
+      harborDeck.position.set(0, 0.22, -36);
       root.add(harborDeck);
     }
 
@@ -4137,18 +4128,22 @@ export function initBlockbusterMaps(ctx) {
           scene.traverse((l) => {
             if (l && l.isDirectionalLight) { l.color.setHex(dirC); l.intensity = dirI; }
             if (l && l.isHemisphereLight) { l.color.setHex(skyH); l.intensity = hemiI; }
-            if (l && l.isMesh && l.geometry && l.geometry.type === 'PlaneGeometry' && l.material && l.material.color) {
-              const gp = l.geometry.parameters;
-              if (gp && gp.widthSegments >= 48) {
-                if (!l.material.userData._preWinterHex) l.material.userData._preWinterHex = l.material.color.getHex();
-                if (isWinter) {
-                  l.material.color.setHex(l.material.userData._preWinterHex).lerp(new THREE.Color(0xdbe6f2), 0.72);
-                } else {
-                  l.material.color.setHex(l.material.userData._preWinterHex);
-                }
+            const nm = (l && l.name) ? l.name.toLowerCase() : '';
+            const isWinterable = l && l.isMesh && l.material && l.material.color && (nm.includes('terrain') || nm.includes('ground') || nm.includes('plaza') || nm.includes('tree') || nm.includes('sakura') || nm.includes('oak') || nm.includes('roof') || (l.geometry && l.geometry.type === 'PlaneGeometry' && l.geometry.parameters && l.geometry.parameters.widthSegments >= 48));
+            if (isWinterable) {
+              if (l.material.userData._preWinterHex === undefined) l.material.userData._preWinterHex = l.material.color.getHex();
+              if (isWinter) {
+                l.material.color.setHex(l.material.userData._preWinterHex).lerp(new THREE.Color(0xe2edf8), 0.68);
+              } else {
+                l.material.color.setHex(l.material.userData._preWinterHex);
               }
             }
           });
+          const _nightFests = ['lunar_lantern', 'diwali_lights', 'sakura_golden_week', 'harvest_haunt'];
+          if (!isWinter && _nightFests.includes(hid) && window.__cereCsmShadowRig && window.__cereCsmShadowRig.light) {
+            window.__cereCsmShadowRig.light.intensity = 0.42;
+            window.__cereCsmShadowRig.light.color.setHex(dirC);
+          }
           if (isWinter && !_winterSnowLayer) {
             const snowCount = 550;
             const snowPos = new Float32Array(snowCount * 3);
@@ -5081,7 +5076,7 @@ export function initBlockbusterMaps(ctx) {
   {
     const _questBoards = {
       aethergate_frontier: { pos: [-8.2, -9.5], rot: 0.42, title: 'The Dry Aqueduct & Tap Seventeen', hook: 'Present physical evidence at Ironhaven Toll Court', npcs: ['Sable Ironhand · Runic Forge', 'Magistrate Corvus Hale · Toll Court', 'Guildmistress Ysolde · Riverwatch'] },
-      neon_harbor:         { pos: [-8.2, -9.5], rot: 0.42, title: 'The Syndicate Cipher & Pier 4', hook: 'Decrypt Kuro-Net ledger across 4 Neon Districts', npcs: ['Chef Kuro · Midnight Ramen', 'Dr. Sera · Chrome Cyber Clinic', 'Detective Vance · Harbor Pier'] },
+      neon_harbor:         { pos: [-8.2, -9.5], rot: 0.42, title: 'Helix Grid Cipher & Pier 4 · Berth 9', hook: 'Decrypt Kuro-Net ledger across 4 Neon Districts', npcs: ['Chef Kuro · Midnight Ramen', 'Dr. Sera · Chrome Cyber Clinic', 'Detective Vance · Harbor Pier'] },
       sunken_catacombs:    { pos: [-6.5, -9.5], rot: 0.35, title: 'Tolling of the Abyssal Bell', hook: 'Descend 4 Flooded Depths to break the Wardens seal', npcs: ['Ash Peddler · Nave Sanctuary', 'Bell-Bearer Warden · Abyssal Vault', 'Relic Keeper · Sunken Cistern'] },
       founders_campus:     { pos: [-8.2, -9.5], rot: 0.40, title: 'Series-A Demo Day Showdown', hook: 'Ship live prototype across 4 Venture Quarters', npcs: ['Maya Chen · Founders Quad', 'Hardware Lead · Waterfront Lab', 'Demo Judge · Venture Tower'] },
       sunset_speedway:     { pos: [11.5, -12.0], rot: -0.45, title: 'Solaris 2.29km Coastal Grand Prix', hook: 'Beat 1:18.4 through Tunnel & Pacific Hairpin', npcs: ['Marshal Vega · Start Gantry', 'Torque Tuner · Pit Paddock', 'Apex Phantom · Coastal Rival'] },
