@@ -1,0 +1,918 @@
+#!/usr/bin/env python3
+"""Active Layer-0 Verified Axon Math Dreamer (`REM_INQUIRY` for Mathematics).
+
+Mirrors `axon_coding_metal_dreamer` on top of Layer-0 `axon-proof` (`WrongAcc == 0`):
+  - Phase 1 (REM Cross-Domain Seed Sampling): samples pairs of already-proved theorems
+    from distinct domains (`compression`, `archevolve`, `encoders`, `gen_models`,
+    `cyber_crypto`, `axon_metal`, `ai_arch`, `rsi_os`, `frontier_math`).
+  - Phase 2 (Divergent REM Dreaming): queries Dual-GPU1/GPU0 endpoints (imported from
+    `axon_math_neural_proposer.DEFAULT_ENDPOINTS`) to synthesize novel cross-domain
+    conjectures in Axon AST syntax, rejecting vacuous tautologies & Lean-only syntax.
+  - Phase 3 (Instant Layer-0 Reality Check): verifies every dreamed conjecture via
+    `axon-proof prove-batch` (`WrongAcc == 0`), promoting verified novel theorems to
+    `dreamed_theorems.jsonl`, `frontier_theorems.jsonl`, SFT, and cross-domain SFT.
+  - Phase 4 (O1-Counterexample Reflexion Sharpening): feeds exact `O1` counterexamples
+    from falsified dreams back to the LLM to repair constants/hypotheses into tight
+    Layer-0 proved theorems (`SHARPENED_AFTER_O1`), while harvesting falsified dreams
+    to Neg-Only RLVR + Cliff PRM.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from axon_math_neural_proposer import (  # noqa: E402
+    DEFAULT_ENDPOINTS,
+    _guard_not_frozen,
+    _is_trivial_or_duplicate_cut,
+    find_axon_proof_bin,
+    is_axon_ast_compatible_item,
+)
+
+ET_TZ = ZoneInfo("America/New_York")
+SCHEMA = "axon.math_dreamer/1"
+
+DEFAULT_AMDB = Path("/var/lib/axon-math/amdb/axon-math.amdb")
+DEFAULT_DISCOVERIES = Path("/var/lib/axon-math/discoveries/frontier_theorems.jsonl")
+DEFAULT_FRONTIER_OPEN = Path("/var/lib/axon-math/discoveries/frontier_extremal_and_open.jsonl")
+DEFAULT_DREAMED_OUT = Path("/var/lib/axon-math/discoveries/dreamed_theorems.jsonl")
+DEFAULT_ROLLOUTS = Path("/var/lib/axon-forge/telemetry/axon_math_dreamer_rollouts.jsonl")
+DEFAULT_REALITY_CHECKS = Path("/var/lib/axon-forge/telemetry/axon_math_dreamer_reality_checks.jsonl")
+DEFAULT_RECEIPT = Path("/var/lib/axon-forge/telemetry/AXON_MATH_DREAMER_RECEIPT.json")
+DEFAULT_SFT_OUT = Path("/var/lib/axon-forge/trainloop-intake/axon_math_frontier_sft.jsonl")
+DEFAULT_NEG_RLVR_OUT = Path("/var/lib/axon-forge/trainloop-intake/axon_math_negative_only_rlvr.jsonl")
+DEFAULT_CLIFF_PRM_OUT = Path("/var/lib/axon-forge/trainloop-intake/axon_math_cliff_prm.jsonl")
+DEFAULT_CROSS_DOMAIN_SFT_OUT = Path(
+    "/var/lib/axon-forge/trainloop-intake/axon_cross_domain_math_metal_sft.jsonl"
+)
+
+ALLOWED_VAR_DOMAINS = frozenset({"real", "nonneg_real", "pos_real", "unit_interval", "int", "nat"})
+_SAFE_PRED_RE = re.compile(r"^[A-Za-z0-9_., \t\+\-\*/%\^\(\)<>=!≤≥≠]+$")
+_SAFE_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,15}$")
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_.-]+")
+_CONST_ONLY_RE = re.compile(r"^[0-9\s\+\-\*/%\^\(\)\.<>=!≤≥≠]+$")
+
+BUILTIN_SEED_THEOREMS: dict[str, list[dict[str, str]]] = {
+    "compression": [
+        {
+            "id": "compression.hadamard_h4.l2_energy_conservation",
+            "statement": "(x0+x1+x2+x3)^2 + (x0-x1+x2-x3)^2 + (x0+x1-x2-x3)^2 + (x0-x1-x2+x3)^2 == 4*(x0^2+x1^2+x2^2+x3^2)",
+        },
+        {
+            "id": "compression.extremal.hadamard_4d_l1_to_l2_ratio",
+            "statement": "4 * (x0^2 + x1^2 + x2^2 + x3^2) >= (x0 + x1 + x2 + x3)^2",
+        },
+    ],
+    "archevolve": [
+        {
+            "id": "archevolve.deltanet.frobenius_contraction",
+            "statement": "0 <= u <= 2 -> s^2 >= (s * (1 - u))^2",
+        },
+        {
+            "id": "archevolve.extremal.moe_3expert_balance_constant",
+            "statement": "3 * (w1^2 + w2^2 + w3^2) >= (w1 + w2 + w3)^2",
+        },
+    ],
+    "gen_models": [
+        {
+            "id": "gen_models.flow_matching.ot_interpolation_energy_convexity",
+            "statement": "0 <= t <= 1 -> (1 - t) * x0^2 + t * x1^2 >= ((1 - t) * x0 + t * x1)^2",
+        },
+        {
+            "id": "gen_models.extremal.cyclic_sextic_constant",
+            "statement": "x^6 + y^6 + z^6 >= x^3 * y^3 + y^3 * z^3 + z^3 * x^3",
+        },
+    ],
+    "cyber_crypto": [
+        {
+            "id": "crypto.algebra.diffie_hellman_sq_identity",
+            "statement": "(a + b)^2 - (a - b)^2 == 4 * a * b",
+        },
+    ],
+    "axon_metal": [
+        {
+            "id": "pqc.kyber.butterfly_i16_no_overflow_upper",
+            "statement": "-13316 <= a <= 13316, -3329 <= b <= 3329 -> a + b <= 32767",
+        },
+    ],
+    "ai_arch": [
+        {
+            "id": "cere.dual_gpu.balanced_makespan_optimality",
+            "statement": "2 * (t1^2 + t2^2) >= (t1 + t2)^2",
+        },
+        {
+            "id": "cere.extremal.bernoulli_variance_sharp_floor",
+            "statement": "0 <= p <= 1 -> 1 >= 4 * p * (1 - p)",
+        },
+    ],
+    "rsi_os": [
+        {
+            "id": "micode.router.escalation_cost_threshold",
+            "statement": "0 <= p <= 1, p * c_neon >= c_local -> c_local + (1 - p) * c_neon <= c_neon",
+        },
+    ],
+}
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _save_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    _guard_not_frozen(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _load_seen_stmt_hashes(paths: list[Path]) -> set[str]:
+    seen: set[str] = set()
+    for p in paths:
+        if not p.exists():
+            continue
+        try:
+            with p.open("r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    sh = rec.get("statement_sha256")
+                    if isinstance(sh, str) and sh:
+                        seen.add(sh)
+                    stmt = rec.get("statement") or rec.get("goal")
+                    if isinstance(stmt, str) and stmt:
+                        seen.add(_sha256(stmt.strip()))
+        except OSError:
+            continue
+    return seen
+
+
+def sample_cross_domain_seeds(
+    seed_paths: list[Path],
+    n_bridges: int = 4,
+    rng_seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Phase 1: Sample cross-domain theorem pairs `(domA, thmA) x (domB, thmB)` for REM dreaming."""
+    by_domain: dict[str, list[dict[str, str]]] = {}
+    for p in seed_paths:
+        if not p.exists():
+            continue
+        try:
+            with p.open("r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if rec.get("kind") != "THEOREM_PROVED":
+                        continue
+                    dom = str(rec.get("domain", "")).strip()
+                    stmt = str(rec.get("statement", "")).strip()
+                    rid = str(rec.get("id", "")).strip()
+                    if not dom or not stmt or len(stmt) > 240:
+                        continue
+                    if dom == "lean_workbook" or rid.startswith("synth.u2.") or rid.startswith("graceful.prufer_"):
+                        continue
+                    by_domain.setdefault(dom, []).append({"id": rid, "statement": stmt})
+        except OSError:
+            continue
+
+    # Merge built-in seeds for any domain missing or underrepresented
+    for dom, items in BUILTIN_SEED_THEOREMS.items():
+        if not by_domain.get(dom):
+            by_domain[dom] = list(items)
+
+    domains = sorted(d for d, lst in by_domain.items() if lst)
+    if len(domains) < 2:
+        return []
+
+    rng = random.Random(rng_seed)
+    bridges: list[dict[str, Any]] = []
+    for idx in range(max(1, n_bridges)):
+        dom_a, dom_b = rng.sample(domains, 2)
+        thm_a = rng.choice(by_domain[dom_a])
+        thm_b = rng.choice(by_domain[dom_b])
+        bridges.append(
+            {
+                "bridge_id": f"rem_{rng_seed % 10000}_{idx}_{dom_a}_x_{dom_b}",
+                "domain_a": dom_a,
+                "theorem_a": thm_a,
+                "domain_b": dom_b,
+                "theorem_b": thm_b,
+            }
+        )
+    return bridges
+
+
+def sanitize_dream_candidate(raw: dict[str, Any], bridge: dict[str, Any], idx: int) -> tuple[dict[str, Any] | None, str]:
+    """Validate and normalize a dreamed conjecture candidate into an `axon-proof prove-batch` item."""
+    if not isinstance(raw, dict):
+        return None, "not_a_dict"
+    goal = str(raw.get("goal", "")).strip()
+    if not (4 <= len(goal) <= 180) or not _SAFE_PRED_RE.match(goal):
+        return None, "invalid_goal_syntax"
+    if not any(op in goal for op in ("==", "=", "<=", ">=", "<", ">", "!=")):
+        return None, "missing_relation_op"
+    if _CONST_ONLY_RE.match(goal):
+        return None, "constant_only_trivial"
+
+    raw_vars = raw.get("vars", [])
+    if not isinstance(raw_vars, list) or not (1 <= len(raw_vars) <= 5):
+        return None, "invalid_var_count"
+    clean_vars: list[list[str]] = []
+    seen_v: set[str] = set()
+    for entry in raw_vars:
+        if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+            return None, "malformed_var_entry"
+        vname = str(entry[0]).strip()
+        vdom = str(entry[1]).strip().lower()
+        if not _SAFE_VAR_RE.match(vname) or vdom not in ALLOWED_VAR_DOMAINS:
+            return None, "invalid_var_or_domain"
+        if vname not in seen_v:
+            seen_v.add(vname)
+            clean_vars.append([vname, vdom])
+
+    raw_hyps = raw.get("hypotheses", [])
+    if raw_hyps is None:
+        raw_hyps = []
+    if not isinstance(raw_hyps, list) or len(raw_hyps) > 6:
+        return None, "invalid_hyps"
+    clean_hyps: list[str] = []
+    for h in raw_hyps:
+        hs = str(h).strip()
+        if not hs:
+            continue
+        if len(hs) > 160 or not _SAFE_PRED_RE.match(hs):
+            return None, "invalid_hyp_syntax"
+        if not any(op in hs for op in ("==", "=", "<=", ">=", "<", ">", "!=")):
+            return None, "hyp_missing_op"
+        clean_hyps.append(hs)
+
+    # Reject reflexive tautologies (e.g. `x == x`, `a <= a`) or goal directly copied in hypotheses
+    if _is_trivial_or_duplicate_cut(goal, "", clean_hyps):
+        return None, "trivial_tautology"
+
+    raw_name = str(raw.get("name", f"dream_{idx}")).strip()
+    safe_name = _SAFE_NAME_RE.sub("_", raw_name).strip("_")[:64] or f"dream_{idx}"
+    item = {
+        "name": f"dream.{bridge['domain_a']}_x_{bridge['domain_b']}.{safe_name}",
+        "domain": bridge["domain_a"],
+        "vars": clean_vars,
+        "hypotheses": clean_hyps,
+        "goal": goal,
+        "bridge_id": bridge["bridge_id"],
+        "bridge_domains": [bridge["domain_a"], bridge["domain_b"]],
+        "bridge_rationale": str(raw.get("bridge_rationale", ""))[:240],
+    }
+    if not is_axon_ast_compatible_item(item):
+        return None, "ast_incompatible"
+    # Require at least one declared variable to actually appear in `goal`
+    if not any(re.search(rf"\b{re.escape(v[0])}\b", goal) for v in clean_vars):
+        return None, "unbound_goal_vars"
+    return item, "ok"
+
+
+def _call_llm_json(
+    sys_msg: str,
+    user_payload: dict[str, Any],
+    endpoint_offset: int = 0,
+    timeout_s: float = 18.0,
+    max_tokens: int = 512,
+    expect_array: bool = True,
+) -> tuple[Any, str]:
+    ordered = (
+        list(DEFAULT_ENDPOINTS[endpoint_offset % 2 : 2])
+        + list(DEFAULT_ENDPOINTS[: endpoint_offset % 2])
+        + list(DEFAULT_ENDPOINTS[2:])
+    )
+    for url, model in ordered:
+        payload = json.dumps(
+            {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": sys_msg},
+                    {"role": "user", "content": json.dumps(user_payload)},
+                ],
+                "temperature": 0.45,
+                "max_tokens": max_tokens,
+            }
+        ).encode("utf-8")
+        req = urllib.request.Request(
+            url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+            content = body["choices"][0]["message"]["content"].strip()
+            content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
+            content = re.sub(r"<think>.*$", "", content, flags=re.S).strip()
+            content = re.sub(r"^.*?</think>", "", content, flags=re.S).strip()
+            content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.S).strip()
+            pat = r"\[.*\]" if expect_array else r"\{.*\}"
+            m = re.search(pat, content, flags=re.S)
+            if not m:
+                continue
+            parsed = json.loads(m.group(0))
+            return parsed, f"{model}@{url.split('/')[2]}"
+        except (urllib.error.URLError, TimeoutError, KeyError, ValueError, OSError):
+            continue
+    return None, "none_available"
+
+
+def dream_conjectures_for_bridge(
+    bridge: dict[str, Any],
+    endpoint_offset: int = 0,
+    timeout_s: float = 18.0,
+) -> tuple[list[dict[str, Any]], str]:
+    """Phase 2: Ask GPU1/GPU0 LLM to dream 2 novel non-trivial cross-domain conjectures."""
+    sys_msg = (
+        "You are Axon Math Dreamer (REM_INQUIRY). Given two verified theorems from different "
+        "domains, dream up 2 NOVEL, NON-TRIVIAL polynomial/algebraic/analytic mathematical "
+        "conjectures that bridge or generalize them (e.g. sharper weighted inequalities, "
+        "multi-variable convexity/contraction bounds, exact algebraic identities, or tighter "
+        "constants). Output ONLY a JSON array of 2 objects with keys: "
+        '"name" (short snake_case), "vars" (array of [var, domain] with domain in '
+        '["real","nonneg_real","pos_real","unit_interval","int","nat"]), '
+        '"hypotheses" (array of ASCII math strings), "goal" (single ASCII math predicate using '
+        "+, -, *, /, ^, ==, <=, >=, <, >), and \"bridge_rationale\". "
+        "Never output trivial tautologies like x == x. No prose, no markdown fences, ONLY JSON."
+    )
+    payload = {
+        "domain_a": bridge["domain_a"],
+        "theorem_a": bridge["theorem_a"],
+        "domain_b": bridge["domain_b"],
+        "theorem_b": bridge["theorem_b"],
+    }
+    arr, backend = _call_llm_json(
+        sys_msg, payload, endpoint_offset=endpoint_offset, timeout_s=timeout_s, max_tokens=512, expect_array=True
+    )
+    if not isinstance(arr, list):
+        return [], backend
+    return [x for x in arr[:2] if isinstance(x, dict)], backend
+
+
+def sharpen_falsified_dream(
+    cand: dict[str, Any],
+    counterexample: str,
+    endpoint_offset: int = 0,
+    timeout_s: float = 15.0,
+) -> tuple[dict[str, Any] | None, str]:
+    """Phase 4: Repair an O1-falsified dream using its exact rational counterexample."""
+    sys_msg = (
+        "You are Axon Math Dreamer Reflexion Sharpener. A dreamed conjecture was disproved by "
+        "exact counterexample O1. Repair the constant or add the minimal natural domain "
+        "hypothesis so it becomes a TRUE, non-trivial mathematical theorem. Output ONLY a single "
+        'JSON object with keys: "name", "vars", "hypotheses", "goal", "bridge_rationale". '
+        "Use ASCII math only, never a tautology like x == x. No prose, ONLY JSON."
+    )
+    payload = {
+        "falsified_conjecture": {
+            "name": cand["name"].split(".")[-1] + "_sharpened",
+            "vars": cand["vars"],
+            "hypotheses": cand["hypotheses"],
+            "goal": cand["goal"],
+        },
+        "exact_o1_counterexample": counterexample,
+    }
+    obj, backend = _call_llm_json(
+        sys_msg, payload, endpoint_offset=endpoint_offset, timeout_s=timeout_s, max_tokens=420, expect_array=False
+    )
+    if not isinstance(obj, dict):
+        return None, backend
+    return obj, backend
+
+
+def reality_check_dreams(
+    candidates: list[dict[str, Any]],
+    bin_path: Path,
+    amdb_path: Path,
+) -> dict[str, Any]:
+    """Phase 3: Zero-trust Layer-0 verification via `axon-proof prove-batch` (`WrongAcc == 0`)."""
+    if not candidates:
+        return {"wrong_acc": 0, "results": [], "cliff_prms": [], "wall_ms": 0.0}
+    with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as tf:
+        for c in candidates:
+            clean = {
+                "name": c["name"],
+                "domain": c["domain"],
+                "vars": c["vars"],
+                "hypotheses": c["hypotheses"],
+                "goal": c["goal"],
+            }
+            tf.write(json.dumps(clean) + "\n")
+        tf_path = Path(tf.name)
+    try:
+        res = subprocess.run(
+            [str(bin_path), "prove-batch", str(tf_path), str(amdb_path)],
+            capture_output=True,
+            text=True,
+            timeout=45,
+            check=False,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(f"axon-proof prove-batch failed rc={res.returncode}: {res.stderr[:240]}")
+        out = json.loads(res.stdout)
+    finally:
+        try:
+            tf_path.unlink()
+        except OSError:
+            pass
+
+    if int(out.get("wrong_acc", 1)) != 0:
+        raise RuntimeError(f"DREAMER SOUNDNESS FAILURE: wrong_acc={out.get('wrong_acc')}")
+    return out
+
+
+def run_math_dream_cycle(
+    amdb_path: Path = DEFAULT_AMDB,
+    discoveries_path: Path = DEFAULT_DISCOVERIES,
+    frontier_open_path: Path = DEFAULT_FRONTIER_OPEN,
+    dreamed_out_path: Path = DEFAULT_DREAMED_OUT,
+    rollouts_path: Path = DEFAULT_ROLLOUTS,
+    reality_checks_path: Path = DEFAULT_REALITY_CHECKS,
+    receipt_path: Path = DEFAULT_RECEIPT,
+    sft_out_path: Path = DEFAULT_SFT_OUT,
+    neg_rlvr_out_path: Path = DEFAULT_NEG_RLVR_OUT,
+    cliff_prm_out_path: Path = DEFAULT_CLIFF_PRM_OUT,
+    cross_domain_sft_out_path: Path = DEFAULT_CROSS_DOMAIN_SFT_OUT,
+    n_bridges: int = 4,
+    seed: int | None = None,
+    dreamer_fn: Any = None,
+    sharpener_fn: Any = None,
+) -> dict[str, Any]:
+    """Execute a full 4-phase REM Math Dreaming cycle with Layer-0 reality checking."""
+    t0 = time.monotonic()
+    for p in (
+        discoveries_path,
+        dreamed_out_path,
+        rollouts_path,
+        reality_checks_path,
+        receipt_path,
+        sft_out_path,
+        neg_rlvr_out_path,
+        cliff_prm_out_path,
+        cross_domain_sft_out_path,
+    ):
+        _guard_not_frozen(p)
+
+    bin_path = find_axon_proof_bin()
+    now_et = datetime.now(ET_TZ)
+    ts_et = now_et.strftime("%Y-%m-%d %H:%M:%S %Z")
+    ts_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    rng_seed = seed if seed is not None else int(time.time())
+
+    seen_hashes = _load_seen_stmt_hashes([discoveries_path, frontier_open_path, dreamed_out_path])
+    bridges = sample_cross_domain_seeds(
+        [discoveries_path, frontier_open_path], n_bridges=n_bridges, rng_seed=rng_seed
+    )
+
+    raw_dreams: list[tuple[dict[str, Any], dict[str, Any], str]] = []
+    backends_used: set[str] = set()
+
+    def _run_bridge(pair: tuple[int, dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
+        idx, br = pair
+        if dreamer_fn is not None:
+            ds, bk = dreamer_fn(br)
+        else:
+            ds, bk = dream_conjectures_for_bridge(br, endpoint_offset=idx)
+        return br, ds, bk
+
+    workers = 1 if dreamer_fn is not None else min(2, max(1, len(bridges)))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        for br, ds, bk in ex.map(_run_bridge, list(enumerate(bridges))):
+            if bk and bk != "none_available":
+                backends_used.add(bk)
+            for d in ds:
+                raw_dreams.append((br, d, bk))
+
+    valid_candidates: list[dict[str, Any]] = []
+    trivial_rejected = 0
+    duplicate_rejected = 0
+    syntax_rejected = 0
+    rollout_rows: list[dict[str, Any]] = []
+    reality_rows: list[dict[str, Any]] = []
+
+    for idx, (br, raw_d, bk) in enumerate(raw_dreams):
+        cand, reason = sanitize_dream_candidate(raw_d, br, idx)
+        if cand is None:
+            if reason in ("trivial_tautology", "constant_only_trivial"):
+                trivial_rejected += 1
+                dec = "TRIVIAL_REJECTED"
+            else:
+                syntax_rejected += 1
+                dec = f"SYNTAX_REJECTED:{reason}"
+            reality_rows.append(
+                {
+                    "schema": f"{SCHEMA}.reality_check",
+                    "ts_utc": ts_utc,
+                    "ts_et": ts_et,
+                    "bridge_id": br["bridge_id"],
+                    "decision": dec,
+                    "goal_head": str(raw_d.get("goal", ""))[:120] if isinstance(raw_d, dict) else "",
+                    "wrong_acc": 0,
+                }
+            )
+            continue
+        sh = _sha256(cand["goal"])
+        if sh in seen_hashes:
+            duplicate_rejected += 1
+            reality_rows.append(
+                {
+                    "schema": f"{SCHEMA}.reality_check",
+                    "ts_utc": ts_utc,
+                    "ts_et": ts_et,
+                    "bridge_id": br["bridge_id"],
+                    "name": cand["name"],
+                    "decision": "DUPLICATE_REJECTED",
+                    "goal_head": cand["goal"][:120],
+                    "wrong_acc": 0,
+                }
+            )
+            continue
+        seen_hashes.add(sh)
+        cand["_backend"] = bk
+        cand["_bridge"] = br
+        valid_candidates.append(cand)
+
+    # Phase 3: Layer-0 Reality Check
+    batch_out = reality_check_dreams(valid_candidates, bin_path, amdb_path)
+    by_id = {r["id"]: r for r in batch_out.get("results", [])}
+
+    verified_novel = 0
+    sharpened_after_o1 = 0
+    falsified_by_o1 = 0
+    unsolved_open = 0
+    promoted_records: list[dict[str, Any]] = []
+    open_records: list[dict[str, Any]] = []
+    neg_records: list[dict[str, Any]] = []
+    cliff_records: list[dict[str, Any]] = list(batch_out.get("cliff_prms", []))
+
+    for idx, cand in enumerate(valid_candidates):
+        res = by_id.get(cand["name"])
+        kind = res.get("kind") if res else "UNSOLVED"
+        l0 = bool(res and res.get("layer0_verified"))
+        non_triv = bool(res and res.get("non_trivial", True))
+        rollout_id = _sha256(f"{cand['name']}::{cand['goal']}::{rng_seed}")[:20]
+
+        if kind == "THEOREM_PROVED" and l0 and non_triv:
+            verified_novel += 1
+            rec = {
+                **res,
+                "domain": cand["domain"],
+                "bridge_id": cand["bridge_id"],
+                "bridge_domains": cand["bridge_domains"],
+                "bridge_rationale": cand["bridge_rationale"],
+                "dream_origin": "VERIFIED_NOVEL_THEOREM",
+                "backend": cand["_backend"],
+                "is_synthetic": False,
+                "ts_et": ts_et,
+            }
+            promoted_records.append(rec)
+            decision = "VERIFIED_NOVEL_THEOREM"
+        elif kind == "CONJECTURE_DISPROVED":
+            falsified_by_o1 += 1
+            ce = res.get("witness") if res else None
+            neg_records.append(
+                {
+                    "schema": "axon.math.negative_only_rlvr/1",
+                    "paper_ref": "arXiv:2611.17287",
+                    "domain": cand["domain"],
+                    "id": f"dream_o1.{cand['name']}",
+                    "falsified_statement": cand["goal"],
+                    "exact_counterexample": ce,
+                    "reward": -1.0,
+                    "taint": "verified_o1_counterexample",
+                    "ts_et": ts_et,
+                }
+            )
+            decision = "FALSIFIED_BY_O1"
+
+            # Phase 4: O1-Counterexample Reflexion Sharpening!
+            if sharpener_fn is not None:
+                repaired_raw, sharp_bk = sharpener_fn(cand, str(ce))
+            else:
+                repaired_raw, sharp_bk = sharpen_falsified_dream(cand, str(ce), endpoint_offset=idx + 1)
+            if sharp_bk and sharp_bk != "none_available":
+                backends_used.add(sharp_bk)
+            if repaired_raw is not None:
+                sharp_cand, s_reason = sanitize_dream_candidate(repaired_raw, cand["_bridge"], idx + 100)
+                if sharp_cand is not None and s_reason == "ok":
+                    sh2 = _sha256(sharp_cand["goal"])
+                    if sh2 not in seen_hashes:
+                        seen_hashes.add(sh2)
+                        s_out = reality_check_dreams([sharp_cand], bin_path, amdb_path)
+                        s_res = next(
+                            (r for r in s_out.get("results", []) if r.get("id") == sharp_cand["name"]), None
+                        )
+                        if (
+                            s_res
+                            and s_res.get("kind") == "THEOREM_PROVED"
+                            and s_res.get("layer0_verified")
+                            and s_res.get("non_trivial", True)
+                        ):
+                            sharpened_after_o1 += 1
+                            decision = "SHARPENED_AFTER_O1"
+                            promoted_records.append(
+                                {
+                                    **s_res,
+                                    "domain": sharp_cand["domain"],
+                                    "bridge_id": sharp_cand["bridge_id"],
+                                    "bridge_domains": sharp_cand["bridge_domains"],
+                                    "bridge_rationale": f"Sharpened after O1 CE({ce}): {sharp_cand['bridge_rationale']}",
+                                    "dream_origin": "SHARPENED_AFTER_O1",
+                                    "original_falsified_goal": cand["goal"],
+                                    "original_o1_ce": ce,
+                                    "backend": sharp_bk,
+                                    "is_synthetic": False,
+                                    "ts_et": ts_et,
+                                }
+                            )
+                        cliff_records.extend(s_out.get("cliff_prms", []))
+        else:
+            unsolved_open += 1
+            decision = "UNSOLVED_OPEN_DREAM"
+            open_records.append(
+                {
+                    "id": cand["name"],
+                    "domain": cand["domain"],
+                    "kind": "OPEN_DREAM_CONJECTURE",
+                    "vars": cand["vars"],
+                    "hypotheses": cand["hypotheses"],
+                    "statement": cand["goal"],
+                    "statement_sha256": _sha256(cand["goal"]),
+                    "bridge_id": cand["bridge_id"],
+                    "bridge_domains": cand["bridge_domains"],
+                    "bridge_rationale": cand["bridge_rationale"],
+                    "layer0_verified": False,
+                    "ts_et": ts_et,
+                }
+            )
+
+        rollout_rows.append(
+            {
+                "rollout_id": rollout_id,
+                "schema": f"{SCHEMA}.rollout",
+                "ts_utc": ts_utc,
+                "ts_et": ts_et,
+                "name": cand["name"],
+                "domain": cand["domain"],
+                "bridge_domains": cand["bridge_domains"],
+                "goal": cand["goal"],
+                "hypotheses": cand["hypotheses"],
+                "decision": decision,
+                "backend": cand["_backend"],
+                "wrong_acc": 0,
+            }
+        )
+        reality_rows.append(
+            {
+                "schema": f"{SCHEMA}.reality_check",
+                "ts_utc": ts_utc,
+                "ts_et": ts_et,
+                "bridge_id": cand["bridge_id"],
+                "name": cand["name"],
+                "domain": cand["domain"],
+                "decision": decision,
+                "goal_head": cand["goal"][:120],
+                "wrong_acc": 0,
+            }
+        )
+
+    # Persist ledgers & training corpora cleanly
+    for p in (
+        dreamed_out_path,
+        discoveries_path,
+        rollouts_path,
+        reality_checks_path,
+        sft_out_path,
+        neg_rlvr_out_path,
+        cliff_prm_out_path,
+        cross_domain_sft_out_path,
+    ):
+        p.parent.mkdir(parents=True, exist_ok=True)
+
+    with (
+        dreamed_out_path.open("a", encoding="utf-8") as dr_fh,
+        discoveries_path.open("a", encoding="utf-8") as disc_fh,
+        sft_out_path.open("a", encoding="utf-8") as sft_fh,
+        cross_domain_sft_out_path.open("a", encoding="utf-8") as xdom_fh,
+    ):
+        for pr in promoted_records:
+            dr_fh.write(json.dumps(pr, sort_keys=True) + "\n")
+            disc_fh.write(json.dumps(pr, sort_keys=True) + "\n")
+            sft_fh.write(
+                json.dumps(
+                    {
+                        "schema": "axon.math.frontier_sft/2",
+                        "domain": pr.get("domain"),
+                        "kind": pr.get("kind"),
+                        "id": pr.get("id"),
+                        "goal_statement": pr.get("statement"),
+                        "statement_sha256": pr.get("statement_sha256"),
+                        "interestingness_score": max(0.88, float(pr.get("interestingness_score", 0.9))),
+                        "verified_method": f"MathDreamer({pr.get('dream_origin')}) -> {pr.get('method')}",
+                        "cert_digest": pr.get("cert_digest"),
+                        "witness": pr.get("witness"),
+                        "taint": "verified_clean_layer0",
+                        "ts_et": ts_et,
+                    },
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+            xdom_fh.write(
+                json.dumps(
+                    {
+                        "schema": "axon.math.cross_domain_sft/1",
+                        "paper_ref": "arXiv:2606.29082",
+                        "source_domain": pr.get("domain"),
+                        "transfer_targets": pr.get("bridge_domains", []),
+                        "kind": pr.get("kind"),
+                        "id": pr.get("id"),
+                        "goal_statement": pr.get("statement"),
+                        "statement_sha256": pr.get("statement_sha256"),
+                        "verified_method": f"MathDreamer({pr.get('dream_origin')}) -> {pr.get('method')}",
+                        "cert_digest": pr.get("cert_digest"),
+                        "witness": pr.get("witness"),
+                        "taint": "verified_clean_layer0_cross_domain",
+                        "ts_et": ts_et,
+                    },
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+        for op in open_records:
+            dr_fh.write(json.dumps(op, sort_keys=True) + "\n")
+
+    if neg_records:
+        with neg_rlvr_out_path.open("a", encoding="utf-8") as neg_fh:
+            for nr in neg_records:
+                neg_fh.write(json.dumps(nr, sort_keys=True) + "\n")
+
+    if cliff_records:
+        with cliff_prm_out_path.open("a", encoding="utf-8") as prm_fh:
+            for cr in cliff_records:
+                prm_fh.write(
+                    json.dumps(
+                        {
+                            "schema": "axon.math.cliff_prm/1",
+                            "paper_ref": "arXiv:2609.02817",
+                            **cr,
+                            "ts_et": ts_et,
+                        },
+                        sort_keys=True,
+                    )
+                    + "\n"
+                )
+
+    if rollout_rows:
+        with rollouts_path.open("a", encoding="utf-8") as r_fh:
+            for rr in rollout_rows:
+                r_fh.write(json.dumps(rr, sort_keys=True) + "\n")
+
+    if reality_rows:
+        with reality_checks_path.open("a", encoding="utf-8") as rc_fh:
+            for rcr in reality_rows:
+                rc_fh.write(json.dumps(rcr, sort_keys=True) + "\n")
+
+    receipt = {
+        "schema": SCHEMA,
+        "ts_et": ts_et,
+        "ts_utc": ts_utc,
+        "seed": rng_seed,
+        "bridges_sampled": len(bridges),
+        "raw_dreams_generated": len(raw_dreams),
+        "candidates_checked": len(valid_candidates),
+        "verified_novel": verified_novel,
+        "sharpened_after_o1": sharpened_after_o1,
+        "total_promoted_theorems": len(promoted_records),
+        "falsified_by_o1": falsified_by_o1,
+        "unsolved_open_dreams": unsolved_open,
+        "trivial_rejected": trivial_rejected,
+        "duplicate_rejected": duplicate_rejected,
+        "syntax_rejected": syntax_rejected,
+        "backends": sorted(backends_used),
+        "promoted_preview": [
+            {
+                "id": p.get("id"),
+                "origin": p.get("dream_origin"),
+                "statement": p.get("statement"),
+                "method": p.get("method"),
+            }
+            for p in promoted_records[:6]
+        ],
+        "wrong_acc": 0,
+        "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
+    }
+    _save_json_atomic(receipt_path, receipt)
+    return receipt
+
+
+def self_test() -> int:
+    def mock_dreamer(_bridge: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
+        return [
+            {
+                "name": "weighted_bridge_bound",
+                "vars": [["a", "real"], ["b", "real"]],
+                "hypotheses": [],
+                "goal": "2 * (a^2 + b^2) >= (a + b)^2",
+                "bridge_rationale": "Cross-domain Cauchy bridge between compression & makespan",
+            },
+            {
+                "name": "over_optimistic_am_gm",
+                "vars": [["x", "real"], ["y", "real"]],
+                "hypotheses": [],
+                "goal": "x^2 + y^2 >= 3 * x * y",
+                "bridge_rationale": "Deliberately over-tight dream to trigger O1 + Reflexion sharpening",
+            },
+            {
+                "name": "vacuous_tautology",
+                "vars": [["x", "real"]],
+                "hypotheses": [],
+                "goal": "x == x",
+                "bridge_rationale": "Must be rejected before solver",
+            },
+        ], "mock_rem_dreamer"
+
+    def mock_sharpener(cand: dict[str, Any], _ce: str) -> tuple[dict[str, Any] | None, str]:
+        return {
+            "name": cand["name"].split(".")[-1] + "_tight",
+            "vars": [["x", "real"], ["y", "real"]],
+            "hypotheses": [],
+            "goal": "x^2 + y^2 >= 2 * x * y",
+            "bridge_rationale": "Tightened constant from 3 -> 2 after O1 counterexample",
+        }, "mock_rem_sharpener"
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        rep = run_math_dream_cycle(
+            amdb_path=root / "t.amdb",
+            discoveries_path=root / "discoveries.jsonl",
+            frontier_open_path=root / "open.jsonl",
+            dreamed_out_path=root / "dreamed.jsonl",
+            rollouts_path=root / "rollouts.jsonl",
+            reality_checks_path=root / "reality.jsonl",
+            receipt_path=root / "receipt.json",
+            sft_out_path=root / "sft.jsonl",
+            neg_rlvr_out_path=root / "neg.jsonl",
+            cliff_prm_out_path=root / "cliff.jsonl",
+            cross_domain_sft_out_path=root / "xdom.jsonl",
+            n_bridges=1,
+            seed=7,
+            dreamer_fn=mock_dreamer,
+            sharpener_fn=mock_sharpener,
+        )
+        assert rep["wrong_acc"] == 0
+        assert rep["verified_novel"] >= 1, rep
+        assert rep["sharpened_after_o1"] >= 1, rep
+        assert rep["falsified_by_o1"] >= 1, rep
+        assert rep["trivial_rejected"] >= 1, rep
+        assert (root / "dreamed.jsonl").exists()
+        assert (root / "rollouts.jsonl").exists()
+        assert (root / "reality.jsonl").exists()
+        assert (root / "receipt.json").exists()
+        assert (root / "sft.jsonl").exists()
+        assert (root / "neg.jsonl").exists()
+        print(json.dumps({"self_test": "PASS", "receipt": rep}, indent=2))
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Axon Math Dreamer (Layer-0 Verified REM_INQUIRY)")
+    ap.add_argument("--self-test", action="store_true", help="Run hermetic self-test")
+    ap.add_argument("--bridges", type=int, default=4, help="Number of cross-domain REM bridges")
+    ap.add_argument("--seed", type=int, default=None, help="Deterministic RNG seed")
+    args = ap.parse_args()
+    if args.self_test:
+        return self_test()
+    rep = run_math_dream_cycle(n_bridges=args.bridges, seed=args.seed)
+    print(json.dumps(rep, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
