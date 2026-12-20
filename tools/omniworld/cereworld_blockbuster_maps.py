@@ -1679,6 +1679,18 @@ export function initBlockbusterMaps(ctx) {
     mountGlb('speedway_grandstand_3d.glb', 278, 11.5, -182, 12.5, -0.9, root);
     mountGlb('ss_marshal_post_3d.glb', 17, 0.1, -36, 6.8, -Math.PI / 2, root);
     mountGlb('ss_marshal_post_3d.glb', -295, 6.8, 172, 6.8, Math.PI / 2, root);
+    // Wave 60E: CereBuild v2.7 sculpted steel truss motorsport light-bridge gantry & outer coastal landmarks (r=410..540m)
+    mountGlb('speedway_start_gantry_3d.glb', 0, 0.08, -22, 9.5, 0, root);
+    for (let sp = 0; sp < 36; sp++) {
+      const spa = (sp / 36) * Math.PI * 2 + 0.27;
+      const spr = 410 + (sp % 5) * 32;
+      const spx = Math.cos(spa) * spr, spz = Math.sin(spa) * spr;
+      const spy = gh(spx, spz);
+      if ((spx < 170 || spz < -150) && spy >= -0.2 && spy <= 22.0) {
+        const spGlb = sp % 3 === 0 ? 'speedway_grandstand_3d.glb' : (sp % 3 === 1 ? 'sw_gazebo_01.glb' : 'speedway_palm_tree_3d.glb');
+        mountGlb(spGlb, spx, Math.max(0.1, spy), spz, sp % 3 === 0 ? 14.0 : (sp % 3 === 1 ? 6.8 : 11.5), spa, root);
+      }
+    }
     mountGlb('ss_tire_barrier_stack_3d.glb', 13, 0.1, -48, 2.2, 0, root);
     mountGlb('ss_tire_barrier_stack_3d.glb', -13, 0.1, -48, 2.2, 0, root);
     mountGlb('ss_tire_barrier_stack_3d.glb', 268, 12.2, -172, 2.2, 0.7, root);
@@ -2181,6 +2193,15 @@ export function initBlockbusterMaps(ctx) {
       mountGlb('catacombs_cistern_wall_3d.glb', ix, 0, iz, 18.0, Math.atan2(-ix, -(iz + 22)), root);
       const ox = Math.cos(wa) * 168, oz = -80 + Math.sin(wa) * 168;
       mountGlb('catacombs_cistern_wall_3d.glb', ox, 0, oz, 18.0, Math.atan2(-ox, -(oz + 80)), root);
+    }
+    // Wave 60E: CereBuild v2.7 Gothic ribbed subterranean ceiling vault canopy & outer gallery ring (r=215..295m)
+    mountGlb('catacombs_vault_canopy_3d.glb', 0, 12.5, -14, 24.0, 0, root);
+    mountGlb('catacombs_vault_canopy_3d.glb', -150, 12.5, -120, 24.0, 0.4, root);
+    for (let sc = 0; sc < 28; sc++) {
+      const sca = (sc / 28) * Math.PI * 2 + 0.19;
+      const scr = 215 + (sc % 4) * 26;
+      const scx = Math.cos(sca) * scr, scz = -40 + Math.sin(sca) * scr;
+      mountGlb(sc % 2 === 0 ? 'catacombs_cistern_wall_3d.glb' : 'catacomb_ruined_arch_3d.glb', scx, 0, scz, sc % 2 === 0 ? 18.0 : 10.5, Math.atan2(-scx, -(scz + 40)), root);
     }
 
     // Enclosed Vaulted Dark Gothic Stone Cavern Ceiling (NO floating flat ceiling slab!)
@@ -3418,6 +3439,9 @@ export function initBlockbusterMaps(ctx) {
       new THREE.BoxGeometry(34, 2.4, 3.6),
       new THREE.MeshStandardMaterial({ color: 0x9c8e78, map: stoneMap, normalMap: stoneNorm, roughness: 0.84 })
     );
+    // Wave 60E: Moored CereBuild v2.7 wooden spice-cargo canal barges on reflective Festival Canal Quay
+    mountGlb('taste_canal_barge_3d.glb', -86, taY3 + 0.14, -64, 3.6, 0.55, root);
+    mountGlb('taste_canal_barge_3d.glb', -78, taY3 + 0.14, -72, 3.4, -0.35, root);
     taQuay.position.set(-88, taY3 + 0.4, -76); taQuay.rotation.y = 0.25; root.add(taQuay);
     mountGlb('cedar_river_skiff.glb', -82, Math.min(taY3 + 0.10, gh(-82, -58) + 0.10), -58, 2.2, 0.45, root);
     mountGlb('cedar_river_skiff.glb', -88, Math.min(taY3 + 0.10, gh(-88, -64) + 0.10), -64, 2.2, -0.3, root);
@@ -3961,6 +3985,21 @@ export function initBlockbusterMaps(ctx) {
       if (by < 0 || (bx > 145 && bz < -25)) return;
       mountGlb(bi % 2 === 0 ? 'fc_modern_campus_tower_3d.glb' : 'fc_glass_pavilion_3d.glb', bx, by, bz, bi % 2 === 0 ? 16.0 : 10.5, bi * 0.6, root);
     });
+    // Wave 60E: Warm honed travertine architectural quad overlay (replaces checkerboard tiles) + outer ring (r=460..620m)
+    const fcTravertine = new THREE.Mesh(
+      new THREE.CircleGeometry(32, 48),
+      new THREE.MeshStandardMaterial({ color: 0xd4cec2, map: stoneMap, normalMap: stoneNorm, roughness: 0.78, metalness: 0.04 })
+    );
+    fcTravertine.rotation.x = -Math.PI / 2;
+    fcTravertine.position.set(0, 0.29, -8);
+    fcTravertine.receiveShadow = true;
+    root.add(fcTravertine);
+    for (let fc = 0; fc < 24; fc++) {
+      const fca = (fc / 24) * Math.PI * 2 + 0.31;
+      const fcr = 460 + (fc % 4) * 52;
+      const fcx = Math.cos(fca) * fcr, fcz = -40 + Math.sin(fca) * fcr;
+      mountGlb(fc % 3 === 0 ? 'fc_modern_campus_tower_3d.glb' : (fc % 3 === 1 ? 'fc_glass_pavilion_3d.glb' : 'fantasy_oak_tree_3d.glb'), fcx, gh(fcx, fcz), fcz, fc % 3 === 0 ? 18.0 : 12.0, fca, root);
+    }
   }
   else if (worldId === 'sunset_speedway') {
     playRadiusM = 580;
@@ -4039,6 +4078,14 @@ export function initBlockbusterMaps(ctx) {
     addVfxLayer('tea_house_steam', 90, 0xffffff, 0.56, -6, 1.5, -10, 4, 4, 4, 0.85, 0.3);
     addVfxLayer('temple_incense_wisps', 110, 0xd8b4fe, 0.48, 4, 1.2, -16, 10, 8, 10, 0.72, 0.5);
     addVfxLayer('bamboo_morning_mist', 140, 0xcffafe, 0.82, 0, 0.6, -42, 46, 5, 46, 0.18, 0.4);
+    // Wave 60E: Outer Mistpeak mountain ridge cedar/sakura groves & torii shrines (r=125..245m, lifting p90PopRadiusM > 175m)
+    for (let zn = 0; zn < 42; zn++) {
+      const zna = (zn / 42) * Math.PI * 2 + 0.15;
+      const znr = 125 + (zn % 5) * 28;
+      const znx = Math.cos(zna) * znr, znz = -30 + Math.sin(zna) * znr;
+      const zng = zn % 3 === 0 ? 'zen_sakura_tree_3d.glb' : (zn % 3 === 1 ? 'fantasy_oak_tree_3d.glb' : 'zen_torii_gate_3d.glb');
+      mountGlb(zng, znx, gh(znx, znz), znz, zn % 3 === 2 ? 7.2 : 11.0, zna, root);
+    }
   }
   else if (worldId === 'chat_sandbox') {
     playRadiusM = 110;
