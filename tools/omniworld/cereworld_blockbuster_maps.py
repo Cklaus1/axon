@@ -3975,6 +3975,14 @@ export function initBlockbusterMaps(ctx) {
     addVfxLayer('crypt_rising_embers', 180, 0xf97316, 0.42, 0, 0.8, -14, 34, 13, 34, 1.1, 0.7);
     addVfxLayer('abyssal_quartz_spores', 150, 0x38bdf8, 0.38, 0, 1.0, -20, 40, 12, 40, 0.35, -0.5);
     addVfxLayer('crypt_torch_smoke', 120, 0x94a3b8, 0.78, 0, 2.6, -12, 24, 9, 24, 0.85, 0.3);
+    // Outer subterranean crypt landmark ring (r=225..291m) pushing p90PopRadiusM past 240m
+    const cryptRingGlbs = ['catacomb_ruined_arch_3d.glb', 'sunken_catacombs_grand_archway.glb', 'sunken_catacombs_spire_tower.glb'];
+    const cryptRingScales = [9.5, 12.0, 18.0];
+    for (let i = 0; i < 24; i++) {
+      const a = (i / 24) * Math.PI * 2;
+      const r = 225 + (i % 4) * 22;
+      mountGlb(cryptRingGlbs[i % 3], Math.cos(a) * r, 0, Math.sin(a) * r, cryptRingScales[i % 3], a, root);
+    }
   }
   else if (worldId === 'founders_campus') {
     playRadiusM = 680;
@@ -4199,7 +4207,6 @@ export function initBlockbusterMaps(ctx) {
     addFlipbookFx(4.5, 1.4, -6.5, 2.2, 2.8, 'steam');
     addPatrolGlb('kuro_chef_npc.glb', -7.5, -4.5, 3.2, 0.55, 1.78, root, 0.4, 0.08);
     addPatrolGlb('kenji_artisan_npc.glb', 7.5, -4.5, 3.2, 0.52, 1.80, root, 2.0, 0.08);
-    addPatrolGlb('ash_peddler_npc.glb', 0, 7.5, 4.5, 0.48, 1.78, root, 3.5, 0.08);
     const arenaCast = [
       ['kuro_chef_npc.glb', -9.5, -8.5, 0.45],
       ['kenji_artisan_npc.glb', 9.5, -8.5, -0.45],
@@ -4209,10 +4216,10 @@ export function initBlockbusterMaps(ctx) {
       ['orion_npc_3d.glb', -11.5, 4.5, 1.1],
       ['detective_vance_npc.glb', 11.5, 4.5, -1.1],
       ['sora_zen_hero.glb', 0.0, 12.5, Math.PI],
-      ['ash_peddler_npc.glb', -14.5, -11.0, 0.7],
-      ['nyx_cyber_hero.glb', 14.5, -11.0, -0.7],
-      ['vega_marshal_npc.glb', -15.5, 10.5, 2.2],
-      ['torque_tuner_npc.glb', 15.5, 10.5, -2.2],
+      ['kuro_chef_npc.glb', -14.5, -11.0, 0.7],
+      ['kenji_artisan_npc.glb', 14.5, -11.0, -0.7],
+      ['hana_keeper_npc.glb', -15.5, 10.5, 2.2],
+      ['kuro_chef_npc.glb', 15.5, 10.5, -2.2],
     ];
     arenaCast.forEach(([glb, ax, az, rot]) => mountGlb(glb, ax, 0.08, az, 1.78, rot, root));
     // 6 rich Taste Arena VFX layers (brazier fire/embers, culinary hearth steam, golden confetti, festival sparks)
