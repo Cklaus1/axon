@@ -1531,8 +1531,10 @@ function mountSkinnedFromGltf(gltf, targetHolder, defaultClip, opts){
     if (rigMeta) {
       targetHolder.userData.cerebuildRigMeta = rigMeta;
       window.__cereSpringBoneRigs = window.__cereSpringBoneRigs || [];
-      for (const chain of (rigMeta.spring_bone_chains || [])) {
-        window.__cereSpringBoneRigs.push({ holder: targetHolder, chain: chain, idx: window.__cereSpringBoneRigs.length });
+      const rawChains = rigMeta.spring_bone_chains;
+      const chainList = Array.isArray(rawChains) ? rawChains : (rawChains && typeof rawChains === 'object' ? Object.values(rawChains) : []);
+      for (const chain of chainList) {
+        if (chain) window.__cereSpringBoneRigs.push({ holder: targetHolder, chain: chain, idx: window.__cereSpringBoneRigs.length });
       }
       window.__cereDriveViseme = window.__cereDriveViseme || function(charId, weights) {
         window.__cereActiveVisemes = window.__cereActiveVisemes || {};
@@ -8387,9 +8389,9 @@ function animate(now){
   const springRigs = window.__cereSpringBoneRigs || [];
   for (const sr of springRigs) {
     const chain = sr.chain;
-    if (!chain || !chain.bones) continue;
+    const nm = String((chain && ((chain.bones && chain.bones[0]) || chain.root_bone)) || '');
+    if (!nm) continue;
     const sway = Math.sin(nowSec * 3.1 + sr.idx) * (0.06 / Math.max(0.2, chain.stiffness || 0.45));
-    const nm = String(chain.bones[0] || '');
     const obj = sr.holder && sr.holder.getObjectByName(nm);
     if (obj) { obj.rotation.x = sway; }
   }
