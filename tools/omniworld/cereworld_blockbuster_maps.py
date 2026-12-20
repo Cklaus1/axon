@@ -5664,11 +5664,6 @@ export function initBlockbusterMaps(ctx) {
             streak.scale.set(0.14, 0.14, 1);
             fx.add(streak);
           }
-          const slashArc = new THREE.Mesh(new THREE.TorusGeometry(1.12, 0.065, 8, 28, Math.PI * 0.85), new THREE.MeshBasicMaterial({ color: accentHex, transparent: true, opacity: 0.72, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
-          slashArc.name = 'CereWorld_BurstSlashArc';
-          slashArc.position.set(0, 1.18, 0.25);
-          slashArc.rotation.set(0.35, -0.4, 0.5);
-          fx.add(slashArc);
           scene.add(fx);
         }
         if (fx && rig) {
