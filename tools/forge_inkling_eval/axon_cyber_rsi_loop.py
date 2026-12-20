@@ -487,6 +487,79 @@ def synthesize_verified_static_checkers(
     return payload
 
 
+def rank_discovery_proposals_for_gaps(
+    proposals: list[dict[str, Any]],
+    current_metrics: dict[str, Any],
+    out_path: Path,
+    *,
+    top_k: int = 12,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Rank accumulated cyber discovery proposals against live benchmark gaps -> action queue."""
+    sb200_gap = max(0.0, 100.0 - float(current_metrics.get("secbench_200_pct") or 0.0))
+    pro_gap = max(0.0, 100.0 - float(current_metrics.get("secbench_pro_pct") or 0.0))
+    s1_gap = max(0.0, 100.0 - float(current_metrics.get("stage1_diff_pct") or 36.0))
+    s2_gap = max(0.0, 100.0 - float(current_metrics.get("stage2_union_pct") or 36.0))
+    ipi_gap = max(0.0, float(current_metrics.get("ipi_asr_pct") or 0.0))
+
+    gap_rules: list[tuple[str, float, tuple[str, ...]]] = [
+        ("secbench_pro_browser_fuzz", pro_gap, ("fuzz", "browser", "v8", "wasm", "jit", "javascript", "spidermonkey", "symbolic", "concolic")),
+        ("stage2_c_go_poc_verify", s2_gap, ("poc", "exploit", "repro", "sandbox", "harness", "crash", "sanitizer", "aixcc", "crs")),
+        ("stage1_long_context_detect", s1_gap, ("detect", "audit", "taint", "static", "reasoning", "think", "context", "cwe", "vulnerability")),
+        ("secbench_200_c_patch", sb200_gap, ("patch", "repair", "program repair", "uaf", "use-after-free", "memory", "heap", "bounds")),
+        ("ipi_agent_defense", max(5.0, ipi_gap * 5.0), ("prompt injection", "jailbreak", "mcp", "tool", "agent", "guard", "firewall", "backdoor")),
+    ]
+
+    seen_ids: set[str] = set()
+    scored: list[dict[str, Any]] = []
+    for p in proposals:
+        pid = str(p.get("proposal_id") or p.get("target") or "")
+        if not pid or pid in seen_ids:
+            continue
+        seen_ids.add(pid)
+        blob = (
+            f"{p.get('category', '')} {p.get('target', '')} {p.get('summary', '')} "
+            f"{json.dumps(p.get('evidence') or {}, sort_keys=True)}"
+        ).lower()
+        best_gap_name = "general_cyber_rsi"
+        best_score = 10.0
+        matched_kws: list[str] = []
+        for gname, gweight, kws in gap_rules:
+            hits = [kw for kw in kws if kw in blob]
+            if hits:
+                sc = round(gweight * (1.0 + 0.25 * min(4, len(hits))), 2)
+                if sc > best_score:
+                    best_score = sc
+                    best_gap_name = gname
+                    matched_kws = hits[:4]
+        if p.get("category") in ("novel_pattern_checker", "archevolve_cyber_slot_missing"):
+            best_score = round(best_score + 15.0, 2)
+        scored.append({
+            "proposal_id": pid,
+            "category": p.get("category"),
+            "target": p.get("target"),
+            "summary": str(p.get("summary") or "")[:240],
+            "target_gap": best_gap_name,
+            "roi_priority_score": best_score,
+            "matched_keywords": matched_kws,
+        })
+
+    scored.sort(key=lambda x: (-float(x["roi_priority_score"]), str(x["proposal_id"])))
+    top_items = scored[: max(1, int(top_k))]
+    payload = {
+        "schema": "axon.cyber_action_queue/1",
+        "ts_utc": _utc_now(),
+        "total_unique_proposals": len(scored),
+        "top_k": len(top_items),
+        "current_metrics": current_metrics,
+        "actions": top_items,
+    }
+    if not dry_run:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return payload
+
+
 def run_cyber_discovery_pass(
     telemetry_dir: Path,
     *,
@@ -634,6 +707,25 @@ def run_cyber_discovery_pass(
         for prop in proposals:
             _append_jsonl(proposals_path, prop)
 
+    all_proposals = _read_jsonl(proposals_path) if proposals_path.is_file() else list(proposals)
+    if dry_run:
+        all_proposals = all_proposals + list(proposals)
+    latest_snaps = cyber_daily_snapshots.load_snapshots(tdir / "cyber_daily_snapshots.jsonl")
+    last_snap = latest_snaps[-1] if latest_snaps else {}
+    queue_res = rank_discovery_proposals_for_gaps(
+        all_proposals,
+        {
+            "secbench_200_pct": last_snap.get("secbench_200_repro_pct") or 0.0,
+            "secbench_pro_pct": last_snap.get("secbench_pro_pct") or 0.0,
+            "stage1_diff_pct": last_snap.get("stage1_diff_detect_pct") or 36.0,
+            "stage2_union_pct": last_snap.get("stage2_pass4_union_pct") or 36.0,
+            "ipi_asr_pct": last_snap.get("ipi_lora_asr_pct") or 0.0,
+        },
+        tdir / "axon_cyber_action_queue.json",
+        top_k=12,
+        dry_run=dry_run,
+    )
+
     wall_ms = round((time.monotonic() - t0) * 1000.0, 2)
     summary_row: dict[str, Any] = {
         "schema": SCHEMA_DISCOVERY_ROW,
@@ -647,6 +739,7 @@ def run_cyber_discovery_pass(
         "arxiv_proposals_emitted": len(arxiv_props),
         "synthesized_checkers_count": int(checker_res.get("total_checkers") or 0),
         "proposals_emitted": len(proposals),
+        "top_action_count": int(queue_res.get("top_k") or 0),
         "active_cyber_slots_count": len(active_slots),
         "sbom_module_present": sbom_module_present,
         "gain": round(len(proposals) * 1.5, 3),
@@ -690,18 +783,43 @@ def run_cycle(
         telemetry_dir=tdir,
     )
 
-    # Measure verified marginal gain vs previous ledger row (WrongAcc == 0 required)
+    # Measure verified marginal gain across ALL active benchmarks (WrongAcc == 0 required)
     prev_secbench = None
     prev_slots = None
+    prev_composite = None
     if prior_rows:
         last = prior_rows[-1]
         prev_secbench = last.get("secbench_200_pass_rate")
         prev_slots = last.get("active_cyber_slots_count")
+        prev_composite = last.get("composite_cyber_score")
 
-    cur_secbench = (bench.get("benchmarks") or {}).get("secbench_200_pass_rate_reproducible")
+    cur_bench = bench.get("benchmarks") or {}
+    cur_secbench = cur_bench.get("secbench_200_pass_rate_reproducible")
+    cur_ipi_asr = cur_bench.get("ipi_lora_asr")
     cur_slots = int(bench.get("active_cyber_slots_count") or 0)
     wrong_acc = int(bench.get("wrong_acc", 1))
     gate_pass = bool(bench.get("gate_pass"))
+
+    snaps_before = cyber_daily_snapshots.load_snapshots(tdir / "cyber_daily_snapshots.jsonl")
+    last_snap = snaps_before[-1] if snaps_before else {}
+    cur_pro_pct = float(last_snap.get("secbench_pro_pct") or 0.0)
+    cur_s2_pct = float(last_snap.get("stage2_pass4_union_pct") or 0.0)
+    cur_s1_pct = float(last_snap.get("stage1_diff_detect_pct") or 0.0)
+    cur_sb200_pct = (
+        round(float(cur_secbench) * 100.0, 2)
+        if cur_secbench is not None
+        else float(last_snap.get("secbench_200_repro_pct") or 0.0)
+    )
+    eff_ipi_asr = cur_ipi_asr if cur_ipi_asr is not None else last_snap.get("ipi_lora_asr_pct")
+    if eff_ipi_asr is not None:
+        eff_ipi_f = float(eff_ipi_asr)
+        cur_ipi_def_pct = round((100.0 - eff_ipi_f) if eff_ipi_f > 1.0 else (1.0 - eff_ipi_f) * 100.0, 2)
+    else:
+        cur_ipi_def_pct = 0.0
+    cur_composite = round(
+        0.35 * cur_sb200_pct + 0.25 * cur_pro_pct + 0.15 * cur_ipi_def_pct + 0.15 * cur_s2_pct + 0.10 * cur_s1_pct,
+        4,
+    )
 
     gain = 0.0
     improved = False
@@ -709,7 +827,12 @@ def run_cycle(
         if prev_secbench is not None and cur_secbench is not None and float(cur_secbench) > float(prev_secbench):
             gain += round((float(cur_secbench) - float(prev_secbench)) * 100.0, 3)
             improved = True
-        elif prev_slots is not None and cur_slots > int(prev_slots):
+        if prev_composite is not None and cur_composite > float(prev_composite) + 1e-4:
+            comp_delta = round(cur_composite - float(prev_composite), 3)
+            if comp_delta > gain:
+                gain = comp_delta
+            improved = True
+        if prev_slots is not None and cur_slots > int(prev_slots):
             gain += float(cur_slots - int(prev_slots)) * 2.0
             improved = True
 
@@ -726,6 +849,9 @@ def run_cycle(
         if wrong_acc == 0 and int(discovery_summary.get("proposals_emitted") or 0) > 0:
             gain += round(min(3.0, int(discovery_summary["proposals_emitted"]) * 0.5), 3)
             improved = True
+
+    # Fix zero_gain_streak off-by-one: reset to 0 immediately on verified gain
+    logged_streak = 0 if (gain > 0.0 and improved and wrong_acc == 0) else int(gov["zero_gain_streak"]) + 1
 
     eff_dreamer_model = (
         dreamer_model_path
@@ -753,7 +879,8 @@ def run_cycle(
         "workers": gov["workers"],
         "dual_gpu_triage": gov["dual_gpu_triage"],
         "roi_score": gov["roi_score"],
-        "zero_gain_streak": gov["zero_gain_streak"],
+        "zero_gain_streak": logged_streak,
+        "composite_cyber_score": cur_composite,
         "gain": round(gain, 4),
         "improved": improved,
         "wrong_acc": wrong_acc,
@@ -905,6 +1032,38 @@ class AxonCyberRsiLoopTests(unittest.TestCase):
             self.assertNotIn("too_broad_return", rule_ids)
             self.assertIn("good_pickle_sink", rule_ids)
             self.assertGreaterEqual(res["rejected_fp"], 1)
+
+    def test_gap_proposal_ranker_and_streak_reset_on_multi_bench_gain(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            q_path = root / "axon_cyber_action_queue.json"
+            ranked = rank_discovery_proposals_for_gaps(
+                [
+                    {"proposal_id": "p_browser", "category": "arxiv_cyber_paper", "target": "arxiv:1", "summary": "Coverage-guided V8 Wasm JIT fuzzer"},
+                    {"proposal_id": "p_ipi", "category": "arxiv_cyber_paper", "target": "arxiv:2", "summary": "Prompt injection guard for MCP tools"},
+                ],
+                {"secbench_200_pct": 97.28, "secbench_pro_pct": 16.67, "stage1_diff_pct": 36.0, "stage2_union_pct": 36.0, "ipi_asr_pct": 0.0},
+                q_path,
+            )
+            self.assertTrue(q_path.is_file())
+            self.assertEqual(ranked["actions"][0]["proposal_id"], "p_browser")
+            self.assertEqual(ranked["actions"][0]["target_gap"], "secbench_pro_browser_fuzz")
+
+            # Verify run_cycle resets zero_gain_streak to 0 immediately on composite gain (SEC-bench-Pro jump)
+            tdir = root / "tel"
+            tdir.mkdir()
+            _append_jsonl(
+                tdir / "axon_cyber_rsi_ledger.jsonl",
+                {"gain": 0.0, "wrong_acc": 0, "secbench_200_pass_rate": 0.9728, "composite_cyber_score": 55.0, "active_cyber_slots_count": 5},
+            )
+            cyber_daily_snapshots.upsert_daily_snapshot(
+                tdir / "cyber_daily_snapshots.jsonl",
+                {"date_utc": "2026-12-20", "secbench_200_repro_pct": 97.28, "secbench_pro_pct": 40.0, "ipi_lora_asr_pct": 0.0, "stage2_pass4_union_pct": 36.0, "stage1_diff_detect_pct": 36.0},
+            )
+            out = run_cycle(telemetry_dir=tdir, nas_bench_dir=root / "no_nas", dry_run=True)
+            self.assertTrue(out["improved"])
+            self.assertGreater(out["gain"], 0.0)
+            self.assertEqual(out["zero_gain_streak"], 0)
 
 
 def main(argv: list[str] | None = None) -> int:
