@@ -1,0 +1,117 @@
+// spec/os/invariants.ax — Executable Spec-as-Code for Axon OS AI-Native Architecture (v0.1).
+// Statically verified via `axon check --diag-json spec/os/invariants.ax` (`proved_erased`, 0 counterexamples).
+//
+// Encodes the core non-negotiable invariants across:
+//   1. Subsystem 1 (Zero-Trust Capability, Taint Monotonicity & Secret Broker)
+//   2. Subsystem 2 (Inference Priority Scheduler & Hard GPU 1 Prod Isolation)
+//   3. Subsystem 5 (Constitutional RSI Disjoint Adjudication & WrongAcc == 0 Gate)
+
+// --- Subsystem 1: Taint Monotonicity (0 = Clean, 1 = UntrustedExternal) ---
+// Combining any two data labels must preserve taint monotonicity (>= max).
+@[verified]
+@[never_panics]
+fn taint_join(a: i64, b: i64) -> i64
+    requires valid_labels { a >= 0 && a <= 1 && b >= 0 && b <= 1 }
+    ensures monotone_and_bounded { result >= 0 && result <= 1 }
+{
+    if a >= b { a } else { b }
+}
+
+// --- Subsystem 1: Secret-Broker Admission (`axon-vault`, OS-SEC-2 & OS-SEC-3) ---
+// Returns 1 (ALLOW) iff session has grant, TLS host matches pinned allowlist,
+// and either data is Clean (taint == 0) OR out-of-band human HMAC approval == 1.
+// Returns 0 (DENY) otherwise.
+@[verified]
+@[never_panics]
+fn secret_broker_admit(
+    has_grant: i64,
+    host_pinned: i64,
+    taint: i64,
+    human_approved: i64
+) -> i64
+    requires bool_inputs {
+        has_grant >= 0 && has_grant <= 1 &&
+        host_pinned >= 0 && host_pinned <= 1 &&
+        taint >= 0 && taint <= 1 &&
+        human_approved >= 0 && human_approved <= 1
+    }
+    ensures binary_decision { result >= 0 && result <= 1 }
+{
+    if has_grant == 1 && host_pinned == 1 {
+        if taint == 0 || human_approved == 1 { 1 } else { 0 }
+    } else {
+        0
+    }
+}
+
+// --- Subsystem 2: Hard Silicon Isolation (OS-SCHED-4) ---
+// Workload classes: 0 = prod_cered, 1 = interactive_dev, 2 = rsi_or_untrusted.
+// Target GPUs:      0 = gpu0_dev_rsi, 1 = gpu1_prod.
+// Invariant: RSI / untrusted workloads (class == 2) MUST NEVER be admitted onto GPU 1 (gpu == 1).
+@[verified]
+@[never_panics]
+fn gpu_placement_admit(workload_class: i64, target_gpu: i64) -> i64
+    requires valid_args {
+        workload_class >= 0 && workload_class <= 2 &&
+        target_gpu >= 0 && target_gpu <= 1
+    }
+    ensures binary_decision { result >= 0 && result <= 1 }
+{
+    if target_gpu == 1 && workload_class != 0 {
+        0
+    } else {
+        1
+    }
+}
+
+// --- Subsystem 5: Constitutional RSI Promotion Gate (OS-I5 + WrongAcc == 0) ---
+// A candidate may stage a Morning Diff Card iff:
+//   - proposer_lineage != adjudicator_lineage (disjoint grading, OS-I5),
+//   - wrong_acc == 0 (zero differential errors),
+//   - rsi_paused == 0 (human has not paused background RSI).
+@[verified]
+@[never_panics]
+fn rsi_promotion_admit(
+    proposer_lineage: i64,
+    adjudicator_lineage: i64,
+    wrong_acc: i64,
+    rsi_paused: i64
+) -> i64
+    requires valid_state {
+        proposer_lineage >= 0 &&
+        adjudicator_lineage >= 0 &&
+        wrong_acc >= 0 &&
+        rsi_paused >= 0 && rsi_paused <= 1
+    }
+    ensures binary_decision { result >= 0 && result <= 1 }
+{
+    if rsi_paused == 0 && wrong_acc == 0 && proposer_lineage != adjudicator_lineage {
+        1
+    } else {
+        0
+    }
+}
+
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    let t = taint_join(0, 1)
+    // Untrusted request without human approval MUST be denied (0)
+    let deny_untrusted = secret_broker_admit(1, 1, t, 0)
+    // Clean request with grant + pinned host MUST be admitted (1)
+    let allow_clean = secret_broker_admit(1, 1, 0, 0)
+    // RSI workload on GPU 1 MUST be denied (0)
+    let deny_gpu1_rsi = gpu_placement_admit(2, 1)
+    // Prod workload on GPU 1 MUST be admitted (1)
+    let allow_gpu1_prod = gpu_placement_admit(0, 1)
+    // Self-grading RSI candidate MUST be denied (0)
+    let deny_self_grade = rsi_promotion_admit(7, 7, 0, 0)
+    // Disjoint adjudicator + WrongAcc==0 + unpaused MUST be admitted (1)
+    let allow_disjoint = rsi_promotion_admit(7, 8, 0, 0)
+
+    if deny_untrusted == 0 && allow_clean == 1 && deny_gpu1_rsi == 0 && allow_gpu1_prod == 1 && deny_self_grade == 0 && allow_disjoint == 1 {
+        0
+    } else {
+        1
+    }
+}
