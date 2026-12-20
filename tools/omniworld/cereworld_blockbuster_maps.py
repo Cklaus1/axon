@@ -1457,15 +1457,28 @@ export function initBlockbusterMaps(ctx) {
       root.add(sfLine);
     }
 
-    // Wave 49: Clean dark asphalt ribbon on Pit Straight to eliminate cobble/stone normal bleed
+    // Wave 53: Clean dark wet obsidian tarmac ribbon on Pit Straight (top at y=0.23 above legacy floor)
     {
-      const asphaltMat = new THREE.MeshStandardMaterial({ color: 0x181b22, roughness: 0.86, metalness: 0.04 });
-      const asphaltRibbon = new THREE.Mesh(new THREE.BoxGeometry(14.0, 0.08, 64.0), asphaltMat);
-      asphaltRibbon.position.set(0, 0.08, -12);
+      const asphaltMat = new THREE.MeshStandardMaterial({ color: 0x1a1e26, roughness: 0.88, metalness: 0.04 });
+      const asphaltRibbon = new THREE.Mesh(new THREE.BoxGeometry(15.2, 0.14, 78.0), asphaltMat);
+      asphaltRibbon.position.set(0, 0.16, -16);
       asphaltRibbon.receiveShadow = true;
       asphaltRibbon.name = 'SunsetSpeedway_AsphaltRibbon';
       root.add(asphaltRibbon);
     }
+    // Wave 53: 6 crisp white dashed center-lane stripes along Pit Straight
+    {
+      for (let di = 0; di < 6; di++) {
+        const dash = new THREE.Mesh(
+          new THREE.BoxGeometry(0.28, 0.03, 3.8),
+          new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.30 })
+        );
+        dash.position.set(0, 0.24, -44 + di * 9);
+        root.add(dash);
+      }
+    }
+    // Wave 53: Hide ALL Line/LineLoop/LineSegments (eliminates stray blue wire across supercar)
+    setTimeout(() => hideLegacyObjects((o) => !!(o && (o.isLine || o.isLineLoop || o.isLineSegments))), 500);
     // Wave 48B: Bespoke CereBuild v2.6 Harbor Echo Coastal Highway Tunnel Portals & Coastal Lighthouses
     mountGlb('speedway_tunnel_portal_3d.glb', 0, 0.0, -56, 11.0, 0.0, root);
     mountGlb('speedway_tunnel_portal_3d.glb', 118, 3.0, 274, 11.0, 1.2, root);
@@ -1793,6 +1806,8 @@ export function initBlockbusterMaps(ctx) {
         pz = pt.z + right.z * side;
       }
       if (px > 215 && pz > -160) continue;
+      // Wave 53: Skip palm trees within 22m of the tunnel portal at (0, -56)
+      if (Math.hypot(px, pz + 56) < 22) continue;
       const py = gh(px, pz);
       if (py > 4.0) continue;
       mountGlb('speedway_palm_tree_3d.glb', px, Math.max(0.05, py), pz, 10.5, i * 0.7, root);
@@ -1850,6 +1865,14 @@ export function initBlockbusterMaps(ctx) {
   else if (worldId === 'neon_harbor') {
     worldSizeM = 1600;
     playRadiusM = 780;
+
+    // Wave 53: Clean dark wet-obsidian road deck slab to cover bright checkered ground patch
+    {
+      const harborDeck = new THREE.Mesh(new THREE.PlaneGeometry(68, 92), new THREE.MeshStandardMaterial({ color: 0x0b1120, roughness: 0.24, metalness: 0.62 }));
+      harborDeck.rotation.x = -Math.PI / 2;
+      harborDeck.position.set(0, 0.14, -36);
+      root.add(harborDeck);
+    }
 
     // 180 thin elongated diagonal rain streak meshes falling across the harbor basin.
     if (typeof THREE !== 'undefined') {
@@ -5049,7 +5072,7 @@ export function initBlockbusterMaps(ctx) {
   {
     const _questBoards = {
       aethergate_frontier: { pos: [-8.2, -9.5], rot: 0.42, title: 'The Dry Aqueduct & Tap Seventeen', hook: 'Present physical evidence at Ironhaven Toll Court', npcs: ['Sable Ironhand · Runic Forge', 'Magistrate Corvus Hale · Toll Court', 'Guildmistress Ysolde · Riverwatch'] },
-      neon_harbor:         { pos: [-8.2, -9.5], rot: 0.42, title: 'The Syndicate Cipher & Pier 9', hook: 'Decrypt Kuro-Net ledger across 4 Neon Districts', npcs: ['Chef Kuro · Midnight Ramen', 'Dr. Sera · Chrome Cyber Clinic', 'Detective Vance · Harbor Pier'] },
+      neon_harbor:         { pos: [-8.2, -9.5], rot: 0.42, title: 'The Syndicate Cipher & Pier 4', hook: 'Decrypt Kuro-Net ledger across 4 Neon Districts', npcs: ['Chef Kuro · Midnight Ramen', 'Dr. Sera · Chrome Cyber Clinic', 'Detective Vance · Harbor Pier'] },
       sunken_catacombs:    { pos: [-6.5, -9.5], rot: 0.35, title: 'Tolling of the Abyssal Bell', hook: 'Descend 4 Flooded Depths to break the Wardens seal', npcs: ['Ash Peddler · Nave Sanctuary', 'Bell-Bearer Warden · Abyssal Vault', 'Relic Keeper · Sunken Cistern'] },
       founders_campus:     { pos: [-8.2, -9.5], rot: 0.40, title: 'Series-A Demo Day Showdown', hook: 'Ship live prototype across 4 Venture Quarters', npcs: ['Maya Chen · Founders Quad', 'Hardware Lead · Waterfront Lab', 'Demo Judge · Venture Tower'] },
       sunset_speedway:     { pos: [11.5, -12.0], rot: -0.45, title: 'Solaris 2.29km Coastal Grand Prix', hook: 'Beat 1:18.4 through Tunnel & Pacific Hairpin', npcs: ['Marshal Vega · Start Gantry', 'Torque Tuner · Pit Paddock', 'Apex Phantom · Coastal Rival'] },
@@ -5479,26 +5502,26 @@ export function initBlockbusterMaps(ctx) {
         let fx = scene && scene.getObjectByName('CereWorld_BurstActionFx');
         if (!fx && rig && _spTex && THREE.Sprite) {
           fx = new THREE.Group(); fx.name = 'CereWorld_BurstActionFx';
-          // Natural grounded footstep dust & subtle warm golden ember motes (ZERO flat crescent arc!)
-          const dustMat = new THREE.SpriteMaterial({ map: _spTex, color: 0xe7dcc8, transparent: true, opacity: 0.42, depthWrite: false });
-          const moteMat = new THREE.SpriteMaterial({ map: _spTex, color: 0xfde047, transparent: true, opacity: 0.50, blending: THREE.AdditiveBlending, depthWrite: false });
+          // Natural grounded footstep dust & subtle warm golden ember motes (Wave 53: tight boot-level scale, never obscure hero!)
+          const dustMat = new THREE.SpriteMaterial({ map: _spTex, color: 0xe7dcc8, transparent: true, opacity: 0.28, depthWrite: false });
+          const moteMat = new THREE.SpriteMaterial({ map: _spTex, color: 0xfde047, transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false });
           for (let sp = 0; sp < 12; sp++) {
             const sa = (sp / 12) * Math.PI * 2;
             const spr = new THREE.Sprite(sp < 7 ? dustMat : moteMat);
             const r0 = sp < 7 ? (0.45 + (sp % 3) * 0.28) : (0.55 + (sp % 3) * 0.22);
-            spr.position.set(Math.cos(sa) * r0, 0.22 + (sp % 4) * 0.22, Math.sin(sa) * r0);
-            const sz = sp < 7 ? (0.42 + (sp % 3) * 0.12) : 0.24;
+            spr.position.set(Math.cos(sa) * r0, 0.08 + (sp % 4) * 0.05, Math.sin(sa) * r0 - 0.35 - (sp % 3) * 0.15);
+            const sz = sp < 7 ? (0.12 + (sp % 3) * 0.03) : 0.12;
             spr.scale.set(sz, sz, 1);
             fx.add(spr);
           }
           // 18 soft radial ember motes (no hard BoxGeometry sticks or flat shockwave ring!)
           const accentHex = worldId === 'neon_harbor' ? 0x22d3ee : (worldId === 'sunken_catacombs' ? 0x38bdf8 : 0xfbbf24);
-          const sparkMat = new THREE.SpriteMaterial({ map: _spTex, color: accentHex, transparent: true, opacity: 0.50, blending: THREE.AdditiveBlending, depthWrite: false });
+          const sparkMat = new THREE.SpriteMaterial({ map: _spTex, color: accentHex, transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false });
           for (let si = 0; si < 18; si++) {
             const sa = (si / 18) * Math.PI * 2;
             const streak = new THREE.Sprite(sparkMat);
-            streak.position.set(Math.cos(sa) * 0.42, 0.35 + (si % 4) * 0.38, Math.sin(sa) * 0.42);
-            streak.scale.set(0.28, 0.28, 1);
+            streak.position.set(Math.cos(sa) * 0.42, 0.08 + (si % 4) * 0.05, Math.sin(sa) * 0.42 - 0.35);
+            streak.scale.set(0.14, 0.14, 1);
             fx.add(streak);
           }
           scene.add(fx);
