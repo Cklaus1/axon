@@ -45,6 +45,7 @@ DEFAULT_AMDB = Path("/var/lib/axon-math/amdb/axon-math.amdb")
 DEFAULT_DISCOVERIES = Path("/var/lib/axon-math/discoveries/frontier_theorems.jsonl")
 DEFAULT_FRONTIER_HUNTER_OUT = Path("/var/lib/axon-math/discoveries/frontier_extremal_and_open.jsonl")
 DEFAULT_DREAMED_THEOREMS = Path("/var/lib/axon-math/discoveries/dreamed_theorems.jsonl")
+DEFAULT_INTAKE_QUEUE = Path("/var/lib/axon-math/intake/external_frontier_queue.jsonl")
 DEFAULT_EXPORTS_DIR = Path("/var/lib/axon-math/exports")
 DEFAULT_RECEIPT = Path("/var/lib/axon-forge/telemetry/AXON_MATH_FRONTIER_RSI_RECEIPT.json")
 DEFAULT_LOCAL_RECEIPT = Path("/var/lib/axon-math/receipts/LATEST_FRONTIER_RSI_RECEIPT.json")
@@ -158,6 +159,58 @@ def _load_open_dream_conjectures(dreamed_path: Path, max_items: int = 20) -> lis
         rid = str(rec.get("id", ""))
         sh = str(rec.get("statement_sha256", ""))
         if not rid or rid in proved_ids or (sh and sh in proved_hashes) or rid in seen_local:
+            continue
+        seen_local.add(rid)
+        out.append(
+            {
+                "name": rid,
+                "domain": rec.get("domain", "frontier_math"),
+                "vars": rec.get("vars", []),
+                "hypotheses": rec.get("hypotheses", []),
+                "goal": rec.get("statement", ""),
+            }
+        )
+        if len(out) >= max_items:
+            break
+    return out
+
+
+def _load_intake_open_conjectures(queue_path: Path, seen_disc_path: Path, max_items: int = 16) -> list[dict[str, Any]]:
+    """Load unresolved `INTAKE_OPEN_CONJECTURE`s synced from Anthropic/OpenAI/DeepMind/arXiv."""
+    if not queue_path.exists():
+        return []
+    proved_hashes: set[str] = set()
+    if seen_disc_path.exists():
+        try:
+            for line in seen_disc_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                    if rec.get("kind") == "THEOREM_PROVED" and rec.get("statement_sha256"):
+                        proved_hashes.add(str(rec["statement_sha256"]))
+                except json.JSONDecodeError:
+                    continue
+        except OSError:
+            pass
+    out: list[dict[str, Any]] = []
+    seen_local: set[str] = set()
+    try:
+        lines = queue_path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return []
+    for line in reversed(lines):
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        rid = str(rec.get("id", ""))
+        sh = str(rec.get("statement_sha256", ""))
+        if not rid or rid in seen_local or (sh and sh in proved_hashes):
+            continue
+        if not rec.get("vars") or not rec.get("statement"):
             continue
         seen_local.add(rid)
         out.append(
@@ -1376,12 +1429,15 @@ def run_adaptive_daemon(
             else []
         )
         open_dream_unsolved = _load_open_dream_conjectures(DEFAULT_DREAMED_THEOREMS, max_items=16)
-        # Interleave MiniF2F unsolved goals, open dreamed conjectures, and rolling Lean-Workbook unsolved goals!
+        intake_open_unsolved = _load_intake_open_conjectures(DEFAULT_INTAKE_QUEUE, discoveries_path, max_items=16)
+        # Interleave MiniF2F, open dreamed conjectures, upstream intake conjectures, and Lean-Workbook!
         combined_unsolved: list[dict[str, Any]] = []
         seen_names: set[str] = set()
-        max_len = max(len(minif2f_unsolved), len(open_dream_unsolved), len(ext_unsolved_pool))
+        max_len = max(
+            len(minif2f_unsolved), len(open_dream_unsolved), len(intake_open_unsolved), len(ext_unsolved_pool)
+        )
         for k in range(max_len):
-            for pool in (minif2f_unsolved, open_dream_unsolved, ext_unsolved_pool):
+            for pool in (minif2f_unsolved, open_dream_unsolved, intake_open_unsolved, ext_unsolved_pool):
                 if k < len(pool):
                     nm = str(pool[k].get("name", ""))
                     if nm and nm not in seen_names:
