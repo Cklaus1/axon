@@ -1134,6 +1134,120 @@ def _build_micode_cereworld_env(
     return env
 
 
+DEFAULT_MUSE_LOCAL_URL = "http://127.0.0.1:18315"
+DEFAULT_MUSE_ROUTER_MODEL = "muse-1.5"
+MUSE_GRADUATE_MIN_SAMPLES = 20
+MUSE_GRADUATE_OFF_RATE = 0.85
+MUSE_GRADUATE_REARM_RATE = 0.75
+PARALLEL_K4_MIN_REMAINING_S = 45
+
+
+def _is_muse_local_healthy(url: str | None = None, timeout_s: float = 0.5) -> bool:
+    """Fast health check for local Tier-1.5 Muse-Glimmer-1.5 specialist (:18315)."""
+    if os.environ.get("MICODE_MUSE_TIER15", "1").strip() == "0":
+        return False
+    base = (url or os.environ.get("FUSEN_MUSE_URL") or DEFAULT_MUSE_LOCAL_URL).strip().rstrip("/")
+    if not base:
+        return False
+    try:
+        req = urllib.request.Request(f"{base}/v1/models", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return int(getattr(resp, "status", 200)) == 200
+    except Exception:
+        return False
+
+
+def evaluate_muse_graduation(
+    receipts_path: Path,
+    domain: str,
+    *,
+    window: int = 30,
+    previously_graduated: bool | None = None,
+) -> dict[str, Any]:
+    """Hysteresis-guarded auto-graduation gate to retire Muse-1.5 once CereWorld masters a domain.
+
+    Computes CereWorld's rolling Attempt-1 pass rate (excluding Muse-1.5 rescues) over the
+    most recent `window` `micode_run` receipts:
+      - Uses domain-specific receipts when >= MUSE_GRADUATE_MIN_SAMPLES exist, else global.
+      - Graduates OFF (`graduated=True`) at Attempt-1 pass rate >= 0.85 over >= 20 samples.
+      - Hysteresis: when `previously_graduated` is None, derives prior state from the most
+        recent matching receipt's `muse_graduated` field; stays graduated while rate >= 0.75
+        and re-arms Muse-1.5 immediately if rate dips below 0.75.
+    """
+    dom_low = (domain or "").strip().lower()
+    dom_runs: list[dict[str, Any]] = []
+    all_runs: list[dict[str, Any]] = []
+    if receipts_path.is_file():
+        try:
+            with receipts_path.open("r", encoding="utf-8", errors="ignore") as fh:
+                for ln in fh:
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        o = json.loads(ln)
+                    except Exception:
+                        continue
+                    if not isinstance(o, dict) or "local_resolved" not in o or "attempts" not in o:
+                        continue
+                    if o.get("event") not in (None, "micode_run"):
+                        continue
+                    all_runs.append(o)
+                    if str(o.get("domain") or "").strip().lower() == dom_low:
+                        dom_runs.append(o)
+        except Exception:
+            pass
+
+    if len(dom_runs) >= MUSE_GRADUATE_MIN_SAMPLES:
+        sample = dom_runs[-window:]
+        scope = f"domain:{dom_low}"
+    else:
+        sample = all_runs[-window:]
+        scope = "global"
+
+    n = len(sample)
+    if n == 0:
+        return {"graduated": False, "samples": 0, "attempt1_pass_rate": 0.0, "scope": scope}
+
+    prev_grad = (
+        bool(previously_graduated)
+        if previously_graduated is not None
+        else bool(sample[-1].get("muse_graduated", False))
+    )
+    cw_a1_ok = sum(
+        1
+        for r in sample
+        if bool(r.get("local_resolved"))
+        and int(r.get("attempts") or 0) == 1
+        and not bool(r.get("muse_tier15_resolved"))
+    )
+    rate = cw_a1_ok / float(n)
+    if n < MUSE_GRADUATE_MIN_SAMPLES:
+        graduated = False
+    elif prev_grad:
+        graduated = rate >= MUSE_GRADUATE_REARM_RATE
+    else:
+        graduated = rate >= MUSE_GRADUATE_OFF_RATE
+
+    return {
+        "graduated": bool(graduated),
+        "samples": n,
+        "attempt1_pass_rate": round(rate, 4),
+        "scope": scope,
+    }
+
+
+def detect_process_stall(
+    elapsed_s: float,
+    changed_files_count: int,
+    stall_cut_s: int | None,
+) -> bool:
+    """Step-level Process PRM stall rule: cut an attempt when 0 edits occur past stall_cut_s."""
+    if stall_cut_s is None or stall_cut_s <= 0:
+        return False
+    return changed_files_count == 0 and float(elapsed_s) >= float(stall_cut_s)
+
+
 def _default_invoke_micode(
     prompt: str,
     repo: Path,
@@ -1144,6 +1258,9 @@ def _default_invoke_micode(
     files: Sequence[str] | None = None,
     trajectory_path: Path | None = None,
     max_verify_retries: int = 2,
+    stall_cut_s: int | None = None,
+    baseline_dirty: set[str] | None = None,
+    baseline_hashes: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
     _ptr_url, ptr_model = _load_active_model_pointer()
     effective_model = (model or os.environ.get("MICODE_PROVIDER_MODEL") or ptr_model).strip()
@@ -1171,15 +1288,66 @@ def _default_invoke_micode(
     cmd.append(prompt)
     try:
         env = _build_micode_cereworld_env(model=effective_model)
-        cp = subprocess.run(
-            cmd,
-            cwd=str(repo),
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            env=env,
-        )
-        return cp.returncode, cp.stdout[-MAX_ERROR_CHARS:], cp.stderr[-MAX_ERROR_CHARS:]
+        if stall_cut_s is None or stall_cut_s <= 0:
+            cp = subprocess.run(
+                cmd,
+                cwd=str(repo),
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                env=env,
+            )
+            return cp.returncode, cp.stdout[-MAX_ERROR_CHARS:], cp.stderr[-MAX_ERROR_CHARS:]
+
+        t_start = time.monotonic()
+        b_dirty = baseline_dirty or set()
+        b_hashes = baseline_hashes or {}
+        with (
+            tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as out_f,
+            tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as err_f,
+        ):
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(repo),
+                stdout=out_f,
+                stderr=err_f,
+                text=True,
+                env=env,
+            )
+            while True:
+                ret = proc.poll()
+                if ret is not None:
+                    out_f.seek(0)
+                    err_f.seek(0)
+                    out = out_f.read()
+                    err = err_f.read()
+                    return ret, out[-MAX_ERROR_CHARS:], err[-MAX_ERROR_CHARS:]
+                elapsed_run = time.monotonic() - t_start
+                if elapsed_run >= float(timeout_s):
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    return 124, "", f"micode timed out after {timeout_s}s"
+                if elapsed_run >= float(stall_cut_s):
+                    now_d = _git_changed_files(repo)
+                    newly = [
+                        f
+                        for f in now_d
+                        if not _is_ignored_diff_path(f)
+                        and (f not in b_dirty or _snapshot_file_hashes(repo, {f}).get(f, "") != b_hashes.get(f, ""))
+                    ]
+                    if detect_process_stall(elapsed_run, len(newly), stall_cut_s):
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=3)
+                        return 125, "", f"process_prm_stall_cut: 0 file edits after {stall_cut_s}s"
+                time.sleep(2.0)
     except subprocess.TimeoutExpired:
         return 124, "", f"micode timed out after {timeout_s}s"
     except (OSError, ValueError) as exc:
@@ -2869,6 +3037,15 @@ def run_micode_first(
     review_ok = False
     attempts_used = 0
     parallel_search_telemetry: dict[str, Any] | None = None
+    muse_grad = (
+        evaluate_muse_graduation(p["receipts"], domain)
+        if invoke_fn is None
+        else {"graduated": False, "samples": 0, "attempt1_pass_rate": 0.0, "scope": "mock"}
+    )
+    muse_graduated = bool(muse_grad["graduated"])
+    muse_ready = bool(invoke_fn is None and (not muse_graduated) and _is_muse_local_healthy())
+    muse_tier15_used = False
+    process_prm_stall_cut = False
 
     # Optional Stage-B K=2..8 Parallel Test-Time Search + Graft/PRM Rank + Top-M Sandbox + Traceback Repair
     k_eff = should_auto_enable_parallel_search(domain, task_class, int(k_candidates), disable_parallel_search=disable_auto_parallel_search)
@@ -2950,9 +3127,20 @@ def run_micode_first(
                 last_error = f"total time budget {effective_timeout_s}s exhausted before attempt {attempt}"
                 break
 
-            # Dreamer PARALLEL_K4 escalation on retry after Attempt 1 K=1 miss
-            if attempt >= 2 and not use_parallel and should_allow_dreamer_parallel_k4(
-                domain, task_class, _cd_meta, attempt=attempt, disable_parallel_search=disable_auto_parallel_search
+            # Tier-1.5 Local Muse-1.5 Specialist Hand-off on Attempt >= 2 (replaces GPU-0 K=4 stampede, auto-graduates OFF)
+            use_muse_this_attempt = bool(attempt >= 2 and invoke_fn is None and muse_ready)
+            if use_muse_this_attempt:
+                muse_tier15_used = True
+
+            # Dreamer PARALLEL_K4 escalation on retry after Attempt 1 K=1 miss (guarded against starved budgets)
+            if (
+                not use_muse_this_attempt
+                and attempt >= 2
+                and not use_parallel
+                and remaining >= PARALLEL_K4_MIN_REMAINING_S
+                and should_allow_dreamer_parallel_k4(
+                    domain, task_class, _cd_meta, attempt=attempt, disable_parallel_search=disable_auto_parallel_search
+                )
             ):
                 ps_res = run_parallel_test_time_search(
                     prompt=attempt_prompt,
@@ -3014,7 +3202,38 @@ def run_micode_first(
                     )
                 continue
 
-            rc, out_tail, err_tail = invoker(attempt_prompt, repo, remaining)
+            if use_muse_this_attempt:
+                rc, out_tail, err_tail = _default_invoke_micode(
+                    attempt_prompt,
+                    repo,
+                    remaining,
+                    micode_bin=micode_bin,
+                    model=DEFAULT_MUSE_ROUTER_MODEL,
+                    verify_cmd=verify_cmd,
+                    files=files,
+                    trajectory_path=traj_out,
+                    max_verify_retries=strategy_ab["max_verify_retries"],
+                )
+            elif invoke_fn is None and attempt == 1 and max_attempts >= 2 and muse_ready:
+                a1_stall_cut = min(90, max(45, effective_timeout_s // 3))
+                rc, out_tail, err_tail = _default_invoke_micode(
+                    attempt_prompt,
+                    repo,
+                    remaining,
+                    micode_bin=micode_bin,
+                    model=model,
+                    verify_cmd=verify_cmd,
+                    files=files,
+                    trajectory_path=traj_out,
+                    max_verify_retries=strategy_ab["max_verify_retries"],
+                    stall_cut_s=a1_stall_cut,
+                    baseline_dirty=baseline_dirty,
+                    baseline_hashes=baseline_hashes,
+                )
+                if rc == 125:
+                    process_prm_stall_cut = True
+            else:
+                rc, out_tail, err_tail = invoker(attempt_prompt, repo, remaining)
             if files is not None:
                 target_files = files
             elif diff_fn is None:
@@ -3242,6 +3461,10 @@ def run_micode_first(
             "strategy_ab": strategy_ab,
             "cereworld_prescreen": cereworld_prescreen,
             "parallel_search": parallel_search_telemetry,
+            "muse_tier15_used": muse_tier15_used,
+            "muse_tier15_resolved": bool(muse_tier15_used and attempts_used >= 2),
+            "muse_graduated": muse_graduated,
+            "process_prm_stall_cut": process_prm_stall_cut,
         }
         _append_jsonl(p["receipts"], receipt)
         return {
@@ -3271,6 +3494,10 @@ def run_micode_first(
             "strategy_ab": strategy_ab,
             "cereworld_prescreen": cereworld_prescreen,
             "parallel_search": parallel_search_telemetry,
+            "muse_tier15_used": muse_tier15_used,
+            "muse_tier15_resolved": bool(muse_tier15_used and attempts_used >= 2),
+            "muse_graduated": muse_graduated,
+            "process_prm_stall_cut": process_prm_stall_cut,
         }
 
     esc_id = f"esc-{datetime.now(ET).strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
@@ -3331,6 +3558,10 @@ def run_micode_first(
         "strategy_ab": strategy_ab,
         "cereworld_prescreen": cereworld_prescreen,
         "parallel_search": parallel_search_telemetry,
+        "muse_tier15_used": muse_tier15_used,
+        "muse_tier15_resolved": False,
+        "muse_graduated": muse_graduated,
+        "process_prm_stall_cut": process_prm_stall_cut,
     }
     _append_jsonl(p["receipts"], receipt)
     return {
@@ -3361,6 +3592,10 @@ def run_micode_first(
         "strategy_ab": strategy_ab,
         "cereworld_prescreen": cereworld_prescreen,
         "parallel_search": parallel_search_telemetry,
+        "muse_tier15_used": muse_tier15_used,
+        "muse_tier15_resolved": False,
+        "muse_graduated": muse_graduated,
+        "process_prm_stall_cut": process_prm_stall_cut,
     }
 
 
@@ -5714,6 +5949,50 @@ class TestMiCodeFirstRunner(unittest.TestCase):
                 "rust_compiler", "greenfield_large", None, attempt=2,
             ),
         )
+
+    def test_muse_auto_graduation_hysteresis_and_process_stall_prm(self) -> None:
+        # Process Stall PRM
+        self.assertFalse(detect_process_stall(30.0, 0, 60))
+        self.assertTrue(detect_process_stall(60.0, 0, 60))
+        self.assertFalse(detect_process_stall(90.0, 1, 60))
+        self.assertFalse(detect_process_stall(90.0, 0, None))
+
+        # Muse Auto-Graduation Gate with hysteresis (85% OFF / 75% re-arm)
+        with tempfile.TemporaryDirectory(prefix="muse_grad_test_") as td:
+            rp = Path(td) / "receipts.jsonl"
+            # 18/20 Attempt-1 CereWorld passes (90%) -> graduates OFF
+            rows_hi = [
+                {"event": "micode_run", "domain": "python_arch", "local_resolved": i < 18, "attempts": 1}
+                for i in range(20)
+            ]
+            rp.write_text("\n".join(json.dumps(r) for r in rows_hi) + "\n", encoding="utf-8")
+            g1 = evaluate_muse_graduation(rp, "python_arch")
+            self.assertTrue(g1["graduated"])
+            self.assertEqual(g1["scope"], "domain:python_arch")
+            self.assertAlmostEqual(g1["attempt1_pass_rate"], 0.9, places=3)
+
+            # 16/20 (80%): stays graduated automatically via receipt hysteresis if last receipt had muse_graduated=True
+            rows_mid = [
+                {
+                    "event": "micode_run",
+                    "domain": "python_arch",
+                    "local_resolved": i < 16,
+                    "attempts": 1,
+                    "muse_graduated": i == 19,
+                }
+                for i in range(20)
+            ]
+            rp.write_text("\n".join(json.dumps(r) for r in rows_mid) + "\n", encoding="utf-8")
+            self.assertFalse(evaluate_muse_graduation(rp, "python_arch", previously_graduated=False)["graduated"])
+            self.assertTrue(evaluate_muse_graduation(rp, "python_arch")["graduated"])
+
+            # 14/20 (70%): drops below 75% -> re-arms Muse-1.5
+            rows_lo = [
+                {"event": "micode_run", "domain": "python_arch", "local_resolved": i < 14, "attempts": 1}
+                for i in range(20)
+            ]
+            rp.write_text("\n".join(json.dumps(r) for r in rows_lo) + "\n", encoding="utf-8")
+            self.assertFalse(evaluate_muse_graduation(rp, "python_arch", previously_graduated=True)["graduated"])
 
 
 def main(argv: list[str] | None = None) -> int:
