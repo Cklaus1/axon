@@ -1435,11 +1435,157 @@ def compile_tech_demo_pavilion_glb(out_glb: Path) -> dict[str, Any]:
     return _export_builder_glb(b, mat_defs, out_glb, "tech_demo_pavilion", "FoundersTechDemoPavilion", t0)
 
 
+def compile_speedway_tunnel_portal_glb(out_glb: Path) -> dict[str, Any]:
+    """Zero-Blender CereBuild v2.6 Harbor Echo Coastal Highway Tunnel Portal (22m x 10.5m x 28m)."""
+    t0 = time.perf_counter()
+    b = NativeMeshBuilder()
+    W, H, D = 22.0, 10.5, 28.0
+    # Stepped weathered concrete retaining wing walls (left/right)
+    for side in (-1.0, 1.0):
+        x = side * (W * 0.5 - 1.6)
+        b.add_beveled_box("Weathered_Concrete", (x, H * 0.5, D * 0.5), (3.2, H, D), bevel=0.10)
+        b.add_beveled_box("Coastal_Rock_Retaining", (x, H + 0.6, D * 0.5), (3.8, 1.2, D), bevel=0.08)
+    # Segmented arched concrete vault ribs every 4m along Z
+    for zc in np.arange(2.0, D, 4.0):
+        b.add_beveled_box("Weathered_Concrete", (0.0, H - 0.5, float(zc)), (W - 6.4, 1.0, 1.2), bevel=0.08)
+        for side in (-1.0, 1.0):
+            x = side * (W * 0.5 - 1.6)
+            b.add_beveled_box("Weathered_Concrete", (x, H * 0.5, float(zc)), (3.2, H, 1.2), bevel=0.08)
+    # Dark asphalt roadbed slab inside
+    b.add_beveled_box("Dark_Asphalt", (0.0, 0.15, D * 0.5), (W - 7.0, 0.3, D), bevel=0.04)
+    # Twin glowing warm-amber sodium ceiling light bars along vault
+    for zc in np.arange(4.0, D, 6.0):
+        b.add_beveled_box("Sodium_Amber_Glow", (0.0, H - 1.1, float(zc)), (6.0, 0.25, 1.0), bevel=0.03)
+    # High-contrast yellow/black hazard chevron sign boards flanking entrance
+    for sx in (-1.0, 1.0):
+        x = sx * (W * 0.5 - 3.6)
+        b.add_beveled_box("Brushed_Steel", (x, 4.0, 0.2), (0.35, 8.0, 0.35), bevel=0.04)
+        b.add_beveled_box("Hazard_Chevron_Yellow", (x, 8.4, 0.2), (3.2, 2.4, 0.22), bevel=0.03)
+
+    mat_defs = {
+        "Weathered_Concrete": {"name": "Weathered_Concrete", "pbrMetallicRoughness": {"baseColorFactor": [0.52, 0.50, 0.46, 1.0], "metallicFactor": 0.02, "roughnessFactor": 0.86}},
+        "Coastal_Rock_Retaining": {"name": "Coastal_Rock_Retaining", "pbrMetallicRoughness": {"baseColorFactor": [0.34, 0.33, 0.31, 1.0], "metallicFactor": 0.04, "roughnessFactor": 0.90}},
+        "Dark_Asphalt": {"name": "Dark_Asphalt", "pbrMetallicRoughness": {"baseColorFactor": [0.06, 0.06, 0.07, 1.0], "metallicFactor": 0.00, "roughnessFactor": 0.92}},
+        "Sodium_Amber_Glow": {"name": "Sodium_Amber_Glow", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 0.62, 0.18, 1.0], "metallicFactor": 0.00, "roughnessFactor": 0.40}, "emissiveFactor": [1.0, 0.58, 0.14]},
+        "Hazard_Chevron_Yellow": {"name": "Hazard_Chevron_Yellow", "pbrMetallicRoughness": {"baseColorFactor": [0.98, 0.82, 0.10, 1.0], "metallicFactor": 0.00, "roughnessFactor": 0.50}},
+        "Brushed_Steel": {"name": "Brushed_Steel", "pbrMetallicRoughness": {"baseColorFactor": [0.62, 0.64, 0.66, 1.0], "metallicFactor": 0.90, "roughnessFactor": 0.30}},
+    }
+    return _export_builder_glb(b, mat_defs, out_glb, "speedway_tunnel_portal", "HarborEchoTunnelPortal", t0)
+
+
+def compile_speedway_lighthouse_glb(out_glb: Path) -> dict[str, Any]:
+    """Zero-Blender CereBuild v2.6 28m Coastal Red-and-White Striped Lighthouse & Keeper's Cottage on basalt cliff plinth."""
+    t0 = time.perf_counter()
+    b = NativeMeshBuilder()
+    # Stepped basalt cliff plinth
+    b.add_beveled_box("Basalt_Plinth", (0.0, 0.8, 0.0), (9.0, 1.6, 9.0), bevel=0.14)
+    b.add_beveled_box("Basalt_Plinth", (0.0, 2.0, 0.0), (7.0, 1.2, 7.0), bevel=0.12)
+    # Tapered octagonal tower tiers (alternating white / crimson)
+    n_tiers = 6
+    for i in range(n_tiers):
+        z = 2.6 + i * 3.6
+        r = 2.6 - i * 0.28
+        mat = "White_Plaster" if i % 2 == 0 else "Crimson_Stripe"
+        b.add_cylinder(mat, (0.0, z + 1.8, 0.0), r * 0.92, r, 3.6, segs=12)
+    # Cantilevered dark-iron gallery deck & railing
+    gz = 2.6 + n_tiers * 3.6
+    b.add_cylinder("Dark_Iron", (0.0, gz + 0.15, 0.0), 2.4, 2.4, 0.3, segs=16)
+    for a in np.linspace(0.0, math.tau, 12, endpoint=False):
+        b.add_beveled_box("Dark_Iron", (2.2 * math.cos(a), gz + 0.7, 2.2 * math.sin(a)), (0.14, 1.1, 0.14), bevel=0.02)
+    # Glazed lantern glass room + glowing warm-gold Fresnel beacon core
+    b.add_cylinder("Lantern_Glass", (0.0, gz + 1.9, 0.0), 1.5, 1.5, 3.0, segs=14)
+    b.add_cylinder("Beacon_Gold", (0.0, gz + 1.9, 0.0), 0.55, 0.55, 1.4, segs=10)
+    # Copper dome roof with finial
+    b.add_cylinder("Copper_Patina", (0.0, gz + 3.6, 0.0), 0.3, 1.7, 1.4, segs=14)
+    b.add_cylinder("Copper_Patina", (0.0, gz + 4.5, 0.0), 0.12, 0.22, 0.7, segs=8)
+    # Attached pitched-roof stone keeper's cottage at base
+    b.add_beveled_box("White_Plaster", (5.6, 2.2, 0.0), (5.0, 2.4, 4.0), bevel=0.06)
+    b.add_beveled_box("Crimson_Stripe", (5.6, 3.7, 0.0), (5.6, 1.0, 4.6), bevel=0.05)
+
+    mat_defs = {
+        "White_Plaster": {"name": "White_Plaster", "pbrMetallicRoughness": {"baseColorFactor": [0.92, 0.92, 0.90, 1.0], "metallicFactor": 0.00, "roughnessFactor": 0.70}},
+        "Crimson_Stripe": {"name": "Crimson_Stripe", "pbrMetallicRoughness": {"baseColorFactor": [0.74, 0.12, 0.16, 1.0], "metallicFactor": 0.00, "roughnessFactor": 0.62}},
+        "Basalt_Plinth": {"name": "Basalt_Plinth", "pbrMetallicRoughness": {"baseColorFactor": [0.18, 0.18, 0.19, 1.0], "metallicFactor": 0.05, "roughnessFactor": 0.88}},
+        "Lantern_Glass": {"name": "Lantern_Glass", "pbrMetallicRoughness": {"baseColorFactor": [0.70, 0.85, 0.95, 0.55], "metallicFactor": 0.10, "roughnessFactor": 0.08}, "alphaMode": "BLEND"},
+        "Beacon_Gold": {"name": "Beacon_Gold", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 0.82, 0.32, 1.0], "metallicFactor": 0.10, "roughnessFactor": 0.20}, "emissiveFactor": [1.0, 0.78, 0.24]},
+        "Copper_Patina": {"name": "Copper_Patina", "pbrMetallicRoughness": {"baseColorFactor": [0.28, 0.62, 0.55, 1.0], "metallicFactor": 0.80, "roughnessFactor": 0.35}},
+        "Dark_Iron": {"name": "Dark_Iron", "pbrMetallicRoughness": {"baseColorFactor": [0.12, 0.12, 0.14, 1.0], "metallicFactor": 0.85, "roughnessFactor": 0.40}},
+    }
+    return _export_builder_glb(b, mat_defs, out_glb, "speedway_lighthouse", "CoastalRedWhiteLighthouse", t0)
+
+
+def compile_catacombs_cistern_wall_glb(out_glb: Path) -> dict[str, Any]:
+    """Zero-Blender CereBuild v2.6 Sunken Cistern Retaining Wall & Vaulted Upper Gallery Arcade (36m x 18m)."""
+    t0 = time.perf_counter()
+    b = NativeMeshBuilder()
+    W, H = 36.0, 18.0
+    # Heavy lower stepped stone retaining wall with 5 recessed drainage culvert arches
+    b.add_beveled_box("Wet_Limestone", (0.0, H * 0.35, 0.0), (W, H * 0.70, 2.4), bevel=0.10)
+    for i in range(5):
+        x = -14.4 + i * 7.2
+        b.add_beveled_box("Dark_Basalt_Buttress", (x, 3.0, 0.0), (2.6, 6.0, 3.0), bevel=0.08)
+        b.add_beveled_box("Abyssal_Cyan_Water", (x, 1.0, 1.4), (2.0, 0.5, 0.6), bevel=0.03)
+    # Upper cantilevered stone gallery catwalk with gothic columns & carved balustrade
+    gy = H * 0.70
+    b.add_beveled_box("Wet_Limestone", (0.0, gy, 0.0), (W, 0.6, 3.4), bevel=0.08)
+    for i in range(9):
+        x = -16.0 + i * 4.0
+        b.add_cylinder("Wet_Limestone", (x, gy + 2.0, 0.0), 0.42, 0.5, 3.4, segs=10)
+    b.add_beveled_box("Wet_Limestone", (0.0, gy + 4.0, 0.0), (W, 0.5, 3.6), bevel=0.06)
+    # Warm flickering bronze sconce braziers along buttresses
+    for i in range(5):
+        x = -14.4 + i * 7.2
+        b.add_beveled_box("Bronze_Sconce", (x, 5.4, 1.7), (0.7, 0.5, 0.7), bevel=0.04)
+        b.add_beveled_box("Torch_Amber", (x, 5.9, 1.7), (0.5, 0.6, 0.5), bevel=0.03)
+
+    mat_defs = {
+        "Wet_Limestone": {"name": "Wet_Limestone", "pbrMetallicRoughness": {"baseColorFactor": [0.42, 0.40, 0.36, 1.0], "metallicFactor": 0.02, "roughnessFactor": 0.88}},
+        "Dark_Basalt_Buttress": {"name": "Dark_Basalt_Buttress", "pbrMetallicRoughness": {"baseColorFactor": [0.16, 0.16, 0.17, 1.0], "metallicFactor": 0.05, "roughnessFactor": 0.90}},
+        "Abyssal_Cyan_Water": {"name": "Abyssal_Cyan_Water", "pbrMetallicRoughness": {"baseColorFactor": [0.10, 0.72, 0.90, 0.85], "metallicFactor": 0.10, "roughnessFactor": 0.10}, "emissiveFactor": [0.08, 0.62, 0.86], "alphaMode": "BLEND"},
+        "Bronze_Sconce": {"name": "Bronze_Sconce", "pbrMetallicRoughness": {"baseColorFactor": [0.72, 0.50, 0.22, 1.0], "metallicFactor": 0.88, "roughnessFactor": 0.32}},
+        "Torch_Amber": {"name": "Torch_Amber", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 0.66, 0.24, 1.0], "metallicFactor": 0.00, "roughnessFactor": 0.40}, "emissiveFactor": [1.0, 0.62, 0.18]},
+    }
+    return _export_builder_glb(b, mat_defs, out_glb, "catacombs_cistern_wall", "CatacombCisternWall", t0)
+
+
+def compile_culinary_hearth_urn_glb(out_glb: Path) -> dict[str, Any]:
+    """Zero-Blender CereBuild v2.6 Mediterranean Carved-Limestone & Hammered-Copper Culinary Festival Brazier Hearth."""
+    t0 = time.perf_counter()
+    b = NativeMeshBuilder()
+    # Stepped octagonal stone base plinth
+    b.add_cylinder("Carved_Limestone", (0.0, 0.35, 0.0), 3.0, 3.4, 0.7, segs=8)
+    b.add_cylinder("Carved_Limestone", (0.0, 0.95, 0.0), 2.4, 2.8, 0.6, segs=8)
+    # Hammered copper hearth bowl with bronze riveted bands
+    b.add_cylinder("Hammered_Copper", (0.0, 1.7, 0.0), 2.2, 1.6, 1.0, segs=24)
+    b.add_cylinder("Dark_Bronze", (0.0, 1.2, 0.0), 1.7, 1.7, 0.18, segs=24)
+    b.add_cylinder("Dark_Bronze", (0.0, 2.1, 0.0), 2.1, 2.1, 0.18, segs=24)
+    # Glowing charcoal / ember bed
+    b.add_cylinder("Ember_Glow", (0.0, 2.0, 0.0), 1.8, 1.8, 0.3, segs=24)
+    # Carved corner pilasters
+    for a in np.linspace(0.0, math.tau, 4, endpoint=False) + math.pi / 4:
+        x, z = 2.9 * math.cos(a), 2.9 * math.sin(a)
+        b.add_beveled_box("Carved_Limestone", (x, 1.6, z), (0.5, 3.2, 0.5), bevel=0.04)
+    # Ornate bronze spice-rack canopy frame
+    for a in np.linspace(0.0, math.tau, 6, endpoint=False):
+        x, z = 2.4 * math.cos(a), 2.4 * math.sin(a)
+        b.add_cylinder("Dark_Bronze", (x, 3.6, z), 0.10, 0.10, 3.6, segs=8)
+    b.add_cylinder("Terracotta_Accent", (0.0, 5.6, 0.0), 2.8, 0.4, 1.2, segs=20)
+
+    mat_defs = {
+        "Carved_Limestone": {"name": "Carved_Limestone", "pbrMetallicRoughness": {"baseColorFactor": [0.86, 0.82, 0.72, 1.0], "metallicFactor": 0.00, "roughnessFactor": 0.80}},
+        "Hammered_Copper": {"name": "Hammered_Copper", "pbrMetallicRoughness": {"baseColorFactor": [0.82, 0.44, 0.24, 1.0], "metallicFactor": 0.92, "roughnessFactor": 0.34}},
+        "Dark_Bronze": {"name": "Dark_Bronze", "pbrMetallicRoughness": {"baseColorFactor": [0.40, 0.28, 0.14, 1.0], "metallicFactor": 0.88, "roughnessFactor": 0.38}},
+        "Ember_Glow": {"name": "Ember_Glow", "pbrMetallicRoughness": {"baseColorFactor": [1.0, 0.42, 0.10, 1.0], "metallicFactor": 0.00, "roughnessFactor": 0.60}, "emissiveFactor": [1.0, 0.38, 0.08]},
+        "Terracotta_Accent": {"name": "Terracotta_Accent", "pbrMetallicRoughness": {"baseColorFactor": [0.80, 0.42, 0.30, 1.0], "metallicFactor": 0.00, "roughnessFactor": 0.72}},
+    }
+    return _export_builder_glb(b, mat_defs, out_glb, "culinary_hearth_urn", "CulinaryHearthUrn", t0)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="CereBuild Native Zero-Blender Geometry Compiler v2.5")
     ap.add_argument(
         "--asset",
-        choices=("world", "gt_supercar", "cyber_megatower", "nine_arch_aqueduct", "cyber_clinic_pavilion", "tech_demo_pavilion"),
+        choices=("world", "gt_supercar", "cyber_megatower", "nine_arch_aqueduct", "cyber_clinic_pavilion", "tech_demo_pavilion", "speedway_tunnel_portal", "speedway_lighthouse", "catacombs_cistern_wall", "culinary_hearth_urn"),
         default="world",
     )
     ap.add_argument("--ir", type=Path, default=DEFAULT_IR)
@@ -1455,6 +1601,14 @@ def main() -> int:
         res = compile_cyber_clinic_glb(args.out_glb)
     elif args.asset == "tech_demo_pavilion":
         res = compile_tech_demo_pavilion_glb(args.out_glb)
+    elif args.asset == "speedway_tunnel_portal":
+        res = compile_speedway_tunnel_portal_glb(args.out_glb)
+    elif args.asset == "speedway_lighthouse":
+        res = compile_speedway_lighthouse_glb(args.out_glb)
+    elif args.asset == "catacombs_cistern_wall":
+        res = compile_catacombs_cistern_wall_glb(args.out_glb)
+    elif args.asset == "culinary_hearth_urn":
+        res = compile_culinary_hearth_urn_glb(args.out_glb)
     else:
         ir = json.loads(args.ir.read_text(encoding="utf-8"))
         res = compile_world_ir_to_glb(ir, args.out_glb)
