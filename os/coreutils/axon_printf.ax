@@ -1,0 +1,102 @@
+// os/coreutils/axon_printf.ax — Zero-glibc verified Axon OS `printf` (`%s`, `%d`, `%%`, `\n`, `\t`, `\\`).
+@[verified]
+@[never_panics]
+fn write_i64_no_nl(v: i64) -> i64 {
+    let mut n = v
+    if n == 0 {
+        sys_write_byte(48)
+        return 0
+    }
+    if n < 0 {
+        sys_write_byte(45)
+        n = 0 - n
+    }
+    let mut digs: [i64; 16] = [0; 16]
+    let mut cnt = 0
+    while n > 0 && cnt < 16 {
+        digs[cnt] = n % 10
+        n = n / 10
+        cnt += 1
+    }
+    while cnt > 0 {
+        cnt -= 1
+        sys_write_byte(48 + digs[cnt])
+    }
+    0
+}
+
+@[verified]
+@[never_panics]
+fn parse_int_arg(argv: i64, idx: i64) -> i64 {
+    let mut off = 0
+    let mut neg = 0
+    if sys_argv_byte(argv, idx, 0) == 45 {
+        neg = 1
+        off = 1
+    }
+    let mut v = 0
+    while off < 20 {
+        let ch = sys_argv_byte(argv, idx, off)
+        if ch < 48 || ch > 57 { break }
+        v = v * 10 + (ch - 48)
+        off += 1
+    }
+    if neg == 1 { 0 - v } else { v }
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 2 {
+        return 1
+    }
+    let mut arg_i = 2
+    let mut off = 0
+    while off < 4096 {
+        let ch = sys_argv_byte(argv, 1, off)
+        if ch <= 0 { break }
+        if ch == 92 {
+            let nxt = sys_argv_byte(argv, 1, off + 1)
+            if nxt == 110 {
+                sys_write_byte(10)
+                off += 2
+            } else if nxt == 116 {
+                sys_write_byte(9)
+                off += 2
+            } else if nxt == 92 {
+                sys_write_byte(92)
+                off += 2
+            } else {
+                sys_write_byte(ch)
+                off += 1
+            }
+        } else if ch == 37 {
+            let nxt = sys_argv_byte(argv, 1, off + 1)
+            if nxt == 37 {
+                sys_write_byte(37)
+                off += 2
+            } else if nxt == 115 {
+                if arg_i < argc {
+                    sys_write_argv(1, argv, arg_i)
+                    arg_i += 1
+                }
+                off += 2
+            } else if nxt == 100 {
+                let mut v = 0
+                if arg_i < argc {
+                    v = parse_int_arg(argv, arg_i)
+                    arg_i += 1
+                }
+                write_i64_no_nl(v)
+                off += 2
+            } else {
+                sys_write_byte(ch)
+                off += 1
+            }
+        } else {
+            sys_write_byte(ch)
+            off += 1
+        }
+    }
+    0
+}

@@ -1,0 +1,60 @@
+// os/coreutils/axon_tac.ax — Zero-glibc verified Axon OS `tac` (reverse lines).
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    let mut fd = 0
+    let mut has_file = 0
+    if argc >= 2 {
+        fd = sys_open_argv_ro(argv, 1)
+        if fd < 0 { return 1 }
+        has_file = 1
+    }
+    let arena_sz = 8388608
+    let arena = sys_mmap_anon(arena_sz)
+    if arena <= 0 {
+        if has_file == 1 { sys_close(fd) }
+        return 1
+    }
+    let data = arena
+    let max_data = 4194304
+    let offs = arena + 4194304
+    let lens = arena + 6291456
+    let mut total = 0
+    while total < max_data {
+        let mut want = 65536
+        if max_data - total < want { want = max_data - total }
+        let n = sys_read_buf(fd, data + total, want)
+        if n <= 0 { break }
+        total += n
+    }
+    if has_file == 1 { sys_close(fd) }
+
+    let mut nlines = 0
+    let mut pos = 0
+    let mut start = 0
+    while pos < total {
+        if sys_mem_get_u8(data, pos) == 10 {
+            if nlines < 200000 {
+                sys_mem_set_i64(offs, nlines, start)
+                sys_mem_set_i64(lens, nlines, pos - start + 1)
+                nlines += 1
+            }
+            start = pos + 1
+        }
+        pos += 1
+    }
+    if start < total && nlines < 200000 {
+        sys_mem_set_i64(offs, nlines, start)
+        sys_mem_set_i64(lens, nlines, total - start)
+        nlines += 1
+    }
+    let mut i = nlines - 1
+    while i >= 0 {
+        let o = sys_mem_get_i64(offs, i)
+        let l = sys_mem_get_i64(lens, i)
+        if l > 0 { sys_write_buf(1, data + o, l) }
+        i -= 1
+    }
+    sys_munmap(arena, arena_sz)
+    0
+}

@@ -1,0 +1,26 @@
+// os/coreutils/axon_expand.ax — Zero-glibc verified Axon OS `expand` (tabs -> 8-col spaces).
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    let mut col = 0
+    let mut b = sys_read_byte()
+    while b >= 0 {
+        if b == 9 {
+            sys_write_byte(32)
+            col += 1
+            while (col & 7) != 0 {
+                sys_write_byte(32)
+                col += 1
+            }
+        } else {
+            sys_write_byte(b)
+            if b == 10 {
+                col = 0
+            } else {
+                col += 1
+            }
+        }
+        b = sys_read_byte()
+    }
+    0
+}

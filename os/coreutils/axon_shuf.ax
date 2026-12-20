@@ -1,0 +1,82 @@
+// os/coreutils/axon_shuf.ax — Zero-glibc verified Axon OS `shuf` (Fisher-Yates via `SYS_getrandom`).
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    let mut fd = 0
+    let mut has_file = 0
+    if argc >= 2 {
+        fd = sys_open_argv_ro(argv, 1)
+        if fd < 0 { return 1 }
+        has_file = 1
+    }
+    let arena_sz = 8388608
+    let arena = sys_mmap_anon(arena_sz)
+    if arena <= 0 {
+        if has_file == 1 { sys_close(fd) }
+        return 1
+    }
+    let data = arena
+    let max_data = 4194304
+    let offs = arena + 4194304
+    let lens = arena + 6291456
+    let rnd = arena + 8384512
+
+    let mut total = 0
+    while total < max_data {
+        let mut want = 65536
+        if max_data - total < want { want = max_data - total }
+        let n = sys_read_buf(fd, data + total, want)
+        if n <= 0 { break }
+        total += n
+    }
+    if has_file == 1 { sys_close(fd) }
+
+    let mut nlines = 0
+    let mut pos = 0
+    let mut start = 0
+    while pos < total {
+        if sys_mem_get_u8(data, pos) == 10 {
+            if nlines < 200000 {
+                sys_mem_set_i64(offs, nlines, start)
+                sys_mem_set_i64(lens, nlines, pos - start)
+                nlines += 1
+            }
+            start = pos + 1
+        }
+        pos += 1
+    }
+    if start < total && nlines < 200000 {
+        sys_mem_set_i64(offs, nlines, start)
+        sys_mem_set_i64(lens, nlines, total - start)
+        nlines += 1
+    }
+
+    // Fisher-Yates shuffle seeded with SYS_getrandom.
+    let mut seed: i64 = 1469598103934665603
+    if sys_getrandom(rnd, 8) == 8 {
+        seed = sys_mem_get_i64(rnd, 0) & 0x7fffffffffffffff
+    }
+    let mut i = nlines - 1
+    while i > 0 {
+        seed = ((seed * 6364136223846793005) + 1442695040888963407) & 0x7fffffffffffffff
+        let j = seed % (i + 1)
+        let to = sys_mem_get_i64(offs, i)
+        let tl = sys_mem_get_i64(lens, i)
+        sys_mem_set_i64(offs, i, sys_mem_get_i64(offs, j))
+        sys_mem_set_i64(lens, i, sys_mem_get_i64(lens, j))
+        sys_mem_set_i64(offs, j, to)
+        sys_mem_set_i64(lens, j, tl)
+        i -= 1
+    }
+
+    let mut k = 0
+    while k < nlines {
+        let o = sys_mem_get_i64(offs, k)
+        let l = sys_mem_get_i64(lens, k)
+        if l > 0 { sys_write_buf(1, data + o, l) }
+        sys_write_byte(10)
+        k += 1
+    }
+    sys_munmap(arena, arena_sz)
+    0
+}

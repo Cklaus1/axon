@@ -1,0 +1,97 @@
+// os/coreutils/axon_test.ax — Zero-glibc verified Axon OS `test` (`-f`, `-d`, `-e`, `-z`, `-n`, `=`, `!=`, `-eq`, `-ne`, `-lt`, `-gt`).
+@[verified]
+@[never_panics]
+fn argv_eq(argv: i64, a: i64, b: i64) -> i64 {
+    let mut k = 0
+    while k < 4096 {
+        let ca = sys_argv_byte(argv, a, k)
+        let cb = sys_argv_byte(argv, b, k)
+        if ca != cb { return 0 }
+        if ca <= 0 { return 1 }
+        k += 1
+    }
+    1
+}
+
+@[verified]
+@[never_panics]
+fn parse_i64_arg(argv: i64, idx: i64) -> i64 {
+    let mut off = 0
+    let mut neg = 0
+    if sys_argv_byte(argv, idx, 0) == 45 { neg = 1; off = 1 }
+    let mut v = 0
+    while off < 20 {
+        let ch = sys_argv_byte(argv, idx, off)
+        if ch < 48 || ch > 57 { break }
+        v = v * 10 + (ch - 48)
+        off += 1
+    }
+    if neg == 1 { 0 - v } else { v }
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 2 { return 1 }
+    if argc == 2 {
+        return if sys_argv_byte(argv, 1, 0) > 0 { 0 } else { 1 }
+    }
+    if argc == 3 {
+        let b0 = sys_argv_byte(argv, 1, 0)
+        let b1 = sys_argv_byte(argv, 1, 1)
+        let b2 = sys_argv_byte(argv, 1, 2)
+        if b0 == 45 && b2 == 0 {
+            if b1 == 122 {
+                return if sys_argv_byte(argv, 2, 0) <= 0 { 0 } else { 1 }
+            }
+            if b1 == 110 {
+                return if sys_argv_byte(argv, 2, 0) > 0 { 0 } else { 1 }
+            }
+            if b1 == 101 || b1 == 102 || b1 == 100 {
+                let buf = sys_mmap_anon(8192)
+                if buf <= 0 { return 2 }
+                let path = buf
+                let st = buf + 4096
+                let mut k = 0
+                while k < 4095 {
+                    let ch = sys_argv_byte(argv, 2, k)
+                    if ch <= 0 { break }
+                    sys_mem_set_u8(path, k, ch)
+                    k += 1
+                }
+                sys_mem_set_u8(path, k, 0)
+                let rc = sys_statx_cstr(path, 0, st)
+                if rc != 0 {
+                    sys_munmap(buf, 8192)
+                    return 1
+                }
+                let ftype = (sys_mem_get_u8(st, 28) + sys_mem_get_u8(st, 29) * 256) & 61440
+                sys_munmap(buf, 8192)
+                if b1 == 101 { return 0 }
+                if b1 == 100 { return if ftype == 16384 { 0 } else { 1 } }
+                if b1 == 102 { return if ftype == 32768 { 0 } else { 1 } }
+            }
+        }
+        return 1
+    }
+    if argc >= 4 {
+        let op0 = sys_argv_byte(argv, 2, 0)
+        let op1 = sys_argv_byte(argv, 2, 1)
+        let op2 = sys_argv_byte(argv, 2, 2)
+        if op0 == 61 && op1 <= 0 {
+            return if argv_eq(argv, 1, 3) == 1 { 0 } else { 1 }
+        }
+        if op0 == 33 && op1 == 61 && op2 <= 0 {
+            return if argv_eq(argv, 1, 3) == 0 { 0 } else { 1 }
+        }
+        if op0 == 45 {
+            let a = parse_i64_arg(argv, 1)
+            let b = parse_i64_arg(argv, 3)
+            if op1 == 101 && op2 == 113 { return if a == b { 0 } else { 1 } }
+            if op1 == 110 && op2 == 101 { return if a != b { 0 } else { 1 } }
+            if op1 == 108 && op2 == 116 { return if a < b { 0 } else { 1 } }
+            if op1 == 103 && op2 == 116 { return if a > b { 0 } else { 1 } }
+        }
+    }
+    1
+}
