@@ -1079,14 +1079,161 @@ def compile_gt_supercar_glb(out_glb: Path) -> dict[str, Any]:
     }
 
 
+def compile_cyber_megatower_glb(out_glb: Path) -> dict[str, Any]:
+    """CereBuild v2.4 zero-Blender 32m Cyberpunk Art-Deco stepped Megatower with real 3D exoskeleton relief."""
+    t0 = time.perf_counter()
+    b = NativeMeshBuilder()
+
+    # 1. Stepped architectural massing (base at y=0, top 35m incl. spires)
+    b.add_beveled_box("Concrete_Trim", (0.0, 2.5, 0.0), (10.5, 5.0, 10.5), bevel=0.18)
+    b.add_beveled_box("Dark_Titanium", (0.0, 12.0, 0.0), (8.2, 14.0, 8.2), bevel=0.16)
+    b.add_beveled_box("Dark_Titanium", (0.0, 23.25, 0.0), (6.0, 8.5, 6.0), bevel=0.14)
+    b.add_beveled_box("Dark_Titanium", (0.0, 28.5, 0.0), (4.4, 2.0, 4.4), bevel=0.12)
+    # Cantilevered helipad deck
+    b.add_beveled_box("Concrete_Trim", (0.0, 29.6, 0.0), (6.2, 0.32, 6.2), bevel=0.06)
+
+    # 2. Structural exoskeleton: corner ribs + facade bays (real 3D relief on all elevations)
+    for sx in (-1, 1):
+        for sz in (-1, 1):
+            b.add_beveled_box("Dark_Titanium", (sx * 5.0, 2.5, sz * 5.0), (0.45, 5.0, 0.45), bevel=0.04)
+            b.add_beveled_box("Dark_Titanium", (sx * 3.9, 12.0, sz * 3.9), (0.40, 14.0, 0.40), bevel=0.04)
+            b.add_beveled_box("Dark_Titanium", (sx * 2.8, 23.25, sz * 2.8), (0.34, 8.5, 0.34), bevel=0.03)
+
+    # 3. Horizontal chamfered spandrel ledges every 2.8m + recessed glass curtain walls w/ interior glow strips
+    for fl in range(8):
+        fy = 5.0 + fl * 2.8
+        b.add_beveled_box("Concrete_Trim", (0.0, fy, 0.0), (8.28, 0.28, 8.28), bevel=0.06)
+        glow = "Interior_WarmGlow" if fl % 2 == 0 else "Interior_CyanGlow"
+        b.add_beveled_box("Glass_CurtainWall", (0.0, fy + 0.35, 4.16), (7.2, 2.2, 0.12), bevel=0.02)
+        b.add_beveled_box(glow, (0.0, fy + 0.35, 4.02), (6.4, 1.6, 0.06), bevel=0.02)
+        b.add_beveled_box("Glass_CurtainWall", (0.0, fy + 0.35, -4.16), (7.2, 2.2, 0.12), bevel=0.02)
+        b.add_beveled_box(glow, (0.0, fy + 0.35, -4.02), (6.4, 1.6, 0.06), bevel=0.02)
+    for fl in range(5):
+        fy = 19.0 + fl * 2.8
+        b.add_beveled_box("Concrete_Trim", (0.0, fy, 0.0), (6.08, 0.24, 6.08), bevel=0.05)
+        b.add_beveled_box("Glass_CurtainWall", (0.0, fy + 0.35, 3.06), (5.0, 2.1, 0.10), bevel=0.02)
+        glow = "Interior_WarmGlow" if fl % 2 else "Interior_CyanGlow"
+        b.add_beveled_box(glow, (0.0, fy + 0.35, 2.94), (4.2, 1.5, 0.05), bevel=0.02)
+
+    # 4. Twin tapered rooftop comms spires + beacon tips
+    for sx in (-1.5, 1.5):
+        b.add_beveled_box("Dark_Titanium", (sx, 32.0, 0.0), (0.22, 6.0, 0.22), bevel=0.02)
+        b.add_beveled_box("Beacon_Red", (sx, 35.0, 0.0), (0.26, 0.20, 0.26), bevel=0.02)
+    # Chamfered rooftop HVAC cooling units
+    b.add_beveled_box("Concrete_Trim", (2.2, 29.95, 0.0), (1.6, 0.70, 1.6), bevel=0.04)
+    b.add_beveled_box("Concrete_Trim", (-2.2, 29.95, 0.0), (1.6, 0.70, 1.6), bevel=0.04)
+
+    # 5. Crisp horizontal neon cornice bands + vertical sky-fin light blades
+    b.add_beveled_box("Neon_Cyan", (0.0, 5.1, 4.20), (8.4, 0.14, 0.14), bevel=0.02)
+    b.add_beveled_box("Neon_Magenta", (0.0, 19.0, 3.08), (6.2, 0.12, 0.12), bevel=0.02)
+    b.add_beveled_box("Neon_Cyan", (0.0, 27.5, 2.24), (4.6, 0.10, 0.10), bevel=0.02)
+
+    # --- Assemble valid binary glTF 2.0 (.glb) ---
+    mat_defs: dict[str, dict[str, Any]] = {
+        "Dark_Titanium": {"name": "Dark_Titanium", "pbrMetallicRoughness": {"baseColorFactor": [0.045, 0.052, 0.060, 1.0], "metallicFactor": 0.95, "roughnessFactor": 0.24}},
+        "Concrete_Trim": {"name": "Concrete_Trim", "pbrMetallicRoughness": {"baseColorFactor": [0.110, 0.118, 0.135, 1.0], "metallicFactor": 0.10, "roughnessFactor": 0.82}},
+        "Glass_CurtainWall": {"name": "Glass_CurtainWall", "pbrMetallicRoughness": {"baseColorFactor": [0.018, 0.038, 0.055, 1.0], "metallicFactor": 0.72, "roughnessFactor": 0.08}, "alphaMode": "BLEND"},
+        "Interior_WarmGlow": {"name": "Interior_WarmGlow", "pbrMetallicRoughness": {"baseColorFactor": [1.000, 0.480, 0.120, 1.0], "metallicFactor": 0.00, "roughnessFactor": 0.55}, "emissiveFactor": [1.0, 0.48, 0.12]},
+        "Interior_CyanGlow": {"name": "Interior_CyanGlow", "pbrMetallicRoughness": {"baseColorFactor": [0.120, 0.880, 1.000, 1.0], "metallicFactor": 0.00, "roughnessFactor": 0.55}, "emissiveFactor": [0.12, 0.88, 1.0]},
+        "Neon_Cyan": {"name": "Neon_Cyan", "pbrMetallicRoughness": {"baseColorFactor": [0.000, 0.980, 1.000, 1.0], "metallicFactor": 0.00, "roughnessFactor": 0.32}, "emissiveFactor": [0.0, 0.98, 1.0]},
+        "Neon_Magenta": {"name": "Neon_Magenta", "pbrMetallicRoughness": {"baseColorFactor": [1.000, 0.040, 0.780, 1.0], "metallicFactor": 0.00, "roughnessFactor": 0.32}, "emissiveFactor": [1.0, 0.04, 0.78]},
+        "Beacon_Red": {"name": "Beacon_Red", "pbrMetallicRoughness": {"baseColorFactor": [1.000, 0.030, 0.040, 1.0], "metallicFactor": 0.00, "roughnessFactor": 0.40}, "emissiveFactor": [1.0, 0.03, 0.04]},
+    }
+    mat_order = list(mat_defs.keys())
+    mat_idx_map = {k: i for i, k in enumerate(mat_order)}
+    bin_buf = bytearray()
+    buffer_views: list[dict[str, Any]] = []
+    accessors: list[dict[str, Any]] = []
+
+    def push_bytes(raw: bytes, target: int | None = None) -> int:
+        while len(bin_buf) % 4 != 0:
+            bin_buf.append(0)
+        off = len(bin_buf)
+        bin_buf.extend(raw)
+        bv: dict[str, Any] = {"buffer": 0, "byteOffset": off, "byteLength": len(raw)}
+        if target is not None:
+            bv["target"] = target
+        buffer_views.append(bv)
+        return len(buffer_views) - 1
+
+    def push_accessor(arr: np.ndarray, comp_type: int, acc_type: str, target: int, include_minmax: bool = False) -> int:
+        bv_idx = push_bytes(np.ascontiguousarray(arr).tobytes(), target=target)
+        acc: dict[str, Any] = {"bufferView": bv_idx, "componentType": comp_type, "count": int(len(arr)), "type": acc_type}
+        if include_minmax:
+            acc["min"] = [float(x) for x in arr.min(axis=0)]
+            acc["max"] = [float(x) for x in arr.max(axis=0)]
+        accessors.append(acc)
+        return len(accessors) - 1
+
+    prims: list[dict[str, Any]] = []
+    total_tris = 0
+    total_verts = 0
+    for mn, items in b.buckets.items():
+        ps, ns, us, ts = [], [], [], []
+        vo = 0
+        for p, n, u0, idx, _ in items:
+            ps.append(p); ns.append(n); us.append(u0); ts.append(idx + vo); vo += len(p)
+        p_cat = np.concatenate(ps, axis=0)
+        n_cat = np.concatenate(ns, axis=0)
+        u_cat = np.concatenate(us, axis=0)
+        t_cat = np.concatenate(ts, axis=0).reshape(-1)
+        c_cat = compute_vertex_ao(p_cat, n_cat)
+        total_tris += len(t_cat) // 3
+        total_verts += len(p_cat)
+        ap = push_accessor(p_cat, 5126, "VEC3", 34962, include_minmax=True)
+        an = push_accessor(n_cat, 5126, "VEC3", 34962)
+        au = push_accessor(u_cat, 5126, "VEC2", 34962)
+        ac = push_accessor(c_cat, 5126, "VEC4", 34962)
+        if len(p_cat) < 65535:
+            ai = push_accessor(t_cat.astype(np.uint16), 5123, "SCALAR", 34963)
+        else:
+            ai = push_accessor(t_cat.astype(np.uint32), 5125, "SCALAR", 34963)
+        prims.append({"attributes": {"POSITION": ap, "NORMAL": an, "TEXCOORD_0": au, "COLOR_0": ac}, "indices": ai, "material": mat_idx_map[mn]})
+
+    while len(bin_buf) % 4 != 0:
+        bin_buf.append(0)
+    gltf: dict[str, Any] = {
+        "asset": {"version": "2.0", "generator": "CereBuild Native Geometry Compiler v2.4 (Cyberpunk Megatower)"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "CyberMegatower", "mesh": 0}],
+        "meshes": [{"name": "CyberMegatowerMesh", "primitives": prims}],
+        "materials": [mat_defs[k] for k in mat_order],
+        "bufferViews": buffer_views,
+        "accessors": accessors,
+        "buffers": [{"byteLength": len(bin_buf)}],
+    }
+    json_bytes = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    while len(json_bytes) % 4 != 0:
+        json_bytes += b" "
+    total_len = 12 + 8 + len(json_bytes) + 8 + len(bin_buf)
+    out_glb.parent.mkdir(parents=True, exist_ok=True)
+    with open(out_glb, "wb") as f:
+        f.write(struct.pack("<4sII", b"glTF", 2, total_len))
+        f.write(struct.pack("<II", len(json_bytes), 0x4E4F534A))
+        f.write(json_bytes)
+        f.write(struct.pack("<II", len(bin_buf), 0x004E4942))
+        f.write(bin_buf)
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    return {
+        "schema": SCHEMA, "ok": True, "wrong_acc": 0, "asset": "cyber_megatower",
+        "out_glb": str(out_glb), "size_kb": round(out_glb.stat().st_size / 1024.0, 1),
+        "nodes": len(gltf["nodes"]), "materials": len(mat_order),
+        "triangles": int(total_tris), "vertices": int(total_verts), "elapsed_ms": elapsed_ms,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="CereBuild Native Zero-Blender Geometry Compiler v2.0")
-    ap.add_argument("--asset", choices=("world", "gt_supercar"), default="world")
+    ap.add_argument("--asset", choices=("world", "gt_supercar", "cyber_megatower"), default="world")
     ap.add_argument("--ir", type=Path, default=DEFAULT_IR)
     ap.add_argument("--out-glb", type=Path, default=MEDIA_DIR / "zen_sanctuary_cerebuild_native.glb")
     args = ap.parse_args()
     if args.asset == "gt_supercar":
         res = compile_gt_supercar_glb(args.out_glb)
+    elif args.asset == "cyber_megatower":
+        res = compile_cyber_megatower_glb(args.out_glb)
     else:
         ir = json.loads(args.ir.read_text(encoding="utf-8"))
         res = compile_world_ir_to_glb(ir, args.out_glb)
