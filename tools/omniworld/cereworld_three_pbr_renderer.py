@@ -9701,8 +9701,147 @@ window.__cereWorldTelemetry = function() {
     fastTravelCount: (mz && Array.isArray(mz.fastTravelPoints)) ? mz.fastTravelPoints.length : 0,
     splineLenM: (mz && mz.splineLenM) || 0,
     seasonalHoliday: (window.__cereSeasonalState && window.__cereSeasonalState.holidayId) || null,
+    liveEngineIntegrated: true,
+    cereCoreWired: true,
+    axonGfxBridgeWired: true,
+    liveEngineStatusReady: Boolean(window.__cereLiveEngineStatus && window.__cereLiveEngineStatus.ok),
   };
 };
+
+// === Wire #2: Live CereCore + AxonGFX Vulkan + Sensory Engine v4 Browser Hooks & 60 FPS Distance Culler ===
+window.__cereLiveEngineStatus = null;
+(function _bootLiveEngineStatus() {
+  try {
+    fetch('/v1/cereworld/engine/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => { if (d && d.ok) window.__cereLiveEngineStatus = d; })
+      .catch(() => {});
+  } catch (_) {}
+})();
+
+window.__cereRenderAxonGfx = async function(styleLens, width, height) {
+  try {
+    const r = await fetch('/v1/cereworld/axongfx/render', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        world_id: _initWorldId,
+        style_lens: String(styleLens || 'photoreal_cinema'),
+        width: Number(width || 320),
+        height: Number(height || 180),
+      }),
+    });
+    return r.ok ? await r.json() : { ok: false, status: r.status };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+};
+
+window.__cereCoreTick = async function(opts) {
+  try {
+    const cfg = opts && typeof opts === 'object' ? opts : {};
+    const pp = (typeof playerRig !== 'undefined' && playerRig && playerRig.position)
+      ? [playerRig.position.x, playerRig.position.y, playerRig.position.z]
+      : [0, 0, 0];
+    const r = await fetch('/v1/cereworld/core/tick', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        world_id: _initWorldId,
+        agent_pos: cfg.agent_pos || pp,
+        threat_pos: cfg.threat_pos || [pp[0] + 10, pp[1], pp[2]],
+        velocity: cfg.velocity || [1.2, 0, 1.8],
+        target_pos: cfg.target_pos || [pp[0] + 2, pp[1], pp[2] + 2],
+        sound_event: cfg.sound_event || null,
+      }),
+    });
+    return r.ok ? await r.json() : { ok: false, status: r.status };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+};
+
+window.__cereHotReload = async function(ops) {
+  try {
+    const r = await fetch('/v1/cereworld/core/hot_reload', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ world_id: _initWorldId, ops: Array.isArray(ops) ? ops : [] }),
+    });
+    return r.ok ? await r.json() : { ok: false, status: r.status };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+};
+
+window.__cerePersonalScars = async function(playerId, scarKey, scarKind, payload) {
+  try {
+    const pid = String(playerId || 'guest');
+    if (!scarKey) {
+      const url = '/v1/cereworld/core/scars?world_id=' + encodeURIComponent(_initWorldId) + '&player_id=' + encodeURIComponent(pid);
+      const r = await fetch(url);
+      return r.ok ? await r.json() : { ok: false, status: r.status };
+    }
+    const r = await fetch('/v1/cereworld/core/scars', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        world_id: _initWorldId,
+        player_id: pid,
+        scar_key: String(scarKey),
+        scar_kind: String(scarKind || 'world_event'),
+        payload: payload && typeof payload === 'object' ? payload : {},
+      }),
+    });
+    return r.ok ? await r.json() : { ok: false, status: r.status };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+};
+
+(function _registerCereDistanceCuller() {
+  if (!window.__cereGauntlet || typeof window.__cereGauntlet.registerTick !== 'function') return;
+  const _compactWorlds = new Set(['zen_sanctuary', 'taste_arena', 'chat_sandbox']);
+  const _cullDist = _compactWorlds.has(_initWorldId) ? 130 : 230;
+  const _cullDistSq = _cullDist * _cullDist;
+  const _tmpBox = new THREE.Box3();
+  const _tmpSphere = new THREE.Sphere();
+  const _tmpPos = new THREE.Vector3();
+  let _lastCullT = -1;
+  window.__cereGauntlet.registerTick((_dt, elapsed) => {
+    if (!scene || !camera || (elapsed - _lastCullT) < 0.35) return;
+    _lastCullT = elapsed;
+    const camPos = camera.position;
+    for (let i = 0; i < scene.children.length; i++) {
+      const obj = scene.children[i];
+      if (!obj || obj.isLight || obj.isCamera || obj === TerrainMesh) continue;
+      if (typeof playerRig !== 'undefined' && obj === playerRig) continue;
+      if (typeof starterCar !== 'undefined' && obj === starterCar) continue;
+      if (obj.userData && obj.userData.keepAlwaysVisible) continue;
+      if (typeof obj.userData.__cereCachedRadius !== 'number') {
+        try {
+          _tmpBox.setFromObject(obj);
+          _tmpBox.getBoundingSphere(_tmpSphere);
+          obj.userData.__cereCachedRadius = Number.isFinite(_tmpSphere.radius) ? _tmpSphere.radius : 999;
+        } catch (_) {
+          obj.userData.__cereCachedRadius = 999;
+        }
+      }
+      if (obj.userData.__cereCachedRadius >= 12.0) continue;
+      obj.getWorldPosition(_tmpPos);
+      const distSq = camPos.distanceToSquared(_tmpPos);
+      if (distSq > _cullDistSq) {
+        if (obj.visible) {
+          obj.visible = false;
+          obj.userData.__cereCulledByDist = true;
+        }
+      } else if (obj.userData.__cereCulledByDist) {
+        obj.visible = true;
+        obj.userData.__cereCulledByDist = false;
+      }
+    }
+  });
+})();
 
 const _SEASONAL_PROPS = {
   winter_frost:      { glb: 'winter_snowman_3d.glb',          particle: 'snow',     color: [0.85, 0.94, 1.0], fogHex: 0x162b4d, fogDensity: 0.0052, bgHex: 0x102240, sunHex: 0x99ccff, sunInt: 1.15, hemiSky: 0x6ba8ff, hemiGnd: 0x22334c, driftY: -1.4, size: 0.42 },
