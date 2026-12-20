@@ -11136,6 +11136,26 @@ def make_handler(engine: FusenRouterEngine):
                         "sensory_v3": _sensory_v3,
                     }
                 self._send(200, "application/json", json.dumps(_payload, indent=2, ensure_ascii=True).encode("utf-8"))
+            elif self.path == "/v1/cereworld/engine/status":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_engine_status  # type: ignore[import-not-found]
+                    _code, _pay = handle_engine_status()
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"engine/status: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/core/scars" or self.path.startswith("/v1/cereworld/core/scars?"):
+                try:
+                    _split = urllib.parse.urlsplit(self.path)
+                    _qs = urllib.parse.parse_qs(_split.query)
+                    _world_id = _qs.get("world_id", [""])[0]
+                    _player_id = _qs.get("player_id", [""])[0]
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_core_scars  # type: ignore[import-not-found]
+                    _code, _pay = handle_core_scars("GET", {"world_id": _world_id, "player_id": _player_id})
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"core/scars GET: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/media/viewer" or self.path.startswith("/v1/media/viewer?"):
                 _split = urllib.parse.urlsplit(self.path)
                 _qs = urllib.parse.parse_qs(_split.query)
@@ -14498,6 +14518,38 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200 if res.get("ok") else 400, "application/json", json.dumps(res).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"legends/action: {exc}"}).encode("utf-8"))
+                return
+
+            if urllib.parse.urlsplit(self.path).path in ("/v1/cereworld/axongfx/render", "/v1/cereworld/core/tick", "/v1/cereworld/core/hot_reload", "/v1/cereworld/core/scars"):
+                if length > 262_144:
+                    self._send(413, "application/json", b'{"error":"payload_too_large"}')
+                    return
+                raw_in = self.rfile.read(length)
+                try:
+                    data = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(data, dict):
+                    self._send(400, "application/json", b'{"error":"JSON body must be an object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import (  # type: ignore[import-not-found]
+                        handle_axongfx_render, handle_core_tick, handle_core_hot_reload, handle_core_scars,
+                    )
+                    _route = urllib.parse.urlsplit(self.path).path
+                    if _route == "/v1/cereworld/axongfx/render":
+                        _code, _pay = handle_axongfx_render(data)
+                    elif _route == "/v1/cereworld/core/tick":
+                        _code, _pay = handle_core_tick(data)
+                    elif _route == "/v1/cereworld/core/hot_reload":
+                        _code, _pay = handle_core_hot_reload(data)
+                    else:
+                        _code, _pay = handle_core_scars("POST", {}, data)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"axongfx/core: {exc}"}).encode("utf-8"))
                 return
 
             if urllib.parse.urlsplit(self.path).path in ("/v1/cereworld/aethergate/voice", "/v1/mel/tts"):

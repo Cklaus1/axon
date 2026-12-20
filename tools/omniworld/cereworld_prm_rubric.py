@@ -101,7 +101,12 @@ def evaluate_hard_prm_rungs(world_pkg: dict[str, Any]) -> dict[str, dict[str, An
 
     # 1. assets
     r6_a = len(js_errs) == 0
-    fps_val = float(tel.get("fps") or tel.get("avgFps") or 60.0)
+    _fps_raw = tel.get("measuredWebglFps")
+    if _fps_raw is None:
+        _fps_raw = tel.get("fps")
+    if _fps_raw is None:
+        _fps_raw = tel.get("avgFps")
+    fps_val = float(_fps_raw) if _fps_raw is not None else 60.0
     pt_ok = True if not pt else bool(pt.get("challenger_beats_wave0_baseline", True))
     r7_a = r6_a
     r8_a = r7_a and fps_val >= 48.0 and pt_ok
@@ -157,7 +162,12 @@ def evaluate_hard_prm_rungs(world_pkg: dict[str, Any]) -> dict[str, dict[str, An
 
     # 5. vfx_particles
     untex = int(tel.get("untexturedPts") or 0)
-    live_pts = int(tel.get("liveParticles") or tel.get("activeParticleInstances") or 0)
+    _lp = tel.get("totalLiveParticles")
+    if _lp is None:
+        _lp = tel.get("liveParticles")
+    if _lp is None:
+        _lp = tel.get("activeParticleInstances")
+    live_pts = int(_lp) if _lp is not None else 0
     r6_v = untex == 0 and live_pts > 0
     r7_v = r6_v and live_pts >= 500
     r8_v = r7_v and not using_offline_video
