@@ -1334,23 +1334,24 @@ def compile_nine_arch_aqueduct_glb(out_glb: Path) -> dict[str, Any]:
         # Buttress ribs on front/back faces
         for sz in (-2.55, 2.55):
             b.add_beveled_box("Weathered_Limestone", (px, 8.0, sz), (1.4, 15.0, 0.7), bevel=0.08)
-    # 9 smooth curved Romanesque voussoir arches bridging each pier
+    # 9 solid curved Romanesque voussoir spandrel arches bridging each pier
     for ai in range(9):
         cx = -36.8 + ai * span
-        r = 3.25
-        ang_start = 0.15
-        ang_end = math.pi - 0.15
-        n_vous = 9
+        r = 3.35
+        ang_start = 0.08
+        ang_end = math.pi - 0.08
+        n_vous = 11
         for vi in range(n_vous):
             t = vi / max(n_vous - 1, 1)
             ang = ang_start + (ang_end - ang_start) * t
             sx = cx + r * math.cos(ang)
-            sy = 16.5 + r * math.sin(ang)
-            mat = "Dark_Basalt_Trim" if vi == 4 else "Weathered_Limestone"
-            bw = 0.55 + 0.10 * (1.0 - abs(t - 0.5) * 2.0)
-            b.add_beveled_box(mat, (sx, sy, 0.0), (bw, 0.40, 0.35), bevel=0.04)
-        # Crown keystone accent
-        b.add_beveled_box("Dark_Basalt_Trim", (cx, 16.5 + r, 0.0), (0.70, 0.50, 0.40), bevel=0.04)
+            sy = 16.2 + r * math.sin(ang)
+            sh = max(0.9, 21.6 - sy)
+            cy = sy + sh * 0.5
+            mat = "Dark_Basalt_Trim" if vi == 5 else "Weathered_Limestone"
+            b.add_beveled_box(mat, (sx, cy, 0.0), (1.35, sh, 4.75), bevel=0.06)
+        # Proud basalt crown keystone accent
+        b.add_beveled_box("Dark_Basalt_Trim", (cx, 20.3, 0.0), (1.25, 2.2, 5.15), bevel=0.06)
         b.add_beveled_box("Weathered_Limestone", (cx, 21.6, 0.0), (span, 1.2, 4.9), bevel=0.08)
     # Continuous water channel deck + stone parapets + flowing azure aqueduct ribbon
     b.add_beveled_box("Dark_Basalt_Trim", (0.0, 22.3, 0.0), (92.0, 0.9, 5.4), bevel=0.08)
