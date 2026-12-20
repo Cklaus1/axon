@@ -858,11 +858,144 @@ pub struct FrameSurfacePool {
     rb_mat: wgpu::Buffer,
 }
 
+/// Per-instance GPU transform & tint (`VertexStepMode::Instance`) for 1-draw-call world instancing.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct InstanceTransform3D {
+    pub offset_scale: [f32; 4], // xyz = world translation, w = uniform scale
+    pub color_tint: [f32; 4],   // rgb = albedo tint, w = bounding sphere radius for frustum culling
+}
+// SAFETY: repr(C) packed float arrays with zero padding bytes.
+unsafe impl Zeroable for InstanceTransform3D {}
+unsafe impl Pod for InstanceTransform3D {}
+
+/// Fast distance/frustum cull keeping only instances within `max_dist + bounding_radius` of `cam_pos`.
+pub fn cull_instances_frustum(
+    instances: &[InstanceTransform3D],
+    cam_pos: [f32; 3],
+    max_dist: f32,
+) -> Vec<InstanceTransform3D> {
+    let md = max_dist.max(0.0);
+    instances
+        .iter()
+        .copied()
+        .filter(|inst| {
+            let dx = inst.offset_scale[0] - cam_pos[0];
+            let dy = inst.offset_scale[1] - cam_pos[1];
+            let dz = inst.offset_scale[2] - cam_pos[2];
+            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            dist <= md + inst.color_tint[3].max(0.0)
+        })
+        .collect()
+}
+
+const INSTANCED_GBUFFER_WGSL: &str = r#"
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
+    sun_dir_tod: vec4<f32>,
+    cam_pos_far: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u: Uniforms;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) nrm: vec3<f32>,
+    @location(2) col: vec3<f32>,
+    @location(3) uv2: vec2<f32>,
+    @location(4) inst_offset_scale: vec4<f32>,
+    @location(5) inst_color_tint: vec4<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_nrm: vec3<f32>,
+    @location(2) base_col: vec3<f32>,
+    @location(3) cur_clip: vec4<f32>,
+    @location(4) prev_clip: vec4<f32>,
+};
+
+@vertex
+fn vs_main(v: VsIn) -> VsOut {
+    var out: VsOut;
+    let wpos = v.pos * v.inst_offset_scale.w + v.inst_offset_scale.xyz;
+    let wp = vec4<f32>(wpos, 1.0);
+    let cp = u.view_proj * wp;
+    let pp = u.prev_view_proj * wp;
+    out.clip_pos = cp;
+    out.world_pos = wpos;
+    out.world_nrm = normalize(v.nrm);
+    out.base_col = clamp(v.col * v.inst_color_tint.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    out.cur_clip = cp;
+    out.prev_clip = pp;
+    return out;
+}
+
+struct FsOut {
+    @location(0) albedo_lit: vec4<f32>,
+    @location(1) world_normal: vec4<f32>,
+    @location(2) depth_motion: vec4<f32>,
+    @location(3) material_id: vec4<f32>,
+};
+
+@fragment
+fn fs_main(in: VsOut) -> FsOut {
+    var out: FsOut;
+    let n = normalize(in.world_nrm);
+    let sun = normalize(u.sun_dir_tod.xyz);
+    let night = clamp(u.sun_dir_tod.w, 0.0, 1.0);
+    let ndotl = max(dot(n, sun), 0.0);
+    let hemi = clamp(n.y * 0.5 + 0.5, 0.12, 1.0);
+    let day_light = vec3<f32>(0.34, 0.42, 0.56) * hemi + vec3<f32>(1.08, 0.86, 0.58) * ndotl * 0.92;
+    let night_light = vec3<f32>(0.09, 0.07, 0.22) * hemi + vec3<f32>(0.42, 0.34, 0.72) * ndotl * 0.45;
+    let gi = mix(day_light, night_light, night);
+    let lit = clamp(in.base_col * gi, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    let dist = length(in.world_pos - u.cam_pos_far.xyz);
+    let lin_depth = clamp(dist / max(u.cam_pos_far.w, 1.0), 0.0, 1.0);
+    let cur_ndc = in.cur_clip.xy / max(abs(in.cur_clip.w), 1e-4);
+    let prev_ndc = in.prev_clip.xy / max(abs(in.prev_clip.w), 1e-4);
+    let mv = clamp((cur_ndc - prev_ndc) * 0.5 + vec2<f32>(0.5, 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+
+    out.albedo_lit = vec4<f32>(lit, 1.0);
+    out.world_normal = vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0);
+    out.depth_motion = vec4<f32>(lin_depth, mv.x, mv.y, 1.0);
+
+    let is_up = n.y > 0.15;
+    let id_sky = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    let id_stone = vec4<f32>(0.65, 0.65, 0.65, 1.0);
+    let id_water = vec4<f32>(0.10, 0.45, 0.95, 1.0);
+    let id_mirror_water = vec4<f32>(0.05, 0.72, 0.98, 1.0);
+    let id_glass = vec4<f32>(0.65, 0.95, 0.98, 1.0);
+    let id_grass = vec4<f32>(0.15, 0.85, 0.20, 1.0);
+    let id_wood = vec4<f32>(0.90, 0.25, 0.15, 1.0);
+    let id_signage = vec4<f32>(0.98, 0.85, 0.12, 1.0);
+    let base = in.base_col;
+    let is_signage = base.r > 0.90 && base.g > 0.78 && base.b < 0.25;
+    let is_glass = base.b > 0.85 && base.g > 0.85 && base.r > 0.55;
+    let is_mirror_water = base.b > 0.85 && base.g > 0.65 && base.r < 0.25;
+    let is_water = base.b > base.r * 1.25 && base.b > base.g * 1.05;
+    let is_grass = base.g > base.r * 1.15 && base.g > base.b * 1.05;
+    let is_wood = base.r > base.g * 1.35 && base.r > base.b * 1.35;
+    var id: vec4<f32> = id_stone;
+    if is_wood { id = id_wood; }
+    else if is_grass { id = id_grass; }
+    else if is_mirror_water { id = id_mirror_water; }
+    else if is_water { id = id_water; }
+    out.material_id = select(select(select(id_sky, id, is_up), id_glass, is_glass), id_signage, is_signage);
+    return out;
+}
+"#;
+
 pub struct GBufferRenderer3D {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
     splat_pipeline: wgpu::RenderPipeline,
+    instanced_pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
     optics_compute_pipeline: wgpu::ComputePipeline,
     optics_bgl: wgpu::BindGroupLayout,
@@ -1069,7 +1202,173 @@ impl GBufferRenderer3D {
             cache: None,
         });
 
-        Ok(Self { device, queue, pipeline, splat_pipeline, bgl, optics_compute_pipeline, optics_bgl })
+        let inst_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gbuffer3d-instanced-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(INSTANCED_GBUFFER_WGSL.into()),
+        });
+        let inst_vbuf_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex3D>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 12, shader_location: 1, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 24, shader_location: 2, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 36, shader_location: 3, format: wgpu::VertexFormat::Float32x2 },
+            ],
+        };
+        let inst_slot_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<InstanceTransform3D>() as u64,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &[
+                wgpu::VertexAttribute { offset: 0, shader_location: 4, format: wgpu::VertexFormat::Float32x4 },
+                wgpu::VertexAttribute { offset: 16, shader_location: 5, format: wgpu::VertexFormat::Float32x4 },
+            ],
+        };
+        let inst_target = Some(wgpu::ColorTargetState {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        });
+        let instanced_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("gbuffer3d-instanced-pipeline"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState {
+                module: &inst_shader,
+                entry_point: "vs_main",
+                buffers: &[inst_vbuf_layout, inst_slot_layout],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &inst_shader,
+                entry_point: "fs_main",
+                targets: &[inst_target.clone(), inst_target.clone(), inst_target.clone(), inst_target],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        Ok(Self { device, queue, pipeline, splat_pipeline, instanced_pipeline, bgl, optics_compute_pipeline, optics_bgl })
+    }
+
+    /// Render thousands of culled `InstanceTransform3D` objects from one retained `GpuMeshHandle` in a single GPU draw call.
+    pub fn render_instanced_mesh(
+        &self,
+        pool: &FrameSurfacePool,
+        mesh: &GpuMeshHandle,
+        instances: &[InstanceTransform3D],
+        uniforms: &FrameUniforms,
+    ) -> Result<GBufferFrame, String> {
+        let cam_pos = [uniforms.cam_pos_far[0], uniforms.cam_pos_far[1], uniforms.cam_pos_far[2]];
+        let visible = cull_instances_frustum(instances, cam_pos, uniforms.cam_pos_far[3]);
+        if visible.is_empty() {
+            return Err("render_instanced_mesh: zero visible instances after frustum cull".into());
+        }
+        let ibuf_inst = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inst_xform_buf"),
+            size: std::mem::size_of_val(visible.as_slice()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&ibuf_inst, 0, bytemuck::cast_slice(&visible));
+        self.queue.write_buffer(&pool.ubuf, 0, bytemuck::bytes_of(uniforms));
+
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("inst_enc"),
+        });
+        {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("inst_pass"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &pool.v_alb,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.11, g: 0.30, b: 0.54, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &pool.v_nrm,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.5, g: 0.5, b: 1.0, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &pool.v_dep,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 1.0, g: 0.5, b: 0.5, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &pool.v_mat,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    }),
+                ],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &pool.v_z,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rp.set_pipeline(&self.instanced_pipeline);
+            rp.set_bind_group(0, &pool.bg, &[]);
+            rp.set_vertex_buffer(0, mesh.vbuf.slice(..));
+            rp.set_vertex_buffer(1, ibuf_inst.slice(..));
+            rp.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            rp.draw_indexed(0..mesh.index_count, 0, 0..visible.len() as u32);
+        }
+        let ext = wgpu::Extent3d { width: pool.width, height: pool.height, depth_or_array_layers: 1 };
+        let layout = wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(pool.padded_bpr), rows_per_image: Some(pool.height) };
+        for (tex, rb) in [
+            (&pool.tex_alb, &pool.rb_alb),
+            (&pool.tex_nrm, &pool.rb_nrm),
+            (&pool.tex_dep, &pool.rb_dep),
+            (&pool.tex_mat, &pool.rb_mat),
+        ] {
+            enc.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::ImageCopyBuffer { buffer: rb, layout },
+                ext,
+            );
+        }
+        self.queue.submit(Some(enc.finish()));
+        let unpadded_bpr = (pool.width * 4) as usize;
+        let read_rb = |rb: &wgpu::Buffer| -> Result<Vec<u8>, String> {
+            let slice = rb.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+            self.device.poll(wgpu::Maintain::Wait);
+            rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("{e:?}"))?;
+            let data = slice.get_mapped_range();
+            let mut out = Vec::with_capacity(unpadded_bpr * pool.height as usize);
+            for row in 0..pool.height as usize {
+                let start = row * pool.padded_bpr as usize;
+                out.extend_from_slice(&data[start..start + unpadded_bpr]);
+            }
+            drop(data);
+            rb.unmap();
+            Ok(out)
+        };
+        Ok(GBufferFrame {
+            width: pool.width,
+            height: pool.height,
+            albedo_rgba: read_rb(&pool.rb_alb)?,
+            normal_rgba: read_rb(&pool.rb_nrm)?,
+            depth_motion_rgba: read_rb(&pool.rb_dep)?,
+            material_id_rgba: read_rb(&pool.rb_mat)?,
+        })
     }
 
     /// Upload a triangle mesh once into retained VRAM for zero-allocation multi-frame rendering.
@@ -2079,5 +2378,48 @@ mod glass_water_tests {
         assert!(gpu_clean[0] > gpu_clean[stone_even] + 20, "GPU glass specular boost: {} vs {}", gpu_clean[0], gpu_clean[stone_even]);
         assert_eq!(gpu_crt[stone_even], gpu_clean[stone_even], "GPU CRT even row unchanged");
         assert!(gpu_crt[stone_odd] < gpu_clean[stone_odd], "GPU CRT odd row darkened: {} vs {}", gpu_crt[stone_odd], gpu_clean[stone_odd]);
+    }
+
+    #[test]
+    fn test_hardware_instancing_and_frustum_culling() {
+        let insts = [
+            InstanceTransform3D { offset_scale: [-0.55, 0.0, 0.5, 0.35], color_tint: [0.20, 0.90, 0.20, 1.0] },
+            InstanceTransform3D { offset_scale: [ 0.55, 0.0, 0.5, 0.35], color_tint: [0.95, 0.20, 0.15, 1.0] },
+            InstanceTransform3D { offset_scale: [ 0.0,  0.0, 900.0, 1.0], color_tint: [0.5, 0.5, 0.5, 2.0] },
+        ];
+        let vis = cull_instances_frustum(&insts, [0.0, 0.0, 2.0], 200.0);
+        assert_eq!(vis.len(), 2, "must cull far instance at z=900");
+
+        let renderer = match GBufferRenderer3D::new() {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("SKIP instancing test: {e}");
+                return;
+            }
+        };
+        let identity = [[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0],[0.0,0.0,0.0,1.0]];
+        // Shared unit white quad centered at origin (z=0), instanced left (grass) & right (wood_vermilion) in 1 draw call!
+        let unit_verts = [
+            Vertex3D { position: [-1.0, -1.0, 0.0], normal: [0.0, 1.0, 0.0], color: [1.0, 1.0, 1.0], uv2: [0.0, 0.0] },
+            Vertex3D { position: [ 1.0, -1.0, 0.0], normal: [0.0, 1.0, 0.0], color: [1.0, 1.0, 1.0], uv2: [1.0, 0.0] },
+            Vertex3D { position: [ 1.0,  1.0, 0.0], normal: [0.0, 1.0, 0.0], color: [1.0, 1.0, 1.0], uv2: [1.0, 1.0] },
+            Vertex3D { position: [-1.0,  1.0, 0.0], normal: [0.0, 1.0, 0.0], color: [1.0, 1.0, 1.0], uv2: [0.0, 1.0] },
+        ];
+        let idx = [0u32, 1, 2, 0, 2, 3];
+        let mesh = renderer.upload_mesh(&unit_verts, &idx).unwrap();
+        let pool = renderer.create_surface_pool(64, 64).unwrap();
+        let u = FrameUniforms {
+            view_proj: identity,
+            prev_view_proj: identity,
+            sun_dir_tod: [0.0, 1.0, 0.0, 0.0],
+            cam_pos_far: [0.0, 0.0, 2.0, 200.0],
+        };
+        let frame = renderer.render_instanced_mesh(&pool, &mesh, &insts, &u).unwrap();
+        // Left instance at x=-0.55 -> px = ((-0.55*0.5+0.5)*64) ~= 14
+        let lp = ((32 * 64) + 14) * 4;
+        // Right instance at x=+0.55 -> px = ((0.55*0.5+0.5)*64) ~= 50
+        let rp = ((32 * 64) + 50) * 4;
+        assert!(frame.material_id_rgba[lp + 1] >= 180, "left instance must be foliage_grass G>=180, got {:?}", &frame.material_id_rgba[lp..lp+4]);
+        assert!(frame.material_id_rgba[rp] >= 200, "right instance must be wood_vermilion R>=200, got {:?}", &frame.material_id_rgba[rp..rp+4]);
     }
 }
