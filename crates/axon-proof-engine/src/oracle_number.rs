@@ -737,15 +737,20 @@ pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
     let Some((ngb, dgb)) = gb.to_rat_poly(&var_idx) else { return fail };
 
     // Collect nonzero-known variables (`x != 0`, `x > 0`, `0 < x`, `PosReal`),
-    // strictly positive variables (`pos_vars`), and `< 1` variables (`lt1_vars`).
+    // strictly positive variables (`pos_vars`), non-negative variables (`nonneg_vars`),
+    // and `< 1` variables (`lt1_vars`).
     let mut nonzero_vars: Vec<u16> = Vec::new();
     let mut pos_vars: Vec<u16> = Vec::new();
+    let mut nonneg_vars: Vec<u16> = Vec::new();
     let mut lt1_vars: Vec<u16> = Vec::new();
     for (v, d) in &conj.vars {
-        if *d == VarDomain::PosReal {
-            if let Some(&vid) = var_idx.get(v) {
+        if let Some(&vid) = var_idx.get(v) {
+            if *d == VarDomain::PosReal {
                 nonzero_vars.push(vid);
                 pos_vars.push(vid);
+                nonneg_vars.push(vid);
+            } else if matches!(d, VarDomain::Nat | VarDomain::NonNegReal | VarDomain::UnitInterval) {
+                nonneg_vars.push(vid);
             }
         }
     }
@@ -794,23 +799,33 @@ pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
                     }
                 }
             }
-            MathPred::Ge(MathExpr::Var(v), MathExpr::IntLit(c)) if *c > 0 => {
+            MathPred::Ge(MathExpr::Var(v), MathExpr::IntLit(c)) if *c >= 0 => {
                 if let Some(&vid) = var_idx.get(v) {
-                    if !nonzero_vars.contains(&vid) {
-                        nonzero_vars.push(vid);
+                    if !nonneg_vars.contains(&vid) {
+                        nonneg_vars.push(vid);
                     }
-                    if !pos_vars.contains(&vid) {
-                        pos_vars.push(vid);
+                    if *c > 0 {
+                        if !nonzero_vars.contains(&vid) {
+                            nonzero_vars.push(vid);
+                        }
+                        if !pos_vars.contains(&vid) {
+                            pos_vars.push(vid);
+                        }
                     }
                 }
             }
-            MathPred::Le(MathExpr::IntLit(c), MathExpr::Var(v)) if *c > 0 => {
+            MathPred::Le(MathExpr::IntLit(c), MathExpr::Var(v)) if *c >= 0 => {
                 if let Some(&vid) = var_idx.get(v) {
-                    if !nonzero_vars.contains(&vid) {
-                        nonzero_vars.push(vid);
+                    if !nonneg_vars.contains(&vid) {
+                        nonneg_vars.push(vid);
                     }
-                    if !pos_vars.contains(&vid) {
-                        pos_vars.push(vid);
+                    if *c > 0 {
+                        if !nonzero_vars.contains(&vid) {
+                            nonzero_vars.push(vid);
+                        }
+                        if !pos_vars.contains(&vid) {
+                            pos_vars.push(vid);
+                        }
                     }
                 }
             }
@@ -826,6 +841,12 @@ pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
         }
     }
 
+    for &pv in &pos_vars {
+        if !nonneg_vars.contains(&pv) {
+            nonneg_vars.push(pv);
+        }
+    }
+
     // Soundness check on goal denominators: must be known strictly positive OR product of known nonzero vars!
     if !poly_is_known_nonzero(&dga, &nonzero_vars, &pos_vars, &lt1_vars)
         || !poly_is_known_nonzero(&dgb, &nonzero_vars, &pos_vars, &lt1_vars)
@@ -833,7 +854,9 @@ pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
         return fail;
     }
 
-    let mut target = nga.mul(&dgb).sub(&ngb.mul(&dga));
+    let lhs_poly_orig = nga.mul(&dgb);
+    let rhs_poly_orig = ngb.mul(&dga);
+    let mut target = lhs_poly_orig.sub(&rhs_poly_orig);
     let mut eq_polys: Vec<Poly> = Vec::new();
     let strip_nonzero_var_factors = |mut p: Poly| -> Poly {
         // Soundness (integral domain): if `v != 0` and every monomial of `p` is divisible by `v`,
@@ -890,6 +913,7 @@ pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
             eq_polys.push(p);
         }
     }
+    let eq_polys_orig = eq_polys.clone();
 
     // Exact BigRat iterative linear elimination (O6d):
     // Find any polynomial `c_v * v + rest == 0` where `v` appears linearly with constant coeff `c_v != 0`
@@ -974,6 +998,35 @@ pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
             }
         }
     }
+    // Positive-both-sides square-difference Gröbner closure (`lhs >= 0, rhs >= 0, lhs^2 - rhs^2 == 0 => lhs == rhs`)!
+    // Unlocks symmetric positive product identities like `a*(b+c)=152, b*(c+a)=162, c*(a+b)=170 |- a*b*c = 720` (`amc12b_2002_p19`).
+    if !eq_polys_orig.is_empty()
+        && eq_polys_orig.len() <= 8
+        && poly_is_known_nonneg(&lhs_poly_orig, &nonneg_vars, &pos_vars, &lt1_vars)
+        && poly_is_known_nonneg(&rhs_poly_orig, &nonneg_vars, &pos_vars, &lt1_vars)
+    {
+        let l_deg = lhs_poly_orig.terms.keys().map(|m| m.degree()).max().unwrap_or(0);
+        let r_deg = rhs_poly_orig.terms.keys().map(|m| m.degree()).max().unwrap_or(0);
+        if l_deg <= 3
+            && r_deg <= 3
+            && lhs_poly_orig.terms.len() <= 6
+            && rhs_poly_orig.terms.len() <= 6
+        {
+            let t_sq_diff = lhs_poly_orig
+                .mul(&lhs_poly_orig)
+                .sub(&rhs_poly_orig.mul(&rhs_poly_orig));
+            let gb_sq = crate::oracle_cas::prove_poly_ideal_groebner(&t_sq_diff, &eq_polys_orig, None, 96, 6);
+            if gb_sq.proved {
+                return NumberProofResult {
+                    proved: true,
+                    method: "T12:FieldSimp+O4b:GroebnerNonnegSqDiffC3".into(),
+                    steps_checked: elim_steps + 2,
+                    witness: Some("groebner_nonneg_lhs2_minus_rhs2_c3_verified".into()),
+                    receipt: gb_sq.receipt,
+                };
+            }
+        }
+    }
 
     // `O6f`: Exact 1-Variable Quadratic Root Solver over `BigRat` (with strict domain & multi-root soundness!)
     let mut id_to_var: BTreeMap<u16, String> = BTreeMap::new();
@@ -1032,7 +1085,11 @@ pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
                     continue;
                 }
                 feasible_count += 1;
-                if !t_branch.is_zero() {
+                let branch_ok = t_branch.is_zero()
+                    || (!eq_branch.is_empty()
+                        && eq_branch.len() <= 6
+                        && crate::oracle_cas::prove_poly_ideal_groebner(&t_branch, &eq_branch, None, 32, 4).proved);
+                if !branch_ok {
                     all_feasible_prove = false;
                     break;
                 }
@@ -1102,7 +1159,11 @@ pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
                     continue;
                 }
                 feasible_count += 1;
-                if !t_branch.is_zero() {
+                let branch_ok = t_branch.is_zero()
+                    || (!eq_branch.is_empty()
+                        && eq_branch.len() <= 6
+                        && crate::oracle_cas::prove_poly_ideal_groebner(&t_branch, &eq_branch, None, 32, 4).proved);
+                if !branch_ok {
                     all_feasible_prove = false;
                     break;
                 }
@@ -1417,6 +1478,19 @@ fn poly_div_by_one_minus_var(p: &Poly, vid: u16) -> Option<Poly> {
         }
     }
     Some(quot)
+}
+
+fn poly_is_known_nonneg(p: &Poly, nonneg_vars: &[u16], pos_vars: &[u16], lt1_vars: &[u16]) -> bool {
+    if p.is_zero() || poly_is_known_pos(p, pos_vars, lt1_vars) {
+        return true;
+    }
+    p.terms.iter().all(|(mon, c)| {
+        !c.is_neg()
+            && mon
+                .0
+                .iter()
+                .all(|&(vid, e)| e % 2 == 0 || nonneg_vars.contains(&vid))
+    })
 }
 
 fn poly_is_known_nonzero(p: &Poly, nonzero_vars: &[u16], pos_vars: &[u16], lt1_vars: &[u16]) -> bool {
@@ -1768,9 +1842,10 @@ fn derive_gcd_lcm_eq_polys(
     out
 }
 
-/// Rewrite constant non-negative `Sqrt(c)` subexpressions into fresh `NonNegReal` variables `s_k`
-/// accompanied by `s_k^2 == c` and `s_k >= 0` so radical equations flow into `T12`/Gröbner/`C2`.
-fn eliminate_sqrt_subexprs(conj: &Conjecture) -> Conjecture {
+/// Rewrite constant/symbolic non-negative `Sqrt(inner)` subexpressions into fresh `NonNegReal` variables
+/// `s_k` accompanied by `s_k^2 == inner`, `s_k >= 0`, and (for `sqrt(a * b)` with `a, b >= 0`) AM-GM
+/// `a + b >= 2 * s_k` plus monotonic bounds `b <= s_k <= a` when `b <= a` is given!
+pub fn eliminate_sqrt_subexprs(conj: &Conjecture) -> Conjecture {
     fn has_sqrt_expr(e: &MathExpr) -> bool {
         match e {
             MathExpr::Sqrt(_) => true,
@@ -1961,8 +2036,65 @@ fn eliminate_sqrt_subexprs(conj: &Conjecture) -> Conjecture {
         .iter()
         .map(|h| rw_pred(h, &mut map, &empty, &nonneg_vars, &pos_sqrt_keys))
         .collect();
+    let mut flat_orig: Vec<MathPred> = Vec::new();
+    fn push_flat_sq(p: &MathPred, out: &mut Vec<MathPred>) {
+        match p {
+            MathPred::And(a, b) => {
+                push_flat_sq(a, out);
+                push_flat_sq(b, out);
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    for h in &conj.hypotheses {
+        push_flat_sq(h, &mut flat_orig);
+    }
+
     for (_k, (vname, inner)) in map {
         out.vars.push((vname.clone(), VarDomain::NonNegReal));
+        if let MathExpr::Mul(fa, fb) = &inner {
+            if expr_is_nonneg_sym(fa, &nonneg_vars, &empty)
+                && expr_is_nonneg_sym(fb, &nonneg_vars, &empty)
+            {
+                // AM-GM: `a >= 0, b >= 0 => a + b >= 2 * sqrt(a * b)`
+                out.hypotheses.push(MathPred::Ge(
+                    MathExpr::Add(fa.clone(), fb.clone()),
+                    MathExpr::Mul(
+                        Box::new(MathExpr::IntLit(2)),
+                        Box::new(MathExpr::Var(vname.clone())),
+                    ),
+                ));
+                // Monotonicity: if `b <= a` (or `b < a`), then `b <= sqrt(a * b) <= a`!
+                let ka = fa.format_lean();
+                let kb = fb.format_lean();
+                let b_le_a = flat_orig.iter().any(|h| match h {
+                    MathPred::Le(x, y) | MathPred::Lt(x, y) => {
+                        x.format_lean() == kb && y.format_lean() == ka
+                    }
+                    MathPred::Ge(x, y) | MathPred::Gt(x, y) => {
+                        x.format_lean() == ka && y.format_lean() == kb
+                    }
+                    _ => false,
+                });
+                let a_le_b = flat_orig.iter().any(|h| match h {
+                    MathPred::Le(x, y) | MathPred::Lt(x, y) => {
+                        x.format_lean() == ka && y.format_lean() == kb
+                    }
+                    MathPred::Ge(x, y) | MathPred::Gt(x, y) => {
+                        x.format_lean() == kb && y.format_lean() == ka
+                    }
+                    _ => false,
+                });
+                if b_le_a {
+                    out.hypotheses.push(MathPred::Ge(MathExpr::Var(vname.clone()), (**fb).clone()));
+                    out.hypotheses.push(MathPred::Ge((**fa).clone(), MathExpr::Var(vname.clone())));
+                }
+                if a_le_b {
+                    out.hypotheses.push(MathPred::Ge(MathExpr::Var(vname.clone()), (**fa).clone()));
+                    out.hypotheses.push(MathPred::Ge((**fb).clone(), MathExpr::Var(vname.clone())));
+                }
+            }
+        }
         out.hypotheses.push(MathPred::Eq(MathExpr::Pow(Box::new(MathExpr::Var(vname.clone())), 2), inner));
         out.hypotheses.push(MathPred::Ge(MathExpr::Var(vname), MathExpr::IntLit(0)));
     }
@@ -3444,4 +3576,462 @@ fn poly_substitute_var(p: &Poly, vid: u16, repl: &Poly) -> Poly {
         acc = acc.add(&term);
     }
     acc
+}
+
+/// `O6m`: Exact Integer Divisor Enumeration (`WrongAcc == 0`).
+///
+/// Proves exact integer/natural goals via exhaustive divisor enumeration with anti-vacuity (`sat >= 1`):
+/// 1. Product equations `m * n == C` (`1 <= |C| <= 1_000_000`, e.g. `mathd_numbertheory_541`),
+/// 2. Bounded integer modulus `1 <= lo <= m <= hi` (`hi - lo <= 1000`) with auxiliary congruence
+///    `(x - c) % m == 0` / `x % m == c` eliminated by exact `Z -> Z/mZ` homomorphism (`mathd_numbertheory_780`),
+/// 3. Unit-fraction denominator integrality `rat_den(p/q + k/n) == 1` (`n > 0`, `n | k*q`, e.g. `amc12b_2002_p4`).
+pub fn prove_divisor_enum(conj: &Conjecture) -> NumberProofResult {
+    let fail = NumberProofResult {
+        proved: false,
+        method: "O6m:divisor_enum_unsolved".into(),
+        steps_checked: 0,
+        witness: None,
+        receipt: None,
+    };
+    let mut flat_hyps: Vec<MathPred> = Vec::new();
+    fn push_flat_de(p: &MathPred, out: &mut Vec<MathPred>) {
+        match p {
+            MathPred::And(a, b) => {
+                push_flat_de(a, out);
+                push_flat_de(b, out);
+            }
+            other => out.push(other.clone()),
+        }
+    }
+    for h in &conj.hypotheses {
+        push_flat_de(h, &mut flat_hyps);
+    }
+    if flat_hyps.is_empty() {
+        return fail;
+    }
+
+    let mut var_doms: BTreeMap<String, VarDomain> = BTreeMap::new();
+    for (v, d) in &conj.vars {
+        var_doms.insert(v.clone(), *d);
+    }
+    let mut all_vars: Vec<String> = Vec::new();
+    for h in &flat_hyps {
+        h.vars(&mut all_vars);
+    }
+    conj.goal.vars(&mut all_vars);
+    all_vars.sort();
+    all_vars.dedup();
+    if all_vars.is_empty() || all_vars.len() > 2 {
+        return fail;
+    }
+
+    let empty: BTreeMap<String, BigRat> = BTreeMap::new();
+    let eval_int = |e: &MathExpr| -> Option<i64> {
+        let r = e.eval_exact(&empty)?;
+        if r.den().to_u64() != Some(1) {
+            return None;
+        }
+        r.num().to_i64()
+    };
+    let pos_divisors = |c_abs: i64| -> Vec<i64> {
+        let mut divs = Vec::new();
+        let mut d = 1i64;
+        while d.saturating_mul(d) <= c_abs {
+            if c_abs % d == 0 {
+                divs.push(d);
+                if d != c_abs / d {
+                    divs.push(c_abs / d);
+                }
+            }
+            d += 1;
+        }
+        divs.sort_unstable();
+        divs
+    };
+
+    // Case A: Exact product equation `v1 * v2 == C` for `Nat`/`Int` vars (`1 <= |C| <= 1_000_000`)!
+    if all_vars.len() == 2 {
+        for h in &flat_hyps {
+            let MathPred::Eq(lhs, rhs) = h else { continue };
+            let prod_c = match (lhs, rhs) {
+                (MathExpr::Mul(a, b), c_expr) | (c_expr, MathExpr::Mul(a, b)) => {
+                    match (a.as_ref(), b.as_ref(), eval_int(c_expr)) {
+                        (MathExpr::Var(v1), MathExpr::Var(v2), Some(c)) if v1 != v2 => {
+                            Some((v1.clone(), v2.clone(), c))
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            let Some((v1, v2, c)) = prod_c else { continue };
+            if c == 0 || c.abs() > 1_000_000 {
+                continue;
+            }
+            let d1 = var_doms.get(&v1).copied();
+            let d2 = var_doms.get(&v2).copied();
+            if !matches!(d1, Some(VarDomain::Nat | VarDomain::Int))
+                || !matches!(d2, Some(VarDomain::Nat | VarDomain::Int))
+            {
+                continue;
+            }
+            let divs = pos_divisors(c.abs());
+            let mut candidates: Vec<(i64, i64)> = Vec::with_capacity(divs.len() * 2);
+            for &d in &divs {
+                candidates.push((d, c / d));
+                candidates.push((-d, c / (-d)));
+            }
+            let mut sat_cases = 0usize;
+            let mut checked = 0usize;
+            let mut all_ok = true;
+            for (a, b) in candidates {
+                if (d1 == Some(VarDomain::Nat) && a < 0) || (d2 == Some(VarDomain::Nat) && b < 0) {
+                    continue;
+                }
+                checked += 1;
+                let mut env = BTreeMap::new();
+                env.insert(v1.clone(), BigRat::from_i64(a));
+                env.insert(v2.clone(), BigRat::from_i64(b));
+                let mut hyps_ok = true;
+                for hh in &flat_hyps {
+                    match hh.eval_exact(&env) {
+                        Some(true) => {}
+                        Some(false) => {
+                            hyps_ok = false;
+                            break;
+                        }
+                        None => {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_ok {
+                    break;
+                }
+                if !hyps_ok {
+                    continue;
+                }
+                sat_cases += 1;
+                if conj.goal.eval_exact(&env) != Some(true) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok && sat_cases >= 1 {
+                return make_o6_receipt(
+                    conj,
+                    "O6m:DivisorEnum(ProductFactor)",
+                    checked,
+                    format!("prod_c={c}, checked={checked}, sat={sat_cases}"),
+                );
+            }
+        }
+    }
+
+    // Case B: Bounded modulus `1 <= lo <= m <= hi` (`hi - lo <= 1000`) + modular substitution
+    // `(x - c) % m == 0` / `x % m == c` where `x` is absent from goal and only appears in integer-poly `% m` hyps!
+    if all_vars.len() == 2 {
+        fn expr_is_int_poly_in(e: &MathExpr, x: &str, empty: &BTreeMap<String, BigRat>) -> bool {
+            match e {
+                MathExpr::IntLit(_) => true,
+                MathExpr::Var(v) => v == x,
+                MathExpr::Neg(a) | MathExpr::Pow(a, _) => expr_is_int_poly_in(a, x, empty),
+                MathExpr::Add(a, b) | MathExpr::Sub(a, b) | MathExpr::Mul(a, b) => {
+                    expr_is_int_poly_in(a, x, empty) && expr_is_int_poly_in(b, x, empty)
+                }
+                MathExpr::PowExpr(_, _) => {
+                    if let Some(r) = e.eval_exact(empty) {
+                        r.den().to_u64() == Some(1)
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            }
+        }
+
+        let mut gvars = Vec::new();
+        conj.goal.vars(&mut gvars);
+        for m_var in &all_vars {
+            if !matches!(var_doms.get(m_var), Some(VarDomain::Nat | VarDomain::Int)) {
+                continue;
+            }
+            let x_var = all_vars.iter().find(|v| *v != m_var).unwrap();
+            if !matches!(var_doms.get(x_var), Some(VarDomain::Nat | VarDomain::Int)) {
+                continue;
+            }
+            if gvars.iter().any(|v| v == x_var) {
+                continue;
+            }
+            // Extract finite bounds on `m_var`
+            let mut lo: Option<i64> = if var_doms.get(m_var) == Some(&VarDomain::Nat) { Some(0) } else { None };
+            let mut hi: Option<i64> = None;
+            for h in &flat_hyps {
+                match h {
+                    MathPred::Le(a, MathExpr::Var(v)) if v == m_var => {
+                        if let Some(c) = eval_int(a) { lo = Some(lo.map_or(c, |p| p.max(c))); }
+                    }
+                    MathPred::Lt(a, MathExpr::Var(v)) if v == m_var => {
+                        if let Some(c) = eval_int(a) { lo = Some(lo.map_or(c + 1, |p| p.max(c + 1))); }
+                    }
+                    MathPred::Ge(MathExpr::Var(v), a) if v == m_var => {
+                        if let Some(c) = eval_int(a) { lo = Some(lo.map_or(c, |p| p.max(c))); }
+                    }
+                    MathPred::Gt(MathExpr::Var(v), a) if v == m_var => {
+                        if let Some(c) = eval_int(a) { lo = Some(lo.map_or(c + 1, |p| p.max(c + 1))); }
+                    }
+                    MathPred::Le(MathExpr::Var(v), a) if v == m_var => {
+                        if let Some(c) = eval_int(a) { hi = Some(hi.map_or(c, |p| p.min(c))); }
+                    }
+                    MathPred::Lt(MathExpr::Var(v), a) if v == m_var => {
+                        if let Some(c) = eval_int(a) { hi = Some(hi.map_or(c - 1, |p| p.min(c - 1))); }
+                    }
+                    MathPred::Ge(a, MathExpr::Var(v)) if v == m_var => {
+                        if let Some(c) = eval_int(a) { hi = Some(hi.map_or(c, |p| p.min(c))); }
+                    }
+                    MathPred::Gt(a, MathExpr::Var(v)) if v == m_var => {
+                        if let Some(c) = eval_int(a) { hi = Some(hi.map_or(c - 1, |p| p.min(c - 1))); }
+                    }
+                    _ => {}
+                }
+            }
+            let (Some(lo_v), Some(hi_v)) = (lo, hi) else { continue };
+            if lo_v < 1 || hi_v < lo_v || (hi_v - lo_v) > 1000 {
+                continue;
+            }
+            // Find `(x - c) % m == 0` / `(c - x) % m == 0` / `(x + c) % m == 0` / `x % m == c`
+            let mut x_res: Option<i64> = None;
+            for h in &flat_hyps {
+                let MathPred::Eq(a, b) = h else { continue };
+                for (lhs, rhs) in [(a, b), (b, a)] {
+                    let MathExpr::Mod(inner, mod_e) = lhs else { continue };
+                    let MathExpr::Var(mv) = mod_e.as_ref() else { continue };
+                    if mv != m_var {
+                        continue;
+                    }
+                    let Some(rv) = eval_int(rhs) else { continue };
+                    if rv == 0 {
+                        match inner.as_ref() {
+                            MathExpr::Sub(u, w) => {
+                                if matches!(u.as_ref(), MathExpr::Var(xv) if xv == x_var) {
+                                    if let Some(c) = eval_int(w) { x_res = Some(c); }
+                                } else if matches!(w.as_ref(), MathExpr::Var(xv) if xv == x_var) {
+                                    if let Some(c) = eval_int(u) { x_res = Some(c); }
+                                }
+                            }
+                            MathExpr::Add(u, w) => {
+                                if matches!(u.as_ref(), MathExpr::Var(xv) if xv == x_var) {
+                                    if let Some(c) = eval_int(w) { x_res = Some(-c); }
+                                } else if matches!(w.as_ref(), MathExpr::Var(xv) if xv == x_var) {
+                                    if let Some(c) = eval_int(u) { x_res = Some(-c); }
+                                }
+                            }
+                            MathExpr::Var(xv) if xv == x_var => {
+                                x_res = Some(0);
+                            }
+                            _ => {}
+                        }
+                    } else if matches!(inner.as_ref(), MathExpr::Var(xv) if xv == x_var) {
+                        x_res = Some(rv);
+                    }
+                }
+            }
+            let Some(c_val) = x_res else { continue };
+            // Verify EVERY hyp mentioning `x_var` is strictly a polynomial-mod-`m_var` congruence!
+            let all_x_hyps_mod_poly = flat_hyps.iter().all(|h| {
+                let mut hv = Vec::new();
+                h.vars(&mut hv);
+                if !hv.iter().any(|v| v == x_var) {
+                    return true;
+                }
+                match h {
+                    MathPred::Eq(a, b) | MathPred::Ne(a, b) => {
+                        let check_side = |lhs: &MathExpr, rhs: &MathExpr| -> bool {
+                            let mut rv = Vec::new();
+                            rhs.vars(&mut rv);
+                            if rv.iter().any(|v| v == x_var) {
+                                return false;
+                            }
+                            if let MathExpr::Mod(inner, mod_e) = lhs {
+                                matches!(mod_e.as_ref(), MathExpr::Var(mv) if mv == m_var)
+                                    && expr_is_int_poly_in(inner, x_var, &empty)
+                            } else {
+                                false
+                            }
+                        };
+                        check_side(a, b) || check_side(b, a)
+                    }
+                    _ => false,
+                }
+            });
+            if !all_x_hyps_mod_poly {
+                continue;
+            }
+            let x_is_nat = var_doms.get(x_var) == Some(&VarDomain::Nat);
+            let mut sat_cases = 0usize;
+            let mut checked = 0usize;
+            let mut all_ok = true;
+            for mv in lo_v..=hi_v {
+                checked += 1;
+                let xv = if x_is_nat { c_val.rem_euclid(mv) } else { c_val };
+                let mut env = BTreeMap::new();
+                env.insert(m_var.clone(), BigRat::from_i64(mv));
+                env.insert(x_var.clone(), BigRat::from_i64(xv));
+                let mut hyps_ok = true;
+                for hh in &flat_hyps {
+                    match hh.eval_exact(&env) {
+                        Some(true) => {}
+                        Some(false) => {
+                            hyps_ok = false;
+                            break;
+                        }
+                        None => {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_ok {
+                    break;
+                }
+                if !hyps_ok {
+                    continue;
+                }
+                sat_cases += 1;
+                if conj.goal.eval_exact(&env) != Some(true) {
+                    all_ok = false;
+                    break;
+                }
+            }
+            if all_ok && sat_cases >= 1 {
+                return make_o6_receipt(
+                    conj,
+                    "O6m:DivisorEnum(BoundedModSubst)",
+                    checked,
+                    format!("m={lo_v}..={hi_v}, x_mod={c_val}, sat={sat_cases}"),
+                );
+            }
+        }
+    }
+
+    // Case C: Unit-fraction denominator integrality `rat_den(p/q + k/n) == 1` (`n > 0`, `n | |k|*q`)!
+    if all_vars.len() == 1 {
+        let vname = &all_vars[0];
+        if matches!(var_doms.get(vname), Some(VarDomain::Nat | VarDomain::Int)) {
+            let v_is_pos = flat_hyps.iter().any(|h| match h {
+                MathPred::Lt(a, MathExpr::Var(v)) | MathPred::Gt(MathExpr::Var(v), a) if v == vname => {
+                    eval_int(a).map(|c| c >= 0).unwrap_or(false)
+                }
+                MathPred::Le(a, MathExpr::Var(v)) | MathPred::Ge(MathExpr::Var(v), a) if v == vname => {
+                    eval_int(a).map(|c| c >= 1).unwrap_or(false)
+                }
+                _ => false,
+            });
+            if v_is_pos {
+                fn split_const_and_inv(
+                    e: &MathExpr,
+                    vname: &str,
+                    empty: &BTreeMap<String, BigRat>,
+                ) -> Option<(BigRat, BigRat)> {
+                    if let Some(c) = e.eval_exact(empty) {
+                        return Some((c, BigRat::zero()));
+                    }
+                    match e {
+                        MathExpr::Div(num, den) => {
+                            if matches!(den.as_ref(), MathExpr::Var(v) if v == vname) {
+                                let k = num.eval_exact(empty)?;
+                                Some((BigRat::zero(), k))
+                            } else {
+                                None
+                            }
+                        }
+                        MathExpr::Neg(a) => {
+                            let (c, k) = split_const_and_inv(a, vname, empty)?;
+                            Some((-c, -k))
+                        }
+                        MathExpr::Add(a, b) => {
+                            let (c1, k1) = split_const_and_inv(a, vname, empty)?;
+                            let (c2, k2) = split_const_and_inv(b, vname, empty)?;
+                            Some((c1 + c2, k1 + k2))
+                        }
+                        MathExpr::Sub(a, b) => {
+                            let (c1, k1) = split_const_and_inv(a, vname, empty)?;
+                            let (c2, k2) = split_const_and_inv(b, vname, empty)?;
+                            Some((c1 - c2, k1 - k2))
+                        }
+                        _ => None,
+                    }
+                }
+                for h in &flat_hyps {
+                    let MathPred::Eq(a, b) = h else { continue };
+                    let inner_opt = match (a, b) {
+                        (MathExpr::RatDen(inner), rhs) | (rhs, MathExpr::RatDen(inner))
+                            if eval_int(rhs) == Some(1) =>
+                        {
+                            Some(inner.as_ref())
+                        }
+                        _ => None,
+                    };
+                    let Some(inner) = inner_opt else { continue };
+                    let Some((c_rat, k_rat)) = split_const_and_inv(inner, vname, &empty) else {
+                        continue;
+                    };
+                    if k_rat.is_zero() {
+                        continue;
+                    }
+                    let Some(q) = c_rat.den().to_u64() else { continue };
+                    let Some(k_num) = k_rat.num().to_i64() else { continue };
+                    let bound = (k_num.abs() as i128).saturating_mul(q as i128);
+                    if bound < 1 || bound > 1_000_000 {
+                        continue;
+                    }
+                    let divs = pos_divisors(bound as i64);
+                    let mut sat_cases = 0usize;
+                    let mut checked = 0usize;
+                    let mut all_ok = true;
+                    for d in divs {
+                        checked += 1;
+                        let mut env = BTreeMap::new();
+                        env.insert(vname.clone(), BigRat::from_i64(d));
+                        let mut hyps_ok = true;
+                        for hh in &flat_hyps {
+                            match hh.eval_exact(&env) {
+                                Some(true) => {}
+                                Some(false) => {
+                                    hyps_ok = false;
+                                    break;
+                                }
+                                None => {
+                                    all_ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if !all_ok {
+                            break;
+                        }
+                        if !hyps_ok {
+                            continue;
+                        }
+                        sat_cases += 1;
+                        if conj.goal.eval_exact(&env) != Some(true) {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                    if all_ok && sat_cases >= 1 {
+                        return make_o6_receipt(
+                            conj,
+                            "O6m:DivisorEnum(UnitFracDen)",
+                            checked,
+                            format!("bound={bound}, checked={checked}, sat={sat_cases}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fail
 }

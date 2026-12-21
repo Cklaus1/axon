@@ -50,11 +50,12 @@ pub use oracle_cas::{
 };
 pub use oracle_falsify::{falsify_conjecture, FalsifyBudget, FalsifyOutcome};
 pub use oracle_number::{
-    clear_pos_denoms_ineq_target, iroot_exact_bigrat, prove_bounded_nat_decide,
-    prove_diophantine_mod_obstruction, prove_factored_poly_roots, prove_field_simp_or_linear_elim,
-    prove_log_algebraic, prove_mod_congruence_ring, prove_mod_order_divisibility,
-    prove_monotone_floor_sum, prove_periodic_mod_induction, prove_structural_nat_induction,
-    try_equality_subst_and_simplify, NumberProofResult,
+    clear_pos_denoms_ineq_target, eliminate_sqrt_subexprs, iroot_exact_bigrat,
+    prove_bounded_nat_decide, prove_diophantine_mod_obstruction, prove_divisor_enum,
+    prove_factored_poly_roots, prove_field_simp_or_linear_elim, prove_log_algebraic,
+    prove_mod_congruence_ring, prove_mod_order_divisibility, prove_monotone_floor_sum,
+    prove_periodic_mod_induction, prove_structural_nat_induction, try_equality_subst_and_simplify,
+    NumberProofResult,
 };
 pub use oracle_sat::{
     encode_pigeonhole, encode_ramsey_r33, encode_sbox4_differential, encode_sbox5_differential,
@@ -1339,6 +1340,202 @@ mod tests {
             description: "MiniF2F algebra_absapbon1pabsapbleqsumabsaon1pabsa".into(),
         };
         assert_eq!(sess.prove_conjecture(&abs3_ineq, &fb).verdict, SearchVerdict::Proved);
+    }
+
+    #[test]
+    fn wave18_ratpow_divisors_sqgb_sym3_sqrtineq() {
+        let mut sess = ProofSession::new(build_core_mathdb());
+        let fb = FalsifyBudget::default();
+
+        // 1. Exact rational power eval (`PowExpr::eval_exact` with `iroot_exact_bigrat`): `mathd_algebra_114`
+        let alg114 = Conjecture {
+            name: "mathd_algebra_114".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("a".into(), VarDomain::Real)],
+            hypotheses: vec![parse_pred("a == 8").unwrap()],
+            goal: parse_pred("(16 * (a ^ 2) ^ (1 / 3)) ^ (1 / 3) == 4").unwrap(),
+            description: "MiniF2F mathd_algebra_114".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&alg114, &fb).verdict, SearchVerdict::Proved);
+
+        // 2a. O6m Divisor Enumeration (product): `mathd_numbertheory_541`
+        let nt541 = Conjecture {
+            name: "mathd_numbertheory_541".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("m".into(), VarDomain::Nat), ("n".into(), VarDomain::Nat)],
+            hypotheses: vec![
+                parse_pred("1 < m").unwrap(),
+                parse_pred("1 < n").unwrap(),
+                parse_pred("m * n == 2005").unwrap(),
+            ],
+            goal: parse_pred("m + n == 406").unwrap(),
+            description: "MiniF2F mathd_numbertheory_541".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&nt541, &fb).verdict, SearchVerdict::Proved);
+
+        let nt541_bad = Conjecture {
+            name: "mathd_numbertheory_541_false".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("m".into(), VarDomain::Nat), ("n".into(), VarDomain::Nat)],
+            hypotheses: vec![
+                parse_pred("1 < m").unwrap(),
+                parse_pred("1 < n").unwrap(),
+                parse_pred("m * n == 2005").unwrap(),
+            ],
+            goal: parse_pred("m + n == 407").unwrap(),
+            description: "false sum".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&nt541_bad, &fb).verdict, SearchVerdict::Proved);
+
+        // Regression: mixed `Int * Nat == -6` MUST enumerate negative `a` with positive `b` (no false proof!)
+        let mixed_neg_prod_bad = Conjecture {
+            name: "mixed_int_nat_neg_prod_false".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("a".into(), VarDomain::Int), ("b".into(), VarDomain::Nat)],
+            hypotheses: vec![parse_pred("a * b == -6").unwrap()],
+            goal: parse_pred("a == -2").unwrap(),
+            description: "a=-1, b=6 is a counterexample".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&mixed_neg_prod_bad, &fb).verdict, SearchVerdict::Proved);
+
+        // 2b. O6m Divisor Enumeration (bounded mod subst): `mathd_numbertheory_780`
+        let nt780 = Conjecture {
+            name: "mathd_numbertheory_780".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("m".into(), VarDomain::Int), ("x".into(), VarDomain::Int)],
+            hypotheses: vec![
+                parse_pred("10 <= m").unwrap(),
+                parse_pred("m <= 99").unwrap(),
+                parse_pred("6 * x % m == 1").unwrap(),
+                parse_pred("(x - 6 ^ 2) % m == 0").unwrap(),
+            ],
+            goal: parse_pred("m == 43").unwrap(),
+            description: "MiniF2F mathd_numbertheory_780".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&nt780, &fb).verdict, SearchVerdict::Proved);
+
+        // 2c. O6m Divisor Enumeration (unit fraction denominator): `amc12b_2002_p4`
+        let amc_p4 = Conjecture {
+            name: "amc12b_2002_p4".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("n".into(), VarDomain::Nat)],
+            hypotheses: vec![
+                parse_pred("0 < n").unwrap(),
+                parse_pred("rat_den((1 / 2 + 1 / 3 + 1 / 7 + 1 / n)) == 1").unwrap(),
+            ],
+            goal: parse_pred("n == 42").unwrap(),
+            description: "MiniF2F amc12b_2002_p4".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&amc_p4, &fb).verdict, SearchVerdict::Proved);
+
+        // 3. Positive-both-sides `lhs^2 - rhs^2` Groebner closure: `amc12b_2002_p19`
+        let amc_p19 = Conjecture {
+            name: "amc12b_2002_p19".into(),
+            domain: "frontier_math".into(),
+            vars: vec![
+                ("a".into(), VarDomain::Real),
+                ("b".into(), VarDomain::Real),
+                ("c".into(), VarDomain::Real),
+            ],
+            hypotheses: vec![
+                parse_pred("0 < a").unwrap(),
+                parse_pred("0 < b").unwrap(),
+                parse_pred("0 < c").unwrap(),
+                parse_pred("a * (b + c) == 152").unwrap(),
+                parse_pred("b * (c + a) == 162").unwrap(),
+                parse_pred("c * (a + b) == 170").unwrap(),
+            ],
+            goal: parse_pred("a * b * c == 720").unwrap(),
+            description: "MiniF2F amc12b_2002_p19".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&amc_p19, &fb).verdict, SearchVerdict::Proved);
+
+        // Adversarial sign checks for `lhs^2 - rhs^2`: `-720` and unsigned `x^2 == 4 |- x == 2` MUST NOT prove!
+        let amc_p19_bad = Conjecture {
+            name: "amc12b_2002_p19_neg_false".into(),
+            domain: "frontier_math".into(),
+            vars: amc_p19.vars.clone(),
+            hypotheses: amc_p19.hypotheses.clone(),
+            goal: parse_pred("a * b * c == -720").unwrap(),
+            description: "false negative sign".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&amc_p19_bad, &fb).verdict, SearchVerdict::Proved);
+
+        let sq_unsigned_bad = Conjecture {
+            name: "sq_unsigned_false".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("x".into(), VarDomain::Real)],
+            hypotheses: vec![parse_pred("x ^ 2 == 4").unwrap()],
+            goal: parse_pred("x == 2").unwrap(),
+            description: "unsigned x^2=4 does not imply x=2".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&sq_unsigned_bad, &fb).verdict, SearchVerdict::Proved);
+
+        // 4a. Symmetric 3-var Putinar + strict hyp extraction: `algebra_9onxpypzleqsum2onxpy`
+        let sym3 = Conjecture {
+            name: "algebra_9onxpypzleqsum2onxpy".into(),
+            domain: "frontier_math".into(),
+            vars: vec![
+                ("x".into(), VarDomain::Real),
+                ("y".into(), VarDomain::Real),
+                ("z".into(), VarDomain::Real),
+            ],
+            hypotheses: vec![
+                parse_pred("0 < x").unwrap(),
+                parse_pred("0 < y").unwrap(),
+                parse_pred("0 < z").unwrap(),
+            ],
+            goal: parse_pred("9 / (x + y + z) <= 2 / (x + y) + 2 / (y + z) + 2 / (z + x)").unwrap(),
+            description: "MiniF2F algebra_9onxpypzleqsum2onxpy".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&sym3, &fb).verdict, SearchVerdict::Proved);
+
+        // 4b. Symbolic `sqrt` inequality elimination (AM-GM + monotonicity -> C2): `algebra_bleqa_apbon2msqrtableqambsqon8b`
+        let sqrt_ineq = Conjecture {
+            name: "algebra_bleqa_apbon2msqrtableqambsqon8b".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("a".into(), VarDomain::Real), ("b".into(), VarDomain::Real)],
+            hypotheses: vec![
+                parse_pred("0 < a").unwrap(),
+                parse_pred("0 < b").unwrap(),
+                parse_pred("b <= a").unwrap(),
+            ],
+            goal: parse_pred("(a + b) / 2 - sqrt(a * b) <= (a - b) ^ 2 / (8 * b)").unwrap(),
+            description: "MiniF2F algebra_bleqa_apbon2msqrtableqambsqon8b".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&sqrt_ineq, &fb).verdict, SearchVerdict::Proved);
+
+        // Adversarial: without `b <= a`, `(a + b)/2 - sqrt(a*b) <= (a - b)^2 / (8*b)` is FALSE (e.g. a=1, b=16)!
+        let sqrt_ineq_bad = Conjecture {
+            name: "sqrt_ineq_no_order_false".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("a".into(), VarDomain::Real), ("b".into(), VarDomain::Real)],
+            hypotheses: vec![parse_pred("0 < a").unwrap(), parse_pred("0 < b").unwrap()],
+            goal: parse_pred("(a + b) / 2 - sqrt(a * b) <= (a - b) ^ 2 / (8 * b)").unwrap(),
+            description: "missing b <= a".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&sqrt_ineq_bad, &fb).verdict, SearchVerdict::Proved);
+
+        // 5. Full `mathd_algebra_288` (nested sqrt + abs split + strict `<` vacuity rejection)!
+        let alg288 = Conjecture {
+            name: "mathd_algebra_288".into(),
+            domain: "frontier_math".into(),
+            vars: vec![
+                ("x".into(), VarDomain::Real),
+                ("y".into(), VarDomain::Real),
+                ("n".into(), VarDomain::NonNegReal),
+            ],
+            hypotheses: vec![
+                parse_pred("x < 0").unwrap(),
+                parse_pred("y < 0").unwrap(),
+                parse_pred("abs(y) == 6").unwrap(),
+                parse_pred("sqrt(((x - 8) ^ 2 + (y - 3) ^ 2)) == 15").unwrap(),
+                parse_pred("sqrt((x ^ 2 + y ^ 2)) == sqrt(n)").unwrap(),
+            ],
+            goal: parse_pred("n == 52").unwrap(),
+            description: "MiniF2F mathd_algebra_288".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&alg288, &fb).verdict, SearchVerdict::Proved);
     }
 
     #[test]

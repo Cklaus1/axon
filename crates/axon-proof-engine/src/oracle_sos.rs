@@ -434,6 +434,13 @@ pub fn prove_sos_or_farkas(target: &Poly, hyps: &[Poly]) -> SosProofResult {
                 }
             }
         }
+        let mut dedup_hyps: Vec<Poly> = Vec::with_capacity(aug_hyps.len());
+        for h in aug_hyps {
+            if !h.is_zero() && !dedup_hyps.contains(&h) {
+                dedup_hyps.push(h);
+            }
+        }
+        let aug_hyps = dedup_hyps;
         if let Some((weights, const_rem)) = solve_exact_farkas(target, &aug_hyps) {
             let cert = SosFarkasCert {
                 target: target.clone(),
@@ -582,7 +589,7 @@ fn solve_exact_farkas_simplex(target: &Poly, hyps: &[Poly]) -> Option<(Vec<BigRa
     let mon_list: Vec<Monomial> = mons.into_iter().collect();
     let m = mon_list.len(); // number of equality constraints
     let n_orig = hyps.len() + 1; // w_0..w_{k-1} plus slack c0 >= 0 on Monomial::one()
-    if m == 0 || m > 64 || n_orig > 72 {
+    if m == 0 || m > 64 || n_orig > 96 {
         return None;
     }
     let total_vars = n_orig + m; // original vars + m artificial vars
@@ -626,7 +633,7 @@ fn solve_exact_farkas_simplex(target: &Poly, hyps: &[Poly]) -> Option<(Vec<BigRa
         tab[m][total_vars] = tab[m][total_vars].clone() - tab[r][total_vars].clone();
     }
 
-    let max_pivots = 96;
+    let max_pivots = 160;
     for _ in 0..max_pivots {
         // Bland's rule: pick smallest column index with strictly negative reduced cost `tab[m][j] < 0`
         let entering = (0..total_vars).find(|&j| tab[m][j].is_neg());

@@ -202,6 +202,42 @@ def _has_unparseable_fn_app(s: str) -> bool:
     return False
 
 
+def _rewrite_unicode_sqrt(s: str) -> str:
+    """Rewrite `√(...)` with arbitrary nested parentheses and `√ident` into `sqrt(...)`."""
+    out: list[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if s[i] == "√":
+            j = i + 1
+            while j < n and s[j] == " ":
+                j += 1
+            if j < n and s[j] == "(":
+                depth = 0
+                k = j
+                while k < n:
+                    if s[k] == "(":
+                        depth += 1
+                    elif s[k] == ")":
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    k += 1
+                if k < n and depth == 0:
+                    inner = _rewrite_unicode_sqrt(s[j : k + 1])
+                    out.append(f"sqrt({inner})")
+                    i = k + 1
+                    continue
+            m = re.match(r"[A-Za-z0-9_]+", s[j:])
+            if m:
+                out.append(f"sqrt({m.group(0)})")
+                i = j + m.end()
+                continue
+        out.append(s[i])
+        i += 1
+    return "".join(out)
+
+
 def _rewrite_abs_bars(s: str) -> str:
     # Convert non-nested `|expr|` (not `||`) to `abs(expr)` cleanly
     prev = None
@@ -254,8 +290,8 @@ def _normalize_pred(raw: str) -> str | None:
     s = re.sub(r"(\([^()]+\)|[A-Za-z0-9_]+)\.den\b", r"rat_den(\1)", s)
     # Rewrite `x⁻¹` -> `(1 / (x))`
     s = re.sub(r"(\([^()]+\)|[A-Za-z0-9_]+)⁻¹", r"(1 / (\1))", s)
-    # Rewrite `√expr` -> `sqrt(expr)`
-    s = re.sub(r"√(\([^()]+\)|[A-Za-z0-9_]+)", r"sqrt(\1)", s)
+    # Rewrite `√expr` -> `sqrt(expr)` (balanced parens so nested `√((x - 8)^2 + (y - 3)^2)` works!)
+    s = _rewrite_unicode_sqrt(s)
     # Rewrite `Real.logb A B` -> `(ln(B) / ln(A))`
     s = re.sub(
         r"\bReal\.logb\s+(\([^()]+\)|[A-Za-z0-9_]+)\s+(\([^()]+\)|[A-Za-z0-9_]+)",
@@ -679,6 +715,16 @@ def run_held_out_eval(
 ) -> dict[str, Any]:
     _guard_not_frozen(out_path)
     t0 = time.perf_counter()
+    # Verify balanced nested-paren unicode sqrt parsing (`mathd_algebra_288`)
+    nested_sq = parse_goal_state_to_batch_item(
+        "nested_sqrt_test",
+        "x y : ℝ\nh₀ : √((x - 8) ^ 2 + (y - 3) ^ 2) = 15\n⊢ x = 0",
+        "minif2f_self_test",
+    )
+    assert nested_sq is not None and nested_sq["hypotheses"] == [
+        "sqrt(((x - 8) ^ 2 + (y - 3) ^ 2)) = 15"
+    ], f"nested sqrt parse failed: {nested_sq}"
+
     bin_path = find_axon_proof_bin()
     neural_cache: dict[str, Any] = {}
     if neural_cache_path.exists():
@@ -754,6 +800,16 @@ def self_test() -> int:
         ("closed_form_fn", "f : ℝ → ℝ\nh₀ : ∀ (x : ℝ), f x = 5 * x + 4\n⊢ f 1 = 9"),
         ("parity_fn", "f : ℤ → ℤ\nh₀ : ∀ (n : ℤ), Odd n → f n = n ^ 2\nh₁ : ∀ (n : ℤ), Even n → f n = n ^ 2 - 4 * n - 1\n⊢ f 4 = -1"),
     ]
+    # Verify balanced nested-paren unicode sqrt parsing (`mathd_algebra_288`)
+    nested_sq = parse_goal_state_to_batch_item(
+        "nested_sqrt_test",
+        "x y : ℝ\nh₀ : √((x - 8) ^ 2 + (y - 3) ^ 2) = 15\n⊢ x = 0",
+        "minif2f_self_test",
+    )
+    assert nested_sq is not None and nested_sq["hypotheses"] == [
+        "sqrt(((x - 8) ^ 2 + (y - 3) ^ 2)) = 15"
+    ], f"nested sqrt parse failed: {nested_sq}"
+
     bin_path = find_axon_proof_bin()
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)

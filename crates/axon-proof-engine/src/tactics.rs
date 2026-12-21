@@ -7,10 +7,11 @@ use crate::ast_math::{Conjecture, MathExpr, MathPred, VarDomain};
 use crate::oracle_analysis::prove_interval_inequality;
 use crate::oracle_cas::{prove_poly_ideal, prove_poly_ideal_groebner};
 use crate::oracle_number::{
-    clear_pos_denoms_ineq_target, prove_bounded_nat_decide, prove_diophantine_mod_obstruction,
-    prove_factored_poly_roots, prove_field_simp_or_linear_elim, prove_log_algebraic,
-    prove_mod_congruence_ring, prove_mod_order_divisibility, prove_monotone_floor_sum,
-    prove_periodic_mod_induction, prove_structural_nat_induction, try_equality_subst_and_simplify,
+    clear_pos_denoms_ineq_target, eliminate_sqrt_subexprs, prove_bounded_nat_decide,
+    prove_diophantine_mod_obstruction, prove_divisor_enum, prove_factored_poly_roots,
+    prove_field_simp_or_linear_elim, prove_log_algebraic, prove_mod_congruence_ring,
+    prove_mod_order_divisibility, prove_monotone_floor_sum, prove_periodic_mod_induction,
+    prove_structural_nat_induction, try_equality_subst_and_simplify,
 };
 use crate::oracle_sat::{solve_cnf_certified, SatOutcome};
 use crate::oracle_sos::prove_sos_or_farkas;
@@ -132,22 +133,35 @@ fn collect_nonneg_hyps(conj: &Conjecture, var_idx: &BTreeMap<String, u16>) -> Ve
             }
         }
     }
-    // Explicit inequality hypotheses (`a <= b` -> `b - a >= 0`, `a >= b` -> `a - b >= 0`)
-    // and equality hypotheses (`a = b` -> `a - b >= 0` and `b - a >= 0`)
-    for h in &conj.hypotheses {
+    // Explicit inequality hypotheses (`a <= b` / `a < b` -> `b - a >= 0`, `a >= b` / `a > b` -> `a - b >= 0`),
+    // conjunctions (`And`), and equality hypotheses (`a = b` -> `a - b >= 0` and `b - a >= 0`).
+    fn push_nonneg_hyp(h: &MathPred, var_idx: &BTreeMap<String, u16>, out: &mut Vec<Poly>) {
         match h {
+            MathPred::And(a, b) => {
+                push_nonneg_hyp(a, var_idx, out);
+                push_nonneg_hyp(b, var_idx, out);
+            }
             MathPred::Eq(a, b) => {
                 if let (Some(pa), Some(pb)) = (a.to_poly(var_idx), b.to_poly(var_idx)) {
                     out.push(pa.sub(&pb));
                     out.push(pb.sub(&pa));
                 }
             }
-            _ => {
-                if let Some(p) = h.to_nonneg_poly(var_idx) {
-                    out.push(p);
+            MathPred::Ge(a, b) | MathPred::Gt(a, b) => {
+                if let (Some(pa), Some(pb)) = (a.to_poly(var_idx), b.to_poly(var_idx)) {
+                    out.push(pa.sub(&pb));
                 }
             }
+            MathPred::Le(a, b) | MathPred::Lt(a, b) => {
+                if let (Some(pa), Some(pb)) = (a.to_poly(var_idx), b.to_poly(var_idx)) {
+                    out.push(pb.sub(&pa));
+                }
+            }
+            _ => {}
         }
+    }
+    for h in &conj.hypotheses {
+        push_nonneg_hyp(h, var_idx, &mut out);
     }
     out
 }
@@ -484,6 +498,17 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
                         fix_hints: vec![],
                     };
                 }
+                let de = prove_divisor_enum(conj);
+                if de.proved {
+                    return TacticOutcome {
+                        proved: true,
+                        tactic_used: TacticKind::Omega,
+                        lean4_tactic_script: "by omega -- O6m exact integer divisor enumeration".into(),
+                        cert_receipt: de.receipt,
+                        detail: format!("verified by {} ({})", de.method, de.witness.unwrap_or_default()),
+                        fix_hints: vec![],
+                    };
+                }
             }
             if let Some(target) = conj
                 .goal
@@ -506,6 +531,29 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
                         detail: format!("verified by Layer-0 C2 ({})", sos.method),
                         fix_hints: vec![],
                     };
+                }
+            }
+            // Symbolic-`sqrt` inequality elimination -> Layer-0 C2 SOS/Farkas (`sqrt(a*b)` -> AM-GM & monotonicity)!
+            let conj_sq = eliminate_sqrt_subexprs(conj);
+            if conj_sq.vars.len() > conj.vars.len() {
+                let var_idx_sq = build_var_map(&conj_sq);
+                if let Some(target_sq) = conj_sq
+                    .goal
+                    .to_nonneg_poly(&var_idx_sq)
+                    .or_else(|| clear_pos_denoms_ineq_target(&conj_sq, &var_idx_sq))
+                {
+                    let hyps_sq = collect_nonneg_hyps(&conj_sq, &var_idx_sq);
+                    let sos_sq = prove_sos_or_farkas(&target_sq, &hyps_sq);
+                    if sos_sq.proved {
+                        return TacticOutcome {
+                            proved: true,
+                            tactic_used: tactic,
+                            lean4_tactic_script: "by nlinarith [Real.sq_sqrt]".into(),
+                            cert_receipt: sos_sq.receipt,
+                            detail: format!("verified by SqrtElim -> Layer-0 C2 ({})", sos_sq.method),
+                            fix_hints: vec![],
+                        };
+                    }
                 }
             }
             // O5 Real Analysis Certified Outward-Rounded Interval Arithmetic (on `Nlinarith`)!
@@ -551,6 +599,17 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
                         lean4_tactic_script: "by nlinarith -- O6l exact rational-root factoring".into(),
                         cert_receipt: fpr.receipt,
                         detail: format!("verified by {} ({})", fpr.method, fpr.witness.unwrap_or_default()),
+                        fix_hints: vec![],
+                    };
+                }
+                let de = prove_divisor_enum(conj);
+                if de.proved {
+                    return TacticOutcome {
+                        proved: true,
+                        tactic_used: TacticKind::Omega,
+                        lean4_tactic_script: "by omega -- O6m exact integer divisor enumeration".into(),
+                        cert_receipt: de.receipt,
+                        detail: format!("verified by {} ({})", de.method, de.witness.unwrap_or_default()),
                         fix_hints: vec![],
                     };
                 }
@@ -635,6 +694,17 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
                     fix_hints: vec![],
                 };
             }
+            let de = prove_divisor_enum(conj);
+            if de.proved {
+                return TacticOutcome {
+                    proved: true,
+                    tactic_used: TacticKind::FieldSimp,
+                    lean4_tactic_script: "by omega -- O6m exact integer divisor enumeration".into(),
+                    cert_receipt: de.receipt,
+                    detail: format!("verified by {} ({})", de.method, de.witness.unwrap_or_default()),
+                    fix_hints: vec![],
+                };
+            }
             if let Some(target) = clear_pos_denoms_ineq_target(conj, &var_idx) {
                 let hyps = collect_nonneg_hyps(conj, &var_idx);
                 let sos = prove_sos_or_farkas(&target, &hyps);
@@ -647,6 +717,26 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
                         detail: format!("verified by T12:FieldSimpIneq -> Layer-0 C2 ({})", sos.method),
                         fix_hints: vec![],
                     };
+                }
+            }
+            let conj_sq = eliminate_sqrt_subexprs(conj);
+            if conj_sq.vars.len() > conj.vars.len() {
+                let var_idx_sq = build_var_map(&conj_sq);
+                if let Some(target_sq) = clear_pos_denoms_ineq_target(&conj_sq, &var_idx_sq)
+                    .or_else(|| conj_sq.goal.to_nonneg_poly(&var_idx_sq))
+                {
+                    let hyps_sq = collect_nonneg_hyps(&conj_sq, &var_idx_sq);
+                    let sos_sq = prove_sos_or_farkas(&target_sq, &hyps_sq);
+                    if sos_sq.proved {
+                        return TacticOutcome {
+                            proved: true,
+                            tactic_used: TacticKind::FieldSimp,
+                            lean4_tactic_script: "by field_simp; nlinarith [Real.sq_sqrt]".into(),
+                            cert_receipt: sos_sq.receipt,
+                            detail: format!("verified by T12:FieldSimpSqrtIneq -> Layer-0 C2 ({})", sos_sq.method),
+                            fix_hints: vec![],
+                        };
+                    }
                 }
             }
             TacticOutcome {

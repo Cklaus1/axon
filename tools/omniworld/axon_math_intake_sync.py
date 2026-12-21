@@ -160,7 +160,7 @@ def extract_lean_theorems_from_source(
 ) -> list[dict[str, Any]]:
     """Deterministically extract Lean 4 `theorem`/`lemma` declarations directly into Axon AST items (zero LLM error)."""
     header_re = re.compile(r"\b(?:theorem|lemma)\s+([A-Za-z0-9_'.]+)\b")
-    binder_re = re.compile(r"\(([^():]+):\s*([^()]+)\)")
+    binder_re = re.compile(r"[\(\{]([^(){}:]+):\s*([^(){}]+)[\)\}]")
     items: list[dict[str, Any]] = []
     for m in header_re.finditer(lean_src):
         if len(items) >= max_items:
@@ -197,7 +197,7 @@ def extract_lean_theorems_from_source(
         bad_binder = False
         for bm in binder_re.finditer(binders_raw):
             lhs, rhs = bm.group(1).strip(), bm.group(2).strip()
-            if rhs in ("ℝ", "Real"):
+            if rhs in ("ℝ", "Real", "ℚ", "Rat"):
                 for v in lhs.split():
                     if v.isidentifier():
                         vars_out.append([v, "real"])
@@ -745,13 +745,18 @@ def self_test() -> int:
     parsed = parse_arxiv_atom_xml(sample_xml)
     assert len(parsed) == 1 and "deepmind" in parsed[0]["lab_tags"] and "anthropic" in parsed[0]["lab_tags"]
 
-    # Verify deterministic Lean 4 theorem extraction from DeepMind formal-conjectures `.lean` source!
+    # Verify deterministic Lean 4 theorem extraction from DeepMind formal-conjectures `.lean` source
+    # (both explicit `(...)` and implicit `{...}` binders, ignoring `[...]` typeclass brackets)!
     sample_lean = """
     theorem erdos_sample_ineq (x y : ℝ) (hx : 0 ≤ x) (hy : 0 ≤ y) : (x + y) ^ 2 ≥ 4 * x * y := by
       sorry
+    theorem deepmind_implicit_sq {x : ℝ} [Nonempty ℝ] (hx : 0 ≤ x) : x ^ 2 ≥ 0 := by
+      sorry
     """
     lean_items = extract_lean_theorems_from_source(sample_lean, "google-deepmind/formal-conjectures", "Erdos/Sample.lean")
-    assert len(lean_items) == 1 and lean_items[0]["name"].endswith("erdos_sample_ineq"), lean_items
+    assert len(lean_items) == 2, lean_items
+    assert lean_items[0]["name"].endswith("erdos_sample_ineq"), lean_items
+    assert lean_items[1]["name"].endswith("deepmind_implicit_sq") and lean_items[1]["vars"] == [["x", "real"]], lean_items
 
     def mock_autoformalize(_paper: dict[str, Any]) -> tuple[list[dict[str, Any]], str]:
         return [

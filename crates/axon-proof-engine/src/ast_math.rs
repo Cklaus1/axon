@@ -464,26 +464,46 @@ impl MathExpr {
             }
             MathExpr::PowExpr(a, b) => {
                 let vb = b.eval_exact(env)?;
-                if vb.den().to_u64() != Some(1) {
-                    return None;
-                }
-                let e = vb.num().to_i64()?;
-                if !(0..=256).contains(&e) {
-                    return None;
-                }
-                let mut base = a.eval_exact(env)?;
-                let mut acc = BigRat::one();
-                let mut exp = e as u64;
-                while exp > 0 {
-                    if (exp & 1) == 1 {
-                        acc = acc * base.clone();
+                let q = vb.den().to_u64()?;
+                let p = vb.num().to_i64()?;
+                if q == 1 {
+                    if !(0..=256).contains(&p) {
+                        return None;
                     }
-                    exp >>= 1;
-                    if exp > 0 {
-                        base = base.clone() * base;
+                    let mut base = a.eval_exact(env)?;
+                    let mut acc = BigRat::one();
+                    let mut exp = p as u64;
+                    while exp > 0 {
+                        if (exp & 1) == 1 {
+                            acc = acc * base.clone();
+                        }
+                        exp >>= 1;
+                        if exp > 0 {
+                            base = base.clone() * base;
+                        }
                     }
+                    Some(acc)
+                } else if (2..=8).contains(&q) && (0..=32).contains(&p) {
+                    let base = a.eval_exact(env)?;
+                    if base.is_neg() {
+                        return None;
+                    }
+                    let mut root = crate::oracle_number::iroot_exact_bigrat(&base, q as u32)?;
+                    let mut acc = BigRat::one();
+                    let mut exp = p as u64;
+                    while exp > 0 {
+                        if (exp & 1) == 1 {
+                            acc = acc * root.clone();
+                        }
+                        exp >>= 1;
+                        if exp > 0 {
+                            root = root.clone() * root;
+                        }
+                    }
+                    Some(acc)
+                } else {
+                    None
                 }
-                Some(acc)
             }
             MathExpr::Gcd(a, b) => {
                 let va = a.eval_exact(env)?;
