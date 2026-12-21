@@ -17,6 +17,7 @@ import json
 import math
 import os
 import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -77,6 +78,98 @@ class ArchEvolvePRMVerifier(nn.Module):
         h = self.block(self.in_proj(x))
         temp = torch.exp(self.log_temp).clamp(0.25, 4.0)
         return self.head(h).squeeze(-1) / temp
+
+
+_PRM_CACHE: dict[str, tuple[ArchEvolvePRMVerifier, dict[str, Any]]] = {}
+_PRM_CACHE_LOCK = threading.Lock()
+
+
+def _load_calibrated_prm(
+    checkpoint_path: Path = DEFAULT_OUT_PT,
+) -> tuple[ArchEvolvePRMVerifier, dict[str, Any]] | None:
+    """Load a saved ArchEvolvePRMVerifier checkpoint onto CPU in eval() mode.
+
+    Fail-soft: returns None if the checkpoint is missing or corrupt.
+    Results are cached (thread-safely) by resolved path.
+    """
+    try:
+        key = str(Path(checkpoint_path).expanduser().resolve())
+    except Exception:
+        return None
+    with _PRM_CACHE_LOCK:
+        cached = _PRM_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        if not Path(checkpoint_path).is_file():
+            return None
+        ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        if not isinstance(ckpt, dict) or "state_dict" not in ckpt:
+            return None
+        model = ArchEvolvePRMVerifier(
+            in_dim=int(ckpt.get("in_dim", 6)),
+            d_model=int(ckpt.get("d_model", 32)),
+        )
+        model.load_state_dict(ckpt["state_dict"])
+        model.eval()
+        meta = {k: v for k, v in ckpt.items() if k != "state_dict"}
+        result = (model, meta)
+    except Exception:
+        return None
+    with _PRM_CACHE_LOCK:
+        _PRM_CACHE[key] = result
+    return result
+
+
+def score_candidate_diff_calibrated(
+    diff_text: str,
+    *,
+    static_ok: bool = True,
+    verify_ok: bool = False,
+    base_prob: float = 0.5,
+    checkpoint_path: Path = DEFAULT_OUT_PT,
+) -> dict[str, Any]:
+    """Score a candidate diff with the calibrated PRM, fail-soft to base_prob."""
+    try:
+        base_prob_f = float(base_prob)
+    except Exception:
+        base_prob_f = 0.5
+    clamped_base = max(0.0, min(1.0, base_prob_f))
+    diff_bytes = len((diff_text or "").encode("utf-8"))
+    large_diff = diff_bytes > 16384
+    loaded = _load_calibrated_prm(checkpoint_path)
+    if loaded is None:
+        return {"available": False, "prob": round(clamped_base, 4)}
+    model, meta = loaded
+    try:
+        seq_len = int(meta.get("seq_len", 8))
+    except Exception:
+        seq_len = 8
+    if seq_len <= 0:
+        seq_len = 8
+    features = [
+        1.0 if static_ok else 0.0,
+        1.0 if verify_ok else 0.0,
+        1.0 if base_prob_f >= 0.5 else 0.0,
+        clamped_base,
+        math.log1p(max(0.0, float(diff_bytes))) / 10.0,
+        1.0 if large_diff else 0.0,
+    ]
+    try:
+        window = torch.tensor([features] * seq_len, dtype=torch.float32).unsqueeze(0)
+        with torch.no_grad():
+            logits = model(window)
+        prob = float(torch.sigmoid(logits[0, -1]).item())
+    except Exception:
+        return {"available": False, "prob": round(clamped_base, 4)}
+    prob = max(0.0, min(1.0, prob))
+    return {
+        "available": True,
+        "prob": round(prob, 4),
+        "val_auc": float(meta.get("val_auc", 0.0)),
+        "val_ece": float(meta.get("val_ece", 0.0)),
+        "temperature": float(meta.get("temperature", 1.0)),
+    }
 
 
 def extract_review_features(row: dict[str, Any]) -> list[float]:
@@ -279,7 +372,21 @@ def run_self_test() -> dict[str, Any]:
             hist, Path(td) / "prm.pt", Path(td) / "prm.json", epochs=40, seq_len=6, seed=11
         )
         assert rep["ok"] and rep["val_auc"] >= 0.95 and rep["val_ece"] <= 0.15, rep
-    return {"ok": True, "schema": f"{SCHEMA}.selftest", "causal_leak": leak, "val_auc": rep["val_auc"], "val_ece": rep["val_ece"], "wrong_acc": 0}
+        ckpt = Path(td) / "prm.pt"
+        good = score_candidate_diff_calibrated(
+            "diff --git a/x.py b/x.py\n+ok = True\n",
+            static_ok=True, verify_ok=True, base_prob=0.8, checkpoint_path=ckpt,
+        )
+        bad = score_candidate_diff_calibrated(
+            "x" * 20000,
+            static_ok=True, verify_ok=False, base_prob=0.2, checkpoint_path=ckpt,
+        )
+        assert good["available"] is True and bad["available"] is True, (good, bad)
+        assert 0.0 <= good["prob"] <= 1.0 and 0.0 <= bad["prob"] <= 1.0, (good, bad)
+        assert good["prob"] > bad["prob"], (good, bad)
+        missing = score_candidate_diff_calibrated("x", checkpoint_path=Path(td) / "nope.pt")
+        assert missing == {"available": False, "prob": 0.5}, missing
+    return {"ok": True, "schema": f"{SCHEMA}.selftest", "causal_leak": leak, "val_auc": rep["val_auc"], "val_ece": rep["val_ece"], "wrong_acc": 0, "good": good, "bad": bad}
 
 
 def main() -> int:

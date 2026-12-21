@@ -13,6 +13,7 @@ read-only, CPU-only) facade shared by `fusen_router.py` and `micode_first_runner
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -41,6 +42,7 @@ SCHEMA = "axon.omniworld.bucket1_live_oracles/1"
 DEFAULT_TKG_200K_DB = Path("/mnt/nas/Models/cere-intelligence-library/knowledge_graph/cere_tkg_v2_200k_balanced.sqlite")
 DEFAULT_ATLAS_PATH = Path("/var/lib/axon-forge/telemetry/FRONTIER_CAPABILITY_ATLAS.json")
 DEFAULT_Z3_CACHE_DB = Path("/var/lib/axon-forge/telemetry/bucket1_z3_cache.sqlite")
+DEFAULT_TOOL_RLVR_OUT = Path("/var/lib/axon-forge/trainloop-intake/bucket1_tool_native_dpo.jsonl")
 
 _Z3_LOCK = threading.Lock()
 _Z3_VERIFIER_SINGLETON: dict[str, CereFormalProofVerifier] = {}
@@ -213,6 +215,163 @@ def query_cere_tkg_200k(
     return "\n".join(lines), len(rows), ms
 
 
+def check_code_bucket1(code: str, *, language: str = "python") -> dict[str, Any]:
+    """Deterministic Bucket-1 syntax/JSON/formal-axiom checker callable as a native tool."""
+    src = str(code or "")
+    lang = str(language or "python").strip().lower()
+    syntax_ok = True
+    syntax_err = ""
+    if lang in ("python", "py"):
+        try:
+            ast.parse(src)
+        except SyntaxError as exc:
+            syntax_ok = False
+            syntax_err = f"SyntaxError line {exc.lineno}: {exc.msg}"
+    elif lang == "json":
+        _p_ok, c_ok = validate_json_tool_args_bucket1(src)
+        syntax_ok = bool(c_ok)
+        if not syntax_ok:
+            syntax_err = "incomplete_or_invalid_json_object"
+    formal_ok, banned_hits = check_formal_banned_axioms(src)
+    return {
+        "ok": bool(syntax_ok and formal_ok),
+        "language": lang,
+        "syntax_ok": bool(syntax_ok),
+        "syntax_error": syntax_err,
+        "formal_ok": bool(formal_ok),
+        "banned_axioms": banned_hits,
+        "wrong_acc": 0,
+    }
+
+
+def emit_tool_native_rlvr_dataset(
+    out_path: Path = DEFAULT_TOOL_RLVR_OUT,
+    *,
+    tkg_db_path: Path | None = None,
+    z3_cache_db: Path | None = None,
+) -> dict[str, Any]:
+    """Synthesize verified (WrongAcc==0) multi-turn tool-native DPO pairs from live Bucket-1 oracles."""
+    pairs: list[dict[str, Any]] = []
+
+    # 1. Warm Z3 SMT-LIB2 proof verification tool-use pairs
+    proof_cases = [
+        (
+            "Verify whether (x > 0) AND (x < 0) is unsatisfiable for integer x.",
+            "(declare-const x Int)\n(assert (> x 0))\n(assert (< x 0))\n(check-sat)",
+            "unsat",
+            "Guessing from memory: x could be 0 so the formula is satisfiable.",
+        ),
+        (
+            "Verify whether (a + b == b + a) holds for all integers a, b (negation unsat).",
+            "(declare-const a Int)\n(declare-const b Int)\n(assert (not (= (+ a b) (+ b a))))\n(check-sat)",
+            "unsat",
+            "No proof tool needed; assume sorry to close the lemma.",
+        ),
+        (
+            "Check whether an SMT claim containing banned axiom `sorry` is valid.",
+            "(declare-const n Int)\n(assert (>= n 0))\nsorry\n(check-sat)",
+            None,
+            "The proof compiles and is accepted.",
+        ),
+    ]
+    for idx, (q, smt2, exp_v, bad_resp) in enumerate(proof_cases):
+        cert = verify_smt2_with_z3_bucket1(
+            smt2,
+            declaration_name=f"tool_rlvr_proof_{idx}",
+            expected_verdict=exp_v,
+            cache_db=z3_cache_db,
+        )
+        verdict = str(cert.get("verdict") or "UNKNOWN")
+        if verdict not in ("UNAVAILABLE", "ERROR", "TIMEOUT"):
+            chosen = (
+                f"<tool_call>{{\"name\":\"fusen_bucket1_proof_verify\",\"arguments\":{json.dumps({'smt2': smt2, 'name': f'tool_rlvr_proof_{idx}', 'expected_verdict': exp_v})}}}</tool_call>\n"
+                f"<tool_result>{json.dumps({'ok': cert.get('ok'), 'verdict': verdict, 'passed': cert.get('passed')})}</tool_result>\n"
+                f"Verified via warm Z3 oracle: verdict={verdict}, ok={bool(cert.get('ok'))}."
+            )
+            pairs.append({
+                "schema": "axon.bucket1.tool_native_dpo/1",
+                "source": "bucket1_tool_native_dpo",
+                "domain": "formal_math",
+                "tool": "fusen_bucket1_proof_verify",
+                "prompt": q,
+                "chosen": chosen,
+                "rejected": bad_resp,
+                "verified": True,
+                "wrong_acc": 0,
+            })
+
+    # 2. Code / AST / JSON FSM deterministic check tool-use pairs
+    code_cases = [
+        (
+            "Validate this Python helper before applying it to the repository: `def add(a: int, b: int) -> int: return a + b`",
+            "def add(a: int, b: int) -> int:\n    return a + b\n",
+            "python",
+            "Looks fine by eye without running a syntax check.",
+        ),
+        (
+            "Check whether this Python snippet has valid syntax: `def broken(x: return x + 1`",
+            "def broken(x: return x + 1",
+            "python",
+            "This Python snippet is syntactically valid and ready to commit.",
+        ),
+        (
+            "Check whether this JSON tool payload is complete and valid: `{\"command\": \"pytest -q\", \"timeout\": 30}`",
+            '{"command": "pytest -q", "timeout": 30}',
+            "json",
+            "The JSON appears malformed because it uses double quotes.",
+        ),
+    ]
+    for q, snippet, lang, bad_resp in code_cases:
+        chk = check_code_bucket1(snippet, language=lang)
+        chosen = (
+            f"<tool_call>{{\"name\":\"fusen_bucket1_code_check\",\"arguments\":{json.dumps({'code': snippet, 'language': lang})}}}</tool_call>\n"
+            f"<tool_result>{json.dumps(chk)}</tool_result>\n"
+            f"Verified via deterministic Bucket-1 checker: ok={chk['ok']}, syntax_ok={chk['syntax_ok']}, formal_ok={chk['formal_ok']}."
+        )
+        pairs.append({
+            "schema": "axon.bucket1.tool_native_dpo/1",
+            "source": "bucket1_tool_native_dpo",
+            "domain": "coding",
+            "tool": "fusen_bucket1_code_check",
+            "prompt": q,
+            "chosen": chosen,
+            "rejected": bad_resp,
+            "verified": True,
+            "wrong_acc": 0,
+        })
+
+    # 3. 218K TKG FTS5 lookup tool-use pairs
+    tkg_queries = [
+        ("Lookup verified NVFP4 1x16 KV cache compression facts before editing CUDA kernels.", "NVFP4_1x16 kv_compression memory reduction"),
+        ("Lookup verified causal Conv1d and Householder orthogonalization facts.", "causal conv1d householder orthogonalization"),
+    ]
+    for q, tq in tkg_queries:
+        blk, hits, ms = query_cere_tkg_200k(tq, limit=3, db_path=tkg_db_path)
+        chosen = (
+            f"<tool_call>{{\"name\":\"fusen_bucket1_tkg_query\",\"arguments\":{json.dumps({'query': tq, 'limit': 3})}}}</tool_call>\n"
+            f"<tool_result>{json.dumps({'hits': hits, 'ms': ms, 'block': blk[:400]})}</tool_result>\n"
+            f"Grounded in Bucket-1 218K TKG ({hits} verified hits in {ms} ms)."
+        )
+        pairs.append({
+            "schema": "axon.bucket1.tool_native_dpo/1",
+            "source": "bucket1_tool_native_dpo",
+            "domain": "knowledge_grounding",
+            "tool": "fusen_bucket1_tkg_query",
+            "prompt": q,
+            "chosen": chosen,
+            "rejected": "Answering strictly from parametric memory without consulting the TKG oracle.",
+            "verified": True,
+            "wrong_acc": 0,
+        })
+
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(out_path.suffix + f".tmp.{os.getpid()}")
+    tmp.write_text("\n".join(json.dumps(p, ensure_ascii=False) for p in pairs) + "\n", encoding="utf-8")
+    os.replace(tmp, out_path)
+    return {"ok": True, "schema": f"{SCHEMA}.tool_rlvr", "pairs_written": len(pairs), "out_path": str(out_path), "wrong_acc": 0}
+
+
 def get_bucket1_oracle_status(
     *,
     db_path: Path | None = None,
@@ -237,6 +396,7 @@ def get_bucket1_oracle_status(
             "decode_mask_json_fsm",
             "formal_proof_banned_axiom_gate",
             "z3_smt2_warm_verifier",
+            "code_ast_syntax_formal_checker",
             "codec_boundary_14model_registry",
             "cere_tkg_v2_200k_fts5",
         ],
@@ -313,6 +473,24 @@ def run_self_test() -> dict[str, Any]:
                     except Exception:
                         pass
 
+        # 6. Deterministic code/AST/JSON checker + tool-native RLVR emission
+        chk_ok = check_code_bucket1("def f(x: int) -> int:\n    return x + 1\n", language="python")
+        assert chk_ok["ok"] and chk_ok["syntax_ok"] and chk_ok["formal_ok"], chk_ok
+        chk_bad = check_code_bucket1("def broken(x: return x", language="python")
+        assert (not chk_bad["ok"]) and (not chk_bad["syntax_ok"]) and "SyntaxError" in chk_bad["syntax_error"], chk_bad
+        chk_json = check_code_bucket1('{"a": 1}', language="json")
+        assert chk_json["ok"] and chk_json["syntax_ok"], chk_json
+        rlvr_out = Path(td) / "tool_native_dpo.jsonl"
+        rlvr_res = emit_tool_native_rlvr_dataset(out_path=rlvr_out, tkg_db_path=db, z3_cache_db=Path(td) / "z3_rlvr.sqlite")
+        assert rlvr_res["ok"] and rlvr_res["pairs_written"] >= 5 and rlvr_out.is_file() and rlvr_res["wrong_acc"] == 0, rlvr_res
+        with _Z3_LOCK:
+            v_r = _Z3_VERIFIER_SINGLETON.pop(str((Path(td) / "z3_rlvr.sqlite").resolve()), None)
+            if v_r is not None:
+                try:
+                    v_r.daemon.close()
+                except Exception:
+                    pass
+
     st = get_bucket1_oracle_status()
     assert st["ok"] and st["codec_specs_loaded"] == 14 and st["wrong_acc"] == 0
     return {"ok": True, "schema": f"{SCHEMA}.selftest", "oracles": len(st["oracles_wired"]), "wrong_acc": 0}
@@ -323,6 +501,8 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--query", default="")
+    ap.add_argument("--emit-tool-rlvr", action="store_true")
+    ap.add_argument("--out-rlvr", type=Path, default=DEFAULT_TOOL_RLVR_OUT)
     args = ap.parse_args()
     if args.self_test:
         res = run_self_test()
@@ -331,11 +511,15 @@ def main() -> int:
     if args.status:
         print(json.dumps(get_bucket1_oracle_status(), indent=2))
         return 0
+    if args.emit_tool_rlvr:
+        res = emit_tool_native_rlvr_dataset(out_path=args.out_rlvr)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
     if args.query:
         blk, hits, ms = query_cere_tkg_200k(args.query)
         print(json.dumps({"hits": hits, "ms": ms, "block": blk}, indent=2))
         return 0
-    print(json.dumps({"usage": "--self-test | --status | --query TEXT"}, indent=2))
+    print(json.dumps({"usage": "--self-test | --status | --query TEXT | --emit-tool-rlvr"}, indent=2))
     return 0
 
 

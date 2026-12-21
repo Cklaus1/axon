@@ -221,9 +221,12 @@ class TestFusenDecisionAndMCP(unittest.TestCase):
                 "fusen_fleet_status",
                 "fusen_trace_waterfall",
                 "fusen_ask_neon",
+                "fusen_bucket1_proof_verify",
+                "fusen_bucket1_tkg_query",
+                "fusen_bucket1_code_check",
             },
         )
-        self.assertEqual(len(by_id[2]["result"]["tools"]), 7)
+        self.assertEqual(len(by_id[2]["result"]["tools"]), 10)
 
         dec_payload = json.loads(by_id[3]["result"]["content"][0]["text"])
         self.assertTrue(dec_payload["decision"])
@@ -585,12 +588,44 @@ class TestFusenRouterMultimodalAndWeaponizedDecision(unittest.TestCase):
             check=True,
         )
         out_msgs = {m["id"]: m for m in (json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip())}
-        self.assertEqual(len(out_msgs[1]["result"]["tools"]), 7)
+        self.assertEqual(len(out_msgs[1]["result"]["tools"]), 10)
         b_res = json.loads(out_msgs[2]["result"]["content"][0]["text"])
         self.assertEqual(b_res["schema"], "fusen.decision.batch/1")
         self.assertEqual(b_res["count"], 2)
         rf_res = json.loads(out_msgs[3]["result"]["content"][0]["text"])
         self.assertEqual(rf_res["ranked"][0]["path"], "fusen_router.py")
+
+        # Exercise new Bucket-1 native code_check + tkg_query MCP tools end-to-end
+        b1_reqs = [
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "fusen_bucket1_code_check", "arguments": {"code": "def f(x): return x + 1", "language": "python"}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {"name": "fusen_bucket1_code_check", "arguments": {"code": "def bad(x: return x", "language": "python"}},
+            },
+        ]
+        proc_b1 = subprocess.run(
+            ["/usr/bin/python3", str(HERE / "fusen_mcp_server.py")],
+            input="\n".join(json.dumps(r) for r in b1_reqs) + "\n",
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=15,
+            check=True,
+        )
+        b1_msgs = {m["id"]: m for m in (json.loads(ln) for ln in proc_b1.stdout.splitlines() if ln.strip())}
+        chk_ok = json.loads(b1_msgs[11]["result"]["content"][0]["text"])
+        self.assertTrue(chk_ok["ok"])
+        self.assertTrue(chk_ok["syntax_ok"])
+        chk_bad = json.loads(b1_msgs[12]["result"]["content"][0]["text"])
+        self.assertFalse(chk_bad["ok"])
+        self.assertFalse(chk_bad["syntax_ok"])
 
     def test_singleflight_dedup_adaptive_max_tokens_tier25_and_post_critic(self) -> None:
         eng = self._make_engine()

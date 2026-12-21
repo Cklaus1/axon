@@ -44,6 +44,13 @@ DEFAULT_PLAN_OUT = Path("/var/lib/axon-forge/telemetry/CERED_G0_CEREPACK_V4_CANA
 DEFAULT_AB_RECEIPT = Path("/var/lib/axon-forge/telemetry/CERED_G0_CEREPACK_V4_AB_RECEIPT.json")
 DEFAULT_HEALER_REPORT = Path("/var/lib/axon-forge/eval_reports/arch_upgrade_bench/STAGE2_PRODUCTION_HEALER_REPORT.json")
 CANARY_DEPLOYMENT_REL = "configs/deployments/qwen4-35b-a3b-native-cerepack-v4-prhjepa"
+DEFAULT_BRIDGE_PATH = Path("/var/lib/axon-forge/adapters/cereworld_v12_bidirectional_bridge.safetensors")
+DEFAULT_L39_BRIDGE_V2_PATH = Path("/var/lib/axon-forge/adapters/cereworld_v12_l39_bridge_v2_canary.safetensors")
+DEFAULT_L39_BRIDGE_V2_STAGED_LIB = Path("/var/lib/axon-forge/stage/libcere_executor_cerev6_qwen4_l39bridge_v2.so")
+DEFAULT_L39_BRIDGE_V2_TOML = Path("/home/cklaus/projects/aicoding/cere/ai-cere/configs/runtime/native-g0-qwen4-cerepack-v3_1-l39bridge-v2.toml")
+DEFAULT_L39_BRIDGE_V2_AB_RECEIPT = Path("/var/lib/axon-forge/telemetry/CERED_G0_L39_BRIDGE_V2_AB_RECEIPT.json")
+L39_BRIDGE_V2_CONTAINER = "cere-qwen4-g0-v3_1-cskip-l39bridge-v2"
+L39_BRIDGE_V2_DEPLOYMENT_REL = "configs/deployments/qwen4-35b-a3b-native-cerepack-v3_1-l39bridge-v2"
 
 AB_PROBE_SUITE: tuple[dict[str, Any], ...] = (
     {
@@ -194,6 +201,7 @@ def _build_docker_run_cmd(
     lib_host_path: Path,
     config_rel_in_src: str,
     prh_jepa_gru_path: Path | None,
+    bridge_path: Path = DEFAULT_BRIDGE_PATH,
 ) -> list[str]:
     cmd = [
         "docker", "run", "-d", "--init", "--name", container_name,
@@ -212,7 +220,7 @@ def _build_docker_run_cmd(
         "-e", "CERE_TOKEN_NATIVE_A=dev-a-token",
         "-e", "CERE_TOKEN_NATIVE_B=dev-b-token",
         "-e", "CERE_CEREV6_SURGERY=/var/lib/axon-forge/adapters/cerev6_v3_1_coconut_zeroskip_healed.safetensors",
-        "-e", "CERE_CEREV6_BRIDGE=/var/lib/axon-forge/adapters/cereworld_v12_bidirectional_bridge.safetensors",
+        "-e", f"CERE_CEREV6_BRIDGE={bridge_path}",
     ]
     if prh_jepa_gru_path is not None:
         cmd.extend(["-e", f"CERE_CEREV6_PRH_JEPA_GRU={prh_jepa_gru_path}"])
@@ -245,6 +253,10 @@ def prepare_cerepack_v4_canary(
     canary_toml: Path = DEFAULT_CANARY_TOML,
     manifest_path: Path = DEFAULT_MANIFEST,
     plan_out: Path | None = DEFAULT_PLAN_OUT,
+    bridge_path: Path = DEFAULT_BRIDGE_PATH,
+    enable_prh_jepa_gru: bool = True,
+    canary_deployment_rel: str = CANARY_DEPLOYMENT_REL,
+    canary_container: str = CANARY_CONTAINER,
 ) -> dict[str, Any]:
     """Verify SHA-256 of built CUDA lib & active slot weights, stage lib + TOML, and write canary plan."""
     validate_gpu0_target(device_uuid, port)
@@ -253,24 +265,35 @@ def prepare_cerepack_v4_canary(
         raise FileNotFoundError(f"built CUDA executor library missing: {built_lib}")
     if not base_toml.is_file():
         raise FileNotFoundError(f"baseline runtime TOML missing: {base_toml}")
-    if not manifest_path.is_file():
-        raise FileNotFoundError(f"deployment manifest missing: {manifest_path}")
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    slot_rec = manifest.get("slots", {}).get(slot)
-    act = slot_rec.get("active") if isinstance(slot_rec, dict) else None
-    if not isinstance(act, dict):
-        raise ValueError(f"slot {slot!r} has no active deployment in {manifest_path}")
+    prh_artifact: Path | None = None
+    if enable_prh_jepa_gru:
+        if not manifest_path.is_file():
+            raise FileNotFoundError(f"deployment manifest missing: {manifest_path}")
 
-    art_path = Path(str(act.get("artifact_path") or ""))
-    expected_art_sha = str(act.get("artifact_sha256") or "").strip().lower()
-    if not art_path.is_file():
-        raise FileNotFoundError(f"active artifact missing on disk: {art_path}")
-    actual_art_sha = _sha256_file(art_path)
-    if not expected_art_sha or actual_art_sha != expected_art_sha:
-        raise ValueError(
-            f"active artifact SHA-256 mismatch for {slot}: actual={actual_art_sha} != expected={expected_art_sha}"
-        )
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        slot_rec = manifest.get("slots", {}).get(slot)
+        act = slot_rec.get("active") if isinstance(slot_rec, dict) else None
+        if not isinstance(act, dict):
+            raise ValueError(f"slot {slot!r} has no active deployment in {manifest_path}")
+
+        art_path = Path(str(act.get("artifact_path") or ""))
+        expected_art_sha = str(act.get("artifact_sha256") or "").strip().lower()
+        if not art_path.is_file():
+            raise FileNotFoundError(f"active artifact missing on disk: {art_path}")
+        actual_art_sha = _sha256_file(art_path)
+        if not expected_art_sha or actual_art_sha != expected_art_sha:
+            raise ValueError(
+                f"active artifact SHA-256 mismatch for {slot}: actual={actual_art_sha} != expected={expected_art_sha}"
+            )
+        slot_version = int(act.get("version") or 1)
+        prh_artifact = art_path
+    else:
+        if not bridge_path.is_file():
+            raise FileNotFoundError(f"bridge artifact missing on disk: {bridge_path}")
+        art_path = bridge_path
+        actual_art_sha = _sha256_file(bridge_path)
+        slot_version = 2
 
     lib_sha = _sha256_file(built_lib)
     copied = _atomic_copy_file(built_lib, staged_lib, lib_sha)
@@ -292,19 +315,19 @@ def prepare_cerepack_v4_canary(
         repo_root = base_toml.parent.parent.parent
         base_lock = repo_root / f"{base_dep_rel}.lock.json"
         if base_lock.is_file():
-            canary_dep_base = repo_root / CANARY_DEPLOYMENT_REL
+            canary_dep_base = repo_root / canary_deployment_rel
             canary_dep_base.parent.mkdir(parents=True, exist_ok=True)
             for ext in (".capabilities.json", ".recipe.json"):
                 src_f = repo_root / f"{base_dep_rel}{ext}"
                 if src_f.is_file():
-                    _atomic_write_text(repo_root / f"{CANARY_DEPLOYMENT_REL}{ext}", src_f.read_text(encoding="utf-8"))
+                    _atomic_write_text(repo_root / f"{canary_deployment_rel}{ext}", src_f.read_text(encoding="utf-8"))
             lock_doc = json.loads(base_lock.read_text(encoding="utf-8"))
             lock_doc["backend_build_sha256"] = lib_sha
-            canary_lock_path = repo_root / f"{CANARY_DEPLOYMENT_REL}.lock.json"
+            canary_lock_path = repo_root / f"{canary_deployment_rel}.lock.json"
             _atomic_write_text(canary_lock_path, json.dumps(lock_doc, indent=2, sort_keys=True) + "\n")
             new_toml = re.sub(
                 r'deployment\s*=\s*"[^"]+"',
-                f'deployment = "{CANARY_DEPLOYMENT_REL}"',
+                f'deployment = "{canary_deployment_rel}"',
                 new_toml,
                 count=1,
             )
@@ -312,16 +335,18 @@ def prepare_cerepack_v4_canary(
     _atomic_write_text(canary_toml, new_toml)
 
     boot_cmd = _build_docker_run_cmd(
-        container_name=CANARY_CONTAINER,
+        container_name=canary_container,
         lib_host_path=staged_lib,
         config_rel_in_src=f"configs/runtime/{canary_toml.name}",
-        prh_jepa_gru_path=art_path,
+        prh_jepa_gru_path=prh_artifact,
+        bridge_path=bridge_path,
     )
     rollback_cmd = _build_docker_run_cmd(
         container_name=BASELINE_CONTAINER,
         lib_host_path=DEFAULT_BASE_LIB,
         config_rel_in_src=f"configs/runtime/{base_toml.name}",
         prh_jepa_gru_path=None,
+        bridge_path=DEFAULT_BRIDGE_PATH,
     )
 
     plan = {
@@ -330,8 +355,10 @@ def prepare_cerepack_v4_canary(
         "generated_utc": _utc_now(),
         "gpu0_uuid": GPU0_UUID,
         "port": CANARY_PORT,
-        "slot": slot,
-        "slot_version": int(act.get("version") or 1),
+        "slot": slot if enable_prh_jepa_gru else "l39_bridge_v2",
+        "slot_version": slot_version,
+        "enable_prh_jepa_gru": bool(enable_prh_jepa_gru),
+        "bridge_path": str(bridge_path),
         "artifact_path": str(art_path),
         "artifact_sha256": actual_art_sha,
         "staged_lib_path": str(staged_lib),
@@ -339,7 +366,7 @@ def prepare_cerepack_v4_canary(
         "staged_lib_copied": copied,
         "canary_toml_path": str(canary_toml),
         "canary_deployment_lock": str(canary_lock_path) if canary_lock_path is not None else None,
-        "canary_container": CANARY_CONTAINER,
+        "canary_container": canary_container,
         "baseline_container": BASELINE_CONTAINER,
         "boot_cmd": boot_cmd,
         "rollback_cmd": rollback_cmd,
@@ -398,7 +425,9 @@ def _wait_health_and_smoke(port: int = CANARY_PORT, timeout_s: int = 120) -> tup
 
 def rollback_to_baseline(plan: dict[str, Any] | None = None) -> dict[str, Any]:
     rb_cmd = plan["rollback_cmd"] if (isinstance(plan, dict) and plan.get("rollback_cmd")) else _default_rollback_cmd()
-    subprocess.run(["docker", "rm", "-f", CANARY_CONTAINER], capture_output=True, text=True, check=False)
+    canary_name = str((plan or {}).get("canary_container") or CANARY_CONTAINER)
+    for cname in {canary_name, CANARY_CONTAINER, L39_BRIDGE_V2_CONTAINER}:
+        subprocess.run(["docker", "rm", "-f", cname], capture_output=True, text=True, check=False)
     subprocess.run(["docker", "rm", "-f", BASELINE_CONTAINER], capture_output=True, text=True, check=False)
     res = subprocess.run(rb_cmd, capture_output=True, text=True, check=False)
     return {
@@ -411,7 +440,9 @@ def rollback_to_baseline(plan: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 def boot_canary_with_autorollback(plan: dict[str, Any], timeout_s: int = 120) -> dict[str, Any]:
-    subprocess.run(["docker", "rm", "-f", CANARY_CONTAINER], capture_output=True, text=True, check=False)
+    canary_name = str(plan.get("canary_container") or CANARY_CONTAINER)
+    for cname in {canary_name, CANARY_CONTAINER, L39_BRIDGE_V2_CONTAINER}:
+        subprocess.run(["docker", "rm", "-f", cname], capture_output=True, text=True, check=False)
     subprocess.run(["docker", "stop", "-t", "15", BASELINE_CONTAINER], capture_output=True, text=True, check=False)
     subprocess.run(["docker", "rm", "-f", BASELINE_CONTAINER], capture_output=True, text=True, check=False)
     res = subprocess.run(plan["boot_cmd"], capture_output=True, text=True, check=False)
@@ -427,7 +458,7 @@ def boot_canary_with_autorollback(plan: dict[str, Any], timeout_s: int = 120) ->
     return {
         "ok": True,
         "action": "boot_canary",
-        "container": CANARY_CONTAINER,
+        "container": canary_name,
         "detail": detail,
         "artifact_sha256": plan["artifact_sha256"],
         "staged_lib_sha256": plan["staged_lib_sha256"],
@@ -788,7 +819,30 @@ def run_self_test() -> dict[str, Any]:
         )
         assert res_guard["passed"] is False and res_guard["reason"] == "healer_not_ready_for_cutover" and res_guard["wrong_acc"] == 0
 
-    return {"ok": True, "self_test": "passed", "checks": 12, "wrong_acc": 0}
+        # 7. L39 Bridge v2 only canary (no prh_jepa_gru, custom bridge_path, custom container)
+        br_v2 = tdp / "bridge_v2_canary.safetensors"
+        br_v2.write_bytes(b"fake-bridge-v2-weights")
+        ct_br = rt_dir / "canary_bridge_v2.toml"
+        plan_br = prepare_cerepack_v4_canary(
+            built_lib=built,
+            staged_lib=tdp / "stage" / "libcere_bridge_v2.so",
+            base_toml=bt2,
+            canary_toml=ct_br,
+            manifest_path=tdp / "nonexistent_manifest.json",
+            plan_out=None,
+            bridge_path=br_v2,
+            enable_prh_jepa_gru=False,
+            canary_deployment_rel=L39_BRIDGE_V2_DEPLOYMENT_REL,
+            canary_container=L39_BRIDGE_V2_CONTAINER,
+        )
+        assert plan_br["ok"] is True and plan_br["wrong_acc"] == 0
+        assert plan_br["enable_prh_jepa_gru"] is False
+        assert plan_br["canary_container"] == L39_BRIDGE_V2_CONTAINER
+        assert any(f"CERE_CEREV6_BRIDGE={br_v2}" in tok for tok in plan_br["boot_cmd"])
+        assert not any("CERE_CEREV6_PRH_JEPA_GRU" in tok for tok in plan_br["boot_cmd"])
+        assert any(f"CERE_CEREV6_BRIDGE={DEFAULT_BRIDGE_PATH}" in tok for tok in plan_br["rollback_cmd"])
+
+    return {"ok": True, "self_test": "passed", "checks": 14, "wrong_acc": 0}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -800,6 +854,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--ab-canary", action="store_true")
     ap.add_argument("--always-rollback", action="store_true")
     ap.add_argument("--require-healer-ready", action="store_true")
+    ap.add_argument("--bridge-v2-only", action="store_true")
+    ap.add_argument("--no-prh-jepa-gru", action="store_true")
+    ap.add_argument("--bridge-path", type=Path, default=None)
     ap.add_argument("--slot", default="qwen4_35b_gdn_band4")
     ap.add_argument("--timeout-s", type=int, default=120)
     args = ap.parse_args(argv)
@@ -813,11 +870,29 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
 
-    plan = prepare_cerepack_v4_canary(slot=args.slot)
+    if args.bridge_v2_only:
+        plan = prepare_cerepack_v4_canary(
+            staged_lib=DEFAULT_L39_BRIDGE_V2_STAGED_LIB,
+            canary_toml=DEFAULT_L39_BRIDGE_V2_TOML,
+            bridge_path=args.bridge_path or DEFAULT_L39_BRIDGE_V2_PATH,
+            enable_prh_jepa_gru=False,
+            canary_deployment_rel=L39_BRIDGE_V2_DEPLOYMENT_REL,
+            canary_container=L39_BRIDGE_V2_CONTAINER,
+        )
+        receipt_out = DEFAULT_L39_BRIDGE_V2_AB_RECEIPT
+    else:
+        plan = prepare_cerepack_v4_canary(
+            slot=args.slot,
+            bridge_path=args.bridge_path or DEFAULT_BRIDGE_PATH,
+            enable_prh_jepa_gru=not args.no_prh_jepa_gru,
+        )
+        receipt_out = DEFAULT_AB_RECEIPT
+
     if args.ab_canary:
         res = run_matched_ab_canary(
             plan,
             timeout_s=args.timeout_s,
+            receipt_out=receipt_out,
             require_healer_ready=args.require_healer_ready,
             keep_on_pass=not args.always_rollback,
         )

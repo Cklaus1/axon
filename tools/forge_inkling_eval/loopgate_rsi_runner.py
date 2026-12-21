@@ -1835,6 +1835,7 @@ def build_verifier_backed_dpo_corpus(
 
     candidate_sources: list[tuple[str, Path]] = [
         ("on_policy_rlvr_grpo", in_dir / "on_policy_rlvr_dapo.jsonl"),
+        ("multiturn_git_sandbox_grpo", in_dir / "multiturn_git_sandbox_grpo.jsonl"),
         ("repo_selfplay_goldilocks", lc_dir / "repo_selfplay" / "goldilocks_rlvr_tasks.jsonl"),
         ("fleet_async_search_wins", tel_dir / "fleet_search_wins.jsonl"),
         ("compiler_curriculum_opt", lc_dir / "compiler_curriculum" / "compiler_curriculum_opt_dapo.jsonl"),
@@ -1848,6 +1849,7 @@ def build_verifier_backed_dpo_corpus(
         ("axon_math_lora_dpo", in_dir / AXON_MATH_LORA_DPO),
         ("math_formal_repair_dpo", in_dir / MATH_FORMAL_REPAIR_DPO),
         ("oracle_over_weights_dpo", in_dir / ORACLE_OVER_WEIGHTS_DPO),
+        ("bucket1_tool_native_dpo", in_dir / "bucket1_tool_native_dpo.jsonl"),
         ("metal_rsi_verified_rlvr", in_dir / "metal_rsi_verified_rlvr.jsonl"),
     ]
 

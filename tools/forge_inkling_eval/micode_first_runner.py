@@ -1106,6 +1106,19 @@ def _append_micode_rsi_flags(
     return cmd
 
 
+import threading
+
+_PARALLEL_LANE_TLS = threading.local()
+
+
+def _get_dual_gpu_prm_search() -> Any:
+    try:
+        import dual_gpu_prm_search as _dgps  # type: ignore[import-not-found]
+        return _dgps
+    except Exception:
+        return None
+
+
 def _build_micode_cereworld_env(
     base_env: dict[str, str] | None = None,
     model: str | None = None,
@@ -1119,7 +1132,8 @@ def _build_micode_cereworld_env(
     """
     ptr_url, ptr_model = _load_active_model_pointer()
     env = _build_tool_env(base_env)
-    effective_url = (env.get("MICODE_PROVIDER_BASE_URL") or router_url or ptr_url).strip()
+    tls_lane = getattr(_PARALLEL_LANE_TLS, "lane_url", None)
+    effective_url = (env.get("MICODE_PROVIDER_BASE_URL") or router_url or tls_lane or ptr_url).strip()
     url_lower = effective_url.lower()
     for forbidden in (":18307", ":18308", "cere-t4", "gpu1"):
         if forbidden in url_lower:
@@ -2462,6 +2476,7 @@ def _cereworld_rank_candidate_diffs(
         return []
 
     scored = []
+    _dgps = _get_dual_gpu_prm_search()
     for i, diff in enumerate(candidates):
         t_ps = time.perf_counter()
         prescreen = _cereworld_prescreen_diff(
@@ -2469,16 +2484,43 @@ def _cereworld_rank_candidate_diffs(
         )
         ps_ms = round((time.perf_counter() - t_ps) * 1000.0, 3)
         prm_score = _prm_diff_completeness_score(diff)
-        combined = (
-            0.0
-            if prescreen['fast_rejected']
-            else round(0.65 * float(prescreen['pass_prob']) + 0.35 * prm_score, 4)
-        )
+        cal_prob = float(prescreen['pass_prob'])
+        cal_avail = False
+        mid_pruned = bool(prescreen['fast_rejected'])
+        if _dgps is not None:
+            try:
+                cal = _dgps.score_diff_with_calibrated_prm(
+                    diff,
+                    prescreen_prob=float(prescreen['pass_prob']),
+                    prm_completeness=prm_score,
+                    fast_rejected=bool(prescreen['fast_rejected']),
+                    static_ok=bool(prescreen.get('ast_ok', True)),
+                    verify_ok=False,
+                )
+                combined = float(cal['combined_score'])
+                cal_prob = float(cal['calibrated_prm_prob'])
+                cal_avail = bool(cal['calibrated_prm_available'])
+                mid_pruned = bool(cal['mid_rollout_pruned'])
+            except Exception:
+                combined = (
+                    0.0
+                    if prescreen['fast_rejected']
+                    else round(0.65 * float(prescreen['pass_prob']) + 0.35 * prm_score, 4)
+                )
+        else:
+            combined = (
+                0.0
+                if prescreen['fast_rejected']
+                else round(0.65 * float(prescreen['pass_prob']) + 0.35 * prm_score, 4)
+            )
         scored.append({
             'index': i,
             'diff': diff,
             'prescreen': prescreen,
             'prm_score': prm_score,
+            'calibrated_prm_prob': cal_prob,
+            'calibrated_prm_available': cal_avail,
+            'mid_rollout_pruned': mid_pruned,
             'combined_score': combined,
             'prescreen_ms': ps_ms,
         })
@@ -2665,7 +2707,11 @@ def run_parallel_test_time_search(
         "\n[STRATEGY: ROOT-CAUSE] Fix root invariants cleanly without altering unrelated callers.",
     )
 
-    # Phase 1: Generate K isolated candidates
+    # Phase 1: Generate K isolated candidates (fan-out across healthy Dual-GPU lanes)
+    _dgps = _get_dual_gpu_prm_search()
+    dual_gpu_lanes: list[dict[str, Any]] = (
+        _dgps.resolve_dual_gpu_lanes(k_clamped) if _dgps is not None else []
+    )
     raw_candidates: list[str] = []
     if candidate_gen_fn is not None:
         try:
@@ -2682,6 +2728,9 @@ def run_parallel_test_time_search(
     elif invoker_fn is not None:
         def _gen_one(idx: int) -> str:
             ws, is_wt = _create_isolated_workspace(repo, f"gen{idx}")
+            prev_lane = getattr(_PARALLEL_LANE_TLS, "lane_url", None)
+            if idx < len(dual_gpu_lanes):
+                _PARALLEL_LANE_TLS.lane_url = dual_gpu_lanes[idx]["lane_url"]
             try:
                 variant_prompt = prompt + strategy_suffixes[idx % len(strategy_suffixes)]
                 rc, _out, _err = invoker_fn(variant_prompt, ws, max(10, int(timeout_s)))
@@ -2691,6 +2740,7 @@ def run_parallel_test_time_search(
             except Exception:
                 return ""
             finally:
+                _PARALLEL_LANE_TLS.lane_url = prev_lane
                 _cleanup_isolated_workspace(repo, ws, is_wt)
 
         with ThreadPoolExecutor(max_workers=min(k_clamped, 4)) as pool:

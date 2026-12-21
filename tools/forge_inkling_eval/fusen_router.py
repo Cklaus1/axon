@@ -11252,6 +11252,36 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(_code, _ctype, _blob)
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"cerebuild/asset: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/cerebuild/inspector" or self.path.startswith("/v1/cereworld/cerebuild/inspector?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_cerebuild_inspector  # type: ignore[import-not-found]
+                    _code, _pay = handle_cerebuild_inspector(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"cerebuild/inspector: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/studio/sequencer" or self.path.startswith("/v1/cereworld/studio/sequencer?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_studio_sequencer  # type: ignore[import-not-found]
+                    _code, _pay = handle_studio_sequencer("GET", _q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"studio/sequencer GET: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/studio/versions" or self.path.startswith("/v1/cereworld/studio/versions?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_studio_version  # type: ignore[import-not-found]
+                    _code, _pay = handle_studio_version("GET", _q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"studio/versions GET: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/cereworld/mocap/search" or self.path.startswith("/v1/cereworld/mocap/search?"):
                 try:
                     _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -11280,6 +11310,46 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"audio/manifest: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/axongfx/ws_frame" or self.path.startswith("/v1/cereworld/axongfx/ws_frame?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_axongfx_ws_frame  # type: ignore[import-not-found]
+                    _code, _ctype, _blob = handle_axongfx_ws_frame(_q)
+                    self._send(_code, _ctype, _blob)
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"axongfx/ws_frame: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/axongfx/profiler" or self.path.startswith("/v1/cereworld/axongfx/profiler?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_axongfx_profiler  # type: ignore[import-not-found]
+                    _code, _pay = handle_axongfx_profiler(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"axongfx/profiler: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/axongfx/spz_vista" or self.path.startswith("/v1/cereworld/axongfx/spz_vista?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_axongfx_spz_vista  # type: ignore[import-not-found]
+                    _code, _ctype, _blob = handle_axongfx_spz_vista(_q)
+                    self._send(_code, _ctype, _blob)
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"axongfx/spz_vista: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/axongfx/hlod_manifest" or self.path.startswith("/v1/cereworld/axongfx/hlod_manifest?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_axongfx_hlod_manifest  # type: ignore[import-not-found]
+                    _code, _pay = handle_axongfx_hlod_manifest(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"axongfx/hlod_manifest: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/cereworld/audio/clip" or self.path.startswith("/v1/cereworld/audio/clip?"):
                 try:
                     _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -14658,11 +14728,19 @@ def make_handler(engine: FusenRouterEngine):
             if urllib.parse.urlsplit(self.path).path in (
                 "/v1/cereworld/axongfx/render",
                 "/v1/cereworld/axongfx/stream_frame",
+                "/v1/cereworld/axongfx/stream_session",
+                "/v1/cereworld/axongfx/webrtc_offer",
                 "/v1/cereworld/sensory/render",
                 "/v1/cereworld/cerebuild/forge",
                 "/v1/cereworld/core/tick",
                 "/v1/cereworld/core/hot_reload",
                 "/v1/cereworld/core/scars",
+                "/v1/cereworld/studio/god_mode_patch",
+                "/v1/cereworld/studio/playtest_prm",
+                "/v1/cereworld/studio/sequencer",
+                "/v1/cereworld/studio/version",
+                "/v1/cereworld/studio/fork",
+                "/v1/cereworld/studio/export",
             ):
                 _route = urllib.parse.urlsplit(self.path).path
                 _max_len = 1_048_576 if _route == "/v1/cereworld/sensory/render" else 262_144
@@ -14683,16 +14761,28 @@ def make_handler(engine: FusenRouterEngine):
                     from cereworld_live_engine_api import (  # type: ignore[import-not-found]
                         handle_axongfx_render,
                         handle_axongfx_stream_frame,
+                        handle_axongfx_stream_session,
+                        handle_axongfx_webrtc_offer,
                         handle_cerebuild_forge,
                         handle_core_hot_reload,
                         handle_core_scars,
                         handle_core_tick,
                         handle_sensory_render,
+                        handle_studio_export,
+                        handle_studio_fork,
+                        handle_studio_god_mode_patch,
+                        handle_studio_playtest_prm,
+                        handle_studio_sequencer,
+                        handle_studio_version,
                     )
                     if _route == "/v1/cereworld/axongfx/render":
                         _code, _pay = handle_axongfx_render(data)
                     elif _route == "/v1/cereworld/axongfx/stream_frame":
                         _code, _pay = handle_axongfx_stream_frame(data)
+                    elif _route == "/v1/cereworld/axongfx/stream_session":
+                        _code, _pay = handle_axongfx_stream_session(data)
+                    elif _route == "/v1/cereworld/axongfx/webrtc_offer":
+                        _code, _pay = handle_axongfx_webrtc_offer(data)
                     elif _route == "/v1/cereworld/sensory/render":
                         _code, _pay = handle_sensory_render(data)
                     elif _route == "/v1/cereworld/cerebuild/forge":
@@ -14701,6 +14791,18 @@ def make_handler(engine: FusenRouterEngine):
                         _code, _pay = handle_core_tick(data)
                     elif _route == "/v1/cereworld/core/hot_reload":
                         _code, _pay = handle_core_hot_reload(data)
+                    elif _route == "/v1/cereworld/studio/god_mode_patch":
+                        _code, _pay = handle_studio_god_mode_patch(data)
+                    elif _route == "/v1/cereworld/studio/playtest_prm":
+                        _code, _pay = handle_studio_playtest_prm(data)
+                    elif _route == "/v1/cereworld/studio/sequencer":
+                        _code, _pay = handle_studio_sequencer("POST", {}, data)
+                    elif _route == "/v1/cereworld/studio/version":
+                        _code, _pay = handle_studio_version("POST", {}, data)
+                    elif _route == "/v1/cereworld/studio/fork":
+                        _code, _pay = handle_studio_fork(data)
+                    elif _route == "/v1/cereworld/studio/export":
+                        _code, _pay = handle_studio_export(data)
                     else:
                         _code, _pay = handle_core_scars("POST", {}, data)
                     self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
@@ -15442,6 +15544,45 @@ def make_handler(engine: FusenRouterEngine):
                     expected_verdict=body.get("expected_verdict"),
                 )
                 self._send(200, "application/json", json.dumps(cert).encode("utf-8"))
+                return
+
+            if self.path == "/v1/bucket1/tkg/query":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                q = str(body.get("query") or "").strip()
+                if not q:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": "missing query field"}).encode("utf-8"))
+                    return
+                _b1 = _get_bucket1_oracles()
+                if _b1 is None:
+                    self._send(503, "application/json", json.dumps({"ok": False, "error": "bucket1_oracles_unavailable"}).encode("utf-8"))
+                    return
+                limit = max(1, min(8, int(body.get("limit") or 3)))
+                blk, hits, ms = _b1.query_cere_tkg_200k(q, limit=limit)
+                self._send(200, "application/json", json.dumps({"ok": True, "hits": hits, "ms": ms, "block": blk, "wrong_acc": 0}).encode("utf-8"))
+                return
+
+            if self.path == "/v1/bucket1/code/check":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                code_src = str(body.get("code") or "")
+                if not code_src.strip():
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": "missing code field"}).encode("utf-8"))
+                    return
+                _b1 = _get_bucket1_oracles()
+                if _b1 is None:
+                    self._send(503, "application/json", json.dumps({"ok": False, "error": "bucket1_oracles_unavailable"}).encode("utf-8"))
+                    return
+                chk = _b1.check_code_bucket1(code_src, language=str(body.get("language") or "python"))
+                self._send(200, "application/json", json.dumps(chk).encode("utf-8"))
                 return
 
             if self.path == "/v1/fusen/outcome":

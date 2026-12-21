@@ -1,0 +1,842 @@
+#!/usr/bin/env python3
+"""True Multi-Turn On-Policy RLVR (GRPO / DAPO) in Real Git Sandboxes (#1).
+
+Closes the gap between offline imitation (SFT/DPO) and frontier coding intelligence:
+  1. Instantiates isolated `git init` multi-file repo sandboxes with real coding/math bugs
+     parameterized across rolling seeds (preventing saturation on static toys).
+  2. Rolls out K=4 multi-turn tool-calling trajectories (`read_file`, `edit_file`, `write_file`,
+     `run_tests`, `bucket1_code_check`) directly from live GPU-0 `CereWorld` (`Qwen4-35B-A3B`
+     on `:18309`), feeding real `unittest` tracebacks back into subsequent turns.
+  3. Enforces hard execution verification (`WrongAcc == 0`: both visible AND hidden tests pass)
+     plus an explicit anti-stall shaping penalty (`-0.25` when `reads_before_first_edit > 3`
+     or `edit_count == 0` after `>= 2` turns).
+  4. Computes GRPO/DAPO group-normalized advantages `(r - mean) / std`, drops zero-variance
+     groups (DAPO dynamic sampling), and appends verified contrastive multi-turn trajectory
+     pairs into `/var/lib/axon-forge/trainloop-intake/multiturn_git_sandbox_grpo.jsonl`
+     (consumed automatically by Loopgate).
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import datetime as dt
+import hashlib
+import json
+import math
+import os
+import random
+import re
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable
+
+SCHEMA = "axon.multiturn_git_sandbox_rlvr/1"
+DEFAULT_URL = "http://127.0.0.1:18309/v1/chat/completions"
+DEFAULT_MODEL = "Qwen4-35B-A3B"
+DEFAULT_OUT_JSONL = Path("/var/lib/axon-forge/trainloop-intake/multiturn_git_sandbox_grpo.jsonl")
+DEFAULT_RECEIPT = Path("/var/lib/axon-forge/telemetry/MULTITURN_SANDBOX_RLVR_RECEIPT.json")
+FORBIDDEN_ENDPOINTS: tuple[str, ...] = (":18307", ":18308", "cere-t4", "prod-t4", "gpu1")
+
+_TOOL_JSON_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL | re.IGNORECASE)
+_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.IGNORECASE)
+_THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+
+
+def _utc_now() -> str:
+    return dt.datetime.now(dt.timezone.utc).isoformat()
+
+
+def validate_rollout_url(url: str) -> None:
+    low = str(url).lower()
+    for bad in FORBIDDEN_ENDPOINTS:
+        if bad in low:
+            raise ValueError(f"HARD BLOCK: refusing rollout against forbidden endpoint {url!r}")
+
+
+def build_sandbox_tasks(seed: int | None = None) -> list[dict[str, Any]]:
+    """Build parameterized multi-file Python git-sandbox bugfix tasks with visible + hidden tests."""
+    s = int(seed if seed is not None else int(time.time()) // 3600)
+    rng = random.Random(s)
+    cap_n = rng.choice([2, 3, 4])
+    step_k = rng.choice([2, 3, 5])
+    tax_pct = rng.choice([5, 8, 10])
+    win_k = rng.choice([3, 4, 5])
+
+    return [
+        {
+            "task_id": f"git-sandbox-lru-evict-cap{cap_n}",
+            "domain": "coding",
+            "prompt": (
+                "Fix the bug in this multi-file repository so `python3 -m unittest test_cache.py` passes. "
+                "Inspect `cache_core.py` and `cache_service.py`, make the minimal fix, and run tests."
+            ),
+            "files": {
+                "cache_core.py": (
+                    "from collections import OrderedDict\n\n"
+                    "class BoundedLRU:\n"
+                    "    def __init__(self, capacity: int):\n"
+                    "        self.capacity = capacity\n"
+                    "        self._data: OrderedDict[str, int] = OrderedDict()\n\n"
+                    "    def get(self, key: str) -> int | None:\n"
+                    "        if key not in self._data:\n"
+                    "            return None\n"
+                    "        # BUG: fails to mark accessed key as most-recently-used\n"
+                    "        return self._data[key]\n\n"
+                    "    def put(self, key: str, value: int) -> None:\n"
+                    "        if key in self._data:\n"
+                    "            self._data.move_to_end(key)\n"
+                    "        self._data[key] = value\n"
+                    "        if len(self._data) > self.capacity:\n"
+                    "            self._data.popitem(last=False)\n"
+                ),
+                "cache_service.py": (
+                    "from cache_core import BoundedLRU\n\n"
+                    "def replay_ops(capacity: int, ops: list[tuple]) -> list[int | None]:\n"
+                    "    lru = BoundedLRU(capacity)\n"
+                    "    out = []\n"
+                    "    for op in ops:\n"
+                    "        if op[0] == 'put':\n"
+                    "            lru.put(op[1], op[2])\n"
+                    "        elif op[0] == 'get':\n"
+                    "            out.append(lru.get(op[1]))\n"
+                    "    return out\n"
+                ),
+                "test_cache.py": (
+                    "import unittest\n"
+                    "from cache_service import replay_ops\n\n"
+                    "class TestCache(unittest.TestCase):\n"
+                    "    def test_lru_touch_prevents_eviction(self):\n"
+                    "        ops = [('put', 'a', 1), ('put', 'b', 2), ('get', 'a'), ('put', 'c', 3), ('get', 'a'), ('get', 'b')]\n"
+                    "        self.assertEqual(replay_ops(2, ops), [1, 1, None])\n"
+                ),
+            },
+            "visible_test_file": "test_cache.py",
+            "hidden_test_code": (
+                f"from cache_service import replay_ops\n"
+                f"cap = {cap_n}\n"
+                "ops = [('put', f'k{i}', i) for i in range(cap)] + [('get', 'k0'), ('put', 'extra', 99), ('get', 'k0'), ('get', 'k1')]\n"
+                "res = replay_ops(cap, ops)\n"
+                "assert res[0] == 0 and res[1] == 0 and res[2] is None, res\n"
+            ),
+        },
+        {
+            "task_id": f"git-sandbox-interval-merge-k{step_k}",
+            "domain": "coding",
+            "prompt": (
+                "Fix the multi-file interval merger bug so `test_intervals.py` passes cleanly. "
+                "Inspect `intervals.py` and `planner.py`, apply the fix, and verify."
+            ),
+            "files": {
+                "intervals.py": (
+                    "def merge_intervals(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:\n"
+                    "    if not spans:\n"
+                    "        return []\n"
+                    "    ordered = sorted(spans)\n"
+                    "    out = [ordered[0]]\n"
+                    "    for s, e in ordered[1:]:\n"
+                    "        ps, pe = out[-1]\n"
+                    "        # BUG: strict `<` misses touching intervals where s == pe\n"
+                    "        if s < pe:\n"
+                    "            out[-1] = (ps, max(pe, e))\n"
+                    "        else:\n"
+                    "            out.append((s, e))\n"
+                    "    return out\n"
+                ),
+                "planner.py": (
+                    "from intervals import merge_intervals\n\n"
+                    "def total_covered(spans: list[tuple[int, int]]) -> int:\n"
+                    "    return sum(e - s for s, e in merge_intervals(spans))\n"
+                ),
+                "test_intervals.py": (
+                    "import unittest\n"
+                    "from intervals import merge_intervals\n"
+                    "from planner import total_covered\n\n"
+                    "class TestIntervals(unittest.TestCase):\n"
+                    "    def test_touching_intervals_merge(self):\n"
+                    "        self.assertEqual(merge_intervals([(1, 3), (3, 5), (6, 8)]), [(1, 5), (6, 8)])\n"
+                    "        self.assertEqual(total_covered([(1, 3), (3, 5)]), 4)\n"
+                ),
+            },
+            "visible_test_file": "test_intervals.py",
+            "hidden_test_code": (
+                f"from intervals import merge_intervals\n"
+                f"k = {step_k}\n"
+                "res = merge_intervals([(k*2, k*3), (0, k), (k, k*2)])\n"
+                "assert res == [(0, k*3)], res\n"
+                "assert merge_intervals([]) == []\n"
+            ),
+        },
+        {
+            "task_id": f"git-sandbox-invoice-round-tax{tax_pct}",
+            "domain": "coding",
+            "prompt": (
+                "Fix the multi-file invoice total calculation bug in `pricing.py` / `checkout.py` "
+                "so `test_checkout.py` passes."
+            ),
+            "files": {
+                "pricing.py": (
+                    "def apply_discount_and_tax(subtotal_cents: int, discount_pct: int, tax_pct: int) -> int:\n"
+                    "    # BUG: applies tax before discount and uses floor division truncation instead of round\n"
+                    "    with_tax = subtotal_cents * (100 + tax_pct) // 100\n"
+                    "    return with_tax * (100 - discount_pct) // 100\n"
+                ),
+                "checkout.py": (
+                    "from pricing import apply_discount_and_tax\n\n"
+                    "def compute_invoice_cents(items: list[int], discount_pct: int, tax_pct: int) -> int:\n"
+                    "    subtotal = sum(items)\n"
+                    "    return apply_discount_and_tax(subtotal, discount_pct, tax_pct)\n"
+                ),
+                "test_checkout.py": (
+                    "import unittest\n"
+                    "from checkout import compute_invoice_cents\n\n"
+                    "class TestCheckout(unittest.TestCase):\n"
+                    "    def test_discount_then_tax_rounded(self):\n"
+                    "        # subtotal=1000, 15% discount -> 850, 7% tax -> 909.5 -> rounds to 910\n"
+                    "        self.assertEqual(compute_invoice_cents([400, 600], 15, 7), 910)\n"
+                ),
+            },
+            "visible_test_file": "test_checkout.py",
+            "hidden_test_code": (
+                f"from checkout import compute_invoice_cents\n"
+                f"t = {tax_pct}\n"
+                "sub = 333\n"
+                "after_disc = sub * (100 - 10) / 100.0\n"
+                "expected = round(after_disc * (100 + t) / 100.0)\n"
+                "got = compute_invoice_cents([111, 222], 10, t)\n"
+                "assert got == expected, (got, expected)\n"
+            ),
+        },
+        {
+            "task_id": f"git-sandbox-sliding-max-w{win_k}",
+            "domain": "coding",
+            "prompt": (
+                "Fix the sliding window maximum bug in `window_ops.py` so `test_window.py` passes."
+            ),
+            "files": {
+                "window_ops.py": (
+                    "from collections import deque\n\n"
+                    "def sliding_max(nums: list[int], k: int) -> list[int]:\n"
+                    "    if not nums or k <= 0 or k > len(nums):\n"
+                    "        return []\n"
+                    "    dq: deque[int] = deque()\n"
+                    "    out: list[int] = []\n"
+                    "    for i, x in enumerate(nums):\n"
+                    "        # BUG: forgets to pop expired indices where dq[0] <= i - k\n"
+                    "        while dq and nums[dq[-1]] <= x:\n"
+                    "            dq.pop()\n"
+                    "        dq.append(i)\n"
+                    "        if i >= k - 1:\n"
+                    "            out.append(nums[dq[0]])\n"
+                    "    return out\n"
+                ),
+                "test_window.py": (
+                    "import unittest\n"
+                    "from window_ops import sliding_max\n\n"
+                    "class TestWindow(unittest.TestCase):\n"
+                    "    def test_descending_evicts_expired_max(self):\n"
+                    "        self.assertEqual(sliding_max([9, 7, 5, 3, 1], 2), [9, 7, 5, 3])\n"
+                ),
+            },
+            "visible_test_file": "test_window.py",
+            "hidden_test_code": (
+                f"from window_ops import sliding_max\n"
+                f"w = {win_k}\n"
+                "arr = [10, 8, 6, 4, 2, 9, 1, 0]\n"
+                "exp = [max(arr[i:i+w]) for i in range(len(arr) - w + 1)]\n"
+                "got = sliding_max(arr, w)\n"
+                "assert got == exp, (got, exp)\n"
+                "assert sliding_max([], 2) == []\n"
+            ),
+        },
+    ]
+
+
+def _safe_sandbox_path(repo_dir: Path, rel_path: str) -> Path:
+    root = repo_dir.resolve()
+    target = (root / str(rel_path)).resolve()
+    if root != target and root not in target.parents:
+        raise ValueError(f"path traversal blocked: {rel_path!r}")
+    return target
+
+
+def execute_sandbox_tool(repo_dir: Path, tool_call: dict[str, Any]) -> dict[str, Any]:
+    """Execute a single bounded tool call inside the isolated git sandbox."""
+    name = str(tool_call.get("name") or "").strip().lower()
+    args = tool_call.get("arguments")
+    if not isinstance(args, dict):
+        args = {k: v for k, v in tool_call.items() if k != "name"}
+
+    try:
+        if name == "read_file":
+            p = _safe_sandbox_path(repo_dir, str(args.get("path") or ""))
+            if not p.is_file():
+                return {"ok": False, "tool": name, "error": f"file not found: {args.get('path')}"}
+            return {"ok": True, "tool": name, "path": str(args.get("path")), "content": p.read_text(encoding="utf-8")[:6000]}
+
+        if name == "edit_file":
+            p = _safe_sandbox_path(repo_dir, str(args.get("path") or ""))
+            if not p.is_file():
+                return {"ok": False, "tool": name, "error": f"file not found: {args.get('path')}"}
+            old = str(args.get("old") or args.get("target") or "")
+            new = str(args.get("new") if "new" in args else args.get("replacement", ""))
+            txt = p.read_text(encoding="utf-8")
+            if not old or old not in txt:
+                return {"ok": False, "tool": name, "error": "target snippet not found"}
+            p.write_text(txt.replace(old, new, 1), encoding="utf-8")
+            return {"ok": True, "tool": name, "path": str(args.get("path")), "edited": True}
+
+        if name == "write_file":
+            p = _safe_sandbox_path(repo_dir, str(args.get("path") or ""))
+            content = str(args.get("content") or "")
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+            return {"ok": True, "tool": name, "path": str(args.get("path")), "written": True}
+
+        if name == "run_tests":
+            test_file = str(args.get("test_file") or "")
+            cmd = [sys.executable, "-m", "unittest"]
+            if test_file:
+                _safe_sandbox_path(repo_dir, test_file)
+                cmd.append(test_file)
+            else:
+                cmd.extend(["discover", "-p", "test_*.py"])
+            cp = subprocess.run(cmd, cwd=str(repo_dir), capture_output=True, text=True, timeout=8, check=False)
+            out = (cp.stdout + "\n" + cp.stderr).strip()[-1800:]
+            return {"ok": cp.returncode == 0, "tool": name, "rc": cp.returncode, "output": out}
+
+        if name == "bucket1_code_check":
+            code = str(args.get("code") or "")
+            lang = str(args.get("language") or "python").lower()
+            if lang in ("python", "py"):
+                try:
+                    ast.parse(code)
+                    return {"ok": True, "tool": name, "syntax_ok": True, "syntax_error": ""}
+                except SyntaxError as exc:
+                    return {"ok": False, "tool": name, "syntax_ok": False, "syntax_error": f"line {exc.lineno}: {exc.msg}"}
+            if lang == "json":
+                try:
+                    json.loads(code)
+                    return {"ok": True, "tool": name, "syntax_ok": True, "syntax_error": ""}
+                except Exception as exc:
+                    return {"ok": False, "tool": name, "syntax_ok": False, "syntax_error": str(exc)[:120]}
+            return {"ok": True, "tool": name, "syntax_ok": True, "syntax_error": ""}
+
+        return {"ok": False, "tool": name, "error": f"unknown tool: {name!r}"}
+    except Exception as exc:
+        return {"ok": False, "tool": name, "error": f"{type(exc).__name__}: {exc}"[:200]}
+
+
+def parse_tool_calls(assistant_text: str) -> list[dict[str, Any]]:
+    """Extract structured JSON tool calls from an assistant reply."""
+    cleaned = _THINK_RE.sub("", str(assistant_text or "")).strip()
+    calls: list[dict[str, Any]] = []
+    for rx in (_TOOL_JSON_RE, _FENCED_JSON_RE):
+        for m in rx.finditer(cleaned):
+            try:
+                obj = json.loads(m.group(1))
+                if isinstance(obj, dict) and obj.get("name"):
+                    calls.append(obj)
+            except Exception:
+                continue
+        if calls:
+            return calls
+    # Direct bare JSON fallback
+    if cleaned.startswith("{") and cleaned.endswith("}"):
+        try:
+            obj = json.loads(cleaned)
+            if isinstance(obj, dict) and obj.get("name"):
+                return [obj]
+        except Exception:
+            pass
+    return []
+
+
+def score_multiturn_sandbox_reward(
+    *,
+    visible_ok: bool,
+    hidden_ok: bool,
+    turns_used: int,
+    reads_before_first_edit: int,
+    edit_count: int,
+    tool_recovery: bool = False,
+    used_oracle_tool: bool = False,
+) -> float:
+    """Compute scalar multi-turn RLVR reward with hard WrongAcc penalty + anti-stall shaping."""
+    if visible_ok and not hidden_ok:
+        return -2.0
+    passed = bool(visible_ok and hidden_ok)
+    reward = 1.0 if passed else -0.5
+
+    # Explicit anti-stall shaping penalty when over-reading without editing
+    if reads_before_first_edit > 3 or (edit_count == 0 and turns_used >= 2):
+        reward -= 0.25
+
+    if passed:
+        if tool_recovery:
+            reward += 0.15
+        if used_oracle_tool:
+            reward += 0.10
+        if turns_used <= 2:
+            reward += 0.10
+    return round(reward, 4)
+
+
+def _init_git_sandbox(repo_dir: Path, files: dict[str, str]) -> None:
+    for rel, content in files.items():
+        p = _safe_sandbox_path(repo_dir, rel)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(content, encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "rlvr@axon.local"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Axon RLVR"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=str(repo_dir), check=True, capture_output=True)
+
+
+def _verify_sandbox_final(repo_dir: Path, visible_test_file: str, hidden_test_code: str) -> tuple[bool, bool, str]:
+    cp_vis = subprocess.run(
+        [sys.executable, "-m", "unittest", visible_test_file],
+        cwd=str(repo_dir),
+        capture_output=True,
+        text=True,
+        timeout=8,
+        check=False,
+    )
+    vis_ok = cp_vis.returncode == 0
+    cp_hid = subprocess.run(
+        [sys.executable, "-c", hidden_test_code],
+        cwd=str(repo_dir),
+        capture_output=True,
+        text=True,
+        timeout=8,
+        check=False,
+    )
+    hid_ok = cp_hid.returncode == 0
+    err = ""
+    if not vis_ok:
+        err = (cp_vis.stderr or cp_vis.stdout)[-600:]
+    elif not hid_ok:
+        err = (cp_hid.stderr or cp_hid.stdout)[-600:]
+    return vis_ok, hid_ok, err
+
+
+def default_cereworld_chat(
+    messages: list[dict[str, str]],
+    *,
+    url: str = DEFAULT_URL,
+    model: str = DEFAULT_MODEL,
+    temperature: float = 0.6,
+    max_tokens: int = 768,
+    timeout_s: float = 45.0,
+) -> str:
+    validate_rollout_url(url)
+    token = os.environ.get("CERE_TOKEN_NATIVE_A", "dev-a-token")
+    payload = {
+        "model": model,
+        "messages": messages,
+        "temperature": float(temperature),
+        "max_tokens": int(max_tokens),
+        "chat_template_kwargs": {"enable_thinking": False},
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+            "X-Fusen-Eval": "1",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+        choices = body.get("choices") or []
+        return str(((choices[0].get("message") or {}).get("content")) or "") if choices else ""
+
+
+def run_multiturn_sandbox_rollout(
+    task: dict[str, Any],
+    *,
+    rollout_idx: int = 0,
+    max_turns: int = 4,
+    url: str = DEFAULT_URL,
+    model: str = DEFAULT_MODEL,
+    temperature: float = 0.6,
+    chat_fn: Callable[[list[dict[str, str]], int, int], str] | None = None,
+) -> dict[str, Any]:
+    """Execute one multi-turn tool-calling rollout inside an isolated `git init` sandbox."""
+    file_list = ", ".join(sorted(task["files"].keys()))
+    sys_prompt = (
+        "You are an autonomous coding agent operating inside a real git repository sandbox.\n"
+        f"Repository files: {file_list}\n"
+        "Respond with one JSON tool call wrapped in <tool_call>{...}</tool_call>:\n"
+        '  {"name":"read_file","arguments":{"path":"..."}}\n'
+        '  {"name":"edit_file","arguments":{"path":"...","old":"...","new":"..."}}\n'
+        '  {"name":"write_file","arguments":{"path":"...","content":"..."}}\n'
+        '  {"name":"bucket1_code_check","arguments":{"code":"...","language":"python"}}\n'
+        '  {"name":"run_tests","arguments":{"test_file":"..."}}\n'
+        "Read only the needed file(s), apply the minimal edit promptly, and run tests."
+    )
+    messages: list[dict[str, str]] = [
+        {"role": "system", "content": sys_prompt},
+        {"role": "user", "content": str(task["prompt"])},
+    ]
+
+    with tempfile.TemporaryDirectory(prefix="axon_git_rlvr_") as td:
+        repo_dir = Path(td)
+        _init_git_sandbox(repo_dir, task["files"])
+
+        reads_before_edit = 0
+        edit_count = 0
+        used_oracle = False
+        saw_failed_test = False
+        tool_recovery = False
+        turns_used = 0
+        transcript: list[dict[str, Any]] = []
+
+        for turn in range(1, max(1, int(max_turns)) + 1):
+            turns_used = turn
+            if chat_fn is not None:
+                reply = chat_fn(messages, rollout_idx, turn)
+            else:
+                reply = default_cereworld_chat(messages, url=url, model=model, temperature=temperature)
+            messages.append({"role": "assistant", "content": reply})
+
+            calls = parse_tool_calls(reply)
+            if not calls:
+                transcript.append({"turn": turn, "assistant": reply[:600], "tool_results": []})
+                vis_ok, hid_ok, _ = _verify_sandbox_final(repo_dir, task["visible_test_file"], task["hidden_test_code"])
+                if vis_ok and hid_ok:
+                    break
+                messages.append({
+                    "role": "user",
+                    "content": "No valid <tool_call> JSON detected. Emit a <tool_call> to edit the buggy file or run_tests.",
+                })
+                continue
+
+            t_results: list[dict[str, Any]] = []
+            passed_in_turn = False
+            for tc in calls[:3]:
+                t_name = str(tc.get("name") or "").lower()
+                res = execute_sandbox_tool(repo_dir, tc)
+                t_results.append(res)
+                if t_name == "read_file" and edit_count == 0:
+                    reads_before_edit += 1
+                elif t_name in ("edit_file", "write_file") and res.get("ok"):
+                    edit_count += 1
+                elif t_name == "bucket1_code_check":
+                    used_oracle = True
+                elif t_name == "run_tests":
+                    if res.get("ok"):
+                        if saw_failed_test and edit_count > 0:
+                            tool_recovery = True
+                        passed_in_turn = True
+                    else:
+                        saw_failed_test = True
+
+            transcript.append({"turn": turn, "assistant": reply[:600], "tool_results": t_results})
+            if passed_in_turn:
+                break
+            messages.append({"role": "user", "content": f"Tool results:\n{json.dumps(t_results, indent=2)}"})
+
+        vis_ok, hid_ok, final_err = _verify_sandbox_final(repo_dir, task["visible_test_file"], task["hidden_test_code"])
+        diff_cp = subprocess.run(["git", "diff"], cwd=str(repo_dir), capture_output=True, text=True, check=False)
+        git_diff = (diff_cp.stdout or "")[:8000]
+
+        reward = score_multiturn_sandbox_reward(
+            visible_ok=vis_ok,
+            hidden_ok=hid_ok,
+            turns_used=turns_used,
+            reads_before_first_edit=reads_before_edit,
+            edit_count=edit_count,
+            tool_recovery=tool_recovery,
+            used_oracle_tool=used_oracle,
+        )
+        return {
+            "task_id": task["task_id"],
+            "rollout_idx": rollout_idx,
+            "visible_ok": vis_ok,
+            "hidden_ok": hid_ok,
+            "passed": bool(vis_ok and hid_ok),
+            "wrong_accepted": bool(vis_ok and not hid_ok),
+            "turns_used": turns_used,
+            "reads_before_first_edit": reads_before_edit,
+            "edit_count": edit_count,
+            "tool_recovery": tool_recovery,
+            "used_oracle_tool": used_oracle,
+            "reward": reward,
+            "git_diff": git_diff,
+            "error": final_err,
+            "trajectory": "\n".join(
+                f"[TURN {t['turn']}]\n{t['assistant']}\n[TOOLS] {json.dumps(t['tool_results'])}"
+                for t in transcript
+            ),
+        }
+
+
+def compute_grpo_dapo_pairs(task: dict[str, Any], rollouts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute GRPO/DAPO group-normalized advantages and emit strictly informative WrongAcc==0 pairs."""
+    if len(rollouts) < 2:
+        return {"informative": False, "reason": "insufficient_group", "pairs": [], "rollouts": rollouts}
+    rewards = [float(r["reward"]) for r in rollouts]
+    mean_r = statistics.fmean(rewards)
+    std_r = math.sqrt(sum((x - mean_r) ** 2 for x in rewards) / len(rewards))
+
+    winners = [r for r in rollouts if r.get("passed") and not r.get("wrong_accepted")]
+    losers = [r for r in rollouts if not r.get("passed") or r.get("wrong_accepted")]
+    if not winners or not losers or std_r < 1e-6:
+        return {
+            "informative": False,
+            "reason": "all_passed" if not losers else ("all_failed" if not winners else "zero_variance"),
+            "mean_reward": round(mean_r, 4),
+            "std_reward": round(std_r, 4),
+            "pairs": [],
+            "rollouts": rollouts,
+        }
+
+    enriched = [{**r, "advantage": round((float(r["reward"]) - mean_r) / max(std_r, 1e-6), 4)} for r in rollouts]
+    best_win = max([r for r in enriched if r["passed"] and not r["wrong_accepted"]], key=lambda r: float(r["reward"]))
+    worst_lose = min([r for r in enriched if not r["passed"] or r["wrong_accepted"]], key=lambda r: float(r["reward"]))
+
+    pair = {
+        "schema": f"{SCHEMA}.pair",
+        "source": "multiturn_git_sandbox_grpo",
+        "task_id": task["task_id"],
+        "domain": task.get("domain", "coding"),
+        "prompt": task["prompt"],
+        "chosen": best_win["trajectory"],
+        "rejected": worst_lose["trajectory"],
+        "chosen_diff": best_win["git_diff"],
+        "chosen_reward": best_win["reward"],
+        "rejected_reward": worst_lose["reward"],
+        "chosen_advantage": best_win["advantage"],
+        "rejected_advantage": worst_lose["advantage"],
+        "turns_used": best_win["turns_used"],
+        "anti_stall_triggered_on_loser": bool(
+            worst_lose["reads_before_first_edit"] > 3
+            or (worst_lose["edit_count"] == 0 and worst_lose["turns_used"] >= 2)
+        ),
+        "verified": True,
+        "wrong_acc": 0,
+        "ts_utc": _utc_now(),
+    }
+    return {
+        "informative": True,
+        "reason": "contrastive_grpo_dapo_group",
+        "mean_reward": round(mean_r, 4),
+        "std_reward": round(std_r, 4),
+        "pairs": [pair],
+        "rollouts": enriched,
+    }
+
+
+def run_live_cycle(
+    *,
+    url: str = DEFAULT_URL,
+    model: str = DEFAULT_MODEL,
+    group_size: int = 4,
+    max_turns: int = 4,
+    max_tasks: int = 4,
+    seed: int | None = None,
+    out_jsonl: Path = DEFAULT_OUT_JSONL,
+    receipt_out: Path = DEFAULT_RECEIPT,
+    chat_fn: Callable[[list[dict[str, str]], int, int], str] | None = None,
+) -> dict[str, Any]:
+    t0 = time.monotonic()
+    tasks = build_sandbox_tasks(seed=seed)[: max(1, int(max_tasks))]
+    emitted_pairs: list[dict[str, Any]] = []
+    group_summaries: list[dict[str, Any]] = []
+    total_rollouts = 0
+    total_passes = 0
+    wrong_acc_rejected = 0
+    http_errors = 0
+
+    temps = [0.2, 0.55, 0.75, 0.9]
+    for task in tasks:
+        rollouts: list[dict[str, Any]] = []
+        for k in range(max(2, int(group_size))):
+            try:
+                r = run_multiturn_sandbox_rollout(
+                    task,
+                    rollout_idx=k,
+                    max_turns=max_turns,
+                    url=url,
+                    model=model,
+                    temperature=temps[k % len(temps)],
+                    chat_fn=chat_fn,
+                )
+                rollouts.append(r)
+                total_rollouts += 1
+                if r["passed"]:
+                    total_passes += 1
+                if r["wrong_accepted"]:
+                    wrong_acc_rejected += 1
+            except Exception as exc:
+                http_errors += 1
+                rollouts.append({
+                    "task_id": task["task_id"],
+                    "rollout_idx": k,
+                    "visible_ok": False,
+                    "hidden_ok": False,
+                    "passed": False,
+                    "wrong_accepted": False,
+                    "turns_used": 0,
+                    "reads_before_first_edit": 0,
+                    "edit_count": 0,
+                    "tool_recovery": False,
+                    "used_oracle_tool": False,
+                    "reward": -0.5,
+                    "git_diff": "",
+                    "error": str(exc)[:200],
+                    "trajectory": f"[ERROR] {exc}",
+                })
+
+        grp = compute_grpo_dapo_pairs(task, rollouts)
+        emitted_pairs.extend(grp["pairs"])
+        group_summaries.append({
+            "task_id": task["task_id"],
+            "k": len(rollouts),
+            "passes": sum(1 for r in rollouts if r["passed"]),
+            "informative": grp["informative"],
+            "reason": grp["reason"],
+        })
+
+    if emitted_pairs:
+        out_jsonl.parent.mkdir(parents=True, exist_ok=True)
+        with out_jsonl.open("a", encoding="utf-8") as fh:
+            for p in emitted_pairs:
+                fh.write(json.dumps(p, ensure_ascii=False) + "\n")
+
+    receipt = {
+        "ok": True,
+        "schema": SCHEMA,
+        "generated_utc": _utc_now(),
+        "student_url": url,
+        "student_model": model,
+        "tasks_evaluated": len(tasks),
+        "total_rollouts": total_rollouts,
+        "total_passes": total_passes,
+        "pass_rate": round(total_passes / max(1, total_rollouts), 4),
+        "wrong_acc_rejected": wrong_acc_rejected,
+        "http_errors": http_errors,
+        "informative_groups": sum(1 for g in group_summaries if g["informative"]),
+        "pairs_emitted": len(emitted_pairs),
+        "groups": group_summaries,
+        "out_jsonl": str(out_jsonl),
+        "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
+        "wrong_acc": 0,
+    }
+    receipt_out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = receipt_out.with_suffix(receipt_out.suffix + f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, receipt_out)
+    return receipt
+
+
+def run_self_test() -> dict[str, Any]:
+    # 1. Reward shaping invariants (WrongAcc, anti-stall penalty, recovery + oracle bonuses)
+    r_wrong = score_multiturn_sandbox_reward(visible_ok=True, hidden_ok=False, turns_used=1, reads_before_first_edit=1, edit_count=1)
+    assert r_wrong == -2.0, r_wrong
+    r_stall = score_multiturn_sandbox_reward(visible_ok=False, hidden_ok=False, turns_used=4, reads_before_first_edit=4, edit_count=0)
+    r_nostall = score_multiturn_sandbox_reward(visible_ok=False, hidden_ok=False, turns_used=1, reads_before_first_edit=1, edit_count=1)
+    assert r_stall < r_nostall and abs((r_nostall - r_stall) - 0.25) < 1e-6, (r_stall, r_nostall)
+    r_win = score_multiturn_sandbox_reward(
+        visible_ok=True, hidden_ok=True, turns_used=3, reads_before_first_edit=1, edit_count=2, tool_recovery=True, used_oracle_tool=True
+    )
+    assert r_win == 1.25, r_win
+
+    # 2. Forbidden endpoint guard & path traversal block
+    blocked = False
+    try:
+        validate_rollout_url("http://127.0.0.1:18307/v1/chat/completions")
+    except ValueError:
+        blocked = True
+    assert blocked, "must refuse forbidden endpoint"
+
+    # 3. Full multi-turn git sandbox cycle with mock policy:
+    #    - rollout 0: read -> wrong edit -> run_tests (fail) -> repair edit + bucket1_code_check -> pass!
+    #    - rollout 1: stalls with 4 reads and 0 edits -> fails + triggers anti-stall shaping penalty!
+    def mock_chat(_msgs: list[dict[str, str]], rollout_idx: int, turn: int) -> str:
+        if rollout_idx == 0:
+            if turn == 1:
+                return '<tool_call>{"name":"read_file","arguments":{"path":"cache_core.py"}}</tool_call>'
+            if turn == 2:
+                return '<tool_call>{"name":"run_tests","arguments":{"test_file":"test_cache.py"}}</tool_call>'
+            if turn == 3:
+                return (
+                    '<tool_call>{"name":"bucket1_code_check","arguments":{"code":"def f(x): return x","language":"python"}}</tool_call>\n'
+                    '<tool_call>{"name":"edit_file","arguments":{"path":"cache_core.py","old":"# BUG: fails to mark accessed key as most-recently-used\\n        return self._data[key]","new":"self._data.move_to_end(key)\\n        return self._data[key]"}}</tool_call>'
+                )
+            return '<tool_call>{"name":"run_tests","arguments":{"test_file":"test_cache.py"}}</tool_call>'
+        # Stalled over-reader rollout (4 reads, 0 edits)
+        return '<tool_call>{"name":"read_file","arguments":{"path":"cache_core.py"}}</tool_call>'
+
+    with tempfile.TemporaryDirectory() as td:
+        out_p = Path(td) / "grpo.jsonl"
+        rec_p = Path(td) / "receipt.json"
+        rec = run_live_cycle(
+            group_size=2,
+            max_turns=4,
+            max_tasks=1,
+            seed=42,
+            out_jsonl=out_p,
+            receipt_out=rec_p,
+            chat_fn=mock_chat,
+        )
+        assert rec["ok"] and rec["pairs_emitted"] == 1 and rec["total_passes"] == 1 and rec["wrong_acc"] == 0, rec
+        rows = [json.loads(ln) for ln in out_p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(rows) == 1
+        pair = rows[0]
+        assert pair["verified"] is True and pair["wrong_acc"] == 0
+        assert pair["anti_stall_triggered_on_loser"] is True
+        assert pair["chosen_advantage"] > 0.0 and pair["rejected_advantage"] < 0.0
+        assert "move_to_end" in pair["chosen_diff"]
+
+    return {
+        "ok": True,
+        "schema": f"{SCHEMA}.selftest",
+        "pairs_emitted": rec["pairs_emitted"],
+        "chosen_advantage": pair["chosen_advantage"],
+        "rejected_advantage": pair["rejected_advantage"],
+        "anti_stall_verified": True,
+        "wrong_acc": 0,
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Multi-Turn Git-Sandbox On-Policy GRPO/DAPO RLVR Engine")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--run-live-cycle", action="store_true")
+    ap.add_argument("--url", default=DEFAULT_URL)
+    ap.add_argument("--model", default=DEFAULT_MODEL)
+    ap.add_argument("--group-size", type=int, default=4)
+    ap.add_argument("--max-turns", type=int, default=4)
+    ap.add_argument("--max-tasks", type=int, default=4)
+    ap.add_argument("--seed", type=int, default=None)
+    args = ap.parse_args()
+    if args.self_test:
+        res = run_self_test()
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.run_live_cycle:
+        res = run_live_cycle(
+            url=args.url,
+            model=args.model,
+            group_size=args.group_size,
+            max_turns=args.max_turns,
+            max_tasks=args.max_tasks,
+            seed=args.seed,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    print(json.dumps({"schema": SCHEMA, "usage": "--self-test | --run-live-cycle"}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Dual-GPU Best-of-K Lane Scheduler & Calibrated ArchEvolve PRM Diff Scorer (#3).
+
+Provides two focused primitives wired directly into `micode_first_runner.py`:
+  1. `resolve_dual_gpu_lanes`: probes live GPU-0 (`:18309`) + Dual-GPU/Fusen (`:18496` / `:18307`)
+     endpoints with a lightweight non-blocking socket check and distributes Best-of-K workers
+     round-robin across healthy lanes so parallel search never starves on a single GPU queue.
+  2. `score_diff_with_calibrated_prm`: scores candidate diffs with the live calibrated
+     `ArchEvolvePRMVerifier` checkpoint (`archevolve_prm_verifier.pt`, AUC 0.6912, ECE 0.0567),
+     blending calibrated probability with prescreen + completeness and flagging low-probability
+     branches for mid-rollout pruning.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import socket
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import urlparse
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+from archevolve_prm_verifier import (  # noqa: E402
+    DEFAULT_OUT_PT,
+    score_candidate_diff_calibrated,
+)
+
+SCHEMA = "axon.dual_gpu_prm_search/1"
+DEFAULT_DUAL_LANES: tuple[str, ...] = (
+    "http://127.0.0.1:18309/v1",
+    "http://127.0.0.1:18496/v1",
+)
+
+
+def _tcp_probe_url(url: str, timeout_s: float = 0.8) -> bool:
+    """Fast fail-soft TCP reachability probe for a lane endpoint."""
+    try:
+        parsed = urlparse(url)
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        with socket.create_connection((host, port), timeout=timeout_s):
+            return True
+    except OSError:
+        return False
+
+
+def resolve_dual_gpu_lanes(
+    k_candidates: int = 4,
+    candidate_urls: list[str] | tuple[str, ...] | None = None,
+    probe_fn: Callable[[str], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Assign `k_candidates` workers round-robin across healthy Dual-GPU serving lanes."""
+    k = max(1, int(k_candidates))
+    if candidate_urls is not None:
+        raw = [str(u).strip() for u in candidate_urls if str(u).strip()]
+    else:
+        env_raw = os.environ.get("AXON_DUAL_GPU_SEARCH_URLS", "").strip()
+        if env_raw:
+            raw = [u.strip() for u in env_raw.split(",") if u.strip()]
+        else:
+            raw = list(DEFAULT_DUAL_LANES)
+    if not raw:
+        raw = list(DEFAULT_DUAL_LANES)
+
+    prober = probe_fn or _tcp_probe_url
+    healthy: list[str] = []
+    for url in raw:
+        try:
+            if prober(url):
+                healthy.append(url)
+        except Exception:
+            continue
+    active = healthy if healthy else raw
+
+    assignments: list[dict[str, Any]] = []
+    for i in range(k):
+        lane_idx = i % len(active)
+        assignments.append({
+            "worker_idx": i,
+            "lane_idx": lane_idx,
+            "lane_url": active[lane_idx],
+            "healthy_lanes": len(healthy),
+            "configured_lanes": len(raw),
+        })
+    return assignments
+
+
+def score_diff_with_calibrated_prm(
+    diff_text: str,
+    *,
+    prescreen_prob: float,
+    prm_completeness: float,
+    fast_rejected: bool = False,
+    static_ok: bool = True,
+    verify_ok: bool = False,
+    checkpoint_path: Path = DEFAULT_OUT_PT,
+    prune_threshold: float = 0.22,
+) -> dict[str, Any]:
+    """Blend calibrated ArchEvolve PRM critic score with prescreen and diff completeness."""
+    p_pre = max(0.0, min(1.0, float(prescreen_prob)))
+    p_comp = max(0.0, min(1.0, float(prm_completeness)))
+    cal = score_candidate_diff_calibrated(
+        diff_text,
+        static_ok=bool(static_ok and not fast_rejected),
+        verify_ok=bool(verify_ok),
+        base_prob=p_pre,
+        checkpoint_path=checkpoint_path,
+    )
+    cal_avail = bool(cal.get("available"))
+    cal_prob = max(0.0, min(1.0, float(cal.get("prob", p_pre))))
+
+    if fast_rejected:
+        combined = 0.0
+        pruned = True
+    elif cal_avail:
+        combined = round(0.45 * p_pre + 0.35 * cal_prob + 0.20 * p_comp, 4)
+        pruned = bool(cal_prob < float(prune_threshold))
+    else:
+        combined = round(0.65 * p_pre + 0.35 * p_comp, 4)
+        pruned = False
+
+    return {
+        "combined_score": combined,
+        "calibrated_prm_prob": round(cal_prob, 4),
+        "calibrated_prm_available": cal_avail,
+        "val_auc": float(cal.get("val_auc", 0.0)),
+        "val_ece": float(cal.get("val_ece", 0.0)),
+        "mid_rollout_pruned": pruned,
+    }
+
+
+def run_self_test() -> dict[str, Any]:
+    # 1. Round-robin dual-GPU lane assignment + unhealthy failover
+    lanes_both = resolve_dual_gpu_lanes(
+        4,
+        candidate_urls=["http://127.0.0.1:18309/v1", "http://127.0.0.1:18496/v1"],
+        probe_fn=lambda _u: True,
+    )
+    assert len(lanes_both) == 4
+    assert [a["lane_url"] for a in lanes_both] == [
+        "http://127.0.0.1:18309/v1",
+        "http://127.0.0.1:18496/v1",
+        "http://127.0.0.1:18309/v1",
+        "http://127.0.0.1:18496/v1",
+    ], lanes_both
+
+    lanes_failover = resolve_dual_gpu_lanes(
+        4,
+        candidate_urls=["http://127.0.0.1:18309/v1", "http://127.0.0.1:18496/v1"],
+        probe_fn=lambda u: "18496" in u,
+    )
+    assert all(a["lane_url"] == "http://127.0.0.1:18496/v1" for a in lanes_failover), lanes_failover
+
+    # 2. Calibrated PRM scoring against live checkpoint (if present) and missing fallback
+    good_diff = "diff --git a/a.py b/a.py\n+def add(a: int, b: int) -> int:\n+    return a + b\n"
+    live_res = score_diff_with_calibrated_prm(
+        good_diff,
+        prescreen_prob=0.80,
+        prm_completeness=0.90,
+        static_ok=True,
+        verify_ok=True,
+        checkpoint_path=DEFAULT_OUT_PT,
+    )
+    assert 0.0 <= live_res["combined_score"] <= 1.0, live_res
+    if DEFAULT_OUT_PT.is_file():
+        assert live_res["calibrated_prm_available"] is True, live_res
+        assert live_res["val_auc"] >= 0.60, live_res
+
+    # 3. Missing checkpoint graceful fallback & fast_rejected pruning
+    with tempfile.TemporaryDirectory() as td:
+        fb = score_diff_with_calibrated_prm(
+            good_diff,
+            prescreen_prob=0.80,
+            prm_completeness=0.90,
+            checkpoint_path=Path(td) / "missing.pt",
+        )
+        assert fb["calibrated_prm_available"] is False and fb["combined_score"] == round(0.65 * 0.8 + 0.35 * 0.9, 4), fb
+    rej = score_diff_with_calibrated_prm(good_diff, prescreen_prob=0.9, prm_completeness=0.9, fast_rejected=True)
+    assert rej["combined_score"] == 0.0 and rej["mid_rollout_pruned"] is True, rej
+
+    # 4. Mid-rollout threshold pruning when calibrated prob < threshold
+    if DEFAULT_OUT_PT.is_file():
+        pruned_hi = score_diff_with_calibrated_prm(
+            good_diff,
+            prescreen_prob=0.2,
+            prm_completeness=0.2,
+            static_ok=False,
+            verify_ok=False,
+            checkpoint_path=DEFAULT_OUT_PT,
+            prune_threshold=0.99,
+        )
+        assert pruned_hi["mid_rollout_pruned"] is True, pruned_hi
+
+    return {
+        "ok": True,
+        "schema": f"{SCHEMA}.selftest",
+        "live_checkpoint_available": bool(live_res["calibrated_prm_available"]),
+        "live_val_auc": live_res["val_auc"],
+        "live_val_ece": live_res["val_ece"],
+        "wrong_acc": 0,
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Dual-GPU Best-of-K Lane Scheduler & Calibrated PRM Scorer")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--k", type=int, default=4)
+    args = ap.parse_args()
+    if args.self_test:
+        res = run_self_test()
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    print(json.dumps({"schema": SCHEMA, "lanes": resolve_dual_gpu_lanes(args.k)}, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
