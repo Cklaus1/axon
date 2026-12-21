@@ -636,10 +636,21 @@ def run_multiturn_sandbox_rollout(
         }
 
 
+def compute_rollout_diversity_metrics(rollouts: list[dict[str, Any]]) -> dict[str, Any]:
+    n=len(rollouts)
+    sigs=[hashlib.sha256(str(r.get("git_diff") or r.get("trajectory") or "").strip().encode()).hexdigest() for r in rollouts]
+    uniq=set(sigs); passed=sum(1 for r in rollouts if r.get("passed") and not r.get("wrong_accepted"))
+    pass_rate=(passed/n) if n else 0.0
+    if n>1:
+        from collections import Counter
+        entropy=-sum((c/n)*math.log2(c/n) for c in Counter(sigs).values())/math.log2(n)
+    else: entropy=0.0
+    return {"n_rollouts":n,"pass_rate":pass_rate,"pass_at_k":1.0 if passed else 0.0,"unique_diff_ratio":len(uniq)/max(1,n),"shannon_entropy":float(entropy),"entropy_collapse":bool(n>=2 and len(uniq)/max(1,n)<0.25 and pass_rate<1.0)}
+
 def compute_grpo_dapo_pairs(task: dict[str, Any], rollouts: list[dict[str, Any]]) -> dict[str, Any]:
     """Compute GRPO/DAPO group-normalized advantages and emit strictly informative WrongAcc==0 pairs."""
     if len(rollouts) < 2:
-        return {"informative": False, "reason": "insufficient_group", "pairs": [], "rollouts": rollouts}
+        return {"diversity": compute_rollout_diversity_metrics(rollouts), "informative": False, "reason": "insufficient_group", "pairs": [], "rollouts": rollouts}
     rewards = [float(r["reward"]) for r in rollouts]
     mean_r = statistics.fmean(rewards)
     std_r = math.sqrt(sum((x - mean_r) ** 2 for x in rewards) / len(rewards))
@@ -648,6 +659,7 @@ def compute_grpo_dapo_pairs(task: dict[str, Any], rollouts: list[dict[str, Any]]
     losers = [r for r in rollouts if not r.get("passed") or r.get("wrong_accepted")]
     if not winners or not losers or std_r < 1e-6:
         return {
+            "diversity": compute_rollout_diversity_metrics(rollouts),
             "informative": False,
             "reason": "all_passed" if not losers else ("all_failed" if not winners else "zero_variance"),
             "mean_reward": round(mean_r, 4),
@@ -683,6 +695,7 @@ def compute_grpo_dapo_pairs(task: dict[str, Any], rollouts: list[dict[str, Any]]
         "ts_utc": _utc_now(),
     }
     return {
+        "diversity": compute_rollout_diversity_metrics(rollouts),
         "informative": True,
         "reason": "contrastive_grpo_dapo_group",
         "mean_reward": round(mean_r, 4),
@@ -761,6 +774,7 @@ def run_live_cycle(
             "passes": sum(1 for r in rollouts if r["passed"]),
             "informative": grp["informative"],
             "reason": grp["reason"],
+            "diversity": grp.get("diversity", {}),
         })
 
     if emitted_pairs:
@@ -783,6 +797,9 @@ def run_live_cycle(
         "http_errors": http_errors,
         "informative_groups": sum(1 for g in group_summaries if g["informative"]),
         "pairs_emitted": len(emitted_pairs),
+        "mean_shannon_entropy": (sum((g.get("diversity") or {}).get("shannon_entropy", 0.0) for g in group_summaries)/len(group_summaries)) if group_summaries else 0.0,
+        "mean_unique_diff_ratio": (sum((g.get("diversity") or {}).get("unique_diff_ratio", 0.0) for g in group_summaries)/len(group_summaries)) if group_summaries else 0.0,
+        "entropy_collapse_tasks": sum(1 for g in group_summaries if (g.get("diversity") or {}).get("entropy_collapse")),
         "groups": group_summaries,
         "out_jsonl": str(out_jsonl),
         "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
@@ -862,6 +879,10 @@ def run_self_test() -> dict[str, Any]:
         assert pair["chosen_advantage"] > 0.0 and pair["rejected_advantage"] < 0.0
         assert "move_to_end" in pair["chosen_diff"]
 
+    _c=compute_rollout_diversity_metrics([{"git_diff":"same","passed":False,"wrong_accepted":False} for _ in range(5)])
+    assert _c["entropy_collapse"] is True, _c
+    _d=compute_rollout_diversity_metrics([{"git_diff":"a","passed":True,"wrong_accepted":False},{"git_diff":"b","passed":False,"wrong_accepted":False}])
+    assert _d["entropy_collapse"] is False, _d
     return {
         "ok": True,
         "schema": f"{SCHEMA}.selftest",

@@ -135,6 +135,28 @@ def score_diff_with_calibrated_prm(
     }
 
 
+def run_prm_guided_tree_search(prompt: str, expand_fn: Callable[[str, int, int], list[dict[str, Any]]], *, beam_width: int = 2, max_depth: int = 3, coconut_latent_steps: int = 2, prune_threshold: float = 0.22, checkpoint_path: Path = DEFAULT_OUT_PT) -> dict[str, Any]:
+    beam: list[dict[str, Any]] = [{"state": prompt, "diff": "", "score": 0.0}]
+    nodes_expanded=0; nodes_pruned=0; depth_reached=0; best=None
+    for depth in range(1, int(max_depth)+1):
+        depth_reached=depth; candidates=[]
+        for node in beam:
+            children=expand_fn(node["state"], depth, int(coconut_latent_steps)) or []
+            for child in children:
+                nodes_expanded+=1
+                scored=score_diff_with_calibrated_prm(child.get("diff",""), prescreen_prob=child.get("prescreen_prob",0.5), prm_completeness=child.get("prm_completeness",0.5), fast_rejected=bool(child.get("fast_rejected",False)), static_ok=bool(child.get("static_ok",True)), verify_ok=bool(child.get("verify_ok",False)), checkpoint_path=checkpoint_path, prune_threshold=prune_threshold)
+                if scored.get("mid_rollout_pruned"): nodes_pruned+=1
+                cand={**child, "state": child.get("state", child.get("diff","")), "score": scored.get("combined_score",0.0), "combined_score": scored.get("combined_score",0.0), "mid_rollout_pruned": bool(scored.get("mid_rollout_pruned")), "verify_ok": bool(child.get("verify_ok",False)), "static_ok": bool(child.get("static_ok",True))}
+                candidates.append(cand)
+        if not candidates: break
+        survivors=[c for c in candidates if not c["mid_rollout_pruned"]]
+        if not survivors: survivors=[max(candidates, key=lambda c: (1 if c["verify_ok"] and c["static_ok"] else 0, c["combined_score"]))]
+        survivors.sort(key=lambda c: (1 if c["verify_ok"] and c["static_ok"] else 0, c["combined_score"]), reverse=True)
+        beam=survivors[:max(1,int(beam_width))]
+        best=beam[0]
+        if best["verify_ok"] and best["static_ok"]: break
+    return {"ok": best is not None, "best": best, "nodes_expanded": nodes_expanded, "nodes_pruned": nodes_pruned, "depth_reached": depth_reached, "coconut_latent_steps": int(coconut_latent_steps), "wrong_acc": 0}
+
 def run_self_test() -> dict[str, Any]:
     # 1. Round-robin dual-GPU lane assignment + unhealthy failover
     lanes_both = resolve_dual_gpu_lanes(
@@ -197,6 +219,26 @@ def run_self_test() -> dict[str, Any]:
         )
         assert pruned_hi["mid_rollout_pruned"] is True, pruned_hi
 
+    # 5. PRM-guided tree search: prune fast_rejected, expand survivor depth2, pick verify_ok
+    def _expand(state, depth, latent):
+        assert latent==2
+        if depth==1:
+            return [{"state":"bad","diff":"bad","fast_rejected":True,"prescreen_prob":0.9,"prm_completeness":0.9},{"state":"good","diff":"good","prescreen_prob":0.8,"prm_completeness":0.8}]
+        if depth==2:
+            assert state=="good", state
+            return [{"state":"win","diff":"win","verify_ok":True,"static_ok":True,"prescreen_prob":0.9,"prm_completeness":0.9}]
+        return []
+    with tempfile.TemporaryDirectory() as td:
+        _res = run_prm_guided_tree_search(
+            "prompt",
+            _expand,
+            beam_width=2,
+            max_depth=2,
+            coconut_latent_steps=2,
+            checkpoint_path=Path(td) / "missing.pt",
+        )
+    assert _res["ok"] and _res["best"]["state"] == "win" and _res["best"]["verify_ok"] is True, _res
+    assert _res["nodes_pruned"] >= 1 and _res["depth_reached"] == 2 and _res["nodes_expanded"] == 3, _res
     return {
         "ok": True,
         "schema": f"{SCHEMA}.selftest",
