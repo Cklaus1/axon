@@ -36,6 +36,21 @@ button.ok{background:var(--ok);color:#04101f}button.danger{background:var(--dang
   <div class="row"><input id="peer-id" placeholder="Tailscale peer ID"><button id="btn-quarantine" class="danger">Quarantine Peer</button></div>
 </section>
 <section><h2>Agent Rooms &amp; Budget Meters</h2><div id="budgets"></div></section>
+<section><h2>System Settings</h2>
+  <div id="settings-box" class="card">Connecting...</div>
+  <div class="row"><label>Power Profile <select id="set-power"><option value="balanced">balanced</option><option value="performance">performance</option><option value="power_saver">power_saver</option></select></label></div>
+  <div class="row"><label>Audio Volume % <input id="set-volume" type="number" min="0" max="100" value="50"></label><label>Display Scale % <input id="set-scale" type="number" min="100" max="300" value="100"></label></div>
+  <div class="row"><label><input id="set-wifi" type="checkbox"> Wi-Fi</label><label><input id="set-hdr" type="checkbox"> HDR</label><button id="btn-settings">Apply Settings</button></div>
+</section>
+<section><h2>World File Explorer</h2>
+  <div class="row"><input id="file-dir" placeholder="Directory (default: world root)"><button id="btn-files">List Files</button></div>
+  <div id="files"></div>
+</section>
+<section><h2>Panic Kill-Switch</h2>
+  <p>Stops all agents and cloud calls immediately.</p>
+  <button id="btn-panic" class="danger">Panic Kill-Switch</button>
+  <div id="panic-status" class="card">Armed</div>
+</section>
 </main>
 <script>
 function authHeaders(){const t=document.getElementById('tok').value.trim();return t?{'Authorization':'Bearer '+t,'Content-Type':'application/json'}:{'Content-Type':'application/json'};}
@@ -45,7 +60,7 @@ async function refresh(){
     const r=await fetch('/api/snapshot',{headers:authHeaders()});
     if(!r.ok){document.getElementById('shield-box').textContent='Auth required ('+r.status+')';return;}
     const d=await r.json();
-    document.getElementById('focus').textContent='Focus: '+String(d.mission_control.focus_mode||'');
+    renderSettings(d.mission_control.settings);document.getElementById('focus').textContent='Focus: '+String(d.mission_control.focus_mode||'');
     document.getElementById('doctor-badge').textContent=`Doctor: ${d.doctor.passed_checks}/${d.doctor.total_checks} (${d.doctor.compliance_pct}%) · ${d.doctor.coreutils_installed} .ax`;
     const bEl=document.getElementById('budgets'); bEl.replaceChildren();
     const budgets=d.mission_control.budgets||[];
@@ -74,4 +89,12 @@ async function quarantinePeer(){const p=document.getElementById('peer-id').value
 document.getElementById('btn-connect').addEventListener('click',refresh);
 document.getElementById('btn-search').addEventListener('click',runSearch);
 document.getElementById('btn-quarantine').addEventListener('click',quarantinePeer);
+
+function renderSettings(s){const el=document.getElementById('settings-box');if(!s){el.textContent='No settings yet.';return;}el.textContent=`Power Profile: ${s.power_profile} · Audio Volume: ${s.audio_volume_pct}%${s.audio_muted?' (muted)':''} · Display Scale: ${s.display_scale_pct}% · Wi-Fi: ${s.wifi_enabled?'on':'off'} · HDR: ${s.hdr_enabled?'on':'off'}`;const pp=document.getElementById('set-power');if(pp)pp.value=s.power_profile;const v=document.getElementById('set-volume');if(v)v.value=s.audio_volume_pct;const sc=document.getElementById('set-scale');if(sc)sc.value=s.display_scale_pct;const w=document.getElementById('set-wifi');if(w)w.checked=!!s.wifi_enabled;const hd=document.getElementById('set-hdr');if(hd)hd.checked=!!s.hdr_enabled;}
+async function applySettings(){const body={power_profile:document.getElementById('set-power').value,audio_volume_pct:Number(document.getElementById('set-volume').value),audio_muted:false,wifi_enabled:document.getElementById('set-wifi').checked,bluetooth_enabled:false,vpn_mesh_active:false,display_scale_pct:Number(document.getElementById('set-scale').value),hdr_enabled:document.getElementById('set-hdr').checked};try{await fetch('/api/settings',{method:'POST',headers:authHeaders(),body:JSON.stringify(body)});}catch(e){}refresh();}
+async function listFiles(){const el=document.getElementById('files');el.replaceChildren();const dir=document.getElementById('file-dir').value.trim();const r=await fetch('/api/files'+(dir?'?dir='+encodeURIComponent(dir):''),{headers:authHeaders()});if(!r.ok){el.appendChild(makeCard('File listing unavailable ('+r.status+').'));return;}const d=await r.json();const entries=d.entries||d.files||[];if(!entries.length){el.appendChild(makeCard('No files.'));return;}for(const f of entries){const c=document.createElement('div');c.className='card';c.textContent=`${f.name} (${f.is_dir?'dir':'file'}, ${f.size} bytes)`;const prov=f.provenance?`agent=${f.provenance.agent_id} goal=${f.provenance.goal_id} world=${f.provenance.world_id} sha256=${f.sha256||''}`:(f.sha256?`sha256=${f.sha256}`:'no provenance');c.title=prov;c.setAttribute('data-provenance',prov);el.appendChild(c);}}
+async function panicKill(){if(!window.confirm('Panic Kill-Switch: stop all agents?'))return;const el=document.getElementById('panic-status');el.textContent='Kill-Switch triggered...';try{const r=await fetch('/api/panic',{method:'POST',headers:authHeaders(),body:'{}'});el.textContent=r.ok?'Kill-Switch acknowledged.':'Kill-Switch request failed ('+r.status+') — agents may still be running.';}catch(e){el.textContent='Kill-Switch request failed — agents may still be running.';}}
+document.getElementById('btn-settings').addEventListener('click',applySettings);
+document.getElementById('btn-files').addEventListener('click',listFiles);
+document.getElementById('btn-panic').addEventListener('click',panicKill);
 </script></body></html>
