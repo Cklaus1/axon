@@ -465,6 +465,24 @@ def _assert_not_gpu1_endpoint(endpoint: str, label: str = "local reviewer") -> N
         raise ValueError(f"Refusing GPU 1 endpoint for {label}: {endpoint}")
 
 
+def _score_archevolve_prm_meta(
+    diff_text: str, *, static_ok: bool, verify_ok: bool, base_prob: float = 0.5
+) -> dict[str, Any] | None:
+    try:
+        from archevolve_prm_verifier import score_candidate_diff_calibrated
+    except Exception:
+        return None
+    try:
+        result = score_candidate_diff_calibrated(
+            diff_text, static_ok=static_ok, verify_ok=verify_ok, base_prob=base_prob
+        )
+    except Exception:
+        return None
+    if isinstance(result, dict) and result.get("available") is True:
+        return result
+    return None
+
+
 def evaluate_smallmodel_fastpath(
     *,
     diff_text: str,
@@ -473,6 +491,7 @@ def evaluate_smallmodel_fastpath(
     smallmodel_shadow: dict[str, Any] | None,
     calibration_report: dict[str, Any] | None,
     fastpath_enabled: bool = False,
+    calibrated_prm_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fail-closed eligibility check for selective `axon-small-reviewer` fast-path (skip Neon).
 
@@ -493,6 +512,25 @@ def evaluate_smallmodel_fastpath(
         if tok in low_diff:
             reasons.append(f"forbidden_diff_token:{tok}")
             break
+
+    # Calibrated ArchEvolve PRM fast-path: bypass uncalibrated smallmodel checks
+    # when PRM metrics + prob pass, but only after static/verify/size/forbidden gates.
+    if not reasons and isinstance(calibrated_prm_meta, dict) and calibrated_prm_meta.get("available") is True:
+        try:
+            _auc = float(calibrated_prm_meta.get("val_auc") or 0.0)
+            _ece = float(calibrated_prm_meta.get("val_ece") if calibrated_prm_meta.get("val_ece") is not None else 1.0)
+            _prob = float(calibrated_prm_meta.get("prob") or 0.0)
+        except (TypeError, ValueError):
+            _auc, _ece, _prob = 0.0, 1.0, 0.0
+        if math.isfinite(_auc) and _auc >= FASTPATH_MIN_ACTIVE_AUC and math.isfinite(_ece) and _ece <= FASTPATH_MAX_ACTIVE_ECE and math.isfinite(_prob) and _prob >= FASTPATH_MIN_PROB_FLOOR:
+            audit_sampled = (int(hashlib.sha256(diff_text.encode("utf-8", errors="replace")).hexdigest()[:8], 16) % 10) == 0
+            return {
+                "eligible": True,
+                "applied": bool(fastpath_enabled and not audit_sampled),
+                "audit_sampled": audit_sampled,
+                "reasons": [],
+                "critic": "archevolve_prm_verifier",
+            }
 
     active_cal = (
         calibration_report.get("active_version_smallmodel_shadow")
@@ -551,6 +589,7 @@ def evaluate_smallmodel_fastpath(
         "applied": applied,
         "audit_sampled": audit_sampled,
         "reasons": reasons,
+        "critic": "axon_small_reviewer",
     }
 
 
@@ -1118,6 +1157,14 @@ def run_dual_review(
         except Exception:
             cal_report = None
 
+    archevolve_prm_meta: dict[str, Any] | None = None
+    if local_fn is None:
+        archevolve_prm_meta = _score_archevolve_prm_meta(
+            diff_text,
+            static_ok=bool(static_report.get("ok")),
+            verify_ok=bool(verify_report and verify_report.get("ok")),
+            base_prob=float(((smallmodel_shadow or {}).get("probs") or {}).get(ndv.VERDICT_APPROVE, 0.5) or 0.5),
+        )
     fastpath_eval = evaluate_smallmodel_fastpath(
         diff_text=diff_text,
         static_report=static_report,
@@ -1125,6 +1172,7 @@ def run_dual_review(
         smallmodel_shadow=smallmodel_shadow,
         calibration_report=cal_report,
         fastpath_enabled=fastpath_enabled,
+        calibrated_prm_meta=archevolve_prm_meta,
     )
 
     def _run_local() -> dict[str, Any]:
@@ -1267,6 +1315,8 @@ def run_dual_review(
         "smallmodel_fastpath_applied": bool(smallmodel_fastpath_applied),
         "smallmodel_fastpath_audit_sampled": bool(fastpath_eval["audit_sampled"]),
         "smallmodel_fastpath_reasons": list(fastpath_eval["reasons"]),
+        "fastpath_critic": fastpath_eval.get("critic", "axon_small_reviewer"),
+        "archevolve_prm_meta": archevolve_prm_meta,
         "local_ok": bool(local_res.get("ok")),
         "local_backend": str(local_res.get("local_backend") or "custom"),
         "local_adapter_sha256": str(local_res.get("local_adapter_sha256") or ""),
@@ -1686,6 +1736,22 @@ class _SelfTest(unittest.TestCase):
             )
             self.assertEqual(neon_calls["n"], 1)
             self.assertFalse(out_rej["receipt"]["smallmodel_fastpath_applied"])
+
+    def test_archevolve_prm_fastpath_bypasses_uncalibrated_smallmodel(self) -> None:
+        clean_diff = "+++ b/tools/prm_helper.py\n@@ -1 +1 @@\n+x = 7\n"
+        while (int(hashlib.sha256(clean_diff.encode("utf-8")).hexdigest()[:8], 16) % 10) == 0:
+            clean_diff += "# pad\n"
+        uncal_sm = {"available": True, "decision": ndv.VERDICT_APPROVE, "confidence": 0.9, "probs": {"APPROVE": 0.9}}
+        uncal_cal = {"active_version_smallmodel_shadow": {"present": True, "samples": 200, "roc_auc": 0.56, "ece": 0.31, "max_coverage_at_2pct_risk_pct": 10.0, "recommended_approve_threshold": 0.75}}
+        prm = {"available": True, "prob": 0.85, "val_auc": 0.7582, "val_ece": 0.0342}
+        r = evaluate_smallmodel_fastpath(diff_text=clean_diff, static_report={"ok": True}, verify_report={"ok": True}, smallmodel_shadow=uncal_sm, calibration_report=uncal_cal, fastpath_enabled=True, calibrated_prm_meta=prm)
+        self.assertTrue(r["eligible"]); self.assertTrue(r["applied"]); self.assertEqual(r["critic"], "archevolve_prm_verifier")
+        for kwargs, label in [({"static_report": {"ok": False}}, "static"), ({"verify_report": {"ok": False}}, "verify")]:
+            base = dict(diff_text=clean_diff, static_report={"ok": True}, verify_report={"ok": True}, smallmodel_shadow=uncal_sm, calibration_report=uncal_cal, fastpath_enabled=True, calibrated_prm_meta=prm)
+            base.update(kwargs)
+            self.assertFalse(evaluate_smallmodel_fastpath(**base)["eligible"], label)
+        r_forbid = evaluate_smallmodel_fastpath(diff_text="+++ b/tools/forge_inkling_eval/dual_code_reviewer.py\n+x=1\n", static_report={"ok": True}, verify_report={"ok": True}, smallmodel_shadow=uncal_sm, calibration_report=uncal_cal, fastpath_enabled=True, calibrated_prm_meta=prm)
+        self.assertFalse(r_forbid["eligible"])
 
     def test_resolve_smallmodel_fastpath_auto_mode(self) -> None:
         """Hermetic: resolve_smallmodel_fastpath_enabled auto-mode and gate interaction."""
