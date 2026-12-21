@@ -38,6 +38,7 @@ pub mod keyring_store;
 pub mod killchan;
 pub mod latch;
 pub mod ledger;
+pub mod live_transport;
 pub mod living_rsi;
 pub mod manifest;
 pub mod mc_server;
