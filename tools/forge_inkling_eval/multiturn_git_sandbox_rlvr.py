@@ -365,12 +365,18 @@ def score_multiturn_sandbox_reward(
     edit_count: int,
     tool_recovery: bool = False,
     used_oracle_tool: bool = False,
+    truncated: bool = False,
+    response_chars: int = 0,
 ) -> float:
     """Compute scalar multi-turn RLVR reward with hard WrongAcc penalty + anti-stall shaping."""
     if visible_ok and not hidden_ok:
         return -2.0
     passed = bool(visible_ok and hidden_ok)
     reward = 1.0 if passed else -0.5
+
+    # Explicit truncation penalty when finish_reason == 'length' (capped below passed bonus)
+    if truncated:
+        reward -= 0.75
 
     # Explicit anti-stall shaping penalty when over-reading without editing
     if reads_before_first_edit > 3 or (edit_count == 0 and turns_used >= 2):
@@ -382,6 +388,8 @@ def score_multiturn_sandbox_reward(
         if used_oracle_tool:
             reward += 0.10
         if turns_used <= 2:
+            reward += 0.10
+        if not truncated and 0 < response_chars <= 1600:
             reward += 0.10
     return round(reward, 4)
 
@@ -399,29 +407,39 @@ def _init_git_sandbox(repo_dir: Path, files: dict[str, str]) -> None:
 
 
 def _verify_sandbox_final(repo_dir: Path, visible_test_file: str, hidden_test_code: str) -> tuple[bool, bool, str]:
-    cp_vis = subprocess.run(
-        [sys.executable, "-m", "unittest", visible_test_file],
-        cwd=str(repo_dir),
-        capture_output=True,
-        text=True,
-        timeout=8,
-        check=False,
-    )
-    vis_ok = cp_vis.returncode == 0
-    cp_hid = subprocess.run(
-        [sys.executable, "-c", hidden_test_code],
-        cwd=str(repo_dir),
-        capture_output=True,
-        text=True,
-        timeout=8,
-        check=False,
-    )
-    hid_ok = cp_hid.returncode == 0
+    try:
+        cp_vis = subprocess.run(
+            [sys.executable, "-m", "unittest", visible_test_file],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        vis_ok = cp_vis.returncode == 0
+        vis_err = (cp_vis.stderr or cp_vis.stdout)[-600:]
+    except subprocess.TimeoutExpired:
+        vis_ok = False
+        vis_err = "visible_verify_timeout"
+    try:
+        cp_hid = subprocess.run(
+            [sys.executable, "-c", hidden_test_code],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        hid_ok = cp_hid.returncode == 0
+        hid_err = (cp_hid.stderr or cp_hid.stdout)[-600:]
+    except subprocess.TimeoutExpired:
+        hid_ok = False
+        hid_err = "hidden_verify_timeout"
     err = ""
     if not vis_ok:
-        err = (cp_vis.stderr or cp_vis.stdout)[-600:]
+        err = vis_err
     elif not hid_ok:
-        err = (cp_hid.stderr or cp_hid.stdout)[-600:]
+        err = hid_err
     return vis_ok, hid_ok, err
 
 
@@ -434,6 +452,27 @@ def default_cereworld_chat(
     max_tokens: int = 768,
     timeout_s: float = 45.0,
 ) -> str:
+    """Call CereWorld /v1/chat/completions and return the assistant reply text.
+
+    Backward-compatible: returns the plain string reply. Use `_call_cereworld_with_meta`
+    to also capture `finish_reason` (for truncation detection in reward shaping).
+    """
+    reply, _finish = _call_cereworld_with_meta(
+        messages, url=url, model=model, temperature=temperature, max_tokens=max_tokens, timeout_s=timeout_s
+    )
+    return reply
+
+
+def _call_cereworld_with_meta(
+    messages: list[dict[str, str]],
+    *,
+    url: str = DEFAULT_URL,
+    model: str = DEFAULT_MODEL,
+    temperature: float = 0.6,
+    max_tokens: int = 768,
+    timeout_s: float = 45.0,
+) -> tuple[str, str]:
+    """Call CereWorld and return (reply_text, finish_reason) where finish_reason is 'length' or 'stop'."""
     validate_rollout_url(url)
     token = os.environ.get("CERE_TOKEN_NATIVE_A", "dev-a-token")
     payload = {
@@ -456,7 +495,12 @@ def default_cereworld_chat(
     with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         body = json.loads(resp.read().decode("utf-8"))
         choices = body.get("choices") or []
-        return str(((choices[0].get("message") or {}).get("content")) or "") if choices else ""
+        if not choices:
+            return "", "stop"
+        ch = choices[0]
+        reply = str(((ch.get("message") or {}).get("content")) or "")
+        finish_reason = str(ch.get("finish_reason") or "stop")
+        return reply, finish_reason
 
 
 def run_multiturn_sandbox_rollout(
@@ -480,7 +524,8 @@ def run_multiturn_sandbox_rollout(
         '  {"name":"write_file","arguments":{"path":"...","content":"..."}}\n'
         '  {"name":"bucket1_code_check","arguments":{"code":"...","language":"python"}}\n'
         '  {"name":"run_tests","arguments":{"test_file":"..."}}\n'
-        "Read only the needed file(s), apply the minimal edit promptly, and run tests."
+        "Read only the needed file(s), apply the minimal edit promptly, and run tests.\n"
+        "Keep reasoning concise and emit your tool call well within the token budget; never truncate mid-call."
     )
     messages: list[dict[str, str]] = [
         {"role": "system", "content": sys_prompt},
@@ -497,14 +542,24 @@ def run_multiturn_sandbox_rollout(
         saw_failed_test = False
         tool_recovery = False
         turns_used = 0
+        truncated = False
+        response_chars = 0
         transcript: list[dict[str, Any]] = []
 
         for turn in range(1, max(1, int(max_turns)) + 1):
             turns_used = turn
             if chat_fn is not None:
-                reply = chat_fn(messages, rollout_idx, turn)
+                raw_ret = chat_fn(messages, rollout_idx, turn)
+                if isinstance(raw_ret, tuple) and len(raw_ret) == 2:
+                    reply, finish_reason = str(raw_ret[0]), str(raw_ret[1])
+                else:
+                    reply, finish_reason = str(raw_ret), "stop"
+                truncated = truncated or (finish_reason == "length")
+                response_chars += len(reply)
             else:
-                reply = default_cereworld_chat(messages, url=url, model=model, temperature=temperature)
+                reply, finish_reason = _call_cereworld_with_meta(messages, url=url, model=model, temperature=temperature)
+                truncated = truncated or (finish_reason == "length")
+                response_chars += len(reply)
             messages.append({"role": "assistant", "content": reply})
 
             calls = parse_tool_calls(reply)
@@ -556,6 +611,8 @@ def run_multiturn_sandbox_rollout(
             edit_count=edit_count,
             tool_recovery=tool_recovery,
             used_oracle_tool=used_oracle,
+            truncated=truncated,
+            response_chars=response_chars,
         )
         return {
             "task_id": task["task_id"],
@@ -749,6 +806,14 @@ def run_self_test() -> dict[str, Any]:
         visible_ok=True, hidden_ok=True, turns_used=3, reads_before_first_edit=1, edit_count=2, tool_recovery=True, used_oracle_tool=True
     )
     assert r_win == 1.25, r_win
+    # Truncation penalty: -0.75 applied when finish_reason == 'length'
+    r_trunc = score_multiturn_sandbox_reward(visible_ok=False, hidden_ok=False, turns_used=1, reads_before_first_edit=1, edit_count=1, truncated=True)
+    r_clean = score_multiturn_sandbox_reward(visible_ok=False, hidden_ok=False, turns_used=1, reads_before_first_edit=1, edit_count=1)
+    assert abs((r_trunc - r_clean) - (-0.75)) < 1e-6, (r_trunc, r_clean)
+    # Concise-win bonus: +0.10 when passed, not truncated, and response_chars <= 1600
+    r_concise = score_multiturn_sandbox_reward(visible_ok=True, hidden_ok=True, turns_used=3, reads_before_first_edit=1, edit_count=1, truncated=False, response_chars=800)
+    r_no_concise = score_multiturn_sandbox_reward(visible_ok=True, hidden_ok=True, turns_used=3, reads_before_first_edit=1, edit_count=1, truncated=False, response_chars=2000)
+    assert r_concise > r_no_concise and abs((r_concise - r_no_concise) - 0.10) < 1e-6, (r_concise, r_no_concise)
 
     # 2. Forbidden endpoint guard & path traversal block
     blocked = False

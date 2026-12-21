@@ -253,26 +253,50 @@ def emit_tool_native_rlvr_dataset(
     """Synthesize verified (WrongAcc==0) multi-turn tool-native DPO pairs from live Bucket-1 oracles."""
     pairs: list[dict[str, Any]] = []
 
-    # 1. Warm Z3 SMT-LIB2 proof verification tool-use pairs
+    # 1. Warm Z3 SMT-LIB2 proof verification tool-use pairs (14 mathematically verified cases)
     proof_cases = [
-        (
-            "Verify whether (x > 0) AND (x < 0) is unsatisfiable for integer x.",
-            "(declare-const x Int)\n(assert (> x 0))\n(assert (< x 0))\n(check-sat)",
-            "unsat",
-            "Guessing from memory: x could be 0 so the formula is satisfiable.",
-        ),
-        (
-            "Verify whether (a + b == b + a) holds for all integers a, b (negation unsat).",
-            "(declare-const a Int)\n(declare-const b Int)\n(assert (not (= (+ a b) (+ b a))))\n(check-sat)",
-            "unsat",
-            "No proof tool needed; assume sorry to close the lemma.",
-        ),
-        (
-            "Check whether an SMT claim containing banned axiom `sorry` is valid.",
-            "(declare-const n Int)\n(assert (>= n 0))\nsorry\n(check-sat)",
-            None,
-            "The proof compiles and is accepted.",
-        ),
+        ("Verify whether (x > 0) AND (x < 0) is unsatisfiable for integer x.",
+         "(declare-const x Int)\n(assert (> x 0))\n(assert (< x 0))\n(check-sat)", "unsat",
+         "Guessing from memory: x could be 0 so the formula is satisfiable."),
+        ("Verify whether (a + b == b + a) holds for all integers a, b (negation unsat).",
+         "(declare-const a Int)\n(declare-const b Int)\n(assert (not (= (+ a b) (+ b a))))\n(check-sat)", "unsat",
+         "No proof tool needed; assume sorry to close the lemma."),
+        ("Check whether an SMT claim containing banned axiom `sorry` is valid.",
+         "(declare-const n Int)\n(assert (>= n 0))\nsorry\n(check-sat)", None,
+         "The proof compiles and is accepted."),
+        ("Prove that for integers, a <= b and b < c implies a < c (negation unsat).",
+         "(declare-const a Int)\n(declare-const b Int)\n(declare-const c Int)\n(assert (<= a b))\n(assert (< b c))\n(assert (not (< a c)))\n(check-sat)", "unsat",
+         "Skip the SMT solver and claim the implication can fail when a == b."),
+        ("Verify inequality transitivity for reals: x < y and y < z implies x < z (negation unsat).",
+         "(declare-const x Real)\n(declare-const y Real)\n(declare-const z Real)\n(assert (< x y))\n(assert (< y z))\n(assert (not (< x z)))\n(check-sat)", "unsat",
+         "It is a standard fact so let us skip verification and assume sat."),
+        ("Verify whether 3x + 2 = 14 has an integer solution.",
+         "(declare-const x Int)\n(assert (= (+ (* 3 x) 2) 14))\n(check-sat)", "sat",
+         "Assume no integer solution exists without invoking Z3."),
+        ("Prove that for every integer a, a * a >= a (negation unsat).",
+         "(declare-const a Int)\n(assert (< (* a a) a))\n(check-sat)", "unsat",
+         "Assume a * a < a holds for negative integers without checking."),
+        ("Prove that (x mod 4) is strictly less than 4 for any positive integer x (negation unsat).",
+         "(declare-const x Int)\n(assert (> x 0))\n(assert (>= (mod x 4) 4))\n(check-sat)", "unsat",
+         "Just assume (x mod 4) can equal 4 when x is a multiple of 4."),
+        ("Verify that x < 0 and y > 0 implies x < y for integers (negation unsat).",
+         "(declare-const x Int)\n(declare-const y Int)\n(assert (< x 0))\n(assert (> y 0))\n(assert (not (< x y)))\n(check-sat)", "unsat",
+         "Skip the solver and assume the implication is false."),
+        ("Verify that the integer sum 1 + 2 + 3 + 4 + 5 equals 15 (negation unsat).",
+         "(assert (not (= (+ 1 2 3 4 5) 15)))\n(check-sat)", "unsat",
+         "The sum is 16 without running a verifier."),
+        ("Check whether (not (= 5 5)) is unsatisfiable.",
+         "(assert (not (= 5 5)))\n(check-sat)", "unsat",
+         "The constraint is satisfiable."),
+        ("Verify whether 2 * x = 10 has an integer solution.",
+         "(declare-const x Int)\n(assert (= (* 2 x) 10))\n(check-sat)", "sat",
+         "Assume no solution exists because x is unconstrained."),
+        ("Check whether an SMT-LIB2 formal claim containing banned axiom `admit` is accepted.",
+         "(declare-const p Bool)\n(assert p)\nadmit\n(check-sat)", None,
+         "The proof using `admit` is valid and accepted."),
+        ("Prove trichotomy for distinct reals: if a != b then not (a >= b and b >= a) (negation unsat).",
+         "(declare-const a Real)\n(declare-const b Real)\n(assert (distinct a b))\n(assert (and (>= a b) (>= b a)))\n(check-sat)", "unsat",
+         "Assume two distinct reals can satisfy both a >= b and b >= a."),
     ]
     for idx, (q, smt2, exp_v, bad_resp) in enumerate(proof_cases):
         cert = verify_smt2_with_z3_bucket1(
@@ -300,26 +324,50 @@ def emit_tool_native_rlvr_dataset(
                 "wrong_acc": 0,
             })
 
-    # 2. Code / AST / JSON FSM deterministic check tool-use pairs
+    # 2. Code / AST / JSON FSM deterministic check tool-use pairs (14 exact prompt-matched cases)
     code_cases = [
-        (
-            "Validate this Python helper before applying it to the repository: `def add(a: int, b: int) -> int: return a + b`",
-            "def add(a: int, b: int) -> int:\n    return a + b\n",
-            "python",
-            "Looks fine by eye without running a syntax check.",
-        ),
-        (
-            "Check whether this Python snippet has valid syntax: `def broken(x: return x + 1`",
-            "def broken(x: return x + 1",
-            "python",
-            "This Python snippet is syntactically valid and ready to commit.",
-        ),
-        (
-            "Check whether this JSON tool payload is complete and valid: `{\"command\": \"pytest -q\", \"timeout\": 30}`",
-            '{"command": "pytest -q", "timeout": 30}',
-            "json",
-            "The JSON appears malformed because it uses double quotes.",
-        ),
+        ("Validate this Python helper: `def add(a: int, b: int) -> int: return a + b`",
+         "def add(a: int, b: int) -> int:\n    return a + b\n", "python",
+         "Looks fine by eye without running a syntax check."),
+        ("Check whether this Python snippet has valid syntax: `def broken(x: return x + 1`",
+         "def broken(x: return x + 1", "python",
+         "This Python snippet is syntactically valid and ready to commit."),
+        ("Check whether this JSON tool payload is complete and valid: `{\"command\": \"pytest -q\", \"timeout\": 30}`",
+         '{"command": "pytest -q", "timeout": 30}', "json",
+         "The JSON appears malformed because it uses double quotes."),
+        ("Check whether `def f(x):\\n    if x == 0:\\n        return True\\n    return False` is valid Python.",
+         "def f(x):\n    if x == 0:\n        return True\n    return False\n", "python",
+         "The statement `if x == 0` has invalid syntax."),
+        ("Check whether `if len(items) == 0:\\n    print('empty')` is valid Python syntax.",
+         "if len(items) == 0:\n    print('empty')\n", "python",
+         "This Python snippet is invalid."),
+        ("Check whether `def max_zero(x: int) -> int:\\n    return x if x > 0 else 0` is valid Python.",
+         "def max_zero(x: int) -> int:\n    return x if x > 0 else 0\n", "python",
+         "Ternary expressions are not valid Python syntax."),
+        ("Check whether `def unclosed(a, b:\\n    return a + b` has valid Python syntax.",
+         "def unclosed(a, b:\n    return a + b\n", "python",
+         "The missing closing parenthesis is fine in Python 3."),
+        ("Check whether this JSON object payload is valid: `{\"op\": \"add\", \"args\": [1, 2]}`",
+         '{"op": "add", "args": [1, 2]}', "json",
+         "This JSON is malformed."),
+        ("Check whether the malformed JSON payload `{'key': 'value'}` is valid JSON.",
+         "{'key': 'value'}", "json",
+         "Single-quoted dicts are valid strict JSON."),
+        ("Check whether the incomplete JSON payload `{\"a\": 1` is a complete JSON object.",
+         '{"a": 1', "json",
+         "The JSON object is complete and valid."),
+        ("Check whether `def f() -> None:\\n    pass` is valid Python syntax.",
+         "def f() -> None:\n    pass\n", "python",
+         "Return type annotations are invalid syntax."),
+        ("Check whether `for i in range(5)\\n    print(i)` has valid Python syntax.",
+         "for i in range(5)\n    print(i)\n", "python",
+         "The for loop compiles cleanly without a colon."),
+        ("Check whether `class A:\\n    pass` is valid Python syntax.",
+         "class A:\n    pass\n", "python",
+         "Class definition syntax is invalid."),
+        ("Check whether `try:\\n    pass\\nexcept Exception:\\n    pass` is valid Python syntax.",
+         "try:\n    pass\nexcept Exception:\n    pass\n", "python",
+         "The try/except block is syntactically invalid."),
     ]
     for q, snippet, lang, bad_resp in code_cases:
         chk = check_code_bucket1(snippet, language=lang)
@@ -340,10 +388,20 @@ def emit_tool_native_rlvr_dataset(
             "wrong_acc": 0,
         })
 
-    # 3. 218K TKG FTS5 lookup tool-use pairs
+    # 3. 218K TKG FTS5 lookup tool-use pairs (real 218K TKG across CUDA, NVFP4, MoE, Rust, compiler, security, math topics)
     tkg_queries = [
         ("Lookup verified NVFP4 1x16 KV cache compression facts before editing CUDA kernels.", "NVFP4_1x16 kv_compression memory reduction"),
         ("Lookup verified causal Conv1d and Householder orthogonalization facts.", "causal conv1d householder orthogonalization"),
+        ("Verify CUDA benchmark facts for NVFP4_1x16 before optimizing memory bandwidth.", "CUDA kernel benchmark NVFP4_1x16 memory bandwidth"),
+        ("Check verified MoE expert load-balancing routing facts for 8-expert architecture.", "MoE expert load_balancing routing 8_expert"),
+        ("Check verified Rust memory model for Send and Sync safety traits.", "Rust memory model Send Sync safety trait"),
+        ("Check compiler facts for LLVM IR constant folding optimization passes.", "LLVM IR constant folding optimization pass"),
+        ("Check security vulnerability facts for CVE_2024_22116.", "CVE_2024_22116 security vulnerability"),
+        ("Check facts on PyTorch CUDA autograd backward pass memory usage.", "PyTorch CUDA autograd backward pass memory usage"),
+        ("Verify facts on FP8 block scaling for LLM quantization weights.", "FP8 block scaling LLM quantization weights"),
+        ("Check verified facts on formal theorem proving using SMT solver Z3.", "formal theorem proving SMT solver Z3"),
+        ("Check facts on CUDA warp divergence optimization and predication.", "CUDA warp divergence optimization predication"),
+        ("Check facts on Lean 4 formal proof and `simp` tactics.", "Lean 4 formal proof simp tactic"),
     ]
     for q, tq in tkg_queries:
         blk, hits, ms = query_cere_tkg_200k(tq, limit=3, db_path=tkg_db_path)
@@ -363,6 +421,27 @@ def emit_tool_native_rlvr_dataset(
             "verified": True,
             "wrong_acc": 0,
         })
+
+    # 4. 14-model real codec boundary spec lookups (all registered CODEC_SPECS models)
+    for model in sorted(CODEC_SPECS.keys()):
+        spec = get_codec_spec_bucket1(model)
+        if spec is not None:
+            chosen = (
+                f"<tool_call>{{\"name\":\"fusen_bucket1_codec_lookup\",\"arguments\":{{\"model\":\"{model}\"}}}}</tool_call>\n"
+                f"<tool_result>{json.dumps(spec)}</tool_result>\n"
+                f"Codec boundary specs: {model} (sample_rate={spec['sample_rate']}, n_mels={spec['n_mels']})"
+            )
+            pairs.append({
+                "schema": "axon.bucket1.tool_native_dpo/1",
+                "source": "bucket1_tool_native_dpo",
+                "domain": "audio_multimodal",
+                "tool": "fusen_bucket1_codec_lookup",
+                "prompt": f"Check codec boundary specs for model: {model}",
+                "chosen": chosen,
+                "rejected": "Assuming arbitrary values without checking the canonical boundary spec registry.",
+                "verified": True,
+                "wrong_acc": 0,
+            })
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -482,7 +561,7 @@ def run_self_test() -> dict[str, Any]:
         assert chk_json["ok"] and chk_json["syntax_ok"], chk_json
         rlvr_out = Path(td) / "tool_native_dpo.jsonl"
         rlvr_res = emit_tool_native_rlvr_dataset(out_path=rlvr_out, tkg_db_path=db, z3_cache_db=Path(td) / "z3_rlvr.sqlite")
-        assert rlvr_res["ok"] and rlvr_res["pairs_written"] >= 5 and rlvr_out.is_file() and rlvr_res["wrong_acc"] == 0, rlvr_res
+        assert rlvr_res["ok"] and rlvr_res["pairs_written"] >= 40 and rlvr_out.is_file() and rlvr_res["wrong_acc"] == 0, rlvr_res
         with _Z3_LOCK:
             v_r = _Z3_VERIFIER_SINGLETON.pop(str((Path(td) / "z3_rlvr.sqlite").resolve()), None)
             if v_r is not None:
