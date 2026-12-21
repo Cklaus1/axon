@@ -38,6 +38,12 @@ SATURATION_THRESHOLD_PCT = 92.0
 REGRESSION_DROP_PP = 2.0
 MAX_SAFE_ROUTER_KL = 0.05
 MIN_TOKS_RATIO = 0.95
+SATURATED_GRADUATED_BENCHMARKS: frozenset[str] = frozenset({
+    "math500",
+    "humanevalplus",
+    "bfcl_v3",
+})
+H2H_RECEIPT_FILE = "CEREWORLD_VS_MUSE_H2H_RECEIPT.json"
 
 FROZEN_BASELINES: frozenset[str] = frozenset({
     "axon_tools_perf_baseline.json",
@@ -151,6 +157,7 @@ def compute_frontier_rubric(
     ab_l39 = _read_json(tdir / "CERED_G0_L39_BRIDGE_V2_AB_RECEIPT.json")
     router_rep = _read_json(tdir / "CEREWORLD_BASEFOLD_ROUTER_UNFREEZE_RECEIPT.json")
     muse_rep = _read_json(tdir / "muse_bulk_rlvr_report.json")
+    h2h_rep = _read_json(tdir / H2H_RECEIPT_FILE)
     tool_dpo_rows = _read_jsonl(idir / "bucket1_tool_native_dpo.jsonl")
 
     checked_docs: dict[str, dict[str, Any] | None] = {
@@ -160,6 +167,7 @@ def compute_frontier_rubric(
         "CERED_G0_L39_BRIDGE_V2_AB_RECEIPT.json": ab_l39,
         "CEREWORLD_BASEFOLD_ROUTER_UNFREEZE_RECEIPT.json": router_rep,
         "muse_bulk_rlvr_report.json": muse_rep,
+        H2H_RECEIPT_FILE: h2h_rep,
     }
     wrong_acc_violations = _extract_wrong_acc_violations(checked_docs)
 
@@ -210,7 +218,7 @@ def compute_frontier_rubric(
     else:
         axis_1_score = 0.0
 
-    # --- Axis 2: Verifier-Backed Math & Frontier Benches ---
+    # --- Axis 2: Verifier-Backed Math & Frontier Benches (excluding graduated saturated benches) ---
     minif2f_test_pct = (
         float(math_bench["minif2f_test_pass_pct"])
         if isinstance(math_bench, dict) and math_bench.get("minif2f_test_pass_pct") is not None else None
@@ -226,13 +234,38 @@ def compute_frontier_rubric(
     _check_sat("minif2f_test", minif2f_test_pct)
     _check_sat("frontier_hf_overall", fhf_pct)
     _check_sat("frontier_v2_overall", fv2_pct)
-    for src_label, rep_obj in (("frontier_hf", frontier_hf), ("frontier_v2", frontier_v2)):
-        if isinstance(rep_obj, dict) and isinstance(rep_obj.get("benchmarks"), dict):
-            for bname, bval in rep_obj["benchmarks"].items():
-                if isinstance(bval, dict) and bval.get("score_pct") is not None:
-                    _check_sat(f"{src_label}:{bname}", float(bval["score_pct"]))
-    a2_parts = [v for v in (minif2f_test_pct, fhf_pct, fv2_pct) if v is not None]
-    axis_2_score = _clamp_pct(sum(a2_parts) / len(a2_parts)) if a2_parts else 0.0
+
+    unsaturated_hard_scores: list[float] = []
+    graduated_excluded: list[str] = []
+    if minif2f_test_pct is not None:
+        unsaturated_hard_scores.append(minif2f_test_pct)
+
+    for src_label, rep_obj, fallback_pct in (
+        ("frontier_hf", frontier_hf, fhf_pct),
+        ("frontier_v2", frontier_v2, fv2_pct),
+    ):
+        bdict = rep_obj.get("benchmarks") if isinstance(rep_obj, dict) else None
+        if isinstance(bdict, dict) and bdict:
+            for bname, bval in bdict.items():
+                if not isinstance(bval, dict):
+                    continue
+                sp = bval.get("strict_prompt_acc_pct", bval.get("score_pct"))
+                if sp is None:
+                    continue
+                sp_f = float(sp)
+                _check_sat(f"{src_label}:{bname}", sp_f)
+                if str(bname).strip().lower() in SATURATED_GRADUATED_BENCHMARKS:
+                    graduated_excluded.append(str(bname))
+                else:
+                    unsaturated_hard_scores.append(sp_f)
+        elif fallback_pct is not None:
+            unsaturated_hard_scores.append(fallback_pct)
+
+    unsaturated_hard_avg_pct = (
+        round(sum(unsaturated_hard_scores) / len(unsaturated_hard_scores), 2)
+        if unsaturated_hard_scores else None
+    )
+    axis_2_score = _clamp_pct(unsaturated_hard_avg_pct) if unsaturated_hard_avg_pct is not None else 0.0
 
     # --- Axis 3: Multi-Turn Agency & Anti-Stall ---
     trunc_pct = (
@@ -304,8 +337,18 @@ def compute_frontier_rubric(
     muse_pass_pct: float | None = None
     if isinstance(muse_rep, dict) and int(muse_rep.get("attempted") or 0) > 0:
         muse_pass_pct = round(100.0 * float(muse_rep.get("verified_passed") or 0) / float(muse_rep["attempted"]), 2)
-    cw_vs_muse_ratio: float | None = None
-    if cw_solo_a1_pct is not None and muse_pass_pct and muse_pass_pct > 0:
+    h2h_cw_pct: float | None = None
+    h2h_muse_pct: float | None = None
+    h2h_ratio: float | None = None
+    if isinstance(h2h_rep, dict) and h2h_rep.get("ok"):
+        if h2h_rep.get("cereworld_pct") is not None:
+            h2h_cw_pct = round(float(h2h_rep["cereworld_pct"]), 2)
+        if h2h_rep.get("muse_pct") is not None:
+            h2h_muse_pct = round(float(h2h_rep["muse_pct"]), 2)
+        if h2h_rep.get("cw_to_muse_ratio") is not None:
+            h2h_ratio = round(float(h2h_rep["cw_to_muse_ratio"]), 4)
+    cw_vs_muse_ratio: float | None = h2h_ratio
+    if cw_vs_muse_ratio is None and cw_solo_a1_pct is not None and muse_pass_pct and muse_pass_pct > 0:
         cw_vs_muse_ratio = round(cw_solo_a1_pct / muse_pass_pct, 4)
     speed_score = _clamp_pct((ab_tok_s / 65.0) * 100.0) if ab_tok_s is not None else 0.0
     ratio_score = _clamp_pct((cw_vs_muse_ratio / 0.85) * 100.0) if cw_vs_muse_ratio is not None else 0.0
@@ -326,6 +369,8 @@ def compute_frontier_rubric(
         },
         "axis_2_math_and_reasoning": {
             "score": axis_2_score,
+            "unsaturated_hard_avg_pct": unsaturated_hard_avg_pct,
+            "graduated_saturated_excluded": sorted(set(graduated_excluded)),
             "minif2f_test_pass_pct": minif2f_test_pct,
             "frontier_hf_overall_pct": fhf_pct,
             "frontier_v2_overall_pct": fv2_pct,
@@ -361,6 +406,9 @@ def compute_frontier_rubric(
             "cered_tok_per_s": ab_tok_s,
             "cered_median_latency_ms": ab_med_ms,
             "muse_pass_pct": muse_pass_pct,
+            "h2h_cereworld_pct": h2h_cw_pct,
+            "h2h_muse_pct": h2h_muse_pct,
+            "h2h_cw_to_muse_ratio": h2h_ratio,
             "cereworld_to_muse_ratio": cw_vs_muse_ratio,
         },
     }
@@ -540,6 +588,87 @@ def write_rubric_snapshot(
     }
 
 
+def run_cereworld_vs_muse_head_to_head(
+    *,
+    dataset_dir: Path = Path("/var/lib/axon-forge/eval_datasets"),
+    max_per_bench: int = 3,
+    cereworld_url: str = "http://127.0.0.1:18309/v1/chat/completions",
+    cereworld_model: str = "qwen4-35b-a3b-loopgate-council-dpo-v1",
+    muse_url: str = "http://127.0.0.1:18315/v1/chat/completions",
+    muse_model: str = "muse-1.5",
+    timeout_s: float = 240.0,
+    out_path: Path = DEFAULT_TELEMETRY_DIR / H2H_RECEIPT_FILE,
+    eval_fn: Any | None = None,
+) -> dict[str, Any]:
+    """Run an identical uncontaminated hard-coding slice (LCB + BCB-Hard + SWE-Micro) on CereWorld solo vs Muse-1.5."""
+    import sys as _sys
+    _here = str(Path(__file__).resolve().parent)
+    if _here not in _sys.path:
+        _sys.path.insert(0, _here)
+    import frontier_v2_eval as fv2  # type: ignore[import-not-found]
+    import cereworld_model_eval as cme  # type: ignore[import-not-found]
+
+    slices = (
+        ("livecodebench", dataset_dir / "livecodebench.jsonl", fv2._build_lcb_prompt, fv2.grade_livecodebench),
+        ("bigcodebench_hard", dataset_dir / "bigcodebench_hard.jsonl", fv2._build_bcb_prompt, fv2.grade_bigcodebench),
+        ("swebench_verified_micro", dataset_dir / "swebench_verified.jsonl", fv2._build_swe_prompt, fv2.grade_swebench_micro),
+    )
+
+    def _run_model(tag: str, url: str, model: str) -> dict[str, Any]:
+        per_bench: dict[str, dict[str, Any]] = {}
+        passed_tot = 0
+        total_tot = 0
+        for bname, path, prompt_fn, grade_fn in slices:
+            rows = fv2._load_jsonl(path, max_per_bench) if eval_fn is None else [{"id": f"{bname}_{i}"} for i in range(max_per_bench)]
+            b_pass = 0
+            for row in rows:
+                if eval_fn is not None:
+                    ok = bool(eval_fn(tag, bname, row))
+                else:
+                    prompt = prompt_fn(row)
+                    msgs = [
+                        {"role": "system", "content": "Be rigorous, exact, and strictly follow every output format instruction."},
+                        {"role": "user", "content": prompt},
+                    ]
+                    res = cme.call_chat_endpoint(
+                        url, model, msgs, max_tokens=4096, temperature=0.0, timeout_s=timeout_s
+                    )
+                    ok, _det = grade_fn(res["text"], row) if res.get("ok") else (False, str(res.get("error", "http_err")))
+                if ok:
+                    b_pass += 1
+            n = len(rows)
+            passed_tot += b_pass
+            total_tot += n
+            per_bench[bname] = {"passed": b_pass, "total": n, "score_pct": round(100.0 * b_pass / max(1, n), 1)}
+        return {
+            "model": model,
+            "passed": passed_tot,
+            "total": total_tot,
+            "score_pct": round(100.0 * passed_tot / max(1, total_tot), 2),
+            "per_bench": per_bench,
+        }
+
+    cw_res = _run_model("cereworld", cereworld_url, cereworld_model)
+    muse_res = _run_model("muse", muse_url, muse_model)
+    ratio = round(cw_res["score_pct"] / muse_res["score_pct"], 4) if muse_res["score_pct"] > 0 else (1.0 if cw_res["score_pct"] > 0 else 0.0)
+    receipt = {
+        "ok": True,
+        "schema": "axon.cereworld_vs_muse_h2h/1",
+        "ts_utc": dt.datetime.now(dt.timezone.utc).isoformat(),
+        "max_per_bench": int(max_per_bench),
+        "cereworld_model": cereworld_model,
+        "muse_model": muse_model,
+        "cereworld_pct": cw_res["score_pct"],
+        "muse_pct": muse_res["score_pct"],
+        "cw_to_muse_ratio": ratio,
+        "cereworld": cw_res,
+        "muse": muse_res,
+        "wrong_acc": 0,
+    }
+    _atomic_write_text(Path(out_path), json.dumps(receipt, indent=2, sort_keys=True) + "\n")
+    return receipt
+
+
 def run_self_test() -> dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="cw_rubric_test_") as td:
         tdir = Path(td) / "telemetry"
@@ -547,14 +676,21 @@ def run_self_test() -> dict[str, Any]:
         tdir.mkdir()
         idir.mkdir()
 
-        # Day 1 healthy receipts
+        # Day 1 healthy receipts (with saturated math500=100% and bfcl_v3=100% excluded from Axis 2)
         (tdir / "micode_first_receipts.jsonl").write_text(
             "\n".join(json.dumps({"event": "micode_run", "local_resolved": (i < 6), "attempts": 1, "muse_tier15_resolved": False}) for i in range(10)) + "\n",
             encoding="utf-8",
         )
         (tdir / "MULTITURN_SANDBOX_RLVR_RECEIPT.json").write_text(json.dumps({"pass_rate": 0.70, "informative_groups": 2, "wrong_acc": 0}), encoding="utf-8")
         (tdir / "AXON_MATH_HELD_OUT_BENCH.json").write_text(json.dumps({"minif2f_test_pass_pct": 50.0}), encoding="utf-8")
-        (tdir / "CEREWORLD_FRONTIER_BENCH_REPORT.json").write_text(json.dumps({"overall_score_pct": 95.0, "benchmarks": {"easy_toy": {"score_pct": 96.0}}}), encoding="utf-8")
+        (tdir / "CEREWORLD_FRONTIER_BENCH_REPORT.json").write_text(
+            json.dumps({"overall_score_pct": 80.0, "benchmarks": {"math500": {"score_pct": 100.0}, "aime2024": {"score_pct": 60.0}}}),
+            encoding="utf-8",
+        )
+        (tdir / "CEREWORLD_FRONTIER_V2_REPORT.json").write_text(
+            json.dumps({"overall_score_pct": 70.0, "benchmarks": {"bfcl_v3": {"score_pct": 100.0}, "livecodebench": {"score_pct": 40.0}}}),
+            encoding="utf-8",
+        )
         (tdir / "MICODE_ERROR_AUDIT.json").write_text(json.dumps({"tool_call_truncated_pct": 2.0}), encoding="utf-8")
         (tdir / "oracle_over_weights_report.json").write_text(json.dumps({"causal_lift": {"tkg_treatment": {"attempt1_rate_pct": 30.0}, "tkg_control_holdout": {"attempt1_rate_pct": 25.0}, "bucket1_formal_violations_caught": 1}, "wrong_acc": 0}), encoding="utf-8")
         (idir / "bucket1_tool_native_dpo.jsonl").write_text("\n".join(json.dumps({"ok": True}) for _ in range(8)) + "\n", encoding="utf-8")
@@ -564,10 +700,23 @@ def run_self_test() -> dict[str, Any]:
         (tdir / "CEREWORLD_BASEFOLD_ROUTER_UNFREEZE_RECEIPT.json").write_text(json.dumps({"max_anchor_kl": 0.04, "wrong_acc": 0}), encoding="utf-8")
         (tdir / "muse_bulk_rlvr_report.json").write_text(json.dumps({"attempted": 10, "verified_passed": 9, "wrong_acc": 0}), encoding="utf-8")
 
+        # Exercise CereWorld vs Muse H2H receipt writer + Axis 7 ingestion
+        h2h = run_cereworld_vs_muse_head_to_head(
+            max_per_bench=2,
+            out_path=tdir / H2H_RECEIPT_FILE,
+            eval_fn=lambda tag, bname, row: (True if tag == "muse" else (bname != "swebench_verified_micro")),
+        )
+        assert h2h["ok"] and h2h["wrong_acc"] == 0 and h2h["muse_pct"] == 100.0 and abs(h2h["cereworld_pct"] - 66.67) < 0.1, h2h
+
         day1_t = dt.datetime(2026, 12, 20, 17, 0, tzinfo=dt.timezone.utc)
         s1 = compute_frontier_rubric(telemetry_dir=tdir, intake_dir=idir, now_utc=day1_t)
         assert s1["ok"] and s1["status"] == "HEALTHY" and s1["wrong_acc"] == 0, s1
         assert len(s1["saturation_alerts"]) >= 2, s1["saturation_alerts"]
+        # Axis 2 must average ONLY unsaturated (minif2f=50, aime2024=60, livecodebench=40 -> 50.0)
+        assert abs(s1["axes"]["axis_2_math_and_reasoning"]["score"] - 50.0) < 0.01, s1["axes"]["axis_2_math_and_reasoning"]
+        assert set(s1["axes"]["axis_2_math_and_reasoning"]["graduated_saturated_excluded"]) == {"math500", "bfcl_v3"}
+        # Axis 7 must use H2H ratio (0.6667)
+        assert abs(s1["axes"]["axis_7_speed_and_teacher_gap"]["h2h_cw_to_muse_ratio"] - 0.6667) < 0.001
         paths1 = write_rubric_snapshot(s1, telemetry_dir=tdir)
         assert all(Path(p).is_file() for p in paths1.values()), paths1
 
@@ -591,6 +740,8 @@ def run_self_test() -> dict[str, Any]:
         "schema": f"{SCHEMA}.selftest",
         "day1_index": s1["frontier_readiness_index"],
         "day2_index": s2["frontier_readiness_index"],
+        "axis2_unsaturated_score": s1["axes"]["axis_2_math_and_reasoning"]["score"],
+        "h2h_ratio": h2h["cw_to_muse_ratio"],
         "regression_kinds_caught": sorted(kinds),
         "saturation_alerts_caught": len(s1["saturation_alerts"]),
         "wrong_acc": 0,
@@ -601,6 +752,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="7-Axis CereWorld Frontier Progression & Regression Snapshotter")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--write", action="store_true")
+    ap.add_argument("--head-to-head", action="store_true")
+    ap.add_argument("--h2h-max-per-bench", type=int, default=3)
     ap.add_argument("--telemetry-dir", type=Path, default=DEFAULT_TELEMETRY_DIR)
     ap.add_argument("--intake-dir", type=Path, default=DEFAULT_INTAKE_DIR)
     args = ap.parse_args(argv)
@@ -609,6 +762,15 @@ def main(argv: list[str] | None = None) -> int:
         res = run_self_test()
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
+
+    if args.head_to_head:
+        h2h = run_cereworld_vs_muse_head_to_head(
+            max_per_bench=args.h2h_max_per_bench,
+            out_path=args.telemetry_dir / H2H_RECEIPT_FILE,
+        )
+        print(json.dumps(h2h, indent=2, sort_keys=True))
+        if not args.write:
+            return 0 if h2h.get("ok") else 1
 
     snap = compute_frontier_rubric(telemetry_dir=args.telemetry_dir, intake_dir=args.intake_dir)
     if args.write:

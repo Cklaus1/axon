@@ -67,6 +67,16 @@ DEFAULT_ARCH_DPO = DEFAULT_INTAKE_DIR / "cereworld_loopgate_arch_dpo.jsonl"
 DEFAULT_DUAL_REVIEW_RLVR = DEFAULT_INTAKE_DIR / "dual_review_distill_rlvr.jsonl"
 DEFAULT_AGY_DAPO = DEFAULT_INTAKE_DIR / "agy_frontier_dapo_pairs.jsonl"
 DEFAULT_MASTER_DPO = DEFAULT_INTAKE_DIR / "cereworld_35b_loopgate_dpo_master.jsonl"
+DEFAULT_VERIFIER_SUPER_TEACHER = DEFAULT_INTAKE_DIR / "verifier_backed_super_teacher_dpo.jsonl"
+
+# Prioritized sources for the verifier-backed super-teacher DPO stream (highest-signal first).
+VERIFIER_DPO_PRIORITY_SOURCES = (
+    "multiturn_git_sandbox_grpo",
+    "bucket1_tool_native_dpo",
+    "muse_glimmer15_editswap_dpo",
+    "oracle_over_weights_dpo",
+    "axon_math_lora_dpo",
+)
 DEFAULT_LOOPGATE_TURNREFS_DIR = Path("/root/.claude-code-router/training-data")
 DEFAULT_CEREWORLD_URL = "http://127.0.0.1:18496/v1/chat/completions"
 
@@ -224,7 +234,9 @@ def harvest_loopgate_master_dataset(
     dual_review_path: Path = DEFAULT_DUAL_REVIEW_RLVR,
     arch_dpo_path: Path = DEFAULT_ARCH_DPO,
     agy_dapo_path: Path = DEFAULT_AGY_DAPO,
+    verifier_dpo_path: Path = DEFAULT_VERIFIER_SUPER_TEACHER,
     max_dual_review: int = 800,
+    max_verifier_dpo: int = 800,
     val_ratio: float = 0.12,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -238,6 +250,7 @@ def harvest_loopgate_master_dataset(
         "dual_review_loaded": 0,
         "arch_dpo_loaded": 0,
         "agy_dapo_loaded": 0,
+        "verifier_dpo_loaded": 0,
         "skipped_contaminated": 0,
         "skipped_invalid": 0,
     }
@@ -350,6 +363,45 @@ def harvest_loopgate_master_dataset(
                 )
                 if len(seen) > before:
                     stats["agy_dapo_loaded"] += 1
+
+    # Stream 4: Verifier-backed super-teacher DPO pairs (verified, wrong_acc == 0)
+    if verifier_dpo_path.is_file():
+        vrows: list[dict[str, Any]] = []
+        with verifier_dpo_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if not obj.get("verified"):
+                    continue
+                try:
+                    wrong_acc = float(obj.get("wrong_acc", 1))
+                except (TypeError, ValueError):
+                    continue
+                if wrong_acc != 0:
+                    continue
+                vrows.append(obj)
+        # Prioritize high-signal sources; keep stable, deterministic ordering.
+        _prio = {name: i for i, name in enumerate(VERIFIER_DPO_PRIORITY_SOURCES)}
+        vrows.sort(key=lambda x: (_prio.get(str(x.get("source") or ""), len(_prio)), str(x.get("task_id") or x.get("pair_id") or "")))
+        for obj in vrows[:max_verifier_dpo]:
+            did = str(obj.get("pair_id") or _sha256_id("vt", obj.get("prompt", "")[:160], obj.get("chosen", "")[:160]))
+            before = len(seen)
+            _add(
+                str(obj.get("prompt") or ""),
+                str(obj.get("chosen") or ""),
+                str(obj.get("rejected") or ""),
+                category=str(obj.get("super_teacher_tier") or "verifier_backed_dpo"),
+                teacher="super_teacher",
+                source=str(obj.get("source") or verifier_dpo_path.name),
+                dedup_id=did,
+            )
+            if len(seen) > before:
+                stats["verifier_dpo_loaded"] += 1
 
     # Stratified train / val split per category
     all_rows: list[dict[str, Any]] = []
@@ -495,6 +547,7 @@ def run_self_test() -> dict[str, Any]:
             dual_review_path=dual_path,
             arch_dpo_path=arch_path,
             agy_dapo_path=tmp / "missing.jsonl",
+            verifier_dpo_path=tmp / "missing_verifier.jsonl",
         )
         assert m["total_pairs"] == 12, m
         assert m["stats"]["dual_review_loaded"] == 6, m
@@ -522,6 +575,8 @@ def main() -> int:
     ap.add_argument("--dual-review", type=Path, default=DEFAULT_DUAL_REVIEW_RLVR)
     ap.add_argument("--master-dpo", type=Path, default=DEFAULT_MASTER_DPO)
     ap.add_argument("--max-dual-review", type=int, default=800)
+    ap.add_argument("--verifier-dpo", type=Path, default=DEFAULT_VERIFIER_SUPER_TEACHER)
+    ap.add_argument("--max-verifier-dpo", type=int, default=800)
     args = ap.parse_args()
 
     if args.self_test:
@@ -565,6 +620,8 @@ def main() -> int:
             out_jsonl=args.master_dpo,
             dual_review_path=args.dual_review,
             arch_dpo_path=args.arch_dpo,
+            verifier_dpo_path=args.verifier_dpo,
+            max_verifier_dpo=args.max_verifier_dpo,
             max_dual_review=args.max_dual_review,
         )
         print(json.dumps(res, indent=2))
