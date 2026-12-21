@@ -50,6 +50,8 @@ from omni_browser_cdp import (  # type: ignore[import-not-found]
     MultiTabResearchSidecar,
     SiteAgentFirewall,
     WebMacroEngine,
+    resolve_omni_pod_uri,
+    scan_clipboard_before_paste,
 )
 from omni_browser_core import BrowserCore  # type: ignore[import-not-found]
 from omni_pim_sync import PimSyncEngine  # type: ignore[import-not-found]
@@ -472,6 +474,53 @@ class OmniSurfaceFleetHub:
                 str(body.get("target_peer") or "zfold7"),
             )
             return {"ok": True, "handoff": handoff}
+        if act == "list_identities":
+            return {"ok": True, "identities": self.browser_core.list_identity_presets()}
+        if act == "set_identity":
+            scope = str(body.get("scope_key") or body.get("space_id") or "global")
+            preset = self.browser_core.set_identity_profile(scope, str(body.get("preset") or "axon_native"))
+            return {"ok": True, "scope_key": scope, "identity": preset}
+        if act == "get_identity":
+            ident = self.browser_core.get_identity_for_origin(str(body.get("origin") or ""), str(body.get("space_id") or "work"))
+            return {"ok": True, "identity": ident}
+        if act == "set_adblock_mode":
+            scope = str(body.get("scope_key") or body.get("space_id") or "global")
+            mode = self.browser_core.set_adblock_mode(scope, str(body.get("mode") or "auto"))
+            return {"ok": True, "scope_key": scope, "mode": mode}
+        if act == "get_adblock_mode":
+            return {"ok": True, "mode": self.browser_core.get_adblock_mode_for_origin(str(body.get("url") or body.get("origin") or ""), str(body.get("space_id") or "work"))}
+        if act == "handle_adblock_wall":
+            res = self.browser_core.handle_adblock_wall_for_origin(
+                str(body.get("url") or body.get("origin") or ""),
+                f"{body.get('text') or ''}\n{body.get('html') or ''}",
+                str(body.get("space_id") or "work"),
+            )
+            return {"ok": True, **res}
+        if act == "hibernate_tab":
+            return {"ok": True, **self.browser_core.hibernate_tab(int(body.get("tab_id") or 0), str(body.get("raw_html") or ""))}
+        if act == "wake_tab":
+            return {"ok": True, **self.browser_core.wake_tab(int(body.get("tab_id") or 0))}
+        if act == "reopen_closed_tab":
+            tid = self.browser_core.reopen_last_closed_tab()
+            return {"ok": True, "tab_id": tid}
+        if act == "search_history":
+            return {"ok": True, "results": self.browser_core.search_history(str(body.get("query") or ""))}
+        if act == "create_burner_space":
+            sid = self.browser_core.create_burner_space(str(body.get("name") or "Burner"))
+            return {"ok": True, "space_id": sid}
+        if act == "destroy_burner_space":
+            ok = self.browser_core.destroy_burner_space(str(body.get("space_id") or ""))
+            return {"ok": True, "destroyed": bool(ok)}
+        if act == "set_zoom":
+            pct = self.browser_core.set_zoom(str(body.get("origin") or ""), int(body.get("pct") or 100))
+            return {"ok": True, "zoom_pct": pct}
+        if act == "check_https_only":
+            return {"ok": True, **self.browser_core.check_https_only(str(body.get("url") or ""))}
+        if act == "scan_clipboard_paste":
+            res = scan_clipboard_before_paste(str(body.get("text") or ""), str(body.get("target_origin") or ""))
+            return {"ok": True, **res}
+        if act == "resolve_pod":
+            return {"ok": True, **resolve_omni_pod_uri(str(body.get("uri") or "omni://pod"))}
         raise ValueError(f"Unsupported browser action {act!r}")
 
     def handle_axond_action(self, action: str, body: dict[str, Any]) -> dict[str, Any]:
@@ -1463,10 +1512,21 @@ def run_self_test() -> dict[str, Any]:
         bt = hub.handle_browser_action("open_tab", {"space_id": "work", "url": "https://docs.python.org/3/", "title": "Python Docs"})
         bm = hub.handle_browser_action("choose_mode", {"url": "https://docs.python.org/3/"})
         ba = hub.handle_browser_action("adblock_check", {"url": "https://doubleclick.net/ad?utm_source=x"})
+        ident = hub.handle_browser_action("set_identity", {"scope_key": "space:work", "preset": "safari_macos"})
+        admode = hub.handle_browser_action("get_adblock_mode", {"space_id": "space:work", "url": "https://example.com/"})
+        wall_res = hub.handle_browser_action("handle_adblock_wall", {
+            "url": "https://ads.example.com/article",
+            "html": "<div>Please disable your ad blocker to read</div>",
+            "space_id": "work",
+        })
         checks["omni_browser_bridge_ok"] = (
             bool(bt.get("ok"))
             and bm.get("mode") == "semantic_reader"
             and ba.get("blocked") is True
+            and ident.get("identity") == "safari_macos"
+            and admode.get("mode") == "auto"
+            and wall_res.get("switched") is True
+            and wall_res.get("new_mode") == "fetch_and_hide"
         )
         if not checks["omni_browser_bridge_ok"]:
             wrong_acc += 1

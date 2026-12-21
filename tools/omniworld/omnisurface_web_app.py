@@ -771,12 +771,20 @@ body[data-shell-skin] #cereVoiceFbBtn{display:none !important}
     </div>
     <div id="omniBrowserStatus" class="sc-meta">Loading Omni Browser spaces, tabs &amp; firewall…</div>
     <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">
-      <input id="omniBrowserUrlIn" placeholder="https://docs.axon.local or omni://mail" style="width:240px;padding:4px 8px;border-radius:6px;background:#091020;color:#fff;border:1px solid var(--border);" />
+      <input id="omniBrowserUrlIn" placeholder="https://docs.axon.local or omni://pod" style="width:220px;padding:4px 8px;border-radius:6px;background:#091020;color:#fff;border:1px solid var(--border);" />
       <select id="omniBrowserSpaceIn" style="padding:4px 8px;border-radius:6px;background:#091020;color:#fff;border:1px solid var(--border);">
         <option value="work">Work</option><option value="personal">Personal</option><option value="agent">Agent</option><option value="banking">Banking (Zero MV3)</option>
       </select>
-      <button type="button" class="btn sm primary" onclick="window.omniBrowserAction('open_tab',{space_id:(document.getElementById('omniBrowserSpaceIn')||{}).value||'work',url:(document.getElementById('omniBrowserUrlIn')||{}).value||'https://docs.python.org/3/'})">Open Tab (Auto Dual-Mode)</button>
-      <button type="button" class="btn sm" onclick="window.omniBrowserAction('adblock_check',{url:(document.getElementById('omniBrowserUrlIn')||{}).value||'https://doubleclick.net/track?utm_source=x'})">Check AdBlock</button>
+      <select id="omniBrowserIdentIn" aria-label="Browser Identity" style="padding:4px 8px;border-radius:6px;background:#091020;color:#fff;border:1px solid var(--border);" onchange="window.omniBrowserAction('set_identity',{scope_key:'space:'+((document.getElementById('omniBrowserSpaceIn')||{}).value||'work'),preset:this.value})">
+        <option value="axon_native">ID: Axon Native</option><option value="safari_macos">ID: Safari macOS</option><option value="safari_ios">ID: Safari iOS</option><option value="firefox_linux">ID: Firefox Linux</option><option value="firefox_windows">ID: Firefox Win</option><option value="chrome_macos">ID: Chrome macOS</option><option value="chrome_windows">ID: Chrome Win</option><option value="edge_windows">ID: Edge Win</option>
+      </select>
+      <select id="omniBrowserAdModeIn" aria-label="Ad Blocker Mode" style="padding:4px 8px;border-radius:6px;background:#091020;color:#fff;border:1px solid var(--border);" onchange="window.omniBrowserAction('set_adblock_mode',{scope_key:'global',mode:this.value})">
+        <option value="auto">AdBlock: Auto (Block-&gt;Fetch+Hide)</option><option value="block_network">AdBlock: Block Network</option><option value="fetch_and_hide">AdBlock: Fetch &amp; Hide</option><option value="off">AdBlock: Off</option>
+      </select>
+      <button type="button" class="btn sm primary" onclick="window.omniBrowserAction('open_tab',{space_id:(document.getElementById('omniBrowserSpaceIn')||{}).value||'work',url:(document.getElementById('omniBrowserUrlIn')||{}).value||'https://docs.python.org/3/'})">Open Tab</button>
+      <button type="button" class="btn sm" onclick="window.omniBrowserAction('reopen_closed_tab',{})">Ctrl+Shift+T</button>
+      <button type="button" class="btn sm" onclick="window.omniBrowserAction('create_burner_space',{name:'Burner'})">Burner Space</button>
+      <button type="button" class="btn sm" onclick="window.omniBrowserAction('resolve_pod',{uri:'omni://pod'})">omni://pod</button>
     </div>
     <div id="omniBrowserTabs" class="sc-meta"></div>
   </div>

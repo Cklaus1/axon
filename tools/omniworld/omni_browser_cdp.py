@@ -106,6 +106,8 @@ class LiveChromiumCdp:
         if not self.binary: raise RuntimeError("no chrome/chromium binary on PATH")
         self.port = port or _alloc_loopback_port(); self.headless = headless
         self.proc = None; self.ws = None; self.tmpdir = None
+        self._adblock_script_ids: list[str] = []
+        self._identity_script_ids: list[str] = []
     def __enter__(self): self.start(); return self
     def __exit__(self, *a): self.close()
     def start(self):
@@ -165,11 +167,18 @@ class LiveChromiumCdp:
         p = dict(preset_dict or {})
         self._call("Emulation.setUserAgentOverride", {"userAgent": p.get("user_agent", p.get("userAgent", "")), "acceptLanguage": p.get("accept_language", p.get("acceptLanguage", "en-US")), "platform": p.get("platform", "")})
         vendor = p.get("vendor")
+        for sid in list(self._identity_script_ids):
+            try: self._call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": sid})
+            except Exception: pass
+        self._identity_script_ids = []
         if vendor:
             try: self._call("Page.enable")
             except Exception: pass
             js = f"Object.defineProperty(navigator,'vendor',{{get:()=>{json.dumps(vendor)}}});"
-            try: self._call("Page.addScriptToEvaluateOnNewDocument", {"source": js})
+            try:
+                r = self._call("Page.addScriptToEvaluateOnNewDocument", {"source": js})
+                sid = (r.get("result") or {}).get("identifier")
+                if sid: self._identity_script_ids.append(str(sid))
             except Exception: pass
         return p
     # --- Wave B5: 4-mode adblocker (auto | block_network | fetch_and_hide | off) ---
@@ -178,19 +187,29 @@ class LiveChromiumCdp:
             raise ValueError(f"unknown adblock mode {mode!r}")
         effective = "block_network" if mode == "auto" else mode
         css = cosmetic_css or ".ad-slot{display:none !important}[data-ad-unit]{display:none !important}.advertisement{display:none !important}"
+        for sid in list(self._adblock_script_ids):
+            try: self._call("Page.removeScriptToEvaluateOnNewDocument", {"identifier": sid})
+            except Exception: pass
+        self._adblock_script_ids = []
         try: self._call("Network.enable")
         except Exception: pass
         if effective == "block_network":
             self._call("Network.setBlockedURLs", {"urls": list(blocked_urls or [])})
             try: self._call("Page.enable")
             except Exception: pass
-            try: self._call("Page.addScriptToEvaluateOnNewDocument", {"source": f"(()=>{{var s=document.createElement('style');s.id='__omni_adblock_css';s.textContent={json.dumps(css)};document.documentElement.appendChild(s);}})();"})
+            try:
+                r = self._call("Page.addScriptToEvaluateOnNewDocument", {"source": f"(()=>{{var s=document.createElement('style');s.id='__omni_adblock_css';s.textContent={json.dumps(css)};document.documentElement.appendChild(s);}})();"})
+                sid = (r.get("result") or {}).get("identifier")
+                if sid: self._adblock_script_ids.append(str(sid))
             except Exception: pass
         elif effective == "fetch_and_hide":
             self._call("Network.setBlockedURLs", {"urls": []})
             try: self._call("Page.enable")
             except Exception: pass
-            try: self._call("Page.addScriptToEvaluateOnNewDocument", {"source": f"(()=>{{var s=document.createElement('style');s.id='__omni_adblock_css';s.textContent={json.dumps(css)};document.documentElement.appendChild(s);}})();"})
+            try:
+                r = self._call("Page.addScriptToEvaluateOnNewDocument", {"source": f"(()=>{{var s=document.createElement('style');s.id='__omni_adblock_css';s.textContent={json.dumps(css)};document.documentElement.appendChild(s);}})();"})
+                sid = (r.get("result") or {}).get("identifier")
+                if sid: self._adblock_script_ids.append(str(sid))
             except Exception: pass
             self.evaluate(f"(()=>{{var old=document.getElementById('__omni_adblock_css');if(old)old.remove();var s=document.createElement('style');s.id='__omni_adblock_css';s.textContent={json.dumps(css)};document.head.appendChild(s);return true;}})()")
         else:  # off
@@ -364,7 +383,13 @@ def scrub_secrets(text):
 def _scrub_headers(headers):
     out = []
     for h in headers or []:
-        if isinstance(h, dict): out.append({"name": h.get("name", ""), "value": scrub_secrets(h.get("value", ""))})
+        if isinstance(h, dict):
+            name = str(h.get("name", ""))
+            val = h.get("value", "")
+            if name.lower() in ("authorization", "cookie", "set-cookie"):
+                out.append({"name": name, "value": "[REDACTED]"})
+            else:
+                out.append({"name": name, "value": scrub_secrets(val)})
         else: out.append({"name": str(h), "value": "[REDACTED]"})
     return out
 def export_scrubbed_har(entries):

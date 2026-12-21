@@ -39,8 +39,12 @@
   </select>
   <input id="cmdPalette" placeholder="Ctrl+K Command Palette..." />
   <div class="row">
-    <button id="splitBtn">Toggle Split-View</button>
-    <button id="handoffBtn">Send Tab -&gt; Z Fold7</button>
+    <button id="splitBtn">Split-View</button>
+    <button id="hibernateBtn">Hibernate Tab</button>
+    <button id="reopenBtn">Ctrl+Shift+T</button>
+    <button id="burnerBtn">Burner Space</button>
+    <button id="podBtn">omni://pod</button>
+    <button id="handoffBtn">Send -&gt; Z Fold7</button>
   </div>
   <div class="muted">Vertical Tabs</div>
   <div id="tabList" style="display:flex;flex-direction:column;gap:6px;"></div>
@@ -58,6 +62,22 @@
     <button class="primary" id="goBtn">Open</button>
   </div>
   <div class="row">
+    <select id="identSel" aria-label="Browser identity preset">
+      <option value="axon_native">Identity: Axon Native</option>
+      <option value="safari_macos">Identity: Safari (macOS)</option>
+      <option value="safari_ios">Identity: Safari (iOS)</option>
+      <option value="firefox_linux">Identity: Firefox (Linux)</option>
+      <option value="firefox_windows">Identity: Firefox (Windows)</option>
+      <option value="chrome_macos">Identity: Chrome (macOS)</option>
+      <option value="chrome_windows">Identity: Chrome (Windows)</option>
+      <option value="edge_windows">Identity: Edge (Windows)</option>
+    </select>
+    <select id="adModeSel" aria-label="Ad blocker mode">
+      <option value="auto">AdBlock: Auto (Block -&gt; Fetch+Hide on popup)</option>
+      <option value="block_network">AdBlock: Block Network</option>
+      <option value="fetch_and_hide">AdBlock: Fetch &amp; Hide</option>
+      <option value="off">AdBlock: Off</option>
+    </select>
     <span class="pill" id="modeBadge">Mode: semantic_reader</span>
     <span class="pill" id="fwBadge">Agent Firewall: read_only</span>
     <span class="pill warn" id="vaultBadge">Axon Vault: Host-Pinned Passkeys</span>
@@ -167,6 +187,41 @@ document.getElementById("compareBtn").onclick = () => {
 
 document.getElementById("macroBtn").onclick = () => {
   document.getElementById("sidecarOut").textContent = "Recorded WebMacro step & scheduled weekly watcher (0 8 * * 1) -> output target: axon.notes.";
+};
+
+document.getElementById("identSel").onchange = (e) => {
+  document.getElementById("sidecarOut").textContent = "Browser identity switched to `" + e.target.value + "` (Emulation.setUserAgentOverride + navigator.vendor).";
+};
+
+document.getElementById("adModeSel").onchange = (e) => {
+  document.getElementById("adblockPill").textContent = "AdBlock: " + e.target.value;
+  document.getElementById("sidecarOut").textContent = "AdBlocker mode set to `" + e.target.value + "` (auto switches to fetch_and_hide on anti-adblock popups).";
+};
+
+let closedStack = [];
+document.getElementById("hibernateBtn").onclick = () => {
+  if (!activeTab) return;
+  document.getElementById("sidecarOut").textContent = "Hibernated `" + activeTab.title + "` into <5 ms Semantic Reader snapshot (~85 MB RAM saved).";
+};
+
+document.getElementById("reopenBtn").onclick = () => {
+  const restored = closedStack.pop() || { id: "t-reopen-" + Date.now(), space: document.getElementById("spaceSel").value, title: "Restored Tab", url: "https://docs.python.org/3/", mode: "semantic_reader" };
+  tabs.unshift(restored);
+  renderTabs();
+  document.getElementById("sidecarOut").textContent = "Reopened closed tab (Ctrl+Shift+T): " + restored.title;
+};
+
+document.getElementById("burnerBtn").onclick = () => {
+  document.getElementById("sidecarOut").textContent = "Created ephemeral RAM-only Burner Space (FTS5 history disabled, wiped completely on close).";
+};
+
+document.getElementById("podBtn").onclick = () => {
+  const t = { id: "t-pod-" + Date.now(), space: document.getElementById("spaceSel").value, title: "Axon Pod (WASM)", url: "omni://pod", mode: "semantic_reader" };
+  tabs.unshift(t);
+  activeTab = t;
+  renderTabs();
+  document.getElementById("pageTitle").textContent = "omni://pod — Local Axon WASM Sandbox";
+  document.getElementById("pageMeta").textContent = "Running in-browser 685 KiB Axon WASM Web Worker alongside docs.";
 };
 
 renderTabs();
