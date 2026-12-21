@@ -25,7 +25,7 @@ IDENTITY_PRESETS={
 }
 AD_COSMETIC_SELECTORS=[".ad-slot","[data-ad-unit]",".sponsored-banner","ins.adsbygoogle",'[id*="google_ads"]',".advertisement",".ad-container","#ad-banner"]
 BOUNCE_TRACKERS=set(BLOCKED_DOMAINS)|SHORTENERS|{"doubleclick.net","googlesyndication.com","google-analytics.com","facebook.net","hotjar.com","segment.io","googletagmanager.com","criteo.com","taboola.com","outbrain.com","adsystem.amazon.com","bing.com","yahoo.com","duckduckgo.com","google.com"}
-ADBLOCK_MODES=("off","block_network","fetch_and_hide")
+ADBLOCK_MODES=("auto","off","block_network","fetch_and_hide")
 def _origin_key(url):
     try:
         pr=urlparse(url); return f"{pr.scheme}://{pr.hostname}" if pr.hostname else url
@@ -64,7 +64,11 @@ class AdBlockEngine:
         return "\n".join(rules)
     def detect_adblock_wall(self, html_or_text):
         t=(html_or_text or "").lower()
-        return any(p in t for p in ("disable your ad blocker","turn off adblock","ad blocker detected","please disable your adblocker","disable adblock"))
+        return any(p in t for p in (
+            "disable your ad blocker","turn off adblock","ad blocker detected",
+            "please disable your adblocker","disable adblock","adblock detected",
+            "whitelist us","please whitelist","turn off your ad blocker","allow ads to continue"
+        ))
 def detect_adblock_wall(html_or_text):
     return AdBlockEngine().detect_adblock_wall(html_or_text)
 
@@ -303,7 +307,14 @@ class BrowserCore:
         for key in (origin, _origin_key(origin), f"space:{space_id}", "global"):
             v=self._kv_get(f"adblock:{key}")
             if v in ADBLOCK_MODES: return v
-        return 'block_network'
+        return 'auto'
+    def handle_adblock_wall_for_origin(self, origin, html_or_text, space_id='work'):
+        cur = self.get_adblock_mode_for_origin(origin, space_id)
+        wall = self.adblock.detect_adblock_wall(html_or_text)
+        if cur == 'auto' and wall:
+            self.set_adblock_mode(_origin_key(origin), 'fetch_and_hide')
+            return {"switched": True, "wall_detected": True, "previous_mode": "auto", "new_mode": "fetch_and_hide", "reload_required": True}
+        return {"switched": False, "wall_detected": wall, "previous_mode": cur, "new_mode": cur, "reload_required": False}
     def _is_ephemeral(self, space_id):
         r=self.conn.execute("SELECT * FROM space_meta WHERE space_id=?",(space_id,)).fetchone()
         return bool(r and (r["ephemeral"] or r["burner"]))
@@ -428,8 +439,12 @@ def _self_test():
         b.set_identity_profile("space:work","safari_macos"); assert b.get_identity_for_origin("https://x.com","work")["preset_id"]=="safari_macos"
         b.set_identity_profile("https://x.com","firefox_linux"); assert b.get_identity_for_origin("https://x.com","work")["preset_id"]=="firefox_linux"
         b.set_identity_profile("https://y.com","chrome_macos"); assert b.get_identity_for_origin("https://y.com","personal")["preset_id"]=="chrome_macos"
-        # adblock
-        assert b.get_adblock_mode_for_origin("https://x.com")=="block_network"
+        # adblock (4 modes: auto [default], block_network, fetch_and_hide, off)
+        assert b.get_adblock_mode_for_origin("https://x.com")=="auto"
+        sw=b.handle_adblock_wall_for_origin("https://wall.example/news", "Please disable your ad blocker to read")
+        assert sw["switched"] is True and sw["new_mode"]=="fetch_and_hide" and b.get_adblock_mode_for_origin("https://wall.example/other")=="fetch_and_hide"
+        b.set_adblock_mode("https://strict.example","block_network")
+        assert b.handle_adblock_wall_for_origin("https://strict.example/p", "Ad blocker detected")["switched"] is False
         b.set_adblock_mode("global","fetch_and_hide"); assert b.get_adblock_mode_for_origin("https://x.com")=="fetch_and_hide"
         b.set_adblock_mode("https://z.com","off"); assert b.get_adblock_mode_for_origin("https://z.com")=="off"
         try: b.set_adblock_mode("global","bogus"); assert False

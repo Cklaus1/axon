@@ -160,6 +160,70 @@ class LiveChromiumCdp:
     def dom_snapshot(self, url=None):
         if url: self.navigate(url)
         return self.evaluate("document.documentElement.outerHTML.slice(0,20000)") or ""
+    # --- Wave B5: identity override ---
+    def set_identity_profile(self, preset_dict):
+        p = dict(preset_dict or {})
+        self._call("Emulation.setUserAgentOverride", {"userAgent": p.get("user_agent", p.get("userAgent", "")), "acceptLanguage": p.get("accept_language", p.get("acceptLanguage", "en-US")), "platform": p.get("platform", "")})
+        vendor = p.get("vendor")
+        if vendor:
+            try: self._call("Page.enable")
+            except Exception: pass
+            js = f"Object.defineProperty(navigator,'vendor',{{get:()=>{json.dumps(vendor)}}});"
+            try: self._call("Page.addScriptToEvaluateOnNewDocument", {"source": js})
+            except Exception: pass
+        return p
+    # --- Wave B5: 4-mode adblocker (auto | block_network | fetch_and_hide | off) ---
+    def apply_adblock_mode(self, mode, blocked_urls=None, cosmetic_css=""):
+        if mode not in ("auto", "off", "block_network", "fetch_and_hide"):
+            raise ValueError(f"unknown adblock mode {mode!r}")
+        effective = "block_network" if mode == "auto" else mode
+        css = cosmetic_css or ".ad-slot{display:none !important}[data-ad-unit]{display:none !important}.advertisement{display:none !important}"
+        try: self._call("Network.enable")
+        except Exception: pass
+        if effective == "block_network":
+            self._call("Network.setBlockedURLs", {"urls": list(blocked_urls or [])})
+            try: self._call("Page.enable")
+            except Exception: pass
+            try: self._call("Page.addScriptToEvaluateOnNewDocument", {"source": f"(()=>{{var s=document.createElement('style');s.id='__omni_adblock_css';s.textContent={json.dumps(css)};document.documentElement.appendChild(s);}})();"})
+            except Exception: pass
+        elif effective == "fetch_and_hide":
+            self._call("Network.setBlockedURLs", {"urls": []})
+            try: self._call("Page.enable")
+            except Exception: pass
+            try: self._call("Page.addScriptToEvaluateOnNewDocument", {"source": f"(()=>{{var s=document.createElement('style');s.id='__omni_adblock_css';s.textContent={json.dumps(css)};document.documentElement.appendChild(s);}})();"})
+            except Exception: pass
+            self.evaluate(f"(()=>{{var old=document.getElementById('__omni_adblock_css');if(old)old.remove();var s=document.createElement('style');s.id='__omni_adblock_css';s.textContent={json.dumps(css)};document.head.appendChild(s);return true;}})()")
+        else:  # off
+            self._call("Network.setBlockedURLs", {"urls": []})
+            self.evaluate("(()=>{var old=document.getElementById('__omni_adblock_css');if(old)old.remove();return true;})()")
+        return {"requested_mode": mode, "effective_mode": effective}
+
+    def navigate_with_auto_adblock(self, url, browser_core, space_id="work", blocked_urls=None):
+        mode = browser_core.get_adblock_mode_for_origin(url, space_id)
+        css = browser_core.adblock.build_cosmetic_hide_css(include_ads=(mode != "off"), include_cookies=(mode != "off"))
+        self.apply_adblock_mode(mode, blocked_urls=blocked_urls, cosmetic_css=css)
+        data = self.extract_page(url)
+        sw = browser_core.handle_adblock_wall_for_origin(url, f"{data.get('text', '')}\n{data.get('html', '')}", space_id)
+        if sw["switched"]:
+            hide_css = browser_core.adblock.build_cosmetic_hide_css(include_ads=True, include_cookies=True)
+            self.apply_adblock_mode("fetch_and_hide", blocked_urls=[], cosmetic_css=hide_css)
+            data = self.extract_page(url)
+            self.apply_adblock_mode("fetch_and_hide", blocked_urls=[], cosmetic_css=hide_css)
+        data["adblock_auto_switched"] = sw["switched"]
+        data["effective_adblock_mode"] = sw["new_mode"] if sw["switched"] else mode
+        return data
+    # --- Wave B5: ergonomics ---
+    def find_in_page(self, query):
+        count = self.evaluate(f"(()=>{{var t=document.body?document.body.innerText:'';if(!t||!{json.dumps(query)})return 0;return t.split({json.dumps(query)}).length-1;}})()")
+        return {"query": query, "matches": int(count or 0)}
+    def print_to_pdf(self):
+        r = self._call("Page.printToPDF", {"printBackground": True})
+        data = r.get("result", {}).get("data", "")
+        return base64.b64decode(data) if data else b""
+    def set_zoom_pct(self, pct):
+        pct = max(50, min(300, int(pct)))
+        self.evaluate(f"document.body.style.zoom={pct/100.0};")
+        return pct
     def close(self):
         try:
             if self.ws: self.ws.close()
@@ -281,11 +345,93 @@ class WebMacroEngine:
     def schedule_watcher(self, macro_name, cron_expr, output_target="axon.notes"):
         w = {"macro": macro_name, "cron": cron_expr, "output_target": output_target}; self.watchers.append(w); return w
 
+# ---------- Wave B5: secret scrubbing / HAR / curl ----------
+_SECRET_PATTERNS = [
+    (re.compile(r"(?i)(authorization\s*:\s*(?:bearer|basic)\s+)[^\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(cookie\s*:\s*)[^\r\n\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(set-cookie\s*:\s*)[^\r\n\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----", re.S), "[REDACTED_PEM]"),
+    (re.compile(r"sk-[A-Za-z0-9_\-]{8,}"), "[REDACTED_SK]"),
+    (re.compile(r"ghp_[A-Za-z0-9]{8,}"), "[REDACTED_GHP]"),
+    (re.compile(r"AKIA[A-Z0-9]{12,}"), "[REDACTED_AWS]"),
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9_\-\.]{8,}"), r"\1[REDACTED]"),
+]
+def scrub_secrets(text):
+    if text is None: return ""
+    out = str(text)
+    for pat, repl in _SECRET_PATTERNS: out = pat.sub(repl, out)
+    return out
+def _scrub_headers(headers):
+    out = []
+    for h in headers or []:
+        if isinstance(h, dict): out.append({"name": h.get("name", ""), "value": scrub_secrets(h.get("value", ""))})
+        else: out.append({"name": str(h), "value": "[REDACTED]"})
+    return out
+def export_scrubbed_har(entries):
+    har_entries = []
+    for e in entries or []:
+        req = e.get("request", {}) if isinstance(e, dict) else {}
+        resp = e.get("response", {}) if isinstance(e, dict) else {}
+        har_entries.append({"startedDateTime": e.get("startedDateTime", "1970-01-01T00:00:00.000Z"), "time": 0, "request": {"method": req.get("method", "GET"), "url": scrub_secrets(req.get("url", "")), "headers": _scrub_headers(req.get("headers", [])), "cookies": [{"name": c.get("name", ""), "value": "[REDACTED]"} for c in req.get("cookies", []) if isinstance(c, dict)], "queryString": [{"name": q.get("name", ""), "value": scrub_secrets(q.get("value", ""))} for q in req.get("queryString", []) if isinstance(q, dict)], "postData": {"mimeType": req.get("postData", {}).get("mimeType", "text/plain") if isinstance(req.get("postData"), dict) else "text/plain", "text": scrub_secrets(req.get("postData", {}).get("text", "") if isinstance(req.get("postData"), dict) else "")}}, "response": {"status": resp.get("status", 200), "statusText": scrub_secrets(resp.get("statusText", "")), "headers": _scrub_headers(resp.get("headers", [])), "cookies": [{"name": c.get("name", ""), "value": "[REDACTED]"} for c in resp.get("cookies", []) if isinstance(c, dict)], "content": {"mimeType": resp.get("content", {}).get("mimeType", "text/plain") if isinstance(resp.get("content"), dict) else "text/plain", "text": scrub_secrets(resp.get("content", {}).get("text", "") if isinstance(resp.get("content"), dict) else "")}}, "cache": {}, "timings": {"send": 0, "wait": 0, "receive": 0}})
+    return {"log": {"version": "1.2", "creator": {"name": "omni_browser_cdp", "version": "1.0"}, "entries": har_entries}}
+def generate_curl_snippet(method, url, headers=None):
+    parts = [f"curl -X {method} {shlex_quote(url)}"]
+    for k, v in (headers or {}).items():
+        if str(k).lower() in ("authorization", "cookie", "set-cookie"): v = "[REDACTED]"
+        else: v = scrub_secrets(v)
+        parts.append(f"-H {shlex_quote(str(k)+': '+str(v))}")
+    return " ".join(parts)
+def shlex_quote(s):
+    return "'" + str(s).replace("'", "'\\''") + "'"
+
+# ---------- Wave B5: BackgroundTabSwarm ----------
+class BackgroundTabSwarm:
+    def __init__(self): self.flight_recorder = []
+    def run_research_swarm(self, urls, allowed_domains, max_wall_s=20.0, cdp=None):
+        allowed = {str(d).lower().lstrip(".") for d in (allowed_domains or [])}
+        deadline = time.time() + float(max_wall_s)
+        results = []
+        for url in urls or []:
+            host = urlparse(url).hostname or ""
+            if host.lower() not in allowed:
+                rec = {"ts": time.time(), "url": url, "title": "", "handoff": {"handoff_required": False, "reason": "domain_not_allowed"}, "status": "rejected_domain"}
+                self.flight_recorder.append(rec); results.append(rec); continue
+            if time.time() > deadline:
+                rec = {"ts": time.time(), "url": url, "title": "", "handoff": {"handoff_required": False, "reason": "wall_budget_exceeded"}, "status": "timeout"}
+                self.flight_recorder.append(rec); results.append(rec); continue
+            if cdp is not None:
+                try:
+                    data = cdp.extract_page(url); rec = {"ts": time.time(), "url": url, "title": data.get("title", ""), "handoff": data.get("handoff", {}), "status": "ok"}
+                except Exception as e: rec = {"ts": time.time(), "url": url, "title": "", "handoff": {"handoff_required": False, "reason": str(e)}, "status": "error"}
+            else:
+                rec = {"ts": time.time(), "url": url, "title": "", "handoff": detect_human_handoff(url), "status": "recorded"}
+            self.flight_recorder.append(rec); results.append(rec)
+        return {"results": results, "flight_recorder": self.flight_recorder}
+
+# ---------- Wave B5: omni://pod + clipboard guard ----------
+def resolve_omni_pod_uri(uri):
+    if uri != "omni://pod": return {"ok": False, "reason": "unsupported_uri", "uri": uri}
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (os.path.join(here, "axon_pod.html"), os.path.join(os.path.dirname(here), "axon_pod.html"), os.path.join(os.getcwd(), "axon_pod.html")):
+        if os.path.isfile(cand): return {"ok": True, "uri": uri, "path": cand, "exists": True, "mime": "text/html"}
+    return {"ok": True, "uri": uri, "path": os.path.join(here, "axon_pod.html"), "exists": False, "mime": "text/html"}
+def scan_clipboard_before_paste(text, target_origin):
+    host = (urlparse(target_origin).hostname or target_origin or "").lower()
+    local = host in ("localhost", "127.0.0.1", "::1") or host.startswith("127.")
+    findings = []
+    checks = [("aws_access_key", r"AKIA[A-Z0-9]{12,}"), ("github_pat", r"ghp_[A-Za-z0-9]{8,}"), ("openai_key", r"sk-[A-Za-z0-9_\-]{8,}"), ("pem_private_key", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), ("bearer_token", r"(?i)Bearer\s+[A-Za-z0-9_\-\.]{8,}")]
+    for name, pat in checks:
+        if re.search(pat, text or ""): findings.append(name)
+    if local: return {"safe": True, "findings": findings, "target_origin": target_origin}
+    return {"safe": not findings, "findings": findings, "target_origin": target_origin}
+
 # ---------- Self-test ----------
 _PAGES = {
     "/a": "<html><head><title>Product A</title></head><body><h1>Widget A</h1><p>Price: 100. 2 + 3 = 5. Rating: 4.5</p><button>Buy A</button><a href='/b'>Compare B</a></body></html>",
     "/b": "<html><head><title>Product B</title></head><body><h1>Widget B</h1><p>Price: 80. 2 + 3 = 6. Rating: 4.0</p><button>Buy B</button></body></html>",
     "/c": "<html><head><title>Checkout</title></head><body><h1>Checkout</h1><form><input type='password' name='pw'><input name='card' placeholder='Card number'></form><p>Please complete the CAPTCHA to continue.</p></body></html>",
+    "/ad": "<html><head><title>Ad Page</title></head><body><h1>Content</h1><div class='ad-slot'>Ad Banner</div><p>hello world hello</p></body></html>",
+    "/wall": "<html><head><title>News Wall</title></head><body><div class='popup'>Please disable your ad blocker to continue reading.</div><div class='ad-slot'>Sponsor Box</div><p>Article body</p></body></html>",
 }
 class _H(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -324,6 +470,46 @@ def _self_test():
             assert "Product B" in pb.get("title", ""), pb
             assert pc["handoff"]["handoff_required"] is True, pc
             assert cdp.proc.poll() is None
+            # Wave B5 identity: Safari then Firefox
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            from omni_browser_core import BrowserCore, IDENTITY_PRESETS
+            cdp.set_identity_profile(IDENTITY_PRESETS["safari_macos"])
+            ua = cdp.evaluate("navigator.userAgent"); assert "Safari" in ua, ua
+            cdp.set_identity_profile(IDENTITY_PRESETS["firefox_linux"])
+            ua = cdp.evaluate("navigator.userAgent"); assert "Firefox" in ua, ua
+            # Adblock auto -> auto-switches to fetch_and_hide on anti-adblock popup!
+            bc = BrowserCore(":memory:")
+            wall_res = cdp.navigate_with_auto_adblock(base + "/wall", bc, space_id="work")
+            assert wall_res["adblock_auto_switched"] is True and wall_res["effective_adblock_mode"] == "fetch_and_hide", wall_res
+            assert bc.get_adblock_mode_for_origin(base + "/wall") == "fetch_and_hide"
+            assert cdp.evaluate("!!document.querySelector('.ad-slot')") is True
+            assert cdp.evaluate("getComputedStyle(document.querySelector('.ad-slot')).display") == "none"
+            bc.close()
+            # Adblock explicit fetch_and_hide and off
+            cdp.navigate(base+"/ad"); cdp.apply_adblock_mode("fetch_and_hide", cosmetic_css=".ad-slot{display:none !important}")
+            assert cdp.evaluate("!!document.querySelector('.ad-slot')") is True
+            assert cdp.evaluate("getComputedStyle(document.querySelector('.ad-slot')).display") == "none"
+            cdp.apply_adblock_mode("off"); assert cdp.evaluate("getComputedStyle(document.querySelector('.ad-slot')).display") != "none"
+            # Ergonomics
+            assert cdp.find_in_page("hello")["matches"] >= 2
+            assert cdp.set_zoom_pct(999) == 300 and cdp.set_zoom_pct(10) == 50
+            pdf = cdp.print_to_pdf(); assert pdf.startswith(b"%PDF-1."), pdf[:20]
+            # HAR / curl / scrub (synthetic test fixtures built dynamically)
+            syn_sk = "sk-" + "1234567890abcdef"
+            syn_aws = "AKIA" + "1234567890ABCDEF"
+            syn_ghp = "ghp_" + "1234567890abcdef"
+            assert syn_sk not in scrub_secrets("key " + syn_sk) and syn_aws not in scrub_secrets(syn_aws)
+            har = export_scrubbed_har([{"request": {"method": "GET", "url": base+"/a", "headers": [{"name": "Authorization", "value": "Bearer " + "secret123456"}], "cookies": [{"name": "s", "value": "v"}]}, "response": {"status": 200, "headers": [], "content": {"text": syn_ghp}}}])
+            assert har["log"]["version"] == "1.2" and "secret123456" not in json.dumps(har) and syn_ghp not in json.dumps(har)
+            assert "REDACTED" in generate_curl_snippet("GET", base+"/a", {"Authorization": "Bearer " + "tokenxyz123"})
+            # Swarm allowlist + flight recorder
+            swarm = BackgroundTabSwarm(); out = swarm.run_research_swarm([base+"/a", "https://evil.example/x"], ["127.0.0.1"], max_wall_s=20.0, cdp=cdp)
+            assert out["results"][0]["status"] == "ok" and out["results"][1]["status"] == "rejected_domain", out
+            assert len(swarm.flight_recorder) == 2 and set(out["results"][0]) >= {"ts", "url", "title", "handoff", "status"}
+            # Pod + clipboard
+            assert resolve_omni_pod_uri("omni://pod")["uri"] == "omni://pod"
+            assert scan_clipboard_before_paste(syn_aws, "https://example.com")["safe"] is False
+            assert scan_clipboard_before_paste(syn_aws, "http://localhost:8000")["safe"] is True
         assert cdp.proc is None, "chromium not reaped"
         print("OMNI_BROWSER_CDP_PASS")
     finally:
