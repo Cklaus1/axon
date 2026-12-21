@@ -12,6 +12,24 @@ SHORTENERS = {"bit.ly","t.co","tinyurl.com","goo.gl","ow.ly","is.gd","buff.ly","
 INTERACTIVE_HINTS = ("figma.com","meet.google.com","zoom.us","youtube.com/watch","netflix.com","webgpu","bank","chase.com","wellsfargo.com","paypal.com","docs.google.com","github.com","x.com/compose")
 SEMANTIC_HINTS = ("wikipedia.org","developer.mozilla.org","arxiv.org","en.wikipedia","omni://mail","omni://calendar","omni://contacts",".md","markdown","docs.","blog.","news.","article")
 
+IDENTITY_PRESETS={
+ "axon_native":{"user_agent":"AxonBrowser/1.0 (Axon; native)","platform":"Axon","vendor":"Axon","accept_language":"en-US,en;q=0.9","sec_ch_ua":'"AxonBrowser";v="1", "Not A(Brand)";v="99"'},
+ "chrome_macos":{"user_agent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36","platform":"macOS","vendor":"Google Inc.","accept_language":"en-US,en;q=0.9","sec_ch_ua":'"Chromium";v="126", "Google Chrome";v="126", "Not-A.Brand";v="99"'},
+ "chrome_windows":{"user_agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36","platform":"Windows","vendor":"Google Inc.","accept_language":"en-US,en;q=0.9","sec_ch_ua":'"Chromium";v="126", "Google Chrome";v="126", "Not-A.Brand";v="99"'},
+ "chrome_linux":{"user_agent":"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36","platform":"Linux","vendor":"Google Inc.","accept_language":"en-US,en;q=0.9","sec_ch_ua":'"Chromium";v="126", "Google Chrome";v="126", "Not-A.Brand";v="99"'},
+ "safari_macos":{"user_agent":"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15","platform":"macOS","vendor":"Apple Computer, Inc.","accept_language":"en-US,en;q=0.9","sec_ch_ua":""},
+ "safari_ios":{"user_agent":"Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1","platform":"iOS","vendor":"Apple Computer, Inc.","accept_language":"en-US,en;q=0.9","sec_ch_ua":""},
+ "firefox_linux":{"user_agent":"Mozilla/5.0 (X11; Linux x86_64; rv:127.0) Gecko/20100101 Firefox/127.0","platform":"Linux","vendor":"Mozilla","accept_language":"en-US,en;q=0.9","sec_ch_ua":""},
+ "firefox_windows":{"user_agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:127.0) Gecko/20100101 Firefox/127.0","platform":"Windows","vendor":"Mozilla","accept_language":"en-US,en;q=0.9","sec_ch_ua":""},
+ "edge_windows":{"user_agent":"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0","platform":"Windows","vendor":"Microsoft","accept_language":"en-US,en;q=0.9","sec_ch_ua":'"Chromium";v="126", "Microsoft Edge";v="126", "Not-A.Brand";v="99"'},
+}
+AD_COSMETIC_SELECTORS=[".ad-slot","[data-ad-unit]",".sponsored-banner","ins.adsbygoogle",'[id*="google_ads"]',".advertisement",".ad-container","#ad-banner"]
+BOUNCE_TRACKERS=set(BLOCKED_DOMAINS)|SHORTENERS|{"doubleclick.net","googlesyndication.com","google-analytics.com","facebook.net","hotjar.com","segment.io","googletagmanager.com","criteo.com","taboola.com","outbrain.com","adsystem.amazon.com","bing.com","yahoo.com","duckduckgo.com","google.com"}
+ADBLOCK_MODES=("off","block_network","fetch_and_hide")
+def _origin_key(url):
+    try:
+        pr=urlparse(url); return f"{pr.scheme}://{pr.hostname}" if pr.hostname else url
+    except Exception: return url
 def _host(url):
     try: return (urlparse(url).hostname or "").lower()
     except Exception: return ""
@@ -33,8 +51,22 @@ class AdBlockEngine:
         kept = [(k,v) for k,v in parse_qsl(p.query, keep_blank_values=True) if not k.lower().startswith("utm_") and k.lower() not in TRACKING_PARAMS]
         return urlunparse(p._replace(query=urlencode(kept)))
     def cookie_banner_rules(self): return list(COOKIE_BANNER_SELECTORS)
+    AD_COSMETIC_SELECTORS=AD_COSMETIC_SELECTORS
     def dns_blocklist_export(self):
         return "\n".join(f"0.0.0.0 {d}" for d in BLOCKED_DOMAINS) + "\n"
+    def build_cosmetic_hide_css(self, include_ads=True, include_cookies=True):
+        hide="display:none !important; visibility:hidden !important; height:0 !important; pointer-events:none !important;"
+        rules=[]
+        if include_ads:
+            for sel in AD_COSMETIC_SELECTORS: rules.append(f"{sel} {{ {hide} }}")
+        if include_cookies:
+            for sel in COOKIE_BANNER_SELECTORS: rules.append(f"{sel} {{ {hide} }}")
+        return "\n".join(rules)
+    def detect_adblock_wall(self, html_or_text):
+        t=(html_or_text or "").lower()
+        return any(p in t for p in ("disable your ad blocker","turn off adblock","ad blocker detected","please disable your adblocker","disable adblock"))
+def detect_adblock_wall(html_or_text):
+    return AdBlockEngine().detect_adblock_wall(html_or_text)
 
 class _TextExtractor(HTMLParser):
     def __init__(self):
@@ -79,7 +111,21 @@ class BrowserCore:
         CREATE TABLE IF NOT EXISTS split_view(id INTEGER PRIMARY KEY AUTOINCREMENT,left_tab_id INTEGER,right_tab_id INTEGER);
         CREATE TABLE IF NOT EXISTS vault_handles(id TEXT PRIMARY KEY,host TEXT,username TEXT,kind TEXT);
         CREATE TABLE IF NOT EXISTS passkeys(rp_id TEXT PRIMARY KEY,credential_id TEXT,public_key TEXT);
+        CREATE TABLE IF NOT EXISTS closed_tabs(id INTEGER PRIMARY KEY AUTOINCREMENT,tab_id INTEGER,space_id TEXT,url TEXT,title TEXT,parent_tab_id INTEGER,mode TEXT,closed_at REAL,data TEXT);
+        CREATE TABLE IF NOT EXISTS tab_snapshots(tab_id INTEGER PRIMARY KEY,url TEXT,title TEXT,snapshot TEXT,hibernated INTEGER DEFAULT 0,updated_at REAL);
+        CREATE TABLE IF NOT EXISTS site_settings(origin TEXT,setting TEXT,value TEXT,PRIMARY KEY(origin,setting));
+        CREATE TABLE IF NOT EXISTS kv_settings(key TEXT PRIMARY KEY,value TEXT);
+        CREATE TABLE IF NOT EXISTS space_meta(space_id TEXT PRIMARY KEY,ephemeral INTEGER DEFAULT 0,burner INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS session_snapshots(name TEXT PRIMARY KEY,data TEXT,saved_at REAL);
+        CREATE TABLE IF NOT EXISTS history_fallback(id INTEGER PRIMARY KEY AUTOINCREMENT,space_id TEXT,url TEXT,title TEXT,text TEXT,visited_at REAL);
         """)
+        try: self.conn.execute("ALTER TABLE tabs ADD COLUMN hibernated INTEGER DEFAULT 0")
+        except Exception: pass
+        try:
+            self.conn.execute("CREATE VIRTUAL TABLE IF NOT EXISTS history_fts USING fts5(space_id,url,title,text)")
+            self._fts5=True
+        except Exception:
+            self._fts5=False
     def close(self): self.conn.close()
     # --- Item 1 ---
     def spaces(self): return [dict(r) for r in self.conn.execute("SELECT * FROM spaces ORDER BY id")]
@@ -95,8 +141,19 @@ class BrowserCore:
             (space_id,url,title,parent_tab_id,mode,time.time())); self.conn.commit()
         return cur.lastrowid
     def close_tab(self, tab_id):
+        row=self.conn.execute("SELECT * FROM tabs WHERE id=?",(tab_id,)).fetchone()
+        if row:
+            d=dict(row); self.conn.execute("INSERT INTO closed_tabs(tab_id,space_id,url,title,parent_tab_id,mode,closed_at,data) VALUES(?,?,?,?,?,?,?,?)",(tab_id,d.get("space_id"),d.get("url"),d.get("title"),d.get("parent_tab_id"),d.get("mode"),time.time(),json.dumps(d)))
         cur=self.conn.execute("DELETE FROM tabs WHERE id=?",(tab_id,)); self.conn.commit()
         return cur.rowcount>0
+    def reopen_last_closed_tab(self):
+        row=self.conn.execute("SELECT * FROM closed_tabs ORDER BY id DESC LIMIT 1").fetchone()
+        if not row: return None
+        self.conn.execute("DELETE FROM closed_tabs WHERE id=?",(row["id"],))
+        try: data=json.loads(row["data"] or "{}")
+        except Exception: data={}
+        cur=self.conn.execute("INSERT INTO tabs(space_id,url,title,parent_tab_id,mode,created_at,hibernated) VALUES(?,?,?,?,?,?,0)",(row["space_id"],row["url"],row["title"],row["parent_tab_id"],row["mode"],time.time())); self.conn.commit()
+        return cur.lastrowid
     def list_tabs(self, space_id=None):
         q="SELECT * FROM tabs"; a=()
         if space_id: q+=" WHERE space_id=?"; a=(space_id,)
@@ -218,6 +275,116 @@ class BrowserCore:
         if not row: raise ValueError("unknown tab")
         msg={"tab_id":tab_id,"target_peer":target_peer,"url":row["url"],"title":row["title"]}; self._handoff.append(msg); return msg
 
+    # --- Wave B4: identity / adblock / hibernation / history / burner / privacy ---
+    def _kv_get(self,k):
+        r=self.conn.execute("SELECT value FROM kv_settings WHERE key=?",(k,)).fetchone(); return r["value"] if r else None
+    def _kv_set(self,k,v):
+        self.conn.execute("INSERT OR REPLACE INTO kv_settings(key,value) VALUES(?,?)",(k,str(v))); self.conn.commit()
+    def list_identity_presets(self): return sorted(IDENTITY_PRESETS.keys())
+    def set_identity_profile(self, scope_key, preset_id):
+        if preset_id not in IDENTITY_PRESETS: raise ValueError(f"unknown identity preset {preset_id}")
+        self._kv_set(f"identity:{scope_key}", preset_id)
+        if not scope_key.startswith(("global","space:")):
+            self.conn.execute("INSERT OR REPLACE INTO site_settings(origin,setting,value) VALUES(?,?,?)",(scope_key,"identity_preset",preset_id)); self.conn.commit()
+        return preset_id
+    def get_identity_for_origin(self, origin, space_id='work'):
+        for key in (origin, _origin_key(origin), f"space:{space_id}", "global"):
+            v=self._kv_get(f"identity:{key}")
+            if v and v in IDENTITY_PRESETS:
+                d=dict(IDENTITY_PRESETS[v]); d["preset_id"]=v; d["id"]=v; return d
+        d=dict(IDENTITY_PRESETS["axon_native"]); d["preset_id"]="axon_native"; d["id"]="axon_native"; return d
+    def set_adblock_mode(self, scope_key, mode):
+        if mode not in ADBLOCK_MODES: raise ValueError(f"invalid adblock mode {mode}")
+        self._kv_set(f"adblock:{scope_key}", mode)
+        if not scope_key.startswith(("global","space:")):
+            self.conn.execute("INSERT OR REPLACE INTO site_settings(origin,setting,value) VALUES(?,?,?)",(scope_key,"adblock_mode",mode)); self.conn.commit()
+        return mode
+    def get_adblock_mode_for_origin(self, origin, space_id='work'):
+        for key in (origin, _origin_key(origin), f"space:{space_id}", "global"):
+            v=self._kv_get(f"adblock:{key}")
+            if v in ADBLOCK_MODES: return v
+        return 'block_network'
+    def _is_ephemeral(self, space_id):
+        r=self.conn.execute("SELECT * FROM space_meta WHERE space_id=?",(space_id,)).fetchone()
+        return bool(r and (r["ephemeral"] or r["burner"]))
+    def hibernate_tab(self, tab_id, raw_html):
+        row=self.conn.execute("SELECT * FROM tabs WHERE id=?",(tab_id,)).fetchone()
+        if not row: raise ValueError("unknown tab")
+        p=_TextExtractor(); p.feed(raw_html or "")
+        snap={"url":row["url"],"title":row["title"],"text":" ".join(p.text),"headings":p.headings,"links":p.links,"word_count":len(" ".join(p.text).split())}
+        self.conn.execute("INSERT OR REPLACE INTO tab_snapshots(tab_id,url,title,snapshot,hibernated,updated_at) VALUES(?,?,?,?,1,?)",(tab_id,row["url"],row["title"],json.dumps(snap),time.time()))
+        try: self.conn.execute("UPDATE tabs SET hibernated=1 WHERE id=?",(tab_id,))
+        except Exception: pass
+        self.conn.commit(); return {'tab_id':tab_id,'hibernated':True,'estimated_ram_saved_mb':85}
+    def wake_tab(self, tab_id):
+        row=self.conn.execute("SELECT * FROM tabs WHERE id=?",(tab_id,)).fetchone()
+        if not row: raise ValueError("unknown tab")
+        try: self.conn.execute("UPDATE tabs SET hibernated=0 WHERE id=?",(tab_id,))
+        except Exception: pass
+        s=self.conn.execute("SELECT * FROM tab_snapshots WHERE tab_id=?",(tab_id,)).fetchone()
+        snap=json.loads(s["snapshot"]) if s else None
+        if s: self.conn.execute("UPDATE tab_snapshots SET hibernated=0 WHERE tab_id=?",(tab_id,))
+        self.conn.commit()
+        tab=dict(row); tab["hibernated"]=0
+        return {"tab":tab,"snapshot":snap,"tab_id":tab_id,"hibernated":False}
+    def save_session_snapshot(self, name='last'):
+        data={"tabs":self.list_tabs(),"bookmarks":[dict(r) for r in self.conn.execute("SELECT * FROM bookmarks")],"closed_tabs":[dict(r) for r in self.conn.execute("SELECT * FROM closed_tabs")]}
+        self.conn.execute("INSERT OR REPLACE INTO session_snapshots(name,data,saved_at) VALUES(?,?,?)",(name,json.dumps(data),time.time())); self.conn.commit(); return True
+    def restore_session_snapshot(self, name='last'):
+        r=self.conn.execute("SELECT * FROM session_snapshots WHERE name=?",(name,)).fetchone()
+        if not r: return False
+        data=json.loads(r["data"])
+        self.conn.execute("DELETE FROM tabs")
+        for t in data.get("tabs",[]):
+            self.conn.execute("INSERT INTO tabs(space_id,url,title,parent_tab_id,mode,created_at,hibernated) VALUES(?,?,?,?,?,?,?)",(t.get("space_id"),t.get("url"),t.get("title"),t.get("parent_tab_id"),t.get("mode"),t.get("created_at") or time.time(),t.get("hibernated") or 0))
+        self.conn.commit(); return True
+    def record_history_visit(self, space_id, url, title, text):
+        if space_id=='banking' or self._is_ephemeral(space_id): return False
+        if getattr(self,'_fts5',False):
+            try: self.conn.execute("INSERT INTO history_fts(space_id,url,title,text) VALUES(?,?,?,?)",(space_id,url,title or "",text or "")); self.conn.commit(); return True
+            except Exception: pass
+        self.conn.execute("INSERT INTO history_fallback(space_id,url,title,text,visited_at) VALUES(?,?,?,?,?)",(space_id,url,title or "",text or "",time.time())); self.conn.commit(); return True
+    def search_history(self, query):
+        if not query: return []
+        if getattr(self,'_fts5',False):
+            try:
+                rows=self.conn.execute("SELECT space_id,url,title,text FROM history_fts WHERE history_fts MATCH ?",(query,)).fetchall()
+                if rows: return [dict(r) for r in rows]
+            except Exception: pass
+        q=f"%{query.lower()}%"
+        return [dict(r) for r in self.conn.execute("SELECT space_id,url,title,text FROM history_fallback WHERE lower(url) LIKE ? OR lower(title) LIKE ? OR lower(text) LIKE ?",(q,q,q))]
+    def create_burner_space(self, name='Burner'):
+        sid="burner-"+hashlib.sha256(f"{name}:{time.time()}".encode()).hexdigest()[:12]
+        self.conn.execute("INSERT INTO spaces(id,name,container_id,theme_color,extension_allowlist) VALUES(?,?,?,?,?)",(sid,name,f"container-{sid}","#f59e0b","[]"))
+        self.conn.execute("INSERT OR REPLACE INTO space_meta(space_id,ephemeral,burner) VALUES(?,1,1)",(sid,)); self.conn.commit(); return sid
+    def destroy_burner_space(self, space_id):
+        if not self._is_ephemeral(space_id): raise ValueError("not a burner/ephemeral space")
+        for tbl,col in (("tabs","space_id"),("bookmarks","space_id"),("reading_list","space_id"),("history_fallback","space_id")):
+            self.conn.execute(f"DELETE FROM {tbl} WHERE {col}=?",(space_id,))
+        self.conn.execute("DELETE FROM closed_tabs WHERE space_id=?",(space_id,))
+        self.conn.execute("DELETE FROM space_meta WHERE space_id=?",(space_id,))
+        self.conn.execute("DELETE FROM spaces WHERE id=?",(space_id,))
+        if getattr(self,'_fts5',False):
+            try: self.conn.execute("DELETE FROM history_fts WHERE space_id=?",(space_id,))
+            except Exception: pass
+        self.conn.commit(); return True
+    def check_https_only(self, url):
+        pr=urlparse(url)
+        if pr.scheme=='https': return {'upgrade_url':url,'downgrade_warning':False}
+        if pr.scheme=='http' and pr.hostname not in ('127.0.0.1','localhost','::1'):
+            return {'upgrade_url':urlunparse(pr._replace(scheme='https')),'downgrade_warning':True}
+        return {'upgrade_url':url,'downgrade_warning':False}
+    def purge_bounce_trackers(self, visited_hosts):
+        return [h for h in (visited_hosts or []) if (h or "").lower() in BOUNCE_TRACKERS or any((h or "").lower().endswith("."+d) for d in BOUNCE_TRACKERS)]
+    def set_zoom(self, origin, pct):
+        clamped=max(50,min(300,int(pct)))
+        self.conn.execute("INSERT OR REPLACE INTO site_settings(origin,setting,value) VALUES(?,?,?)",(origin,"zoom",str(clamped))); self.conn.commit(); return clamped
+    def get_zoom(self, origin):
+        r=self.conn.execute("SELECT value FROM site_settings WHERE origin=? AND setting='zoom'",(origin,)).fetchone()
+        return int(r["value"]) if r else 100
+    def build_privacy_hardening_policy(self, space_id):
+        return {"space_id":space_id,"canvas_noise":True,"webgl_noise":True,"audio_noise":True,"referrer_policy":"strict-origin-when-cross-origin","do_not_track":True,"https_only":True,"fingerprint_resistance":True,"webrtc_ip_protection":True,"font_fingerprint_noise":True,"timezone_spoofing":False,"user_agent_spoofing":True}
+
 def _self_test():
     import tempfile, pathlib
     with tempfile.TemporaryDirectory() as td:
@@ -254,6 +421,41 @@ def _self_test():
         bad=json.loads(json.dumps(pkt)); bad["payload"]["tabs"][0]["title"]="tampered"; assert not b.import_sync_packet(bad, b"key123")
         assert not b.import_sync_packet(pkt, b"wrongkey")
         assert b.send_tab_to_peer(t1,"zfold7")["target_peer"]=="zfold7"
+        # Wave B4 identity
+        assert set(b.list_identity_presets())>={"axon_native","chrome_macos","chrome_windows","chrome_linux","safari_macos","safari_ios","firefox_linux","firefox_windows","edge_windows"}
+        for pid in b.list_identity_presets(): assert all(k in IDENTITY_PRESETS[pid] for k in ("user_agent","platform","vendor","accept_language","sec_ch_ua"))
+        b.set_identity_profile("global","chrome_windows"); assert b.get_identity_for_origin("https://x.com")["preset_id"]=="chrome_windows"
+        b.set_identity_profile("space:work","safari_macos"); assert b.get_identity_for_origin("https://x.com","work")["preset_id"]=="safari_macos"
+        b.set_identity_profile("https://x.com","firefox_linux"); assert b.get_identity_for_origin("https://x.com","work")["preset_id"]=="firefox_linux"
+        b.set_identity_profile("https://y.com","chrome_macos"); assert b.get_identity_for_origin("https://y.com","personal")["preset_id"]=="chrome_macos"
+        # adblock
+        assert b.get_adblock_mode_for_origin("https://x.com")=="block_network"
+        b.set_adblock_mode("global","fetch_and_hide"); assert b.get_adblock_mode_for_origin("https://x.com")=="fetch_and_hide"
+        b.set_adblock_mode("https://z.com","off"); assert b.get_adblock_mode_for_origin("https://z.com")=="off"
+        try: b.set_adblock_mode("global","bogus"); assert False
+        except ValueError: pass
+        css=b.adblock.build_cosmetic_hide_css(); assert ".ad-slot" in css and "display:none !important; visibility:hidden !important; height:0 !important; pointer-events:none !important;" in css and ".cookie-banner" in css
+        assert b.adblock.build_cosmetic_hide_css(include_ads=True,include_cookies=False) and ".cookie-banner" not in b.adblock.build_cosmetic_hide_css(include_ads=True,include_cookies=False)
+        assert b.adblock.detect_adblock_wall("Please disable your ad blocker") and b.adblock.detect_adblock_wall("Ad blocker detected") and b.adblock.detect_adblock_wall("turn off adblock") and not b.adblock.detect_adblock_wall("hello")
+        # hibernation / closed / session / history
+        ht=b.open_tab("work","https://example.com/hib","Hib"); assert b.hibernate_tab(ht,"<h1>Hi</h1><p>semantic text</p>")=={'tab_id':ht,'hibernated':True,'estimated_ram_saved_mb':85}
+        w=b.wake_tab(ht); assert w["snapshot"]["text"]=="Hi semantic text" and w["tab"]["hibernated"]==0
+        ct=b.open_tab("work","https://example.com/closed","Closed"); assert b.close_tab(ct); assert b.reopen_last_closed_tab() and any(t["url"]=="https://example.com/closed" for t in b.list_tabs("work"))
+        assert b.save_session_snapshot(); assert b.restore_session_snapshot()
+        assert b.record_history_visit("work","https://example.com/hist","Hist","unique zebra quokka text")
+        assert b.record_history_visit("banking","https://bank.example","Bank","unique zebra quokka text")==False
+        burner=b.create_burner_space(); assert b.record_history_visit(burner,"https://b.example","B","unique zebra quokka text")==False
+        assert any("zebra" in (r.get("text") or "") for r in b.search_history("zebra"))
+        assert not any(r.get("space_id")=="banking" for r in b.search_history("zebra"))
+        # burner destruction
+        bt=b.open_tab(burner,"https://b.example/x","BX"); b.add_bookmark(burner,"https://b.example/bm","BM")
+        assert b.destroy_burner_space(burner); assert not b.list_tabs(burner) and burner not in {s["id"] for s in b.spaces()}
+        # privacy / zoom / https / bounce
+        assert b.check_https_only("http://example.com/x")["downgrade_warning"] and b.check_https_only("http://example.com/x")["upgrade_url"].startswith("https://")
+        assert not b.check_https_only("http://127.0.0.1/x")["downgrade_warning"] and not b.check_https_only("http://localhost/x")["downgrade_warning"] and not b.check_https_only("https://example.com")["downgrade_warning"]
+        assert b.purge_bounce_trackers(["example.com","doubleclick.net","bit.ly","good.com"])==["doubleclick.net","bit.ly"]
+        assert b.set_zoom("https://example.com",999)==300 and b.get_zoom("https://example.com")==300 and b.set_zoom("https://example.com",10)==50 and b.get_zoom("https://example.com")==50 and b.get_zoom("https://unknown.example")==100
+        pol=b.build_privacy_hardening_policy("work"); assert pol["canvas_noise"] and pol["webgl_noise"] and pol["audio_noise"] and pol["referrer_policy"]=="strict-origin-when-cross-origin"
         b.close(); print("OMNI_BROWSER_CORE_PASS")
 
 if __name__=="__main__":
