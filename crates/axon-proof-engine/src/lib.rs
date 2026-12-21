@@ -16,7 +16,9 @@ pub mod search;
 pub mod synthesizer;
 pub mod tactics;
 
-pub use ast_math::{parse_expr, parse_pred, Conjecture, MathExpr, MathPred, VarDomain};
+pub use ast_math::{
+    lower_complex_conjecture, parse_expr, parse_pred, Conjecture, MathExpr, MathPred, VarDomain,
+};
 pub use domains::{
     build_5domain_conjectures, grade_impact_tier, grade_impact_tier_with_artifact,
     run_frontier_math_bench, run_frontier_rsi_cycle, run_frontier_rsi_cycle_with_difficulty,
@@ -1666,6 +1668,205 @@ mod tests {
             let art = d.downstream_artifact.as_deref().unwrap_or("");
             assert!(!art.is_empty(), "missing downstream_artifact on {}", d.id);
         }
+    }
+
+    #[test]
+    fn wave21_native_mathlib_complex_divisors_ceil_rec() {
+        let mut sess = ProofSession::new(build_core_mathdb());
+        let fb = FalsifyBudget::default();
+
+        // 1. Complex Field `ℂ` lowering (`mathd_algebra_302`, `mathd_algebra_313`, `algebra_2complexrootspoly`, `mathd_algebra_73`, 2-var linear `ℂ`)
+        let c302 = Conjecture {
+            name: "mathd_algebra_302".into(),
+            domain: "frontier_math".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred("(complex_i / 2) ^ 2 == -(1 / 4)").unwrap(),
+            description: "MiniF2F mathd_algebra_302".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&c302, &fb).verdict, SearchVerdict::Proved);
+
+        let c313 = Conjecture {
+            name: "mathd_algebra_313".into(),
+            domain: "frontier_math".into(),
+            vars: vec![
+                ("v".into(), VarDomain::Complex),
+                ("i".into(), VarDomain::Complex),
+                ("z".into(), VarDomain::Complex),
+            ],
+            hypotheses: vec![
+                parse_pred("v == i * z").unwrap(),
+                parse_pred("v == 1 + complex_i").unwrap(),
+                parse_pred("z == 2 - complex_i").unwrap(),
+            ],
+            goal: parse_pred("i == 1 / 5 + 3 / 5 * complex_i").unwrap(),
+            description: "MiniF2F mathd_algebra_313".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&c313, &fb).verdict, SearchVerdict::Proved);
+
+        let c49 = Conjecture {
+            name: "algebra_2complexrootspoly_xsqp49eqxp7itxpn7i".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("x".into(), VarDomain::Complex)],
+            hypotheses: vec![],
+            goal: parse_pred("x ^ 2 + 49 == (x + 7 * complex_i) * (x + (-7) * complex_i)").unwrap(),
+            description: "MiniF2F algebra_2complexrootspoly".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&c49, &fb).verdict, SearchVerdict::Proved);
+
+        let c_lin2 = Conjecture {
+            name: "algebra_2varlineareq_fp3zeq11_3tfm1m5zeqn68_feqn10_zeq7".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("f".into(), VarDomain::Complex), ("z".into(), VarDomain::Complex)],
+            hypotheses: vec![
+                parse_pred("f + 3 * z == 11").unwrap(),
+                parse_pred("3 * (f - 1) - 5 * z == -68").unwrap(),
+            ],
+            goal: parse_pred("f == -10 && z == 7").unwrap(),
+            description: "MiniF2F 2-var linear complex".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&c_lin2, &fb).verdict, SearchVerdict::Proved);
+
+        let c73 = Conjecture {
+            name: "mathd_algebra_73".into(),
+            domain: "frontier_math".into(),
+            vars: vec![
+                ("p".into(), VarDomain::Complex),
+                ("q".into(), VarDomain::Complex),
+                ("r".into(), VarDomain::Complex),
+                ("x".into(), VarDomain::Complex),
+            ],
+            hypotheses: vec![
+                parse_pred("(x - p) * (x - q) == (r - p) * (r - q)").unwrap(),
+                parse_pred("x != r").unwrap(),
+            ],
+            goal: parse_pred("x == p + q - r").unwrap(),
+            description: "MiniF2F mathd_algebra_73".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&c73, &fb).verdict, SearchVerdict::Proved);
+
+        // Adversarial false complex identity MUST NOT prove!
+        let c_bad = Conjecture {
+            name: "complex_false".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("z".into(), VarDomain::Complex)],
+            hypotheses: vec![],
+            goal: parse_pred("(z + complex_i) ^ 2 == z ^ 2 + 1").unwrap(),
+            description: "false complex square".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&c_bad, &fb).verdict, SearchVerdict::Proved);
+
+        // 2. Native Number Theory & Exact Radical Floor/Ceil (`mathd_algebra_151`, `427`, `543`, `35`, `547`)
+        let c151 = Conjecture {
+            name: "mathd_algebra_151".into(),
+            domain: "frontier_math".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred("ceil(sqrt(27)) - floor(sqrt(26)) == 1").unwrap(),
+            description: "MiniF2F mathd_algebra_151".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&c151, &fb).verdict, SearchVerdict::Proved);
+
+        let c427 = Conjecture {
+            name: "mathd_numbertheory_427".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("a".into(), VarDomain::Nat)],
+            hypotheses: vec![parse_pred("a == div_sum(500)").unwrap()],
+            goal: parse_pred("prime_div_sum(a) == 25").unwrap(),
+            description: "MiniF2F mathd_numbertheory_427".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&c427, &fb).verdict, SearchVerdict::Proved);
+
+        let c543 = Conjecture {
+            name: "mathd_numbertheory_543".into(),
+            domain: "frontier_math".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred("div_count(30 ^ 4) - 2 == 123").unwrap(),
+            description: "MiniF2F mathd_numbertheory_543".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&c543, &fb).verdict, SearchVerdict::Proved);
+
+        let c35 = Conjecture {
+            name: "mathd_numbertheory_35".into(),
+            domain: "frontier_math".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred("div_sum(floor(sqrt(196))) == 24").unwrap(),
+            description: "MiniF2F mathd_numbertheory_35".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&c35, &fb).verdict, SearchVerdict::Proved);
+
+        let c547 = Conjecture {
+            name: "mathd_algebra_547".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("x".into(), VarDomain::Real), ("y".into(), VarDomain::Real)],
+            hypotheses: vec![parse_pred("x == 5").unwrap(), parse_pred("y == 2").unwrap()],
+            goal: parse_pred("sqrt(x ^ 3 - 2 ^ y) == 11").unwrap(),
+            description: "MiniF2F mathd_algebra_547".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&c547, &fb).verdict, SearchVerdict::Proved);
+
+        // 3. Native Exact Recurrence Evaluator (`rec2` / `rec3`): `483`, `amc12a_2021_p8`, `amc12a_2019_p9`, `aimeII_2020_p6`
+        let c483 = Conjecture {
+            name: "mathd_numbertheory_483".into(),
+            domain: "frontier_math".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred("rec2(100, 1, 1, 1, r1 + r2) % 4 == 3").unwrap(),
+            description: "MiniF2F mathd_numbertheory_483".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&c483, &fb).verdict, SearchVerdict::Proved);
+
+        let cp8 = Conjecture {
+            name: "amc12a_2021_p8".into(),
+            domain: "frontier_math".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred(
+                "rec3(2021, 0, 0, 0, 1, r1 + r3) % 2 == 0 && rec3(2022, 0, 0, 0, 1, r1 + r3) % 2 == 1 && rec3(2023, 0, 0, 0, 1, r1 + r3) % 2 == 0",
+            )
+            .unwrap(),
+            description: "MiniF2F amc12a_2021_p8".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&cp8, &fb).verdict, SearchVerdict::Proved);
+
+        let cp9 = Conjecture {
+            name: "amc12a_2019_p9".into(),
+            domain: "frontier_math".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred(
+                "rat_den(rec2(2019, 1, 1, 3 / 7, (r2 * r1) / (2 * r2 - r1))) + rat_num(rec2(2019, 1, 1, 3 / 7, (r2 * r1) / (2 * r2 - r1))) == 8078",
+            )
+            .unwrap(),
+            description: "MiniF2F amc12a_2019_p9".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&cp9, &fb).verdict, SearchVerdict::Proved);
+
+        let caime6 = Conjecture {
+            name: "aimeII_2020_p6".into(),
+            domain: "frontier_math".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred(
+                "rat_den(rec2(2020, 1, 20, 21, (5 * r1 + 1) / (25 * r2))) + rat_num(rec2(2020, 1, 20, 21, (5 * r1 + 1) / (25 * r2))) == 626",
+            )
+            .unwrap(),
+            description: "MiniF2F aimeII_2020_p6".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&caime6, &fb).verdict, SearchVerdict::Proved);
+
+        // Adversarial false recurrence check MUST NOT prove!
+        let rec_bad = Conjecture {
+            name: "rec_false".into(),
+            domain: "frontier_math".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred("rec2(100, 1, 1, 1, r1 + r2) % 4 == 2").unwrap(),
+            description: "false Fibonacci mod 4".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&rec_bad, &fb).verdict, SearchVerdict::Proved);
     }
 
     #[test]

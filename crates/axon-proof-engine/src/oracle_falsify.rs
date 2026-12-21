@@ -69,7 +69,7 @@ impl Rng {
                 }
             }
             VarDomain::PosReal => 0.01 + (u * 8.0).powi(2) * 0.1,
-            VarDomain::Real => {
+            VarDomain::Real | VarDomain::Complex => {
                 let s = (u * 2.0 - 1.0) * 8.0;
                 s * s.abs() * 0.25
             }
@@ -85,7 +85,7 @@ fn domain_grid(dom: VarDomain) -> &'static [f64] {
         VarDomain::UnitInterval => &[0.0, 0.25, 0.5, 0.75, 1.0],
         VarDomain::NonNegReal => &[0.0, 0.5, 1.0, 2.0, 4.0],
         VarDomain::PosReal => &[0.1, 0.5, 1.0, 2.0, 4.0],
-        VarDomain::Real => &[-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0],
+        VarDomain::Real | VarDomain::Complex => &[-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0],
     }
 }
 
@@ -97,7 +97,7 @@ fn clamp_domain(v: f64, dom: VarDomain) -> f64 {
         VarDomain::UnitInterval => v.clamp(0.0, 1.0),
         VarDomain::NonNegReal => v.max(0.0),
         VarDomain::PosReal => v.max(1e-6),
-        VarDomain::Real => v,
+        VarDomain::Real | VarDomain::Complex => v,
     }
 }
 

@@ -20,11 +20,43 @@ pub struct CofactorProofResult {
     pub receipt: Option<CertCheckReceipt>,
 }
 
+/// True Graded Lexicographic (GrLex) monomial order (`v_0 > v_1 > ...`), strictly
+/// compatible with multiplication (`m1 < m2 => m * m1 < m * m2`) as required by Buchberger!
+fn monomial_grlex_cmp(a: &Monomial, b: &Monomial) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let d_cmp = a.degree().cmp(&b.degree());
+    if d_cmp != Ordering::Equal {
+        return d_cmp;
+    }
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < a.0.len() && j < b.0.len() {
+        let (va, ea) = a.0[i];
+        let (vb, eb) = b.0[j];
+        if va == vb {
+            if ea != eb {
+                return ea.cmp(&eb);
+            }
+            i += 1;
+            j += 1;
+        } else if va < vb {
+            return Ordering::Greater;
+        } else {
+            return Ordering::Less;
+        }
+    }
+    if i < a.0.len() {
+        Ordering::Greater
+    } else if j < b.0.len() {
+        Ordering::Less
+    } else {
+        Ordering::Equal
+    }
+}
+
 fn leading_term(p: &Poly) -> Option<(Monomial, BigRat)> {
-    // Graded reverse-lex / degree-first leading monomial
     p.terms
         .iter()
-        .max_by(|(m1, _), (m2, _)| m1.degree().cmp(&m2.degree()).then_with(|| m1.cmp(m2)))
+        .max_by(|(m1, _), (m2, _)| monomial_grlex_cmp(m1, m2))
         .map(|(m, c)| (m.clone(), c.clone()))
 }
 
@@ -222,7 +254,7 @@ pub fn prove_poly_ideal_groebner(
         }
 
         let (rem, rem_cofs) = reduce_with_cofactors(&sp, &sp_cofs, &basis, 64);
-        if !rem.is_zero() && poly_max_deg(&rem) <= max_deg && rem.terms.len() <= 24 {
+        if !rem.is_zero() && poly_max_deg(&rem) <= max_deg && rem.terms.len() <= 64 {
             let new_idx = basis.len();
             for old in 0..new_idx {
                 pairs.push((old, new_idx));
@@ -290,7 +322,7 @@ pub fn groebner_extract_const_vars(
     }
     let mut spoly_done = 0usize;
     let mut p_idx = 0usize;
-    while p_idx < pairs.len() && spoly_done < max_spolys && basis.len() < 32 {
+    while p_idx < pairs.len() && spoly_done < max_spolys && basis.len() < 48 {
         let (i, j) = pairs[p_idx];
         p_idx += 1;
         let (Some((m_i, c_i)), Some((m_j, c_j))) =
@@ -323,7 +355,7 @@ pub fn groebner_extract_const_vars(
             sp_cofs[k] = t_i.mul(&basis[i].1[k]).sub(&t_j.mul(&basis[j].1[k]));
         }
         let (rem, rem_cofs) = reduce_with_cofactors(&sp, &sp_cofs, &basis, 64);
-        if !rem.is_zero() && poly_max_deg(&rem) <= max_deg && rem.terms.len() <= 24 {
+        if !rem.is_zero() && poly_max_deg(&rem) <= max_deg && rem.terms.len() <= 64 {
             let new_idx = basis.len();
             for old in 0..new_idx {
                 pairs.push((old, new_idx));
@@ -332,43 +364,82 @@ pub fn groebner_extract_const_vars(
         }
     }
 
-    for (p, cofs) in &basis {
-        // Check if `p` is univariate linear `c_v * v + c_0 == 0` with `c_v != 0`
-        if p.terms.is_empty() || p.terms.len() > 2 {
-            continue;
-        }
-        let mut lin_var: Option<(u16, BigRat)> = None;
-        let mut const_c = BigRat::zero();
-        let mut ok = true;
-        for (mon, c) in &p.terms {
-            if mon.0.is_empty() {
-                const_c = c.clone();
-            } else if mon.0.len() == 1 && mon.0[0].1 == 1 && lin_var.is_none() {
-                lin_var = Some((mon.0[0].0, c.clone()));
-            } else {
-                ok = false;
-                break;
+    // Fixpoint extraction of C3-verified linear constants `v == c` (tail-eliminating known constants
+    // across every polynomial in `basis` while tracking exact Layer-0 C3 cofactors)!
+    let mut const_polys: Vec<(u16, BigRat, Vec<Poly>)> = Vec::new();
+    for _round in 0..8 {
+        let prev_len = out.len();
+        for (p, cofs) in &basis {
+            let mut cur_p = p.clone();
+            let mut cur_cofs = cofs.clone();
+            for (cv, cval, ccofs) in &const_polys {
+                loop {
+                    let hit = cur_p
+                        .terms
+                        .iter()
+                        .find(|(m, _)| m.0.iter().any(|&(v, e)| v == *cv && e >= 1))
+                        .map(|(m, c)| (m.clone(), c.clone()));
+                    let Some((m, c)) = hit else { break };
+                    let mut rest_m = Vec::with_capacity(m.0.len());
+                    for &(v, e) in &m.0 {
+                        if v == *cv {
+                            if e > 1 {
+                                rest_m.push((v, e - 1));
+                            }
+                        } else {
+                            rest_m.push((v, e));
+                        }
+                    }
+                    let mut q_term = Poly::zero();
+                    q_term.add_term(Monomial::canonical(rest_m), c);
+                    let lin_p = Poly::var(*cv).sub(&Poly::constant(cval.clone()));
+                    cur_p = cur_p.sub(&q_term.mul(&lin_p));
+                    for (acc, cc) in cur_cofs.iter_mut().zip(ccofs.iter()) {
+                        *acc = acc.sub(&q_term.mul(cc));
+                    }
+                }
             }
-        }
-        if !ok {
-            continue;
-        }
-        if let Some((vid, cv)) = lin_var {
-            if cv.is_zero() {
+            if cur_p.terms.is_empty() || cur_p.terms.len() > 2 {
                 continue;
             }
-            if let Ok(val) = (-const_c) / cv {
-                // Verify `p == sum cofs[k] * generators[k]` via Layer-0 `C3`!
+            let mut lin_var: Option<(u16, BigRat)> = None;
+            let mut const_c = BigRat::zero();
+            let mut ok = true;
+            for (mon, c) in &cur_p.terms {
+                if mon.0.is_empty() {
+                    const_c = c.clone();
+                } else if mon.0.len() == 1 && mon.0[0].1 == 1 && lin_var.is_none() {
+                    lin_var = Some((mon.0[0].0, c.clone()));
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            if let Some((vid, cv)) = lin_var {
+                if cv.is_zero() || out.contains_key(&vid) {
+                    continue;
+                }
+                let Ok(inv_cv) = BigRat::one() / cv else { continue };
+                let val = (-const_c) * inv_cv.clone();
+                let norm_p = Poly::var(vid).sub(&Poly::constant(val.clone()));
+                let norm_cofs: Vec<Poly> = cur_cofs.iter().map(|c| c.scale(&inv_cv)).collect();
                 let cert = PolyCofactorCert {
-                    target: p.clone(),
+                    target: norm_p,
                     generators: generators.to_vec(),
-                    cofactors: cofs.clone(),
+                    cofactors: norm_cofs.clone(),
                     mod_p: None,
                 };
                 if check_poly_cofactor(&cert).valid {
-                    out.insert(vid, val);
+                    out.insert(vid, val.clone());
+                    const_polys.push((vid, val, norm_cofs));
                 }
             }
+        }
+        if out.len() == prev_len {
+            break;
         }
     }
     out

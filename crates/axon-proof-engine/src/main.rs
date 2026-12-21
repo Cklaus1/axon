@@ -39,6 +39,7 @@ fn parse_var_domain(s: &str) -> VarDomain {
         "pos" | "posreal" => VarDomain::PosReal,
         "unit" | "unitinterval" => VarDomain::UnitInterval,
         "bv64" | "u64" | "bitvec64" => VarDomain::BitVec64,
+        "complex" | "ℂ" => VarDomain::Complex,
         _ => VarDomain::Real,
     }
 }

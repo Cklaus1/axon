@@ -1028,6 +1028,50 @@ pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
         }
     }
 
+    // Integral-domain nonzero-factor cancellation (`nzp != 0` and `nzp * target in Ideal(eq_polys)` => `target == 0`)!
+    // Unlocks factored cancellation with ZERO extra Rabinowitsch variables (e.g. `mathd_algebra_73` over `ℂ` or `ℝ`).
+    if !eq_polys.is_empty() && eq_polys.len() <= 6 {
+        let mut checked_nz = 0usize;
+        for h in &flat_hyps {
+            if checked_nz >= 3 {
+                break;
+            }
+            let nz_poly_opt = match h {
+                MathPred::Ne(a, b) => match (a.to_poly(&var_idx), b.to_poly(&var_idx)) {
+                    (Some(pa), Some(pb)) => Some(pa.sub(&pb)),
+                    _ => None,
+                },
+                MathPred::Gt(a, b) => match (a.to_poly(&var_idx), b.to_poly(&var_idx)) {
+                    (Some(pa), Some(pb)) => Some(pa.sub(&pb)),
+                    _ => None,
+                },
+                MathPred::Lt(a, b) => match (a.to_poly(&var_idx), b.to_poly(&var_idx)) {
+                    (Some(pa), Some(pb)) => Some(pb.sub(&pa)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(nzp) = nz_poly_opt {
+                let d_nz = nzp.terms.keys().map(|m| m.degree()).max().unwrap_or(0);
+                let d_t = target.terms.keys().map(|m| m.degree()).max().unwrap_or(0);
+                if !nzp.is_zero() && d_nz >= 1 && d_nz <= 2 && d_nz + d_t <= 4 && nzp.terms.len() <= 8 {
+                    checked_nz += 1;
+                    let prod_target = nzp.mul(&target);
+                    let gb_nz = crate::oracle_cas::prove_poly_ideal_groebner(&prod_target, &eq_polys, None, 64, 5);
+                    if gb_nz.proved {
+                        return NumberProofResult {
+                            proved: true,
+                            method: "T12:FieldSimp+O4b:GroebnerNonzeroCancelC3".into(),
+                            steps_checked: elim_steps + checked_nz + 1,
+                            witness: Some("groebner_nonzero_factor_cancel_c3_verified".into()),
+                            receipt: gb_nz.receipt,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
     // `O6f`: Exact 1-Variable Quadratic Root Solver over `BigRat` (with strict domain & multi-root soundness!)
     let mut id_to_var: BTreeMap<u16, String> = BTreeMap::new();
     for (name, &vid) in &var_idx {

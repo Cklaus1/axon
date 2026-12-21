@@ -181,6 +181,9 @@ impl ProofSession {
         let stmt_str = conj.goal.format_lean();
         let stmt_hash = statement_sha256(&stmt_str);
         let goal_text = format!("{} {}", conj.description, stmt_str);
+        // Losslessly lower `ℂ` (`VarDomain::Complex` / `Complex.I`) into `ℝ × ℝ` before O1/P-I11/MPS!
+        let conj_lowered = crate::ast_math::lower_complex_conjecture(conj);
+        let conj = &conj_lowered;
 
         // Judge-First Stage 1 (`JudgeRLVR` 2601.08468 + `P-I11`): 7 µs O1 Falsifier FIRST!
         let falsify = falsify_conjecture(conj, falsify_budget);

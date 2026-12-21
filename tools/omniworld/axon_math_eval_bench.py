@@ -77,6 +77,7 @@ _KNOWN_FN_WORDS = frozenset(
         "cos",
         "abs",
         "floor",
+        "ceil",
         "fact",
         "gcd",
         "lcm",
@@ -85,14 +86,20 @@ _KNOWN_FN_WORDS = frozenset(
         "rat_den",
         "sum_range",
         "prod_range",
+        "complex_i",
+        "norm_sq",
+        "div_sum",
+        "div_count",
+        "prime_div_sum",
+        "digit_sum",
+        "rec2",
+        "rec3",
     }
 )
 _FN_APP_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s+(?:[0-9]+|[A-Za-z_][A-Za-z0-9_]*|\()")
 _DIVIDES_RE = re.compile(r"^([^∣]+)∣(.+)$")
-_ALLOWED_RE = re.compile(r"^[A-Za-z0-9_., \t\+\-\*/%\^\(\)<>=!≤≥≠∧∨→¬]+$")
+_ALLOWED_RE = re.compile(r"^[A-Za-z0-9_., \t\+\-\*/%\^\(\)<>=!&|≤≥≠∧∨→¬]+$")
 _UNSUPPORTED_TOKS = (
-    "ℂ",
-    "Complex",
     "Finset",
     "Set",
     "Matrix",
@@ -248,25 +255,73 @@ def _rewrite_abs_bars(s: str) -> str:
     return cur
 
 
+def _rewrite_dot_accessor(s: str, suffix: str, fn_name: str) -> str:
+    """Rewrite `<balanced_paren_or_ident>.<suffix>` into `<fn_name>(<expr>)`."""
+    token = f".{suffix}"
+    out = s
+    for _ in range(16):
+        idx = out.find(token)
+        if idx == -1:
+            break
+        after = idx + len(token)
+        if after < len(out) and (out[after].isalnum() or out[after] == "_"):
+            break
+        if idx > 0 and out[idx - 1] == ")":
+            depth = 0
+            start = idx - 1
+            while start >= 0:
+                if out[start] == ")":
+                    depth += 1
+                elif out[start] == "(":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                start -= 1
+            if start >= 0 and depth == 0:
+                # Include preceding function call name if `rec2(...).den`
+                fn_start = start
+                while fn_start > 0 and (out[fn_start - 1].isalnum() or out[fn_start - 1] == "_"):
+                    fn_start -= 1
+                inner = out[fn_start:idx]
+                out = out[:fn_start] + f"{fn_name}({inner})" + out[after:]
+                continue
+        m = re.search(r"([A-Za-z0-9_]+)$", out[:idx])
+        if m:
+            out = out[: m.start()] + f"{fn_name}({m.group(1)})" + out[after:]
+            continue
+        break
+    return out
+
+
 def _normalize_pred(raw: str) -> str | None:
     s = raw.strip()
     if not s:
         return None
+    # Recursively normalize top-level conjunctions (`f = -10 ∧ z = 7`, `Even (d 2021) ∧ Odd (d 2022)`)
+    top_parts = _split_top_and(s)
+    if len(top_parts) > 1:
+        norm_parts: list[str] = []
+        for part in top_parts:
+            np = _normalize_pred(part)
+            if np is None:
+                return None
+            norm_parts.append(f"({np})")
+        return " && ".join(norm_parts)
     # Rewrite Lean modular congruence `a ≡ b [MOD m]` or `a ≡ b [ZMOD m]` -> `((a) % (m)) == ((b) % (m))`
     mm = re.match(r"^(.+?)\s*≡\s*(.+?)\s*\[\s*(?:Z?MOD)\s+(.+?)\s*\]\s*$", s)
     if mm:
         a_part, b_part, m_part = (g.strip() for g in mm.groups())
         s = f"(({a_part}) % ({m_part})) == (({b_part}) % ({m_part}))"
     # Rewrite `Even x` / `Odd x` / `¬Even x` / `¬Odd x` -> exact modular parity predicates!
-    em_not_even = re.match(r"^¬\s*Even\s+(\([^()]+\)|[A-Za-z0-9_]+)\s*$", s)
-    em_even = re.match(r"^Even\s+(\([^()]+\)|[A-Za-z0-9_]+)\s*$", s)
-    em_odd = re.match(r"^Odd\s+(\([^()]+\)|[A-Za-z0-9_]+)\s*$", s)
+    em_not_even = re.match(r"^¬\s*Even\s+(.+)$", s)
+    em_even = re.match(r"^Even\s+(.+)$", s)
+    em_odd = re.match(r"^Odd\s+(.+)$", s)
     if em_not_even:
-        s = f"(({em_not_even.group(1)}) % 2) != 0"
+        s = f"(({em_not_even.group(1).strip()}) % 2) != 0"
     elif em_even:
-        s = f"(({em_even.group(1)}) % 2) == 0"
+        s = f"(({em_even.group(1).strip()}) % 2) == 0"
     elif em_odd:
-        s = f"(({em_odd.group(1)}) % 2) == 1"
+        s = f"(({em_odd.group(1).strip()}) % 2) == 1"
     # Rewrite negated Lean divisibility `¬(d ∣ expr)` or `¬ d ∣ expr` -> `((expr) % (d)) != 0` BEFORE `_DIVIDES_RE`!
     ndm = re.match(r"^¬\s*\(?\s*([^∣()]+?)\s*∣\s*(.+?)\s*\)?\s*$", s)
     if ndm:
@@ -280,18 +335,40 @@ def _normalize_pred(raw: str) -> str | None:
             d_part = dm.group(1).strip()
             e_part = dm.group(2).strip()
             s = f"({e_part}) % ({d_part}) == 0"
+    # Native Mathlib divisor / prime-divisor sums & counts (BEFORE generic Finset sum rewrites!)
+    s = re.sub(
+        r"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*(?:Nat\.divisors\s+(\([^()]+\)|[A-Za-z0-9_]+)|(\([^()]+\)|[A-Za-z0-9_]+)\.divisors)\s+with\s+Nat\.Prime\s+\1\s*,\s*\1\b",
+        lambda m: f"prime_div_sum({m.group(2) or m.group(3)})",
+        s,
+    )
+    s = re.sub(
+        r"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*(?:Nat\.divisors\s+(\([^()]+\)|[A-Za-z0-9_]+)|(\([^()]+\)|[A-Za-z0-9_]+)\.divisors)\s*,\s*\1\b",
+        lambda m: f"div_sum({m.group(2) or m.group(3)})",
+        s,
+    )
+    s = re.sub(
+        r"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*(?:Nat\.divisors\s+(\([^()]+\)|[A-Za-z0-9_]+)|(\([^()]+\)|[A-Za-z0-9_]+)\.divisors)\s*,\s*1\b",
+        lambda m: f"div_count({m.group(2) or m.group(3)})",
+        s,
+    )
+    s = re.sub(r"\(Nat\.digits\s+(\d+)\s+(\([^()]+\)|[A-Za-z0-9_]+)\)\.sum\b", r"digit_sum(\1, \2)", s)
+    s = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\.succ\b", r"(\1 + 1)", s)
+    s = re.sub(r"\bNat\.sqrt\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"floor(sqrt(\1))", s)
+    s = s.replace("Complex.I", "complex_i")
+    s = re.sub(r"\bComplex\.normSq\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"norm_sq(\1)", s)
     s = _rewrite_finset_sums(s)
     s = _rewrite_abs_bars(s)
     # Strip Lean casts like `↑x` or `(↑x : ℝ)` BEFORE factorial/sqrt rewrites so `↑3!` -> `fact(3)`!
     s = re.sub(r"↑([A-Za-z0-9_]+)", r"\1", s)
     s = re.sub(r"↑(\([^()]+\))", r"\1", s)
-    # Rewrite rational numerator/denominator accessors `x.num`, `(expr).num`, `x.den`, `(expr).den` -> `rat_num(...)`/`rat_den(...)`!
-    s = re.sub(r"(\([^()]+\)|[A-Za-z0-9_]+)\.num\b", r"rat_num(\1)", s)
-    s = re.sub(r"(\([^()]+\)|[A-Za-z0-9_]+)\.den\b", r"rat_den(\1)", s)
+    # Rewrite rational numerator/denominator accessors with balanced-paren support (`rec2(...).den`, `(a).num`)
+    s = _rewrite_dot_accessor(s, "num", "rat_num")
+    s = _rewrite_dot_accessor(s, "den", "rat_den")
     # Rewrite `x⁻¹` -> `(1 / (x))`
     s = re.sub(r"(\([^()]+\)|[A-Za-z0-9_]+)⁻¹", r"(1 / (\1))", s)
     # Rewrite `√expr` -> `sqrt(expr)` (balanced parens so nested `√((x - 8)^2 + (y - 3)^2)` works!)
     s = _rewrite_unicode_sqrt(s)
+    s = re.sub(r"⌈([^⌉]+)⌉", r"ceil(\1)", s)
     # Rewrite `Real.logb A B` -> `(ln(B) / ln(A))`
     s = re.sub(
         r"\bReal\.logb\s+(\([^()]+\)|[A-Za-z0-9_]+)\s+(\([^()]+\)|[A-Za-z0-9_]+)",
@@ -441,6 +518,230 @@ def _apply_closed_form_unfolding(
     return new_lines, _unfold_str(goal_raw)
 
 
+def _apply_sequence_lowering(
+    merged_lines: list[str],
+    goal_raw: str,
+) -> tuple[list[str], str]:
+    """Sound finite-index & recurrence lowering for `f : ℕ → ℕ | ℤ | ℚ | ℝ` sequences:
+      1. Explicit order-2 / order-3 recurrences -> native Layer-0 `rec2(...)` / `rec3(...)`
+      2. Arithmetic step `∀ (n : ℕ), u (n + 1) = u n + c` -> `u(k) = u__0 + c * k`
+      3. Small-index symbolic sequences (`0 <= k <= 16`) -> sound finite instantiation `f__0..f__K`
+    """
+    seq_fns: dict[str, str] = {}
+    decl_idxs: set[int] = set()
+    for idx, ln in enumerate(merged_lines):
+        if ":" not in ln:
+            continue
+        lhs, rhs = (p.strip() for p in ln.split(":", 1))
+        m_sig = re.match(r"^ℕ\s*→\s*(ℕ|Nat|ℤ|Int|ℚ|Rat|ℝ|Real)$", rhs)
+        if m_sig:
+            cod = m_sig.group(1)
+            dom_tag = "ℕ" if cod in ("ℕ", "Nat") else ("ℤ" if cod in ("ℤ", "Int") else "ℝ")
+            for fn in lhs.split():
+                if fn.isidentifier():
+                    seq_fns[fn] = dom_tag
+            decl_idxs.add(idx)
+    if not seq_fns:
+        return merged_lines, goal_raw
+
+    cur_lines = list(merged_lines)
+    cur_goal = goal_raw
+
+    for fn, cod_sym in list(seq_fns.items()):
+        # Collect concrete base values `fn K = val`
+        base_vals: dict[int, str] = {}
+        base_idxs: set[int] = set()
+        arith_step: tuple[int, str] | None = None
+        rec_rule: tuple[int, int, str, int] | None = None  # (line_idx, order, step_body, min_n)
+        sym_rel_rule: tuple[int, str, str, int] | None = None  # (line_idx, var, body, max_offset)
+
+        for idx, ln in enumerate(cur_lines):
+            if idx in decl_idxs or ":" not in ln:
+                continue
+            _, rhs = (p.strip() for p in ln.split(":", 1))
+            # Base value: `a 1 = 20` or `a 2 = 3 / 7`
+            m_bv = re.match(rf"^{re.escape(fn)}\s+(\d+)\s*=\s*(.+)$", rhs)
+            if m_bv and not re.search(rf"\b{re.escape(fn)}\b", m_bv.group(2)):
+                base_vals[int(m_bv.group(1))] = m_bv.group(2).strip()
+                base_idxs.add(idx)
+                continue
+            # Arithmetic step: `∀ (n : ℕ), u (n + 1) = u n + c`
+            m_ar = re.match(
+                rf"^∀\s*\(\s*([A-Za-z_]\w*)\s*:\s*ℕ\s*\)\s*,\s*{re.escape(fn)}\s*\(\s*\1\s*\+\s*1\s*\)\s*=\s*{re.escape(fn)}\s+\1\s*\+\s*([0-9]+)\s*$",
+                rhs,
+            )
+            if m_ar:
+                arith_step = (idx, m_ar.group(2))
+                continue
+            # Order-2 forward: `∀ (n : ℕ), a (n + 2) = step`
+            m_r2f = re.match(
+                rf"^∀\s*\(\s*([A-Za-z_]\w*)\s*:\s*ℕ\s*\)\s*,\s*{re.escape(fn)}\s*\(\s*\1\s*\+\s*2\s*\)\s*=\s*(.+)$",
+                rhs,
+            )
+            if m_r2f:
+                v = m_r2f.group(1)
+                body = m_r2f.group(2).strip()
+                step_s = re.sub(rf"\b{re.escape(fn)}\s*\(\s*{re.escape(v)}\s*\+\s*1\s*\)", "r1", body)
+                step_s = re.sub(rf"\b{re.escape(fn)}\s+{re.escape(v)}\b", "r2", step_s)
+                if not re.search(rf"\b{re.escape(fn)}\b", step_s):
+                    rec_rule = (idx, 2, step_s, 2)
+                    continue
+            # Order-2/3 backward: `∀ n ≥ K, a n = step`
+            m_rb = re.match(
+                rf"^∀\s+([A-Za-z_]\w*)\s*≥\s*(\d+)\s*,\s*{re.escape(fn)}\s+\1\s*=\s*(.+)$",
+                rhs,
+            )
+            if m_rb:
+                v = m_rb.group(1)
+                k_min = int(m_rb.group(2))
+                body = m_rb.group(3).strip()
+                step_s = re.sub(rf"\b{re.escape(fn)}\s*\(\s*{re.escape(v)}\s*-\s*1\s*\)", "r1", body)
+                step_s = re.sub(rf"\b{re.escape(fn)}\s*\(\s*{re.escape(v)}\s*-\s*2\s*\)", "r2", step_s)
+                step_s = re.sub(rf"\b{re.escape(fn)}\s*\(\s*{re.escape(v)}\s*-\s*3\s*\)", "r3", step_s)
+                if not re.search(rf"\b{re.escape(fn)}\b", step_s):
+                    order = 3 if "r3" in step_s else 2
+                    rec_rule = (idx, order, step_s, k_min)
+                    continue
+            # General symbolic relation `∀ (n : ℕ), P(a (n + 2), a (n + 1), a n)` (e.g. `mathd_algebra_452`)
+            m_sr = re.match(r"^∀\s*\(\s*([A-Za-z_]\w*)\s*:\s*ℕ\s*\)\s*,\s*(.+)$", rhs)
+            if m_sr and re.search(rf"\b{re.escape(fn)}\b", m_sr.group(2)):
+                v = m_sr.group(1)
+                body = m_sr.group(2).strip()
+                offs = [int(x) for x in re.findall(rf"\b{re.escape(fn)}\s*\(\s*{re.escape(v)}\s*\+\s*(\d+)\s*\)", body)]
+                if offs:
+                    sym_rel_rule = (idx, v, body, max(offs))
+
+        # Path 1: Arithmetic recurrence `u (n + 1) = u n + c` -> `u(arg) = (u__0 + c * (arg))`
+        if arith_step is not None:
+            r_idx, c_str = arith_step
+            u0 = f"{fn}__0"
+            def _sub_arith(s: str, _fn: str = fn, _u0: str = u0, _c: str = c_str) -> str:
+                s = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\.succ\b", r"(\1 + 1)", s)
+                s = re.sub(rf"\b{re.escape(_fn)}\s+(\([^()]+\)|[A-Za-z0-9_]+)", rf"({_u0} + {_c} * (\1))", s)
+                return s
+            next_lines = [f"{u0} : {cod_sym}"]
+            for idx, ln in enumerate(cur_lines):
+                if idx == r_idx or idx in decl_idxs:
+                    continue
+                if ":" in ln:
+                    lp, rp = ln.split(":", 1)
+                    next_lines.append(f"{lp}: {_sub_arith(rp.strip())}")
+                else:
+                    next_lines.append(ln)
+            cur_lines = next_lines
+            cur_goal = _sub_arith(cur_goal)
+            continue
+
+        # Path 2: Explicit order-2 / order-3 recurrence -> `rec2(...)` / `rec3(...)`
+        if rec_rule is not None:
+            r_idx, order, step_s, _k_min = rec_rule
+            b0 = min(base_vals.keys()) if base_vals else -1
+            if order == 2 and b0 in base_vals and (b0 + 1) in base_vals:
+                v0, v1 = base_vals[b0], base_vals[b0 + 1]
+                def _sub_rec2(s: str, _fn: str = fn, _b0: int = b0, _v0: str = v0, _v1: str = v1, _st: str = step_s) -> str:
+                    def _rp(m: re.Match[str]) -> str:
+                        k = int(m.group(1))
+                        if k < _b0 or (k - _b0) > 4096:
+                            return m.group(0)
+                        return f"rec2({k}, {_b0}, {_v0}, {_v1}, {_st})"
+                    s = re.sub(rf"\(\s*{re.escape(_fn)}\s+(\d+)\s*\)", _rp, s)
+                    s = re.sub(rf"\b{re.escape(_fn)}\s+(\d+)\b", _rp, s)
+                    return s
+                next_lines = []
+                for idx, ln in enumerate(cur_lines):
+                    if idx == r_idx or idx in base_idxs or idx in decl_idxs:
+                        continue
+                    if ":" in ln:
+                        lp, rp = ln.split(":", 1)
+                        next_lines.append(f"{lp}: {_sub_rec2(rp.strip())}")
+                    else:
+                        next_lines.append(ln)
+                cur_lines = next_lines
+                cur_goal = _sub_rec2(cur_goal)
+                continue
+            if order == 3 and b0 in base_vals and (b0 + 1) in base_vals and (b0 + 2) in base_vals:
+                v0, v1, v2 = base_vals[b0], base_vals[b0 + 1], base_vals[b0 + 2]
+                def _sub_rec3(s: str, _fn: str = fn, _b0: int = b0, _v0: str = v0, _v1: str = v1, _v2: str = v2, _st: str = step_s) -> str:
+                    def _rp(m: re.Match[str]) -> str:
+                        k = int(m.group(1))
+                        if k < _b0 or (k - _b0) > 4096:
+                            return m.group(0)
+                        return f"rec3({k}, {_b0}, {_v0}, {_v1}, {_v2}, {_st})"
+                    s = re.sub(rf"\(\s*{re.escape(_fn)}\s+(\d+)\s*\)", _rp, s)
+                    s = re.sub(rf"\b{re.escape(_fn)}\s+(\d+)\b", _rp, s)
+                    return s
+                next_lines = []
+                for idx, ln in enumerate(cur_lines):
+                    if idx == r_idx or idx in base_idxs or idx in decl_idxs:
+                        continue
+                    if ":" in ln:
+                        lp, rp = ln.split(":", 1)
+                        next_lines.append(f"{lp}: {_sub_rec3(rp.strip())}")
+                    else:
+                        next_lines.append(ln)
+                cur_lines = next_lines
+                cur_goal = _sub_rec3(cur_goal)
+                continue
+
+        # Path 3: Small-index finite symbolic instantiation (e.g. `mathd_algebra_452`, `amc12a_2020_p7`)
+        # First expand any small finite sums `∑ k ∈ Finset.range N, ... a k ...` (`N <= 16`)!
+        def _expand_small_seq_sums(s: str, _fn: str = fn) -> str:
+            def _repl_s(m: re.Match[str]) -> str:
+                v, hi_s, body = m.group(1), m.group(2), m.group(3).strip()
+                hi = int(hi_s)
+                if hi < 1 or hi > 16 or not re.search(rf"\b{re.escape(_fn)}\b", body):
+                    return m.group(0)
+                terms = [f"({re.sub(rf'\\b{re.escape(v)}\\b', str(k), body)})" for k in range(hi)]
+                return "(" + " + ".join(terms) + ")"
+            s = re.sub(r"∑\s+([A-Za-z_]\w*)\s*∈\s*Finset\.range\s+(\d+)\s*,\s*([^=<>≤≥≠\)]+)", _repl_s, s)
+            return s
+
+        tmp_goal = _expand_small_seq_sums(cur_goal)
+        tmp_lines = [
+            f"{ln.split(':', 1)[0]}: {_expand_small_seq_sums(ln.split(':', 1)[1].strip())}" if (":" in ln and i not in decl_idxs) else ln
+            for i, ln in enumerate(cur_lines)
+        ]
+        all_txt = tmp_goal + " " + " ".join(
+            ln for i, ln in enumerate(tmp_lines) if i not in decl_idxs and (sym_rel_rule is None or i != sym_rel_rule[0])
+        )
+        idxs_used = [int(x) for x in re.findall(rf"\b{re.escape(fn)}\s+(\d+)\b", all_txt)]
+        if idxs_used and max(idxs_used) <= 16:
+            lo_k = min(idxs_used)
+            hi_k = max(idxs_used)
+            new_var_lines = [f"{fn}__{k} : {cod_sym}" for k in range(lo_k, hi_k + 1)]
+            inst_lines: list[str] = []
+            if sym_rel_rule is not None:
+                s_idx, sv, sbody, max_off = sym_rel_rule
+                for n_val in range(lo_k, hi_k - max_off + 1):
+                    inst = re.sub(
+                        rf"\b{re.escape(fn)}\s*\(\s*{re.escape(sv)}\s*\+\s*(\d+)\s*\)",
+                        lambda m, _n=n_val: f"{fn}__{_n + int(m.group(1))}",
+                        sbody,
+                    )
+                    inst = re.sub(rf"\b{re.escape(fn)}\s+{re.escape(sv)}\b", f"{fn}__{n_val}", inst)
+                    inst_lines.append(f"h_seq_{fn}_{n_val} : {inst}")
+            else:
+                s_idx = -1
+
+            def _sub_sym(s: str, _fn: str = fn) -> str:
+                return re.sub(rf"\b{re.escape(_fn)}\s+(\d+)\b", rf"{_fn}__\1", s)
+
+            next_lines = list(new_var_lines)
+            for idx, ln in enumerate(tmp_lines):
+                if idx in decl_idxs or idx == s_idx:
+                    continue
+                if ":" in ln:
+                    lp, rp = ln.split(":", 1)
+                    next_lines.append(f"{lp}: {_sub_sym(rp.strip())}")
+                else:
+                    next_lines.append(ln)
+            next_lines.extend(inst_lines)
+            cur_lines = next_lines
+            cur_goal = _sub_sym(tmp_goal)
+
+    return cur_lines, cur_goal
+
+
 def parse_goal_state_to_batch_item(
     name: str, goal_state: str, domain: str
 ) -> dict[str, Any] | None:
@@ -466,6 +767,7 @@ def parse_goal_state_to_batch_item(
             merged_lines.append(ln)
 
     merged_lines, goal_unfolded = _apply_closed_form_unfolding(merged_lines, " ".join(goal_raw.splitlines()))
+    merged_lines, goal_unfolded = _apply_sequence_lowering(merged_lines, goal_unfolded)
     goal_norm = _normalize_pred(goal_unfolded)
     if not goal_norm:
         return None
@@ -493,7 +795,9 @@ def parse_goal_state_to_batch_item(
                 if v.isidentifier():
                     vars_out.append([v, "nonneg"])
         elif rhs in ("ℂ", "Complex"):
-            return None
+            for v in lhs.split():
+                if v.isidentifier():
+                    vars_out.append([v, "complex"])
         elif any(op in rhs for op in ("=", "<", ">", "≤", "≥", "≠", "∣", "≡")):
             for sub_h in _split_top_and(rhs):
                 nh = _normalize_pred(sub_h)

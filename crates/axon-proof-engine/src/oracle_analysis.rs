@@ -221,7 +221,16 @@ pub fn eval_interval(expr: &MathExpr, env: &BTreeMap<String, Interval>) -> Optio
         | MathExpr::Choose(_, _)
         | MathExpr::Floor(_)
         | MathExpr::RatNum(_)
-        | MathExpr::RatDen(_) => None,
+        | MathExpr::RatDen(_)
+        | MathExpr::ComplexI
+        | MathExpr::NormSq(_)
+        | MathExpr::Ceil(_)
+        | MathExpr::DivisorSum(_)
+        | MathExpr::DivisorCount(_)
+        | MathExpr::PrimeDivisorSum(_)
+        | MathExpr::DigitSum(_, _)
+        | MathExpr::Rec2 { .. }
+        | MathExpr::Rec3 { .. } => None,
     }
 }
 

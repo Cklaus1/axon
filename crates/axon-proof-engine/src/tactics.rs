@@ -129,7 +129,7 @@ fn collect_nonneg_hyps(conj: &Conjecture, var_idx: &BTreeMap<String, u16>) -> Ve
                     out.push(Poly::var(vid)); // x >= 0
                     out.push(Poly::from_i64(1).sub(&Poly::var(vid))); // 1 - x >= 0
                 }
-                VarDomain::Int | VarDomain::Real => {}
+                VarDomain::Int | VarDomain::Real | VarDomain::Complex => {}
             }
         }
     }

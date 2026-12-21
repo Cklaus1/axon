@@ -14,12 +14,14 @@ pub enum VarDomain {
     PosReal,
     BitVec64,
     UnitInterval, // [0, 1] (probabilities, calibration, attention weights)
+    Complex,      // ℂ (lowered losslessly to exact ℝ × ℝ pairs)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MathExpr {
     IntLit(i64),
     RatLit(i64, i64),
+    ComplexI,
     Var(String),
     Neg(Box<MathExpr>),
     Add(Box<MathExpr>, Box<MathExpr>),
@@ -31,6 +33,7 @@ pub enum MathExpr {
     PowExpr(Box<MathExpr>, Box<MathExpr>),
     Abs(Box<MathExpr>),
     Sqrt(Box<MathExpr>),
+    NormSq(Box<MathExpr>),
     Exp(Box<MathExpr>),
     Ln(Box<MathExpr>),
     Sin(Box<MathExpr>),
@@ -40,6 +43,11 @@ pub enum MathExpr {
     Fact(Box<MathExpr>),
     Choose(Box<MathExpr>, Box<MathExpr>),
     Floor(Box<MathExpr>),
+    Ceil(Box<MathExpr>),
+    DivisorSum(Box<MathExpr>),
+    DivisorCount(Box<MathExpr>),
+    PrimeDivisorSum(Box<MathExpr>),
+    DigitSum(Box<MathExpr>, Box<MathExpr>),
     RatNum(Box<MathExpr>),
     RatDen(Box<MathExpr>),
     SumRange {
@@ -53,6 +61,21 @@ pub enum MathExpr {
         lo: i64,
         hi: i64,
         body: Box<MathExpr>,
+    },
+    Rec2 {
+        target_n: i64,
+        base_idx: i64,
+        init0: Box<MathExpr>,
+        init1: Box<MathExpr>,
+        step: Box<MathExpr>,
+    },
+    Rec3 {
+        target_n: i64,
+        base_idx: i64,
+        init0: Box<MathExpr>,
+        init1: Box<MathExpr>,
+        init2: Box<MathExpr>,
+        step: Box<MathExpr>,
     },
 }
 
@@ -119,12 +142,17 @@ impl MathExpr {
             MathExpr::Neg(a)
             | MathExpr::Abs(a)
             | MathExpr::Sqrt(a)
+            | MathExpr::NormSq(a)
             | MathExpr::Exp(a)
             | MathExpr::Ln(a)
             | MathExpr::Sin(a)
             | MathExpr::Cos(a)
             | MathExpr::Fact(a)
             | MathExpr::Floor(a)
+            | MathExpr::Ceil(a)
+            | MathExpr::DivisorSum(a)
+            | MathExpr::DivisorCount(a)
+            | MathExpr::PrimeDivisorSum(a)
             | MathExpr::RatNum(a)
             | MathExpr::RatDen(a)
             | MathExpr::Pow(a, _) => {
@@ -139,6 +167,29 @@ impl MathExpr {
                     }
                 }
             }
+            MathExpr::Rec2 { init0, init1, step, .. } => {
+                init0.vars(out);
+                init1.vars(out);
+                let mut inner = Vec::new();
+                step.vars(&mut inner);
+                for v in inner {
+                    if !matches!(v.as_str(), "r1" | "r2" | "n") && !out.contains(&v) {
+                        out.push(v);
+                    }
+                }
+            }
+            MathExpr::Rec3 { init0, init1, init2, step, .. } => {
+                init0.vars(out);
+                init1.vars(out);
+                init2.vars(out);
+                let mut inner = Vec::new();
+                step.vars(&mut inner);
+                for v in inner {
+                    if !matches!(v.as_str(), "r1" | "r2" | "r3" | "n") && !out.contains(&v) {
+                        out.push(v);
+                    }
+                }
+            }
             MathExpr::Add(a, b)
             | MathExpr::Sub(a, b)
             | MathExpr::Mul(a, b)
@@ -147,11 +198,12 @@ impl MathExpr {
             | MathExpr::PowExpr(a, b)
             | MathExpr::Gcd(a, b)
             | MathExpr::Lcm(a, b)
-            | MathExpr::Choose(a, b) => {
+            | MathExpr::Choose(a, b)
+            | MathExpr::DigitSum(a, b) => {
                 a.vars(out);
                 b.vars(out);
             }
-            MathExpr::IntLit(_) | MathExpr::RatLit(_, _) => {}
+            MathExpr::IntLit(_) | MathExpr::RatLit(_, _) | MathExpr::ComplexI => {}
         }
     }
 
@@ -224,7 +276,16 @@ impl MathExpr {
             | MathExpr::Exp(_)
             | MathExpr::Ln(_)
             | MathExpr::Sin(_)
-            | MathExpr::Cos(_) => None,
+            | MathExpr::Cos(_)
+            | MathExpr::ComplexI
+            | MathExpr::NormSq(_)
+            | MathExpr::Ceil(_)
+            | MathExpr::DivisorSum(_)
+            | MathExpr::DivisorCount(_)
+            | MathExpr::PrimeDivisorSum(_)
+            | MathExpr::DigitSum(_, _)
+            | MathExpr::Rec2 { .. }
+            | MathExpr::Rec3 { .. } => None,
         }
     }
 
@@ -354,6 +415,39 @@ impl MathExpr {
                 choose_i128(n, k)? as f64
             }
             MathExpr::Floor(a) => a.eval_f64(env)?.floor(),
+            MathExpr::Ceil(a) => a.eval_f64(env)?.ceil(),
+            MathExpr::DivisorSum(a) => {
+                let n = a.eval_f64(env)?.round() as i64;
+                divisor_sum_i64(n)? as f64
+            }
+            MathExpr::DivisorCount(a) => {
+                let n = a.eval_f64(env)?.round() as i64;
+                divisor_count_i64(n)? as f64
+            }
+            MathExpr::PrimeDivisorSum(a) => {
+                let n = a.eval_f64(env)?.round() as i64;
+                prime_divisor_sum_i64(n)? as f64
+            }
+            MathExpr::DigitSum(b, a) => {
+                let bv = b.eval_f64(env)?.round() as i64;
+                let nv = a.eval_f64(env)?.round() as i64;
+                digit_sum_i64(bv, nv)? as f64
+            }
+            MathExpr::NormSq(a) => {
+                let x = a.eval_f64(env)?;
+                x * x
+            }
+            MathExpr::ComplexI => return None,
+            MathExpr::Rec2 { .. } | MathExpr::Rec3 { .. } => {
+                let mut qenv = BTreeMap::new();
+                for (k, &v) in env {
+                    if v.is_finite() {
+                        qenv.insert(k.clone(), BigRat::from_frac((v * 1000.0).round() as i64, 1000).ok()?);
+                    }
+                }
+                let r = self.eval_exact(&qenv)?;
+                (r.num().to_i64()? as f64) / (r.den().to_u64()? as f64)
+            }
             MathExpr::RatNum(a) => {
                 let mut qenv = BTreeMap::new();
                 for (k, &v) in env {
@@ -541,6 +635,10 @@ impl MathExpr {
                 i64::try_from(c).ok().map(BigRat::from_i64)
             }
             MathExpr::Floor(a) => {
+                if let MathExpr::Sqrt(inner) = a.as_ref() {
+                    let va = inner.eval_exact(env)?;
+                    return exact_floor_sqrt_rat(&va).map(BigRat::from_i64);
+                }
                 let va = a.eval_exact(env)?;
                 let num = va.num().to_i64()? as i128;
                 let den = va.den().to_u64()? as i128;
@@ -549,6 +647,118 @@ impl MathExpr {
                 }
                 Some(BigRat::from_i64(num.div_euclid(den) as i64))
             }
+            MathExpr::Ceil(a) => {
+                if let MathExpr::Sqrt(inner) = a.as_ref() {
+                    let va = inner.eval_exact(env)?;
+                    return exact_ceil_sqrt_rat(&va).map(BigRat::from_i64);
+                }
+                let va = a.eval_exact(env)?;
+                let num = va.num().to_i64()? as i128;
+                let den = va.den().to_u64()? as i128;
+                if den == 0 {
+                    return None;
+                }
+                Some(BigRat::from_i64((num + den - 1).div_euclid(den) as i64))
+            }
+            MathExpr::DivisorSum(a) => {
+                let va = a.eval_exact(env)?;
+                if va.den().to_u64() != Some(1) {
+                    return None;
+                }
+                divisor_sum_i64(va.num().to_i64()?).map(BigRat::from_i64)
+            }
+            MathExpr::DivisorCount(a) => {
+                let va = a.eval_exact(env)?;
+                if va.den().to_u64() != Some(1) {
+                    return None;
+                }
+                divisor_count_i64(va.num().to_i64()?).map(BigRat::from_i64)
+            }
+            MathExpr::PrimeDivisorSum(a) => {
+                let va = a.eval_exact(env)?;
+                if va.den().to_u64() != Some(1) {
+                    return None;
+                }
+                prime_divisor_sum_i64(va.num().to_i64()?).map(BigRat::from_i64)
+            }
+            MathExpr::DigitSum(b, a) => {
+                let vb = b.eval_exact(env)?;
+                let va = a.eval_exact(env)?;
+                if vb.den().to_u64() != Some(1) || va.den().to_u64() != Some(1) {
+                    return None;
+                }
+                digit_sum_i64(vb.num().to_i64()?, va.num().to_i64()?).map(BigRat::from_i64)
+            }
+            MathExpr::NormSq(a) => {
+                let va = a.eval_exact(env)?;
+                Some(va.clone() * va)
+            }
+            MathExpr::Sqrt(a) => {
+                let va = a.eval_exact(env)?;
+                if va.is_neg() {
+                    return None;
+                }
+                crate::oracle_number::iroot_exact_bigrat(&va, 2)
+            }
+            MathExpr::Rec2 { target_n, base_idx, init0, init1, step } => {
+                if *target_n < *base_idx || (*target_n - *base_idx) > 4096 {
+                    return None;
+                }
+                let mut r2 = init0.eval_exact(env)?;
+                if *target_n == *base_idx {
+                    return Some(r2);
+                }
+                let mut r1 = init1.eval_exact(env)?;
+                if *target_n == *base_idx + 1 {
+                    return Some(r1);
+                }
+                let mut sub = env.clone();
+                for k in (*base_idx + 2)..=*target_n {
+                    sub.insert("r1".into(), r1.clone());
+                    sub.insert("r2".into(), r2.clone());
+                    sub.insert("n".into(), BigRat::from_i64(k));
+                    let nxt = step.eval_exact(&sub)?;
+                    if nxt.num().to_string().len() > 160 || nxt.den().to_string().len() > 160 {
+                        return None;
+                    }
+                    r2 = r1;
+                    r1 = nxt;
+                }
+                Some(r1)
+            }
+            MathExpr::Rec3 { target_n, base_idx, init0, init1, init2, step } => {
+                if *target_n < *base_idx || (*target_n - *base_idx) > 4096 {
+                    return None;
+                }
+                let mut r3 = init0.eval_exact(env)?;
+                if *target_n == *base_idx {
+                    return Some(r3);
+                }
+                let mut r2 = init1.eval_exact(env)?;
+                if *target_n == *base_idx + 1 {
+                    return Some(r2);
+                }
+                let mut r1 = init2.eval_exact(env)?;
+                if *target_n == *base_idx + 2 {
+                    return Some(r1);
+                }
+                let mut sub = env.clone();
+                for k in (*base_idx + 3)..=*target_n {
+                    sub.insert("r1".into(), r1.clone());
+                    sub.insert("r2".into(), r2.clone());
+                    sub.insert("r3".into(), r3.clone());
+                    sub.insert("n".into(), BigRat::from_i64(k));
+                    let nxt = step.eval_exact(&sub)?;
+                    if nxt.num().to_string().len() > 160 || nxt.den().to_string().len() > 160 {
+                        return None;
+                    }
+                    r3 = r2;
+                    r2 = r1;
+                    r1 = nxt;
+                }
+                Some(r1)
+            }
+            MathExpr::ComplexI => None,
             MathExpr::RatNum(a) => {
                 let va = a.eval_exact(env)?;
                 Some(BigRat::from_i64(va.num().to_i64()?))
@@ -581,8 +791,7 @@ impl MathExpr {
                 }
                 Some(acc)
             }
-            MathExpr::Sqrt(_)
-            | MathExpr::Exp(_)
+            MathExpr::Exp(_)
             | MathExpr::Ln(_)
             | MathExpr::Sin(_)
             | MathExpr::Cos(_) => None,
@@ -592,7 +801,9 @@ impl MathExpr {
     pub fn substitute(&self, var: &str, repl: &MathExpr) -> MathExpr {
         match self {
             MathExpr::Var(v) if v == var => repl.clone(),
-            MathExpr::Var(_) | MathExpr::IntLit(_) | MathExpr::RatLit(_, _) => self.clone(),
+            MathExpr::Var(_) | MathExpr::IntLit(_) | MathExpr::RatLit(_, _) | MathExpr::ComplexI => {
+                self.clone()
+            }
             MathExpr::Neg(a) => MathExpr::Neg(Box::new(a.substitute(var, repl))),
             MathExpr::Add(a, b) => MathExpr::add(a.substitute(var, repl), b.substitute(var, repl)),
             MathExpr::Sub(a, b) => MathExpr::sub(a.substitute(var, repl), b.substitute(var, repl)),
@@ -620,6 +831,38 @@ impl MathExpr {
                 Box::new(b.substitute(var, repl)),
             ),
             MathExpr::Floor(a) => MathExpr::Floor(Box::new(a.substitute(var, repl))),
+            MathExpr::Ceil(a) => MathExpr::Ceil(Box::new(a.substitute(var, repl))),
+            MathExpr::DivisorSum(a) => MathExpr::DivisorSum(Box::new(a.substitute(var, repl))),
+            MathExpr::DivisorCount(a) => MathExpr::DivisorCount(Box::new(a.substitute(var, repl))),
+            MathExpr::PrimeDivisorSum(a) => MathExpr::PrimeDivisorSum(Box::new(a.substitute(var, repl))),
+            MathExpr::DigitSum(b, a) => MathExpr::DigitSum(
+                Box::new(b.substitute(var, repl)),
+                Box::new(a.substitute(var, repl)),
+            ),
+            MathExpr::NormSq(a) => MathExpr::NormSq(Box::new(a.substitute(var, repl))),
+            MathExpr::Rec2 { target_n, base_idx, init0, init1, step } => MathExpr::Rec2 {
+                target_n: *target_n,
+                base_idx: *base_idx,
+                init0: Box::new(init0.substitute(var, repl)),
+                init1: Box::new(init1.substitute(var, repl)),
+                step: if matches!(var, "r1" | "r2" | "n") {
+                    step.clone()
+                } else {
+                    Box::new(step.substitute(var, repl))
+                },
+            },
+            MathExpr::Rec3 { target_n, base_idx, init0, init1, init2, step } => MathExpr::Rec3 {
+                target_n: *target_n,
+                base_idx: *base_idx,
+                init0: Box::new(init0.substitute(var, repl)),
+                init1: Box::new(init1.substitute(var, repl)),
+                init2: Box::new(init2.substitute(var, repl)),
+                step: if matches!(var, "r1" | "r2" | "r3" | "n") {
+                    step.clone()
+                } else {
+                    Box::new(step.substitute(var, repl))
+                },
+            },
             MathExpr::RatNum(a) => MathExpr::RatNum(Box::new(a.substitute(var, repl))),
             MathExpr::RatDen(a) => MathExpr::RatDen(Box::new(a.substitute(var, repl))),
             MathExpr::ProdRange { var: bvar, lo, hi, body } => {
@@ -709,7 +952,66 @@ impl MathExpr {
                 }
                 acc
             }
-            MathExpr::Fact(_) | MathExpr::Gcd(_, _) | MathExpr::Lcm(_, _) | MathExpr::Choose(_, _) => {
+            MathExpr::Rec2 { target_n, base_idx, init0, init1, step } => {
+                if *target_n < *base_idx || (*target_n - *base_idx) > 4096 {
+                    return None;
+                }
+                let mut r2 = init0.eval_exact_mod(env, m)?;
+                if *target_n == *base_idx {
+                    return Some(r2);
+                }
+                let mut r1 = init1.eval_exact_mod(env, m)?;
+                if *target_n == *base_idx + 1 {
+                    return Some(r1);
+                }
+                let mut sub = env.clone();
+                for k in (*base_idx + 2)..=*target_n {
+                    sub.insert("r1".into(), BigRat::from_i64(r1 as i64));
+                    sub.insert("r2".into(), BigRat::from_i64(r2 as i64));
+                    sub.insert("n".into(), BigRat::from_i64(k));
+                    let nxt = step.eval_exact_mod(&sub, m)?;
+                    r2 = r1;
+                    r1 = nxt;
+                }
+                r1
+            }
+            MathExpr::Rec3 { target_n, base_idx, init0, init1, init2, step } => {
+                if *target_n < *base_idx || (*target_n - *base_idx) > 4096 {
+                    return None;
+                }
+                let mut r3 = init0.eval_exact_mod(env, m)?;
+                if *target_n == *base_idx {
+                    return Some(r3);
+                }
+                let mut r2 = init1.eval_exact_mod(env, m)?;
+                if *target_n == *base_idx + 1 {
+                    return Some(r2);
+                }
+                let mut r1 = init2.eval_exact_mod(env, m)?;
+                if *target_n == *base_idx + 2 {
+                    return Some(r1);
+                }
+                let mut sub = env.clone();
+                for k in (*base_idx + 3)..=*target_n {
+                    sub.insert("r1".into(), BigRat::from_i64(r1 as i64));
+                    sub.insert("r2".into(), BigRat::from_i64(r2 as i64));
+                    sub.insert("r3".into(), BigRat::from_i64(r3 as i64));
+                    sub.insert("n".into(), BigRat::from_i64(k));
+                    let nxt = step.eval_exact_mod(&sub, m)?;
+                    r3 = r2;
+                    r2 = r1;
+                    r1 = nxt;
+                }
+                r1
+            }
+            MathExpr::Fact(_)
+            | MathExpr::Gcd(_, _)
+            | MathExpr::Lcm(_, _)
+            | MathExpr::Choose(_, _)
+            | MathExpr::DivisorSum(_)
+            | MathExpr::DivisorCount(_)
+            | MathExpr::PrimeDivisorSum(_)
+            | MathExpr::DigitSum(_, _) => {
                 let v = self.eval_exact(env)?;
                 if v.den().to_u64() != Some(1) {
                     return None;
@@ -732,6 +1034,11 @@ impl MathExpr {
             | MathExpr::Cos(a)
             | MathExpr::Fact(a)
             | MathExpr::Floor(a)
+            | MathExpr::Ceil(a)
+            | MathExpr::DivisorSum(a)
+            | MathExpr::DivisorCount(a)
+            | MathExpr::PrimeDivisorSum(a)
+            | MathExpr::NormSq(a)
             | MathExpr::RatNum(a)
             | MathExpr::RatDen(a)
             | MathExpr::Pow(a, _) => a.find_first_abs(),
@@ -743,9 +1050,19 @@ impl MathExpr {
             | MathExpr::PowExpr(a, b)
             | MathExpr::Gcd(a, b)
             | MathExpr::Lcm(a, b)
-            | MathExpr::Choose(a, b) => a.find_first_abs().or_else(|| b.find_first_abs()),
+            | MathExpr::Choose(a, b)
+            | MathExpr::DigitSum(a, b) => a.find_first_abs().or_else(|| b.find_first_abs()),
             MathExpr::SumRange { body, .. } | MathExpr::ProdRange { body, .. } => body.find_first_abs(),
-            MathExpr::IntLit(_) | MathExpr::RatLit(_, _) | MathExpr::Var(_) => None,
+            MathExpr::Rec2 { init0, init1, step, .. } => init0
+                .find_first_abs()
+                .or_else(|| init1.find_first_abs())
+                .or_else(|| step.find_first_abs()),
+            MathExpr::Rec3 { init0, init1, init2, step, .. } => init0
+                .find_first_abs()
+                .or_else(|| init1.find_first_abs())
+                .or_else(|| init2.find_first_abs())
+                .or_else(|| step.find_first_abs()),
+            MathExpr::IntLit(_) | MathExpr::RatLit(_, _) | MathExpr::Var(_) | MathExpr::ComplexI => None,
         }
     }
 
@@ -754,7 +1071,9 @@ impl MathExpr {
             return repl.clone();
         }
         match self {
-            MathExpr::IntLit(_) | MathExpr::RatLit(_, _) | MathExpr::Var(_) => self.clone(),
+            MathExpr::IntLit(_) | MathExpr::RatLit(_, _) | MathExpr::Var(_) | MathExpr::ComplexI => {
+                self.clone()
+            }
             MathExpr::Neg(a) => MathExpr::Neg(Box::new(a.replace_subexpr(target, repl))),
             MathExpr::Add(a, b) => {
                 MathExpr::add(a.replace_subexpr(target, repl), b.replace_subexpr(target, repl))
@@ -797,6 +1116,32 @@ impl MathExpr {
                 Box::new(b.replace_subexpr(target, repl)),
             ),
             MathExpr::Floor(a) => MathExpr::Floor(Box::new(a.replace_subexpr(target, repl))),
+            MathExpr::Ceil(a) => MathExpr::Ceil(Box::new(a.replace_subexpr(target, repl))),
+            MathExpr::DivisorSum(a) => MathExpr::DivisorSum(Box::new(a.replace_subexpr(target, repl))),
+            MathExpr::DivisorCount(a) => MathExpr::DivisorCount(Box::new(a.replace_subexpr(target, repl))),
+            MathExpr::PrimeDivisorSum(a) => {
+                MathExpr::PrimeDivisorSum(Box::new(a.replace_subexpr(target, repl)))
+            }
+            MathExpr::DigitSum(b, a) => MathExpr::DigitSum(
+                Box::new(b.replace_subexpr(target, repl)),
+                Box::new(a.replace_subexpr(target, repl)),
+            ),
+            MathExpr::NormSq(a) => MathExpr::NormSq(Box::new(a.replace_subexpr(target, repl))),
+            MathExpr::Rec2 { target_n, base_idx, init0, init1, step } => MathExpr::Rec2 {
+                target_n: *target_n,
+                base_idx: *base_idx,
+                init0: Box::new(init0.replace_subexpr(target, repl)),
+                init1: Box::new(init1.replace_subexpr(target, repl)),
+                step: Box::new(step.replace_subexpr(target, repl)),
+            },
+            MathExpr::Rec3 { target_n, base_idx, init0, init1, init2, step } => MathExpr::Rec3 {
+                target_n: *target_n,
+                base_idx: *base_idx,
+                init0: Box::new(init0.replace_subexpr(target, repl)),
+                init1: Box::new(init1.replace_subexpr(target, repl)),
+                init2: Box::new(init2.replace_subexpr(target, repl)),
+                step: Box::new(step.replace_subexpr(target, repl)),
+            },
             MathExpr::RatNum(a) => MathExpr::RatNum(Box::new(a.replace_subexpr(target, repl))),
             MathExpr::RatDen(a) => MathExpr::RatDen(Box::new(a.replace_subexpr(target, repl))),
             MathExpr::SumRange { var, lo, hi, body } => MathExpr::SumRange {
@@ -818,6 +1163,7 @@ impl MathExpr {
         match self {
             MathExpr::IntLit(n) => n.to_string(),
             MathExpr::RatLit(n, d) => format!("({n} / {d})"),
+            MathExpr::ComplexI => "Complex.I".into(),
             MathExpr::Var(v) => v.clone(),
             MathExpr::Neg(a) => format!("(-{})", a.format_lean()),
             MathExpr::Add(a, b) => format!("({} + {})", a.format_lean(), b.format_lean()),
@@ -832,6 +1178,25 @@ impl MathExpr {
             MathExpr::Fact(a) => format!("({})!", a.format_lean()),
             MathExpr::Choose(a, b) => format!("Nat.choose ({}) ({})", a.format_lean(), b.format_lean()),
             MathExpr::Floor(a) => format!("Int.floor ({})", a.format_lean()),
+            MathExpr::Ceil(a) => format!("Int.ceil ({})", a.format_lean()),
+            MathExpr::DivisorSum(a) => format!("div_sum({})", a.format_lean()),
+            MathExpr::DivisorCount(a) => format!("div_count({})", a.format_lean()),
+            MathExpr::PrimeDivisorSum(a) => format!("prime_div_sum({})", a.format_lean()),
+            MathExpr::DigitSum(b, a) => format!("digit_sum({}, {})", b.format_lean(), a.format_lean()),
+            MathExpr::NormSq(a) => format!("Complex.normSq ({})", a.format_lean()),
+            MathExpr::Rec2 { target_n, base_idx, init0, init1, step } => format!(
+                "rec2({target_n}, {base_idx}, {}, {}, {})",
+                init0.format_lean(),
+                init1.format_lean(),
+                step.format_lean()
+            ),
+            MathExpr::Rec3 { target_n, base_idx, init0, init1, init2, step } => format!(
+                "rec3({target_n}, {base_idx}, {}, {}, {}, {})",
+                init0.format_lean(),
+                init1.format_lean(),
+                init2.format_lean(),
+                step.format_lean()
+            ),
             MathExpr::RatNum(a) => format!("({}).num", a.format_lean()),
             MathExpr::RatDen(a) => format!("({}).den", a.format_lean()),
             MathExpr::ProdRange { var, lo, hi, body } => {
@@ -1299,11 +1664,16 @@ impl Parser {
         match self.bump() {
             Some(Tok::Int(n)) => Ok(MathExpr::IntLit(n)),
             Some(Tok::Ident(name)) => {
+                if name == "complex_i" || name == "Complex.I" {
+                    return Ok(MathExpr::ComplexI);
+                }
                 if matches!(
                     name.as_str(),
                     "sqrt"
                         | "Real.sqrt"
                         | "abs"
+                        | "norm_sq"
+                        | "Complex.normSq"
                         | "exp"
                         | "Real.exp"
                         | "ln"
@@ -1316,6 +1686,11 @@ impl Parser {
                         | "fact"
                         | "floor"
                         | "Int.floor"
+                        | "ceil"
+                        | "Int.ceil"
+                        | "div_sum"
+                        | "div_count"
+                        | "prime_div_sum"
                         | "rat_num"
                         | "rat_den"
                 ) && self.peek() == Some(&Tok::LParen)
@@ -1328,19 +1703,24 @@ impl Parser {
                     match name.as_str() {
                         "abs" => Ok(MathExpr::Abs(Box::new(inner))),
                         "sqrt" | "Real.sqrt" => Ok(MathExpr::Sqrt(Box::new(inner))),
+                        "norm_sq" | "Complex.normSq" => Ok(MathExpr::NormSq(Box::new(inner))),
                         "exp" | "Real.exp" => Ok(MathExpr::Exp(Box::new(inner))),
                         "ln" | "log" | "Real.log" => Ok(MathExpr::Ln(Box::new(inner))),
                         "sin" | "Real.sin" => Ok(MathExpr::Sin(Box::new(inner))),
                         "cos" | "Real.cos" => Ok(MathExpr::Cos(Box::new(inner))),
                         "fact" => Ok(MathExpr::Fact(Box::new(inner))),
                         "floor" | "Int.floor" => Ok(MathExpr::Floor(Box::new(inner))),
+                        "ceil" | "Int.ceil" => Ok(MathExpr::Ceil(Box::new(inner))),
+                        "div_sum" => Ok(MathExpr::DivisorSum(Box::new(inner))),
+                        "div_count" => Ok(MathExpr::DivisorCount(Box::new(inner))),
+                        "prime_div_sum" => Ok(MathExpr::PrimeDivisorSum(Box::new(inner))),
                         "rat_num" => Ok(MathExpr::RatNum(Box::new(inner))),
                         "rat_den" => Ok(MathExpr::RatDen(Box::new(inner))),
                         _ => unreachable!(),
                     }
                 } else if matches!(
                     name.as_str(),
-                    "gcd" | "Nat.gcd" | "lcm" | "Nat.lcm" | "choose" | "Nat.choose"
+                    "gcd" | "Nat.gcd" | "lcm" | "Nat.lcm" | "choose" | "Nat.choose" | "digit_sum"
                 ) && self.peek() == Some(&Tok::LParen)
                 {
                     self.bump();
@@ -1355,7 +1735,63 @@ impl Parser {
                     match name.as_str() {
                         "gcd" | "Nat.gcd" => Ok(MathExpr::Gcd(Box::new(a), Box::new(b))),
                         "lcm" | "Nat.lcm" => Ok(MathExpr::Lcm(Box::new(a), Box::new(b))),
+                        "digit_sum" => Ok(MathExpr::DigitSum(Box::new(a), Box::new(b))),
                         _ => Ok(MathExpr::Choose(Box::new(a), Box::new(b))),
+                    }
+                } else if (name == "rec2" || name == "rec3") && self.peek() == Some(&Tok::LParen) {
+                    let is_rec3 = name == "rec3";
+                    self.bump();
+                    let target_n = match self.bump() {
+                        Some(Tok::Int(n)) => n,
+                        other => return Err(format!("{name} target_n expected, got {other:?}")),
+                    };
+                    if self.bump() != Some(Tok::Comma) {
+                        return Err(format!("expected ',' after {name} target_n"));
+                    }
+                    let base_idx = match self.bump() {
+                        Some(Tok::Int(n)) => n,
+                        other => return Err(format!("{name} base_idx expected, got {other:?}")),
+                    };
+                    if self.bump() != Some(Tok::Comma) {
+                        return Err(format!("expected ',' after {name} base_idx"));
+                    }
+                    let init0 = self.parse_expr()?;
+                    if self.bump() != Some(Tok::Comma) {
+                        return Err(format!("expected ',' after {name} init0"));
+                    }
+                    let init1 = self.parse_expr()?;
+                    if self.bump() != Some(Tok::Comma) {
+                        return Err(format!("expected ',' after {name} init1"));
+                    }
+                    if is_rec3 {
+                        let init2 = self.parse_expr()?;
+                        if self.bump() != Some(Tok::Comma) {
+                            return Err("expected ',' after rec3 init2".into());
+                        }
+                        let step = self.parse_expr()?;
+                        if self.bump() != Some(Tok::RParen) {
+                            return Err("expected ')' after rec3 step".into());
+                        }
+                        Ok(MathExpr::Rec3 {
+                            target_n,
+                            base_idx,
+                            init0: Box::new(init0),
+                            init1: Box::new(init1),
+                            init2: Box::new(init2),
+                            step: Box::new(step),
+                        })
+                    } else {
+                        let step = self.parse_expr()?;
+                        if self.bump() != Some(Tok::RParen) {
+                            return Err("expected ')' after rec2 step".into());
+                        }
+                        Ok(MathExpr::Rec2 {
+                            target_n,
+                            base_idx,
+                            init0: Box::new(init0),
+                            init1: Box::new(init1),
+                            step: Box::new(step),
+                        })
                     }
                 } else if (name == "sum_range" || name == "prod_range")
                     && self.peek() == Some(&Tok::LParen)
@@ -1487,4 +1923,462 @@ pub(crate) fn pow_mod_i128(mut base: i128, mut exp: u64, m: i128) -> i128 {
         exp >>= 1;
     }
     acc
+}
+
+fn isqrt_u128(n: u128) -> u128 {
+    if n < 2 {
+        return n;
+    }
+    let mut x = (n as f64).sqrt() as u128;
+    if x == 0 {
+        x = 1;
+    }
+    loop {
+        let nx = (x + n / x) / 2;
+        if nx >= x {
+            break;
+        }
+        x = nx;
+    }
+    while (x + 1).saturating_mul(x + 1) <= n {
+        x += 1;
+    }
+    while x.saturating_mul(x) > n {
+        x -= 1;
+    }
+    x
+}
+
+pub(crate) fn exact_floor_sqrt_rat(r: &BigRat) -> Option<i64> {
+    if r.is_neg() {
+        return None;
+    }
+    let num = r.num().to_i64()? as u128;
+    let den = r.den().to_u64()? as u128;
+    if den == 0 {
+        return None;
+    }
+    let q = num / den;
+    let k = isqrt_u128(q);
+    i64::try_from(k).ok()
+}
+
+pub(crate) fn exact_ceil_sqrt_rat(r: &BigRat) -> Option<i64> {
+    if r.is_neg() {
+        return None;
+    }
+    let num = r.num().to_i64()? as u128;
+    let den = r.den().to_u64()? as u128;
+    if den == 0 {
+        return None;
+    }
+    let q = num / den;
+    let k = isqrt_u128(q);
+    let exact = k.checked_mul(k)?.checked_mul(den)? == num;
+    i64::try_from(if exact { k } else { k + 1 }).ok()
+}
+
+pub(crate) fn divisor_sum_i64(n: i64) -> Option<i64> {
+    if !(1..=10_000_000).contains(&n) {
+        return None;
+    }
+    let mut sum: i128 = 0;
+    let mut d: i64 = 1;
+    while d.saturating_mul(d) <= n {
+        if n % d == 0 {
+            sum += d as i128;
+            if d != n / d {
+                sum += (n / d) as i128;
+            }
+        }
+        d += 1;
+    }
+    i64::try_from(sum).ok()
+}
+
+pub(crate) fn divisor_count_i64(n: i64) -> Option<i64> {
+    if !(1..=10_000_000).contains(&n) {
+        return None;
+    }
+    let mut cnt: i64 = 0;
+    let mut d: i64 = 1;
+    while d.saturating_mul(d) <= n {
+        if n % d == 0 {
+            cnt += if d == n / d { 1 } else { 2 };
+        }
+        d += 1;
+    }
+    Some(cnt)
+}
+
+pub(crate) fn prime_divisor_sum_i64(mut n: i64) -> Option<i64> {
+    if !(1..=10_000_000).contains(&n) {
+        return None;
+    }
+    let mut sum: i64 = 0;
+    let mut d: i64 = 2;
+    while d.saturating_mul(d) <= n {
+        if n % d == 0 {
+            sum += d;
+            while n % d == 0 {
+                n /= d;
+            }
+        }
+        d += 1;
+    }
+    if n > 1 {
+        sum += n;
+    }
+    Some(sum)
+}
+
+pub(crate) fn digit_sum_i64(base: i64, mut n: i64) -> Option<i64> {
+    if !(2..=36).contains(&base) || n < 0 {
+        return None;
+    }
+    let mut sum: i64 = 0;
+    while n > 0 {
+        sum += n % base;
+        n /= base;
+    }
+    Some(sum)
+}
+
+/// Losslessly lower a conjecture over `ℂ` (`VarDomain::Complex`, `ComplexI`, `NormSq`)
+/// into an exact real conjecture over `ℝ × ℝ` (`z -> (z__re, z__im)`, `Complex.I -> (0, 1)`).
+/// Returns the original conjecture untouched if no complex constructs appear or if lowering fails.
+pub fn lower_complex_conjecture(conj: &Conjecture) -> Conjecture {
+    fn expr_has_complex(e: &MathExpr) -> bool {
+        match e {
+            MathExpr::ComplexI | MathExpr::NormSq(_) => true,
+            MathExpr::Neg(a)
+            | MathExpr::Abs(a)
+            | MathExpr::Sqrt(a)
+            | MathExpr::Exp(a)
+            | MathExpr::Ln(a)
+            | MathExpr::Sin(a)
+            | MathExpr::Cos(a)
+            | MathExpr::Fact(a)
+            | MathExpr::Floor(a)
+            | MathExpr::Ceil(a)
+            | MathExpr::DivisorSum(a)
+            | MathExpr::DivisorCount(a)
+            | MathExpr::PrimeDivisorSum(a)
+            | MathExpr::RatNum(a)
+            | MathExpr::RatDen(a)
+            | MathExpr::Pow(a, _) => expr_has_complex(a),
+            MathExpr::Add(a, b)
+            | MathExpr::Sub(a, b)
+            | MathExpr::Mul(a, b)
+            | MathExpr::Div(a, b)
+            | MathExpr::Mod(a, b)
+            | MathExpr::PowExpr(a, b)
+            | MathExpr::Gcd(a, b)
+            | MathExpr::Lcm(a, b)
+            | MathExpr::Choose(a, b)
+            | MathExpr::DigitSum(a, b) => expr_has_complex(a) || expr_has_complex(b),
+            MathExpr::SumRange { body, .. } | MathExpr::ProdRange { body, .. } => expr_has_complex(body),
+            MathExpr::Rec2 { init0, init1, step, .. } => {
+                expr_has_complex(init0) || expr_has_complex(init1) || expr_has_complex(step)
+            }
+            MathExpr::Rec3 { init0, init1, init2, step, .. } => {
+                expr_has_complex(init0)
+                    || expr_has_complex(init1)
+                    || expr_has_complex(init2)
+                    || expr_has_complex(step)
+            }
+            MathExpr::IntLit(_) | MathExpr::RatLit(_, _) | MathExpr::Var(_) => false,
+        }
+    }
+    fn pred_has_complex(p: &MathPred) -> bool {
+        match p {
+            MathPred::Eq(a, b)
+            | MathPred::Ne(a, b)
+            | MathPred::Le(a, b)
+            | MathPred::Lt(a, b)
+            | MathPred::Ge(a, b)
+            | MathPred::Gt(a, b) => expr_has_complex(a) || expr_has_complex(b),
+            MathPred::And(a, b) | MathPred::Or(a, b) | MathPred::Implies(a, b) => {
+                pred_has_complex(a) || pred_has_complex(b)
+            }
+            MathPred::Not(a) => pred_has_complex(a),
+            MathPred::True | MathPred::False => false,
+        }
+    }
+
+    let complex_vars: Vec<String> = conj
+        .vars
+        .iter()
+        .filter(|(_, d)| *d == VarDomain::Complex)
+        .map(|(v, _)| v.clone())
+        .collect();
+    if complex_vars.is_empty()
+        && !pred_has_complex(&conj.goal)
+        && !conj.hypotheses.iter().any(pred_has_complex)
+    {
+        return conj.clone();
+    }
+
+    let is_zero_lit = |e: &MathExpr| matches!(e, MathExpr::IntLit(0));
+    let simp_add = |a: MathExpr, b: MathExpr| -> MathExpr {
+        if matches!(a, MathExpr::IntLit(0)) {
+            b
+        } else if matches!(b, MathExpr::IntLit(0)) {
+            a
+        } else {
+            MathExpr::add(a, b)
+        }
+    };
+    let simp_sub = |a: MathExpr, b: MathExpr| -> MathExpr {
+        if matches!(b, MathExpr::IntLit(0)) {
+            a
+        } else if matches!(a, MathExpr::IntLit(0)) {
+            MathExpr::neg(b)
+        } else {
+            MathExpr::sub(a, b)
+        }
+    };
+    let simp_mul = |a: MathExpr, b: MathExpr| -> MathExpr {
+        if matches!(a, MathExpr::IntLit(0)) || matches!(b, MathExpr::IntLit(0)) {
+            MathExpr::IntLit(0)
+        } else if matches!(a, MathExpr::IntLit(1)) {
+            b
+        } else if matches!(b, MathExpr::IntLit(1)) {
+            a
+        } else {
+            MathExpr::mul(a, b)
+        }
+    };
+    let cmul = |a: (MathExpr, MathExpr), b: (MathExpr, MathExpr)| -> (MathExpr, MathExpr) {
+        let re = simp_sub(simp_mul(a.0.clone(), b.0.clone()), simp_mul(a.1.clone(), b.1.clone()));
+        let im = simp_add(simp_mul(a.0, b.1), simp_mul(a.1, b.0));
+        (re, im)
+    };
+
+    fn lower_expr(e: &MathExpr, cvars: &[String], cmul: &impl Fn((MathExpr, MathExpr), (MathExpr, MathExpr)) -> (MathExpr, MathExpr)) -> Option<(MathExpr, MathExpr)> {
+        let is_z = |x: &MathExpr| matches!(x, MathExpr::IntLit(0));
+        let sadd = |a: MathExpr, b: MathExpr| -> MathExpr {
+            if is_z(&a) { b } else if is_z(&b) { a } else { MathExpr::add(a, b) }
+        };
+        let ssub = |a: MathExpr, b: MathExpr| -> MathExpr {
+            if is_z(&b) { a } else if is_z(&a) { MathExpr::neg(b) } else { MathExpr::sub(a, b) }
+        };
+        match e {
+            MathExpr::IntLit(_) | MathExpr::RatLit(_, _) => Some((e.clone(), MathExpr::IntLit(0))),
+            MathExpr::ComplexI => Some((MathExpr::IntLit(0), MathExpr::IntLit(1))),
+            MathExpr::Var(v) => {
+                if cvars.iter().any(|c| c == v) {
+                    Some((MathExpr::Var(format!("{v}__re")), MathExpr::Var(format!("{v}__im"))))
+                } else {
+                    Some((MathExpr::Var(v.clone()), MathExpr::IntLit(0)))
+                }
+            }
+            MathExpr::Neg(a) => {
+                let (ar, ai) = lower_expr(a, cvars, cmul)?;
+                let nr = if is_z(&ar) { MathExpr::IntLit(0) } else { MathExpr::neg(ar) };
+                let ni = if is_z(&ai) { MathExpr::IntLit(0) } else { MathExpr::neg(ai) };
+                Some((nr, ni))
+            }
+            MathExpr::Add(a, b) => {
+                let (ar, ai) = lower_expr(a, cvars, cmul)?;
+                let (br, bi) = lower_expr(b, cvars, cmul)?;
+                Some((sadd(ar, br), sadd(ai, bi)))
+            }
+            MathExpr::Sub(a, b) => {
+                let (ar, ai) = lower_expr(a, cvars, cmul)?;
+                let (br, bi) = lower_expr(b, cvars, cmul)?;
+                Some((ssub(ar, br), ssub(ai, bi)))
+            }
+            MathExpr::Mul(a, b) => {
+                let pa = lower_expr(a, cvars, cmul)?;
+                let pb = lower_expr(b, cvars, cmul)?;
+                Some(cmul(pa, pb))
+            }
+            MathExpr::Div(a, b) => {
+                let (ar, ai) = lower_expr(a, cvars, cmul)?;
+                let (br, bi) = lower_expr(b, cvars, cmul)?;
+                if is_z(&bi) {
+                    let dr = if is_z(&ar) { MathExpr::IntLit(0) } else { MathExpr::div(ar, br.clone()) };
+                    let di = if is_z(&ai) { MathExpr::IntLit(0) } else { MathExpr::div(ai, br) };
+                    Some((dr, di))
+                } else {
+                    let den = sadd(MathExpr::pow(br.clone(), 2), MathExpr::pow(bi.clone(), 2));
+                    let (nr, ni) = cmul((ar, ai), (br, MathExpr::neg(bi)));
+                    let dr = if is_z(&nr) { MathExpr::IntLit(0) } else { MathExpr::div(nr, den.clone()) };
+                    let di = if is_z(&ni) { MathExpr::IntLit(0) } else { MathExpr::div(ni, den) };
+                    Some((dr, di))
+                }
+            }
+            MathExpr::Pow(a, k) => {
+                if *k > 16 {
+                    return None;
+                }
+                let mut base = lower_expr(a, cvars, cmul)?;
+                let mut acc = (MathExpr::IntLit(1), MathExpr::IntLit(0));
+                let mut exp = *k;
+                while exp > 0 {
+                    if (exp & 1) == 1 {
+                        acc = cmul(acc, base.clone());
+                    }
+                    exp >>= 1;
+                    if exp > 0 {
+                        base = cmul(base.clone(), base);
+                    }
+                }
+                Some(acc)
+            }
+            MathExpr::PowExpr(a, exp) => {
+                let empty = BTreeMap::new();
+                let ev = exp.eval_exact(&empty)?;
+                if ev.den().to_u64() != Some(1) {
+                    return None;
+                }
+                let k = ev.num().to_i64()?;
+                if !(0..=16).contains(&k) {
+                    return None;
+                }
+                lower_expr(&MathExpr::Pow(a.clone(), k as u32), cvars, cmul)
+            }
+            MathExpr::NormSq(a) => {
+                let (ar, ai) = lower_expr(a, cvars, cmul)?;
+                let nsq = sadd(MathExpr::pow(ar, 2), MathExpr::pow(ai, 2));
+                Some((nsq, MathExpr::IntLit(0)))
+            }
+            MathExpr::Sqrt(a) => {
+                let (ar, ai) = lower_expr(a, cvars, cmul)?;
+                if !is_z(&ai) {
+                    return None;
+                }
+                Some((MathExpr::Sqrt(Box::new(ar)), MathExpr::IntLit(0)))
+            }
+            MathExpr::Abs(a) => {
+                let (ar, ai) = lower_expr(a, cvars, cmul)?;
+                if is_z(&ai) {
+                    Some((MathExpr::Abs(Box::new(ar)), MathExpr::IntLit(0)))
+                } else {
+                    Some((
+                        MathExpr::Sqrt(Box::new(sadd(MathExpr::pow(ar, 2), MathExpr::pow(ai, 2)))),
+                        MathExpr::IntLit(0),
+                    ))
+                }
+            }
+            MathExpr::SumRange { var, lo, hi, body } => {
+                let (br, bi) = lower_expr(body, cvars, cmul)?;
+                let sr = MathExpr::SumRange { var: var.clone(), lo: *lo, hi: *hi, body: Box::new(br) };
+                let si = if is_z(&bi) {
+                    MathExpr::IntLit(0)
+                } else {
+                    MathExpr::SumRange { var: var.clone(), lo: *lo, hi: *hi, body: Box::new(bi) }
+                };
+                Some((sr, si))
+            }
+            _ => None,
+        }
+    }
+
+    fn lower_pred(
+        p: &MathPred,
+        cvars: &[String],
+        cmul: &impl Fn((MathExpr, MathExpr), (MathExpr, MathExpr)) -> (MathExpr, MathExpr),
+        is_zero_lit: &impl Fn(&MathExpr) -> bool,
+    ) -> Option<MathPred> {
+        match p {
+            MathPred::True | MathPred::False => Some(p.clone()),
+            MathPred::Eq(a, b) => {
+                let (ar, ai) = lower_expr(a, cvars, cmul)?;
+                let (br, bi) = lower_expr(b, cvars, cmul)?;
+                if is_zero_lit(&ai) && is_zero_lit(&bi) {
+                    Some(MathPred::Eq(ar, br))
+                } else {
+                    Some(MathPred::And(
+                        Box::new(MathPred::Eq(ar, br)),
+                        Box::new(MathPred::Eq(ai, bi)),
+                    ))
+                }
+            }
+            MathPred::Ne(a, b) => {
+                let (ar, ai) = lower_expr(a, cvars, cmul)?;
+                let (br, bi) = lower_expr(b, cvars, cmul)?;
+                if is_zero_lit(&ai) && is_zero_lit(&bi) {
+                    Some(MathPred::Ne(ar, br))
+                } else {
+                    let dr = MathExpr::sub(ar, br);
+                    let di = MathExpr::sub(ai, bi);
+                    let norm_diff = MathExpr::add(MathExpr::pow(dr, 2), MathExpr::pow(di, 2));
+                    Some(MathPred::Gt(norm_diff, MathExpr::IntLit(0)))
+                }
+            }
+            MathPred::Le(a, b) => {
+                let (ar, ai) = lower_expr(a, cvars, cmul)?;
+                let (br, bi) = lower_expr(b, cvars, cmul)?;
+                if is_zero_lit(&ai) && is_zero_lit(&bi) { Some(MathPred::Le(ar, br)) } else { None }
+            }
+            MathPred::Lt(a, b) => {
+                let (ar, ai) = lower_expr(a, cvars, cmul)?;
+                let (br, bi) = lower_expr(b, cvars, cmul)?;
+                if is_zero_lit(&ai) && is_zero_lit(&bi) { Some(MathPred::Lt(ar, br)) } else { None }
+            }
+            MathPred::Ge(a, b) => {
+                let (ar, ai) = lower_expr(a, cvars, cmul)?;
+                let (br, bi) = lower_expr(b, cvars, cmul)?;
+                if is_zero_lit(&ai) && is_zero_lit(&bi) { Some(MathPred::Ge(ar, br)) } else { None }
+            }
+            MathPred::Gt(a, b) => {
+                let (ar, ai) = lower_expr(a, cvars, cmul)?;
+                let (br, bi) = lower_expr(b, cvars, cmul)?;
+                if is_zero_lit(&ai) && is_zero_lit(&bi) { Some(MathPred::Gt(ar, br)) } else { None }
+            }
+            MathPred::And(a, b) => Some(MathPred::And(
+                Box::new(lower_pred(a, cvars, cmul, is_zero_lit)?),
+                Box::new(lower_pred(b, cvars, cmul, is_zero_lit)?),
+            )),
+            MathPred::Or(a, b) => Some(MathPred::Or(
+                Box::new(lower_pred(a, cvars, cmul, is_zero_lit)?),
+                Box::new(lower_pred(b, cvars, cmul, is_zero_lit)?),
+            )),
+            MathPred::Implies(a, b) => Some(MathPred::Implies(
+                Box::new(lower_pred(a, cvars, cmul, is_zero_lit)?),
+                Box::new(lower_pred(b, cvars, cmul, is_zero_lit)?),
+            )),
+            MathPred::Not(a) => Some(MathPred::Not(Box::new(lower_pred(a, cvars, cmul, is_zero_lit)?))),
+        }
+    }
+
+    let Some(new_goal) = lower_pred(&conj.goal, &complex_vars, &cmul, &is_zero_lit) else {
+        return conj.clone();
+    };
+    let mut new_hyps = Vec::with_capacity(conj.hypotheses.len());
+    for h in &conj.hypotheses {
+        let Some(nh) = lower_pred(h, &complex_vars, &cmul, &is_zero_lit) else {
+            return conj.clone();
+        };
+        // Flatten top-level `And` hypotheses for cleaner elimination & SOS
+        fn push_flat_c(p: MathPred, out: &mut Vec<MathPred>) {
+            match p {
+                MathPred::And(a, b) => {
+                    push_flat_c(*a, out);
+                    push_flat_c(*b, out);
+                }
+                other => out.push(other),
+            }
+        }
+        push_flat_c(nh, &mut new_hyps);
+    }
+    let mut new_vars = Vec::with_capacity(conj.vars.len() + complex_vars.len());
+    for (v, d) in &conj.vars {
+        if *d == VarDomain::Complex {
+            new_vars.push((format!("{v}__re"), VarDomain::Real));
+            new_vars.push((format!("{v}__im"), VarDomain::Real));
+        } else {
+            new_vars.push((v.clone(), *d));
+        }
+    }
+    Conjecture {
+        name: conj.name.clone(),
+        domain: conj.domain.clone(),
+        vars: new_vars,
+        hypotheses: new_hyps,
+        goal: new_goal,
+        description: conj.description.clone(),
+    }
 }
