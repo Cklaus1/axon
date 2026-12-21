@@ -421,7 +421,7 @@ def is_gpu0_only_preemptible_inkling_dev(
     inkling_status_path: Path = DEFAULT_INKLING_STATUS_PATH,
     heavy_other_mib: float = 4096.0,
 ) -> bool:
-    """Return True iff GPU 0 VRAM is held by preemptible `cere-inkling-dev` (no other heavy owner)."""
+    """Return True iff GPU 0 VRAM is held by preemptible `cere-inkling-dev` or CereWorld (cered) (no other heavy owner)."""
     inkling_active = False
     backend_pid: int | None = None
     if inkling_status_path.is_file():
@@ -439,10 +439,8 @@ def is_gpu0_only_preemptible_inkling_dev(
                 inkling_active = True
         except Exception:
             pass
-    if not inkling_active:
-        return False
 
-    # Confirm no other non-inkling heavy compute process (> heavy_other_mib) owns GPU 0.
+    saw_cered = False
     try:
         apps = cmd_fn(
             [
@@ -462,9 +460,12 @@ def is_gpu0_only_preemptible_inkling_dev(
                 pid = _safe_int(parts[0])
                 pname = parts[1].lower()
                 used = _safe_float(parts[2]) or 0.0
+                is_cered = "cered" in pname
+                if is_cered:
+                    saw_cered = True
                 if used <= heavy_other_mib:
                     continue
-                is_inkling = (backend_pid is not None and pid == backend_pid) or ("cered" in pname)
+                is_inkling = (backend_pid is not None and pid == backend_pid) or is_cered
                 is_resident_sidecar = (
                     used <= 12288.0
                     and ("cere-layerb-venv" in pname or "agent-lora/venv" in pname)
@@ -473,7 +474,7 @@ def is_gpu0_only_preemptible_inkling_dev(
                     return False
     except Exception:
         pass
-    return True
+    return bool(inkling_active or saw_cered)
 
 
 def check_gpu0_busy(

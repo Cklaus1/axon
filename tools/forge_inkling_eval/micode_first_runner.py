@@ -3070,7 +3070,7 @@ def run_micode_first(
     review_fn: Callable[[str, str], tuple[bool, str, dict[str, Any]]] | None = None,
     diff_fn: Callable[[Path, list[str] | None], str] | None = None,
     auto_failfast: bool = True,
-    greenfield_timeout_s: int = 90,
+    greenfield_timeout_s: int = 180,
     review_grace_s: int = 45,
     merkle_cone_filter: bool = False,
     tkg_db: Path = DEFAULT_AXON_METAL_TKG_DB,
@@ -3292,7 +3292,11 @@ def run_micode_first(
         domain, task_class, _cd_meta, attempt=1, disable_parallel_search=disable_auto_parallel_search
     ) and k_eff < 4:
         k_eff = 4
-    use_parallel = bool(enable_parallel_search or k_eff > 1 or candidate_gen_fn is not None)
+    explicit_parallel = bool(enable_parallel_search or int(k_candidates) > 1 or candidate_gen_fn is not None)
+    # Avoid starving auto-parallel workers on tight (<120s) budgets where K=2..4 splits leave <60s/worker
+    if not explicit_parallel and k_eff > 1 and effective_timeout_s < 120:
+        k_eff = 1
+    use_parallel = bool(explicit_parallel or k_eff > 1)
     if use_parallel:
         k_eff = max(2, min(8, k_eff if k_eff >= 2 else 4))
         p_target_files = list(files) if files is not None else None
