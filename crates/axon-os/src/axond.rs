@@ -371,6 +371,7 @@ impl AxondState {
             "shield.live_scan" => self.rpc_shield_live_scan(sid, &req.params),
             "oobe.plan" => self.rpc_oobe_plan(sid, &req.params),
             "rbac.check" => self.rpc_rbac_check(sid, &req.params),
+            "rsi.shadow_cycle" => self.rpc_rsi_shadow_cycle(sid, &req.params),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
     }
@@ -382,6 +383,30 @@ impl AxondState {
     fn rpc_oobe_plan(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         let _sess = self.require_active_session(sid)?;
         crate::oobe_rbac::OobeProfile::from_params(params)?.to_json()
+    }
+
+    fn rpc_rsi_shadow_cycle(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let pol = crate::living_rsi::ShadowIdlePolicy::default();
+        let temp_c = params.get("temp_c").and_then(|v| v.as_f64()).ok_or("rsi.shadow_cycle: missing `temp_c`")?;
+        let on_ac = params.get("on_ac_power").and_then(|v| v.as_bool()).ok_or("rsi.shadow_cycle: missing `on_ac_power`")?;
+        let idle_secs = params.get("idle_secs").and_then(|v| v.as_u64()).ok_or("rsi.shadow_cycle: missing `idle_secs`")?;
+        let target_device = params.get("target_device").and_then(|v| v.as_str()).ok_or("rsi.shadow_cycle: missing `target_device`")?;
+        let title = params.get("title").and_then(|v| v.as_str()).ok_or("rsi.shadow_cycle: missing `title`")?;
+        let wrong_acc = params.get("wrong_acc").and_then(|v| v.as_u64()).ok_or("rsi.shadow_cycle: missing `wrong_acc`")?;
+        let speedup = params.get("abba_speedup_pct").and_then(|v| v.as_f64()).ok_or("rsi.shadow_cycle: missing `abba_speedup_pct`")?;
+        let rec = crate::living_rsi::run_shadow_cycle(
+            self,
+            sid,
+            &pol,
+            temp_c,
+            on_ac,
+            idle_secs,
+            target_device,
+            title,
+            wrong_acc,
+            speedup,
+        )?;
+        serde_json::to_value(&rec).map_err(|e| e.to_string())
     }
     fn rpc_rbac_check(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         let _sess = self.require_active_session(sid)?;
