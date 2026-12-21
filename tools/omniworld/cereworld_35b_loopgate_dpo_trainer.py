@@ -22,8 +22,10 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import random
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -32,6 +34,7 @@ from typing import Any, Sequence
 
 import torch
 import torch.nn.functional as F
+from safetensors.torch import load_file as _st_load_file, save_file as _st_save_file
 
 THIS_DIR = Path(__file__).resolve().parent
 if str(THIS_DIR) not in sys.path:
@@ -207,6 +210,41 @@ def run_loopgate_council_qlora_dpo(
     }
 
 
+def _atomic_mirror_adapter_dir(src_dir: Path, dst_dir: Path) -> None:
+    """Atomically mirror exported/blended adapter files from `src_dir` into `dst_dir`."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for fname in ("adapter_model.safetensors", "adapter_config.json"):
+        src_p = src_dir / fname
+        if not src_p.is_file():
+            continue
+        dst_p = dst_dir / fname
+        tmp_p = dst_p.with_suffix(dst_p.suffix + f".tmp.{os.getpid()}")
+        shutil.copy2(src_p, tmp_p)
+        os.replace(tmp_p, dst_p)
+
+
+def merge_lora_ema_soup(prev_dir: Path, new_dir: Path, alpha: float = 0.7) -> dict[str, Any]:
+    """Blend prev adapter into new adapter (EMA/model-soup) in-place on new_dir. Fail-soft."""
+    try:
+        prev_p, new_p = Path(prev_dir) / "adapter_model.safetensors", Path(new_dir) / "adapter_model.safetensors"
+        if not prev_p.is_file():
+            return {"applied": False, "reason": f"prev adapter missing: {prev_p}"}
+        if not new_p.is_file():
+            return {"applied": False, "reason": f"new adapter missing: {new_p}"}
+        prev, new = _st_load_file(str(prev_p)), _st_load_file(str(new_p))
+        if set(prev) != set(new):
+            return {"applied": False, "reason": "key mismatch"}
+        if any(prev[k].shape != new[k].shape for k in new):
+            return {"applied": False, "reason": "shape mismatch"}
+        merged = {k: (alpha * new[k].float() + (1.0 - alpha) * prev[k].float()).to(new[k].dtype) for k in new}
+        tmp = new_p.with_suffix(new_p.suffix + f".tmp.{os.getpid()}")
+        _st_save_file(merged, str(tmp))
+        os.replace(tmp, new_p)
+        return {"applied": True, "alpha": alpha, "tensors_blended": len(merged)}
+    except Exception as e:
+        return {"applied": False, "reason": f"{type(e).__name__}: {e}"}
+
+
 def train_35b_gpu0(
     *,
     dataset_path: Path = DEFAULT_MASTER_DPO,
@@ -220,7 +258,12 @@ def train_35b_gpu0(
     min_free_vram_gb: float = 24.0,
     allow_blackout: bool = False,
     dry_run: bool = False,
+    lora_rank: int = 32,
+    lora_alpha: float | None = None,
+    ema_soup_alpha: float = 0.7,
 ) -> dict[str, Any]:
+    if not (1 <= int(lora_rank) <= 64): raise ValueError(f"lora_rank must be 1..64, got {lora_rank}")
+    eff_alpha = float(lora_alpha) if lora_alpha is not None else float(lora_rank*2)
     dev_str = validate_device(device)
     assert_safe_output_path(adapter_dir)
     assert_safe_output_path(receipt_path)
@@ -264,7 +307,7 @@ def train_35b_gpu0(
 
     t0 = time.perf_counter()
     tok = Qwen4Tokenizer(CEREPACK_DIR / "tokenizer.json")
-    geom = Qwen4Geom(lora_rank=8, lora_alpha=16.0)
+    geom = Qwen4Geom(lora_rank=lora_rank, lora_alpha=eff_alpha)
     model = Qwen4BackboneQLoRA(geom, cerepack_dir=CEREPACK_DIR, device=dev_str)
     train_res = run_loopgate_council_qlora_dpo(
         model, tok, train_pairs, val_pairs,
@@ -277,8 +320,12 @@ def train_35b_gpu0(
         train_res["val_dpo_after"],
         abi_ok=bool(abi_res.get("abi_ok")),
     )
+    ema_soup: dict[str, Any] = {"applied": False, "reason": "not_promoted_or_no_prev"}
     if gate["promoted"]:
-        abi_res = model.export_cered_peft_adapter(adapter_dir, mirror_dir=mirror_dir)
+        if 0.0 < ema_soup_alpha < 1.0 and (mirror_dir / "adapter_model.safetensors").is_file():
+            ema_soup = merge_lora_ema_soup(mirror_dir, adapter_dir, alpha=ema_soup_alpha)
+        _atomic_mirror_adapter_dir(adapter_dir, mirror_dir)
+        abi_res = {**abi_res, "mirrored_to": str(mirror_dir)}
 
     receipt = {
         **preflight,
@@ -287,6 +334,9 @@ def train_35b_gpu0(
         "training": train_res,
         "cered_abi": abi_res,
         "promotion_gate": gate,
+        "ema_soup": ema_soup,
+        "lora_rank": lora_rank,
+        "lora_alpha": eff_alpha,
     }
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     receipt_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
@@ -352,13 +402,31 @@ def run_self_test() -> dict[str, Any]:
         out_dir = tmp / "adapter"
         abi = model.export_cered_peft_adapter(out_dir, mirror_dir=None)
         assert abi["abi_ok"], abi
-        return {
+        abi_files = sorted(p.name for p in out_dir.iterdir())
+    # 4. EMA soup: matching blends, mismatched skips
+    with tempfile.TemporaryDirectory() as td:
+        from safetensors.torch import save_file as _sf
+        prev, new = Path(td)/"prev", Path(td)/"new"; prev.mkdir(); new.mkdir()
+        _sf({"w": torch.ones(2,2)}, str(prev/"adapter_model.safetensors"))
+        _sf({"w": torch.full((2,2), 3.0)}, str(new/"adapter_model.safetensors"))
+        r1 = merge_lora_ema_soup(prev, new, alpha=0.7)
+        assert r1["applied"] and r1["tensors_blended"] == 1, r1
+        assert torch.allclose(_st_load_file(str(new / "adapter_model.safetensors"))["w"], torch.full((2, 2), 2.4)), "blend wrong"
+        (new / "adapter_config.json").write_text('{"r": 32}\n', encoding="utf-8")
+        mir = Path(td) / "mirror"
+        _atomic_mirror_adapter_dir(new, mir)
+        assert torch.allclose(_st_load_file(str(mir / "adapter_model.safetensors"))["w"], torch.full((2, 2), 2.4)), "mirror lost blend"
+        assert (mir / "adapter_config.json").is_file()
+        _sf({"w": torch.ones(3,3)}, str(prev/"adapter_model.safetensors"))
+        assert merge_lora_ema_soup(prev, new)["applied"] is False
+        assert merge_lora_ema_soup(Path(td)/"nope", new)["applied"] is False
+    return {
             "ok": True,
             "self_test": "passed",
             "mini_dpo_before": res["val_dpo_before"],
             "mini_dpo_after": res["val_dpo_after"],
             "abi_ok": abi["abi_ok"],
-            "abi_files": sorted(p.name for p in out_dir.iterdir()),
+            "abi_files": abi_files,
         }
 
 
@@ -376,6 +444,9 @@ def main() -> int:
     ap.add_argument("--max-len", type=int, default=256)
     ap.add_argument("--min-free-vram-gb", type=float, default=24.0)
     ap.add_argument("--allow-blackout", action="store_true")
+    ap.add_argument("--lora-rank", type=int, default=32)
+    ap.add_argument("--lora-alpha", type=float, default=None)
+    ap.add_argument("--ema-soup-alpha", type=float, default=0.7)
     args = ap.parse_args()
 
     if args.self_test:
@@ -394,6 +465,7 @@ def main() -> int:
         min_free_vram_gb=args.min_free_vram_gb,
         allow_blackout=args.allow_blackout,
         dry_run=args.dry_run,
+        lora_rank=args.lora_rank, lora_alpha=args.lora_alpha, ema_soup_alpha=args.ema_soup_alpha,
     )
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok", True) else 1

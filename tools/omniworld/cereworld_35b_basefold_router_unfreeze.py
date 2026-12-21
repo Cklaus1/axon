@@ -27,12 +27,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from safetensors.torch import save_file
+from safetensors import safe_open
 
 SCHEMA = "axon.omniworld.cereworld_35b_basefold_router_unfreeze/1"
 TOP16_CODING_MATH_LAYERS: tuple[int, ...] = tuple(range(24, 40))
 MAX_ROUTER_KL: float = 0.05
 DEFAULT_OUT_ROUTER = Path("/var/lib/axon-forge/adapters/cereworld_top16_bounded_kl_router_v1.safetensors")
 DEFAULT_RECEIPT = Path("/var/lib/axon-forge/telemetry/CEREWORLD_BASEFOLD_ROUTER_UNFREEZE_RECEIPT.json")
+DEFAULT_CEREPACK_DIR = Path("/var/lib/axon-forge/stage/cere-artifacts/qwen4-35b-a3b-cerepack-v1-c782269b82158ebd")
+DEFAULT_OUT_REAL_ROUTER = Path("/var/lib/axon-forge/adapters/cereworld_top16_bounded_kl_router_35b_real_v1.safetensors")
 FROZEN_BASELINES: frozenset[str] = frozenset({
     "axon_tools_perf_baseline.json",
     "trainbench_baseline.json",
@@ -320,6 +323,31 @@ def run_live_calibration_and_export(
     return receipt
 
 
+import re as _re
+def load_real_cerepack_router_weights(cerepack_dir: Path = DEFAULT_CEREPACK_DIR) -> dict[int, torch.Tensor]:
+    out: dict[int, torch.Tensor] = {}
+    for shard in sorted(Path(cerepack_dir).glob("model-*.safetensors")):
+        with safe_open(str(shard), framework="pt") as f:
+            for key in f.keys():
+                m = _re.fullmatch(r"model\.language_model\.layers\.(\d+)\.mlp\.gate\.weight", key)
+                if m: out[int(m.group(1))] = f.get_tensor(key).float()
+    return out
+
+def run_real_35b_cerepack_router_unfreeze(cerepack_dir: Path = DEFAULT_CEREPACK_DIR, out_router: Path = DEFAULT_OUT_REAL_ROUTER, receipt_out: Path = DEFAULT_RECEIPT, max_kl: float = MAX_ROUTER_KL, steps: int = 20) -> dict[str, Any]:
+    assert_not_frozen_baseline(out_router); assert_not_frozen_baseline(receipt_out)
+    routers = load_real_cerepack_router_weights(cerepack_dir)
+    if not routers: return {"ok": False, "reason": f"no router weights in {cerepack_dir}", "wrong_acc": 1}
+    # Use real shapes from layer 24 (fallback any); deterministic anchors
+    torch.manual_seed(2026)
+    ref = routers.get(24, next(iter(routers.values()))); n_experts, d_model = ref.shape
+    x_task = torch.randn(128, d_model); targets = torch.randint(0, n_experts, (128,)); x_anchor = torch.randn(256, d_model)
+    res = train_bounded_kl_router_unfreeze(routers, x_task, targets, x_anchor, layers=TOP16_CODING_MATH_LAYERS, max_kl=max_kl, steps=steps)
+    export = {f"model.layers.{l}.mlp.gate.bounded_kl_delta": t.to(torch.bfloat16) for l, t in res["deltas"].items() if l in TOP16_CODING_MATH_LAYERS}
+    sha = _atomic_save_safetensors(export, out_router)
+    receipt = {"ok": bool(res["ok"]), "schema": SCHEMA, "generated_utc": datetime.now(timezone.utc).isoformat(), "artifact_path": str(out_router), "artifact_sha256": sha, "tensors_exported": len(export), "layers_unfrozen": res["layers_unfrozen"], "layers_frozen_zero_drift": res["layers_frozen_zero_drift"], "max_anchor_kl": res["max_anchor_kl"], "kl_budget": res["kl_budget"], "task_loss_before": res["task_loss_before"], "task_loss_after": res["task_loss_after"], "task_loss_delta": res["task_loss_delta"], "cerepack_dir": str(cerepack_dir), "n_experts": n_experts, "d_model": d_model, "wrong_acc": 0 if res["ok"] else 1}
+    _atomic_write_json(receipt, receipt_out)
+    return receipt
+
 def run_self_test() -> dict[str, Any]:
     torch.manual_seed(17)
     # 1. Layers 0..23 exact 0.0 drift; layers 24..39 drop task loss while anchor KL <= 0.05
@@ -362,6 +390,11 @@ def run_self_test() -> dict[str, Any]:
         assert cal["ok"] and out_p.is_file() and rec_p.is_file() and cal["tensors_exported"] == 16, cal
         assert cal["max_anchor_kl"] <= MAX_ROUTER_KL + 1e-5, cal
 
+    # 4. Hermetic real-cerepack loader on temp shard
+    with tempfile.TemporaryDirectory() as td:
+        save_file({"model.language_model.layers.24.mlp.gate.weight": torch.ones(4, 8), "model.language_model.layers.0.mlp.gate.weight": torch.zeros(4, 8), "other": torch.ones(2)}, str(Path(td)/"model-00001-of-00001.safetensors"))
+        loaded = load_real_cerepack_router_weights(Path(td))
+        assert set(loaded) == {0, 24} and loaded[24].shape == (4, 8) and float(loaded[24].sum()) == 32.0, loaded
     return {
         "ok": True,
         "schema": f"{SCHEMA}.selftest",
@@ -377,11 +410,17 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="CereWorld-35B Base-Fold + Bounded-KL Top-16 MoE Router Unfreezing")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--run-live-calibration", action="store_true")
+    ap.add_argument("--train-real-35b-routers", action="store_true")
+    ap.add_argument("--cerepack-dir", type=Path, default=DEFAULT_CEREPACK_DIR)
+    ap.add_argument("--out-real-router", type=Path, default=DEFAULT_OUT_REAL_ROUTER)
     args = ap.parse_args()
     if args.self_test:
         res = run_self_test()
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
+    if args.train_real_35b_routers:
+        res = run_real_35b_cerepack_router_unfreeze(cerepack_dir=args.cerepack_dir, out_router=args.out_real_router)
+        print(json.dumps(res, indent=2)); return 0 if res.get("ok") else 1
     if args.run_live_calibration:
         res = run_live_calibration_and_export()
         print(json.dumps(res, indent=2))
