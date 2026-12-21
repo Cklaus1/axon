@@ -6,9 +6,9 @@ use axon_proof_db::{
 };
 use axon_proof_engine::{
     audit_r1cs_json_circuit, certify_metal_kernel_suite, falsify_conjecture, parse_pred,
-    run_frontier_hunter_suite, run_frontier_math_bench, run_frontier_rsi_cycle_with_difficulty,
-    grade_impact_tier, run_ecosystem_cert_suite, score_interestingness, statement_sha256,
-    CliffPrmRecord, Conjecture, DiscoveryRecord,
+    run_bv_fp_batch_json, run_frontier_hunter_suite, run_frontier_math_bench,
+    run_frontier_rsi_cycle_with_difficulty, grade_impact_tier, run_ecosystem_cert_suite,
+    score_interestingness, statement_sha256, CliffPrmRecord, Conjecture, DiscoveryRecord,
     FalsifyBudget, ProofSession, SearchVerdict, VarDomain,
 };
 use serde::Deserialize;
@@ -390,6 +390,20 @@ fn main() {
             println!("{}", serde_json::to_string_pretty(&rep).unwrap());
             if !rep.all_certified || rep.wrong_acc != 0 {
                 std::process::exit(1);
+            }
+        }
+        "verify-bv-fp" => {
+            if args.len() < 2 {
+                eprintln!("usage: axon-proof verify-bv-fp <obligations.json>");
+                std::process::exit(2);
+            }
+            let text = std::fs::read_to_string(&args[1]).expect("read BV/FP obligations JSON");
+            match run_bv_fp_batch_json(&text) {
+                Ok(rep) => println!("{}", serde_json::to_string_pretty(&rep).unwrap()),
+                Err(e) => {
+                    eprintln!("verify-bv-fp error: {e}");
+                    std::process::exit(1);
+                }
             }
         }
         other => {

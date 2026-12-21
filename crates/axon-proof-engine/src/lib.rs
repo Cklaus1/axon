@@ -7,6 +7,7 @@ pub mod ecosystem_verifier;
 pub mod extract;
 pub mod frontier_hunter;
 pub mod oracle_analysis;
+pub mod oracle_bv_fp;
 pub mod oracle_cas;
 pub mod oracle_falsify;
 pub mod oracle_number;
@@ -49,6 +50,11 @@ pub use frontier_hunter::{
     ExtremalConstantDiscovery, FrontierHuntReceipt, GracefulTreeDiscovery,
 };
 pub use oracle_analysis::{eval_interval, prove_interval_inequality, AnalysisProofResult, Interval};
+pub use oracle_bv_fp::{
+    audit_bv_obligation, audit_fp_obligation, eval_bv_expr, eval_bv_pred, parse_exact_rat,
+    run_bv_fp_batch_json, BvAuditResult, BvExpr, BvFpBatchInput, BvFpBatchReceipt, BvObligation,
+    BvPred, FpAuditResult, FpExpr, FpFormat, FpGoal, FpObligation, FpVarBox,
+};
 pub use oracle_cas::{
     bezout_witness, lll_probe_knapsack_weakness, lll_reduce_exact, prove_poly_ideal,
     prove_poly_ideal_groebner, CofactorProofResult, LllResult,
@@ -1643,7 +1649,7 @@ mod tests {
             rep.total_checks,
             rep.by_subsystem
         );
-        assert_eq!(rep.total_checks, 19);
+        assert_eq!(rep.total_checks, 24);
         assert_eq!(rep.subsystems_covered, 10);
         let expected_subsystems = [
             "loopgate",
@@ -1889,5 +1895,139 @@ mod tests {
         assert!(ok_simp);
         // Root remains untouched (persistent immutable state)
         assert_eq!(sess.get_state(root).unwrap().remaining.len(), 1);
+    }
+
+    #[test]
+    fn wave22_bv_sat_lrat_and_exact_fp_interval_oracles() {
+        // 1. O3b Bitvector-SAT: ring-buffer power-of-2 wraparound `(head + 1) & 15 < 16` (C1 LRAT)
+        let rb_ok = BvObligation {
+            name: "ringbuf_mask_bound".into(),
+            subsystem: "loopgate".into(),
+            source_file: "crates/axon-loopgate-tee/src/tap.rs".into(),
+            source_line: 136,
+            width: 8,
+            vars: vec!["head".into()],
+            hypotheses: vec![],
+            goal: BvPred::Ult {
+                a: BvExpr::And {
+                    a: Box::new(BvExpr::Add {
+                        a: Box::new(BvExpr::Var { name: "head".into() }),
+                        b: Box::new(BvExpr::Const { value: 1 }),
+                    }),
+                    b: Box::new(BvExpr::Const { value: 15 }),
+                },
+                b: BvExpr::Const { value: 16 },
+            },
+            max_nodes: 100_000,
+        };
+        let r_rb = audit_bv_obligation(&rb_ok);
+        assert_eq!(r_rb.status, "PROVED");
+        assert!(r_rb.c1_lrat_verified);
+        assert!(r_rb.cert_digest.is_some());
+
+        // 2. O3b Adversarial FALSE: unguarded align_up(x, 8) overflows u16 for x >= 65529!
+        let align_bug = BvObligation {
+            name: "unguarded_align_bug".into(),
+            subsystem: "axon_os".into(),
+            source_file: "crates/axon-guest-kernel/src/bump.rs".into(),
+            source_line: 40,
+            width: 16,
+            vars: vec!["x".into()],
+            hypotheses: vec![],
+            goal: BvPred::AlignUpNoOverflow {
+                x: BvExpr::Var { name: "x".into() },
+                align_log2: 3,
+            },
+            max_nodes: 100_000,
+        };
+        let r_bug = audit_bv_obligation(&align_bug);
+        assert_eq!(r_bug.status, "FALSIFIED");
+        assert!(r_bug.eval_verified);
+        let cex_x = r_bug.counterexample.as_ref().unwrap()["x"];
+        assert!(cex_x >= 65529, "expected overflow witness >= 65529, got {cex_x}");
+
+        // 3. O5b Exact BigRat IEEE-754 FP16 dequantization error bound:
+        //    |fl_fp16(q * s) - (q * s)| <= 1/1000 for q in [-127, 127], s in [0, 1/64]
+        let dequant_ok = FpObligation {
+            name: "int8_fp16_dequant_err".into(),
+            subsystem: "axon_metal".into(),
+            source_file: "crates/axon-metal/src/smallmodel_infer.rs".into(),
+            source_line: 10,
+            vars: vec![
+                FpVarBox { name: "q".into(), lo: "-127".into(), hi: "127".into() },
+                FpVarBox { name: "s".into(), lo: "0".into(), hi: "1/64".into() },
+            ],
+            goal: FpGoal::AbsErrorBound {
+                exact: FpExpr::Mul {
+                    a: Box::new(FpExpr::Var { name: "q".into() }),
+                    b: Box::new(FpExpr::Var { name: "s".into() }),
+                },
+                approx: FpExpr::Round {
+                    fmt: FpFormat::Fp16,
+                    inner: Box::new(FpExpr::Mul {
+                        a: Box::new(FpExpr::Var { name: "q".into() }),
+                        b: Box::new(FpExpr::Var { name: "s".into() }),
+                    }),
+                },
+                max_err: "1/1000".into(),
+            },
+            max_boxes: 64,
+        };
+        let r_dq = audit_fp_obligation(&dequant_ok);
+        assert_eq!(r_dq.status, "PROVED", "detail={}", r_dq.detail);
+        assert!(r_dq.finite_guaranteed);
+
+        // 4. O5b Adversarial FALSE: FP16 overflow (x + y with x, y in [40000, 50000] > 65504)!
+        let fp16_ovf = FpObligation {
+            name: "fp16_overflow_bug".into(),
+            subsystem: "cere".into(),
+            source_file: "test.rs".into(),
+            source_line: 1,
+            vars: vec![
+                FpVarBox { name: "x".into(), lo: "40000".into(), hi: "50000".into() },
+                FpVarBox { name: "y".into(), lo: "40000".into(), hi: "50000".into() },
+            ],
+            goal: FpGoal::FiniteNoNan {
+                expr: FpExpr::Add {
+                    a: Box::new(FpExpr::Var { name: "x".into() }),
+                    b: Box::new(FpExpr::Var { name: "y".into() }),
+                },
+                fmt: FpFormat::Fp16,
+            },
+            max_boxes: 16,
+        };
+        let r_ovf = audit_fp_obligation(&fp16_ovf);
+        assert_eq!(r_ovf.status, "FALSIFIED");
+        assert!(!r_ovf.finite_guaranteed);
+
+        // 5. O5b Adversarial FALSE: unguarded rsqrt(x + 0) at x = 0 triggers NaN!
+        let rsqrt_nan = FpObligation {
+            name: "rsqrt_zero_nan".into(),
+            subsystem: "axon_metal".into(),
+            source_file: "test.rs".into(),
+            source_line: 2,
+            vars: vec![FpVarBox { name: "x".into(), lo: "0".into(), hi: "4".into() }],
+            goal: FpGoal::FiniteNoNan {
+                expr: FpExpr::RsqrtEps {
+                    arg: Box::new(FpExpr::Var { name: "x".into() }),
+                    eps: "0".into(),
+                },
+                fmt: FpFormat::Fp32,
+            },
+            max_boxes: 16,
+        };
+        assert_eq!(audit_fp_obligation(&rsqrt_nan).status, "FALSIFIED");
+
+        // 6. Batch JSON CLI entrypoint round-trip
+        let batch_json = serde_json::to_string(&BvFpBatchInput {
+            bv: vec![rb_ok, align_bug],
+            fp: vec![dequant_ok, fp16_ovf],
+        })
+        .unwrap();
+        let batch_rep = run_bv_fp_batch_json(&batch_json).unwrap();
+        assert_eq!(batch_rep.total, 4);
+        assert_eq!(batch_rep.proved, 2);
+        assert_eq!(batch_rep.falsified, 2);
+        assert_eq!(batch_rep.wrong_acc, 0);
     }
 }

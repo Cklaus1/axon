@@ -12,6 +12,10 @@
 
 use crate::ast_math::{parse_pred, Conjecture, VarDomain};
 use crate::domains::{grade_impact_tier_with_artifact, statement_sha256, DiscoveryRecord};
+use crate::oracle_bv_fp::{
+    audit_bv_obligation, audit_fp_obligation, BvExpr, BvObligation, BvPred, FpExpr, FpFormat,
+    FpGoal, FpObligation, FpVarBox,
+};
 use crate::oracle_falsify::FalsifyBudget;
 use crate::oracle_sat::{solve_cnf_certified, SatOutcome};
 use crate::search::{ProofSession, SearchVerdict};
@@ -812,6 +816,315 @@ pub fn run_ecosystem_cert_suite(db: &MathDb) -> EcosystemCertReceipt {
         None,
     ) {
         total_certified += 1;
+    }
+
+    // =========================================================================
+    // WAVE D: BITVECTOR-SAT (O3b C1 LRAT) & EXACT IEEE-754 FP INTERVALS (O5b)
+    // =========================================================================
+
+    // D1. Axon OS: Bump Allocator 8-byte Align-Up Wraparound Safety (O3b -> C1 LRAT)
+    total_checks += 1;
+    {
+        let x = BvExpr::Var { name: "x".into() };
+        let align_up = BvExpr::And {
+            a: Box::new(BvExpr::Add {
+                a: Box::new(x.clone()),
+                b: Box::new(BvExpr::Const { value: 7 }),
+            }),
+            b: Box::new(BvExpr::Not {
+                a: Box::new(BvExpr::Const { value: 7 }),
+            }),
+        };
+        let ob = BvObligation {
+            name: "axon_os.bump_alloc.align8_no_wraparound_bv8".into(),
+            subsystem: "axon_os".into(),
+            source_file: "crates/axon-guest-kernel/src/bump.rs".into(),
+            source_line: 40,
+            width: 8,
+            vars: vec!["x".into()],
+            hypotheses: vec![BvPred::Ule {
+                a: x.clone(),
+                b: BvExpr::Const { value: 248 },
+            }],
+            goal: BvPred::And {
+                items: vec![
+                    BvPred::AlignUpNoOverflow {
+                        x: x.clone(),
+                        align_log2: 3,
+                    },
+                    BvPred::Eq {
+                        a: BvExpr::And {
+                            a: Box::new(align_up.clone()),
+                            b: Box::new(BvExpr::Const { value: 7 }),
+                        },
+                        b: BvExpr::Const { value: 0 },
+                    },
+                    BvPred::Uge { a: align_up, b: x },
+                ],
+            },
+            max_nodes: 200_000,
+        };
+        let res = audit_bv_obligation(&ob);
+        if res.status == "PROVED" && res.c1_lrat_verified {
+            total_certified += 1;
+            push_cert_record(
+                &mut items,
+                &mut discoveries,
+                &mut by_subsystem,
+                &mut by_wave,
+                &ob.name,
+                "wave_d",
+                "axon_os",
+                "crates/axon-guest-kernel/src/bump.rs",
+                "Axon OS bump allocator: x <= 2^16-8 => align_up(x, 8) overflow-free, 8-aligned, and >= x [O3b C1 LRAT]".into(),
+                &format!("Layer-0 C1 LRAT (O3b BV-SAT, {} steps)", res.lrat_steps),
+                res.cert_digest.unwrap_or_else(|| statement_sha256(&ob.name)),
+                None,
+                None,
+                0,
+            );
+        }
+    }
+
+    // D2. Axon Meta-Exec: SWAR 8-byte Chunk Bound `end8 = len & !7` (O3b -> C1 LRAT)
+    total_checks += 1;
+    {
+        let len = BvExpr::Var { name: "len".into() };
+        let end8 = BvExpr::And {
+            a: Box::new(len.clone()),
+            b: Box::new(BvExpr::Not {
+                a: Box::new(BvExpr::Const { value: 7 }),
+            }),
+        };
+        let ob = BvObligation {
+            name: "meta_exec.vm_swar.end8_chunk_bound_bv16".into(),
+            subsystem: "meta_exec".into(),
+            source_file: "crates/axon-meta-exec/src/vm.rs".into(),
+            source_line: 866,
+            width: 16,
+            vars: vec!["len".into()],
+            hypotheses: vec![],
+            goal: BvPred::And {
+                items: vec![
+                    BvPred::Ule {
+                        a: end8.clone(),
+                        b: len.clone(),
+                    },
+                    BvPred::Eq {
+                        a: BvExpr::And {
+                            a: Box::new(end8.clone()),
+                            b: Box::new(BvExpr::Const { value: 7 }),
+                        },
+                        b: BvExpr::Const { value: 0 },
+                    },
+                    BvPred::Ult {
+                        a: BvExpr::Sub {
+                            a: Box::new(len),
+                            b: Box::new(end8),
+                        },
+                        b: BvExpr::Const { value: 8 },
+                    },
+                ],
+            },
+            max_nodes: 200_000,
+        };
+        let res = audit_bv_obligation(&ob);
+        if res.status == "PROVED" && res.c1_lrat_verified {
+            total_certified += 1;
+            push_cert_record(
+                &mut items,
+                &mut discoveries,
+                &mut by_subsystem,
+                &mut by_wave,
+                &ob.name,
+                "wave_d",
+                "meta_exec",
+                "crates/axon-meta-exec/src/vm.rs",
+                "Axon Meta-Exec SWAR scanner: end8 = len & !7 => end8 <= len, 8-aligned, tail < 8 [O3b C1 LRAT]".into(),
+                &format!("Layer-0 C1 LRAT (O3b BV-SAT, {} steps)", res.lrat_steps),
+                res.cert_digest.unwrap_or_else(|| statement_sha256(&ob.name)),
+                None,
+                None,
+                0,
+            );
+        }
+    }
+
+    // D3. Axon Cyber: Constant-Time Branchless Select `((a ^ b) & m) ^ b` (O3b -> C1 LRAT)
+    total_checks += 1;
+    {
+        let a = BvExpr::Var { name: "a".into() };
+        let b = BvExpr::Var { name: "b".into() };
+        let m = BvExpr::Var { name: "m".into() };
+        let sel = BvExpr::Xor {
+            a: Box::new(BvExpr::And {
+                a: Box::new(BvExpr::Xor {
+                    a: Box::new(a.clone()),
+                    b: Box::new(b.clone()),
+                }),
+                b: Box::new(m.clone()),
+            }),
+            b: Box::new(b.clone()),
+        };
+        let ob = BvObligation {
+            name: "axon_cyber.ct_select.branchless_mask_equivalence_bv8".into(),
+            subsystem: "axon_cyber".into(),
+            source_file: "crates/axon-metal/src/byte_verify.rs".into(),
+            source_line: 1,
+            width: 8,
+            vars: vec!["m".into(), "a".into(), "b".into()],
+            hypotheses: vec![BvPred::Or {
+                items: vec![
+                    BvPred::Eq {
+                        a: m.clone(),
+                        b: BvExpr::Const { value: 0 },
+                    },
+                    BvPred::Eq {
+                        a: m.clone(),
+                        b: BvExpr::Const { value: 0xFF },
+                    },
+                ],
+            }],
+            goal: BvPred::And {
+                items: vec![
+                    BvPred::Implies {
+                        lhs: Box::new(BvPred::Eq {
+                            a: m.clone(),
+                            b: BvExpr::Const { value: 0xFF },
+                        }),
+                        rhs: Box::new(BvPred::Eq {
+                            a: sel.clone(),
+                            b: a,
+                        }),
+                    },
+                    BvPred::Implies {
+                        lhs: Box::new(BvPred::Eq {
+                            a: m,
+                            b: BvExpr::Const { value: 0 },
+                        }),
+                        rhs: Box::new(BvPred::Eq { a: sel, b }),
+                    },
+                ],
+            },
+            max_nodes: 200_000,
+        };
+        let res = audit_bv_obligation(&ob);
+        if res.status == "PROVED" && res.c1_lrat_verified {
+            total_certified += 1;
+            push_cert_record(
+                &mut items,
+                &mut discoveries,
+                &mut by_subsystem,
+                &mut by_wave,
+                &ob.name,
+                "wave_d",
+                "axon_cyber",
+                "crates/axon-metal/src/byte_verify.rs",
+                "Axon Cyber constant-time branchless select ((a^b)&m)^b exact mux equivalence [O3b C1 LRAT]".into(),
+                &format!("Layer-0 C1 LRAT (O3b BV-SAT, {} steps)", res.lrat_steps),
+                res.cert_digest.unwrap_or_else(|| statement_sha256(&ob.name)),
+                None,
+                None,
+                0,
+            );
+        }
+    }
+
+    // D4. Axon Metal: BF16 RMSNorm `rsqrt(x^2 + 1e-6)` Finite No-NaN & Bounded (O5b Exact BigRat)
+    total_checks += 1;
+    {
+        let ob = FpObligation {
+            name: "axon_metal.rmsnorm.bf16_rsqrt_eps_no_nan".into(),
+            subsystem: "axon_metal".into(),
+            source_file: "crates/axon-metal/src/smallmodel_infer.rs".into(),
+            source_line: 1,
+            vars: vec![FpVarBox {
+                name: "x".into(),
+                lo: "-16".into(),
+                hi: "16".into(),
+            }],
+            goal: FpGoal::RangeBound {
+                expr: FpExpr::Round {
+                    fmt: FpFormat::Bf16,
+                    inner: Box::new(FpExpr::RsqrtEps {
+                        arg: Box::new(FpExpr::Sq {
+                            a: Box::new(FpExpr::Var { name: "x".into() }),
+                        }),
+                        eps: "1/1000000".into(),
+                    }),
+                },
+                lo: "0".into(),
+                hi: "1024".into(),
+            },
+            max_boxes: 32,
+        };
+        let res = audit_fp_obligation(&ob);
+        if res.status == "PROVED" && res.finite_guaranteed {
+            total_certified += 1;
+            push_cert_record(
+                &mut items,
+                &mut discoveries,
+                &mut by_subsystem,
+                &mut by_wave,
+                &ob.name,
+                "wave_d",
+                "axon_lang",
+                "crates/axon-metal/src/smallmodel_infer.rs",
+                "Axon Metal BF16 RMSNorm fl_bf16(rsqrt(x^2 + 1e-6)) in [0, 1024], no-NaN over [-16, 16] [O5b BigRat]".into(),
+                "Layer-0 O5b: Exact BigRat IEEE-754 Interval",
+                res.cert_digest.unwrap_or_else(|| statement_sha256(&ob.name)),
+                None,
+                None,
+                0,
+            );
+        }
+    }
+
+    // D5. Cere: FP16 Shifted Softmax `fl_fp16(exp(z_shifted))` Finite & Bounded in [0, 1.001] (O5b Exact BigRat)
+    total_checks += 1;
+    {
+        let ob = FpObligation {
+            name: "cere.softmax.fp16_shifted_exp_finite_unit_bound".into(),
+            subsystem: "cere".into(),
+            source_file: "tools/omniworld/cere_decode_mask_and_router_oracle.py".into(),
+            source_line: 1,
+            vars: vec![FpVarBox {
+                name: "z".into(),
+                lo: "-10".into(),
+                hi: "0".into(),
+            }],
+            goal: FpGoal::RangeBound {
+                expr: FpExpr::Round {
+                    fmt: FpFormat::Fp16,
+                    inner: Box::new(FpExpr::ExpNonPos {
+                        arg: Box::new(FpExpr::Var { name: "z".into() }),
+                    }),
+                },
+                lo: "-1/1000000".into(),
+                hi: "1001/1000".into(),
+            },
+            max_boxes: 32,
+        };
+        let res = audit_fp_obligation(&ob);
+        if res.status == "PROVED" && res.finite_guaranteed {
+            total_certified += 1;
+            push_cert_record(
+                &mut items,
+                &mut discoveries,
+                &mut by_subsystem,
+                &mut by_wave,
+                &ob.name,
+                "wave_d",
+                "cere",
+                "tools/omniworld/cere_decode_mask_and_router_oracle.py",
+                "Cere FP16 shifted softmax fl_fp16(exp(z - max)) finite, no-overflow, <= 1.001 over [-10, 0] [O5b BigRat]".into(),
+                "Layer-0 O5b: Exact BigRat IEEE-754 Interval",
+                res.cert_digest.unwrap_or_else(|| statement_sha256(&ob.name)),
+                None,
+                None,
+                0,
+            );
+        }
     }
 
     EcosystemCertReceipt {

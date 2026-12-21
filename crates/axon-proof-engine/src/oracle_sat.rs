@@ -110,7 +110,20 @@ impl Solver {
             }
         }
 
-        // Choose first unassigned variable
+        // If every clause is already satisfied, assign remaining don't-care vars to false and return SAT.
+        let all_sat = self.clauses.iter().all(|(_, cl)| {
+            cl.iter()
+                .any(|&l| matches!(assigned.get(&l.abs()), Some(&v) if (l > 0) == v))
+        });
+        if all_sat {
+            for &v in vars {
+                assigned.entry(v).or_insert(false);
+            }
+            return Ok(assigned);
+        }
+
+        // Branch on the first unassigned variable in `vars` order (keeps primary input variables
+        // ahead of Tseitin gate variables so unit propagation determines all internal gates!).
         let Some(&branch_var) = vars.iter().find(|v| !assigned.contains_key(v)) else {
             return Ok(assigned);
         };
