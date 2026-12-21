@@ -19,6 +19,7 @@ import io
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -123,6 +124,7 @@ def handle_engine_status() -> tuple[int, dict[str, Any]]:
                 "POST /v1/cereworld/axongfx/stream_frame",
                 "POST /v1/cereworld/sensory/render",
                 "GET /v1/cereworld/cerebuild/manifest",
+                "GET /v1/cereworld/cerebuild/asset",
                 "POST /v1/cereworld/cerebuild/forge",
                 "GET /v1/cereworld/audio/manifest",
                 "GET /v1/cereworld/audio/clip",
@@ -311,15 +313,86 @@ def handle_sensory_render(body: dict[str, Any], media_dir: Path | None = None) -
     return 200, res
 
 
+class _AxonGfxDaemon:
+    """Thread-safe persistent Blackwell Vulkan `axon_gfx_bridge --daemon` worker (<35ms/frame)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen[str] | None = None
+        self._scratch = Path(tempfile.gettempdir()) / "axongfx_daemon_frame"
+        self._scratch.mkdir(parents=True, exist_ok=True)
+
+    def _bridge_bin(self) -> Path | None:
+        for cand in (REPO_ROOT / "target" / "release" / "axon_gfx_bridge", REPO_ROOT / "target" / "debug" / "axon_gfx_bridge"):
+            if cand.is_file():
+                return cand
+        return None
+
+    def _ensure_proc(self) -> subprocess.Popen[str] | None:
+        if self._proc is not None and self._proc.poll() is None:
+            return self._proc
+        bin_p = self._bridge_bin()
+        if bin_p is None:
+            return None
+        self._proc = subprocess.Popen(
+            [str(bin_p), "--daemon"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+        )
+        return self._proc
+
+    def render_frame(
+        self,
+        style: str,
+        width: int,
+        height: int,
+        cam_pos: tuple[float, float, float],
+        yaw: float,
+        pitch: float,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float] | None:
+        with self._lock:
+            proc = self._ensure_proc()
+            if proc is None or proc.stdin is None or proc.stdout is None:
+                return None
+            cmd = f"{style} {width} {height} {cam_pos[0]:.3f} {cam_pos[1]:.3f} {cam_pos[2]:.3f} {yaw:.4f} {pitch:.4f} {self._scratch}\n"
+            try:
+                proc.stdin.write(cmd)
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                if not line:
+                    self._proc = None
+                    return None
+                meta = json.loads(line)
+                if not meta.get("ok"):
+                    return None
+                albedo = np.frombuffer((self._scratch / "albedo.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)[:, :, :3]
+                depth_m = np.frombuffer((self._scratch / "depth_motion.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)
+                mat_id = np.frombuffer((self._scratch / "material_id.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)
+                return albedo, depth_m, mat_id, float(meta.get("elapsed_ms") or 0.0)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                self._proc = None
+                return None
+
+
+_AXON_DAEMON = _AxonGfxDaemon()
+
+
 def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = None) -> tuple[int, dict[str, Any]]:
-    """Interactive Blackwell Vulkan AxonGFX + Sensory Engine v4 live viewport frame (bypasses Three.js)."""
+    """Interactive persistent-daemon Blackwell Vulkan AxonGFX + Sensory Engine v4 live viewport frame (bypasses Three.js)."""
     t0 = time.perf_counter()
     wid = _safe_id(body.get("world_id"), "aethergate_frontier")
     lens = sensory.get_style_lens(body.get("style_lens") or "photoreal_cinema")
     try:
         width = max(160, min(768, int(body.get("width") if body.get("width") is not None else 480)))
         height = max(90, min(512, int(body.get("height") if body.get("height") is not None else 270)))
-        cam_pos = _to_vec3(body.get("camera_pos"), (0.0, 2.2, 8.0))
+        cam_pos = _to_vec3(body.get("camera_pos"), (1.8, 5.0, 12.8))
         cam_yaw = float(body.get("camera_yaw") if body.get("camera_yaw") is not None else 0.0)
         cam_pitch = float(body.get("camera_pitch") if body.get("camera_pitch") is not None else 0.0)
     except (TypeError, ValueError) as exc:
@@ -329,6 +402,55 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
     out_dir.mkdir(parents=True, exist_ok=True)
     out_img = out_dir / f"stream_axongfx_{wid}.jpg"
     bridge_style = WORLD_BRIDGE_STYLE.get(wid, "cyber")
+    splat_file = MEDIA_DIR / f"vista_3dgs_{wid}.splat"
+
+    daemon_res = _AXON_DAEMON.render_frame(bridge_style, width, height, cam_pos, cam_yaw, cam_pitch)
+    if daemon_res is not None:
+        raw_rgb, depth_m, mat_id, vulkan_ms = daemon_res
+        opt_rgb, opt_meta = e2e_bridge.apply_cinematic_optics_pass(
+            raw_rgb,
+            raw_rgb=raw_rgb,
+            depth_motion_rgba=depth_m,
+            material_id_rgba=mat_id,
+            lens_id=lens["id"],
+            focus_depth=0.35,
+        )
+        sg = sensory_v4.SensoryInferenceGuard().evaluate(raw_rgb, opt_rgb, material_id_rgba=mat_id, world_id=wid)
+        out_pil = Image.fromarray(opt_rgb)
+        out_pil.save(out_img, format="JPEG", quality=86)
+        return 200, {
+            "schema": SCHEMA,
+            "ok": True,
+            "renderer": "axongfx_vulkan_daemon_sensory_v4",
+            "persistent_daemon": True,
+            "threejs_bypassed": True,
+            "world_id": wid,
+            "bridge_style": bridge_style,
+            "style_lens": lens["id"],
+            "style_name": lens["name"],
+            "camera_pos": list(cam_pos),
+            "camera_yaw": round(cam_yaw, 4),
+            "camera_pitch": round(cam_pitch, 4),
+            "width": width,
+            "height": height,
+            "native_features": {
+                "gbuffer_4target": True,
+                "tile_3dgs_splat_ready": splat_file.is_file(),
+                "splat_vista_file": splat_file.name if splat_file.is_file() else None,
+                "shallow_water_depth": True,
+                "substrate_brdf_pom": True,
+                "sensory_v4_optics": True,
+            },
+            "vulkan_ms": round(vulkan_ms, 2),
+            "optics_ms": opt_meta.get("elapsed_ms"),
+            "edge_corr": sg.get("edge_corr"),
+            "guard_verdict": sg.get("verdict"),
+            "render_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+            "data_url": _encode_jpeg_data_url(out_pil, quality=84),
+            "viewer_url": f"/v1/media/viewer?img={out_img.name}",
+        }
+
+    # Subprocess fallback if daemon binary unavailable
     res = e2e_bridge.run_e2e_cerebuild_axongfx_sensory(
         style=bridge_style,
         lens_id=lens["id"],
@@ -339,11 +461,13 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
     if not res.get("ok") or not out_img.is_file():
         return 500, {"ok": False, "error": res.get("error", "axongfx_stream_failed")}
     sg = res.get("sensory_guard") or {}
-    splat_file = MEDIA_DIR / f"vista_3dgs_{wid}.splat"
+    with Image.open(out_img) as out_pil:
+        data_url = _encode_jpeg_data_url(out_pil, quality=84)
     return 200, {
         "schema": SCHEMA,
         "ok": True,
         "renderer": "axongfx_vulkan_sensory_v4",
+        "persistent_daemon": False,
         "threejs_bypassed": True,
         "world_id": wid,
         "bridge_style": bridge_style,
@@ -365,19 +489,21 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
         "edge_corr": sg.get("edge_corr"),
         "guard_verdict": sg.get("verdict"),
         "render_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-        "data_url": _encode_jpeg_data_url(Image.open(out_img), quality=84),
+        "data_url": data_url,
         "viewer_url": f"/v1/media/viewer?img={out_img.name}",
     }
 
 
 def handle_cerebuild_manifest(world_id: str | None = None) -> tuple[int, dict[str, Any]]:
-    """Return live CereBuild baked rig manifest, BVH mocap bank, KTX2 textures, and 3DGS .splat vistas."""
+    """Return live CereBuild baked rig manifest, 35-clip BVH mocap bank, KTX2 textures, modular kits & 3DGS .splat vistas."""
     wid = _safe_id(world_id, "aethergate_frontier")
     rigs_m = _read_json_safe(TELEM_DIR / "cerebuild_live_rig_manifest.json") or {}
     bvh_files = sorted(p.name for p in MEDIA_DIR.rglob("*.bvh")) if MEDIA_DIR.is_dir() else []
-    ktx2_files = sorted(p.name for p in MEDIA_DIR.glob("*.ktx2")) if MEDIA_DIR.is_dir() else []
+    ktx2_files = sorted(p.name for p in MEDIA_DIR.rglob("*.ktx2")) if MEDIA_DIR.is_dir() else []
     splat_files = sorted(p.name for p in MEDIA_DIR.glob("vista_3dgs_*.splat")) if MEDIA_DIR.is_dir() else []
+    kit_files = sorted(p.name for p in (MEDIA_DIR / "cerebuild_modular_kits").glob("*.glb")) if (MEDIA_DIR / "cerebuild_modular_kits").is_dir() else []
     world_splat = f"vista_3dgs_{wid}.splat"
+    world_bvhs = [f for f in bvh_files if f.startswith(f"{wid}_")]
     return 200, {
         "schema": SCHEMA,
         "ok": True,
@@ -385,13 +511,45 @@ def handle_cerebuild_manifest(world_id: str | None = None) -> tuple[int, dict[st
         "baked_rig_count": rigs_m.get("baked_count", 0),
         "bvh_mocap_source": rigs_m.get("bvh_mocap_source"),
         "rigged_assets": rigs_m.get("assets", []),
-        "bvh_bank": bvh_files[:32],
-        "ktx2_textures": ktx2_files[:64],
+        "bvh_bank_count": len(bvh_files),
+        "bvh_bank": bvh_files[:64],
+        "world_bvh_actions": [{"file": f, "url": f"/v1/cereworld/cerebuild/asset?kind=bvh&name={f}"} for f in world_bvhs],
+        "ktx2_count": len(ktx2_files),
+        "ktx2_textures": [{"file": f, "url": f"/v1/cereworld/cerebuild/asset?kind=ktx2&name={f}"} for f in ktx2_files[:64]],
+        "modular_kits_count": len(kit_files),
+        "modular_kits": [{"file": f, "url": f"/v1/cereworld/cerebuild/asset?kind=kit&name={f}"} for f in kit_files],
         "splat_vistas": splat_files,
         "world_splat_url": f"/v1/media/files/{world_splat}" if (MEDIA_DIR / world_splat).is_file() else None,
         "wardrobe_catalog": sorted(char_forge.WARDROBE_CATALOG.keys()),
         "monster_archetypes": sorted(char_forge.MONSTER_SPECS.keys()),
     }
+
+
+def handle_cerebuild_asset(kind: str, name: str) -> tuple[int, str, bytes]:
+    """Safely serve verified KTX2 textures, BVH mocap clips, or modular kit GLBs with strict traversal checks."""
+    k = str(kind or "").strip().lower()
+    fn = str(name or "").strip()
+    if k not in ("ktx2", "bvh", "kit") or not fn or not _SAFE_CLIP_RE.match(fn) or ".." in fn or "/" in fn or "\\" in fn:
+        return 400, "application/json", b'{"ok":false,"error":"invalid_asset_params"}'
+    if k == "ktx2":
+        roots = [MEDIA_DIR / "compressed" / "ktx2"]
+        ctype = "image/ktx2"
+    elif k == "bvh":
+        roots = [MEDIA_DIR / "mocap_bank" / "actions", MEDIA_DIR / "mocap_bank" / "beat_bvh"]
+        ctype = "text/plain; charset=utf-8"
+    else:
+        roots = [MEDIA_DIR / "cerebuild_modular_kits"]
+        ctype = "model/gltf-binary"
+    for root in roots:
+        base = root.resolve()
+        target = (base / fn).resolve()
+        try:
+            target.relative_to(base)
+        except ValueError:
+            continue
+        if target.is_file():
+            return 200, ctype, target.read_bytes()
+    return 404, "application/json", b'{"ok":false,"error":"asset_not_found"}'
 
 
 def handle_cerebuild_forge(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -625,11 +783,13 @@ def run_self_test() -> dict[str, Any]:
         )
         assert sf_code == 200 and sf_pay["ok"] is True and sf_pay["threejs_bypassed"] is True and sf_pay.get("data_url", "").startswith("data:image/jpeg;base64,"), sf_pay
 
-        # Test CereBuild manifest + on-demand Character Forge
+        # Test CereBuild manifest + on-demand Character Forge + KTX2/BVH asset serving & traversal guard
         cm_code, cm_pay = handle_cerebuild_manifest("aethergate_frontier")
-        assert cm_code == 200 and cm_pay["ok"] is True and cm_pay["baked_rig_count"] >= 1, cm_pay
+        assert cm_code == 200 and cm_pay["ok"] is True and cm_pay["baked_rig_count"] >= 1 and cm_pay["ktx2_count"] >= 1 and cm_pay["bvh_bank_count"] >= 32, cm_pay
         cf_code, cf_pay = handle_cerebuild_forge({"char_id": "test_guard", "archetype": "humanoid_full", "wardrobe": "guild_tunic"})
         assert cf_code == 200 and cf_pay["ok"] is True and "forged" in cf_pay, cf_pay
+        bad_asset_code, _, _ = handle_cerebuild_asset("ktx2", "../etc/passwd")
+        assert bad_asset_code == 400
 
         # Test Audio manifest + strict traversal guard on clip endpoint
         am_code, am_pay = handle_audio_manifest("neon_harbor")

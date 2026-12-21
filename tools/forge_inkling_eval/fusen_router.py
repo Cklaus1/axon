@@ -11166,6 +11166,17 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"cerebuild/manifest: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/cerebuild/asset" or self.path.startswith("/v1/cereworld/cerebuild/asset?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _kind = _qs.get("kind", [""])[0]
+                    _name = _qs.get("name", [""])[0]
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_cerebuild_asset  # type: ignore[import-not-found]
+                    _code, _ctype, _blob = handle_cerebuild_asset(_kind, _name)
+                    self._send(_code, _ctype, _blob)
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"cerebuild/asset: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/cereworld/audio/manifest" or self.path.startswith("/v1/cereworld/audio/manifest?"):
                 try:
                     _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)

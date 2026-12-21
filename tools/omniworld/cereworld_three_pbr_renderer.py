@@ -7822,8 +7822,12 @@ function _makeQuestBadgeSprite(symbol, bgHex, label){
   sp.scale.set(1.24, 0.46, 1);
   return sp;
 }
-window.speakNpcVoice = async function(text, voiceId){
+window.speakNpcVoice = async function(text, voiceId, figureId){
   try {
+    if (window.__cereAdaptiveMusic && typeof window.__cereAdaptiveMusic.playActedLead === 'function') {
+      const acted = await window.__cereAdaptiveMusic.playActedLead(figureId || voiceId || '', String(text || '').slice(0, 260));
+      if (acted && acted.ok) return;
+    }
     const r = await fetch('/v1/mel/tts', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: String(text || '').slice(0, 260), voice: String(voiceId || 'af_heart') }),
@@ -7850,6 +7854,7 @@ window.openLivingNpcDialogue = function(npc){
   const rl = document.getElementById('dpRole'); if (rl) rl.textContent = (npc.role || 'NPC').toUpperCase() + ' · Lv ' + (npc.level || 1) + ' · Voice: ' + (npc.kokoro_voice || 'af_heart');
   const ln = document.getElementById('dpLine'); if (ln) ln.textContent = (npc.greeting || '') + (npc.quest_hook ? (' — Quest: ' + npc.quest_hook) : '');
   card.classList.add('open');
+  window.speakNpcVoice(npc.greeting || npc.quest_hook || '', npc.kokoro_voice || 'af_heart', npc.figure_id || npc.npc_id || npc.name);
   window.fireCreatorRuleEvent('on_interact_npc', { npc_id: npc.npc_id, name: npc.name, role: npc.role });
 };
 window.spawnLivingNpc3D = function(npc, optPos){
@@ -8957,9 +8962,27 @@ function animate(now){
     camera.lookAt(ex + Math.sin(rotY) * lookAhead, ey + 1.4, ez + Math.cos(rotY) * lookAhead);
   }
 
-  // Update MultiZone system
+  // Update MultiZone system + A2 Gameplay Auto-Triggers (Acoustic Zone Reverb & TangoFlux Footstep Foley)
   if (window.__cereMultiZone && window.__cereMultiZone.update) {
     window.__cereMultiZone.update(dt, tSec, playerX, playerZ);
+  }
+  if (window.__cereAdaptiveMusic) {
+    try {
+      const _spd = Math.hypot(playerX - (window._lastAutoAudioX ?? playerX), playerZ - (window._lastAutoAudioZ ?? playerZ)) / Math.max(0.016, dt || 0.016);
+      window._lastAutoAudioX = playerX;
+      window._lastAutoAudioZ = playerZ;
+      if (_spd > 0.65 && (tSec - (window._lastAutoStepT || 0)) > 0.42) {
+        window._lastAutoStepT = tSec;
+        const _surfBank = (_initWorldId === 'sunset_speedway') ? 'engine_v10_rev' : ((_initWorldId === 'neon_harbor') ? 'footstep_wet_asphalt' : ((_initWorldId === 'sunken_catacombs') ? 'footstep_flagstone' : ((_initWorldId === 'zen_sanctuary') ? 'footstep_moss_gravel' : 'footstep_cobblestone')));
+        window.__cereAdaptiveMusic.playSurfaceFoley(_surfBank, [playerX, playerY, playerZ]);
+      }
+      const _nextAcZone = (window.__cereSeamlessInteriors && window.__cereSeamlessInteriors.inside) ? 'interior' : ((Math.abs(playerX) > 45 && Math.abs(playerZ) > 45) ? 'alley' : 'open');
+      if (_nextAcZone !== window._lastAutoAcZone && (tSec - (window._lastAutoAcT || 0)) > 1.2) {
+        window._lastAutoAcZone = _nextAcZone;
+        window._lastAutoAcT = tSec;
+        window.__cereAdaptiveMusic.setAcousticZone(_nextAcZone);
+      }
+    } catch (_) {}
   }
 
   if (!window.__cereAxonGfxBypassThreeJs) {
@@ -9925,7 +9948,7 @@ window.__cereAxonGfxViewport = (() => {
     overlay.style.display = 'flex';
     const first = await renderOnce(lensId);
     if (timer) clearInterval(timer);
-    timer = setInterval(() => { if (active) renderOnce(lensId); }, 450);
+    timer = setInterval(() => { if (active) renderOnce(lensId); }, 80);
     return first;
   };
   const disable = () => {
@@ -14072,7 +14095,120 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       }
       return { ok: true, progress: currentProgress, aqueduct_water_y: Number(waterY.toFixed(2)) };
     };
-    return { applyProgress, getProgress: () => currentProgress };
+    const syncPersonalScars = async (playerId) => {
+      if (!window.__cerePersonalScars) return { ok: false, mounted: 0 };
+      const res = await window.__cerePersonalScars(playerId || 'guest');
+      const scars = (res && res.scars && typeof res.scars === 'object') ? res.scars : {};
+      const keys = Object.keys(scars);
+      if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
+        if (!window._cereScarPropGroup) {
+          window._cereScarPropGroup = new THREE.Group();
+          window._cereScarPropGroup.name = 'personal_world_scars_3d';
+          scene.add(window._cereScarPropGroup);
+        }
+        while (window._cereScarPropGroup.children.length) {
+          window._cereScarPropGroup.remove(window._cereScarPropGroup.children[0]);
+        }
+        // Strictly mount earned before/after personal scar props (ZERO premature Act-I leaks!)
+        keys.forEach((sk, idx) => {
+          const gy = (typeof groundHeightAt === 'function') ? groundHeightAt(-6.0 + idx * 4.5, -8.5) : 0;
+          const pillar = new THREE.Mesh(
+            new THREE.BoxGeometry(0.9, 2.2, 0.22),
+            new THREE.MeshStandardMaterial({ color: 0xd4a34a, roughness: 0.32, metalness: 0.72, emissive: 0x3b2608, emissiveIntensity: 0.45 })
+          );
+          pillar.name = 'scar_prop_' + sk;
+          pillar.position.set(-6.0 + idx * 4.5, gy + 1.1, -8.5);
+          window._cereScarPropGroup.add(pillar);
+        });
+      }
+      return { ok: true, world_id: _CERE_WID, earnedScarKeys: keys, mounted: keys.length };
+    };
+    return { applyProgress, syncPersonalScars, getProgress: () => currentProgress };
+  })();
+
+  // [B4] Per-District Showcase Camera Presets (All 4-8 Zones + Walk-In Interior Threshold per World)
+  window.__cereDistrictCameras = (() => {
+    const DISTRICT_PRESETS = {
+      aethergate_frontier: [
+        { id: 'ironhaven_plaza', label: 'Ironhaven Central Plaza', pos: [-2.2, 5.4], yaw: 0.08, pitch: 0.24, dist: 12.8 },
+        { id: 'aqueduct_arch4', label: 'Nine-Arch Aqueduct & Notch 4', pos: [42.0, -34.0], yaw: 0.62, pitch: 0.18, dist: 14.0 },
+        { id: 'toll_court_interior', label: 'Toll Court Hall (Walk-In)', pos: [14.0, -22.0], yaw: 0.0, pitch: 0.08, dist: 6.5 },
+        { id: 'smithy_quarter', label: 'Forge & Smithy Quarter', pos: [-38.0, -18.0], yaw: -0.45, pitch: 0.20, dist: 11.5 },
+        { id: 'cistern_gallery', label: 'Sub-Aquifer Cistern Gallery', pos: [65.0, -60.0], yaw: 1.15, pitch: 0.16, dist: 12.0 },
+        { id: 'river_market', label: 'Riverfront Timber Market', pos: [-55.0, 28.0], yaw: -0.82, pitch: 0.22, dist: 13.5 },
+        { id: 'upper_sluice_house', label: 'Upper Sluice-House Overlook', pos: [88.0, -82.0], yaw: 1.55, pitch: 0.28, dist: 16.0 },
+        { id: 'frontier_valley_ridge', label: 'Outer Valley Sightline Ridge', pos: [-95.0, -75.0], yaw: 0.95, pitch: 0.30, dist: 24.0 },
+      ],
+      neon_harbor: [
+        { id: 'kuro_ramen_pier', label: 'Kuro Ramen Pier 4', pos: [-2.2, 5.4], yaw: 0.08, pitch: 0.22, dist: 12.0 },
+        { id: 'berth9_cranes', label: 'Berth Nine Shipping Cranes', pos: [48.0, -28.0], yaw: 0.55, pitch: 0.20, dist: 15.0 },
+        { id: 'rain_clinic_interior', label: 'Dr. Sera Rain Clinic (Walk-In)', pos: [-18.0, -14.0], yaw: 0.12, pitch: 0.06, dist: 6.2 },
+        { id: 'megatower_spine', label: 'Neon Megatower Spine', pos: [0.0, -72.0], yaw: 0.0, pitch: 0.32, dist: 18.0 },
+        { id: 'echo9_rooftop', label: 'Echo-9 Relay Rooftop', pos: [62.0, -54.0], yaw: 1.25, pitch: 0.26, dist: 14.0 },
+        { id: 'undercity_bazaar', label: 'Undercity Wet-Alley Market', pos: [-52.0, -40.0], yaw: -0.75, pitch: 0.16, dist: 11.0 },
+        { id: 'precinct9_plaza', label: 'Precinct-9 Enforcer Plaza', pos: [35.0, 42.0], yaw: 2.15, pitch: 0.22, dist: 14.5 },
+        { id: 'orbital_concourse', label: 'Orbital Spire Concourse', pos: [-82.0, -88.0], yaw: 0.85, pitch: 0.34, dist: 22.0 },
+      ],
+      sunken_catacombs: [
+        { id: 'twin_brazier_gate', label: 'Twin Brazier Gate', pos: [-2.2, 5.4], yaw: 0.08, pitch: 0.20, dist: 11.8 },
+        { id: 'ember_cisterns', label: 'Ember Cisterns Viaduct', pos: [36.0, -32.0], yaw: 0.48, pitch: 0.18, dist: 13.0 },
+        { id: 'ossuary_vault_interior', label: 'Bell-Bearer Ossuary (Walk-In)', pos: [-16.0, -28.0], yaw: -0.15, pitch: 0.10, dist: 7.0 },
+        { id: 'cistern_wall3', label: 'Cistern Wall 3 Mortar Seal', pos: [54.0, -56.0], yaw: 1.05, pitch: 0.15, dist: 11.5 },
+        { id: 'basilica_nave', label: 'Sunken Basilica Nave', pos: [-46.0, -52.0], yaw: -0.68, pitch: 0.24, dist: 15.0 },
+        { id: 'torchbearer_cloister', label: 'Torchbearer Cloister', pos: [28.0, 34.0], yaw: 2.35, pitch: 0.18, dist: 12.0 },
+        { id: 'abyssal_bridge', label: 'Abyssal Chasm Bridge', pos: [0.0, -88.0], yaw: 0.0, pitch: 0.28, dist: 16.5 },
+        { id: 'ice_seep_sanctum', label: 'Deep Ice-Seep Sanctum', pos: [-72.0, -76.0], yaw: 0.92, pitch: 0.22, dist: 14.0 },
+      ],
+      founders_campus: [
+        { id: 'founders_quad', label: 'Founders Quad & Glass Pavilion', pos: [-2.2, 5.4], yaw: 0.08, pitch: 0.22, dist: 12.6 },
+        { id: 'clock_tower_walk', label: 'Clock Tower Esplanade', pos: [32.0, -24.0], yaw: 0.52, pitch: 0.26, dist: 14.0 },
+        { id: 'glass_lab_interior', label: 'Waterfront Glass Lab (Walk-In)', pos: [-22.0, -16.0], yaw: -0.18, pitch: 0.08, dist: 6.4 },
+        { id: 'skybridge_atrium', label: 'Skybridge & Marina Canal', pos: [46.0, -48.0], yaw: 0.85, pitch: 0.20, dist: 15.0 },
+        { id: 'demo_amphitheater', label: 'Waterfront Demo Day Stage', pos: [-48.0, 26.0], yaw: -0.95, pitch: 0.24, dist: 16.0 },
+        { id: 'hardware_pier', label: 'Hardware Fabrication Pier', pos: [62.0, 18.0], yaw: 1.75, pitch: 0.20, dist: 14.5 },
+        { id: 'venture_tower_plaza', label: 'Venture Tower Plaza', pos: [-56.0, -54.0], yaw: 0.42, pitch: 0.28, dist: 18.0 },
+        { id: 'coastal_promenade', label: 'Coastal Campus Promenade', pos: [78.0, -72.0], yaw: 1.35, pitch: 0.30, dist: 22.0 },
+      ],
+      sunset_speedway: [
+        { id: 'solaris_gantry', label: 'Solaris Start/Finish Gantry', pos: [0.0, 5.4], yaw: 0.0, pitch: 0.18, dist: 12.5 },
+        { id: 'coastal_viaduct', label: 'Pacific Coastal Viaduct', pos: [52.0, -42.0], yaw: 0.72, pitch: 0.20, dist: 16.0 },
+        { id: 'heritage_garage_interior', label: 'Heritage Paddock Garage (Walk-In)', pos: [-20.0, -12.0], yaw: -0.10, pitch: 0.08, dist: 6.8 },
+        { id: 'pacific_bluff_tunnel', label: 'Pacific Bluff Tunnel', pos: [84.0, -76.0], yaw: 1.15, pitch: 0.16, dist: 15.0 },
+        { id: 'turn3_hairpin', label: 'Turn-3 Coastal Hairpin', pos: [-64.0, -52.0], yaw: -0.82, pitch: 0.22, dist: 15.5 },
+        { id: 'timing_tower', label: 'Solaris Timing Tower', pos: [26.0, 22.0], yaw: 2.10, pitch: 0.24, dist: 14.0 },
+        { id: 'lighthouse_switchback', label: 'Lighthouse Switchback', pos: [-92.0, -88.0], yaw: 0.65, pitch: 0.28, dist: 20.0 },
+        { id: 'grandstand_crest', label: 'Grandstand Circuit Overlook', pos: [95.0, 40.0], yaw: 2.55, pitch: 0.32, dist: 24.0 },
+      ],
+      zen_sanctuary: [
+        { id: 'still_water_pagoda', label: 'Still Water Pond & Pagoda', pos: [-2.2, 5.4], yaw: 0.08, pitch: 0.22, dist: 12.4 },
+        { id: 'vermilion_bridge', label: 'Sixty-Koi Vermilion Bridge', pos: [26.0, -18.0], yaw: 0.45, pitch: 0.18, dist: 11.0 },
+        { id: 'koto_workshop_interior', label: 'Cedar Koto Workshop (Walk-In)', pos: [-18.0, -14.0], yaw: -0.12, pitch: 0.08, dist: 6.2 },
+        { id: 'cloud_bell_belfry', label: 'Cloud Bell Belfry & Waterfall', pos: [44.0, -48.0], yaw: 0.92, pitch: 0.24, dist: 14.0 },
+      ],
+      taste_arena: [
+        { id: 'amphitheater_dais', label: 'Grand Amphitheater Dais', pos: [-2.2, 5.4], yaw: 0.08, pitch: 0.22, dist: 12.6 },
+        { id: 'spice_quay_canal', label: 'Spice Quay Canal Market', pos: [34.0, -24.0], yaw: 0.58, pitch: 0.18, dist: 11.8 },
+        { id: 'master_pantry_interior', label: 'Master Pantry Vault (Walk-In)', pos: [-16.0, -18.0], yaw: -0.14, pitch: 0.08, dist: 6.4 },
+        { id: 'brazier_colosseum_rim', label: 'Ring of Sixteen Braziers Rim', pos: [0.0, -52.0], yaw: 0.0, pitch: 0.30, dist: 18.0 },
+      ],
+      chat_sandbox: [
+        { id: 'lantern_courtyard', label: 'Twilight Lantern Courtyard', pos: [-2.2, 5.4], yaw: 0.08, pitch: 0.22, dist: 12.2 },
+        { id: 'sakura_boardwalk', label: 'Lakeside Sakura Boardwalk', pos: [28.0, -20.0], yaw: 0.52, pitch: 0.18, dist: 11.5 },
+        { id: 'fireside_hearth_interior', label: 'Fireside Hearth Salon (Walk-In)', pos: [-15.0, -14.0], yaw: -0.10, pitch: 0.08, dist: 6.0 },
+        { id: 'whisper_gazebo', label: 'Sakura Whisper Gazebo', pos: [-32.0, -34.0], yaw: 0.78, pitch: 0.24, dist: 13.0 },
+      ],
+    };
+    const list = () => DISTRICT_PRESETS[_CERE_WID] || DISTRICT_PRESETS.aethergate_frontier;
+    const jumpTo = (idOrIdx) => {
+      const arr = list();
+      const hit = typeof idOrIdx === 'number' ? arr[idOrIdx % arr.length] : arr.find((d) => d.id === String(idOrIdx));
+      if (!hit) return { ok: false, error: 'unknown_district' };
+      if (typeof window.__cereTeleportPlayer === 'function') {
+        window.__cereTeleportPlayer(hit.pos[0], hit.pos[1], hit.yaw, hit.pitch, hit.dist);
+      }
+      return { ok: true, world_id: _CERE_WID, district: hit };
+    };
+    return { list, jumpTo, count: () => list().length };
   })();
 
   // [12] Layer-5 Native Mobile Touch Ergonomics (Virtual Twin-Stick, Context Buttons, Auto-Aim/Drift Assist, Thermal/Battery LOD)
@@ -14426,6 +14562,16 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     };
 
     loadManifest();
+    // [A2] Auto-start 4-layer ACE-Step stems on first user gesture
+    if (typeof window !== 'undefined') {
+      const _bootStemsOnce = () => {
+        if (!stemsPlaying) startAdaptiveStems().catch(() => {});
+        window.removeEventListener('pointerdown', _bootStemsOnce);
+        window.removeEventListener('keydown', _bootStemsOnce);
+      };
+      window.addEventListener('pointerdown', _bootStemsOnce, { passive: true });
+      window.addEventListener('keydown', _bootStemsOnce, { passive: true });
+    }
     return {
       loadManifest,
       ensureAudio,
