@@ -1,0 +1,4 @@
+// Axon Vault — Zero-Coupling Human Passwords, Passkeys & Agent Secrets CLI (axon.vault)
+fn main() -> i64 {
+    0
+}

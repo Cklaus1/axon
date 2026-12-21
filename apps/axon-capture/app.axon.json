@@ -1,0 +1,18 @@
+{
+  "schema": "axon.os.app_manifest/1",
+  "id": "axon.capture",
+  "version": "0.1.0",
+  "kind": "wayland_native",
+  "entrypoint": "ui/index.html",
+  "provenance_on_hover": true,
+  "capabilities": [
+    "fs.write",
+    "ui.wayland",
+    "intent.emit"
+  ],
+  "intents": [
+    "axon.capture.region",
+    "axon.capture.record_gpu0",
+    "axon.capture.ocr_vlm"
+  ]
+}

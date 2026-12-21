@@ -1,0 +1,18 @@
+{
+  "schema": "axon.os.app_manifest/1",
+  "id": "axon.vault",
+  "version": "0.1.0",
+  "kind": "wasm_ui",
+  "entrypoint": "ui/index.html",
+  "provenance_on_hover": true,
+  "capabilities": [
+    "kv.local",
+    "ui.wayland",
+    "intent.emit"
+  ],
+  "intents": [
+    "axon.vault.open",
+    "axon.vault.unlock",
+    "axon.vault.passkey_assert"
+  ]
+}
