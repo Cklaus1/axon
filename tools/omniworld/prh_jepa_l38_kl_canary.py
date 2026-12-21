@@ -199,7 +199,8 @@ def heal_1layer_l38_kl_bounded(
     max_kl: float = MAX_MEAN_REV_KL,
     kl_beta: float = 4.0,
     d_inner: int = 128,
-    max_seq_len: int = 256,
+    max_seq_len: int = 128,
+    max_anchor_pairs: int = 8,
     min_free_vram_gib: float = 24.0,
     base_dir: Path = DEFAULT_QWEN4_BASE,
     out_artifact: Path = DEFAULT_OUT_ARTIFACT,
@@ -229,11 +230,12 @@ def heal_1layer_l38_kl_bounded(
     )
 
     # Build >= 50% general-anchor + <= 50% diverse coding corpus (zero eval overlap)
-    diverse_texts, div_meta = load_diverse_healing_corpus(max_samples=len(GENERAL_ANCHOR_TEXTS), seed=42)
+    n_each = max(4, min(len(GENERAL_ANCHOR_TEXTS), int(max_anchor_pairs)))
+    diverse_texts, div_meta = load_diverse_healing_corpus(max_samples=n_each, seed=42)
     if int(div_meta.get("eval_overlap", 0)) != 0:
         raise RuntimeError(f"Eval contamination detected: {div_meta['eval_overlap']}")
-    coding_slice = diverse_texts[: len(GENERAL_ANCHOR_TEXTS)]
-    anchor_list = list(GENERAL_ANCHOR_TEXTS)
+    coding_slice = diverse_texts[:n_each]
+    anchor_list = list(GENERAL_ANCHOR_TEXTS[:n_each])
     mixed_texts: list[str] = []
     for i in range(max(len(anchor_list), len(coding_slice))):
         if i < len(anchor_list):
@@ -268,24 +270,24 @@ def heal_1layer_l38_kl_bounded(
     train_items = _encode_list(mixed_texts)
     unseen_items = _encode_list(list(HELD_OUT_CANARY_PROMPTS))
 
-    # Precompute frozen h entering layer 38 + base final hidden rows + original L38 linear_attn targets
+    # Capture original L38 linear_attn (input, output) via forward hook during single frozen pass
     layer_idx = 38
-    train_h38, train_xb, _ = _precompute_tail_band_cache(model, train_items, layer_idx, dev, compute_loss=False)
-    unseen_h38, _unseen_xb, unseen_base = _precompute_tail_band_cache(model, unseen_items, layer_idx, dev, compute_loss=True)
-
-    # Capture original L38 linear_attn outputs for fast Stage-1 MSE alignment
     l38_mod = model.layers[layer_idx]
     orig_l38_in: list[torch.Tensor] = []
     orig_l38_out: list[torch.Tensor] = []
-    with torch.no_grad():
-        for h0 in train_h38:
-            hd = h0.to(dev)
-            h_norm = l38_mod.input_layernorm(hd)
-            y_ref = l38_mod.linear_attn(h_norm)
-            if isinstance(y_ref, tuple):
-                y_ref = y_ref[0]
-            orig_l38_in.append(h_norm.detach().cpu())
-            orig_l38_out.append(y_ref.detach().cpu())
+
+    def _capture_l38_io(_mod: nn.Module, inp: tuple[Any, ...], out: Any) -> None:
+        xin = inp[0]
+        yout = out[0] if isinstance(out, tuple) else out
+        orig_l38_in.append(xin.detach().cpu())
+        orig_l38_out.append(yout.detach().cpu())
+
+    cap_h = l38_mod.linear_attn.register_forward_hook(_capture_l38_io)
+    try:
+        train_h38, train_xb, _ = _precompute_tail_band_cache(model, train_items, layer_idx, dev, compute_loss=False)
+    finally:
+        cap_h.remove()
+    unseen_h38, _unseen_xb, unseen_base = _precompute_tail_band_cache(model, unseen_items, layer_idx, dev, compute_loss=True)
 
     adapter = build_l38_prh_jepa_adapter(d_model=d_model, d_inner=d_inner, device=str(dev), zero_init_out=False)
     for p in adapter.parameters():
