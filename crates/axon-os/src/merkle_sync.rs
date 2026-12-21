@@ -153,18 +153,20 @@ pub fn save_checkpoint(path: &Path, checkpoint: &SessionCheckpoint, signing_key:
     // Re-sign to ensure integrity; caller-supplied hmac must match recomputed
     let expect = hmac_sha256_hex(signing_key, checkpoint_body(checkpoint).as_bytes());
     if !ct_eq(expect.as_bytes(), checkpoint.hmac_sha256.as_bytes()) { return Err("checkpoint hmac mismatch on save".into()); }
-    let tmp = path.with_extension("tmp");
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
     let encoded = serde_json::to_string(checkpoint).map_err(|e| e.to_string())?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
         let mut f = fs::OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o600)
             .open(&tmp)
             .map_err(|e| e.to_string())?;
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
         f.write_all(encoded.as_bytes()).map_err(|e| e.to_string())?;
         f.sync_all().map_err(|e| e.to_string())?;
     }
@@ -236,7 +238,21 @@ mod tests {
     #[test] fn symlink_and_traversal_rejected() {
         let src = tmp(); fs::write(src.join("a"), b"x").unwrap();
         #[cfg(unix)] { std::os::unix::fs::symlink(src.join("a"), src.join("link")).unwrap(); assert!(compute_encrypted_delta(&src, &BTreeMap::new(), &key()).is_err()); }
-        let _ = compute_encrypted_delta(&src, &BTreeMap::new(), &key());
-        // traversal via crafted delta payload is tested through safe_join indirectly: decrypt path rejects ../ in apply if payload contains it
+        assert!(safe_join(&src, "../escape").is_err());
+        assert!(safe_join(&src, "/etc/passwd").is_err());
+        // Crafted encrypted delta containing a `../` path MUST be rejected on apply.
+        let evil_entries = vec![DeltaFileEntry { rel: "../escape.txt".into(), sha256: sha256_hex(b"bad"), bytes: b"bad".to_vec() }];
+        let (nonce, ciphertext) = encrypt(&key(), &serde_json::to_vec(&evil_entries).unwrap()).unwrap();
+        let evil_delta = EncryptedSyncDelta {
+            schema: SCHEMA.into(),
+            nonce,
+            ciphertext,
+            base_hashes: BTreeMap::new(),
+            target_merkle_root: String::new(),
+            changed_files: vec!["../escape.txt".into()],
+            peer: "evil".into(),
+        };
+        let dst = tmp();
+        assert!(apply_encrypted_delta(&dst, &evil_delta, &key()).is_err());
     }
 }

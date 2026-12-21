@@ -1,7 +1,6 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-2.0
 // Axon Shield CO-RE BPF-LSM Kernel Policy Sensor (Tetragon-Class Synchronous Enforcement)
-// Build target (requires bpftool-generated vmlinux.h + libbpf headers):
-//   clang -O2 -g -target bpf -D__TARGET_ARCH_x86 -c os/shield/ebpf/axon_shield_lsm.bpf.c -o axon_shield_lsm.bpf.o
+// Build with: bash os/shield/ebpf/build_bpf.sh --self-test
 //
 // Enforces synchronously inside the Linux kernel LSM hook path with ring-buffer event emission:
 // 1. lsm/bprm_check_security: blocks fileless memfd_create / /dev/shm execution
@@ -9,9 +8,7 @@
 // 3. lsm/file_open: resolves full VFS path via bpf_d_path and blocks write opens on /etc/shadow & /boot/*
 
 #include "vmlinux.h"
-#include <bpf/bpf_helpers.h>
-#include <bpf/bpf_tracing.h>
-#include <bpf/bpf_core_read.h>
+#include "axon_bpf_minimal.h"
 
 #ifndef EPERM
 #define EPERM 1
@@ -62,10 +59,13 @@ static __always_inline void emit_event_buf(__u32 hook_id, __u32 action, const ch
 }
 
 SEC("lsm/bprm_check_security")
-int BPF_PROG(axon_lsm_bprm_check, struct linux_binprm *bprm) {
+int axon_lsm_bprm_check(unsigned long long *ctx) {
+    struct linux_binprm *bprm = (struct linux_binprm *)ctx[0];
+    if (!bprm)
+        return 0;
     char fname[64] = {};
-    const char *raw = BPF_CORE_READ(bprm, filename);
-    if (!raw)
+    const char *raw = 0;
+    if (AXON_CORE_READ_INTO(&raw, bprm, filename) < 0 || !raw)
         return 0;
     if (bpf_probe_read_kernel_str(fname, sizeof(fname), raw) <= 0)
         return 0;
@@ -77,11 +77,18 @@ int BPF_PROG(axon_lsm_bprm_check, struct linux_binprm *bprm) {
 }
 
 SEC("lsm/ptrace_access_check")
-int BPF_PROG(axon_lsm_ptrace_check, struct task_struct *child, unsigned int mode) {
+int axon_lsm_ptrace_check(unsigned long long *ctx) {
+    struct task_struct *child = (struct task_struct *)ctx[0];
+    if (!child)
+        return 0;
     __u32 caller_uid = (__u32)bpf_get_current_uid_gid();
-    __u32 target_uid = BPF_CORE_READ(child, real_cred, uid.val);
-    (void)mode;
-    if (caller_uid != 0 && caller_uid != target_uid) {
+    const struct cred *rc = 0;
+    if (AXON_CORE_READ_INTO(&rc, child, real_cred) < 0 || !rc)
+        return 0;
+    kuid_t kuid = {};
+    if (AXON_CORE_READ_INTO(&kuid, rc, uid) < 0)
+        return 0;
+    if (caller_uid != 0 && caller_uid != kuid.val) {
         char tag[64] = "ptrace_cross_uid";
         emit_event_buf(2, 1, tag);
         return -EPERM;
@@ -90,12 +97,17 @@ int BPF_PROG(axon_lsm_ptrace_check, struct task_struct *child, unsigned int mode
 }
 
 SEC("lsm/file_open")
-int BPF_PROG(axon_lsm_file_open, struct file *file) {
-    unsigned int flags = BPF_CORE_READ(file, f_flags);
+int axon_lsm_file_open(unsigned long long *ctx) {
+    struct file *file = (struct file *)ctx[0];
+    if (!file)
+        return 0;
+    unsigned int flags = 0;
+    if (AXON_CORE_READ_INTO(&flags, file, f_flags) < 0)
+        return 0;
     if (!(flags & (O_WRONLY | O_RDWR)))
         return 0;
     char full_path[64] = {};
-    if (bpf_d_path(&file->f_path, full_path, sizeof(full_path)) < 0)
+    if (bpf_d_path(__builtin_preserve_access_index(&file->f_path), full_path, sizeof(full_path)) < 0)
         return 0;
     if (has_prefix(full_path, "/etc/shadow", 11) || has_prefix(full_path, "/boot/", 6)) {
         emit_event_buf(3, 1, full_path);
@@ -104,4 +116,4 @@ int BPF_PROG(axon_lsm_file_open, struct file *file) {
     return 0;
 }
 
-char LICENSE[] SEC("license") = "Dual BSD/GPL";
+char LICENSE[] SEC("license") = "GPL";

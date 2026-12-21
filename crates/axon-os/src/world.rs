@@ -247,6 +247,10 @@ impl WorldManager {
         self.current_gen
     }
 
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
     pub fn active_worlds_count(&self) -> usize {
         self.active_worlds.len()
     }

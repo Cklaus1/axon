@@ -7,7 +7,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -89,6 +89,14 @@ fn parse_query_param(query: &str, key: &str) -> Option<String> {
     None
 }
 
+struct ConnSlotGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub struct MissionControlServer {
     bound_addr: SocketAddr,
     token: String,
@@ -126,13 +134,30 @@ impl MissionControlServer {
         let tok_clone = token.clone();
         let stop_clone = Arc::clone(&shutdown);
 
+        let active_conns = Arc::new(AtomicUsize::new(0));
         let handle = thread::spawn(move || {
             while !stop_clone.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _peer)) => {
+                        // Bounded concurrency (<= 32 worker threads) so slow clients never stall other requests.
+                        if active_conns.fetch_add(1, Ordering::AcqRel) >= 32 {
+                            active_conns.fetch_sub(1, Ordering::AcqRel);
+                            let mut s = stream;
+                            let _ = write_http_response(
+                                &mut s,
+                                "503 Service Unavailable",
+                                "application/json",
+                                br#"{"ok":false,"error":"too_many_connections"}"#,
+                            );
+                            continue;
+                        }
                         let st = Arc::clone(&state);
                         let tk = tok_clone.clone();
-                        let _ = handle_http_conn(stream, &st, &tk);
+                        let slot = ConnSlotGuard(Arc::clone(&active_conns));
+                        let _ = thread::Builder::new().spawn(move || {
+                            let _slot = slot;
+                            let _ = handle_http_conn(stream, &st, &tk);
+                        });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(8));
@@ -379,9 +404,11 @@ fn handle_http_conn(
             write_http_response(&mut stream, "200 OK", "application/json", &payload)
         }
         ("GET", "/api/activity") => {
-            let guard = state.lock().map_err(|_| std::io::Error::other("lock poisoned"))?;
-            let rooms = guard.agent_rooms.total_room_count();
-            let worlds = guard.worlds.active_worlds_count();
+            let (rooms, worlds) = {
+                let guard = state.lock().map_err(|_| std::io::Error::other("lock poisoned"))?;
+                (guard.agent_rooms.total_room_count(), guard.worlds.active_worlds_count())
+            };
+            // State mutex dropped before `/proc` I/O.
             let a = crate::activity_monitor::collect_host_activity(&[], rooms, worlds);
             let resp = serde_json::to_vec(&serde_json::json!({"ok": true, "activity": a})).unwrap_or_default();
             write_http_response(&mut stream, "200 OK", "application/json", &resp)

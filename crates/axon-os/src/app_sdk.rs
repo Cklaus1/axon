@@ -116,7 +116,8 @@ pub fn scaffold_app(dir: &Path, id: &str, kind: &str) -> Result<AppManifest, Str
 
 fn collect_app_files(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> Result<(), String> {
     let rd = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
-    for entry in rd.flatten() {
+    for entry_res in rd {
+        let entry = entry_res.map_err(|e| format!("read_dir entry {}: {e}", dir.display()))?;
         let p = entry.path();
         let ft = entry.file_type().map_err(|e| e.to_string())?;
         if ft.is_symlink() {
@@ -210,6 +211,9 @@ pub fn verify_signed_app(
     bundle_path: &Path,
     signing_key: &[u8],
 ) -> Result<SignedAppBundle, String> {
+    if signing_key.is_empty() {
+        return Err("AppSdkVerifyDenied: signing_key cannot be empty".into());
+    }
     let raw = fs::read(bundle_path).map_err(|e| format!("read bundle: {e}"))?;
     let bundle: SignedAppBundle =
         serde_json::from_slice(&raw).map_err(|e| format!("parse bundle: {e}"))?;

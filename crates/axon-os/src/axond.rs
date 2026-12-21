@@ -1751,12 +1751,25 @@ impl AxondState {
 
     fn rpc_session_checkpoint_verify(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         let _sess = self.sessions.authorize(sid, Right::WorldFork)?;
-        let path = params.get("path").and_then(|v| v.as_str()).ok_or("missing path")?;
-        if path.contains("..") { return Err("invalid checkpoint path".into()); }
+        let raw_name = params
+            .get("checkpoint_name")
+            .or_else(|| params.get("path"))
+            .and_then(|v| v.as_str())
+            .ok_or("missing checkpoint_name")?;
+        if raw_name.is_empty()
+            || raw_name == "."
+            || raw_name == ".."
+            || raw_name.contains('/')
+            || raw_name.contains('\\')
+            || raw_name.contains("..")
+        {
+            return Err("invalid checkpoint filename (must be a plain filename within root/checkpoints)".into());
+        }
+        let confined = self.worlds.root_dir().join("checkpoints").join(raw_name);
         let key_hex = params.get("signing_key_hex").and_then(|v| v.as_str()).ok_or("missing signing_key_hex")?;
         if key_hex.is_empty() || key_hex.len() % 2 != 0 { return Err("bad hex".into()); }
         let key_bytes = (0..key_hex.len()).step_by(2).map(|i| u8::from_str_radix(&key_hex[i..i+2], 16).map_err(|_| "bad hex".to_string())).collect::<Result<Vec<u8>, _>>()?;
-        let cp = crate::merkle_sync::load_and_verify_checkpoint(std::path::Path::new(path), &key_bytes)?;
+        let cp = crate::merkle_sync::load_and_verify_checkpoint(&confined, &key_bytes)?;
         Ok(serde_json::json!({ "verified": true, "checkpoint_id": cp.checkpoint_id, "world_gen": cp.world_gen, "schema": cp.schema, "merkle_sha256": cp.merkle_sha256 }))
     }
 

@@ -82,6 +82,49 @@ fn read_host_max_thermal_c() -> Option<f64> {
     max_c
 }
 
+/// Strictly read-only AC/battery probe over a Linux `power_supply` sysfs directory.
+/// Ignores peripheral/device batteries (`scope == "Device"`, e.g. wireless mice/keyboards).
+/// Returns `true` if Mains/AC is online OR no system battery exists (desktop/workstation);
+/// returns `false` if a system battery exists and no AC supply reports online.
+pub fn is_power_supply_dir_on_ac(root: &std::path::Path) -> bool {
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return true;
+    };
+    let mut saw_system_battery = false;
+    let mut saw_mains_online = false;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let scope = std::fs::read_to_string(p.join("scope"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if scope == "device" {
+            continue;
+        }
+        let kind = std::fs::read_to_string(p.join("type"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        if kind == "battery" {
+            saw_system_battery = true;
+        } else if kind == "mains" || kind == "usb" {
+            if std::fs::read_to_string(p.join("online"))
+                .unwrap_or_default()
+                .trim()
+                == "1"
+            {
+                saw_mains_online = true;
+            }
+        }
+    }
+    !saw_system_battery || saw_mains_online
+}
+
+/// Strictly read-only AC/battery probe via `/sys/class/power_supply`.
+pub fn is_host_on_ac_power() -> bool {
+    is_power_supply_dir_on_ac(std::path::Path::new("/sys/class/power_supply"))
+}
+
 pub struct OvernightRsiWorker {
     processed: Arc<AtomicU64>,
     staged: Arc<AtomicU64>,
@@ -109,13 +152,14 @@ impl OvernightRsiWorker {
                 if proc_c.load(Ordering::Relaxed) < cfg.max_candidates_per_night {
                     let thermal_ok = read_host_max_thermal_c()
                         .map_or(true, |c| c <= cfg.max_temp_c);
-                    if thermal_ok {
+                    let power_ok = !cfg.require_ac_power || is_host_on_ac_power();
+                    if thermal_ok && power_ok {
                         if let Ok(mut guard) = state.lock() {
                             if !guard.desktop_rsi.is_paused()
                                 && !guard.desktop_rsi.inbox_items().is_empty()
                             {
                                 let sid = guard.session_for_peer_uid(owner_uid);
-                                if let Ok(rec) = run_idle_tick(&mut guard, &sid, true, true) {
+                                if let Ok(rec) = run_idle_tick(&mut guard, &sid, true, power_ok) {
                                     if rec.ran {
                                         proc_c.fetch_add(1, Ordering::Relaxed);
                                         if rec.staged_diff.is_some() {
@@ -273,6 +317,7 @@ mod tests {
             poll_interval_ms: 15,
             max_candidates_per_night: 2,
             target_device: "gpu0".into(),
+            require_ac_power: false,
             ..Default::default()
         };
         let mut worker = OvernightRsiWorker::start(Arc::clone(&st), cfg, Arc::clone(&stop_w)).unwrap();
@@ -319,5 +364,41 @@ mod tests {
         mc.shutdown();
         worker.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_power_supply_ac_detection_ignores_peripheral_device_batteries() {
+        let base = std::env::temp_dir().join(format!(
+            "axon-psu-test-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        // Case 1: Desktop with wireless mouse battery (scope=Device) -> AC power true.
+        let hid = base.join("hidpp_battery_0");
+        std::fs::create_dir_all(&hid).unwrap();
+        std::fs::write(hid.join("type"), "Battery\n").unwrap();
+        std::fs::write(hid.join("scope"), "Device\n").unwrap();
+        std::fs::write(hid.join("online"), "0\n").unwrap();
+        assert!(
+            is_power_supply_dir_on_ac(&base),
+            "peripheral Device battery must not look like an unplugged laptop"
+        );
+
+        // Case 2: Add a system battery with no Mains online -> false.
+        let bat = base.join("BAT0");
+        std::fs::create_dir_all(&bat).unwrap();
+        std::fs::write(bat.join("type"), "Battery\n").unwrap();
+        std::fs::write(bat.join("scope"), "System\n").unwrap();
+        assert!(!is_power_supply_dir_on_ac(&base));
+
+        // Case 3: Plug in Mains online=1 -> true.
+        let ac = base.join("AC");
+        std::fs::create_dir_all(&ac).unwrap();
+        std::fs::write(ac.join("type"), "Mains\n").unwrap();
+        std::fs::write(ac.join("online"), "1\n").unwrap();
+        assert!(is_power_supply_dir_on_ac(&base));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
