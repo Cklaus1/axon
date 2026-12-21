@@ -11177,6 +11177,24 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(_code, _ctype, _blob)
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"cerebuild/asset: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/mocap/search" or self.path.startswith("/v1/cereworld/mocap/search?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_mocap_search  # type: ignore[import-not-found]
+                    _code, _pay = handle_mocap_search(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"mocap/search: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/factory/inventory":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_factory_inventory  # type: ignore[import-not-found]
+                    _code, _pay = handle_factory_inventory()
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"factory/inventory: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/cereworld/audio/manifest" or self.path.startswith("/v1/cereworld/audio/manifest?"):
                 try:
                     _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)

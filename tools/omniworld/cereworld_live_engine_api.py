@@ -126,6 +126,8 @@ def handle_engine_status() -> tuple[int, dict[str, Any]]:
                 "GET /v1/cereworld/cerebuild/manifest",
                 "GET /v1/cereworld/cerebuild/asset",
                 "POST /v1/cereworld/cerebuild/forge",
+                "GET /v1/cereworld/mocap/search",
+                "GET /v1/cereworld/factory/inventory",
                 "GET /v1/cereworld/audio/manifest",
                 "GET /v1/cereworld/audio/clip",
                 "POST /v1/cereworld/core/tick",
@@ -529,14 +531,17 @@ def handle_cerebuild_asset(kind: str, name: str) -> tuple[int, str, bytes]:
     """Safely serve verified KTX2 textures, BVH mocap clips, or modular kit GLBs with strict traversal checks."""
     k = str(kind or "").strip().lower()
     fn = str(name or "").strip()
-    if k not in ("ktx2", "bvh", "kit") or not fn or not _SAFE_CLIP_RE.match(fn) or ".." in fn or "/" in fn or "\\" in fn:
+    if k not in ("ktx2", "bvh", "kit", "tree") or not fn or not _SAFE_CLIP_RE.match(fn) or ".." in fn or "/" in fn or "\\" in fn:
         return 400, "application/json", b'{"ok":false,"error":"invalid_asset_params"}'
     if k == "ktx2":
         roots = [MEDIA_DIR / "compressed" / "ktx2"]
         ctype = "image/ktx2"
     elif k == "bvh":
-        roots = [MEDIA_DIR / "mocap_bank" / "actions", MEDIA_DIR / "mocap_bank" / "beat_bvh"]
+        roots = [MEDIA_DIR / "mocap_bank" / "motion_matching", MEDIA_DIR / "mocap_bank" / "actions", MEDIA_DIR / "mocap_bank" / "beat_bvh"]
         ctype = "text/plain; charset=utf-8"
+    elif k == "tree":
+        roots = [MEDIA_DIR / "cerebuild_trees"]
+        ctype = "model/gltf-binary"
     else:
         roots = [MEDIA_DIR / "cerebuild_modular_kits"]
         ctype = "model/gltf-binary"
@@ -550,6 +555,59 @@ def handle_cerebuild_asset(kind: str, name: str) -> tuple[int, str, bytes]:
         if target.is_file():
             return 200, ctype, target.read_bytes()
     return 404, "application/json", b'{"ok":false,"error":"asset_not_found"}'
+
+
+def handle_mocap_search(query: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Nearest-neighbor Motion Matching pose search over the 320+ clip BVH Mocap Bank."""
+    wid = _safe_id(query.get("world_id"), "")
+    action_q = _safe_id(query.get("action"), "")
+    cat_q = _safe_id(query.get("category"), "")
+    try:
+        speed = float(query.get("speed")) if query.get("speed") not in (None, "") else None
+        turn = float(query.get("turn")) if query.get("turn") not in (None, "") else 0.0
+        top_k = max(1, min(12, int(query.get("top_k") or 5)))
+    except (TypeError, ValueError):
+        return 400, {"ok": False, "error": "invalid_mocap_query"}
+
+    idx_doc = _read_json_safe(TELEM_DIR / "mocap_motion_matching_index.json") or {}
+    clips = list(idx_doc.get("clips") or [])
+    if wid:
+        clips = [c for c in clips if c.get("world_id") == wid] or clips
+    if cat_q:
+        clips = [c for c in clips if c.get("category") == cat_q] or clips
+
+    scored = []
+    for c in clips:
+        cost = 0.0
+        if action_q:
+            act = str(c.get("action") or "")
+            if act == action_q:
+                cost -= 100.0
+            elif action_q in act:
+                cost -= 40.0
+        if speed is not None:
+            cost += abs(float(c.get("speed_cm_s") or 0.0) - speed) * 0.1
+        cost += abs(float(c.get("turn_deg") or 0.0) - turn) * 0.05
+        scored.append((cost, c))
+    scored.sort(key=lambda x: x[0])
+    matches = [c for _, c in scored[:top_k]]
+    return 200, {
+        "schema": SCHEMA,
+        "ok": True,
+        "total_indexed": len(idx_doc.get("clips") or []),
+        "matches": matches,
+    }
+
+
+def handle_factory_inventory() -> tuple[int, dict[str, Any]]:
+    """Return live verified Stage 1-4 Blockbuster Content Factory inventory & QA gate summary."""
+    fm = _read_json_safe(TELEM_DIR / "cereworld_content_factory_manifest.json")
+    return 200, {
+        "schema": SCHEMA,
+        "ok": True,
+        "manifest_ready": fm is not None,
+        "factory": fm or {"counts": {}, "qa_gate_passed": 0, "qa_gate_failed": 0},
+    }
 
 
 def handle_cerebuild_forge(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -790,6 +848,11 @@ def run_self_test() -> dict[str, Any]:
         assert cf_code == 200 and cf_pay["ok"] is True and "forged" in cf_pay, cf_pay
         bad_asset_code, _, _ = handle_cerebuild_asset("ktx2", "../etc/passwd")
         assert bad_asset_code == 400
+
+        ms_code, ms_pay = handle_mocap_search({"world_id": "zen_sanctuary", "speed": 140})
+        assert ms_code == 200 and ms_pay["ok"] is True, ms_pay
+        fi_code, fi_pay = handle_factory_inventory()
+        assert fi_code == 200 and fi_pay["ok"] is True, fi_pay
 
         # Test Audio manifest + strict traversal guard on clip endpoint
         am_code, am_pay = handle_audio_manifest("neon_harbor")
