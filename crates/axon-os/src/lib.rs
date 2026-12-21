@@ -21,6 +21,7 @@ pub mod coreutils_rpc;
 pub mod corrigible;
 pub mod desktop;
 pub mod desktop_apps;
+pub mod desktop_plus;
 pub mod desktop_rsi;
 pub mod doctor;
 pub mod ecosystem;

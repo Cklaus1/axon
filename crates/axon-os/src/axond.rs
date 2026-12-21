@@ -277,6 +277,9 @@ impl AxondState {
             "microvm.pool_drain" => self.rpc_microvm_pool_drain(sid),
             "world.ephemeral_run" => self.rpc_world_ephemeral_run(sid, &req.params),
             "rsi.run_candidate" => self.rpc_rsi_run_candidate(sid, &req.params),
+            "voice.probe_backends" => self.rpc_voice_probe_backends(sid),
+            "ergo.hidpi_config" => self.rpc_ergo_hidpi_config(sid, &req.params),
+            "compat.proton_plan" => self.rpc_compat_proton_plan(sid, &req.params),
             "hw.probe" => self.rpc_hw_probe(sid),
             "hw.plan" => self.rpc_hw_plan(sid, &req.params),
             "desktop.room_create" => self.rpc_desktop_room_create(sid, &req.params),
@@ -798,6 +801,24 @@ impl AxondState {
             "device_count": devices.len(),
             "devices": devices,
         }))
+    }
+
+    fn rpc_voice_probe_backends(&self, sid: &str) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        serde_json::to_value(crate::desktop_plus::probe_local_backends()).map_err(|e| e.to_string())
+    }
+    fn rpc_ergo_hidpi_config(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let output = params.get("output_name").and_then(|v| v.as_str()).ok_or("missing output_name")?;
+        let raw_scale = params.get("scale_pct").and_then(|v| v.as_u64()).ok_or("missing scale_pct")?;
+        let scale = u32::try_from(raw_scale).map_err(|_| "invalid scale_pct".to_string())?;
+        crate::desktop_plus::render_wayland_hidpi_config(output, scale).map(|c| serde_json::json!({"schema": crate::desktop_plus::ERGO_SCHEMA, "output_name": output, "scale_pct": scale, "config": c}))
+    }
+    fn rpc_compat_proton_plan(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let get = |k: &str| params.get(k).and_then(|v| v.as_str()).ok_or_else(|| format!("missing {k}")).map(str::to_string);
+        let plan = crate::desktop_plus::build_proton_launch_plan(&get("app_name")?, &get("exe_path")?, &get("render_node")?, &get("world_prefix")?)?;
+        serde_json::to_value(&plan).map_err(|e| e.to_string())
     }
 
     /// `hw.plan` — read-only content-addressed hardware driver, firmware, GPU ICD, and
