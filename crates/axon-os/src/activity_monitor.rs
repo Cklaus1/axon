@@ -76,6 +76,12 @@ impl Default for AppStoreCatalog {
         AppEntry{id:"axon-shield".into(), name:"Axon Shield".into(), description:"Verified security shield".into(), verified:true, category:"security".into()},
         AppEntry{id:"mesa-vulkan".into(), name:"Mesa Vulkan".into(), description:"Vulkan graphics driver pack".into(), verified:true, category:"gpu".into()},
         AppEntry{id:"proton-gpu0-compat".into(), name:"Proton GPU0 Compat".into(), description:"Proton compatibility pack for GPU0".into(), verified:true, category:"compat".into()},
+        AppEntry{id:"axon.notes".into(), name:"Axon Notes".into(), description:"Verified Axon notes app".into(), verified:true, category:"notes".into()},
+        AppEntry{id:"axon.files".into(), name:"Axon Files".into(), description:"Verified Axon files app".into(), verified:true, category:"files".into()},
+        AppEntry{id:"axon.edit".into(), name:"Axon Edit".into(), description:"Verified Axon editor app".into(), verified:true, category:"editor".into()},
+        AppEntry{id:"axon.vault".into(), name:"Axon Vault".into(), description:"Verified Axon vault app".into(), verified:true, category:"security".into()},
+        AppEntry{id:"axon.capture".into(), name:"Axon Capture".into(), description:"Verified Axon capture app".into(), verified:true, category:"capture".into()},
+        AppEntry{id:"axon.preview".into(), name:"Axon Preview".into(), description:"Verified Axon preview app".into(), verified:true, category:"preview".into()},
     ]} }
 }
 impl AppStoreCatalog {
@@ -94,5 +100,5 @@ mod tests {
     #[test] fn host_activity_probe_graceful() { let a = collect_host_activity(&[10,20], 1, 2); assert_eq!(a.schema, ACTIVITY_MONITOR_SCHEMA); assert_eq!(a.active_rooms,1); assert_eq!(a.active_worlds,2); }
     #[test] fn p50_p99() { let (p50,p99)=rpc_percentiles_us(&[100,200,300,400]); assert_eq!(p50,250); assert_eq!(p99,397); assert_eq!(rpc_percentiles_us(&[]),(0,0)); }
     #[test] fn crash_ticket_scrubs() { let t=record_crash_ticket("test","token=supersecret123 failed"); assert!(t.scrubbed && t.ready_for_rsi_inbox); assert!(!t.error.contains("supersecret123"), "{}", t.error); }
-    #[test] fn app_store_search() { let c=AppStoreCatalog::new(); assert_eq!(c.search("").len(),5); assert!(c.search("browser").iter().any(|e|e.id=="axon-browser")); assert!(c.search("gpu").iter().any(|e|e.id=="mesa-vulkan")); assert!(c.search("zzz").is_empty()); }
+    #[test] fn app_store_search() { let c=AppStoreCatalog::new(); assert_eq!(c.search("").len(),11); assert!(c.search("notes").iter().any(|e|e.id=="axon.notes")); assert!(c.search("vault").iter().any(|e|e.id=="axon.vault")); assert!(c.search("browser").iter().any(|e|e.id=="axon-browser")); assert!(c.search("gpu").iter().any(|e|e.id=="mesa-vulkan")); assert!(c.search("zzz").is_empty()); }
 }

@@ -233,6 +233,68 @@ pub fn verify_signed_app(
     Ok(bundle)
 }
 
+const FORBIDDEN_COUPLING: [&str; 3] = ["crates/axon-os", "axon_os::", "../crates/"];
+
+fn audit_walk(dir: &Path) -> Result<(), String> {
+    let rd = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+    for entry_res in rd {
+        let entry = entry_res.map_err(|e| e.to_string())?;
+        let p = entry.path();
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        if ft.is_symlink() { return Err(format!("AppSdkDenied: symlink `{}` forbidden in app workspace", p.display())); }
+        if ft.is_dir() { audit_walk(&p)?; }
+        else if ft.is_file() {
+            if let Ok(text) = fs::read_to_string(&p) {
+                for needle in FORBIDDEN_COUPLING {
+                    if text.contains(needle) { return Err(format!("AppSdkDenied: forbidden private OS coupling `{needle}` in `{}`", p.display())); }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn audit_apps_workspace(apps_root: &Path) -> Result<Vec<AppManifest>, String> {
+    let rd = fs::read_dir(apps_root).map_err(|e| format!("read_dir {}: {e}", apps_root.display()))?;
+    let mut out = Vec::new();
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for entry_res in rd {
+        let entry = entry_res.map_err(|e| e.to_string())?;
+        let dir = entry.path();
+        let ft = entry.file_type().map_err(|e| e.to_string())?;
+        if ft.is_symlink() {
+            return Err(format!("AppSdkDenied: symlink `{}` forbidden in app workspace", dir.display()));
+        }
+        if !ft.is_dir() {
+            continue;
+        }
+        let man_path = dir.join("app.axon.json");
+        if !man_path.is_file() {
+            continue;
+        }
+        let raw = fs::read(&man_path).map_err(|e| format!("read {}: {e}", man_path.display()))?;
+        let m: AppManifest =
+            serde_json::from_slice(&raw).map_err(|e| format!("parse {}: {e}", man_path.display()))?;
+        validate_manifest(&m)?;
+        if !m.provenance_on_hover {
+            return Err(format!("AppSdkDenied: app `{}` missing provenance_on_hover", m.id));
+        }
+        if !dir.join(&m.entrypoint).is_file() {
+            return Err(format!("AppSdkDenied: app `{}` missing entrypoint `{}`", m.id, m.entrypoint));
+        }
+        if !seen_ids.insert(m.id.clone()) {
+            return Err(format!("AppSdkDenied: duplicate app id `{}`", m.id));
+        }
+        audit_walk(&dir)?;
+        out.push(m);
+    }
+    if out.is_empty() {
+        return Err("AppSdkDenied: no valid apps found in workspace".into());
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -288,5 +350,34 @@ mod tests {
         assert!(verify_signed_app(&bundle_path, key).is_err());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_audit_clean_workspace_passes() {
+        let root = std::env::temp_dir().join(format!("axon-appsdk-audit-clean-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        scaffold_app(&root.join("notes"), "axon.notes", "wasm_ui").unwrap();
+        let apps = audit_apps_workspace(&root).unwrap();
+        assert_eq!(apps.len(), 1); assert_eq!(apps[0].id, "axon.notes");
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn test_audit_rejects_forbidden_coupling() {
+        let root = std::env::temp_dir().join(format!("axon-appsdk-audit-bad-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let app = root.join("notes"); scaffold_app(&app, "axon.notes", "wasm_ui").unwrap();
+        fs::write(app.join("src/main.ax"), "// uses crates/axon-os directly\n").unwrap();
+        assert!(audit_apps_workspace(&root).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn test_audit_rejects_missing_provenance() {
+        let root = std::env::temp_dir().join(format!("axon-appsdk-audit-prov-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let app = root.join("notes"); let mut m = scaffold_app(&app, "axon.notes", "wasm_ui").unwrap();
+        m.provenance_on_hover = false;
+        fs::write(app.join("app.axon.json"), serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+        assert!(audit_apps_workspace(&root).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 }

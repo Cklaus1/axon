@@ -31,6 +31,7 @@ fn usage() {
            check <file.ax>\n\
            gpu-lower [--target all|x86_64|gfx1151|sm_120] <file.ax>\n\
            doctor [--standalone]\n\
+           app scaffold|pack|verify|audit\n\
            focus get|set <deep_work|co_pilot|autopilot>\n\
            vault admit <handle> <host> [--taint untrusted] [--approved]\n\
            provenance <path>\n\
@@ -796,6 +797,103 @@ fn main() -> ExitCode {
         let report = axon_os::doctor::run_doctor_audit(None, 0, 0, false);
         println!("{}", serde_json::to_string_pretty(&report).unwrap());
         return ExitCode::SUCCESS;
+    }
+
+    // Wave A1-1: standalone `axonctl app <scaffold|pack|verify|audit>` (no axond socket).
+    if cmd.first().map(|s| s.as_str()) == Some("app") {
+        use axon_os::app_sdk::{audit_apps_workspace, pack_signed_app, scaffold_app, verify_signed_app};
+        use std::path::Path;
+        let fail = |m: String| {
+            eprintln!("axonctl: app: {m}");
+            ExitCode::FAILURE
+        };
+        let Some(sub) = cmd.get(1).map(|s| s.as_str()) else {
+            return fail("usage: axonctl app <scaffold|pack|verify|audit> ...".into());
+        };
+        let rest = &cmd[2..];
+        let parse_key_and_pos = |args: &[String]| -> Result<(Vec<String>, Vec<u8>), String> {
+            let mut pos = Vec::new();
+            let mut explicit_key: Option<String> = None;
+            let mut i = 0;
+            while i < args.len() {
+                if args[i] == "--key" {
+                    i += 1;
+                    if i >= args.len() {
+                        return Err("--key requires a value".into());
+                    }
+                    explicit_key = Some(args[i].clone());
+                } else {
+                    pos.push(args[i].clone());
+                }
+                i += 1;
+            }
+            let key_str = match explicit_key {
+                Some(k) => k,
+                None => std::env::var("AXON_APP_SIGNING_KEY").unwrap_or_default(),
+            };
+            if key_str.is_empty() {
+                return Err("signing key is empty (pass --key or set AXON_APP_SIGNING_KEY)".into());
+            }
+            Ok((pos, key_str.into_bytes()))
+        };
+        return match sub {
+            "scaffold" => {
+                if rest.len() < 2 {
+                    return fail("usage: axonctl app scaffold <dir> <id> [wasm_ui|wayland_native|cli_ax]".into());
+                }
+                let kind = rest.get(2).map(|s| s.as_str()).unwrap_or("wasm_ui");
+                match scaffold_app(Path::new(&rest[0]), &rest[1], kind) {
+                    Ok(m) => {
+                        println!("{}", serde_json::to_string_pretty(&m).unwrap());
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail(e),
+                }
+            }
+            "pack" => match parse_key_and_pos(rest) {
+                Ok((pos, key)) => {
+                    if pos.len() < 2 {
+                        return fail("usage: axonctl app pack <app_dir> <out.axapp> [--key <key>]".into());
+                    }
+                    match pack_signed_app(Path::new(&pos[0]), Path::new(&pos[1]), &key) {
+                        Ok(b) => {
+                            println!("{}", serde_json::to_string_pretty(&b).unwrap());
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => fail(e),
+                    }
+                }
+                Err(e) => fail(e),
+            },
+            "verify" => match parse_key_and_pos(rest) {
+                Ok((pos, key)) => {
+                    if pos.is_empty() {
+                        return fail("usage: axonctl app verify <bundle.axapp> [--key <key>]".into());
+                    }
+                    match verify_signed_app(Path::new(&pos[0]), &key) {
+                        Ok(b) => {
+                            println!("{}", serde_json::to_string_pretty(&b).unwrap());
+                            ExitCode::SUCCESS
+                        }
+                        Err(e) => fail(e),
+                    }
+                }
+                Err(e) => fail(e),
+            },
+            "audit" => {
+                if rest.is_empty() {
+                    return fail("usage: axonctl app audit <apps_root>".into());
+                }
+                match audit_apps_workspace(Path::new(&rest[0])) {
+                    Ok(apps) => {
+                        println!("{}", serde_json::to_string_pretty(&apps).unwrap());
+                        ExitCode::SUCCESS
+                    }
+                    Err(e) => fail(e),
+                }
+            }
+            other => fail(format!("unknown app subcommand `{other}` (expected scaffold|pack|verify|audit)")),
+        };
     }
 
     let Some(sock) = socket_path else {
