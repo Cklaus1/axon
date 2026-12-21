@@ -365,20 +365,28 @@ def heal_1layer_l38_kl_bounded(
 
         adapter.load_state_dict(best_sd)
         adapter.eval()
-        # Final KL check on anchor examples
+        # Final KL check on anchor examples (no_grad forward only — safe for eval-mode cuDNN GRU)
         final_kls: list[float] = []
-        for ex_i in range(min(8, len(train_items))):
-            ex = train_items[ex_i]
-            ids = ex["ids"].to(dev)
-            labels = ex["labels"].to(dev)
-            mask = ex["loss_mask"].to(dev)
-            denom = float(max(1, int(mask.sum().item())))
-            adapter.zero_grad(set_to_none=True)
-            _ce_v, kl_v = _step_tail_band_rev_kl(
-                model, ids, labels, mask, train_h38[ex_i], train_xb[ex_i],
-                start_layer=layer_idx, d_model=d_model, denom=denom, kl_beta=kl_beta, head_chunk=256,
-            )
-            final_kls.append(kl_v)
+        with torch.no_grad():
+            for ex_i in range(min(8, len(train_items))):
+                ex = train_items[ex_i]
+                ids = ex["ids"].to(dev)
+                mask = ex["loss_mask"].to(dev)
+                rows = mask.reshape(-1).nonzero().squeeze(-1)
+                if rows.numel() == 0:
+                    continue
+                h = train_h38[ex_i].to(dev)
+                pos = torch.arange(ids.shape[1], device=dev).view(1, 1, -1).expand(3, ids.shape[0], -1)
+                pe = model.rotary(h[..., :d_model], pos)
+                for li in range(layer_idx, len(model.layers)):
+                    h = model.layer(li, h, pe, ids)
+                xs = model.mixer(h).reshape(-1, d_model)[rows]
+                xb = train_xb[ex_i].to(dev)
+                logits = F.linear(xs, model.lm_head_w).float()
+                base_lp = F.log_softmax(F.linear(xb, model.lm_head_w).float(), dim=-1)
+                lp = F.log_softmax(logits, dim=-1)
+                kl_v = float(((lp.exp() * (lp - base_lp)).sum() / float(rows.numel())).item())
+                final_kls.append(max(0.0, kl_v))
         mean_final_kl = sum(final_kls) / max(1, len(final_kls))
     finally:
         if handle is not None:
