@@ -211,6 +211,7 @@ pub struct AxondState {
     pub shield: crate::shield::ShieldEngine,
     pub dbus_secrets: crate::keyring_store::FreedesktopSecretsAdapter,
     pub ctap2: crate::keyring_store::Ctap2Fido2Verifier,
+    pub fleet_mesh: crate::fleet_mesh::FleetMeshController,
 }
 
 fn parse_calibration_key(params: &serde_json::Value) -> Result<crate::route::CalibrationKey, String> {
@@ -363,6 +364,9 @@ impl AxondState {
             "shield.status" => self.rpc_shield_status(sid),
             "shield.scan_event" => self.rpc_shield_scan_event(sid, &req.params),
             "shield.quarantine_peer" => self.rpc_shield_quarantine_peer(sid, &req.params),
+            "fleet.peers" => self.rpc_fleet_peers(sid),
+            "fleet.quarantine_all" => self.rpc_fleet_quarantine_all(sid, &req.params),
+            "fleet.dispatch_kvm" => self.rpc_fleet_dispatch_kvm(sid, &req.params),
             "shield.mobile_audit" => self.rpc_shield_mobile_audit(sid, &req.params),
             "shield.live_scan" => self.rpc_shield_live_scan(sid, &req.params),
             "oobe.plan" => self.rpc_oobe_plan(sid, &req.params),
@@ -371,6 +375,10 @@ impl AxondState {
         }
     }
 
+
+    fn rpc_fleet_peers(&self, sid:&str)->Result<serde_json::Value,String>{ let _=self.require_active_session(sid)?; Ok(serde_json::json!({"schema":crate::fleet_mesh::FLEET_MESH_SCHEMA,"peers":self.fleet_mesh.peers()})) }
+    fn rpc_fleet_quarantine_all(&mut self, sid:&str, params:&serde_json::Value)->Result<serde_json::Value,String>{ let _=self.require_active_session(sid)?; let peer=params.get("peer_id").and_then(|v|v.as_str()).ok_or("missing peer_id")?; let reason=params.get("reason").and_then(|v|v.as_str()).unwrap_or("mesh-wide quarantine"); let b=self.fleet_mesh.quarantine_mesh_wide(peer,reason)?; Ok(serde_json::json!({"quarantined":peer,"broadcasts":b})) }
+    fn rpc_fleet_dispatch_kvm(&self, sid:&str, params:&serde_json::Value)->Result<serde_json::Value,String>{ let _=self.require_active_session(sid)?; let from=params.get("from_peer").and_then(|v|v.as_str()).ok_or("missing from_peer")?; let label=params.get("task_label").and_then(|v|v.as_str()).ok_or("missing task_label")?; let r=self.fleet_mesh.route_remote_kvm(from,label)?; Ok(serde_json::json!(r)) }
     fn rpc_oobe_plan(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         let _sess = self.require_active_session(sid)?;
         crate::oobe_rbac::OobeProfile::from_params(params)?.to_json()
@@ -2090,6 +2098,7 @@ impl AxondState {
             shield: crate::shield::ShieldEngine::new(),
             dbus_secrets: crate::keyring_store::FreedesktopSecretsAdapter::new_in(root_dir.join("keyrings")),
             ctap2: crate::keyring_store::Ctap2Fido2Verifier::new(),
+        fleet_mesh: crate::fleet_mesh::FleetMeshController::new(),
         })
     }
 
@@ -3322,6 +3331,7 @@ mod tests {
             shield: crate::shield::ShieldEngine::new(),
             dbus_secrets: crate::keyring_store::FreedesktopSecretsAdapter::new(),
             ctap2: crate::keyring_store::Ctap2Fido2Verifier::new(),
+        fleet_mesh: crate::fleet_mesh::FleetMeshController::new(),
         }
     }
 

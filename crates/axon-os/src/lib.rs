@@ -25,6 +25,7 @@ pub mod desktop_plus;
 pub mod desktop_rsi;
 pub mod doctor;
 pub mod ecosystem;
+pub mod fleet_mesh;
 pub mod gate;
 pub mod gpu_broker;
 pub mod human_agency;
