@@ -464,15 +464,17 @@ def run_live_l38_ab_canary(
     receipt_out: Path = DEFAULT_RECEIPT,
     keep_on_pass: bool = True,
     timeout_s: int = 180,
+    baseline_probe: dict[str, Any] | None = None,
+    heal_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run live GPU-0 `:18309` 16-probe A/B dual-gate (acc_delta>=0 AND tok_per_s>=0.95x)."""
-    from cered_g0_cerepack_v4_canary import _wait_health_and_smoke, probe_endpoint  # type: ignore
+    from cered_g0_cerepack_v4_canary import _wait_health_and_smoke, run_uncached_probe_suite  # type: ignore
 
     if not artifact_path.is_file():
         raise FileNotFoundError(f"Missing L38 canary artifact: {artifact_path}")
 
-    # 1. Probe baseline (L39 Bridge v2 only, prh_jepa_gru OFF)
-    base = probe_endpoint(18309)
+    # 1. Probe baseline (L39 Bridge v2 only, prh_jepa_gru OFF) if not pre-measured
+    base = baseline_probe if baseline_probe is not None else run_uncached_probe_suite(port=18309)
 
     # 2. Build canary docker command BEFORE stopping baseline
     canary_cmd = _build_l38_canary_docker_cmd(artifact_path)
@@ -486,8 +488,11 @@ def run_live_l38_ab_canary(
     boot_err = ""
     if boot_cp.returncode == 0:
         try:
-            _wait_health_and_smoke(port=18309, timeout_s=timeout_s)
-            cand = probe_endpoint(18309)
+            ok_h, msg_h = _wait_health_and_smoke(port=18309, timeout_s=timeout_s)
+            if not ok_h:
+                boot_err = f"health_failed:{msg_h}"
+            else:
+                cand = run_uncached_probe_suite(port=18309)
         except Exception as exc:
             boot_err = f"{type(exc).__name__}: {exc}"
     else:
@@ -511,6 +516,7 @@ def run_live_l38_ab_canary(
         "generated_utc": _utc_now(),
         "artifact_path": str(artifact_path),
         "artifact_sha256": _sha256_file(artifact_path),
+        "heal": heal_meta,
         "baseline": base,
         "canary": cand,
         "gate": gate,
@@ -591,16 +597,35 @@ def main() -> int:
         print(json.dumps(res, indent=2))
         return 0
     if args.heal_and_ab:
-        h = heal_1layer_l38_kl_bounded(
-            steps=args.steps, stage1_steps=args.stage1_steps, d_inner=args.d_inner,
-            max_kl=args.max_kl, out_artifact=args.out_artifact,
-        )
-        if not h.get("ok"):
-            print(json.dumps({"heal": h, "ab": None}, indent=2))
+        from cered_g0_cerepack_v4_canary import _wait_health_and_smoke, run_uncached_probe_suite  # type: ignore
+
+        ok_h, msg_h = _wait_health_and_smoke(port=18309, timeout_s=90)
+        if not ok_h:
+            print(json.dumps({"ok": False, "error": f"baseline_unhealthy:{msg_h}"}, indent=2))
             return 1
-        ab = run_live_l38_ab_canary(args.out_artifact, receipt_out=args.receipt)
-        print(json.dumps({"heal": h, "ab": ab}, indent=2))
-        return 0
+        base_probe = run_uncached_probe_suite(port=18309)
+        ab_done = False
+        try:
+            subprocess.run(["docker", "stop", BASELINE_V2_CONTAINER], check=True, capture_output=True)
+            h = heal_1layer_l38_kl_bounded(
+                steps=args.steps, stage1_steps=args.stage1_steps, d_inner=args.d_inner,
+                max_kl=args.max_kl, out_artifact=args.out_artifact,
+            )
+            if not h.get("ok"):
+                print(json.dumps({"heal": h, "ab": None}, indent=2))
+                return 1
+            ab = run_live_l38_ab_canary(
+                args.out_artifact, receipt_out=args.receipt, baseline_probe=base_probe, heal_meta=h,
+            )
+            ab_done = True
+            print(json.dumps({"heal": h, "ab": ab}, indent=2))
+            return 0
+        finally:
+            if not ab_done:
+                subprocess.run(["docker", "rm", "-f", CANARY_L38_CONTAINER], check=False, capture_output=True)
+                subprocess.run(["docker", "start", BASELINE_V2_CONTAINER], check=False, capture_output=True)
+                _wait_health_and_smoke(port=18309, timeout_s=180)
+                _hotload_lora_adapter(18309)
     ap.print_help()
     return 0
 
