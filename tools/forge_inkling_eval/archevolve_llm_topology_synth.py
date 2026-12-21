@@ -287,26 +287,51 @@ def _format_sim2real_guidance(priors_path: Path = Path('/var/lib/axon-forge/tele
     return ""
 
 
-def _http_chat(url: str, model: str, prompt: str, *, temperature: float = 0.45, max_tokens: int = 3072, timeout_s: float = 90.0) -> str:
-    payload = {
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": float(temperature),
-        "max_tokens": int(max_tokens),
-        "thinking_budget": 512,
-        "separate_reasoning": False,
-        "chat_template_kwargs": {"enable_thinking": True},
-    }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        obj = json.loads(resp.read().decode("utf-8"))
-    msg = ((obj.get("choices") or [{}])[0]).get("message") or {}
-    return str(msg.get("content") or msg.get("reasoning_content") or "")
+def _http_chat(
+    url: str,
+    model: str,
+    prompt: str,
+    *,
+    temperature: float = 0.45,
+    max_tokens: int = 3072,
+    timeout_s: float = 90.0,
+    fallback_model: str | None = None,
+) -> str:
+    def _post_once(target_model: str) -> str:
+        payload: dict[str, Any] = {
+            "model": target_model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": float(temperature),
+            "max_tokens": int(max_tokens),
+        }
+        if "muse" in target_model.lower():
+            payload["reasoning_effort"] = "low"
+        else:
+            payload["thinking_budget"] = 512
+            payload["separate_reasoning"] = False
+            payload["chat_template_kwargs"] = {"enable_thinking": True}
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            obj = json.loads(resp.read().decode("utf-8"))
+        msg = ((obj.get("choices") or [{}])[0]).get("message") or {}
+        return str(msg.get("content") or msg.get("reasoning_content") or "")
+
+    try:
+        out = _post_once(model)
+        if out.strip():
+            return out
+        if fallback_model and fallback_model != model:
+            return _post_once(fallback_model)
+        return out
+    except Exception:
+        if fallback_model and fallback_model != model:
+            return _post_once(fallback_model)
+        raise
 
 
 def synthesize_topology_for_domain(
@@ -316,11 +341,12 @@ def synthesize_topology_for_domain(
     *,
     chat_fn: Callable[[str], str] | None = None,
     url: str = DEFAULT_CHAT_URL,
-    model: str = "cereworld",
+    model: str = "muse-1.5",
+    fallback_model: str | None = "cereworld",
     max_repairs: int = 2,
 ) -> dict[str, Any]:
     """Prompt an LLM to invent a novel paper-grounded PyTorch operator and strictly verify Stage-0."""
-    caller = chat_fn or (lambda p: _http_chat(url, model, p))
+    caller = chat_fn or (lambda p: _http_chat(url, model, p, fallback_model=fallback_model))
     causal_flag = "False" if domain in BIDIRECTIONAL_DOMAINS else "True"
     paper_id = str(paper.get("arxiv_id") or paper.get("paper_id") or "novel")
     title = str(paper.get("title") or "Novel Sequence Operator")
@@ -417,7 +443,8 @@ def run_synthesis_batch(
     domains: list[str],
     *,
     n_per_domain: int = 1,
-    model: str = "cereworld",
+    model: str = "muse-1.5",
+    fallback_model: str | None = "cereworld",
     url: str = DEFAULT_CHAT_URL,
     out_dir: Path = DEFAULT_OUT_DIR,
     archive_path: Path = DEFAULT_ARCHIVE_PATH,
@@ -444,7 +471,9 @@ def run_synthesis_batch(
             papers = [{"paper_id": f"open_ended_{dom}", "arxiv_id": "open-ended", "title": f"Novel {dom} sequence architecture", "summary": f"Design a high-efficiency causal/structured operator for {dom}."}]
         for idx in range(max(1, int(n_per_domain))):
             paper = papers[idx % len(papers)]
-            res = synthesize_topology_for_domain(dom, paper, champ_src, chat_fn=chat_fn, url=url, model=model, max_repairs=2)
+            res = synthesize_topology_for_domain(
+                dom, paper, champ_src, chat_fn=chat_fn, url=url, model=model, fallback_model=fallback_model, max_repairs=2
+            )
             row = {
                 "schema": SCHEMA,
                 "ts_utc": ts_utc,
@@ -601,7 +630,8 @@ def main() -> int:
     ap.add_argument("--synthesize", action="store_true")
     ap.add_argument("--domains", default="llm,world,olm_pde_world,verifier,codec,vla_action_gen")
     ap.add_argument("--n-per-domain", type=int, default=1)
-    ap.add_argument("--model", default="cereworld")
+    ap.add_argument("--model", default="muse-1.5")
+    ap.add_argument("--fallback-model", default="cereworld")
     ap.add_argument("--url", default=DEFAULT_CHAT_URL)
     ap.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR))
     args = ap.parse_args()
@@ -612,7 +642,10 @@ def main() -> int:
         return 0 if res.get("ok") else 1
     if args.synthesize:
         doms = [d.strip() for d in args.domains.split(",") if d.strip()]
-        res = run_synthesis_batch(doms, n_per_domain=args.n_per_domain, model=args.model, url=args.url, out_dir=Path(args.out_dir))
+        fb = args.fallback_model.strip() or None
+        res = run_synthesis_batch(
+            doms, n_per_domain=args.n_per_domain, model=args.model, fallback_model=fb, url=args.url, out_dir=Path(args.out_dir)
+        )
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
     print(json.dumps({"schema": SCHEMA, "usage": "--self-test | --synthesize"}, indent=2))

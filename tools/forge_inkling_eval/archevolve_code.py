@@ -1293,13 +1293,10 @@ MUTATION_RULES: List[Tuple[str, str, str]] = [
     ("ns_sharper", "self.ns_a = 1.5", "self.ns_a = 1.65"),
     ("ns_softer", "self.ns_b = 0.5", "self.ns_b = 0.62"),
     ("decay_longer", "self.decay_bias = 1.2", "self.decay_bias = 2.0"),
-    ("decay_longer_dp", "self.decay_bias = 1.4", "self.decay_bias = 2.2"),
     ("surprise_boost", "self.surprise_scale = 0.85", "self.surprise_scale = 1.35"),
     ("engram_boost", "self.engram_scale = 0.25", "self.engram_scale = 0.40"),
-    ("err_gain_boost", "self.err_gain = 0.6", "self.err_gain = 1.1"),
     ("window_wide", "self.local_window = 16", "self.local_window = 24"),
     ("stride_dense", "self.dilated_stride = 8", "self.dilated_stride = 4"),
-    ("ctrl_stronger", "self.ctrl_weight = 0.10", "self.ctrl_weight = 0.15"),
     ("resid_boost", "return x + 0.5 *", "return x + 0.7 *"),
     ("resid_damp", "return x + 0.5 *", "return x + 0.35 *"),
     ("rank_gain_up", "self.rank_gain = 0.45", "self.rank_gain = 0.75"),
@@ -1316,8 +1313,6 @@ MUTATION_RULES: List[Tuple[str, str, str]] = [
     ("rot_scale_up", "torch.full((1,), 0.25)", "torch.full((1,), 0.40)"),
     ("rot_scale_down", "torch.full((1,), 0.25)", "torch.full((1,), 0.12)"),
     ("sigreg_off", "self.sigreg_weight = 0.02", "self.sigreg_weight = 0.0"),
-    ("plan_boost", "0.35 * plan", "0.50 * plan"),
-    ("deter_boost", "0.35 * deter", "0.50 * deter"),
     ("act_silu_to_relu", "F.silu(", "F.relu("),
 ]
 
@@ -1488,6 +1483,25 @@ def _struct_dsv41_kv_compress_fwd() -> str:
     )
 
 
+def _struct_muse_gated_swa_init() -> str:
+    return (
+        "        self._muse_swa_conv = nn.Conv1d(d_model, d_model, kernel_size=4, groups=d_model, bias=False)\n"
+        "        self._muse_swa_gate = nn.Linear(d_model, d_model, bias=True)\n"
+        "        nn.init.zeros_(self._muse_swa_conv.weight)\n"
+        "        nn.init.zeros_(self._muse_swa_gate.weight)\n"
+        "        nn.init.zeros_(self._muse_swa_gate.bias)"
+    )
+
+
+def _struct_muse_gated_swa_fwd() -> str:
+    return (
+        "        if y.dim() == 3 and y.size(1) >= 2:\n"
+        "            y_loc = self._muse_swa_conv(F.pad(y.transpose(1, 2), (3, 0))).transpose(1, 2)\n"
+        "            return y + torch.sigmoid(self._muse_swa_gate(x)) * y_loc\n"
+        "        return y"
+    )
+
+
 def _apply_structural_mutation(source: str, op_name: str) -> Tuple[str, str]:
     if op_name == "struct_householder_wrap":
         wrapped = _wrap_subclass_source(source, "householder", _struct_householder_init(), _struct_householder_fwd())
@@ -1515,6 +1529,13 @@ def _apply_structural_mutation(source: str, op_name: str) -> Tuple[str, str]:
             "dsv41_kv_compress",
             _struct_dsv41_kv_compress_init(),
             _struct_dsv41_kv_compress_fwd(),
+        )
+    elif op_name == "struct_muse_gated_swa_wrap":
+        wrapped = _wrap_subclass_source(
+            source,
+            "muse_gated_swa",
+            _struct_muse_gated_swa_init(),
+            _struct_muse_gated_swa_fwd(),
         )
     elif op_name == "struct_mish_swap":
         if "F.silu(" in source:
@@ -1547,6 +1568,7 @@ def extract_cross_domain_winning_motifs(
         "dsv41_sqrtsoftplus": "dsv41_sqrtsoftplus",
         "dsv41_olora": "dsv41_olora",
         "dsv41_kv_compress": "dsv41_kv_compress",
+        "muse_gated_swa": "muse_glimmer",
     }
     donor_scores: Dict[str, float] = {}
     donor_motifs: Dict[str, List[str]] = {}
@@ -1600,6 +1622,7 @@ def mutate_candidate_source(
         "struct_dsv41_sqrtsoftplus_wrap",
         "struct_dsv41_olora_wrap",
         "struct_dsv41_kv_compress_wrap",
+        "struct_muse_gated_swa_wrap",
         "struct_mish_swap",
     ]
     applicable_structural: List[str] = []
@@ -1647,6 +1670,7 @@ def mutate_candidate_source(
             ("hgt_dsv41_sqrtsoftplus_", "struct_dsv41_sqrtsoftplus_wrap"),
             ("hgt_dsv41_olora_", "struct_dsv41_olora_wrap"),
             ("hgt_dsv41_kv_compress_", "struct_dsv41_kv_compress_wrap"),
+            ("hgt_muse_gated_swa_", "struct_muse_gated_swa_wrap"),
         )
         mutated, tag = source, "noop"
         for prefix, struct_op in motif_map:
@@ -2287,13 +2311,15 @@ def detect_saturated_domains(archive: MapElitesArchive, threshold: float = 0.99)
                 break
 
         if trigger_metric is not None:
+            tier2 = (int(getattr(elite, "stage_reached", 1)) >= 2) and (trigger_value is not None and trigger_value >= 0.995)
             out[domain] = {
                 "saturated": True,
+                "curriculum_tier": 2 if tier2 else 1,
                 "trigger_metric": trigger_metric,
                 "value": trigger_value,
-                "curriculum_d_model": 96,
-                "curriculum_steps_mult": 1.5,
-                "curriculum_seq_mult": 1.5,
+                "curriculum_d_model": 128 if tier2 else 96,
+                "curriculum_steps_mult": 1.75 if tier2 else 1.5,
+                "curriculum_seq_mult": 2.0 if tier2 else 1.5,
             }
     return out
 
