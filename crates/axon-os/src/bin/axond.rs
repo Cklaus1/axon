@@ -60,6 +60,7 @@ fn main() -> ExitCode {
     let mut task_file: Option<PathBuf> = None;
     let mut warm_pool_slots: Option<usize> = None;
     let mut pod_bridge_addr: Option<String> = None;
+    let mut mc_bind_addr: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -129,6 +130,12 @@ fn main() -> ExitCode {
                 i += 1;
                 if i < args.len() {
                     pod_bridge_addr = Some(args[i].clone());
+                }
+            }
+            "--mc-bind" => {
+                i += 1;
+                if i < args.len() {
+                    mc_bind_addr = Some(args[i].clone());
                 }
             }
             _ => {}
@@ -796,6 +803,43 @@ fn main() -> ExitCode {
     } else {
         None
     };
+    let mut mc_server_handle = if let Some(ref addr) = mc_bind_addr {
+        let explicit_tok = std::env::var("AXON_MC_TOKEN").ok().filter(|t| !t.is_empty());
+        match axon_os::mc_server::MissionControlServer::start(
+            addr,
+            explicit_tok,
+            std::sync::Arc::clone(&state_arc),
+            std::sync::Arc::clone(&shutdown_arc),
+        ) {
+            Ok(h) => {
+                use std::io::Write as _;
+                use std::os::unix::fs::OpenOptionsExt as _;
+                let tok_path = root_dir.join("mc_server.token");
+                let _ = std::fs::remove_file(&tok_path);
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&tok_path)
+                {
+                    let _ = f.write_all(h.token().as_bytes());
+                }
+                eprintln!(
+                    "axond: mission-control listening on {} (token saved mode 0600 at {})",
+                    h.url(),
+                    tok_path.display()
+                );
+                Some(h)
+            }
+            Err(e) => {
+                eprintln!("axond: mission-control failed: {e}");
+                let _ = std::fs::remove_file(&sock);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let stop_watcher = std::sync::Arc::clone(&shutdown_arc);
     let watcher = std::thread::spawn(move || {
         while !stop_watcher.load(Ordering::Relaxed) {
@@ -814,6 +858,9 @@ fn main() -> ExitCode {
     );
     shutdown_arc.store(true, Ordering::Relaxed);
     if let Some(ref mut h) = pod_bridge_handle {
+        h.shutdown();
+    }
+    if let Some(ref mut h) = mc_server_handle {
         h.shutdown();
     }
     let _ = watcher.join();

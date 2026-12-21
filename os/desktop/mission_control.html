@@ -4,36 +4,74 @@
 <style>
 :root{--bg:#0b0e14;--panel:#141a24;--text:#e6edf3;--muted:#8b949e;--accent:#58a6ff;--danger:#f85149;--ok:#3fb950}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,sans-serif}
-header{padding:16px 20px;border-bottom:1px solid #30363d;display:flex;justify-content:space-between;align-items:center}
-main{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px;padding:20px}
+header{padding:14px 20px;border-bottom:1px solid #30363d;display:flex;gap:12px;justify-content:space-between;align-items:center;flex-wrap:wrap}
+main{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:16px;padding:20px}
 section{background:var(--panel);border:1px solid #30363d;border-radius:10px;padding:16px}
-h1{font-size:20px;margin:0}h2{font-size:15px;margin-top:0}label{display:block;margin:8px 0;color:var(--muted)}
+h1{font-size:20px;margin:0}h2{font-size:15px;margin-top:0}
 input,select{width:100%;background:#0d1117;color:var(--text);border:1px solid #30363d;border-radius:6px;padding:7px}
-.meter{height:10px;background:#0d1117;border-radius:5px;overflow:hidden}.meter>i{display:block;height:100%;background:var(--accent)}
-button{background:var(--accent);color:#04101f;border:0;border-radius:6px;padding:8px 14px;cursor:pointer}
-button.danger{background:var(--danger);color:#fff;font-weight:700}
-.card{border:1px solid #30363d;border-radius:8px;padding:10px;margin:8px 0}
-ul{list-style:none;padding:0}li{padding:6px;border-bottom:1px solid #21262d}
+.row{display:flex;gap:8px;align-items:center}.meter{height:10px;background:#0d1117;border-radius:5px;overflow:hidden}.meter>i{display:block;height:100%;background:var(--accent)}
+button{background:var(--accent);color:#04101f;border:0;border-radius:6px;padding:8px 14px;cursor:pointer;font-weight:600}
+button.ok{background:var(--ok);color:#04101f}button.danger{background:var(--danger);color:#fff}
+.card{border:1px solid #30363d;border-radius:8px;padding:10px;margin:8px 0;background:#0d1117}
+.badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;background:#21262d;color:var(--ok)}
 </style></head>
 <body>
-<header><h1>🚀 Mission Control</h1><span id="focus">Focus: CoPilot</span></header>
+<header>
+  <h1>Axon OS — Live Mission Control</h1>
+  <div class="row">
+    <input id="tok" type="password" placeholder="Bearer token (from mc_server.token)" style="width:280px">
+    <button id="btn-connect">Connect</button>
+    <span id="doctor-badge" class="badge">Doctor: --</span>
+    <span id="focus">Focus: CoPilot</span>
+  </div>
+</header>
 <main>
-<section id="settings"><h2>System Settings</h2>
-<label>Power Profile<select id="power_profile"><option>balanced</option><option>performance</option><option>power_saver</option></select></label>
-<label>Audio Volume %<input id="audio_volume_pct" type="number" min="0" max="100" value="50"></label>
-<label>Display Scale %<input id="display_scale_pct" type="number" min="100" max="300" value="100"></label>
-<label><input type="checkbox" id="wifi_enabled" checked> Wi-Fi</label>
-<label><input type="checkbox" id="hdr_enabled"> HDR</label>
-<button onclick="saveSettings()">Save Settings</button></section>
-<section id="rooms"><h2>Agent Rooms + Budget Meters</h2><div id="budgets"></div></section>
-<section id="morning-diffs"><h2>Morning Diff Approval Cards</h2><div id="diffs"><p class="card">No pending diffs.</p></div></section>
-<section id="files"><h2>World File Explorer</h2><ul id="file-list"></ul><p>Hover a file for provenance (agent / goal / world).</p></section>
-<section id="panic"><h2>Panic Kill-Switch</h2><p>Stops all agent rooms immediately.</p><button class="danger" onclick="panicKill()">PANIC KILL-SWITCH</button></section>
+<section><h2>Semantic Instant Recall (BM25)</h2>
+  <div class="row"><input id="q" placeholder="Search files, benchmarks, history..."><button id="btn-search">Search</button></div>
+  <div id="search-results"></div>
+</section>
+<section><h2>Morning Diff Approval Cards (RSI)</h2><div id="diffs"></div></section>
+<section><h2>Axon Shield &amp; RTR Peer Quarantine</h2>
+  <div id="shield-box" class="card">Connecting...</div>
+  <div class="row"><input id="peer-id" placeholder="Tailscale peer ID"><button id="btn-quarantine" class="danger">Quarantine Peer</button></div>
+</section>
+<section><h2>Agent Rooms &amp; Budget Meters</h2><div id="budgets"></div></section>
 </main>
 <script>
-async function refresh(){try{const r=await fetch('/mc.snapshot');const d=await r.json();document.getElementById('focus').textContent='Focus: '+d.focus_mode;
-document.getElementById('budgets').innerHTML=d.budgets.map(b=>`<div class="card"><b>${b.room}</b> $${b.usd_used.toFixed(2)} / $${b.usd_cap} <div class="meter"><i style="width:${Math.min(100,b.usd_cap?b.usd_used/b.usd_cap*100:0)}%"></i></div> Tokens ${b.tokens_used}/${b.token_cap} · Local ${b.local_calls} / Cloud ${b.cloud_calls}</div>`).join('')||'<p>No budgets.</p>';}catch(e){}}
-async function saveSettings(){alert('Settings saved via mc.settings_update');}
-async function panicKill(){if(confirm('Trip panic kill-switch?'))alert('Panic kill-switch tripped');}
-refresh();
+function authHeaders(){const t=document.getElementById('tok').value.trim();return t?{'Authorization':'Bearer '+t,'Content-Type':'application/json'}:{'Content-Type':'application/json'};}
+function makeCard(text){const d=document.createElement('div');d.className='card';d.textContent=text;return d;}
+async function refresh(){
+  try{
+    const r=await fetch('/api/snapshot',{headers:authHeaders()});
+    if(!r.ok){document.getElementById('shield-box').textContent='Auth required ('+r.status+')';return;}
+    const d=await r.json();
+    document.getElementById('focus').textContent='Focus: '+String(d.mission_control.focus_mode||'');
+    document.getElementById('doctor-badge').textContent=`Doctor: ${d.doctor.passed_checks}/${d.doctor.total_checks} (${d.doctor.compliance_pct}%) · ${d.doctor.coreutils_installed} .ax`;
+    const bEl=document.getElementById('budgets'); bEl.replaceChildren();
+    const budgets=d.mission_control.budgets||[];
+    if(!budgets.length){bEl.appendChild(makeCard('No active room budgets.'));}
+    else{for(const b of budgets){const c=document.createElement('div');c.className='card';const hdr=document.createElement('b');hdr.textContent=String(b.room);const info=document.createTextNode(` $${Number(b.usd_used).toFixed(2)}/$${Number(b.usd_cap)}`);const m=document.createElement('div');m.className='meter';const bar=document.createElement('i');bar.style.width=`${Math.min(100,b.usd_cap?(b.usd_used/b.usd_cap*100):0)}%`;m.appendChild(bar);c.append(hdr,info,m);bEl.appendChild(c);}}
+    const dEl=document.getElementById('diffs'); dEl.replaceChildren();
+    const diffs=d.pending_diffs||[];
+    if(!diffs.length){dEl.appendChild(makeCard('No pending Morning Diffs.'));}
+    else{for(const item of diffs){const c=document.createElement('div');c.className='card';const t=document.createElement('div');t.textContent=`${item.id} — ${item.title}`;const row=document.createElement('div');row.className='row';row.style.marginTop='8px';const bOk=document.createElement('button');bOk.className='ok';bOk.textContent='Approve';bOk.addEventListener('click',()=>rsiAction('approve',item.id));const bNo=document.createElement('button');bNo.className='danger';bNo.textContent='Dismiss';bNo.addEventListener('click',()=>rsiAction('dismiss',item.id));row.append(bOk,bNo);c.append(t,row);dEl.appendChild(c);}}
+    const qPeers=(d.shield.quarantined_peers||[]).join(', ')||'none';
+    document.getElementById('shield-box').textContent=`SIEM chain valid: ${d.shield.siem_chain_valid} · Events: ${d.shield.siem_events_total} · Quarantined: ${qPeers}`;
+  }catch(e){}
+}
+async function runSearch(){
+  const q=encodeURIComponent(document.getElementById('q').value);
+  const r=await fetch('/api/search?q='+q,{headers:authHeaders()});
+  if(!r.ok)return;
+  const d=await r.json();
+  const el=document.getElementById('search-results'); el.replaceChildren();
+  const hits=d.hits||[];
+  if(!hits.length){el.appendChild(makeCard('No hits.'));}
+  else{for(const h of hits){const c=document.createElement('div');c.className='card';const b=document.createElement('b');b.textContent=`${h.path} (score ${h.score})`;const br=document.createElement('br');const s=document.createElement('small');s.textContent=String(h.snippet||'');c.append(b,br,s);el.appendChild(c);}}
+}
+async function rsiAction(act,id){await fetch('/api/rsi/'+act,{method:'POST',headers:authHeaders(),body:JSON.stringify({card_id:id})});refresh();}
+async function quarantinePeer(){const p=document.getElementById('peer-id').value.trim();if(!p)return;await fetch('/api/shield/quarantine',{method:'POST',headers:authHeaders(),body:JSON.stringify({peer_id:p})});refresh();}
+document.getElementById('btn-connect').addEventListener('click',refresh);
+document.getElementById('btn-search').addEventListener('click',runSearch);
+document.getElementById('btn-quarantine').addEventListener('click',quarantinePeer);
 </script></body></html>

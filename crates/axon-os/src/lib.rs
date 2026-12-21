@@ -35,6 +35,7 @@ pub mod killchan;
 pub mod latch;
 pub mod ledger;
 pub mod manifest;
+pub mod mc_server;
 pub mod memfd_ipc;
 pub mod memory_fabric;
 pub mod microvm_pool;

@@ -318,6 +318,7 @@ impl AxondState {
             "cu.mutate" => self.rpc_cu_mutate(sid, &req.params),
             "mem.index_dir" => self.rpc_mem_index_dir(sid, &req.params),
             "mem.query" => self.rpc_mem_query(sid, &req.params),
+            "mem.search_bm25" | "memory.search" => self.rpc_mem_search_bm25(sid, &req.params),
             "mem.diff_gens" => self.rpc_mem_diff_gens(sid, &req.params),
             "sched.submit" => self.rpc_sched_submit(sid, &req.params),
             "sched.complete" => self.rpc_sched_complete(sid, &req.params),
@@ -627,6 +628,15 @@ impl AxondState {
         let max_results = params.get("max_results").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
         let clean_only = params.get("clean_only").and_then(|v| v.as_bool()).unwrap_or(true);
         let hits = self.memory.query(q, max_results, clean_only);
+        Ok(serde_json::json!({ "query": q, "count": hits.len(), "hits": hits }))
+    }
+
+    fn rpc_mem_search_bm25(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let q = params.get("query").or_else(|| params.get("q")).and_then(|v| v.as_str()).ok_or("mem.search_bm25: missing `query`")?;
+        let max_results = params.get("max_results").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+        let clean_only = params.get("clean_only").and_then(|v| v.as_bool()).unwrap_or(true);
+        let hits = self.memory.search_bm25(q, max_results, clean_only);
         Ok(serde_json::json!({ "query": q, "count": hits.len(), "hits": hits }))
     }
 

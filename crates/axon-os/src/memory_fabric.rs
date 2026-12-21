@@ -296,6 +296,70 @@ impl SemanticMemoryFabric {
         hits
     }
 
+    /// Wave L1 (#8): Okapi BM25 ranked semantic retrieval (`k1 = 1.5, b = 0.75`)
+    /// with taint-barrier enforcement (`clean_only`) and sub-30ms workspace query latency.
+    pub fn search_bm25(&self, q: &str, max_results: usize, clean_only: bool) -> Vec<MemoryHit> {
+        let q_tokens = tokenize_text(q);
+        if q_tokens.is_empty() || self.entries.is_empty() {
+            return Vec::new();
+        }
+        let n_docs = self.entries.len() as f64;
+        let total_len: usize = self.entries.values().map(|e| e.tokens.len()).sum();
+        let avg_dl = (total_len as f64 / n_docs).max(1.0);
+        let k1 = 1.5_f64;
+        let b = 0.75_f64;
+
+        let mut candidate_paths: BTreeSet<String> = BTreeSet::new();
+        let mut unique_q: BTreeSet<&str> = BTreeSet::new();
+        for qt in &q_tokens {
+            unique_q.insert(qt.as_str());
+            if let Some(paths) = self.inverted.get(qt) {
+                candidate_paths.extend(paths.iter().cloned());
+            }
+        }
+
+        let mut hits = Vec::new();
+        for p in candidate_paths {
+            let Some(entry) = self.entries.get(&p) else { continue };
+            if clean_only && entry.taint != TaintClass::Clean {
+                continue;
+            }
+            let dl = entry.tokens.len().max(1) as f64;
+            let mut bm25 = 0.0_f64;
+            for &qt in &unique_q {
+                let tf = entry.tokens.iter().filter(|t| t.as_str() == qt).count() as f64;
+                if tf == 0.0 {
+                    continue;
+                }
+                let df = self.inverted.get(qt).map(|s| s.len()).unwrap_or(0) as f64;
+                let idf = ((n_docs - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.01);
+                let num = tf * (k1 + 1.0);
+                let den = tf + k1 * (1.0 - b + b * (dl / avg_dl));
+                bm25 += idf * (num / den);
+            }
+            if bm25 <= 0.0 {
+                continue;
+            }
+            hits.push(MemoryHit {
+                path: entry.path.clone(),
+                score: (bm25 * 1000.0).round() / 1000.0,
+                gen_id: entry.gen_id,
+                world_id: entry.world_id.clone(),
+                merkle_sha256: entry.merkle_sha256.clone(),
+                taint: entry.taint,
+                snippet: entry.snippet.clone(),
+            });
+        }
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        hits.truncate(max_results.max(1));
+        hits
+    }
+
     /// Time-travel diff: paths added, removed, or content-modified between `gen_a` and `gen_b`.
     pub fn diff_gens(&self, gen_a: u64, gen_b: u64) -> Vec<String> {
         let empty = BTreeMap::new();
@@ -361,6 +425,17 @@ mod tests {
         // Taint barrier: clean_only=true excludes UntrustedExternal `new_mod.ax`
         assert!(fab.query("reflink", 5, true).is_empty());
         assert_eq!(fab.query("reflink", 5, false).len(), 1);
+
+        // BM25 ranking test: exact rare term ranks highest and completes in < 30ms
+        fs::write(tmp.join("notes.md"), "generic kernel notes with common words").unwrap();
+        fs::write(tmp.join("chart.md"), "webrtc latency chart 0.003ms vaapi benchmark").unwrap();
+        fab.index_directory(&tmp, 3, "w3", "merkle3", TaintClass::Clean, 300)
+            .unwrap();
+        let t0 = std::time::Instant::now();
+        let bm_hits = fab.search_bm25("webrtc vaapi latency", 5, true);
+        assert!(t0.elapsed().as_millis() < 30);
+        assert_eq!(bm_hits[0].path, "chart.md");
+        assert!(fab.search_bm25("openai_api_key", 5, false).is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }
