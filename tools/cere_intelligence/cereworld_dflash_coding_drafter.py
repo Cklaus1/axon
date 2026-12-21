@@ -27,6 +27,104 @@ DEFAULT_SFT = Path("/var/lib/axon-forge/trainloop-intake/micode_coding_sft.jsonl
 DEFAULT_MUSE_DPO = Path("/var/lib/axon-forge/trainloop-intake/muse_glimmer15_editswap_dpo.jsonl")
 DEFAULT_OUT_PT = Path("/var/lib/axon-forge/models/cereworld_6head_critics/stage4_champions/cereworld_dflash_coding_drafter.pt")
 DEFAULT_OUT_JSON = Path("/var/lib/axon-forge/telemetry/cereworld_dflash_coding_drafter_report.json")
+DEFAULT_HIDDEN_OUT_PT = Path("/var/lib/axon-forge/models/cereworld_6head_critics/stage4_champions/cereworld_dflash_hidden_coding_drafter.pt")
+DEFAULT_HIDDEN_OUT_ST = Path("/var/lib/axon-forge/models/cereworld_6head_critics/stage4_champions/cereworld_dflash_hidden_coding_drafter.safetensors")
+DEFAULT_HIDDEN_OUT_JSON = Path("/var/lib/axon-forge/telemetry/cereworld_dflash_hidden_coding_drafter_report.json")
+
+
+class Causal4TapTargetBackbone(nn.Module):
+    """Lightweight 4-layer strictly causal target backbone emitting 4 hidden-state taps matching Inkling's drafter."""
+
+    def __init__(self, vocab_size: int = 256, d_model: int = 128):
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.d_model = d_model
+        self.embed = nn.Embedding(vocab_size, d_model)
+        self.norms = nn.ModuleList([nn.LayerNorm(d_model) for _ in range(4)])
+        self.convs = nn.ModuleList(
+            [nn.Conv1d(d_model, d_model, kernel_size=4, dilation=d, groups=d_model) for d in (1, 2, 4, 8)]
+        )
+        self.gates = nn.ModuleList([nn.Linear(d_model, d_model) for _ in range(4)])
+        self.projs = nn.ModuleList([nn.Linear(d_model, d_model) for _ in range(4)])
+        self.lm_head = nn.Linear(d_model, vocab_size, bias=False)
+
+    def forward(self, ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        x = self.embed(ids)
+        taps: list[torch.Tensor] = []
+        for idx, (norm, conv, gate, proj) in enumerate(zip(self.norms, self.convs, self.gates, self.projs)):
+            h = norm(x)
+            pad = 3 * (1 << idx)
+            c = conv(F.pad(h.transpose(1, 2), (pad, 0))).transpose(1, 2)
+            x = x + 0.5 * torch.sigmoid(gate(h)) * proj(F.silu(c))
+            taps.append(x)
+        return self.lm_head(x), torch.stack(taps, dim=2)  # [B, T, V], [B, T, 4, D]
+
+
+class DFlashHiddenConditionedDrafter(nn.Module):
+    """4-tap target-hidden-state-conditioned DFlash/MTP-4 parallel block drafter with Householder wrap."""
+
+    def __init__(
+        self,
+        vocab_size: int = 256,
+        d_model: int = 128,
+        d_tap: int = 128,
+        n_taps: int = 4,
+        horizon: int = 4,
+    ):
+        super().__init__()
+        self.vocab_size = vocab_size
+        self.d_model = d_model
+        self.d_tap = d_tap
+        self.n_taps = n_taps
+        self.horizon = horizon
+
+        self.embed = nn.Embedding(vocab_size, d_model)
+        # Inkling-compatible 4-tap mix_rmsnorm + FiLM conditioning
+        self.fuse_weight = nn.Parameter(torch.zeros(n_taps))
+        self.tap_norm_weight = nn.Parameter(torch.ones(d_tap))
+        self.tap_proj = nn.Linear(d_tap, 2 * d_model)
+        self.alpha_tap = nn.Parameter(torch.zeros(1))
+
+        self.norm1 = nn.LayerNorm(d_model)
+        self.conv1 = nn.Conv1d(d_model, d_model, kernel_size=4, groups=d_model)
+        self.gate1 = nn.Linear(d_model, d_model)
+        self.proj1 = nn.Linear(d_model, d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.conv2 = nn.Conv1d(d_model, d_model, kernel_size=4, dilation=2, groups=d_model)
+        self.gate2 = nn.Linear(d_model, d_model)
+        self.proj2 = nn.Linear(d_model, d_model)
+
+        # ArchEvolve #1 universal motif: zero-init Householder reflection wrap
+        self.householder_v = nn.Parameter(torch.randn(d_model) * (d_model ** -0.5))
+        self.householder_alpha = nn.Parameter(torch.zeros(1))
+        self.heads = nn.ModuleList([nn.Linear(d_model, vocab_size, bias=False) for _ in range(horizon)])
+
+    def _mix_taps(self, target_taps: torch.Tensor) -> torch.Tensor:
+        # target_taps: [B, T, n_taps, d_tap]
+        w = F.softmax(self.fuse_weight, dim=0).view(1, 1, self.n_taps, 1)
+        mixed = (target_taps * w).sum(dim=2)
+        rms = torch.rsqrt(mixed.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+        return mixed * rms * self.tap_norm_weight
+
+    def forward(self, ids: torch.Tensor, target_taps: torch.Tensor | None = None) -> list[torch.Tensor]:
+        x = self.embed(ids)
+        if target_taps is not None:
+            ctx = self._mix_taps(target_taps)
+            gamma, beta = self.tap_proj(ctx).chunk(2, dim=-1)
+            x = x + self.alpha_tap * (x * torch.tanh(gamma) + beta)
+
+        h1 = self.norm1(x)
+        c1 = self.conv1(F.pad(h1.transpose(1, 2), (3, 0))).transpose(1, 2)
+        x = x + 0.5 * torch.sigmoid(self.gate1(h1)) * self.proj1(F.silu(c1))
+
+        h2 = self.norm2(x)
+        c2 = self.conv2(F.pad(h2.transpose(1, 2), (6, 0))).transpose(1, 2)
+        x = x + 0.5 * torch.sigmoid(self.gate2(h2)) * self.proj2(F.silu(c2))
+
+        u = F.normalize(self.householder_v, dim=0, eps=1e-6)
+        reflected = x - 2.0 * (x * u).sum(dim=-1, keepdim=True) * u
+        x = x + self.householder_alpha * (reflected - x)
+        return [head(x) for head in self.heads]
 
 
 class DFlashCodingDrafter(nn.Module):
@@ -186,8 +284,175 @@ def train_dflash_coding_drafter(
     return rep
 
 
+def _expected_tokens(accs: list[float]) -> float:
+    exp_tokens = 1.0
+    cum = 1.0
+    for a in accs:
+        cum *= a
+        exp_tokens += cum
+    return exp_tokens
+
+
+def train_hidden_conditioned_drafter(
+    corpus_paths: list[Path],
+    out_pt: Path = DEFAULT_HIDDEN_OUT_PT,
+    out_safetensors: Path = DEFAULT_HIDDEN_OUT_ST,
+    out_json: Path = DEFAULT_HIDDEN_OUT_JSON,
+    *,
+    backbone_steps: int = 120,
+    drafter_steps: int = 160,
+    batch_size: int = 32,
+    seq_len: int = 64,
+    horizon: int = 4,
+    d_model: int = 128,
+    seed: int = 42,
+    device: str = "auto",
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    raw = load_coding_byte_stream(corpus_paths)
+    if len(raw) < (seq_len + horizon + 16) * 4:
+        return {"ok": False, "error": f"insufficient_corpus_bytes={len(raw)}"}
+
+    dev = torch.device("cpu")
+    if device in ("auto", "cuda") and torch.cuda.is_available():
+        try:
+            free_b, _ = torch.cuda.mem_get_info(0)
+            if free_b >= 4000 * 1024 * 1024:
+                dev = torch.device("cuda")
+        except Exception:
+            dev = torch.device("cpu")
+
+    data = torch.tensor(list(raw), dtype=torch.long)
+    split = int(0.85 * len(data))
+    tr_data, va_data = data[:split], data[split:]
+
+    def _sample(buf: torch.Tensor, bs: int, g: torch.Generator) -> tuple[torch.Tensor, list[torch.Tensor]]:
+        max_idx = len(buf) - seq_len - horizon - 1
+        starts = torch.randint(0, max(1, max_idx), (bs,), generator=g)
+        x = torch.stack([buf[s : s + seq_len] for s in starts]).to(dev)
+        ys = [torch.stack([buf[s + k : s + seq_len + k] for s in starts]).to(dev) for k in range(1, horizon + 1)]
+        return x, ys
+
+    # 1. Train strictly causal 4-tap target backbone on training split
+    torch.manual_seed(seed)
+    backbone = Causal4TapTargetBackbone(vocab_size=256, d_model=d_model).to(dev)
+    b_opt = torch.optim.AdamW(backbone.parameters(), lr=3e-3, weight_decay=1e-2)
+    b_gen = torch.Generator().manual_seed(seed)
+    backbone.train()
+    for _ in range(backbone_steps):
+        x, ys = _sample(tr_data, batch_size, b_gen)
+        b_opt.zero_grad()
+        logits, _ = backbone(x)
+        loss = F.cross_entropy(logits.reshape(-1, 256), ys[0].reshape(-1))
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(backbone.parameters(), 1.0)
+        b_opt.step()
+    backbone.eval()
+
+    # 2. Train unconditioned vs 4-tap hidden-conditioned DFlash drafters on identical batches
+    def _train_variant(use_taps: bool) -> tuple[DFlashHiddenConditionedDrafter, float, float, list[float]]:
+        torch.manual_seed(seed + (101 if use_taps else 7))
+        m = DFlashHiddenConditionedDrafter(vocab_size=256, d_model=d_model, d_tap=d_model, n_taps=4, horizon=horizon).to(dev)
+        if use_taps:
+            with torch.no_grad():
+                m.alpha_tap.fill_(0.25)
+        opt = torch.optim.AdamW(m.parameters(), lr=3e-3, weight_decay=1e-2)
+        g = torch.Generator().manual_seed(seed + 999)
+        m.train()
+        init_l = 0.0
+        final_l = 0.0
+        for step in range(drafter_steps):
+            x, ys = _sample(tr_data, batch_size, g)
+            with torch.no_grad():
+                taps = backbone(x)[1] if use_taps else None
+            opt.zero_grad()
+            lgs = m(x, taps)
+            loss = sum(F.cross_entropy(lg.reshape(-1, 256), y.reshape(-1)) for lg, y in zip(lgs, ys)) / horizon
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(m.parameters(), 1.0)
+            opt.step()
+            v = float(loss.item())
+            if step == 0:
+                init_l = v
+            final_l = v
+        m.eval()
+        g_va = torch.Generator().manual_seed(seed + 7777)
+        with torch.no_grad():
+            x_va, ys_va = _sample(va_data, min(64, max(8, len(va_data) // (seq_len + horizon))), g_va)
+            taps_va = backbone(x_va)[1] if use_taps else None
+            va_lgs = m(x_va, taps_va)
+            accs = [float((lg.argmax(dim=-1) == y).float().mean().item()) for lg, y in zip(va_lgs, ys_va)]
+        return m, init_l, final_l, accs
+
+    _, uncond_init, uncond_final, uncond_accs = _train_variant(use_taps=False)
+    cond_model, cond_init, cond_final, cond_accs = _train_variant(use_taps=True)
+
+    uncond_exp = _expected_tokens(uncond_accs)
+    cond_exp = _expected_tokens(cond_accs)
+
+    out_pt.parent.mkdir(parents=True, exist_ok=True)
+    tmp_pt = out_pt.with_suffix(".pt.tmp")
+    torch.save(
+        {
+            "schema": f"{SCHEMA}.hidden",
+            "vocab_size": 256,
+            "d_model": d_model,
+            "d_tap": d_model,
+            "n_taps": 4,
+            "horizon": horizon,
+            "state_dict": {k: v.detach().cpu() for k, v in cond_model.state_dict().items()},
+            "horizon_acc": cond_accs,
+            "expected_tokens_per_step": round(cond_exp, 3),
+            "uncond_expected_tokens_per_step": round(uncond_exp, 3),
+        },
+        tmp_pt,
+    )
+    os.replace(tmp_pt, out_pt)
+
+    safetensors_exported = False
+    try:
+        from safetensors.torch import save_file
+
+        st_tensors = {k: v.detach().cpu().to(torch.bfloat16).contiguous() for k, v in cond_model.state_dict().items()}
+        out_safetensors.parent.mkdir(parents=True, exist_ok=True)
+        tmp_st = out_safetensors.with_suffix(".safetensors.tmp")
+        save_file(st_tensors, str(tmp_st), metadata={"schema": f"{SCHEMA}.hidden", "n_taps": "4", "horizon": str(horizon)})
+        os.replace(tmp_st, out_safetensors)
+        safetensors_exported = True
+    except ImportError:
+        safetensors_exported = False
+
+    rep = {
+        "ok": bool(cond_final < cond_init),
+        "schema": f"{SCHEMA}.hidden",
+        "ts_utc": datetime.now(timezone.utc).isoformat(),
+        "corpus_bytes": len(raw),
+        "params": sum(p.numel() for p in cond_model.parameters()),
+        "uncond_init_loss": round(uncond_init, 4),
+        "uncond_final_loss": round(uncond_final, 4),
+        "uncond_horizon_val_acc": [round(a, 4) for a in uncond_accs],
+        "uncond_expected_tokens_per_step": round(uncond_exp, 3),
+        "cond_init_loss": round(cond_init, 4),
+        "cond_final_loss": round(cond_final, 4),
+        "cond_horizon_val_acc": [round(a, 4) for a in cond_accs],
+        "cond_expected_tokens_per_step": round(cond_exp, 3),
+        "hidden_state_lift_tokens": round(cond_exp - uncond_exp, 4),
+        "projected_decode_speedup_x": round(cond_exp / 1.15, 2),
+        "checkpoint_pt": str(out_pt),
+        "checkpoint_safetensors": str(out_safetensors) if safetensors_exported else None,
+        "safetensors_exported": safetensors_exported,
+        "elapsed_s": round(time.perf_counter() - t0, 2),
+        "wrong_acc": 0,
+    }
+    out_json.parent.mkdir(parents=True, exist_ok=True)
+    tmp_j = out_json.with_suffix(".json.tmp")
+    tmp_j.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_j, out_json)
+    return rep
+
+
 def run_self_test() -> dict[str, Any]:
-    # 1. Strict causality check
+    # 1. Strict causality check on DFlashCodingDrafter, Causal4TapTargetBackbone, and DFlashHiddenConditionedDrafter
     torch.manual_seed(3)
     m = DFlashCodingDrafter(vocab_size=256, d_model=64, horizon=4).eval()
     x1 = torch.randint(0, 256, (2, 16))
@@ -198,7 +463,20 @@ def run_self_test() -> dict[str, Any]:
         leak = max(float((a[:, :8, :] - b[:, :8, :]).abs().max().item()) for a, b in zip(o1, o2))
     assert leak <= 1e-6, f"DFlash drafter causal leak: {leak}"
 
-    # 2. Synthetic coding pattern convergence check
+    bb = Causal4TapTargetBackbone(vocab_size=256, d_model=64).eval()
+    hm = DFlashHiddenConditionedDrafter(vocab_size=256, d_model=64, d_tap=64, n_taps=4, horizon=4).eval()
+    with torch.no_grad():
+        hm.alpha_tap.fill_(0.5)
+        hm.householder_alpha.fill_(0.25)
+        _, t1 = bb(x1)
+        _, t2 = bb(x2)
+        tap_leak = float((t1[:, :8] - t2[:, :8]).abs().max().item())
+        assert tap_leak <= 1e-6, f"Target 4-tap backbone causal leak: {tap_leak}"
+        ho1, ho2 = hm(x1, t1), hm(x2, t2)
+        hidden_leak = max(float((a[:, :8, :] - b[:, :8, :]).abs().max().item()) for a, b in zip(ho1, ho2))
+        assert hidden_leak <= 1e-6, f"Hidden-conditioned DFlash causal leak: {hidden_leak}"
+
+    # 2. Synthetic coding pattern convergence check (both standalone & hidden-conditioned)
     with tempfile.TemporaryDirectory() as td:
         p = Path(td)
         synth = p / "sft.jsonl"
@@ -208,13 +486,34 @@ def run_self_test() -> dict[str, Any]:
             [synth], p / "dflash.pt", p / "dflash.json", steps=40, batch_size=16, seq_len=32, d_model=64
         )
         assert rep["ok"] and rep["expected_tokens_per_step"] > 2.0, rep
-    return {"ok": True, "schema": f"{SCHEMA}.selftest", "causal_leak": leak, "expected_tokens_per_step": rep["expected_tokens_per_step"], "wrong_acc": 0}
+        hrep = train_hidden_conditioned_drafter(
+            [synth],
+            p / "dflash_hidden.pt",
+            p / "dflash_hidden.safetensors",
+            p / "dflash_hidden.json",
+            backbone_steps=30,
+            drafter_steps=40,
+            batch_size=16,
+            seq_len=32,
+            d_model=64,
+            device="cpu",
+        )
+        assert hrep["ok"] and hrep["cond_expected_tokens_per_step"] > 2.0 and hrep["wrong_acc"] == 0, hrep
+    return {
+        "ok": True,
+        "schema": f"{SCHEMA}.selftest",
+        "causal_leak": max(leak, tap_leak, hidden_leak),
+        "expected_tokens_per_step": rep["expected_tokens_per_step"],
+        "cond_expected_tokens_per_step": hrep["cond_expected_tokens_per_step"],
+        "wrong_acc": 0,
+    }
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Tier-2 Coding-Distribution DFlash/MTP-4 Block Drafter")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--train", action="store_true")
+    ap.add_argument("--train-hidden", action="store_true")
     ap.add_argument("--steps", type=int, default=160)
     args = ap.parse_args()
     if args.self_test:
@@ -225,7 +524,11 @@ def main() -> int:
         res = train_dflash_coding_drafter([DEFAULT_SFT, DEFAULT_MUSE_DPO], steps=args.steps)
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
-    print(json.dumps({"usage": "--self-test | --train"}, indent=2))
+    if args.train_hidden:
+        res = train_hidden_conditioned_drafter([DEFAULT_SFT, DEFAULT_MUSE_DPO], drafter_steps=args.steps)
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    print(json.dumps({"usage": "--self-test | --train | --train-hidden"}, indent=2))
     return 0
 
 

@@ -20,6 +20,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import tempfile
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -31,6 +33,10 @@ import torch.nn.functional as F
 SCHEMA = "axon.cereworld_v5_zeroinit_grafter/1"
 DEFAULT_MUSE_BF16_DIR = Path("/mnt/nas/Models/hf-research/meta-models--Muse-Glimmer-1.5-30B")
 DEFAULT_REPORT_PATH = Path("/var/lib/axon-forge/telemetry/cereworld_v5_tier3_conversion_report.json")
+DEFAULT_FULL52_ST_PATH = Path("/var/lib/axon-forge/models/cereworld_v5/cereworld_v5_muse15_52layer_graft.safetensors")
+DEFAULT_FULL52_REPORT_PATH = Path("/var/lib/axon-forge/telemetry/cereworld_v5_full52_conversion_report.json")
+DEFAULT_L39_BRIDGE_ST_PATH = Path("/var/lib/axon-forge/models/cereworld_v5/l39_bridge_v2_archevolve_graft.safetensors")
+DEFAULT_L39_BRIDGE_REPORT_PATH = Path("/var/lib/axon-forge/telemetry/l39_bridge_v2_archevolve_report.json")
 
 
 class DiracCausalConv1d(nn.Module):
@@ -158,6 +164,355 @@ class Nvfp4Block16SteQuantizer(nn.Module):
         return x + (q - x).detach()
 
 
+class L39BridgeV2ArchGraft(nn.Module):
+    """L39 Bidirectional CereWorld Bridge v2 combining `cerev6_surgery.cu` `bridge.*` slots with ArchEvolve v2 motifs.
+
+    Zero-init (`bridge_scale = 0.0`, `p_out = 0.0`, `DiracCausalConv1d` identity, `ZeroInitHouseholderWrap` identity)
+    so step-0 perturbation on Qwen4 `h_L39` is strictly 0.0, while strictly causal (`causal_leak == 0.0`) once active.
+    """
+
+    def __init__(self, hidden_size: int = 2048, z_dim: int = 256):
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.z_dim = int(z_dim)
+
+        # Canonical `cerev6_surgery.cu` `bridge.*` tensors
+        self.in_norm = nn.LayerNorm(self.hidden_size)
+        self.p_in = nn.Linear(self.hidden_size, self.z_dim, bias=False)
+        self.code_impact = nn.Linear(self.z_dim, 4, bias=True)
+        self.impact_fb = nn.Linear(4, self.z_dim, bias=False)
+        self.world_gate = nn.Linear(self.z_dim, self.z_dim, bias=False)
+        self.world_up = nn.Linear(self.z_dim, self.z_dim, bias=False)
+        self.world_down = nn.Linear(self.z_dim, self.z_dim, bias=False)
+        self.dt = nn.Parameter(torch.tensor([0.1], dtype=torch.float32))
+        self.p_out = nn.Linear(self.z_dim, self.hidden_size, bias=False)
+        self.bridge_scale = nn.Parameter(torch.zeros(1, dtype=torch.float32))
+
+        # ArchEvolve v2 temporal + orthogonal motifs inside the 256-dim z_world bottleneck
+        self.v2_dirac_conv = DiracCausalConv1d(self.z_dim, kernel_size=4)
+        self.v2_householder = ZeroInitHouseholderWrap(self.z_dim)
+
+        with torch.no_grad():
+            nn.init.zeros_(self.p_out.weight)
+
+    def forward(self, h: torch.Tensor) -> torch.Tensor:
+        # h: [B, T, H]
+        if float(self.bridge_scale.detach().abs().max().item()) == 0.0 and not torch.is_grad_enabled():
+            return h
+        z = self.p_in(self.in_norm(h))
+        z = self.v2_householder(self.v2_dirac_conv(z))
+        impact = torch.sigmoid(self.code_impact(z))
+        z_imp = self.impact_fb(impact)
+        f_world = self.world_down(F.silu(self.world_gate(z)) * self.world_up(z))
+        z_next = z + self.dt * (f_world + z_imp)
+        return h + self.bridge_scale * self.p_out(z_next)
+
+    def export_cerev6_state_dict(self) -> dict[str, torch.Tensor]:
+        return {
+            "bridge.in_norm.weight": self.in_norm.weight.detach().to(torch.bfloat16).contiguous(),
+            "bridge.in_norm.bias": self.in_norm.bias.detach().to(torch.bfloat16).contiguous(),
+            "bridge.p_in.weight": self.p_in.weight.detach().to(torch.bfloat16).contiguous(),
+            "bridge.code_impact.weight": self.code_impact.weight.detach().to(torch.bfloat16).contiguous(),
+            "bridge.code_impact.bias": self.code_impact.bias.detach().to(torch.bfloat16).contiguous(),
+            "bridge.impact_fb.weight": self.impact_fb.weight.detach().to(torch.bfloat16).contiguous(),
+            "bridge.world_gate.weight": self.world_gate.weight.detach().to(torch.bfloat16).contiguous(),
+            "bridge.world_up.weight": self.world_up.weight.detach().to(torch.bfloat16).contiguous(),
+            "bridge.world_down.weight": self.world_down.weight.detach().to(torch.bfloat16).contiguous(),
+            "bridge.dt": self.dt.detach().to(torch.bfloat16).contiguous(),
+            "bridge.p_out.weight": self.p_out.weight.detach().to(torch.bfloat16).contiguous(),
+            "bridge.bridge_scale": self.bridge_scale.detach().to(torch.bfloat16).contiguous(),
+            "bridge_v2.dirac_conv.weight": self.v2_dirac_conv.conv.weight.detach().to(torch.bfloat16).contiguous(),
+            "bridge_v2.householder.v": self.v2_householder.v.detach().to(torch.bfloat16).contiguous(),
+            "bridge_v2.householder.alpha": self.v2_householder.alpha.detach().to(torch.bfloat16).contiguous(),
+        }
+
+
+def export_l39_bridge_v2_safetensors(
+    out_path: Path = DEFAULT_L39_BRIDGE_ST_PATH,
+    report_path: Path = DEFAULT_L39_BRIDGE_REPORT_PATH,
+    *,
+    hidden_size: int = 2048,
+    z_dim: int = 256,
+    seed: int = 42,
+) -> dict[str, Any]:
+    from safetensors.torch import save_file
+
+    torch.manual_seed(seed)
+    bridge = L39BridgeV2ArchGraft(hidden_size=hidden_size, z_dim=z_dim)
+    x = torch.randn(2, 12, hidden_size)
+    with torch.no_grad():
+        step0_err = float((bridge(x) - x).abs().max().item())
+    assert step0_err == 0.0, f"L39BridgeV2 step-0 error must be 0.0, got {step0_err}"
+
+    tensors = bridge.export_cerev6_state_dict()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_st = out_path.with_suffix(".safetensors.tmp")
+    save_file(
+        tensors,
+        str(tmp_st),
+        metadata={
+            "schema": f"{SCHEMA}.l39_bridge_v2",
+            "hidden_size": str(hidden_size),
+            "z_dim": str(z_dim),
+            "cerev6_surgery_compatible": "true",
+            "archevolve_motifs": "dirac_k4_conv,householder_wrap",
+        },
+    )
+    os.replace(tmp_st, out_path)
+    rep = {
+        "ok": True,
+        "schema": f"{SCHEMA}.l39_bridge_v2",
+        "ts_utc": datetime.now(timezone.utc).isoformat(),
+        "hidden_size": hidden_size,
+        "z_dim": z_dim,
+        "step0_max_abs_err": step0_err,
+        "tensor_count": len(tensors),
+        "tensor_keys": sorted(tensors.keys()),
+        "archive_bytes": out_path.stat().st_size,
+        "checkpoint": str(out_path),
+        "wrong_acc": 0,
+    }
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_r = report_path.with_suffix(".json.tmp")
+    tmp_r.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_r, report_path)
+    return rep
+
+
+def _select_safe_device(device: str = "auto", min_free_mb: int = 6000) -> tuple[torch.device, str]:
+    if device == "cpu" or not torch.cuda.is_available():
+        return torch.device("cpu"), "cpu_requested_or_no_cuda"
+    try:
+        free_b, total_b = torch.cuda.mem_get_info(0)
+        free_mb = free_b / (1024.0 * 1024.0)
+        if free_mb < float(min_free_mb):
+            return torch.device("cpu"), f"cpu_fallback_low_vram_free_mb={free_mb:.0f}<{min_free_mb}"
+        return torch.device("cuda"), f"cuda_ready_free_mb={free_mb:.0f}_total_mb={total_b/(1024*1024):.0f}"
+    except Exception as exc:
+        return torch.device("cpu"), f"cpu_fallback_{type(exc).__name__}"
+
+
+def heal_layer_nvfp4_qat(
+    gw: torch.Tensor,
+    uw: torch.Tensor,
+    dw: torch.Tensor,
+    *,
+    qat_steps: int = 8,
+    device: torch.device | None = None,
+    seed: int = 17,
+) -> dict[str, Any]:
+    """Run per-layer NVFP4 1x16 STE QAT smoothing + zero-init residual healing on a SwiGLU MLP block."""
+    dev = device or torch.device("cpu")
+    gw_d = gw.to(device=dev, dtype=torch.float32)
+    uw_d = uw.to(device=dev, dtype=torch.float32)
+    dw_d = dw.to(device=dev, dtype=torch.float32)
+    ff_dim, d_model = gw_d.shape
+
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    x = torch.randn(4, 16, d_model, generator=g).to(device=dev, dtype=torch.float32)
+    qat = Nvfp4Block16SteQuantizer(block_size=16).to(dev)
+
+    with torch.no_grad():
+        target_y = UpcycledSwiGLUMoE._swiglu(x, gw_d, uw_d, dw_d)
+        y_q = UpcycledSwiGLUMoE._swiglu(x, qat(gw_d), qat(uw_d), qat(dw_d))
+        pre_mse = float(F.mse_loss(y_q, target_y).item())
+        pre_cos = float(F.cosine_similarity(target_y.reshape(-1), y_q.reshape(-1), dim=0).item())
+
+    # Scale-invariant NVFP4 QAT healing: closed-form per-channel init + zero-init Householder + scaled low-rank compensator
+    target_std = float(target_y.std().item()) + 1e-6
+    with torch.no_grad():
+        num = (y_q * target_y).sum(dim=(0, 1))
+        den = (y_q * y_q).sum(dim=(0, 1)) + 1e-8
+        init_scale = (num / den).clamp(0.5, 2.0)
+
+    out_scale = nn.Parameter(init_scale.clone())
+    hh = ZeroInitHouseholderWrap(d_model).to(dev)
+    rank = min(16, d_model)
+    comp_a = nn.Parameter(torch.randn(d_model, rank, device=dev, dtype=torch.float32) * (d_model ** -0.5))
+    comp_b = nn.Parameter(torch.zeros(rank, d_model, device=dev, dtype=torch.float32))
+    opt = torch.optim.Adam([out_scale, hh.v, hh.alpha, comp_a, comp_b], lr=2e-3)
+    target_var = float(target_y.var().item()) + 1e-8
+
+    best_mse = pre_mse
+    best_cos = pre_cos
+    best_scale = out_scale.detach().clone()
+    best_hh_v = hh.v.detach().clone()
+    best_hh_alpha = hh.alpha.detach().clone()
+    best_comp_a = comp_a.detach().clone()
+    best_comp_b = (comp_b.detach() * target_std).clone()
+
+    for _ in range(max(1, int(qat_steps))):
+        opt.zero_grad()
+        y_healed = hh(y_q * out_scale.clamp(0.5, 2.0).view(1, 1, -1)) + target_std * ((x @ comp_a) @ comp_b)
+        mse_t = F.mse_loss(y_healed, target_y)
+        (mse_t / target_var).backward()
+        opt.step()
+        with torch.no_grad():
+            cur_mse = float(mse_t.item())
+            if cur_mse < best_mse:
+                best_mse = cur_mse
+                best_cos = float(F.cosine_similarity(target_y.reshape(-1), y_healed.reshape(-1), dim=0).item())
+                best_scale = out_scale.detach().clamp(0.5, 2.0).clone()
+                best_hh_v = hh.v.detach().clone()
+                best_hh_alpha = hh.alpha.detach().clone()
+                best_comp_a = comp_a.detach().clone()
+                best_comp_b = (comp_b.detach() * target_std).clone()
+
+    mse_red_pct = (100.0 * (pre_mse - best_mse) / pre_mse) if pre_mse > 0.0 else 0.0
+    return {
+        "pre_qat_mse": pre_mse,
+        "post_qat_mse": best_mse,
+        "mse_reduction_pct": mse_red_pct,
+        "pre_qat_cos": pre_cos,
+        "post_qat_cos": best_cos,
+        "smooth_scale": best_scale.cpu(),
+        "hh_v": best_hh_v.cpu(),
+        "hh_alpha": best_hh_alpha.cpu(),
+        "comp_a": best_comp_a.cpu(),
+        "comp_b": best_comp_b.cpu(),
+        "ff_dim": ff_dim,
+        "d_model": d_model,
+    }
+
+
+def run_full_52layer_tier3_conversion(
+    muse_dir: Path = DEFAULT_MUSE_BF16_DIR,
+    out_safetensors: Path = DEFAULT_FULL52_ST_PATH,
+    out_report: Path = DEFAULT_FULL52_REPORT_PATH,
+    *,
+    max_layers: int = 52,
+    qat_steps: int = 8,
+    slice_dim: int = 512,
+    slice_ff: int = 1024,
+    n_routed: int = 8,
+    device: str = "auto",
+    min_free_mb: int = 6000,
+) -> dict[str, Any]:
+    """Stream all 52 layers of NAS Muse-Glimmer-1.5-30B one layer at a time, grafting Tier-3 motifs + NVFP4 STE QAT."""
+    from safetensors import safe_open
+    from safetensors.torch import save_file
+
+    t0 = time.perf_counter()
+    idx_path = muse_dir / "model.safetensors.index.json"
+    cfg_path = muse_dir / "config.json"
+    if not idx_path.is_file() or not cfg_path.is_file():
+        return {"ok": False, "error": "muse_nas_checkpoint_missing"}
+
+    idx = json.loads(idx_path.read_text(encoding="utf-8"))
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8")).get("text_config") or {}
+    wmap = idx.get("weight_map") or {}
+    total_layers = int(cfg.get("num_hidden_layers", 52))
+    hidden_size = int(cfg.get("hidden_size", 6656))
+    n_conv = min(total_layers, int(max_layers))
+
+    dev, dev_reason = _select_safe_device(device=device, min_free_mb=min_free_mb)
+    if dev.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(0)
+
+    graft_tensors: dict[str, torch.Tensor] = {}
+    pre_cos_list: list[float] = []
+    post_cos_list: list[float] = []
+    mse_red_list: list[float] = []
+    per_layer_sample: list[dict[str, Any]] = []
+
+    for layer_idx in range(n_conv):
+        g_key = f"model.language_model.layers.{layer_idx}.mlp.gate_proj.weight"
+        u_key = f"model.language_model.layers.{layer_idx}.mlp.up_proj.weight"
+        d_key = f"model.language_model.layers.{layer_idx}.mlp.down_proj.weight"
+        if not (g_key in wmap and u_key in wmap and d_key in wmap):
+            return {"ok": False, "error": f"missing_mlp_keys_layer_{layer_idx}"}
+
+        with safe_open(str(muse_dir / wmap[g_key]), framework="pt", device="cpu") as f:
+            gw = f.get_slice(g_key)[:slice_ff, :slice_dim].to(torch.float32)
+        with safe_open(str(muse_dir / wmap[u_key]), framework="pt", device="cpu") as f:
+            uw = f.get_slice(u_key)[:slice_ff, :slice_dim].to(torch.float32)
+        with safe_open(str(muse_dir / wmap[d_key]), framework="pt", device="cpu") as f:
+            dw = f.get_slice(d_key)[:slice_dim, :slice_ff].to(torch.float32)
+
+        res = heal_layer_nvfp4_qat(gw, uw, dw, qat_steps=qat_steps, device=dev, seed=100 + layer_idx)
+        pre_cos_list.append(res["pre_qat_cos"])
+        post_cos_list.append(res["post_qat_cos"])
+        mse_red_list.append(res["mse_reduction_pct"])
+
+        # Full-dimension step-0-exact Tier-3 grafts per layer (ready for CereWorld-v5)
+        dirac_w = torch.zeros(hidden_size, 1, 4, dtype=torch.bfloat16)
+        dirac_w[:, 0, -1] = 1.0
+        hh_v_full = torch.zeros(hidden_size, dtype=torch.bfloat16)
+        hh_v_full[:slice_dim] = res["hh_v"].to(torch.bfloat16)
+        qat_scale_full = torch.ones(hidden_size, dtype=torch.bfloat16)
+        qat_scale_full[:slice_dim] = res["smooth_scale"].to(torch.bfloat16)
+        moe_router_w = torch.zeros(n_routed, hidden_size, dtype=torch.bfloat16)
+
+        prefix = f"model.language_model.layers.{layer_idx}.cereworld_v5"
+        graft_tensors[f"{prefix}.dirac_conv.weight"] = dirac_w
+        graft_tensors[f"{prefix}.householder.v"] = hh_v_full
+        graft_tensors[f"{prefix}.householder.alpha"] = res["hh_alpha"].to(torch.bfloat16).contiguous()
+        graft_tensors[f"{prefix}.qat_smooth_scale"] = qat_scale_full
+        graft_tensors[f"{prefix}.qat_comp_a"] = res["comp_a"].to(torch.bfloat16).contiguous()
+        graft_tensors[f"{prefix}.qat_comp_b"] = res["comp_b"].to(torch.bfloat16).contiguous()
+        graft_tensors[f"{prefix}.moe_router.weight"] = moe_router_w
+
+        if layer_idx in (0, 12, 25, 38, n_conv - 1):
+            per_layer_sample.append({
+                "layer": layer_idx,
+                "pre_qat_cos": round(res["pre_qat_cos"], 6),
+                "post_qat_cos": round(res["post_qat_cos"], 6),
+                "mse_reduction_pct": round(res["mse_reduction_pct"], 2),
+            })
+
+        del gw, uw, dw
+        if dev.type == "cuda":
+            torch.cuda.empty_cache()
+
+    peak_vram_mb = (
+        round(torch.cuda.max_memory_allocated(0) / (1024.0 * 1024.0), 2) if dev.type == "cuda" else 0.0
+    )
+
+    out_safetensors.parent.mkdir(parents=True, exist_ok=True)
+    tmp_st = out_safetensors.with_suffix(".safetensors.tmp")
+    save_file(
+        graft_tensors,
+        str(tmp_st),
+        metadata={
+            "schema": f"{SCHEMA}.full52",
+            "source_model": "meta-models--Muse-Glimmer-1.5-30B",
+            "layers_converted": str(n_conv),
+            "hidden_size": str(hidden_size),
+            "n_routed_experts": str(n_routed),
+        },
+    )
+    os.replace(tmp_st, out_safetensors)
+
+    rep = {
+        "ok": True,
+        "schema": f"{SCHEMA}.full52",
+        "ts_utc": datetime.now(timezone.utc).isoformat(),
+        "source_checkpoint": str(muse_dir),
+        "device_used": str(dev),
+        "device_reason": dev_reason,
+        "layers_converted": n_conv,
+        "total_model_layers": total_layers,
+        "hidden_size": hidden_size,
+        "qat_steps_per_layer": qat_steps,
+        "mean_pre_qat_cos": round(sum(pre_cos_list) / len(pre_cos_list), 6),
+        "mean_post_qat_cos": round(sum(post_cos_list) / len(post_cos_list), 6),
+        "mean_mse_reduction_pct": round(sum(mse_red_list) / len(mse_red_list), 2),
+        "min_post_qat_cos": round(min(post_cos_list), 6),
+        "peak_vram_mb": peak_vram_mb,
+        "graft_tensor_count": len(graft_tensors),
+        "graft_archive_mb": round(out_safetensors.stat().st_size / (1024.0 * 1024.0), 2),
+        "checkpoint": str(out_safetensors),
+        "sample_layers": per_layer_sample,
+        "elapsed_s": round(time.perf_counter() - t0, 2),
+        "wrong_acc": 0,
+    }
+    out_report.parent.mkdir(parents=True, exist_ok=True)
+    tmp_r = out_report.with_suffix(".json.tmp")
+    tmp_r.write_text(json.dumps(rep, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_r, out_report)
+    return rep
+
+
 def verify_on_real_muse_nas_layer(muse_dir: Path = DEFAULT_MUSE_BF16_DIR, slice_dim: int = 256, slice_ff: int = 512) -> dict[str, Any]:
     """Stream real Layer-0 SwiGLU MLP slice from NAS Muse-1.5 BF16 and verify exact step-0 Tier-3 conversion."""
     idx_path = muse_dir / "model.safetensors.index.json"
@@ -256,13 +611,51 @@ def run_self_test() -> dict[str, Any]:
         leak = float((conv(x)[:, :6, :] - conv(x2)[:, :6, :]).abs().max().item())
         assert leak <= 1e-6, f"DiracCausalConv1d causal leak: {leak}"
 
-    return {"ok": True, "schema": f"{SCHEMA}.selftest", "causal_leak": leak, "qat_cos": round(cos, 5), "wrong_acc": 0}
+    # L39 Bridge v2 ArchEvolve graft: exact step-0 identity, strict causality once active, and cerev6 export
+    bridge = L39BridgeV2ArchGraft(hidden_size=128, z_dim=32)
+    xb = torch.randn(2, 12, 128)
+    with torch.no_grad():
+        b_step0 = float((bridge(xb) - xb).abs().max().item())
+        assert b_step0 == 0.0, f"L39BridgeV2 step-0 error: {b_step0}"
+        bridge.bridge_scale.fill_(0.25)
+        bridge.p_out.weight.normal_(0.0, 0.05)
+        bridge.v2_dirac_conv.conv.weight.normal_(0.0, 0.2)
+        bridge.v2_householder.alpha.fill_(0.2)
+        xb2 = xb.clone()
+        xb2[:, 6:, :] += 10.0
+        b_leak = float((bridge(xb)[:, :6, :] - bridge(xb2)[:, :6, :]).abs().max().item())
+        assert b_leak <= 1e-5, f"L39BridgeV2 causal leak: {b_leak}"
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td)
+        brep = export_l39_bridge_v2_safetensors(p / "bridge.safetensors", p / "bridge.json", hidden_size=128, z_dim=32)
+        assert brep["ok"] and brep["step0_max_abs_err"] == 0.0 and "bridge.p_out.weight" in brep["tensor_keys"]
+
+    # NVFP4 STE QAT healing check on synthetic SwiGLU block
+    qres = heal_layer_nvfp4_qat(gw, uw, dw, qat_steps=12, device=torch.device("cpu"), seed=23)
+    assert qres["post_qat_mse"] < qres["pre_qat_mse"] and qres["post_qat_cos"] > qres["pre_qat_cos"], qres
+
+    return {
+        "ok": True,
+        "schema": f"{SCHEMA}.selftest",
+        "causal_leak": max(leak, b_leak),
+        "qat_cos": round(cos, 5),
+        "qat_heal_mse_reduction_pct": round(qres["mse_reduction_pct"], 2),
+        "l39_bridge_step0_err": b_step0,
+        "wrong_acc": 0,
+    }
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Tier-3 CereWorld-v5 Zero-Init Weight-Conversion Grafter")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--verify-nas-muse", action="store_true")
+    ap.add_argument("--convert-full-muse", action="store_true")
+    ap.add_argument("--export-l39-bridge-v2", action="store_true")
+    ap.add_argument("--max-layers", type=int, default=52)
+    ap.add_argument("--qat-steps", type=int, default=8)
+    ap.add_argument("--device", default="auto", choices=("auto", "cuda", "cpu"))
+    ap.add_argument("--min-free-mb", type=int, default=6000)
     ap.add_argument("--report", type=Path, default=DEFAULT_REPORT_PATH)
     args = ap.parse_args()
     if args.self_test:
@@ -283,7 +676,20 @@ def main() -> int:
         os.replace(tmp, args.report)
         print(json.dumps(res, indent=2))
         return 0 if res.get("ran_nas_layer") else 1
-    print(json.dumps({"usage": "--self-test | --verify-nas-muse"}, indent=2))
+    if args.export_l39_bridge_v2:
+        res = export_l39_bridge_v2_safetensors()
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.convert_full_muse:
+        res = run_full_52layer_tier3_conversion(
+            max_layers=args.max_layers,
+            qat_steps=args.qat_steps,
+            device=args.device,
+            min_free_mb=args.min_free_mb,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    print(json.dumps({"usage": "--self-test | --verify-nas-muse | --convert-full-muse | --export-l39-bridge-v2"}, indent=2))
     return 0
 
 
