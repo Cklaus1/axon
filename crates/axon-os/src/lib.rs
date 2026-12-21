@@ -10,6 +10,7 @@
 //! `AxonCoreRuntime` (S6), and the CLI (S7).
 
 pub mod activity_monitor;
+pub mod app_sdk;
 pub mod ab_boot;
 pub mod appliance;
 pub mod approval;

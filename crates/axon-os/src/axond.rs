@@ -373,6 +373,7 @@ impl AxondState {
             "oobe.plan" => self.rpc_oobe_plan(sid, &req.params),
             "rbac.check" => self.rpc_rbac_check(sid, &req.params),
             "rsi.shadow_cycle" => self.rpc_rsi_shadow_cycle(sid, &req.params),
+            "app.validate" => self.rpc_app_validate(sid, &req.params),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
     }
@@ -384,6 +385,14 @@ impl AxondState {
     fn rpc_oobe_plan(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
         let _sess = self.require_active_session(sid)?;
         crate::oobe_rbac::OobeProfile::from_params(params)?.to_json()
+    }
+
+    fn rpc_app_validate(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let manifest: crate::app_sdk::AppManifest =
+            serde_json::from_value(params.clone()).map_err(|e| format!("app.validate: {e}"))?;
+        crate::app_sdk::validate_manifest(&manifest)?;
+        Ok(serde_json::json!({ "valid": true, "id": manifest.id, "kind": manifest.kind }))
     }
 
     fn rpc_rsi_shadow_cycle(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
