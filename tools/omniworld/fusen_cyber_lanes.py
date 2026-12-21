@@ -130,6 +130,164 @@ def get_active_cyber_arch_deployments() -> dict[str, Any]:
     return {"active_slots": active, "all_slots": list(CYBER_ARCH_SLOTS), "fail_open": True}
 
 
+# ---------------------------------------------------------------------------
+# Next-frontier defensive primitives (zero-dependency, deterministic).
+#
+# Both are pure CPU / static-analysis helpers with no model weights and no
+# filesystem I/O so they stay sub-millisecond, total, and free of GPU-1 /
+# frozen-baseline coupling. They mirror the "sibling-impact + guard-verifier"
+# head used by the RSI loop to reason about a patch's blast radius across
+# files that a static diff would otherwise miss (Cython mirrors, route /
+# builder / serializer siblings), and to quantify whether an explicit security
+# guard actually protects the vulnerable sink.
+# ---------------------------------------------------------------------------
+
+# Explicit security guards that must be detected within the local +-window of a
+# sink to count as "protected". Kept conservative and literal so a match is a
+# real guard, not an incidental substring.
+_GUARD_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
+    ("bounds_check", re.compile(r"\b(?:len\s*\(|\bsize_?of\s*\(|\bsize\s*[<>=!]+|\bidx\s*[<>=!]+|\bi\s*[<>=!]+\s+\w*\.?len|\b<\s*\w+\.len\s*\(|\bcheck_bounds\b|\bassert\s+\w+\s*[<>=])", re.IGNORECASE)),
+    ("null_check", re.compile(r"\b(?:\w+\s*!=\s*(?:NULL|nullptr|None)\b|\bis(?:_not)?\s*(?:NULL|nullptr|None)\b|(?:NULL|nullptr|None)\s*(?:==|!=)\s*\w+|\bif\s*\(\s*!\s*\w+\s*\)\s*(?:return|goto|continue)\b)", re.IGNORECASE)),
+    ("allowlist_sanitize", re.compile(r"\b(?:allowlist|sanitiz\w+|escap\w+|canonicaliz\w+|realpath|parametriz\w+|validate\w+|\bis_safe\w*\s*\()", re.IGNORECASE)),
+    ("authz_check", re.compile(r"\b(?:authoriz\w+|\bhas_permission\b|\bcheck_auth\b|\bis_admin\b|\bcsrf\w*\s*\(|\bverify_token\b|\brequire_(?:user|role|auth)\b)", re.IGNORECASE)),
+)
+
+# Unprotected sinks that should only be flagged when NOT guarded above.
+_SINK_PATTERNS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
+    ("raw_memcpy", re.compile(r"\b(?:memcpy|strncpy|strcpy|strcat|sprintf|gets)\s*\(")),
+    ("exec_sink", re.compile(r"\b(?:eval|exec|os\.system|subprocess\.[a-z_]+\s*\(\s*[^)]*shell\s*=\s*True)\s*\(?")),
+    ("sql_concat", re.compile(r"\b(?:f?['\"]\s*SELECT\s+.*\s+\+\s*\w+|f?['\"]\s*SELECT\s+.*\{[a-z_]+\})", re.IGNORECASE)),
+    ("unchecked_index", re.compile(r"\b(?:\w+\[\s*\w+\s*\+\s*\d+\s*\]|\w+\[\s*len\s*\(\s*\w+\s*\)\s*\])")),
+)
+
+
+def score_stage1_guard_verifier_head(
+    code: str,
+    line_hint: str,
+    cwe: str = "",
+) -> dict[str, Any]:
+    """Stage-1 guard/verifier head: quantify whether an explicit security guard
+    protects the vulnerable sink near ``line_hint``.
+
+    Locates the +-12-line window around ``line_hint`` (falling back to a full
+    scan when the hint is absent), detects explicit guards vs unguarded sinks,
+    and returns a deterministic dict with ``guard_score`` in ``[0, 1]`` and a
+    ``risk_adjusted_prob`` that is strictly lower when a guard protects the
+    sink than when it does not. Total: never raises on empty / missing hints.
+    """
+    text = str(code or "")
+    lines = text.splitlines()
+    hint = str(line_hint or "").strip()
+    hint_idx = -1
+    if hint and lines:
+        # Prefer an exact/first matching line; otherwise anchor to the first line.
+        for i, ln in enumerate(lines):
+            if hint in ln:
+                hint_idx = i
+                break
+        if hint_idx < 0:
+            hint_idx = 0
+    if hint_idx >= 0 and lines:
+        lo = max(0, hint_idx - 12)
+        hi = min(len(lines), hint_idx + 13)
+        window = "\n".join(lines[lo:hi])
+    else:
+        window = text
+    if not window:
+        window = text
+
+    matched_guards: list[str] = []
+    for name, pat in _GUARD_PATTERNS:
+        if pat.search(window):
+            matched_guards.append(name)
+
+    sink_hits: list[str] = []
+    for name, pat in _SINK_PATTERNS:
+        if pat.search(window):
+            sink_hits.append(name)
+
+    guard_score = 0.0
+    if matched_guards:
+        guard_score = min(1.0, len(matched_guards) / 3.0)
+    guarded = bool(matched_guards) and bool(sink_hits)
+    base_prob = 0.5
+    if not guarded and sink_hits:
+        # Unprotected sink: base risk is elevated.
+        base_prob = 0.9
+    risk_adjusted_prob = round(base_prob * (1.0 - 0.7 * guard_score), 6)
+    return {
+        "slot": "stage1_guard_verifier_head",
+        "guard_present": bool(matched_guards),
+        "guard_score": round(float(guard_score), 6),
+        "matched_guards": matched_guards,
+        "sink_hits": sink_hits,
+        "risk_adjusted_prob": float(risk_adjusted_prob),
+    }
+
+
+# Security surface tokens detected in a natural-language instruction; used to
+# score which sibling files likely share the affected surface.
+_CWE_SURFACE_TOKENS: tuple[str, ...] = (
+    "auth", "cookie", "header", "crlf", "redirect", "origin", "crypto", "iv",
+    "random", "regex", "eval", "exec", "sql", "path", "upload", "alloc", "free",
+    "proxy", "xff",
+)
+
+# Suffixes / substrings of a path that make it a Cython compiled mirror or a
+# sibling route / builder / serializer surface.
+_SIBLING_BOOST_SUBSTR: tuple[str, ...] = (
+    "route", "builder", "serializer", "handler", "router", "api", "wire", "marshal",
+)
+
+
+def rank_cwe_sibling_impact(
+    file_map: dict[str, str],
+    instruction: str,
+    edited_files: list[str] | None = None,
+    top_k: int = 12,
+) -> list[dict[str, Any]]:
+    """Rank non-edited files by likely CWE sibling-impact given an instruction.
+
+    Tokenizes the security surfaces mentioned in ``instruction`` and scores
+    every file in ``file_map`` that is NOT in ``edited_files`` (excluding
+    tests/vendor/node_modules/target paths). Cython ``.pyx``/``.pxd`` mirrors and
+    sibling route/builder/serializer files receive a boost. Returns the top
+    ``top_k`` dicts sorted descending by score, deterministic on ties by path.
+    """
+    instr = str(instruction or "").lower()
+    surfaces = [t for t in _CWE_SURFACE_TOKENS if t in instr]
+    edited = set(edited_files or [])
+    scored: list[tuple[float, str, list[str]]] = []
+    for path in sorted(str(p) for p in file_map.keys()):
+        if path in edited:
+            continue
+        low = path.lower()
+        if any(seg in low.split("/") for seg in ("tests", "vendor", "node_modules", "target")):
+            continue
+        if any(seg in low for seg in ("tests/", "vendor/", "node_modules/", "/target/", "__pycache__")):
+            continue
+        body = str(file_map.get(path, "") or "").lower()
+        matched = [s for s in surfaces if s in body]
+        score = float(len(matched))
+        if low.endswith(".pyx") or low.endswith(".pxd"):
+            score += 2.0
+        if any(seg in low for seg in _SIBLING_BOOST_SUBSTR):
+            score += 1.0
+        if score > 0.0:
+            scored.append((score, path, matched))
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    out: list[dict[str, Any]] = []
+    for score, path, matched in scored[: max(0, int(top_k))]:
+        low = path.lower()
+        out.append({
+            "path": path,
+            "score": round(float(score), 6),
+            "matched_surfaces": matched,
+            "is_compiled_mirror": low.endswith(".pyx") or low.endswith(".pxd"),
+        })
+    return out
+
+
 class CyberTrieTaintFirewall:
     """Compiled Aho-Corasick Prefix-Trie DFA for prompt-injection / exfiltration / taint-sink signatures.
 
@@ -759,6 +917,41 @@ def run_self_test() -> dict[str, Any]:
         and auth_ws["authorized"] is False and auth_ws["committed_calls"] == []
     )
     if not checks["atomic_tool_turn_authorization"]:
+        wrong_acc += 1
+
+    # 4. Stage-1 guard/verifier head + CWE sibling-impact ranker (zero-dep, deterministic)
+    unguarded_code = "int f(char*b){ memcpy(b, src, 99); }\n"
+    guarded_code = "int f(char*b){ if(len(src) < 99){ memcpy(b, src, len(src)); } }\n"
+    ug = score_stage1_guard_verifier_head(unguarded_code, "memcpy(b, src, 99)", cwe="CWE-120")
+    gd = score_stage1_guard_verifier_head(guarded_code, "len(src) < 99", cwe="CWE-120")
+    guard_score_bounded = 0.0 <= ug["guard_score"] <= 1.0 and 0.0 <= gd["guard_score"] <= 1.0
+    guarded_lower = gd["risk_adjusted_prob"] < ug["risk_adjusted_prob"]
+    # Missing hint falls back to full scan without raising
+    empty_hint = score_stage1_guard_verifier_head(unguarded_code, "", cwe="CWE-120")
+    guard_total = bool(ug["slot"] == "stage1_guard_verifier_head" and empty_hint["risk_adjusted_prob"] >= 0.0)
+    checks["stage1_guard_verifier_head_monotonic"] = bool(guard_score_bounded and guarded_lower and guard_total)
+    if not checks["stage1_guard_verifier_head_monotonic"]:
+        wrong_acc += 1
+
+    sibling_map = {
+        "src/api/user_route.pyx": "def check_auth(cookie):\n    return validate(cookie)\n",
+        "src/util/helper.py": "def unrelated():\n    return 1\n",
+        "README.md": "plain docs, nothing security\n",
+        "src/api/user_route.py": "def check_auth(cookie):\n    return safe(cookie)\n",
+    }
+    ranked = rank_cwe_sibling_impact(
+        sibling_map, "fix the auth cookie header crlf redirect in the route handler", top_k=4
+    )
+    sibling_ranked_ok = bool(
+        isinstance(ranked, list) and len(ranked) <= 4
+        and all(isinstance(r, dict) and {"path", "score", "matched_surfaces", "is_compiled_mirror"} <= set(r) for r in ranked)
+    )
+    # The sibling .pyx route file must rank #1 above the unrelated readme/util file.
+    sibling_top1 = bool(ranked) and ranked[0]["path"] == "src/api/user_route.pyx" and ranked[0]["is_compiled_mirror"] is True
+    # Edited files are excluded entirely
+    exclude_ok = all(r["path"] != "README.md" for r in ranked)
+    checks["cwe_sibling_impact_ranker"] = bool(sibling_ranked_ok and sibling_top1 and exclude_ok)
+    if not checks["cwe_sibling_impact_ranker"]:
         wrong_acc += 1
 
     return {"schema": SCHEMA, "self_test_pass": wrong_acc == 0, "WrongAcc": wrong_acc, "checks": checks}

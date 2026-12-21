@@ -694,6 +694,29 @@ def run_cyber_discovery_pass(
             f"Restore or evolve missing ArchEvolve cyber slot {ms}.",
             {"active_slots": active_slots},
         )
+
+    # 4b. Next-frontier ArchEvolve slots that live in `fusen_cyber_lanes` but are not
+    #     yet promoted into CYBER_ARCH_SLOTS. Emit a deterministic proposal for each
+    #     so a discovery shift can surface them. Existing expected_slots above are left
+    #     untouched to keep the unit tests' 4-slot contract green.
+    next_frontier_slots: dict[str, str] = {
+        "stage1_guard_verifier_head": (
+            "tools/omniworld/fusen_cyber_lanes.py::score_stage1_guard_verifier_head"
+        ),
+        "cwe_sibling_impact_ranker": (
+            "tools/omniworld/fusen_cyber_lanes.py::rank_cwe_sibling_impact"
+        ),
+    }
+    for _slot_name, _impl in next_frontier_slots.items():
+        if _slot_name in active_slots:
+            continue
+        _add_proposal(
+            "archevolve_cyber_slot_next_frontier",
+            _slot_name,
+            f"Adopt next-frontier defensive ArchEvolve slot {_slot_name} ({_impl}).",
+            {"active_slots": active_slots, "impl": _impl, "fail_open": True},
+        )
+
     if not proposals:
         # Always produce a bounded, deterministic next-frontier ArchEvolve hypothesis when queue is empty
         _add_proposal(
