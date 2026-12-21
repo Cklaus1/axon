@@ -747,6 +747,23 @@ body[data-shell-skin] #cereVoiceFbBtn{display:none !important}
     <div id="notifList" class="sc-meta">No notifications yet.</div>
   </div>
 
+  <div id="omniPimDrawer" class="inline-drawer" style="display:none;" aria-label="OmniPIM Mail Calendar Contacts and Two-Way Sync Hub">
+    <div class="sc-head">
+      <strong style="color:var(--accent);">&#9993; Mail / Calendar / Contacts Two-Way Sync Hub (10 Providers)</strong>
+      <button type="button" class="btn sm" onclick="toggleDrawer('omniPimDrawer', false)">Close</button>
+    </div>
+    <div id="pimStatus" class="sc-meta">Loading PIM status…</div>
+    <div id="pimProviders" class="sc-meta"></div>
+    <div id="pimOutbox" class="sc-meta"></div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">
+      <input id="pimAccountIn" placeholder="account_id (e.g. g1)" style="width:130px;padding:4px 8px;border-radius:6px;background:#091020;color:#fff;border:1px solid var(--border);" />
+      <input id="pimConfirmIn" placeholder="CONFIRM_SEND_1" style="width:150px;padding:4px 8px;border-radius:6px;background:#091020;color:#fff;border:1px solid var(--border);" />
+      <button type="button" class="btn sm" onclick="window.omniPimAction('pull_sync',{account_id:(document.getElementById('pimAccountIn')||{}).value||'g1'})">Pull Sync</button>
+      <button type="button" class="btn sm primary" onclick="window.omniPimAction('flush_outbox',{account_id:(document.getElementById('pimAccountIn')||{}).value||'g1',confirm_token:(document.getElementById('pimConfirmIn')||{}).value||''})">Approve &amp; Flush Outbox</button>
+    </div>
+    <div id="pimConflicts" class="sc-meta"></div>
+  </div>
+
   <!-- Inline Pair Machine & Auto-Connect Installers + Offline Local Boot -->
   <div id="pairPanel" class="inline-drawer" style="display:none;">
     <div class="sc-head">
@@ -907,6 +924,7 @@ body[data-shell-skin] #cereVoiceFbBtn{display:none !important}
     <button type="button" class="dock-btn" data-app-dock="mirooms" data-action-id="dock_mirooms" onclick="setMobileZone('canvas');openMiRoomsApp()"><span>&#128172; Rooms</span><span class="dock-dot"></span></button>
     <button type="button" class="dock-btn" data-app-dock="terminal" data-action-id="dock_terminal" onclick="setMobileZone('canvas');openTerminalTile()"><span>&#128421; Term</span><span class="dock-dot"></span></button>
     <button type="button" class="dock-btn" data-app-dock="remote" data-action-id="dock_remote" onclick="setMobileZone('canvas');openRemoteStreamCard()"><span>&#128250; Remote</span><span class="dock-dot"></span></button>
+    <button type="button" class="dock-btn" data-app-dock="pim" data-action-id="dock_pim" onclick="window.toggleOmniPimDrawer && window.toggleOmniPimDrawer()"><span>&#9993; Mail/Cal</span><span class="dock-dot"></span></button>
   </div>
   <div class="win-tb-right">
     <button type="button" class="win-tray-btn" id="winTraySwitchBtn" onclick="window.toggleRemoteAxondDrawer && window.toggleRemoteAxondDrawer()" title="RustDesk Fleet Switcher &amp; Native axond Cockpit (Alt+R)">&#9889; Switch / axond</button>
@@ -1097,6 +1115,28 @@ window.toggleDrawer = function(id, force){
     if (x && d !== id) x.style.display = 'none';
   });
   el.style.display = open ? 'flex' : 'none';
+};
+
+window.toggleOmniPimDrawer = function(){
+  const d = document.getElementById('omniPimDrawer');
+  if (!d) return;
+  const vis = d.style.display !== 'none';
+  d.style.display = vis ? 'none' : 'block';
+  if (!vis) fetch('/v1/omnisurface/pim/status').then(r=>r.json()).then(j=>{
+    const el = document.getElementById('pimStatus');
+    if (el) el.textContent = JSON.stringify(j.summary || {});
+    const prov = document.getElementById('pimProviders');
+    if (prov) prov.textContent = (j.providers||[]).map(p=>p.id).join(', ');
+    const ob = document.getElementById('pimOutbox');
+    if (ob) ob.textContent = 'Outbox: ' + (j.outbox||[]).length + ' items';
+    const cf = document.getElementById('pimConflicts');
+    if (cf) cf.textContent = 'Open conflicts: ' + (j.conflicts||[]).length;
+  }).catch(()=>{const el=document.getElementById('pimStatus');if(el)el.textContent='PIM status unavailable';});
+};
+
+window.omniPimAction = async function(action, body){
+  const r = await fetch('/v1/omnisurface/pim/action', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({action, ...(body||{})})});
+  return r.json();
 };
 
 window.showCcTab = function(tabId){
@@ -4621,6 +4661,15 @@ def run_self_test() -> dict[str, Any]:
     )
     checks["all_laws_desktop_shell_os_depth_and_rsi_verified"] = shell_ok
     if not checks["all_laws_desktop_shell_os_depth_and_rsi_verified"]:
+        wrong_acc += 1
+
+    # 4. PIM Sync Hub drawer + action endpoint verified
+    checks["pim_sync_hub_drawer_ok"] = (
+        "omniPimDrawer" in html_s
+        and "/v1/omnisurface/pim/action" in html_s
+        and "toggleOmniPimDrawer" in html_s
+    )
+    if not checks["pim_sync_hub_drawer_ok"]:
         wrong_acc += 1
 
     return {

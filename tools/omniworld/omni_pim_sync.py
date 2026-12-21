@@ -48,6 +48,7 @@ import socketserver
 import sqlite3
 import ssl
 import sys
+from xml.sax.saxutils import escape as _xml_escape
 import tempfile
 import threading
 import time
@@ -411,6 +412,14 @@ def serialize_vcf_contact(contact: dict[str, Any]) -> str:
         lines.append(f"ORG:{contact['org']}")
     lines.extend(["END:VCARD", ""])
     return "\r\n".join(lines)
+
+
+def _safe_filename_stem(raw: str) -> str:
+    """Sanitize a user-supplied filename stem to prevent path traversal."""
+    s = re.sub(r"[^a-zA-Z0-9._-]", "_", str(raw or "")).strip(".")
+    if not s or s in (".", ".."):
+        return "item"
+    return s[:96]
 
 
 def _scan_prompt_injection(text: str) -> list[str]:
@@ -888,7 +897,7 @@ class PimSyncEngine:
         xml_req = (
             '<?xml version="1.0" encoding="utf-8"?>'
             '<d:sync-collection xmlns:d="DAV:">'
-            f"<d:sync-token>{cur}</d:sync-token>"
+            f"<d:sync-token>{_xml_escape(cur)}</d:sync-token>"
             "<d:sync-level>1</d:sync-level>"
             "<d:prop><d:getetag/><d:calendar-data/><d:address-data/></d:prop>"
             "</d:sync-collection>"
@@ -1230,17 +1239,17 @@ class PimSyncEngine:
                 msg["To"] = payload.get("to", "")
                 msg["Subject"] = payload.get("subject", "")
                 msg.set_content(payload.get("body", ""))
-                (out_dir / f"{row['idempotency_key']}.eml").write_bytes(msg.as_bytes())
+                (out_dir / f"{_safe_filename_stem(str(row['idempotency_key']))}.eml").write_bytes(msg.as_bytes())
             elif resource == "calendar":
                 cdir = root / "calendar"
                 cdir.mkdir(parents=True, exist_ok=True)
                 uid = remote_id or payload.get("uid") or row["idempotency_key"]
-                (cdir / f"{uid}.ics").write_text(serialize_ics_event(payload), encoding="utf-8")
+                (cdir / f"{_safe_filename_stem(str(uid))}.ics").write_text(serialize_ics_event(payload), encoding="utf-8")
             elif resource == "contacts":
                 vdir = root / "contacts"
                 vdir.mkdir(parents=True, exist_ok=True)
                 uid = remote_id or payload.get("uid") or row["idempotency_key"]
-                (vdir / f"{uid}.vcf").write_text(serialize_vcf_contact(payload), encoding="utf-8")
+                (vdir / f"{_safe_filename_stem(str(uid))}.vcf").write_text(serialize_vcf_contact(payload), encoding="utf-8")
             return {"status": "sent"}
 
         if provider == "google":

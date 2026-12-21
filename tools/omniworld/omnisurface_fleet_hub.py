@@ -46,6 +46,7 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+from omni_pim_sync import PimSyncEngine  # type: ignore[import-not-found]
 from omnisurface_node_agent import (  # type: ignore[import-not-found]
     ALLOWED_CAPABILITIES,
     NodePolicyError,
@@ -148,6 +149,7 @@ class OmniSurfaceFleetHub:
         self.local_engine = OmniSurfaceNodeEngine()
         self.remote_switch = OmniSurfaceRemoteSwitch(state_dir=self.state_dir / "remote_switch")
         self.axond_bridge = OmniSurfaceAxondBridge()
+        self.pim_sync = PimSyncEngine(self.state_dir / "pim_sync.sqlite")
         self._data: dict[str, Any] = self._load()
 
     def _load(self) -> dict[str, Any]:
@@ -293,6 +295,82 @@ class OmniSurfaceFleetHub:
             "rooms": br.rooms_list().get("result", {}),
             "morning_diffs": br.morning_diffs().get("result", {}),
         }
+
+    def pim_status_snapshot(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "summary": self.pim_sync.status_summary(),
+            "providers": self.pim_sync.list_providers(),
+            "accounts": self.pim_sync.list_accounts(),
+            "outbox": self.pim_sync.list_outbox(),
+            "conflicts": self.pim_sync.list_conflicts("open"),
+        }
+
+    def handle_pim_action(self, action: str, body: dict[str, Any]) -> dict[str, Any]:
+        act = str(action or "status").strip().lower()
+        if act == "status":
+            return self.pim_status_snapshot()
+        if act == "providers":
+            return {"ok": True, "providers": self.pim_sync.list_providers()}
+        if act == "accounts":
+            return {"ok": True, "accounts": self.pim_sync.list_accounts()}
+        if act == "register_account":
+            return self.pim_sync.register_account(
+                account_id=str(body.get("account_id") or "acct"),
+                provider=str(body.get("provider") or "local_maildir"),
+                label=str(body.get("label") or ""),
+                email_address=str(body.get("email_address") or body.get("email") or ""),
+                endpoints=body.get("endpoints") if isinstance(body.get("endpoints"), dict) else None,
+                vault_handle=str(body.get("vault_handle") or ""),
+                read_only=bool(body.get("read_only", False)),
+            )
+        if act == "pull_sync":
+            return self.pim_sync.pull_sync(str(body.get("account_id") or ""))
+        if act == "items":
+            return {
+                "ok": True,
+                "items": self.pim_sync.list_items(
+                    account_id=str(body.get("account_id") or "") or None,
+                    resource=str(body.get("resource") or "") or None,
+                ),
+            }
+        if act == "enqueue_write":
+            return self.pim_sync.enqueue_write(
+                account_id=str(body.get("account_id") or ""),
+                action=str(body.get("write_action") or body.get("op") or "send_email"),
+                resource=str(body.get("resource") or "mail"),
+                payload=body.get("payload") if isinstance(body.get("payload"), dict) else {},
+                remote_id=str(body.get("remote_id") or ""),
+                base_etag=str(body.get("base_etag") or ""),
+                idempotency_key=str(body.get("idempotency_key") or "") or None,
+            )
+        if act == "outbox":
+            return {
+                "ok": True,
+                "outbox": self.pim_sync.list_outbox(
+                    account_id=str(body.get("account_id") or "") or None,
+                ),
+            }
+        if act == "flush_outbox":
+            return self.pim_sync.flush_outbox(
+                account_id=str(body.get("account_id") or ""),
+                confirm_token=str(body.get("confirm_token") or "") or None,
+                caller_taint=str(body.get("caller_taint") or "TRUSTED"),
+            )
+        if act == "conflicts":
+            return {
+                "ok": True,
+                "conflicts": self.pim_sync.list_conflicts(
+                    status=str(body.get("status") or "open"),
+                ),
+            }
+        if act == "resolve_conflict":
+            return self.pim_sync.resolve_conflict(
+                conflict_id=str(body.get("conflict_id") or ""),
+                strategy=str(body.get("strategy") or body.get("resolution") or "keep_local"),
+                merged_payload=body.get("merged_payload") if isinstance(body.get("merged_payload"), dict) else None,
+            )
+        raise ValueError(f"Unsupported PIM action {act!r}")
 
     def handle_axond_action(self, action: str, body: dict[str, Any]) -> dict[str, Any]:
         act = str(action or "status").strip().lower()
@@ -1245,6 +1323,38 @@ def run_self_test() -> dict[str, Any]:
             and pk_res.get("result", {}).get("kill_latch_tripped") is True
         )
         if not checks["remote_switch_and_axond_bridge_ok"]:
+            wrong_acc += 1
+
+        # PIM sync bridge: 10 providers registered + register_account + enqueue_write
+        # Wave S2: PIM Sync Hub bridge via handle_pim_action
+        provs = hub.handle_pim_action("providers", {}).get("providers", [])
+        reg = hub.handle_pim_action(
+            "register_account",
+            {
+                "account_id": "test_acct",
+                "provider": "local_maildir",
+                "label": "Test Maildir",
+                "email_address": "test@local",
+                "endpoints": {"root": str(Path(td) / "pim_test")},
+            },
+        )
+        enq = hub.handle_pim_action(
+            "enqueue_write",
+            {
+                "account_id": "test_acct",
+                "write_action": "send_email",
+                "resource": "mail",
+                "payload": {"to": "a@b.c", "subject": "hi", "body": "ok"},
+            },
+        )
+        fl = hub.handle_pim_action("flush_outbox", {"account_id": "test_acct", "confirm_token": "CONFIRM_HUB_1"})
+        checks["pim_sync_bridge_ok"] = (
+            len(provs) == 10
+            and reg.get("account_id") == "test_acct"
+            and bool(enq.get("outbox_id"))
+            and fl.get("sent") == 1
+        )
+        if not checks["pim_sync_bridge_ok"]:
             wrong_acc += 1
 
     return {
