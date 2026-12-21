@@ -39,13 +39,15 @@ class _WS:
             buf += chunk
         if b"101" not in buf.split(b"\r\n")[0]: raise ConnectionError(f"WS handshake failed: {buf[:200]!r}")
         self._id = 0
-    def _send(self, payload: bytes):
+    def _send_frame(self, opcode: int, payload: bytes):
         mask = secrets.token_bytes(4); masked = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
-        n = len(payload); hdr = bytearray([0x81])
+        n = len(payload); hdr = bytearray([0x80 | (opcode & 0x0F)])
         if n < 126: hdr.append(0x80 | n)
         elif n < 65536: hdr.append(0x80 | 126); hdr += struct.pack(">H", n)
         else: hdr.append(0x80 | 127); hdr += struct.pack(">Q", n)
         self.sock.sendall(bytes(hdr) + mask + masked)
+    def _send(self, payload: bytes):
+        self._send_frame(0x01, payload)
     def _recv_exact(self, n: int) -> bytes:
         buf = bytearray()
         while len(buf) < n:
@@ -69,8 +71,8 @@ class _WS:
             frame = self._recv_exact(ln) if ln else b""
             if mask:
                 frame = bytes(b ^ mask[i % 4] for i, b in enumerate(frame))
-            if op == 9:  # ping -> pong
-                self._send(b"")
+            if op == 9:  # ping -> RFC 6455 pong (0x8A)
+                self._send_frame(0x0A, frame)
                 continue
             if op == 10:  # pong
                 continue
@@ -111,25 +113,29 @@ class LiveChromiumCdp:
         self.tmpdir = tempfile.mkdtemp(prefix="omni-cdp-")
         args = [self.binary, "--headless=new" if self.headless else "--headless", f"--remote-debugging-port={self.port}", "--remote-debugging-address=127.0.0.1", f"--user-data-dir={self.tmpdir}", "--disable-gpu", "--no-sandbox", "--disable-dev-shm-usage", "about:blank"]
         self.proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        deadline = time.time() + 20
-        while time.time() < deadline:
-            if self.proc.poll() is not None: raise RuntimeError(f"chromium exited rc={self.proc.returncode}")
-            try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/json/version", timeout=2) as r: ver = json.load(r)
-                break
-            except Exception: time.sleep(0.2)
-        else: raise RuntimeError("chromium CDP endpoint timeout")
-        ws_url = ver.get("webSocketDebuggerUrl")
-        if not ws_url: raise RuntimeError("no webSocketDebuggerUrl")
-        self.ws = _WS(ws_url)
-        # Create a target and attach via flat session if needed; use browser-level Target.createTarget then connect to page ws.
         try:
-            r = self.ws.call("Target.createTarget", {"url": "about:blank"})
-            tid = r["result"]["targetId"]
-            r2 = self.ws.call("Target.attachToTarget", {"targetId": tid, "flatten": True})
-            self._session = r2["result"].get("sessionId")
-        except Exception: self._session = None
-        return self
+            deadline = time.time() + 20
+            while time.time() < deadline:
+                if self.proc.poll() is not None: raise RuntimeError(f"chromium exited rc={self.proc.returncode}")
+                try:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/json/version", timeout=2) as r: ver = json.load(r)
+                    break
+                except Exception: time.sleep(0.2)
+            else: raise RuntimeError("chromium CDP endpoint timeout")
+            ws_url = ver.get("webSocketDebuggerUrl")
+            if not ws_url: raise RuntimeError("no webSocketDebuggerUrl")
+            self.ws = _WS(ws_url)
+            # Create a target and attach via flat session if needed; use browser-level Target.createTarget then connect to page ws.
+            try:
+                r = self.ws.call("Target.createTarget", {"url": "about:blank"})
+                tid = r["result"]["targetId"]
+                r2 = self.ws.call("Target.attachToTarget", {"targetId": tid, "flatten": True})
+                self._session = r2["result"].get("sessionId")
+            except Exception: self._session = None
+            return self
+        except Exception:
+            self.close()
+            raise
     def _call(self, method, params=None):
         # Browser-level calls work for Target.*; page calls via sessionId if present.
         if self._session and not method.startswith("Target."):

@@ -19,6 +19,8 @@ All first-party Axon OS default apps live in `apps/` inside this repository for 
 | `axon.vault` | `apps/axon-vault` | `wasm_ui` | Human UI over `PersistentKeyring` (`AES-256-GCM`), Ed25519 CTAP2 passkeys & host-pinned agent tokens |
 | `axon.capture` | `apps/axon-capture` | `wayland_native` | Region screenshot + GPU-0 VA-API recorder with password-manager auto-redaction & local OCR/VLM |
 | `axon.preview` | `apps/axon-preview` | `wasm_ui` | Instant `Spacebar` Quick-Look viewer for Markdown, JSON/CSV, images & `.ax` files |
+| `axon.pim` | `apps/axon-pim` | `wasm_ui` | Unified Mail, Calendar & Contacts with 10-provider 2-way sync, `CONFIRM_*` outbox & Conflict Resolver |
+| `axon.browser` | `apps/axon-browser` | `wasm_ui` | Dual-Mode Semantic-First + Chromium CDP Browser with Spaces, AdBlock, Agent Firewall & Encrypted Tab Sync |
 
 ## Build, Audit & Verify
 

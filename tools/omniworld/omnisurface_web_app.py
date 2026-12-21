@@ -764,6 +764,23 @@ body[data-shell-skin] #cereVoiceFbBtn{display:none !important}
     <div id="pimConflicts" class="sc-meta"></div>
   </div>
 
+  <div id="omniBrowserDrawer" class="inline-drawer" style="display:none;" aria-label="Omni Browser Dual-Mode Spaces AdBlock Agent Firewall and Tab Sync">
+    <div class="sc-head">
+      <strong style="color:var(--accent);">&#127760; Omni Browser (Dual-Mode Semantic-First + Chromium CDP + Agent Firewall)</strong>
+      <button type="button" class="btn sm" onclick="toggleDrawer('omniBrowserDrawer', false)">Close</button>
+    </div>
+    <div id="omniBrowserStatus" class="sc-meta">Loading Omni Browser spaces, tabs &amp; firewall…</div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px;">
+      <input id="omniBrowserUrlIn" placeholder="https://docs.axon.local or omni://mail" style="width:240px;padding:4px 8px;border-radius:6px;background:#091020;color:#fff;border:1px solid var(--border);" />
+      <select id="omniBrowserSpaceIn" style="padding:4px 8px;border-radius:6px;background:#091020;color:#fff;border:1px solid var(--border);">
+        <option value="work">Work</option><option value="personal">Personal</option><option value="agent">Agent</option><option value="banking">Banking (Zero MV3)</option>
+      </select>
+      <button type="button" class="btn sm primary" onclick="window.omniBrowserAction('open_tab',{space_id:(document.getElementById('omniBrowserSpaceIn')||{}).value||'work',url:(document.getElementById('omniBrowserUrlIn')||{}).value||'https://docs.python.org/3/'})">Open Tab (Auto Dual-Mode)</button>
+      <button type="button" class="btn sm" onclick="window.omniBrowserAction('adblock_check',{url:(document.getElementById('omniBrowserUrlIn')||{}).value||'https://doubleclick.net/track?utm_source=x'})">Check AdBlock</button>
+    </div>
+    <div id="omniBrowserTabs" class="sc-meta"></div>
+  </div>
+
   <!-- Inline Pair Machine & Auto-Connect Installers + Offline Local Boot -->
   <div id="pairPanel" class="inline-drawer" style="display:none;">
     <div class="sc-head">
@@ -925,6 +942,7 @@ body[data-shell-skin] #cereVoiceFbBtn{display:none !important}
     <button type="button" class="dock-btn" data-app-dock="terminal" data-action-id="dock_terminal" onclick="setMobileZone('canvas');openTerminalTile()"><span>&#128421; Term</span><span class="dock-dot"></span></button>
     <button type="button" class="dock-btn" data-app-dock="remote" data-action-id="dock_remote" onclick="setMobileZone('canvas');openRemoteStreamCard()"><span>&#128250; Remote</span><span class="dock-dot"></span></button>
     <button type="button" class="dock-btn" data-app-dock="pim" data-action-id="dock_pim" onclick="window.toggleOmniPimDrawer && window.toggleOmniPimDrawer()"><span>&#9993; Mail/Cal</span><span class="dock-dot"></span></button>
+    <button type="button" class="dock-btn" data-app-dock="browser" data-action-id="dock_browser" onclick="window.toggleOmniBrowserDrawer && window.toggleOmniBrowserDrawer()"><span>&#127760; Browser</span><span class="dock-dot"></span></button>
   </div>
   <div class="win-tb-right">
     <button type="button" class="win-tray-btn" id="winTraySwitchBtn" onclick="window.toggleRemoteAxondDrawer && window.toggleRemoteAxondDrawer()" title="RustDesk Fleet Switcher &amp; Native axond Cockpit (Alt+R)">&#9889; Switch / axond</button>
@@ -1137,6 +1155,27 @@ window.toggleOmniPimDrawer = function(){
 window.omniPimAction = async function(action, body){
   const r = await fetch('/v1/omnisurface/pim/action', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({action, ...(body||{})})});
   return r.json();
+};
+
+window.toggleOmniBrowserDrawer = function(){
+  const d = document.getElementById('omniBrowserDrawer');
+  if (!d) return;
+  const vis = d.style.display !== 'none';
+  d.style.display = vis ? 'none' : 'block';
+  if (!vis) fetch('/v1/omnisurface/browser/status').then(r=>r.json()).then(j=>{
+    const el = document.getElementById('omniBrowserStatus');
+    if (el) el.textContent = 'Spaces: ' + (j.spaces||[]).map(s=>s.id).join(', ') + ' | AdBlock rules: ' + (j.adblock_rules||0);
+    const tb = document.getElementById('omniBrowserTabs');
+    if (tb) tb.textContent = 'Open tabs: ' + (j.tabs||[]).length + ' | Watchers: ' + (j.watchers||[]).length;
+  }).catch(()=>{const el=document.getElementById('omniBrowserStatus');if(el)el.textContent='Omni Browser status unavailable';});
+};
+
+window.omniBrowserAction = async function(action, body){
+  const r = await fetch('/v1/omnisurface/browser/action', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({action, ...(body||{})})});
+  const j = await r.json();
+  const tb = document.getElementById('omniBrowserTabs');
+  if (tb) tb.textContent = JSON.stringify(j);
+  return j;
 };
 
 window.showCcTab = function(tabId){
@@ -4670,6 +4709,15 @@ def run_self_test() -> dict[str, Any]:
         and "toggleOmniPimDrawer" in html_s
     )
     if not checks["pim_sync_hub_drawer_ok"]:
+        wrong_acc += 1
+
+    # 5. Omni Browser Dual-Mode drawer + action endpoint verified
+    checks["omni_browser_drawer_ok"] = (
+        "omniBrowserDrawer" in html_s
+        and "/v1/omnisurface/browser/action" in html_s
+        and "toggleOmniBrowserDrawer" in html_s
+    )
+    if not checks["omni_browser_drawer_ok"]:
         wrong_acc += 1
 
     return {

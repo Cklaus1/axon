@@ -46,6 +46,12 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+from omni_browser_cdp import (  # type: ignore[import-not-found]
+    MultiTabResearchSidecar,
+    SiteAgentFirewall,
+    WebMacroEngine,
+)
+from omni_browser_core import BrowserCore  # type: ignore[import-not-found]
 from omni_pim_sync import PimSyncEngine  # type: ignore[import-not-found]
 from omnisurface_node_agent import (  # type: ignore[import-not-found]
     ALLOWED_CAPABILITIES,
@@ -150,6 +156,10 @@ class OmniSurfaceFleetHub:
         self.remote_switch = OmniSurfaceRemoteSwitch(state_dir=self.state_dir / "remote_switch")
         self.axond_bridge = OmniSurfaceAxondBridge()
         self.pim_sync = PimSyncEngine(self.state_dir / "pim_sync.sqlite")
+        self.browser_core = BrowserCore(str(self.state_dir / "omni_browser.sqlite"))
+        self.browser_fw = SiteAgentFirewall()
+        self.browser_sidecar = MultiTabResearchSidecar()
+        self.browser_macros = WebMacroEngine()
         self._data: dict[str, Any] = self._load()
 
     def _load(self) -> dict[str, Any]:
@@ -371,6 +381,98 @@ class OmniSurfaceFleetHub:
                 merged_payload=body.get("merged_payload") if isinstance(body.get("merged_payload"), dict) else None,
             )
         raise ValueError(f"Unsupported PIM action {act!r}")
+
+    def browser_status_snapshot(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "spaces": self.browser_core.spaces(),
+            "tabs": self.browser_core.list_tabs(),
+            "split_view": getattr(self.browser_core, "split_view", None),
+            "site_permissions": dict(self.browser_fw.permissions),
+            "watchers": list(self.browser_macros.watchers),
+            "adblock_rules": len(self.browser_core.adblock.cookie_banner_rules()),
+        }
+
+    def handle_browser_action(self, action: str, body: dict[str, Any]) -> dict[str, Any]:
+        act = str(action or "status").strip().lower()
+        if act == "status":
+            return self.browser_status_snapshot()
+        if act == "open_tab":
+            space_id = str(body.get("space_id") or "work")
+            url = str(body.get("url") or "https://example.com")
+            title = str(body.get("title") or url)
+            parent_id = body.get("parent_tab_id")
+            mode = str(body.get("mode") or "auto")
+            tab = self.browser_core.open_tab(space_id, url, title, parent_tab_id=parent_id, mode=mode)
+            return {"ok": True, "tab": tab}
+        if act == "close_tab":
+            self.browser_core.close_tab(str(body.get("tab_id") or ""))
+            return {"ok": True}
+        if act == "list_tabs":
+            sid = str(body.get("space_id") or "") or None
+            return {"ok": True, "tabs": self.browser_core.list_tabs(sid)}
+        if act == "set_split_view":
+            sv = self.browser_core.set_split_view(
+                str(body.get("left_tab_id") or ""),
+                str(body.get("right_tab_id") or ""),
+            )
+            return {"ok": True, "split_view": sv}
+        if act == "command_palette":
+            hits = self.browser_core.command_palette_search(str(body.get("query") or ""))
+            return {"ok": True, "results": hits}
+        if act == "choose_mode":
+            mode = self.browser_core.choose_render_mode(
+                str(body.get("url") or ""),
+                content_type=str(body.get("content_type") or "text/html"),
+                user_override=str(body.get("user_override") or "auto"),
+            )
+            return {"ok": True, "mode": mode}
+        if act == "adblock_check":
+            raw_url = str(body.get("url") or "")
+            return {
+                "ok": True,
+                "blocked": self.browser_core.adblock.is_blocked(raw_url),
+                "clean_url": self.browser_core.adblock.strip_tracking_params(raw_url),
+            }
+        if act == "set_site_permission":
+            origin = str(body.get("origin") or "")
+            level = str(body.get("level") or "read_only")
+            self.browser_fw.set_permission(origin, level)
+            return {"ok": True, "origin": origin, "level": level}
+        if act == "authorize_action":
+            return self.browser_fw.authorize_agent_action(
+                str(body.get("origin") or ""),
+                str(body.get("agent_action") or "read"),
+                str(body.get("target_desc") or ""),
+                grant=body.get("grant") if isinstance(body.get("grant"), dict) else None,
+            )
+        if act == "compare_tabs":
+            tabs = body.get("tabs") if isinstance(body.get("tabs"), list) else []
+            fields = body.get("fields") if isinstance(body.get("fields"), list) else ["price"]
+            comp = self.browser_sidecar.compare_tabs(tabs, fields)
+            return {"ok": True, "comparison": comp, "csv": self.browser_sidecar.export_csv(comp)}
+        if act == "record_macro_step":
+            step = self.browser_macros.record_step(
+                str(body.get("macro_name") or "default"),
+                str(body.get("kind") or "read"),
+                str(body.get("selector") or "body"),
+                str(body.get("value") or ""),
+            )
+            return {"ok": True, "step": step}
+        if act == "schedule_watcher":
+            w = self.browser_macros.schedule_watcher(
+                str(body.get("macro_name") or "default"),
+                str(body.get("cron_expr") or "0 8 * * 1"),
+                output_target=str(body.get("output_target") or "axon.notes"),
+            )
+            return {"ok": True, "watcher": w}
+        if act == "send_tab":
+            handoff = self.browser_core.send_tab_to_peer(
+                str(body.get("tab_id") or ""),
+                str(body.get("target_peer") or "zfold7"),
+            )
+            return {"ok": True, "handoff": handoff}
+        raise ValueError(f"Unsupported browser action {act!r}")
 
     def handle_axond_action(self, action: str, body: dict[str, Any]) -> dict[str, Any]:
         act = str(action or "status").strip().lower()
@@ -1355,6 +1457,18 @@ def run_self_test() -> dict[str, Any]:
             and fl.get("sent") == 1
         )
         if not checks["pim_sync_bridge_ok"]:
+            wrong_acc += 1
+
+        # Wave B3: OmniBrowser dual-mode + spaces + adblock + firewall bridge
+        bt = hub.handle_browser_action("open_tab", {"space_id": "work", "url": "https://docs.python.org/3/", "title": "Python Docs"})
+        bm = hub.handle_browser_action("choose_mode", {"url": "https://docs.python.org/3/"})
+        ba = hub.handle_browser_action("adblock_check", {"url": "https://doubleclick.net/ad?utm_source=x"})
+        checks["omni_browser_bridge_ok"] = (
+            bool(bt.get("ok"))
+            and bm.get("mode") == "semantic_reader"
+            and ba.get("blocked") is True
+        )
+        if not checks["omni_browser_bridge_ok"]:
             wrong_acc += 1
 
     return {
