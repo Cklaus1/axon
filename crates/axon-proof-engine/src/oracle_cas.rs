@@ -261,6 +261,119 @@ pub fn prove_poly_ideal_groebner(
     }
 }
 
+/// Extract exact Layer-0 `C3`-verified rational constant values `var_id -> c` from any univariate
+/// linear polynomial `a * v + b == 0` produced in the bounded `O4b` Gröbner basis of `generators`!
+pub fn groebner_extract_const_vars(
+    generators: &[Poly],
+    max_spolys: usize,
+    max_deg: u32,
+) -> std::collections::BTreeMap<u16, BigRat> {
+    let mut out = std::collections::BTreeMap::new();
+    let n_gen = generators.len();
+    if n_gen == 0 || n_gen > 12 {
+        return out;
+    }
+    let mut basis: Vec<(Poly, Vec<Poly>)> = Vec::new();
+    for (i, g) in generators.iter().enumerate() {
+        if g.is_zero() || poly_max_deg(g) > max_deg {
+            continue;
+        }
+        let mut e = vec![Poly::zero(); n_gen];
+        e[i] = Poly::from_i64(1);
+        basis.push((g.clone(), e));
+    }
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    for i in 0..basis.len() {
+        for j in (i + 1)..basis.len() {
+            pairs.push((i, j));
+        }
+    }
+    let mut spoly_done = 0usize;
+    let mut p_idx = 0usize;
+    while p_idx < pairs.len() && spoly_done < max_spolys && basis.len() < 32 {
+        let (i, j) = pairs[p_idx];
+        p_idx += 1;
+        let (Some((m_i, c_i)), Some((m_j, c_j))) =
+            (leading_term(&basis[i].0), leading_term(&basis[j].0))
+        else {
+            continue;
+        };
+        let lcm = monomial_lcm(&m_i, &m_j);
+        if lcm.degree() > max_deg {
+            continue;
+        }
+        let (Some(q_i), Some(q_j)) = (monomial_div(&lcm, &m_i), monomial_div(&lcm, &m_j)) else {
+            continue;
+        };
+        let (Ok(inv_i), Ok(inv_j)) = (BigRat::one() / c_i, BigRat::one() / c_j) else {
+            continue;
+        };
+        let mut t_i = Poly::zero();
+        t_i.add_term(q_i, inv_i);
+        let mut t_j = Poly::zero();
+        t_j.add_term(q_j, inv_j);
+
+        let sp = t_i.mul(&basis[i].0).sub(&t_j.mul(&basis[j].0));
+        if sp.is_zero() || poly_max_deg(&sp) > max_deg {
+            continue;
+        }
+        spoly_done += 1;
+        let mut sp_cofs = vec![Poly::zero(); n_gen];
+        for k in 0..n_gen {
+            sp_cofs[k] = t_i.mul(&basis[i].1[k]).sub(&t_j.mul(&basis[j].1[k]));
+        }
+        let (rem, rem_cofs) = reduce_with_cofactors(&sp, &sp_cofs, &basis, 64);
+        if !rem.is_zero() && poly_max_deg(&rem) <= max_deg && rem.terms.len() <= 24 {
+            let new_idx = basis.len();
+            for old in 0..new_idx {
+                pairs.push((old, new_idx));
+            }
+            basis.push((rem, rem_cofs));
+        }
+    }
+
+    for (p, cofs) in &basis {
+        // Check if `p` is univariate linear `c_v * v + c_0 == 0` with `c_v != 0`
+        if p.terms.is_empty() || p.terms.len() > 2 {
+            continue;
+        }
+        let mut lin_var: Option<(u16, BigRat)> = None;
+        let mut const_c = BigRat::zero();
+        let mut ok = true;
+        for (mon, c) in &p.terms {
+            if mon.0.is_empty() {
+                const_c = c.clone();
+            } else if mon.0.len() == 1 && mon.0[0].1 == 1 && lin_var.is_none() {
+                lin_var = Some((mon.0[0].0, c.clone()));
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        if let Some((vid, cv)) = lin_var {
+            if cv.is_zero() {
+                continue;
+            }
+            if let Ok(val) = (-const_c) / cv {
+                // Verify `p == sum cofs[k] * generators[k]` via Layer-0 `C3`!
+                let cert = PolyCofactorCert {
+                    target: p.clone(),
+                    generators: generators.to_vec(),
+                    cofactors: cofs.clone(),
+                    mod_p: None,
+                };
+                if check_poly_cofactor(&cert).valid {
+                    out.insert(vid, val);
+                }
+            }
+        }
+    }
+    out
+}
+
 // ============================================================================
 // Exact Rational LLL Lattice Basis Reduction (Cryptanalysis & Diophantine)
 // ============================================================================

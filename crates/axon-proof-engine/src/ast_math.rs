@@ -40,6 +40,8 @@ pub enum MathExpr {
     Fact(Box<MathExpr>),
     Choose(Box<MathExpr>, Box<MathExpr>),
     Floor(Box<MathExpr>),
+    RatNum(Box<MathExpr>),
+    RatDen(Box<MathExpr>),
     SumRange {
         var: String,
         lo: i64,
@@ -123,6 +125,8 @@ impl MathExpr {
             | MathExpr::Cos(a)
             | MathExpr::Fact(a)
             | MathExpr::Floor(a)
+            | MathExpr::RatNum(a)
+            | MathExpr::RatDen(a)
             | MathExpr::Pow(a, _) => {
                 a.vars(out);
             }
@@ -207,7 +211,9 @@ impl MathExpr {
             | MathExpr::Lcm(_, _)
             | MathExpr::Fact(_)
             | MathExpr::Choose(_, _)
-            | MathExpr::Floor(_) => {
+            | MathExpr::Floor(_)
+            | MathExpr::RatNum(_)
+            | MathExpr::RatDen(_) => {
                 let empty = BTreeMap::new();
                 self.eval_exact(&empty).map(Poly::constant)
             }
@@ -348,6 +354,24 @@ impl MathExpr {
                 choose_i128(n, k)? as f64
             }
             MathExpr::Floor(a) => a.eval_f64(env)?.floor(),
+            MathExpr::RatNum(a) => {
+                let mut qenv = BTreeMap::new();
+                for (k, &v) in env {
+                    if v.is_finite() {
+                        qenv.insert(k.clone(), BigRat::from_frac((v * 1000.0).round() as i64, 1000).ok()?);
+                    }
+                }
+                a.eval_exact(&qenv)?.num().to_i64()? as f64
+            }
+            MathExpr::RatDen(a) => {
+                let mut qenv = BTreeMap::new();
+                for (k, &v) in env {
+                    if v.is_finite() {
+                        qenv.insert(k.clone(), BigRat::from_frac((v * 1000.0).round() as i64, 1000).ok()?);
+                    }
+                }
+                a.eval_exact(&qenv)?.den().to_u64()? as f64
+            }
             MathExpr::ProdRange { var, lo, hi, body } => {
                 if *hi < *lo || (hi - lo) > 2048 {
                     return None;
@@ -498,6 +522,14 @@ impl MathExpr {
                 }
                 Some(BigRat::from_i64(num.div_euclid(den) as i64))
             }
+            MathExpr::RatNum(a) => {
+                let va = a.eval_exact(env)?;
+                Some(BigRat::from_i64(va.num().to_i64()?))
+            }
+            MathExpr::RatDen(a) => {
+                let va = a.eval_exact(env)?;
+                Some(BigRat::from_i64(i64::try_from(va.den().to_u64()?).ok()?))
+            }
             MathExpr::ProdRange { var, lo, hi, body } => {
                 if *hi < *lo || (hi - lo) > 2048 {
                     return None;
@@ -561,6 +593,8 @@ impl MathExpr {
                 Box::new(b.substitute(var, repl)),
             ),
             MathExpr::Floor(a) => MathExpr::Floor(Box::new(a.substitute(var, repl))),
+            MathExpr::RatNum(a) => MathExpr::RatNum(Box::new(a.substitute(var, repl))),
+            MathExpr::RatDen(a) => MathExpr::RatDen(Box::new(a.substitute(var, repl))),
             MathExpr::ProdRange { var: bvar, lo, hi, body } => {
                 if bvar == var {
                     self.clone()
@@ -671,6 +705,8 @@ impl MathExpr {
             | MathExpr::Cos(a)
             | MathExpr::Fact(a)
             | MathExpr::Floor(a)
+            | MathExpr::RatNum(a)
+            | MathExpr::RatDen(a)
             | MathExpr::Pow(a, _) => a.find_first_abs(),
             MathExpr::Add(a, b)
             | MathExpr::Sub(a, b)
@@ -734,6 +770,8 @@ impl MathExpr {
                 Box::new(b.replace_subexpr(target, repl)),
             ),
             MathExpr::Floor(a) => MathExpr::Floor(Box::new(a.replace_subexpr(target, repl))),
+            MathExpr::RatNum(a) => MathExpr::RatNum(Box::new(a.replace_subexpr(target, repl))),
+            MathExpr::RatDen(a) => MathExpr::RatDen(Box::new(a.replace_subexpr(target, repl))),
             MathExpr::SumRange { var, lo, hi, body } => MathExpr::SumRange {
                 var: var.clone(),
                 lo: *lo,
@@ -767,6 +805,8 @@ impl MathExpr {
             MathExpr::Fact(a) => format!("({})!", a.format_lean()),
             MathExpr::Choose(a, b) => format!("Nat.choose ({}) ({})", a.format_lean(), b.format_lean()),
             MathExpr::Floor(a) => format!("Int.floor ({})", a.format_lean()),
+            MathExpr::RatNum(a) => format!("({}).num", a.format_lean()),
+            MathExpr::RatDen(a) => format!("({}).den", a.format_lean()),
             MathExpr::ProdRange { var, lo, hi, body } => {
                 format!("(∏ {var} ∈ Finset.Icc {lo} {hi}, {})", body.format_lean())
             }
@@ -1249,6 +1289,8 @@ impl Parser {
                         | "fact"
                         | "floor"
                         | "Int.floor"
+                        | "rat_num"
+                        | "rat_den"
                 ) && self.peek() == Some(&Tok::LParen)
                 {
                     self.bump();
@@ -1265,6 +1307,8 @@ impl Parser {
                         "cos" | "Real.cos" => Ok(MathExpr::Cos(Box::new(inner))),
                         "fact" => Ok(MathExpr::Fact(Box::new(inner))),
                         "floor" | "Int.floor" => Ok(MathExpr::Floor(Box::new(inner))),
+                        "rat_num" => Ok(MathExpr::RatNum(Box::new(inner))),
+                        "rat_den" => Ok(MathExpr::RatDen(Box::new(inner))),
                         _ => unreachable!(),
                     }
                 } else if matches!(

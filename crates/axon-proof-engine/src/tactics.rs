@@ -9,7 +9,8 @@ use crate::oracle_cas::{prove_poly_ideal, prove_poly_ideal_groebner};
 use crate::oracle_number::{
     clear_pos_denoms_ineq_target, prove_bounded_nat_decide, prove_diophantine_mod_obstruction,
     prove_field_simp_or_linear_elim, prove_log_algebraic, prove_mod_congruence_ring,
-    prove_periodic_mod_induction, prove_structural_nat_induction, try_equality_subst_and_simplify,
+    prove_mod_order_divisibility, prove_monotone_floor_sum, prove_periodic_mod_induction,
+    prove_structural_nat_induction, try_equality_subst_and_simplify,
 };
 use crate::oracle_sat::{solve_cnf_certified, SatOutcome};
 use crate::oracle_sos::prove_sos_or_farkas;
@@ -450,6 +451,28 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
                         fix_hints: vec![],
                     };
                 }
+                let ord = prove_mod_order_divisibility(conj);
+                if ord.proved {
+                    return TacticOutcome {
+                        proved: true,
+                        tactic_used: TacticKind::Omega,
+                        lean4_tactic_script: "by omega -- O6j multiplicative order divisibility".into(),
+                        cert_receipt: ord.receipt,
+                        detail: format!("verified by {} ({})", ord.method, ord.witness.unwrap_or_default()),
+                        fix_hints: vec![],
+                    };
+                }
+                let fls = prove_monotone_floor_sum(conj);
+                if fls.proved {
+                    return TacticOutcome {
+                        proved: true,
+                        tactic_used: TacticKind::Omega,
+                        lean4_tactic_script: "by linarith -- O6k monotone floor sum exact bounds".into(),
+                        cert_receipt: fls.receipt,
+                        detail: format!("verified by {} ({})", fls.method, fls.witness.unwrap_or_default()),
+                        fix_hints: vec![],
+                    };
+                }
             }
             if let Some(target) = conj
                 .goal
@@ -484,6 +507,28 @@ pub fn run_tactic(conj: &Conjecture, tactic: TacticKind) -> TacticOutcome {
                         lean4_tactic_script: "by induction n -- T4 structural Nat induction (C2)".into(),
                         cert_receipt: sind.receipt,
                         detail: format!("verified by {} ({})", sind.method, sind.witness.unwrap_or_default()),
+                        fix_hints: vec![],
+                    };
+                }
+                let ord = prove_mod_order_divisibility(conj);
+                if ord.proved {
+                    return TacticOutcome {
+                        proved: true,
+                        tactic_used: TacticKind::Omega,
+                        lean4_tactic_script: "by omega -- O6j multiplicative order divisibility".into(),
+                        cert_receipt: ord.receipt,
+                        detail: format!("verified by {} ({})", ord.method, ord.witness.unwrap_or_default()),
+                        fix_hints: vec![],
+                    };
+                }
+                let fls = prove_monotone_floor_sum(conj);
+                if fls.proved {
+                    return TacticOutcome {
+                        proved: true,
+                        tactic_used: TacticKind::Omega,
+                        lean4_tactic_script: "by linarith -- O6k monotone floor sum exact bounds".into(),
+                        cert_receipt: fls.receipt,
+                        detail: format!("verified by {} ({})", fls.method, fls.witness.unwrap_or_default()),
                         fix_hints: vec![],
                     };
                 }

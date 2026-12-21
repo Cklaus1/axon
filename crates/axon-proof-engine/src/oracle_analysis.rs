@@ -219,7 +219,9 @@ pub fn eval_interval(expr: &MathExpr, env: &BTreeMap<String, Interval>) -> Optio
         | MathExpr::Lcm(_, _)
         | MathExpr::Fact(_)
         | MathExpr::Choose(_, _)
-        | MathExpr::Floor(_) => None,
+        | MathExpr::Floor(_)
+        | MathExpr::RatNum(_)
+        | MathExpr::RatDen(_) => None,
     }
 }
 

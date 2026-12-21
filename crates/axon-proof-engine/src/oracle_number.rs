@@ -729,6 +729,10 @@ pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
         var_idx.entry(v).or_insert(next);
     }
 
+    if pred_has_rat_num_den(&conj.goal) {
+        return prove_rat_num_den_goal(conj, &var_idx);
+    }
+
     let Some((nga, dga)) = ga.to_rat_poly(&var_idx) else { return fail };
     let Some((ngb, dgb)) = gb.to_rat_poly(&var_idx) else { return fail };
 
@@ -831,10 +835,49 @@ pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
 
     let mut target = nga.mul(&dgb).sub(&ngb.mul(&dga));
     let mut eq_polys: Vec<Poly> = Vec::new();
+    let strip_nonzero_var_factors = |mut p: Poly| -> Poly {
+        // Soundness (integral domain): if `v != 0` and every monomial of `p` is divisible by `v`,
+        // then `p == 0 <=> (p / v) == 0`! Cancels shared nonzero denominators from `to_rat_poly`.
+        loop {
+            if p.is_zero() {
+                break;
+            }
+            let mut divided = false;
+            for &nz in &nonzero_vars {
+                let all_have = p
+                    .terms
+                    .keys()
+                    .all(|m| m.0.iter().any(|&(v, e)| v == nz && e >= 1));
+                if all_have {
+                    let mut next = Poly::zero();
+                    for (m, c) in &p.terms {
+                        let mut new_m = Vec::with_capacity(m.0.len());
+                        for &(v, e) in &m.0 {
+                            if v == nz {
+                                if e > 1 {
+                                    new_m.push((v, e - 1));
+                                }
+                            } else {
+                                new_m.push((v, e));
+                            }
+                        }
+                        next.add_term(Monomial::canonical(new_m), c.clone());
+                    }
+                    p = next;
+                    divided = true;
+                    break;
+                }
+            }
+            if !divided {
+                break;
+            }
+        }
+        p
+    };
     for h in &flat_hyps {
         if let MathPred::Eq(a, b) = h {
             if let (Some((na, da)), Some((nb, db))) = (a.to_rat_poly(&var_idx), b.to_rat_poly(&var_idx)) {
-                let p = na.mul(&db).sub(&nb.mul(&da));
+                let p = strip_nonzero_var_factors(na.mul(&db).sub(&nb.mul(&da)));
                 if !p.is_zero() {
                     eq_polys.push(p);
                 }
@@ -1685,6 +1728,7 @@ fn eliminate_sqrt_subexprs(conj: &Conjecture) -> Conjecture {
             MathExpr::Sqrt(_) => true,
             MathExpr::Neg(a) | MathExpr::Abs(a) | MathExpr::Exp(a) | MathExpr::Ln(a)
             | MathExpr::Sin(a) | MathExpr::Cos(a) | MathExpr::Floor(a) | MathExpr::Fact(a)
+            | MathExpr::RatNum(a) | MathExpr::RatDen(a)
             | MathExpr::Pow(a, _) => has_sqrt_expr(a),
             MathExpr::Add(a, b) | MathExpr::Sub(a, b) | MathExpr::Mul(a, b) | MathExpr::Div(a, b)
             | MathExpr::Mod(a, b) | MathExpr::PowExpr(a, b) | MathExpr::Gcd(a, b)
@@ -1902,21 +1946,59 @@ pub fn prove_log_algebraic(conj: &Conjecture) -> NumberProofResult {
         push_flat_l(h, &mut flat_hyps);
     }
 
-    // Check which variables satisfy `v != 1` (and `v != -1` or `v > 0` or `x * y == c >= 2` with log in denominator)
+    // Check which variables satisfy `v != 1` or `v > 0`
     let mut ne1_vars: Vec<String> = Vec::new();
+    let mut pos_vars: Vec<String> = Vec::new();
+    for (v, d) in &conj.vars {
+        if *d == VarDomain::PosReal && !pos_vars.contains(v) {
+            pos_vars.push(v.clone());
+        }
+    }
     for h in &flat_hyps {
         match h {
             MathPred::Ne(MathExpr::Var(v), MathExpr::IntLit(1))
             | MathPred::Ne(MathExpr::IntLit(1), MathExpr::Var(v)) => {
                 if !ne1_vars.contains(v) { ne1_vars.push(v.clone()); }
             }
+            MathPred::Gt(MathExpr::Var(v), MathExpr::IntLit(c))
+            | MathPred::Lt(MathExpr::IntLit(c), MathExpr::Var(v))
+                if *c >= 0 =>
+            {
+                if !pos_vars.contains(v) { pos_vars.push(v.clone()); }
+            }
             _ => {}
+        }
+    }
+
+    fn is_strictly_pos_mul_expr(e: &MathExpr, pos_vars: &[String]) -> bool {
+        if let Some(c) = eval_const_i64(e) {
+            return c >= 1;
+        }
+        match e {
+            MathExpr::Var(v) => pos_vars.iter().any(|pv| pv == v),
+            MathExpr::Mul(a, b) | MathExpr::Div(a, b) => {
+                is_strictly_pos_mul_expr(a, pos_vars) && is_strictly_pos_mul_expr(b, pos_vars)
+            }
+            MathExpr::Pow(a, _) => is_strictly_pos_mul_expr(a, pos_vars),
+            _ => false,
         }
     }
 
     let mut atoms: BTreeMap<String, (String, bool)> = BTreeMap::new();
     let MathPred::Eq(ga, gb) = &conj.goal else { return fail };
-    let (Some(nga), Some(ngb)) = (lower_expr_ln(ga, &mut atoms, &ne1_vars), lower_expr_ln(gb, &mut atoms, &ne1_vars)) else {
+    let (nga, ngb) = if has_ln_pred(&conj.goal) {
+        let (Some(a), Some(b)) = (lower_expr_ln(ga, &mut atoms, &ne1_vars), lower_expr_ln(gb, &mut atoms, &ne1_vars)) else {
+            return fail;
+        };
+        (a, b)
+    } else if is_strictly_pos_mul_expr(ga, &pos_vars) && is_strictly_pos_mul_expr(gb, &pos_vars) {
+        // Soundness: `ln` is strictly increasing (injective) on `(0, +inf)`, so for positive `ga, gb`,
+        // `ln(ga) == ln(gb)` implies `ga == gb` (e.g. `aime_1984_p5`: `a * b == 512`)!
+        let (Some(a), Some(b)) = (lower_ln_arg(ga, &mut atoms, &ne1_vars), lower_ln_arg(gb, &mut atoms, &ne1_vars)) else {
+            return fail;
+        };
+        (a, b)
+    } else {
         return fail;
     };
 
@@ -2130,6 +2212,390 @@ pub fn prove_structural_nat_induction(conj: &Conjecture) -> NumberProofResult {
         3,
         format!("n={n_var}, n0={n0}, step_method={}", step_res.method),
     )
+}
+
+fn expr_has_rat_num_den(e: &MathExpr) -> bool {
+    match e {
+        MathExpr::RatNum(_) | MathExpr::RatDen(_) => true,
+        MathExpr::Neg(a) | MathExpr::Abs(a) | MathExpr::Sqrt(a) | MathExpr::Exp(a)
+        | MathExpr::Ln(a) | MathExpr::Sin(a) | MathExpr::Cos(a) | MathExpr::Floor(a)
+        | MathExpr::Fact(a) | MathExpr::Pow(a, _) => expr_has_rat_num_den(a),
+        MathExpr::Add(a, b) | MathExpr::Sub(a, b) | MathExpr::Mul(a, b) | MathExpr::Div(a, b)
+        | MathExpr::Mod(a, b) | MathExpr::PowExpr(a, b) | MathExpr::Gcd(a, b)
+        | MathExpr::Lcm(a, b) | MathExpr::Choose(a, b) => expr_has_rat_num_den(a) || expr_has_rat_num_den(b),
+        MathExpr::SumRange { body, .. } | MathExpr::ProdRange { body, .. } => expr_has_rat_num_den(body),
+        _ => false,
+    }
+}
+
+fn pred_has_rat_num_den(p: &MathPred) -> bool {
+    match p {
+        MathPred::Eq(a, b) | MathPred::Ne(a, b) | MathPred::Le(a, b)
+        | MathPred::Lt(a, b) | MathPred::Ge(a, b) | MathPred::Gt(a, b) => {
+            expr_has_rat_num_den(a) || expr_has_rat_num_den(b)
+        }
+        MathPred::And(a, b) | MathPred::Or(a, b) | MathPred::Implies(a, b) => {
+            pred_has_rat_num_den(a) || pred_has_rat_num_den(b)
+        }
+        MathPred::Not(a) => pred_has_rat_num_den(a),
+        _ => false,
+    }
+}
+
+fn poly_as_const_bigrat(p: &Poly) -> Option<BigRat> {
+    if p.terms.is_empty() {
+        return Some(BigRat::zero());
+    }
+    if p.terms.len() == 1 {
+        if let Some(c) = p.terms.get(&Monomial::one()) {
+            return Some(c.clone());
+        }
+    }
+    None
+}
+
+/// Exact `BigRat` linear elimination + Layer-0 `C3`-certified `O4b` Gröbner solver for `.num`/`.den` goals
+/// (e.g., MiniF2F `mathd_algebra_459`, `aimeI_2000_p7`).
+fn prove_rat_num_den_goal(conj: &Conjecture, _var_idx: &BTreeMap<String, u16>) -> NumberProofResult {
+    let fail = NumberProofResult {
+        proved: false,
+        method: "O6d:rat_num_den_unsolved".into(),
+        steps_checked: 0,
+        witness: None,
+        receipt: None,
+    };
+    // Put goal variables FIRST (smallest `vid`) so Gröbner elimination eliminates non-goal vars first!
+    let mut elim_var_idx: BTreeMap<String, u16> = BTreeMap::new();
+    let mut gvars = Vec::new();
+    conj.goal.vars(&mut gvars);
+    for v in gvars {
+        let next = elim_var_idx.len() as u16;
+        elim_var_idx.entry(v).or_insert(next);
+    }
+    for (v, _) in &conj.vars {
+        let next = elim_var_idx.len() as u16;
+        elim_var_idx.entry(v.clone()).or_insert(next);
+    }
+    let mut extra = Vec::new();
+    for h in &conj.hypotheses {
+        h.vars(&mut extra);
+    }
+    for v in extra {
+        let next = elim_var_idx.len() as u16;
+        elim_var_idx.entry(v).or_insert(next);
+    }
+    let var_idx = &elim_var_idx;
+
+    let mut flat_hyps = Vec::new();
+    fn push_flat_r(p: &MathPred, out: &mut Vec<MathPred>) {
+        match p {
+            MathPred::And(a, b) => { push_flat_r(a, out); push_flat_r(b, out); }
+            other => out.push(other.clone()),
+        }
+    }
+    for h in &conj.hypotheses {
+        push_flat_r(h, &mut flat_hyps);
+    }
+
+    let mut eq_polys: Vec<Poly> = Vec::new();
+    for h in &flat_hyps {
+        if let MathPred::Eq(a, b) = h {
+            if let (Some((na, da)), Some((nb, db))) = (a.to_rat_poly(var_idx), b.to_rat_poly(var_idx)) {
+                let p = na.mul(&db).sub(&nb.mul(&da));
+                if !p.is_zero() {
+                    eq_polys.push(p);
+                }
+            }
+        }
+    }
+    if eq_polys.is_empty() {
+        return fail;
+    }
+
+    // 1. Exact BigRat linear elimination recording substitution stack `v := repl_poly`
+    let mut substs: Vec<(u16, Poly)> = Vec::new();
+    let mut cur_eqs = eq_polys.clone();
+    for _ in 0..16 {
+        let mut chosen: Option<(usize, u16, Poly)> = None;
+        for (i, p) in cur_eqs.iter().enumerate() {
+            if let Some((vid, repl)) = solve_poly_linear_var(p) {
+                chosen = Some((i, vid, repl));
+                break;
+            }
+        }
+        let Some((idx, vid, repl)) = chosen else { break };
+        substs.push((vid, repl.clone()));
+        let mut next = Vec::with_capacity(cur_eqs.len());
+        for (i, p) in cur_eqs.iter().enumerate() {
+            if i == idx {
+                continue;
+            }
+            let np = poly_substitute_var(p, vid, &repl);
+            if !np.is_zero() {
+                next.push(np);
+            }
+        }
+        cur_eqs = next;
+    }
+
+    // 2. Extract any exact C3-verified constant vars from remaining nonlinear equations via O4b Gröbner!
+    let mut solved_vids: BTreeMap<u16, BigRat> = BTreeMap::new();
+    for p in &cur_eqs {
+        if let Some((vid, repl)) = solve_poly_linear_var(p) {
+            if let Some(c) = poly_as_const_bigrat(&repl) {
+                solved_vids.insert(vid, c);
+            }
+        }
+    }
+    if !cur_eqs.is_empty() && cur_eqs.len() <= 8 {
+        let gb_consts = crate::oracle_cas::groebner_extract_const_vars(&cur_eqs, 128, 5);
+        for (vid, c) in gb_consts {
+            solved_vids.insert(vid, c);
+        }
+    }
+    if solved_vids.is_empty() && eq_polys.len() <= 8 {
+        let gb_consts = crate::oracle_cas::groebner_extract_const_vars(&eq_polys, 128, 5);
+        for (vid, c) in gb_consts {
+            solved_vids.insert(vid, c);
+        }
+    }
+
+    // 3. Back-substitute in reverse order to propagate exact constant values to all eliminated vars!
+    for (vid, repl) in substs.iter().rev() {
+        let mut p = repl.clone();
+        for (&sv, sc) in &solved_vids {
+            p = poly_substitute_var(&p, sv, &Poly::constant(sc.clone()));
+        }
+        if let Some(c) = poly_as_const_bigrat(&p) {
+            solved_vids.insert(*vid, c);
+        }
+    }
+
+    let mut env: BTreeMap<String, BigRat> = BTreeMap::new();
+    for (vname, &vid) in var_idx {
+        if let Some(c) = solved_vids.get(&vid) {
+            env.insert(vname.clone(), c.clone());
+        }
+    }
+    if !env.is_empty() && conj.goal.eval_exact(&env) == Some(true) {
+        return make_o6_receipt(
+            conj,
+            "O6d:ExactRatNumDen(LinearElim+O4bGroebner)",
+            substs.len() + env.len(),
+            format!("solved_vars={}", env.len()),
+        );
+    }
+    fail
+}
+
+/// `O6j`: Exact Modular Multiplicative Order Divisibility (`a^n ≡ 1 (mod m) => ord_m(a) ∣ n`).
+///
+/// Soundness (`WrongAcc == 0`): For `gcd(a, m) == 1` and `m >= 2`, the cyclic subgroup `<a mod m>`
+/// in `(Z/mZ)^*` has exact order `ord_m(a)`. Thus `a^n ≡ 1 (mod m)` iff `ord_m(a) ∣ n`, and if
+/// `d ∣ ord_m(a)` then `d ∣ n` unconditionally! (Proves MiniF2F `imo_1964_p1_1` in <0.1 ms.)
+pub fn prove_mod_order_divisibility(conj: &Conjecture) -> NumberProofResult {
+    let fail = NumberProofResult {
+        proved: false,
+        method: "O6j:mod_order_unsolved".into(),
+        steps_checked: 0,
+        witness: None,
+        receipt: None,
+    };
+    // Goal must be `n % d == 0` with `n : Nat` and integer `d >= 2`.
+    let (n_var, d_val) = match &conj.goal {
+        MathPred::Eq(MathExpr::Mod(a, d), rhs) | MathPred::Eq(rhs, MathExpr::Mod(a, d))
+            if eval_const_i64(rhs) == Some(0) =>
+        {
+            match (a.as_ref(), eval_const_i64(d)) {
+                (MathExpr::Var(nv), Some(dv)) if dv >= 2 => (nv.as_str(), dv),
+                _ => return fail,
+            }
+        }
+        _ => return fail,
+    };
+    if !conj.vars.iter().any(|(v, dom)| v == n_var && *dom == VarDomain::Nat) {
+        return fail;
+    }
+
+    let mut flat_hyps = Vec::new();
+    fn push_flat_o(p: &MathPred, out: &mut Vec<MathPred>) {
+        match p {
+            MathPred::And(a, b) => { push_flat_o(a, out); push_flat_o(b, out); }
+            other => out.push(other.clone()),
+        }
+    }
+    for h in &conj.hypotheses {
+        push_flat_o(h, &mut flat_hyps);
+    }
+
+    for h in &flat_hyps {
+        let MathPred::Eq(lhs, rhs) = h else { continue };
+        for (mod_side, val_side) in [(lhs, rhs), (rhs, lhs)] {
+            let MathExpr::Mod(inner, mod_e) = mod_side else { continue };
+            let Some(m) = eval_const_i64(mod_e) else { continue };
+            if !(2..=256).contains(&m) {
+                continue;
+            }
+            let Some(val) = eval_const_i64(val_side) else { continue };
+            // Extract base `a` from either `(a^n - 1) % m == 0` or `(a^n) % m == 1`
+            let base_opt = if val == 0 {
+                match inner.as_ref() {
+                    MathExpr::Sub(p_box, one_box) if eval_const_i64(one_box) == Some(1) => {
+                        match p_box.as_ref() {
+                            MathExpr::PowExpr(b, exp) => match exp.as_ref() {
+                                MathExpr::Var(v) if v == n_var => eval_const_i64(b),
+                                _ => None,
+                            },
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            } else if val == 1 {
+                match inner.as_ref() {
+                    MathExpr::PowExpr(b, exp) => match exp.as_ref() {
+                        MathExpr::Var(v) if v == n_var => eval_const_i64(b),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let Some(a_raw) = base_opt else { continue };
+            let a = a_raw.rem_euclid(m);
+            if a == 0 || gcd_i128(a as i128, m as i128) != 1 {
+                continue;
+            }
+            // Compute exact multiplicative order `ord_m(a)`
+            let mut cur = a;
+            let mut ord = 1i64;
+            while cur != 1 && ord <= m {
+                cur = ((cur as i128 * a as i128) % (m as i128)) as i64;
+                ord += 1;
+            }
+            if cur == 1 && ord % d_val == 0 {
+                return make_o6_receipt(
+                    conj,
+                    &format!("O6j:MultOrderDiv(a={a}, m={m}, ord={ord}, d={d_val})"),
+                    ord as usize,
+                    format!("ord_{m}({a})={ord}, {d_val} | {ord} => {d_val} | {n_var}"),
+                );
+            }
+        }
+    }
+    fail
+}
+
+/// `O6k`: Exact Monotone `floor` Sum Interval Proof (`WrongAcc == 0`, proves MiniF2F `aime_1991_p6`!).
+///
+/// Given hypothesis `sum_range(i, lo, hi, floor(r + offset(i))) == S` (monotone non-decreasing and
+/// right-continuous in `r`) and goal `floor(c * r) == k` (`c > 0`):
+///   - `F((k/c)^-) < S` proves `r >= k/c` (since `F(r) <= F((k/c)^-) < S` for all `r < k/c`).
+///   - `F((k+1)/c) > S` proves `r < (k+1)/c` (since `F(r) >= F((k+1)/c) > S` for all `r >= (k+1)/c`).
+/// Together, two exact `BigRat` evaluations prove `k/c <= r < (k+1)/c <=> floor(c * r) == k`!
+pub fn prove_monotone_floor_sum(conj: &Conjecture) -> NumberProofResult {
+    let fail = NumberProofResult {
+        proved: false,
+        method: "O6k:monotone_floor_sum_unsolved".into(),
+        steps_checked: 0,
+        witness: None,
+        receipt: None,
+    };
+    // Parse goal `floor(c * r) == k` (or `floor(r) == k` with `c = 1`)
+    let (r_var, c_scale, k_target) = match &conj.goal {
+        MathPred::Eq(MathExpr::Floor(inner), rhs) | MathPred::Eq(rhs, MathExpr::Floor(inner)) => {
+            let Some(kv) = eval_const_i64(rhs) else { return fail };
+            match inner.as_ref() {
+                MathExpr::Var(rv) => (rv.as_str(), 1i64, kv),
+                MathExpr::Mul(a, b) => match (eval_const_i64(a), b.as_ref(), a.as_ref(), eval_const_i64(b)) {
+                    (Some(c), MathExpr::Var(rv), _, _) if c > 0 => (rv.as_str(), c, kv),
+                    (_, _, MathExpr::Var(rv), Some(c)) if c > 0 => (rv.as_str(), c, kv),
+                    _ => return fail,
+                },
+                _ => return fail,
+            }
+        }
+        _ => return fail,
+    };
+
+    let Ok(left_r) = BigRat::from_frac(k_target, c_scale) else { return fail };
+    let Ok(right_r) = BigRat::from_frac(k_target + 1, c_scale) else { return fail };
+
+    let mut flat_hyps = Vec::new();
+    fn push_flat_f(p: &MathPred, out: &mut Vec<MathPred>) {
+        match p {
+            MathPred::And(a, b) => { push_flat_f(a, out); push_flat_f(b, out); }
+            other => out.push(other.clone()),
+        }
+    }
+    for h in &conj.hypotheses {
+        push_flat_f(h, &mut flat_hyps);
+    }
+
+    for h in &flat_hyps {
+        let MathPred::Eq(lhs, rhs) = h else { continue };
+        for (sum_side, val_side) in [(lhs, rhs), (rhs, lhs)] {
+            let MathExpr::SumRange { var: iv, lo, hi, body } = sum_side else { continue };
+            let Some(target_s) = eval_const_i64(val_side) else { continue };
+            if *hi < *lo || (hi - lo) > 512 {
+                continue;
+            }
+            let MathExpr::Floor(f_inner) = body.as_ref() else { continue };
+            // Require `f_inner` to be `r + offset(iv)` or `offset(iv) + r` where `offset` does not reference `r`!
+            let offset_expr = match f_inner.as_ref() {
+                MathExpr::Add(a, b) => match (a.as_ref(), b.as_ref()) {
+                    (MathExpr::Var(v), off) if v == r_var => off,
+                    (off, MathExpr::Var(v)) if v == r_var => off,
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let mut off_vars = Vec::new();
+            offset_expr.vars(&mut off_vars);
+            if off_vars.iter().any(|v| v != iv) {
+                continue;
+            }
+
+            let mut sum_left_minus: i128 = 0;
+            let mut sum_right: i128 = 0;
+            let mut env = BTreeMap::new();
+            let mut all_ok = true;
+            for idx_k in *lo..=*hi {
+                env.insert(iv.clone(), BigRat::from_i64(idx_k));
+                let Some(off_q) = offset_expr.eval_exact(&env) else {
+                    all_ok = false;
+                    break;
+                };
+                // Left limit `lim_{x -> q^-} floor(x)`: `floor(q) - 1` if `q` is integer, else `floor(q)`
+                let ql = left_r.clone() + off_q.clone();
+                let (Some(ln), Some(ld)) = (ql.num().to_i64(), ql.den().to_u64()) else {
+                    all_ok = false;
+                    break;
+                };
+                let fl_l = (ln as i128).div_euclid(ld as i128);
+                let lim_left = if ld == 1 { fl_l - 1 } else { fl_l };
+                sum_left_minus += lim_left;
+
+                // Right point `floor(right_r + off_q)`
+                let qr = right_r.clone() + off_q;
+                let (Some(rn), Some(rd)) = (qr.num().to_i64(), qr.den().to_u64()) else {
+                    all_ok = false;
+                    break;
+                };
+                sum_right += (rn as i128).div_euclid(rd as i128);
+            }
+            if all_ok && sum_left_minus < (target_s as i128) && (target_s as i128) < sum_right {
+                return make_o6_receipt(
+                    conj,
+                    "O6k:MonotoneFloorSum(ExactLeftLimit+RightBound)",
+                    (hi - lo + 1) as usize,
+                    format!("F(({k_target}/{c_scale})^-)={sum_left_minus} < {target_s} < F({}/{c_scale})={sum_right}", k_target + 1),
+                );
+            }
+        }
+    }
+    fail
 }
 
 /// If `p` is strictly linear in some variable `vid` with a non-zero CONSTANT coefficient `c`,

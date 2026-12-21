@@ -54,6 +54,12 @@ _PROD_RANGE_RE = re.compile(
 _PROD_ICC_RE = re.compile(
     r"∏\s+([A-Za-z_][A-Za-z0-9_]*)\s*[∈in]+\s*Finset\.Icc\s+(\d+)\s+(\d+)\s*,\s*([^=<>≤≥≠]+)"
 )
+_SUM_ICO_RE = re.compile(
+    r"∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*[∈in]+\s*Finset\.Ico\s+(\d+)\s+(\d+)\s*,\s*([^=<>≤≥≠]+)"
+)
+_PROD_ICO_RE = re.compile(
+    r"∏\s+([A-Za-z_][A-Za-z0-9_]*)\s*[∈in]+\s*Finset\.Ico\s+(\d+)\s+(\d+)\s*,\s*([^=<>≤≥≠]+)"
+)
 _KNOWN_FN_WORDS = frozenset(
     {
         "and",
@@ -75,6 +81,8 @@ _KNOWN_FN_WORDS = frozenset(
         "gcd",
         "lcm",
         "choose",
+        "rat_num",
+        "rat_den",
         "sum_range",
         "prod_range",
     }
@@ -151,15 +159,32 @@ def _rewrite_finset_sums(expr: str) -> str:
         _repl_paren_icc,
         out,
     )
-    for rx, fn, is_range in (
-        (_SUM_RANGE_RE, "sum_range", True),
-        (_SUM_ICC_RE, "sum_range", False),
-        (_PROD_RANGE_RE, "prod_range", True),
-        (_PROD_ICC_RE, "prod_range", False),
+    def _repl_paren_ico(m: re.Match[str]) -> str:
+        fn = "prod_range" if m.group(1) == "∏" else "sum_range"
+        var, lo_s, hi_s, body = m.group(2), m.group(3), m.group(4), m.group(5)
+        return f"{fn}({var}, {lo_s}, {int(hi_s) - 1}, {body})"
+
+    out = re.sub(
+        r"\(\s*([∑∏])\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*Finset\.Ico\s+(\d+)\s+(\d+)\s*,\s*([^()]+(?:\([^()]*\)[^()]*)*)\)",
+        _repl_paren_ico,
+        out,
+    )
+    for rx, fn, mode in (
+        (_SUM_RANGE_RE, "sum_range", "range"),
+        (_SUM_ICC_RE, "sum_range", "icc"),
+        (_SUM_ICO_RE, "sum_range", "ico"),
+        (_PROD_RANGE_RE, "prod_range", "range"),
+        (_PROD_ICC_RE, "prod_range", "icc"),
+        (_PROD_ICO_RE, "prod_range", "ico"),
     ):
-        if is_range:
+        if mode == "range":
             out = rx.sub(
                 lambda m, _fn=fn: f"{_fn}({m.group(1)}, 0, {int(m.group(2)) - 1}, {m.group(3).strip()}) ",
+                out,
+            )
+        elif mode == "ico":
+            out = rx.sub(
+                lambda m, _fn=fn: f"{_fn}({m.group(1)}, {m.group(2)}, {int(m.group(3)) - 1}, {m.group(4).strip()}) ",
                 out,
             )
         else:
@@ -196,6 +221,16 @@ def _normalize_pred(raw: str) -> str | None:
     if mm:
         a_part, b_part, m_part = (g.strip() for g in mm.groups())
         s = f"(({a_part}) % ({m_part})) == (({b_part}) % ({m_part}))"
+    # Rewrite `Even x` / `Odd x` / `¬Even x` / `¬Odd x` -> exact modular parity predicates!
+    em_not_even = re.match(r"^¬\s*Even\s+(\([^()]+\)|[A-Za-z0-9_]+)\s*$", s)
+    em_even = re.match(r"^Even\s+(\([^()]+\)|[A-Za-z0-9_]+)\s*$", s)
+    em_odd = re.match(r"^Odd\s+(\([^()]+\)|[A-Za-z0-9_]+)\s*$", s)
+    if em_not_even:
+        s = f"(({em_not_even.group(1)}) % 2) != 0"
+    elif em_even:
+        s = f"(({em_even.group(1)}) % 2) == 0"
+    elif em_odd:
+        s = f"(({em_odd.group(1)}) % 2) == 1"
     # Rewrite negated Lean divisibility `¬(d ∣ expr)` or `¬ d ∣ expr` -> `((expr) % (d)) != 0` BEFORE `_DIVIDES_RE`!
     ndm = re.match(r"^¬\s*\(?\s*([^∣()]+?)\s*∣\s*(.+?)\s*\)?\s*$", s)
     if ndm:
@@ -214,6 +249,9 @@ def _normalize_pred(raw: str) -> str | None:
     # Strip Lean casts like `↑x` or `(↑x : ℝ)` BEFORE factorial/sqrt rewrites so `↑3!` -> `fact(3)`!
     s = re.sub(r"↑([A-Za-z0-9_]+)", r"\1", s)
     s = re.sub(r"↑(\([^()]+\))", r"\1", s)
+    # Rewrite rational numerator/denominator accessors `x.num`, `(expr).num`, `x.den`, `(expr).den` -> `rat_num(...)`/`rat_den(...)`!
+    s = re.sub(r"(\([^()]+\)|[A-Za-z0-9_]+)\.num\b", r"rat_num(\1)", s)
+    s = re.sub(r"(\([^()]+\)|[A-Za-z0-9_]+)\.den\b", r"rat_den(\1)", s)
     # Rewrite `x⁻¹` -> `(1 / (x))`
     s = re.sub(r"(\([^()]+\)|[A-Za-z0-9_]+)⁻¹", r"(1 / (\1))", s)
     # Rewrite `√expr` -> `sqrt(expr)`
@@ -273,6 +311,100 @@ def _split_top_and(pred: str) -> list[str]:
     return [p for p in parts if p]
 
 
+def _apply_closed_form_unfolding(
+    merged_lines: list[str],
+    goal_raw: str,
+) -> tuple[list[str], str]:
+    """Deterministic definitional beta-reduction of non-recursive closed-form univariate definitions:
+      - `∀ (x : T), f x = body(x)`
+      - `∀ (n : T), Odd n → f n = body_odd(n)` / `Even n → f n = body_even(n)` (for concrete integer args)
+    Soundness: pure definitional unfolding (`(λ x, body) arg ≡ body[x := arg]`), zero heuristics!
+    """
+    uncond_defs: dict[str, tuple[str, str]] = {}
+    parity_defs: dict[str, dict[str, tuple[str, str]]] = {}
+    def_line_idxs: set[int] = set()
+
+    for idx, ln in enumerate(merged_lines):
+        if ":" not in ln:
+            continue
+        _, rhs = ln.split(":", 1)
+        rhs = rhs.strip()
+        # Unconditional: `∀ (x : ℝ), f x = 5 * x + 4` or `∀ x, f x = ...`
+        m_u = re.match(
+            r"^∀\s*(?:\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*:[^)]+\)|([A-Za-z_][A-Za-z0-9_]*))\s*,\s*([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$",
+            rhs,
+        )
+        if m_u:
+            v = m_u.group(1) or m_u.group(2)
+            fn, arg_v, body = m_u.group(3), m_u.group(4), m_u.group(5).strip()
+            if v == arg_v and not re.search(rf"\b{re.escape(fn)}\b", body) and "→" not in body and "∀" not in body:
+                uncond_defs[fn] = (v, body)
+                def_line_idxs.add(idx)
+                continue
+        # Parity-guarded: `∀ (n : ℤ), Odd n → f n = n ^ 2` / `Even n → f n = ...`
+        m_p = re.match(
+            r"^∀\s*(?:\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*:[^)]+\)|([A-Za-z_][A-Za-z0-9_]*))\s*,\s*(Odd|Even)\s+([A-Za-z_][A-Za-z0-9_]*)\s*→\s*([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.+)$",
+            rhs,
+        )
+        if m_p:
+            v = m_p.group(1) or m_p.group(2)
+            par, par_v, fn, arg_v, body = m_p.group(3), m_p.group(4), m_p.group(5), m_p.group(6), m_p.group(7).strip()
+            if v == par_v == arg_v and not re.search(rf"\b{re.escape(fn)}\b", body):
+                parity_defs.setdefault(fn, {})[par] = (v, body)
+                def_line_idxs.add(idx)
+
+    if not uncond_defs and not parity_defs:
+        return merged_lines, goal_raw
+
+    def _beta_subst(body: str, var: str, arg: str) -> str:
+        return "(" + re.sub(rf"\b{re.escape(var)}\b", f"({arg})", body) + ")"
+
+    def _unfold_str(s: str) -> str:
+        cur = s
+        for _ in range(4):
+            nxt = cur
+            for fn, (var, body) in uncond_defs.items():
+                nxt = re.sub(
+                    rf"\b{re.escape(fn)}\s+(\([^()]+\)|-?[0-9]+|[A-Za-z_][A-Za-z0-9_]*)\b",
+                    lambda m, _b=body, _v=var: _beta_subst(_b, _v, m.group(1)),
+                    nxt,
+                )
+            for fn, pmap in parity_defs.items():
+                def _repl_par(m: re.Match[str], _pmap: dict[str, tuple[str, str]] = pmap) -> str:
+                    raw_arg = m.group(1).strip()
+                    inner = raw_arg[1:-1].strip() if raw_arg.startswith("(") and raw_arg.endswith(")") else raw_arg
+                    try:
+                        val = int(inner)
+                    except ValueError:
+                        return m.group(0)
+                    key = "Even" if val % 2 == 0 else "Odd"
+                    if key not in _pmap:
+                        return m.group(0)
+                    var, body = _pmap[key]
+                    return _beta_subst(body, var, str(val))
+
+                nxt = re.sub(
+                    rf"\b{re.escape(fn)}\s+(\(\s*-?\d+\s*\)|-?\d+)",
+                    _repl_par,
+                    nxt,
+                )
+            if nxt == cur:
+                break
+            cur = nxt
+        return cur
+
+    new_lines: list[str] = []
+    for idx, ln in enumerate(merged_lines):
+        if idx in def_line_idxs:
+            continue
+        if ":" in ln:
+            lpart, rpart = ln.split(":", 1)
+            new_lines.append(f"{lpart}: {_unfold_str(rpart.strip())}")
+        else:
+            new_lines.append(ln)
+    return new_lines, _unfold_str(goal_raw)
+
+
 def parse_goal_state_to_batch_item(
     name: str, goal_state: str, domain: str
 ) -> dict[str, Any] | None:
@@ -280,9 +412,6 @@ def parse_goal_state_to_batch_item(
     if "⊢" not in goal_state:
         return None
     ctx_part, goal_raw = goal_state.split("⊢", 1)
-    goal_norm = _normalize_pred(" ".join(goal_raw.splitlines()))
-    if not goal_norm:
-        return None
 
     vars_out: list[list[str]] = []
     hyps_out: list[str] = []
@@ -300,13 +429,18 @@ def parse_goal_state_to_batch_item(
         else:
             merged_lines.append(ln)
 
+    merged_lines, goal_unfolded = _apply_closed_form_unfolding(merged_lines, " ".join(goal_raw.splitlines()))
+    goal_norm = _normalize_pred(goal_unfolded)
+    if not goal_norm:
+        return None
+
     for ln in merged_lines:
         if ":" not in ln:
             continue
         lhs, rhs = ln.split(":", 1)
         lhs = lhs.strip()
         rhs = rhs.strip()
-        if rhs in ("ℝ", "Real"):
+        if rhs in ("ℝ", "Real", "ℚ", "Rat"):
             for v in lhs.split():
                 if v.isidentifier():
                     vars_out.append([v, "real"])
@@ -613,6 +747,12 @@ def self_test() -> int:
         ("mathd_numbertheory_222", "b : ℕ\nh₀ : Nat.lcm 120 b = 3720\nh₁ : Nat.gcd 120 b = 8\n⊢ b = 248"),
         ("induction_divisibility_9div10tonm1", "n : ℕ\nh₀ : 0 < n\n⊢ 9 ∣ 10 ^ n - 1"),
         ("imo_1964_p1_2", "n : ℕ\n⊢ ¬7 ∣ 2 ^ n + 1"),
+        ("mathd_algebra_459", "a b c d : ℚ\nh₀ : 3 * a = b + c + d\nh₁ : 4 * b = a + c + d\nh₂ : 2 * c = a + b + d\nh₃ : 8 * a + 10 * b + 6 * c = 24\n⊢ ↑d.den + d.num = 28"),
+        ("imo_1964_p1_1", "n : ℕ\nh₀ : 7 ∣ 2 ^ n - 1\n⊢ 3 ∣ n"),
+        ("aime_1984_p5", "a b : ℝ\nh₀ : 0 < a ∧ 0 < b\nh₁ : Real.logb 8 a + Real.logb 4 (b ^ 2) = 5\nh₂ : Real.logb 8 b + Real.logb 4 (a ^ 2) = 7\n⊢ a * b = 512"),
+        ("aime_1991_p6", "r : ℝ\nh₀ : ∑ k ∈ Finset.Icc 19 91, ⌊r + k / 100⌋ = 546\n⊢ ⌊100 * r⌋ = 743"),
+        ("closed_form_fn", "f : ℝ → ℝ\nh₀ : ∀ (x : ℝ), f x = 5 * x + 4\n⊢ f 1 = 9"),
+        ("parity_fn", "f : ℤ → ℤ\nh₀ : ∀ (n : ℤ), Odd n → f n = n ^ 2\nh₁ : ∀ (n : ℤ), Even n → f n = n ^ 2 - 4 * n - 1\n⊢ f 4 = -1"),
     ]
     bin_path = find_axon_proof_bin()
     with tempfile.TemporaryDirectory() as td:
@@ -632,7 +772,7 @@ def self_test() -> int:
         )
         out = json.loads(res.stdout)
         assert out["wrong_acc"] == 0
-        assert out["proved"] == 8, f"expected 8/8 proved, got {out}"
+        assert out["proved"] == 14, f"expected 14/14 proved, got {out}"
         print(json.dumps({"self_test": "PASS", "proved": out["proved"], "wall_ms": out["wall_ms"]}))
     return 0
 

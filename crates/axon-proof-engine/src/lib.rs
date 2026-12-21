@@ -51,7 +51,8 @@ pub use oracle_falsify::{falsify_conjecture, FalsifyBudget, FalsifyOutcome};
 pub use oracle_number::{
     clear_pos_denoms_ineq_target, iroot_exact_bigrat, prove_bounded_nat_decide,
     prove_diophantine_mod_obstruction, prove_field_simp_or_linear_elim, prove_log_algebraic,
-    prove_mod_congruence_ring, prove_periodic_mod_induction, prove_structural_nat_induction,
+    prove_mod_congruence_ring, prove_mod_order_divisibility, prove_monotone_floor_sum,
+    prove_periodic_mod_induction, prove_structural_nat_induction,
     try_equality_subst_and_simplify, NumberProofResult,
 };
 pub use oracle_sat::{
@@ -998,6 +999,114 @@ mod tests {
             description: "false negated divisibility".into(),
         };
         assert_ne!(sess.prove_conjecture(&c_bad, &fb).verdict, SearchVerdict::Proved);
+    }
+
+    #[test]
+    fn wave15a_rat_num_den_order_log_floor() {
+        let mut sess = ProofSession::new(build_core_mathdb());
+        let fb = FalsifyBudget::default();
+
+        // 1. Rational .num/.den linear system: MiniF2F `mathd_algebra_459`
+        let alg459 = Conjecture {
+            name: "mathd_algebra_459".into(),
+            domain: "frontier_math".into(),
+            vars: vec![
+                ("a".into(), VarDomain::Real),
+                ("b".into(), VarDomain::Real),
+                ("c".into(), VarDomain::Real),
+                ("d".into(), VarDomain::Real),
+            ],
+            hypotheses: vec![
+                parse_pred("3 * a == b + c + d").unwrap(),
+                parse_pred("4 * b == a + c + d").unwrap(),
+                parse_pred("2 * c == a + b + d").unwrap(),
+                parse_pred("8 * a + 10 * b + 6 * c == 24").unwrap(),
+            ],
+            goal: parse_pred("rat_den(d) + rat_num(d) == 28").unwrap(),
+            description: "MiniF2F mathd_algebra_459".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&alg459, &fb).verdict, SearchVerdict::Proved);
+
+        // 2. Rational .num/.den nonlinear Gröbner system: MiniF2F `aimeI_2000_p7`
+        let aime00 = Conjecture {
+            name: "aimeI_2000_p7".into(),
+            domain: "frontier_math".into(),
+            vars: vec![
+                ("x".into(), VarDomain::PosReal),
+                ("y".into(), VarDomain::PosReal),
+                ("z".into(), VarDomain::PosReal),
+                ("m".into(), VarDomain::PosReal),
+            ],
+            hypotheses: vec![
+                parse_pred("x * y * z == 1").unwrap(),
+                parse_pred("x + 1 / z == 5").unwrap(),
+                parse_pred("y + 1 / x == 29").unwrap(),
+                parse_pred("z + 1 / y == m").unwrap(),
+            ],
+            goal: parse_pred("rat_den(m) + rat_num(m) == 5").unwrap(),
+            description: "MiniF2F aimeI_2000_p7".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&aime00, &fb).verdict, SearchVerdict::Proved);
+
+        // 3. O6j Multiplicative Order: MiniF2F `imo_1964_p1_1` (`7 | 2^n - 1 => 3 | n`)
+        let imo64 = Conjecture {
+            name: "imo_1964_p1_1".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("n".into(), VarDomain::Nat)],
+            hypotheses: vec![parse_pred("(2 ^ n - 1) % 7 == 0").unwrap()],
+            goal: parse_pred("n % 3 == 0").unwrap(),
+            description: "MiniF2F imo_1964_p1_1".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&imo64, &fb).verdict, SearchVerdict::Proved);
+
+        // Adversarial O6j: `7 | 2^n - 1` does NOT imply `4 | n` (n=3 is counterexample) -> MUST NOT prove!
+        let imo64_bad = Conjecture {
+            name: "imo_1964_p1_1_false".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("n".into(), VarDomain::Nat)],
+            hypotheses: vec![parse_pred("(2 ^ n - 1) % 7 == 0").unwrap()],
+            goal: parse_pred("n % 4 == 0").unwrap(),
+            description: "false order divisibility".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&imo64_bad, &fb).verdict, SearchVerdict::Proved);
+
+        // 4. O6i Multi-var log lifting: MiniF2F `aime_1984_p5`
+        let aime84 = Conjecture {
+            name: "aime_1984_p5".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("a".into(), VarDomain::Real), ("b".into(), VarDomain::Real)],
+            hypotheses: vec![
+                parse_pred("0 < a").unwrap(),
+                parse_pred("0 < b").unwrap(),
+                parse_pred("(ln(a) / ln(8)) + (ln(b ^ 2) / ln(4)) == 5").unwrap(),
+                parse_pred("(ln(b) / ln(8)) + (ln(a ^ 2) / ln(4)) == 7").unwrap(),
+            ],
+            goal: parse_pred("a * b == 512").unwrap(),
+            description: "MiniF2F aime_1984_p5".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&aime84, &fb).verdict, SearchVerdict::Proved);
+
+        // 5. O6k Monotone floor sum: MiniF2F `aime_1991_p6`
+        let aime91 = Conjecture {
+            name: "aime_1991_p6".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("r".into(), VarDomain::Real)],
+            hypotheses: vec![parse_pred("sum_range(k, 19, 91, floor(r + k / 100)) == 546").unwrap()],
+            goal: parse_pred("floor(100 * r) == 743").unwrap(),
+            description: "MiniF2F aime_1991_p6".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&aime91, &fb).verdict, SearchVerdict::Proved);
+
+        // Adversarial O6k: `floor(100 * r) == 744` is FALSE -> MUST NOT prove!
+        let aime91_bad = Conjecture {
+            name: "aime_1991_p6_false".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("r".into(), VarDomain::Real)],
+            hypotheses: vec![parse_pred("sum_range(k, 19, 91, floor(r + k / 100)) == 546").unwrap()],
+            goal: parse_pred("floor(100 * r) == 744").unwrap(),
+            description: "false floor sum bound".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&aime91_bad, &fb).verdict, SearchVerdict::Proved);
     }
 
     #[test]
