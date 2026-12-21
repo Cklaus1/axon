@@ -59,6 +59,7 @@ pub mod runtime;
 pub mod sensor_bus;
 pub mod shell;
 pub mod shield;
+pub mod shield_live;
 pub mod ship_ready;
 pub mod supervisor;
 pub mod task;

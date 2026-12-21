@@ -357,6 +357,7 @@ impl AxondState {
             "shield.scan_event" => self.rpc_shield_scan_event(sid, &req.params),
             "shield.quarantine_peer" => self.rpc_shield_quarantine_peer(sid, &req.params),
             "shield.mobile_audit" => self.rpc_shield_mobile_audit(sid, &req.params),
+            "shield.live_scan" => self.rpc_shield_live_scan(sid, &req.params),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
     }
@@ -2340,6 +2341,18 @@ impl AxondState {
             hours_since_last_reboot: params.get("hours_since_reboot").and_then(|v| v.as_u64()).unwrap_or(8) as u32,
         };
         let report = crate::shield::audit_android_hardening(&posture);
+        serde_json::to_value(&report).map_err(|e| e.to_string())
+    }
+
+    fn rpc_shield_live_scan(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let proc_root = params.get("proc_root").and_then(|v| v.as_str()).unwrap_or("/proc");
+        let max_pids = params.get("max_pids").and_then(|v| v.as_u64()).unwrap_or(128) as usize;
+        let report = crate::shield_live::scan_proc_telemetry(
+            std::path::Path::new(proc_root),
+            &mut self.shield,
+            max_pids,
+        );
         serde_json::to_value(&report).map_err(|e| e.to_string())
     }
     fn rpc_microvm_pool_warm(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {

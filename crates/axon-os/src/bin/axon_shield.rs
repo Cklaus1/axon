@@ -42,6 +42,41 @@ fn main() {
             let v = engine.dns.evaluate_domain(domain);
             println!("{}", serde_json::to_string_pretty(&v).unwrap());
         }
+        "live-scan" => {
+            let mut engine = ShieldEngine::new();
+            let rep = axon_os::shield_live::scan_proc_telemetry(
+                std::path::Path::new("/proc"),
+                &mut engine,
+                128,
+            );
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+        }
+        "dns-serve" => {
+            let bind_addr = args.get(1).map(String::as_str).unwrap_or("127.0.0.1:5353");
+            let max_ms: u64 = args
+                .get(2)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let engine = std::sync::Arc::new(std::sync::Mutex::new(ShieldEngine::new()));
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            match axon_os::shield_live::LiveDnsSinkholeServer::start(bind_addr, engine, stop) {
+                Ok(mut srv) => {
+                    eprintln!("axon-shield: live UDP DNS sinkhole listening on {}", srv.addr());
+                    if max_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(max_ms));
+                        srv.shutdown();
+                    } else {
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                        }
+                    }
+                }
+                Err(e) => {
+                    eprintln!("axon-shield dns-serve: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
         "mobile-audit" => {
             let posture = AndroidDevicePosture {
                 device_model: args.get(1).cloned().unwrap_or_else(|| "Android-Fold7".into()),
