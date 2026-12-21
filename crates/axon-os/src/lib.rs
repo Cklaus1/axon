@@ -44,6 +44,7 @@ pub mod living_rsi;
 pub mod manifest;
 pub mod mc_server;
 pub mod oobe_rbac;
+pub mod overnight_rsi;
 pub mod memfd_ipc;
 pub mod memory_fabric;
 pub mod merkle_sync;

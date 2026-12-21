@@ -61,6 +61,7 @@ fn main() -> ExitCode {
     let mut warm_pool_slots: Option<usize> = None;
     let mut pod_bridge_addr: Option<String> = None;
     let mut mc_bind_addr: Option<String> = None;
+    let mut living_rsi_enabled = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -137,6 +138,9 @@ fn main() -> ExitCode {
                 if i < args.len() {
                     mc_bind_addr = Some(args[i].clone());
                 }
+            }
+            "--living-rsi" => {
+                living_rsi_enabled = true;
             }
             _ => {}
         }
@@ -840,6 +844,26 @@ fn main() -> ExitCode {
     } else {
         None
     };
+    let mut overnight_worker_handle = if living_rsi_enabled {
+        let cfg = axon_os::overnight_rsi::OvernightWorkerConfig::default();
+        match axon_os::overnight_rsi::OvernightRsiWorker::start(
+            std::sync::Arc::clone(&state_arc),
+            cfg,
+            std::sync::Arc::clone(&shutdown_arc),
+        ) {
+            Ok(w) => {
+                eprintln!("axond: living-rsi shadow overnight worker active (device=gpu0, shadow_only=true)");
+                Some(w)
+            }
+            Err(e) => {
+                eprintln!("axond: living-rsi failed: {e}");
+                let _ = std::fs::remove_file(&sock);
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
     let stop_watcher = std::sync::Arc::clone(&shutdown_arc);
     let watcher = std::thread::spawn(move || {
         while !stop_watcher.load(Ordering::Relaxed) {
@@ -862,6 +886,9 @@ fn main() -> ExitCode {
     }
     if let Some(ref mut h) = mc_server_handle {
         h.shutdown();
+    }
+    if let Some(ref mut w) = overnight_worker_handle {
+        w.shutdown();
     }
     let _ = watcher.join();
     if let Ok(guard) = state_arc.lock() {
