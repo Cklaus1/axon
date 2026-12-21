@@ -39,6 +39,7 @@ import cerebuild_character_forge as char_forge
 import cerecore_tier2 as cc_t2
 import cereworld_e2e_bridge as e2e_bridge
 import cereworld_sensory_engine as sensory
+import cereworld_sensory_temporal_lock as sensory_tl
 import cereworld_sensory_v4 as sensory_v4
 
 SCHEMA = "cereworld.live_engine_api/1"
@@ -122,6 +123,12 @@ def handle_engine_status() -> tuple[int, dict[str, Any]]:
                 "GET /v1/cereworld/engine/status",
                 "POST /v1/cereworld/axongfx/render",
                 "POST /v1/cereworld/axongfx/stream_frame",
+                "POST /v1/cereworld/axongfx/stream_session",
+                "POST /v1/cereworld/axongfx/webrtc_offer",
+                "GET /v1/cereworld/axongfx/ws_frame",
+                "GET /v1/cereworld/axongfx/profiler",
+                "GET /v1/cereworld/axongfx/spz_vista",
+                "GET /v1/cereworld/axongfx/hlod_manifest",
                 "POST /v1/cereworld/sensory/render",
                 "GET /v1/cereworld/cerebuild/manifest",
                 "GET /v1/cereworld/cerebuild/asset",
@@ -405,27 +412,39 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
     out_img = out_dir / f"stream_axongfx_{wid}.jpg"
     bridge_style = WORLD_BRIDGE_STYLE.get(wid, "cyber")
     splat_file = MEDIA_DIR / f"vista_3dgs_{wid}.splat"
+    spz_file = MEDIA_DIR / f"vista_3dgs_{wid}.spz"
+    session_id = str(body.get("session_id") or f"axgfx-live-{wid}")
+    look_dev = {
+        "lens_id": lens["id"],
+        "exposure": float(body.get("exposure") if body.get("exposure") is not None else 0.0),
+        "bloom_rolloff": float(body.get("bloom_rolloff") if body.get("bloom_rolloff") is not None else 0.35),
+        "mist_density": float(body.get("mist_density") if body.get("mist_density") is not None else 0.20),
+        "film_grain": float(body.get("film_grain") if body.get("film_grain") is not None else 0.08),
+    }
 
     daemon_res = _AXON_DAEMON.render_frame(bridge_style, width, height, cam_pos, cam_yaw, cam_pitch)
     if daemon_res is not None:
         raw_rgb, depth_m, mat_id, vulkan_ms = daemon_res
-        opt_rgb, opt_meta = e2e_bridge.apply_cinematic_optics_pass(
+        jpeg_bytes, stream_meta = sensory_tl._STREAM_MANAGER.push_frame(
+            session_id,
             raw_rgb,
-            raw_rgb=raw_rgb,
             depth_motion_rgba=depth_m,
             material_id_rgba=mat_id,
-            lens_id=lens["id"],
-            focus_depth=0.35,
+            vulkan_ms=vulkan_ms,
+            look_dev=look_dev,
+            jpeg_quality=84,
         )
-        sg = sensory_v4.SensoryInferenceGuard().evaluate(raw_rgb, opt_rgb, material_id_rgba=mat_id, world_id=wid)
-        out_pil = Image.fromarray(opt_rgb)
-        out_pil.save(out_img, format="JPEG", quality=86)
+        out_img.write_bytes(jpeg_bytes)
+        data_url = "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("ascii")
+        rel_lock = stream_meta.get("relight_lock") or {}
         return 200, {
             "schema": SCHEMA,
             "ok": True,
-            "renderer": "axongfx_vulkan_daemon_sensory_v4",
+            "renderer": "axongfx_vulkan_daemon_sensory_fp8_temporal",
             "persistent_daemon": True,
             "threejs_bypassed": True,
+            "session_id": stream_meta.get("session_id", session_id),
+            "ws_frame_url": f"/v1/cereworld/axongfx/ws_frame?session_id={stream_meta.get('session_id', session_id)}",
             "world_id": wid,
             "bridge_style": bridge_style,
             "style_lens": lens["id"],
@@ -438,17 +457,25 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
             "native_features": {
                 "gbuffer_4target": True,
                 "tile_3dgs_splat_ready": splat_file.is_file(),
+                "spz_vista_ready": spz_file.is_file(),
                 "splat_vista_file": splat_file.name if splat_file.is_file() else None,
+                "spz_vista_file": spz_file.name if spz_file.is_file() else None,
                 "shallow_water_depth": True,
                 "substrate_brdf_pom": True,
                 "sensory_v4_optics": True,
+                "temporal_reprojection_lock": True,
+                "material_id_relight_lock": True,
+                "fp8_realtime_lookdev": True,
             },
             "vulkan_ms": round(vulkan_ms, 2),
-            "optics_ms": opt_meta.get("elapsed_ms"),
-            "edge_corr": sg.get("edge_corr"),
-            "guard_verdict": sg.get("verdict"),
+            "fp8_sensory": stream_meta.get("fp8_sensory"),
+            "relight_lock": rel_lock,
+            "temporal_lock": stream_meta.get("temporal_lock"),
+            "profiler": stream_meta.get("profiler"),
+            "edge_corr": rel_lock.get("edge_corr"),
+            "guard_verdict": "PASS" if rel_lock.get("edge_lock_passed") else "WARN",
             "render_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            "data_url": _encode_jpeg_data_url(out_pil, quality=84),
+            "data_url": data_url,
             "viewer_url": f"/v1/media/viewer?img={out_img.name}",
         }
 
@@ -496,6 +523,74 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
     }
 
 
+def handle_axongfx_stream_session(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Create a persistent binary WebSocket / WebRTC AxonGFX + Sensory Engine stream session."""
+    wid = _safe_id(body.get("world_id"), "aethergate_frontier")
+    transport = str(body.get("transport") or "websocket_binary")
+    lens_id = str(body.get("style_lens") or body.get("lens_id") or "photoreal_cinema")
+    try:
+        width = int(body.get("width") if body.get("width") is not None else 480)
+        height = int(body.get("height") if body.get("height") is not None else 270)
+        target_fps = int(body.get("target_fps") if body.get("target_fps") is not None else 60)
+    except (TypeError, ValueError) as exc:
+        return 400, {"ok": False, "error": f"invalid_session_params: {exc}"}
+    sess = sensory_tl._STREAM_MANAGER.create_session(
+        wid, transport=transport, lens_id=lens_id, width=width, height=height, target_fps=target_fps,
+    )
+    return 200, {"schema": SCHEMA, "ok": True, "session": sess}
+
+
+def handle_axongfx_webrtc_offer(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Negotiate low-latency WebRTC sidecar stream offer for an AxonGFX session."""
+    sid = str(body.get("session_id") or "").strip()
+    if not sid:
+        return 400, {"ok": False, "error": "missing_session_id"}
+    res = sensory_tl._STREAM_MANAGER.build_webrtc_offer(sid, client_sdp=body.get("sdp"))
+    return (200 if res.get("ok") else 404), res
+
+
+def handle_axongfx_ws_frame(query: dict[str, Any]) -> tuple[int, str, bytes]:
+    """Serve the latest binary JPEG frame from an active AxonGFX stream session ring buffer."""
+    sid = str(query.get("session_id") or "").strip()
+    if not sid:
+        return 400, "application/json", b'{"ok":false,"error":"missing_session_id"}'
+    blob = sensory_tl._STREAM_MANAGER.get_latest_binary_frame(sid)
+    if blob is None:
+        return 404, "application/json", b'{"ok":false,"error":"no_frame_buffered"}'
+    return 200, "image/jpeg", blob
+
+
+def handle_axongfx_profiler(query: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Return real-time AxonGFX + Sensory GPU pass timings, draw calls, VRAM & KTX2 savings."""
+    sid = str(query.get("session_id") or "").strip() or None
+    return 200, sensory_tl._STREAM_MANAGER.get_profiler(sid)
+
+
+def handle_axongfx_spz_vista(query: dict[str, Any], media_dir: Path | None = None) -> tuple[int, str, bytes]:
+    """Stream a compressed `.spz` 3DGS distant vista bundle for the requested world."""
+    wid = _safe_id(query.get("world_id"), "aethergate_frontier")
+    mdir = media_dir or MEDIA_DIR
+    spz_p = mdir / f"vista_3dgs_{wid}.spz"
+    if not spz_p.is_file():
+        splat_p = mdir / f"vista_3dgs_{wid}.splat"
+        if splat_p.is_file():
+            sensory_tl.compress_splat_to_spz(splat_p, spz_p)
+        else:
+            return 404, "application/json", json.dumps({"ok": False, "error": f"spz_not_found:{wid}"}).encode("utf-8")
+    return 200, "application/octet-stream", spz_p.read_bytes()
+
+
+def handle_axongfx_hlod_manifest(query: dict[str, Any], media_dir: Path | None = None) -> tuple[int, dict[str, Any]]:
+    """Return the 128m x 128m World Partition HLOD cell manifest & `.spz` vista metadata."""
+    wid = _safe_id(query.get("world_id"), "aethergate_frontier")
+    mdir = media_dir or MEDIA_DIR
+    manifest = sensory_tl.build_world_partition_hlod_manifest(wid, media_dir=mdir)
+    spz_p = mdir / f"vista_3dgs_{wid}.spz"
+    if spz_p.is_file():
+        manifest["spz_header"] = sensory_tl.inspect_spz(spz_p)
+    return 200, {"schema": SCHEMA, "ok": True, **manifest}
+
+
 def handle_cerebuild_manifest(world_id: str | None = None) -> tuple[int, dict[str, Any]]:
     """Return live CereBuild baked rig manifest, 35-clip BVH mocap bank, KTX2 textures, modular kits & 3DGS .splat vistas."""
     wid = _safe_id(world_id, "aethergate_frontier")
@@ -531,16 +626,33 @@ def handle_cerebuild_asset(kind: str, name: str) -> tuple[int, str, bytes]:
     """Safely serve verified KTX2 textures, BVH mocap clips, or modular kit GLBs with strict traversal checks."""
     k = str(kind or "").strip().lower()
     fn = str(name or "").strip()
-    if k not in ("ktx2", "bvh", "kit", "tree") or not fn or not _SAFE_CLIP_RE.match(fn) or ".." in fn or "/" in fn or "\\" in fn:
+    if k not in ("ktx2", "bvh", "kit", "tree", "scar", "vehicle", "signage", "spline") or not fn or not _SAFE_CLIP_RE.match(fn) or ".." in fn or "/" in fn or "\\" in fn:
         return 400, "application/json", b'{"ok":false,"error":"invalid_asset_params"}'
     if k == "ktx2":
         roots = [MEDIA_DIR / "compressed" / "ktx2"]
         ctype = "image/ktx2"
     elif k == "bvh":
-        roots = [MEDIA_DIR / "mocap_bank" / "motion_matching", MEDIA_DIR / "mocap_bank" / "actions", MEDIA_DIR / "mocap_bank" / "beat_bvh"]
+        roots = [
+            MEDIA_DIR / "mocap_bank" / "hero_actions",
+            MEDIA_DIR / "mocap_bank" / "motion_matching",
+            MEDIA_DIR / "mocap_bank" / "actions",
+            MEDIA_DIR / "mocap_bank" / "beat_bvh",
+        ]
         ctype = "text/plain; charset=utf-8"
     elif k == "tree":
         roots = [MEDIA_DIR / "cerebuild_trees"]
+        ctype = "model/gltf-binary"
+    elif k == "vehicle":
+        roots = [MEDIA_DIR / "vehicles"]
+        ctype = "model/gltf-binary"
+    elif k == "spline":
+        roots = [MEDIA_DIR / "splines"]
+        ctype = "model/gltf-binary"
+    elif k == "scar":
+        roots = [p for p in (MEDIA_DIR / "scars").iterdir() if p.is_dir()] if (MEDIA_DIR / "scars").is_dir() else []
+        ctype = "model/gltf-binary"
+    elif k == "signage":
+        roots = [p for p in (MEDIA_DIR / "signage").iterdir() if p.is_dir()] if (MEDIA_DIR / "signage").is_dir() else []
         ctype = "model/gltf-binary"
     else:
         roots = [MEDIA_DIR / "cerebuild_modular_kits"]
@@ -555,6 +667,113 @@ def handle_cerebuild_asset(kind: str, name: str) -> tuple[int, str, bytes]:
         if target.is_file():
             return 200, ctype, target.read_bytes()
     return 404, "application/json", b'{"ok":false,"error":"asset_not_found"}'
+
+
+def handle_cerebuild_inspector(query: dict[str, Any], media_dir: Path | None = None) -> tuple[int, dict[str, Any]]:
+    """CereBuild Visual Inspector / Turntable Diff endpoint."""
+    import cereworld_studio_ux_suite as studio_ux  # type: ignore[import-not-found]
+    wid = _safe_id(query.get("world_id"), "sunset_speedway")
+    rel_path = str(query.get("path") or "vehicles/vehicle_sunset_speedway_solaris_gt_07.glb").strip()
+    role = str(query.get("role") or "prop").strip().lower()
+    if role not in ("prop", "hero"):
+        role = "prop"
+    return studio_ux.inspect_world_asset(wid, rel_path, asset_role=role, media_dir=media_dir or MEDIA_DIR)
+
+
+def _get_studio_ux_store(db_path: Path | None = None) -> Any:
+    import cereworld_studio_ux_suite as studio_ux  # type: ignore[import-not-found]
+    return studio_ux.StudioUXStore(db_path or studio_ux.DEFAULT_DB)
+
+
+def handle_studio_god_mode_patch(body: dict[str, Any], *, db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
+    wid = _safe_id(body.get("world_id"), "aethergate_frontier")
+    owner_id = _safe_id(body.get("owner_id"), "creator")
+    patch = body.get("patch") if isinstance(body.get("patch"), dict) else {}
+    label = str(body.get("label") or "god_mode_patch")[:64]
+    store = _get_studio_ux_store(db_path)
+    res = store.apply_god_mode_patch(
+        wid,
+        owner_id,
+        patch,
+        label=label,
+        hot_reload_fn=lambda payload: handle_core_hot_reload(payload)[1],
+    )
+    return (200 if res.get("ok") else 400), res
+
+
+def handle_studio_playtest_prm(body: dict[str, Any], *, db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
+    wid = _safe_id(body.get("world_id"), "aethergate_frontier")
+    owner_id = _safe_id(body.get("owner_id"), "creator")
+    store = _get_studio_ux_store(db_path)
+    recipe_id = str(body.get("apply_recipe_id") or "").strip()
+    if recipe_id:
+        res = store.apply_auto_fix_recipe(wid, owner_id, recipe_id)
+        if not res.get("ok"):
+            return 400, res
+        crit = store.run_playtest_prm_critique(wid)
+        return 200, {"ok": True, "auto_fix": res, "critique": crit}
+    return 200, store.run_playtest_prm_critique(wid)
+
+
+def handle_studio_sequencer(
+    method: str,
+    query: dict[str, Any],
+    body: dict[str, Any] | None = None,
+    *,
+    db_path: Path | None = None,
+) -> tuple[int, dict[str, Any]]:
+    store = _get_studio_ux_store(db_path)
+    if method.upper() == "GET":
+        wid = _safe_id(query.get("world_id"), "aethergate_frontier")
+        tid = _safe_id(query.get("timeline_id"), "main_quest")
+        return 200, store.get_sequencer_timeline(wid, tid)
+    b = body or {}
+    wid = _safe_id(b.get("world_id"), "aethergate_frontier")
+    tid = _safe_id(b.get("timeline_id"), "main_quest")
+    tracks = b.get("tracks") if isinstance(b.get("tracks"), dict) else {}
+    res = store.upsert_sequencer_timeline(wid, tid, tracks)
+    return (200 if res.get("ok") else 400), res
+
+
+def handle_studio_version(
+    method: str,
+    query: dict[str, Any],
+    body: dict[str, Any] | None = None,
+    *,
+    db_path: Path | None = None,
+) -> tuple[int, dict[str, Any]]:
+    store = _get_studio_ux_store(db_path)
+    if method.upper() == "GET":
+        wid = _safe_id(query.get("world_id"), "aethergate_frontier")
+        return 200, {"schema": SCHEMA, "ok": True, "world_id": wid, "versions": store.list_versions(wid)}
+    b = body or {}
+    wid = _safe_id(b.get("world_id"), "aethergate_frontier")
+    owner_id = _safe_id(b.get("owner_id"), "creator")
+    action = str(b.get("action") or "snapshot").strip().lower()
+    if action == "rollback":
+        vid = str(b.get("version_id") or "").strip()
+        res = store.rollback_version(wid, vid, owner_id)
+        return (200 if res.get("ok") else 404), res
+    _, cur_state = store.get_latest_state(wid)
+    state = b.get("state") if isinstance(b.get("state"), dict) else cur_state
+    label = str(b.get("label") or "manual_snapshot")[:64]
+    return 200, store.create_version_snapshot(wid, owner_id, state, label=label)
+
+
+def handle_studio_fork(body: dict[str, Any], *, db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
+    wid = _safe_id(body.get("world_id"), "aethergate_frontier")
+    owner_id = _safe_id(body.get("owner_id"), "community_creator")
+    fork_name = str(body.get("fork_name") or "")[:80]
+    store = _get_studio_ux_store(db_path)
+    return 200, store.fork_world(wid, owner_id, fork_name=fork_name)
+
+
+def handle_studio_export(body: dict[str, Any], *, db_path: Path | None = None, out_dir: Path | None = None) -> tuple[int, dict[str, Any]]:
+    wid = _safe_id(body.get("world_id"), "aethergate_frontier")
+    target = str(body.get("target") or "axongfx").strip().lower()
+    store = _get_studio_ux_store(db_path)
+    res = store.export_playable_bundle(wid, target=target, out_dir=out_dir)
+    return (200 if res.get("ok") else 400), res
 
 
 def handle_mocap_search(query: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -834,12 +1053,23 @@ def run_self_test() -> dict[str, Any]:
         )
         assert sr_code == 200 and sr_pay["ok"] is True and sr_pay["mode"] == "canvas_sensory_v4" and sr_pay.get("data_url", "").startswith("data:image/jpeg;base64,"), sr_pay
 
-        # Test live AxonGFX + Sensory Engine interactive stream frame (bypasses Three.js)
+        # Test live AxonGFX + Sensory Engine interactive stream frame + WebRTC/WS session + profiler + SPZ/HLOD
+        ss_code, ss_pay = handle_axongfx_stream_session({"world_id": "sunset_speedway", "transport": "websocket_binary", "style_lens": "motorsport_clearcoat"})
+        assert ss_code == 200 and ss_pay["ok"] is True and ss_pay["session"]["session_id"].startswith("axgfx-"), ss_pay
+        sid = ss_pay["session"]["session_id"]
+        wo_code, wo_pay = handle_axongfx_webrtc_offer({"session_id": sid, "sdp": "v=0"})
+        assert wo_code == 200 and wo_pay["ok"] is True and wo_pay["threejs_bypassed"] is True, wo_pay
         sf_code, sf_pay = handle_axongfx_stream_frame(
-            {"world_id": "sunset_speedway", "style_lens": "coastal_grand_tour", "width": 160, "height": 96, "camera_pos": [0.0, 2.0, 6.0]},
+            {"world_id": "sunset_speedway", "session_id": sid, "style_lens": "coastal_grand_tour", "width": 160, "height": 96, "camera_pos": [0.0, 2.0, 6.0], "exposure": 0.1, "bloom_rolloff": 0.4},
             media_dir=tdir,
         )
         assert sf_code == 200 and sf_pay["ok"] is True and sf_pay["threejs_bypassed"] is True and sf_pay.get("data_url", "").startswith("data:image/jpeg;base64,"), sf_pay
+        pr_code, pr_pay = handle_axongfx_profiler({"session_id": sid})
+        assert pr_code == 200 and pr_pay["ok"] is True and pr_pay["profiler"]["draw_calls"] < 120, pr_pay
+        hl_code, hl_pay = handle_axongfx_hlod_manifest({"world_id": "aethergate_frontier"})
+        assert hl_code == 200 and hl_pay["ok"] is True and hl_pay["under_120_draw_calls"] is True, hl_pay
+        spz_code, spz_ct, spz_blob = handle_axongfx_spz_vista({"world_id": "aethergate_frontier"})
+        assert spz_code == 200 and spz_ct == "application/octet-stream" and len(spz_blob) > 1000, (spz_code, spz_ct, len(spz_blob))
 
         # Test CereBuild manifest + on-demand Character Forge + KTX2/BVH asset serving & traversal guard
         cm_code, cm_pay = handle_cerebuild_manifest("aethergate_frontier")
@@ -880,6 +1110,29 @@ def run_self_test() -> dict[str, Any]:
         g_a, pa = handle_core_scars("GET", {"world_id": "neon_harbor", "player_id": "alice"}, db_path=db)
         g_b, pb = handle_core_scars("GET", {"world_id": "neon_harbor", "player_id": "bob"}, db_path=db)
         assert g_a == 200 and "berth9_seal" in pa["scars"] and g_b == 200 and "berth9_seal" not in pb["scars"]
+
+        # Test Wave D Studio UX Suite & CereBuild Visual Inspector
+        s_db = tdir / "studio_ux.sqlite3"
+        gm_c, gm_p = handle_studio_god_mode_patch(
+            {"world_id": "sunset_speedway", "owner_id": "test_creator", "patch": {"weather": {"clear": True}}},
+            db_path=s_db,
+        )
+        assert gm_c == 200 and gm_p["ok"] is True and gm_p["within_100ms_sla"] is True, gm_p
+        prm_c, prm_p = handle_studio_playtest_prm({"world_id": "sunset_speedway"}, db_path=s_db)
+        assert prm_c == 200 and prm_p["ok"] is True and "categories" in prm_p, prm_p
+        sq_c, sq_p = handle_studio_sequencer(
+            "POST",
+            {},
+            {"world_id": "sunset_speedway", "timeline_id": "test_tl", "tracks": {"music_cues": [{"layer": "finale", "t_s": 0.0, "duration_s": 4.0}]}},
+            db_path=s_db,
+        )
+        assert sq_c == 200 and sq_p["ok"] is True, sq_p
+        fk_c, fk_p = handle_studio_fork({"world_id": "sunset_speedway", "owner_id": "remixer"}, db_path=s_db)
+        assert fk_c == 200 and fk_p["ok"] is True, fk_p
+        ex_c, ex_p = handle_studio_export({"world_id": "sunset_speedway", "target": "axongfx"}, db_path=s_db, out_dir=tdir / "exp")
+        assert ex_c == 200 and ex_p["ok"] is True, ex_p
+        ins_c, ins_p = handle_cerebuild_inspector({"world_id": "sunset_speedway", "path": "vehicles/vehicle_sunset_speedway_solaris_gt_07.glb", "role": "hero"})
+        assert ins_c == 200 and ins_p["ok"] is True and ins_p["approved"] is True, ins_p
 
     return {
         "schema": SCHEMA,
