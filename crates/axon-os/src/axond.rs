@@ -365,8 +365,24 @@ impl AxondState {
             "shield.quarantine_peer" => self.rpc_shield_quarantine_peer(sid, &req.params),
             "shield.mobile_audit" => self.rpc_shield_mobile_audit(sid, &req.params),
             "shield.live_scan" => self.rpc_shield_live_scan(sid, &req.params),
+            "oobe.plan" => self.rpc_oobe_plan(sid, &req.params),
+            "rbac.check" => self.rpc_rbac_check(sid, &req.params),
             _ => Err(format!("unknown method `{}`", req.method)),
         }
+    }
+
+    fn rpc_oobe_plan(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        crate::oobe_rbac::OobeProfile::from_params(params)?.to_json()
+    }
+    fn rpc_rbac_check(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let role = crate::oobe_rbac::Role::parse(params.get("role").and_then(|v| v.as_str()).ok_or("rbac.check: missing `role`")?)?;
+        let action = crate::oobe_rbac::Action::parse(params.get("action").and_then(|v| v.as_str()).ok_or("rbac.check: missing `action`")?)?;
+        let require_fido2 = params.get("require_fido2_login").and_then(|v| v.as_bool()).unwrap_or(false);
+        let fido2 = params.get("fido2_authenticated").and_then(|v| v.as_bool()).unwrap_or(false);
+        let allowed = crate::oobe_rbac::WorkstationRbac::new(require_fido2).check(role, action, fido2)?;
+        Ok(serde_json::json!({"schema": crate::oobe_rbac::RBAC_SCHEMA, "role": format!("{role:?}"), "action": format!("{action:?}"), "allowed": allowed, "wipe_on_logout": role.wipe_on_logout()}))
     }
 
     /// `vault.register` — Wave F1 (OS-SEC-3): Register a handle-scoped secret (never returns raw value).
