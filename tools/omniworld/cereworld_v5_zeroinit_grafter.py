@@ -198,6 +198,7 @@ class L39BridgeV2ArchGraft(nn.Module):
         self.p_in = nn.Linear(self.hidden_size, self.z_dim, bias=False)
         self.code_impact = nn.Linear(self.z_dim, 4, bias=True)
         self.impact_fb = nn.Linear(4, self.z_dim, bias=False)
+        self.domain_head = nn.Linear(self.z_dim, 8, bias=True)
         self.world_gate = nn.Linear(self.z_dim, self.z_dim, bias=False)
         self.world_up = nn.Linear(self.z_dim, self.z_dim, bias=False)
         self.world_down = nn.Linear(self.z_dim, self.z_dim, bias=False)
@@ -211,6 +212,46 @@ class L39BridgeV2ArchGraft(nn.Module):
 
         with torch.no_grad():
             nn.init.zeros_(self.p_out.weight)
+
+    def warm_start_from_live_bridge(self, live_bridge_path: Path) -> bool:
+        """Warm-start matching `bridge.*` tensors from a live `cerev6_surgery.cu` safetensors archive."""
+        if not Path(live_bridge_path).is_file():
+            return False
+        try:
+            from safetensors import safe_open
+            mapping = {
+                "bridge.in_norm.weight": self.in_norm.weight,
+                "bridge.in_norm.bias": self.in_norm.bias,
+                "bridge.p_in.weight": self.p_in.weight,
+                "bridge.code_impact_head.weight": self.code_impact.weight,
+                "bridge.code_impact_head.bias": self.code_impact.bias,
+                "bridge.impact_feedback.weight": self.impact_fb.weight,
+                "bridge.domain_head.weight": self.domain_head.weight,
+                "bridge.domain_head.bias": self.domain_head.bias,
+                "bridge.world_gate.weight": self.world_gate.weight,
+                "bridge.world_up.weight": self.world_up.weight,
+                "bridge.world_down.weight": self.world_down.weight,
+                "bridge.p_out.weight": self.p_out.weight,
+            }
+            loaded_n = 0
+            with safe_open(str(live_bridge_path), framework="pt", device="cpu") as f:
+                keys = set(f.keys())
+                with torch.no_grad():
+                    for k, param in mapping.items():
+                        if k in keys:
+                            t = f.get_tensor(k).to(device=param.device, dtype=param.dtype)
+                            if t.shape == param.shape:
+                                param.copy_(t)
+                                loaded_n += 1
+                    for sk, param in (("bridge.dt", self.dt), ("bridge.bridge_scale", self.bridge_scale)):
+                        if sk in keys:
+                            t = f.get_tensor(sk).to(device=param.device, dtype=param.dtype).reshape(-1)
+                            if t.numel() == 1:
+                                param.copy_(t)
+                                loaded_n += 1
+            return loaded_n >= 10
+        except Exception:
+            return False
 
     def forward(self, h: torch.Tensor) -> torch.Tensor:
         # h: [B, T, H]
@@ -226,21 +267,23 @@ class L39BridgeV2ArchGraft(nn.Module):
 
     def export_cerev6_state_dict(self) -> dict[str, torch.Tensor]:
         return {
-            "bridge.in_norm.weight": self.in_norm.weight.detach().to(torch.bfloat16).contiguous(),
-            "bridge.in_norm.bias": self.in_norm.bias.detach().to(torch.bfloat16).contiguous(),
-            "bridge.p_in.weight": self.p_in.weight.detach().to(torch.bfloat16).contiguous(),
-            "bridge.code_impact.weight": self.code_impact.weight.detach().to(torch.bfloat16).contiguous(),
-            "bridge.code_impact.bias": self.code_impact.bias.detach().to(torch.bfloat16).contiguous(),
-            "bridge.impact_fb.weight": self.impact_fb.weight.detach().to(torch.bfloat16).contiguous(),
-            "bridge.world_gate.weight": self.world_gate.weight.detach().to(torch.bfloat16).contiguous(),
-            "bridge.world_up.weight": self.world_up.weight.detach().to(torch.bfloat16).contiguous(),
-            "bridge.world_down.weight": self.world_down.weight.detach().to(torch.bfloat16).contiguous(),
-            "bridge.dt": self.dt.detach().to(torch.bfloat16).contiguous(),
-            "bridge.p_out.weight": self.p_out.weight.detach().to(torch.bfloat16).contiguous(),
-            "bridge.bridge_scale": self.bridge_scale.detach().to(torch.bfloat16).contiguous(),
-            "bridge_v2.dirac_conv.weight": self.v2_dirac_conv.conv.weight.detach().to(torch.bfloat16).contiguous(),
-            "bridge_v2.householder.v": self.v2_householder.v.detach().to(torch.bfloat16).contiguous(),
-            "bridge_v2.householder.alpha": self.v2_householder.alpha.detach().to(torch.bfloat16).contiguous(),
+            "bridge.in_norm.weight": self.in_norm.weight.detach().cpu().to(torch.bfloat16).contiguous(),
+            "bridge.in_norm.bias": self.in_norm.bias.detach().cpu().to(torch.bfloat16).contiguous(),
+            "bridge.p_in.weight": self.p_in.weight.detach().cpu().to(torch.bfloat16).contiguous(),
+            "bridge.code_impact_head.weight": self.code_impact.weight.detach().cpu().to(torch.bfloat16).contiguous(),
+            "bridge.code_impact_head.bias": self.code_impact.bias.detach().cpu().to(torch.bfloat16).contiguous(),
+            "bridge.impact_feedback.weight": self.impact_fb.weight.detach().cpu().to(torch.bfloat16).contiguous(),
+            "bridge.domain_head.weight": self.domain_head.weight.detach().cpu().to(torch.bfloat16).contiguous(),
+            "bridge.domain_head.bias": self.domain_head.bias.detach().cpu().to(torch.bfloat16).contiguous(),
+            "bridge.world_gate.weight": self.world_gate.weight.detach().cpu().to(torch.bfloat16).contiguous(),
+            "bridge.world_up.weight": self.world_up.weight.detach().cpu().to(torch.bfloat16).contiguous(),
+            "bridge.world_down.weight": self.world_down.weight.detach().cpu().to(torch.bfloat16).contiguous(),
+            "bridge.dt": self.dt.detach().cpu().to(torch.bfloat16).contiguous(),
+            "bridge.p_out.weight": self.p_out.weight.detach().cpu().to(torch.bfloat16).contiguous(),
+            "bridge.bridge_scale": self.bridge_scale.detach().cpu().to(torch.bfloat16).contiguous(),
+            "bridge_v2.dirac_conv.weight": self.v2_dirac_conv.conv.weight.detach().cpu().to(torch.bfloat16).contiguous(),
+            "bridge_v2.householder.v": self.v2_householder.v.detach().cpu().to(torch.bfloat16).contiguous(),
+            "bridge_v2.householder.alpha": self.v2_householder.alpha.detach().cpu().to(torch.bfloat16).contiguous(),
         }
 
 
@@ -475,6 +518,9 @@ def run_bucket3_replay_and_l39_training(out_l39_st: Path = DEFAULT_L39_BRIDGE_ST
             torch.tensor([r["expert"] for r in rows], dtype=torch.long).to(dev)
     torch.manual_seed(42)
     bridge = L39BridgeV2ArchGraft(hidden_size=2048, z_dim=256).to(dev)
+    warm_started_live = bridge.warm_start_from_live_bridge(
+        Path("/var/lib/axon-forge/adapters/cereworld_v12_bidirectional_bridge.safetensors")
+    )
     # Wake v2 motifs (causal conv stays causal by construction; householder alpha trainable).
     with torch.no_grad():
         bridge.v2_dirac_conv.conv.weight.normal_(0.0, 0.05)
@@ -587,6 +633,7 @@ def run_bucket3_replay_and_l39_training(out_l39_st: Path = DEFAULT_L39_BRIDGE_ST
     intake_count = sum(1 for e in corpus if e.get("source") != "atlas_bucket3")
     rep = {"ok": bool(exported and val_acc >= initial_acc and causal_leak <= 1e-5),
            "schema": f"{SCHEMA}.bucket3_replay", "ts_utc": datetime.now(timezone.utc).isoformat(),
+           "warm_started_from_live_v12": warm_started_live,
            "bucket3_capabilities_replayed": atlas_b3_count, "intake_rows_replayed": intake_count,
            "total_replay_examples": len(corpus),
            "synthetic_corpus": synthetic, "train_size": len(train), "val_size": len(val),

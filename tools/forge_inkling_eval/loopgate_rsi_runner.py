@@ -1795,12 +1795,14 @@ MICODE_CODING_DPO = "micode_coding_dpo.jsonl"
 MUSE_EDITSWAP_DPO = "muse_glimmer15_editswap_dpo.jsonl"
 AXON_MATH_LORA_DPO = "axon_math_lora_dpo_dataset.jsonl"
 MATH_FORMAL_REPAIR_DPO = "math_formal_repair_dpo.jsonl"
+ORACLE_OVER_WEIGHTS_DPO = "oracle_over_weights_dpo.jsonl"
 ALL_DPO_SOURCES = (
     VERIFIER_SUPER_TEACHER_DPO,
     MICODE_CODING_DPO,
     MUSE_EDITSWAP_DPO,
     AXON_MATH_LORA_DPO,
     MATH_FORMAL_REPAIR_DPO,
+    ORACLE_OVER_WEIGHTS_DPO,
     "harvested_dpo_pairs.jsonl",
     "shadow_dpo_pairs.jsonl",
     "local_distill_dpo.jsonl",
@@ -1845,6 +1847,7 @@ def build_verifier_backed_dpo_corpus(
         ("cere_math_oracle_rlvr", in_dir / "cere_math_oracle_rlvr.jsonl"),
         ("axon_math_lora_dpo", in_dir / AXON_MATH_LORA_DPO),
         ("math_formal_repair_dpo", in_dir / MATH_FORMAL_REPAIR_DPO),
+        ("oracle_over_weights_dpo", in_dir / ORACLE_OVER_WEIGHTS_DPO),
         ("metal_rsi_verified_rlvr", in_dir / "metal_rsi_verified_rlvr.jsonl"),
     ]
 
@@ -3432,6 +3435,18 @@ class LoopgateRSIRunner:
                     "bound_s": int(self.cfg.gpu_queue_short_bound_s),
                 }
             if mode == "nightly" and gpu_busy:
+                # Even while GPU 0 is busy, still run CPU-only verifier-backed DPO corpus consolidation
+                # so Muse RLVR + Axon Math + Oracle-Over-Weights pairs stay continuously ready for training.
+                try:
+                    vb_cpu = build_verifier_backed_dpo_corpus(
+                        self.cfg.intake_dir,
+                        self.cfg.telemetry_dir,
+                        self.cfg.looped_data_dir,
+                        dry_run=dry_run,
+                    )
+                    rec["verifier_backed_dpo"] = vb_cpu
+                except Exception as vb_exc:
+                    rec["errors"].append(f"cpu_vb_dpo_failed: {vb_exc}")
                 rec["status"] = "deferred_gpu0_busy"
                 rec["skip_gpu"] = True
                 rec["lora_skip_reason"] = busy_reason

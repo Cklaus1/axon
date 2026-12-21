@@ -353,6 +353,31 @@ def _get_innervoice_dreamer():
 _BUCKET1_ORACLES_MOD: Any = None
 
 
+_MUSE_GRAD_CACHE: dict[str, Any] = {"ts": 0.0, "graduated": False, "info": {}}
+
+
+def _is_muse_graduated_global() -> bool:
+    """Fail-soft 60s-cached global Muse graduation check (Phase-2 auto-retire; FUSEN_FORCE_MUSE=1 overrides)."""
+    if os.environ.get("FUSEN_FORCE_MUSE", "0") == "1":
+        return False
+    now_t = time.monotonic()
+    if (now_t - float(_MUSE_GRAD_CACHE.get("ts") or 0.0)) < 60.0 and _MUSE_GRAD_CACHE.get("ts"):
+        return bool(_MUSE_GRAD_CACHE.get("graduated", False))
+    grad = False
+    info: dict[str, Any] = {}
+    try:
+        import micode_first_runner as _mfr  # type: ignore[import-not-found]
+        rp = Path("/var/lib/axon-forge/telemetry/micode_first_receipts.jsonl")
+        info = _mfr.evaluate_muse_graduation(rp, "")
+        grad = bool(info.get("graduated", False))
+    except Exception:
+        grad = False
+    _MUSE_GRAD_CACHE["ts"] = now_t
+    _MUSE_GRAD_CACHE["graduated"] = grad
+    _MUSE_GRAD_CACHE["info"] = info
+    return grad
+
+
 def _get_bucket1_oracles() -> Any:
     """Lazy fail-soft loader for the 90-capability Bucket-1 live deterministic oracles facade."""
     global _BUCKET1_ORACLES_MOD
@@ -8843,8 +8868,13 @@ class FusenRouterEngine:
                         **cost_hdrs,
                     }
                 except Exception as loc_exc:
-                    # Last-resort: try local Muse Glimmer specialist if healthy and not already used
-                    if self.muse_local_url and self.load_balancer.is_healthy("muse_local") and plan["upstream"] != "muse_local":
+                    # Last-resort: try local Muse Glimmer specialist if healthy, not graduated, and not already used
+                    if (
+                        self.muse_local_url
+                        and (not _is_muse_graduated_global())
+                        and self.load_balancer.is_healthy("muse_local")
+                        and plan["upstream"] != "muse_local"
+                    ):
                         try:
                             code, ctype, raw = self._call_openai_compatible_and_adapt(
                                 url=f"{self.muse_local_url}/v1/chat/completions",
@@ -10987,6 +11017,8 @@ def make_handler(engine: FusenRouterEngine):
             elif self.path == "/v1/bucket1/oracles/status":
                 _b1 = _get_bucket1_oracles()
                 _st = _b1.get_bucket1_oracle_status() if _b1 is not None else {"ok": False, "error": "bucket1_oracles_unavailable"}
+                _st = dict(_st)
+                _st["muse_graduated"] = _is_muse_graduated_global()
                 self._send(200, "application/json", json.dumps(_st).encode("utf-8"))
             elif self.path == "/v1/fusen/stats":
                 with engine._lock:

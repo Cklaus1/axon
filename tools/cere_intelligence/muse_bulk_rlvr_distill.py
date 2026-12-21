@@ -854,6 +854,21 @@ def run_self_test() -> dict[str, Any]:
     }
 
 
+def check_muse_graduated(receipts_path: Path = Path("/var/lib/axon-forge/telemetry/micode_first_receipts.jsonl")) -> tuple[bool, str]:
+    """Return (graduated, reason) using micode_first_runner.evaluate_muse_graduation (fail-soft False)."""
+    try:
+        eval_dir = str(Path(__file__).resolve().parent.parent / "forge_inkling_eval")
+        if eval_dir not in sys.path:
+            sys.path.insert(0, eval_dir)
+        import micode_first_runner as _mfr
+        res = _mfr.evaluate_muse_graduation(receipts_path, "")
+        if bool(res.get("graduated", False)):
+            return True, f"muse_graduated_rate={res.get('attempt1_pass_rate')}"
+        return False, f"muse_active_rate={res.get('attempt1_pass_rate')}"
+    except Exception as exc:
+        return False, f"graduation_check_failsoft:{type(exc).__name__}"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Tier-1 Bulk Muse-1.5 Verifier-Backed RLVR/SFT Distiller")
     ap.add_argument("--self-test", action="store_true")
@@ -864,6 +879,7 @@ def main() -> int:
     ap.add_argument("--seed", type=int, default=0, help="0 = rolling hourly deterministic seed")
     ap.add_argument("--no-param-tasks", action="store_true")
     ap.add_argument("--gpu1-guard", action="store_true")
+    ap.add_argument("--graduation-guard", action="store_true")
     ap.add_argument("--min-gpu1-free-mb", type=int, default=4000)
     args = ap.parse_args()
     if args.self_test:
@@ -871,6 +887,11 @@ def main() -> int:
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
     if args.run:
+        if args.graduation_guard:
+            grad, greason = check_muse_graduated()
+            if grad:
+                print(json.dumps({"ok": True, "skipped": "muse_graduated", "detail": greason, "wrong_acc": 0}, indent=2))
+                return 0
         if args.gpu1_guard:
             ready, reason = check_gpu1_ready(min_free_mb=args.min_gpu1_free_mb)
             if not ready:
