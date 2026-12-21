@@ -595,7 +595,7 @@ def run_cereworld_vs_muse_head_to_head(
     cereworld_url: str = "http://127.0.0.1:18309/v1/chat/completions",
     cereworld_model: str = "qwen4-35b-a3b-loopgate-council-dpo-v1",
     muse_url: str = "http://127.0.0.1:18315/v1/chat/completions",
-    muse_model: str = "muse-1.5",
+    muse_model: str = "glimmer_1_5",
     timeout_s: float = 240.0,
     out_path: Path = DEFAULT_TELEMETRY_DIR / H2H_RECEIPT_FILE,
     eval_fn: Any | None = None,
