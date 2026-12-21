@@ -601,6 +601,16 @@ def handle_cerebuild_manifest(world_id: str | None = None) -> tuple[int, dict[st
     kit_files = sorted(p.name for p in (MEDIA_DIR / "cerebuild_modular_kits").glob("*.glb")) if (MEDIA_DIR / "cerebuild_modular_kits").is_dir() else []
     world_splat = f"vista_3dgs_{wid}.splat"
     world_bvhs = [f for f in bvh_files if f.startswith(f"{wid}_")]
+    hdri_files = sorted(p.name for p in (MEDIA_DIR / "hdri").glob(f"{wid}_*.hdr")) if (MEDIA_DIR / "hdri").is_dir() else []
+    vfx_files = sorted(p.name for p in (MEDIA_DIR / "vfx_atlases").glob(f"{wid}_*")) if (MEDIA_DIR / "vfx_atlases").is_dir() else []
+    decal_files = sorted(p.name for p in (MEDIA_DIR / "decals").glob(f"{wid}_*")) if (MEDIA_DIR / "decals").is_dir() else []
+    trim_files = sorted(p.name for p in (MEDIA_DIR / "ktx2_trims").glob(f"{wid}_*.ktx2")) if (MEDIA_DIR / "ktx2_trims").is_dir() else []
+    wild_glbs = sorted(p.name for p in (MEDIA_DIR / "wildlife").glob(f"{wid}_*.glb")) if (MEDIA_DIR / "wildlife").is_dir() else []
+    wild_vat = f"{wid}_wildlife_vat.png"
+    map2d_fn = f"{wid}_world_map_2d.png"
+    portrait_files = sorted(p.name for p in (MEDIA_DIR / "npc_portraits").glob(f"{wid}_*.png")) if (MEDIA_DIR / "npc_portraits").is_dir() else []
+    recipe_bench = _read_json_safe(TELEM_DIR / "cereworld_recipe_bench_latest.json") or {}
+    recipe_score = next((w.get("score") for w in recipe_bench.get("worlds", []) if w.get("world_id") == wid), None)
     return 200, {
         "schema": SCHEMA,
         "ok": True,
@@ -617,20 +627,44 @@ def handle_cerebuild_manifest(world_id: str | None = None) -> tuple[int, dict[st
         "modular_kits": [{"file": f, "url": f"/v1/cereworld/cerebuild/asset?kind=kit&name={f}"} for f in kit_files],
         "splat_vistas": splat_files,
         "world_splat_url": f"/v1/media/files/{world_splat}" if (MEDIA_DIR / world_splat).is_file() else None,
+        "hdri_domes": [{"file": f, "url": f"/v1/cereworld/cerebuild/asset?kind=hdri&name={f}"} for f in hdri_files],
+        "vfx_flipbooks": [{"file": f, "url": f"/v1/cereworld/cerebuild/asset?kind=vfx&name={f}"} for f in vfx_files],
+        "pbr_decals": [{"file": f, "url": f"/v1/cereworld/cerebuild/asset?kind=vfx&name={f}"} for f in decal_files],
+        "ktx2_trim_sheets": [{"file": f, "url": f"/v1/cereworld/cerebuild/asset?kind=ktx2&name={f}"} for f in trim_files],
+        "wildlife_assets": [{"file": f, "url": f"/v1/cereworld/cerebuild/asset?kind=wildlife&name={f}"} for f in wild_glbs],
+        "wildlife_vat_url": f"/v1/cereworld/cerebuild/asset?kind=wildlife&name={wild_vat}" if (MEDIA_DIR / "wildlife" / wild_vat).is_file() else None,
+        "world_map_2d_url": f"/v1/cereworld/cerebuild/asset?kind=map2d&name={map2d_fn}" if (MEDIA_DIR / "world_maps_2d" / map2d_fn).is_file() else None,
+        "npc_portraits": [{"file": f, "url": f"/v1/cereworld/cerebuild/asset?kind=portrait&name={f}"} for f in portrait_files],
+        "art_director_recipe_score": recipe_score,
         "wardrobe_catalog": sorted(char_forge.WARDROBE_CATALOG.keys()),
         "monster_archetypes": sorted(char_forge.MONSTER_SPECS.keys()),
     }
 
 
 def handle_cerebuild_asset(kind: str, name: str) -> tuple[int, str, bytes]:
-    """Safely serve verified KTX2 textures, BVH mocap clips, or modular kit GLBs with strict traversal checks."""
+    """Safely serve verified KTX2 textures, HDRIs, wildlife VATs, VFX, 2D maps, portraits, BVH, or GLBs with strict traversal checks."""
     k = str(kind or "").strip().lower()
     fn = str(name or "").strip()
-    if k not in ("ktx2", "bvh", "kit", "tree", "scar", "vehicle", "signage", "spline") or not fn or not _SAFE_CLIP_RE.match(fn) or ".." in fn or "/" in fn or "\\" in fn:
+    if k not in ("ktx2", "bvh", "kit", "tree", "scar", "vehicle", "signage", "spline", "hdri", "wildlife", "vfx", "map2d", "portrait") or not fn or not _SAFE_CLIP_RE.match(fn) or ".." in fn or "/" in fn or "\\" in fn:
         return 400, "application/json", b'{"ok":false,"error":"invalid_asset_params"}'
     if k == "ktx2":
-        roots = [MEDIA_DIR / "compressed" / "ktx2"]
+        roots = [MEDIA_DIR / "ktx2_trims", MEDIA_DIR / "vfx_atlases", MEDIA_DIR / "decals", MEDIA_DIR / "compressed" / "ktx2"]
         ctype = "image/ktx2"
+    elif k == "hdri":
+        roots = [MEDIA_DIR / "hdri"]
+        ctype = "application/octet-stream"
+    elif k == "wildlife":
+        roots = [MEDIA_DIR / "wildlife"]
+        ctype = "image/png" if fn.lower().endswith(".png") else "model/gltf-binary"
+    elif k == "vfx":
+        roots = [MEDIA_DIR / "vfx_atlases", MEDIA_DIR / "decals"]
+        ctype = "image/ktx2" if fn.lower().endswith(".ktx2") else "image/png"
+    elif k == "map2d":
+        roots = [MEDIA_DIR / "world_maps_2d"]
+        ctype = "image/png"
+    elif k == "portrait":
+        roots = [MEDIA_DIR / "npc_portraits"]
+        ctype = "image/png"
     elif k == "bvh":
         roots = [
             MEDIA_DIR / "mocap_bank" / "hero_actions",
