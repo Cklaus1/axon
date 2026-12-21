@@ -962,6 +962,45 @@ mod tests {
     }
 
     #[test]
+    fn wave14_periodic_mod_hyp_and_ne() {
+        let mut sess = ProofSession::new(build_core_mathdb());
+        let fb = FalsifyBudget::default();
+
+        // 1. MiniF2F `induction_divisibility_9div10tonm1`: `0 < n |- (10^n - 1) % 9 == 0`
+        let c1 = Conjecture {
+            name: "induction_divisibility_9div10tonm1".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("n".into(), VarDomain::Nat)],
+            hypotheses: vec![parse_pred("0 < n").unwrap()],
+            goal: parse_pred("(10 ^ n - 1) % 9 == 0").unwrap(),
+            description: "MiniF2F induction_divisibility_9div10tonm1".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&c1, &fb).verdict, SearchVerdict::Proved);
+
+        // 2. MiniF2F `imo_1964_p1_2`: `|- (2^n + 1) % 7 != 0`
+        let c2 = Conjecture {
+            name: "imo_1964_p1_2".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("n".into(), VarDomain::Nat)],
+            hypotheses: vec![],
+            goal: parse_pred("(2 ^ n + 1) % 7 != 0").unwrap(),
+            description: "MiniF2F imo_1964_p1_2".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&c2, &fb).verdict, SearchVerdict::Proved);
+
+        // 3. Adversarial false `Ne`: `(2^n - 1) % 7 != 0` is FALSE at n=0,3,6 -> MUST NOT prove!
+        let c_bad = Conjecture {
+            name: "imo_1964_p1_2_false".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("n".into(), VarDomain::Nat)],
+            hypotheses: vec![],
+            goal: parse_pred("(2 ^ n - 1) % 7 != 0").unwrap(),
+            description: "false negated divisibility".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&c_bad, &fb).verdict, SearchVerdict::Proved);
+    }
+
+    #[test]
     fn persistent_goal_state_o1_fork_and_egraph_simp() {
         let mut sess = ProofSession::new(build_core_mathdb());
         let g = Conjecture {

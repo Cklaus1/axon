@@ -196,12 +196,19 @@ def _normalize_pred(raw: str) -> str | None:
     if mm:
         a_part, b_part, m_part = (g.strip() for g in mm.groups())
         s = f"(({a_part}) % ({m_part})) == (({b_part}) % ({m_part}))"
-    # Rewrite Lean divisibility `d ∣ expr` -> `(expr) % (d) == 0`
-    dm = _DIVIDES_RE.match(s)
-    if dm:
-        d_part = dm.group(1).strip()
-        e_part = dm.group(2).strip()
-        s = f"({e_part}) % ({d_part}) == 0"
+    # Rewrite negated Lean divisibility `¬(d ∣ expr)` or `¬ d ∣ expr` -> `((expr) % (d)) != 0` BEFORE `_DIVIDES_RE`!
+    ndm = re.match(r"^¬\s*\(?\s*([^∣()]+?)\s*∣\s*(.+?)\s*\)?\s*$", s)
+    if ndm:
+        d_part = ndm.group(1).strip()
+        e_part = ndm.group(2).strip()
+        s = f"(({e_part}) % ({d_part})) != 0"
+    else:
+        # Rewrite Lean divisibility `d ∣ expr` -> `(expr) % (d) == 0`
+        dm = _DIVIDES_RE.match(s)
+        if dm:
+            d_part = dm.group(1).strip()
+            e_part = dm.group(2).strip()
+            s = f"({e_part}) % ({d_part}) == 0"
     s = _rewrite_finset_sums(s)
     s = _rewrite_abs_bars(s)
     # Strip Lean casts like `↑x` or `(↑x : ℝ)` BEFORE factorial/sqrt rewrites so `↑3!` -> `fact(3)`!
@@ -217,15 +224,18 @@ def _normalize_pred(raw: str) -> str | None:
         r"(ln(\2) / ln(\1))",
         s,
     )
-    # Rewrite dot-syntax `x.gcd y`, `x.lcm y`, `Int.natAbs x`
-    s = re.sub(r"\b([A-Za-z0-9_]+)\.gcd\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"gcd(\1, \2)", s)
-    s = re.sub(r"\b([A-Za-z0-9_]+)\.lcm\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"lcm(\1, \2)", s)
-    s = re.sub(r"\bInt\.natAbs\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"abs(\1)", s)
-    # Rewrite Lean `Nat.gcd a b`, `Nat.lcm a b`, `Nat.choose n k`, `N!`, `Int.floor x`, `⌊x⌋`
+    # Rewrite Lean `Nat.gcd a b`, `Nat.lcm a b`, `Nat.choose n k`, `N!`, `Int.floor x`, `⌊x⌋` FIRST
+    # (MUST run BEFORE dot-syntax `x.gcd y`, otherwise `Nat.gcd 180 168` becomes `gcd(Nat, 180) 168`!)
     s = re.sub(r"\bNat\.gcd\s+(\([^()]+\)|[A-Za-z0-9_]+)\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"gcd(\1, \2)", s)
     s = re.sub(r"\bNat\.lcm\s+(\([^()]+\)|[A-Za-z0-9_]+)\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"lcm(\1, \2)", s)
     s = re.sub(r"\bNat\.choose\s+(\([^()]+\)|[A-Za-z0-9_]+)\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"choose(\1, \2)", s)
     s = re.sub(r"(\d+)\s*!", r"fact(\1)", s)
+    # Rewrite dot-syntax `x.gcd y`, `fact(20).gcd y`, `(21 * n + 4).gcd (14 * n + 3)`, `x.lcm y`, `Int.natAbs x`
+    _lhs_atom = r"((?:fact|abs|floor)\([^()]+\)|\([^()]+\)|[A-Za-z0-9_]+)"
+    _rhs_atom = r"((?:fact|abs|floor)\([^()]+\)|\([^()]+\)|[A-Za-z0-9_]+)"
+    s = re.sub(rf"{_lhs_atom}\.gcd\s+{_rhs_atom}", r"gcd(\1, \2)", s)
+    s = re.sub(rf"{_lhs_atom}\.lcm\s+{_rhs_atom}", r"lcm(\1, \2)", s)
+    s = re.sub(r"\bInt\.natAbs\s+(\([^()]+\)|[A-Za-z0-9_]+)", r"abs(\1)", s)
     s = re.sub(r"⌊([^⌋]+)⌋", r"floor(\1)", s)
     s = s.replace("Real.exp ", "exp ").replace("Real.log ", "ln ").replace("Real.sqrt ", "sqrt ")
     s = s.replace("Real.sin ", "sin ").replace("Real.cos ", "cos ")
@@ -599,6 +609,10 @@ def self_test() -> int:
         ("imo_cubic", "x y : ℤ\n⊢ 4 * x ^ 3 - 7 * y ^ 3 ≠ 2003"),
         ("div18", "n : ℕ\nh₀ : n ≤ 9\nh₁ : 18 ∣ 374 * 10 + n\n⊢ n = 4"),
         ("sum10", "⊢ (∑ x ∈ Finset.range 10, (x + 1) ^ 2) % 10 = 5"),
+        ("mathd_numbertheory_188", "⊢ Nat.gcd 180 168 = 12"),
+        ("mathd_numbertheory_222", "b : ℕ\nh₀ : Nat.lcm 120 b = 3720\nh₁ : Nat.gcd 120 b = 8\n⊢ b = 248"),
+        ("induction_divisibility_9div10tonm1", "n : ℕ\nh₀ : 0 < n\n⊢ 9 ∣ 10 ^ n - 1"),
+        ("imo_1964_p1_2", "n : ℕ\n⊢ ¬7 ∣ 2 ^ n + 1"),
     ]
     bin_path = find_axon_proof_bin()
     with tempfile.TemporaryDirectory() as td:
@@ -618,7 +632,7 @@ def self_test() -> int:
         )
         out = json.loads(res.stdout)
         assert out["wrong_acc"] == 0
-        assert out["proved"] == 4, f"expected 4/4 proved, got {out}"
+        assert out["proved"] == 8, f"expected 8/8 proved, got {out}"
         print(json.dumps({"self_test": "PASS", "proved": out["proved"], "wall_ms": out["wall_ms"]}))
     return 0
 

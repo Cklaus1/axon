@@ -509,12 +509,11 @@ pub fn prove_periodic_mod_induction(conj: &Conjecture) -> NumberProofResult {
         witness: None,
         receipt: None,
     };
-    if !conj.hypotheses.is_empty() {
-        return fail;
-    }
-    let (lhs_mod_expr, mod_expr, rhs_expr) = match &conj.goal {
-        MathPred::Eq(MathExpr::Mod(a, m), rhs) => (a.as_ref(), m.as_ref(), rhs),
-        MathPred::Eq(rhs, MathExpr::Mod(a, m)) => (a.as_ref(), m.as_ref(), rhs),
+    let (lhs_mod_expr, mod_expr, rhs_expr, is_ne) = match &conj.goal {
+        MathPred::Eq(MathExpr::Mod(a, m), rhs) => (a.as_ref(), m.as_ref(), rhs, false),
+        MathPred::Eq(rhs, MathExpr::Mod(a, m)) => (a.as_ref(), m.as_ref(), rhs, false),
+        MathPred::Ne(MathExpr::Mod(a, m), rhs) => (a.as_ref(), m.as_ref(), rhs, true),
+        MathPred::Ne(rhs, MathExpr::Mod(a, m)) => (a.as_ref(), m.as_ref(), rhs, true),
         _ => return fail,
     };
     let Some(m) = eval_const_i64(mod_expr) else { return fail };
@@ -522,7 +521,7 @@ pub fn prove_periodic_mod_induction(conj: &Conjecture) -> NumberProofResult {
         return fail;
     }
 
-    // Soundness (`WrongAcc == 0`): `a % m == rhs` is equality (NOT congruence mod m)!
+    // Soundness (`WrongAcc == 0`): `a % m == rhs` (or `!= rhs`) is exact residue equality/inequality.
     // Accept ONLY either:
     //   (a) `rhs` is `r_inner % m` (same modulus `m`), or
     //   (b) `rhs` is a constant integer `c` with `0 <= c < m`.
@@ -545,6 +544,8 @@ pub fn prove_periodic_mod_induction(conj: &Conjecture) -> NumberProofResult {
     if let ModRhs::ModExpr(ri) = rhs_mode {
         ri.vars(&mut vars);
     }
+    vars.sort();
+    vars.dedup();
     if vars.len() != 1 {
         return fail;
     }
@@ -552,6 +553,34 @@ pub fn prove_periodic_mod_induction(conj: &Conjecture) -> NumberProofResult {
     let is_nat = conj.vars.iter().any(|(n, d)| n == var && *d == VarDomain::Nat);
     if !is_nat {
         return fail;
+    }
+
+    // Extract optional lower-bound `n_start` from hypotheses (`0 < n`, `1 <= n`, `n >= c`, `n > c` for `0 <= c <= 8`).
+    // Soundness: proving `∀ n >= n_start, P(n)` is strictly stronger than `(hyps ∧ n >= n_start) => P(n)`!
+    let mut n_start: i64 = 0;
+    fn collect_lb(p: &MathPred, var: &str, lb: &mut i64) {
+        match p {
+            MathPred::And(a, b) => {
+                collect_lb(a, var, lb);
+                collect_lb(b, var, lb);
+            }
+            MathPred::Gt(MathExpr::Var(v), MathExpr::IntLit(c))
+            | MathPred::Lt(MathExpr::IntLit(c), MathExpr::Var(v))
+                if v == var && (0..=8).contains(c) =>
+            {
+                *lb = (*lb).max(*c + 1);
+            }
+            MathPred::Ge(MathExpr::Var(v), MathExpr::IntLit(c))
+            | MathPred::Le(MathExpr::IntLit(c), MathExpr::Var(v))
+                if v == var && (0..=8).contains(c) =>
+            {
+                *lb = (*lb).max(*c);
+            }
+            _ => {}
+        }
+    }
+    for h in &conj.hypotheses {
+        collect_lb(h, var, &mut n_start);
     }
 
     // Collect exponential bases + check expression structure is strictly periodic mod m!
@@ -578,12 +607,12 @@ pub fn prove_periodic_mod_induction(conj: &Conjecture) -> NumberProofResult {
         period = next_p as i64;
     }
 
-    let max_n = preperiod + period;
+    let max_n = n_start.max(preperiod) + period;
     if max_n > 2048 {
         return fail;
     }
     let mut env = BTreeMap::new();
-    for n in 0..=max_n {
+    for n in n_start..=max_n {
         env.insert(var.clone(), BigRat::from_i64(n));
         let Some(lv) = lhs_mod_expr.eval_exact_mod(&env, m as i128) else { return fail };
         let rv = match rhs_mode {
@@ -593,16 +622,18 @@ pub fn prove_periodic_mod_induction(conj: &Conjecture) -> NumberProofResult {
                 None => return fail,
             },
         };
-        if lv != rv {
+        let step_ok = if is_ne { lv != rv } else { lv == rv };
+        if !step_ok {
             return fail;
         }
     }
     let _ = gcd_i128(period as i128, m as i128);
+    let op_tag = if is_ne { "ne" } else { "eq" };
     make_o6_receipt(
         conj,
-        &format!("O6e:PeriodicModInduction(mod={m}, pre={preperiod}, per={period})"),
-        (max_n + 1) as usize,
-        format!("strong_induction_verified_n=0..={max_n}_period={period}_mod={m}"),
+        &format!("O6e:PeriodicModInduction(mod={m}, op={op_tag}, n0={n_start}, pre={preperiod}, per={period})"),
+        (max_n - n_start + 1) as usize,
+        format!("strong_induction_verified_n={n_start}..={max_n}_op={op_tag}_period={period}_mod={m}"),
     )
 }
 

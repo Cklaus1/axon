@@ -42,6 +42,9 @@ DEFAULT_NEURAL_TRACE = Path("/var/lib/axon-math/receipts/neural_proposer_trace.j
 DEFAULT_NEURAL_PROOF_CACHE = Path("/var/lib/axon-math/discoveries/minif2f_neural_proofs.json")
 DEFAULT_MATH_LORA_DIR = Path("/var/lib/axon-forge/adapters/qwen4-35b-axon-math-lora-v1")
 
+# Cache adapter SHA256 by (path, mtime_ns, size) to avoid re-hashing multi-hundred-MB LoRA files per query.
+_ADAPTER_SHA_CACHE: dict[tuple[str, int, int], str] = {}
+
 
 def resolve_math_adapter_arm(
     adapter_dir: Path = DEFAULT_MATH_LORA_DIR,
@@ -54,7 +57,16 @@ def resolve_math_adapter_arm(
     if probe is None:
         return "base", None
     try:
-        adapter_sha = hashlib.sha256(probe.read_bytes()).hexdigest()[:16]
+        st = probe.stat()
+        cache_key = (str(probe), st.st_mtime_ns, st.st_size)
+        adapter_sha = _ADAPTER_SHA_CACHE.get(cache_key)
+        if adapter_sha is None:
+            h = hashlib.sha256()
+            with probe.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+            adapter_sha = h.hexdigest()[:16]
+            _ADAPTER_SHA_CACHE[cache_key] = adapter_sha
     except OSError:
         return "base", None
     bucket = hashlib.sha256(query_key.encode("utf-8")).digest()[0] % 2
@@ -139,6 +151,94 @@ def _is_trivial_or_duplicate_cut(cut: str, goal: str, active_hyps: list[str]) ->
     return False
 
 
+def _extract_cut_lemmas_from_text(content: str) -> list[str]:
+    """Parse 1-4 safe ASCII math cut lemmas from LLM output (strict JSON array first, then safe fallback)."""
+    text = re.sub(r"<think>.*?</think>", "", str(content or ""), flags=re.S).strip()
+    text = re.sub(r"<think>.*$", "", text, flags=re.S).strip()
+    text = re.sub(r"^.*?</think>", "", text, flags=re.S).strip()
+    text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.S).strip()
+
+    def _valid(cand: str) -> bool:
+        c = cand.strip()
+        return (
+            3 <= len(c) <= 160
+            and bool(_SAFE_LEMMA_RE.match(c))
+            and any(op in c for op in ("==", "=", "<=", ">=", "<", ">", "!="))
+        )
+
+    # 1. Strict JSON array extraction
+    m = re.search(r"\[.*\]", text, flags=re.S)
+    if m:
+        try:
+            arr = json.loads(m.group(0))
+            if isinstance(arr, list):
+                clean = [str(x).strip() for x in arr if isinstance(x, str) and _valid(x)]
+                if clean:
+                    return clean[:4]
+        except ValueError:
+            pass
+
+    # 2. Safe fallback: extract quoted strings or bullet/numbered ASCII math formulas (eliminates prose drop-offs!)
+    seen: set[str] = set()
+    out: list[str] = []
+    for q in re.findall(r'"([^"\n]{3,160})"', text):
+        c = q.strip()
+        if c not in seen and _valid(c):
+            seen.add(c)
+            out.append(c)
+            if len(out) >= 4:
+                return out
+    for raw_ln in text.splitlines():
+        ln = re.sub(r"^\s*(?:[-*]|\d+[.)])\s*", "", raw_ln).strip().strip("`\"',;.")
+        if ln and ln not in seen and _valid(ln):
+            seen.add(ln)
+            out.append(ln)
+            if len(out) >= 4:
+                break
+    return out[:4]
+
+
+def _rank_items_by_backoff(
+    items: list[dict[str, Any]],
+    trace_log_path: Path | None,
+    cooldown_threshold: int = 3,
+) -> list[dict[str, Any]]:
+    """Prioritize fresh / low-failure items ahead of stuck problems that failed >=3 rounds without proving."""
+    if not items or trace_log_path is None or not trace_log_path.exists():
+        return list(items)
+    fail_counts: dict[str, int] = {}
+    proved_names: set[str] = set()
+    try:
+        lines = trace_log_path.read_text(encoding="utf-8", errors="ignore").splitlines()[-1500:]
+        for ln in lines:
+            if not ln.strip():
+                continue
+            try:
+                rec = json.loads(ln)
+            except ValueError:
+                continue
+            nm = str(rec.get("name") or "")
+            if not nm:
+                continue
+            if rec.get("outcome") == "proved":
+                proved_names.add(nm)
+            else:
+                fail_counts[nm] = fail_counts.get(nm, 0) + 1
+    except OSError:
+        return list(items)
+
+    def _priority(idx_item: tuple[int, dict[str, Any]]) -> tuple[int, int, int]:
+        orig_idx, it = idx_item
+        nm = str(it.get("name") or "")
+        if nm in proved_names:
+            return (2, 9999, orig_idx)
+        fc = fail_counts.get(nm, 0)
+        tier = 0 if fc < cooldown_threshold else 1
+        return (tier, fc, orig_idx)
+
+    return [it for _, it in sorted(enumerate(items), key=_priority)]
+
+
 def query_local_llm_for_cut_lemmas(
     item: dict[str, Any],
     policy: dict[str, Any],
@@ -166,9 +266,9 @@ def query_local_llm_for_cut_lemmas(
         "policy_hint": domain_hints,
     }
     if accumulated_cuts:
-        user_payload["already_proved_and_in_hypotheses"] = accumulated_cuts
+        user_payload["already_proved_and_in_hypotheses"] = accumulated_cuts[-4:]
     if reflexion_feedback:
-        user_payload["previous_attempt_feedback"] = reflexion_feedback
+        user_payload["previous_attempt_feedback"] = str(reflexion_feedback)[:240]
     user_msg = json.dumps(user_payload)
 
     # Rotate across dual GPU1 lanes (:18307, :18308) then GPU0 (:18309) for balanced throughput!
@@ -200,23 +300,9 @@ def query_local_llm_for_cut_lemmas(
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
             content = body["choices"][0]["message"]["content"].strip()
-            # Strip think blocks or markdown fences if any
-            content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
-            content = re.sub(r"<think>.*$", "", content, flags=re.S).strip()
-            content = re.sub(r"^.*?</think>", "", content, flags=re.S).strip()
-            content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content, flags=re.S).strip()
-            m = re.search(r"\[.*\]", content, flags=re.S)
-            if not m:
+            clean = _extract_cut_lemmas_from_text(content)
+            if not clean:
                 continue
-            arr = json.loads(m.group(0))
-            clean = [
-                str(x).strip()
-                for x in arr
-                if isinstance(x, str)
-                and 3 <= len(x.strip()) <= 160
-                and _SAFE_LEMMA_RE.match(x.strip())
-                and any(op in x for op in ("==", "=", "<=", ">=", "<", ">", "!="))
-            ]
             return clean[:4], f"{model}@{url.split('/')[2]}"
         except (urllib.error.URLError, TimeoutError, KeyError, ValueError, OSError):
             continue
@@ -667,7 +753,7 @@ def run_neural_symbolic_pass(
     filtered_out_count = len(unsolved_items) - len(filtered_items)
     if not filtered_items:
         return {"schema": "axon.math.neural_symbolic_pass/3", "queried": 0, "cursor_start": cursor, "next_cursor": cursor, "backend": "none", "proved_count": 0, "falsified_cut_count": 0, "proved_records": [], "falsified_lemmas": [], "cliff_prms": [], "wrong_acc": 0, "filtered_out_count": filtered_out_count}
-    unsolved_items = filtered_items
+    unsolved_items = _rank_items_by_backoff(filtered_items, trace_log_path)
     n_items = len(unsolved_items)
     start = cursor % n_items
     take = min(max_queries, n_items)
@@ -737,6 +823,9 @@ def self_test() -> int:
     assert is_axon_ast_compatible_item({"name": "t", "hypotheses": [], "goal": "m / a = 3 / 4"})
     assert _is_trivial_or_duplicate_cut("x == x", "x == 1", [])
     assert _is_trivial_or_duplicate_cut("x == 1", "x == 1", [])
+    # Verify fallback extractor recovers bulleted/quoted cut lemmas when LLM skips strict JSON brackets
+    fb_lemmas = _extract_cut_lemmas_from_text("Here are two steps:\n1. a + b == 27\n- a^2 + b^2 >= 2 * a * b\n")
+    assert fb_lemmas == ["a + b == 27", "a^2 + b^2 >= 2 * a * b"], fb_lemmas
     # Test 1: 1 false cut lemma (caught by O1!) + 1 valid cut lemma proving quadratic identity
     hard_item = {
         "name": "minif2f_quad_cut",
@@ -792,6 +881,16 @@ def self_test() -> int:
         (fake_ad / "adapter_config.json").write_text('{"r": 8}', encoding="utf-8")
         arms = {resolve_math_adapter_arm(fake_ad, f"query_{i}")[0] for i in range(16)}
         assert arms == {"base", "math_lora"}, arms
+        assert any(k[0].endswith("adapter_config.json") for k in _ADAPTER_SHA_CACHE)
+
+        # Verify failure-backoff deprioritizes stuck problems (>=3 fails) behind fresh ones
+        bo_trace = Path(td) / "bo_trace.jsonl"
+        bo_trace.write_text(
+            "\n".join(json.dumps({"name": "stuck_prob", "outcome": "unsolved_round"}) for _ in range(4)) + "\n",
+            encoding="utf-8",
+        )
+        ranked = _rank_items_by_backoff([{"name": "stuck_prob"}, {"name": "fresh_prob"}], bo_trace)
+        assert ranked[0]["name"] == "fresh_prob", ranked
 
         trace_p = Path(td) / "trace.jsonl"
         cache_p = Path(td) / "neural_cache.json"

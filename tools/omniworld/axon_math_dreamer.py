@@ -390,14 +390,15 @@ def sharpen_falsified_dream(
     counterexample: str,
     endpoint_offset: int = 0,
     timeout_s: float = 15.0,
-) -> tuple[dict[str, Any] | None, str]:
-    """Phase 4: Repair an O1-falsified dream using its exact rational counterexample."""
+) -> tuple[list[dict[str, Any]], str]:
+    """Phase 4: Propose 2-3 distinct repairs for an O1-falsified dream using its exact rational counterexample."""
     sys_msg = (
         "You are Axon Math Dreamer Reflexion Sharpener. A dreamed conjecture was disproved by "
-        "exact counterexample O1. Repair the constant or add the minimal natural domain "
-        "hypothesis so it becomes a TRUE, non-trivial mathematical theorem. Output ONLY a single "
-        'JSON object with keys: "name", "vars", "hypotheses", "goal", "bridge_rationale". '
-        "Use ASCII math only, never a tautology like x == x. No prose, ONLY JSON."
+        "exact counterexample O1. Output ONLY a JSON array of 2 to 3 DISTINCT candidate repairs "
+        "(e.g., (1) tighten the constant so it holds at the counterexample, (2) add the minimal natural "
+        "domain hypothesis like x >= 0 or t <= 1, (3) add a sharp SOS slack term). Each object MUST have keys: "
+        '"name", "vars", "hypotheses", "goal", "bridge_rationale". '
+        "Use ASCII math only, never a tautology like x == x. No prose, ONLY the JSON array."
     )
     payload = {
         "falsified_conjecture": {
@@ -408,12 +409,14 @@ def sharpen_falsified_dream(
         },
         "exact_o1_counterexample": counterexample,
     }
-    obj, backend = _call_llm_json(
-        sys_msg, payload, endpoint_offset=endpoint_offset, timeout_s=timeout_s, max_tokens=420, expect_array=False
+    arr, backend = _call_llm_json(
+        sys_msg, payload, endpoint_offset=endpoint_offset, timeout_s=timeout_s, max_tokens=560, expect_array=True
     )
-    if not isinstance(obj, dict):
-        return None, backend
-    return obj, backend
+    if isinstance(arr, list):
+        return [x for x in arr[:3] if isinstance(x, dict)], backend
+    if isinstance(arr, dict):
+        return [arr], backend
+    return [], backend
 
 
 def reality_check_dreams(
@@ -625,47 +628,58 @@ def run_math_dream_cycle(
             )
             decision = "FALSIFIED_BY_O1"
 
-            # Phase 4: O1-Counterexample Reflexion Sharpening!
+            # Phase 4: Multi-Candidate O1-Counterexample Reflexion Sharpening!
             if sharpener_fn is not None:
                 repaired_raw, sharp_bk = sharpener_fn(cand, str(ce))
             else:
                 repaired_raw, sharp_bk = sharpen_falsified_dream(cand, str(ce), endpoint_offset=idx + 1)
             if sharp_bk and sharp_bk != "none_available":
                 backends_used.add(sharp_bk)
-            if repaired_raw is not None:
-                sharp_cand, s_reason = sanitize_dream_candidate(repaired_raw, cand["_bridge"], idx + 100)
+            repaired_list: list[dict[str, Any]] = []
+            if isinstance(repaired_raw, list):
+                repaired_list = [x for x in repaired_raw[:3] if isinstance(x, dict)]
+            elif isinstance(repaired_raw, dict):
+                repaired_list = [repaired_raw]
+
+            sharp_batch: list[dict[str, Any]] = []
+            for s_idx, rep_obj in enumerate(repaired_list):
+                sharp_cand, s_reason = sanitize_dream_candidate(rep_obj, cand["_bridge"], idx * 10 + 100 + s_idx)
                 if sharp_cand is not None and s_reason == "ok":
                     sh2 = _sha256(sharp_cand["goal"])
                     if sh2 not in seen_hashes:
                         seen_hashes.add(sh2)
-                        s_out = reality_check_dreams([sharp_cand], bin_path, amdb_path)
-                        s_res = next(
-                            (r for r in s_out.get("results", []) if r.get("id") == sharp_cand["name"]), None
+                        sharp_batch.append(sharp_cand)
+
+            if sharp_batch:
+                s_out = reality_check_dreams(sharp_batch, bin_path, amdb_path)
+                s_by_id = {r.get("id"): r for r in s_out.get("results", [])}
+                for sharp_cand in sharp_batch:
+                    s_res = s_by_id.get(sharp_cand["name"])
+                    if (
+                        s_res
+                        and s_res.get("kind") == "THEOREM_PROVED"
+                        and s_res.get("layer0_verified")
+                        and s_res.get("non_trivial", True)
+                    ):
+                        sharpened_after_o1 += 1
+                        decision = "SHARPENED_AFTER_O1"
+                        promoted_records.append(
+                            {
+                                **s_res,
+                                "domain": sharp_cand["domain"],
+                                "bridge_id": sharp_cand["bridge_id"],
+                                "bridge_domains": sharp_cand["bridge_domains"],
+                                "bridge_rationale": f"Sharpened after O1 CE({ce}): {sharp_cand['bridge_rationale']}",
+                                "dream_origin": "SHARPENED_AFTER_O1",
+                                "original_falsified_goal": cand["goal"],
+                                "original_o1_ce": ce,
+                                "backend": sharp_bk,
+                                "is_synthetic": False,
+                                "ts_et": ts_et,
+                            }
                         )
-                        if (
-                            s_res
-                            and s_res.get("kind") == "THEOREM_PROVED"
-                            and s_res.get("layer0_verified")
-                            and s_res.get("non_trivial", True)
-                        ):
-                            sharpened_after_o1 += 1
-                            decision = "SHARPENED_AFTER_O1"
-                            promoted_records.append(
-                                {
-                                    **s_res,
-                                    "domain": sharp_cand["domain"],
-                                    "bridge_id": sharp_cand["bridge_id"],
-                                    "bridge_domains": sharp_cand["bridge_domains"],
-                                    "bridge_rationale": f"Sharpened after O1 CE({ce}): {sharp_cand['bridge_rationale']}",
-                                    "dream_origin": "SHARPENED_AFTER_O1",
-                                    "original_falsified_goal": cand["goal"],
-                                    "original_o1_ce": ce,
-                                    "backend": sharp_bk,
-                                    "is_synthetic": False,
-                                    "ts_et": ts_et,
-                                }
-                            )
-                        cliff_records.extend(s_out.get("cliff_prms", []))
+                        break
+                cliff_records.extend(s_out.get("cliff_prms", []))
         else:
             unsolved_open += 1
             decision = "UNSOLVED_OPEN_DREAM"
@@ -894,14 +908,24 @@ def self_test() -> int:
             },
         ], "mock_rem_dreamer"
 
-    def mock_sharpener(cand: dict[str, Any], _ce: str) -> tuple[dict[str, Any] | None, str]:
-        return {
-            "name": cand["name"].split(".")[-1] + "_tight",
-            "vars": [["x", "real"], ["y", "real"]],
-            "hypotheses": [],
-            "goal": "x^2 + y^2 >= 2 * x * y",
-            "bridge_rationale": "Tightened constant from 3 -> 2 after O1 counterexample",
-        }, "mock_rem_sharpener"
+    def mock_sharpener(cand: dict[str, Any], _ce: str) -> tuple[list[dict[str, Any]], str]:
+        base_nm = cand["name"].split(".")[-1]
+        return [
+            {
+                "name": base_nm + "_still_bad",
+                "vars": [["x", "real"], ["y", "real"]],
+                "hypotheses": [],
+                "goal": "x^2 + y^2 >= 5 * x * y",
+                "bridge_rationale": "Deliberately bad first repair candidate",
+            },
+            {
+                "name": base_nm + "_tight",
+                "vars": [["x", "real"], ["y", "real"]],
+                "hypotheses": [],
+                "goal": "x^2 + y^2 >= 2 * x * y",
+                "bridge_rationale": "Tightened constant from 3 -> 2 after O1 counterexample",
+            },
+        ], "mock_rem_sharpener"
 
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
