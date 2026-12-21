@@ -11156,6 +11156,37 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"core/scars GET: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/cerebuild/manifest" or self.path.startswith("/v1/cereworld/cerebuild/manifest?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _world_id = _qs.get("world_id", ["aethergate_frontier"])[0]
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_cerebuild_manifest  # type: ignore[import-not-found]
+                    _code, _pay = handle_cerebuild_manifest(_world_id)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"cerebuild/manifest: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/audio/manifest" or self.path.startswith("/v1/cereworld/audio/manifest?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _world_id = _qs.get("world_id", ["aethergate_frontier"])[0]
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_audio_manifest  # type: ignore[import-not-found]
+                    _code, _pay = handle_audio_manifest(_world_id)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"audio/manifest: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/audio/clip" or self.path.startswith("/v1/cereworld/audio/clip?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _kind = _qs.get("kind", [""])[0]
+                    _name = _qs.get("name", [""])[0]
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_audio_clip  # type: ignore[import-not-found]
+                    _code, _ctype, _blob = handle_audio_clip(_kind, _name)
+                    self._send(_code, _ctype, _blob)
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"audio/clip: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/media/viewer" or self.path.startswith("/v1/media/viewer?"):
                 _split = urllib.parse.urlsplit(self.path)
                 _qs = urllib.parse.parse_qs(_split.query)
@@ -14520,8 +14551,18 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(500, "application/json", json.dumps({"error": f"legends/action: {exc}"}).encode("utf-8"))
                 return
 
-            if urllib.parse.urlsplit(self.path).path in ("/v1/cereworld/axongfx/render", "/v1/cereworld/core/tick", "/v1/cereworld/core/hot_reload", "/v1/cereworld/core/scars"):
-                if length > 262_144:
+            if urllib.parse.urlsplit(self.path).path in (
+                "/v1/cereworld/axongfx/render",
+                "/v1/cereworld/axongfx/stream_frame",
+                "/v1/cereworld/sensory/render",
+                "/v1/cereworld/cerebuild/forge",
+                "/v1/cereworld/core/tick",
+                "/v1/cereworld/core/hot_reload",
+                "/v1/cereworld/core/scars",
+            ):
+                _route = urllib.parse.urlsplit(self.path).path
+                _max_len = 1_048_576 if _route == "/v1/cereworld/sensory/render" else 262_144
+                if length > _max_len:
                     self._send(413, "application/json", b'{"error":"payload_too_large"}')
                     return
                 raw_in = self.rfile.read(length)
@@ -14536,11 +14577,22 @@ def make_handler(engine: FusenRouterEngine):
                 try:
                     _ensure_omniworld_path()
                     from cereworld_live_engine_api import (  # type: ignore[import-not-found]
-                        handle_axongfx_render, handle_core_tick, handle_core_hot_reload, handle_core_scars,
+                        handle_axongfx_render,
+                        handle_axongfx_stream_frame,
+                        handle_cerebuild_forge,
+                        handle_core_hot_reload,
+                        handle_core_scars,
+                        handle_core_tick,
+                        handle_sensory_render,
                     )
-                    _route = urllib.parse.urlsplit(self.path).path
                     if _route == "/v1/cereworld/axongfx/render":
                         _code, _pay = handle_axongfx_render(data)
+                    elif _route == "/v1/cereworld/axongfx/stream_frame":
+                        _code, _pay = handle_axongfx_stream_frame(data)
+                    elif _route == "/v1/cereworld/sensory/render":
+                        _code, _pay = handle_sensory_render(data)
+                    elif _route == "/v1/cereworld/cerebuild/forge":
+                        _code, _pay = handle_cerebuild_forge(data)
                     elif _route == "/v1/cereworld/core/tick":
                         _code, _pay = handle_core_tick(data)
                     elif _route == "/v1/cereworld/core/hot_reload":

@@ -8962,12 +8962,14 @@ function animate(now){
     window.__cereMultiZone.update(dt, tSec, playerX, playerZ);
   }
 
-  if (composer && WF.bloom_postfx) {
-    composer.render();
-  } else {
-    renderer.render(scene, camera);
-    lastSceneDrawCalls = renderer.info.render.calls;
-    lastSceneTriangles = renderer.info.render.triangles;
+  if (!window.__cereAxonGfxBypassThreeJs) {
+    if (composer && WF.bloom_postfx) {
+      composer.render();
+    } else {
+      renderer.render(scene, camera);
+      lastSceneDrawCalls = renderer.info.render.calls;
+      lastSceneTriangles = renderer.info.render.triangles;
+    }
   }
   window.__cereLastRenderStats = {
     drawCalls: lastSceneDrawCalls || renderer.info.render.calls || 0,
@@ -9704,11 +9706,14 @@ window.__cereWorldTelemetry = function() {
     liveEngineIntegrated: true,
     cereCoreWired: true,
     axonGfxBridgeWired: true,
+    sensoryV4Wired: Boolean(window.__cereSensoryEngine),
+    cereBuildStudioWired: Boolean(window.__cereBuildStudio),
+    axonGfxViewportWired: Boolean(window.__cereAxonGfxViewport),
     liveEngineStatusReady: Boolean(window.__cereLiveEngineStatus && window.__cereLiveEngineStatus.ok),
   };
 };
 
-// === Wire #2: Live CereCore + AxonGFX Vulkan + Sensory Engine v4 Browser Hooks & 60 FPS Distance Culler ===
+// === Wire #2: Live CereCore + AxonGFX Vulkan + Sensory Engine v4 + CereBuild + Neural Audio Browser Hooks ===
 window.__cereLiveEngineStatus = null;
 (function _bootLiveEngineStatus() {
   try {
@@ -9717,6 +9722,239 @@ window.__cereLiveEngineStatus = null;
       .then((d) => { if (d && d.ok) window.__cereLiveEngineStatus = d; })
       .catch(() => {});
   } catch (_) {}
+})();
+
+// [Live #1] Sensory Engine v4 Lens & Viewport Preview Controller (16 generic lenses + live canvas/Vulkan render)
+window.__cereSensoryEngine = (() => {
+  let lenses = [];
+  let activeLens = 'photoreal_cinema';
+  let lastRender = null;
+  const LENS_CSS = {
+    photoreal_cinema: 'contrast(1.06) saturate(1.08)',
+    coastal_grand_tour: 'contrast(1.08) saturate(1.14) sepia(0.08)',
+    rain_neon_anamorphic: 'contrast(1.14) saturate(1.22) hue-rotate(-6deg)',
+    dark_vault_chiaroscuro: 'contrast(1.18) brightness(0.92) saturate(0.92)',
+    sunlit_mediterranean_film: 'contrast(1.05) saturate(1.16) sepia(0.12)',
+    ukiyo_ink_woodblock: 'contrast(1.16) saturate(0.96) sepia(0.14)',
+    noir_silver_halide: 'contrast(1.22) saturate(0.28)',
+    golden_hour_anamorphic: 'contrast(1.06) saturate(1.15) sepia(0.10)',
+  };
+  const loadLenses = async () => {
+    try {
+      const r = await fetch('/v1/cereworld/sensory/lenses');
+      const d = r.ok ? await r.json() : null;
+      if (d && Array.isArray(d.lenses) && d.lenses.length) lenses = d.lenses;
+    } catch (_) {}
+    return lenses;
+  };
+  const applyViewportLens = (lensId) => {
+    activeLens = String(lensId || 'photoreal_cinema');
+    try {
+      if (typeof renderer !== 'undefined' && renderer && renderer.domElement) {
+        renderer.domElement.style.filter = LENS_CSS[activeLens] || 'contrast(1.05) saturate(1.06)';
+      }
+    } catch (_) {}
+    return { ok: true, activeLens };
+  };
+  const render = async (lensId, opts) => {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const targetLens = String(lensId || activeLens || 'photoreal_cinema');
+    let image_b64 = null;
+    if (o.useCanvas !== false) {
+      try {
+        if (typeof renderer !== 'undefined' && renderer && renderer.domElement) {
+          image_b64 = renderer.domElement.toDataURL('image/jpeg', 0.84);
+        }
+      } catch (_) {}
+    }
+    try {
+      const r = await fetch('/v1/cereworld/sensory/render', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          world_id: _initWorldId,
+          style_lens: targetLens,
+          width: Number(o.width || 480),
+          height: Number(o.height || 270),
+          face_detail: Boolean(o.faceDetail),
+          figure_id: o.figureId || 'hero_lead',
+          dialogue_text: o.dialogueText || '',
+          focus_depth: Number(o.focusDepth || 0.35),
+          return_data_url: true,
+          image_b64: image_b64,
+        }),
+      });
+      const d = r.ok ? await r.json() : { ok: false, status: r.status };
+      if (d && d.ok) lastRender = d;
+      return d;
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+  };
+  loadLenses();
+  return {
+    loadLenses,
+    applyViewportLens,
+    render,
+    getState: () => ({ activeLens, lensCount: lenses.length, lenses, lastRender }),
+  };
+})();
+
+// [Live #2] CereBuild Character Forge + Mocap BVH Bank + KTX2/Meshopt Studio Controller
+window.__cereBuildStudio = (() => {
+  let manifest = null;
+  let forgedHistory = [];
+  const loadManifest = async () => {
+    try {
+      const r = await fetch('/v1/cereworld/cerebuild/manifest?world_id=' + encodeURIComponent(_initWorldId));
+      const d = r.ok ? await r.json() : null;
+      if (d && d.ok) manifest = d;
+    } catch (_) {}
+    return manifest;
+  };
+  const forgeCharacter = async (opts) => {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    try {
+      const r = await fetch('/v1/cereworld/cerebuild/forge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          char_id: String(o.char_id || (_initWorldId + '_npc')),
+          archetype: String(o.archetype || 'humanoid_full'),
+          wardrobe: String(o.wardrobe || 'guild_tunic'),
+          skin_sss: Number(o.skin_sss ?? 0.72),
+          hair_style: String(o.hair_style || 'braided_anisotropic'),
+        }),
+      });
+      const d = r.ok ? await r.json() : { ok: false, status: r.status };
+      if (d && d.ok) forgedHistory.push(d.forged);
+      return d;
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+  };
+  loadManifest();
+  return {
+    loadManifest,
+    forgeCharacter,
+    getState: () => ({
+      ready: Boolean(manifest && manifest.ok),
+      bakedRigCount: manifest ? manifest.baked_rig_count : 0,
+      bvhBankCount: manifest && manifest.bvh_bank ? manifest.bvh_bank.length : 0,
+      ktx2Count: manifest && manifest.ktx2_textures ? manifest.ktx2_textures.length : 0,
+      worldSplatUrl: manifest ? manifest.world_splat_url : null,
+      forgedCount: forgedHistory.length,
+      manifest,
+    }),
+  };
+})();
+
+// [Live #4] Native Blackwell AxonGFX + Sensory Engine v4 Interactive Viewport Mode (bypasses Three.js!)
+window.__cereAxonGfxViewport = (() => {
+  let active = false;
+  let lensId = 'photoreal_cinema';
+  let timer = null;
+  let inflight = false;
+  let frameCount = 0;
+  let lastMeta = null;
+  let overlay = null;
+  let imgEl = null;
+  let badgeEl = null;
+  const ensureOverlay = () => {
+    if (overlay) return overlay;
+    overlay = document.createElement('div');
+    overlay.id = 'cere-axongfx-viewport';
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:8800;display:none;background:#05070d;align-items:center;justify-content:center;pointer-events:none';
+    imgEl = document.createElement('img');
+    imgEl.alt = 'AxonGFX + Sensory Engine Live Viewport';
+    imgEl.style.cssText = 'width:100vw;height:100vh;object-fit:cover;display:block';
+    badgeEl = document.createElement('div');
+    badgeEl.style.cssText = 'position:fixed;top:14px;left:14px;background:rgba(7,12,24,0.88);border:1px solid rgba(56,189,248,0.65);border-radius:10px;padding:6px 12px;color:#e0f2fe;font:600 12px system-ui;pointer-events:auto;display:flex;gap:10px;align-items:center';
+    badgeEl.innerHTML = '<span id="agfx-badge-txt">AXONGFX + SENSORY v4 LIVE (3DGS · Shallow Water · G-Buffer)</span><button id="agfx-exit-btn" style="background:#0ea5e9;border:none;border-radius:6px;padding:3px 9px;color:#04121f;font-weight:700;cursor:pointer">Exit [G]</button>';
+    overlay.appendChild(imgEl);
+    overlay.appendChild(badgeEl);
+    document.body.appendChild(overlay);
+    badgeEl.querySelector('#agfx-exit-btn')?.addEventListener('click', () => disable());
+    return overlay;
+  };
+  const renderOnce = async (overrideLens) => {
+    if (inflight) return lastMeta;
+    inflight = true;
+    try {
+      const targetLens = String(overrideLens || lensId || 'photoreal_cinema');
+      const cp = (typeof camera !== 'undefined' && camera && camera.position)
+        ? [camera.position.x, camera.position.y, camera.position.z]
+        : [0, 2.2, 8.0];
+      const cyaw = (typeof playerRig !== 'undefined' && playerRig && playerRig.rotation) ? Number(playerRig.rotation.y || 0) : 0;
+      const r = await fetch('/v1/cereworld/axongfx/stream_frame', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          world_id: _initWorldId,
+          style_lens: targetLens,
+          width: 480,
+          height: 270,
+          camera_pos: cp,
+          camera_yaw: cyaw,
+          camera_pitch: 0.0,
+        }),
+      });
+      const d = r.ok ? await r.json() : { ok: false, status: r.status };
+      if (d && d.ok && d.data_url) {
+        ensureOverlay();
+        if (imgEl) imgEl.src = d.data_url;
+        frameCount += 1;
+        lastMeta = d;
+        const txt = badgeEl && badgeEl.querySelector('#agfx-badge-txt');
+        if (txt) {
+          txt.textContent = `AXONGFX + SENSORY v4 LIVE · ${d.style_name || targetLens} · EC=${Number(d.edge_corr || 0).toFixed(3)} · ${d.render_ms}ms (Three.js Bypassed)`;
+        }
+      }
+      return d;
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    } finally {
+      inflight = false;
+    }
+  };
+  const enable = async (nextLens) => {
+    if (nextLens) lensId = String(nextLens);
+    active = true;
+    window.__cereAxonGfxBypassThreeJs = true;
+    ensureOverlay();
+    overlay.style.display = 'flex';
+    const first = await renderOnce(lensId);
+    if (timer) clearInterval(timer);
+    timer = setInterval(() => { if (active) renderOnce(lensId); }, 450);
+    return first;
+  };
+  const disable = () => {
+    active = false;
+    window.__cereAxonGfxBypassThreeJs = false;
+    if (timer) { clearInterval(timer); timer = null; }
+    if (overlay) overlay.style.display = 'none';
+    return { ok: true, active: false };
+  };
+  const setLens = (nextLens) => {
+    lensId = String(nextLens || 'photoreal_cinema');
+    return active ? renderOnce(lensId) : Promise.resolve({ ok: true, lensId });
+  };
+  window.addEventListener('keydown', (e) => {
+    try {
+      const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+      if (e.key && e.key.toLowerCase() === 'g' && e.shiftKey) {
+        if (active) disable(); else enable(lensId);
+      }
+    } catch (_) {}
+  });
+  return {
+    enable,
+    disable,
+    setLens,
+    renderOnce,
+    getState: () => ({ active, threeJsBypassed: active, lensId, frameCount, lastMeta }),
+  };
 })();
 
 window.__cereRenderAxonGfx = async function(styleLens, width, height) {
@@ -13193,8 +13431,41 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     const bar = document.createElement('div');
     bar.id = 'cere-photo-mode';
     bar.style.cssText = 'position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:rgba(6,10,20,0.94);border:1.5px solid rgba(251,191,36,0.72);border-radius:999px;padding:8px 16px;z-index:9999;display:none;gap:10px;align-items:center;font:12px system-ui;color:#f8fafc;box-shadow:0 8px 24px rgba(0,0,0,0.65)';
-    bar.innerHTML = '<span style="color:#fbbf24;font-weight:800">PHOTO MODE</span><select id="pm-filter" style="background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:6px;padding:3px 6px"><option value="cinematic_warm">Cinematic</option><option value="noir_cyan">Noir</option><option value="sakura_film">Sakura</option></select><button id="pm-snap" style="background:#38bdf8;border:none;border-radius:999px;padding:5px 12px;color:#08101e;font-weight:700;cursor:pointer">Snapshot</button><button id="pm-clip" style="background:#22c55e;border:none;border-radius:999px;padding:5px 12px;color:#052e16;font-weight:700;cursor:pointer">Save 15s Clip</button><span id="pm-status" style="font-size:11px;color:#93c5fd"></span><button id="pm-exit" style="background:transparent;border:1px solid #64748b;border-radius:999px;padding:4px 10px;color:#cbd5e1;cursor:pointer">Exit [P]</button>';
+    bar.innerHTML = '<span style="color:#fbbf24;font-weight:800">SENSORY PHOTO MODE</span><select id="pm-filter" style="background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:6px;padding:3px 6px"><option value="photoreal_cinema">Photoreal Cinema</option><option value="coastal_grand_tour">Coastal Grand Tour</option><option value="rain_neon_anamorphic">Rain Neon Anamorphic</option></select><button id="pm-sensory" style="background:#a855f7;border:none;border-radius:999px;padding:5px 12px;color:#faf5ff;font-weight:700;cursor:pointer">Sensory v4 Render</button><button id="pm-agfx" style="background:#0ea5e9;border:none;border-radius:999px;padding:5px 12px;color:#04121f;font-weight:700;cursor:pointer">AxonGFX Live</button><button id="pm-snap" style="background:#38bdf8;border:none;border-radius:999px;padding:5px 12px;color:#08101e;font-weight:700;cursor:pointer">Snapshot</button><button id="pm-clip" style="background:#22c55e;border:none;border-radius:999px;padding:5px 12px;color:#052e16;font-weight:700;cursor:pointer">Save 15s Clip</button><span id="pm-status" style="font-size:11px;color:#93c5fd"></span><button id="pm-exit" style="background:transparent;border:1px solid #64748b;border-radius:999px;padding:4px 10px;color:#cbd5e1;cursor:pointer">Exit [P]</button>';
     document.body.appendChild(bar);
+    // Hydrate all 16 live generic Sensory Engine v4 lenses into #pm-filter
+    if (window.__cereSensoryEngine && typeof window.__cereSensoryEngine.loadLenses === 'function') {
+      window.__cereSensoryEngine.loadLenses().then((list) => {
+        const sel = bar.querySelector('#pm-filter');
+        if (!sel || !Array.isArray(list) || !list.length) return;
+        sel.innerHTML = '';
+        list.forEach((l) => {
+          const opt = document.createElement('option');
+          opt.value = l.id;
+          opt.textContent = l.name || l.id;
+          sel.appendChild(opt);
+        });
+      }).catch(() => {});
+    }
+    bar.querySelector('#pm-filter')?.addEventListener('change', (ev) => {
+      const val = ev.target && ev.target.value ? ev.target.value : 'photoreal_cinema';
+      if (window.__cereSensoryEngine) window.__cereSensoryEngine.applyViewportLens(val);
+    });
+    bar.querySelector('#pm-sensory')?.addEventListener('click', async () => {
+      const filt = bar.querySelector('#pm-filter')?.value || 'photoreal_cinema';
+      const stEl = bar.querySelector('#pm-status');
+      if (stEl) stEl.textContent = 'Rendering Sensory v4...';
+      const res = window.__cereSensoryEngine ? await window.__cereSensoryEngine.render(filt, { useCanvas: true, faceDetail: true }) : { ok: false };
+      if (stEl) stEl.textContent = res && res.ok ? `Sensory v4 OK (EC=${Number(res.edge_corr || 0).toFixed(3)}, ${res.total_e2e_ms}ms)` : 'Sensory error';
+    });
+    bar.querySelector('#pm-agfx')?.addEventListener('click', async () => {
+      const filt = bar.querySelector('#pm-filter')?.value || 'photoreal_cinema';
+      if (window.__cereAxonGfxViewport) {
+        const st = window.__cereAxonGfxViewport.getState();
+        if (st.active) window.__cereAxonGfxViewport.disable();
+        else await window.__cereAxonGfxViewport.enable(filt);
+      }
+    });
     const toggle = () => {
       active = !active;
       bar.style.display = active ? 'flex' : 'none';
@@ -13959,52 +14230,224 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     return { startVoice, updatePeerPosition, stopVoice };
   })();
 
-  // [14] Layer-6 Adaptive Beat-Synced 5-Stem Music, AAA Cinematic Post-FX (ACES/Bloom/SSAO/God-Rays) & In-Engine Cutscene Sequencer
+  // [14] Live 4-Layer ACE-Step 1.5 Adaptive Music + Acoustic IR ConvolverNode + TangoFlux 4x RR Foley + Chatterbox Acted Leads
   window.__cereAdaptiveMusic = (() => {
-    const stems = { exploration: 1.0, stealth_tension: 0.0, combat_percussion: 0.0, boss_choir: 0.0, victory_stinger: 0.0 };
-    let beatQuantizeMs = 500, bpm = 120, audioCtx = null, busGains = null;
+    const stems = { calm: 0.25, explore: 0.85, tension: 0.0, finale: 0.0 };
+    let beatQuantizeMs = 500, bpm = 120, audioCtx = null, masterGain = null, busGains = null;
+    let convolver = null, reverbSend = null, dryBus = null, activeZone = 'open';
+    let manifest = null, stemBuffers = {}, stemSources = {}, irBuffers = {}, foleyBuffers = {}, foleyRrIdx = {};
+    let stemsPlaying = false, voDuckTimer = null;
+
+    const loadManifest = async () => {
+      try {
+        const r = await fetch(`/v1/cereworld/audio/manifest?world_id=${encodeURIComponent(_CERE_WID)}`);
+        const d = r.ok ? await r.json() : null;
+        if (d && d.ok) manifest = d;
+      } catch (_) {}
+      return manifest;
+    };
+
     const ensureAudio = () => {
-      if (busGains) return true;
+      if (busGains && audioCtx) return true;
       const AC = typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext);
       if (!AC) return false;
       audioCtx = new AC();
+      masterGain = audioCtx.createGain();
+      masterGain.gain.value = 0.85;
+      masterGain.connect(audioCtx.destination);
+      dryBus = audioCtx.createGain();
+      dryBus.gain.value = 0.82;
+      dryBus.connect(masterGain);
+      reverbSend = audioCtx.createGain();
+      reverbSend.gain.value = 0.28;
+      if (typeof audioCtx.createConvolver === 'function') {
+        convolver = audioCtx.createConvolver();
+        reverbSend.connect(convolver);
+        convolver.connect(masterGain);
+      } else {
+        reverbSend.connect(masterGain);
+      }
       busGains = {};
       Object.keys(stems).forEach((k) => {
         const g = audioCtx.createGain();
         g.gain.value = stems[k];
-        g.connect(audioCtx.destination);
+        g.connect(masterGain);
         busGains[k] = g;
       });
       return true;
     };
+
+    const _decodeUrl = async (cache, key, url) => {
+      if (!ensureAudio() || !url) return null;
+      if (cache[key]) return cache[key];
+      try {
+        const r = await fetch(url);
+        if (!r.ok) return null;
+        const buf = await audioCtx.decodeAudioData(await r.arrayBuffer());
+        cache[key] = buf;
+        return buf;
+      } catch (_) {
+        return null;
+      }
+    };
+
+    const setAcousticZone = async (zone) => {
+      activeZone = (zone === 'alley' || zone === 'interior') ? zone : 'open';
+      if (!manifest) await loadManifest();
+      const irUrl = manifest && manifest.acoustic_irs ? (manifest.acoustic_irs[activeZone] || manifest.acoustic_irs.open) : null;
+      if (!irUrl || !ensureAudio() || !convolver) return { ok: false, zone: activeZone };
+      const buf = await _decodeUrl(irBuffers, activeZone, irUrl);
+      if (buf) {
+        convolver.buffer = buf;
+        const wet = activeZone === 'interior' ? 0.42 : (activeZone === 'alley' ? 0.30 : 0.16);
+        reverbSend.gain.linearRampToValueAtTime(wet, audioCtx.currentTime + 0.12);
+      }
+      return { ok: Boolean(buf), zone: activeZone, irUrl };
+    };
+
+    const startAdaptiveStems = async () => {
+      if (!manifest) await loadManifest();
+      if (!ensureAudio() || !manifest || !manifest.stems) return { ok: false };
+      if (audioCtx.state === 'suspended') await audioCtx.resume().catch(() => {});
+      await setAcousticZone(activeZone);
+      const entries = Object.entries(manifest.stems);
+      const bufs = await Promise.all(entries.map(([k, url]) => _decodeUrl(stemBuffers, k, url).then((b) => [k, b])));
+      const startAt = audioCtx.currentTime + 0.08;
+      Object.values(stemSources).forEach((s) => { try { s.stop(); } catch (_) {} });
+      stemSources = {};
+      let started = 0;
+      bufs.forEach(([k, b]) => {
+        if (!b || !busGains[k]) return;
+        const src = audioCtx.createBufferSource();
+        src.buffer = b;
+        src.loop = true;
+        src.connect(busGains[k]);
+        src.start(startAt);
+        stemSources[k] = src;
+        started += 1;
+      });
+      stemsPlaying = started > 0;
+      return { ok: stemsPlaying, startedStems: started, zone: activeZone };
+    };
+
+    const duckMaster = (durMs) => {
+      if (!masterGain || !audioCtx) return;
+      const now = audioCtx.currentTime;
+      masterGain.gain.cancelScheduledValues(now);
+      masterGain.gain.setValueAtTime(masterGain.gain.value, now);
+      masterGain.gain.linearRampToValueAtTime(0.28, now + 0.14);
+      if (voDuckTimer) clearTimeout(voDuckTimer);
+      voDuckTimer = setTimeout(() => {
+        if (masterGain && audioCtx) {
+          masterGain.gain.linearRampToValueAtTime(0.85, audioCtx.currentTime + 0.55);
+        }
+      }, Math.max(500, Number(durMs || 2600)));
+    };
+
+    const playSurfaceFoley = async (bankName, pos) => {
+      if (!manifest) await loadManifest();
+      if (!ensureAudio() || !manifest || !manifest.tangoflux_foley) return { ok: false };
+      const banks = manifest.tangoflux_foley;
+      const key = banks[bankName] ? bankName : Object.keys(banks)[0];
+      const urls = key ? banks[key] : null;
+      if (!urls || !urls.length) return { ok: false };
+      const idx = (foleyRrIdx[key] || 0) % urls.length;
+      foleyRrIdx[key] = idx + 1;
+      const buf = await _decodeUrl(foleyBuffers, `${key}_${idx}`, urls[idx]);
+      if (!buf) return { ok: false };
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      let dest = dryBus;
+      if (pos && typeof PannerNode !== 'undefined') {
+        const pan = new PannerNode(audioCtx, { panningModel: 'HRTF', distanceModel: 'inverse', refDistance: 2.5, maxDistance: 40 });
+        pan.positionX.value = Number(pos[0] || 0);
+        pan.positionY.value = Number(pos[1] || 0);
+        pan.positionZ.value = Number(pos[2] || 0);
+        src.connect(pan);
+        pan.connect(dryBus);
+        pan.connect(reverbSend);
+      } else {
+        src.connect(dest);
+        src.connect(reverbSend);
+      }
+      src.start();
+      return { ok: true, bank: key, rr: idx + 1, url: urls[idx] };
+    };
+
+    const playActedLead = async (figureIdOrName, fallbackText) => {
+      if (!manifest) await loadManifest();
+      if (!ensureAudio()) return { ok: false };
+      const q = String(figureIdOrName || '').toLowerCase();
+      const leads = (manifest && manifest.chatterbox_leads) || [];
+      const hit = leads.find((l) => String(l.figure_id || '').toLowerCase() === q || String(l.character || '').toLowerCase() === q) || leads[0];
+      if (hit && hit.url) {
+        const buf = await _decodeUrl(foleyBuffers, 'vo_' + hit.figure_id, hit.url);
+        if (buf) {
+          duckMaster(Math.ceil((buf.duration || 3.0) * 1000));
+          const src = audioCtx.createBufferSource();
+          src.buffer = buf;
+          src.connect(audioCtx.destination);
+          src.start();
+          return { ok: true, engine: 'ResembleAI/Chatterbox-0.5B', character: hit.character, figure_id: hit.figure_id };
+        }
+      }
+      if (fallbackText) {
+        try {
+          const r = await fetch('/v1/mel/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: String(fallbackText), figure_id: String(figureIdOrName || '') }) });
+          if (r.ok) {
+            const buf = await audioCtx.decodeAudioData(await r.arrayBuffer());
+            duckMaster(Math.ceil((buf.duration || 2.5) * 1000));
+            const src = audioCtx.createBufferSource();
+            src.buffer = buf;
+            src.connect(audioCtx.destination);
+            src.start();
+            return { ok: true, engine: 'Kokoro-82M', figure_id: figureIdOrName };
+          }
+        } catch (_) {}
+      }
+      return { ok: false };
+    };
+
     const updateMix = async (params) => {
       const p = params || {};
-      const qs = new URLSearchParams({
-        threat: String(p.threat ?? 0),
-        drift_speed: String(p.drift_speed ?? 0),
-        boss_hp_pct: String(p.boss_hp_pct ?? 100),
-        stealth: String(p.stealth ?? 0),
-        victory: p.victory ? '1' : '0'
-      });
-      try {
-        const r = await fetch(`/v1/worlds/${encodeURIComponent(_CERE_WID)}/adaptive-music?${qs.toString()}`);
-        const d = await r.json();
-        if (d && d.ok && d.stems) {
-          bpm = Number(d.bpm || 120);
-          beatQuantizeMs = Number(d.beat_quantize_ms || 500);
-          Object.assign(stems, d.stems);
-          if (busGains && audioCtx) {
-            const targetTime = audioCtx.currentTime + (beatQuantizeMs / 1000);
-            Object.entries(stems).forEach(([k, val]) => {
-              if (busGains[k]) busGains[k].gain.linearRampToValueAtTime(Number(val), targetTime);
-            });
-          }
-          return d;
-        }
-      } catch (e) {}
-      return { ok: true, bpm, beat_quantize_ms: beatQuantizeMs, stems: { ...stems } };
+      const threat = Math.max(0, Math.min(1, Number(p.threat ?? 0)));
+      const bossLow = Number(p.boss_hp_pct ?? 100) < 40 || Boolean(p.victory);
+      stems.calm = Math.max(0.05, 1.0 - threat * 0.9 - (bossLow ? 0.5 : 0));
+      stems.explore = Math.max(0.1, 0.85 - threat * 0.45);
+      stems.tension = threat;
+      stems.finale = bossLow ? 0.95 : Math.max(0, (threat - 0.65) * 2.2);
+      if (busGains && audioCtx) {
+        const targetTime = audioCtx.currentTime + (beatQuantizeMs / 1000);
+        Object.entries(stems).forEach(([k, val]) => {
+          if (busGains[k]) busGains[k].gain.linearRampToValueAtTime(Number(val), targetTime);
+        });
+      }
+      return { ok: true, bpm, beat_quantize_ms: beatQuantizeMs, stems: { ...stems }, stemsPlaying, zone: activeZone };
     };
-    return { ensureAudio, updateMix, getState: () => ({ bpm, beatQuantizeMs, stems: { ...stems } }) };
+
+    loadManifest();
+    return {
+      loadManifest,
+      ensureAudio,
+      startAdaptiveStems,
+      setAcousticZone,
+      playSurfaceFoley,
+      playActedLead,
+      updateMix,
+      getState: () => ({
+        bpm,
+        beatQuantizeMs,
+        stems: { ...stems },
+        stemsPlaying,
+        zone: activeZone,
+        convolverReady: Boolean(convolver),
+        manifestReady: Boolean(manifest && manifest.ok),
+        aceStepStemsCount: manifest && manifest.stems ? Object.keys(manifest.stems).length : 0,
+        acousticIrCount: manifest && manifest.acoustic_irs ? Object.keys(manifest.acoustic_irs).length : 0,
+        tangofluxBanksCount: manifest && manifest.tangoflux_foley ? Object.keys(manifest.tangoflux_foley).length : 0,
+        chatterboxLeadsCount: manifest && manifest.chatterbox_leads ? manifest.chatterbox_leads.length : 0,
+      }),
+    };
   })();
 
   window.__cerePostFxPipeline = (() => {

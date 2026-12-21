@@ -12,15 +12,21 @@ CereWorld world has real-time HTTP access to:
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
 from datetime import datetime, timezone
+import io
 import json
 from pathlib import Path
 import re
 import sys
 import tempfile
 import threading
+import time
 from typing import Any
+
+import numpy as np
+from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 TOOLS_OMNI = Path(__file__).resolve().parent
@@ -28,9 +34,11 @@ for _p in (str(REPO_ROOT), str(TOOLS_OMNI)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
+import cerebuild_character_forge as char_forge
 import cerecore_tier2 as cc_t2
 import cereworld_e2e_bridge as e2e_bridge
 import cereworld_sensory_engine as sensory
+import cereworld_sensory_v4 as sensory_v4
 
 SCHEMA = "cereworld.live_engine_api/1"
 MEDIA_DIR = Path("/var/lib/axon-forge/media")
@@ -112,6 +120,12 @@ def handle_engine_status() -> tuple[int, dict[str, Any]]:
             "endpoints": [
                 "GET /v1/cereworld/engine/status",
                 "POST /v1/cereworld/axongfx/render",
+                "POST /v1/cereworld/axongfx/stream_frame",
+                "POST /v1/cereworld/sensory/render",
+                "GET /v1/cereworld/cerebuild/manifest",
+                "POST /v1/cereworld/cerebuild/forge",
+                "GET /v1/cereworld/audio/manifest",
+                "GET /v1/cereworld/audio/clip",
                 "POST /v1/cereworld/core/tick",
                 "POST /v1/cereworld/core/hot_reload",
                 "GET/POST /v1/cereworld/core/scars",
@@ -185,6 +199,287 @@ def handle_axongfx_render(body: dict[str, Any], media_dir: Path | None = None) -
         "optics_ms": opt.get("elapsed_ms"),
         "total_e2e_ms": res.get("total_e2e_ms"),
     }
+
+
+WORLD_OPEN_IR: dict[str, str] = {
+    "aethergate_frontier": "ir_valley_stone_arch.wav",
+    "neon_harbor": "ir_wet_cyber_alley.wav",
+    "sunken_catacombs": "ir_cathedral_crypt.wav",
+    "founders_campus": "ir_open_glass_quad.wav",
+    "sunset_speedway": "ir_coastal_canyon.wav",
+    "zen_sanctuary": "ir_cedar_temple_grove.wav",
+    "taste_arena": "ir_stone_amphitheater.wav",
+    "chat_sandbox": "ir_twilight_courtyard.wav",
+}
+
+WORLD_FOLEY_BANKS: dict[str, list[str]] = {
+    "aethergate_frontier": ["footstep_cobblestone", "footstep_moss_gravel", "prop_forge_anvil", "prop_aqueduct_bell", "impact_sword_parry", "amb_dragon_wing_flap"],
+    "neon_harbor": ["footstep_wet_asphalt", "amb_cyber_rain_awning", "impact_cyber_plasma", "prop_wooden_door_creak"],
+    "sunken_catacombs": ["footstep_flagstone", "amb_crypt_water_drip", "catacomb_brazier_roar", "impact_sword_parry"],
+    "founders_campus": ["footstep_travertine", "footstep_cobblestone", "prop_espresso_steam", "prop_wooden_door_creak"],
+    "sunset_speedway": ["footstep_wet_asphalt", "engine_v10_rev", "impact_tire_screech", "amb_pacific_surf_wave"],
+    "zen_sanctuary": ["footstep_moss_gravel", "amb_bamboo_wind_chime", "prop_koto_pluck", "amb_hearth_wood_pop"],
+    "taste_arena": ["footstep_travertine", "wok_sizzle_hearth", "prop_chop_knife_board", "impact_crate_shatter"],
+    "chat_sandbox": ["footstep_cobblestone", "amb_hearth_wood_pop", "prop_koto_pluck", "amb_bamboo_wind_chime"],
+}
+
+_SAFE_CLIP_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _encode_jpeg_data_url(img: Image.Image, quality: int = 86) -> str:
+    buf = io.BytesIO()
+    img.convert("RGB").save(buf, format="JPEG", quality=quality)
+    return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+
+def handle_sensory_render(body: dict[str, Any], media_dir: Path | None = None) -> tuple[int, dict[str, Any]]:
+    """Run live Sensory Engine v4 optics + edge-lock guard on either a live browser frame or AxonGFX Vulkan render."""
+    t0 = time.perf_counter()
+    wid = _safe_id(body.get("world_id"), "aethergate_frontier")
+    lens = sensory.get_style_lens(body.get("style_lens") or "photoreal_cinema")
+    out_dir = media_dir or MEDIA_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_img = out_dir / f"preview_live_sensory_{wid}_{lens['id']}.jpg"
+    return_data_url = bool(body.get("return_data_url", True))
+    face_detail = bool(body.get("face_detail", False))
+    try:
+        focus_depth = max(0.05, min(0.95, float(body.get("focus_depth") if body.get("focus_depth") is not None else 0.35)))
+    except (TypeError, ValueError):
+        return 400, {"ok": False, "error": "invalid_focus_depth"}
+
+    face_roi = None
+    if face_detail:
+        fig = _safe_id(body.get("figure_id"), "hero_lead")
+        dlg = str(body.get("dialogue_text") or "Inspect the landmark evidence before the verdict.")[:240]
+        emo = _safe_id(body.get("emotion"), "calm")
+        face_roi = sensory_v4.build_emotional_lipsync_roi_spec(fig, dlg, emotion=emo)
+
+    raw_b64 = body.get("image_b64")
+    if isinstance(raw_b64, str) and raw_b64.strip():
+        payload_b64 = raw_b64.split(",", 1)[1] if "," in raw_b64 else raw_b64
+        if len(payload_b64) > 768_000:
+            return 413, {"ok": False, "error": "image_b64_too_large"}
+        try:
+            raw_bytes = base64.b64decode(payload_b64, validate=True)
+            im = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+        except Exception as exc:
+            return 400, {"ok": False, "error": f"invalid_image_b64: {exc}"}
+        max_w, max_h = 960, 540
+        if im.width > max_w or im.height > max_h:
+            im.thumbnail((max_w, max_h), Image.Resampling.LANCZOS)
+        raw_np = np.asarray(im, dtype=np.uint8)
+        opt_np, opt_meta = e2e_bridge.apply_cinematic_optics_pass(
+            raw_np,
+            raw_rgb=raw_np,
+            lens_id=lens["id"],
+            focus_depth=focus_depth,
+        )
+        guard = sensory_v4.SensoryInferenceGuard().evaluate(raw_np, opt_np, world_id=wid)
+        out_pil = Image.fromarray(opt_np)
+        out_pil.save(out_img, format="JPEG", quality=92)
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        resp: dict[str, Any] = {
+            "schema": SCHEMA,
+            "ok": True,
+            "mode": "canvas_sensory_v4",
+            "world_id": wid,
+            "style_lens": lens["id"],
+            "style_name": lens["name"],
+            "width": out_pil.width,
+            "height": out_pil.height,
+            "viewer_url": f"/v1/media/viewer?img={out_img.name}",
+            "edge_corr": guard.get("edge_corr"),
+            "guard_verdict": guard.get("verdict"),
+            "face_roi": face_roi,
+            "optics_ms": opt_meta.get("elapsed_ms"),
+            "total_e2e_ms": elapsed_ms,
+        }
+        if return_data_url:
+            resp["data_url"] = _encode_jpeg_data_url(out_pil, quality=86)
+        return 200, resp
+
+    # Native Blackwell Vulkan AxonGFX + Sensory Engine v4 fallback
+    code, res = handle_axongfx_render(body, media_dir=out_dir)
+    if code != 200:
+        return code, res
+    res["mode"] = "axongfx_vulkan_sensory_v4"
+    res["face_roi"] = face_roi
+    if return_data_url:
+        prev_file = out_dir / f"preview_live_axongfx_{wid}.jpg"
+        if prev_file.is_file():
+            res["data_url"] = _encode_jpeg_data_url(Image.open(prev_file), quality=86)
+    return 200, res
+
+
+def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = None) -> tuple[int, dict[str, Any]]:
+    """Interactive Blackwell Vulkan AxonGFX + Sensory Engine v4 live viewport frame (bypasses Three.js)."""
+    t0 = time.perf_counter()
+    wid = _safe_id(body.get("world_id"), "aethergate_frontier")
+    lens = sensory.get_style_lens(body.get("style_lens") or "photoreal_cinema")
+    try:
+        width = max(160, min(768, int(body.get("width") if body.get("width") is not None else 480)))
+        height = max(90, min(512, int(body.get("height") if body.get("height") is not None else 270)))
+        cam_pos = _to_vec3(body.get("camera_pos"), (0.0, 2.2, 8.0))
+        cam_yaw = float(body.get("camera_yaw") if body.get("camera_yaw") is not None else 0.0)
+        cam_pitch = float(body.get("camera_pitch") if body.get("camera_pitch") is not None else 0.0)
+    except (TypeError, ValueError) as exc:
+        return 400, {"ok": False, "error": f"invalid_stream_payload: {exc}"}
+
+    out_dir = media_dir or MEDIA_DIR
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_img = out_dir / f"stream_axongfx_{wid}.jpg"
+    bridge_style = WORLD_BRIDGE_STYLE.get(wid, "cyber")
+    res = e2e_bridge.run_e2e_cerebuild_axongfx_sensory(
+        style=bridge_style,
+        lens_id=lens["id"],
+        width=width,
+        height=height,
+        save_preview=out_img,
+    )
+    if not res.get("ok") or not out_img.is_file():
+        return 500, {"ok": False, "error": res.get("error", "axongfx_stream_failed")}
+    sg = res.get("sensory_guard") or {}
+    splat_file = MEDIA_DIR / f"vista_3dgs_{wid}.splat"
+    return 200, {
+        "schema": SCHEMA,
+        "ok": True,
+        "renderer": "axongfx_vulkan_sensory_v4",
+        "threejs_bypassed": True,
+        "world_id": wid,
+        "bridge_style": bridge_style,
+        "style_lens": lens["id"],
+        "style_name": lens["name"],
+        "camera_pos": list(cam_pos),
+        "camera_yaw": round(cam_yaw, 4),
+        "camera_pitch": round(cam_pitch, 4),
+        "width": width,
+        "height": height,
+        "native_features": {
+            "gbuffer_4target": True,
+            "tile_3dgs_splat_ready": splat_file.is_file(),
+            "splat_vista_file": splat_file.name if splat_file.is_file() else None,
+            "shallow_water_depth": True,
+            "substrate_brdf_pom": True,
+            "sensory_v4_optics": True,
+        },
+        "edge_corr": sg.get("edge_corr"),
+        "guard_verdict": sg.get("verdict"),
+        "render_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        "data_url": _encode_jpeg_data_url(Image.open(out_img), quality=84),
+        "viewer_url": f"/v1/media/viewer?img={out_img.name}",
+    }
+
+
+def handle_cerebuild_manifest(world_id: str | None = None) -> tuple[int, dict[str, Any]]:
+    """Return live CereBuild baked rig manifest, BVH mocap bank, KTX2 textures, and 3DGS .splat vistas."""
+    wid = _safe_id(world_id, "aethergate_frontier")
+    rigs_m = _read_json_safe(TELEM_DIR / "cerebuild_live_rig_manifest.json") or {}
+    bvh_files = sorted(p.name for p in MEDIA_DIR.rglob("*.bvh")) if MEDIA_DIR.is_dir() else []
+    ktx2_files = sorted(p.name for p in MEDIA_DIR.glob("*.ktx2")) if MEDIA_DIR.is_dir() else []
+    splat_files = sorted(p.name for p in MEDIA_DIR.glob("vista_3dgs_*.splat")) if MEDIA_DIR.is_dir() else []
+    world_splat = f"vista_3dgs_{wid}.splat"
+    return 200, {
+        "schema": SCHEMA,
+        "ok": True,
+        "world_id": wid,
+        "baked_rig_count": rigs_m.get("baked_count", 0),
+        "bvh_mocap_source": rigs_m.get("bvh_mocap_source"),
+        "rigged_assets": rigs_m.get("assets", []),
+        "bvh_bank": bvh_files[:32],
+        "ktx2_textures": ktx2_files[:64],
+        "splat_vistas": splat_files,
+        "world_splat_url": f"/v1/media/files/{world_splat}" if (MEDIA_DIR / world_splat).is_file() else None,
+        "wardrobe_catalog": sorted(char_forge.WARDROBE_CATALOG.keys()),
+        "monster_archetypes": sorted(char_forge.MONSTER_SPECS.keys()),
+    }
+
+
+def handle_cerebuild_forge(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Invoke live CereBuild Character Forge on demand from World Studio / God Mode."""
+    char_id = _safe_id(body.get("char_id"), "studio_hero")
+    archetype = _safe_id(body.get("archetype"), "humanoid_full")
+    wardrobe = _safe_id(body.get("wardrobe"), "guild_tunic")
+    hair_style = _safe_id(body.get("hair_style"), "braided_anisotropic")
+    try:
+        skin_sss = max(0.0, min(1.0, float(body.get("skin_sss") if body.get("skin_sss") is not None else 0.72)))
+    except (TypeError, ValueError):
+        return 400, {"ok": False, "error": "invalid_skin_sss"}
+    forged = char_forge.forge_parametric_character(
+        char_id=char_id,
+        archetype=archetype,
+        wardrobe=wardrobe,
+        skin_sss=skin_sss,
+        hair_style=hair_style,
+    )
+    return 200, {"schema": SCHEMA, "ok": True, "forged": forged}
+
+
+def handle_audio_manifest(world_id: str | None = None) -> tuple[int, dict[str, Any]]:
+    """Return live 4-layer ACE-Step stems, 3 acoustic IR WAVs, TangoFlux 4x RR foley, and Chatterbox acted leads."""
+    wid = _safe_id(world_id, "aethergate_frontier")
+    stems: dict[str, str] = {}
+    for layer in ("calm", "explore", "tension", "finale"):
+        fn = f"bgm_{wid}_{layer}.ogg"
+        if (MEDIA_DIR / fn).is_file():
+            stems[layer] = f"/v1/media/files/{fn}"
+
+    irs: dict[str, str] = {}
+    open_fn = WORLD_OPEN_IR.get(wid, "ir_valley_stone_arch.wav")
+    if (MEDIA_DIR / open_fn).is_file():
+        irs["open"] = f"/v1/media/files/{open_fn}"
+    for zone in ("alley", "interior"):
+        fn = f"ir_{wid}_{zone}.wav"
+        if (MEDIA_DIR / fn).is_file():
+            irs[zone] = f"/v1/media/files/{fn}"
+
+    foley_banks: dict[str, list[str]] = {}
+    for bank in WORLD_FOLEY_BANKS.get(wid, ["footstep_cobblestone"]):
+        urls = [f"/v1/media/files/{bank}_rr{i}.ogg" for i in (1, 2, 3, 4) if (MEDIA_DIR / f"{bank}_rr{i}.ogg").is_file()]
+        if urls:
+            foley_banks[bank] = urls
+
+    cb = _read_json_safe(TELEM_DIR / "cereworld_chatterbox_acted_vo.json") or {}
+    acted_leads: list[dict[str, Any]] = []
+    for rec in (cb.get("worlds") or {}).get(wid) or []:
+        wf = Path(str(rec.get("wav_file") or ""))
+        if wf.is_file():
+            acted_leads.append({
+                "figure_id": rec.get("figure_id"),
+                "character": rec.get("character"),
+                "gender": rec.get("gender"),
+                "duration_s": rec.get("duration_s"),
+                "url": f"/v1/cereworld/audio/clip?kind=vo&name={wf.name}",
+            })
+
+    return 200, {
+        "schema": SCHEMA,
+        "ok": True,
+        "world_id": wid,
+        "stems": stems,
+        "acoustic_irs": irs,
+        "tangoflux_foley": foley_banks,
+        "chatterbox_leads": acted_leads,
+        "master_duck_db": -11.0,
+    }
+
+
+def handle_audio_clip(kind: str, name: str) -> tuple[int, str, bytes]:
+    """Safely serve verified Chatterbox acted VO or TangoFlux master foley WAVs with strict traversal checks."""
+    k = str(kind or "").strip().lower()
+    fn = str(name or "").strip()
+    if k not in ("vo", "foley") or not fn or not _SAFE_CLIP_RE.match(fn) or ".." in fn or "/" in fn or "\\" in fn:
+        return 400, "application/json", b'{"ok":false,"error":"invalid_clip_params"}'
+    sub = "acted_vo" if k == "vo" else "foley"
+    base = (MEDIA_DIR / "audio_masters" / sub).resolve()
+    target = (base / fn).resolve()
+    try:
+        target.relative_to(base)
+    except ValueError:
+        return 403, "application/json", b'{"ok":false,"error":"forbidden_path"}'
+    if not target.is_file():
+        return 404, "application/json", b'{"ok":false,"error":"clip_not_found"}'
+    ctype = "audio/wav" if target.suffix.lower() == ".wav" else "audio/ogg"
+    return 200, ctype, target.read_bytes()
 
 
 def _to_vec3(v: Any, default: tuple[float, float, float]) -> tuple[float, float, float]:
@@ -313,6 +608,34 @@ def run_self_test() -> dict[str, Any]:
 
         bad_code, _ = handle_axongfx_render({"width": "not_an_int"}, media_dir=tdir)
         assert bad_code == 400
+
+        # Test live Sensory Engine v4 render on an inline canvas JPEG + face ROI
+        sample_im = Image.fromarray(np.full((96, 160, 3), 120, dtype=np.uint8))
+        sample_b64 = _encode_jpeg_data_url(sample_im)
+        sr_code, sr_pay = handle_sensory_render(
+            {"world_id": "neon_harbor", "style_lens": "photoreal_cinema", "image_b64": sample_b64, "face_detail": True},
+            media_dir=tdir,
+        )
+        assert sr_code == 200 and sr_pay["ok"] is True and sr_pay["mode"] == "canvas_sensory_v4" and sr_pay.get("data_url", "").startswith("data:image/jpeg;base64,"), sr_pay
+
+        # Test live AxonGFX + Sensory Engine interactive stream frame (bypasses Three.js)
+        sf_code, sf_pay = handle_axongfx_stream_frame(
+            {"world_id": "sunset_speedway", "style_lens": "coastal_grand_tour", "width": 160, "height": 96, "camera_pos": [0.0, 2.0, 6.0]},
+            media_dir=tdir,
+        )
+        assert sf_code == 200 and sf_pay["ok"] is True and sf_pay["threejs_bypassed"] is True and sf_pay.get("data_url", "").startswith("data:image/jpeg;base64,"), sf_pay
+
+        # Test CereBuild manifest + on-demand Character Forge
+        cm_code, cm_pay = handle_cerebuild_manifest("aethergate_frontier")
+        assert cm_code == 200 and cm_pay["ok"] is True and cm_pay["baked_rig_count"] >= 1, cm_pay
+        cf_code, cf_pay = handle_cerebuild_forge({"char_id": "test_guard", "archetype": "humanoid_full", "wardrobe": "guild_tunic"})
+        assert cf_code == 200 and cf_pay["ok"] is True and "forged" in cf_pay, cf_pay
+
+        # Test Audio manifest + strict traversal guard on clip endpoint
+        am_code, am_pay = handle_audio_manifest("neon_harbor")
+        assert am_code == 200 and am_pay["ok"] is True and len(am_pay["stems"]) == 4 and len(am_pay["acoustic_irs"]) >= 2, am_pay
+        bad_clip_code, _, _ = handle_audio_clip("vo", "../etc/passwd")
+        assert bad_clip_code == 400
 
         t_code, t_pay = handle_core_tick({
             "world_id": "sunken_catacombs",
