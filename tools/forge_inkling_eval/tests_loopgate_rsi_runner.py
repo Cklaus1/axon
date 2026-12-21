@@ -1005,6 +1005,54 @@ class TestCalibrateRlcdFastDeltaSkip(unittest.TestCase):
             cal_urls = [u for _, u, _ in http_calls if "/calibrate_rlcd" in u]
             self.assertTrue(len(cal_urls) >= 1, "nightly mode MUST call /calibrate_rlcd")
 
+    def test_check_gpu0_busy_allows_preemptible_cered_and_sidecars_with_vram_headroom(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            status_path = Path(td) / "inkling.json"
+            status_path.write_text(json.dumps({"state": "serving", "backend_pid": 3282198}), encoding="utf-8")
+
+            def _cmd_sidecars_only(cmd, timeout_s=5.0):
+                if cmd[:2] == ["systemctl", "is-active"]:
+                    return {"returncode": 3, "stdout": "inactive\n", "stderr": ""}
+                return {
+                    "returncode": 0,
+                    "stdout": (
+                        "3282198, /opt/cere/bin/cered, 42792\n"
+                        "162370, /opt/cere-layerb-venv/bin/python, 9654\n"
+                        "2583539, /home/cklaus/projects/aicoding/cere/wt/tmp/agent-lora/venv/bin/python, 8908\n"
+                    ),
+                    "stderr": "",
+                }
+
+            busy, reason = rsi.check_gpu0_busy(
+                _cmd_sidecars_only,
+                {"gpu_util_pct": 99.0, "gpu_mem_mb": 64519.0, "gpu_mem_free_mb": 32728.0},
+                allow_preempt_inkling_dev=True,
+                inkling_status_path=status_path,
+            )
+            self.assertFalse(busy, reason)
+            self.assertIn("preemptible_vram_headroom", reason)
+
+            def _cmd_with_trainer(cmd, timeout_s=5.0):
+                if cmd[:2] == ["systemctl", "is-active"]:
+                    return {"returncode": 3, "stdout": "inactive\n", "stderr": ""}
+                return {
+                    "returncode": 0,
+                    "stdout": (
+                        "3282198, /opt/cere/bin/cered, 42792\n"
+                        "1300938, python3, 26156\n"
+                    ),
+                    "stderr": "",
+                }
+
+            busy_t, reason_t = rsi.check_gpu0_busy(
+                _cmd_with_trainer,
+                {"gpu_util_pct": 99.0, "gpu_mem_mb": 70000.0, "gpu_mem_free_mb": 27000.0},
+                allow_preempt_inkling_dev=True,
+                inkling_status_path=status_path,
+            )
+            self.assertTrue(busy_t)
+            self.assertIn("gpu0_util_busy", reason_t)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1157,6 +1157,78 @@ def _is_muse_local_healthy(url: str | None = None, timeout_s: float = 0.5) -> bo
         return False
 
 
+def _gpu0_util_pct() -> float | None:
+    """Fast non-blocking GPU 0 utilization probe (returns None if unavailable)."""
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "-i", "0", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        first = (proc.stdout or "").strip().splitlines()
+        if not first:
+            return None
+        return float(first[0].strip())
+    except Exception:
+        return None
+
+
+def compute_attempt1_stall_cut_s(effective_timeout_s: int, gpu0_util_pct: float | None = None) -> int:
+    """Compute Attempt-1 0-edit stall cut; tighten to 30s when GPU 0 is saturated (>=95%)."""
+    base = min(90, max(45, int(effective_timeout_s) // 3))
+    if gpu0_util_pct is not None and gpu0_util_pct >= 95.0:
+        return min(30, base)
+    return base
+
+
+def harvest_muse_tier15_win_dpo(
+    dpo_path: Path,
+    *,
+    prompt: str,
+    chosen_diff: str,
+    rejected_summary: str,
+    domain: str,
+    repo: str | Path,
+    verify_cmd: str,
+    ts_et: str,
+) -> bool:
+    """Emit a verified DPO pair when local Muse-1.5 Tier-1.5 solves a task CereWorld missed on Attempt 1."""
+    if not prompt.strip() or not chosen_diff.strip():
+        return False
+    dedup_key = _sha256("muse_tier15_win", prompt.strip(), chosen_diff.strip())
+    rejected_text = (rejected_summary or "").strip() or "Attempt 1 failed or stalled before Muse Tier-1.5 solve"
+    row = {
+        "schema": "cereworld.muse15_editswap_dpo.v1",
+        "ts_et": ts_et,
+        "source": "micode_muse_tier15_win",
+        "teacher": "muse-glimmer-1.5-30b-nvfp4",
+        "category": domain,
+        "domain": domain,
+        "repo": str(repo),
+        "verify_cmd": verify_cmd,
+        "prompt": prompt,
+        "chosen": chosen_diff,
+        "rejected": rejected_text,
+        "split": "train",
+        "verified": True,
+        "wrong_accepted": False,
+        "verify_ok": True,
+        "approved": True,
+        "wrong_acc": 0,
+        "reward": 1.0,
+        "chosen_chars": len(chosen_diff),
+        "rejected_chars": len(rejected_text),
+    }
+    w_main = _append_jsonl_dedup(dpo_path, row, dedup_key)
+    muse_dpo_path = dpo_path.parent / "muse_glimmer15_editswap_dpo.jsonl"
+    w_muse = _append_jsonl_dedup(muse_dpo_path, row, dedup_key)
+    return bool(w_main or w_muse)
+
+
 def evaluate_muse_graduation(
     receipts_path: Path,
     domain: str,
@@ -3224,7 +3296,7 @@ def run_micode_first(
                     max_verify_retries=strategy_ab["max_verify_retries"],
                 )
             elif invoke_fn is None and attempt == 1 and max_attempts >= 2 and muse_ready:
-                a1_stall_cut = min(90, max(45, effective_timeout_s // 3))
+                a1_stall_cut = compute_attempt1_stall_cut_s(effective_timeout_s, _gpu0_util_pct())
                 rc, out_tail, err_tail = _default_invoke_micode(
                     attempt_prompt,
                     repo,
@@ -3426,6 +3498,8 @@ def run_micode_first(
 
     if local_resolved:
         sft_written = False
+        muse_dpo_harvested = False
+        muse_tier15_resolved = bool(muse_tier15_used and attempts_used >= 2)
         if last_review_verdict == "APPROVE":
             sft_row = {
                 "schema": "axon.micode_coding_sft/1",
@@ -3443,6 +3517,17 @@ def run_micode_first(
                 "wrong_acc": 0,
             }
             sft_written = _append_jsonl_dedup(p["sft"], sft_row, _sha256(prompt.strip(), last_diff.strip()))
+            if muse_tier15_resolved:
+                muse_dpo_harvested = harvest_muse_tier15_win_dpo(
+                    p["dpo"],
+                    prompt=prompt,
+                    chosen_diff=last_diff,
+                    rejected_summary=(attempt_errors[0] if attempt_errors else ""),
+                    domain=domain,
+                    repo=repo,
+                    verify_cmd=verify_cmd,
+                    ts_et=ts_et,
+                )
             _emit_closed_rsi_event("verified_approve", repo, domain, f"local_resolved attempts={attempts_used} latency_ms={latency_ms:.0f}")
         receipt = {
             "schema": "axon.micode_first_receipt/1",
@@ -3481,7 +3566,8 @@ def run_micode_first(
             "cereworld_prescreen": cereworld_prescreen,
             "parallel_search": parallel_search_telemetry,
             "muse_tier15_used": muse_tier15_used,
-            "muse_tier15_resolved": bool(muse_tier15_used and attempts_used >= 2),
+            "muse_tier15_resolved": muse_tier15_resolved,
+            "muse_dpo_harvested": muse_dpo_harvested,
             "muse_graduated": muse_graduated,
             "process_prm_stall_cut": process_prm_stall_cut,
         }
@@ -3493,6 +3579,7 @@ def run_micode_first(
             "latency_ms": latency_ms,
             "review_verdict": last_review_verdict,
             "sft_written": sft_written,
+            "muse_dpo_harvested": muse_dpo_harvested,
             "receipt_path": str(p["receipts"]),
             "task_class": task_class,
             "effective_timeout_s": effective_timeout_s,
@@ -6017,6 +6104,46 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             ]
             rp.write_text("\n".join(json.dumps(r) for r in rows_lo) + "\n", encoding="utf-8")
             self.assertFalse(evaluate_muse_graduation(rp, "python_arch", previously_graduated=True)["graduated"])
+
+    def test_attempt1_stall_cut_tightens_on_saturated_gpu0(self) -> None:
+        self.assertEqual(compute_attempt1_stall_cut_s(240, None), 80)
+        self.assertEqual(compute_attempt1_stall_cut_s(240, 50.0), 80)
+        self.assertEqual(compute_attempt1_stall_cut_s(240, 95.0), 30)
+        self.assertEqual(compute_attempt1_stall_cut_s(300, 99.0), 30)
+
+    def test_muse_tier15_win_auto_harvests_dpo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dpo_path = Path(td) / "micode_coding_dpo.jsonl"
+            ok1 = harvest_muse_tier15_win_dpo(
+                dpo_path,
+                prompt="Fix bug X",
+                chosen_diff="+fixed\n",
+                rejected_summary="attempt 1: process_prm_stall_cut: 0 file edits after 30s",
+                domain="python_3d",
+                repo="/tmp/repo",
+                verify_cmd="pytest -q",
+                ts_et="2026-12-21 02:55:00 EST",
+            )
+            self.assertTrue(ok1)
+            muse_path = Path(td) / "muse_glimmer15_editswap_dpo.jsonl"
+            self.assertTrue(dpo_path.is_file() and muse_path.is_file())
+            row = json.loads(muse_path.read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(row["schema"], "cereworld.muse15_editswap_dpo.v1")
+            self.assertTrue(row["verified"])
+            self.assertFalse(row["wrong_accepted"])
+            self.assertIn("stall_cut", row["rejected"])
+            # Idempotent dedup
+            ok2 = harvest_muse_tier15_win_dpo(
+                dpo_path,
+                prompt="Fix bug X",
+                chosen_diff="+fixed\n",
+                rejected_summary="attempt 1: process_prm_stall_cut: 0 file edits after 30s",
+                domain="python_3d",
+                repo="/tmp/repo",
+                verify_cmd="pytest -q",
+                ts_et="2026-12-21 02:56:00 EST",
+            )
+            self.assertFalse(ok2)
 
 
 def main(argv: list[str] | None = None) -> int:

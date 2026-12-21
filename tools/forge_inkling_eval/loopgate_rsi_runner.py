@@ -465,7 +465,11 @@ def is_gpu0_only_preemptible_inkling_dev(
                 if used <= heavy_other_mib:
                     continue
                 is_inkling = (backend_pid is not None and pid == backend_pid) or ("cered" in pname)
-                if not is_inkling:
+                is_resident_sidecar = (
+                    used <= 12288.0
+                    and ("cere-layerb-venv" in pname or "agent-lora/venv" in pname)
+                )
+                if not is_inkling and not is_resident_sidecar:
                     return False
     except Exception:
         pass
@@ -499,10 +503,22 @@ def check_gpu0_busy(
     except Exception:
         pass
     util = _safe_float(gpu_info.get("gpu_util_pct"))
-    if util is not None and util >= max_util_pct:
-        return True, f"gpu0_util_busy ({util:.1f}% >= {max_util_pct:.1f}%)"
     mem_mb = _safe_float(gpu_info.get("gpu_mem_mb"))
     free_mb = _safe_float(gpu_info.get("gpu_mem_free_mb"))
+    if util is not None and util >= max_util_pct:
+        if (
+            allow_preempt_inkling_dev
+            and free_mb is not None
+            and free_mb >= min_free_mib
+            and is_gpu0_only_preemptible_inkling_dev(
+                cmd_fn, inkling_status_path=inkling_status_path
+            )
+        ):
+            return (
+                False,
+                f"preemptible_vram_headroom ({free_mb:.0f} MiB free >= {min_free_mib:.0f} MiB; util={util:.1f}%)",
+            )
+        return True, f"gpu0_util_busy ({util:.1f}% >= {max_util_pct:.1f}%)"
     if free_mb is not None:
         if free_mb >= min_free_mib:
             return False, f"idle_vram_headroom ({free_mb:.0f} MiB free >= {min_free_mib:.0f} MiB)"
