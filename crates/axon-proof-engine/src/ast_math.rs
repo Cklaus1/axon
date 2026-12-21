@@ -468,13 +468,20 @@ impl MathExpr {
                     return None;
                 }
                 let e = vb.num().to_i64()?;
-                if !(0..=32).contains(&e) {
+                if !(0..=256).contains(&e) {
                     return None;
                 }
-                let base = a.eval_exact(env)?;
+                let mut base = a.eval_exact(env)?;
                 let mut acc = BigRat::one();
-                for _ in 0..e {
-                    acc = acc * base.clone();
+                let mut exp = e as u64;
+                while exp > 0 {
+                    if (exp & 1) == 1 {
+                        acc = acc * base.clone();
+                    }
+                    exp >>= 1;
+                    if exp > 0 {
+                        base = base.clone() * base;
+                    }
                 }
                 Some(acc)
             }

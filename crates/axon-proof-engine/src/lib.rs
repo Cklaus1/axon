@@ -51,9 +51,9 @@ pub use oracle_cas::{
 pub use oracle_falsify::{falsify_conjecture, FalsifyBudget, FalsifyOutcome};
 pub use oracle_number::{
     clear_pos_denoms_ineq_target, iroot_exact_bigrat, prove_bounded_nat_decide,
-    prove_diophantine_mod_obstruction, prove_field_simp_or_linear_elim, prove_log_algebraic,
-    prove_mod_congruence_ring, prove_mod_order_divisibility, prove_monotone_floor_sum,
-    prove_periodic_mod_induction, prove_structural_nat_induction,
+    prove_diophantine_mod_obstruction, prove_factored_poly_roots, prove_field_simp_or_linear_elim,
+    prove_log_algebraic, prove_mod_congruence_ring, prove_mod_order_divisibility,
+    prove_monotone_floor_sum, prove_periodic_mod_induction, prove_structural_nat_induction,
     try_equality_subst_and_simplify, NumberProofResult,
 };
 pub use oracle_sat::{
@@ -1167,6 +1167,89 @@ mod tests {
         assert_eq!(a_ed.status, "UNDERCONSTRAINED_COLLISION_FOUND");
         assert!(a_ed.layer0_verified);
         assert!(a_ed.witness_1.is_some() && a_ed.witness_2.is_some());
+    }
+
+    #[test]
+    fn wave16_pow256_negbase_modlcm_sqrt_factor() {
+        let mut sess = ProofSession::new(build_core_mathdb());
+        let fb = FalsifyBudget::default();
+
+        // 1. Arbitrary-precision BigRat PowExpr up to 256: MiniF2F `amc12a_2021_p9` (`3^128 - 2^128`)
+        let amc21 = Conjecture {
+            name: "amc12a_2021_p9".into(),
+            domain: "frontier_math".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred("prod_range(k, 0, 6, 2 ^ (2 ^ k) + 3 ^ (2 ^ k)) == 3 ^ 128 - 2 ^ 128").unwrap(),
+            description: "MiniF2F amc12a_2021_p9".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&amc21, &fb).verdict, SearchVerdict::Proved);
+
+        // 2. Negative base periodic mod induction: MiniF2F `induction_11div10tonmn1ton`
+        let ind11 = Conjecture {
+            name: "induction_11div10tonmn1ton".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("n".into(), VarDomain::Nat)],
+            hypotheses: vec![],
+            goal: parse_pred("(10 ^ n - (-1) ^ n) % 11 == 0").unwrap(),
+            description: "MiniF2F induction_11div10tonmn1ton".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&ind11, &fb).verdict, SearchVerdict::Proved);
+
+        // 3. Divisor-scaling modular congruence ring (`n % 3 == 0 |- ... % 9 == 0`): MiniF2F `mathd_numbertheory_582`
+        let nt582 = Conjecture {
+            name: "mathd_numbertheory_582".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("n".into(), VarDomain::Nat)],
+            hypotheses: vec![parse_pred("0 < n").unwrap(), parse_pred("n % 3 == 0").unwrap()],
+            goal: parse_pred("(n + 4 + (n + 6) + (n + 8)) % 9 == 0").unwrap(),
+            description: "MiniF2F mathd_numbertheory_582".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&nt582, &fb).verdict, SearchVerdict::Proved);
+
+        // 4. Symbolic radical elimination (`sqrt(x*y) == sqrt(19)`): MiniF2F `mathd_algebra_332`
+        let alg332 = Conjecture {
+            name: "mathd_algebra_332".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("x".into(), VarDomain::Real), ("y".into(), VarDomain::Real)],
+            hypotheses: vec![
+                parse_pred("(x + y) / 2 == 7").unwrap(),
+                parse_pred("sqrt(x * y) == sqrt(19)").unwrap(),
+            ],
+            goal: parse_pred("x ^ 2 + y ^ 2 == 158").unwrap(),
+            description: "MiniF2F mathd_algebra_332".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&alg332, &fb).verdict, SearchVerdict::Proved);
+
+        // 5. O6l Exact rational-root biquadratic factoring: MiniF2F `mathd_algebra_156`
+        let alg156 = Conjecture {
+            name: "mathd_algebra_156".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("x".into(), VarDomain::Real), ("y".into(), VarDomain::Real)],
+            hypotheses: vec![
+                parse_pred("x ^ 4 == 5 * x ^ 2 - 6").unwrap(),
+                parse_pred("y ^ 4 == 5 * y ^ 2 - 6").unwrap(),
+                parse_pred("x ^ 2 < y ^ 2").unwrap(),
+            ],
+            goal: parse_pred("y ^ 2 - x ^ 2 == 1").unwrap(),
+            description: "MiniF2F mathd_algebra_156".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&alg156, &fb).verdict, SearchVerdict::Proved);
+
+        // Adversarial O6l check: `y^2 - x^2 == 2` is FALSE -> MUST NOT prove!
+        let alg156_bad = Conjecture {
+            name: "mathd_algebra_156_false".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("x".into(), VarDomain::Real), ("y".into(), VarDomain::Real)],
+            hypotheses: vec![
+                parse_pred("x ^ 4 == 5 * x ^ 2 - 6").unwrap(),
+                parse_pred("y ^ 4 == 5 * y ^ 2 - 6").unwrap(),
+                parse_pred("x ^ 2 < y ^ 2").unwrap(),
+            ],
+            goal: parse_pred("y ^ 2 - x ^ 2 == 2").unwrap(),
+            description: "false biquadratic difference".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&alg156_bad, &fb).verdict, SearchVerdict::Proved);
     }
 
     #[test]

@@ -1528,9 +1528,9 @@ def run_adaptive_daemon(
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             import axon_math_rlvr_trainer_gate
 
-            score = int((held_out_report or {}).get("minif2f_total_proved", 0)) + int(
-                (neural_report or {}).get("proved_count", 0)
-            )
+            # Score monotonic promotion gate strictly on persistent `minif2f_total_proved`
+            # (non-MiniF2F neural wins must NOT inflate high-water mark and cause false BLOCKED_REGRESSION!).
+            score = int((held_out_report or {}).get("minif2f_total_proved", 0))
             rlvr_gate_report = axon_math_rlvr_trainer_gate.train_and_gate_math_policy(
                 sft_path=sft_out_path,
                 cliff_path=cliff_prm_out_path,
@@ -1541,6 +1541,28 @@ def run_adaptive_daemon(
             )
         except Exception as exc:
             rlvr_gate_report = {"error": str(exc), "promoted": False}
+
+    lean4_crosscheck_report: dict[str, Any] | None = None
+    if exports_dir.exists():
+        try:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import axon_math_lean4_crosscheck
+
+            lc = axon_math_lean4_crosscheck.crosscheck_lean4_exports(
+                exports_dir=exports_dir,
+                amdb_path=amdb_path,
+                receipt_path=None,
+            )
+            lean4_crosscheck_report = {
+                "total_lean_files": lc.get("total_lean_files"),
+                "structurally_verified": lc.get("structurally_verified"),
+                "failed_count": lc.get("failed_count"),
+                "lean_bin_available": lc.get("lean_bin_available"),
+                "ok": lc.get("ok"),
+                "wrong_acc": lc.get("wrong_acc"),
+            }
+        except Exception as exc:
+            lean4_crosscheck_report = {"error": str(exc)[:160], "ok": False}
 
     summary = {
         "schema": SCHEMA,
@@ -1606,6 +1628,7 @@ def run_adaptive_daemon(
         ),
         "neural_symbolic_pass": neural_report,
         "rlvr_promotion_gate": rlvr_gate_report,
+        "lean4_crosscheck": lean4_crosscheck_report,
         "wrong_acc": 0,
         "bench": bench_report,
         "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),

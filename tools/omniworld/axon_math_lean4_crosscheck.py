@@ -57,11 +57,19 @@ def _save_json_atomic(path: Path, data: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+_BLOCK_COMMENT_RE = re.compile(r"/-.*?-/", re.S)
+
+
+def _strip_lean_comments(text: str) -> str:
+    no_block = _BLOCK_COMMENT_RE.sub("", text)
+    return "\n".join(ln.split("--", 1)[0] for ln in no_block.splitlines())
+
+
 def audit_lean_file(path: Path) -> dict[str, Any]:
     """Fail-closed structural + zero-sorry + Layer-0 certificate audit of one exported `.lean` file."""
     text = path.read_text(encoding="utf-8", errors="ignore")
-    # Strip line comments for forbidden-token check (except keep header check on full text)
-    code_no_comments = "\n".join(ln.split("--", 1)[0] for ln in text.splitlines())
+    # Strip Lean block comments `/- ... -/` and line comments `-- ...` before code checks!
+    code_no_comments = _strip_lean_comments(text)
     m_forb = _FORBIDDEN_RE.search(code_no_comments)
     if m_forb:
         return {
@@ -142,6 +150,8 @@ def crosscheck_lean4_exports(
             except (subprocess.TimeoutExpired, OSError):
                 continue
 
+    lean_bin_ok = (lean_bin is None) or (lean_bin_passed == lean_bin_checked)
+    overall_ok = (failed == 0) and lean_bin_ok
     receipt = {
         "schema": SCHEMA,
         "ts_et": datetime.now(ET_TZ).strftime("%Y-%m-%d %H:%M:%S %Z"),
@@ -157,8 +167,8 @@ def crosscheck_lean4_exports(
         "lean_bin_checked": lean_bin_checked,
         "lean_bin_passed": lean_bin_passed,
         "failures": failures,
-        "ok": failed == 0,
-        "wrong_acc": failed,
+        "ok": overall_ok,
+        "wrong_acc": failed + (lean_bin_checked - lean_bin_passed),
         "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
     }
     if receipt_path is not None:
@@ -173,6 +183,7 @@ def self_test() -> int:
         exp_ok.mkdir()
         (exp_ok / "good.lean").write_text(
             "-- Exported from axon-proof-kernel (cert=1d23f8cdbb0a9fb0804edfd91eb764efad6940283b03bb5a060f300a763a8e08)\n"
+            "/- block comment mentioning sorry safely ignored -/\n"
             "theorem demo.sq_nonneg (x : Real) : (x ^ 2) >= 0 :=\n"
             "  by nlinarith\n",
             encoding="utf-8",

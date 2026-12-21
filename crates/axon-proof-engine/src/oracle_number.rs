@@ -685,7 +685,7 @@ fn collect_periodic_mod_terms(
         }
         MathExpr::PowExpr(base, exp) => {
             let Some(b) = eval_const_i64(base) else { return false };
-            if b < 0 || !is_nonneg_linear_in(exp, var) {
+            if !is_nonneg_linear_in(exp, var) {
                 return false;
             }
             bases.push(b);
@@ -1568,24 +1568,31 @@ pub fn prove_mod_congruence_ring(conj: &Conjecture) -> NumberProofResult {
     }
 
     let mut mod_hyps: Vec<(&MathExpr, &MathExpr, i64)> = Vec::new();
+    let mut ring_m: i64 = m;
     for h in &flat_hyps {
         match h {
             MathPred::Eq(MathExpr::Mod(a, m1), MathExpr::Mod(b, m2)) => {
                 let (Some(v1), Some(v2)) = (eval_const_i64(m1), eval_const_i64(m2)) else { return fail };
-                if v1 != v2 || v1 < 2 || v1 % m != 0 { return fail; }
+                if v1 != v2 || !(2..=256).contains(&v1) { return fail; }
+                let Some(next_m) = lcm_i128(ring_m as i128, v1 as i128) else { return fail };
+                if next_m > 256 { return fail; }
+                ring_m = next_m as i64;
                 mod_hyps.push((a.as_ref(), b.as_ref(), v1));
             }
             MathPred::Eq(MathExpr::Mod(a, m1), other) | MathPred::Eq(other, MathExpr::Mod(a, m1)) => {
                 let Some(mv) = eval_const_i64(m1) else { return fail };
-                if mv < 2 || mv % m != 0 { return fail; }
+                if !(2..=256).contains(&mv) { return fail; }
                 if let Some(c) = eval_const_i64(other) {
                     if c < 0 || c >= mv { return fail; }
                 } else {
                     return fail;
                 }
+                let Some(next_m) = lcm_i128(ring_m as i128, mv as i128) else { return fail };
+                if next_m > 256 { return fail; }
+                ring_m = next_m as i64;
                 mod_hyps.push((a.as_ref(), other, mv));
             }
-            // Harmless lower-bound domain constraints on Z/N (every residue class mod m contains arbitrarily large integers)
+            // Harmless lower-bound domain constraints on Z/N (every residue class mod ring_m contains arbitrarily large integers)
             MathPred::Ge(MathExpr::Var(_), MathExpr::IntLit(_))
             | MathPred::Gt(MathExpr::Var(_), MathExpr::IntLit(_))
             | MathPred::Le(MathExpr::IntLit(_), MathExpr::Var(_))
@@ -1594,7 +1601,7 @@ pub fn prove_mod_congruence_ring(conj: &Conjecture) -> NumberProofResult {
         }
     }
 
-    // Gather all variables and enforce Nat/Int domain + bounded product space `m^k <= 4096`
+    // Gather all variables and enforce Nat/Int domain + bounded product space `ring_m^k <= 4096`
     let mut all_vars: Vec<String> = Vec::new();
     goal_lhs.vars(&mut all_vars);
     goal_rhs.vars(&mut all_vars);
@@ -1616,7 +1623,7 @@ pub fn prove_mod_congruence_ring(conj: &Conjecture) -> NumberProofResult {
 
     let mut total_tuples = 1usize;
     for _ in 0..all_vars.len() {
-        total_tuples = total_tuples.saturating_mul(m as usize);
+        total_tuples = total_tuples.saturating_mul(ring_m as usize);
         if total_tuples > 4096 {
             return fail;
         }
@@ -1626,13 +1633,13 @@ pub fn prove_mod_congruence_ring(conj: &Conjecture) -> NumberProofResult {
     let mut env = BTreeMap::new();
     for mut idx in 0..total_tuples {
         for v in &all_vars {
-            let r = (idx % (m as usize)) as i64;
-            idx /= m as usize;
+            let r = (idx % (ring_m as usize)) as i64;
+            idx /= ring_m as usize;
             env.insert(v.clone(), r);
         }
         let mut hyps_ok = true;
-        for &(hl, hr, _) in &mod_hyps {
-            let (Some(lv), Some(rv)) = (eval_mod(hl, &env, m), eval_mod(hr, &env, m)) else {
+        for &(hl, hr, hm) in &mod_hyps {
+            let (Some(lv), Some(rv)) = (eval_mod(hl, &env, hm), eval_mod(hr, &env, hm)) else {
                 return fail;
             };
             if lv != rv {
@@ -1658,9 +1665,9 @@ pub fn prove_mod_congruence_ring(conj: &Conjecture) -> NumberProofResult {
 
     make_o6_receipt(
         conj,
-        &format!("O6g:ModCongruenceRing(mod {m})"),
+        &format!("O6g:ModCongruenceRing(mod {m}, ring={ring_m})"),
         total_tuples,
-        format!("modulus={m}, tuples_checked={total_tuples}, feasible_residues={sat_count}"),
+        format!("modulus={m}, ring={ring_m}, tuples_checked={total_tuples}, feasible_residues={sat_count}"),
     )
 }
 
@@ -1749,54 +1756,170 @@ fn eliminate_sqrt_subexprs(conj: &Conjecture) -> Conjecture {
         return conj.clone();
     }
 
-    let mut map: BTreeMap<String, (String, MathExpr)> = BTreeMap::new();
+    // Collect variables known non-negative from domains/hypotheses AND expressions proven positive
+    // by `sqrt(e) == sqrt(c)` (with `c > 0`, since `Real.sqrt(e) = 0` for `e <= 0` contradicts `sqrt(c) > 0`!).
+    let mut nonneg_vars: Vec<String> = Vec::new();
+    for (v, d) in &conj.vars {
+        if matches!(d, VarDomain::Nat | VarDomain::NonNegReal | VarDomain::PosReal | VarDomain::UnitInterval) {
+            nonneg_vars.push(v.clone());
+        }
+    }
     let empty = BTreeMap::new();
-    fn rw_expr(e: &MathExpr, map: &mut BTreeMap<String, (String, MathExpr)>, empty: &BTreeMap<String, BigRat>) -> MathExpr {
+    let mut pos_sqrt_keys: Vec<String> = Vec::new();
+    fn collect_sqrt_ctx(p: &MathPred, nonneg_vars: &mut Vec<String>, pos_keys: &mut Vec<String>, empty: &BTreeMap<String, BigRat>) {
+        match p {
+            MathPred::And(a, b) => {
+                collect_sqrt_ctx(a, nonneg_vars, pos_keys, empty);
+                collect_sqrt_ctx(b, nonneg_vars, pos_keys, empty);
+            }
+            MathPred::Ge(MathExpr::Var(v), MathExpr::IntLit(c))
+            | MathPred::Gt(MathExpr::Var(v), MathExpr::IntLit(c))
+            | MathPred::Le(MathExpr::IntLit(c), MathExpr::Var(v))
+            | MathPred::Lt(MathExpr::IntLit(c), MathExpr::Var(v))
+                if *c >= 0 =>
+            {
+                if !nonneg_vars.contains(v) {
+                    nonneg_vars.push(v.clone());
+                }
+            }
+            MathPred::Eq(a, b) => {
+                for (lhs, rhs) in [(a, b), (b, a)] {
+                    if let MathExpr::Sqrt(inner) = lhs {
+                        // `sqrt(inner) == c` (`c > 0`) or `sqrt(inner) == sqrt(c)` (`c > 0`) implies `inner > 0`!
+                        let rhs_pos = match rhs {
+                            MathExpr::Sqrt(rc) => rc.eval_exact(empty).map(|v| v.is_pos()).unwrap_or(false),
+                            other => other.eval_exact(empty).map(|v| v.is_pos()).unwrap_or(false),
+                        };
+                        if rhs_pos {
+                            let k = inner.format_lean();
+                            if !pos_keys.contains(&k) {
+                                pos_keys.push(k);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for h in &conj.hypotheses {
+        collect_sqrt_ctx(h, &mut nonneg_vars, &mut pos_sqrt_keys, &empty);
+    }
+
+    fn expr_is_nonneg_sym(e: &MathExpr, nonneg_vars: &[String], empty: &BTreeMap<String, BigRat>) -> bool {
+        if let Some(val) = e.eval_exact(empty) {
+            return !val.is_neg();
+        }
+        match e {
+            MathExpr::Var(v) => nonneg_vars.iter().any(|nv| nv == v),
+            MathExpr::Add(a, b) | MathExpr::Mul(a, b) | MathExpr::Div(a, b) => {
+                expr_is_nonneg_sym(a, nonneg_vars, empty) && expr_is_nonneg_sym(b, nonneg_vars, empty)
+            }
+            MathExpr::Pow(a, k) => k % 2 == 0 || expr_is_nonneg_sym(a, nonneg_vars, empty),
+            MathExpr::Abs(_) | MathExpr::Sqrt(_) => true,
+            _ => false,
+        }
+    }
+
+    let mut map: BTreeMap<String, (String, MathExpr)> = BTreeMap::new();
+    fn rw_expr(
+        e: &MathExpr,
+        map: &mut BTreeMap<String, (String, MathExpr)>,
+        empty: &BTreeMap<String, BigRat>,
+        nonneg_vars: &[String],
+        pos_keys: &[String],
+    ) -> MathExpr {
         match e {
             MathExpr::Sqrt(inner) => {
-                let inner_rw = rw_expr(inner, map, empty);
-                if let Some(val) = inner_rw.eval_exact(empty) {
-                    if !val.is_neg() {
-                        let key = inner_rw.format_lean();
-                        let vname = if let Some((vn, _)) = map.get(&key) {
-                            vn.clone()
-                        } else {
-                            let vn = format!("__sqrt_{}", map.len());
-                            map.insert(key, (vn.clone(), inner_rw));
-                            vn
-                        };
-                        return MathExpr::Var(vname);
-                    }
+                let inner_rw = rw_expr(inner, map, empty, nonneg_vars, pos_keys);
+                let key = inner_rw.format_lean();
+                let ok_nonneg = expr_is_nonneg_sym(&inner_rw, nonneg_vars, empty)
+                    || pos_keys.iter().any(|pk| pk == &key);
+                if ok_nonneg {
+                    let vname = if let Some((vn, _)) = map.get(&key) {
+                        vn.clone()
+                    } else {
+                        let vn = format!("__sqrt_{}", map.len());
+                        map.insert(key, (vn.clone(), inner_rw));
+                        vn
+                    };
+                    return MathExpr::Var(vname);
                 }
                 MathExpr::Sqrt(Box::new(inner_rw))
             }
-            MathExpr::Neg(a) => MathExpr::Neg(Box::new(rw_expr(a, map, empty))),
-            MathExpr::Add(a, b) => MathExpr::Add(Box::new(rw_expr(a, map, empty)), Box::new(rw_expr(b, map, empty))),
-            MathExpr::Sub(a, b) => MathExpr::Sub(Box::new(rw_expr(a, map, empty)), Box::new(rw_expr(b, map, empty))),
-            MathExpr::Mul(a, b) => MathExpr::Mul(Box::new(rw_expr(a, map, empty)), Box::new(rw_expr(b, map, empty))),
-            MathExpr::Div(a, b) => MathExpr::Div(Box::new(rw_expr(a, map, empty)), Box::new(rw_expr(b, map, empty))),
-            MathExpr::Pow(a, k) => MathExpr::Pow(Box::new(rw_expr(a, map, empty)), *k),
-            MathExpr::PowExpr(a, b) => MathExpr::PowExpr(Box::new(rw_expr(a, map, empty)), Box::new(rw_expr(b, map, empty))),
-            MathExpr::Abs(a) => MathExpr::Abs(Box::new(rw_expr(a, map, empty))),
+            MathExpr::Neg(a) => MathExpr::Neg(Box::new(rw_expr(a, map, empty, nonneg_vars, pos_keys))),
+            MathExpr::Add(a, b) => MathExpr::Add(
+                Box::new(rw_expr(a, map, empty, nonneg_vars, pos_keys)),
+                Box::new(rw_expr(b, map, empty, nonneg_vars, pos_keys)),
+            ),
+            MathExpr::Sub(a, b) => MathExpr::Sub(
+                Box::new(rw_expr(a, map, empty, nonneg_vars, pos_keys)),
+                Box::new(rw_expr(b, map, empty, nonneg_vars, pos_keys)),
+            ),
+            MathExpr::Mul(a, b) => MathExpr::Mul(
+                Box::new(rw_expr(a, map, empty, nonneg_vars, pos_keys)),
+                Box::new(rw_expr(b, map, empty, nonneg_vars, pos_keys)),
+            ),
+            MathExpr::Div(a, b) => MathExpr::Div(
+                Box::new(rw_expr(a, map, empty, nonneg_vars, pos_keys)),
+                Box::new(rw_expr(b, map, empty, nonneg_vars, pos_keys)),
+            ),
+            MathExpr::Pow(a, k) => MathExpr::Pow(Box::new(rw_expr(a, map, empty, nonneg_vars, pos_keys)), *k),
+            MathExpr::PowExpr(a, b) => MathExpr::PowExpr(
+                Box::new(rw_expr(a, map, empty, nonneg_vars, pos_keys)),
+                Box::new(rw_expr(b, map, empty, nonneg_vars, pos_keys)),
+            ),
+            MathExpr::Abs(a) => MathExpr::Abs(Box::new(rw_expr(a, map, empty, nonneg_vars, pos_keys))),
             other => other.clone(),
         }
     }
-    fn rw_pred(p: &MathPred, map: &mut BTreeMap<String, (String, MathExpr)>, empty: &BTreeMap<String, BigRat>) -> MathPred {
+    fn rw_pred(
+        p: &MathPred,
+        map: &mut BTreeMap<String, (String, MathExpr)>,
+        empty: &BTreeMap<String, BigRat>,
+        nonneg_vars: &[String],
+        pos_keys: &[String],
+    ) -> MathPred {
         match p {
-            MathPred::Eq(a, b) => MathPred::Eq(rw_expr(a, map, empty), rw_expr(b, map, empty)),
-            MathPred::Ne(a, b) => MathPred::Ne(rw_expr(a, map, empty), rw_expr(b, map, empty)),
-            MathPred::Le(a, b) => MathPred::Le(rw_expr(a, map, empty), rw_expr(b, map, empty)),
-            MathPred::Lt(a, b) => MathPred::Lt(rw_expr(a, map, empty), rw_expr(b, map, empty)),
-            MathPred::Ge(a, b) => MathPred::Ge(rw_expr(a, map, empty), rw_expr(b, map, empty)),
-            MathPred::Gt(a, b) => MathPred::Gt(rw_expr(a, map, empty), rw_expr(b, map, empty)),
-            MathPred::And(a, b) => MathPred::And(Box::new(rw_pred(a, map, empty)), Box::new(rw_pred(b, map, empty))),
+            MathPred::Eq(a, b) => MathPred::Eq(
+                rw_expr(a, map, empty, nonneg_vars, pos_keys),
+                rw_expr(b, map, empty, nonneg_vars, pos_keys),
+            ),
+            MathPred::Ne(a, b) => MathPred::Ne(
+                rw_expr(a, map, empty, nonneg_vars, pos_keys),
+                rw_expr(b, map, empty, nonneg_vars, pos_keys),
+            ),
+            MathPred::Le(a, b) => MathPred::Le(
+                rw_expr(a, map, empty, nonneg_vars, pos_keys),
+                rw_expr(b, map, empty, nonneg_vars, pos_keys),
+            ),
+            MathPred::Lt(a, b) => MathPred::Lt(
+                rw_expr(a, map, empty, nonneg_vars, pos_keys),
+                rw_expr(b, map, empty, nonneg_vars, pos_keys),
+            ),
+            MathPred::Ge(a, b) => MathPred::Ge(
+                rw_expr(a, map, empty, nonneg_vars, pos_keys),
+                rw_expr(b, map, empty, nonneg_vars, pos_keys),
+            ),
+            MathPred::Gt(a, b) => MathPred::Gt(
+                rw_expr(a, map, empty, nonneg_vars, pos_keys),
+                rw_expr(b, map, empty, nonneg_vars, pos_keys),
+            ),
+            MathPred::And(a, b) => MathPred::And(
+                Box::new(rw_pred(a, map, empty, nonneg_vars, pos_keys)),
+                Box::new(rw_pred(b, map, empty, nonneg_vars, pos_keys)),
+            ),
             other => other.clone(),
         }
     }
 
     let mut out = conj.clone();
-    out.goal = rw_pred(&out.goal, &mut map, &empty);
-    out.hypotheses = out.hypotheses.iter().map(|h| rw_pred(h, &mut map, &empty)).collect();
+    out.goal = rw_pred(&out.goal, &mut map, &empty, &nonneg_vars, &pos_sqrt_keys);
+    out.hypotheses = out
+        .hypotheses
+        .iter()
+        .map(|h| rw_pred(h, &mut map, &empty, &nonneg_vars, &pos_sqrt_keys))
+        .collect();
     for (_k, (vname, inner)) in map {
         out.vars.push((vname.clone(), VarDomain::NonNegReal));
         out.hypotheses.push(MathPred::Eq(MathExpr::Pow(Box::new(MathExpr::Var(vname.clone())), 2), inner));
@@ -2596,6 +2719,317 @@ pub fn prove_monotone_floor_sum(conj: &Conjecture) -> NumberProofResult {
         }
     }
     fail
+}
+
+/// Factor a univariate integer-coefficient polynomial `coeffs[0] + coeffs[1]*u + ... + coeffs[d]*u^d`
+/// (`2 <= d <= 4`, `coeffs[d] != 0`) completely into exact `BigRat` linear factors via Rational Root Theorem.
+/// Soundness (`WrongAcc == 0`): returns `Some(roots)` ONLY when exact synthetic division reduces the
+/// polynomial to degree 0 with ZERO remainder (complete splitting over `ℚ`).
+fn factor_univariate_rational_roots(coeffs: &[i64]) -> Option<Vec<BigRat>> {
+    let mut deg = coeffs.len().saturating_sub(1);
+    while deg > 0 && coeffs[deg] == 0 {
+        deg -= 1;
+    }
+    if !(2..=4).contains(&deg) {
+        return None;
+    }
+    let mut cur: Vec<BigRat> = coeffs[..=deg].iter().map(|&c| BigRat::from_i64(c)).collect();
+    let mut roots: Vec<BigRat> = Vec::new();
+
+    // Collect integer divisors of constant & leading terms for Rational Root Theorem candidates
+    let lead_abs = coeffs[deg].abs();
+    let const_abs = coeffs[0].abs();
+    if lead_abs == 0 || lead_abs > 64 || const_abs > 256 {
+        return None;
+    }
+    let mut p_divs = vec![0i64];
+    if const_abs > 0 {
+        for d in 1..=const_abs {
+            if const_abs % d == 0 {
+                p_divs.push(d);
+                p_divs.push(-d);
+            }
+        }
+    }
+    let mut q_divs = Vec::new();
+    for d in 1..=lead_abs {
+        if lead_abs % d == 0 {
+            q_divs.push(d);
+        }
+    }
+
+    while cur.len() > 1 {
+        let mut found: Option<(BigRat, Vec<BigRat>)> = None;
+        'cand: for &p in &p_divs {
+            for &q in &q_divs {
+                let Ok(r) = BigRat::from_frac(p, q) else { continue };
+                // Exact synthetic division by `(u - r)`
+                let d = cur.len() - 1;
+                let mut quot = vec![BigRat::zero(); d];
+                let mut carry = cur[d].clone();
+                quot[d - 1] = carry.clone();
+                for k in (1..d).rev() {
+                    carry = cur[k].clone() + carry * r.clone();
+                    quot[k - 1] = carry.clone();
+                }
+                let rem = cur[0].clone() + carry * r.clone();
+                if rem.is_zero() {
+                    found = Some((r, quot));
+                    break 'cand;
+                }
+            }
+        }
+        let Some((r, quot)) = found else {
+            return None; // Does not split completely over Q!
+        };
+        if !roots.contains(&r) {
+            roots.push(r);
+        }
+        cur = quot;
+    }
+    if roots.is_empty() { None } else { Some(roots) }
+}
+
+/// `O6l`: Exact Rational-Root Univariate/Biquadratic Polynomial Factoring & Case-Split (`WrongAcc == 0`).
+///
+/// Proves goals like MiniF2F `mathd_algebra_156` (`x^4 == 5*x^2 - 6, y^4 == 5*y^2 - 6, x^2 < y^2 |- y^2 - x^2 == 1`)
+/// by algebraically factoring univariate equations in `v` or `v^2` into exact rational root sets,
+/// enumerating `<= 32` combinations, enforcing anti-vacuity (`sat >= 1`), and checking every feasible case!
+pub fn prove_factored_poly_roots(conj: &Conjecture) -> NumberProofResult {
+    let fail = NumberProofResult {
+        proved: false,
+        method: "O6l:factored_poly_roots_unsolved".into(),
+        steps_checked: 0,
+        witness: None,
+        receipt: None,
+    };
+    let mut flat_hyps = Vec::new();
+    fn push_flat_rt(p: &MathPred, out: &mut Vec<MathPred>) {
+        match p {
+            MathPred::And(a, b) => { push_flat_rt(a, out); push_flat_rt(b, out); }
+            other => out.push(other.clone()),
+        }
+    }
+    for h in &conj.hypotheses {
+        push_flat_rt(h, &mut flat_hyps);
+    }
+
+    // Build variable map
+    let mut var_idx: BTreeMap<String, u16> = BTreeMap::new();
+    for (i, (v, _)) in conj.vars.iter().enumerate() {
+        var_idx.insert(v.clone(), i as u16);
+    }
+    let mut all_v = Vec::new();
+    for h in &flat_hyps { h.vars(&mut all_v); }
+    conj.goal.vars(&mut all_v);
+    for v in all_v {
+        let next = var_idx.len() as u16;
+        var_idx.entry(v).or_insert(next);
+    }
+    let idx_to_name: BTreeMap<u16, String> = var_idx.iter().map(|(k, &v)| (v, k.clone())).collect();
+
+    // Extract finite root sets for univariate equations in `v` (power=1) OR even-only `v^2` (power=2)!
+    let mut direct_roots: BTreeMap<String, Vec<BigRat>> = BTreeMap::new();
+    let mut sq_roots: BTreeMap<String, Vec<BigRat>> = BTreeMap::new();
+
+    for h in &flat_hyps {
+        let MathPred::Eq(a, b) = h else { continue };
+        let (Some(pa), Some(pb)) = (a.to_poly(&var_idx), b.to_poly(&var_idx)) else { continue };
+        let diff = pa.sub(&pb);
+        if diff.is_zero() {
+            continue;
+        }
+        // Must be strictly univariate in one variable `vid`
+        let mut vids: Vec<u16> = Vec::new();
+        let mut max_deg = 0u16;
+        let mut all_even = true;
+        for m in diff.terms.keys() {
+            for &(v, e) in &m.0 {
+                if !vids.contains(&v) {
+                    vids.push(v);
+                }
+                if e > max_deg {
+                    max_deg = e;
+                }
+                if e % 2 != 0 {
+                    all_even = false;
+                }
+            }
+        }
+        if vids.len() != 1 {
+            continue;
+        }
+        let vid = vids[0];
+        let Some(vname) = idx_to_name.get(&vid) else { continue };
+
+        let step = if all_even && max_deg >= 4 && max_deg <= 8 { 2usize } else { 1usize };
+        let red_deg = (max_deg as usize) / step;
+        if !(2..=4).contains(&red_deg) {
+            continue;
+        }
+        // Clear rational denominators across coefficients (integer coeffs for Rational Root Theorem)
+        let mut lcm_den = 1i128;
+        let mut ok_i = true;
+        for c in diff.terms.values() {
+            let Some(d) = c.den().to_u64() else { ok_i = false; break };
+            let Some(nl) = lcm_i128(lcm_den, d as i128) else { ok_i = false; break };
+            if nl > 64 { ok_i = false; break; }
+            lcm_den = nl;
+        }
+        if !ok_i {
+            continue;
+        }
+        let mut coeffs = vec![0i64; red_deg + 1];
+        for (m, c) in &diff.terms {
+            let deg = m.0.first().map(|&(_, e)| (e as usize) / step).unwrap_or(0);
+            let scaled = c.clone() * BigRat::from_i64(lcm_den as i64);
+            let Some(ci) = scaled.num().to_i64() else { ok_i = false; break };
+            coeffs[deg] = ci;
+        }
+        if !ok_i {
+            continue;
+        }
+        if let Some(roots) = factor_univariate_rational_roots(&coeffs) {
+            if step == 2 {
+                // Keep only non-negative roots for `v^2 >= 0` over ℝ!
+                let nonneg_r: Vec<BigRat> = roots.into_iter().filter(|r| !r.is_neg()).collect();
+                if !nonneg_r.is_empty() {
+                    sq_roots.insert(vname.clone(), nonneg_r);
+                }
+            } else {
+                direct_roots.insert(vname.clone(), roots);
+            }
+        }
+    }
+
+    // Rewrite `v^2` -> fresh variable `__sq_v` and `v^4` -> `__sq_v^2` if `v` is in `sq_roots` and `v` only appears in even powers!
+    let mut use_sq_rewrite = !sq_roots.is_empty();
+    let mut rw_goal = conj.goal.clone();
+    let mut rw_hyps = flat_hyps.clone();
+    let mut domains: Vec<(String, Vec<BigRat>)> = Vec::new();
+
+    if use_sq_rewrite {
+        fn rw_even_expr(e: &MathExpr, v: &str, sq_v: &str) -> Option<MathExpr> {
+            match e {
+                MathExpr::IntLit(_) | MathExpr::RatLit(_, _) => Some(e.clone()),
+                MathExpr::Var(n) if n == v => None, // odd power of `v` cannot be rewritten in `v^2` alone!
+                MathExpr::Var(_) => Some(e.clone()),
+                MathExpr::Pow(base, k) => {
+                    if let MathExpr::Var(n) = base.as_ref() {
+                        if n == v {
+                            if k % 2 == 0 {
+                                let half = k / 2;
+                                return Some(if half == 1 {
+                                    MathExpr::Var(sq_v.into())
+                                } else {
+                                    MathExpr::Pow(Box::new(MathExpr::Var(sq_v.into())), half)
+                                });
+                            }
+                            return None;
+                        }
+                    }
+                    Some(MathExpr::Pow(Box::new(rw_even_expr(base, v, sq_v)?), *k))
+                }
+                MathExpr::Neg(a) => Some(MathExpr::Neg(Box::new(rw_even_expr(a, v, sq_v)?))),
+                MathExpr::Add(a, b) => Some(MathExpr::Add(Box::new(rw_even_expr(a, v, sq_v)?), Box::new(rw_even_expr(b, v, sq_v)?))),
+                MathExpr::Sub(a, b) => Some(MathExpr::Sub(Box::new(rw_even_expr(a, v, sq_v)?), Box::new(rw_even_expr(b, v, sq_v)?))),
+                MathExpr::Mul(a, b) => Some(MathExpr::Mul(Box::new(rw_even_expr(a, v, sq_v)?), Box::new(rw_even_expr(b, v, sq_v)?))),
+                MathExpr::Div(a, b) => Some(MathExpr::Div(Box::new(rw_even_expr(a, v, sq_v)?), Box::new(rw_even_expr(b, v, sq_v)?))),
+                _ => None,
+            }
+        }
+        fn rw_even_pred(p: &MathPred, v: &str, sq_v: &str) -> Option<MathPred> {
+            match p {
+                MathPred::Eq(a, b) => Some(MathPred::Eq(rw_even_expr(a, v, sq_v)?, rw_even_expr(b, v, sq_v)?)),
+                MathPred::Ne(a, b) => Some(MathPred::Ne(rw_even_expr(a, v, sq_v)?, rw_even_expr(b, v, sq_v)?)),
+                MathPred::Le(a, b) => Some(MathPred::Le(rw_even_expr(a, v, sq_v)?, rw_even_expr(b, v, sq_v)?)),
+                MathPred::Lt(a, b) => Some(MathPred::Lt(rw_even_expr(a, v, sq_v)?, rw_even_expr(b, v, sq_v)?)),
+                MathPred::Ge(a, b) => Some(MathPred::Ge(rw_even_expr(a, v, sq_v)?, rw_even_expr(b, v, sq_v)?)),
+                MathPred::Gt(a, b) => Some(MathPred::Gt(rw_even_expr(a, v, sq_v)?, rw_even_expr(b, v, sq_v)?)),
+                _ => None,
+            }
+        }
+        for (v, roots) in &sq_roots {
+            let sq_v = format!("__sq_{v}");
+            let Some(ng) = rw_even_pred(&rw_goal, v, &sq_v) else {
+                use_sq_rewrite = false;
+                break;
+            };
+            let mut nhs = Vec::with_capacity(rw_hyps.len());
+            for h in &rw_hyps {
+                let Some(nh) = rw_even_pred(h, v, &sq_v) else {
+                    use_sq_rewrite = false;
+                    break;
+                };
+                nhs.push(nh);
+            }
+            if !use_sq_rewrite {
+                break;
+            }
+            rw_goal = ng;
+            rw_hyps = nhs;
+            domains.push((sq_v, roots.clone()));
+        }
+    }
+    if !use_sq_rewrite {
+        rw_goal = conj.goal.clone();
+        rw_hyps = flat_hyps.clone();
+        domains.clear();
+    }
+    for (v, roots) in direct_roots {
+        domains.push((v, roots));
+    }
+
+    // Verify every variable in `rw_goal` is covered by `domains` and product size <= 32
+    let mut gvars = Vec::new();
+    rw_goal.vars(&mut gvars);
+    if gvars.is_empty() || !gvars.iter().all(|gv| domains.iter().any(|(dv, _)| dv == gv)) {
+        return fail;
+    }
+    let mut total_cases = 1usize;
+    for (_, rs) in &domains {
+        total_cases = total_cases.saturating_mul(rs.len());
+        if total_cases == 0 || total_cases > 32 {
+            return fail;
+        }
+    }
+
+    let mut sat_cases = 0usize;
+    let mut env = BTreeMap::new();
+    for mut idx in 0..total_cases {
+        for (v, rs) in &domains {
+            let r = &rs[idx % rs.len()];
+            idx /= rs.len();
+            env.insert(v.clone(), r.clone());
+        }
+        let mut hyps_ok = true;
+        for h in &rw_hyps {
+            match h.eval_exact(&env) {
+                Some(true) => {}
+                Some(false) => {
+                    hyps_ok = false;
+                    break;
+                }
+                None => return fail, // Unresolved extra var in hyp -> fail closed!
+            }
+        }
+        if !hyps_ok {
+            continue;
+        }
+        sat_cases += 1;
+        if rw_goal.eval_exact(&env) != Some(true) {
+            return fail;
+        }
+    }
+    if sat_cases == 0 {
+        return fail; // Anti-vacuity P-I11!
+    }
+    make_o6_receipt(
+        conj,
+        "O6l:FactoredPolyRoots(ExactRationalRootSplit)",
+        total_cases,
+        format!("cases_checked={total_cases}, feasible={sat_cases}"),
+    )
 }
 
 /// If `p` is strictly linear in some variable `vid` with a non-zero CONSTANT coefficient `c`,
