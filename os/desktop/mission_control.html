@@ -36,6 +36,11 @@ button.ok{background:var(--ok);color:#04101f}button.danger{background:var(--dang
   <div class="row"><input id="peer-id" placeholder="Tailscale peer ID"><button id="btn-quarantine" class="danger">Quarantine Peer</button></div>
 </section>
 <section><h2>Agent Rooms &amp; Budget Meters</h2><div id="budgets"></div></section>
+<section><h2>Activity Monitor (Host &amp; RPC)</h2><div id="activity-box" class="card">Connecting...</div></section>
+<section><h2>App Store (Verified Axon Packs)</h2>
+  <div class="row"><input id="app-q" placeholder="Search verified apps/packs..."><button id="btn-app-search">Browse</button></div>
+  <div id="app-results"></div>
+</section>
 <section><h2>System Settings</h2>
   <div id="settings-box" class="card">Connecting...</div>
   <div class="row"><label>Power Profile <select id="set-power"><option value="balanced">balanced</option><option value="performance">performance</option><option value="power_saver">power_saver</option></select></label></div>
@@ -72,7 +77,27 @@ async function refresh(){
     else{for(const item of diffs){const c=document.createElement('div');c.className='card';const t=document.createElement('div');t.textContent=`${item.id} — ${item.title}`;const row=document.createElement('div');row.className='row';row.style.marginTop='8px';const bOk=document.createElement('button');bOk.className='ok';bOk.textContent='Approve';bOk.addEventListener('click',()=>rsiAction('approve',item.id));const bNo=document.createElement('button');bNo.className='danger';bNo.textContent='Dismiss';bNo.addEventListener('click',()=>rsiAction('dismiss',item.id));row.append(bOk,bNo);c.append(t,row);dEl.appendChild(c);}}
     const qPeers=(d.shield.quarantined_peers||[]).join(', ')||'none';
     document.getElementById('shield-box').textContent=`SIEM chain valid: ${d.shield.siem_chain_valid} · Events: ${d.shield.siem_events_total} · Quarantined: ${qPeers}`;
+    refreshActivity();
   }catch(e){}
+}
+async function refreshActivity(){
+  try{
+    const r=await fetch('/api/activity',{headers:authHeaders()});
+    if(!r.ok)return;
+    const d=await r.json();
+    const a=d.activity||d;
+    document.getElementById('activity-box').textContent=`RAM: ${a.mem_used_mb}/${a.mem_total_mb} MiB · Load: ${a.load_1m}/${a.load_5m}/${a.load_15m} · RPC p50/p99: ${a.rpc_p50_us}/${a.rpc_p99_us} us · Rooms: ${a.active_rooms} · Worlds: ${a.active_worlds}`;
+  }catch(e){}
+}
+async function searchAppStore(){
+  const q=encodeURIComponent(document.getElementById('app-q').value);
+  const r=await fetch('/api/app_store?q='+q,{headers:authHeaders()});
+  if(!r.ok)return;
+  const d=await r.json();
+  const el=document.getElementById('app-results'); el.replaceChildren();
+  const apps=d.apps||[];
+  if(!apps.length){el.appendChild(makeCard('No matching apps.'));}
+  else{for(const a of apps){const c=document.createElement('div');c.className='card';const b=document.createElement('b');b.textContent=`${a.name} (${a.id})`;const br=document.createElement('br');const s=document.createElement('small');s.textContent=`[${a.category}] ${a.description}`;c.append(b,br,s);el.appendChild(c);}}
 }
 async function runSearch(){
   const q=encodeURIComponent(document.getElementById('q').value);
@@ -97,4 +122,5 @@ async function panicKill(){if(!window.confirm('Panic Kill-Switch: stop all agent
 document.getElementById('btn-settings').addEventListener('click',applySettings);
 document.getElementById('btn-files').addEventListener('click',listFiles);
 document.getElementById('btn-panic').addEventListener('click',panicKill);
+document.getElementById('btn-app-search').addEventListener('click',searchAppStore);
 </script></body></html>

@@ -378,6 +378,20 @@ fn handle_http_conn(
             let payload = serde_json::to_vec(&build_live_snapshot(&guard)).unwrap_or_default();
             write_http_response(&mut stream, "200 OK", "application/json", &payload)
         }
+        ("GET", "/api/activity") => {
+            let guard = state.lock().map_err(|_| std::io::Error::other("lock poisoned"))?;
+            let rooms = guard.agent_rooms.total_room_count();
+            let worlds = guard.worlds.active_worlds_count();
+            let a = crate::activity_monitor::collect_host_activity(&[], rooms, worlds);
+            let resp = serde_json::to_vec(&serde_json::json!({"ok": true, "activity": a})).unwrap_or_default();
+            write_http_response(&mut stream, "200 OK", "application/json", &resp)
+        }
+        ("GET", "/api/app_store") => {
+            let q = parse_query_param(query, "q").unwrap_or_default();
+            let hits = crate::activity_monitor::AppStoreCatalog::new().search(&q);
+            let resp = serde_json::to_vec(&serde_json::json!({"ok": true, "query": q, "count": hits.len(), "apps": hits})).unwrap_or_default();
+            write_http_response(&mut stream, "200 OK", "application/json", &resp)
+        }
         ("GET", "/api/events") => {
             let guard = state.lock().map_err(|_| std::io::Error::other("lock poisoned"))?;
             let json = serde_json::to_string(&build_live_snapshot(&guard)).unwrap_or_default();

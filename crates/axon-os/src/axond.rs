@@ -339,6 +339,7 @@ impl AxondState {
             "attest.tpm_quote" => self.rpc_tpm_quote(sid, &req.params),
             "attest.tpm_verify" => self.rpc_tpm_verify(sid, &req.params),
             "os.doctor" => self.rpc_os_doctor(sid),
+            "monitor.activity" => self.rpc_monitor_activity(sid, &req.params),
             "mc.snapshot" => self.rpc_mc_snapshot(sid),
             "mc.settings_update" => self.rpc_mc_settings_update(sid, &req.params),
             "mc.budget_set" => self.rpc_mc_budget_set(sid, &req.params),
@@ -2128,6 +2129,13 @@ impl AxondState {
     }
 
 
+    fn rpc_monitor_activity(&self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let lat: Vec<u64> = params.get("rpc_latencies_us").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64()).collect()).unwrap_or_default();
+        let rooms = params.get("active_rooms").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or_else(|| self.agent_rooms.total_room_count());
+        let worlds = params.get("active_worlds").and_then(|v| v.as_u64()).map(|v| v as usize).unwrap_or_else(|| self.worlds.active_worlds_count());
+        Ok(crate::activity_monitor::collect_host_activity(&lat, rooms, worlds).to_json())
+    }
     fn rpc_mc_snapshot(&self, sid: &str) -> Result<serde_json::Value, String> {
         let _sess = self.require_active_session(sid)?;
         let snap = crate::mission_control::MissionControlSnapshot::new(self.settings.clone(), &self.room_budgets, self.agent_rooms.total_room_count(), self.desktop_rsi.pending_diffs_count(), 0, self.focus_mode);
