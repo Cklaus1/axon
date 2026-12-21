@@ -279,10 +279,10 @@ def fetch_github_lean_conjectures(
     return extracted, files_fetched
 
 
-def _fetch_github_repo_heads(timeout_s: float = 8.0) -> list[dict[str, Any]]:
+def _fetch_github_repo_heads(timeout_s: float = 8.0, per_page: int = 8) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for repo in GITHUB_FORMAL_REPOS:
-        url = f"https://api.github.com/repos/{repo}/commits?per_page=3"
+        url = f"https://api.github.com/repos/{repo}/commits?per_page={per_page}"
         req = urllib.request.Request(
             url,
             headers={
@@ -298,10 +298,20 @@ def _fetch_github_repo_heads(timeout_s: float = 8.0) -> list[dict[str, Any]]:
                 sha = str(top.get("sha", ""))[:12]
                 msg = str((top.get("commit") or {}).get("message", "")).splitlines()[0][:180]
                 date = str(((top.get("commit") or {}).get("committer") or {}).get("date", ""))
+                recent_shas: list[str] = []
+                for c in commits[:per_page]:
+                    c_sha = str(c.get("sha", ""))[:12]
+                    c_msg = str((c.get("commit") or {}).get("message", "")).splitlines()[0].lower()
+                    # Prefer commits likely adding/updating Lean files over pure docs/ci tweaks
+                    if c_sha and not c_msg.startswith(("docs(", "chore(", "ci(")):
+                        recent_shas.append(c_sha)
+                if not recent_shas and sha:
+                    recent_shas = [sha]
                 out.append(
                     {
                         "repo": repo,
                         "head_sha": sha,
+                        "recent_shas": recent_shas[:6],
                         "commit_date": date,
                         "commit_title": msg,
                     }
@@ -504,11 +514,42 @@ def run_math_intake_sync(
     lean_files_pulled = 0
     lean_theorems_extracted = 0
 
+    new_commit_records: list[dict[str, Any]] = []
     for gh in github_heads:
-        lean_items, n_files = fetch_github_lean_conjectures(gh["repo"], gh["head_sha"], max_files=3)
-        lean_files_pulled += n_files
-        lean_theorems_extracted += len(lean_items)
-        candidates.extend(lean_items)
+        repo = gh["repo"]
+        repo_files_pulled = 0
+        shas_to_scan = gh.get("recent_shas") or ([gh["head_sha"]] if gh.get("head_sha") else [])
+        for sha in shas_to_scan:
+            if repo_files_pulled >= 5:
+                break
+            cid = f"github_commit:{repo}:{sha}"
+            if cid in seen_pids:
+                continue
+            seen_pids.add(cid)
+            new_commit_records.append(
+                {
+                    "paper_id": cid,
+                    "title": f"{repo}@{sha}",
+                    "source": "github_lean_commit",
+                    "ingested_ts_et": ts_et,
+                    "ingested_ts_utc": ts_utc,
+                }
+            )
+            lean_items, n_files = fetch_github_lean_conjectures(repo, sha, max_files=max(1, 5 - repo_files_pulled))
+            repo_files_pulled += n_files
+            lean_files_pulled += n_files
+            lean_theorems_extracted += len(lean_items)
+            candidates.extend(lean_items)
+
+    if new_commit_records:
+        for mpath in (local_manifest_path, nas_manifest_path):
+            try:
+                mpath.parent.mkdir(parents=True, exist_ok=True)
+                with mpath.open("a", encoding="utf-8") as fh:
+                    for cr in new_commit_records:
+                        fh.write(json.dumps(cr, sort_keys=True) + "\n")
+            except OSError:
+                continue
 
     for idx, paper in enumerate(new_papers):
         if autoformalize_fn is not None:

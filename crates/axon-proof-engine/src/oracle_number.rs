@@ -708,7 +708,7 @@ pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
         witness: None,
         receipt: None,
     };
-    let conj_owned = eliminate_sqrt_subexprs(conj);
+    let conj_owned = eliminate_sqrt_subexprs(&eliminate_rat_pow_subexprs(conj));
     let conj = &conj_owned;
     let MathPred::Eq(ga, gb) = &conj.goal else {
         return fail;
@@ -936,6 +936,14 @@ pub fn prove_field_simp_or_linear_elim(conj: &Conjecture) -> NumberProofResult {
             elim_steps + 1,
             format!("eliminated={elim_steps}, target_reduced_to_0"),
         );
+    }
+
+    // Exact univariate polynomial division (`target == q * g`, Layer-0 `C3` verified!):
+    // Handles high-degree Chebyshev / algebraic-number identities like `t^2 - 3*t + 1 == 0 |- t^18 - 5778*t^9 + 1 == 0`!
+    if !eq_polys.is_empty() {
+        if let Some(res_uni) = try_univariate_poly_div_c3(&target, &eq_polys) {
+            return res_uni;
+        }
     }
 
     // `O4b`: Bounded Exact `BigRat` Buchberger Gröbner Basis (Layer-0 `C3` verified!)
@@ -1505,7 +1513,40 @@ pub fn clear_pos_denoms_ineq_target(conj: &Conjecture, var_idx: &BTreeMap<String
         }
     }
 
-    if !poly_is_known_pos(&dga, &pos_vars, &lt1_vars) || !poly_is_known_pos(&dgb, &pos_vars, &lt1_vars) {
+    let mut den_pos_ok = poly_is_known_pos(&dga, &pos_vars, &lt1_vars)
+        && poly_is_known_pos(&dgb, &pos_vars, &lt1_vars);
+    if !den_pos_ok {
+        // Layer-0 `C2` fallback: if `den - 1 >= 0` is certified from non-negative hypotheses, then `den >= 1 > 0`!
+        let mut nonneg_hyps: Vec<Poly> = Vec::new();
+        for (v, d) in &conj.vars {
+            if matches!(d, VarDomain::Nat | VarDomain::NonNegReal | VarDomain::PosReal | VarDomain::UnitInterval) {
+                if let Some(&vid) = var_idx.get(v) {
+                    nonneg_hyps.push(poly_single_term(Monomial::canonical(vec![(vid, 1)]), BigRat::one()));
+                }
+            }
+        }
+        for h in &flat_hyps {
+            match h {
+                MathPred::Ge(a, b) | MathPred::Gt(a, b) => {
+                    if let (Some(pa), Some(pb)) = (a.to_poly(var_idx), b.to_poly(var_idx)) {
+                        nonneg_hyps.push(pa.sub(&pb));
+                    }
+                }
+                MathPred::Le(a, b) | MathPred::Lt(a, b) => {
+                    if let (Some(pa), Some(pb)) = (a.to_poly(var_idx), b.to_poly(var_idx)) {
+                        nonneg_hyps.push(pb.sub(&pa));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let dga_ok = poly_is_known_pos(&dga, &pos_vars, &lt1_vars)
+            || crate::oracle_sos::prove_sos_or_farkas(&dga.sub(&Poly::from_i64(1)), &nonneg_hyps).proved;
+        let dgb_ok = poly_is_known_pos(&dgb, &pos_vars, &lt1_vars)
+            || crate::oracle_sos::prove_sos_or_farkas(&dgb.sub(&Poly::from_i64(1)), &nonneg_hyps).proved;
+        den_pos_ok = dga_ok && dgb_ok;
+    }
+    if !den_pos_ok {
         return None;
     }
     if is_ge {
@@ -1946,6 +1987,7 @@ pub fn prove_log_algebraic(conj: &Conjecture) -> NumberProofResult {
             MathExpr::Ln(_) => true,
             MathExpr::Neg(a) | MathExpr::Abs(a) | MathExpr::Sqrt(a) | MathExpr::Exp(a) | MathExpr::Pow(a, _) => has_ln_expr(a),
             MathExpr::Add(a, b) | MathExpr::Sub(a, b) | MathExpr::Mul(a, b) | MathExpr::Div(a, b) | MathExpr::PowExpr(a, b) => has_ln_expr(a) || has_ln_expr(b),
+            MathExpr::SumRange { body, .. } | MathExpr::ProdRange { body, .. } => has_ln_expr(body),
             _ => false,
         }
     }
@@ -2027,6 +2069,17 @@ pub fn prove_log_algebraic(conj: &Conjecture) -> NumberProofResult {
                 Box::new(MathExpr::IntLit(*k as i64)),
                 Box::new(lower_ln_arg(a, atoms, nonzero_vars)?),
             )),
+            MathExpr::PowExpr(a, exp) => {
+                let k = eval_const_i64(exp)?;
+                if k >= 0 {
+                    Some(MathExpr::Mul(
+                        Box::new(MathExpr::IntLit(k)),
+                        Box::new(lower_ln_arg(a, atoms, nonzero_vars)?),
+                    ))
+                } else {
+                    None
+                }
+            }
             MathExpr::Var(v) => {
                 let key = format!("var_{v}");
                 let is_nz = nonzero_vars.iter().any(|nv| nv == v);
@@ -2053,6 +2106,79 @@ pub fn prove_log_algebraic(conj: &Conjecture) -> NumberProofResult {
             MathExpr::Mul(a, b) => MathExpr::Mul(Box::new(lower_expr_ln(a, atoms, nonzero_vars)?), Box::new(lower_expr_ln(b, atoms, nonzero_vars)?)),
             MathExpr::Div(a, b) => MathExpr::Div(Box::new(lower_expr_ln(a, atoms, nonzero_vars)?), Box::new(lower_expr_ln(b, atoms, nonzero_vars)?)),
             MathExpr::Pow(a, k) => MathExpr::Pow(Box::new(lower_expr_ln(a, atoms, nonzero_vars)?), *k),
+            MathExpr::SumRange { var, lo, hi, body } if *lo <= *hi && (*hi - *lo) <= 128 => {
+                // Expand bounded `SumRange` over log ratios `c_k * (v_num / v_den)` and combine exact `BigRat` sums!
+                fn as_scaled_var(e: &MathExpr) -> Option<(BigRat, String)> {
+                    let empty = BTreeMap::new();
+                    match e {
+                        MathExpr::Var(v) => Some((BigRat::one(), v.clone())),
+                        MathExpr::Mul(a, b) => {
+                            if let Some(ca) = a.eval_exact(&empty) {
+                                let (cb, v) = as_scaled_var(b)?;
+                                Some((ca * cb, v))
+                            } else if let Some(cb) = b.eval_exact(&empty) {
+                                let (ca, v) = as_scaled_var(a)?;
+                                Some((ca * cb, v))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                }
+                let n_terms = (*hi - *lo + 1) as usize;
+                let mut ratio_key: Option<(String, String)> = None;
+                let mut ratio_sum = BigRat::zero();
+                let mut all_ratio = true;
+                let mut lowered_terms: Vec<MathExpr> = Vec::with_capacity(n_terms.min(25));
+                for k in *lo..=*hi {
+                    let sub_e = body.substitute(var, &MathExpr::IntLit(k));
+                    let lt = lower_expr_ln(&sub_e, atoms, nonzero_vars)?;
+                    if all_ratio {
+                        let mut matched = false;
+                        if let MathExpr::Div(num, den) = &lt {
+                            if let (Some((cn, vn)), Some((cd, vd))) = (as_scaled_var(num), as_scaled_var(den)) {
+                                if !cd.is_zero() {
+                                    if let Ok(q) = cn / cd {
+                                        let key = (vn, vd);
+                                        if ratio_key.is_none() || ratio_key.as_ref() == Some(&key) {
+                                            ratio_key = Some(key);
+                                            ratio_sum = ratio_sum + q;
+                                            matched = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !matched {
+                            all_ratio = false;
+                            if n_terms > 24 {
+                                return None; // Too many non-uniform terms -> fail closed cleanly!
+                            }
+                        }
+                    }
+                    if n_terms <= 24 {
+                        lowered_terms.push(lt);
+                    }
+                }
+                if all_ratio {
+                    if let Some((vn, vd)) = ratio_key {
+                        let rn = ratio_sum.num().to_i64()?;
+                        let rd = i64::try_from(ratio_sum.den().to_u64()?).ok()?;
+                        return Some(MathExpr::Div(
+                            Box::new(MathExpr::Mul(Box::new(MathExpr::RatLit(rn, rd)), Box::new(MathExpr::Var(vn)))),
+                            Box::new(MathExpr::Var(vd)),
+                        ));
+                    }
+                }
+                if n_terms <= 24 && lowered_terms.len() == n_terms {
+                    let mut it = lowered_terms.into_iter();
+                    let first = it.next().unwrap_or(MathExpr::IntLit(0));
+                    it.fold(first, |acc, t| MathExpr::Add(Box::new(acc), Box::new(t)))
+                } else {
+                    return None;
+                }
+            }
             other => other.clone(),
         })
     }
@@ -2803,6 +2929,9 @@ pub fn prove_factored_poly_roots(conj: &Conjecture) -> NumberProofResult {
         witness: None,
         receipt: None,
     };
+    // Chain O6c iterative equality substitution FIRST (`b = a+1, c = b+1` -> univariate cubic in `a`, e.g. `amc12b_2002_p7`)!
+    let (conj_simp, _) = try_equality_subst_and_simplify(conj);
+    let conj = &conj_simp;
     let mut flat_hyps = Vec::new();
     fn push_flat_rt(p: &MathPred, out: &mut Vec<MathPred>) {
         match p {
@@ -3030,6 +3159,218 @@ pub fn prove_factored_poly_roots(conj: &Conjecture) -> NumberProofResult {
         total_cases,
         format!("cases_checked={total_cases}, feasible={sat_cases}"),
     )
+}
+
+/// Rewrite fractional powers `r ^ (1 / k)` (`k in 2..=6`, `r > 0`) into fresh `PosReal` variable `t`
+/// with `r -> t ^ k` everywhere so radical-power identities (e.g. `r^(1/3) + 1/r^(1/3) == 3 |- r^3 + 1/r^3 == 5778`)
+/// reduce to exact polynomial ideals!
+fn eliminate_rat_pow_subexprs(conj: &Conjecture) -> Conjecture {
+    let mut pos_vars: Vec<String> = Vec::new();
+    for (v, d) in &conj.vars {
+        if *d == VarDomain::PosReal && !pos_vars.contains(v) {
+            pos_vars.push(v.clone());
+        }
+    }
+    fn collect_pos_rp(p: &MathPred, pos_vars: &mut Vec<String>) {
+        match p {
+            MathPred::And(a, b) => { collect_pos_rp(a, pos_vars); collect_pos_rp(b, pos_vars); }
+            MathPred::Gt(MathExpr::Var(v), MathExpr::IntLit(c))
+            | MathPred::Lt(MathExpr::IntLit(c), MathExpr::Var(v))
+                if *c >= 0 =>
+            {
+                if !pos_vars.contains(v) { pos_vars.push(v.clone()); }
+            }
+            _ => {}
+        }
+    }
+    for h in &conj.hypotheses {
+        collect_pos_rp(h, &mut pos_vars);
+    }
+
+    let mut found: BTreeMap<String, (u32, String)> = BTreeMap::new();
+    fn find_rp_expr(e: &MathExpr, pos_vars: &[String], found: &mut BTreeMap<String, (u32, String)>) {
+        match e {
+            MathExpr::PowExpr(base, exp) => {
+                if let (MathExpr::Var(rv), MathExpr::Div(num, den)) = (base.as_ref(), exp.as_ref()) {
+                    if pos_vars.iter().any(|p| p == rv)
+                        && eval_const_i64(num) == Some(1)
+                    {
+                        if let Some(k) = eval_const_i64(den) {
+                            if (2..=6).contains(&k) && !found.contains_key(rv) {
+                                let tv = format!("__rpow_{}", found.len());
+                                found.insert(rv.clone(), (k as u32, tv));
+                            }
+                        }
+                    }
+                }
+                find_rp_expr(base, pos_vars, found);
+                find_rp_expr(exp, pos_vars, found);
+            }
+            MathExpr::Neg(a) | MathExpr::Abs(a) | MathExpr::Sqrt(a) | MathExpr::Pow(a, _) => find_rp_expr(a, pos_vars, found),
+            MathExpr::Add(a, b) | MathExpr::Sub(a, b) | MathExpr::Mul(a, b) | MathExpr::Div(a, b) => {
+                find_rp_expr(a, pos_vars, found);
+                find_rp_expr(b, pos_vars, found);
+            }
+            _ => {}
+        }
+    }
+    fn find_rp_pred(p: &MathPred, pos_vars: &[String], found: &mut BTreeMap<String, (u32, String)>) {
+        match p {
+            MathPred::Eq(a, b) | MathPred::Le(a, b) | MathPred::Lt(a, b) | MathPred::Ge(a, b) | MathPred::Gt(a, b) => {
+                find_rp_expr(a, pos_vars, found);
+                find_rp_expr(b, pos_vars, found);
+            }
+            MathPred::And(a, b) => { find_rp_pred(a, pos_vars, found); find_rp_pred(b, pos_vars, found); }
+            _ => {}
+        }
+    }
+    for h in &conj.hypotheses { find_rp_pred(h, &pos_vars, &mut found); }
+    find_rp_pred(&conj.goal, &pos_vars, &mut found);
+    if found.is_empty() {
+        return conj.clone();
+    }
+
+    fn rw_rp_expr(e: &MathExpr, found: &BTreeMap<String, (u32, String)>) -> MathExpr {
+        match e {
+            MathExpr::PowExpr(base, exp) => {
+                if let (MathExpr::Var(rv), MathExpr::Div(num, den)) = (base.as_ref(), exp.as_ref()) {
+                    if let Some(&(k, ref tv)) = found.get(rv) {
+                        if eval_const_i64(num) == Some(1) && eval_const_i64(den) == Some(k as i64) {
+                            return MathExpr::Var(tv.clone());
+                        }
+                    }
+                }
+                MathExpr::PowExpr(Box::new(rw_rp_expr(base, found)), Box::new(rw_rp_expr(exp, found)))
+            }
+            MathExpr::Var(rv) => {
+                if let Some(&(k, ref tv)) = found.get(rv) {
+                    MathExpr::Pow(Box::new(MathExpr::Var(tv.clone())), k)
+                } else {
+                    e.clone()
+                }
+            }
+            MathExpr::Neg(a) => MathExpr::Neg(Box::new(rw_rp_expr(a, found))),
+            MathExpr::Add(a, b) => MathExpr::Add(Box::new(rw_rp_expr(a, found)), Box::new(rw_rp_expr(b, found))),
+            MathExpr::Sub(a, b) => MathExpr::Sub(Box::new(rw_rp_expr(a, found)), Box::new(rw_rp_expr(b, found))),
+            MathExpr::Mul(a, b) => MathExpr::Mul(Box::new(rw_rp_expr(a, found)), Box::new(rw_rp_expr(b, found))),
+            MathExpr::Div(a, b) => MathExpr::Div(Box::new(rw_rp_expr(a, found)), Box::new(rw_rp_expr(b, found))),
+            MathExpr::Pow(a, k) => MathExpr::Pow(Box::new(rw_rp_expr(a, found)), *k),
+            MathExpr::Abs(a) => MathExpr::Abs(Box::new(rw_rp_expr(a, found))),
+            MathExpr::Sqrt(a) => MathExpr::Sqrt(Box::new(rw_rp_expr(a, found))),
+            MathExpr::Ln(a) => MathExpr::Ln(Box::new(rw_rp_expr(a, found))),
+            other => other.clone(),
+        }
+    }
+    fn rw_rp_pred(p: &MathPred, found: &BTreeMap<String, (u32, String)>) -> MathPred {
+        match p {
+            MathPred::Eq(a, b) => MathPred::Eq(rw_rp_expr(a, found), rw_rp_expr(b, found)),
+            MathPred::Le(a, b) => MathPred::Le(rw_rp_expr(a, found), rw_rp_expr(b, found)),
+            MathPred::Lt(a, b) => MathPred::Lt(rw_rp_expr(a, found), rw_rp_expr(b, found)),
+            MathPred::Ge(a, b) => MathPred::Ge(rw_rp_expr(a, found), rw_rp_expr(b, found)),
+            MathPred::Gt(a, b) => MathPred::Gt(rw_rp_expr(a, found), rw_rp_expr(b, found)),
+            MathPred::And(a, b) => MathPred::And(Box::new(rw_rp_pred(a, found)), Box::new(rw_rp_pred(b, found))),
+            other => other.clone(),
+        }
+    }
+
+    let mut out = conj.clone();
+    out.goal = rw_rp_pred(&out.goal, &found);
+    out.hypotheses = out.hypotheses.iter().map(|h| rw_rp_pred(h, &found)).collect();
+    for (_rv, (_k, tv)) in found {
+        out.vars.push((tv.clone(), VarDomain::PosReal));
+        out.hypotheses.push(MathPred::Gt(MathExpr::Var(tv), MathExpr::IntLit(0)));
+    }
+    out
+}
+
+/// Exact univariate polynomial division `target == q * g` over `BigRat`, independently verified by Layer-0 `C3`!
+fn try_univariate_poly_div_c3(target: &Poly, eq_polys: &[Poly]) -> Option<NumberProofResult> {
+    fn univariate_vid_and_coeffs(p: &Poly) -> Option<(u16, Vec<BigRat>)> {
+        let mut vid_opt: Option<u16> = None;
+        let mut max_d = 0usize;
+        for m in p.terms.keys() {
+            if m.0.len() > 1 {
+                return None;
+            }
+            if let Some(&(v, e)) = m.0.first() {
+                if let Some(prev) = vid_opt {
+                    if prev != v {
+                        return None;
+                    }
+                } else {
+                    vid_opt = Some(v);
+                }
+                max_d = max_d.max(e as usize);
+            }
+        }
+        let vid = vid_opt?;
+        if max_d > 32 {
+            return None;
+        }
+        let mut coeffs = vec![BigRat::zero(); max_d + 1];
+        for (m, c) in &p.terms {
+            let d = m.0.first().map(|&(_, e)| e as usize).unwrap_or(0);
+            coeffs[d] = coeffs[d].clone() + c.clone();
+        }
+        while coeffs.len() > 1 && coeffs.last().unwrap().is_zero() {
+            coeffs.pop();
+        }
+        Some((vid, coeffs))
+    }
+
+    let (t_vid, mut rem) = univariate_vid_and_coeffs(target)?;
+    let t_deg = rem.len().saturating_sub(1);
+    for (g_idx, g) in eq_polys.iter().enumerate() {
+        let Some((g_vid, gc)) = univariate_vid_and_coeffs(g) else { continue };
+        let g_deg = gc.len().saturating_sub(1);
+        if g_vid != t_vid || g_deg == 0 || g_deg > t_deg {
+            continue;
+        }
+        let lead_g = gc[g_deg].clone();
+        if lead_g.is_zero() {
+            continue;
+        }
+        rem = univariate_vid_and_coeffs(target)?.1;
+        let mut quot = vec![BigRat::zero(); t_deg - g_deg + 1];
+        for k in (g_deg..=t_deg).rev() {
+            if rem[k].is_zero() {
+                continue;
+            }
+            let Ok(q_c) = rem[k].clone() / lead_g.clone() else { break };
+            quot[k - g_deg] = q_c.clone();
+            for j in 0..=g_deg {
+                rem[k - g_deg + j] = rem[k - g_deg + j].clone() - q_c.clone() * gc[j].clone();
+            }
+        }
+        if rem.iter().all(|c| c.is_zero()) {
+            let mut q_poly = Poly::zero();
+            for (d, c) in quot.into_iter().enumerate() {
+                if !c.is_zero() {
+                    let mon = if d == 0 { Monomial::one() } else { Monomial::canonical(vec![(t_vid, d as u16)]) };
+                    q_poly.add_term(mon, c);
+                }
+            }
+            let mut cofs = vec![Poly::zero(); eq_polys.len()];
+            cofs[g_idx] = q_poly;
+            let cert = axon_proof_kernel::PolyCofactorCert {
+                target: target.clone(),
+                generators: eq_polys.to_vec(),
+                cofactors: cofs,
+                mod_p: None,
+            };
+            let receipt = axon_proof_kernel::check_poly_cofactor(&cert);
+            if receipt.valid {
+                return Some(NumberProofResult {
+                    proved: true,
+                    method: "T12:FieldSimp+O4:UnivariatePolyDivC3".into(),
+                    steps_checked: t_deg - g_deg + 1,
+                    witness: Some(format!("deg={t_deg}_div_by_deg={g_deg}_c3_verified")),
+                    receipt: Some(receipt),
+                });
+            }
+        }
+    }
+    None
 }
 
 /// If `p` is strictly linear in some variable `vid` with a non-zero CONSTANT coefficient `c`,

@@ -372,10 +372,31 @@ pub fn prove_sos_or_farkas(target: &Poly, hyps: &[Poly]) -> SosProofResult {
                 }
             }
         }
+        // For degree>=3 targets with <=5 linear hypotheses, also add triple products `h_i * h_j * h_k >= 0`
+        // (e.g. `(-b)*(a+b)^2` and `(-b)^2*(a+b)` in `|a+b|/(1+|a+b|) <= |a|/(1+|a|) + |b|/(1+|b|)`!).
+        let target_deg = poly_max_degree(target);
+        if target_deg >= 3 && hyps.len() <= 5 {
+            'triples: for i in 0..hyps.len() {
+                let di = poly_max_degree(&hyps[i]);
+                if di == 0 || di > 2 { continue; }
+                for j in i..hyps.len() {
+                    let dj = poly_max_degree(&hyps[j]);
+                    if dj == 0 || di + dj >= target_deg { continue; }
+                    let pij = hyps[i].mul(&hyps[j]);
+                    for k in j..hyps.len() {
+                        let dk = poly_max_degree(&hyps[k]);
+                        if dk == 0 || di + dj + dk > target_deg.min(4) { continue; }
+                        aug_hyps.push(pij.mul(&hyps[k]));
+                        if aug_hyps.len() >= 64 {
+                            break 'triples;
+                        }
+                    }
+                }
+            }
+        }
         // For degree>=3 convex/contraction/induction targets (e.g. Bernoulli `n*x^2`, DeltaNet `u*(2-u)*s^2`,
         // Flow-Matching `t*(1-t)*(x0-x1)^2`), augment with Putinar square-multiplied terms `h * q^2`
         // (for both single hypotheses `h_i` and products `h_i * h_j`) where `q` is a single var or var diff!
-        let target_deg = poly_max_degree(target);
         if target_deg >= 3 && aug_hyps.len() <= 48 {
             let mut tvars: Vec<u16> = Vec::new();
             for m in target.terms.keys() {

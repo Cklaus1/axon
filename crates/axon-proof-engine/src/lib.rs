@@ -1253,6 +1253,95 @@ mod tests {
     }
 
     #[test]
+    fn wave17_lin_factor_ratpow_logsum_abs3() {
+        let mut sess = ProofSession::new(build_core_mathdb());
+        let fb = FalsifyBudget::default();
+
+        // 1. O6c -> O6l Linear elimination into cubic factoring: MiniF2F `amc12b_2002_p7`
+        let amc02 = Conjecture {
+            name: "amc12b_2002_p7".into(),
+            domain: "frontier_math".into(),
+            vars: vec![
+                ("a".into(), VarDomain::Nat),
+                ("b".into(), VarDomain::Nat),
+                ("c".into(), VarDomain::Nat),
+            ],
+            hypotheses: vec![
+                parse_pred("0 < a").unwrap(),
+                parse_pred("0 < b").unwrap(),
+                parse_pred("0 < c").unwrap(),
+                parse_pred("b == a + 1").unwrap(),
+                parse_pred("c == b + 1").unwrap(),
+                parse_pred("a * b * c == 8 * (a + b + c)").unwrap(),
+            ],
+            goal: parse_pred("a ^ 2 + (b ^ 2 + c ^ 2) == 77").unwrap(),
+            description: "MiniF2F amc12b_2002_p7".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&amc02, &fb).verdict, SearchVerdict::Proved);
+
+        // 2. Rational exponent `r^(1/3) -> t` + exact univariate C3 poly division: MiniF2F `algebra_cubrtrp1oncubrtreq3_rcubp1onrcubeq5778`
+        let cubrt = Conjecture {
+            name: "algebra_cubrtrp1oncubrtreq3_rcubp1onrcubeq5778".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("r".into(), VarDomain::Real)],
+            hypotheses: vec![
+                parse_pred("0 < r").unwrap(),
+                parse_pred("r ^ (1 / 3) + 1 / (r ^ (1 / 3)) == 3").unwrap(),
+            ],
+            goal: parse_pred("r ^ 3 + 1 / (r ^ 3) == 5778").unwrap(),
+            description: "MiniF2F algebra_cubrtrp1oncubrtreq3_rcubp1onrcubeq5778".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&cubrt, &fb).verdict, SearchVerdict::Proved);
+
+        // Adversarial false check on cubrt: 5779 is FALSE -> MUST NOT prove!
+        let cubrt_bad = Conjecture {
+            name: "cubrt_false".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("r".into(), VarDomain::Real)],
+            hypotheses: vec![
+                parse_pred("0 < r").unwrap(),
+                parse_pred("r ^ (1 / 3) + 1 / (r ^ (1 / 3)) == 3").unwrap(),
+            ],
+            goal: parse_pred("r ^ 3 + 1 / (r ^ 3) == 5779").unwrap(),
+            description: "false cubrt value".into(),
+        };
+        assert_ne!(sess.prove_conjecture(&cubrt_bad, &fb).verdict, SearchVerdict::Proved);
+
+        // 3. O6i SumRange log-ratio expansion: MiniF2F `amc12a_2021_p14`
+        let amc14 = Conjecture {
+            name: "amc12a_2021_p14".into(),
+            domain: "frontier_math".into(),
+            vars: vec![],
+            hypotheses: vec![],
+            goal: parse_pred("sum_range(k, 1, 20, ln(3 ^ (k ^ 2)) / ln(5 ^ k)) * sum_range(k, 1, 100, ln(25 ^ k) / ln(9 ^ k)) == 21000").unwrap(),
+            description: "MiniF2F amc12a_2021_p14".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&amc14, &fb).verdict, SearchVerdict::Proved);
+
+        // 4. Depth-3 `abs` splitting: MiniF2F `algebra_absxm1pabsxpabsxp1eqxp2_0leqxleq1`
+        let abs3_eq = Conjecture {
+            name: "algebra_absxm1pabsxpabsxp1eqxp2_0leqxleq1".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("x".into(), VarDomain::Real)],
+            hypotheses: vec![parse_pred("abs(x - 1) + abs(x) + abs(x + 1) == x + 2").unwrap()],
+            goal: parse_pred("0 <= x && x <= 1").unwrap(),
+            description: "MiniF2F algebra_absxm1pabsxpabsxp1eqxp2_0leqxleq1".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&abs3_eq, &fb).verdict, SearchVerdict::Proved);
+
+        // 5. Depth-3 `abs` splitting + C2 `den >= 1`: MiniF2F `algebra_absapbon1pabsapbleqsumabsaon1pabsa`
+        let abs3_ineq = Conjecture {
+            name: "algebra_absapbon1pabsapbleqsumabsaon1pabsa".into(),
+            domain: "frontier_math".into(),
+            vars: vec![("a".into(), VarDomain::Real), ("b".into(), VarDomain::Real)],
+            hypotheses: vec![],
+            goal: parse_pred("abs(a + b) / (1 + abs(a + b)) <= abs(a) / (1 + abs(a)) + abs(b) / (1 + abs(b))").unwrap(),
+            description: "MiniF2F algebra_absapbon1pabsapbleqsumabsaon1pabsa".into(),
+        };
+        assert_eq!(sess.prove_conjecture(&abs3_ineq, &fb).verdict, SearchVerdict::Proved);
+    }
+
+    #[test]
     fn persistent_goal_state_o1_fork_and_egraph_simp() {
         let mut sess = ProofSession::new(build_core_mathdb());
         let g = Conjecture {

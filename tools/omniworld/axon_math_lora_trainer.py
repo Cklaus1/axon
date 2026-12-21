@@ -343,12 +343,33 @@ def run_math_lora_pipeline(
     min_free_vram_gb: float = 24.0,
     allow_blackout: bool = False,
     max_steps: int = 32,
+    min_interval_hours: float = 20.0,
     vram_probe_fn: Any = None,
 ) -> dict[str, Any]:
-    """Build datasets, check GPU-0 VRAM & blackout guardrails, optionally train QLoRA, and gate promotion."""
+    """Build datasets, check GPU-0 VRAM, blackout, & cooldown guardrails, optionally train QLoRA, and gate promotion."""
     t0 = time.monotonic()
     _guard_not_frozen(receipt_path)
     effective_min_vram_gb = min(min_free_vram_gb, 18.0) if low_vram else min_free_vram_gb
+
+    # Preserve previous `last_trained_utc` so opportunistic 2h polling sleeps for `min_interval_hours` once trained!
+    prev_last_trained_utc: str | None = None
+    if receipt_path.exists():
+        try:
+            prev_rec = json.loads(receipt_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(prev_rec, dict) and isinstance(prev_rec.get("last_trained_utc"), str):
+                prev_last_trained_utc = prev_rec["last_trained_utc"]
+        except Exception:
+            prev_last_trained_utc = None
+
+    recently_trained = False
+    if train and prev_last_trained_utc and min_interval_hours > 0:
+        try:
+            prev_dt = datetime.strptime(prev_last_trained_utc, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            elapsed_h = (datetime.now(timezone.utc) - prev_dt).total_seconds() / 3600.0
+            if 0.0 <= elapsed_h < min_interval_hours:
+                recently_trained = True
+        except ValueError:
+            pass
 
     ds_stats = build_math_lora_datasets(
         sft_src=sft_src,
@@ -367,10 +388,14 @@ def run_math_lora_pipeline(
     status = "DATASET_READY_DRY_RUN"
     promoted = False
     train_metrics: dict[str, Any] = {}
+    last_trained_utc = prev_last_trained_utc
     reason = "Dataset built cleanly (dry-run mode; pass --train to run GPU-0 QLoRA)."
 
     if train:
-        if in_blackout and not allow_blackout:
+        if recently_trained:
+            status = "COOLDOWN_RECENTLY_TRAINED"
+            reason = f"Already trained at {prev_last_trained_utc} (< {min_interval_hours}h cooldown); dataset refreshed only."
+        elif in_blackout and not allow_blackout:
             status = "DEFERRED_EVO_BLACKOUT"
             reason = "Deferred during 07:00Z-10:00Z evo blackout window."
         elif free_mib is None or free_gb < effective_min_vram_gb:
@@ -448,12 +473,14 @@ def run_math_lora_pipeline(
                     model.save_peft_adapter(cere_mirror_dir)
                     status = "TRAINED_AND_PROMOTED"
                     promoted = True
+                    last_trained_utc = _now_utc()
                     reason = (
                         f"Promoted GPU-0 Math LoRA: dpo_acc {pref_before['dpo_pref_acc']:.3f} -> "
                         f"{pref_after['dpo_pref_acc']:.3f}, held_out={train_metrics['held_out_after']}, wrong_acc=0."
                     )
                 else:
                     status = "TRAINED_REJECTED_GATE"
+                    last_trained_utc = _now_utc()
                     reason = "Post-train preference/held-out gate did not improve; adapter discarded."
                 del model
                 torch.cuda.empty_cache()
@@ -473,6 +500,8 @@ def run_math_lora_pipeline(
         "evo_blackout_utc": in_blackout,
         "status": status,
         "promoted": promoted,
+        "last_trained_utc": last_trained_utc,
+        "min_interval_hours": min_interval_hours,
         "reason": reason,
         "dataset": ds_stats,
         "ab_lift": ab_lift,
@@ -619,6 +648,30 @@ def self_test() -> int:
         )
         assert rep_lv["low_vram"] is True and rep_lv["min_free_vram_gb"] == 18.0
         assert rep_lv["status"] == "DEFERRED_INSUFFICIENT_DATA", rep_lv
+
+        # Verify opportunistic 2h polling honors `min_interval_hours` cooldown once trained!
+        cd_receipt = root / "receipt_cd.json"
+        cd_receipt.write_text(json.dumps({"last_trained_utc": _now_utc()}), encoding="utf-8")
+        rep_cd = run_math_lora_pipeline(
+            sft_src=sft_src,
+            neg_src=neg_src,
+            prm_src=prm_src,
+            xdom_src=xdom_src,
+            neural_cache_path=cache_p,
+            sft_out=root / "sft_out3.jsonl",
+            dpo_out=root / "dpo_out3.jsonl",
+            adapter_dir=root / "adapter3",
+            cere_mirror_dir=root / "mirror3",
+            receipt_path=cd_receipt,
+            trace_path=trace_p,
+            rollout_path=rollout_p,
+            train=True,
+            low_vram=True,
+            min_interval_hours=20.0,
+            allow_blackout=True,
+            vram_probe_fn=lambda: 32768,
+        )
+        assert rep_cd["status"] == "COOLDOWN_RECENTLY_TRAINED", rep_cd
         assert (root / "sft_out.jsonl").exists() and (root / "dpo_out.jsonl").exists()
         assert (root / "receipt.json").exists()
         print(json.dumps({"self_test": "PASS", "receipt": rep}, indent=2))
@@ -634,6 +687,7 @@ def main() -> int:
     ap.add_argument("--min-free-vram-gb", type=float, default=24.0)
     ap.add_argument("--allow-blackout", action="store_true")
     ap.add_argument("--max-steps", type=int, default=32)
+    ap.add_argument("--min-interval-hours", type=float, default=20.0)
     args = ap.parse_args()
     if args.self_test:
         return self_test()
@@ -643,6 +697,7 @@ def main() -> int:
         min_free_vram_gb=args.min_free_vram_gb,
         allow_blackout=args.allow_blackout,
         max_steps=args.max_steps,
+        min_interval_hours=args.min_interval_hours,
     )
     print(json.dumps(rep, indent=2))
     return 0

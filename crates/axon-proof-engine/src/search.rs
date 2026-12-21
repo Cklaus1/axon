@@ -297,9 +297,9 @@ impl ProofSession {
                     first_failed_persp = Some((sg_idx, persp.label().to_string()));
                 }
             }
-            // Piecewise `abs(u)` case split (`u >= 0` and `u <= 0`) when direct perspectives didn't close!
+            // Piecewise `abs(u)` case split (`u >= 0` and `u <= 0`) up to depth 3 when direct perspectives didn't close!
             if !solved {
-                if let Some((script_abs, detail_abs, rcpt_abs)) = try_prove_by_abs_split(sg, &perspectives, 2) {
+                if let Some((script_abs, detail_abs, rcpt_abs)) = try_prove_by_abs_split(sg, &perspectives, 3) {
                     scripts.push(script_abs);
                     methods.push(format!("[MPS:AbsCaseSplit] {detail_abs}"));
                     winning_persp = Some(SearchPerspective::InequalitySos);
