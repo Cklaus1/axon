@@ -1655,7 +1655,8 @@ def eval_operator_gen_domain(
                 pred, h_sr = model(x, return_hidden=True)
             else:
                 pred = model(x)
-            loss = F.binary_cross_entropy_with_logits(pred, y_spk)
+            pos_weight = ((1.0 - y_spk).sum() / y_spk.sum().clamp(min=1.0)).clamp(1.0, 8.0)
+            loss = F.binary_cross_entropy_with_logits(pred, y_spk, pos_weight=pos_weight)
 
         elif domain == "virtual_cell":
             x, x_base, y_post = _make_virtual_cell_batch(batch_size, seq_tokens, gen_tr, device)
@@ -1783,7 +1784,10 @@ def eval_operator_gen_domain(
             precision = tp / max(1.0, tp + fp)
             recall = tp / max(1.0, tp + fn)
             spk_f1 = 2.0 * precision * recall / max(1e-8, precision + recall)
-            qual = spk_f1 * 5.0 + spk_acc * 2.5 + 2.5 * graft["graft_gain"]
+            if spk_f1 < 0.05:
+                qual = spk_f1 * 5.0
+            else:
+                qual = spk_f1 * 5.0 + spk_acc * 2.5 + 2.5 * graft["graft_gain"]
             capability = spk_f1
             primary_str = f"f1={spk_f1:.3f} acc={spk_acc:.3f} grft={graft['graft_gain']:.2f}"
             extra = {"spk_f1": round(spk_f1, 4), "spk_acc": round(spk_acc, 4)}
