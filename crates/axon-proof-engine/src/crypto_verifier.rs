@@ -1446,3 +1446,87 @@ pub fn certify_metal_kernel_suite(db: &MathDb) -> MetalKernelCertReceipt {
         wall_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
     }
 }
+
+/// Lipmaa–Moriai exact modular-addition differential (`xdp+`) validity & weight over 32-bit ChaCha20 words.
+/// Returns `Some(weight)` if `xdp+(alpha, beta -> gamma) = 2^(-weight) > 0`, else `None` (impossible!).
+pub fn chacha32_xdp_plus_weight(alpha: u32, beta: u32, gamma: u32) -> Option<u32> {
+    let eq = |a: u32, b: u32, c: u32| -> u32 { (!a ^ b) & (!a ^ c) };
+    if ((alpha ^ beta ^ gamma) & 1) != 0 {
+        return None;
+    }
+    let eq_shift = eq(alpha << 1, beta << 1, gamma << 1);
+    let check = eq_shift & (alpha ^ beta ^ gamma ^ (alpha << 1));
+    if check != 0 {
+        return None;
+    }
+    let neq_mask = !eq(alpha, beta, gamma) & 0x7FFF_FFFF;
+    Some(neq_mask.count_ones())
+}
+
+/// Verify one ChaCha20 ARX quarter-round differential transition `(a,b,c,d) -> (a',b',c',d')`
+/// with explicit intermediate addition output differences `(a1, c1, a2, c2)` via exact Lipmaa–Moriai `xdp+`:
+///   1. `a1 = a + b;  d1 = rol16(d ^ a1)`
+///   2. `c1 = c + d1; b1 = rol12(b ^ c1)`
+///   3. `a2 = a1 + b1; d2 = rol8(d1 ^ a2)`
+///   4. `c2 = c1 + d2; b2 = rol7(b1 ^ c2)`
+/// Returns `Some(total_weight)` iff ALL 4 ARX additions are differentially valid AND output matches!
+pub fn verify_chacha20_quarter_round_diff(
+    in_diff: [u32; 4],
+    mid_adds: [u32; 4],
+    out_diff: [u32; 4],
+) -> Option<u32> {
+    let [a, b, c, d] = in_diff;
+    let [a1, c1, a2, c2] = mid_adds;
+    let w1 = chacha32_xdp_plus_weight(a, b, a1)?;
+    let d1 = (d ^ a1).rotate_left(16);
+    let w2 = chacha32_xdp_plus_weight(c, d1, c1)?;
+    let b1 = (b ^ c1).rotate_left(12);
+    let w3 = chacha32_xdp_plus_weight(a1, b1, a2)?;
+    let d2 = (d1 ^ a2).rotate_left(8);
+    let w4 = chacha32_xdp_plus_weight(c1, d2, c2)?;
+    let b2 = (b1 ^ c2).rotate_left(7);
+    if [a2, b2, c2, d2] != out_diff {
+        return None;
+    }
+    Some(w1 + w2 + w3 + w4)
+}
+
+/// Exact PRESENT-80 4-bit S-box DDT auditor (ISO/IEC 29192-2):
+/// Returns `(max_nonzero_ddt, min_diff_branch_number, impossible_nonzero_pairs)`.
+pub fn audit_present80_sbox_ddt() -> (u32, u32, usize) {
+    const SBOX: [u8; 16] = [
+        0xC, 0x5, 0x6, 0xB, 0x9, 0x0, 0xA, 0xD,
+        0x3, 0xE, 0xF, 0x8, 0x4, 0x7, 0x1, 0x2,
+    ];
+    let mut max_ddt = 0u32;
+    let mut min_branch = 8u32;
+    let mut impossible = 0usize;
+    for dx in 1u8..16 {
+        let mut counts = [0u32; 16];
+        for x in 0u8..16 {
+            let dy = SBOX[x as usize] ^ SBOX[(x ^ dx) as usize];
+            counts[dy as usize] += 1;
+        }
+        for dy in 1u8..16 {
+            let c = counts[dy as usize];
+            if c == 0 {
+                impossible += 1;
+            } else {
+                if c > max_ddt {
+                    max_ddt = c;
+                }
+                let bn = dx.count_ones() + dy.count_ones();
+                if bn < min_branch {
+                    min_branch = bn;
+                }
+            }
+        }
+    }
+    (max_ddt, min_branch, impossible)
+}
+
+/// Certify PRESENT-80 4-round active-S-box lower bound (`W=4` nibble columns, `B=3`, `min_active >= 6`)
+/// via Layer-0 `C1` LRAT UNSAT at 5 + tight witness at 6!
+pub fn certify_present80_4round_bound() -> MultiRoundTrailBound {
+    certify_multiround_trail_bound("crypto.present80.4round_col_sbox_bound", 4, 4, 3, 6, 40_000)
+}

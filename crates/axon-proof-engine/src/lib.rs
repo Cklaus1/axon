@@ -28,12 +28,13 @@ pub use extract::{
 };
 pub use crypto_verifier::{
     audit_hnp_biased_nonce_lll, audit_multi_round_trails, audit_pqc_ntt_metal_verification,
-    audit_r1cs_json_circuit, audit_zk_r1cs_circuits, certify_metal_kernel_suite,
-    certify_multiround_trail_bound, encode_multiround_active_sboxes, run_wave7_crypto_suite,
-    simon16_and_diff_weight, speck16_xdp_plus_weight, verify_simon32_differential_trail,
-    verify_speck32_differential_trail, HnpLatticeAudit, MetalKernelCertReceipt,
-    MultiRoundTrailBound, PqcMetalNttAudit, R1csExternalAudit, SpeckTrailCheck, Wave7CryptoReceipt,
-    ZkCircuitAudit,
+    audit_present80_sbox_ddt, audit_r1cs_json_circuit, audit_zk_r1cs_circuits,
+    certify_metal_kernel_suite, certify_multiround_trail_bound, certify_present80_4round_bound,
+    chacha32_xdp_plus_weight, encode_multiround_active_sboxes, run_wave7_crypto_suite,
+    simon16_and_diff_weight, speck16_xdp_plus_weight, verify_chacha20_quarter_round_diff,
+    verify_simon32_differential_trail, verify_speck32_differential_trail, HnpLatticeAudit,
+    MetalKernelCertReceipt, MultiRoundTrailBound, PqcMetalNttAudit, R1csExternalAudit,
+    SpeckTrailCheck, Wave7CryptoReceipt, ZkCircuitAudit,
 };
 pub use frontier_hunter::{
     audit_rsa_fermat_close_primes, audit_rsa_wiener_weakness, audit_sbox5_uniformity,
@@ -1107,6 +1108,65 @@ mod tests {
             description: "false floor sum bound".into(),
         };
         assert_ne!(sess.prove_conjecture(&aime91_bad, &fb).verdict, SearchVerdict::Proved);
+    }
+
+    #[test]
+    fn wave15b_crypto_present_chacha_circom() {
+        // 1. PRESENT-80 exact 4-bit S-box DDT + branch number + 4-round C1 LRAT bound!
+        let (max_ddt, min_bn, imp_cnt) = audit_present80_sbox_ddt();
+        assert_eq!(max_ddt, 4);
+        assert_eq!(min_bn, 3);
+        assert!(imp_cnt > 100);
+        let p_bound = certify_present80_4round_bound();
+        assert!(p_bound.lower_bound_lrat_verified && p_bound.tight_witness_found);
+        assert_eq!(p_bound.tight_witness_active_count, 6);
+
+        // 2. ChaCha20 32-bit ARX quarter-round exact differential verification (valid vs impossible)!
+        // Input MSB difference `d = 0x8000_0000` (zero carry into bit 32 -> weight 0 on MSB!)
+        let in_d = [0u32, 0, 0, 0x8000_0000];
+        let d1 = 0x8000_0000u32.rotate_left(16); // 0x0000_8000
+        let c1 = d1; // 0 + d1 -> d1 (weight 1: bit 15)
+        let b1 = c1.rotate_left(12); // 0x0800_0000
+        let a2 = b1; // 0 + b1 -> b1 (weight 1: bit 27)
+        let d2 = (d1 ^ a2).rotate_left(8); // 0x0080_0008 -> rot8
+        let c2 = c1 ^ d2; // linear diff choice
+        let b2 = (b1 ^ c2).rotate_left(7);
+        let qr_w = verify_chacha20_quarter_round_diff(in_d, [0, c1, a2, c2], [a2, b2, c2, d2]);
+        assert!(qr_w.is_some(), "expected valid ChaCha20 QR differential trail");
+        // Impossible LSB parity violation in `a + b -> a1`: (0 ^ 0 ^ 1) != 0 -> MUST return None!
+        assert!(verify_chacha20_quarter_round_diff(in_d, [1, c1, a2, c2], [a2, b2, c2, d2]).is_none());
+
+        // 3. Circom-format Semaphore nullifier R1CS soundness (`nullifier == sk * ext_nullifier`, Layer-0 C3)!
+        let sem_sound = r#"{
+            "name": "circom_semaphore_nullifier_sound",
+            "prime": 17,
+            "n_wires": 4,
+            "pub_in_wires": [1, 2],
+            "pub_out_wires": [3],
+            "constraints": [
+                {"a": [[1, 1]], "b": [[2, 1]], "c": [[3, 1]]}
+            ]
+        }"#;
+        let a_sem = audit_r1cs_json_circuit(sem_sound).unwrap();
+        assert_eq!(a_sem.status, "SOUND_C3_DETERMINISTIC");
+        assert!(a_sem.layer0_verified);
+
+        // 4. Under-constrained EdDSA twisted-Edwards sign-bit R1CS (`y^2 == x^2 + 1`, missing `y` sign constraint -> forging collision!)
+        let eddsa_bug = r#"{
+            "name": "circom_eddsa_missing_sign_constraint",
+            "prime": 5,
+            "n_wires": 4,
+            "pub_in_wires": [1],
+            "pub_out_wires": [2],
+            "constraints": [
+                {"a": [[1, 1]], "b": [[1, 1]], "c": [[3, 1]]},
+                {"a": [[2, 1]], "b": [[2, 1]], "c": [[3, 1], [0, 1]]}
+            ]
+        }"#;
+        let a_ed = audit_r1cs_json_circuit(eddsa_bug).unwrap();
+        assert_eq!(a_ed.status, "UNDERCONSTRAINED_COLLISION_FOUND");
+        assert!(a_ed.layer0_verified);
+        assert!(a_ed.witness_1.is_some() && a_ed.witness_2.is_some());
     }
 
     #[test]

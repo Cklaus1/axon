@@ -339,6 +339,7 @@ def run_math_lora_pipeline(
     trace_path: Path = DEFAULT_NEURAL_TRACE,
     rollout_path: Path = DEFAULT_DREAMER_ROLLOUTS,
     train: bool = False,
+    low_vram: bool = False,
     min_free_vram_gb: float = 24.0,
     allow_blackout: bool = False,
     max_steps: int = 32,
@@ -347,6 +348,7 @@ def run_math_lora_pipeline(
     """Build datasets, check GPU-0 VRAM & blackout guardrails, optionally train QLoRA, and gate promotion."""
     t0 = time.monotonic()
     _guard_not_frozen(receipt_path)
+    effective_min_vram_gb = min(min_free_vram_gb, 18.0) if low_vram else min_free_vram_gb
 
     ds_stats = build_math_lora_datasets(
         sft_src=sft_src,
@@ -371,10 +373,10 @@ def run_math_lora_pipeline(
         if in_blackout and not allow_blackout:
             status = "DEFERRED_EVO_BLACKOUT"
             reason = "Deferred during 07:00Z-10:00Z evo blackout window."
-        elif free_mib is None or free_gb < min_free_vram_gb:
+        elif free_mib is None or free_gb < effective_min_vram_gb:
             status = "DEFERRED_VRAM_HEADROOM"
             reason = (
-                f"GPU 0 free VRAM {free_gb} GiB < required {min_free_vram_gb} GiB "
+                f"GPU 0 free VRAM {free_gb} GiB < required {effective_min_vram_gb} GiB "
                 "(protecting live GPU 0 cered/WeightLab; GPU 1 untouched)."
             )
         elif ds_stats["sft_count"] < 16 or ds_stats["dpo_count"] < 16:
@@ -403,21 +405,25 @@ def run_math_lora_pipeline(
                 sft_rows = _iter_jsonl(sft_out)
                 dpo_rows = _iter_jsonl(dpo_out)
                 val_dpo = dpo_rows[:64]
-                train_sft = sft_rows[: min(len(sft_rows), 512)]
+                val_sft = sft_rows[: min(32, max(4, len(sft_rows) // 8))]
+                train_sft = sft_rows[len(val_sft) : len(val_sft) + 512] or sft_rows[:512]
 
                 tok = Qwen4Tokenizer(CEREPACK_DIR)
                 geom = Qwen4Geom.from_cerepack(CEREPACK_DIR)
-                model = Qwen4BackboneQLoRA(geom, CEREPACK_DIR, device=device, rank=8, alpha=16)
+                lora_rank = 4 if low_vram else 8
+                lora_alpha = 8 if low_vram else 16
+                model = Qwen4BackboneQLoRA(geom, CEREPACK_DIR, device=device, rank=lora_rank, alpha=lora_alpha)
 
                 pref_before = evaluate_dpo_preference(model, tok, val_dpo, device, max_eval=48)
                 sft_res = run_qlora_sft(
                     model,
                     tok,
                     train_sft,
-                    device=device,
+                    val_sft,
                     steps=max_steps,
+                    batch_size=1 if low_vram else 2,
+                    max_len=160 if low_vram else 192,
                     lr=1e-4,
-                    max_len=256,
                 )
                 pref_after = evaluate_dpo_preference(model, tok, val_dpo, device, max_eval=48)
                 held_after = axon_math_eval_bench.run_held_out_eval()
@@ -461,8 +467,9 @@ def run_math_lora_pipeline(
         "ts_et": _now_et(),
         "ts_utc": _now_utc(),
         "device_policy": "cuda:0_only_never_gpu1",
+        "low_vram": low_vram,
         "gpu0_free_gb": free_gb,
-        "min_free_vram_gb": min_free_vram_gb,
+        "min_free_vram_gb": effective_min_vram_gb,
         "evo_blackout_utc": in_blackout,
         "status": status,
         "promoted": promoted,
@@ -590,6 +597,28 @@ def self_test() -> int:
         assert rep["dataset"]["dpo_count"] == 2, rep
         assert rep["ab_lift"]["neural_proposer"]["lift_delta"] == 0.5, rep["ab_lift"]
         assert rep["ab_lift"]["math_dreamer"]["lift_delta"] == 1.0, rep["ab_lift"]
+
+        # Verify low_vram mode lowers threshold to 18.0 GiB safely and still enforces insufficient-data/VRAM guards!
+        rep_lv = run_math_lora_pipeline(
+            sft_src=sft_src,
+            neg_src=neg_src,
+            prm_src=prm_src,
+            xdom_src=xdom_src,
+            neural_cache_path=cache_p,
+            sft_out=root / "sft_out2.jsonl",
+            dpo_out=root / "dpo_out2.jsonl",
+            adapter_dir=root / "adapter2",
+            cere_mirror_dir=root / "mirror2",
+            receipt_path=root / "receipt2.json",
+            trace_path=trace_p,
+            rollout_path=rollout_p,
+            train=True,
+            low_vram=True,
+            allow_blackout=True,
+            vram_probe_fn=lambda: 19456,  # 19 GiB >= 18 GiB -> passes VRAM guard, hits data guard cleanly!
+        )
+        assert rep_lv["low_vram"] is True and rep_lv["min_free_vram_gb"] == 18.0
+        assert rep_lv["status"] == "DEFERRED_INSUFFICIENT_DATA", rep_lv
         assert (root / "sft_out.jsonl").exists() and (root / "dpo_out.jsonl").exists()
         assert (root / "receipt.json").exists()
         print(json.dumps({"self_test": "PASS", "receipt": rep}, indent=2))
@@ -601,6 +630,7 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--dry-run", action="store_true", help="Build verified SFT+DPO datasets without training")
     ap.add_argument("--train", action="store_true", help="Run GPU-0 QLoRA training if VRAM headroom >= threshold")
+    ap.add_argument("--low-vram", action="store_true", help="Use rank=4, batch_size=1, max_len=160 (18 GiB headroom)")
     ap.add_argument("--min-free-vram-gb", type=float, default=24.0)
     ap.add_argument("--allow-blackout", action="store_true")
     ap.add_argument("--max-steps", type=int, default=32)
@@ -609,6 +639,7 @@ def main() -> int:
         return self_test()
     rep = run_math_lora_pipeline(
         train=bool(args.train and not args.dry_run),
+        low_vram=bool(args.low_vram),
         min_free_vram_gb=args.min_free_vram_gb,
         allow_blackout=args.allow_blackout,
         max_steps=args.max_steps,
