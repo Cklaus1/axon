@@ -1177,6 +1177,55 @@ def _gpu0_util_pct() -> float | None:
         return None
 
 
+def _muse_edit_plan_preflight(
+    prompt: str,
+    domain: str,
+    repo: str | Path,
+    files: list[str] | None = None,
+    *,
+    url: str = "http://127.0.0.1:18496/v1/chat/completions",
+    model: str = DEFAULT_MUSE_ROUTER_MODEL,
+    timeout_s: float = 12.0,
+) -> tuple[str, float]:
+    """Fast GPU-1 Muse-1.5 5-line edit blueprint pre-flight to eliminate Attempt-1 0-edit stalls."""
+    t0 = time.perf_counter()
+    files_hint = (", ".join(files[:8])) if files else "(infer from prompt)"
+    user_msg = (
+        f"Domain: {domain} | Repo: {Path(repo).name} | Target files: {files_hint}\n"
+        f"Task:\n{prompt[:1800]}\n\n"
+        "Output EXACTLY 5 concise numbered lines (no prose, no markdown fences):\n"
+        "1. Target file(s)\n"
+        "2. Exact symbol/anchor to edit\n"
+        "3. Minimal code change\n"
+        "4. Key edge-case invariant\n"
+        "5. Verification check"
+    )
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": "Emit only a concise 5-line code edit blueprint. Zero prose."},
+            {"role": "user", "content": user_msg},
+        ],
+        "temperature": 0.1,
+        "max_tokens": 512,
+        "reasoning_effort": "low",
+    }
+    try:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            obj = json.loads(resp.read().decode("utf-8"))
+        msg = ((obj.get("choices") or [{}])[0]).get("message") or {}
+        plan = str(msg.get("content") or "").strip()[:900]
+        return plan, round((time.perf_counter() - t0) * 1000.0, 2)
+    except Exception:
+        return "", round((time.perf_counter() - t0) * 1000.0, 2)
+
+
 def compute_attempt1_stall_cut_s(effective_timeout_s: int, gpu0_util_pct: float | None = None) -> int:
     """Compute Attempt-1 0-edit stall cut; tighten to 30s when GPU 0 is saturated (>=95%)."""
     base = min(90, max(45, int(effective_timeout_s) // 3))
@@ -3122,6 +3171,18 @@ def run_micode_first(
     muse_ready = bool(invoke_fn is None and (not muse_graduated) and _is_muse_local_healthy())
     muse_tier15_used = False
     process_prm_stall_cut = False
+    muse_plan_preflight_used = False
+    muse_plan_preflight_ms = 0.0
+    if invoke_fn is None and muse_ready and not muse_graduated and len(prompt) >= 120:
+        _plan, muse_plan_preflight_ms = _muse_edit_plan_preflight(prompt, domain, repo, files)
+        if _plan:
+            attempt_prompt = (
+                "[MUSE-1.5 EDIT BLUEPRINT — execute immediately, do not over-think]:\n"
+                + _plan[:900]
+                + "\n\n"
+                + attempt_prompt
+            )
+            muse_plan_preflight_used = True
 
     # Optional Stage-B K=2..8 Parallel Test-Time Search + Graft/PRM Rank + Top-M Sandbox + Traceback Repair
     k_eff = should_auto_enable_parallel_search(domain, task_class, int(k_candidates), disable_parallel_search=disable_auto_parallel_search)
@@ -3568,6 +3629,8 @@ def run_micode_first(
             "muse_tier15_used": muse_tier15_used,
             "muse_tier15_resolved": muse_tier15_resolved,
             "muse_dpo_harvested": muse_dpo_harvested,
+            "muse_plan_preflight_used": muse_plan_preflight_used,
+            "muse_plan_preflight_ms": muse_plan_preflight_ms,
             "muse_graduated": muse_graduated,
             "process_prm_stall_cut": process_prm_stall_cut,
         }
@@ -3580,6 +3643,8 @@ def run_micode_first(
             "review_verdict": last_review_verdict,
             "sft_written": sft_written,
             "muse_dpo_harvested": muse_dpo_harvested,
+            "muse_plan_preflight_used": muse_plan_preflight_used,
+            "muse_plan_preflight_ms": muse_plan_preflight_ms,
             "receipt_path": str(p["receipts"]),
             "task_class": task_class,
             "effective_timeout_s": effective_timeout_s,
@@ -3669,6 +3734,8 @@ def run_micode_first(
         "parallel_search": parallel_search_telemetry,
         "muse_tier15_used": muse_tier15_used,
         "muse_tier15_resolved": False,
+        "muse_plan_preflight_used": muse_plan_preflight_used,
+        "muse_plan_preflight_ms": muse_plan_preflight_ms,
         "muse_graduated": muse_graduated,
         "process_prm_stall_cut": process_prm_stall_cut,
     }
@@ -3684,6 +3751,8 @@ def run_micode_first(
         "error": last_error[:500],
         "attempt_1_error": attempt_errors[0] if len(attempt_errors) >= 1 else "",
         "attempt_2_error": attempt_errors[1] if len(attempt_errors) >= 2 else "",
+        "muse_plan_preflight_used": muse_plan_preflight_used,
+        "muse_plan_preflight_ms": muse_plan_preflight_ms,
         "task_class": task_class,
         "effective_timeout_s": effective_timeout_s,
         "failfast_saved_s": failfast_saved_s,
@@ -6144,6 +6213,14 @@ class TestMiCodeFirstRunner(unittest.TestCase):
                 ts_et="2026-12-21 02:56:00 EST",
             )
             self.assertFalse(ok2)
+
+    def test_muse_edit_plan_preflight_failsoft_and_format(self) -> None:
+        plan, ms = _muse_edit_plan_preflight(
+            "Fix bug X in module Y", "python_rsi", "/tmp/repo", ["a.py"],
+            url="http://127.0.0.1:1/unreachable", timeout_s=0.3,
+        )
+        self.assertEqual(plan, "")
+        self.assertGreaterEqual(ms, 0.0)
 
 
 def main(argv: list[str] | None = None) -> int:
