@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Axon PIM</title>
+<style>
+:root{--bg:#0b0f17;--glass:rgba(255,255,255,.06);--line:rgba(255,255,255,.14);--text:#e8edf5;--muted:#9aa7bd;--accent:#7cc4ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,sans-serif}
+header,main{max-width:960px;margin:auto;padding:16px}
+.glass{background:var(--glass);border:1px solid var(--line);border-radius:14px;padding:16px;backdrop-filter:blur(10px)}
+nav{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}
+button{background:var(--glass);color:var(--text);border:1px solid var(--line);border-radius:999px;padding:8px 14px;cursor:pointer}
+button[aria-selected="true"]{background:var(--accent);color:#06121f}
+.badge{display:inline-block;border:1px solid var(--accent);border-radius:999px;padding:4px 10px;color:var(--accent);font-size:12px}
+.muted{color:var(--muted)}ul{padding-left:20px}section[hidden]{display:none}
+input,select,textarea{background:#111827;color:var(--text);border:1px solid var(--line);border-radius:8px;padding:8px;width:100%}
+</style></head>
+<body>
+<header><h1>Axon PIM</h1><p class="muted">Unified Mail, Calendar, Contacts &amp; 10-provider 2-way sync</p>
+<span class="badge" title="Provenance: axon.pim 0.1.0 · manifest axon.os.app_manifest/1 · source: public /v1/omnisurface/pim/status">Provenance-on-Hover</span></header>
+<main>
+<nav id="tabs" role="tablist" aria-label="PIM sections"></nav>
+<section class="glass" id="panel-mail" role="tabpanel"><h2>Mail</h2><p class="muted">Inbox via public PIM status endpoint.</p><ul id="mail-list"></ul><button type="button" data-action="axon.pim.compose">Compose</button></section>
+<section class="glass" id="panel-calendar" role="tabpanel" hidden><h2>Calendar</h2><ul id="calendar-list"></ul><button type="button" data-action="axon.pim.schedule">Schedule</button></section>
+<section class="glass" id="panel-contacts" role="tabpanel" hidden><h2>Contacts</h2><ul id="contacts-list"></ul></section>
+<section class="glass" id="panel-providers" role="tabpanel" hidden><h2>Sync Providers</h2><ul id="provider-list"></ul><button type="button" data-action="axon.pim.sync">Sync now</button></section>
+<section class="glass" id="panel-outbox" role="tabpanel" hidden><h2>Outbox</h2><p class="muted">Nothing leaves without explicit human approval.</p><ul id="outbox-list"></ul>
+<label>Approval token <input id="confirm-token" placeholder="CONFIRM_SEND or CONFIRM_SYNC"></label>
+<button type="button" data-action="axon.pim.sync">Approve &amp; send</button></section>
+<section class="glass" id="panel-conflicts" role="tabpanel" hidden><h2>Conflict Resolver</h2><ul id="conflict-list"></ul><p class="muted">Choose local or remote per conflict; resolution requires CONFIRM_RESOLVE.</p>
+<button type="button" data-action="axon.pim.sync">Resolve with CONFIRM_RESOLVE</button></section>
+<p class="muted" id="status-line">Loading status…</p>
+</main>
+<script>
+"use strict";
+const PROVIDERS=["google","microsoft","icloud","jmap","caldav","carddav","imap_smtp","proton_bridge","webcal","local_maildir"];
+const TABS=[["mail","Mail"],["calendar","Calendar"],["contacts","Contacts"],["providers","Sync Providers"],["outbox","Outbox"],["conflicts","Conflict Resolver"]];
+const STATUS_URL="/v1/omnisurface/pim/status", ACTION_URL="/v1/omnisurface/pim/action";
+function el(tag,text){const n=document.createElement(tag); if(text!==undefined) n.textContent=text; return n;}
+function fill(id,items){const u=document.getElementById(id); u.textContent=""; (items||[]).forEach(function(x){u.appendChild(el("li",typeof x==="string"?x:JSON.stringify(x)));});}
+function show(name){TABS.forEach(function(t){document.getElementById("panel-"+t[0]).hidden=t[0]!==name;}); document.querySelectorAll("#tabs button").forEach(function(b){b.setAttribute("aria-selected",String(b.dataset.tab===name));});}
+TABS.forEach(function(t){const b=el("button",t[1]); b.dataset.tab=t[0]; b.setAttribute("role","tab"); b.addEventListener("click",function(){show(t[0]);}); document.getElementById("tabs").appendChild(b);});
+show("mail");
+fill("provider-list",PROVIDERS);
+document.querySelectorAll("[data-action]").forEach(function(b){b.addEventListener("click",function(){
+  const token=document.getElementById("confirm-token").value.trim();
+  fetch(ACTION_URL,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({intent:b.dataset.action,confirm:token||null})})
+    .then(function(r){return r.text();}).then(function(t){document.getElementById("status-line").textContent="Action "+b.dataset.action+": "+t;})
+    .catch(function(e){document.getElementById("status-line").textContent="Action failed: "+e.message;});
+});});
+fetch(STATUS_URL).then(function(r){return r.json();}).then(function(d){
+  document.getElementById("status-line").textContent="Status: "+JSON.stringify(d);
+  fill("mail-list",d.mail||[]); fill("calendar-list",d.calendar||[]); fill("contacts-list",d.contacts||[]);
+  fill("outbox-list",d.outbox||[]); fill("conflict-list",d.conflicts||[]);
+}).catch(function(e){document.getElementById("status-line").textContent="Offline — status unavailable: "+e.message;});
+</script></body></html>
