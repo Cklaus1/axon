@@ -262,6 +262,7 @@ impl AxondState {
             "ledger.get_artifact" => self.rpc_get_artifact(sid, &req.params),
             "ledger.harvest_clean" => self.rpc_harvest_clean(sid, &req.params),
             "session.status" => self.rpc_session_status(sid),
+            "session.checkpoint_verify" => self.rpc_session_checkpoint_verify(sid, &req.params),
             "task.run" => self.rpc_task_run(sid, &req.params),
             "route.decide" => self.rpc_route_decide(sid, &req.params),
             "route.record_outcome" => self.rpc_route_record_outcome(sid, &req.params),
@@ -1746,6 +1747,17 @@ impl AxondState {
             "budget_remaining": sess.budget_remaining,
             "current_gen": self.worlds.current_gen(),
         }))
+    }
+
+    fn rpc_session_checkpoint_verify(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.sessions.authorize(sid, Right::WorldFork)?;
+        let path = params.get("path").and_then(|v| v.as_str()).ok_or("missing path")?;
+        if path.contains("..") { return Err("invalid checkpoint path".into()); }
+        let key_hex = params.get("signing_key_hex").and_then(|v| v.as_str()).ok_or("missing signing_key_hex")?;
+        if key_hex.is_empty() || key_hex.len() % 2 != 0 { return Err("bad hex".into()); }
+        let key_bytes = (0..key_hex.len()).step_by(2).map(|i| u8::from_str_radix(&key_hex[i..i+2], 16).map_err(|_| "bad hex".to_string())).collect::<Result<Vec<u8>, _>>()?;
+        let cp = crate::merkle_sync::load_and_verify_checkpoint(std::path::Path::new(path), &key_bytes)?;
+        Ok(serde_json::json!({ "verified": true, "checkpoint_id": cp.checkpoint_id, "world_gen": cp.world_gen, "schema": cp.schema, "merkle_sha256": cp.merkle_sha256 }))
     }
 
     pub(crate) fn require_active_session(&self, sid: &str) -> Result<&crate::promote::SessionRecord, String> {

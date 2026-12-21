@@ -46,6 +46,7 @@ pub mod mc_server;
 pub mod oobe_rbac;
 pub mod memfd_ipc;
 pub mod memory_fabric;
+pub mod merkle_sync;
 pub mod microvm_pool;
 pub mod mission_control;
 pub mod microvm_task;
