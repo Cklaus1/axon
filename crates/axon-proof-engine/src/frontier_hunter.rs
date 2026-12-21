@@ -10,7 +10,7 @@
 //!   - Every defensive cryptanalysis parameter-weakness finding carries an exact algebraic witness.
 
 use crate::ast_math::{parse_pred, Conjecture, VarDomain};
-use crate::domains::{score_interestingness, statement_sha256, DiscoveryRecord};
+use crate::domains::{grade_impact_tier, score_interestingness, statement_sha256, DiscoveryRecord};
 use crate::oracle_falsify::FalsifyBudget;
 use crate::oracle_sat::{
     encode_sbox4_differential, encode_sbox5_differential, solve_cnf_certified, SatOutcome,
@@ -1066,6 +1066,7 @@ pub fn run_frontier_hunter_suite(db: &MathDb, cycle_seed: u64) -> FrontierHuntRe
             let stmt = conj.goal.format_lean();
             let stmt_hash = statement_sha256(&stmt);
             let interest = score_interestingness("THEOREM_PROVED", &conj.domain, &stmt, &rep.method, rep.non_trivial);
+            let grade = grade_impact_tier(&conj.name, "THEOREM_PROVED", &conj.domain, &stmt, &rep.method, rep.non_trivial, true);
             discoveries.push(DiscoveryRecord {
                 id: conj.name,
                 domain: conj.domain,
@@ -1073,6 +1074,8 @@ pub fn run_frontier_hunter_suite(db: &MathDb, cycle_seed: u64) -> FrontierHuntRe
                 statement: stmt,
                 statement_sha256: stmt_hash,
                 interestingness_score: interest,
+                impact_tier: grade.tier,
+                impact_score: grade.score,
                 method: rep.method,
                 layer0_verified: true,
                 non_trivial: rep.non_trivial,
@@ -1205,6 +1208,8 @@ pub fn run_frontier_hunter_suite(db: &MathDb, cycle_seed: u64) -> FrontierHuntRe
                 "SHARP c* = {}/{}: {} [tight: c*+1/{} disproved]",
                 ex.sharp_constant_num, ex.sharp_constant_den, ex.sharp_statement, ex.sharp_constant_den
             );
+            let ext_method = "FrontierHunter:ExtremalBinarySearch(C2_SOS + O1_Tightness)";
+            let grade = grade_impact_tier(&ex.family_name, "THEOREM_PROVED", &ex.domain, &stmt, ext_method, true, true);
             discoveries.push(DiscoveryRecord {
                 id: ex.family_name.clone(),
                 domain: ex.domain.clone(),
@@ -1212,7 +1217,9 @@ pub fn run_frontier_hunter_suite(db: &MathDb, cycle_seed: u64) -> FrontierHuntRe
                 statement: stmt.clone(),
                 statement_sha256: statement_sha256(&stmt),
                 interestingness_score: 0.95,
-                method: "FrontierHunter:ExtremalBinarySearch(C2_SOS + O1_Tightness)".into(),
+                impact_tier: grade.tier,
+                impact_score: grade.score,
+                method: ext_method.into(),
                 layer0_verified: true,
                 non_trivial: true,
                 cert_digest: ex.cert_digest.clone(),
@@ -1270,6 +1277,8 @@ pub fn run_frontier_hunter_suite(db: &MathDb, cycle_seed: u64) -> FrontierHuntRe
             schur_wit
         );
         *domain_counts.entry("frontier_math".into()).or_insert(0) += 1;
+        let schur_method = "O3:SAT_Schur -> Layer0 C1:LRAT + TightWitness";
+        let schur_grade = grade_impact_tier("frontier.ramsey_schur.s2_equals_4", "THEOREM_PROVED", "frontier_math", &stmt, schur_method, true, true);
         discoveries.push(DiscoveryRecord {
             id: "frontier.ramsey_schur.s2_equals_4".into(),
             domain: "frontier_math".into(),
@@ -1277,7 +1286,9 @@ pub fn run_frontier_hunter_suite(db: &MathDb, cycle_seed: u64) -> FrontierHuntRe
             statement: stmt.clone(),
             statement_sha256: statement_sha256(&stmt),
             interestingness_score: 0.95,
-            method: "O3:SAT_Schur -> Layer0 C1:LRAT + TightWitness".into(),
+            impact_tier: schur_grade.tier,
+            impact_score: schur_grade.score,
+            method: schur_method.into(),
             layer0_verified: true,
             non_trivial: true,
             cert_digest: dig,
@@ -1294,14 +1305,18 @@ pub fn run_frontier_hunter_suite(db: &MathDb, cycle_seed: u64) -> FrontierHuntRe
         if gd.edge_diffs_verified {
             graceful_trees_verified += 1;
             let stmt = format!("GracefulTree({}, n={}): labeling={:?}", gd.tree_name, gd.num_vertices, gd.labeling);
+            let g_method = "O3:SAT_GracefulTree -> ExactBijectionVerifier";
+            let g_grade = grade_impact_tier(&gd.tree_name, "THEOREM_PROVED", "frontier_math", &stmt, g_method, true, true);
             discoveries.push(DiscoveryRecord {
                 id: gd.tree_name.clone(),
                 domain: "frontier_math".into(),
                 kind: "THEOREM_PROVED".into(),
                 statement: stmt.clone(),
                 statement_sha256: statement_sha256(&stmt),
-                interestingness_score: 0.90,
-                method: "O3:SAT_GracefulTree -> ExactBijectionVerifier".into(),
+                interestingness_score: g_grade.score,
+                impact_tier: g_grade.tier,
+                impact_score: g_grade.score,
+                method: g_method.into(),
                 layer0_verified: true,
                 non_trivial: true,
                 cert_digest: statement_sha256(&stmt),
@@ -1334,6 +1349,8 @@ pub fn run_frontier_hunter_suite(db: &MathDb, cycle_seed: u64) -> FrontierHuntRe
                 wall_us: tw.elapsed().as_micros() as u64,
             });
             *domain_counts.entry("cyber_crypto".into()).or_insert(0) += 1;
+            let w_method = "O4:ExactContinuedFraction_WienerAudit";
+            let w_grade = grade_impact_tier("crypto.audit.rsa_wiener_small_d", "CRYPTO_HOLE_FOUND", "cyber_crypto", &det, w_method, true, true);
             discoveries.push(DiscoveryRecord {
                 id: "crypto.audit.rsa_wiener_small_d".into(),
                 domain: "cyber_crypto".into(),
@@ -1341,7 +1358,9 @@ pub fn run_frontier_hunter_suite(db: &MathDb, cycle_seed: u64) -> FrontierHuntRe
                 statement: det.clone(),
                 statement_sha256: statement_sha256(&det),
                 interestingness_score: 0.92,
-                method: "O4:ExactContinuedFraction_WienerAudit".into(),
+                impact_tier: w_grade.tier,
+                impact_score: w_grade.score,
+                method: w_method.into(),
                 layer0_verified: true,
                 non_trivial: true,
                 cert_digest: format!("wiener:{p}*{q}={n_w}:d={d}"),
@@ -1366,6 +1385,8 @@ pub fn run_frontier_hunter_suite(db: &MathDb, cycle_seed: u64) -> FrontierHuntRe
                 wall_us: tf.elapsed().as_micros() as u64,
             });
             *domain_counts.entry("cyber_crypto".into()).or_insert(0) += 1;
+            let f_method = "O4:ExactFermatClosePrimeAudit";
+            let f_grade = grade_impact_tier("crypto.audit.rsa_fermat_close_primes", "CRYPTO_HOLE_FOUND", "cyber_crypto", &det, f_method, true, true);
             discoveries.push(DiscoveryRecord {
                 id: "crypto.audit.rsa_fermat_close_primes".into(),
                 domain: "cyber_crypto".into(),
@@ -1373,7 +1394,9 @@ pub fn run_frontier_hunter_suite(db: &MathDb, cycle_seed: u64) -> FrontierHuntRe
                 statement: det.clone(),
                 statement_sha256: statement_sha256(&det),
                 interestingness_score: 0.90,
-                method: "O4:ExactFermatClosePrimeAudit".into(),
+                impact_tier: f_grade.tier,
+                impact_score: f_grade.score,
+                method: f_method.into(),
                 layer0_verified: true,
                 non_trivial: true,
                 cert_digest: format!("fermat:{p}*{q}={n_f}"),

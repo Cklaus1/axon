@@ -37,6 +37,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import axon_math_impact_rubric as _impact_rubric  # noqa: E402
 from axon_math_dreamer import (  # noqa: E402
     _call_llm_json,
     reality_check_dreams,
@@ -583,6 +584,10 @@ def run_math_intake_sync(
     proved_cnt = 0
     falsified_cnt = 0
     enqueued_open = 0
+    high_impact_added = 0
+    intake_impact_tiers: dict[str, int] = {f"I{i}": 0 for i in range(6)}
+    high_impact_ledger = discoveries_path.parent / "HIGH_IMPACT_LEDGER.jsonl"
+    seen_hi = _impact_rubric.load_seen_high_impact_keys(high_impact_ledger)
 
     for p in (queue_out_path, discoveries_path, sft_out_path, neg_rlvr_out_path, cliff_prm_out_path, cross_domain_sft_out_path):
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -603,7 +608,7 @@ def run_math_intake_sync(
 
             if kind == "THEOREM_PROVED" and l0 and non_triv:
                 proved_cnt += 1
-                rec = {
+                raw_rec = {
                     **res,
                     "domain": cand["domain"],
                     "paper_id": cand["paper_id"],
@@ -612,6 +617,13 @@ def run_math_intake_sync(
                     "is_synthetic": False,
                     "ts_et": ts_et,
                 }
+                rec, hi_added = _impact_rubric.append_high_impact_if_eligible(
+                    raw_rec, ledger_path=high_impact_ledger, seen_keys=seen_hi
+                )
+                t_key = str(rec.get("impact_tier", "I2"))
+                intake_impact_tiers[t_key] = intake_impact_tiers.get(t_key, 0) + 1
+                if hi_added:
+                    high_impact_added += 1
                 disc_fh.write(json.dumps(rec, sort_keys=True) + "\n")
                 sft_fh.write(
                     json.dumps(
@@ -622,7 +634,8 @@ def run_math_intake_sync(
                             "id": cand["name"],
                             "goal_statement": res.get("statement", cand["goal"]),
                             "statement_sha256": res.get("statement_sha256", _sha256(cand["goal"])),
-                            "interestingness_score": 0.93,
+                            "interestingness_score": float(rec.get("impact_score", 0.6)),
+                            "impact_tier": rec.get("impact_tier"),
                             "verified_method": f"IntakeSync({cand['paper_id']}) -> {res.get('method')}",
                             "cert_digest": res.get("cert_digest"),
                             "taint": "verified_clean_layer0",
@@ -720,6 +733,8 @@ def run_math_intake_sync(
         "candidates_autoformalized": len(candidates),
         "syntax_rejected": syntax_rejected,
         "layer0_proved": proved_cnt,
+        "impact_tier_counts": intake_impact_tiers,
+        "high_impact_added": high_impact_added,
         "o1_falsified": falsified_cnt,
         "enqueued_open_conjectures": enqueued_open,
         "backends": sorted(backends_used),

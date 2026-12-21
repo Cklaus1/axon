@@ -76,6 +76,196 @@ pub fn score_interestingness(
     (score.clamp(0.0, 1.0) * 1000.0).round() / 1000.0
 }
 
+/// Honest 6-tier mathematical & engineering Impact Rubric (`I0–I5`).
+///
+/// Prevents finite witnesses (`graceful.prufer_n12_*`) and synthetic curriculum mutations
+/// from being conflated with actionable system certifications (`I3`), external publishable
+/// proofs/audits (`I4`), or independently verified frontier breakthroughs (`I5`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum ImpactTier {
+    #[default]
+    I0, // Training / Instance (vacuous, disproved, synthetic, finite witness)
+    I1, // Known / Routine (trivial 1-step tactic or standard benchmark/base suite)
+    I2, // Novel Internal Lemma (non-synthetic universal non-benchmark lemma)
+    I3, // Actionable System Impact (@metal cert, sharp extremal constant, crypto/ZK audit)
+    I4, // Publishable / External Audit Finding (formal-conjectures/Putnam/external audit)
+    I5, // Frontier Breakthrough (Layer-0 + Lean 4 kernel + recognized open conjecture)
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ImpactGrade {
+    pub tier: ImpactTier,
+    pub rank: u8,
+    pub label: &'static str,
+    pub score: f64,
+}
+
+/// Deterministic `I0–I5` Impact Rubric classifier (mirrors `tools/omniworld/axon_math_impact_rubric.py`).
+pub fn grade_impact_tier(
+    id: &str,
+    kind: &str,
+    domain: &str,
+    statement: &str,
+    method: &str,
+    non_trivial: bool,
+    layer0_verified: bool,
+) -> ImpactGrade {
+    let id_l = id.to_ascii_lowercase();
+    let stmt_l = statement.to_ascii_lowercase();
+    let meth_l = method.to_ascii_lowercase();
+    let dom_l = domain.to_ascii_lowercase();
+
+    let mk = |tier: ImpactTier, score: f64| -> ImpactGrade {
+        let (rank, label) = match tier {
+            ImpactTier::I0 => (0, "Training / Instance"),
+            ImpactTier::I1 => (1, "Known / Routine"),
+            ImpactTier::I2 => (2, "Novel Internal Lemma"),
+            ImpactTier::I3 => (3, "Actionable System Impact"),
+            ImpactTier::I4 => (4, "Publishable / External Audit Finding"),
+            ImpactTier::I5 => (5, "Frontier Breakthrough"),
+        };
+        ImpactGrade {
+            tier,
+            rank,
+            label,
+            score: (score.clamp(0.0, 1.0) * 1000.0).round() / 1000.0,
+        }
+    };
+
+    if kind == "VACUOUS_REJECTED" || !non_trivial {
+        return mk(ImpactTier::I0, 0.0);
+    }
+    if kind.starts_with("OPEN_") || kind == "UNSOLVED" {
+        return mk(ImpactTier::I0, 0.10);
+    }
+    if kind == "CONJECTURE_DISPROVED" {
+        return mk(ImpactTier::I0, 0.15);
+    }
+    if !layer0_verified {
+        return mk(ImpactTier::I0, 0.05);
+    }
+    if id_l.starts_with("synth.") {
+        return mk(ImpactTier::I0, 0.18);
+    }
+    if id_l.starts_with("graceful.")
+        || stmt_l.contains("gracefultree(")
+        || id_l.contains("prufer_n")
+        || id_l.contains("spider_2_2_2")
+        || id_l.contains("lobster_n")
+    {
+        return mk(ImpactTier::I0, 0.25);
+    }
+
+    let nontrivial_m = [
+        "sos",
+        "ldlt",
+        "putinar",
+        "nlinarith",
+        "groebner",
+        "cofactor",
+        "c3",
+        "c2",
+        "c1",
+        "lrat",
+        "lll",
+        "induction",
+        "o5:",
+        "o6",
+        "fieldsimp",
+        "univariatepolydiv",
+        "extremal",
+        "r1cs",
+        "pqc",
+        "lipmaamoriai",
+        "wiener",
+        "fermat",
+        "metal",
+        "divisorenum",
+    ]
+    .iter()
+    .any(|t| meth_l.contains(t));
+
+    // I4: external formal-conjectures / PutnamBench non-trivial proofs
+    if id_l.starts_with("lean_pull.") && kind == "THEOREM_PROVED" && nontrivial_m {
+        return mk(ImpactTier::I4, 0.88);
+    }
+
+    // I3: Actionable System Impact (@metal cert, verified crypto/ZK hole, sharp extremal, PQC/R1CS audit)
+    if kind == "METAL_CERTIFIED" {
+        return mk(ImpactTier::I3, 0.82);
+    }
+    if kind == "CRYPTO_HOLE_FOUND" {
+        return mk(ImpactTier::I3, 0.80);
+    }
+    if kind == "THEOREM_PROVED"
+        && (id_l.contains("extremal")
+            || stmt_l.contains("sharp c*")
+            || meth_l.contains("extremalbinarysearch")
+            || (meth_l.contains("tightwitness") && !id_l.contains("schur")))
+    {
+        return mk(ImpactTier::I3, 0.78);
+    }
+    if kind == "THEOREM_PROVED"
+        && matches!(dom_l.as_str(), "cyber_crypto" | "axon_metal")
+        && (meth_l.contains("r1cs_ideal")
+            || meth_l.contains("multiroundtrail")
+            || meth_l.contains("lipmaamoriai")
+            || meth_l.contains("pqc(")
+            || meth_l.contains("metal_ct"))
+    {
+        return mk(ImpactTier::I3, 0.76);
+    }
+
+    // I1: Trivial 1-step tactics or standard benchmark/base suites / known classical Schur S(2)=4
+    let trivial_m = !nontrivial_m
+        && ["rfl", "norm_num", "normnum", "positivity", "tauto", "exact_farkas_linarith"]
+            .iter()
+            .any(|t| meth_l.contains(t));
+    if trivial_m {
+        return mk(ImpactTier::I1, 0.32);
+    }
+    if id_l.contains("ramsey_schur") || stmt_l.contains("schur number s(2)") {
+        return mk(ImpactTier::I1, 0.45);
+    }
+    let is_bench_or_base = matches!(dom_l.as_str(), "minif2f_validation" | "minif2f_test" | "lean_workbook")
+        || [
+            "mathd_",
+            "amc12",
+            "amc10",
+            "aime",
+            "imo_",
+            "algebra_",
+            "induction_",
+            "numbertheory_",
+            "lean_workbook",
+            "minif2f",
+            "ai.",
+            "rsi.",
+            "crypto.base.",
+            "crypto.sbox.",
+            "std.",
+        ]
+        .iter()
+        .any(|p| id_l.starts_with(p));
+    if is_bench_or_base && !id_l.starts_with("dream.") && !id_l.starts_with("intake.arxiv_") {
+        return mk(ImpactTier::I1, if nontrivial_m { 0.42 } else { 0.35 });
+    }
+
+    // I2: Novel internal / cross-domain / arXiv helper lemma
+    if kind == "THEOREM_PROVED" {
+        if id_l.starts_with("dream.") {
+            return mk(ImpactTier::I2, if nontrivial_m { 0.62 } else { 0.54 });
+        }
+        if id_l.starts_with("intake.arxiv_") {
+            return mk(ImpactTier::I2, if nontrivial_m { 0.60 } else { 0.52 });
+        }
+        if nontrivial_m {
+            return mk(ImpactTier::I2, 0.58);
+        }
+    }
+    mk(ImpactTier::I1, 0.38)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DiscoveryRecord {
     pub id: String,
@@ -84,6 +274,10 @@ pub struct DiscoveryRecord {
     pub statement: String,
     pub statement_sha256: String,
     pub interestingness_score: f64,
+    #[serde(default)]
+    pub impact_tier: ImpactTier,
+    #[serde(default)]
+    pub impact_score: f64,
     pub method: String,
     pub layer0_verified: bool,
     pub non_trivial: bool,
@@ -346,6 +540,7 @@ fn make_discovery(
 ) -> DiscoveryRecord {
     let stmt_hash = statement_sha256(&statement);
     let interest = score_interestingness(kind, &domain, &statement, &method, non_trivial);
+    let grade = grade_impact_tier(&id, kind, &domain, &statement, &method, non_trivial, layer0_verified);
     DiscoveryRecord {
         id,
         domain,
@@ -353,6 +548,8 @@ fn make_discovery(
         statement,
         statement_sha256: stmt_hash,
         interestingness_score: interest,
+        impact_tier: grade.tier,
+        impact_score: grade.score,
         method,
         layer0_verified,
         non_trivial,

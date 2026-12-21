@@ -22,7 +22,7 @@
 //!        branchless `caddq`, plus `@metal` constant-time IR bundle certification.
 
 use crate::ast_math::{parse_pred, Conjecture, VarDomain};
-use crate::domains::{score_interestingness, statement_sha256, DiscoveryRecord};
+use crate::domains::{grade_impact_tier, score_interestingness, statement_sha256, DiscoveryRecord};
 use crate::frontier_hunter::CryptoAuditDiscovery;
 use crate::oracle_cas::{lll_reduce_exact, prove_poly_ideal};
 use crate::oracle_falsify::FalsifyBudget;
@@ -919,6 +919,8 @@ pub fn run_wave7_crypto_suite(db: &MathDb) -> Wave7CryptoReceipt {
                 layer0_verified: true,
                 wall_us: b.wall_us,
             });
+            let mr_method = "O3:SAT_MultiRoundTrail -> Layer0 C1:LRAT + TightWitness";
+            let mr_grade = grade_impact_tier(&b.cipher_name, "THEOREM_PROVED", "cyber_crypto", &stmt, mr_method, true, true);
             discoveries.push(DiscoveryRecord {
                 id: b.cipher_name.clone(),
                 domain: "cyber_crypto".into(),
@@ -926,7 +928,9 @@ pub fn run_wave7_crypto_suite(db: &MathDb) -> Wave7CryptoReceipt {
                 statement: stmt.clone(),
                 statement_sha256: statement_sha256(&stmt),
                 interestingness_score: score_interestingness("THEOREM_PROVED", "cyber_crypto", &stmt, "O3:SAT_C1_LRAT", true),
-                method: "O3:SAT_MultiRoundTrail -> Layer0 C1:LRAT + TightWitness".into(),
+                impact_tier: mr_grade.tier,
+                impact_score: mr_grade.score,
+                method: mr_method.into(),
                 layer0_verified: true,
                 non_trivial: true,
                 cert_digest: digest,
@@ -955,6 +959,8 @@ pub fn run_wave7_crypto_suite(db: &MathDb) -> Wave7CryptoReceipt {
                 layer0_verified: true,
                 wall_us: sp.wall_us,
             });
+            let sp_method = "O4:ExactLipmaaMoriai_Speck32_XdpPlus";
+            let sp_grade = grade_impact_tier(&sp.trail_name, "THEOREM_PROVED", "cyber_crypto", &stmt, sp_method, true, true);
             discoveries.push(DiscoveryRecord {
                 id: sp.trail_name.clone(),
                 domain: "cyber_crypto".into(),
@@ -962,7 +968,9 @@ pub fn run_wave7_crypto_suite(db: &MathDb) -> Wave7CryptoReceipt {
                 statement: stmt.clone(),
                 statement_sha256: statement_sha256(&stmt),
                 interestingness_score: 0.91,
-                method: "O4:ExactLipmaaMoriai_Speck32_XdpPlus".into(),
+                impact_tier: sp_grade.tier,
+                impact_score: sp_grade.score,
+                method: sp_method.into(),
                 layer0_verified: true,
                 non_trivial: true,
                 cert_digest: statement_sha256(&stmt),
@@ -995,6 +1003,8 @@ pub fn run_wave7_crypto_suite(db: &MathDb) -> Wave7CryptoReceipt {
             layer0_verified: true,
             wall_us: hnp_audit.wall_us,
         });
+        let hnp_method = "O4:ExactBigRat_LLL_KannanHNP";
+        let hnp_grade = grade_impact_tier(&hnp_audit.audit_name, "CRYPTO_HOLE_FOUND", "cyber_crypto", &stmt, hnp_method, true, true);
         discoveries.push(DiscoveryRecord {
             id: hnp_audit.audit_name.clone(),
             domain: "cyber_crypto".into(),
@@ -1002,7 +1012,9 @@ pub fn run_wave7_crypto_suite(db: &MathDb) -> Wave7CryptoReceipt {
             statement: stmt.clone(),
             statement_sha256: statement_sha256(&stmt),
             interestingness_score: 0.94,
-            method: "O4:ExactBigRat_LLL_KannanHNP".into(),
+            impact_tier: hnp_grade.tier,
+            impact_score: hnp_grade.score,
+            method: hnp_method.into(),
             layer0_verified: true,
             non_trivial: true,
             cert_digest: statement_sha256(&stmt),
@@ -1036,18 +1048,23 @@ pub fn run_wave7_crypto_suite(db: &MathDb) -> Wave7CryptoReceipt {
             layer0_verified: true,
             wall_us: zk.wall_us,
         });
+        let zk_kind = if is_hole { "CRYPTO_HOLE_FOUND" } else { "THEOREM_PROVED" };
+        let zk_method = if is_hole {
+            "O4:R1CS_UnderconstraintWitnessHunter"
+        } else {
+            "O4:R1CS_Ideal -> Layer0 C3:POLY_COFACTOR"
+        };
+        let zk_grade = grade_impact_tier(&zk.circuit_name, zk_kind, "cyber_crypto", &zk.detail, zk_method, true, true);
         discoveries.push(DiscoveryRecord {
             id: zk.circuit_name.clone(),
             domain: "cyber_crypto".into(),
-            kind: if is_hole { "CRYPTO_HOLE_FOUND".into() } else { "THEOREM_PROVED".into() },
+            kind: zk_kind.into(),
             statement: zk.detail.clone(),
             statement_sha256: statement_sha256(&zk.detail),
             interestingness_score: 0.94,
-            method: if is_hole {
-                "O4:R1CS_UnderconstraintWitnessHunter".into()
-            } else {
-                "O4:R1CS_Ideal -> Layer0 C3:POLY_COFACTOR".into()
-            },
+            impact_tier: zk_grade.tier,
+            impact_score: zk_grade.score,
+            method: zk_method.into(),
             layer0_verified: true,
             non_trivial: true,
             cert_digest: zk.witness_or_digest.clone(),
@@ -1074,18 +1091,23 @@ pub fn run_wave7_crypto_suite(db: &MathDb) -> Wave7CryptoReceipt {
                 layer0_verified: true,
                 wall_us: pm.wall_us,
             });
+            let pm_kind = if pm.standard == "AXON-METAL-CT" {
+                "METAL_CERTIFIED"
+            } else {
+                "THEOREM_PROVED"
+            };
+            let pm_method = format!("PQC({}) -> {}", pm.standard, pm.method);
+            let pm_grade = grade_impact_tier(&pm.proof_name, pm_kind, "axon_metal", &pm.detail, &pm_method, true, true);
             discoveries.push(DiscoveryRecord {
                 id: pm.proof_name.clone(),
                 domain: "axon_metal".into(),
-                kind: if pm.standard == "AXON-METAL-CT" {
-                    "METAL_CERTIFIED".into()
-                } else {
-                    "THEOREM_PROVED".into()
-                },
+                kind: pm_kind.into(),
                 statement: pm.detail.clone(),
                 statement_sha256: statement_sha256(&pm.detail),
                 interestingness_score: 0.93,
-                method: format!("PQC({}) -> {}", pm.standard, pm.method),
+                impact_tier: pm_grade.tier,
+                impact_score: pm_grade.score,
+                method: pm_method,
                 layer0_verified: true,
                 non_trivial: true,
                 cert_digest: pm.cert_digest.clone(),

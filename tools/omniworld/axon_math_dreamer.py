@@ -37,6 +37,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import axon_math_impact_rubric as _impact_rubric  # noqa: E402
 from axon_math_neural_proposer import (  # noqa: E402
     DEFAULT_ENDPOINTS,
     DEFAULT_MATH_LORA_DIR,
@@ -745,13 +746,25 @@ def run_math_dream_cycle(
     ):
         p.parent.mkdir(parents=True, exist_ok=True)
 
+    high_impact_ledger = discoveries_path.parent / "HIGH_IMPACT_LEDGER.jsonl"
+    seen_hi = _impact_rubric.load_seen_high_impact_keys(high_impact_ledger)
+    dream_impact_tiers: dict[str, int] = {f"I{i}": 0 for i in range(6)}
+    high_impact_added = 0
+
     with (
         dreamed_out_path.open("a", encoding="utf-8") as dr_fh,
         discoveries_path.open("a", encoding="utf-8") as disc_fh,
         sft_out_path.open("a", encoding="utf-8") as sft_fh,
         cross_domain_sft_out_path.open("a", encoding="utf-8") as xdom_fh,
     ):
-        for pr in promoted_records:
+        for pr_raw in promoted_records:
+            pr, hi_added = _impact_rubric.append_high_impact_if_eligible(
+                pr_raw, ledger_path=high_impact_ledger, seen_keys=seen_hi
+            )
+            t_key = str(pr.get("impact_tier", "I2"))
+            dream_impact_tiers[t_key] = dream_impact_tiers.get(t_key, 0) + 1
+            if hi_added:
+                high_impact_added += 1
             dr_fh.write(json.dumps(pr, sort_keys=True) + "\n")
             disc_fh.write(json.dumps(pr, sort_keys=True) + "\n")
             sft_fh.write(
@@ -763,7 +776,8 @@ def run_math_dream_cycle(
                         "id": pr.get("id"),
                         "goal_statement": pr.get("statement"),
                         "statement_sha256": pr.get("statement_sha256"),
-                        "interestingness_score": max(0.88, float(pr.get("interestingness_score", 0.9))),
+                        "interestingness_score": float(pr.get("impact_score", pr.get("interestingness_score", 0.6))),
+                        "impact_tier": pr.get("impact_tier"),
                         "verified_method": f"MathDreamer({pr.get('dream_origin')}) -> {pr.get('method')}",
                         "cert_digest": pr.get("cert_digest"),
                         "witness": pr.get("witness"),
@@ -785,6 +799,7 @@ def run_math_dream_cycle(
                         "id": pr.get("id"),
                         "goal_statement": pr.get("statement"),
                         "statement_sha256": pr.get("statement_sha256"),
+                        "impact_tier": pr.get("impact_tier"),
                         "verified_method": f"MathDreamer({pr.get('dream_origin')}) -> {pr.get('method')}",
                         "cert_digest": pr.get("cert_digest"),
                         "witness": pr.get("witness"),
@@ -795,7 +810,10 @@ def run_math_dream_cycle(
                 )
                 + "\n"
             )
-        for op in open_records:
+        for op_raw in open_records:
+            op = _impact_rubric.apply_impact_grade(op_raw)
+            t_key = str(op.get("impact_tier", "I0"))
+            dream_impact_tiers[t_key] = dream_impact_tiers.get(t_key, 0) + 1
             dr_fh.write(json.dumps(op, sort_keys=True) + "\n")
 
     if neg_records:
@@ -845,6 +863,8 @@ def run_math_dream_cycle(
         "verified_novel": verified_novel,
         "sharpened_after_o1": sharpened_after_o1,
         "total_promoted_theorems": len(promoted_records),
+        "impact_tier_counts": dream_impact_tiers,
+        "high_impact_added": high_impact_added,
         "falsified_by_o1": falsified_by_o1,
         "unsolved_open_dreams": unsolved_open,
         "trivial_rejected": trivial_rejected,

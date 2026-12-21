@@ -7,7 +7,8 @@ use axon_proof_db::{
 use axon_proof_engine::{
     audit_r1cs_json_circuit, certify_metal_kernel_suite, falsify_conjecture, parse_pred,
     run_frontier_hunter_suite, run_frontier_math_bench, run_frontier_rsi_cycle_with_difficulty,
-    score_interestingness, statement_sha256, CliffPrmRecord, Conjecture, DiscoveryRecord,
+    grade_impact_tier, score_interestingness, statement_sha256, CliffPrmRecord, Conjecture,
+    DiscoveryRecord,
     FalsifyBudget, ProofSession, SearchVerdict, VarDomain,
 };
 use serde::Deserialize;
@@ -230,6 +231,7 @@ fn main() {
                     SearchVerdict::Proved => {
                         proved += 1;
                         let interest = score_interestingness("THEOREM_PROVED", &conj.domain, &stmt_str, &rep.method, rep.non_trivial);
+                        let grade = grade_impact_tier(&conj.name, "THEOREM_PROVED", &conj.domain, &stmt_str, &rep.method, rep.non_trivial, true);
                         results.push(DiscoveryRecord {
                             id: conj.name,
                             domain: conj.domain,
@@ -237,6 +239,8 @@ fn main() {
                             statement: stmt_str,
                             statement_sha256: stmt_hash,
                             interestingness_score: interest,
+                            impact_tier: grade.tier,
+                            impact_score: grade.score,
                             method: rep.method,
                             layer0_verified: true,
                             non_trivial: rep.non_trivial,
@@ -249,6 +253,7 @@ fn main() {
                     SearchVerdict::DisprovedCounterexample => {
                         disproved += 1;
                         let interest = score_interestingness("CONJECTURE_DISPROVED", &conj.domain, &stmt_str, &rep.method, true);
+                        let grade = grade_impact_tier(&conj.name, "CONJECTURE_DISPROVED", &conj.domain, &stmt_str, &rep.method, true, rep.falsify.exact_confirmed);
                         results.push(DiscoveryRecord {
                             id: conj.name,
                             domain: conj.domain,
@@ -256,6 +261,8 @@ fn main() {
                             statement: stmt_str,
                             statement_sha256: stmt_hash,
                             interestingness_score: interest,
+                            impact_tier: grade.tier,
+                            impact_score: grade.score,
                             method: rep.method,
                             layer0_verified: rep.falsify.exact_confirmed,
                             non_trivial: true,

@@ -38,6 +38,10 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+import axon_math_impact_rubric as _impact_rubric
+
 ET_TZ = ZoneInfo("America/New_York")
 SCHEMA = "axon.math.frontier_rsi_daemon/3"
 
@@ -508,6 +512,10 @@ def _execute_single_microcycle(
     new_discoveries = 0
     new_real_discoveries = 0
     new_synth_discoveries = 0
+    new_high_impact = 0
+    tier_counts_mc: dict[str, int] = {f"I{i}": 0 for i in range(6)}
+    high_impact_ledger = discoveries_path.parent / "HIGH_IMPACT_LEDGER.jsonl"
+    seen_hi = _impact_rubric.load_seen_high_impact_keys(high_impact_ledger)
     new_sft = 0
     new_neg_rlvr = 0
     new_real_neg_rlvr = 0
@@ -527,7 +535,14 @@ def _execute_single_microcycle(
             if key in seen:
                 continue
             seen.add(key)
-            rec = {**d, "ts_et": ts_et, "cycle_seed": seed, "is_synthetic": is_synth}
+            raw_rec = {**d, "ts_et": ts_et, "cycle_seed": seed, "is_synthetic": is_synth}
+            rec, hi_added = _impact_rubric.append_high_impact_if_eligible(
+                raw_rec, ledger_path=high_impact_ledger, seen_keys=seen_hi
+            )
+            t_key = str(rec.get("impact_tier", "I0"))
+            tier_counts_mc[t_key] = tier_counts_mc.get(t_key, 0) + 1
+            if hi_added:
+                new_high_impact += 1
             disc_fh.write(json.dumps(rec, sort_keys=True) + "\n")
             new_discoveries += 1
             if is_synth:
@@ -649,6 +664,8 @@ def _execute_single_microcycle(
         "new_discoveries": new_discoveries,
         "new_real_discoveries": new_real_discoveries,
         "new_synth_discoveries": new_synth_discoveries,
+        "new_high_impact": new_high_impact,
+        "impact_tier_counts": tier_counts_mc,
         "new_sft": new_sft,
         "new_neg_rlvr": new_neg_rlvr,
         "new_real_neg_rlvr": new_real_neg_rlvr,
@@ -678,6 +695,8 @@ DAILY_CSV_FIELDS = (
     "discoveries_added_today",
     "real_discoveries_today",
     "synth_discoveries_today",
+    "high_impact_total",
+    "high_impact_added_today",
     "sft_added_today",
     "neg_rlvr_added_today",
     "cliff_prm_added_today",
@@ -739,6 +758,9 @@ def update_daily_snapshot(
         "discoveries_added_today": 0,
         "real_discoveries_today": 0,
         "synth_discoveries_today": 0,
+        "high_impact_total": 0,
+        "high_impact_added_today": 0,
+        "impact_tier_counts_latest": {},
         "sft_added_today": 0,
         "neg_rlvr_added_today": 0,
         "cliff_prm_added_today": 0,
@@ -798,6 +820,16 @@ def update_daily_snapshot(
         current["synth_discoveries_today"] = int(current.get("synth_discoveries_today", 0)) + int(
             entry.get("new_synth_discoveries", 0)
         )
+        if entry.get("high_impact_total") is not None:
+            current["high_impact_total"] = max(
+                int(current.get("high_impact_total", 0)),
+                int(entry.get("high_impact_total", 0)),
+            )
+        current["high_impact_added_today"] = int(current.get("high_impact_added_today", 0)) + int(
+            entry.get("new_high_impact_logged", 0)
+        )
+        if entry.get("impact_tier_counts"):
+            current["impact_tier_counts_latest"] = entry["impact_tier_counts"]
         if entry.get("minif2f_parsed_total") is not None:
             current["minif2f_parsed_total"] = max(
                 int(current.get("minif2f_parsed_total", 0)),
@@ -1094,6 +1126,7 @@ def generate_trend_report(
     <div class="kpi"><div class="lbl">Days Tracked</div><div class="val">{len(snaps)}</div></div>
     <div class="kpi"><div class="lbl">AMDB Decls</div><div class="val">{latest.get('amdb_decls_latest', 0):,}</div></div>
     <div class="kpi"><div class="lbl">Unique Discoveries</div><div class="val">{latest.get('max_total_unique_discoveries', 0)}</div></div>
+    <div class="kpi"><div class="lbl">High-Impact (I3+)</div><div class="val">{latest.get('high_impact_total', 0)}</div></div>
     <div class="kpi"><div class="lbl">Held-Out MiniF2F</div><div class="val">{latest.get('minif2f_total_proved', 0)} ({float(latest.get('minif2f_pass_pct', 0.0)):.1f}%)</div></div>
     <div class="kpi"><div class="lbl">Avg Checks / sec</div><div class="val">{float(latest.get('avg_checks_per_sec', 0.0)):,.0f}</div></div>
     <div class="kpi"><div class="lbl">Max U2 Difficulty</div><div class="val">{latest.get('max_synth_difficulty', 0)} / 10</div></div>
@@ -1227,6 +1260,8 @@ def run_adaptive_daemon(
     total_new_disc = 0
     total_new_real_disc = 0
     total_new_synth_disc = 0
+    total_new_high_impact = 0
+    total_impact_tiers: dict[str, int] = {f"I{i}": 0 for i in range(6)}
     total_new_sft = 0
     total_new_neg = 0
     total_new_real_neg = 0
@@ -1271,6 +1306,9 @@ def run_adaptive_daemon(
         total_new_disc += mc["new_discoveries"]
         total_new_real_disc += mc["new_real_discoveries"]
         total_new_synth_disc += mc["new_synth_discoveries"]
+        total_new_high_impact += int(mc.get("new_high_impact", 0))
+        for tk, tv in (mc.get("impact_tier_counts") or {}).items():
+            total_impact_tiers[tk] = total_impact_tiers.get(tk, 0) + int(tv)
         total_new_sft += mc["new_sft"]
         total_new_neg += mc["new_neg_rlvr"]
         total_new_real_neg += mc["new_real_neg_rlvr"]
@@ -1330,6 +1368,8 @@ def run_adaptive_daemon(
                 raise RuntimeError("FRONTIER HUNTER SOUNDNESS FAILURE: wrong_acc != 0")
             hunt_discs = frontier_hunt_report.get("discoveries", [])
             non_prufer_new_real = 0
+            high_impact_ledger = discoveries_path.parent / "HIGH_IMPACT_LEDGER.jsonl"
+            seen_hi_hunt = _impact_rubric.load_seen_high_impact_keys(high_impact_ledger)
             frontier_hunter_out.parent.mkdir(parents=True, exist_ok=True)
             with (
                 discoveries_path.open("a", encoding="utf-8") as disc_fh,
@@ -1342,7 +1382,14 @@ def run_adaptive_daemon(
                     if key in seen:
                         continue
                     seen.add(key)
-                    rec = {**d, "ts_et": ts_et, "cycle_seed": base_seed, "is_synthetic": False}
+                    raw_rec = {**d, "ts_et": ts_et, "cycle_seed": base_seed, "is_synthetic": False}
+                    rec, hi_added = _impact_rubric.append_high_impact_if_eligible(
+                        raw_rec, ledger_path=high_impact_ledger, seen_keys=seen_hi_hunt
+                    )
+                    tk_h = str(rec.get("impact_tier", "I0"))
+                    total_impact_tiers[tk_h] = total_impact_tiers.get(tk_h, 0) + 1
+                    if hi_added:
+                        total_new_high_impact += 1
                     disc_fh.write(json.dumps(rec, sort_keys=True) + "\n")
                     fh_out.write(json.dumps(rec, sort_keys=True) + "\n")
                     total_new_disc += 1
@@ -1592,6 +1639,11 @@ def run_adaptive_daemon(
         "new_discoveries_logged": total_new_disc,
         "new_real_discoveries": total_new_real_disc,
         "new_synth_discoveries": total_new_synth_disc,
+        "new_high_impact_logged": total_new_high_impact,
+        "high_impact_total": len(
+            _impact_rubric.load_seen_high_impact_keys(discoveries_path.parent / "HIGH_IMPACT_LEDGER.jsonl")
+        ),
+        "impact_tier_counts": total_impact_tiers,
         "total_unique_discoveries": len(seen),
         "exports_file_count": sum(1 for _ in exports_dir.glob("*.lean")) if exports_dir.exists() else 0,
         "new_sft_harvested": total_new_sft,

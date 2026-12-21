@@ -17,9 +17,9 @@ pub mod tactics;
 
 pub use ast_math::{parse_expr, parse_pred, Conjecture, MathExpr, MathPred, VarDomain};
 pub use domains::{
-    build_5domain_conjectures, run_frontier_math_bench, run_frontier_rsi_cycle,
+    build_5domain_conjectures, grade_impact_tier, run_frontier_math_bench, run_frontier_rsi_cycle,
     run_frontier_rsi_cycle_with_difficulty, score_interestingness, statement_sha256,
-    DiscoveryRecord, RsiCycleReceipt,
+    DiscoveryRecord, ImpactGrade, ImpactTier, RsiCycleReceipt,
 };
 pub use extract::{
     extract_verified_bounded_add_to_metal, extract_verified_chacha_arx_mix_to_metal,
@@ -1536,6 +1536,94 @@ mod tests {
             description: "MiniF2F mathd_algebra_288".into(),
         };
         assert_eq!(sess.prove_conjecture(&alg288, &fb).verdict, SearchVerdict::Proved);
+    }
+
+    #[test]
+    fn wave19_impact_rubric_tiers_i0_to_i5() {
+        // I0: finite graceful-tree witness MUST NOT be inflated above I0 (0.25)
+        let g_grace = grade_impact_tier(
+            "graceful.prufer_n12_f6e89caf",
+            "THEOREM_PROVED",
+            "frontier_math",
+            "GracefulTree(graceful.prufer_n12_f6e89caf, n=12)",
+            "O3:SAT_GracefulTree -> ExactBijectionVerifier",
+            true,
+            true,
+        );
+        assert_eq!(g_grace.tier, ImpactTier::I0);
+        assert!(g_grace.score <= 0.25);
+
+        // I0: synthetic mutation & vacuous
+        let g_synth = grade_impact_tier(
+            "synth.u2.d10.item1",
+            "THEOREM_PROVED",
+            "ai_arch",
+            "x^2 + y^2 >= 2*x*y",
+            "O2:exact_rational_ldlt_sos",
+            true,
+            true,
+        );
+        assert_eq!(g_synth.tier, ImpactTier::I0);
+
+        // I1: MiniF2F / routine benchmark
+        let g_bench = grade_impact_tier(
+            "mathd_algebra_114",
+            "THEOREM_PROVED",
+            "minif2f_test",
+            "(16 * (a ^ 2) ^ (1 / 3)) ^ (1 / 3) == 4",
+            "T7:NormNum",
+            true,
+            true,
+        );
+        assert_eq!(g_bench.tier, ImpactTier::I1);
+
+        // I2: Novel cross-domain dreamed lemma
+        let g_dream = grade_impact_tier(
+            "dream.gen_models_x_ai_arch.lif_energy",
+            "THEOREM_PROVED",
+            "gen_models",
+            "(decay * v) * inp <= ((vmax + imax) / 2)^2",
+            "O2:nlinarith_putinar_cone",
+            true,
+            true,
+        );
+        assert_eq!(g_dream.tier, ImpactTier::I2);
+
+        // I3: Actionable @metal cert & sharp extremal constant & crypto hole
+        let g_metal = grade_impact_tier(
+            "metal.kyber_ntt_ct",
+            "METAL_CERTIFIED",
+            "axon_metal",
+            "Kyber NTT constant-time overflow-free",
+            "PQC(AXON-METAL-CT) -> Layer0 C2",
+            true,
+            true,
+        );
+        assert_eq!(g_metal.tier, ImpactTier::I3);
+
+        let g_ext = grade_impact_tier(
+            "compression.extremal.hadamard_4d",
+            "THEOREM_PROVED",
+            "compression",
+            "SHARP c* = 1/4: 4*sum(x_i^2) >= (sum x_i)^2 [tight]",
+            "FrontierHunter:ExtremalBinarySearch(C2_SOS + O1_Tightness)",
+            true,
+            true,
+        );
+        assert_eq!(g_ext.tier, ImpactTier::I3);
+
+        // I4: External formal-conjectures non-trivial proof
+        let g_i4 = grade_impact_tier(
+            "lean_pull.google_deepmind.erdos_1",
+            "THEOREM_PROVED",
+            "frontier_math",
+            "x^4 + y^4 >= 2*x^2*y^2",
+            "O2:exact_rational_ldlt_sos",
+            true,
+            true,
+        );
+        assert_eq!(g_i4.tier, ImpactTier::I4);
+        assert!(g_i4.tier > g_metal.tier && g_metal.tier > g_dream.tier && g_dream.tier > g_bench.tier && g_bench.tier > g_grace.tier);
     }
 
     #[test]
