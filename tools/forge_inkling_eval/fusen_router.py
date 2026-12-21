@@ -11019,6 +11019,11 @@ def make_handler(engine: FusenRouterEngine):
                 _st = _b1.get_bucket1_oracle_status() if _b1 is not None else {"ok": False, "error": "bucket1_oracles_unavailable"}
                 _st = dict(_st)
                 _st["muse_graduated"] = _is_muse_graduated_global()
+                try:
+                    from archevolve_router_champion import get_safe_archevolve_multipliers_status
+                    _st["safe_archevolve_multipliers"] = get_safe_archevolve_multipliers_status()
+                except Exception:
+                    _st["safe_archevolve_multipliers"] = {"available": False, "ok": False}
                 self._send(200, "application/json", json.dumps(_st).encode("utf-8"))
             elif self.path == "/v1/fusen/stats":
                 with engine._lock:
