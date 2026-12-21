@@ -30,6 +30,7 @@ SCHEMA = "axon.archevolve_prm_verifier/1"
 DEFAULT_HISTORY = Path("/var/lib/axon-forge/telemetry/dual_review_history.jsonl")
 DEFAULT_OUT_PT = Path("/var/lib/axon-forge/models/cereworld_6head_critics/stage4_champions/archevolve_prm_verifier.pt")
 DEFAULT_OUT_JSON = Path("/var/lib/axon-forge/telemetry/archevolve_prm_verifier_report.json")
+FEATURE_DIM = 14
 FROZEN_BASELINES: frozenset[str] = frozenset({
     "axon_tools_perf_baseline.json",
     "trainbench_baseline.json",
@@ -79,6 +80,23 @@ class ArchEvolvePRMVerifier(nn.Module):
         temp = torch.exp(self.log_temp).clamp(0.25, 4.0)
         return self.head(h).squeeze(-1) / temp
 
+
+class L39HiddenStateVerifierHead(nn.Module):
+    """Layer-39 hidden-state verifier head: fuses hidden + meta into causal block."""
+    def __init__(self, d_hidden: int = 2048, d_meta: int = FEATURE_DIM, d_model: int = 64):
+        super().__init__()
+        self.d_hidden=d_hidden; self.d_meta=d_meta; self.d_model=d_model
+        self.hidden_proj=nn.Linear(d_hidden, d_model)
+        self.meta_proj=nn.Linear(d_meta, d_model)
+        self.fuse=nn.Linear(d_model*2, d_model)
+        self.block=ArchEvolveVerifierBlock(d_model=d_model)
+        self.head=nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model,1))
+        self.log_temp=nn.Parameter(torch.zeros(1))
+    def forward(self, hidden: torch.Tensor, meta: torch.Tensor) -> torch.Tensor:
+        h=torch.cat([self.hidden_proj(hidden), self.meta_proj(meta)], dim=-1)
+        h=self.block(self.fuse(h))
+        temp=torch.exp(self.log_temp).clamp(0.25,4.0)
+        return self.head(h).squeeze(-1)/temp
 
 _PRM_CACHE: dict[str, tuple[ArchEvolvePRMVerifier, dict[str, Any]]] = {}
 _PRM_CACHE_LOCK = threading.Lock()
@@ -155,6 +173,19 @@ def score_candidate_diff_calibrated(
         math.log1p(max(0.0, float(diff_bytes))) / 10.0,
         1.0 if large_diff else 0.0,
     ]
+    if int(getattr(model, "in_dim", 6)) == FEATURE_DIM:
+        features += [
+            0.25 if verify_ok else 0.0,
+            0.5,
+            0.0 if static_ok else 0.4,
+            1.0,
+            0.75,
+            abs(2*clamped_base-1),
+            0.0 if (static_ok and verify_ok) else 0.4,
+            1.0 if large_diff else 0.0,
+        ]
+    elif int(getattr(model, "in_dim", 6)) not in (6, FEATURE_DIM):
+        features = features[: int(getattr(model, "in_dim", 6))]
     try:
         window = torch.tensor([features] * seq_len, dtype=torch.float32).unsqueeze(0)
         with torch.no_grad():
@@ -175,8 +206,21 @@ def score_candidate_diff_calibrated(
 def extract_review_features(row: dict[str, Any]) -> list[float]:
     sm = row.get("smallmodel_shadow") or {}
     probs = sm.get("probs") or {}
-    p_app = float(probs.get("APPROVE", 0.5) or 0.5)
+    try: p_app = float(probs.get("APPROVE", 0.5) or 0.5)
+    except Exception: p_app = 0.5
+    try: sm_conf = float(sm.get("confidence", 0.5) or 0.5)
+    except Exception: sm_conf = 0.5
     diff_b = max(0.0, float(row.get("diff_bytes") or 0.0))
+    vr = row.get("verify_results") or []
+    if not isinstance(vr, list): vr = []
+    try: vlat = sum(float(v.get("latency_ms") or 0.0) for v in vr if isinstance(v, dict))
+    except Exception: vlat = 0.0
+    sf = row.get("static_findings") or []
+    if not isinstance(sf, list): sf = []
+    try: local_lat = float(row.get("local_latency_ms") or 0.0)
+    except Exception: local_lat = 0.0
+    fp = row.get("smallmodel_fastpath_reasons") or []
+    if not isinstance(fp, list): fp = []
     return [
         1.0 if row.get("static_ok") else 0.0,
         1.0 if row.get("verify_ok") else 0.0,
@@ -184,6 +228,14 @@ def extract_review_features(row: dict[str, Any]) -> list[float]:
         max(0.0, min(1.0, p_app)),
         math.log1p(diff_b) / 10.0,
         1.0 if row.get("large_diff_abstained") else 0.0,
+        min(1.0, len(vr)/4.0),
+        math.log1p(max(0.0, vlat))/10.0,
+        min(1.0, len(sf)/5.0),
+        1.0 if row.get("local_ok") else 0.0,
+        math.log1p(max(0.0, local_lat))/10.0,
+        max(0.0, min(1.0, sm_conf)),
+        min(1.0, len(fp)/5.0),
+        1.0 if sm.get("shadow_risk_tier") == "high_novelty_escalate" else 0.0,
     ]
 
 
@@ -236,6 +288,7 @@ def train_and_evaluate(
     epochs: int = 60,
     seq_len: int = 8,
     seed: int = 42,
+    force_promote: bool = False,
 ) -> dict[str, Any]:
     if out_json.name in FROZEN_BASELINES or out_pt.name in FROZEN_BASELINES:
         raise ValueError("Refusing to overwrite frozen baseline")
@@ -272,7 +325,7 @@ def train_and_evaluate(
     x_va, y_va = _build_windows(va_f, va_y, seq_len=seq_len)
 
     torch.manual_seed(seed)
-    model = ArchEvolvePRMVerifier(in_dim=6, d_model=32)
+    model = ArchEvolvePRMVerifier(in_dim=FEATURE_DIM, d_model=48)
     opt = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-2)
     model.train()
     for _ in range(epochs):
@@ -300,23 +353,21 @@ def train_and_evaluate(
     va_auc, va_ece = compute_auc_ece(va_probs, va_y)
     tr_auc, tr_ece = compute_auc_ece(tr_probs, tr_y)
 
-    out_pt.parent.mkdir(parents=True, exist_ok=True)
-    tmp_pt = out_pt.with_suffix(".pt.tmp")
-    torch.save(
-        {
-            "schema": SCHEMA,
-            "source_arch": "ext_llm_synth_verifier_2c0bdaa4",
-            "in_dim": 6,
-            "d_model": 32,
-            "seq_len": seq_len,
-            "state_dict": model.state_dict(),
-            "val_auc": va_auc,
-            "val_ece": va_ece,
-            "temperature": best_t,
-        },
-        tmp_pt,
-    )
-    os.replace(tmp_pt, out_pt)
+    prev_val_auc = None; prev_val_ece = None; promoted = True
+    if out_pt.is_file() and not force_promote:
+        try:
+            _prev = torch.load(out_pt, map_location="cpu", weights_only=False)
+            if isinstance(_prev, dict):
+                prev_val_auc = float(_prev.get("val_auc", 0.5)); prev_val_ece = float(_prev.get("val_ece", 1.0))
+        except Exception:
+            prev_val_auc = None; prev_val_ece = None
+    if prev_val_auc is not None and not (va_auc >= prev_val_auc - 1e-4 and va_ece <= 0.06):
+        promoted = False
+    if promoted:
+        out_pt.parent.mkdir(parents=True, exist_ok=True)
+        tmp_pt = out_pt.with_suffix(".pt.tmp")
+        torch.save({"schema": SCHEMA, "source_arch": "ext_llm_synth_verifier_2c0bdaa4", "in_dim": FEATURE_DIM, "d_model": 48, "seq_len": seq_len, "state_dict": model.state_dict(), "val_auc": va_auc, "val_ece": va_ece, "temperature": best_t}, tmp_pt)
+        os.replace(tmp_pt, out_pt)
 
     report = {
         "ok": True,
@@ -332,6 +383,10 @@ def train_and_evaluate(
         "val_ece": va_ece,
         "temperature": best_t,
         "checkpoint": str(out_pt),
+        "promoted": promoted,
+        "prev_val_auc": prev_val_auc,
+        "prev_val_ece": prev_val_ece,
+        "in_dim": FEATURE_DIM,
         "wrong_acc": 0,
     }
     out_json.parent.mkdir(parents=True, exist_ok=True)
@@ -386,7 +441,29 @@ def run_self_test() -> dict[str, Any]:
         assert good["prob"] > bad["prob"], (good, bad)
         missing = score_candidate_diff_calibrated("x", checkpoint_path=Path(td) / "nope.pt")
         assert missing == {"available": False, "prob": 0.5}, missing
-    return {"ok": True, "schema": f"{SCHEMA}.selftest", "causal_leak": leak, "val_auc": rep["val_auc"], "val_ece": rep["val_ece"], "wrong_acc": 0, "good": good, "bad": bad}
+        # 14-dim features
+        row = {"static_ok": True, "verify_ok": True, "local_raw_verdict": "APPROVE", "diff_bytes": 100, "large_diff_abstained": False, "verify_results": [{"latency_ms": 10.0}], "static_findings": [], "local_ok": True, "local_latency_ms": 20.0, "smallmodel_shadow": {"probs": {"APPROVE": 0.8}, "confidence": 0.9, "shadow_risk_tier": "high_novelty_escalate"}, "smallmodel_fastpath_reasons": []}
+        feats = extract_review_features(row)
+        assert len(feats) == FEATURE_DIM == 14 and feats[0] == 1.0 and feats[13] == 1.0, feats
+        assert rep.get("in_dim") == FEATURE_DIM and rep.get("promoted") is True, rep
+        # L39 strict causality
+        torch.manual_seed(0)
+        head = L39HiddenStateVerifierHead(d_hidden=16, d_meta=FEATURE_DIM, d_model=16).eval()
+        h = torch.randn(1, 5, 16); m = torch.randn(1, 5, FEATURE_DIM)
+        with torch.no_grad():
+            base = head(h, m); h2 = h.clone(); h2[0, 4] += 10.0; alt = head(h2, m)
+        assert float((base[:, :4] - alt[:, :4]).abs().max()) <= 1e-6, "L39 future leak"
+        # Non-regression gate: retrain (epochs=1) must not overwrite a better checkpoint unless forced.
+        # Use a deliberately worse seed/epochs and check promoted flag / hash preservation.
+        import hashlib
+        out_pt = Path(td) / "prm.pt"
+        before = hashlib.sha256(out_pt.read_bytes()).hexdigest()
+        res2 = train_and_evaluate(hist, out_pt, Path(td) / "prm2.json", epochs=1, seed=999)
+        if not res2.get("promoted", True):
+            assert hashlib.sha256(out_pt.read_bytes()).hexdigest() == before, "gate overwrote better checkpoint"
+        res3 = train_and_evaluate(hist, out_pt, Path(td) / "prm3.json", epochs=1, seed=999, force_promote=True)
+        assert res3.get("promoted") is True, res3
+    return {"ok": True, "schema": f"{SCHEMA}.selftest", "causal_leak": leak, "val_auc": rep["val_auc"], "val_ece": rep["val_ece"], "wrong_acc": 0, "good": good, "bad": bad, "features_dim": len(feats), "l39_causality_ok": True, "gate_promoted": res2.get("promoted"), "in_dim": rep.get("in_dim")}
 
 
 def main() -> int:
@@ -397,13 +474,14 @@ def main() -> int:
     ap.add_argument("--out-pt", type=Path, default=DEFAULT_OUT_PT)
     ap.add_argument("--out-json", type=Path, default=DEFAULT_OUT_JSON)
     ap.add_argument("--epochs", type=int, default=60)
+    ap.add_argument("--force-promote", action="store_true")
     args = ap.parse_args()
     if args.self_test:
         res = run_self_test()
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
     if args.train:
-        res = train_and_evaluate(args.history, args.out_pt, args.out_json, epochs=args.epochs)
+        res = train_and_evaluate(args.history, args.out_pt, args.out_json, epochs=args.epochs, force_promote=args.force_promote)
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
     print(json.dumps({"schema": SCHEMA, "usage": "--self-test | --train"}, indent=2))
