@@ -209,6 +209,8 @@ pub struct AxondState {
     pub weight_pool: crate::ecosystem::ResidentWeightPool,
     pub signed_registry: crate::ecosystem::SignedRegistryClient,
     pub shield: crate::shield::ShieldEngine,
+    pub dbus_secrets: crate::keyring_store::FreedesktopSecretsAdapter,
+    pub ctap2: crate::keyring_store::Ctap2Fido2Verifier,
 }
 
 fn parse_calibration_key(params: &serde_json::Value) -> Result<crate::route::CalibrationKey, String> {
@@ -345,6 +347,8 @@ impl AxondState {
             "keyring.status" => self.rpc_keyring_status(sid),
             "keyring.unlock" => self.rpc_keyring_unlock(sid, &req.params),
             "keyring.lock" => self.rpc_keyring_lock(sid),
+            "keyring.dbus_call" => self.rpc_keyring_dbus_call(sid, &req.params),
+            "keyring.ctap2_verify" => self.rpc_keyring_ctap2_verify(sid, &req.params),
             "voice.status" => self.rpc_voice_status(sid),
             "voice.dispatch" => self.rpc_voice_dispatch(sid, &req.params),
             "intent.register" => self.rpc_intent_register(sid, &req.params),
@@ -2047,6 +2051,8 @@ impl AxondState {
             weight_pool: crate::ecosystem::ResidentWeightPool::new(4096),
             signed_registry: crate::ecosystem::SignedRegistryClient::default(),
             shield: crate::shield::ShieldEngine::new(),
+            dbus_secrets: crate::keyring_store::FreedesktopSecretsAdapter::new_in(root_dir.join("keyrings")),
+            ctap2: crate::keyring_store::Ctap2Fido2Verifier::new(),
         })
     }
 
@@ -2189,6 +2195,21 @@ impl AxondState {
         serde_json::to_value(&self.keyring.status()).map_err(|e| e.to_string())
     }
 
+    fn rpc_keyring_dbus_call(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let method = params.get("method").and_then(|v| v.as_str()).ok_or("keyring.dbus_call: missing `method`")?;
+        let inner = params.get("params").cloned().unwrap_or(serde_json::json!({}));
+        self.dbus_secrets.call(method, inner)
+    }
+    fn rpc_keyring_ctap2_verify(&mut self, sid: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+        let _sess = self.require_active_session(sid)?;
+        let pubk = crate::microvm_task::hex_decode(params.get("public_key").and_then(|v| v.as_str()).ok_or("missing public_key")?)?;
+        let sig = crate::microvm_task::hex_decode(params.get("signature").and_then(|v| v.as_str()).ok_or("missing signature")?)?;
+        let raw_count = params.get("sign_count").and_then(|v| v.as_u64()).ok_or("keyring.ctap2_verify: missing `sign_count`")?;
+        let sign_count = u32::try_from(raw_count).map_err(|_| "keyring.ctap2_verify: `sign_count` exceeds u32::MAX".to_string())?;
+        let ok = self.ctap2.verify(&pubk, params.get("rp_id").and_then(|v| v.as_str()).unwrap_or(""), params.get("client_data_json").and_then(|v| v.as_str()).unwrap_or(""), sign_count, &sig)?;
+        Ok(serde_json::json!({"verified": ok, "schema": crate::keyring_store::SCHEMA}))
+    }
     fn rpc_voice_status(&self, sid: &str) -> Result<serde_json::Value, String> {
         let _sess = self.require_active_session(sid)?;
         serde_json::to_value(&self.voice_copilot.status()).map_err(|e| e.to_string())
@@ -3262,6 +3283,8 @@ mod tests {
             weight_pool: crate::ecosystem::ResidentWeightPool::new(4096),
             signed_registry: crate::ecosystem::SignedRegistryClient::default(),
             shield: crate::shield::ShieldEngine::new(),
+            dbus_secrets: crate::keyring_store::FreedesktopSecretsAdapter::new(),
+            ctap2: crate::keyring_store::Ctap2Fido2Verifier::new(),
         }
     }
 

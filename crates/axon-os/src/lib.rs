@@ -31,6 +31,7 @@ pub mod hw_drivers;
 pub mod installer;
 pub mod interop;
 pub mod grant;
+pub mod keyring_store;
 pub mod killchan;
 pub mod latch;
 pub mod ledger;
