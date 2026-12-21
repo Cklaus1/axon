@@ -56,6 +56,10 @@ STAGE4_CHAMPION_TARGETS: list[tuple[str, str, str, str]] = [
     ("rigging_geom_3d_motion", "geom_3d_motion", "geom_3d_kinematic_attn", "CereWorld 3D Skeletal Rigging & Bone-Length Mocap Operator"),
     ("audio_music_sfx_hh", "music_sfx", "music_householder_dilated_conv", "CereWorld Adaptive Multi-Stem Music & Foley Operator"),
     ("sensory_gbuffer_dit", "sensory_gbuffer_dit", "sensory_gbuffer_", "CereWorld AxonGFX 5-Channel G-Buffer Edge-Locked Sensory Operator"),
+    # L180: open-domain champion slots (name_prefix='') — select by iso_score desc
+    ("verifier_calibrated_prm", "verifier", "", "CereWorld Open-Domain Calibrated Verifier / PRM Champion"),
+    ("router_contextual_champion", "router", "", "CereWorld Open-Domain Contextual Router Champion"),
+    ("vla_motor_champion", "vla_action_gen", "", "CereWorld VLA Motor Action Generation Champion"),
 ]
 
 
@@ -64,7 +68,9 @@ def select_champion_from_archive(
     domain: str,
     name_prefix: str,
 ) -> dict[str, Any] | None:
-    """Return the highest-IsoScore elite in `domain` matching `name_prefix` (or domain #1 fallback)."""
+    """Return the highest-IsoScore elite in `domain` matching `name_prefix` (or domain #1 fallback).
+    When `name_prefix` is empty (open-domain), rank all domain elites by iso_score directly.
+    """
     p = Path(archive_path)
     if not p.is_file():
         return None
@@ -75,8 +81,11 @@ def select_champion_from_archive(
     ]
     if not elites:
         return None
-    pref_matches = [e for e in elites if str(e.get("name") or "").startswith(name_prefix)]
-    pool = pref_matches if pref_matches else elites
+    if name_prefix:
+        pref_matches = [e for e in elites if str(e.get("name") or "").startswith(name_prefix)]
+        pool = pref_matches if pref_matches else elites
+    else:
+        pool = elites
     pool.sort(key=lambda e: float(e.get("iso_score") or 0.0), reverse=True)
     return pool[0]
 
