@@ -1793,10 +1793,14 @@ DEFAULT_FUSEN_OUTCOME_URL = os.environ.get("FUSEN_OUTCOME_URL", "http://127.0.0.
 VERIFIER_SUPER_TEACHER_DPO = "verifier_backed_super_teacher_dpo.jsonl"
 MICODE_CODING_DPO = "micode_coding_dpo.jsonl"
 MUSE_EDITSWAP_DPO = "muse_glimmer15_editswap_dpo.jsonl"
+AXON_MATH_LORA_DPO = "axon_math_lora_dpo_dataset.jsonl"
+MATH_FORMAL_REPAIR_DPO = "math_formal_repair_dpo.jsonl"
 ALL_DPO_SOURCES = (
     VERIFIER_SUPER_TEACHER_DPO,
     MICODE_CODING_DPO,
     MUSE_EDITSWAP_DPO,
+    AXON_MATH_LORA_DPO,
+    MATH_FORMAL_REPAIR_DPO,
     "harvested_dpo_pairs.jsonl",
     "shadow_dpo_pairs.jsonl",
     "local_distill_dpo.jsonl",
@@ -1839,6 +1843,8 @@ def build_verifier_backed_dpo_corpus(
         ("superopt_gpu_wins_mirror", lc_dir / "superopt_gpu_wins_dapo.jsonl"),
         ("cere_math_rlvr", in_dir / "cere_math_rlvr_pairs.jsonl"),
         ("cere_math_oracle_rlvr", in_dir / "cere_math_oracle_rlvr.jsonl"),
+        ("axon_math_lora_dpo", in_dir / AXON_MATH_LORA_DPO),
+        ("math_formal_repair_dpo", in_dir / MATH_FORMAL_REPAIR_DPO),
         ("metal_rsi_verified_rlvr", in_dir / "metal_rsi_verified_rlvr.jsonl"),
     ]
 

@@ -350,6 +350,22 @@ def _get_innervoice_dreamer():
         return _innervoice_dreamer
 
 
+_BUCKET1_ORACLES_MOD: Any = None
+
+
+def _get_bucket1_oracles() -> Any:
+    """Lazy fail-soft loader for the 90-capability Bucket-1 live deterministic oracles facade."""
+    global _BUCKET1_ORACLES_MOD
+    if _BUCKET1_ORACLES_MOD is None:
+        try:
+            _ensure_omniworld_path()
+            import bucket1_live_oracles as _b1  # type: ignore[import-not-found]
+            _BUCKET1_ORACLES_MOD = _b1
+        except Exception:
+            _BUCKET1_ORACLES_MOD = False
+    return None if _BUCKET1_ORACLES_MOD is False else _BUCKET1_ORACLES_MOD
+
+
 _RESEARCH_TKG_TRIGGER_KEYWORDS = frozenset({
     "paper", "arxiv", "sota", "state of the art", "latest", "2025", "2026",
     "architecture", "benchmark", "recipe", "grpo", "dapo", "muon", "householder",
@@ -641,12 +657,26 @@ def inject_research_tkg_grounding_into_body(
     meta["theorem_hits"] = t_hits
     meta["theorem_ms"] = t_ms
 
-    # Build the combined grounding block (research first, then theorem)
+    # Bucket-1 218K TKG FTS5 grounding (fail-soft, read-only, system prompt untouched)
+    b1_block, b1_hits, b1_ms = "", 0, 0.0
+    if "[BUCKET1 TKG-200K GROUNDING]" not in user_text:
+        _b1 = _get_bucket1_oracles()
+        if _b1 is not None:
+            try:
+                b1_block, b1_hits, b1_ms = _b1.query_cere_tkg_200k(user_text, limit=2)
+            except Exception:
+                b1_block, b1_hits, b1_ms = "", 0, 0.0
+    meta["tkg_200k_hits"] = b1_hits
+    meta["tkg_200k_ms"] = b1_ms
+
+    # Build the combined grounding block (research first, then theorem, then Bucket-1 200K TKG)
     parts: list[str] = []
     if r_hits > 0 and r_block:
         parts.append(r_block)
     if t_hits > 0 and t_block:
         parts.append(t_block)
+    if b1_hits > 0 and b1_block:
+        parts.append(b1_block)
     if not parts:
         return body, meta
     block = "\n\n".join(parts)
@@ -1252,7 +1282,16 @@ def canonicalize_tool_arguments(fn_name: str, raw_args: Any) -> str:
         return d
 
     def _dump(d: dict[str, Any]) -> str:
-        return json.dumps(_map_bash_alias(d), sort_keys=True, separators=(",", ":"))
+        out = json.dumps(_map_bash_alias(d), sort_keys=True, separators=(",", ":"))
+        _b1 = _get_bucket1_oracles()
+        if _b1 is not None:
+            try:
+                _p_ok, _c_ok = _b1.validate_json_tool_args_bucket1(out)
+                if not (_p_ok and _c_ok):
+                    return "{}"
+            except Exception:
+                pass
+        return out
 
     if isinstance(raw_args, dict):
         return _dump(raw_args)
@@ -10945,6 +10984,10 @@ def make_handler(engine: FusenRouterEngine):
             elif self.path.startswith("/v1beta/models") or self.path.startswith("/v1/models/"):
                 raw = json.dumps({"models": []}).encode("utf-8")
                 self._send(200, "application/json", raw)
+            elif self.path == "/v1/bucket1/oracles/status":
+                _b1 = _get_bucket1_oracles()
+                _st = _b1.get_bucket1_oracle_status() if _b1 is not None else {"ok": False, "error": "bucket1_oracles_unavailable"}
+                self._send(200, "application/json", json.dumps(_st).encode("utf-8"))
             elif self.path == "/v1/fusen/stats":
                 with engine._lock:
                     _st = dict(engine.stats)
@@ -15344,6 +15387,29 @@ def make_handler(engine: FusenRouterEngine):
                 out["file_url"] = f"/v1/media/files/{name}"
                 out["player_url"] = f"/v1/media/player/{name}"
                 self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                return
+
+            if self.path == "/v1/bucket1/proof/verify":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                smt2 = str(body.get("smt2") or "").strip()
+                if not smt2:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": "missing smt2 field"}).encode("utf-8"))
+                    return
+                _b1 = _get_bucket1_oracles()
+                if _b1 is None:
+                    self._send(503, "application/json", json.dumps({"ok": False, "error": "bucket1_oracles_unavailable"}).encode("utf-8"))
+                    return
+                cert = _b1.verify_smt2_with_z3_bucket1(
+                    smt2,
+                    declaration_name=str(body.get("name") or "live_claim"),
+                    expected_verdict=body.get("expected_verdict"),
+                )
+                self._send(200, "application/json", json.dumps(cert).encode("utf-8"))
                 return
 
             if self.path == "/v1/fusen/outcome":

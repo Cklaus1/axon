@@ -1177,7 +1177,15 @@ def _gpu0_util_pct() -> float | None:
         return None
 
 
-def _muse_edit_plan_preflight(
+def _resolve_edit_plan_preflight_model(muse_graduated: bool) -> str:
+    """Resolve model-agnostic edit-plan preflight backend (retires Muse automatically on graduation)."""
+    override = os.environ.get("AXON_EDIT_PLAN_MODEL", "").strip()
+    if override:
+        return override
+    return "cereworld" if muse_graduated else DEFAULT_MUSE_ROUTER_MODEL
+
+
+def _edit_plan_preflight(
     prompt: str,
     domain: str,
     repo: str | Path,
@@ -1187,7 +1195,7 @@ def _muse_edit_plan_preflight(
     model: str = DEFAULT_MUSE_ROUTER_MODEL,
     timeout_s: float = 12.0,
 ) -> tuple[str, float]:
-    """Fast GPU-1 Muse-1.5 5-line edit blueprint pre-flight to eliminate Attempt-1 0-edit stalls."""
+    """Fast 5-line edit blueprint pre-flight to eliminate Attempt-1 0-edit stalls."""
     t0 = time.perf_counter()
     files_hint = (", ".join(files[:8])) if files else "(infer from prompt)"
     user_msg = (
@@ -1224,6 +1232,37 @@ def _muse_edit_plan_preflight(
         return plan, round((time.perf_counter() - t0) * 1000.0, 2)
     except Exception:
         return "", round((time.perf_counter() - t0) * 1000.0, 2)
+
+
+def _consult_bucket1_live_oracles(prompt: str, diff_text: str = "") -> dict[str, Any]:
+    """Fail-soft bridge into `tools/omniworld/bucket1_live_oracles.py` (90 compiled Bucket-1 oracles + 218K TKG)."""
+    out: dict[str, Any] = {
+        "active": False,
+        "tkg_200k_block": "",
+        "tkg_200k_hits": 0,
+        "tkg_200k_ms": 0.0,
+        "formal_ok": True,
+        "formal_banned_hits": [],
+    }
+    try:
+        omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
+        if omni_dir not in sys.path:
+            sys.path.insert(0, omni_dir)
+        import bucket1_live_oracles as _b1
+
+        out["active"] = True
+        if prompt:
+            blk, hits, ms = _b1.query_cere_tkg_200k(prompt, limit=2)
+            out["tkg_200k_block"] = blk
+            out["tkg_200k_hits"] = int(hits)
+            out["tkg_200k_ms"] = float(ms)
+        if diff_text:
+            f_ok, f_hits = _b1.check_formal_banned_axioms(diff_text)
+            out["formal_ok"] = bool(f_ok)
+            out["formal_banned_hits"] = list(f_hits)
+    except Exception:
+        pass
+    return out
 
 
 def compute_attempt1_stall_cut_s(effective_timeout_s: int, gpu0_util_pct: float | None = None) -> int:
@@ -3171,18 +3210,29 @@ def run_micode_first(
     muse_ready = bool(invoke_fn is None and (not muse_graduated) and _is_muse_local_healthy())
     muse_tier15_used = False
     process_prm_stall_cut = False
-    muse_plan_preflight_used = False
-    muse_plan_preflight_ms = 0.0
-    if invoke_fn is None and muse_ready and not muse_graduated and len(prompt) >= 120:
-        _plan, muse_plan_preflight_ms = _muse_edit_plan_preflight(prompt, domain, repo, files)
+    edit_plan_preflight_used = False
+    edit_plan_preflight_ms = 0.0
+    edit_plan_preflight_model = _resolve_edit_plan_preflight_model(muse_graduated)
+    if invoke_fn is None and (muse_graduated or muse_ready) and len(prompt) >= 120:
+        _plan, edit_plan_preflight_ms = _edit_plan_preflight(
+            prompt, domain, repo, files, model=edit_plan_preflight_model
+        )
         if _plan:
             attempt_prompt = (
-                "[MUSE-1.5 EDIT BLUEPRINT — execute immediately, do not over-think]:\n"
+                f"[EDIT BLUEPRINT ({edit_plan_preflight_model}) — execute immediately, do not over-think]:\n"
                 + _plan[:900]
                 + "\n\n"
                 + attempt_prompt
             )
-            muse_plan_preflight_used = True
+            edit_plan_preflight_used = True
+
+    _b1_pre = _consult_bucket1_live_oracles(prompt if invoke_fn is None else "")
+    bucket1_oracles_active = bool(_b1_pre["active"])
+    bucket1_tkg_200k_hits = int(_b1_pre["tkg_200k_hits"])
+    bucket1_tkg_200k_ms = float(_b1_pre["tkg_200k_ms"])
+    bucket1_formal_ok = True
+    if _b1_pre["tkg_200k_block"]:
+        attempt_prompt = _b1_pre["tkg_200k_block"] + "\n\n" + attempt_prompt
 
     # Optional Stage-B K=2..8 Parallel Test-Time Search + Graft/PRM Rank + Top-M Sandbox + Traceback Repair
     k_eff = should_auto_enable_parallel_search(domain, task_class, int(k_candidates), disable_parallel_search=disable_auto_parallel_search)
@@ -3629,8 +3679,13 @@ def run_micode_first(
             "muse_tier15_used": muse_tier15_used,
             "muse_tier15_resolved": muse_tier15_resolved,
             "muse_dpo_harvested": muse_dpo_harvested,
-            "muse_plan_preflight_used": muse_plan_preflight_used,
-            "muse_plan_preflight_ms": muse_plan_preflight_ms,
+            "edit_plan_preflight_used": edit_plan_preflight_used,
+            "edit_plan_preflight_ms": edit_plan_preflight_ms,
+            "edit_plan_preflight_model": edit_plan_preflight_model,
+            "bucket1_oracles_active": bucket1_oracles_active,
+            "bucket1_tkg_200k_hits": bucket1_tkg_200k_hits,
+            "bucket1_tkg_200k_ms": bucket1_tkg_200k_ms,
+            "bucket1_formal_ok": _consult_bucket1_live_oracles("", last_diff)["formal_ok"] if last_diff else bucket1_formal_ok,
             "muse_graduated": muse_graduated,
             "process_prm_stall_cut": process_prm_stall_cut,
         }
@@ -3643,8 +3698,13 @@ def run_micode_first(
             "review_verdict": last_review_verdict,
             "sft_written": sft_written,
             "muse_dpo_harvested": muse_dpo_harvested,
-            "muse_plan_preflight_used": muse_plan_preflight_used,
-            "muse_plan_preflight_ms": muse_plan_preflight_ms,
+            "edit_plan_preflight_used": edit_plan_preflight_used,
+            "edit_plan_preflight_ms": edit_plan_preflight_ms,
+            "edit_plan_preflight_model": edit_plan_preflight_model,
+            "bucket1_oracles_active": bucket1_oracles_active,
+            "bucket1_tkg_200k_hits": bucket1_tkg_200k_hits,
+            "bucket1_tkg_200k_ms": bucket1_tkg_200k_ms,
+            "bucket1_formal_ok": receipt["bucket1_formal_ok"],
             "receipt_path": str(p["receipts"]),
             "task_class": task_class,
             "effective_timeout_s": effective_timeout_s,
@@ -3734,8 +3794,13 @@ def run_micode_first(
         "parallel_search": parallel_search_telemetry,
         "muse_tier15_used": muse_tier15_used,
         "muse_tier15_resolved": False,
-        "muse_plan_preflight_used": muse_plan_preflight_used,
-        "muse_plan_preflight_ms": muse_plan_preflight_ms,
+        "edit_plan_preflight_used": edit_plan_preflight_used,
+        "edit_plan_preflight_ms": edit_plan_preflight_ms,
+        "edit_plan_preflight_model": edit_plan_preflight_model,
+        "bucket1_oracles_active": bucket1_oracles_active,
+        "bucket1_tkg_200k_hits": bucket1_tkg_200k_hits,
+        "bucket1_tkg_200k_ms": bucket1_tkg_200k_ms,
+        "bucket1_formal_ok": _consult_bucket1_live_oracles("", last_diff)["formal_ok"] if last_diff else bucket1_formal_ok,
         "muse_graduated": muse_graduated,
         "process_prm_stall_cut": process_prm_stall_cut,
     }
@@ -3751,8 +3816,13 @@ def run_micode_first(
         "error": last_error[:500],
         "attempt_1_error": attempt_errors[0] if len(attempt_errors) >= 1 else "",
         "attempt_2_error": attempt_errors[1] if len(attempt_errors) >= 2 else "",
-        "muse_plan_preflight_used": muse_plan_preflight_used,
-        "muse_plan_preflight_ms": muse_plan_preflight_ms,
+        "edit_plan_preflight_used": edit_plan_preflight_used,
+        "edit_plan_preflight_ms": edit_plan_preflight_ms,
+        "edit_plan_preflight_model": edit_plan_preflight_model,
+        "bucket1_oracles_active": bucket1_oracles_active,
+        "bucket1_tkg_200k_hits": bucket1_tkg_200k_hits,
+        "bucket1_tkg_200k_ms": bucket1_tkg_200k_ms,
+        "bucket1_formal_ok": receipt["bucket1_formal_ok"],
         "task_class": task_class,
         "effective_timeout_s": effective_timeout_s,
         "failfast_saved_s": failfast_saved_s,
@@ -6214,13 +6284,19 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             )
             self.assertFalse(ok2)
 
-    def test_muse_edit_plan_preflight_failsoft_and_format(self) -> None:
-        plan, ms = _muse_edit_plan_preflight(
+    def test_edit_plan_preflight_failsoft_and_graduation_routing(self) -> None:
+        self.assertEqual(_resolve_edit_plan_preflight_model(False), DEFAULT_MUSE_ROUTER_MODEL)
+        self.assertEqual(_resolve_edit_plan_preflight_model(True), "cereworld")
+        plan, ms = _edit_plan_preflight(
             "Fix bug X in module Y", "python_rsi", "/tmp/repo", ["a.py"],
             url="http://127.0.0.1:1/unreachable", timeout_s=0.3,
         )
         self.assertEqual(plan, "")
         self.assertGreaterEqual(ms, 0.0)
+        b1 = _consult_bucket1_live_oracles("", "theorem t: (assert (> x 0)) sorry")
+        self.assertTrue(b1["active"])
+        self.assertFalse(b1["formal_ok"])
+        self.assertIn("sorry", b1["formal_banned_hits"])
 
 
 def main(argv: list[str] | None = None) -> int:
