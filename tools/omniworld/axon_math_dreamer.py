@@ -176,9 +176,19 @@ def sample_cross_domain_seeds(
     n_bridges: int = 4,
     rng_seed: int = 42,
 ) -> list[dict[str, Any]]:
-    """Phase 1: Sample cross-domain theorem pairs `(domA, thmA) x (domB, thmB)` for REM dreaming."""
-    by_domain: dict[str, list[dict[str, str]]] = {}
-    for p in seed_paths:
+    """Phase 1: Impact-steered sampling of cross-domain theorem pairs `(domA, thmA) x (domB, thmB)`.
+
+    Uses `axon_math_impact_rubric.impact_steering_weight` to exclude `I0` noise (synthetic/finite)
+    and prioritize `I2`/`I3`/`I4+` theorems & high-value Axon ecosystem domains.
+    """
+    expanded_paths = list(seed_paths)
+    if seed_paths:
+        hi_cand = seed_paths[0].parent / "HIGH_IMPACT_LEDGER.jsonl"
+        if hi_cand.exists() and hi_cand not in expanded_paths:
+            expanded_paths.append(hi_cand)
+
+    by_domain: dict[str, list[dict[str, Any]]] = {}
+    for p in expanded_paths:
         if not p.exists():
             continue
         try:
@@ -191,7 +201,7 @@ def sample_cross_domain_seeds(
                         rec = json.loads(line)
                     except json.JSONDecodeError:
                         continue
-                    if rec.get("kind") != "THEOREM_PROVED":
+                    if rec.get("kind") not in ("THEOREM_PROVED", "METAL_CERTIFIED"):
                         continue
                     dom = str(rec.get("domain", "")).strip()
                     stmt = str(rec.get("statement", "")).strip()
@@ -200,25 +210,58 @@ def sample_cross_domain_seeds(
                         continue
                     if dom == "lean_workbook" or rid.startswith("synth.u2.") or rid.startswith("graceful.prufer_"):
                         continue
-                    by_domain.setdefault(dom, []).append({"id": rid, "statement": stmt})
+                    grade = _impact_rubric.grade_discovery_impact(rec)
+                    steer_w = _impact_rubric.impact_steering_weight(grade["impact_tier"])
+                    if steer_w <= 0.0:
+                        continue
+                    by_domain.setdefault(dom, []).append(
+                        {"id": rid, "statement": stmt, "impact_tier": grade["impact_tier"], "weight": steer_w}
+                    )
         except OSError:
             continue
 
     # Merge built-in seeds for any domain missing or underrepresented
     for dom, items in BUILTIN_SEED_THEOREMS.items():
         if not by_domain.get(dom):
-            by_domain[dom] = list(items)
+            by_domain[dom] = [{**it, "impact_tier": "I2", "weight": 1.0} for it in items]
 
     domains = sorted(d for d, lst in by_domain.items() if lst)
     if len(domains) < 2:
         return []
 
+    # Impact-weighted domain selection (UCB-like exploration + mean impact weight + ecosystem priority)
+    eco_priority = {
+        "loopgate",
+        "meta_exec",
+        "axon_os",
+        "axon_cyber",
+        "axon_lang",
+        "axon_gfx",
+        "cerebuild",
+        "cereworld",
+        "archevolve",
+        "cere",
+        "axon_metal",
+        "cyber_crypto",
+    }
+    dom_weights: dict[str, float] = {}
+    for d in domains:
+        mean_w = sum(float(x.get("weight", 1.0)) for x in by_domain[d]) / max(1, len(by_domain[d]))
+        eco_bonus = 1.5 if d.lower() in eco_priority else 1.0
+        dom_weights[d] = max(0.25, mean_w * eco_bonus)
+
     rng = random.Random(rng_seed)
     bridges: list[dict[str, Any]] = []
     for idx in range(max(1, n_bridges)):
-        dom_a, dom_b = rng.sample(domains, 2)
-        thm_a = rng.choice(by_domain[dom_a])
-        thm_b = rng.choice(by_domain[dom_b])
+        w_list = [dom_weights[d] for d in domains]
+        dom_a = rng.choices(domains, weights=w_list, k=1)[0]
+        rem_doms = [d for d in domains if d != dom_a]
+        rem_w = [dom_weights[d] for d in rem_doms]
+        dom_b = rng.choices(rem_doms, weights=rem_w, k=1)[0]
+        thm_a_full = rng.choices(by_domain[dom_a], weights=[float(x.get("weight", 1.0)) for x in by_domain[dom_a]], k=1)[0]
+        thm_b_full = rng.choices(by_domain[dom_b], weights=[float(x.get("weight", 1.0)) for x in by_domain[dom_b]], k=1)[0]
+        thm_a = {"id": thm_a_full["id"], "statement": thm_a_full["statement"]}
+        thm_b = {"id": thm_b_full["id"], "statement": thm_b_full["statement"]}
         bridges.append(
             {
                 "bridge_id": f"rem_{rng_seed % 10000}_{idx}_{dom_a}_x_{dom_b}",
@@ -226,6 +269,7 @@ def sample_cross_domain_seeds(
                 "theorem_a": thm_a,
                 "domain_b": dom_b,
                 "theorem_b": thm_b,
+                "steering_tiers": [thm_a_full.get("impact_tier", "I2"), thm_b_full.get("impact_tier", "I2")],
             }
         )
     return bridges
@@ -778,6 +822,7 @@ def run_math_dream_cycle(
                         "statement_sha256": pr.get("statement_sha256"),
                         "interestingness_score": float(pr.get("impact_score", pr.get("interestingness_score", 0.6))),
                         "impact_tier": pr.get("impact_tier"),
+                        "sft_priority_weight": _impact_rubric.sft_priority_weight(str(pr.get("impact_tier", "I2"))),
                         "verified_method": f"MathDreamer({pr.get('dream_origin')}) -> {pr.get('method')}",
                         "cert_digest": pr.get("cert_digest"),
                         "witness": pr.get("witness"),

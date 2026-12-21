@@ -411,6 +411,10 @@ pub fn prove_sos_or_farkas(target: &Poly, hyps: &[Poly]) -> SosProofResult {
                 let pv = Poly::var(v);
                 sq_factors.push(pv.mul(&pv));
             }
+            for &v in tvars.iter().take(2) {
+                let centered = Poly::var(v).scale(&BigRat::from_i64(2)).sub(&Poly::from_i64(1));
+                sq_factors.push(centered.mul(&centered));
+            }
             for a in 0..tvars.len().min(3) {
                 for b in (a + 1)..tvars.len().min(3) {
                     let diff = Poly::var(tvars[a]).sub(&Poly::var(tvars[b]));

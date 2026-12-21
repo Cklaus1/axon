@@ -110,6 +110,20 @@ pub fn grade_impact_tier(
     non_trivial: bool,
     layer0_verified: bool,
 ) -> ImpactGrade {
+    grade_impact_tier_with_artifact(id, kind, domain, statement, method, non_trivial, layer0_verified, None)
+}
+
+/// Deterministic `I0–I5` Impact Rubric classifier with optional `downstream_artifact` path.
+pub fn grade_impact_tier_with_artifact(
+    id: &str,
+    kind: &str,
+    domain: &str,
+    statement: &str,
+    method: &str,
+    non_trivial: bool,
+    layer0_verified: bool,
+    downstream_artifact: Option<&str>,
+) -> ImpactGrade {
     let id_l = id.to_ascii_lowercase();
     let stmt_l = statement.to_ascii_lowercase();
     let meth_l = method.to_ascii_lowercase();
@@ -181,6 +195,10 @@ pub fn grade_impact_tier(
         "fermat",
         "metal",
         "divisorenum",
+        "ring",
+        "poly_cofactor",
+        "geometrypartition",
+        "statemachine",
     ]
     .iter()
     .any(|t| meth_l.contains(t));
@@ -214,6 +232,11 @@ pub fn grade_impact_tier(
             || meth_l.contains("metal_ct"))
     {
         return mk(ImpactTier::I3, 0.76);
+    }
+    if let Some(art) = downstream_artifact {
+        if !art.trim().is_empty() && kind == "THEOREM_PROVED" && nontrivial_m {
+            return mk(ImpactTier::I3, 0.79);
+        }
     }
 
     // I1: Trivial 1-step tactics or standard benchmark/base suites / known classical Schur S(2)=4
@@ -278,6 +301,8 @@ pub struct DiscoveryRecord {
     pub impact_tier: ImpactTier,
     #[serde(default)]
     pub impact_score: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub downstream_artifact: Option<String>,
     pub method: String,
     pub layer0_verified: bool,
     pub non_trivial: bool,
@@ -550,6 +575,7 @@ fn make_discovery(
         interestingness_score: interest,
         impact_tier: grade.tier,
         impact_score: grade.score,
+        downstream_artifact: None,
         method,
         layer0_verified,
         non_trivial,

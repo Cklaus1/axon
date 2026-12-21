@@ -3,6 +3,7 @@
 pub mod ast_math;
 pub mod crypto_verifier;
 pub mod domains;
+pub mod ecosystem_verifier;
 pub mod extract;
 pub mod frontier_hunter;
 pub mod oracle_analysis;
@@ -17,10 +18,12 @@ pub mod tactics;
 
 pub use ast_math::{parse_expr, parse_pred, Conjecture, MathExpr, MathPred, VarDomain};
 pub use domains::{
-    build_5domain_conjectures, grade_impact_tier, run_frontier_math_bench, run_frontier_rsi_cycle,
-    run_frontier_rsi_cycle_with_difficulty, score_interestingness, statement_sha256,
-    DiscoveryRecord, ImpactGrade, ImpactTier, RsiCycleReceipt,
+    build_5domain_conjectures, grade_impact_tier, grade_impact_tier_with_artifact,
+    run_frontier_math_bench, run_frontier_rsi_cycle, run_frontier_rsi_cycle_with_difficulty,
+    score_interestingness, statement_sha256, DiscoveryRecord, ImpactGrade, ImpactTier,
+    RsiCycleReceipt,
 };
+pub use ecosystem_verifier::{run_ecosystem_cert_suite, EcosystemCertItem, EcosystemCertReceipt};
 pub use extract::{
     extract_verified_bounded_add_to_metal, extract_verified_chacha_arx_mix_to_metal,
     extract_verified_ct_crypto_mask_to_metal, extract_verified_ntt_butterfly_to_metal,
@@ -1624,6 +1627,45 @@ mod tests {
         );
         assert_eq!(g_i4.tier, ImpactTier::I4);
         assert!(g_i4.tier > g_metal.tier && g_metal.tier > g_dream.tier && g_dream.tier > g_bench.tier && g_bench.tier > g_grace.tier);
+    }
+
+    #[test]
+    fn wave20_ecosystem_waves_abc_all_10_subsystems() {
+        let db = build_core_mathdb();
+        let rep = run_ecosystem_cert_suite(&db);
+        assert_eq!(rep.wrong_acc, 0);
+        assert!(
+            rep.all_certified,
+            "not all ecosystem checks certified: {}/{} (by_subsystem={:?})",
+            rep.total_certified,
+            rep.total_checks,
+            rep.by_subsystem
+        );
+        assert_eq!(rep.total_checks, 19);
+        assert_eq!(rep.subsystems_covered, 10);
+        let expected_subsystems = [
+            "loopgate",
+            "meta_exec",
+            "axon_os",
+            "axon_cyber",
+            "axon_lang",
+            "axon_gfx",
+            "cerebuild",
+            "cereworld",
+            "archevolve",
+            "cere",
+        ];
+        for sub in expected_subsystems {
+            assert!(
+                rep.by_subsystem.get(sub).copied().unwrap_or(0) >= 1,
+                "missing ecosystem subsystem: {sub}"
+            );
+        }
+        for d in &rep.discoveries {
+            assert_eq!(d.impact_tier, ImpactTier::I3, "expected I3 for {}", d.id);
+            let art = d.downstream_artifact.as_deref().unwrap_or("");
+            assert!(!art.is_empty(), "missing downstream_artifact on {}", d.id);
+        }
     }
 
     #[test]

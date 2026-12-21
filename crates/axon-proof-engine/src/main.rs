@@ -7,8 +7,8 @@ use axon_proof_db::{
 use axon_proof_engine::{
     audit_r1cs_json_circuit, certify_metal_kernel_suite, falsify_conjecture, parse_pred,
     run_frontier_hunter_suite, run_frontier_math_bench, run_frontier_rsi_cycle_with_difficulty,
-    grade_impact_tier, score_interestingness, statement_sha256, CliffPrmRecord, Conjecture,
-    DiscoveryRecord,
+    grade_impact_tier, run_ecosystem_cert_suite, score_interestingness, statement_sha256,
+    CliffPrmRecord, Conjecture, DiscoveryRecord,
     FalsifyBudget, ProofSession, SearchVerdict, VarDomain,
 };
 use serde::Deserialize;
@@ -241,6 +241,7 @@ fn main() {
                             interestingness_score: interest,
                             impact_tier: grade.tier,
                             impact_score: grade.score,
+                            downstream_artifact: None,
                             method: rep.method,
                             layer0_verified: true,
                             non_trivial: rep.non_trivial,
@@ -263,6 +264,7 @@ fn main() {
                             interestingness_score: interest,
                             impact_tier: grade.tier,
                             impact_score: grade.score,
+                            downstream_artifact: None,
                             method: rep.method,
                             layer0_verified: rep.falsify.exact_confirmed,
                             non_trivial: true,
@@ -305,6 +307,19 @@ fn main() {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(DEFAULT_AMDB_PATH));
             let rep = run_frontier_math_bench(&db_path);
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+        }
+        "certify-ecosystem" => {
+            let db_path = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_AMDB_PATH));
+            let db = if db_path.exists() {
+                MathDb::load_from_file(&db_path).unwrap_or_else(|_| build_core_mathdb())
+            } else {
+                build_core_mathdb()
+            };
+            let rep = run_ecosystem_cert_suite(&db);
             println!("{}", serde_json::to_string_pretty(&rep).unwrap());
         }
         "rsi-cycle" => {

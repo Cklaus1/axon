@@ -577,6 +577,9 @@ def run_math_intake_sync(
             cand["_paper"] = paper
             candidates.append(cand)
 
+    # Impact-steered ordering: prioritize I4-eligible formal-conjectures/Putnam/Lean-backed claims first!
+    candidates.sort(key=_impact_rubric.intake_candidate_priority_key)
+
     # Stage 3: Zero-trust Layer-0 Verification via `axon-proof prove-batch` (`WrongAcc == 0`)
     batch_out = reality_check_dreams(candidates, bin_path, amdb_path)
     by_id = {r["id"]: r for r in batch_out.get("results", [])}
@@ -636,6 +639,7 @@ def run_math_intake_sync(
                             "statement_sha256": res.get("statement_sha256", _sha256(cand["goal"])),
                             "interestingness_score": float(rec.get("impact_score", 0.6)),
                             "impact_tier": rec.get("impact_tier"),
+                            "sft_priority_weight": _impact_rubric.sft_priority_weight(str(rec.get("impact_tier", "I2"))),
                             "verified_method": f"IntakeSync({cand['paper_id']}) -> {res.get('method')}",
                             "cert_digest": res.get("cert_digest"),
                             "taint": "verified_clean_layer0",

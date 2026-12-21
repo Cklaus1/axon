@@ -104,7 +104,71 @@ _NONTRIVIAL_METHOD_TOKENS = (
     "fermat",
     "metal",
     "divisorenum",
+    "ring",
+    "poly_cofactor",
+    "geometrypartition",
+    "statemachine",
 )
+
+SFT_PRIORITY_WEIGHTS: dict[str, int] = {
+    "I0": 0,
+    "I1": 1,
+    "I2": 2,
+    "I3": 4,
+    "I4": 8,
+    "I5": 16,
+}
+
+IMPACT_STEERING_WEIGHTS: dict[str, float] = {
+    "I0": 0.0,
+    "I1": 0.25,
+    "I2": 1.0,
+    "I3": 3.0,
+    "I4": 6.0,
+    "I5": 10.0,
+}
+
+ECOSYSTEM_SUBSYSTEMS: tuple[str, ...] = (
+    "loopgate",
+    "meta_exec",
+    "axon_os",
+    "axon_cyber",
+    "axon_lang",
+    "axon_gfx",
+    "cerebuild",
+    "cereworld",
+    "archevolve",
+    "cere",
+    "axon_metal",
+    "cyber_crypto",
+    "compression",
+)
+
+
+def sft_priority_weight(tier: str) -> int:
+    """Training sample priority weight derived from `I0..I5` impact tier."""
+    return int(SFT_PRIORITY_WEIGHTS.get(str(tier or "I0").upper(), 1))
+
+
+def impact_steering_weight(tier: str) -> float:
+    """Search/dreaming UCB steering weight derived from `I0..I5` impact tier."""
+    return float(IMPACT_STEERING_WEIGHTS.get(str(tier or "I0").upper(), 0.25))
+
+
+def intake_candidate_priority_key(cand: dict[str, Any]) -> tuple[int, int, str]:
+    """Sort key putting `I4`-eligible external formal-conjectures/Putnam/Lean-backed papers first."""
+    name = str(cand.get("name") or "")
+    paper_id = str(cand.get("paper_id") or "")
+    tags = {str(t).lower() for t in (cand.get("lab_tags") or [])}
+    if name.startswith("lean_pull.") or paper_id.startswith("github:"):
+        bucket = 0  # I4-eligible formal-conjectures / PutnamBench direct Lean theorems
+    elif paper_id.startswith("arxiv:") and (tags & {"deepmind", "anthropic", "openai", "lean", "putnam"}):
+        bucket = 1  # Frontier lab / Lean-tagged arXiv conjectures
+    elif paper_id.startswith("arxiv:"):
+        bucket = 2
+    else:
+        bucket = 3
+    return (bucket, -len(tags), name)
 
 _TRIVIAL_METHOD_TOKENS = (
     "rfl",
@@ -275,7 +339,7 @@ def grade_discovery_impact(rec: dict[str, Any]) -> dict[str, Any]:
 
     is_crypto_or_metal_formal_audit = (
         kind == "THEOREM_PROVED"
-        and domain in ("cyber_crypto", "axon_metal")
+        and domain.lower() in ("cyber_crypto", "axon_metal")
         and any(
             tok in method.lower()
             for tok in ("r1cs_ideal", "multiroundtrail", "lipmaamoriai", "pqc(", "metal_ct")
@@ -287,7 +351,7 @@ def grade_discovery_impact(rec: dict[str, Any]) -> dict[str, Any]:
 
     if downstream_artifact and kind == "THEOREM_PROVED" and nontrivial_m:
         reasons.extend(["layer0_verified", f"downstream_artifact:{downstream_artifact}"])
-        return _pack("I3", 0.74)
+        return _pack("I3", 0.79)
 
     # --- I1: Known / Routine (trivial 1-step tactic or standard benchmark/base suite) ---
     if trivial_m:
@@ -439,6 +503,14 @@ def backfill_grade_all_ledgers(
         if rec["impact_tier"] == "I0" and rec.get("impact_reasons"):
             i0_reasons[rec["impact_reasons"][0]] += 1
 
+    ecosystem_i3_by_subsystem: dict[str, int] = {s: 0 for s in ECOSYSTEM_SUBSYSTEMS}
+    for r in high_impact_rows:
+        dom = str(r.get("domain") or "").lower()
+        if dom in ecosystem_i3_by_subsystem:
+            ecosystem_i3_by_subsystem[dom] += 1
+        elif dom:
+            ecosystem_i3_by_subsystem[dom] = ecosystem_i3_by_subsystem.get(dom, 0) + 1
+
     ts_et = datetime.now(ET_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
     summary = {
         "schema": SCHEMA,
@@ -447,6 +519,7 @@ def backfill_grade_all_ledgers(
         "source_row_counts": source_counts,
         "impact_tier_counts": tier_counts,
         "high_impact_total": len(high_impact_rows),
+        "ecosystem_i3_by_subsystem": ecosystem_i3_by_subsystem,
         "i0_breakdown": dict(i0_reasons.most_common(10)),
         "domain_tier_counts": domain_tier_counts,
         "high_impact_ledger_path": str(high_impact_ledger_path),
@@ -553,6 +626,36 @@ def self_test() -> int:
         }
     )
     assert g_ext["impact_tier"] == "I3" and g_ext["high_impact"], g_ext
+
+    # 5b. I3 via verified `downstream_artifact` ecosystem cert, and unverified rejection!
+    g_eco = grade_discovery_impact(
+        {
+            "id": "loopgate.merkle_gate.fail_closed_lrat",
+            "domain": "loopgate",
+            "kind": "THEOREM_PROVED",
+            "statement": "LoopGate fail-closed safety [C1 LRAT]",
+            "method": "O3:SAT_StateMachine -> Layer0 C1:LRAT",
+            "downstream_artifact": "crates/axon-loopgate-tee/src/merkle_gate.rs",
+            "layer0_verified": True,
+            "non_trivial": True,
+        }
+    )
+    assert g_eco["impact_tier"] == "I3" and g_eco["impact_score"] == 0.79 and g_eco["high_impact"], g_eco
+    g_eco_unv = grade_discovery_impact(
+        {
+            "id": "loopgate.fake_unverified",
+            "domain": "loopgate",
+            "kind": "THEOREM_PROVED",
+            "statement": "unverified claim",
+            "method": "O3:SAT_StateMachine",
+            "downstream_artifact": "crates/axon-loopgate-tee/src/merkle_gate.rs",
+            "layer0_verified": False,
+            "non_trivial": True,
+        }
+    )
+    assert g_eco_unv["impact_tier"] == "I0" and not g_eco_unv["high_impact"], g_eco_unv
+    assert sft_priority_weight("I3") > sft_priority_weight("I2") > sft_priority_weight("I1") > sft_priority_weight("I0")
+    assert impact_steering_weight("I4") > impact_steering_weight("I3") > impact_steering_weight("I2") > impact_steering_weight("I1") > impact_steering_weight("I0")
 
     # 6. I4: External formal-conjectures non-trivial proof
     g_i4 = grade_discovery_impact(

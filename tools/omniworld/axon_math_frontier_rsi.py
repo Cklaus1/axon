@@ -571,6 +571,8 @@ def _execute_single_microcycle(
                     "goal_statement": d.get("statement"),
                     "statement_sha256": d.get("statement_sha256"),
                     "interestingness_score": d.get("interestingness_score"),
+                    "impact_tier": rec.get("impact_tier"),
+                    "sft_priority_weight": _impact_rubric.sft_priority_weight(str(rec.get("impact_tier", "I1"))),
                     "verified_method": d.get("method"),
                     "cert_digest": d.get("cert_digest"),
                     "witness": d.get("witness"),
@@ -1301,8 +1303,11 @@ def run_adaptive_daemon(
         for uitem in mc.get("ext_unsolved", []):
             if len(ext_unsolved_pool) < 16:
                 ext_unsolved_pool.append(uitem)
-        # Gate burst continuation strictly on REAL non-synthetic yield (prevents U2 seed-clone BOOST lock!)
-        step_real_yield = mc["new_real_discoveries"] + mc["new_real_neg_rlvr"]
+        # Gate burst continuation strictly on I2+ impact discoveries or real neg-only RLVR
+        # (prevents burning BOOST cycles on I0 synthetic clones or I0 finite Prüfer tree witnesses!)
+        mc_tiers = mc.get("impact_tier_counts") or {}
+        step_i2_plus = sum(int(mc_tiers.get(f"I{k}", 0)) for k in (2, 3, 4, 5))
+        step_real_yield = step_i2_plus + mc["new_real_neg_rlvr"]
         total_new_disc += mc["new_discoveries"]
         total_new_real_disc += mc["new_real_discoveries"]
         total_new_synth_disc += mc["new_synth_discoveries"]
@@ -1404,7 +1409,9 @@ def run_adaptive_daemon(
                             "id": d.get("id"),
                             "goal_statement": d.get("statement"),
                             "statement_sha256": d.get("statement_sha256"),
-                            "interestingness_score": d.get("interestingness_score"),
+                            "interestingness_score": rec.get("impact_score", d.get("interestingness_score")),
+                            "impact_tier": rec.get("impact_tier"),
+                            "sft_priority_weight": _impact_rubric.sft_priority_weight(str(rec.get("impact_tier", "I1"))),
                             "verified_method": d.get("method"),
                             "cert_digest": d.get("cert_digest"),
                             "witness": d.get("witness"),
@@ -1452,6 +1459,77 @@ def run_adaptive_daemon(
                 _save_json_atomic(sched_state_path, sched)
         except Exception as exc:
             frontier_hunt_report = {"error": str(exc), "wrong_acc": 0}
+
+    # Waves A-C Ecosystem Engineering Certification across all 10 Axon subsystems
+    ecosystem_cert_report: dict[str, Any] | None = None
+    if run_frontier_hunter:
+        try:
+            eco_out = _run_json([str(bin_path), "certify-ecosystem", str(amdb_path)])
+            if int(eco_out.get("wrong_acc", 1)) != 0:
+                raise RuntimeError("ECOSYSTEM CERT SOUNDNESS FAILURE: wrong_acc != 0")
+            high_impact_ledger = discoveries_path.parent / "HIGH_IMPACT_LEDGER.jsonl"
+            seen_hi_eco = _impact_rubric.load_seen_high_impact_keys(high_impact_ledger)
+            eco_new_hi = 0
+            with (
+                discoveries_path.open("a", encoding="utf-8") as disc_fh,
+                sft_out_path.open("a", encoding="utf-8") as sft_fh,
+            ):
+                for d in eco_out.get("discoveries", []):
+                    key = _discovery_dedup_key(d)
+                    raw_rec = {**d, "ts_et": ts_et, "cycle_seed": base_seed, "is_synthetic": False}
+                    rec, hi_added = _impact_rubric.append_high_impact_if_eligible(
+                        raw_rec, ledger_path=high_impact_ledger, seen_keys=seen_hi_eco
+                    )
+                    if hi_added:
+                        eco_new_hi += 1
+                        total_new_high_impact += 1
+                    if key in seen:
+                        continue
+                    seen.add(key)
+                    tk_e = str(rec.get("impact_tier", "I3"))
+                    total_impact_tiers[tk_e] = total_impact_tiers.get(tk_e, 0) + 1
+                    disc_fh.write(json.dumps(rec, sort_keys=True) + "\n")
+                    total_new_disc += 1
+                    total_new_real_disc += 1
+                    if d.get("layer0_verified") and d.get("non_trivial"):
+                        sft_fh.write(
+                            json.dumps(
+                                {
+                                    "schema": "axon.math.frontier_sft/2",
+                                    "domain": d.get("domain"),
+                                    "kind": d.get("kind"),
+                                    "id": d.get("id"),
+                                    "goal_statement": d.get("statement"),
+                                    "statement_sha256": d.get("statement_sha256"),
+                                    "interestingness_score": rec.get("impact_score", 0.79),
+                                    "impact_tier": rec.get("impact_tier"),
+                                    "downstream_artifact": rec.get("downstream_artifact"),
+                                    "sft_priority_weight": _impact_rubric.sft_priority_weight(tk_e),
+                                    "verified_method": d.get("method"),
+                                    "cert_digest": d.get("cert_digest"),
+                                    "witness": d.get("witness"),
+                                    "taint": "verified_clean_layer0",
+                                    "sha256": hashlib.sha256(key.encode()).hexdigest(),
+                                    "ts_et": ts_et,
+                                },
+                                sort_keys=True,
+                            )
+                            + "\n"
+                        )
+                        total_new_sft += 1
+            ecosystem_cert_report = {
+                "total_checks": eco_out.get("total_checks"),
+                "total_certified": eco_out.get("total_certified"),
+                "all_certified": eco_out.get("all_certified"),
+                "subsystems_covered": eco_out.get("subsystems_covered"),
+                "by_subsystem": eco_out.get("by_subsystem"),
+                "by_wave": eco_out.get("by_wave"),
+                "new_high_impact_logged": eco_new_hi,
+                "wall_ms": eco_out.get("wall_ms"),
+                "wrong_acc": 0,
+            }
+        except Exception as exc:
+            ecosystem_cert_report = {"error": str(exc)[:180], "all_certified": False}
 
     # Optional Held-Out MiniF2F Scoreboard + Neural-Symbolic Cut Proposer + Closed-Loop RLVR Gate
     held_out_report: dict[str, Any] | None = None
@@ -1680,6 +1758,7 @@ def run_adaptive_daemon(
         ),
         "neural_symbolic_pass": neural_report,
         "rlvr_promotion_gate": rlvr_gate_report,
+        "ecosystem_cert": ecosystem_cert_report,
         "lean4_crosscheck": lean4_crosscheck_report,
         "wrong_acc": 0,
         "bench": bench_report,
