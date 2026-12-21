@@ -444,7 +444,8 @@ def _build_l38_canary_docker_cmd(artifact_path: Path) -> list[str]:
     """Clone exact live L39-Bridge-v2 container invocation + add 1-layer L38 prh_jepa_gru env."""
     info = json.loads(subprocess.check_output(["docker", "inspect", BASELINE_V2_CONTAINER], text=True))[0]
     image = info["Config"]["Image"]
-    cmd = info["Config"]["Cmd"] or []
+    entrypoint = info["Config"].get("Entrypoint") or []
+    cmd = info["Config"].get("Cmd") or []
     binds = info["HostConfig"]["Binds"] or []
     envs = [e for e in (info["Config"]["Env"] or []) if not e.startswith("CERE_CEREV6_PRH_JEPA_GRU=") and not e.startswith("PATH=")]
     envs.append(f"CERE_CEREV6_PRH_JEPA_GRU={artifact_path}")
@@ -457,11 +458,15 @@ def _build_l38_canary_docker_cmd(artifact_path: Path) -> list[str]:
         "--ipc", "host",
         "--ulimit", "memlock=-1",
     ]
+    if entrypoint:
+        out.extend(["--entrypoint", str(entrypoint[0])])
     for b in binds:
         out.extend(["-v", b])
     for e in envs:
         out.extend(["-e", e])
     out.append(image)
+    if len(entrypoint) > 1:
+        out.extend([str(x) for x in entrypoint[1:]])
     out.extend(cmd)
     return out
 
