@@ -6423,6 +6423,7 @@ class FusenRouterEngine:
                 run_library_selftest,
                 should_trigger_code_sandbox_tir,
                 verify_python_candidate,
+                build_calibrated_think_complexity_hint,
             )
         except Exception:
             return "skipped", raw
@@ -6665,6 +6666,26 @@ class FusenRouterEngine:
                             else:
                                 lib_test_code = test_code
                                 v = {"ok": False, "stage": "library_selftest", "error": st.get("error", ""), "samples_passed": 0}
+            except Exception:
+                pass
+        if v.get("ok") and v.get("stage") == "sample_io" and isinstance(v.get("complexity_risk"), dict) and v["complexity_risk"].get("high_risk"):
+            orig_passing_py_code = py_code
+            v = {
+                "ok": False, "stage": "complexity_risk",
+                "samples_passed": v.get("samples_passed", 0),
+                "error": "Complexity TLE risk: " + str(v["complexity_risk"].get("reason", "high algorithmic complexity")) + ". " + build_calibrated_think_complexity_hint(prompt),
+            }
+        if v.get("ok"):
+            try:
+                from dual_gpu_prm_search import score_diff_with_calibrated_prm, autonomous_oracle_verify_if_uncertain
+                prm_prob = float(score_diff_with_calibrated_prm(
+                    py_code, prescreen_prob=0.80, prm_completeness=float(v.get("prm_score", 1.0)),
+                    static_ok=True, verify_ok=True).get("combined_score", 0.85))
+                oracle_res = autonomous_oracle_verify_if_uncertain(py_code, prm_prob=prm_prob, threshold=0.75, language="python")
+                obj["code_sandbox_tir"] = {"autonomous_oracle": oracle_res}
+                if oracle_res.get("triggered") and not oracle_res.get("ok"):
+                    v = {"ok": False, "stage": "autonomous_oracle", "samples_passed": v.get("samples_passed", 0),
+                         "error": "Bucket-1 oracle failed: " + "; ".join(oracle_res.get("violations") or ["unknown"])[:300]}
             except Exception:
                 pass
         if v.get("ok"):
