@@ -153,6 +153,16 @@ def compute_frontier_rubric(
     if oracle_rep is None:
         oracle_rep = _read_json(tdir / "ORACLE_OVER_WEIGHTS_REPORT.json")
     prm_rep = _read_json(tdir / "archevolve_prm_verifier_report.json")
+    l39_prm = _read_json(tdir / "l39_hidden_critic_report.json")
+    prm_source = "archevolve_prm_verifier_report.json"
+    if (
+        isinstance(l39_prm, dict)
+        and l39_prm.get("ok")
+        and int(l39_prm.get("wrong_acc", 0)) == 0
+        and l39_prm.get("val_auc") is not None
+    ):
+        prm_rep = l39_prm
+        prm_source = "l39_hidden_critic_report.json"
     dr_sum = _read_json(tdir / "dual_review_summary.json")
     ab_l39 = _read_json(tdir / "CERED_G0_L39_BRIDGE_V2_AB_RECEIPT.json")
     router_rep = _read_json(tdir / "CEREWORLD_BASEFOLD_ROUTER_UNFREEZE_RECEIPT.json")
@@ -164,6 +174,7 @@ def compute_frontier_rubric(
         "MULTITURN_SANDBOX_RLVR_RECEIPT.json": mt_rlvr,
         "oracle_over_weights_report.json": oracle_rep,
         "archevolve_prm_verifier_report.json": prm_rep,
+        "l39_hidden_critic_report.json": l39_prm,
         "CERED_G0_L39_BRIDGE_V2_AB_RECEIPT.json": ab_l39,
         "CEREWORLD_BASEFOLD_ROUTER_UNFREEZE_RECEIPT.json": router_rep,
         "muse_bulk_rlvr_report.json": muse_rep,
@@ -420,6 +431,7 @@ def compute_frontier_rubric(
         },
         "axis_5_epistemic_calibration_safety": {
             "score": axis_5_score,
+            "prm_source": prm_source,
             "prm_val_auc": prm_auc,
             "prm_val_ece": prm_ece,
             "dual_review_false_approve_pct": fa_pct,

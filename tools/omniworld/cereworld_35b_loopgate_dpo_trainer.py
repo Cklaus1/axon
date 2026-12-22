@@ -323,7 +323,18 @@ def run_onpolicy_grpo_phase(
     dev = next(model.parameters()).device
     lm_chunk = _lm_chunk_for_max_len(max_len)
     rng = random.Random(seed)
-    schedule = [rng.randrange(len(grpo_rows)) for _ in range(steps)]
+    # Turn-masked Step-GRPO rows (messages + step_advantages) must be sampled at
+    # least max(1, steps // 2) times so the on-policy loop actually exercises the
+    # turn-masked path instead of uniformly missing it across all rows.
+    tm_indices = [i for i, r in enumerate(grpo_rows) if r.get("messages") and r.get("step_advantages")]
+    n_all = len(grpo_rows)
+    if tm_indices:
+        n_tm = max(1, steps // 2)
+        schedule = [rng.choice(tm_indices) for _ in range(n_tm)]
+        schedule += [rng.randrange(n_all) for _ in range(steps - n_tm)]
+        rng.shuffle(schedule)
+    else:
+        schedule = [rng.randrange(n_all) for _ in range(steps)]
     # Precompute frozen reference log-probs ONCE before any optimizer updates so
     # ratio = exp(cur - ref) and KL = (cur - ref)^2 measure real policy drift.
     ref_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
