@@ -6023,6 +6023,7 @@ class FusenRouterEngine:
         code: int,
         raw: bytes,
         is_stream: bool,
+        request_t0: float | None = None,
     ) -> tuple[str, bytes]:
         """Python/SymPy TIR verifier for hard math/competition answers on non-streaming OpenAI responses.
         Generates a verification script, runs it in a sandbox, and reconciles the answer via one bounded
@@ -6036,6 +6037,10 @@ class FusenRouterEngine:
             or not raw
             or bool(clean_body.get("tools"))
         ):
+            return "skipped", raw
+        _py_total_budget_s = float(os.environ.get("FUSEN_PYTHON_TIR_TOTAL_BUDGET_S", "175.0"))
+        _py_elapsed = max(0.0, time.perf_counter() - request_t0) if request_t0 is not None else 0.0
+        if _py_total_budget_s - _py_elapsed < 20.0:
             return "skipped", raw
         # Skip Python/SymPy TIR on Python function-completion / codegen prompts so it never fires
         # on HumanEval-style `def ...` bodies (e.g. gcd / mean_absolute_deviation) that merely use
@@ -6146,6 +6151,11 @@ class FusenRouterEngine:
                     "chat_template_kwargs": {"enable_thinking": True},
                 }
                 g_timeout = 65.0
+            if request_t0 is not None:
+                _repl_elapsed = time.perf_counter() - request_t0
+                if _py_total_budget_s - _repl_elapsed < 15.0:
+                    return ""
+                g_timeout = min(g_timeout, max(12.0, _py_total_budget_s - _repl_elapsed - 10.0))
             req_body = sanitize_qwen4_payload(g_payload, target_model=g_model, api_shape="openai")
             try:
                 g_code, _g_ct, g_raw = self._forward_http(
@@ -6533,7 +6543,9 @@ class FusenRouterEngine:
             except Exception:
                 pass
         # Spec-Adversarial Code Critic PRM for library engineering functions
-        if v.get("ok") and v.get("stage") == "import_smoke" and _tir_rem() >= 25.0:
+        _pl_cs = prompt.lower()
+        _is_complex_lib_spec = (len(prompt) >= 240) or (sc.get("total_checks", 0) > 0) or any(k in _pl_cs for k in ("task_func", "requirements:", "parameters:", "returns:", "raises:", "edge case", "bigcodebench", "library"))
+        if v.get("ok") and v.get("stage") == "import_smoke" and _is_complex_lib_spec and _tir_rem() >= 25.0:
             try:
                 target_model = resolve_gpu0_target_model(str(clean_body.get("model") or ""))
                 up_hdrs = dict(trace_hdrs)
@@ -7013,6 +7025,7 @@ class FusenRouterEngine:
         code: int,
         raw: bytes,
         is_stream: bool,
+        request_t0: float | None = None,
     ) -> tuple[str, bytes]:
         """Diff-PRM verification for unified-diff outputs on non-streaming OpenAI responses."""
         if (
@@ -7024,6 +7037,10 @@ class FusenRouterEngine:
             or bool(clean_body.get("tools"))
             or "unified diff" not in prompt.lower()
         ):
+            return "skipped", raw
+        _dp_total_budget_s = float(os.environ.get("FUSEN_DIFF_PRM_TOTAL_BUDGET_S", "150.0"))
+        _dp_elapsed = max(0.0, time.perf_counter() - request_t0) if request_t0 is not None else 0.0
+        if _dp_total_budget_s - _dp_elapsed < 20.0:
             return "skipped", raw
         try:
             obj = json.loads(raw.decode("utf-8"))
@@ -7050,6 +7067,8 @@ class FusenRouterEngine:
         if self.gpu0_token:
             up_hdrs["Authorization"] = f"Bearer {self.gpu0_token}"
         if sc.get("ok"):
+            if _dp_total_budget_s - _dp_elapsed < 60.0:
+                return "skipped", raw
             # Cross-Model Call-Stack Deepening PRM when secondary model family is configured
             if getattr(self, "qwen_tee_url", ""):
                 try:
@@ -7937,6 +7956,16 @@ class FusenRouterEngine:
                 with self._lock:
                     self.stats["tool_schema_bytes_minified"] += schema_bytes
 
+        if api_shape == "openai" and isinstance(clean_body.get("tools"), list) and clean_body["tools"] and (incoming_headers or {}).get("x-fusen-full-thinking") != "1":
+            _oai_msgs_n = len(clean_body.get("messages") or [])
+            _oai_cap = int(os.environ.get("FUSEN_OPENAI_TOOL_THINKING_CAP", "4096"))
+            if _oai_msgs_n >= 3:
+                if not isinstance(clean_body.get("thinking_budget"), int) or int(clean_body["thinking_budget"]) > _oai_cap:
+                    clean_body["thinking_budget"] = _oai_cap
+                _mt = clean_body.get("max_tokens")
+                if isinstance(_mt, int) and 4096 <= _mt < 24576:
+                    clean_body["max_tokens"] = min(CERED_MAX_TOKENS, 24576)
+
         if api_shape == "anthropic":
             clean_body = lgo.canonicalize_anthropic_request(clean_body)["canonical_request"]
             # #28 Epoch-only compaction: NEVER rollingly mutate `messages[N-4]` on every turn (which busts Anthropic cache!).
@@ -8636,7 +8665,8 @@ class FusenRouterEngine:
                     if fg_status in ("deterministic", "repaired"):
                         extra_out["X-Fusen-Format-Guard"] = fg_status
                     tir_status, raw = self._maybe_python_tir_gpu0(
-                        api_shape, endpoint_suffix, prompt, plan, clean_body, incoming_headers, trace_hdrs, code, raw, is_stream
+                        api_shape, endpoint_suffix, prompt, plan, clean_body, incoming_headers, trace_hdrs, code, raw, is_stream,
+                        request_t0=t0,
                     )
                     if tir_status == "verified":
                         extra_out["X-Fusen-Python-TIR"] = "verified"
@@ -8647,7 +8677,8 @@ class FusenRouterEngine:
                     if cs_status in ("verified", "repaired"):
                         extra_out["X-Fusen-Code-TIR"] = cs_status
                     dp_status, raw = self._maybe_diff_prm_gpu0(
-                        api_shape, endpoint_suffix, prompt, clean_body, incoming_headers, trace_hdrs, code, raw, is_stream
+                        api_shape, endpoint_suffix, prompt, clean_body, incoming_headers, trace_hdrs, code, raw, is_stream,
+                        request_t0=t0,
                     )
                     if dp_status in ("verified", "repaired"):
                         extra_out["X-Fusen-Diff-PRM"] = dp_status
