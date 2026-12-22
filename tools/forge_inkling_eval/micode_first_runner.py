@@ -3353,7 +3353,7 @@ def run_micode_first(
         k_eff = 4
     explicit_parallel = bool(enable_parallel_search or int(k_candidates) > 1 or candidate_gen_fn is not None)
     # Avoid starving auto-parallel workers on tight (<120s) budgets where K=2..4 splits leave <60s/worker
-    if not explicit_parallel and k_eff > 1 and effective_timeout_s < 120:
+    if not explicit_parallel and k_eff > 1 and (effective_timeout_s < 120 or (task_class == 'greenfield_large' and effective_timeout_s < 300)):
         k_eff = 1
     use_parallel = bool(explicit_parallel or k_eff > 1)
     if use_parallel:

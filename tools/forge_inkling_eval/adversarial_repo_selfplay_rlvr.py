@@ -52,6 +52,22 @@ DEFAULT_LIVE_TARGETS: tuple[tuple[str, str], ...] = (
     ("tools/forge_inkling_eval/git_history_rlvr_miner.py", "{python} {file} --self-test"),
     ("tools/omniworld/micode_toolcall_trajectory_harvester.py", "{python} {file} --self-test"),
     ("tools/forge_inkling_eval/adversarial_repo_selfplay_rlvr.py", "{python} {file} --self-test"),
+    ("tools/forge_inkling_eval/archevolve_router_champion.py", "{python} {file} --self-test"),
+    ("tools/forge_inkling_eval/archevolve_prm_verifier.py", "{python} {file} --self-test"),
+    ("tools/forge_inkling_eval/archevolve_stage4_promoter.py", "{python} {file} --self-test"),
+    ("tools/forge_inkling_eval/cereworld_frontier_rubric.py", "{python} {file} --self-test"),
+    ("tools/forge_inkling_eval/code_sandbox_tir.py", "{python} {file} --self-test"),
+    ("tools/forge_inkling_eval/citation_tkg_guard.py", "{python} {file} --self-test"),
+    ("tools/forge_inkling_eval/decision_prm_engine.py", "{python} {file} --self-test"),
+    ("tools/forge_inkling_eval/cerestep_compiler.py", "{python} {file} --self-test"),
+    ("tools/forge_inkling_eval/axon_rsi_health_watchdog.py", "{python} {file} --self-test"),
+    ("tools/forge_inkling_eval/action_macro_vla_bridge.py", "{python} {file} --self-test"),
+    ("tools/forge_inkling_eval/arc_grid_synthesis_slot.py", "{python} {file} --self-test"),
+    ("tools/forge_inkling_eval/axon_pod_sandbox.py", "{python} {file} --self-test"),
+    ("tools/forge_inkling_eval/coding_agent_toolkit.py", "{python} {file} --self-test"),
+    ("tools/forge_inkling_eval/concept_pred_rsi.py", "{python} {file} --self-test"),
+    ("tools/omniworld/train_qwen4_dflash4_drafter.py", "{python} {file} --self-test"),
+    ("tools/omniworld/cereworld_neural_audio_studio.py", "{python} {file} --self-test"),
 )
 
 _THINK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
@@ -579,11 +595,27 @@ def run_selfplay_episode(
     grpo_rows: list[dict[str, Any]] = []
     tc_rows: list[dict[str, Any]] = []
     ts_utc = datetime.now(timezone.utc).isoformat()
+    def _concat_assistant_turns(turns: list[dict[str, Any]]) -> str:
+        return "\n\n".join(str(t.get("assistant_text") or "") for t in turns if t.get("assistant_text"))
+
+    # Select a rejected trajectory for DPO preference pair: prefer an unsolved
+    # rollout from the same group; otherwise use the concise 0-edit stall contrast.
+    def _pick_rejected_traj(idx: int) -> str:
+        unsolved = [r for r in rollouts if r["rollout_idx"] != idx and not r["solved"]]
+        if unsolved:
+            return _concat_assistant_turns(unsolved[0]["turns"]) or "No file edit emitted (0-edit stall)."
+        return "No file edit emitted (0-edit stall)."
+
     for r in rollouts:
         if not r["solved"]:
             continue
         user_prompt = r["messages"][1]["content"] if len(r["messages"]) > 1 else ""
-        chosen_resp = "\n\n".join(str(t.get("assistant_text") or "") for t in r["turns"] if t.get("assistant_text"))
+        chosen_resp = _concat_assistant_turns(r["turns"])
+        rejected_resp = _pick_rejected_traj(r["rollout_idx"])
+        step_advs = r["step_advantages"]
+        pos_advs = [a for a in step_advs if a > 0]
+        chosen_adv = round(max(0.25, sum(pos_advs) / max(1, len(pos_advs))), 4) + 0.5 if pos_advs else 0.75
+        rejected_adv = -1.0
         dedup_key = hashlib.sha256(
             f"{src_path.name}|{bug_meta.get('old')}|{bug_meta.get('new')}|{chosen_resp}".encode("utf-8")
         ).hexdigest()[:24]
@@ -600,6 +632,10 @@ def run_selfplay_episode(
             "group_advantage": r["group_advantage"],
             "step_advantages": r["step_advantages"],
             "turns_used": r["turns_used"],
+            "chosen_trajectory": chosen_resp,
+            "rejected_trajectory": rejected_resp,
+            "chosen_advantage": chosen_adv,
+            "rejected_advantage": rejected_adv,
             "wrong_acc": 0,
             "dedup_sha256": dedup_key,
         })
@@ -612,6 +648,10 @@ def run_selfplay_episode(
             "messages": r["messages"],
             "step_advantages": r["step_advantages"],
             "reward": 1.0,
+            "chosen_trajectory": chosen_resp,
+            "rejected_trajectory": rejected_resp,
+            "chosen_advantage": chosen_adv,
+            "rejected_advantage": rejected_adv,
             "wrong_acc": 0,
             "dedup_sha256": dedup_key,
         })
@@ -750,6 +790,13 @@ def run_self_test() -> dict[str, Any]:
         assert ep["ok"] is True and ep["wrong_acc"] == 0, ep
         assert ep["solved_rollouts"] == 1 and ep["emitted_grpo"] == 1 and ep["emitted_toolcall"] == 1, ep
         assert ep["step_advantages_sample"] == [0.25, 1.0], ep
+        # DPO preference-pair fields are present and valid for each emitted row
+        emitted_grpo_rows = [json.loads(ln) for ln in grpo_out.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(emitted_grpo_rows) >= 1, "expected at least one emitted grpo row"
+        for row in emitted_grpo_rows:
+            assert "chosen_trajectory" in row and isinstance(row["chosen_trajectory"], str), row
+            assert "rejected_trajectory" in row and isinstance(row["rejected_trajectory"], str), row
+            assert isinstance(row["chosen_advantage"], (int, float)) and row["chosen_advantage"] > 0, row
         # Original file must be 100% untouched
         assert target.read_text(encoding="utf-8") == sample_code
         # Dedup check: re-appending identical rows writes 0 duplicates
@@ -764,6 +811,8 @@ def run_self_test() -> dict[str, Any]:
         "adv_fail": adv_fail,
         "sandbox_episode_ok": True,
         "dedup_ok": True,
+        "dpo_pref_pair_ok": True,
+        "live_targets_count": len(DEFAULT_LIVE_TARGETS),
         "wrong_acc": 0,
     }
 
