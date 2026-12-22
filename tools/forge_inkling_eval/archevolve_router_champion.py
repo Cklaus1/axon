@@ -74,6 +74,9 @@ def score_prompt_complexity_with_champion(prompt: str, *, op_path=DEFAULT_CHAMPI
     except Exception:
         return {"available": False, "complexity_score": 0.5, "recommended_tier": "tier1_gpu0_cereworld"}
 
+def score_batch_prompts(prompts: list[str], *, op_path: Path = DEFAULT_CHAMPION_OP, pt_path: Path = DEFAULT_CHAMPION_PT) -> list[dict[str, Any]]:
+    return [score_prompt_complexity_with_champion(prompt, op_path=op_path, pt_path=pt_path) for prompt in prompts]
+
 def verify_dflash_and_nvfp4_readiness(dflash_path=DEFAULT_DFLASH_SAFETENSORS, aicere_root=DEFAULT_AICERE_ROOT) -> dict[str, Any]:
     dflash: dict[str, Any] = {"path": str(dflash_path), "exists": Path(dflash_path).is_file(), "tensor_count": 0, "finite": False, "sha256_prefix": None, "bytes": 0}
     dflash_ok = False
@@ -132,6 +135,9 @@ def _self_test() -> int:
     complex_ = score_prompt_complexity_with_champion("Implement a concurrent, type-safe, backpressure-aware streaming parser with retries, circuit breakers, and differential fuzzing for a distributed KV store.")
     assert short["available"] and complex_["available"], (short, complex_)
     assert 0.0 <= short["complexity_score"] <= 1.0 and 0.0 <= complex_["complexity_score"] <= 1.0
+    batch = score_batch_prompts(["hi", "implement O(log n) digit DP"])
+    assert len(batch) == 2, batch
+    assert all("complexity_score" in item and "recommended_tier" in item for item in batch), batch
     readiness = verify_dflash_and_nvfp4_readiness()
     assert readiness["dflash"]["tensor_count"] > 0 and readiness["dflash"]["finite"], readiness
     print(json.dumps({"ok": True, "causality_leak": leak, "short": short, "complex": complex_, "readiness_ok": readiness["ok"], "dflash": readiness["dflash"], "nvfp4_kv": {k: readiness["nvfp4_kv"].get(k) for k in ("cere_kv_dtype_wired", "nvfp4_present")}}, indent=2))
