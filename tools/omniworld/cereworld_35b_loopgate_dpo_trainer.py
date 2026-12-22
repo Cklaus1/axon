@@ -814,6 +814,8 @@ def main() -> int:
         live_behavioral_gate=args.live_behavioral_gate, behavioral_endpoint=args.behavioral_endpoint,
     )
     print(json.dumps(res, indent=2))
+    if res.get("status") in ("skipped_blackout", "skipped_insufficient_gpu0_vram"):
+        return 0
     return 0 if res.get("ok", True) else 1
 
 

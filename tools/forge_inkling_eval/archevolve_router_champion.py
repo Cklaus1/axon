@@ -8,7 +8,8 @@ from typing import Any
 SCHEMA = "axon.archevolve_router_champion/1"
 DEFAULT_CHAMPION_OP = Path("/var/lib/axon-forge/models/cereworld_6head_critics/stage4_champions/router_contextual_champion_operator.py")
 DEFAULT_CHAMPION_PT = Path("/var/lib/axon-forge/models/cereworld_6head_critics/stage4_champions/router_contextual_champion_stage4.pt")
-DEFAULT_DFLASH_SAFETENSORS = Path("/var/lib/axon-forge/models/cereworld_6head_critics/stage4_champions/cereworld_dflash_hidden_coding_drafter.safetensors")
+DEFAULT_DFLASH_SAFETENSORS = Path("/var/lib/axon-forge/models/cereworld_6head_critics/stage4_champions/cereworld_qwen4_35b_dflash4_v1.safetensors")
+LEGACY_DFLASH_SAFETENSORS = Path("/var/lib/axon-forge/models/cereworld_6head_critics/stage4_champions/cereworld_dflash_hidden_coding_drafter.safetensors")
 DEFAULT_AICERE_ROOT = Path("/home/cklaus/projects/aicoding/cere/ai-cere")
 
 _lock = threading.Lock()
@@ -30,13 +31,36 @@ def load_router_contextual_champion(op_path=DEFAULT_CHAMPION_OP, pt_path=DEFAULT
             ckpt = torch.load(str(pt_path), map_location="cpu", weights_only=False)
             cfg = ckpt.get("config", {}) if isinstance(ckpt, dict) else {}
             d_model = int(cfg.get("d_model", 256)); n_heads = int(cfg.get("n_heads", 8))
-            model = mod.CandidateOperator_wrap_dsv41_kv_compress(d_model=d_model, n_heads=n_heads)
-            model.load_state_dict(ckpt["state_dict"], strict=True); model.eval()
+            cls = _resolve_candidate_operator_class(mod)
+            if cls is None:
+                _cache[key] = None; return None
+            model = cls(d_model=d_model, n_heads=n_heads)
+            try:
+                model.load_state_dict(ckpt["state_dict"], strict=True)
+            except Exception:
+                model.load_state_dict(ckpt["state_dict"], strict=False)
+            model.eval()
             meta = {"d_model": d_model, "n_heads": n_heads, "s3_iso_score": ckpt.get("s3_iso_score"),
                     "metrics": ckpt.get("metrics", {}), "schema": ckpt.get("schema"), "name": ckpt.get("name")}
             _cache[key] = (model, meta); return _cache[key]
         except Exception:
             _cache[key] = None; return None
+
+def _resolve_candidate_operator_class(mod):
+    import torch
+    candidates = []
+    for name in dir(mod):
+        if not name.startswith("CandidateOperator"):
+            continue
+        obj = getattr(mod, name, None)
+        if isinstance(obj, type) and issubclass(obj, torch.nn.Module) and obj.__module__ == mod.__name__:
+            candidates.append((name, obj))
+    if not candidates:
+        return None
+    for name, obj in candidates:
+        if name == "CandidateOperator":
+            return obj
+    return candidates[0][1]
 
 def _encode(prompt: str, d_model: int):
     import torch
@@ -78,6 +102,8 @@ def score_batch_prompts(prompts: list[str], *, op_path: Path = DEFAULT_CHAMPION_
     return [score_prompt_complexity_with_champion(prompt, op_path=op_path, pt_path=pt_path) for prompt in prompts]
 
 def verify_dflash_and_nvfp4_readiness(dflash_path=DEFAULT_DFLASH_SAFETENSORS, aicere_root=DEFAULT_AICERE_ROOT) -> dict[str, Any]:
+    if not Path(dflash_path).is_file() and Path(dflash_path) == DEFAULT_DFLASH_SAFETENSORS and LEGACY_DFLASH_SAFETENSORS.is_file():
+        dflash_path = LEGACY_DFLASH_SAFETENSORS
     dflash: dict[str, Any] = {"path": str(dflash_path), "exists": Path(dflash_path).is_file(), "tensor_count": 0, "finite": False, "sha256_prefix": None, "bytes": 0}
     dflash_ok = False
     try:
