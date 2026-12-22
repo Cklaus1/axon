@@ -632,6 +632,11 @@ def inject_research_tkg_grounding_into_body(
     if disable or os.environ.get("AXON_RESEARCH_TKG_ENABLE", "1") == "0":
         return body, meta
 
+    # Never mutate tool-calling agent turns (e.g. micode) unless explicitly forced;
+    # injecting Research TKG text into tool-agent user turns breaks OpenAI tool calling.
+    if not force and isinstance(body.get("tools"), list) and len(body["tools"]) > 0:
+        return body, meta
+
     messages = body.get("messages")
     if not isinstance(messages, list):
         return body, meta
