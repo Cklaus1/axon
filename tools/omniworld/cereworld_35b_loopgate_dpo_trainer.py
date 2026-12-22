@@ -135,6 +135,39 @@ def chunked_sequence_logprob_and_loss(
     return mean_loss, torch.stack(seq_lps), acc
 
 
+def compute_step_grpo_row_weights(
+    step_advantages: Sequence[float] | None,
+    chosen_adv: float = 1.0,
+    rejected_adv: float = -1.0,
+) -> tuple[float, float]:
+    """Convert turn-level Step-GRPO process advantages into clamped (chosen_adv, rejected_adv) row weights.
+
+    When `step_advantages` is a non-empty list of finite floats, the chosen advantage is
+    amplified by the mean positive advantage and the rejected penalty by the negative-turn
+    fraction, so failing/stalled turns push the preference harder. Both outputs are bounded
+    and the rejected advantage is always negative. Otherwise an unamplified fallback is used.
+    """
+    def _finite(v: Any) -> bool:
+        try:
+            return v is not None and float(v) == float(v) and abs(float(v)) != float("inf")
+        except (TypeError, ValueError):
+            return False
+
+    valid = (
+        isinstance(step_advantages, (list, tuple))
+        and len(step_advantages) > 0
+        and all(_finite(a) for a in step_advantages)
+    )
+    if valid:
+        n = len(step_advantages)
+        pos_mean = sum(max(0.0, float(a)) for a in step_advantages) / n
+        neg_frac = sum(1 for a in step_advantages if float(a) < 0.0) / n
+        eff_chosen = max(0.25, min(2.0, abs(float(chosen_adv)) * (0.75 + pos_mean)))
+        eff_rejected = -max(0.25, min(2.5, abs(float(rejected_adv)) * (1.0 + 0.5 * neg_frac)))
+        return (round(eff_chosen, 4), round(eff_rejected, 4))
+    return (max(0.1, abs(float(chosen_adv))), -max(0.1, abs(float(rejected_adv))))
+
+
 def load_multiturn_grpo_rows(grpo_path: Path = DEFAULT_MULTITURN_GRPO, max_rows: int = 128) -> list[dict[str, Any]]:
     """Load on-policy multi-turn GRPO rows from JSONL. Fail-soft (returns [] on any I/O error)."""
     if not grpo_path.is_file():
@@ -166,10 +199,21 @@ def load_multiturn_grpo_rows(grpo_path: Path = DEFAULT_MULTITURN_GRPO, max_rows:
                 ra = float(r.get("rejected_advantage", -1.0))
             except (TypeError, ValueError):
                 ra = -1.0
-            rows.append({
+            step_advs: list[float] | None = None
+            raw_sa = r.get("step_advantages")
+            if isinstance(raw_sa, list) and len(raw_sa) > 0:
+                try:
+                    step_advs = [float(x) for x in raw_sa]
+                except (TypeError, ValueError):
+                    step_advs = None
+            eff_ca, eff_ra = compute_step_grpo_row_weights(step_advs, ca, ra)
+            row: dict[str, Any] = {
                 "prompt": prompt, "chosen": chosen, "rejected": rejected,
-                "chosen_advantage": ca, "rejected_advantage": ra,
-            })
+                "chosen_advantage": eff_ca, "rejected_advantage": eff_ra,
+            }
+            if step_advs is not None:
+                row["step_advantages"] = step_advs
+            rows.append(row)
     except Exception:
         return []
     return rows
@@ -215,6 +259,7 @@ def run_onpolicy_grpo_phase(
             ref_cache[idx] = (ref_lpc.detach(), ref_lpr.detach())
     opt = torch.optim.AdamW(model.trainable_lora_parameters(), lr=lr, weight_decay=0.01)
     total_kl = 0.0
+    step_weighted_rows = sum(1 for row in grpo_rows if row.get("step_advantages"))
     loss_start: float | None = None
     loss_end = 0.0
     model.train()
@@ -225,8 +270,17 @@ def run_onpolicy_grpo_phase(
         ref_lpc, ref_lpr = ref_cache[idx]
         _, cur_lpc, _ = chunked_sequence_logprob_and_loss(model, bc, pc)
         _, cur_lpr, _ = chunked_sequence_logprob_and_loss(model, br, pr)
-        ca = max(0.1, abs(float(row.get("chosen_advantage", 1.0))))
-        ra = -max(0.1, abs(float(row.get("rejected_advantage", -1.0))))
+        if row.get("step_advantages"):
+            ca, ra = compute_step_grpo_row_weights(
+                row["step_advantages"],
+                float(row.get("chosen_advantage", 1.0)),
+                float(row.get("rejected_advantage", -1.0)),
+            )
+            ca = max(0.1, abs(ca))
+            ra = -max(0.1, abs(ra))
+        else:
+            ca = max(0.1, abs(float(row.get("chosen_advantage", 1.0))))
+            ra = -max(0.1, abs(float(row.get("rejected_advantage", -1.0))))
         ratio_c = torch.exp((cur_lpc - ref_lpc).clamp(-4.0, 4.0))
         ratio_r = torch.exp((cur_lpr - ref_lpr).clamp(-4.0, 4.0))
         pg_c = -torch.minimum(ratio_c * ca, ratio_c.clamp(1.0 - clip_eps, 1.0 + clip_eps) * ca)
@@ -247,6 +301,7 @@ def run_onpolicy_grpo_phase(
         "applied": True,
         "steps": steps,
         "rows_used": len(grpo_rows),
+        "step_grpo_weighted_rows": step_weighted_rows,
         "mean_kl": round(mean_kl, 6),
         "loss_start": round(loss_start, 6) if loss_start is not None else 0.0,
         "loss_end": round(loss_end, 6),
@@ -666,6 +721,25 @@ def run_self_test() -> dict[str, Any]:
         abi_ok=True,
     )
     assert good["promoted"] is True
+
+    # 2b. Step-GRPO turn-level process advantages: clean trajectories & load round-trip
+    eff_c, eff_r = compute_step_grpo_row_weights([0.25, 1.0], 1.0, -1.0)
+    assert eff_c > 1.0, eff_c  # clean trajectory (mean pos adv 0.625) amplifies chosen
+    assert eff_r < 0.0 and eff_r == -1.0
+    eff_c2, eff_r2 = compute_step_grpo_row_weights([-0.5, -1.0], 1.0, -1.0)
+    assert eff_c2 == 0.75, eff_c2  # no positive turns -> base * (0.75 + 0)
+    assert abs(eff_r2) > 1.0 and eff_r2 < 0.0  # stall/fail turns escalate the penalty
+    eff_c3, eff_r3 = compute_step_grpo_row_weights(None, 1.0, -1.0)
+    assert (eff_c3, eff_r3) == (1.0, -1.0)  # unamplified fallback for missing advantages
+    with tempfile.TemporaryDirectory() as _td:
+        _gp = Path(_td) / "grpo.jsonl"
+        _gp.write_text(json.dumps({
+            "wrong_acc": 0, "prompt": "p1", "chosen": "a", "rejected": "b",
+            "step_advantages": [0.25, 1.0, -0.5],
+        }), encoding="utf-8")
+        _rows = load_multiturn_grpo_rows(_gp)
+        assert len(_rows) == 1 and _rows[0]["step_advantages"] == [0.25, 1.0, -0.5], _rows
+        assert _rows[0]["chosen_advantage"] > 1.0 and _rows[0]["rejected_advantage"] < 0.0
 
     # 3. Hermetic CPU mini-model DPO test (no GPU contention)
     with tempfile.TemporaryDirectory() as td:
