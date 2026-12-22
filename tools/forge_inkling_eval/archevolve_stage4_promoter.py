@@ -60,6 +60,9 @@ STAGE4_CHAMPION_TARGETS: list[tuple[str, str, str, str]] = [
     ("verifier_calibrated_prm", "verifier", "", "CereWorld Open-Domain Calibrated Verifier / PRM Champion"),
     ("router_contextual_champion", "router", "", "CereWorld Open-Domain Contextual Router Champion"),
     ("vla_motor_champion", "vla_action_gen", "", "CereWorld VLA Motor Action Generation Champion"),
+    ("formal_prover_champion", "formal_prover", "", "CereWorld Formal Proof / Lean-4 Tactic Operator"),
+    ("speech_duplex_champion", "speech_duplex", "", "CereWorld Full-Duplex Streaming Speech Operator"),
+    ("frozen_backbone_graft_champion", "llm", "", "CereWorld Frozen-Backbone Zero-Init Bounded-KL Graft Operator"),
 ]
 
 
@@ -240,6 +243,14 @@ def _stage4_batch(domain: str, bsz: int, seq_len: int, d_model: int, dev: Any, g
     elif domain == "music_sfx":
         # Multi-stem harmonic music & onset-locked foley envelope target
         y = 0.65 * x + 0.35 * torch.cos(x)
+    elif domain == "formal_prover":
+        # Causal proof-state transition target (tactic tree / goal invariant)
+        prev = F.pad(x[:, :-1, :], (0, 0, 1, 0))
+        y = 0.60 * x + 0.25 * torch.tanh(prev) + 0.15 * torch.sin(x)
+    elif domain == "speech_duplex":
+        # Causal smooth audio-frame prediction (duplex stream continuity)
+        prev = F.pad(x[:, :-1, :], (0, 0, 1, 0))
+        y = 0.70 * x + 0.30 * torch.tanh(prev)
     else:
         # Causal autoregressive next-state / rollout dynamics (world & llm)
         prev = F.pad(x[:, :-1, :], (0, 0, 1, 0))
@@ -321,6 +332,97 @@ def train_stage4_checkpoint(
         "kv_bytes_per_token": kv_b,
         "tok_per_s": tok_s,
         "state_dict": cpu_sd,
+    }
+
+
+class ZeroInitAdditiveGraft(nn.Module):
+    """Zero-initialised additive residual graft: `out = x + alpha * op(x)` with `alpha` starting at 0."""
+
+    def __init__(self, op: nn.Module):
+        super().__init__()
+        self.op = op
+        self.alpha = nn.Parameter(torch.zeros(()))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return x + self.alpha * self.op(x)
+
+
+def evaluate_frozen_backbone_graft(
+    op_cls: type[nn.Module],
+    *,
+    device: str = "cpu",
+    d_model: int = 256,
+    n_heads: int = 8,
+    seq_len: int = 128,
+    steps: int = 80,
+    max_kl: float = 0.05,
+    seed: int = 20261222,
+) -> dict[str, Any]:
+    """Frozen-backbone zero-init bounded-KL graft fitness track (ArchEvolve Item 2)."""
+    dev = validate_device(str(device))
+    torch.manual_seed(seed)
+    graft = ZeroInitAdditiveGraft(op_cls(d_model=d_model, n_heads=n_heads)).to(dev)
+    w_frozen = nn.Linear(d_model, 64, bias=False).to(dev)
+    w_frozen.requires_grad_(False)
+
+    x_anchor = torch.randn(4, seq_len, d_model, device=dev)
+    x_task = torch.randn(4, seq_len, d_model, device=dev)
+    y_task = x_task + 0.15 * torch.tanh(F.pad(x_task[:, :-1, :], (0, 0, 1, 0)))
+
+    with torch.no_grad():
+        step0_identity_err = float((graft(x_anchor) - x_anchor).abs().max().item())
+        logits_base = w_frozen(x_anchor).detach()
+
+    opt = torch.optim.AdamW(graft.parameters(), lr=3e-3, weight_decay=1e-4)
+    init_loss = float(F.mse_loss(graft(x_task), y_task).item())
+    final_kl = 0.0
+    for _ in range(max(10, int(steps))):
+        opt.zero_grad(set_to_none=True)
+        loss = F.mse_loss(graft(x_task), y_task)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(graft.parameters(), 1.0)
+        opt.step()
+        with torch.no_grad():
+            logits_new = w_frozen(graft(x_anchor))
+            p_new = F.softmax(logits_new, -1)
+            kl = (p_new * (torch.log_softmax(logits_new, -1) - torch.log_softmax(logits_base, -1))).sum(-1).mean().clamp_min(0.0)
+            final_kl = float(kl.item())
+            if final_kl > max_kl:
+                lo, hi = 0.0, float(graft.alpha.detach().item())
+                for _ in range(16):
+                    mid = (lo + hi) / 2.0
+                    with torch.no_grad():
+                        p_tmp = F.softmax(w_frozen(x_anchor + mid * graft.op(x_anchor)), -1)
+                        kl_tmp = (p_tmp * (torch.log_softmax(w_frozen(x_anchor + mid * graft.op(x_anchor)), -1) - torch.log_softmax(logits_base, -1))).sum(-1).mean().clamp_min(0.0)
+                    if float(kl_tmp.item()) <= max_kl:
+                        lo = mid
+                    else:
+                        hi = mid
+                with torch.no_grad():
+                    graft.alpha.data.fill_(lo)
+                with torch.no_grad():
+                    p_new = F.softmax(w_frozen(graft(x_anchor)), -1)
+                    final_kl = float((p_new * (torch.log_softmax(w_frozen(graft(x_anchor)), -1) - torch.log_softmax(logits_base, -1))).sum(-1).mean().clamp_min(0.0).item())
+
+    with torch.no_grad():
+        final_loss = float(F.mse_loss(graft(x_task), y_task).item())
+        logits_new = w_frozen(graft(x_anchor))
+        p_new = F.softmax(logits_new, -1)
+        final_kl = float((p_new * (torch.log_softmax(logits_new, -1) - torch.log_softmax(logits_base, -1))).sum(-1).mean().clamp_min(0.0).item())
+
+    loss_drop_pct = round(100.0 * (init_loss - final_loss) / max(1e-9, init_loss), 2)
+    ok = (step0_identity_err <= 1e-6) and (final_kl <= max_kl + 1e-4) and (final_loss < init_loss)
+    return {
+        "ok": ok,
+        "step0_identity_err": round(step0_identity_err, 8),
+        "final_anchor_kl": round(final_kl, 6),
+        "kl_budget": float(max_kl),
+        "init_loss": round(init_loss, 6),
+        "final_loss": round(final_loss, 6),
+        "loss_drop_pct": loss_drop_pct,
+        "learned_alpha": round(float(graft.alpha.detach().item()), 6),
+        "graft_safe": ok,
+        "wrong_acc": 0 if ok else 1,
     }
 
 
@@ -447,6 +549,19 @@ def promote_stage4_champions(
             }
             continue
 
+        graft_res = evaluate_frozen_backbone_graft(op_cls, device=dev_str, d_model=min(dims), n_heads=8, seq_len=min(seq_lens), steps=min(steps, 100))
+        if not graft_res["ok"]:
+            rejected_count += 1
+            champions_out[slot] = {
+                "domain": domain,
+                "name": elite.get("name"),
+                "s3_iso_score": float(elite.get("iso_score") or 0.0),
+                "promoted": False,
+                "fail_reason": "frozen_backbone_graft_rejected",
+                "graft_check": graft_res,
+            }
+            continue
+
         cs = _probe_cerestep_compat(op_cls)
         ckpt_path = out_dir / f"{slot}_stage4.pt"
         mod_path = out_dir / f"{slot}_operator.py"
@@ -469,6 +584,7 @@ def promote_stage4_champions(
                     "peak_tok_per_s": ver["peak_tok_per_s"],
                     "params_256": ver["params_256"],
                     "kv_bytes_per_token_256": ver["kv_bytes_per_token_256"],
+                    "graft_check": graft_res,
                 },
                 "source": elite["source"],
                 "state_dict": tr["state_dict"],
@@ -500,6 +616,7 @@ def promote_stage4_champions(
             "final_loss": tr["final_loss"],
             "loss_drop_pct": tr["loss_drop_pct"],
             "train_wall_s": tr["train_wall_s"],
+            "graft_check": graft_res,
             "cerestep": cs,
         }
 
@@ -726,6 +843,13 @@ def run_self_test() -> dict[str, Any]:
         assert (out_dir / "world_ok_stage4.pt").is_file() and (out_dir / "world_ok_operator.py").is_file()
         assert (out_dir / "stage4_promotion_manifest.json").is_file() and (out_dir / "STAGE4_PROMOTION_REPORT.md").is_file()
 
+        ocl, _ = compile_candidate_source(good_causal_src)
+        gr = evaluate_frozen_backbone_graft(ocl, device="cpu", d_model=64, n_heads=4, seq_len=32, steps=20)
+        assert gr["ok"] and gr["step0_identity_err"] <= 1e-6 and gr["final_anchor_kl"] <= 0.05 + 1e-4 and gr["loss_drop_pct"] > 0.0 and gr["wrong_acc"] == 0, gr
+        assert len(STAGE4_CHAMPION_TARGETS) == 17
+        slots = {t[0] for t in STAGE4_CHAMPION_TARGETS}
+        assert "formal_prover_champion" in slots and "speech_duplex_champion" in slots and "frozen_backbone_graft_champion" in slots
+
         # Verify auto_upgrade_champions promotes new generative slot on first pass and skips unchanged on second pass
         au_dir = Path(td) / "auto_out"
         au_targets = [("world_ok", "world", "prh_orthogonal_jepa_mixer", "World Mixer")]
@@ -743,6 +867,8 @@ def run_self_test() -> dict[str, Any]:
             "stage4_bidirectional_champion_promoted_batch_independent",
             "stage4_leaky_causal_operator_hard_rejected",
             "stage4_auto_upgrade_idempotent_skip_unchanged",
+            "frozen_backbone_zero_init_graft_bounded_kl",
+            "stage4_17_champion_slots_declared",
         ],
     }
 
