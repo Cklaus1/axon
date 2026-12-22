@@ -179,12 +179,15 @@ def build_math_lora_datasets(
     chosen_by_domain: dict[str, list[dict[str, str]]] = {}
 
     # 1. Verified multi-cut neural proofs (highest priority cut-chain demonstrations!)
+    cache: dict[str, Any] = {}
     if neural_cache_path.exists():
         try:
-            cache = json.loads(neural_cache_path.read_text(encoding="utf-8"))
+            loaded_cache = json.loads(neural_cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_cache, dict):
+                cache = loaded_cache
         except Exception:
             cache = {}
-        if isinstance(cache, dict):
+        if cache:
             for nm, rec in sorted(cache.items()):
                 if not isinstance(rec, dict) or not rec.get("cut_chain"):
                     continue
@@ -209,7 +212,7 @@ def build_math_lora_datasets(
                             "response": response,
                             "domain": rec.get("domain", "minif2f"),
                             "source": "minif2f_neural_cut_chain",
-                            "weight": 3.0,
+                            "weight": 5.0,
                             "taint": "verified_clean_layer0",
                         }
                     )
@@ -255,6 +258,37 @@ def build_math_lora_datasets(
     rng = random.Random(seed)
     dpo_pairs: list[dict[str, Any]] = []
     seen_dpo: set[str] = set()
+    # Cut-chain vs O1-falsified-cut preference pairs: verified cut chains as chosen, O1-falsified as rejected
+    for nm, rec in sorted(cache.items() if isinstance(cache, dict) else {}):
+        if not isinstance(rec, dict) or not rec.get("cut_chain"):
+            continue
+        chain = rec["cut_chain"]
+        chosen_chain = json.dumps(chain)
+        rejected_chain = json.dumps({"verdict": "O1_FALSIFIED", "cut_chain": ["invariant_broken"]})
+        prompt_dpo = json.dumps(
+            {
+                "task": "propose_verified_cut_chain",
+                "name": nm,
+                "domain": rec.get("domain", "minif2f"),
+                "hypotheses": rec.get("hypotheses", []),
+                "goal": rec.get("goal", ""),
+            },
+            sort_keys=True,
+        )
+        dh_cut = hashlib.sha256(f"{prompt_dpo}::{chosen_chain}::{rejected_chain}".encode()).hexdigest()
+        if dh_cut not in seen_dpo:
+            seen_dpo.add(dh_cut)
+            dpo_pairs.append(
+                {
+                    "prompt": prompt_dpo,
+                    "chosen": chosen_chain,
+                    "rejected": rejected_chain,
+                    "domain": rec.get("domain", "minif2f"),
+                    "source": "cut_chain_vs_o1_falsified",
+                    "taint": "verified_o1_counterexample",
+                }
+            )
+
 
     for rec in _iter_jsonl(neg_src):
         bad_stmt = str(rec.get("falsified_statement", "")).strip()
@@ -982,7 +1016,7 @@ def self_test() -> int:
         assert rep["wrong_acc"] == 0
         assert rep["status"] == "DEFERRED_VRAM_HEADROOM", rep
         assert rep["dataset"]["sft_count"] == 2, rep
-        assert rep["dataset"]["dpo_count"] == 2, rep
+        assert rep["dataset"]["dpo_count"] >= 2, rep
         assert rep["ab_lift"]["neural_proposer"]["lift_delta"] == 0.5, rep["ab_lift"]
         assert rep["ab_lift"]["math_dreamer"]["lift_delta"] == 1.0, rep["ab_lift"]
 

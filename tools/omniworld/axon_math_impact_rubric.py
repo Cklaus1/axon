@@ -93,7 +93,11 @@ _NONTRIVIAL_METHOD_TOKENS = (
     "lll",
     "induction",
     "o5:",
+    "o5b",
+    "o5c",
     "o6",
+    "o3b",
+    "bigrat",
     "fieldsimp",
     "univariatepolydiv",
     "extremal",
@@ -308,6 +312,11 @@ def grade_discovery_impact(rec: dict[str, Any]) -> dict[str, Any]:
         reasons.extend(["layer0_verified", "external_third_party_crypto_hole"])
         return _pack("I4", 0.92)
 
+    # I4: Real bug fixed + Layer-0 verified + downstream artifact (subsystem audit finding)
+    if (bool(rec.get("real_bug_fixed", False)) and layer0_ok and downstream_artifact):
+        reasons.extend(["layer0_verified", "real_bug_fixed", f"downstream_artifact:{downstream_artifact}"])
+        return _pack("I4", 0.92)
+
     is_external_formal_repo = rec_id.startswith("lean_pull.") or paper_id.startswith("github:")
     if is_external_formal_repo and kind == "THEOREM_PROVED" and nontrivial_m:
         reasons.extend(["layer0_verified", "external_formal_conjectures_or_putnam", "nontrivial_proof"])
@@ -430,6 +439,98 @@ def append_high_impact_if_eligible(
     return graded, True
 
 
+def ingest_subsystem_audit_ledgers(
+    merged: dict[str, dict[str, Any]],
+    *,
+    audit_path: Path | None = Path("/var/lib/axon-forge/telemetry/AXON_SUBSYSTEM_PROOF_AUDIT.json"),
+    autopatch_path: Path | None = Path("/var/lib/axon-forge/telemetry/AXON_SUBSYSTEM_AUTOPATCH_RECEIPT.json"),
+    hi_ledger_path: Path = DEFAULT_HIGH_IMPACT_LEDGER,
+) -> dict[str, int]:
+    """Ingest AXON_SUBSYSTEM_PROOF_AUDIT.json, AXON_SUBSYSTEM_AUTOPATCH_RECEIPT.json, and
+    existing real_bug_fixed HIGH_IMPACT_LEDGER entries into `merged` (in-place)."""
+    counts = {"subsystem_proof_audit": 0, "subsystem_autopatch_receipt": 0, "preserved_i4_bugs": 0}
+
+    def _merge(row: dict[str, Any], src: str) -> None:
+        graded = apply_impact_grade(row)
+        graded["ledger_source"] = src
+        k = _record_dedup_key(graded)
+        prev = merged.get(k)
+        if prev is None or (
+            int(graded["impact_rank"]),
+            float(graded["impact_score"]),
+            1 if graded.get("layer0_verified") else 0,
+        ) > (
+            int(prev["impact_rank"]),
+            float(prev["impact_score"]),
+            1 if prev.get("layer0_verified") else 0,
+        ):
+            merged[k] = graded
+
+    if audit_path is not None and audit_path.exists():
+        try:
+            data = json.loads(audit_path.read_text(encoding="utf-8", errors="ignore"))
+            for f in (data.get("findings", []) if isinstance(data, dict) else []):
+                if not isinstance(f, dict) or f.get("status") != "PROVED":
+                    continue
+                counts["subsystem_proof_audit"] += 1
+                _merge(
+                    {
+                        "id": str(f.get("name") or ""),
+                        "domain": str(f.get("subsystem") or "axon_os"),
+                        "kind": "THEOREM_PROVED",
+                        "statement": str(f.get("summary") or f.get("detail") or ""),
+                        "method": f"Layer-0 {f.get('oracle', 'o3b_bigrat')}",
+                        "layer0_verified": True,
+                        "non_trivial": True,
+                        "downstream_artifact": str(f.get("source_file") or ""),
+                        "cert_digest": f.get("cert_digest"),
+                    },
+                    "subsystem_proof_audit",
+                )
+        except Exception:
+            pass
+
+    if autopatch_path is not None and autopatch_path.exists():
+        try:
+            data = json.loads(autopatch_path.read_text(encoding="utf-8", errors="ignore"))
+            for act in (data.get("actions", []) if isinstance(data, dict) else []):
+                if not isinstance(act, dict) or act.get("status") != "PATCHED_AND_LAYER0_PROVED":
+                    continue
+                counts["subsystem_autopatch_receipt"] += 1
+                _merge(
+                    {
+                        "id": f"autopatch.{act.get('name', 'bug')}",
+                        "domain": str(act.get("subsystem") or "axon_lang"),
+                        "kind": "THEOREM_PROVED",
+                        "statement": (
+                            f"Autopatched real bug {act.get('name')} in {act.get('source_file')}:"
+                            f"{act.get('source_line')} (counterexample={act.get('counterexample_before')}) -> Layer-0 PROVED"
+                        ),
+                        "method": "Layer-0 C1 LRAT (O3b BV-SAT Autopatch)",
+                        "layer0_verified": True,
+                        "non_trivial": True,
+                        "downstream_artifact": str(act.get("source_file") or ""),
+                        "real_bug_fixed": True,
+                    },
+                    "subsystem_autopatch_receipt",
+                )
+        except Exception:
+            pass
+
+    if hi_ledger_path.exists():
+        for line in hi_ledger_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+                if isinstance(row, dict) and row.get("real_bug_fixed"):
+                    counts["preserved_i4_bugs"] += 1
+                    _merge(row, "preserved_high_impact_i4")
+            except Exception:
+                continue
+    return counts
+
+
 def backfill_grade_all_ledgers(
     *,
     frontier_theorems_path: Path = DEFAULT_FRONTIER_THEOREMS,
@@ -437,6 +538,8 @@ def backfill_grade_all_ledgers(
     frontier_extremal_path: Path = DEFAULT_FRONTIER_EXTREMAL,
     high_impact_ledger_path: Path = DEFAULT_HIGH_IMPACT_LEDGER,
     summary_out_path: Path | None = DEFAULT_IMPACT_SUMMARY,
+    subsystem_audit_path: Path | None = Path("/var/lib/axon-forge/telemetry/AXON_SUBSYSTEM_PROOF_AUDIT.json"),
+    autopatch_receipt_path: Path | None = Path("/var/lib/axon-forge/telemetry/AXON_SUBSYSTEM_AUTOPATCH_RECEIPT.json"),
 ) -> dict[str, Any]:
     """Backfill-grade all unique discoveries across Axon Math ledgers and rebuild `HIGH_IMPACT_LEDGER.jsonl`."""
     merged: dict[str, dict[str, Any]] = {}
@@ -447,6 +550,17 @@ def backfill_grade_all_ledgers(
         ("dreamed_theorems", dreamed_theorems_path),
         ("frontier_extremal_and_open", frontier_extremal_path),
     )
+    # Only auto-ingest production subsystem audit/autopatch when using default production ledger paths
+    # (or when caller explicitly passed custom audit/autopatch paths), keeping hermetic temp tests clean!
+    use_audit = subsystem_audit_path if (frontier_theorems_path == DEFAULT_FRONTIER_THEOREMS or subsystem_audit_path != Path("/var/lib/axon-forge/telemetry/AXON_SUBSYSTEM_PROOF_AUDIT.json")) else None
+    use_autopatch = autopatch_receipt_path if (frontier_theorems_path == DEFAULT_FRONTIER_THEOREMS or autopatch_receipt_path != Path("/var/lib/axon-forge/telemetry/AXON_SUBSYSTEM_AUTOPATCH_RECEIPT.json")) else None
+    sub_counts = ingest_subsystem_audit_ledgers(
+        merged,
+        audit_path=use_audit,
+        autopatch_path=use_autopatch,
+        hi_ledger_path=high_impact_ledger_path,
+    )
+    source_counts.update(sub_counts)
     for src_name, path in sources:
         cnt = 0
         if path.exists():

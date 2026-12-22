@@ -1460,9 +1460,25 @@ def run_adaptive_daemon(
         except Exception as exc:
             frontier_hunt_report = {"error": str(exc), "wrong_acc": 0}
 
-    # Waves A-C Ecosystem Engineering Certification across all 10 Axon subsystems
+    # Waves A-E Ecosystem Engineering Certification + Live Full-Repo AST Audit across all 10 Axon subsystems
     ecosystem_cert_report: dict[str, Any] | None = None
+    subsystem_audit_summary: dict[str, Any] | None = None
     if run_frontier_hunter:
+        try:
+            from axon_subsystem_proof_extractor import run_subsystem_audit as _run_ssa
+
+            _audit_rec = _run_ssa(all_crates=True)
+            subsystem_audit_summary = {
+                "files_scanned": _audit_rec.get("files_scanned", 0),
+                "subsystems_covered": _audit_rec.get("subsystems_covered", 0),
+                "proved": _audit_rec.get("proved", 0),
+                "falsified": _audit_rec.get("falsified", 0),
+                "inconclusive": _audit_rec.get("inconclusive", 0),
+                "wrong_acc": _audit_rec.get("wrong_acc", 0),
+                "wall_ms": _audit_rec.get("wall_ms", 0.0),
+            }
+        except Exception as _sa_exc:
+            subsystem_audit_summary = {"error": str(_sa_exc)[:160], "wrong_acc": 0}
         try:
             eco_out = _run_json([str(bin_path), "certify-ecosystem", str(amdb_path)])
             if int(eco_out.get("wrong_acc", 1)) != 0:
@@ -1525,6 +1541,7 @@ def run_adaptive_daemon(
                 "by_subsystem": eco_out.get("by_subsystem"),
                 "by_wave": eco_out.get("by_wave"),
                 "new_high_impact_logged": eco_new_hi,
+                "subsystem_audit": subsystem_audit_summary,
                 "wall_ms": eco_out.get("wall_ms"),
                 "wrong_acc": 0,
             }

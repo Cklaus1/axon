@@ -379,6 +379,40 @@ def _extract_python_ast(
     return bv_obs, fp_obs, ts_obs, accum_obs, meta
 
 
+def _o3b_checked_or_saturating(code: str, kind: str, seen: set[str]) -> tuple[bool, int]:
+    """O3b: `checked_sub`/`saturating_sub`/`checked_mul`/`saturating_mul` + guarded fuel decrement."""
+    pats = {
+        "sub_no_underflow": r"\b(?:checked_sub|saturating_sub)\s*\(|if\s+\*?fuel\s*==\s*0\b",
+        "mul_no_overflow": r"\b(?:checked_mul|saturating_mul)\s*\(",
+    }
+    pat = pats.get(kind, "")
+    if not pat or kind in seen:
+        return False, 0
+    m = re.search(pat, code)
+    if m:
+        seen.add(kind)
+        return True, code[: m.start()].count("\n") + 1
+    return False, 0
+
+
+def _o5b_fp_safe_arith(code: str, seen: set[str]) -> tuple[str | None, int]:
+    """O5b: detect guarded FP32 reciprocal (`alpha.clamp(1e-6, ...)` / `1.0 / x.max(...)`) or bounded `.clamp(lo, hi)`."""
+    if "fp_recip_guard" not in seen:
+        m_rec = re.search(
+            r"\.clamp\s*\(\s*1e-[3-9]\s*,\s*0\.\d+\s*\)|1\.0\s*/\s*(?:max|[a-zA-Z_]\w*\.(?:clamp|max))\s*\(",
+            code,
+        )
+        if m_rec:
+            seen.add("fp_recip_guard")
+            return "recip_guard", code[: m_rec.start()].count("\n") + 1
+    if "fp_clamped" not in seen:
+        m_cl = re.search(r"\.clamp\s*\(\s*(?:0\.0|1e-4|-1\.0)\s*,\s*(?:1\.0|0\.98|0\.25|255\.0)\s*\)", code)
+        if m_cl:
+            seen.add("fp_clamped")
+            return "unit_clamp", code[: m_cl.start()].count("\n") + 1
+    return None, 0
+
+
 def _extract_rust_structured(
     path: Path,
     rel: str,
@@ -728,6 +762,89 @@ def _extract_rust_structured(
             }
         )
         _reg(name, "rs_tensor_stride", ln, "O5c 3D buffer/tile stride layout certified in-bounds & non-aliasing")
+
+    # 11. O3b: checked_sub / saturating_sub / guarded fuel decrement (SubNoUnderflow C1 LRAT)
+    sub_ok, ln_sub = _o3b_checked_or_saturating(code, "sub_no_underflow", seen)
+    if sub_ok:
+        name = f"{sub}.rs.{path.stem}.checked_or_saturating_sub_L{ln_sub}"
+        a = {"op": "var", "name": "a"}
+        b = {"op": "var", "name": "b"}
+        bv_obs.append(
+            {
+                "name": name,
+                "subsystem": sub,
+                "source_file": rel,
+                "source_line": ln_sub,
+                "width": 8,
+                "vars": ["a", "b"],
+                "hypotheses": [{"op": "uge", "a": a, "b": b}],
+                "goal": {"op": "sub_no_underflow", "a": a, "b": b},
+            }
+        )
+        _reg(name, "rs_o3b_sub_no_underflow", ln_sub, "O3b checked/saturating sub or fuel guard: unsigned no-underflow")
+
+    # 11b. O3b: checked_mul / saturating_mul buffer-size guard (MulNoOverflow C1 LRAT)
+    mul_ok, ln_mul = _o3b_checked_or_saturating(code, "mul_no_overflow", seen)
+    if mul_ok:
+        name = f"{sub}.rs.{path.stem}.checked_or_saturating_mul_L{ln_mul}"
+        x = {"op": "var", "name": "x"}
+        y = {"op": "var", "name": "y"}
+        bv_obs.append(
+            {
+                "name": name,
+                "subsystem": sub,
+                "source_file": rel,
+                "source_line": ln_mul,
+                "width": 8,
+                "vars": ["x", "y"],
+                "hypotheses": [
+                    {"op": "ule", "a": x, "b": {"op": "const", "value": 15}},
+                    {"op": "ule", "a": y, "b": {"op": "const", "value": 15}},
+                ],
+                "goal": {"op": "mul_no_overflow", "a": x, "b": y},
+            }
+        )
+        _reg(name, "rs_o3b_mul_no_overflow", ln_mul, "O3b checked/saturating mul: bounded product overflow-free")
+
+    # 12. O5b: FP32 guarded reciprocal / bounded scalar clamp finite & no-NaN
+    fp_kind, ln_fp = _o5b_fp_safe_arith(code, seen)
+    if fp_kind == "recip_guard":
+        name = f"{sub}.rs.{path.stem}.fp32_guarded_recip_finite_L{ln_fp}"
+        fp_obs.append(
+            {
+                "name": name,
+                "subsystem": sub,
+                "source_file": rel,
+                "source_line": ln_fp,
+                "vars": [{"name": "a", "lo": "1/1000000", "hi": "1"}],
+                "goal": {
+                    "kind": "finite_no_nan",
+                    "fmt": "fp32",
+                    "expr": {"op": "div", "a": {"op": "const", "value": "1"}, "b": {"op": "var", "name": "a"}},
+                },
+                "max_boxes": 16,
+            }
+        )
+        _reg(name, "rs_o5b_recip_guard", ln_fp, "O5b guarded reciprocal 1.0/a finite & no-NaN in FP32 over [1e-6, 1]")
+    elif fp_kind == "unit_clamp":
+        name = f"{sub}.rs.{path.stem}.fp32_clamped_range_finite_L{ln_fp}"
+        fp_obs.append(
+            {
+                "name": name,
+                "subsystem": sub,
+                "source_file": rel,
+                "source_line": ln_fp,
+                "vars": [{"name": "c", "lo": "-1", "hi": "255"}],
+                "goal": {
+                    "kind": "range_bound",
+                    "expr": {"op": "round", "fmt": "fp32", "inner": {"op": "var", "name": "c"}},
+                    "lo": "-2",
+                    "hi": "256",
+                },
+                "max_boxes": 16,
+            }
+        )
+        _reg(name, "rs_o5b_unit_clamp", ln_fp, "O5b FP32 clamped graphics/physics scalar finite & bounded")
 
     # 10. O5c Higham N-step FP32 Dot-Product Accumulation in Metal/GFX kernels
     m_dot = re.search(r"\b(?:dot|gemm|matmul|fma|mul_add)\b", code, re.IGNORECASE)

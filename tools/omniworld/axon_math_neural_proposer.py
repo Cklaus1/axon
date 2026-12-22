@@ -202,9 +202,9 @@ def _extract_cut_lemmas_from_text(content: str) -> list[str]:
 def _rank_items_by_backoff(
     items: list[dict[str, Any]],
     trace_log_path: Path | None,
-    cooldown_threshold: int = 3,
+    cooldown_threshold: int = 1,
 ) -> list[dict[str, Any]]:
-    """Prioritize fresh / low-failure items ahead of stuck problems that failed >=3 rounds without proving."""
+    """Prioritize fresh / low-failure items ahead of stuck problems that failed >=1 rounds without proving."""
     if not items or trace_log_path is None or not trace_log_path.exists():
         return list(items)
     fail_counts: dict[str, int] = {}
