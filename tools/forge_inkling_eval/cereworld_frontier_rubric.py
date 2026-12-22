@@ -242,7 +242,9 @@ def compute_frontier_rubric(
         _v = _benchmarks.get(name, {})
         if isinstance(_v, dict): return _v.get("score_pct")
         return _v if isinstance(_v, (int, float)) else None
-    _sw: float | None = _bench("swebench_micro")
+    _sw: float | None = _bench("swebench_verified_micro")
+    if _sw is None:
+        _sw = _bench("swebench_micro")
     _lcb: float | None = _bench("livecodebench")
     _bcb: float | None = _bench("bigcodebench_hard")
     if minif2f_test_pct is not None:

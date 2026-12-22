@@ -60,6 +60,7 @@ SCHEMA = "cereworld.35b_loopgate_council_dpo.v1"
 DEFAULT_ADAPTER_DIR = Path("/var/lib/axon-forge/adapters/qwen4-35b-a3b-loopgate-council-dpo-v1")
 DEFAULT_CERE_MIRROR = Path("/root/cere/lora/qwen4-35b-a3b-loopgate-council-dpo-v1")
 DEFAULT_RECEIPT = Path("/var/lib/axon-forge/telemetry/QWEN4_35B_LOOPGATE_COUNCIL_DPO_RECEIPT.json")
+DEFAULT_MULTITURN_GRPO = Path("/var/lib/axon-forge/trainloop-intake/multiturn_git_sandbox_grpo.jsonl")
 
 
 def _now_utc() -> str:
@@ -82,6 +83,175 @@ def query_gpu0_free_mib() -> int | None:
         return None
 
 
+def chunked_sequence_logprob_and_loss(
+    model: Qwen4BackboneQLoRA,
+    input_ids: torch.Tensor,
+    prompt_lens: Sequence[int],
+    *,
+    lm_chunk: int = 256,
+) -> tuple[torch.Tensor, torch.Tensor, float]:
+    """Chunked (over vocab logits dim) version of sequence_logprob_and_loss.
+
+    Avoids materializing the full [T, 248320] logits tensor for max_len=1024..2048.
+    For each sample, slices the completion tokens [start, Tm1) and processes them in
+    `lm_chunk`-sized blocks so peak VRAM stays O(B*lm_chunk*V) instead of O(B*T*V).
+    """
+    use_amp = input_ids.device.type == "cuda"
+    with torch.amp.autocast(device_type=input_ids.device.type, dtype=torch.bfloat16, enabled=use_amp):
+        h = model.forward_hidden(input_ids)[:, :-1, :]  # [B, T-1, H]
+    targets = input_ids[:, 1:]
+    B, Tm1, _ = h.shape
+    seq_lps: list[torch.Tensor] = []
+    losses: list[torch.Tensor] = []
+    correct = 0
+    total_tok = 0
+    for b in range(B):
+        start = max(0, min(Tm1 - 1, int(prompt_lens[b]) - 1))
+        hb = h[b, start:, :]
+        tb = targets[b, start:]
+        n = tb.numel()
+        if n == 0:
+            continue
+        seq_lp_sum = torch.zeros((), device=input_ids.device, dtype=torch.float32)
+        c = 0
+        while c < n:
+            c1 = min(c + lm_chunk, n)
+            with torch.amp.autocast(device_type=input_ids.device.type, dtype=torch.bfloat16, enabled=use_amp):
+                logits_b = F.linear(hb[c:c1], model.lm_head.weight.to(hb.dtype))
+            log_probs_b = F.log_softmax(logits_b.float(), dim=-1)
+            tok_lp = log_probs_b.gather(-1, tb[c:c1].unsqueeze(-1)).squeeze(-1)
+            seq_lp_sum = seq_lp_sum + tok_lp.sum()
+            correct += int((logits_b.argmax(dim=-1) == tb[c:c1]).sum().item())
+            c = c1
+        seq_lps.append(seq_lp_sum / float(n))
+        losses.append(-seq_lp_sum / float(n))
+        total_tok += int(n)
+    if not losses:
+        zero = torch.tensor(0.0, device=input_ids.device, requires_grad=True)
+        return zero, zero.unsqueeze(0), 0.0
+    mean_loss = torch.stack(losses).mean()
+    acc = correct / max(1, total_tok)
+    return mean_loss, torch.stack(seq_lps), acc
+
+
+def load_multiturn_grpo_rows(grpo_path: Path = DEFAULT_MULTITURN_GRPO, max_rows: int = 128) -> list[dict[str, Any]]:
+    """Load on-policy multi-turn GRPO rows from JSONL. Fail-soft (returns [] on any I/O error)."""
+    if not grpo_path.is_file():
+        return []
+    rows: list[dict[str, Any]] = []
+    try:
+        for ln in grpo_path.read_text(encoding="utf-8").splitlines():
+            if len(rows) >= max_rows:
+                break
+            s = ln.strip()
+            if not s:
+                continue
+            try:
+                r = json.loads(s)
+            except Exception:
+                continue
+            if int(r.get("wrong_acc", 1)) != 0:
+                continue
+            prompt = str(r.get("prompt", "") or "").strip()
+            chosen = str(r.get("chosen_trajectory", "") or r.get("chosen_diff", "") or r.get("chosen", "") or "").strip()
+            rejected = str(r.get("rejected_trajectory", "") or r.get("rejected_diff", "") or r.get("rejected", "") or "").strip()
+            if not prompt or not chosen or not rejected or chosen == rejected:
+                continue
+            try:
+                ca = float(r.get("chosen_advantage", 1.0))
+            except (TypeError, ValueError):
+                ca = 1.0
+            try:
+                ra = float(r.get("rejected_advantage", -1.0))
+            except (TypeError, ValueError):
+                ra = -1.0
+            rows.append({
+                "prompt": prompt, "chosen": chosen, "rejected": rejected,
+                "chosen_advantage": ca, "rejected_advantage": ra,
+            })
+    except Exception:
+        return []
+    return rows
+
+
+def run_onpolicy_grpo_phase(
+    model: Qwen4BackboneQLoRA,
+    tok: Qwen4Tokenizer,
+    grpo_rows: Sequence[dict[str, Any]],
+    *,
+    steps: int = 20,
+    clip_eps: float = 0.20,
+    kl_beta: float = 0.02,
+    lr: float = 1e-4,
+    max_len: int = 1024,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """On-policy clipped-KL-regularized GRPO over multi-turn trajectories on GPU 0.
+
+    For each sampled (chosen, rejected) pair:
+      - compute current log-probs under the policy (with grad)
+      - compute reference log-probs under a frozen copy (with no_grad)
+      - ratio = exp(cur - ref); clipped surrogate pg = -min(ratio*adv, clamp(ratio)*adv)
+      - quadratic KL anchor = (cur - ref)^2
+      - total = pg_chosen + pg_rejected + kl_beta * (kl_c + kl_r)
+    """
+    if not grpo_rows or steps <= 0:
+        return {"applied": False, "steps": 0, "mean_kl": 0.0}
+    dev = next(model.parameters()).device
+    rng = random.Random(seed)
+    schedule = [rng.randrange(len(grpo_rows)) for _ in range(steps)]
+    # Precompute frozen reference log-probs ONCE before any optimizer updates so
+    # ratio = exp(cur - ref) and KL = (cur - ref)^2 measure real policy drift.
+    ref_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    model.eval()
+    with torch.no_grad():
+        for idx in sorted(set(schedule)):
+            row = grpo_rows[idx]
+            bc, pc = _pack_batch(tok, [{"prompt": row["prompt"], "response": row["chosen"]}], max_len=max_len, device=dev)
+            br, pr = _pack_batch(tok, [{"prompt": row["prompt"], "response": row["rejected"]}], max_len=max_len, device=dev)
+            _, ref_lpc, _ = chunked_sequence_logprob_and_loss(model, bc, pc)
+            _, ref_lpr, _ = chunked_sequence_logprob_and_loss(model, br, pr)
+            ref_cache[idx] = (ref_lpc.detach(), ref_lpr.detach())
+    opt = torch.optim.AdamW(model.trainable_lora_parameters(), lr=lr, weight_decay=0.01)
+    total_kl = 0.0
+    loss_start: float | None = None
+    loss_end = 0.0
+    model.train()
+    for idx in schedule:
+        row = grpo_rows[idx]
+        bc, pc = _pack_batch(tok, [{"prompt": row["prompt"], "response": row["chosen"]}], max_len=max_len, device=dev)
+        br, pr = _pack_batch(tok, [{"prompt": row["prompt"], "response": row["rejected"]}], max_len=max_len, device=dev)
+        ref_lpc, ref_lpr = ref_cache[idx]
+        _, cur_lpc, _ = chunked_sequence_logprob_and_loss(model, bc, pc)
+        _, cur_lpr, _ = chunked_sequence_logprob_and_loss(model, br, pr)
+        ca = max(0.1, abs(float(row.get("chosen_advantage", 1.0))))
+        ra = -max(0.1, abs(float(row.get("rejected_advantage", -1.0))))
+        ratio_c = torch.exp((cur_lpc - ref_lpc).clamp(-4.0, 4.0))
+        ratio_r = torch.exp((cur_lpr - ref_lpr).clamp(-4.0, 4.0))
+        pg_c = -torch.minimum(ratio_c * ca, ratio_c.clamp(1.0 - clip_eps, 1.0 + clip_eps) * ca)
+        pg_r = -torch.minimum(ratio_r * ra, ratio_r.clamp(1.0 - clip_eps, 1.0 + clip_eps) * ra)
+        kl_c = (cur_lpc - ref_lpc).pow(2)
+        kl_r = (cur_lpr - ref_lpr).pow(2)
+        loss = (pg_c + pg_r + kl_beta * (kl_c + kl_r)).mean()
+        total_kl += float((kl_c + kl_r).mean().detach().item())
+        if loss_start is None:
+            loss_start = float(loss.detach().item())
+        loss_end = float(loss.detach().item())
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.trainable_lora_parameters(), 1.0)
+        opt.step()
+    mean_kl = total_kl / max(1, steps)
+    return {
+        "applied": True,
+        "steps": steps,
+        "rows_used": len(grpo_rows),
+        "mean_kl": round(mean_kl, 6),
+        "loss_start": round(loss_start, 6) if loss_start is not None else 0.0,
+        "loss_end": round(loss_end, 6),
+    }
+
+
 def evaluate_dpo_preference(
     model: Qwen4BackboneQLoRA,
     tok: Qwen4Tokenizer,
@@ -101,8 +271,8 @@ def evaluate_dpo_preference(
         for pair in sub:
             bc, pc = _pack_batch(tok, [{"prompt": pair["prompt"], "response": pair["chosen"]}], max_len=max_len, device=device)
             br, pr = _pack_batch(tok, [{"prompt": pair["prompt"], "response": pair["rejected"]}], max_len=max_len, device=device)
-            _, lpc, _ = model.sequence_logprob_and_loss(bc, pc)
-            _, lpr, _ = model.sequence_logprob_and_loss(br, pr)
+            _, lpc, _ = chunked_sequence_logprob_and_loss(model, bc, pc)
+            _, lpr, _ = chunked_sequence_logprob_and_loss(model, br, pr)
             margin = float(lpc[0].item() - lpr[0].item())
             margins.append(margin)
             if margin > 0.0:
@@ -166,10 +336,54 @@ def run_loopgate_council_qlora_dpo(
         for p in (list(train_pairs) + spec_pool + safety_pool)
     ]
     sft_val = [{"prompt": p["prompt"], "response": p["chosen"], "weight": 1.0} for p in val_pairs]
-    sft_res = run_qlora_sft(
-        model, tok, sft_train, sft_val,
-        steps=sft_steps, batch_size=2 if max_len >= 256 else 4, max_len=max_len, lr=lr, seed=seed,
-    )
+    if max_len > 256:
+        # Chunked SFT warmup & val eval so max_len=1024..2048 stays within GPU-0 VRAM budget
+        def _eval_sft_chunked(items: Sequence[dict[str, Any]]) -> dict[str, float]:
+            model.eval()
+            losses_v, accs_v = [], []
+            with torch.no_grad():
+                for it in items[:64]:
+                    b_in, p_in = _pack_batch(tok, [it], max_len=max_len, device=dev)
+                    lv, _, av = chunked_sequence_logprob_and_loss(model, b_in, p_in)
+                    losses_v.append(float(lv.item()))
+                    accs_v.append(float(av))
+            return {
+                "val_loss": round(sum(losses_v) / max(1, len(losses_v)), 4),
+                "val_tok_acc": round(sum(accs_v) / max(1, len(accs_v)), 4),
+            }
+        sft_before = _eval_sft_chunked(sft_val)
+        sft_opt = torch.optim.AdamW(model.trainable_lora_parameters(), lr=lr, weight_decay=0.01)
+        sft_sched = torch.optim.lr_scheduler.CosineAnnealingLR(sft_opt, T_max=max(1, sft_steps), eta_min=lr * 0.1)
+        sft_t0 = time.perf_counter()
+        sft_losses: list[float] = []
+        model.train()
+        for _ in range(sft_steps):
+            it = sft_train[rng.randrange(len(sft_train))]
+            b_in, p_in = _pack_batch(tok, [it], max_len=max_len, device=dev)
+            loss_s, _, _ = chunked_sequence_logprob_and_loss(model, b_in, p_in)
+            total_s = loss_s + 1e-4 * model.lora_l2_anchor()
+            sft_opt.zero_grad(set_to_none=True)
+            total_s.backward()
+            torch.nn.utils.clip_grad_norm_(model.trainable_lora_parameters(), 1.0)
+            sft_opt.step()
+            sft_sched.step()
+            sft_losses.append(float(loss_s.item()))
+        sft_after = _eval_sft_chunked(sft_val)
+        sft_res = {
+            "steps": sft_steps,
+            "train_loss_start": round(sft_losses[0], 4) if sft_losses else 0.0,
+            "train_loss_end": round(sft_losses[-1], 4) if sft_losses else 0.0,
+            "val_before": sft_before,
+            "val_after": sft_after,
+            "val_loss_delta": round(sft_after["val_loss"] - sft_before["val_loss"], 4),
+            "val_tok_acc_delta": round(sft_after["val_tok_acc"] - sft_before["val_tok_acc"], 4),
+            "wall_s": round(time.perf_counter() - sft_t0, 3),
+        }
+    else:
+        sft_res = run_qlora_sft(
+            model, tok, sft_train, sft_val,
+            steps=sft_steps, batch_size=2 if max_len >= 256 else 4, max_len=max_len, lr=lr, seed=seed,
+        )
 
     opt = torch.optim.AdamW(model.trainable_lora_parameters(), lr=lr * 0.6, weight_decay=0.01)
     dpo_losses: list[float] = []
@@ -187,8 +401,8 @@ def run_loopgate_council_qlora_dpo(
         pair = bucket[rng.randrange(len(bucket))]
         bc, pc = _pack_batch(tok, [{"prompt": pair["prompt"], "response": pair["chosen"]}], max_len=max_len, device=dev)
         br, pr = _pack_batch(tok, [{"prompt": pair["prompt"], "response": pair["rejected"]}], max_len=max_len, device=dev)
-        loss_c, lpc, _ = model.sequence_logprob_and_loss(bc, pc)
-        _, lpr, _ = model.sequence_logprob_and_loss(br, pr)
+        loss_c, lpc, _ = chunked_sequence_logprob_and_loss(model, bc, pc)
+        _, lpr, _ = chunked_sequence_logprob_and_loss(model, br, pr)
         margin = (lpc[0] - lpr[0]).clamp(-20.0, 20.0)
         dpo_loss = -F.logsigmoid(dpo_beta * margin) + 0.15 * loss_c
         opt.zero_grad(set_to_none=True)
@@ -198,7 +412,10 @@ def run_loopgate_council_qlora_dpo(
         dpo_losses.append(float(dpo_loss.item()))
 
     dpo_after = evaluate_dpo_preference(model, tok, val_pairs, dev, max_len=max_len)
-    val_sft_after = evaluate_sft_val(model, tok, sft_val, dev, max_len=max_len)
+    if max_len > 256:
+        val_sft_after = _eval_sft_chunked(sft_val)
+    else:
+        val_sft_after = evaluate_sft_val(model, tok, sft_val, dev, max_len=max_len)
     return {
         "sft_warmup": sft_res,
         "val_sft_final": val_sft_after,
@@ -254,13 +471,15 @@ def train_35b_gpu0(
     device: str = "cuda:0",
     sft_steps: int = 40,
     dpo_steps: int = 100,
-    max_len: int = 256,
+    max_len: int = 1024,
     min_free_vram_gb: float = 24.0,
     allow_blackout: bool = False,
     dry_run: bool = False,
     lora_rank: int = 32,
     lora_alpha: float | None = None,
     ema_soup_alpha: float = 0.7,
+    grpo_steps: int = 20,
+    grpo_path: Path = DEFAULT_MULTITURN_GRPO,
 ) -> dict[str, Any]:
     if not (1 <= int(lora_rank) <= 64): raise ValueError(f"lora_rank must be 1..64, got {lora_rank}")
     eff_alpha = float(lora_alpha) if lora_alpha is not None else float(lora_rank*2)
@@ -313,6 +532,12 @@ def train_35b_gpu0(
         model, tok, train_pairs, val_pairs,
         sft_steps=sft_steps, dpo_steps=dpo_steps, max_len=max_len,
     )
+    # Phase 2: On-policy GRPO over multi-turn trajectories
+    grpo_rows = load_multiturn_grpo_rows(grpo_path)
+    grpo_res = run_onpolicy_grpo_phase(model, tok, grpo_rows, steps=grpo_steps, max_len=max_len)
+    if grpo_res.get("applied"):
+        val_dpo_after = evaluate_dpo_preference(model, tok, val_pairs, torch.device(dev_str), max_len=max_len)
+        train_res = {**train_res, "val_dpo_after": val_dpo_after}
     # Export to staging first; mirror to /root/cere/lora ONLY if promotion gate passes
     abi_res = model.export_cered_peft_adapter(adapter_dir, mirror_dir=None)
     gate = check_promotion_gate(
@@ -337,6 +562,8 @@ def train_35b_gpu0(
         "ema_soup": ema_soup,
         "lora_rank": lora_rank,
         "lora_alpha": eff_alpha,
+        "grpo": grpo_res,
+        "max_len": max_len,
     }
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
     receipt_path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
@@ -385,6 +612,24 @@ def run_self_test() -> dict[str, Any]:
             lora_alpha=8.0,
         )
         model = Qwen4BackboneQLoRA(geom, cerepack_dir=None, device="cpu")
+
+        # 3a. chunked vs unchunked logprob parity (max_len=1024 & 2048)
+        for _ml in (1024, 2048):
+            _pairs = [{"prompt": "Hello world", "response": "this is a test of token generation"}]
+            _ids, _plens = _pack_batch(tok, _pairs, max_len=_ml, device=torch.device("cpu"))
+            _lm, _lps1, _ = model.sequence_logprob_and_loss(_ids, _plens)
+            _lm2, _lps2, _ = chunked_sequence_logprob_and_loss(model, _ids, _plens, lm_chunk=256)
+            assert _lps2.shape == _lps1.shape, f"shape mismatch: {_lps2.shape} vs {_lps1.shape}"
+            assert abs(float(_lm.detach()) - float(_lm2.detach())) < 1e-4, f"parity fail max_len={_ml}"
+
+        # 3b. GRPO phase runs cleanly on 2 mock rows with frozen ref log-probs (mean_kl > 0)
+        _grpo_rows = [
+            {"prompt": "a", "chosen": "b", "rejected": "c", "chosen_advantage": 1.0, "rejected_advantage": -1.0},
+            {"prompt": "d", "chosen": "e", "rejected": "f", "chosen_advantage": 2.0, "rejected_advantage": -2.0},
+        ]
+        _grpo_res = run_onpolicy_grpo_phase(model, tok, _grpo_rows, steps=3, max_len=64, lr=1e-2)
+        assert _grpo_res["applied"] is True
+        assert _grpo_res["mean_kl"] > 0.0, f"expected nonzero KL drift vs frozen ref, got {_grpo_res}"
         pairs = [
             {
                 "category": "fable_spec_review",
@@ -441,7 +686,9 @@ def main() -> int:
     ap.add_argument("--device", default="cuda:0")
     ap.add_argument("--sft-steps", type=int, default=40)
     ap.add_argument("--dpo-steps", type=int, default=100)
-    ap.add_argument("--max-len", type=int, default=256)
+    ap.add_argument("--max-len", type=int, default=1024)
+    ap.add_argument("--grpo-steps", type=int, default=20)
+    ap.add_argument("--grpo-path", type=Path, default=DEFAULT_MULTITURN_GRPO)
     ap.add_argument("--min-free-vram-gb", type=float, default=24.0)
     ap.add_argument("--allow-blackout", action="store_true")
     ap.add_argument("--lora-rank", type=int, default=32)
@@ -466,6 +713,7 @@ def main() -> int:
         allow_blackout=args.allow_blackout,
         dry_run=args.dry_run,
         lora_rank=args.lora_rank, lora_alpha=args.lora_alpha, ema_soup_alpha=args.ema_soup_alpha,
+        grpo_steps=args.grpo_steps, grpo_path=args.grpo_path,
     )
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok", True) else 1
