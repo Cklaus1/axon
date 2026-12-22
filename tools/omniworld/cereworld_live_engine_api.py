@@ -132,6 +132,8 @@ def handle_engine_status() -> tuple[int, dict[str, Any]]:
                 "GET /v1/cereworld/axongfx/hlod_manifest",
                 "POST /v1/cereworld/sensory/render",
                 "GET /v1/cereworld/sensory/cosmos_status",
+                "GET /v1/cereworld/recipe_bench",
+                "GET /v1/cereworld/recipe_bench/scaffold",
                 "GET /v1/cereworld/cerebuild/manifest",
                 "GET /v1/cereworld/cerebuild/asset",
                 "POST /v1/cereworld/cerebuild/forge",
@@ -661,6 +663,20 @@ def handle_cerebuild_manifest(world_id: str | None = None) -> tuple[int, dict[st
     portrait_files = sorted(p.name for p in (MEDIA_DIR / "npc_portraits").glob(f"{wid}_*.png")) if (MEDIA_DIR / "npc_portraits").is_dir() else []
     recipe_bench = _read_json_safe(TELEM_DIR / "cereworld_recipe_bench_latest.json") or {}
     recipe_score = next((w.get("score") for w in recipe_bench.get("worlds", []) if w.get("world_id") == wid), None)
+    art_dir_vaults: dict[str, int] = {}
+    for _vd in (
+        "hero_weapons_tools",
+        "interior_furniture_sets",
+        "water_caustics_foam",
+        "micro_detail_maps",
+        "clue_inspection_3d",
+        "diegetic_ui_frames",
+        "npc_costume_variants",
+        "skyboxes_dynamic_clouds",
+        "world_signature_hero_props",
+    ):
+        _vp = MEDIA_DIR / _vd
+        art_dir_vaults[_vd] = len(list(_vp.glob(f"{wid}_*"))) if _vp.is_dir() else 0
     return 200, {
         "schema": SCHEMA,
         "ok": True,
@@ -686,6 +702,7 @@ def handle_cerebuild_manifest(world_id: str | None = None) -> tuple[int, dict[st
         "world_map_2d_url": f"/v1/cereworld/cerebuild/asset?kind=map2d&name={map2d_fn}" if (MEDIA_DIR / "world_maps_2d" / map2d_fn).is_file() else None,
         "npc_portraits": [{"file": f, "url": f"/v1/cereworld/cerebuild/asset?kind=portrait&name={f}"} for f in portrait_files],
         "art_director_recipe_score": recipe_score,
+        "art_director_vaults": art_dir_vaults,
         "wardrobe_catalog": sorted(char_forge.WARDROBE_CATALOG.keys()),
         "monster_archetypes": sorted(char_forge.MONSTER_SPECS.keys()),
     }
@@ -911,6 +928,24 @@ def handle_factory_inventory() -> tuple[int, dict[str, Any]]:
         "manifest_ready": fm is not None,
         "factory": fm or {"counts": {}, "qa_gate_passed": 0, "qa_gate_failed": 0},
     }
+
+
+def handle_recipe_bench(query: dict[str, Any], media_dir: Path | None = None) -> tuple[int, dict[str, Any]]:
+    """Run live 29-dimension Blockbuster WorldRecipeBench audit for one or all worlds."""
+    import cerebuild_world_recipe_bench as recipe_bench  # type: ignore[import-not-found]
+    raw_wid = str(query.get("world_id") or query.get("worlds") or "all").strip().lower()
+    worlds_arg = "all" if raw_wid in ("", "all") else ",".join(_safe_id(w) for w in raw_wid.split(",") if w.strip())
+    report = recipe_bench.run_bench(media_dir or MEDIA_DIR, worlds_arg or "all")
+    return 200, {"ok": True, **report}
+
+
+def handle_recipe_bench_scaffold(query: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Generate a Day-1 29-dimension blockbuster starter recipe blueprint for any new world."""
+    import cerebuild_world_recipe_bench as recipe_bench  # type: ignore[import-not-found]
+    wid = _safe_id(query.get("world_id"), "new_blockbuster_world")
+    genre = _safe_id(query.get("genre"), "open_world_rpg")
+    scaf = recipe_bench.scaffold_world_recipe(wid, genre=genre)
+    return 200, {"ok": True, **scaf}
 
 
 def handle_cerebuild_forge(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -1173,6 +1208,10 @@ def run_self_test() -> dict[str, Any]:
         assert ms_code == 200 and ms_pay["ok"] is True, ms_pay
         fi_code, fi_pay = handle_factory_inventory()
         assert fi_code == 200 and fi_pay["ok"] is True, fi_pay
+        rb_code, rb_pay = handle_recipe_bench({"world_id": "aethergate_frontier"})
+        assert rb_code == 200 and rb_pay["ok"] is True and rb_pay["dimension_count"] == 29 and rb_pay["passed"] is True, rb_pay
+        sc_code, sc_pay = handle_recipe_bench_scaffold({"world_id": "nova_citadel", "genre": "cyberpunk_noir"})
+        assert sc_code == 200 and sc_pay["ok"] is True and sc_pay["dimension_count"] == 29 and sc_pay["world_id"] == "nova_citadel", sc_pay
 
         # Test Audio manifest + strict traversal guard on clip endpoint
         am_code, am_pay = handle_audio_manifest("neon_harbor")
