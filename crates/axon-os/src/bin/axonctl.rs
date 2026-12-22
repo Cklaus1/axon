@@ -32,6 +32,8 @@ fn usage() {
            gpu-lower [--target all|x86_64|gfx1151|sm_120] <file.ax>\n\
            doctor [--standalone]\n\
            app scaffold|pack|verify|audit\n\
+           session plan|stage <out_dir> [apps_root]\n\
+           dogfood [--apps-dir <dir>] [--runtime-dir <dir>]\n\
            focus get|set <deep_work|co_pilot|autopilot>\n\
            vault admit <handle> <host> [--taint untrusted] [--approved]\n\
            provenance <path>\n\
@@ -894,6 +896,73 @@ fn main() -> ExitCode {
             }
             other => fail(format!("unknown app subcommand `{other}` (expected scaffold|pack|verify|audit)")),
         };
+    }
+
+    // Wave U2: standalone `axonctl session plan|stage` and `axonctl dogfood` (no axond socket).
+    if cmd.first().map(|s| s.as_str()) == Some("session") {
+        use axon_os::session_supervisor::{stage_user_session_bundle, SessionSupervisorPlan};
+        use std::path::Path;
+        let sub = cmd.get(1).map(|s| s.as_str()).unwrap_or("plan");
+        match sub {
+            "plan" => {
+                let rt = cmd.get(2).map(Path::new).unwrap_or_else(|| Path::new("/tmp/axon-os-session"));
+                let plan = SessionSupervisorPlan::default_for_dir(rt);
+                println!("{}", serde_json::to_string_pretty(&plan).unwrap());
+                return ExitCode::SUCCESS;
+            }
+            "stage" => {
+                let Some(out) = cmd.get(2) else {
+                    eprintln!("axonctl: session: usage: axonctl session stage <out_dir> [apps_root]");
+                    return ExitCode::FAILURE;
+                };
+                let out_p = Path::new(out);
+                let plan = SessionSupervisorPlan::default_for_dir(out_p);
+                let apps_p = cmd.get(3).map(Path::new);
+                match stage_user_session_bundle(&plan, out_p, apps_p) {
+                    Ok(files) => {
+                        println!("{}", serde_json::to_string_pretty(&serde_json::json!({"ok": true, "staged": files})).unwrap());
+                        return ExitCode::SUCCESS;
+                    }
+                    Err(e) => {
+                        eprintln!("axonctl: session: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            other => {
+                eprintln!("axonctl: session: unknown subcommand `{other}` (expected plan|stage)");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if cmd.first().map(|s| s.as_str()) == Some("dogfood") {
+        use axon_os::session_supervisor::run_dogfood_checklist;
+        use std::path::PathBuf;
+        let mut apps_dir = PathBuf::from("apps");
+        let mut runtime_dir = std::env::temp_dir().join(format!("axon-dogfood-{}", std::process::id()));
+        let mut idx = 1;
+        while idx < cmd.len() {
+            if cmd[idx] == "--apps-dir" && idx + 1 < cmd.len() {
+                apps_dir = PathBuf::from(&cmd[idx + 1]);
+                idx += 2;
+            } else if cmd[idx] == "--runtime-dir" && idx + 1 < cmd.len() {
+                runtime_dir = PathBuf::from(&cmd[idx + 1]);
+                idx += 2;
+            } else {
+                idx += 1;
+            }
+        }
+        match run_dogfood_checklist(&runtime_dir, &apps_dir) {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                return if rep.all_passed { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+            }
+            Err(e) => {
+                eprintln!("axonctl: dogfood: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
 
     let Some(sock) = socket_path else {

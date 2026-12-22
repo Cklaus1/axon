@@ -1,0 +1,15 @@
+[Unit]
+Description=Axon OS Background PIM Pull-Sync & Focus-Mode Alert Daemon
+After=axond.service
+
+[Service]
+Type=simple
+Environment=AXON_GPU_POLICY=gpu0_or_cpu_only
+ExecStart=/usr/bin/python3 /home/cklaus/projects/axon/tools/omniworld/omni_pim_oauth_daemon.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

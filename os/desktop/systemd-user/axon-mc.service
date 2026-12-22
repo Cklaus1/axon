@@ -1,0 +1,15 @@
+[Unit]
+Description=Axon OS Mission Control Authenticated HTTP/SSE Dashboard
+After=axond.service
+
+[Service]
+Type=simple
+Environment=AXON_GPU_POLICY=gpu0_or_cpu_only
+ExecStart=/usr/local/bin/axon-mc --bind 127.0.0.1:18777 --root %h/.local/share/axon-os/worlds
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

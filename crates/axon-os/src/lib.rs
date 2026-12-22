@@ -67,6 +67,7 @@ pub mod rsi_loop;
 pub mod run_ledger;
 pub mod runtime;
 pub mod sensor_bus;
+pub mod session_supervisor;
 pub mod shell;
 pub mod shield;
 pub mod shield_live;
