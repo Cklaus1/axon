@@ -68,6 +68,7 @@ DEFAULT_DUAL_REVIEW_RLVR = DEFAULT_INTAKE_DIR / "dual_review_distill_rlvr.jsonl"
 DEFAULT_AGY_DAPO = DEFAULT_INTAKE_DIR / "agy_frontier_dapo_pairs.jsonl"
 DEFAULT_MASTER_DPO = DEFAULT_INTAKE_DIR / "cereworld_35b_loopgate_dpo_master.jsonl"
 DEFAULT_VERIFIER_SUPER_TEACHER = DEFAULT_INTAKE_DIR / "verifier_backed_super_teacher_dpo.jsonl"
+DEFAULT_MICODE_DPO = DEFAULT_INTAKE_DIR / "micode_coding_dpo.jsonl"
 
 # Prioritized sources for the verifier-backed super-teacher DPO stream (highest-signal first).
 VERIFIER_DPO_PRIORITY_SOURCES = (
@@ -235,8 +236,10 @@ def harvest_loopgate_master_dataset(
     arch_dpo_path: Path = DEFAULT_ARCH_DPO,
     agy_dapo_path: Path = DEFAULT_AGY_DAPO,
     verifier_dpo_path: Path = DEFAULT_VERIFIER_SUPER_TEACHER,
+    micode_dpo_path: Path = DEFAULT_MICODE_DPO,
     max_dual_review: int = 800,
     max_verifier_dpo: int = 800,
+    max_micode_dpo: int = 800,
     val_ratio: float = 0.12,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -251,6 +254,7 @@ def harvest_loopgate_master_dataset(
         "arch_dpo_loaded": 0,
         "agy_dapo_loaded": 0,
         "verifier_dpo_loaded": 0,
+        "micode_dpo_loaded": 0,
         "skipped_contaminated": 0,
         "skipped_invalid": 0,
     }
@@ -403,6 +407,44 @@ def harvest_loopgate_master_dataset(
             if len(seen) > before:
                 stats["verifier_dpo_loaded"] += 1
 
+    # Stream 5: Real-repo Axis-1 micode coding DPO (verified, wrong_acc == 0)
+    if micode_dpo_path.is_file():
+        mrows: list[dict[str, Any]] = []
+        with micode_dpo_path.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if not (obj.get("verify_ok") is True or obj.get("verified") is True):
+                    continue
+                try:
+                    if int(obj.get("wrong_acc", 0) or 0) != 0:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+                if obj.get("wrong_accepted"):
+                    continue
+                mrows.append(obj)
+        mrows.sort(key=lambda x: str(x.get("ts_et") or x.get("ts_utc") or ""), reverse=True)
+        for obj in mrows[:max_micode_dpo]:
+            did = str(obj.get("dedup_key") or obj.get("escalation_id") or _sha256_id("micode", obj.get("prompt", "")[:160], obj.get("chosen", obj.get("chosen_diff", ""))[:160]))
+            before = len(seen)
+            _add(
+                str(obj.get("prompt") or ""),
+                str(obj.get("chosen") or obj.get("chosen_diff") or ""),
+                str(obj.get("rejected") or obj.get("rejected_diff") or obj.get("rejected_summary") or ""),
+                category="real_repo_micode_dpo",
+                teacher=str(obj.get("teacher") or "micode_verified"),
+                source=str(obj.get("source") or micode_dpo_path.name),
+                dedup_id=did,
+            )
+            if len(seen) > before:
+                stats["micode_dpo_loaded"] += 1
+
     # Stratified train / val split per category
     all_rows: list[dict[str, Any]] = []
     bucket_counts: dict[str, dict[str, int]] = {}
@@ -548,6 +590,7 @@ def run_self_test() -> dict[str, Any]:
             arch_dpo_path=arch_path,
             agy_dapo_path=tmp / "missing.jsonl",
             verifier_dpo_path=tmp / "missing_verifier.jsonl",
+            micode_dpo_path=tmp / "missing_micode.jsonl",
         )
         assert m["total_pairs"] == 12, m
         assert m["stats"]["dual_review_loaded"] == 6, m
@@ -555,6 +598,24 @@ def run_self_test() -> dict[str, Any]:
         assert "neon_code_review_safety" in m["buckets"], m
         assert "fable_spec_review" in m["buckets"], m
         assert "neon_spec_review" in m["buckets"], m
+        # Stream 5: 2 verified wrong_acc=0 rows load; unverified/wrong_acc=1 does not.
+        mc_path = tmp / "micode_coding_dpo.jsonl"
+        mc_rows = [
+            {"prompt": "Fix the real-repo bug in parser handling edge case." * 2, "chosen": "Correct fix with tests passing." * 3, "rejected": "Wrong fix breaking tests." * 3, "verified": True, "wrong_acc": 0, "ts_et": "2026-12-19 10:00:00 EST", "dedup_key": "mc1"},
+            {"prompt": "Fix the real-repo bug in cache invalidation logic." * 2, "chosen_diff": "Correct diff with tests passing." * 3, "rejected_diff": "Wrong diff breaking tests." * 3, "verify_ok": True, "wrong_acc": 0, "ts_utc": "2026-12-19T09:00:00Z", "escalation_id": "mc2"},
+            {"prompt": "Fix the real-repo bug in auth token expiry handling." * 2, "chosen": "Unverified fix." * 3, "rejected": "Wrong fix." * 3, "verified": False, "wrong_acc": 1, "ts_et": "2026-12-19 11:00:00 EST"},
+        ]
+        mc_path.write_text("\n".join(json.dumps(x) for x in mc_rows) + "\n", encoding="utf-8")
+        m2 = harvest_loopgate_master_dataset(
+            out_jsonl=tmp / "master2.jsonl",
+            dual_review_path=tmp / "missing.jsonl",
+            arch_dpo_path=tmp / "missing_arch.jsonl",
+            agy_dapo_path=tmp / "missing.jsonl",
+            verifier_dpo_path=tmp / "missing_verifier.jsonl",
+            micode_dpo_path=mc_path,
+        )
+        assert m2["stats"]["micode_dpo_loaded"] == 2, m2
+        assert "real_repo_micode_dpo" in m2["buckets"], m2
         return {"ok": True, "self_test": "passed", "master_summary": m}
 
 
