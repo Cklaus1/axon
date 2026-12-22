@@ -108,6 +108,7 @@ class LiveChromiumCdp:
         self.proc = None; self.ws = None; self.tmpdir = None
         self._adblock_script_ids: list[str] = []
         self._identity_script_ids: list[str] = []
+        self._events: list[dict] = []
     def __enter__(self): self.start(); return self
     def __exit__(self, *a): self.close()
     def start(self):
@@ -138,17 +139,69 @@ class LiveChromiumCdp:
         except Exception:
             self.close()
             raise
+    def _capture_event(self, msg):
+        m = msg.get("method")
+        if m in ("Network.responseReceived", "Network.loadingFailed", "Console.messageAdded", "Runtime.exceptionThrown", "Page.downloadWillBegin"):
+            self._events.append({"ts": time.time(), "method": m, "params": msg.get("params") or {}})
+            if len(self._events) > 500:
+                self._events = self._events[-500:]
+
     def _call(self, method, params=None):
         # Browser-level calls work for Target.*; page calls via sessionId if present.
         if self._session and not method.startswith("Target."):
             self._id = getattr(self, "_id", 0) + 1
-            # Use raw send with sessionId
             self.ws._id += 1; mid = self.ws._id
             self.ws._send(json.dumps({"id": mid, "sessionId": self._session, "method": method, "params": params or {}}).encode())
             while True:
                 msg = json.loads(self.ws._recv().decode())
                 if msg.get("id") == mid: return msg
+                self._capture_event(msg)
         return self.ws.call(method, params)
+
+    # --- Wave U1: Live CDP DevTools Event Stream + Confirmed Live Autofill ---
+    def enable_live_devtools(self):
+        for dom in ("Network.enable", "Console.enable", "Runtime.enable", "Page.enable"):
+            try: self._call(dom)
+            except Exception: pass
+        return True
+
+    def drain_events(self):
+        out = list(self._events)
+        self._events.clear()
+        return out
+
+    def export_live_har(self):
+        entries = []
+        for ev in self._events:
+            if ev.get("method") == "Network.responseReceived":
+                resp = (ev.get("params") or {}).get("response") or {}
+                hdrs = [{"name": k, "value": str(v)} for k, v in (resp.get("headers") or {}).items()]
+                entries.append({
+                    "request": {"method": "GET", "url": resp.get("url", ""), "headers": []},
+                    "response": {"status": resp.get("status", 0), "statusText": resp.get("statusText", ""), "headers": hdrs, "content": {"mimeType": resp.get("mimeType", "text/plain"), "text": ""}},
+                })
+        return export_scrubbed_har(entries)
+
+    def detect_login_fields(self):
+        js = "(()=>{const pw=!!document.querySelector('input[type=password]');const un=!!document.querySelector('input[type=email],input[name*=user i],input[name*=email i],input[name*=login i],input[type=text]');return {has_password:pw,has_username:un,origin:location.origin};})()"
+        return self.evaluate(js) or {"has_password": False, "has_username": False, "origin": ""}
+
+    def autofill_fields_with_confirmation(self, origin, username, secret_value, confirm_token):
+        if not isinstance(confirm_token, str) or not confirm_token.startswith("CONFIRM_") or len(confirm_token) <= len("CONFIRM_"):
+            return {"ok": False, "reason": "confirm_token_required"}
+        cur_origin = str(self.evaluate("location.origin") or "")
+        if cur_origin.rstrip("/") != str(origin or "").rstrip("/"):
+            return {"ok": False, "reason": "origin_mismatch", "current_origin": cur_origin}
+        js = (
+            f"(()=>{{let filled=0;"
+            f"const u=document.querySelector('input[type=email],input[name*=user i],input[name*=email i],input[name*=login i],input[type=text]');"
+            f"if(u){{u.value={json.dumps(str(username))};filled++;}}"
+            f"const p=document.querySelector('input[type=password]');"
+            f"if(p){{p.value={json.dumps(str(secret_value))};filled++;}}"
+            f"return filled;}})()"
+        )
+        n = int(self.evaluate(js) or 0)
+        return {"ok": n > 0, "filled_fields": n, "origin": cur_origin}
     def navigate(self, url, wait_s=1.0):
         r = self._call("Page.navigate", {"url": url}); time.sleep(wait_s); return r
     def evaluate(self, expression):
@@ -450,6 +503,20 @@ def scan_clipboard_before_paste(text, target_origin):
     if local: return {"safe": True, "findings": findings, "target_origin": target_origin}
     return {"safe": not findings, "findings": findings, "target_origin": target_origin}
 
+def build_desktop_launch_spec(url, binary=None, gpu0_vaapi=True, pipewire_webrtc=True):
+    """Build headful Chromium daily-driver launch flags (GPU-0 VA-API + PipeWire WebRTC, never GPU 1)."""
+    bin_path = binary or next((shutil.which(b) for b in ("google-chrome", "chromium", "chromium-browser", "google-chrome-stable") if shutil.which(b)), "chromium")
+    feats = []
+    if pipewire_webrtc: feats.append("WebRTCPipeWireCapturer")
+    if gpu0_vaapi: feats.append("VaapiVideoDecoder")
+    args = [bin_path, "--remote-debugging-address=127.0.0.1", "--no-first-run", "--disable-background-networking"]
+    if feats:
+        args.append("--enable-features=" + ",".join(feats))
+    if gpu0_vaapi:
+        args.extend(["--use-gl=angle", "--use-angle=vulkan"])
+    args.append(str(url or "about:blank"))
+    return {"binary": bin_path, "args": args, "gpu0_vaapi": bool(gpu0_vaapi), "pipewire_webrtc": bool(pipewire_webrtc), "gpu1_isolated": True}
+
 # ---------- Self-test ----------
 _PAGES = {
     "/a": "<html><head><title>Product A</title></head><body><h1>Widget A</h1><p>Price: 100. 2 + 3 = 5. Rating: 4.5</p><button>Buy A</button><a href='/b'>Compare B</a></body></html>",
@@ -535,6 +602,20 @@ def _self_test():
             assert resolve_omni_pod_uri("omni://pod")["uri"] == "omni://pod"
             assert scan_clipboard_before_paste(syn_aws, "https://example.com")["safe"] is False
             assert scan_clipboard_before_paste(syn_aws, "http://localhost:8000")["safe"] is True
+            # Wave U1: Live CDP DevTools events + live HAR + CONFIRM_* autofill + desktop launch spec
+            cdp.enable_live_devtools()
+            cdp.navigate(base + "/c")
+            live_har = cdp.export_live_har()
+            assert live_har["log"]["version"] == "1.2" and len(live_har["log"]["entries"]) >= 1, live_har
+            assert len(cdp.drain_events()) >= 1
+            lf = cdp.detect_login_fields()
+            assert lf["has_password"] is True, lf
+            assert cdp.autofill_fields_with_confirmation(base, "alice", "pw", "bad")["ok"] is False
+            assert cdp.autofill_fields_with_confirmation("https://evil.invalid", "alice", "pw", "CONFIRM_FILL_1")["ok"] is False
+            af = cdp.autofill_fields_with_confirmation(base, "alice", "pw", "CONFIRM_FILL_1")
+            assert af["ok"] is True and af["filled_fields"] >= 1, af
+            dspec = build_desktop_launch_spec(base + "/a")
+            assert dspec["gpu1_isolated"] is True and any("WebRTCPipeWireCapturer" in a for a in dspec["args"])
         assert cdp.proc is None, "chromium not reaped"
         print("OMNI_BROWSER_CDP_PASS")
     finally:

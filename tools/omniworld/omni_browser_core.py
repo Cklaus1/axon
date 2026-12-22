@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Omni Browser Core Engine — pure Python stdlib + SQLite. Zero GPU/frozen touches."""
-import hashlib, hmac, json, os, re, sqlite3, stat, time
+import hashlib, hmac, json, os, re, shutil, sqlite3, stat, tempfile, time
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
@@ -42,10 +42,54 @@ class VaultHandle:
     # Never holds plaintext secret; secret lives only in external vault (simulated by handle).
     def __repr__(self): return f"VaultHandle({self.handle_id!r}, host={self.host!r}, user={self.username!r})"
 
+class EasyListParser:
+    """Adblock Plus / EasyList / EasyPrivacy filter-list parser.
+    Supports: ||domain^ (block), @@||domain^ (allowlist exception),
+    ##selector (global cosmetic), and domain##selector (site-specific cosmetic)."""
+    def parse(self, text):
+        blocked = set(); exceptions = set(); cosmetic_global = []; cosmetic_by_domain = {}
+        for raw in (text or "").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("!") or line.startswith("["):
+                continue
+            if line.startswith("@@||"):
+                dom = line[4:].split("^", 1)[0].split("/", 1)[0].split("$", 1)[0].strip().lower()
+                if dom: exceptions.add(dom)
+            elif line.startswith("||"):
+                dom = line[2:].split("^", 1)[0].split("/", 1)[0].split("$", 1)[0].strip().lower()
+                if dom: blocked.add(dom)
+            elif "##" in line and not line.startswith("#@#"):
+                dom_part, sel = line.split("##", 1)
+                sel = sel.strip()
+                if not sel: continue
+                if not dom_part.strip():
+                    cosmetic_global.append(sel)
+                else:
+                    for d in dom_part.split(","):
+                        dn = d.strip().lower()
+                        if dn and not dn.startswith("~"):
+                            cosmetic_by_domain.setdefault(dn, []).append(sel)
+        return {"blocked": blocked, "exceptions": exceptions, "cosmetic_global": cosmetic_global, "cosmetic_by_domain": cosmetic_by_domain}
+
 class AdBlockEngine:
+    def __init__(self):
+        self._extra_blocked = set()
+        self._exceptions = set()
+        self._cosmetic_global = []
+        self._cosmetic_by_domain = {}
+    def load_easylist_rules(self, text):
+        parsed = EasyListParser().parse(text)
+        self._extra_blocked |= parsed["blocked"]
+        self._exceptions |= parsed["exceptions"]
+        self._cosmetic_global.extend(parsed["cosmetic_global"])
+        for d, sels in parsed["cosmetic_by_domain"].items():
+            self._cosmetic_by_domain.setdefault(d, []).extend(sels)
+        return {k: (len(v) if not isinstance(v, dict) else sum(len(x) for x in v.values())) for k, v in parsed.items()}
     def is_blocked(self, url):
         h = _host(url)
-        return any(h == d or h.endswith("."+d) for d in BLOCKED_DOMAINS)
+        if any(h == d or h.endswith("."+d) for d in self._exceptions):
+            return False
+        return any(h == d or h.endswith("."+d) for d in (set(BLOCKED_DOMAINS) | self._extra_blocked))
     def strip_tracking_params(self, url):
         p = urlparse(url)
         kept = [(k,v) for k,v in parse_qsl(p.query, keep_blank_values=True) if not k.lower().startswith("utm_") and k.lower() not in TRACKING_PARAMS]
@@ -53,14 +97,24 @@ class AdBlockEngine:
     def cookie_banner_rules(self): return list(COOKIE_BANNER_SELECTORS)
     AD_COSMETIC_SELECTORS=AD_COSMETIC_SELECTORS
     def dns_blocklist_export(self):
-        return "\n".join(f"0.0.0.0 {d}" for d in BLOCKED_DOMAINS) + "\n"
-    def build_cosmetic_hide_css(self, include_ads=True, include_cookies=True):
+        all_d = sorted((set(BLOCKED_DOMAINS) | self._extra_blocked) - self._exceptions)
+        return "\n".join(f"0.0.0.0 {d}" for d in all_d) + "\n"
+    def build_cosmetic_hide_css(self, include_ads=True, include_cookies=True, origin=None, extra_selectors=None):
         hide="display:none !important; visibility:hidden !important; height:0 !important; pointer-events:none !important;"
         rules=[]
         if include_ads:
             for sel in AD_COSMETIC_SELECTORS: rules.append(f"{sel} {{ {hide} }}")
+            for sel in self._cosmetic_global: rules.append(f"{sel} {{ {hide} }}")
+            if origin:
+                h = _host(origin)
+                for d, sels in self._cosmetic_by_domain.items():
+                    if h == d or h.endswith("."+d):
+                        for sel in sels: rules.append(f"{sel} {{ {hide} }}")
         if include_cookies:
             for sel in COOKIE_BANNER_SELECTORS: rules.append(f"{sel} {{ {hide} }}")
+        for sel in (extra_selectors or []):
+            if sel and str(sel).strip():
+                rules.append(f"{str(sel).strip()} {{ {hide} }}")
         return "\n".join(rules)
     def detect_adblock_wall(self, html_or_text):
         t=(html_or_text or "").lower()
@@ -122,6 +176,7 @@ class BrowserCore:
         CREATE TABLE IF NOT EXISTS space_meta(space_id TEXT PRIMARY KEY,ephemeral INTEGER DEFAULT 0,burner INTEGER DEFAULT 0);
         CREATE TABLE IF NOT EXISTS session_snapshots(name TEXT PRIMARY KEY,data TEXT,saved_at REAL);
         CREATE TABLE IF NOT EXISTS history_fallback(id INTEGER PRIMARY KEY AUTOINCREMENT,space_id TEXT,url TEXT,title TEXT,text TEXT,visited_at REAL);
+        CREATE TABLE IF NOT EXISTS zapped_elements(origin TEXT,selector TEXT,created_at REAL,PRIMARY KEY(origin,selector));
         """)
         try: self.conn.execute("ALTER TABLE tabs ADD COLUMN hibernated INTEGER DEFAULT 0")
         except Exception: pass
@@ -396,6 +451,67 @@ class BrowserCore:
     def build_privacy_hardening_policy(self, space_id):
         return {"space_id":space_id,"canvas_noise":True,"webgl_noise":True,"audio_noise":True,"referrer_policy":"strict-origin-when-cross-origin","do_not_track":True,"https_only":True,"fingerprint_resistance":True,"webrtc_ip_protection":True,"font_fingerprint_noise":True,"timezone_spoofing":False,"user_agent_spoofing":True}
 
+    # --- Wave U1: Element Zapper + Read-Only Chrome/Firefox Profile Importer ---
+    def zap_element(self, origin, selector):
+        sel = str(selector or "").strip()
+        if not sel: raise ValueError("selector cannot be empty")
+        ok_key = _origin_key(origin)
+        self.conn.execute("INSERT OR REPLACE INTO zapped_elements(origin,selector,created_at) VALUES(?,?,?)", (ok_key, sel, time.time()))
+        self.conn.commit()
+        return {"origin": ok_key, "selector": sel}
+
+    def list_zapped_elements(self, origin):
+        ok_key = _origin_key(origin)
+        return [r["selector"] for r in self.conn.execute("SELECT selector FROM zapped_elements WHERE origin=? ORDER BY created_at", (ok_key,))]
+
+    def build_cosmetic_css_for_origin(self, origin, space_id="work"):
+        mode = self.get_adblock_mode_for_origin(origin, space_id)
+        if mode == "off":
+            return ""
+        zapped = self.list_zapped_elements(origin)
+        return self.adblock.build_cosmetic_hide_css(include_ads=True, include_cookies=True, origin=origin, extra_selectors=zapped)
+
+    def discover_and_import_local_browser_profiles(self, home_dir, space_id="personal"):
+        """Strictly read-only scanner for Chrome/Brave Bookmarks JSON and Firefox places.sqlite."""
+        home = os.path.abspath(str(home_dir))
+        imported_chrome = 0
+        imported_firefox = 0
+        for rel in (
+            os.path.join(".config", "google-chrome", "Default", "Bookmarks"),
+            os.path.join(".config", "chromium", "Default", "Bookmarks"),
+            os.path.join(".config", "BraveSoftware", "Brave-Browser", "Default", "Bookmarks"),
+        ):
+            p = os.path.join(home, rel)
+            if os.path.isfile(p):
+                try:
+                    with open(p, "r", encoding="utf-8") as fh:
+                        data = json.load(fh)
+                    imported_chrome += self.import_chrome_bookmarks_json(data, space_id)
+                except Exception:
+                    pass
+        ff_root = os.path.join(home, ".mozilla", "firefox")
+        if os.path.isdir(ff_root):
+            with tempfile.TemporaryDirectory(prefix="omni_ff_import_") as td:
+                for entry in sorted(os.listdir(ff_root)):
+                    src = os.path.join(ff_root, entry, "places.sqlite")
+                    if os.path.isfile(src):
+                        dst = os.path.join(td, f"{entry}_places.sqlite")
+                        try:
+                            shutil.copy2(src, dst)
+                            c = sqlite3.connect(f"file:{dst}?mode=ro", uri=True)
+                            try:
+                                rows = c.execute(
+                                    "SELECT p.url, COALESCE(b.title, p.title, '') FROM moz_bookmarks b JOIN moz_places p ON b.fk = p.id WHERE p.url LIKE 'http%'"
+                                ).fetchall()
+                                for u, title in rows:
+                                    self.add_bookmark(space_id, str(u), str(title))
+                                    imported_firefox += 1
+                            finally:
+                                c.close()
+                        except Exception:
+                            pass
+        return {"chrome_bookmarks": imported_chrome, "firefox_bookmarks": imported_firefox, "total_imported": imported_chrome + imported_firefox}
+
 def _self_test():
     import tempfile, pathlib
     with tempfile.TemporaryDirectory() as td:
@@ -471,6 +587,28 @@ def _self_test():
         assert b.purge_bounce_trackers(["example.com","doubleclick.net","bit.ly","good.com"])==["doubleclick.net","bit.ly"]
         assert b.set_zoom("https://example.com",999)==300 and b.get_zoom("https://example.com")==300 and b.set_zoom("https://example.com",10)==50 and b.get_zoom("https://example.com")==50 and b.get_zoom("https://unknown.example")==100
         pol=b.build_privacy_hardening_policy("work"); assert pol["canvas_noise"] and pol["webgl_noise"] and pol["audio_noise"] and pol["referrer_policy"]=="strict-origin-when-cross-origin"
+        # Wave U1: EasyList/EasyPrivacy + Element Zapper + Read-Only Chrome/Firefox Importer
+        rules = "! EasyList sample\n||tracker.test^\n@@||safe.tracker.test^\n##.global-promo\nnews.test##.paywall-nag\n"
+        st = b.adblock.load_easylist_rules(rules)
+        assert st["blocked"] == 1 and st["exceptions"] == 1
+        assert b.adblock.is_blocked("https://tracker.test/px.js") is True
+        assert b.adblock.is_blocked("https://safe.tracker.test/ok.js") is False
+        b.zap_element("https://news.test/story", "#annoying-sticky")
+        assert "#annoying-sticky" in b.list_zapped_elements("https://news.test/story")
+        site_css = b.build_cosmetic_css_for_origin("https://news.test/story", "work")
+        assert ".paywall-nag" in site_css and "#annoying-sticky" in site_css and ".global-promo" in site_css
+        with tempfile.TemporaryDirectory(prefix="omni_prof_test_") as fake_home:
+            cdir = os.path.join(fake_home, ".config", "google-chrome", "Default")
+            os.makedirs(cdir, exist_ok=True)
+            with open(os.path.join(cdir, "Bookmarks"), "w", encoding="utf-8") as fh:
+                json.dump({"roots": {"bookmark_bar": {"children": [{"type": "url", "name": "Axon Docs", "url": "https://docs.axon.local"}]}}}, fh)
+            fdir = os.path.join(fake_home, ".mozilla", "firefox", "abc.default")
+            os.makedirs(fdir, exist_ok=True)
+            fc = sqlite3.connect(os.path.join(fdir, "places.sqlite"))
+            fc.executescript("CREATE TABLE moz_places(id INTEGER PRIMARY KEY, url TEXT, title TEXT); CREATE TABLE moz_bookmarks(id INTEGER PRIMARY KEY, fk INTEGER, title TEXT); INSERT INTO moz_places VALUES(1,'https://rust-lang.org','Rust'); INSERT INTO moz_bookmarks VALUES(1,1,'Rust Lang');")
+            fc.commit(); fc.close()
+            imp = b.discover_and_import_local_browser_profiles(fake_home, "personal")
+            assert imp["chrome_bookmarks"] == 1 and imp["firefox_bookmarks"] == 1 and imp["total_imported"] == 2, imp
         b.close(); print("OMNI_BROWSER_CORE_PASS")
 
 if __name__=="__main__":
