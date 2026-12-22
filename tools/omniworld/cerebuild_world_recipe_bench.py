@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""WorldRecipeBench v2 — CereWorld 29-Dimension Blockbuster Art Asset Recipe Benchmark,
+"""WorldRecipeBench v3 — CereWorld 56-Dimension Blockbuster Art Asset Recipe Benchmark (Gate-56 Parity),
 New-World Blueprint Scaffolder & CI Gate.
 
 Checks all 29 blockbuster asset-recipe dimensions per world under a media root
@@ -61,6 +61,32 @@ ART_DIRECTOR_VAULT_DIRS = (
     "skyboxes_dynamic_clouds",
     "world_signature_hero_props",
     "companion_pets",
+    "activity_stations",
+    "terrain_transitions",
+    "overhead_cloth_cables",
+    "horizon_megastructures",
+    "motivated_light_fixtures",
+    "reactive_props_decals",
+    "paired_social_vignettes",
+    "water_vessels_bridges",
+    "monuments_heraldry",
+    "festival_overlay_kits",
+    "district_gateways",
+    "ground_scatter_debris",
+    "kinetic_machinery",
+    "collectible_lore_dioramas",
+    "weather_surface_kits",
+    "vertical_traversal_kits",
+    "commerce_stall_kits",
+    "vista_framing_kits",
+    "setpiece_mechanisms",
+    "biome_lut_postpacks",
+    "wearable_gear_packs",
+    "acoustic_props",
+    "patina_history_decals",
+    "volumetric_atmosphere_kits",
+    "micro_flora_fauna",
+    "lookdev_calibration_rigs",
 )
 
 BLOCKBUSTER_DIMENSIONS_SPEC: list[dict[str, Any]] = [
@@ -97,6 +123,33 @@ BLOCKBUSTER_DIMENSIONS_SPEC: list[dict[str, Any]] = [
     {"id": 28, "group": "art_director", "key": "skyboxes_dynamic_clouds", "dir": "skyboxes_dynamic_clouds", "formats": [".png", ".json"], "min_count": 3, "budget": "Layered cloud deck + festival sky props PNGs + sky manifest JSON"},
     {"id": 29, "group": "art_director", "key": "world_signature_hero_props", "dir": "world_signature_hero_props", "formats": [".glb"], "min_count": 3, "budget": ">=3 bespoke world-signature hero centerpiece props"},
     {"id": 30, "group": "art_director", "key": "companion_pets", "dir": "companion_pets", "formats": [".glb", ".bvh", ".json"], "min_count": 2, "budget": ">=2 articulated companion pets/guard beasts GLBs + >=4 BVH clips + behavior manifest"},
+    # 31-56: Living-World & Gate-56 Master Art Bible Vaults
+    {"id": 31, "group": "living_world", "key": "activity_stations", "dir": "activity_stations", "formats": [".glb", ".json"], "min_count": 2, "budget": ">=2 animated occupational NPC workstation GLBs + manifest JSON"},
+    {"id": 32, "group": "living_world", "key": "terrain_transitions", "dir": "terrain_transitions", "formats": [".glb"], "min_count": 2, "budget": ">=2 zero-seam curb skirts, wall aprons & storm grate GLBs"},
+    {"id": 33, "group": "living_world", "key": "overhead_cloth_cables", "dir": "overhead_cloth_cables", "formats": [".glb", ".json"], "min_count": 2, "budget": ">=2 wind-reactive overhead cables/awnings/noren/garlands GLBs + sway JSON"},
+    {"id": 34, "group": "living_world", "key": "horizon_megastructures", "dir": "horizon_megastructures", "formats": [".glb"], "min_count": 2, "budget": ">=2 distant 3-tier parallax silhouette landmark GLBs"},
+    {"id": 35, "group": "living_world", "key": "motivated_light_fixtures", "dir": "motivated_light_fixtures", "formats": [".glb", ".json"], "min_count": 2, "budget": ">=2 physical emissive light fixture GLBs + metadata JSON"},
+    {"id": 36, "group": "living_world", "key": "reactive_props_decals", "dir": "reactive_props_decals", "formats": [".glb", ".png", ".ktx2"], "min_count": 2, "budget": ">=2 tactile reactive prop GLBs + >=2 PNG & >=2 KTX2 decals"},
+    {"id": 37, "group": "living_world", "key": "paired_social_vignettes", "dir": "paired_social_vignettes", "formats": [".bvh", ".json"], "min_count": 2, "budget": ">=2 synchronized 2-NPC interaction BVH clips + vignette JSON"},
+    {"id": 38, "group": "living_world", "key": "water_vessels_bridges", "dir": "water_vessels_bridges", "formats": [".glb"], "min_count": 2, "budget": ">=2 hero watercraft, arched bridge & dockside fleet GLBs"},
+    {"id": 39, "group": "living_world", "key": "monuments_heraldry", "dir": "monuments_heraldry", "formats": [".glb"], "min_count": 2, "budget": ">=2 statues, shrines & faction heraldry monument GLBs"},
+    {"id": 40, "group": "living_world", "key": "festival_overlay_kits", "dir": "festival_overlay_kits", "formats": [".glb", ".json"], "min_count": 3, "budget": ">=3 swappable Day/Winter/Night festival geometry GLBs + JSON"},
+    {"id": 41, "group": "living_world", "key": "district_gateways", "dir": "district_gateways", "formats": [".glb"], "min_count": 2, "budget": ">=2 architectural district threshold gateway arch GLBs"},
+    {"id": 42, "group": "living_world", "key": "ground_scatter_debris", "dir": "ground_scatter_debris", "formats": [".glb"], "min_count": 3, "budget": ">=3 instanced floor micro-scatter & organic debris GLBs"},
+    {"id": 43, "group": "living_world", "key": "kinetic_machinery", "dir": "kinetic_machinery", "formats": [".glb", ".json"], "min_count": 2, "budget": ">=2 animated kinetic wheels/fans/winches GLBs + RPM JSON"},
+    {"id": 44, "group": "living_world", "key": "collectible_lore_dioramas", "dir": "collectible_lore_dioramas", "formats": [".glb", ".json"], "min_count": 2, "budget": ">=2 360-deg inspectable lore relic GLBs + manifest JSON"},
+    {"id": 45, "group": "living_world", "key": "weather_surface_kits", "dir": "weather_surface_kits", "formats": [".glb", ".json"], "min_count": 2, "budget": ">=2 snow roof cap / icicle eave / rain spout GLBs + JSON"},
+    {"id": 46, "group": "living_world", "key": "vertical_traversal_kits", "dir": "vertical_traversal_kits", "formats": [".glb", ".json"], "min_count": 2, "budget": ">=2 spiral stairs / ladders / catwalks GLBs + foot-IK JSON"},
+    {"id": 47, "group": "living_world", "key": "commerce_stall_kits", "dir": "commerce_stall_kits", "formats": [".glb"], "min_count": 2, "budget": ">=2 stocked interactive vendor marketplace stall GLBs"},
+    {"id": 48, "group": "living_world", "key": "vista_framing_kits", "dir": "vista_framing_kits", "formats": [".glb", ".json"], "min_count": 2, "budget": ">=2 scenic overlook telescope / bench / arch GLBs + JSON"},
+    {"id": 49, "group": "living_world", "key": "setpiece_mechanisms", "dir": "setpiece_mechanisms", "formats": [".glb", ".json"], "min_count": 2, "budget": ">=2 Act III/IV climax centerpiece mechanism GLBs + JSON"},
+    {"id": 50, "group": "living_world", "key": "biome_lut_postpacks", "dir": "biome_lut_postpacks", "formats": [".cube", ".json"], "min_count": 3, "budget": ">=3 3D .cube filmic LUTs (Day/Winter/Night) + post-process JSON"},
+    {"id": 51, "group": "living_world", "key": "wearable_gear_packs", "dir": "wearable_gear_packs", "formats": [".glb"], "min_count": 3, "budget": ">=3 winter/rain/festival character wearable gear GLBs"},
+    {"id": 52, "group": "living_world", "key": "acoustic_props", "dir": "acoustic_props", "formats": [".glb", ".json"], "min_count": 2, "budget": ">=2 hand-socketed acoustic/musical emitter GLBs + JSON"},
+    {"id": 53, "group": "living_world", "key": "patina_history_decals", "dir": "patina_history_decals", "formats": [".png", ".ktx2"], "min_count": 2, "budget": ">=2 PNG + >=2 KTX2 weathering/oxidation/patina decals"},
+    {"id": 54, "group": "living_world", "key": "volumetric_atmosphere_kits", "dir": "volumetric_atmosphere_kits", "formats": [".glb", ".json"], "min_count": 2, "budget": ">=2 volumetric mist/steam/god-ray cone GLBs + bounds JSON"},
+    {"id": 55, "group": "living_world", "key": "micro_flora_fauna", "dir": "micro_flora_fauna", "formats": [".glb"], "min_count": 3, "budget": ">=3 climbing vines, lily pads, mushrooms & micro-swarm GLBs"},
+    {"id": 56, "group": "living_world", "key": "lookdev_calibration_rigs", "dir": "lookdev_calibration_rigs", "formats": [".glb", ".json"], "min_count": 2, "budget": ">=2 chrome/grey sphere + PBR swatch rig GLBs + ACEScg JSON"},
 ]
 
 
@@ -435,9 +488,82 @@ def check_world(world_id: str, media_dir: Path) -> dict[str, Any]:
         + _missing_count("companion_pets/<wid>_*.bvh", pet_bvh, 4)
         + _missing_count("companion_pets/<wid>_*.json", pet_json, 1))
 
+    # --- LIVING-WORLD & GATE-56 MASTER ART BIBLE DIMENSIONS (31-56) ---
+    def _add_glb_json(key: str, title: str, req_glb: int, req_json: int = 0) -> None:
+        n_glb = len(_world_files(media_dir, world_id, key, ".glb"))
+        if req_json > 0:
+            n_js = len([p for p in _world_files(media_dir, world_id, key, ".json") if _valid_json(p)])
+            add(key, "living_world", title, (_frac(n_glb, req_glb) + _frac(n_js, req_json)) / 2,
+                {"glb": n_glb, "json": n_js, "required_glb": req_glb, "required_json": req_json},
+                _missing_count(f"{key}/<wid>_*.glb", n_glb, req_glb) + _missing_count(f"{key}/<wid>_*.json", n_js, req_json))
+        else:
+            add(key, "living_world", title, _frac(n_glb, req_glb),
+                {"found": n_glb, "required": req_glb},
+                _missing_count(f"{key}/<wid>_*.glb", n_glb, req_glb))
+
+    _add_glb_json("activity_stations", "Animated NPC activity stations >= 2 GLB + JSON", 2, 1)
+    _add_glb_json("terrain_transitions", "Zero-seam terrain transition skirts >= 2 GLB", 2, 0)
+    _add_glb_json("overhead_cloth_cables", "Wind-reactive overhead cloth & cables >= 2 GLB + JSON", 2, 1)
+    _add_glb_json("horizon_megastructures", "3-tier horizon parallax megastructures >= 2 GLB", 2, 0)
+    _add_glb_json("motivated_light_fixtures", "Motivated physical light fixtures >= 2 GLB + JSON", 2, 1)
+
+    rp_glb = len(_world_files(media_dir, world_id, "reactive_props_decals", ".glb"))
+    rp_png = len(_world_files(media_dir, world_id, "reactive_props_decals", ".png"))
+    rp_ktx = len(_world_files(media_dir, world_id, "reactive_props_decals", ".ktx2"))
+    add("reactive_props_decals", "living_world", "Tactile reactive props >= 2 GLB + >= 2 PNG & KTX2 decals",
+        (_frac(rp_glb, 2) + _frac(rp_png, 2) + _frac(rp_ktx, 2)) / 3,
+        {"glb": rp_glb, "png": rp_png, "ktx2": rp_ktx, "required_each": 2},
+        _missing_count("reactive_props_decals/<wid>_*.glb", rp_glb, 2)
+        + _missing_count("reactive_props_decals/<wid>_*.png", rp_png, 2)
+        + _missing_count("reactive_props_decals/<wid>_*.ktx2", rp_ktx, 2))
+
+    sv_bvh = len(_world_files(media_dir, world_id, "paired_social_vignettes", ".bvh"))
+    sv_js = len([p for p in _world_files(media_dir, world_id, "paired_social_vignettes", ".json") if _valid_json(p)])
+    add("paired_social_vignettes", "living_world", "Paired 2-NPC social vignette BVHs >= 2 + JSON",
+        (_frac(sv_bvh, 2) + _frac(sv_js, 1)) / 2,
+        {"bvh": sv_bvh, "json": sv_js, "required_bvh": 2, "required_json": 1},
+        _missing_count("paired_social_vignettes/<wid>_*.bvh", sv_bvh, 2)
+        + _missing_count("paired_social_vignettes/<wid>_*.json", sv_js, 1))
+
+    _add_glb_json("water_vessels_bridges", "Hero watercraft & arched bridges >= 2 GLB", 2, 0)
+    _add_glb_json("monuments_heraldry", "Statues, shrines & faction heraldry >= 2 GLB", 2, 0)
+    _add_glb_json("festival_overlay_kits", "Swappable Day/Winter/Night festival kits >= 3 GLB + JSON", 3, 1)
+    _add_glb_json("district_gateways", "Architectural district gateways >= 2 GLB", 2, 0)
+    _add_glb_json("ground_scatter_debris", "Instanced ground micro-scatter debris >= 3 GLB", 3, 0)
+    _add_glb_json("kinetic_machinery", "Animated kinetic machinery props >= 2 GLB + JSON", 2, 1)
+    _add_glb_json("collectible_lore_dioramas", "360-deg inspectable lore collectibles >= 2 GLB + JSON", 2, 1)
+    _add_glb_json("weather_surface_kits", "Weather-adaptive rooftop & gutter kits >= 2 GLB + JSON", 2, 1)
+    _add_glb_json("vertical_traversal_kits", "Multi-level vertical traversal kits >= 2 GLB + JSON", 2, 1)
+    _add_glb_json("commerce_stall_kits", "Stocked interactive commerce stalls >= 2 GLB", 2, 0)
+    _add_glb_json("vista_framing_kits", "Scenic overlook foreground framing kits >= 2 GLB + JSON", 2, 1)
+    _add_glb_json("setpiece_mechanisms", "Act III/IV climax set-piece mechanisms >= 2 GLB + JSON", 2, 1)
+
+    lut_cube = len(_world_files(media_dir, world_id, "biome_lut_postpacks", ".cube"))
+    lut_js = len([p for p in _world_files(media_dir, world_id, "biome_lut_postpacks", ".json") if _valid_json(p)])
+    add("biome_lut_postpacks", "living_world", "Biome 3D .cube filmic LUTs >= 3 + post-process JSON",
+        (_frac(lut_cube, 3) + _frac(lut_js, 1)) / 2,
+        {"cube": lut_cube, "json": lut_js, "required_cube": 3, "required_json": 1},
+        _missing_count("biome_lut_postpacks/<wid>_*.cube", lut_cube, 3)
+        + _missing_count("biome_lut_postpacks/<wid>_*.json", lut_js, 1))
+
+    _add_glb_json("wearable_gear_packs", "Weather-adaptive wearable character gear >= 3 GLB", 3, 0)
+    _add_glb_json("acoustic_props", "Diegetic acoustic/musical emitter props >= 2 GLB + JSON", 2, 1)
+
+    pat_png = len(_world_files(media_dir, world_id, "patina_history_decals", ".png"))
+    pat_ktx = len(_world_files(media_dir, world_id, "patina_history_decals", ".ktx2"))
+    add("patina_history_decals", "living_world", "Environmental age & patina decals >= 2 PNG + >= 2 KTX2",
+        (_frac(pat_png, 2) + _frac(pat_ktx, 2)) / 2,
+        {"png": pat_png, "ktx2": pat_ktx, "required_each": 2},
+        _missing_count("patina_history_decals/<wid>_*.png", pat_png, 2)
+        + _missing_count("patina_history_decals/<wid>_*.ktx2", pat_ktx, 2))
+
+    _add_glb_json("volumetric_atmosphere_kits", "Authored volumetric mist/steam/god-ray kits >= 2 GLB + JSON", 2, 1)
+    _add_glb_json("micro_flora_fauna", "Biome micro-ecosystem flora & fauna >= 3 GLB", 3, 0)
+    _add_glb_json("lookdev_calibration_rigs", "Per-world look-dev calibration rigs >= 2 GLB + JSON", 2, 1)
+
     score = round(100.0 * sum(d["fraction"] for d in dims) / len(dims), 2)
     group_scores: dict[str, float] = {}
-    for g in ("core", "studio", "art_director"):
+    for g in ("core", "studio", "art_director", "living_world"):
         g_dims = [d for d in dims if d["group"] == g]
         group_scores[g] = round(100.0 * sum(d["fraction"] for d in g_dims) / len(g_dims), 2) if g_dims else 0.0
     return {
@@ -519,6 +645,7 @@ def scaffold_world_recipe(world_id: str, genre: str = "open_world_rpg") -> dict[
         },
         "forge_commands": [
             f"python3 tools/omniworld/cerebuild_art_director_forge.py --media-dir /var/lib/axon-forge/media --worlds {wid}",
+            f"python3 tools/omniworld/cerebuild_living_world_forge.py --media-dir /var/lib/axon-forge/media --worlds {wid}",
             f"python3 tools/omniworld/cerebuild_world_recipe_bench.py --media-dir /var/lib/axon-forge/media --worlds {wid}",
         ],
     }
@@ -637,6 +764,33 @@ def _build_passing_world(base: Path, wid: str) -> None:
         _touch(base, f"companion_pets/{wid}_pet_{i}_follow.bvh", b"HIERARCHY\n")
     _touch(base, f"companion_pets/{wid}_pets_manifest.json", b'{"pets":[]}')
 
+    # 31-56 Living-World & Gate-56 Master Art Bible vaults
+    for key, n_glb, has_js in [
+        ("activity_stations", 2, True), ("terrain_transitions", 2, False), ("overhead_cloth_cables", 2, True),
+        ("horizon_megastructures", 2, False), ("motivated_light_fixtures", 2, True), ("water_vessels_bridges", 2, False),
+        ("monuments_heraldry", 2, False), ("festival_overlay_kits", 3, True), ("district_gateways", 2, False),
+        ("ground_scatter_debris", 3, False), ("kinetic_machinery", 2, True), ("collectible_lore_dioramas", 2, True),
+        ("weather_surface_kits", 2, True), ("vertical_traversal_kits", 2, True), ("commerce_stall_kits", 2, False),
+        ("vista_framing_kits", 2, True), ("setpiece_mechanisms", 2, True), ("wearable_gear_packs", 3, False),
+        ("acoustic_props", 2, True), ("volumetric_atmosphere_kits", 2, True), ("micro_flora_fauna", 3, False),
+        ("lookdev_calibration_rigs", 2, True),
+    ]:
+        for i in range(n_glb):
+            _touch(base, f"{key}/{wid}_item_{i}.glb")
+        if has_js:
+            _touch(base, f"{key}/{wid}_meta.json", b'{"ok":true}')
+    for i in range(2):
+        _touch(base, f"reactive_props_decals/{wid}_rp_{i}.glb")
+        _touch(base, f"reactive_props_decals/{wid}_rp_{i}.png")
+        _touch(base, f"reactive_props_decals/{wid}_rp_{i}.ktx2")
+        _touch(base, f"paired_social_vignettes/{wid}_soc_{i}.bvh", b"HIERARCHY\nMOTION\n")
+        _touch(base, f"patina_history_decals/{wid}_pat_{i}.png")
+        _touch(base, f"patina_history_decals/{wid}_pat_{i}.ktx2")
+    _touch(base, f"paired_social_vignettes/{wid}_soc.json", b'{"ok":true}')
+    for i in range(3):
+        _touch(base, f"biome_lut_postpacks/{wid}_lut_{i}.cube", b"LUT_3D_SIZE 9\n")
+    _touch(base, f"biome_lut_postpacks/{wid}_post.json", b'{"ok":true}')
+
 
 def self_test() -> int:
     import tempfile
@@ -648,20 +802,20 @@ def self_test() -> int:
         bad = check_world("bad_world", media)
         assert good["score"] == 100.0, f"passing world scored {good['score']}: {good['missing']}"
         assert not good["missing"], good["missing"]
-        assert good["dimension_count"] == 30, good["dimension_count"]
+        assert good["dimension_count"] == 56, good["dimension_count"]
         assert bad["score"] < 50.0, f"incomplete world scored {bad['score']}"
         assert bad["missing"], "incomplete world must list missing assets"
-        assert len(bad["dimensions"]) == 30, len(bad["dimensions"])
+        assert len(bad["dimensions"]) == 56, len(bad["dimensions"])
         scaf = scaffold_world_recipe("nova_citadel", genre="cyberpunk_noir")
         assert scaf["schema"] == SCAFFOLD_SCHEMA
-        assert scaf["dimension_count"] == 30 and len(scaf["dimensions"]) == 30
+        assert scaf["dimension_count"] == 56 and len(scaf["dimensions"]) == 56
         assert scaf["sensory_v5_defaults"]["interactive_backend"] == "cosmos_transfer_25_2b"
         assert scaf["sensory_v5_defaults"]["cinematic_4k_backend"] == "cosmos_transfer_1_7b"
         print(json.dumps({
             "ok": True,
             "schema": SCHEMA,
             "wrong_acc": 0,
-            "dimensions": 30,
+            "dimensions": 56,
             "good_world_score": good["score"],
             "bad_world_score": bad["score"],
             "bad_world_missing": len(bad["missing"]),
