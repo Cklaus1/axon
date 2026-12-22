@@ -244,6 +244,7 @@ def run_git_history_rlvr_cycle(
     chat_fn: Callable | None = None,
 ) -> dict[str, Any]:
     cands = mine_bugfix_commits(repo, max_commits=max(max_commits, max_tasks * 25), max_tasks=max_tasks * 5)
+    skip_reasons: dict[str, int] = {"sandbox_unverified": 0, "uninformative_group": 0}
     verified = 0
     pairs_emitted = 0
     wrong_acc = 0
@@ -254,6 +255,7 @@ def run_git_history_rlvr_cycle(
             break
         task = build_verified_git_sandbox_task(repo, cand)
         if task is None:
+            skip_reasons["sandbox_unverified"] += 1
             continue
         verified += 1
         verified_task_ids.append(str(task["task_id"]))
@@ -274,6 +276,7 @@ def run_git_history_rlvr_cycle(
                 wrong_acc += 1
         grp = gts.compute_grpo_dapo_pairs(task, rollouts)
         if not grp.get("informative"):
+            skip_reasons["uninformative_group"] += 1
             continue
         for pair in grp.get("pairs", []):
             if pair.get("wrong_acc", -1) != 0:
@@ -292,6 +295,7 @@ def run_git_history_rlvr_cycle(
         "rollouts": rollouts_total,
         "pairs_emitted": pairs_emitted,
         "wrong_acc": wrong_acc,
+        "skip_reasons": skip_reasons,
         "ts_utc": _utc_now(),
     }
     receipt_out.parent.mkdir(parents=True, exist_ok=True)
@@ -365,6 +369,7 @@ def run_self_test() -> dict[str, Any]:
         assert rec["mined"] >= 1 and rec["verified_tasks"] == 1, rec
         assert rec["wrong_acc"] == 0, rec
         assert rec["pairs_emitted"] == 1, rec
+        assert "skip_reasons" in rec and rec["skip_reasons"]["sandbox_unverified"] == 0, rec
         lines = [json.loads(ln) for ln in out_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
         assert len(lines) == 1 and lines[0]["wrong_acc"] == 0, lines
         return {
