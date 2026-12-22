@@ -132,8 +132,33 @@ BANNED_CALL_NAMES = frozenset({
 
 BANNED_ATTR_PREFIXES = ("__",)
 
+def _safe_torch_internal_import(name: str, globals: Any = None, locals: Any = None, fromlist: Any = (), level: int = 0) -> Any:
+    """Sandbox-safe import shim: allowlists only `torch`/`torch.*` internal modules
+    (fixes PyTorch C++ DynamicTypes `PyImport_ImportModule("torch.storage")` crash)
+    while blocking every non-torch module (os/sys/subprocess/...)."""
+    if name == "torch" or name.startswith("torch."):
+        return __import__(name, globals, locals, fromlist, level)
+    raise ImportError(f"Sandbox import disallowed: {name}")
+
+
 SAFE_BUILTINS: Dict[str, Any] = {
+    "__import__": _safe_torch_internal_import,
     "range": range,
+    "staticmethod": staticmethod,
+    "classmethod": classmethod,
+    "property": property,
+    "sorted": sorted,
+    "reversed": reversed,
+    "any": any,
+    "all": all,
+    "set": set,
+    "frozenset": frozenset,
+    "slice": slice,
+    "pow": pow,
+    "str": str,
+    "ValueError": ValueError,
+    "RuntimeError": RuntimeError,
+    "TypeError": TypeError,
     "len": len,
     "min": min,
     "max": max,

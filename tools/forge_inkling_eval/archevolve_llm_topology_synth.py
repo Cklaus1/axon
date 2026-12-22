@@ -294,7 +294,7 @@ def _http_chat(
     *,
     temperature: float = 0.45,
     max_tokens: int = 3072,
-    timeout_s: float = 90.0,
+    timeout_s: float = 120.0,
     fallback_model: str | None = None,
 ) -> str:
     def _post_once(target_model: str) -> str:
@@ -611,6 +611,36 @@ def run_self_test() -> dict[str, Any]:
         assert p_out.is_file() and p_out.name.startswith("llm_synth_llm_"), p_out
         assert ledger.is_file()
 
+    # 3. Torch-internal import shim: synthesized candidate using torch.tensor() + @staticmethod
+    #    compiles + passes stage0 gate without storage_module crash / NameError.
+    torch_stated_src = (
+        "class CandidateOperator(TokenMixerContract):\n"
+        "    domain_mode = 'llm'\n"
+        "    is_causal = True\n"
+        "    def __init__(self, d_model: int, n_heads: int = 4):\n"
+        "        super().__init__(d_model, n_heads)\n"
+        "        self.proj = nn.Linear(d_model, d_model)\n"
+        "    @staticmethod\n"
+        "    def _const_dev(device):\n"
+        "        return torch.tensor([1.0, 2.0], device=device)\n"
+        "    def forward(self, x: torch.Tensor) -> torch.Tensor:\n"
+        "        return x + self.proj(x)\n"
+    )
+    torch_cls, _ = compile_candidate_source(torch_stated_src)
+    s0_torch = run_stage0_contract_gate(torch_cls, torch.device("cpu"))
+    assert s0_torch.passed is True, s0_torch.reason
+
+    # 4. Malicious __import__ / import os still strictly rejected by compile_candidate_source.
+    for bad_src in (
+        "import os\nclass CandidateOperator(TokenMixerContract):\n    def forward(self, x):\n        return x\n",
+        "class CandidateOperator(TokenMixerContract):\n    def forward(self, x):\n        return __import__('os')\n",
+    ):
+        try:
+            compile_candidate_source(bad_src)
+            raise AssertionError(f"Malicious candidate was not rejected: {bad_src[:30]}")
+        except ValueError:
+            pass
+
     return {
         "ok": True,
         "schema": "axon.archevolve_llm_topology_synth.selftest/1",
@@ -620,6 +650,8 @@ def run_self_test() -> dict[str, Any]:
             "stage0_verifier_blocks_causal_future_leak",
             "counterexample_repair_converges_to_verified_candidate",
             "batch_emits_rem_compatible_py_and_ledger",
+            "torch_internal_import_shim_allows_torch_tensor",
+            "malicious_import_os_and_dunder_import_rejected",
         ],
     }
 
