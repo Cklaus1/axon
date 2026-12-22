@@ -42,6 +42,15 @@ def load_router_contextual_champion(op_path=DEFAULT_CHAMPION_OP, pt_path=DEFAULT
             model.eval()
             meta = {"d_model": d_model, "n_heads": n_heads, "s3_iso_score": ckpt.get("s3_iso_score"),
                     "metrics": ckpt.get("metrics", {}), "schema": ckpt.get("schema"), "name": ckpt.get("name")}
+            # Compute a reference base_delta_norm on the trivial prompt "ok" under torch.no_grad()
+            try:
+                with torch.no_grad():
+                    x_base = _encode("ok", d_model)
+                    y_base = model(x_base)
+                    base_delta_norm = float((y_base - x_base).norm(dim=-1).mean().item())
+                meta["base_delta_norm"] = base_delta_norm
+            except Exception:
+                meta["base_delta_norm"] = 0.0
             _cache[key] = (model, meta); return _cache[key]
         except Exception:
             _cache[key] = None; return None
@@ -88,7 +97,13 @@ def score_prompt_complexity_with_champion(prompt: str, *, op_path=DEFAULT_CHAMPI
         with torch.no_grad():
             x = _encode(prompt, int(meta.get("d_model", 256))); y = model(x)
         delta_norm = float((y - x).norm(dim=-1).mean().item())
-        score = round(min(1.0, max(0.0, 1.0 / (1.0 + math.exp(-(delta_norm - 1.5))))), 4)
+        # Use a relative delta to prevent score saturation on trivial prompts.
+        # rel_delta = (delta_norm - base_delta_norm) / max(1.0, |base_delta_norm|)
+        base_delta = float(meta.get("base_delta_norm", 0.0))
+        rel_delta = (delta_norm - base_delta) / max(1.0, abs(base_delta))
+        len_term = min(1.0, len(prompt.strip()) / 140.0)
+        z = 2.6 * rel_delta + 3.2 * (len_term - 0.35)
+        score = round(min(1.0, max(0.0, 1.0 / (1.0 + math.exp(-z)))), 4)
         metrics = meta.get("metrics", {}) if isinstance(meta.get("metrics"), dict) else {}
         return {"available": True, "complexity_score": score,
                 "recommended_tier": "tier1_gpu0_cereworld" if score >= 0.45 else "tier0_fast_local",
@@ -161,6 +176,8 @@ def _self_test() -> int:
     complex_ = score_prompt_complexity_with_champion("Implement a concurrent, type-safe, backpressure-aware streaming parser with retries, circuit breakers, and differential fuzzing for a distributed KV store.")
     assert short["available"] and complex_["available"], (short, complex_)
     assert 0.0 <= short["complexity_score"] <= 1.0 and 0.0 <= complex_["complexity_score"] <= 1.0
+    assert short["complexity_score"] < 0.45 and complex_["complexity_score"] >= 0.70
+    assert complex_["complexity_score"] > short["complexity_score"] + 0.25
     batch = score_batch_prompts(["hi", "implement O(log n) digit DP"])
     assert len(batch) == 2, batch
     assert all("complexity_score" in item and "recommended_tier" in item for item in batch), batch

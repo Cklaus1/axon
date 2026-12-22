@@ -72,7 +72,8 @@ DEFAULT_LIVE_TARGETS: tuple[tuple[str, str], ...] = (
 
 DEFAULT_MULTILANG_TARGETS: tuple[tuple[str, str, str], ...] = (
     ("/home/cklaus/projects/aicoding/cere/ai-cere", "crates/cere-math/src/checkpoint_audit.rs", "cargo test -p cere-math dflash"),
-    ("/home/cklaus/projects/aicoding/cere/ai-cere", "executor/cuda/src/host/kv_pool.cpp", "make test-executor-host"),
+    ("/home/cklaus/projects/aicoding/cere/ai-cere", "executor/cuda/src/host/kv_pool.cpp", "bash -c \"make build/host/tests/test_kv_pool && ./build/host/tests/test_kv_pool\""),
+    ("/home/cklaus/projects/aicoding/cere/ai-cere", "executor/cuda/src/host/prefix_cache.cpp", "bash -c \"make build/host/tests/test_prefix_cache && ./build/host/tests/test_prefix_cache\""),
 )
 
 _THINK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)

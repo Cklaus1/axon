@@ -6708,6 +6708,16 @@ class FusenRouterEngine:
                     orig_passing_py_code = py_code
                     v = {"ok": False, "stage": "autonomous_oracle", "samples_passed": v.get("samples_passed", 0),
                          "error": "Bucket-1 oracle failed: " + "; ".join(oracle_res.get("violations") or ["unknown"])[:300]}
+                # Fail-soft L39 critic rerank: if the code was changed from the original passing version,
+                # use the L39 hidden-state critic to pick the better candidate.
+                if v.get("ok") and orig_passing_py_code and orig_passing_py_code != py_code:
+                    try:
+                        from dual_gpu_prm_search import rerank_candidates_with_l39_critic
+                        rr = rerank_candidates_with_l39_critic(prompt, [orig_passing_py_code, py_code], extract_live=True)
+                        if rr.get("ok") and rr.get("best_candidate"):
+                            py_code = str(rr["best_candidate"])
+                    except Exception:
+                        pass
             except Exception:
                 pass
         if v.get("ok"):
