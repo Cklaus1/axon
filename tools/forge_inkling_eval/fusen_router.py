@@ -4381,13 +4381,41 @@ class FusenRouterEngine:
 
     def _try_forge_primitive(self, prompt: str) -> tuple[bool, str, str]:
         """Tier 0: Probe `forge-intel primitive intercept` + exact rational calculator for 0-token deterministic hits."""
-        if not prompt or len(prompt) > 2000 or not self.forge_bin.is_file():
+        if not prompt or not self.forge_bin.is_file():
             return False, "", ""
-        _p_low = prompt.lower()
+        # Strip any injected TKG / grounding blocks appended by `inject_research_tkg_grounding_into_body`
+        # so the calculator regex never matches an ISO date or arXiv/TKG ID glued onto the user prompt.
+        _stripped_prompt = prompt
+        for _marker in (
+            "\n[RESEARCH TKG GROUNDING]",
+            "\n[THEOREM TKG GROUNDING]",
+            "\n[BUCKET1 TKG-200K GROUNDING]",
+            "\n[RESEARCH_TKG",
+            "\n[THEOREM_TKG",
+            "\n[VERIFIED_",
+            "\n<research_tkg",
+            "\n<tkg_",
+            "\n[CALIBRATED_DECISION",
+        ):
+            _idx = _stripped_prompt.find(_marker)
+            if _idx != -1:
+                _stripped_prompt = _stripped_prompt[:_idx].rstrip()
+        if not _stripped_prompt or len(_stripped_prompt) > 2000:
+            return False, "", ""
+        _p_low = _stripped_prompt.lower()
         if any(tok in _p_low for tok in ('options:', 'final_answer:', 'candidate responses:', 'search query:', 'available tools:', 'i do not know / abstain')):
             return False, "", ""
+        # Fast-path guard: never hijack code-generation / refactor / implementation prompts
+        # that happen to contain arithmetic-ish tokens (`compute`, `exact`, `evaluate`, ...).
+        _code_intent = any(tok in _p_low for tok in (
+            "python", "function", "write a", "def ", "class ", "code",
+            "script", "rust", "c++", "javascript", "typescript", "sql",
+            "algorithm", "gcd(", "implement", "refactor", "module", "import ",
+        ))
+        if _code_intent:
+            return False, "", ""
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
-            json.dump({"prompt": prompt}, tf)
+            json.dump({"prompt": _stripped_prompt}, tf)
             p = tf.name
         try:
             proc = subprocess.run(
@@ -4413,7 +4441,7 @@ class FusenRouterEngine:
                 pass
 
         # Fast-path deterministic exact rational arithmetic via `forge.intel.exact_calculator@1`
-        low = prompt.lower()
+        low = _stripped_prompt.lower()
         if any(k in low for k in ("exact", "rational", "calculate", "compute", "evaluate")):
             # Skip if prompt contains indicators of non-finite or non-arithmetic tasks
             non_finite_indicators = (
@@ -4428,9 +4456,15 @@ class FusenRouterEngine:
                 # - NOT followed by [A-Za-z0-9_.^%!]
                 # This prevents truncating "1.5" to "1" or partial matches like "3^100"
                 pattern = r"(?<![A-Za-z0-9_.^])([\(\d][\d\s\+\-\*/\(\)]{4,120}[\d\)])(?![A-Za-z0-9_.^%!])"
-                m = re.search(pattern, prompt)
+                m = re.search(pattern, _stripped_prompt)
                 if m and any(op in m.group(1) for op in ("+", "-", "*", "/")):
                     expr = m.group(1).strip()
+                    # Reject ISO dates (e.g. `2026-12-06`) and hyphenated arXiv/paper IDs (e.g. `2405-102681`)
+                    # that would otherwise parse as negative-integer expressions.
+                    if re.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}", expr):
+                        return False, "", ""
+                    if "-" in expr and not any(op in expr for op in ("+", "*", "/")) and " - " not in expr:
+                        return False, "", ""
                     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as ef:
                         json.dump({"expression": expr}, ef)
                         ep = ef.name
