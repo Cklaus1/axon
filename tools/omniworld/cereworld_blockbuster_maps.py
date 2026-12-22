@@ -3330,7 +3330,13 @@ export function initBlockbusterMaps(ctx) {
       { id: 'ft_hearth', name: 'Fireside Hearth', pos: [0, 0] },
       { id: 'ft_gazebo', name: 'Sakura Gazebo', pos: [-24, -18] },
       { id: 'ft_deck', name: 'Stargazing Deck', pos: [0, -34] },
+      { id: 'ft_lakeside', name: 'Lakeside Boardwalk', pos: [48, -36] },
+      { id: 'ft_shrine', name: 'Sakura Shrine Terrace', pos: [-48, -42] },
+      { id: 'ft_cherry_deck', name: 'Cherry-Blossom Deck', pos: [0, 28] },
     ];
+    for (const fp of fastTravelPoints) {
+      addFastTravelSignpost(root, fp.pos[0], fp.pos[1], 0xfde68a);
+    }
   }
 
   // =========================================================================
@@ -4170,8 +4176,8 @@ export function initBlockbusterMaps(ctx) {
     buildPavedSplineLoop([[0, -24], [26, 0], [0, 24], [-26, 0]], 2.8, 0x8e8896, 0xfde68a, 120);
     buildPavedSplineLoop([[0, -34], [52, -38], [68, 14], [0, 62], [-66, 12], [-50, -42]], 2.6, 0x7e7688, 0xfde68a, 160);
     // Dense sculpted sakura/oak hillside frame (r=42..92m) so outer hills look lush in Tile 5
-    for (let i = 0; i < 20; i++) {
-      const a = (i / 20) * Math.PI * 2;
+    for (let i = 0; i < 32; i++) {
+      const a = (i / 32) * Math.PI * 2;
       const r = 46 + (i % 3) * 18;
       mountGlb(i % 2 === 0 ? 'zen_sakura_tree_3d.glb' : 'fantasy_oak_tree_3d.glb', Math.cos(a) * r, gh(Math.cos(a) * r, Math.sin(a) * r), Math.sin(a) * r, 9.8, a, root);
     }
@@ -4185,6 +4191,14 @@ export function initBlockbusterMaps(ctx) {
     addFlipbookFx(52, gh(52, -40) + 0.8, -40, 3.6, 3.2, 'steam');
     addFlipbookFx(-46, gh(-46, -38) + 1.8, -38, 1.3, 1.8, 'fire');
     addFlipbookFx(-52, gh(-52, -46) + 1.6, -46, 2.6, 3.2, 'steam');
+    addFlipbookFx(8, 1.4, -6, 1.3, 1.7, 'fire');
+    addFlipbookFx(-8, 1.4, -6, 1.3, 1.7, 'fire');
+    addFlipbookFx(6, 2.0, -10, 1.5, 1.8, 'steam');
+    addFlipbookFx(-6, 2.0, -10, 1.5, 1.8, 'steam');
+    addFlipbookFx(44, gh(44, -30) + 1.2, -30, 1.3, 1.7, 'fire');
+    addFlipbookFx(38, gh(38, -26) + 1.0, -26, 1.3, 1.7, 'fire');
+    addFlipbookFx(0, gh(0, 24) + 1.4, 24, 1.5, 1.8, 'steam');
+    addFlipbookFx(0, gh(0, 30) + 1.0, 30, 1.3, 1.7, 'fire');
     mountGlb('sw_gazebo_01.glb', 22, gh(22, -16), -16, 5.4, -0.4, root);
     mountGlb('sw_gazebo_01.glb', -22, gh(-22, -16), -16, 5.4, 0.4, root);
     mountGlb('hana_keeper_npc.glb', 20, gh(20, -14), -14, 1.74, -0.5, root);
