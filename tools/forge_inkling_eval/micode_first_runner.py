@@ -1280,11 +1280,10 @@ def _consult_bucket1_live_oracles(prompt: str, diff_text: str = "") -> dict[str,
 
 
 def compute_attempt1_stall_cut_s(effective_timeout_s: int, gpu0_util_pct: float | None = None) -> int:
-    """Compute Attempt-1 0-edit stall cut; tighten to 30s when GPU 0 is saturated (>=95%)."""
-    base = min(90, max(45, int(effective_timeout_s) // 3))
-    if gpu0_util_pct is not None and gpu0_util_pct >= 95.0:
-        return min(30, base)
-    return base
+    """Attempt-1 0-edit stall cut. High GPU-0 util means active decoding, not a stall,
+    so never shrink below base on gpu0_util_pct."""
+    _ = gpu0_util_pct
+    return min(120, max(75, int(effective_timeout_s) // 2))
 
 
 def harvest_muse_tier15_win_dpo(
@@ -1575,6 +1574,53 @@ def _format_verify_triage(
             )
 
     return ""
+
+
+def _infer_target_files_from_prompt(prompt: str, verify_cmd: str, repo: Path, max_files: int = 4) -> list[str]:
+    """Infer existing repo-relative target files mentioned in prompt/verify_cmd."""
+    repo_res = repo.resolve()
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in re.finditer(r"(?:[A-Za-z0-9_./-]+\.(?:py|rs|tsx?|jsx?|cpp|cu|h))\b", (prompt or "") + "\n" + (verify_cmd or "")):
+        cand = m.group(0).strip().strip("'\"")
+        try:
+            fp = Path(cand).resolve() if Path(cand).is_absolute() else (repo_res / cand).resolve()
+            fp.relative_to(repo_res)
+            if not fp.is_file():
+                continue
+            rel = fp.relative_to(repo_res).as_posix()
+        except (OSError, ValueError):
+            continue
+        if rel not in seen:
+            seen.add(rel); out.append(rel)
+        if len(out) >= max_files:
+            break
+    return out
+
+
+def _build_target_anchor_context(repo: Path, context_files: Sequence[str], prompt: str, max_chars: int = 1800) -> str:
+    """Compact [TARGET_ANCHORS] block: heading lines whose identifier appears in prompt."""
+    repo_res = repo.resolve()
+    lines: list[str] = []
+    pat = re.compile(r"^\s*(?:async\s+def|def|class|fn|struct|impl)\s+([A-Za-z_]\w*)")
+    for rel in list(context_files)[:2]:
+        if not str(rel).endswith((".py", ".rs")):
+            continue
+        try:
+            fp = (repo_res / rel).resolve(); fp.relative_to(repo_res)
+            if not fp.is_file(): continue
+            text = fp.read_text(encoding="utf-8", errors="ignore")
+        except (OSError, ValueError):
+            continue
+        headings = [(i+1, ln.strip(), m.group(1)) for i, ln in enumerate(text.splitlines()) if (m := pat.match(ln))]
+        matched = [h for h in headings if h[2] in (prompt or "")]
+        chosen = matched if matched else headings[:12]
+        for ln_no, heading, _ident in chosen:
+            lines.append(f"{rel}:{ln_no}: {heading}")
+    if not lines:
+        return ""
+    block = "[TARGET_ANCHORS]\n" + "\n".join(lines)
+    return block[:max_chars]
 
 
 def _build_symbol_context(
@@ -3182,7 +3228,8 @@ def run_micode_first(
     merkle_prefilter_ran = False
     merkle_prefilter_failed = False
 
-    symbol_ctx = _build_symbol_context(repo, files, _TOOLKIT_AVAILABLE)
+    context_files = list(files) if files else _infer_target_files_from_prompt(prompt, verify_cmd, repo)
+    symbol_ctx = _build_symbol_context(repo, context_files, _TOOLKIT_AVAILABLE)
     tkg_ctx, tkg_hits = _build_axon_metal_tkg_context(prompt, files, domain, tkg_db=tkg_db)
     dpo_hint, dpo_ms = _consult_coding_dpo_sidecar(prompt, files, domain, sidecar_url=dpo_sidecar_url)
     # Stage-B: Coding Super-TKG v2 grounding.  Consulted when `coding_tkg_db`
@@ -3216,7 +3263,8 @@ def run_micode_first(
             episodic_fix_hits = 0
             episodic_fix_ms = 0.0
     greenfield_hint = _greenfield_bounded_hint(task_class, prompt, domain=domain, verify_cmd=verify_cmd) if eff_enable_prescreen else ''
-    impact_hint = _build_ast_impact_cone_hint(repo, files) if eff_enable_prescreen else ''
+    impact_hint = _build_ast_impact_cone_hint(repo, context_files) if eff_enable_prescreen else ''
+    anchor_ctx = _build_target_anchor_context(repo, context_files, prompt)
     dreamer_warn = ""
     dreamer_meta: dict[str, Any] | None = None
     coding_dreamer_warn = ""
@@ -3234,7 +3282,7 @@ def run_micode_first(
             "error": str(_cd_meta.get("reason") or "HARD_BLOCK"),
             "coding_dreamer": _cd_meta,
         }
-    ctx_blocks = [b for b in (symbol_ctx, tkg_ctx, dpo_hint, super_tkg_block, ep_block, greenfield_hint, impact_hint, dreamer_warn, coding_dreamer_warn) if b]
+    ctx_blocks = [b for b in (symbol_ctx, anchor_ctx, tkg_ctx, dpo_hint, super_tkg_block, ep_block, greenfield_hint, impact_hint, dreamer_warn, coding_dreamer_warn) if b]
     attempt_prompt = "\n\n".join([*ctx_blocks, prompt])
     last_diff = ""
     last_error = ""
@@ -3265,7 +3313,7 @@ def run_micode_first(
     edit_plan_preflight_model = _resolve_edit_plan_preflight_model(muse_graduated)
     if invoke_fn is None and (muse_graduated or muse_ready) and len(prompt) >= 120:
         _plan, edit_plan_preflight_ms = _edit_plan_preflight(
-            prompt, domain, repo, files, model=edit_plan_preflight_model
+            prompt, domain, repo, context_files, model=edit_plan_preflight_model
         )
         if _plan:
             attempt_prompt = (
@@ -6299,10 +6347,22 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             self.assertFalse(evaluate_muse_graduation(rp, "python_arch", previously_graduated=True)["graduated"])
 
     def test_attempt1_stall_cut_tightens_on_saturated_gpu0(self) -> None:
-        self.assertEqual(compute_attempt1_stall_cut_s(240, None), 80)
-        self.assertEqual(compute_attempt1_stall_cut_s(240, 50.0), 80)
-        self.assertEqual(compute_attempt1_stall_cut_s(240, 95.0), 30)
-        self.assertEqual(compute_attempt1_stall_cut_s(300, 99.0), 30)
+        self.assertEqual(compute_attempt1_stall_cut_s(240, None), 120)
+        self.assertEqual(compute_attempt1_stall_cut_s(240, 50.0), 120)
+        self.assertEqual(compute_attempt1_stall_cut_s(240, 95.0), 120)
+        self.assertEqual(compute_attempt1_stall_cut_s(120, 99.0), 75)
+
+    def test_infer_target_files_and_anchor_context(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "mod.py").write_text("def helper():\n    pass\n\nclass Widget:\n    pass\n", encoding="utf-8")
+            (repo / "other.rs").write_text("fn do_thing() {}\n", encoding="utf-8")
+            found = _infer_target_files_from_prompt("Fix helper in mod.py and do_thing in other.rs, missing.py", "pytest mod.py", repo)
+            self.assertEqual(found, ["mod.py", "other.rs"])
+            self.assertEqual(_infer_target_files_from_prompt("see /etc/passwd.py", "", repo), [])
+            anchors = _build_target_anchor_context(repo, found, "Fix helper")
+            self.assertIn("[TARGET_ANCHORS]", anchors)
+            self.assertIn("mod.py:1: def helper():", anchors)
 
     def test_muse_tier15_win_auto_harvests_dpo(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -6371,7 +6431,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--model", default=None)
     p_run.add_argument("--no-auto-failfast", dest="no_auto_failfast", action="store_true",
                        help="Disable automatic failfast for greenfield_large tasks")
-    p_run.add_argument("--greenfield-timeout-s", type=int, default=90,
+    p_run.add_argument("--greenfield-timeout-s", type=int, default=180,
                        help="Timeout cap for greenfield_large tasks when auto_failfast is enabled")
     p_run.add_argument("--review-grace-s", type=int, default=45,
                        help="Extra seconds granted to attempt 2 of greenfield_large tasks after a Dual Review failure")
