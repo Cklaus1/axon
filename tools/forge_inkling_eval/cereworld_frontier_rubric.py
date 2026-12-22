@@ -359,6 +359,22 @@ def compute_frontier_rubric(
     else:
         axis_7_score = ratio_score
 
+    mean_shannon_entropy: float | None = None
+    entropy_collapse_tasks: int | None = None
+    if isinstance(mt_rlvr, dict):
+        _mse = mt_rlvr.get("mean_shannon_entropy")
+        if _mse is not None:
+            try:
+                mean_shannon_entropy = float(_mse)
+            except (TypeError, ValueError):
+                mean_shannon_entropy = None
+        _ect = mt_rlvr.get("entropy_collapse_tasks")
+        if _ect is not None:
+            try:
+                entropy_collapse_tasks = int(_ect)
+            except (TypeError, ValueError):
+                entropy_collapse_tasks = None
+
     axes: dict[str, dict[str, Any]] = {
         "axis_1_real_repo_coding": {
             "score": axis_1_score,
@@ -380,6 +396,8 @@ def compute_frontier_rubric(
             "multiturn_sandbox_pass_pct": mt_pass_pct,
             "tool_call_truncated_pct": trunc_pct,
             "informative_grpo_groups": int(mt_rlvr.get("informative_groups") or 0) if isinstance(mt_rlvr, dict) else 0,
+            "mean_shannon_entropy": mean_shannon_entropy,
+            "entropy_collapse_tasks": entropy_collapse_tasks,
         },
         "axis_4_tool_native_oracles": {
             "score": axis_4_score,
@@ -419,6 +437,13 @@ def compute_frontier_rubric(
     )
 
     # Hard invariant regression checks (current snapshot)
+    if (isinstance(mt_rlvr, dict) and int(mt_rlvr.get("entropy_collapse_tasks") or 0) > 0):
+        regression_alerts.append({
+            "axis": "axis_3_multiturn_agency",
+            "metric": "entropy_collapse_tasks",
+            "value": int(mt_rlvr["entropy_collapse_tasks"]),
+            "severity": "high",
+        })
     if wrong_acc_violations:
         regression_alerts.append({
             "kind": "wrong_acc_nonzero",
@@ -681,7 +706,7 @@ def run_self_test() -> dict[str, Any]:
             "\n".join(json.dumps({"event": "micode_run", "local_resolved": (i < 6), "attempts": 1, "muse_tier15_resolved": False}) for i in range(10)) + "\n",
             encoding="utf-8",
         )
-        (tdir / "MULTITURN_SANDBOX_RLVR_RECEIPT.json").write_text(json.dumps({"pass_rate": 0.70, "informative_groups": 2, "wrong_acc": 0}), encoding="utf-8")
+        (tdir / "MULTITURN_SANDBOX_RLVR_RECEIPT.json").write_text(json.dumps({"pass_rate": 0.70, "informative_groups": 2, "wrong_acc": 0, "mean_shannon_entropy": 1.2, "entropy_collapse_tasks": 0}), encoding="utf-8")
         (tdir / "AXON_MATH_HELD_OUT_BENCH.json").write_text(json.dumps({"minif2f_test_pass_pct": 50.0}), encoding="utf-8")
         (tdir / "CEREWORLD_FRONTIER_BENCH_REPORT.json").write_text(
             json.dumps({"overall_score_pct": 80.0, "benchmarks": {"math500": {"score_pct": 100.0}, "aime2024": {"score_pct": 60.0}}}),
@@ -715,6 +740,8 @@ def run_self_test() -> dict[str, Any]:
         # Axis 2 must average ONLY unsaturated (minif2f=50, aime2024=60, livecodebench=40 -> 50.0)
         assert abs(s1["axes"]["axis_2_math_and_reasoning"]["score"] - 50.0) < 0.01, s1["axes"]["axis_2_math_and_reasoning"]
         assert set(s1["axes"]["axis_2_math_and_reasoning"]["graduated_saturated_excluded"]) == {"math500", "bfcl_v3"}
+        assert s1["axes"]["axis_3_multiturn_agency"]["mean_shannon_entropy"] == 1.2
+        assert s1["axes"]["axis_3_multiturn_agency"]["entropy_collapse_tasks"] == 0
         # Axis 7 must use H2H ratio (0.6667)
         assert abs(s1["axes"]["axis_7_speed_and_teacher_gap"]["h2h_cw_to_muse_ratio"] - 0.6667) < 0.001
         paths1 = write_rubric_snapshot(s1, telemetry_dir=tdir)
