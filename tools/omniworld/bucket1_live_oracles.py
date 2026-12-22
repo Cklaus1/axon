@@ -163,6 +163,7 @@ def query_cere_tkg_200k(
     limit: int = 3,
     db_path: Path | None = None,
     min_confidence: float = 0.80,
+    max_ms: float = 150.0,
 ) -> tuple[str, int, float]:
     """Read-only FTS5 lookup over the 218K-asset Cere TKG (`cere_tkg_v2_200k_balanced.sqlite`).
 
@@ -171,48 +172,66 @@ def query_cere_tkg_200k(
     t0 = time.perf_counter()
     if os.environ.get("AXON_BUCKET1_TKG_ENABLE", "1") == "0":
         return "", 0, 0.0
-    path = Path(db_path) if db_path is not None else DEFAULT_TKG_200K_DB
-    if not path.is_file():
-        return "", 0, round((time.perf_counter() - t0) * 1000.0, 2)
+    budget_s = max(10.0, float(max_ms)) / 1000.0
 
-    terms = _extract_fts_terms(query_text, max_terms=6)
-    if len(terms) < 2:
-        return "", 0, round((time.perf_counter() - t0) * 1000.0, 2)
+    def _do_query() -> tuple[str, int, float]:
+        path = Path(db_path) if db_path is not None else DEFAULT_TKG_200K_DB
+        if not path.is_file():
+            return "", 0, round((time.perf_counter() - t0) * 1000.0, 2)
+        terms = _extract_fts_terms(query_text, max_terms=6)
+        if len(terms) < 2:
+            return "", 0, round((time.perf_counter() - t0) * 1000.0, 2)
+        fts_expr = " AND ".join(f'"{t}"' for t in terms[:3])
+        rows: list[tuple[Any, ...]] = []
+        con: sqlite3.Connection | None = None
+        try:
+            uri = f"file:{path}?mode=ro&immutable=1"
+            con = sqlite3.connect(uri, uri=True, timeout=0.5)
+            deadline = t0 + budget_s
+            con.set_progress_handler(lambda: 1 if time.perf_counter() > deadline else 0, 200)
+            rows = con.execute(
+                """
+                SELECT ka.domain, ka.subject, ka.predicate, ka.object, ka.confidence
+                FROM claims_fts
+                JOIN knowledge_assets ka ON ka.rowid = claims_fts.rowid
+                WHERE claims_fts MATCH ? AND ka.confidence >= ?
+                ORDER BY bm25(claims_fts)
+                LIMIT ?
+                """,
+                (fts_expr, float(min_confidence), max(1, min(8, int(limit)))),
+            ).fetchall()
+        except Exception:
+            return "", 0, round((time.perf_counter() - t0) * 1000.0, 2)
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+        if not rows:
+            return "", 0, round((time.perf_counter() - t0) * 1000.0, 2)
+        lines = ["[BUCKET1 TKG-200K GROUNDING]"]
+        for dom, subj, pred, obj, conf in rows:
+            lines.append(f"- ({dom}, conf={float(conf):.2f}) {str(subj)[:90]} | {str(pred)[:40]}: {str(obj)[:180]}")
+        return "\n".join(lines), len(rows), round((time.perf_counter() - t0) * 1000.0, 2)
 
-    fts_expr = " OR ".join(f'"{t}"' for t in terms)
-    rows: list[tuple[Any, ...]] = []
-    con: sqlite3.Connection | None = None
-    try:
-        uri = f"file:{path}?mode=ro&immutable=1"
-        con = sqlite3.connect(uri, uri=True, timeout=0.5)
-        rows = con.execute(
-            """
-            SELECT ka.domain, ka.subject, ka.predicate, ka.object, ka.confidence
-            FROM claims_fts
-            JOIN knowledge_assets ka ON ka.rowid = claims_fts.rowid
-            WHERE claims_fts MATCH ? AND ka.confidence >= ?
-            ORDER BY bm25(claims_fts)
-            LIMIT ?
-            """,
-            (fts_expr, float(min_confidence), max(1, min(8, int(limit)))),
-        ).fetchall()
-    except Exception:
-        return "", 0, round((time.perf_counter() - t0) * 1000.0, 2)
-    finally:
-        if con is not None:
-            try:
-                con.close()
-            except Exception:
-                pass
-
-    if not rows:
-        return "", 0, round((time.perf_counter() - t0) * 1000.0, 2)
-
-    lines = ["[BUCKET1 TKG-200K GROUNDING]"]
-    for dom, subj, pred, obj, conf in rows:
-        lines.append(f"- ({dom}, conf={float(conf):.2f}) {str(subj)[:90]} | {str(pred)[:40]}: {str(obj)[:180]}")
-    ms = round((time.perf_counter() - t0) * 1000.0, 2)
-    return "\n".join(lines), len(rows), ms
+    # NFS metadata/open can block for seconds before any SQLite VM
+    # instruction runs, so the progress handler alone cannot enforce the
+    # deadline. Bound the whole lookup (incl. is_file/connect) in a daemon
+    # thread and fail soft if it overruns the budget.
+    import threading
+    result: list[tuple[str, int, float]] = []
+    def _run() -> None:
+        try:
+            result.append(_do_query())
+        except Exception:
+            result.append(("", 0, round((time.perf_counter() - t0) * 1000.0, 2)))
+    th = threading.Thread(target=_run, daemon=True)
+    th.start()
+    th.join(budget_s)
+    if result:
+        return result[0]
+    return "", 0, round((time.perf_counter() - t0) * 1000.0, 2)
 
 
 def check_code_bucket1(code: str, *, language: str = "python") -> dict[str, Any]:
