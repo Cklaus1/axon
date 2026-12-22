@@ -6688,8 +6688,22 @@ class FusenRouterEngine:
                 prm_prob = float(score_diff_with_calibrated_prm(
                     py_code, prescreen_prob=0.80, prm_completeness=float(v.get("prm_score", 1.0)),
                     static_ok=True, verify_ok=True).get("combined_score", 0.85))
-                oracle_res = autonomous_oracle_verify_if_uncertain(py_code, prm_prob=prm_prob, threshold=0.75, language="python")
-                obj["code_sandbox_tir"] = {"autonomous_oracle": oracle_res}
+                # Adaptive compute dispatch: fuse the live L39 hidden-state critic prob when available.
+                eff_prm = prm_prob
+                l39_res: dict[str, Any] = {}
+                try:
+                    from archevolve_prm_verifier import score_with_l39_hidden_critic
+                    _l39_raw = obj.get("l39_hidden")
+                    if not isinstance(_l39_raw, list):
+                        _l39_raw = msg.get("l39_hidden") if isinstance(msg, dict) else None
+                    l39_vec = _l39_raw if isinstance(_l39_raw, list) else None
+                    l39_res = score_with_l39_hidden_critic(prompt, py_code, hidden_vec=l39_vec)
+                    if l39_res.get("available") and l39_res.get("hidden_source") == "live_l39_hidden":
+                        eff_prm = min(prm_prob, float(l39_res.get("prob", prm_prob)))
+                except Exception:
+                    l39_res = {"available": False}
+                oracle_res = autonomous_oracle_verify_if_uncertain(py_code, prm_prob=eff_prm, threshold=0.75, language="python")
+                obj["code_sandbox_tir"] = {"autonomous_oracle": oracle_res, "l39_critic": l39_res}
                 if oracle_res.get("triggered") and not oracle_res.get("ok"):
                     orig_passing_py_code = py_code
                     v = {"ok": False, "stage": "autonomous_oracle", "samples_passed": v.get("samples_passed", 0),
@@ -11068,6 +11082,11 @@ def make_handler(engine: FusenRouterEngine):
                     _st["safe_archevolve_multipliers"] = get_safe_archevolve_multipliers_status()
                 except Exception:
                     _st["safe_archevolve_multipliers"] = {"available": False, "ok": False}
+                try:
+                    from archevolve_prm_verifier import score_with_l39_hidden_critic
+                    _st["l39_hidden_critic"] = score_with_l39_hidden_critic("status", "def ok(): return 1")
+                except Exception:
+                    _st["l39_hidden_critic"] = {"available": False, "ok": False}
                 self._send(200, "application/json", json.dumps(_st).encode("utf-8"))
             elif self.path == "/v1/fusen/stats":
                 with engine._lock:

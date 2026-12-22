@@ -143,6 +143,105 @@ def _load_calibrated_prm(
     return result
 
 
+_L39_CACHE: dict[str, tuple[L39HiddenStateVerifierHead, dict[str, Any]]] = {}
+_L39_CACHE_LOCK = threading.Lock()
+
+
+def _load_l39_hidden_critic(checkpoint_path: Path = DEFAULT_L39_CRITIC_PT) -> tuple[L39HiddenStateVerifierHead, dict[str, Any]] | None:
+    """Load a saved L39HiddenStateVerifierHead checkpoint onto CPU in eval() mode.
+
+    Fail-soft: returns None if the checkpoint is missing, corrupt, or malformed.
+    Results are cached (thread-safely) by resolved checkpoint path.
+    """
+    try:
+        key = str(Path(checkpoint_path).expanduser().resolve())
+    except Exception:
+        return None
+    with _L39_CACHE_LOCK:
+        cached = _L39_CACHE.get(key)
+    if cached is not None:
+        return cached
+    try:
+        if not Path(checkpoint_path).is_file():
+            return None
+        ckpt = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        if not isinstance(ckpt, dict) or "state_dict" not in ckpt:
+            return None
+        model = L39HiddenStateVerifierHead(
+            d_hidden=int(ckpt.get("d_hidden", 2048)),
+            d_meta=int(ckpt.get("d_meta", FEATURE_DIM)),
+            d_model=int(ckpt.get("d_model", 64)),
+        )
+        model.load_state_dict(ckpt["state_dict"])
+        model.eval()
+        meta = {k: v for k, v in ckpt.items() if k != "state_dict"}
+        result = (model, meta)
+    except Exception:
+        return None
+    with _L39_CACHE_LOCK:
+        _L39_CACHE[key] = result
+    return result
+
+
+def score_with_l39_hidden_critic(
+    prompt: str,
+    response: str,
+    *,
+    hidden_vec: list[float] | None = None,
+    checkpoint_path: Path = DEFAULT_L39_CRITIC_PT,
+) -> dict[str, Any]:
+    """Score a (prompt, response) trajectory with the calibrated L39 hidden-state critic.
+
+    Fail-soft: if the checkpoint is unavailable, returns a neutral `prob=0.5` result with
+    `available=False` so callers can degrade gracefully rather than crash.
+    """
+    loaded = _load_l39_hidden_critic(checkpoint_path)
+    if loaded is None:
+        return {"available": False, "prob": 0.5, "adaptive_action": "standard", "hidden_source": "unavailable"}
+    model, meta = loaded
+    d_hidden = int(meta.get("d_hidden", 2048))
+    t_steps = 4  # the meta vector is always replicated to a fixed length-4 sequence
+    feats = _extract_traj_meta_features(prompt, response, verified_hint=0.5)
+    m = torch.tensor([feats] * t_steps, dtype=torch.float32).unsqueeze(0)  # [1, 4, FEATURE_DIM]
+    h: torch.Tensor | None = None
+    hidden_source = "meta_only_fallback"
+    if hidden_vec is not None and len(hidden_vec) == d_hidden:
+        # 1-D hidden vector [d_hidden] -> broadcast to [1, t_steps, d_hidden]
+        h = torch.tensor(hidden_vec, dtype=torch.float32).reshape(1, 1, d_hidden).expand(1, t_steps, d_hidden).contiguous()
+        hidden_source = "live_l39_hidden"
+    elif (
+        isinstance(hidden_vec, list)
+        and len(hidden_vec) >= 1
+        and isinstance(hidden_vec[0], list)
+        and len(hidden_vec[0]) == d_hidden
+        and len(hidden_vec) == t_steps
+    ):
+        # 2-D hidden tensor [t_steps, d_hidden] -> [1, t_steps, d_hidden]
+        h = torch.tensor(hidden_vec, dtype=torch.float32).unsqueeze(0)
+        hidden_source = "live_l39_hidden"
+    if h is None:
+        h = torch.zeros(1, t_steps, d_hidden, dtype=torch.float32)  # [1, 4, d_hidden]
+    with torch.no_grad():
+        logits = model(h, m)
+        prob = float(torch.sigmoid(logits[0, -1]).item())
+    prob = max(0.0, min(1.0, prob))
+    if prob >= 0.85:
+        adaptive_action = "fast_accept"
+    elif prob < 0.75:
+        adaptive_action = "escalate_verify"
+    else:
+        adaptive_action = "standard"
+    return {
+        "available": True,
+        "prob": round(prob, 4),
+        "val_auc": float(meta.get("val_auc", 0.0)),
+        "val_ece": float(meta.get("val_ece", 0.0)),
+        "d_hidden": d_hidden,
+        "hidden_source": hidden_source,
+        "adaptive_action": adaptive_action,
+    }
+
+
 def score_candidate_diff_calibrated(
     diff_text: str,
     *,
@@ -622,7 +721,19 @@ def run_self_test() -> dict[str, Any]:
         l39_rep = train_l39_hidden_critic_from_tensors(syn_h, syn_m, syn_y, Path(td) / "l39.pt", Path(td) / "l39.json", epochs=40, seed=42)
         assert l39_rep.get("ok") is True and l39_rep.get("val_auc", 0) >= 0.85 and l39_rep.get("wrong_acc") == 0, l39_rep
         assert (Path(td) / "l39.pt").is_file() and (Path(td) / "l39.json").is_file(), l39_rep
-    return {"ok": True, "schema": f"{SCHEMA}.selftest", "causal_leak": leak, "val_auc": rep["val_auc"], "val_ece": rep["val_ece"], "wrong_acc": 0, "good": good, "bad": bad, "features_dim": len(feats), "l39_causality_ok": True, "gate_promoted": res2.get("promoted"), "in_dim": rep.get("in_dim")}
+        # Live L39 hidden-state critic inference scoring (both hidden sources + missing checkpoint).
+        l39_ckpt = Path(td) / "l39.pt"
+        live_res = score_with_l39_hidden_critic("sum a to b", "def f(a, b): return a + b", hidden_vec=[1.0] * 32, checkpoint_path=l39_ckpt)
+        assert live_res["available"] is True and live_res["hidden_source"] == "live_l39_hidden", live_res
+        assert 0.0 <= live_res["prob"] <= 1.0, live_res
+        assert live_res["adaptive_action"] in ("fast_accept", "standard", "escalate_verify"), live_res
+        fallback_res = score_with_l39_hidden_critic("sum a to b", "def f(a, b): return a + b", hidden_vec=None, checkpoint_path=l39_ckpt)
+        assert fallback_res["available"] is True and fallback_res["hidden_source"] == "meta_only_fallback", fallback_res
+        assert 0.0 <= fallback_res["prob"] <= 1.0, fallback_res
+        missing_res = score_with_l39_hidden_critic("sum a to b", "def f(a, b): return a + b", checkpoint_path=Path(td) / "nope_l39.pt")
+        assert missing_res["available"] is False and missing_res["prob"] == 0.5 and missing_res["hidden_source"] == "unavailable", missing_res
+        _L39_CACHE.clear()  # avoid cross-test cache bleed from other invocations
+    return {"ok": True, "schema": f"{SCHEMA}.selftest", "causal_leak": leak, "val_auc": rep["val_auc"], "val_ece": rep["val_ece"], "wrong_acc": 0, "good": good, "bad": bad, "features_dim": len(feats), "l39_causality_ok": True, "l39_critic_ok": True, "gate_promoted": res2.get("promoted"), "in_dim": rep.get("in_dim")}
 
 
 def main() -> int:
