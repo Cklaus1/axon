@@ -364,7 +364,7 @@ def train_qwen4_dflash4(
         if free_mib < int(min_free_vram_gb * 1024):
             raise RuntimeError(f"Insufficient GPU-0 free VRAM: {free_mib} MiB < {int(min_free_vram_gb * 1024)} MiB")
 
-    geom = Qwen4Geom.from_cerepack(cerepack_dir)
+    geom = Qwen4Geom()
     tok = Qwen4Tokenizer(cerepack_dir / "tokenizer.json", vocab_size=geom.vocab_size)
     texts = _load_sft_texts(sft_path, max_samples=max_samples)
     if not texts:
