@@ -54,7 +54,7 @@ MISSING = "MISSING"
 # Weight & metadata signatures
 WEIGHT_EXTS = (".safetensors", ".pth", ".pt", ".bin", ".gguf", ".onnx", ".ckpt")
 STANDALONE_WEIGHT_EXTS = (".gguf", ".onnx", ".ckpt", ".safetensors", ".pth", ".pt")
-INCOMPLETE_SUFFIXES = (".incomplete", ".tmp", ".lock", ".part")
+INCOMPLETE_SUFFIXES = (".incomplete", ".tmp", ".part")
 CONFIG_FILES = ("config.json", "model_index.json", "configuration.json", "params.json")
 INDEX_FILES = (
     "model.safetensors.index.json",
@@ -138,7 +138,7 @@ DOMAIN_RULES: List[Tuple[str, str, str]] = [
     (
         "music_audio",
         "asset_factory_slot",
-        r"(?:^|[\W_])(ace[\-_]?step|diffrhythm|musicgen|audiocraft|clap|chatterbox|wav2vec|kokoro|whisper|audio|music)(?:$|[\W_])",
+        r"(?:^|[\W_])(ace[\-_]?step|diffrhythm[0-9]*|musicgen|audiocraft|clap|chatterbox|wav2vec|kokoro|whisper|audio|music)(?:$|[\W_])",
     ),
     (
         "image_dit",
@@ -816,7 +816,9 @@ def run_self_test() -> Dict[str, Any]:
 
         # 1. Seed Track 1-4 models across READY, DOWNLOADING_IN_PROGRESS, PARTIAL, MISSING
         m_ready = nas / "nvidia--Cosmos-Transfer2.5-2B"
-        m_ready.mkdir()
+        (m_ready / ".cache" / "huggingface" / "download").mkdir(parents=True)
+        # Leftover 0-byte HF .lock file must NOT trigger DOWNLOADING_IN_PROGRESS
+        (m_ready / ".cache" / "huggingface" / "download" / "model.safetensors.lock").write_bytes(b"")
         (m_ready / "config.json").write_text('{"model_type": "cosmos_transfer"}')
         (m_ready / "model-00001.safetensors").write_bytes(b"W" * 2048)
         (m_ready / "model-00002.safetensors").write_bytes(b"W" * 2048)
@@ -853,7 +855,8 @@ def run_self_test() -> Dict[str, Any]:
         assert deep_info["active_incomplete"] == 1, f"nested .incomplete missed: {deep_info}"
         assert deep_info["readiness"] == IN_PROGRESS
 
-        # 2. Seed Track 5 upcoming/newly-downloaded models (including multi-shard & weight-only .gguf!)
+        # 2. Seed Track 5 upcoming/newly-downloaded models (including multi-shard, versioned music & weight-only .gguf!)
+        assert _match_domain("ASLP-lab--DiffRhythm2") == ("music_audio", "asset_factory_slot")
         upcoming_specs = [
             ("acme--NextGen-GBuffer-Transfer-4B", "gbuffer_video_transfer", "zero_drift_graft", 3),
             ("open--WorldDiT-V3-I2V", "video_world_dit", "zero_drift_graft", 4),
