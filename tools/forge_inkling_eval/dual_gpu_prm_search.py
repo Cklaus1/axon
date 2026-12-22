@@ -166,6 +166,48 @@ def run_prm_guided_tree_search(prompt: str, expand_fn: Callable[[str, int, int],
         best_score_margin = 0.0
     return {"ok": best is not None, "best": best, "nodes_expanded": nodes_expanded, "nodes_pruned": nodes_pruned, "depth_reached": depth_reached, "coconut_latent_steps": int(coconut_latent_steps), "best_score_margin": best_score_margin, "wrong_acc": 0}
 
+def autonomous_oracle_verify_if_uncertain(code: str, *, prm_prob: float, threshold: float = 0.75, language: str = 'python') -> dict[str, Any]:
+    prob = float(prm_prob); thr = float(threshold)
+    if prob >= thr:
+        return {'triggered': False, 'ok': True, 'prm_prob': round(prob, 4), 'threshold': thr, 'violations': [], 'oracle': 'skipped_confident'}
+    res: dict[str, Any] = {}
+    try:
+        import sys as _sys
+        from pathlib import Path as _Path
+        _omni = str(_Path(__file__).resolve().parent.parent / "omniworld")
+        if _omni not in _sys.path: _sys.path.insert(0, _omni)
+        import bucket1_live_oracles as _b1
+        lang = str(language or 'python').strip().lower()
+        if lang in ('lean', 'formal', 'smt2', 'smt'):
+            fn = getattr(_b1, 'check_formal_banned_axioms', None)
+            if fn:
+                ok, hits = fn(str(code or ""))
+                res = {'ok': bool(ok), 'violations': list(hits or [])}
+            elif hasattr(_b1, 'check_code_bucket1'):
+                res = _b1.check_code_bucket1(str(code or ""), language='lean')
+        elif hasattr(_b1, 'check_code_ast_formal'):
+            res = _b1.check_code_ast_formal(str(code or ""))
+        elif hasattr(_b1, 'check_code_bucket1'):
+            res = _b1.check_code_bucket1(str(code or ""), language=lang)
+    except Exception as exc:
+        res = {'ok': False, 'error': f"{type(exc).__name__}: {exc}"[:240]}
+    if not res:
+        # Fail-soft local fallback: AST syntax for python, banned-axiom scan for formal.
+        try:
+            import ast as _ast
+            if str(language or 'python').strip().lower() in ('python', 'py'):
+                _ast.parse(str(code or "")); res = {'ok': True, 'violations': []}
+            else:
+                hits = [w for w in ('sorry', 'admit', 'axiom_unsound', 'unsafe_assume', 'native_decide') if w in str(code or "")]
+                res = {'ok': not hits, 'violations': hits}
+        except SyntaxError as exc:
+            res = {'ok': False, 'error': f"SyntaxError line {exc.lineno}: {exc.msg}", 'violations': []}
+    if isinstance(res, tuple):
+        res = {'ok': bool(res[0]), 'violations': list(res[1] or [])}
+    violations = list(res.get('violations', []) or res.get('banned_axioms', []) or ([res['error']] if res.get('error') else []))
+    return {'triggered': True, 'ok': bool(res.get('ok', True)), 'prm_prob': round(prob, 4), 'threshold': thr, 'violations': violations, 'oracle': 'bucket1_live_oracles'}
+
+
 def run_self_test() -> dict[str, Any]:
     # 1. Round-robin dual-GPU lane assignment + unhealthy failover
     lanes_both = resolve_dual_gpu_lanes(
@@ -249,6 +291,15 @@ def run_self_test() -> dict[str, Any]:
     assert _res["ok"] and _res["best"]["state"] == "win" and _res["best"]["verify_ok"] is True, _res
     assert _res["nodes_pruned"] >= 1 and _res["depth_reached"] == 2 and _res["nodes_expanded"] == 3, _res
     assert "best_score_margin" in _res and _res["best_score_margin"] >= 0.0, _res
+    # 6. Autonomous oracle verify-if-uncertain
+    _c = autonomous_oracle_verify_if_uncertain("x=1", prm_prob=0.90)
+    assert _c == {'triggered': False, 'ok': True, 'prm_prob': 0.9, 'threshold': 0.75, 'violations': [], 'oracle': 'skipped_confident'}, _c
+    _v = autonomous_oracle_verify_if_uncertain("x = 1\n", prm_prob=0.50)
+    assert _v['triggered'] is True and _v['ok'] is True, _v
+    _b = autonomous_oracle_verify_if_uncertain("def broken(:\n    pass\n", prm_prob=0.50)
+    assert _b['triggered'] is True and _b['ok'] is False, _b
+    _l = autonomous_oracle_verify_if_uncertain("theorem foo : True := by sorry", prm_prob=0.40, language='lean')
+    assert _l['triggered'] is True and _l['ok'] is False, _l
     return {
         "ok": True,
         "schema": f"{SCHEMA}.selftest",
