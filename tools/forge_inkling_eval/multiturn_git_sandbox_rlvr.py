@@ -33,6 +33,9 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from tier3_algo_lib_sandboxes import build_tier3_algo_lib_sandbox_tasks  # noqa: E402
 from typing import Any, Callable
 
 SCHEMA = "axon.multiturn_git_sandbox_rlvr/1"
@@ -611,8 +614,12 @@ print("hidden ok")
 def build_sandbox_tasks(seed: int | None = None, *, tier: str = "tier1") -> list[dict[str, Any]]:
     if tier == "tier2":
         return build_tier2_hard_sandbox_tasks(seed=seed)
+    if tier == "tier3":
+        return build_tier3_algo_lib_sandbox_tasks(seed=seed)
     if tier == "all":
-        return build_tier2_hard_sandbox_tasks(seed=seed) + _build_tier1_sandbox_tasks(seed=seed)
+        return (build_tier3_algo_lib_sandbox_tasks(seed=seed)
+                + build_tier2_hard_sandbox_tasks(seed=seed)
+                + _build_tier1_sandbox_tasks(seed=seed))
     if tier != "tier1":
         raise ValueError(f"unknown tier {tier!r}")
     return _build_tier1_sandbox_tasks(seed=seed)
@@ -1260,7 +1267,8 @@ def run_self_test() -> dict[str, Any]:
             _vis, _hid, _err = _verify_sandbox_final(_repo, _t["visible_test_file"], _t["hidden_test_code"])
             assert not _vis, f"tier2 task {_t['task_id']} trivially passes visible tests"
     assert build_sandbox_tasks(seed=42, tier="tier2") == t2_tasks or len(build_sandbox_tasks(seed=42, tier="tier2")) == 4
-    assert len(build_sandbox_tasks(seed=42, tier="all")) == 8
+    assert len(build_sandbox_tasks(seed=42, tier="all")) == 12
+    assert len(build_sandbox_tasks(seed=42, tier="tier3")) == 4
     assert len(build_sandbox_tasks(seed=42)) == 4
     return {
         "ok": True,
@@ -1282,7 +1290,7 @@ def main() -> int:
     ap.add_argument("--group-size", type=int, default=4)
     ap.add_argument("--max-turns", type=int, default=4)
     ap.add_argument("--max-tasks", type=int, default=4)
-    ap.add_argument("--tier", choices=["tier1", "tier2", "all"], default="tier1")
+    ap.add_argument("--tier", choices=["tier1", "tier2", "tier3", "all"], default="tier1")
     ap.add_argument("--seed", type=int, default=None)
     args = ap.parse_args()
     if args.self_test:
