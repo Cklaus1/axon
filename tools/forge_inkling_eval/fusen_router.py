@@ -11361,12 +11361,24 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(500, "application/json", json.dumps({"error": f"pets/manifest: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/cereworld/avatar/catalog" or self.path.startswith("/v1/cereworld/avatar/catalog?"):
                 try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: (v[0] if isinstance(v, list) and v else "") for k, v in _qs.items()}
                     _ensure_omniworld_path()
                     from cereworld_live_engine_api import handle_avatar_catalog  # type: ignore[import-not-found]
-                    _code, _pay = handle_avatar_catalog()
+                    _code, _pay = handle_avatar_catalog(_q)
                     self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"avatar/catalog: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/avatar/world_policy" or self.path.startswith("/v1/cereworld/avatar/world_policy?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: (v[0] if isinstance(v, list) and v else "") for k, v in _qs.items()}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_avatar_world_policy  # type: ignore[import-not-found]
+                    _code, _pay = handle_avatar_world_policy("GET", _q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"avatar/world_policy: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/cereworld/avatar/profile" or self.path.startswith("/v1/cereworld/avatar/profile?"):
                 try:
                     _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -14927,6 +14939,8 @@ def make_handler(engine: FusenRouterEngine):
                 "/v1/cereworld/pets/interact",
                 "/v1/cereworld/avatar/save",
                 "/v1/cereworld/avatar/from_prompt",
+                "/v1/cereworld/avatar/world_policy",
+                "/v1/cereworld/avatar/unlock_pet",
                 "/v1/cereworld/cerebuild/forge",
                 "/v1/cereworld/core/tick",
                 "/v1/cereworld/core/hot_reload",
@@ -14966,6 +14980,8 @@ def make_handler(engine: FusenRouterEngine):
                         handle_pets_interact,
                         handle_avatar_from_prompt,
                         handle_avatar_save,
+                        handle_avatar_unlock_pet,
+                        handle_avatar_world_policy,
                         handle_sensory_lora_swap,
                         handle_sensory_portrait_control,
                         handle_sensory_render,
@@ -14999,6 +15015,10 @@ def make_handler(engine: FusenRouterEngine):
                         _code, _pay = handle_avatar_save(data)
                     elif _route == "/v1/cereworld/avatar/from_prompt":
                         _code, _pay = handle_avatar_from_prompt(data)
+                    elif _route == "/v1/cereworld/avatar/world_policy":
+                        _code, _pay = handle_avatar_world_policy("POST", {}, data)
+                    elif _route == "/v1/cereworld/avatar/unlock_pet":
+                        _code, _pay = handle_avatar_unlock_pet(data)
                     elif _route == "/v1/cereworld/cerebuild/forge":
                         _code, _pay = handle_cerebuild_forge(data)
                     elif _route == "/v1/cereworld/core/tick":

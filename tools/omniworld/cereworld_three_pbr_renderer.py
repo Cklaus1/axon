@@ -9900,9 +9900,10 @@ window.__cereAvatarCreator = (() => {
       brow_ridge: 50, eye_size: 50, eye_tilt: 0, eye_color: 'emerald', lip_fullness: 50,
       freckles_density: 10, scars_tattoos: 0, scar_pattern: 'none',
       hairstyle: 'long_flow', facial_hair: 'clean_shaven', hair_color: 'dark_brown',
-      wardrobe: 'knight_plate', primary_dye: '#3b82f6', secondary_dye: '#f59e0b', accent_dye: '#ef4444',
+      wardrobe: 'aqueduct_warden_cloak', primary_dye: '#3b82f6', secondary_dye: '#f59e0b', accent_dye: '#ef4444',
       fabric_finish: 'matte', weather_layers: ['winter_cloak'], headgear: 'none', eyewear: 'none', backpack: 'none',
-      voice_id: 'heroic_baron', stance: 'heroic', origin: 'aethergate', companion_pet: 'ember_fox', preview_emote: 'heroic_idle',
+      footwear: 'leather_boots', hand_prop: 'none',
+      voice_id: 'heroic_baron', stance: 'heroic', origin: 'aethergate', companion_pet: 'none', preview_emote: 'heroic_idle',
     },
     runtime: null,
   };
@@ -9910,11 +9911,32 @@ window.__cereAvatarCreator = (() => {
 
   const loadCatalog = async () => {
     try {
-      const r = await fetch('/v1/cereworld/avatar/catalog');
+      const pid = encodeURIComponent(state.spec.player_id || 'player_1');
+      const wid = encodeURIComponent(_initWorldId || 'aethergate_frontier');
+      const r = await fetch(`/v1/cereworld/avatar/catalog?world_id=${wid}&player_id=${pid}`);
       const d = r.ok ? await r.json() : null;
-      if (d && d.ok) catalog = d;
+      if (d && d.ok) {
+        catalog = d;
+        if (Array.isArray(d.wardrobes) && d.wardrobes.length && !d.wardrobes.includes(state.spec.wardrobe)) state.spec.wardrobe = d.wardrobes[0];
+        if (Array.isArray(d.footwear) && d.footwear.length && !d.footwear.includes(state.spec.footwear)) state.spec.footwear = d.footwear[0];
+        if (Array.isArray(d.hand_props) && d.hand_props.length && !d.hand_props.includes(state.spec.hand_prop)) state.spec.hand_prop = d.hand_props[0];
+        if (Array.isArray(d.companion_pets) && !d.companion_pets.includes(state.spec.companion_pet)) state.spec.companion_pet = 'none';
+      }
     } catch (_) {}
     return catalog;
+  };
+
+  const updateWorldPolicy = async (patch) => {
+    const r = await fetch('/v1/cereworld/avatar/world_policy', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ world_id: _initWorldId, ...(patch || {}) }),
+    });
+    const d = r.ok ? await r.json() : { ok: false };
+    if (d && d.ok) {
+      await loadCatalog();
+      renderModal();
+    }
+    return d;
   };
 
   const applyToLiveRig = (runtimeObj) => {
@@ -10052,24 +10074,41 @@ window.__cereAvatarCreator = (() => {
         <label style="display:block;margin:6px 0;font-size:12px;">Hair Color <select data-av-k="hair_color" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.hair_colors, state.spec.hair_color)}</select></label>
         <label style="display:block;margin:6px 0;font-size:12px;">Facial Hair (8 GLBs) <select data-av-k="facial_hair" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.facial_hair, state.spec.facial_hair)}</select></label>`;
     } else if (state.tab === 'wardrobe') {
+      const scopeTag = catalog && catalog.world_policy && !catalog.world_policy.allow_cross_world_cosmetics
+        ? `Lore-Scoped to ${escHtml(_initWorldId)}` : 'Cross-World Vault Unlocked';
       bodyHtml = `
-        <label style="display:block;margin:6px 0;font-size:12px;">Outfit (16 GLBs + 3-Ch Dye Mask) <select data-av-k="wardrobe" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.wardrobes, state.spec.wardrobe)}</select></label>
+        <div style="font-size:10px;color:#93c5fd;margin-bottom:4px;">Wardrobe Policy: ${scopeTag}</div>
+        <label style="display:block;margin:6px 0;font-size:12px;">Outfit (World-Scoped GLB + 3-Ch Dye) <select data-av-k="wardrobe" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.wardrobes, state.spec.wardrobe)}</select></label>
         <label style="display:block;margin:6px 0;font-size:12px;">Fabric Finish <select data-av-k="fabric_finish" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.fabric_finishes, state.spec.fabric_finish)}</select></label>
         <div style="display:flex;gap:8px;margin:6px 0;font-size:11px;">
           <label>Primary <input type="color" data-av-k="primary_dye" value="${escHtml(state.spec.primary_dye)}"/></label>
           <label>Secondary <input type="color" data-av-k="secondary_dye" value="${escHtml(state.spec.secondary_dye)}"/></label>
           <label>Accent <input type="color" data-av-k="accent_dye" value="${escHtml(state.spec.accent_dye)}"/></label>
         </div>
+        <label style="display:block;margin:6px 0;font-size:12px;">Footwear <select data-av-k="footwear" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.footwear, state.spec.footwear)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Signature Hand Prop <select data-av-k="hand_prop" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.hand_props, state.spec.hand_prop)}</select></label>
         <label style="display:block;margin:6px 0;font-size:12px;">Headgear <select data-av-k="headgear" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.headgear, state.spec.headgear)}</select></label>
         <label style="display:block;margin:6px 0;font-size:12px;">Eyewear <select data-av-k="eyewear" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.eyewear, state.spec.eyewear)}</select></label>
         <label style="display:block;margin:6px 0;font-size:12px;">Backpack <select data-av-k="backpack" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.backpacks, state.spec.backpack)}</select></label>`;
     } else if (state.tab === 'voice') {
       const vOpts = ((catalog && catalog.voices) || []).map((v) => `<option value="${escHtml(v.id)}" ${v.id === state.spec.voice_id ? 'selected' : ''}>${escHtml(v.label)} (${escHtml(v.timbre)})</option>`).join('');
+      const pol = (catalog && catalog.world_policy) || { pet_policy: 'hybrid', allow_cross_world_cosmetics: false };
+      const petOpts = ((catalog && catalog.pet_catalog) || []).map((p) => {
+        const lbl = p.unlocked ? String(p.id).replace(/_/g, ' ') : `🔒 ${String(p.id).replace(/_/g, ' ')} (${p.unlock_hint || 'Earn in world'})`;
+        return `<option value="${escHtml(p.id)}" ${p.id === state.spec.companion_pet ? 'selected' : ''} ${p.unlocked ? '' : 'disabled'}>${escHtml(lbl)}</option>`;
+      }).join('');
       bodyHtml = `
         <label style="display:block;margin:6px 0;font-size:12px;">Hero Voice (12 Neural) <select data-av-k="voice_id" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${vOpts}</select></label>
         <label style="display:block;margin:6px 0;font-size:12px;">Stance / Gait <select data-av-k="stance" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.stances, state.spec.stance)}</select></label>
         <label style="display:block;margin:6px 0;font-size:12px;">Turntable Emote (8 BVHs) <select data-av-k="preview_emote" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.emotes, state.spec.preview_emote)}</select></label>
-        <label style="display:block;margin:6px 0;font-size:12px;">Starting Companion Pet <select data-av-k="companion_pet" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.companion_pets, state.spec.companion_pet)}</select></label>`;
+        <label style="display:block;margin:6px 0;font-size:12px;">Companion Pet (Policy: ${escHtml(pol.pet_policy)}) <select data-av-k="companion_pet" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${petOpts || opts(catalog && catalog.companion_pets, state.spec.companion_pet)}</select></label>
+        <div style="margin-top:8px;padding:6px;border:1px solid #334155;border-radius:6px;background:#0f172a;font-size:11px;">
+          <div style="color:#fbbf24;margin-bottom:4px;">World Creator Config (${escHtml(_initWorldId)})</div>
+          <label style="display:block;margin:3px 0;">Pet Mode <select id="cere-av-pet-policy" style="width:100%;padding:3px;background:#1e293b;color:#fff;">
+            ${['starter_in_creator', 'hybrid', 'earn_in_world', 'disabled'].map((m) => `<option value="${m}" ${m === pol.pet_policy ? 'selected' : ''}>${m}</option>`).join('')}
+          </select></label>
+          <label style="display:flex;align-items:center;gap:6px;margin-top:4px;"><input type="checkbox" id="cere-av-cross-world" ${pol.allow_cross_world_cosmetics ? 'checked' : ''}/> Allow Cross-World Cosmetics</label>
+        </div>`;
     } else {
       bodyHtml = `
         <label style="display:block;margin:6px 0;font-size:12px;">AI Prompt-to-Avatar <input id="cere-av-prompt" placeholder="scarred silver-haired samurai with emerald eyes" style="width:100%;padding:5px;background:#1e293b;color:#fff;border:1px solid #475569;border-radius:4px;"/></label>
@@ -10106,6 +10145,8 @@ window.__cereAvatarCreator = (() => {
     const sv = modalEl.querySelector('#cere-av-save'); if (sv) sv.addEventListener('click', () => saveAndApply(0));
     const gn = modalEl.querySelector('#cere-av-gen'); if (gn) gn.addEventListener('click', () => { const p = modalEl.querySelector('#cere-av-prompt'); if (p) generateFromPrompt(p.value); });
     const im = modalEl.querySelector('#cere-av-imp'); if (im) im.addEventListener('click', () => { const p = modalEl.querySelector('#cere-av-dna'); if (p) importDna(p.value); });
+    const ppEl = modalEl.querySelector('#cere-av-pet-policy'); if (ppEl) ppEl.addEventListener('change', () => updateWorldPolicy({ pet_policy: ppEl.value }));
+    const cwEl = modalEl.querySelector('#cere-av-cross-world'); if (cwEl) cwEl.addEventListener('change', () => updateWorldPolicy({ allow_cross_world_cosmetics: Boolean(cwEl.checked) }));
   };
 
   const open = async () => {
@@ -10142,7 +10183,7 @@ window.__cereAvatarCreator = (() => {
   loadCatalog();
   return {
     open, close, setTab, randomize, generateFromPrompt, exportDna, importDna, saveAndApply,
-    setPreviewCamera, setPreviewLighting, playEmote, loadCatalog,
+    setPreviewCamera, setPreviewLighting, playEmote, loadCatalog, updateWorldPolicy,
     getState: () => ({ ...state, catalogReady: Boolean(catalog && catalog.ok) }),
   };
 })();

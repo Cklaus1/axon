@@ -141,6 +141,9 @@ def handle_engine_status() -> tuple[int, dict[str, Any]]:
                 "POST /v1/cereworld/pets/interact",
                 "GET /v1/cereworld/avatar/catalog",
                 "GET /v1/cereworld/avatar/profile",
+                "GET /v1/cereworld/avatar/world_policy",
+                "POST /v1/cereworld/avatar/world_policy",
+                "POST /v1/cereworld/avatar/unlock_pet",
                 "POST /v1/cereworld/avatar/save",
                 "POST /v1/cereworld/avatar/from_prompt",
                 "GET /v1/cereworld/recipe_bench",
@@ -1041,10 +1044,55 @@ def handle_sensory_lora_swap(body: dict[str, Any]) -> tuple[int, dict[str, Any]]
     return 200, res
 
 
-def handle_avatar_catalog() -> tuple[int, dict[str, Any]]:
-    """Return full 32+ parameter Player Avatar Creator catalog + bound forged physical art asset URLs."""
+def handle_avatar_catalog(query: dict[str, Any] | None = None, *, db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
+    """Return Player Avatar Creator catalog; when world_id is passed, strictly gates assets & pets to that world."""
     import cereworld_avatar_creator as avc  # type: ignore[import-not-found]
-    return 200, {"ok": True, **avc.get_avatar_creator_catalog()}
+    q = query if isinstance(query, dict) else {}
+    wid = _safe_id(q.get("world_id"), "") or None
+    pid = _safe_id(q.get("player_id"), "player_1")
+    return 200, {"ok": True, **avc.get_avatar_creator_catalog(world_id=wid, player_id=pid, db_path=db_path)}
+
+
+def handle_avatar_world_policy(
+    method: str,
+    query: dict[str, Any] | None = None,
+    body: dict[str, Any] | None = None,
+    *,
+    db_path: Path | None = None,
+) -> tuple[int, dict[str, Any]]:
+    """Get or update a World Creator's per-world avatar policy (pet_policy, allow_cross_world_cosmetics, starter/earnable pets)."""
+    import cereworld_avatar_creator as avc  # type: ignore[import-not-found]
+    q = query if isinstance(query, dict) else {}
+    b = body if isinstance(body, dict) else {}
+    wid = _safe_id(b.get("world_id") or q.get("world_id"), "aethergate_frontier")
+    store = avc.PlayerAvatarStore(db_path=db_path or avc.DEFAULT_DB)
+    try:
+        if method.upper() == "POST":
+            pol = store.set_world_policy(wid, b)
+            return 200, {"ok": True, "world_id": wid, "world_policy": pol}
+        pol = store.get_world_policy(wid)
+        return 200, {"ok": True, "world_id": wid, "world_policy": pol}
+    except ValueError as exc:
+        return 400, {"ok": False, "error": str(exc)[:200]}
+    finally:
+        store.close()
+
+
+def handle_avatar_unlock_pet(body: dict[str, Any], *, db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
+    """Unlock an earn-in-world companion pet for a player in a specific world."""
+    import cereworld_avatar_creator as avc  # type: ignore[import-not-found]
+    pid = _safe_id(body.get("player_id"), "player_1")
+    wid = _safe_id(body.get("world_id"), "aethergate_frontier")
+    pet_id = _safe_id(body.get("pet_id"), "")
+    source = _safe_id(body.get("source"), "quest")
+    store = avc.PlayerAvatarStore(db_path=db_path or avc.DEFAULT_DB)
+    try:
+        res = store.unlock_pet(pid, wid, pet_id, source=source)
+        return 200, {"ok": True, **res}
+    except ValueError as exc:
+        return 400, {"ok": False, "error": str(exc)[:200]}
+    finally:
+        store.close()
 
 
 def handle_avatar_profile(query: dict[str, Any], *, db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
@@ -1056,15 +1104,19 @@ def handle_avatar_profile(query: dict[str, Any], *, db_path: Path | None = None)
     try:
         slots = store.list_slots(pid)
         active = store.load(pid, world_id=wid) or store.active(pid)
-        compiled = avc.compile_runtime_avatar(active) if active else avc.compile_runtime_avatar({"player_id": pid})
+        eff_wid = wid or (active.get("world_id") if isinstance(active, dict) else None) or "aethergate_frontier"
+        pol = store.get_world_policy(eff_wid)
+        unlocked = store.list_unlocked_pets(pid, eff_wid)
+        base_spec = {**(active or {}), "player_id": pid, "world_id": eff_wid}
+        compiled = avc.compile_runtime_avatar(base_spec, policy=pol, unlocked_pets=unlocked)
         dna = avc.encode_dna_code(compiled["avatar"])
-        return 200, {"ok": True, "player_id": pid, "slots": slots, "active": compiled, "dna_code": dna}
+        return 200, {"ok": True, "player_id": pid, "world_id": eff_wid, "world_policy": pol, "unlocked_pets": unlocked, "slots": slots, "active": compiled, "dna_code": dna}
     finally:
         store.close()
 
 
 def handle_avatar_save(body: dict[str, Any], *, db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
-    """Validate, persist character slot to SQLite PlayerAvatarStore, and return compiled runtime avatar + DNA code."""
+    """Validate (world-scoped + pet-policy), persist character slot to SQLite, and return compiled runtime avatar + DNA."""
     import cereworld_avatar_creator as avc  # type: ignore[import-not-found]
     pid = _safe_id(body.get("player_id"), "player_1")
     spec = body.get("avatar") if isinstance(body.get("avatar"), dict) else body
@@ -1078,7 +1130,10 @@ def handle_avatar_save(body: dict[str, Any], *, db_path: Path | None = None) -> 
         else:
             slot = int(raw_slot)
         saved = store.save(pid, spec, slot=slot, make_active=bool(body.get("make_active", True)))
-        compiled = avc.compile_runtime_avatar(saved["avatar"])
+        eff_wid = saved["avatar"]["world_id"]
+        pol = store.get_world_policy(eff_wid)
+        unlocked = store.list_unlocked_pets(pid, eff_wid)
+        compiled = avc.compile_runtime_avatar(saved["avatar"], policy=pol, unlocked_pets=unlocked)
         dna = avc.encode_dna_code(saved["avatar"])
         return 200, {"ok": True, "slot": saved["slot"], "slots": store.list_slots(pid), "runtime": compiled, "dna_code": dna}
     except ValueError as exc:
@@ -1087,28 +1142,34 @@ def handle_avatar_save(body: dict[str, Any], *, db_path: Path | None = None) -> 
         store.close()
 
 
-def handle_avatar_from_prompt(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    """Generate avatar from natural-language prompt, deterministic randomizer, or checksummed CERE-DNA code."""
+def handle_avatar_from_prompt(body: dict[str, Any], *, db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
+    """Generate world-scoped avatar from natural-language prompt, deterministic randomizer, or checksummed CERE-DNA code."""
     import cereworld_avatar_creator as avc  # type: ignore[import-not-found]
     wid = _safe_id(body.get("world_id"), "aethergate_frontier")
+    pid = _safe_id(body.get("player_id"), "player_1")
     dna_in = str(body.get("dna_code") or "").strip()
+    store = avc.PlayerAvatarStore(db_path=db_path or avc.DEFAULT_DB)
     try:
+        pol = store.get_world_policy(wid)
+        unlocked = store.list_unlocked_pets(pid, wid)
         if dna_in:
-            spec = avc.decode_dna_code(dna_in)
+            spec = avc.decode_dna_code(dna_in, target_world_id=wid, policy=pol, unlocked_pets=unlocked)
             mode = "dna_import"
         elif bool(body.get("randomize")):
             seed = int(body["seed"]) if body.get("seed") is not None else None
-            spec = avc.randomize_avatar(world_id=wid, seed=seed)
+            spec = avc.randomize_avatar(world_id=wid, seed=seed, policy=pol, unlocked_pets=unlocked)
             mode = "randomize"
         else:
             prompt_text = str(body.get("prompt_text") or body.get("prompt") or "")
             seed = int(body["seed"]) if body.get("seed") is not None else None
-            spec = avc.generate_from_prompt(prompt_text, world_id=wid, seed=seed)
+            spec = avc.generate_from_prompt(prompt_text, world_id=wid, seed=seed, policy=pol, unlocked_pets=unlocked)
             mode = "prompt"
-        compiled = avc.compile_runtime_avatar(spec)
+        compiled = avc.compile_runtime_avatar(spec, policy=pol, unlocked_pets=unlocked)
         return 200, {"ok": True, "mode": mode, "runtime": compiled, "dna_code": avc.encode_dna_code(spec)}
     except ValueError as exc:
         return 400, {"ok": False, "error": str(exc)[:200]}
+    finally:
+        store.close()
 
 
 def handle_pets_manifest(query: dict[str, Any], *, db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
