@@ -445,6 +445,26 @@ fn handle_http_conn(
             .unwrap_or_default();
             write_http_response(&mut stream, "200 OK", "application/json", &resp)
         }
+        ("GET", "/api/shield/dpi") => {
+            let eng = crate::shield_dpi::SuricataRuleEngine::with_builtin_rules();
+            let rule_count = eng.rules().len();
+            let shield_status = state.lock().ok()
+                .and_then(|g| serde_json::to_value(g.shield.status()).ok())
+                .unwrap_or(serde_json::Value::Null);
+            let resp = serde_json::to_vec(&serde_json::json!({
+                "ok": true,
+                "builtin_suricata_rules": rule_count,
+                "ips_modes": ["Observe", "AutoShield", "StrictZeroTrust"],
+                "detectors": ["C2Beaconing", "DnsTunnelingDga", "AsymmetricExfil", "LateralPortScan", "ProtocolPortMismatch"],
+                "mesh_capabilities": {
+                    "stun_rfc5389": true, "derp_relay": true, "wg_planner": true,
+                    "tag_posture_acl": true, "magic_split_dns": true, "merkle_mesh_ssh": true
+                },
+                "shield_status": shield_status
+            }))
+            .unwrap_or_default();
+            write_http_response(&mut stream, "200 OK", "application/json", &resp)
+        }
         ("POST", "/api/shield/quarantine") => {
             let req_json: serde_json::Value =
                 serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
@@ -604,6 +624,15 @@ mod tests {
         );
         assert!(qresp.starts_with("HTTP/1.1 200 OK"));
         assert!(state_arc.lock().unwrap().shield.firewall.is_quarantined("peer-evil-99"));
+
+        // 7. GET /api/shield/dpi -> 200 + builtin_suricata_rules + stun_rfc5389
+        let dpi = http_call(
+            addr,
+            &format!("GET /api/shield/dpi HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\n\r\n"),
+        );
+        assert!(dpi.starts_with("HTTP/1.1 200 OK"));
+        assert!(dpi.contains("builtin_suricata_rules"));
+        assert!(dpi.contains("stun_rfc5389"));
 
         // 6. GET /api/events -> SSE stream + Origin spoofing rejection test
         assert!(is_allowed_origin("http://127.0.0.1:18420"));

@@ -36,6 +36,8 @@ fn usage() {
            dogfood [--apps-dir <dir>] [--runtime-dir <dir>]\n\
            backup init|snapshot|list|verify|restore ...\n\
            verify-bpf <path.bpf.o>\n\
+         shield inspect-pcap <path.pcapng> [filter] | shield suricata-check [--builtin|<file>] | \
+         shield acl-test <policy.json> | shield magic-dns <host> | shield stun-probe\n\
            focus get|set <deep_work|co_pilot|autopilot>\n\
            vault admit <handle> <host> [--taint untrusted] [--approved]\n\
            provenance <path>\n\
@@ -1074,6 +1076,100 @@ fn main() -> ExitCode {
                 eprintln!("axonctl: verify-bpf: {e}");
                 return ExitCode::FAILURE;
             }
+        }
+    }
+
+    // Wave N4: standalone offline `shield` security-harness subcommands (no daemon needed).
+    if cmd.first().map(|s| s.as_str()) == Some("shield")
+        && matches!(cmd.get(1).map(|s| s.as_str()),
+            Some("inspect-pcap") | Some("suricata-check") | Some("acl-test") | Some("magic-dns") | Some("stun-probe"))
+    {
+        use std::path::Path;
+        use std::net::Ipv4Addr;
+        match cmd.get(1).map(|s| s.as_str()) {
+            Some("inspect-pcap") => {
+                let Some(pcap_path) = cmd.get(2) else {
+                    eprintln!("usage: axonctl shield inspect-pcap <path.pcapng> [display_filter]");
+                    return ExitCode::FAILURE;
+                };
+                let filter = cmd.get(3).map(|s| s.as_str());
+                match std::fs::read(Path::new(pcap_path)) {
+                    Ok(bytes) => match axon_os::shield_dpi::read_pcapng(&bytes) {
+                        Ok(packets) => {
+                            use axon_os::shield_dpi::{dissect_packet, matches_display_filter, SuricataRuleEngine};
+                            let eng = SuricataRuleEngine::with_builtin_rules();
+                            let (mut total, mut matched, mut suricata) = (0u64, 0u64, 0u64);
+                            for (_ts, frame) in &packets {
+                                let Ok(pkt) = dissect_packet(frame) else { continue };
+                                let in_filter = match filter {
+                                    Some(f) => matches_display_filter(&pkt, f).unwrap_or(false),
+                                    None => true,
+                                };
+                                if !in_filter { continue; }
+                                total += 1; matched += 1;
+                                if !eng.evaluate_packet(&pkt).is_empty() { suricata += 1; }
+                            }
+                            let out = serde_json::json!({ "ok": true, "total_packets": total, "matched_packets": matched, "suricata_hits": suricata });
+                            println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                            return ExitCode::SUCCESS;
+                        }
+                        Err(e) => { eprintln!("read_pcapng: {e}"); return ExitCode::FAILURE; }
+                    },
+                    Err(e) => { eprintln!("cannot read {pcap_path}: {e}"); return ExitCode::FAILURE; }
+                }
+            }
+            Some("suricata-check") => {
+                let rules_path = cmd.get(2).filter(|s| s.as_str() != "--builtin");
+                let mut eng = axon_os::shield_dpi::SuricataRuleEngine::with_builtin_rules();
+                if let Some(rp) = rules_path {
+                    match std::fs::read_to_string(Path::new(rp)) {
+                        Ok(text) => if let Err(e) = eng.load_rules_str(&text) { eprintln!("load_rules: {e}"); return ExitCode::FAILURE; },
+                        Err(e) => { eprintln!("cannot read rules file: {e}"); return ExitCode::FAILURE; }
+                    }
+                }
+                let sids: Vec<u32> = eng.rules().iter().map(|r| r.sid).collect();
+                let out = serde_json::json!({ "ok": true, "rule_count": sids.len(), "sids": sids });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                return ExitCode::SUCCESS;
+            }
+            Some("acl-test") => {
+                let Some(policy_path) = cmd.get(2) else {
+                    eprintln!("usage: axonctl shield acl-test <policy.json>");
+                    return ExitCode::FAILURE;
+                };
+                let raw = match std::fs::read_to_string(Path::new(policy_path)) {
+                    Ok(s) => s, Err(e) => { eprintln!("cannot read {policy_path}: {e}"); return ExitCode::FAILURE; }
+                };
+                match serde_json::from_str::<axon_os::mesh_net::MeshAclPolicy>(&raw) {
+                    Ok(policy) => match policy.run_acl_tests() {
+                        Ok(n) => { let out = serde_json::json!({ "ok": true, "tests_passed": n }); println!("{}", serde_json::to_string_pretty(&out).unwrap()); return ExitCode::SUCCESS; }
+                        Err(fails) => { let out = serde_json::json!({ "ok": false, "failures": fails }); println!("{}", serde_json::to_string_pretty(&out).unwrap()); return ExitCode::FAILURE; }
+                    },
+                    Err(e) => { eprintln!("invalid policy json: {e}"); return ExitCode::FAILURE; }
+                }
+            }
+            Some("magic-dns") => {
+                let Some(host) = cmd.get(2) else {
+                    eprintln!("usage: axonctl shield magic-dns <hostname>");
+                    return ExitCode::FAILURE;
+                };
+                let mut dns = axon_os::mesh_net::MagicSplitDns::new();
+                dns.peer_a_records.insert("gpumaster".into(), Ipv4Addr::new(100, 64, 0, 1));
+                dns.peer_a_records.insert("megapc".into(),    Ipv4Addr::new(100, 64, 0, 2));
+                dns.peer_a_records.insert("evo".into(),       Ipv4Addr::new(100, 64, 0, 3));
+                let res = dns.resolve(host);
+                let res_json = serde_json::to_value(&res).unwrap_or(serde_json::Value::Null);
+                let out = serde_json::json!({ "ok": true, "query": host, "resolution": res_json });
+                println!("{}", serde_json::to_string_pretty(&out).unwrap());
+                return ExitCode::SUCCESS;
+            }
+            Some("stun-probe") => {
+                match axon_os::mesh_net::run_loopback_stun_probe() {
+                    Ok(addr) => { let out = serde_json::json!({ "ok": true, "mapped_addr": addr.to_string() }); println!("{}", serde_json::to_string_pretty(&out).unwrap()); return ExitCode::SUCCESS; }
+                    Err(e) => { eprintln!("stun probe: {e}"); return ExitCode::FAILURE; }
+                }
+            }
+            _ => unreachable!()
         }
     }
 
