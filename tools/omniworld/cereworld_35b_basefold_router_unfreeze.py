@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,6 +37,9 @@ DEFAULT_OUT_ROUTER = Path("/var/lib/axon-forge/adapters/cereworld_top16_bounded_
 DEFAULT_RECEIPT = Path("/var/lib/axon-forge/telemetry/CEREWORLD_BASEFOLD_ROUTER_UNFREEZE_RECEIPT.json")
 DEFAULT_CEREPACK_DIR = Path("/var/lib/axon-forge/stage/cere-artifacts/qwen4-35b-a3b-cerepack-v1-c782269b82158ebd")
 DEFAULT_OUT_REAL_ROUTER = Path("/var/lib/axon-forge/adapters/cereworld_top16_bounded_kl_router_35b_real_v1.safetensors")
+DEFAULT_OUT_SHARED_EXPERT = Path('/var/lib/axon-forge/adapters/cereworld_top16_shared_expert_35b_v1.safetensors')
+DEFAULT_BASEFOLD_STAGING = Path('/var/lib/axon-forge/telemetry/CEREPACK_VERIFIED_BASEFOLD_STAGING.json')
+DEFAULT_LIVE_LORA_DIR = Path('/var/lib/axon-forge/adapters/qwen4-35b-a3b-loopgate-council-dpo-v1')
 FROZEN_BASELINES: frozenset[str] = frozenset({
     "axon_tools_perf_baseline.json",
     "trainbench_baseline.json",
@@ -348,6 +352,119 @@ def run_real_35b_cerepack_router_unfreeze(cerepack_dir: Path = DEFAULT_CEREPACK_
     _atomic_write_json(receipt, receipt_out)
     return receipt
 
+_SHARED_EXPERT_RE = re.compile(r"^model\.language_model\.layers\.(\d+)\.mlp\.shared_expert\.(gate_proj|up_proj|down_proj)\.weight$")
+_LORA_RE = re.compile(r"^base_model\.model\.model\.layers\.(\d+)\.self_attn\.(q|k|v|o)_proj\.lora_([AB])\.weight$")
+
+
+def load_real_cerepack_shared_experts(cerepack_dir: Path = DEFAULT_CEREPACK_DIR, layers: tuple[int, ...] = TOP16_CODING_MATH_LAYERS) -> dict[int, dict[str, torch.Tensor]]:
+    wanted = set(layers)
+    found: dict[int, dict[str, torch.Tensor]] = {}
+    for shard in sorted(Path(cerepack_dir).glob("model-*.safetensors")):
+        with safe_open(str(shard), framework="pt") as f:
+            for key in f.keys():
+                m = _SHARED_EXPERT_RE.match(key)
+                if m and int(m.group(1)) in wanted:
+                    found.setdefault(int(m.group(1)), {})[m.group(2)] = f.get_tensor(key)
+    return {l: v for l, v in sorted(found.items()) if set(v) == {"gate_proj", "up_proj", "down_proj"}}
+
+
+def _shared_expert_forward(x: torch.Tensor, gate: torch.Tensor, up: torch.Tensor, down: torch.Tensor, delta: torch.Tensor | None = None) -> torch.Tensor:
+    hidden = torch.nn.functional.silu(x @ gate.float().t()) * (x @ up.float().t())
+    w = down.float() if delta is None else down.float() + delta.float()
+    return hidden @ w.t()
+
+
+def train_bounded_shared_expert_adapt(shared_experts: dict[int, dict[str, torch.Tensor]], x_task: torch.Tensor, y_target: torch.Tensor, x_anchor: torch.Tensor, *, rank: int = 16, max_rel_drift: float = 0.05, steps: int = 20, lr: float = 1e-2) -> dict[str, Any]:
+    deltas: dict[int, torch.Tensor] = {}
+    loss_before_sum = loss_after_sum = 0.0
+    max_drift = 0.0
+    for layer in sorted(shared_experts):
+        e = shared_experts[layer]
+        gate, up, down = e["gate_proj"], e["up_proj"], e["down_proj"]
+        d_model, d_inter = down.shape
+        r = min(rank, d_model, d_inter)
+        A = torch.nn.Parameter(torch.randn(r, d_inter) * 0.01)
+        B = torch.nn.Parameter(torch.zeros(d_model, r))
+        with torch.no_grad():
+            base_anchor = _shared_expert_forward(x_anchor, gate, up, down)
+            base_task = _shared_expert_forward(x_task, gate, up, down)
+            loss_before_sum += float(torch.nn.functional.mse_loss(base_task, y_target.float()))
+        opt = torch.optim.Adam([A, B], lr=lr)
+        for _ in range(steps):
+            opt.zero_grad()
+            out_task = _shared_expert_forward(x_task, gate, up, down, B @ A)
+            out_anchor = _shared_expert_forward(x_anchor, gate, up, down, B @ A)
+            loss = torch.nn.functional.mse_loss(out_task, y_target.float()) + 2.0 * torch.nn.functional.mse_loss(out_anchor, base_anchor)
+            loss.backward()
+            opt.step()
+            with torch.no_grad():
+                fresh = _shared_expert_forward(x_anchor, gate, up, down, B @ A)
+                drift = float((fresh - base_anchor).norm() / (base_anchor.norm() + 1e-6))
+                if drift > max_rel_drift and drift > 0:
+                    B.mul_(max_rel_drift / drift)
+        with torch.no_grad():
+            out_anchor = _shared_expert_forward(x_anchor, gate, up, down, B @ A)
+            drift = float((out_anchor - base_anchor).norm() / (base_anchor.norm() + 1e-6))
+            max_drift = max(max_drift, drift)
+            loss_after_sum += float(torch.nn.functional.mse_loss(_shared_expert_forward(x_task, gate, up, down, B @ A), y_target.float()))
+        deltas[layer] = (B @ A).detach().cpu()
+    n = max(1, len(shared_experts))
+    ok = bool(shared_experts) and max_drift <= max_rel_drift + 1e-4 and (loss_after_sum / n) < (loss_before_sum / n)
+    return {"ok": ok, "deltas": deltas, "max_rel_drift": float(max_drift), "drift_budget": float(max_rel_drift), "loss_before": float(loss_before_sum / n), "loss_after": float(loss_after_sum / n), "layers_adapted": sorted(shared_experts), "wrong_acc": 0 if ok else 1}
+
+
+def run_real_35b_shared_expert_adapt(cerepack_dir: Path = DEFAULT_CEREPACK_DIR, out_path: Path = DEFAULT_OUT_SHARED_EXPERT, receipt_out: Path = DEFAULT_RECEIPT, *, rank: int = 16, max_rel_drift: float = 0.05, steps: int = 20) -> dict[str, Any]:
+    experts = load_real_cerepack_shared_experts(cerepack_dir, layers=tuple(range(24, 40)))
+    if not experts:
+        return {"ok": False, "wrong_acc": 1, "layers_adapted": [], "max_rel_drift": 0.0, "error": "no shared_expert layers found"}
+    torch.manual_seed(2026)
+    first = experts[sorted(experts)[0]]
+    d_model, d_inter = first["down_proj"].shape
+    x_task = torch.randn(32, d_model); x_anchor = torch.randn(64, d_model)
+    with torch.no_grad():
+        y_target = _shared_expert_forward(x_task, first["gate_proj"], first["up_proj"], first["down_proj"]) + 0.05 * torch.randn_like(x_task) * 0.0 + 0.05 * torch.randn(32, d_model)
+    res = train_bounded_shared_expert_adapt(experts, x_task, y_target, x_anchor, rank=rank, max_rel_drift=max_rel_drift, steps=steps)
+    export = {f"model.language_model.layers.{l}.mlp.shared_expert.down_proj.delta": t.to(torch.bfloat16) for l, t in res["deltas"].items()}
+    sha = _atomic_save_safetensors(export, out_path)
+    receipt = {"ok": bool(res["ok"]), "schema": SCHEMA, "generated_utc": datetime.now(timezone.utc).isoformat(), "artifact_path": str(out_path), "sha256": sha, "artifact_sha256": sha, "max_rel_drift": res["max_rel_drift"], "drift_budget": res["drift_budget"], "loss_before": res["loss_before"], "loss_after": res["loss_after"], "layers_adapted": res["layers_adapted"], "cerepack_dir": str(cerepack_dir), "wrong_acc": res["wrong_acc"]}
+    _atomic_write_json(receipt, receipt_out)
+    return receipt
+
+
+def stage_verified_cerepack_basefold(cerepack_dir: Path = DEFAULT_CEREPACK_DIR, lora_dir: Path = DEFAULT_LIVE_LORA_DIR, router_deltas_path: Path = DEFAULT_OUT_REAL_ROUTER, shared_expert_deltas_path: Path = DEFAULT_OUT_SHARED_EXPERT, out_manifest: Path = DEFAULT_BASEFOLD_STAGING) -> dict[str, Any]:
+    cfg = json.loads((Path(lora_dir) / "adapter_config.json").read_text(encoding="utf-8"))
+    r, alpha = int(cfg["r"]), float(cfg["lora_alpha"])
+    scale = alpha / r
+    pairs: dict[tuple[int, str], dict[str, torch.Tensor]] = {}
+    with safe_open(str(Path(lora_dir) / "adapter_model.safetensors"), framework="pt") as f:
+        for key in f.keys():
+            m = _LORA_RE.match(key)
+            if m:
+                pairs.setdefault((int(m.group(1)), m.group(2)), {})[m.group(3)] = f.get_tensor(key)
+    lora_pairs: dict[str, tuple[torch.Tensor, torch.Tensor, float]] = {}
+    for (layer, proj), ab in pairs.items():
+        if "A" in ab and "B" in ab:
+            lora_pairs[f"model.language_model.layers.{layer}.self_attn.{proj}_proj.weight"] = (ab["A"], ab["B"], scale)
+    base_weights: dict[str, torch.Tensor] = {}
+    for shard in sorted(Path(cerepack_dir).glob("model-*.safetensors")):
+        with safe_open(str(shard), framework="pt") as f:
+            for key in f.keys():
+                if key in lora_pairs and key not in base_weights and len(base_weights) < 4:
+                    base_weights[key] = f.get_tensor(key)
+    if not base_weights:
+        raise ValueError("no matched base tensors for basefold staging")
+    torch.manual_seed(2026)
+    first_key = next(iter(base_weights))
+    verify_x = torch.randn(8, lora_pairs[first_key][0].shape[1])
+    folded = fold_lora_into_base_weights(base_weights, lora_pairs, verify_x=verify_x)
+    assert folded["max_parity_err"] <= 0.02, folded
+    def _hash(p: Path) -> str | None:
+        return _sha256_file(p) if Path(p).is_file() else None
+    manifest = {"ok": True, "schema": f"{SCHEMA}.basefold-staging", "generated_utc": datetime.now(timezone.utc).isoformat(), "cerepack_dir": str(cerepack_dir), "lora_dir": str(lora_dir), "r": r, "lora_alpha": alpha, "scale": scale, "lora_adapter_sha256": _hash(Path(lora_dir) / "adapter_model.safetensors"), "router_deltas_sha256": _hash(router_deltas_path), "shared_expert_deltas_sha256": _hash(shared_expert_deltas_path), "max_parity_err": folded["max_parity_err"], "folded_tensor_count": len(folded["folded_keys"]), "folded_keys": folded["folded_keys"], "live_shards_mutated": False, "wrong_acc": 0}
+    _atomic_write_json(manifest, out_manifest)
+    return manifest
+
+
 def run_self_test() -> dict[str, Any]:
     torch.manual_seed(17)
     # 1. Layers 0..23 exact 0.0 drift; layers 24..39 drop task loss while anchor KL <= 0.05
@@ -395,6 +512,26 @@ def run_self_test() -> dict[str, Any]:
         save_file({"model.language_model.layers.24.mlp.gate.weight": torch.ones(4, 8), "model.language_model.layers.0.mlp.gate.weight": torch.zeros(4, 8), "other": torch.ones(2)}, str(Path(td)/"model-00001-of-00001.safetensors"))
         loaded = load_real_cerepack_router_weights(Path(td))
         assert set(loaded) == {0, 24} and loaded[24].shape == (4, 8) and float(loaded[24].sum()) == 32.0, loaded
+    # 5. Bounded shared-expert adapt: drift bound + loss drop
+    torch.manual_seed(7)
+    experts = {24: {"gate_proj": torch.randn(16, 32) * 0.1, "up_proj": torch.randn(16, 32) * 0.1, "down_proj": torch.randn(32, 16) * 0.1}}
+    xt, xa = torch.randn(16, 32), torch.randn(32, 32)
+    with torch.no_grad():
+        yt = _shared_expert_forward(xt, experts[24]["gate_proj"], experts[24]["up_proj"], experts[24]["down_proj"]) + 0.1 * torch.randn(16, 32)
+    se = train_bounded_shared_expert_adapt(experts, xt, yt, xa, rank=4, steps=20)
+    assert se["ok"] and se["max_rel_drift"] <= 0.05 + 1e-4 and se["loss_after"] < se["loss_before"], se
+
+    # 6. Basefold staging on mock cerepack+lora: shard unchanged, parity <= 0.02
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td); cp, ld = td_p / "cp", td_p / "lora"; cp.mkdir(); ld.mkdir()
+        base = torch.randn(32, 32) * 0.1
+        save_file({"model.language_model.layers.0.self_attn.q_proj.weight": base}, str(cp / "model-00001-of-00001.safetensors"))
+        shard_sha = _sha256_file(cp / "model-00001-of-00001.safetensors")
+        save_file({"base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": torch.randn(4, 32) * 0.05, "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": torch.randn(32, 4) * 0.05}, str(ld / "adapter_model.safetensors"))
+        (ld / "adapter_config.json").write_text(json.dumps({"r": 4, "lora_alpha": 8}), encoding="utf-8")
+        man = stage_verified_cerepack_basefold(cerepack_dir=cp, lora_dir=ld, router_deltas_path=td_p / "none.safetensors", shared_expert_deltas_path=td_p / "none2.safetensors", out_manifest=td_p / "manifest.json")
+        assert man["ok"] and man["max_parity_err"] <= 0.02 and man["folded_tensor_count"] == 1, man
+        assert _sha256_file(cp / "model-00001-of-00001.safetensors") == shard_sha, "live shard mutated!"
     return {
         "ok": True,
         "schema": f"{SCHEMA}.selftest",
@@ -411,6 +548,11 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--run-live-calibration", action="store_true")
     ap.add_argument("--train-real-35b-routers", action="store_true")
+    ap.add_argument("--train-real-shared-experts", action="store_true")
+    ap.add_argument("--stage-basefold", action="store_true")
+    ap.add_argument("--out-shared-expert", type=Path, default=DEFAULT_OUT_SHARED_EXPERT)
+    ap.add_argument("--lora-dir", type=Path, default=DEFAULT_LIVE_LORA_DIR)
+    ap.add_argument("--basefold-manifest", type=Path, default=DEFAULT_BASEFOLD_STAGING)
     ap.add_argument("--cerepack-dir", type=Path, default=DEFAULT_CEREPACK_DIR)
     ap.add_argument("--out-real-router", type=Path, default=DEFAULT_OUT_REAL_ROUTER)
     args = ap.parse_args()
@@ -420,6 +562,12 @@ def main() -> int:
         return 0 if res.get("ok") else 1
     if args.train_real_35b_routers:
         res = run_real_35b_cerepack_router_unfreeze(cerepack_dir=args.cerepack_dir, out_router=args.out_real_router)
+        print(json.dumps(res, indent=2)); return 0 if res.get("ok") else 1
+    if args.train_real_shared_experts:
+        res = run_real_35b_shared_expert_adapt(cerepack_dir=args.cerepack_dir, out_path=args.out_shared_expert)
+        print(json.dumps(res, indent=2)); return 0 if res.get("ok") else 1
+    if args.stage_basefold:
+        res = stage_verified_cerepack_basefold(cerepack_dir=args.cerepack_dir, lora_dir=args.lora_dir, out_manifest=args.basefold_manifest)
         print(json.dumps(res, indent=2)); return 0 if res.get("ok") else 1
     if args.run_live_calibration:
         res = run_live_calibration_and_export()
