@@ -14,6 +14,7 @@ that verification FAILS on the buggy state and PASSES on the fixed state.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import subprocess
 import sys
@@ -36,9 +37,9 @@ DEFAULT_RECEIPT = Path("/var/lib/axon-forge/telemetry/GIT_HISTORY_RLVR_MINER_REC
 DEFAULT_MODEL = "qwen4-35b-a3b-loopgate-council-dpo-v1"
 
 FORBIDDEN_PATH_TOKENS = ("holdout-b", "holdout_b", "split-c", ".env", "secret", "credentials")
-BUG_KEYWORDS = ("fix", "bug", "regression", "error", "guard", "timeout")
-MAX_FILE_BYTES = 40_000
-MAX_FILES = 3
+BUG_KEYWORDS = ("fix", "bug", "regression", "error", "guard", "timeout", "patch", "leak", "parity", "deadline", "salvage", "grace", "fallback", "wiring")
+MAX_FILE_BYTES = 80_000
+MAX_FILES = 5
 
 
 def _utc_now() -> str:
@@ -74,6 +75,38 @@ def _blob(repo: Path, ref: str, rel: str) -> str | None:
 
 def _has_selftest(content: str) -> bool:
     return ("--self-test" in content) or ("import unittest" in content) or ("unittest.TestCase" in content) or ("assert " in content)
+
+
+def _extract_postcommit_selftest_wrapper(module_rel: str, after_src: str) -> str | None:
+    """Extract `def run_self_test` from a single-file commit and wrap it as a unittest script."""
+    try:
+        tree = ast.parse(after_src)
+    except SyntaxError:
+        return None
+    func_node = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "run_self_test":
+            func_node = node
+            break
+    if func_node is None or func_node.end_lineno is None:
+        return None
+    func_src = ast.get_source_segment(after_src, func_node)
+    if func_src is None:
+        lines = after_src.splitlines()
+        start = func_node.lineno - 1
+        end = func_node.end_lineno
+        func_src = "\n".join(lines[start:end])
+    tmp = f"{module_rel.replace('/', '_').replace('.', '_')}_mod"
+    return (
+        "import importlib.util, unittest, sys\n"
+        f"spec = importlib.util.spec_from_file_location('{tmp}', {module_rel!r})\n"
+        f"mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)\n"
+        f"exec(compile({func_src!r}, 'run_self_test', 'exec'), mod.__dict__)\n"
+        "class TestRegression(unittest.TestCase):\n"
+        "    def test_self_test_passes(self):\n"
+        "        mod.run_self_test()\n"
+        "if __name__ == '__main__': unittest.main()\n"
+    )
 
 
 def mine_bugfix_commits(repo: Path = DEFAULT_REPO, *, max_commits: int = 120, max_tasks: int = 6) -> list[dict[str, Any]]:
@@ -180,16 +213,66 @@ def build_verified_git_sandbox_task(
         subprocess.run(["git", "config", "user.name", "Axon RLVR"], cwd=str(repo_dir), capture_output=True)
 
         # Strict polarity gate 1: buggy pre-commit state MUST FAIL verification.
-        if _run_verify(repo_dir, verify, timeout_s=timeout_s):
-            return None
+        gate1_before_fail = not _run_verify(repo_dir, verify, timeout_s=timeout_s)
 
         # Apply post-commit fix files and assert strict polarity gate 2: fixed state MUST PASS.
         for rel, content in after.items():
             p = repo_dir / rel
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(content, encoding="utf-8")
-        if not _run_verify(repo_dir, verify, timeout_s=timeout_s):
+        gate2_after_pass = _run_verify(repo_dir, verify, timeout_s=timeout_s)
+
+        # If both gates already pass (single-file commit with regression assertion
+        # added inside the same file), try the postcommit selftest wrapper approach.
+        if gate1_before_fail and gate2_after_pass:
+            pass  # standard path: FAIL on before, PASS on after
+        elif len(before) == 1 and test_rel in after and test_rel in before and before[test_rel] != after[test_rel]:
+            # Single-file commit where test and impl are the same file:
+            # try extracting run_self_test from the post-commit version
+            wrapper = _extract_postcommit_selftest_wrapper(test_rel, after[test_rel])
+            if wrapper is not None:
+                # Rewrite: write before-state, then overlay test file with extracted wrapper
+                # Re-check gate 1: FAIL on before-state + wrapper test
+                for rel, content in before.items():
+                    p = repo_dir / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(content, encoding="utf-8")
+                tfile = repo_dir / "test_regression.py"
+                tfile.write_text(wrapper, encoding="utf-8")
+                if not _run_verify(repo_dir, [sys.executable, "-m", "unittest", "test_regression.py"], timeout_s=timeout_s):
+                    # FAIL on before -> check PASS on after
+                    for rel, content in after.items():
+                        p = repo_dir / rel
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        p.write_text(content, encoding="utf-8")
+                    if _run_verify(repo_dir, [sys.executable, "-m", "unittest", "test_regression.py"], timeout_s=timeout_s):
+                        fallback_files = dict(before)
+                        fallback_files["test_regression.py"] = wrapper
+                        fallback_verify = [sys.executable, "-m", "unittest", "test_regression.py"]
+                        hidden_test_code = (
+                            "import subprocess\n"
+                            f"cp = subprocess.run({fallback_verify!r}, capture_output=True, text=True, timeout=6)\n"
+                            "assert cp.returncode == 0, (cp.stdout + '\\n' + cp.stderr)[-800:]\n"
+                        )
+                        return {
+                            "task_id": cand["task_id"],
+                            "domain": "real_repo_coding",
+                            "prompt": (
+                                f"Fix the bug in {test_rel} so `test_regression.py` passes cleanly. "
+                                f"Commit context: {cand['subject'][:160]}"
+                            ),
+                            "files": fallback_files,
+                            "visible_test_file": "test_regression.py",
+                            "hidden_test_code": hidden_test_code,
+                            "commit_sha": cand["commit_sha"],
+                            "verify_cmd": fallback_verify,
+                        }
+            # fall through: return None if no valid wrapper
             return None
+        else:
+            # Standard path: require both polarity gates
+            if not (gate1_before_fail and gate2_after_pass):
+                return None
 
     # Ensure multiturn_git_sandbox_rlvr (`python3 -m unittest <visible_test_file>`)
     # executes the exact repo verification command even for `--self-test` scripts.
@@ -316,23 +399,25 @@ def run_self_test() -> dict[str, Any]:
         # Commit 1: buggy (self-test fails)
         mod.write_text(
             "def add(a, b):\n    return a - b  # BUG\n\n"
+            "def run_self_test():\n    assert add(2, 3) == 5, 'fail'\n\n"
             "if __name__ == '__main__':\n"
-            "    assert add(2, 3) == 5, 'fail'\n"
+            "    run_self_test()\n"
             "    print('self-test ok')\n",
             encoding="utf-8",
         )
         subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True, capture_output=True)
         subprocess.run(["git", "commit", "-q", "-m", "feat: add module"], cwd=str(repo), check=True, capture_output=True)
-        # Commit 2: fix (self-test passes)
+        # Commit 2: fix (self-test passes + new assertion inside run_self_test)
         mod.write_text(
             "def add(a, b):\n    return a + b\n\n"
+            "def run_self_test():\n    assert add(2, 3) == 5, 'fail'\n    assert add(4, 5) == 9, 'fail2'\n\n"
             "if __name__ == '__main__':\n"
-            "    assert add(2, 3) == 5, 'fail'\n"
+            "    run_self_test()\n"
             "    print('self-test ok')\n",
             encoding="utf-8",
         )
         subprocess.run(["git", "add", "-A"], cwd=str(repo), check=True, capture_output=True)
-        subprocess.run(["git", "commit", "-q", "-m", "fix: correct add regression"], cwd=str(repo), check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-q", "-m", "fix: correct add regression and add new assertion"], cwd=str(repo), check=True, capture_output=True)
 
         cands = mine_bugfix_commits(repo, max_commits=5, max_tasks=4)
         assert len(cands) == 1, f"expected 1 mined commit, got {len(cands)}"
@@ -345,6 +430,18 @@ def run_self_test() -> dict[str, Any]:
         already_passing = dict(cands[0])
         already_passing["files_before"] = dict(cands[0]["files_after"])
         assert build_verified_git_sandbox_task(repo, already_passing) is None, "already-passing commit must be rejected"
+
+        # Fallback path: Commit 1 passes its own (weak) run_self_test despite the bug;
+        # Commit 2 fixes it and adds a new assertion inside run_self_test.
+        before2 = {"buggy2.py": "def add(a, b):\n    return a - b\n\ndef run_self_test():\n    assert add(0, 0) == 0\n\nif __name__ == '__main__':\n    run_self_test()\n"}
+        after2 = {"buggy2.py": "def add(a, b):\n    return a + b\n\ndef run_self_test():\n    assert add(0, 0) == 0\n    assert add(2, 3) == 5\n\nif __name__ == '__main__':\n    run_self_test()\n"}
+        cand2 = {"task_id": "t-fallback", "commit_sha": "deadbeef", "subject": "fix add", "test_file": "buggy2.py", "verify_cmd": [sys.executable, "buggy2.py"], "files_before": before2, "files_after": after2}
+        task2 = build_verified_git_sandbox_task(repo, cand2)
+        assert task2 is not None, "post-commit self-test fallback must verify (FAIL before, PASS after)"
+        assert task2["visible_test_file"] == "test_regression.py"
+        assert task2["verify_cmd"] == [sys.executable, "-m", "unittest", "test_regression.py"]
+        assert "test_regression.py" in task2["files"]
+        assert build_verified_git_sandbox_task(repo, {**cand2, "files_before": dict(after2)}) is None, "fallback must reject already-passing before-state"
 
         def _mock_chat(_messages: list[dict[str, str]], rollout_idx: int, turn: int) -> str:
             if rollout_idx == 0:
