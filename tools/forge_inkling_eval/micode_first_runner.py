@@ -1620,7 +1620,14 @@ def _build_target_anchor_context(repo: Path, context_files: Sequence[str], promp
     if not lines:
         return ""
     block = "[TARGET_ANCHORS]\n" + "\n".join(lines)
+    block += "\nUse these exact line anchors directly with targeted line-range reads and make your first edit_file/write_file call within 2 tool turns."
     return block[:max_chars]
+
+
+def should_grant_verify_repair_grace(attempt: int, elapsed_s: float, budget_s: float, last_diff: str, last_error: str, already_granted: bool) -> int:
+    if not already_granted and attempt == 2 and elapsed_s >= budget_s and bool((last_diff or "").strip()) and "verify failed" in (last_error or "").lower():
+        return 90
+    return 0
 
 
 def _build_symbol_context(
@@ -2780,16 +2787,19 @@ def run_parallel_test_time_search(
             try:
                 variant_prompt = prompt + strategy_suffixes[idx % len(strategy_suffixes)]
                 rc, _out, _err = invoker_fn(variant_prompt, ws, max(10, int(timeout_s)))
-                if rc != 0:
-                    return ""
-                return differ(ws, target_files)[:MAX_DIFF_CHARS]
+                # Salvage valid on-disk diffs even on rc!=0 (timeout/stall after partial edits).
+                d = differ(ws, target_files)[:MAX_DIFF_CHARS]
+                return d if d and d.strip() else ""
             except Exception:
                 return ""
             finally:
                 _PARALLEL_LANE_TLS.lane_url = prev_lane
                 _cleanup_isolated_workspace(repo, ws, is_wt)
 
-        with ThreadPoolExecutor(max_workers=min(k_clamped, 4)) as pool:
+        _max_workers = min(k_clamped, 4)
+        if invoker_fn is not None and dual_gpu_lanes:
+            _max_workers = min(k_clamped, max(2, len({l["lane_url"] for l in dual_gpu_lanes})))
+        with ThreadPoolExecutor(max_workers=_max_workers) as pool:
             futs = {pool.submit(_gen_one, i): i for i in range(k_clamped)}
             indexed_out: dict[int, str] = {}
             for fut in as_completed(futs):
@@ -3223,6 +3233,7 @@ def run_micode_first(
     failfast_saved_s = round(max(0.0, timeout_s - effective_timeout_s), 1)
 
     review_grace_applied = False
+    verify_repair_grace_applied = False
     review_grace_added_s = 0
     merkle_cone: dict[str, Any] | None = None
     merkle_prefilter_ran = False
@@ -3414,6 +3425,10 @@ def run_micode_first(
             attempts_used = attempt
             elapsed = time.monotonic() - t0
             remaining = max(1, int(effective_timeout_s - elapsed))
+            if grace_s := should_grant_verify_repair_grace(attempt, elapsed, effective_timeout_s, last_diff, last_error, verify_repair_grace_applied):
+                effective_timeout_s += grace_s
+                remaining = max(1, int(effective_timeout_s - elapsed))
+                verify_repair_grace_applied = True
             if elapsed >= effective_timeout_s and attempt > 1:
                 last_error = f"total time budget {effective_timeout_s}s exhausted before attempt {attempt}"
                 _record_attempt_error()
@@ -6142,6 +6157,20 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             self.assertEqual(receipts[0]["causal_ab"]["holdout_rate"], 0.5)
             self.assertEqual(receipts[0]["causal_ab"]["tkg_arm"], "control_holdout")
 
+
+    def test_verify_repair_grace_and_anchor_nudge_and_salvage(self) -> None:
+        self.assertEqual(should_grant_verify_repair_grace(2, 100.0, 100.0, "diff", "Verify Failed", False), 90)
+        self.assertEqual(should_grant_verify_repair_grace(2, 100.0, 100.0, "diff", "verify failed", True), 0)
+        self.assertEqual(should_grant_verify_repair_grace(2, 100.0, 100.0, "  ", "verify failed", False), 0)
+        self.assertEqual(should_grant_verify_repair_grace(1, 100.0, 100.0, "diff", "verify failed", False), 0)
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"; repo.mkdir()
+            (repo / "mod.py").write_text("def target_fn(x):\n    return x\n", encoding="utf-8")
+            ctx = _build_target_anchor_context(repo, ["mod.py"], "fix target_fn")
+            self.assertIn("within 2 tool turns", ctx)
+            res = run_parallel_test_time_search(prompt="fix", repo=repo, verify_cmd="true", target_files=["mod.py"], task_class="surgical_edit", k_candidates=2, top_m=1, timeout_s=10, invoker_fn=lambda p, ws, to: (124, "", "timeout"), diff_fn=lambda ws, files: "diff --git a/mod.py b/mod.py\n+def target_fn(x):\n+    return x+1\n", verify_fn=lambda vc, ws: (True, "ok"), apply_winner_to_repo=False)
+            self.assertGreaterEqual(res["k_generated"], 1)
+            self.assertNotEqual(res.get("last_error"), "parallel search generated 0 candidates")
 
     def test_strategy_ab_holdout_gating(self) -> None:
         """Deterministic strategy A/B arms gate verify retry budget via _append_micode_rsi_flags."""
