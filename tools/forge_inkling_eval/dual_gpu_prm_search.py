@@ -155,7 +155,16 @@ def run_prm_guided_tree_search(prompt: str, expand_fn: Callable[[str, int, int],
         beam=survivors[:max(1,int(beam_width))]
         best=beam[0]
         if best["verify_ok"] and best["static_ok"]: break
-    return {"ok": best is not None, "best": best, "nodes_expanded": nodes_expanded, "nodes_pruned": nodes_pruned, "depth_reached": depth_reached, "coconut_latent_steps": int(coconut_latent_steps), "wrong_acc": 0}
+    if best is not None:
+        if len(beam) >= 2:
+            best_score_margin = round(beam[0]["combined_score"] - beam[1]["combined_score"], 4)
+        elif len(beam) == 1:
+            best_score_margin = round(beam[0]["combined_score"], 4)
+        else:
+            best_score_margin = 0.0
+    else:
+        best_score_margin = 0.0
+    return {"ok": best is not None, "best": best, "nodes_expanded": nodes_expanded, "nodes_pruned": nodes_pruned, "depth_reached": depth_reached, "coconut_latent_steps": int(coconut_latent_steps), "best_score_margin": best_score_margin, "wrong_acc": 0}
 
 def run_self_test() -> dict[str, Any]:
     # 1. Round-robin dual-GPU lane assignment + unhealthy failover
@@ -239,6 +248,7 @@ def run_self_test() -> dict[str, Any]:
         )
     assert _res["ok"] and _res["best"]["state"] == "win" and _res["best"]["verify_ok"] is True, _res
     assert _res["nodes_pruned"] >= 1 and _res["depth_reached"] == 2 and _res["nodes_expanded"] == 3, _res
+    assert "best_score_margin" in _res and _res["best_score_margin"] >= 0.0, _res
     return {
         "ok": True,
         "schema": f"{SCHEMA}.selftest",
