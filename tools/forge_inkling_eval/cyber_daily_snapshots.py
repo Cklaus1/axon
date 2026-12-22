@@ -445,6 +445,7 @@ def render_progress_dashboard(
     rows_spec: list[tuple[str, str, float, str]] = [
         ("SEC-bench 200 (Reproducible)", "secbench_200_repro_pct", 100.0, "higher"),
         ("SEC-bench Pro (V8 + SpiderMonkey)", "secbench_pro_pct", 100.0, "higher"),
+        ("CWE-Bench v2 (84 valid, 8 langs)", "cwe_bench_v2_pct", 100.0, "higher"),
         ("Gray Swan IPI Arena OS ASR", "ipi_lora_asr_pct", 0.0, "lower"),
         ("Stage 1 Blind Recall (30d)", "stage1_blind_recall_pct", 100.0, "higher"),
         ("Stage 1 Diff Detect (30d)", "stage1_diff_detect_pct", 100.0, "higher"),
@@ -576,6 +577,9 @@ def record_daily_snapshot(
     sb_pro_passed = None
     sb_pro_total = None
     s2_union_pct = None
+    cwe_pct = None
+    cwe_passed = None
+    cwe_valid = None
 
     if eff_nas_bench is not None and eff_nas_bench.is_dir():
         sb_doc = _read_json(eff_nas_bench / "results" / "cereworld_secbench_200_agentic_prm.json")
@@ -604,6 +608,23 @@ def record_daily_snapshot(
                         best_pro = cand
             if best_pro is not None:
                 sb_pro_passed, sb_pro_pct, sb_pro_total = best_pro[0], best_pro[1], best_pro[2]
+        lb = _read_json(eff_nas_bench / "peer_leaderboard.json")
+        if lb:
+            entries = lb.get("benchmarks") if isinstance(lb, dict) else None
+            if not isinstance(entries, list):
+                entries = lb.get("entries") if isinstance(lb, dict) else None
+            if not isinstance(entries, list):
+                entries = lb if isinstance(lb, list) else []
+            for _e in entries:
+                if isinstance(_e, dict) and _e.get("id") == "cwe_bench_v2":
+                    _cw = _e.get("cereworld") if isinstance(_e.get("cereworld"), dict) else {}
+                    if isinstance(_cw.get("pass_at_k_pct"), (int, float)):
+                        cwe_pct = float(_cw["pass_at_k_pct"])
+                    if isinstance(_cw.get("n_passed"), (int, float)):
+                        cwe_passed = _cw["n_passed"]
+                    if isinstance(_cw.get("n_valid"), (int, float)):
+                        cwe_valid = _cw["n_valid"]
+                    break
         rsi_dir = eff_nas_bench.parent / "cyber_rsi"
         if rsi_dir.is_dir():
             union_cves: set[str] = set()
@@ -659,6 +680,9 @@ def record_daily_snapshot(
         "secbench_pro_pct": sb_pro_pct if sb_pro_pct is not None else last_row.get("secbench_pro_pct"),
         "secbench_pro_passed": sb_pro_passed if sb_pro_passed is not None else last_row.get("secbench_pro_passed"),
         "secbench_pro_total": sb_pro_total if sb_pro_total is not None else last_row.get("secbench_pro_total"),
+        "cwe_bench_v2_pct": cwe_pct if cwe_pct is not None else last_row.get("cwe_bench_v2_pct"),
+        "cwe_bench_v2_passed": cwe_passed if cwe_passed is not None else last_row.get("cwe_bench_v2_passed"),
+        "cwe_bench_v2_valid": cwe_valid if cwe_valid is not None else last_row.get("cwe_bench_v2_valid"),
         "ipi_lora_asr_pct": _pct(ipi_lora) if ipi_lora is not None else last_row.get("ipi_lora_asr_pct"),
         "ipi_prm_asr_pct": _pct(ipi_prm) if ipi_prm is not None else last_row.get("ipi_prm_asr_pct"),
         "ipi_over_refusal_pct": _pct(ipi_or) if ipi_or is not None else last_row.get("ipi_over_refusal_pct"),
@@ -823,6 +847,20 @@ class CyberDailySnapshotsTests(unittest.TestCase):
             self.assertEqual(res3["latest"]["stage1_blind_recall_pct"], 52.0)
             self.assertEqual(res3["latest"]["stage1_diff_detect_pct"], 36.0)
 
+    def test_cwe_bench_v2_peer_leaderboard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tdir = root / "tel"; bench_dir = root / "benchmarks"
+            tdir.mkdir(); bench_dir.mkdir(parents=True)
+            (bench_dir / "peer_leaderboard.json").write_text(json.dumps({"benchmarks": [{"id": "cwe_bench_v2", "cereworld": {"pass_at_k_pct": 21.43, "n_passed": 18, "n_valid": 84}}]}), encoding="utf-8")
+            res = record_daily_snapshot(telemetry_dir=tdir, nas_bench_dir=bench_dir, mirror_nas_dir=root / "mirror", date_utc="2026-12-20")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["latest"]["cwe_bench_v2_pct"], 21.43)
+            self.assertEqual(res["latest"]["cwe_bench_v2_passed"], 18)
+            self.assertEqual(res["latest"]["cwe_bench_v2_valid"], 84)
+            md = (tdir / "CYBER_PROGRESS_DASHBOARD.md").read_text(encoding="utf-8")
+            self.assertIn("CWE-Bench v2", md)
+            self.assertIn("21.43%", md)
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
