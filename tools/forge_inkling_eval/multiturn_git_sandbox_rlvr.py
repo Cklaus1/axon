@@ -37,7 +37,7 @@ from typing import Any, Callable
 
 SCHEMA = "axon.multiturn_git_sandbox_rlvr/1"
 DEFAULT_URL = "http://127.0.0.1:18309/v1/chat/completions"
-DEFAULT_MODEL = "Qwen4-35B-A3B"
+DEFAULT_MODEL = "qwen4-35b-a3b-loopgate-council-dpo-v1"
 DEFAULT_OUT_JSONL = Path("/var/lib/axon-forge/trainloop-intake/multiturn_git_sandbox_grpo.jsonl")
 DEFAULT_RECEIPT = Path("/var/lib/axon-forge/telemetry/MULTITURN_SANDBOX_RLVR_RECEIPT.json")
 FORBIDDEN_ENDPOINTS: tuple[str, ...] = (":18307", ":18308", "cere-t4", "prod-t4", "gpu1")
@@ -645,6 +645,7 @@ def compute_rollout_diversity_metrics(rollouts: list[dict[str, Any]]) -> dict[st
         from collections import Counter
         entropy=-sum((c/n)*math.log2(c/n) for c in Counter(sigs).values())/math.log2(n)
     else: entropy=0.0
+    entropy = 0.0 if abs(entropy) < 1e-12 else round(float(entropy), 6)
     return {"n_rollouts":n,"pass_rate":pass_rate,"pass_at_k":1.0 if passed else 0.0,"unique_diff_ratio":len(uniq)/max(1,n),"shannon_entropy":float(entropy),"entropy_collapse":bool(n>=2 and len(uniq)/max(1,n)<0.25 and pass_rate<1.0)}
 
 def compute_grpo_dapo_pairs(task: dict[str, Any], rollouts: list[dict[str, Any]]) -> dict[str, Any]:
@@ -883,6 +884,7 @@ def run_self_test() -> dict[str, Any]:
     assert _c["entropy_collapse"] is True, _c
     _d=compute_rollout_diversity_metrics([{"git_diff":"a","passed":True,"wrong_accepted":False},{"git_diff":"b","passed":False,"wrong_accepted":False}])
     assert _d["entropy_collapse"] is False, _d
+    assert str(compute_rollout_diversity_metrics([{"git_diff":"x","passed":True,"wrong_accepted":False}]*2)["shannon_entropy"]) != "-0.0"
     return {
         "ok": True,
         "schema": f"{SCHEMA}.selftest",
