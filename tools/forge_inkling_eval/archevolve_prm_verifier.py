@@ -13,9 +13,11 @@ baseline paths) to augment/replace the uncalibrated `axon-small-reviewer` (`AUC 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
+from collections import OrderedDict
 import tempfile
 import threading
 from datetime import datetime, timezone
@@ -183,11 +185,75 @@ def _load_l39_hidden_critic(checkpoint_path: Path = DEFAULT_L39_CRITIC_PT) -> tu
     return result
 
 
+_LIVE_L39_LOCK = threading.Lock()
+_LIVE_L39_CACHE: "OrderedDict[str, list[list[float]]]" = OrderedDict()
+_LIVE_L39_MODEL: Any = None
+_LIVE_L39_TOK: Any = None
+_LIVE_L39_PACK_BATCH: Any = None
+_LIVE_L39_DEVICE: str | None = None
+
+
+def extract_live_l39_hidden(prompt: str, response: str, *, device: str = 'cuda:0', max_len: int = 256, min_free_vram_gb: float = 16.0) -> list[list[float]] | None:
+    """Lazily extract 4-chunk mean-pooled [4, 2048] L39 hidden vector. Fail-soft -> None."""
+    global _LIVE_L39_MODEL, _LIVE_L39_TOK, _LIVE_L39_PACK_BATCH, _LIVE_L39_DEVICE
+    try:
+        key = hashlib.sha256((prompt + '\0' + response).encode('utf-8')).hexdigest()
+        with _LIVE_L39_LOCK:
+            cached = _LIVE_L39_CACHE.get(key)
+            if cached is not None:
+                _LIVE_L39_CACHE.move_to_end(key)
+                return cached
+        with _LIVE_L39_LOCK:
+            if _LIVE_L39_MODEL is None or _LIVE_L39_DEVICE != device:
+                if device.startswith('cuda'):
+                    if not torch.cuda.is_available():
+                        return None
+                    idx = int(device.split(':')[1]) if ':' in device else 0
+                    free, _total = torch.cuda.mem_get_info(idx)
+                    if free < min_free_vram_gb * (1024 ** 3):
+                        return None
+                import sys as _sys
+                omni_dir = str(Path(__file__).resolve().parents[1] / 'omniworld')
+                if omni_dir not in _sys.path:
+                    _sys.path.insert(0, omni_dir)
+                from qwen4_35b_qlora_sft_grpo_trainer import CEREPACK_DIR, Qwen4BackboneQLoRA, Qwen4Geom, Qwen4Tokenizer, _pack_batch
+                geom = Qwen4Geom(lora_rank=8, lora_alpha=16.0)
+                _LIVE_L39_TOK = Qwen4Tokenizer(CEREPACK_DIR / "tokenizer.json", vocab_size=geom.vocab_size)
+                _LIVE_L39_MODEL = Qwen4BackboneQLoRA(geom, cerepack_dir=CEREPACK_DIR, device=device)
+                _LIVE_L39_MODEL.eval()
+                try:
+                    _LIVE_L39_MODEL.lm_head = None  # forward_hidden never uses lm_head; save ~1 GiB
+                    if device.startswith('cuda'):
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                _LIVE_L39_PACK_BATCH = _pack_batch
+                _LIVE_L39_DEVICE = device
+            tok, model, pack_batch = _LIVE_L39_TOK, _LIVE_L39_MODEL, _LIVE_L39_PACK_BATCH
+            with torch.no_grad():
+                batch, plens = pack_batch(tok, [{"prompt": prompt, "response": response}], max_len=max_len, device=torch.device(device))
+                h = model.forward_hidden(batch)[0].detach().cpu().float()
+                comp = h[max(0, plens[0]):] if plens else h
+                if comp.numel() == 0:
+                    comp = h
+                chunks = torch.tensor_split(comp, 4)
+                pooled = torch.stack([c.mean(dim=0) if len(c) else comp.mean(dim=0) for c in chunks])
+                result = pooled.tolist()
+            _LIVE_L39_CACHE[key] = result
+            while len(_LIVE_L39_CACHE) > 64:
+                _LIVE_L39_CACHE.popitem(last=False)
+            return result
+    except Exception:
+        return None
+
+
 def score_with_l39_hidden_critic(
     prompt: str,
     response: str,
     *,
     hidden_vec: list[float] | None = None,
+    extract_live: bool = False,
+    device: str = 'cuda:0',
     checkpoint_path: Path = DEFAULT_L39_CRITIC_PT,
 ) -> dict[str, Any]:
     """Score a (prompt, response) trajectory with the calibrated L39 hidden-state critic.
@@ -205,6 +271,13 @@ def score_with_l39_hidden_critic(
     m = torch.tensor([feats] * t_steps, dtype=torch.float32).unsqueeze(0)  # [1, 4, FEATURE_DIM]
     h: torch.Tensor | None = None
     hidden_source = "meta_only_fallback"
+    if hidden_vec is None and (extract_live or os.environ.get('AXON_L39_LIVE_HIDDEN_EXTRACT', '').strip() == '1'):
+        try:
+            extracted = extract_live_l39_hidden(prompt, response, device=device)
+        except Exception:
+            extracted = None
+        if extracted is not None:
+            hidden_vec = extracted  # type: ignore[assignment]
     if hidden_vec is not None and len(hidden_vec) == d_hidden:
         # 1-D hidden vector [d_hidden] -> broadcast to [1, t_steps, d_hidden]
         h = torch.tensor(hidden_vec, dtype=torch.float32).reshape(1, 1, d_hidden).expand(1, t_steps, d_hidden).contiguous()
@@ -732,6 +805,17 @@ def run_self_test() -> dict[str, Any]:
         assert 0.0 <= fallback_res["prob"] <= 1.0, fallback_res
         missing_res = score_with_l39_hidden_critic("sum a to b", "def f(a, b): return a + b", checkpoint_path=Path(td) / "nope_l39.pt")
         assert missing_res["available"] is False and missing_res["prob"] == 0.5 and missing_res["hidden_source"] == "unavailable", missing_res
+        # extract_live=True triggers live hidden when hidden_vec is None; None -> meta_only_fallback
+        _orig_extract = extract_live_l39_hidden
+        try:
+            globals()['extract_live_l39_hidden'] = lambda *a, **k: [[1.0] * 32] * 4  # type: ignore[assignment]
+            live2 = score_with_l39_hidden_critic("sum a to b", "def f(a, b): return a + b", hidden_vec=None, extract_live=True, checkpoint_path=l39_ckpt)
+            assert live2["available"] is True and live2["hidden_source"] == "live_l39_hidden", live2
+            globals()['extract_live_l39_hidden'] = lambda *a, **k: None  # type: ignore[assignment]
+            fb2 = score_with_l39_hidden_critic("sum a to b", "def f(a, b): return a + b", hidden_vec=None, extract_live=True, checkpoint_path=l39_ckpt)
+            assert fb2["available"] is True and fb2["hidden_source"] == "meta_only_fallback", fb2
+        finally:
+            globals()['extract_live_l39_hidden'] = _orig_extract
         _L39_CACHE.clear()  # avoid cross-test cache bleed from other invocations
     return {"ok": True, "schema": f"{SCHEMA}.selftest", "causal_leak": leak, "val_auc": rep["val_auc"], "val_ece": rep["val_ece"], "wrong_acc": 0, "good": good, "bad": bad, "features_dim": len(feats), "l39_causality_ok": True, "l39_critic_ok": True, "gate_promoted": res2.get("promoted"), "in_dim": rep.get("in_dim")}
 

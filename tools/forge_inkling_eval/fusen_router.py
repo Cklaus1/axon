@@ -6697,7 +6697,7 @@ class FusenRouterEngine:
                     if not isinstance(_l39_raw, list):
                         _l39_raw = msg.get("l39_hidden") if isinstance(msg, dict) else None
                     l39_vec = _l39_raw if isinstance(_l39_raw, list) else None
-                    l39_res = score_with_l39_hidden_critic(prompt, py_code, hidden_vec=l39_vec)
+                    l39_res = score_with_l39_hidden_critic(prompt, py_code, hidden_vec=l39_vec, extract_live=True)
                     if l39_res.get("available") and l39_res.get("hidden_source") == "live_l39_hidden":
                         eff_prm = min(prm_prob, float(l39_res.get("prob", prm_prob)))
                 except Exception:
@@ -11102,7 +11102,7 @@ def make_handler(engine: FusenRouterEngine):
                     _st["safe_archevolve_multipliers"] = {"available": False, "ok": False}
                 try:
                     from archevolve_prm_verifier import score_with_l39_hidden_critic
-                    _st["l39_hidden_critic"] = score_with_l39_hidden_critic("status", "def ok(): return 1")
+                    _st["l39_hidden_critic"] = score_with_l39_hidden_critic("status", "def ok(): return 1", extract_live=True)
                 except Exception:
                     _st["l39_hidden_critic"] = {"available": False, "ok": False}
                 self._send(200, "application/json", json.dumps(_st).encode("utf-8"))
