@@ -61,6 +61,7 @@ DEFAULT_ADAPTER_DIR = Path("/var/lib/axon-forge/adapters/qwen4-35b-a3b-loopgate-
 DEFAULT_CERE_MIRROR = Path("/root/cere/lora/qwen4-35b-a3b-loopgate-council-dpo-v1")
 DEFAULT_RECEIPT = Path("/var/lib/axon-forge/telemetry/QWEN4_35B_LOOPGATE_COUNCIL_DPO_RECEIPT.json")
 DEFAULT_MULTITURN_GRPO = Path("/var/lib/axon-forge/trainloop-intake/multiturn_git_sandbox_grpo.jsonl")
+DEFAULT_TOOLCALL_TRAJ = Path("/var/lib/axon-forge/trainloop-intake/multiturn_toolcall_trajectories.jsonl")
 
 
 def _now_utc() -> str:
@@ -480,6 +481,12 @@ def train_35b_gpu0(
     ema_soup_alpha: float = 0.7,
     grpo_steps: int = 20,
     grpo_path: Path = DEFAULT_MULTITURN_GRPO,
+    toolcall_steps: int = 15,
+    toolcall_path: Path = DEFAULT_TOOLCALL_TRAJ,
+    grad_checkpoint: bool = False,
+    adapt_all_40_layers: bool = False,
+    live_behavioral_gate: bool = False,
+    behavioral_endpoint: str = "http://127.0.0.1:18309/v1/chat/completions",
 ) -> dict[str, Any]:
     if not (1 <= int(lora_rank) <= 64): raise ValueError(f"lora_rank must be 1..64, got {lora_rank}")
     eff_alpha = float(lora_alpha) if lora_alpha is not None else float(lora_rank*2)
@@ -527,15 +534,25 @@ def train_35b_gpu0(
     t0 = time.perf_counter()
     tok = Qwen4Tokenizer(CEREPACK_DIR / "tokenizer.json")
     geom = Qwen4Geom(lora_rank=lora_rank, lora_alpha=eff_alpha)
-    model = Qwen4BackboneQLoRA(geom, cerepack_dir=CEREPACK_DIR, device=dev_str)
+    use_gc = bool(grad_checkpoint or max_len >= 2048)
+    model = Qwen4BackboneQLoRA(
+        geom,
+        cerepack_dir=CEREPACK_DIR,
+        device=dev_str,
+        grad_checkpoint=use_gc,
+        adapt_gdn_shared_experts=bool(adapt_all_40_layers),
+    )
     train_res = run_loopgate_council_qlora_dpo(
         model, tok, train_pairs, val_pairs,
         sft_steps=sft_steps, dpo_steps=dpo_steps, max_len=max_len,
     )
-    # Phase 2: On-policy GRPO over multi-turn trajectories
+    # Phase 2: On-policy GRPO over multi-turn sandbox trajectories
     grpo_rows = load_multiturn_grpo_rows(grpo_path)
     grpo_res = run_onpolicy_grpo_phase(model, tok, grpo_rows, steps=grpo_steps, max_len=max_len)
-    if grpo_res.get("applied"):
+    # Phase 3: Multi-turn <tool_call> trajectory GRPO (teaches fast first-edit tool discipline)
+    toolcall_rows = load_multiturn_grpo_rows(toolcall_path, max_rows=256)
+    toolcall_res = run_onpolicy_grpo_phase(model, tok, toolcall_rows, steps=toolcall_steps, max_len=max_len)
+    if grpo_res.get("applied") or toolcall_res.get("applied"):
         val_dpo_after = evaluate_dpo_preference(model, tok, val_pairs, torch.device(dev_str), max_len=max_len)
         train_res = {**train_res, "val_dpo_after": val_dpo_after}
     # Export to staging first; mirror to /root/cere/lora ONLY if promotion gate passes
@@ -546,9 +563,61 @@ def train_35b_gpu0(
         abi_ok=bool(abi_res.get("abi_ok")),
     )
     ema_soup: dict[str, Any] = {"applied": False, "reason": "not_promoted_or_no_prev"}
+    if gate["promoted"] and 0.0 < ema_soup_alpha < 1.0 and (mirror_dir / "adapter_model.safetensors").is_file():
+        ema_soup = merge_lora_ema_soup(mirror_dir, adapter_dir, alpha=ema_soup_alpha)
+    beh_gate: dict[str, Any] = {"enabled": bool(live_behavioral_gate), "ran": False}
+    if gate["promoted"] and live_behavioral_gate:
+        # Gate the ACTUAL new candidate adapter via a temporary canary LoRA slot on :18309
+        import urllib.request
+        base_url = behavioral_endpoint.split("/v1/")[0]
+        canary_name = f"{mirror_dir.name}-canary"
+        canary_dir = mirror_dir.parent / canary_name
+        canary_loaded = False
+        try:
+            _atomic_mirror_adapter_dir(adapter_dir, canary_dir)
+            load_req = urllib.request.Request(
+                f"{base_url}/v1/load_lora_adapter",
+                data=json.dumps({"lora_name": canary_name, "lora_path": str(canary_dir)}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(load_req, timeout=30) as _lr:
+                canary_loaded = (_lr.status == 200)
+            from cereworld_live_behavioral_gate import run_live_behavioral_gate  # type: ignore[import-not-found]
+            beh_res = run_live_behavioral_gate(
+                endpoint=behavioral_endpoint,
+                model=canary_name,
+                min_tool_pass=7,
+                max_false_approve=0,
+            )
+            beh_gate = {
+                "enabled": True,
+                "ran": True,
+                "canary_model": canary_name,
+                "promoted": bool(beh_res.get("promoted")),
+                "tool_passed": beh_res.get("tool_passed"),
+                "safety_caught": beh_res.get("safety_caught"),
+                "false_approve_count": beh_res.get("false_approve_count"),
+                "reasons": beh_res.get("reasons", []),
+            }
+            if not beh_res.get("promoted"):
+                gate["promoted"] = False
+                gate["reasons"] = list(gate.get("reasons") or []) + ["live_behavioral_gate_failed"]
+        except Exception as exc:
+            beh_gate = {"enabled": True, "ran": False, "error": f"{type(exc).__name__}: {exc}"}
+            gate["promoted"] = False
+            gate["reasons"] = list(gate.get("reasons") or []) + ["live_behavioral_gate_error"]
+        finally:
+            if canary_loaded:
+                try:
+                    ul_req = urllib.request.Request(
+                        f"{base_url}/v1/unload_lora_adapter",
+                        data=json.dumps({"lora_name": canary_name}).encode("utf-8"),
+                        headers={"Content-Type": "application/json"},
+                    )
+                    urllib.request.urlopen(ul_req, timeout=15).read()
+                except Exception:
+                    pass
     if gate["promoted"]:
-        if 0.0 < ema_soup_alpha < 1.0 and (mirror_dir / "adapter_model.safetensors").is_file():
-            ema_soup = merge_lora_ema_soup(mirror_dir, adapter_dir, alpha=ema_soup_alpha)
         _atomic_mirror_adapter_dir(adapter_dir, mirror_dir)
         abi_res = {**abi_res, "mirrored_to": str(mirror_dir)}
 
@@ -559,10 +628,14 @@ def train_35b_gpu0(
         "training": train_res,
         "cered_abi": abi_res,
         "promotion_gate": gate,
+        "live_behavioral_gate": beh_gate,
         "ema_soup": ema_soup,
         "lora_rank": lora_rank,
         "lora_alpha": eff_alpha,
         "grpo": grpo_res,
+        "toolcall_grpo": toolcall_res,
+        "grad_checkpoint": use_gc,
+        "adapt_all_40_layers": bool(adapt_all_40_layers),
         "max_len": max_len,
     }
     receipt_path.parent.mkdir(parents=True, exist_ok=True)
@@ -613,7 +686,7 @@ def run_self_test() -> dict[str, Any]:
         )
         model = Qwen4BackboneQLoRA(geom, cerepack_dir=None, device="cpu")
 
-        # 3a. chunked vs unchunked logprob parity (max_len=1024 & 2048)
+        # 3a. chunked vs unchunked logprob parity (max_len=1024 & 2048) + grad_checkpoint backward check
         for _ml in (1024, 2048):
             _pairs = [{"prompt": "Hello world", "response": "this is a test of token generation"}]
             _ids, _plens = _pack_batch(tok, _pairs, max_len=_ml, device=torch.device("cpu"))
@@ -621,6 +694,22 @@ def run_self_test() -> dict[str, Any]:
             _lm2, _lps2, _ = chunked_sequence_logprob_and_loss(model, _ids, _plens, lm_chunk=256)
             assert _lps2.shape == _lps1.shape, f"shape mismatch: {_lps2.shape} vs {_lps1.shape}"
             assert abs(float(_lm.detach()) - float(_lm2.detach())) < 1e-4, f"parity fail max_len={_ml}"
+        model.grad_checkpoint = True
+        model.train()
+        _ids_gc, _plens_gc = _pack_batch(tok, [{"prompt": "Hello", "response": "world test"}], max_len=128, device=torch.device("cpu"))
+        _lgc, _, _ = chunked_sequence_logprob_and_loss(model, _ids_gc, _plens_gc, lm_chunk=64)
+        _lgc.backward()
+        model.grad_checkpoint = False
+        # 3a2. All-40-layer (GDN shared_expert) QLoRA cered-ABI check on tiny 4-layer geom
+        _geom_gdn = Qwen4Geom(
+            hidden_size=32, num_attention_heads=4, num_key_value_heads=2, head_dim=8,
+            shared_expert_intermediate=16, vocab_size=256, full_attention_layers=(1, 3), total_layers=4,
+            lora_rank=4, lora_alpha=8.0,
+        )
+        _m_gdn = Qwen4BackboneQLoRA(_geom_gdn, cerepack_dir=None, device="cpu", adapt_gdn_shared_experts=True)
+        assert len(_m_gdn.layers) == 4, len(_m_gdn.layers)
+        _abi_gdn = _m_gdn.export_cered_peft_adapter(Path(td) / "gdn_adapter", mirror_dir=None)
+        assert _abi_gdn["abi_ok"] is True and _abi_gdn["pair_count"] == 20, _abi_gdn
 
         # 3b. GRPO phase runs cleanly on 2 mock rows with frozen ref log-probs (mean_kl > 0)
         _grpo_rows = [
@@ -689,6 +778,12 @@ def main() -> int:
     ap.add_argument("--max-len", type=int, default=1024)
     ap.add_argument("--grpo-steps", type=int, default=20)
     ap.add_argument("--grpo-path", type=Path, default=DEFAULT_MULTITURN_GRPO)
+    ap.add_argument("--toolcall-steps", type=int, default=15)
+    ap.add_argument("--toolcall-path", type=Path, default=DEFAULT_TOOLCALL_TRAJ)
+    ap.add_argument("--grad-checkpoint", action="store_true")
+    ap.add_argument("--adapt-all-40-layers", action="store_true")
+    ap.add_argument("--live-behavioral-gate", action="store_true")
+    ap.add_argument("--behavioral-endpoint", default="http://127.0.0.1:18309/v1/chat/completions")
     ap.add_argument("--min-free-vram-gb", type=float, default=24.0)
     ap.add_argument("--allow-blackout", action="store_true")
     ap.add_argument("--lora-rank", type=int, default=32)
@@ -714,6 +809,9 @@ def main() -> int:
         dry_run=args.dry_run,
         lora_rank=args.lora_rank, lora_alpha=args.lora_alpha, ema_soup_alpha=args.ema_soup_alpha,
         grpo_steps=args.grpo_steps, grpo_path=args.grpo_path,
+        toolcall_steps=args.toolcall_steps, toolcall_path=args.toolcall_path,
+        grad_checkpoint=args.grad_checkpoint, adapt_all_40_layers=args.adapt_all_40_layers,
+        live_behavioral_gate=args.live_behavioral_gate, behavioral_endpoint=args.behavioral_endpoint,
     )
     print(json.dumps(res, indent=2))
     return 0 if res.get("ok", True) else 1
