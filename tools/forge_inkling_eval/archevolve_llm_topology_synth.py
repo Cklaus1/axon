@@ -439,6 +439,68 @@ def _load_domain_champion_source(archive_path: Path, domain: str) -> str:
         return ""
 
 
+def select_lagging_domains(
+    archive_path: Path = DEFAULT_ARCHIVE_PATH,
+    *,
+    k: int = 4,
+    always_include: tuple[str, ...] = ("frozen_backbone_graft", "llm"),
+) -> list[str]:
+    """Return always_include merged with the lowest-IsoScore domains in the archive.
+
+    Best (max) iso_score per domain is computed across ``map_elites.elites``;
+    domains are sorted ascending by that best score and the lowest ``k`` are
+    appended after ``always_include``, preserving order and deduplicating.
+    Missing/unreadable archives or archives with no elites fall back to a
+    fixed default lagging set.
+    """
+    seen: list[str] = []
+    for d in always_include:
+        if d and d not in seen:
+            seen.append(d)
+    try:
+        k_int = int(k)
+    except (TypeError, ValueError):
+        k_int = 0
+    if k_int <= 0:
+        return seen
+    try:
+        if not Path(archive_path).is_file():
+            raise FileNotFoundError(str(archive_path))
+        data = json.loads(Path(archive_path).read_text(encoding="utf-8"))
+        elites = ((data.get("map_elites") or {}).get("elites") or [])
+    except Exception:
+        fallback = list(always_include) + ["timeseries", "tabular_synth_gen", "image_2d_dit"][:max(0, k_int)]
+        deduped: list[str] = []
+        for d in fallback:
+            if d and d not in deduped:
+                deduped.append(d)
+        return deduped
+    best: dict[str, float] = {}
+    for e in elites:
+        if not isinstance(e, dict):
+            continue
+        dom = e.get("domain")
+        if not dom:
+            continue
+        try:
+            score = float(e.get("iso_score") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        if dom not in best or score > best[dom]:
+            best[dom] = score
+    if not best:
+        fallback = list(always_include) + ["timeseries", "tabular_synth_gen", "image_2d_dit"][:max(0, k_int)]
+        deduped = []
+        for d in fallback:
+            if d and d not in deduped:
+                deduped.append(d)
+        return deduped
+    for dom in sorted(best, key=lambda d: best[d])[:k_int]:
+        if dom not in seen:
+            seen.append(dom)
+    return seen
+
+
 def run_synthesis_batch(
     domains: list[str],
     *,
@@ -641,6 +703,31 @@ def run_self_test() -> dict[str, Any]:
         except ValueError:
             pass
 
+    # Hermetic lagging-domain targeting: 6 domains, varying iso_score.
+    with tempfile.TemporaryDirectory() as td:
+        arch = Path(td) / "archive.json"
+        arch.write_text(json.dumps({"map_elites": {"elites": [
+            {"domain": "alpha", "iso_score": 0.1},
+            {"domain": "beta", "iso_score": 0.5},
+            {"domain": "gamma", "iso_score": 0.3},
+            {"domain": "delta", "iso_score": 0.9},
+            {"domain": "epsilon", "iso_score": 0.2},
+            {"domain": "zeta", "iso_score": 0.7},
+            {"domain": "alpha", "iso_score": 0.05},  # duplicate: best stays 0.1
+        ]}}), encoding="utf-8")
+        got = select_lagging_domains(arch, k=3)
+        assert got == ["frozen_backbone_graft", "llm", "alpha", "epsilon", "gamma"], got
+        # Dedup: a lagging domain already in always_include appears once.
+        arch.write_text(json.dumps({"map_elites": {"elites": [
+            {"domain": "llm", "iso_score": 0.01},
+            {"domain": "alpha", "iso_score": 0.2},
+            {"domain": "beta", "iso_score": 0.3},
+        ]}}), encoding="utf-8")
+        got2 = select_lagging_domains(arch, k=2)
+        assert got2 == ["frozen_backbone_graft", "llm", "alpha"], got2
+        assert select_lagging_domains(Path(td) / "nope.json", k=2) == [
+            "frozen_backbone_graft", "llm", "timeseries", "tabular_synth_gen"]
+
     return {
         "ok": True,
         "schema": "axon.archevolve_llm_topology_synth.selftest/1",
@@ -652,6 +739,8 @@ def run_self_test() -> dict[str, Any]:
             "batch_emits_rem_compatible_py_and_ledger",
             "torch_internal_import_shim_allows_torch_tensor",
             "malicious_import_os_and_dunder_import_rejected",
+            "lagging_domains_k3_lowest_iso_plus_always_include",
+            "lagging_domains_dedup_and_missing_fallback",
         ],
     }
 
@@ -661,6 +750,7 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--synthesize", action="store_true")
     ap.add_argument("--domains", default="llm,world,olm_pde_world,verifier,codec,vla_action_gen")
+    ap.add_argument("--auto-lagging-k", type=int, default=0, help="If >0, target the k lowest-IsoScore domains from the archive (plus always_include), appending any explicit --domains not already present")
     ap.add_argument("--n-per-domain", type=int, default=1)
     ap.add_argument("--model", default="muse-1.5")
     ap.add_argument("--fallback-model", default="cereworld")
@@ -674,6 +764,12 @@ def main() -> int:
         return 0 if res.get("ok") else 1
     if args.synthesize:
         doms = [d.strip() for d in args.domains.split(",") if d.strip()]
+        if args.auto_lagging_k > 0:
+            lagging = select_lagging_domains(DEFAULT_ARCHIVE_PATH, k=args.auto_lagging_k)
+            for d in doms:
+                if d not in lagging:
+                    lagging.append(d)
+            doms = lagging
         fb = args.fallback_model.strip() or None
         res = run_synthesis_batch(
             doms, n_per_domain=args.n_per_domain, model=args.model, fallback_model=fb, url=args.url, out_dir=Path(args.out_dir)
