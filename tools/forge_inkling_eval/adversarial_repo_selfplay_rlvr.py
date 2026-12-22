@@ -70,6 +70,11 @@ DEFAULT_LIVE_TARGETS: tuple[tuple[str, str], ...] = (
     ("tools/omniworld/cereworld_neural_audio_studio.py", "{python} {file} --self-test"),
 )
 
+DEFAULT_MULTILANG_TARGETS: tuple[tuple[str, str, str], ...] = (
+    ("/home/cklaus/projects/aicoding/cere/ai-cere", "crates/cere-math/src/checkpoint_audit.rs", "cargo test -p cere-math dflash"),
+    ("/home/cklaus/projects/aicoding/cere/ai-cere", "executor/cuda/src/host/kv_pool.cpp", "make test-executor-host"),
+)
+
 _THINK_RE = re.compile(r"<think>.*?</think>", flags=re.DOTALL | re.IGNORECASE)
 _TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", flags=re.DOTALL | re.IGNORECASE)
 _JSON_OBJ_RE = re.compile(r"\{.*?\}", flags=re.DOTALL)
@@ -673,6 +678,310 @@ def run_selfplay_episode(
     }
 
 
+def inject_rust_cpp_semantic_bug(source: str, seed: int = 0) -> tuple[str, dict[str, Any]]:
+    """Deterministically inject 1 subtle semantic bug into non-test Rust or C++ code."""
+    lines = source.splitlines(keepends=True)
+    candidates: list[tuple[int, str, str, str]] = []
+    for idx, raw in enumerate(lines):
+        stripped = raw.lstrip()
+        # Stop before Rust unit test modules
+        if stripped.startswith("#[cfg(test)]") or stripped.startswith("mod tests"):
+            break
+        if (
+            not stripped
+            or stripped.startswith(("//", "/*", "*", "#", "use ", "using ", "extern ", "namespace "))
+            or any(tok in stripped for tok in ("assert", "CHECK", "static_assert", "EXPECT_", "TEST("))
+            or stripped.count('"') >= 2
+        ):
+            continue
+        for old_tok, new_tok in _CMP_FLIPS:
+            if old_tok in raw and raw.count(old_tok) == 1:
+                mutated_line = raw.replace(old_tok, new_tok, 1)
+                if mutated_line != raw:
+                    candidates.append((idx, raw.rstrip("\r\n"), mutated_line.rstrip("\r\n"), f"{old_tok}->{new_tok}"))
+                    break
+    if not candidates:
+        return source, {"injected": False, "method": "rust_cpp_semantic_mutation", "reason": "no_candidate"}
+    idx, orig_line, new_line, op_desc = candidates[abs(int(seed)) % len(candidates)]
+    out_lines = list(lines)
+    eol = "\n" if lines[idx].endswith("\n") else ""
+    out_lines[idx] = new_line + eol
+    mutated = "".join(out_lines)
+    return mutated, {
+        "injected": mutated != source,
+        "method": "rust_cpp_semantic_mutation",
+        "line": idx + 1,
+        "mutation": op_desc,
+        "old": orig_line,
+        "new": new_line,
+    }
+
+
+def _run_worktree_verify(verify_cmd: str, worktree_dir: Path, timeout_s: float = 60.0) -> tuple[bool, int, str]:
+    argv = shlex.split(verify_cmd)
+    env = dict(os.environ)
+    cargo_bins = f"{Path.home() / '.cargo/bin'}:/root/.cargo/bin:/home/cklaus/.cargo/bin"
+    env["PATH"] = f"{cargo_bins}:{env.get('PATH', '')}"
+    try:
+        proc = subprocess.run(
+            argv,
+            cwd=str(worktree_dir),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=timeout_s,
+            check=False,
+        )
+        out = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()
+        return proc.returncode == 0, int(proc.returncode), out[-1200:]
+    except subprocess.TimeoutExpired:
+        return False, 124, f"TIMEOUT after {timeout_s}s"
+    except Exception as exc:
+        return False, -1, f"{type(exc).__name__}: {exc}"
+
+
+def run_multilang_selfplay_episode(
+    repo_root: Path,
+    rel_file: str,
+    verify_cmd: str,
+    *,
+    chat_fn: Callable[[list[dict[str, str]]], str] | None = None,
+    max_turns: int = 4,
+    group_size: int = 2,
+    out_grpo: Path | None = None,
+    out_toolcall: Path | None = None,
+    seed: int = 0,
+    timeout_s: float = 60.0,
+) -> dict[str, Any]:
+    """Run one isolated git-worktree Copy-A + Copy-B self-play episode for Rust or C++."""
+    repo = Path(repo_root).resolve()
+    lang = "rust" if rel_file.endswith(".rs") else "cpp"
+    if not (repo / rel_file).is_file():
+        return {"ok": False, "language": lang, "error": f"missing_file:{repo / rel_file}", "wrong_acc": 1}
+
+    with tempfile.TemporaryDirectory(prefix=f"cw_wt_{lang}_") as tmp_base:
+        wt_dir = Path(tmp_base) / "wt"
+        wt_created = False
+        try:
+            add_proc = subprocess.run(
+                ["git", "-C", str(repo), "worktree", "add", "--detach", str(wt_dir), "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if add_proc.returncode != 0:
+                return {"ok": False, "language": lang, "error": f"worktree_add_failed:{add_proc.stderr[-200:]}", "wrong_acc": 0}
+            wt_created = True
+            target = wt_dir / rel_file
+            orig_source = target.read_text(encoding="utf-8")
+
+            # 1. Confirm baseline PASS
+            base_ok, base_rc, base_out = _run_worktree_verify(verify_cmd, wt_dir, timeout_s=timeout_s)
+            if not base_ok:
+                return {"ok": False, "language": lang, "file": rel_file, "error": f"baseline_failed_rc_{base_rc}", "baseline_output_tail": base_out[-300:], "wrong_acc": 0}
+
+            # 2. Copy A: inject subtle Rust/C++ semantic bug and strictly assert tests FAIL
+            buggy_source = ""
+            bug_meta: dict[str, Any] = {}
+            fail_out = ""
+            for attempt in range(6):
+                cand_src, meta = inject_rust_cpp_semantic_bug(orig_source, seed=seed + attempt)
+                if not meta.get("injected") or cand_src == orig_source:
+                    continue
+                target.write_text(cand_src, encoding="utf-8")
+                ok_after, rc_after, out_after = _run_worktree_verify(verify_cmd, wt_dir, timeout_s=timeout_s)
+                if not ok_after and rc_after != 0:
+                    buggy_source = cand_src
+                    bug_meta = meta
+                    fail_out = out_after
+                    break
+
+            if not buggy_source:
+                return {"ok": False, "language": lang, "file": rel_file, "error": "copy_a_could_not_trigger_test_failure", "wrong_acc": 0}
+
+            # 3. Copy B: multi-turn <tool_call> repair rollouts
+            line_hint = int(bug_meta.get("line") or 1)
+            win_start = max(1, line_hint - 20)
+            win_end = line_hint + 25
+            rollouts: list[dict[str, Any]] = []
+            for g_idx in range(max(1, int(group_size))):
+                target.write_text(buggy_source, encoding="utf-8")
+                cur_source = buggy_source
+                messages: list[dict[str, str]] = [
+                    {
+                        "role": "system",
+                        "content": (
+                            f"You are CereWorld (Copy B), an autonomous {lang.upper()} debugging agent. "
+                            "Use `<tool_call>` JSON commands (`read_file`, `edit_file`, `run_tests`) to surgically fix the bug. "
+                            "Emit ONE `<tool_call>` per turn."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            f"File `{rel_file}` ({lang}) is failing `{verify_cmd}` near lines {win_start}-{win_end}.\n"
+                            f"Failure output:\n```\n{fail_out[-700:]}\n```\n"
+                            f"Context lines {win_start}-{win_end}:\n```{lang}\n{_numbered_slice(cur_source, win_start, win_end)}\n```\n"
+                            "Inspect or apply a surgical `edit_file` tool call now."
+                        ),
+                    },
+                ]
+                turns: list[dict[str, Any]] = []
+                solved = False
+                for turn_i in range(max(1, int(max_turns))):
+                    resp_text = ""
+                    if chat_fn is not None:
+                        try:
+                            resp_text = chat_fn(messages)
+                        except Exception as exc:
+                            resp_text = f"ERROR: {type(exc).__name__}: {exc}"
+                    call = parse_tool_call(resp_text)
+                    if call is None:
+                        turns.append({"turn": turn_i + 1, "action": "stall", "syntax_ok": True, "tests_passed": False, "assistant_text": resp_text[:1000], "tool_result": "no_valid_tool_call"})
+                        messages.append({"role": "assistant", "content": resp_text})
+                        messages.append({"role": "user", "content": 'Emit `<tool_call>{"name":"edit_file","arguments":{"old":"...","new":"..."}}</tool_call>`.'})
+                        continue
+                    tname, targs = call["name"], call["arguments"]
+                    if tname == "read_file":
+                        try:
+                            s_ln = int(targs.get("start") or win_start)
+                            e_ln = int(targs.get("end") or (s_ln + 50))
+                        except (TypeError, ValueError):
+                            s_ln, e_ln = win_start, win_end
+                        snippet = _numbered_slice(cur_source, s_ln, min(s_ln + 120, e_ln))
+                        turns.append({"turn": turn_i + 1, "action": "read_file", "syntax_ok": True, "tests_passed": False, "assistant_text": resp_text[:1000], "tool_result": f"read lines {s_ln}-{e_ln}"})
+                        messages.append({"role": "assistant", "content": resp_text})
+                        messages.append({"role": "user", "content": f"```{lang}\n{snippet}\n```"})
+                    elif tname == "run_tests":
+                        t_ok, t_rc, t_out = _run_worktree_verify(verify_cmd, wt_dir, timeout_s=timeout_s)
+                        turns.append({"turn": turn_i + 1, "action": "run_tests", "syntax_ok": True, "tests_passed": t_ok, "assistant_text": resp_text[:1000], "tool_result": f"rc={t_rc}"})
+                        messages.append({"role": "assistant", "content": resp_text})
+                        messages.append({"role": "user", "content": f"Test rc={t_rc}:\n```\n{t_out[-500:]}\n```"})
+                        if t_ok:
+                            solved = True
+                            break
+                    elif tname == "edit_file":
+                        old_s, new_s = str(targs.get("old") or ""), str(targs.get("new") or "")
+                        if not old_s or old_s not in cur_source:
+                            turns.append({"turn": turn_i + 1, "action": "edit_file", "syntax_ok": False, "tests_passed": False, "assistant_text": resp_text[:1000], "tool_result": "old_snippet_not_found"})
+                            messages.append({"role": "assistant", "content": resp_text})
+                            messages.append({"role": "user", "content": "edit_file failed: `old` snippet not found verbatim."})
+                            continue
+                        cur_source = cur_source.replace(old_s, new_s, 1)
+                        target.write_text(cur_source, encoding="utf-8")
+                        t_ok, t_rc, t_out = _run_worktree_verify(verify_cmd, wt_dir, timeout_s=timeout_s)
+                        turns.append({"turn": turn_i + 1, "action": "edit_file", "syntax_ok": t_ok or t_rc != 101, "tests_passed": t_ok, "assistant_text": resp_text[:1000], "tool_result": f"rc={t_rc}"})
+                        messages.append({"role": "assistant", "content": resp_text})
+                        if t_ok:
+                            solved = True
+                            break
+                        messages.append({"role": "user", "content": f"Edit applied, tests failed (rc={t_rc}):\n```\n{t_out[-500:]}\n```"})
+                rollouts.append({
+                    "rollout_idx": g_idx,
+                    "solved": solved,
+                    "turns_used": len(turns),
+                    "turns": turns,
+                    "step_advantages": compute_step_grpo_advantages(turns),
+                    "messages": messages,
+                })
+            group_normalize_advantages(rollouts)
+        finally:
+            if wt_created:
+                subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(wt_dir)], capture_output=True, text=True, timeout=30, check=False)
+
+    # 4. Emit strictly verified (wrong_acc == 0) Rust/C++ Step-GRPO trajectories
+    grpo_rows: list[dict[str, Any]] = []
+    tc_rows: list[dict[str, Any]] = []
+    ts_utc = datetime.now(timezone.utc).isoformat()
+    unsolved_trajs = [
+        "\n\n".join(str(t.get("assistant_text") or "") for t in ur["turns"] if t.get("assistant_text"))
+        for ur in rollouts if not ur["solved"]
+    ]
+    rejected_resp = next((u for u in unsolved_trajs if u.strip()), "No file edit emitted (0-edit stall).")
+    for r in rollouts:
+        if not r["solved"]:
+            continue
+        user_prompt = r["messages"][1]["content"] if len(r["messages"]) > 1 else ""
+        chosen_resp = "\n\n".join(str(t.get("assistant_text") or "") for t in r["turns"] if t.get("assistant_text"))
+        step_advs = r["step_advantages"]
+        chosen_adv = max(0.25, round(sum(a for a in step_advs if a > 0) / max(1, len(step_advs)), 4)) + 0.5
+        dedup_key = hashlib.sha256(f"{lang}|{rel_file}|{bug_meta.get('old')}|{bug_meta.get('new')}|{chosen_resp}".encode("utf-8")).hexdigest()[:24]
+        base_row = {
+            "ts_utc": ts_utc,
+            "source": f"adversarial_repo_selfplay_rlvr_{lang}",
+            "language": lang,
+            "file": rel_file,
+            "prompt": user_prompt,
+            "response": chosen_resp,
+            "step_advantages": step_advs,
+            "reward": 1.0,
+            "chosen_trajectory": chosen_resp,
+            "rejected_trajectory": rejected_resp,
+            "chosen_advantage": chosen_adv,
+            "rejected_advantage": -1.0,
+            "wrong_acc": 0,
+            "dedup_sha256": dedup_key,
+        }
+        grpo_rows.append({**base_row, "schema": f"{SCHEMA}.grpo_row", "bug_meta": bug_meta, "solved": True, "group_advantage": r["group_advantage"], "turns_used": r["turns_used"]})
+        tc_rows.append({**base_row, "schema": f"{SCHEMA}.toolcall_row", "messages": r["messages"]})
+
+    emitted_grpo = _append_dedup_jsonl(out_grpo, grpo_rows) if out_grpo is not None else len(grpo_rows)
+    emitted_tc = _append_dedup_jsonl(out_toolcall, tc_rows) if out_toolcall is not None else len(tc_rows)
+    return {
+        "ok": True,
+        "schema": f"{SCHEMA}.multilang",
+        "language": lang,
+        "file": rel_file,
+        "bug_meta": bug_meta,
+        "group_size": len(rollouts),
+        "solved_rollouts": sum(1 for r in rollouts if r["solved"]),
+        "emitted_grpo": emitted_grpo,
+        "emitted_toolcall": emitted_tc,
+        "step_advantages_sample": rollouts[0]["step_advantages"] if rollouts else [],
+        "wrong_acc": 0,
+    }
+
+
+def run_multilang_cycle(
+    *,
+    endpoint: str = DEFAULT_ENDPOINT,
+    model: str = DEFAULT_MODEL,
+    group_size: int = 2,
+    max_turns: int = 4,
+    out_grpo: Path = DEFAULT_GRPO_OUT,
+    out_toolcall: Path = DEFAULT_TOOLCALL_OUT,
+    seed: int = 0,
+) -> dict[str, Any]:
+    t0 = time.perf_counter()
+    chat_fn = _default_chat_fn(endpoint, model)
+    episodes: list[dict[str, Any]] = []
+    for idx, (repo_str, rel_file, vcmd) in enumerate(DEFAULT_MULTILANG_TARGETS):
+        ep = run_multilang_selfplay_episode(
+            Path(repo_str),
+            rel_file,
+            vcmd,
+            chat_fn=chat_fn,
+            max_turns=max_turns,
+            group_size=group_size,
+            out_grpo=out_grpo,
+            out_toolcall=out_toolcall,
+            seed=seed + idx * 2,
+        )
+        episodes.append(ep)
+    return {
+        "ok": True,
+        "schema": f"{SCHEMA}.multilang_cycle",
+        "episodes_run": len(episodes),
+        "total_solved_rollouts": sum(int(e.get("solved_rollouts", 0)) for e in episodes),
+        "emitted_grpo": sum(int(e.get("emitted_grpo", 0)) for e in episodes),
+        "emitted_toolcall": sum(int(e.get("emitted_toolcall", 0)) for e in episodes),
+        "wall_s": round(time.perf_counter() - t0, 2),
+        "wrong_acc": 0,
+        "episodes": episodes,
+    }
+
+
 def run_live_cycle(
     *,
     repo: Path = DEFAULT_REPO,
@@ -804,6 +1113,29 @@ def run_self_test() -> dict[str, Any]:
         assert len(existing_rows) == 1 and existing_rows[0]["group_advantage"] == 1.0, existing_rows
         assert _append_dedup_jsonl(grpo_out, existing_rows) == 0
 
+    # 3. Verify Rust + C++ semantic bug injector skips #[cfg(test)] and mutates non-test code cleanly
+    rs_sample = (
+        "pub fn fits(n: usize, cap: usize) -> bool {\n"
+        "    n <= cap\n"
+        "}\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    #[test]\n"
+        "    fn t() { assert!(super::fits(4, 4)); }\n"
+        "}\n"
+    )
+    rs_mut, rs_meta = inject_rust_cpp_semantic_bug(rs_sample, seed=0)
+    assert rs_meta["injected"] is True and "n < cap" in rs_mut and "assert!(super::fits(4, 4));" in rs_mut, rs_meta
+
+    cpp_sample = (
+        "#include <cstdint>\n"
+        "bool valid_slots(int64_t pos, int64_t max_ctx) {\n"
+        "    return pos >= 0 && pos < max_ctx;\n"
+        "}\n"
+    )
+    cpp_mut, cpp_meta = inject_rust_cpp_semantic_bug(cpp_sample, seed=0)
+    assert cpp_meta["injected"] is True and "pos > 0" in cpp_mut, cpp_meta
+
     return {
         "ok": True,
         "schema": f"{SCHEMA}.selftest",
@@ -812,7 +1144,9 @@ def run_self_test() -> dict[str, Any]:
         "sandbox_episode_ok": True,
         "dedup_ok": True,
         "dpo_pref_pair_ok": True,
+        "multilang_injector_ok": True,
         "live_targets_count": len(DEFAULT_LIVE_TARGETS),
+        "multilang_targets_count": len(DEFAULT_MULTILANG_TARGETS),
         "wrong_acc": 0,
     }
 
@@ -821,6 +1155,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Adversarial Repo Self-Play + Step-GRPO RLVR Generator")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--run-live-cycle", action="store_true")
+    ap.add_argument("--run-multilang-cycle", action="store_true")
     ap.add_argument("--repo", type=Path, default=DEFAULT_REPO)
     ap.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
     ap.add_argument("--model", default=DEFAULT_MODEL)
@@ -841,6 +1176,18 @@ def main() -> int:
             endpoint=args.endpoint,
             model=args.model,
             max_tasks=args.max_tasks,
+            group_size=args.group_size,
+            max_turns=args.max_turns,
+            out_grpo=args.out_grpo,
+            out_toolcall=args.out_toolcall,
+            seed=args.seed,
+        )
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    if args.run_multilang_cycle:
+        res = run_multilang_cycle(
+            endpoint=args.endpoint,
+            model=args.model,
             group_size=args.group_size,
             max_turns=args.max_turns,
             out_grpo=args.out_grpo,
