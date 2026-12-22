@@ -133,6 +133,8 @@ def handle_engine_status() -> tuple[int, dict[str, Any]]:
                 "POST /v1/cereworld/sensory/render",
                 "GET /v1/cereworld/sensory/cosmos_status",
                 "GET /v1/cereworld/sensory/v5_status",
+                "GET /v1/cereworld/sensory/v6_status",
+                "POST /v1/cereworld/sensory/v6_compose",
                 "POST /v1/cereworld/sensory/portrait_control",
                 "POST /v1/cereworld/sensory/lora_swap",
                 "GET /v1/cereworld/pets/manifest",
@@ -272,6 +274,35 @@ def handle_sensory_cosmos_status(query: dict[str, Any] | None = None) -> tuple[i
     )
     return 200, {"schema": SCHEMA, "ok": True, "cosmos_transfer": disc, "routing_plan": plan}
 
+
+def handle_sensory_v6_status(query: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+    try:
+        import cereworld_sensory_v6_suite as v6
+        telem = _read_json_safe(v6.DEFAULT_TELEMETRY) or {}
+        return 200, {"ok": True, "schema": v6.SCHEMA, "pillars": 6, "has_torch": v6.HAS_TORCH,
+                     "channels": v6.CHANNELS, "teachers": v6.EightFrameTemporalDistiller.TEACHERS,
+                     "target_glass_to_glass_ms": v6.BlackwellNVFP4WebRTCPipeline.TARGET_GLASS_TO_GLASS_MS,
+                     "telemetry": telem}
+    except Exception as exc:
+        return 503, {"ok": False, "error": str(exc)[:200]}
+
+def handle_sensory_v6_compose(body: dict[str, Any], media_dir: Path | None = None) -> tuple[int, dict[str, Any]]:
+    try:
+        import numpy as _np, cereworld_sensory_v6_suite as v6
+        seed = int(body.get("seed", 0))
+        h = max(4, min(256, int(body.get("height", 16))))
+        w = max(4, min(256, int(body.get("width", 16))))
+        gate = max(0.0, min(1.0, float(body.get("identity_gate", 0.0))))
+        rain = max(0.0, min(1.0, float(body.get("rain", 0.0))))
+        albedo = _np.random.default_rng(seed).random((h, w, 3))
+        res = v6.compose_v6(albedo, identity_gate=gate, rain=rain, lights=body.get("lights") or None)
+        try:
+            v6._atomic_json(v6.DEFAULT_TELEMETRY, {"schema": v6.SCHEMA, "last_compose": res})
+        except Exception:
+            pass
+        return 200, {"ok": True, **res}
+    except Exception as exc:
+        return 400, {"ok": False, "error": str(exc)[:200]}
 
 def handle_sensory_render(body: dict[str, Any], media_dir: Path | None = None) -> tuple[int, dict[str, Any]]:
     """Run live Sensory Engine v4 optics + edge-lock guard on either a live browser frame or AxonGFX Vulkan render."""

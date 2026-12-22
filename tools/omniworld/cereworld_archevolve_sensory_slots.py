@@ -453,6 +453,25 @@ def get_stage4_gen_champions(device: str = "cpu") -> Dict[str, Any]:
     return out
 
 
+def eight_frame_temporal_fitness(frames: Optional[Sequence[Any]] = None, *, photorealism: float = 1.0,
+                                 identity_ssim: float = 1.0, contact_shadow_lock: float = 1.0,
+                                 temporal_stability: float = 1.0, ms: float = 1.0) -> Dict[str, Any]:
+    """8-frame temporal fitness = Photorealism x Identity_SSIM x ContactShadow_Lock x Temporal_Stability / ms.
+    If frames given (8 arrays), derive stability from mean abs frame diff and photorealism from mean brightness."""
+    if frames is not None:
+        if len(frames) != 8:
+            raise ValueError("need exactly 8 frames")
+        import numpy as _np
+        stack = _np.stack([_np.asarray(f, dtype=float) for f in frames])
+        temporal_stability = float(1.0 - min(1.0, float(_np.mean(_np.abs(_np.diff(stack, axis=0))))))
+        photorealism = float(min(1.0, float(_np.clip(stack.mean(), 0.0, 1.0))))
+    if ms <= 0:
+        raise ValueError("ms must be > 0")
+    fitness = float(photorealism * identity_ssim * contact_shadow_lock * temporal_stability / ms)
+    return {"schema": SCHEMA, "frames": 8, "photorealism": photorealism, "identity_ssim": identity_ssim,
+            "contact_shadow_lock": contact_shadow_lock, "temporal_stability": temporal_stability,
+            "ms": ms, "fitness": fitness}
+
 def run_self_test() -> Dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="ae_l1_st_") as td:
         ckpt = Path(td) / "l1.pt"
