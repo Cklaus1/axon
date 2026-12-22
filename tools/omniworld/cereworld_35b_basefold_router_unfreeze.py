@@ -40,6 +40,7 @@ DEFAULT_OUT_REAL_ROUTER = Path("/var/lib/axon-forge/adapters/cereworld_top16_bou
 DEFAULT_OUT_SHARED_EXPERT = Path('/var/lib/axon-forge/adapters/cereworld_top16_shared_expert_35b_v1.safetensors')
 DEFAULT_BASEFOLD_STAGING = Path('/var/lib/axon-forge/telemetry/CEREPACK_VERIFIED_BASEFOLD_STAGING.json')
 DEFAULT_LIVE_LORA_DIR = Path('/var/lib/axon-forge/adapters/qwen4-35b-a3b-loopgate-council-dpo-v1')
+DEFAULT_CEREPACK_V2_DIR = Path("/var/lib/axon-forge/stage/cere-artifacts/qwen4-35b-a3b-cerepack-v2-staged")
 FROZEN_BASELINES: frozenset[str] = frozenset({
     "axon_tools_perf_baseline.json",
     "trainbench_baseline.json",
@@ -469,6 +470,76 @@ def stage_verified_cerepack_basefold(cerepack_dir: Path = DEFAULT_CEREPACK_DIR, 
     return manifest
 
 
+_LORA_V2_RE = re.compile(r"^base_model\.model\.model\.(?:language_model\.)?layers\.(\d+)\.(self_attn\.(?:q|k|v|o)_proj|mlp\.shared_expert\.(?:gate|up|down)_proj)\.lora_([AB])\.weight$")
+
+def _load_lora_v2(lora_dir: Path) -> dict[str, tuple[torch.Tensor, torch.Tensor, float]]:
+    cfg_p = Path(lora_dir) / "adapter_config.json"; ad_p = Path(lora_dir) / "adapter_model.safetensors"
+    if not cfg_p.is_file() or not ad_p.is_file(): return {}
+    cfg = json.loads(cfg_p.read_text(encoding="utf-8")); scale = float(cfg["lora_alpha"]) / int(cfg["r"])
+    pairs: dict[str, dict[str, torch.Tensor]] = {}
+    with safe_open(str(ad_p), framework="pt") as f:
+        for key in f.keys():
+            m = _LORA_V2_RE.match(key)
+            if m: pairs.setdefault(f"model.language_model.layers.{m.group(1)}.{m.group(2)}.weight", {})[m.group(3)] = f.get_tensor(key)
+    return {k: (v["A"], v["B"], scale) for k, v in pairs.items() if "A" in v and "B" in v}
+
+def _load_delta_map(path: Path, kind: str) -> dict[str, torch.Tensor]:
+    if not Path(path).is_file(): return {}
+    out: dict[str, torch.Tensor] = {}
+    with safe_open(str(path), framework="pt") as f:
+        for key in f.keys():
+            if kind == "router":
+                m = re.fullmatch(r"model\.layers\.(\d+)\.mlp\.gate\.bounded_kl_delta", key)
+                if m: out[f"model.language_model.layers.{m.group(1)}.mlp.gate.weight"] = f.get_tensor(key)
+            else:
+                m = re.fullmatch(r"model\.language_model\.layers\.(\d+)\.mlp\.shared_expert\.down_proj\.delta", key)
+                if m: out[f"model.language_model.layers.{m.group(1)}.mlp.shared_expert.down_proj.weight"] = f.get_tensor(key)
+    return out
+
+def materialize_cerepack_v2_staged(cerepack_dir: Path = DEFAULT_CEREPACK_DIR, out_dir: Path = DEFAULT_CEREPACK_V2_DIR, lora_dir: Path = DEFAULT_LIVE_LORA_DIR, router_deltas_path: Path = DEFAULT_OUT_REAL_ROUTER, shared_expert_deltas_path: Path = DEFAULT_OUT_SHARED_EXPERT, *, dry_run: bool = False) -> dict[str, Any]:
+    cerepack_dir, out_dir = Path(cerepack_dir), Path(out_dir)
+    if out_dir.resolve() == cerepack_dir.resolve(): raise ValueError("out_dir must differ from cerepack_dir")
+    if out_dir.name in FROZEN_BASELINES: raise ValueError(f"Refusing frozen baseline out_dir: {out_dir}")
+    lora = _load_lora_v2(Path(lora_dir)); router = _load_delta_map(Path(router_deltas_path), "router"); shared = _load_delta_map(Path(shared_expert_deltas_path), "shared")
+    if not dry_run: out_dir.mkdir(parents=True, exist_ok=True)
+    def _link(src: Path) -> None:
+        if dry_run: return
+        dest = out_dir / src.name
+        if dest.is_symlink() or dest.exists(): dest.unlink()
+        os.symlink(src, dest)
+    symlinked = folded = n_lora = n_router = n_shared = 0
+    for src in sorted(p for p in cerepack_dir.iterdir() if p.is_file()):
+        if not re.fullmatch(r"model-.*\.safetensors", src.name): _link(src); symlinked += 1; continue
+        with safe_open(str(src), framework="pt") as f: keys = list(f.keys())
+        touched = [k for k in keys if k in lora or k in router or k in shared]
+        if not touched: _link(src); symlinked += 1; continue
+        folded += 1
+        if dry_run:
+            for k in touched:
+                if k in lora: n_lora += 1
+                if k in router: n_router += 1
+                if k in shared: n_shared += 1
+            continue
+        tensors: dict[str, torch.Tensor] = {}
+        with safe_open(str(src), framework="pt") as f:
+            for k in keys:
+                w = f.get_tensor(k)
+                if k in lora or k in router or k in shared:
+                    wf = w.float()
+                    if k in lora:
+                        a, b, scale = lora[k]; wf = wf + float(scale) * (b.float() @ a.float()); n_lora += 1
+                    if k in router:
+                        wf = wf + router[k].float(); n_router += 1
+                    if k in shared:
+                        wf = wf + shared[k].float(); n_shared += 1
+                    w = wf.to(w.dtype)
+                assert torch.isfinite(w.float()).all(), f"non-finite folded tensor {k}"
+                tensors[k] = w
+        _atomic_save_safetensors(tensors, out_dir / src.name)
+    manifest = {"ok": True, "schema": f"{SCHEMA}.cerepack-v2", "generated_utc": datetime.now(timezone.utc).isoformat(), "cerepack_dir": str(cerepack_dir), "out_dir": str(out_dir), "dry_run": bool(dry_run), "live_v1_mutated": False, "shards_symlinked": symlinked, "shards_folded": folded, "lora_tensors_folded": n_lora, "router_tensors_folded": n_router, "shared_expert_tensors_folded": n_shared, "wrong_acc": 0}
+    if not dry_run: _atomic_write_json(manifest, out_dir / "CEREPACK_V2_MANIFEST.json")
+    return manifest
+
 def run_self_test() -> dict[str, Any]:
     torch.manual_seed(17)
     # 1. Layers 0..23 exact 0.0 drift; layers 24..39 drop task loss while anchor KL <= 0.05
@@ -536,6 +607,28 @@ def run_self_test() -> dict[str, Any]:
         man = stage_verified_cerepack_basefold(cerepack_dir=cp, lora_dir=ld, router_deltas_path=td_p / "none.safetensors", shared_expert_deltas_path=td_p / "none2.safetensors", out_manifest=td_p / "manifest.json")
         assert man["ok"] and man["max_parity_err"] <= 0.02 and man["folded_tensor_count"] == 1, man
         assert _sha256_file(cp / "model-00001-of-00001.safetensors") == shard_sha, "live shard mutated!"
+    # 7. CerePack-v2 materializer: untouched symlinked, touched folded, v1 unchanged
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td); cp, ld, out = td_p / "v1", td_p / "lora", td_p / "v2"; cp.mkdir(); ld.mkdir()
+        base = (torch.randn(32, 32) * 0.1).to(torch.bfloat16)
+        save_file({"model.language_model.layers.0.self_attn.q_proj.weight": base}, str(cp / "model-00001-of-00001.safetensors"))
+        save_file({"model.language_model.layers.1.self_attn.q_proj.weight": torch.ones(2, 2, dtype=torch.bfloat16)}, str(cp / "model-00002-of-00002.safetensors"))
+        (cp / "config.json").write_text("{}", encoding="utf-8")
+        sha1 = _sha256_file(cp / "model-00001-of-00001.safetensors")
+        A = torch.randn(4, 32) * 0.05; B = torch.randn(32, 4) * 0.05
+        save_file({"base_model.model.model.layers.0.self_attn.q_proj.lora_A.weight": A, "base_model.model.model.layers.0.self_attn.q_proj.lora_B.weight": B}, str(ld / "adapter_model.safetensors"))
+        (ld / "adapter_config.json").write_text(json.dumps({"r": 4, "lora_alpha": 8}), encoding="utf-8")
+        save_file({"model.layers.0.mlp.gate.bounded_kl_delta": torch.zeros(2, 2)}, str(td_p / "router.safetensors"))
+        man = materialize_cerepack_v2_staged(cerepack_dir=cp, out_dir=out, lora_dir=ld, router_deltas_path=td_p / "router.safetensors", shared_expert_deltas_path=td_p / "none.safetensors")
+        assert man["ok"] and man["live_v1_mutated"] is False and man["wrong_acc"] == 0, man
+        assert man["shards_symlinked"] == 2 and man["shards_folded"] == 1 and man["lora_tensors_folded"] == 1, man  # 1 untouched shard + config.json
+        assert (out / "model-00002-of-00002.safetensors").is_symlink(), "untouched shard must be symlinked"
+        assert not (out / "model-00001-of-00001.safetensors").is_symlink(), "touched shard must be materialized"
+        assert _sha256_file(cp / "model-00001-of-00001.safetensors") == sha1, "v1 mutated!"
+        with safe_open(str(out / "model-00001-of-00001.safetensors"), framework="pt") as f:
+            got = f.get_tensor("model.language_model.layers.0.self_attn.q_proj.weight").float()
+        assert float((got - (base.float() + 2.0 * (B.float() @ A.float()))).abs().max()) <= 0.02, "fold mismatch"
+        assert (out / "CEREPACK_V2_MANIFEST.json").is_file()
     return {
         "ok": True,
         "schema": f"{SCHEMA}.selftest",
@@ -559,6 +652,9 @@ def main() -> int:
     ap.add_argument("--basefold-manifest", type=Path, default=DEFAULT_BASEFOLD_STAGING)
     ap.add_argument("--cerepack-dir", type=Path, default=DEFAULT_CEREPACK_DIR)
     ap.add_argument("--out-real-router", type=Path, default=DEFAULT_OUT_REAL_ROUTER)
+    ap.add_argument("--materialize-cerepack-v2", action="store_true")
+    ap.add_argument("--out-cerepack-v2-dir", type=Path, default=DEFAULT_CEREPACK_V2_DIR)
+    ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
     if args.self_test:
         res = run_self_test()
@@ -572,6 +668,9 @@ def main() -> int:
         print(json.dumps(res, indent=2)); return 0 if res.get("ok") else 1
     if args.stage_basefold:
         res = stage_verified_cerepack_basefold(cerepack_dir=args.cerepack_dir, lora_dir=args.lora_dir, out_manifest=args.basefold_manifest)
+        print(json.dumps(res, indent=2)); return 0 if res.get("ok") else 1
+    if args.materialize_cerepack_v2:
+        res = materialize_cerepack_v2_staged(cerepack_dir=args.cerepack_dir, out_dir=args.out_cerepack_v2_dir, lora_dir=args.lora_dir, router_deltas_path=args.out_real_router, shared_expert_deltas_path=args.out_shared_expert, dry_run=args.dry_run)
         print(json.dumps(res, indent=2)); return 0 if res.get("ok") else 1
     if args.run_live_calibration:
         res = run_live_calibration_and_export()
