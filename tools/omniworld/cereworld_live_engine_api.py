@@ -17,6 +17,7 @@ import copy
 from datetime import datetime, timezone
 import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -130,6 +131,7 @@ def handle_engine_status() -> tuple[int, dict[str, Any]]:
                 "GET /v1/cereworld/axongfx/spz_vista",
                 "GET /v1/cereworld/axongfx/hlod_manifest",
                 "POST /v1/cereworld/sensory/render",
+                "GET /v1/cereworld/sensory/cosmos_status",
                 "GET /v1/cereworld/cerebuild/manifest",
                 "GET /v1/cereworld/cerebuild/asset",
                 "POST /v1/cereworld/cerebuild/forge",
@@ -243,6 +245,27 @@ def _encode_jpeg_data_url(img: Image.Image, quality: int = 86) -> str:
     return "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
+def _as_bool(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("1", "true", "yes", "on")
+    return bool(val)
+
+
+def handle_sensory_cosmos_status(query: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+    q = query or {}
+    disc = sensory.discover_cosmos_transfer_models()
+    plan = sensory.build_cosmos_transfer_plan(
+        _safe_id(q.get("world_id"), "aethergate_frontier"),
+        style_lens=str(q.get("style_lens") or "photoreal_cinema"),
+        transfer_backend=str(q.get("transfer_backend") or "auto"),
+        face_detail=_as_bool(q.get("face_detail", False)),
+        upscale_4k=_as_bool(q.get("upscale_4k", False)),
+    )
+    return 200, {"schema": SCHEMA, "ok": True, "cosmos_transfer": disc, "routing_plan": plan}
+
+
 def handle_sensory_render(body: dict[str, Any], media_dir: Path | None = None) -> tuple[int, dict[str, Any]]:
     """Run live Sensory Engine v4 optics + edge-lock guard on either a live browser frame or AxonGFX Vulkan render."""
     t0 = time.perf_counter()
@@ -253,6 +276,11 @@ def handle_sensory_render(body: dict[str, Any], media_dir: Path | None = None) -
     out_img = out_dir / f"preview_live_sensory_{wid}_{lens['id']}.jpg"
     return_data_url = bool(body.get("return_data_url", True))
     face_detail = bool(body.get("face_detail", False))
+    transfer_backend = str(body.get("transfer_backend") or "auto")
+    upscale_4k = bool(body.get("upscale_4k", False))
+    cosmos_plan = sensory.build_cosmos_transfer_plan(wid, style_lens=lens["id"], transfer_backend=transfer_backend,
+                                                     face_detail=face_detail, upscale_4k=upscale_4k,
+                                                     has_gbuffer=bool(body.get("has_gbuffer", True)))
     try:
         focus_depth = max(0.05, min(0.95, float(body.get("focus_depth") if body.get("focus_depth") is not None else 0.35)))
     except (TypeError, ValueError):
@@ -302,6 +330,7 @@ def handle_sensory_render(body: dict[str, Any], media_dir: Path | None = None) -
             "edge_corr": guard.get("edge_corr"),
             "guard_verdict": guard.get("verdict"),
             "face_roi": face_roi,
+            "cosmos_transfer": cosmos_plan,
             "optics_ms": opt_meta.get("elapsed_ms"),
             "total_e2e_ms": elapsed_ms,
         }
@@ -315,6 +344,7 @@ def handle_sensory_render(body: dict[str, Any], media_dir: Path | None = None) -
         return code, res
     res["mode"] = "axongfx_vulkan_sensory_v4"
     res["face_roi"] = face_roi
+    res["cosmos_transfer"] = cosmos_plan
     if return_data_url:
         prev_file = out_dir / f"preview_live_axongfx_{wid}.jpg"
         if prev_file.is_file():
@@ -591,12 +621,32 @@ def handle_axongfx_hlod_manifest(query: dict[str, Any], media_dir: Path | None =
     return 200, {"schema": SCHEMA, "ok": True, **manifest}
 
 
+def _walk_suffix_names(root: Path, suffix: str) -> list[str]:
+    if not root.is_dir():
+        return []
+    names: set[str] = set()
+    seen_dirs: set[str] = set()
+    for cur_dir, dirs, files in os.walk(root, followlinks=True):
+        try:
+            real = os.path.realpath(cur_dir)
+        except OSError:
+            continue
+        if real in seen_dirs:
+            dirs[:] = []
+            continue
+        seen_dirs.add(real)
+        for fn in files:
+            if fn.endswith(suffix):
+                names.add(fn)
+    return sorted(names)
+
+
 def handle_cerebuild_manifest(world_id: str | None = None) -> tuple[int, dict[str, Any]]:
     """Return live CereBuild baked rig manifest, 35-clip BVH mocap bank, KTX2 textures, modular kits & 3DGS .splat vistas."""
     wid = _safe_id(world_id, "aethergate_frontier")
     rigs_m = _read_json_safe(TELEM_DIR / "cerebuild_live_rig_manifest.json") or {}
-    bvh_files = sorted(p.name for p in MEDIA_DIR.rglob("*.bvh")) if MEDIA_DIR.is_dir() else []
-    ktx2_files = sorted(p.name for p in MEDIA_DIR.rglob("*.ktx2")) if MEDIA_DIR.is_dir() else []
+    bvh_files = _walk_suffix_names(MEDIA_DIR, ".bvh")
+    ktx2_files = _walk_suffix_names(MEDIA_DIR, ".ktx2")
     splat_files = sorted(p.name for p in MEDIA_DIR.glob("vista_3dgs_*.splat")) if MEDIA_DIR.is_dir() else []
     kit_files = sorted(p.name for p in (MEDIA_DIR / "cerebuild_modular_kits").glob("*.glb")) if (MEDIA_DIR / "cerebuild_modular_kits").is_dir() else []
     world_splat = f"vista_3dgs_{wid}.splat"
@@ -1086,6 +1136,12 @@ def run_self_test() -> dict[str, Any]:
             media_dir=tdir,
         )
         assert sr_code == 200 and sr_pay["ok"] is True and sr_pay["mode"] == "canvas_sensory_v4" and sr_pay.get("data_url", "").startswith("data:image/jpeg;base64,"), sr_pay
+        cs_code, cs_pay = handle_sensory_cosmos_status({"world_id": "neon_harbor"})
+        assert cs_code == 200 and cs_pay["ok"] is True and "cosmos_transfer2_5" in cs_pay["cosmos_transfer"], cs_pay
+        sr2_code, sr2_pay = handle_sensory_render(
+            {"world_id": "neon_harbor", "style_lens": "photoreal_cinema", "image_b64": sample_b64, "transfer_backend": "auto", "upscale_4k": True},
+            media_dir=tdir)
+        assert sr2_code == 200 and sr2_pay["ok"] is True and "cosmos_transfer" in sr2_pay and sr2_pay["cosmos_transfer"]["backend"] in ("cosmos_transfer2_5", "cosmos_transfer1_7b", "optics_v4"), sr2_pay
 
         # Test live AxonGFX + Sensory Engine interactive stream frame + WebRTC/WS session + profiler + SPZ/HLOD
         ss_code, ss_pay = handle_axongfx_stream_session({"world_id": "sunset_speedway", "transport": "websocket_binary", "style_lens": "motorsport_clearcoat"})

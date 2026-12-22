@@ -28,6 +28,8 @@ from PIL import Image
 
 SCHEMA = "cereworld.sensory_engine.v1"
 DEFAULT_PORTRAIT_BANK_DIR = Path("/var/lib/axon-forge/media/npc_canon_portraits")
+COSMOS_TRANSFER_25_DIR = Path('/mnt/nas/Models/hf-research/nvidia--Cosmos-Transfer2.5-2B')
+COSMOS_TRANSFER_1_DIR = Path('/mnt/nas/Models/hf-research/nvidia--Cosmos-Transfer1-7B')
 
 # Exact semantic material_id RGB signatures emitted by `crates/axon-gfx/src/gbuffer3d.rs`:
 #   sky:                (0.00, 0.00, 0.00) -> (  0,   0,   0)
@@ -696,6 +698,87 @@ def compute_audiovisual_coupling(
     }
 
 
+def _cosmos_dir(nas_root: Path | str | None, default: Path, env_var: str) -> Path:
+    if nas_root is not None:
+        root = Path(nas_root)
+        # nas_root may be the hf-research parent or a model dir itself
+        cand = root / default.name
+        return cand if cand.is_dir() or not root.is_dir() else root
+    env = os.environ.get(env_var)
+    return Path(env) if env else default
+
+
+def _scan_pt(d: Path) -> list[str]:
+    try:
+        return sorted(p.name for p in d.glob("*.pt") if p.is_file()) if d.is_dir() else []
+    except OSError:
+        return []
+
+
+def discover_cosmos_transfer_models(nas_root: Path | str | None = None) -> dict[str, Any]:
+    d25 = _cosmos_dir(nas_root, COSMOS_TRANSFER_25_DIR, "COSMOS_TRANSFER_25_DIR")
+    d1 = _cosmos_dir(nas_root, COSMOS_TRANSFER_1_DIR, "COSMOS_TRANSFER_1_DIR")
+    def _entry(key, path, role, controls):
+        files = {k: v for k, v in controls.items() if v}
+        return {"id": key, "role": role, "dir": str(path), "exists": path.is_dir(),
+                "ready": bool(files), "controls": files, "control_files": files}
+    c25 = {}
+    for name in ("depth", "edge", "seg", "blur"):
+        f = _scan_pt(d25 / "general" / name)
+        if f: c25[name] = f
+    for name, sub in (("multiview", "auto/multiview"), ("distilled", "distilled")):
+        f = _scan_pt(d25 / sub)
+        if f: c25[name] = f
+    c1 = {}
+    for key, fname in (("base", "base_model.pt"), ("depth", "depth_control.pt"), ("edge", "edge_control.pt"),
+                       ("edge_distilled", "edge_control_distilled.pt"), ("seg", "seg_control.pt"),
+                       ("vis", "vis_control.pt"), ("keypoint", "keypoint_control.pt"),
+                       ("upscaler_4k", "4kupscaler_control.pt")):
+        if (d1 / fname).is_file(): c1[key] = [fname]
+    return {"schema": "cereworld.cosmos_transfer.v1", "ok": True,
+            "cosmos_transfer2_5": _entry("cosmos_transfer2_5", d25, "realtime_gbuffer_backbone", c25),
+            "cosmos_transfer1_7b": _entry("cosmos_transfer1_7b", d1, "offline_teacher_upscaler_keypoint", c1)}
+
+
+def build_cosmos_transfer_plan(world_id, style_lens="photoreal_cinema", transfer_backend="auto",
+                               face_detail=False, upscale_4k=False, has_gbuffer=True, nas_root=None) -> dict[str, Any]:
+    if transfer_backend not in ("auto", "cosmos_transfer2_5", "cosmos_transfer1_7b", "optics_v4"):
+        transfer_backend = "auto"
+    disc = discover_cosmos_transfer_models(nas_root=nas_root)
+    m25, m1 = disc["cosmos_transfer2_5"], disc["cosmos_transfer1_7b"]
+    gbuffer_map = {"albedo_lit": "vis", "world_normal": "edge", "depth_motion": "depth", "material_id": "seg"}
+    plan: dict[str, Any] = {"schema": "cereworld.cosmos_transfer_plan.v1", "ok": True, "world_id": world_id,
+        "style_lens": style_lens, "requested_backend": transfer_backend, "has_gbuffer": bool(has_gbuffer),
+        "face_detail": bool(face_detail), "upscale_4k": bool(upscale_4k),
+        "gbuffer_to_control": dict(gbuffer_map), "attached_controls": {}, "fallback": None,
+        "signage_text_protection": True, "zero_drift_gate": {"enabled": True, "max_drift": 0.0, "gate": "zero_drift"}}
+    if transfer_backend == "optics_v4" or not has_gbuffer:
+        plan.update(backend="optics_v4", fallback="optics_v4", reason="explicit_or_no_gbuffer")
+        return plan
+    if transfer_backend == "cosmos_transfer1_7b":
+        if m1["ready"]:
+            plan.update(backend="cosmos_transfer1_7b", model=m1)
+            if face_detail and m1["controls"].get("keypoint"): plan["attached_controls"]["keypoint"] = m1["controls"]["keypoint"]
+            if upscale_4k and m1["controls"].get("upscaler_4k"): plan["attached_controls"]["upscaler_4k"] = m1["controls"]["upscaler_4k"]
+            return plan
+        plan.update(backend="optics_v4", fallback="optics_v4", reason="cosmos_transfer1_7b_weights_absent")
+        return plan
+    # auto / cosmos_transfer2_5: prefer 2.5 realtime backbone
+    if m25["ready"]:
+        plan.update(backend="cosmos_transfer2_5", model=m25)
+        plan["attached_controls"]["distilled"] = m25["controls"].get("distilled", [])
+        for k in ("depth", "edge", "seg"):
+            if m25["controls"].get(k): plan["attached_controls"][k] = m25["controls"][k]
+        if face_detail and m1["controls"].get("keypoint"): plan["attached_controls"]["keypoint"] = m1["controls"]["keypoint"]
+        if upscale_4k and m1["controls"].get("upscaler_4k"): plan["attached_controls"]["upscaler_4k"] = m1["controls"]["upscaler_4k"]
+        return plan
+    if transfer_backend == "cosmos_transfer2_5":
+        plan.update(backend="optics_v4", fallback="optics_v4", reason="cosmos_transfer2_5_weights_absent")
+    else:
+        plan.update(backend="optics_v4", fallback="optics_v4", reason="no_cosmos_weights")
+    return plan
+
+
 # ─── Self-Test (All 6 Subsystems, WrongAcc == 0) ─────────────────────────────
 
 def run_self_test() -> dict[str, Any]:
@@ -780,6 +863,30 @@ def run_self_test() -> dict[str, Any]:
     assert get_style_lens("nonexistent_lens_xyz")["id"] == "photoreal_cinema"
     p_txt = apply_lens_prompt("gouache_storybook", "Sakura bridge over koi pond")
     assert "gouache" in p_txt.lower() and "Sakura bridge" in p_txt
+
+    # 7. Cosmos Transfer discovery + plan (mock NAS + real NAS schema)
+    with tempfile.TemporaryDirectory(prefix="cere_cosmos_") as td:
+        root = Path(td)
+        for sub in ("general/depth", "general/edge", "general/seg", "general/blur", "auto/multiview", "distilled"):
+            d = root / "nvidia--Cosmos-Transfer2.5-2B" / sub; d.mkdir(parents=True); (d / "w.pt").write_bytes(b"")
+        d1 = root / "nvidia--Cosmos-Transfer1-7B"; d1.mkdir()
+        for fn in ("base_model.pt", "depth_control.pt", "edge_control.pt", "edge_control_distilled.pt",
+                   "seg_control.pt", "vis_control.pt", "keypoint_control.pt", "4kupscaler_control.pt"):
+            (d1 / fn).write_bytes(b"")
+        disc = discover_cosmos_transfer_models(nas_root=root)
+        assert disc["cosmos_transfer2_5"]["role"] == "realtime_gbuffer_backbone" and disc["cosmos_transfer2_5"]["ready"]
+        assert set(disc["cosmos_transfer2_5"]["controls"]) >= {"depth", "edge", "seg", "blur", "multiview", "distilled"}
+        assert disc["cosmos_transfer1_7b"]["role"] == "offline_teacher_upscaler_keypoint"
+        assert set(disc["cosmos_transfer1_7b"]["controls"]) == {"base", "depth", "edge", "edge_distilled", "seg", "vis", "keypoint", "upscaler_4k"}
+        plan = build_cosmos_transfer_plan("neon_harbor", face_detail=True, upscale_4k=True, nas_root=root)
+        assert plan["backend"] == "cosmos_transfer2_5" and "keypoint" in plan["attached_controls"] and "upscaler_4k" in plan["attached_controls"]
+        assert plan["signage_text_protection"] is True and plan["zero_drift_gate"]["enabled"] is True
+        assert plan["gbuffer_to_control"] == {"albedo_lit": "vis", "world_normal": "edge", "depth_motion": "depth", "material_id": "seg"}
+        assert build_cosmos_transfer_plan("x", transfer_backend="cosmos_transfer1_7b", nas_root=root)["backend"] == "cosmos_transfer1_7b"
+        assert build_cosmos_transfer_plan("x", transfer_backend="cosmos_transfer2_5", nas_root=Path(td) / "missing")["backend"] == "optics_v4"
+    real = discover_cosmos_transfer_models()
+    assert real["ok"] is True and "cosmos_transfer2_5" in real and "cosmos_transfer1_7b" in real
+    assert build_cosmos_transfer_plan("x")["ok"] is True
 
     return {
         "ok": True,

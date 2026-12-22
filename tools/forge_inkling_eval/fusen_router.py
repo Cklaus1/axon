@@ -11250,6 +11250,17 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"engine/status: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/sensory/cosmos_status" or self.path.startswith("/v1/cereworld/sensory/cosmos_status?"):
+                try:
+                    _split = urllib.parse.urlsplit(self.path)
+                    _qs = urllib.parse.parse_qs(_split.query)
+                    _q = {k: (v[0] if isinstance(v, list) and v else "") for k, v in _qs.items()}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_sensory_cosmos_status  # type: ignore[import-not-found]
+                    _code, _pay = handle_sensory_cosmos_status(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"sensory/cosmos_status: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/cereworld/core/scars" or self.path.startswith("/v1/cereworld/core/scars?"):
                 try:
                     _split = urllib.parse.urlsplit(self.path)
