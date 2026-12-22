@@ -6389,6 +6389,7 @@ class FusenRouterEngine:
         code: int,
         raw: bytes,
         is_stream: bool,
+        request_t0: float | None = None,
     ) -> tuple[str, bytes]:
         """Deterministic code-sandbox TIR: extract Python, verify, optionally repair."""
         if (
@@ -6401,8 +6402,10 @@ class FusenRouterEngine:
             or bool(clean_body.get("tools"))
         ):
             return "skipped", raw
-        tir_budget_s = float(os.environ.get('FUSEN_CODE_SANDBOX_BUDGET_S', '125.0'))
-        tir_deadline = time.monotonic() + max(30.0, tir_budget_s)
+        total_budget_s = float(os.environ.get('FUSEN_CODE_SANDBOX_TOTAL_BUDGET_S', '155.0'))
+        elapsed_before = max(0.0, time.perf_counter() - request_t0) if request_t0 is not None else 0.0
+        tir_budget_s = max(0.0, min(float(os.environ.get('FUSEN_CODE_SANDBOX_BUDGET_S', '90.0')), total_budget_s - elapsed_before))
+        tir_deadline = time.monotonic() + tir_budget_s
         def _tir_rem() -> float: return max(0.0, tir_deadline - time.monotonic())
         orig_passing_py_code = ''
         try:
@@ -6528,7 +6531,7 @@ class FusenRouterEngine:
                         _sm = (s_choices[0].get("message") or {}) if s_choices else {}
                         sec_text = str(_sm.get("content") or _sm.get("reasoning_content") or "").strip()
                     sec_code = extract_python_code_block(sec_text) if sec_text else ""
-                    if sec_code:
+                    if sec_code and _tir_rem() >= 25.0:
                         syn_prompt = build_dual_impl_spec_synthesis_prompt(
                             prompt, py_code, sec_code, sc.get("violations") or []
                         )
@@ -8580,7 +8583,8 @@ class FusenRouterEngine:
                     if tir_status == "verified":
                         extra_out["X-Fusen-Python-TIR"] = "verified"
                     cs_status, raw = self._maybe_code_sandbox_tir_gpu0(
-                        api_shape, endpoint_suffix, prompt, clean_body, incoming_headers, trace_hdrs, code, raw, is_stream
+                        api_shape, endpoint_suffix, prompt, clean_body, incoming_headers, trace_hdrs, code, raw, is_stream,
+                        request_t0=t0,
                     )
                     if cs_status in ("verified", "repaired"):
                         extra_out["X-Fusen-Code-TIR"] = cs_status
