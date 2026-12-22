@@ -50,7 +50,6 @@ def render_three_pbr_engine_js() -> str:
     _base_js = r"""
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
-import { KTX2Loader } from 'three/addons/loaders/KTX2Loader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
@@ -920,15 +919,13 @@ const archAngles = [0.45, 1.15, 2.00, 2.70, 3.60, 4.30, 5.15, 5.85];
 const gltfLoader = new GLTFLoader();
 gltfLoader.setMeshoptDecoder(MeshoptDecoder);
 let ktx2Loader = null;
-try {
+import('three/addons/loaders/KTX2Loader.js').then(({ KTX2Loader }) => {
   ktx2Loader = new KTX2Loader();
   ktx2Loader.setTranscoderPath('/v1/media/vendor/three/libs/basis/');
   if (typeof renderer !== 'undefined' && renderer) ktx2Loader.detectSupport(renderer);
   gltfLoader.setKTX2Loader(ktx2Loader);
   window.__cereKtx2Ready = true;
-} catch (_ktxErr) {
-  window.__cereKtx2Ready = false;
-}
+}).catch(() => { window.__cereKtx2Ready = false; });
 const activeMixers = [];
 
 // Wave S3: Facial morph animation controller — blink pulse + jaw lip-sync + closeup catchlight
