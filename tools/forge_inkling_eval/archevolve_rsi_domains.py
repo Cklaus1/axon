@@ -59,6 +59,7 @@ RSI_EXTRA_DOMAINS: Tuple[str, ...] = (
     "verifier", "surrogate", "router", "encoder", "diffusion",
     "control", "codec", "timeseries", "graph", "hypernet",
     "pde_field", "olm_pde_world", "causal_uplift", "formal_prover",
+    "frozen_backbone_graft",
 ) + GEN_DOMAINS
 
 # ---------------------------------------------------------------------------
@@ -1136,6 +1137,61 @@ class CandidateOperator(TokenMixerContract):
         return x + 0.35 * rot * progress_gate
 ''',
 
+    "graft_zero_init_causal_conv_gate": '''
+class CandidateOperator(TokenMixerContract):
+    """Zero-init causal depthwise Conv1d + SwiGLU graft; alpha=0 => identity."""
+    operator_kind = "token_mixer"
+    domain_mode = "frozen_backbone_graft"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.conv = nn.Conv1d(d_model, d_model, kernel_size=3, groups=d_model, bias=True)
+        self.gate_proj = nn.Linear(d_model, d_model)
+        self.val_proj = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        self.alpha = nn.Parameter(torch.zeros(1))
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        h = self.norm(x)
+        # Manual left-pad k-1: strictly causal, no future leakage.
+        padded = F.pad(h.transpose(1, 2), (2, 0))
+        conv_out = self.conv(padded).transpose(1, 2)
+        delta = self.out_proj(F.silu(self.gate_proj(conv_out)) * self.val_proj(conv_out))
+        return x + self.alpha * delta
+''',
+
+    "graft_zero_init_householder_lowrank": '''
+class CandidateOperator(TokenMixerContract):
+    """Zero-init low-rank bottleneck + Householder reflection graft; alpha=0 => identity."""
+    operator_kind = "token_mixer"
+    domain_mode = "frozen_backbone_graft"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.rank = max(4, d_model // 4)
+        self.down = nn.Linear(d_model, self.rank, bias=False)
+        self.up = nn.Linear(self.rank, d_model, bias=False)
+        self.house_v = nn.Parameter(torch.randn(d_model))
+        self.alpha = nn.Parameter(torch.zeros(1))
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        h = self.norm(x)
+        low = self.up(F.silu(self.down(h)))
+        v = F.normalize(self.house_v, dim=-1, eps=1e-6).to(low.dtype)
+        delta = low - 2.0 * (low * v).sum(dim=-1, keepdim=True) * v
+        return x + self.alpha * delta
+''',
+
 }
 
 # Merge the 14 generative domains' seeds into the RSI seed registry.
@@ -1665,6 +1721,75 @@ def eval_operator_rsi_domain(
 
     if domain not in RSI_EXTRA_DOMAINS:
         raise ValueError(f"Unsupported RSI extra domain: {domain!r}; expected one of {RSI_EXTRA_DOMAINS}")
+
+    if domain == "frozen_backbone_graft":
+        torch.manual_seed(seed)
+        gen_tr = torch.Generator().manual_seed(seed)
+        gen_va = torch.Generator().manual_seed(seed + 1337)
+        vocab = 32
+        op = op_cls(d_model=d_model, n_heads=4).to(device)
+        head = nn.Linear(d_model, vocab).to(device)
+        for p in head.parameters():
+            p.requires_grad_(False)
+        with torch.no_grad():
+            head.weight.mul_(0.1)
+        opt = torch.optim.AdamW([p for p in op.parameters() if p.requires_grad], lr=lr, weight_decay=0.01)
+
+        def _batch(gen, bs):
+            x = torch.randn(bs, seq_len, d_model, generator=gen).to(device)
+            with torch.no_grad():
+                frozen = head(x)
+                y = (frozen + 0.5 * torch.randn(frozen.shape, generator=gen).to(device)).argmax(dim=-1)
+            return x, y
+
+        def _loss_and_kl(x, y):
+            with torch.no_grad():
+                frozen = head(x)
+            new = head(op(x))
+            ce = F.cross_entropy(new.reshape(-1, vocab), y.reshape(-1))
+            kl = F.kl_div(F.log_softmax(new.float(), dim=-1), F.log_softmax(frozen.float(), dim=-1), log_target=True, reduction="batchmean")
+            return ce + 0.5 * kl, ce, kl
+
+        x0, y0 = _batch(gen_tr, batch_size)
+        with torch.no_grad():
+            init_loss, _, _ = _loss_and_kl(x0, y0)
+        t0 = time.perf_counter()
+        op.train()
+        for _ in range(steps):
+            x, y = _batch(gen_tr, batch_size)
+            opt.zero_grad(set_to_none=True)
+            loss, _, _ = _loss_and_kl(x, y)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(op.parameters(), 1.0)
+            opt.step()
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        wall_s = max(1e-4, time.perf_counter() - t0)
+        speed = (steps * batch_size * seq_len) / wall_s
+        op.eval()
+        with torch.no_grad():
+            x_ev, y_ev = _batch(gen_va, batch_size)
+            _, final_ce, final_kl_t = _loss_and_kl(x_ev, y_ev)
+        final_kl = float(final_kl_t.item())
+        loss_drop_pct = max(0.0, 100.0 * (float(init_loss.item()) - float(final_ce.item())) / max(1e-6, float(init_loss.item())))
+        iso_score = max(0.1, (loss_drop_pct / 10.0) * (1.0 if final_kl <= 0.05 else max(0.1, 0.05 / max(final_kl, 1e-6)))) * math.log1p(speed / 1000.0)
+        prh = {"prh_align": 0.0, "sigreg_iso": 0.0}
+        if prh_fn is not None:
+            prh = prh_fn(op_cls, device=device, d_model=d_model, n_heads=4, seed=seed, trained_op=op)
+        return {
+            "domain": domain,
+            "iso_score": round(float(iso_score), 4),
+            "speed": round(float(speed), 1),
+            "speed_unit": "tok/s",
+            "capability": round(max(0.0, min(1.0, loss_drop_pct / 100.0)), 4),
+            "primary_str": f"kl={final_kl:.4f} drop={loss_drop_pct:.1f}%",
+            "wall_s": round(float(wall_s), 3),
+            "params": int(sum(p.numel() for p in op.parameters())),
+            "prh_align": prh["prh_align"],
+            "sigreg_iso": prh["sigreg_iso"],
+            "final_kl": round(final_kl, 6),
+            "loss_drop_pct": round(float(loss_drop_pct), 4),
+        }
 
     torch.manual_seed(seed)
     gen_tr = torch.Generator().manual_seed(seed)
@@ -2238,6 +2363,7 @@ def run_self_test() -> Dict[str, Any]:
         "olm_pde_world": "olm_jepa_spectral_predictor_corrector",
         "causal_uplift": "causal_dragonnet_propensity_mixer",
         "formal_prover": "prover_tree_belief_gru",
+        "frozen_backbone_graft": "graft_zero_init_causal_conv_gate",
     }
     # Add one representative seed per generative domain (first seed whose
     # source declares a matching domain_mode) so the self-test covers all

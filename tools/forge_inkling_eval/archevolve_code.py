@@ -1924,6 +1924,35 @@ def _make_world_batch(batch_size: int, seq_len: int, state_dim: int, n_actions: 
     return torch.stack(states, dim=1).to(device), actions.to(device), torch.stack(next_states, dim=1).to(device)
 
 
+def measure_hardware_roofline_factor(op_cls, device, d_model: int = 64, n_heads: int = 4) -> tuple[float, dict[str, Any]]:
+    """Time single-token decode steps and map latency to a bounded roofline multiplier."""
+    torch.manual_seed(42)
+    op = op_cls(d_model=d_model, n_heads=n_heads).to(device)
+    op.eval()
+    x = torch.randn(1, 1, d_model, device=device)
+    if device.type == "cuda":
+        torch.cuda.synchronize()
+        torch.cuda.reset_peak_memory_stats(device)
+        mem_before = torch.cuda.memory_allocated(device)
+    with torch.no_grad():
+        for _ in range(4):
+            op(x)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(8):
+            op(x)
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        elapsed = time.perf_counter() - t0
+    decode_step_us = (elapsed / 8.0) * 1e6
+    vram_delta_kb = 0.0
+    if device.type == "cuda":
+        vram_delta_kb = max(0.0, (torch.cuda.max_memory_allocated(device) - mem_before) / 1024.0)
+    roofline_factor = max(0.70, min(1.15, 1.05 / (1.0 + max(0.0, (decode_step_us - 400.0) / 2000.0))))
+    return float(roofline_factor), {"decode_step_us": round(float(decode_step_us), 3), "vram_delta_kb": round(float(vram_delta_kb), 3)}
+
+
 def eval_operator_llm(
     op_cls: Type[TokenMixerContract],
     device: torch.device,
@@ -1987,6 +2016,8 @@ def eval_operator_llm(
     ind_acc = sum(ind_accs) / len(ind_accs)
     # Iso-wallclock score: higher is better (quality * log speed)
     iso_score = (max(0.1, 8.0 - val_bpb) + 1.5 * ind_acc) * math.log1p(tok_per_s / 1000.0)
+    roofline_factor, rf_meta = measure_hardware_roofline_factor(op_cls, device, d_model=d_model, n_heads=4)
+    iso_score *= roofline_factor
 
     prh = eval_prh_alignment(op_cls, device=device, d_model=d_model, n_heads=4, seed=seed, trained_op=model.blocks[0][0])
 
@@ -1997,6 +2028,8 @@ def eval_operator_llm(
         "tok_per_s": round(tok_per_s, 1),
         "wall_s": round(wall_s, 3),
         "iso_score": round(iso_score, 4),
+        "roofline_factor": round(roofline_factor, 4),
+        "decode_step_us": rf_meta['decode_step_us'],
         "params": int(sum(p.numel() for p in model.parameters())),
         "prh_align": prh['prh_align'],
         "sigreg_iso": prh['sigreg_iso'],

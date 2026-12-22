@@ -62,7 +62,7 @@ STAGE4_CHAMPION_TARGETS: list[tuple[str, str, str, str]] = [
     ("vla_motor_champion", "vla_action_gen", "", "CereWorld VLA Motor Action Generation Champion"),
     ("formal_prover_champion", "formal_prover", "", "CereWorld Formal Proof / Lean-4 Tactic Operator"),
     ("speech_duplex_champion", "speech_duplex", "", "CereWorld Full-Duplex Streaming Speech Operator"),
-    ("frozen_backbone_graft_champion", "llm", "", "CereWorld Frozen-Backbone Zero-Init Bounded-KL Graft Operator"),
+    ("frozen_backbone_graft_champion", "frozen_backbone_graft", "", "CereWorld Frozen-Backbone Zero-Init Bounded-KL Graft Operator"),
 ]
 
 
@@ -83,6 +83,8 @@ def select_champion_from_archive(
         if str(e.get("domain") or "") == domain and str(e.get("source") or "").strip()
     ]
     if not elites:
+        if domain == "frozen_backbone_graft":
+            return select_champion_from_archive(archive_path, "llm", name_prefix)
         return None
     if name_prefix:
         pref_matches = [e for e in elites if str(e.get("name") or "").startswith(name_prefix)]
