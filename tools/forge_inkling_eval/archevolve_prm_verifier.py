@@ -79,12 +79,13 @@ class ArchEvolvePRMVerifier(nn.Module):
         self.block = ArchEvolveVerifierBlock(d_model=d_model)
         self.head = nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model, 1))
         self.log_temp = nn.Parameter(torch.zeros(1))
+        self.platt_bias = nn.Parameter(torch.zeros(1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """x: [B, T, in_dim] -> calibrated logits [B, T]."""
         h = self.block(self.in_proj(x))
-        temp = torch.exp(self.log_temp).clamp(0.25, 4.0)
-        return self.head(h).squeeze(-1) / temp
+        temp = torch.exp(self.log_temp).clamp(0.25, 5.0)
+        return (self.head(h).squeeze(-1) + self.platt_bias.clamp(-3.0, 3.0)) / temp
 
 
 class L39HiddenStateVerifierHead(nn.Module):
@@ -98,11 +99,12 @@ class L39HiddenStateVerifierHead(nn.Module):
         self.block=ArchEvolveVerifierBlock(d_model=d_model)
         self.head=nn.Sequential(nn.LayerNorm(d_model), nn.Linear(d_model,1))
         self.log_temp=nn.Parameter(torch.zeros(1))
+        self.platt_bias=nn.Parameter(torch.zeros(1))
     def forward(self, hidden: torch.Tensor, meta: torch.Tensor) -> torch.Tensor:
         h=torch.cat([self.hidden_proj(hidden), self.meta_proj(meta)], dim=-1)
         h=self.block(self.fuse(h))
-        temp=torch.exp(self.log_temp).clamp(0.25,4.0)
-        return self.head(h).squeeze(-1)/temp
+        temp=torch.exp(self.log_temp).clamp(0.25,5.0)
+        return (self.head(h).squeeze(-1)+self.platt_bias.clamp(-3.0,3.0))/temp
 
 _PRM_CACHE: dict[str, tuple[ArchEvolvePRMVerifier, dict[str, Any]]] = {}
 _PRM_CACHE_LOCK = threading.Lock()
@@ -134,7 +136,7 @@ def _load_calibrated_prm(
             in_dim=int(ckpt.get("in_dim", 6)),
             d_model=int(ckpt.get("d_model", 32)),
         )
-        model.load_state_dict(ckpt["state_dict"])
+        model.load_state_dict(ckpt["state_dict"], strict=False)
         model.eval()
         meta = {k: v for k, v in ckpt.items() if k != "state_dict"}
         result = (model, meta)
@@ -174,7 +176,7 @@ def _load_l39_hidden_critic(checkpoint_path: Path = DEFAULT_L39_CRITIC_PT) -> tu
             d_meta=int(ckpt.get("d_meta", FEATURE_DIM)),
             d_model=int(ckpt.get("d_model", 64)),
         )
-        model.load_state_dict(ckpt["state_dict"])
+        model.load_state_dict(ckpt["state_dict"], strict=False)
         model.eval()
         meta = {k: v for k, v in ckpt.items() if k != "state_dict"}
         result = (model, meta)
@@ -648,20 +650,27 @@ def train_l39_hidden_critic_from_tensors(hiddens, metas, labels, out_pt=DEFAULT_
         loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step()
     model.eval()
     with torch.no_grad():
-        raw_cal = (model(_sub(cal_i, hiddens), _sub(cal_i, metas))[:, -1] * torch.exp(model.log_temp).clamp(0.25, 4.0)).detach()
-    best_t, best_nll = 1.0, float("inf")
-    for t_cand in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5]:
-        nll = float(F.binary_cross_entropy_with_logits(raw_cal / t_cand, y[cal_i]).item())
-        if nll < best_nll: best_nll, best_t = nll, t_cand
+        raw_cal = model.head(model.block(model.fuse(torch.cat([model.hidden_proj(_sub(cal_i, hiddens)), model.meta_proj(_sub(cal_i, metas))], dim=-1)))).squeeze(-1)[:, -1].detach()
+    log_t = torch.zeros(1, requires_grad=True)
+    bias = torch.zeros(1, requires_grad=True)
+    opt_c = torch.optim.Adam([log_t, bias], lr=0.05)
+    for _ in range(80):
+        opt_c.zero_grad()
+        cald = (raw_cal + bias.clamp(-3.0, 3.0)) / torch.exp(log_t).clamp(0.25, 5.0)
+        loss = F.binary_cross_entropy_with_logits(cald, y[cal_i]) + 1e-3 * (log_t.pow(2) + bias.pow(2))
+        loss.backward(); opt_c.step()
     with torch.no_grad():
-        model.log_temp.fill_(math.log(best_t))
+        model.log_temp.data.copy_(log_t.detach().clamp(-1.386, 1.609))
+        model.platt_bias.data.copy_(bias.detach().clamp(-3.0, 3.0))
+        best_t = float(torch.exp(model.log_temp).clamp(0.25, 5.0).item())
+        best_b = float(model.platt_bias.clamp(-3.0, 3.0).item())
         va_probs = torch.sigmoid(model(_sub(va_i, hiddens), _sub(va_i, metas))[:, -1]).tolist()
     va_auc, va_ece = compute_auc_ece(va_probs, [labels[i] for i in va_i])
     out_pt.parent.mkdir(parents=True, exist_ok=True); out_json.parent.mkdir(parents=True, exist_ok=True)
     tmp_pt = out_pt.with_suffix(f".pt.tmp.{os.getpid()}")
-    torch.save({"schema": f"{SCHEMA}.l39_hidden_critic/1", "d_hidden": int(hiddens.shape[-1]), "d_meta": FEATURE_DIM, "d_model": 64, "state_dict": model.state_dict(), "val_auc": va_auc, "val_ece": va_ece, "temperature": best_t, "train_n": len(tr_i), "val_n": len(va_i)}, tmp_pt)
+    torch.save({"schema": f"{SCHEMA}.l39_hidden_critic/1", "d_hidden": int(hiddens.shape[-1]), "d_meta": FEATURE_DIM, "d_model": 64, "state_dict": model.state_dict(), "val_auc": va_auc, "val_ece": va_ece, "temperature": best_t, "platt_bias": round(best_b, 4), "train_n": len(tr_i), "val_n": len(va_i)}, tmp_pt)
     os.replace(tmp_pt, out_pt)
-    report = {"ok": True, "schema": f"{SCHEMA}.l39_hidden_critic/1", "ts_utc": datetime.now(timezone.utc).isoformat(), "d_hidden": int(hiddens.shape[-1]), "d_meta": FEATURE_DIM, "d_model": 64, "train_n": len(tr_i), "cal_n": len(cal_i), "val_n": len(va_i), "val_auc": va_auc, "val_ece": va_ece, "temperature": best_t, "checkpoint": str(out_pt), "report": str(out_json), "wrong_acc": 0}
+    report = {"ok": True, "schema": f"{SCHEMA}.l39_hidden_critic/1", "ts_utc": datetime.now(timezone.utc).isoformat(), "d_hidden": int(hiddens.shape[-1]), "d_meta": FEATURE_DIM, "d_model": 64, "train_n": len(tr_i), "cal_n": len(cal_i), "val_n": len(va_i), "val_auc": va_auc, "val_ece": va_ece, "temperature": best_t, "platt_bias": round(best_b, 4), "checkpoint": str(out_pt), "report": str(out_json), "wrong_acc": 0}
     tmp_j = out_json.with_suffix(f".json.tmp.{os.getpid()}"); tmp_j.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8"); os.replace(tmp_j, out_json)
     return report
 
@@ -793,6 +802,7 @@ def run_self_test() -> dict[str, Any]:
         syn_h[[i for i, y in enumerate(syn_y) if y == 1]] += 2.0
         l39_rep = train_l39_hidden_critic_from_tensors(syn_h, syn_m, syn_y, Path(td) / "l39.pt", Path(td) / "l39.json", epochs=40, seed=42)
         assert l39_rep.get("ok") is True and l39_rep.get("val_auc", 0) >= 0.85 and l39_rep.get("wrong_acc") == 0, l39_rep
+        assert "platt_bias" in l39_rep, l39_rep
         assert (Path(td) / "l39.pt").is_file() and (Path(td) / "l39.json").is_file(), l39_rep
         # Live L39 hidden-state critic inference scoring (both hidden sources + missing checkpoint).
         l39_ckpt = Path(td) / "l39.pt"
