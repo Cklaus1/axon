@@ -294,7 +294,7 @@ def check_model_readiness(model_dir: Path) -> Dict[str, Any]:
                 elif e.is_file():
                     yield e
 
-    for fp in _bounded_files(model_dir, 2):
+    for fp in _bounded_files(model_dir, 4):
         low = fp.name.lower()
         if any(low.endswith(sfx) for sfx in INCOMPLETE_SUFFIXES):
             info["active_incomplete"] += 1
@@ -843,6 +843,9 @@ def run_self_test() -> Dict[str, Any]:
         (deep / "assets" / "a" / "b" / "c" / "d").mkdir(parents=True)
         (deep / "assets" / "a" / "b" / "c" / "d" / "model.safetensors").write_bytes(b"N" * 9999)
         (deep / "assets" / "a" / "b" / "c" / "d" / "junk.incomplete").write_bytes(b"N")
+        # Depth-3 valid weights (distilled/general/edge/*.pt) must be detected
+        (deep / "distilled" / "general" / "edge").mkdir(parents=True)
+        (deep / "distilled" / "general" / "edge" / "ema_bf16.pt").write_bytes(b"P" * 64)
         (deep / "config.json").write_text('{"model_type": "deep"}')
         (deep / "model.safetensors").write_bytes(b"W" * 10)
         dl = deep / ".cache" / "huggingface" / "download"
@@ -851,9 +854,14 @@ def run_self_test() -> Dict[str, Any]:
         _t0 = _time.monotonic()
         deep_info = check_model_readiness(deep)
         assert _time.monotonic() - _t0 < 2.0, "deep-noise scan must be bounded/fast"
-        assert deep_info["total_bytes"] == 10, f"deep noise leaked: {deep_info}"
+        assert deep_info["total_bytes"] == 10 + 64, f"depth-3 weight not counted: {deep_info}"
         assert deep_info["active_incomplete"] == 1, f"nested .incomplete missed: {deep_info}"
         assert deep_info["readiness"] == IN_PROGRESS
+        # Depth-3 weight detection without incomplete marker => READY
+        (deep / ".cache" / "huggingface" / "download" / "model.safetensors.incomplete").unlink(missing_ok=True)
+        deep_ok = check_model_readiness(deep)
+        assert deep_ok["weight_files"] >= 2, f"depth-3 .pt weight missed: {deep_ok}"
+        assert deep_ok["readiness"] == READY, f"depth-3 weights not READY: {deep_ok}"
 
         # 2. Seed Track 5 upcoming/newly-downloaded models (including multi-shard, versioned music & weight-only .gguf!)
         assert _match_domain("ASLP-lab--DiffRhythm2") == ("music_audio", "asset_factory_slot")
