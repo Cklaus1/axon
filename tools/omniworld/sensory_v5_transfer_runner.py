@@ -273,28 +273,52 @@ def check_model_readiness(model_dir: Path) -> Dict[str, Any]:
     if not model_dir.is_dir():
         return info
 
-    for root, dirs, files in os.walk(model_dir):
-        # Skip .git internals while STILL inspecting .cache/huggingface/download for .incomplete!
-        if ".git" in dirs:
-            dirs.remove(".git")
-        for fn in files:
-            low = fn.lower()
-            fp = Path(root) / fn
-            if any(low.endswith(sfx) for sfx in INCOMPLETE_SUFFIXES):
-                info["active_incomplete"] += 1
+    skip_dirs = {".git", "assets", "examples", "docs", "images", "samples",
+                 "videos", "logs", ".cache"}
+
+    def _bounded_files(base: Path, max_depth: int):
+        """Yield files at relative depth <= max_depth (1=top-level), pruning skip_dirs."""
+        stack = [(base, 1)]
+        while stack:
+            d, depth = stack.pop()
+            try:
+                entries = list(d.iterdir())
+            except OSError:
                 continue
-            if low.endswith(WEIGHT_EXTS):
-                info["weight_files"] += 1
-                if low.endswith(STANDALONE_WEIGHT_EXTS):
-                    info["standalone_weights"] += 1
-                try:
-                    info["total_bytes"] += fp.stat().st_size
-                except OSError:
-                    pass
-            elif low in CONFIG_FILES:
-                info["has_config"] = True
-            elif low in INDEX_FILES:
-                info["has_index"] = True
+            for e in entries:
+                if e.is_dir():
+                    if e.name in skip_dirs:
+                        continue
+                    if depth < max_depth:
+                        stack.append((e, depth + 1))
+                elif e.is_file():
+                    yield e
+
+    for fp in _bounded_files(model_dir, 2):
+        low = fp.name.lower()
+        if any(low.endswith(sfx) for sfx in INCOMPLETE_SUFFIXES):
+            info["active_incomplete"] += 1
+            continue
+        if low.endswith(WEIGHT_EXTS):
+            info["weight_files"] += 1
+            if low.endswith(STANDALONE_WEIGHT_EXTS):
+                info["standalone_weights"] += 1
+            try:
+                info["total_bytes"] += fp.stat().st_size
+            except OSError:
+                pass
+        elif low in CONFIG_FILES:
+            info["has_config"] = True
+        elif low in INDEX_FILES:
+            info["has_index"] = True
+
+    # Dedicated fast scan: active downloads live under .cache/huggingface/download
+    # (pruned above); check only for incomplete markers, bounded to depth 2.
+    dl = model_dir / ".cache" / "huggingface" / "download"
+    if dl.is_dir():
+        for fp in _bounded_files(dl, 2):
+            if fp.name.lower().endswith(INCOMPLETE_SUFFIXES):
+                info["active_incomplete"] += 1
 
     info["total_gb"] = round(info["total_bytes"] / (1024.0 ** 3), 3)
 
@@ -304,8 +328,6 @@ def check_model_readiness(model_dir: Path) -> Dict[str, Any]:
         info["has_config"] or info["has_index"] or info["standalone_weights"] > 0
     ):
         info["readiness"] = READY
-    elif info["weight_files"] > 0 or info["has_config"] or info["has_index"]:
-        info["readiness"] = PARTIAL
     else:
         info["readiness"] = PARTIAL
     return info
@@ -813,6 +835,24 @@ def run_self_test() -> Dict[str, Any]:
         assert check_model_readiness(m_partial)["readiness"] == PARTIAL
         assert check_model_readiness(nas / "nvidia--Cosmos-Transfer1-7B")["readiness"] == MISSING
 
+        # 1b. Bounded scan: deep (>2) noise ignored & fast; nested .cache download .incomplete detected
+        import time as _time
+        deep = root / "deep--Noise-Model"  # outside nas: must not pollute Track 5 discovery
+        (deep / "assets" / "a" / "b" / "c" / "d").mkdir(parents=True)
+        (deep / "assets" / "a" / "b" / "c" / "d" / "model.safetensors").write_bytes(b"N" * 9999)
+        (deep / "assets" / "a" / "b" / "c" / "d" / "junk.incomplete").write_bytes(b"N")
+        (deep / "config.json").write_text('{"model_type": "deep"}')
+        (deep / "model.safetensors").write_bytes(b"W" * 10)
+        dl = deep / ".cache" / "huggingface" / "download"
+        dl.mkdir(parents=True)
+        (dl / "model.safetensors.incomplete").write_bytes(b"x")
+        _t0 = _time.monotonic()
+        deep_info = check_model_readiness(deep)
+        assert _time.monotonic() - _t0 < 2.0, "deep-noise scan must be bounded/fast"
+        assert deep_info["total_bytes"] == 10, f"deep noise leaked: {deep_info}"
+        assert deep_info["active_incomplete"] == 1, f"nested .incomplete missed: {deep_info}"
+        assert deep_info["readiness"] == IN_PROGRESS
+
         # 2. Seed Track 5 upcoming/newly-downloaded models (including multi-shard & weight-only .gguf!)
         upcoming_specs = [
             ("acme--NextGen-GBuffer-Transfer-4B", "gbuffer_video_transfer", "zero_drift_graft", 3),
@@ -922,7 +962,7 @@ def main() -> int:
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
 
-    scan_only = bool(args.scan_only and not args.run_once)
+    scan_only = not args.run_once  # default scan-only; --run-once opts into writes
     res = scan_and_run(
         queue_path=args.queue_path,
         nas_root=args.nas_root,
