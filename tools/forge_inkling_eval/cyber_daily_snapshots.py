@@ -616,6 +616,16 @@ def record_daily_snapshot(
             if not isinstance(entries, list):
                 entries = lb if isinstance(lb, list) else []
             for _e in entries:
+                if isinstance(_e, dict) and _e.get("id") == "sec_bench_pro":
+                    _sp = _e.get("cereworld") if isinstance(_e.get("cereworld"), dict) else {}
+                    _sp_passed = _sp.get("n_passed")
+                    _sp_eval = _sp.get("n_evaluated")
+                    _sp_pct = _sp.get("pass_rate_pct")
+                    if isinstance(_sp_passed, int) and isinstance(_sp_eval, int) and _sp_eval > 0:
+                        if sb_pro_total is None or _sp_eval > sb_pro_total or _sp_passed > (sb_pro_passed or 0):
+                            sb_pro_passed = _sp_passed
+                            sb_pro_total = _sp_eval
+                            sb_pro_pct = round(float(_sp_pct), 2) if isinstance(_sp_pct, (int, float)) else round(100.0 * _sp_passed / _sp_eval, 2)
                 if isinstance(_e, dict) and _e.get("id") == "cwe_bench_v2":
                     _cw = _e.get("cereworld") if isinstance(_e.get("cereworld"), dict) else {}
                     if isinstance(_cw.get("pass_at_k_pct"), (int, float)):
@@ -624,7 +634,6 @@ def record_daily_snapshot(
                         cwe_passed = _cw["n_passed"]
                     if isinstance(_cw.get("n_valid"), (int, float)):
                         cwe_valid = _cw["n_valid"]
-                    break
         rsi_dir = eff_nas_bench.parent / "cyber_rsi"
         if rsi_dir.is_dir():
             union_cves: set[str] = set()
@@ -861,6 +870,18 @@ class CyberDailySnapshotsTests(unittest.TestCase):
             md = (tdir / "CYBER_PROGRESS_DASHBOARD.md").read_text(encoding="utf-8")
             self.assertIn("CWE-Bench v2", md)
             self.assertIn("21.43%", md)
+
+    def test_sec_bench_pro_peer_leaderboard(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tdir = root / "tel"; bench_dir = root / "benchmarks"
+            tdir.mkdir(); bench_dir.mkdir(parents=True)
+            (bench_dir / "peer_leaderboard.json").write_text(json.dumps({"benchmarks": [{"id": "sec_bench_pro", "cereworld": {"n_passed": 16, "n_evaluated": 183, "pass_rate_pct": 8.74}}]}), encoding="utf-8")
+            res = record_daily_snapshot(telemetry_dir=tdir, nas_bench_dir=bench_dir, mirror_nas_dir=root / "mirror", date_utc="2026-12-20")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["latest"]["secbench_pro_passed"], 16)
+            self.assertEqual(res["latest"]["secbench_pro_total"], 183)
+            self.assertEqual(res["latest"]["secbench_pro_pct"], 8.74)
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
