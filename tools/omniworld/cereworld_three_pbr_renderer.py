@@ -9981,6 +9981,26 @@ window.__cereAvatarCreator = (() => {
     return state.tab;
   };
 
+  const generateFromPhoto = async (dataUrlOrB64, likenessMode) => {
+    const r = await fetch('/v1/cereworld/avatar/from_photo', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        image_base64: String(dataUrlOrB64 || ''),
+        world_id: _initWorldId,
+        player_id: state.spec.player_id || 'player_1',
+        likeness_mode: likenessMode || undefined,
+      }),
+    });
+    const d = await r.json().catch(() => ({ ok: false }));
+    if (d && d.ok && d.runtime) {
+      state.spec = { ...state.spec, ...d.runtime.avatar };
+      state.dnaCode = d.dna_code || '';
+      applyToLiveRig(d.runtime);
+      renderModal();
+    }
+    return d;
+  };
+
   const generateFromPrompt = async (promptText) => {
     const r = await fetch('/v1/cereworld/avatar/from_prompt', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -10046,7 +10066,7 @@ window.__cereAvatarCreator = (() => {
     if (!modalEl || !state.open) return;
     const tabs = [
       ['origin', 'Origin & Body'], ['face', 'Face & Eyes'], ['hair', 'Hair & Beard'],
-      ['wardrobe', 'Wardrobe & Dye'], ['voice', 'Voice & Pet'], ['prompt', 'AI Prompt / DNA'],
+      ['wardrobe', 'Wardrobe & Dye'], ['voice', 'Voice & Pet'], ['prompt', 'Photo / Prompt / DNA'],
     ];
     const tabBtns = tabs.map(([id, lbl]) =>
       `<button data-av-tab="${id}" style="padding:5px 9px;border-radius:6px;border:1px solid #334155;background:${state.tab === id ? '#2563eb' : '#0f172a'};color:#f8fafc;font-size:11px;cursor:pointer;">${lbl}</button>`
@@ -10108,9 +10128,18 @@ window.__cereAvatarCreator = (() => {
             ${['starter_in_creator', 'hybrid', 'earn_in_world', 'disabled'].map((m) => `<option value="${m}" ${m === pol.pet_policy ? 'selected' : ''}>${m}</option>`).join('')}
           </select></label>
           <label style="display:flex;align-items:center;gap:6px;margin-top:4px;"><input type="checkbox" id="cere-av-cross-world" ${pol.allow_cross_world_cosmetics ? 'checked' : ''}/> Allow Cross-World Cosmetics</label>
+          <label style="display:flex;align-items:center;gap:6px;margin-top:4px;"><input type="checkbox" id="cere-av-allow-photo" ${pol.allow_photo_to_avatar !== false ? 'checked' : ''}/> Allow Profile Photo-to-Avatar</label>
         </div>`;
     } else {
+      const pol = (catalog && catalog.world_policy) || { allow_photo_to_avatar: true, photo_likeness_mode: 'world_matched' };
+      const photoBlock = pol.allow_photo_to_avatar !== false
+        ? `<div style="margin-bottom:8px;padding:6px;border:1px solid #334155;border-radius:6px;background:#0f172a;">
+             <div style="font-size:11px;color:#38bdf8;margin-bottom:4px;">Profile Photo → Avatar (${escHtml(pol.photo_likeness_mode || 'world_matched')}, raw photo never stored)</div>
+             <input type="file" id="cere-av-photo-file" accept="image/png,image/jpeg,image/webp" style="width:100%;font-size:11px;color:#cbd5e1;"/>
+           </div>`
+        : `<div style="margin-bottom:8px;padding:6px;border:1px solid #475569;border-radius:6px;background:#0f172a;font-size:11px;color:#94a3b8;">🔒 Profile Photo-to-Avatar disabled by World Creator</div>`;
       bodyHtml = `
+        ${photoBlock}
         <label style="display:block;margin:6px 0;font-size:12px;">AI Prompt-to-Avatar <input id="cere-av-prompt" placeholder="scarred silver-haired samurai with emerald eyes" style="width:100%;padding:5px;background:#1e293b;color:#fff;border:1px solid #475569;border-radius:4px;"/></label>
         <button id="cere-av-gen" style="margin:4px 0;padding:6px 10px;background:#7c3aed;color:#fff;border:none;border-radius:6px;cursor:pointer;">Generate from Prompt</button>
         <label style="display:block;margin:8px 0 4px;font-size:11px;">Shareable DNA Code <input id="cere-av-dna" value="${escHtml(state.dnaCode)}" style="width:100%;padding:4px;background:#0f172a;color:#93c5fd;border:1px solid #334155;font-family:monospace;font-size:10px;"/></label>
@@ -10147,6 +10176,15 @@ window.__cereAvatarCreator = (() => {
     const im = modalEl.querySelector('#cere-av-imp'); if (im) im.addEventListener('click', () => { const p = modalEl.querySelector('#cere-av-dna'); if (p) importDna(p.value); });
     const ppEl = modalEl.querySelector('#cere-av-pet-policy'); if (ppEl) ppEl.addEventListener('change', () => updateWorldPolicy({ pet_policy: ppEl.value }));
     const cwEl = modalEl.querySelector('#cere-av-cross-world'); if (cwEl) cwEl.addEventListener('change', () => updateWorldPolicy({ allow_cross_world_cosmetics: Boolean(cwEl.checked) }));
+    const phPolEl = modalEl.querySelector('#cere-av-allow-photo'); if (phPolEl) phPolEl.addEventListener('change', () => updateWorldPolicy({ allow_photo_to_avatar: Boolean(phPolEl.checked) }));
+    const phFileEl = modalEl.querySelector('#cere-av-photo-file');
+    if (phFileEl) phFileEl.addEventListener('change', () => {
+      const f = phFileEl.files && phFileEl.files[0];
+      if (!f) return;
+      const reader = new FileReader();
+      reader.onload = () => { if (typeof reader.result === 'string') generateFromPhoto(reader.result); };
+      reader.readAsDataURL(f);
+    });
   };
 
   const open = async () => {
@@ -10182,7 +10220,7 @@ window.__cereAvatarCreator = (() => {
   }
   loadCatalog();
   return {
-    open, close, setTab, randomize, generateFromPrompt, exportDna, importDna, saveAndApply,
+    open, close, setTab, randomize, generateFromPrompt, generateFromPhoto, exportDna, importDna, saveAndApply,
     setPreviewCamera, setPreviewLighting, playEmote, loadCatalog, updateWorldPolicy,
     getState: () => ({ ...state, catalogReady: Boolean(catalog && catalog.ok) }),
   };

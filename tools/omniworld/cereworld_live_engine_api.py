@@ -146,6 +146,7 @@ def handle_engine_status() -> tuple[int, dict[str, Any]]:
                 "POST /v1/cereworld/avatar/unlock_pet",
                 "POST /v1/cereworld/avatar/save",
                 "POST /v1/cereworld/avatar/from_prompt",
+                "POST /v1/cereworld/avatar/from_photo",
                 "GET /v1/cereworld/recipe_bench",
                 "GET /v1/cereworld/recipe_bench/scaffold",
                 "GET /v1/cereworld/cerebuild/manifest",
@@ -1166,6 +1167,55 @@ def handle_avatar_from_prompt(body: dict[str, Any], *, db_path: Path | None = No
             mode = "prompt"
         compiled = avc.compile_runtime_avatar(spec, policy=pol, unlocked_pets=unlocked)
         return 200, {"ok": True, "mode": mode, "runtime": compiled, "dna_code": avc.encode_dna_code(spec)}
+    except ValueError as exc:
+        return 400, {"ok": False, "error": str(exc)[:200]}
+    finally:
+        store.close()
+
+
+def handle_avatar_from_photo(body: dict[str, Any], *, db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
+    """Convert an uploaded human profile photo (base64 PNG/JPEG/WebP) into a world-scoped avatar.
+
+    Enforces World Creator `allow_photo_to_avatar` policy (403 when disabled) and never stores raw photo bytes.
+    """
+    import base64
+    import cereworld_avatar_creator as avc  # type: ignore[import-not-found]
+
+    wid = _safe_id(body.get("world_id"), "aethergate_frontier")
+    pid = _safe_id(body.get("player_id"), "player_1")
+    raw_b64 = str(body.get("image_base64") or body.get("photo_base64") or "").strip()
+    likeness_mode = body.get("likeness_mode")
+    if not raw_b64:
+        return 400, {"ok": False, "error": "image_base64 is required"}
+    if "," in raw_b64 and raw_b64.lower().startswith("data:"):
+        raw_b64 = raw_b64.split(",", 1)[1].strip()
+    try:
+        image_bytes = base64.b64decode(raw_b64, validate=True)
+    except Exception:
+        return 400, {"ok": False, "error": "invalid base64 image payload"}
+
+    store = avc.PlayerAvatarStore(db_path=db_path or avc.DEFAULT_DB)
+    try:
+        pol = store.get_world_policy(wid)
+        unlocked = store.list_unlocked_pets(pid, wid)
+        spec, photo_analysis = avc.generate_avatar_from_photo(
+            image_bytes,
+            world_id=wid,
+            policy=pol,
+            unlocked_pets=unlocked,
+            likeness_mode=str(likeness_mode) if likeness_mode else None,
+        )
+        compiled = avc.compile_runtime_avatar(spec, policy=pol, unlocked_pets=unlocked, photo_analysis=photo_analysis)
+        return 200, {
+            "ok": True,
+            "mode": "photo_to_avatar",
+            "world_id": wid,
+            "runtime": compiled,
+            "dna_code": avc.encode_dna_code(spec),
+            "photo_analysis": photo_analysis,
+        }
+    except PermissionError as exc:
+        return 403, {"ok": False, "error": str(exc)[:200]}
     except ValueError as exc:
         return 400, {"ok": False, "error": str(exc)[:200]}
     finally:

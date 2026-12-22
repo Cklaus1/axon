@@ -216,6 +216,63 @@ class TestCereWorldAvatarCreator(unittest.TestCase):
             self.assertTrue(prof["ok"])
             self.assertEqual(len(prof["slots"]), 1)
 
+    def test_profile_photo_to_avatar_pipeline_and_creator_policy_gate(self) -> None:
+        import base64
+        import io
+        import numpy as np
+        from PIL import Image
+
+        # Synthesize a realistic 128x128 portrait PNG: blonde hair crown, warm tan face skin, emerald eye band
+        arr = np.full((128, 128, 3), (186, 142, 114), dtype=np.uint8)
+        arr[0:32, :, :] = (214, 186, 118)       # blonde hair crown
+        arr[42:54, 38:56, :] = (40, 176, 104)   # emerald left iris
+        arr[42:54, 72:90, :] = (40, 176, 104)   # emerald right iris
+        buf = io.BytesIO()
+        Image.fromarray(arr, mode="RGB").save(buf, format="PNG")
+        png_b64 = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+
+        with tempfile.TemporaryDirectory(prefix="av_photo_") as td:
+            db = Path(td) / "avatars.sqlite3"
+            # 1. Enabled by default -> 200 OK with extracted features, world-scoped wardrobe & privacy invariant
+            code, res = api.handle_avatar_from_photo(
+                {"world_id": "aethergate_frontier", "player_id": "selfie_1", "image_base64": png_b64},
+                db_path=db,
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["mode"], "photo_to_avatar")
+            self.assertFalse(res["photo_analysis"]["raw_photo_retained"])
+            self.assertEqual(res["photo_analysis"]["detected_format"], "png")
+            self.assertEqual(res["runtime"]["avatar"]["hair_color"], "blonde")
+            self.assertEqual(res["runtime"]["avatar"]["eye_color"], "emerald")
+            self.assertIn(res["runtime"]["avatar"]["wardrobe"], avc.WORLD_ASSET_ALLOWLISTS["aethergate_frontier"]["wardrobes"])
+            self.assertIn("photo_likeness_anchor", res["runtime"]["sensory_v6"]["identity_lock_anchor"])
+
+            # 2. World Creator disables allow_photo_to_avatar -> strictly 403 Forbidden
+            cp, _ = api.handle_avatar_world_policy(
+                "POST", {}, {"world_id": "aethergate_frontier", "allow_photo_to_avatar": False}, db_path=db
+            )
+            self.assertEqual(cp, 200)
+            code_denied, res_denied = api.handle_avatar_from_photo(
+                {"world_id": "aethergate_frontier", "player_id": "selfie_1", "image_base64": png_b64},
+                db_path=db,
+            )
+            self.assertEqual(code_denied, 403)
+            self.assertFalse(res_denied["ok"])
+            self.assertIn("disabled", res_denied["error"])
+
+            # 3. Invalid non-image payload -> 400 Bad Request
+            bad_b64 = base64.b64encode(b"not-a-real-image-file-bytes").decode("ascii")
+            code_bad, _ = api.handle_avatar_from_photo(
+                {"world_id": "neon_harbor", "image_base64": bad_b64}, db_path=db
+            )
+            self.assertEqual(code_bad, 400)
+
+            # 4. Oversized payload (>4 MiB) -> 400 Bad Request
+            huge = b"\x89PNG\r\n\x1a\n" + (b"\x00" * (avc.MAX_PHOTO_BYTES + 16))
+            with self.assertRaises(ValueError):
+                avc.generate_avatar_from_photo(huge, world_id="neon_harbor")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -14939,6 +14939,7 @@ def make_handler(engine: FusenRouterEngine):
                 "/v1/cereworld/pets/interact",
                 "/v1/cereworld/avatar/save",
                 "/v1/cereworld/avatar/from_prompt",
+                "/v1/cereworld/avatar/from_photo",
                 "/v1/cereworld/avatar/world_policy",
                 "/v1/cereworld/avatar/unlock_pet",
                 "/v1/cereworld/cerebuild/forge",
@@ -14953,7 +14954,7 @@ def make_handler(engine: FusenRouterEngine):
                 "/v1/cereworld/studio/export",
             ):
                 _route = urllib.parse.urlsplit(self.path).path
-                _max_len = 1_048_576 if _route == "/v1/cereworld/sensory/render" else 262_144
+                _max_len = 6_291_456 if _route == "/v1/cereworld/avatar/from_photo" else (1_048_576 if _route == "/v1/cereworld/sensory/render" else 262_144)
                 if length > _max_len:
                     self._send(413, "application/json", b'{"error":"payload_too_large"}')
                     return
@@ -14978,6 +14979,7 @@ def make_handler(engine: FusenRouterEngine):
                         handle_core_scars,
                         handle_core_tick,
                         handle_pets_interact,
+                        handle_avatar_from_photo,
                         handle_avatar_from_prompt,
                         handle_avatar_save,
                         handle_avatar_unlock_pet,
@@ -15015,6 +15017,8 @@ def make_handler(engine: FusenRouterEngine):
                         _code, _pay = handle_avatar_save(data)
                     elif _route == "/v1/cereworld/avatar/from_prompt":
                         _code, _pay = handle_avatar_from_prompt(data)
+                    elif _route == "/v1/cereworld/avatar/from_photo":
+                        _code, _pay = handle_avatar_from_photo(data)
                     elif _route == "/v1/cereworld/avatar/world_policy":
                         _code, _pay = handle_avatar_world_policy("POST", {}, data)
                     elif _route == "/v1/cereworld/avatar/unlock_pet":

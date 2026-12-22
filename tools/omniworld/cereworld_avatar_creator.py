@@ -16,6 +16,8 @@ DEFAULT_DB = Path("/var/lib/axon-forge/telemetry/cereworld_player_avatars.sqlite
 MAX_SLOTS = 8
 _HEX_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 VALID_PET_POLICIES = ("starter_in_creator", "earn_in_world", "hybrid", "disabled")
+VALID_LIKENESS_MODES = ("world_matched", "photoreal", "stylized")
+MAX_PHOTO_BYTES = 4 * 1024 * 1024  # 4 MiB hard upload limit
 
 
 def _sl(key: str, label: str, lo: float, hi: float, default: float, step: float = 1.0, kind: str = "float") -> dict[str, Any]:
@@ -398,6 +400,8 @@ def default_world_policy(world_id: str) -> dict[str, Any]:
         },
     )
     out = copy.deepcopy(base)
+    out.setdefault("allow_photo_to_avatar", True)
+    out.setdefault("photo_likeness_mode", "world_matched")
     out["world_id"] = wid
     out["world_locked"] = not bool(out.get("allow_cross_world_cosmetics", False))
     return out
@@ -412,6 +416,12 @@ def _normalize_policy(world_id: str, policy: dict[str, Any] | None) -> dict[str,
         base["pet_policy"] = pp
     if "allow_cross_world_cosmetics" in policy:
         base["allow_cross_world_cosmetics"] = bool(policy["allow_cross_world_cosmetics"])
+    if "allow_photo_to_avatar" in policy:
+        base["allow_photo_to_avatar"] = bool(policy["allow_photo_to_avatar"])
+    if "photo_likeness_mode" in policy:
+        lm = str(policy.get("photo_likeness_mode") or "").strip().lower()
+        if lm in VALID_LIKENESS_MODES:
+            base["photo_likeness_mode"] = lm
     if isinstance(policy.get("starter_pets"), list):
         base["starter_pets"] = [p for p in policy["starter_pets"] if p in PETS and p != "none"]
     if isinstance(policy.get("earnable_pets"), dict):
@@ -929,6 +939,8 @@ class PlayerAvatarStore:
             raise ValueError("policy patch must be an object")
         if "pet_policy" in patch and str(patch["pet_policy"]).strip().lower() not in VALID_PET_POLICIES:
             raise ValueError(f"pet_policy must be one of {', '.join(VALID_PET_POLICIES)}")
+        if "photo_likeness_mode" in patch and str(patch["photo_likeness_mode"]).strip().lower() not in VALID_LIKENESS_MODES:
+            raise ValueError(f"photo_likeness_mode must be one of {', '.join(VALID_LIKENESS_MODES)}")
         merged = {**cur, **patch}
         norm = _normalize_policy(wid, merged)
         self.conn.execute(
@@ -1022,11 +1034,205 @@ class PlayerAvatarStore:
         self.conn.close()
 
 
+_HAIR_RGB_REF: dict[str, tuple[int, int, int]] = {
+    "black": (24, 22, 24),
+    "dark_brown": (58, 40, 28),
+    "brown": (110, 74, 46),
+    "auburn": (132, 60, 38),
+    "blonde": (214, 186, 118),
+    "platinum": (228, 224, 214),
+    "ginger": (196, 108, 48),
+    "red": (168, 42, 34),
+    "silver": (176, 180, 188),
+    "white": (240, 240, 244),
+    "blue": (46, 98, 198),
+    "purple": (122, 64, 178),
+}
+
+_EYE_RGB_REF: dict[str, tuple[int, int, int]] = {
+    "amber": (205, 138, 42),
+    "blue": (52, 132, 218),
+    "brown": (98, 62, 38),
+    "crimson": (196, 44, 52),
+    "emerald": (40, 176, 104),
+    "gray": (138, 146, 154),
+    "gold": (224, 186, 56),
+    "green": (64, 152, 74),
+    "hazel": (134, 116, 62),
+    "violet": (138, 72, 202),
+    "silver": (190, 198, 210),
+}
+
+
+def _detect_image_format(image_bytes: bytes) -> str:
+    if len(image_bytes) < 12:
+        raise ValueError("image payload too small")
+    if image_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if image_bytes.startswith(b"\xff\xd8\xff"):
+        return "jpeg"
+    if image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
+        return "webp"
+    raise ValueError("unsupported image format; upload PNG, JPEG, or WebP")
+
+
+def _nearest_color(rgb: tuple[float, float, float], ref: dict[str, tuple[int, int, int]]) -> str:
+    best_name, best_d = next(iter(ref.keys())), 1e18
+    for name, (rr, gg, bb) in ref.items():
+        d = (rgb[0] - rr) ** 2 + (rgb[1] - gg) ** 2 + (rgb[2] - bb) ** 2
+        if d < best_d:
+            best_d, best_name = d, name
+    return best_name
+
+
+def _decode_portrait_rgb(image_bytes: bytes) -> tuple[Any, tuple[int, int]] | tuple[None, tuple[int, int]]:
+    """Decode portrait into a downsampled RGB numpy array (<=256px) without persisting raw bytes."""
+    import io
+
+    try:
+        import numpy as np
+        from PIL import Image
+
+        with Image.open(io.BytesIO(image_bytes)) as im:
+            im = im.convert("RGB")
+            orig_size = (int(im.width), int(im.height))
+            im.thumbnail((256, 256))
+            return np.asarray(im, dtype=np.float32), orig_size
+    except Exception:
+        return None, (0, 0)
+
+
+def generate_avatar_from_photo(
+    image_bytes: bytes,
+    world_id: str = "aethergate_frontier",
+    *,
+    policy: dict[str, Any] | None = None,
+    unlocked_pets: set[str] | list[str] | tuple[str, ...] | None = None,
+    likeness_mode: str | None = None,
+    max_bytes: int = MAX_PHOTO_BYTES,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Convert an uploaded human profile photo into a world-scoped parametric avatar + Sensory v6 likeness anchor.
+
+    Privacy invariant: raw image bytes are analyzed in memory and NEVER stored on disk or in SQLite
+    (`raw_photo_retained: False`). Respects the World Creator's `allow_photo_to_avatar` policy.
+    """
+    wid = _clean_world_id(world_id)
+    pol = _normalize_policy(wid, policy)
+    if not pol.get("allow_photo_to_avatar", True):
+        raise PermissionError("photo_to_avatar_disabled_by_world_creator")
+    if not isinstance(image_bytes, (bytes, bytearray)) or not image_bytes:
+        raise ValueError("empty image payload")
+    raw = bytes(image_bytes)
+    if len(raw) > int(max_bytes):
+        raise ValueError(f"image exceeds max size of {int(max_bytes)} bytes")
+    fmt = _detect_image_format(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+
+    eff_mode = str(likeness_mode or pol.get("photo_likeness_mode") or "world_matched").strip().lower()
+    if eff_mode not in VALID_LIKENESS_MODES:
+        eff_mode = "world_matched"
+
+    arr, orig_size = _decode_portrait_rgb(raw)
+    spec = _defaults(wid)
+    face_detected = False
+    skin_rgb = (182.0, 140.0, 114.0)
+    hair_rgb = (58.0, 40.0, 28.0)
+    eye_rgb = (98.0, 62.0, 38.0)
+
+    if arr is not None and getattr(arr, "ndim", 0) == 3 and arr.shape[0] >= 16 and arr.shape[1] >= 16:
+        import numpy as np
+
+        h, w, _ = arr.shape
+        # Portrait regions: crown/hair (top 5..24%), forehead/cheeks (36..62%), eyes (32..46%), lower jaw (66..84%)
+        crown = arr[int(h * 0.04) : int(h * 0.24), int(w * 0.24) : int(w * 0.76)]
+        cheeks = arr[int(h * 0.42) : int(h * 0.64), int(w * 0.30) : int(w * 0.70)]
+        eyes_roi = arr[int(h * 0.31) : int(h * 0.44), int(w * 0.28) : int(w * 0.72)]
+        jaw_roi = arr[int(h * 0.66) : int(h * 0.84), int(w * 0.32) : int(w * 0.68)]
+
+        skin_med = np.median(cheeks.reshape(-1, 3), axis=0)
+        hair_med = np.median(crown.reshape(-1, 3), axis=0)
+        # Pick the most saturated non-skin iris pixels inside the eye band when present
+        eye_flat = eyes_roi.reshape(-1, 3)
+        eye_sat = eye_flat.max(axis=1) - eye_flat.min(axis=1)
+        skin_dist = np.linalg.norm(eye_flat - skin_med[None, :], axis=1)
+        iris_cand = eye_flat[(skin_dist > 28.0) & (eye_flat.mean(axis=1) > 25.0) & (eye_flat.mean(axis=1) < 225.0)]
+        eye_med = np.median(iris_cand, axis=0) if len(iris_cand) >= 12 else np.median(eye_flat, axis=0)
+
+        skin_rgb = (float(skin_med[0]), float(skin_med[1]), float(skin_med[2]))
+        hair_rgb = (float(hair_med[0]), float(hair_med[1]), float(hair_med[2]))
+        eye_rgb = (float(eye_med[0]), float(eye_med[1]), float(eye_med[2]))
+        face_detected = bool(skin_rgb[0] >= skin_rgb[2] - 12.0 and float(np.std(cheeks)) < 85.0)
+
+        # Map physical skin luminance -> melanin (0 fair .. 100 deep) and R-B warmth -> undertone
+        lum = 0.299 * skin_rgb[0] + 0.587 * skin_rgb[1] + 0.114 * skin_rgb[2]
+        spec["skin_melanin"] = round(max(0.0, min(100.0, (235.0 - lum) / 1.85)), 1)
+        spec["skin_undertone"] = round(max(0.0, min(100.0, 50.0 + (skin_rgb[0] - skin_rgb[2]) * 0.55)), 1)
+        spec["hair_color"] = _nearest_color(hair_rgb, _HAIR_RGB_REF)
+        spec["eye_color"] = _nearest_color(eye_rgb, _EYE_RGB_REF)
+
+        # Facial geometry & facial hair heuristics from portrait ratios and jaw contrast
+        jaw_lum = float(np.median(jaw_roi.mean(axis=-1)))
+        cheek_lum = float(np.median(cheeks.mean(axis=-1)))
+        jaw_drop = cheek_lum - jaw_lum
+        if jaw_drop > 42.0:
+            spec["facial_hair"] = "full_beard"
+        elif jaw_drop > 20.0:
+            spec["facial_hair"] = "stubble"
+        else:
+            spec["facial_hair"] = "clean_shaven"
+
+        # Hair volume/coverage from side-border crown contrast
+        side_hair = float(np.mean(np.linalg.norm(arr[int(h * 0.25) : int(h * 0.65), int(w * 0.08) : int(w * 0.22)] - hair_med, axis=-1)))
+        spec["hairstyle"] = "long_flow" if side_hair < 42.0 else ("wavy" if float(np.std(crown)) > 26.0 else "short" if False else "undercut")
+
+        # Deterministic portrait geometry sliders bounded cleanly in realistic human range [30..75]
+        aspect = float(w) / max(float(h), 1.0)
+        spec["jaw_width"] = round(max(25.0, min(80.0, 48.0 + (aspect - 0.85) * 30.0)), 1)
+        spec["cheekbone_height"] = round(max(30.0, min(75.0, 42.0 + float(np.std(cheeks)) * 0.45)), 1)
+        spec["eye_size"] = round(max(35.0, min(72.0, 46.0 + float(np.mean(eye_sat)) * 0.25)), 1)
+        spec["freckles_density"] = round(max(0.0, min(65.0, max(0.0, float(np.std(cheeks)) - 14.0) * 1.4)), 1)
+    else:
+        # Pure-stdlib deterministic fallback when PIL/numpy unavailable (still rejects invalid magic/size above)
+        h_int = int(digest[:8], 16)
+        spec["skin_melanin"] = round((h_int % 85) + 5.0, 1)
+        spec["hair_color"] = HAIR_COLORS[(h_int >> 4) % len(HAIR_COLORS)]
+        spec["eye_color"] = EYE_COLORS[(h_int >> 8) % len(EYE_COLORS)]
+
+    norm = validate_and_normalize_avatar(
+        {**spec, "world_id": wid},
+        enforce_world_scope=True,
+        policy=pol,
+        unlocked_pets=unlocked_pets,
+    )
+    photo_analysis = {
+        "schema": "cereworld.photo_to_avatar/1",
+        "raw_photo_retained": False,
+        "photo_sha256": digest[:16],
+        "detected_format": fmt,
+        "image_size": list(orig_size),
+        "face_detected": face_detected,
+        "likeness_mode": eff_mode,
+        "extracted": {
+            "skin_rgb_median": [round(x, 1) for x in skin_rgb],
+            "hair_rgb_median": [round(x, 1) for x in hair_rgb],
+            "eye_rgb_median": [round(x, 1) for x in eye_rgb],
+            "skin_melanin": norm["skin_melanin"],
+            "skin_undertone": norm["skin_undertone"],
+            "hair_color": norm["hair_color"],
+            "eye_color": norm["eye_color"],
+            "facial_hair": norm["facial_hair"],
+        },
+        "world_scoped_wardrobe": norm["wardrobe"],
+    }
+    return norm, photo_analysis
+
+
 def compile_runtime_avatar(
     spec: dict[str, Any],
     *,
     policy: dict[str, Any] | None = None,
     unlocked_pets: set[str] | list[str] | tuple[str, ...] | None = None,
+    photo_analysis: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     norm = validate_and_normalize_avatar(spec, enforce_world_scope=True, policy=policy, unlocked_pets=unlocked_pets)
     pol = _normalize_policy(norm["world_id"], policy)
@@ -1037,6 +1243,21 @@ def compile_runtime_avatar(
         for k, v in norm.items()
         if isinstance(v, (int, float)) and k in {s["key"] for s in BODY_SLIDERS + FACIAL_SLIDERS}
     }
+    id_anchor: dict[str, Any] = {
+        "avatar_id": hashlib.sha256(json.dumps(norm, sort_keys=True).encode()).hexdigest()[:16],
+        "name": norm["name"],
+        "world_id": norm["world_id"],
+        "origin": norm["origin"],
+        "voice_id": norm["voice_id"],
+        "eye_color": norm["eye_color"],
+        "hair_color": norm["hair_color"],
+    }
+    if isinstance(photo_analysis, dict):
+        id_anchor["photo_likeness_anchor"] = {
+            "photo_sha256": photo_analysis.get("photo_sha256", ""),
+            "likeness_mode": photo_analysis.get("likeness_mode", "world_matched"),
+            "raw_photo_retained": False,
+        }
     return {
         "schema": "cereworld.runtime_avatar/2",
         "avatar": norm,
@@ -1062,15 +1283,7 @@ def compile_runtime_avatar(
             "previewEmote": norm["preview_emote"],
         },
         "sensory_v6": {
-            "identity_lock_anchor": {
-                "avatar_id": hashlib.sha256(json.dumps(norm, sort_keys=True).encode()).hexdigest()[:16],
-                "name": norm["name"],
-                "world_id": norm["world_id"],
-                "origin": norm["origin"],
-                "voice_id": norm["voice_id"],
-                "eye_color": norm["eye_color"],
-                "hair_color": norm["hair_color"],
-            },
+            "identity_lock_anchor": id_anchor,
             "arkit52_baseline": {
                 f"blendshape_{i:02d}": round(
                     norm.get(
