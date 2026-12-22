@@ -21,13 +21,14 @@ APP_DIRS=(
   "axon-preview"
   "axon-pim"
   "axon-browser"
+  "axon-companion"
 )
 
 audit_workspace() {
   local audit_json
   audit_json="$("$AXONCTL" app audit "$SCRIPT_DIR")"
   local count
-  count="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); assert len(d) == 8, f"expected 8 apps, got {len(d)}"; print(len(d))' <<< "$audit_json")"
+  count="$(python3 -c 'import json,sys; d=json.loads(sys.stdin.read()); assert len(d) == 9, f"expected 9 apps, got {len(d)}"; print(len(d))' <<< "$audit_json")"
   echo "Audited $count zero-coupling default apps in $SCRIPT_DIR"
 }
 

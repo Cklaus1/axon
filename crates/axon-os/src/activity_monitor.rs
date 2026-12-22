@@ -82,7 +82,8 @@ impl Default for AppStoreCatalog {
         AppEntry{id:"axon.vault".into(), name:"Axon Vault".into(), description:"Verified Axon vault app".into(), verified:true, category:"security".into()},
         AppEntry{id:"axon.capture".into(), name:"Axon Capture".into(), description:"Verified Axon capture app".into(), verified:true, category:"capture".into()},
         AppEntry{id:"axon.preview".into(), name:"Axon Preview".into(), description:"Verified Axon preview app".into(), verified:true, category:"preview".into()},
-            AppEntry{id:"axon.pim".into(), name:"Axon PIM".into(), description:"Unified Mail, Calendar, Contacts & 10-provider 2-way sync".into(), verified:true, category:"pim".into()},
+        AppEntry{id:"axon.pim".into(), name:"Axon PIM".into(), description:"Unified Mail, Calendar, Contacts & 10-provider 2-way sync".into(), verified:true, category:"pim".into()},
+        AppEntry{id:"axon.companion".into(), name:"Axon Companion".into(), description:"Offline-first Z Fold7 & mobile Tailscale companion PWA".into(), verified:true, category:"mobile".into()},
     ]} }
 }
 impl AppStoreCatalog {
@@ -101,5 +102,5 @@ mod tests {
     #[test] fn host_activity_probe_graceful() { let a = collect_host_activity(&[10,20], 1, 2); assert_eq!(a.schema, ACTIVITY_MONITOR_SCHEMA); assert_eq!(a.active_rooms,1); assert_eq!(a.active_worlds,2); }
     #[test] fn p50_p99() { let (p50,p99)=rpc_percentiles_us(&[100,200,300,400]); assert_eq!(p50,250); assert_eq!(p99,397); assert_eq!(rpc_percentiles_us(&[]),(0,0)); }
     #[test] fn crash_ticket_scrubs() { let t=record_crash_ticket("test","token=supersecret123 failed"); assert!(t.scrubbed && t.ready_for_rsi_inbox); assert!(!t.error.contains("supersecret123"), "{}", t.error); }
-    #[test] fn app_store_search() { let c=AppStoreCatalog::new(); assert_eq!(c.search("").len(),12); assert!(c.search("pim").iter().any(|e| e.id=="axon.pim")); assert!(c.search("notes").iter().any(|e|e.id=="axon.notes")); assert!(c.search("vault").iter().any(|e|e.id=="axon.vault")); assert!(c.search("browser").iter().any(|e|e.id=="axon-browser")); assert!(c.search("gpu").iter().any(|e|e.id=="mesa-vulkan")); assert!(c.search("zzz").is_empty()); }
+    #[test] fn app_store_search() { let c=AppStoreCatalog::new(); assert_eq!(c.search("").len(),13); assert!(c.search("pim").iter().any(|e| e.id=="axon.pim")); assert!(c.search("companion").iter().any(|e| e.id=="axon.companion")); assert!(c.search("notes").iter().any(|e|e.id=="axon.notes")); assert!(c.search("vault").iter().any(|e|e.id=="axon.vault")); assert!(c.search("browser").iter().any(|e|e.id=="axon-browser")); assert!(c.search("gpu").iter().any(|e|e.id=="mesa-vulkan")); assert!(c.search("zzz").is_empty()); }
 }

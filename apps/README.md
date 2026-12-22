@@ -21,6 +21,7 @@ All first-party Axon OS default apps live in `apps/` inside this repository for 
 | `axon.preview` | `apps/axon-preview` | `wasm_ui` | Instant `Spacebar` Quick-Look viewer for Markdown, JSON/CSV, images & `.ax` files |
 | `axon.pim` | `apps/axon-pim` | `wasm_ui` | Unified Mail, Calendar & Contacts with 10-provider 2-way sync, `CONFIRM_*` outbox & Conflict Resolver |
 | `axon.browser` | `apps/axon-browser` | `wasm_ui` | Dual-Mode Semantic-First + Chromium CDP Browser with Spaces, AdBlock, Agent Firewall & Encrypted Tab Sync |
+| `axon.companion` | `apps/axon-companion` | `wasm_ui` | Offline-first Z Fold7 & Mobile Tailscale Companion PWA for Morning Diffs, VIP Alerts, Notes & Panic Kill |
 
 ## Build, Audit & Verify
 

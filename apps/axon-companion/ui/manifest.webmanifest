@@ -1,0 +1,10 @@
+{
+  "name": "Axon Companion",
+  "short_name": "Axon",
+  "description": "Offline-first Z Fold7 & Mobile Tailscale Companion for Morning Diffs, VIP Alerts, Notes & Fleet Panic Kill",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#0b1020",
+  "theme_color": "#38bdf8",
+  "orientation": "any"
+}

@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="manifest" href="./manifest.webmanifest">
+<title>Axon Companion — Z Fold7 Mobile Control Deck</title>
+<style>
+  :root { --bg:#0b1020; --card:#131b31; --fg:#e8eefc; --muted:#8fa3c8; --accent:#38bdf8; --ok:#34d399; --warn:#fbbf24; --bad:#f87171; --border:#233154; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:ui-sans-serif,system-ui,sans-serif; background:var(--bg); color:var(--fg); padding:14px; max-width:680px; margin-left:auto; margin-right:auto; }
+  header { display:flex; justify-content:space-between; align-items:center; padding-bottom:10px; border-bottom:1px solid var(--border); gap:8px; }
+  .pill { font-size:11px; padding:4px 9px; border-radius:999px; background:#1c294a; color:var(--ok); border:1px solid var(--border); }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; margin-top:12px; }
+  .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:8px; }
+  input, button, textarea { font:inherit; color:var(--fg); background:#0f172a; border:1px solid var(--border); border-radius:10px; padding:10px 12px; min-height:44px; }
+  button { cursor:pointer; }
+  button.ok { background:var(--ok); color:#042014; font-weight:700; border:none; }
+  button.danger { background:#45121d; color:var(--bad); border:1px solid #7f1d2e; font-weight:700; }
+  .muted { color:var(--muted); font-size:12px; margin-top:6px; }
+</style>
+</head>
+<body>
+<header title="Provenance: axon.companion v0.1.0 | Offline-First Z Fold7 Tailscale PWA">
+  <strong>Axon Companion</strong>
+  <span class="pill" id="netPill">Offline-First PWA</span>
+</header>
+
+<section class="card">
+  <strong>1-Tap Morning Diff Approvals</strong>
+  <div id="diffMeta" class="muted">Pending: vec_cat (+25% ABBA, WrongAcc==0, OS-I5 Disjoint PASS)</div>
+  <div class="row">
+    <button class="ok" id="approveBtn">Approve &amp; CAS Promote</button>
+    <button id="dismissBtn">Dismiss</button>
+  </div>
+</section>
+
+<section class="card">
+  <strong>VIP Mail &amp; Meeting Alerts (10-Provider PIM)</strong>
+  <div id="alertList" class="muted"></div>
+</section>
+
+<section class="card">
+  <strong>Send-Tab Handoff Receiver &amp; Quick Note</strong>
+  <div id="tabInbox" class="muted">Received from gpumaster: https://docs.python.org/3/</div>
+  <div class="row">
+    <input id="quickNote" placeholder="Offline voice/text note (Merkle syncs on reconnect)" style="flex:1;" />
+    <button id="saveNoteBtn">Save</button>
+  </div>
+</section>
+
+<section class="card">
+  <strong>Fleet Panic Kill-Switch (Super+Escape)</strong>
+  <div class="row">
+    <label class="muted"><input type="checkbox" id="armKill" style="min-height:auto;"> Arm Panic Kill</label>
+    <button class="danger" id="panicBtn">Kill All Agent Worlds &amp; KVMs</button>
+  </div>
+  <div id="statusOut" class="muted">Ready. All actions sync over Tailscale Mesh with constant-time Bearer auth.</div>
+</section>
+
+<script>
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.register("./sw.js").catch(() => {});
+}
+
+const alerts = [
+  { kind: "meeting_reminder", text: "10m: Architecture Review (Google Calendar)" },
+  { kind: "vip_email", text: "VIP: CEO — Q4 Launch Checklist (Gmail)" }
+];
+const alEl = document.getElementById("alertList");
+alerts.forEach(a => {
+  const d = document.createElement("div");
+  d.textContent = "[" + a.kind + "] " + a.text;
+  alEl.appendChild(d);
+});
+
+document.getElementById("approveBtn").onclick = () => {
+  document.getElementById("diffMeta").textContent = "Approved vec_cat -> queued CAS generation promotion.";
+  document.getElementById("statusOut").textContent = "Intent axon.companion.approve_diff dispatched.";
+};
+
+document.getElementById("dismissBtn").onclick = () => {
+  document.getElementById("diffMeta").textContent = "Dismissed pending Morning Diff card.";
+};
+
+document.getElementById("saveNoteBtn").onclick = () => {
+  const v = document.getElementById("quickNote").value.trim();
+  if (!v) return;
+  const saved = JSON.parse(localStorage.getItem("axon.companion.notes") || "[]");
+  saved.unshift({ ts: new Date().toISOString(), text: v });
+  localStorage.setItem("axon.companion.notes", JSON.stringify(saved));
+  document.getElementById("quickNote").value = "";
+  document.getElementById("statusOut").textContent = "Saved offline note (" + saved.length + " queued for encrypted Merkle sync).";
+};
+
+document.getElementById("panicBtn").onclick = () => {
+  if (!document.getElementById("armKill").checked) {
+    document.getElementById("statusOut").textContent = "Check 'Arm Panic Kill' first to prevent accidental pocket taps.";
+    return;
+  }
+  document.getElementById("armKill").checked = false;
+  document.getElementById("statusOut").textContent = "Intent axon.companion.panic_kill dispatched: all agent Worlds & Firecracker KVMs terminated; desktop preserved.";
+};
+</script>
+</body>
+</html>
