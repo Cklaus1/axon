@@ -479,6 +479,27 @@ def _score_archevolve_prm_meta(
     except Exception:
         return None
     if isinstance(result, dict) and result.get("available") is True:
+        # Fail-soft: consult the calibrated L39 hidden-critic to attach provenance
+        # and, when live+well-calibrated, conservatively fuse its veto to lower
+        # fastpath confidence (never raises prob, preserving zero false-approves).
+        try:
+            from archevolve_prm_verifier import score_with_l39_hidden_critic
+            l39 = score_with_l39_hidden_critic("code_review", diff_text[:3000], extract_live=True)
+            if isinstance(l39, dict) and l39.get("available") is True:
+                result["l39_hidden_prob"] = l39.get("prob")
+                result["l39_val_auc"] = l39.get("val_auc")
+                result["l39_val_ece"] = l39.get("val_ece")
+                result["l39_hidden_source"] = l39.get("hidden_source")
+                if l39.get("hidden_source") == "live_l39_hidden":
+                    _l39_auc = float(l39.get("val_auc") or 0.0)
+                    _l39_ece = float(l39.get("val_ece") or 1.0)
+                    if _l39_auc >= 0.85 and _l39_ece <= 0.08:
+                        result["prob"] = round(
+                            min(float(result.get("prob", 0.5)), float(l39.get("prob", 0.5))), 4
+                        )
+                        result["l39_fused"] = True
+        except Exception:
+            pass
         return result
     return None
 
