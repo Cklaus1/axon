@@ -363,6 +363,79 @@ enum Commands {
     },
 }
 
+fn merge_poly_input(p: &PathBuf, merged: &mut PolyModule, allow_extern_only: bool, gpu_mode: bool) -> axon_polyglot::Result<()> {
+    match SourceUnit::from_file(p)? {
+        SourceUnit::Python { name, source } => {
+            merged.merge(axon_polyglot::parse_python(&name, &source)?);
+        }
+        SourceUnit::TypeScript { name, source } => {
+            merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
+        }
+        SourceUnit::Axon { name, source } => {
+            merged.merge(axon_polyglot::parse_axon_to_poly_module(&name, &source)?);
+        }
+        SourceUnit::C { name, source } => {
+            if allow_extern_only {
+                if let Ok(m) = parse_c_to_poly_module(&name, &source, p.parent()) {
+                    merged.merge(m);
+                } else if let Ok(sigs) = axon_polyglot::parse_c_signatures(&source) {
+                    for s in sigs {
+                        merged.add_extern(s);
+                    }
+                }
+            } else {
+                merged.merge(parse_c_to_poly_module(&name, &source, p.parent())?);
+            }
+        }
+        SourceUnit::Cpp { name, source } => {
+            if allow_extern_only {
+                if let Ok(m) = axon_polyglot::parse_cpp_to_poly_module(&name, &source, p.parent()) {
+                    merged.merge(m);
+                } else if let Ok(sigs) = axon_polyglot::parse_c_signatures(&source) {
+                    for s in sigs {
+                        merged.add_extern(s);
+                    }
+                }
+            } else {
+                merged.merge(axon_polyglot::parse_cpp_to_poly_module(&name, &source, p.parent())?);
+            }
+        }
+        SourceUnit::Go { name, source } => {
+            merged.merge(axon_polyglot::parse_go(&name, &source)?);
+        }
+        SourceUnit::GpuKernel { name, source } => {
+            let m = axon_polyglot::parse_gpu_kernel(&name, &source)?;
+            if gpu_mode {
+                merged.merge(m);
+            } else {
+                merged.merge(axon_polyglot::synthesize_cpu_fallback_module(&m));
+            }
+        }
+        SourceUnit::JvmClass { name, bytes } => {
+            merged.merge(axon_polyglot::parse_jvm_class_bytes(&name, &bytes)?);
+        }
+        SourceUnit::CilBytecode { name, bytes } => {
+            merged.merge(axon_polyglot::parse_cil_bytes(&name, &bytes)?);
+        }
+        SourceUnit::Sql { name, source } => {
+            merged.merge(axon_polyglot::parse_sql_to_poly_module(&name, &source)?);
+        }
+        SourceUnit::PolyIr(m) => merged.merge(m),
+        SourceUnit::Rust { source, .. } if allow_extern_only => {
+            for s in axon_polyglot::parse_rust_signatures(&source)? {
+                merged.add_extern(s);
+            }
+        }
+        other => {
+            return Err(PolyglotError::LinkError(format!(
+                "unsupported input unit {other:?} for {}",
+                p.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn main() {
     let cli = Cli::parse();
     if let Err(err) = run(cli) {
@@ -437,30 +510,7 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
         Commands::EmitIr { inputs, output } => {
             let mut merged = PolyModule::new("axon_polyglot");
             for p in &inputs {
-                match SourceUnit::from_file(p)? {
-                    SourceUnit::Python { name, source } => {
-                        merged.merge(axon_polyglot::parse_python(&name, &source)?);
-                    }
-                    SourceUnit::TypeScript { name, source } => {
-                        merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
-                    }
-                    SourceUnit::Axon { name, source } => {
-                        merged.merge(axon_polyglot::parse_axon_to_poly_module(&name, &source)?);
-                    }
-                    SourceUnit::PolyIr(m) => merged.merge(m),
-                    SourceUnit::C { source, .. } | SourceUnit::Cpp { source, .. } => {
-                        if let Ok(sigs) = axon_polyglot::parse_c_signatures(&source) {
-                            for s in sigs {
-                                merged.add_extern(s);
-                            }
-                        }
-                    }
-                    SourceUnit::Rust { source, .. } => {
-                        for s in axon_polyglot::parse_rust_signatures(&source)? {
-                            merged.add_extern(s);
-                        }
-                    }
-                }
+                merge_poly_input(p, &mut merged, true, false)?;
             }
             let json = merged.to_json_pretty()?;
             if let Some(out) = output {
@@ -472,30 +522,7 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
         Commands::EmitLl { inputs, output } => {
             let mut merged = PolyModule::new("axon_polyglot");
             for p in &inputs {
-                match SourceUnit::from_file(p)? {
-                    SourceUnit::Python { name, source } => {
-                        merged.merge(axon_polyglot::parse_python(&name, &source)?);
-                    }
-                    SourceUnit::TypeScript { name, source } => {
-                        merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
-                    }
-                    SourceUnit::Axon { name, source } => {
-                        merged.merge(axon_polyglot::parse_axon_to_poly_module(&name, &source)?);
-                    }
-                    SourceUnit::PolyIr(m) => merged.merge(m),
-                    SourceUnit::C { source, .. } | SourceUnit::Cpp { source, .. } => {
-                        if let Ok(sigs) = axon_polyglot::parse_c_signatures(&source) {
-                            for s in sigs {
-                                merged.add_extern(s);
-                            }
-                        }
-                    }
-                    SourceUnit::Rust { source, .. } => {
-                        for s in axon_polyglot::parse_rust_signatures(&source)? {
-                            merged.add_extern(s);
-                        }
-                    }
-                }
+                merge_poly_input(p, &mut merged, true, false)?;
             }
             merged.prune_defined_externs();
             let ll = emit_llvm_ir(&merged)?;
@@ -732,7 +759,6 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                 graph.add_node("tier3c4_dyn_rt", BuildUnitSpec::IncludeTier3C4DynRuntime, vec![]);
             }
             for (idx, p) in expanded_inputs.iter().enumerate() {
-                let raw = fs::read_to_string(p)?;
                 let stem = p
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -744,12 +770,17 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                     .to_ascii_lowercase();
                 let node_id = format!("{idx:02}_{stem}");
                 let spec = match ext.as_str() {
-                    "py" => BuildUnitSpec::Python { source: raw },
-                    "ts" | "mts" | "js" => BuildUnitSpec::TypeScript { source: raw },
-                    "c" => BuildUnitSpec::C { source: raw },
-                    "cpp" | "cc" | "cxx" => BuildUnitSpec::Cpp { source: raw },
-                    "rs" => BuildUnitSpec::Rust { source: raw },
-                    "json" => BuildUnitSpec::SemanticModuleJson { json: raw },
+                    "class" => BuildUnitSpec::JvmClass { bytes: fs::read(p)? },
+                    "cil" | "il" | "dll" => BuildUnitSpec::CilBytecode { bytes: fs::read(p)? },
+                    "py" => BuildUnitSpec::Python { source: fs::read_to_string(p)? },
+                    "ts" | "mts" | "js" => BuildUnitSpec::TypeScript { source: fs::read_to_string(p)? },
+                    "c" => BuildUnitSpec::C { source: fs::read_to_string(p)? },
+                    "cpp" | "cc" | "cxx" => BuildUnitSpec::Cpp { source: fs::read_to_string(p)? },
+                    "go" => BuildUnitSpec::Go { source: fs::read_to_string(p)? },
+                    "cu" | "wgsl" => BuildUnitSpec::GpuKernel { source: fs::read_to_string(p)? },
+                    "sql" => BuildUnitSpec::Sql { source: fs::read_to_string(p)? },
+                    "rs" => BuildUnitSpec::Rust { source: fs::read_to_string(p)? },
+                    "json" => BuildUnitSpec::SemanticModuleJson { json: fs::read_to_string(p)? },
                     other => {
                         return Err(PolyglotError::LinkError(format!(
                             "unsupported input extension '.{other}' for {}",
@@ -935,23 +966,7 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
         } => {
             let mut merged = PolyModule::new("axon_gpu_ptx");
             for p in &inputs {
-                match SourceUnit::from_file(p)? {
-                    SourceUnit::Python { name, source } => {
-                        merged.merge(axon_polyglot::parse_python(&name, &source)?);
-                    }
-                    SourceUnit::TypeScript { name, source } => {
-                        merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
-                    }
-                    SourceUnit::Axon { name, source } => {
-                        merged.merge(axon_polyglot::parse_axon_to_poly_module(&name, &source)?);
-                    }
-                    SourceUnit::PolyIr(m) => merged.merge(m),
-                    other => {
-                        return Err(PolyglotError::LinkError(format!(
-                            "emit-ptx supports .py/.ts/.json inputs, got {other:?}"
-                        )));
-                    }
-                }
+                merge_poly_input(p, &mut merged, false, true)?;
             }
             let art = compile_module_to_ptx(&merged, &sm)?;
             if let Some(out) = output {
@@ -1015,26 +1030,7 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
         } => {
             let mut merged = PolyModule::new("axon_zero_legacy");
             for p in &inputs {
-                match SourceUnit::from_file(p)? {
-                    SourceUnit::Python { name, source } => {
-                        merged.merge(axon_polyglot::parse_python(&name, &source)?);
-                    }
-                    SourceUnit::TypeScript { name, source } => {
-                        merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
-                    }
-                    SourceUnit::Axon { name, source } => {
-                        merged.merge(axon_polyglot::parse_axon_to_poly_module(&name, &source)?);
-                    }
-                    SourceUnit::C { name, source } => {
-                        merged.merge(parse_c_to_poly_module(&name, &source, p.parent())?);
-                    }
-                    SourceUnit::PolyIr(m) => merged.merge(m),
-                    other => {
-                        return Err(PolyglotError::LinkError(format!(
-                            "zero-build currently supports .py/.ts/.c/.json inputs with 0 legacy tools, got {other:?}"
-                        )));
-                    }
-                }
+                merge_poly_input(p, &mut merged, false, false)?;
             }
             let art = compile_module_to_x86_64(&merged)?;
             let receipt = write_static_elf64(&art, &entry, &output, print_i64)?;
@@ -1043,26 +1039,7 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
         Commands::ZeroPtx { inputs, sm, output } => {
             let mut merged = PolyModule::new("axon_zero_ptx");
             for p in &inputs {
-                match SourceUnit::from_file(p)? {
-                    SourceUnit::Python { name, source } => {
-                        merged.merge(axon_polyglot::parse_python(&name, &source)?);
-                    }
-                    SourceUnit::TypeScript { name, source } => {
-                        merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
-                    }
-                    SourceUnit::Axon { name, source } => {
-                        merged.merge(axon_polyglot::parse_axon_to_poly_module(&name, &source)?);
-                    }
-                    SourceUnit::C { name, source } => {
-                        merged.merge(parse_c_to_poly_module(&name, &source, p.parent())?);
-                    }
-                    SourceUnit::PolyIr(m) => merged.merge(m),
-                    other => {
-                        return Err(PolyglotError::LinkError(format!(
-                            "zero-ptx supports .py/.ts/.c/.json inputs with 0 legacy tools, got {other:?}"
-                        )));
-                    }
-                }
+                merge_poly_input(p, &mut merged, false, true)?;
             }
             let art = emit_direct_ptx(&merged, &sm)?;
             if let Some(out) = output {
@@ -1079,26 +1056,7 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
         } => {
             let mut merged = PolyModule::new("axon_zero_rdna35");
             for p in &inputs {
-                match SourceUnit::from_file(p)? {
-                    SourceUnit::Python { name, source } => {
-                        merged.merge(axon_polyglot::parse_python(&name, &source)?);
-                    }
-                    SourceUnit::TypeScript { name, source } => {
-                        merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
-                    }
-                    SourceUnit::Axon { name, source } => {
-                        merged.merge(axon_polyglot::parse_axon_to_poly_module(&name, &source)?);
-                    }
-                    SourceUnit::C { name, source } => {
-                        merged.merge(parse_c_to_poly_module(&name, &source, p.parent())?);
-                    }
-                    SourceUnit::PolyIr(m) => merged.merge(m),
-                    other => {
-                        return Err(PolyglotError::LinkError(format!(
-                            "zero-rdna35 supports .py/.ts/.c/.json inputs with 0 legacy tools, got {other:?}"
-                        )));
-                    }
-                }
+                merge_poly_input(p, &mut merged, false, true)?;
             }
             let arts = compile_module_to_rdna35(&merged)?;
             if let Some(first) = arts.first() {
@@ -1171,26 +1129,7 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
         Commands::ZeroJitDump { inputs } => {
             let mut merged = PolyModule::new("axon_zero_jit");
             for p in &inputs {
-                match SourceUnit::from_file(p)? {
-                    SourceUnit::Python { name, source } => {
-                        merged.merge(axon_polyglot::parse_python(&name, &source)?);
-                    }
-                    SourceUnit::TypeScript { name, source } => {
-                        merged.merge(axon_polyglot::parse_typescript(&name, &source)?);
-                    }
-                    SourceUnit::Axon { name, source } => {
-                        merged.merge(axon_polyglot::parse_axon_to_poly_module(&name, &source)?);
-                    }
-                    SourceUnit::C { name, source } => {
-                        merged.merge(parse_c_to_poly_module(&name, &source, p.parent())?);
-                    }
-                    SourceUnit::PolyIr(m) => merged.merge(m),
-                    other => {
-                        return Err(PolyglotError::LinkError(format!(
-                            "zero-jit-dump supports .py/.ts/.c/.json inputs with 0 legacy tools, got {other:?}"
-                        )));
-                    }
-                }
+                merge_poly_input(p, &mut merged, false, false)?;
             }
             let art = compile_module_to_x86_64(&merged)?;
             let mut code_hex = String::with_capacity(art.code.len() * 2);

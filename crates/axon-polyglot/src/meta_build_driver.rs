@@ -40,6 +40,11 @@ pub enum BuildUnitSpec {
     TypeScript { source: String },
     C { source: String },
     Cpp { source: String },
+    Go { source: String },
+    GpuKernel { source: String },
+    JvmClass { bytes: Vec<u8> },
+    CilBytecode { bytes: Vec<u8> },
+    Sql { source: String },
     Rust { source: String },
     SemanticModuleJson { json: String },
     IncludeTier3C4DynRuntime,
@@ -146,6 +151,26 @@ impl MetaBuildGraph {
                 }
                 BuildUnitSpec::Cpp { source } => {
                     feed(b":cpp:");
+                    feed(source.as_bytes());
+                }
+                BuildUnitSpec::Go { source } => {
+                    feed(b":go:");
+                    feed(source.as_bytes());
+                }
+                BuildUnitSpec::GpuKernel { source } => {
+                    feed(b":gpu:");
+                    feed(source.as_bytes());
+                }
+                BuildUnitSpec::JvmClass { bytes } => {
+                    feed(b":jvm:");
+                    feed(bytes);
+                }
+                BuildUnitSpec::CilBytecode { bytes } => {
+                    feed(b":cil:");
+                    feed(bytes);
+                }
+                BuildUnitSpec::Sql { source } => {
+                    feed(b":sql:");
                     feed(source.as_bytes());
                 }
                 BuildUnitSpec::Rust { source } => {
@@ -758,6 +783,26 @@ impl MetaBuildDriver {
                     source: source.clone(),
                 }),
                 BuildUnitSpec::Cpp { source } => units.push(SourceUnit::Cpp {
+                    name: id.clone(),
+                    source: source.clone(),
+                }),
+                BuildUnitSpec::Go { source } => units.push(SourceUnit::Go {
+                    name: id.clone(),
+                    source: source.clone(),
+                }),
+                BuildUnitSpec::GpuKernel { source } => units.push(SourceUnit::GpuKernel {
+                    name: id.clone(),
+                    source: source.clone(),
+                }),
+                BuildUnitSpec::JvmClass { bytes } => units.push(SourceUnit::JvmClass {
+                    name: id.clone(),
+                    bytes: bytes.clone(),
+                }),
+                BuildUnitSpec::CilBytecode { bytes } => units.push(SourceUnit::CilBytecode {
+                    name: id.clone(),
+                    bytes: bytes.clone(),
+                }),
+                BuildUnitSpec::Sql { source } => units.push(SourceUnit::Sql {
                     name: id.clone(),
                     source: source.clone(),
                 }),
