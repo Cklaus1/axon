@@ -374,6 +374,17 @@ def _default_chat_fn(endpoint: str, model: str, timeout_s: float = 60.0) -> Call
     return _call
 
 
+def _strip_line_num_prefix(snippet: str) -> str:
+    """Strip leading `\\d+: ` line-number prefixes from each line (fallback for Copy B edits that accidentally copy them from _numbered_slice)."""
+    return "\n".join(re.sub(r"^\d+:\s?", "", ln) for ln in snippet.splitlines())
+
+
+def _clean_compiler_failure_tail(out: str, max_chars: int = 700) -> str:
+    """Drop verbose `c++ -std=c++17 ...` build lines so assertion messages stay visible."""
+    kept = [ln for ln in out.splitlines() if not ln.startswith("c++ -std=c++17")]
+    return "\n".join(kept)[-max_chars:]
+
+
 def _numbered_slice(text: str, start_line: int, end_line: int) -> str:
     lines = text.splitlines()
     s = max(1, int(start_line))
@@ -537,6 +548,10 @@ def run_selfplay_episode(
                 elif tname == "edit_file":
                     old_s = str(targs.get("old") or "")
                     new_s = str(targs.get("new") or "")
+                    old_s_stripped = _strip_line_num_prefix(old_s)
+                    new_s_stripped = _strip_line_num_prefix(new_s)
+                    if old_s not in cur_source and old_s_stripped in cur_source:
+                        old_s, new_s = old_s_stripped, new_s_stripped
                     if not old_s or old_s not in cur_source:
                         turns.append({
                             "turn": turn_i + 1,
@@ -822,7 +837,7 @@ def run_multilang_selfplay_episode(
                         "role": "user",
                         "content": (
                             f"File `{rel_file}` ({lang}) is failing `{verify_cmd}` near lines {win_start}-{win_end}.\n"
-                            f"Failure output:\n```\n{fail_out[-700:]}\n```\n"
+                            f"Failure output:\n```\n{_clean_compiler_failure_tail(fail_out)}\n```\n"
                             f"Context lines {win_start}-{win_end}:\n```{lang}\n{_numbered_slice(cur_source, win_start, win_end)}\n```\n"
                             "Inspect or apply a surgical `edit_file` tool call now."
                         ),
@@ -864,6 +879,10 @@ def run_multilang_selfplay_episode(
                             break
                     elif tname == "edit_file":
                         old_s, new_s = str(targs.get("old") or ""), str(targs.get("new") or "")
+                        old_s_stripped = _strip_line_num_prefix(old_s)
+                        new_s_stripped = _strip_line_num_prefix(new_s)
+                        if old_s not in cur_source and old_s_stripped in cur_source:
+                            old_s, new_s = old_s_stripped, new_s_stripped
                         if not old_s or old_s not in cur_source:
                             turns.append({"turn": turn_i + 1, "action": "edit_file", "syntax_ok": False, "tests_passed": False, "assistant_text": resp_text[:1000], "tool_result": "old_snippet_not_found"})
                             messages.append({"role": "assistant", "content": resp_text})

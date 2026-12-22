@@ -38,6 +38,7 @@ DEFAULT_RECEIPT = Path("/var/lib/axon-forge/telemetry/CEREWORLD_BASEFOLD_ROUTER_
 DEFAULT_CEREPACK_DIR = Path("/var/lib/axon-forge/stage/cere-artifacts/qwen4-35b-a3b-cerepack-v1-c782269b82158ebd")
 DEFAULT_OUT_REAL_ROUTER = Path("/var/lib/axon-forge/adapters/cereworld_top16_bounded_kl_router_35b_real_v1.safetensors")
 DEFAULT_OUT_SHARED_EXPERT = Path('/var/lib/axon-forge/adapters/cereworld_top16_shared_expert_35b_v1.safetensors')
+DEFAULT_OUT_ROUTED_EXPERTS = Path('/var/lib/axon-forge/adapters/cereworld_top8_routed_experts_35b_v1.safetensors')
 DEFAULT_BASEFOLD_STAGING = Path('/var/lib/axon-forge/telemetry/CEREPACK_VERIFIED_BASEFOLD_STAGING.json')
 DEFAULT_LIVE_LORA_DIR = Path('/var/lib/axon-forge/adapters/qwen4-35b-a3b-loopgate-council-dpo-v1')
 DEFAULT_CEREPACK_V2_DIR = Path("/var/lib/axon-forge/stage/cere-artifacts/qwen4-35b-a3b-cerepack-v2-staged")
@@ -472,6 +473,19 @@ def stage_verified_cerepack_basefold(cerepack_dir: Path = DEFAULT_CEREPACK_DIR, 
 
 _LORA_V2_RE = re.compile(r"^base_model\.model\.model\.(?:language_model\.)?layers\.(\d+)\.(self_attn\.(?:q|k|v|o)_proj|mlp\.shared_expert\.(?:gate|up|down)_proj)\.lora_([AB])\.weight$")
 
+def _load_routed_expert_deltas(path: Path | None) -> dict[str, torch.Tensor]:
+    """Load routed expert LoRA deltas from safetensors; fail-soft to {} if missing."""
+    if path is None or not Path(path).is_file():
+        return {}
+    out: dict[str, torch.Tensor] = {}
+    with safe_open(str(path), framework="pt") as f:
+        for key in f.keys():
+            if key.endswith(".delta") and re.search(r"mlp\.experts\.\d+\.(?:gate|up|down)_proj\.delta$", key):
+                base_key = key[:-len(".delta")] + ".weight"
+                out[base_key] = f.get_tensor(key)
+    return out
+
+
 def _load_lora_v2(lora_dir: Path) -> dict[str, tuple[torch.Tensor, torch.Tensor, float]]:
     cfg_p = Path(lora_dir) / "adapter_config.json"; ad_p = Path(lora_dir) / "adapter_model.safetensors"
     if not cfg_p.is_file() or not ad_p.is_file(): return {}
@@ -496,22 +510,23 @@ def _load_delta_map(path: Path, kind: str) -> dict[str, torch.Tensor]:
                 if m: out[f"model.language_model.layers.{m.group(1)}.mlp.shared_expert.down_proj.weight"] = f.get_tensor(key)
     return out
 
-def materialize_cerepack_v2_staged(cerepack_dir: Path = DEFAULT_CEREPACK_DIR, out_dir: Path = DEFAULT_CEREPACK_V2_DIR, lora_dir: Path = DEFAULT_LIVE_LORA_DIR, router_deltas_path: Path = DEFAULT_OUT_REAL_ROUTER, shared_expert_deltas_path: Path = DEFAULT_OUT_SHARED_EXPERT, *, dry_run: bool = False) -> dict[str, Any]:
+def materialize_cerepack_v2_staged(cerepack_dir: Path = DEFAULT_CEREPACK_DIR, out_dir: Path = DEFAULT_CEREPACK_V2_DIR, lora_dir: Path = DEFAULT_LIVE_LORA_DIR, router_deltas_path: Path = DEFAULT_OUT_REAL_ROUTER, shared_expert_deltas_path: Path = DEFAULT_OUT_SHARED_EXPERT, *, routed_expert_deltas_path: Path | None = None, dry_run: bool = False) -> dict[str, Any]:
     cerepack_dir, out_dir = Path(cerepack_dir), Path(out_dir)
     if out_dir.resolve() == cerepack_dir.resolve(): raise ValueError("out_dir must differ from cerepack_dir")
     if out_dir.name in FROZEN_BASELINES: raise ValueError(f"Refusing frozen baseline out_dir: {out_dir}")
-    lora = _load_lora_v2(Path(lora_dir)); router = _load_delta_map(Path(router_deltas_path), "router"); shared = _load_delta_map(Path(shared_expert_deltas_path), "shared")
+    lora = _load_lora_v2(Path(lora_dir)); router = _load_delta_map(Path(router_deltas_path), "router"); shared = _load_delta_map(Path(shared_expert_deltas_path), "shared"); routed = _load_routed_expert_deltas(Path(routed_expert_deltas_path) if routed_expert_deltas_path else None)
     if not dry_run: out_dir.mkdir(parents=True, exist_ok=True)
     def _link(src: Path) -> None:
         if dry_run: return
         dest = out_dir / src.name
         if dest.is_symlink() or dest.exists(): dest.unlink()
         os.symlink(src, dest)
-    symlinked = folded = n_lora = n_router = n_shared = 0
+    symlinked = folded = n_lora = n_router = n_shared = n_routed = 0
+    _skipped_scale_keys: set[str] = set()
     for src in sorted(p for p in cerepack_dir.iterdir() if p.is_file()):
         if not re.fullmatch(r"model-.*\.safetensors", src.name): _link(src); symlinked += 1; continue
         with safe_open(str(src), framework="pt") as f: keys = list(f.keys())
-        touched = [k for k in keys if k in lora or k in router or k in shared]
+        touched = [k for k in keys if k in lora or k in router or k in shared or k in routed]
         if not touched: _link(src); symlinked += 1; continue
         folded += 1
         if dry_run:
@@ -519,12 +534,14 @@ def materialize_cerepack_v2_staged(cerepack_dir: Path = DEFAULT_CEREPACK_DIR, ou
                 if k in lora: n_lora += 1
                 if k in router: n_router += 1
                 if k in shared: n_shared += 1
+                if k in routed: n_routed += 1
             continue
         tensors: dict[str, torch.Tensor] = {}
         with safe_open(str(src), framework="pt") as f:
             for k in keys:
+                if k in _skipped_scale_keys: continue
                 w = f.get_tensor(k)
-                if k in lora or k in router or k in shared:
+                if k in lora or k in router or k in shared or k in routed:
                     wf = w.float()
                     if k in lora:
                         a, b, scale = lora[k]; wf = wf + float(scale) * (b.float() @ a.float()); n_lora += 1
@@ -532,11 +549,24 @@ def materialize_cerepack_v2_staged(cerepack_dir: Path = DEFAULT_CEREPACK_DIR, ou
                         wf = wf + router[k].float(); n_router += 1
                     if k in shared:
                         wf = wf + shared[k].float(); n_shared += 1
+                    if k in routed:
+                        sk = f"{k[:-7]}.weight_scale"; sk2 = f"{k[:-7]}.weight_scale_2"
+                        if w.dtype == torch.uint8 and sk in keys and sk2 in keys:
+                            from cereworld_top_k_routed_expert_qlora import dequantize_nvfp4_block16, quantize_nvfp4_block16
+                            scale_fp8 = f.get_tensor(sk); scale2 = f.get_tensor(sk2)
+                            w_fp32 = dequantize_nvfp4_block16(w, scale_fp8, scale2) + routed[k].float()
+                            q_u8, scale_fp8_o, scale2_o = quantize_nvfp4_block16(w_fp32)
+                            tensors[k] = q_u8; tensors[sk] = scale_fp8_o; tensors[sk2] = scale2_o
+                            _skipped_scale_keys.update({sk, sk2})
+                            n_routed += 1
+                            continue
+                        else:
+                            wf = wf + routed[k].float(); n_routed += 1
                     w = wf.to(w.dtype)
                 assert torch.isfinite(w.float()).all(), f"non-finite folded tensor {k}"
                 tensors[k] = w
         _atomic_save_safetensors(tensors, out_dir / src.name)
-    manifest = {"ok": True, "schema": f"{SCHEMA}.cerepack-v2", "generated_utc": datetime.now(timezone.utc).isoformat(), "cerepack_dir": str(cerepack_dir), "out_dir": str(out_dir), "dry_run": bool(dry_run), "live_v1_mutated": False, "shards_symlinked": symlinked, "shards_folded": folded, "lora_tensors_folded": n_lora, "router_tensors_folded": n_router, "shared_expert_tensors_folded": n_shared, "wrong_acc": 0}
+    manifest = {"ok": True, "schema": f"{SCHEMA}.cerepack-v2", "generated_utc": datetime.now(timezone.utc).isoformat(), "cerepack_dir": str(cerepack_dir), "out_dir": str(out_dir), "dry_run": bool(dry_run), "live_v1_mutated": False, "shards_symlinked": symlinked, "shards_folded": folded, "lora_tensors_folded": n_lora, "router_tensors_folded": n_router, "shared_expert_tensors_folded": n_shared, "routed_expert_tensors_folded": n_routed, "wrong_acc": 0}
     if not dry_run: _atomic_write_json(manifest, out_dir / "CEREPACK_V2_MANIFEST.json")
     return manifest
 
@@ -629,6 +659,27 @@ def run_self_test() -> dict[str, Any]:
             got = f.get_tensor("model.language_model.layers.0.self_attn.q_proj.weight").float()
         assert float((got - (base.float() + 2.0 * (B.float() @ A.float()))).abs().max()) <= 0.02, "fold mismatch"
         assert (out / "CEREPACK_V2_MANIFEST.json").is_file()
+
+    # 8. NVFP4 routed-expert quantize/dequantize round-trip + fold
+    from cereworld_top_k_routed_expert_qlora import dequantize_nvfp4_block16, quantize_nvfp4_block16
+    w_f32 = torch.randn(4, 32, dtype=torch.float32)
+    q_u8, sc_fp8, sc2 = quantize_nvfp4_block16(w_f32)
+    w_rec = dequantize_nvfp4_block16(q_u8, sc_fp8, sc2)
+    assert w_rec.shape == w_f32.shape and torch.isfinite(w_rec).all(), "nvfp4 round-trip failed"
+    assert float((w_rec - w_f32).abs().max()) <= 0.5, "nvfp4 round-trip error too large"
+    routed_t = {"mlp.experts.0.gate_proj.weight": torch.zeros(4, 32, dtype=torch.float32) + 0.1}
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td); cp8, ld8, out8 = td_p / "cp", td_p / "ld", td_p / "out"; cp8.mkdir(); ld8.mkdir()
+        w_orig = torch.randn(4, 32, dtype=torch.float32) * 0.1
+        q8, s8, s28 = quantize_nvfp4_block16(w_orig)
+        save_file({"model.language_model.layers.0.mlp.experts.0.gate_proj.weight": q8, "model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale": s8, "model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_2": s28}, str(cp8 / "model-00001-of-00001.safetensors"))
+        (cp8 / "config.json").write_text("{}", encoding="utf-8")
+        delta = torch.full((4, 32), 0.01, dtype=torch.float32)
+        save_file({"model.language_model.layers.0.mlp.experts.0.gate_proj.delta": delta}, str(td_p / "routed.safetensors"))
+        sha8 = _sha256_file(cp8 / "model-00001-of-00001.safetensors")
+        man8 = materialize_cerepack_v2_staged(cerepack_dir=cp8, out_dir=out8, lora_dir=td_p / "no_lora", router_deltas_path=td_p / "no_r.safetensors", shared_expert_deltas_path=td_p / "no_s.safetensors", routed_expert_deltas_path=td_p / "routed.safetensors")
+        assert man8["ok"] and man8["routed_expert_tensors_folded"] == 1, man8
+        assert _sha256_file(cp8 / "model-00001-of-00001.safetensors") == sha8, "v1 mutated in nvfp4 test!"
     return {
         "ok": True,
         "schema": f"{SCHEMA}.selftest",
@@ -652,6 +703,7 @@ def main() -> int:
     ap.add_argument("--basefold-manifest", type=Path, default=DEFAULT_BASEFOLD_STAGING)
     ap.add_argument("--cerepack-dir", type=Path, default=DEFAULT_CEREPACK_DIR)
     ap.add_argument("--out-real-router", type=Path, default=DEFAULT_OUT_REAL_ROUTER)
+    ap.add_argument("--out-routed-experts", type=Path, default=None)
     ap.add_argument("--materialize-cerepack-v2", action="store_true")
     ap.add_argument("--out-cerepack-v2-dir", type=Path, default=DEFAULT_CEREPACK_V2_DIR)
     ap.add_argument("--dry-run", action="store_true")
@@ -670,7 +722,7 @@ def main() -> int:
         res = stage_verified_cerepack_basefold(cerepack_dir=args.cerepack_dir, lora_dir=args.lora_dir, out_manifest=args.basefold_manifest)
         print(json.dumps(res, indent=2)); return 0 if res.get("ok") else 1
     if args.materialize_cerepack_v2:
-        res = materialize_cerepack_v2_staged(cerepack_dir=args.cerepack_dir, out_dir=args.out_cerepack_v2_dir, lora_dir=args.lora_dir, router_deltas_path=args.out_real_router, shared_expert_deltas_path=args.out_shared_expert, dry_run=args.dry_run)
+        res = materialize_cerepack_v2_staged(cerepack_dir=args.cerepack_dir, out_dir=args.out_cerepack_v2_dir, lora_dir=args.lora_dir, router_deltas_path=args.out_real_router, shared_expert_deltas_path=args.out_shared_expert, routed_expert_deltas_path=args.out_routed_experts, dry_run=args.dry_run)
         print(json.dumps(res, indent=2)); return 0 if res.get("ok") else 1
     if args.run_live_calibration:
         res = run_live_calibration_and_export()
