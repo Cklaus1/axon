@@ -208,6 +208,40 @@ def autonomous_oracle_verify_if_uncertain(code: str, *, prm_prob: float, thresho
     return {'triggered': True, 'ok': bool(res.get('ok', True)), 'prm_prob': round(prob, 4), 'threshold': thr, 'violations': violations, 'oracle': 'bucket1_live_oracles'}
 
 
+def select_adaptive_thinking_budget(prompt: str, *, complexity_score: float | None = None, l39_prob: float | None = None) -> dict[str, Any]:
+    if complexity_score is None:
+        try:
+            from archevolve_router_champion import score_prompt_complexity_with_champion
+            _r = score_prompt_complexity_with_champion(prompt)
+            complexity_score = float(_r.get("complexity_score", 0.5)) if isinstance(_r, dict) else 0.5
+        except Exception:
+            complexity_score = 0.5
+    if complexity_score < 0.45 and (l39_prob is None or l39_prob >= 0.85):
+        tier, mode, max_think_tokens, n_candidates = 'easy', 'fast_concise', 256, 1
+    elif complexity_score >= 0.75 or (l39_prob is not None and l39_prob < 0.75):
+        tier, mode, max_think_tokens, n_candidates = 'hard', 'deep_best_of_n_l39', 2048, 3
+    else:
+        tier, mode, max_think_tokens, n_candidates = 'medium', 'standard', 1024, 1
+    return {'tier': tier, 'mode': mode, 'max_think_tokens': max_think_tokens, 'n_candidates': n_candidates, 'complexity_score': complexity_score, 'l39_prob': l39_prob}
+
+
+def rerank_candidates_with_l39_critic(prompt: str, candidates: list[str], *, extract_live: bool = True, scorer_fn: Callable[[str, str], dict[str, Any]] | None = None) -> dict[str, Any]:
+    if not candidates:
+        return {'ok': False, 'best_idx': -1, 'best_candidate': '', 'best_prob': 0.0, 'scores': []}
+    scores: list[dict[str, Any]] = []
+    for idx, cand in enumerate(candidates):
+        try:
+            res = scorer_fn(prompt, cand) if scorer_fn is not None else __import__('archevolve_prm_verifier', fromlist=['score_with_l39_hidden_critic']).score_with_l39_hidden_critic(prompt, cand, extract_live=extract_live)
+        except Exception:
+            res = {'prob': 0.5, 'hidden_source': 'unavailable', 'adaptive_action': 'standard'}
+        if not isinstance(res, dict):
+            res = {'prob': 0.5, 'hidden_source': 'unavailable', 'adaptive_action': 'standard'}
+        scores.append({'idx': idx, 'prob': float(res.get('prob', 0.5)), 'hidden_source': res.get('hidden_source', 'unavailable'), 'adaptive_action': res.get('adaptive_action', 'standard')})
+    ranked = sorted(scores, key=lambda s: (-s['prob'], s['idx']))
+    best = ranked[0]
+    return {'ok': True, 'best_idx': best['idx'], 'best_candidate': candidates[best['idx']], 'best_prob': best['prob'], 'hidden_source': best['hidden_source'], 'scores': scores}
+
+
 def run_self_test() -> dict[str, Any]:
     # 1. Round-robin dual-GPU lane assignment + unhealthy failover
     lanes_both = resolve_dual_gpu_lanes(
@@ -300,6 +334,21 @@ def run_self_test() -> dict[str, Any]:
     assert _b['triggered'] is True and _b['ok'] is False, _b
     _l = autonomous_oracle_verify_if_uncertain("theorem foo : True := by sorry", prm_prob=0.40, language='lean')
     assert _l['triggered'] is True and _l['ok'] is False, _l
+    # 7. Adaptive thinking budget tiers
+    _e = select_adaptive_thinking_budget("hi", complexity_score=0.2, l39_prob=0.9)
+    assert _e == {'tier': 'easy', 'mode': 'fast_concise', 'max_think_tokens': 256, 'n_candidates': 1, 'complexity_score': 0.2, 'l39_prob': 0.9}, _e
+    _m = select_adaptive_thinking_budget("hi", complexity_score=0.5, l39_prob=0.8)
+    assert _m['tier'] == 'medium' and _m['mode'] == 'standard' and _m['max_think_tokens'] == 1024 and _m['n_candidates'] == 1, _m
+    _h = select_adaptive_thinking_budget("hi", complexity_score=0.9)
+    assert _h['tier'] == 'hard' and _h['mode'] == 'deep_best_of_n_l39' and _h['max_think_tokens'] == 2048 and _h['n_candidates'] == 3, _h
+    _h2 = select_adaptive_thinking_budget("hi", complexity_score=0.5, l39_prob=0.5)
+    assert _h2['tier'] == 'hard', _h2
+    _fb = select_adaptive_thinking_budget("hi")
+    assert _fb['tier'] in ('easy', 'medium', 'hard') and 0.0 <= _fb['complexity_score'] <= 1.0, _fb
+    # 8. L39 reranking picks highest prob, empty handled
+    assert rerank_candidates_with_l39_critic("p", []) == {'ok': False, 'best_idx': -1, 'best_candidate': '', 'best_prob': 0.0, 'scores': []}
+    _r = rerank_candidates_with_l39_critic("p", ["a", "b", "c"], scorer_fn=lambda _p, c: {'prob': {'a': 0.4, 'b': 0.95, 'c': 0.6}[c], 'hidden_source': 'test', 'adaptive_action': 'standard'})
+    assert _r['ok'] is True and _r['best_idx'] == 1 and _r['best_candidate'] == 'b' and _r['best_prob'] == 0.95 and _r['hidden_source'] == 'test' and len(_r['scores']) == 3, _r
     return {
         "ok": True,
         "schema": f"{SCHEMA}.selftest",

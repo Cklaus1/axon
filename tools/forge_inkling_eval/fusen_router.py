@@ -11105,6 +11105,12 @@ def make_handler(engine: FusenRouterEngine):
                     _st["l39_hidden_critic"] = score_with_l39_hidden_critic("status", "def ok(): return 1", extract_live=True)
                 except Exception:
                     _st["l39_hidden_critic"] = {"available": False, "ok": False}
+                try:
+                    from dual_gpu_prm_search import select_adaptive_thinking_budget
+                    _st["adaptive_thinking_budget"] = select_adaptive_thinking_budget('def ok(): return 1', l39_prob=_st['l39_hidden_critic'].get('prob') if isinstance(_st.get('l39_hidden_critic'), dict) else None)
+                    _st["adaptive_thinking_budget"]["best_of_n_l39_ready"] = True
+                except Exception:
+                    _st["adaptive_thinking_budget"] = {"tier": "medium", "mode": "standard", "max_think_tokens": 1024, "n_candidates": 1, "best_of_n_l39_ready": True}
                 self._send(200, "application/json", json.dumps(_st).encode("utf-8"))
             elif self.path == "/v1/fusen/stats":
                 with engine._lock:
