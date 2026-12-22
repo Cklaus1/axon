@@ -35,6 +35,7 @@ fn usage() {
            session plan|stage <out_dir> [apps_root]\n\
            dogfood [--apps-dir <dir>] [--runtime-dir <dir>]\n\
            backup init|snapshot|list|verify|restore ...\n\
+           verify-bpf <path.bpf.o>\n\
            focus get|set <deep_work|co_pilot|autopilot>\n\
            vault admit <handle> <host> [--taint untrusted] [--approved]\n\
            provenance <path>\n\
@@ -1050,6 +1051,30 @@ fn main() -> ExitCode {
             }
             other => fail(format!("unknown backup subcommand `{other}`")),
         };
+    }
+
+    // Wave U4: standalone `axonctl verify-bpf <path.bpf.o>` (read-only ELF64 CO-RE check).
+    if cmd.first().map(|s| s.as_str()) == Some("verify-bpf") {
+        use axon_os::ebpf_loader::inspect_ebpf_object;
+        use std::path::Path;
+        let Some(p) = cmd.get(1) else {
+            eprintln!("axonctl: verify-bpf: usage: axonctl verify-bpf <path.bpf.o>");
+            return ExitCode::FAILURE;
+        };
+        match inspect_ebpf_object(Path::new(p)) {
+            Ok(rep) => {
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                return if rep.required_hooks_present && rep.btf_core_ready {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                };
+            }
+            Err(e) => {
+                eprintln!("axonctl: verify-bpf: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
     }
 
     let Some(sock) = socket_path else {

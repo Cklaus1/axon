@@ -27,6 +27,7 @@ pub mod desktop_apps;
 pub mod desktop_plus;
 pub mod desktop_rsi;
 pub mod doctor;
+pub mod ebpf_loader;
 pub mod ecosystem;
 pub mod fleet_mesh;
 pub mod gate;
