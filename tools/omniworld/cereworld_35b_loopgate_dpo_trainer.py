@@ -248,7 +248,7 @@ def load_multiturn_grpo_rows(grpo_path: Path = DEFAULT_MULTITURN_GRPO, max_rows:
         return []
     rows: list[dict[str, Any]] = []
     try:
-        for ln in grpo_path.read_text(encoding="utf-8").splitlines():
+        for ln in reversed(grpo_path.read_text(encoding="utf-8").splitlines()):
             if len(rows) >= max_rows:
                 break
             s = ln.strip()
@@ -293,6 +293,7 @@ def load_multiturn_grpo_rows(grpo_path: Path = DEFAULT_MULTITURN_GRPO, max_rows:
             rows.append(row)
     except Exception:
         return []
+    rows.reverse()
     return rows
 
 
@@ -846,13 +847,23 @@ def run_self_test() -> dict[str, Any]:
     assert (eff_c3, eff_r3) == (1.0, -1.0)  # unamplified fallback for missing advantages
     with tempfile.TemporaryDirectory() as _td:
         _gp = Path(_td) / "grpo.jsonl"
-        _gp.write_text(json.dumps({
+        _gp.write_text("\n".join(json.dumps({
+            "wrong_acc": 0, "prompt": f"p{i}", "chosen": f"a{i}", "rejected": f"b{i}",
+            "step_advantages": [0.25, 1.0, -0.5],
+        }) for i in range(5)), encoding="utf-8")
+        _rows = load_multiturn_grpo_rows(_gp, max_rows=2)
+        assert len(_rows) == 2 and _rows[0]["prompt"] == "p3" and _rows[1]["prompt"] == "p4", _rows
+        assert _rows[0]["step_advantages"] == [0.25, 1.0, -0.5], _rows
+        assert _rows[0]["chosen_advantage"] > 1.0 and _rows[0]["rejected_advantage"] < 0.0
+
+        _gp2 = Path(_td) / "grpo1.jsonl"
+        _gp2.write_text(json.dumps({
             "wrong_acc": 0, "prompt": "p1", "chosen": "a", "rejected": "b",
             "step_advantages": [0.25, 1.0, -0.5],
         }), encoding="utf-8")
-        _rows = load_multiturn_grpo_rows(_gp)
-        assert len(_rows) == 1 and _rows[0]["step_advantages"] == [0.25, 1.0, -0.5], _rows
-        assert _rows[0]["chosen_advantage"] > 1.0 and _rows[0]["rejected_advantage"] < 0.0
+        _rows1 = load_multiturn_grpo_rows(_gp2)
+        assert len(_rows1) == 1 and _rows1[0]["step_advantages"] == [0.25, 1.0, -0.5], _rows1
+        assert _rows1[0]["chosen_advantage"] > 1.0 and _rows1[0]["rejected_advantage"] < 0.0
 
     # 3. Hermetic CPU mini-model DPO test (no GPU contention)
     with tempfile.TemporaryDirectory() as td:
