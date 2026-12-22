@@ -2054,8 +2054,19 @@ fn lower_fn(f: &PolyFunction, target: TargetArch) -> Result<MetalKernel> {
         };
         let pin = if target == TargetArch::Gfx1151 {
             let sz = mty.byte_size().max(4);
+            // Guard against arithmetic overflow when ka_off is near usize::MAX
+            // align_up(ka_off, 8) must not wrap: use checked_add(7) and saturate
             if sz >= 8 && ka_off % 8 != 0 {
-                ka_off = (ka_off + 7) & !7;
+                let aligned = match ka_off.checked_add(7) {
+                    Some(v) => v & !7, // normal: no overflow
+                    None => u32::MAX & !7, // overflow: saturate to largest aligned
+                };
+                // Detect wrap-around: if aligned < ka_off, then overflow occurred
+                if aligned < ka_off {
+                    // Wrap-around detected: aligned value is smaller than original
+                    return Err(err_unsupported(target, "Gfx1151 kernarg offset overflow during 8-byte alignment"));
+                }
+                ka_off = aligned;
             }
             let off = ka_off;
             ka_off += sz;
@@ -2294,8 +2305,19 @@ pub fn lower_axon_gpu_to_metal(
             };
             let pin = if target == TargetArch::Gfx1151 {
                 let sz = mty.byte_size().max(4);
+                // Guard against arithmetic overflow when ka_off is near usize::MAX
+                // align_up(ka_off, 8) must not wrap: use checked_add(7) and saturate
                 if sz >= 8 && ka_off % 8 != 0 {
-                    ka_off = (ka_off + 7) & !7;
+                    let aligned = match ka_off.checked_add(7) {
+                        Some(v) => v & !7, // normal: no overflow
+                        None => u32::MAX & !7, // overflow: saturate to largest aligned
+                    };
+                    // Detect wrap-around: if aligned < ka_off, then overflow occurred
+                    if aligned < ka_off {
+                        // Wrap-around detected: aligned value is smaller than original
+                        return Err(err_unsupported(target, "Gfx1151 kernarg offset overflow during 8-byte alignment"));
+                    }
+                    ka_off = aligned;
                 }
                 let off = ka_off;
                 ka_off += sz;
