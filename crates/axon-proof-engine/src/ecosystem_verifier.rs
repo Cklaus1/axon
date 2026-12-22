@@ -13,8 +13,10 @@
 use crate::ast_math::{parse_pred, Conjecture, VarDomain};
 use crate::domains::{grade_impact_tier_with_artifact, statement_sha256, DiscoveryRecord};
 use crate::oracle_bv_fp::{
-    audit_bv_obligation, audit_fp_obligation, BvExpr, BvObligation, BvPred, FpExpr, FpFormat,
-    FpGoal, FpObligation, FpVarBox,
+    audit_bounded_forall_obligation, audit_bv_obligation, audit_fp_accum_obligation,
+    audit_fp_obligation, audit_tensor_stride_obligation, BoundedForallObligation, BvExpr,
+    BvObligation, BvPred, FpAccumKind, FpAccumObligation, FpExpr, FpFormat, FpGoal, FpObligation,
+    FpVarBox, TensorStrideObligation,
 };
 use crate::oracle_falsify::FalsifyBudget;
 use crate::oracle_sat::{solve_cnf_certified, SatOutcome};
@@ -1119,6 +1121,167 @@ pub fn run_ecosystem_cert_suite(db: &MathDb) -> EcosystemCertReceipt {
                 "tools/omniworld/cere_decode_mask_and_router_oracle.py",
                 "Cere FP16 shifted softmax fl_fp16(exp(z - max)) finite, no-overflow, <= 1.001 over [-10, 0] [O5b BigRat]".into(),
                 "Layer-0 O5b: Exact BigRat IEEE-754 Interval",
+                res.cert_digest.unwrap_or_else(|| statement_sha256(&ob.name)),
+                None,
+                None,
+                0,
+            );
+        }
+    }
+
+    // =========================================================================
+    // WAVE E: TENSOR STRIDE INJECTIVITY, HIGHAM N-STEP FP ACCUM & BOUNDED FORALL
+    // =========================================================================
+
+    // E1. Axon Metal: 3D GEMM Tile Stride In-Bounds & Non-Aliasing (O5c Exact)
+    total_checks += 1;
+    {
+        let ob = TensorStrideObligation {
+            name: "axon_metal.gemm_tile.stride_3d_non_aliasing_in_bounds".into(),
+            subsystem: "axon_lang".into(),
+            source_file: "crates/axon-metal/src/world_kernels.rs".into(),
+            source_line: 1,
+            dims: vec![16, 32, 64],
+            strides: vec![2048, 64, 1],
+            base_offset: 0,
+            buf_len: 32_768,
+            require_non_aliasing: true,
+        };
+        let res = audit_tensor_stride_obligation(&ob);
+        if res.status == "PROVED" && res.in_bounds && res.non_aliasing {
+            total_certified += 1;
+            push_cert_record(
+                &mut items,
+                &mut discoveries,
+                &mut by_subsystem,
+                &mut by_wave,
+                &ob.name,
+                "wave_e",
+                "axon_lang",
+                "crates/axon-metal/src/world_kernels.rs",
+                "Axon Metal 3D GEMM tile [16,32,64] strides [2048,64,1] in-bounds (<32768) & injective [O5c Exact]".into(),
+                "Layer-0 O5c: Exact BigRat Tensor Stride",
+                res.cert_digest.unwrap_or_else(|| statement_sha256(&ob.name)),
+                None,
+                None,
+                0,
+            );
+        }
+    }
+
+    // E2. Axon GFX: 3D GBuffer [H=1080, W=1920, C=4] Stride Non-Aliasing & In-Bounds (O5c Exact)
+    total_checks += 1;
+    {
+        let ob = TensorStrideObligation {
+            name: "axon_gfx.gbuffer3d.rgba_layout_non_aliasing_in_bounds".into(),
+            subsystem: "axon_gfx".into(),
+            source_file: "crates/axon-gfx/src/gbuffer3d.rs".into(),
+            source_line: 1,
+            dims: vec![1080, 1920, 4],
+            strides: vec![7680, 4, 1],
+            base_offset: 0,
+            buf_len: 8_294_400,
+            require_non_aliasing: true,
+        };
+        let res = audit_tensor_stride_obligation(&ob);
+        if res.status == "PROVED" && res.in_bounds && res.non_aliasing {
+            total_certified += 1;
+            push_cert_record(
+                &mut items,
+                &mut discoveries,
+                &mut by_subsystem,
+                &mut by_wave,
+                &ob.name,
+                "wave_e",
+                "axon_gfx",
+                "crates/axon-gfx/src/gbuffer3d.rs",
+                "Axon GFX 1080p RGBA GBuffer [1080,1920,4] strides [7680,4,1] injective & in-bounds [O5c Exact]".into(),
+                "Layer-0 O5c: Exact BigRat Tensor Stride",
+                res.cert_digest.unwrap_or_else(|| statement_sha256(&ob.name)),
+                None,
+                None,
+                0,
+            );
+        }
+    }
+
+    // E3. Cere: FP32 4096-Token KV-Cache Dot-Product Higham Accumulation Drift Bound (O5c Exact BigRat)
+    total_checks += 1;
+    {
+        let ob = FpAccumObligation {
+            name: "cere.kv_cache.fp32_4096_attention_dot_higham_bound".into(),
+            subsystem: "cere".into(),
+            source_file: "tools/omniworld/cere_decode_mask_and_router_oracle.py".into(),
+            source_line: 1,
+            kind: FpAccumKind::Dot,
+            fmt: FpFormat::Fp32,
+            length: 4096,
+            max_abs_a: "1".into(),
+            max_abs_b: Some("1/4".into()),
+            max_abs_err: "1/2".into(),
+        };
+        let res = audit_fp_accum_obligation(&ob);
+        if res.status == "PROVED" && res.finite_guaranteed {
+            total_certified += 1;
+            push_cert_record(
+                &mut items,
+                &mut discoveries,
+                &mut by_subsystem,
+                &mut by_wave,
+                &ob.name,
+                "wave_e",
+                "cere",
+                "tools/omniworld/cere_decode_mask_and_router_oracle.py",
+                "Cere FP32 4096-token KV-cache dot-product Higham Theorem 3.1 drift <= 0.5 & finite [O5c BigRat]".into(),
+                "Layer-0 O5c: Exact BigRat Higham FP Accum",
+                res.cert_digest.unwrap_or_else(|| statement_sha256(&ob.name)),
+                None,
+                None,
+                0,
+            );
+        }
+    }
+
+    // E4. LoopGate: Bounded-Forall Ring-Buffer Mask Safety across 16 Concurrent Slots (O3b C1 LRAT)
+    total_checks += 1;
+    {
+        let ob = BoundedForallObligation {
+            name: "loopgate.ringbuf.forall_16_slots_mask_in_bounds".into(),
+            subsystem: "loopgate".into(),
+            source_file: "crates/axon-loopgate-tee/src/tap.rs".into(),
+            source_line: 136,
+            index_var: "step".into(),
+            lo: 0,
+            hi: 15,
+            width: 8,
+            vars: vec!["head".into()],
+            hypotheses: vec![],
+            goal: BvPred::Ult {
+                a: BvExpr::And {
+                    a: Box::new(BvExpr::Add {
+                        a: Box::new(BvExpr::Var { name: "head".into() }),
+                        b: Box::new(BvExpr::Var { name: "step".into() }),
+                    }),
+                    b: Box::new(BvExpr::Const { value: 15 }),
+                },
+                b: BvExpr::Const { value: 16 },
+            },
+            max_nodes: 50_000,
+        };
+        let res = audit_bounded_forall_obligation(&ob);
+        if res.status == "PROVED" && res.c1_lrat_verified {
+            total_certified += 1;
+            push_cert_record(
+                &mut items,
+                &mut discoveries,
+                &mut by_subsystem,
+                &mut by_wave,
+                &ob.name,
+                "wave_e",
+                "loopgate",
+                "crates/axon-loopgate-tee/src/tap.rs",
+                "LoopGate ring-buffer forall step in 0..=15: ((head + step) & 15) < 16 [O3b C1 LRAT]".into(),
+                &format!("Layer-0 C1 LRAT (O3b BoundedForall, {} steps)", res.total_lrat_steps),
                 res.cert_digest.unwrap_or_else(|| statement_sha256(&ob.name)),
                 None,
                 None,

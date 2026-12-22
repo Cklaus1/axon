@@ -51,9 +51,12 @@ pub use frontier_hunter::{
 };
 pub use oracle_analysis::{eval_interval, prove_interval_inequality, AnalysisProofResult, Interval};
 pub use oracle_bv_fp::{
-    audit_bv_obligation, audit_fp_obligation, eval_bv_expr, eval_bv_pred, parse_exact_rat,
-    run_bv_fp_batch_json, BvAuditResult, BvExpr, BvFpBatchInput, BvFpBatchReceipt, BvObligation,
-    BvPred, FpAuditResult, FpExpr, FpFormat, FpGoal, FpObligation, FpVarBox,
+    audit_bounded_forall_obligation, audit_bv_obligation, audit_fp_accum_obligation,
+    audit_fp_obligation, audit_tensor_stride_obligation, eval_bv_expr, eval_bv_pred,
+    parse_exact_rat, run_bv_fp_batch_json, BoundedForallAuditResult, BoundedForallObligation,
+    BvAuditResult, BvExpr, BvFpBatchInput, BvFpBatchReceipt, BvObligation, BvPred,
+    FpAccumAuditResult, FpAccumKind, FpAccumObligation, FpAuditResult, FpExpr, FpFormat, FpGoal,
+    FpObligation, FpVarBox, TensorStrideAuditResult, TensorStrideObligation,
 };
 pub use oracle_cas::{
     bezout_witness, lll_probe_knapsack_weakness, lll_reduce_exact, prove_poly_ideal,
@@ -1649,7 +1652,7 @@ mod tests {
             rep.total_checks,
             rep.by_subsystem
         );
-        assert_eq!(rep.total_checks, 24);
+        assert_eq!(rep.total_checks, 28);
         assert_eq!(rep.subsystems_covered, 10);
         let expected_subsystems = [
             "loopgate",
@@ -2022,6 +2025,9 @@ mod tests {
         let batch_json = serde_json::to_string(&BvFpBatchInput {
             bv: vec![rb_ok, align_bug],
             fp: vec![dequant_ok, fp16_ovf],
+            tensor_strides: vec![],
+            fp_accum: vec![],
+            bounded_forall: vec![],
         })
         .unwrap();
         let batch_rep = run_bv_fp_batch_json(&batch_json).unwrap();
@@ -2029,5 +2035,115 @@ mod tests {
         assert_eq!(batch_rep.proved, 2);
         assert_eq!(batch_rep.falsified, 2);
         assert_eq!(batch_rep.wrong_acc, 0);
+    }
+
+    #[test]
+    fn wave23_tensor_stride_higham_fp_accum_and_bounded_forall() {
+        // 1. Tensor stride PROVED (3D contiguous layout)
+        let ok_t = TensorStrideObligation {
+            name: "ok_3d_tensor".into(),
+            subsystem: "axon_lang".into(),
+            source_file: "test.rs".into(),
+            source_line: 1,
+            dims: vec![4, 8, 16],
+            strides: vec![128, 16, 1],
+            base_offset: 0,
+            buf_len: 512,
+            require_non_aliasing: true,
+        };
+        let r_ok = audit_tensor_stride_obligation(&ok_t);
+        assert_eq!(r_ok.status, "PROVED");
+        assert!(r_ok.in_bounds && r_ok.non_aliasing);
+        assert_eq!(r_ok.max_offset, Some(511));
+
+        // 2. Tensor stride FALSIFIED (aliasing bug: stride 8 < dim 16 -> [0, 1] collides with [8, 0]!)
+        let alias_t = TensorStrideObligation {
+            name: "aliasing_2d_bug".into(),
+            subsystem: "axon_gfx".into(),
+            source_file: "test.rs".into(),
+            source_line: 2,
+            dims: vec![16, 4],
+            strides: vec![1, 8],
+            base_offset: 0,
+            buf_len: 64,
+            require_non_aliasing: true,
+        };
+        let r_al = audit_tensor_stride_obligation(&alias_t);
+        assert_eq!(r_al.status, "FALSIFIED");
+        assert!(r_al.eval_verified && !r_al.non_aliasing);
+        let (ia, ib, off) = r_al.alias_witness.unwrap();
+        assert_ne!(ia, ib);
+        assert_eq!(off, 8);
+
+        // 3. Tensor stride FALSIFIED (OOB bug: max_offset 511 >= buf_len 500)
+        let oob_t = TensorStrideObligation { buf_len: 500, ..ok_t.clone() };
+        let r_oob = audit_tensor_stride_obligation(&oob_t);
+        assert_eq!(r_oob.status, "FALSIFIED");
+        assert!(!r_oob.in_bounds && r_oob.oob_witness == Some(vec![3, 7, 15]));
+
+        // 4. Higham N-step FP32 dot-product PROVED
+        let dot_ok = FpAccumObligation {
+            name: "fp32_dot_256".into(),
+            subsystem: "cere".into(),
+            source_file: "test.py".into(),
+            source_line: 10,
+            kind: FpAccumKind::Dot,
+            fmt: FpFormat::Fp32,
+            length: 256,
+            max_abs_a: "1".into(),
+            max_abs_b: Some("1".into()),
+            max_abs_err: "1/100".into(),
+        };
+        let r_dot = audit_fp_accum_obligation(&dot_ok);
+        assert_eq!(r_dot.status, "PROVED", "detail={}", r_dot.detail);
+        assert!(r_dot.finite_guaranteed);
+
+        // 5. Higham N-step FP16 overflow FALSIFIED (length=1000, max_a=100 -> sum=100,000 > 65504!)
+        let fp16_ovf = FpAccumObligation {
+            name: "fp16_sum_overflow".into(),
+            subsystem: "cere".into(),
+            source_file: "test.py".into(),
+            source_line: 11,
+            kind: FpAccumKind::Sum,
+            fmt: FpFormat::Fp16,
+            length: 1000,
+            max_abs_a: "100".into(),
+            max_abs_b: None,
+            max_abs_err: "10".into(),
+        };
+        let r_fp16 = audit_fp_accum_obligation(&fp16_ovf);
+        assert_eq!(r_fp16.status, "FALSIFIED");
+        assert!(!r_fp16.finite_guaranteed);
+
+        // 6. Bounded Forall PROVED & FALSIFIED
+        let bf_ok = BoundedForallObligation {
+            name: "forall_add_no_ovf".into(),
+            subsystem: "axon_os".into(),
+            source_file: "test.rs".into(),
+            source_line: 20,
+            index_var: "i".into(),
+            lo: 0,
+            hi: 7,
+            width: 8,
+            vars: vec!["x".into()],
+            hypotheses: vec![BvPred::Ule {
+                a: BvExpr::Var { name: "x".into() },
+                b: BvExpr::Const { value: 248 },
+            }],
+            goal: BvPred::AddNoOverflow {
+                a: BvExpr::Var { name: "x".into() },
+                b: BvExpr::Var { name: "i".into() },
+            },
+            max_nodes: 50_000,
+        };
+        let r_bf = audit_bounded_forall_obligation(&bf_ok);
+        assert_eq!(r_bf.status, "PROVED");
+        assert!(r_bf.c1_lrat_verified && r_bf.instances_checked == 8);
+
+        let bf_bad = BoundedForallObligation { hi: 8, ..bf_ok };
+        let r_bf_bad = audit_bounded_forall_obligation(&bf_bad);
+        assert_eq!(r_bf_bad.status, "FALSIFIED");
+        assert_eq!(r_bf_bad.failing_index, Some(8));
+        assert!(r_bf_bad.eval_verified);
     }
 }

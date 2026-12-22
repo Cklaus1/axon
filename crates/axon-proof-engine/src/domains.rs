@@ -185,6 +185,7 @@ pub fn grade_impact_tier_with_artifact(
         "induction",
         "o5:",
         "o5b",
+        "o5c",
         "o3b",
         "bigrat",
         "o6",

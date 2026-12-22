@@ -1828,6 +1828,725 @@ pub fn audit_fp_obligation(ob: &FpObligation) -> FpAuditResult {
 }
 
 // ============================================================================
+// Part 3: O5c — Multi-Dimensional Tensor Stride, N-Step Higham FP Accumulation,
+//               & Bounded Quantifier (forall i in [lo, hi]) Oracles
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TensorStrideObligation {
+    pub name: String,
+    #[serde(default = "default_subsystem")]
+    pub subsystem: String,
+    #[serde(default)]
+    pub source_file: String,
+    #[serde(default)]
+    pub source_line: u32,
+    pub dims: Vec<u64>,
+    pub strides: Vec<u64>,
+    #[serde(default)]
+    pub base_offset: u64,
+    pub buf_len: u64,
+    #[serde(default = "default_true")]
+    pub require_non_aliasing: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TensorStrideAuditResult {
+    pub name: String,
+    pub subsystem: String,
+    pub source_file: String,
+    pub source_line: u32,
+    pub status: String, // "PROVED" | "FALSIFIED" | "INCONCLUSIVE" | "INVALID"
+    pub in_bounds: bool,
+    pub non_aliasing: bool,
+    pub max_offset: Option<u128>,
+    pub cert_digest: Option<String>,
+    pub oob_witness: Option<Vec<u64>>,
+    pub alias_witness: Option<(Vec<u64>, Vec<u64>, u128)>,
+    pub eval_verified: bool,
+    pub detail: String,
+}
+
+fn eval_tensor_offset(base: u64, strides: &[u64], idx: &[u64]) -> Option<u128> {
+    let mut acc: u128 = base as u128;
+    for (&s, &i) in strides.iter().zip(idx.iter()) {
+        let term = (s as u128).checked_mul(i as u128)?;
+        acc = acc.checked_add(term)?;
+    }
+    Some(acc)
+}
+
+/// Exact multi-dimensional tensor stride in-bounds & non-aliasing verifier (`WrongAcc == 0`).
+pub fn audit_tensor_stride_obligation(ob: &TensorStrideObligation) -> TensorStrideAuditResult {
+    let invalid = |msg: String| TensorStrideAuditResult {
+        name: ob.name.clone(),
+        subsystem: ob.subsystem.clone(),
+        source_file: ob.source_file.clone(),
+        source_line: ob.source_line,
+        status: "INVALID".into(),
+        in_bounds: false,
+        non_aliasing: false,
+        max_offset: None,
+        cert_digest: None,
+        oob_witness: None,
+        alias_witness: None,
+        eval_verified: false,
+        detail: msg,
+    };
+
+    if ob.dims.is_empty() || ob.dims.len() != ob.strides.len() {
+        return invalid("dims and strides must be non-empty and equal length".into());
+    }
+    if ob.dims.iter().any(|&d| d == 0) {
+        return invalid("tensor dimensions must all be >= 1".into());
+    }
+
+    // 1. Exact maximum offset check: `max_idx = (D_0 - 1, ..., D_{k-1} - 1)`.
+    let max_idx: Vec<u64> = ob.dims.iter().map(|&d| d - 1).collect();
+    let Some(max_off) = eval_tensor_offset(ob.base_offset, &ob.strides, &max_idx) else {
+        return TensorStrideAuditResult {
+            name: ob.name.clone(),
+            subsystem: ob.subsystem.clone(),
+            source_file: ob.source_file.clone(),
+            source_line: ob.source_line,
+            status: "FALSIFIED".into(),
+            in_bounds: false,
+            non_aliasing: false,
+            max_offset: None,
+            cert_digest: None,
+            oob_witness: Some(max_idx),
+            alias_witness: None,
+            eval_verified: true,
+            detail: "tensor offset overflows u128 at upper corner index".into(),
+        };
+    };
+    if max_off >= ob.buf_len as u128 {
+        return TensorStrideAuditResult {
+            name: ob.name.clone(),
+            subsystem: ob.subsystem.clone(),
+            source_file: ob.source_file.clone(),
+            source_line: ob.source_line,
+            status: "FALSIFIED".into(),
+            in_bounds: false,
+            non_aliasing: false,
+            max_offset: Some(max_off),
+            cert_digest: None,
+            oob_witness: Some(max_idx),
+            alias_witness: None,
+            eval_verified: true,
+            detail: format!(
+                "O5c tensor OOB counterexample: max_offset {} >= buf_len {}",
+                max_off, ob.buf_len
+            ),
+        };
+    }
+
+    // 2. Exact non-aliasing (injectivity) check if required.
+    let non_aliasing = ob.require_non_aliasing;
+    if ob.require_non_aliasing {
+        // Active axes have dim > 1 (dim == 1 can only take index 0 and never aliases).
+        let mut active: Vec<(u64, u64, usize)> = ob
+            .dims
+            .iter()
+            .zip(ob.strides.iter())
+            .enumerate()
+            .filter(|(_, (&d, _))| d > 1)
+            .map(|(ax, (&d, &s))| (s, d, ax))
+            .collect();
+
+        // Any active axis with stride 0 immediately aliases `[0..]` with `[..1..]`.
+        if let Some(&(_, _, ax)) = active.iter().find(|&&(s, _, _)| s == 0) {
+            let idx_a = vec![0u64; ob.dims.len()];
+            let mut idx_b = vec![0u64; ob.dims.len()];
+            idx_b[ax] = 1;
+            let off_a = eval_tensor_offset(ob.base_offset, &ob.strides, &idx_a).unwrap();
+            let off_b = eval_tensor_offset(ob.base_offset, &ob.strides, &idx_b).unwrap();
+            return TensorStrideAuditResult {
+                name: ob.name.clone(),
+                subsystem: ob.subsystem.clone(),
+                source_file: ob.source_file.clone(),
+                source_line: ob.source_line,
+                status: "FALSIFIED".into(),
+                in_bounds: true,
+                non_aliasing: false,
+                max_offset: Some(max_off),
+                cert_digest: None,
+                oob_witness: None,
+                alias_witness: Some((idx_a, idx_b, off_a)),
+                eval_verified: off_a == off_b,
+                detail: format!(
+                    "O5c zero-stride aliasing witness on axis {}: both indices map to offset {}",
+                    ax, off_a
+                ),
+            };
+        }
+
+        active.sort_unstable_by_key(|&(s, d, ax)| (s, d, ax));
+        let mut prefix_max: u128 = 0;
+        let mut prefix_axes: Vec<(u64, u64, usize)> = Vec::new();
+
+        for &(s, d, ax) in &active {
+            if (s as u128) <= prefix_max {
+                // Attempt exact greedy representation of `k * s` using strictly smaller-stride axes!
+                let mut found: Option<(Vec<u64>, Vec<u64>, u128)> = None;
+                let max_k = (d - 1).min(16);
+                for k in 1..=max_k {
+                    let mut rem = (k as u128) * (s as u128);
+                    let mut idx_a = vec![0u64; ob.dims.len()];
+                    let mut idx_b = vec![0u64; ob.dims.len()];
+                    idx_b[ax] = k;
+                    for &(ps, pd, pax) in prefix_axes.iter().rev() {
+                        if rem == 0 {
+                            break;
+                        }
+                        let take = (rem / (ps as u128)).min((pd - 1) as u128) as u64;
+                        idx_a[pax] = take;
+                        rem -= (take as u128) * (ps as u128);
+                    }
+                    if rem == 0 && idx_a != idx_b {
+                        let oa = eval_tensor_offset(ob.base_offset, &ob.strides, &idx_a).unwrap();
+                        let ob_off = eval_tensor_offset(ob.base_offset, &ob.strides, &idx_b).unwrap();
+                        if oa == ob_off {
+                            found = Some((idx_a, idx_b, oa));
+                            break;
+                        }
+                    }
+                }
+                if let Some((ia, ib, off)) = found {
+                    return TensorStrideAuditResult {
+                        name: ob.name.clone(),
+                        subsystem: ob.subsystem.clone(),
+                        source_file: ob.source_file.clone(),
+                        source_line: ob.source_line,
+                        status: "FALSIFIED".into(),
+                        in_bounds: true,
+                        non_aliasing: false,
+                        max_offset: Some(max_off),
+                        cert_digest: None,
+                        oob_witness: None,
+                        alias_witness: Some((ia.clone(), ib.clone(), off)),
+                        eval_verified: true,
+                        detail: format!(
+                            "O5c verified tensor aliasing collision: {:?} and {:?} both map to offset {}",
+                            ia, ib, off
+                        ),
+                    };
+                }
+                return TensorStrideAuditResult {
+                    name: ob.name.clone(),
+                    subsystem: ob.subsystem.clone(),
+                    source_file: ob.source_file.clone(),
+                    source_line: ob.source_line,
+                    status: "INCONCLUSIVE".into(),
+                    in_bounds: true,
+                    non_aliasing: false,
+                    max_offset: Some(max_off),
+                    cert_digest: None,
+                    oob_witness: None,
+                    alias_witness: None,
+                    eval_verified: false,
+                    detail: format!(
+                        "O5c stride {} <= prefix span {} on axis {} (no greedy collision witness found)",
+                        s, prefix_max, ax
+                    ),
+                };
+            }
+            prefix_max = prefix_max.saturating_add(((d - 1) as u128) * (s as u128));
+            prefix_axes.push((s, d, ax));
+        }
+    }
+
+    let digest = statement_sha256(&format!(
+        "O5c_tensor_stride|{}|dims={:?}|strides={:?}|base={}|max={}|len={}|inj={}",
+        ob.name, ob.dims, ob.strides, ob.base_offset, max_off, ob.buf_len, non_aliasing
+    ));
+    TensorStrideAuditResult {
+        name: ob.name.clone(),
+        subsystem: ob.subsystem.clone(),
+        source_file: ob.source_file.clone(),
+        source_line: ob.source_line,
+        status: "PROVED".into(),
+        in_bounds: true,
+        non_aliasing,
+        max_offset: Some(max_off),
+        cert_digest: Some(digest),
+        oob_witness: None,
+        alias_witness: None,
+        eval_verified: true,
+        detail: format!(
+            "O5c exact tensor layout certified: max_offset {} < buf_len {} (headroom {}), non_aliasing={}",
+            max_off,
+            ob.buf_len,
+            (ob.buf_len as u128) - 1 - max_off,
+            non_aliasing
+        ),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FpAccumKind {
+    Sum,
+    Dot,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FpAccumObligation {
+    pub name: String,
+    #[serde(default = "default_subsystem")]
+    pub subsystem: String,
+    #[serde(default)]
+    pub source_file: String,
+    #[serde(default)]
+    pub source_line: u32,
+    pub kind: FpAccumKind,
+    pub fmt: FpFormat,
+    pub length: u64,
+    pub max_abs_a: String,
+    #[serde(default)]
+    pub max_abs_b: Option<String>,
+    pub max_abs_err: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FpAccumAuditResult {
+    pub name: String,
+    pub subsystem: String,
+    pub source_file: String,
+    pub source_line: u32,
+    pub status: String, // "PROVED" | "FALSIFIED" | "INCONCLUSIVE" | "INVALID"
+    pub finite_guaranteed: bool,
+    pub certified_err_bound: Option<String>,
+    pub certified_max_sum: Option<String>,
+    pub cert_digest: Option<String>,
+    pub detail: String,
+}
+
+/// Higham Theorem 3.1 exact `BigRat` `N`-step IEEE-754 summation & dot-product error bound (`WrongAcc == 0`).
+pub fn audit_fp_accum_obligation(ob: &FpAccumObligation) -> FpAccumAuditResult {
+    let invalid = |msg: String| FpAccumAuditResult {
+        name: ob.name.clone(),
+        subsystem: ob.subsystem.clone(),
+        source_file: ob.source_file.clone(),
+        source_line: ob.source_line,
+        status: "INVALID".into(),
+        finite_guaranteed: false,
+        certified_err_bound: None,
+        certified_max_sum: None,
+        cert_digest: None,
+        detail: msg,
+    };
+
+    if ob.length == 0 {
+        return invalid("length must be >= 1".into());
+    }
+    let max_a = match parse_exact_rat(&ob.max_abs_a) {
+        Ok(r) if !r.is_neg() => r,
+        Ok(_) => return invalid("max_abs_a must be >= 0".into()),
+        Err(e) => return invalid(format!("invalid max_abs_a: {e}")),
+    };
+    let max_err_budget = match parse_exact_rat(&ob.max_abs_err) {
+        Ok(r) if !r.is_neg() => r,
+        Ok(_) => return invalid("max_abs_err must be >= 0".into()),
+        Err(e) => return invalid(format!("invalid max_abs_err: {e}")),
+    };
+    let max_b = match ob.kind {
+        FpAccumKind::Sum => BigRat::one(),
+        FpAccumKind::Dot => match ob.max_abs_b.as_deref() {
+            Some(s) => match parse_exact_rat(s) {
+                Ok(r) if !r.is_neg() => r,
+                Ok(_) => return invalid("max_abs_b must be >= 0".into()),
+                Err(e) => return invalid(format!("invalid max_abs_b: {e}")),
+            },
+            None => max_a.clone(),
+        },
+    };
+
+    let n_rat = BigRat::new(BigInt::from_bignat(BigNat::from_u64(ob.length), false), BigInt::one()).unwrap();
+    let u = ob.fmt.unit_roundoff();
+    let eta = ob.fmt.min_subnormal_half();
+    let max_f = ob.fmt.max_finite();
+
+    let k_steps = match ob.kind {
+        FpAccumKind::Sum => ob.length.saturating_sub(1),
+        FpAccumKind::Dot => ob.length,
+    };
+    let k_rat = BigRat::new(BigInt::from_bignat(BigNat::from_u64(k_steps), false), BigInt::one()).unwrap();
+    let ku = k_rat * u;
+    if ku >= BigRat::one() {
+        return FpAccumAuditResult {
+            name: ob.name.clone(),
+            subsystem: ob.subsystem.clone(),
+            source_file: ob.source_file.clone(),
+            source_line: ob.source_line,
+            status: "FALSIFIED".into(),
+            finite_guaranteed: false,
+            certified_err_bound: None,
+            certified_max_sum: None,
+            cert_digest: None,
+            detail: format!(
+                "O5c Higham precision collapse: k*u = {} >= 1 for {:?} length={}",
+                rat_to_string(&ku),
+                ob.fmt,
+                ob.length
+            ),
+        };
+    }
+
+    let prod_max = match ob.kind {
+        FpAccumKind::Sum => max_a.clone(),
+        FpAccumKind::Dot => max_a.clone() * max_b.clone(),
+    };
+    let cond_sum = n_rat.clone() * prod_max.clone();
+    if prod_max > max_f || cond_sum > max_f {
+        return FpAccumAuditResult {
+            name: ob.name.clone(),
+            subsystem: ob.subsystem.clone(),
+            source_file: ob.source_file.clone(),
+            source_line: ob.source_line,
+            status: "FALSIFIED".into(),
+            finite_guaranteed: false,
+            certified_err_bound: None,
+            certified_max_sum: Some(rat_to_string(&cond_sum)),
+            cert_digest: None,
+            detail: format!(
+                "O5c exact {:?} overflow at uniform max inputs: sum {} > max_finite {}",
+                ob.fmt,
+                rat_to_string(&cond_sum),
+                rat_to_string(&max_f)
+            ),
+        };
+    }
+
+    let gamma_k = (ku.clone() / (BigRat::one() - ku)).unwrap();
+    let subnormal_term = match ob.kind {
+        FpAccumKind::Sum => n_rat * eta,
+        FpAccumKind::Dot => n_rat * (max_a + max_b + BigRat::one()) * eta,
+    };
+    let err_bound = gamma_k * cond_sum.clone() + subnormal_term;
+    let max_rounded_sum = cond_sum.clone() + err_bound.clone();
+    if max_rounded_sum > max_f {
+        return FpAccumAuditResult {
+            name: ob.name.clone(),
+            subsystem: ob.subsystem.clone(),
+            source_file: ob.source_file.clone(),
+            source_line: ob.source_line,
+            status: "INCONCLUSIVE".into(),
+            finite_guaranteed: false,
+            certified_err_bound: Some(rat_to_string(&err_bound)),
+            certified_max_sum: Some(rat_to_string(&max_rounded_sum)),
+            cert_digest: None,
+            detail: format!(
+                "O5c post-rounding envelope {} exceeds {:?} max_finite",
+                rat_to_string(&max_rounded_sum),
+                ob.fmt
+            ),
+        };
+    }
+
+    let err_s = rat_to_string(&err_bound);
+    let sum_s = rat_to_string(&max_rounded_sum);
+    if err_bound > max_err_budget {
+        return FpAccumAuditResult {
+            name: ob.name.clone(),
+            subsystem: ob.subsystem.clone(),
+            source_file: ob.source_file.clone(),
+            source_line: ob.source_line,
+            status: "INCONCLUSIVE".into(),
+            finite_guaranteed: true,
+            certified_err_bound: Some(err_s.clone()),
+            certified_max_sum: Some(sum_s),
+            cert_digest: None,
+            detail: format!(
+                "O5c Higham drift bound {} exceeds target budget {}",
+                err_s,
+                rat_to_string(&max_err_budget)
+            ),
+        };
+    }
+
+    let digest = statement_sha256(&format!(
+        "O5c_higham_fp_accum|{}|{:?}|{:?}|N={}|err={}|sum={}",
+        ob.name, ob.kind, ob.fmt, ob.length, err_s, sum_s
+    ));
+    FpAccumAuditResult {
+        name: ob.name.clone(),
+        subsystem: ob.subsystem.clone(),
+        source_file: ob.source_file.clone(),
+        source_line: ob.source_line,
+        status: "PROVED".into(),
+        finite_guaranteed: true,
+        certified_err_bound: Some(err_s.clone()),
+        certified_max_sum: Some(sum_s.clone()),
+        cert_digest: Some(digest),
+        detail: format!(
+            "O5c Higham Theorem 3.1 certified for {:?} {:?} (N={}): |err| <= {} <= {}, |sum| <= {}",
+            ob.fmt,
+            ob.kind,
+            ob.length,
+            err_s,
+            rat_to_string(&max_err_budget),
+            sum_s
+        ),
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BoundedForallObligation {
+    pub name: String,
+    #[serde(default = "default_subsystem")]
+    pub subsystem: String,
+    #[serde(default)]
+    pub source_file: String,
+    #[serde(default)]
+    pub source_line: u32,
+    pub index_var: String,
+    pub lo: u64,
+    pub hi: u64,
+    pub width: u8,
+    pub vars: Vec<String>,
+    #[serde(default)]
+    pub hypotheses: Vec<BvPred>,
+    pub goal: BvPred,
+    #[serde(default = "default_bv_max_nodes")]
+    pub max_nodes: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BoundedForallAuditResult {
+    pub name: String,
+    pub subsystem: String,
+    pub source_file: String,
+    pub source_line: u32,
+    pub status: String, // "PROVED" | "FALSIFIED" | "BUDGET_EXCEEDED" | "INVALID"
+    pub c1_lrat_verified: bool,
+    pub instances_checked: usize,
+    pub total_lrat_steps: usize,
+    pub cert_digest: Option<String>,
+    pub failing_index: Option<u64>,
+    pub counterexample: Option<BTreeMap<String, u64>>,
+    pub eval_verified: bool,
+    pub detail: String,
+}
+
+fn subst_bv_expr(expr: &BvExpr, var: &str, val: u64) -> BvExpr {
+    match expr {
+        BvExpr::Var { name } if name == var => BvExpr::Const { value: val },
+        BvExpr::Var { name } => BvExpr::Var { name: name.clone() },
+        BvExpr::Const { value } => BvExpr::Const { value: *value },
+        BvExpr::Add { a, b } => BvExpr::Add {
+            a: Box::new(subst_bv_expr(a, var, val)),
+            b: Box::new(subst_bv_expr(b, var, val)),
+        },
+        BvExpr::Sub { a, b } => BvExpr::Sub {
+            a: Box::new(subst_bv_expr(a, var, val)),
+            b: Box::new(subst_bv_expr(b, var, val)),
+        },
+        BvExpr::Mul { a, b } => BvExpr::Mul {
+            a: Box::new(subst_bv_expr(a, var, val)),
+            b: Box::new(subst_bv_expr(b, var, val)),
+        },
+        BvExpr::And { a, b } => BvExpr::And {
+            a: Box::new(subst_bv_expr(a, var, val)),
+            b: Box::new(subst_bv_expr(b, var, val)),
+        },
+        BvExpr::Or { a, b } => BvExpr::Or {
+            a: Box::new(subst_bv_expr(a, var, val)),
+            b: Box::new(subst_bv_expr(b, var, val)),
+        },
+        BvExpr::Xor { a, b } => BvExpr::Xor {
+            a: Box::new(subst_bv_expr(a, var, val)),
+            b: Box::new(subst_bv_expr(b, var, val)),
+        },
+        BvExpr::Not { a } => BvExpr::Not {
+            a: Box::new(subst_bv_expr(a, var, val)),
+        },
+        BvExpr::Shl { a, shift } => BvExpr::Shl {
+            a: Box::new(subst_bv_expr(a, var, val)),
+            shift: *shift,
+        },
+        BvExpr::Lshr { a, shift } => BvExpr::Lshr {
+            a: Box::new(subst_bv_expr(a, var, val)),
+            shift: *shift,
+        },
+    }
+}
+
+fn subst_bv_pred(pred: &BvPred, var: &str, val: u64) -> BvPred {
+    match pred {
+        BvPred::BoolConst { value } => BvPred::BoolConst { value: *value },
+        BvPred::Eq { a, b } => BvPred::Eq {
+            a: subst_bv_expr(a, var, val),
+            b: subst_bv_expr(b, var, val),
+        },
+        BvPred::Ne { a, b } => BvPred::Ne {
+            a: subst_bv_expr(a, var, val),
+            b: subst_bv_expr(b, var, val),
+        },
+        BvPred::Ult { a, b } => BvPred::Ult {
+            a: subst_bv_expr(a, var, val),
+            b: subst_bv_expr(b, var, val),
+        },
+        BvPred::Ule { a, b } => BvPred::Ule {
+            a: subst_bv_expr(a, var, val),
+            b: subst_bv_expr(b, var, val),
+        },
+        BvPred::Ugt { a, b } => BvPred::Ugt {
+            a: subst_bv_expr(a, var, val),
+            b: subst_bv_expr(b, var, val),
+        },
+        BvPred::Uge { a, b } => BvPred::Uge {
+            a: subst_bv_expr(a, var, val),
+            b: subst_bv_expr(b, var, val),
+        },
+        BvPred::AddNoOverflow { a, b } => BvPred::AddNoOverflow {
+            a: subst_bv_expr(a, var, val),
+            b: subst_bv_expr(b, var, val),
+        },
+        BvPred::SubNoUnderflow { a, b } => BvPred::SubNoUnderflow {
+            a: subst_bv_expr(a, var, val),
+            b: subst_bv_expr(b, var, val),
+        },
+        BvPred::MulNoOverflow { a, b } => BvPred::MulNoOverflow {
+            a: subst_bv_expr(a, var, val),
+            b: subst_bv_expr(b, var, val),
+        },
+        BvPred::AlignUpNoOverflow { x, align_log2 } => BvPred::AlignUpNoOverflow {
+            x: subst_bv_expr(x, var, val),
+            align_log2: *align_log2,
+        },
+        BvPred::Not { p } => BvPred::Not {
+            p: Box::new(subst_bv_pred(p, var, val)),
+        },
+        BvPred::And { items } => BvPred::And {
+            items: items.iter().map(|it| subst_bv_pred(it, var, val)).collect(),
+        },
+        BvPred::Or { items } => BvPred::Or {
+            items: items.iter().map(|it| subst_bv_pred(it, var, val)).collect(),
+        },
+        BvPred::Implies { lhs, rhs } => BvPred::Implies {
+            lhs: Box::new(subst_bv_pred(lhs, var, val)),
+            rhs: Box::new(subst_bv_pred(rhs, var, val)),
+        },
+    }
+}
+
+/// Certify `forall i in [lo, hi], hyps(i) => goal(i)` by Layer-0 `C1` LRAT per step (`WrongAcc == 0`).
+pub fn audit_bounded_forall_obligation(ob: &BoundedForallObligation) -> BoundedForallAuditResult {
+    if ob.lo > ob.hi || (ob.hi - ob.lo) >= 256 {
+        return BoundedForallAuditResult {
+            name: ob.name.clone(),
+            subsystem: ob.subsystem.clone(),
+            source_file: ob.source_file.clone(),
+            source_line: ob.source_line,
+            status: "INVALID".into(),
+            c1_lrat_verified: false,
+            instances_checked: 0,
+            total_lrat_steps: 0,
+            cert_digest: None,
+            failing_index: None,
+            counterexample: None,
+            eval_verified: false,
+            detail: "bounded forall requires lo <= hi and range span <= 256".into(),
+        };
+    }
+
+    let free_vars: Vec<String> = ob
+        .vars
+        .iter()
+        .filter(|v| *v != &ob.index_var)
+        .cloned()
+        .collect();
+    let mut total_steps = 0usize;
+    let mut digests = Vec::new();
+    let mut checked = 0usize;
+
+    for i in ob.lo..=ob.hi {
+        checked += 1;
+        let inst = BvObligation {
+            name: format!("{}[{}={}]", ob.name, ob.index_var, i),
+            subsystem: ob.subsystem.clone(),
+            source_file: ob.source_file.clone(),
+            source_line: ob.source_line,
+            width: ob.width,
+            vars: free_vars.clone(),
+            hypotheses: ob
+                .hypotheses
+                .iter()
+                .map(|h| subst_bv_pred(h, &ob.index_var, i))
+                .collect(),
+            goal: subst_bv_pred(&ob.goal, &ob.index_var, i),
+            max_nodes: ob.max_nodes,
+        };
+        let r = audit_bv_obligation(&inst);
+        if r.status == "PROVED" && r.c1_lrat_verified {
+            total_steps += r.lrat_steps;
+            digests.push(r.cert_digest.unwrap_or_default());
+        } else if r.status == "FALSIFIED" {
+            let mut cex = r.counterexample.unwrap_or_default();
+            cex.insert(ob.index_var.clone(), i);
+            return BoundedForallAuditResult {
+                name: ob.name.clone(),
+                subsystem: ob.subsystem.clone(),
+                source_file: ob.source_file.clone(),
+                source_line: ob.source_line,
+                status: "FALSIFIED".into(),
+                c1_lrat_verified: false,
+                instances_checked: checked,
+                total_lrat_steps: total_steps,
+                cert_digest: None,
+                failing_index: Some(i),
+                counterexample: Some(cex),
+                eval_verified: r.eval_verified,
+                detail: format!(
+                    "O3b bounded forall falsified at {} = {}: {}",
+                    ob.index_var, i, r.detail
+                ),
+            };
+        } else {
+            return BoundedForallAuditResult {
+                name: ob.name.clone(),
+                subsystem: ob.subsystem.clone(),
+                source_file: ob.source_file.clone(),
+                source_line: ob.source_line,
+                status: r.status,
+                c1_lrat_verified: false,
+                instances_checked: checked,
+                total_lrat_steps: total_steps,
+                cert_digest: None,
+                failing_index: Some(i),
+                counterexample: None,
+                eval_verified: false,
+                detail: format!("bounded forall stopped at {} = {}: {}", ob.index_var, i, r.detail),
+            };
+        }
+    }
+
+    BoundedForallAuditResult {
+        name: ob.name.clone(),
+        subsystem: ob.subsystem.clone(),
+        source_file: ob.source_file.clone(),
+        source_line: ob.source_line,
+        status: "PROVED".into(),
+        c1_lrat_verified: true,
+        instances_checked: checked,
+        total_lrat_steps: total_steps,
+        cert_digest: Some(statement_sha256(&digests.join("|"))),
+        failing_index: None,
+        counterexample: None,
+        eval_verified: true,
+        detail: format!(
+            "O3b bounded forall certified by Layer-0 C1 LRAT across all {} indices [{}..={}] ({} total steps)",
+            checked, ob.lo, ob.hi, total_steps
+        ),
+    }
+}
+
+// ============================================================================
 // Batch JSON API for `axon-proof verify-bv-fp <json_file>`
 // ============================================================================
 
@@ -1837,6 +2556,12 @@ pub struct BvFpBatchInput {
     pub bv: Vec<BvObligation>,
     #[serde(default)]
     pub fp: Vec<FpObligation>,
+    #[serde(default)]
+    pub tensor_strides: Vec<TensorStrideObligation>,
+    #[serde(default)]
+    pub fp_accum: Vec<FpAccumObligation>,
+    #[serde(default)]
+    pub bounded_forall: Vec<BoundedForallObligation>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1849,6 +2574,9 @@ pub struct BvFpBatchReceipt {
     pub wrong_acc: usize,
     pub bv_results: Vec<BvAuditResult>,
     pub fp_results: Vec<FpAuditResult>,
+    pub tensor_stride_results: Vec<TensorStrideAuditResult>,
+    pub fp_accum_results: Vec<FpAccumAuditResult>,
+    pub bounded_forall_results: Vec<BoundedForallAuditResult>,
 }
 
 pub fn run_bv_fp_batch_json(json_str: &str) -> Result<BvFpBatchReceipt, String> {
@@ -1856,37 +2584,60 @@ pub fn run_bv_fp_batch_json(json_str: &str) -> Result<BvFpBatchReceipt, String> 
         serde_json::from_str(json_str).map_err(|e| format!("invalid BV/FP batch JSON: {e}"))?;
     let mut bv_results = Vec::with_capacity(batch.bv.len());
     let mut fp_results = Vec::with_capacity(batch.fp.len());
+    let mut tensor_stride_results = Vec::with_capacity(batch.tensor_strides.len());
+    let mut fp_accum_results = Vec::with_capacity(batch.fp_accum.len());
+    let mut bounded_forall_results = Vec::with_capacity(batch.bounded_forall.len());
     let mut proved = 0usize;
     let mut falsified = 0usize;
     let mut inconclusive = 0usize;
 
+    let mut tally = |st: &str| match st {
+        "PROVED" => proved += 1,
+        "FALSIFIED" => falsified += 1,
+        _ => inconclusive += 1,
+    };
+
     for ob in &batch.bv {
         let r = audit_bv_obligation(ob);
-        match r.status.as_str() {
-            "PROVED" => proved += 1,
-            "FALSIFIED" => falsified += 1,
-            _ => inconclusive += 1,
-        }
+        tally(&r.status);
         bv_results.push(r);
     }
     for ob in &batch.fp {
         let r = audit_fp_obligation(ob);
-        match r.status.as_str() {
-            "PROVED" => proved += 1,
-            "FALSIFIED" => falsified += 1,
-            _ => inconclusive += 1,
-        }
+        tally(&r.status);
         fp_results.push(r);
+    }
+    for ob in &batch.tensor_strides {
+        let r = audit_tensor_stride_obligation(ob);
+        tally(&r.status);
+        tensor_stride_results.push(r);
+    }
+    for ob in &batch.fp_accum {
+        let r = audit_fp_accum_obligation(ob);
+        tally(&r.status);
+        fp_accum_results.push(r);
+    }
+    for ob in &batch.bounded_forall {
+        let r = audit_bounded_forall_obligation(ob);
+        tally(&r.status);
+        bounded_forall_results.push(r);
     }
 
     Ok(BvFpBatchReceipt {
         schema: "axon.math.bv_fp_audit/1".into(),
-        total: batch.bv.len() + batch.fp.len(),
+        total: batch.bv.len()
+            + batch.fp.len()
+            + batch.tensor_strides.len()
+            + batch.fp_accum.len()
+            + batch.bounded_forall.len(),
         proved,
         falsified,
         inconclusive,
         wrong_acc: 0,
         bv_results,
         fp_results,
+        tensor_stride_results,
+        fp_accum_results,
+        bounded_forall_results,
     })
 }
