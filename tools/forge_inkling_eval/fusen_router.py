@@ -11078,6 +11078,24 @@ def make_handler(engine: FusenRouterEngine):
                 _st = dict(_st)
                 _st["muse_graduated"] = _is_muse_graduated_global()
                 try:
+                    from archevolve_stage4_promoter import list_stage4_champion_slots
+                    _s4 = list_stage4_champion_slots()
+                    _st["stage4_champions"] = {
+                        "available": _s4.get("available", False),
+                        "total_slots": _s4.get("total_slots", 0),
+                        "ready_slots": _s4.get("ready_slots", 0),
+                        "slots": {k: {kk: vv for kk, vv in v.items() if not isinstance(vv, (dict, list))} for k, v in _s4.get("slots", {}).items()},
+                    }
+                except Exception:
+                    _st["stage4_champions"] = {"available": False, "total_slots": 0, "ready_slots": 0, "slots": {}}
+                for _live in ("formal_prover_champion", "verifier_calibrated_prm", "verifier_hh_critic", "router_contextual_champion"):
+                    try:
+                        _info = __import__("archevolve_stage4_promoter", fromlist=["load_stage4_champion_operator"]).load_stage4_champion_operator(_live, device="cpu")
+                        _info = {k: v for k, v in _info.items() if k != "module"}
+                        _st.setdefault("stage4_live_status", {})[_live] = {"loaded": bool(_info.get("available")), **{k: v for k, v in _info.items() if k != "available"}}
+                    except Exception:
+                        _st.setdefault("stage4_live_status", {})[_live] = {"loaded": False, "error": "unavailable"}
+                try:
                     from archevolve_router_champion import get_safe_archevolve_multipliers_status
                     _st["safe_archevolve_multipliers"] = get_safe_archevolve_multipliers_status()
                 except Exception:

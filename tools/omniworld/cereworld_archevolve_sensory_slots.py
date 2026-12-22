@@ -419,12 +419,48 @@ def bench_layer1_sensory_slots(ckpt_path: Path = DEFAULT_CKPT) -> Dict[str, Any]
     }
 
 
+def get_stage4_gen_champions(device: str = "cpu") -> Dict[str, Any]:
+    """Fail-soft loader for the 8 generative / sensory / world / VLA / graft Stage-4 slots.
+
+    JSON-safe: never raises, never returns nn.Module objects. Returns
+    ``{"loaded_count": int, "slots": {name: {"loaded": bool, ...}}}``; unavailable stage4 dir or
+    import marks every slot ``{"loaded": False, "error": ...}``."""
+    out: Dict[str, Any] = {"loaded_count": 0, "slots": {}}
+    slots = (
+        "sensory_image_2d_dit",
+        "sensory_diffusion_flow",
+        "temporal_video_av_dit",
+        "rigging_geom_3d_motion",
+        "codec_fsq_bridge",
+        "olm_jepa_pde",
+        "vla_motor_champion",
+        "frozen_backbone_graft_champion",
+    )
+    try:
+        eval_dir = str(THIS_DIR.parent / "forge_inkling_eval")
+        if eval_dir not in sys.path:
+            sys.path.insert(0, eval_dir)
+        from archevolve_stage4_promoter import load_stage4_champion_operator
+        for slot in slots:
+            info = load_stage4_champion_operator(slot, device=device)
+            info = {k: v for k, v in info.items() if k != "module"}
+            out["slots"][slot] = {"loaded": bool(info.get("available")), **{k: v for k, v in info.items() if k != "available"}}
+            if info.get("available"):
+                out["loaded_count"] += 1
+    except Exception as exc:
+        for slot in slots:
+            out["slots"][slot] = {"loaded": False, "error": str(exc)[:200]}
+    return out
+
+
 def run_self_test() -> Dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="ae_l1_st_") as td:
         ckpt = Path(td) / "l1.pt"
         man = Path(td) / "l1.json"
         tr = train_layer1_sensory_slots(device="cpu", steps=25, batch_size=64, ckpt_out=ckpt, manifest_out=man)
         br = bench_layer1_sensory_slots(ckpt_path=ckpt)
+    gen_ch = get_stage4_gen_champions("cpu")
+    assert "loaded_count" in gen_ch and "slots" in gen_ch and len(gen_ch["slots"]) == 8
     refused = False
     try:
         assert_safe_target("/var/lib/axon-forge/telemetry/trainbench_baseline.json", "test")
