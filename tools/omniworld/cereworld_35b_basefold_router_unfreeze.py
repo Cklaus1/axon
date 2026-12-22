@@ -353,7 +353,7 @@ def run_real_35b_cerepack_router_unfreeze(cerepack_dir: Path = DEFAULT_CEREPACK_
     return receipt
 
 _SHARED_EXPERT_RE = re.compile(r"^model\.language_model\.layers\.(\d+)\.mlp\.shared_expert\.(gate_proj|up_proj|down_proj)\.weight$")
-_LORA_RE = re.compile(r"^base_model\.model\.model\.layers\.(\d+)\.self_attn\.(q|k|v|o)_proj\.lora_([AB])\.weight$")
+_LORA_RE = re.compile(r"^base_model\.model\.model\.(?:language_model\.)?layers\.(\d+)\.self_attn\.(q|k|v|o)_proj\.lora_([AB])\.weight$")
 
 
 def load_real_cerepack_shared_experts(cerepack_dir: Path = DEFAULT_CEREPACK_DIR, layers: tuple[int, ...] = TOP16_CODING_MATH_LAYERS) -> dict[int, dict[str, torch.Tensor]]:
@@ -454,13 +454,17 @@ def stage_verified_cerepack_basefold(cerepack_dir: Path = DEFAULT_CEREPACK_DIR, 
     if not base_weights:
         raise ValueError("no matched base tensors for basefold staging")
     torch.manual_seed(2026)
-    first_key = next(iter(base_weights))
-    verify_x = torch.randn(8, lora_pairs[first_key][0].shape[1])
-    folded = fold_lora_into_base_weights(base_weights, lora_pairs, verify_x=verify_x)
-    assert folded["max_parity_err"] <= 0.02, folded
+    max_parity_err = 0.0
+    folded_keys: list[str] = []
+    for k, w_base in base_weights.items():
+        verify_x = torch.randn(8, lora_pairs[k][0].shape[1])
+        f_one = fold_lora_into_base_weights({k: w_base}, {k: lora_pairs[k]}, verify_x=verify_x)
+        max_parity_err = max(max_parity_err, float(f_one["max_parity_err"]))
+        folded_keys.extend(f_one["folded_keys"])
+    assert max_parity_err <= 0.02, f"parity error {max_parity_err} exceeded 0.02"
     def _hash(p: Path) -> str | None:
         return _sha256_file(p) if Path(p).is_file() else None
-    manifest = {"ok": True, "schema": f"{SCHEMA}.basefold-staging", "generated_utc": datetime.now(timezone.utc).isoformat(), "cerepack_dir": str(cerepack_dir), "lora_dir": str(lora_dir), "r": r, "lora_alpha": alpha, "scale": scale, "lora_adapter_sha256": _hash(Path(lora_dir) / "adapter_model.safetensors"), "router_deltas_sha256": _hash(router_deltas_path), "shared_expert_deltas_sha256": _hash(shared_expert_deltas_path), "max_parity_err": folded["max_parity_err"], "folded_tensor_count": len(folded["folded_keys"]), "folded_keys": folded["folded_keys"], "live_shards_mutated": False, "wrong_acc": 0}
+    manifest = {"ok": True, "schema": f"{SCHEMA}.basefold-staging", "generated_utc": datetime.now(timezone.utc).isoformat(), "cerepack_dir": str(cerepack_dir), "lora_dir": str(lora_dir), "r": r, "lora_alpha": alpha, "scale": scale, "lora_adapter_sha256": _hash(Path(lora_dir) / "adapter_model.safetensors"), "router_deltas_sha256": _hash(router_deltas_path), "shared_expert_deltas_sha256": _hash(shared_expert_deltas_path), "max_parity_err": round(max_parity_err, 6), "folded_tensor_count": len(folded_keys), "folded_keys": folded_keys, "live_shards_mutated": False, "wrong_acc": 0}
     _atomic_write_json(manifest, out_manifest)
     return manifest
 

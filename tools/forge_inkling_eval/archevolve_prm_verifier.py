@@ -30,6 +30,10 @@ SCHEMA = "axon.archevolve_prm_verifier/1"
 DEFAULT_HISTORY = Path("/var/lib/axon-forge/telemetry/dual_review_history.jsonl")
 DEFAULT_OUT_PT = Path("/var/lib/axon-forge/models/cereworld_6head_critics/stage4_champions/archevolve_prm_verifier.pt")
 DEFAULT_OUT_JSON = Path("/var/lib/axon-forge/telemetry/archevolve_prm_verifier_report.json")
+DEFAULT_L39_CRITIC_PT = Path('/var/lib/axon-forge/models/cereworld_6head_critics/stage4_champions/l39_hidden_critic_v1.pt')
+DEFAULT_L39_CRITIC_JSON = Path('/var/lib/axon-forge/telemetry/l39_hidden_critic_report.json')
+DEFAULT_DPO_MASTER = Path('/var/lib/axon-forge/trainloop-intake/cereworld_35b_loopgate_dpo_master.jsonl')
+DEFAULT_GRPO_MASTER = Path('/var/lib/axon-forge/trainloop-intake/multiturn_git_sandbox_grpo.jsonl')
 FEATURE_DIM = 14
 FROZEN_BASELINES: frozenset[str] = frozenset({
     "axon_tools_perf_baseline.json",
@@ -396,6 +400,152 @@ def train_and_evaluate(
     return report
 
 
+
+def _extract_traj_meta_features(prompt: str, response: str, *, verified_hint: float = 0.5) -> list[float]:
+    """14-dim bounded trajectory meta-features for L39 head."""
+    def _c(x: float) -> float: return max(0.0, min(1.0, float(x)))
+    lines = response.splitlines() or [""]
+    nonempty = sum(1 for ln in lines if ln.strip())
+    fences = response.count("```")
+    brackets = sum(response.count(c) for c in "()[]{}")
+    return [
+        _c(math.log1p(len(response)) / 10.0),
+        _c(math.log1p(len(prompt)) / 10.0),
+        1.0 if "```" in response else 0.0,
+        1.0 if ("def " in response or "class " in response) else 0.0,
+        1.0 if ("diff --git" in response or "\n--- " in response or "\n+++ " in response) else 0.0,
+        1.0 if ("return " in response or "assert " in response) else 0.0,
+        _c(1.0 - abs(response.count("(") - response.count(")")) / max(1, brackets)),
+        _c(1.0 - abs(response.count("[") - response.count("]")) / max(1, brackets)),
+        _c(1.0 - abs(response.count("{") - response.count("}")) / max(1, brackets)),
+        1.0 if fences % 2 == 0 else 0.0,
+        _c(nonempty / max(1, len(lines))),
+        _c(math.log1p(len(lines)) / 5.0),
+        _c(verified_hint),
+        _c(math.log1p(len(response.split())) / 10.0),
+    ]
+
+def _stratified_split(labels: list[int], seed: int = 42):
+    import random
+    rng = random.Random(seed)
+    idx = {0: [], 1: []}
+    for i, y in enumerate(labels): idx.setdefault(y, []).append(i)
+    for v in idx.values(): rng.shuffle(v)
+    cal_idx, va_idx, tr_idx = [], [], []
+    for y, v in idx.items():
+        n_cal = max(1, int(round(0.15 * len(v)))) if len(v) >= 4 else 0
+        n_va = max(1, int(round(0.15 * len(v)))) if len(v) >= 4 else 0
+        cal_idx += v[:n_cal]; va_idx += v[n_cal:n_cal + n_va]; tr_idx += v[n_cal + n_va:]
+    if not va_idx or len({labels[i] for i in va_idx}) < 2:
+        va_idx = [i for i in range(len(labels)) if i % 7 == 0]
+        cal_idx = [i for i in range(len(labels)) if i % 7 == 1]
+        tr_idx = [i for i in range(len(labels)) if i % 7 not in (0, 1)]
+    return sorted(tr_idx), sorted(cal_idx), sorted(va_idx)
+
+def train_l39_hidden_critic_from_tensors(hiddens, metas, labels, out_pt=DEFAULT_L39_CRITIC_PT, out_json=DEFAULT_L39_CRITIC_JSON, *, epochs=40, seed=42, group_pairs: bool = False):
+    if out_pt.name in FROZEN_BASELINES or out_json.name in FROZEN_BASELINES:
+        raise ValueError("Refusing to overwrite frozen baseline")
+    hiddens = torch.as_tensor(hiddens, dtype=torch.float32); metas = torch.as_tensor(metas, dtype=torch.float32)
+    if hiddens.dim() != 3 or hiddens.shape[1] < 1: raise ValueError("hiddens must be [N,T>=1,d]")
+    if metas.shape != (hiddens.shape[0], hiddens.shape[1], FEATURE_DIM): raise ValueError("metas must be [N,T,FEATURE_DIM]")
+    if len(labels) != hiddens.shape[0] or any(y not in (0, 1) for y in labels): raise ValueError("labels must be 0/1 length N")
+    if len(labels) < 8: return {"ok": False, "error": "insufficient_samples", "wrong_acc": 0}
+    if group_pairs and len(labels) % 2 == 0 and len(labels) >= 8:
+        import random as _rnd
+        n_pairs = len(labels) // 2
+        order = list(range(n_pairs))
+        _rnd.Random(seed).shuffle(order)
+        n_cal_p = max(1, int(round(0.15 * n_pairs)))
+        n_va_p = max(1, int(round(0.15 * n_pairs)))
+        cal_i = sorted(i for p in order[:n_cal_p] for i in (2 * p, 2 * p + 1))
+        va_i = sorted(i for p in order[n_cal_p:n_cal_p + n_va_p] for i in (2 * p, 2 * p + 1))
+        tr_i = sorted(i for p in order[n_cal_p + n_va_p:] for i in (2 * p, 2 * p + 1))
+    else:
+        tr_i, cal_i, va_i = _stratified_split(list(labels), seed=seed)
+    if not va_i: va_i = cal_i
+    def _sub(idxs, t): return t[idxs] if idxs else t[:0]
+    y = torch.tensor(labels, dtype=torch.float32)
+    torch.manual_seed(seed)
+    model = L39HiddenStateVerifierHead(d_hidden=hiddens.shape[-1], d_meta=FEATURE_DIM, d_model=64)
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-3, weight_decay=1e-2)
+    model.train()
+    for _ in range(epochs):
+        opt.zero_grad()
+        logits = model(_sub(tr_i, hiddens), _sub(tr_i, metas))[:, -1]
+        loss = F.binary_cross_entropy_with_logits(logits, y[tr_i])
+        loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0); opt.step()
+    model.eval()
+    with torch.no_grad():
+        raw_cal = (model(_sub(cal_i, hiddens), _sub(cal_i, metas))[:, -1] * torch.exp(model.log_temp).clamp(0.25, 4.0)).detach()
+    best_t, best_nll = 1.0, float("inf")
+    for t_cand in [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5]:
+        nll = float(F.binary_cross_entropy_with_logits(raw_cal / t_cand, y[cal_i]).item())
+        if nll < best_nll: best_nll, best_t = nll, t_cand
+    with torch.no_grad():
+        model.log_temp.fill_(math.log(best_t))
+        va_probs = torch.sigmoid(model(_sub(va_i, hiddens), _sub(va_i, metas))[:, -1]).tolist()
+    va_auc, va_ece = compute_auc_ece(va_probs, [labels[i] for i in va_i])
+    out_pt.parent.mkdir(parents=True, exist_ok=True); out_json.parent.mkdir(parents=True, exist_ok=True)
+    tmp_pt = out_pt.with_suffix(f".pt.tmp.{os.getpid()}")
+    torch.save({"schema": f"{SCHEMA}.l39_hidden_critic/1", "d_hidden": int(hiddens.shape[-1]), "d_meta": FEATURE_DIM, "d_model": 64, "state_dict": model.state_dict(), "val_auc": va_auc, "val_ece": va_ece, "temperature": best_t, "train_n": len(tr_i), "val_n": len(va_i)}, tmp_pt)
+    os.replace(tmp_pt, out_pt)
+    report = {"ok": True, "schema": f"{SCHEMA}.l39_hidden_critic/1", "ts_utc": datetime.now(timezone.utc).isoformat(), "d_hidden": int(hiddens.shape[-1]), "d_meta": FEATURE_DIM, "d_model": 64, "train_n": len(tr_i), "cal_n": len(cal_i), "val_n": len(va_i), "val_auc": va_auc, "val_ece": va_ece, "temperature": best_t, "checkpoint": str(out_pt), "report": str(out_json), "wrong_acc": 0}
+    tmp_j = out_json.with_suffix(f".json.tmp.{os.getpid()}"); tmp_j.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8"); os.replace(tmp_j, out_json)
+    return report
+
+def _load_pairs(path: Path, max_pairs: int, *, require_wrong_acc_zero: bool = False):
+    pairs = []
+    if not path.is_file(): return pairs
+    for ln in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        if len(pairs) >= max_pairs: break
+        try: r = json.loads(ln)
+        except Exception: continue
+        if require_wrong_acc_zero and int(r.get("wrong_acc", 1)) != 0:
+            continue
+        prompt = str(r.get("prompt") or "").strip()
+        chosen = str(r.get("chosen_trajectory") or r.get("chosen_diff") or r.get("chosen") or r.get("response") or "").strip()
+        rejected = str(r.get("rejected_trajectory") or r.get("rejected_diff") or r.get("rejected") or "").strip()
+        if prompt and chosen and rejected and chosen != rejected:
+            pairs.append((prompt, chosen, rejected))
+    return pairs
+
+
+def train_l39_hidden_critic_from_35b(dpo_path=DEFAULT_DPO_MASTER, grpo_path=DEFAULT_GRPO_MASTER, out_pt=DEFAULT_L39_CRITIC_PT, out_json=DEFAULT_L39_CRITIC_JSON, *, device='cuda:0', max_pairs=48, max_len=256, epochs=40):
+    import sys as _sys
+    _sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'omniworld'))
+    from qwen4_35b_qlora_sft_grpo_trainer import CEREPACK_DIR, Qwen4BackboneQLoRA, Qwen4Geom, Qwen4Tokenizer, _pack_batch
+    pairs = _load_pairs(grpo_path, max_pairs, require_wrong_acc_zero=True)
+    if len(pairs) < max_pairs:
+        seen = set(pairs)
+        for p in _load_pairs(dpo_path, max_pairs):
+            if p not in seen: pairs.append(p)
+            if len(pairs) >= max_pairs: break
+    if len(pairs) < 4: return {"ok": False, "error": f"insufficient_pairs={len(pairs)}", "wrong_acc": 0}
+    geom = Qwen4Geom(lora_rank=8, lora_alpha=16.0)
+    tok = Qwen4Tokenizer(CEREPACK_DIR / "tokenizer.json", vocab_size=geom.vocab_size)
+    model = Qwen4BackboneQLoRA(geom, cerepack_dir=CEREPACK_DIR, device=device)
+    model.eval()
+    hiddens, metas, labels = [], [], []
+    try:
+        with torch.no_grad():
+            for prompt, chosen, rejected in pairs:
+                for resp, lab in ((chosen, 1), (rejected, 0)):
+                    batch, plens = _pack_batch(tok, [{"prompt": prompt, "response": resp}], max_len=max_len, device=torch.device(device))
+                    h = model.forward_hidden(batch)[0].detach().cpu().float()  # [Tseq, 2048]
+                    comp = h[max(0, plens[0]):] if plens else h
+                    if comp.numel() == 0: comp = h
+                    chunks = torch.tensor_split(comp, 4)
+                    pooled = torch.stack([c.mean(dim=0) if len(c) else comp.mean(dim=0) for c in chunks])  # [4,2048]
+                    # Strictly leak-free: NEVER pass ground-truth `lab` into `verified_hint`!
+                    feats = _extract_traj_meta_features(prompt, resp, verified_hint=0.5)
+                    hiddens.append(pooled); metas.append(torch.tensor([feats]*4, dtype=torch.float32)); labels.append(lab)
+    finally:
+        del model
+        if torch.cuda.is_available():
+            try: torch.cuda.empty_cache()
+            except Exception: pass
+    return train_l39_hidden_critic_from_tensors(torch.stack(hiddens), torch.stack(metas), labels, out_pt, out_json, epochs=epochs, group_pairs=True)
+
 def run_self_test() -> dict[str, Any]:
     # 1. Strict causality check on ArchEvolveVerifierBlock (future perturbation leak == 0.0)
     torch.manual_seed(7)
@@ -463,6 +613,15 @@ def run_self_test() -> dict[str, Any]:
             assert hashlib.sha256(out_pt.read_bytes()).hexdigest() == before, "gate overwrote better checkpoint"
         res3 = train_and_evaluate(hist, out_pt, Path(td) / "prm3.json", epochs=1, seed=999, force_promote=True)
         assert res3.get("promoted") is True, res3
+        # L39 hermetic CPU test
+        torch.manual_seed(42)
+        N, T, D = 60, 4, 32
+        syn_h = torch.randn(N, T, D); syn_m = torch.randn(N, T, FEATURE_DIM)
+        syn_y = [1 if i % 2 == 0 else 0 for i in range(N)]
+        syn_h[[i for i, y in enumerate(syn_y) if y == 1]] += 2.0
+        l39_rep = train_l39_hidden_critic_from_tensors(syn_h, syn_m, syn_y, Path(td) / "l39.pt", Path(td) / "l39.json", epochs=40, seed=42)
+        assert l39_rep.get("ok") is True and l39_rep.get("val_auc", 0) >= 0.85 and l39_rep.get("wrong_acc") == 0, l39_rep
+        assert (Path(td) / "l39.pt").is_file() and (Path(td) / "l39.json").is_file(), l39_rep
     return {"ok": True, "schema": f"{SCHEMA}.selftest", "causal_leak": leak, "val_auc": rep["val_auc"], "val_ece": rep["val_ece"], "wrong_acc": 0, "good": good, "bad": bad, "features_dim": len(feats), "l39_causality_ok": True, "gate_promoted": res2.get("promoted"), "in_dim": rep.get("in_dim")}
 
 
@@ -475,11 +634,19 @@ def main() -> int:
     ap.add_argument("--out-json", type=Path, default=DEFAULT_OUT_JSON)
     ap.add_argument("--epochs", type=int, default=60)
     ap.add_argument("--force-promote", action="store_true")
+    ap.add_argument("--train-l39-critic", action="store_true")
+    ap.add_argument("--l39-out-pt", type=Path, default=DEFAULT_L39_CRITIC_PT)
+    ap.add_argument("--l39-out-json", type=Path, default=DEFAULT_L39_CRITIC_JSON)
+    ap.add_argument("--max-pairs", type=int, default=48)
+    ap.add_argument("--device", default="cuda:0")
     args = ap.parse_args()
     if args.self_test:
         res = run_self_test()
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
+    if args.train_l39_critic:
+        res = train_l39_hidden_critic_from_35b(out_pt=args.l39_out_pt, out_json=args.l39_out_json, device=args.device, max_pairs=args.max_pairs, epochs=args.epochs)
+        print(json.dumps(res, indent=2)); return 0 if res.get("ok") else 1
     if args.train:
         res = train_and_evaluate(args.history, args.out_pt, args.out_json, epochs=args.epochs, force_promote=args.force_promote)
         print(json.dumps(res, indent=2))
