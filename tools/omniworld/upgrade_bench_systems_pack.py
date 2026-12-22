@@ -1253,9 +1253,9 @@ def _bench_worldbuilder_taste_prm_router(dev: torch.device, archive: dict[str, A
         y = 6.0 + 3.5 * torch.tanh(raw)
         return x, y
 
-    for step in range(55):
+    for step in range(90):
         g = torch.Generator(device=dev).manual_seed(6000 + step)
-        x, y = _sample(6, gen=g)
+        x, y = _sample(8, gen=g)
         opt.zero_grad()
         pred = 6.0 + 3.5 * torch.tanh(head(op(x).mean(dim=1)).squeeze(-1))
         F.mse_loss(pred, y).backward()

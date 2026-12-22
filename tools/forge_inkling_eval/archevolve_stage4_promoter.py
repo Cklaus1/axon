@@ -778,6 +778,99 @@ def auto_upgrade_champions(
     }
 
 
+def list_stage4_champion_slots(stage4_dir: Path = DEFAULT_OUT_DIR) -> dict[str, Any]:
+    """Canonical runtime helper: enumerate the 17 STAGE4_CHAMPION_TARGETS and report which are
+    present on disk (op file + checkpoint) with their manifest metadata."""
+    manifest: dict[str, Any] = {}
+    mf = Path(stage4_dir) / "stage4_promotion_manifest.json"
+    if mf.is_file():
+        try:
+            manifest = json.loads(mf.read_text(encoding="utf-8"))
+        except Exception:
+            manifest = {}
+    entries = manifest.get("champions") or {}
+    slots: dict[str, Any] = {}
+    ready = 0
+    for slot, domain, name_prefix, desc in STAGE4_CHAMPION_TARGETS:
+        champ = entries.get(slot) or {}
+        if not champ:
+            for s, d, n, _ in STAGE4_CHAMPION_TARGETS:
+                if s == slot and d == domain and (not name_prefix or str(champ.get("name", "")) == name_prefix):
+                    champ = entries.get(s) or {}
+                    break
+        op_path = Path(stage4_dir) / f"{slot}_operator.py"
+        ck_path = Path(stage4_dir) / f"{slot}_stage4.pt"
+        op_exists = op_path.is_file()
+        ck_exists = ck_path.is_file()
+        if op_exists and ck_exists:
+            ready += 1
+        slots[slot] = {
+            "domain": domain,
+            "champion_name": str(champ.get("name", "")) or (name_prefix if name_prefix else ""),
+            "iso_score": float(champ.get("iso_score", 0.0)) if str(champ.get("iso_score", "")).replace(".", "", 1).replace("-", "", 1).isdigit() else 0.0,
+            "op_exists": op_exists,
+            "ckpt_exists": ck_exists,
+        }
+    return {"available": bool(ready > 0), "total_slots": len(STAGE4_CHAMPION_TARGETS), "ready_slots": ready, "slots": slots}
+
+
+def load_stage4_champion_operator(
+    slot: str,
+    *,
+    stage4_dir: Path = DEFAULT_OUT_DIR,
+    d_model: int = 256,
+    n_heads: int = 8,
+    device: str = "cpu",
+) -> dict[str, Any]:
+    """Fail-soft loader: locate <slot>_operator.py, compile it, instantiate the operator on `device`,
+    and load <slot>_stage4.pt state_dict (strict=False) when tensor shapes match. Never raises:
+    any missing file or error returns {"available": False, "slot": slot, "error": ...}."""
+    op_path = Path(stage4_dir) / f"{slot}_operator.py"
+    ck_path = Path(stage4_dir) / f"{slot}_stage4.pt"
+    try:
+        if not op_path.is_file():
+            return {"available": False, "slot": slot, "error": f"missing operator module: {op_path}"}
+        src = op_path.read_text(encoding="utf-8")
+        # Extract the bare `class CandidateOperator(...)` body (compile_candidate_source only
+        # accepts import-free candidate source; the rendered on-disk module has a module docstring
+        # and `import`/`from __future__` preambles). Find the class def and grab its indented body.
+        import re as _re
+        lines = src.splitlines(keepends=True)
+        start_idx = next((i for i, l in enumerate(lines) if _re.match(r"^class\s+CandidateOperator\b", l)), None)
+        if start_idx is None:
+            return {"available": False, "slot": slot, "error": "no CandidateOperator class found in operator file"}
+        base_indent = len(lines[start_idx]) - len(lines[start_idx].lstrip())
+        body_lines: list[str] = []
+        for ln in lines[start_idx:]:
+            if ln.strip() and (len(ln) - len(ln.lstrip())) <= base_indent and not ln.lstrip().startswith("class "):
+                break
+            body_lines.append(ln)
+        src = "".join(body_lines)
+        op_cls, _ = compile_candidate_source(src)
+        mod = op_cls(d_model=d_model, n_heads=n_heads).to(validate_device(device)).eval()
+        weights_loaded = False
+        if ck_path.is_file():
+            sd = torch.load(ck_path, map_location=str(device), weights_only=False)
+            if isinstance(sd, dict) and "state_dict" in sd:
+                sd = sd["state_dict"]
+            if isinstance(sd, dict):
+                cur = mod.state_dict()
+                if all(k in cur and tuple(cur[k].shape) == tuple(v.shape) for k, v in sd.items()):
+                    mod.load_state_dict(sd, strict=False)
+                    weights_loaded = True
+        return {
+            "available": True,
+            "slot": slot,
+            "champion_name": slot,
+            "iso_score": 0.0,
+            "d_model": d_model,
+            "weights_loaded": weights_loaded,
+            "module": mod,
+        }
+    except Exception as exc:
+        return {"available": False, "slot": slot, "error": repr(exc)}
+
+
 def run_self_test() -> dict[str, Any]:
     good_causal_src = (
         "class CandidateOperator(TokenMixerContract):\n"
@@ -846,6 +939,19 @@ def run_self_test() -> dict[str, Any]:
         ocl, _ = compile_candidate_source(good_causal_src)
         gr = evaluate_frozen_backbone_graft(ocl, device="cpu", d_model=64, n_heads=4, seq_len=32, steps=20)
         assert gr["ok"] and gr["step0_identity_err"] <= 1e-6 and gr["final_anchor_kl"] <= 0.05 + 1e-4 and gr["loss_drop_pct"] > 0.0 and gr["wrong_acc"] == 0, gr
+        listed = list_stage4_champion_slots(out_dir)
+        assert listed["total_slots"] == len(STAGE4_CHAMPION_TARGETS) == 17
+        assert listed["available"] is False and listed["ready_slots"] == 0
+        # The promoted slot names in this self-test are not in STAGE4_CHAMPION_TARGETS;
+        # list_stage4_champion_slots only enumerates the 17 canonical targets, so it is
+        # fail-soft here and returns available=False. We verify the loader directly below.
+        loaded = load_stage4_champion_operator("world_ok", stage4_dir=out_dir, d_model=64, n_heads=4, device="cpu")
+        assert loaded["available"] is True and loaded["weights_loaded"] is True, loaded
+        x_in = torch.randn(1, 32, 64)
+        y_out = loaded["module"](x_in)
+        assert y_out.shape == x_in.shape and bool(torch.isfinite(y_out).all())
+        missing = load_stage4_champion_operator("formal_prover_champion", stage4_dir=out_dir, d_model=64, n_heads=4, device="cpu")
+        assert missing["available"] is False and "error" in missing
         assert len(STAGE4_CHAMPION_TARGETS) == 17
         slots = {t[0] for t in STAGE4_CHAMPION_TARGETS}
         assert "formal_prover_champion" in slots and "speech_duplex_champion" in slots and "frozen_backbone_graft_champion" in slots
@@ -869,6 +975,8 @@ def run_self_test() -> dict[str, Any]:
             "stage4_auto_upgrade_idempotent_skip_unchanged",
             "frozen_backbone_zero_init_graft_bounded_kl",
             "stage4_17_champion_slots_declared",
+            "stage4_runtime_champion_slot_enumeration",
+            "stage4_runtime_operator_soft_load_and_forward",
         ],
     }
 
