@@ -15,6 +15,7 @@ pub mod ab_boot;
 pub mod appliance;
 pub mod approval;
 pub mod axond;
+pub mod backup;
 pub mod browser;
 pub mod cli;
 pub mod coalition;

@@ -34,6 +34,7 @@ fn usage() {
            app scaffold|pack|verify|audit\n\
            session plan|stage <out_dir> [apps_root]\n\
            dogfood [--apps-dir <dir>] [--runtime-dir <dir>]\n\
+           backup init|snapshot|list|verify|restore ...\n\
            focus get|set <deep_work|co_pilot|autopilot>\n\
            vault admit <handle> <host> [--taint untrusted] [--approved]\n\
            provenance <path>\n\
@@ -963,6 +964,92 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+    }
+
+    // Wave U3: standalone `axonctl backup init|snapshot|list|verify|restore` (no axond socket).
+    if cmd.first().map(|s| s.as_str()) == Some("backup") {
+        use axon_os::backup::{
+            create_backup_snapshot, init_backup_repo, list_backup_snapshots,
+            restore_backup_snapshot, verify_backup_snapshot,
+        };
+        use std::path::Path;
+        let fail = |m: String| {
+            eprintln!("axonctl: backup: {m}");
+            ExitCode::FAILURE
+        };
+        let Some(sub) = cmd.get(1).map(|s| s.as_str()) else {
+            return fail("usage: axonctl backup <init|snapshot|list|verify|restore> ...".into());
+        };
+        let rest = &cmd[2..];
+        let mut pos: Vec<String> = Vec::new();
+        let mut explicit_pw: Option<String> = None;
+        let mut i = 0;
+        while i < rest.len() {
+            if rest[i] == "--passphrase" {
+                i += 1;
+                if i >= rest.len() {
+                    return fail("--passphrase requires a value".into());
+                }
+                explicit_pw = Some(rest[i].clone());
+            } else {
+                pos.push(rest[i].clone());
+            }
+            i += 1;
+        }
+        let pw = explicit_pw
+            .unwrap_or_else(|| std::env::var("AXON_BACKUP_PASSPHRASE").unwrap_or_default());
+        if pw.is_empty() {
+            return fail("passphrase is empty (pass --passphrase or set AXON_BACKUP_PASSPHRASE)".into());
+        }
+        return match sub {
+            "init" => {
+                if pos.is_empty() {
+                    return fail("usage: axonctl backup init <repo_dir> [--passphrase <pw>]".into());
+                }
+                match init_backup_repo(Path::new(&pos[0]), &pw) {
+                    Ok(c) => { println!("{}", serde_json::to_string_pretty(&c).unwrap()); ExitCode::SUCCESS }
+                    Err(e) => fail(e),
+                }
+            }
+            "snapshot" => {
+                if pos.len() < 2 {
+                    return fail("usage: axonctl backup snapshot <repo_dir> <source_dir> [label] [--passphrase <pw>]".into());
+                }
+                let label = pos.get(2).map(|s| s.as_str()).unwrap_or("manual");
+                match create_backup_snapshot(Path::new(&pos[0]), Path::new(&pos[1]), label, &pw) {
+                    Ok(s) => { println!("{}", serde_json::to_string_pretty(&s).unwrap()); ExitCode::SUCCESS }
+                    Err(e) => fail(e),
+                }
+            }
+            "list" => {
+                if pos.is_empty() {
+                    return fail("usage: axonctl backup list <repo_dir> [--passphrase <pw>]".into());
+                }
+                match list_backup_snapshots(Path::new(&pos[0]), &pw) {
+                    Ok(v) => { println!("{}", serde_json::to_string_pretty(&v).unwrap()); ExitCode::SUCCESS }
+                    Err(e) => fail(e),
+                }
+            }
+            "verify" => {
+                if pos.len() < 2 {
+                    return fail("usage: axonctl backup verify <repo_dir> <snap_id> [--passphrase <pw>]".into());
+                }
+                match verify_backup_snapshot(Path::new(&pos[0]), &pos[1], &pw) {
+                    Ok(ok) => { println!("{}", serde_json::json!({"ok": ok, "snap_id": pos[1]})); ExitCode::SUCCESS }
+                    Err(e) => fail(e),
+                }
+            }
+            "restore" => {
+                if pos.len() < 3 {
+                    return fail("usage: axonctl backup restore <repo_dir> <snap_id> <target_dir> [--passphrase <pw>]".into());
+                }
+                match restore_backup_snapshot(Path::new(&pos[0]), &pos[1], Path::new(&pos[2]), &pw) {
+                    Ok(n) => { println!("{}", serde_json::json!({"ok": true, "restored_files": n})); ExitCode::SUCCESS }
+                    Err(e) => fail(e),
+                }
+            }
+            other => fail(format!("unknown backup subcommand `{other}`")),
+        };
     }
 
     let Some(sock) = socket_path else {
