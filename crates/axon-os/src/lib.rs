@@ -72,6 +72,7 @@ pub mod sensor_bus;
 pub mod session_supervisor;
 pub mod shell;
 pub mod shield;
+pub mod shield_dpi;
 pub mod shield_live;
 pub mod ship_ready;
 pub mod supervisor;
