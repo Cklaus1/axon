@@ -50,6 +50,7 @@ pub mod overnight_rsi;
 pub mod memfd_ipc;
 pub mod memory_fabric;
 pub mod merkle_sync;
+pub mod mesh_net;
 pub mod microvm_pool;
 pub mod mission_control;
 pub mod microvm_task;
