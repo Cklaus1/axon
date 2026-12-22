@@ -142,6 +142,7 @@ def handle_engine_status() -> tuple[int, dict[str, Any]]:
                 "GET /v1/cereworld/recipe_bench",
                 "GET /v1/cereworld/recipe_bench/scaffold",
                 "GET /v1/cereworld/cerebuild/manifest",
+                "GET /v1/cereworld/cerebuild/utilization",
                 "GET /v1/cereworld/cerebuild/asset",
                 "POST /v1/cereworld/cerebuild/forge",
                 "GET /v1/cereworld/mocap/search",
@@ -804,6 +805,15 @@ def handle_cerebuild_asset(kind: str, name: str) -> tuple[int, str, bytes]:
         if target.is_file():
             return 200, ctype, target.read_bytes()
     return 404, "application/json", b'{"ok":false,"error":"asset_not_found"}'
+
+
+def handle_cerebuild_utilization(query: dict[str, Any], media_dir: Path | None = None) -> tuple[int, dict[str, Any]]:
+    """Run live 60-dim CereBuild scene utilization, Merkle cache, HLOD draw-call & PBR QA audit."""
+    import cerebuild_utilization_auditor as util_mod  # type: ignore[import-not-found]
+    raw_wid = str(query.get("world_id") or query.get("worlds") or "all").strip().lower()
+    worlds_arg = "all" if raw_wid in ("", "all") else ",".join(_safe_id(w) for w in raw_wid.split(",") if w.strip())
+    rep = util_mod.run_utilization_audit(media_dir or MEDIA_DIR, worlds_arg or "all")
+    return 200, rep
 
 
 def handle_cerebuild_inspector(query: dict[str, Any], media_dir: Path | None = None) -> tuple[int, dict[str, Any]]:

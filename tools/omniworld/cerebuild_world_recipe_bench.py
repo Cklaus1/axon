@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""WorldRecipeBench v3 — CereWorld 56-Dimension Blockbuster Art Asset Recipe Benchmark (Gate-56 Parity),
+"""WorldRecipeBench v4 — CereWorld 60-Dimension Blockbuster Art Asset Recipe Benchmark,
 New-World Blueprint Scaffolder & CI Gate.
 
 Checks all 29 blockbuster asset-recipe dimensions per world under a media root
@@ -87,6 +87,10 @@ ART_DIRECTOR_VAULT_DIRS = (
     "volumetric_atmosphere_kits",
     "micro_flora_fauna",
     "lookdev_calibration_rigs",
+    "facial_wrinkle_maps",
+    "window_interior_cubemaps",
+    "cinematic_camera_rigs",
+    "lod_impostor_packs",
 )
 
 BLOCKBUSTER_DIMENSIONS_SPEC: list[dict[str, Any]] = [
@@ -150,6 +154,11 @@ BLOCKBUSTER_DIMENSIONS_SPEC: list[dict[str, Any]] = [
     {"id": 54, "group": "living_world", "key": "volumetric_atmosphere_kits", "dir": "volumetric_atmosphere_kits", "formats": [".glb", ".json"], "min_count": 2, "budget": ">=2 volumetric mist/steam/god-ray cone GLBs + bounds JSON"},
     {"id": 55, "group": "living_world", "key": "micro_flora_fauna", "dir": "micro_flora_fauna", "formats": [".glb"], "min_count": 3, "budget": ">=3 climbing vines, lily pads, mushrooms & micro-swarm GLBs"},
     {"id": 56, "group": "living_world", "key": "lookdev_calibration_rigs", "dir": "lookdev_calibration_rigs", "formats": [".glb", ".json"], "min_count": 2, "budget": ">=2 chrome/grey sphere + PBR swatch rig GLBs + ACEScg JSON"},
+    # 57-60: Cinema Production & Multi-LOD Spec
+    {"id": 57, "group": "living_world", "key": "facial_wrinkle_maps", "dir": "facial_wrinkle_maps", "formats": [".png", ".ktx2", ".json"], "min_count": 2, "budget": ">=2 PNG & KTX2 ARKit-52 facial wrinkle/micro-normal maps + JSON"},
+    {"id": 58, "group": "living_world", "key": "window_interior_cubemaps", "dir": "window_interior_cubemaps", "formats": [".png", ".ktx2", ".json"], "min_count": 2, "budget": ">=2 PNG & KTX2 fake-interior depth-parallax window cubemaps + JSON"},
+    {"id": 59, "group": "living_world", "key": "cinematic_camera_rigs", "dir": "cinematic_camera_rigs", "formats": [".json"], "min_count": 1, "budget": ">=1 multi-district cinematic spline camera rig manifest (>=6 rails)"},
+    {"id": 60, "group": "living_world", "key": "lod_impostor_packs", "dir": "lod_impostor_packs", "formats": [".glb", ".png", ".json"], "min_count": 4, "budget": ">=4 LOD0-LOD2/Impostor cascade GLBs + octahedral PNG atlas + JSON"},
 ]
 
 
@@ -561,6 +570,54 @@ def check_world(world_id: str, media_dir: Path) -> dict[str, Any]:
     _add_glb_json("micro_flora_fauna", "Biome micro-ecosystem flora & fauna >= 3 GLB", 3, 0)
     _add_glb_json("lookdev_calibration_rigs", "Per-world look-dev calibration rigs >= 2 GLB + JSON", 2, 1)
 
+    # 57. Dynamic facial wrinkle / micro-normal maps >= 2 PNG + >= 2 KTX2 + >= 1 JSON
+    fw_png = len(_world_files(media_dir, world_id, "facial_wrinkle_maps", ".png"))
+    fw_ktx = len(_world_files(media_dir, world_id, "facial_wrinkle_maps", ".ktx2"))
+    fw_js = len([p for p in _world_files(media_dir, world_id, "facial_wrinkle_maps", ".json") if _valid_json(p)])
+    add("facial_wrinkle_maps", "living_world", "ARKit-52 facial wrinkle micro-normal maps >= 2 PNG/KTX2 + JSON",
+        (_frac(fw_png, 2) + _frac(fw_ktx, 2) + _frac(fw_js, 1)) / 3,
+        {"png": fw_png, "ktx2": fw_ktx, "json": fw_js, "required_each": 2, "required_json": 1},
+        _missing_count("facial_wrinkle_maps/<wid>_*.png", fw_png, 2)
+        + _missing_count("facial_wrinkle_maps/<wid>_*.ktx2", fw_ktx, 2)
+        + _missing_count("facial_wrinkle_maps/<wid>_*.json", fw_js, 1))
+
+    # 58. Interior-to-exterior window depth-parallax cubemaps >= 2 PNG + >= 2 KTX2 + >= 1 JSON
+    wi_png = len(_world_files(media_dir, world_id, "window_interior_cubemaps", ".png"))
+    wi_ktx = len(_world_files(media_dir, world_id, "window_interior_cubemaps", ".ktx2"))
+    wi_js = len([p for p in _world_files(media_dir, world_id, "window_interior_cubemaps", ".json") if _valid_json(p)])
+    add("window_interior_cubemaps", "living_world", "Window interior parallax cubemaps >= 2 PNG/KTX2 + JSON",
+        (_frac(wi_png, 2) + _frac(wi_ktx, 2) + _frac(wi_js, 1)) / 3,
+        {"png": wi_png, "ktx2": wi_ktx, "json": wi_js, "required_each": 2, "required_json": 1},
+        _missing_count("window_interior_cubemaps/<wid>_*.png", wi_png, 2)
+        + _missing_count("window_interior_cubemaps/<wid>_*.ktx2", wi_ktx, 2)
+        + _missing_count("window_interior_cubemaps/<wid>_*.json", wi_js, 1))
+
+    # 59. Multi-district cinematic camera rigs >= 1 JSON (>=6 rails)
+    cam_files = [p for p in _world_files(media_dir, world_id, "cinematic_camera_rigs", ".json") if _valid_json(p)]
+    cam_rails = 0
+    for cf in cam_files:
+        try:
+            doc = json.loads(cf.read_text(encoding="utf-8"))
+            cam_rails = max(cam_rails, len(doc.get("rails") or []))
+        except Exception:
+            pass
+    add("cinematic_camera_rigs", "living_world", "Multi-district cinematic camera rigs >= 1 JSON (>=6 rails)",
+        min(_frac(len(cam_files), 1), _frac(cam_rails, 6)),
+        {"json": len(cam_files), "rails": cam_rails, "required_rails": 6},
+        _missing_count("cinematic_camera_rigs/<wid>_*.json", len(cam_files), 1)
+        + (_missing_count("cinematic_camera_rigs rails", cam_rails, 6) if cam_files else []))
+
+    # 60. 4-tier LOD cascade + octahedral impostor packs >= 4 GLB + >= 1 PNG + >= 1 JSON
+    lod_glb = len(_world_files(media_dir, world_id, "lod_impostor_packs", ".glb"))
+    lod_png = len(_world_files(media_dir, world_id, "lod_impostor_packs", ".png"))
+    lod_js = len([p for p in _world_files(media_dir, world_id, "lod_impostor_packs", ".json") if _valid_json(p)])
+    add("lod_impostor_packs", "living_world", "4-tier LOD cascade >= 4 GLB + octahedral atlas PNG + JSON",
+        (_frac(lod_glb, 4) + _frac(lod_png, 1) + _frac(lod_js, 1)) / 3,
+        {"glb": lod_glb, "png": lod_png, "json": lod_js, "required_glb": 4, "required_png": 1, "required_json": 1},
+        _missing_count("lod_impostor_packs/<wid>_*.glb", lod_glb, 4)
+        + _missing_count("lod_impostor_packs/<wid>_*.png", lod_png, 1)
+        + _missing_count("lod_impostor_packs/<wid>_*.json", lod_js, 1))
+
     score = round(100.0 * sum(d["fraction"] for d in dims) / len(dims), 2)
     group_scores: dict[str, float] = {}
     for g in ("core", "studio", "art_director", "living_world"):
@@ -790,6 +847,18 @@ def _build_passing_world(base: Path, wid: str) -> None:
     for i in range(3):
         _touch(base, f"biome_lut_postpacks/{wid}_lut_{i}.cube", b"LUT_3D_SIZE 9\n")
     _touch(base, f"biome_lut_postpacks/{wid}_post.json", b'{"ok":true}')
+    for i in range(2):
+        _touch(base, f"facial_wrinkle_maps/{wid}_wr_{i}.png")
+        _touch(base, f"facial_wrinkle_maps/{wid}_wr_{i}.ktx2")
+        _touch(base, f"window_interior_cubemaps/{wid}_win_{i}.png")
+        _touch(base, f"window_interior_cubemaps/{wid}_win_{i}.ktx2")
+    _touch(base, f"facial_wrinkle_maps/{wid}_wr.json", b'{"ok":true}')
+    _touch(base, f"window_interior_cubemaps/{wid}_win.json", b'{"ok":true}')
+    _touch(base, f"cinematic_camera_rigs/{wid}_cam.json", json.dumps({"rails": [{"rail_id": f"r{i}"} for i in range(6)]}).encode())
+    for i in range(4):
+        _touch(base, f"lod_impostor_packs/{wid}_lod{i}.glb")
+    _touch(base, f"lod_impostor_packs/{wid}_atlas.png")
+    _touch(base, f"lod_impostor_packs/{wid}_lod.json", b'{"ok":true}')
 
 
 def self_test() -> int:
@@ -802,20 +871,20 @@ def self_test() -> int:
         bad = check_world("bad_world", media)
         assert good["score"] == 100.0, f"passing world scored {good['score']}: {good['missing']}"
         assert not good["missing"], good["missing"]
-        assert good["dimension_count"] == 56, good["dimension_count"]
+        assert good["dimension_count"] == 60, good["dimension_count"]
         assert bad["score"] < 50.0, f"incomplete world scored {bad['score']}"
         assert bad["missing"], "incomplete world must list missing assets"
-        assert len(bad["dimensions"]) == 56, len(bad["dimensions"])
+        assert len(bad["dimensions"]) == 60, len(bad["dimensions"])
         scaf = scaffold_world_recipe("nova_citadel", genre="cyberpunk_noir")
         assert scaf["schema"] == SCAFFOLD_SCHEMA
-        assert scaf["dimension_count"] == 56 and len(scaf["dimensions"]) == 56
+        assert scaf["dimension_count"] == 60 and len(scaf["dimensions"]) == 60
         assert scaf["sensory_v5_defaults"]["interactive_backend"] == "cosmos_transfer_25_2b"
         assert scaf["sensory_v5_defaults"]["cinematic_4k_backend"] == "cosmos_transfer_1_7b"
         print(json.dumps({
             "ok": True,
             "schema": SCHEMA,
             "wrong_acc": 0,
-            "dimensions": 56,
+            "dimensions": 60,
             "good_world_score": good["score"],
             "bad_world_score": bad["score"],
             "bad_world_missing": len(bad["missing"]),

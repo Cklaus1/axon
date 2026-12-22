@@ -17,7 +17,7 @@ class TestCereBuildLivingWorldForge(unittest.TestCase):
             res = lwf.forge_all(media, "aethergate_frontier,chat_sandbox")
             self.assertTrue(res["ok"])
             self.assertEqual(res["worlds_forged"], 2)
-            self.assertEqual(res["dimensions_added"], 26)
+            self.assertEqual(res["dimensions_added"], 30)
             man_p = media / "living_world_manifest.json"
             self.assertTrue(man_p.is_file())
             man = json.loads(man_p.read_text(encoding="utf-8"))
@@ -54,7 +54,7 @@ class TestCereBuildLivingWorldForge(unittest.TestCase):
             # Overwrite living_world dims with actual forged artifacts to verify real compatibility
             lwf.forge_world_living_assets("zen_sanctuary", media)
             rep = wrb.check_world("zen_sanctuary", media)
-            self.assertEqual(rep["dimension_count"], 56)
+            self.assertEqual(rep["dimension_count"], 60)
             self.assertEqual(rep["score"], 100.0, rep["missing"])
             self.assertEqual(rep["group_scores"]["living_world"], 100.0)
             self.assertTrue(rep["passed"])
@@ -63,11 +63,11 @@ class TestCereBuildLivingWorldForge(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="lw_custom_") as td:
             media = Path(td)
             r = lwf.forge_world_living_assets("solar_citadel_custom", media)
-            self.assertEqual(r["dimensions_forged"], 26)
+            self.assertEqual(r["dimensions_forged"], 30)
             rep = wrb.check_world("solar_citadel_custom", media)
             self.assertEqual(rep["group_scores"]["living_world"], 100.0, rep["missing"])
         scaf = wrb.scaffold_world_recipe("solar_citadel_custom", genre="open_world_rpg")
-        self.assertEqual(scaf["dimension_count"], 56)
+        self.assertEqual(scaf["dimension_count"], 60)
         self.assertTrue(any("cerebuild_living_world_forge.py" in c for c in scaf["forge_commands"]))
 
 

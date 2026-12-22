@@ -644,9 +644,78 @@ def forge_world_living_assets(world_id: str, media_dir: Path) -> dict[str, Any]:
         "rigs": ld_paths, "palette_rgb": [r, g, b], "emissive_rgb": [er, eg, eb], "color_space": "ACEScg",
     })
 
+    # --- TIER 5 (Dims 57-60 — 60-Dimension Cinema Production Spec) ---
+    # 57. facial_wrinkle_maps (>=2 PNG + >=2 KTX2 + JSON)
+    wrinkle_names = ["forehead_brow_tension", "nasolabial_smile_crowfeet"]
+    wr_paths = []
+    for i, wname in enumerate(wrinkle_names):
+        rgba_w = _synth_decal_rgba(seed + 211 + i * 17, (0.50, 0.52, 0.96))
+        p_w = media_dir / "facial_wrinkle_maps" / f"{world_id}_{wname}.png"
+        pb, kb = _save_png_and_ktx2(p_w, rgba_w)
+        counts["png"] += 1; counts["ktx2"] += 1; total_bytes += pb + kb
+        wr_paths.append(str(p_w))
+    _json("facial_wrinkle_maps", "wrinkle_manifest", {
+        "maps": wr_paths, "arkit52_driven": True, "emotion_bus": "wav2vec2_intensity",
+    })
+
+    # 58. window_interior_cubemaps (>=2 PNG + >=2 KTX2 + JSON)
+    win_names = ["day_furnished_room_parallax", "night_warm_interior_parallax"]
+    win_paths = []
+    for i, wname in enumerate(win_names):
+        tint_w = (0.94, 0.76, 0.44) if i == 1 else (0.72, 0.78, 0.84)
+        rgba_win = _synth_decal_rgba(seed + 307 + i * 19, tint_w)
+        p_win = media_dir / "window_interior_cubemaps" / f"{world_id}_{wname}.png"
+        pb, kb = _save_png_and_ktx2(p_win, rgba_win)
+        counts["png"] += 1; counts["ktx2"] += 1; total_bytes += pb + kb
+        win_paths.append(str(p_win))
+    _json("window_interior_cubemaps", "window_cubemaps", {
+        "cubemaps": win_paths, "room_depth_m": 4.2, "parallax_shader": "interior_mapping_v1",
+    })
+
+    # 59. cinematic_camera_rigs (>=1 JSON with >=6 district spline rails + DoF + thresholds)
+    districts = [
+        "central_hub", "artisan_quarter", "waterfront_promenade",
+        "upper_citadel", "walkin_interior", "scenic_overlook",
+    ]
+    rails = [
+        {
+            "rail_id": f"{world_id}_{d}_rail",
+            "district": d,
+            "keyframes": [
+                {"pos": [round(24.0 * i, 1), round(3.2 + 0.8 * i, 1), round(-18.0 + 14.0 * i, 1)], "fov_deg": 48},
+                {"pos": [round(24.0 * i + 12.0, 1), round(4.0 + 0.6 * i, 1), round(-8.0 + 14.0 * i, 1)], "fov_deg": 42},
+            ],
+            "dof_focus_m": round(6.5 + 2.5 * i, 1),
+            "walk_in_threshold": (d == "walkin_interior"),
+        }
+        for i, d in enumerate(districts)
+    ]
+    _json("cinematic_camera_rigs", "camera_rigs", {"rail_count": len(rails), "rails": rails})
+
+    # 60. lod_impostor_packs (>=4 GLB LOD0/LOD1/LOD2/Impostor + >=1 PNG octahedral atlas + JSON)
+    lod_tiers = [
+        ("landmark_lod0", "ring", 6400),
+        ("landmark_lod1", "cylinder", 1600),
+        ("landmark_lod2", "box", 320),
+        ("landmark_impostor_card", "box", 24),
+    ]
+    lod_paths = [
+        _glb("lod_impostor_packs", lname, shp, rgba_main, 0.35, 0.52,
+             extras={"lod_tier": idx, "target_tris": tris})
+        for idx, (lname, shp, tris) in enumerate(lod_tiers)
+    ]
+    imp_rgba = _synth_decal_rgba(seed + 409, cat["rgb"])
+    imp_png = media_dir / "lod_impostor_packs" / f"{world_id}_octahedral_impostor_atlas.png"
+    pb, kb = _save_png_and_ktx2(imp_png, imp_rgba)
+    counts["png"] += 1; counts["ktx2"] += 1; total_bytes += pb + kb
+    _json("lod_impostor_packs", "lod_budget_manifest", {
+        "cascade_glbs": lod_paths, "octahedral_atlas_png": str(imp_png),
+        "screen_height_thresholds": [0.45, 0.18, 0.06, 0.01], "target_fps_min": 60,
+    })
+
     return {
         "world_id": world_id,
-        "dimensions_forged": 26,
+        "dimensions_forged": 30,
         "counts": counts,
         "total_bytes": total_bytes,
     }
@@ -669,7 +738,7 @@ def forge_all(media_dir: Path, worlds_arg: str = "all") -> dict[str, Any]:
         "ok": True,
         "media_dir": str(media_dir),
         "worlds_forged": len(results),
-        "dimensions_added": 26,
+        "dimensions_added": 30,
         "totals": totals,
         "total_bytes": total_bytes,
         "elapsed_s": round(time.perf_counter() - t0, 3),
@@ -683,7 +752,7 @@ def self_test() -> int:
     with tempfile.TemporaryDirectory(prefix="cerebuild_lw_st_") as td:
         media = Path(td)
         res = forge_all(media, "aethergate_frontier,neon_harbor")
-        assert res["ok"] and res["worlds_forged"] == 2 and res["dimensions_added"] == 26
+        assert res["ok"] and res["worlds_forged"] == 2 and res["dimensions_added"] == 30
         assert (media / "living_world_manifest.json").is_file()
         # Verify binary signatures across all 5 asset formats
         glbs = list(media.rglob("*.glb"))
@@ -701,7 +770,7 @@ def self_test() -> int:
             "schema": SCHEMA,
             "WrongAcc": 0,
             "worlds_tested": 2,
-            "dimensions_added": 26,
+            "dimensions_added": 30,
             "totals": res["totals"],
         }, indent=2))
     return 0

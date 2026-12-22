@@ -11414,6 +11414,16 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"cerebuild/inspector: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/cerebuild/utilization" or self.path.startswith("/v1/cereworld/cerebuild/utilization?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_cerebuild_utilization  # type: ignore[import-not-found]
+                    _code, _pay = handle_cerebuild_utilization(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"cerebuild/utilization: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/cereworld/studio/sequencer" or self.path.startswith("/v1/cereworld/studio/sequencer?"):
                 try:
                     _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
