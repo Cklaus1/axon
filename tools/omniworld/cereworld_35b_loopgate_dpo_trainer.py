@@ -84,6 +84,11 @@ def query_gpu0_free_mib() -> int | None:
         return None
 
 
+def _lm_chunk_for_max_len(max_len: int) -> int:
+    """128 for 4K-8K contexts (peak LM-head VRAM <=127MB), else 256."""
+    return 128 if int(max_len) >= 4096 else 256
+
+
 def chunked_sequence_logprob_and_loss(
     model: Qwen4BackboneQLoRA,
     input_ids: torch.Tensor,
@@ -97,6 +102,8 @@ def chunked_sequence_logprob_and_loss(
     For each sample, slices the completion tokens [start, Tm1) and processes them in
     `lm_chunk`-sized blocks so peak VRAM stays O(B*lm_chunk*V) instead of O(B*T*V).
     """
+    if input_ids.shape[1] >= 4096:
+        lm_chunk = 128
     use_amp = input_ids.device.type == "cuda"
     with torch.amp.autocast(device_type=input_ids.device.type, dtype=torch.bfloat16, enabled=use_amp):
         h = model.forward_hidden(input_ids)[:, :-1, :]  # [B, T-1, H]
@@ -133,6 +140,73 @@ def chunked_sequence_logprob_and_loss(
     mean_loss = torch.stack(losses).mean()
     acc = correct / max(1, total_tok)
     return mean_loss, torch.stack(seq_lps), acc
+
+
+def _encode_no_eos(tok: Qwen4Tokenizer, text: str) -> list[int]:
+    hf = getattr(tok, "_hf_tok", None)
+    if hf is not None:
+        try:
+            return [i % tok.vocab_size for i in hf.encode(text).ids]
+        except Exception:
+            pass
+    return [(b + 2) % tok.vocab_size for b in text.encode("utf-8", errors="replace")]
+
+
+def pack_multiturn_assistant_spans(tok: Qwen4Tokenizer, messages: Sequence[dict[str, str]], *, max_len: int = 4096, device: torch.device) -> tuple[torch.Tensor, list[tuple[int, int]]]:
+    """Tokenize messages sequentially as f"\n<{role}>\n{content}\n".
+
+    Returns (input_ids [1,T], assistant_spans) where spans are [start,end) in
+    next-token target coordinates (targets = input_ids[:,1:]); only assistant
+    messages contribute spans. Truncates cleanly to max_len.
+    """
+    ids: list[int] = []
+    spans: list[tuple[int, int]] = []
+    for msg in messages:
+        role = str(msg.get("role", ""))
+        content = str(msg.get("content", ""))
+        chunk = _encode_no_eos(tok, f"\n<{role}>\n{content}\n")
+        start_pos = len(ids)
+        if len(ids) + len(chunk) > max_len:
+            chunk = chunk[: max(0, max_len - len(ids))]
+        ids.extend(chunk)
+        end_pos = len(ids)
+        if role == "assistant" and end_pos > start_pos:
+            # target coords: token at input pos p (p>=1) is targets[p-1]
+            ts, te = max(0, start_pos - 1), max(0, end_pos - 1)
+            if te > ts:
+                spans.append((ts, te))
+        if len(ids) >= max_len:
+            break
+    ids = ids[:max_len]
+    # Clip spans to valid target range [0, len(ids)-1)
+    spans = [(a, min(b, max(0, len(ids) - 1))) for a, b in spans if min(b, max(0, len(ids) - 1)) > a]
+    return torch.tensor([ids], dtype=torch.long, device=device), spans
+
+
+def compute_turn_masked_step_grpo_lps(model: Qwen4BackboneQLoRA, input_ids: torch.Tensor, assistant_spans: Sequence[tuple[int, int]], *, lm_chunk: int = 128) -> list[torch.Tensor]:
+    """One forward_hidden pass; mean token log-prob per assistant span (targets[s:e])."""
+    if input_ids.shape[1] < 2 or not assistant_spans:
+        return []
+    use_amp = input_ids.device.type == "cuda"
+    with torch.amp.autocast(device_type=input_ids.device.type, dtype=torch.bfloat16, enabled=use_amp):
+        h = model.forward_hidden(input_ids[:, :-1])  # [1, T-1, H], predicts targets
+    targets = input_ids[:, 1:]
+    out: list[torch.Tensor] = []
+    for (s0, e0) in assistant_spans:
+        s, e = max(0, int(s0)), min(int(e0), targets.shape[1])
+        if e <= s:
+            continue
+        hb, tb = h[0, s:e], targets[0, s:e]
+        total = torch.zeros((), device=input_ids.device, dtype=torch.float32)
+        c = 0
+        while c < tb.numel():
+            c1 = min(c + lm_chunk, tb.numel())
+            with torch.amp.autocast(device_type=input_ids.device.type, dtype=torch.bfloat16, enabled=use_amp):
+                logits = F.linear(hb[c:c1], model.lm_head.weight.to(hb.dtype))
+            total = total + F.log_softmax(logits.float(), dim=-1).gather(-1, tb[c:c1].unsqueeze(-1)).squeeze(-1).sum()
+            c = c1
+        out.append(total / float(e - s))
+    return out
 
 
 def compute_step_grpo_row_weights(
@@ -213,6 +287,9 @@ def load_multiturn_grpo_rows(grpo_path: Path = DEFAULT_MULTITURN_GRPO, max_rows:
             }
             if step_advs is not None:
                 row["step_advantages"] = step_advs
+            _msgs = r.get("messages")
+            if isinstance(_msgs, list) and _msgs and all(isinstance(m, dict) and "role" in m and "content" in m for m in _msgs):
+                row["messages"] = [{"role": str(m["role"]), "content": str(m["content"])} for m in _msgs]
             rows.append(row)
     except Exception:
         return []
@@ -243,6 +320,7 @@ def run_onpolicy_grpo_phase(
     if not grpo_rows or steps <= 0:
         return {"applied": False, "steps": 0, "mean_kl": 0.0}
     dev = next(model.parameters()).device
+    lm_chunk = _lm_chunk_for_max_len(max_len)
     rng = random.Random(seed)
     schedule = [rng.randrange(len(grpo_rows)) for _ in range(steps)]
     # Precompute frozen reference log-probs ONCE before any optimizer updates so
@@ -254,22 +332,54 @@ def run_onpolicy_grpo_phase(
             row = grpo_rows[idx]
             bc, pc = _pack_batch(tok, [{"prompt": row["prompt"], "response": row["chosen"]}], max_len=max_len, device=dev)
             br, pr = _pack_batch(tok, [{"prompt": row["prompt"], "response": row["rejected"]}], max_len=max_len, device=dev)
-            _, ref_lpc, _ = chunked_sequence_logprob_and_loss(model, bc, pc)
-            _, ref_lpr, _ = chunked_sequence_logprob_and_loss(model, br, pr)
+            _, ref_lpc, _ = chunked_sequence_logprob_and_loss(model, bc, pc, lm_chunk=lm_chunk)
+            _, ref_lpr, _ = chunked_sequence_logprob_and_loss(model, br, pr, lm_chunk=lm_chunk)
             ref_cache[idx] = (ref_lpc.detach(), ref_lpr.detach())
+    # Frozen per-turn reference log-probs for messages+step_advantages rows.
+    ref_turn_lps: dict[int, list[torch.Tensor]] = {}
+    model.eval()
+    with torch.no_grad():
+        for idx in sorted(set(schedule)):
+            row = grpo_rows[idx]
+            if row.get("messages") and row.get("step_advantages"):
+                _ids, _spans = pack_multiturn_assistant_spans(tok, row["messages"], max_len=max_len, device=dev)
+                if _spans:
+                    ref_turn_lps[idx] = [t.detach() for t in compute_turn_masked_step_grpo_lps(model, _ids, _spans, lm_chunk=lm_chunk)]
     opt = torch.optim.AdamW(model.trainable_lora_parameters(), lr=lr, weight_decay=0.01)
     total_kl = 0.0
     step_weighted_rows = sum(1 for row in grpo_rows if row.get("step_advantages"))
     loss_start: float | None = None
     loss_end = 0.0
     model.train()
+    turn_masked_steps = 0
     for idx in schedule:
         row = grpo_rows[idx]
+        if row.get("messages") and row.get("step_advantages") and idx in ref_turn_lps:
+            _ids, _spans = pack_multiturn_assistant_spans(tok, row["messages"], max_len=max_len, device=dev)
+            cur_turn_lps = compute_turn_masked_step_grpo_lps(model, _ids, _spans, lm_chunk=lm_chunk)
+            refs = ref_turn_lps[idx]
+            terms = []
+            for t, (cur_lp_t, ref_lp_t) in enumerate(zip(cur_turn_lps, refs)):
+                if t >= len(row["step_advantages"]):
+                    break
+                a_t = float(row["step_advantages"][t])
+                ratio_t = torch.exp((cur_lp_t - ref_lp_t).clamp(-4.0, 4.0))
+                terms.append(-torch.minimum(ratio_t * a_t, ratio_t.clamp(1.0 - clip_eps, 1.0 + clip_eps) * a_t) + kl_beta * (cur_lp_t - ref_lp_t).pow(2))
+            if terms:
+                loss = torch.stack(terms).mean()
+                total_kl += float(torch.stack([(c - r).pow(2) for c, r in zip(cur_turn_lps, refs)]).mean().detach().item())
+                turn_masked_steps += 1
+                if loss_start is None:
+                    loss_start = float(loss.detach().item())
+                loss_end = float(loss.detach().item())
+                opt.zero_grad(set_to_none=True); loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.trainable_lora_parameters(), 1.0); opt.step()
+                continue
         bc, pc = _pack_batch(tok, [{"prompt": row["prompt"], "response": row["chosen"]}], max_len=max_len, device=dev)
         br, pr = _pack_batch(tok, [{"prompt": row["prompt"], "response": row["rejected"]}], max_len=max_len, device=dev)
         ref_lpc, ref_lpr = ref_cache[idx]
-        _, cur_lpc, _ = chunked_sequence_logprob_and_loss(model, bc, pc)
-        _, cur_lpr, _ = chunked_sequence_logprob_and_loss(model, br, pr)
+        _, cur_lpc, _ = chunked_sequence_logprob_and_loss(model, bc, pc, lm_chunk=lm_chunk)
+        _, cur_lpr, _ = chunked_sequence_logprob_and_loss(model, br, pr, lm_chunk=lm_chunk)
         if row.get("step_advantages"):
             ca, ra = compute_step_grpo_row_weights(
                 row["step_advantages"],
@@ -302,6 +412,7 @@ def run_onpolicy_grpo_phase(
         "steps": steps,
         "rows_used": len(grpo_rows),
         "step_grpo_weighted_rows": step_weighted_rows,
+        "turn_masked_steps": turn_masked_steps,
         "mean_kl": round(mean_kl, 6),
         "loss_start": round(loss_start, 6) if loss_start is not None else 0.0,
         "loss_end": round(loss_end, 6),
@@ -323,12 +434,13 @@ def evaluate_dpo_preference(
         return {"dpo_pref_acc": 0.0, "mean_margin": 0.0, "evaluated": 0}
     wins = 0
     margins: list[float] = []
+    lm_chunk = _lm_chunk_for_max_len(max_len)
     with torch.no_grad():
         for pair in sub:
             bc, pc = _pack_batch(tok, [{"prompt": pair["prompt"], "response": pair["chosen"]}], max_len=max_len, device=device)
             br, pr = _pack_batch(tok, [{"prompt": pair["prompt"], "response": pair["rejected"]}], max_len=max_len, device=device)
-            _, lpc, _ = chunked_sequence_logprob_and_loss(model, bc, pc)
-            _, lpr, _ = chunked_sequence_logprob_and_loss(model, br, pr)
+            _, lpc, _ = chunked_sequence_logprob_and_loss(model, bc, pc, lm_chunk=lm_chunk)
+            _, lpr, _ = chunked_sequence_logprob_and_loss(model, br, pr, lm_chunk=lm_chunk)
             margin = float(lpc[0].item() - lpr[0].item())
             margins.append(margin)
             if margin > 0.0:
@@ -378,6 +490,7 @@ def run_loopgate_council_qlora_dpo(
 ) -> dict[str, Any]:
     """Stratified SFT warmup + Contrastive DPO weighting Fable/Neon spec reviews & safety catches."""
     dev = next(model.parameters()).device
+    lm_chunk = _lm_chunk_for_max_len(max_len)
     rng = random.Random(seed)
 
     spec_pool = [p for p in train_pairs if "spec_review" in str(p.get("category", ""))]
@@ -400,7 +513,7 @@ def run_loopgate_council_qlora_dpo(
             with torch.no_grad():
                 for it in items[:64]:
                     b_in, p_in = _pack_batch(tok, [it], max_len=max_len, device=dev)
-                    lv, _, av = chunked_sequence_logprob_and_loss(model, b_in, p_in)
+                    lv, _, av = chunked_sequence_logprob_and_loss(model, b_in, p_in, lm_chunk=lm_chunk)
                     losses_v.append(float(lv.item()))
                     accs_v.append(float(av))
             return {
@@ -416,7 +529,7 @@ def run_loopgate_council_qlora_dpo(
         for _ in range(sft_steps):
             it = sft_train[rng.randrange(len(sft_train))]
             b_in, p_in = _pack_batch(tok, [it], max_len=max_len, device=dev)
-            loss_s, _, _ = chunked_sequence_logprob_and_loss(model, b_in, p_in)
+            loss_s, _, _ = chunked_sequence_logprob_and_loss(model, b_in, p_in, lm_chunk=lm_chunk)
             total_s = loss_s + 1e-4 * model.lora_l2_anchor()
             sft_opt.zero_grad(set_to_none=True)
             total_s.backward()
@@ -457,8 +570,8 @@ def run_loopgate_council_qlora_dpo(
         pair = bucket[rng.randrange(len(bucket))]
         bc, pc = _pack_batch(tok, [{"prompt": pair["prompt"], "response": pair["chosen"]}], max_len=max_len, device=dev)
         br, pr = _pack_batch(tok, [{"prompt": pair["prompt"], "response": pair["rejected"]}], max_len=max_len, device=dev)
-        loss_c, lpc, _ = chunked_sequence_logprob_and_loss(model, bc, pc)
-        _, lpr, _ = chunked_sequence_logprob_and_loss(model, br, pr)
+        loss_c, lpc, _ = chunked_sequence_logprob_and_loss(model, bc, pc, lm_chunk=lm_chunk)
+        _, lpr, _ = chunked_sequence_logprob_and_loss(model, br, pr, lm_chunk=lm_chunk)
         margin = (lpc[0] - lpr[0]).clamp(-20.0, 20.0)
         dpo_loss = -F.logsigmoid(dpo_beta * margin) + 0.15 * loss_c
         opt.zero_grad(set_to_none=True)
@@ -793,6 +906,28 @@ def run_self_test() -> dict[str, Any]:
         _grpo_res = run_onpolicy_grpo_phase(model, tok, _grpo_rows, steps=3, max_len=64, lr=1e-2)
         assert _grpo_res["applied"] is True
         assert _grpo_res["mean_kl"] > 0.0, f"expected nonzero KL drift vs frozen ref, got {_grpo_res}"
+        # 3c. Frontier #3: turn-masked Step-GRPO (spans only assistant, finite per-turn LPs)
+        _msgs = [
+            {"role": "system", "content": "You are helpful."},
+            {"role": "user", "content": "Read the file please."},
+            {"role": "assistant", "content": "Reading the file now."},
+            {"role": "user", "content": "Now edit it."},
+            {"role": "assistant", "content": "Editing the file now."},
+            {"role": "assistant", "content": "Done editing."},
+        ]
+        _ids_m, _spans = pack_multiturn_assistant_spans(tok, _msgs, max_len=4096, device=torch.device("cpu"))
+        assert _ids_m.shape[0] == 1 and len(_spans) == 3, (_ids_m.shape, _spans)
+        assert all(_spans[i][1] <= _spans[i + 1][0] for i in range(len(_spans) - 1)), _spans  # non-overlapping
+        # spans must lie strictly after the system/user prefix: first assistant span starts
+        # at/after the token offset of the first assistant message (target coords)
+        _prefix = _encode_no_eos(tok, "\n<system>\nYou are helpful.\n") + _encode_no_eos(tok, "\n<user>\nRead the file please.\n")
+        assert _spans[0][0] >= len(_prefix) - 1, (_spans, len(_prefix))
+        _turn_lps = compute_turn_masked_step_grpo_lps(model, _ids_m, _spans, lm_chunk=128)
+        assert len(_turn_lps) == 3 and all(torch.isfinite(t) and t.ndim == 0 for t in _turn_lps), _turn_lps
+        _mt_row = {"prompt": "p", "chosen": "c", "rejected": "r", "chosen_advantage": 1.0, "rejected_advantage": -1.0,
+                   "messages": _msgs, "step_advantages": [0.25, -0.5, 1.0]}
+        _mt_res = run_onpolicy_grpo_phase(model, tok, [_mt_row], steps=2, max_len=4096, lr=1e-3)
+        assert _mt_res["applied"] is True and _mt_res.get("turn_masked_steps", 0) >= 1, _mt_res
         pairs = [
             {
                 "category": "fable_spec_review",
