@@ -9883,6 +9883,270 @@ window.__cereBuildStudio = (() => {
   };
 })();
 
+// [Live #3] Blockbuster Player Avatar Creator Studio (6-tab UI, 3D turntable camera/lighting, dye wheel, prompt/DNA, live playerRig hot-swap)
+window.__cereAvatarCreator = (() => {
+  let catalog = null;
+  let state = {
+    open: false,
+    tab: 'origin',
+    previewCamera: 'full',
+    previewLighting: 'day',
+    dnaCode: '',
+    spec: {
+      player_id: 'player_1', world_id: _initWorldId, name: 'Hero',
+      body_type: 2, height_cm: 175, muscle_mass: 45, shoulder_width: 50, posture: 55,
+      age_years: 28, skin_melanin: 35, skin_undertone: 50,
+      jaw_width: 50, chin_prominence: 50, cheekbone_height: 50, nose_bridge: 50, nose_width: 50,
+      brow_ridge: 50, eye_size: 50, eye_tilt: 0, eye_color: 'emerald', lip_fullness: 50,
+      freckles_density: 10, scars_tattoos: 0, scar_pattern: 'none',
+      hairstyle: 'long_flow', facial_hair: 'clean_shaven', hair_color: 'dark_brown',
+      wardrobe: 'knight_plate', primary_dye: '#3b82f6', secondary_dye: '#f59e0b', accent_dye: '#ef4444',
+      fabric_finish: 'matte', weather_layers: ['winter_cloak'], headgear: 'none', eyewear: 'none', backpack: 'none',
+      voice_id: 'heroic_baron', stance: 'heroic', origin: 'aethergate', companion_pet: 'ember_fox', preview_emote: 'heroic_idle',
+    },
+    runtime: null,
+  };
+  let modalEl = null;
+
+  const loadCatalog = async () => {
+    try {
+      const r = await fetch('/v1/cereworld/avatar/catalog');
+      const d = r.ok ? await r.json() : null;
+      if (d && d.ok) catalog = d;
+    } catch (_) {}
+    return catalog;
+  };
+
+  const applyToLiveRig = (runtimeObj) => {
+    if (!runtimeObj || !runtimeObj.playerRig) return;
+    state.runtime = runtimeObj;
+    const rig = runtimeObj.playerRig;
+    try {
+      if (typeof playerRig !== 'undefined' && playerRig) {
+        const s = Number(rig.scale || 1.0);
+        if (playerRig.scale && typeof playerRig.scale.set === 'function') playerRig.scale.set(s, s, s);
+        if (rig.dye && rig.dye.primary && typeof playerRig.traverse === 'function') {
+          const cHex = parseInt(String(rig.dye.primary).replace('#', ''), 16);
+          if (!Number.isNaN(cHex)) {
+            playerRig.traverse((n) => {
+              if (n && n.isMesh && n.material && n.material.color && /torso|coat|tunic|armor|cloth|cape/i.test(String(n.name || ''))) {
+                n.material.color.setHex(cHex);
+              }
+            });
+          }
+        }
+        playerRig.userData = playerRig.userData || {};
+        playerRig.userData.avatarRuntime = runtimeObj;
+      }
+    } catch (_) {}
+  };
+
+  const setPreviewCamera = (mode) => {
+    state.previewCamera = (mode === 'face' || mode === 'gear') ? mode : 'full';
+    return state.previewCamera;
+  };
+  const setPreviewLighting = (mode) => {
+    state.previewLighting = (mode === 'rain' || mode === 'night') ? mode : 'day';
+    return state.previewLighting;
+  };
+  const playEmote = (emoteId) => {
+    state.spec.preview_emote = String(emoteId || 'heroic_idle');
+    return state.spec.preview_emote;
+  };
+  const setTab = (tabId) => {
+    state.tab = String(tabId || 'origin');
+    renderModal();
+    return state.tab;
+  };
+
+  const generateFromPrompt = async (promptText) => {
+    const r = await fetch('/v1/cereworld/avatar/from_prompt', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt_text: String(promptText || ''), world_id: _initWorldId }),
+    });
+    const d = r.ok ? await r.json() : { ok: false };
+    if (d && d.ok && d.runtime) {
+      state.spec = { ...state.spec, ...d.runtime.avatar };
+      state.dnaCode = d.dna_code || '';
+      applyToLiveRig(d.runtime);
+      renderModal();
+    }
+    return d;
+  };
+
+  const randomize = async (seed) => {
+    const r = await fetch('/v1/cereworld/avatar/from_prompt', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ randomize: true, world_id: _initWorldId, seed: seed ?? Math.floor(Math.random() * 1e6) }),
+    });
+    const d = r.ok ? await r.json() : { ok: false };
+    if (d && d.ok && d.runtime) {
+      state.spec = { ...state.spec, ...d.runtime.avatar };
+      state.dnaCode = d.dna_code || '';
+      applyToLiveRig(d.runtime);
+      renderModal();
+    }
+    return d;
+  };
+
+  const importDna = async (dnaCode) => {
+    const r = await fetch('/v1/cereworld/avatar/from_prompt', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dna_code: String(dnaCode || ''), world_id: _initWorldId }),
+    });
+    const d = r.ok ? await r.json() : { ok: false };
+    if (d && d.ok && d.runtime) {
+      state.spec = { ...state.spec, ...d.runtime.avatar };
+      state.dnaCode = d.dna_code || '';
+      applyToLiveRig(d.runtime);
+      renderModal();
+    }
+    return d;
+  };
+
+  const saveAndApply = async (slot) => {
+    const r = await fetch('/v1/cereworld/avatar/save', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ player_id: state.spec.player_id || 'player_1', slot: slot ?? 0, avatar: state.spec, make_active: true }),
+    });
+    const d = r.ok ? await r.json() : { ok: false };
+    if (d && d.ok && d.runtime) {
+      state.dnaCode = d.dna_code || '';
+      applyToLiveRig(d.runtime);
+      renderModal();
+    }
+    return d;
+  };
+
+  const escHtml = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+  const renderModal = () => {
+    if (!modalEl || !state.open) return;
+    const tabs = [
+      ['origin', 'Origin & Body'], ['face', 'Face & Eyes'], ['hair', 'Hair & Beard'],
+      ['wardrobe', 'Wardrobe & Dye'], ['voice', 'Voice & Pet'], ['prompt', 'AI Prompt / DNA'],
+    ];
+    const tabBtns = tabs.map(([id, lbl]) =>
+      `<button data-av-tab="${id}" style="padding:5px 9px;border-radius:6px;border:1px solid #334155;background:${state.tab === id ? '#2563eb' : '#0f172a'};color:#f8fafc;font-size:11px;cursor:pointer;">${lbl}</button>`
+    ).join('');
+    const opts = (arr, cur) => (arr || []).map((v) => `<option value="${escHtml(v)}" ${v === cur ? 'selected' : ''}>${escHtml(String(v).replace(/_/g, ' '))}</option>`).join('');
+    let bodyHtml = '';
+    if (state.tab === 'origin') {
+      bodyHtml = `
+        <label style="display:block;margin:6px 0;font-size:12px;">Name <input data-av-k="name" value="${escHtml(state.spec.name)}" style="width:100%;padding:4px;background:#1e293b;color:#fff;border:1px solid #475569;border-radius:4px;"/></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Origin <select data-av-k="origin" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.origins, state.spec.origin)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Height (${state.spec.height_cm} cm) <input type="range" min="150" max="205" data-av-n="height_cm" value="${state.spec.height_cm}" style="width:100%;"/></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Muscle (${state.spec.muscle_mass}) <input type="range" min="0" max="100" data-av-n="muscle_mass" value="${state.spec.muscle_mass}" style="width:100%;"/></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Skin Melanin (${state.spec.skin_melanin}) <input type="range" min="0" max="100" data-av-n="skin_melanin" value="${state.spec.skin_melanin}" style="width:100%;"/></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Age (${state.spec.age_years}) <input type="range" min="18" max="75" data-av-n="age_years" value="${state.spec.age_years}" style="width:100%;"/></label>`;
+    } else if (state.tab === 'face') {
+      bodyHtml = `
+        <label style="display:block;margin:6px 0;font-size:12px;">Eye Color <select data-av-k="eye_color" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.eye_colors, state.spec.eye_color)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Scar / Tattoo Overlay <select data-av-k="scar_pattern" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.scar_patterns, state.spec.scar_pattern)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Jaw Width (${state.spec.jaw_width}) <input type="range" min="0" max="100" data-av-n="jaw_width" value="${state.spec.jaw_width}" style="width:100%;"/></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Cheekbone (${state.spec.cheekbone_height}) <input type="range" min="0" max="100" data-av-n="cheekbone_height" value="${state.spec.cheekbone_height}" style="width:100%;"/></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Freckles (${state.spec.freckles_density}) <input type="range" min="0" max="100" data-av-n="freckles_density" value="${state.spec.freckles_density}" style="width:100%;"/></label>`;
+    } else if (state.tab === 'hair') {
+      bodyHtml = `
+        <label style="display:block;margin:6px 0;font-size:12px;">Hairstyle (16 GLBs) <select data-av-k="hairstyle" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.hairstyles, state.spec.hairstyle)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Hair Color <select data-av-k="hair_color" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.hair_colors, state.spec.hair_color)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Facial Hair (8 GLBs) <select data-av-k="facial_hair" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.facial_hair, state.spec.facial_hair)}</select></label>`;
+    } else if (state.tab === 'wardrobe') {
+      bodyHtml = `
+        <label style="display:block;margin:6px 0;font-size:12px;">Outfit (16 GLBs + 3-Ch Dye Mask) <select data-av-k="wardrobe" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.wardrobes, state.spec.wardrobe)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Fabric Finish <select data-av-k="fabric_finish" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.fabric_finishes, state.spec.fabric_finish)}</select></label>
+        <div style="display:flex;gap:8px;margin:6px 0;font-size:11px;">
+          <label>Primary <input type="color" data-av-k="primary_dye" value="${escHtml(state.spec.primary_dye)}"/></label>
+          <label>Secondary <input type="color" data-av-k="secondary_dye" value="${escHtml(state.spec.secondary_dye)}"/></label>
+          <label>Accent <input type="color" data-av-k="accent_dye" value="${escHtml(state.spec.accent_dye)}"/></label>
+        </div>
+        <label style="display:block;margin:6px 0;font-size:12px;">Headgear <select data-av-k="headgear" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.headgear, state.spec.headgear)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Eyewear <select data-av-k="eyewear" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.eyewear, state.spec.eyewear)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Backpack <select data-av-k="backpack" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.backpacks, state.spec.backpack)}</select></label>`;
+    } else if (state.tab === 'voice') {
+      const vOpts = ((catalog && catalog.voices) || []).map((v) => `<option value="${escHtml(v.id)}" ${v.id === state.spec.voice_id ? 'selected' : ''}>${escHtml(v.label)} (${escHtml(v.timbre)})</option>`).join('');
+      bodyHtml = `
+        <label style="display:block;margin:6px 0;font-size:12px;">Hero Voice (12 Neural) <select data-av-k="voice_id" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${vOpts}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Stance / Gait <select data-av-k="stance" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.stances, state.spec.stance)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Turntable Emote (8 BVHs) <select data-av-k="preview_emote" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.emotes, state.spec.preview_emote)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Starting Companion Pet <select data-av-k="companion_pet" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.companion_pets, state.spec.companion_pet)}</select></label>`;
+    } else {
+      bodyHtml = `
+        <label style="display:block;margin:6px 0;font-size:12px;">AI Prompt-to-Avatar <input id="cere-av-prompt" placeholder="scarred silver-haired samurai with emerald eyes" style="width:100%;padding:5px;background:#1e293b;color:#fff;border:1px solid #475569;border-radius:4px;"/></label>
+        <button id="cere-av-gen" style="margin:4px 0;padding:6px 10px;background:#7c3aed;color:#fff;border:none;border-radius:6px;cursor:pointer;">Generate from Prompt</button>
+        <label style="display:block;margin:8px 0 4px;font-size:11px;">Shareable DNA Code <input id="cere-av-dna" value="${escHtml(state.dnaCode)}" style="width:100%;padding:4px;background:#0f172a;color:#93c5fd;border:1px solid #334155;font-family:monospace;font-size:10px;"/></label>
+        <button id="cere-av-imp" style="padding:5px 9px;background:#0284c7;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:11px;">Import DNA</button>`;
+    }
+    modalEl.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <strong style="font-size:14px;color:#f8fafc;">CereWorld Avatar Creator Studio</strong>
+        <button id="cere-av-close" style="background:#334155;color:#fff;border:none;border-radius:5px;padding:3px 8px;cursor:pointer;">✕</button>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px;">${tabBtns}</div>
+      <div style="display:flex;gap:4px;margin-bottom:8px;font-size:10px;">
+        <button data-av-cam="face" style="padding:3px 7px;background:#1e293b;color:#cbd5e1;border:1px solid #475569;border-radius:4px;cursor:pointer;">Cam: Face</button>
+        <button data-av-cam="full" style="padding:3px 7px;background:#1e293b;color:#cbd5e1;border:1px solid #475569;border-radius:4px;cursor:pointer;">Cam: Full</button>
+        <button data-av-cam="gear" style="padding:3px 7px;background:#1e293b;color:#cbd5e1;border:1px solid #475569;border-radius:4px;cursor:pointer;">Cam: Gear</button>
+        <button data-av-lit="day" style="padding:3px 7px;background:#1e293b;color:#fde68a;border:1px solid #475569;border-radius:4px;cursor:pointer;">Day</button>
+        <button data-av-lit="rain" style="padding:3px 7px;background:#1e293b;color:#7dd3fc;border:1px solid #475569;border-radius:4px;cursor:pointer;">Rain</button>
+        <button data-av-lit="night" style="padding:3px 7px;background:#1e293b;color:#c4b5fd;border:1px solid #475569;border-radius:4px;cursor:pointer;">Night</button>
+      </div>
+      <div>${bodyHtml}</div>
+      <div style="display:flex;gap:6px;margin-top:10px;">
+        <button id="cere-av-rand" style="flex:1;padding:7px;background:#334155;color:#fff;border:none;border-radius:6px;cursor:pointer;">Randomize</button>
+        <button id="cere-av-save" style="flex:2;padding:7px;background:#16a34a;color:#fff;border:none;border-radius:6px;font-weight:600;cursor:pointer;">Save & Enter World</button>
+      </div>`;
+    modalEl.querySelectorAll('[data-av-tab]').forEach((b) => b.addEventListener('click', () => setTab(b.getAttribute('data-av-tab'))));
+    modalEl.querySelectorAll('[data-av-cam]').forEach((b) => b.addEventListener('click', () => setPreviewCamera(b.getAttribute('data-av-cam'))));
+    modalEl.querySelectorAll('[data-av-lit]').forEach((b) => b.addEventListener('click', () => setPreviewLighting(b.getAttribute('data-av-lit'))));
+    modalEl.querySelectorAll('[data-av-k]').forEach((el) => el.addEventListener('change', () => { state.spec[el.getAttribute('data-av-k')] = el.value; }));
+    modalEl.querySelectorAll('[data-av-n]').forEach((el) => el.addEventListener('input', () => { state.spec[el.getAttribute('data-av-n')] = Number(el.value); }));
+    const cl = modalEl.querySelector('#cere-av-close'); if (cl) cl.addEventListener('click', close);
+    const rn = modalEl.querySelector('#cere-av-rand'); if (rn) rn.addEventListener('click', () => randomize());
+    const sv = modalEl.querySelector('#cere-av-save'); if (sv) sv.addEventListener('click', () => saveAndApply(0));
+    const gn = modalEl.querySelector('#cere-av-gen'); if (gn) gn.addEventListener('click', () => { const p = modalEl.querySelector('#cere-av-prompt'); if (p) generateFromPrompt(p.value); });
+    const im = modalEl.querySelector('#cere-av-imp'); if (im) im.addEventListener('click', () => { const p = modalEl.querySelector('#cere-av-dna'); if (p) importDna(p.value); });
+  };
+
+  const open = async () => {
+    if (!catalog) await loadCatalog();
+    if (!modalEl && typeof document !== 'undefined' && document.body) {
+      modalEl = document.createElement('div');
+      modalEl.id = 'cere-avatar-creator-modal';
+      modalEl.style.cssText = 'position:fixed;top:64px;left:16px;width:340px;max-height:82vh;overflow:auto;z-index:9990;background:rgba(15,23,42,0.94);color:#f8fafc;border:1px solid #334155;border-radius:12px;padding:12px;box-shadow:0 16px 40px rgba(0,0,0,0.55);font-family:system-ui,sans-serif;';
+      document.body.appendChild(modalEl);
+    }
+    state.open = true;
+    if (modalEl) modalEl.style.display = 'block';
+    renderModal();
+    return state;
+  };
+  const close = () => {
+    state.open = false;
+    if (modalEl) modalEl.style.display = 'none';
+    return state;
+  };
+  const exportDna = () => state.dnaCode;
+
+  if (typeof document !== 'undefined' && document.body) {
+    try {
+      const btn = document.createElement('button');
+      btn.id = 'cere-avatar-hud-btn';
+      btn.textContent = 'Avatar';
+      btn.title = 'Open Blockbuster Avatar Creator Studio';
+      btn.style.cssText = 'position:fixed;top:16px;left:16px;z-index:9980;padding:6px 12px;border-radius:8px;border:1px solid rgba(148,163,184,0.45);background:rgba(15,23,42,0.82);color:#f8fafc;font-size:12px;font-weight:600;cursor:pointer;backdrop-filter:blur(6px);';
+      btn.addEventListener('click', () => (state.open ? close() : open()));
+      document.body.appendChild(btn);
+    } catch (_) {}
+  }
+  loadCatalog();
+  return {
+    open, close, setTab, randomize, generateFromPrompt, exportDna, importDna, saveAndApply,
+    setPreviewCamera, setPreviewLighting, playEmote, loadCatalog,
+    getState: () => ({ ...state, catalogReady: Boolean(catalog && catalog.ok) }),
+  };
+})();
+
 // [Live #4] Native Blackwell AxonGFX + Sensory Engine v4 Interactive Viewport Mode (bypasses Three.js!)
 window.__cereAxonGfxViewport = (() => {
   let active = false;

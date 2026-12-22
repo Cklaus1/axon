@@ -139,6 +139,10 @@ def handle_engine_status() -> tuple[int, dict[str, Any]]:
                 "POST /v1/cereworld/sensory/lora_swap",
                 "GET /v1/cereworld/pets/manifest",
                 "POST /v1/cereworld/pets/interact",
+                "GET /v1/cereworld/avatar/catalog",
+                "GET /v1/cereworld/avatar/profile",
+                "POST /v1/cereworld/avatar/save",
+                "POST /v1/cereworld/avatar/from_prompt",
                 "GET /v1/cereworld/recipe_bench",
                 "GET /v1/cereworld/recipe_bench/scaffold",
                 "GET /v1/cereworld/cerebuild/manifest",
@@ -1035,6 +1039,76 @@ def handle_sensory_lora_swap(body: dict[str, Any]) -> tuple[int, dict[str, Any]]
     res = _SENSORY_LORA_BANK.hot_swap(lens_id=lens, season_mood=season)
     res.pop("channel_delta", None)
     return 200, res
+
+
+def handle_avatar_catalog() -> tuple[int, dict[str, Any]]:
+    """Return full 32+ parameter Player Avatar Creator catalog + bound forged physical art asset URLs."""
+    import cereworld_avatar_creator as avc  # type: ignore[import-not-found]
+    return 200, {"ok": True, **avc.get_avatar_creator_catalog()}
+
+
+def handle_avatar_profile(query: dict[str, Any], *, db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
+    """Return saved character slots & compiled active avatar for a player_id."""
+    import cereworld_avatar_creator as avc  # type: ignore[import-not-found]
+    pid = _safe_id(query.get("player_id"), "player_1")
+    wid = _safe_id(query.get("world_id"), "") or None
+    store = avc.PlayerAvatarStore(db_path=db_path or avc.DEFAULT_DB)
+    try:
+        slots = store.list_slots(pid)
+        active = store.load(pid, world_id=wid) or store.active(pid)
+        compiled = avc.compile_runtime_avatar(active) if active else avc.compile_runtime_avatar({"player_id": pid})
+        dna = avc.encode_dna_code(compiled["avatar"])
+        return 200, {"ok": True, "player_id": pid, "slots": slots, "active": compiled, "dna_code": dna}
+    finally:
+        store.close()
+
+
+def handle_avatar_save(body: dict[str, Any], *, db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
+    """Validate, persist character slot to SQLite PlayerAvatarStore, and return compiled runtime avatar + DNA code."""
+    import cereworld_avatar_creator as avc  # type: ignore[import-not-found]
+    pid = _safe_id(body.get("player_id"), "player_1")
+    spec = body.get("avatar") if isinstance(body.get("avatar"), dict) else body
+    raw_slot = body.get("slot")
+    store = avc.PlayerAvatarStore(db_path=db_path or avc.DEFAULT_DB)
+    try:
+        if raw_slot is None:
+            slot = None
+        elif isinstance(raw_slot, bool):
+            raise ValueError("slot must be integer 0-7")
+        else:
+            slot = int(raw_slot)
+        saved = store.save(pid, spec, slot=slot, make_active=bool(body.get("make_active", True)))
+        compiled = avc.compile_runtime_avatar(saved["avatar"])
+        dna = avc.encode_dna_code(saved["avatar"])
+        return 200, {"ok": True, "slot": saved["slot"], "slots": store.list_slots(pid), "runtime": compiled, "dna_code": dna}
+    except ValueError as exc:
+        return 400, {"ok": False, "error": str(exc)[:200]}
+    finally:
+        store.close()
+
+
+def handle_avatar_from_prompt(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Generate avatar from natural-language prompt, deterministic randomizer, or checksummed CERE-DNA code."""
+    import cereworld_avatar_creator as avc  # type: ignore[import-not-found]
+    wid = _safe_id(body.get("world_id"), "aethergate_frontier")
+    dna_in = str(body.get("dna_code") or "").strip()
+    try:
+        if dna_in:
+            spec = avc.decode_dna_code(dna_in)
+            mode = "dna_import"
+        elif bool(body.get("randomize")):
+            seed = int(body["seed"]) if body.get("seed") is not None else None
+            spec = avc.randomize_avatar(world_id=wid, seed=seed)
+            mode = "randomize"
+        else:
+            prompt_text = str(body.get("prompt_text") or body.get("prompt") or "")
+            seed = int(body["seed"]) if body.get("seed") is not None else None
+            spec = avc.generate_from_prompt(prompt_text, world_id=wid, seed=seed)
+            mode = "prompt"
+        compiled = avc.compile_runtime_avatar(spec)
+        return 200, {"ok": True, "mode": mode, "runtime": compiled, "dna_code": avc.encode_dna_code(spec)}
+    except ValueError as exc:
+        return 400, {"ok": False, "error": str(exc)[:200]}
 
 
 def handle_pets_manifest(query: dict[str, Any], *, db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
