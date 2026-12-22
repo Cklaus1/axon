@@ -357,12 +357,15 @@ def _call_llm_json(
     timeout_s: float = 18.0,
     max_tokens: int = 512,
     expect_array: bool = True,
+    adapter_arm: str = "base",
 ) -> tuple[Any, str]:
     ordered = (
         list(DEFAULT_ENDPOINTS[endpoint_offset % 2 : 2])
         + list(DEFAULT_ENDPOINTS[: endpoint_offset % 2])
         + list(DEFAULT_ENDPOINTS[2:])
     )
+    if adapter_arm == "math_lora":
+        ordered = [("http://127.0.0.1:18309/v1/chat/completions", "qwen4-35b-axon-math-lora-v1")] + ordered
     for url, model in ordered:
         payload = json.dumps(
             {
@@ -402,6 +405,7 @@ def dream_conjectures_for_bridge(
     bridge: dict[str, Any],
     endpoint_offset: int = 0,
     timeout_s: float = 18.0,
+    adapter_arm: str = "base",
 ) -> tuple[list[dict[str, Any]], str]:
     """Phase 2: Ask GPU1/GPU0 LLM to dream 2 novel non-trivial cross-domain conjectures."""
     sys_msg = (
@@ -423,7 +427,13 @@ def dream_conjectures_for_bridge(
         "theorem_b": bridge["theorem_b"],
     }
     arr, backend = _call_llm_json(
-        sys_msg, payload, endpoint_offset=endpoint_offset, timeout_s=timeout_s, max_tokens=512, expect_array=True
+        sys_msg,
+        payload,
+        endpoint_offset=endpoint_offset,
+        timeout_s=timeout_s,
+        max_tokens=512,
+        expect_array=True,
+        adapter_arm=adapter_arm,
     )
     if not isinstance(arr, list):
         return [], backend
@@ -435,6 +445,7 @@ def sharpen_falsified_dream(
     counterexample: str,
     endpoint_offset: int = 0,
     timeout_s: float = 15.0,
+    adapter_arm: str = "base",
 ) -> tuple[list[dict[str, Any]], str]:
     """Phase 4: Propose 2-3 distinct repairs for an O1-falsified dream using its exact rational counterexample."""
     sys_msg = (
@@ -455,7 +466,13 @@ def sharpen_falsified_dream(
         "exact_o1_counterexample": counterexample,
     }
     arr, backend = _call_llm_json(
-        sys_msg, payload, endpoint_offset=endpoint_offset, timeout_s=timeout_s, max_tokens=560, expect_array=True
+        sys_msg,
+        payload,
+        endpoint_offset=endpoint_offset,
+        timeout_s=timeout_s,
+        max_tokens=560,
+        expect_array=True,
+        adapter_arm=adapter_arm,
     )
     if isinstance(arr, list):
         return [x for x in arr[:3] if isinstance(x, dict)], backend
@@ -551,21 +568,25 @@ def run_math_dream_cycle(
     raw_dreams: list[tuple[dict[str, Any], dict[str, Any], str]] = []
     backends_used: set[str] = set()
 
-    def _run_bridge(pair: tuple[int, dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]], str]:
+    def _run_bridge(pair: tuple[int, dict[str, Any]]) -> tuple[dict[str, Any], list[dict[str, Any]], str, str, str | None]:
         idx, br = pair
+        arm, sha = resolve_math_adapter_arm(
+            adapter_dir=DEFAULT_MATH_LORA_DIR,
+            query_key=f"{br['bridge_id']}::{rng_seed}",
+        )
         if dreamer_fn is not None:
             ds, bk = dreamer_fn(br)
         else:
-            ds, bk = dream_conjectures_for_bridge(br, endpoint_offset=idx)
-        return br, ds, bk
+            ds, bk = dream_conjectures_for_bridge(br, endpoint_offset=idx, adapter_arm=arm)
+        return br, ds, bk, arm, sha
 
     workers = 1 if dreamer_fn is not None else min(2, max(1, len(bridges)))
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        for br, ds, bk in ex.map(_run_bridge, list(enumerate(bridges))):
+        for br, ds, bk, arm, sha in ex.map(_run_bridge, list(enumerate(bridges))):
             if bk and bk != "none_available":
                 backends_used.add(bk)
             for d in ds:
-                raw_dreams.append((br, d, bk))
+                raw_dreams.append((br, d, bk, arm, sha))
 
     valid_candidates: list[dict[str, Any]] = []
     trivial_rejected = 0
@@ -574,7 +595,7 @@ def run_math_dream_cycle(
     rollout_rows: list[dict[str, Any]] = []
     reality_rows: list[dict[str, Any]] = []
 
-    for idx, (br, raw_d, bk) in enumerate(raw_dreams):
+    for idx, (br, raw_d, bk, arm, sha) in enumerate(raw_dreams):
         cand, reason = sanitize_dream_candidate(raw_d, br, idx)
         if cand is None:
             if reason in ("trivial_tautology", "constant_only_trivial"):
@@ -614,6 +635,8 @@ def run_math_dream_cycle(
         seen_hashes.add(sh)
         cand["_backend"] = bk
         cand["_bridge"] = br
+        cand["_adapter_arm"] = arm
+        cand["_adapter_sha256"] = sha
         valid_candidates.append(cand)
 
     # Phase 3: Layer-0 Reality Check
@@ -635,10 +658,8 @@ def run_math_dream_cycle(
         l0 = bool(res and res.get("layer0_verified"))
         non_triv = bool(res and res.get("non_trivial", True))
         rollout_id = _sha256(f"{cand['name']}::{cand['goal']}::{rng_seed}")[:20]
-        adapter_arm, adapter_sha256 = resolve_math_adapter_arm(
-            adapter_dir=DEFAULT_MATH_LORA_DIR,
-            query_key=f"{cand['name']}::{cand['goal']}",
-        )
+        adapter_arm = str(cand.get("_adapter_arm") or "base")
+        adapter_sha256 = cand.get("_adapter_sha256")
 
         if kind == "THEOREM_PROVED" and l0 and non_triv:
             verified_novel += 1
@@ -677,7 +698,9 @@ def run_math_dream_cycle(
             if sharpener_fn is not None:
                 repaired_raw, sharp_bk = sharpener_fn(cand, str(ce))
             else:
-                repaired_raw, sharp_bk = sharpen_falsified_dream(cand, str(ce), endpoint_offset=idx + 1)
+                repaired_raw, sharp_bk = sharpen_falsified_dream(
+                    cand, str(ce), endpoint_offset=idx + 1, adapter_arm=adapter_arm
+                )
             if sharp_bk and sharp_bk != "none_available":
                 backends_used.add(sharp_bk)
             repaired_list: list[dict[str, Any]] = []

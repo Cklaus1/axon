@@ -68,6 +68,8 @@ DEFAULT_SFT_OUT = Path("/var/lib/axon-forge/trainloop-intake/axon_math_lora_sft_
 DEFAULT_DPO_OUT = Path("/var/lib/axon-forge/trainloop-intake/axon_math_lora_dpo_dataset.jsonl")
 DEFAULT_ADAPTER_DIR = Path("/var/lib/axon-forge/adapters/qwen4-35b-axon-math-lora-v1")
 DEFAULT_CERE_MIRROR = Path("/root/cere/lora/qwen4-35b-axon-math-lora-v1")
+MATH_LORA_NAME = "qwen4-35b-axon-math-lora-v1"
+GPU0_CERED_PORT = 18309
 DEFAULT_RECEIPT = Path("/var/lib/axon-forge/telemetry/AXON_MATH_LORA_TRAINER_RECEIPT.json")
 DEFAULT_NEURAL_TRACE = Path("/var/lib/axon-math/receipts/neural_proposer_trace.jsonl")
 DEFAULT_DREAMER_ROLLOUTS = Path("/var/lib/axon-forge/telemetry/axon_math_dreamer_rollouts.jsonl")
@@ -96,6 +98,37 @@ def query_gpu0_free_mib() -> int | None:
         return int(out.splitlines()[0].strip())
     except Exception:
         return None
+
+
+def hotload_math_lora_on_gpu0(
+    *,
+    port: int = GPU0_CERED_PORT,
+    lora_name: str = MATH_LORA_NAME,
+    lora_path: Path = DEFAULT_CERE_MIRROR,
+    timeout_s: float = 20.0,
+) -> dict[str, Any]:
+    """Hot-load promoted Math LoRA into GPU 0 `cered` (`:18309` ONLY — hard-blocks non-GPU-0 ports)."""
+    if int(port) != GPU0_CERED_PORT:
+        raise ValueError(f"Refusing non-GPU-0 hotload port {port}; only GPU 0 port {GPU0_CERED_PORT} is permitted.")
+    if not (lora_path / "adapter_model.safetensors").is_file():
+        return {"ok": False, "status": "missing_adapter_weights", "lora_path": str(lora_path)}
+    import urllib.error
+    import urllib.request
+
+    url = f"http://127.0.0.1:{GPU0_CERED_PORT}/v1/load_lora_adapter"
+    payload = json.dumps({"lora_name": lora_name, "lora_path": str(lora_path)}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            body = resp.read().decode("utf-8", errors="ignore")
+            return {"ok": 200 <= resp.status < 300, "http_status": resp.status, "lora_name": lora_name, "body": body[:300]}
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return {"ok": False, "status": "hotload_http_error", "lora_name": lora_name, "error": str(exc)[:240]}
 
 
 def _save_json_atomic(path: Path, payload: dict[str, Any]) -> None:
@@ -785,6 +818,12 @@ def run_math_lora_pipeline(
                     and train_metrics["held_out_after"] >= train_metrics["held_out_before"]
                 ):
                     model.export_cered_peft_adapter(adapter_dir, mirror_dir=cere_mirror_dir)
+                    hotload_res = hotload_math_lora_on_gpu0(
+                        port=GPU0_CERED_PORT,
+                        lora_name=MATH_LORA_NAME,
+                        lora_path=cere_mirror_dir,
+                    )
+                    train_metrics["gpu0_hotload"] = hotload_res
                     status = "TRAINED_AND_PROMOTED"
                     promoted = True
                     last_trained_utc = _now_utc()
@@ -1075,6 +1114,7 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--dry-run", action="store_true", help="Build verified SFT+DPO datasets without training")
     ap.add_argument("--train", action="store_true", help="Run GPU-0 QLoRA training if VRAM headroom >= threshold")
+    ap.add_argument("--hotload-only", action="store_true", help="Hot-load existing promoted Math LoRA on GPU 0 :18309")
     ap.add_argument("--low-vram", action="store_true", help="Use rank=4, batch_size=1, max_len=160 (18 GiB headroom)")
     ap.add_argument("--min-free-vram-gb", type=float, default=24.0)
     ap.add_argument("--allow-blackout", action="store_true")
@@ -1083,6 +1123,10 @@ def main() -> int:
     args = ap.parse_args()
     if args.self_test:
         return self_test()
+    if args.hotload_only:
+        res = hotload_math_lora_on_gpu0()
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
     rep = run_math_lora_pipeline(
         train=bool(args.train and not args.dry_run),
         low_vram=bool(args.low_vram),
