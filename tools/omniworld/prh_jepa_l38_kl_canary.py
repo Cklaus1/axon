@@ -24,7 +24,6 @@ import gc
 import hashlib
 import json
 import os
-import random
 import subprocess
 import sys
 import tempfile
@@ -570,6 +569,8 @@ def run_self_test() -> dict[str, Any]:
     assert g_acc["passed"] is False and any("acc_regressed" in r for r in g_acc["reasons"]), g_acc
 
     assert len(GENERAL_ANCHOR_TEXTS) >= 24
+    assert MAX_MEAN_REV_KL == 0.015, f"MAX_MEAN_REV_KL drifted: {MAX_MEAN_REV_KL}"
+    assert MIN_TOK_PER_S_RATIO == 0.95, f"MIN_TOK_PER_S_RATIO drifted: {MIN_TOK_PER_S_RATIO}"
     return {
         "ok": True,
         "schema": f"{SCHEMA}.selftest",
