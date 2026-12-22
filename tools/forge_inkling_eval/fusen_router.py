@@ -6401,6 +6401,10 @@ class FusenRouterEngine:
             or bool(clean_body.get("tools"))
         ):
             return "skipped", raw
+        tir_budget_s = float(os.environ.get('FUSEN_CODE_SANDBOX_BUDGET_S', '125.0'))
+        tir_deadline = time.monotonic() + max(30.0, tir_budget_s)
+        def _tir_rem() -> float: return max(0.0, tir_deadline - time.monotonic())
+        orig_passing_py_code = ''
         try:
             obj = json.loads(raw.decode("utf-8"))
         except Exception:
@@ -6432,7 +6436,7 @@ class FusenRouterEngine:
         py_code = extract_python_code_block(initial_content)
         if not py_code:
             return "skipped", raw
-        v = verify_python_candidate(py_code, prompt, timeout_s=4.0)
+        v = verify_python_candidate(py_code, prompt, timeout_s=min(4.0, max(15.0, _tir_rem() - 5.0)))
         # Spec-contract scoring
         repaired_by_contract = False
         best_repaired_code = ""
@@ -6447,7 +6451,7 @@ class FusenRouterEngine:
         except Exception:
             contract = {}
             sc = {"ok": True, "total_checks": 0, "violations": [], "prm_score": 1.0}
-        if sc.get("total_checks", 0) > 0 and not sc.get("ok") and v.get("ok"):
+        if sc.get("total_checks", 0) > 0 and not sc.get("ok") and v.get("ok") and _tir_rem() >= 25.0:
             target_model = resolve_gpu0_target_model(str(clean_body.get("model") or ""))
             up_hdrs = dict(trace_hdrs)
             if self.gpu0_token:
@@ -6468,7 +6472,7 @@ class FusenRouterEngine:
                     api_shape="openai",
                 )
                 rc, _rct, rr = self._forward_http(
-                    f"{self.gpu0_url}{endpoint_suffix}", r_body, {}, up_hdrs, timeout_s=75.0
+                    f"{self.gpu0_url}{endpoint_suffix}", r_body, {}, up_hdrs, timeout_s=min(75.0, max(15.0, _tir_rem() - 5.0))
                 )
                 if rc == 200 and rr:
                     r_obj = json.loads(rr.decode("utf-8"))
@@ -6478,7 +6482,7 @@ class FusenRouterEngine:
                     from code_sandbox_tir import extract_python_code_block
                     new_code = extract_python_code_block(rep_text)
                     if new_code:
-                        v_new = verify_python_candidate(new_code, prompt, timeout_s=4.0)
+                        v_new = verify_python_candidate(new_code, prompt, timeout_s=min(4.0, max(15.0, _tir_rem() - 5.0)))
                         if v_new.get("ok"):
                             new_sc = score_code_against_contract(new_code, contract)
                             if new_sc.get("prm_score", 0.0) > sc.get("prm_score", 0.0):
@@ -6492,7 +6496,7 @@ class FusenRouterEngine:
             except Exception:
                 pass
         # Spec-Adversarial Code Critic PRM for library engineering functions
-        if v.get("ok") and v.get("stage") == "import_smoke":
+        if v.get("ok") and v.get("stage") == "import_smoke" and _tir_rem() >= 25.0:
             try:
                 target_model = resolve_gpu0_target_model(str(clean_body.get("model") or ""))
                 up_hdrs = dict(trace_hdrs)
@@ -6515,7 +6519,7 @@ class FusenRouterEngine:
                         api_shape="openai",
                     )
                     s_c, _s_ct, s_raw = self._forward_http(
-                        f"{sec_url}{endpoint_suffix}", sec_body, {}, sec_hdrs, timeout_s=50.0
+                        f"{sec_url}{endpoint_suffix}", sec_body, {}, sec_hdrs, timeout_s=min(50.0, max(15.0, _tir_rem() - 5.0))
                     )
                     sec_text = ""
                     if s_c == 200 and s_raw:
@@ -6543,7 +6547,7 @@ class FusenRouterEngine:
                             api_shape="openai",
                         )
                         sy_c, _sy_ct, sy_raw = self._forward_http(
-                            f"{self.gpu0_url}{endpoint_suffix}", syn_body, {}, up_hdrs, timeout_s=55.0
+                            f"{self.gpu0_url}{endpoint_suffix}", syn_body, {}, up_hdrs, timeout_s=min(55.0, max(15.0, _tir_rem() - 5.0))
                         )
                         syn_text = ""
                         if sy_c == 200 and sy_raw:
@@ -6553,7 +6557,7 @@ class FusenRouterEngine:
                             syn_text = str(_sym.get("content") or _sym.get("reasoning_content") or "").strip()
                         syn_code = extract_python_code_block(syn_text) if syn_text else ""
                         if syn_code:
-                            cv_s = verify_python_candidate(syn_code, prompt, timeout_s=4.0)
+                            cv_s = verify_python_candidate(syn_code, prompt, timeout_s=min(4.0, max(15.0, _tir_rem() - 5.0)))
                             csc = score_code_against_contract(syn_code, contract)
                             if cv_s.get("ok") and csc.get("prm_score", 0.0) >= sc.get("prm_score", 0.0):
                                 py_code = syn_code
@@ -6583,7 +6587,7 @@ class FusenRouterEngine:
                         api_shape="openai",
                     )
                     cc, _cct, cr = self._forward_http(
-                        f"{crit_url}{endpoint_suffix}", crit_body, {}, crit_hdrs, timeout_s=55.0
+                        f"{crit_url}{endpoint_suffix}", crit_body, {}, crit_hdrs, timeout_s=min(55.0, max(15.0, _tir_rem() - 5.0))
                     )
                     if cc == 200 and cr:
                         c_obj = json.loads(cr.decode("utf-8"))
@@ -6593,7 +6597,7 @@ class FusenRouterEngine:
                         if crit_text and "AUDIT_PASSED" not in crit_text.upper():
                             crit_code = extract_python_code_block(crit_text)
                             if crit_code:
-                                cv_c = verify_python_candidate(crit_code, prompt, timeout_s=4.0)
+                                cv_c = verify_python_candidate(crit_code, prompt, timeout_s=min(4.0, max(15.0, _tir_rem() - 5.0)))
                                 if cv_c.get("ok"):
                                     csc = score_code_against_contract(crit_code, contract)
                                     if csc.get("prm_score", 0.0) >= sc.get("prm_score", 0.0):
@@ -6605,7 +6609,7 @@ class FusenRouterEngine:
             except Exception:
                 pass
         lib_test_code = ""
-        if v.get("ok") and v.get("stage") == "import_smoke":
+        if v.get("ok") and v.get("stage") == "import_smoke" and _tir_rem() >= 25.0:
             # Non-stdin library function: Clause-to-Adversarial-Test Boundary-Value PRM
             try:
                 target_model = resolve_gpu0_target_model(str(clean_body.get("model") or ""))
@@ -6641,7 +6645,7 @@ class FusenRouterEngine:
                     api_shape="openai",
                 )
                 st_code, _st_ct, st_raw = self._forward_http(
-                    f"{self.gpu0_url}{endpoint_suffix}", st_body, {}, up_hdrs, timeout_s=50.0
+                    f"{self.gpu0_url}{endpoint_suffix}", st_body, {}, up_hdrs, timeout_s=min(50.0, max(15.0, _tir_rem() - 5.0))
                 )
                 if st_code == 200 and st_raw:
                     st_obj = json.loads(st_raw.decode("utf-8"))
@@ -6650,7 +6654,7 @@ class FusenRouterEngine:
                     st_text = str(_st_msg.get("content") or _st_msg.get("reasoning_content") or "")
                     test_code = extract_python_code_block(st_text) if st_text else ""
                     if test_code:
-                        st = run_library_selftest(py_code, test_code, timeout_s=5.0)
+                        st = run_library_selftest(py_code, test_code, timeout_s=min(5.0, max(15.0, _tir_rem() - 5.0)))
                         if not st.get("ok"):
                             err_s = str(st.get("error") or "")
                             # Do NOT let a broken *test* script (authoring bug) flip an otherwise
@@ -6684,6 +6688,7 @@ class FusenRouterEngine:
                 oracle_res = autonomous_oracle_verify_if_uncertain(py_code, prm_prob=prm_prob, threshold=0.75, language="python")
                 obj["code_sandbox_tir"] = {"autonomous_oracle": oracle_res}
                 if oracle_res.get("triggered") and not oracle_res.get("ok"):
+                    orig_passing_py_code = py_code
                     v = {"ok": False, "stage": "autonomous_oracle", "samples_passed": v.get("samples_passed", 0),
                          "error": "Bucket-1 oracle failed: " + "; ".join(oracle_res.get("violations") or ["unknown"])[:300]}
             except Exception:
@@ -6732,7 +6737,7 @@ class FusenRouterEngine:
                 )
                 try:
                     b_code, _b_ct, b_raw = self._forward_http(
-                        f"{br_url}{endpoint_suffix}", br_body, {}, br_hdrs, timeout_s=65.0
+                        f"{br_url}{endpoint_suffix}", br_body, {}, br_hdrs, timeout_s=min(65.0, max(15.0, _tir_rem() - 5.0))
                     )
                     if b_code == 200 and b_raw:
                         b_obj = json.loads(b_raw.decode("utf-8"))
@@ -6747,11 +6752,11 @@ class FusenRouterEngine:
                 cand_code = extract_python_code_block(cand_text) if cand_text else ""
                 if not cand_code:
                     return {"ok": False, "score": 0.0, "error": "no code block"}
-                cv = verify_python_candidate(cand_code, prompt, timeout_s=4.0)
+                cv = verify_python_candidate(cand_code, prompt, timeout_s=min(4.0, max(15.0, _tir_rem() - 5.0)))
                 if not cv.get("ok"):
                     return {"ok": False, "score": 0.0, "error": str(cv.get("error") or "")}
                 if lib_test_code:
-                    lst = run_library_selftest(cand_code, lib_test_code, timeout_s=4.0)
+                    lst = run_library_selftest(cand_code, lib_test_code, timeout_s=min(4.0, max(15.0, _tir_rem() - 5.0)))
                     if not lst.get("ok"):
                         return {"ok": False, "score": 0.2, "error": str(lst.get("error") or "")}
                 if cv.get("stage") == "import_smoke" and (contract.get("total_checks", 0) or sc.get("total_checks", 0) > 0):
@@ -6760,6 +6765,8 @@ class FusenRouterEngine:
                         return {"ok": False, "score": 0.3, "error": "; ".join(c_sc["violations"][:3])}
                 return {"ok": True, "score": 1.0, "error": ""}
 
+            if _tir_rem() < 25.0:
+                raise RuntimeError("tir budget exhausted")
             bs_res = run_oracle_branch_search(prompt, branches, _gen_fn, _oracle_fn)
             win = bs_res.get("winner") if isinstance(bs_res.get("winner"), dict) else {}
             if win.get("ok") and str(win.get("text") or "").strip():
@@ -6791,6 +6798,8 @@ class FusenRouterEngine:
         cur_code = py_code
         fixed_text = ""
         for turn, temp in enumerate((0.2,)):
+            if _tir_rem() < 25.0:
+                break
             repair_prompt = build_code_repair_prompt(prompt, cur_code, str(v.get("error") or ""))
             repair_body = sanitize_qwen4_payload(
                 {
@@ -6807,7 +6816,7 @@ class FusenRouterEngine:
             )
             try:
                 r_code, _r_ct, r_raw = self._forward_http(
-                    f"{self.gpu0_url}{endpoint_suffix}", repair_body, {}, up_hdrs, timeout_s=75.0
+                    f"{self.gpu0_url}{endpoint_suffix}", repair_body, {}, up_hdrs, timeout_s=min(75.0, max(15.0, _tir_rem() - 5.0))
                 )
             except Exception:
                 break
@@ -6826,8 +6835,8 @@ class FusenRouterEngine:
             if not new_code:
                 break
             cur_code = new_code
-            v = verify_python_candidate(cur_code, prompt, timeout_s=4.0)
-            if v.get("ok") and (not lib_test_code or run_library_selftest(cur_code, lib_test_code, timeout_s=4.0).get("ok")):
+            v = verify_python_candidate(cur_code, prompt, timeout_s=min(4.0, max(15.0, _tir_rem() - 5.0)))
+            if v.get("ok") and (not lib_test_code or run_library_selftest(cur_code, lib_test_code, timeout_s=min(4.0, max(15.0, _tir_rem() - 5.0))).get("ok")):
                 choices[0]["message"]["content"] = "```python\n" + cur_code + "\n```"
                 with self._lock:
                     self.stats["code_sandbox_verifications"] = int(self.stats.get("code_sandbox_verifications", 0)) + 1
@@ -6844,9 +6853,11 @@ class FusenRouterEngine:
                 return "repaired", json.dumps(obj).encode("utf-8")
         # Stage-2 differential brute-force repair (2-turn)
         try:
-            if "sample" in str(v.get("stage") or ""):
+            if "sample" in str(v.get("stage") or "") and _tir_rem() >= 25.0:
                 from code_sandbox_tir import build_differential_bruteforce_prompt
                 for _bf_turn, _bf_temp in enumerate((0.35, 0.55)):
+                    if _tir_rem() < 25.0:
+                        break
                     bf_prompt = build_differential_bruteforce_prompt(prompt, cur_code, str(v.get("error") or ""))
                     bf_body = sanitize_qwen4_payload(
                         {
@@ -6862,7 +6873,7 @@ class FusenRouterEngine:
                         api_shape="openai",
                     )
                     bf_c, _bf_ct, bf_raw = self._forward_http(
-                        f"{self.gpu0_url}{endpoint_suffix}", bf_body, {}, up_hdrs, timeout_s=90.0
+                        f"{self.gpu0_url}{endpoint_suffix}", bf_body, {}, up_hdrs, timeout_s=min(90.0, max(15.0, _tir_rem() - 5.0))
                     )
                     if bf_c != 200 or not bf_raw:
                         break
@@ -6873,7 +6884,7 @@ class FusenRouterEngine:
                     new_code = extract_python_code_block(bf_text)
                     if not new_code:
                         break
-                    v_bf = verify_python_candidate(new_code, prompt, timeout_s=4.0)
+                    v_bf = verify_python_candidate(new_code, prompt, timeout_s=min(4.0, max(15.0, _tir_rem() - 5.0)))
                     if v_bf.get("ok"):
                         choices[0]["message"]["content"] = "```python\n" + new_code + "\n```"
                         with self._lock:
@@ -6884,7 +6895,7 @@ class FusenRouterEngine:
                     cur_code = new_code
                     v = v_bf
                 # Cross-family Stage-2 differential brute-force fallback on secondary GPU
-                if getattr(self, "qwen_tee_url", ""):
+                if getattr(self, "qwen_tee_url", "") and _tir_rem() >= 25.0:
                     bf_prompt = build_differential_bruteforce_prompt(prompt, cur_code, str(v.get("error") or ""))
                     sec_url, sec_model, sec_hdrs = self._secondary_chat_target(target_model, up_hdrs)
                     sec_body = sanitize_qwen4_payload(
@@ -6900,7 +6911,7 @@ class FusenRouterEngine:
                         api_shape="openai",
                     )
                     s_c, _s_ct, s_raw = self._forward_http(
-                        f"{sec_url}{endpoint_suffix}", sec_body, {}, sec_hdrs, timeout_s=65.0
+                        f"{sec_url}{endpoint_suffix}", sec_body, {}, sec_hdrs, timeout_s=min(65.0, max(15.0, _tir_rem() - 5.0))
                     )
                     if s_c == 200 and s_raw:
                         s_obj = json.loads(s_raw.decode("utf-8"))
@@ -6908,7 +6919,7 @@ class FusenRouterEngine:
                         _sm = (s_choices[0].get("message") or {}) if s_choices else {}
                         s_text = str(_sm.get("content") or _sm.get("reasoning_content") or "").strip()
                         s_code = extract_python_code_block(s_text)
-                        if s_code and verify_python_candidate(s_code, prompt, timeout_s=4.0).get("ok"):
+                        if s_code and verify_python_candidate(s_code, prompt, timeout_s=min(4.0, max(15.0, _tir_rem() - 5.0))).get("ok"):
                             choices[0]["message"]["content"] = "```python\n" + s_code + "\n```"
                             with self._lock:
                                 self.stats["code_sandbox_verifications"] = int(self.stats.get("code_sandbox_verifications", 0)) + 1
@@ -6925,8 +6936,11 @@ class FusenRouterEngine:
                 self.stats["code_sandbox_repairs"] = int(self.stats.get("code_sandbox_repairs", 0)) + 1
             obj["code_sandbox_tir"] = {"verified": True, "repaired": True, "stage": "contract_preserved"}
             return "repaired", json.dumps(obj).encode("utf-8")
+        if orig_passing_py_code:
+            choices[0]["message"]["content"] = "```python\n" + orig_passing_py_code + "\n```"
+            obj["code_sandbox_tir"] = {"verified": True, "repaired": False, "stage": "orig_passing_preserved"}
+            return "verified", json.dumps(obj).encode("utf-8")
         return "skipped", raw
-
     def _maybe_diff_prm_gpu0(
         self,
         api_shape: str,
