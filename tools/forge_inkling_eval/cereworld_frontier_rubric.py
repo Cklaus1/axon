@@ -237,6 +237,14 @@ def compute_frontier_rubric(
 
     unsaturated_hard_scores: list[float] = []
     graduated_excluded: list[str] = []
+    _benchmarks = frontier_v2.get("benchmarks", {}) if isinstance(frontier_v2, dict) else {}
+    def _bench(name: str) -> float | None:
+        _v = _benchmarks.get(name, {})
+        if isinstance(_v, dict): return _v.get("score_pct")
+        return _v if isinstance(_v, (int, float)) else None
+    _sw: float | None = _bench("swebench_micro")
+    _lcb: float | None = _bench("livecodebench")
+    _bcb: float | None = _bench("bigcodebench_hard")
     if minif2f_test_pct is not None:
         unsaturated_hard_scores.append(minif2f_test_pct)
 
@@ -390,6 +398,9 @@ def compute_frontier_rubric(
             "minif2f_test_pass_pct": minif2f_test_pct,
             "frontier_hf_overall_pct": fhf_pct,
             "frontier_v2_overall_pct": fv2_pct,
+            "swebench_micro_pct": _sw,
+            "bigcodebench_hard_pct": _bcb,
+            "livecodebench_pct": _lcb,
         },
         "axis_3_multiturn_agency": {
             "score": axis_3_score,
@@ -740,6 +751,9 @@ def run_self_test() -> dict[str, Any]:
         # Axis 2 must average ONLY unsaturated (minif2f=50, aime2024=60, livecodebench=40 -> 50.0)
         assert abs(s1["axes"]["axis_2_math_and_reasoning"]["score"] - 50.0) < 0.01, s1["axes"]["axis_2_math_and_reasoning"]
         assert set(s1["axes"]["axis_2_math_and_reasoning"]["graduated_saturated_excluded"]) == {"math500", "bfcl_v3"}
+        assert "swebench_micro_pct" in s1["axes"]["axis_2_math_and_reasoning"]
+        assert "livecodebench_pct" in s1["axes"]["axis_2_math_and_reasoning"]
+        assert "bigcodebench_hard_pct" in s1["axes"]["axis_2_math_and_reasoning"]
         assert s1["axes"]["axis_3_multiturn_agency"]["mean_shannon_entropy"] == 1.2
         assert s1["axes"]["axis_3_multiturn_agency"]["entropy_collapse_tasks"] == 0
         # Axis 7 must use H2H ratio (0.6667)
