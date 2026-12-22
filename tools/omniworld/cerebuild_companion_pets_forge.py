@@ -46,49 +46,62 @@ CANONICAL_WORLDS: tuple[str, ...] = (
 
 WORLD_COMPANION_PETS: dict[str, list[dict[str, Any]]] = {
     "aethergate_frontier": [
-        {"pet_id": "shepherd_hound", "name": "Bram's Shepherd Hound", "species": "dog", "archetype": "quadruped", "scale": 1.05, "rgba": [0.46, 0.34, 0.22, 1.0], "roughness": 0.78, "foley": "bark_warm", "home_zone": "Market Square"},
-        {"pet_id": "alpine_red_fox", "name": "Aqueduct Red Fox", "species": "fox", "archetype": "quadruped", "scale": 0.72, "rgba": [0.76, 0.32, 0.14, 1.0], "roughness": 0.74, "foley": "yip_playful", "home_zone": "Sluice Ridge"},
-        {"pet_id": "guild_courier_pony", "name": "Guild Courier Pony", "species": "equine", "archetype": "quadruped", "scale": 1.48, "rgba": [0.38, 0.25, 0.16, 1.0], "roughness": 0.66, "foley": "whinny_soft", "home_zone": "Aqueduct Gate"},
+        {"pet_id": "shepherd_hound", "name": "Bram's Shepherd Hound", "species": "dog", "archetype": "quadruped", "disposition": "friendly", "aggro_radius_m": 0.0, "telegraph_ms": 0, "pack_role": "companion", "scale": 1.05, "rgba": [0.46, 0.34, 0.22, 1.0], "roughness": 0.78, "foley": "bark_warm", "home_zone": "Market Square"},
+        {"pet_id": "alpine_red_fox", "name": "Aqueduct Red Fox", "species": "fox", "archetype": "quadruped", "disposition": "neutral_wild", "aggro_radius_m": 4.0, "telegraph_ms": 350, "pack_role": "solo", "scale": 0.72, "rgba": [0.76, 0.32, 0.14, 1.0], "roughness": 0.74, "foley": "yip_playful", "home_zone": "Sluice Ridge"},
+        {"pet_id": "guild_courier_pony", "name": "Guild Courier Pony", "species": "equine", "archetype": "quadruped", "disposition": "friendly", "aggro_radius_m": 0.0, "telegraph_ms": 0, "pack_role": "mount", "scale": 1.48, "rgba": [0.38, 0.25, 0.16, 1.0], "roughness": 0.66, "foley": "whinny_soft", "home_zone": "Aqueduct Gate"},
+        {"pet_id": "toll_court_guard_hound", "name": "Toll Court Guard Hound", "species": "guard_dog", "archetype": "quadruped", "disposition": "territorial_guard", "aggro_radius_m": 9.5, "telegraph_ms": 550, "pack_role": "alpha", "scale": 1.16, "rgba": [0.26, 0.22, 0.19, 1.0], "roughness": 0.72, "foley": "growl_guard", "home_zone": "Clause Nine Toll Gate"},
     ],
     "neon_harbor": [
-        {"pet_id": "cyber_alley_cat", "name": "Neon-Collared Alley Cat", "species": "cat", "archetype": "quadruped", "scale": 0.56, "rgba": [0.16, 0.20, 0.26, 1.0], "roughness": 0.62, "foley": "purr_chirp", "home_zone": "Rain Market"},
-        {"pet_id": "street_pit_hound", "name": "Dockland Street Hound", "species": "dog", "archetype": "quadruped", "scale": 0.96, "rgba": [0.34, 0.32, 0.35, 1.0], "roughness": 0.72, "foley": "bark_deep", "home_zone": "Harbor Pier"},
+        {"pet_id": "cyber_alley_cat", "name": "Neon-Collared Alley Cat", "species": "cat", "archetype": "quadruped", "disposition": "neutral_wild", "aggro_radius_m": 3.0, "telegraph_ms": 280, "pack_role": "solo", "scale": 0.56, "rgba": [0.16, 0.20, 0.26, 1.0], "roughness": 0.62, "foley": "purr_chirp", "home_zone": "Rain Market"},
+        {"pet_id": "street_pit_hound", "name": "Dockland Street Hound", "species": "dog", "archetype": "quadruped", "disposition": "friendly", "aggro_radius_m": 0.0, "telegraph_ms": 0, "pack_role": "companion", "scale": 0.96, "rgba": [0.34, 0.32, 0.35, 1.0], "roughness": 0.72, "foley": "bark_deep", "home_zone": "Harbor Pier"},
+        {"pet_id": "syndicate_guard_hound", "name": "Helix-Grid Cyber Guard Hound", "species": "guard_dog", "archetype": "quadruped", "disposition": "territorial_guard", "aggro_radius_m": 11.0, "telegraph_ms": 480, "pack_role": "flanker", "scale": 1.14, "rgba": [0.14, 0.18, 0.24, 1.0], "roughness": 0.42, "foley": "growl_cyber", "home_zone": "Substation-4 Perimeter"},
     ],
     "sunken_catacombs": [
-        {"pet_id": "crypt_amber_viper", "name": "Brazier Amber Viper", "species": "snake", "archetype": "serpentine", "scale": 1.00, "rgba": [0.62, 0.42, 0.16, 1.0], "roughness": 0.38, "foley": "hiss_resonant", "home_zone": "Twin Brazier Gate"},
-        {"pet_id": "cavern_relic_hound", "name": "Warden Lantern Hound", "species": "dog", "archetype": "quadruped", "scale": 1.02, "rgba": [0.24, 0.22, 0.26, 1.0], "roughness": 0.76, "foley": "bark_echo", "home_zone": "Upper Nave"},
+        {"pet_id": "crypt_amber_viper", "name": "Brazier Amber Viper", "species": "snake", "archetype": "serpentine", "disposition": "territorial_guard", "aggro_radius_m": 7.5, "telegraph_ms": 420, "pack_role": "ambusher", "scale": 1.00, "rgba": [0.62, 0.42, 0.16, 1.0], "roughness": 0.38, "foley": "hiss_resonant", "home_zone": "Twin Brazier Gate"},
+        {"pet_id": "cavern_relic_hound", "name": "Warden Lantern Hound", "species": "dog", "archetype": "quadruped", "disposition": "friendly", "aggro_radius_m": 0.0, "telegraph_ms": 0, "pack_role": "companion", "scale": 1.02, "rgba": [0.24, 0.22, 0.26, 1.0], "roughness": 0.76, "foley": "bark_echo", "home_zone": "Upper Nave"},
+        {"pet_id": "plague_rat_swarm", "name": "Ossuary Plague Rat Swarm", "species": "rat_swarm", "archetype": "swarm", "disposition": "hostile_monster", "aggro_radius_m": 12.0, "telegraph_ms": 380, "pack_role": "swarm", "scale": 0.85, "rgba": [0.28, 0.22, 0.20, 1.0], "roughness": 0.82, "foley": "chitter_swarm", "home_zone": "Flooded Ossuary Canals"},
     ],
     "founders_campus": [
-        {"pet_id": "campus_golden_retriever", "name": "Cohort-06 Golden Retriever", "species": "dog", "archetype": "quadruped", "scale": 1.04, "rgba": [0.82, 0.64, 0.32, 1.0], "roughness": 0.75, "foley": "bark_friendly", "home_zone": "Founders Quad"},
-        {"pet_id": "studio_corgi", "name": "Glass Lab Corgi", "species": "dog", "archetype": "quadruped", "scale": 0.68, "rgba": [0.80, 0.52, 0.24, 1.0], "roughness": 0.74, "foley": "yip_happy", "home_zone": "Waterfront Glass Lab"},
+        {"pet_id": "campus_golden_retriever", "name": "Cohort-06 Golden Retriever", "species": "dog", "archetype": "quadruped", "disposition": "friendly", "aggro_radius_m": 0.0, "telegraph_ms": 0, "pack_role": "companion", "scale": 1.04, "rgba": [0.82, 0.64, 0.32, 1.0], "roughness": 0.75, "foley": "bark_friendly", "home_zone": "Founders Quad"},
+        {"pet_id": "studio_corgi", "name": "Glass Lab Corgi", "species": "dog", "archetype": "quadruped", "disposition": "friendly", "aggro_radius_m": 0.0, "telegraph_ms": 0, "pack_role": "companion", "scale": 0.68, "rgba": [0.80, 0.52, 0.24, 1.0], "roughness": 0.74, "foley": "yip_happy", "home_zone": "Waterfront Glass Lab"},
     ],
     "sunset_speedway": [
-        {"pet_id": "paddock_crew_beagle", "name": "Pit-Wall Crew Beagle", "species": "dog", "archetype": "quadruped", "scale": 0.78, "rgba": [0.64, 0.44, 0.26, 1.0], "roughness": 0.72, "foley": "bark_peppy", "home_zone": "Solaris Paddock"},
-        {"pet_id": "coastal_sea_lion", "name": "Pacific Cove Sea Lion", "species": "marine", "archetype": "pinniped", "scale": 1.18, "rgba": [0.34, 0.30, 0.28, 1.0], "roughness": 0.32, "foley": "bark_marine", "home_zone": "Lighthouse Ridge Cove"},
+        {"pet_id": "paddock_crew_beagle", "name": "Pit-Wall Crew Beagle", "species": "dog", "archetype": "quadruped", "disposition": "friendly", "aggro_radius_m": 0.0, "telegraph_ms": 0, "pack_role": "companion", "scale": 0.78, "rgba": [0.64, 0.44, 0.26, 1.0], "roughness": 0.72, "foley": "bark_peppy", "home_zone": "Solaris Paddock"},
+        {"pet_id": "coastal_sea_lion", "name": "Pacific Cove Sea Lion", "species": "marine", "archetype": "pinniped", "disposition": "neutral_wild", "aggro_radius_m": 5.0, "telegraph_ms": 400, "pack_role": "solo", "scale": 1.18, "rgba": [0.34, 0.30, 0.28, 1.0], "roughness": 0.32, "foley": "bark_marine", "home_zone": "Lighthouse Ridge Cove"},
     ],
     "zen_sanctuary": [
-        {"pet_id": "shrine_shiba_inu", "name": "Mistpeak Shrine Shiba Inu", "species": "dog", "archetype": "quadruped", "scale": 0.80, "rgba": [0.78, 0.50, 0.24, 1.0], "roughness": 0.74, "foley": "bark_calm", "home_zone": "Grand Pagoda Plaza"},
-        {"pet_id": "sacred_nara_deer", "name": "Cedar Trail Sacred Deer", "species": "deer", "archetype": "quadruped", "scale": 1.32, "rgba": [0.62, 0.44, 0.28, 1.0], "roughness": 0.72, "foley": "bleat_gentle", "home_zone": "Bamboo Grove Trail"},
-        {"pet_id": "temple_calico_cat", "name": "Koto Pavilion Temple Cat", "species": "cat", "archetype": "quadruped", "scale": 0.54, "rgba": [0.86, 0.74, 0.56, 1.0], "roughness": 0.70, "foley": "purr_soft", "home_zone": "Tea Pavilion"},
+        {"pet_id": "shrine_shiba_inu", "name": "Mistpeak Shrine Shiba Inu", "species": "dog", "archetype": "quadruped", "disposition": "friendly", "aggro_radius_m": 0.0, "telegraph_ms": 0, "pack_role": "companion", "scale": 0.80, "rgba": [0.78, 0.50, 0.24, 1.0], "roughness": 0.74, "foley": "bark_calm", "home_zone": "Grand Pagoda Plaza"},
+        {"pet_id": "sacred_nara_deer", "name": "Cedar Trail Sacred Deer", "species": "deer", "archetype": "quadruped", "disposition": "neutral_wild", "aggro_radius_m": 4.5, "telegraph_ms": 350, "pack_role": "herd", "scale": 1.32, "rgba": [0.62, 0.44, 0.28, 1.0], "roughness": 0.72, "foley": "bleat_gentle", "home_zone": "Bamboo Grove Trail"},
+        {"pet_id": "temple_calico_cat", "name": "Koto Pavilion Temple Cat", "species": "cat", "archetype": "quadruped", "disposition": "friendly", "aggro_radius_m": 0.0, "telegraph_ms": 0, "pack_role": "companion", "scale": 0.54, "rgba": [0.86, 0.74, 0.56, 1.0], "roughness": 0.70, "foley": "purr_soft", "home_zone": "Tea Pavilion"},
     ],
     "taste_arena": [
-        {"pet_id": "courtyard_market_hound", "name": "Spice Quay Courtyard Hound", "species": "dog", "archetype": "quadruped", "scale": 0.94, "rgba": [0.68, 0.50, 0.32, 1.0], "roughness": 0.76, "foley": "bark_cheerful", "home_zone": "West Spice Quay"},
-        {"pet_id": "mediterranean_tabby_cat", "name": "Sun-Terrace Tabby Cat", "species": "cat", "archetype": "quadruped", "scale": 0.55, "rgba": [0.62, 0.46, 0.34, 1.0], "roughness": 0.68, "foley": "purr_warm", "home_zone": "Spice Alley"},
+        {"pet_id": "courtyard_market_hound", "name": "Spice Quay Courtyard Hound", "species": "dog", "archetype": "quadruped", "disposition": "friendly", "aggro_radius_m": 0.0, "telegraph_ms": 0, "pack_role": "companion", "scale": 0.94, "rgba": [0.68, 0.50, 0.32, 1.0], "roughness": 0.76, "foley": "bark_cheerful", "home_zone": "West Spice Quay"},
+        {"pet_id": "mediterranean_tabby_cat", "name": "Sun-Terrace Tabby Cat", "species": "cat", "archetype": "quadruped", "disposition": "neutral_wild", "aggro_radius_m": 3.0, "telegraph_ms": 300, "pack_role": "solo", "scale": 0.55, "rgba": [0.62, 0.46, 0.34, 1.0], "roughness": 0.68, "foley": "purr_warm", "home_zone": "Spice Alley"},
     ],
     "chat_sandbox": [
-        {"pet_id": "fireside_calico_cat", "name": "Hearthside Calico Salon Cat", "species": "cat", "archetype": "quadruped", "scale": 0.55, "rgba": [0.88, 0.76, 0.58, 1.0], "roughness": 0.72, "foley": "purr_hearth", "home_zone": "Fireside Hearth"},
-        {"pet_id": "teahouse_shiba_inu", "name": "Lantern Courtyard Shiba Inu", "species": "dog", "archetype": "quadruped", "scale": 0.80, "rgba": [0.80, 0.54, 0.26, 1.0], "roughness": 0.74, "foley": "bark_gentle", "home_zone": "Lantern Courtyard"},
+        {"pet_id": "fireside_calico_cat", "name": "Hearthside Calico Salon Cat", "species": "cat", "archetype": "quadruped", "disposition": "friendly", "aggro_radius_m": 0.0, "telegraph_ms": 0, "pack_role": "companion", "scale": 0.55, "rgba": [0.88, 0.76, 0.58, 1.0], "roughness": 0.72, "foley": "purr_hearth", "home_zone": "Fireside Hearth"},
+        {"pet_id": "teahouse_shiba_inu", "name": "Lantern Courtyard Shiba Inu", "species": "dog", "archetype": "quadruped", "disposition": "friendly", "aggro_radius_m": 0.0, "telegraph_ms": 0, "pack_role": "companion", "scale": 0.80, "rgba": [0.80, 0.54, 0.26, 1.0], "roughness": 0.74, "foley": "bark_gentle", "home_zone": "Lantern Courtyard"},
     ],
 }
 
+VALID_DISPOSITIONS: tuple[str, ...] = ("friendly", "neutral_wild", "territorial_guard", "hostile_monster")
+
 VALID_ACTIONS: dict[str, dict[str, Any]] = {
-    "follow": {"state": "following", "bond_delta": 3, "anim_suffix": "follow", "mood": "eager"},
-    "sit": {"state": "sitting", "bond_delta": 2, "anim_suffix": "idle", "mood": "attentive"},
-    "pet": {"state": "happy", "bond_delta": 8, "anim_suffix": "idle", "mood": "affectionate"},
-    "play": {"state": "playing", "bond_delta": 6, "anim_suffix": "follow", "mood": "playful"},
-    "sleep": {"state": "sleeping", "bond_delta": 2, "anim_suffix": "idle", "mood": "peaceful"},
-    "vocalize": {"state": "vocalizing", "bond_delta": 4, "anim_suffix": "idle", "mood": "expressive"},
-    "alert": {"state": "alert", "bond_delta": 1, "anim_suffix": "idle", "mood": "watchful"},
+    "follow": {"state": "following", "bond_delta": 3, "anim_suffix": "follow", "mood": "eager", "combat": False},
+    "sit": {"state": "sitting", "bond_delta": 2, "anim_suffix": "idle", "mood": "attentive", "combat": False},
+    "pet": {"state": "happy", "bond_delta": 8, "anim_suffix": "idle", "mood": "affectionate", "combat": False},
+    "play": {"state": "playing", "bond_delta": 6, "anim_suffix": "follow", "mood": "playful", "combat": False},
+    "sleep": {"state": "sleeping", "bond_delta": 2, "anim_suffix": "idle", "mood": "peaceful", "combat": False},
+    "vocalize": {"state": "vocalizing", "bond_delta": 4, "anim_suffix": "idle", "mood": "expressive", "combat": False},
+    "alert": {"state": "alert", "bond_delta": 1, "anim_suffix": "idle", "mood": "watchful", "combat": False},
+    # Guard & hostile beast behaviors (AI Perception + CereCore EQS flanking + telegraphed combat)
+    "warn": {"state": "warning_telegraph", "bond_delta": -2, "anim_suffix": "idle", "mood": "territorial", "combat": True},
+    "stalk": {"state": "stalking", "bond_delta": -3, "anim_suffix": "follow", "mood": "predatory", "combat": True},
+    "pack_flank": {"state": "flanking_eqs", "bond_delta": -5, "anim_suffix": "follow", "mood": "aggressive", "combat": True},
+    "lunge": {"state": "lunging_bite", "bond_delta": -8, "anim_suffix": "follow", "mood": "hostile", "combat": True},
+    "venom_spit": {"state": "spitting_venom", "bond_delta": -8, "anim_suffix": "idle", "mood": "hostile", "combat": True},
+    "flee": {"state": "fleeing", "bond_delta": 0, "anim_suffix": "follow", "mood": "startled", "combat": False},
+    "pacify": {"state": "pacified", "bond_delta": 15, "anim_suffix": "idle", "mood": "calmed", "combat": False},
 }
 
 
@@ -142,6 +155,13 @@ def _build_pet_geometry(archetype: str, scale: float) -> tuple[np.ndarray, np.nd
             r = (0.075 - 0.045 * t) * s
             parts.append(_box_mesh(x, r * 0.6, z, r * 2.0, r * 1.2, 0.18 * s))
         parts.append(_box_mesh(0.0, 0.09 * s, -0.78 * s, 0.17 * s, 0.10 * s, 0.20 * s))
+    elif archetype == "swarm":
+        # 5-rat articulated cluster with pointed snouts & trailing tails
+        offsets = [(-0.34, 0.18), (0.0, 0.0), (0.36, 0.14), (-0.22, -0.32), (0.28, -0.28)]
+        for ox, oz in offsets:
+            parts.append(_box_mesh(ox * s, 0.09 * s, oz * s, 0.14 * s, 0.11 * s, 0.26 * s))
+            parts.append(_box_mesh(ox * s, 0.10 * s, (oz + 0.16) * s, 0.09 * s, 0.08 * s, 0.11 * s))
+            parts.append(_box_mesh(ox * s, 0.06 * s, (oz - 0.22) * s, 0.03 * s, 0.03 * s, 0.24 * s))
     elif archetype == "pinniped":
         # Sea lion curved torso + raised neck/head + front/rear flippers
         parts.append(_box_mesh(0.0, 0.24 * s, 0.0, 0.44 * s, 0.36 * s, 0.96 * s))
@@ -426,6 +446,8 @@ class CompanionPetController:
             con.commit()
 
         anim_lbl = ("idle_coil" if spec["archetype"] == "serpentine" else "idle_sit") if rule["anim_suffix"] == "idle" else ("follow_slither" if spec["archetype"] == "serpentine" else "follow_trot")
+        base_disp = spec.get("disposition", "friendly")
+        eff_disp = "friendly" if (base_disp in ("neutral_wild", "territorial_guard") and (act == "pacify" or new_bond >= 50)) else base_disp
         return {
             "schema": SCHEMA,
             "ok": True,
@@ -434,6 +456,12 @@ class CompanionPetController:
             "pet_id": pid,
             "name": spec["name"],
             "species": spec["species"],
+            "disposition": eff_disp,
+            "base_disposition": base_disp,
+            "aggro_radius_m": spec.get("aggro_radius_m", 0.0),
+            "telegraph_ms": spec.get("telegraph_ms", 0),
+            "pack_role": spec.get("pack_role", "companion"),
+            "combat_action": bool(rule.get("combat", False)),
             "action": act,
             "state": rule["state"],
             "mood": rule["mood"],
@@ -476,12 +504,14 @@ def run_self_test() -> dict[str, Any]:
                     bvh_ok += 1
 
         ctrl = CompanionPetController(db_path=tdir / "pets.sqlite3")
-        r1 = ctrl.interact("sunken_catacombs", "alice", "crypt_amber_viper", "pet")
-        r2 = ctrl.interact("sunken_catacombs", "alice", "crypt_amber_viper", "follow")
+        r1 = ctrl.interact("sunken_catacombs", "alice", "crypt_amber_viper", "warn")
+        r2 = ctrl.interact("sunken_catacombs", "alice", "crypt_amber_viper", "pacify")
+        r3 = ctrl.interact("sunken_catacombs", "alice", "plague_rat_swarm", "pack_flank")
         r_bob = ctrl.get_world_pets("sunken_catacombs", "bob")
         bob_viper = next(p for p in r_bob["pets"] if p["pet_id"] == "crypt_amber_viper")
-        assert r1["ok"] is True and r1["bond_affection"] == 33 and r1["foley_cue"] == "hiss_resonant"
-        assert r2["ok"] is True and r2["bond_affection"] == 36 and r2["state"] == "following"
+        assert r1["ok"] is True and r1["combat_action"] is True and r1["disposition"] == "territorial_guard" and r1["foley_cue"] == "hiss_resonant"
+        assert r2["ok"] is True and r2["disposition"] == "friendly" and r2["bond_affection"] == 38
+        assert r3["ok"] is True and r3["disposition"] == "hostile_monster" and r3["pack_role"] == "swarm" and r3["state"] == "flanking_eqs"
         assert bob_viper["bond_affection"] == 25, "per-player pet bond isolation violated!"
     return {
         "ok": True,

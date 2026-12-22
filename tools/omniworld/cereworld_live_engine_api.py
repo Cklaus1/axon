@@ -132,6 +132,11 @@ def handle_engine_status() -> tuple[int, dict[str, Any]]:
                 "GET /v1/cereworld/axongfx/hlod_manifest",
                 "POST /v1/cereworld/sensory/render",
                 "GET /v1/cereworld/sensory/cosmos_status",
+                "GET /v1/cereworld/sensory/v5_status",
+                "POST /v1/cereworld/sensory/portrait_control",
+                "POST /v1/cereworld/sensory/lora_swap",
+                "GET /v1/cereworld/pets/manifest",
+                "POST /v1/cereworld/pets/interact",
                 "GET /v1/cereworld/recipe_bench",
                 "GET /v1/cereworld/recipe_bench/scaffold",
                 "GET /v1/cereworld/cerebuild/manifest",
@@ -940,12 +945,76 @@ def handle_recipe_bench(query: dict[str, Any], media_dir: Path | None = None) ->
 
 
 def handle_recipe_bench_scaffold(query: dict[str, Any]) -> tuple[int, dict[str, Any]]:
-    """Generate a Day-1 29-dimension blockbuster starter recipe blueprint for any new world."""
+    """Generate a Day-1 30-dimension blockbuster starter recipe blueprint for any new world."""
     import cerebuild_world_recipe_bench as recipe_bench  # type: ignore[import-not-found]
     wid = _safe_id(query.get("world_id"), "new_blockbuster_world")
     genre = _safe_id(query.get("genre"), "open_world_rpg")
     scaf = recipe_bench.scaffold_world_recipe(wid, genre=genre)
     return 200, {"ok": True, **scaf}
+
+
+def handle_sensory_v5_status() -> tuple[int, dict[str, Any]]:
+    """Return live Sensory Engine v5 6-pillar readiness, Blackwell GPU 0 student checkpoint & RSI queue status."""
+    import cereworld_sensory_v5_suite as sv5  # type: ignore[import-not-found]
+    return 200, sv5.get_sensory_v5_status()
+
+
+def handle_sensory_portrait_control(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Synthesize live emotional talking portrait control (ARKit-52 visemes + skin physiology + Cosmos keypoint/4K)."""
+    import cereworld_sensory_v5_suite as sv5  # type: ignore[import-not-found]
+    wid = _safe_id(body.get("world_id"), "neon_harbor")
+    npc_id = _safe_id(body.get("npc_id"), "fig_korrath")
+    emotion = _safe_id(body.get("emotion"), "neutral")
+    viseme = _safe_id(body.get("viseme"), "aa")
+    try:
+        intensity = float(body.get("emotion_intensity", 0.8))
+        rms = float(body.get("audio_rms", 0.55))
+        dist_m = float(body.get("closeup_distance_m", 1.4))
+    except (TypeError, ValueError):
+        return 400, {"ok": False, "error": "invalid_portrait_params"}
+    res = sv5.EmotionalTalkingPortraitController().synthesize_portrait_control(
+        world_id=wid, npc_id=npc_id, emotion=emotion, emotion_intensity=intensity,
+        viseme=viseme, audio_rms=rms, closeup_distance_m=dist_m,
+        upscale_4k=bool(body.get("upscale_4k", True)),
+    )
+    return 200, {"ok": True, **res}
+
+
+_SENSORY_LORA_BANK: Any = None
+
+
+def handle_sensory_lora_swap(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Hot-swap active 32 MB rank-16 Style-Lens & seasonal LoRA adapter in <2ms."""
+    global _SENSORY_LORA_BANK
+    import cereworld_sensory_v5_suite as sv5  # type: ignore[import-not-found]
+    if _SENSORY_LORA_BANK is None:
+        _SENSORY_LORA_BANK = sv5.StyleLensLoRABank()
+    lens = _safe_id(body.get("lens_id") or body.get("style_lens"), "") or None
+    season = _safe_id(body.get("season_mood") or body.get("season"), "") or None
+    res = _SENSORY_LORA_BANK.hot_swap(lens_id=lens, season_mood=season)
+    res.pop("channel_delta", None)
+    return 200, res
+
+
+def handle_pets_manifest(query: dict[str, Any], *, db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
+    """Return interactive companion pets & guard/monster beasts for a world and player."""
+    import cerebuild_companion_pets_forge as pets_mod  # type: ignore[import-not-found]
+    wid = _safe_id(query.get("world_id"), "aethergate_frontier")
+    player_id = _safe_id(query.get("player_id"), "guest")
+    ctrl = pets_mod.CompanionPetController(db_path=db_path or pets_mod.DEFAULT_PETS_DB)
+    return 200, ctrl.get_world_pets(wid, player_id=player_id)
+
+
+def handle_pets_interact(body: dict[str, Any], *, db_path: Path | None = None) -> tuple[int, dict[str, Any]]:
+    """Execute a live pet/guard/beast interaction (follow, sit, pet, play, sleep, vocalize, warn, stalk, pack_flank, lunge, pacify)."""
+    import cerebuild_companion_pets_forge as pets_mod  # type: ignore[import-not-found]
+    wid = _safe_id(body.get("world_id"), "aethergate_frontier")
+    player_id = _safe_id(body.get("player_id"), "guest")
+    pet_id = _safe_id(body.get("pet_id"), "")
+    action = _safe_id(body.get("action"), "pet")
+    ctrl = pets_mod.CompanionPetController(db_path=db_path or pets_mod.DEFAULT_PETS_DB)
+    res = ctrl.interact(wid, player_id, pet_id, action)
+    return (200 if res.get("ok") else 400), res
 
 
 def handle_cerebuild_forge(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -1209,9 +1278,20 @@ def run_self_test() -> dict[str, Any]:
         fi_code, fi_pay = handle_factory_inventory()
         assert fi_code == 200 and fi_pay["ok"] is True, fi_pay
         rb_code, rb_pay = handle_recipe_bench({"world_id": "aethergate_frontier"})
-        assert rb_code == 200 and rb_pay["ok"] is True and rb_pay["dimension_count"] == 29 and rb_pay["passed"] is True, rb_pay
+        assert rb_code == 200 and rb_pay["ok"] is True and rb_pay["dimension_count"] == 30 and rb_pay["passed"] is True, rb_pay
         sc_code, sc_pay = handle_recipe_bench_scaffold({"world_id": "nova_citadel", "genre": "cyberpunk_noir"})
-        assert sc_code == 200 and sc_pay["ok"] is True and sc_pay["dimension_count"] == 29 and sc_pay["world_id"] == "nova_citadel", sc_pay
+        assert sc_code == 200 and sc_pay["ok"] is True and sc_pay["dimension_count"] == 30 and sc_pay["world_id"] == "nova_citadel", sc_pay
+        v5_code, v5_pay = handle_sensory_v5_status()
+        assert v5_code == 200 and v5_pay["ok"] is True and "joy" in v5_pay["portrait_emotions"], v5_pay
+        pc_code, pc_pay = handle_sensory_portrait_control({"world_id": "neon_harbor", "npc_id": "fig_korrath", "emotion": "anger", "viseme": "aa", "audio_rms": 0.8})
+        assert pc_code == 200 and pc_pay["ok"] is True and pc_pay["speaking"] is True and pc_pay["cosmos_controls"]["keypoint_enabled"] is True, pc_pay
+        ls_code, ls_pay = handle_sensory_lora_swap({"lens_id": "rain_neon_anamorphic", "season_mood": "lantern_night"})
+        assert ls_code == 200 and ls_pay["ok"] is True and ls_pay["under_2ms_sla"] is True, ls_pay
+        p_db = tdir / "pets.sqlite3"
+        pm_code, pm_pay = handle_pets_manifest({"world_id": "sunken_catacombs", "player_id": "alice"}, db_path=p_db)
+        assert pm_code == 200 and pm_pay["ok"] is True and pm_pay["pet_count"] >= 3, pm_pay
+        pi_code, pi_pay = handle_pets_interact({"world_id": "sunken_catacombs", "player_id": "alice", "pet_id": "plague_rat_swarm", "action": "pack_flank"}, db_path=p_db)
+        assert pi_code == 200 and pi_pay["ok"] is True and pi_pay["disposition"] == "hostile_monster", pi_pay
 
         # Test Audio manifest + strict traversal guard on clip endpoint
         am_code, am_pay = handle_audio_manifest("neon_harbor")

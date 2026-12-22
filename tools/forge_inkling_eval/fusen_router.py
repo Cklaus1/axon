@@ -11261,6 +11261,25 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"sensory/cosmos_status: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/sensory/v5_status" or self.path.startswith("/v1/cereworld/sensory/v5_status?"):
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_sensory_v5_status  # type: ignore[import-not-found]
+                    _code, _pay = handle_sensory_v5_status()
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"sensory/v5_status: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/pets/manifest" or self.path.startswith("/v1/cereworld/pets/manifest?"):
+                try:
+                    _split = urllib.parse.urlsplit(self.path)
+                    _qs = urllib.parse.parse_qs(_split.query)
+                    _q = {k: (v[0] if isinstance(v, list) and v else "") for k, v in _qs.items()}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_pets_manifest  # type: ignore[import-not-found]
+                    _code, _pay = handle_pets_manifest(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"pets/manifest: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/cereworld/recipe_bench" or self.path.startswith("/v1/cereworld/recipe_bench?"):
                 try:
                     _split = urllib.parse.urlsplit(self.path)
@@ -14795,6 +14814,9 @@ def make_handler(engine: FusenRouterEngine):
                 "/v1/cereworld/axongfx/stream_session",
                 "/v1/cereworld/axongfx/webrtc_offer",
                 "/v1/cereworld/sensory/render",
+                "/v1/cereworld/sensory/portrait_control",
+                "/v1/cereworld/sensory/lora_swap",
+                "/v1/cereworld/pets/interact",
                 "/v1/cereworld/cerebuild/forge",
                 "/v1/cereworld/core/tick",
                 "/v1/cereworld/core/hot_reload",
@@ -14831,6 +14853,9 @@ def make_handler(engine: FusenRouterEngine):
                         handle_core_hot_reload,
                         handle_core_scars,
                         handle_core_tick,
+                        handle_pets_interact,
+                        handle_sensory_lora_swap,
+                        handle_sensory_portrait_control,
                         handle_sensory_render,
                         handle_studio_export,
                         handle_studio_fork,
@@ -14849,6 +14874,12 @@ def make_handler(engine: FusenRouterEngine):
                         _code, _pay = handle_axongfx_webrtc_offer(data)
                     elif _route == "/v1/cereworld/sensory/render":
                         _code, _pay = handle_sensory_render(data)
+                    elif _route == "/v1/cereworld/sensory/portrait_control":
+                        _code, _pay = handle_sensory_portrait_control(data)
+                    elif _route == "/v1/cereworld/sensory/lora_swap":
+                        _code, _pay = handle_sensory_lora_swap(data)
+                    elif _route == "/v1/cereworld/pets/interact":
+                        _code, _pay = handle_pets_interact(data)
                     elif _route == "/v1/cereworld/cerebuild/forge":
                         _code, _pay = handle_cerebuild_forge(data)
                     elif _route == "/v1/cereworld/core/tick":

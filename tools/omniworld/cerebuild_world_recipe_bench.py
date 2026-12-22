@@ -60,6 +60,7 @@ ART_DIRECTOR_VAULT_DIRS = (
     "npc_costume_variants",
     "skyboxes_dynamic_clouds",
     "world_signature_hero_props",
+    "companion_pets",
 )
 
 BLOCKBUSTER_DIMENSIONS_SPEC: list[dict[str, Any]] = [
@@ -95,6 +96,7 @@ BLOCKBUSTER_DIMENSIONS_SPEC: list[dict[str, Any]] = [
     {"id": 27, "group": "art_director", "key": "npc_costume_variants", "dir": "npc_costume_variants", "formats": [".glb"], "min_count": 3, "budget": "3 seasonal/weather NPC costume variants (winter, rain, night festival)"},
     {"id": 28, "group": "art_director", "key": "skyboxes_dynamic_clouds", "dir": "skyboxes_dynamic_clouds", "formats": [".png", ".json"], "min_count": 3, "budget": "Layered cloud deck + festival sky props PNGs + sky manifest JSON"},
     {"id": 29, "group": "art_director", "key": "world_signature_hero_props", "dir": "world_signature_hero_props", "formats": [".glb"], "min_count": 3, "budget": ">=3 bespoke world-signature hero centerpiece props"},
+    {"id": 30, "group": "art_director", "key": "companion_pets", "dir": "companion_pets", "formats": [".glb", ".bvh", ".json"], "min_count": 2, "budget": ">=2 articulated companion pets/guard beasts GLBs + >=4 BVH clips + behavior manifest"},
 ]
 
 
@@ -422,6 +424,17 @@ def check_world(world_id: str, media_dir: Path) -> dict[str, Any]:
         _frac(sig_props, 3), {"found": sig_props, "required": 3},
         _missing_count("world_signature_hero_props/<wid>_*.glb", sig_props, 3))
 
+    # 30. Companion pets & interactive animals/guard beasts >= 2 GLB + >= 4 BVH + >= 1 JSON
+    pet_glb = len(_world_files(media_dir, world_id, "companion_pets", ".glb"))
+    pet_bvh = len(_world_files(media_dir, world_id, "companion_pets", ".bvh"))
+    pet_json = len([p for p in _world_files(media_dir, world_id, "companion_pets", ".json") if _valid_json(p)])
+    add("companion_pets", "art_director", "Interactive companion pets & guard beasts >= 2 GLB + >= 4 BVH + manifest",
+        (_frac(pet_glb, 2) + _frac(pet_bvh, 4) + _frac(pet_json, 1)) / 3,
+        {"glb": pet_glb, "bvh": pet_bvh, "manifest_json": pet_json, "required_glb": 2, "required_bvh": 4, "required_json": 1},
+        _missing_count("companion_pets/<wid>_*.glb", pet_glb, 2)
+        + _missing_count("companion_pets/<wid>_*.bvh", pet_bvh, 4)
+        + _missing_count("companion_pets/<wid>_*.json", pet_json, 1))
+
     score = round(100.0 * sum(d["fraction"] for d in dims) / len(dims), 2)
     group_scores: dict[str, float] = {}
     for g in ("core", "studio", "art_director"):
@@ -618,6 +631,11 @@ def _build_passing_world(base: Path, wid: str) -> None:
     _touch(base, f"skyboxes_dynamic_clouds/{wid}_sky_manifest.json", b'{"clouds":true}')
     for i in range(3):
         _touch(base, f"world_signature_hero_props/{wid}_sig_{i}.glb")
+    for i in range(2):
+        _touch(base, f"companion_pets/{wid}_pet_{i}.glb")
+        _touch(base, f"companion_pets/{wid}_pet_{i}_idle.bvh", b"HIERARCHY\n")
+        _touch(base, f"companion_pets/{wid}_pet_{i}_follow.bvh", b"HIERARCHY\n")
+    _touch(base, f"companion_pets/{wid}_pets_manifest.json", b'{"pets":[]}')
 
 
 def self_test() -> int:
@@ -630,20 +648,20 @@ def self_test() -> int:
         bad = check_world("bad_world", media)
         assert good["score"] == 100.0, f"passing world scored {good['score']}: {good['missing']}"
         assert not good["missing"], good["missing"]
-        assert good["dimension_count"] == 29, good["dimension_count"]
+        assert good["dimension_count"] == 30, good["dimension_count"]
         assert bad["score"] < 50.0, f"incomplete world scored {bad['score']}"
         assert bad["missing"], "incomplete world must list missing assets"
-        assert len(bad["dimensions"]) == 29, len(bad["dimensions"])
+        assert len(bad["dimensions"]) == 30, len(bad["dimensions"])
         scaf = scaffold_world_recipe("nova_citadel", genre="cyberpunk_noir")
         assert scaf["schema"] == SCAFFOLD_SCHEMA
-        assert scaf["dimension_count"] == 29 and len(scaf["dimensions"]) == 29
+        assert scaf["dimension_count"] == 30 and len(scaf["dimensions"]) == 30
         assert scaf["sensory_v5_defaults"]["interactive_backend"] == "cosmos_transfer_25_2b"
         assert scaf["sensory_v5_defaults"]["cinematic_4k_backend"] == "cosmos_transfer_1_7b"
         print(json.dumps({
             "ok": True,
             "schema": SCHEMA,
             "wrong_acc": 0,
-            "dimensions": 29,
+            "dimensions": 30,
             "good_world_score": good["score"],
             "bad_world_score": bad["score"],
             "bad_world_missing": len(bad["missing"]),
