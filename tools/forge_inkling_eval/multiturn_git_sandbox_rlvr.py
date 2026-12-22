@@ -58,7 +58,7 @@ def validate_rollout_url(url: str) -> None:
             raise ValueError(f"HARD BLOCK: refusing rollout against forbidden endpoint {url!r}")
 
 
-def build_sandbox_tasks(seed: int | None = None) -> list[dict[str, Any]]:
+def _build_tier1_sandbox_tasks(seed: int | None = None) -> list[dict[str, Any]]:
     """Build parameterized multi-file Python git-sandbox bugfix tasks with visible + hidden tests."""
     s = int(seed if seed is not None else int(time.time()) // 3600)
     rng = random.Random(s)
@@ -255,6 +255,367 @@ def build_sandbox_tasks(seed: int | None = None) -> list[dict[str, Any]]:
         },
     ]
 
+
+
+def build_tier2_hard_sandbox_tasks(seed: int | None = None) -> list[dict[str, Any]]:
+    rng = random.Random(seed if seed is not None else 20260214)
+    n = rng.randint(4, 6)
+    port = rng.choice([3000, 8080, 8443, 9000])
+    base = rng.randint(2, 4)
+    rate = rng.randint(5, 20)
+    tasks: list[dict[str, Any]] = []
+
+    # Task 1: DAG topo
+    graph_ops = '''
+def build_adjacency(nodes, edges):
+    adj = {n: [] for n in nodes}
+    for u, v in edges:
+        adj.setdefault(u, []).append(v)
+        adj.setdefault(v, [])
+    return adj
+
+def critical_path_ms(durations, edges):
+    nodes = set(durations) | {x for e in edges for x in e}
+    adj = build_adjacency(nodes, edges)
+    indeg = {n: 0 for n in nodes}
+    for u, v in edges:
+        indeg[v] = indeg.get(v, 0) + 1
+    import heapq
+    heap = [n for n, d in indeg.items() if d == 0]
+    heapq.heapify(heap)
+    dist = {n: durations.get(n, 0) for n in nodes}
+    seen = 0
+    while heap:
+        u = heapq.heappop(heap); seen += 1
+        for v in adj.get(u, []):
+            if dist.get(v, 0) < dist[u] + durations.get(v, 0):
+                dist[v] = dist[u] + durations.get(v, 0)
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                heapq.heappush(heap, v)
+    if seen != len(nodes):
+        raise ValueError("cycle")
+    return max(dist.values()) if dist else 0
+'''
+    scheduler_buggy = '''
+from collections import deque
+from graph_ops import build_adjacency
+
+def topological_sort(nodes, edges):
+    adj = build_adjacency(nodes, edges)
+    indeg = {n: 0 for n in nodes}
+    for u, v in edges:
+        indeg[v] = indeg.get(v, 0) + 1
+    q = deque([n for n, d in indeg.items() if d == 0])
+    order = []
+    while q:
+        u = q.popleft(); order.append(u)
+        for v in adj.get(u, []):
+            indeg[v] -= 1
+            if indeg[v] == 0:
+                q.append(v)
+    return order
+'''
+    test_sched = '''
+import unittest
+from scheduler import topological_sort
+from graph_ops import critical_path_ms
+
+class TestScheduler(unittest.TestCase):
+    def test_lex_order(self):
+        self.assertEqual(topological_sort(["c", "a", "b"], []), ["a", "b", "c"])
+        self.assertEqual(topological_sort(["b", "a", "c"], [("a", "c")]), ["a", "b", "c"])
+    def test_cycle_raises(self):
+        with self.assertRaises(ValueError):
+            topological_sort(["a", "b"], [("a", "b"), ("b", "a")])
+    def test_critical_path(self):
+        self.assertEqual(critical_path_ms({"a": 3, "b": 2, "c": 4}, [("a", "c"), ("b", "c")]), 7)
+
+if __name__ == "__main__":
+    unittest.main()
+'''
+    hidden1 = f'''
+from scheduler import topological_sort
+from graph_ops import critical_path_ms
+assert topological_sort(["d", "b", "a", "c"], [("a", "b"), ("a", "c"), ("b", "d"), ("c", "d")]) == ["a", "b", "c", "d"], "diamond lex order"
+assert critical_path_ms({{"a": 1, "b": {n}, "c": 2, "d": 3}}, [("a", "b"), ("a", "c"), ("b", "d"), ("c", "d")]) == 1 + {n} + 3
+try:
+    topological_sort(["x", "y", "z"], [("x", "y"), ("y", "z"), ("z", "x")])
+    raise AssertionError("3-node cycle should raise ValueError")
+except ValueError:
+    pass
+print("hidden ok")
+'''
+    tasks.append({"task_id": f"git-sandbox-t2-dag-topo-k{n}", "domain": "coding", "tier": "tier2",
+        "prompt": "Fix scheduler.py: topological_sort must use a min-heap (heapq) for lexicographical tie-breaking and raise ValueError('cycle') on cycles. graph_ops.critical_path_ms must stay correct. Run: python3 -m unittest test_scheduler.py",
+        "files": {"graph_ops.py": graph_ops, "scheduler.py": scheduler_buggy, "test_scheduler.py": test_sched},
+        "visible_test_file": "test_scheduler.py", "hidden_test_code": hidden1})
+
+    # Task 2: URL validator
+    validators_buggy = '''
+from urllib.parse import urlparse
+
+class URLValidator:
+    def is_valid(self, url):
+        try:
+            p = urlparse(url)
+        except Exception:
+            return False
+        if p.scheme not in ("http", "https"):
+            return False
+        if not p.hostname:
+            return False
+        try:
+            _ = p.port
+        except ValueError:
+            return False
+        return True
+'''
+    router = '''
+from validators import URLValidator
+
+def route(url):
+    if not URLValidator().is_valid(url):
+        return None
+    from urllib.parse import urlparse
+    return urlparse(url).path or "/"
+'''
+    test_router = '''
+import unittest
+from validators import URLValidator
+from router import route
+
+class TestRouter(unittest.TestCase):
+    def test_valid(self):
+        self.assertTrue(URLValidator().is_valid("https://example.com:443/path"))
+        self.assertEqual(route("https://example.com:443/path"), "/path")
+    def test_port_bounds(self):
+        self.assertFalse(URLValidator().is_valid("http://example.com:0/"))
+        self.assertFalse(URLValidator().is_valid("http://example.com:65536/"))
+        self.assertTrue(URLValidator().is_valid("http://example.com:65535/"))
+    def test_unescaped_at(self):
+        self.assertFalse(URLValidator().is_valid("http://user:pass@extra@example.com/"))
+        self.assertFalse(URLValidator().is_valid("http://user:pass:extra@example.com/"))
+        self.assertTrue(URLValidator().is_valid("http://user:pass@example.com/"))
+
+if __name__ == "__main__":
+    unittest.main()
+'''
+    hidden2 = f'''
+from validators import URLValidator
+from router import route
+v = URLValidator()
+assert v.is_valid("http://example.com:{port}/x")
+assert not v.is_valid("http://example.com:0/")
+assert not v.is_valid("http://example.com:99999/")
+assert not v.is_valid("http://a@b@example.com/")
+assert not v.is_valid("http://u:p:q@example.com/")
+assert not v.is_valid("ftp://example.com/")
+assert route("http://example.com:{port}/ok") == "/ok"
+assert route("http://example.com:0/") is None
+print("hidden ok")
+'''
+    tasks.append({"task_id": f"git-sandbox-t2-url-validator-p{port}", "domain": "coding", "tier": "tier2",
+        "prompt": "Fix validators.py: URLValidator must reject ports outside 1..65535, reject unescaped '@' (more than one '@' in netloc) and extra ':' in userinfo. Keep http/https only. Run: python3 -m unittest test_router.py",
+        "files": {"validators.py": validators_buggy, "router.py": router, "test_router.py": test_router},
+        "visible_test_file": "test_router.py", "hidden_test_code": hidden2})
+
+    # Task 3: expression precedence
+    lexer = '''
+class Token:
+    def __init__(self, kind, value):
+        self.kind = kind; self.value = value
+    def __repr__(self):
+        return f"Token({self.kind!r}, {self.value!r})"
+
+def tokenize(text):
+    toks = []; i = 0
+    while i < len(text):
+        c = text[i]
+        if c.isspace():
+            i += 1
+        elif c.isdigit():
+            j = i
+            while j < len(text) and text[j].isdigit():
+                j += 1
+            toks.append(Token("NUM", int(text[i:j]))); i = j
+        elif text.startswith("**", i):
+            toks.append(Token("OP", "**")); i += 2
+        elif text.startswith("//", i):
+            toks.append(Token("OP", "//")); i += 2
+        elif c in "+-*/()":
+            toks.append(Token("OP", c)); i += 1
+        else:
+            raise ValueError(f"bad char {c!r}")
+    toks.append(Token("EOF", None))
+    return toks
+'''
+    parser_buggy = '''
+from lexer import tokenize
+
+class Parser:
+    def __init__(self, text):
+        self.toks = tokenize(text); self.pos = 0
+    def peek(self):
+        return self.toks[self.pos]
+    def next(self):
+        t = self.toks[self.pos]; self.pos += 1; return t
+    def expect(self, val):
+        t = self.next()
+        if t.value != val:
+            raise ValueError(f"expected {val!r} got {t.value!r}")
+    def parse(self):
+        v = self.parse_expr()
+        if self.peek().kind != "EOF":
+            raise ValueError("trailing tokens")
+        return v
+    def parse_expr(self):
+        v = self.parse_term()
+        while self.peek().kind == "OP" and self.peek().value in ("+", "-"):
+            op = self.next().value
+            r = self.parse_term()
+            v = v + r if op == "+" else v - r
+        return v
+    def parse_term(self):
+        v = self.parse_unary()
+        while self.peek().kind == "OP" and self.peek().value in ("*", "//"):
+            op = self.next().value
+            r = self.parse_unary()
+            v = v * r if op == "*" else v // r
+        return v
+    def parse_unary(self):
+        if self.peek().kind == "OP" and self.peek().value == "-":
+            self.next(); return -self.parse_unary()
+        return self.parse_power()
+    def parse_power(self):
+        v = self.parse_primary()
+        while self.peek().kind == "OP" and self.peek().value == "**":
+            self.next(); v = v ** self.parse_primary()
+        return v
+    def parse_primary(self):
+        t = self.next()
+        if t.kind == "NUM":
+            return t.value
+        if t.value == "(":
+            v = self.parse_expr(); self.expect(")"); return v
+        raise ValueError(f"unexpected {t!r}")
+
+def evaluate(text):
+    return Parser(text).parse()
+'''
+    test_eval = '''
+import unittest
+from parser import evaluate
+
+class TestEval(unittest.TestCase):
+    def test_precedence(self):
+        self.assertEqual(evaluate("1 + 2 * 3"), 7)
+        self.assertEqual(evaluate("(1 + 2) * 3"), 9)
+        self.assertEqual(evaluate("7 // 2"), 3)
+    def test_power_right_assoc(self):
+        self.assertEqual(evaluate("2 ** 3 ** 2"), 512)
+    def test_unary_vs_power(self):
+        self.assertEqual(evaluate("-2 ** 2"), -4)
+        self.assertEqual(evaluate("(-2) ** 2"), 4)
+
+if __name__ == "__main__":
+    unittest.main()
+'''
+    hidden3 = f'''
+from parser import evaluate
+assert evaluate("2 ** 3 ** 2") == 512
+assert evaluate("-2 ** 2") == -4
+assert evaluate("(-2) ** 2") == 4
+assert evaluate("{base} ** 2 ** 2") == {base} ** 4
+assert evaluate("2 * 3 ** 2") == 18
+assert evaluate("- -3") == 3
+print("hidden ok")
+'''
+    tasks.append({"task_id": f"git-sandbox-t2-expr-precedence-b{base}", "domain": "coding", "tier": "tier2",
+        "prompt": "Fix parser.py: ** must be right-associative and unary minus must bind looser than ** (Python precedence: -2**2 == -4, 2**3**2 == 512). Run: python3 -m unittest test_eval.py",
+        "files": {"lexer.py": lexer, "parser.py": parser_buggy, "test_eval.py": test_eval},
+        "visible_test_file": "test_eval.py", "hidden_test_code": hidden3})
+
+    # Task 4: token bucket
+    bucket_buggy = '''
+class TokenBucket:
+    def __init__(self, capacity, refill_rate):
+        self.capacity = float(capacity)
+        self.refill_rate = float(refill_rate)
+        self.tokens = float(capacity)
+        self.last_ts = None
+    def _refill(self, now):
+        if self.last_ts is None:
+            self.last_ts = now; return
+        dt = now - self.last_ts
+        self.last_ts = now
+        self.tokens += dt * self.refill_rate
+    def try_consume(self, now, amount=1.0):
+        self._refill(now)
+        if self.tokens >= amount:
+            self.tokens -= amount; return True
+        return False
+'''
+    gateway_buggy = '''
+from bucket import TokenBucket
+
+class Gateway:
+    def __init__(self, capacity, refill_rate):
+        self._bucket = TokenBucket(capacity, refill_rate)
+    def allow(self, tenant, now, amount=1.0):
+        return self._bucket.try_consume(now, amount)
+'''
+    test_gateway = '''
+import unittest
+from gateway import Gateway
+
+class TestGateway(unittest.TestCase):
+    def test_tenant_isolation(self):
+        g = Gateway(2, 1.0)
+        self.assertTrue(g.allow("a", 0.0)); self.assertTrue(g.allow("a", 0.0))
+        self.assertFalse(g.allow("a", 0.0))
+        self.assertTrue(g.allow("b", 0.0))
+    def test_burst_cap(self):
+        g = Gateway(2, 1.0)
+        self.assertTrue(g.allow("a", 0.0)); self.assertTrue(g.allow("a", 0.0))
+        self.assertTrue(g.allow("a", 100.0)); self.assertTrue(g.allow("a", 100.0))
+        self.assertFalse(g.allow("a", 100.0))
+    def test_backward_clock(self):
+        g = Gateway(1, 1.0)
+        self.assertTrue(g.allow("a", 10.0))
+        self.assertFalse(g.allow("a", 5.0))
+
+if __name__ == "__main__":
+    unittest.main()
+'''
+    hidden4 = f'''
+from gateway import Gateway
+g = Gateway({rate}, 1.0)
+for _ in range({rate}):
+    assert g.allow("t1", 0.0)
+assert not g.allow("t1", 0.0)
+assert g.allow("t2", 0.0)
+for _ in range({rate}):
+    assert g.allow("t1", 100.0)
+assert not g.allow("t1", 100.0)
+assert not g.allow("t1", 50.0)
+print("hidden ok")
+'''
+    tasks.append({"task_id": f"git-sandbox-t2-token-bucket-r{rate}", "domain": "coding", "tier": "tier2",
+        "prompt": "Fix bucket.py and gateway.py: per-tenant buckets (no shared global), cap tokens at capacity, guard backward clock with dt = max(0.0, now - last_ts). Run: python3 -m unittest test_gateway.py",
+        "files": {"bucket.py": bucket_buggy, "gateway.py": gateway_buggy, "test_gateway.py": test_gateway},
+        "visible_test_file": "test_gateway.py", "hidden_test_code": hidden4})
+    return tasks
+
+
+def build_sandbox_tasks(seed: int | None = None, *, tier: str = "tier1") -> list[dict[str, Any]]:
+    if tier == "tier2":
+        return build_tier2_hard_sandbox_tasks(seed=seed)
+    if tier == "all":
+        return build_tier2_hard_sandbox_tasks(seed=seed) + _build_tier1_sandbox_tasks(seed=seed)
+    if tier != "tier1":
+        raise ValueError(f"unknown tier {tier!r}")
+    return _build_tier1_sandbox_tasks(seed=seed)
 
 def _safe_sandbox_path(repo_dir: Path, rel_path: str) -> Path:
     root = repo_dir.resolve()
@@ -717,9 +1078,9 @@ def run_live_cycle(
     out_jsonl: Path = DEFAULT_OUT_JSONL,
     receipt_out: Path = DEFAULT_RECEIPT,
     chat_fn: Callable[[list[dict[str, str]], int, int], str] | None = None,
-) -> dict[str, Any]:
+    tier: str = "tier1",) -> dict[str, Any]:
     t0 = time.monotonic()
-    tasks = build_sandbox_tasks(seed=seed)[: max(1, int(max_tasks))]
+    tasks = build_sandbox_tasks(seed=seed, tier=tier)[: max(1, int(max_tasks))]
     emitted_pairs: list[dict[str, Any]] = []
     group_summaries: list[dict[str, Any]] = []
     total_rollouts = 0
@@ -787,6 +1148,7 @@ def run_live_cycle(
     receipt = {
         "ok": True,
         "schema": SCHEMA,
+        "tier": tier,
         "generated_utc": _utc_now(),
         "student_url": url,
         "student_model": model,
@@ -810,6 +1172,7 @@ def run_live_cycle(
     tmp = receipt_out.with_suffix(receipt_out.suffix + f".tmp.{os.getpid()}")
     tmp.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     os.replace(tmp, receipt_out)
+
     return receipt
 
 
@@ -885,6 +1248,20 @@ def run_self_test() -> dict[str, Any]:
     _d=compute_rollout_diversity_metrics([{"git_diff":"a","passed":True,"wrong_accepted":False},{"git_diff":"b","passed":False,"wrong_accepted":False}])
     assert _d["entropy_collapse"] is False, _d
     assert str(compute_rollout_diversity_metrics([{"git_diff":"x","passed":True,"wrong_accepted":False}]*2)["shannon_entropy"]) != "-0.0"
+    # Tier-2: all 4 tasks instantiate and FAIL initial visible tests
+    t2_tasks = build_tier2_hard_sandbox_tasks(seed=42)
+    assert len(t2_tasks) == 4, f"expected 4 tier2 tasks, got {len(t2_tasks)}"
+    for _t in t2_tasks:
+        assert _t.get("tier") == "tier2" and _t.get("domain") == "coding"
+        assert len(_t["files"]) == 3 and _t["visible_test_file"] in _t["files"]
+        with tempfile.TemporaryDirectory() as _td:
+            _repo = Path(_td) / "repo"; _repo.mkdir()
+            _init_git_sandbox(_repo, _t["files"])
+            _vis, _hid, _err = _verify_sandbox_final(_repo, _t["visible_test_file"], _t["hidden_test_code"])
+            assert not _vis, f"tier2 task {_t['task_id']} trivially passes visible tests"
+    assert build_sandbox_tasks(seed=42, tier="tier2") == t2_tasks or len(build_sandbox_tasks(seed=42, tier="tier2")) == 4
+    assert len(build_sandbox_tasks(seed=42, tier="all")) == 8
+    assert len(build_sandbox_tasks(seed=42)) == 4
     return {
         "ok": True,
         "schema": f"{SCHEMA}.selftest",
@@ -905,6 +1282,7 @@ def main() -> int:
     ap.add_argument("--group-size", type=int, default=4)
     ap.add_argument("--max-turns", type=int, default=4)
     ap.add_argument("--max-tasks", type=int, default=4)
+    ap.add_argument("--tier", choices=["tier1", "tier2", "all"], default="tier1")
     ap.add_argument("--seed", type=int, default=None)
     args = ap.parse_args()
     if args.self_test:
@@ -918,7 +1296,7 @@ def main() -> int:
             group_size=args.group_size,
             max_turns=args.max_turns,
             max_tasks=args.max_tasks,
-            seed=args.seed,
+            seed=args.seed, tier=args.tier,
         )
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
