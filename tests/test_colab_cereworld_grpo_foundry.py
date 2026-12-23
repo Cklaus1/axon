@@ -205,11 +205,74 @@ class TestColabCereworldGrpoFoundry(unittest.TestCase):
             self.assertIn("attn_implementation=\"sdpa\"", src)
             self.assertIn("HF_HUB_ENABLE_HF_TRANSFER", src)
             self.assertIn("labels = [-100] * n_p + ids[n_p:]", src)
+            self.assertIn("<think></think>", src)
             self.assertIn("make_cosine_sched", src)
             self.assertIn("normalize_lora_key", src)
             self.assertIn("load_lora_weights", src)
             self.assertIn("resumed", src)
             self.assertIn("INIT_ADAPTER", src)
+
+    def test_bundle_fix3_length_filter_raw_diff_filter_and_multiturn_upsample(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sft_p = root / "sft.jsonl"
+            mt_p = root / "mt.jsonl"
+            dpo_p = root / "dpo.jsonl"
+            anchor_p = root / "anchor.jsonl"
+
+            foundry.write_jsonl(
+                sft_p,
+                [
+                    {"prompt": "p1", "response": "def f(): return 1", "source": "micode_local_win"},
+                    {"prompt": "p2", "response": "def g(): return 2", "source": "micode_local_win"},
+                    {"prompt": "p3", "response": "def h(): return 3", "source": "micode_local_win"},
+                    {"prompt": "p4", "response": "def k(): return 4", "source": "micode_local_win"},
+                    {"prompt": "p_big", "response": "x" * 9000, "source": "neon_escalation"},
+                    {"prompt": "p_diff", "response": "diff --git a/x.py b/x.py\n+1", "source": "neon_escalation"},
+                ],
+            )
+            foundry.write_jsonl(
+                mt_p,
+                [{"prompt": "mt1", "chosen": "ok_mt", "rejected": "bad_mt", "source": "multiturn_git_sandbox_grpo"}],
+            )
+            foundry.write_jsonl(
+                dpo_p,
+                [
+                    {"prompt": "d1", "chosen": "c1", "rejected": "r1", "source": "micode_first_escalation"},
+                    {"prompt": "d2", "chosen": "c2", "rejected": "r2", "source": "micode_first_escalation"},
+                    {"prompt": "d3", "chosen": "c3", "rejected": "r3", "source": "micode_first_escalation"},
+                    {"prompt": "d_diff", "chosen": "diff --git a/y b/y\n+2", "rejected": "bad", "source": "micode_first_escalation"},
+                ],
+            )
+            foundry.write_jsonl(anchor_p, [{"prompt": "a1", "response": "ar1"}])
+
+            out_dir = root / "out"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = foundry.cmd_bundle(
+                    argparse.Namespace(
+                        out_dir=str(out_dir),
+                        sft_jsonl=str(sft_p),
+                        dpo_jsonl=str(dpo_p),
+                        multiturn_jsonl=str(mt_p),
+                        toolcall_jsonl="",
+                        anchor_jsonl=str(anchor_p),
+                        max_sft=100,
+                        max_dpo=100,
+                        min_anchor_ratio=0.25,
+                        max_prompt_chars=6000,
+                        max_response_chars=8000,
+                        skip_raw_diffs=True,
+                        min_multiturn_ratio=0.40,
+                    )
+                )
+            self.assertEqual(rc, 0)
+            summary = json.loads(buf.getvalue())
+            self.assertEqual(summary["skipped_oversized_count"], 1)
+            self.assertEqual(summary["skipped_raw_diff_count"], 2)
+            self.assertGreaterEqual(summary["multiturn_ratio_sft"], 0.40)
+            self.assertGreaterEqual(summary["multiturn_ratio_dpo"], 0.40)
+            self.assertGreaterEqual(summary["anchor_ratio"], 0.25)
 
     def test_import_verify_pass_tarball_and_install(self) -> None:
         with tempfile.TemporaryDirectory() as td:

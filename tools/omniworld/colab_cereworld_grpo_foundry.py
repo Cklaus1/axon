@@ -72,6 +72,13 @@ DEFAULT_DPO_JSONL = "/var/lib/axon-forge/trainloop-intake/micode_coding_dpo.json
 DEFAULT_MULTITURN_JSONL = "/var/lib/axon-forge/trainloop-intake/multiturn_git_sandbox_grpo.jsonl"
 DEFAULT_TOOLCALL_JSONL = "/var/lib/axon-forge/trainloop-intake/multiturn_toolcall_trajectories.jsonl"
 DEFAULT_ANCHOR_JSONL = "/var/lib/axon-forge/trainloop-intake/anchor_replay_buffer.jsonl"
+MULTITURN_SOURCES: frozenset[str] = frozenset({
+    "multiturn_git_sandbox_grpo",
+    "multiturn_toolcall_trajectories",
+    "adversarial_repo_selfplay_rlvr",
+    "adversarial_repo_selfplay_rlvr_rust",
+    "adversarial_repo_selfplay_rlvr_cpp",
+})
 
 
 def sha256_file(path: Path | str) -> str:
@@ -161,6 +168,28 @@ def write_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
+def _is_raw_diff(text: str) -> bool:
+    return text.lstrip().startswith("diff --git ") or "\ndiff --git " in text
+
+
+def _upsample_multiturn(rows: list[dict[str, Any]], min_ratio: float) -> list[dict[str, Any]]:
+    if not rows or min_ratio <= 0.0 or min_ratio >= 1.0:
+        return rows
+    mt = [r for r in rows if r.get("source") in MULTITURN_SOURCES]
+    non_mt = len(rows) - len(mt)
+    if not mt or non_mt <= 0:
+        return rows
+    needed_mt = int(math.ceil(non_mt * min_ratio / (1.0 - min_ratio)))
+    out = list(rows)
+    cur_mt = len(mt)
+    idx = 0
+    while cur_mt < needed_mt:
+        out.append(dict(mt[idx % len(mt)], multiturn_repeat=idx // len(mt) + 1))
+        cur_mt += 1
+        idx += 1
+    return out
+
+
 def cmd_bundle(args: argparse.Namespace) -> int:
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -172,6 +201,13 @@ def cmd_bundle(args: argparse.Namespace) -> int:
     raw_anchor, b5 = read_jsonl(args.anchor_jsonl)
     blocked = b1 + b2 + b3 + b4 + b5
 
+    max_prompt_chars = int(getattr(args, "max_prompt_chars", 0) or 0)
+    max_response_chars = int(getattr(args, "max_response_chars", 0) or 0)
+    skip_raw_diffs = bool(getattr(args, "skip_raw_diffs", False))
+    min_multiturn_ratio = float(getattr(args, "min_multiturn_ratio", 0.0) or 0.0)
+    skipped_oversized = 0
+    skipped_raw_diff = 0
+
     sft_rows: list[dict[str, Any]] = []
     for src_rows, label in (
         (raw_mt, "multiturn_git_sandbox_grpo"),
@@ -180,9 +216,19 @@ def cmd_bundle(args: argparse.Namespace) -> int:
     ):
         for r in src_rows:
             norm = _normalize_sft_row(r, label)
-            if norm is not None:
-                sft_rows.append(norm)
+            if norm is None:
+                continue
+            if skip_raw_diffs and _is_raw_diff(norm["response"]):
+                skipped_raw_diff += 1
+                continue
+            if (max_prompt_chars > 0 and len(norm["prompt"]) > max_prompt_chars) or (
+                max_response_chars > 0 and len(norm["response"]) > max_response_chars
+            ):
+                skipped_oversized += 1
+                continue
+            sft_rows.append(norm)
     sft_rows = dedup_rows(sft_rows, ("prompt", "response"))[: int(args.max_sft)]
+    sft_rows = _upsample_multiturn(sft_rows, min_multiturn_ratio)
 
     dpo_rows: list[dict[str, Any]] = []
     for src_rows, label in (
@@ -192,9 +238,21 @@ def cmd_bundle(args: argparse.Namespace) -> int:
     ):
         for r in src_rows:
             norm = _normalize_dpo_row(r, label)
-            if norm is not None:
-                dpo_rows.append(norm)
+            if norm is None:
+                continue
+            if skip_raw_diffs and (_is_raw_diff(norm["chosen"]) or _is_raw_diff(norm["rejected"])):
+                skipped_raw_diff += 1
+                continue
+            if (
+                (max_prompt_chars > 0 and len(norm["prompt"]) > max_prompt_chars)
+                or (max_response_chars > 0 and len(norm["chosen"]) > max_response_chars)
+                or (max_response_chars > 0 and len(norm["rejected"]) > max_response_chars)
+            ):
+                skipped_oversized += 1
+                continue
+            dpo_rows.append(norm)
     dpo_rows = dedup_rows(dpo_rows, ("prompt", "chosen", "rejected"))[: int(args.max_dpo)]
+    dpo_rows = _upsample_multiturn(dpo_rows, min_multiturn_ratio)
 
     anchor_rows: list[dict[str, Any]] = []
     for r in raw_anchor:
@@ -221,6 +279,16 @@ def cmd_bundle(args: argparse.Namespace) -> int:
 
     denom = len(sft_rows) + len(anchor_rows)
     anchor_ratio = round(len(anchor_rows) / denom, 6) if denom > 0 else 0.0
+    mt_sft_ratio = (
+        round(sum(1 for r in sft_rows if r.get("source") in MULTITURN_SOURCES) / len(sft_rows), 6)
+        if sft_rows
+        else 0.0
+    )
+    mt_dpo_ratio = (
+        round(sum(1 for r in dpo_rows if r.get("source") in MULTITURN_SOURCES) / len(dpo_rows), 6)
+        if dpo_rows
+        else 0.0
+    )
 
     manifest: dict[str, Any] = {
         "schema": SCHEMA,
@@ -229,8 +297,16 @@ def cmd_bundle(args: argparse.Namespace) -> int:
         "dpo_count": len(dpo_rows),
         "anchor_count": len(anchor_rows),
         "blocked_holdout_count": blocked,
+        "skipped_oversized_count": skipped_oversized,
+        "skipped_raw_diff_count": skipped_raw_diff,
+        "multiturn_ratio_sft": mt_sft_ratio,
+        "multiturn_ratio_dpo": mt_dpo_ratio,
         "anchor_ratio": anchor_ratio,
         "min_anchor_ratio": min_anchor_ratio,
+        "min_multiturn_ratio": min_multiturn_ratio,
+        "max_prompt_chars": max_prompt_chars,
+        "max_response_chars": max_response_chars,
+        "skip_raw_diffs": skip_raw_diffs,
         "max_sft": int(args.max_sft),
         "max_dpo": int(args.max_dpo),
         "files": {
@@ -261,6 +337,10 @@ def cmd_bundle(args: argparse.Namespace) -> int:
         "dpo_count": len(dpo_rows),
         "anchor_count": len(anchor_rows),
         "blocked_holdout_count": blocked,
+        "skipped_oversized_count": skipped_oversized,
+        "skipped_raw_diff_count": skipped_raw_diff,
+        "multiturn_ratio_sft": mt_sft_ratio,
+        "multiturn_ratio_dpo": mt_dpo_ratio,
         "anchor_ratio": anchor_ratio,
     }
     print(json.dumps(summary, indent=2))
@@ -1250,10 +1330,10 @@ def make_cosine_sched(opt, total_steps: int, warmup_frac: float = 0.05, min_fact
 
 def format_chat(prompt_text: str, response_text: str | None = None) -> str:
     if response_text is None:
-        return f"<|im_start|>user\\n{{prompt_text}}<|im_end|>\\n<|im_start|>assistant\\n"
+        return f"<|im_start|>user\\n{{prompt_text}}<|im_end|>\\n<|im_start|>assistant\\n<think></think>"
     return (
         f"<|im_start|>user\\n{{prompt_text}}<|im_end|>\\n"
-        f"<|im_start|>assistant\\n{{response_text}}<|im_end|>"
+        f"<|im_start|>assistant\\n<think></think>{{response_text}}<|im_end|>"
     )
 
 sft_rows = load_rows(DATA_DIR / "sft.jsonl")
@@ -1593,6 +1673,10 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--max-sft", type=int, default=4000)
     pb.add_argument("--max-dpo", type=int, default=2500)
     pb.add_argument("--min-anchor-ratio", type=float, default=0.15)
+    pb.add_argument("--max-prompt-chars", type=int, default=6000)
+    pb.add_argument("--max-response-chars", type=int, default=8000)
+    pb.add_argument("--skip-raw-diffs", action="store_true")
+    pb.add_argument("--min-multiturn-ratio", type=float, default=0.40)
 
     pg = sub.add_parser("generate-notebook", help="Generate turnkey Google Colab RTX PRO 6000 .ipynb")
     pg.add_argument("--out-ipynb", default="colab/cereworld_35b_rtx_pro_6000_grpo_foundry.ipynb")
