@@ -78,6 +78,7 @@ pub mod shell;
 pub mod shield;
 pub mod shield_capture;
 pub mod shield_dpi;
+pub mod shield_feeds_egress;
 pub mod shield_live;
 pub mod shield_stateful;
 pub mod ship_ready;
