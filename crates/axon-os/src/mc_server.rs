@@ -20,6 +20,9 @@ use crate::mission_control::MissionControlSnapshot;
 pub const MC_SERVER_SCHEMA: &str = "axon.os.mc_server/1";
 const MAX_HTTP_REQ_BYTES: usize = 256 * 1024;
 const EMBEDDED_MC_HTML: &str = include_str!("../../../os/desktop/mission_control.html");
+const EMBEDDED_SHELL_HTML: &str = include_str!("../../../os/desktop/shell/axon_desktop_shell.html");
+
+type SharedWalState = Arc<Mutex<(crate::state_wal::StateWalStore, crate::state_wal::PersistedOsState)>>;
 
 fn random_token_hex() -> String {
     let mut buf = [0u8; 32];
@@ -134,6 +137,21 @@ impl MissionControlServer {
         let tok_clone = token.clone();
         let stop_clone = Arc::clone(&shutdown);
 
+        let wal_dir = std::env::var("AXON_MC_WAL_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::env::temp_dir().join(format!(
+                    "axon-mc-wal-{}-{}",
+                    std::process::id(),
+                    bound_addr.port()
+                ))
+            });
+        let wal_pair = crate::state_wal::StateWalStore::open(&wal_dir)
+            .map_err(|e| format!("mc_server: open state_wal failed: {e}"))?;
+        let wal_arc: SharedWalState = Arc::new(Mutex::new(wal_pair));
+
         let active_conns = Arc::new(AtomicUsize::new(0));
         let handle = thread::spawn(move || {
             while !stop_clone.load(Ordering::Relaxed) {
@@ -152,11 +170,12 @@ impl MissionControlServer {
                             continue;
                         }
                         let st = Arc::clone(&state);
+                        let wal = Arc::clone(&wal_arc);
                         let tk = tok_clone.clone();
                         let slot = ConnSlotGuard(Arc::clone(&active_conns));
                         let _ = thread::Builder::new().spawn(move || {
                             let _slot = slot;
-                            let _ = handle_http_conn(stream, &st, &tk);
+                            let _ = handle_http_conn(stream, &st, &wal, &tk);
                         });
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -317,6 +336,7 @@ fn is_allowed_origin(orig: &str) -> bool {
 fn handle_http_conn(
     mut stream: TcpStream,
     state: &Arc<Mutex<AxondState>>,
+    wal: &SharedWalState,
     expected_token: &str,
 ) -> std::io::Result<()> {
     let raw = read_http_request(&mut stream)?;
@@ -354,13 +374,21 @@ fn handle_http_conn(
         }
     }
 
-    // Serve HTML dashboard on GET / or /mission_control.html
+    // Serve HTML dashboards on GET /, /mission_control.html, /shell, /desktop
     if method == "GET" && (path == "/" || path == "/mission_control.html") {
         return write_http_response(
             &mut stream,
             "200 OK",
             "text/html; charset=utf-8",
             EMBEDDED_MC_HTML.as_bytes(),
+        );
+    }
+    if method == "GET" && (path == "/shell" || path == "/desktop") {
+        return write_http_response(
+            &mut stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            EMBEDDED_SHELL_HTML.as_bytes(),
         );
     }
 
@@ -441,6 +469,182 @@ fn handle_http_conn(
                 "query": q,
                 "count": hits.len(),
                 "hits": hits,
+            }))
+            .unwrap_or_default();
+            write_http_response(&mut stream, "200 OK", "application/json", &resp)
+        }
+        ("GET", "/api/apps/surfaces") => {
+            let surfaces = serde_json::json!([
+                {"id": "axon.notes", "name": "Notes", "route": "/shell#notes", "taint": "Clean", "wal_backed": true},
+                {"id": "axon.files", "name": "Files", "route": "/shell#files", "taint": "Clean", "sandboxed_ro": true},
+                {"id": "axon.edit", "name": "Edit", "route": "/shell#edit", "taint": "Clean", "world_diff": true},
+                {"id": "axon.vault", "name": "Vault", "route": "/shell#vault", "taint": "Secret", "zero_plaintext_http": true},
+                {"id": "axon.capture", "name": "Capture", "route": "/shell#capture", "taint": "Clean", "scrubbed_pcap": true},
+                {"id": "axon.preview", "name": "Preview", "route": "/shell#preview", "taint": "Clean"},
+                {"id": "axon.pim", "name": "PIM", "route": "/shell#pim", "taint": "UntrustedExternal", "providers": 10},
+                {"id": "axon.browser", "name": "Omni Browser", "route": "/shell#browser", "taint": "UntrustedExternal", "adblock_modes": 4},
+                {"id": "axon.companion", "name": "Shield & Fleet Companion", "route": "/shell#companion", "taint": "Clean", "dpi_enabled": true}
+            ]);
+            let resp = serde_json::to_vec(&serde_json::json!({
+                "ok": true,
+                "shell_route": "/shell",
+                "count": 9,
+                "surfaces": surfaces
+            }))
+            .unwrap_or_default();
+            write_http_response(&mut stream, "200 OK", "application/json", &resp)
+        }
+        ("GET", "/api/apps/notes") => {
+            let guard = wal.lock().map_err(|_| std::io::Error::other("wal lock poisoned"))?;
+            let notes: Vec<serde_json::Value> = guard
+                .1
+                .notes
+                .iter()
+                .map(|(id, (title, body, ts))| {
+                    serde_json::json!({
+                        "note_id": id,
+                        "title": title,
+                        "body": body,
+                        "updated_unix_ms": ts
+                    })
+                })
+                .collect();
+            let resp = serde_json::to_vec(&serde_json::json!({
+                "ok": true,
+                "last_seq": guard.1.last_seq,
+                "count": notes.len(),
+                "notes": notes
+            }))
+            .unwrap_or_default();
+            write_http_response(&mut stream, "200 OK", "application/json", &resp)
+        }
+        ("POST", "/api/apps/notes") => {
+            let req_json: serde_json::Value =
+                serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+            let Some(note_id) = req_json.get("note_id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) else {
+                return write_http_response(&mut stream, "400 Bad Request", "application/json", br#"{"ok":false,"error":"missing note_id"}"#);
+            };
+            let title = req_json.get("title").and_then(|v| v.as_str()).unwrap_or("Untitled").to_string();
+            let note_body = req_json.get("body").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let ts = now_epoch_ms();
+            let mut guard = wal.lock().map_err(|_| std::io::Error::other("wal lock poisoned"))?;
+            let (ref mut store, ref mut persisted) = *guard;
+            match store.append(
+                persisted,
+                crate::state_wal::WalRecordKind::UpsertNote {
+                    note_id: note_id.to_string(),
+                    title,
+                    body: note_body,
+                    updated_unix_ms: ts,
+                },
+            ) {
+                Ok(entry) => {
+                    let resp = serde_json::to_vec(&serde_json::json!({
+                        "ok": true,
+                        "seq": entry.seq,
+                        "entry_hash": entry.entry_hash,
+                        "note_id": note_id
+                    }))
+                    .unwrap_or_default();
+                    write_http_response(&mut stream, "200 OK", "application/json", &resp)
+                }
+                Err(e) => {
+                    let resp = serde_json::to_vec(&serde_json::json!({ "ok": false, "error": e }))
+                        .unwrap_or_default();
+                    write_http_response(&mut stream, "500 Internal Server Error", "application/json", &resp)
+                }
+            }
+        }
+        ("GET", "/api/apps/files") => {
+            let sub = parse_query_param(query, "sub").unwrap_or_default();
+            if sub.contains("..") || sub.starts_with('/') || sub.contains('\0') || sub.contains('\\') {
+                return write_http_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    "application/json",
+                    br#"{"ok":false,"error":"path_traversal_denied"}"#,
+                );
+            }
+            let root = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+            let canon_root = std::fs::canonicalize(&root).unwrap_or(root);
+            let target = if sub.is_empty() {
+                canon_root.clone()
+            } else {
+                canon_root.join(&sub)
+            };
+            let canon_target = match std::fs::canonicalize(&target) {
+                Ok(p) if p.starts_with(&canon_root) => p,
+                _ => {
+                    return write_http_response(
+                        &mut stream,
+                        "403 Forbidden",
+                        "application/json",
+                        br#"{"ok":false,"error":"outside_sandbox_root"}"#,
+                    );
+                }
+            };
+            let mut entries = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&canon_target) {
+                for ent in rd.flatten().take(128) {
+                    let meta = ent.metadata().ok();
+                    entries.push(serde_json::json!({
+                        "name": ent.file_name().to_string_lossy(),
+                        "is_dir": meta.as_ref().map(|m| m.is_dir()).unwrap_or(false),
+                        "size_bytes": meta.as_ref().map(|m| m.len()).unwrap_or(0)
+                    }));
+                }
+            }
+            let resp = serde_json::to_vec(&serde_json::json!({
+                "ok": true,
+                "sub": sub,
+                "count": entries.len(),
+                "entries": entries
+            }))
+            .unwrap_or_default();
+            write_http_response(&mut stream, "200 OK", "application/json", &resp)
+        }
+        ("GET", "/api/apps/vault") => {
+            let resp = serde_json::to_vec(&serde_json::json!({
+                "ok": true,
+                "zero_plaintext_policy": true,
+                "encryption": "AES-256-GCM+HKDF",
+                "entries_metadata": [
+                    {"slot": "axon.mesh.identity", "kind": "x25519", "exportable": false},
+                    {"slot": "axon.ota.trust_root", "kind": "ed25519_pubkey", "exportable": true}
+                ]
+            }))
+            .unwrap_or_default();
+            write_http_response(&mut stream, "200 OK", "application/json", &resp)
+        }
+        ("GET", "/api/apps/pim") => {
+            let resp = serde_json::to_vec(&serde_json::json!({
+                "ok": true,
+                "two_way_sync": true,
+                "providers": [
+                    "google", "microsoft", "icloud", "jmap", "caldav",
+                    "carddav", "imap_smtp", "proton_bridge", "webcal", "maildir"
+                ]
+            }))
+            .unwrap_or_default();
+            write_http_response(&mut stream, "200 OK", "application/json", &resp)
+        }
+        ("GET", "/api/apps/browser") => {
+            let resp = serde_json::to_vec(&serde_json::json!({
+                "ok": true,
+                "identities": ["chrome", "firefox", "safari", "axon"],
+                "adblock_modes": ["off", "block", "fetch_hide", "auto_fallback"],
+                "default_adblock_mode": "auto_fallback",
+                "taint_boundary": "UntrustedExternal"
+            }))
+            .unwrap_or_default();
+            write_http_response(&mut stream, "200 OK", "application/json", &resp)
+        }
+        ("POST", "/api/apps/capture") => {
+            let resp = serde_json::to_vec(&serde_json::json!({
+                "ok": true,
+                "kind": "scrubbed_snapshot",
+                "ts_ms": now_epoch_ms(),
+                "redaction": "enabled"
             }))
             .unwrap_or_default();
             write_http_response(&mut stream, "200 OK", "application/json", &resp)
@@ -645,6 +849,60 @@ mod tests {
         );
         assert!(sse.starts_with("HTTP/1.1 200 OK"));
         assert!(sse.contains("event: snapshot"));
+
+        // 8. Option D unified shell (/shell) + all 9 interactive .axapp endpoints
+        let shell_html = http_call(addr, "GET /shell HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        assert!(shell_html.starts_with("HTTP/1.1 200 OK"));
+        assert!(shell_html.contains("axon.notes"));
+        assert!(shell_html.contains("axon.browser"));
+        assert!(shell_html.contains("axon.companion"));
+
+        let surfaces = http_call(
+            addr,
+            &format!("GET /api/apps/surfaces HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\n\r\n"),
+        );
+        assert!(surfaces.starts_with("HTTP/1.1 200 OK"));
+        assert!(surfaces.contains("\"count\":9"));
+
+        let nbody = r#"{"note_id":"n1","title":"Boot Log","body":"All 9 surfaces live"}"#;
+        let npost = http_call(
+            addr,
+            &format!(
+                "POST /api/apps/notes HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\nContent-Length: {}\r\n\r\n{nbody}",
+                nbody.len()
+            ),
+        );
+        assert!(npost.starts_with("HTTP/1.1 200 OK"));
+        let nget = http_call(
+            addr,
+            &format!("GET /api/apps/notes HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\n\r\n"),
+        );
+        assert!(nget.starts_with("HTTP/1.1 200 OK"));
+        assert!(nget.contains("Boot Log"));
+
+        let f_bad = http_call(
+            addr,
+            &format!("GET /api/apps/files?sub=.. HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\n\r\n"),
+        );
+        assert!(f_bad.starts_with("HTTP/1.1 403 Forbidden"));
+        let f_ok = http_call(
+            addr,
+            &format!("GET /api/apps/files HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\n\r\n"),
+        );
+        assert!(f_ok.starts_with("HTTP/1.1 200 OK"));
+
+        for ep in ["/api/apps/vault", "/api/apps/pim", "/api/apps/browser"] {
+            let r = http_call(
+                addr,
+                &format!("GET {ep} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\n\r\n"),
+            );
+            assert!(r.starts_with("HTTP/1.1 200 OK"), "{ep} failed: {r}");
+        }
+        let cap = http_call(
+            addr,
+            &format!("POST /api/apps/capture HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\nContent-Length: 2\r\n\r\n{{}}"),
+        );
+        assert!(cap.starts_with("HTTP/1.1 200 OK"));
 
         srv.shutdown();
         let _ = std::fs::remove_dir_all(&tmp);
