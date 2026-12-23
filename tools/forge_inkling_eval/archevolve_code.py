@@ -1356,16 +1356,23 @@ class MutationOperatorBandit:
             return rng.choice(untried)
 
         total = sum(self.trials.values())
+        # Dead-arm pruning: ops with trials >= 15 and wins <= 0.0 are retired
+        # whenever at least one live arm remains in candidates.
+        live = [op for op in candidates
+                if self.trials.get(op, 0) < 15 or self.wins.get(op, 0.0) > 0.0]
+        has_live = bool(live)
         best_score = -1e9
         best_op = candidates[0]
         for op in candidates:
             trials = self.trials.get(op, 0)
             if trials <= 0:
                 continue
-            exploit = self.wins.get(op, 0.0) / trials
             explore = self.exploration_c * math.sqrt(math.log(total + 1) / trials)
             jitter = 1e-4 * rng.random()
-            score = exploit + explore + jitter
+            if has_live and trials >= 15 and self.wins.get(op, 0.0) <= 0.0:
+                score = -0.5 + explore * 0.05 + jitter
+            else:
+                score = self.wins.get(op, 0.0) / trials + explore + jitter
             if score > best_score:
                 best_score = score
                 best_op = op

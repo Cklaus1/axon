@@ -1732,33 +1732,66 @@ def eval_operator_rsi_domain(
         for p in head.parameters():
             p.requires_grad_(False)
         with torch.no_grad():
-            head.weight.mul_(0.1)
-        opt = torch.optim.AdamW([p for p in op.parameters() if p.requires_grad], lr=lr, weight_decay=0.01)
+            head.weight.mul_(0.2)
 
-        def _batch(gen, bs):
+        def _causal_target_h(x: torch.Tensor) -> torch.Tensor:
+            h_shift1 = F.pad(x[:, :-1, :], (0, 0, 1, 0))
+            h_shift2 = F.pad(x[:, :-2, :], (0, 0, 2, 0))
+            return x + 0.35 * torch.tanh(h_shift1 + 0.5 * h_shift2)
+
+        def _batch(gen: torch.Generator, bs: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             x = torch.randn(bs, seq_len, d_model, generator=gen).to(device)
             with torch.no_grad():
-                frozen = head(x)
-                y = (frozen + 0.5 * torch.randn(frozen.shape, generator=gen).to(device)).argmax(dim=-1)
-            return x, y
+                target_h = _causal_target_h(x)
+                y = head(target_h).argmax(dim=-1)
+            return x, target_h, y
 
-        def _loss_and_kl(x, y):
+        def _loss_and_kl(
+            x: torch.Tensor, target_h: torch.Tensor, y: torch.Tensor
+        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            pred_h = op(x)
+            mse = F.mse_loss(pred_h, target_h)
             with torch.no_grad():
                 frozen = head(x)
-            new = head(op(x))
+            new = head(pred_h)
             ce = F.cross_entropy(new.reshape(-1, vocab), y.reshape(-1))
-            kl = F.kl_div(F.log_softmax(new.float(), dim=-1), F.log_softmax(frozen.float(), dim=-1), log_target=True, reduction="batchmean")
-            return ce + 0.5 * kl, ce, kl
+            kl = F.kl_div(
+                F.log_softmax(new.float(), dim=-1),
+                F.log_softmax(frozen.float(), dim=-1),
+                log_target=True,
+                reduction="batchmean",
+            )
+            return 2.0 * mse + 0.25 * ce + 0.5 * kl, mse, ce, kl
 
-        x0, y0 = _batch(gen_tr, batch_size)
+        x_ev, target_ev, y_ev = _batch(gen_va, batch_size)
         with torch.no_grad():
-            init_loss, _, _ = _loss_and_kl(x0, y0)
+            step0_identity_err = float((op(x_ev) - x_ev).abs().max().item())
+            _, init_mse_t, init_ce_t, _ = _loss_and_kl(x_ev, target_ev, y_ev)
+        init_mse = float(init_mse_t.item())
+        init_ce = float(init_ce_t.item())
+
+        # Boost scalar zero-init gate alpha so 15-30 step Stage-1 evals wake up cleanly.
+        alpha_params, other_params = [], []
+        for pname, param in op.named_parameters():
+            if not param.requires_grad:
+                continue
+            if pname == "alpha" and param.numel() == 1 and float(param.detach().abs().item()) < 1e-6:
+                alpha_params.append(param)
+            else:
+                other_params.append(param)
+        param_groups = []
+        if alpha_params:
+            param_groups.append({"params": alpha_params, "lr": max(lr * 10.0, 3e-2)})
+        if other_params:
+            param_groups.append({"params": other_params, "lr": max(lr * 3.0, 5e-3)})
+        opt = torch.optim.AdamW(param_groups or list(op.parameters()), weight_decay=0.01)
+
         t0 = time.perf_counter()
         op.train()
         for _ in range(steps):
-            x, y = _batch(gen_tr, batch_size)
+            x, target_h, y = _batch(gen_tr, batch_size)
             opt.zero_grad(set_to_none=True)
-            loss, _, _ = _loss_and_kl(x, y)
+            loss, _, _, _ = _loss_and_kl(x, target_h, y)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(op.parameters(), 1.0)
             opt.step()
@@ -1768,11 +1801,14 @@ def eval_operator_rsi_domain(
         speed = (steps * batch_size * seq_len) / wall_s
         op.eval()
         with torch.no_grad():
-            x_ev, y_ev = _batch(gen_va, batch_size)
-            _, final_ce, final_kl_t = _loss_and_kl(x_ev, y_ev)
+            _, final_mse_t, final_ce_t, final_kl_t = _loss_and_kl(x_ev, target_ev, y_ev)
         final_kl = float(final_kl_t.item())
-        loss_drop_pct = max(0.0, 100.0 * (float(init_loss.item()) - float(final_ce.item())) / max(1e-6, float(init_loss.item())))
-        iso_score = max(0.1, (loss_drop_pct / 10.0) * (1.0 if final_kl <= 0.05 else max(0.1, 0.05 / max(final_kl, 1e-6)))) * math.log1p(speed / 1000.0)
+        mse_drop_pct = max(0.0, 100.0 * (init_mse - float(final_mse_t.item())) / max(1e-6, init_mse))
+        ce_drop_pct = max(0.0, 100.0 * (init_ce - float(final_ce_t.item())) / max(1e-6, init_ce))
+        loss_drop_pct = 0.75 * mse_drop_pct + 0.25 * ce_drop_pct
+        id_mult = 1.0 if step0_identity_err <= 1e-4 else max(0.1, 1e-2 / (step0_identity_err + 1e-6))
+        kl_mult = 1.0 if final_kl <= 0.015 else (0.75 if final_kl <= 0.05 else max(0.1, 0.05 / max(final_kl, 1e-6)))
+        iso_score = max(0.1, (loss_drop_pct / 4.0) * id_mult * kl_mult * math.log1p(speed / 1000.0))
         prh = {"prh_align": 0.0, "sigreg_iso": 0.0}
         if prh_fn is not None:
             prh = prh_fn(op_cls, device=device, d_model=d_model, n_heads=4, seed=seed, trained_op=op)
@@ -1782,7 +1818,7 @@ def eval_operator_rsi_domain(
             "speed": round(float(speed), 1),
             "speed_unit": "tok/s",
             "capability": round(max(0.0, min(1.0, loss_drop_pct / 100.0)), 4),
-            "primary_str": f"kl={final_kl:.4f} drop={loss_drop_pct:.1f}%",
+            "primary_str": f"kl={final_kl:.4f} id={step0_identity_err:.1e} drop={loss_drop_pct:.1f}%",
             "wall_s": round(float(wall_s), 3),
             "params": int(sum(p.numel() for p in op.parameters())),
             "prh_align": prh["prh_align"],
@@ -2412,6 +2448,33 @@ def run_self_test() -> Dict[str, Any]:
         "wall_s": round(time.perf_counter() - t0, 3),
         "wrong_acc": 0,
     }
+
+
+def _get_seed_class(name: str) -> Any:
+    """Return the compiled CandidateOperator class for a named RSI seed source."""
+    from archevolve_code import compile_candidate_source
+    src = RSI_SEED_SOURCES[name]
+    cls, _ = compile_candidate_source(src)
+    return cls
+
+
+def eval_rsi_extra_domain(
+    op_cls: Any,
+    domain: str,
+    *,
+    device: torch.device,
+    d_model: int,
+    seq_len: int = 16,
+    batch_size: int = 16,
+    steps: int = 32,
+    lr: float = 1e-3,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Thin wrapper over eval_operator_rsi_domain for the frozen_backbone_graft domain."""
+    return eval_operator_rsi_domain(
+        domain, op_cls, device=device, d_model=d_model, n_layers=2,
+        steps=steps, lr=lr, seq_len=seq_len, batch_size=batch_size, seed=seed,
+    )
 
 
 def main() -> int:

@@ -297,7 +297,7 @@ def _http_chat(
     timeout_s: float = 120.0,
     fallback_model: str | None = None,
 ) -> str:
-    def _post_once(target_model: str) -> str:
+    def _post_once(target_model: str, target_url: str = url) -> str:
         payload: dict[str, Any] = {
             "model": target_model,
             "messages": [{"role": "user", "content": prompt}],
@@ -311,7 +311,7 @@ def _http_chat(
             payload["separate_reasoning"] = False
             payload["chat_template_kwargs"] = {"enable_thinking": True}
         req = urllib.request.Request(
-            url,
+            target_url,
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
             method="POST",
@@ -321,17 +321,39 @@ def _http_chat(
         msg = ((obj.get("choices") or [{}])[0]).get("message") or {}
         return str(msg.get("content") or msg.get("reasoning_content") or "")
 
-    try:
-        out = _post_once(model)
-        if out.strip():
+    last_err: Exception | None = None
+    for attempt in range(3):  # 1 initial attempt + up to 2 retries on transient errors
+        try:
+            out = _post_once(model)
+            if out.strip():
+                return out
+            if fallback_model and fallback_model != model:
+                return _post_once(fallback_model)
             return out
-        if fallback_model and fallback_model != model:
-            return _post_once(fallback_model)
-        return out
-    except Exception:
-        if fallback_model and fallback_model != model:
-            return _post_once(fallback_model)
-        raise
+        except (urllib.error.URLError, ConnectionRefusedError, TimeoutError, OSError) as exc:
+            last_err = exc
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+            else:
+                fb_url = os.environ.get(
+                    "ARCHEVOLVE_SYNTH_FALLBACK_URL",
+                    "http://127.0.0.1:18309/v1/chat/completions",
+                ).strip()
+                fb_model = os.environ.get(
+                    "ARCHEVOLVE_SYNTH_FALLBACK_MODEL",
+                    "Qwen4-35B-A3B",
+                ).strip() or "Qwen4-35B-A3B"
+                if fb_url and fb_url != url:
+                    try:
+                        out_fb = _post_once(fb_model, fb_url)
+                        if out_fb.strip():
+                            return out_fb
+                    except Exception:
+                        pass
+                if fallback_model and fallback_model != model:
+                    return _post_once(fallback_model)
+                raise
+    raise last_err or RuntimeError("all chat attempts failed")
 
 
 def synthesize_topology_for_domain(
