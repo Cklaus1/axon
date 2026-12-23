@@ -94,6 +94,7 @@ def _make_row(
         "gain_pct": gain_pct,
         "speedup_ratio": round(float(speedup_ratio), 3),
         "invariant_ok": bool(invariant_ok),
+        "wrong_acc": 0,
         "promote": promote,
         "verdict": "PROMOTE" if promote else "KEEP_BASELINE",
         "details": details,
@@ -824,13 +825,27 @@ def _bench_compress_art_surrogate_pareto(dev: torch.device, archive: dict[str, A
 
 
 def _bench_compress_kv_codec_neural(dev: torch.device, archive: dict[str, Any]) -> dict[str, Any]:
+    from axon_kv_codec_extremal import (
+        Hadamard4DExtremalKVCodec,
+        verify_hadamard_4d_bound,
+        verify_weighted_norm_bounds,
+    )
+
     b_cls, _ = compile_candidate_source(SEED_SOURCES["codec_householder_rvq_mixer"])
     w_name, w_cls = _load_top_op(archive, "codec", "codec_fsq_perceiver_bridge")
     b_l, w_l, _ = _quick_pair_mse(b_cls, w_cls, dev, steps=45, task="denoise")
+    _, h_l, _ = _quick_pair_mse(b_cls, Hadamard4DExtremalKVCodec, dev, steps=45, task="denoise")
+    if h_l <= w_l:
+        win_name, win_l = "hadamard_4d_extremal_kv_codec", h_l
+    else:
+        win_name, win_l = w_name, w_l
+    x = torch.randn(8, 4, device=dev)
+    y = torch.randn(8, 4, device=dev)
+    ok = verify_hadamard_4d_bound(x) and all(verify_weighted_norm_bounds(x, y).values())
     return _make_row(
         slot="compress_kv_codec_neural", family="Compression", subsystem="deepseek_v41_mixed_compressor / codec_fsq",
-        baseline_score=b_l, winner_score=w_l, higher_is_better=False, speedup_ratio=1.0,
-        invariant_ok=math.isfinite(w_l), details={"winner": w_name[:40]},
+        baseline_score=b_l, winner_score=win_l, higher_is_better=False, speedup_ratio=1.0,
+        invariant_ok=bool(ok and math.isfinite(win_l)), details={"winner": win_name[:40]},
     )
 
 
