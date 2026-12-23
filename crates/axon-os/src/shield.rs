@@ -93,6 +93,7 @@ pub struct DnsVerdict {
     pub severity: Severity,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiDnsSinkhole {
     blocklist: BTreeSet<String>,
 }
