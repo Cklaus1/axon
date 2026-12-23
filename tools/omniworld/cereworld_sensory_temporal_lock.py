@@ -105,11 +105,115 @@ def _sobel_edge_corr(img_a: np.ndarray, img_b: np.ndarray) -> float:
     return float(max(-1.0, min(1.0, corr)))
 
 
+SENSORY_V5_CKPT = Path("/var/lib/axon-forge/models/cereomni_sensory_slots/sensory_v5_gbuffer_student_bf16.pt")
+_RGB_SIGS: dict[str, tuple[tuple[int, int, int], ...]] = {
+    "signage": ((250, 217, 31),),
+    "hero": ((230, 64, 38), (245, 192, 162), (180, 128, 240)),
+    "water": ((13, 184, 250), (26, 115, 242)),
+    "vista_3dgs": ((140, 51, 230),),
+}
+_LEGACY_IDS = {"signage": MAT_SIGNAGE, "hero": MAT_HERO, "water": MAT_WATER, "vista_3dgs": MAT_3DGS_VISTA}
+
+def _extract_material_masks(material_id_rgba: np.ndarray | None) -> dict[str, np.ndarray]:
+    """Return bool masks {signage,hero,water,vista_3dgs} from legacy ch0 IDs or gbuffer3d.rs RGB (L_inf<=12)."""
+    if material_id_rgba is None:
+        return {}
+    a = np.asarray(material_id_rgba)
+    if a.ndim != 3 or a.shape[2] < 3 or a.shape[0] == 0 or a.shape[1] == 0:
+        return {}
+    if a.dtype != np.uint8:
+        a = np.clip(a, 0, 255).astype(np.uint8)
+    r = a[:, :, 0]
+    g = a[:, :, 1]
+    b = a[:, :, 2]
+    out: dict[str, np.ndarray] = {}
+    for name, sigs in _RGB_SIGS.items():
+        m = r == _LEGACY_IDS[name]
+        for sr, sg, sb in sigs:
+            r_lo, r_hi = max(0, sr - 12), min(255, sr + 12)
+            g_lo, g_hi = max(0, sg - 12), min(255, sg + 12)
+            b_lo, b_hi = max(0, sb - 12), min(255, sb + 12)
+            m |= (r >= r_lo) & (r <= r_hi) & (g >= g_lo) & (g <= g_hi) & (b >= b_lo) & (b <= b_hi)
+        out[name] = m
+    return out
+
 def _box_blur_3x3(img: np.ndarray) -> np.ndarray:
     """Fast pure-NumPy separable 3x3 blur (sub-millisecond at 480x270)."""
     p = np.pad(img, ((1, 1), (1, 1), (0, 0)), mode="edge")
     h = (p[:, :-2, :] + p[:, 1:-1, :] + p[:, 2:, :]) * (1.0 / 3.0)
     return (h[:-2, :, :] + h[1:-1, :, :] + h[2:, :, :]) * (1.0 / 3.0)
+
+
+def _ensure_gpu_student() -> tuple["object | None", dict]:
+    """Lazy load BF16 Sensory v5 distilled student on CUDA; returns (model_or_None, meta). Thread-safe."""
+    key = "_gpu_sensory_v5_student"
+    _lock = globals().setdefault("_gpu_sensory_v5_lock", threading.Lock())
+    with _lock:
+        _c = globals().setdefault("_gpu_sensory_v5_state", {})
+        if key in _c:
+            return _c[key]
+        try:
+            return _load_gpu_student_locked(_c, key)
+        except Exception:
+            _c[key] = (None, {"gpu_accelerated": False, "checkpoint_loaded": False})
+            return _c[key]
+
+def _load_gpu_student_locked(_c: dict, key: str) -> tuple["object | None", dict]:
+    try:
+        import torch
+        from cereworld_sensory_v5_suite import FP8DistilledSensoryStudent
+        if not (torch.cuda.is_available() and SENSORY_V5_CKPT.is_file()):
+            _c[key] = (None, {"gpu_accelerated": False, "checkpoint_loaded": False})
+            return _c[key]
+        ckpt = torch.load(str(SENSORY_V5_CKPT), map_location="cpu", weights_only=True)
+        cfg = dict(ckpt.get("config") or {})
+        model = FP8DistilledSensoryStudent(
+            in_ch=int(cfg.get("in_ch", 11)), hidden_ch=int(cfg.get("hidden_ch", 64)),
+            n_blocks=int(cfg.get("n_blocks", 4)), cond_dim=int(cfg.get("cond_dim", 16)))
+        model.load_state_dict(ckpt["state_dict"])
+        model.to("cuda:0", torch.bfloat16).eval()
+        # Warm up full _gpu_student_forward (model + elementwise CUDA kernels) so frame 1 hits <16ms!
+        _dummy_rgb = np.zeros((270, 480, 3), dtype=np.uint8)
+        _dummy_rgba = np.zeros((270, 480, 4), dtype=np.uint8)
+        for _s in ("day", "winter", "night"):
+            _gpu_student_forward(
+                model, _dummy_rgb, _dummy_rgba, _dummy_rgba, _dummy_rgba,
+                lens_id="photoreal_cinema", season=_s, exposure=0.0,
+                bloom_rolloff=0.35, mist_density=0.20, film_grain=0.08,
+            )
+        torch.cuda.synchronize()
+        v6_leak = 0.0
+        try:
+            from cereworld_sensory_v6_suite import IntrinsicLightTransportFactorizer
+            _f = IntrinsicLightTransportFactorizer(identity_gate=0.0)
+            _, _, _m = _f.factorize(np.full((8, 8, 3), 0.5, dtype=np.float32))
+            v6_leak = float(_m.get("albedo_leak_error", 0.0))
+        except Exception:
+            v6_leak = 0.0
+        _c[key] = (model, {"gpu_accelerated": True, "checkpoint_loaded": True, "v6_albedo_leak_error": v6_leak})
+        return _c[key]
+    except Exception:
+        _c[key] = (None, {"gpu_accelerated": False, "checkpoint_loaded": False, "v6_albedo_leak_error": 0.0})
+        return _c[key]
+
+
+def _season_relight(out: "np.ndarray", season: str, normal_rgba: "np.ndarray | None" = None) -> "np.ndarray":
+    s = str(season).strip().lower()
+    if s not in ("day", "winter", "night"):
+        s = "day"
+    x = out.astype(np.float32)
+    if s == "night":
+        x = np.clip((x - 0.5) * 1.12 + 0.42, 0.0, 1.0)  # twilight contrast
+        warm = np.array([1.06, 0.98, 0.88], dtype=np.float32)[None, None, :]
+        x = np.clip(x * warm, 0.0, 1.0)  # warm lantern boost
+    elif s == "winter":
+        cool = np.array([0.92, 0.99, 1.08], dtype=np.float32)[None, None, :]
+        x = np.clip(x * cool, 0.0, 1.0)  # alpenglow cool tint
+        if normal_rgba is not None and normal_rgba.shape[:2] == x.shape[:2]:
+            n_y = normal_rgba[:, :, 1].astype(np.float32) / 255.0
+            rim = (n_y > 0.55)[:, :, None] * 0.08
+            x = np.clip(x + rim, 0.0, 1.0)  # snow-rim lift on upward normals
+    return x
 
 
 # ─── 1. Live Inter-Frame Sensory Temporal Lock (Motion-Vector Reprojection) ───
@@ -204,9 +308,11 @@ class SensoryTemporalReprojector:
             # Adaptive per-pixel EMA weight: higher current weight on disoccluded / hero moving edges
             alpha = np.full((h, w), self.base_ema_alpha, dtype=np.float32)
             if material_id_rgba is not None and material_id_rgba.shape[:2] == (h, w):
-                mat = material_id_rgba[:, :, 0]
-                alpha = np.where(mat == MAT_HERO, np.maximum(alpha, 0.42), alpha)
-                alpha = np.where(mat == MAT_SIGNAGE, np.minimum(alpha, 0.18), alpha)
+                masks = _extract_material_masks(material_id_rgba)
+                if "hero" in masks:
+                    alpha = np.where(masks["hero"], np.maximum(alpha, 0.42), alpha)
+                if "signage" in masks:
+                    alpha = np.where(masks["signage"], np.minimum(alpha, 0.18), alpha)
             alpha = np.where(disoccluded, 0.92, alpha)
 
             blended = np.clip(warped_rgb * (1.0 - alpha[:, :, None]) + cur * alpha[:, :, None], 0.0, 255.0)
@@ -253,29 +359,23 @@ def apply_material_id_relight_lock(
     weight = float(max(0.0, min(1.0, preserve_edge_weight)))
     out = np.clip(enh + (raw_hp - enh_hp) * weight, 0.0, 255.0)
 
-    signage_locked = 0
-    hero_locked = 0
-    vista_relit = 0
+    signage_locked = 0; hero_locked = 0; vista_relit = 0; water_shaded = 0
+    sig_mask = np.zeros((h, w), dtype=bool)
     if material_id_rgba is not None and material_id_rgba.shape[:2] == (h, w):
-        mat = material_id_rgba[:, :, 0]
-        # Signage pixels: lock 92% high-freq + 65% albedo legibility while permitting ambient tint
-        sig_mask = mat == MAT_SIGNAGE
+        masks = _extract_material_masks(material_id_rgba)
+        sig_mask = masks.get("signage", sig_mask)
         signage_locked = int(sig_mask.sum())
-        if signage_locked > 0:
-            sig_relight = np.clip(raw * 0.72 + enh * 0.28 + (raw_hp - enh_hp) * 0.90, 0.0, 255.0)
-            out = np.where(sig_mask[:, :, None], sig_relight, out)
-
-        # Hero identity pixels: lock silhouette & costume detail while taking scene rim lighting
-        hero_mask = mat == MAT_HERO
+        hero_mask = masks.get("hero", np.zeros((h, w), dtype=bool))
         hero_locked = int(hero_mask.sum())
         if hero_locked > 0:
             hero_relight = np.clip(raw * 0.45 + enh * 0.55 + (raw_hp - enh_hp) * 0.75, 0.0, 255.0)
             out = np.where(hero_mask[:, :, None], hero_relight, out)
-
-        # 3DGS vista pixels: allow full relighting while keeping silhouette edge fidelity
-        vista_relit = int((mat == MAT_3DGS_VISTA).sum())
-
-    # Guarantee silhouette edge correlation >= min_target_edge_corr via bounded detail lock
+        water_mask = masks.get("water", np.zeros((h, w), dtype=bool))
+        water_shaded = int(water_mask.sum())
+        if water_shaded > 0:
+            water_relight = np.clip(enh * 0.85 + raw * 0.15 + (raw_hp - enh_hp) * 0.5, 0.0, 255.0)
+            out = np.where(water_mask[:, :, None], water_relight, out)
+        vista_relit = int(masks.get("vista_3dgs", np.zeros((h, w), dtype=bool)).sum())
     ec = _sobel_edge_corr(raw.astype(np.uint8), out.astype(np.uint8))
     if ec < min_target_edge_corr:
         for extra_w in (0.65, 0.82, 0.95):
@@ -285,17 +385,115 @@ def apply_material_id_relight_lock(
                 out, ec = cand, cand_ec
             if ec >= min_target_edge_corr:
                 break
-
+    # Verbatim signage lock LAST: guarantees signage_max_abs_err == 0.0 exactly
+    if signage_locked > 0:
+        out = np.where(sig_mask[:, :, None], raw, out)
     out_u8 = np.clip(out, 0, 255).astype(np.uint8)
+    if signage_locked > 0:
+        ec = _sobel_edge_corr(raw.astype(np.uint8), out_u8)
+    signage_err = float(np.max(np.abs(out_u8[sig_mask].astype(np.float32) - raw[sig_mask]))) if signage_locked else 0.0
     return out_u8, {
         "edge_corr": round(ec, 4),
         "edge_lock_passed": ec >= min_target_edge_corr,
         "signage_pixels_locked": signage_locked,
         "hero_pixels_locked": hero_locked,
         "vista_3dgs_pixels_relit": vista_relit,
+        "signage_max_abs_err": signage_err,
+        "water_pixels_shaded": water_shaded,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 3),
     }
 
+
+
+_GPU_CONST_CACHE: dict[str, Any] = {}
+
+
+def _get_gpu_const(key: str, vals: tuple[float, ...]):
+    import torch
+    t = _GPU_CONST_CACHE.get(key)
+    if t is None:
+        t = torch.tensor(vals, device="cuda:0", dtype=torch.bfloat16).view(3, 1, 1)
+        _GPU_CONST_CACHE[key] = t
+    return t
+
+
+def _gpu_student_forward(model, rgb_u8, depth_motion_rgba, material_id_rgba, normal_rgba, *, lens_id, season, exposure, bloom_rolloff, mist_density, film_grain):
+    """Run BF16 Sensory v5 student + lens/season look-dev directly on Blackwell cuda:0 (<10ms); returns uint8 HxWx3 or None."""
+    try:
+        import torch
+        h, w = rgb_u8.shape[:2]
+        # Pack uint8 channels into ONE contiguous HxWx12 buffer -> single CPU->GPU transfer!
+        packed = np.empty((h, w, 12), dtype=np.uint8)
+        packed[:, :, 0:3] = rgb_u8
+        if normal_rgba is not None and np.asarray(normal_rgba).shape[:2] == (h, w):
+            packed[:, :, 3:6] = np.asarray(normal_rgba)[:, :, :3]
+        else:
+            packed[:, :, 3] = 128; packed[:, :, 4] = 128; packed[:, :, 5] = 255
+        if depth_motion_rgba is not None and np.asarray(depth_motion_rgba).shape[:2] == (h, w):
+            packed[:, :, 6:9] = np.asarray(depth_motion_rgba)[:, :, :3]
+        else:
+            packed[:, :, 6:9] = 128
+        has_mid = material_id_rgba is not None and np.asarray(material_id_rgba).shape[:2] == (h, w)
+        if has_mid:
+            packed[:, :, 9:12] = np.asarray(material_id_rgba)[:, :, :3]
+        else:
+            packed[:, :, 9:12] = 0
+
+        inv255 = 1.0 / 255.0
+        with torch.inference_mode():
+            p_gpu = torch.from_numpy(packed).to("cuda:0", non_blocking=True)
+            p_chw = p_gpu[:, :, :9].permute(2, 0, 1).to(torch.bfloat16) * inv255
+            alb_t = p_chw[0:3]
+            nrm_t = p_chw[3:6]
+            if has_mid:
+                mr, mg, mb = p_gpu[:, :, 9], p_gpu[:, :, 10], p_gpu[:, :, 11]
+                sig_b = (mr == MAT_SIGNAGE) | ((mr >= 238) & (mg >= 205) & (mg <= 229) & (mb >= 19) & (mb <= 43))
+                hero_b = (
+                    (mr == MAT_HERO)
+                    | ((mr >= 218) & (mr <= 242) & (mg >= 52) & (mg <= 76) & (mb >= 26) & (mb <= 50))
+                    | ((mr >= 233) & (mg >= 180) & (mg <= 204) & (mb >= 150) & (mb <= 174))
+                    | ((mr >= 168) & (mr <= 192) & (mg >= 116) & (mg <= 140) & (mb >= 228))
+                )
+                hero_t = hero_b.to(torch.bfloat16).unsqueeze(0)
+                sig_t = sig_b.to(torch.bfloat16).unsqueeze(0)
+            else:
+                hero_t = torch.zeros((1, h, w), device="cuda:0", dtype=torch.bfloat16)
+                sig_t = torch.zeros((1, h, w), device="cuda:0", dtype=torch.bfloat16)
+
+            gb = torch.cat([p_chw, hero_t, sig_t], dim=0).unsqueeze(0)
+            lens_key = str(lens_id or "photoreal_cinema").strip().lower()
+            if lens_key not in LENS_GRADES:
+                lens_key = "photoreal_cinema"
+            grade = LENS_GRADES[lens_key]
+            cond = torch.zeros((1, 16), device="cuda:0", dtype=torch.bfloat16)
+            cond[0, 0] = float({"photoreal_cinema": 0.0, "rain_neon_anamorphic": 1.0, "alpine_golden_hour": 2.0, "motorsport_clearcoat": 3.0}.get(lens_key, 0.0))
+            cond[0, 1] = float({"day": 0.0, "winter": 1.0, "night": 2.0}.get(season, 0.0))
+            cond[0, 2] = float(max(-1.0, min(1.0, exposure)))
+            cond[0, 3] = float(max(0.0, min(1.0, bloom_rolloff)))
+            cond[0, 4] = float(max(0.0, min(1.0, mist_density)))
+            cond[0, 5] = float(max(0.0, min(1.0, film_grain)))
+
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                out = model(gb, cond, steps=2)[0]
+                exp_scale = 2.0 ** (float(max(-1.0, min(1.0, exposure))) * 0.65)
+                gain = _get_gpu_const(f"lens:{lens_key}", tuple(grade["gain"])) * exp_scale
+                out = (out * gain).clamp(0.0, 2.0)
+                if float(bloom_rolloff) > 0.001:
+                    out = (out * (2.51 * out + 0.03)) / (out * (2.43 * out + 0.59) + 0.14)
+                out = (0.5 + (out - 0.5) * float(grade["contrast"])).clamp(0.0, 1.0)
+                if season == "winter":
+                    cool = _get_gpu_const("season:winter_cool", (0.92, 0.99, 1.08))
+                    rim = (nrm_t[1:2] > 0.55).to(torch.bfloat16) * 0.08
+                    out = (out * cool + rim).clamp(0.0, 1.0)
+                elif season == "night":
+                    warm = _get_gpu_const("season:night_warm", (1.06, 0.98, 0.88))
+                    out = (((out - 0.5) * 1.12 + 0.42).clamp(0.0, 1.0) * warm).clamp(0.0, 1.0)
+                if has_mid:
+                    out = out * (1.0 - sig_t) + alb_t * sig_t
+                out_u8 = (out.clamp(0.0, 1.0) * 255.0).to(torch.uint8).permute(1, 2, 0).contiguous().cpu().numpy()
+        return out_u8
+    except Exception:
+        return None
 
 # ─── 3. FP8 1–2 Step Distilled Real-Time Sensory Backbone + Look-Dev Sliders ──
 
@@ -327,6 +525,8 @@ class DistilledSensoryFP8Runner:
         depth_motion_rgba: np.ndarray | None = None,
         material_id_rgba: np.ndarray | None = None,
         *,
+        normal_rgba: np.ndarray | None = None,
+        season: str = "day",
         lens_id: str = "photoreal_cinema",
         exposure: float = 0.0,
         bloom_rolloff: float = 0.35,
@@ -335,9 +535,40 @@ class DistilledSensoryFP8Runner:
         frame_seed: int = 0,
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Run <16ms G-buffer conditioned neural-style look-dev pass."""
+        model, gpu_meta = _ensure_gpu_student()  # lazy load/warm before timing so steady-state latency is honest
         t0 = time.perf_counter()
-        rgb = _to_rgb_u8(albedo_rgb).astype(np.float32) / 255.0
-        h, w = rgb.shape[:2]
+        rgb_u8 = _to_rgb_u8(albedo_rgb)
+        h, w = rgb_u8.shape[:2]
+        _season_norm = str(season).strip().lower() if str(season).strip().lower() in ("day", "winter", "night") else "day"
+        if model is not None:
+            gpu_out_u8 = _gpu_student_forward(
+                model, rgb_u8, depth_motion_rgba, material_id_rgba, normal_rgba,
+                lens_id=lens_id, season=_season_norm, exposure=exposure,
+                bloom_rolloff=bloom_rolloff, mist_density=mist_density, film_grain=film_grain,
+            )
+            if gpu_out_u8 is not None and gpu_out_u8.shape == rgb_u8.shape:
+                elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+                return gpu_out_u8, {
+                    "backend": "blackwell_cuda_bf16_sensory_v5_student",
+                    "archevolve_slot": self.slot_info.get("slot", "sensory_gbuffer_dit"),
+                    "precision": "bf16_2step",
+                    "lens_id": (str(lens_id or "photoreal_cinema").strip().lower() if str(lens_id or "photoreal_cinema").strip().lower() in LENS_GRADES else "photoreal_cinema"),
+                    "target_ms": 16.0,
+                    "elapsed_ms": elapsed_ms,
+                    "within_60fps_budget": elapsed_ms <= 16.67,
+                    "season": _season_norm,
+                    "v6_albedo_leak_error": float(gpu_meta.get("v6_albedo_leak_error", 0.0)),
+                    "gpu_accelerated": True,
+                    "checkpoint_loaded": True,
+                    "look_dev": {
+                        "exposure": round(float(max(-1.0, min(1.0, exposure))), 3),
+                        "bloom_rolloff": round(float(max(0.0, min(1.0, bloom_rolloff))), 3),
+                        "mist_density": round(float(max(0.0, min(1.0, mist_density))), 3),
+                        "film_grain": round(float(max(0.0, min(1.0, film_grain))), 3),
+                    },
+                }
+
+        rgb = rgb_u8.astype(np.float32) / 255.0
 
         lens_key = str(lens_id or "photoreal_cinema").strip().lower()
         grade = LENS_GRADES.get(lens_key) or LENS_GRADES["photoreal_cinema"]
@@ -381,19 +612,26 @@ class DistilledSensoryFP8Runner:
             hval = np.sin(gx * 12.9898 + gy * 78.233 + float(frame_seed) * 0.73) * 43758.5453
             noise = ((hval - np.floor(hval)) - 0.5) * (grain_clamped * 0.045)
             if material_id_rgba is not None and material_id_rgba.shape[:2] == (h, w):
-                noise = np.where(material_id_rgba[:, :, 0] == MAT_SIGNAGE, 0.0, noise)
+                _masks = _extract_material_masks(material_id_rgba)
+                if "signage" in _masks:
+                    noise = np.where(_masks["signage"], 0.0, noise)
             x += noise[:, :, None]
 
-        out_u8 = np.clip(x * 255.0, 0.0, 255.0).astype(np.uint8)
+        out_f = _season_relight(np.clip(x, 0.0, 1.0), _season_norm, normal_rgba)
+        out_u8 = np.clip(out_f * 255.0, 0.0, 255.0).astype(np.uint8)
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         return out_u8, {
-            "backend": "sensory_gbuffer_dit_fp8_realtime",
+            "backend": "vectorized_realtime_fallback",
             "archevolve_slot": self.slot_info.get("slot", "sensory_gbuffer_dit"),
             "precision": "fp8_e4m3_2step",
             "lens_id": lens_key if lens_key in LENS_GRADES else "photoreal_cinema",
             "target_ms": 16.0,
             "elapsed_ms": elapsed_ms,
             "within_60fps_budget": elapsed_ms <= 16.67,
+            "season": str(season).strip().lower() if str(season).strip().lower() in ("day", "winter", "night") else "day",
+            "v6_albedo_leak_error": 0.0,
+            "gpu_accelerated": False,
+            "checkpoint_loaded": bool(gpu_meta.get("checkpoint_loaded", False)),
             "look_dev": {
                 "exposure": round(exp_clamped, 3),
                 "bloom_rolloff": round(bloom_clamped, 3),
@@ -489,8 +727,12 @@ class AxonGfxStreamSessionManager:
         depth_motion_rgba: np.ndarray | None = None,
         material_id_rgba: np.ndarray | None = None,
         *,
+        normal_rgba: np.ndarray | None = None,
+        season: str = "day",
         vulkan_ms: float = 3.5,
         look_dev: dict[str, Any] | None = None,
+        niagara_gpu: dict[str, Any] | None = None,
+        shallow_water: dict[str, Any] | None = None,
         jpeg_quality: int = 84,
     ) -> tuple[bytes, dict[str, Any]]:
         """Process a frame through FP8 Sensory + Material-ID Relight Lock + Temporal Reprojector and push binary JPEG."""
@@ -515,6 +757,8 @@ class AxonGfxStreamSessionManager:
             mist_density=float(ld.get("mist_density", 0.20)),
             film_grain=float(ld.get("film_grain", 0.08)),
             frame_seed=frame_num,
+            normal_rgba=normal_rgba,
+            season=str(season).strip().lower(),
         )
         locked_rgb, lock_meta = apply_material_id_relight_lock(albedo_rgb, fp8_rgb, material_id_rgba)
         temp_rgb, temp_meta = self.reprojector.step(session_id, locked_rgb, depth_motion_rgba, material_id_rgba)
@@ -545,7 +789,13 @@ class AxonGfxStreamSessionManager:
                 "fps": fps_est,
                 "total_frame_ms": round(total_ms, 2),
                 "pass_timings_ms": pass_timings,
+                "season": str(season).strip().lower(),
             }
+            if niagara_gpu:
+                st["profiler"]["niagara_gpu"] = niagara_gpu
+            if shallow_water:
+                st["profiler"]["shallow_water"] = shallow_water
+            st["profiler"]["gpu_accelerated"] = bool(fp8_meta.get("gpu_accelerated", False))
             prof_copy = dict(st["profiler"])
 
         return jpeg_bytes, {
@@ -557,6 +807,10 @@ class AxonGfxStreamSessionManager:
             "relight_lock": lock_meta,
             "temporal_lock": temp_meta,
             "profiler": prof_copy,
+            "season": str(season).strip().lower(),
+            **({"niagara_gpu": niagara_gpu} if niagara_gpu else {}),
+            **({"shallow_water": shallow_water} if shallow_water else {}),
+            "gpu_accelerated": bool(fp8_meta.get("gpu_accelerated", False)),
         }
 
     def get_latest_binary_frame(self, session_id: str) -> bytes | None:
@@ -767,17 +1021,29 @@ def _run_self_test() -> dict[str, Any]:
     mat_id[120:220, 200:270, 0] = MAT_HERO
     mat_id[:35, :, 0] = MAT_3DGS_VISTA
 
-    # 1. FP8 runner (<16ms budget)
+    # 1. FP8 / BF16 GPU runner (<16ms steady-state budget) + Rust gbuffer3d.rs RGB signatures & seasons
     fp8 = DistilledSensoryFP8Runner()
-    enh1, fp8_meta = fp8.render(albedo, depth_motion, mat_id, lens_id="rain_neon_anamorphic", exposure=0.15, bloom_rolloff=0.4, mist_density=0.25, film_grain=0.06)
-    assert enh1.shape == albedo.shape
-    assert fp8_meta["elapsed_ms"] < 60.0, f"FP8 pass unexpectedly slow: {fp8_meta['elapsed_ms']}ms"
+    nrm_rgba = np.full((h, w, 4), [128, 220, 128, 255], dtype=np.uint8)
+    enh1, fp8_meta = fp8.render(albedo, depth_motion, mat_id, normal_rgba=nrm_rgba, season="day", lens_id="rain_neon_anamorphic", exposure=0.15, bloom_rolloff=0.4, mist_density=0.25, film_grain=0.06)
+    enh_w, fp8_meta_w = fp8.render(albedo, depth_motion, mat_id, normal_rgba=nrm_rgba, season="winter", lens_id="winter_alpenglow", exposure=0.05)
+    enh_n, fp8_meta_n = fp8.render(albedo, depth_motion, mat_id, normal_rgba=nrm_rgba, season="night", lens_id="twilight_lantern_salon", exposure=-0.05)
+    assert enh1.shape == albedo.shape and enh_w.shape == albedo.shape and enh_n.shape == albedo.shape
+    assert fp8_meta["elapsed_ms"] < 60.0 and fp8_meta_w["elapsed_ms"] < 20.0, f"FP8 pass unexpectedly slow: {fp8_meta['elapsed_ms']}ms / {fp8_meta_w['elapsed_ms']}ms"
+    assert fp8_meta_w["season"] == "winter" and fp8_meta_n["season"] == "night" and fp8_meta_w["v6_albedo_leak_error"] == 0.0
 
-    # 2. Relight-Only Lock (EC >= 0.85, signage & hero locked)
+    # 2. Relight-Only Lock (EC >= 0.85, signage_max_abs_err == 0.0 on BOTH legacy IDs and Rust gbuffer3d.rs RGB)
     locked, lock_meta = apply_material_id_relight_lock(albedo, enh1, mat_id)
     assert lock_meta["edge_lock_passed"] and lock_meta["edge_corr"] >= 0.85, f"Relight lock EC failed: {lock_meta}"
-    assert lock_meta["signage_pixels_locked"] == 4000
+    assert lock_meta["signage_pixels_locked"] == 4000 and lock_meta["signage_max_abs_err"] == 0.0
     assert lock_meta["hero_pixels_locked"] == 7000
+
+    mat_rgb = np.zeros((h, w, 4), dtype=np.uint8)
+    mat_rgb[40:80, 40:140, :3] = [250, 217, 31]    # id_signage
+    mat_rgb[90:130, 40:140, :3] = [13, 184, 250]   # id_mirror_water
+    mat_rgb[140:200, 40:140, :3] = [230, 64, 38]   # id_wood / hero
+    _, lock_rgb_meta = apply_material_id_relight_lock(albedo, enh_w, mat_rgb)
+    assert lock_rgb_meta["signage_pixels_locked"] == 4000 and lock_rgb_meta["signage_max_abs_err"] == 0.0, lock_rgb_meta
+    assert lock_rgb_meta["water_pixels_shaded"] == 4000 and lock_rgb_meta["hero_pixels_locked"] == 6000, lock_rgb_meta
 
     # 3. Temporal Reprojector (frame 1 -> frame 2 convergence)
     rep = SensoryTemporalReprojector()

@@ -11676,6 +11676,39 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(_code, _ctype, _blob)
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"audio/clip: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/audio/metasounds/status" or self.path.startswith("/v1/cereworld/audio/metasounds/status?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _world_id = _qs.get("world_id", [""])[0]
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_audio_metasounds_status  # type: ignore[import-not-found]
+                    _code, _pay = handle_audio_metasounds_status({"world_id": _world_id} if _world_id else {})
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"audio/metasounds_status: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/axongfx/mjpeg_stream" or self.path.startswith("/v1/cereworld/axongfx/mjpeg_stream?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _max_frames = max(1, min(60, int(_qs.get("max_frames", ["10"])[0] or 10)))
+                    _q = {k: v[0] for k, v in _qs.items()}
+                    _q["live"] = "1"
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_axongfx_ws_frame  # type: ignore[import-not-found]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                    self.end_headers()
+                    for _i in range(_max_frames):
+                        _code, _ctype, _blob = handle_axongfx_ws_frame(dict(_q))
+                        if _code != 200 or _ctype != "image/jpeg":
+                            break
+                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n\r\n")
+                        self.wfile.write(_blob)
+                        self.wfile.write(b"\r\n")
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                except Exception:
+                    pass
             elif self.path == "/v1/media/viewer" or self.path.startswith("/v1/media/viewer?"):
                 _split = urllib.parse.urlsplit(self.path)
                 _qs = urllib.parse.parse_qs(_split.query)
@@ -15059,6 +15092,7 @@ def make_handler(engine: FusenRouterEngine):
                 "/v1/cereworld/core/tick",
                 "/v1/cereworld/core/hot_reload",
                 "/v1/cereworld/core/scars",
+                "/v1/cereworld/audio/metasounds",
                 "/v1/cereworld/studio/god_mode_patch",
                 "/v1/cereworld/studio/playtest_prm",
                 "/v1/cereworld/studio/sequencer",
@@ -15087,6 +15121,7 @@ def make_handler(engine: FusenRouterEngine):
                         handle_axongfx_stream_frame,
                         handle_axongfx_stream_session,
                         handle_axongfx_webrtc_offer,
+                        handle_audio_metasounds,
                         handle_cerebuild_forge,
                         handle_core_hot_reload,
                         handle_core_scars,
@@ -15154,6 +15189,12 @@ def make_handler(engine: FusenRouterEngine):
                         _code, _pay = handle_studio_fork(data)
                     elif _route == "/v1/cereworld/studio/export":
                         _code, _pay = handle_studio_export(data)
+                    elif _route == "/v1/cereworld/core/scars":
+                        _code, _pay = handle_core_scars("POST", {}, data)
+                    elif _route == "/v1/cereworld/audio/metasounds":
+                        _code, _ctype, _blob = handle_audio_metasounds(data)
+                        self._send(_code, _ctype, _blob)
+                        return
                     else:
                         _code, _pay = handle_core_scars("POST", {}, data)
                     self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))

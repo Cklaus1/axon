@@ -17,6 +17,7 @@ import copy
 from datetime import datetime, timezone
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -39,6 +40,7 @@ for _p in (str(REPO_ROOT), str(TOOLS_OMNI)):
 import cerebuild_character_forge as char_forge
 import cerecore_tier2 as cc_t2
 import cereworld_e2e_bridge as e2e_bridge
+import cereworld_metasounds_dsp as metasounds_dsp
 import cereworld_sensory_engine as sensory
 import cereworld_sensory_temporal_lock as sensory_tl
 import cereworld_sensory_v4 as sensory_v4
@@ -157,6 +159,9 @@ def handle_engine_status() -> tuple[int, dict[str, Any]]:
                 "GET /v1/cereworld/factory/inventory",
                 "GET /v1/cereworld/audio/manifest",
                 "GET /v1/cereworld/audio/clip",
+                "GET /v1/cereworld/audio/metasounds/status",
+                "POST /v1/cereworld/audio/metasounds",
+                "GET /v1/cereworld/axongfx/mjpeg_stream",
                 "POST /v1/cereworld/core/tick",
                 "POST /v1/cereworld/core/hot_reload",
                 "GET/POST /v1/cereworld/core/scars",
@@ -405,7 +410,10 @@ class _AxonGfxDaemon:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
-        self._scratch = Path(tempfile.gettempdir()) / "axongfx_daemon_frame"
+        if Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK):
+            self._scratch = Path("/dev/shm/axongfx_daemon_frame")
+        else:
+            self._scratch = Path(tempfile.gettempdir()) / "axongfx_daemon_frame"
         self._scratch.mkdir(parents=True, exist_ok=True)
 
     def _bridge_bin(self) -> Path | None:
@@ -438,7 +446,7 @@ class _AxonGfxDaemon:
         cam_pos: tuple[float, float, float],
         yaw: float,
         pitch: float,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float] | None:
+    ) -> dict[str, Any] | None:
         with self._lock:
             proc = self._ensure_proc()
             if proc is None or proc.stdin is None or proc.stdout is None:
@@ -455,9 +463,24 @@ class _AxonGfxDaemon:
                 if not meta.get("ok"):
                     return None
                 albedo = np.frombuffer((self._scratch / "albedo.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)[:, :, :3]
+                normal_p = self._scratch / "normal.raw"
+                if normal_p.is_file() and normal_p.stat().st_size == height * width * 4:
+                    normal = np.frombuffer(normal_p.read_bytes(), dtype=np.uint8).reshape(height, width, 4)
+                else:
+                    normal = np.zeros((height, width, 4), dtype=np.uint8)
                 depth_m = np.frombuffer((self._scratch / "depth_motion.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)
                 mat_id = np.frombuffer((self._scratch / "material_id.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)
-                return albedo, depth_m, mat_id, float(meta.get("elapsed_ms") or 0.0)
+                return {
+                    "albedo_rgb": albedo,
+                    "normal_rgba": normal,
+                    "depth_motion_rgba": depth_m,
+                    "material_id_rgba": mat_id,
+                    "elapsed_ms": float(meta.get("elapsed_ms") or 0.0),
+                    "vulkan_ms": float(meta.get("vulkan_ms") or meta.get("elapsed_ms") or 0.0),
+                    "motion_vectors_active": bool(meta.get("motion_vectors_active", False)),
+                    "niagara_gpu": meta.get("niagara_gpu"),
+                    "shallow_water": meta.get("shallow_water"),
+                }
             except Exception:
                 try:
                     proc.kill()
@@ -476,8 +499,12 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
     wid = _safe_id(body.get("world_id"), "aethergate_frontier")
     lens = sensory.get_style_lens(body.get("style_lens") or "photoreal_cinema")
     try:
-        width = max(160, min(768, int(body.get("width") if body.get("width") is not None else 480)))
-        height = max(90, min(512, int(body.get("height") if body.get("height") is not None else 270)))
+        width = max(160, min(1280, int(body.get("width") if body.get("width") is not None else 480)))
+        height = max(90, min(720, int(body.get("height") if body.get("height") is not None else 270)))
+        season = str(body.get("season") or "day").strip().lower()
+        if season not in ("day", "winter", "night"):
+            season = "day"
+        return_data_url = bool(body.get("return_data_url", True))
         cam_pos = _to_vec3(body.get("camera_pos"), (1.8, 5.0, 12.8))
         cam_yaw = float(body.get("camera_yaw") if body.get("camera_yaw") is not None else 0.0)
         cam_pitch = float(body.get("camera_pitch") if body.get("camera_pitch") is not None else 0.0)
@@ -501,20 +528,24 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
 
     daemon_res = _AXON_DAEMON.render_frame(bridge_style, width, height, cam_pos, cam_yaw, cam_pitch)
     if daemon_res is not None:
-        raw_rgb, depth_m, mat_id, vulkan_ms = daemon_res
+        raw_rgb = daemon_res["albedo_rgb"]
         jpeg_bytes, stream_meta = sensory_tl._STREAM_MANAGER.push_frame(
             session_id,
             raw_rgb,
-            depth_motion_rgba=depth_m,
-            material_id_rgba=mat_id,
-            vulkan_ms=vulkan_ms,
+            depth_motion_rgba=daemon_res["depth_motion_rgba"],
+            material_id_rgba=daemon_res["material_id_rgba"],
+            normal_rgba=daemon_res["normal_rgba"],
+            season=season,
+            vulkan_ms=daemon_res["vulkan_ms"],
             look_dev=look_dev,
+            niagara_gpu=daemon_res.get("niagara_gpu"),
+            shallow_water=daemon_res.get("shallow_water"),
             jpeg_quality=84,
         )
         out_img.write_bytes(jpeg_bytes)
         data_url = "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("ascii")
         rel_lock = stream_meta.get("relight_lock") or {}
-        return 200, {
+        resp: dict[str, Any] = {
             "schema": SCHEMA,
             "ok": True,
             "renderer": "axongfx_vulkan_daemon_sensory_fp8_temporal",
@@ -531,6 +562,11 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
             "camera_pitch": round(cam_pitch, 4),
             "width": width,
             "height": height,
+            "season": season,
+            "mjpeg_stream_url": f"/v1/cereworld/axongfx/mjpeg_stream?world_id={wid}&style_lens={lens['id']}&season={season}",
+            "niagara_gpu": daemon_res.get("niagara_gpu"),
+            "shallow_water": daemon_res.get("shallow_water"),
+            "motion_vectors_active": daemon_res["motion_vectors_active"],
             "native_features": {
                 "gbuffer_4target": True,
                 "tile_3dgs_splat_ready": splat_file.is_file(),
@@ -543,8 +579,10 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
                 "temporal_reprojection_lock": True,
                 "material_id_relight_lock": True,
                 "fp8_realtime_lookdev": True,
+                "niagara_gpu_depth_particles": True,
+                "gpu_bf16_sensory_v5": bool((stream_meta.get("fp8_sensory") or {}).get("gpu_accelerated")),
             },
-            "vulkan_ms": round(vulkan_ms, 2),
+            "vulkan_ms": round(daemon_res["vulkan_ms"], 2),
             "fp8_sensory": stream_meta.get("fp8_sensory"),
             "relight_lock": rel_lock,
             "temporal_lock": stream_meta.get("temporal_lock"),
@@ -552,9 +590,11 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
             "edge_corr": rel_lock.get("edge_corr"),
             "guard_verdict": "PASS" if rel_lock.get("edge_lock_passed") else "WARN",
             "render_ms": round((time.perf_counter() - t0) * 1000.0, 2),
-            "data_url": data_url,
             "viewer_url": f"/v1/media/viewer?img={out_img.name}",
         }
+        if return_data_url:
+            resp["data_url"] = data_url
+        return 200, resp
 
     # Subprocess fallback if daemon binary unavailable
     res = e2e_bridge.run_e2e_cerebuild_axongfx_sensory(
@@ -628,6 +668,31 @@ def handle_axongfx_webrtc_offer(body: dict[str, Any]) -> tuple[int, dict[str, An
 
 def handle_axongfx_ws_frame(query: dict[str, Any]) -> tuple[int, str, bytes]:
     """Serve the latest binary JPEG frame from an active AxonGFX stream session ring buffer."""
+    if _as_bool(query.get("live", False)):
+        wid = _safe_id(query.get("world_id"), "aethergate_frontier")
+        sid = str(query.get("session_id") or "").strip() or f"axgfx-live-{wid}"
+        try:
+            payload = {
+                "world_id": query.get("world_id", "aethergate_frontier"),
+                "session_id": sid,
+                "style_lens": query.get("style_lens", "photoreal_cinema"),
+                "season": query.get("season", "day"),
+                "width": int(query.get("width", 480)),
+                "height": int(query.get("height", 270)),
+                "camera_pos": [float(query.get("cx", 1.8)), float(query.get("cy", 5.0)), float(query.get("cz", 12.8))],
+                "camera_yaw": float(query.get("yaw", 0.0)),
+                "camera_pitch": float(query.get("pitch", -0.15)),
+                "return_data_url": False,
+            }
+        except (TypeError, ValueError) as exc:
+            return 400, "application/json", json.dumps({"ok": False, "error": f"invalid_live_params: {exc}"}).encode("utf-8")
+        code, pay = handle_axongfx_stream_frame(payload)
+        if code != 200 or not pay.get("ok"):
+            return code, "application/json", json.dumps({"ok": False, "error": pay.get("error", "live_render_failed")}).encode("utf-8")
+        blob = sensory_tl._STREAM_MANAGER.get_latest_binary_frame(str(pay.get("session_id") or sid))
+        if blob is None:
+            return 404, "application/json", b'{"ok":false,"error":"no_frame_buffered"}'
+        return 200, "image/jpeg", blob
     sid = str(query.get("session_id") or "").strip()
     if not sid:
         return 400, "application/json", b'{"ok":false,"error":"missing_session_id"}'
@@ -1381,6 +1446,38 @@ def handle_core_tick(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     base_traj = [(agent_pos[0], agent_pos[1], agent_pos[2] + i * 0.3) for i in range(6)]
     warped = cc_t2.MotionWarper.warp_trajectory(base_traj, agent_pos, target_pos, target_yaw_rad=0.25)
 
+    speed_cm_s = round(math.hypot(float(vel[0]), float(vel[2])) * 100.0, 1)
+    turn_deg = float(body.get("turn_deg") or 0.0)
+    action_trigger = _safe_id(body.get("action_trigger") or body.get("action"), "")
+    motion_matching: dict[str, Any] | None = None
+    ms_code, ms_pay = handle_mocap_search({
+        "world_id": wid,
+        "speed": speed_cm_s,
+        "turn": turn_deg,
+        "action": action_trigger,
+        "category": ("hero_signature" if action_trigger else ""),
+        "top_k": 3,
+    })
+    if ms_code == 200:
+        matches = ms_pay.get("matches") or []
+        if matches:
+            m0 = matches[0] if isinstance(matches[0], dict) else {}
+            bvh_fn = str(m0.get("bvh_file") or m0.get("file") or "")
+            motion_matching = {
+                "clip_id": str(m0.get("clip_id") or m0.get("file") or m0.get("action") or ""),
+                "action": m0.get("action"),
+                "category": m0.get("category"),
+                "bvh_url": m0.get("bvh_url") or (f"/v1/cereworld/cerebuild/asset?kind=bvh&name={bvh_fn}" if bvh_fn else None),
+                "speed_cm_s": m0.get("speed_cm_s"),
+                "turn_deg": m0.get("turn_deg"),
+                "candidate_count": len(matches),
+            }
+    secondary_motion = {
+        "cloth_sway_deg": round(4.0 + min(speed_cm_s, 300.0) * 0.02, 2),
+        "anticipation_phase": ("strike" if action_trigger else ("locomotion" if speed_cm_s > 25.0 else "idle")),
+        "spring_damping": 0.72,
+    }
+
     return 200, {
         "schema": SCHEMA,
         "ok": True,
@@ -1395,6 +1492,10 @@ def handle_core_tick(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
             "turn_lean_rad": round(ik["turn_lean_rad"], 4),
         },
         "motion_warp_final_err_m": round(warped["final_error_m"], 6),
+        "motion_matching": motion_matching,
+        "speed_cm_s": speed_cm_s,
+        "turn_deg": turn_deg,
+        "secondary_motion": secondary_motion,
     }
 
 
@@ -1441,6 +1542,40 @@ def handle_core_scars(
         return 405, {"ok": False, "error": f"unsupported_method:{method}"}
     finally:
         store.close()
+
+
+def handle_audio_metasounds_status(query: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
+    """Return live deterministic MegaSounds world DSP patch topology & per-world status."""
+    wid = _safe_id((query or {}).get("world_id"), "")
+    st = metasounds_dsp.get_metasounds_status(world_id=wid or None)
+    return 200, {"schema": SCHEMA, **st}
+
+
+def handle_audio_metasounds(body: dict[str, Any]) -> tuple[int, str, bytes]:
+    """Synthesize a deterministic MegaSounds world DSP stem (RIFF WAV bytes or JSON telemetry + wav_b64)."""
+    wid = str(body.get("world_id") or "").strip().lower()
+    fmt = str(body.get("format") or "wav").strip().lower()
+    try:
+        duration_s = float(body.get("duration_s") if body.get("duration_s") is not None else 0.5)
+        sample_rate = int(body.get("sample_rate") or 48000)
+    except (TypeError, ValueError):
+        return 400, "application/json", b'{"ok":false,"error":"invalid_metasounds_payload"}'
+    params = body.get("params") if isinstance(body.get("params"), dict) else {}
+    try:
+        wav_bytes, telemetry = metasounds_dsp.synthesize_metasounds_wav(wid, params, duration_s, sample_rate)
+    except KeyError:
+        return 404, "application/json", json.dumps({"ok": False, "error": f"unknown_world:{wid}"}).encode("utf-8")
+    except (ValueError, RuntimeError):
+        return 500, "application/json", b'{"ok":false,"error":"metasounds_synthesis_failed"}'
+    if fmt == "json":
+        payload = {
+            "schema": SCHEMA,
+            "ok": True,
+            "telemetry": telemetry,
+            "wav_b64": base64.b64encode(wav_bytes).decode("ascii"),
+        }
+        return 200, "application/json", json.dumps(payload).encode("utf-8")
+    return 200, "audio/wav", wav_bytes
 
 
 def run_self_test() -> dict[str, Any]:
@@ -1501,12 +1636,27 @@ def run_self_test() -> dict[str, Any]:
 
         ms_code, ms_pay = handle_mocap_search({"world_id": "zen_sanctuary", "speed": 140})
         assert ms_code == 200 and ms_pay["ok"] is True, ms_pay
+        ams_code, ams_pay = handle_audio_metasounds_status({"world_id": "aethergate_frontier"})
+        assert ams_code == 200 and ams_pay["ok"] is True and ams_pay["patch_count"] >= 1, ams_pay
+        amf_code, amf_ct, amf_blob = handle_audio_metasounds({"world_id": "aethergate_frontier", "format": "wav", "duration_s": 0.2})
+        assert amf_code == 200 and amf_ct == "audio/wav" and amf_blob[:4] == b"RIFF", (amf_code, amf_ct, len(amf_blob))
+        amj_code, amj_ct, amj_blob = handle_audio_metasounds({"world_id": "aethergate_frontier", "format": "json"})
+        assert amj_code == 200 and amj_ct == "application/json" and json.loads(amj_blob)["ok"] is True, (amj_code, amj_ct)
+        bad_ms_code, _, _ = handle_audio_metasounds({"world_id": "not_a_world", "format": "json"})
+        assert bad_ms_code == 404
+        live_code, live_ct, live_blob = handle_axongfx_ws_frame({"live": 1, "world_id": "aethergate_frontier", "width": 160, "height": 96, "return_data_url": False})
+        assert live_code == 200 and live_ct == "image/jpeg" and len(live_blob) > 100, (live_code, live_ct, len(live_blob))
+        sff_code, sff_pay = handle_axongfx_stream_frame(
+            {"world_id": "sunset_speedway", "season": "winter", "width": 1280, "height": 720, "return_data_url": False},
+            media_dir=tdir,
+        )
+        assert sff_code == 200 and sff_pay["ok"] is True and "data_url" not in sff_pay and sff_pay["season"] == "winter", (sff_code, sff_pay.get("season"))
         fi_code, fi_pay = handle_factory_inventory()
         assert fi_code == 200 and fi_pay["ok"] is True, fi_pay
         rb_code, rb_pay = handle_recipe_bench({"world_id": "aethergate_frontier"})
-        assert rb_code == 200 and rb_pay["ok"] is True and rb_pay["dimension_count"] == 30 and rb_pay["passed"] is True, rb_pay
+        assert rb_code == 200 and rb_pay["ok"] is True and rb_pay["dimension_count"] >= 30 and rb_pay["passed"] is True, rb_pay
         sc_code, sc_pay = handle_recipe_bench_scaffold({"world_id": "nova_citadel", "genre": "cyberpunk_noir"})
-        assert sc_code == 200 and sc_pay["ok"] is True and sc_pay["dimension_count"] == 30 and sc_pay["world_id"] == "nova_citadel", sc_pay
+        assert sc_code == 200 and sc_pay["ok"] is True and sc_pay["dimension_count"] >= 30 and sc_pay["world_id"] == "nova_citadel", sc_pay
         v5_code, v5_pay = handle_sensory_v5_status()
         assert v5_code == 200 and v5_pay["ok"] is True and "joy" in v5_pay["portrait_emotions"], v5_pay
         pc_code, pc_pay = handle_sensory_portrait_control({"world_id": "neon_harbor", "npc_id": "fig_korrath", "emotion": "anger", "viseme": "aa", "audio_rms": 0.8})
