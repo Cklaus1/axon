@@ -1130,6 +1130,14 @@ def run_dual_review(
     """Run static pre-checks + parallel Local Fusen & Neon reviews, log agreement & harvest disagreements."""
     t0 = time.perf_counter()
     static_report = run_static_diff_checks(diff_text)
+    # Wave 26C: fast (<=3s) optional Layer-0 formal gate; graceful fallback.
+    try:
+        _omni = Path(__file__).resolve().parent.parent / "omniworld"
+        if str(_omni) not in sys.path: sys.path.insert(0, str(_omni))
+        import axon_math_pr_gate as _pr_gate  # type: ignore
+        formal_gate = _pr_gate.run_pr_formal_gate_for_diff(diff_text, timeout_s=3.0)
+    except Exception as _e:
+        formal_gate = {"schema": "axon.math_pr_gate/1", "ok": True, "gates_triggered": [], "proved": 0, "falsified": 0, "wrong_acc": 0, "error": str(_e), "fallback": True}
 
     # Run verification commands BEFORE reviewers (fail-closed gate)
     verify_report: dict[str, Any] | None = None
@@ -1329,6 +1337,7 @@ def run_dual_review(
         "wall_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         "diff_bytes": len(diff_text.encode("utf-8")),
         "static_ok": static_report["ok"],
+        "formal_gate": formal_gate,
         "static_findings": static_report["findings"],
         "smallmodel_shadow": smallmodel_shadow,
         "smallmodel_veto_applied": smallmodel_veto_applied,
