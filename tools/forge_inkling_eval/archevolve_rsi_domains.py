@@ -50,6 +50,11 @@ from archevolve_gen_domains import (  # noqa: E402
     GEN_SEED_SOURCES,
     eval_operator_gen_domain,
 )
+from archevolve_systems_domains import (  # noqa: E402
+    SYSTEMS_DOMAINS,
+    SYSTEMS_SEED_SOURCES,
+    eval_operator_systems_domain,
+)
 
 # ---------------------------------------------------------------------------
 # Module Exports
@@ -60,7 +65,7 @@ RSI_EXTRA_DOMAINS: Tuple[str, ...] = (
     "control", "codec", "timeseries", "graph", "hypernet",
     "pde_field", "olm_pde_world", "causal_uplift", "formal_prover",
     "frozen_backbone_graft",
-) + GEN_DOMAINS
+) + GEN_DOMAINS + SYSTEMS_DOMAINS
 
 # ---------------------------------------------------------------------------
 # 26 Specialized Seed Architectures (2 per domain)
@@ -1196,6 +1201,7 @@ class CandidateOperator(TokenMixerContract):
 
 # Merge the 14 generative domains' seeds into the RSI seed registry.
 RSI_SEED_SOURCES.update(GEN_SEED_SOURCES)
+RSI_SEED_SOURCES.update(SYSTEMS_SEED_SOURCES)
 
 
 # ---------------------------------------------------------------------------
@@ -1712,6 +1718,13 @@ def eval_operator_rsi_domain(
     prh_fn: Optional[Callable[..., Dict[str, float]]] = None,
 ) -> Dict[str, Any]:
     """Train and evaluate a CandidateOperator on one of the 10 RSI model-family benchmarks."""
+    if domain in SYSTEMS_DOMAINS:
+        return eval_operator_systems_domain(
+            domain, op_cls, device=device, d_model=d_model, n_layers=n_layers,
+            steps=steps, lr=lr, seq_len=seq_len, batch_size=batch_size, seed=seed,
+            sigreg_fn=sigreg_fn, prh_fn=prh_fn,
+        )
+
     if domain in GEN_DOMAINS:
         return eval_operator_gen_domain(
             domain, op_cls, device=device, d_model=d_model, n_layers=n_layers,
@@ -2420,6 +2433,22 @@ def run_self_test() -> Dict[str, Any]:
     for _gdom in GEN_DOMAINS:
         if _gdom in _gen_rep_by_domain:
             sample_by_domain[_gdom] = _gen_rep_by_domain[_gdom]
+    _sys_rep_by_domain: Dict[str, str] = {}
+    for _sname, _ssrc in SYSTEMS_SEED_SOURCES.items():
+        _dm = "ns"
+        for _line in _ssrc.splitlines():
+            _stripped = _line.strip()
+            if _stripped.startswith("domain_mode"):
+                try:
+                    _dm = _stripped.split("=", 1)[1].strip().strip("'\"").strip()
+                except Exception:
+                    pass
+                break
+        if _dm not in _sys_rep_by_domain:
+            _sys_rep_by_domain[_dm] = _sname
+    for _sdom in SYSTEMS_DOMAINS:
+        if _sdom in _sys_rep_by_domain:
+            sample_by_domain[_sdom] = _sys_rep_by_domain[_sdom]
     for dom, sname in sample_by_domain.items():
         cls, _ = compile_candidate_source(RSI_SEED_SOURCES[sname])
         r = eval_operator_rsi_domain(

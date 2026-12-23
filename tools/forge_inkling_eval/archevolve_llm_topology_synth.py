@@ -58,9 +58,19 @@ DOMAIN_PAPER_QUERIES: dict[str, str] = {
     "router": "mixture of experts OR dynamic routing OR sparse router OR contextual bandit",
     "diffusion": "flow matching OR diffusion transformer OR AdaLN OR rectified flow",
     "speech_duplex": "full duplex speech OR streaming audio OR acoustic token OR voice activity",
+    "temporal_gbuffer_neural_relit": "neural rendering OR temporal reprojection OR G-buffer OR real-time relighting OR denoising",
+    "tla_state_space_heuristic": "model checking OR TLA+ OR temporal logic OR invariant synthesis OR reachability heuristic",
+    "cyber_code_taint_cfg_gnn": "vulnerability detection OR control flow graph OR taint analysis OR program graph neural network",
+    "realtime_dsp_foley_synth": "differentiable digital signal processing OR DDSP OR neural audio filter OR causal foley synthesis",
+    "compiler_egraph_cost_model": "equality saturation OR e-graph OR compiler cost model OR superoptimization OR GPU scheduling",
+    "gpu_particle_ik_physics": "inverse kinematics OR contact physics OR particle simulation OR neural physics constraint",
+    "smt_bv_fp_lemma_synthesizer": "SMT solver OR bit-vector OR floating point verification OR lemma synthesis OR formal bounds",
 }
 
-BIDIRECTIONAL_DOMAINS: frozenset[str] = frozenset({"codec", "olm_pde_world", "diffusion", "image_2d_dit", "encoder"})
+BIDIRECTIONAL_DOMAINS: frozenset[str] = frozenset({
+    "codec", "olm_pde_world", "diffusion", "image_2d_dit", "encoder",
+    "cyber_code_taint_cfg_gnn", "compiler_egraph_cost_model",
+})
 
 _CODE_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _BENIGN_IMPORT_RE = re.compile(

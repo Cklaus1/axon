@@ -63,6 +63,14 @@ STAGE4_CHAMPION_TARGETS: list[tuple[str, str, str, str]] = [
     ("formal_prover_champion", "formal_prover", "", "CereWorld Formal Proof / Lean-4 Tactic Operator"),
     ("speech_duplex_champion", "speech_duplex", "", "CereWorld Full-Duplex Streaming Speech Operator"),
     ("frozen_backbone_graft_champion", "frozen_backbone_graft", "", "CereWorld Frozen-Backbone Zero-Init Bounded-KL Graft Operator"),
+    # Tier 1+2 Axon Systems & Verification Domains (32 -> 39 domains)
+    ("axon_gfx_temporal_relit_champion", "temporal_gbuffer_neural_relit", "", "AxonGFX Multi-Frame Temporal G-Buffer Neural Relighting Operator"),
+    ("axon_tla_reachability_champion", "tla_state_space_heuristic", "", "Axon TLA+ State-Space Safety/Liveness Heuristic Operator"),
+    ("axon_cyber_taint_cfg_champion", "cyber_code_taint_cfg_gnn", "", "Axon Cyber Path-Sensitive AST/CFG/DFG Taint Operator"),
+    ("axon_metasounds_dsp_champion", "realtime_dsp_foley_synth", "", "Axon MetaSounds Causal Streaming DSP & Foley Operator"),
+    ("axon_superopt_egraph_champion", "compiler_egraph_cost_model", "", "Axon Polyglot / Superopt E-Graph & SASS Cost-Model Operator"),
+    ("axon_niagara_ik_physics_champion", "gpu_particle_ik_physics", "", "Axon Niagara GPU Particle & Contact-Constrained Foot-IK Operator"),
+    ("axon_smt_bv_fp_lemma_champion", "smt_bv_fp_lemma_synthesizer", "", "Axon Math Layer-0 Bit-Vector & IEEE-754/NVFP4 Lemma Operator"),
 ]
 
 
@@ -942,7 +950,8 @@ def run_self_test() -> dict[str, Any]:
         gr = evaluate_frozen_backbone_graft(ocl, device="cpu", d_model=64, n_heads=4, seq_len=32, steps=20)
         assert gr["ok"] and gr["step0_identity_err"] <= 1e-6 and gr["final_anchor_kl"] <= 0.05 + 1e-4 and gr["loss_drop_pct"] > 0.0 and gr["wrong_acc"] == 0, gr
         listed = list_stage4_champion_slots(out_dir)
-        assert listed["total_slots"] == len(STAGE4_CHAMPION_TARGETS) == 17
+        assert listed["total_slots"] == len(STAGE4_CHAMPION_TARGETS) == 24
+        assert "axon_gfx_temporal_relit_champion" in listed["slots"] and "axon_smt_bv_fp_lemma_champion" in listed["slots"]
         assert listed["available"] is False and listed["ready_slots"] == 0
         # The promoted slot names in this self-test are not in STAGE4_CHAMPION_TARGETS;
         # list_stage4_champion_slots only enumerates the 17 canonical targets, so it is
@@ -954,7 +963,7 @@ def run_self_test() -> dict[str, Any]:
         assert y_out.shape == x_in.shape and bool(torch.isfinite(y_out).all())
         missing = load_stage4_champion_operator("formal_prover_champion", stage4_dir=out_dir, d_model=64, n_heads=4, device="cpu")
         assert missing["available"] is False and "error" in missing
-        assert len(STAGE4_CHAMPION_TARGETS) == 17
+        assert len(STAGE4_CHAMPION_TARGETS) == 24
         slots = {t[0] for t in STAGE4_CHAMPION_TARGETS}
         assert "formal_prover_champion" in slots and "speech_duplex_champion" in slots and "frozen_backbone_graft_champion" in slots
 
