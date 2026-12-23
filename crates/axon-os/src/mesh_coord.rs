@@ -44,7 +44,7 @@ pub struct MeshCoordServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
-    state: Arc<Mutex<ServerState>>,
+    _state: Arc<Mutex<ServerState>>,
 }
 
 impl MeshCoordServer {
@@ -70,7 +70,7 @@ impl MeshCoordServer {
                 }
             }
         });
-        Ok(Self { addr, stop, handle: Some(handle), state })
+        Ok(Self { addr, stop, handle: Some(handle), _state: state })
     }
     pub fn addr(&self) -> SocketAddr { self.addr }
     pub fn local_addr(&self) -> SocketAddr { self.addr }
