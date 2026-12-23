@@ -139,6 +139,32 @@ class TestColabCereworldGrpoFoundry(unittest.TestCase):
             self.assertIn("/content/drive/MyDrive/test_cw", joined_code)
             self.assertIn("checkpoint_state.json", joined_code)
 
+    def test_write_train_script_ast_clean_for_colab_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_py = Path(td) / "train_g4.py"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = foundry.cmd_write_train_script(
+                    argparse.Namespace(
+                        out_script=str(out_py),
+                        base_model="Qwen/Qwen3.5-35B-A3B",
+                        lora_rank=32,
+                        max_seq_len=4096,
+                        kl_beta=0.05,
+                        sft_steps=600,
+                        grpo_dpo_steps=400,
+                        grad_accum=8,
+                        checkpoint_minutes=15,
+                        run_name="cereworld-35b-v3_3-colab-grpo",
+                    )
+                )
+            self.assertEqual(rc, 0)
+            src = out_py.read_text(encoding="utf-8")
+            ast.parse(src)
+            self.assertIn("Qwen/Qwen3.5-35B-A3B", src)
+            self.assertIn("AutoModelForImageTextToText", src)
+            self.assertIn("EXPORT_READY", src)
+
     def test_import_verify_pass_tarball_and_install(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

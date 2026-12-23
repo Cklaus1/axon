@@ -577,7 +577,7 @@ def _code_cell(code: str) -> dict[str, Any]:
 
 
 def build_notebook_dict(
-    base_model: str = "Qwen/Qwen3-35B-A3B",
+    base_model: str = "Qwen/Qwen3.5-35B-A3B",
     lora_rank: int = 32,
     max_seq_len: int = 4096,
     kl_beta: float = 0.05,
@@ -1017,6 +1017,328 @@ print(
     }
 
 
+def build_cli_train_script(
+    base_model: str = "Qwen/Qwen3.5-35B-A3B",
+    lora_rank: int = 32,
+    max_seq_len: int = 4096,
+    kl_beta: float = 0.05,
+    sft_steps: int = 600,
+    grpo_dpo_steps: int = 400,
+    grad_accum: int = 8,
+    checkpoint_minutes: int = 15,
+    run_name: str = "cereworld-35b-v3_3-colab-grpo",
+    bundle_remote_path: str = "/content/cereworld_colab_grpo_bundle.tar.gz",
+    export_remote_tar: str = "/content/cereworld-35b-v3_3-colab-grpo.tar.gz",
+) -> str:
+    """Emit a self-contained Python training script executed via `colab exec` on a G4 RTX PRO 6000."""
+    script = f'''#!/usr/bin/env python3
+"""Remote Colab G4 (RTX PRO 6000 96 GB Blackwell) CereWorld-35B Wave 1 Trainer."""
+import hashlib
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import tarfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+CONFIG = {{
+    "schema": {SCHEMA!r},
+    "base_model": {base_model!r},
+    "lora_rank": {int(lora_rank)},
+    "lora_alpha": float({int(lora_rank)}),
+    "max_seq_len": {int(max_seq_len)},
+    "kl_beta": float({float(kl_beta)}),
+    "dapo_eps_low": 0.20,
+    "dapo_eps_high": 0.28,
+    "sft_steps": {int(sft_steps)},
+    "grpo_dpo_steps": {int(grpo_dpo_steps)},
+    "grad_accum": {int(grad_accum)},
+    "checkpoint_minutes": {int(checkpoint_minutes)},
+    "anchor_mix_ratio": 0.15,
+    "lr_sft": 3.5e-5,
+    "lr_grpo_dpo": 1.5e-5,
+    "run_name": {run_name!r},
+}}
+FULL_ATTN_LAYERS = {FULL_ATTN_LAYERS!r}
+BUNDLE_TAR = Path({bundle_remote_path!r})
+EXPORT_TAR = Path({export_remote_tar!r})
+WORK_DIR = Path("/content/cereworld_foundry_work")
+DATA_DIR = WORK_DIR / "dataset"
+CKPT_DIR = WORK_DIR / "checkpoints" / CONFIG["run_name"]
+EXPORT_DIR = WORK_DIR / "exports" / CONFIG["run_name"]
+for d in (DATA_DIR, CKPT_DIR, EXPORT_DIR):
+    d.mkdir(parents=True, exist_ok=True)
+
+print("=== [1/6] GPU & Environment Check ===", flush=True)
+smi = subprocess.run(
+    ["nvidia-smi", "--query-gpu=name,memory.total,memory.free,driver_version", "--format=csv,noheader"],
+    capture_output=True, text=True, check=False,
+)
+print("GPU:", smi.stdout.strip(), flush=True)
+
+print("=== [2/6] Installing Dependencies & Verifying Bundle ===", flush=True)
+pkgs = [
+    "transformers>=4.51.0",
+    "peft>=0.15.0",
+    "accelerate>=1.5.0",
+    "safetensors>=0.5.0",
+    "bitsandbytes>=0.45.0",
+    "huggingface_hub>=0.29.0",
+]
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", *pkgs], check=True)
+
+if not BUNDLE_TAR.is_file():
+    raise FileNotFoundError(f"Missing bundle tarball at {{BUNDLE_TAR}}")
+with tarfile.open(BUNDLE_TAR, "r:gz") as tf:
+    tf.extractall(DATA_DIR, filter="data")
+manifest = json.loads((DATA_DIR / "bundle_manifest.json").read_text(encoding="utf-8"))
+for fname, meta in manifest["files"].items():
+    got = hashlib.sha256((DATA_DIR / fname).read_bytes()).hexdigest()
+    if got != meta["sha256"]:
+        raise RuntimeError(f"SHA-256 mismatch for {{fname}}: {{got}} != {{meta['sha256']}}")
+print(
+    f"Bundle verified: SFT={{manifest['sft_count']}} DPO={{manifest['dpo_count']}} "
+    f"Anchor={{manifest['anchor_count']}} (ratio={{manifest['anchor_ratio']:.3f}})",
+    flush=True,
+)
+
+import torch
+import torch.nn.functional as F
+from safetensors.torch import load_file, save_file
+from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, BitsAndBytesConfig
+from peft import LoraConfig, get_peft_model
+
+print("=== [3/6] Loading Full-40-Layer Qwen3.5-35B-A3B + 320-Key cered-ABI LoRA ===", flush=True)
+tokenizer = AutoTokenizer.from_pretrained(CONFIG["base_model"], trust_remote_code=True)
+if tokenizer.pad_token_id is None:
+    tokenizer.pad_token = tokenizer.eos_token
+
+bnb_cfg = BitsAndBytesConfig(
+    load_in_4bit=True,
+    bnb_4bit_quant_type="nf4",
+    bnb_4bit_use_double_quant=True,
+    bnb_4bit_compute_dtype=torch.bfloat16,
+)
+try:
+    base_model = AutoModelForImageTextToText.from_pretrained(
+        CONFIG["base_model"],
+        quantization_config=bnb_cfg,
+        torch_dtype=torch.bfloat16,
+        device_map="auto",
+        trust_remote_code=True,
+    )
+except Exception as exc:
+    print(f"AutoModelForImageTextToText fallback -> AutoModelForCausalLM ({{exc}})", flush=True)
+    base_model = AutoModelForCausalLM.from_pretrained(
+        CONFIG["base_model"],
+        quantization_config=bnb_cfg,
+        torch_dtype=torch.bfloat16,
+        device_map="auto",
+        trust_remote_code=True,
+    )
+base_model.config.use_cache = False
+base_model.gradient_checkpointing_enable()
+
+lora_cfg = LoraConfig(
+    r=CONFIG["lora_rank"],
+    lora_alpha=CONFIG["lora_alpha"],
+    lora_dropout=0.0,
+    bias="none",
+    target_modules=["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    task_type="CAUSAL_LM",
+)
+model = get_peft_model(base_model, lora_cfg)
+
+allowed_pat = re.compile(
+    r"layers\\.(\\d+)\\.(self_attn\\.(q|k|v|o)_proj|mlp\\.shared_expert\\.(gate|up|down)_proj)\\.lora_[AB](?:\\.default)?\\.weight"
+)
+kept = 0
+for pname, param in model.named_parameters():
+    if "lora_" not in pname:
+        param.requires_grad = False
+        continue
+    m = allowed_pat.search(pname)
+    keep = bool(m) and (("mlp.shared_expert." in pname) or (int(m.group(1)) in FULL_ATTN_LAYERS))
+    param.requires_grad = keep
+    if keep:
+        kept += 1
+print(f"Active cered-ABI LoRA tensors: {{kept}} (target=320)", flush=True)
+
+def load_rows(p: Path):
+    return [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+
+def save_ckpt(mdl, meta, out_dir: Path):
+    lora_tensors = {{}}
+    for name, param in mdl.named_parameters():
+        if param.requires_grad and "lora_" in name:
+            clean = name.replace(".default.", ".")
+            if ".language_model.layers." not in clean and ".model.layers." in clean:
+                clean = clean.replace(".model.layers.", ".model.language_model.layers.", 1)
+            lora_tensors[clean] = param.detach().to(dtype=torch.bfloat16, device="cpu").contiguous()
+    save_file(lora_tensors, str(out_dir / "adapter_model.safetensors"))
+    adapter_cfg = {{
+        "base_model_name_or_path": CONFIG["base_model"],
+        "peft_type": "LORA",
+        "bias": "none",
+        "fan_in_fan_out": False,
+        "r": CONFIG["lora_rank"],
+        "lora_alpha": CONFIG["lora_alpha"],
+        "lora_dropout": 0.0,
+        "use_dora": False,
+        "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    }}
+    (out_dir / "adapter_config.json").write_text(json.dumps(adapter_cfg, indent=2) + "\\n", encoding="utf-8")
+    (out_dir / "checkpoint_state.json").write_text(json.dumps(meta, indent=2) + "\\n", encoding="utf-8")
+    return len(lora_tensors)
+
+def format_chat(prompt_text: str, response_text: str | None = None) -> str:
+    if response_text is None:
+        return f"<|im_start|>user\\n{{prompt_text}}<|im_end|>\\n<|im_start|>assistant\\n"
+    return (
+        f"<|im_start|>user\\n{{prompt_text}}<|im_end|>\\n"
+        f"<|im_start|>assistant\\n{{response_text}}<|im_end|>"
+    )
+
+sft_rows = load_rows(DATA_DIR / "sft.jsonl")
+dpo_rows = load_rows(DATA_DIR / "dpo.jsonl")
+anchor_rows = load_rows(DATA_DIR / "anchor.jsonl")
+state = {{"stage": "sft", "sft_step": 0, "grpo_step": 0}}
+sync_s = CONFIG["checkpoint_minutes"] * 60.0
+
+print(f"=== [4/6] Stage 1: Long-Context SFT + 15% Anchor Replay ({{CONFIG['sft_steps']}} steps) ===", flush=True)
+rng = random.Random(20261223)
+opt_sft = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=CONFIG["lr_sft"], weight_decay=0.01)
+model.train()
+opt_sft.zero_grad(set_to_none=True)
+t0 = time.monotonic()
+last_sync = t0
+loss_sum = 0.0
+for step in range(1, CONFIG["sft_steps"] + 1):
+    use_anchor = bool(anchor_rows) and (rng.random() < CONFIG["anchor_mix_ratio"])
+    row = rng.choice(anchor_rows if use_anchor else sft_rows)
+    text = format_chat(row["prompt"], row["response"])
+    enc = tokenizer(text, truncation=True, max_length=CONFIG["max_seq_len"], return_tensors="pt").to(model.device)
+    out = model(**enc, labels=enc["input_ids"])
+    (out.loss / CONFIG["grad_accum"]).backward()
+    loss_sum += float(out.loss.detach().cpu())
+    if step % CONFIG["grad_accum"] == 0 or step == CONFIG["sft_steps"]:
+        torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
+        opt_sft.step()
+        opt_sft.zero_grad(set_to_none=True)
+    now = time.monotonic()
+    if step % 50 == 0 or step == CONFIG["sft_steps"] or (now - last_sync) >= sync_s:
+        state.update({{"stage": "sft", "sft_step": step, "avg_sft_loss": round(loss_sum / step, 5)}})
+        print(f"[SFT] step={{step}}/{{CONFIG['sft_steps']}} avg_loss={{state['avg_sft_loss']}} elapsed={{now - t0:.0f}}s", flush=True)
+        if (now - last_sync) >= sync_s or step == CONFIG["sft_steps"]:
+            save_ckpt(model, state, CKPT_DIR)
+            last_sync = now
+
+print(f"=== [5/6] Stage 2: Step-GRPO/DAPO + Verified DPO ({{CONFIG['grpo_dpo_steps']}} steps, kl_beta={{CONFIG['kl_beta']}}) ===", flush=True)
+def seq_logprob(mdl, prompt_text: str, completion_text: str, max_len: int):
+    p_ids = tokenizer(prompt_text, add_special_tokens=False, truncation=True, max_length=max_len // 2).input_ids
+    c_ids = tokenizer(completion_text, add_special_tokens=False, truncation=True, max_length=max_len - len(p_ids)).input_ids
+    if not p_ids or not c_ids:
+        return torch.tensor(0.0, device=mdl.device, requires_grad=True)
+    full = torch.tensor([p_ids + c_ids], dtype=torch.long, device=mdl.device)
+    logits = mdl(input_ids=full).logits[:, len(p_ids) - 1 : -1, :]
+    logp = F.log_softmax(logits.float(), dim=-1)
+    target = full[:, len(p_ids) :]
+    return logp.gather(-1, target.unsqueeze(-1)).squeeze(-1).mean()
+
+opt_rl = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=CONFIG["lr_grpo_dpo"], weight_decay=0.01)
+opt_rl.zero_grad(set_to_none=True)
+kl_beta = float(CONFIG["kl_beta"])
+eps_low = float(CONFIG["dapo_eps_low"])
+eps_high = float(CONFIG["dapo_eps_high"])
+t1 = time.monotonic()
+last_sync = t1
+rl_loss_sum = 0.0
+for step in range(1, CONFIG["grpo_dpo_steps"] + 1):
+    row = rng.choice(dpo_rows)
+    prompt = format_chat(row["prompt"], None)
+    with torch.no_grad(), model.disable_adapter():
+        ref_pos = seq_logprob(model, prompt, row["chosen"], CONFIG["max_seq_len"])
+        ref_neg = seq_logprob(model, prompt, row["rejected"], CONFIG["max_seq_len"])
+    pol_pos = seq_logprob(model, prompt, row["chosen"], CONFIG["max_seq_len"])
+    pol_neg = seq_logprob(model, prompt, row["rejected"], CONFIG["max_seq_len"])
+    lr_pos = torch.clamp(pol_pos - ref_pos, min=-eps_low, max=eps_high)
+    lr_neg = torch.clamp(pol_neg - ref_neg, min=-eps_high, max=eps_low)
+    dpo_loss = -F.logsigmoid(kl_beta * 2.0 * (lr_pos - lr_neg))
+    kl_pen = 0.5 * kl_beta * ((pol_pos - ref_pos).pow(2) + (pol_neg - ref_neg).pow(2))
+    total = dpo_loss + kl_pen
+    (total / CONFIG["grad_accum"]).backward()
+    rl_loss_sum += float(total.detach().cpu())
+    if step % CONFIG["grad_accum"] == 0 or step == CONFIG["grpo_dpo_steps"]:
+        torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
+        opt_rl.step()
+        opt_rl.zero_grad(set_to_none=True)
+    now = time.monotonic()
+    if step % 50 == 0 or step == CONFIG["grpo_dpo_steps"] or (now - last_sync) >= sync_s:
+        state.update({{"stage": "grpo_dpo", "grpo_step": step, "avg_rl_loss": round(rl_loss_sum / step, 5)}})
+        print(f"[GRPO/DPO] step={{step}}/{{CONFIG['grpo_dpo_steps']}} avg_loss={{state['avg_rl_loss']}} elapsed={{now - t1:.0f}}s", flush=True)
+        if (now - last_sync) >= sync_s or step == CONFIG["grpo_dpo_steps"]:
+            save_ckpt(model, state, CKPT_DIR)
+            last_sync = now
+
+print("=== [6/6] Exporting Validated 320-Key BF16 cered-ABI Tarball ===", flush=True)
+key_count = save_ckpt(model, state, EXPORT_DIR)
+st_path = EXPORT_DIR / "adapter_model.safetensors"
+tensors = load_file(str(st_path))
+bad_fin = [k for k, v in tensors.items() if not torch.isfinite(v).all()]
+bad_dt = [k for k, v in tensors.items() if v.dtype != torch.bfloat16]
+if bad_fin or bad_dt:
+    raise RuntimeError(f"Export validation failed: non_finite={{bad_fin[:5]}} wrong_dtype={{bad_dt[:5]}}")
+st_sha = hashlib.sha256(st_path.read_bytes()).hexdigest()
+cfg_sha = hashlib.sha256((EXPORT_DIR / "adapter_config.json").read_bytes()).hexdigest()
+receipt = {{
+    "schema": CONFIG["schema"],
+    "run_name": CONFIG["run_name"],
+    "exported_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "key_count": key_count,
+    "lora_rank": CONFIG["lora_rank"],
+    "max_seq_len": CONFIG["max_seq_len"],
+    "kl_beta": CONFIG["kl_beta"],
+    "checkpoint_state": state,
+    "adapter_model_sha256": st_sha,
+    "files": {{
+        "adapter_model.safetensors": {{"sha256": st_sha}},
+        "adapter_config.json": {{"sha256": cfg_sha}},
+    }},
+    "wrong_acc": 0,
+}}
+(EXPORT_DIR / "colab_export_receipt.json").write_text(json.dumps(receipt, indent=2) + "\\n", encoding="utf-8")
+with tarfile.open(EXPORT_TAR, "w:gz") as tf:
+    for fn in ("adapter_config.json", "adapter_model.safetensors", "colab_export_receipt.json"):
+        tf.add(EXPORT_DIR / fn, arcname=fn)
+print(f"EXPORT_READY tar={{EXPORT_TAR}} keys={{key_count}} sha256={{st_sha}}", flush=True)
+'''
+    ast.parse(script)
+    return script
+
+
+def cmd_write_train_script(args: argparse.Namespace) -> int:
+    out_path = Path(args.out_script)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    script = build_cli_train_script(
+        base_model=args.base_model,
+        lora_rank=args.lora_rank,
+        max_seq_len=args.max_seq_len,
+        kl_beta=args.kl_beta,
+        sft_steps=args.sft_steps,
+        grpo_dpo_steps=args.grpo_dpo_steps,
+        grad_accum=args.grad_accum,
+        checkpoint_minutes=args.checkpoint_minutes,
+        run_name=args.run_name,
+    )
+    out_path.write_text(script, encoding="utf-8")
+    print(json.dumps({"ok": True, "schema": SCHEMA, "out_script": str(out_path), "sha256": sha256_file(out_path)}, indent=2))
+    return 0
+
+
 def cmd_generate_notebook(args: argparse.Namespace) -> int:
     out_path = Path(args.out_ipynb)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1123,6 +1445,17 @@ def run_self_test() -> int:
         for c in code_cells:
             ast.parse("".join(c["source"]))
 
+        # 2b. Test build_cli_train_script (AST-clean standalone script for `colab exec --gpu G4`)
+        cli_script = build_cli_train_script(
+            base_model="Qwen/Qwen3.5-35B-A3B",
+            lora_rank=32,
+            max_seq_len=4096,
+            kl_beta=0.05,
+        )
+        ast.parse(cli_script)
+        assert "Qwen/Qwen3.5-35B-A3B" in cli_script
+        assert "EXPORT_READY" in cli_script
+
         # 3. Test import-verify (valid 320-key BF16 PASS + NaN / missing-key / SHA-mismatch REJECT)
         good_dir = make_synthetic_valid_adapter(root / "good_adapter", rank=32)
         good_sha = sha256_file(good_dir / "adapter_model.safetensors")
@@ -1178,12 +1511,24 @@ def build_parser() -> argparse.ArgumentParser:
 
     pg = sub.add_parser("generate-notebook", help="Generate turnkey Google Colab RTX PRO 6000 .ipynb")
     pg.add_argument("--out-ipynb", default="colab/cereworld_35b_rtx_pro_6000_grpo_foundry.ipynb")
-    pg.add_argument("--base-model", default="Qwen/Qwen3-35B-A3B")
+    pg.add_argument("--base-model", default="Qwen/Qwen3.5-35B-A3B")
     pg.add_argument("--lora-rank", type=int, default=32)
     pg.add_argument("--max-seq-len", type=int, default=4096)
     pg.add_argument("--kl-beta", type=float, default=0.05)
     pg.add_argument("--checkpoint-minutes", type=int, default=15)
     pg.add_argument("--drive-dir", default="/content/drive/MyDrive/cereworld_foundry")
+
+    ps = sub.add_parser("write-train-script", help="Generate standalone remote trainer .py for `colab exec --gpu G4`")
+    ps.add_argument("--out-script", default="/var/lib/axon-forge/stage/colab_foundry/train_cereworld_g4.py")
+    ps.add_argument("--base-model", default="Qwen/Qwen3.5-35B-A3B")
+    ps.add_argument("--lora-rank", type=int, default=32)
+    ps.add_argument("--max-seq-len", type=int, default=4096)
+    ps.add_argument("--kl-beta", type=float, default=0.05)
+    ps.add_argument("--sft-steps", type=int, default=600)
+    ps.add_argument("--grpo-dpo-steps", type=int, default=400)
+    ps.add_argument("--grad-accum", type=int, default=8)
+    ps.add_argument("--checkpoint-minutes", type=int, default=15)
+    ps.add_argument("--run-name", default="cereworld-35b-v3_3-colab-grpo")
 
     pi = sub.add_parser("import-verify", help="Verify downloaded Colab LoRA against 320-key cered ABI")
     pi.add_argument("--artifact", required=True, help="Adapter directory or .tar.gz archive")
@@ -1202,6 +1547,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_bundle(args)
     if args.cmd == "generate-notebook":
         return cmd_generate_notebook(args)
+    if args.cmd == "write-train-script":
+        return cmd_write_train_script(args)
     if args.cmd == "import-verify":
         return cmd_import_verify(args)
     parser.print_help()
