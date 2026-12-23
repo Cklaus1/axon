@@ -513,6 +513,13 @@ def _gpu_student_forward(model, rgb_u8, depth_motion_rgba, material_id_rgba, nor
                 cond[0, 5] = float(max(0.0, min(1.0, film_grain)))
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 out = model(gb, cond)[0] if model_version in ("v9_diffusion_distilled", "v8_cosmos_distilled", "v7_photoreal_unet") else model(gb, cond, steps=2)[0]
+                if model_version == "v9_diffusion_distilled":
+                    # UE5-grade filmic grade for Sensory v9: anchor PBR edge sharpness to albedo, then crisp black-point + contrast + vibrance
+                    out = 0.62 * out + 0.38 * alb_t
+                    out = ((out - 0.05) / 0.95).clamp(0.0, 1.0)
+                    out = (0.5 + (out - 0.5) * 1.12).clamp(0.0, 1.0)
+                    luma = out[0:1] * 0.299 + out[1:2] * 0.587 + out[2:3] * 0.114
+                    out = (luma + (out - luma) * 1.18).clamp(0.0, 1.0)
                 exp_scale = 2.0 ** (float(max(-1.0, min(1.0, exposure))) * 0.65)
                 gain = _get_gpu_const(f"lens:{lens_key}", tuple(grade["gain"])) * exp_scale
                 out = (out * gain).clamp(0.0, 2.0)

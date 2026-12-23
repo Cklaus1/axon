@@ -403,20 +403,16 @@ pub fn build_world_scene_mesh_for_world(
     // Per-world bespoke sculpted + CereBuild hero `.glb` landmarks, vehicles, trees & signage!
     let kits = media.join("cerebuild_modular_kits");
     let trees = media.join("cerebuild_trees");
-    let signs = media.join("signage").join(world_id);
-    let scars = media.join("scars").join(world_id);
 
     let placements: Vec<(PathBuf, [f32; 3], f32, f32)> = match world_id {
         "sunset_speedway" => vec![
             (pick_first_existing(&[sculpted_v2.join("sunset_speedway_gt07_hero.glb"), media.join("crimson_coupe_hero.glb"), media.join("vehicles/vehicle_sunset_speedway_solaris_gt_07.glb")]), [0.7, 0.06, 6.0], 1.55, 0.55),
             (pick_first_existing(&[sculpted_v2.join("sunset_speedway_gt11_rival.glb"), media.join("vehicles/vehicle_sunset_speedway_solaris_gt_11.glb")]), [-3.4, 0.06, 4.3], 1.50, 0.30),
             (pick_first_existing(&[sculpted_v2.join("sunset_speedway_landmark.glb"), media.join("sunset_speedway_hero_podium.glb")]), [5.2, 0.05, 0.2], 5.6, -0.35),
-            (signs.join("sign_sunset_speedway_pacific_start_gantry.glb"), [5.8, 0.05, 2.2], 2.4, -0.35),
             (pick_first_existing(&[sculpted_v3.join("sunset_speedway_gantry.glb"), kits.join("mod_sunset_speedway_arch_grand_span.glb")]), [0.0, 0.02, -5.5], 7.4, 0.0),
             (pick_first_existing(&[sculpted_v3.join("sunset_speedway_pit_booth.glb"), kits.join("mod_sunset_speedway_market_stall_canopy.glb")]), [6.8, 0.05, 2.8], 3.8, -0.35),
             (pick_first_existing(&[sculpted_v2.join("sunset_speedway_tree.glb"), trees.join("tree_sunset_speedway_cliffside_cypress.glb")]), [-7.5, 0.05, 1.5], 7.2, 0.2),
             (pick_first_existing(&[sculpted_v2.join("sunset_speedway_tree.glb"), trees.join("tree_sunset_speedway_coastal_eucalyptus.glb")]), [8.2, 0.05, -1.2], 6.8, -0.8),
-            (scars.join("scar_sunset_speedway_pacific_turn_curb_plaque_after.glb"), [4.2, 0.08, 6.5], 1.5, -0.3),
         ],
         "neon_harbor" => vec![
             (pick_first_existing(&[sculpted_v2.join("neon_harbor_landmark.glb"), kits.join("cyber_megatower_cerebuild_v2.glb")]), [-1.2, 0.02, -5.8], 13.5, 0.12),
@@ -426,7 +422,6 @@ pub fn build_world_scene_mesh_for_world(
             (pick_first_existing(&[sculpted_v3.join("prop_cyber_lamppost.glb"), kits.join("mod_neon_harbor_street_lamppost_hero.glb")]), [-3.6, 0.05, 5.4], 4.6, 0.4),
             (pick_first_existing(&[sculpted_v2.join("neon_harbor_tree.glb"), trees.join("tree_neon_harbor_cyber_bonsai_planter.glb")]), [5.6, 0.05, 4.4], 2.9, 0.4),
             (pick_first_existing(&[sculpted_v2.join("neon_harbor_tree.glb"), trees.join("tree_neon_harbor_hydroponic_bamboo.glb")]), [-6.6, 0.05, 0.8], 3.4, -0.6),
-            (signs.join("sign_neon_harbor_echo9_tower_plaque.glb"), [5.2, 0.05, 2.2], 1.9, -0.3),
         ],
         "sunken_catacombs" => vec![
             (pick_first_existing(&[sculpted_v2.join("sunken_catacombs_landmark.glb"), kits.join("catacombs_vault_canopy_cerebuild_v2.glb")]), [0.0, 0.02, -4.0], 9.4, 0.0),
@@ -438,7 +433,6 @@ pub fn build_world_scene_mesh_for_world(
             (pick_first_existing(&[sculpted_v3.join("prop_gothic_brazier.glb"), kits.join("mod_sunken_catacombs_prop_brazier_basin.glb")]), [2.8, 0.08, 6.0], 1.9, 0.5),
             (pick_first_existing(&[sculpted_v2.join("sunken_catacombs_tree.glb"), trees.join("tree_sunken_catacombs_biolum_fungal_tree.glb")]), [5.5, 0.05, 4.6], 4.2, 0.2),
             (pick_first_existing(&[sculpted_v2.join("sunken_catacombs_tree.glb"), trees.join("tree_sunken_catacombs_gnarled_crypt_root.glb")]), [-5.8, 0.05, 4.2], 3.8, -0.7),
-            (signs.join("sign_sunken_catacombs_cistern_ward_plaque.glb"), [5.0, 0.05, 2.4], 1.7, -0.25),
         ],
         "founders_campus" => vec![
             (pick_first_existing(&[sculpted_v3.join("founders_campus_landmark.glb"), sculpted_v2.join("founders_campus_landmark.glb"), kits.join("mod_founders_campus_arch_grand_span.glb")]), [0.0, 0.02, -4.0], 8.6, 0.0),
@@ -447,7 +441,6 @@ pub fn build_world_scene_mesh_for_world(
             (pick_first_existing(&[sculpted_v2.join("founders_campus_tree.glb"), trees.join("tree_founders_campus_campus_olive.glb")]), [-6.6, 0.05, 1.2], 5.6, 0.2),
             (pick_first_existing(&[sculpted_v2.join("founders_campus_tree.glb"), trees.join("tree_founders_campus_coastal_palm.glb")]), [7.0, 0.05, 0.4], 6.0, -0.8),
             (pick_first_existing(&[sculpted_v2.join("founders_campus_tree.glb"), trees.join("tree_founders_campus_coastal_palm.glb")]), [-8.2, 0.05, -2.8], 6.6, 1.1),
-            (signs.join("sign_founders_campus_glass_lab_facade.glb"), [5.2, 0.05, 1.8], 1.9, -0.3),
         ],
         "zen_sanctuary" => vec![
             (pick_first_existing(&[sculpted_v2.join("zen_sanctuary_landmark.glb"), kits.join("mod_zen_sanctuary_arch_grand_span.glb")]), [0.0, 0.02, -3.2], 8.6, 0.0),
@@ -456,7 +449,6 @@ pub fn build_world_scene_mesh_for_world(
             (pick_first_existing(&[sculpted_v2.join("zen_sanctuary_tree.glb"), trees.join("tree_zen_sanctuary_kyoto_red_maple.glb")]), [-5.8, 0.05, 2.6], 6.4, 0.3),
             (pick_first_existing(&[sculpted_v2.join("zen_sanctuary_tree.glb"), trees.join("tree_zen_sanctuary_kyoto_red_maple.glb")]), [6.0, 0.05, 1.8], 6.2, -0.7),
             (pick_first_existing(&[sculpted_v2.join("zen_sanctuary_tree.glb"), trees.join("tree_zen_sanctuary_bamboo_grove_clump.glb")]), [-7.8, 0.05, -2.4], 7.0, 1.2),
-            (signs.join("sign_zen_sanctuary_cloud_bell_plaque.glb"), [4.8, 0.05, 3.0], 1.6, -0.3),
         ],
         "taste_arena" => vec![
             (pick_first_existing(&[sculpted_v2.join("taste_arena_landmark.glb"), kits.join("culinary_hearth_urn_cerebuild_v2.glb")]), [0.6, 0.06, 3.4], 3.4, 0.0),
@@ -467,16 +459,13 @@ pub fn build_world_scene_mesh_for_world(
             (pick_first_existing(&[sculpted_v3.join("prop_gothic_brazier.glb"), kits.join("mod_taste_arena_prop_brazier_basin.glb")]), [3.2, 0.08, 6.2], 1.8, 0.4),
             (pick_first_existing(&[sculpted_v2.join("taste_arena_tree.glb"), trees.join("tree_taste_arena_amphitheater_fig.glb")]), [-7.2, 0.05, 0.2], 6.4, 0.2),
             (pick_first_existing(&[sculpted_v2.join("taste_arena_tree.glb"), trees.join("tree_taste_arena_citrus_terrace_tree.glb")]), [7.4, 0.05, 0.0], 6.0, -0.8),
-            (signs.join("sign_taste_arena_amphitheater_banner.glb"), [5.2, 0.05, 1.8], 1.9, -0.3),
         ],
         "chat_sandbox" => vec![
             (pick_first_existing(&[sculpted_v3.join("chat_sandbox_landmark.glb"), sculpted_v2.join("chat_sandbox_landmark.glb"), kits.join("mod_chat_sandbox_arch_grand_span.glb")]), [0.0, 0.02, -3.4], 7.4, 0.0),
             (pick_first_existing(&[sculpted_v3.join("prop_kyoto_stone_lantern.glb"), kits.join("mod_chat_sandbox_street_lantern_stone.glb")]), [-3.4, 0.08, 5.2], 2.3, 0.1),
             (pick_first_existing(&[sculpted_v3.join("prop_kyoto_stone_lantern.glb"), kits.join("mod_chat_sandbox_street_lantern_stone.glb")]), [3.6, 0.08, 5.2], 2.3, -0.2),
-            (kits.join("mod_chat_sandbox_prop_bench_seating.glb"), [1.8, 0.08, 5.8], 1.2, -0.25),
             (pick_first_existing(&[sculpted_v2.join("chat_sandbox_tree.glb"), trees.join("tree_chat_sandbox_courtyard_maple.glb")]), [-5.6, 0.05, 2.2], 6.2, 0.4),
             (pick_first_existing(&[sculpted_v2.join("chat_sandbox_tree.glb"), trees.join("tree_chat_sandbox_lakeside_willow.glb")]), [6.0, 0.05, 1.4], 6.4, -0.9),
-            (signs.join("sign_chat_sandbox_go_salon_board.glb"), [4.8, 0.05, 3.0], 1.6, -0.3),
         ],
         _ => vec![
             // aethergate_frontier
@@ -487,11 +476,47 @@ pub fn build_world_scene_mesh_for_world(
             (pick_first_existing(&[sculpted_v3.join("prop_gothic_brazier.glb"), kits.join("mod_aethergate_frontier_prop_brazier_basin.glb")]), [-2.8, 0.08, 6.2], 1.8, 0.0),
             (pick_first_existing(&[sculpted_v2.join("aethergate_frontier_tree.glb"), trees.join("tree_aethergate_frontier_ancient_oak.glb")]), [-7.4, 0.05, 0.6], 7.4, 0.2),
             (pick_first_existing(&[sculpted_v2.join("aethergate_frontier_tree.glb"), trees.join("tree_aethergate_frontier_river_willow.glb")]), [7.6, 0.05, 0.2], 7.0, -0.9),
-            (signs.join("sign_aethergate_frontier_guildhouse_sign.glb"), [5.0, 0.05, 2.2], 1.8, -0.3),
         ],
     };
 
-    for (p, pos, th, yaw) in placements {
+    // Real sculpted UV-textured PBR NPCs grounded at natural plaza positions facing inward
+    let npcs: Vec<(PathBuf, [f32; 3], f32, f32)> = match world_id {
+        "sunset_speedway" => vec![
+            (media.join("torque_tuner_npc.glb"), [3.4, 0.06, 5.2], 2.05, -0.45),
+            (media.join("vega_marshal_npc.glb"), [-4.6, 0.06, 6.2], 2.05, 0.55),
+        ],
+        "neon_harbor" => vec![
+            (media.join("detective_vance_npc.glb"), [2.4, 0.06, 4.6], 2.05, -0.40),
+            (media.join("dr_sera_clinic_npc.glb"), [-3.4, 0.06, 2.8], 1.98, 0.35),
+        ],
+        "sunken_catacombs" => vec![
+            (media.join("orion_npc_3d.glb"), [2.4, 0.06, 4.4], 2.10, -0.38),
+            (media.join("melete_guardian_hero.glb"), [-3.2, 0.06, 2.2], 2.02, 0.30),
+        ],
+        "founders_campus" => vec![
+            (media.join("dr_sera_clinic_npc.glb"), [2.5, 0.06, 4.8], 1.98, -0.42),
+            (media.join("echo_synth_npc.glb"), [-3.5, 0.06, 3.0], 2.02, 0.45),
+        ],
+        "zen_sanctuary" => vec![
+            (media.join("hana_keeper_npc.glb"), [2.4, 0.06, 4.6], 1.95, -0.42),
+            (media.join("kenji_artisan_npc.glb"), [-3.6, 0.06, 3.0], 2.00, 0.40),
+        ],
+        "taste_arena" => vec![
+            (media.join("kuro_chef_npc.glb"), [2.5, 0.06, 4.8], 2.02, -0.40),
+            (media.join("ash_peddler_npc.glb"), [-3.4, 0.06, 2.6], 2.00, 0.38),
+        ],
+        "chat_sandbox" => vec![
+            (media.join("hana_keeper_npc.glb"), [2.2, 0.06, 4.8], 1.95, -0.45),
+            (media.join("kenji_artisan_npc.glb"), [0.2, 0.06, 2.6], 2.00, -0.10),
+        ],
+        _ => vec![
+            // aethergate_frontier
+            (media.join("orion_npc_3d.glb"), [2.4, 0.06, 4.8], 2.10, -0.42),
+            (media.join("ash_peddler_npc.glb"), [-3.4, 0.06, 2.8], 2.00, 0.38),
+        ],
+    };
+
+    for (p, pos, th, yaw) in placements.into_iter().chain(npcs) {
         let (ok, tx) = append_glb_placed(&mut verts, &mut indices, &mut atlas, &p, pos, th, yaw, None);
         if ok {
             glb_loaded += 1;
