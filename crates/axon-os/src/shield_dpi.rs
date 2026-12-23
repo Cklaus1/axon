@@ -149,6 +149,9 @@ pub struct DissectedPacket {
     pub tls_sni: Option<String>, pub tls_alpn: Option<String>, pub tls_cipher_count: usize, pub tls_ja4: Option<String>,
     pub http_method: Option<String>, pub http_path: Option<String>, pub http_host: Option<String>, pub http_user_agent: Option<String>,
     pub ssh_banner: Option<String>, pub wireguard: bool,
+    #[serde(default)] pub quic_initial: bool,
+    #[serde(default)] pub quic_version: Option<u32>,
+    #[serde(default)] pub doh_suspected: bool,
 }
 
 fn parse_ipv4(b: &[u8]) -> Result<(IpAddr, IpAddr, u8, usize), String> {
@@ -278,11 +281,16 @@ pub fn dissect_packet(raw: &[u8]) -> Result<DissectedPacket, String> {
             let payload = &l4[8..len];
             if pkt.dst_port == Some(53) || pkt.src_port == Some(53) { parse_dns(payload, &mut pkt); }
             if payload.first() == Some(&1) && payload.len() >= 148 { pkt.wireguard = true; }
+            if (pkt.dst_port == Some(443) || pkt.src_port == Some(443)) && payload.len() >= 6 && (payload[0] & 0x80) != 0 && ((payload[0] & 0x30) >> 4) == 0 {
+                pkt.quic_initial = true; pkt.quic_version = Some(be32(payload, 1).unwrap_or(0));
+            }
             pkt.payload = payload.to_vec();
         }
         1 => { pkt.proto = "icmp".into(); pkt.payload = l4.to_vec(); }
         _ => { pkt.proto = format!("ip-{proto_num}"); pkt.payload = l4.to_vec(); }
     }
+    pkt.doh_suspected = pkt.http_path.as_deref().is_some_and(|p| p.contains("/dns-query"))
+        || pkt.tls_sni.as_deref().is_some_and(|s| matches!(s, "dns.google" | "cloudflare-dns.com" | "mozilla.cloudflare-dns.com" | "dns.quad9.net"));
     Ok(pkt)
 }
 
@@ -351,6 +359,8 @@ pub struct SuricataRule {
     pub dst_net: String, pub dst_port: String, pub msg: String,
     pub contents: Vec<(String, bool)>, // (pattern, nocase)
     pub sid: u32, pub rev: u32, pub classtype: Option<String>,
+    #[serde(default)] pub sticky_buffer: Option<String>,
+    #[serde(default)] pub flow_dir: Option<String>,
 }
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SuricataMatch { pub sid: u32, pub msg: String, pub action: String }
@@ -402,6 +412,24 @@ fn net_matches(net: &str, ip: Option<IpAddr>) -> bool {
     } else { net.parse::<IpAddr>().map(|a| a == ip).unwrap_or(false) }
 }
 
+pub fn decode_suricata_content(raw: &str) -> Vec<u8> {
+    let mut out = Vec::new(); let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '|' {
+            let mut hex = String::new();
+            for c2 in chars.by_ref() { if c2 == '|' { break; } hex.push(c2); }
+            for tok in hex.split_whitespace() {
+                if let Ok(b) = u8::from_str_radix(tok, 16) { out.push(b); }
+            }
+        } else { let mut buf = [0u8; 4]; out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes()); }
+    }
+    out
+}
+fn bytes_contains_ci(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() { return true; }
+    if needle.len() > hay.len() { return false; }
+    hay.windows(needle.len()).any(|w| w.iter().zip(needle).all(|(a, b)| a.eq_ignore_ascii_case(b)))
+}
 pub fn parse_suricata_rule(line: &str) -> Result<SuricataRule, String> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') { return Err("empty/comment rule".into()); }
@@ -413,7 +441,7 @@ pub fn parse_suricata_rule(line: &str) -> Result<SuricataRule, String> {
     let mut rule = SuricataRule {
         action: head[0].into(), proto: head[1].to_ascii_lowercase(), src_net: head[2].into(),
         src_port: parse_port(head[3])?, dst_net: head[5].into(), dst_port: parse_port(head[6])?,
-        msg: String::new(), contents: Vec::new(), sid: 0, rev: 0, classtype: None,
+        msg: String::new(), contents: Vec::new(), sid: 0, rev: 0, classtype: None, sticky_buffer: None, flow_dir: None,
     };
     // Split options on ';' respecting quotes.
     let opts = &line[open + 1..close];
@@ -436,6 +464,11 @@ pub fn parse_suricata_rule(line: &str) -> Result<SuricataRule, String> {
         } else if let Some(v) = p.strip_prefix("sid:") { rule.sid = v.trim().parse().map_err(|_| "bad sid")?; }
         else if let Some(v) = p.strip_prefix("rev:") { rule.rev = v.trim().parse().unwrap_or(1); }
         else if let Some(v) = p.strip_prefix("classtype:") { rule.classtype = Some(v.trim().trim_matches('"').into()); }
+        else if matches!(p, "http.uri" | "http.host" | "http.user_agent" | "tls.sni" | "dns.query") { rule.sticky_buffer = Some(p.into()); }
+        else if let Some(v) = p.strip_prefix("flow:") {
+            if v.contains("to_server") { rule.flow_dir = Some("to_server".into()); }
+            else if v.contains("to_client") { rule.flow_dir = Some("to_client".into()); }
+        }
         else if let Some(c) = pending_content.take() { rule.contents.push((c, false)); }
     }
     if let Some(c) = pending_content.take() { rule.contents.push((c, false)); }
@@ -473,14 +506,22 @@ impl SuricataRuleEngine {
     pub fn rules(&self) -> &[SuricataRule] { &self.rules }
     pub fn evaluate_packet(&self, pkt: &DissectedPacket) -> Vec<SuricataMatch> {
         let mut hits = Vec::new();
-        let hay = String::from_utf8_lossy(&pkt.payload);
         for r in &self.rules {
             if r.proto != "any" && r.proto != pkt.proto { continue; }
             if !net_matches(&r.src_net, pkt.src_ip) || !net_matches(&r.dst_net, pkt.dst_ip) { continue; }
             if !port_matches(&r.src_port, pkt.src_port) || !port_matches(&r.dst_port, pkt.dst_port) { continue; }
+            let buffer: &[u8] = match r.sticky_buffer.as_deref() {
+                Some("http.uri") => pkt.http_path.as_deref().unwrap_or("").as_bytes(),
+                Some("http.host") => pkt.http_host.as_deref().unwrap_or("").as_bytes(),
+                Some("http.user_agent") => pkt.http_user_agent.as_deref().unwrap_or("").as_bytes(),
+                Some("tls.sni") => pkt.tls_sni.as_deref().unwrap_or("").as_bytes(),
+                Some("dns.query") => pkt.dns_qname.as_deref().unwrap_or("").as_bytes(),
+                _ => &pkt.payload,
+            };
             let mut ok = true;
             for (pat, nocase) in &r.contents {
-                let found = if *nocase { hay.to_ascii_lowercase().contains(&pat.to_ascii_lowercase()) } else { hay.contains(pat.as_str()) };
+                let needle = decode_suricata_content(pat);
+                let found = if *nocase { bytes_contains_ci(buffer, &needle) } else { buffer.windows(needle.len().max(1)).any(|w| w == needle.as_slice()) && !needle.is_empty() || needle.is_empty() };
                 if !found { ok = false; break; }
             }
             if ok { hits.push(SuricataMatch { sid: r.sid, msg: r.msg.clone(), action: r.action.clone() }); }
@@ -634,5 +675,37 @@ mod tests {
         let ssh_f = build_eth_ipv4_tcp([10, 0, 0, 3], [10, 0, 0, 4], 40000, 22, 0x18, b"SSH-2.0-OpenSSH_9.6\r\n");
         let p_ssh = dissect_packet(&ssh_f).unwrap();
         assert_eq!(p_ssh.ssh_banner.as_deref(), Some("SSH-2.0-OpenSSH_9.6"));
+    }
+
+    #[test]
+    fn test_suricata_et_open_hex_patterns_and_sticky_buffers() {
+        let mut eng = SuricataRuleEngine::new();
+        eng.load_rules_str(concat!(
+            r#"alert tcp any any -> any any (msg:"bin"; content:"|de ad be ef|"; sid:3000001; rev:1;)"#,
+            "\n",
+            r#"alert tcp any any -> any 443 (msg:"sni"; tls.sni; content:"evil-c2"; sid:3000002; rev:1;)"#,
+            "\n",
+            r#"alert tcp any any -> any any (msg:"uri"; http.uri; content:"/dns-query"; sid:3000003; rev:1;)"#,
+            "\n",
+            r#"alert udp any any -> any 53 (msg:"dns"; dns.query; content:"tunnel"; sid:3000004; rev:1;)"#,
+        )).unwrap();
+        let bin = dissect_packet(&build_eth_ipv4_tcp([10,0,0,1],[10,0,0,2],40000,80,0x18,&[0xde,0xad,0xbe,0xef])).unwrap();
+        assert!(eng.evaluate_packet(&bin).iter().any(|h| h.sid==3000001));
+        let tls = dissect_packet(&build_eth_ipv4_tcp([10,0,0,1],[1,1,1,1],51000,443,0x18,&build_tls_client_hello("evil-c2.example","h2"))).unwrap();
+        assert!(eng.evaluate_packet(&tls).iter().any(|h| h.sid==3000002));
+        let http = dissect_packet(&build_eth_ipv4_tcp([10,0,0,1],[10,0,0,2],40000,443,0x18,b"GET /dns-query HTTP/1.1\r\nHost: x\r\n\r\n")).unwrap();
+        assert!(eng.evaluate_packet(&http).iter().any(|h| h.sid==3000003));
+        let dns_q = crate::shield_live::build_dns_query(0x1234, "tunnel.example");
+        let dns = dissect_packet(&build_eth_ipv4_udp([10,0,0,1],[8,8,8,8],53000,53,&dns_q)).unwrap();
+        assert!(eng.evaluate_packet(&dns).iter().any(|h| h.sid==3000004));
+    }
+    #[test]
+    fn test_quic_initial_and_doh_detection() {
+        let mut quic = vec![0xc0, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        quic.extend_from_slice(&[0u8; 32]);
+        let p = dissect_packet(&build_eth_ipv4_udp([10,0,0,1],[1,1,1,1],50000,443,&quic)).unwrap();
+        assert!(p.quic_initial); assert_eq!(p.quic_version, Some(1));
+        let tls = dissect_packet(&build_eth_ipv4_tcp([10,0,0,1],[1,1,1,1],51000,443,0x18,&build_tls_client_hello("dns.google","h2"))).unwrap();
+        assert!(tls.doh_suspected);
     }
 }

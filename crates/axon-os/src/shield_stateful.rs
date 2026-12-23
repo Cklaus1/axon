@@ -199,11 +199,11 @@ impl StatefulFlowTable {
             dst_port: pkt.dst_port.unwrap_or(0),
             proto: pkt.proto.clone(),
         };
-        let (is_out, n_bytes) = direction_and_bytes(&key, pkt);
-        let rec = self
-            .flows
-            .entry(key.clone())
-            .or_insert_with(|| FlowRecord::new(key.clone()));
+        let reverse_key = FlowKey { src_ip: dst, dst_ip: src, src_port: pkt.dst_port.unwrap_or(0), dst_port: pkt.src_port.unwrap_or(0), proto: pkt.proto.clone() };
+        let (effective_key, is_out) = if self.flows.contains_key(&reverse_key) { (reverse_key, false) } else { (key.clone(), true) };
+        let _ = direction_and_bytes(&effective_key, pkt);
+        let n_bytes = pkt.payload.len() as u64;
+        let rec = self.flows.entry(effective_key.clone()).or_insert_with(|| FlowRecord::new(effective_key.clone()));
         if is_out {
             rec.packets_out += 1;
             rec.bytes_out += n_bytes;
@@ -704,5 +704,18 @@ mod tests {
         // A pattern that also matches benign history must fail the FP gate.
         let bad = ShieldRsiEngine::synthesize_and_replay_rule(1002, "tcp", "80", "GET", "any", &benign, &mal);
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn bidirectional_flow_tracks_bytes_out_and_bytes_in() {
+        let mut table = StatefulFlowTable::default();
+        let req = pkt("tcp", "10.0.0.1", "10.0.0.2", 50000, 443, &"x".repeat(100));
+        table.ingest_packet(1000, &req, None);
+        let rep = pkt("tcp", "10.0.0.2", "10.0.0.1", 443, 50000, &"y".repeat(500));
+        table.ingest_packet(1001, &rep, None);
+        assert_eq!(table.flows.len(), 1);
+        let rec = table.flows.values().next().unwrap();
+        assert_eq!(rec.bytes_out, 100); assert_eq!(rec.bytes_in, 500);
+        assert_eq!(rec.packets_out, 1); assert_eq!(rec.packets_in, 1);
     }
 }
