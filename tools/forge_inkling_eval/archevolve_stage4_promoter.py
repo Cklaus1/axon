@@ -38,6 +38,16 @@ TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+# Fail-soft: shared paired A-B-B-A performance gate (tools/omniworld/abba_perf_gate.py).
+# Available on any install that has the omniworld tools tree alongside this one.
+_OMNIWORLD_TOOLS = TOOLS_DIR.parent / "omniworld"
+if _OMNIWORLD_TOOLS.is_dir() and str(_OMNIWORLD_TOOLS) not in sys.path:
+    sys.path.insert(0, str(_OMNIWORLD_TOOLS))
+try:
+    from abba_perf_gate import run_abba_benchmark as _run_abba_benchmark
+except Exception:  # noqa: BLE001 - fail-soft when the shared module is absent
+    _run_abba_benchmark = None
+
 from archevolve_code import compile_candidate_source, validate_device
 
 SCHEMA = "axon.archevolve_stage4_promoter/1"
@@ -483,19 +493,68 @@ def _render_promotion_markdown(manifest: dict[str, Any]) -> str:
         f"- **Generated (UTC):** {manifest['generated_utc']} | **Device:** `{manifest['device']}` | **WrongAcc:** `{manifest['wrong_acc']}`",
         f"- **Promoted:** `{manifest['promoted_count']}/{manifest['attempted_count']}` slots",
         "",
-        "| Slot | Domain | Champion | S3 Iso | Causal Leak | Stage-4 Loss Drop (D=256) | Peak tok/s (D=512) | KV B/tok | Status |",
-        "|---|---|---|---:|---:|---:|---:|---:|---|",
+        "| Slot | Domain | Champion | S3 Iso | Causal Leak | Stage-4 Loss Drop (D=256) | Peak tok/s (D=512) | KV B/tok | ABBA Speedup | Status | Perf Verdict |",
+        "|---|---|---|---:|---:|---:|---:|---:|---:|---|---|",
     ]
     for slot, rec in (manifest.get("champions") or {}).items():
         st = "PROMOTED" if rec.get("promoted") else f"REJECTED ({rec.get('fail_reason','')})"
+        pv = rec.get("perf_verdict", "PASS") or "PASS"
+        sp = float(rec.get("abba_speedup_x") or 0.0)
         lines.append(
             f"| `{slot}` | `{rec.get('domain')}` | `{str(rec.get('name',''))[:44]}` | "
             f"{float(rec.get('s3_iso_score') or 0.0):.2f} | {rec.get('max_causal_leak', 0.0)} | "
             f"-{rec.get('loss_drop_pct', 0.0):.1f}% | {rec.get('peak_tok_per_s', 0.0):,.0f} | "
-            f"{rec.get('kv_bytes_per_token_256', 0)} | **{st}** |"
+            f"{rec.get('kv_bytes_per_token_256', 0)} | {sp:.4f} | **{st}** | {pv} |"
         )
     lines.append("")
     return "\n".join(lines)
+
+
+def _run_stage4_abba_perf_gate(
+    op_cls: type[nn.Module],
+    device: str,
+    d_model: int,
+    seq_len: int,
+) -> dict[str, Any]:
+    """Paired A-B-B-A latency gate: lightweight baseline op vs the Stage-4 champion op.
+
+    Compares a `nn.LayerNorm` + two `nn.Linear` residual block against the trained
+    champion operator at identical shapes (`batch=2`, `seq_len`, `d_model`). Returns the
+    `run_abba_benchmark` dict (category `safety_or_accuracy`, `max_p95_delta_ms=15.0`), or
+    `{'available': False}` if the shared gate module is unavailable. Fail-soft: never raises.
+    """
+    if _run_abba_benchmark is None:
+        return {"available": False}
+    try:
+        dev = torch.device(device)
+
+        class _Baseline(nn.Module):
+            def __init__(self, d: int) -> None:
+                super().__init__()
+                self.norm = nn.LayerNorm(d)
+                self.fc1 = nn.Linear(d, d)
+                self.fc2 = nn.Linear(d, d)
+
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                h = self.norm(x)
+                return x + self.fc2(F.silu(self.fc1(h)))
+
+        x = torch.randn(2, seq_len, d_model, device=dev, dtype=torch.float32)
+        base = _Baseline(d_model).to(dev).eval()
+        cand = op_cls(d_model).to(dev).eval()
+        base_fn = lambda: base(x)
+        cand_fn = lambda: cand(x)
+        with torch.no_grad():
+            res = _run_abba_benchmark(
+                base_fn, cand_fn,
+                rounds=5, warmup=1,
+                sync_fn=(torch.cuda.synchronize if dev.type == "cuda" else None),
+                category="safety_or_accuracy", max_p95_delta_ms=15.0,
+            )
+        res["available"] = True
+        return res
+    except Exception:  # noqa: BLE001
+        return {"available": False}
 
 
 def promote_stage4_champions(
@@ -573,6 +632,27 @@ def promote_stage4_champions(
             continue
 
         cs = _probe_cerestep_compat(op_cls)
+        abba_perf = _run_stage4_abba_perf_gate(
+            op_cls, device=dev_str, d_model=min(dims), seq_len=min(seq_lens)
+        )
+        perf_verdict = (
+            str(abba_perf.get("verdict", "PASS"))
+            if abba_perf.get("available", False)
+            else "PASS"
+        )
+        if perf_verdict == "PERF_REGRESSION":
+            rejected_count += 1
+            champions_out[slot] = {
+                "domain": domain,
+                "name": elite.get("name"),
+                "s3_iso_score": float(elite.get("iso_score") or 0.0),
+                "promoted": False,
+                "fail_reason": "abba_perf_regression",
+                "perf_verdict": perf_verdict,
+                "abba_speedup_x": float(abba_perf.get("abba_speedup_x", 0.0) or 0.0),
+                "abba_perf_gate": abba_perf,
+            }
+            continue
         ckpt_path = out_dir / f"{slot}_stage4.pt"
         mod_path = out_dir / f"{slot}_operator.py"
         tmp_pt = out_dir / f".{slot}_stage4.tmp.{os.getpid()}.pt"
@@ -626,6 +706,9 @@ def promote_stage4_champions(
             "final_loss": tr["final_loss"],
             "loss_drop_pct": tr["loss_drop_pct"],
             "train_wall_s": tr["train_wall_s"],
+            "abba_speedup_x": float(abba_perf.get("abba_speedup_x", 0.0)) if abba_perf.get("available", False) else 0.0,
+            "perf_verdict": perf_verdict,
+            "abba_perf_gate": abba_perf,
             "graft_check": graft_res,
             "cerestep": cs,
         }

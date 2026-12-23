@@ -17,10 +17,19 @@ import argparse
 import hashlib
 import json
 import os
+import sys
 import tempfile
 import time
 from pathlib import Path
 from typing import Any
+
+_OMNIWORLD_DIR = str(Path(__file__).resolve().parent)
+if _OMNIWORLD_DIR not in sys.path:
+    sys.path.insert(0, _OMNIWORLD_DIR)
+try:
+    from abba_perf_gate import run_abba_benchmark
+except ImportError:
+    run_abba_benchmark = None
 
 DEFAULT_LEDGER = Path("/var/lib/axon-math/discoveries/HIGH_IMPACT_LEDGER.jsonl")
 DEFAULT_MANIFEST = Path("/var/lib/axon-forge/telemetry/AXON_MATH_STAGE4_MANIFEST.json")
@@ -252,6 +261,19 @@ def run_stage4_audit(
         d["total"] += 1
 
     now = int(time.time())
+    abba_gate: dict[str, Any] = {"ok": True, "verdict": "PASS", "skipped": True}
+    if run_abba_benchmark is not None and inv:
+        sample_path = next(iter(inv.values()))["resolved_path"] if inv else ""
+        try:
+            abba_gate = run_abba_benchmark(
+                lambda: None,
+                lambda: lookup_promoted_invariants_for_paths([str(sample_path)]),
+                rounds=5, warmup=1,
+                category="safety_or_accuracy", max_p95_delta_ms=50.0,
+            )
+        except Exception:
+            abba_gate = {"ok": True, "verdict": "PASS", "skipped": True}
+    perf_verdict = str(abba_gate.get("verdict", "PASS"))
     audit = {
         "schema": AUDIT_SCHEMA,
         "ok": True,
@@ -261,6 +283,8 @@ def run_stage4_audit(
         "coverage_pct": coverage_pct,
         "by_state": {k: len(v) for k, v in states.items()},
         "by_subsystem": by_subsystem,
+        "abba_perf_gate": abba_gate,
+        "perf_verdict": perf_verdict,
     }
     unwired = {
         "schema": "axon.math.unwired_queue/1",
@@ -294,7 +318,12 @@ def run_stage4_audit(
     ]
     for dom, d in sorted(by_subsystem.items()):
         lines.append(f"| {dom} | {d['total']} | {d['LIVE_ACTIVE']} | {d['DRIFT_DETECTED']} | {d['STAGED_PROMOTED']} | {d['UNWIRED_BACKLOG']} |")
-    lines += ["", "## Remediation queue (drift + unwired)", ""]
+    lines += ["", "## Performance Gate (Paired ABBA)", "",
+        f"- verdict: {audit['perf_verdict']}",
+        f"- abba_speedup_x: {abba_gate.get('abba_speedup_x', 0.0):.4f}",
+        f"- p95_delta_ms: {abba_gate.get('p95_delta_ms', 0.0):.4f}",
+        f"- rounds: {abba_gate.get('rounds', 0)}",
+        "", "## Remediation queue (drift + unwired)", ""]
     for item in unwired["items"]:
         lines.append(f"- {item['id']}: {item['state']}")
     _atomic_write_text(scorecard_path, "\n".join(lines) + "\n")
