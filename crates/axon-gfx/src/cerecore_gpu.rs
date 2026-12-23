@@ -92,6 +92,193 @@ fn cs_niagara_step(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+/// Retained GPU Niagara compute runner (compiles WGSL pipeline and allocates GPU buffers ONCE).
+pub struct NiagaraGpuRunner {
+    pipeline: wgpu::ComputePipeline,
+    ubuf: wgpu::Buffer,
+    #[allow(dead_code)]
+    gbuf: wgpu::Buffer,
+    pbuf: wgpu::Buffer,
+    readback: wgpu::Buffer,
+    bg: wgpu::BindGroup,
+    capacity: usize,
+    ground_len: u32,
+}
+
+impl NiagaraGpuRunner {
+    pub fn new(
+        renderer: &GBufferRenderer3D,
+        max_particles: usize,
+        ground_heights: &[f32],
+    ) -> Result<Self, String> {
+        let cap = max_particles.max(1);
+        let byte_len = cap
+            .checked_mul(std::mem::size_of::<NiagaraParticle>())
+            .ok_or("niagara capacity overflow")?;
+        let device = renderer.device();
+        let fallback_ground = [0.0f32];
+        let g_slice: &[f32] = if ground_heights.is_empty() {
+            &fallback_ground
+        } else {
+            ground_heights
+        };
+        let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("axon_gfx_niagara_cached_params"),
+            size: std::mem::size_of::<NiagaraParams>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let gbuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("axon_gfx_niagara_cached_ground"),
+            contents: bytemuck::cast_slice(g_slice),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+        let pbuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("axon_gfx_niagara_cached_particles"),
+            size: byte_len as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("axon_gfx_niagara_cached_readback"),
+            size: byte_len as u64,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("axon_gfx_niagara_cached_shader"),
+            source: wgpu::ShaderSource::Wgsl(COMPUTE_NIAGARA_COLLIDE_WGSL.into()),
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("axon_gfx_niagara_cached_bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("axon_gfx_niagara_cached_pl"),
+            bind_group_layouts: &[&bgl],
+            push_constant_ranges: &[],
+        });
+        let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("axon_gfx_niagara_cached_pipeline"),
+            layout: Some(&pl),
+            module: &shader,
+            entry_point: "cs_niagara_step",
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("axon_gfx_niagara_cached_bg"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: gbuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: pbuf.as_entire_binding() },
+            ],
+        });
+        Ok(Self {
+            pipeline,
+            ubuf,
+            gbuf,
+            pbuf,
+            readback,
+            bg,
+            capacity: cap,
+            ground_len: g_slice.len() as u32,
+        })
+    }
+
+    pub fn step(
+        &self,
+        renderer: &GBufferRenderer3D,
+        particles: &[NiagaraParticle],
+        dt: f32,
+        restitution: f32,
+    ) -> Result<Vec<NiagaraParticle>, String> {
+        if particles.is_empty() {
+            return Ok(Vec::new());
+        }
+        let n = particles.len().min(self.capacity);
+        let active = &particles[..n];
+        let byte_len = std::mem::size_of_val(active);
+        let params = NiagaraParams {
+            count: n as u32,
+            ground_len: self.ground_len,
+            dt: dt.clamp(1e-4, 0.25),
+            restitution: restitution.clamp(0.0, 0.98),
+        };
+        let device = renderer.device();
+        let queue = renderer.queue();
+        queue.write_buffer(&self.ubuf, 0, bytemuck::bytes_of(&params));
+        queue.write_buffer(&self.pbuf, 0, bytemuck::cast_slice(active));
+
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("axon_gfx_niagara_cached_enc"),
+        });
+        {
+            let mut cpass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("axon_gfx_niagara_cached_pass"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.pipeline);
+            cpass.set_bind_group(0, &self.bg, &[]);
+            cpass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
+        }
+        enc.copy_buffer_to_buffer(&self.pbuf, 0, &self.readback, 0, byte_len as u64);
+        queue.submit(Some(enc.finish()));
+
+        let slice = self.readback.slice(..byte_len as u64);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        device.poll(wgpu::Maintain::Wait);
+        match rx.recv() {
+            Ok(Ok(())) => {
+                let mapped = slice.get_mapped_range();
+                let out: Vec<NiagaraParticle> = bytemuck::cast_slice(&mapped).to_vec();
+                drop(mapped);
+                self.readback.unmap();
+                Ok(out)
+            }
+            Ok(Err(e)) => Err(format!("niagara cached readback failed: {e:?}")),
+            Err(e) => Err(format!("niagara cached channel failed: {e}")),
+        }
+    }
+}
+
 /// Step a GPU buffer of Niagara particles on Blackwell Vulkan with gravity & scene depth/height collision bounce.
 pub fn step_niagara_gpu_particles(
     renderer: &GBufferRenderer3D,

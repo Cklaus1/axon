@@ -1289,6 +1289,11 @@ pub struct FrameSurfacePool {
     rb_nrm: wgpu::Buffer,
     rb_dep: wgpu::Buffer,
     rb_mat: wgpu::Buffer,
+    b_packed_out: wgpu::Buffer,
+    rb_packed: wgpu::Buffer,
+    b_sky_ubuf: wgpu::Buffer,
+    b_sao_buf: wgpu::Buffer,
+    sao_cap_bytes: usize,
 }
 
 /// Per-instance GPU transform & tint (`VertexStepMode::Instance`) for 1-draw-call world instancing.
@@ -1769,6 +1774,109 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 "#;
 
+const SKY_PACK_WGSL: &str = r#"
+struct SkyCompUniforms {
+    width: u32,
+    height: u32,
+    sw_w: u32,
+    sw_h: u32,
+    yaw: f32,
+    pitch: f32,
+    season_code: u32,
+    has_shadow_ao: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: SkyCompUniforms;
+@group(0) @binding(1) var t_alb: texture_2d<f32>;
+@group(0) @binding(2) var t_nrm: texture_2d<f32>;
+@group(0) @binding(3) var t_dep: texture_2d<f32>;
+@group(0) @binding(4) var t_mat: texture_2d<f32>;
+@group(0) @binding(5) var pano_tex: texture_2d<f32>;
+@group(0) @binding(6) var pano_samp: sampler;
+@group(0) @binding(7) var<storage, read> sao_buf: array<u32>;
+@group(0) @binding(8) var<storage, read_write> packed_out: array<u32>;
+
+fn to_u8(v: f32) -> u32 {
+    return u32(clamp(v, 0.0, 1.0) * 255.0 + 0.5);
+}
+
+fn sample_pano(dir: vec3<f32>) -> vec3<f32> {
+    let u_coord = fract(atan2(dir.z, dir.x) / 6.28318530718 + 0.5);
+    let v_coord = clamp(0.68 - dir.y * 1.15, 0.0, 0.99);
+    return textureSampleLevel(pano_tex, pano_samp, vec2<f32>(u_coord, v_coord), 0.0).rgb;
+}
+
+@compute @workgroup_size(16, 16)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let x = gid.x;
+    let y = gid.y;
+    if x >= u.width || y >= u.height {
+        return;
+    }
+    let coord = vec2<i32>(i32(x), i32(y));
+    var col = textureLoad(t_alb, coord, 0).rgb;
+    let nrm = textureLoad(t_nrm, coord, 0).rgb;
+    let dep = textureLoad(t_dep, coord, 0).rgb;
+    let mat = textureLoad(t_mat, coord, 0).rgb;
+
+    let dr = to_u8(dep.x);
+    let dg = to_u8(dep.y);
+    let db = to_u8(dep.z);
+    let mr = to_u8(mat.x);
+    let mg = to_u8(mat.y);
+    let mb = to_u8(mat.z);
+
+    let is_sky = (dr >= 254u || dr == 0u) && mr == 0u && mg == 0u && mb == 0u;
+    let is_signage = mr >= 238u && mg >= 205u && mg <= 229u && mb >= 19u && mb <= 43u;
+    let is_water = !is_sky && mr <= 38u && mg >= 105u && mg <= 196u && mb >= 230u;
+
+    if is_sky || is_water {
+        let wf = max(1.0, f32(u.width));
+        let hf = max(1.0, f32(u.height));
+        let aspect = wf / hf;
+        let tan_half_fov = tan(0.425);
+        let cy = cos(u.yaw);
+        let sy = sin(u.yaw);
+        let cp = cos(u.pitch);
+        let sp = sin(u.pitch);
+        let fwd = vec3<f32>(sy * cp, sp, -cy * cp);
+        let right = vec3<f32>(cy, 0.0, sy);
+        let up = cross(right, fwd);
+        let ndc_x = 2.0 * ((f32(x) + 0.5) / wf) - 1.0;
+        let ndc_y = 1.0 - 2.0 * ((f32(y) + 0.5) / hf);
+        let dir = normalize(fwd + right * (ndc_x * aspect * tan_half_fov) + up * (ndc_y * tan_half_fov));
+        if is_sky {
+            col = sample_pano(dir);
+        } else {
+            let refl_dir = normalize(vec3<f32>(dir.x, abs(dir.y) + 0.08, dir.z));
+            let sky_refl = sample_pano(refl_dir);
+            let fresnel = clamp(0.22 + 0.65 * pow(1.0 - max(0.0, -dir.y), 3.0), 0.18, 0.85);
+            col = mix(col, sky_refl, fresnel);
+        }
+    } else if !is_signage && u.has_shadow_ao != 0u && u.sw_w > 0u && u.sw_h > 0u {
+        let sx = min(u.sw_w - 1u, (x * u.sw_w) / u.width);
+        let sy_q = min(u.sw_h - 1u, (y * u.sw_h) / u.height);
+        let sao = sao_buf[sy_q * u.sw_w + sx];
+        let sh = f32(sao & 255u) / 255.0;
+        let ao = f32((sao >> 8u) & 255u) / 255.0;
+        let factor = 0.84 + 0.16 * (sh * 0.55 + ao * 0.45);
+        col = col * factor;
+    }
+
+    let ar = to_u8(col.x);
+    let ag = to_u8(col.y);
+    let ab = to_u8(col.z);
+    let nr = to_u8(nrm.x);
+    let ng = to_u8(nrm.y);
+    let nb = to_u8(nrm.z);
+
+    let base = (y * u.width + x) * 3u;
+    packed_out[base] = ar | (ag << 8u) | (ab << 16u) | (nr << 24u);
+    packed_out[base + 1u] = ng | (nb << 8u) | (dr << 16u) | (dg << 24u);
+    packed_out[base + 2u] = db | (mr << 8u) | (mg << 16u) | (mb << 24u);
+}
+"#;
+
 pub struct GBufferRenderer3D {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -1782,6 +1890,8 @@ pub struct GBufferRenderer3D {
     optics_bgl: wgpu::BindGroupLayout,
     sky_comp_pipeline: wgpu::ComputePipeline,
     sky_comp_bgl: wgpu::BindGroupLayout,
+    sky_pack_pipeline: wgpu::ComputePipeline,
+    sky_pack_bgl: wgpu::BindGroupLayout,
     pano_sampler: wgpu::Sampler,
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_bgl: wgpu::BindGroupLayout,
@@ -2311,6 +2421,68 @@ impl GBufferRenderer3D {
             ..Default::default()
         });
 
+        let sky_pack_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gbuffer3d-sky-pack-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(SKY_PACK_WGSL.into()),
+        });
+        let tex_ro_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let sky_pack_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gbuffer3d-sky-pack-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                tex_ro_entry(1),
+                tex_ro_entry(2),
+                tex_ro_entry(3),
+                tex_ro_entry(4),
+                tex_ro_entry(5),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
+        });
+        let sky_pack_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gbuffer3d-sky-pack-pl"),
+            bind_group_layouts: &[&sky_pack_bgl],
+            push_constant_ranges: &[],
+        });
+        let sky_pack_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gbuffer3d-sky-pack-pipeline"),
+            layout: Some(&sky_pack_pl),
+            module: &sky_pack_shader,
+            entry_point: "cs_main",
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+
         Ok(Self {
             device,
             queue,
@@ -2324,6 +2496,8 @@ impl GBufferRenderer3D {
             optics_bgl,
             sky_comp_pipeline,
             sky_comp_bgl,
+            sky_pack_pipeline,
+            sky_pack_bgl,
             pano_sampler,
             shadow_pipeline,
             shadow_bgl,
@@ -2486,7 +2660,9 @@ impl GBufferRenderer3D {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             })
         };
@@ -2533,6 +2709,39 @@ impl GBufferRenderer3D {
                 mapped_at_creation: false,
             })
         };
+        let packed_bytes = (width as u64)
+            .checked_mul(height as u64)
+            .and_then(|v| v.checked_mul(12))
+            .ok_or("surface pool packed size overflow")?;
+        let sao_cap_bytes = ((width / 4).max(32) as usize)
+            .checked_mul((height / 4).max(18) as usize)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or("surface pool sao size overflow")?
+            .max(4);
+        let b_packed_out = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pool_packed_out"),
+            size: packed_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let rb_packed = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pool_rb_packed"),
+            size: packed_bytes,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let b_sky_ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pool_sky_ubuf"),
+            size: std::mem::size_of::<SkyCompUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let b_sao_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pool_sao_buf"),
+            size: sao_cap_bytes as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         Ok(FrameSurfacePool {
             width,
             height,
@@ -2552,6 +2761,11 @@ impl GBufferRenderer3D {
             rb_nrm: make_rb("pool_rb_nrm"),
             rb_dep: make_rb("pool_rb_dep"),
             rb_mat: make_rb("pool_rb_mat"),
+            b_packed_out,
+            rb_packed,
+            b_sky_ubuf,
+            b_sao_buf,
+            sao_cap_bytes,
         })
     }
 
@@ -2826,6 +3040,175 @@ impl GBufferRenderer3D {
             depth_motion_rgba: read_rb(&pool.rb_dep)?,
             material_id_rgba: read_rb(&pool.rb_mat)?,
         })
+    }
+
+    /// Single-encoder zero-allocation GPU path: runs 1024x1024 3x3 PCF shadow pass,
+    /// PBR G-Buffer MRT pass, and fused `SKY_PACK_WGSL` (360-deg panorama skybox + Fresnel water
+    /// + quarter-res ray shadow/AO + 12-byte/pixel RGB packing) in ONE `CommandEncoder` and ONE
+    /// contiguous `rb_packed` readback (`width * height * 12` bytes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_retained_pbr_mesh_packed_gpu(
+        &self,
+        pool: &FrameSurfacePool,
+        mesh: &GpuMeshHandle,
+        atlas: &GpuTextureAtlas,
+        uniforms: &FrameUniforms,
+        yaw: f32,
+        pitch: f32,
+        pano: &GpuPanoTexture,
+        shadow_ao_qtr: Option<(&[u8], u32, u32)>,
+        season_code: u32,
+    ) -> Result<Vec<u8>, String> {
+        let packed_bytes = (pool.width as usize)
+            .checked_mul(pool.height as usize)
+            .and_then(|v| v.checked_mul(12))
+            .ok_or("packed_gpu size overflow")?;
+        let sun = [uniforms.sun_dir_tod[0], uniforms.sun_dir_tod[1], uniforms.sun_dir_tod[2]];
+        let shadow_u = ShadowUniforms {
+            light_view_proj: compute_shadow_light_view_proj(sun),
+        };
+        let (sw_w, sw_h, has_sao): (u32, u32, u32) = match shadow_ao_qtr {
+            Some((b, sw, sh))
+                if sw > 0
+                    && sh > 0
+                    && (sw as usize) * (sh as usize) * 4 <= pool.sao_cap_bytes
+                    && b.len() >= (sw as usize) * (sh as usize) * 4 =>
+            {
+                let nbytes = (sw as usize) * (sh as usize) * 4;
+                self.queue.write_buffer(&pool.b_sao_buf, 0, &b[..nbytes]);
+                (sw, sh, 1u32)
+            }
+            _ => (1u32, 1u32, 0u32),
+        };
+        let sky_u = SkyCompUniforms {
+            width: pool.width,
+            height: pool.height,
+            sw_w,
+            sw_h,
+            yaw,
+            pitch,
+            season_code,
+            has_shadow_ao: has_sao,
+        };
+        self.queue.write_buffer(&self.shadow_ubuf, 0, bytemuck::bytes_of(&shadow_u));
+        self.queue.write_buffer(&pool.ubuf, 0, bytemuck::bytes_of(uniforms));
+        self.queue.write_buffer(&pool.b_sky_ubuf, 0, bytemuck::bytes_of(&sky_u));
+
+        let shadow_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pool_shadow_bg_packed"),
+            layout: &self.shadow_bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: self.shadow_ubuf.as_entire_binding() }],
+        });
+        let pbr_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pool_pbr_bg_packed"),
+            layout: &self.pbr_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: pool.ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas.view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&atlas.sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: self.shadow_ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.shadow_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.shadow_sampler) },
+            ],
+        });
+        let pack_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pool_sky_pack_bg"),
+            layout: &self.sky_pack_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: pool.b_sky_ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&pool.v_alb) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&pool.v_nrm) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&pool.v_dep) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&pool.v_mat) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&pano.view) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.pano_sampler) },
+                wgpu::BindGroupEntry { binding: 7, resource: pool.b_sao_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 8, resource: pool.b_packed_out.as_entire_binding() },
+            ],
+        });
+
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pool_single_enc_packed"),
+        });
+        {
+            let mut sp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pool_shadow_pass_packed"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            sp.set_pipeline(&self.shadow_pipeline);
+            sp.set_bind_group(0, &shadow_bg, &[]);
+            sp.set_vertex_buffer(0, mesh.vbuf.slice(..));
+            sp.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            sp.draw_indexed(0..mesh.index_count, 0, 0..1);
+        }
+        {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pool_pbr_pass_packed"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &pool.v_alb,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.11, g: 0.30, b: 0.54, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &pool.v_nrm,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.5, g: 0.5, b: 1.0, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &pool.v_dep,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 1.0, g: 0.5, b: 0.5, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &pool.v_mat,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    }),
+                ],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &pool.v_z,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rp.set_pipeline(&self.pbr_pipeline);
+            rp.set_bind_group(0, &pbr_bg, &[]);
+            rp.set_vertex_buffer(0, mesh.vbuf.slice(..));
+            rp.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            rp.draw_indexed(0..mesh.index_count, 0, 0..1);
+        }
+        {
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("pool_sky_pack_pass"),
+                timestamp_writes: None,
+            });
+            cp.set_pipeline(&self.sky_pack_pipeline);
+            cp.set_bind_group(0, &pack_bg, &[]);
+            cp.dispatch_workgroups(pool.width.div_ceil(16), pool.height.div_ceil(16), 1);
+        }
+        enc.copy_buffer_to_buffer(&pool.b_packed_out, 0, &pool.rb_packed, 0, packed_bytes as u64);
+        self.queue.submit(Some(enc.finish()));
+
+        let slice = pool.rb_packed.slice(..packed_bytes as u64);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("{e:?}"))?;
+        let data = slice.get_mapped_range();
+        let out = data[..packed_bytes].to_vec();
+        drop(data);
+        pool.rb_packed.unmap();
+        Ok(out)
     }
 
     /// Upload a 360-degree equirectangular RGB8 panorama to GPU memory once per (world, season).
@@ -3113,7 +3496,9 @@ impl GBufferRenderer3D {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             })
         };

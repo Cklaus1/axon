@@ -20,7 +20,8 @@ use axon_gfx::cerebuild::{
     compile_spline_streetscape, generate_parametric_building, make_look_at_view_proj, ArchStyle,
 };
 use axon_gfx::cerecore_gpu::{
-    stamp_deferred_decals_rgba, step_niagara_gpu_particles, DeferredDecal, NiagaraParticle,
+    stamp_deferred_decals_rgba, step_niagara_gpu_particles, DeferredDecal, NiagaraGpuRunner,
+    NiagaraParticle,
 };
 use axon_gfx::cerecore_tier2::{
     compute_lumen_megalights_gpu, fracture_box_voronoi, step_voronoi_shards, DynamicLight,
@@ -1251,6 +1252,82 @@ fn mul_mat4_vec4(m: &[[f32; 4]; 4], v: [f32; 4]) -> [f32; 4] {
     ]
 }
 
+/// Depth-tested Niagara particle overlay directly onto the contiguous 12-byte packed G-Buffer
+/// (`albedo` at `+0..3`, `depth` at `+6`). Zero extra RGBA conversion!
+#[allow(clippy::too_many_arguments)]
+fn composite_niagara_particles_packed12(
+    packed12: &mut [u8],
+    width: u32,
+    height: u32,
+    vp: &[[f32; 4]; 4],
+    eye: [f32; 3],
+    far_plane: f32,
+    particles: &[NiagaraParticle],
+    world_id: &str,
+) -> u32 {
+    let w = width as i32;
+    let h = height as i32;
+    let expected = (width as usize).saturating_mul(height as usize).saturating_mul(12);
+    if packed12.len() < expected {
+        return 0;
+    }
+    let is_rain = world_id == "neon_harbor";
+    let mut drawn = 0u32;
+    for p in particles {
+        let pos = [p.pos_age[0], p.pos_age[1], p.pos_age[2]];
+        let clip = mul_mat4_vec4(vp, [pos[0], pos[1], pos[2], 1.0]);
+        if clip[3] <= 0.1 {
+            continue;
+        }
+        let ndc_x = clip[0] / clip[3];
+        let ndc_y = clip[1] / clip[3];
+        if !(-1.05..=1.05).contains(&ndc_x) || !(-1.05..=1.05).contains(&ndc_y) {
+            continue;
+        }
+        let sx = ((ndc_x * 0.5 + 0.5) * (w as f32)) as i32;
+        let sy = ((0.5 - ndc_y * 0.5) * (h as f32)) as i32;
+        if sx < 0 || sx >= w || sy < 0 || sy >= h {
+            continue;
+        }
+        let dx = pos[0] - eye[0];
+        let dy = pos[1] - eye[1];
+        let dz = pos[2] - eye[2];
+        let p_depth = ((dx * dx + dy * dy + dz * dz).sqrt() / far_plane.max(1.0)).clamp(0.0, 1.0);
+        let center_idx = ((sy * w + sx) * 12) as usize;
+        let scene_depth = (packed12[center_idx + 6] as f32) / 255.0;
+        if scene_depth > 0.01 && p_depth > scene_depth + 0.04 {
+            continue;
+        }
+        let pr = (p.color_size[0] * 255.0).clamp(0.0, 255.0);
+        let pg = (p.color_size[1] * 255.0).clamp(0.0, 255.0);
+        let pb = (p.color_size[2] * 255.0).clamp(0.0, 255.0);
+        let rad = (p.color_size[3].round() as i32).clamp(1, 3);
+        let y_ext = if is_rain { rad * 3 } else { rad };
+        let x_ext = if is_rain { 0 } else { rad };
+        for oy in -y_ext..=y_ext {
+            let py = sy + oy;
+            if py < 0 || py >= h {
+                continue;
+            }
+            for ox in -x_ext..=x_ext {
+                let px = sx + ox;
+                if px < 0 || px >= w {
+                    continue;
+                }
+                let dist_sq = (ox * ox + oy * oy) as f32;
+                let max_sq = ((x_ext.max(y_ext)).max(1) as f32).powi(2) + 0.5;
+                let alpha = (0.72 * (1.0 - dist_sq / max_sq)).clamp(0.08, 0.78);
+                let idx = ((py * w + px) * 12) as usize;
+                packed12[idx] = ((packed12[idx] as f32) * (1.0 - alpha) + pr * alpha).clamp(0.0, 255.0) as u8;
+                packed12[idx + 1] = ((packed12[idx + 1] as f32) * (1.0 - alpha) + pg * alpha).clamp(0.0, 255.0) as u8;
+                packed12[idx + 2] = ((packed12[idx + 2] as f32) * (1.0 - alpha) + pb * alpha).clamp(0.0, 255.0) as u8;
+            }
+        }
+        drawn += 1;
+    }
+    drawn
+}
+
 fn composite_niagara_particles_depth_tested(
     albedo_rgba: &mut [u8],
     depth_motion_rgba: &[u8],
@@ -1428,6 +1505,7 @@ fn run_daemon() -> Result<(), String> {
     let mut frame_counter: u64 = 0;
 
     let ground_heights = [0.08f32; 128];
+    let niagara_runner = NiagaraGpuRunner::new(&renderer, 128, &ground_heights).ok();
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
@@ -1554,6 +1632,141 @@ fn run_daemon() -> Result<(), String> {
         let cached = &world_cache[&world_key];
         let pool = &pool_cache[&(width, height)];
 
+        // Prepare cached auxiliary passes (camera-independent shadow_ao & lumen, pose-keyed 3DGS)
+        let sw_w = (width / 4).max(32);
+        let sw_h = (height / 4).max(18);
+        let sao_key = (world_key.clone(), season.clone(), sw_w, sw_h);
+        if !shadow_ao_cache.contains_key(&sao_key) {
+            let s_buf = if !cached.shadow_tris.is_empty() {
+                trace_gpu_shadows_and_ao(&renderer, sw_w, sw_h, sun_dir, &cached.shadow_tris).ok()
+            } else {
+                None
+            };
+            shadow_ao_cache.insert(sao_key.clone(), s_buf);
+        }
+        let shadow_ao_ref = shadow_ao_cache.get(&sao_key).and_then(|o| o.as_deref());
+        let hdri_ref = hdri_cache.get(&hdri_key).and_then(|o| o.as_ref());
+        let pano_ref = pano_cache.get(&hdri_key).and_then(|o| o.as_ref());
+        let gpu_pano_ref = gpu_pano_cache.get(&hdri_key).and_then(|o| o.as_ref());
+        let season_code: u32 = match season.as_str() {
+            "winter" => 1,
+            "night" => 2,
+            _ => 0,
+        };
+        let lumen_active = *lumen_cache.entry(hdri_key.clone()).or_insert_with(|| {
+            let dyn_lights = world_dynamic_lights(world_id, &season);
+            let probe_samples: Vec<SurfaceSample> = (0..16)
+                .map(|pi| SurfaceSample {
+                    pos_roughness: [-6.0 + (pi % 4) as f32 * 4.0, 1.2, 2.0 + (pi / 4) as f32 * 2.2, 0.55],
+                    normal_albedo: [0.0, 1.0, 0.0, 0.65],
+                })
+                .collect();
+            let sky_tint = match season.as_str() {
+                "night" => [0.20, 0.28, 0.55, 0.35],
+                "winter" => [0.75, 0.85, 1.0, 0.55],
+                _ => [0.85, 0.90, 1.0, 0.50],
+            };
+            compute_lumen_megalights_gpu(
+                renderer.device(),
+                renderer.queue(),
+                &probe_samples,
+                &dyn_lights,
+                sky_tint,
+            )
+            .map(|r| !r.is_empty())
+            .unwrap_or(false)
+        });
+        let water = water_map
+            .entry(world_key.clone())
+            .or_insert_with(|| ShallowWaterSim::new(32, 32, 0.35, 0.985));
+        if frame_counter % 3 == 1 {
+            let gx = 14 + ((frame_counter as usize * 3) % 5);
+            let gy = 14 + ((frame_counter as usize * 2) % 5);
+            water.add_splash(gx, gy, 3.0, 0.22);
+        }
+        water.step(1.0 / 60.0, 2.2);
+        let center_h = water.sample_height(16.0 * 0.35, 16.0 * 0.35);
+        let shards = voronoi_map.entry(world_key.clone()).or_insert_with(|| {
+            fracture_box_voronoi([0.55, 0.55, 0.55], [0.0, 0.5, 0.0], [1.0, 0.8, 0.3], 12, 2026)
+        });
+        step_voronoi_shards(shards, 1.0 / 60.0, 0.05, 0.42);
+        let voronoi_shards_active = shards.len();
+
+        // FAST PATH: Single-Encoder Vulkan (Shadow + PBR + SKY_PACK_WGSL) -> ONE readback + cached Niagara!
+        if skip_legacy_gbuf {
+            if let Some(gp) = gpu_pano_ref {
+                let t_vk = Instant::now();
+                match renderer.render_retained_pbr_mesh_packed_gpu(
+                    pool,
+                    &cached.gpu_mesh,
+                    &cached.gpu_atlas,
+                    &uniforms,
+                    yaw,
+                    pitch,
+                    gp,
+                    shadow_ao_ref.map(|b| (b, sw_w, sw_h)),
+                    season_code,
+                ) {
+                    Ok(mut packed12) => {
+                        let vulkan_ms = t_vk.elapsed().as_secs_f32() * 1000.0;
+                        let t_niag = Instant::now();
+                        let parts_vec = particles_map
+                            .entry(world_key.clone())
+                            .or_insert_with(|| init_niagara_emitter(world_id, 128));
+                        let mut depth_collisions = 0u32;
+                        let mut bounces = 0u32;
+                        let stepped_res = if let Some(ref nr) = niagara_runner {
+                            nr.step(&renderer, parts_vec, 1.0 / 60.0, 0.58)
+                        } else {
+                            step_niagara_gpu_particles(&renderer, parts_vec, &ground_heights, 1.0 / 60.0, 0.58)
+                        };
+                        if let Ok(stepped) = stepped_res {
+                            for (i, p) in stepped.into_iter().enumerate() {
+                                if p.pos_age[1] <= 0.12 { depth_collisions += 1; }
+                                if p.pos_age[1] <= 0.28 && p.vel_life[1] > 0.15 { bounces += 1; }
+                                if p.pos_age[3] >= p.vel_life[3] || p.pos_age[1] < -2.0 {
+                                    parts_vec[i] = spawn_niagara_particle(i, world_id, frame_counter);
+                                } else {
+                                    parts_vec[i] = p;
+                                }
+                            }
+                        }
+                        let drawn_particles = composite_niagara_particles_packed12(
+                            &mut packed12, width, height, &vp, eye, far_plane, parts_vec, world_id,
+                        );
+                        let niagara_ms = t_niag.elapsed().as_secs_f32() * 1000.0;
+                        let w_ok = fs::write(out_dir.join("packed_gbuf.raw"), &packed12).is_ok();
+                        let ms = t_frame.elapsed().as_secs_f32() * 1000.0;
+                        let pet_mounted = Path::new(MEDIA_ROOT)
+                            .join("sculpted_v4")
+                            .join(format!("{world_id}_pet.glb"))
+                            .is_file();
+                        if w_ok {
+                            let _ = writeln!(
+                                stdout,
+                                "{{\"ok\":true,\"daemon\":true,\"retained_gpu_pool\":true,\"single_encoder_packed\":true,\"gpu_sky_composite\":true,\"packed_gbuf\":true,\"world_id\":\"{}\",\"style\":\"{}\",\"season\":\"{}\",\"width\":{},\"height\":{},\"elapsed_ms\":{:.2},\"vulkan_ms\":{:.2},\"motion_vectors_active\":{},\"glb_assets_loaded\":{},\"pbr_atlas_tiles_packed\":{},\"pbr_textured_glbs\":{},\"shadow_map_pcf\":true,\"pano_skybox_loaded\":true,\"pet_mounted\":{},\"districts_populated\":4,\"hdri_loaded\":{},\"splat_vista_count\":{},\"ray_shadows_ao_active\":{},\"lumen_megalights_active\":{},\"deferred_decals_stamped\":0,\"voronoi_shards_active\":{},\"niagara_gpu\":{{\"active_particles\":{},\"drawn_particles\":{},\"depth_collisions\":{},\"bounces\":{},\"gpu_ms\":{:.2}}},\"shallow_water\":{{\"grid\":32,\"center_height\":{:.5}}}}}",
+                                world_id, parts[0], season, width, height, ms, vulkan_ms,
+                                motion_vectors_active, cached.glb_loaded, cached.atlas_tiles,
+                                cached.textured_glbs, pet_mounted, hdri_ref.is_some(),
+                                cached.splats.len(), shadow_ao_ref.is_some(), lumen_active,
+                                voronoi_shards_active, parts_vec.len(), drawn_particles,
+                                depth_collisions, bounces, niagara_ms, center_h
+                            );
+                        } else {
+                            let _ = writeln!(stdout, "{{\"ok\":false,\"error\":\"raw_write_failed\"}}");
+                        }
+                        let _ = stdout.flush();
+                        continue;
+                    }
+                    Err(e) => {
+                        let _ = writeln!(stdout, "{{\"ok\":false,\"error\":\"render_packed:{}\"}}", e.replace('"', "'"));
+                        let _ = stdout.flush();
+                        continue;
+                    }
+                }
+            }
+        }
+
         let t_vk = Instant::now();
         match renderer.render_retained_pbr_mesh(pool, &cached.gpu_mesh, &cached.gpu_atlas, &uniforms) {
             Ok(mut frame) => {
@@ -1588,41 +1801,7 @@ fn run_daemon() -> Result<(), String> {
                     None => (0, None),
                 };
 
-                // GPU Ray-Traced Shadows & 4-ray Hemisphere AO (camera-independent: cached per world/season/size)
-                let sw_w = (width / 4).max(32);
-                let sw_h = (height / 4).max(18);
-                let sao_key = (world_key.clone(), season.clone(), sw_w, sw_h);
-                if !shadow_ao_cache.contains_key(&sao_key) {
-                    let s_buf = if !cached.shadow_tris.is_empty() {
-                        trace_gpu_shadows_and_ao(&renderer, sw_w, sw_h, sun_dir, &cached.shadow_tris).ok()
-                    } else {
-                        None
-                    };
-                    shadow_ao_cache.insert(sao_key.clone(), s_buf);
-                }
-                let shadow_ao_ref = shadow_ao_cache.get(&sao_key).and_then(|o| o.as_deref());
-
-                // Step Shallow-Water wave simulation before compositing Fresnel water reflections
-                let water = water_map
-                    .entry(world_key.clone())
-                    .or_insert_with(|| ShallowWaterSim::new(32, 32, 0.35, 0.985));
-                if frame_counter % 3 == 1 {
-                    let gx = 14 + ((frame_counter as usize * 3) % 5);
-                    let gy = 14 + ((frame_counter as usize * 2) % 5);
-                    water.add_splash(gx, gy, 3.0, 0.22);
-                }
-                water.step(1.0 / 60.0, 2.2);
-                let center_h = water.sample_height(16.0 * 0.35, 16.0 * 0.35);
-
                 // Composite 360° Photoreal Panorama skybox + Fresnel water + GPU Ray Shadows/AO on GPU WGSL compute!
-                let hdri_ref = hdri_cache.get(&hdri_key).and_then(|o| o.as_ref());
-                let pano_ref = pano_cache.get(&hdri_key).and_then(|o| o.as_ref());
-                let gpu_pano_ref = gpu_pano_cache.get(&hdri_key).and_then(|o| o.as_ref());
-                let season_code: u32 = match season.as_str() {
-                    "winter" => 1,
-                    "night" => 2,
-                    _ => 0,
-                };
                 let mut used_gpu_sky = false;
                 if let Some(gp) = gpu_pano_ref {
                     if renderer
@@ -1661,31 +1840,6 @@ fn run_daemon() -> Result<(), String> {
                     );
                 }
 
-                // Item #8a: Lumen SDF + MegaLights ReSTIR GPU radiance pass (cached per world/season)
-                let lumen_active = *lumen_cache.entry(hdri_key.clone()).or_insert_with(|| {
-                    let dyn_lights = world_dynamic_lights(world_id, &season);
-                    let probe_samples: Vec<SurfaceSample> = (0..16)
-                        .map(|pi| SurfaceSample {
-                            pos_roughness: [-6.0 + (pi % 4) as f32 * 4.0, 1.2, 2.0 + (pi / 4) as f32 * 2.2, 0.55],
-                            normal_albedo: [0.0, 1.0, 0.0, 0.65],
-                        })
-                        .collect();
-                    let sky_tint = match season.as_str() {
-                        "night" => [0.20, 0.28, 0.55, 0.35],
-                        "winter" => [0.75, 0.85, 1.0, 0.55],
-                        _ => [0.85, 0.90, 1.0, 0.50],
-                    };
-                    compute_lumen_megalights_gpu(
-                        renderer.device(),
-                        renderer.queue(),
-                        &probe_samples,
-                        &dyn_lights,
-                        sky_tint,
-                    )
-                    .map(|r| !r.is_empty())
-                    .unwrap_or(false)
-                });
-
                 // Item #7: Stamp deferred ground decals (puddles, tire skids, embers, petals)
                 let decals = world_deferred_decals(world_id, width, height);
                 let decals_stamped = stamp_deferred_decals_rgba(
@@ -1695,21 +1849,19 @@ fn run_daemon() -> Result<(), String> {
                     &decals,
                 );
 
-                // Item #8b: Step Chaos Voronoi destructible crate/urn shards per world
-                let shards = voronoi_map.entry(world_key.clone()).or_insert_with(|| {
-                    fracture_box_voronoi([0.55, 0.55, 0.55], [0.0, 0.5, 0.0], [1.0, 0.8, 0.3], 12, 2026)
-                });
-                step_voronoi_shards(shards, 1.0 / 60.0, 0.05, 0.42);
-                let voronoi_shards_active = shards.len();
-
-                // Step Blackwell Vulkan `@compute` Niagara GPU depth-colliding particles
+                // Step Blackwell Vulkan `@compute` Niagara GPU depth-colliding particles (cached runner!)
                 let t_niag = Instant::now();
                 let parts_vec = particles_map
                     .entry(world_key.clone())
                     .or_insert_with(|| init_niagara_emitter(world_id, 128));
                 let mut depth_collisions = 0u32;
                 let mut bounces = 0u32;
-                if let Ok(stepped) = step_niagara_gpu_particles(&renderer, parts_vec, &ground_heights, 1.0 / 60.0, 0.58) {
+                let stepped_res = if let Some(ref nr) = niagara_runner {
+                    nr.step(&renderer, parts_vec, 1.0 / 60.0, 0.58)
+                } else {
+                    step_niagara_gpu_particles(&renderer, parts_vec, &ground_heights, 1.0 / 60.0, 0.58)
+                };
+                if let Ok(stepped) = stepped_res {
                     for (i, p) in stepped.into_iter().enumerate() {
                         if p.pos_age[1] <= 0.12 {
                             depth_collisions += 1;
@@ -1772,7 +1924,7 @@ fn run_daemon() -> Result<(), String> {
                 if w_ok {
                     let _ = writeln!(
                         stdout,
-                        "{{\"ok\":true,\"daemon\":true,\"retained_gpu_pool\":true,\"gpu_sky_composite\":{},\"packed_gbuf\":true,\"world_id\":\"{}\",\"style\":\"{}\",\"season\":\"{}\",\"width\":{},\"height\":{},\"elapsed_ms\":{:.2},\"vulkan_ms\":{:.2},\"motion_vectors_active\":{},\"glb_assets_loaded\":{},\"pbr_atlas_tiles_packed\":{},\"pbr_textured_glbs\":{},\"shadow_map_pcf\":true,\"pano_skybox_loaded\":{},\"pet_mounted\":{},\"districts_populated\":4,\"hdri_loaded\":{},\"splat_vista_count\":{},\"ray_shadows_ao_active\":{},\"lumen_megalights_active\":{},\"deferred_decals_stamped\":{},\"voronoi_shards_active\":{},\"niagara_gpu\":{{\"active_particles\":{},\"drawn_particles\":{},\"depth_collisions\":{},\"bounces\":{},\"gpu_ms\":{:.2}}},\"shallow_water\":{{\"grid\":32,\"center_height\":{:.5}}}}}",
+                        "{{\"ok\":true,\"daemon\":true,\"retained_gpu_pool\":true,\"single_encoder_packed\":false,\"gpu_sky_composite\":{},\"packed_gbuf\":true,\"world_id\":\"{}\",\"style\":\"{}\",\"season\":\"{}\",\"width\":{},\"height\":{},\"elapsed_ms\":{:.2},\"vulkan_ms\":{:.2},\"motion_vectors_active\":{},\"glb_assets_loaded\":{},\"pbr_atlas_tiles_packed\":{},\"pbr_textured_glbs\":{},\"shadow_map_pcf\":true,\"pano_skybox_loaded\":{},\"pet_mounted\":{},\"districts_populated\":4,\"hdri_loaded\":{},\"splat_vista_count\":{},\"ray_shadows_ao_active\":{},\"lumen_megalights_active\":{},\"deferred_decals_stamped\":{},\"voronoi_shards_active\":{},\"niagara_gpu\":{{\"active_particles\":{},\"drawn_particles\":{},\"depth_collisions\":{},\"bounces\":{},\"gpu_ms\":{:.2}}},\"shallow_water\":{{\"grid\":32,\"center_height\":{:.5}}}}}",
                         used_gpu_sky,
                         world_id,
                         parts[0],
