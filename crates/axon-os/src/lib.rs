@@ -76,6 +76,10 @@ pub mod sensor_bus;
 pub mod session_supervisor;
 pub mod shell;
 pub mod shield;
+pub mod shield_cross_os;
+pub use shield_cross_os::{
+    CrossOsEventKind, CrossOsIngestHub, CrossOsTelemetryEvent, CrossOsVerdict, EndpointOs,
+};
 pub mod shield_kernel_enforcer;
 pub mod shield_agent_canary;
 pub mod shield_capture;
