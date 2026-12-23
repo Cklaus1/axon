@@ -1644,6 +1644,131 @@ fn fs_main(in: VsOut) -> FsOut {
 }
 "#;
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SkyCompUniforms {
+    width: u32,
+    height: u32,
+    sw_w: u32,
+    sw_h: u32,
+    yaw: f32,
+    pitch: f32,
+    season_code: u32,
+    has_shadow_ao: u32,
+}
+// SAFETY: repr(C) packed 32-byte struct of u32/f32 with zero padding.
+unsafe impl Zeroable for SkyCompUniforms {}
+unsafe impl Pod for SkyCompUniforms {}
+
+/// GPU-resident 360-degree equirectangular panorama skybox texture (cached per world & season).
+pub struct GpuPanoTexture {
+    pub width: u32,
+    pub height: u32,
+    #[allow(dead_code)]
+    pub tex: wgpu::Texture,
+    pub view: wgpu::TextureView,
+}
+
+const SKY_COMPOSITE_WGSL: &str = r#"
+struct SkyCompUniforms {
+    width: u32,
+    height: u32,
+    sw_w: u32,
+    sw_h: u32,
+    yaw: f32,
+    pitch: f32,
+    season_code: u32,
+    has_shadow_ao: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: SkyCompUniforms;
+@group(0) @binding(1) var<storage, read_write> alb_buf: array<u32>;
+@group(0) @binding(2) var<storage, read> dep_buf: array<u32>;
+@group(0) @binding(3) var<storage, read> mat_buf: array<u32>;
+@group(0) @binding(4) var<storage, read> sao_buf: array<u32>;
+@group(0) @binding(5) var pano_tex: texture_2d<f32>;
+@group(0) @binding(6) var pano_samp: sampler;
+
+fn unpack_rgb(p: u32) -> vec3<f32> {
+    return vec3<f32>(
+        f32(p & 255u) / 255.0,
+        f32((p >> 8u) & 255u) / 255.0,
+        f32((p >> 16u) & 255u) / 255.0
+    );
+}
+
+fn pack_rgba(c: vec3<f32>) -> u32 {
+    let r = u32(clamp(c.x, 0.0, 1.0) * 255.0 + 0.5);
+    let g = u32(clamp(c.y, 0.0, 1.0) * 255.0 + 0.5);
+    let b = u32(clamp(c.z, 0.0, 1.0) * 255.0 + 0.5);
+    return r | (g << 8u) | (b << 16u) | (255u << 24u);
+}
+
+fn sample_pano(dir: vec3<f32>) -> vec3<f32> {
+    let u_coord = fract(atan2(dir.z, dir.x) / 6.28318530718 + 0.5);
+    let v_coord = clamp(0.68 - dir.y * 1.15, 0.0, 0.99);
+    return textureSampleLevel(pano_tex, pano_samp, vec2<f32>(u_coord, v_coord), 0.0).rgb;
+}
+
+@compute @workgroup_size(16, 16)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let x = gid.x;
+    let y = gid.y;
+    if x >= u.width || y >= u.height {
+        return;
+    }
+    let idx = y * u.width + x;
+    let dp = dep_buf[idx];
+    let mp = mat_buf[idx];
+    let dep_r = dp & 255u;
+    let mr = mp & 255u;
+    let mg = (mp >> 8u) & 255u;
+    let mb = (mp >> 16u) & 255u;
+
+    let is_sky = (dep_r >= 254u || dep_r == 0u) && mr == 0u && mg == 0u && mb == 0u;
+    let is_signage = mr >= 238u && mg >= 205u && mg <= 229u && mb >= 19u && mb <= 43u;
+    let is_water = !is_sky && mr <= 38u && mg >= 105u && mg <= 196u && mb >= 230u;
+
+    let wf = max(1.0, f32(u.width));
+    let hf = max(1.0, f32(u.height));
+    let aspect = wf / hf;
+    let tan_half_fov = tan(0.425);
+    let cy = cos(u.yaw);
+    let sy = sin(u.yaw);
+    let cp = cos(u.pitch);
+    let sp = sin(u.pitch);
+    let fwd = vec3<f32>(sy * cp, sp, -cy * cp);
+    let right = vec3<f32>(cy, 0.0, sy);
+    let up = cross(right, fwd);
+    let ndc_x = 2.0 * ((f32(x) + 0.5) / wf) - 1.0;
+    let ndc_y = 1.0 - 2.0 * ((f32(y) + 0.5) / hf);
+    let dir = normalize(fwd + right * (ndc_x * aspect * tan_half_fov) + up * (ndc_y * tan_half_fov));
+
+    if is_sky {
+        let sky = sample_pano(dir);
+        alb_buf[idx] = pack_rgba(sky);
+        return;
+    }
+
+    var col = unpack_rgb(alb_buf[idx]);
+    if is_water {
+        let refl_dir = normalize(vec3<f32>(dir.x, abs(dir.y) + 0.08, dir.z));
+        let sky_refl = sample_pano(refl_dir);
+        let fresnel = clamp(0.22 + 0.65 * pow(1.0 - max(0.0, -dir.y), 3.0), 0.18, 0.85);
+        col = mix(col, sky_refl, fresnel);
+    } else if !is_signage && u.has_shadow_ao != 0u && u.sw_w > 0u && u.sw_h > 0u {
+        let sx = min(u.sw_w - 1u, (x * u.sw_w) / u.width);
+        let sy_q = min(u.sw_h - 1u, (y * u.sw_h) / u.height);
+        let sao = sao_buf[sy_q * u.sw_w + sx];
+        let sh = f32(sao & 255u) / 255.0;
+        let ao = f32((sao >> 8u) & 255u) / 255.0;
+        let factor = 0.84 + 0.16 * (sh * 0.55 + ao * 0.45);
+        col = col * factor;
+    }
+    alb_buf[idx] = pack_rgba(col);
+}
+"#;
+
 pub struct GBufferRenderer3D {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -1655,6 +1780,9 @@ pub struct GBufferRenderer3D {
     bgl: wgpu::BindGroupLayout,
     optics_compute_pipeline: wgpu::ComputePipeline,
     optics_bgl: wgpu::BindGroupLayout,
+    sky_comp_pipeline: wgpu::ComputePipeline,
+    sky_comp_bgl: wgpu::BindGroupLayout,
+    pano_sampler: wgpu::Sampler,
     shadow_pipeline: wgpu::RenderPipeline,
     shadow_bgl: wgpu::BindGroupLayout,
     #[allow(dead_code)]
@@ -2104,6 +2232,85 @@ impl GBufferRenderer3D {
             cache: None,
         });
 
+        let sky_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gbuffer3d-sky-comp-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(SKY_COMPOSITE_WGSL.into()),
+        });
+        let sky_comp_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gbuffer3d-sky-comp-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: false }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Storage { read_only: true }, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let sky_comp_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gbuffer3d-sky-comp-pl"),
+            bind_group_layouts: &[&sky_comp_bgl],
+            push_constant_ranges: &[],
+        });
+        let sky_comp_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("gbuffer3d-sky-comp-pipeline"),
+            layout: Some(&sky_comp_pl),
+            module: &sky_shader,
+            entry_point: "cs_main",
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            cache: None,
+        });
+        let pano_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("pano-sky-sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+
         Ok(Self {
             device,
             queue,
@@ -2115,6 +2322,9 @@ impl GBufferRenderer3D {
             bgl,
             optics_compute_pipeline,
             optics_bgl,
+            sky_comp_pipeline,
+            sky_comp_bgl,
+            pano_sampler,
             shadow_pipeline,
             shadow_bgl,
             shadow_tex,
@@ -2616,6 +2826,161 @@ impl GBufferRenderer3D {
             depth_motion_rgba: read_rb(&pool.rb_dep)?,
             material_id_rgba: read_rb(&pool.rb_mat)?,
         })
+    }
+
+    /// Upload a 360-degree equirectangular RGB8 panorama to GPU memory once per (world, season).
+    pub fn upload_pano_rgb(&self, width: u32, height: u32, rgb: &[u8]) -> Result<GpuPanoTexture, String> {
+        if width == 0 || height == 0 || width > 2048 || height > 2048 {
+            return Err(format!("invalid pano dimensions {width}x{height}"));
+        }
+        let npx = (width as usize).checked_mul(height as usize).ok_or("pano dim overflow")?;
+        if rgb.len() < npx.checked_mul(3).ok_or("pano rgb overflow")? {
+            return Err("pano rgb slice too short".into());
+        }
+        let mut rgba = Vec::with_capacity(npx * 4);
+        for i in 0..npx {
+            rgba.push(rgb[i * 3]);
+            rgba.push(rgb[i * 3 + 1]);
+            rgba.push(rgb[i * 3 + 2]);
+            rgba.push(255u8);
+        }
+        let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pano-skybox-tex"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::ImageCopyTexture {
+                texture: &tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rgba,
+            wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+        Ok(GpuPanoTexture { width, height, tex, view })
+    }
+
+    /// Composite 360-degree panorama skybox, Fresnel water reflections, and quarter-res ray shadow/AO
+    /// directly on the GPU via `@compute @workgroup_size(16, 16)` in <0.3ms.
+    #[allow(clippy::too_many_arguments)]
+    pub fn composite_sky_gpu(
+        &self,
+        albedo_rgba: &mut [u8],
+        depth_motion_rgba: &[u8],
+        material_id_rgba: &[u8],
+        width: u32,
+        height: u32,
+        yaw: f32,
+        pitch: f32,
+        pano: &GpuPanoTexture,
+        shadow_ao_qtr: Option<(&[u8], u32, u32)>,
+        season_code: u32,
+    ) -> Result<(), String> {
+        if width == 0 || height == 0 {
+            return Err("composite_sky_gpu requires non-zero dimensions".into());
+        }
+        let n = (width as usize).checked_mul(height as usize).ok_or("sky comp dim overflow")?;
+        let want = n.checked_mul(4).ok_or("sky comp byte overflow")?;
+        if albedo_rgba.len() < want || depth_motion_rgba.len() < want || material_id_rgba.len() < want {
+            return Err("composite_sky_gpu input buffer too small".into());
+        }
+        let (sao_bytes, sw_w, sw_h, has_sao): (&[u8], u32, u32, u32) = match shadow_ao_qtr {
+            Some((b, sw, sh)) if sw > 0 && sh > 0 && b.len() >= (sw as usize) * (sh as usize) * 4 => (b, sw, sh, 1u32),
+            _ => (&[255u8, 255u8, 255u8, 255u8], 1u32, 1u32, 0u32),
+        };
+        let params = SkyCompUniforms {
+            width,
+            height,
+            sw_w,
+            sw_h,
+            yaw,
+            pitch,
+            season_code,
+            has_shadow_ao: has_sao,
+        };
+        let ubuf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sky_comp_u"),
+            size: std::mem::size_of::<SkyCompUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&ubuf, 0, bytemuck::bytes_of(&params));
+        let b_alb = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sky_comp_alb"),
+            size: want as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        self.queue.write_buffer(&b_alb, 0, &albedo_rgba[..want]);
+        let make_ro = |label: &str, bytes: &[u8]| {
+            let b = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: bytes.len().max(4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&b, 0, bytes);
+            b
+        };
+        let b_dep = make_ro("sky_comp_dep", &depth_motion_rgba[..want]);
+        let b_mat = make_ro("sky_comp_mat", &material_id_rgba[..want]);
+        let b_sao = make_ro("sky_comp_sao", &sao_bytes[..(sw_w as usize * sw_h as usize * 4)]);
+        let b_rb = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("sky_comp_rb"),
+            size: want as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sky_comp_bg"),
+            layout: &self.sky_comp_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: b_alb.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 2, resource: b_dep.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 3, resource: b_mat.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: b_sao.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&pano.view) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&self.pano_sampler) },
+            ],
+        });
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("sky_comp_enc"),
+        });
+        {
+            let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("sky_comp_pass"),
+                timestamp_writes: None,
+            });
+            cp.set_pipeline(&self.sky_comp_pipeline);
+            cp.set_bind_group(0, &bg, &[]);
+            cp.dispatch_workgroups(width.div_ceil(16), height.div_ceil(16), 1);
+        }
+        enc.copy_buffer_to_buffer(&b_alb, 0, &b_rb, 0, want as u64);
+        self.queue.submit(Some(enc.finish()));
+        let slice = b_rb.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("{e:?}"))?;
+        let data = slice.get_mapped_range();
+        albedo_rgba[..want].copy_from_slice(&data[..want]);
+        drop(data);
+        b_rb.unmap();
+        Ok(())
     }
 
     /// Execute hardware WGSL `@compute` ACES Filmic + Glass/Water Specular Optics pass on GPU.

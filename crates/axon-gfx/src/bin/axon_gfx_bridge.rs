@@ -28,6 +28,7 @@ use axon_gfx::cerecore_tier2::{
 };
 use axon_gfx::gbuffer3d::{
     load_glb_textured, DecodedTexture, FrameSurfacePool, FrameUniforms, GBufferRenderer3D,
+    GpuPanoTexture,
     GpuMeshHandle, GpuTextureAtlas, Vertex3D,
 };
 use axon_gfx::tier2::{render_tile_3dgs_compute, trace_gpu_shadows_and_ao, GpuTriangle, TileSplat2D};
@@ -1413,6 +1414,12 @@ fn run_daemon() -> Result<(), String> {
     let mut world_cache: HashMap<String, CachedWorldScene> = HashMap::new();
     let mut hdri_cache: HashMap<(String, String), Option<HdriEnvMap>> = HashMap::new();
     let mut pano_cache: HashMap<(String, String), Option<PanoSkybox>> = HashMap::new();
+    let mut gpu_pano_cache: HashMap<(String, String), Option<GpuPanoTexture>> = HashMap::new();
+    let mut shadow_ao_cache: HashMap<(String, String, u32, u32), Option<Vec<u8>>> = HashMap::new();
+    let mut lumen_cache: HashMap<(String, String), bool> = HashMap::new();
+    let mut splat_cache: HashMap<(String, u32, u32, i32, i32, i32, i32, i32), (usize, Option<Vec<u8>>)> = HashMap::new();
+    let mut packed_buf: Vec<u8> = Vec::new();
+    let skip_legacy_gbuf = std::env::var("AXON_SKIP_LEGACY_GBUF").is_ok();
     let mut pool_cache: HashMap<(u32, u32), FrameSurfacePool> = HashMap::new();
     let mut prev_vp_map: HashMap<String, [[f32; 4]; 4]> = HashMap::new();
     let mut particles_map: HashMap<String, Vec<NiagaraParticle>> = HashMap::new();
@@ -1500,6 +1507,13 @@ fn run_daemon() -> Result<(), String> {
         pano_cache
             .entry(hdri_key.clone())
             .or_insert_with(|| PanoSkybox::load(world_id, &season));
+        if !gpu_pano_cache.contains_key(&hdri_key) {
+            let gpu_p = pano_cache
+                .get(&hdri_key)
+                .and_then(|o| o.as_ref())
+                .and_then(|p| renderer.upload_pano_rgb(p.width as u32, p.height as u32, &p.rgb).ok());
+            gpu_pano_cache.insert(hdri_key.clone(), gpu_p);
+        }
 
         if !pool_cache.contains_key(&(width, height)) {
             match renderer.create_surface_pool(width, height) {
@@ -1545,22 +1559,48 @@ fn run_daemon() -> Result<(), String> {
             Ok(mut frame) => {
                 let vulkan_ms = t_vk.elapsed().as_secs_f32() * 1000.0;
 
-                // GPU Tile-3DGS compute pass (`render_tile_3dgs_compute`) for distant `.splat` vista
-                let splat_2d = project_splats_to_2d(&cached.splats, &vp, width, height);
-                let splat_rgba = if !splat_2d.is_empty() {
-                    render_tile_3dgs_compute(&renderer, width, height, &splat_2d).ok()
-                } else {
-                    None
+                // GPU Tile-3DGS compute pass (`render_tile_3dgs_compute`) cached by quantized camera pose
+                let splat_key = (
+                    world_key.clone(),
+                    width,
+                    height,
+                    (ex * 10.0).round() as i32,
+                    (ey * 10.0).round() as i32,
+                    (ez * 10.0).round() as i32,
+                    (yaw * 100.0).round() as i32,
+                    (pitch * 100.0).round() as i32,
+                );
+                if !splat_cache.contains_key(&splat_key) {
+                    if splat_cache.len() > 64 {
+                        splat_cache.clear();
+                    }
+                    let splat_2d = project_splats_to_2d(&cached.splats, &vp, width, height);
+                    let splat_n = splat_2d.len();
+                    let s_buf = if !splat_2d.is_empty() {
+                        render_tile_3dgs_compute(&renderer, width, height, &splat_2d).ok()
+                    } else {
+                        None
+                    };
+                    splat_cache.insert(splat_key.clone(), (splat_n, s_buf));
+                }
+                let (splat_vista_count, splat_rgba_ref) = match splat_cache.get(&splat_key) {
+                    Some((n, b)) => (*n, b.as_deref()),
+                    None => (0, None),
                 };
 
-                // GPU Ray-Traced Shadows & 4-ray Hemisphere AO (`trace_gpu_shadows_and_ao`) at quarter-res
+                // GPU Ray-Traced Shadows & 4-ray Hemisphere AO (camera-independent: cached per world/season/size)
                 let sw_w = (width / 4).max(32);
                 let sw_h = (height / 4).max(18);
-                let shadow_ao_buf = if !cached.shadow_tris.is_empty() {
-                    trace_gpu_shadows_and_ao(&renderer, sw_w, sw_h, sun_dir, &cached.shadow_tris).ok()
-                } else {
-                    None
-                };
+                let sao_key = (world_key.clone(), season.clone(), sw_w, sw_h);
+                if !shadow_ao_cache.contains_key(&sao_key) {
+                    let s_buf = if !cached.shadow_tris.is_empty() {
+                        trace_gpu_shadows_and_ao(&renderer, sw_w, sw_h, sun_dir, &cached.shadow_tris).ok()
+                    } else {
+                        None
+                    };
+                    shadow_ao_cache.insert(sao_key.clone(), s_buf);
+                }
+                let shadow_ao_ref = shadow_ao_cache.get(&sao_key).and_then(|o| o.as_deref());
 
                 // Step Shallow-Water wave simulation before compositing Fresnel water reflections
                 let water = water_map
@@ -1574,47 +1614,77 @@ fn run_daemon() -> Result<(), String> {
                 water.step(1.0 / 60.0, 2.2);
                 let center_h = water.sample_height(16.0 * 0.35, 16.0 * 0.35);
 
-                // Composite 360° Photoreal Panorama / HDRI skybox + GPU Tile-3DGS vista + Fresnel water + GPU Ray Shadows/AO
+                // Composite 360° Photoreal Panorama skybox + Fresnel water + GPU Ray Shadows/AO on GPU WGSL compute!
                 let hdri_ref = hdri_cache.get(&hdri_key).and_then(|o| o.as_ref());
                 let pano_ref = pano_cache.get(&hdri_key).and_then(|o| o.as_ref());
-                composite_sky_vista_water_shadows(
-                    &mut frame.albedo_rgba,
-                    &frame.depth_motion_rgba,
-                    &frame.material_id_rgba,
-                    width,
-                    height,
-                    yaw,
-                    pitch,
-                    hdri_ref,
-                    pano_ref,
-                    splat_rgba.as_deref(),
-                    shadow_ao_buf.as_deref().map(|b| (b, sw_w, sw_h)),
-                    water,
-                    &season,
-                );
-
-                // Item #8a: Run Lumen SDF + MegaLights ReSTIR GPU radiance pass across world dynamic lights
-                let dyn_lights = world_dynamic_lights(world_id, &season);
-                let probe_samples: Vec<SurfaceSample> = (0..16)
-                    .map(|pi| SurfaceSample {
-                        pos_roughness: [-6.0 + (pi % 4) as f32 * 4.0, 1.2, 2.0 + (pi / 4) as f32 * 2.2, 0.55],
-                        normal_albedo: [0.0, 1.0, 0.0, 0.65],
-                    })
-                    .collect();
-                let sky_tint = match season.as_str() {
-                    "night" => [0.20, 0.28, 0.55, 0.35],
-                    "winter" => [0.75, 0.85, 1.0, 0.55],
-                    _ => [0.85, 0.90, 1.0, 0.50],
+                let gpu_pano_ref = gpu_pano_cache.get(&hdri_key).and_then(|o| o.as_ref());
+                let season_code: u32 = match season.as_str() {
+                    "winter" => 1,
+                    "night" => 2,
+                    _ => 0,
                 };
-                let lumen_res = compute_lumen_megalights_gpu(
-                    renderer.device(),
-                    renderer.queue(),
-                    &probe_samples,
-                    &dyn_lights,
-                    sky_tint,
-                )
-                .ok();
-                let lumen_active = lumen_res.as_ref().map(|r| !r.is_empty()).unwrap_or(false);
+                let mut used_gpu_sky = false;
+                if let Some(gp) = gpu_pano_ref {
+                    if renderer
+                        .composite_sky_gpu(
+                            &mut frame.albedo_rgba,
+                            &frame.depth_motion_rgba,
+                            &frame.material_id_rgba,
+                            width,
+                            height,
+                            yaw,
+                            pitch,
+                            gp,
+                            shadow_ao_ref.map(|b| (b, sw_w, sw_h)),
+                            season_code,
+                        )
+                        .is_ok()
+                    {
+                        used_gpu_sky = true;
+                    }
+                }
+                if !used_gpu_sky {
+                    composite_sky_vista_water_shadows(
+                        &mut frame.albedo_rgba,
+                        &frame.depth_motion_rgba,
+                        &frame.material_id_rgba,
+                        width,
+                        height,
+                        yaw,
+                        pitch,
+                        hdri_ref,
+                        pano_ref,
+                        splat_rgba_ref,
+                        shadow_ao_ref.map(|b| (b, sw_w, sw_h)),
+                        water,
+                        &season,
+                    );
+                }
+
+                // Item #8a: Lumen SDF + MegaLights ReSTIR GPU radiance pass (cached per world/season)
+                let lumen_active = *lumen_cache.entry(hdri_key.clone()).or_insert_with(|| {
+                    let dyn_lights = world_dynamic_lights(world_id, &season);
+                    let probe_samples: Vec<SurfaceSample> = (0..16)
+                        .map(|pi| SurfaceSample {
+                            pos_roughness: [-6.0 + (pi % 4) as f32 * 4.0, 1.2, 2.0 + (pi / 4) as f32 * 2.2, 0.55],
+                            normal_albedo: [0.0, 1.0, 0.0, 0.65],
+                        })
+                        .collect();
+                    let sky_tint = match season.as_str() {
+                        "night" => [0.20, 0.28, 0.55, 0.35],
+                        "winter" => [0.75, 0.85, 1.0, 0.55],
+                        _ => [0.85, 0.90, 1.0, 0.50],
+                    };
+                    compute_lumen_megalights_gpu(
+                        renderer.device(),
+                        renderer.queue(),
+                        &probe_samples,
+                        &dyn_lights,
+                        sky_tint,
+                    )
+                    .map(|r| !r.is_empty())
+                    .unwrap_or(false)
+                });
 
                 // Item #7: Stamp deferred ground decals (puddles, tire skids, embers, petals)
                 let decals = world_deferred_decals(world_id, width, height);
@@ -1667,10 +1737,33 @@ fn run_daemon() -> Result<(), String> {
                 );
                 let niagara_ms = t_niag.elapsed().as_secs_f32() * 1000.0;
 
-                let w_ok = fs::write(out_dir.join("albedo.raw"), &frame.albedo_rgba).is_ok()
-                    && fs::write(out_dir.join("normal.raw"), &frame.normal_rgba).is_ok()
-                    && fs::write(out_dir.join("depth_motion.raw"), &frame.depth_motion_rgba).is_ok()
-                    && fs::write(out_dir.join("material_id.raw"), &frame.material_id_rgba).is_ok();
+                // Pack all 4 RGB G-Buffers into one contiguous HxWx12 file for zero-overhead Python/CUDA upload
+                let npx = (width as usize) * (height as usize);
+                packed_buf.resize(npx * 12, 0u8);
+                for i in 0..npx {
+                    let s = i * 4;
+                    let d = i * 12;
+                    packed_buf[d] = frame.albedo_rgba[s];
+                    packed_buf[d + 1] = frame.albedo_rgba[s + 1];
+                    packed_buf[d + 2] = frame.albedo_rgba[s + 2];
+                    packed_buf[d + 3] = frame.normal_rgba[s];
+                    packed_buf[d + 4] = frame.normal_rgba[s + 1];
+                    packed_buf[d + 5] = frame.normal_rgba[s + 2];
+                    packed_buf[d + 6] = frame.depth_motion_rgba[s];
+                    packed_buf[d + 7] = frame.depth_motion_rgba[s + 1];
+                    packed_buf[d + 8] = frame.depth_motion_rgba[s + 2];
+                    packed_buf[d + 9] = frame.material_id_rgba[s];
+                    packed_buf[d + 10] = frame.material_id_rgba[s + 1];
+                    packed_buf[d + 11] = frame.material_id_rgba[s + 2];
+                }
+                let mut w_ok = fs::write(out_dir.join("packed_gbuf.raw"), &packed_buf).is_ok();
+                if !skip_legacy_gbuf {
+                    w_ok = w_ok
+                        && fs::write(out_dir.join("albedo.raw"), &frame.albedo_rgba).is_ok()
+                        && fs::write(out_dir.join("normal.raw"), &frame.normal_rgba).is_ok()
+                        && fs::write(out_dir.join("depth_motion.raw"), &frame.depth_motion_rgba).is_ok()
+                        && fs::write(out_dir.join("material_id.raw"), &frame.material_id_rgba).is_ok();
+                }
                 let ms = t_frame.elapsed().as_secs_f32() * 1000.0;
                 let pet_mounted = Path::new(MEDIA_ROOT)
                     .join("sculpted_v4")
@@ -1679,7 +1772,8 @@ fn run_daemon() -> Result<(), String> {
                 if w_ok {
                     let _ = writeln!(
                         stdout,
-                        "{{\"ok\":true,\"daemon\":true,\"retained_gpu_pool\":true,\"world_id\":\"{}\",\"style\":\"{}\",\"season\":\"{}\",\"width\":{},\"height\":{},\"elapsed_ms\":{:.2},\"vulkan_ms\":{:.2},\"motion_vectors_active\":{},\"glb_assets_loaded\":{},\"pbr_atlas_tiles_packed\":{},\"pbr_textured_glbs\":{},\"shadow_map_pcf\":true,\"pano_skybox_loaded\":{},\"pet_mounted\":{},\"districts_populated\":4,\"hdri_loaded\":{},\"splat_vista_count\":{},\"ray_shadows_ao_active\":{},\"lumen_megalights_active\":{},\"deferred_decals_stamped\":{},\"voronoi_shards_active\":{},\"niagara_gpu\":{{\"active_particles\":{},\"drawn_particles\":{},\"depth_collisions\":{},\"bounces\":{},\"gpu_ms\":{:.2}}},\"shallow_water\":{{\"grid\":32,\"center_height\":{:.5}}}}}",
+                        "{{\"ok\":true,\"daemon\":true,\"retained_gpu_pool\":true,\"gpu_sky_composite\":{},\"packed_gbuf\":true,\"world_id\":\"{}\",\"style\":\"{}\",\"season\":\"{}\",\"width\":{},\"height\":{},\"elapsed_ms\":{:.2},\"vulkan_ms\":{:.2},\"motion_vectors_active\":{},\"glb_assets_loaded\":{},\"pbr_atlas_tiles_packed\":{},\"pbr_textured_glbs\":{},\"shadow_map_pcf\":true,\"pano_skybox_loaded\":{},\"pet_mounted\":{},\"districts_populated\":4,\"hdri_loaded\":{},\"splat_vista_count\":{},\"ray_shadows_ao_active\":{},\"lumen_megalights_active\":{},\"deferred_decals_stamped\":{},\"voronoi_shards_active\":{},\"niagara_gpu\":{{\"active_particles\":{},\"drawn_particles\":{},\"depth_collisions\":{},\"bounces\":{},\"gpu_ms\":{:.2}}},\"shallow_water\":{{\"grid\":32,\"center_height\":{:.5}}}}}",
+                        used_gpu_sky,
                         world_id,
                         parts[0],
                         season,
@@ -1694,8 +1788,8 @@ fn run_daemon() -> Result<(), String> {
                         pano_ref.is_some(),
                         pet_mounted,
                         hdri_ref.is_some(),
-                        splat_2d.len(),
-                        shadow_ao_buf.is_some(),
+                        splat_vista_count,
+                        shadow_ao_ref.is_some(),
                         lumen_active,
                         decals_stamped,
                         voronoi_shards_active,
