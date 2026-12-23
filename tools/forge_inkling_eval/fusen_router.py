@@ -11655,6 +11655,16 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"axongfx/webrtc_track: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/axongfx/webrtc_h264_keyframe" or self.path.startswith("/v1/cereworld/axongfx/webrtc_h264_keyframe?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    q_flat = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    import cereworld_live_engine_api as cw_api  # type: ignore[import-not-found]
+                    _code, _ctype, _payload = cw_api.handle_axongfx_webrtc_h264_keyframe(q_flat)
+                    self._send(_code, _ctype, _payload, extra_headers={"Cache-Control": "no-store"})
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"axongfx/webrtc_h264_keyframe: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/cereworld/core/goap_schedule" or self.path.startswith("/v1/cereworld/core/goap_schedule?"):
                 try:
                     _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)

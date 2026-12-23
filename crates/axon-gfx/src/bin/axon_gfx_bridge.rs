@@ -27,7 +27,8 @@ use axon_gfx::cerecore_tier2::{
     ShallowWaterSim, SurfaceSample, VoronoiShard,
 };
 use axon_gfx::gbuffer3d::{
-    load_glb_mesh, FrameSurfacePool, FrameUniforms, GBufferRenderer3D, GpuMeshHandle, Vertex3D,
+    load_glb_textured, DecodedTexture, FrameSurfacePool, FrameUniforms, GBufferRenderer3D,
+    GpuMeshHandle, GpuTextureAtlas, Vertex3D,
 };
 use axon_gfx::tier2::{render_tile_3dgs_compute, trace_gpu_shadows_and_ao, GpuTriangle, TileSplat2D};
 use std::collections::HashMap;
@@ -64,10 +65,12 @@ fn push_quad(
     color: [f32; 3],
 ) {
     let base = verts.len() as u32;
-    verts.push(Vertex3D { position: p0, normal, color, uv2: [0.0, 0.0] });
-    verts.push(Vertex3D { position: p1, normal, color, uv2: [1.0, 0.0] });
-    verts.push(Vertex3D { position: p2, normal, color, uv2: [1.0, 1.0] });
-    verts.push(Vertex3D { position: p3, normal, color, uv2: [0.0, 1.0] });
+    // Map untextured procedural geometry into center of white atlas tile 0 ([0..0.25, 0..0.25])
+    let uv = [0.125, 0.125];
+    verts.push(Vertex3D { position: p0, normal, color, uv2: uv });
+    verts.push(Vertex3D { position: p1, normal, color, uv2: uv });
+    verts.push(Vertex3D { position: p2, normal, color, uv2: uv });
+    verts.push(Vertex3D { position: p3, normal, color, uv2: uv });
     indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 }
 
@@ -93,23 +96,80 @@ fn append_mesh(dst_v: &mut Vec<Vertex3D>, dst_i: &mut Vec<u32>, src_v: &[Vertex3
     dst_i.extend(src_i.iter().map(|&idx| idx + off));
 }
 
-/// Load a real CereBuild `.glb` asset, auto-ground its minimum Y to `0.0`, scale
-/// proportionally to `target_height` (if `> 0.0`), rotate by `yaw_rad` around Y,
-/// translate to `pos`, optionally tint/override color, and append to the world mesh.
+const ATLAS_GRID: usize = 4;
+const ATLAS_TILE: usize = 512;
+const ATLAS_DIM: usize = ATLAS_GRID * ATLAS_TILE;
+
+struct PbrAtlasBuilder {
+    rgba: Vec<u8>,
+    next_slot: usize,
+}
+
+impl PbrAtlasBuilder {
+    fn new() -> Self {
+        let mut rgba = vec![255u8; ATLAS_DIM * ATLAS_DIM * 4];
+        // Ensure tile 0 is pure white (255,255,255,255) for untextured meshes
+        for y in 0..ATLAS_TILE {
+            for x in 0..ATLAS_TILE {
+                let idx = (y * ATLAS_DIM + x) * 4;
+                rgba[idx] = 255;
+                rgba[idx + 1] = 255;
+                rgba[idx + 2] = 255;
+                rgba[idx + 3] = 255;
+            }
+        }
+        Self { rgba, next_slot: 1 }
+    }
+
+    fn pack_tile(&mut self, tex: &DecodedTexture) -> Option<usize> {
+        if self.next_slot >= ATLAS_GRID * ATLAS_GRID || tex.width == 0 || tex.height == 0 {
+            return None;
+        }
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        let tx = (slot % ATLAS_GRID) * ATLAS_TILE;
+        let ty = (slot / ATLAS_GRID) * ATLAS_TILE;
+        let sw = tex.width as usize;
+        let sh = tex.height as usize;
+        for dy in 0..ATLAS_TILE {
+            let sy = (dy * sh) / ATLAS_TILE;
+            for dx in 0..ATLAS_TILE {
+                let sx = (dx * sw) / ATLAS_TILE;
+                let sidx = (sy * sw + sx) * 4;
+                let didx = ((ty + dy) * ATLAS_DIM + (tx + dx)) * 4;
+                if sidx + 3 < tex.rgba.len() && didx + 3 < self.rgba.len() {
+                    self.rgba[didx..didx + 4].copy_from_slice(&tex.rgba[sidx..sidx + 4]);
+                }
+            }
+        }
+        Some(slot)
+    }
+
+    fn tiles_packed(&self) -> usize {
+        self.next_slot.saturating_sub(1)
+    }
+}
+
+/// Load a real CereBuild `.glb` asset (with optional embedded PBR `baseColorTexture`),
+/// auto-ground min Y to `0.0`, scale to `target_height`, rotate by `yaw_rad`, pack its
+/// texture into `atlas`, remap `uv2`, and append to the world mesh.
 fn append_glb_placed(
     dst_v: &mut Vec<Vertex3D>,
     dst_i: &mut Vec<u32>,
+    atlas: &mut PbrAtlasBuilder,
     path: &Path,
     pos: [f32; 3],
     target_height: f32,
     yaw_rad: f32,
     color_tint: Option<[f32; 3]>,
-) -> bool {
-    let Ok((mut verts, indices)) = load_glb_mesh(path) else {
-        return false;
+) -> (bool, bool) {
+    let Ok(tm) = load_glb_textured(path) else {
+        return (false, false);
     };
+    let mut verts = tm.vertices;
+    let indices = tm.indices;
     if verts.is_empty() || indices.is_empty() {
-        return false;
+        return (false, false);
     }
     let mut min_p = [f32::INFINITY; 3];
     let mut max_p = [f32::NEG_INFINITY; 3];
@@ -122,8 +182,9 @@ fn append_glb_placed(
         }
     }
     if !min_p[0].is_finite() || !max_p[0].is_finite() {
-        return false;
+        return (false, false);
     }
+    let slot_opt = tm.base_color_tex.as_ref().and_then(|t| atlas.pack_tile(t));
     let cx = 0.5 * (min_p[0] + max_p[0]);
     let cz = 0.5 * (min_p[2] + max_p[2]);
     let h = (max_p[1] - min_p[1]).max(0.05);
@@ -151,9 +212,23 @@ fn append_glb_placed(
         if let Some(tint) = color_tint {
             v.color = tint;
         }
+        if let Some(slot) = slot_opt {
+            let col = (slot % ATLAS_GRID) as f32;
+            let row = (slot / ATLAS_GRID) as f32;
+            let u = v.uv2[0].rem_euclid(1.0);
+            let vt = v.uv2[1].rem_euclid(1.0);
+            // 2px inset prevents bilinear bleed across atlas tile boundaries
+            let inv_g = 1.0 / (ATLAS_GRID as f32);
+            v.uv2 = [
+                (col + 0.004 + u * 0.992) * inv_g,
+                (row + 0.004 + vt * 0.992) * inv_g,
+            ];
+        } else {
+            v.uv2 = [0.125, 0.125];
+        }
     }
     append_mesh(dst_v, dst_i, &verts, &indices);
-    true
+    (true, slot_opt.is_some())
 }
 
 fn world_ground_palette(world_id: &str) -> ([f32; 3], [f32; 3]) {
@@ -169,13 +244,28 @@ fn world_ground_palette(world_id: &str) -> ([f32; 3], [f32; 3]) {
     }
 }
 
-/// Compose a rich, unmistakably distinct world scene from REAL CereBuild `.glb` assets
-/// on `/var/lib/axon-forge/media/` (with graceful procedural fallback if offline).
-pub fn build_world_scene_mesh_for_world(world_id: &str, style: ArchStyle) -> (Vec<Vertex3D>, Vec<u32>, usize) {
-    let mut verts: Vec<Vertex3D> = Vec::with_capacity(16384);
-    let mut indices: Vec<u32> = Vec::with_capacity(32768);
+fn pick_first_existing(candidates: &[PathBuf]) -> PathBuf {
+    for p in candidates {
+        if p.exists() {
+            return p.clone();
+        }
+    }
+    candidates.last().cloned().unwrap_or_default()
+}
+
+/// Compose a rich, unmistakably distinct world scene from REAL sculpted & CereBuild `.glb` assets
+/// on `/var/lib/axon-forge/media/` plus a packed 2048x2048 PBR texture atlas.
+pub fn build_world_scene_mesh_for_world(
+    world_id: &str,
+    style: ArchStyle,
+) -> (Vec<Vertex3D>, Vec<u32>, usize, Vec<u8>, usize, usize) {
+    let mut verts: Vec<Vertex3D> = Vec::with_capacity(24576);
+    let mut indices: Vec<u32> = Vec::with_capacity(49152);
+    let mut atlas = PbrAtlasBuilder::new();
     let media = Path::new(MEDIA_ROOT);
+    let sculpted_v2 = media.join("sculpted_v2");
     let mut glb_loaded = 0usize;
+    let mut textured_glbs = 0usize;
 
     let (ground_col, water_col) = world_ground_palette(world_id);
 
@@ -192,30 +282,36 @@ pub fn build_world_scene_mesh_for_world(world_id: &str, style: ArchStyle) -> (Ve
     );
 
     // Load world-specific CereBuild `.glb` plaza skirt & spline road
-    if append_glb_placed(
+    let (ok, tx) = append_glb_placed(
         &mut verts,
         &mut indices,
+        &mut atlas,
         &media.join("splines").join(format!("plaza_skirt_{world_id}.glb")),
         [0.0, 0.02, 2.0],
         0.55,
         0.0,
         None,
-    ) {
+    );
+    if ok {
         glb_loaded += 1;
+        if tx { textured_glbs += 1; }
     }
-    if append_glb_placed(
+    let (ok, tx) = append_glb_placed(
         &mut verts,
         &mut indices,
+        &mut atlas,
         &media.join("splines").join(format!("spline_road_{world_id}.glb")),
         [0.0, 0.04, 6.2],
         0.40,
         0.0,
         None,
-    ) {
+    );
+    if ok {
         glb_loaded += 1;
+        if tx { textured_glbs += 1; }
     }
 
-    // Per-world bespoke hero `.glb` landmarks, vehicles, modular kits, trees & signage!
+    // Per-world bespoke sculpted + CereBuild hero `.glb` landmarks, vehicles, trees & signage!
     let kits = media.join("cerebuild_modular_kits");
     let trees = media.join("cerebuild_trees");
     let signs = media.join("signage").join(world_id);
@@ -223,129 +319,145 @@ pub fn build_world_scene_mesh_for_world(world_id: &str, style: ArchStyle) -> (Ve
 
     let placements: Vec<(PathBuf, [f32; 3], f32, f32)> = match world_id {
         "sunset_speedway" => vec![
-            // Hero Solaris GT #07 & rival #11 right on the coastal straight!
-            (media.join("vehicles/vehicle_sunset_speedway_solaris_gt_07.glb"), [0.6, 0.08, 6.2], 1.75, 0.42),
-            (media.join("vehicles/vehicle_sunset_speedway_solaris_gt_11.glb"), [-3.2, 0.08, 4.4], 1.70, 0.25),
-            (signs.join("sign_sunset_speedway_pacific_start_gantry.glb"), [5.8, 0.05, 1.5], 2.4, -0.35),
+            (pick_first_existing(&[sculpted_v2.join("sunset_speedway_gt07_hero.glb"), media.join("crimson_coupe_hero.glb"), media.join("vehicles/vehicle_sunset_speedway_solaris_gt_07.glb")]), [0.7, 0.06, 6.0], 1.55, 0.55),
+            (pick_first_existing(&[sculpted_v2.join("sunset_speedway_gt11_rival.glb"), media.join("vehicles/vehicle_sunset_speedway_solaris_gt_11.glb")]), [-3.4, 0.06, 4.3], 1.50, 0.30),
+            (pick_first_existing(&[sculpted_v2.join("sunset_speedway_landmark.glb"), media.join("sunset_speedway_hero_podium.glb")]), [5.2, 0.05, 0.8], 3.2, -0.35),
+            (signs.join("sign_sunset_speedway_pacific_start_gantry.glb"), [5.8, 0.05, 2.2], 2.4, -0.35),
             (kits.join("mod_sunset_speedway_arch_grand_span.glb"), [0.0, 0.02, -5.5], 7.2, 0.0),
             (kits.join("mod_sunset_speedway_market_stall_canopy.glb"), [6.8, 0.05, 2.8], 3.8, -0.35),
-            (trees.join("tree_sunset_speedway_cliffside_cypress.glb"), [-7.5, 0.05, 1.5], 7.2, 0.2),
-            (trees.join("tree_sunset_speedway_coastal_eucalyptus.glb"), [8.2, 0.05, -1.2], 6.8, -0.5),
-            (trees.join("tree_sunset_speedway_cliffside_cypress.glb"), [-9.5, 0.05, -3.8], 8.0, 1.1),
+            (pick_first_existing(&[sculpted_v2.join("sunset_speedway_tree.glb"), trees.join("tree_sunset_speedway_cliffside_cypress.glb")]), [-7.5, 0.05, 1.5], 7.2, 0.2),
+            (pick_first_existing(&[sculpted_v2.join("sunset_speedway_tree.glb"), trees.join("tree_sunset_speedway_coastal_eucalyptus.glb")]), [8.2, 0.05, -1.2], 6.8, -0.5),
             (scars.join("scar_sunset_speedway_pacific_turn_curb_plaque_after.glb"), [4.2, 0.08, 6.5], 1.5, -0.3),
         ],
         "neon_harbor" => vec![
-            (kits.join("cyber_megatower_cerebuild_v2.glb"), [-2.8, 0.02, -5.8], 13.5, 0.12),
+            (pick_first_existing(&[sculpted_v2.join("neon_harbor_landmark.glb"), kits.join("cyber_megatower_cerebuild_v2.glb")]), [-2.8, 0.02, -5.8], 13.5, 0.12),
             (kits.join("cyber_clinic_cerebuild_v2.glb"), [5.6, 0.02, -2.4], 8.5, -0.22),
-            (kits.join("mod_neon_harbor_arch_grand_span.glb"), [0.2, 0.05, 0.8], 6.5, 0.0),
+            (media.join("neon_harbor_sculpted_fountain.glb"), [0.4, 0.05, 2.6], 2.5, 0.0),
+            (kits.join("mod_neon_harbor_arch_grand_span.glb"), [0.2, 0.05, -1.0], 6.5, 0.0),
             (kits.join("mod_neon_harbor_market_stall_canopy.glb"), [-5.2, 0.05, 4.2], 3.4, 0.35),
             (kits.join("mod_neon_harbor_street_lamppost_hero.glb"), [4.0, 0.05, 5.2], 4.6, 0.0),
-            (kits.join("mod_neon_harbor_street_lamppost_hero.glb"), [-3.8, 0.05, 5.8], 4.6, 0.0),
-            (trees.join("tree_neon_harbor_cyber_bonsai_planter.glb"), [5.8, 0.05, 4.6], 2.6, 0.4),
+            (pick_first_existing(&[sculpted_v2.join("neon_harbor_tree.glb"), trees.join("tree_neon_harbor_cyber_bonsai_planter.glb")]), [5.8, 0.05, 4.6], 2.8, 0.4),
             (trees.join("tree_neon_harbor_hydroponic_bamboo.glb"), [-6.8, 0.05, 1.0], 5.0, -0.3),
             (signs.join("sign_neon_harbor_echo9_tower_plaque.glb"), [5.2, 0.05, 2.2], 1.9, -0.3),
         ],
         "sunken_catacombs" => vec![
-            (kits.join("catacombs_vault_canopy_cerebuild_v2.glb"), [0.0, 0.02, -4.0], 9.8, 0.0),
+            (pick_first_existing(&[sculpted_v2.join("sunken_catacombs_landmark.glb"), kits.join("catacombs_vault_canopy_cerebuild_v2.glb")]), [0.0, 0.02, -4.0], 9.8, 0.0),
+            (media.join("sunken_catacombs_sculpted_fountain.glb"), [0.4, 0.05, 2.6], 2.6, 0.0),
             (kits.join("catacombs_cistern_wall_cerebuild_v2.glb"), [-6.8, 0.02, 0.5], 6.8, 0.45),
             (kits.join("catacombs_cistern_wall_cerebuild_v2.glb"), [6.8, 0.02, 0.5], 6.8, -0.45),
             (kits.join("mod_sunken_catacombs_pillar_fluted_tall.glb"), [-3.8, 0.05, 3.6], 6.2, 0.0),
             (kits.join("mod_sunken_catacombs_pillar_fluted_tall.glb"), [3.8, 0.05, 3.6], 6.2, 0.0),
             (kits.join("mod_sunken_catacombs_prop_brazier_basin.glb"), [-2.6, 0.08, 6.2], 1.9, 0.0),
             (kits.join("mod_sunken_catacombs_prop_brazier_basin.glb"), [2.8, 0.08, 6.2], 1.9, 0.0),
-            (trees.join("tree_sunken_catacombs_biolum_fungal_tree.glb"), [5.5, 0.05, 4.8], 4.2, 0.2),
-            (trees.join("tree_sunken_catacombs_gnarled_crypt_root.glb"), [-6.2, 0.05, 4.5], 4.0, -0.4),
+            (pick_first_existing(&[sculpted_v2.join("sunken_catacombs_tree.glb"), trees.join("tree_sunken_catacombs_biolum_fungal_tree.glb")]), [5.5, 0.05, 4.8], 4.2, 0.2),
             (signs.join("sign_sunken_catacombs_cistern_ward_plaque.glb"), [5.0, 0.05, 2.4], 1.7, -0.25),
         ],
         "founders_campus" => vec![
-            (kits.join("mod_founders_campus_arch_grand_span.glb"), [0.0, 0.02, -3.5], 8.2, 0.0),
+            (pick_first_existing(&[sculpted_v2.join("founders_campus_landmark.glb"), kits.join("mod_founders_campus_arch_grand_span.glb")]), [0.0, 0.02, -3.5], 8.2, 0.0),
+            (media.join("founders_campus_sculpted_fountain.glb"), [0.6, 0.05, 2.8], 2.4, 0.0),
             (kits.join("mod_founders_campus_pillar_fluted_tall.glb"), [-5.2, 0.05, 1.2], 6.5, 0.0),
             (kits.join("mod_founders_campus_pillar_fluted_tall.glb"), [5.2, 0.05, 1.2], 6.5, 0.0),
             (kits.join("mod_founders_campus_market_stall_canopy.glb"), [5.8, 0.05, 4.4], 3.5, -0.3),
-            (kits.join("mod_founders_campus_prop_bench_seating.glb"), [2.6, 0.08, 6.6], 1.2, 0.1),
-            (trees.join("tree_founders_campus_campus_olive.glb"), [-6.2, 0.05, 4.2], 5.2, 0.2),
+            (pick_first_existing(&[sculpted_v2.join("founders_campus_tree.glb"), trees.join("tree_founders_campus_campus_olive.glb")]), [-6.2, 0.05, 4.2], 5.2, 0.2),
             (trees.join("tree_founders_campus_coastal_palm.glb"), [7.5, 0.05, -0.5], 8.4, -0.4),
             (trees.join("tree_founders_campus_coastal_palm.glb"), [-8.0, 0.05, -2.5], 8.8, 0.6),
             (signs.join("sign_founders_campus_glass_lab_facade.glb"), [5.2, 0.05, 1.8], 1.9, -0.3),
         ],
         "zen_sanctuary" => vec![
-            (kits.join("mod_zen_sanctuary_arch_grand_span.glb"), [0.0, 0.02, -2.5], 7.6, 0.0),
+            (pick_first_existing(&[sculpted_v2.join("zen_sanctuary_landmark.glb"), kits.join("mod_zen_sanctuary_arch_grand_span.glb")]), [0.0, 0.02, -2.5], 7.6, 0.0),
+            (media.join("zen_sanctuary_sculpted_fountain.glb"), [0.6, 0.05, 2.8], 2.4, 0.0),
             (kits.join("mod_zen_sanctuary_roof_pitched_4m.glb"), [0.0, 4.8, -2.5], 3.6, 0.0),
             (kits.join("mod_zen_sanctuary_street_lantern_stone.glb"), [-3.6, 0.08, 5.4], 2.5, 0.0),
             (kits.join("mod_zen_sanctuary_street_lantern_stone.glb"), [3.8, 0.08, 5.4], 2.5, 0.0),
-            (trees.join("tree_zen_sanctuary_kyoto_red_maple.glb"), [-5.8, 0.05, 2.8], 6.4, 0.3),
-            (trees.join("tree_zen_sanctuary_kyoto_red_maple.glb"), [6.0, 0.05, 1.8], 6.2, -0.5),
+            (pick_first_existing(&[sculpted_v2.join("zen_sanctuary_tree.glb"), trees.join("tree_zen_sanctuary_kyoto_red_maple.glb")]), [-5.8, 0.05, 2.8], 6.4, 0.3),
+            (pick_first_existing(&[sculpted_v2.join("zen_sanctuary_tree.glb"), trees.join("tree_zen_sanctuary_kyoto_red_maple.glb")]), [6.0, 0.05, 1.8], 6.2, -0.5),
             (trees.join("tree_zen_sanctuary_bamboo_grove_clump.glb"), [-7.5, 0.05, -2.0], 7.8, 0.1),
-            (trees.join("tree_zen_sanctuary_bamboo_grove_clump.glb"), [7.8, 0.05, -2.5], 7.8, -0.2),
             (signs.join("sign_zen_sanctuary_cloud_bell_plaque.glb"), [4.8, 0.05, 3.0], 1.6, -0.3),
         ],
         "taste_arena" => vec![
-            (kits.join("culinary_hearth_urn_cerebuild_v2.glb"), [0.8, 0.08, 4.8], 2.8, 0.0),
+            (pick_first_existing(&[sculpted_v2.join("taste_arena_landmark.glb"), kits.join("culinary_hearth_urn_cerebuild_v2.glb")]), [0.8, 0.08, 4.6], 2.9, 0.0),
+            (media.join("taste_arena_sculpted_fountain.glb"), [-0.5, 0.05, 1.8], 2.6, 0.0),
             (kits.join("mod_taste_arena_arch_grand_span.glb"), [0.0, 0.02, -3.5], 8.2, 0.0),
             (kits.join("mod_taste_arena_market_stall_canopy.glb"), [-5.2, 0.05, 3.6], 3.8, 0.35),
             (kits.join("mod_taste_arena_market_stall_canopy.glb"), [5.6, 0.05, 3.2], 3.8, -0.35),
             (kits.join("mod_taste_arena_prop_brazier_basin.glb"), [-2.8, 0.08, 6.2], 1.8, 0.0),
             (kits.join("mod_taste_arena_prop_brazier_basin.glb"), [3.2, 0.08, 6.2], 1.8, 0.0),
-            (trees.join("tree_taste_arena_amphitheater_fig.glb"), [-7.2, 0.05, 0.2], 6.4, 0.2),
-            (trees.join("tree_taste_arena_citrus_terrace_tree.glb"), [7.2, 0.05, 0.4], 5.6, -0.4),
+            (pick_first_existing(&[sculpted_v2.join("taste_arena_tree.glb"), trees.join("tree_taste_arena_amphitheater_fig.glb")]), [-7.2, 0.05, 0.2], 6.4, 0.2),
             (signs.join("sign_taste_arena_amphitheater_banner.glb"), [5.2, 0.05, 1.8], 1.9, -0.3),
         ],
         "chat_sandbox" => vec![
-            (kits.join("mod_chat_sandbox_arch_grand_span.glb"), [0.0, 0.02, -2.8], 7.0, 0.0),
+            (pick_first_existing(&[sculpted_v2.join("chat_sandbox_landmark.glb"), kits.join("mod_chat_sandbox_arch_grand_span.glb")]), [0.0, 0.02, -2.8], 7.0, 0.0),
+            (media.join("chat_sandbox_sculpted_fountain.glb"), [0.5, 0.05, 2.5], 2.2, 0.0),
             (kits.join("mod_chat_sandbox_roof_pitched_4m.glb"), [0.0, 4.4, -2.8], 3.2, 0.0),
             (kits.join("mod_chat_sandbox_street_lantern_stone.glb"), [-3.4, 0.08, 5.2], 2.3, 0.0),
             (kits.join("mod_chat_sandbox_street_lantern_stone.glb"), [3.6, 0.08, 5.2], 2.3, 0.0),
             (kits.join("mod_chat_sandbox_prop_bench_seating.glb"), [1.8, 0.08, 5.8], 1.2, -0.25),
-            (trees.join("tree_chat_sandbox_courtyard_maple.glb"), [-5.4, 0.05, 2.4], 6.0, 0.4),
+            (pick_first_existing(&[sculpted_v2.join("chat_sandbox_tree.glb"), trees.join("tree_chat_sandbox_courtyard_maple.glb")]), [-5.4, 0.05, 2.4], 6.0, 0.4),
             (trees.join("tree_chat_sandbox_lakeside_willow.glb"), [6.0, 0.05, 1.5], 6.6, -0.3),
             (signs.join("sign_chat_sandbox_go_salon_board.glb"), [4.8, 0.05, 3.0], 1.6, -0.3),
-            (scars.join("scar_chat_sandbox_courtyard_double_lantern_strings_after.glb"), [0.0, 3.8, 2.5], 1.5, 0.0),
         ],
         _ => vec![
             // aethergate_frontier
-            (kits.join("mod_aethergate_frontier_arch_grand_span.glb"), [0.0, 0.02, -3.5], 8.6, 0.0),
+            (pick_first_existing(&[sculpted_v2.join("aethergate_frontier_landmark.glb"), kits.join("mod_aethergate_frontier_arch_grand_span.glb")]), [0.0, 0.02, -3.5], 8.6, 0.0),
+            (media.join("aethergate_frontier_sculpted_fountain.glb"), [0.6, 0.05, 2.6], 2.6, 0.0),
             (kits.join("mod_aethergate_frontier_market_stall_canopy.glb"), [-5.2, 0.05, 3.6], 3.7, 0.32),
             (kits.join("mod_aethergate_frontier_market_stall_canopy.glb"), [5.6, 0.05, 3.2], 3.7, -0.32),
             (kits.join("mod_aethergate_frontier_street_lamppost_hero.glb"), [3.6, 0.05, 5.6], 4.5, 0.0),
             (kits.join("mod_aethergate_frontier_prop_brazier_basin.glb"), [-2.8, 0.08, 6.2], 1.8, 0.0),
-            (trees.join("tree_aethergate_frontier_ancient_oak.glb"), [-7.4, 0.05, 0.6], 7.4, 0.2),
+            (pick_first_existing(&[sculpted_v2.join("aethergate_frontier_tree.glb"), trees.join("tree_aethergate_frontier_ancient_oak.glb")]), [-7.4, 0.05, 0.6], 7.4, 0.2),
             (trees.join("tree_aethergate_frontier_river_willow.glb"), [7.6, 0.05, 0.2], 6.8, -0.3),
             (signs.join("sign_aethergate_frontier_guildhouse_sign.glb"), [5.0, 0.05, 2.2], 1.8, -0.3),
-            (scars.join("scar_aethergate_frontier_guild_open_charter_plaque_after.glb"), [2.4, 0.08, 4.6], 1.6, -0.2),
         ],
     };
 
     for (p, pos, th, yaw) in placements {
-        if append_glb_placed(&mut verts, &mut indices, &p, pos, th, yaw, None) {
+        let (ok, tx) = append_glb_placed(&mut verts, &mut indices, &mut atlas, &p, pos, th, yaw, None);
+        if ok {
             glb_loaded += 1;
+            if tx { textured_glbs += 1; }
         }
     }
 
     // Fallback to procedural building ONLY if zero GLBs were found on disk (e.g. unit test sandbox)
     if glb_loaded == 0 {
-        let bldg = generate_parametric_building(2026, style, 3, 8.5, 6.5);
+        let mut bldg = generate_parametric_building(2026, style, 3, 8.5, 6.5);
+        for v in &mut bldg.vertices { v.uv2 = [0.125, 0.125]; }
         append_mesh(&mut verts, &mut indices, &bldg.vertices, &bldg.indices);
-        let road = compile_spline_streetscape(
+        let mut road = compile_spline_streetscape(
             &[[-14.0, 0.05, 8.0], [-5.0, 0.05, 8.0], [5.0, 0.05, 8.0], [14.0, 0.05, 8.0]],
             5.5,
             4,
             Some((10.0, 3.0)),
         );
+        for v in &mut road.vertices { v.uv2 = [0.125, 0.125]; }
         append_mesh(&mut verts, &mut indices, &road.vertices, &road.indices);
     }
 
-    // Grounded real rigged 3D hero figure (`melete_guardian_rigged.glb`) tinted with hero semantic signature
-    let hero_glb = media.join("melete_guardian_rigged.glb");
-    if append_glb_placed(
+    // World-authentic sculpted PBR hero figure with faithful embedded textures (no orange tint override!)
+    let hero_glb = match world_id {
+        "sunset_speedway" => pick_first_existing(&[media.join("apex_racer_hero.glb"), media.join("melete_guardian_rigged.glb")]),
+        "aethergate_frontier" => pick_first_existing(&[media.join("kael_hero_3d.glb"), media.join("melete_guardian_rigged.glb")]),
+        "neon_harbor" => pick_first_existing(&[media.join("nyx_cyber_hero.glb"), media.join("melete_guardian_rigged.glb")]),
+        "sunken_catacombs" => pick_first_existing(&[media.join("vesper_warden_hero.glb"), media.join("melete_guardian_rigged.glb")]),
+        "founders_campus" => pick_first_existing(&[media.join("founder_casual_hero_w92.glb"), media.join("melete_guardian_rigged.glb")]),
+        "zen_sanctuary" => pick_first_existing(&[media.join("sora_zen_hero.glb"), media.join("melete_guardian_rigged.glb")]),
+        "taste_arena" => pick_first_existing(&[media.join("sable_npc_3d.glb"), media.join("melete_guardian_rigged.glb")]),
+        "chat_sandbox" => pick_first_existing(&[media.join("lyra_npc_3d.glb"), media.join("melete_guardian_rigged.glb")]),
+        _ => media.join("melete_guardian_rigged.glb"),
+    };
+    let (ok, tx) = append_glb_placed(
         &mut verts,
         &mut indices,
+        &mut atlas,
         &hero_glb,
         [-1.65, 0.08, 5.4],
         2.15,
         0.22,
-        Some([0.88, 0.28, 0.16]),
-    ) {
+        None,
+    );
+    if ok {
         glb_loaded += 1;
+        if tx { textured_glbs += 1; }
     } else {
         push_box(&mut verts, &mut indices, [-1.9, 0.12, 4.4], [-0.85, 2.65, 5.25], [0.88, 0.28, 0.16]);
     }
@@ -375,7 +487,8 @@ pub fn build_world_scene_mesh_for_world(world_id: &str, style: ArchStyle) -> (Ve
         water_col,
     );
 
-    (verts, indices, glb_loaded)
+    let tiles_packed = atlas.tiles_packed();
+    (verts, indices, glb_loaded, atlas.rgba, tiles_packed, textured_glbs)
 }
 
 /// Backwards-compatible wrapper used by unit tests and one-shot CLI.
@@ -387,7 +500,7 @@ pub fn build_world_scene_mesh(style: ArchStyle) -> (Vec<Vertex3D>, Vec<u32>) {
         ArchStyle::MediterraneanArena => "taste_arena",
         ArchStyle::MedievalTimber => "aethergate_frontier",
     };
-    let (v, i, _) = build_world_scene_mesh_for_world(wk, style);
+    let (v, i, _, _, _, _) = build_world_scene_mesh_for_world(wk, style);
     (v, i)
 }
 
@@ -517,10 +630,11 @@ impl HdriEnvMap {
                 } else {
                     (0.0, 0.0, 0.0)
                 };
-                // ACES filmic tonemap directly into sRGB-friendly [0..1]
+                // Exposure + ACES filmic tonemap + sRGB gamma so HDRI sky domes render vividly
                 let tm = |v: f32| -> f32 {
-                    let x = v.max(0.0);
-                    ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0)
+                    let x = (v * 1.45).max(0.0);
+                    let aces = ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0);
+                    aces.powf(1.0 / 2.2)
                 };
                 rgb[row_off + x * 3] = tm(lr);
                 rgb[row_off + x * 3 + 1] = tm(lg);
@@ -928,7 +1042,10 @@ fn mat4_eq(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> bool {
 
 struct CachedWorldScene {
     gpu_mesh: GpuMeshHandle,
+    gpu_atlas: GpuTextureAtlas,
     glb_loaded: usize,
+    atlas_tiles: usize,
+    textured_glbs: usize,
     shadow_tris: Vec<GpuTriangle>,
     splats: Vec<RawSplat>,
 }
@@ -1031,18 +1148,30 @@ fn run_daemon() -> Result<(), String> {
         }
 
         if !world_cache.contains_key(&world_key) {
-            let (verts, indices, glb_loaded) = build_world_scene_mesh_for_world(world_id, style);
+            let (verts, indices, glb_loaded, atlas_rgba, atlas_tiles, textured_glbs) =
+                build_world_scene_mesh_for_world(world_id, style);
             let shadow_tris = extract_shadow_occluders(&verts, &indices, 96);
             let splats = load_splat_vista(world_id, 280);
-            match renderer.upload_mesh(&verts, &indices) {
-                Ok(gpu_mesh) => {
+            match (
+                renderer.upload_mesh(&verts, &indices),
+                renderer.upload_rgba_atlas(ATLAS_DIM as u32, ATLAS_DIM as u32, &atlas_rgba),
+            ) {
+                (Ok(gpu_mesh), Ok(gpu_atlas)) => {
                     world_cache.insert(
                         world_key.clone(),
-                        CachedWorldScene { gpu_mesh, glb_loaded, shadow_tris, splats },
+                        CachedWorldScene {
+                            gpu_mesh,
+                            gpu_atlas,
+                            glb_loaded,
+                            atlas_tiles,
+                            textured_glbs,
+                            shadow_tris,
+                            splats,
+                        },
                     );
                 }
-                Err(e) => {
-                    let _ = writeln!(stdout, "{{\"ok\":false,\"error\":\"upload_mesh:{}\"}}", e.replace('"', "'"));
+                (Err(e), _) | (_, Err(e)) => {
+                    let _ = writeln!(stdout, "{{\"ok\":false,\"error\":\"upload_scene:{}\"}}", e.replace('"', "'"));
                     let _ = stdout.flush();
                     continue;
                 }
@@ -1093,7 +1222,7 @@ fn run_daemon() -> Result<(), String> {
         let pool = &pool_cache[&(width, height)];
 
         let t_vk = Instant::now();
-        match renderer.render_retained_mesh(pool, &cached.gpu_mesh, &uniforms) {
+        match renderer.render_retained_pbr_mesh(pool, &cached.gpu_mesh, &cached.gpu_atlas, &uniforms) {
             Ok(mut frame) => {
                 let vulkan_ms = t_vk.elapsed().as_secs_f32() * 1000.0;
 
@@ -1225,7 +1354,7 @@ fn run_daemon() -> Result<(), String> {
                 if w_ok {
                     let _ = writeln!(
                         stdout,
-                        "{{\"ok\":true,\"daemon\":true,\"retained_gpu_pool\":true,\"world_id\":\"{}\",\"style\":\"{}\",\"season\":\"{}\",\"width\":{},\"height\":{},\"elapsed_ms\":{:.2},\"vulkan_ms\":{:.2},\"motion_vectors_active\":{},\"glb_assets_loaded\":{},\"hdri_loaded\":{},\"splat_vista_count\":{},\"ray_shadows_ao_active\":{},\"lumen_megalights_active\":{},\"deferred_decals_stamped\":{},\"voronoi_shards_active\":{},\"niagara_gpu\":{{\"active_particles\":{},\"drawn_particles\":{},\"depth_collisions\":{},\"bounces\":{},\"gpu_ms\":{:.2}}},\"shallow_water\":{{\"grid\":32,\"center_height\":{:.5}}}}}",
+                        "{{\"ok\":true,\"daemon\":true,\"retained_gpu_pool\":true,\"world_id\":\"{}\",\"style\":\"{}\",\"season\":\"{}\",\"width\":{},\"height\":{},\"elapsed_ms\":{:.2},\"vulkan_ms\":{:.2},\"motion_vectors_active\":{},\"glb_assets_loaded\":{},\"pbr_atlas_tiles_packed\":{},\"pbr_textured_glbs\":{},\"hdri_loaded\":{},\"splat_vista_count\":{},\"ray_shadows_ao_active\":{},\"lumen_megalights_active\":{},\"deferred_decals_stamped\":{},\"voronoi_shards_active\":{},\"niagara_gpu\":{{\"active_particles\":{},\"drawn_particles\":{},\"depth_collisions\":{},\"bounces\":{},\"gpu_ms\":{:.2}}},\"shallow_water\":{{\"grid\":32,\"center_height\":{:.5}}}}}",
                         world_id,
                         parts[0],
                         season,
@@ -1235,6 +1364,8 @@ fn run_daemon() -> Result<(), String> {
                         vulkan_ms,
                         motion_vectors_active,
                         cached.glb_loaded,
+                        cached.atlas_tiles,
+                        cached.textured_glbs,
                         hdri_ref.is_some(),
                         splat_2d.len(),
                         shadow_ao_buf.is_some(),
@@ -1321,8 +1452,12 @@ fn main() -> Result<(), String> {
     fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir failed: {e}"))?;
 
     let (world_id, style) = normalize_world_key(&world_arg);
-    let (verts, indices, glb_loaded) = build_world_scene_mesh_for_world(world_id, style);
+    let (verts, indices, glb_loaded, atlas_rgba, atlas_tiles, textured_glbs) =
+        build_world_scene_mesh_for_world(world_id, style);
     let renderer = GBufferRenderer3D::new()?;
+    let pool = renderer.create_surface_pool(width, height)?;
+    let gpu_mesh = renderer.upload_mesh(&verts, &indices)?;
+    let gpu_atlas = renderer.upload_rgba_atlas(ATLAS_DIM as u32, ATLAS_DIM as u32, &atlas_rgba)?;
     let eye = [1.2, 3.6, 12.2];
     let target = [0.0, 2.2, 0.0];
     let vp = make_look_at_view_proj(eye, target, width as f32 / height as f32, 0.85, 0.1, 150.0);
@@ -1332,7 +1467,7 @@ fn main() -> Result<(), String> {
         sun_dir_tod: [0.38, 0.82, 0.42, 0.0],
         cam_pos_far: [eye[0], eye[1], eye[2], 150.0],
     };
-    let mut frame = renderer.render_mesh(width, height, &verts, &indices, &uniforms)?;
+    let mut frame = renderer.render_retained_pbr_mesh(&pool, &gpu_mesh, &gpu_atlas, &uniforms)?;
     let hdri = HdriEnvMap::load(&hdri_path_for(world_id, &season));
     let mut water = ShallowWaterSim::new(32, 32, 0.35, 0.985);
     water.add_splash(16, 16, 3.0, 0.22);
@@ -1360,7 +1495,7 @@ fn main() -> Result<(), String> {
     fs::write(out_dir.join("lightmap_ao.raw"), &lm_rgba).map_err(|e| format!("write lightmap: {e}"))?;
 
     let meta_json = format!(
-        "{{\"ok\":true,\"world_id\":\"{}\",\"style\":\"{}\",\"width\":{},\"height\":{},\"lightmap_size\":[64,64],\"vertices\":{},\"triangles\":{},\"glb_assets_loaded\":{},\"hdri_loaded\":{}}}",
+        "{{\"ok\":true,\"world_id\":\"{}\",\"style\":\"{}\",\"width\":{},\"height\":{},\"lightmap_size\":[64,64],\"vertices\":{},\"triangles\":{},\"glb_assets_loaded\":{},\"pbr_atlas_tiles_packed\":{},\"pbr_textured_glbs\":{},\"hdri_loaded\":{}}}",
         world_id,
         world_arg,
         width,
@@ -1368,6 +1503,8 @@ fn main() -> Result<(), String> {
         verts.len(),
         indices.len() / 3,
         glb_loaded,
+        atlas_tiles,
+        textured_glbs,
         hdri.is_some()
     );
     fs::write(out_dir.join("gbuffer_meta.json"), &meta_json).map_err(|e| format!("write meta: {e}"))?;
@@ -1381,11 +1518,16 @@ mod tests {
 
     #[test]
     fn test_world_scene_mesh_has_signage_water_and_hero() {
-        let (verts, indices, _glbs) = build_world_scene_mesh_for_world("sunset_speedway", ArchStyle::CoastalGlass);
+        let (verts, indices, _glbs, atlas_rgba, atlas_tiles, _tex_glbs) =
+            build_world_scene_mesh_for_world("sunset_speedway", ArchStyle::CoastalGlass);
         assert!(verts.len() > 24 && indices.len() >= 36);
+        assert_eq!(atlas_rgba.len(), ATLAS_DIM * ATLAS_DIM * 4);
         assert!(verts.iter().any(|v| v.color[0] > 0.90 && v.color[1] > 0.78 && v.color[2] < 0.25));
         assert!(verts.iter().any(|v| v.color[2] > 0.85 && v.color[1] > 0.65 && v.color[0] < 0.25));
-        assert!(verts.iter().any(|v| v.color[0] > 0.80 && v.color[1] < 0.35 && v.color[2] < 0.25));
+        assert!(
+            atlas_tiles > 0 || verts.iter().any(|v| v.color[0] > 0.80 && v.color[1] < 0.35 && v.color[2] < 0.25),
+            "expected either packed PBR textures or fallback hero geometry"
+        );
     }
 
     #[test]

@@ -22,6 +22,114 @@ pub struct Vertex3D {
     pub uv2: [f32; 2],
 }
 
+/// Decoded RGBA8 image extracted from an embedded glTF/GLB texture.
+#[derive(Clone, Debug)]
+pub struct DecodedTexture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+/// Binary glTF mesh plus optional decoded embedded `baseColorTexture`.
+#[derive(Clone, Debug)]
+pub struct TexturedGlbMesh {
+    pub vertices: Vec<Vertex3D>,
+    pub indices: Vec<u32>,
+    pub base_color_tex: Option<DecodedTexture>,
+}
+
+/// Retained GPU `wgpu::Texture` 2D PBR albedo atlas + linear sampler.
+pub struct GpuTextureAtlas {
+    pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
+    pub sampler: wgpu::Sampler,
+    pub width: u32,
+    pub height: u32,
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Decode embedded PNG/JPEG/WebP bytes to 512x512 RGBA8 with atomic on-disk `.tex_cache`.
+fn decode_glb_image_rgba512(bytes: &[u8]) -> Option<DecodedTexture> {
+    if bytes.len() < 16 {
+        return None;
+    }
+    const TW: u32 = 512;
+    const TH: u32 = 512;
+    const EXPECTED: usize = (TW as usize) * (TH as usize) * 4;
+    let hash = fnv1a64(bytes);
+    let cache_dir = std::path::Path::new("/var/lib/axon-forge/media/.tex_cache");
+    let cache_path = cache_dir.join(format!("{hash:016x}.raw"));
+    if let Ok(raw) = std::fs::read(&cache_path) {
+        if raw.len() == 8 + EXPECTED {
+            let w = u32::from_le_bytes(raw[0..4].try_into().ok()?);
+            let h = u32::from_le_bytes(raw[4..8].try_into().ok()?);
+            if w == TW && h == TH {
+                return Some(DecodedTexture {
+                    width: w,
+                    height: h,
+                    rgba: raw[8..].to_vec(),
+                });
+            }
+        }
+    }
+    let mut child = std::process::Command::new("ffmpeg")
+        .args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-i",
+            "pipe:0",
+            "-vf",
+            "scale=512:512:flags=bilinear",
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "pipe:1",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let payload = bytes.to_vec();
+    if let Some(mut stdin) = child.stdin.take() {
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = stdin.write_all(&payload);
+        });
+    }
+    let out = child.wait_with_output().ok()?;
+    if !out.status.success() || out.stdout.len() != EXPECTED {
+        return None;
+    }
+    if std::fs::create_dir_all(cache_dir).is_ok() {
+        let mut disk = Vec::with_capacity(8 + EXPECTED);
+        disk.extend_from_slice(&TW.to_le_bytes());
+        disk.extend_from_slice(&TH.to_le_bytes());
+        disk.extend_from_slice(&out.stdout);
+        let tmp = cache_dir.join(format!(".tmp_{hash:016x}_{}.raw", std::process::id()));
+        if std::fs::write(&tmp, &disk).is_ok() {
+            let _ = std::fs::rename(&tmp, &cache_path);
+        }
+    }
+    Some(DecodedTexture {
+        width: TW,
+        height: TH,
+        rgba: out.stdout,
+    })
+}
+
 // ─── Zero-dependency binary glTF 2.0 (.glb) loader ───────────────────────────
 
 #[derive(Debug, Clone, PartialEq)]
@@ -251,6 +359,11 @@ fn f32_le(bytes: &[u8], off: usize) -> Result<f32, String> {
 
 
 pub fn load_glb_mesh(path: &std::path::Path) -> Result<(Vec<Vertex3D>, Vec<u32>), String> {
+    let tm = load_glb_textured(path)?;
+    Ok((tm.vertices, tm.indices))
+}
+
+pub fn load_glb_textured(path: &std::path::Path) -> Result<TexturedGlbMesh, String> {
     let raw = std::fs::read(path).map_err(|e| format!("read glb: {e}"))?;
     if raw.len() < 12 {
         return Err("glb too small".into());
@@ -520,7 +633,7 @@ pub fn load_glb_mesh(path: &std::path::Path) -> Result<(Vec<Vertex3D>, Vec<u32>)
             let nrm_acc = attrs.get("NORMAL").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
             let nrm_data = if has_normal { read_acc_data(nrm_acc)? } else { vec![] };
 
-            let uv_acc_opt = attrs.get("TEXCOORD_1").or_else(|| attrs.get("TEXCOORD_0")).and_then(|v| v.as_f64());
+            let uv_acc_opt = attrs.get("TEXCOORD_0").or_else(|| attrs.get("TEXCOORD_1")).and_then(|v| v.as_f64());
             let has_uv = uv_acc_opt.is_some();
             let uv_data = if let Some(uv_acc) = uv_acc_opt { read_acc_data(uv_acc as usize)? } else { vec![] };
 
@@ -547,6 +660,11 @@ pub fn load_glb_mesh(path: &std::path::Path) -> Result<(Vec<Vertex3D>, Vec<u32>)
                 .and_then(|m| m.as_f64())
                 .and_then(|idx| materials.get(idx as usize));
 
+            let has_base_tex = mat_opt
+                .and_then(|mat| mat.get("pbrMetallicRoughness"))
+                .and_then(|p| p.get("baseColorTexture"))
+                .is_some();
+
             let mut base_color: [f32; 3] = mat_opt
                 .and_then(|mat| mat.get("pbrMetallicRoughness"))
                 .and_then(|p| p.get("baseColorFactor"))
@@ -554,15 +672,15 @@ pub fn load_glb_mesh(path: &std::path::Path) -> Result<(Vec<Vertex3D>, Vec<u32>)
                 .and_then(|arr| {
                     if arr.len() >= 3 {
                         Some([
-                            arr[0].as_f64().unwrap_or(0.7) as f32,
-                            arr[1].as_f64().unwrap_or(0.7) as f32,
-                            arr[2].as_f64().unwrap_or(0.7) as f32,
+                            arr[0].as_f64().unwrap_or(1.0) as f32,
+                            arr[1].as_f64().unwrap_or(1.0) as f32,
+                            arr[2].as_f64().unwrap_or(1.0) as f32,
                         ])
                     } else {
                         None
                     }
                 })
-                .unwrap_or([0.7, 0.7, 0.7]);
+                .unwrap_or(if has_base_tex { [1.0, 1.0, 1.0] } else { [0.72, 0.72, 0.72] });
 
             // Add emissive glow (headlights, neon signage, braziers)
             if let Some(em) = mat_opt.and_then(|m| m.get("emissiveFactor")).and_then(|v| v.as_arr()) {
@@ -623,7 +741,59 @@ pub fn load_glb_mesh(path: &std::path::Path) -> Result<(Vec<Vertex3D>, Vec<u32>)
         }
     }
 
-    Ok((all_verts, all_idx))
+    // Extract first embedded `baseColorTexture` from glTF materials -> textures -> images -> bufferViews
+    let mut base_color_tex: Option<DecodedTexture> = None;
+    let textures_arr = doc.get("textures").and_then(|v| v.as_arr()).cloned().unwrap_or_default();
+    let images_arr = doc.get("images").and_then(|v| v.as_arr()).cloned().unwrap_or_default();
+    let mut img_idx_opt: Option<usize> = None;
+    for mat in &materials {
+        if let Some(ti) = mat
+            .get("pbrMetallicRoughness")
+            .and_then(|p| p.get("baseColorTexture"))
+            .and_then(|t| t.get("index"))
+            .and_then(|v| v.as_f64())
+        {
+            if let Some(tex_obj) = textures_arr.get(ti as usize) {
+                let src_opt = tex_obj
+                    .get("source")
+                    .or_else(|| {
+                        tex_obj
+                            .get("extensions")
+                            .and_then(|e| e.get("EXT_texture_webp"))
+                            .and_then(|w| w.get("source"))
+                    })
+                    .and_then(|v| v.as_f64());
+                if let Some(src) = src_opt {
+                    img_idx_opt = Some(src as usize);
+                    break;
+                }
+            }
+        }
+    }
+    if img_idx_opt.is_none() && !images_arr.is_empty() {
+        img_idx_opt = Some(0);
+    }
+    if let Some(ii) = img_idx_opt {
+        if let Some(bv_idx) = images_arr
+            .get(ii)
+            .and_then(|im| im.get("bufferView"))
+            .and_then(|v| v.as_f64())
+        {
+            if let Some(bv) = buffer_views.get(bv_idx as usize) {
+                let off = bv.get("byteOffset").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+                let len = bv.get("byteLength").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+                if off + len <= bin_bytes.len() && len > 16 {
+                    base_color_tex = decode_glb_image_rgba512(&bin_bytes[off..off + len]);
+                }
+            }
+        }
+    }
+
+    Ok(TexturedGlbMesh {
+        vertices: all_verts,
+        indices: all_idx,
+        base_color_tex,
+    })
 }
 // SAFETY: repr(C) packed float arrays with zero padding bytes.
 unsafe impl Zeroable for Vertex3D {}
@@ -1171,10 +1341,178 @@ fn fs_main(in: VsOut) -> FsOut {
 }
 "#;
 
+const RETAINED_PBR_GBUFFER_WGSL: &str = r#"
+struct Uniforms {
+    view_proj: mat4x4<f32>,
+    prev_view_proj: mat4x4<f32>,
+    sun_dir_tod: vec4<f32>,
+    cam_pos_far: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u: Uniforms;
+@group(0) @binding(1)
+var albedo_atlas: texture_2d<f32>;
+@group(0) @binding(2)
+var atlas_sampler: sampler;
+
+struct VsIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) nrm: vec3<f32>,
+    @location(2) col: vec3<f32>,
+    @location(3) uv2: vec2<f32>,
+};
+
+struct VsOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) world_pos: vec3<f32>,
+    @location(1) world_nrm: vec3<f32>,
+    @location(2) base_col: vec3<f32>,
+    @location(3) cur_clip: vec4<f32>,
+    @location(4) prev_clip: vec4<f32>,
+    @location(5) uv: vec2<f32>,
+};
+
+@vertex
+fn vs_main(v: VsIn) -> VsOut {
+    var out: VsOut;
+    let wp = vec4<f32>(v.pos, 1.0);
+    let cp = u.view_proj * wp;
+    let pp = u.prev_view_proj * wp;
+    out.clip_pos = cp;
+    out.world_pos = v.pos;
+    out.world_nrm = normalize(v.nrm);
+    out.base_col = v.col;
+    out.cur_clip = cp;
+    out.prev_clip = pp;
+    out.uv = v.uv2;
+    return out;
+}
+
+struct FsOut {
+    @location(0) albedo_lit: vec4<f32>,
+    @location(1) world_normal: vec4<f32>,
+    @location(2) depth_motion: vec4<f32>,
+    @location(3) material_id: vec4<f32>,
+};
+
+fn hash21(p: vec2<f32>) -> f32 {
+    let q = fract(p * vec2<f32>(123.34, 456.21));
+    let r = q + dot(q, q + 45.32);
+    return fract(r.x * r.y);
+}
+
+fn value_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u2 = f * f * (3.0 - 2.0 * f);
+    let a = hash21(i);
+    let b = hash21(i + vec2<f32>(1.0, 0.0));
+    let c = hash21(i + vec2<f32>(0.0, 1.0));
+    let d = hash21(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u2.x), mix(c, d, u2.x), u2.y);
+}
+
+fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
+    let v = max(x, vec3<f32>(0.0));
+    return clamp((v * (2.51 * v + 0.03)) / (v * (2.43 * v + 0.59) + 0.14), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+@fragment
+fn fs_main(in: VsOut) -> FsOut {
+    var out: FsOut;
+    var n = normalize(in.world_nrm);
+    let tex_rgb = textureSample(albedo_atlas, atlas_sampler, in.uv).rgb;
+    let is_textured_tile = (in.uv.x >= 0.25) || (in.uv.y >= 0.25);
+
+    let base_raw = in.base_col;
+    let is_signage = base_raw.r > 0.90 && base_raw.g > 0.78 && base_raw.b < 0.25;
+    let is_glass = base_raw.b > 0.85 && base_raw.g > 0.85 && base_raw.r > 0.55;
+    let is_mirror_water = base_raw.b > 0.85 && base_raw.g > 0.65 && base_raw.r < 0.25;
+    let is_water = base_raw.b > base_raw.r * 1.25 && base_raw.b > base_raw.g * 1.05;
+    let is_grass = base_raw.g > base_raw.r * 1.15 && base_raw.g > base_raw.b * 1.05;
+    let is_wood = base_raw.r > base_raw.g * 1.35 && base_raw.r > base_raw.b * 1.35;
+
+    var albedo = clamp(base_raw * tex_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    // World-space triplanar procedural PBR micro-detail & bump for untextured architectural/ground surfaces
+    if !is_textured_tile && !is_signage && !is_water && !is_mirror_water {
+        let wp = in.world_pos;
+        let tri_xz = value_noise(wp.xz * 3.8) * 0.65 + value_noise(wp.xz * 14.5) * 0.35;
+        let tri_xy = value_noise(wp.xy * 4.5) * 0.65 + value_noise(wp.xy * 16.0) * 0.35;
+        let tri_zy = value_noise(wp.zy * 4.5) * 0.65 + value_noise(wp.zy * 16.0) * 0.35;
+        let w = abs(n);
+        let wsum = max(w.x + w.y + w.z, 1e-4);
+        let micro = (tri_zy * w.x + tri_xz * w.y + tri_xy * w.z) / wsum;
+        let detail_amp = select(0.24, 0.30, is_grass || is_wood);
+        albedo = clamp(albedo * (1.0 - detail_amp * 0.5 + detail_amp * micro), vec3<f32>(0.0), vec3<f32>(1.0));
+        // Subtle cobblestone / ashlar mortar or asphalt grain normal perturbation
+        let bump_x = (value_noise((wp.xz + vec2<f32>(0.07, 0.0)) * 6.0) - micro) * 0.28;
+        let bump_z = (value_noise((wp.xz + vec2<f32>(0.0, 0.07)) * 6.0) - micro) * 0.28;
+        n = normalize(n + vec3<f32>(bump_x, 0.0, bump_z));
+    }
+
+    let sun = normalize(u.sun_dir_tod.xyz);
+    let view_dir = normalize(u.cam_pos_far.xyz - in.world_pos);
+    let half_vec = normalize(sun + view_dir);
+    let night = clamp(u.sun_dir_tod.w, 0.0, 1.0);
+    let ndotl = max(dot(n, sun), 0.0);
+    let ndoth = max(dot(n, half_vec), 0.0);
+    let ndotv = max(dot(n, view_dir), 0.0);
+    let hemi = clamp(n.y * 0.5 + 0.5, 0.14, 1.0);
+
+    // PBR roughness & GGX-style specular + Fresnel sky-bounce rim
+    let roughness = select(select(0.55, 0.22, is_glass || is_water || is_mirror_water), 0.36, is_textured_tile);
+    let spec_pow = mix(96.0, 12.0, roughness);
+    let fresnel = 0.04 + 0.96 * pow(1.0 - ndotv, 4.0);
+    let spec_col = mix(vec3<f32>(1.0, 0.94, 0.84), vec3<f32>(0.45, 0.58, 0.95), night);
+    let spec = spec_col * pow(ndoth, spec_pow) * (0.28 + 0.52 * (1.0 - roughness)) * ndotl;
+    let rim = mix(vec3<f32>(0.36, 0.52, 0.78), vec3<f32>(0.18, 0.30, 0.62), night) * fresnel * 0.24 * hemi;
+
+    // Linearize albedo slightly before physically-motivated lighting, then ACES + sRGB encode
+    let lin_albedo = pow(albedo, vec3<f32>(1.6));
+    let day_light = vec3<f32>(0.32, 0.40, 0.54) * hemi + vec3<f32>(1.38, 1.16, 0.88) * ndotl;
+    let night_light = vec3<f32>(0.10, 0.10, 0.26) * hemi + vec3<f32>(0.46, 0.42, 0.85) * ndotl * 0.55;
+    let gi = mix(day_light, night_light, night);
+    let hdr_lit = lin_albedo * gi + spec + rim;
+    let graded = pow(aces_filmic(hdr_lit * 1.15), vec3<f32>(1.0 / 1.95));
+    let lit = select(graded, albedo, is_signage);
+
+    let dist = length(in.world_pos - u.cam_pos_far.xyz);
+    let lin_depth = clamp(dist / max(u.cam_pos_far.w, 1.0), 0.0, 1.0);
+    let cur_ndc = in.cur_clip.xy / max(abs(in.cur_clip.w), 1e-4);
+    let prev_ndc = in.prev_clip.xy / max(abs(in.prev_clip.w), 1e-4);
+    let mv = clamp((cur_ndc - prev_ndc) * 0.5 + vec2<f32>(0.5, 0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+
+    out.albedo_lit = vec4<f32>(lit, 1.0);
+    out.world_normal = vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0);
+    out.depth_motion = vec4<f32>(lin_depth, mv.x, mv.y, 1.0);
+
+    let is_up = n.y > 0.15;
+    let id_sky = vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    let id_stone = vec4<f32>(0.65, 0.65, 0.65, 1.0);
+    let id_water = vec4<f32>(0.10, 0.45, 0.95, 1.0);
+    let id_mirror_water = vec4<f32>(0.05, 0.72, 0.98, 1.0);
+    let id_glass = vec4<f32>(0.65, 0.95, 0.98, 1.0);
+    let id_grass = vec4<f32>(0.15, 0.85, 0.20, 1.0);
+    let id_wood = vec4<f32>(0.90, 0.25, 0.15, 1.0);
+    let id_signage = vec4<f32>(0.98, 0.85, 0.12, 1.0);
+    var id: vec4<f32> = id_stone;
+    if is_wood { id = id_wood; }
+    else if is_grass { id = id_grass; }
+    else if is_mirror_water { id = id_mirror_water; }
+    else if is_water { id = id_water; }
+    out.material_id = select(select(select(id_sky, id, is_up), id_glass, is_glass), id_signage, is_signage);
+    return out;
+}
+"#;
+
 pub struct GBufferRenderer3D {
     device: wgpu::Device,
     queue: wgpu::Queue,
     pipeline: wgpu::RenderPipeline,
+    pbr_pipeline: wgpu::RenderPipeline,
+    pbr_bgl: wgpu::BindGroupLayout,
     splat_pipeline: wgpu::RenderPipeline,
     instanced_pipeline: wgpu::RenderPipeline,
     bgl: wgpu::BindGroupLayout,
@@ -1442,7 +1780,105 @@ impl GBufferRenderer3D {
             cache: None,
         });
 
-        Ok(Self { device, queue, pipeline, splat_pipeline, instanced_pipeline, bgl, optics_compute_pipeline, optics_bgl })
+        let pbr_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gbuffer3d-pbr-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(RETAINED_PBR_GBUFFER_WGSL.into()),
+        });
+        let pbr_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gbuffer3d-pbr-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        multisampled: false,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pbr_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gbuffer3d-pbr-pl"),
+            bind_group_layouts: &[&pbr_bgl],
+            push_constant_ranges: &[],
+        });
+        let pbr_vbuf_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<Vertex3D>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &[
+                wgpu::VertexAttribute { offset: 0, shader_location: 0, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 12, shader_location: 1, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 24, shader_location: 2, format: wgpu::VertexFormat::Float32x3 },
+                wgpu::VertexAttribute { offset: 36, shader_location: 3, format: wgpu::VertexFormat::Float32x2 },
+            ],
+        };
+        let pbr_target = Some(wgpu::ColorTargetState {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        });
+        let pbr_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("gbuffer3d-pbr-pipeline"),
+            layout: Some(&pbr_pl),
+            vertex: wgpu::VertexState {
+                module: &pbr_shader,
+                entry_point: "vs_main",
+                buffers: &[pbr_vbuf_layout],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &pbr_shader,
+                entry_point: "fs_main",
+                targets: &[pbr_target.clone(), pbr_target.clone(), pbr_target.clone(), pbr_target],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        Ok(Self {
+            device,
+            queue,
+            pipeline,
+            pbr_pipeline,
+            pbr_bgl,
+            splat_pipeline,
+            instanced_pipeline,
+            bgl,
+            optics_compute_pipeline,
+            optics_bgl,
+        })
     }
 
     /// Expose the underlying wgpu device (for Tier-2 compute passes).
@@ -1712,6 +2148,156 @@ impl GBufferRenderer3D {
             });
             rp.set_pipeline(&self.pipeline);
             rp.set_bind_group(0, &pool.bg, &[]);
+            rp.set_vertex_buffer(0, mesh.vbuf.slice(..));
+            rp.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            rp.draw_indexed(0..mesh.index_count, 0, 0..1);
+        }
+        let ext = wgpu::Extent3d { width: pool.width, height: pool.height, depth_or_array_layers: 1 };
+        let layout = wgpu::ImageDataLayout { offset: 0, bytes_per_row: Some(pool.padded_bpr), rows_per_image: Some(pool.height) };
+        for (tex, rb) in [
+            (&pool.tex_alb, &pool.rb_alb),
+            (&pool.tex_nrm, &pool.rb_nrm),
+            (&pool.tex_dep, &pool.rb_dep),
+            (&pool.tex_mat, &pool.rb_mat),
+        ] {
+            enc.copy_texture_to_buffer(
+                wgpu::ImageCopyTexture { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::ImageCopyBuffer { buffer: rb, layout },
+                ext,
+            );
+        }
+        self.queue.submit(Some(enc.finish()));
+        let unpadded_bpr = (pool.width * 4) as usize;
+        let read_rb = |rb: &wgpu::Buffer| -> Result<Vec<u8>, String> {
+            let slice = rb.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| { let _ = tx.send(r); });
+            self.device.poll(wgpu::Maintain::Wait);
+            rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("{e:?}"))?;
+            let data = slice.get_mapped_range();
+            let mut out = Vec::with_capacity(unpadded_bpr * pool.height as usize);
+            for row in 0..pool.height as usize {
+                let start = row * pool.padded_bpr as usize;
+                out.extend_from_slice(&data[start..start + unpadded_bpr]);
+            }
+            drop(data);
+            rb.unmap();
+            Ok(out)
+        };
+        Ok(GBufferFrame {
+            width: pool.width,
+            height: pool.height,
+            albedo_rgba: read_rb(&pool.rb_alb)?,
+            normal_rgba: read_rb(&pool.rb_nrm)?,
+            depth_motion_rgba: read_rb(&pool.rb_dep)?,
+            material_id_rgba: read_rb(&pool.rb_mat)?,
+        })
+    }
+
+    /// Upload an RGBA8 PBR texture atlas once into retained GPU VRAM.
+    pub fn upload_rgba_atlas(&self, width: u32, height: u32, rgba: &[u8]) -> Result<GpuTextureAtlas, String> {
+        if width == 0 || height == 0 {
+            return Err("upload_rgba_atlas requires non-zero dimensions".into());
+        }
+        let expected = (width as usize).checked_mul(height as usize).and_then(|n| n.checked_mul(4)).ok_or("atlas size overflow")?;
+        if rgba.len() != expected {
+            return Err(format!("upload_rgba_atlas byte len {} != expected {}", rgba.len(), expected));
+        }
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("pbr_albedo_atlas"),
+            size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        self.queue.write_texture(
+            wgpu::ImageCopyTexture {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            rgba,
+            wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("pbr_atlas_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
+        Ok(GpuTextureAtlas { texture, view, sampler, width, height })
+    }
+
+    /// Render a retained `GpuMeshHandle` with hardware-sampled PBR `GpuTextureAtlas`, GGX specular, and triplanar micro-detail.
+    pub fn render_retained_pbr_mesh(
+        &self,
+        pool: &FrameSurfacePool,
+        mesh: &GpuMeshHandle,
+        atlas: &GpuTextureAtlas,
+        uniforms: &FrameUniforms,
+    ) -> Result<GBufferFrame, String> {
+        self.queue.write_buffer(&pool.ubuf, 0, bytemuck::bytes_of(uniforms));
+        let pbr_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("pool_pbr_bg"),
+            layout: &self.pbr_bgl,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: pool.ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas.view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&atlas.sampler) },
+            ],
+        });
+        let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("pool_pbr_enc"),
+        });
+        {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("pool_pbr_pass"),
+                color_attachments: &[
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &pool.v_alb,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.11, g: 0.30, b: 0.54, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &pool.v_nrm,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.5, g: 0.5, b: 1.0, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &pool.v_dep,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 1.0, g: 0.5, b: 0.5, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &pool.v_mat,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }), store: wgpu::StoreOp::Store },
+                    }),
+                ],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &pool.v_z,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rp.set_pipeline(&self.pbr_pipeline);
+            rp.set_bind_group(0, &pbr_bg, &[]);
             rp.set_vertex_buffer(0, mesh.vbuf.slice(..));
             rp.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
             rp.draw_indexed(0..mesh.index_count, 0, 0..1);

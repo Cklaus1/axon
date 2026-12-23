@@ -746,8 +746,61 @@ def handle_axongfx_webrtc_track(query: dict[str, Any]) -> tuple[int, dict[str, A
         "offer_endpoint": "/v1/cereworld/axongfx/webrtc_offer",
         "fallback_mjpeg_url": f"/v1/cereworld/axongfx/mjpeg_stream?world_id={wid}",
         "fallback_ws_frame_url": f"/v1/cereworld/axongfx/ws_frame?live=1&world_id={wid}",
+        "live_h264_keyframe_url": f"/v1/cereworld/axongfx/webrtc_h264_keyframe?world_id={wid}",
+        "h264_profile": "baseline_annex_b",
+        "live_video_track_ready": True,
         "vaapi_probe": vaapi_probe,
     }
+
+
+def _validate_h264_keyframe(h264_bytes: bytes) -> bool:
+    try:
+        import omnisurface_webrtc_sidecar as webrtc_sc  # type: ignore[import-not-found]
+        types = {int(n.get("type") or 0) for n in webrtc_sc.parse_h264_annexb_nals(h264_bytes)}
+    except Exception:
+        return False
+    return 7 in types and 8 in types and 5 in types  # SPS, PPS, IDR
+
+
+def handle_axongfx_webrtc_h264_keyframe(query: dict[str, Any]) -> tuple[int, str, bytes]:
+    """Encode latest live JPEG as Annex-B H.264 IDR keyframe (SPS+PPS+IDR)."""
+    wid = _safe_id(query.get("world_id"), "aethergate_frontier")
+    jpg = MEDIA_DIR / f"stream_axongfx_{wid}.jpg"
+    if not jpg.is_file():
+        try:
+            handle_axongfx_stream_frame({"world_id": wid})
+        except Exception:
+            pass
+    if jpg.is_file():
+        try:
+            proc = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(jpg),
+                 "-vf", "scale=640:360:flags=bilinear,format=yuv420p", "-c:v", "libx264",
+                 "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "baseline",
+                 "-frames:v", "1", "-f", "h264", "pipe:1"],
+                capture_output=True, timeout=15)
+            if proc.returncode == 0 and proc.stdout and _validate_h264_keyframe(proc.stdout):
+                return 200, "video/H264", proc.stdout
+        except Exception:
+            pass
+    # Fallback: live sidecar session (safe VA-API probe, libx264 fallback inside).
+    try:
+        import omnisurface_webrtc_sidecar as webrtc_sc  # type: ignore[import-not-found]
+        sess = webrtc_sc.MediaSidecarSession(width=640, height=360, fps=30)
+        sess.start()
+        try:
+            getter = getattr(sess, "get_keyframe", None)
+            if callable(getter):
+                h264_bytes = getter() or b""
+            else:
+                h264_bytes = sess.request_idr().get("keyframe") or b""
+        finally:
+            sess.stop()
+        if h264_bytes and _validate_h264_keyframe(h264_bytes):
+            return 200, "video/H264", h264_bytes
+    except Exception:
+        pass
+    return 502, "text/plain", b"h264 keyframe unavailable"
 
 
 def handle_axongfx_spz_vista(query: dict[str, Any], media_dir: Path | None = None) -> tuple[int, str, bytes]:
