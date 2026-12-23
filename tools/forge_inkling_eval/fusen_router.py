@@ -11645,6 +11645,26 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"axongfx/profiler: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/axongfx/webrtc_track" or self.path.startswith("/v1/cereworld/axongfx/webrtc_track?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_axongfx_webrtc_track  # type: ignore[import-not-found]
+                    _code, _pay = handle_axongfx_webrtc_track(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"axongfx/webrtc_track: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/core/goap_schedule" or self.path.startswith("/v1/cereworld/core/goap_schedule?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_core_goap_schedule  # type: ignore[import-not-found]
+                    _code, _pay = handle_core_goap_schedule(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"core/goap_schedule: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/cereworld/axongfx/spz_vista" or self.path.startswith("/v1/cereworld/axongfx/spz_vista?"):
                 try:
                     _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -15090,6 +15110,7 @@ def make_handler(engine: FusenRouterEngine):
                 "/v1/cereworld/avatar/unlock_pet",
                 "/v1/cereworld/cerebuild/forge",
                 "/v1/cereworld/core/tick",
+                "/v1/cereworld/core/abilities",
                 "/v1/cereworld/core/hot_reload",
                 "/v1/cereworld/core/scars",
                 "/v1/cereworld/audio/metasounds",
@@ -15123,6 +15144,7 @@ def make_handler(engine: FusenRouterEngine):
                         handle_axongfx_webrtc_offer,
                         handle_audio_metasounds,
                         handle_cerebuild_forge,
+                        handle_core_abilities,
                         handle_core_hot_reload,
                         handle_core_scars,
                         handle_core_tick,
@@ -15175,6 +15197,8 @@ def make_handler(engine: FusenRouterEngine):
                         _code, _pay = handle_cerebuild_forge(data)
                     elif _route == "/v1/cereworld/core/tick":
                         _code, _pay = handle_core_tick(data)
+                    elif _route == "/v1/cereworld/core/abilities":
+                        _code, _pay = handle_core_abilities(data)
                     elif _route == "/v1/cereworld/core/hot_reload":
                         _code, _pay = handle_core_hot_reload(data)
                     elif _route == "/v1/cereworld/studio/god_mode_patch":

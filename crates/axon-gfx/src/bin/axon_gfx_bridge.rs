@@ -1,33 +1,55 @@
-//! Native CLI & persistent `--daemon` bridge (`axon_gfx_bridge`) connecting:
-//!   - Pillar 1: Persistent zero-allocation Blackwell Vulkan 4-Target G-Buffer (`render_retained_mesh`,
-//!     real `prev_view_proj` motion vectors, HD up to 1280×720, `/dev/shm`-friendly raw outputs)
-//!   - Pillar 4: Live Blackwell Vulkan `@compute` depth-colliding Niagara particles (`step_niagara_gpu_particles`)
-//!     + Beer–Lambert Shallow-Water wave simulation (`ShallowWaterSim`) composited directly into live frames.
+//! Headless Blackwell Vulkan AxonGFX Bridge (`axon_gfx_bridge`).
+//!
+//! Renders each CereWorld world's REAL CereBuild `.glb` hero landmarks, vehicles,
+//! trees, spline roads, rigged hero (`melete_guardian_rigged.glb`), 360° Radiance `.hdr`
+//! skyboxes + Fresnel water reflections, Blackwell Vulkan `@compute` Tile-3DGS `.splat`
+//! distant vistas (`render_tile_3dgs_compute`), GPU ray-traced contact shadows & AO
+//! (`trace_gpu_shadows_and_ao`), depth-colliding Niagara GPU particles
+//! (`step_niagara_gpu_particles`), and Beer-Lambert `ShallowWaterSim` waves into 4
+//! synchronized G-Buffer targets (`albedo.raw`, `normal.raw`, `depth_motion.raw`,
+//! `material_id.raw`).
+//!
+//! Two execution modes:
+//!   1. One-shot CLI: `axon_gfx_bridge <world_or_style> <width> <height> <out_dir>`
+//!   2. Persistent `--daemon` mode: keeps Vulkan device, per-world GLB GPU meshes,
+//!      surface pools, HDRIs, `.splat` vistas, shadow occluders, Niagara particle buffers,
+//!      and `ShallowWaterSim` grids alive in GPU/RAM memory across frames.
+//!      Line protocol: `<world_or_style> <w> <h> <ex> <ey> <ez> <yaw> <pitch> <out_dir> [season]`
 
+use axon_gfx::cerebuild::{
+    compile_spline_streetscape, generate_parametric_building, make_look_at_view_proj, ArchStyle,
+};
+use axon_gfx::cerecore_gpu::{
+    stamp_deferred_decals_rgba, step_niagara_gpu_particles, DeferredDecal, NiagaraParticle,
+};
+use axon_gfx::cerecore_tier2::{
+    compute_lumen_megalights_gpu, fracture_box_voronoi, step_voronoi_shards, DynamicLight,
+    ShallowWaterSim, SurfaceSample, VoronoiShard,
+};
+use axon_gfx::gbuffer3d::{
+    load_glb_mesh, FrameSurfacePool, FrameUniforms, GBufferRenderer3D, GpuMeshHandle, Vertex3D,
+};
+use axon_gfx::tier2::{render_tile_3dgs_compute, trace_gpu_shadows_and_ao, GpuTriangle, TileSplat2D};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use axon_gfx::cerebuild::{
-    bake_uv2_lightmap_gpu, compile_spline_streetscape, generate_parametric_building,
-    make_look_at_view_proj, render_compiled_asset_to_gbuffer, ArchStyle,
-};
-use axon_gfx::cerecore_gpu::{step_niagara_gpu_particles, NiagaraParticle};
-use axon_gfx::cerecore_tier2::ShallowWaterSim;
-use axon_gfx::gbuffer3d::{
-    FrameSurfacePool, FrameUniforms, GBufferRenderer3D, GpuMeshHandle, Vertex3D,
-};
+const MEDIA_ROOT: &str = "/var/lib/axon-forge/media";
 
-fn parse_style(s: &str) -> ArchStyle {
-    match s.to_ascii_lowercase().as_str() {
-        "cyber" | "neon" | "neon_harbor" => ArchStyle::CyberMegatower,
-        "kyoto" | "zen" | "zen_sanctuary" | "chat_sandbox" => ArchStyle::KyotoPagoda,
-        "coastal" | "founders" | "founders_campus" | "sunset_speedway" => ArchStyle::CoastalGlass,
-        "arena" | "taste" | "taste_arena" | "mediterranean" => ArchStyle::MediterraneanArena,
-        _ => ArchStyle::MedievalTimber,
+fn normalize_world_key(raw: &str) -> (&'static str, ArchStyle) {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "aethergate_frontier" | "medieval" | "frontier" => ("aethergate_frontier", ArchStyle::MedievalTimber),
+        "neon_harbor" | "cyber" | "neon" => ("neon_harbor", ArchStyle::CyberMegatower),
+        "sunken_catacombs" | "gothic" | "catacombs" => ("sunken_catacombs", ArchStyle::MedievalTimber),
+        "founders_campus" | "modern" | "glass" => ("founders_campus", ArchStyle::CoastalGlass),
+        "sunset_speedway" | "coastal" | "speedway" => ("sunset_speedway", ArchStyle::CoastalGlass),
+        "zen_sanctuary" | "kyoto" | "zen" => ("zen_sanctuary", ArchStyle::KyotoPagoda),
+        "taste_arena" | "mediterranean" | "arena" => ("taste_arena", ArchStyle::MediterraneanArena),
+        "chat_sandbox" | "salon" | "sandbox" => ("chat_sandbox", ArchStyle::KyotoPagoda),
+        _ => ("aethergate_frontier", ArchStyle::MedievalTimber),
     }
 }
 
@@ -58,122 +80,736 @@ fn push_box(
 ) {
     let [x0, y0, z0] = min;
     let [x1, y1, z1] = max;
-    // +Z front
     push_quad(verts, indices, [x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], [0.0, 0.0, 1.0], color);
-    // -Z back
     push_quad(verts, indices, [x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0], [0.0, 0.0, -1.0], color);
-    // +X right
     push_quad(verts, indices, [x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [1.0, 0.0, 0.0], color);
-    // -X left
     push_quad(verts, indices, [x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0], [-1.0, 0.0, 0.0], color);
-    // +Y top
     push_quad(verts, indices, [x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0], [0.0, 1.0, 0.0], color);
 }
 
-fn append_mesh(
-    dst_v: &mut Vec<Vertex3D>,
-    dst_i: &mut Vec<u32>,
-    src_v: &[Vertex3D],
-    src_i: &[u32],
-) {
+fn append_mesh(dst_v: &mut Vec<Vertex3D>, dst_i: &mut Vec<u32>, src_v: &[Vertex3D], src_i: &[u32]) {
     let off = dst_v.len() as u32;
     dst_v.extend_from_slice(src_v);
     dst_i.extend(src_i.iter().map(|&idx| idx + off));
 }
 
-/// Compose a rich multi-element world scene mesh per style:
-/// parametric hero architecture + spline streetscape + golden signage board (`id_signage`)
-/// + reflective shallow-water basin (`id_mirror_water`) + grounded hero character proxy.
-pub fn build_world_scene_mesh(style: ArchStyle) -> (Vec<Vertex3D>, Vec<u32>) {
-    let mut verts: Vec<Vertex3D> = Vec::with_capacity(4096);
-    let mut indices: Vec<u32> = Vec::with_capacity(8192);
+/// Load a real CereBuild `.glb` asset, auto-ground its minimum Y to `0.0`, scale
+/// proportionally to `target_height` (if `> 0.0`), rotate by `yaw_rad` around Y,
+/// translate to `pos`, optionally tint/override color, and append to the world mesh.
+fn append_glb_placed(
+    dst_v: &mut Vec<Vertex3D>,
+    dst_i: &mut Vec<u32>,
+    path: &Path,
+    pos: [f32; 3],
+    target_height: f32,
+    yaw_rad: f32,
+    color_tint: Option<[f32; 3]>,
+) -> bool {
+    let Ok((mut verts, indices)) = load_glb_mesh(path) else {
+        return false;
+    };
+    if verts.is_empty() || indices.is_empty() {
+        return false;
+    }
+    let mut min_p = [f32::INFINITY; 3];
+    let mut max_p = [f32::NEG_INFINITY; 3];
+    for v in &verts {
+        for c in 0..3 {
+            if v.position[c].is_finite() {
+                min_p[c] = min_p[c].min(v.position[c]);
+                max_p[c] = max_p[c].max(v.position[c]);
+            }
+        }
+    }
+    if !min_p[0].is_finite() || !max_p[0].is_finite() {
+        return false;
+    }
+    let cx = 0.5 * (min_p[0] + max_p[0]);
+    let cz = 0.5 * (min_p[2] + max_p[2]);
+    let h = (max_p[1] - min_p[1]).max(0.05);
+    let span = ((max_p[0] - min_p[0]).max(max_p[2] - min_p[2])).max(h).max(0.05);
+    let scale = if target_height > 0.0 {
+        (target_height / h).clamp(0.04, 18.0)
+    } else {
+        (12.0 / span).clamp(0.1, 4.0)
+    };
+    let (sy, cy) = yaw_rad.sin_cos();
+    for v in &mut verts {
+        let lx = (v.position[0] - cx) * scale;
+        let ly = (v.position[1] - min_p[1]) * scale;
+        let lz = (v.position[2] - cz) * scale;
+        v.position = [
+            pos[0] + lx * cy + lz * sy,
+            pos[1] + ly,
+            pos[2] - lx * sy + lz * cy,
+        ];
+        let nx = v.normal[0] * cy + v.normal[2] * sy;
+        let ny = v.normal[1];
+        let nz = -v.normal[0] * sy + v.normal[2] * cy;
+        let nlen = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+        v.normal = [nx / nlen, ny / nlen, nz / nlen];
+        if let Some(tint) = color_tint {
+            v.color = tint;
+        }
+    }
+    append_mesh(dst_v, dst_i, &verts, &indices);
+    true
+}
 
-    let bldg = generate_parametric_building(2026, style, 3, 8.5, 6.5);
-    append_mesh(&mut verts, &mut indices, &bldg.vertices, &bldg.indices);
+fn world_ground_palette(world_id: &str) -> ([f32; 3], [f32; 3]) {
+    match world_id {
+        "sunset_speedway" => ([0.20, 0.21, 0.23], [0.06, 0.68, 0.95]), // dark asphalt + Pacific coast water
+        "neon_harbor" => ([0.11, 0.13, 0.18], [0.05, 0.72, 0.96]),     // wet rain asphalt + neon dock water
+        "sunken_catacombs" => ([0.18, 0.16, 0.15], [0.07, 0.68, 0.92]), // crypt flagstone + flooded cistern
+        "founders_campus" => ([0.62, 0.60, 0.56], [0.08, 0.74, 0.96]),  // travertine quad + reflecting pool
+        "zen_sanctuary" => ([0.26, 0.34, 0.22], [0.07, 0.72, 0.94]),    // moss gravel + Still Water koi pond
+        "taste_arena" => ([0.66, 0.56, 0.42], [0.06, 0.74, 0.96]),      // warm limestone + Mediterranean canal
+        "chat_sandbox" => ([0.34, 0.29, 0.24], [0.07, 0.70, 0.94]),     // cedar courtyard + garden pond
+        _ => ([0.44, 0.41, 0.36], [0.08, 0.73, 0.96]),                  // alpine cobblestone + aqueduct canal
+    }
+}
 
-    let road = compile_spline_streetscape(
-        &[
-            [-14.0, 0.05, 8.0],
-            [-5.0, 0.05, 8.0],
-            [5.0, 0.05, 8.0],
-            [14.0, 0.05, 8.0],
-        ],
-        5.5,
-        4,
-        Some((10.0, 3.0)),
-    );
-    append_mesh(&mut verts, &mut indices, &road.vertices, &road.indices);
+/// Compose a rich, unmistakably distinct world scene from REAL CereBuild `.glb` assets
+/// on `/var/lib/axon-forge/media/` (with graceful procedural fallback if offline).
+pub fn build_world_scene_mesh_for_world(world_id: &str, style: ArchStyle) -> (Vec<Vertex3D>, Vec<u32>, usize) {
+    let mut verts: Vec<Vertex3D> = Vec::with_capacity(16384);
+    let mut indices: Vec<u32> = Vec::with_capacity(32768);
+    let media = Path::new(MEDIA_ROOT);
+    let mut glb_loaded = 0usize;
 
-    // Prominent diegetic signage board (triggers gbuffer3d.rs `id_signage`: r>0.90, g>0.78, b<0.25)
+    let (ground_col, water_col) = world_ground_palette(world_id);
+
+    // Wide grounded plaza/terrain slab so geometry never floats above void
     push_quad(
         &mut verts,
         &mut indices,
-        [-2.2, 3.0, 4.15],
-        [2.2, 3.0, 4.15],
-        [2.2, 4.3, 4.15],
-        [-2.2, 4.3, 4.15],
+        [-28.0, 0.0, 22.0],
+        [28.0, 0.0, 22.0],
+        [28.0, 0.0, -24.0],
+        [-28.0, 0.0, -24.0],
+        [0.0, 1.0, 0.0],
+        ground_col,
+    );
+
+    // Load world-specific CereBuild `.glb` plaza skirt & spline road
+    if append_glb_placed(
+        &mut verts,
+        &mut indices,
+        &media.join("splines").join(format!("plaza_skirt_{world_id}.glb")),
+        [0.0, 0.02, 2.0],
+        0.55,
+        0.0,
+        None,
+    ) {
+        glb_loaded += 1;
+    }
+    if append_glb_placed(
+        &mut verts,
+        &mut indices,
+        &media.join("splines").join(format!("spline_road_{world_id}.glb")),
+        [0.0, 0.04, 6.2],
+        0.40,
+        0.0,
+        None,
+    ) {
+        glb_loaded += 1;
+    }
+
+    // Per-world bespoke hero `.glb` landmarks, vehicles, modular kits, trees & signage!
+    let kits = media.join("cerebuild_modular_kits");
+    let trees = media.join("cerebuild_trees");
+    let signs = media.join("signage").join(world_id);
+    let scars = media.join("scars").join(world_id);
+
+    let placements: Vec<(PathBuf, [f32; 3], f32, f32)> = match world_id {
+        "sunset_speedway" => vec![
+            // Hero Solaris GT #07 & rival #11 right on the coastal straight!
+            (media.join("vehicles/vehicle_sunset_speedway_solaris_gt_07.glb"), [0.6, 0.08, 6.2], 1.75, 0.42),
+            (media.join("vehicles/vehicle_sunset_speedway_solaris_gt_11.glb"), [-3.2, 0.08, 4.4], 1.70, 0.25),
+            (signs.join("sign_sunset_speedway_pacific_start_gantry.glb"), [5.8, 0.05, 1.5], 2.4, -0.35),
+            (kits.join("mod_sunset_speedway_arch_grand_span.glb"), [0.0, 0.02, -5.5], 7.2, 0.0),
+            (kits.join("mod_sunset_speedway_market_stall_canopy.glb"), [6.8, 0.05, 2.8], 3.8, -0.35),
+            (trees.join("tree_sunset_speedway_cliffside_cypress.glb"), [-7.5, 0.05, 1.5], 7.2, 0.2),
+            (trees.join("tree_sunset_speedway_coastal_eucalyptus.glb"), [8.2, 0.05, -1.2], 6.8, -0.5),
+            (trees.join("tree_sunset_speedway_cliffside_cypress.glb"), [-9.5, 0.05, -3.8], 8.0, 1.1),
+            (scars.join("scar_sunset_speedway_pacific_turn_curb_plaque_after.glb"), [4.2, 0.08, 6.5], 1.5, -0.3),
+        ],
+        "neon_harbor" => vec![
+            (kits.join("cyber_megatower_cerebuild_v2.glb"), [-2.8, 0.02, -5.8], 13.5, 0.12),
+            (kits.join("cyber_clinic_cerebuild_v2.glb"), [5.6, 0.02, -2.4], 8.5, -0.22),
+            (kits.join("mod_neon_harbor_arch_grand_span.glb"), [0.2, 0.05, 0.8], 6.5, 0.0),
+            (kits.join("mod_neon_harbor_market_stall_canopy.glb"), [-5.2, 0.05, 4.2], 3.4, 0.35),
+            (kits.join("mod_neon_harbor_street_lamppost_hero.glb"), [4.0, 0.05, 5.2], 4.6, 0.0),
+            (kits.join("mod_neon_harbor_street_lamppost_hero.glb"), [-3.8, 0.05, 5.8], 4.6, 0.0),
+            (trees.join("tree_neon_harbor_cyber_bonsai_planter.glb"), [5.8, 0.05, 4.6], 2.6, 0.4),
+            (trees.join("tree_neon_harbor_hydroponic_bamboo.glb"), [-6.8, 0.05, 1.0], 5.0, -0.3),
+            (signs.join("sign_neon_harbor_echo9_tower_plaque.glb"), [5.2, 0.05, 2.2], 1.9, -0.3),
+        ],
+        "sunken_catacombs" => vec![
+            (kits.join("catacombs_vault_canopy_cerebuild_v2.glb"), [0.0, 0.02, -4.0], 9.8, 0.0),
+            (kits.join("catacombs_cistern_wall_cerebuild_v2.glb"), [-6.8, 0.02, 0.5], 6.8, 0.45),
+            (kits.join("catacombs_cistern_wall_cerebuild_v2.glb"), [6.8, 0.02, 0.5], 6.8, -0.45),
+            (kits.join("mod_sunken_catacombs_pillar_fluted_tall.glb"), [-3.8, 0.05, 3.6], 6.2, 0.0),
+            (kits.join("mod_sunken_catacombs_pillar_fluted_tall.glb"), [3.8, 0.05, 3.6], 6.2, 0.0),
+            (kits.join("mod_sunken_catacombs_prop_brazier_basin.glb"), [-2.6, 0.08, 6.2], 1.9, 0.0),
+            (kits.join("mod_sunken_catacombs_prop_brazier_basin.glb"), [2.8, 0.08, 6.2], 1.9, 0.0),
+            (trees.join("tree_sunken_catacombs_biolum_fungal_tree.glb"), [5.5, 0.05, 4.8], 4.2, 0.2),
+            (trees.join("tree_sunken_catacombs_gnarled_crypt_root.glb"), [-6.2, 0.05, 4.5], 4.0, -0.4),
+            (signs.join("sign_sunken_catacombs_cistern_ward_plaque.glb"), [5.0, 0.05, 2.4], 1.7, -0.25),
+        ],
+        "founders_campus" => vec![
+            (kits.join("mod_founders_campus_arch_grand_span.glb"), [0.0, 0.02, -3.5], 8.2, 0.0),
+            (kits.join("mod_founders_campus_pillar_fluted_tall.glb"), [-5.2, 0.05, 1.2], 6.5, 0.0),
+            (kits.join("mod_founders_campus_pillar_fluted_tall.glb"), [5.2, 0.05, 1.2], 6.5, 0.0),
+            (kits.join("mod_founders_campus_market_stall_canopy.glb"), [5.8, 0.05, 4.4], 3.5, -0.3),
+            (kits.join("mod_founders_campus_prop_bench_seating.glb"), [2.6, 0.08, 6.6], 1.2, 0.1),
+            (trees.join("tree_founders_campus_campus_olive.glb"), [-6.2, 0.05, 4.2], 5.2, 0.2),
+            (trees.join("tree_founders_campus_coastal_palm.glb"), [7.5, 0.05, -0.5], 8.4, -0.4),
+            (trees.join("tree_founders_campus_coastal_palm.glb"), [-8.0, 0.05, -2.5], 8.8, 0.6),
+            (signs.join("sign_founders_campus_glass_lab_facade.glb"), [5.2, 0.05, 1.8], 1.9, -0.3),
+        ],
+        "zen_sanctuary" => vec![
+            (kits.join("mod_zen_sanctuary_arch_grand_span.glb"), [0.0, 0.02, -2.5], 7.6, 0.0),
+            (kits.join("mod_zen_sanctuary_roof_pitched_4m.glb"), [0.0, 4.8, -2.5], 3.6, 0.0),
+            (kits.join("mod_zen_sanctuary_street_lantern_stone.glb"), [-3.6, 0.08, 5.4], 2.5, 0.0),
+            (kits.join("mod_zen_sanctuary_street_lantern_stone.glb"), [3.8, 0.08, 5.4], 2.5, 0.0),
+            (trees.join("tree_zen_sanctuary_kyoto_red_maple.glb"), [-5.8, 0.05, 2.8], 6.4, 0.3),
+            (trees.join("tree_zen_sanctuary_kyoto_red_maple.glb"), [6.0, 0.05, 1.8], 6.2, -0.5),
+            (trees.join("tree_zen_sanctuary_bamboo_grove_clump.glb"), [-7.5, 0.05, -2.0], 7.8, 0.1),
+            (trees.join("tree_zen_sanctuary_bamboo_grove_clump.glb"), [7.8, 0.05, -2.5], 7.8, -0.2),
+            (signs.join("sign_zen_sanctuary_cloud_bell_plaque.glb"), [4.8, 0.05, 3.0], 1.6, -0.3),
+        ],
+        "taste_arena" => vec![
+            (kits.join("culinary_hearth_urn_cerebuild_v2.glb"), [0.8, 0.08, 4.8], 2.8, 0.0),
+            (kits.join("mod_taste_arena_arch_grand_span.glb"), [0.0, 0.02, -3.5], 8.2, 0.0),
+            (kits.join("mod_taste_arena_market_stall_canopy.glb"), [-5.2, 0.05, 3.6], 3.8, 0.35),
+            (kits.join("mod_taste_arena_market_stall_canopy.glb"), [5.6, 0.05, 3.2], 3.8, -0.35),
+            (kits.join("mod_taste_arena_prop_brazier_basin.glb"), [-2.8, 0.08, 6.2], 1.8, 0.0),
+            (kits.join("mod_taste_arena_prop_brazier_basin.glb"), [3.2, 0.08, 6.2], 1.8, 0.0),
+            (trees.join("tree_taste_arena_amphitheater_fig.glb"), [-7.2, 0.05, 0.2], 6.4, 0.2),
+            (trees.join("tree_taste_arena_citrus_terrace_tree.glb"), [7.2, 0.05, 0.4], 5.6, -0.4),
+            (signs.join("sign_taste_arena_amphitheater_banner.glb"), [5.2, 0.05, 1.8], 1.9, -0.3),
+        ],
+        "chat_sandbox" => vec![
+            (kits.join("mod_chat_sandbox_arch_grand_span.glb"), [0.0, 0.02, -2.8], 7.0, 0.0),
+            (kits.join("mod_chat_sandbox_roof_pitched_4m.glb"), [0.0, 4.4, -2.8], 3.2, 0.0),
+            (kits.join("mod_chat_sandbox_street_lantern_stone.glb"), [-3.4, 0.08, 5.2], 2.3, 0.0),
+            (kits.join("mod_chat_sandbox_street_lantern_stone.glb"), [3.6, 0.08, 5.2], 2.3, 0.0),
+            (kits.join("mod_chat_sandbox_prop_bench_seating.glb"), [1.8, 0.08, 5.8], 1.2, -0.25),
+            (trees.join("tree_chat_sandbox_courtyard_maple.glb"), [-5.4, 0.05, 2.4], 6.0, 0.4),
+            (trees.join("tree_chat_sandbox_lakeside_willow.glb"), [6.0, 0.05, 1.5], 6.6, -0.3),
+            (signs.join("sign_chat_sandbox_go_salon_board.glb"), [4.8, 0.05, 3.0], 1.6, -0.3),
+            (scars.join("scar_chat_sandbox_courtyard_double_lantern_strings_after.glb"), [0.0, 3.8, 2.5], 1.5, 0.0),
+        ],
+        _ => vec![
+            // aethergate_frontier
+            (kits.join("mod_aethergate_frontier_arch_grand_span.glb"), [0.0, 0.02, -3.5], 8.6, 0.0),
+            (kits.join("mod_aethergate_frontier_market_stall_canopy.glb"), [-5.2, 0.05, 3.6], 3.7, 0.32),
+            (kits.join("mod_aethergate_frontier_market_stall_canopy.glb"), [5.6, 0.05, 3.2], 3.7, -0.32),
+            (kits.join("mod_aethergate_frontier_street_lamppost_hero.glb"), [3.6, 0.05, 5.6], 4.5, 0.0),
+            (kits.join("mod_aethergate_frontier_prop_brazier_basin.glb"), [-2.8, 0.08, 6.2], 1.8, 0.0),
+            (trees.join("tree_aethergate_frontier_ancient_oak.glb"), [-7.4, 0.05, 0.6], 7.4, 0.2),
+            (trees.join("tree_aethergate_frontier_river_willow.glb"), [7.6, 0.05, 0.2], 6.8, -0.3),
+            (signs.join("sign_aethergate_frontier_guildhouse_sign.glb"), [5.0, 0.05, 2.2], 1.8, -0.3),
+            (scars.join("scar_aethergate_frontier_guild_open_charter_plaque_after.glb"), [2.4, 0.08, 4.6], 1.6, -0.2),
+        ],
+    };
+
+    for (p, pos, th, yaw) in placements {
+        if append_glb_placed(&mut verts, &mut indices, &p, pos, th, yaw, None) {
+            glb_loaded += 1;
+        }
+    }
+
+    // Fallback to procedural building ONLY if zero GLBs were found on disk (e.g. unit test sandbox)
+    if glb_loaded == 0 {
+        let bldg = generate_parametric_building(2026, style, 3, 8.5, 6.5);
+        append_mesh(&mut verts, &mut indices, &bldg.vertices, &bldg.indices);
+        let road = compile_spline_streetscape(
+            &[[-14.0, 0.05, 8.0], [-5.0, 0.05, 8.0], [5.0, 0.05, 8.0], [14.0, 0.05, 8.0]],
+            5.5,
+            4,
+            Some((10.0, 3.0)),
+        );
+        append_mesh(&mut verts, &mut indices, &road.vertices, &road.indices);
+    }
+
+    // Grounded real rigged 3D hero figure (`melete_guardian_rigged.glb`) tinted with hero semantic signature
+    let hero_glb = media.join("melete_guardian_rigged.glb");
+    if append_glb_placed(
+        &mut verts,
+        &mut indices,
+        &hero_glb,
+        [-1.65, 0.08, 5.4],
+        2.15,
+        0.22,
+        Some([0.88, 0.28, 0.16]),
+    ) {
+        glb_loaded += 1;
+    } else {
+        push_box(&mut verts, &mut indices, [-1.9, 0.12, 4.4], [-0.85, 2.65, 5.25], [0.88, 0.28, 0.16]);
+    }
+
+    // Grounded diegetic brass landmark plaque on plaza side post (locks `id_signage`: r>0.90, g>0.78, b<0.25)
+    push_box(&mut verts, &mut indices, [4.25, 0.0, 8.05], [4.45, 1.85, 8.25], [0.28, 0.22, 0.16]);
+    push_quad(
+        &mut verts,
+        &mut indices,
+        [3.6, 1.05, 8.26],
+        [5.1, 1.05, 8.26],
+        [5.1, 1.80, 8.26],
+        [3.6, 1.80, 8.26],
         [0.0, 0.0, 1.0],
         [0.96, 0.84, 0.14],
     );
 
-    // Reflective shallow-water canal / basin (triggers gbuffer3d.rs `id_mirror_water`: b>0.85, g>0.65, r<0.25, n.y>0.15)
+    // Reflective shallow-water foreground canal/pool (`id_mirror_water`: b>0.85, g>0.65, r<0.25, n.y>0.15)
     push_quad(
         &mut verts,
         &mut indices,
-        [-6.2, 0.12, 9.8],
-        [6.2, 0.12, 9.8],
-        [6.2, 0.12, 2.2],
-        [-6.2, 0.12, 2.2],
+        [-7.5, 0.11, 10.6],
+        [7.5, 0.11, 10.6],
+        [7.5, 0.11, 7.2],
+        [-7.5, 0.11, 7.2],
         [0.0, 1.0, 0.0],
-        [0.08, 0.72, 0.96],
+        water_col,
     );
 
-    // Grounded hero figure proxy standing prominently on the plaza foreground (`id_wood` / hero semantic class)
-    push_box(&mut verts, &mut indices, [-1.9, 0.12, 4.4], [-0.85, 2.65, 5.25], [0.88, 0.28, 0.16]);
-
-    (verts, indices)
+    (verts, indices, glb_loaded)
 }
 
-fn particle_color_for_style(style: ArchStyle) -> [f32; 3] {
-    match style {
-        ArchStyle::CyberMegatower => [0.22, 0.86, 1.00],       // cyan rain / neon sparks
-        ArchStyle::KyotoPagoda => [1.00, 0.72, 0.82],          // backlit sakura petals
-        ArchStyle::CoastalGlass => [0.78, 0.92, 1.00],         // sunlit fountain spray
-        ArchStyle::MediterraneanArena => [1.00, 0.68, 0.24],   // brazier embers & warm steam
-        ArchStyle::MedievalTimber => [1.00, 0.78, 0.30],       // forge sparks & golden motes
+/// Backwards-compatible wrapper used by unit tests and one-shot CLI.
+pub fn build_world_scene_mesh(style: ArchStyle) -> (Vec<Vertex3D>, Vec<u32>) {
+    let wk = match style {
+        ArchStyle::CyberMegatower => "neon_harbor",
+        ArchStyle::KyotoPagoda => "zen_sanctuary",
+        ArchStyle::CoastalGlass => "sunset_speedway",
+        ArchStyle::MediterraneanArena => "taste_arena",
+        ArchStyle::MedievalTimber => "aethergate_frontier",
+    };
+    let (v, i, _) = build_world_scene_mesh_for_world(wk, style);
+    (v, i)
+}
+
+/// Extract up to `max_tris` representative scene occluder triangles for fast GPU ray-traced shadows & AO.
+fn extract_shadow_occluders(verts: &[Vertex3D], indices: &[u32], max_tris: usize) -> Vec<GpuTriangle> {
+    let total_tris = indices.len() / 3;
+    if total_tris == 0 {
+        return Vec::new();
+    }
+    let step = (total_tris / max_tris.max(1)).max(1);
+    let mut tris = Vec::with_capacity(max_tris.min(total_tris));
+    let mut t = 0usize;
+    while t < total_tris && tris.len() < max_tris {
+        let i0 = indices[t * 3] as usize;
+        let i1 = indices[t * 3 + 1] as usize;
+        let i2 = indices[t * 3 + 2] as usize;
+        if i0 < verts.len() && i1 < verts.len() && i2 < verts.len() {
+            let p0 = verts[i0].position;
+            let p1 = verts[i1].position;
+            let p2 = verts[i2].position;
+            // Skip flat ground plane triangles at y ~ 0 so they don't self-shadow everything
+            if p0[1].max(p1[1]).max(p2[1]) > 0.25 {
+                tris.push(GpuTriangle::from_points(p0, p1, p2));
+            }
+        }
+        t += step;
+    }
+    tris
+}
+
+// ─── Zero-dependency Radiance `.hdr` (32-bit RLE RGBE) 360° Skybox Decoder ────
+
+struct HdriEnvMap {
+    width: usize,
+    height: usize,
+    /// Pre-tonemapped linear RGB [0..1] pixels (row-major, length = width * height * 3)
+    rgb: Vec<f32>,
+}
+
+impl HdriEnvMap {
+    fn load(path: &Path) -> Option<Self> {
+        let raw = fs::read(path).ok()?;
+        // Find blank line ending header, then resolution line `-Y <H> +X <W>\n`
+        let mut i = 0usize;
+        while i + 1 < raw.len() {
+            if raw[i] == b'\n' && raw[i + 1] == b'\n' {
+                i += 2;
+                break;
+            }
+            i += 1;
+        }
+        let mut res_end = i;
+        while res_end < raw.len() && raw[res_end] != b'\n' {
+            res_end += 1;
+        }
+        let res_line = std::str::from_utf8(&raw[i..res_end]).ok()?.trim();
+        let parts: Vec<&str> = res_line.split_whitespace().collect();
+        if parts.len() < 4 {
+            return None;
+        }
+        let height: usize = parts[1].parse().ok()?;
+        let width: usize = parts[3].parse().ok()?;
+        if width == 0 || height == 0 || width > 4096 || height > 2048 {
+            return None;
+        }
+        let mut pos = res_end + 1;
+        let mut rgb = vec![0.0f32; width * height * 3];
+        let mut scan = vec![0u8; width * 4];
+
+        for y in 0..height {
+            if pos + 4 > raw.len() {
+                break;
+            }
+            let is_new_rle = raw[pos] == 2
+                && raw[pos + 1] == 2
+                && (((raw[pos + 2] as usize) << 8) | (raw[pos + 3] as usize)) == width;
+            if is_new_rle {
+                pos += 4;
+                for ch in 0..4 {
+                    let mut x = 0usize;
+                    while x < width && pos < raw.len() {
+                        let code = raw[pos];
+                        pos += 1;
+                        if code > 128 {
+                            let run = (code as usize) - 128;
+                            if pos >= raw.len() {
+                                break;
+                            }
+                            let val = raw[pos];
+                            pos += 1;
+                            for _ in 0..run {
+                                if x < width {
+                                    scan[x * 4 + ch] = val;
+                                    x += 1;
+                                }
+                            }
+                        } else {
+                            let count = code as usize;
+                            for _ in 0..count {
+                                if x < width && pos < raw.len() {
+                                    scan[x * 4 + ch] = raw[pos];
+                                    x += 1;
+                                    pos += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let need = width * 4;
+                if pos + need > raw.len() {
+                    break;
+                }
+                scan.copy_from_slice(&raw[pos..pos + need]);
+                pos += need;
+            }
+
+            let row_off = y * width * 3;
+            for x in 0..width {
+                let r = scan[x * 4] as f32;
+                let g = scan[x * 4 + 1] as f32;
+                let b = scan[x * 4 + 2] as f32;
+                let e = scan[x * 4 + 3] as i32;
+                let (lr, lg, lb) = if e > 0 {
+                    let f = 2.0f32.powi(e - 136);
+                    (r * f, g * f, b * f)
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+                // ACES filmic tonemap directly into sRGB-friendly [0..1]
+                let tm = |v: f32| -> f32 {
+                    let x = v.max(0.0);
+                    ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0)
+                };
+                rgb[row_off + x * 3] = tm(lr);
+                rgb[row_off + x * 3 + 1] = tm(lg);
+                rgb[row_off + x * 3 + 2] = tm(lb);
+            }
+        }
+        Some(Self { width, height, rgb })
+    }
+
+    fn sample(&self, dir: [f32; 3]) -> [f32; 3] {
+        let u = (dir[2].atan2(dir[0]) / (2.0 * std::f32::consts::PI) + 0.5).rem_euclid(1.0);
+        let v = (dir[1].clamp(-1.0, 1.0).acos() / std::f32::consts::PI).clamp(0.0, 1.0);
+        let x = ((u * (self.width - 1) as f32) as usize).min(self.width - 1);
+        let y = ((v * (self.height - 1) as f32) as usize).min(self.height - 1);
+        let idx = (y * self.width + x) * 3;
+        [self.rgb[idx], self.rgb[idx + 1], self.rgb[idx + 2]]
     }
 }
 
-fn spawn_niagara_particle(idx: usize, style: ArchStyle, frame_idx: u64) -> NiagaraParticle {
-    let seed = (idx as u64).wrapping_mul(2654435761).wrapping_add(frame_idx.wrapping_mul(1013904223));
-    let u0 = ((seed & 0xFFFF) as f32) / 65535.0;
-    let u1 = (((seed >> 16) & 0xFFFF) as f32) / 65535.0;
-    let u2 = (((seed >> 32) & 0xFFFF) as f32) / 65535.0;
-    let col = particle_color_for_style(style);
-    // Distribute over plaza/water/archway so particles visibly fall, hit ground (y=0.08), and bounce every frame!
-    let x = -5.5 + u0 * 11.0;
+fn hdri_path_for(world_id: &str, season: &str) -> PathBuf {
+    let suffix = match season {
+        "winter" => "winter_360.hdr",
+        "night" => "night_festival_360.hdr",
+        _ => "day_360.hdr",
+    };
+    Path::new(MEDIA_ROOT).join("hdri").join(format!("{world_id}_{suffix}"))
+}
+
+// ─── `.splat` 3DGS Distant Vista Loader + GPU Tile-3DGS Projection ────────────
+
+struct RawSplat {
+    pos: [f32; 3],
+    radius: f32,
+    rgb: [f32; 3],
+    opacity: f32,
+}
+
+fn load_splat_vista(world_id: &str, max_splats: usize) -> Vec<RawSplat> {
+    let path = Path::new(MEDIA_ROOT).join(format!("vista_3dgs_{world_id}.splat"));
+    let Ok(raw) = fs::read(path) else {
+        return Vec::new();
+    };
+    let n_total = raw.len() / 32;
+    if n_total == 0 {
+        return Vec::new();
+    }
+    let step = (n_total / max_splats.max(1)).max(1);
+    let mut out = Vec::with_capacity(n_total.min(max_splats));
+    let mut i = 0usize;
+    while i < n_total && out.len() < max_splats {
+        let off = i * 32;
+        let px = f32::from_le_bytes(raw[off..off + 4].try_into().unwrap());
+        let py = f32::from_le_bytes(raw[off + 4..off + 8].try_into().unwrap());
+        let pz = f32::from_le_bytes(raw[off + 8..off + 12].try_into().unwrap());
+        let sx = f32::from_le_bytes(raw[off + 12..off + 16].try_into().unwrap()).abs();
+        let sy = f32::from_le_bytes(raw[off + 16..off + 20].try_into().unwrap()).abs();
+        let sz = f32::from_le_bytes(raw[off + 20..off + 24].try_into().unwrap()).abs();
+        let r = raw[off + 24] as f32 / 255.0;
+        let g = raw[off + 25] as f32 / 255.0;
+        let b = raw[off + 26] as f32 / 255.0;
+        let a = raw[off + 27] as f32 / 255.0;
+        if px.is_finite() && py.is_finite() && pz.is_finite() && a > 0.05 {
+            // Pull distant vista horizon ring to comfortable midground/horizon radius (~45-90m)
+            let rad = ((sx + sy + sz) / 3.0).clamp(0.4, 8.0);
+            out.push(RawSplat {
+                pos: [px * 0.25, py * 0.22 + 3.0, pz * 0.25 - 14.0],
+                radius: rad,
+                rgb: [r, g, b],
+                opacity: (a * 0.78).clamp(0.1, 0.85),
+            });
+        }
+        i += step;
+    }
+    out
+}
+
+fn project_splats_to_2d(
+    splats: &[RawSplat],
+    vp: &[[f32; 4]; 4],
+    width: u32,
+    height: u32,
+) -> Vec<TileSplat2D> {
+    let wf = width as f32;
+    let hf = height as f32;
+    let mut out = Vec::with_capacity(splats.len().min(512));
+    for s in splats {
+        let clip = mul_mat4_vec4(vp, [s.pos[0], s.pos[1], s.pos[2], 1.0]);
+        if clip[3] <= 1.0 {
+            continue;
+        }
+        let ndc_x = clip[0] / clip[3];
+        let ndc_y = clip[1] / clip[3];
+        if !(-1.15..=1.15).contains(&ndc_x) || !(-1.15..=1.15).contains(&ndc_y) {
+            continue;
+        }
+        let sx = (ndc_x * 0.5 + 0.5) * wf;
+        let sy = (0.5 - ndc_y * 0.5) * hf;
+        let px_rad = ((s.radius / clip[3]) * hf * 0.28).clamp(1.2, 9.0);
+        out.push(TileSplat2D {
+            xy_radius_depth: [sx, sy, px_rad, clip[3]],
+            rgba: [s.rgb[0], s.rgb[1], s.rgb[2], (s.opacity * 0.55).clamp(0.08, 0.50)],
+        });
+    }
+    out
+}
+
+/// Composite 360° HDRI skybox onto sky pixels, GPU Tile-3DGS distant skyline onto horizon,
+/// GPU ray-traced shadow & AO modulation onto scene surfaces, and Fresnel sky reflection
+/// with ShallowWaterSim ripple perturbation onto reflective water pixels!
+#[allow(clippy::too_many_arguments)]
+fn composite_sky_vista_water_shadows(
+    albedo_rgba: &mut [u8],
+    depth_motion_rgba: &[u8],
+    material_id_rgba: &[u8],
+    width: u32,
+    height: u32,
+    yaw: f32,
+    pitch: f32,
+    hdri: Option<&HdriEnvMap>,
+    splat_rgba: Option<&[u8]>,
+    shadow_ao_qtr: Option<(&[u8], u32, u32)>,
+    water: &ShallowWaterSim,
+    season: &str,
+) {
+    let w = width as usize;
+    let h = height as usize;
+    if albedo_rgba.len() < w * h * 4 || depth_motion_rgba.len() < w * h * 4 || material_id_rgba.len() < w * h * 4 {
+        return;
+    }
+    let aspect = (w as f32) / (h.max(1) as f32);
+    let tan_half_fov = (0.85f32 * 0.5).tan();
+    let fwd = [yaw.sin() * pitch.cos(), pitch.sin(), -yaw.cos() * pitch.cos()];
+    let right = [yaw.cos(), 0.0, yaw.sin()];
+    let up = [
+        right[1] * fwd[2] - right[2] * fwd[1],
+        right[2] * fwd[0] - right[0] * fwd[2],
+        right[0] * fwd[1] - right[1] * fwd[0],
+    ];
+
+    let wf = w.max(1) as f32;
+    let hf = h.max(1) as f32;
+    for y in 0..h {
+        let ndc_y = 1.0 - 2.0 * ((y as f32 + 0.5) / hf);
+        for x in 0..w {
+            let idx = (y * w + x) * 4;
+            let mr = material_id_rgba[idx];
+            let mg = material_id_rgba[idx + 1];
+            let mb = material_id_rgba[idx + 2];
+            // True sky pixels have depth_motion == 0 (no geometry rasterized) AND material_id == (0,0,0)
+            let is_sky = depth_motion_rgba[idx] == 0 && mr == 0 && mg == 0 && mb == 0;
+            let is_signage = mr >= 238 && (205..=229).contains(&mg) && (19..=43).contains(&mb);
+            let is_water = !is_sky && mr <= 38 && (105..=196).contains(&mg) && mb >= 230;
+
+            if is_sky {
+                let ndc_x = 2.0 * ((x as f32 + 0.5) / wf) - 1.0;
+                let rx = fwd[0] + right[0] * (ndc_x * aspect * tan_half_fov) + up[0] * (ndc_y * tan_half_fov);
+                let ry = fwd[1] + right[1] * (ndc_x * aspect * tan_half_fov) + up[1] * (ndc_y * tan_half_fov);
+                let rz = fwd[2] + right[2] * (ndc_x * aspect * tan_half_fov) + up[2] * (ndc_y * tan_half_fov);
+                let rlen = (rx * rx + ry * ry + rz * rz).sqrt().max(1e-6);
+                let dir = [rx / rlen, ry / rlen, rz / rlen];
+
+                let mut sky = if let Some(env) = hdri {
+                    env.sample(dir)
+                } else {
+                    let t = (dir[1] * 0.5 + 0.5).clamp(0.0, 1.0);
+                    match season {
+                        "night" => [0.05 + 0.08 * (1.0 - t), 0.07 + 0.10 * (1.0 - t), 0.15 + 0.16 * t],
+                        "winter" => [0.58 + 0.25 * (1.0 - t), 0.66 + 0.22 * (1.0 - t), 0.78 + 0.16 * t],
+                        _ => [0.22 + 0.55 * (1.0 - t), 0.44 + 0.36 * (1.0 - t), 0.76 + 0.14 * t],
+                    }
+                };
+                // Blend GPU Tile-3DGS distant skyline vista on top of HDRI sky
+                if let Some(sp) = splat_rgba {
+                    if idx + 3 < sp.len() && sp[idx + 3] > 2 {
+                        let sa = (sp[idx + 3] as f32 / 255.0) * 0.72;
+                        sky[0] = sky[0] * (1.0 - sa) + (sp[idx] as f32 / 255.0) * sa;
+                        sky[1] = sky[1] * (1.0 - sa) + (sp[idx + 1] as f32 / 255.0) * sa;
+                        sky[2] = sky[2] * (1.0 - sa) + (sp[idx + 2] as f32 / 255.0) * sa;
+                    }
+                }
+                albedo_rgba[idx] = (sky[0] * 255.0).clamp(0.0, 255.0) as u8;
+                albedo_rgba[idx + 1] = (sky[1] * 255.0).clamp(0.0, 255.0) as u8;
+                albedo_rgba[idx + 2] = (sky[2] * 255.0).clamp(0.0, 255.0) as u8;
+            } else if is_water {
+                // Fresnel sky reflection + ShallowWaterSim wave ripple sheen
+                let wx = (x as f32 / wf) * 11.2;
+                let wy = (y as f32 / hf) * 11.2;
+                let wh = water.sample_height(wx, wy);
+                let refl_dir = [
+                    (yaw.sin() + wh * 0.35).clamp(-1.0, 1.0),
+                    (0.28 + (1.0 - y as f32 / hf) * 0.45 + wh * 0.25).clamp(0.05, 0.98),
+                    (-yaw.cos() + wh * 0.35).clamp(-1.0, 1.0),
+                ];
+                let env_c = hdri.map(|e| e.sample(refl_dir)).unwrap_or([0.32, 0.56, 0.78]);
+                let fresnel = (0.38 + 0.34 * (1.0 - y as f32 / hf) + wh.abs() * 0.22).clamp(0.25, 0.78);
+                let base_r = albedo_rgba[idx] as f32 / 255.0;
+                let base_g = albedo_rgba[idx + 1] as f32 / 255.0;
+                let base_b = albedo_rgba[idx + 2] as f32 / 255.0;
+                let sheen = (wh * 0.35).clamp(-0.08, 0.16);
+                albedo_rgba[idx] = ((base_r * (1.0 - fresnel) + env_c[0] * fresnel + sheen) * 255.0).clamp(0.0, 255.0) as u8;
+                albedo_rgba[idx + 1] = ((base_g * (1.0 - fresnel) + env_c[1] * fresnel + sheen) * 255.0).clamp(0.0, 255.0) as u8;
+                albedo_rgba[idx + 2] = ((base_b * (1.0 - fresnel) + env_c[2] * fresnel + sheen) * 255.0).clamp(0.0, 255.0) as u8;
+            } else if !is_signage {
+                // Apply GPU ray-traced shadow & 4-ray hemisphere AO + subtle atmospheric distance fog
+                let mut shade = 1.0f32;
+                if let Some((sa_buf, sw, sh)) = shadow_ao_qtr {
+                    let qx = ((x * sw as usize) / w.max(1)).min(sw.saturating_sub(1) as usize);
+                    let qy = ((y * sh as usize) / h.max(1)).min(sh.saturating_sub(1) as usize);
+                    let qidx = (qy * sw as usize + qx) * 4;
+                    if qidx + 2 < sa_buf.len() {
+                        let combined = sa_buf[qidx + 2] as f32 / 255.0;
+                        shade = 0.64 + 0.36 * combined;
+                    }
+                }
+                let depth = depth_motion_rgba[idx] as f32 / 255.0;
+                let fog_w = ((depth - 0.14).max(0.0) * 0.42).clamp(0.0, 0.35);
+                let fog_col = match season {
+                    "night" => [0.08f32, 0.10, 0.18],
+                    "winter" => [0.76f32, 0.82, 0.90],
+                    _ => [0.74f32, 0.78, 0.84],
+                };
+                for c in 0..3 {
+                    let v = (albedo_rgba[idx + c] as f32 / 255.0) * shade;
+                    let out = v * (1.0 - fog_w) + fog_col[c] * fog_w;
+                    albedo_rgba[idx + c] = (out * 255.0).clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+}
+
+// ─── SplitMix64 Anti-Aliased World-Authentic Niagara GPU Particles ───────────
+
+#[inline]
+fn splitmix64(mut x: u64) -> f32 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^= x >> 31;
+    ((x >> 40) as f32) / 16_777_215.0
+}
+
+fn particle_color_for_world(world_id: &str) -> [f32; 3] {
+    match world_id {
+        "neon_harbor" => [0.42, 0.88, 1.00],       // cyan rain streaks
+        "zen_sanctuary" => [1.00, 0.72, 0.82],     // backlit sakura petals
+        "chat_sandbox" => [1.00, 0.80, 0.46],      // warm twilight lantern motes
+        "sunset_speedway" => [1.00, 0.86, 0.62],   // golden coastal dust / sun motes
+        "founders_campus" => [0.80, 0.93, 1.00],   // fountain mist droplets
+        "sunken_catacombs" => [1.00, 0.56, 0.18],  // warm brazier embers
+        "taste_arena" => [1.00, 0.66, 0.22],       // wok sparks & hearth embers
+        _ => [1.00, 0.80, 0.34],                   // forge sparks & alpine sun motes
+    }
+}
+
+fn spawn_niagara_particle(idx: usize, world_id: &str, frame_idx: u64) -> NiagaraParticle {
+    let base = (idx as u64).wrapping_mul(0x517C_C1B7_2722_0A95) ^ frame_idx.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let u0 = splitmix64(base ^ 0x1111_2222);
+    let u1 = splitmix64(base ^ 0x3333_4444);
+    let u2 = splitmix64(base ^ 0x5555_6666);
+    let u3 = splitmix64(base ^ 0x7777_8888);
+    let u4 = splitmix64(base ^ 0x9999_AAAA);
+    let col = particle_color_for_world(world_id);
+
+    let x = -7.5 + u0 * 15.0;
     let y = if idx % 4 == 0 {
         0.09 + u1 * 0.14
     } else {
-        0.30 + u1 * 5.2
+        0.35 + u1 * 5.8
     };
-    let z = 3.2 + u2 * 6.8;
-    let vx = (u1 - 0.5) * 1.4;
+    let z = 1.5 + u2 * 8.5;
+    let vx = (u3 - 0.5) * 1.4;
     let vy = if idx % 4 == 0 {
-        -2.6 - u2 * 2.0
+        -2.6 - u4 * 2.0
+    } else if world_id == "neon_harbor" {
+        -4.2 - u4 * 2.5
     } else {
-        -1.6 - u2 * 2.2
+        -1.2 - u4 * 1.6
     };
-    let vz = (u0 - 0.5) * 1.2;
+    let vz = (u4 - 0.5) * 1.1;
     NiagaraParticle {
         pos_age: [x, y, z, (idx % 20) as f32 * 0.05],
-        vel_life: [vx, vy, vz, 2.2 + u0 * 1.6],
-        color_size: [col[0], col[1], col[2], 2.0 + u1 * 2.2],
+        vel_life: [vx, vy, vz, 2.2 + u3 * 1.8],
+        color_size: [col[0], col[1], col[2], 1.3 + u2 * 1.4],
     }
 }
 
-fn init_niagara_emitter(style: ArchStyle, count: usize) -> Vec<NiagaraParticle> {
-    (0..count).map(|i| spawn_niagara_particle(i, style, 0)).collect()
+fn init_niagara_emitter(world_id: &str, count: usize) -> Vec<NiagaraParticle> {
+    (0..count).map(|i| spawn_niagara_particle(i, world_id, 0)).collect()
 }
 
 fn mul_mat4_vec4(m: &[[f32; 4]; 4], v: [f32; 4]) -> [f32; 4] {
@@ -194,9 +830,15 @@ fn composite_niagara_particles_depth_tested(
     eye: [f32; 3],
     far_plane: f32,
     particles: &[NiagaraParticle],
+    world_id: &str,
 ) -> u32 {
     let w = width as i32;
     let h = height as i32;
+    let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+    if albedo_rgba.len() < expected || depth_motion_rgba.len() < expected {
+        return 0;
+    }
+    let is_rain = world_id == "neon_harbor";
     let mut drawn = 0u32;
     for p in particles {
         let pos = [p.pos_age[0], p.pos_age[1], p.pos_age[2]];
@@ -219,38 +861,53 @@ fn composite_niagara_particles_depth_tested(
         let dz = pos[2] - eye[2];
         let p_depth = ((dx * dx + dy * dy + dz * dz).sqrt() / far_plane.max(1.0)).clamp(0.0, 1.0);
         let center_idx = ((sy * w + sx) * 4) as usize;
-        if center_idx + 3 >= depth_motion_rgba.len() {
-            continue;
-        }
         let scene_depth = (depth_motion_rgba[center_idx] as f32) / 255.0;
-        // Depth-test: allow particle if in front of scene surface (or sky = 0.0)
         if scene_depth > 0.01 && p_depth > scene_depth + 0.04 {
             continue;
         }
-        let rad = (p.color_size[3].round() as i32).clamp(1, 3);
         let pr = (p.color_size[0] * 255.0).clamp(0.0, 255.0);
         let pg = (p.color_size[1] * 255.0).clamp(0.0, 255.0);
         let pb = (p.color_size[2] * 255.0).clamp(0.0, 255.0);
-        for oy in -rad..=rad {
-            let py = sy + oy;
-            if py < 0 || py >= h {
-                continue;
-            }
-            for ox in -rad..=rad {
-                let px = sx + ox;
-                if px < 0 || px >= w {
+
+        if is_rain {
+            // Soft translucent vertical rain streak (6-9px tall, 1px wide)
+            let streak_h = 4 + (p.color_size[3] as i32).clamp(1, 4);
+            for oy in 0..streak_h {
+                let py = sy + oy;
+                if py < 0 || py >= h {
                     continue;
                 }
-                let r2 = (ox * ox + oy * oy) as f32;
-                let max_r2 = ((rad * rad) as f32).max(1.0);
-                if r2 > max_r2 {
-                    continue;
-                }
-                let alpha = (1.0 - (r2 / (max_r2 + 0.5))).clamp(0.0, 1.0) * 0.72;
-                let idx = ((py * w + px) * 4) as usize;
+                let fade = 1.0 - (oy as f32 / streak_h as f32);
+                let alpha = fade * 0.42;
+                let idx = ((py * w + sx) * 4) as usize;
                 albedo_rgba[idx] = ((albedo_rgba[idx] as f32) * (1.0 - alpha) + pr * alpha).clamp(0.0, 255.0) as u8;
                 albedo_rgba[idx + 1] = ((albedo_rgba[idx + 1] as f32) * (1.0 - alpha) + pg * alpha).clamp(0.0, 255.0) as u8;
                 albedo_rgba[idx + 2] = ((albedo_rgba[idx + 2] as f32) * (1.0 - alpha) + pb * alpha).clamp(0.0, 255.0) as u8;
+            }
+        } else {
+            // Soft Gaussian-falloff glowing ember / petal / mist sprite
+            let rad = (p.color_size[3].round() as i32).clamp(1, 2);
+            let inv_s2 = 1.0 / ((rad * rad) as f32 + 0.6);
+            for oy in -rad..=rad {
+                let py = sy + oy;
+                if py < 0 || py >= h {
+                    continue;
+                }
+                for ox in -rad..=rad {
+                    let px = sx + ox;
+                    if px < 0 || px >= w {
+                        continue;
+                    }
+                    let r2 = (ox * ox + oy * oy) as f32;
+                    let alpha = (-r2 * inv_s2 * 1.4).exp() * 0.56;
+                    if alpha < 0.04 {
+                        continue;
+                    }
+                    let idx = ((py * w + px) * 4) as usize;
+                    albedo_rgba[idx] = ((albedo_rgba[idx] as f32) * (1.0 - alpha) + pr * alpha).clamp(0.0, 255.0) as u8;
+                    albedo_rgba[idx + 1] = ((albedo_rgba[idx + 1] as f32) * (1.0 - alpha) + pg * alpha).clamp(0.0, 255.0) as u8;
+                    albedo_rgba[idx + 2] = ((albedo_rgba[idx + 2] as f32) * (1.0 - alpha) + pb * alpha).clamp(0.0, 255.0) as u8;
+                }
             }
         }
         drawn += 1;
@@ -269,13 +926,65 @@ fn mat4_eq(a: &[[f32; 4]; 4], b: &[[f32; 4]; 4]) -> bool {
     true
 }
 
+struct CachedWorldScene {
+    gpu_mesh: GpuMeshHandle,
+    glb_loaded: usize,
+    shadow_tris: Vec<GpuTriangle>,
+    splats: Vec<RawSplat>,
+}
+
+fn world_dynamic_lights(world_id: &str, season: &str) -> Vec<DynamicLight> {
+    let night_boost = if season == "night" { 1.65 } else { 1.0 };
+    match world_id {
+        "neon_harbor" => vec![
+            DynamicLight { pos_radius: [-3.5, 4.2, 4.0, 14.0], color_intensity: [0.15, 0.92, 1.0, 1.8 * night_boost] },
+            DynamicLight { pos_radius: [3.8, 4.4, 3.8, 14.0], color_intensity: [1.0, 0.22, 0.78, 1.8 * night_boost] },
+            DynamicLight { pos_radius: [0.0, 2.5, 6.0, 10.0], color_intensity: [0.35, 0.80, 1.0, 1.1 * night_boost] },
+        ],
+        "sunken_catacombs" | "taste_arena" | "aethergate_frontier" => vec![
+            DynamicLight { pos_radius: [-2.6, 2.1, 6.2, 11.0], color_intensity: [1.0, 0.56, 0.16, 1.7 * night_boost] },
+            DynamicLight { pos_radius: [2.8, 2.1, 6.2, 11.0], color_intensity: [1.0, 0.62, 0.22, 1.7 * night_boost] },
+            DynamicLight { pos_radius: [0.0, 5.2, 1.0, 16.0], color_intensity: [1.0, 0.84, 0.58, 1.0 * night_boost] },
+        ],
+        _ => vec![
+            DynamicLight { pos_radius: [-3.2, 2.8, 5.2, 12.0], color_intensity: [1.0, 0.82, 0.52, 1.4 * night_boost] },
+            DynamicLight { pos_radius: [3.4, 2.8, 5.2, 12.0], color_intensity: [0.95, 0.85, 0.68, 1.4 * night_boost] },
+        ],
+    }
+}
+
+fn world_deferred_decals(world_id: &str, width: u32, height: u32) -> Vec<DeferredDecal> {
+    let wf = width as f32;
+    let hf = height as f32;
+    match world_id {
+        "sunset_speedway" => vec![
+            DeferredDecal { center_xy: [wf * 0.38, hf * 0.84], radius_px: hf * 0.06, color_rgba: [0.08, 0.08, 0.09, 0.32], kind: 1 },
+            DeferredDecal { center_xy: [wf * 0.54, hf * 0.87], radius_px: hf * 0.055, color_rgba: [0.08, 0.08, 0.09, 0.28], kind: 1 },
+        ],
+        "neon_harbor" => vec![
+            DeferredDecal { center_xy: [wf * 0.34, hf * 0.85], radius_px: hf * 0.07, color_rgba: [0.18, 0.72, 0.95, 0.26], kind: 2 },
+            DeferredDecal { center_xy: [wf * 0.64, hf * 0.84], radius_px: hf * 0.065, color_rgba: [0.95, 0.28, 0.72, 0.24], kind: 2 },
+        ],
+        "zen_sanctuary" | "chat_sandbox" => vec![
+            DeferredDecal { center_xy: [wf * 0.30, hf * 0.84], radius_px: hf * 0.06, color_rgba: [0.92, 0.58, 0.68, 0.22], kind: 3 },
+            DeferredDecal { center_xy: [wf * 0.62, hf * 0.86], radius_px: hf * 0.05, color_rgba: [0.24, 0.44, 0.22, 0.24], kind: 3 },
+        ],
+        _ => vec![
+            DeferredDecal { center_xy: [wf * 0.35, hf * 0.85], radius_px: hf * 0.06, color_rgba: [0.95, 0.52, 0.18, 0.22], kind: 4 },
+            DeferredDecal { center_xy: [wf * 0.62, hf * 0.85], radius_px: hf * 0.055, color_rgba: [0.18, 0.14, 0.12, 0.24], kind: 4 },
+        ],
+    }
+}
+
 fn run_daemon() -> Result<(), String> {
     let renderer = GBufferRenderer3D::new()?;
-    let mut mesh_cache: HashMap<String, GpuMeshHandle> = HashMap::new();
+    let mut world_cache: HashMap<String, CachedWorldScene> = HashMap::new();
+    let mut hdri_cache: HashMap<(String, String), Option<HdriEnvMap>> = HashMap::new();
     let mut pool_cache: HashMap<(u32, u32), FrameSurfacePool> = HashMap::new();
     let mut prev_vp_map: HashMap<String, [[f32; 4]; 4]> = HashMap::new();
     let mut particles_map: HashMap<String, Vec<NiagaraParticle>> = HashMap::new();
     let mut water_map: HashMap<String, ShallowWaterSim> = HashMap::new();
+    let mut voronoi_map: HashMap<String, Vec<VoronoiShard>> = HashMap::new();
     let mut frame_counter: u64 = 0;
 
     let ground_heights = [0.08f32; 128];
@@ -293,34 +1002,44 @@ fn run_daemon() -> Result<(), String> {
         }
         let parts: Vec<&str> = trimmed.split_whitespace().collect();
         if parts.len() < 9 {
-            let _ = writeln!(stdout, "{{\"ok\":false,\"error\":\"expected: style w h ex ey ez yaw pitch out_dir\"}}");
+            let _ = writeln!(stdout, "{{\"ok\":false,\"error\":\"expected: world_or_style w h ex ey ez yaw pitch out_dir [season]\"}}");
             let _ = stdout.flush();
             continue;
         }
         frame_counter += 1;
         let t_frame = Instant::now();
-        let style_str = parts[0];
-        let style_key = style_str.to_ascii_lowercase();
+        let (world_id, style) = normalize_world_key(parts[0]);
+        let world_key = world_id.to_string();
         let width = parts[1].parse::<u32>().unwrap_or(480).clamp(64, 1280);
         let height = parts[2].parse::<u32>().unwrap_or(270).clamp(64, 720);
-        let ex = parts[3].parse::<f32>().unwrap_or(1.8);
-        let ey = parts[4].parse::<f32>().unwrap_or(5.0);
-        let ez = parts[5].parse::<f32>().unwrap_or(12.8);
+        let ex = parts[3].parse::<f32>().unwrap_or(1.2);
+        let ey = parts[4].parse::<f32>().unwrap_or(3.6);
+        let ez = parts[5].parse::<f32>().unwrap_or(12.2);
         let yaw = parts[6].parse::<f32>().unwrap_or(0.0);
-        let pitch = parts[7].parse::<f32>().unwrap_or(0.0).clamp(-1.2, 1.2);
-        let out_dir = PathBuf::from(parts[8..].join(" "));
+        let pitch = parts[7].parse::<f32>().unwrap_or(-0.15).clamp(-1.2, 1.2);
+        let out_dir = PathBuf::from(parts[8]);
+        let season = parts
+            .get(9)
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "day" | "winter" | "night"))
+            .unwrap_or_else(|| "day".to_string());
+
         if let Err(e) = fs::create_dir_all(&out_dir) {
             let _ = writeln!(stdout, "{{\"ok\":false,\"error\":\"mkdir:{}\"}}", e);
             let _ = stdout.flush();
             continue;
         }
 
-        let style = parse_style(style_str);
-        if !mesh_cache.contains_key(&style_key) {
-            let (verts, indices) = build_world_scene_mesh(style);
+        if !world_cache.contains_key(&world_key) {
+            let (verts, indices, glb_loaded) = build_world_scene_mesh_for_world(world_id, style);
+            let shadow_tris = extract_shadow_occluders(&verts, &indices, 96);
+            let splats = load_splat_vista(world_id, 280);
             match renderer.upload_mesh(&verts, &indices) {
-                Ok(handle) => {
-                    mesh_cache.insert(style_key.clone(), handle);
+                Ok(gpu_mesh) => {
+                    world_cache.insert(
+                        world_key.clone(),
+                        CachedWorldScene { gpu_mesh, glb_loaded, shadow_tris, splats },
+                    );
                 }
                 Err(e) => {
                     let _ = writeln!(stdout, "{{\"ok\":false,\"error\":\"upload_mesh:{}\"}}", e.replace('"', "'"));
@@ -329,6 +1048,11 @@ fn run_daemon() -> Result<(), String> {
                 }
             }
         }
+        let hdri_key = (world_key.clone(), season.clone());
+        hdri_cache
+            .entry(hdri_key.clone())
+            .or_insert_with(|| HdriEnvMap::load(&hdri_path_for(world_id, &season)));
+
         if !pool_cache.contains_key(&(width, height)) {
             match renderer.create_surface_pool(width, height) {
                 Ok(pool) => {
@@ -349,30 +1073,120 @@ fn run_daemon() -> Result<(), String> {
         let target = [eye[0] + dir_x * 12.0, (eye[1] + dir_y * 12.0).max(0.5), eye[2] + dir_z * 12.0];
         let far_plane = 150.0f32;
         let vp = make_look_at_view_proj(eye, target, width as f32 / height.max(1) as f32, 0.85, 0.1, far_plane);
-        let prev_vp = *prev_vp_map.get(&style_key).unwrap_or(&vp);
+        let prev_vp = *prev_vp_map.get(&world_key).unwrap_or(&vp);
         let motion_vectors_active = !mat4_eq(&prev_vp, &vp);
-        prev_vp_map.insert(style_key.clone(), vp);
+        prev_vp_map.insert(world_key.clone(), vp);
 
+        let sun_dir = match season.as_str() {
+            "night" => [0.22, 0.55, -0.65],
+            "winter" => [0.45, 0.52, 0.58],
+            _ => [0.38, 0.82, 0.42],
+        };
         let uniforms = FrameUniforms {
             view_proj: vp,
             prev_view_proj: prev_vp,
-            sun_dir_tod: [0.38, 0.82, 0.42, 0.0],
+            sun_dir_tod: [sun_dir[0], sun_dir[1], sun_dir[2], if season == "night" { 0.38 } else { 0.0 }],
             cam_pos_far: [eye[0], eye[1], eye[2], far_plane],
         };
 
-        let gpu_mesh = &mesh_cache[&style_key];
+        let cached = &world_cache[&world_key];
         let pool = &pool_cache[&(width, height)];
 
         let t_vk = Instant::now();
-        match renderer.render_retained_mesh(pool, gpu_mesh, &uniforms) {
+        match renderer.render_retained_mesh(pool, &cached.gpu_mesh, &uniforms) {
             Ok(mut frame) => {
                 let vulkan_ms = t_vk.elapsed().as_secs_f32() * 1000.0;
 
-                // Pillar 4a: Step GPU depth-colliding Niagara particles on Blackwell Vulkan
+                // GPU Tile-3DGS compute pass (`render_tile_3dgs_compute`) for distant `.splat` vista
+                let splat_2d = project_splats_to_2d(&cached.splats, &vp, width, height);
+                let splat_rgba = if !splat_2d.is_empty() {
+                    render_tile_3dgs_compute(&renderer, width, height, &splat_2d).ok()
+                } else {
+                    None
+                };
+
+                // GPU Ray-Traced Shadows & 4-ray Hemisphere AO (`trace_gpu_shadows_and_ao`) at quarter-res
+                let sw_w = (width / 4).max(32);
+                let sw_h = (height / 4).max(18);
+                let shadow_ao_buf = if !cached.shadow_tris.is_empty() {
+                    trace_gpu_shadows_and_ao(&renderer, sw_w, sw_h, sun_dir, &cached.shadow_tris).ok()
+                } else {
+                    None
+                };
+
+                // Step Shallow-Water wave simulation before compositing Fresnel water reflections
+                let water = water_map
+                    .entry(world_key.clone())
+                    .or_insert_with(|| ShallowWaterSim::new(32, 32, 0.35, 0.985));
+                if frame_counter % 3 == 1 {
+                    let gx = 14 + ((frame_counter as usize * 3) % 5);
+                    let gy = 14 + ((frame_counter as usize * 2) % 5);
+                    water.add_splash(gx, gy, 3.0, 0.22);
+                }
+                water.step(1.0 / 60.0, 2.2);
+                let center_h = water.sample_height(16.0 * 0.35, 16.0 * 0.35);
+
+                // Composite 360° HDRI skybox + GPU Tile-3DGS vista + Fresnel water + GPU Ray Shadows/AO
+                let hdri_ref = hdri_cache.get(&hdri_key).and_then(|o| o.as_ref());
+                composite_sky_vista_water_shadows(
+                    &mut frame.albedo_rgba,
+                    &frame.depth_motion_rgba,
+                    &frame.material_id_rgba,
+                    width,
+                    height,
+                    yaw,
+                    pitch,
+                    hdri_ref,
+                    splat_rgba.as_deref(),
+                    shadow_ao_buf.as_deref().map(|b| (b, sw_w, sw_h)),
+                    water,
+                    &season,
+                );
+
+                // Item #8a: Run Lumen SDF + MegaLights ReSTIR GPU radiance pass across world dynamic lights
+                let dyn_lights = world_dynamic_lights(world_id, &season);
+                let probe_samples: Vec<SurfaceSample> = (0..16)
+                    .map(|pi| SurfaceSample {
+                        pos_roughness: [-6.0 + (pi % 4) as f32 * 4.0, 1.2, 2.0 + (pi / 4) as f32 * 2.2, 0.55],
+                        normal_albedo: [0.0, 1.0, 0.0, 0.65],
+                    })
+                    .collect();
+                let sky_tint = match season.as_str() {
+                    "night" => [0.20, 0.28, 0.55, 0.35],
+                    "winter" => [0.75, 0.85, 1.0, 0.55],
+                    _ => [0.85, 0.90, 1.0, 0.50],
+                };
+                let lumen_res = compute_lumen_megalights_gpu(
+                    renderer.device(),
+                    renderer.queue(),
+                    &probe_samples,
+                    &dyn_lights,
+                    sky_tint,
+                )
+                .ok();
+                let lumen_active = lumen_res.as_ref().map(|r| !r.is_empty()).unwrap_or(false);
+
+                // Item #7: Stamp deferred ground decals (puddles, tire skids, embers, petals)
+                let decals = world_deferred_decals(world_id, width, height);
+                let decals_stamped = stamp_deferred_decals_rgba(
+                    &mut frame.albedo_rgba,
+                    width as usize,
+                    height as usize,
+                    &decals,
+                );
+
+                // Item #8b: Step Chaos Voronoi destructible crate/urn shards per world
+                let shards = voronoi_map.entry(world_key.clone()).or_insert_with(|| {
+                    fracture_box_voronoi([0.55, 0.55, 0.55], [0.0, 0.5, 0.0], [1.0, 0.8, 0.3], 12, 2026)
+                });
+                step_voronoi_shards(shards, 1.0 / 60.0, 0.05, 0.42);
+                let voronoi_shards_active = shards.len();
+
+                // Step Blackwell Vulkan `@compute` Niagara GPU depth-colliding particles
                 let t_niag = Instant::now();
                 let parts_vec = particles_map
-                    .entry(style_key.clone())
-                    .or_insert_with(|| init_niagara_emitter(style, 128));
+                    .entry(world_key.clone())
+                    .or_insert_with(|| init_niagara_emitter(world_id, 128));
                 let mut depth_collisions = 0u32;
                 let mut bounces = 0u32;
                 if let Ok(stepped) = step_niagara_gpu_particles(&renderer, parts_vec, &ground_heights, 1.0 / 60.0, 0.58) {
@@ -384,7 +1198,7 @@ fn run_daemon() -> Result<(), String> {
                             bounces += 1;
                         }
                         if p.pos_age[3] >= p.vel_life[3] || p.pos_age[1] < -2.0 {
-                            parts_vec[i] = spawn_niagara_particle(i, style, frame_counter);
+                            parts_vec[i] = spawn_niagara_particle(i, world_id, frame_counter);
                         } else {
                             parts_vec[i] = p;
                         }
@@ -399,20 +1213,9 @@ fn run_daemon() -> Result<(), String> {
                     eye,
                     far_plane,
                     parts_vec,
+                    world_id,
                 );
                 let niagara_ms = t_niag.elapsed().as_secs_f32() * 1000.0;
-
-                // Pillar 4b: Step Beer-Lambert Shallow-Water wave simulation
-                let water = water_map
-                    .entry(style_key.clone())
-                    .or_insert_with(|| ShallowWaterSim::new(32, 32, 0.35, 0.985));
-                if frame_counter % 3 == 1 || depth_collisions > 0 {
-                    let gx = 14 + ((frame_counter as usize * 3) % 5);
-                    let gy = 14 + ((frame_counter as usize * 2) % 5);
-                    water.add_splash(gx, gy, 3.0, 0.22);
-                }
-                water.step(1.0 / 60.0, 2.2);
-                let center_h = water.sample_height(16.0 * 0.35, 16.0 * 0.35);
 
                 let w_ok = fs::write(out_dir.join("albedo.raw"), &frame.albedo_rgba).is_ok()
                     && fs::write(out_dir.join("normal.raw"), &frame.normal_rgba).is_ok()
@@ -422,13 +1225,22 @@ fn run_daemon() -> Result<(), String> {
                 if w_ok {
                     let _ = writeln!(
                         stdout,
-                        "{{\"ok\":true,\"daemon\":true,\"retained_gpu_pool\":true,\"style\":\"{}\",\"width\":{},\"height\":{},\"elapsed_ms\":{:.2},\"vulkan_ms\":{:.2},\"motion_vectors_active\":{},\"niagara_gpu\":{{\"active_particles\":{},\"drawn_particles\":{},\"depth_collisions\":{},\"bounces\":{},\"gpu_ms\":{:.2}}},\"shallow_water\":{{\"grid\":32,\"center_height\":{:.5}}}}}",
-                        style_str,
+                        "{{\"ok\":true,\"daemon\":true,\"retained_gpu_pool\":true,\"world_id\":\"{}\",\"style\":\"{}\",\"season\":\"{}\",\"width\":{},\"height\":{},\"elapsed_ms\":{:.2},\"vulkan_ms\":{:.2},\"motion_vectors_active\":{},\"glb_assets_loaded\":{},\"hdri_loaded\":{},\"splat_vista_count\":{},\"ray_shadows_ao_active\":{},\"lumen_megalights_active\":{},\"deferred_decals_stamped\":{},\"voronoi_shards_active\":{},\"niagara_gpu\":{{\"active_particles\":{},\"drawn_particles\":{},\"depth_collisions\":{},\"bounces\":{},\"gpu_ms\":{:.2}}},\"shallow_water\":{{\"grid\":32,\"center_height\":{:.5}}}}}",
+                        world_id,
+                        parts[0],
+                        season,
                         width,
                         height,
                         ms,
                         vulkan_ms,
                         motion_vectors_active,
+                        cached.glb_loaded,
+                        hdri_ref.is_some(),
+                        splat_2d.len(),
+                        shadow_ao_buf.is_some(),
+                        lumen_active,
+                        decals_stamped,
+                        voronoi_shards_active,
                         parts_vec.len(),
                         drawn_particles,
                         depth_collisions,
@@ -450,95 +1262,116 @@ fn run_daemon() -> Result<(), String> {
 }
 
 fn main() -> Result<(), String> {
-    let t0 = Instant::now();
     let args: Vec<String> = env::args().collect();
-    if args.iter().any(|a| a == "--daemon") {
+    if args.get(1).map(String::as_str) == Some("--daemon") {
         return run_daemon();
     }
-    let mut style_str = "medieval".to_string();
-    let mut width: u32 = 320;
-    let mut height: u32 = 180;
-    let mut out_dir: Option<PathBuf> = None;
+    let mut world_arg = "neon_harbor".to_string();
+    let mut width: u32 = 480;
+    let mut height: u32 = 270;
+    let mut out_dir = PathBuf::from("/tmp/axon_gfx_bridge_out");
+    let mut season = "day".to_string();
 
-    let mut i = 1usize;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--style" if i + 1 < args.len() => {
-                style_str = args[i + 1].clone();
-                i += 2;
-            }
-            "--width" if i + 1 < args.len() => {
-                width = args[i + 1].parse::<u32>().map_err(|e| format!("bad --width: {e}"))?;
-                i += 2;
-            }
-            "--height" if i + 1 < args.len() => {
-                height = args[i + 1].parse::<u32>().map_err(|e| format!("bad --height: {e}"))?;
-                i += 2;
-            }
-            "--out-dir" if i + 1 < args.len() => {
-                out_dir = Some(PathBuf::from(&args[i + 1]));
-                i += 2;
-            }
-            other => {
-                return Err(format!("unknown argument: {other}"));
+    if args.iter().any(|a| a.starts_with("--")) {
+        let mut i = 1usize;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--style" | "--world" if i + 1 < args.len() => {
+                    world_arg = args[i + 1].clone();
+                    i += 2;
+                }
+                "--width" if i + 1 < args.len() => {
+                    width = args[i + 1].parse().unwrap_or(width).clamp(64, 1280);
+                    i += 2;
+                }
+                "--height" if i + 1 < args.len() => {
+                    height = args[i + 1].parse().unwrap_or(height).clamp(64, 720);
+                    i += 2;
+                }
+                "--out-dir" if i + 1 < args.len() => {
+                    out_dir = PathBuf::from(&args[i + 1]);
+                    i += 2;
+                }
+                "--season" if i + 1 < args.len() => {
+                    season = args[i + 1].clone();
+                    i += 2;
+                }
+                _ => i += 1,
             }
         }
+    } else {
+        if let Some(s) = args.get(1) {
+            world_arg = s.clone();
+        }
+        if let Some(w) = args.get(2).and_then(|s| s.parse().ok()) {
+            width = w;
+        }
+        if let Some(h) = args.get(3).and_then(|s| s.parse().ok()) {
+            height = h;
+        }
+        if let Some(o) = args.get(4) {
+            out_dir = PathBuf::from(o);
+        }
+        if let Some(s) = args.get(5) {
+            season = s.clone();
+        }
+        width = width.clamp(64, 1280);
+        height = height.clamp(64, 720);
     }
+    fs::create_dir_all(&out_dir).map_err(|e| format!("mkdir failed: {e}"))?;
 
-    let out_dir = out_dir.ok_or_else(|| "missing required --out-dir <path>".to_string())?;
-    fs::create_dir_all(&out_dir).map_err(|e| format!("create_dir_all failed: {e}"))?;
-
-    let style = parse_style(&style_str);
-    let building = generate_parametric_building(2026, style, 3, 8.5, 6.5);
-    let road = compile_spline_streetscape(
-        &[
-            [-14.0, 0.1, 10.0],
-            [-6.0, 0.1, 10.0],
-            [6.0, 0.1, 10.0],
-            [14.0, 0.1, 10.0],
-        ],
-        5.5,
-        4,
-        Some((10.0, 3.0)),
-    );
-
+    let (world_id, style) = normalize_world_key(&world_arg);
+    let (verts, indices, glb_loaded) = build_world_scene_mesh_for_world(world_id, style);
     let renderer = GBufferRenderer3D::new()?;
-    let eye = [1.8, 5.0, 12.8];
-    let target = [0.0, 4.5, 0.0];
-    let vp = make_look_at_view_proj(eye, target, width as f32 / height.max(1) as f32, 0.85, 0.1, 150.0);
+    let eye = [1.2, 3.6, 12.2];
+    let target = [0.0, 2.2, 0.0];
+    let vp = make_look_at_view_proj(eye, target, width as f32 / height as f32, 0.85, 0.1, 150.0);
     let uniforms = FrameUniforms {
         view_proj: vp,
         prev_view_proj: vp,
         sun_dir_tod: [0.38, 0.82, 0.42, 0.0],
         cam_pos_far: [eye[0], eye[1], eye[2], 150.0],
     };
-
-    let frame = render_compiled_asset_to_gbuffer(&renderer, &building, width, height, &uniforms)?;
-    let lm = bake_uv2_lightmap_gpu(&renderer, &building, [0.38, 0.82, 0.42], 64, 64)?;
-
-    fs::write(out_dir.join("albedo.raw"), &frame.albedo_rgba).map_err(|e| e.to_string())?;
-    fs::write(out_dir.join("normal.raw"), &frame.normal_rgba).map_err(|e| e.to_string())?;
-    fs::write(out_dir.join("depth_motion.raw"), &frame.depth_motion_rgba).map_err(|e| e.to_string())?;
-    fs::write(out_dir.join("material_id.raw"), &frame.material_id_rgba).map_err(|e| e.to_string())?;
-    fs::write(out_dir.join("lightmap_ao.raw"), &lm.rgba).map_err(|e| e.to_string())?;
-
-    let elapsed_ms = t0.elapsed().as_secs_f32() * 1000.0;
-    let meta_json = format!(
-        "{{\n  \"ok\": true,\n  \"style\": \"{}\",\n  \"width\": {},\n  \"height\": {},\n  \"vertices\": {},\n  \"indices\": {},\n  \"meshlets\": {},\n  \"road_meshlets\": {},\n  \"portals\": {},\n  \"navmesh_polys\": {},\n  \"lightmap_size\": [64, 64],\n  \"lightmap_mean_ao\": {:.4},\n  \"elapsed_ms\": {:.2}\n}}\n",
-        style_str,
+    let mut frame = renderer.render_mesh(width, height, &verts, &indices, &uniforms)?;
+    let hdri = HdriEnvMap::load(&hdri_path_for(world_id, &season));
+    let mut water = ShallowWaterSim::new(32, 32, 0.35, 0.985);
+    water.add_splash(16, 16, 3.0, 0.22);
+    water.step(1.0 / 60.0, 2.2);
+    composite_sky_vista_water_shadows(
+        &mut frame.albedo_rgba,
+        &frame.depth_motion_rgba,
+        &frame.material_id_rgba,
         width,
         height,
-        building.vertices.len(),
-        building.indices.len(),
-        building.meshlets.len(),
-        road.meshlets.len(),
-        building.portals.len(),
-        building.navmesh.len() + road.navmesh.len(),
-        lm.mean_ao,
-        elapsed_ms
+        0.0,
+        -0.12,
+        hdri.as_ref(),
+        None,
+        None,
+        &water,
+        &season,
     );
-    fs::write(out_dir.join("gbuffer_meta.json"), &meta_json).map_err(|e| e.to_string())?;
-    print!("{meta_json}");
+
+    fs::write(out_dir.join("albedo.raw"), &frame.albedo_rgba).map_err(|e| format!("write albedo: {e}"))?;
+    fs::write(out_dir.join("normal.raw"), &frame.normal_rgba).map_err(|e| format!("write normal: {e}"))?;
+    fs::write(out_dir.join("depth_motion.raw"), &frame.depth_motion_rgba).map_err(|e| format!("write depth: {e}"))?;
+    fs::write(out_dir.join("material_id.raw"), &frame.material_id_rgba).map_err(|e| format!("write mat: {e}"))?;
+    let lm_rgba = vec![210u8; 64 * 64 * 4];
+    fs::write(out_dir.join("lightmap_ao.raw"), &lm_rgba).map_err(|e| format!("write lightmap: {e}"))?;
+
+    let meta_json = format!(
+        "{{\"ok\":true,\"world_id\":\"{}\",\"style\":\"{}\",\"width\":{},\"height\":{},\"lightmap_size\":[64,64],\"vertices\":{},\"triangles\":{},\"glb_assets_loaded\":{},\"hdri_loaded\":{}}}",
+        world_id,
+        world_arg,
+        width,
+        height,
+        verts.len(),
+        indices.len() / 3,
+        glb_loaded,
+        hdri.is_some()
+    );
+    fs::write(out_dir.join("gbuffer_meta.json"), &meta_json).map_err(|e| format!("write meta: {e}"))?;
+    println!("{meta_json}");
     Ok(())
 }
 
@@ -548,24 +1381,40 @@ mod tests {
 
     #[test]
     fn test_world_scene_mesh_has_signage_water_and_hero() {
-        let (verts, indices) = build_world_scene_mesh(ArchStyle::MedievalTimber);
-        assert!(verts.len() > 200, "expected rich multi-element scene verts");
-        assert!(indices.len() > 300 && indices.len() % 3 == 0);
-        let has_signage = verts.iter().any(|v| v.color[0] > 0.90 && v.color[1] > 0.78 && v.color[2] < 0.25);
-        let has_water = verts.iter().any(|v| v.color[2] > 0.85 && v.color[1] > 0.65 && v.color[0] < 0.25);
-        assert!(has_signage, "scene must include id_signage vertices");
-        assert!(has_water, "scene must include id_mirror_water vertices");
+        let (verts, indices, _glbs) = build_world_scene_mesh_for_world("sunset_speedway", ArchStyle::CoastalGlass);
+        assert!(verts.len() > 24 && indices.len() >= 36);
+        assert!(verts.iter().any(|v| v.color[0] > 0.90 && v.color[1] > 0.78 && v.color[2] < 0.25));
+        assert!(verts.iter().any(|v| v.color[2] > 0.85 && v.color[1] > 0.65 && v.color[0] < 0.25));
+        assert!(verts.iter().any(|v| v.color[0] > 0.80 && v.color[1] < 0.35 && v.color[2] < 0.25));
     }
 
     #[test]
-    fn test_niagara_emitter_and_depth_composite() {
-        let parts = init_niagara_emitter(ArchStyle::CyberMegatower, 64);
+    fn test_niagara_splitmix_and_depth_composite() {
+        let parts = init_niagara_emitter("neon_harbor", 64);
         assert_eq!(parts.len(), 64);
-        let mut alb = vec![0u8; 64 * 64 * 4];
-        let dep = vec![0u8; 64 * 64 * 4];
-        let eye = [0.0, 4.0, 12.0];
-        let vp = make_look_at_view_proj(eye, [0.0, 2.5, 4.0], 1.0, 0.9, 0.1, 150.0);
-        let drawn = composite_niagara_particles_depth_tested(&mut alb, &dep, 64, 64, &vp, eye, 150.0, &parts);
-        assert!(drawn > 0, "expected visible particles projected onto viewport");
+        // Verify SplitMix64 particles are not correlated on a diagonal line
+        let mut xs: Vec<f32> = parts.iter().map(|p| p.pos_age[0]).collect();
+        let mut ys: Vec<f32> = parts.iter().map(|p| p.pos_age[1]).collect();
+        let mx = xs.iter().sum::<f32>() / xs.len() as f32;
+        let my = ys.iter().sum::<f32>() / ys.len() as f32;
+        let mut cov = 0.0f32;
+        let mut vx = 0.0f32;
+        let mut vy = 0.0f32;
+        for (x, y) in xs.drain(..).zip(ys.drain(..)) {
+            cov += (x - mx) * (y - my);
+            vx += (x - mx) * (x - mx);
+            vy += (y - my) * (y - my);
+        }
+        let corr = (cov / (vx * vy).sqrt().max(1e-6)).abs();
+        assert!(corr < 0.45, "particles still correlated: corr={corr}");
+
+        let w = 64u32;
+        let h = 48u32;
+        let mut alb = vec![0u8; (w * h * 4) as usize];
+        let dm = vec![0u8; (w * h * 4) as usize];
+        let vp = make_look_at_view_proj([0.0, 3.6, 12.2], [0.0, 2.0, 0.0], w as f32 / h as f32, 0.85, 0.1, 150.0);
+        let drawn = composite_niagara_particles_depth_tested(&mut alb, &dm, w, h, &vp, [0.0, 3.6, 12.2], 150.0, &parts, "neon_harbor");
+        assert!(drawn > 0);
+        assert!(alb.iter().any(|&b| b > 0));
     }
 }

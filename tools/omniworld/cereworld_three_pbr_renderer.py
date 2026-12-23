@@ -8999,6 +8999,12 @@ function animate(now){
       if (window.__cereMotionMatching && window.__cereMotionMatching.updateFrame) {
         window.__cereMotionMatching.updateFrame(speedMps, 0, [playerX, playerY, playerZ], playerY);
       }
+      if (window.__cereBvhPlayer && window.__cereBvhPlayer.step) {
+        window.__cereBvhPlayer.step(dt || 0.016);
+      }
+      if (window.__cereWildlifeAndPets && window.__cereWildlifeAndPets.update) {
+        window.__cereWildlifeAndPets.update(tSec || 0);
+      }
       if (window.__cereMetaSounds && window.__cereMetaSounds.updatePhysics) {
         window.__cereMetaSounds.updatePhysics({ speedMps, elevationM: Math.max(0, playerY * 12), rpm: 1800 + Math.min(7200, speedMps * 620) });
       }
@@ -9036,7 +9042,12 @@ function animate(now){
     const ctx = mmCv.getContext('2d');
     if (ctx) {
       mmCv.width = 148; mmCv.height = 148;
-      ctx.fillStyle = '#071322'; ctx.fillRect(0, 0, 148, 148);
+      const mapImg = window.__cereWorldMapAndPortraits && window.__cereWorldMapAndPortraits.getMapImage ? window.__cereWorldMapAndPortraits.getMapImage() : null;
+      if (mapImg && mapImg.complete && mapImg.naturalWidth > 0) {
+        ctx.drawImage(mapImg, 0, 0, 148, 148);
+      } else {
+        ctx.fillStyle = '#071322'; ctx.fillRect(0, 0, 148, 148);
+      }
       ctx.strokeStyle = 'rgba(45,212,191,0.35)'; ctx.beginPath(); ctx.arc(74, 74, 34, 0, Math.PI * 2); ctx.stroke();
       ctx.fillStyle = '#38f8d8'; ctx.beginPath(); ctx.arc(74, 74, 4, 0, Math.PI * 2); ctx.fill();
       ctx.fillStyle = '#fbbf24'; ctx.beginPath(); ctx.arc(74 + playerX * 1.8, 74 + playerZ * 1.8, 4, 0, Math.PI * 2); ctx.fill();
@@ -10376,16 +10387,38 @@ window.__cereAxonGfxViewport = (() => {
       return d;
     } catch (e) { return { ok: false, error: String(e) }; }
   };
+  let syncedAvatar = null;
+  let lastWebRtcTrack = null;
+  const syncAvatarState = (profile) => {
+    syncedAvatar = profile ? Object.assign({}, profile, { worldId: _initWorldId, syncedAt: Date.now() }) : null;
+    return { ok: Boolean(syncedAvatar), syncedAvatar };
+  };
   const negotiateWebRTC = async (sdp) => {
     if (!sessionId) await openStreamSession('webrtc_sidecar');
     if (!sessionId) return { ok: false, error: 'no_session' };
     try {
-      const r = await fetch('/v1/cereworld/axongfx/webrtc_offer', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ session_id: sessionId, sdp: sdp || 'v=0' }),
-      });
-      return r.ok ? await r.json() : { ok: false, status: r.status };
+      let localSdp = sdp || 'v=0';
+      if (!sdp && typeof window.RTCPeerConnection === 'function') {
+        try {
+          const pc = new window.RTCPeerConnection();
+          pc.addTransceiver('video', { direction: 'recvonly' });
+          const offer = await pc.createOffer();
+          if (offer && offer.sdp) localSdp = offer.sdp;
+          pc.close();
+        } catch (_) {}
+      }
+      const [trRes, ofRes] = await Promise.all([
+        fetch(`/v1/cereworld/axongfx/webrtc_track?world_id=${encodeURIComponent(_initWorldId)}`),
+        fetch('/v1/cereworld/axongfx/webrtc_offer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ session_id: sessionId, sdp: localSdp }),
+        }),
+      ]);
+      const trackInfo = trRes.ok ? await trRes.json() : null;
+      lastWebRtcTrack = trackInfo;
+      const offerAns = ofRes.ok ? await ofRes.json() : { ok: false, status: ofRes.status };
+      return Object.assign({}, offerAns, { trackInfo });
     } catch (e) { return { ok: false, error: String(e) }; }
   };
   window.addEventListener('keydown', (e) => {
@@ -10416,11 +10449,12 @@ window.__cereAxonGfxViewport = (() => {
     renderBinaryFrame,
     openStreamSession,
     negotiateWebRTC,
+    syncAvatarState,
     getLookDev: () => ({ ...lookDev, sessionId, season, transportMode }),
     disable,
     setLens,
     renderOnce,
-    getState: () => ({ active, threeJsBypassed: active, lensId, season, transportMode, frameCount, lastMeta, lastProfiler }),
+    getState: () => ({ active, threeJsBypassed: active, lensId, season, transportMode, frameCount, lastMeta, lastProfiler, syncedAvatar, lastWebRtcTrack }),
   };
 })();
 
@@ -10487,6 +10521,12 @@ window.__cereMotionMatching = (() => {
     } catch (_) {}
     if (window.__cereMetaSounds && typeof window.__cereMetaSounds.triggerImpact === 'function') {
       try { window.__cereMetaSounds.triggerImpact(0.9); } catch (_) {}
+    }
+    if (window.__cereBvhPlayer && typeof window.__cereBvhPlayer.playClip === 'function') {
+      try { await window.__cereBvhPlayer.playClip(`${_initWorldId}_${activeAction}.bvh`, false); } catch (_) {}
+    }
+    if (window.__cereAdaptiveMusic && typeof window.__cereAdaptiveMusic.playWorldSfx === 'function') {
+      try { window.__cereAdaptiveMusic.playWorldSfx('skill_cast'); } catch (_) {}
     }
     return { ok: Boolean(lastTick && lastTick.ok), action: activeAction, tick: lastTick };
   };
@@ -10569,6 +10609,309 @@ window.__cereMetaSounds = (() => {
     getState: () => ({ active, worldId: _initWorldId, sampleRate: audioCtx ? audioCtx.sampleRate : 48000, physics: { ...PHYS }, serverTelemetry, updateCount }) };
 })();
 
+// [Live #6c] Real BVH Skeletal Bone Keyframe Animator (Item #3)
+window.__cereBvhPlayer = (() => {
+  const clipCache = new Map();
+  let activeClip = null;
+  let clipName = '';
+  let playing = false;
+  let loopClip = false;
+  let elapsed = 0;
+  let frameIdx = 0;
+  const boneAngles = { hipsY: 0, spineX: 0, rightArmX: 0, leftArmX: 0 };
+
+  const parseBvh = (text) => {
+    const lines = String(text || '').split(/\r?\n/);
+    let inMotion = false;
+    let frameTime = 1 / 30;
+    const frames = [];
+    for (const raw of lines) {
+      const ln = raw.trim();
+      if (!ln) continue;
+      if (ln === 'MOTION') { inMotion = true; continue; }
+      if (!inMotion) continue;
+      if (ln.startsWith('Frames:')) continue;
+      if (ln.startsWith('Frame Time:')) {
+        const ft = parseFloat(ln.split(':')[1]);
+        if (Number.isFinite(ft) && ft > 0.001) frameTime = ft;
+        continue;
+      }
+      const nums = ln.split(/\s+/).map(Number).filter(Number.isFinite);
+      if (nums.length >= 6) frames.push(nums);
+    }
+    return { frameTime, frames };
+  };
+
+  const playClip = async (bvhName, loop) => {
+    const fn = String(bvhName || '').trim();
+    if (!fn) return { ok: false, error: 'missing_bvh_name' };
+    let clip = clipCache.get(fn);
+    if (!clip) {
+      try {
+        const r = await fetch(`/v1/cereworld/cerebuild/asset?kind=bvh&name=${encodeURIComponent(fn)}`);
+        if (!r.ok) return { ok: false, status: r.status, clipName: fn };
+        clip = parseBvh(await r.text());
+        if (clip.frames.length > 0) clipCache.set(fn, clip);
+      } catch (e) {
+        return { ok: false, error: String(e) };
+      }
+    }
+    if (!clip || !clip.frames.length) return { ok: false, error: 'empty_bvh' };
+    activeClip = clip;
+    clipName = fn;
+    playing = true;
+    loopClip = Boolean(loop);
+    elapsed = 0;
+    frameIdx = 0;
+    step(0.016);
+    return { ok: true, clipName, frameCount: clip.frames.length, frameTime: clip.frameTime };
+  };
+
+  const step = (dt) => {
+    if (!playing || !activeClip || !activeClip.frames.length) return;
+    elapsed += Math.max(0, Number(dt || 0.016));
+    const n = activeClip.frames.length;
+    const rawIdx = Math.floor(elapsed / activeClip.frameTime);
+    if (rawIdx >= n) {
+      if (loopClip) { elapsed = elapsed % (n * activeClip.frameTime); frameIdx = rawIdx % n; }
+      else { frameIdx = n - 1; playing = false; }
+    } else {
+      frameIdx = rawIdx;
+    }
+    const row = activeClip.frames[frameIdx];
+    const deg2rad = Math.PI / 180;
+    boneAngles.hipsY = Number(row[1] || 95) * 0.01;
+    boneAngles.spineX = Number(row[7] || 0) * deg2rad;
+    boneAngles.rightArmX = Number(row[10] || 0) * deg2rad;
+    boneAngles.leftArmX = Number(row[13] || 0) * deg2rad;
+    try {
+      if (typeof playerRig !== 'undefined' && playerRig) {
+        if (playerRig.rotation) playerRig.rotation.x = Math.max(-0.28, Math.min(0.28, boneAngles.spineX * 0.45));
+        if (playerRig.userData) playerRig.userData.bvhBoneAngles = { ...boneAngles };
+      }
+    } catch (_) {}
+  };
+
+  return {
+    parseBvh,
+    playClip,
+    step,
+    getState: () => ({ playing, clipName, frameIdx, frameCount: activeClip ? activeClip.frames.length : 0, boneAngles: { ...boneAngles }, clipsLoaded: clipCache.size }),
+  };
+})();
+
+// [Live #6d] Ambient Wildlife, Companion Pets, Walk-In Interiors, Bestiary & ARKit-52 NPCs (Items #3 & #8)
+window.__cereWildlifeAndPets = (() => {
+  let ready = false;
+  let wildlifeCount = 0;
+  let petCount = 0;
+  let interiorsCount = 0;
+  let bestiaryCount = 0;
+  let arkit52Count = 0;
+  const mountedUrls = [];
+  const animatedNodes = [];
+  let wildGroup = null;
+
+  const init = async () => {
+    try {
+      const [mr, pr] = await Promise.all([
+        fetch(`/v1/cereworld/cerebuild/manifest?world_id=${encodeURIComponent(_initWorldId)}`),
+        fetch(`/v1/cereworld/pets/manifest?world_id=${encodeURIComponent(_initWorldId)}`),
+      ]);
+      const md = mr.ok ? await mr.json() : {};
+      const pd = pr.ok ? await pr.json() : {};
+      const wa = (md && md.world_assets) || {};
+      const wUrls = wa.wildlife_glbs || [];
+      interiorsCount = (wa.walkin_interiors || []).length;
+      bestiaryCount = (wa.bestiary_glbs || []).length;
+      arkit52Count = (wa.arkit52_npcs || []).length;
+      petCount = Number(pd.pet_count || (pd.pets ? pd.pets.length : 0) || 0);
+      wildlifeCount = wUrls.length;
+      if (typeof scene !== 'undefined' && scene && !wildGroup) {
+        wildGroup = new THREE.Group();
+        wildGroup.name = 'cere_wildlife_and_pets';
+        scene.add(wildGroup);
+        wUrls.slice(0, 6).forEach((url, i) => {
+          mountedUrls.push(url);
+          const isWater = /koi|trout|fish/i.test(url);
+          const pivot = new THREE.Group();
+          pivot.position.set(Math.cos(i * 1.4) * (isWater ? 5.5 : 14.0), isWater ? 0.25 : 8.0 + (i % 3) * 2.2, Math.sin(i * 1.4) * (isWater ? 5.5 : 14.0));
+          pivot.userData = { orbitR: isWater ? 4.5 + i : 13.0 + i * 2.0, baseY: pivot.position.y, speed: isWater ? 0.35 : 0.55, phase: i * 1.3 };
+          wildGroup.add(pivot);
+          animatedNodes.push(pivot);
+          if (typeof gltfLoader !== 'undefined' && gltfLoader && typeof gltfLoader.load === 'function') {
+            gltfLoader.load(url, (gltf) => { if (gltf && gltf.scene) { gltf.scene.scale.setScalar(0.8); pivot.add(gltf.scene); } }, undefined, () => {});
+          }
+        });
+      }
+      ready = true;
+      return getState();
+    } catch (e) {
+      return { ok: false, error: String(e) };
+    }
+  };
+
+  const update = (tSec) => {
+    for (const node of animatedNodes) {
+      const u = node.userData || {};
+      const ang = tSec * (u.speed || 0.4) + (u.phase || 0);
+      node.position.x = Math.cos(ang) * (u.orbitR || 10);
+      node.position.z = Math.sin(ang) * (u.orbitR || 10);
+      node.position.y = (u.baseY || 4) + Math.sin(ang * 2.1) * 0.45;
+      node.rotation.y = -ang;
+    }
+  };
+
+  const getState = () => ({ ready, wildlifeCount, petCount, interiorsCount, bestiaryCount, arkit52Count, mountedUrls: mountedUrls.slice() });
+  init().catch(() => {});
+  return { init, update, getState };
+})();
+
+// [Live #6e] Illustrated 2D World Maps & Named NPC Dialogue Portraits (Item #6)
+window.__cereWorldMapAndPortraits = (() => {
+  let mapUrl = null;
+  let mapImg = null;
+  let mapLoaded = false;
+  let portraits = [];
+
+  const load = async () => {
+    try {
+      const r = await fetch(`/v1/cereworld/cerebuild/manifest?world_id=${encodeURIComponent(_initWorldId)}`);
+      if (!r.ok) return { ok: false };
+      const d = await r.json();
+      const wa = (d && d.world_assets) || {};
+      mapUrl = wa.world_map_2d_url || d.world_map_2d_url || null;
+      portraits = wa.npc_portraits || d.npc_portraits || [];
+      if (mapUrl && typeof Image !== 'undefined') {
+        mapImg = new Image();
+        mapImg.onload = () => { mapLoaded = true; };
+        mapImg.src = mapUrl;
+      }
+      return { ok: true, mapUrl, portraitCount: portraits.length };
+    } catch (e) { return { ok: false, error: String(e) }; }
+  };
+
+  const getPortraitUrl = (query) => {
+    const q = String(query || '').toLowerCase().replace(/[^a-z0-9]+/g, '_');
+    const hit = portraits.find((p) => String(p.file || p.name || '').toLowerCase().includes(q)) || portraits[0];
+    return hit ? hit.url : null;
+  };
+
+  load().catch(() => {});
+  return {
+    load,
+    getMapImage: () => mapImg,
+    getPortraitUrl,
+    getState: () => ({ mapUrl, mapLoaded, portraitCount: portraits.length, portraits: portraits.slice(0, 8) }),
+  };
+})();
+
+// [Live #6f] VFX Flipbook Atlases & Ground PBR Decals (Item #7)
+window.__cereVfxDecals = (() => {
+  let flipbooks = [];
+  let decals = [];
+  let mounted = false;
+
+  const load = async () => {
+    try {
+      const r = await fetch(`/v1/cereworld/cerebuild/manifest?world_id=${encodeURIComponent(_initWorldId)}`);
+      if (!r.ok) return { ok: false };
+      const d = await r.json();
+      const wa = (d && d.world_assets) || {};
+      flipbooks = wa.vfx_flipbooks || [];
+      decals = wa.decals || [];
+      if (typeof scene !== 'undefined' && scene && typeof THREE !== 'undefined' && !mounted) {
+        const loader = new THREE.TextureLoader();
+        const grp = new THREE.Group();
+        grp.name = 'cere_vfx_and_decals';
+        decals.slice(0, 3).forEach((url, i) => {
+          const tex = loader.load(url);
+          const mesh = new THREE.Mesh(
+            new THREE.PlaneGeometry(3.2, 3.2),
+            new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0.55, depthWrite: false })
+          );
+          mesh.rotation.x = -Math.PI * 0.5;
+          mesh.position.set(-4.0 + i * 4.0, 0.06, 4.5);
+          grp.add(mesh);
+        });
+        scene.add(grp);
+        mounted = true;
+      }
+      return { ok: true, flipbookCount: flipbooks.length, decalCount: decals.length, mounted };
+    } catch (e) { return { ok: false, error: String(e) }; }
+  };
+  load().catch(() => {});
+  return { load, getState: () => ({ flipbookCount: flipbooks.length, decalCount: decals.length, mounted, flipbooks: flipbooks.slice(0, 4), decals: decals.slice(0, 4) }) };
+})();
+
+// [Live #6g] GAS Combat Abilities & GOAP NPC Daily Schedules (Item #9)
+window.__cereGameplaySystems = (() => {
+  let abilities = [];
+  let stamina = 100.0;
+  let lastAbilityResult = null;
+  let goapPlan = null;
+
+  const fetchAbilities = async () => {
+    try {
+      const r = await fetch('/v1/cereworld/core/abilities', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ world_id: _initWorldId, player_id: 'local_hero', action: 'list' }),
+      });
+      if (!r.ok) return { ok: false };
+      const d = await r.json();
+      if (d && d.ok) { abilities = d.abilities || []; stamina = Number(d.stamina ?? 100); }
+      return d;
+    } catch (e) { return { ok: false, error: String(e) }; }
+  };
+
+  const activateAbility = async (abilityId) => {
+    const ab = String(abilityId || 'Sable_RunicHammer');
+    try {
+      const r = await fetch('/v1/cereworld/core/abilities', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ world_id: _initWorldId, player_id: 'local_hero', action: 'activate', ability_id: ab }),
+      });
+      const d = await r.json();
+      lastAbilityResult = d;
+      if (d && d.ok) {
+        stamina = Number(d.stamina_left ?? stamina);
+        if (window.__cereAdaptiveMusic && typeof window.__cereAdaptiveMusic.playWorldSfx === 'function') {
+          window.__cereAdaptiveMusic.playWorldSfx('skill_cast');
+        }
+      }
+      return d;
+    } catch (e) { return { ok: false, error: String(e) }; }
+  };
+
+  const fetchGoapSchedule = async (hour24, isRaining) => {
+    try {
+      const qs = new URLSearchParams({ world_id: _initWorldId, hour_24: String(hour24 ?? 14), is_raining: isRaining ? '1' : '0' });
+      const r = await fetch(`/v1/cereworld/core/goap_schedule?${qs.toString()}`);
+      if (!r.ok) return { ok: false };
+      const d = await r.json();
+      if (d && d.ok) goapPlan = d;
+      return d;
+    } catch (e) { return { ok: false, error: String(e) }; }
+  };
+
+  window.addEventListener('keydown', (e) => {
+    try {
+      if ((e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) || e.target?.isContentEditable) return;
+      const map = { '1': 'Sable_RunicHammer', '2': 'Parry_Riposte', '3': 'Apex_NitroBoost', '4': 'Wok_FlameBurst' };
+      if (map[e.key]) activateAbility(map[e.key]);
+    } catch (_) {}
+  });
+
+  fetchAbilities().catch(() => {});
+  fetchGoapSchedule(14, false).catch(() => {});
+  return {
+    fetchAbilities,
+    activateAbility,
+    fetchGoapSchedule,
+    getState: () => ({ abilities, stamina, lastAbilityResult, goapPlan }),
+  };
+})();
+
 // [Live #6] GPU Instanced VAT Crowds & Visible 3D Personal-Scar Prop Toggles
 window.__cereVatCrowds = (() => {
   let instanceCount = 0;
@@ -10606,6 +10949,8 @@ window.__cereVatCrowds = (() => {
 window.__cereWorldScars = (() => {
   const activeScars = new Map();
   let scarGroup = null;
+  let scarPairsCount = 0;
+  const loadedGlbUrls = [];
   const ensureGroup = () => {
     if (!scarGroup) {
       scarGroup = new THREE.Group();
@@ -10617,31 +10962,45 @@ window.__cereWorldScars = (() => {
   const syncForPlayer = async (playerId) => {
     const pid = String(playerId || 'local_hero');
     try {
-      const r = await fetch(`/v1/cereworld/core/scars?world_id=${encodeURIComponent(_initWorldId)}&player_id=${encodeURIComponent(pid)}`);
-      if (!r.ok) return { ok: false, status: r.status };
-      const d = await r.json();
+      const [sr, mr] = await Promise.all([
+        fetch(`/v1/cereworld/core/scars?world_id=${encodeURIComponent(_initWorldId)}&player_id=${encodeURIComponent(pid)}`),
+        fetch(`/v1/cereworld/cerebuild/manifest?world_id=${encodeURIComponent(_initWorldId)}`),
+      ]);
+      if (!sr.ok) return { ok: false, status: sr.status };
+      const d = await sr.json();
+      const md = mr.ok ? await mr.json() : {};
+      const pairs = ((md && md.world_assets && md.world_assets.scar_pairs) || []);
+      scarPairsCount = pairs.length;
       const grp = ensureGroup();
       while (grp.children.length) grp.remove(grp.children[0]);
       activeScars.clear();
+      loadedGlbUrls.length = 0;
       const scars = (d && d.scars) || {};
-      let idx = 0;
-      for (const [k, v] of Object.entries(scars)) {
-        activeScars.set(k, v);
-        const plaque = new THREE.Mesh(
-          new THREE.BoxGeometry(1.1, 0.65, 0.14),
-          new THREE.MeshStandardMaterial({ color: 0xd4a34a, roughness: 0.35, metalness: 0.72 })
-        );
-        plaque.name = `scar_prop_${k}`;
-        plaque.position.set(-4.0 + idx * 3.2, 1.3, -6.5);
-        grp.add(plaque);
-        idx += 1;
-      }
-      return { ok: true, playerId: pid, mountedCount: activeScars.size, keys: Array.from(activeScars.keys()) };
+      for (const [k, v] of Object.entries(scars)) activeScars.set(k, v);
+
+      // Mount real paired before/after scar `.glb` assets via GLTFLoader (Item #2)
+      pairs.forEach((pair, idx) => {
+        const unlocked = Object.keys(scars).some((k) => pair.scar_id.includes(k) || k.includes(pair.scar_id));
+        const glbUrl = (unlocked && pair.after_url) ? pair.after_url : (pair.before_url || pair.after_url);
+        if (glbUrl) {
+          loadedGlbUrls.push(glbUrl);
+          if (typeof gltfLoader !== 'undefined' && gltfLoader && typeof gltfLoader.load === 'function') {
+            gltfLoader.load(glbUrl, (gltf) => {
+              if (gltf && gltf.scene) {
+                gltf.scene.name = `scar_glb_${pair.scar_id}`;
+                gltf.scene.position.set(-4.0 + idx * 3.2, 0.1, -6.5);
+                grp.add(gltf.scene);
+              }
+            }, undefined, () => {});
+          }
+        }
+      });
+      return { ok: true, playerId: pid, mountedCount: activeScars.size, scarPairsCount, loadedGlbUrls: loadedGlbUrls.slice(), keys: Array.from(activeScars.keys()) };
     } catch (err) {
       return { ok: false, error: String(err) };
     }
   };
-  return { syncForPlayer, getState: () => ({ count: activeScars.size, keys: Array.from(activeScars.keys()) }) };
+  return { syncForPlayer, getState: () => ({ count: activeScars.size, scarPairsCount, loadedGlbUrls: loadedGlbUrls.slice(), keys: Array.from(activeScars.keys()) }) };
 })();
 
 // [Live #7] Compressed .spz 3DGS Distant-Vista Streamer + World Partition HLOD + Telemetry Profiler HUD
@@ -15264,6 +15623,21 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       return { ok: false };
     };
 
+    const playWorldSfx = async (eventKey) => {
+      if (!manifest) await loadManifest();
+      const sfxMap = (manifest && manifest.world_sfx) || {};
+      const key = sfxMap[eventKey] ? eventKey : Object.keys(sfxMap)[0];
+      if (!key || !sfxMap[key]) return { ok: false, error: 'sfx_not_found' };
+      if (!ensureAudio()) return { ok: true, event: key, url: sfxMap[key], headless: true };
+      const buf = await _decodeUrl(foleyBuffers, `wsfx_${key}`, sfxMap[key]);
+      if (!buf) return { ok: false, event: key, url: sfxMap[key] };
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(dryBus);
+      src.start();
+      return { ok: true, event: key, url: sfxMap[key] };
+    };
+
     const updateMix = async (params) => {
       const p = params || {};
       const threat = Math.max(0, Math.min(1, Number(p.threat ?? 0)));
@@ -15298,6 +15672,7 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       startAdaptiveStems,
       setAcousticZone,
       playSurfaceFoley,
+      playWorldSfx,
       playActedLead,
       updateMix,
       getState: () => ({

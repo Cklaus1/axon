@@ -440,18 +440,22 @@ class _AxonGfxDaemon:
 
     def render_frame(
         self,
-        style: str,
+        world_or_style: str,
         width: int,
         height: int,
         cam_pos: tuple[float, float, float],
         yaw: float,
         pitch: float,
+        season: str = "day",
     ) -> dict[str, Any] | None:
         with self._lock:
             proc = self._ensure_proc()
             if proc is None or proc.stdin is None or proc.stdout is None:
                 return None
-            cmd = f"{style} {width} {height} {cam_pos[0]:.3f} {cam_pos[1]:.3f} {cam_pos[2]:.3f} {yaw:.4f} {pitch:.4f} {self._scratch}\n"
+            season_norm = str(season or "day").strip().lower()
+            if season_norm not in ("day", "winter", "night"):
+                season_norm = "day"
+            cmd = f"{world_or_style} {width} {height} {cam_pos[0]:.3f} {cam_pos[1]:.3f} {cam_pos[2]:.3f} {yaw:.4f} {pitch:.4f} {self._scratch} {season_norm}\n"
             try:
                 proc.stdin.write(cmd)
                 proc.stdin.flush()
@@ -480,6 +484,13 @@ class _AxonGfxDaemon:
                     "motion_vectors_active": bool(meta.get("motion_vectors_active", False)),
                     "niagara_gpu": meta.get("niagara_gpu"),
                     "shallow_water": meta.get("shallow_water"),
+                    "glb_assets_loaded": int(meta.get("glb_assets_loaded") or 0),
+                    "hdri_loaded": bool(meta.get("hdri_loaded", False)),
+                    "splat_vista_count": int(meta.get("splat_vista_count") or 0),
+                    "ray_shadows_ao_active": bool(meta.get("ray_shadows_ao_active", False)),
+                    "lumen_megalights_active": bool(meta.get("lumen_megalights_active", False)),
+                    "deferred_decals_stamped": int(meta.get("deferred_decals_stamped") or 0),
+                    "voronoi_shards_active": int(meta.get("voronoi_shards_active") or 0),
                 }
             except Exception:
                 try:
@@ -526,7 +537,7 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
         "film_grain": float(body.get("film_grain") if body.get("film_grain") is not None else 0.08),
     }
 
-    daemon_res = _AXON_DAEMON.render_frame(bridge_style, width, height, cam_pos, cam_yaw, cam_pitch)
+    daemon_res = _AXON_DAEMON.render_frame(wid, width, height, cam_pos, cam_yaw, cam_pitch, season=season)
     if daemon_res is not None:
         raw_rgb = daemon_res["albedo_rgb"]
         jpeg_bytes, stream_meta = sensory_tl._STREAM_MANAGER.push_frame(
@@ -535,6 +546,7 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
             depth_motion_rgba=daemon_res["depth_motion_rgba"],
             material_id_rgba=daemon_res["material_id_rgba"],
             normal_rgba=daemon_res["normal_rgba"],
+            world_id=wid,
             season=season,
             vulkan_ms=daemon_res["vulkan_ms"],
             look_dev=look_dev,
@@ -548,7 +560,7 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
         resp: dict[str, Any] = {
             "schema": SCHEMA,
             "ok": True,
-            "renderer": "axongfx_vulkan_daemon_sensory_fp8_temporal",
+            "renderer": "axongfx_vulkan_daemon_sensory_v7_temporal",
             "persistent_daemon": True,
             "threejs_bypassed": True,
             "session_id": stream_meta.get("session_id", session_id),
@@ -564,6 +576,13 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
             "height": height,
             "season": season,
             "mjpeg_stream_url": f"/v1/cereworld/axongfx/mjpeg_stream?world_id={wid}&style_lens={lens['id']}&season={season}",
+            "glb_assets_loaded": daemon_res.get("glb_assets_loaded", 0),
+            "hdri_loaded": daemon_res.get("hdri_loaded", False),
+            "splat_vista_count": daemon_res.get("splat_vista_count", 0),
+            "ray_shadows_ao_active": daemon_res.get("ray_shadows_ao_active", False),
+            "lumen_megalights_active": daemon_res.get("lumen_megalights_active", False),
+            "deferred_decals_stamped": daemon_res.get("deferred_decals_stamped", 0),
+            "voronoi_shards_active": daemon_res.get("voronoi_shards_active", 0),
             "niagara_gpu": daemon_res.get("niagara_gpu"),
             "shallow_water": daemon_res.get("shallow_water"),
             "motion_vectors_active": daemon_res["motion_vectors_active"],
@@ -708,6 +727,29 @@ def handle_axongfx_profiler(query: dict[str, Any]) -> tuple[int, dict[str, Any]]
     return 200, sensory_tl._STREAM_MANAGER.get_profiler(sid)
 
 
+def handle_axongfx_webrtc_track(query: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Probe safe GPU-0/VA-API encoder & return WebRTC video track signaling info (Item #4)."""
+    wid = _safe_id(query.get("world_id"), "aethergate_frontier")
+    vaapi_probe: dict[str, Any] = {"ok": False, "fallback": "mjpeg_binary_stream"}
+    try:
+        import omnisurface_webrtc_sidecar as webrtc_sc  # type: ignore[import-not-found]
+        vaapi_probe = webrtc_sc.select_safe_vaapi_device()
+    except Exception as exc:
+        vaapi_probe = {"ok": False, "reason": str(exc)[:120]}
+    return 200, {
+        "schema": SCHEMA,
+        "ok": True,
+        "world_id": wid,
+        "transport": "webrtc_video_track",
+        "codec": "H264_LOW_LATENCY",
+        "sidecar": "omnisurface_webrtc_sidecar.py",
+        "offer_endpoint": "/v1/cereworld/axongfx/webrtc_offer",
+        "fallback_mjpeg_url": f"/v1/cereworld/axongfx/mjpeg_stream?world_id={wid}",
+        "fallback_ws_frame_url": f"/v1/cereworld/axongfx/ws_frame?live=1&world_id={wid}",
+        "vaapi_probe": vaapi_probe,
+    }
+
+
 def handle_axongfx_spz_vista(query: dict[str, Any], media_dir: Path | None = None) -> tuple[int, str, bytes]:
     """Stream a compressed `.spz` 3DGS distant vista bundle for the requested world."""
     wid = _safe_id(query.get("world_id"), "aethergate_frontier")
@@ -771,6 +813,33 @@ def handle_cerebuild_manifest(world_id: str | None = None) -> tuple[int, dict[st
     wild_vat = f"{wid}_wildlife_vat.png"
     map2d_fn = f"{wid}_world_map_2d.png"
     portrait_files = sorted(p.name for p in (MEDIA_DIR / "npc_portraits").glob(f"{wid}_*.png")) if (MEDIA_DIR / "npc_portraits").is_dir() else []
+    scar_dir = MEDIA_DIR / "scars" / wid
+    scar_pairs: list[dict[str, Any]] = []
+    if scar_dir.is_dir():
+        for before_p in sorted(scar_dir.glob("*_before.glb")):
+            scar_id = before_p.name[: -len("_before.glb")]
+            after_fn = f"{scar_id}_after.glb"
+            scar_pairs.append({
+                "scar_id": scar_id,
+                "before_url": f"/v1/cereworld/cerebuild/asset?kind=scar&name={before_p.name}",
+                "after_url": f"/v1/cereworld/cerebuild/asset?kind=scar&name={after_fn}" if (scar_dir / after_fn).is_file() else None,
+            })
+    interiors = sorted(p.name for p in (MEDIA_DIR / "cerebuild_walkin_interiors").glob(f"interior_{wid}_*.glb")) if (MEDIA_DIR / "cerebuild_walkin_interiors").is_dir() else []
+    bestiary = sorted(p.name for p in (MEDIA_DIR / "cerebuild_bestiary").glob(f"bestiary_{wid}_*.glb")) if (MEDIA_DIR / "cerebuild_bestiary").is_dir() else []
+    arkit52 = sorted(p.name for p in (MEDIA_DIR / "cerebuild_npcs_arkit52").glob(f"npc_{wid}_*.glb")) if (MEDIA_DIR / "cerebuild_npcs_arkit52").is_dir() else []
+    vfx_pngs = [f for f in vfx_files if f.endswith(".png")]
+    decal_pngs = [f for f in decal_files if f.endswith(".png")]
+    world_assets = {
+        "scar_pairs": scar_pairs,
+        "wildlife_glbs": [f"/v1/cereworld/cerebuild/asset?kind=wildlife&name={f}" for f in wild_glbs],
+        "world_map_2d_url": f"/v1/cereworld/cerebuild/asset?kind=map2d&name={map2d_fn}" if (MEDIA_DIR / "world_maps_2d" / map2d_fn).is_file() else None,
+        "npc_portraits": [{"file": f, "url": f"/v1/cereworld/cerebuild/asset?kind=portrait&name={f}"} for f in portrait_files],
+        "vfx_flipbooks": [f"/v1/cereworld/cerebuild/asset?kind=vfx&name={f}" for f in vfx_pngs],
+        "decals": [f"/v1/cereworld/cerebuild/asset?kind=vfx&name={f}" for f in decal_pngs],
+        "walkin_interiors": [f"/v1/cereworld/cerebuild/asset?kind=interior&name={f}" for f in interiors],
+        "bestiary_glbs": [f"/v1/cereworld/cerebuild/asset?kind=bestiary&name={f}" for f in bestiary],
+        "arkit52_npcs": [f"/v1/cereworld/cerebuild/asset?kind=arkit52&name={f}" for f in arkit52],
+    }
     recipe_bench = _read_json_safe(TELEM_DIR / "cereworld_recipe_bench_latest.json") or {}
     recipe_score = next((w.get("score") for w in recipe_bench.get("worlds", []) if w.get("world_id") == wid), None)
     art_dir_vaults: dict[str, int] = {}
@@ -811,6 +880,7 @@ def handle_cerebuild_manifest(world_id: str | None = None) -> tuple[int, dict[st
         "wildlife_vat_url": f"/v1/cereworld/cerebuild/asset?kind=wildlife&name={wild_vat}" if (MEDIA_DIR / "wildlife" / wild_vat).is_file() else None,
         "world_map_2d_url": f"/v1/cereworld/cerebuild/asset?kind=map2d&name={map2d_fn}" if (MEDIA_DIR / "world_maps_2d" / map2d_fn).is_file() else None,
         "npc_portraits": [{"file": f, "url": f"/v1/cereworld/cerebuild/asset?kind=portrait&name={f}"} for f in portrait_files],
+        "world_assets": world_assets,
         "art_director_recipe_score": recipe_score,
         "art_director_vaults": art_dir_vaults,
         "wardrobe_catalog": sorted(char_forge.WARDROBE_CATALOG.keys()),
@@ -822,7 +892,7 @@ def handle_cerebuild_asset(kind: str, name: str) -> tuple[int, str, bytes]:
     """Safely serve verified KTX2 textures, HDRIs, wildlife VATs, VFX, 2D maps, portraits, BVH, or GLBs with strict traversal checks."""
     k = str(kind or "").strip().lower()
     fn = str(name or "").strip()
-    if k not in ("ktx2", "bvh", "kit", "tree", "scar", "vehicle", "signage", "spline", "hdri", "wildlife", "vfx", "map2d", "portrait") or not fn or not _SAFE_CLIP_RE.match(fn) or ".." in fn or "/" in fn or "\\" in fn:
+    if k not in ("ktx2", "bvh", "kit", "tree", "scar", "vehicle", "signage", "spline", "hdri", "wildlife", "vfx", "map2d", "portrait", "interior", "bestiary", "arkit52") or not fn or not _SAFE_CLIP_RE.match(fn) or ".." in fn or "/" in fn or "\\" in fn:
         return 400, "application/json", b'{"ok":false,"error":"invalid_asset_params"}'
     if k == "ktx2":
         roots = [MEDIA_DIR / "ktx2_trims", MEDIA_DIR / "vfx_atlases", MEDIA_DIR / "decals", MEDIA_DIR / "compressed" / "ktx2"]
@@ -864,6 +934,15 @@ def handle_cerebuild_asset(kind: str, name: str) -> tuple[int, str, bytes]:
         ctype = "model/gltf-binary"
     elif k == "signage":
         roots = [p for p in (MEDIA_DIR / "signage").iterdir() if p.is_dir()] if (MEDIA_DIR / "signage").is_dir() else []
+        ctype = "model/gltf-binary"
+    elif k == "interior":
+        roots = [MEDIA_DIR / "cerebuild_walkin_interiors"]
+        ctype = "model/gltf-binary"
+    elif k == "bestiary":
+        roots = [MEDIA_DIR / "cerebuild_bestiary"]
+        ctype = "model/gltf-binary"
+    elif k == "arkit52":
+        roots = [MEDIA_DIR / "cerebuild_npcs_arkit52"]
         ctype = "model/gltf-binary"
     else:
         roots = [MEDIA_DIR / "cerebuild_modular_kits"]
@@ -1365,6 +1444,15 @@ def handle_audio_manifest(world_id: str | None = None) -> tuple[int, dict[str, A
                 "url": f"/v1/cereworld/audio/clip?kind=vo&name={wf.name}",
             })
 
+    world_sfx: dict[str, str] = {}
+    masters_dir = MEDIA_DIR / "audio_masters"
+    if masters_dir.is_dir():
+        prefix = f"sfx_{wid}_"
+        for p in sorted(masters_dir.glob(f"{prefix}*.wav")):
+            evt = p.name[len(prefix) : -4]
+            if evt:
+                world_sfx[evt] = f"/v1/cereworld/audio/clip?kind=sfx&name={p.name}"
+
     return 200, {
         "schema": SCHEMA,
         "ok": True,
@@ -1373,18 +1461,20 @@ def handle_audio_manifest(world_id: str | None = None) -> tuple[int, dict[str, A
         "acoustic_irs": irs,
         "tangoflux_foley": foley_banks,
         "chatterbox_leads": acted_leads,
+        "world_sfx": world_sfx,
         "master_duck_db": -11.0,
     }
 
 
 def handle_audio_clip(kind: str, name: str) -> tuple[int, str, bytes]:
-    """Safely serve verified Chatterbox acted VO or TangoFlux master foley WAVs with strict traversal checks."""
+    """Safely serve verified Chatterbox acted VO, TangoFlux foley, or world SFX WAVs with strict traversal checks."""
     k = str(kind or "").strip().lower()
     fn = str(name or "").strip()
-    if k not in ("vo", "foley") or not fn or not _SAFE_CLIP_RE.match(fn) or ".." in fn or "/" in fn or "\\" in fn:
+    if k not in ("vo", "foley", "sfx") or not fn or not _SAFE_CLIP_RE.match(fn) or ".." in fn or "/" in fn or "\\" in fn:
         return 400, "application/json", b'{"ok":false,"error":"invalid_clip_params"}'
-    sub = "acted_vo" if k == "vo" else "foley"
-    base = (MEDIA_DIR / "audio_masters" / sub).resolve()
+    if k == "sfx" and not (fn.startswith("sfx_") and fn.endswith(".wav")):
+        return 400, "application/json", b'{"ok":false,"error":"invalid_sfx_filename"}'
+    base = (MEDIA_DIR / "audio_masters").resolve() if k == "sfx" else (MEDIA_DIR / "audio_masters" / ("acted_vo" if k == "vo" else "foley")).resolve()
     target = (base / fn).resolve()
     try:
         target.relative_to(base)
@@ -1394,6 +1484,94 @@ def handle_audio_clip(kind: str, name: str) -> tuple[int, str, bytes]:
         return 404, "application/json", b'{"ok":false,"error":"clip_not_found"}'
     ctype = "audio/wav" if target.suffix.lower() == ".wav" else "audio/ogg"
     return 200, ctype, target.read_bytes()
+
+
+_GAS_LOCK = threading.Lock()
+_GAS_SESSIONS: dict[str, tuple[Any, float]] = {}
+
+
+def handle_core_abilities(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """GAS Combat Ability system (Item #9): list or activate cooldown/stamina abilities with synced VFX/foley."""
+    import cerecore_systems as ccs  # type: ignore[import-not-found]
+    wid = _safe_id(body.get("world_id"), "aethergate_frontier")
+    pid = _safe_id(body.get("player_id"), "local_hero")
+    action = str(body.get("action") or "list").strip().lower()
+    now_s = time.monotonic()
+    key = f"{wid}:{pid}"
+    with _GAS_LOCK:
+        if len(_GAS_SESSIONS) >= 256 and key not in _GAS_SESSIONS:
+            _GAS_SESSIONS.pop(next(iter(_GAS_SESSIONS)))
+        entry = _GAS_SESSIONS.get(key)
+        if entry is None:
+            gas = ccs.GameplayAbilitySystem()
+            last_t = now_s
+        else:
+            gas, last_t = entry
+            dt = max(0.0, now_s - last_t)
+            gas.stamina = min(100.0, gas.stamina + dt * 12.0)
+        _GAS_SESSIONS[key] = (gas, now_s)
+
+        if action == "activate":
+            ab_id = str(body.get("ability_id") or "Sable_RunicHammer").strip()
+            res = gas.activate(ab_id, now_s)
+            return (200 if res.get("ok") else 400), {
+                "schema": SCHEMA,
+                "world_id": wid,
+                "player_id": pid,
+                **res,
+            }
+
+        abilities_view = []
+        for ab in gas.abilities.values():
+            ready_at = gas.cooldown_ready_at.get(ab.ability_id, 0.0)
+            abilities_view.append({
+                "ability_id": ab.ability_id,
+                "stamina_cost": ab.stamina_cost,
+                "cooldown_s": ab.cooldown_s,
+                "remaining_cd_s": round(max(0.0, ready_at - now_s), 2),
+                "stagger_damage": ab.stagger_damage,
+                "vfx_cue": ab.vfx_cue,
+                "foley_cue": ab.foley_cue,
+            })
+        return 200, {
+            "schema": SCHEMA,
+            "ok": True,
+            "world_id": wid,
+            "player_id": pid,
+            "stamina": round(gas.stamina, 1),
+            "abilities": abilities_view,
+        }
+
+
+def handle_core_goap_schedule(query: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """GOAP NPC Daily Routine Scheduler (Item #9): living time-of-day & rain-shelter NPC schedules."""
+    import cerecore_systems as ccs  # type: ignore[import-not-found]
+    wid = _safe_id(query.get("world_id"), "aethergate_frontier")
+    try:
+        hour_24 = float(query.get("hour_24") if query.get("hour_24") not in (None, "") else 14.0)
+        energy = float(query.get("energy") if query.get("energy") not in (None, "") else 0.85)
+    except (TypeError, ValueError):
+        return 400, {"ok": False, "error": "invalid_goap_params"}
+    if not (math.isfinite(hour_24) and math.isfinite(energy)):
+        return 400, {"ok": False, "error": "non_finite_goap_params"}
+    energy = max(0.0, min(1.0, energy))
+    is_raining = _as_bool(query.get("is_raining", False))
+    active_plan = ccs.GoapNpcScheduler.plan_action(hour_24, is_raining, energy)
+    daily_slots = [
+        {"slot": "morning", "hour_24": 9.0, **ccs.GoapNpcScheduler.plan_action(9.0, False, 0.9)},
+        {"slot": "afternoon_rain", "hour_24": 14.0, **ccs.GoapNpcScheduler.plan_action(14.0, True, 0.8)},
+        {"slot": "dusk", "hour_24": 19.5, **ccs.GoapNpcScheduler.plan_action(19.5, False, 0.7)},
+        {"slot": "night", "hour_24": 1.0, **ccs.GoapNpcScheduler.plan_action(1.0, False, 0.4)},
+    ]
+    return 200, {
+        "schema": SCHEMA,
+        "ok": True,
+        "world_id": wid,
+        "hour_24": round(hour_24 % 24.0, 2),
+        "is_raining": is_raining,
+        "active_plan": active_plan,
+        "daily_slots": daily_slots,
+    }
 
 
 def _to_vec3(v: Any, default: tuple[float, float, float]) -> tuple[float, float, float]:

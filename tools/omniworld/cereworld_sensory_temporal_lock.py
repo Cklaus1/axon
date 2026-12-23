@@ -106,6 +106,7 @@ def _sobel_edge_corr(img_a: np.ndarray, img_b: np.ndarray) -> float:
 
 
 SENSORY_V5_CKPT = Path("/var/lib/axon-forge/models/cereomni_sensory_slots/sensory_v5_gbuffer_student_bf16.pt")
+SENSORY_V7_CKPT = Path('/var/lib/axon-forge/models/cereomni_sensory_slots/sensory_v7_photoreal_unet_bf16.pt')
 _RGB_SIGS: dict[str, tuple[tuple[int, int, int], ...]] = {
     "signage": ((250, 217, 31),),
     "hero": ((230, 64, 38), (245, 192, 162), (180, 128, 240)),
@@ -161,26 +162,36 @@ def _ensure_gpu_student() -> tuple["object | None", dict]:
 def _load_gpu_student_locked(_c: dict, key: str) -> tuple["object | None", dict]:
     try:
         import torch
-        from cereworld_sensory_v5_suite import FP8DistilledSensoryStudent
-        if not (torch.cuda.is_available() and SENSORY_V5_CKPT.is_file()):
+        if not torch.cuda.is_available():
             _c[key] = (None, {"gpu_accelerated": False, "checkpoint_loaded": False})
             return _c[key]
-        ckpt = torch.load(str(SENSORY_V5_CKPT), map_location="cpu", weights_only=True)
-        cfg = dict(ckpt.get("config") or {})
-        model = FP8DistilledSensoryStudent(
-            in_ch=int(cfg.get("in_ch", 11)), hidden_ch=int(cfg.get("hidden_ch", 64)),
-            n_blocks=int(cfg.get("n_blocks", 4)), cond_dim=int(cfg.get("cond_dim", 16)))
-        model.load_state_dict(ckpt["state_dict"])
-        model.to("cuda:0", torch.bfloat16).eval()
-        # Warm up full _gpu_student_forward (model + elementwise CUDA kernels) so frame 1 hits <16ms!
+        model = None; model_version = "v5_student"
+        if SENSORY_V7_CKPT.is_file():
+            try:
+                from cereworld_sensory_v7_trainer import SensoryV7PhotorealUNet
+                ckpt = torch.load(str(SENSORY_V7_CKPT), map_location="cpu", weights_only=True)
+                cfg = dict(ckpt.get("config") or {})
+                model = SensoryV7PhotorealUNet(in_ch=int(cfg.get("in_ch", 11)), base_ch=int(cfg.get("base_ch", 48)), cond_dim=int(cfg.get("cond_dim", 24)))
+                model.load_state_dict(ckpt["state_dict"])
+                model.to("cuda:0", torch.bfloat16).eval()
+                model_version = "v7_photoreal_unet"
+            except Exception:
+                model = None
+        if model is None and SENSORY_V5_CKPT.is_file():
+            from cereworld_sensory_v5_suite import FP8DistilledSensoryStudent
+            ckpt = torch.load(str(SENSORY_V5_CKPT), map_location="cpu", weights_only=True)
+            cfg = dict(ckpt.get("config") or {})
+            model = FP8DistilledSensoryStudent(in_ch=int(cfg.get("in_ch", 11)), hidden_ch=int(cfg.get("hidden_ch", 64)), n_blocks=int(cfg.get("n_blocks", 4)), cond_dim=int(cfg.get("cond_dim", 16)))
+            model.load_state_dict(ckpt["state_dict"])
+            model.to("cuda:0", torch.bfloat16).eval()
+            model_version = "v5_student"
+        if model is None:
+            _c[key] = (None, {"gpu_accelerated": False, "checkpoint_loaded": False})
+            return _c[key]
         _dummy_rgb = np.zeros((270, 480, 3), dtype=np.uint8)
         _dummy_rgba = np.zeros((270, 480, 4), dtype=np.uint8)
         for _s in ("day", "winter", "night"):
-            _gpu_student_forward(
-                model, _dummy_rgb, _dummy_rgba, _dummy_rgba, _dummy_rgba,
-                lens_id="photoreal_cinema", season=_s, exposure=0.0,
-                bloom_rolloff=0.35, mist_density=0.20, film_grain=0.08,
-            )
+            _gpu_student_forward(model, _dummy_rgb, _dummy_rgba, _dummy_rgba, _dummy_rgba, lens_id="photoreal_cinema", season=_s, exposure=0.0, bloom_rolloff=0.35, mist_density=0.20, film_grain=0.08, world_id="aethergate_frontier", model_version=model_version)
         torch.cuda.synchronize()
         v6_leak = 0.0
         try:
@@ -190,7 +201,7 @@ def _load_gpu_student_locked(_c: dict, key: str) -> tuple["object | None", dict]
             v6_leak = float(_m.get("albedo_leak_error", 0.0))
         except Exception:
             v6_leak = 0.0
-        _c[key] = (model, {"gpu_accelerated": True, "checkpoint_loaded": True, "v6_albedo_leak_error": v6_leak})
+        _c[key] = (model, {"gpu_accelerated": True, "checkpoint_loaded": True, "v6_albedo_leak_error": v6_leak, "model_version": model_version, "model_params": int(sum(p.numel() for p in model.parameters()))})
         return _c[key]
     except Exception:
         _c[key] = (None, {"gpu_accelerated": False, "checkpoint_loaded": False, "v6_albedo_leak_error": 0.0})
@@ -417,7 +428,7 @@ def _get_gpu_const(key: str, vals: tuple[float, ...]):
     return t
 
 
-def _gpu_student_forward(model, rgb_u8, depth_motion_rgba, material_id_rgba, normal_rgba, *, lens_id, season, exposure, bloom_rolloff, mist_density, film_grain):
+def _gpu_student_forward(model, rgb_u8, depth_motion_rgba, material_id_rgba, normal_rgba, *, lens_id, season, exposure, bloom_rolloff, mist_density, film_grain, world_id='aethergate_frontier', model_version='v5_student'):
     """Run BF16 Sensory v5 student + lens/season look-dev directly on Blackwell cuda:0 (<10ms); returns uint8 HxWx3 or None."""
     try:
         import torch
@@ -465,16 +476,19 @@ def _gpu_student_forward(model, rgb_u8, depth_motion_rgba, material_id_rgba, nor
             if lens_key not in LENS_GRADES:
                 lens_key = "photoreal_cinema"
             grade = LENS_GRADES[lens_key]
-            cond = torch.zeros((1, 16), device="cuda:0", dtype=torch.bfloat16)
-            cond[0, 0] = float({"photoreal_cinema": 0.0, "rain_neon_anamorphic": 1.0, "alpine_golden_hour": 2.0, "motorsport_clearcoat": 3.0}.get(lens_key, 0.0))
-            cond[0, 1] = float({"day": 0.0, "winter": 1.0, "night": 2.0}.get(season, 0.0))
-            cond[0, 2] = float(max(-1.0, min(1.0, exposure)))
-            cond[0, 3] = float(max(0.0, min(1.0, bloom_rolloff)))
-            cond[0, 4] = float(max(0.0, min(1.0, mist_density)))
-            cond[0, 5] = float(max(0.0, min(1.0, film_grain)))
-
+            if model_version == "v7_photoreal_unet":
+                from cereworld_sensory_v7_trainer import encode_v7_cond
+                cond = torch.from_numpy(encode_v7_cond(world_id, season, lens_id, exposure, bloom_rolloff, mist_density, film_grain)).to("cuda:0", dtype=torch.bfloat16)
+            else:
+                cond = torch.zeros((1, 16), device="cuda:0", dtype=torch.bfloat16)
+                cond[0, 0] = float({"photoreal_cinema": 0.0, "rain_neon_anamorphic": 1.0, "alpine_golden_hour": 2.0, "motorsport_clearcoat": 3.0}.get(lens_key, 0.0))
+                cond[0, 1] = float({"day": 0.0, "winter": 1.0, "night": 2.0}.get(season, 0.0))
+                cond[0, 2] = float(max(-1.0, min(1.0, exposure)))
+                cond[0, 3] = float(max(0.0, min(1.0, bloom_rolloff)))
+                cond[0, 4] = float(max(0.0, min(1.0, mist_density)))
+                cond[0, 5] = float(max(0.0, min(1.0, film_grain)))
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                out = model(gb, cond, steps=2)[0]
+                out = model(gb, cond)[0] if model_version == "v7_photoreal_unet" else model(gb, cond, steps=2)[0]
                 exp_scale = 2.0 ** (float(max(-1.0, min(1.0, exposure))) * 0.65)
                 gain = _get_gpu_const(f"lens:{lens_key}", tuple(grade["gain"])) * exp_scale
                 out = (out * gain).clamp(0.0, 2.0)
@@ -533,6 +547,7 @@ class DistilledSensoryFP8Runner:
         mist_density: float = 0.20,
         film_grain: float = 0.08,
         frame_seed: int = 0,
+        world_id: str = 'aethergate_frontier',
     ) -> tuple[np.ndarray, dict[str, Any]]:
         """Run <16ms G-buffer conditioned neural-style look-dev pass."""
         model, gpu_meta = _ensure_gpu_student()  # lazy load/warm before timing so steady-state latency is honest
@@ -545,11 +560,15 @@ class DistilledSensoryFP8Runner:
                 model, rgb_u8, depth_motion_rgba, material_id_rgba, normal_rgba,
                 lens_id=lens_id, season=_season_norm, exposure=exposure,
                 bloom_rolloff=bloom_rolloff, mist_density=mist_density, film_grain=film_grain,
+                world_id=world_id, model_version=gpu_meta.get("model_version", "v5_student"),
             )
             if gpu_out_u8 is not None and gpu_out_u8.shape == rgb_u8.shape:
                 elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
                 return gpu_out_u8, {
-                    "backend": "blackwell_cuda_bf16_sensory_v5_student",
+                    "backend": "blackwell_cuda_bf16_sensory_v7_photoreal_unet" if gpu_meta.get("model_version") == "v7_photoreal_unet" else "blackwell_cuda_bf16_sensory_v5_student",
+                    "model_version": gpu_meta.get("model_version", "v5_student"),
+                    "model_params": int(gpu_meta.get("model_params", 0)),
+                    "world_id": world_id,
                     "archevolve_slot": self.slot_info.get("slot", "sensory_gbuffer_dit"),
                     "precision": "bf16_2step",
                     "lens_id": (str(lens_id or "photoreal_cinema").strip().lower() if str(lens_id or "photoreal_cinema").strip().lower() in LENS_GRADES else "photoreal_cinema"),
@@ -632,6 +651,9 @@ class DistilledSensoryFP8Runner:
             "v6_albedo_leak_error": 0.0,
             "gpu_accelerated": False,
             "checkpoint_loaded": bool(gpu_meta.get("checkpoint_loaded", False)),
+            "model_version": gpu_meta.get("model_version", "v5_student"),
+            "model_params": int(gpu_meta.get("model_params", 0)),
+            "world_id": world_id,
             "look_dev": {
                 "exposure": round(exp_clamped, 3),
                 "bloom_rolloff": round(bloom_clamped, 3),
@@ -734,6 +756,7 @@ class AxonGfxStreamSessionManager:
         niagara_gpu: dict[str, Any] | None = None,
         shallow_water: dict[str, Any] | None = None,
         jpeg_quality: int = 84,
+        world_id: str | None = None,
     ) -> tuple[bytes, dict[str, Any]]:
         """Process a frame through FP8 Sensory + Material-ID Relight Lock + Temporal Reprojector and push binary JPEG."""
         with self._lock:
@@ -759,6 +782,7 @@ class AxonGfxStreamSessionManager:
             frame_seed=frame_num,
             normal_rgba=normal_rgba,
             season=str(season).strip().lower(),
+            world_id=world_id if world_id is not None else st["world_id"],
         )
         locked_rgb, lock_meta = apply_material_id_relight_lock(albedo_rgb, fp8_rgb, material_id_rgba)
         temp_rgb, temp_meta = self.reprojector.step(session_id, locked_rgb, depth_motion_rgba, material_id_rgba)

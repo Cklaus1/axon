@@ -361,83 +361,264 @@ pub fn load_glb_mesh(path: &std::path::Path) -> Result<(Vec<Vertex3D>, Vec<u32>)
         Ok(out)
     };
 
-    // Get first mesh
+    // Traverse ALL scene nodes/meshes with TRS transforms (fallback to all meshes if no nodes reference meshes).
     let meshes = doc.get("meshes").and_then(|v| v.as_arr()).ok_or("no meshes")?;
-    let mesh0 = meshes.first().ok_or("empty meshes")?;
-    let prims = mesh0.get("primitives").and_then(|v| v.as_arr()).ok_or("no primitives")?;
+    let nodes = doc.get("nodes").and_then(|v| v.as_arr()).cloned().unwrap_or_default();
+
+    #[derive(Clone, Copy)]
+    struct Mat4([[f32; 4]; 4]);
+    fn mat4_identity() -> Mat4 {
+        Mat4([
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+    }
+    fn mat4_mul(a: Mat4, b: Mat4) -> Mat4 {
+        let mut r = [[0.0f32; 4]; 4];
+        for col in 0..4 {
+            for row in 0..4 {
+                r[col][row] = a.0[0][row] * b.0[col][0]
+                    + a.0[1][row] * b.0[col][1]
+                    + a.0[2][row] * b.0[col][2]
+                    + a.0[3][row] * b.0[col][3];
+            }
+        }
+        Mat4(r)
+    }
+    fn node_local_mat(node: &JsonVal) -> Mat4 {
+        if let Some(m) = node.get("matrix").and_then(|v| v.as_arr()) {
+            if m.len() == 16 {
+                let mut cols = [[0.0f32; 4]; 4];
+                for c in 0..4 {
+                    for r in 0..4 {
+                        cols[c][r] = m[c * 4 + r].as_f64().unwrap_or(if c == r { 1.0 } else { 0.0 }) as f32;
+                    }
+                }
+                return Mat4(cols);
+            }
+        }
+        let t = node.get("translation").and_then(|v| v.as_arr()).map(|a| {
+            [
+                a.first().and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                a.get(2).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+            ]
+        }).unwrap_or([0.0, 0.0, 0.0]);
+        let s = node.get("scale").and_then(|v| v.as_arr()).map(|a| {
+            [
+                a.first().and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                a.get(1).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                a.get(2).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+            ]
+        }).unwrap_or([1.0, 1.0, 1.0]);
+        let q = node.get("rotation").and_then(|v| v.as_arr()).map(|a| {
+            [
+                a.first().and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                a.get(1).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                a.get(2).and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+                a.get(3).and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+            ]
+        }).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let (x, y, z, w) = (q[0], q[1], q[2], q[3]);
+        let (xx, yy, zz) = (x * x, y * y, z * z);
+        let (xy, xz, yz) = (x * y, x * z, y * z);
+        let (wx, wy, wz) = (w * x, w * y, w * z);
+        Mat4([
+            [(1.0 - 2.0 * (yy + zz)) * s[0], (2.0 * (xy + wz)) * s[0], (2.0 * (xz - wy)) * s[0], 0.0],
+            [(2.0 * (xy - wz)) * s[1], (1.0 - 2.0 * (xx + zz)) * s[1], (2.0 * (yz + wx)) * s[1], 0.0],
+            [(2.0 * (xz + wy)) * s[2], (2.0 * (yz - wx)) * s[2], (1.0 - 2.0 * (xx + yy)) * s[2], 0.0],
+            [t[0], t[1], t[2], 1.0],
+        ])
+    }
+    fn xform_pos(m: Mat4, p: [f32; 3]) -> [f32; 3] {
+        [
+            m.0[0][0] * p[0] + m.0[1][0] * p[1] + m.0[2][0] * p[2] + m.0[3][0],
+            m.0[0][1] * p[0] + m.0[1][1] * p[1] + m.0[2][1] * p[2] + m.0[3][1],
+            m.0[0][2] * p[0] + m.0[1][2] * p[1] + m.0[2][2] * p[2] + m.0[3][2],
+        ]
+    }
+    fn xform_nrm(m: Mat4, n: [f32; 3]) -> [f32; 3] {
+        let rx = m.0[0][0] * n[0] + m.0[1][0] * n[1] + m.0[2][0] * n[2];
+        let ry = m.0[0][1] * n[0] + m.0[1][1] * n[1] + m.0[2][1] * n[2];
+        let rz = m.0[0][2] * n[0] + m.0[1][2] * n[1] + m.0[2][2] * n[2];
+        let len = (rx * rx + ry * ry + rz * rz).sqrt().max(1e-6);
+        [rx / len, ry / len, rz / len]
+    }
+
+    // Collect (mesh_idx, world_mat) pairs from node graph
+    let mut mesh_instances: Vec<(usize, Mat4)> = Vec::new();
+    if !nodes.is_empty() {
+        let mut is_child = vec![false; nodes.len()];
+        for n in &nodes {
+            if let Some(ch) = n.get("children").and_then(|v| v.as_arr()) {
+                for c in ch {
+                    if let Some(ci) = c.as_f64() {
+                        let idx = ci as usize;
+                        if idx < is_child.len() {
+                            is_child[idx] = true;
+                        }
+                    }
+                }
+            }
+        }
+        let mut stack: Vec<(usize, Mat4)> = Vec::new();
+        for i in 0..nodes.len() {
+            if !is_child[i] {
+                stack.push((i, mat4_identity()));
+            }
+        }
+        let mut visited = 0usize;
+        while let Some((ni, parent_m)) = stack.pop() {
+            if ni >= nodes.len() || visited > 4096 {
+                continue;
+            }
+            visited += 1;
+            let node = &nodes[ni];
+            let world_m = mat4_mul(parent_m, node_local_mat(node));
+            if let Some(mi) = node.get("mesh").and_then(|v| v.as_f64()) {
+                let midx = mi as usize;
+                if midx < meshes.len() {
+                    mesh_instances.push((midx, world_m));
+                }
+            }
+            if let Some(ch) = node.get("children").and_then(|v| v.as_arr()) {
+                for c in ch {
+                    if let Some(ci) = c.as_f64() {
+                        stack.push((ci as usize, world_m));
+                    }
+                }
+            }
+        }
+    }
+    if mesh_instances.is_empty() {
+        for midx in 0..meshes.len() {
+            mesh_instances.push((midx, mat4_identity()));
+        }
+    }
 
     let mut all_verts: Vec<Vertex3D> = Vec::new();
     let mut all_idx: Vec<u32> = Vec::new();
 
-    for prim in prims {
-        let attrs = prim.get("attributes").ok_or("primitive has no attributes")?;
+    for (mesh_idx, world_m) in mesh_instances {
+        let mesh = &meshes[mesh_idx];
+        let prims = match mesh.get("primitives").and_then(|v| v.as_arr()) {
+            Some(p) => p,
+            None => continue,
+        };
+        for prim in prims {
+            let attrs = match prim.get("attributes") {
+                Some(a) => a,
+                None => continue,
+            };
 
-        // POSITION
-        let pos_acc = attrs.get("POSITION").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
-        let pos_data = read_acc_data(pos_acc)?;
+            let pos_acc = attrs.get("POSITION").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+            let pos_data = read_acc_data(pos_acc)?;
 
-        // NORMAL (optional)
-        let has_normal = attrs.get("NORMAL").is_some();
-        let nrm_acc = attrs.get("NORMAL").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
-        let nrm_data = if has_normal { read_acc_data(nrm_acc)? } else { vec![] };
+            let has_normal = attrs.get("NORMAL").is_some();
+            let nrm_acc = attrs.get("NORMAL").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+            let nrm_data = if has_normal { read_acc_data(nrm_acc)? } else { vec![] };
 
-        // TEXCOORD_1 (preferred UV2 lightmap coords, falling back to TEXCOORD_0)
-        let uv_acc_opt = attrs.get("TEXCOORD_1").or_else(|| attrs.get("TEXCOORD_0")).and_then(|v| v.as_f64());
-        let has_uv = uv_acc_opt.is_some();
-        let uv_data = if let Some(uv_acc) = uv_acc_opt { read_acc_data(uv_acc as usize)? } else { vec![] };
+            let uv_acc_opt = attrs.get("TEXCOORD_1").or_else(|| attrs.get("TEXCOORD_0")).and_then(|v| v.as_f64());
+            let has_uv = uv_acc_opt.is_some();
+            let uv_data = if let Some(uv_acc) = uv_acc_opt { read_acc_data(uv_acc as usize)? } else { vec![] };
 
-        // Material color
-        let base_color: [f32; 3] = prim.get("material")
-            .and_then(|m| m.as_f64())
-            .and_then(|idx| {
-                materials.get(idx as usize)
-                    .and_then(|mat| mat.get("pbrMetallicRoughness"))
-                    .and_then(|p| p.get("baseColorFactor"))
-                    .and_then(|f| f.as_arr())
-                    .and_then(|arr| {
-                        if arr.len() >= 3 {
-                            Some([
-                                arr[0].as_f64().unwrap_or(0.7) as f32,
-                                arr[1].as_f64().unwrap_or(0.7) as f32,
-                                arr[2].as_f64().unwrap_or(0.7) as f32,
-                            ])
-                        } else {
-                            None
-                        }
-                    })
-            })
-            .unwrap_or([0.7, 0.7, 0.7]);
+            let col_acc_opt = attrs.get("COLOR_0").and_then(|v| v.as_f64());
+            let col_stride = col_acc_opt
+                .and_then(|ci| accessors.get(ci as usize))
+                .and_then(|a| a.get("type"))
+                .and_then(|v| v.as_str())
+                .map(|t| if t == "VEC4" { 4usize } else { 3usize })
+                .unwrap_or(3);
+            let col_comp = col_acc_opt
+                .and_then(|ci| accessors.get(ci as usize))
+                .and_then(|a| a.get("componentType"))
+                .and_then(|v| v.as_f64())
+                .unwrap_or(5126.0) as u32;
+            let col_data = if let Some(ci) = col_acc_opt {
+                read_acc_data(ci as usize).unwrap_or_default()
+            } else {
+                vec![]
+            };
 
-        let vert_base = all_verts.len() as u32;
-        let nv = pos_data.len() / 3;
-        for i in 0..nv {
-            let px = pos_data[i * 3];
-            let py = pos_data[i * 3 + 1];
-            let pz = pos_data[i * 3 + 2];
-            let has_n = has_normal && (i * 3 + 2) < nrm_data.len();
-            let nx = if has_n { nrm_data[i * 3] } else { 0.0 };
-            let ny = if has_n { nrm_data[i * 3 + 1] } else { 1.0 };
-            let nz = if has_n { nrm_data[i * 3 + 2] } else { 0.0 };
-            let u = if has_uv && uv_data.len() > i * 2 { uv_data[i * 2] } else { 0.0 };
-            let v = if has_uv && uv_data.len() > i * 2 + 1 { uv_data[i * 2 + 1] } else { 0.0 };
-            all_verts.push(Vertex3D {
-                position: [px, py, pz],
-                normal: [nx, ny, nz],
-                color: base_color,
-                uv2: [u, v],
-            });
-        }
+            let mat_opt = prim
+                .get("material")
+                .and_then(|m| m.as_f64())
+                .and_then(|idx| materials.get(idx as usize));
 
-        // Indices
-        if let Some(id) = prim.get("indices") {
-            let idx_acc = id.as_f64().unwrap_or(0.0) as usize;
-            let idx_data = read_acc_data(idx_acc)?;
-            for &vi in &idx_data {
-                all_idx.push(vert_base + vi as u32);
+            let mut base_color: [f32; 3] = mat_opt
+                .and_then(|mat| mat.get("pbrMetallicRoughness"))
+                .and_then(|p| p.get("baseColorFactor"))
+                .and_then(|f| f.as_arr())
+                .and_then(|arr| {
+                    if arr.len() >= 3 {
+                        Some([
+                            arr[0].as_f64().unwrap_or(0.7) as f32,
+                            arr[1].as_f64().unwrap_or(0.7) as f32,
+                            arr[2].as_f64().unwrap_or(0.7) as f32,
+                        ])
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or([0.7, 0.7, 0.7]);
+
+            // Add emissive glow (headlights, neon signage, braziers)
+            if let Some(em) = mat_opt.and_then(|m| m.get("emissiveFactor")).and_then(|v| v.as_arr()) {
+                if em.len() >= 3 {
+                    for c in 0..3 {
+                        base_color[c] = (base_color[c] + (em[c].as_f64().unwrap_or(0.0) as f32) * 0.65).clamp(0.0, 1.0);
+                    }
+                }
             }
-        } else {
-            for i in 0..nv as u32 {
-                all_idx.push(vert_base + i);
+
+            let vert_base = all_verts.len() as u32;
+            let nv = pos_data.len() / 3;
+            let col_norm = match col_comp {
+                5121 => 255.0f32,
+                5123 => 65535.0f32,
+                _ => 1.0f32,
+            };
+            for i in 0..nv {
+                let p = xform_pos(world_m, [pos_data[i * 3], pos_data[i * 3 + 1], pos_data[i * 3 + 2]]);
+                let has_n = has_normal && (i * 3 + 2) < nrm_data.len();
+                let n = if has_n {
+                    xform_nrm(world_m, [nrm_data[i * 3], nrm_data[i * 3 + 1], nrm_data[i * 3 + 2]])
+                } else {
+                    [0.0, 1.0, 0.0]
+                };
+                let u = if has_uv && uv_data.len() > i * 2 { uv_data[i * 2] } else { 0.0 };
+                let v = if has_uv && uv_data.len() > i * 2 + 1 { uv_data[i * 2 + 1] } else { 0.0 };
+                let mut vc = base_color;
+                if col_data.len() >= (i + 1) * col_stride {
+                    let vr = (col_data[i * col_stride] / col_norm).clamp(0.0, 1.0);
+                    let vg = (col_data[i * col_stride + 1] / col_norm).clamp(0.0, 1.0);
+                    let vb = (col_data[i * col_stride + 2] / col_norm).clamp(0.0, 1.0);
+                    vc = [
+                        (vc[0] * (0.45 + 0.55 * vr)).clamp(0.0, 1.0),
+                        (vc[1] * (0.45 + 0.55 * vg)).clamp(0.0, 1.0),
+                        (vc[2] * (0.45 + 0.55 * vb)).clamp(0.0, 1.0),
+                    ];
+                }
+                all_verts.push(Vertex3D {
+                    position: p,
+                    normal: n,
+                    color: vc,
+                    uv2: [u, v],
+                });
+            }
+
+            if let Some(id) = prim.get("indices") {
+                let idx_acc = id.as_f64().unwrap_or(0.0) as usize;
+                let idx_data = read_acc_data(idx_acc)?;
+                for &vi in &idx_data {
+                    all_idx.push(vert_base + vi as u32);
+                }
+            } else {
+                for i in 0..nv as u32 {
+                    all_idx.push(vert_base + i);
+                }
             }
         }
     }
