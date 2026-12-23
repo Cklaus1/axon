@@ -124,7 +124,34 @@ def run_pr_formal_gate(
     if paths is None:
         paths = parse_diff_paths(diff_text or "")
     cls = classify_paths(paths)
+    # Stage-4 promoted-invariant lookup (fail-soft; never breaks unrelated PRs)
+    try:
+        if str(Path(__file__).resolve().parent) not in sys.path:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from axon_math_stage4_promoter import lookup_promoted_invariants_for_paths
+        s4 = lookup_promoted_invariants_for_paths(paths, repo_root=repo_root)
+    except Exception:
+        s4 = {"available": False, "matched_count": 0, "drifted_count": 0, "matched": [], "drifted": []}
     if not (cls["code"] or cls["tla"] or cls["alive2_o3d"]):
+        if s4.get("available") and (s4.get("matched_count", 0) > 0 or s4.get("drifted_count", 0) > 0):
+            return {
+                "schema": SCHEMA,
+                "ok": True,
+                "gates_triggered": ["stage4_promoted_invariants"],
+                "proved": 0,
+                "falsified": 0,
+                "wrong_acc": 0,
+                "wall_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                "paths": paths,
+                "details": {
+                    "stage4_promoted_invariants": {
+                        "matched_count": s4["matched_count"],
+                        "drifted_count": s4["drifted_count"],
+                        "matched_ids": s4["matched"][:10],
+                        "drifted_ids": s4["drifted"][:10],
+                    }
+                },
+            }
         return {
             "schema": SCHEMA,
             "ok": True,
@@ -207,6 +234,16 @@ def run_pr_formal_gate(
         if not r_o3d["ok"]:
             ok = False
         details["alive2_o3d"] = r_o3d
+
+    # 4. Stage-4 promoted-invariant drift reporting (fail-soft; never blocks unless falsified)
+    if s4.get("available") and (s4.get("matched_count", 0) > 0 or s4.get("drifted_count", 0) > 0):
+        triggered.append("stage4_promoted_invariants")
+        details["stage4_promoted_invariants"] = {
+            "matched_count": s4["matched_count"],
+            "drifted_count": s4["drifted_count"],
+            "matched_ids": s4["matched"][:10],
+            "drifted_ids": s4["drifted"][:10],
+        }
 
     return {
         "schema": SCHEMA,
