@@ -96,8 +96,8 @@ fn append_mesh(dst_v: &mut Vec<Vertex3D>, dst_i: &mut Vec<u32>, src_v: &[Vertex3
     dst_i.extend(src_i.iter().map(|&idx| idx + off));
 }
 
-const ATLAS_GRID: usize = 6;
-const ATLAS_TILE: usize = 512;
+const ATLAS_GRID: usize = 8;
+const ATLAS_TILE: usize = 256;
 const ATLAS_DIM: usize = ATLAS_GRID * ATLAS_TILE;
 
 struct PbrAtlasBuilder {
