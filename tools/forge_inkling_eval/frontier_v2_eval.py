@@ -857,7 +857,7 @@ def run_frontier_v2_eval(
     *,
     dataset_dir: Path = Path("/var/lib/axon-forge/eval_datasets"),
     max_per_bench: int = 10,
-    timeout_s: float = 120.0,
+    timeout_s: float = 240.0,
     aime_max_tokens: int = 32768,
     mock_fn: Callable[[list[dict[str, str]], str], str] | None = None,
 ) -> dict[str, Any]:
@@ -907,11 +907,14 @@ def run_frontier_v2_eval(
         return rec
 
     benchmarks: dict[str, Any] = {}
+    # Coding benchmarks (LiveCodeBench / BigCodeBench / SWE-bench) produce up to 4096 tokens;
+    # a low timeout would hard-kill them mid-answer and unfairly tank scores.
+    coding_timeout = max(timeout_s, 240.0)
 
     # 1. LiveCodeBench
     lcb_items: list[dict[str, Any]] = []
     for row in _load_jsonl(dataset_dir / "livecodebench.jsonl", max_per_bench):
-        r = _ask(_build_lcb_prompt(row), max_tokens=4096, call_timeout=timeout_s)
+        r = _ask(_build_lcb_prompt(row), max_tokens=4096, call_timeout=coding_timeout)
         ok, detail = grade_livecodebench(r["text"], row) if r["ok"] else (False, str(r.get("error", "http_err")))
         lcb_items.append(_item_record(str(row.get("question_id", "")), ok, detail, r, {"difficulty": row.get("difficulty", "")}))
     benchmarks["livecodebench"] = _summarize_bench("livecodebench", "LiveCodeBench (Algorithmic Coding)", lcb_items)
@@ -919,7 +922,7 @@ def run_frontier_v2_eval(
     # 2. BigCodeBench Hard
     bcb_items: list[dict[str, Any]] = []
     for row in _load_jsonl(dataset_dir / "bigcodebench_hard.jsonl", max_per_bench):
-        r = _ask(_build_bcb_prompt(row), max_tokens=4096, call_timeout=timeout_s)
+        r = _ask(_build_bcb_prompt(row), max_tokens=4096, call_timeout=coding_timeout)
         ok, detail = grade_bigcodebench(r["text"], row) if r["ok"] else (False, str(r.get("error", "http_err")))
         bcb_items.append(_item_record(str(row.get("task_id", "")), ok, detail, r))
     benchmarks["bigcodebench_hard"] = _summarize_bench("bigcodebench_hard", "BigCodeBench Hard (Library Eng)", bcb_items)
@@ -927,7 +930,7 @@ def run_frontier_v2_eval(
     # 3. SWE-bench Verified (Micro: Localization + Patch)
     swe_items: list[dict[str, Any]] = []
     for row in _load_jsonl(dataset_dir / "swebench_verified.jsonl", max_per_bench):
-        r = _ask(_build_swe_prompt(row), max_tokens=4096, call_timeout=timeout_s)
+        r = _ask(_build_swe_prompt(row), max_tokens=4096, call_timeout=coding_timeout)
         ok, detail = grade_swebench_micro(r["text"], row) if r["ok"] else (False, str(r.get("error", "http_err")))
         swe_items.append(_item_record(str(row.get("instance_id", "")), ok, detail, r, {"repo": row.get("repo", "")}))
     benchmarks["swebench_verified_micro"] = _summarize_bench(
@@ -1306,7 +1309,7 @@ def main() -> int:
     ap.add_argument("--dataset-dir", default="/var/lib/axon-forge/eval_datasets")
     ap.add_argument("--max-per-bench", type=int, default=10)
     ap.add_argument("--aime-max-tokens", type=int, default=32768)
-    ap.add_argument("--timeout-s", type=float, default=120.0)
+    ap.add_argument("--timeout-s", type=float, default=240.0)
     ap.add_argument("--write", action="store_true")
     ap.add_argument("--out-dir", default="/var/lib/axon-forge/telemetry")
     args = ap.parse_args()

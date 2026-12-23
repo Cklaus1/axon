@@ -1,0 +1,2 @@
+// Axon PIM — Zero-Coupling Native App CLI Entrypoint (axon.pim)
+fn main() -> i64 { 0 }

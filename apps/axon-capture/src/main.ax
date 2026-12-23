@@ -1,0 +1,4 @@
+// Axon Capture — Zero-Coupling Screenshot, GPU-0 VA-API Recorder & OCR/VLM CLI (axon.capture)
+fn main() -> i64 {
+    0
+}

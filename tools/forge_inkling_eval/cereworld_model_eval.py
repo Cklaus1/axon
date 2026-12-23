@@ -32,6 +32,7 @@ import tempfile
 import textwrap
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
@@ -227,10 +228,17 @@ def call_chat_endpoint(
         "temperature": float(temperature),
         "stream": False,
     }).encode("utf-8")
+    headers: dict[str, str] = {"Content-Type": "application/json", "X-Fusen-Eval": "1"}
+    # Local CereWorld gateway (127.0.0.1/localhost:18309) requires a bearer token when one isn't already set.
+    _host = urllib.parse.urlparse(url).hostname or ""
+    _is_local_gw = _host in ("127.0.0.1", "localhost") and ":18309" in url
+    if _is_local_gw and not any(k.lower() == "authorization" for k in headers):
+        _tok = os.environ.get("CERE_TOKEN_NATIVE_A") or "dev-a-token"
+        headers["Authorization"] = f"Bearer {_tok}"
     req = urllib.request.Request(
         url,
         data=payload,
-        headers={"Content-Type": "application/json", "X-Fusen-Eval": "1"},
+        headers=headers,
         method="POST",
     )
     try:
@@ -2303,7 +2311,7 @@ def main() -> int:
             args.model,
             dataset_dir=Path(args.dataset_dir),
             max_per_bench=args.max_per_bench,
-            timeout_s=args.timeout_s,
+            timeout_s=max(args.timeout_s, 240.0),
             aime_max_tokens=args.aime_max_tokens,
         )
         written = None

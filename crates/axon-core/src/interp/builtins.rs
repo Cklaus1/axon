@@ -4516,6 +4516,151 @@ impl<'p> Interp<'p> {
                     ok!(Value::Bool(false));
                 }
             }
+            "tensor_dot_f64" => {
+                want(2)?;
+                let a = match &args[0] {
+                    Value::Array(arr) => arr.vals(),
+                    other => {
+                        return panic(format!(
+                            "tensor_dot_f64: arg 0 must be array, got {}",
+                            other.type_name()
+                        ))
+                    }
+                };
+                let b = match &args[1] {
+                    Value::Array(arr) => arr.vals(),
+                    other => {
+                        return panic(format!(
+                            "tensor_dot_f64: arg 1 must be array, got {}",
+                            other.type_name()
+                        ))
+                    }
+                };
+                if a.len() != b.len() {
+                    return panic(format!(
+                        "tensor_dot_f64: length mismatch ({} != {})",
+                        a.len(),
+                        b.len()
+                    ));
+                }
+                let to_f64 = |v: &Value| -> Result<f64, Flow> {
+                    match v {
+                        Value::Float(f) => Ok(*f),
+                        Value::Int(i) => Ok(*i as f64),
+                        other => Err(Flow::Panic(
+                            format!(
+                                "tensor_dot_f64: element must be numeric, got {}",
+                                other.type_name()
+                            )
+                            .into(),
+                        )),
+                    }
+                };
+                let n = a.len();
+                let mut s0 = 0.0_f64;
+                let mut s1 = 0.0_f64;
+                let mut s2 = 0.0_f64;
+                let mut s3 = 0.0_f64;
+                let mut i = 0usize;
+                while i + 4 <= n {
+                    s0 += to_f64(&a[i])? * to_f64(&b[i])?;
+                    s1 += to_f64(&a[i + 1])? * to_f64(&b[i + 1])?;
+                    s2 += to_f64(&a[i + 2])? * to_f64(&b[i + 2])?;
+                    s3 += to_f64(&a[i + 3])? * to_f64(&b[i + 3])?;
+                    i += 4;
+                }
+                let mut sum = (s0 + s1) + (s2 + s3);
+                while i < n {
+                    sum += to_f64(&a[i])? * to_f64(&b[i])?;
+                    i += 1;
+                }
+                ok!(Value::Float(sum));
+            }
+            "os_axond_rpc" => {
+                want(3)?;
+                let sock_path = as_str(&args[0])?;
+                let method = as_str(&args[1])?;
+                let params_raw = as_str(&args[2])?.trim();
+                let params_raw = if params_raw.is_empty() { "{}" } else { params_raw };
+                let escape_json = |s: &str| -> String {
+                    let mut out = String::with_capacity(s.len());
+                    for c in s.chars() {
+                        match c {
+                            '"' => out.push_str("\\\""),
+                            '\\' => out.push_str("\\\\"),
+                            '\n' => out.push_str("\\n"),
+                            '\r' => out.push_str("\\r"),
+                            '\t' => out.push_str("\\t"),
+                            c if (c as u32) < 0x20 => {
+                                out.push_str(&format!("\\u{:04x}", c as u32));
+                            }
+                            c => out.push(c),
+                        }
+                    }
+                    out
+                };
+                if !(params_raw.starts_with('{') && params_raw.ends_with('}')) {
+                    ok!(Value::Str(Rc::new(String::from(
+                        "{\"ok\":false,\"error\":\"params_json must be a JSON object\"}"
+                    ))));
+                } else {
+                    #[cfg(unix)]
+                    {
+                        use std::io::{Read, Write};
+                        use std::os::unix::net::UnixStream;
+                        use std::time::Duration;
+                        const MAX_RPC_FRAME: usize = 4 * 1024 * 1024;
+                        let payload = format!(
+                            "{{\"schema\":\"axon.os.rpc/1\",\"id\":1,\"method\":\"{}\",\"params\":{}}}",
+                            escape_json(method),
+                            params_raw
+                        );
+                        let res: Result<String, String> = (|| {
+                            let mut stream = UnixStream::connect(sock_path)
+                                .map_err(|e| format!("connect failed: {e}"))?;
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                            let bytes = payload.as_bytes();
+                            let len_u32: u32 = bytes
+                                .len()
+                                .try_into()
+                                .map_err(|_| String::from("request too large"))?;
+                            stream
+                                .write_all(&len_u32.to_be_bytes())
+                                .and_then(|_| stream.write_all(bytes))
+                                .map_err(|e| format!("write failed: {e}"))?;
+                            let mut len_buf = [0u8; 4];
+                            stream
+                                .read_exact(&mut len_buf)
+                                .map_err(|e| format!("read header failed: {e}"))?;
+                            let rlen = u32::from_be_bytes(len_buf) as usize;
+                            if rlen > MAX_RPC_FRAME {
+                                return Err(format!("response frame {rlen} exceeds cap"));
+                            }
+                            let mut buf = vec![0u8; rlen];
+                            stream
+                                .read_exact(&mut buf)
+                                .map_err(|e| format!("read body failed: {e}"))?;
+                            String::from_utf8(buf)
+                                .map_err(|e| format!("invalid utf-8 response: {e}"))
+                        })();
+                        match res {
+                            Ok(s) => ok!(Value::Str(Rc::new(s))),
+                            Err(e) => ok!(Value::Str(Rc::new(format!(
+                                "{{\"ok\":false,\"error\":\"{}\"}}",
+                                escape_json(&e)
+                            )))),
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = (sock_path, method, params_raw, escape_json);
+                        ok!(Value::Str(Rc::new(String::from(
+                            "{\"ok\":false,\"error\":\"os_axond_rpc requires unix\"}"
+                        ))));
+                    }
+                }
+            }
             "uncertain_confidence" => {
                 // Compile-time confidence hint; no runtime effect.
                 ok!(Value::Unit);
@@ -6987,6 +7132,9 @@ fn std_normal_sample(rng: &dyn Fn() -> Result<u64, Flow>) -> Result<f64, Flow> {
 /// Gamma(k) sample via Marsaglia-Tsang "squeeze" method.
 /// Works for any k > 0 (uses k < 1 reduction: Gamma(k) = Gamma(k+1) * U^(1/k)).
 fn gamma_sample(k: f64, rng: &dyn Fn() -> Result<u64, Flow>) -> Result<f64, Flow> {
+    if !k.is_finite() || k <= 0.0 {
+        return Err(Flow::Panic(format!("gamma_sample: shape k must be > 0 and finite (got {k})").into()));
+    }
     if k < 1.0 {
         let u = ((rng()? >> 11) as f64 / 9_007_199_254_740_992.0).max(1e-300);
         return Ok(gamma_sample(k + 1.0, rng)? * u.powf(1.0 / k));

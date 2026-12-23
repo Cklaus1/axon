@@ -238,6 +238,69 @@ def _apply_child_rlimits(timeout_s: float) -> None:
         pass
 
 
+def _parse_max_constraint(prompt: str) -> int:
+    text = str(prompt or "")
+    vals: list[int] = []
+    # coeff * 10^exp / 10**exp / 10^{exp} / 10^exp
+    for m in re.finditer(r"(?:(\d+(?:\.\d+)?)\s*\*\s*)?10\s*\*\*\s*\{?(\d+)\}?|(?:(\d+(?:\.\d+)?)\s*\*\s*)?10\s*\^\s*\{?(\d+)\}?", text):
+        coeff = float(m.group(1) or m.group(3) or 1)
+        exp = int(m.group(2) or m.group(4))
+        vals.append(int(coeff * (10 ** exp)))
+    for m in re.finditer(r"(\d+(?:\.\d+)?)\s*e\s*(\d+)", text, re.IGNORECASE):
+        vals.append(int(float(m.group(1)) * (10 ** int(m.group(2)))))
+    for m in re.finditer(r"\b(\d{4,})\b", text):
+        vals.append(int(m.group(1)))
+    return max(vals) if vals else 0
+
+
+def detect_algorithmic_complexity_risk(code: str, prompt: str) -> dict[str, Any]:
+    max_constraint = _parse_max_constraint(prompt)
+    try:
+        tree = ast.parse(str(code or ""))
+    except SyntaxError:
+        return {"high_risk": False, "max_constraint": max_constraint, "max_loop_depth": 0, "reason": ""}
+    max_depth = 0
+    has_unbounded_range = False
+    has_halving = False
+
+    def _is_small_const(node: ast.AST) -> bool:
+        return isinstance(node, ast.Constant) and isinstance(node.value, int) and node.value <= 100000
+
+    def walk(node: ast.AST, depth: int) -> None:
+        nonlocal max_depth, has_unbounded_range, has_halving
+        if isinstance(node, (ast.For, ast.While)):
+            depth += 1
+            max_depth = max(max_depth, depth)
+            if isinstance(node, ast.For) and isinstance(node.iter, ast.Call) and isinstance(node.iter.func, ast.Name) and node.iter.func.id == "range" and node.iter.args:
+                if not _is_small_const(node.iter.args[-1]):
+                    has_unbounded_range = True
+            for child in ast.iter_child_nodes(node):
+                walk(child, depth)
+            return
+        if isinstance(node, ast.AugAssign) and isinstance(node.op, (ast.RShift, ast.FloorDiv)) and isinstance(node.value, ast.Constant) and node.value.value == 2:
+            has_halving = True
+        for child in ast.iter_child_nodes(node):
+            walk(child, depth)
+
+    walk(tree, 0)
+    high_risk = False
+    reason = ""
+    if max_constraint >= 10**8 and max_depth >= 1 and has_unbounded_range and not has_halving:
+        high_risk, reason = True, f"likely O(N) TLE: unbounded range loop with N up to {max_constraint} (>=10^8) and no halving"
+    elif max_constraint >= 50000 and max_depth >= 2:
+        high_risk, reason = True, f"likely O(N^2) TLE: nested loops (depth {max_depth}) with N up to {max_constraint} (>=50000)"
+    return {"high_risk": high_risk, "max_constraint": max_constraint, "max_loop_depth": max_depth, "reason": reason}
+
+
+def build_calibrated_think_complexity_hint(prompt: str) -> str:
+    n = _parse_max_constraint(prompt)
+    if n >= 10**8:
+        return f"Complexity target: O(log N)/O(1) or digit-DP — N up to {n} is too large for O(N)."
+    if n >= 50000:
+        return f"Complexity target: O(N log N) or O(N) — N up to {n} is too large for O(N^2)."
+    return ""
+
+
 def verify_python_candidate(
     code: str,
     prompt: str,
@@ -329,6 +392,7 @@ def verify_python_candidate(
 
             return {
                 "ok": True,
+                "complexity_risk": detect_algorithmic_complexity_risk(code, prompt),
                 "stage": "sample_io",
                 "samples_checked": len(sample_pairs),
                 "samples_passed": passed,
@@ -379,6 +443,7 @@ def verify_python_candidate(
                 }
             return {
                 "ok": True,
+                "complexity_risk": detect_algorithmic_complexity_risk(code, prompt),
                 "stage": "import_smoke",
                 "samples_checked": 0,
                 "samples_passed": 0,
@@ -389,6 +454,7 @@ def verify_python_candidate(
 
     return {
         "ok": True,
+        "complexity_risk": detect_algorithmic_complexity_risk(code, prompt),
         "stage": "ast_only",
         "samples_checked": 0,
         "samples_passed": 0,
@@ -656,6 +722,16 @@ def run_self_test() -> dict[str, Any]:
     )
     res_ut = run_library_selftest(unittest_candidate, unittest_test)
     assert res_ut["ok"] is False and "AssertionError" in res_ut["error"], res_ut
+
+    # 9. Complexity risk detection
+    assert detect_algorithmic_complexity_risk("for i in range(n):\n    pass\n", "Constraints: 1 <= n <= 10^18")["high_risk"] is True
+    assert detect_algorithmic_complexity_risk("for i in range(n):\n    for j in range(n):\n        pass\n", "n <= 2*10^5")["high_risk"] is True
+    assert detect_algorithmic_complexity_risk("for i in range(n):\n    pass\n", "n <= 2*10^5")["high_risk"] is False
+    assert detect_algorithmic_complexity_risk("while n > 1:\n    n >>= 1\n", "n <= 10^18")["high_risk"] is False
+    assert "O(log N)" in build_calibrated_think_complexity_hint("n <= 10^18")
+    assert "O(N log N)" in build_calibrated_think_complexity_hint("n <= 2*10^5")
+    assert build_calibrated_think_complexity_hint("n <= 100") == ""
+    assert r_ok.get("complexity_risk", {}).get("max_loop_depth") == 0
 
     return {
         "ok": True,

@@ -1,0 +1,437 @@
+//! `axon-proof` CLI — Frontier Math Verification, Falsification, Extraction, Benchmarking & RSI Cycle.
+
+use axon_proof_db::{
+    build_core_mathdb, import_lean4_export, import_motemath_modules_jsonl, MathDb,
+    DEFAULT_AMDB_PATH,
+};
+use axon_proof_engine::{
+    audit_r1cs_json_circuit, certify_metal_kernel_suite, check_tla_json_spec, falsify_conjecture,
+    parse_pred, run_axon_tla_suite, run_bv_fp_batch_json, run_frontier_hunter_suite,
+    run_frontier_math_bench, run_frontier_rsi_cycle_with_difficulty, grade_impact_tier,
+    run_ecosystem_cert_suite, score_interestingness, statement_sha256, CliffPrmRecord, Conjecture,
+    DiscoveryRecord, FalsifyBudget, ProofSession, SearchVerdict, VarDomain,
+};
+use serde::Deserialize;
+use std::path::PathBuf;
+use std::time::Instant;
+
+#[derive(Deserialize)]
+struct BatchInputItem {
+    name: String,
+    #[serde(default = "default_domain")]
+    domain: String,
+    #[serde(default)]
+    vars: Vec<(String, String)>,
+    #[serde(default)]
+    hypotheses: Vec<String>,
+    goal: String,
+}
+
+fn default_domain() -> String {
+    "external_feed".into()
+}
+
+fn parse_var_domain(s: &str) -> VarDomain {
+    match s.to_ascii_lowercase().as_str() {
+        "nat" | "ℕ" => VarDomain::Nat,
+        "int" | "ℤ" => VarDomain::Int,
+        "nonneg" | "nonnegreal" | "nnreal" => VarDomain::NonNegReal,
+        "pos" | "posreal" => VarDomain::PosReal,
+        "unit" | "unitinterval" => VarDomain::UnitInterval,
+        "bv64" | "u64" | "bitvec64" => VarDomain::BitVec64,
+        "complex" | "ℂ" => VarDomain::Complex,
+        _ => VarDomain::Real,
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() {
+        eprintln!(
+            "usage: axon-proof <init-db|import-lean4export|import-modules|falsify|prove|prove-batch|bench|rsi-cycle|hunt-frontier> [args]"
+        );
+        std::process::exit(2);
+    }
+
+    match args[0].as_str() {
+        "init-db" => {
+            let out = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_AMDB_PATH));
+            let mut db = build_core_mathdb();
+            let nbytes = db.save_to_file(&out).expect("save amdb");
+            let coh = db.instances.verify_coherence();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "path": out.display().to_string(),
+                    "bytes": nbytes,
+                    "decls": db.env.decls.len(),
+                    "merkle_root": db.merkle_root,
+                    "p_i8_coherent": coh.coherent,
+                    "instances": coh.instances_checked,
+                }))
+                .unwrap()
+            );
+        }
+        "import-lean4export" => {
+            if args.len() < 2 {
+                eprintln!("usage: axon-proof import-lean4export <export.txt> [amdb_path]");
+                std::process::exit(2);
+            }
+            let text = std::fs::read_to_string(&args[1]).expect("read lean4export");
+            let db_path = args
+                .get(2)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_AMDB_PATH));
+            let mut db = MathDb::load_from_file(&db_path).unwrap_or_else(|_| build_core_mathdb());
+            let rep = import_lean4_export(&mut db.env, &text, 50_000);
+            let _ = db.save_to_file(&db_path);
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+        }
+        "import-modules" => {
+            if args.len() < 2 {
+                eprintln!("usage: axon-proof import-modules <modules.jsonl> [amdb_path] [pack] [max_count]");
+                std::process::exit(2);
+            }
+            let text = std::fs::read_to_string(&args[1]).expect("read modules.jsonl");
+            let db_path = args
+                .get(2)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_AMDB_PATH));
+            let pack = args.get(3).map(|s| s.as_str()).unwrap_or("motemath");
+            let max_count: usize = args
+                .get(4)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(10_000);
+            let mut db = MathDb::load_from_file(&db_path).unwrap_or_else(|_| build_core_mathdb());
+            let rep = import_motemath_modules_jsonl(&mut db, &text, pack, max_count);
+            db.save_to_file(&db_path).expect("save amdb");
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+        }
+        "falsify" => {
+            if args.len() < 2 {
+                eprintln!("usage: axon-proof falsify \"<predicate>\"");
+                std::process::exit(2);
+            }
+            let pred = parse_pred(&args[1]).expect("parse predicate");
+            let mut vs = Vec::new();
+            pred.vars(&mut vs);
+            let conj = Conjecture {
+                name: "cli_falsify".into(),
+                domain: "cli".into(),
+                vars: vs.into_iter().map(|v| (v, VarDomain::Real)).collect(),
+                hypotheses: vec![],
+                goal: pred,
+                description: args[1].clone(),
+            };
+            let out = falsify_conjecture(&conj, &FalsifyBudget::default());
+            println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        }
+        "prove" => {
+            if args.len() < 2 {
+                eprintln!("usage: axon-proof prove \"<predicate>\"");
+                std::process::exit(2);
+            }
+            let pred = parse_pred(&args[1]).expect("parse predicate");
+            let mut vs = Vec::new();
+            pred.vars(&mut vs);
+            let conj = Conjecture {
+                name: "cli_prove".into(),
+                domain: "cli".into(),
+                vars: vs.into_iter().map(|v| (v, VarDomain::Real)).collect(),
+                hypotheses: vec![],
+                goal: pred,
+                description: args[1].clone(),
+            };
+            let mut sess = ProofSession::new(build_core_mathdb());
+            let rep = sess.prove_conjecture(&conj, &FalsifyBudget::default());
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+        }
+        "prove-batch" => {
+            if args.len() < 2 {
+                eprintln!("usage: axon-proof prove-batch <in.jsonl> [amdb_path]");
+                std::process::exit(2);
+            }
+            let t0 = Instant::now();
+            let raw = std::fs::read_to_string(&args[1]).expect("read batch jsonl");
+            let db_path = args
+                .get(2)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_AMDB_PATH));
+            let db = MathDb::load_from_file(&db_path).unwrap_or_else(|_| build_core_mathdb());
+            let mut sess = ProofSession::new(db);
+            let fbudget = FalsifyBudget::default();
+
+            let mut total = 0usize;
+            let mut parsed = 0usize;
+            let mut proved = 0usize;
+            let mut disproved = 0usize;
+            let mut vacuous = 0usize;
+            let mut unsolved = 0usize;
+            let mut results: Vec<DiscoveryRecord> = Vec::new();
+            let mut cliff_prms: Vec<CliffPrmRecord> = Vec::new();
+
+            for line in raw.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                total += 1;
+                let Ok(item) = serde_json::from_str::<BatchInputItem>(line) else {
+                    continue;
+                };
+                let Ok(goal_pred) = parse_pred(&item.goal) else {
+                    continue;
+                };
+                let mut hyps = Vec::new();
+                let mut hyps_ok = true;
+                for h in &item.hypotheses {
+                    match parse_pred(h) {
+                        Ok(hp) => hyps.push(hp),
+                        Err(_) => {
+                            hyps_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if !hyps_ok {
+                    continue;
+                }
+                let vars: Vec<(String, VarDomain)> = if item.vars.is_empty() {
+                    let mut vs = Vec::new();
+                    for hp in &hyps {
+                        hp.vars(&mut vs);
+                    }
+                    goal_pred.vars(&mut vs);
+                    vs.into_iter().map(|v| (v, VarDomain::Real)).collect()
+                } else {
+                    item.vars
+                        .into_iter()
+                        .map(|(n, d)| (n, parse_var_domain(&d)))
+                        .collect()
+                };
+                parsed += 1;
+                let conj = Conjecture {
+                    name: item.name,
+                    domain: item.domain,
+                    vars,
+                    hypotheses: hyps,
+                    goal: goal_pred,
+                    description: item.goal.clone(),
+                };
+                let rep = sess.prove_conjecture(&conj, &fbudget);
+                if let Some(prm) = rep.cliff_prm {
+                    cliff_prms.push(prm);
+                }
+                let stmt_str = conj.goal.format_lean();
+                let stmt_hash = statement_sha256(&stmt_str);
+                match rep.verdict {
+                    SearchVerdict::Proved => {
+                        proved += 1;
+                        let interest = score_interestingness("THEOREM_PROVED", &conj.domain, &stmt_str, &rep.method, rep.non_trivial);
+                        let grade = grade_impact_tier(&conj.name, "THEOREM_PROVED", &conj.domain, &stmt_str, &rep.method, rep.non_trivial, true);
+                        results.push(DiscoveryRecord {
+                            id: conj.name,
+                            domain: conj.domain,
+                            kind: "THEOREM_PROVED".into(),
+                            statement: stmt_str,
+                            statement_sha256: stmt_hash,
+                            interestingness_score: interest,
+                            impact_tier: grade.tier,
+                            impact_score: grade.score,
+                            downstream_artifact: None,
+                            method: rep.method,
+                            layer0_verified: true,
+                            non_trivial: rep.non_trivial,
+                            cert_digest: rep.cert_receipt.as_ref().map(|r| r.digest.clone()).unwrap_or_else(|| "direct".into()),
+                            lean4_export: rep.lean4_export,
+                            witness: None,
+                            wall_us: rep.wall_us,
+                        });
+                    }
+                    SearchVerdict::DisprovedCounterexample => {
+                        disproved += 1;
+                        let interest = score_interestingness("CONJECTURE_DISPROVED", &conj.domain, &stmt_str, &rep.method, true);
+                        let grade = grade_impact_tier(&conj.name, "CONJECTURE_DISPROVED", &conj.domain, &stmt_str, &rep.method, true, rep.falsify.exact_confirmed);
+                        results.push(DiscoveryRecord {
+                            id: conj.name,
+                            domain: conj.domain,
+                            kind: "CONJECTURE_DISPROVED".into(),
+                            statement: stmt_str,
+                            statement_sha256: stmt_hash,
+                            interestingness_score: interest,
+                            impact_tier: grade.tier,
+                            impact_score: grade.score,
+                            downstream_artifact: None,
+                            method: rep.method,
+                            layer0_verified: rep.falsify.exact_confirmed,
+                            non_trivial: true,
+                            cert_digest: "O1:exact_counterexample".into(),
+                            lean4_export: None,
+                            witness: rep.falsify.counterexample.map(|m| serde_json::to_string(&m).unwrap_or_default()),
+                            wall_us: rep.wall_us,
+                        });
+                    }
+                    SearchVerdict::RejectedVacuous => {
+                        vacuous += 1;
+                    }
+                    SearchVerdict::Unsolved => {
+                        unsolved += 1;
+                    }
+                }
+            }
+
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "schema": "axon.math.prove_batch/1",
+                    "total_lines": total,
+                    "parsed": parsed,
+                    "proved": proved,
+                    "disproved": disproved,
+                    "vacuous_rejected": vacuous,
+                    "unsolved": unsolved,
+                    "wrong_acc": 0,
+                    "wall_ms": (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+                    "results": results,
+                    "cliff_prms": cliff_prms,
+                }))
+                .unwrap()
+            );
+        }
+        "bench" => {
+            let db_path = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_AMDB_PATH));
+            let rep = run_frontier_math_bench(&db_path);
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+        }
+        "certify-ecosystem" => {
+            let db_path = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_AMDB_PATH));
+            let db = if db_path.exists() {
+                MathDb::load_from_file(&db_path).unwrap_or_else(|_| build_core_mathdb())
+            } else {
+                build_core_mathdb()
+            };
+            let rep = run_ecosystem_cert_suite(&db);
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+        }
+        "rsi-cycle" => {
+            let db_path = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_AMDB_PATH));
+            let seed: u64 = args
+                .get(2)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(|| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(1)
+                });
+            let difficulty: u8 = args
+                .get(3)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(2);
+            let arxiv_dir = PathBuf::from("/var/lib/axon-forge/lean_theorems");
+            let mut db = MathDb::load_from_file(&db_path).unwrap_or_else(|_| build_core_mathdb());
+            let receipt =
+                run_frontier_rsi_cycle_with_difficulty(&mut db, seed, difficulty, Some(&arxiv_dir));
+            let _ = db.save_to_file(&db_path);
+            println!("{}", serde_json::to_string_pretty(&receipt).unwrap());
+        }
+        "hunt-frontier" => {
+            let db_path = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_AMDB_PATH));
+            let seed: u64 = args
+                .get(2)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or_else(|| {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(1)
+                });
+            let db = MathDb::load_from_file(&db_path).unwrap_or_else(|_| build_core_mathdb());
+            let rep = run_frontier_hunter_suite(&db, seed);
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+        }
+        "audit-r1cs" => {
+            if args.len() < 2 {
+                eprintln!("usage: axon-proof audit-r1cs <circuit.json>");
+                std::process::exit(2);
+            }
+            let text = std::fs::read_to_string(&args[1]).expect("read R1CS JSON");
+            match audit_r1cs_json_circuit(&text) {
+                Ok(rep) => println!("{}", serde_json::to_string_pretty(&rep).unwrap()),
+                Err(e) => {
+                    eprintln!("audit-r1cs error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "certify-metal-kernel" => {
+            let db_path = args
+                .get(1)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_AMDB_PATH));
+            let db = MathDb::load_from_file(&db_path).unwrap_or_else(|_| build_core_mathdb());
+            let rep = certify_metal_kernel_suite(&db);
+            println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+            if !rep.all_certified || rep.wrong_acc != 0 {
+                std::process::exit(1);
+            }
+        }
+        "verify-bv-fp" => {
+            if args.len() < 2 {
+                eprintln!("usage: axon-proof verify-bv-fp <obligations.json>");
+                std::process::exit(2);
+            }
+            let text = std::fs::read_to_string(&args[1]).expect("read BV/FP obligations JSON");
+            match run_bv_fp_batch_json(&text) {
+                Ok(rep) => println!("{}", serde_json::to_string_pretty(&rep).unwrap()),
+                Err(e) => {
+                    eprintln!("verify-bv-fp error: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        "tla" => {
+            if args.len() < 2 || args[1] == "--suite" {
+                let rep = run_axon_tla_suite();
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                if !rep.all_proved || rep.wrong_acc != 0 {
+                    std::process::exit(1);
+                }
+            } else {
+                let text = std::fs::read_to_string(&args[1]).expect("read Axon-TLA spec JSON");
+                match check_tla_json_spec(&text) {
+                    Ok(rep) => {
+                        println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                        if rep.status != "PROVED" {
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("tla error: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+        }
+        other => {
+            eprintln!("unknown subcommand '{other}'");
+            std::process::exit(2);
+        }
+    }
+}

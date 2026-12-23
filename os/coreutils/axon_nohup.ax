@@ -1,0 +1,13 @@
+// os/coreutils/axon_nohup.ax — Zero-glibc verified Axon OS `nohup` (`nohup <abs_cmd> [args...]`).
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 2 {
+        sys_write_str(2, "usage: axon-nohup <abs_cmd> [args...]\n")
+        return 125
+    }
+    sys_ignore_sighup()
+    sys_execve_argv(argv, 1)
+    sys_write_str(2, "axon-nohup: execve failed\n")
+    127
+}

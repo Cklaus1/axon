@@ -1,0 +1,530 @@
+//! Hash-consed CIC Term Arena (`TermId = u32`) & Content-Addressed `DeclHash` (`P-I7`).
+//!
+//! Structural equality of any two terms in the arena is a single `u32` compare.
+
+use crate::bigint::BigNat;
+use crate::level::{LevelArena, LevelId, LevelNode};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeSet, HashMap};
+
+/// Content-addressed 32-byte declaration hash (SHA-256 of canonical DAG + deps).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize)]
+pub struct DeclHash(pub [u8; 32]);
+
+impl DeclHash {
+    pub fn from_name_and_bytes(tag: &str, data: &[u8]) -> Self {
+        let mut h = Sha256::new();
+        h.update(tag.as_bytes());
+        h.update([0u8]);
+        h.update(data);
+        let out = h.finalize();
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&out);
+        DeclHash(arr)
+    }
+
+    pub fn from_name(name: &str) -> Self {
+        Self::from_name_and_bytes("name", name.as_bytes())
+    }
+
+    pub fn to_hex(&self) -> String {
+        let mut s = String::with_capacity(64);
+        for b in self.0 {
+            s.push_str(&format!("{b:02x}"));
+        }
+        s
+    }
+}
+
+impl std::fmt::Debug for DeclHash {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "DeclHash({}..)", &self.to_hex()[..12])
+    }
+}
+
+/// Hash-consed term handle (`u32` index into `ExprArena`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+pub struct TermId(pub u32);
+
+/// Free variable identifier in a local typing context.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Serialize, Deserialize)]
+pub struct FVarId(pub u32);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+pub enum BinderInfo {
+    Default,
+    Implicit,
+    StrictImplicit,
+    InstImplicit,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
+pub enum ExprNode {
+    BVar(u32),
+    FVar(FVarId),
+    Sort(LevelId),
+    Const(String, Vec<LevelId>),
+    App(TermId, TermId),
+    Lam(String, TermId, TermId, BinderInfo),
+    Pi(String, TermId, TermId, BinderInfo),
+    Let(String, TermId, TermId, TermId),
+    LitNat(BigNat),
+    LitStr(String),
+    Proj(String, u16, TermId),
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ExprArena {
+    pub levels: LevelArena,
+    nodes: Vec<ExprNode>,
+    #[serde(skip)]
+    intern: HashMap<ExprNode, TermId>,
+}
+
+impl ExprArena {
+    pub fn new() -> Self {
+        Self {
+            levels: LevelArena::new(),
+            nodes: Vec::new(),
+            intern: HashMap::new(),
+        }
+    }
+
+    pub fn rebuild_intern(&mut self) {
+        self.levels.rebuild_intern();
+        self.intern.clear();
+        for (i, n) in self.nodes.iter().enumerate() {
+            self.intern.insert(n.clone(), TermId(i as u32));
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.nodes.is_empty()
+    }
+
+    pub fn get(&self, id: TermId) -> &ExprNode {
+        &self.nodes[id.0 as usize]
+    }
+
+    pub fn alloc(&mut self, node: ExprNode) -> TermId {
+        if let Some(&id) = self.intern.get(&node) {
+            return id;
+        }
+        let id = TermId(self.nodes.len() as u32);
+        self.nodes.push(node.clone());
+        self.intern.insert(node, id);
+        id
+    }
+
+    pub fn bvar(&mut self, idx: u32) -> TermId {
+        self.alloc(ExprNode::BVar(idx))
+    }
+    pub fn fvar(&mut self, id: FVarId) -> TermId {
+        self.alloc(ExprNode::FVar(id))
+    }
+    pub fn sort(&mut self, l: LevelId) -> TermId {
+        self.alloc(ExprNode::Sort(l))
+    }
+    pub fn prop(&mut self) -> TermId {
+        let z = self.levels.zero();
+        self.sort(z)
+    }
+    pub fn type0(&mut self) -> TermId {
+        let l = self.levels.from_offset(1);
+        self.sort(l)
+    }
+    pub fn cnst(&mut self, name: impl Into<String>, levels: Vec<LevelId>) -> TermId {
+        self.alloc(ExprNode::Const(name.into(), levels))
+    }
+    pub fn app(&mut self, f: TermId, a: TermId) -> TermId {
+        self.alloc(ExprNode::App(f, a))
+    }
+    pub fn app_n(&mut self, mut f: TermId, args: &[TermId]) -> TermId {
+        for &a in args {
+            f = self.app(f, a);
+        }
+        f
+    }
+    pub fn lam(&mut self, name: impl Into<String>, ty: TermId, body: TermId, bi: BinderInfo) -> TermId {
+        self.alloc(ExprNode::Lam(name.into(), ty, body, bi))
+    }
+    pub fn pi(&mut self, name: impl Into<String>, ty: TermId, body: TermId, bi: BinderInfo) -> TermId {
+        self.alloc(ExprNode::Pi(name.into(), ty, body, bi))
+    }
+    pub fn arrow(&mut self, dom: TermId, cod: TermId) -> TermId {
+        let lifted = self.lift(cod, 1, 0);
+        self.pi("_", dom, lifted, BinderInfo::Default)
+    }
+    pub fn let_expr(&mut self, name: impl Into<String>, ty: TermId, val: TermId, body: TermId) -> TermId {
+        self.alloc(ExprNode::Let(name.into(), ty, val, body))
+    }
+    pub fn lit_nat(&mut self, n: BigNat) -> TermId {
+        self.alloc(ExprNode::LitNat(n))
+    }
+    pub fn lit_u64(&mut self, n: u64) -> TermId {
+        self.lit_nat(BigNat::from_u64(n))
+    }
+    pub fn lit_str(&mut self, s: impl Into<String>) -> TermId {
+        self.alloc(ExprNode::LitStr(s.into()))
+    }
+    pub fn proj(&mut self, struct_name: impl Into<String>, field_idx: u16, target: TermId) -> TermId {
+        self.alloc(ExprNode::Proj(struct_name.into(), field_idx, target))
+    }
+
+    /// Unwrap nested `App` into `(head, args_in_order)`.
+    pub fn unfold_apps(&self, mut e: TermId) -> (TermId, Vec<TermId>) {
+        let mut args = Vec::new();
+        while let ExprNode::App(f, a) = self.get(e) {
+            args.push(*a);
+            e = *f;
+        }
+        args.reverse();
+        (e, args)
+    }
+
+    /// Shift free De Bruijn indices `>= cutoff` by `amount`.
+    pub fn lift(&mut self, e: TermId, amount: u32, cutoff: u32) -> TermId {
+        if amount == 0 {
+            return e;
+        }
+        match self.get(e).clone() {
+            ExprNode::BVar(i) => {
+                if i >= cutoff {
+                    self.bvar(i + amount)
+                } else {
+                    e
+                }
+            }
+            ExprNode::FVar(_) | ExprNode::Sort(_) | ExprNode::Const(_, _) | ExprNode::LitNat(_) | ExprNode::LitStr(_) => e,
+            ExprNode::App(f, a) => {
+                let nf = self.lift(f, amount, cutoff);
+                let na = self.lift(a, amount, cutoff);
+                self.app(nf, na)
+            }
+            ExprNode::Lam(n, ty, b, bi) => {
+                let nty = self.lift(ty, amount, cutoff);
+                let nb = self.lift(b, amount, cutoff + 1);
+                self.lam(n, nty, nb, bi)
+            }
+            ExprNode::Pi(n, ty, b, bi) => {
+                let nty = self.lift(ty, amount, cutoff);
+                let nb = self.lift(b, amount, cutoff + 1);
+                self.pi(n, nty, nb, bi)
+            }
+            ExprNode::Let(n, ty, v, b) => {
+                let nty = self.lift(ty, amount, cutoff);
+                let nv = self.lift(v, amount, cutoff);
+                let nb = self.lift(b, amount, cutoff + 1);
+                self.let_expr(n, nty, nv, nb)
+            }
+            ExprNode::Proj(s, idx, t) => {
+                let nt = self.lift(t, amount, cutoff);
+                self.proj(s, idx, nt)
+            }
+        }
+    }
+
+    /// Substitute `BVar(0)` with `arg` and decrement outer BVars by 1.
+    pub fn instantiate(&mut self, e: TermId, arg: TermId) -> TermId {
+        self.instantiate_at(e, arg, 0)
+    }
+
+    fn instantiate_at(&mut self, e: TermId, arg: TermId, depth: u32) -> TermId {
+        match self.get(e).clone() {
+            ExprNode::BVar(i) => {
+                if i == depth {
+                    self.lift(arg, depth, 0)
+                } else if i > depth {
+                    self.bvar(i - 1)
+                } else {
+                    e
+                }
+            }
+            ExprNode::FVar(_) | ExprNode::Sort(_) | ExprNode::Const(_, _) | ExprNode::LitNat(_) | ExprNode::LitStr(_) => e,
+            ExprNode::App(f, a) => {
+                let nf = self.instantiate_at(f, arg, depth);
+                let na = self.instantiate_at(a, arg, depth);
+                self.app(nf, na)
+            }
+            ExprNode::Lam(n, ty, b, bi) => {
+                let nty = self.instantiate_at(ty, arg, depth);
+                let nb = self.instantiate_at(b, arg, depth + 1);
+                self.lam(n, nty, nb, bi)
+            }
+            ExprNode::Pi(n, ty, b, bi) => {
+                let nty = self.instantiate_at(ty, arg, depth);
+                let nb = self.instantiate_at(b, arg, depth + 1);
+                self.pi(n, nty, nb, bi)
+            }
+            ExprNode::Let(n, ty, v, b) => {
+                let nty = self.instantiate_at(ty, arg, depth);
+                let nv = self.instantiate_at(v, arg, depth);
+                let nb = self.instantiate_at(b, arg, depth + 1);
+                self.let_expr(n, nty, nv, nb)
+            }
+            ExprNode::Proj(s, idx, t) => {
+                let nt = self.instantiate_at(t, arg, depth);
+                self.proj(s, idx, nt)
+            }
+        }
+    }
+
+    /// Replace `FVar(fv)` with `BVar(0)` (shifting existing BVars up by 1).
+    pub fn abstract_fvar(&mut self, e: TermId, fv: FVarId) -> TermId {
+        self.abstract_fvar_at(e, fv, 0)
+    }
+
+    fn abstract_fvar_at(&mut self, e: TermId, fv: FVarId, depth: u32) -> TermId {
+        match self.get(e).clone() {
+            ExprNode::FVar(id) if id == fv => self.bvar(depth),
+            ExprNode::BVar(i) if i >= depth => self.bvar(i + 1),
+            ExprNode::BVar(_) | ExprNode::FVar(_) | ExprNode::Sort(_) | ExprNode::Const(_, _) | ExprNode::LitNat(_) | ExprNode::LitStr(_) => e,
+            ExprNode::App(f, a) => {
+                let nf = self.abstract_fvar_at(f, fv, depth);
+                let na = self.abstract_fvar_at(a, fv, depth);
+                self.app(nf, na)
+            }
+            ExprNode::Lam(n, ty, b, bi) => {
+                let nty = self.abstract_fvar_at(ty, fv, depth);
+                let nb = self.abstract_fvar_at(b, fv, depth + 1);
+                self.lam(n, nty, nb, bi)
+            }
+            ExprNode::Pi(n, ty, b, bi) => {
+                let nty = self.abstract_fvar_at(ty, fv, depth);
+                let nb = self.abstract_fvar_at(b, fv, depth + 1);
+                self.pi(n, nty, nb, bi)
+            }
+            ExprNode::Let(n, ty, v, b) => {
+                let nty = self.abstract_fvar_at(ty, fv, depth);
+                let nv = self.abstract_fvar_at(v, fv, depth);
+                let nb = self.abstract_fvar_at(b, fv, depth + 1);
+                self.let_expr(n, nty, nv, nb)
+            }
+            ExprNode::Proj(s, idx, t) => {
+                let nt = self.abstract_fvar_at(t, fv, depth);
+                self.proj(s, idx, nt)
+            }
+        }
+    }
+
+    pub fn instantiate_levels(&mut self, e: TermId, params: &[String], args: &[LevelId]) -> TermId {
+        if params.is_empty() {
+            return e;
+        }
+        match self.get(e).clone() {
+            ExprNode::BVar(_) | ExprNode::FVar(_) | ExprNode::LitNat(_) | ExprNode::LitStr(_) => e,
+            ExprNode::Sort(l) => {
+                let nl = self.levels.instantiate(l, params, args);
+                self.sort(nl)
+            }
+            ExprNode::Const(n, ls) => {
+                let nls = ls
+                    .into_iter()
+                    .map(|l| self.levels.instantiate(l, params, args))
+                    .collect();
+                self.cnst(n, nls)
+            }
+            ExprNode::App(f, a) => {
+                let nf = self.instantiate_levels(f, params, args);
+                let na = self.instantiate_levels(a, params, args);
+                self.app(nf, na)
+            }
+            ExprNode::Lam(n, ty, b, bi) => {
+                let nty = self.instantiate_levels(ty, params, args);
+                let nb = self.instantiate_levels(b, params, args);
+                self.lam(n, nty, nb, bi)
+            }
+            ExprNode::Pi(n, ty, b, bi) => {
+                let nty = self.instantiate_levels(ty, params, args);
+                let nb = self.instantiate_levels(b, params, args);
+                self.pi(n, nty, nb, bi)
+            }
+            ExprNode::Let(n, ty, v, b) => {
+                let nty = self.instantiate_levels(ty, params, args);
+                let nv = self.instantiate_levels(v, params, args);
+                let nb = self.instantiate_levels(b, params, args);
+                self.let_expr(n, nty, nv, nb)
+            }
+            ExprNode::Proj(s, idx, t) => {
+                let nt = self.instantiate_levels(t, params, args);
+                self.proj(s, idx, nt)
+            }
+        }
+    }
+
+    /// Check if `Const(name, _)` occurs anywhere in `e`.
+    pub fn mentions_const(&self, e: TermId, name: &str) -> bool {
+        let mut stack = vec![e];
+        let mut seen = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            match self.get(cur) {
+                ExprNode::Const(n, _) if n == name => return true,
+                ExprNode::App(f, a) => {
+                    stack.push(*f);
+                    stack.push(*a);
+                }
+                ExprNode::Lam(_, ty, b, _) | ExprNode::Pi(_, ty, b, _) => {
+                    stack.push(*ty);
+                    stack.push(*b);
+                }
+                ExprNode::Let(_, ty, v, b) => {
+                    stack.push(*ty);
+                    stack.push(*v);
+                    stack.push(*b);
+                }
+                ExprNode::Proj(s, _, t) => {
+                    if s == name {
+                        return true;
+                    }
+                    stack.push(*t);
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Collect all directly referenced constant names in `e`.
+    pub fn used_constants(&self, e: TermId) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        let mut stack = vec![e];
+        let mut seen = BTreeSet::new();
+        while let Some(cur) = stack.pop() {
+            if !seen.insert(cur) {
+                continue;
+            }
+            match self.get(cur) {
+                ExprNode::Const(n, _) => {
+                    out.insert(n.clone());
+                }
+                ExprNode::App(f, a) => {
+                    stack.push(*f);
+                    stack.push(*a);
+                }
+                ExprNode::Lam(_, ty, b, _) | ExprNode::Pi(_, ty, b, _) => {
+                    stack.push(*ty);
+                    stack.push(*b);
+                }
+                ExprNode::Let(_, ty, v, b) => {
+                    stack.push(*ty);
+                    stack.push(*v);
+                    stack.push(*b);
+                }
+                ExprNode::Proj(s, _, t) => {
+                    out.insert(s.clone());
+                    stack.push(*t);
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Canonical SHA-256 content hash of a term (alpha-invariant: binder names erased).
+    pub fn content_hash(&self, e: TermId) -> DeclHash {
+        let mut h = Sha256::new();
+        self.hash_term(e, &mut h);
+        let out = h.finalize();
+        let mut arr = [0u8; 32];
+        arr.copy_from_slice(&out);
+        DeclHash(arr)
+    }
+
+    fn hash_level(&self, l: LevelId, h: &mut Sha256) {
+        match self.levels.get(l) {
+            LevelNode::Zero => h.update([0u8]),
+            LevelNode::Succ(inner) => {
+                h.update([1u8]);
+                self.hash_level(*inner, h);
+            }
+            LevelNode::Max(a, b) => {
+                h.update([2u8]);
+                self.hash_level(*a, h);
+                self.hash_level(*b, h);
+            }
+            LevelNode::IMax(a, b) => {
+                h.update([3u8]);
+                self.hash_level(*a, h);
+                self.hash_level(*b, h);
+            }
+            LevelNode::Param(p) => {
+                h.update([4u8]);
+                h.update((p.len() as u32).to_le_bytes());
+                h.update(p.as_bytes());
+            }
+        }
+    }
+
+    fn hash_term(&self, e: TermId, h: &mut Sha256) {
+        match self.get(e) {
+            ExprNode::BVar(i) => {
+                h.update([0u8]);
+                h.update(i.to_le_bytes());
+            }
+            ExprNode::FVar(fv) => {
+                h.update([1u8]);
+                h.update(fv.0.to_le_bytes());
+            }
+            ExprNode::Sort(l) => {
+                h.update([2u8]);
+                self.hash_level(*l, h);
+            }
+            ExprNode::Const(n, ls) => {
+                h.update([3u8]);
+                h.update((n.len() as u32).to_le_bytes());
+                h.update(n.as_bytes());
+                h.update((ls.len() as u32).to_le_bytes());
+                for &l in ls {
+                    self.hash_level(l, h);
+                }
+            }
+            ExprNode::App(f, a) => {
+                h.update([4u8]);
+                self.hash_term(*f, h);
+                self.hash_term(*a, h);
+            }
+            ExprNode::Lam(_, ty, b, _) => {
+                h.update([5u8]);
+                self.hash_term(*ty, h);
+                self.hash_term(*b, h);
+            }
+            ExprNode::Pi(_, ty, b, _) => {
+                h.update([6u8]);
+                self.hash_term(*ty, h);
+                self.hash_term(*b, h);
+            }
+            ExprNode::Let(_, ty, v, b) => {
+                h.update([7u8]);
+                self.hash_term(*ty, h);
+                self.hash_term(*v, h);
+                self.hash_term(*b, h);
+            }
+            ExprNode::LitNat(n) => {
+                h.update([8u8]);
+                let dec = n.to_decimal_string();
+                h.update((dec.len() as u32).to_le_bytes());
+                h.update(dec.as_bytes());
+            }
+            ExprNode::LitStr(s) => {
+                h.update([9u8]);
+                h.update((s.len() as u32).to_le_bytes());
+                h.update(s.as_bytes());
+            }
+            ExprNode::Proj(s, idx, t) => {
+                h.update([10u8]);
+                h.update((s.len() as u32).to_le_bytes());
+                h.update(s.as_bytes());
+                h.update(idx.to_le_bytes());
+                self.hash_term(*t, h);
+            }
+        }
+    }
+}

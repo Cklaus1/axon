@@ -1,0 +1,20 @@
+{
+  "schema": "axon.os.app_manifest/1",
+  "id": "axon.companion",
+  "version": "0.1.0",
+  "kind": "wasm_ui",
+  "entrypoint": "ui/index.html",
+  "provenance_on_hover": true,
+  "capabilities": [
+    "net.tailscale",
+    "ui.wayland",
+    "intent.emit",
+    "kv.local"
+  ],
+  "intents": [
+    "axon.companion.open",
+    "axon.companion.approve_diff",
+    "axon.companion.panic_kill",
+    "axon.companion.receive_tab"
+  ]
+}

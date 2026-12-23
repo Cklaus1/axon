@@ -1,0 +1,56 @@
+// os/coreutils/axon_whoami.ax — Zero-glibc verified Axon OS `whoami` via /etc/passwd.
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    let uid = sys_geteuid()
+    let buf = sys_mmap_anon(65536)
+    if buf <= 0 { return 1 }
+    sys_mem_set_u8(buf, 0, 47); sys_mem_set_u8(buf, 1, 101); sys_mem_set_u8(buf, 2, 116); sys_mem_set_u8(buf, 3, 99); sys_mem_set_u8(buf, 4, 47); sys_mem_set_u8(buf, 5, 112); sys_mem_set_u8(buf, 6, 97); sys_mem_set_u8(buf, 7, 115); sys_mem_set_u8(buf, 8, 115); sys_mem_set_u8(buf, 9, 119); sys_mem_set_u8(buf, 10, 100); sys_mem_set_u8(buf, 11, 0)
+    let fd = sys_open_cstr(buf, 0, 0)
+    sys_munmap(buf, 65536)
+    if fd < 0 { sys_write_i64(uid); return 0 }
+    let data = sys_mmap_anon(65536)
+    if data <= 0 { sys_close(fd); sys_write_i64(uid); return 0 }
+    let n = sys_read_buf(fd, data, 65535)
+    sys_close(fd)
+    if n <= 0 { sys_munmap(data, 65536); sys_write_i64(uid); return 0 }
+    let mut i = 0
+    while i < n {
+        let line_start = i
+        while i < n && sys_mem_get_u8(data, i) != 10 { i += 1 }
+        let line_end = i
+        if i < n { i += 1 }
+        let mut colon1 = line_start
+        while colon1 < line_end && sys_mem_get_u8(data, colon1) != 58 { colon1 += 1 }
+        if colon1 < line_end {
+            let mut colon2 = colon1 + 1
+            while colon2 < line_end && sys_mem_get_u8(data, colon2) != 58 { colon2 += 1 }
+            if colon2 < line_end {
+                let mut val = 0
+                let mut ok = 1
+                let mut digits = 0
+                let mut j = colon2 + 1
+                while j < line_end && sys_mem_get_u8(data, j) != 58 {
+                    let ch = sys_mem_get_u8(data, j)
+                    if ch >= 48 && ch <= 57 {
+                        val = val * 10 + (ch - 48)
+                        digits += 1
+                    } else {
+                        ok = 0
+                    }
+                    j += 1
+                }
+                if ok == 1 && digits > 0 && val == uid {
+                    let mut k = line_start
+                    while k < colon1 { sys_write_byte(sys_mem_get_u8(data, k)); k += 1 }
+                    sys_write_byte(10)
+                    sys_munmap(data, 65536)
+                    return 0
+                }
+            }
+        }
+    }
+    sys_munmap(data, 65536)
+    sys_write_i64(uid)
+    0
+}

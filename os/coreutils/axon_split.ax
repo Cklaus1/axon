@@ -1,0 +1,103 @@
+// os/coreutils/axon_split.ax — Zero-glibc verified Axon OS `split` (`split [-l N] <file> [prefix]`).
+@[verified]
+@[never_panics]
+fn parse_u64(argv: i64, idx: i64) -> i64 {
+    let mut v = 0
+    let mut k = 0
+    while k < 20 {
+        let ch = sys_argv_byte(argv, idx, k)
+        if ch < 48 || ch > 57 { break }
+        v = v * 10 + (ch - 48)
+        k += 1
+    }
+    v
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    let mut lines_per = 1000
+    let mut file_idx = -1
+    let mut pref_idx = -1
+    let mut i = 1
+    while i < argc {
+        let b0 = sys_argv_byte(argv, i, 0)
+        let b1 = sys_argv_byte(argv, i, 1)
+        let b2 = sys_argv_byte(argv, i, 2)
+        if b0 == 45 && b1 == 108 && b2 == 0 && i + 1 < argc {
+            lines_per = parse_u64(argv, i + 1)
+            i += 2
+        } else if file_idx < 0 {
+            file_idx = i
+            i += 1
+        } else {
+            pref_idx = i
+            i += 1
+        }
+    }
+    if lines_per <= 0 { lines_per = 1000 }
+    let mut fd = 0
+    if file_idx >= 0 {
+        fd = sys_open_argv_ro(argv, file_idx)
+        if fd < 0 { return 1 }
+    }
+
+    let arena = sys_mmap_anon(8192)
+    if arena <= 0 {
+        if file_idx >= 0 { sys_close(fd) }
+        return 1
+    }
+    let path = arena
+    let mut plen = 0
+    if pref_idx >= 0 {
+        while plen < 4090 {
+            let ch = sys_argv_byte(argv, pref_idx, plen)
+            if ch <= 0 { break }
+            sys_mem_set_u8(path, plen, ch)
+            plen += 1
+        }
+    } else {
+        sys_mem_set_u8(path, 0, 120)
+        plen = 1
+    }
+
+    let mut part = 0
+    let mut cur_lines = 0
+    let mut wfd = -1
+    let mut b = sys_read_fd_byte(fd)
+    while b >= 0 {
+        if wfd < 0 {
+            if part >= 676 {
+                if file_idx >= 0 { sys_close(fd) }
+                sys_munmap(arena, 8192)
+                return 1
+            }
+            let c1 = 97 + (part / 26)
+            let c2 = 97 + (part % 26)
+            sys_mem_set_u8(path, plen, c1)
+            sys_mem_set_u8(path, plen + 1, c2)
+            sys_mem_set_u8(path, plen + 2, 0)
+            wfd = sys_open_cstr(path, 577, 420)
+            if wfd < 0 {
+                if file_idx >= 0 { sys_close(fd) }
+                sys_munmap(arena, 8192)
+                return 1
+            }
+            part += 1
+            cur_lines = 0
+        }
+        sys_write_fd(wfd, b)
+        if b == 10 {
+            cur_lines += 1
+            if cur_lines >= lines_per {
+                sys_close(wfd)
+                wfd = -1
+            }
+        }
+        b = sys_read_fd_byte(fd)
+    }
+    if wfd >= 0 { sys_close(wfd) }
+    if file_idx >= 0 { sys_close(fd) }
+    sys_munmap(arena, 8192)
+    0
+}

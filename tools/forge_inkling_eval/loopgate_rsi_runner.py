@@ -421,7 +421,7 @@ def is_gpu0_only_preemptible_inkling_dev(
     inkling_status_path: Path = DEFAULT_INKLING_STATUS_PATH,
     heavy_other_mib: float = 4096.0,
 ) -> bool:
-    """Return True iff GPU 0 VRAM is held by preemptible `cere-inkling-dev` (no other heavy owner)."""
+    """Return True iff GPU 0 VRAM is held by preemptible `cere-inkling-dev` or CereWorld (cered) (no other heavy owner)."""
     inkling_active = False
     backend_pid: int | None = None
     if inkling_status_path.is_file():
@@ -439,10 +439,8 @@ def is_gpu0_only_preemptible_inkling_dev(
                 inkling_active = True
         except Exception:
             pass
-    if not inkling_active:
-        return False
 
-    # Confirm no other non-inkling heavy compute process (> heavy_other_mib) owns GPU 0.
+    saw_cered = False
     try:
         apps = cmd_fn(
             [
@@ -462,14 +460,21 @@ def is_gpu0_only_preemptible_inkling_dev(
                 pid = _safe_int(parts[0])
                 pname = parts[1].lower()
                 used = _safe_float(parts[2]) or 0.0
+                is_cered = "cered" in pname
+                if is_cered:
+                    saw_cered = True
                 if used <= heavy_other_mib:
                     continue
-                is_inkling = (backend_pid is not None and pid == backend_pid) or ("cered" in pname)
-                if not is_inkling:
+                is_inkling = (backend_pid is not None and pid == backend_pid) or is_cered
+                is_resident_sidecar = (
+                    used <= 12288.0
+                    and ("cere-layerb-venv" in pname or "agent-lora/venv" in pname)
+                )
+                if not is_inkling and not is_resident_sidecar:
                     return False
     except Exception:
         pass
-    return True
+    return bool(inkling_active or saw_cered)
 
 
 def check_gpu0_busy(
@@ -499,10 +504,22 @@ def check_gpu0_busy(
     except Exception:
         pass
     util = _safe_float(gpu_info.get("gpu_util_pct"))
-    if util is not None and util >= max_util_pct:
-        return True, f"gpu0_util_busy ({util:.1f}% >= {max_util_pct:.1f}%)"
     mem_mb = _safe_float(gpu_info.get("gpu_mem_mb"))
     free_mb = _safe_float(gpu_info.get("gpu_mem_free_mb"))
+    if util is not None and util >= max_util_pct:
+        if (
+            allow_preempt_inkling_dev
+            and free_mb is not None
+            and free_mb >= min_free_mib
+            and is_gpu0_only_preemptible_inkling_dev(
+                cmd_fn, inkling_status_path=inkling_status_path
+            )
+        ):
+            return (
+                False,
+                f"preemptible_vram_headroom ({free_mb:.0f} MiB free >= {min_free_mib:.0f} MiB; util={util:.1f}%)",
+            )
+        return True, f"gpu0_util_busy ({util:.1f}% >= {max_util_pct:.1f}%)"
     if free_mb is not None:
         if free_mb >= min_free_mib:
             return False, f"idle_vram_headroom ({free_mb:.0f} MiB free >= {min_free_mib:.0f} MiB)"
@@ -1776,9 +1793,17 @@ DEFAULT_FUSEN_OUTCOME_URL = os.environ.get("FUSEN_OUTCOME_URL", "http://127.0.0.
 # cere-math formal RLVR proofs) come FIRST ahead of pure teacher distillation.
 VERIFIER_SUPER_TEACHER_DPO = "verifier_backed_super_teacher_dpo.jsonl"
 MICODE_CODING_DPO = "micode_coding_dpo.jsonl"
+MUSE_EDITSWAP_DPO = "muse_glimmer15_editswap_dpo.jsonl"
+AXON_MATH_LORA_DPO = "axon_math_lora_dpo_dataset.jsonl"
+MATH_FORMAL_REPAIR_DPO = "math_formal_repair_dpo.jsonl"
+ORACLE_OVER_WEIGHTS_DPO = "oracle_over_weights_dpo.jsonl"
 ALL_DPO_SOURCES = (
     VERIFIER_SUPER_TEACHER_DPO,
     MICODE_CODING_DPO,
+    MUSE_EDITSWAP_DPO,
+    AXON_MATH_LORA_DPO,
+    MATH_FORMAL_REPAIR_DPO,
+    ORACLE_OVER_WEIGHTS_DPO,
     "harvested_dpo_pairs.jsonl",
     "shadow_dpo_pairs.jsonl",
     "local_distill_dpo.jsonl",
@@ -1811,6 +1836,7 @@ def build_verifier_backed_dpo_corpus(
 
     candidate_sources: list[tuple[str, Path]] = [
         ("on_policy_rlvr_grpo", in_dir / "on_policy_rlvr_dapo.jsonl"),
+        ("multiturn_git_sandbox_grpo", in_dir / "multiturn_git_sandbox_grpo.jsonl"),
         ("repo_selfplay_goldilocks", lc_dir / "repo_selfplay" / "goldilocks_rlvr_tasks.jsonl"),
         ("fleet_async_search_wins", tel_dir / "fleet_search_wins.jsonl"),
         ("compiler_curriculum_opt", lc_dir / "compiler_curriculum" / "compiler_curriculum_opt_dapo.jsonl"),
@@ -1821,6 +1847,10 @@ def build_verifier_backed_dpo_corpus(
         ("superopt_gpu_wins_mirror", lc_dir / "superopt_gpu_wins_dapo.jsonl"),
         ("cere_math_rlvr", in_dir / "cere_math_rlvr_pairs.jsonl"),
         ("cere_math_oracle_rlvr", in_dir / "cere_math_oracle_rlvr.jsonl"),
+        ("axon_math_lora_dpo", in_dir / AXON_MATH_LORA_DPO),
+        ("math_formal_repair_dpo", in_dir / MATH_FORMAL_REPAIR_DPO),
+        ("oracle_over_weights_dpo", in_dir / ORACLE_OVER_WEIGHTS_DPO),
+        ("bucket1_tool_native_dpo", in_dir / "bucket1_tool_native_dpo.jsonl"),
         ("metal_rsi_verified_rlvr", in_dir / "metal_rsi_verified_rlvr.jsonl"),
     ]
 
@@ -3408,6 +3438,18 @@ class LoopgateRSIRunner:
                     "bound_s": int(self.cfg.gpu_queue_short_bound_s),
                 }
             if mode == "nightly" and gpu_busy:
+                # Even while GPU 0 is busy, still run CPU-only verifier-backed DPO corpus consolidation
+                # so Muse RLVR + Axon Math + Oracle-Over-Weights pairs stay continuously ready for training.
+                try:
+                    vb_cpu = build_verifier_backed_dpo_corpus(
+                        self.cfg.intake_dir,
+                        self.cfg.telemetry_dir,
+                        self.cfg.looped_data_dir,
+                        dry_run=dry_run,
+                    )
+                    rec["verifier_backed_dpo"] = vb_cpu
+                except Exception as vb_exc:
+                    rec["errors"].append(f"cpu_vb_dpo_failed: {vb_exc}")
                 rec["status"] = "deferred_gpu0_busy"
                 rec["skip_gpu"] = True
                 rec["lora_skip_reason"] = busy_reason

@@ -1,0 +1,34 @@
+// os/coreutils/axon_fold.ax — Zero-glibc verified Axon OS `fold`.
+@[verified]
+@[never_panics]
+fn parse_i64(argv: i64, idx: i64) -> i64 {
+    let mut v = 0
+    let mut neg = 0
+    let mut i = 0
+    let mut b = sys_argv_byte(argv, idx, i)
+    if b == 45 { neg = 1; i += 1; b = sys_argv_byte(argv, idx, i) }
+    while b >= 48 && b <= 57 {
+        v = v * 10 + (b - 48)
+        i += 1
+        b = sys_argv_byte(argv, idx, i)
+    }
+    if neg == 1 { v = 0 - v }
+    v
+}
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    let mut width = 80
+    if argc >= 3 && sys_argv_byte(argv, 1, 0) == 45 && sys_argv_byte(argv, 1, 1) == 119 { width = parse_i64(argv, 2) }
+    if width <= 0 { width = 80 }
+    let mut col = 0
+    let mut b = sys_read_byte()
+    while b >= 0 {
+        if b == 10 { sys_write_byte(10); col = 0 } else {
+            if col >= width { sys_write_byte(10); col = 0 }
+            sys_write_byte(b); col += 1
+        }
+        b = sys_read_byte()
+    }
+    0
+}

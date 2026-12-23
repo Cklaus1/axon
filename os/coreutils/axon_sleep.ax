@@ -1,0 +1,30 @@
+// os/coreutils/axon_sleep.ax — Zero-glibc verified Axon OS `sleep <seconds>` (fractional ok).
+@[verified]
+@[never_panics]
+fn parse_ms(argv: i64, idx: i64) -> i64 {
+    let mut whole = 0
+    let mut off = 0
+    while sys_argv_byte(argv, idx, off) >= 48 && sys_argv_byte(argv, idx, off) <= 57 {
+        whole = whole * 10 + (sys_argv_byte(argv, idx, off) - 48)
+        off += 1
+    }
+    let mut frac = 0
+    let mut scale = 100
+    if sys_argv_byte(argv, idx, off) == 46 {
+        off += 1
+        while sys_argv_byte(argv, idx, off) >= 48 && sys_argv_byte(argv, idx, off) <= 57 && scale > 0 {
+            frac = frac * 10 + (sys_argv_byte(argv, idx, off) - 48)
+            scale = scale / 10
+            off += 1
+        }
+        while scale > 0 { frac = frac * 10; scale = scale / 10 }
+    }
+    whole * 1000 + frac
+}
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 2 { return 1 }
+    sys_nanosleep_ms(parse_ms(argv, 1))
+    0
+}

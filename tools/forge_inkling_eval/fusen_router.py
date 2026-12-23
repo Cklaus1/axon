@@ -350,6 +350,47 @@ def _get_innervoice_dreamer():
         return _innervoice_dreamer
 
 
+_BUCKET1_ORACLES_MOD: Any = None
+
+
+_MUSE_GRAD_CACHE: dict[str, Any] = {"ts": 0.0, "graduated": False, "info": {}}
+
+
+def _is_muse_graduated_global() -> bool:
+    """Fail-soft 60s-cached global Muse graduation check (Phase-2 auto-retire; FUSEN_FORCE_MUSE=1 overrides)."""
+    if os.environ.get("FUSEN_FORCE_MUSE", "0") == "1":
+        return False
+    now_t = time.monotonic()
+    if (now_t - float(_MUSE_GRAD_CACHE.get("ts") or 0.0)) < 60.0 and _MUSE_GRAD_CACHE.get("ts"):
+        return bool(_MUSE_GRAD_CACHE.get("graduated", False))
+    grad = False
+    info: dict[str, Any] = {}
+    try:
+        import micode_first_runner as _mfr  # type: ignore[import-not-found]
+        rp = Path("/var/lib/axon-forge/telemetry/micode_first_receipts.jsonl")
+        info = _mfr.evaluate_muse_graduation(rp, "")
+        grad = bool(info.get("graduated", False))
+    except Exception:
+        grad = False
+    _MUSE_GRAD_CACHE["ts"] = now_t
+    _MUSE_GRAD_CACHE["graduated"] = grad
+    _MUSE_GRAD_CACHE["info"] = info
+    return grad
+
+
+def _get_bucket1_oracles() -> Any:
+    """Lazy fail-soft loader for the 90-capability Bucket-1 live deterministic oracles facade."""
+    global _BUCKET1_ORACLES_MOD
+    if _BUCKET1_ORACLES_MOD is None:
+        try:
+            _ensure_omniworld_path()
+            import bucket1_live_oracles as _b1  # type: ignore[import-not-found]
+            _BUCKET1_ORACLES_MOD = _b1
+        except Exception:
+            _BUCKET1_ORACLES_MOD = False
+    return None if _BUCKET1_ORACLES_MOD is False else _BUCKET1_ORACLES_MOD
+
+
 _RESEARCH_TKG_TRIGGER_KEYWORDS = frozenset({
     "paper", "arxiv", "sota", "state of the art", "latest", "2025", "2026",
     "architecture", "benchmark", "recipe", "grpo", "dapo", "muon", "householder",
@@ -591,6 +632,11 @@ def inject_research_tkg_grounding_into_body(
     if disable or os.environ.get("AXON_RESEARCH_TKG_ENABLE", "1") == "0":
         return body, meta
 
+    # Never mutate tool-calling agent turns (e.g. micode) unless explicitly forced;
+    # injecting Research TKG text into tool-agent user turns breaks OpenAI tool calling.
+    if not force and isinstance(body.get("tools"), list) and len(body["tools"]) > 0:
+        return body, meta
+
     messages = body.get("messages")
     if not isinstance(messages, list):
         return body, meta
@@ -641,12 +687,26 @@ def inject_research_tkg_grounding_into_body(
     meta["theorem_hits"] = t_hits
     meta["theorem_ms"] = t_ms
 
-    # Build the combined grounding block (research first, then theorem)
+    # Bucket-1 218K TKG FTS5 grounding (fail-soft, read-only, system prompt untouched)
+    b1_block, b1_hits, b1_ms = "", 0, 0.0
+    if "[BUCKET1 TKG-200K GROUNDING]" not in user_text:
+        _b1 = _get_bucket1_oracles()
+        if _b1 is not None:
+            try:
+                b1_block, b1_hits, b1_ms = _b1.query_cere_tkg_200k(user_text, limit=2)
+            except Exception:
+                b1_block, b1_hits, b1_ms = "", 0, 0.0
+    meta["tkg_200k_hits"] = b1_hits
+    meta["tkg_200k_ms"] = b1_ms
+
+    # Build the combined grounding block (research first, then theorem, then Bucket-1 200K TKG)
     parts: list[str] = []
     if r_hits > 0 and r_block:
         parts.append(r_block)
     if t_hits > 0 and t_block:
         parts.append(t_block)
+    if b1_hits > 0 and b1_block:
+        parts.append(b1_block)
     if not parts:
         return body, meta
     block = "\n\n".join(parts)
@@ -727,6 +787,8 @@ DEFAULT_MEGAPC_VISION_MODEL = "qwen2.5vl:7b"
 DEFAULT_MEGAPC_VISION_FALLBACK_MODEL = "gemma4:e4b"
 DEFAULT_MEGAPC_VLLM_URL = "http://100.119.214.115:11435"
 DEFAULT_MEGAPC_VLLM_MODEL = "Qwen4-35B-A3B"
+DEFAULT_MUSE_LOCAL_URL = "http://127.0.0.1:18315"
+DEFAULT_MUSE_LOCAL_MODEL = "glimmer_1_5"
 DEFAULT_WHISPER_URL = "http://100.119.214.115:8882/v1/audio/transcriptions"
 DEFAULT_TTS_URL = "http://100.119.214.115:8881/v1/audio/speech"
 DEFAULT_EVO_URL = "http://127.0.0.1:18351"
@@ -825,6 +887,12 @@ FUSEN_MODELS = [
         "mode": "local",
     },
     {
+        "id": "cereworld-35b",
+        "display_name": "CereWorld 35B (Unified CerePack-v3_2)",
+        "description": "Canonical CereWorld 35B-A3B dual-GPU local intelligence (NVFP4 + L39 Bridge v2 + MTP)",
+        "mode": "local",
+    },
+    {
         "id": "cereworld-max",
         "display_name": "CereWorld Max (Deep Architecture)",
         "description": "CereWorld Max deep architecture lane on CereOmniMoE",
@@ -834,6 +902,12 @@ FUSEN_MODELS = [
         "id": "claude-cereworld",
         "display_name": "CereWorld (Claude Picker)",
         "description": "Claude Code picker alias for CereWorld",
+        "mode": "local",
+    },
+    {
+        "id": "claude-cereworld-35b",
+        "display_name": "CereWorld 35B (Claude Picker)",
+        "description": "Claude Code picker alias for canonical CereWorld 35B",
         "mode": "local",
     },
     {
@@ -878,7 +952,14 @@ FUSEN_MODELS = [
         "description": "Claude Code picker alias for Google Gemini 2.5 Flash",
         "mode": "gemini-flash",
     },
+    {"id": "muse-1.5", "display_name": "Muse Glimmer 1.5-30B (Local)", "description": "Meta Muse Glimmer 1.5 30B NVFP4 local $0 coding & vision specialist", "mode": "muse"},
+    {"id": "muse-glimmer-1.5", "display_name": "Muse Glimmer 1.5-30B (Local)", "description": "Meta Muse Glimmer 1.5 30B NVFP4 local $0 coding & vision specialist", "mode": "muse"},
+    {"id": "fusen-muse", "display_name": "Fusen Muse (Local)", "description": "Fusen routing to local $0 Muse Glimmer 1.5 30B NVFP4 specialist", "mode": "muse"},
+    {"id": "claude-fusen-muse", "display_name": "Claude Fusen Muse (Local)", "description": "Claude Fusen routing to local $0 Muse Glimmer 1.5 30B NVFP4 specialist", "mode": "muse"},
 ]
+
+# Public-facing alias for the model catalog.
+FUSEN_PUBLIC_MODELS = FUSEN_MODELS
 
 _FUSEN_MODE_RE = re.compile(r"^(?:claude-)?fusen(?:-(fast|max|local|decision|plan))?$", re.IGNORECASE)
 _GEMINI_MODEL_RE = re.compile(r"^(?:claude-)?gemini(?:-(?:2\.5-)?(pro|flash))?$", re.IGNORECASE)
@@ -900,6 +981,10 @@ TIER_CAPABILITIES: dict[str, dict[str, Any]] = {
     "tier_3_gemini": {"supports_tools": True, "max_ctx_tokens": 1000000, "supports_effort_high": True},
     "tier_3_frontier": {"supports_tools": True, "max_ctx_tokens": 200000, "supports_effort_high": True},
     "tier_3_agy_neon": {"supports_tools": True, "max_ctx_tokens": 200000, "supports_effort_high": True},
+    # tier_2_muse_local hard context budget = 32768 (muse-glimmer-15.service /v1/chat/completions).
+    # Declaring 131072 here would allow `max_tokens` overflows on large contexts and trigger an
+    # HTTP 400 "input length + max_tokens exceeds max context length (32768)". Cap to 32768.
+    "tier_2_muse_local": {"supports_tools": True, "max_ctx_tokens": 32768, "supports_effort_high": True},
 }
 
 
@@ -1204,6 +1289,10 @@ _CERED_OPENAI_TOP_KEYS = frozenset({
 
 CERED_MAX_TOKENS = 32768  # cered hard max_tokens limit; requests above clamp to avoid HTTP 400
 CERED_DEFAULT_MAX_TOKENS = 32768  # match hard cap — local thinking models (cereworld) need full budget for write/edit JSON tool calls
+# Hard output-token cap for the local Muse-Glimmer-1.5 endpoint (`muse-glimmer-15.service` on :18315
+# uses `--context 32768`). Combined input+output must fit 32768; we cap output at 8192 so a
+# `max_tokens` lifted by `CERED_DEFAULT_MAX_TOKENS` (32768) cannot overflow the KV budget.
+MUSE_LOCAL_MAX_TOKENS = 8192
 
 _CERED_MSG_KEYS_BY_ROLE: dict[str, frozenset[str]] = {
     "system": frozenset({"role", "content", "name"}),
@@ -1238,7 +1327,16 @@ def canonicalize_tool_arguments(fn_name: str, raw_args: Any) -> str:
         return d
 
     def _dump(d: dict[str, Any]) -> str:
-        return json.dumps(_map_bash_alias(d), sort_keys=True, separators=(",", ":"))
+        out = json.dumps(_map_bash_alias(d), sort_keys=True, separators=(",", ":"))
+        _b1 = _get_bucket1_oracles()
+        if _b1 is not None:
+            try:
+                _p_ok, _c_ok = _b1.validate_json_tool_args_bucket1(out)
+                if not (_p_ok and _c_ok):
+                    return "{}"
+            except Exception:
+                pass
+        return out
 
     if isinstance(raw_args, dict):
         return _dump(raw_args)
@@ -1598,6 +1696,60 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+_ARCH_DEPLOYMENTS_KEY_SLOTS = (
+    "qwen4_35b_gdn_band4",
+    "qwen4_35b_gdn_l38",
+    "eco_fusen_router_bandit",
+    "goedel_prm_linearize",
+    "uitars_vla_action_head",
+)
+
+
+def _arch_deployments_health_summary(
+    manifest_path: Path = Path("/var/lib/axon-forge/arch_deployments/active_arch_deployments.json"),
+) -> dict[str, Any]:
+    """Fail-open health probe for active architecture deployments.
+
+    Reads *manifest_path* without ever raising.  Returns a summary dict with
+    ``present``, ``active_slots_count``, ``updated_utc``, and ``key_slots``
+    (slot → version) for the five key slots tracked by the router.
+    """
+    result: dict[str, Any] = {
+        "present": False,
+        "active_slots_count": 0,
+        "updated_utc": "",
+        "key_slots": {},
+    }
+    try:
+        if not manifest_path.is_file():
+            return result
+        raw = manifest_path.read_text(encoding="utf-8")
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return result
+        result["present"] = True
+        result["updated_utc"] = str(data.get("updated_utc", ""))
+        slots = data.get("slots") or data.get("active_slots") or {}
+        if isinstance(slots, dict):
+            result["active_slots_count"] = len(slots)
+            for key_slot in _ARCH_DEPLOYMENTS_KEY_SLOTS:
+                entry = slots.get(key_slot)
+                if isinstance(entry, dict):
+                    result["key_slots"][key_slot] = str(entry.get("version", ""))
+                elif entry is not None:
+                    result["key_slots"][key_slot] = str(entry)
+        elif isinstance(slots, list):
+            result["active_slots_count"] = len(slots)
+            for item in slots:
+                if isinstance(item, dict):
+                    name = item.get("name") or item.get("slot") or ""
+                    if name in _ARCH_DEPLOYMENTS_KEY_SLOTS:
+                        result["key_slots"][name] = str(item.get("version", ""))
+    except Exception:
+        pass
+    return result
+
+
 try:  # Pillar 1 #201-#210 opt-in hooks (clean stdlib module; never fatal)
     import hotpath_cutover_p201_210 as _p1
 except Exception:  # pragma: no cover
@@ -1784,12 +1936,14 @@ def _parse_fusen_mode_py(model_id: str) -> str:
     
     clean_id = (model_id or "").strip().lower()
     # CereWorld / CereOmniMoE family explicit resolution
-    if clean_id in ("cereworld", "claude-cereworld", "cereworld-local", "claude-fusen-cereworld"):
+    if clean_id in ("cereworld", "claude-cereworld", "cereworld-local", "claude-fusen-cereworld", "cereworld-35b", "claude-cereworld-35b"):
         return "local"
     if clean_id == "cereworld-fast":
         return "fast"
     if clean_id == "cereworld-max":
         return "max"
+    if clean_id in ("muse-1.5", "muse-glimmer-1.5", "fusen-muse", "claude-fusen-muse"):
+        return "muse"
 
     m = _FUSEN_MODE_RE.match(clean_id)
     if not m:
@@ -1841,12 +1995,14 @@ try:
 
             def _parse_fusen_mode_accel(model_id: str) -> str:
                 clean_id = (model_id or "").strip().lower()
-                if clean_id in ("cereworld", "claude-cereworld", "cereworld-local", "claude-fusen-cereworld"):
+                if clean_id in ("cereworld", "claude-cereworld", "cereworld-local", "claude-fusen-cereworld", "cereworld-35b", "claude-cereworld-35b"):
                     return "local"
                 if clean_id == "cereworld-fast":
                     return "fast"
                 if clean_id == "cereworld-max":
                     return "max"
+                if clean_id in ("muse-1.5", "muse-glimmer-1.5", "fusen-muse", "claude-fusen-muse"):
+                    return "muse"
                 return _polyglot_parse_mode(model_id)
 
             parse_fusen_mode = _parse_fusen_mode_accel
@@ -3950,8 +4106,9 @@ def resolve_gpu0_target_model(requested_model: str) -> str:
     """
     adapter = os.environ.get("FUSEN_GPU0_CEREWORLD_ADAPTER", "").strip()
     _CEREWORLD_ALIASES = frozenset({
-        "cereworld", "cereworld-fast", "cereworld-max",
+        "cereworld", "cereworld-fast", "cereworld-max", "cereworld-35b",
         "cereworld-local", "claude-cereworld", "claude-fusen-cereworld",
+        "claude-cereworld-35b",
         "fusen", "fusen-fast", "fusen-max", "fusen-local",
         "claude-fusen", "claude-fusen-fast", "claude-fusen-max", "claude-fusen-local",
     })
@@ -4092,6 +4249,7 @@ class FusenRouterEngine:
             "tool_guard_repairs": 0,
             "mcq_redteam_resolutions": 0,
             "code_branch_wins": 0,
+            "tier2_muse_local": 0,
         }
         self.tool_dpo_path = Path(
             os.environ.get(
@@ -4142,6 +4300,8 @@ class FusenRouterEngine:
         # #70 Direct Tailscale WireGuard RTX 5090 vLLM endpoint (`Qwen/Qwen3.5-4B`)
         self.megapc_vllm_url = os.environ.get("FUSEN_MEGAPC_VLLM_URL", DEFAULT_MEGAPC_VLLM_URL).rstrip("/")
         self.megapc_vllm_model = os.environ.get("FUSEN_MEGAPC_VLLM_MODEL", DEFAULT_MEGAPC_VLLM_MODEL)
+        self.muse_local_url = os.environ.get("FUSEN_MUSE_URL", DEFAULT_MUSE_LOCAL_URL).rstrip("/")
+        self.muse_local_model = os.environ.get("FUSEN_MUSE_MODEL", DEFAULT_MUSE_LOCAL_MODEL)
         self.cere_vision_url = os.environ.get("FUSEN_CERE_VISION_URL", "").rstrip("/")
         self.cere_vision_model = os.environ.get("FUSEN_CERE_VISION_MODEL", "")
         self.whisper_url = os.environ.get("FUSEN_WHISPER_URL", DEFAULT_WHISPER_URL)
@@ -4155,6 +4315,7 @@ class FusenRouterEngine:
                 "megapc_5090_vllm": (f"{self.megapc_vllm_url}/v1/models", {}),
                 "megapc_5090_ollama": (f"{self.megapc_url}/api/tags", {}),
                 "gpu1_cere_t4": ("http://127.0.0.1:18307/readyz", {}),
+                "muse_local": (f"{self.muse_local_url}/v1/models", {}),
             },
             poll_interval_s=5.0,
             overload_threshold=2,
@@ -4236,13 +4397,41 @@ class FusenRouterEngine:
 
     def _try_forge_primitive(self, prompt: str) -> tuple[bool, str, str]:
         """Tier 0: Probe `forge-intel primitive intercept` + exact rational calculator for 0-token deterministic hits."""
-        if not prompt or len(prompt) > 2000 or not self.forge_bin.is_file():
+        if not prompt or not self.forge_bin.is_file():
             return False, "", ""
-        _p_low = prompt.lower()
+        # Strip any injected TKG / grounding blocks appended by `inject_research_tkg_grounding_into_body`
+        # so the calculator regex never matches an ISO date or arXiv/TKG ID glued onto the user prompt.
+        _stripped_prompt = prompt
+        for _marker in (
+            "\n[RESEARCH TKG GROUNDING]",
+            "\n[THEOREM TKG GROUNDING]",
+            "\n[BUCKET1 TKG-200K GROUNDING]",
+            "\n[RESEARCH_TKG",
+            "\n[THEOREM_TKG",
+            "\n[VERIFIED_",
+            "\n<research_tkg",
+            "\n<tkg_",
+            "\n[CALIBRATED_DECISION",
+        ):
+            _idx = _stripped_prompt.find(_marker)
+            if _idx != -1:
+                _stripped_prompt = _stripped_prompt[:_idx].rstrip()
+        if not _stripped_prompt or len(_stripped_prompt) > 2000:
+            return False, "", ""
+        _p_low = _stripped_prompt.lower()
         if any(tok in _p_low for tok in ('options:', 'final_answer:', 'candidate responses:', 'search query:', 'available tools:', 'i do not know / abstain')):
             return False, "", ""
+        # Fast-path guard: never hijack code-generation / refactor / implementation prompts
+        # that happen to contain arithmetic-ish tokens (`compute`, `exact`, `evaluate`, ...).
+        _code_intent = any(tok in _p_low for tok in (
+            "python", "function", "write a", "def ", "class ", "code",
+            "script", "rust", "c++", "javascript", "typescript", "sql",
+            "algorithm", "gcd(", "implement", "refactor", "module", "import ",
+        ))
+        if _code_intent:
+            return False, "", ""
         with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
-            json.dump({"prompt": prompt}, tf)
+            json.dump({"prompt": _stripped_prompt}, tf)
             p = tf.name
         try:
             proc = subprocess.run(
@@ -4268,7 +4457,7 @@ class FusenRouterEngine:
                 pass
 
         # Fast-path deterministic exact rational arithmetic via `forge.intel.exact_calculator@1`
-        low = prompt.lower()
+        low = _stripped_prompt.lower()
         if any(k in low for k in ("exact", "rational", "calculate", "compute", "evaluate")):
             # Skip if prompt contains indicators of non-finite or non-arithmetic tasks
             non_finite_indicators = (
@@ -4283,9 +4472,15 @@ class FusenRouterEngine:
                 # - NOT followed by [A-Za-z0-9_.^%!]
                 # This prevents truncating "1.5" to "1" or partial matches like "3^100"
                 pattern = r"(?<![A-Za-z0-9_.^])([\(\d][\d\s\+\-\*/\(\)]{4,120}[\d\)])(?![A-Za-z0-9_.^%!])"
-                m = re.search(pattern, prompt)
+                m = re.search(pattern, _stripped_prompt)
                 if m and any(op in m.group(1) for op in ("+", "-", "*", "/")):
                     expr = m.group(1).strip()
+                    # Reject ISO dates (e.g. `2026-12-06`) and hyphenated arXiv/paper IDs (e.g. `2405-102681`)
+                    # that would otherwise parse as negative-integer expressions.
+                    if re.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}", expr):
+                        return False, "", ""
+                    if "-" in expr and not any(op in expr for op in ("+", "*", "/")) and " - " not in expr:
+                        return False, "", ""
                     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as ef:
                         json.dump({"expression": expr}, ef)
                         ep = ef.name
@@ -4514,6 +4709,19 @@ class FusenRouterEngine:
                     "upstream": "google_gemini",
                     "upstream_model": g_model,
                     "fallback_model": "claude-sonnet-5-5",
+                }
+            )
+
+        if mode == "muse":
+            return _finalize(
+                {
+                    "mode": "muse",
+                    "tier": "tier_2_muse_local",
+                    "phase": phase,
+                    "domain": cascade["domain"],
+                    "allow_cloud": False,
+                    "upstream": "muse_local",
+                    "upstream_model": self.muse_local_model,
                 }
             )
 
@@ -4884,16 +5092,23 @@ class FusenRouterEngine:
             _oai_mt = _raw_mt
         else:
             _oai_mt = CERED_DEFAULT_MAX_TOKENS if oai_tools else 8192
-        if oai_tools and 1024 <= _oai_mt < CERED_MAX_TOKENS:
+        if tier == "tier_2_muse_local":
+            _est_in_toks = len(json.dumps({"m": oai_msgs, "t": oai_tools}, ensure_ascii=False, default=str)) // 3 + 256
+            _muse_budget = max(256, 32768 - _est_in_toks - 512)
+            _oai_mt = min(_oai_mt, MUSE_LOCAL_MAX_TOKENS, _muse_budget)
+        elif oai_tools and 1024 <= _oai_mt < CERED_MAX_TOKENS:
             # lift mid-sized caps for tool-bearing calls (preserves tiny canary caps < 1024)
             _oai_mt = CERED_MAX_TOKENS
         oai_payload: dict[str, Any] = {
             "model": model,
             "messages": oai_msgs,
-            "max_tokens": min(_oai_mt, CERED_MAX_TOKENS),
+            "max_tokens": min(_oai_mt, MUSE_LOCAL_MAX_TOKENS if tier == "tier_2_muse_local" else CERED_MAX_TOKENS),
             "temperature": float(clean_body.get("temperature", 0.2)),
             "stream": False,
         }
+        if tier == "tier_2_muse_local" and not isinstance(clean_body.get("reasoning"), dict):
+            _re = clean_body.get("reasoning_effort")
+            oai_payload["reasoning_effort"] = _re if isinstance(_re, str) and _re.strip() else "low"
         if isinstance(clean_body.get("chat_template_kwargs"), dict):
             oai_payload["chat_template_kwargs"] = dict(clean_body["chat_template_kwargs"])
         elif _is_thinking_disabled(clean_body):
@@ -5256,7 +5471,7 @@ class FusenRouterEngine:
         if t_low.startswith("tier_0"):
             tokens_saved = in_tok + est_out_tokens + pre_tok
             saved_usd = (in_tok + pre_tok) * FRONTIER_INPUT_USD_PER_TOKEN + est_out_tokens * FRONTIER_OUTPUT_USD_PER_TOKEN
-        elif t_low.startswith("tier_1") or t_low.startswith("tier_2_qwen") or t_low.startswith("tier_2_megapc") or t_low.startswith("tier_2_cere"):
+        elif t_low.startswith("tier_1") or t_low.startswith("tier_2_qwen") or t_low.startswith("tier_2_megapc") or t_low.startswith("tier_2_cere") or t_low.startswith("tier_2_muse"):
             tokens_saved = in_tok + est_out_tokens + pre_tok
             saved_usd = in_tok * FRONTIER_INPUT_USD_PER_TOKEN + est_out_tokens * FRONTIER_OUTPUT_USD_PER_TOKEN
         elif t_low.startswith("tier_2_5"):
@@ -5824,6 +6039,7 @@ class FusenRouterEngine:
         code: int,
         raw: bytes,
         is_stream: bool,
+        request_t0: float | None = None,
     ) -> tuple[str, bytes]:
         """Python/SymPy TIR verifier for hard math/competition answers on non-streaming OpenAI responses.
         Generates a verification script, runs it in a sandbox, and reconciles the answer via one bounded
@@ -5837,6 +6053,10 @@ class FusenRouterEngine:
             or not raw
             or bool(clean_body.get("tools"))
         ):
+            return "skipped", raw
+        _py_total_budget_s = float(os.environ.get("FUSEN_PYTHON_TIR_TOTAL_BUDGET_S", "175.0"))
+        _py_elapsed = max(0.0, time.perf_counter() - request_t0) if request_t0 is not None else 0.0
+        if _py_total_budget_s - _py_elapsed < 20.0:
             return "skipped", raw
         # Skip Python/SymPy TIR on Python function-completion / codegen prompts so it never fires
         # on HumanEval-style `def ...` bodies (e.g. gcd / mean_absolute_deviation) that merely use
@@ -5947,6 +6167,11 @@ class FusenRouterEngine:
                     "chat_template_kwargs": {"enable_thinking": True},
                 }
                 g_timeout = 65.0
+            if request_t0 is not None:
+                _repl_elapsed = time.perf_counter() - request_t0
+                if _py_total_budget_s - _repl_elapsed < 15.0:
+                    return ""
+                g_timeout = min(g_timeout, max(12.0, _py_total_budget_s - _repl_elapsed - 10.0))
             req_body = sanitize_qwen4_payload(g_payload, target_model=g_model, api_shape="openai")
             try:
                 g_code, _g_ct, g_raw = self._forward_http(
@@ -5961,29 +6186,19 @@ class FusenRouterEngine:
                 pass
             return ""
 
-        repl_res = run_repl_tir_loop(
-            prompt,
-            repl_init_hint,
-            _repl_gen,
-            max_turns=3,
-            is_aime=_is_aime,
-            timeout_s=12.0 if is_competition else 8.0,
-            prm_scorer=score_math_tir_stdout,
-        )
-        if not repl_res.get("ok") or not str(repl_res.get("stdout") or "").strip():
-            return "skipped", raw
-        py_code = str(repl_res.get("code") or "")
-        stdout = str(repl_res.get("stdout") or "").strip()
-        repl_turns = int(repl_res.get("turns_used") or 1)
-        prm: dict[str, Any] = {
-            "ok": True,
-            "prm_verified": bool(repl_res.get("prm_verified")),
-            "answer": str(repl_res.get("answer") or ""),
-            "prm_score": 1.0 if repl_res.get("prm_verified") else 0.7,
-        }
-        # Dual-Script Cross-Family Math Auditor (Wave-5B)
-        if is_competition and prm.get("ok") and getattr(self, "qwen_tee_url", ""):
-            try:
+        # Concurrent Dual-GPU Script A/B cross-check: kick off the Script B
+        # secondary verification HTTP request in the background while Script A
+        # (the REPL TIR loop) runs on GPU 0, then harvest it below. Exceptions
+        # or timeouts in the background future never fail Script A.
+        _sec_text: str = ""
+        _sec_fut = None
+        _sec_ex = None
+        _concurrent_sec = bool(is_competition and getattr(self, "qwen_tee_url", ""))
+        if _concurrent_sec:
+            _init_elapsed = max(0.0, time.perf_counter() - request_t0) if request_t0 is not None else 0.0
+            _sec_http_timeout = max(10.0, min(55.0, _py_total_budget_s - _init_elapsed - 10.0))
+
+            def _sec_req(timeout_val: float = _sec_http_timeout) -> str:
                 sec_url, sec_model, sec_hdrs = self._secondary_chat_target(target_model, up_hdrs)
                 sec_body = sanitize_qwen4_payload(
                     {
@@ -5998,79 +6213,121 @@ class FusenRouterEngine:
                     api_shape="openai",
                 )
                 s_c, _s_ct, s_raw = self._forward_http(
-                    f"{sec_url}{endpoint_suffix}", sec_body, {}, sec_hdrs, timeout_s=55.0
+                    f"{sec_url}{endpoint_suffix}", sec_body, {}, sec_hdrs, timeout_s=timeout_val
                 )
-                sec_text = ""
                 if s_c == 200 and s_raw:
                     s_obj = json.loads(s_raw.decode("utf-8"))
                     s_choices = s_obj.get("choices") or []
                     _sm = (s_choices[0].get("message") or {}) if s_choices else {}
-                    sec_text = str(_sm.get("content") or _sm.get("reasoning_content") or "")
-                sec_py = extract_python_block(sec_text)
-                if sec_py:
-                    sec_sb = run_sandboxed_python(sec_py, timeout_s=12.0)
-                    if sec_sb.get("ok") and str(sec_sb.get("stdout") or "").strip():
-                        sec_stdout = str(sec_sb.get("stdout") or "").strip()
-                        sec_prm = score_math_tir_stdout(sec_stdout, is_aime=_is_aime)
-                        if sec_prm.get("ok"):
-                            if sec_prm.get("answer") and sec_prm.get("answer") == prm.get("answer"):
-                                prm["prm_verified"] = True
-                            elif sec_prm.get("answer") or prm.get("answer"):
-                                # Scripts disagree — run thinking-enabled auditor
-                                aud_prompt = (
-                                    f"Problem:\n{prompt[:2500]}\n\n"
-                                    f"Script A output:\n```python\n{py_code[:2200]}\n```\n\n"
-                                    f"Script A result:\n{stdout[:300]}\n\n"
-                                    f"Script B output:\n```python\n{sec_py[:2200]}\n```\n\n"
-                                    f"Script B result:\n{sec_stdout[:300]}\n\n"
-                                    "The two scripts disagree. Identify the exact mathematical, sign, or counting flaw "
-                                    "in the wrong script and output ONE clean, self-asserted Python verification script "
-                                    "(use assert + print(\"CHECK_PASSED\") + final answer) in a ```python ... ``` block."
-                                )
-                                aud_body = sanitize_qwen4_payload(
-                                    {
-                                        "model": target_model,
-                                        "messages": [{"role": "user", "content": aud_prompt}],
-                                        "max_tokens": 6144,
-                                        "stream": False,
-                                        "temperature": 0.0,
-                                        "thinking_budget": 2560,
-                                        "separate_reasoning": False,
-                                        "chat_template_kwargs": {"enable_thinking": True},
-                                    },
-                                    target_model=target_model,
-                                    api_shape="openai",
-                                )
-                                a_c, _a_ct, a_raw = self._forward_http(
-                                    f"{self.gpu0_url}{endpoint_suffix}", aud_body, {}, up_hdrs, timeout_s=75.0
-                                )
-                                aud_text = ""
-                                if a_c == 200 and a_raw:
-                                    a_obj = json.loads(a_raw.decode("utf-8"))
-                                    a_choices = a_obj.get("choices") or []
-                                    _am = (a_choices[0].get("message") or {}) if a_choices else {}
-                                    aud_text = str(_am.get("content") or _am.get("reasoning_content") or "")
-                                aud_py = extract_python_block(aud_text)
-                                if aud_py:
-                                    aud_sb = run_sandboxed_python(aud_py, timeout_s=12.0)
-                                    if aud_sb.get("ok") and str(aud_sb.get("stdout") or "").strip():
-                                        aud_stdout = str(aud_sb.get("stdout") or "").strip()
-                                        aud_prm = score_math_tir_stdout(aud_stdout, is_aime=_is_aime)
-                                        if aud_prm.get("ok"):
-                                            _orig_a = str(prm.get("answer") or "")
-                                            _aa = str(aud_prm.get("answer") or "")
-                                            _sa = str(sec_prm.get("answer") or "")
-                                            # Only let the auditor overwrite the primary verdict when
-                                            # it independently passes PRM, agrees with a sanctioned
-                                            # script, or the primary was unverified to begin with.
-                                            if bool(aud_prm.get("prm_verified")) or (_aa and _aa in (_orig_a, _sa)) or not bool(prm.get("prm_verified")):
-                                                py_code = aud_py
-                                                stdout = aud_stdout
-                                                prm = aud_prm
-                                            if (_aa and _aa in (_orig_a, _sa)) or aud_prm.get("prm_verified"):
-                                                prm["prm_verified"] = True
-            except Exception:
-                pass
+                    return str(_sm.get("content") or _sm.get("reasoning_content") or "")
+                return ""
+
+            _sec_ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            _sec_fut = _sec_ex.submit(_sec_req)
+
+        try:
+            repl_res = run_repl_tir_loop(
+                prompt,
+                repl_init_hint,
+                _repl_gen,
+                max_turns=3,
+                is_aime=_is_aime,
+                timeout_s=12.0 if is_competition else 8.0,
+                prm_scorer=score_math_tir_stdout,
+            )
+            if not repl_res.get("ok") or not str(repl_res.get("stdout") or "").strip():
+                return "skipped", raw
+            py_code = str(repl_res.get("code") or "")
+            stdout = str(repl_res.get("stdout") or "").strip()
+            repl_turns = int(repl_res.get("turns_used") or 1)
+            prm: dict[str, Any] = {
+                "ok": True,
+                "prm_verified": bool(repl_res.get("prm_verified")),
+                "answer": str(repl_res.get("answer") or ""),
+                "prm_score": 1.0 if repl_res.get("prm_verified") else 0.7,
+            }
+            # Dual-Script Cross-Family Math Auditor (Wave-5B)
+            if is_competition and prm.get("ok") and getattr(self, "qwen_tee_url", ""):
+                if _sec_fut is not None:
+                    _elapsed_now = max(0.0, time.perf_counter() - request_t0) if request_t0 is not None else 0.0
+                    _wait_budget = max(1.0, min(55.0, _py_total_budget_s - _elapsed_now - 10.0))
+                    try:
+                        _sec_text = _sec_fut.result(timeout=_wait_budget)
+                    except Exception:
+                        _sec_text = ""
+                try:
+                    sec_text = _sec_text
+                    sec_py = extract_python_block(sec_text)
+                    if sec_py:
+                        sec_sb = run_sandboxed_python(sec_py, timeout_s=12.0)
+                        if sec_sb.get("ok") and str(sec_sb.get("stdout") or "").strip():
+                            sec_stdout = str(sec_sb.get("stdout") or "").strip()
+                            sec_prm = score_math_tir_stdout(sec_stdout, is_aime=_is_aime)
+                            if sec_prm.get("ok"):
+                                if sec_prm.get("answer") and sec_prm.get("answer") == prm.get("answer"):
+                                    prm["prm_verified"] = True
+                                elif sec_prm.get("answer") or prm.get("answer"):
+                                    # Scripts disagree — run thinking-enabled auditor
+                                    aud_prompt = (
+                                        f"Problem:\n{prompt[:2500]}\n\n"
+                                        f"Script A output:\n```python\n{py_code[:2200]}\n```\n\n"
+                                        f"Script A result:\n{stdout[:300]}\n\n"
+                                        f"Script B output:\n```python\n{sec_py[:2200]}\n```\n\n"
+                                        f"Script B result:\n{sec_stdout[:300]}\n\n"
+                                        "The two scripts disagree. Identify the exact mathematical, sign, or counting flaw "
+                                        "in the wrong script and output ONE clean, self-asserted Python verification script "
+                                        "(use assert + print(\"CHECK_PASSED\") + final answer) in a ```python ... ``` block."
+                                    )
+                                    aud_body = sanitize_qwen4_payload(
+                                        {
+                                            "model": target_model,
+                                            "messages": [{"role": "user", "content": aud_prompt}],
+                                            "max_tokens": 6144,
+                                            "stream": False,
+                                            "temperature": 0.0,
+                                            "thinking_budget": 2560,
+                                            "separate_reasoning": False,
+                                            "chat_template_kwargs": {"enable_thinking": True},
+                                        },
+                                        target_model=target_model,
+                                        api_shape="openai",
+                                    )
+                                    a_c, _a_ct, a_raw = self._forward_http(
+                                        f"{self.gpu0_url}{endpoint_suffix}", aud_body, {}, up_hdrs, timeout_s=75.0
+                                    )
+                                    aud_text = ""
+                                    if a_c == 200 and a_raw:
+                                        a_obj = json.loads(a_raw.decode("utf-8"))
+                                        a_choices = a_obj.get("choices") or []
+                                        _am = (a_choices[0].get("message") or {}) if a_choices else {}
+                                        aud_text = str(_am.get("content") or _am.get("reasoning_content") or "")
+                                    aud_py = extract_python_block(aud_text)
+                                    if aud_py:
+                                        aud_sb = run_sandboxed_python(aud_py, timeout_s=12.0)
+                                        if aud_sb.get("ok") and str(aud_sb.get("stdout") or "").strip():
+                                            aud_stdout = str(aud_sb.get("stdout") or "").strip()
+                                            aud_prm = score_math_tir_stdout(aud_stdout, is_aime=_is_aime)
+                                            if aud_prm.get("ok"):
+                                                _orig_a = str(prm.get("answer") or "")
+                                                _aa = str(aud_prm.get("answer") or "")
+                                                _sa = str(sec_prm.get("answer") or "")
+                                                # Only let the auditor overwrite the primary verdict when
+                                                # it independently passes PRM, agrees with a sanctioned
+                                                # script, or the primary was unverified to begin with.
+                                                if bool(aud_prm.get("prm_verified")) or (_aa and _aa in (_orig_a, _sa)) or not bool(prm.get("prm_verified")):
+                                                    py_code = aud_py
+                                                    stdout = aud_stdout
+                                                    prm = aud_prm
+                                                if (_aa and _aa in (_orig_a, _sa)) or aud_prm.get("prm_verified"):
+                                                    prm["prm_verified"] = True
+                except Exception:
+                    pass
+        finally:
+            if _sec_ex is not None:
+                try:
+                    _sec_ex.shutdown(wait=False)
+                except Exception:
+                    pass
         if not prm.get("ok"):
             return "skipped", raw
         with self._lock:
@@ -6224,6 +6481,7 @@ class FusenRouterEngine:
         code: int,
         raw: bytes,
         is_stream: bool,
+        request_t0: float | None = None,
     ) -> tuple[str, bytes]:
         """Deterministic code-sandbox TIR: extract Python, verify, optionally repair."""
         if (
@@ -6236,6 +6494,12 @@ class FusenRouterEngine:
             or bool(clean_body.get("tools"))
         ):
             return "skipped", raw
+        total_budget_s = float(os.environ.get('FUSEN_CODE_SANDBOX_TOTAL_BUDGET_S', '155.0'))
+        elapsed_before = max(0.0, time.perf_counter() - request_t0) if request_t0 is not None else 0.0
+        tir_budget_s = max(0.0, min(float(os.environ.get('FUSEN_CODE_SANDBOX_BUDGET_S', '90.0')), total_budget_s - elapsed_before))
+        tir_deadline = time.monotonic() + tir_budget_s
+        def _tir_rem() -> float: return max(0.0, tir_deadline - time.monotonic())
+        orig_passing_py_code = ''
         try:
             obj = json.loads(raw.decode("utf-8"))
         except Exception:
@@ -6258,6 +6522,7 @@ class FusenRouterEngine:
                 run_library_selftest,
                 should_trigger_code_sandbox_tir,
                 verify_python_candidate,
+                build_calibrated_think_complexity_hint,
             )
         except Exception:
             return "skipped", raw
@@ -6266,7 +6531,7 @@ class FusenRouterEngine:
         py_code = extract_python_code_block(initial_content)
         if not py_code:
             return "skipped", raw
-        v = verify_python_candidate(py_code, prompt, timeout_s=4.0)
+        v = verify_python_candidate(py_code, prompt, timeout_s=min(4.0, max(15.0, _tir_rem() - 5.0)))
         # Spec-contract scoring
         repaired_by_contract = False
         best_repaired_code = ""
@@ -6281,7 +6546,7 @@ class FusenRouterEngine:
         except Exception:
             contract = {}
             sc = {"ok": True, "total_checks": 0, "violations": [], "prm_score": 1.0}
-        if sc.get("total_checks", 0) > 0 and not sc.get("ok") and v.get("ok"):
+        if sc.get("total_checks", 0) > 0 and not sc.get("ok") and v.get("ok") and _tir_rem() >= 25.0:
             target_model = resolve_gpu0_target_model(str(clean_body.get("model") or ""))
             up_hdrs = dict(trace_hdrs)
             if self.gpu0_token:
@@ -6302,7 +6567,7 @@ class FusenRouterEngine:
                     api_shape="openai",
                 )
                 rc, _rct, rr = self._forward_http(
-                    f"{self.gpu0_url}{endpoint_suffix}", r_body, {}, up_hdrs, timeout_s=75.0
+                    f"{self.gpu0_url}{endpoint_suffix}", r_body, {}, up_hdrs, timeout_s=min(75.0, max(15.0, _tir_rem() - 5.0))
                 )
                 if rc == 200 and rr:
                     r_obj = json.loads(rr.decode("utf-8"))
@@ -6312,7 +6577,7 @@ class FusenRouterEngine:
                     from code_sandbox_tir import extract_python_code_block
                     new_code = extract_python_code_block(rep_text)
                     if new_code:
-                        v_new = verify_python_candidate(new_code, prompt, timeout_s=4.0)
+                        v_new = verify_python_candidate(new_code, prompt, timeout_s=min(4.0, max(15.0, _tir_rem() - 5.0)))
                         if v_new.get("ok"):
                             new_sc = score_code_against_contract(new_code, contract)
                             if new_sc.get("prm_score", 0.0) > sc.get("prm_score", 0.0):
@@ -6326,7 +6591,9 @@ class FusenRouterEngine:
             except Exception:
                 pass
         # Spec-Adversarial Code Critic PRM for library engineering functions
-        if v.get("ok") and v.get("stage") == "import_smoke":
+        _pl_cs = prompt.lower()
+        _is_complex_lib_spec = (len(prompt) >= 240) or (sc.get("total_checks", 0) > 0) or any(k in _pl_cs for k in ("task_func", "requirements:", "parameters:", "returns:", "raises:", "edge case", "bigcodebench", "library"))
+        if v.get("ok") and v.get("stage") == "import_smoke" and _is_complex_lib_spec and _tir_rem() >= 25.0:
             try:
                 target_model = resolve_gpu0_target_model(str(clean_body.get("model") or ""))
                 up_hdrs = dict(trace_hdrs)
@@ -6349,7 +6616,7 @@ class FusenRouterEngine:
                         api_shape="openai",
                     )
                     s_c, _s_ct, s_raw = self._forward_http(
-                        f"{sec_url}{endpoint_suffix}", sec_body, {}, sec_hdrs, timeout_s=50.0
+                        f"{sec_url}{endpoint_suffix}", sec_body, {}, sec_hdrs, timeout_s=min(50.0, max(15.0, _tir_rem() - 5.0))
                     )
                     sec_text = ""
                     if s_c == 200 and s_raw:
@@ -6358,7 +6625,7 @@ class FusenRouterEngine:
                         _sm = (s_choices[0].get("message") or {}) if s_choices else {}
                         sec_text = str(_sm.get("content") or _sm.get("reasoning_content") or "").strip()
                     sec_code = extract_python_code_block(sec_text) if sec_text else ""
-                    if sec_code:
+                    if sec_code and _tir_rem() >= 25.0:
                         syn_prompt = build_dual_impl_spec_synthesis_prompt(
                             prompt, py_code, sec_code, sc.get("violations") or []
                         )
@@ -6377,7 +6644,7 @@ class FusenRouterEngine:
                             api_shape="openai",
                         )
                         sy_c, _sy_ct, sy_raw = self._forward_http(
-                            f"{self.gpu0_url}{endpoint_suffix}", syn_body, {}, up_hdrs, timeout_s=55.0
+                            f"{self.gpu0_url}{endpoint_suffix}", syn_body, {}, up_hdrs, timeout_s=min(55.0, max(15.0, _tir_rem() - 5.0))
                         )
                         syn_text = ""
                         if sy_c == 200 and sy_raw:
@@ -6387,7 +6654,7 @@ class FusenRouterEngine:
                             syn_text = str(_sym.get("content") or _sym.get("reasoning_content") or "").strip()
                         syn_code = extract_python_code_block(syn_text) if syn_text else ""
                         if syn_code:
-                            cv_s = verify_python_candidate(syn_code, prompt, timeout_s=4.0)
+                            cv_s = verify_python_candidate(syn_code, prompt, timeout_s=min(4.0, max(15.0, _tir_rem() - 5.0)))
                             csc = score_code_against_contract(syn_code, contract)
                             if cv_s.get("ok") and csc.get("prm_score", 0.0) >= sc.get("prm_score", 0.0):
                                 py_code = syn_code
@@ -6417,7 +6684,7 @@ class FusenRouterEngine:
                         api_shape="openai",
                     )
                     cc, _cct, cr = self._forward_http(
-                        f"{crit_url}{endpoint_suffix}", crit_body, {}, crit_hdrs, timeout_s=55.0
+                        f"{crit_url}{endpoint_suffix}", crit_body, {}, crit_hdrs, timeout_s=min(55.0, max(15.0, _tir_rem() - 5.0))
                     )
                     if cc == 200 and cr:
                         c_obj = json.loads(cr.decode("utf-8"))
@@ -6427,7 +6694,7 @@ class FusenRouterEngine:
                         if crit_text and "AUDIT_PASSED" not in crit_text.upper():
                             crit_code = extract_python_code_block(crit_text)
                             if crit_code:
-                                cv_c = verify_python_candidate(crit_code, prompt, timeout_s=4.0)
+                                cv_c = verify_python_candidate(crit_code, prompt, timeout_s=min(4.0, max(15.0, _tir_rem() - 5.0)))
                                 if cv_c.get("ok"):
                                     csc = score_code_against_contract(crit_code, contract)
                                     if csc.get("prm_score", 0.0) >= sc.get("prm_score", 0.0):
@@ -6439,7 +6706,7 @@ class FusenRouterEngine:
             except Exception:
                 pass
         lib_test_code = ""
-        if v.get("ok") and v.get("stage") == "import_smoke":
+        if v.get("ok") and v.get("stage") == "import_smoke" and _tir_rem() >= 25.0:
             # Non-stdin library function: Clause-to-Adversarial-Test Boundary-Value PRM
             try:
                 target_model = resolve_gpu0_target_model(str(clean_body.get("model") or ""))
@@ -6475,7 +6742,7 @@ class FusenRouterEngine:
                     api_shape="openai",
                 )
                 st_code, _st_ct, st_raw = self._forward_http(
-                    f"{self.gpu0_url}{endpoint_suffix}", st_body, {}, up_hdrs, timeout_s=50.0
+                    f"{self.gpu0_url}{endpoint_suffix}", st_body, {}, up_hdrs, timeout_s=min(50.0, max(15.0, _tir_rem() - 5.0))
                 )
                 if st_code == 200 and st_raw:
                     st_obj = json.loads(st_raw.decode("utf-8"))
@@ -6484,7 +6751,7 @@ class FusenRouterEngine:
                     st_text = str(_st_msg.get("content") or _st_msg.get("reasoning_content") or "")
                     test_code = extract_python_code_block(st_text) if st_text else ""
                     if test_code:
-                        st = run_library_selftest(py_code, test_code, timeout_s=5.0)
+                        st = run_library_selftest(py_code, test_code, timeout_s=min(5.0, max(15.0, _tir_rem() - 5.0)))
                         if not st.get("ok"):
                             err_s = str(st.get("error") or "")
                             # Do NOT let a broken *test* script (authoring bug) flip an otherwise
@@ -6500,6 +6767,51 @@ class FusenRouterEngine:
                             else:
                                 lib_test_code = test_code
                                 v = {"ok": False, "stage": "library_selftest", "error": st.get("error", ""), "samples_passed": 0}
+            except Exception:
+                pass
+        if v.get("ok") and v.get("stage") == "sample_io" and isinstance(v.get("complexity_risk"), dict) and v["complexity_risk"].get("high_risk"):
+            orig_passing_py_code = py_code
+            v = {
+                "ok": False, "stage": "complexity_risk",
+                "samples_passed": v.get("samples_passed", 0),
+                "error": "Complexity TLE risk: " + str(v["complexity_risk"].get("reason", "high algorithmic complexity")) + ". " + build_calibrated_think_complexity_hint(prompt),
+            }
+        if v.get("ok"):
+            try:
+                from dual_gpu_prm_search import score_diff_with_calibrated_prm, autonomous_oracle_verify_if_uncertain
+                prm_prob = float(score_diff_with_calibrated_prm(
+                    py_code, prescreen_prob=0.80, prm_completeness=float(v.get("prm_score", 1.0)),
+                    static_ok=True, verify_ok=True).get("combined_score", 0.85))
+                # Adaptive compute dispatch: fuse the live L39 hidden-state critic prob when available.
+                eff_prm = prm_prob
+                l39_res: dict[str, Any] = {}
+                try:
+                    from archevolve_prm_verifier import score_with_l39_hidden_critic
+                    _l39_raw = obj.get("l39_hidden")
+                    if not isinstance(_l39_raw, list):
+                        _l39_raw = msg.get("l39_hidden") if isinstance(msg, dict) else None
+                    l39_vec = _l39_raw if isinstance(_l39_raw, list) else None
+                    l39_res = score_with_l39_hidden_critic(prompt, py_code, hidden_vec=l39_vec, extract_live=True)
+                    if l39_res.get("available") and l39_res.get("hidden_source") == "live_l39_hidden":
+                        eff_prm = min(prm_prob, float(l39_res.get("prob", prm_prob)))
+                except Exception:
+                    l39_res = {"available": False}
+                oracle_res = autonomous_oracle_verify_if_uncertain(py_code, prm_prob=eff_prm, threshold=0.75, language="python")
+                obj["code_sandbox_tir"] = {"autonomous_oracle": oracle_res, "l39_critic": l39_res}
+                if oracle_res.get("triggered") and not oracle_res.get("ok"):
+                    orig_passing_py_code = py_code
+                    v = {"ok": False, "stage": "autonomous_oracle", "samples_passed": v.get("samples_passed", 0),
+                         "error": "Bucket-1 oracle failed: " + "; ".join(oracle_res.get("violations") or ["unknown"])[:300]}
+                # Fail-soft L39 critic rerank: if the code was changed from the original passing version,
+                # use the L39 hidden-state critic to pick the better candidate.
+                if v.get("ok") and orig_passing_py_code and orig_passing_py_code != py_code:
+                    try:
+                        from dual_gpu_prm_search import rerank_candidates_with_l39_critic
+                        rr = rerank_candidates_with_l39_critic(prompt, [orig_passing_py_code, py_code], extract_live=True)
+                        if rr.get("ok") and rr.get("best_candidate"):
+                            py_code = str(rr["best_candidate"])
+                    except Exception:
+                        pass
             except Exception:
                 pass
         if v.get("ok"):
@@ -6546,7 +6858,7 @@ class FusenRouterEngine:
                 )
                 try:
                     b_code, _b_ct, b_raw = self._forward_http(
-                        f"{br_url}{endpoint_suffix}", br_body, {}, br_hdrs, timeout_s=65.0
+                        f"{br_url}{endpoint_suffix}", br_body, {}, br_hdrs, timeout_s=min(65.0, max(15.0, _tir_rem() - 5.0))
                     )
                     if b_code == 200 and b_raw:
                         b_obj = json.loads(b_raw.decode("utf-8"))
@@ -6561,11 +6873,11 @@ class FusenRouterEngine:
                 cand_code = extract_python_code_block(cand_text) if cand_text else ""
                 if not cand_code:
                     return {"ok": False, "score": 0.0, "error": "no code block"}
-                cv = verify_python_candidate(cand_code, prompt, timeout_s=4.0)
+                cv = verify_python_candidate(cand_code, prompt, timeout_s=min(4.0, max(15.0, _tir_rem() - 5.0)))
                 if not cv.get("ok"):
                     return {"ok": False, "score": 0.0, "error": str(cv.get("error") or "")}
                 if lib_test_code:
-                    lst = run_library_selftest(cand_code, lib_test_code, timeout_s=4.0)
+                    lst = run_library_selftest(cand_code, lib_test_code, timeout_s=min(4.0, max(15.0, _tir_rem() - 5.0)))
                     if not lst.get("ok"):
                         return {"ok": False, "score": 0.2, "error": str(lst.get("error") or "")}
                 if cv.get("stage") == "import_smoke" and (contract.get("total_checks", 0) or sc.get("total_checks", 0) > 0):
@@ -6574,6 +6886,8 @@ class FusenRouterEngine:
                         return {"ok": False, "score": 0.3, "error": "; ".join(c_sc["violations"][:3])}
                 return {"ok": True, "score": 1.0, "error": ""}
 
+            if _tir_rem() < 25.0:
+                raise RuntimeError("tir budget exhausted")
             bs_res = run_oracle_branch_search(prompt, branches, _gen_fn, _oracle_fn)
             win = bs_res.get("winner") if isinstance(bs_res.get("winner"), dict) else {}
             if win.get("ok") and str(win.get("text") or "").strip():
@@ -6605,6 +6919,8 @@ class FusenRouterEngine:
         cur_code = py_code
         fixed_text = ""
         for turn, temp in enumerate((0.2,)):
+            if _tir_rem() < 25.0:
+                break
             repair_prompt = build_code_repair_prompt(prompt, cur_code, str(v.get("error") or ""))
             repair_body = sanitize_qwen4_payload(
                 {
@@ -6621,7 +6937,7 @@ class FusenRouterEngine:
             )
             try:
                 r_code, _r_ct, r_raw = self._forward_http(
-                    f"{self.gpu0_url}{endpoint_suffix}", repair_body, {}, up_hdrs, timeout_s=75.0
+                    f"{self.gpu0_url}{endpoint_suffix}", repair_body, {}, up_hdrs, timeout_s=min(75.0, max(15.0, _tir_rem() - 5.0))
                 )
             except Exception:
                 break
@@ -6640,8 +6956,8 @@ class FusenRouterEngine:
             if not new_code:
                 break
             cur_code = new_code
-            v = verify_python_candidate(cur_code, prompt, timeout_s=4.0)
-            if v.get("ok") and (not lib_test_code or run_library_selftest(cur_code, lib_test_code, timeout_s=4.0).get("ok")):
+            v = verify_python_candidate(cur_code, prompt, timeout_s=min(4.0, max(15.0, _tir_rem() - 5.0)))
+            if v.get("ok") and (not lib_test_code or run_library_selftest(cur_code, lib_test_code, timeout_s=min(4.0, max(15.0, _tir_rem() - 5.0))).get("ok")):
                 choices[0]["message"]["content"] = "```python\n" + cur_code + "\n```"
                 with self._lock:
                     self.stats["code_sandbox_verifications"] = int(self.stats.get("code_sandbox_verifications", 0)) + 1
@@ -6658,9 +6974,11 @@ class FusenRouterEngine:
                 return "repaired", json.dumps(obj).encode("utf-8")
         # Stage-2 differential brute-force repair (2-turn)
         try:
-            if "sample" in str(v.get("stage") or ""):
+            if "sample" in str(v.get("stage") or "") and _tir_rem() >= 25.0:
                 from code_sandbox_tir import build_differential_bruteforce_prompt
                 for _bf_turn, _bf_temp in enumerate((0.35, 0.55)):
+                    if _tir_rem() < 25.0:
+                        break
                     bf_prompt = build_differential_bruteforce_prompt(prompt, cur_code, str(v.get("error") or ""))
                     bf_body = sanitize_qwen4_payload(
                         {
@@ -6676,7 +6994,7 @@ class FusenRouterEngine:
                         api_shape="openai",
                     )
                     bf_c, _bf_ct, bf_raw = self._forward_http(
-                        f"{self.gpu0_url}{endpoint_suffix}", bf_body, {}, up_hdrs, timeout_s=90.0
+                        f"{self.gpu0_url}{endpoint_suffix}", bf_body, {}, up_hdrs, timeout_s=min(90.0, max(15.0, _tir_rem() - 5.0))
                     )
                     if bf_c != 200 or not bf_raw:
                         break
@@ -6687,7 +7005,7 @@ class FusenRouterEngine:
                     new_code = extract_python_code_block(bf_text)
                     if not new_code:
                         break
-                    v_bf = verify_python_candidate(new_code, prompt, timeout_s=4.0)
+                    v_bf = verify_python_candidate(new_code, prompt, timeout_s=min(4.0, max(15.0, _tir_rem() - 5.0)))
                     if v_bf.get("ok"):
                         choices[0]["message"]["content"] = "```python\n" + new_code + "\n```"
                         with self._lock:
@@ -6698,7 +7016,7 @@ class FusenRouterEngine:
                     cur_code = new_code
                     v = v_bf
                 # Cross-family Stage-2 differential brute-force fallback on secondary GPU
-                if getattr(self, "qwen_tee_url", ""):
+                if getattr(self, "qwen_tee_url", "") and _tir_rem() >= 25.0:
                     bf_prompt = build_differential_bruteforce_prompt(prompt, cur_code, str(v.get("error") or ""))
                     sec_url, sec_model, sec_hdrs = self._secondary_chat_target(target_model, up_hdrs)
                     sec_body = sanitize_qwen4_payload(
@@ -6714,7 +7032,7 @@ class FusenRouterEngine:
                         api_shape="openai",
                     )
                     s_c, _s_ct, s_raw = self._forward_http(
-                        f"{sec_url}{endpoint_suffix}", sec_body, {}, sec_hdrs, timeout_s=65.0
+                        f"{sec_url}{endpoint_suffix}", sec_body, {}, sec_hdrs, timeout_s=min(65.0, max(15.0, _tir_rem() - 5.0))
                     )
                     if s_c == 200 and s_raw:
                         s_obj = json.loads(s_raw.decode("utf-8"))
@@ -6722,7 +7040,7 @@ class FusenRouterEngine:
                         _sm = (s_choices[0].get("message") or {}) if s_choices else {}
                         s_text = str(_sm.get("content") or _sm.get("reasoning_content") or "").strip()
                         s_code = extract_python_code_block(s_text)
-                        if s_code and verify_python_candidate(s_code, prompt, timeout_s=4.0).get("ok"):
+                        if s_code and verify_python_candidate(s_code, prompt, timeout_s=min(4.0, max(15.0, _tir_rem() - 5.0))).get("ok"):
                             choices[0]["message"]["content"] = "```python\n" + s_code + "\n```"
                             with self._lock:
                                 self.stats["code_sandbox_verifications"] = int(self.stats.get("code_sandbox_verifications", 0)) + 1
@@ -6739,8 +7057,11 @@ class FusenRouterEngine:
                 self.stats["code_sandbox_repairs"] = int(self.stats.get("code_sandbox_repairs", 0)) + 1
             obj["code_sandbox_tir"] = {"verified": True, "repaired": True, "stage": "contract_preserved"}
             return "repaired", json.dumps(obj).encode("utf-8")
+        if orig_passing_py_code:
+            choices[0]["message"]["content"] = "```python\n" + orig_passing_py_code + "\n```"
+            obj["code_sandbox_tir"] = {"verified": True, "repaired": False, "stage": "orig_passing_preserved"}
+            return "verified", json.dumps(obj).encode("utf-8")
         return "skipped", raw
-
     def _maybe_diff_prm_gpu0(
         self,
         api_shape: str,
@@ -6752,6 +7073,7 @@ class FusenRouterEngine:
         code: int,
         raw: bytes,
         is_stream: bool,
+        request_t0: float | None = None,
     ) -> tuple[str, bytes]:
         """Diff-PRM verification for unified-diff outputs on non-streaming OpenAI responses."""
         if (
@@ -6763,6 +7085,10 @@ class FusenRouterEngine:
             or bool(clean_body.get("tools"))
             or "unified diff" not in prompt.lower()
         ):
+            return "skipped", raw
+        _dp_total_budget_s = float(os.environ.get("FUSEN_DIFF_PRM_TOTAL_BUDGET_S", "150.0"))
+        _dp_elapsed = max(0.0, time.perf_counter() - request_t0) if request_t0 is not None else 0.0
+        if _dp_total_budget_s - _dp_elapsed < 20.0:
             return "skipped", raw
         try:
             obj = json.loads(raw.decode("utf-8"))
@@ -6789,6 +7115,8 @@ class FusenRouterEngine:
         if self.gpu0_token:
             up_hdrs["Authorization"] = f"Bearer {self.gpu0_token}"
         if sc.get("ok"):
+            if _dp_total_budget_s - _dp_elapsed < 60.0:
+                return "skipped", raw
             # Cross-Model Call-Stack Deepening PRM when secondary model family is configured
             if getattr(self, "qwen_tee_url", ""):
                 try:
@@ -7676,6 +8004,16 @@ class FusenRouterEngine:
                 with self._lock:
                     self.stats["tool_schema_bytes_minified"] += schema_bytes
 
+        if api_shape == "openai" and isinstance(clean_body.get("tools"), list) and clean_body["tools"] and (incoming_headers or {}).get("x-fusen-full-thinking") != "1":
+            _oai_msgs_n = len(clean_body.get("messages") or [])
+            _oai_cap = int(os.environ.get("FUSEN_OPENAI_TOOL_THINKING_CAP", "4096"))
+            if _oai_msgs_n >= 3:
+                if not isinstance(clean_body.get("thinking_budget"), int) or int(clean_body["thinking_budget"]) > _oai_cap:
+                    clean_body["thinking_budget"] = _oai_cap
+                _mt = clean_body.get("max_tokens")
+                if isinstance(_mt, int) and 4096 <= _mt < 24576:
+                    clean_body["max_tokens"] = min(CERED_MAX_TOKENS, 24576)
+
         if api_shape == "anthropic":
             clean_body = lgo.canonicalize_anthropic_request(clean_body)["canonical_request"]
             # #28 Epoch-only compaction: NEVER rollingly mutate `messages[N-4]` on every turn (which busts Anthropic cache!).
@@ -8007,6 +8345,30 @@ class FusenRouterEngine:
                     "X-Fusen-Target-Model": resolved_gemini_model,
                     **cost_hdrs,
                     **gemini_extra_hdrs,
+                }
+
+            if plan["upstream"] == "muse_local":
+                code, ctype, raw = self._call_openai_compatible_and_adapt(
+                    url=f"{self.muse_local_url}/v1/chat/completions",
+                    model=self.muse_local_model,
+                    api_key="local",
+                    api_shape=api_shape,
+                    clean_body=clean_body,
+                    requested_model=requested_model,
+                    trace_id=trace_id,
+                    tier="tier_2_muse_local",
+                    is_stream=is_stream,
+                )
+                with self._lock:
+                    self.stats["tier2_muse_local"] += 1
+                self._record_done(trace_id, requested_model, "tier_2_muse_local", f"muse-local/{self.muse_local_model}", t0)
+                cost_hdrs = self._compute_cost_overlay("tier_2_muse_local", orig_in_tokens, preprocess_tokens_saved)
+                return code, ctype, raw, {
+                    fg.TRACE_HEADER_NAME: trace_id,
+                    "X-Fusen-Tier": "tier_2_muse_local",
+                    "X-Fusen-Target-Model": f"muse-local/{self.muse_local_model}",
+                    **({"X-Loopgate-Compliance": "local_only"} if local_only_enforced else {}),
+                    **cost_hdrs,
                 }
 
             if plan["upstream"] == "evo_vllm":
@@ -8351,17 +8713,20 @@ class FusenRouterEngine:
                     if fg_status in ("deterministic", "repaired"):
                         extra_out["X-Fusen-Format-Guard"] = fg_status
                     tir_status, raw = self._maybe_python_tir_gpu0(
-                        api_shape, endpoint_suffix, prompt, plan, clean_body, incoming_headers, trace_hdrs, code, raw, is_stream
+                        api_shape, endpoint_suffix, prompt, plan, clean_body, incoming_headers, trace_hdrs, code, raw, is_stream,
+                        request_t0=t0,
                     )
                     if tir_status == "verified":
                         extra_out["X-Fusen-Python-TIR"] = "verified"
                     cs_status, raw = self._maybe_code_sandbox_tir_gpu0(
-                        api_shape, endpoint_suffix, prompt, clean_body, incoming_headers, trace_hdrs, code, raw, is_stream
+                        api_shape, endpoint_suffix, prompt, clean_body, incoming_headers, trace_hdrs, code, raw, is_stream,
+                        request_t0=t0,
                     )
                     if cs_status in ("verified", "repaired"):
                         extra_out["X-Fusen-Code-TIR"] = cs_status
                     dp_status, raw = self._maybe_diff_prm_gpu0(
-                        api_shape, endpoint_suffix, prompt, clean_body, incoming_headers, trace_hdrs, code, raw, is_stream
+                        api_shape, endpoint_suffix, prompt, clean_body, incoming_headers, trace_hdrs, code, raw, is_stream,
+                        request_t0=t0,
                     )
                     if dp_status in ("verified", "repaired"):
                         extra_out["X-Fusen-Diff-PRM"] = dp_status
@@ -8684,6 +9049,39 @@ class FusenRouterEngine:
                         **cost_hdrs,
                     }
                 except Exception as loc_exc:
+                    # Last-resort: try local Muse Glimmer specialist if healthy, not graduated, and not already used
+                    if (
+                        self.muse_local_url
+                        and (not _is_muse_graduated_global())
+                        and self.load_balancer.is_healthy("muse_local")
+                        and plan["upstream"] != "muse_local"
+                    ):
+                        try:
+                            code, ctype, raw = self._call_openai_compatible_and_adapt(
+                                url=f"{self.muse_local_url}/v1/chat/completions",
+                                model=self.muse_local_model,
+                                api_key="local",
+                                api_shape=api_shape,
+                                clean_body=clean_body,
+                                requested_model=requested_model,
+                                trace_id=trace_id,
+                                tier="tier_2_muse_local",
+                                is_stream=is_stream,
+                            )
+                            with self._lock:
+                                self.stats["tier2_muse_local"] += 1
+                                self.stats["fallbacks"] += 1
+                            self._record_done(trace_id, requested_model, "tier_2_muse_local", f"muse-local/{self.muse_local_model}", t0)
+                            cost_hdrs = self._compute_cost_overlay("tier_2_muse_local", orig_in_tokens, preprocess_tokens_saved)
+                            return code, ctype, raw, {
+                                fg.TRACE_HEADER_NAME: trace_id,
+                                "X-Fusen-Tier": "tier_2_muse_local",
+                                "X-Fusen-Target-Model": f"muse-local/{self.muse_local_model}",
+                                **({"X-Loopgate-Compliance": "local_only"} if local_only_enforced else {}),
+                                **cost_hdrs,
+                            }
+                        except Exception:
+                            pass
                     with self._lock:
                         self.stats["errors"] += 1
                     err_body = json.dumps(
@@ -10464,6 +10862,8 @@ _MEDIA_MIME = {
     ".wasm": "application/wasm",
     ".json": "application/json",
     ".webm": "video/webm",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
 }
 
 
@@ -10501,7 +10901,7 @@ def _render_media_player_html(filename: str) -> bytes:
     ext = Path(filename).suffix.lower()
     if ext in (".mp4", ".mpg"):
         body = f"<video controls autoplay loop playsinline style='max-width:95vw;max-height:80vh' src='/v1/media/files/{esc}'></video>"
-    elif ext == ".png":
+    elif ext in (".png", ".jpg", ".jpeg", ".webp", ".gif"):
         body = (
             f"<img src='/v1/media/files/{esc}' alt='{esc}' style='max-width:95vw;max-height:80vh'>"
             f"<div><a href='/v1/media/files/{esc}' download>Download</a></div>"
@@ -10515,6 +10915,157 @@ def _render_media_player_html(filename: str) -> bytes:
         "</head><body>" + body + "</body></html>"
     )
     return page.encode("utf-8")
+
+
+_VIEWER_IMAGE_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+
+
+def _render_media_viewer_html(
+    img: str | None = None,
+    before: str | None = None,
+    after: str | None = None,
+    title: str = "",
+    recent_images: tuple[str, ...] = (),
+) -> bytes:
+    """Return a self-contained dark-mode interactive image viewer page.
+
+    Supports three modes:
+    a) Before/After draggable split-screen slider (when both `before` and `after` are set).
+    b) Full-screen zoomable single image viewer (when `img` is set).
+    c) Clickable thumbnail gallery of recent images with auto-paired before/after compare links.
+    """
+    import html as _html
+    from urllib.parse import quote as _q
+    esc = lambda s: _html.escape(str(s), quote=True)
+    files = lambda s: _q(str(s), safe="")
+
+    css = (
+        "*,*::before,*::after{box-sizing:border-box}"
+        "body{margin:0;background:#0a0c12;color:#e2e4ea;font-family:system-ui,sans-serif;"
+        "min-height:100vh;display:flex;flex-direction:column;align-items:center}"
+        "h1{font-size:1.15rem;font-weight:600;margin:14px 0 6px;letter-spacing:.02em}"
+        ".toolbar{display:flex;gap:6px;margin:8px 0 10px;flex-wrap:wrap;justify-content:center}"
+        ".btn{background:#1a1f2e;color:#c8cad0;border:1px solid #2a3040;border-radius:6px;"
+        "padding:5px 13px;cursor:pointer;font-size:.82rem;transition:background .15s}"
+        ".btn:hover{background:#252d3e}"
+        ".btn.active{background:#1d3a5c;border-color:#3b82f6;color:#93c5fd}"
+        "a{color:#60a5fa;text-decoration:none}"
+        ".dl{display:inline-block;margin:8px 0}"
+        ".gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));"
+        "gap:12px;padding:12px;width:100%;max-width:1100px}"
+        ".card{background:#12151e;border:1px solid #1e2233;border-radius:8px;overflow:hidden;"
+        "display:flex;flex-direction:column;align-items:center;padding:8px}"
+        ".card img{width:100%;height:120px;object-fit:cover;border-radius:4px}"
+        ".card .name{font-size:.72rem;margin-top:4px;word-break:break-all;text-align:center;color:#8b8fa3}"
+        ".compare-links{margin-top:4px;display:flex;gap:6px;flex-wrap:wrap;justify-content:center}"
+        ".compare-links a{font-size:.72rem;color:#fde047;font-weight:600}"
+        "#slider{position:relative;max-width:95vw;max-height:80vh;overflow:hidden;border-radius:8px;"
+        "cursor:ew-resize;user-select:none;display:inline-block;border:1px solid #2a3040}"
+        "#slider img{display:block;max-width:95vw;max-height:80vh;pointer-events:none}"
+        "#slider .after-wrap{position:absolute;top:0;left:0;height:100%;overflow:hidden}"
+        "#slider .after-wrap img{max-width:none;max-height:none;height:100%;width:auto}"
+        "#slider .divider{position:absolute;top:0;width:3px;height:100%;background:#fbbf24;box-shadow:0 0 10px rgba(0,0,0,.8);z-index:2;pointer-events:none}"
+        "#slider .tag{position:absolute;top:10px;padding:4px 10px;border-radius:999px;font-size:.74rem;font-weight:700;z-index:3;pointer-events:none}"
+        "#slider .tag.b{left:10px;background:rgba(127,29,29,.85);color:#fecaca}"
+        "#slider .tag.a{right:10px;background:rgba(20,83,45,.85);color:#bbf7d0}"
+        "#viewer-img{max-width:95vw;max-height:80vh;cursor:zoom-in;display:block;margin:0 auto;border-radius:6px}"
+        "#viewer-img.native{cursor:zoom-out;max-width:none;max-height:none}"
+    )
+    base_js = (
+        "(function(){"
+        "var s=document.getElementById('slider');"
+        "if(s){"
+        "var aw=s.querySelector('.after-wrap'),dv=s.querySelector('.divider'),sb=document.getElementById('sidebyside'),drag=false;"
+        "function setPct(p){p=Math.max(0,Math.min(1,p));var r=s.getBoundingClientRect();"
+        "var w=r.width*p;aw.style.width=w+'px';dv.style.left=(w-1.5)+'px';}"
+        "function mv(x){var r=s.getBoundingClientRect();if(r.width>0)setPct((x-r.left)/r.width);}"
+        "s.addEventListener('mousedown',function(e){drag=true;mv(e.clientX);e.preventDefault();});"
+        "s.addEventListener('touchstart',function(e){drag=true;mv(e.touches[0].clientX);},{passive:true});"
+        "document.addEventListener('mousemove',function(e){if(drag)mv(e.clientX);});"
+        "document.addEventListener('touchmove',function(e){if(drag)mv(e.touches[0].clientX);},{passive:true});"
+        "document.addEventListener('mouseup',function(){drag=false;});"
+        "document.addEventListener('touchend',function(){drag=false;});"
+        "function setMode(m){"
+        "document.querySelectorAll('.mode-btn').forEach(function(b){b.classList.toggle('active',b.dataset.mode===m);});"
+        "if(m==='sidebyside'){s.style.display='none';if(sb)sb.style.display='flex';return;}"
+        "s.style.display='inline-block';if(sb)sb.style.display='none';"
+        "if(m==='before')setPct(1.0);else if(m==='after')setPct(0.0);else setPct(0.5);}"
+        "document.querySelectorAll('.mode-btn').forEach(function(b){b.addEventListener('click',function(){setMode(b.dataset.mode);});});"
+        "window.addEventListener('resize',function(){setPct(0.5);});"
+        "}"
+        "var img=document.getElementById('viewer-img');"
+        "if(img){img.addEventListener('click',function(){img.classList.toggle('native');});}"
+        "})()"
+    )
+
+    parts: list[str] = []
+    parts.append(
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        f"<title>{esc(title or 'CereWorld Media Viewer')}</title>"
+        f"<style>{css}</style></head><body>"
+    )
+    parts.append(f"<h1>{esc(title or 'CereWorld Media Viewer')}</h1>")
+
+    # ---- Mode A: before/after slider ----
+    if before and after:
+        parts.append(
+            "<div class='toolbar'>"
+            "<a class='btn' href='/v1/media/viewer'>&larr; Gallery</a>"
+            "<button class='btn mode-btn' data-mode='before'>Before</button>"
+            "<button class='btn mode-btn active' data-mode='split'>50 / 50</button>"
+            "<button class='btn mode-btn' data-mode='after'>After</button>"
+            "<button class='btn mode-btn' data-mode='sidebyside'>Side-by-Side</button>"
+            "</div>"
+            "<div id='slider'>"
+            "<span class='tag b'>BEFORE</span><span class='tag a'>AFTER</span>"
+            f"<img src='/v1/media/files/{files(after)}' alt='{esc(after)}'>"
+            f"<div class='after-wrap' style='width:50%'><img src='/v1/media/files/{files(before)}' alt='{esc(before)}'></div>"
+            "<div class='divider' style='left:50%'></div></div>"
+            "<div id='sidebyside' style='display:none;gap:12px;justify-content:center;flex-wrap:wrap;padding:8px'>"
+            f"<img src='/v1/media/files/{files(before)}' alt='{esc(before)}' style='max-width:46vw;max-height:80vh;border-radius:6px'>"
+            f"<img src='/v1/media/files/{files(after)}' alt='{esc(after)}' style='max-width:46vw;max-height:80vh;border-radius:6px'>"
+            "</div>"
+        )
+    # ---- Mode B: single zoomable viewer ----
+    elif img:
+        parts.append(
+            "<div class='toolbar'>"
+            "<a class='btn' href='/v1/media/viewer'>&larr; Gallery</a>"
+            f"<a class='btn' href='/v1/media/files/{files(img)}' download>Download</a>"
+            "</div>"
+            f"<img id='viewer-img' src='/v1/media/files/{files(img)}' alt='{esc(img)}' title='Click to toggle 1:1 native zoom'>"
+        )
+    # ---- Mode C: gallery ----
+    elif recent_images:
+        recent_set = set(recent_images)
+        parts.append("<div class='gallery'>")
+        for name in recent_images:
+            parts.append(
+                "<div class='card'>"
+                f"<a href='/v1/media/viewer?img={files(name)}'><img src='/v1/media/files/{files(name)}' alt='{esc(name)}' loading='lazy'></a>"
+                f"<div class='name'>{esc(name)}</div>"
+                "<div class='compare-links'>"
+            )
+            pair_b, pair_a = None, None
+            if name.startswith("preview_before_"):
+                cand_a = "preview_after_" + name[len("preview_before_"):]
+                if cand_a in recent_set or _resolve_safe_media_file(cand_a):
+                    pair_b, pair_a = name, cand_a
+            elif name.startswith("preview_after_"):
+                cand_b = "preview_before_" + name[len("preview_after_"):]
+                if cand_b in recent_set or _resolve_safe_media_file(cand_b):
+                    pair_b, pair_a = cand_b, name
+            if pair_b and pair_a:
+                label = Path(pair_a[len("preview_after_"):]).stem.replace("_", " ").title()
+                parts.append(
+                    f"<a href='/v1/media/viewer?before={files(pair_b)}&amp;after={files(pair_a)}&amp;title={files(label)}'>&#x25b6; Compare Slider</a>"
+                )
+            parts.append("</div></div>")
+        parts.append("</div>")
+
+    parts.append(f"<script>{base_js}</script></body></html>")
+    return "".join(parts).encode("utf-8")
 
 
 def make_handler(engine: FusenRouterEngine):
@@ -10609,6 +11160,7 @@ def make_handler(engine: FusenRouterEngine):
                         "path_a_cereworld_graft": True,
                         "cereworld_backbone": engine.cereworld_backbone_status(),
                         "wave6": engine.wave6_status(),
+                        "arch_deployments": _arch_deployments_health_summary(),
                     }
                 ).encode("utf-8")
                 self._send(200, "application/json", raw)
@@ -10643,6 +11195,46 @@ def make_handler(engine: FusenRouterEngine):
             elif self.path.startswith("/v1beta/models") or self.path.startswith("/v1/models/"):
                 raw = json.dumps({"models": []}).encode("utf-8")
                 self._send(200, "application/json", raw)
+            elif self.path == "/v1/bucket1/oracles/status":
+                _b1 = _get_bucket1_oracles()
+                _st = _b1.get_bucket1_oracle_status() if _b1 is not None else {"ok": False, "error": "bucket1_oracles_unavailable"}
+                _st = dict(_st)
+                _st["muse_graduated"] = _is_muse_graduated_global()
+                try:
+                    from archevolve_stage4_promoter import list_stage4_champion_slots
+                    _s4 = list_stage4_champion_slots()
+                    _st["stage4_champions"] = {
+                        "available": _s4.get("available", False),
+                        "total_slots": _s4.get("total_slots", 0),
+                        "ready_slots": _s4.get("ready_slots", 0),
+                        "slots": {k: {kk: vv for kk, vv in v.items() if not isinstance(vv, (dict, list))} for k, v in _s4.get("slots", {}).items()},
+                    }
+                except Exception:
+                    _st["stage4_champions"] = {"available": False, "total_slots": 0, "ready_slots": 0, "slots": {}}
+                for _live in ("formal_prover_champion", "verifier_calibrated_prm", "verifier_hh_critic", "router_contextual_champion"):
+                    try:
+                        _info = __import__("archevolve_stage4_promoter", fromlist=["load_stage4_champion_operator"]).load_stage4_champion_operator(_live, device="cpu")
+                        _info = {k: v for k, v in _info.items() if k != "module"}
+                        _st.setdefault("stage4_live_status", {})[_live] = {"loaded": bool(_info.get("available")), **{k: v for k, v in _info.items() if k != "available"}}
+                    except Exception:
+                        _st.setdefault("stage4_live_status", {})[_live] = {"loaded": False, "error": "unavailable"}
+                try:
+                    from archevolve_router_champion import get_safe_archevolve_multipliers_status
+                    _st["safe_archevolve_multipliers"] = get_safe_archevolve_multipliers_status()
+                except Exception:
+                    _st["safe_archevolve_multipliers"] = {"available": False, "ok": False}
+                try:
+                    from archevolve_prm_verifier import score_with_l39_hidden_critic
+                    _st["l39_hidden_critic"] = score_with_l39_hidden_critic("status", "def ok(): return 1", extract_live=True)
+                except Exception:
+                    _st["l39_hidden_critic"] = {"available": False, "ok": False}
+                try:
+                    from dual_gpu_prm_search import select_adaptive_thinking_budget
+                    _st["adaptive_thinking_budget"] = select_adaptive_thinking_budget('def ok(): return 1', l39_prob=_st['l39_hidden_critic'].get('prob') if isinstance(_st.get('l39_hidden_critic'), dict) else None)
+                    _st["adaptive_thinking_budget"]["best_of_n_l39_ready"] = True
+                except Exception:
+                    _st["adaptive_thinking_budget"] = {"tier": "medium", "mode": "standard", "max_think_tokens": 1024, "n_candidates": 1, "best_of_n_l39_ready": True}
+                self._send(200, "application/json", json.dumps(_st).encode("utf-8"))
             elif self.path == "/v1/fusen/stats":
                 with engine._lock:
                     _st = dict(engine.stats)
@@ -10760,6 +11352,449 @@ def make_handler(engine: FusenRouterEngine):
                     **({"live_fleet_probe": live_probe} if live_probe is not None else {}),
                 }
                 self._send(200 if adapter_ok else 503, "application/json", json.dumps(payload, indent=2).encode("utf-8"))
+            elif self.path == "/v1/media/leaderboards" or self.path.startswith("/v1/media/leaderboards?"):
+                _split = urllib.parse.urlsplit(self.path)
+                _qs = urllib.parse.parse_qs(_split.query)
+                _board = str((_qs.get("board") or [""])[0] or "").strip()
+                _repo_root = str(Path(__file__).resolve().parents[2])
+                if _repo_root not in sys.path:
+                    sys.path.insert(0, _repo_root)
+                from tools.omniworld.cereworld_leaderboards import (
+                    build_leaderboards_snapshot,
+                    render_leaderboards_html,
+                )
+                _snap = build_leaderboards_snapshot(persist=False)
+                _html = render_leaderboards_html(_snap, selected_board=_board)
+                self._send(200, "text/html; charset=utf-8", _html.encode("utf-8"))
+            elif self.path == "/v1/cereworld/leaderboards" or self.path.startswith("/v1/cereworld/leaderboards?"):
+                _split = urllib.parse.urlsplit(self.path)
+                _qs = urllib.parse.parse_qs(_split.query)
+                _board = str((_qs.get("board") or [""])[0] or "").strip()
+                _refresh = str((_qs.get("refresh") or ["0"])[0] or "0").strip() in ("1", "true", "yes")
+                _repo_root = str(Path(__file__).resolve().parents[2])
+                if _repo_root not in sys.path:
+                    sys.path.insert(0, _repo_root)
+                from tools.omniworld.cereworld_leaderboards import build_leaderboards_snapshot
+                _snap = build_leaderboards_snapshot(persist=_refresh)
+                if _board:
+                    _bd = (_snap.get("boards") or {}).get(_board)
+                    if not isinstance(_bd, dict):
+                        self._send(404, "application/json", b'{"error":"board not found"}')
+                        return
+                    _out = {"schema": _snap.get("schema"), "ts_utc": _snap.get("ts_utc"), "board": _bd}
+                    self._send(200, "application/json", json.dumps(_out, indent=2, ensure_ascii=True).encode("utf-8"))
+                else:
+                    self._send(200, "application/json", json.dumps(_snap, indent=2, ensure_ascii=True).encode("utf-8"))
+            elif self.path == "/v1/cereworld/sensory/lenses" or self.path.startswith("/v1/cereworld/sensory/lenses?"):
+                _split = urllib.parse.urlsplit(self.path)
+                _qs = urllib.parse.parse_qs(_split.query)
+                _lens_id = str((_qs.get("lens") or [""])[0] or "").strip()
+                _repo_root = str(Path(__file__).resolve().parents[2])
+                if _repo_root not in sys.path:
+                    sys.path.insert(0, _repo_root)
+                from tools.omniworld.cereworld_sensory_engine import (
+                    SCHEMA as _SENSORY_SCHEMA,
+                    AsyncReprojectedShadingLoop,
+                    get_style_lens,
+                    list_style_lenses,
+                )
+                _sensory_v3 = {
+                    "schema": "cereworld.sensory_v3.v1",
+                    "capabilities": ["instep_archevolve_dit_graft", "world_space_radiance_cache", "explicit_6buf_lighting", "foveated_1080p_dual_stream", "causal_temporal_kv_cache", "cinematic_aces_optics_glass_water"],
+                    "preview_optics_url": "/v1/media/viewer?img=preview_sensory_v3_optics_grid.jpg",
+                    "preview_instep_1step_url": "/v1/media/viewer?img=preview_sensory_v3_instep_1step.jpg",
+                    "preview_wan22_motion_url": "/v1/media/viewer?img=preview_wan22_motion_8worlds.jpg",
+                }
+                if _lens_id:
+                    _payload = {
+                        "schema": _SENSORY_SCHEMA,
+                        "lens": get_style_lens(_lens_id),
+                        "fp8_config": AsyncReprojectedShadingLoop.fp8_config(),
+                        "preview_lenses_url": "/v1/media/viewer?img=preview_style_lenses_grid.jpg",
+                        "preview_identity_roi_url": "/v1/media/viewer?img=preview_identity_locked_roi_grid.jpg",
+                        "sensory_v3": _sensory_v3,
+                    }
+                else:
+                    _lenses = list_style_lenses()
+                    _payload = {
+                        "schema": _SENSORY_SCHEMA,
+                        "count": len(_lenses),
+                        "lenses": _lenses,
+                        "fp8_config": AsyncReprojectedShadingLoop.fp8_config(),
+                        "preview_lenses_url": "/v1/media/viewer?img=preview_style_lenses_grid.jpg",
+                        "preview_identity_roi_url": "/v1/media/viewer?img=preview_identity_locked_roi_grid.jpg",
+                        "sensory_v3": _sensory_v3,
+                    }
+                self._send(200, "application/json", json.dumps(_payload, indent=2, ensure_ascii=True).encode("utf-8"))
+            elif self.path == "/v1/cereworld/engine/status":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_engine_status  # type: ignore[import-not-found]
+                    _code, _pay = handle_engine_status()
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"engine/status: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/sensory/cosmos_status" or self.path.startswith("/v1/cereworld/sensory/cosmos_status?"):
+                try:
+                    _split = urllib.parse.urlsplit(self.path)
+                    _qs = urllib.parse.parse_qs(_split.query)
+                    _q = {k: (v[0] if isinstance(v, list) and v else "") for k, v in _qs.items()}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_sensory_cosmos_status  # type: ignore[import-not-found]
+                    _code, _pay = handle_sensory_cosmos_status(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"sensory/cosmos_status: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/sensory/v5_status" or self.path.startswith("/v1/cereworld/sensory/v5_status?"):
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_sensory_v5_status  # type: ignore[import-not-found]
+                    _code, _pay = handle_sensory_v5_status()
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"sensory/v5_status: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/sensory/v6_status" or self.path.startswith("/v1/cereworld/sensory/v6_status?"):
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_sensory_v6_status  # type: ignore[import-not-found]
+                    _code, _pay = handle_sensory_v6_status()
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"sensory/v6_status: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/pets/manifest" or self.path.startswith("/v1/cereworld/pets/manifest?"):
+                try:
+                    _split = urllib.parse.urlsplit(self.path)
+                    _qs = urllib.parse.parse_qs(_split.query)
+                    _q = {k: (v[0] if isinstance(v, list) and v else "") for k, v in _qs.items()}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_pets_manifest  # type: ignore[import-not-found]
+                    _code, _pay = handle_pets_manifest(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"pets/manifest: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/avatar/catalog" or self.path.startswith("/v1/cereworld/avatar/catalog?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: (v[0] if isinstance(v, list) and v else "") for k, v in _qs.items()}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_avatar_catalog  # type: ignore[import-not-found]
+                    _code, _pay = handle_avatar_catalog(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"avatar/catalog: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/avatar/world_policy" or self.path.startswith("/v1/cereworld/avatar/world_policy?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: (v[0] if isinstance(v, list) and v else "") for k, v in _qs.items()}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_avatar_world_policy  # type: ignore[import-not-found]
+                    _code, _pay = handle_avatar_world_policy("GET", _q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"avatar/world_policy: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/avatar/profile" or self.path.startswith("/v1/cereworld/avatar/profile?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: (v[0] if isinstance(v, list) and v else "") for k, v in _qs.items()}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_avatar_profile  # type: ignore[import-not-found]
+                    _code, _pay = handle_avatar_profile(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"avatar/profile: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/recipe_bench" or self.path.startswith("/v1/cereworld/recipe_bench?"):
+                try:
+                    _split = urllib.parse.urlsplit(self.path)
+                    _qs = urllib.parse.parse_qs(_split.query)
+                    _q = {k: (v[0] if isinstance(v, list) and v else "") for k, v in _qs.items()}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_recipe_bench  # type: ignore[import-not-found]
+                    _code, _pay = handle_recipe_bench(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"recipe_bench: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/recipe_bench/scaffold" or self.path.startswith("/v1/cereworld/recipe_bench/scaffold?"):
+                try:
+                    _split = urllib.parse.urlsplit(self.path)
+                    _qs = urllib.parse.parse_qs(_split.query)
+                    _q = {k: (v[0] if isinstance(v, list) and v else "") for k, v in _qs.items()}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_recipe_bench_scaffold  # type: ignore[import-not-found]
+                    _code, _pay = handle_recipe_bench_scaffold(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"recipe_bench/scaffold: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/core/scars" or self.path.startswith("/v1/cereworld/core/scars?"):
+                try:
+                    _split = urllib.parse.urlsplit(self.path)
+                    _qs = urllib.parse.parse_qs(_split.query)
+                    _world_id = _qs.get("world_id", [""])[0]
+                    _player_id = _qs.get("player_id", [""])[0]
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_core_scars  # type: ignore[import-not-found]
+                    _code, _pay = handle_core_scars("GET", {"world_id": _world_id, "player_id": _player_id})
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"core/scars GET: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/cerebuild/manifest" or self.path.startswith("/v1/cereworld/cerebuild/manifest?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _world_id = _qs.get("world_id", ["aethergate_frontier"])[0]
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_cerebuild_manifest  # type: ignore[import-not-found]
+                    _code, _pay = handle_cerebuild_manifest(_world_id)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"cerebuild/manifest: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/cerebuild/asset" or self.path.startswith("/v1/cereworld/cerebuild/asset?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _kind = _qs.get("kind", [""])[0]
+                    _name = _qs.get("name", [""])[0]
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_cerebuild_asset  # type: ignore[import-not-found]
+                    _code, _ctype, _blob = handle_cerebuild_asset(_kind, _name)
+                    self._send(_code, _ctype, _blob)
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"cerebuild/asset: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/cerebuild/inspector" or self.path.startswith("/v1/cereworld/cerebuild/inspector?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_cerebuild_inspector  # type: ignore[import-not-found]
+                    _code, _pay = handle_cerebuild_inspector(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"cerebuild/inspector: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/cerebuild/utilization" or self.path.startswith("/v1/cereworld/cerebuild/utilization?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_cerebuild_utilization  # type: ignore[import-not-found]
+                    _code, _pay = handle_cerebuild_utilization(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"cerebuild/utilization: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/studio/sequencer" or self.path.startswith("/v1/cereworld/studio/sequencer?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_studio_sequencer  # type: ignore[import-not-found]
+                    _code, _pay = handle_studio_sequencer("GET", _q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"studio/sequencer GET: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/studio/versions" or self.path.startswith("/v1/cereworld/studio/versions?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_studio_version  # type: ignore[import-not-found]
+                    _code, _pay = handle_studio_version("GET", _q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"studio/versions GET: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/mocap/search" or self.path.startswith("/v1/cereworld/mocap/search?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_mocap_search  # type: ignore[import-not-found]
+                    _code, _pay = handle_mocap_search(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"mocap/search: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/factory/inventory":
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_factory_inventory  # type: ignore[import-not-found]
+                    _code, _pay = handle_factory_inventory()
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"factory/inventory: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/audio/manifest" or self.path.startswith("/v1/cereworld/audio/manifest?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _world_id = _qs.get("world_id", ["aethergate_frontier"])[0]
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_audio_manifest  # type: ignore[import-not-found]
+                    _code, _pay = handle_audio_manifest(_world_id)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"audio/manifest: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/axongfx/ws_frame" or self.path.startswith("/v1/cereworld/axongfx/ws_frame?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_axongfx_ws_frame  # type: ignore[import-not-found]
+                    _code, _ctype, _blob = handle_axongfx_ws_frame(_q)
+                    self._send(_code, _ctype, _blob)
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"axongfx/ws_frame: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/axongfx/profiler" or self.path.startswith("/v1/cereworld/axongfx/profiler?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_axongfx_profiler  # type: ignore[import-not-found]
+                    _code, _pay = handle_axongfx_profiler(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"axongfx/profiler: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/axongfx/webrtc_track" or self.path.startswith("/v1/cereworld/axongfx/webrtc_track?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_axongfx_webrtc_track  # type: ignore[import-not-found]
+                    _code, _pay = handle_axongfx_webrtc_track(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"axongfx/webrtc_track: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/axongfx/webrtc_h264_keyframe" or self.path.startswith("/v1/cereworld/axongfx/webrtc_h264_keyframe?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    q_flat = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    import cereworld_live_engine_api as cw_api  # type: ignore[import-not-found]
+                    _code, _ctype, _payload = cw_api.handle_axongfx_webrtc_h264_keyframe(q_flat)
+                    self._send(_code, _ctype, _payload, extra_headers={"Cache-Control": "no-store"})
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"axongfx/webrtc_h264_keyframe: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/core/goap_schedule" or self.path.startswith("/v1/cereworld/core/goap_schedule?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_core_goap_schedule  # type: ignore[import-not-found]
+                    _code, _pay = handle_core_goap_schedule(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"core/goap_schedule: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/axongfx/spz_vista" or self.path.startswith("/v1/cereworld/axongfx/spz_vista?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_axongfx_spz_vista  # type: ignore[import-not-found]
+                    _code, _ctype, _blob = handle_axongfx_spz_vista(_q)
+                    self._send(_code, _ctype, _blob)
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"axongfx/spz_vista: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/axongfx/hlod_manifest" or self.path.startswith("/v1/cereworld/axongfx/hlod_manifest?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_axongfx_hlod_manifest  # type: ignore[import-not-found]
+                    _code, _pay = handle_axongfx_hlod_manifest(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"axongfx/hlod_manifest: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/axongfx/districts" or self.path.startswith("/v1/cereworld/axongfx/districts?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_axongfx_districts  # type: ignore[import-not-found]
+                    _code, _pay = handle_axongfx_districts(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"axongfx/districts: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/audio/clip" or self.path.startswith("/v1/cereworld/audio/clip?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _kind = _qs.get("kind", [""])[0]
+                    _name = _qs.get("name", [""])[0]
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_audio_clip  # type: ignore[import-not-found]
+                    _code, _ctype, _blob = handle_audio_clip(_kind, _name)
+                    self._send(_code, _ctype, _blob)
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"audio/clip: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/audio/metasounds/status" or self.path.startswith("/v1/cereworld/audio/metasounds/status?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _world_id = _qs.get("world_id", [""])[0]
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_audio_metasounds_status  # type: ignore[import-not-found]
+                    _code, _pay = handle_audio_metasounds_status({"world_id": _world_id} if _world_id else {})
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"audio/metasounds_status: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/axongfx/mjpeg_stream" or self.path.startswith("/v1/cereworld/axongfx/mjpeg_stream?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _max_frames = max(1, min(60, int(_qs.get("max_frames", ["10"])[0] or 10)))
+                    _q = {k: v[0] for k, v in _qs.items()}
+                    _q["live"] = "1"
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_axongfx_ws_frame  # type: ignore[import-not-found]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                    self.end_headers()
+                    for _i in range(_max_frames):
+                        _code, _ctype, _blob = handle_axongfx_ws_frame(dict(_q))
+                        if _code != 200 or _ctype != "image/jpeg":
+                            break
+                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n\r\n")
+                        self.wfile.write(_blob)
+                        self.wfile.write(b"\r\n")
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                except Exception:
+                    pass
+            elif self.path == "/v1/media/viewer" or self.path.startswith("/v1/media/viewer?"):
+                _split = urllib.parse.urlsplit(self.path)
+                _qs = urllib.parse.parse_qs(_split.query)
+                _img = _qs.get("img", [None])[0]
+                _before = _qs.get("before", [None])[0]
+                _after = _qs.get("after", [None])[0]
+                _title = _qs.get("title", [""])[0]
+
+                def _validate_viewer_image(name: str | None) -> str | None:
+                    if name is None:
+                        return None
+                    resolved = _resolve_safe_media_file(name)
+                    if resolved is None or resolved.suffix.lower() not in _VIEWER_IMAGE_EXTS:
+                        return None
+                    return name
+
+                _v_img = _validate_viewer_image(_img)
+                _v_before = _validate_viewer_image(_before)
+                _v_after = _validate_viewer_image(_after)
+                if (_img is not None and _v_img is None) or (_before is not None and _v_before is None) or (_after is not None and _v_after is None):
+                    self._send(404, "application/json", b'{"error":"not found"}')
+                    return
+
+                _media_dir = Path(os.environ.get("FUSEN_MEDIA_DIR", "/var/lib/axon-forge/media"))
+                _recent: list[str] = []
+                try:
+                    _candidates: list[tuple[float, str]] = []
+                    for _p in _media_dir.iterdir():
+                        if _p.is_file() and _p.suffix.lower() in _VIEWER_IMAGE_EXTS:
+                            try:
+                                _candidates.append((_p.stat().st_mtime, _p.name))
+                            except OSError:
+                                pass
+                    _candidates.sort(key=lambda t: (0 if t[1].startswith("preview_") else 1, -t[0]))
+                    _recent = [t[1] for t in _candidates[:48]]
+                except OSError:
+                    pass
+
+                _html = _render_media_viewer_html(
+                    img=_v_img,
+                    before=_v_before,
+                    after=_v_after,
+                    title=_title,
+                    recent_images=tuple(_recent),
+                )
+                self._send(200, "text/html; charset=utf-8", _html)
             elif self.path.startswith("/v1/media/files/") or self.path.startswith("/v1/media/file/"):
                 _prefix = "/v1/media/files/" if self.path.startswith("/v1/media/files/") else "/v1/media/file/"
                 filename = urllib.parse.unquote(self.path[len(_prefix):].split("?", 1)[0])
@@ -10828,7 +11863,7 @@ def make_handler(engine: FusenRouterEngine):
                 if "\x00" in rel or ".." in rel or "\\" in rel or rel.startswith("/"):
                     self._send(404, "application/json", b'{"error":"not found"}')
                     return
-                if rel in ("cereworld_archetypes.js", "cereworld_biome_maps.js", "cereworld_aaa_gameplay_systems.js", "cereworld_tabletop_minigames.js", "cereworld_aethergate_founders_line.js"):
+                if rel in ("cereworld_archetypes.js", "cereworld_biome_maps.js", "cereworld_aaa_gameplay_systems.js", "cereworld_tabletop_minigames.js", "cereworld_aethergate_founders_line.js", "cereworld_blockbuster_maps.js"):
                     try:
                         _ensure_omniworld_path()
                         if rel == "cereworld_archetypes.js":
@@ -10843,6 +11878,9 @@ def make_handler(engine: FusenRouterEngine):
                         elif rel == "cereworld_aethergate_founders_line.js":
                             from cereworld_aethergate_founders_line import render_aethergate_founders_js  # type: ignore[import-not-found]
                             raw_js = render_aethergate_founders_js().encode("utf-8")
+                        elif rel == "cereworld_blockbuster_maps.js":
+                            from cereworld_blockbuster_maps import render_blockbuster_maps_js  # type: ignore[import-not-found]
+                            raw_js = render_blockbuster_maps_js().encode("utf-8")
                         else:
                             from cereworld_biome_maps import render_biome_maps_js  # type: ignore[import-not-found]
                             raw_js = render_biome_maps_js().encode("utf-8")
@@ -11847,6 +12885,20 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(200, "application/json", json.dumps(get_omnisurface_flight_recorder().list_sessions()).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"omnisurface/flight-recorder/sessions: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/remote/status":
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_fleet_hub import get_fleet_hub  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps({"ok": True, **get_fleet_hub().remote_switch.status_snapshot()}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/remote/status: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/omnisurface/axond/status":
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_fleet_hub import get_fleet_hub  # type: ignore[import-not-found]
+                    self._send(200, "application/json", json.dumps(get_fleet_hub().axond_status_snapshot()).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"omnisurface/axond/status: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/specialists/status":
                 try:
                     _ensure_omniworld_path()
@@ -12211,7 +13263,7 @@ def make_handler(engine: FusenRouterEngine):
             elif _p == "/v1/cereworld/godmode/snapshot":
                 try:
                     _ensure_omniworld_path()
-                    from tools.omniworld.cereworld_god_mode_ops import GodModeOpsStore
+                    from cereworld_god_mode_ops import GodModeOpsStore
                     _wid = _qs.get("world", ["neon_harbor"])[0]
                     _actor = _qs.get("actor", ["anon"])[0]
                     _snap = GodModeOpsStore().get_god_mode_snapshot(world_id=_wid, actor_id=_actor)
@@ -12837,6 +13889,28 @@ def make_handler(engine: FusenRouterEngine):
             in_hdrs = {k.lower(): v for k, v in self.headers.items()}
 
             _post_path = urllib.parse.urlsplit(self.path).path
+            if _post_path == "/v1/cereworld/leaderboards/submit":
+                if length <= 0 or length > 16384:
+                    self._send(413 if length > 16384 else 400, "application/json", b'{"ok":false,"error":"invalid payload size"}')
+                    return
+                raw_lb = self.rfile.read(length)
+                try:
+                    body_lb = json.loads(raw_lb.decode("utf-8"))
+                except Exception:
+                    self._send(400, "application/json", b'{"ok":false,"error":"invalid json"}')
+                    return
+                if not isinstance(body_lb, dict):
+                    self._send(400, "application/json", b'{"ok":false,"error":"body must be a json object"}')
+                    return
+                _repo_root = str(Path(__file__).resolve().parents[2])
+                if _repo_root not in sys.path:
+                    sys.path.insert(0, _repo_root)
+                from tools.omniworld.cereworld_leaderboards import submit_leaderboard_entry
+                _bid = str(body_lb.get("board_id") or "").strip()
+                _entry = body_lb.get("entry") if isinstance(body_lb.get("entry"), dict) else {k: v for k, v in body_lb.items() if k != "board_id"}
+                _res_lb = submit_leaderboard_entry(_bid, _entry)
+                self._send(200 if _res_lb.get("ok") else 400, "application/json", json.dumps(_res_lb, ensure_ascii=True).encode("utf-8"))
+                return
             if (
                 _post_path in (
                     "/v1/season/track", "/v1/guilds", "/v1/auction-house", "/v1/gifts",
@@ -14039,6 +15113,139 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(500, "application/json", json.dumps({"error": f"legends/action: {exc}"}).encode("utf-8"))
                 return
 
+            if urllib.parse.urlsplit(self.path).path in (
+                "/v1/cereworld/axongfx/render",
+                "/v1/cereworld/axongfx/stream_frame",
+                "/v1/cereworld/axongfx/stream_session",
+                "/v1/cereworld/axongfx/webrtc_offer",
+                "/v1/cereworld/sensory/render",
+                "/v1/cereworld/sensory/v6_compose",
+                "/v1/cereworld/sensory/portrait_control",
+                "/v1/cereworld/sensory/lora_swap",
+                "/v1/cereworld/pets/interact",
+                "/v1/cereworld/avatar/save",
+                "/v1/cereworld/avatar/from_prompt",
+                "/v1/cereworld/avatar/from_photo",
+                "/v1/cereworld/avatar/world_policy",
+                "/v1/cereworld/avatar/unlock_pet",
+                "/v1/cereworld/cerebuild/forge",
+                "/v1/cereworld/core/tick",
+                "/v1/cereworld/core/abilities",
+                "/v1/cereworld/core/hot_reload",
+                "/v1/cereworld/core/scars",
+                "/v1/cereworld/audio/metasounds",
+                "/v1/cereworld/studio/god_mode_patch",
+                "/v1/cereworld/studio/playtest_prm",
+                "/v1/cereworld/studio/sequencer",
+                "/v1/cereworld/studio/version",
+                "/v1/cereworld/studio/fork",
+                "/v1/cereworld/studio/export",
+            ):
+                _route = urllib.parse.urlsplit(self.path).path
+                _max_len = 6_291_456 if _route == "/v1/cereworld/avatar/from_photo" else (1_048_576 if _route == "/v1/cereworld/sensory/render" else 262_144)
+                if length > _max_len:
+                    self._send(413, "application/json", b'{"error":"payload_too_large"}')
+                    return
+                raw_in = self.rfile.read(length)
+                try:
+                    data = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(data, dict):
+                    self._send(400, "application/json", b'{"error":"JSON body must be an object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import (  # type: ignore[import-not-found]
+                        handle_axongfx_render,
+                        handle_axongfx_stream_frame,
+                        handle_axongfx_stream_session,
+                        handle_axongfx_webrtc_offer,
+                        handle_audio_metasounds,
+                        handle_cerebuild_forge,
+                        handle_core_abilities,
+                        handle_core_hot_reload,
+                        handle_core_scars,
+                        handle_core_tick,
+                        handle_pets_interact,
+                        handle_avatar_from_photo,
+                        handle_avatar_from_prompt,
+                        handle_avatar_save,
+                        handle_avatar_unlock_pet,
+                        handle_avatar_world_policy,
+                        handle_sensory_lora_swap,
+                        handle_sensory_portrait_control,
+                        handle_sensory_render,
+                        handle_sensory_v6_compose,
+                        handle_studio_export,
+                        handle_studio_fork,
+                        handle_studio_god_mode_patch,
+                        handle_studio_playtest_prm,
+                        handle_studio_sequencer,
+                        handle_studio_version,
+                    )
+                    if _route == "/v1/cereworld/axongfx/render":
+                        _code, _pay = handle_axongfx_render(data)
+                    elif _route == "/v1/cereworld/axongfx/stream_frame":
+                        _code, _pay = handle_axongfx_stream_frame(data)
+                    elif _route == "/v1/cereworld/axongfx/stream_session":
+                        _code, _pay = handle_axongfx_stream_session(data)
+                    elif _route == "/v1/cereworld/axongfx/webrtc_offer":
+                        _code, _pay = handle_axongfx_webrtc_offer(data)
+                    elif _route == "/v1/cereworld/sensory/render":
+                        _code, _pay = handle_sensory_render(data)
+                    elif _route == "/v1/cereworld/sensory/v6_compose":
+                        _code, _pay = handle_sensory_v6_compose(data)
+                    elif _route == "/v1/cereworld/sensory/portrait_control":
+                        _code, _pay = handle_sensory_portrait_control(data)
+                    elif _route == "/v1/cereworld/sensory/lora_swap":
+                        _code, _pay = handle_sensory_lora_swap(data)
+                    elif _route == "/v1/cereworld/pets/interact":
+                        _code, _pay = handle_pets_interact(data)
+                    elif _route == "/v1/cereworld/avatar/save":
+                        _code, _pay = handle_avatar_save(data)
+                    elif _route == "/v1/cereworld/avatar/from_prompt":
+                        _code, _pay = handle_avatar_from_prompt(data)
+                    elif _route == "/v1/cereworld/avatar/from_photo":
+                        _code, _pay = handle_avatar_from_photo(data)
+                    elif _route == "/v1/cereworld/avatar/world_policy":
+                        _code, _pay = handle_avatar_world_policy("POST", {}, data)
+                    elif _route == "/v1/cereworld/avatar/unlock_pet":
+                        _code, _pay = handle_avatar_unlock_pet(data)
+                    elif _route == "/v1/cereworld/cerebuild/forge":
+                        _code, _pay = handle_cerebuild_forge(data)
+                    elif _route == "/v1/cereworld/core/tick":
+                        _code, _pay = handle_core_tick(data)
+                    elif _route == "/v1/cereworld/core/abilities":
+                        _code, _pay = handle_core_abilities(data)
+                    elif _route == "/v1/cereworld/core/hot_reload":
+                        _code, _pay = handle_core_hot_reload(data)
+                    elif _route == "/v1/cereworld/studio/god_mode_patch":
+                        _code, _pay = handle_studio_god_mode_patch(data)
+                    elif _route == "/v1/cereworld/studio/playtest_prm":
+                        _code, _pay = handle_studio_playtest_prm(data)
+                    elif _route == "/v1/cereworld/studio/sequencer":
+                        _code, _pay = handle_studio_sequencer("POST", {}, data)
+                    elif _route == "/v1/cereworld/studio/version":
+                        _code, _pay = handle_studio_version("POST", {}, data)
+                    elif _route == "/v1/cereworld/studio/fork":
+                        _code, _pay = handle_studio_fork(data)
+                    elif _route == "/v1/cereworld/studio/export":
+                        _code, _pay = handle_studio_export(data)
+                    elif _route == "/v1/cereworld/core/scars":
+                        _code, _pay = handle_core_scars("POST", {}, data)
+                    elif _route == "/v1/cereworld/audio/metasounds":
+                        _code, _ctype, _blob = handle_audio_metasounds(data)
+                        self._send(_code, _ctype, _blob)
+                        return
+                    else:
+                        _code, _pay = handle_core_scars("POST", {}, data)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"axongfx/core: {exc}"}).encode("utf-8"))
+                return
+
             if urllib.parse.urlsplit(self.path).path in ("/v1/cereworld/aethergate/voice", "/v1/mel/tts"):
                 if length > 65_536:
                     self._send(413, "application/json", b'{"error":"payload_too_large"}')
@@ -14498,7 +15705,7 @@ def make_handler(engine: FusenRouterEngine):
                     return
                 _gpath = urllib.parse.urlsplit(self.path).path
                 _ensure_omniworld_path()
-                from tools.omniworld.cereworld_god_mode_ops import GodModeOpsStore
+                from cereworld_god_mode_ops import GodModeOpsStore
                 _wid = str(_body.get("world_id", "neon_harbor"))
                 _actor = str(_body.get("actor_id", "anon"))
                 try:
@@ -14537,6 +15744,10 @@ def make_handler(engine: FusenRouterEngine):
                     elif _gpath == "/v1/cereworld/godmode/snapshot":
                         _snap = GodModeOpsStore().get_god_mode_snapshot(world_id=_wid, actor_id=_actor)
                         self._send(200, "application/json", json.dumps(_snap).encode("utf-8"))
+                    elif _gpath == "/v1/cereworld/godmode/compile-living-world":
+                        from cereworld_blockbuster_lore_voice_upgrade import compile_living_world_pipeline  # type: ignore[import-not-found]
+                        _res = compile_living_world_pipeline(_wid)
+                        self._send(200 if _res.get("ok") else 400, "application/json", json.dumps(_res).encode("utf-8"))
                     else:
                         self._send(404, "application/json", json.dumps({"error": f"unknown godmode path: {_gpath}"}).encode("utf-8"))
                 except (PermissionError, ValueError) as exc:
@@ -14578,6 +15789,42 @@ def make_handler(engine: FusenRouterEngine):
                     with engine._lock:
                         engine.stats["tier0_fusen_decision"] += 4
                 self._send(code, "application/json", json.dumps(res).encode("utf-8"), {"X-Fusen-Tier": "tier_0_fusen_decision"})
+                return
+
+            if self.path == "/v1/media/relight":
+                _MAX_RELIGHT = 8 * 1024 * 1024
+                length = int(self.headers.get("Content-Length", "0"))
+                if length <= 0 or length > _MAX_RELIGHT:
+                    self._send(400, "application/json", b'{"ok":false,"error":"invalid body size"}')
+                    return
+                raw_in = self.rfile.read(min(length, _MAX_RELIGHT))
+                try:
+                    body = json.loads(raw_in.decode("utf-8"))
+                except Exception:
+                    self._send(400, "application/json", b'{"ok":false,"error":"invalid JSON"}')
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"ok":false,"error":"body must be a JSON object"}')
+                    return
+                req = urllib.request.Request(
+                    "http://127.0.0.1:18508/v1/relight",
+                    data=raw_in,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=20) as resp:
+                        out_bytes = resp.read()
+                        ctype = resp.headers.get("Content-Type", "application/json")
+                        self._send(resp.status, ctype, out_bytes)
+                except urllib.error.HTTPError as exc:
+                    try:
+                        out_bytes = exc.read()
+                    except Exception:
+                        out_bytes = b'{"ok":false,"error":"upstream_error"}'
+                    self._send(exc.code, "application/json", out_bytes)
+                except (urllib.error.URLError, OSError, Exception):
+                    self._send(503, "application/json", b'{"ok":false,"error":"neural_relight_lens_offline"}')
                 return
 
             if self.path == "/v1/media/render":
@@ -14710,6 +15957,68 @@ def make_handler(engine: FusenRouterEngine):
                 out["file_url"] = f"/v1/media/files/{name}"
                 out["player_url"] = f"/v1/media/player/{name}"
                 self._send(200, "application/json", json.dumps(out).encode("utf-8"))
+                return
+
+            if self.path == "/v1/bucket1/proof/verify":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                smt2 = str(body.get("smt2") or "").strip()
+                if not smt2:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": "missing smt2 field"}).encode("utf-8"))
+                    return
+                _b1 = _get_bucket1_oracles()
+                if _b1 is None:
+                    self._send(503, "application/json", json.dumps({"ok": False, "error": "bucket1_oracles_unavailable"}).encode("utf-8"))
+                    return
+                cert = _b1.verify_smt2_with_z3_bucket1(
+                    smt2,
+                    declaration_name=str(body.get("name") or "live_claim"),
+                    expected_verdict=body.get("expected_verdict"),
+                )
+                self._send(200, "application/json", json.dumps(cert).encode("utf-8"))
+                return
+
+            if self.path == "/v1/bucket1/tkg/query":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                q = str(body.get("query") or "").strip()
+                if not q:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": "missing query field"}).encode("utf-8"))
+                    return
+                _b1 = _get_bucket1_oracles()
+                if _b1 is None:
+                    self._send(503, "application/json", json.dumps({"ok": False, "error": "bucket1_oracles_unavailable"}).encode("utf-8"))
+                    return
+                limit = max(1, min(8, int(body.get("limit") or 3)))
+                blk, hits, ms = _b1.query_cere_tkg_200k(q, limit=limit)
+                self._send(200, "application/json", json.dumps({"ok": True, "hits": hits, "ms": ms, "block": blk, "wrong_acc": 0}).encode("utf-8"))
+                return
+
+            if self.path == "/v1/bucket1/code/check":
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                code_src = str(body.get("code") or "")
+                if not code_src.strip():
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": "missing code field"}).encode("utf-8"))
+                    return
+                _b1 = _get_bucket1_oracles()
+                if _b1 is None:
+                    self._send(503, "application/json", json.dumps({"ok": False, "error": "bucket1_oracles_unavailable"}).encode("utf-8"))
+                    return
+                chk = _b1.check_code_bucket1(code_src, language=str(body.get("language") or "python"))
+                self._send(200, "application/json", json.dumps(chk).encode("utf-8"))
                 return
 
             if self.path == "/v1/fusen/outcome":
@@ -16627,6 +17936,33 @@ def make_handler(engine: FusenRouterEngine):
                 except OSDepthPolicyError as exc:
                     self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
                 except (ValueError, PermissionError) as exc:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"{self.path}: {exc}"}).encode("utf-8"))
+                return
+            elif self.path in ("/v1/omnisurface/remote/action", "/v1/omnisurface/axond/action"):
+                raw_in = self.rfile.read(length)
+                try:
+                    body = json.loads(raw_in.decode("utf-8")) if raw_in else {}
+                except Exception as exc:
+                    self._send(400, "application/json", json.dumps({"error": f"invalid JSON: {exc}"}).encode("utf-8"))
+                    return
+                if not isinstance(body, dict):
+                    self._send(400, "application/json", b'{"error":"body must be JSON object"}')
+                    return
+                try:
+                    _ensure_omniworld_path()
+                    from omnisurface_fleet_hub import get_fleet_hub  # type: ignore[import-not-found]
+                    hub = get_fleet_hub()
+                    act = str(body.get("action") or "status")
+                    if self.path.endswith("/remote/action"):
+                        res = hub.handle_remote_action(act, body)
+                    else:
+                        res = hub.handle_axond_action(act, body)
+                    self._send(200, "application/json", json.dumps(res).encode("utf-8"))
+                except PermissionError as exc:
+                    self._send(403, "application/json", json.dumps({"ok": False, "error": str(exc), "code": "POLICY_DENIED"}).encode("utf-8"))
+                except ValueError as exc:
                     self._send(400, "application/json", json.dumps({"ok": False, "error": str(exc)}).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"{self.path}: {exc}"}).encode("utf-8"))

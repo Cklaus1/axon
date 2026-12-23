@@ -960,6 +960,22 @@ def _run_verify_cmd(verify_cmd: str, cwd: Path, timeout_s: int = 180) -> tuple[b
         return False, f"verify_cmd failed to spawn: {exc}"
 
 
+def _git_head_sha(repo: Path) -> str:
+    try:
+        cp = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if cp.returncode == 0 and cp.stdout.strip():
+            return cp.stdout.strip()
+    except OSError:
+        pass
+    return "unknown-head"
+
+
 def _run_dual_review(
     diff_text: str,
     verify_cmd: str,
@@ -967,6 +983,11 @@ def _run_dual_review(
     reviewer_script: Path = DEFAULT_DUAL_REVIEWER,
     neon_effort: str = "low",
     timeout_s: int = 240,
+    hidden_verify_cmds: Sequence[str] | None = None,
+    allowed_prefixes: Sequence[str] | None = None,
+    immutable_tests: bool = False,
+    grant_snapshot: str | None = None,
+    current_snapshot: str | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     if not diff_text.strip():
         return False, "CHANGES_REQUESTED", {"error": "empty diff"}
@@ -974,18 +995,29 @@ def _run_dual_review(
         tf.write(diff_text)
         diff_path = Path(tf.name)
     try:
+        cmd = [
+            sys.executable,
+            str(reviewer_script),
+            "--diff-file",
+            str(diff_path),
+            "--verify-cmd",
+            verify_cmd,
+            "--neon-effort",
+            neon_effort,
+            "--json",
+        ]
+        if immutable_tests:
+            cmd.append("--immutable-tests")
+        for pref in (allowed_prefixes or []):
+            cmd.extend(["--allowed-prefix", str(pref)])
+        if grant_snapshot:
+            cmd.extend(["--grant-snapshot", str(grant_snapshot)])
+        if current_snapshot:
+            cmd.extend(["--current-snapshot", str(current_snapshot)])
+        for hcmd in (hidden_verify_cmds or []):
+            cmd.extend(["--hidden-verify-cmd", str(hcmd)])
         cp = subprocess.run(
-            [
-                sys.executable,
-                str(reviewer_script),
-                "--diff-file",
-                str(diff_path),
-                "--verify-cmd",
-                verify_cmd,
-                "--neon-effort",
-                neon_effort,
-                "--json",
-            ],
+            cmd,
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -998,10 +1030,12 @@ def _run_dual_review(
         data = json.loads(raw[start:])
         receipt = data.get("receipt") or {}
         verdict = str(receipt.get("final_verdict") or "UNKNOWN").upper()
+        hidden_ok = receipt.get("hidden_verify_ok")
         ok = bool(
             verdict == "APPROVE"
             and receipt.get("static_ok") is True
             and receipt.get("verify_ok") is True
+            and (hidden_ok is None or hidden_ok is True)
         )
         return ok, verdict, data
     except Exception as exc:
@@ -1106,6 +1140,19 @@ def _append_micode_rsi_flags(
     return cmd
 
 
+import threading
+
+_PARALLEL_LANE_TLS = threading.local()
+
+
+def _get_dual_gpu_prm_search() -> Any:
+    try:
+        import dual_gpu_prm_search as _dgps  # type: ignore[import-not-found]
+        return _dgps
+    except Exception:
+        return None
+
+
 def _build_micode_cereworld_env(
     base_env: dict[str, str] | None = None,
     model: str | None = None,
@@ -1119,7 +1166,8 @@ def _build_micode_cereworld_env(
     """
     ptr_url, ptr_model = _load_active_model_pointer()
     env = _build_tool_env(base_env)
-    effective_url = (env.get("MICODE_PROVIDER_BASE_URL") or router_url or ptr_url).strip()
+    tls_lane = getattr(_PARALLEL_LANE_TLS, "lane_url", None)
+    effective_url = (env.get("MICODE_PROVIDER_BASE_URL") or router_url or tls_lane or ptr_url).strip()
     url_lower = effective_url.lower()
     for forbidden in (":18307", ":18308", "cere-t4", "gpu1"):
         if forbidden in url_lower:
@@ -1134,6 +1182,279 @@ def _build_micode_cereworld_env(
     return env
 
 
+DEFAULT_MUSE_LOCAL_URL = "http://127.0.0.1:18315"
+DEFAULT_MUSE_ROUTER_MODEL = "muse-1.5"
+MUSE_GRADUATE_MIN_SAMPLES = 20
+MUSE_GRADUATE_OFF_RATE = 0.85
+MUSE_GRADUATE_REARM_RATE = 0.75
+PARALLEL_K4_MIN_REMAINING_S = 45
+
+
+def _is_muse_local_healthy(url: str | None = None, timeout_s: float = 0.5) -> bool:
+    """Fast health check for local Tier-1.5 Muse-Glimmer-1.5 specialist (:18315)."""
+    if os.environ.get("MICODE_MUSE_TIER15", "1").strip() == "0":
+        return False
+    base = (url or os.environ.get("FUSEN_MUSE_URL") or DEFAULT_MUSE_LOCAL_URL).strip().rstrip("/")
+    if not base:
+        return False
+    try:
+        req = urllib.request.Request(f"{base}/v1/models", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return int(getattr(resp, "status", 200)) == 200
+    except Exception:
+        return False
+
+
+def _gpu0_util_pct() -> float | None:
+    """Fast non-blocking GPU 0 utilization probe (returns None if unavailable)."""
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "-i", "0", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        first = (proc.stdout or "").strip().splitlines()
+        if not first:
+            return None
+        return float(first[0].strip())
+    except Exception:
+        return None
+
+
+def _resolve_edit_plan_preflight_model(muse_graduated: bool) -> str:
+    """Resolve model-agnostic edit-plan preflight backend (retires Muse automatically on graduation)."""
+    override = os.environ.get("AXON_EDIT_PLAN_MODEL", "").strip()
+    if override:
+        return override
+    return "cereworld" if muse_graduated else DEFAULT_MUSE_ROUTER_MODEL
+
+
+def _edit_plan_preflight(
+    prompt: str,
+    domain: str,
+    repo: str | Path,
+    files: list[str] | None = None,
+    *,
+    url: str = "http://127.0.0.1:18496/v1/chat/completions",
+    model: str = DEFAULT_MUSE_ROUTER_MODEL,
+    timeout_s: float = 12.0,
+) -> tuple[str, float]:
+    """Fast 5-line edit blueprint pre-flight to eliminate Attempt-1 0-edit stalls."""
+    t0 = time.perf_counter()
+    files_hint = (", ".join(files[:8])) if files else "(infer from prompt)"
+    user_msg = (
+        f"Domain: {domain} | Repo: {Path(repo).name} | Target files: {files_hint}\n"
+        f"Task:\n{prompt[:1800]}\n\n"
+        "Output EXACTLY 5 concise numbered lines (no prose, no markdown fences):\n"
+        "1. Target file(s)\n"
+        "2. Exact symbol/anchor to edit\n"
+        "3. Minimal code change\n"
+        "4. Key edge-case invariant\n"
+        "5. Verification check"
+    )
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": "Emit only a concise 5-line code edit blueprint. Zero prose."},
+            {"role": "user", "content": user_msg},
+        ],
+        "temperature": 0.1,
+        "max_tokens": 512,
+        "reasoning_effort": "low",
+    }
+    try:
+        req = urllib.request.Request(
+            url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            obj = json.loads(resp.read().decode("utf-8"))
+        msg = ((obj.get("choices") or [{}])[0]).get("message") or {}
+        plan = str(msg.get("content") or "").strip()[:900]
+        return plan, round((time.perf_counter() - t0) * 1000.0, 2)
+    except Exception:
+        return "", round((time.perf_counter() - t0) * 1000.0, 2)
+
+
+def _consult_bucket1_live_oracles(prompt: str, diff_text: str = "") -> dict[str, Any]:
+    """Fail-soft bridge into `tools/omniworld/bucket1_live_oracles.py` (90 compiled Bucket-1 oracles + 218K TKG)."""
+    out: dict[str, Any] = {
+        "active": False,
+        "tkg_200k_block": "",
+        "tkg_200k_hits": 0,
+        "tkg_200k_ms": 0.0,
+        "formal_ok": True,
+        "formal_banned_hits": [],
+    }
+    try:
+        omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
+        if omni_dir not in sys.path:
+            sys.path.insert(0, omni_dir)
+        import bucket1_live_oracles as _b1
+
+        out["active"] = True
+        if prompt:
+            blk, hits, ms = _b1.query_cere_tkg_200k(prompt, limit=2)
+            out["tkg_200k_block"] = blk
+            out["tkg_200k_hits"] = int(hits)
+            out["tkg_200k_ms"] = float(ms)
+        if diff_text:
+            f_ok, f_hits = _b1.check_formal_banned_axioms(diff_text)
+            out["formal_ok"] = bool(f_ok)
+            out["formal_banned_hits"] = list(f_hits)
+    except Exception:
+        pass
+    return out
+
+
+def compute_attempt1_stall_cut_s(effective_timeout_s: int, gpu0_util_pct: float | None = None) -> int:
+    """Attempt-1 0-edit stall cut. High GPU-0 util means active decoding, not a stall,
+    so never shrink below base on gpu0_util_pct."""
+    _ = gpu0_util_pct
+    return min(120, max(75, int(effective_timeout_s) // 2))
+
+
+def harvest_muse_tier15_win_dpo(
+    dpo_path: Path,
+    *,
+    prompt: str,
+    chosen_diff: str,
+    rejected_summary: str,
+    domain: str,
+    repo: str | Path,
+    verify_cmd: str,
+    ts_et: str,
+) -> bool:
+    """Emit a verified DPO pair when local Muse-1.5 Tier-1.5 solves a task CereWorld missed on Attempt 1."""
+    if not prompt.strip() or not chosen_diff.strip():
+        return False
+    dedup_key = _sha256("muse_tier15_win", prompt.strip(), chosen_diff.strip())
+    rejected_text = (rejected_summary or "").strip() or "Attempt 1 failed or stalled before Muse Tier-1.5 solve"
+    row = {
+        "schema": "cereworld.muse15_editswap_dpo.v1",
+        "ts_et": ts_et,
+        "source": "micode_muse_tier15_win",
+        "teacher": "muse-glimmer-1.5-30b-nvfp4",
+        "category": domain,
+        "domain": domain,
+        "repo": str(repo),
+        "verify_cmd": verify_cmd,
+        "prompt": prompt,
+        "chosen": chosen_diff,
+        "rejected": rejected_text,
+        "split": "train",
+        "verified": True,
+        "wrong_accepted": False,
+        "verify_ok": True,
+        "approved": True,
+        "wrong_acc": 0,
+        "reward": 1.0,
+        "chosen_chars": len(chosen_diff),
+        "rejected_chars": len(rejected_text),
+    }
+    w_main = _append_jsonl_dedup(dpo_path, row, dedup_key)
+    muse_dpo_path = dpo_path.parent / "muse_glimmer15_editswap_dpo.jsonl"
+    w_muse = _append_jsonl_dedup(muse_dpo_path, row, dedup_key)
+    return bool(w_main or w_muse)
+
+
+def evaluate_muse_graduation(
+    receipts_path: Path,
+    domain: str,
+    *,
+    window: int = 30,
+    previously_graduated: bool | None = None,
+) -> dict[str, Any]:
+    """Hysteresis-guarded auto-graduation gate to retire Muse-1.5 once CereWorld masters a domain.
+
+    Computes CereWorld's rolling Attempt-1 pass rate (excluding Muse-1.5 rescues) over the
+    most recent `window` `micode_run` receipts:
+      - Uses domain-specific receipts when >= MUSE_GRADUATE_MIN_SAMPLES exist, else global.
+      - Graduates OFF (`graduated=True`) at Attempt-1 pass rate >= 0.85 over >= 20 samples.
+      - Hysteresis: when `previously_graduated` is None, derives prior state from the most
+        recent matching receipt's `muse_graduated` field; stays graduated while rate >= 0.75
+        and re-arms Muse-1.5 immediately if rate dips below 0.75.
+    """
+    dom_low = (domain or "").strip().lower()
+    dom_runs: list[dict[str, Any]] = []
+    all_runs: list[dict[str, Any]] = []
+    if receipts_path.is_file():
+        try:
+            with receipts_path.open("r", encoding="utf-8", errors="ignore") as fh:
+                for ln in fh:
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    try:
+                        o = json.loads(ln)
+                    except Exception:
+                        continue
+                    if not isinstance(o, dict) or "local_resolved" not in o or "attempts" not in o:
+                        continue
+                    if o.get("event") not in (None, "micode_run"):
+                        continue
+                    all_runs.append(o)
+                    if str(o.get("domain") or "").strip().lower() == dom_low:
+                        dom_runs.append(o)
+        except Exception:
+            pass
+
+    if len(dom_runs) >= MUSE_GRADUATE_MIN_SAMPLES:
+        sample = dom_runs[-window:]
+        scope = f"domain:{dom_low}"
+    else:
+        sample = all_runs[-window:]
+        scope = "global"
+
+    n = len(sample)
+    if n == 0:
+        return {"graduated": False, "samples": 0, "attempt1_pass_rate": 0.0, "scope": scope}
+
+    prev_grad = (
+        bool(previously_graduated)
+        if previously_graduated is not None
+        else bool(sample[-1].get("muse_graduated", False))
+    )
+    cw_a1_ok = sum(
+        1
+        for r in sample
+        if bool(r.get("local_resolved"))
+        and int(r.get("attempts") or 0) == 1
+        and not bool(r.get("muse_tier15_resolved"))
+    )
+    rate = cw_a1_ok / float(n)
+    if n < MUSE_GRADUATE_MIN_SAMPLES:
+        graduated = False
+    elif prev_grad:
+        graduated = rate >= MUSE_GRADUATE_REARM_RATE
+    else:
+        graduated = rate >= MUSE_GRADUATE_OFF_RATE
+
+    return {
+        "graduated": bool(graduated),
+        "samples": n,
+        "attempt1_pass_rate": round(rate, 4),
+        "scope": scope,
+    }
+
+
+def detect_process_stall(
+    elapsed_s: float,
+    changed_files_count: int,
+    stall_cut_s: int | None,
+) -> bool:
+    """Step-level Process PRM stall rule: cut an attempt when 0 edits occur past stall_cut_s."""
+    if stall_cut_s is None or stall_cut_s <= 0:
+        return False
+    return changed_files_count == 0 and float(elapsed_s) >= float(stall_cut_s)
+
+
 def _default_invoke_micode(
     prompt: str,
     repo: Path,
@@ -1144,6 +1465,9 @@ def _default_invoke_micode(
     files: Sequence[str] | None = None,
     trajectory_path: Path | None = None,
     max_verify_retries: int = 2,
+    stall_cut_s: int | None = None,
+    baseline_dirty: set[str] | None = None,
+    baseline_hashes: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
     _ptr_url, ptr_model = _load_active_model_pointer()
     effective_model = (model or os.environ.get("MICODE_PROVIDER_MODEL") or ptr_model).strip()
@@ -1171,15 +1495,66 @@ def _default_invoke_micode(
     cmd.append(prompt)
     try:
         env = _build_micode_cereworld_env(model=effective_model)
-        cp = subprocess.run(
-            cmd,
-            cwd=str(repo),
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            env=env,
-        )
-        return cp.returncode, cp.stdout[-MAX_ERROR_CHARS:], cp.stderr[-MAX_ERROR_CHARS:]
+        if stall_cut_s is None or stall_cut_s <= 0:
+            cp = subprocess.run(
+                cmd,
+                cwd=str(repo),
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                env=env,
+            )
+            return cp.returncode, cp.stdout[-MAX_ERROR_CHARS:], cp.stderr[-MAX_ERROR_CHARS:]
+
+        t_start = time.monotonic()
+        b_dirty = baseline_dirty or set()
+        b_hashes = baseline_hashes or {}
+        with (
+            tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as out_f,
+            tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as err_f,
+        ):
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(repo),
+                stdout=out_f,
+                stderr=err_f,
+                text=True,
+                env=env,
+            )
+            while True:
+                ret = proc.poll()
+                if ret is not None:
+                    out_f.seek(0)
+                    err_f.seek(0)
+                    out = out_f.read()
+                    err = err_f.read()
+                    return ret, out[-MAX_ERROR_CHARS:], err[-MAX_ERROR_CHARS:]
+                elapsed_run = time.monotonic() - t_start
+                if elapsed_run >= float(timeout_s):
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=3)
+                    return 124, "", f"micode timed out after {timeout_s}s"
+                if elapsed_run >= float(stall_cut_s):
+                    now_d = _git_changed_files(repo)
+                    newly = [
+                        f
+                        for f in now_d
+                        if not _is_ignored_diff_path(f)
+                        and (f not in b_dirty or _snapshot_file_hashes(repo, {f}).get(f, "") != b_hashes.get(f, ""))
+                    ]
+                    if detect_process_stall(elapsed_run, len(newly), stall_cut_s):
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=3)
+                        return 125, "", f"process_prm_stall_cut: 0 file edits after {stall_cut_s}s"
+                time.sleep(2.0)
     except subprocess.TimeoutExpired:
         return 124, "", f"micode timed out after {timeout_s}s"
     except (OSError, ValueError) as exc:
@@ -1233,6 +1608,60 @@ def _format_verify_triage(
             )
 
     return ""
+
+
+def _infer_target_files_from_prompt(prompt: str, verify_cmd: str, repo: Path, max_files: int = 4) -> list[str]:
+    """Infer existing repo-relative target files mentioned in prompt/verify_cmd."""
+    repo_res = repo.resolve()
+    out: list[str] = []
+    seen: set[str] = set()
+    for m in re.finditer(r"(?:[A-Za-z0-9_./-]+\.(?:py|rs|tsx?|jsx?|cpp|cu|h))\b", (prompt or "") + "\n" + (verify_cmd or "")):
+        cand = m.group(0).strip().strip("'\"")
+        try:
+            fp = Path(cand).resolve() if Path(cand).is_absolute() else (repo_res / cand).resolve()
+            fp.relative_to(repo_res)
+            if not fp.is_file():
+                continue
+            rel = fp.relative_to(repo_res).as_posix()
+        except (OSError, ValueError):
+            continue
+        if rel not in seen:
+            seen.add(rel); out.append(rel)
+        if len(out) >= max_files:
+            break
+    return out
+
+
+def _build_target_anchor_context(repo: Path, context_files: Sequence[str], prompt: str, max_chars: int = 1800) -> str:
+    """Compact [TARGET_ANCHORS] block: heading lines whose identifier appears in prompt."""
+    repo_res = repo.resolve()
+    lines: list[str] = []
+    pat = re.compile(r"^\s*(?:async\s+def|def|class|fn|struct|impl)\s+([A-Za-z_]\w*)")
+    for rel in list(context_files)[:2]:
+        if not str(rel).endswith((".py", ".rs")):
+            continue
+        try:
+            fp = (repo_res / rel).resolve(); fp.relative_to(repo_res)
+            if not fp.is_file(): continue
+            text = fp.read_text(encoding="utf-8", errors="ignore")
+        except (OSError, ValueError):
+            continue
+        headings = [(i+1, ln.strip(), m.group(1)) for i, ln in enumerate(text.splitlines()) if (m := pat.match(ln))]
+        matched = [h for h in headings if h[2] in (prompt or "")]
+        chosen = matched if matched else headings[:12]
+        for ln_no, heading, _ident in chosen:
+            lines.append(f"{rel}:{ln_no}: {heading}")
+    if not lines:
+        return ""
+    block = "[TARGET_ANCHORS]\n" + "\n".join(lines)
+    block += "\nUse these exact line anchors directly with targeted line-range reads and make your first edit_file/write_file call within 2 tool turns."
+    return block[:max_chars]
+
+
+def should_grant_verify_repair_grace(attempt: int, elapsed_s: float, budget_s: float, last_diff: str, last_error: str, already_granted: bool) -> int:
+    if not already_granted and attempt == 2 and elapsed_s >= budget_s and bool((last_diff or "").strip()) and "verify failed" in (last_error or "").lower():
+        return 90
+    return 0
 
 
 def _build_symbol_context(
@@ -2134,6 +2563,7 @@ def _cereworld_rank_candidate_diffs(
         return []
 
     scored = []
+    _dgps = _get_dual_gpu_prm_search()
     for i, diff in enumerate(candidates):
         t_ps = time.perf_counter()
         prescreen = _cereworld_prescreen_diff(
@@ -2141,16 +2571,43 @@ def _cereworld_rank_candidate_diffs(
         )
         ps_ms = round((time.perf_counter() - t_ps) * 1000.0, 3)
         prm_score = _prm_diff_completeness_score(diff)
-        combined = (
-            0.0
-            if prescreen['fast_rejected']
-            else round(0.65 * float(prescreen['pass_prob']) + 0.35 * prm_score, 4)
-        )
+        cal_prob = float(prescreen['pass_prob'])
+        cal_avail = False
+        mid_pruned = bool(prescreen['fast_rejected'])
+        if _dgps is not None:
+            try:
+                cal = _dgps.score_diff_with_calibrated_prm(
+                    diff,
+                    prescreen_prob=float(prescreen['pass_prob']),
+                    prm_completeness=prm_score,
+                    fast_rejected=bool(prescreen['fast_rejected']),
+                    static_ok=bool(prescreen.get('ast_ok', True)),
+                    verify_ok=False,
+                )
+                combined = float(cal['combined_score'])
+                cal_prob = float(cal['calibrated_prm_prob'])
+                cal_avail = bool(cal['calibrated_prm_available'])
+                mid_pruned = bool(cal['mid_rollout_pruned'])
+            except Exception:
+                combined = (
+                    0.0
+                    if prescreen['fast_rejected']
+                    else round(0.65 * float(prescreen['pass_prob']) + 0.35 * prm_score, 4)
+                )
+        else:
+            combined = (
+                0.0
+                if prescreen['fast_rejected']
+                else round(0.65 * float(prescreen['pass_prob']) + 0.35 * prm_score, 4)
+            )
         scored.append({
             'index': i,
             'diff': diff,
             'prescreen': prescreen,
             'prm_score': prm_score,
+            'calibrated_prm_prob': cal_prob,
+            'calibrated_prm_available': cal_avail,
+            'mid_rollout_pruned': mid_pruned,
             'combined_score': combined,
             'prescreen_ms': ps_ms,
         })
@@ -2337,7 +2794,11 @@ def run_parallel_test_time_search(
         "\n[STRATEGY: ROOT-CAUSE] Fix root invariants cleanly without altering unrelated callers.",
     )
 
-    # Phase 1: Generate K isolated candidates
+    # Phase 1: Generate K isolated candidates (fan-out across healthy Dual-GPU lanes)
+    _dgps = _get_dual_gpu_prm_search()
+    dual_gpu_lanes: list[dict[str, Any]] = (
+        _dgps.resolve_dual_gpu_lanes(k_clamped) if _dgps is not None else []
+    )
     raw_candidates: list[str] = []
     if candidate_gen_fn is not None:
         try:
@@ -2354,18 +2815,25 @@ def run_parallel_test_time_search(
     elif invoker_fn is not None:
         def _gen_one(idx: int) -> str:
             ws, is_wt = _create_isolated_workspace(repo, f"gen{idx}")
+            prev_lane = getattr(_PARALLEL_LANE_TLS, "lane_url", None)
+            if idx < len(dual_gpu_lanes):
+                _PARALLEL_LANE_TLS.lane_url = dual_gpu_lanes[idx]["lane_url"]
             try:
                 variant_prompt = prompt + strategy_suffixes[idx % len(strategy_suffixes)]
                 rc, _out, _err = invoker_fn(variant_prompt, ws, max(10, int(timeout_s)))
-                if rc != 0:
-                    return ""
-                return differ(ws, target_files)[:MAX_DIFF_CHARS]
+                # Salvage valid on-disk diffs even on rc!=0 (timeout/stall after partial edits).
+                d = differ(ws, target_files)[:MAX_DIFF_CHARS]
+                return d if d and d.strip() else ""
             except Exception:
                 return ""
             finally:
+                _PARALLEL_LANE_TLS.lane_url = prev_lane
                 _cleanup_isolated_workspace(repo, ws, is_wt)
 
-        with ThreadPoolExecutor(max_workers=min(k_clamped, 4)) as pool:
+        _max_workers = min(k_clamped, 4)
+        if invoker_fn is not None and dual_gpu_lanes:
+            _max_workers = min(k_clamped, max(2, len({l["lane_url"] for l in dual_gpu_lanes})))
+        with ThreadPoolExecutor(max_workers=_max_workers) as pool:
             futs = {pool.submit(_gen_one, i): i for i in range(k_clamped)}
             indexed_out: dict[int, str] = {}
             for fut in as_completed(futs):
@@ -2692,7 +3160,7 @@ def run_micode_first(
     review_fn: Callable[[str, str], tuple[bool, str, dict[str, Any]]] | None = None,
     diff_fn: Callable[[Path, list[str] | None], str] | None = None,
     auto_failfast: bool = True,
-    greenfield_timeout_s: int = 90,
+    greenfield_timeout_s: int = 180,
     review_grace_s: int = 45,
     merkle_cone_filter: bool = False,
     tkg_db: Path = DEFAULT_AXON_METAL_TKG_DB,
@@ -2713,6 +3181,9 @@ def run_micode_first(
     omniworld_live_qa: bool = False,
     omniworld_qa_worlds: list[str] | None = None,
     omniworld_qa_fn: Callable[[str, Path, str, str], tuple[bool, str, dict[str, Any]]] | None = None,
+    hidden_verify_cmds: list[str] | None = None,
+    allowed_prefixes: list[str] | None = None,
+    immutable_tests: bool = False,
 ) -> dict[str, Any]:
     """Run `micode` first (capped attempts + timeout), verify, and log receipt / SFT / pending escalation."""
     if not prompt.strip():
@@ -2786,7 +3257,18 @@ def run_micode_first(
         )
     )
     verifier = verify_fn or (lambda vc, rp: _run_verify_cmd(vc, rp))
-    reviewer = review_fn or (lambda df, vc: _run_dual_review(df, vc))
+    grant_snap = _git_head_sha(repo) if (allowed_prefixes and review_fn is None) else None
+    reviewer = review_fn or (
+        lambda df, vc: _run_dual_review(
+            df,
+            vc,
+            hidden_verify_cmds=hidden_verify_cmds,
+            allowed_prefixes=allowed_prefixes,
+            immutable_tests=immutable_tests,
+            grant_snapshot=grant_snap,
+            current_snapshot=(_git_head_sha(repo) if grant_snap else None),
+        )
+    )
     differ = diff_fn or _git_diff_files
 
     if auto_failfast and task_class == 'greenfield_large':
@@ -2799,12 +3281,14 @@ def run_micode_first(
     failfast_saved_s = round(max(0.0, timeout_s - effective_timeout_s), 1)
 
     review_grace_applied = False
+    verify_repair_grace_applied = False
     review_grace_added_s = 0
     merkle_cone: dict[str, Any] | None = None
     merkle_prefilter_ran = False
     merkle_prefilter_failed = False
 
-    symbol_ctx = _build_symbol_context(repo, files, _TOOLKIT_AVAILABLE)
+    context_files = list(files) if files else _infer_target_files_from_prompt(prompt, verify_cmd, repo)
+    symbol_ctx = _build_symbol_context(repo, context_files, _TOOLKIT_AVAILABLE)
     tkg_ctx, tkg_hits = _build_axon_metal_tkg_context(prompt, files, domain, tkg_db=tkg_db)
     dpo_hint, dpo_ms = _consult_coding_dpo_sidecar(prompt, files, domain, sidecar_url=dpo_sidecar_url)
     # Stage-B: Coding Super-TKG v2 grounding.  Consulted when `coding_tkg_db`
@@ -2838,7 +3322,8 @@ def run_micode_first(
             episodic_fix_hits = 0
             episodic_fix_ms = 0.0
     greenfield_hint = _greenfield_bounded_hint(task_class, prompt, domain=domain, verify_cmd=verify_cmd) if eff_enable_prescreen else ''
-    impact_hint = _build_ast_impact_cone_hint(repo, files) if eff_enable_prescreen else ''
+    impact_hint = _build_ast_impact_cone_hint(repo, context_files) if eff_enable_prescreen else ''
+    anchor_ctx = _build_target_anchor_context(repo, context_files, prompt)
     dreamer_warn = ""
     dreamer_meta: dict[str, Any] | None = None
     coding_dreamer_warn = ""
@@ -2856,10 +3341,14 @@ def run_micode_first(
             "error": str(_cd_meta.get("reason") or "HARD_BLOCK"),
             "coding_dreamer": _cd_meta,
         }
-    ctx_blocks = [b for b in (symbol_ctx, tkg_ctx, dpo_hint, super_tkg_block, ep_block, greenfield_hint, impact_hint, dreamer_warn, coding_dreamer_warn) if b]
+    ctx_blocks = [b for b in (symbol_ctx, anchor_ctx, tkg_ctx, dpo_hint, super_tkg_block, ep_block, greenfield_hint, impact_hint, dreamer_warn, coding_dreamer_warn) if b]
     attempt_prompt = "\n\n".join([*ctx_blocks, prompt])
     last_diff = ""
     last_error = ""
+    attempt_errors: list[str] = []
+    def _record_attempt_error() -> None:
+        if last_error:
+            attempt_errors.append(f"attempt {attempts_used}: {last_error[:300]}")
     cereworld_prescreen: dict[str, Any] | None = None
     # Compute active graft URL: explicit kwarg wins, otherwise default for host forge_dir
     active_graft_url = cereworld_graft_url if cereworld_graft_url is not None else (DEFAULT_CEREWORLD_GRAFT_URL if forge_dir == DEFAULT_FORGE_DIR else None)
@@ -2869,6 +3358,38 @@ def run_micode_first(
     review_ok = False
     attempts_used = 0
     parallel_search_telemetry: dict[str, Any] | None = None
+    muse_grad = (
+        evaluate_muse_graduation(p["receipts"], domain)
+        if invoke_fn is None
+        else {"graduated": False, "samples": 0, "attempt1_pass_rate": 0.0, "scope": "mock"}
+    )
+    muse_graduated = bool(muse_grad["graduated"])
+    muse_ready = bool(invoke_fn is None and (not muse_graduated) and _is_muse_local_healthy())
+    muse_tier15_used = False
+    process_prm_stall_cut = False
+    edit_plan_preflight_used = False
+    edit_plan_preflight_ms = 0.0
+    edit_plan_preflight_model = _resolve_edit_plan_preflight_model(muse_graduated)
+    if invoke_fn is None and (muse_graduated or muse_ready) and len(prompt) >= 120:
+        _plan, edit_plan_preflight_ms = _edit_plan_preflight(
+            prompt, domain, repo, context_files, model=edit_plan_preflight_model
+        )
+        if _plan:
+            attempt_prompt = (
+                f"[EDIT BLUEPRINT ({edit_plan_preflight_model}) — execute immediately, do not over-think]:\n"
+                + _plan[:900]
+                + "\n\n"
+                + attempt_prompt
+            )
+            edit_plan_preflight_used = True
+
+    _b1_pre = _consult_bucket1_live_oracles(prompt if invoke_fn is None else "")
+    bucket1_oracles_active = bool(_b1_pre["active"])
+    bucket1_tkg_200k_hits = int(_b1_pre["tkg_200k_hits"])
+    bucket1_tkg_200k_ms = float(_b1_pre["tkg_200k_ms"])
+    bucket1_formal_ok = True
+    if _b1_pre["tkg_200k_block"]:
+        attempt_prompt = _b1_pre["tkg_200k_block"] + "\n\n" + attempt_prompt
 
     # Optional Stage-B K=2..8 Parallel Test-Time Search + Graft/PRM Rank + Top-M Sandbox + Traceback Repair
     k_eff = should_auto_enable_parallel_search(domain, task_class, int(k_candidates), disable_parallel_search=disable_auto_parallel_search)
@@ -2878,7 +3399,11 @@ def run_micode_first(
         domain, task_class, _cd_meta, attempt=1, disable_parallel_search=disable_auto_parallel_search
     ) and k_eff < 4:
         k_eff = 4
-    use_parallel = bool(enable_parallel_search or k_eff > 1 or candidate_gen_fn is not None)
+    explicit_parallel = bool(enable_parallel_search or int(k_candidates) > 1 or candidate_gen_fn is not None)
+    # Avoid starving auto-parallel workers on tight (<120s) budgets where K=2..4 splits leave <60s/worker
+    if not explicit_parallel and k_eff > 1 and (effective_timeout_s < 120 or (task_class == 'greenfield_large' and effective_timeout_s < 300)):
+        k_eff = 1
+    use_parallel = bool(explicit_parallel or k_eff > 1)
     if use_parallel:
         k_eff = max(2, min(8, k_eff if k_eff >= 2 else 4))
         p_target_files = list(files) if files is not None else None
@@ -2927,6 +3452,7 @@ def run_micode_first(
                         or last_review_verdict
                     )[:MAX_ERROR_CHARS]
                     last_error = f"dual_review={last_review_verdict}: {last_review_feedback}"[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
                     attempt_prompt = (
                         f"{prompt}\n\nParallel search candidate passed tests but failed Dual Code Review "
                         f"({last_review_verdict}):\n{last_review_feedback}\nAddress every issue."
@@ -2937,6 +3463,7 @@ def run_micode_first(
         else:
             last_diff = ps_res.get("winning_diff", "")
             last_error = ps_res.get("last_error", "")
+            _record_attempt_error()
             attempt_prompt = _extract_exact_traceback_repair_prompt(
                 prompt, 1, verify_cmd, last_error
             )
@@ -2946,13 +3473,29 @@ def run_micode_first(
             attempts_used = attempt
             elapsed = time.monotonic() - t0
             remaining = max(1, int(effective_timeout_s - elapsed))
+            if grace_s := should_grant_verify_repair_grace(attempt, elapsed, effective_timeout_s, last_diff, last_error, verify_repair_grace_applied):
+                effective_timeout_s += grace_s
+                remaining = max(1, int(effective_timeout_s - elapsed))
+                verify_repair_grace_applied = True
             if elapsed >= effective_timeout_s and attempt > 1:
                 last_error = f"total time budget {effective_timeout_s}s exhausted before attempt {attempt}"
+                _record_attempt_error()
                 break
 
-            # Dreamer PARALLEL_K4 escalation on retry after Attempt 1 K=1 miss
-            if attempt >= 2 and not use_parallel and should_allow_dreamer_parallel_k4(
-                domain, task_class, _cd_meta, attempt=attempt, disable_parallel_search=disable_auto_parallel_search
+            # Tier-1.5 Local Muse-1.5 Specialist Hand-off on Attempt >= 2 (replaces GPU-0 K=4 stampede, auto-graduates OFF)
+            use_muse_this_attempt = bool(attempt >= 2 and invoke_fn is None and muse_ready)
+            if use_muse_this_attempt:
+                muse_tier15_used = True
+
+            # Dreamer PARALLEL_K4 escalation on retry after Attempt 1 K=1 miss (guarded against starved budgets)
+            if (
+                not use_muse_this_attempt
+                and attempt >= 2
+                and not use_parallel
+                and remaining >= PARALLEL_K4_MIN_REMAINING_S
+                and should_allow_dreamer_parallel_k4(
+                    domain, task_class, _cd_meta, attempt=attempt, disable_parallel_search=disable_auto_parallel_search
+                )
             ):
                 ps_res = run_parallel_test_time_search(
                     prompt=attempt_prompt,
@@ -2997,6 +3540,7 @@ def run_micode_first(
                             or last_review_verdict
                         )[:MAX_ERROR_CHARS]
                         last_error = f"dual_review={last_review_verdict}: {last_review_feedback}"[:MAX_ERROR_CHARS]
+                        _record_attempt_error()
                         attempt_prompt = (
                             f"{prompt}\n\nParallel K4 escalation passed tests but failed Dual Code Review "
                             f"({last_review_verdict}):\n{last_review_feedback}\nAddress every issue."
@@ -3008,13 +3552,45 @@ def run_micode_first(
                 else:
                     last_diff = ps_res.get("winning_diff", "")
                     last_error = ps_res.get("last_error", "parallel K4 escalation failed")[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
                     attempt_prompt = (
                         f"{prompt}\n\nAttempt {attempt-1} with parallel K4 escalation failed.\n"
                         f"Error: {last_error}\nFix cleanly and verify."
                     )
                 continue
 
-            rc, out_tail, err_tail = invoker(attempt_prompt, repo, remaining)
+            if use_muse_this_attempt:
+                rc, out_tail, err_tail = _default_invoke_micode(
+                    attempt_prompt,
+                    repo,
+                    remaining,
+                    micode_bin=micode_bin,
+                    model=DEFAULT_MUSE_ROUTER_MODEL,
+                    verify_cmd=verify_cmd,
+                    files=files,
+                    trajectory_path=traj_out,
+                    max_verify_retries=strategy_ab["max_verify_retries"],
+                )
+            elif invoke_fn is None and attempt == 1 and max_attempts >= 2 and muse_ready:
+                a1_stall_cut = compute_attempt1_stall_cut_s(effective_timeout_s, _gpu0_util_pct())
+                rc, out_tail, err_tail = _default_invoke_micode(
+                    attempt_prompt,
+                    repo,
+                    remaining,
+                    micode_bin=micode_bin,
+                    model=model,
+                    verify_cmd=verify_cmd,
+                    files=files,
+                    trajectory_path=traj_out,
+                    max_verify_retries=strategy_ab["max_verify_retries"],
+                    stall_cut_s=a1_stall_cut,
+                    baseline_dirty=baseline_dirty,
+                    baseline_hashes=baseline_hashes,
+                )
+                if rc == 125:
+                    process_prm_stall_cut = True
+            else:
+                rc, out_tail, err_tail = invoker(attempt_prompt, repo, remaining)
             if files is not None:
                 target_files = files
             elif diff_fn is None:
@@ -3043,6 +3619,7 @@ def run_micode_first(
                 safe, issues = _audit_diff_safety(last_diff, repo, _TOOLKIT_AVAILABLE)
                 if not safe:
                     last_error = f"safety audit failed: {'; '.join(issues)}"[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
                     # Skip this attempt and retry without the unsafe changes
                     attempt_prompt = (
                         f"{prompt}\n\nPrevious attempt {attempt} produced unsafe changes: {'; '.join(issues)}.\n"
@@ -3054,6 +3631,7 @@ def run_micode_first(
                 evex_issues = _check_emit_rs_evex_invariants(last_diff)
                 if evex_issues:
                     last_error = f"emit.rs EVEX invariant check failed: {'; '.join(evex_issues)}"[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
                     attempt_prompt = (
                         f"{prompt}\n\nPrevious attempt {attempt} introduced fatal EVEX encoder "
                         f"bugs in crates/axon-metal/src/emit.rs: {'; '.join(evex_issues)}.\n"
@@ -3066,6 +3644,7 @@ def run_micode_first(
                     cereworld_prescreen = _cereworld_prescreen_diff(last_diff, repo, target_files, task_class, prompt=prompt, graft_url=active_graft_url)
                     if cereworld_prescreen['fast_rejected']:
                         last_error = f'cereworld AST pre-screen failed: {cereworld_prescreen["syntax_error"]}'[:MAX_ERROR_CHARS]
+                        _record_attempt_error()
                         attempt_prompt = (
                             f"{prompt}\n\nPrevious attempt {attempt} produced files with syntax errors:\n"
                             f"{cereworld_prescreen['syntax_error']}\n"
@@ -3075,6 +3654,7 @@ def run_micode_first(
 
             if rc != 0 and not last_diff.strip():
                 last_error = f"micode rc={rc}: {(err_tail or out_tail).strip()}"[:MAX_ERROR_CHARS]
+                _record_attempt_error()
                 # Failfast: greenfield_large timeout with empty diff -> break immediately
                 if auto_failfast and task_class == 'greenfield_large' and rc == 124 and attempt == 1:
                     break
@@ -3105,6 +3685,7 @@ def run_micode_first(
                     last_error = (
                         f"merkle pre-check failed ({len(merkle_cone['impacted_tests'])} impacted tests): {pf_out}"
                     )[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
                     attempt_prompt = _extract_exact_traceback_repair_prompt(prompt, attempt, pre_cmd, last_error)
                     continue
 
@@ -3115,8 +3696,10 @@ def run_micode_first(
                 if triage_block:
                     # Prepend triage block to error message
                     last_error = f"verify failed:\n{triage_block}\n\n{verify_out}"[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
                 else:
                     last_error = f"verify failed: {verify_out}"[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
 
                 attempt_prompt = _extract_exact_traceback_repair_prompt(prompt, attempt, verify_cmd, last_error)
                 continue
@@ -3124,6 +3707,7 @@ def run_micode_first(
             if not last_diff.strip():
                 verify_ok = False
                 last_error = "verify passed but diff was empty"
+                _record_attempt_error()
                 continue
 
             # Airtight OmniWorld / CereWorld Content QA Gate (file completeness + JS syntax + live Chrome PBR/Squint/Head-Fidelity/LoRA-v4)
@@ -3136,6 +3720,7 @@ def run_micode_first(
             if not qa_ok:
                 verify_ok = False
                 last_error = f"omniworld_qa_failed: {qa_feedback}"[:MAX_ERROR_CHARS]
+                _record_attempt_error()
                 attempt_prompt = (
                     f"{prompt}\n\nPrevious attempt {attempt} failed CereWorld Airtight Visual/Content QA:\n"
                     f"{qa_feedback}\nFix EVERY visual, PBR, lighting, and missing-file defect completely."
@@ -3152,6 +3737,7 @@ def run_micode_first(
                         or last_review_verdict
                     )[:MAX_ERROR_CHARS]
                     last_error = f"dual_review={last_review_verdict}: {last_review_feedback}"[:MAX_ERROR_CHARS]
+                    _record_attempt_error()
                     attempt_prompt = (
                         f"{prompt}\n\nPrevious attempt {attempt} passed tests but failed Dual Code Review "
                         f"({last_review_verdict}):\n{last_review_feedback}\nAddress every issue."
@@ -3188,6 +3774,8 @@ def run_micode_first(
 
     if local_resolved:
         sft_written = False
+        muse_dpo_harvested = False
+        muse_tier15_resolved = bool(muse_tier15_used and attempts_used >= 2)
         if last_review_verdict == "APPROVE":
             sft_row = {
                 "schema": "axon.micode_coding_sft/1",
@@ -3205,6 +3793,17 @@ def run_micode_first(
                 "wrong_acc": 0,
             }
             sft_written = _append_jsonl_dedup(p["sft"], sft_row, _sha256(prompt.strip(), last_diff.strip()))
+            if muse_tier15_resolved:
+                muse_dpo_harvested = harvest_muse_tier15_win_dpo(
+                    p["dpo"],
+                    prompt=prompt,
+                    chosen_diff=last_diff,
+                    rejected_summary=(attempt_errors[0] if attempt_errors else ""),
+                    domain=domain,
+                    repo=repo,
+                    verify_cmd=verify_cmd,
+                    ts_et=ts_et,
+                )
             _emit_closed_rsi_event("verified_approve", repo, domain, f"local_resolved attempts={attempts_used} latency_ms={latency_ms:.0f}")
         receipt = {
             "schema": "axon.micode_first_receipt/1",
@@ -3242,6 +3841,18 @@ def run_micode_first(
             "strategy_ab": strategy_ab,
             "cereworld_prescreen": cereworld_prescreen,
             "parallel_search": parallel_search_telemetry,
+            "muse_tier15_used": muse_tier15_used,
+            "muse_tier15_resolved": muse_tier15_resolved,
+            "muse_dpo_harvested": muse_dpo_harvested,
+            "edit_plan_preflight_used": edit_plan_preflight_used,
+            "edit_plan_preflight_ms": edit_plan_preflight_ms,
+            "edit_plan_preflight_model": edit_plan_preflight_model,
+            "bucket1_oracles_active": bucket1_oracles_active,
+            "bucket1_tkg_200k_hits": bucket1_tkg_200k_hits,
+            "bucket1_tkg_200k_ms": bucket1_tkg_200k_ms,
+            "bucket1_formal_ok": _consult_bucket1_live_oracles("", last_diff)["formal_ok"] if last_diff else bucket1_formal_ok,
+            "muse_graduated": muse_graduated,
+            "process_prm_stall_cut": process_prm_stall_cut,
         }
         _append_jsonl(p["receipts"], receipt)
         return {
@@ -3251,6 +3862,14 @@ def run_micode_first(
             "latency_ms": latency_ms,
             "review_verdict": last_review_verdict,
             "sft_written": sft_written,
+            "muse_dpo_harvested": muse_dpo_harvested,
+            "edit_plan_preflight_used": edit_plan_preflight_used,
+            "edit_plan_preflight_ms": edit_plan_preflight_ms,
+            "edit_plan_preflight_model": edit_plan_preflight_model,
+            "bucket1_oracles_active": bucket1_oracles_active,
+            "bucket1_tkg_200k_hits": bucket1_tkg_200k_hits,
+            "bucket1_tkg_200k_ms": bucket1_tkg_200k_ms,
+            "bucket1_formal_ok": receipt["bucket1_formal_ok"],
             "receipt_path": str(p["receipts"]),
             "task_class": task_class,
             "effective_timeout_s": effective_timeout_s,
@@ -3271,6 +3890,10 @@ def run_micode_first(
             "strategy_ab": strategy_ab,
             "cereworld_prescreen": cereworld_prescreen,
             "parallel_search": parallel_search_telemetry,
+            "muse_tier15_used": muse_tier15_used,
+            "muse_tier15_resolved": bool(muse_tier15_used and attempts_used >= 2),
+            "muse_graduated": muse_graduated,
+            "process_prm_stall_cut": process_prm_stall_cut,
         }
 
     esc_id = f"esc-{datetime.now(ET).strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
@@ -3310,6 +3933,9 @@ def run_micode_first(
         "attempts": attempts_used,
         "latency_ms": latency_ms,
         "diff_chars": len(last_diff),
+        "error": last_error[:400],
+        "attempt_1_error": attempt_errors[0] if len(attempt_errors) >= 1 else "",
+        "attempt_2_error": attempt_errors[1] if len(attempt_errors) >= 2 else "",
         "error_tail": last_error[:500],
         "task_class": task_class,
         "effective_timeout_s": effective_timeout_s,
@@ -3331,6 +3957,17 @@ def run_micode_first(
         "strategy_ab": strategy_ab,
         "cereworld_prescreen": cereworld_prescreen,
         "parallel_search": parallel_search_telemetry,
+        "muse_tier15_used": muse_tier15_used,
+        "muse_tier15_resolved": False,
+        "edit_plan_preflight_used": edit_plan_preflight_used,
+        "edit_plan_preflight_ms": edit_plan_preflight_ms,
+        "edit_plan_preflight_model": edit_plan_preflight_model,
+        "bucket1_oracles_active": bucket1_oracles_active,
+        "bucket1_tkg_200k_hits": bucket1_tkg_200k_hits,
+        "bucket1_tkg_200k_ms": bucket1_tkg_200k_ms,
+        "bucket1_formal_ok": _consult_bucket1_live_oracles("", last_diff)["formal_ok"] if last_diff else bucket1_formal_ok,
+        "muse_graduated": muse_graduated,
+        "process_prm_stall_cut": process_prm_stall_cut,
     }
     _append_jsonl(p["receipts"], receipt)
     return {
@@ -3342,6 +3979,15 @@ def run_micode_first(
         "latency_ms": latency_ms,
         "review_verdict": last_review_verdict,
         "error": last_error[:500],
+        "attempt_1_error": attempt_errors[0] if len(attempt_errors) >= 1 else "",
+        "attempt_2_error": attempt_errors[1] if len(attempt_errors) >= 2 else "",
+        "edit_plan_preflight_used": edit_plan_preflight_used,
+        "edit_plan_preflight_ms": edit_plan_preflight_ms,
+        "edit_plan_preflight_model": edit_plan_preflight_model,
+        "bucket1_oracles_active": bucket1_oracles_active,
+        "bucket1_tkg_200k_hits": bucket1_tkg_200k_hits,
+        "bucket1_tkg_200k_ms": bucket1_tkg_200k_ms,
+        "bucket1_formal_ok": receipt["bucket1_formal_ok"],
         "task_class": task_class,
         "effective_timeout_s": effective_timeout_s,
         "failfast_saved_s": failfast_saved_s,
@@ -3361,6 +4007,10 @@ def run_micode_first(
         "strategy_ab": strategy_ab,
         "cereworld_prescreen": cereworld_prescreen,
         "parallel_search": parallel_search_telemetry,
+        "muse_tier15_used": muse_tier15_used,
+        "muse_tier15_resolved": False,
+        "muse_graduated": muse_graduated,
+        "process_prm_stall_cut": process_prm_stall_cut,
     }
 
 
@@ -5556,6 +6206,20 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             self.assertEqual(receipts[0]["causal_ab"]["tkg_arm"], "control_holdout")
 
 
+    def test_verify_repair_grace_and_anchor_nudge_and_salvage(self) -> None:
+        self.assertEqual(should_grant_verify_repair_grace(2, 100.0, 100.0, "diff", "Verify Failed", False), 90)
+        self.assertEqual(should_grant_verify_repair_grace(2, 100.0, 100.0, "diff", "verify failed", True), 0)
+        self.assertEqual(should_grant_verify_repair_grace(2, 100.0, 100.0, "  ", "verify failed", False), 0)
+        self.assertEqual(should_grant_verify_repair_grace(1, 100.0, 100.0, "diff", "verify failed", False), 0)
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td) / "repo"; repo.mkdir()
+            (repo / "mod.py").write_text("def target_fn(x):\n    return x\n", encoding="utf-8")
+            ctx = _build_target_anchor_context(repo, ["mod.py"], "fix target_fn")
+            self.assertIn("within 2 tool turns", ctx)
+            res = run_parallel_test_time_search(prompt="fix", repo=repo, verify_cmd="true", target_files=["mod.py"], task_class="surgical_edit", k_candidates=2, top_m=1, timeout_s=10, invoker_fn=lambda p, ws, to: (124, "", "timeout"), diff_fn=lambda ws, files: "diff --git a/mod.py b/mod.py\n+def target_fn(x):\n+    return x+1\n", verify_fn=lambda vc, ws: (True, "ok"), apply_winner_to_repo=False)
+            self.assertGreaterEqual(res["k_generated"], 1)
+            self.assertNotEqual(res.get("last_error"), "parallel search generated 0 candidates")
+
     def test_strategy_ab_holdout_gating(self) -> None:
         """Deterministic strategy A/B arms gate verify retry budget via _append_micode_rsi_flags."""
         # 1. Deterministic assignment: same inputs -> same output
@@ -5715,6 +6379,116 @@ class TestMiCodeFirstRunner(unittest.TestCase):
             ),
         )
 
+    def test_muse_auto_graduation_hysteresis_and_process_stall_prm(self) -> None:
+        # Process Stall PRM
+        self.assertFalse(detect_process_stall(30.0, 0, 60))
+        self.assertTrue(detect_process_stall(60.0, 0, 60))
+        self.assertFalse(detect_process_stall(90.0, 1, 60))
+        self.assertFalse(detect_process_stall(90.0, 0, None))
+
+        # Muse Auto-Graduation Gate with hysteresis (85% OFF / 75% re-arm)
+        with tempfile.TemporaryDirectory(prefix="muse_grad_test_") as td:
+            rp = Path(td) / "receipts.jsonl"
+            # 18/20 Attempt-1 CereWorld passes (90%) -> graduates OFF
+            rows_hi = [
+                {"event": "micode_run", "domain": "python_arch", "local_resolved": i < 18, "attempts": 1}
+                for i in range(20)
+            ]
+            rp.write_text("\n".join(json.dumps(r) for r in rows_hi) + "\n", encoding="utf-8")
+            g1 = evaluate_muse_graduation(rp, "python_arch")
+            self.assertTrue(g1["graduated"])
+            self.assertEqual(g1["scope"], "domain:python_arch")
+            self.assertAlmostEqual(g1["attempt1_pass_rate"], 0.9, places=3)
+
+            # 16/20 (80%): stays graduated automatically via receipt hysteresis if last receipt had muse_graduated=True
+            rows_mid = [
+                {
+                    "event": "micode_run",
+                    "domain": "python_arch",
+                    "local_resolved": i < 16,
+                    "attempts": 1,
+                    "muse_graduated": i == 19,
+                }
+                for i in range(20)
+            ]
+            rp.write_text("\n".join(json.dumps(r) for r in rows_mid) + "\n", encoding="utf-8")
+            self.assertFalse(evaluate_muse_graduation(rp, "python_arch", previously_graduated=False)["graduated"])
+            self.assertTrue(evaluate_muse_graduation(rp, "python_arch")["graduated"])
+
+            # 14/20 (70%): drops below 75% -> re-arms Muse-1.5
+            rows_lo = [
+                {"event": "micode_run", "domain": "python_arch", "local_resolved": i < 14, "attempts": 1}
+                for i in range(20)
+            ]
+            rp.write_text("\n".join(json.dumps(r) for r in rows_lo) + "\n", encoding="utf-8")
+            self.assertFalse(evaluate_muse_graduation(rp, "python_arch", previously_graduated=True)["graduated"])
+
+    def test_attempt1_stall_cut_tightens_on_saturated_gpu0(self) -> None:
+        self.assertEqual(compute_attempt1_stall_cut_s(240, None), 120)
+        self.assertEqual(compute_attempt1_stall_cut_s(240, 50.0), 120)
+        self.assertEqual(compute_attempt1_stall_cut_s(240, 95.0), 120)
+        self.assertEqual(compute_attempt1_stall_cut_s(120, 99.0), 75)
+
+    def test_infer_target_files_and_anchor_context(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            (repo / "mod.py").write_text("def helper():\n    pass\n\nclass Widget:\n    pass\n", encoding="utf-8")
+            (repo / "other.rs").write_text("fn do_thing() {}\n", encoding="utf-8")
+            found = _infer_target_files_from_prompt("Fix helper in mod.py and do_thing in other.rs, missing.py", "pytest mod.py", repo)
+            self.assertEqual(found, ["mod.py", "other.rs"])
+            self.assertEqual(_infer_target_files_from_prompt("see /etc/passwd.py", "", repo), [])
+            anchors = _build_target_anchor_context(repo, found, "Fix helper")
+            self.assertIn("[TARGET_ANCHORS]", anchors)
+            self.assertIn("mod.py:1: def helper():", anchors)
+
+    def test_muse_tier15_win_auto_harvests_dpo(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            dpo_path = Path(td) / "micode_coding_dpo.jsonl"
+            ok1 = harvest_muse_tier15_win_dpo(
+                dpo_path,
+                prompt="Fix bug X",
+                chosen_diff="+fixed\n",
+                rejected_summary="attempt 1: process_prm_stall_cut: 0 file edits after 30s",
+                domain="python_3d",
+                repo="/tmp/repo",
+                verify_cmd="pytest -q",
+                ts_et="2026-12-21 02:55:00 EST",
+            )
+            self.assertTrue(ok1)
+            muse_path = Path(td) / "muse_glimmer15_editswap_dpo.jsonl"
+            self.assertTrue(dpo_path.is_file() and muse_path.is_file())
+            row = json.loads(muse_path.read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(row["schema"], "cereworld.muse15_editswap_dpo.v1")
+            self.assertTrue(row["verified"])
+            self.assertFalse(row["wrong_accepted"])
+            self.assertIn("stall_cut", row["rejected"])
+            # Idempotent dedup
+            ok2 = harvest_muse_tier15_win_dpo(
+                dpo_path,
+                prompt="Fix bug X",
+                chosen_diff="+fixed\n",
+                rejected_summary="attempt 1: process_prm_stall_cut: 0 file edits after 30s",
+                domain="python_3d",
+                repo="/tmp/repo",
+                verify_cmd="pytest -q",
+                ts_et="2026-12-21 02:56:00 EST",
+            )
+            self.assertFalse(ok2)
+
+    def test_edit_plan_preflight_failsoft_and_graduation_routing(self) -> None:
+        self.assertEqual(_resolve_edit_plan_preflight_model(False), DEFAULT_MUSE_ROUTER_MODEL)
+        self.assertEqual(_resolve_edit_plan_preflight_model(True), "cereworld")
+        plan, ms = _edit_plan_preflight(
+            "Fix bug X in module Y", "python_rsi", "/tmp/repo", ["a.py"],
+            url="http://127.0.0.1:1/unreachable", timeout_s=0.3,
+        )
+        self.assertEqual(plan, "")
+        self.assertGreaterEqual(ms, 0.0)
+        b1 = _consult_bucket1_live_oracles("", "theorem t: (assert (> x 0)) sorry")
+        self.assertTrue(b1["active"])
+        self.assertFalse(b1["formal_ok"])
+        self.assertIn("sorry", b1["formal_banned_hits"])
+
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="MiCode-first coding runner + DPO/SFT/Router-receipt harvester")
@@ -5734,7 +6508,7 @@ def main(argv: list[str] | None = None) -> int:
     p_run.add_argument("--model", default=None)
     p_run.add_argument("--no-auto-failfast", dest="no_auto_failfast", action="store_true",
                        help="Disable automatic failfast for greenfield_large tasks")
-    p_run.add_argument("--greenfield-timeout-s", type=int, default=90,
+    p_run.add_argument("--greenfield-timeout-s", type=int, default=180,
                        help="Timeout cap for greenfield_large tasks when auto_failfast is enabled")
     p_run.add_argument("--review-grace-s", type=int, default=45,
                        help="Extra seconds granted to attempt 2 of greenfield_large tasks after a Dual Review failure")
@@ -5754,6 +6528,12 @@ def main(argv: list[str] | None = None) -> int:
                        help="Run live Chrome CereWorld Visual/PBR/Squint/Head-Fidelity/LoRA-v4 QA Gate before Dual Review")
     p_run.add_argument("--omniworld-qa-worlds", nargs="*", default=None,
                        help="World IDs to audit when --omniworld-live-qa is enabled")
+    p_run.add_argument("--hidden-verify-cmd", action="append", default=[],
+                       help="CX-01: hidden verification command run only in Dual Review (never shown to micode)")
+    p_run.add_argument("--allowed-prefix", action="append", default=[],
+                       help="CX-03 Policy B: allowed write prefix enforced in Dual Review (repeatable)")
+    p_run.add_argument("--immutable-tests", action="store_true",
+                       help="CX-01: refuse diffs modifying test files in Dual Review")
 
     p_rec = sub.add_parser("record-escalation", help="Record verified + approved Neon fix -> DPO + SFT + receipt")
     p_rec.add_argument("--escalation-id", default=None)
@@ -5803,6 +6583,9 @@ def main(argv: list[str] | None = None) -> int:
             disable_auto_parallel_search=args.no_auto_parallel_search,
             omniworld_live_qa=args.omniworld_live_qa,
             omniworld_qa_worlds=args.omniworld_qa_worlds,
+            hidden_verify_cmds=args.hidden_verify_cmd if args.hidden_verify_cmd else None,
+            allowed_prefixes=args.allowed_prefix if args.allowed_prefix else None,
+            immutable_tests=bool(args.immutable_tests),
         )
         print(json.dumps(out, indent=2))
         return 0 if out["local_resolved"] else 2

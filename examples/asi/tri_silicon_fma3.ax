@@ -1,0 +1,17 @@
+// examples/asi/tri_silicon_fma3.ax
+// Wave C3 (Option C): Single verified `.ax` kernel targeting ALL THREE silicon ISAs
+// with zero external toolchains (`external_tools_invoked == []`):
+//   1) x86_64 AVX-512F 16-wide ZMM (`vfmadd231pd`)
+//   2) AMD RDNA 3.5 `gfx1151` KFD HSA kernel object (V1-V15 strict verified)
+//   3) NVIDIA Blackwell `sm_120` PTX 8.7 (`fma.rn.f64`, V1-V15 strict verified)
+
+@[gpu]
+@[verified]
+@[total]
+fn fma3_f64(out: &mut [f64], a: &[f64], b: &[f64], c: &[f64])
+    requires same_len { len(out) == len(a) && len(a) <= len(b) && len(a) <= len(c) }
+{
+    for i in 0..len(a) {
+        out[i] = a[i] * b[i] + c[i]
+    }
+}

@@ -50,6 +50,11 @@ from archevolve_gen_domains import (  # noqa: E402
     GEN_SEED_SOURCES,
     eval_operator_gen_domain,
 )
+from archevolve_systems_domains import (  # noqa: E402
+    SYSTEMS_DOMAINS,
+    SYSTEMS_SEED_SOURCES,
+    eval_operator_systems_domain,
+)
 
 # ---------------------------------------------------------------------------
 # Module Exports
@@ -59,7 +64,8 @@ RSI_EXTRA_DOMAINS: Tuple[str, ...] = (
     "verifier", "surrogate", "router", "encoder", "diffusion",
     "control", "codec", "timeseries", "graph", "hypernet",
     "pde_field", "olm_pde_world", "causal_uplift", "formal_prover",
-) + GEN_DOMAINS
+    "frozen_backbone_graft",
+) + GEN_DOMAINS + SYSTEMS_DOMAINS
 
 # ---------------------------------------------------------------------------
 # 26 Specialized Seed Architectures (2 per domain)
@@ -1136,10 +1142,66 @@ class CandidateOperator(TokenMixerContract):
         return x + 0.35 * rot * progress_gate
 ''',
 
+    "graft_zero_init_causal_conv_gate": '''
+class CandidateOperator(TokenMixerContract):
+    """Zero-init causal depthwise Conv1d + SwiGLU graft; alpha=0 => identity."""
+    operator_kind = "token_mixer"
+    domain_mode = "frozen_backbone_graft"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.conv = nn.Conv1d(d_model, d_model, kernel_size=3, groups=d_model, bias=True)
+        self.gate_proj = nn.Linear(d_model, d_model)
+        self.val_proj = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        self.alpha = nn.Parameter(torch.zeros(1))
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        h = self.norm(x)
+        # Manual left-pad k-1: strictly causal, no future leakage.
+        padded = F.pad(h.transpose(1, 2), (2, 0))
+        conv_out = self.conv(padded).transpose(1, 2)
+        delta = self.out_proj(F.silu(self.gate_proj(conv_out)) * self.val_proj(conv_out))
+        return x + self.alpha * delta
+''',
+
+    "graft_zero_init_householder_lowrank": '''
+class CandidateOperator(TokenMixerContract):
+    """Zero-init low-rank bottleneck + Householder reflection graft; alpha=0 => identity."""
+    operator_kind = "token_mixer"
+    domain_mode = "frozen_backbone_graft"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.rank = max(4, d_model // 4)
+        self.down = nn.Linear(d_model, self.rank, bias=False)
+        self.up = nn.Linear(self.rank, d_model, bias=False)
+        self.house_v = nn.Parameter(torch.randn(d_model))
+        self.alpha = nn.Parameter(torch.zeros(1))
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        h = self.norm(x)
+        low = self.up(F.silu(self.down(h)))
+        v = F.normalize(self.house_v, dim=-1, eps=1e-6).to(low.dtype)
+        delta = low - 2.0 * (low * v).sum(dim=-1, keepdim=True) * v
+        return x + self.alpha * delta
+''',
+
 }
 
 # Merge the 14 generative domains' seeds into the RSI seed registry.
 RSI_SEED_SOURCES.update(GEN_SEED_SOURCES)
+RSI_SEED_SOURCES.update(SYSTEMS_SEED_SOURCES)
 
 
 # ---------------------------------------------------------------------------
@@ -1656,6 +1718,13 @@ def eval_operator_rsi_domain(
     prh_fn: Optional[Callable[..., Dict[str, float]]] = None,
 ) -> Dict[str, Any]:
     """Train and evaluate a CandidateOperator on one of the 10 RSI model-family benchmarks."""
+    if domain in SYSTEMS_DOMAINS:
+        return eval_operator_systems_domain(
+            domain, op_cls, device=device, d_model=d_model, n_layers=n_layers,
+            steps=steps, lr=lr, seq_len=seq_len, batch_size=batch_size, seed=seed,
+            sigreg_fn=sigreg_fn, prh_fn=prh_fn,
+        )
+
     if domain in GEN_DOMAINS:
         return eval_operator_gen_domain(
             domain, op_cls, device=device, d_model=d_model, n_layers=n_layers,
@@ -1665,6 +1734,111 @@ def eval_operator_rsi_domain(
 
     if domain not in RSI_EXTRA_DOMAINS:
         raise ValueError(f"Unsupported RSI extra domain: {domain!r}; expected one of {RSI_EXTRA_DOMAINS}")
+
+    if domain == "frozen_backbone_graft":
+        torch.manual_seed(seed)
+        gen_tr = torch.Generator().manual_seed(seed)
+        gen_va = torch.Generator().manual_seed(seed + 1337)
+        vocab = 32
+        op = op_cls(d_model=d_model, n_heads=4).to(device)
+        head = nn.Linear(d_model, vocab).to(device)
+        for p in head.parameters():
+            p.requires_grad_(False)
+        with torch.no_grad():
+            head.weight.mul_(0.2)
+
+        def _causal_target_h(x: torch.Tensor) -> torch.Tensor:
+            h_shift1 = F.pad(x[:, :-1, :], (0, 0, 1, 0))
+            h_shift2 = F.pad(x[:, :-2, :], (0, 0, 2, 0))
+            return x + 0.35 * torch.tanh(h_shift1 + 0.5 * h_shift2)
+
+        def _batch(gen: torch.Generator, bs: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            x = torch.randn(bs, seq_len, d_model, generator=gen).to(device)
+            with torch.no_grad():
+                target_h = _causal_target_h(x)
+                y = head(target_h).argmax(dim=-1)
+            return x, target_h, y
+
+        def _loss_and_kl(
+            x: torch.Tensor, target_h: torch.Tensor, y: torch.Tensor
+        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            pred_h = op(x)
+            mse = F.mse_loss(pred_h, target_h)
+            with torch.no_grad():
+                frozen = head(x)
+            new = head(pred_h)
+            ce = F.cross_entropy(new.reshape(-1, vocab), y.reshape(-1))
+            kl = F.kl_div(
+                F.log_softmax(new.float(), dim=-1),
+                F.log_softmax(frozen.float(), dim=-1),
+                log_target=True,
+                reduction="batchmean",
+            )
+            return 2.0 * mse + 0.25 * ce + 0.5 * kl, mse, ce, kl
+
+        x_ev, target_ev, y_ev = _batch(gen_va, batch_size)
+        with torch.no_grad():
+            step0_identity_err = float((op(x_ev) - x_ev).abs().max().item())
+            _, init_mse_t, init_ce_t, _ = _loss_and_kl(x_ev, target_ev, y_ev)
+        init_mse = float(init_mse_t.item())
+        init_ce = float(init_ce_t.item())
+
+        # Boost scalar zero-init gate alpha so 15-30 step Stage-1 evals wake up cleanly.
+        alpha_params, other_params = [], []
+        for pname, param in op.named_parameters():
+            if not param.requires_grad:
+                continue
+            if pname == "alpha" and param.numel() == 1 and float(param.detach().abs().item()) < 1e-6:
+                alpha_params.append(param)
+            else:
+                other_params.append(param)
+        param_groups = []
+        if alpha_params:
+            param_groups.append({"params": alpha_params, "lr": max(lr * 10.0, 3e-2)})
+        if other_params:
+            param_groups.append({"params": other_params, "lr": max(lr * 3.0, 5e-3)})
+        opt = torch.optim.AdamW(param_groups or list(op.parameters()), weight_decay=0.01)
+
+        t0 = time.perf_counter()
+        op.train()
+        for _ in range(steps):
+            x, target_h, y = _batch(gen_tr, batch_size)
+            opt.zero_grad(set_to_none=True)
+            loss, _, _, _ = _loss_and_kl(x, target_h, y)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(op.parameters(), 1.0)
+            opt.step()
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        wall_s = max(1e-4, time.perf_counter() - t0)
+        speed = (steps * batch_size * seq_len) / wall_s
+        op.eval()
+        with torch.no_grad():
+            _, final_mse_t, final_ce_t, final_kl_t = _loss_and_kl(x_ev, target_ev, y_ev)
+        final_kl = float(final_kl_t.item())
+        mse_drop_pct = max(0.0, 100.0 * (init_mse - float(final_mse_t.item())) / max(1e-6, init_mse))
+        ce_drop_pct = max(0.0, 100.0 * (init_ce - float(final_ce_t.item())) / max(1e-6, init_ce))
+        loss_drop_pct = 0.75 * mse_drop_pct + 0.25 * ce_drop_pct
+        id_mult = 1.0 if step0_identity_err <= 1e-4 else max(0.1, 1e-2 / (step0_identity_err + 1e-6))
+        kl_mult = 1.0 if final_kl <= 0.015 else (0.75 if final_kl <= 0.05 else max(0.1, 0.05 / max(final_kl, 1e-6)))
+        iso_score = max(0.1, (loss_drop_pct / 4.0) * id_mult * kl_mult * math.log1p(speed / 1000.0))
+        prh = {"prh_align": 0.0, "sigreg_iso": 0.0}
+        if prh_fn is not None:
+            prh = prh_fn(op_cls, device=device, d_model=d_model, n_heads=4, seed=seed, trained_op=op)
+        return {
+            "domain": domain,
+            "iso_score": round(float(iso_score), 4),
+            "speed": round(float(speed), 1),
+            "speed_unit": "tok/s",
+            "capability": round(max(0.0, min(1.0, loss_drop_pct / 100.0)), 4),
+            "primary_str": f"kl={final_kl:.4f} id={step0_identity_err:.1e} drop={loss_drop_pct:.1f}%",
+            "wall_s": round(float(wall_s), 3),
+            "params": int(sum(p.numel() for p in op.parameters())),
+            "prh_align": prh["prh_align"],
+            "sigreg_iso": prh["sigreg_iso"],
+            "final_kl": round(final_kl, 6),
+            "loss_drop_pct": round(float(loss_drop_pct), 4),
+        }
 
     torch.manual_seed(seed)
     gen_tr = torch.Generator().manual_seed(seed)
@@ -2238,6 +2412,7 @@ def run_self_test() -> Dict[str, Any]:
         "olm_pde_world": "olm_jepa_spectral_predictor_corrector",
         "causal_uplift": "causal_dragonnet_propensity_mixer",
         "formal_prover": "prover_tree_belief_gru",
+        "frozen_backbone_graft": "graft_zero_init_causal_conv_gate",
     }
     # Add one representative seed per generative domain (first seed whose
     # source declares a matching domain_mode) so the self-test covers all
@@ -2258,6 +2433,22 @@ def run_self_test() -> Dict[str, Any]:
     for _gdom in GEN_DOMAINS:
         if _gdom in _gen_rep_by_domain:
             sample_by_domain[_gdom] = _gen_rep_by_domain[_gdom]
+    _sys_rep_by_domain: Dict[str, str] = {}
+    for _sname, _ssrc in SYSTEMS_SEED_SOURCES.items():
+        _dm = "ns"
+        for _line in _ssrc.splitlines():
+            _stripped = _line.strip()
+            if _stripped.startswith("domain_mode"):
+                try:
+                    _dm = _stripped.split("=", 1)[1].strip().strip("'\"").strip()
+                except Exception:
+                    pass
+                break
+        if _dm not in _sys_rep_by_domain:
+            _sys_rep_by_domain[_dm] = _sname
+    for _sdom in SYSTEMS_DOMAINS:
+        if _sdom in _sys_rep_by_domain:
+            sample_by_domain[_sdom] = _sys_rep_by_domain[_sdom]
     for dom, sname in sample_by_domain.items():
         cls, _ = compile_candidate_source(RSI_SEED_SOURCES[sname])
         r = eval_operator_rsi_domain(
@@ -2286,6 +2477,33 @@ def run_self_test() -> Dict[str, Any]:
         "wall_s": round(time.perf_counter() - t0, 3),
         "wrong_acc": 0,
     }
+
+
+def _get_seed_class(name: str) -> Any:
+    """Return the compiled CandidateOperator class for a named RSI seed source."""
+    from archevolve_code import compile_candidate_source
+    src = RSI_SEED_SOURCES[name]
+    cls, _ = compile_candidate_source(src)
+    return cls
+
+
+def eval_rsi_extra_domain(
+    op_cls: Any,
+    domain: str,
+    *,
+    device: torch.device,
+    d_model: int,
+    seq_len: int = 16,
+    batch_size: int = 16,
+    steps: int = 32,
+    lr: float = 1e-3,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Thin wrapper over eval_operator_rsi_domain for the frozen_backbone_graft domain."""
+    return eval_operator_rsi_domain(
+        domain, op_cls, device=device, d_model=d_model, n_layers=2,
+        steps=steps, lr=lr, seq_len=seq_len, batch_size=batch_size, seed=seed,
+    )
 
 
 def main() -> int:

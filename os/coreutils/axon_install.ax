@@ -1,0 +1,36 @@
+// os/coreutils/axon_install.ax — Zero-glibc verified Axon OS `install` (`install <src> <dst>`).
+// Copies via `FICLONE` fast-path (or `sys_copy_fd` fallback) and sets mode `0755`.
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 3 {
+        sys_write_str(2, "usage: axon-install <src> <dst>\n")
+        return 1
+    }
+    let rfd = sys_open_argv_ro(argv, 1)
+    if rfd < 0 {
+        sys_write_str(2, "axon-install: open src failed\n")
+        return 1
+    }
+    // 0755 = 493
+    let wfd = sys_open_argv_create(argv, 2, 493)
+    if wfd < 0 {
+        sys_close(rfd)
+        sys_write_str(2, "axon-install: open dst failed\n")
+        return 1
+    }
+    let mut rc = 0
+    if sys_ioctl_ficlone(wfd, rfd) < 0 {
+        if sys_copy_fd(rfd, wfd) < 0 {
+            rc = 1
+        }
+    }
+    sys_close(rfd)
+    sys_close(wfd)
+    if rc == 0 {
+        if sys_chmod_argv(argv, 2, 493) < 0 {
+            rc = 1
+        }
+    }
+    rc
+}

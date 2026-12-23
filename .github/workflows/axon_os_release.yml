@@ -1,0 +1,23 @@
+name: axon-os-release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify reproducible ISO pipeline and RBAC/SLSA suite
+        run: |
+          mkdir -p dist
+          ./os/image/build_iso_repro.sh --self-test
+          ./os/appliance/axon_edge_appliance.sh --bundle dist/edge_appliance linux 100.64.10.5
+          cargo test -p axon-os --lib oobe_rbac
+          sha256sum dist/edge_appliance/manifest.sha256 > dist/axon_release_manifest.sha256
+      - uses: actions/attest-build-provenance@v1
+        with:
+          subject-path: "dist/axon_release_manifest.sha256"

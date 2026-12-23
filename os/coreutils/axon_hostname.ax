@@ -1,0 +1,16 @@
+// os/coreutils/axon_hostname.ax — Zero-glibc verified Axon OS `hostname` (uname nodename).
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    let buf = sys_mmap_anon(4096)
+    if buf <= 0 { return 1 }
+    if sys_uname(buf) < 0 { sys_munmap(buf, 4096); return 1 }
+    let mut i = 0
+    while i < 64 && sys_mem_get_u8(buf, 65 + i) != 0 {
+        sys_write_byte(sys_mem_get_u8(buf, 65 + i))
+        i += 1
+    }
+    sys_write_byte(10)
+    sys_munmap(buf, 4096)
+    0
+}

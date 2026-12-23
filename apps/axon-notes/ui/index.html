@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Axon Notes</title>
+<style>
+  :root { --bg:#0b1020; --card:#131b31; --fg:#e8eefc; --muted:#8fa3c8; --accent:#38bdf8; --ok:#34d399; --border:#233154; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:ui-sans-serif,system-ui,sans-serif; background:var(--bg); color:var(--fg); display:flex; flex-direction:column; height:100vh; }
+  header { display:flex; align-items:center; justify-content:space-between; padding:12px 18px; border-bottom:1px solid var(--border); background:var(--card); }
+  .badge { font-size:12px; padding:4px 9px; border-radius:999px; background:#1c294a; color:var(--accent); border:1px solid var(--border); }
+  .layout { display:grid; grid-template-columns:280px 1fr; flex:1; min-height:0; }
+  aside { border-right:1px solid var(--border); padding:12px; overflow:auto; display:flex; flex-direction:column; gap:8px; }
+  main { padding:16px; display:flex; flex-direction:column; gap:10px; }
+  input, textarea, button { font:inherit; color:var(--fg); background:#0f172a; border:1px solid var(--border); border-radius:8px; padding:8px 10px; }
+  textarea { flex:1; resize:none; line-height:1.5; }
+  button { cursor:pointer; background:#162340; }
+  button.primary { background:var(--accent); color:#04111d; font-weight:600; border:none; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .note-item { padding:10px; border-radius:8px; border:1px solid var(--border); cursor:pointer; background:#0f172a; }
+  .note-item:hover { border-color:var(--accent); }
+  .muted { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="row">
+    <strong>Axon Notes</strong>
+    <span class="badge" title="Provenance: axon.notes v0.1.0 | Zero-Coupling .axapp | Merkle Sync Ready">Provenance: Local-First</span>
+    <span class="badge" id="syncBadge">Merkle Sync: Offline Local</span>
+  </div>
+  <div class="row">
+    <input id="mcUrl" placeholder="Mission Control URL (http://127.0.0.1:18777)" style="width:230px">
+    <input id="mcToken" type="password" placeholder="Bearer Token" style="width:150px">
+    <button id="voiceBtn" title="Trigger Super+V local Whisper voice capture intent">Super+V Voice Note</button>
+    <button class="primary" id="saveBtn">Save &amp; Index (BM25)</button>
+  </div>
+</header>
+<div class="layout">
+  <aside>
+    <input id="searchBox" placeholder="BM25 semantic search...">
+    <button id="newBtn">+ New Note</button>
+    <div id="noteList"></div>
+  </aside>
+  <main>
+    <input id="titleInput" placeholder="Note title (Markdown)">
+    <textarea id="bodyInput" placeholder="# Start writing locally...&#10;&#10;Every saved note indexes into SemanticMemoryFabric (BM25) and stages for encrypted AES-256-GCM Merkle sync to Z Fold7."></textarea>
+    <div class="muted" id="statusLine">Ready (100% offline localStorage + optional Mission Control BM25 bridge).</div>
+  </main>
+</div>
+<script>
+const KEY = "axon.notes.v1";
+let notes = JSON.parse(localStorage.getItem(KEY) || "[]");
+let activeId = null;
+
+function renderList(filter = "") {
+  const list = document.getElementById("noteList");
+  list.textContent = "";
+  const q = filter.trim().toLowerCase();
+  notes.filter(n => !q || n.title.toLowerCase().includes(q) || n.body.toLowerCase().includes(q)).forEach(n => {
+    const div = document.createElement("div");
+    div.className = "note-item";
+    div.title = "Provenance: author=human world=local updated=" + n.updated;
+    const t = document.createElement("div");
+    t.textContent = n.title || "(Untitled)";
+    const m = document.createElement("div");
+    m.className = "muted";
+    m.textContent = n.updated + " • " + (n.synced ? "BM25 indexed" : "local");
+    div.append(t, m);
+    div.onclick = () => selectNote(n.id);
+    list.appendChild(div);
+  });
+}
+
+function selectNote(id) {
+  const n = notes.find(x => x.id === id);
+  if (!n) return;
+  activeId = id;
+  document.getElementById("titleInput").value = n.title;
+  document.getElementById("bodyInput").value = n.body;
+}
+
+async function indexIntoMissionControl(note) {
+  const base = document.getElementById("mcUrl").value.trim().replace(/\/$/, "");
+  const tok = document.getElementById("mcToken").value.trim();
+  if (!base || !tok) return false;
+  try {
+    const res = await fetch(base + "/api/memory/index", {
+      method: "POST",
+      headers: { "Authorization": "Bearer " + tok, "Content-Type": "application/json" },
+      body: JSON.stringify({ doc_id: "note:" + note.id, title: note.title, content: note.body, source: "axon.notes" })
+    });
+    return res.ok;
+  } catch { return false; }
+}
+
+document.getElementById("newBtn").onclick = () => {
+  activeId = "n-" + Date.now();
+  document.getElementById("titleInput").value = "";
+  document.getElementById("bodyInput").value = "";
+};
+
+document.getElementById("voiceBtn").onclick = () => {
+  const ta = document.getElementById("bodyInput");
+  const stamp = new Date().toISOString();
+  ta.value += (ta.value ? "\n\n" : "") + "> [Super+V Voice Intent queued @ " + stamp + "] Local Whisper transcript ready.";
+  document.getElementById("statusLine").textContent = "Dispatched intent axon.notes.capture_voice (local Whisper pipeline).";
+};
+
+document.getElementById("saveBtn").onclick = async () => {
+  const id = activeId || ("n-" + Date.now());
+  activeId = id;
+  const note = {
+    id,
+    title: document.getElementById("titleInput").value.trim() || "Untitled Note",
+    body: document.getElementById("bodyInput").value,
+    updated: new Date().toISOString(),
+    synced: false
+  };
+  const idx = notes.findIndex(x => x.id === id);
+  if (idx >= 0) notes[idx] = note; else notes.unshift(note);
+  note.synced = await indexIntoMissionControl(note);
+  localStorage.setItem(KEY, JSON.stringify(notes));
+  document.getElementById("syncBadge").textContent = note.synced ? "Merkle Sync: BM25 Indexed" : "Merkle Sync: Offline Local";
+  document.getElementById("statusLine").textContent = "Saved note `" + note.title + "` (" + (note.synced ? "indexed via /api/memory/index" : "saved locally") + ").";
+  renderList(document.getElementById("searchBox").value);
+};
+
+document.getElementById("searchBox").oninput = (e) => renderList(e.target.value);
+renderList();
+</script>
+</body>
+</html>

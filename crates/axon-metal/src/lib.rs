@@ -6,6 +6,8 @@
 //!   - Phase 3: Zero-LLVM Multi-Target Emitters (`emit.rs`: `x86_64`, `gfx1151`, `sm_120`, `sm_100a`)
 //!   - Phase 4: Helion heuristics, RSI DAG mutators, `refines` `WrongAcc==0` + ABBA gate (`rsi.rs`)
 
+pub mod agent_graph;
+pub mod byte_verify;
 pub mod emit;
 pub mod error;
 pub mod evolve;
@@ -29,6 +31,15 @@ pub mod unified_abi;
 pub mod verify;
 pub mod world_kernels;
 
+pub use byte_verify::{
+    certify_x86_64_module, check_isolated_build_env, check_specialization_fuel,
+    collect_opt_fallbacks, lint_contract, prove_bounds_elision, prove_stack_depth,
+    redteam_contract_ensures, verify_x86_64_bytes, BoundElisionProof, BuildEnvAudit,
+    ByteProofCertificate, ByteVerifyReport, ContractClause, ContractKind, ContractLintFinding,
+    ContractPred, ContractSpec, OptFallback, ProofFixHint, RecursionBound, RedteamReport,
+    SpecializationFuelPolicy, SpecializationFuelReport, StackDepthReport, VerdictAxioms,
+    BYTE_PROOF_SCHEMA,
+};
 pub use emit::{
     emit_gfx1151_ai_kernel_kfd, emit_metal_gfx1151, emit_metal_ptx, emit_metal_x86_64,
     emit_sm120_ai_kernel_ptx, MetalPtxArtifact, MetalRdna35Artifact, MetalX86Emission,

@@ -1,8 +1,15 @@
 pub mod crate_superopt;
 pub mod error;
+pub mod frontend_axon;
 pub mod frontend_c;
+pub mod frontend_cil;
+pub mod frontend_cpp;
+pub mod frontend_go;
+pub mod frontend_gpu_kernel;
+pub mod frontend_jvm;
 pub mod frontend_python;
 pub mod frontend_rust;
+pub mod frontend_sql;
 pub mod frontend_ts;
 pub mod full_program;
 pub mod ir;
@@ -33,12 +40,28 @@ pub use crate_superopt::{
     CrateCandidateReport, CrateSuperoptOutcome,
 };
 pub use error::{PolyglotError, Result};
+pub use frontend_axon::{parse_axon_file_to_poly_module, parse_axon_to_poly_module};
 pub use frontend_c::{compile_c_to_bitcode, parse_c_signatures};
+pub use frontend_cil::{
+    encode_cil_binary_container, lower_cil_method, parse_cil_bytes, parse_cil_il_text,
+    CilMethodSpec,
+};
+pub use frontend_cpp::{
+    compile_cpp_to_bitcode, compile_cpp_to_llvm_ir, normalize_cpp_subset_to_c,
+    parse_cpp_to_poly_module,
+};
+pub use frontend_go::{outline_go_hot_regions, parse_go};
+pub use frontend_gpu_kernel::{
+    detect_gpu_kernel_dialect, lower_gpu_kernel_all_targets, parse_gpu_kernel,
+    synthesize_cpu_fallback_module, GpuKernelDialect, PortableGpuArtifacts,
+};
+pub use frontend_jvm::parse_jvm_class_bytes;
 pub use frontend_python::parse_python;
 pub use frontend_rust::{
     compile_rust_to_bitcode, compile_rust_to_llvm21_bitcode, parse_rust_signatures,
     sanitize_llvm23_ir_for_llvm21, synthesize_rust_cabi_trampolines,
 };
+pub use frontend_sql::{parse_sql_to_poly_module, ParsedSqlQuery, SqlAggKind};
 pub use frontend_ts::parse_typescript;
 pub use full_program::{
     compile_c_program, compile_python_program, compile_rust_workspace, compile_typescript_program,

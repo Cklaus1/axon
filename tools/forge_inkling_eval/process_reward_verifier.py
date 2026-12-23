@@ -418,11 +418,17 @@ def score_math_tir_stdout(stdout: str, is_aime: bool = False) -> dict[str, Any]:
     prm_verified = any(
         tok in ln.upper()
         for ln in lines
-        for tok in ("CHECK_PASSED", "VERIFIED_OK", "ASSERT_OK")
+        for tok in ("CHECK_PASSED", "VERIFIED_OK", "ASSERT_OK", "DUAL_CHECK_PASSED", "METHOD2_OK", "BRUTEFORCE_MATCH")
     )
+    dual_method_verified = any(
+        tok in ln.upper()
+        for ln in lines
+        for tok in ("DUAL_CHECK_PASSED", "METHOD2_OK", "BRUTEFORCE_MATCH")
+    )
+    prm_verified = prm_verified or dual_method_verified
     answer_lines = [
         ln for ln in lines
-        if not any(tok in ln.upper() for tok in ("CHECK_PASSED", "VERIFIED_OK", "ASSERT_OK"))
+        if not any(tok in ln.upper() for tok in ("CHECK_PASSED", "VERIFIED_OK", "ASSERT_OK", "DUAL_CHECK_PASSED", "METHOD2_OK", "BRUTEFORCE_MATCH"))
     ]
     ans = answer_lines[-1] if answer_lines else lines[-1]
     low = ans.lower()
@@ -446,13 +452,19 @@ def score_math_tir_stdout(stdout: str, is_aime: bool = False) -> dict[str, Any]:
         except ValueError:
             pass
 
-    score = 1.0 if prm_verified else 0.7
+    if dual_method_verified:
+        score = 1.0
+    elif prm_verified:
+        score = 0.85
+    else:
+        score = 0.6
     return {
         "ok": True,
         "prm_verified": prm_verified,
+        "dual_method_verified": dual_method_verified,
         "answer": ans,
         "prm_score": score,
-        "reason": "prm_assert_verified" if prm_verified else "stdout_valid_unasserted",
+        "reason": "dual_method_cross_check" if dual_method_verified else ("prm_assert_verified" if prm_verified else "stdout_valid_unasserted"),
         "wrong_acc": 0,
     }
 
@@ -495,11 +507,25 @@ def score_diff_localization_process(prompt: str, response_text: str) -> dict[str
     else:
         violations.append("missing_hunk_symbol_context: hunk header `@@ ... @@` should identify the exact `def <func>` or `class <Cls>` being patched")
 
+    # 1st-principle: deep call-stack root-cause localization
+    checks = 4
+    prompt_helpers = set(re.findall(r"\b_[A-Za-z_][A-Za-z0-9_]*\b", prompt or ""))
+    root_cause_depth_ok = (
+        any(s.startswith("_") or s in prompt_helpers for s in hunk_syms)
+        or any(k in txt.lower() for k in ("root cause", "call stack", "delegates to", "calls `", "invariant", "->"))
+        or not prompt_helpers
+    )
+    if root_cause_depth_ok:
+        passed += 1
+    else:
+        violations.append("shallow_wrapper_patch: trace the call stack down to the deepest internal helper owning the broken invariant rather than patching only a surface wrapper")
+
     score = round(passed / checks, 4)
     return {
-        "ok": len(violations) == 0,
+        "ok": len(violations) == 0 and root_cause_depth_ok,
         "prm_score": score,
         "hunk_symbols": hunk_syms,
+        "root_cause_depth_ok": root_cause_depth_ok,
         "violations": violations,
         "wrong_acc": 0,
     }

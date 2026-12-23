@@ -6538,6 +6538,31 @@ impl<'p> Interp<'p> {
             Some(cx) => self.bind_params_sealed(entry, &mut args, env, entry_t, cx)?,
             None => self.bind_params(entry, &mut args, env, 0),
         }
+        // Wave R3B (Rattle-inspired): snapshot entry param values for `old(p)` in `ensures`
+        // and enforce `requires` preconditions on function entry.
+        if !f.ensures.is_empty() && !self.discharged.ensures_proven(&f.name) {
+            for (p, psym) in f.params.iter().zip(params.iter()) {
+                if let Some(val) = env.get(*psym).cloned() {
+                    env.define(intern(&format!("__old_{}", p.name)), val, entry_t);
+                }
+            }
+        }
+        if !f.requires.is_empty() {
+            for (idx, req) in f.requires.iter().enumerate() {
+                if let Value::Bool(false) =
+                    contain_frame(self.eval(&req.expr, env), FrameEdge::Predicate)?
+                {
+                    let cname = req
+                        .name
+                        .as_deref()
+                        .map(|n| format!(" `{n}`"))
+                        .unwrap_or_else(|| format!(" #{idx}"));
+                    return Err(Flow::VerifyFailed(
+                        format!("requires{cname} failed on entry to `{}`", f.name).into(),
+                    ));
+                }
+            }
+        }
         args.clear();
         self.recycle_args(args);
         // Phase 5: refinement-type PRECONDITIONS. A parameter `p: T where P`
@@ -6971,6 +6996,28 @@ impl<'p> Interp<'p> {
         //    a normal Expr. Lets the user write
         //    `@[verify(value > 0 && confidence >= 0.8)]` and have it
         //    enforced at runtime — closing ROADMAP §9.5 F6.
+        if !f.ensures.is_empty() && !self.discharged.ensures_proven(&f.name) {
+            env.define(intern("result"), result.clone(), body_t);
+            for (idx, ens) in f.ensures.iter().enumerate() {
+                if let Value::Bool(false) =
+                    contain_frame(self.eval(&ens.expr, env), FrameEdge::Predicate)?
+                {
+                    let cname = ens
+                        .name
+                        .as_deref()
+                        .map(|n| format!(" `{n}`"))
+                        .unwrap_or_else(|| format!(" #{idx}"));
+                    return Err(Flow::VerifyFailed(
+                        format!(
+                            "ensures{cname} failed on return from `{}` (result = {})",
+                            f.name,
+                            value::display(&result)
+                        )
+                        .into(),
+                    ));
+                }
+            }
+        }
         if let Some(spec) = &f.verify {
             if let Value::Struct(sv) = &result {
                 let fields = &sv.fields;
@@ -11668,6 +11715,88 @@ fn main() {
                 output.contains("smt_comm=false"),
                 "non-metal-jit build must fail closed on metal_smt_equiv:\n{output}"
             );
+        }
+    }
+
+    #[test]
+    fn test_wave_a5_tensor_dot_f64_and_os_axond_rpc() {
+        let ok_src = r#"
+fn main() {
+    let d = tensor_dot_f64([1.0, 2.0, 3.0, 4.0, 5.0], [2.0, 3.0, 4.0, 5.0, 6.0])
+    println(to_str(d))
+}
+"#;
+        let tokens: Vec<_> = crate::lexer::Lexer::tokenize(ok_src)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.0)
+            .collect();
+        let prog = crate::parser::Parser::new(tokens).parse_program().unwrap();
+        let (code, out) = run_program_capturing(&prog);
+        assert_eq!(code, 0, "tensor_dot_f64 failed: {out}");
+        assert!(out.trim() == "70" || out.trim() == "70.0", "unexpected dot: {out}");
+
+        let bad_len = r#"
+fn main() {
+    let d = tensor_dot_f64([1.0, 2.0], [3.0])
+    println(to_str(d))
+}
+"#;
+        let tokens_b: Vec<_> = crate::lexer::Lexer::tokenize(bad_len)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.0)
+            .collect();
+        let prog_b = crate::parser::Parser::new(tokens_b).parse_program().unwrap();
+        let (code_b, _) = run_program_capturing(&prog_b);
+        assert_ne!(code_b, 0, "mismatched lengths must fail closed");
+
+        #[cfg(unix)]
+        {
+            use std::io::{Read, Write};
+            use std::os::unix::net::UnixListener;
+            let sock = std::env::temp_dir().join(format!(
+                "axon_wave_a5_rpc_{}.sock",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_file(&sock);
+            let listener = UnixListener::bind(&sock).expect("bind mock axond sock");
+            let server = std::thread::spawn(move || {
+                if let Ok((mut s, _)) = listener.accept() {
+                    let mut lb = [0u8; 4];
+                    s.read_exact(&mut lb).unwrap();
+                    let n = u32::from_be_bytes(lb) as usize;
+                    let mut body = vec![0u8; n];
+                    s.read_exact(&mut body).unwrap();
+                    let req = String::from_utf8(body).unwrap();
+                    assert!(req.contains("desktop.hud"), "req={req}");
+                    let resp = br#"{"schema":"axon.os.rpc/1","id":1,"ok":true,"result":{"rooms":2}}"#;
+                    s.write_all(&(resp.len() as u32).to_be_bytes()).unwrap();
+                    s.write_all(resp).unwrap();
+                }
+            });
+
+            let rpc_src = format!(
+                "fn main() {{\n\
+                    let r1 = os_axond_rpc(\"{}\", \"desktop.hud\", \"{{{{}}}}\")\n\
+                    let r2 = os_axond_rpc(\"/tmp/nonexistent_axon_sock_999999.sock\", \"desktop.hud\", \"\")\n\
+                    println(r1)\n\
+                    println(r2)\n\
+                }}\n",
+                sock.display()
+            );
+            let toks: Vec<_> = crate::lexer::Lexer::tokenize(&rpc_src)
+                .unwrap()
+                .into_iter()
+                .map(|s| s.0)
+                .collect();
+            let p_rpc = crate::parser::Parser::new(toks).parse_program().unwrap();
+            let (rc_rpc, out_rpc) = run_program_capturing(&p_rpc);
+            let _ = server.join();
+            let _ = std::fs::remove_file(&sock);
+            assert_eq!(rc_rpc, 0, "os_axond_rpc failed: {out_rpc}");
+            assert!(out_rpc.contains("\"rooms\":2"), "missing live RPC reply: {out_rpc}");
+            assert!(out_rpc.contains("\"ok\":false"), "missing fail-closed error JSON: {out_rpc}");
         }
     }
 }

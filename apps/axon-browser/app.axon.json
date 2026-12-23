@@ -1,0 +1,22 @@
+{
+  "schema": "axon.os.app_manifest/1",
+  "id": "axon.browser",
+  "version": "0.1.0",
+  "kind": "wasm_ui",
+  "entrypoint": "ui/index.html",
+  "provenance_on_hover": true,
+  "capabilities": [
+    "fs.read",
+    "fs.write",
+    "net.tailscale",
+    "ui.wayland",
+    "intent.emit",
+    "kv.local"
+  ],
+  "intents": [
+    "axon.browser.open",
+    "axon.browser.semantic_reader",
+    "axon.browser.kvm_tab",
+    "axon.browser.send_tab"
+  ]
+}

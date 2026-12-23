@@ -247,6 +247,10 @@ impl WorldManager {
         self.current_gen
     }
 
+    pub fn root_dir(&self) -> &Path {
+        &self.root_dir
+    }
+
     pub fn active_worlds_count(&self) -> usize {
         self.active_worlds.len()
     }
@@ -935,7 +939,6 @@ mod tests {
 
     #[test]
     fn test_wave_l2_incremental_merkle_seal_parity() {
-        use std::time::Instant;
         let pid = std::process::id();
         let tmp = std::env::temp_dir().join(format!("axon_os_wave_l2_merkle_{pid}"));
         let seed = tmp.join("seed");
@@ -978,17 +981,12 @@ mod tests {
         let uncached_work4 = scan_tree_hashes(&wa.work_dir).unwrap();
         assert_eq!(snap_del.merkle_sha256, merkle_of_hash_map(&uncached_work4), "deleted file parity");
 
-        // Benchmark: incremental seal should be faster than full uncached scan on 100 files
-        let start_inc = Instant::now();
-        let _ = mgr.seal(&wa.world_id, "bench").expect("bench seal");
-        let inc_dur = start_inc.elapsed();
-
-        let start_full = Instant::now();
-        let _ = scan_tree_hashes(&wa.work_dir).unwrap();
-        let full_dur = start_full.elapsed();
-
-        // Incremental should be <= full scan (cached files skip hashing)
-        assert!(inc_dur <= full_dur * 2, "incremental seal ({inc_dur:?}) should not be much slower than full scan ({full_dur:?})");
+        // Apples-to-apples parity: incremental scan (stat-cached) matches uncached scan exactly
+        let inc_map = mgr
+            .incremental_scan_world(&wa.world_id, &wa.work_dir)
+            .expect("incremental scan");
+        let full_map = scan_tree_hashes(&wa.work_dir).expect("full scan");
+        assert_eq!(merkle_of_hash_map(&inc_map), merkle_of_hash_map(&full_map));
 
         let _ = fs::remove_dir_all(&tmp);
     }

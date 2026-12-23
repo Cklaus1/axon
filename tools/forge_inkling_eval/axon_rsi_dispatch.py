@@ -117,6 +117,8 @@ def run_rsi_dispatch(
     auto_commit: bool = False,
     commit_message: str | None = None,
     exec_fn: Any | None = None,
+    allowed_prefixes: list[str] | None = None,
+    immutable_tests: bool = False,
 ) -> dict[str, Any]:
     _assert_not_gpu1(neon_endpoint)
     _assert_not_gpu1(os.environ.get("MICODE_PROVIDER_BASE_URL"))
@@ -175,6 +177,8 @@ def run_rsi_dispatch(
             commit_message=commit_message,
             exec_fn=exec_fn,
             t0=t0,
+            allowed_prefixes=allowed_prefixes,
+            immutable_tests=immutable_tests,
         )
     finally:
         if wt_dir is not None:
@@ -207,6 +211,8 @@ def _run_rsi_dispatch_inner(
     commit_message: str | None,
     exec_fn: Any | None,
     t0: float,
+    allowed_prefixes: list[str] | None = None,
+    immutable_tests: bool = False,
 ) -> dict[str, Any]:
     anchored_prompt = build_anchored_prompt(task, resolved_targets, test_cmds)
 
@@ -321,11 +327,20 @@ def _run_rsi_dispatch_inner(
             "End your review with VERDICT: APPROVE or VERDICT: CHANGES_REQUESTED."
         )
         if dual_review:
+            eff_prefixes = list(allowed_prefixes) if allowed_prefixes else []
+            if not eff_prefixes:
+                for tp in resolved_targets:
+                    try:
+                        eff_prefixes.append(tp.resolve().relative_to(work_repo.resolve()).as_posix())
+                    except ValueError:
+                        eff_prefixes.append(tp.as_posix())
             dual_res = dcr.run_dual_review(
                 diff_text,
                 summary,
                 neon_endpoint=neon_endpoint,
                 neon_timeout_s=neon_timeout_s,
+                allowed_prefixes=(eff_prefixes or None),
+                immutable_tests=immutable_tests,
             )
             dr = dual_res["receipt"]
             neon_res = {
@@ -555,6 +570,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--best-of-n", type=int, default=1, help="Parallel Best-of-N isolated worktree candidates (1..8)")
     ap.add_argument("--max-local-retries", type=int, default=1, help="Bounded local self-repair retries on test failure (0..3)")
     ap.add_argument("--worktree", action="store_true", help="Run MiCode + tests inside an ephemeral git worktree; apply only if approved")
+    ap.add_argument("--allowed-prefix", dest="allowed_prefixes", action="append", default=None)
+    ap.add_argument("--immutable-tests", action="store_true")
     ap.add_argument("--auto-commit", action="store_true")
     ap.add_argument("--commit-message", default=None)
     args = ap.parse_args(argv)
@@ -576,6 +593,8 @@ def main(argv: list[str] | None = None) -> int:
         use_worktree=args.worktree,
         auto_commit=args.auto_commit,
         commit_message=args.commit_message,
+        allowed_prefixes=args.allowed_prefixes,
+        immutable_tests=args.immutable_tests,
     )
     print(json.dumps(res, indent=2, sort_keys=True))
     return 0 if res["approved"] else 2

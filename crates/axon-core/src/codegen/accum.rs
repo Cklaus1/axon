@@ -216,20 +216,20 @@ impl<'ctx> super::Codegen<'ctx> {
         let loop_fn = self
             .ir
             .module
-            .add_function(&format!("{stem}.loop"), fn_ty, None);
+            .add_function(&format!("{stem}.loop"), fn_ty, Some(inkwell::module::Linkage::Internal));
         let orig_fn = self
             .ir
             .module
-            .add_function(&format!("{stem}.orig"), fn_ty, None);
+            .add_function(&format!("{stem}.orig"), fn_ty, Some(inkwell::module::Linkage::Internal));
         let rest_ty = i64_ty.fn_type(&vec![i64_ty.into(); 2 * f.params.len() + 2], false);
         let rest_fn = self
             .ir
             .module
-            .add_function(&format!("{stem}.rest"), rest_ty, None);
-        // The loop stays out of line so a call that ends in the base never
-        // sets up its frame; the rest and the re-run are cold.
+            .add_function(&format!("{stem}.rest"), rest_ty, Some(inkwell::module::Linkage::Internal));
+        // The loop is internal (no noinline) so LLVM -O3 can inline leaf
+        // calls; the rest and the re-run stay cold/noinline.
         let attrs: [(FunctionValue<'ctx>, &[&str]); 3] = [
-            (loop_fn, &["noinline"]),
+            (loop_fn, &[]),
             (rest_fn, &["cold", "noinline"]),
             (orig_fn, &["cold", "noinline"]),
         ];

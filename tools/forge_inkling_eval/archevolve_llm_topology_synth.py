@@ -58,9 +58,19 @@ DOMAIN_PAPER_QUERIES: dict[str, str] = {
     "router": "mixture of experts OR dynamic routing OR sparse router OR contextual bandit",
     "diffusion": "flow matching OR diffusion transformer OR AdaLN OR rectified flow",
     "speech_duplex": "full duplex speech OR streaming audio OR acoustic token OR voice activity",
+    "temporal_gbuffer_neural_relit": "neural rendering OR temporal reprojection OR G-buffer OR real-time relighting OR denoising",
+    "tla_state_space_heuristic": "model checking OR TLA+ OR temporal logic OR invariant synthesis OR reachability heuristic",
+    "cyber_code_taint_cfg_gnn": "vulnerability detection OR control flow graph OR taint analysis OR program graph neural network",
+    "realtime_dsp_foley_synth": "differentiable digital signal processing OR DDSP OR neural audio filter OR causal foley synthesis",
+    "compiler_egraph_cost_model": "equality saturation OR e-graph OR compiler cost model OR superoptimization OR GPU scheduling",
+    "gpu_particle_ik_physics": "inverse kinematics OR contact physics OR particle simulation OR neural physics constraint",
+    "smt_bv_fp_lemma_synthesizer": "SMT solver OR bit-vector OR floating point verification OR lemma synthesis OR formal bounds",
 }
 
-BIDIRECTIONAL_DOMAINS: frozenset[str] = frozenset({"codec", "olm_pde_world", "diffusion", "image_2d_dit", "encoder"})
+BIDIRECTIONAL_DOMAINS: frozenset[str] = frozenset({
+    "codec", "olm_pde_world", "diffusion", "image_2d_dit", "encoder",
+    "cyber_code_taint_cfg_gnn", "compiler_egraph_cost_model",
+})
 
 _CODE_FENCE_RE = re.compile(r"```(?:python|py)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
 _BENIGN_IMPORT_RE = re.compile(
@@ -216,32 +226,144 @@ def verify_synthesized_candidate(
         if tuple(y128.shape) != (1, 16, 128) or not bool(torch.isfinite(y128).all()):
             return {"ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": round(leak_val, 6), "error": "failed_width_128_check"}
 
+        # Zero-VRAM meta-device check: catches hardcoded CPU tensors & unregistered tensor attributes
+        try:
+            mod_meta = op_cls(d_model=64, n_heads=4).to("meta").eval()
+            with torch.no_grad():
+                _ = mod_meta(torch.empty(2, 16, 64, device="meta"))
+        except NotImplementedError:
+            pass
+        except RuntimeError as exc:
+            if "device" in str(exc).lower():
+                return {
+                    "ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": round(leak_val, 6),
+                    "error": f"device_mismatch_meta: {exc} (create dynamic tensors with device=x.device and store learnable tensors directly as nn.Parameter/register_buffer)",
+                }
+            raise
+
         kv_b = int(mod.kv_bytes_per_token()) if hasattr(mod, "kv_bytes_per_token") else d_model * 2
         return {"ok": True, "wrong_acc": 0, "sha256": src_sha, "max_causal_leak": round(leak_val, 8), "kv_bytes_per_token": kv_b, "error": ""}
     except Exception as exc:
         return {"ok": False, "wrong_acc": 1, "sha256": src_sha, "max_causal_leak": 1.0, "error": f"runtime_failed: {type(exc).__name__}: {exc}"}
 
 
-def _http_chat(url: str, model: str, prompt: str, *, temperature: float = 0.45, max_tokens: int = 3072, timeout_s: float = 90.0) -> str:
-    payload = {
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "temperature": float(temperature),
-        "max_tokens": int(max_tokens),
-        "thinking_budget": 512,
-        "separate_reasoning": False,
-        "chat_template_kwargs": {"enable_thinking": True},
-    }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-        obj = json.loads(resp.read().decode("utf-8"))
-    msg = ((obj.get("choices") or [{}])[0]).get("message") or {}
-    return str(msg.get("content") or msg.get("reasoning_content") or "")
+def _format_sim2real_guidance(priors_path: Path = Path('/var/lib/axon-forge/telemetry/ARCHEVOLVE_SIM2REAL_PRIORS.json')) -> str:
+    """Load sim-to-real priors and format a concise guidance block for the synthesizer."""
+    p = Path(priors_path)
+    if not p.is_file():
+        return ""
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        operators = data.get("operator_priors") or {}
+        if not isinstance(operators, dict):
+            return ""
+    except Exception:
+        return ""
+
+    promoted = []
+    penalized = []
+    for name, stats in operators.items():
+        if not isinstance(stats, dict):
+            continue
+        try:
+            mult = float(stats.get("prior_multiplier") or 1.0)
+            speed_pen = float(stats.get("speed_penalties") or 0.0)
+            mean_speedup = float(stats.get("mean_speedup") or 1.0)
+        except Exception:
+            continue
+
+        if mult >= 1.2:
+            promoted.append((name, mult))
+        if speed_pen > 0 or mean_speedup < 0.5:
+            penalized.append((name, speed_pen, mean_speedup))
+
+    if not promoted and not penalized:
+        return ""
+
+    promoted.sort(key=lambda x: x[1], reverse=True)
+    penalized.sort(key=lambda x: (x[1], x[2]))
+
+    lines = ["REAL-HARDWARE SIM-TO-REAL FEEDBACK:"]
+    if promoted:
+        top_promoted = [f"{n} (x{m:.2f})" for n, m in promoted[:3]]
+        lines.append(f"- Favor fused/vectorized primitives like {', '.join(top_promoted)} (e.g. Conv1d, GRU, Einsum/SDPA).")
+    if penalized:
+        top_penalized = [f"{n} (speedup {ms:.2f})" for n, _, ms in penalized[:2]]
+        lines.append(f"- Avoid eager Python per-token for-loops over T that cause slowdowns like {', '.join(top_penalized)}.")
+
+    if len(lines) > 1:
+        lines.append("- Use hardware-friendly batched operations to maximize throughput.")
+        return "\n".join(lines) + "\n"
+    return ""
+
+
+def _http_chat(
+    url: str,
+    model: str,
+    prompt: str,
+    *,
+    temperature: float = 0.45,
+    max_tokens: int = 3072,
+    timeout_s: float = 120.0,
+    fallback_model: str | None = None,
+) -> str:
+    def _post_once(target_model: str, target_url: str = url) -> str:
+        payload: dict[str, Any] = {
+            "model": target_model,
+            "messages": [{"role": "user", "content": prompt}],
+            "temperature": float(temperature),
+            "max_tokens": int(max_tokens),
+        }
+        if "muse" in target_model.lower():
+            payload["reasoning_effort"] = "low"
+        else:
+            payload["thinking_budget"] = 512
+            payload["separate_reasoning"] = False
+            payload["chat_template_kwargs"] = {"enable_thinking": True}
+        req = urllib.request.Request(
+            target_url,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            obj = json.loads(resp.read().decode("utf-8"))
+        msg = ((obj.get("choices") or [{}])[0]).get("message") or {}
+        return str(msg.get("content") or msg.get("reasoning_content") or "")
+
+    last_err: Exception | None = None
+    for attempt in range(3):  # 1 initial attempt + up to 2 retries on transient errors
+        try:
+            out = _post_once(model)
+            if out.strip():
+                return out
+            if fallback_model and fallback_model != model:
+                return _post_once(fallback_model)
+            return out
+        except (urllib.error.URLError, ConnectionRefusedError, TimeoutError, OSError) as exc:
+            last_err = exc
+            if attempt < 2:
+                time.sleep(1.5 * (attempt + 1))
+            else:
+                fb_url = os.environ.get(
+                    "ARCHEVOLVE_SYNTH_FALLBACK_URL",
+                    "http://127.0.0.1:18309/v1/chat/completions",
+                ).strip()
+                fb_model = os.environ.get(
+                    "ARCHEVOLVE_SYNTH_FALLBACK_MODEL",
+                    "Qwen4-35B-A3B",
+                ).strip() or "Qwen4-35B-A3B"
+                if fb_url and fb_url != url:
+                    try:
+                        out_fb = _post_once(fb_model, fb_url)
+                        if out_fb.strip():
+                            return out_fb
+                    except Exception:
+                        pass
+                if fallback_model and fallback_model != model:
+                    return _post_once(fallback_model)
+                raise
+    raise last_err or RuntimeError("all chat attempts failed")
 
 
 def synthesize_topology_for_domain(
@@ -251,15 +373,19 @@ def synthesize_topology_for_domain(
     *,
     chat_fn: Callable[[str], str] | None = None,
     url: str = DEFAULT_CHAT_URL,
-    model: str = "cereworld",
+    model: str = "muse-1.5",
+    fallback_model: str | None = "cereworld",
     max_repairs: int = 2,
 ) -> dict[str, Any]:
     """Prompt an LLM to invent a novel paper-grounded PyTorch operator and strictly verify Stage-0."""
-    caller = chat_fn or (lambda p: _http_chat(url, model, p))
+    caller = chat_fn or (lambda p: _http_chat(url, model, p, fallback_model=fallback_model))
     causal_flag = "False" if domain in BIDIRECTIONAL_DOMAINS else "True"
     paper_id = str(paper.get("arxiv_id") or paper.get("paper_id") or "novel")
     title = str(paper.get("title") or "Novel Sequence Operator")
     summary = str(paper.get("summary") or "")[:900]
+
+    sim2real_guidance = _format_sim2real_guidance()
+    guidance_str = f"\n{sim2real_guidance}\n" if sim2real_guidance else ""
 
     prompt = (
         f"You are an expert neural architecture researcher inventing a genuinely NEW PyTorch sequence operator "
@@ -268,6 +394,7 @@ def synthesize_topology_for_domain(
         f"Summary: {summary}\n\n"
         f"Current Domain Champion (beat this with a DIFFERENT mathematical topology, NOT mere constant tweaks):\n"
         f"```python\n{(champion_src or '')[:1400]}\n```\n\n"
+        f"{guidance_str}"
         "STRICT CONTRACT REQUIREMENTS:\n"
         "1. Output ONLY a single ```python code block defining `class CandidateOperator(TokenMixerContract):`.\n"
         "2. ZERO `import` statements! `torch`, `nn`, `F`, `math`, and `TokenMixerContract` are already in scope.\n"
@@ -344,11 +471,74 @@ def _load_domain_champion_source(archive_path: Path, domain: str) -> str:
         return ""
 
 
+def select_lagging_domains(
+    archive_path: Path = DEFAULT_ARCHIVE_PATH,
+    *,
+    k: int = 4,
+    always_include: tuple[str, ...] = ("frozen_backbone_graft", "llm"),
+) -> list[str]:
+    """Return always_include merged with the lowest-IsoScore domains in the archive.
+
+    Best (max) iso_score per domain is computed across ``map_elites.elites``;
+    domains are sorted ascending by that best score and the lowest ``k`` are
+    appended after ``always_include``, preserving order and deduplicating.
+    Missing/unreadable archives or archives with no elites fall back to a
+    fixed default lagging set.
+    """
+    seen: list[str] = []
+    for d in always_include:
+        if d and d not in seen:
+            seen.append(d)
+    try:
+        k_int = int(k)
+    except (TypeError, ValueError):
+        k_int = 0
+    if k_int <= 0:
+        return seen
+    try:
+        if not Path(archive_path).is_file():
+            raise FileNotFoundError(str(archive_path))
+        data = json.loads(Path(archive_path).read_text(encoding="utf-8"))
+        elites = ((data.get("map_elites") or {}).get("elites") or [])
+    except Exception:
+        fallback = list(always_include) + ["timeseries", "tabular_synth_gen", "image_2d_dit"][:max(0, k_int)]
+        deduped: list[str] = []
+        for d in fallback:
+            if d and d not in deduped:
+                deduped.append(d)
+        return deduped
+    best: dict[str, float] = {}
+    for e in elites:
+        if not isinstance(e, dict):
+            continue
+        dom = e.get("domain")
+        if not dom:
+            continue
+        try:
+            score = float(e.get("iso_score") or 0.0)
+        except (TypeError, ValueError):
+            score = 0.0
+        if dom not in best or score > best[dom]:
+            best[dom] = score
+    if not best:
+        fallback = list(always_include) + ["timeseries", "tabular_synth_gen", "image_2d_dit"][:max(0, k_int)]
+        deduped = []
+        for d in fallback:
+            if d and d not in deduped:
+                deduped.append(d)
+        return deduped
+    for dom in sorted(best, key=lambda d: best[d])[:k_int]:
+        if dom not in seen:
+            seen.append(dom)
+    return seen
+
+
 def run_synthesis_batch(
     domains: list[str],
     *,
     n_per_domain: int = 1,
-    model: str = "cereworld",
+    model: str = "muse-1.5",
+    fallback_model: str | None = "cereworld",
     url: str = DEFAULT_CHAT_URL,
     out_dir: Path = DEFAULT_OUT_DIR,
     archive_path: Path = DEFAULT_ARCHIVE_PATH,
@@ -375,7 +565,9 @@ def run_synthesis_batch(
             papers = [{"paper_id": f"open_ended_{dom}", "arxiv_id": "open-ended", "title": f"Novel {dom} sequence architecture", "summary": f"Design a high-efficiency causal/structured operator for {dom}."}]
         for idx in range(max(1, int(n_per_domain))):
             paper = papers[idx % len(papers)]
-            res = synthesize_topology_for_domain(dom, paper, champ_src, chat_fn=chat_fn, url=url, model=model, max_repairs=2)
+            res = synthesize_topology_for_domain(
+                dom, paper, champ_src, chat_fn=chat_fn, url=url, model=model, fallback_model=fallback_model, max_repairs=2
+            )
             row = {
                 "schema": SCHEMA,
                 "ts_utc": ts_utc,
@@ -444,6 +636,36 @@ def run_self_test() -> dict[str, Any]:
     v_leak = verify_synthesized_candidate(leaky_src)
     assert v_leak["ok"] is False and "causal_future_leak" in v_leak["error"], v_leak
 
+    cpu_tensor_src = (
+        "class CandidateOperator(TokenMixerContract):\n"
+        "    domain_mode = 'llm'\n"
+        "    is_causal = True\n"
+        "    def __init__(self, d_model: int, n_heads: int = 4):\n"
+        "        super().__init__(d_model, n_heads)\n"
+        "        self.proj = nn.Linear(d_model, d_model)\n"
+        "        self.bad_scale = -F.softplus(nn.Parameter(torch.zeros(d_model)))\n"
+        "    def forward(self, x: torch.Tensor) -> torch.Tensor:\n"
+        "        return x + self.proj(x) * self.bad_scale.view(1, 1, -1)\n"
+    )
+    v_dev = verify_synthesized_candidate(cpu_tensor_src)
+    assert v_dev["ok"] is False and "device_mismatch_meta" in v_dev["error"], v_dev
+
+    from archevolve_code import TokenMixerContract as _TMC, run_stage0_contract_gate  # type: ignore
+
+    class _CrashOp(_TMC):
+        def __init__(self, d_model: int = 64, n_heads: int = 4):
+            super().__init__(d_model, n_heads)
+            self.p = torch.nn.Linear(d_model, d_model)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            raise RuntimeError("simulated_device_mismatch")
+
+        def kv_bytes_per_token(self) -> int:
+            return int(self.d_model * 2)
+
+    s0_crash = run_stage0_contract_gate(_CrashOp, torch.device("cpu"))
+    assert s0_crash.passed is False and "forward_error" in s0_crash.reason, s0_crash
+
     # 2. Repair loop recovers from Round-1 leaky draft -> Round-2 verified causal topology
     good_src = (
         "class CandidateOperator(TokenMixerContract):\n"
@@ -483,6 +705,61 @@ def run_self_test() -> dict[str, Any]:
         assert p_out.is_file() and p_out.name.startswith("llm_synth_llm_"), p_out
         assert ledger.is_file()
 
+    # 3. Torch-internal import shim: synthesized candidate using torch.tensor() + @staticmethod
+    #    compiles + passes stage0 gate without storage_module crash / NameError.
+    torch_stated_src = (
+        "class CandidateOperator(TokenMixerContract):\n"
+        "    domain_mode = 'llm'\n"
+        "    is_causal = True\n"
+        "    def __init__(self, d_model: int, n_heads: int = 4):\n"
+        "        super().__init__(d_model, n_heads)\n"
+        "        self.proj = nn.Linear(d_model, d_model)\n"
+        "    @staticmethod\n"
+        "    def _const_dev(device):\n"
+        "        return torch.tensor([1.0, 2.0], device=device)\n"
+        "    def forward(self, x: torch.Tensor) -> torch.Tensor:\n"
+        "        return x + self.proj(x)\n"
+    )
+    torch_cls, _ = compile_candidate_source(torch_stated_src)
+    s0_torch = run_stage0_contract_gate(torch_cls, torch.device("cpu"))
+    assert s0_torch.passed is True, s0_torch.reason
+
+    # 4. Malicious __import__ / import os still strictly rejected by compile_candidate_source.
+    for bad_src in (
+        "import os\nclass CandidateOperator(TokenMixerContract):\n    def forward(self, x):\n        return x\n",
+        "class CandidateOperator(TokenMixerContract):\n    def forward(self, x):\n        return __import__('os')\n",
+    ):
+        try:
+            compile_candidate_source(bad_src)
+            raise AssertionError(f"Malicious candidate was not rejected: {bad_src[:30]}")
+        except ValueError:
+            pass
+
+    # Hermetic lagging-domain targeting: 6 domains, varying iso_score.
+    with tempfile.TemporaryDirectory() as td:
+        arch = Path(td) / "archive.json"
+        arch.write_text(json.dumps({"map_elites": {"elites": [
+            {"domain": "alpha", "iso_score": 0.1},
+            {"domain": "beta", "iso_score": 0.5},
+            {"domain": "gamma", "iso_score": 0.3},
+            {"domain": "delta", "iso_score": 0.9},
+            {"domain": "epsilon", "iso_score": 0.2},
+            {"domain": "zeta", "iso_score": 0.7},
+            {"domain": "alpha", "iso_score": 0.05},  # duplicate: best stays 0.1
+        ]}}), encoding="utf-8")
+        got = select_lagging_domains(arch, k=3)
+        assert got == ["frozen_backbone_graft", "llm", "alpha", "epsilon", "gamma"], got
+        # Dedup: a lagging domain already in always_include appears once.
+        arch.write_text(json.dumps({"map_elites": {"elites": [
+            {"domain": "llm", "iso_score": 0.01},
+            {"domain": "alpha", "iso_score": 0.2},
+            {"domain": "beta", "iso_score": 0.3},
+        ]}}), encoding="utf-8")
+        got2 = select_lagging_domains(arch, k=2)
+        assert got2 == ["frozen_backbone_graft", "llm", "alpha"], got2
+        assert select_lagging_domains(Path(td) / "nope.json", k=2) == [
+            "frozen_backbone_graft", "llm", "timeseries", "tabular_synth_gen"]
+
     return {
         "ok": True,
         "schema": "axon.archevolve_llm_topology_synth.selftest/1",
@@ -492,6 +769,10 @@ def run_self_test() -> dict[str, Any]:
             "stage0_verifier_blocks_causal_future_leak",
             "counterexample_repair_converges_to_verified_candidate",
             "batch_emits_rem_compatible_py_and_ledger",
+            "torch_internal_import_shim_allows_torch_tensor",
+            "malicious_import_os_and_dunder_import_rejected",
+            "lagging_domains_k3_lowest_iso_plus_always_include",
+            "lagging_domains_dedup_and_missing_fallback",
         ],
     }
 
@@ -501,8 +782,10 @@ def main() -> int:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--synthesize", action="store_true")
     ap.add_argument("--domains", default="llm,world,olm_pde_world,verifier,codec,vla_action_gen")
+    ap.add_argument("--auto-lagging-k", type=int, default=0, help="If >0, target the k lowest-IsoScore domains from the archive (plus always_include), appending any explicit --domains not already present")
     ap.add_argument("--n-per-domain", type=int, default=1)
-    ap.add_argument("--model", default="cereworld")
+    ap.add_argument("--model", default="muse-1.5")
+    ap.add_argument("--fallback-model", default="cereworld")
     ap.add_argument("--url", default=DEFAULT_CHAT_URL)
     ap.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR))
     args = ap.parse_args()
@@ -513,7 +796,16 @@ def main() -> int:
         return 0 if res.get("ok") else 1
     if args.synthesize:
         doms = [d.strip() for d in args.domains.split(",") if d.strip()]
-        res = run_synthesis_batch(doms, n_per_domain=args.n_per_domain, model=args.model, url=args.url, out_dir=Path(args.out_dir))
+        if args.auto_lagging_k > 0:
+            lagging = select_lagging_domains(DEFAULT_ARCHIVE_PATH, k=args.auto_lagging_k)
+            for d in doms:
+                if d not in lagging:
+                    lagging.append(d)
+            doms = lagging
+        fb = args.fallback_model.strip() or None
+        res = run_synthesis_batch(
+            doms, n_per_domain=args.n_per_domain, model=args.model, fallback_model=fb, url=args.url, out_dir=Path(args.out_dir)
+        )
         print(json.dumps(res, indent=2))
         return 0 if res.get("ok") else 1
     print(json.dumps({"schema": SCHEMA, "usage": "--self-test | --synthesize"}, indent=2))

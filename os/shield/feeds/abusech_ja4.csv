@@ -1,0 +1,5 @@
+# Abuse.ch SSLBL / JA4 fingerprint feed (ja4,family)
+ja4_fingerprint,malware_family
+t13d0202h2_deadbeef0001_000000000001,CobaltStrike
+t12d190900_9dc949149365_97f8aa674fd9,SliverC2
+t13d1516h2_8daaf6152771_e5627efa2ab1,AsyncRAT

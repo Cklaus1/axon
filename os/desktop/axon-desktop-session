@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# Axon OS Desktop Session Launcher (Non-Destructive Wayland Overlay).
+# - Starts a per-user `axond` daemon scoped to $XDG_RUNTIME_DIR (never touches GPU 1 or ~/.config).
+# - Stages runtime Hyprland/Sway configs with resolved absolute paths in $XDG_RUNTIME_DIR/axon-desktop.
+# - Launches Hyprland with automatic self-healing fallback to Sway.
+# - Supports `--self-test` and `--headless-proof <dir>` for isolated CI/QA validation & clean teardown.
+set -euo pipefail
+
+SELF_TEST=0
+PROOF_DIR=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --self-test) SELF_TEST=1; shift ;;
+    --headless-proof) PROOF_DIR="$2"; SELF_TEST=1; shift 2 ;;
+    -h|--help)
+      echo "Usage: axon-desktop-session [--self-test] [--headless-proof <dir>]"
+      exit 0
+      ;;
+    *) echo "Unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -d "/usr/share/axon-os/desktop" ]]; then
+  AXON_DESKTOP_DIR="/usr/share/axon-os/desktop"
+elif [[ -f "$SCRIPT_DIR/hyprland.conf" ]]; then
+  AXON_DESKTOP_DIR="$SCRIPT_DIR"
+else
+  echo "axon-desktop-session: desktop config dir not found" >&2
+  exit 1
+fi
+
+# Locate binaries: prefer installed PATH, fall back to repo target/release
+REPO_RELEASE="$(cd "$SCRIPT_DIR/../.." 2>/dev/null && pwd)/target/release"
+if [[ -d "$REPO_RELEASE" && ":${PATH}:" != *":${REPO_RELEASE}:"* ]]; then
+  export PATH="$PATH:$REPO_RELEASE"
+fi
+
+resolve_bin() {
+  command -v "$1" 2>/dev/null || { echo "axon-desktop-session: missing binary '$1'" >&2; exit 1; }
+}
+
+AXOND_BIN="$(resolve_bin axond)"
+AXONCTL_BIN="$(resolve_bin axonctl)"
+AXON_HUD_BIN="$(resolve_bin axon-hud)"
+
+TMP_RUNTIME=""
+AXOND_PID=""
+SWAY_PID=""
+cleanup() {
+  if [[ -n "$SWAY_PID" ]] && kill -0 "$SWAY_PID" 2>/dev/null; then
+    kill -TERM "$SWAY_PID" 2>/dev/null || true
+    wait "$SWAY_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$AXOND_PID" ]] && kill -0 "$AXOND_PID" 2>/dev/null; then
+    kill -TERM "$AXOND_PID" 2>/dev/null || true
+    wait "$AXOND_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$TMP_RUNTIME" && -d "$TMP_RUNTIME" ]]; then
+    rm -rf --one-file-system "$TMP_RUNTIME"
+  fi
+}
+trap cleanup EXIT INT TERM
+
+if [[ "$SELF_TEST" -eq 1 ]]; then
+  TMP_RUNTIME="$(mktemp -d /tmp/axon_session_test_XXXXXX)"
+  chmod 700 "$TMP_RUNTIME"
+  export XDG_RUNTIME_DIR="$TMP_RUNTIME"
+else
+  if [[ -z "${XDG_RUNTIME_DIR:-}" || ! -d "${XDG_RUNTIME_DIR:-}" ]]; then
+    TMP_RUNTIME="$(mktemp -d "/tmp/axon_runtime_$(id -u)_XXXXXX")"
+    chmod 700 "$TMP_RUNTIME"
+    export XDG_RUNTIME_DIR="$TMP_RUNTIME"
+  fi
+fi
+
+SESSION_DIR="$XDG_RUNTIME_DIR/axon-desktop"
+AXOND_ROOT="$XDG_RUNTIME_DIR/axond-root"
+AXOND_SOCK="$XDG_RUNTIME_DIR/axond.sock"
+mkdir -p "$SESSION_DIR" "$AXOND_ROOT"
+
+# Render per-session configs with absolute asset paths (zero ~/.config mutation)
+sed "s|os/desktop/|$AXON_DESKTOP_DIR/|g" "$AXON_DESKTOP_DIR/hyprland.conf" > "$SESSION_DIR/hyprland.conf"
+sed "s|os/desktop/|$AXON_DESKTOP_DIR/|g" "$AXON_DESKTOP_DIR/sway.conf" > "$SESSION_DIR/sway.conf"
+
+# Start per-user axond control plane
+"$AXOND_BIN" --socket "$AXOND_SOCK" --root "$AXOND_ROOT" >"$SESSION_DIR/axond.log" 2>&1 &
+AXOND_PID=$!
+
+for _ in $(seq 1 50); do
+  [[ -S "$AXOND_SOCK" ]] && break
+  sleep 0.05
+done
+if [[ ! -S "$AXOND_SOCK" ]]; then
+  echo "axon-desktop-session: axond failed to bind $AXOND_SOCK" >&2
+  cat "$SESSION_DIR/axond.log" >&2 || true
+  exit 1
+fi
+
+export AXOND_SOCKET="$AXOND_SOCK"
+export XDG_SESSION_TYPE="wayland"
+export XDG_SESSION_DESKTOP="AxonOS"
+
+if [[ "$SELF_TEST" -eq 1 ]]; then
+  STATUS_JSON="$("$AXONCTL_BIN" --socket "$AXOND_SOCK" status)"
+  HUD_JSON="$("$AXON_HUD_BIN" --socket "$AXOND_SOCK" --once 2>/dev/null || "$AXONCTL_BIN" --socket "$AXOND_SOCK" desktop hud)"
+  ROOM_JSON="$("$AXONCTL_BIN" --socket "$AXOND_SOCK" desktop room create mel-review 1 landlock)"
+  PANIC_JSON="$("$AXONCTL_BIN" --socket "$AXOND_SOCK" desktop panic-kill)"
+
+  # Verify real headless Wayland compositor boots cleanly inside isolated XDG_RUNTIME_DIR
+  HEADLESS_OK="false"
+  SWAY_OUTPUTS="[]"
+  SWAY_TREE="{}"
+  if command -v sway >/dev/null 2>&1 && command -v swaymsg >/dev/null 2>&1; then
+    # Headless-safe Sway config (omit background mako/kanshi daemons that aren't needed in headless test)
+    grep -Ev '^(exec mako|exec kanshi|include )' "$SESSION_DIR/sway.conf" > "$SESSION_DIR/sway_headless.conf"
+    WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman \
+      sway -c "$SESSION_DIR/sway_headless.conf" >"$SESSION_DIR/sway.log" 2>&1 &
+    SWAY_PID=$!
+    for _ in $(seq 1 60); do
+      SWAY_SOCK_FOUND="$(ls "$XDG_RUNTIME_DIR"/sway-ipc.*.sock 2>/dev/null | head -n 1 || true)"
+      if [[ -n "$SWAY_SOCK_FOUND" && -S "$SWAY_SOCK_FOUND" ]]; then
+        export SWAYSOCK="$SWAY_SOCK_FOUND"
+        break
+      fi
+      sleep 0.05
+    done
+    if [[ -n "${SWAYSOCK:-}" && -S "${SWAYSOCK:-}" ]]; then
+      SWAY_OUTPUTS="$(swaymsg -t get_outputs 2>/dev/null || echo '[]')"
+      SWAY_TREE="$(swaymsg -t get_tree 2>/dev/null || echo '{}')"
+      if echo "$SWAY_OUTPUTS" | grep -q "HEADLESS-1"; then
+        HEADLESS_OK="true"
+      fi
+      swaymsg exit >/dev/null 2>&1 || true
+      wait "$SWAY_PID" 2>/dev/null || true
+      SWAY_PID=""
+    fi
+  fi
+
+  if [[ -n "$PROOF_DIR" ]]; then
+    mkdir -p "$PROOF_DIR"
+    python3 - "$PROOF_DIR" "$STATUS_JSON" "$HUD_JSON" "$ROOM_JSON" "$PANIC_JSON" "$HEADLESS_OK" "$SWAY_OUTPUTS" "$AXON_DESKTOP_DIR" <<'PY'
+import json, pathlib, sys
+proof_dir = pathlib.Path(sys.argv[1])
+def safe_json(s):
+    try: return json.loads(s)
+    except Exception: return {"raw": s}
+
+receipt = {
+    "schema": "axon.desktop.session_proof/1",
+    "desktop_dir": sys.argv[8],
+    "headless_sway_ok": sys.argv[6] == "true",
+    "axond_status": safe_json(sys.argv[2]),
+    "axon_hud": safe_json(sys.argv[3]),
+    "agent_room_create": safe_json(sys.argv[4]),
+    "panic_kill_test": safe_json(sys.argv[5]),
+    "sway_outputs": safe_json(sys.argv[7]),
+}
+(proof_dir / "axon_desktop_proof.json").write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+PY
+  fi
+
+  if [[ "$HEADLESS_OK" != "true" ]]; then
+    echo "axon-desktop-session: headless sway verification failed" >&2
+    cat "$SESSION_DIR/sway.log" >&2 || true
+    exit 1
+  fi
+  echo "AXON_DESKTOP_SESSION_SELF_TEST_PASS (axond + AgentRoom + PanicKill + Headless Sway HEADLESS-1 OK, clean teardown)"
+  exit 0
+fi
+
+# Normal GDM Wayland Login: Hyprland with automatic self-healing fallback to Sway
+export XDG_CURRENT_DESKTOP="Hyprland"
+if command -v hyprland >/dev/null 2>&1; then
+  if hyprland -c "$SESSION_DIR/hyprland.conf"; then
+    exit 0
+  fi
+  echo "axon-desktop-session: Hyprland exited non-zero, falling back to Sway" >&2
+fi
+if command -v sway >/dev/null 2>&1; then
+  export XDG_CURRENT_DESKTOP="sway"
+  sway -c "$SESSION_DIR/sway.conf"
+  exit $?
+fi
+echo "axon-desktop-session: neither hyprland nor sway found" >&2
+exit 1

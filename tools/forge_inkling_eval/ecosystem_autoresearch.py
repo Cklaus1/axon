@@ -263,16 +263,22 @@ _NEGATIVE_AXON_NAME_FRAGMENTS = ("bad_", "_fail", "fail_", "_error", "errors", "
 
 
 def resolve_axon_bin(axon_root: Path, compilebench_dir: Path | None = None) -> Path | None:
-    """First existing axon binary: compilebench toolchain release, repo release, repo debug."""
-    candidates: list[Path] = []
-    if compilebench_dir is not None:
-        candidates.append(Path(compilebench_dir) / ".toolchains" / "axon-target" / "release" / "axon")
-    candidates.append(axon_root / "target" / "release" / "axon")
-    candidates.append(axon_root / "target" / "debug" / "axon")
-    for c in candidates:
-        if c.is_file():
-            return c
-    return None
+    """Prefer repo release binary if newer/equal than compilebench snapshot; else snapshot, then debug."""
+    repo_release = axon_root / "target" / "release" / "axon"
+    snapshot = (compilebench_dir / ".toolchains" / "axon-target" / "release" / "axon") if compilebench_dir else None
+    if repo_release.is_file():
+        if snapshot is None or not snapshot.is_file():
+            return repo_release
+        try:
+            if repo_release.stat().st_mtime >= snapshot.stat().st_mtime:
+                return repo_release
+        except OSError:
+            return repo_release
+        return snapshot
+    if snapshot is not None and snapshot.is_file():
+        return snapshot
+    debug = axon_root / "target" / "debug" / "axon"
+    return debug if debug.is_file() else None
 
 
 def is_standalone_axon_module(path: Path) -> bool:

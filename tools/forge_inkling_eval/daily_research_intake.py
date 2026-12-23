@@ -324,6 +324,43 @@ def generate_backfill_dates(
 # Multi-Tagging Classifier & Priority Scorer
 # ---------------------------------------------------------------------------
 
+_CYBER_STRICT_RX = re.compile(
+    r"\b(vulnerabilit\w*|cve-\d{4}-\d+|cwe-\d+|exploit(?:ation|ing|s)?|fuzz(?:ing|er|ers)|"
+    r"addresssanitizer|memorysanitizer|undefinedbehaviorsanitizer|libfuzzer|afl\+\+|"
+    r"prompt injection|indirect prompt|jailbreak\w*|red[- ]?team\w*|cybersecurity|cyber[- ]?security|"
+    r"malware|ransomware|backdoor attack|trojan\w*|webshell|rootkit|"
+    r"taint analysis|static security|codeql|semgrep|sast\b|dast\b|"
+    r"symbolic execution|concolic|binary analysis|reverse engineering|decompil\w*|"
+    r"buffer overflow|heap overflow|use-after-free|out-of-bounds|null pointer dereference|integer overflow|"
+    r"vulnerability repair|security patch|automated program repair|sec-?bench|cyberseceval|sre-?bench|"
+    r"intrusion detection|attack graph|penetration test\w*|pentest\w*|zero-?day|0-?day|"
+    r"supply[- ]?chain attack|code audit|security audit|cryptanalysis|side[- ]?channel attack|"
+    r"privilege escalation|remote code execution|sql injection|xss\b|ssrf\b|csrf\b)\b",
+    re.I,
+)
+
+_CYBER_BUCKET_RXS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("vuln_discovery_taint_audit", re.compile(r"vulnerabilit|cve-\d|cwe-\d|taint analysis|codeql|semgrep|sast\b|code audit|security audit|buffer overflow|use-after-free|out-of-bounds|zero-?day|0-?day|sql injection|xss\b|ssrf\b", re.I)),
+    ("apr_security_patching", re.compile(r"vulnerability repair|security patch|automated program repair|sec-?bench", re.I)),
+    ("fuzzing_symexec_z3_verify", re.compile(r"fuzz(?:ing|er|ers)|symbolic execution|concolic|libfuzzer|afl\+\+|addresssanitizer|exploit(?:ation|ing|s)?", re.I)),
+    ("ipi_jailbreak_agent_safety", re.compile(r"prompt injection|indirect prompt|jailbreak|red[- ]?team", re.I)),
+    ("binary_rev_malware_backdoor", re.compile(r"malware|ransomware|backdoor attack|trojan|binary analysis|reverse engineering|decompil", re.I)),
+    ("secops_attack_graph_crypto", re.compile(r"intrusion detection|attack graph|penetration test|pentest|cryptanalysis|side[- ]?channel|supply[- ]?chain attack", re.I)),
+)
+
+
+def _classify_cyber_paper_buckets(title: str, summary: str, categories: list[str]) -> list[str]:
+    """Return matched cybersecurity research buckets for arXiv cs.CR / security papers."""
+    txt = f"{title or ''} {summary or ''}"
+    is_cr = any("cs.cr" in str(c).lower() for c in (categories or []))
+    if not is_cr and not _CYBER_STRICT_RX.search(txt):
+        return []
+    buckets = [name for name, rx in _CYBER_BUCKET_RXS if rx.search(txt)]
+    if is_cr and not buckets:
+        buckets.append("secops_attack_graph_crypto")
+    return buckets
+
+
 def _word_in_text(word: str, text: str) -> bool:
     """Check if word appears as a whole word in text (word-boundary match)."""
     return bool(re.search(r'\b' + re.escape(word) + r'\b', text))
@@ -424,6 +461,9 @@ def classify_paper(paper: Dict[str, Any]) -> Dict[str, Any]:
         industries.add('healthcare_medtech')
     if any(_word_in_text(word, combined) for word in ['security', 'cryptograph', 'cyber', 'malware', 'intrusion']):
         industries.add('cybersecurity')
+    cyber_buckets = _classify_cyber_paper_buckets(title_lower, summary_lower, categories)
+    if cyber_buckets:
+        industries.add('cybersecurity')
     if any(_word_in_text(word, combined) for word in ['manufacturing', 'robotics', 'automation', 'industrial']):
         industries.add('manufacturing_robotics')
     if any(_word_in_text(word, combined) for word in ['logistics', 'supply chain', 'transportation', 'delivery']):
@@ -509,6 +549,9 @@ def classify_paper(paper: Dict[str, Any]) -> Dict[str, Any]:
         rsi_loops.add('industry_vertical_tkg')
     if recipe_tags:
         rsi_loops.add('recipe_evolve')
+    if cyber_buckets:
+        rsi_loops.add('axon_cyber_rsi')
+        rsi_loops.add('axon_cyber_discovery')
     
     # Priority score
     has_code = bool(paper.get('code_urls', []))
@@ -531,6 +574,7 @@ def classify_paper(paper: Dict[str, Any]) -> Dict[str, Any]:
     paper['archevolve_domains'] = sorted(list(archevolve_domains))
     paper['industries'] = sorted(list(industries))
     paper['rsi_loops'] = sorted(list(rsi_loops))
+    paper['cyber_buckets'] = sorted(list(cyber_buckets))
     paper['recipe_tags'] = sorted(list(recipe_tags))
     paper['systems_tags'] = sorted(list(systems_tags))
     paper['has_code'] = has_code
@@ -1218,6 +1262,21 @@ def run_self_test() -> Dict[str, Any]:
     assert 'quantization_fp4_fp8' in classified.get('systems_tags', []), f"Missing quantization tag: {classified.get('systems_tags')}"
     assert 'gpu_kernel_sm120' in classified.get('systems_tags', []), f"Missing gpu_kernel tag: {classified.get('systems_tags')}"
     assert 'recipe_evolve' in classified.get('rsi_loops', []), f"Missing recipe_evolve in rsi_loops: {classified.get('rsi_loops')}"
+
+    # Test 2b: classify_paper routes cs.CR / defensive cyber papers to axon_cyber_rsi & axon_cyber_discovery
+    cyber_paper = {
+        'paper_id': 'arxiv:test_cyber_apr',
+        'title': 'Cheap Crash-Site Vulnerability Repair with Sanitizer Fuzzing and Prompt Injection Defense',
+        'summary': 'Automated program repair for buffer overflow CVE vulnerabilities using AddressSanitizer fuzzing and hierarchy-aware indirect prompt injection guards.',
+        'categories': ['cs.CR', 'cs.SE'],
+        'code_urls': ['https://github.com/test/cyber-apr'],
+        'hf_upvotes': 12,
+    }
+    cyber_classified = classify_paper(dict(cyber_paper))
+    assert 'axon_cyber_rsi' in cyber_classified.get('rsi_loops', []), f"Missing axon_cyber_rsi: {cyber_classified.get('rsi_loops')}"
+    assert 'axon_cyber_discovery' in cyber_classified.get('rsi_loops', []), f"Missing axon_cyber_discovery: {cyber_classified.get('rsi_loops')}"
+    assert 'cybersecurity' in cyber_classified.get('industries', []), f"Missing cybersecurity industry: {cyber_classified.get('industries')}"
+    assert len(cyber_classified.get('cyber_buckets', [])) >= 3, f"Expected >=3 cyber buckets: {cyber_classified.get('cyber_buckets')}"
     
     # Test 3: run_intake with SQLite TKG, training_recipes_queue, and superopt queue
     # Create a synthetic paper with recipe_tags and systems_tags that will survive classification

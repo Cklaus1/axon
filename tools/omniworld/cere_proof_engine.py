@@ -30,11 +30,23 @@ from zoneinfo import ZoneInfo
 ET_TZ = ZoneInfo("America/New_York")
 SCHEMA = "axon.cere.proof_engine/1"
 BANNED_AXIOMS = ("sorry", "admit", "axiom_unsound", "unsafe_assume", "native_decide")
-LEAN_BIN_DIR = "/tmp/elan-root/bin"
-# Mathlib-aware verification: run `lake env lean` inside the built Mathlib4
-# project so goals using ℝ, Finset, nlinarith, Real.sqrt etc. resolve. When
-# Mathlib is absent (fresh boot — /tmp is tmpfs) we fall back to bare core Lean.
-MATHLIB_DIR = "/tmp/mathlib4"
+def _resolve_persistent_dir(env_key: str, persistent: str, legacy_tmp: str) -> str:
+    import os
+    val = os.environ.get(env_key)
+    if val:
+        return val
+    if Path(persistent).exists():
+        return persistent
+    if Path(legacy_tmp).exists():
+        return legacy_tmp
+    return persistent
+
+
+ELAN_HOME = _resolve_persistent_dir("AXON_ELAN_HOME", "/var/lib/axon-math/lean4-mirror/elan", "/tmp/elan-root")
+LEAN_BIN_DIR = f"{ELAN_HOME}/bin"
+# Mathlib-aware verification: persistent under /var/lib/axon-math/lean4-mirror
+# (never defaults to RAM-backed /tmp tmpfs; P-I7).
+MATHLIB_DIR = _resolve_persistent_dir("AXON_MATHLIB_DIR", "/var/lib/axon-math/lean4-mirror/mathlib4", "/tmp/mathlib4")
 CITB_RECEIPTS = Path("/mnt/nas/Models/cere-intelligence-library/citb_receipts")
 
 
@@ -98,7 +110,7 @@ def lean_kernel_check(theorem_name: str, lean_source: str, timeout_s: float = 30
         lean_file = Path(td) / "candidate.lean"
         lean_file.write_text(src)
         env_path = f"{LEAN_BIN_DIR}:" + __import__("os").environ.get("PATH", "")
-        env = {**__import__("os").environ, "PATH": env_path, "ELAN_HOME": "/tmp/elan-root"}
+        env = {**__import__("os").environ, "PATH": env_path, "ELAN_HOME": ELAN_HOME}
         t0 = time.perf_counter()
         try:
             if use_mathlib:

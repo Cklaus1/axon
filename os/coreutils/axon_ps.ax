@@ -1,0 +1,93 @@
+// os/coreutils/axon_ps.ax — Zero-glibc verified Axon OS `ps` via `/proc` + `SYS_getdents64`.
+@[verified]
+@[never_panics]
+fn is_all_digits(p: i64) -> i64 {
+    let mut k = 0
+    while k < 16 {
+        let ch = sys_mem_get_u8(p, k)
+        if ch == 0 { return if k > 0 { 1 } else { 0 } }
+        if ch < 48 || ch > 57 { return 0 }
+        k += 1
+    }
+    0
+}
+
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    let arena_sz = 131072
+    let arena = sys_mmap_anon(arena_sz)
+    if arena <= 0 { return 1 }
+    let proc_dir = arena
+    let dent_buf = arena + 4096
+    let comm_path = arena + 73728
+    let comm_buf = arena + 77824
+
+    // "/proc\0"
+    sys_mem_set_u8(proc_dir, 0, 47)
+    sys_mem_set_u8(proc_dir, 1, 112)
+    sys_mem_set_u8(proc_dir, 2, 114)
+    sys_mem_set_u8(proc_dir, 3, 111)
+    sys_mem_set_u8(proc_dir, 4, 99)
+    sys_mem_set_u8(proc_dir, 5, 0)
+
+    let dfd = sys_open_cstr(proc_dir, 65536, 0)
+    if dfd < 0 {
+        sys_munmap(arena, arena_sz)
+        return 1
+    }
+    sys_write_str(1, "PID COMM\n")
+
+    let mut nread = sys_getdents64(dfd, dent_buf, 65536)
+    while nread > 0 {
+        let mut off = 0
+        while off < nread {
+            let reclen = sys_mem_get_u8(dent_buf, off + 16) + sys_mem_get_u8(dent_buf, off + 17) * 256
+            if reclen <= 0 { break }
+            let np = dent_buf + off + 19
+            if is_all_digits(np) == 1 {
+                // Build "/proc/<pid>/comm\0"
+                sys_mem_set_u8(comm_path, 0, 47)
+                sys_mem_set_u8(comm_path, 1, 112)
+                sys_mem_set_u8(comm_path, 2, 114)
+                sys_mem_set_u8(comm_path, 3, 111)
+                sys_mem_set_u8(comm_path, 4, 99)
+                sys_mem_set_u8(comm_path, 5, 47)
+                let mut o = 6
+                let mut k = 0
+                while k < 16 {
+                    let ch = sys_mem_get_u8(np, k)
+                    if ch == 0 { break }
+                    sys_mem_set_u8(comm_path, o, ch)
+                    o += 1
+                    k += 1
+                }
+                let pid_len = k
+                sys_mem_set_u8(comm_path, o, 47)
+                sys_mem_set_u8(comm_path, o + 1, 99)
+                sys_mem_set_u8(comm_path, o + 2, 111)
+                sys_mem_set_u8(comm_path, o + 3, 109)
+                sys_mem_set_u8(comm_path, o + 4, 109)
+                sys_mem_set_u8(comm_path, o + 5, 0)
+                let cfd = sys_open_cstr(comm_path, 0, 0)
+                if cfd >= 0 {
+                    let cn = sys_read_buf(cfd, comm_buf, 255)
+                    sys_close(cfd)
+                    if cn > 0 {
+                        sys_write_buf(1, np, pid_len)
+                        sys_write_byte(32)
+                        sys_write_buf(1, comm_buf, cn)
+                        if sys_mem_get_u8(comm_buf, cn - 1) != 10 {
+                            sys_write_byte(10)
+                        }
+                    }
+                }
+            }
+            off += reclen
+        }
+        nread = sys_getdents64(dfd, dent_buf, 65536)
+    }
+    sys_close(dfd)
+    sys_munmap(arena, arena_sz)
+    0
+}

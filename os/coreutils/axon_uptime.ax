@@ -1,0 +1,18 @@
+// os/coreutils/axon_uptime.ax — Zero-glibc verified Axon OS `uptime` via /proc/uptime.
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    let buf = sys_mmap_anon(65536)
+    if buf <= 0 { return 1 }
+    sys_mem_set_u8(buf, 0, 47); sys_mem_set_u8(buf, 1, 112); sys_mem_set_u8(buf, 2, 114); sys_mem_set_u8(buf, 3, 111); sys_mem_set_u8(buf, 4, 99); sys_mem_set_u8(buf, 5, 47); sys_mem_set_u8(buf, 6, 117); sys_mem_set_u8(buf, 7, 112); sys_mem_set_u8(buf, 8, 116); sys_mem_set_u8(buf, 9, 105); sys_mem_set_u8(buf, 10, 109); sys_mem_set_u8(buf, 11, 101); sys_mem_set_u8(buf, 12, 0)
+    let fd = sys_open_cstr(buf, 0, 0)
+    sys_munmap(buf, 65536)
+    if fd < 0 { return 1 }
+    let data = sys_mmap_anon(65536)
+    if data <= 0 { sys_close(fd); return 1 }
+    let n = sys_read_buf(fd, data, 65535)
+    sys_close(fd)
+    if n > 0 { sys_write_buf(1, data, n) }
+    sys_munmap(data, 65536)
+    0
+}

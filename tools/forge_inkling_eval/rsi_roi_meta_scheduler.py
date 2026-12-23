@@ -187,6 +187,18 @@ def _extract_loop_metrics(
         elif loop_name == "autoresearch_micode":
             if not r.get("ceiling_saturated"):
                 gain += 1.0
+        elif loop_name == "axon_cyber_rsi":
+            if int(r.get("wrong_acc") or 0) == 0 and r.get("gate_pass") is not False:
+                g_val = float(r.get("gain") or 0.0)
+                if g_val <= 0.0 and r.get("improved") is True:
+                    g_val = 2.0
+                gain += g_val
+        elif loop_name == "axon_cyber_discovery":
+            if int(r.get("wrong_acc") or 0) == 0:
+                g_val = float(r.get("gain") or 0.0)
+                if g_val <= 0.0 and int(r.get("proposals_emitted") or 0) > 0:
+                    g_val = float(r.get("proposals_emitted") or 0) * 1.5
+                gain += g_val
         gains_per_run.append(gain)
         total_gain += gain
 
@@ -261,6 +273,8 @@ def compute_roi_schedule(
         ("on_policy_rlvr", _recent("on_policy_rlvr_ledger.jsonl"), 180, True),
         ("autoresearch_axon", _recent("autoresearch_axon_ledger.jsonl"), 60, False),
         ("autoresearch_micode", _recent("autoresearch_micode_ledger.jsonl"), 60, False),
+        ("axon_cyber_rsi", _recent("axon_cyber_rsi_ledger.jsonl"), 60, True),
+        ("axon_cyber_discovery", _recent("axon_cyber_discovery_ledger.jsonl"), 180, False),
     ]
 
     metrics = [
@@ -336,6 +350,8 @@ def compute_roi_schedule(
         "autoresearch_micode": "micode_coding_tkg",
         "loopgate_rsi_fast": "micode_coding_tkg",
         "loopgate_rsi_nightly": "micode_coding_tkg",
+        "axon_cyber_rsi": "axon_cyber_rsi",
+        "axon_cyber_discovery": "axon_cyber_discovery",
     }
     _DEFAULT_QUEUE_KEY = "axon_archevolve"
 

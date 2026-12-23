@@ -1,0 +1,230 @@
+// os/coreutils/axon_md5sum.ax — Zero-glibc verified Axon OS RFC 1321 `md5sum`.
+@[verified]
+@[never_panics]
+fn rotl32(x: i64, s: i64) -> i64 {
+    let u = x & 0xffffffff
+    (((u << s) & 0xffffffff) | (u >> (32 - s))) & 0xffffffff
+}
+
+@[verified]
+@[never_panics]
+fn write_hex_byte(b: i64) -> i64 {
+    let hi = (b >> 4) & 15
+    let lo = b & 15
+    sys_write_byte(if hi < 10 { 48 + hi } else { 87 + hi })
+    sys_write_byte(if lo < 10 { 48 + lo } else { 87 + lo })
+    0
+}
+
+@[verified]
+@[never_panics]
+fn write_le32_hex(w: i64) -> i64 {
+    write_hex_byte(w & 255)
+    write_hex_byte((w >> 8) & 255)
+    write_hex_byte((w >> 16) & 255)
+    write_hex_byte((w >> 24) & 255)
+    0
+}
+
+@[verified]
+@[never_panics]
+fn init_tables(k: i64, s: i64) -> i64 {
+    sys_mem_set_i64(k, 0, 0xd76aa478)
+    sys_mem_set_i64(k, 1, 0xe8c7b756)
+    sys_mem_set_i64(k, 2, 0x242070db)
+    sys_mem_set_i64(k, 3, 0xc1bdceee)
+    sys_mem_set_i64(k, 4, 0xf57c0faf)
+    sys_mem_set_i64(k, 5, 0x4787c62a)
+    sys_mem_set_i64(k, 6, 0xa8304613)
+    sys_mem_set_i64(k, 7, 0xfd469501)
+    sys_mem_set_i64(k, 8, 0x698098d8)
+    sys_mem_set_i64(k, 9, 0x8b44f7af)
+    sys_mem_set_i64(k, 10, 0xffff5bb1)
+    sys_mem_set_i64(k, 11, 0x895cd7be)
+    sys_mem_set_i64(k, 12, 0x6b901122)
+    sys_mem_set_i64(k, 13, 0xfd987193)
+    sys_mem_set_i64(k, 14, 0xa679438e)
+    sys_mem_set_i64(k, 15, 0x49b40821)
+    sys_mem_set_i64(k, 16, 0xf61e2562)
+    sys_mem_set_i64(k, 17, 0xc040b340)
+    sys_mem_set_i64(k, 18, 0x265e5a51)
+    sys_mem_set_i64(k, 19, 0xe9b6c7aa)
+    sys_mem_set_i64(k, 20, 0xd62f105d)
+    sys_mem_set_i64(k, 21, 0x02441453)
+    sys_mem_set_i64(k, 22, 0xd8a1e681)
+    sys_mem_set_i64(k, 23, 0xe7d3fbc8)
+    sys_mem_set_i64(k, 24, 0x21e1cde6)
+    sys_mem_set_i64(k, 25, 0xc33707d6)
+    sys_mem_set_i64(k, 26, 0xf4d50d87)
+    sys_mem_set_i64(k, 27, 0x455a14ed)
+    sys_mem_set_i64(k, 28, 0xa9e3e905)
+    sys_mem_set_i64(k, 29, 0xfcefa3f8)
+    sys_mem_set_i64(k, 30, 0x676f02d9)
+    sys_mem_set_i64(k, 31, 0x8d2a4c8a)
+    sys_mem_set_i64(k, 32, 0xfffa3942)
+    sys_mem_set_i64(k, 33, 0x8771f681)
+    sys_mem_set_i64(k, 34, 0x6d9d6122)
+    sys_mem_set_i64(k, 35, 0xfde5380c)
+    sys_mem_set_i64(k, 36, 0xa4beea44)
+    sys_mem_set_i64(k, 37, 0x4bdecfa9)
+    sys_mem_set_i64(k, 38, 0xf6bb4b60)
+    sys_mem_set_i64(k, 39, 0xbebfbc70)
+    sys_mem_set_i64(k, 40, 0x289b7ec6)
+    sys_mem_set_i64(k, 41, 0xeaa127fa)
+    sys_mem_set_i64(k, 42, 0xd4ef3085)
+    sys_mem_set_i64(k, 43, 0x04881d05)
+    sys_mem_set_i64(k, 44, 0xd9d4d039)
+    sys_mem_set_i64(k, 45, 0xe6db99e5)
+    sys_mem_set_i64(k, 46, 0x1fa27cf8)
+    sys_mem_set_i64(k, 47, 0xc4ac5665)
+    sys_mem_set_i64(k, 48, 0xf4292244)
+    sys_mem_set_i64(k, 49, 0x432aff97)
+    sys_mem_set_i64(k, 50, 0xab9423a7)
+    sys_mem_set_i64(k, 51, 0xfc93a039)
+    sys_mem_set_i64(k, 52, 0x655b59c3)
+    sys_mem_set_i64(k, 53, 0x8f0ccc92)
+    sys_mem_set_i64(k, 54, 0xffeff47d)
+    sys_mem_set_i64(k, 55, 0x85845dd1)
+    sys_mem_set_i64(k, 56, 0x6fa87e4f)
+    sys_mem_set_i64(k, 57, 0xfe2ce6e0)
+    sys_mem_set_i64(k, 58, 0xa3014314)
+    sys_mem_set_i64(k, 59, 0x4e0811a1)
+    sys_mem_set_i64(k, 60, 0xf7537e82)
+    sys_mem_set_i64(k, 61, 0xbd3af235)
+    sys_mem_set_i64(k, 62, 0x2ad7d2bb)
+    sys_mem_set_i64(k, 63, 0xeb86d391)
+    let mut i = 0
+    while i < 16 {
+        let r = i & 3
+        let mut s0 = 22
+        if r == 0 { s0 = 7 }
+        if r == 1 { s0 = 12 }
+        if r == 2 { s0 = 17 }
+        let mut s1 = 20
+        if r == 0 { s1 = 5 }
+        if r == 1 { s1 = 9 }
+        if r == 2 { s1 = 14 }
+        let mut s2 = 23
+        if r == 0 { s2 = 4 }
+        if r == 1 { s2 = 11 }
+        if r == 2 { s2 = 16 }
+        let mut s3 = 21
+        if r == 0 { s3 = 6 }
+        if r == 1 { s3 = 10 }
+        if r == 2 { s3 = 15 }
+        sys_mem_set_i64(s, i, s0)
+        sys_mem_set_i64(s, 16 + i, s1)
+        sys_mem_set_i64(s, 32 + i, s2)
+        sys_mem_set_i64(s, 48 + i, s3)
+        i += 1
+    }
+    0
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    let mut fd = 0
+    let mut has_file = 0
+    if argc >= 2 {
+        fd = sys_open_argv_ro(argv, 1)
+        if fd < 0 { return 1 }
+        has_file = 1
+    }
+    let arena_sz = 8396800
+    let arena = sys_mmap_anon(arena_sz)
+    if arena <= 0 {
+        if has_file == 1 { sys_close(fd) }
+        return 1
+    }
+    let k_tbl = arena
+    let s_tbl = arena + 1024
+    let m_tbl = arena + 2048
+    let data = arena + 4096
+    let max_data = 8388400
+    init_tables(k_tbl, s_tbl)
+
+    let mut total = 0
+    while total < max_data {
+        let mut w = 65536
+        if max_data - total < w { w = max_data - total }
+        let n = sys_read_buf(fd, data + total, w)
+        if n <= 0 { break }
+        total += n
+    }
+    if has_file == 1 { sys_close(fd) }
+
+    let bit_len = total * 8
+    let mut padded = total
+    sys_mem_set_u8(data, padded, 128)
+    padded += 1
+    while (padded & 63) != 56 {
+        sys_mem_set_u8(data, padded, 0)
+        padded += 1
+    }
+    let mut bi = 0
+    while bi < 8 {
+        sys_mem_set_u8(data, padded, (bit_len >> (bi * 8)) & 255)
+        padded += 1
+        bi += 1
+    }
+
+    let mut a0 = 0x67452301
+    let mut b0 = 0xefcdab89
+    let mut c0 = 0x98badcfe
+    let mut d0 = 0x10325476
+
+    let mut blk = 0
+    while blk < padded {
+        let mut wi = 0
+        while wi < 16 {
+            let p = blk + wi * 4
+            let w = sys_mem_get_u8(data, p) | (sys_mem_get_u8(data, p + 1) << 8) | (sys_mem_get_u8(data, p + 2) << 16) | (sys_mem_get_u8(data, p + 3) << 24)
+            sys_mem_set_i64(m_tbl, wi, w & 0xffffffff)
+            wi += 1
+        }
+        let mut a = a0
+        let mut b = b0
+        let mut c = c0
+        let mut d = d0
+        let mut i = 0
+        while i < 64 {
+            let mut f = 0
+            let mut g = 0
+            if i < 16 {
+                f = ((b & c) | ((b ^ 0xffffffff) & d)) & 0xffffffff
+                g = i
+            } else if i < 32 {
+                f = ((d & b) | ((d ^ 0xffffffff) & c)) & 0xffffffff
+                g = (5 * i + 1) & 15
+            } else if i < 48 {
+                f = (b ^ c ^ d) & 0xffffffff
+                g = (3 * i + 5) & 15
+            } else {
+                f = (c ^ (b | (d ^ 0xffffffff))) & 0xffffffff
+                g = (7 * i) & 15
+            }
+            let tmp = (a + f + sys_mem_get_i64(k_tbl, i) + sys_mem_get_i64(m_tbl, g)) & 0xffffffff
+            a = d
+            d = c
+            c = b
+            b = (b + rotl32(tmp, sys_mem_get_i64(s_tbl, i))) & 0xffffffff
+            i += 1
+        }
+        a0 = (a0 + a) & 0xffffffff
+        b0 = (b0 + b) & 0xffffffff
+        c0 = (c0 + c) & 0xffffffff
+        d0 = (d0 + d) & 0xffffffff
+        blk += 64
+    }
+
+    write_le32_hex(a0)
+    write_le32_hex(b0)
+    write_le32_hex(c0)
+    write_le32_hex(d0)
+    sys_write_str(1, "  ")
+    if has_file == 1 { sys_write_argv(1, argv, 1) } else { sys_write_str(1, "-") }
+    sys_write_byte(10)
+    sys_munmap(arena, arena_sz)
+    0
+}

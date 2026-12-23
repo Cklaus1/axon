@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Axon Capture — Screenshot, GPU-0 Recorder &amp; Local OCR/VLM</title>
+<style>
+  :root { --bg:#0b1020; --card:#131b31; --fg:#e8eefc; --muted:#8fa3c8; --accent:#38bdf8; --ok:#34d399; --border:#233154; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:ui-sans-serif,system-ui,sans-serif; background:var(--bg); color:var(--fg); padding:16px; }
+  .panel { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:16px; max-width:760px; margin:0 auto; }
+  .row { display:flex; gap:10px; flex-wrap:wrap; margin-top:12px; }
+  button { font:inherit; color:var(--fg); background:#162340; border:1px solid var(--border); border-radius:8px; padding:9px 14px; cursor:pointer; }
+  button.primary { background:var(--accent); color:#04111d; font-weight:700; border:none; }
+  .pill { font-size:12px; padding:4px 10px; border-radius:999px; background:#1c294a; color:var(--ok); }
+  .muted { color:var(--muted); font-size:13px; margin-top:10px; }
+</style>
+</head>
+<body>
+<div class="panel" title="Provenance: axon.capture v0.1.0 | GPU-0 VA-API Only | Password-Manager Auto-Redaction">
+  <div class="row" style="justify-content:space-between;align-items:center;margin-top:0;">
+    <strong>Axon Capture</strong>
+    <span class="pill">Auto-Redact: axon.vault / 1password / bitwarden / keepassxc</span>
+  </div>
+  <div class="row">
+    <button class="primary" id="regionBtn">Capture Region (PNG)</button>
+    <button id="recBtn">Record Screen (GPU-0 VA-API H.264)</button>
+    <button id="ocrBtn">Local OCR + Ask VLM</button>
+  </div>
+  <div class="muted" id="status">Ready. Hardware encoding pinned strictly to GPU-0 / CPU; sensitive password-manager windows are masked automatically before pixel capture.</div>
+</div>
+<script>
+const REDACT_WINDOWS = ["axon.vault", "1password", "bitwarden", "keepassxc"];
+document.getElementById("regionBtn").onclick = () => {
+  document.getElementById("status").textContent = "Dispatched intent axon.capture.region (redaction guard active for: " + REDACT_WINDOWS.join(", ") + ").";
+};
+document.getElementById("recBtn").onclick = () => {
+  document.getElementById("status").textContent = "Dispatched intent axon.capture.record_gpu0 (PipeWire ScreenCast -> VA-API GPU-0, 60 fps).";
+};
+document.getElementById("ocrBtn").onclick = () => {
+  document.getElementById("status").textContent = "Dispatched intent axon.capture.ocr_vlm (strictly local inference, TaintClass tracked).";
+};
+</script>
+</body>
+</html>

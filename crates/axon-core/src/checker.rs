@@ -654,6 +654,12 @@ pub struct CheckCtx {
     /// Cached once per `check_program` call so `sealed_at` never locks the
     /// global `SEALED_DIRS` mutex per function.
     sealed_dirs: Vec<std::path::PathBuf>,
+    /// Wave A4: transitive IO witness per user function (fn_name -> witness chain)
+    /// for `@[total]` / `@[verified]` call-graph enforcement.
+    rattle_fn_io_callee: HashMap<String, String>,
+    /// Wave A4: transitive panic witness per user function (fn_name -> witness chain)
+    /// for `@[total]` / `@[never_panics]` call-graph enforcement.
+    rattle_fn_panic_callee: HashMap<String, String>,
 }
 
 impl CheckCtx {
@@ -712,6 +718,8 @@ impl CheckCtx {
             taint_returning_params: HashMap::new(),
             sensitive_locals: HashMap::new(),
             sealed_dirs: Vec::new(),
+            rattle_fn_io_callee: HashMap::new(),
+            rattle_fn_panic_callee: HashMap::new(),
         }
     }
 
@@ -980,6 +988,10 @@ impl CheckCtx {
                 }
             }
         }
+
+        // Wave A4: Build module-level user-fn call graph and compute transitive
+        // fixed-point IO/panic reachability for @[total]/@[never_panics]/@[verified].
+        self.build_rattle_transitive_effects(program);
 
         // Phase 5 §2: collect @[pure] fn names, then enforce purity (P01/P02/P04).
         // A @[pure] fn may only call other @[pure] fns + the pure-builtin
@@ -1854,6 +1866,10 @@ impl CheckCtx {
                 self.check_sealed_predicate(&v.predicate, &PathRef::root(&root), f.span);
             }
         }
+
+        // Wave R3B (Rattle-inspired): enforce `@[total]`, `@[never_panics]`,
+        // `@[verified]`/`@[unconfined]`/`@[checked]` and reject vacuous `ensures { true }`.
+        self.check_rattle_surface_contracts(f);
 
         // R5 goal sugar: validate `#[goal(...)]` attributes on the function.
         if let Some(goal_attr) = f.attrs.iter().find(|a| a.name == "goal") {
@@ -9779,6 +9795,311 @@ fn checker_ln_gamma(x: f64) -> f64 {
     0.5 * (2.0 * std::f64::consts::PI).ln() + (x + 0.5) * t.ln() - t + a.ln()
 }
 
+// ── Wave R3B: Rattle-inspired surface totality, panic-freedom & dialect checks ──
+
+const RATTLE_IO_BUILTINS: &[&str] = &[
+    "println",
+    "print",
+    "eprintln",
+    "read_file",
+    "write_file",
+    "append_file",
+    "delete_file",
+    "http_get",
+    "http_post",
+    "shell",
+    "os_axond_rpc",
+    "exec",
+    "env_get",
+    "exit",
+];
+
+const RATTLE_PANIC_BUILTINS: &[&str] = &["panic", "assert", "unwrap", "expect"];
+
+fn collect_called_names(expr: &Expr, out: &mut Vec<String>) {
+    match expr {
+        Expr::Call { callee, args, .. } => {
+            if let Expr::Ident(name) = callee.as_ref() {
+                out.push(name.clone());
+            } else {
+                collect_called_names(callee, out);
+            }
+            for a in args {
+                collect_called_names(a, out);
+            }
+        }
+        Expr::MethodCall {
+            receiver,
+            method,
+            args,
+        } => {
+            out.push(method.clone());
+            collect_called_names(receiver, out);
+            for a in args {
+                collect_called_names(a, out);
+            }
+        }
+        Expr::Block(stmts) => {
+            for s in stmts {
+                collect_called_names(&s.expr, out);
+            }
+        }
+        Expr::Let { value, .. } | Expr::Own { value, .. } | Expr::RefBind { value, .. } => {
+            collect_called_names(value, out);
+        }
+        Expr::Return(Some(e)) | Expr::Ok(e) | Expr::Err(e) | Expr::Some(e) | Expr::Question(e) => {
+            collect_called_names(e, out);
+        }
+        Expr::If { cond, then, else_ } => {
+            collect_called_names(cond, out);
+            collect_called_names(then, out);
+            if let Some(eb) = else_ {
+                collect_called_names(eb, out);
+            }
+        }
+        Expr::While { cond, body } => {
+            collect_called_names(cond, out);
+            for s in body {
+                collect_called_names(&s.expr, out);
+            }
+        }
+        Expr::WhileLet { expr, body, .. } => {
+            collect_called_names(expr, out);
+            for s in body {
+                collect_called_names(&s.expr, out);
+            }
+        }
+        Expr::For {
+            start, end, body, ..
+        } => {
+            collect_called_names(start, out);
+            collect_called_names(end, out);
+            for s in body {
+                collect_called_names(&s.expr, out);
+            }
+        }
+        Expr::Lambda { body, .. } | Expr::WithHandler { body, .. } => {
+            collect_called_names(body, out);
+        }
+        Expr::Assign { value, .. } => collect_called_names(value, out),
+        Expr::AssignTo { place, value } => {
+            collect_called_names(place, out);
+            collect_called_names(value, out);
+        }
+        Expr::Spawn(e) | Expr::Comptime(e) => collect_called_names(e, out),
+        Expr::BinOp { left, right, .. } => {
+            collect_called_names(left, out);
+            collect_called_names(right, out);
+        }
+        Expr::UnaryOp { operand, .. } => collect_called_names(operand, out),
+        Expr::FieldAccess { receiver, .. } => collect_called_names(receiver, out),
+        Expr::Index { receiver, index } => {
+            collect_called_names(receiver, out);
+            collect_called_names(index, out);
+        }
+        Expr::StructLit { fields, .. } => {
+            for (_, v) in fields {
+                collect_called_names(v, out);
+            }
+        }
+        Expr::Array(items) | Expr::Tuple(items) => {
+            for it in items {
+                collect_called_names(it, out);
+            }
+        }
+        Expr::Match { subject, arms } => {
+            collect_called_names(subject, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_called_names(g, out);
+                }
+                collect_called_names(&arm.body, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+impl CheckCtx {
+    fn build_rattle_transitive_effects(&mut self, program: &Program) {
+        self.rattle_fn_io_callee.clear();
+        self.rattle_fn_panic_callee.clear();
+        let mut edges: HashMap<String, Vec<String>> = HashMap::new();
+        for item in &program.items {
+            if let Item::FnDef(f) = item {
+                let mut direct = Vec::new();
+                collect_called_names(&f.body, &mut direct);
+                for callee in &direct {
+                    if RATTLE_IO_BUILTINS.contains(&callee.as_str()) {
+                        self.rattle_fn_io_callee
+                            .entry(f.name.clone())
+                            .or_insert_with(|| callee.clone());
+                    }
+                    if RATTLE_PANIC_BUILTINS.contains(&callee.as_str()) {
+                        self.rattle_fn_panic_callee
+                            .entry(f.name.clone())
+                            .or_insert_with(|| callee.clone());
+                    }
+                }
+                edges.insert(f.name.clone(), direct);
+            }
+        }
+        // Bounded fixed-point closure over user-fn call edges (terminates in <= |V| rounds).
+        loop {
+            let mut changed = false;
+            for (fname, callees) in &edges {
+                if !self.rattle_fn_io_callee.contains_key(fname) {
+                    if let Some((callee, wit)) = callees.iter().find_map(|c| {
+                        self.rattle_fn_io_callee
+                            .get(c)
+                            .map(|w| (c.clone(), w.clone()))
+                    }) {
+                        self.rattle_fn_io_callee
+                            .insert(fname.clone(), format!("{callee} -> {wit}"));
+                        changed = true;
+                    }
+                }
+                if !self.rattle_fn_panic_callee.contains_key(fname) {
+                    if let Some((callee, wit)) = callees.iter().find_map(|c| {
+                        self.rattle_fn_panic_callee
+                            .get(c)
+                            .map(|w| (c.clone(), w.clone()))
+                    }) {
+                        self.rattle_fn_panic_callee
+                            .insert(fname.clone(), format!("{callee} -> {wit}"));
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    fn check_rattle_surface_contracts(&mut self, f: &FnDef) {
+        let has_total = f.attrs.iter().any(|a| a.name == "total");
+        let has_never_panics = f.attrs.iter().any(|a| a.name == "never_panics");
+        let has_unconfined = f.attrs.iter().any(|a| a.name == "unconfined");
+        let has_verified = f.attrs.iter().any(|a| a.name == "verified");
+
+        if !(has_total || has_never_panics || has_verified || !f.ensures.is_empty()) {
+            return;
+        }
+
+        let mut called = Vec::new();
+        collect_called_names(&f.body, &mut called);
+
+        if has_total && has_unconfined {
+            self.errors.push(
+                CheckError::new(
+                    crate::error::E1620,
+                    format!(
+                        "`{}` cannot be both `@[total]` and `@[unconfined]` (ambient IO may block or exit)",
+                        f.name
+                    ),
+                )
+                .with_span(f.span),
+            );
+        }
+
+        if has_total {
+            for callee in &called {
+                let witness = if RATTLE_IO_BUILTINS.contains(&callee.as_str())
+                    || RATTLE_PANIC_BUILTINS.contains(&callee.as_str())
+                {
+                    Some(callee.clone())
+                } else if let Some(w) = self.rattle_fn_io_callee.get(callee) {
+                    Some(format!("{callee} -> {w}"))
+                } else if let Some(w) = self.rattle_fn_panic_callee.get(callee) {
+                    Some(format!("{callee} -> {w}"))
+                } else {
+                    None
+                };
+                if let Some(wit) = witness {
+                    self.errors.push(
+                        CheckError::new(
+                            crate::error::E1620,
+                            format!(
+                                "`@[total]` fn `{}` cannot call IO or panicking primitive `{wit}`",
+                                f.name
+                            ),
+                        )
+                        .with_span(f.span),
+                    );
+                    break;
+                }
+            }
+        }
+
+        if has_never_panics {
+            for callee in &called {
+                let witness = if RATTLE_PANIC_BUILTINS.contains(&callee.as_str()) {
+                    Some(callee.clone())
+                } else if let Some(w) = self.rattle_fn_panic_callee.get(callee) {
+                    Some(format!("{callee} -> {w}"))
+                } else {
+                    None
+                };
+                if let Some(wit) = witness {
+                    self.errors.push(
+                        CheckError::new(
+                            crate::error::E1621,
+                            format!(
+                                "`@[never_panics]` fn `{}` cannot call panicking primitive `{wit}`",
+                                f.name
+                            ),
+                        )
+                        .with_span(f.span),
+                    );
+                    break;
+                }
+            }
+        }
+
+        if has_verified && !has_unconfined {
+            for callee in &called {
+                let witness = if RATTLE_IO_BUILTINS.contains(&callee.as_str()) {
+                    Some(callee.clone())
+                } else if let Some(w) = self.rattle_fn_io_callee.get(callee) {
+                    Some(format!("{callee} -> {w}"))
+                } else {
+                    None
+                };
+                if let Some(wit) = witness {
+                    self.errors.push(
+                        CheckError::new(
+                            crate::error::E1622,
+                            format!(
+                                "`@[verified]` fn `{}` performs ambient IO `{wit}` without `@[unconfined]`",
+                                f.name
+                            ),
+                        )
+                        .with_span(f.span),
+                    );
+                    break;
+                }
+            }
+        }
+
+        // Anti-vacuity check: reject trivial `ensures { true }` under `@[verified]` (or any ensures)
+        for ens in &f.ensures {
+            if matches!(ens.expr.as_ref(), Expr::Literal(crate::ast::Literal::Bool(true))) {
+                self.errors.push(
+                    CheckError::new(
+                        crate::error::E1622,
+                        format!(
+                            "vacuous `ensures {{ true }}` contract in `{}` provides zero guarantee",
+                            f.name
+                        ),
+                    )
+                    .with_span(ens.span),
+                );
+            }
+        }
+    }
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -9813,6 +10134,8 @@ mod tests {
             contained: None,
             verify: None,
             effect_row: None,
+            requires: vec![],
+            ensures: vec![],
             span: crate::span::Span::dummy(),
         })
     }
@@ -10548,6 +10871,8 @@ mod tests {
             contained: None,
             verify: None,
             effect_row: None,
+            requires: vec![],
+            ensures: vec![],
             span: crate::span::Span::dummy(),
         });
         let program = make_program(vec![fndef]);
@@ -10608,6 +10933,8 @@ mod tests {
             contained: None,
             verify: None,
             effect_row: None,
+            requires: vec![],
+            ensures: vec![],
             span: crate::span::Span::dummy(),
         }
     }
@@ -11280,6 +11607,174 @@ mod tests {
             e0306_errors.is_empty(),
             "enum variant struct literal passed to enum-typed param should not produce E0306, \
              got: {e0306_errors:?}"
+        );
+    }
+
+    #[test]
+    fn test_wave_r3b_rattle_surface_ghost_contracts_total_and_verified() {
+        use crate::interp::run_program_capturing;
+        use crate::lexer::Lexer;
+        use crate::parser::Parser;
+
+        let ok_src = r#"
+type Even = {
+    n: i64,
+    ghost is_even: _.n % 2 == 0,
+}
+
+@[verified]
+@[total]
+fn double_it(x: i64) -> i64
+    requires non_neg { x >= 0 }
+    ensures doubled { result == old(x) * 2 }
+{
+    x + x
+}
+
+@[verified]
+@[never_panics]
+fn mk_even(k: i64) -> Even {
+    Even { n: double_it(k) }
+}
+
+@[checked]
+fn add_checked(a: i64, b: i64) -> i64 { a + b }
+
+@[verified]
+@[unconfined]
+fn main() {
+    let e = mk_even(7)
+    println(to_str(add_checked(e.n, 1)))
+}
+"#;
+        let parse_src = |src: &str| {
+            let tokens: Vec<_> = Lexer::tokenize(src).unwrap().into_iter().map(|s| s.0).collect();
+            Parser::new(tokens).parse_program().unwrap()
+        };
+        let prog = parse_src(ok_src);
+        let td = prog.items.iter().find_map(|i| match i {
+            Item::TypeDef(t) if t.name == "Even" => Some(t),
+            _ => None,
+        }).unwrap();
+        assert_eq!(td.fields.len(), 1);
+        assert!(td.refinement.is_some());
+
+        let mut tc = CheckCtx::new("ok.ax", HashMap::new(), HashMap::new());
+        let errs = tc.check_program(&prog, HashMap::new());
+        let rattle_errs: Vec<_> = errs
+            .iter()
+            .filter(|e| matches!(e.code, "E1620" | "E1621" | "E1622"))
+            .collect();
+        assert!(rattle_errs.is_empty(), "unexpected rattle errors: {rattle_errs:?}");
+
+        let (code, out) = run_program_capturing(&prog);
+        assert_eq!(code, 0, "expected exit 0, out={out}");
+        assert_eq!(out.trim(), "15");
+
+        let bad_req = r#"
+fn double_it(x: i64) -> i64
+    requires non_neg { x >= 0 }
+{ x + x }
+fn main() { println(to_str(double_it(-3))) }
+"#;
+        let p_bad_req = parse_src(bad_req);
+        let (rc_req, _) = run_program_capturing(&p_bad_req);
+        assert_ne!(rc_req, 0, "failing requires must reject at runtime");
+
+        let bad_ghost = r#"
+type Even = { n: i64, ghost is_even: _.n % 2 == 0 }
+fn main() {
+    let e = Even { n: 3 }
+    println(to_str(e.n))
+}
+"#;
+        let p_bad_ghost = parse_src(bad_ghost);
+        let (rc_gh, _) = run_program_capturing(&p_bad_ghost);
+        assert_ne!(rc_gh, 0, "failing ghost invariant must reject at runtime");
+
+        let bad_attrs = r#"
+@[total]
+fn bad_total(x: i64) -> i64 { println("no"); x }
+
+@[never_panics]
+fn bad_np(x: i64) -> i64 { panic("boom"); x }
+
+@[verified]
+fn bad_ver(x: i64) -> i64
+    ensures vac { true }
+{ println("leak"); x }
+"#;
+        let p_bad = parse_src(bad_attrs);
+        let mut tc2 = CheckCtx::new("bad.ax", HashMap::new(), HashMap::new());
+        let errs2 = tc2.check_program(&p_bad, HashMap::new());
+        assert!(errs2.iter().any(|e| e.code == crate::error::E1620));
+        assert!(errs2.iter().any(|e| e.code == crate::error::E1621));
+        assert!(errs2.iter().filter(|e| e.code == crate::error::E1622).count() >= 2);
+    }
+
+    #[test]
+    fn test_wave_a4_transitive_total_never_panics_verified_and_for_loop() {
+        let src = r#"
+fn do_io(n: i64) -> i64 {
+    for i in 0..n {
+        println(to_str(i))
+    }
+    n
+}
+
+fn do_boom(x: i64) -> i64 {
+    let f = |v: i64| {
+        if v < 0 { panic("neg") }
+        v
+    }
+    f(x)
+}
+
+fn pure_helper(x: i64) -> i64 {
+    let mut s = 0
+    for i in 0..x {
+        s = s + i
+    }
+    s
+}
+
+@[total]
+fn bad_transitive_total(x: i64) -> i64 { do_io(x) }
+
+@[never_panics]
+fn bad_transitive_np(x: i64) -> i64 { do_boom(x) }
+
+@[verified]
+fn bad_transitive_ver(x: i64) -> i64 { do_io(x) }
+
+@[verified]
+@[total]
+@[never_panics]
+fn good_transitive(x: i64) -> i64 { pure_helper(x) }
+"#;
+        let tokens: Vec<_> = crate::lexer::Lexer::tokenize(src)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.0)
+            .collect();
+        let prog = crate::parser::Parser::new(tokens).parse_program().unwrap();
+        let mut tc = CheckCtx::new("transitive.ax", HashMap::new(), HashMap::new());
+        let errs = tc.check_program(&prog, HashMap::new());
+        assert!(
+            errs.iter().any(|e| e.code == crate::error::E1620 && e.message.contains("bad_transitive_total")),
+            "expected transitive E1620 on bad_transitive_total: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.code == crate::error::E1621 && e.message.contains("bad_transitive_np")),
+            "expected transitive E1621 on bad_transitive_np: {errs:?}"
+        );
+        assert!(
+            errs.iter().any(|e| e.code == crate::error::E1622 && e.message.contains("bad_transitive_ver")),
+            "expected transitive E1622 on bad_transitive_ver: {errs:?}"
+        );
+        assert!(
+            !errs.iter().any(|e| matches!(e.code, "E1620" | "E1621" | "E1622") && e.message.contains("good_transitive")),
+            "good_transitive must have zero E1620/E1621/E1622 errors: {errs:?}"
         );
     }
 }

@@ -170,6 +170,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "axon-compiler"
+version = "0.1.0"
+
+[[package]]
 name = "axon-core"
 version = "0.1.0"
 dependencies = [
@@ -448,6 +452,38 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "axon-proof-db"
+version = "0.1.0"
+dependencies = [
+ "axon-proof-kernel",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "axon-proof-engine"
+version = "0.1.0"
+dependencies = [
+ "axon-metal",
+ "axon-polyglot",
+ "axon-proof-db",
+ "axon-proof-kernel",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "axon-proof-kernel"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

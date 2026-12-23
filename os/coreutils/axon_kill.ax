@@ -1,0 +1,39 @@
+// os/coreutils/axon_kill.ax — Zero-glibc verified Axon OS `kill` (`kill [-SIG] <pid...>`).
+@[verified]
+@[never_panics]
+fn parse_pos(argv: i64, idx: i64, start: i64) -> i64 {
+    let mut v = 0
+    let mut k = start
+    while k < start + 16 {
+        let ch = sys_argv_byte(argv, idx, k)
+        if ch < 48 || ch > 57 { break }
+        v = v * 10 + (ch - 48)
+        k += 1
+    }
+    v
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 2 {
+        sys_write_str(2, "usage: axon-kill [-SIG] <pid...>\n")
+        return 1
+    }
+    let mut sig = 15
+    let mut idx = 1
+    if sys_argv_byte(argv, 1, 0) == 45 {
+        sig = parse_pos(argv, 1, 1)
+        idx = 2
+    }
+    if idx >= argc { return 1 }
+    let mut rc = 0
+    while idx < argc {
+        let pid = parse_pos(argv, idx, 0)
+        if pid <= 0 || sys_kill(pid, sig) < 0 {
+            rc = 1
+        }
+        idx += 1
+    }
+    rc
+}

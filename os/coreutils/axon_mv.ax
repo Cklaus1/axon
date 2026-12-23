@@ -1,0 +1,16 @@
+// os/coreutils/axon_mv.ax — Zero-glibc verified Axon OS atomic `mv` (SYS_renameat2).
+// Usage: axon-mv <src> <dst>
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 3 {
+        sys_write_str(2, "usage: axon-mv <src> <dst>\n")
+        return 2
+    }
+    if sys_rename_argv(argv, 1, 2) < 0 {
+        sys_write_str(2, "mv: rename failed\n")
+        return 1
+    }
+    0
+}

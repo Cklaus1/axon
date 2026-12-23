@@ -46,6 +46,15 @@ _THIS_DIR = Path(__file__).resolve().parent
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+from omni_browser_cdp import (  # type: ignore[import-not-found]
+    MultiTabResearchSidecar,
+    SiteAgentFirewall,
+    WebMacroEngine,
+    resolve_omni_pod_uri,
+    scan_clipboard_before_paste,
+)
+from omni_browser_core import BrowserCore  # type: ignore[import-not-found]
+from omni_pim_sync import PimSyncEngine  # type: ignore[import-not-found]
 from omnisurface_node_agent import (  # type: ignore[import-not-found]
     ALLOWED_CAPABILITIES,
     NodePolicyError,
@@ -54,6 +63,16 @@ from omnisurface_node_agent import (  # type: ignore[import-not-found]
     assert_safe_text,
     create_node_http_server,
     probe_sys_metrics,
+)
+from omnisurface_remote_switch import (  # type: ignore[import-not-found]
+    OmniSurfaceRemoteSwitch,
+    RemoteSwitchPolicyError,
+    clipboard_prepare_sync,
+    route_surface_stream,
+)
+from omnisurface_axond_bridge import (  # type: ignore[import-not-found]
+    AxondBridgePolicyError,
+    OmniSurfaceAxondBridge,
 )
 
 SCHEMA = "axon.omniworld.omnisurface_fleet_hub/1"
@@ -136,6 +155,13 @@ class OmniSurfaceFleetHub:
         self._lock = threading.RLock()
         self.local_host = socket.gethostname()
         self.local_engine = OmniSurfaceNodeEngine()
+        self.remote_switch = OmniSurfaceRemoteSwitch(state_dir=self.state_dir / "remote_switch")
+        self.axond_bridge = OmniSurfaceAxondBridge()
+        self.pim_sync = PimSyncEngine(self.state_dir / "pim_sync.sqlite")
+        self.browser_core = BrowserCore(str(self.state_dir / "omni_browser.sqlite"))
+        self.browser_fw = SiteAgentFirewall()
+        self.browser_sidecar = MultiTabResearchSidecar()
+        self.browser_macros = WebMacroEngine()
         self._data: dict[str, Any] = self._load()
 
     def _load(self) -> dict[str, Any]:
@@ -180,6 +206,383 @@ class OmniSurfaceFleetHub:
         """Return a defensive copy of the persisted Focus/Do-Not-Disturb state."""
         with self._lock:
             return copy.deepcopy(self._data.get("focus") or _default_focus_state())
+
+    # ─── Wave O3: RustDesk-Style Remote Switcher & Native axond Bridge ───
+    def handle_remote_action(self, action: str, body: dict[str, Any]) -> dict[str, Any]:
+        act = str(action or "status").strip().lower()
+        sw = self.remote_switch
+        if act == "status":
+            return sw.status_snapshot()
+        if act == "switch_peer":
+            return sw.switch_peer(str(body.get("peer_id") or "local"))
+        if act == "register_peer":
+            return sw.register_peer(
+                str(body.get("peer_id") or ""),
+                label=str(body.get("label") or ""),
+                kind=str(body.get("kind") or "tailscale_peer"),
+            )
+        if act == "configure_session":
+            return sw.configure_session(
+                peer_id=str(body["peer_id"]) if body.get("peer_id") else None,
+                monitor=str(body["monitor"]) if body.get("monitor") else None,
+                view_only=bool(body["view_only"]) if "view_only" in body else None,
+                privacy_curtain=bool(body["privacy_curtain"]) if "privacy_curtain" in body else None,
+                stream_mode=str(body["stream_mode"]) if body.get("stream_mode") else None,
+            )
+        if act == "handoff_mode":
+            return sw.set_handoff_context(
+                str(body.get("context") or "local_desk"),
+                peer_id=str(body["peer_id"]) if body.get("peer_id") else None,
+            )
+        if act == "route_stream":
+            return route_surface_stream(
+                str(body.get("surface_kind") or "terminal"),
+                str(body.get("stream_mode") or sw.status_snapshot().get("stream_mode", "auto_hybrid")),
+            )
+        if act == "chunk_init":
+            return sw.chunk_init(
+                str(body.get("peer_id") or "local"),
+                str(body.get("rel_path") or "upload.bin"),
+                int(body.get("total_bytes") or 0),
+                str(body.get("expected_sha256") or ""),
+                int(body.get("chunk_size") or 65536),
+            )
+        if act == "chunk_put":
+            return sw.chunk_put(
+                str(body.get("transfer_id") or ""),
+                int(body.get("chunk_index") or 0),
+                str(body.get("data_b64") or ""),
+            )
+        if act == "chunk_commit":
+            return sw.chunk_commit(str(body.get("transfer_id") or ""), dry_run=bool(body.get("dry_run", False)))
+        if act == "chunk_rollback":
+            return sw.rollback_transfer(str(body.get("rollback_token") or ""))
+        if act == "clipboard_prepare":
+            return clipboard_prepare_sync(
+                str(body.get("content") or ""),
+                mime_type=str(body.get("mime_type") or "text/plain;charset=utf-8"),
+                explicit_sensitive=bool(body.get("sensitive", False)),
+            )
+        if act == "pair_challenge":
+            return sw.create_pairing_challenge(
+                str(body.get("peer_id") or ""),
+                tailscale_user=str(body.get("tailscale_user") or "local-owner"),
+            )
+        if act == "pair_verify":
+            return sw.verify_pairing_response(
+                str(body.get("challenge_id") or ""),
+                str(body.get("signature_hex") or ""),
+                attended_approved=bool(body.get("attended_approved", True)),
+            )
+        if act == "cursor_move":
+            return sw.move_cursor(
+                str(body.get("owner") or "human"),
+                int(body.get("x") or 0),
+                int(body.get("y") or 0),
+                peer_id=str(body["peer_id"]) if body.get("peer_id") else None,
+                is_input_event=bool(body.get("is_input_event", False)),
+            )
+        if act == "cursor_release_takeover":
+            return sw.release_human_takeover()
+        if act == "teleport_pin":
+            return sw.teleport_pin(
+                str(body.get("peer_id") or "local"),
+                str(body.get("window_id") or "w1"),
+                str(body.get("title") or "Window"),
+                surface_kind=str(body.get("surface_kind") or "terminal"),
+                bounds=body.get("bounds") if isinstance(body.get("bounds"), list) else None,
+            )
+        if act == "teleport_unpin":
+            return sw.teleport_unpin(str(body.get("pin_id") or ""))
+        if act == "timeline":
+            return {"ok": True, "timeline": sw.timeline(limit=int(body.get("limit") or 50))}
+        raise ValueError(f"Unsupported remote action {act!r}")
+
+    def axond_status_snapshot(self) -> dict[str, Any]:
+        br = self.axond_bridge
+        return {
+            "ok": True,
+            "live_axond": br.is_live_connected(),
+            "hud": br.hud().get("result", {}),
+            "rooms": br.rooms_list().get("result", {}),
+            "morning_diffs": br.morning_diffs().get("result", {}),
+        }
+
+    def pim_status_snapshot(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "summary": self.pim_sync.status_summary(),
+            "providers": self.pim_sync.list_providers(),
+            "accounts": self.pim_sync.list_accounts(),
+            "outbox": self.pim_sync.list_outbox(),
+            "conflicts": self.pim_sync.list_conflicts("open"),
+        }
+
+    def handle_pim_action(self, action: str, body: dict[str, Any]) -> dict[str, Any]:
+        act = str(action or "status").strip().lower()
+        if act == "status":
+            return self.pim_status_snapshot()
+        if act == "providers":
+            return {"ok": True, "providers": self.pim_sync.list_providers()}
+        if act == "accounts":
+            return {"ok": True, "accounts": self.pim_sync.list_accounts()}
+        if act == "register_account":
+            return self.pim_sync.register_account(
+                account_id=str(body.get("account_id") or "acct"),
+                provider=str(body.get("provider") or "local_maildir"),
+                label=str(body.get("label") or ""),
+                email_address=str(body.get("email_address") or body.get("email") or ""),
+                endpoints=body.get("endpoints") if isinstance(body.get("endpoints"), dict) else None,
+                vault_handle=str(body.get("vault_handle") or ""),
+                read_only=bool(body.get("read_only", False)),
+            )
+        if act == "pull_sync":
+            return self.pim_sync.pull_sync(str(body.get("account_id") or ""))
+        if act == "items":
+            return {
+                "ok": True,
+                "items": self.pim_sync.list_items(
+                    account_id=str(body.get("account_id") or "") or None,
+                    resource=str(body.get("resource") or "") or None,
+                ),
+            }
+        if act == "enqueue_write":
+            return self.pim_sync.enqueue_write(
+                account_id=str(body.get("account_id") or ""),
+                action=str(body.get("write_action") or body.get("op") or "send_email"),
+                resource=str(body.get("resource") or "mail"),
+                payload=body.get("payload") if isinstance(body.get("payload"), dict) else {},
+                remote_id=str(body.get("remote_id") or ""),
+                base_etag=str(body.get("base_etag") or ""),
+                idempotency_key=str(body.get("idempotency_key") or "") or None,
+            )
+        if act == "outbox":
+            return {
+                "ok": True,
+                "outbox": self.pim_sync.list_outbox(
+                    account_id=str(body.get("account_id") or "") or None,
+                ),
+            }
+        if act == "flush_outbox":
+            return self.pim_sync.flush_outbox(
+                account_id=str(body.get("account_id") or ""),
+                confirm_token=str(body.get("confirm_token") or "") or None,
+                caller_taint=str(body.get("caller_taint") or "TRUSTED"),
+            )
+        if act == "conflicts":
+            return {
+                "ok": True,
+                "conflicts": self.pim_sync.list_conflicts(
+                    status=str(body.get("status") or "open"),
+                ),
+            }
+        if act == "resolve_conflict":
+            return self.pim_sync.resolve_conflict(
+                conflict_id=str(body.get("conflict_id") or ""),
+                strategy=str(body.get("strategy") or body.get("resolution") or "keep_local"),
+                merged_payload=body.get("merged_payload") if isinstance(body.get("merged_payload"), dict) else None,
+            )
+        raise ValueError(f"Unsupported PIM action {act!r}")
+
+    def browser_status_snapshot(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "spaces": self.browser_core.spaces(),
+            "tabs": self.browser_core.list_tabs(),
+            "split_view": getattr(self.browser_core, "split_view", None),
+            "site_permissions": dict(self.browser_fw.permissions),
+            "watchers": list(self.browser_macros.watchers),
+            "adblock_rules": len(self.browser_core.adblock.cookie_banner_rules()),
+        }
+
+    def handle_browser_action(self, action: str, body: dict[str, Any]) -> dict[str, Any]:
+        act = str(action or "status").strip().lower()
+        if act == "status":
+            return self.browser_status_snapshot()
+        if act == "open_tab":
+            space_id = str(body.get("space_id") or "work")
+            url = str(body.get("url") or "https://example.com")
+            title = str(body.get("title") or url)
+            parent_id = body.get("parent_tab_id")
+            mode = str(body.get("mode") or "auto")
+            tab = self.browser_core.open_tab(space_id, url, title, parent_tab_id=parent_id, mode=mode)
+            return {"ok": True, "tab": tab}
+        if act == "close_tab":
+            self.browser_core.close_tab(str(body.get("tab_id") or ""))
+            return {"ok": True}
+        if act == "list_tabs":
+            sid = str(body.get("space_id") or "") or None
+            return {"ok": True, "tabs": self.browser_core.list_tabs(sid)}
+        if act == "set_split_view":
+            sv = self.browser_core.set_split_view(
+                str(body.get("left_tab_id") or ""),
+                str(body.get("right_tab_id") or ""),
+            )
+            return {"ok": True, "split_view": sv}
+        if act == "command_palette":
+            hits = self.browser_core.command_palette_search(str(body.get("query") or ""))
+            return {"ok": True, "results": hits}
+        if act == "choose_mode":
+            mode = self.browser_core.choose_render_mode(
+                str(body.get("url") or ""),
+                content_type=str(body.get("content_type") or "text/html"),
+                user_override=str(body.get("user_override") or "auto"),
+            )
+            return {"ok": True, "mode": mode}
+        if act == "adblock_check":
+            raw_url = str(body.get("url") or "")
+            return {
+                "ok": True,
+                "blocked": self.browser_core.adblock.is_blocked(raw_url),
+                "clean_url": self.browser_core.adblock.strip_tracking_params(raw_url),
+            }
+        if act == "set_site_permission":
+            origin = str(body.get("origin") or "")
+            level = str(body.get("level") or "read_only")
+            self.browser_fw.set_permission(origin, level)
+            return {"ok": True, "origin": origin, "level": level}
+        if act == "authorize_action":
+            return self.browser_fw.authorize_agent_action(
+                str(body.get("origin") or ""),
+                str(body.get("agent_action") or "read"),
+                str(body.get("target_desc") or ""),
+                grant=body.get("grant") if isinstance(body.get("grant"), dict) else None,
+            )
+        if act == "compare_tabs":
+            tabs = body.get("tabs") if isinstance(body.get("tabs"), list) else []
+            fields = body.get("fields") if isinstance(body.get("fields"), list) else ["price"]
+            comp = self.browser_sidecar.compare_tabs(tabs, fields)
+            return {"ok": True, "comparison": comp, "csv": self.browser_sidecar.export_csv(comp)}
+        if act == "record_macro_step":
+            step = self.browser_macros.record_step(
+                str(body.get("macro_name") or "default"),
+                str(body.get("kind") or "read"),
+                str(body.get("selector") or "body"),
+                str(body.get("value") or ""),
+            )
+            return {"ok": True, "step": step}
+        if act == "schedule_watcher":
+            w = self.browser_macros.schedule_watcher(
+                str(body.get("macro_name") or "default"),
+                str(body.get("cron_expr") or "0 8 * * 1"),
+                output_target=str(body.get("output_target") or "axon.notes"),
+            )
+            return {"ok": True, "watcher": w}
+        if act == "send_tab":
+            handoff = self.browser_core.send_tab_to_peer(
+                str(body.get("tab_id") or ""),
+                str(body.get("target_peer") or "zfold7"),
+            )
+            return {"ok": True, "handoff": handoff}
+        if act == "list_identities":
+            return {"ok": True, "identities": self.browser_core.list_identity_presets()}
+        if act == "set_identity":
+            scope = str(body.get("scope_key") or body.get("space_id") or "global")
+            preset = self.browser_core.set_identity_profile(scope, str(body.get("preset") or "axon_native"))
+            return {"ok": True, "scope_key": scope, "identity": preset}
+        if act == "get_identity":
+            ident = self.browser_core.get_identity_for_origin(str(body.get("origin") or ""), str(body.get("space_id") or "work"))
+            return {"ok": True, "identity": ident}
+        if act == "set_adblock_mode":
+            scope = str(body.get("scope_key") or body.get("space_id") or "global")
+            mode = self.browser_core.set_adblock_mode(scope, str(body.get("mode") or "auto"))
+            return {"ok": True, "scope_key": scope, "mode": mode}
+        if act == "get_adblock_mode":
+            return {"ok": True, "mode": self.browser_core.get_adblock_mode_for_origin(str(body.get("url") or body.get("origin") or ""), str(body.get("space_id") or "work"))}
+        if act == "handle_adblock_wall":
+            res = self.browser_core.handle_adblock_wall_for_origin(
+                str(body.get("url") or body.get("origin") or ""),
+                f"{body.get('text') or ''}\n{body.get('html') or ''}",
+                str(body.get("space_id") or "work"),
+            )
+            return {"ok": True, **res}
+        if act == "hibernate_tab":
+            return {"ok": True, **self.browser_core.hibernate_tab(int(body.get("tab_id") or 0), str(body.get("raw_html") or ""))}
+        if act == "wake_tab":
+            return {"ok": True, **self.browser_core.wake_tab(int(body.get("tab_id") or 0))}
+        if act == "reopen_closed_tab":
+            tid = self.browser_core.reopen_last_closed_tab()
+            return {"ok": True, "tab_id": tid}
+        if act == "search_history":
+            return {"ok": True, "results": self.browser_core.search_history(str(body.get("query") or ""))}
+        if act == "create_burner_space":
+            sid = self.browser_core.create_burner_space(str(body.get("name") or "Burner"))
+            return {"ok": True, "space_id": sid}
+        if act == "destroy_burner_space":
+            ok = self.browser_core.destroy_burner_space(str(body.get("space_id") or ""))
+            return {"ok": True, "destroyed": bool(ok)}
+        if act == "set_zoom":
+            pct = self.browser_core.set_zoom(str(body.get("origin") or ""), int(body.get("pct") or 100))
+            return {"ok": True, "zoom_pct": pct}
+        if act == "check_https_only":
+            return {"ok": True, **self.browser_core.check_https_only(str(body.get("url") or ""))}
+        if act == "scan_clipboard_paste":
+            res = scan_clipboard_before_paste(str(body.get("text") or ""), str(body.get("target_origin") or ""))
+            return {"ok": True, **res}
+        if act == "resolve_pod":
+            return {"ok": True, **resolve_omni_pod_uri(str(body.get("uri") or "omni://pod"))}
+        raise ValueError(f"Unsupported browser action {act!r}")
+
+    def handle_axond_action(self, action: str, body: dict[str, Any]) -> dict[str, Any]:
+        act = str(action or "status").strip().lower()
+        br = self.axond_bridge
+        if act == "status":
+            return self.axond_status_snapshot()
+        if act == "hud":
+            return br.hud()
+        if act == "room_create":
+            return br.room_create(
+                str(body.get("name") or "agent_room"),
+                workspace_id=int(body.get("workspace_id") or 2),
+                isolation=str(body.get("isolation") or "landlock"),
+            )
+        if act == "room_list":
+            return br.rooms_list()
+        if act == "room_destroy":
+            return br.room_destroy(str(body.get("room_id") or ""))
+        if act == "kvm_run":
+            return br.kvm_run(str(body.get("cmd") or "echo ok"))
+        if act == "rsi_inbox_push":
+            return br.rsi_inbox_push(
+                kind=str(body.get("kind") or "slow_launch"),
+                source_app=str(body.get("source_app") or "omnisurface"),
+                summary=str(body.get("summary") or "desktop optimization"),
+                label=str(body.get("label") or "omni_opt"),
+                abba_speedup_x=float(body.get("abba_speedup_x") or 1.25),
+                min_speedup_x=float(body.get("min_speedup_x") or 1.05),
+            )
+        if act == "rsi_idle_tick":
+            return br.rsi_idle_tick(
+                screen_locked=bool(body.get("screen_locked", True)),
+                power_safe=bool(body.get("power_safe", True)),
+            )
+        if act == "morning_diffs":
+            return br.morning_diffs()
+        if act == "approve_diff":
+            return br.approve_diff(str(body.get("diff_id") or ""))
+        if act == "dismiss_diff":
+            return br.dismiss_diff(str(body.get("diff_id") or ""))
+        if act == "rsi_pause":
+            return br.rsi_pause(True)
+        if act == "rsi_resume":
+            return br.rsi_pause(False)
+        if act == "panic_kill":
+            return br.fleet_panic_kill()
+        if act == "copilot_plan":
+            return br.copilot.plan_cross_machine_workflow(
+                str(body.get("goal") or "inspect peer"),
+                source_peer=str(body.get("source_peer") or "megapc"),
+                sandbox_peer=str(body.get("sandbox_peer") or "local"),
+            )
+        if act == "copilot_authorize":
+            return br.copilot.authorize_action(
+                str(body.get("source_taint") or "untrusted_external"),
+                str(body.get("action_kind") or "inspect"),
+                str(body.get("target_peer") or "megapc"),
+                str(body.get("target_spec") or ""),
+                grant=body.get("grant") if isinstance(body.get("grant"), dict) else None,
+            )
+        raise ValueError(f"Unsupported axond action {act!r}")
 
     # ─── Virtual Desktops ────────────────────────────────────────────────
     def _get_vd(self) -> dict[str, Any]:
@@ -1056,6 +1459,76 @@ def run_self_test() -> dict[str, Any]:
         notif_ok = (n_suppressed is True and n_crit_not is False and clr == [])
         checks["virtual_desktops_and_notifications_ok"] = desk_ok and notif_ok
         if not checks["virtual_desktops_and_notifications_ok"]:
+            wrong_acc += 1
+
+        # Wave O3: RustDesk-style remote switcher + axond bridge integration
+        sw_res = hub.handle_remote_action("switch_peer", {"peer_id": "megapc"})
+        tp_res = hub.handle_remote_action("teleport_pin", {"peer_id": "megapc", "window_id": "w_ide", "title": "IDE", "surface_kind": "graphical_desktop"})
+        rm_res = hub.handle_axond_action("room_create", {"name": "hub_room", "workspace_id": 4})
+        pk_res = hub.handle_axond_action("panic_kill", {})
+        checks["remote_switch_and_axond_bridge_ok"] = (
+            sw_res.get("ok") is True
+            and sw_res.get("active_peer") == "megapc"
+            and tp_res.get("pin", {}).get("transport") == "webrtc_60fps"
+            and rm_res.get("ok") is True
+            and pk_res.get("result", {}).get("kill_latch_tripped") is True
+        )
+        if not checks["remote_switch_and_axond_bridge_ok"]:
+            wrong_acc += 1
+
+        # PIM sync bridge: 10 providers registered + register_account + enqueue_write
+        # Wave S2: PIM Sync Hub bridge via handle_pim_action
+        provs = hub.handle_pim_action("providers", {}).get("providers", [])
+        reg = hub.handle_pim_action(
+            "register_account",
+            {
+                "account_id": "test_acct",
+                "provider": "local_maildir",
+                "label": "Test Maildir",
+                "email_address": "test@local",
+                "endpoints": {"root": str(Path(td) / "pim_test")},
+            },
+        )
+        enq = hub.handle_pim_action(
+            "enqueue_write",
+            {
+                "account_id": "test_acct",
+                "write_action": "send_email",
+                "resource": "mail",
+                "payload": {"to": "a@b.c", "subject": "hi", "body": "ok"},
+            },
+        )
+        fl = hub.handle_pim_action("flush_outbox", {"account_id": "test_acct", "confirm_token": "CONFIRM_HUB_1"})
+        checks["pim_sync_bridge_ok"] = (
+            len(provs) == 10
+            and reg.get("account_id") == "test_acct"
+            and bool(enq.get("outbox_id"))
+            and fl.get("sent") == 1
+        )
+        if not checks["pim_sync_bridge_ok"]:
+            wrong_acc += 1
+
+        # Wave B3: OmniBrowser dual-mode + spaces + adblock + firewall bridge
+        bt = hub.handle_browser_action("open_tab", {"space_id": "work", "url": "https://docs.python.org/3/", "title": "Python Docs"})
+        bm = hub.handle_browser_action("choose_mode", {"url": "https://docs.python.org/3/"})
+        ba = hub.handle_browser_action("adblock_check", {"url": "https://doubleclick.net/ad?utm_source=x"})
+        ident = hub.handle_browser_action("set_identity", {"scope_key": "space:work", "preset": "safari_macos"})
+        admode = hub.handle_browser_action("get_adblock_mode", {"space_id": "space:work", "url": "https://example.com/"})
+        wall_res = hub.handle_browser_action("handle_adblock_wall", {
+            "url": "https://ads.example.com/article",
+            "html": "<div>Please disable your ad blocker to read</div>",
+            "space_id": "work",
+        })
+        checks["omni_browser_bridge_ok"] = (
+            bool(bt.get("ok"))
+            and bm.get("mode") == "semantic_reader"
+            and ba.get("blocked") is True
+            and ident.get("identity") == "safari_macos"
+            and admode.get("mode") == "auto"
+            and wall_res.get("switched") is True
+            and wall_res.get("new_mode") == "fetch_and_hide"
+        )
+        if not checks["omni_browser_bridge_ok"]:
             wrong_acc += 1
 
     return {

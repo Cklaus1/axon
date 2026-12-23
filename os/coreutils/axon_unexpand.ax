@@ -1,0 +1,45 @@
+// os/coreutils/axon_unexpand.ax — Zero-glibc verified Axon OS `unexpand` (leading spaces -> 8-col tabs).
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    let mut at_lead = 1
+    let mut col = 0
+    let mut pending_spaces = 0
+    let mut b = sys_read_byte()
+    while b >= 0 {
+        if b == 10 {
+            while pending_spaces > 0 {
+                sys_write_byte(32)
+                pending_spaces -= 1
+            }
+            sys_write_byte(10)
+            at_lead = 1
+            col = 0
+        } else if at_lead == 1 && b == 32 {
+            col += 1
+            pending_spaces += 1
+            if (col & 7) == 0 {
+                sys_write_byte(9)
+                pending_spaces = 0
+            }
+        } else if at_lead == 1 && b == 9 {
+            pending_spaces = 0
+            col = (col + 8) & (0 - 8)
+            sys_write_byte(9)
+        } else {
+            while pending_spaces > 0 {
+                sys_write_byte(32)
+                pending_spaces -= 1
+            }
+            at_lead = 0
+            sys_write_byte(b)
+            col += 1
+        }
+        b = sys_read_byte()
+    }
+    while pending_spaces > 0 {
+        sys_write_byte(32)
+        pending_spaces -= 1
+    }
+    0
+}

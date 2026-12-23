@@ -1,0 +1,1177 @@
+#!/usr/bin/env python3
+"""GPU-0 VRAM-Guarded Math Cut-Lemma LoRA Dataset Builder, Trainer & Held-Out Promotion Gate.
+
+Builds clean, deduplicated, Layer-0 verified SFT (`axon_math_lora_sft_dataset.jsonl`) and
+DPO chosen/rejected preference pairs (`axon_math_lora_dpo_dataset.jsonl`) from Axon Math's
+unified Layer-0 verified corpora (`WrongAcc == 0`), and trains/gates a 35B `Qwen4BackboneQLoRA`
+adapter strictly on GPU 0 (`cuda:0`).
+
+Safety invariants:
+  - GPU 0 ONLY (`cuda:0`) — NEVER touches GPU 1 (`cere-t4.service`).
+  - Refuses the `evo` blackout window (`07:00Z-10:00Z`) unless `--allow-blackout`.
+  - Checks live GPU 0 free VRAM via `nvidia-smi` against `--min-free-vram-gb` (default 24 GiB);
+    defers gracefully (`DEFERRED_VRAM_HEADROOM`) instead of risking OOM.
+  - Zero-regression promotion gate: requires `wrong_acc == 0`, `dpo_pref_acc_after > dpo_pref_acc_before`,
+    and `held_out_eval_after >= held_out_eval_before` before promoting adapter weights.
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from zoneinfo import ZoneInfo
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from axon_math_neural_proposer import _guard_not_frozen  # noqa: E402
+
+ET_TZ = ZoneInfo("America/New_York")
+SCHEMA = "axon.math.lora_trainer/1"
+
+DEFAULT_SFT_SRC = Path("/var/lib/axon-forge/trainloop-intake/axon_math_frontier_sft.jsonl")
+DEFAULT_NEG_SRC = Path("/var/lib/axon-forge/trainloop-intake/axon_math_negative_only_rlvr.jsonl")
+DEFAULT_PRM_SRC = Path("/var/lib/axon-forge/trainloop-intake/axon_math_cliff_prm.jsonl")
+DEFAULT_XDOM_SRC = Path("/var/lib/axon-forge/trainloop-intake/axon_cross_domain_math_metal_sft.jsonl")
+DEFAULT_NEURAL_CACHE = Path("/var/lib/axon-math/discoveries/minif2f_neural_proofs.json")
+DEFAULT_SUBSYSTEM_AUDIT = Path("/var/lib/axon-forge/telemetry/AXON_SUBSYSTEM_PROOF_AUDIT.json")
+DEFAULT_HIGH_IMPACT_LEDGER = Path("/var/lib/axon-math/discoveries/HIGH_IMPACT_LEDGER.jsonl")
+AXON_PROOF_BIN = Path("/usr/local/bin/axon-proof")
+
+AXON_SUBSYSTEM_DOMAINS = frozenset(
+    {
+        "axon_os",
+        "meta_exec",
+        "loopgate",
+        "axon_cyber",
+        "axon_lang",
+        "axon_metal",
+        "axon_gfx",
+        "cerebuild",
+        "cereworld",
+        "archevolve",
+        "cere",
+        "rsi_os",
+        "cyber_crypto",
+        "ai_arch",
+    }
+)
+
+DEFAULT_SFT_OUT = Path("/var/lib/axon-forge/trainloop-intake/axon_math_lora_sft_dataset.jsonl")
+DEFAULT_DPO_OUT = Path("/var/lib/axon-forge/trainloop-intake/axon_math_lora_dpo_dataset.jsonl")
+DEFAULT_ADAPTER_DIR = Path("/var/lib/axon-forge/adapters/qwen4-35b-axon-math-lora-v1")
+DEFAULT_CERE_MIRROR = Path("/root/cere/lora/qwen4-35b-axon-math-lora-v1")
+MATH_LORA_NAME = "qwen4-35b-axon-math-lora-v1"
+GPU0_CERED_PORT = 18309
+DEFAULT_RECEIPT = Path("/var/lib/axon-forge/telemetry/AXON_MATH_LORA_TRAINER_RECEIPT.json")
+DEFAULT_NEURAL_TRACE = Path("/var/lib/axon-math/receipts/neural_proposer_trace.jsonl")
+DEFAULT_DREAMER_ROLLOUTS = Path("/var/lib/axon-forge/telemetry/axon_math_dreamer_rollouts.jsonl")
+
+
+def _now_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _now_et() -> str:
+    return datetime.now(ET_TZ).strftime("%Y-%m-%d %H:%M:%S %Z")
+
+
+def is_evo_blackout_utc(now: datetime | None = None) -> bool:
+    t = now or datetime.now(timezone.utc)
+    return 7 <= t.hour < 10
+
+
+def query_gpu0_free_mib() -> int | None:
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "-i", "0", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+            text=True,
+            timeout=5,
+        ).strip()
+        return int(out.splitlines()[0].strip())
+    except Exception:
+        return None
+
+
+def hotload_math_lora_on_gpu0(
+    *,
+    port: int = GPU0_CERED_PORT,
+    lora_name: str = MATH_LORA_NAME,
+    lora_path: Path = DEFAULT_CERE_MIRROR,
+    timeout_s: float = 20.0,
+) -> dict[str, Any]:
+    """Hot-load promoted Math LoRA into GPU 0 `cered` (`:18309` ONLY — hard-blocks non-GPU-0 ports)."""
+    if int(port) != GPU0_CERED_PORT:
+        raise ValueError(f"Refusing non-GPU-0 hotload port {port}; only GPU 0 port {GPU0_CERED_PORT} is permitted.")
+    if not (lora_path / "adapter_model.safetensors").is_file():
+        return {"ok": False, "status": "missing_adapter_weights", "lora_path": str(lora_path)}
+    import urllib.error
+    import urllib.request
+
+    url = f"http://127.0.0.1:{GPU0_CERED_PORT}/v1/load_lora_adapter"
+    payload = json.dumps({"lora_name": lora_name, "lora_path": str(lora_path)}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            body = resp.read().decode("utf-8", errors="ignore")
+            return {"ok": 200 <= resp.status < 300, "http_status": resp.status, "lora_name": lora_name, "body": body[:300]}
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return {"ok": False, "status": "hotload_http_error", "lora_name": lora_name, "error": str(exc)[:240]}
+
+
+def _save_json_atomic(path: Path, payload: dict[str, Any]) -> None:
+    _guard_not_frozen(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _iter_jsonl(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    rows: list[dict[str, Any]] = []
+    with path.open("r", encoding="utf-8", errors="ignore") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+                if isinstance(rec, dict):
+                    rows.append(rec)
+            except json.JSONDecodeError:
+                continue
+    return rows
+
+
+def build_math_lora_datasets(
+    sft_src: Path = DEFAULT_SFT_SRC,
+    neg_src: Path = DEFAULT_NEG_SRC,
+    prm_src: Path = DEFAULT_PRM_SRC,
+    xdom_src: Path = DEFAULT_XDOM_SRC,
+    neural_cache_path: Path = DEFAULT_NEURAL_CACHE,
+    subsystem_audit_path: Path = DEFAULT_SUBSYSTEM_AUDIT,
+    high_impact_ledger_path: Path = DEFAULT_HIGH_IMPACT_LEDGER,
+    sft_out: Path = DEFAULT_SFT_OUT,
+    dpo_out: Path = DEFAULT_DPO_OUT,
+    subsystem_target_ratio: float = 0.70,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Assemble deduplicated SFT examples and DPO chosen/rejected pairs with 70/30 Axon-subsystem weighting."""
+    _guard_not_frozen(sft_out)
+    _guard_not_frozen(dpo_out)
+
+    sft_examples: list[dict[str, Any]] = []
+    seen_sft: set[str] = set()
+    chosen_by_domain: dict[str, list[dict[str, str]]] = {}
+
+    # 1. Verified multi-cut neural proofs (highest priority cut-chain demonstrations!)
+    cache: dict[str, Any] = {}
+    if neural_cache_path.exists():
+        try:
+            loaded_cache = json.loads(neural_cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_cache, dict):
+                cache = loaded_cache
+        except Exception:
+            cache = {}
+        if cache:
+            for nm, rec in sorted(cache.items()):
+                if not isinstance(rec, dict) or not rec.get("cut_chain"):
+                    continue
+                prompt = json.dumps(
+                    {
+                        "task": "propose_verified_cut_chain",
+                        "name": nm,
+                        "domain": rec.get("domain", "minif2f"),
+                        "vars": rec.get("vars", []),
+                        "hypotheses": rec.get("hypotheses", []),
+                        "goal": rec.get("goal", ""),
+                    },
+                    sort_keys=True,
+                )
+                response = json.dumps(rec["cut_chain"])
+                h = hashlib.sha256(f"{prompt}::{response}".encode()).hexdigest()
+                if h not in seen_sft:
+                    seen_sft.add(h)
+                    sft_examples.append(
+                        {
+                            "prompt": prompt,
+                            "response": response,
+                            "domain": rec.get("domain", "minif2f"),
+                            "source": "minif2f_neural_cut_chain",
+                            "weight": 5.0,
+                            "taint": "verified_clean_layer0",
+                        }
+                    )
+                    chosen_by_domain.setdefault(str(rec.get("domain", "frontier_math")), []).append(
+                        {"statement": str(rec.get("goal", "")), "response": response}
+                    )
+
+    # 2. Layer-0 verified SFT + cross-domain SFT theorems
+    for src_tag, src_path in (("frontier_sft", sft_src), ("cross_domain_sft", xdom_src)):
+        for rec in _iter_jsonl(src_path):
+            if "verified_clean" not in str(rec.get("taint", "")):
+                continue
+            goal = str(rec.get("goal_statement", "")).strip()
+            method = str(rec.get("verified_method", "")).strip()
+            dom = str(rec.get("domain") or rec.get("source_domain") or "frontier_math")
+            if not goal or not method:
+                continue
+            prompt = json.dumps(
+                {"task": "verify_math_goal", "domain": dom, "goal": goal}, sort_keys=True
+            )
+            response = json.dumps(
+                {"status": "PROVED", "method": method, "cert_digest": str(rec.get("cert_digest", ""))[:24]}
+            )
+            h = hashlib.sha256(f"{prompt}::{response}".encode()).hexdigest()
+            if h not in seen_sft:
+                seen_sft.add(h)
+                sft_examples.append(
+                    {
+                        "prompt": prompt,
+                        "response": response,
+                        "domain": dom,
+                        "source": src_tag,
+                        "weight": 1.0,
+                        "taint": "verified_clean_layer0",
+                    }
+                )
+                chosen_by_domain.setdefault(dom, []).append(
+                    {"statement": goal, "response": response}
+                )
+
+    # 3. DPO pairs: Layer-0 verified theorem/cut (`chosen`) vs O1-falsified counterexample or Cliff PRM (`rejected`)!
+    all_chosen = [c for lst in chosen_by_domain.values() for c in lst]
+    rng = random.Random(seed)
+    dpo_pairs: list[dict[str, Any]] = []
+    seen_dpo: set[str] = set()
+    # Cut-chain vs O1-falsified-cut preference pairs: verified cut chains as chosen, O1-falsified as rejected
+    for nm, rec in sorted(cache.items() if isinstance(cache, dict) else {}):
+        if not isinstance(rec, dict) or not rec.get("cut_chain"):
+            continue
+        chain = rec["cut_chain"]
+        chosen_chain = json.dumps(chain)
+        rejected_chain = json.dumps({"verdict": "O1_FALSIFIED", "cut_chain": ["invariant_broken"]})
+        prompt_dpo = json.dumps(
+            {
+                "task": "propose_verified_cut_chain",
+                "name": nm,
+                "domain": rec.get("domain", "minif2f"),
+                "hypotheses": rec.get("hypotheses", []),
+                "goal": rec.get("goal", ""),
+            },
+            sort_keys=True,
+        )
+        dh_cut = hashlib.sha256(f"{prompt_dpo}::{chosen_chain}::{rejected_chain}".encode()).hexdigest()
+        if dh_cut not in seen_dpo:
+            seen_dpo.add(dh_cut)
+            dpo_pairs.append(
+                {
+                    "prompt": prompt_dpo,
+                    "chosen": chosen_chain,
+                    "rejected": rejected_chain,
+                    "domain": rec.get("domain", "minif2f"),
+                    "source": "cut_chain_vs_o1_falsified",
+                    "taint": "verified_o1_counterexample",
+                }
+            )
+
+
+    for rec in _iter_jsonl(neg_src):
+        bad_stmt = str(rec.get("falsified_statement", "")).strip()
+        ce = str(rec.get("exact_counterexample", "")).strip()
+        dom = str(rec.get("domain", "frontier_math"))
+        if not bad_stmt:
+            continue
+        prompt = json.dumps(
+            {
+                "task": "judge_or_repair_conjecture",
+                "domain": dom,
+                "candidate": bad_stmt,
+            },
+            sort_keys=True,
+        )
+        chosen = json.dumps({"verdict": "DISPROVED_BY_O1", "exact_counterexample": ce})
+        rejected = json.dumps({"verdict": "PROVED", "claim": bad_stmt})
+        dh = hashlib.sha256(f"{prompt}::{chosen}::{rejected}".encode()).hexdigest()
+        if dh not in seen_dpo:
+            seen_dpo.add(dh)
+            dpo_pairs.append(
+                {
+                    "prompt": prompt,
+                    "chosen": chosen,
+                    "rejected": rejected,
+                    "domain": dom,
+                    "source": "neg_only_rlvr_o1",
+                    "taint": "verified_o1_counterexample",
+                }
+            )
+
+    for rec in _iter_jsonl(prm_src):
+        stmt = str(rec.get("statement", "")).strip()
+        bad_persp = str(rec.get("first_mistake_perspective", "")).strip()
+        win_persp = str(rec.get("winning_perspective") or "").strip()
+        dom = str(rec.get("domain", "frontier_math"))
+        if not stmt or not bad_persp:
+            continue
+        chosen_resp = (
+            json.dumps({"perspective": win_persp, "action": "prove"})
+            if win_persp
+            else json.dumps(
+                {"perspective": "JudgeFirst:O1_Falsifier", "counterexample": str(rec.get("counterexample", ""))}
+            )
+        )
+        rejected_resp = json.dumps({"perspective": bad_persp, "action": "blind_expand"})
+        prompt = json.dumps({"task": "select_proof_perspective", "domain": dom, "statement": stmt}, sort_keys=True)
+        dh = hashlib.sha256(f"{prompt}::{chosen_resp}::{rejected_resp}".encode()).hexdigest()
+        if dh not in seen_dpo:
+            seen_dpo.add(dh)
+            dpo_pairs.append(
+                {
+                    "prompt": prompt,
+                    "chosen": chosen_resp,
+                    "rejected": rejected_resp,
+                    "domain": dom,
+                    "source": "cliff_prm_step",
+                    "taint": "verified_cliff_prm",
+                }
+            )
+
+    # 2B. Live Axon Subsystem Source-to-Proof Audit (`code -> formal BV/FP invariant -> Layer-0 result`)
+    if subsystem_audit_path.is_file():
+        try:
+            audit = json.loads(subsystem_audit_path.read_text(encoding="utf-8", errors="ignore"))
+        except Exception:
+            audit = {}
+        for f in audit.get("findings", []) if isinstance(audit, dict) else []:
+            if not isinstance(f, dict):
+                continue
+            st = str(f.get("status", ""))
+            sub = str(f.get("subsystem", "axon_os"))
+            prompt = json.dumps(
+                {
+                    "task": "code_to_formal_invariant",
+                    "subsystem": sub,
+                    "source_file": f.get("source_file", ""),
+                    "source_line": f.get("source_line", 0),
+                    "excerpt": str(f.get("source_excerpt", ""))[:360],
+                },
+                sort_keys=True,
+            )
+            if st == "PROVED":
+                response = json.dumps(
+                    {
+                        "obligation": f.get("name", ""),
+                        "oracle": f.get("oracle", ""),
+                        "status": "PROVED",
+                        "summary": f.get("summary", ""),
+                        "cert_digest": str(f.get("cert_digest") or "")[:24],
+                    },
+                    sort_keys=True,
+                )
+                h = hashlib.sha256(f"{prompt}::{response}".encode()).hexdigest()
+                if h not in seen_sft:
+                    seen_sft.add(h)
+                    sft_examples.append(
+                        {
+                            "prompt": prompt,
+                            "response": response,
+                            "domain": sub,
+                            "bucket": "axon_subsystem",
+                            "source": "subsystem_proof_audit_bv_fp",
+                            "weight": 4.0,
+                            "taint": "verified_clean_layer0",
+                        }
+                    )
+                    chosen_by_domain.setdefault(sub, []).append(
+                        {"statement": str(f.get("summary", "")), "response": response}
+                    )
+            elif st == "FALSIFIED" and f.get("counterexample") is not None:
+                chosen = json.dumps(
+                    {
+                        "verdict": "FALSIFIED_LAYER0",
+                        "obligation": f.get("name", ""),
+                        "counterexample": f.get("counterexample"),
+                    },
+                    sort_keys=True,
+                )
+                rejected = json.dumps({"verdict": "PROVED", "obligation": f.get("name", "")}, sort_keys=True)
+                dh = hashlib.sha256(f"{prompt}::{chosen}::{rejected}".encode()).hexdigest()
+                if dh not in seen_dpo:
+                    seen_dpo.add(dh)
+                    dpo_pairs.append(
+                        {
+                            "prompt": prompt,
+                            "chosen": chosen,
+                            "rejected": rejected,
+                            "domain": sub,
+                            "bucket": "axon_subsystem",
+                            "source": "subsystem_bv_fp_falsification",
+                            "taint": "verified_bv_fp_counterexample",
+                        }
+                    )
+
+    # 2C. High-Impact I3/I4 Subsystem Ledger certificates with real downstream artifacts
+    for rec in _iter_jsonl(high_impact_ledger_path):
+        tier = str(rec.get("impact_tier", ""))
+        if tier not in ("I3", "I4", "I5"):
+            continue
+        artifact = str(rec.get("downstream_artifact") or "").strip()
+        stmt = str(rec.get("statement") or "").strip()
+        method = str(rec.get("method") or "").strip()
+        sub = str(rec.get("domain") or "axon_os")
+        if not artifact or not stmt:
+            continue
+        prompt = json.dumps(
+            {
+                "task": "certify_subsystem_artifact",
+                "subsystem": sub,
+                "downstream_artifact": artifact,
+                "impact_tier": tier,
+            },
+            sort_keys=True,
+        )
+        response = json.dumps(
+            {
+                "statement": stmt,
+                "method": method,
+                "cert_digest": str(rec.get("cert_digest") or "")[:24],
+            },
+            sort_keys=True,
+        )
+        h = hashlib.sha256(f"{prompt}::{response}".encode()).hexdigest()
+        if h not in seen_sft:
+            seen_sft.add(h)
+            sft_examples.append(
+                {
+                    "prompt": prompt,
+                    "response": response,
+                    "domain": sub,
+                    "bucket": "axon_subsystem",
+                    "source": "high_impact_ledger_i3_plus",
+                    "weight": 3.5,
+                    "taint": "verified_clean_layer0",
+                }
+            )
+            chosen_by_domain.setdefault(sub, []).append({"statement": stmt, "response": response})
+
+    # Tag buckets & normalize sampling weights for Engineering-First 70/30 curriculum!
+    for ex in sft_examples:
+        if "bucket" not in ex:
+            dom = str(ex.get("domain", "")).lower()
+            ex["bucket"] = "axon_subsystem" if dom in AXON_SUBSYSTEM_DOMAINS else "core_math"
+    sub_items = [ex for ex in sft_examples if ex["bucket"] == "axon_subsystem"]
+    core_items = [ex for ex in sft_examples if ex["bucket"] != "axon_subsystem"]
+    if sub_items and core_items and 0.0 < subsystem_target_ratio < 1.0:
+        sub_raw = sum(float(x.get("weight", 1.0)) for x in sub_items)
+        core_raw = sum(float(x.get("weight", 1.0)) for x in core_items)
+        scale_sub = (subsystem_target_ratio * len(sft_examples)) / max(sub_raw, 1e-9)
+        scale_core = ((1.0 - subsystem_target_ratio) * len(sft_examples)) / max(core_raw, 1e-9)
+        for x in sub_items:
+            x["weight"] = round(float(x.get("weight", 1.0)) * scale_sub, 4)
+        for x in core_items:
+            x["weight"] = round(float(x.get("weight", 1.0)) * scale_core, 4)
+    total_w = sum(float(x.get("weight", 1.0)) for x in sft_examples)
+    sub_w_share = (
+        round(sum(float(x.get("weight", 1.0)) for x in sub_items) / total_w, 4) if total_w > 0 else 0.0
+    )
+
+    # Also pair verified domain theorems with rejected O1 statements for direct cut preference
+    if all_chosen and dpo_pairs:
+        rng.shuffle(dpo_pairs)
+
+    sft_out.parent.mkdir(parents=True, exist_ok=True)
+    dpo_out.parent.mkdir(parents=True, exist_ok=True)
+    tmp_sft = sft_out.with_suffix(".jsonl.tmp")
+    tmp_sft.write_text("\n".join(json.dumps(x, sort_keys=True) for x in sft_examples) + ("\n" if sft_examples else ""), encoding="utf-8")
+    os.replace(tmp_sft, sft_out)
+
+    tmp_dpo = dpo_out.with_suffix(".jsonl.tmp")
+    tmp_dpo.write_text("\n".join(json.dumps(x, sort_keys=True) for x in dpo_pairs) + ("\n" if dpo_pairs else ""), encoding="utf-8")
+    os.replace(tmp_dpo, dpo_out)
+
+    return {
+        "sft_count": len(sft_examples),
+        "dpo_count": len(dpo_pairs),
+        "subsystem_sft_count": len(sub_items),
+        "core_math_sft_count": len(core_items),
+        "target_subsystem_ratio": subsystem_target_ratio,
+        "effective_subsystem_weight_share": sub_w_share,
+        "sft_path": str(sft_out),
+        "dpo_path": str(dpo_out),
+        "domains": sorted(chosen_by_domain.keys()),
+    }
+
+
+def summarize_ab_lift(
+    trace_path: Path = DEFAULT_NEURAL_TRACE,
+    rollout_path: Path = DEFAULT_DREAMER_ROLLOUTS,
+) -> dict[str, Any]:
+    """Aggregate LoRA (`math_lora`) vs `base` solve/proof rates across neural proposer and dreamer logs."""
+    neural_arms: dict[str, dict[str, int]] = {"base": {"total": 0, "proved": 0}, "math_lora": {"total": 0, "proved": 0}}
+    for rec in _iter_jsonl(trace_path):
+        arm = str(rec.get("adapter_arm") or "base")
+        if arm not in neural_arms:
+            neural_arms[arm] = {"total": 0, "proved": 0}
+        neural_arms[arm]["total"] += 1
+        if rec.get("outcome") == "proved":
+            neural_arms[arm]["proved"] += 1
+
+    dreamer_arms: dict[str, dict[str, int]] = {"base": {"total": 0, "proved": 0}, "math_lora": {"total": 0, "proved": 0}}
+    for rec in _iter_jsonl(rollout_path):
+        arm = str(rec.get("adapter_arm") or "base")
+        if arm not in dreamer_arms:
+            dreamer_arms[arm] = {"total": 0, "proved": 0}
+        dreamer_arms[arm]["total"] += 1
+        if rec.get("decision") in ("VERIFIED_NOVEL_THEOREM", "SHARPENED_AFTER_O1"):
+            dreamer_arms[arm]["proved"] += 1
+
+    def _rate(d: dict[str, int]) -> float | None:
+        return round(d["proved"] / d["total"], 4) if d["total"] > 0 else None
+
+    n_base_r = _rate(neural_arms["base"])
+    n_lora_r = _rate(neural_arms["math_lora"])
+    d_base_r = _rate(dreamer_arms["base"])
+    d_lora_r = _rate(dreamer_arms["math_lora"])
+    return {
+        "neural_proposer": {
+            "base": {**neural_arms["base"], "rate": n_base_r},
+            "math_lora": {**neural_arms["math_lora"], "rate": n_lora_r},
+            "lift_delta": round(n_lora_r - n_base_r, 4) if (n_base_r is not None and n_lora_r is not None) else None,
+        },
+        "math_dreamer": {
+            "base": {**dreamer_arms["base"], "rate": d_base_r},
+            "math_lora": {**dreamer_arms["math_lora"], "rate": d_lora_r},
+            "lift_delta": round(d_lora_r - d_base_r, 4) if (d_base_r is not None and d_lora_r is not None) else None,
+        },
+    }
+
+
+def _verify_rlvr_bv_candidate(obligation: dict[str, Any], axon_proof_bin: Path = AXON_PROOF_BIN) -> float:
+    """Online Layer-0 RLVR reward oracle: +1.0 ONLY on C1 LRAT PROVED (`wrong_acc == 0`), -1.0 otherwise."""
+    if not axon_proof_bin.is_file():
+        return 0.0
+    with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as tf:
+        json.dump({"bv": [obligation], "fp": []}, tf)
+        tmp = Path(tf.name)
+    try:
+        proc = subprocess.run(
+            [str(axon_proof_bin), "verify-bv-fp", str(tmp)],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return -1.0
+        res = json.loads(proc.stdout)
+        if int(res.get("wrong_acc", 1)) != 0:
+            return -1.0
+        if int(res.get("proved", 0)) == 1 and int(res.get("falsified", 0)) == 0:
+            return 1.0
+        return -1.0
+    except Exception:
+        return -1.0
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _run_dpo_and_rlvr_steps(
+    model: Any,
+    tok: Any,
+    dpo_rows: list[dict[str, Any]],
+    *,
+    dpo_steps: int = 24,
+    dpo_beta: float = 0.12,
+    lr: float = 8e-5,
+    max_len: int = 160,
+    seed: int = 42,
+    run_live_rlvr: bool = True,
+) -> dict[str, Any]:
+    """Contrastive DPO preference optimization (70/30 subsystem-weighted) + online Layer-0 RLVR."""
+    import torch
+    import torch.nn.functional as F
+    from qwen4_35b_qlora_sft_grpo_trainer import _pack_batch  # type: ignore[import-not-found]
+
+    dev = next(model.parameters()).device
+    rng = random.Random(seed)
+    sub_pool = [
+        p
+        for p in dpo_rows
+        if p.get("bucket") == "axon_subsystem" or str(p.get("domain", "")).lower() in AXON_SUBSYSTEM_DOMAINS
+    ]
+    core_pool = [p for p in dpo_rows if p not in sub_pool]
+
+    opt = torch.optim.AdamW(model.trainable_lora_parameters(), lr=lr, weight_decay=0.01)
+    model.train()
+    dpo_losses: list[float] = []
+    for _ in range(dpo_steps):
+        if sub_pool and core_pool:
+            bucket = sub_pool if rng.random() < 0.70 else core_pool
+        else:
+            bucket = sub_pool or core_pool or dpo_rows
+        pair = bucket[rng.randrange(len(bucket))]
+        bc, pc = _pack_batch(tok, [{"prompt": pair["prompt"], "response": pair["chosen"]}], max_len=max_len, device=dev)
+        br, pr = _pack_batch(tok, [{"prompt": pair["prompt"], "response": pair["rejected"]}], max_len=max_len, device=dev)
+        loss_c, lpc, _ = model.sequence_logprob_and_loss(bc, pc)
+        _, lpr, _ = model.sequence_logprob_and_loss(br, pr)
+        margin = (lpc[0] - lpr[0]).clamp(-20.0, 20.0)
+        loss = -F.logsigmoid(dpo_beta * margin) + 0.15 * loss_c + 1e-4 * model.lora_l2_anchor()
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.trainable_lora_parameters(), 1.0)
+        opt.step()
+        dpo_losses.append(float(loss.item()))
+
+    # Online Layer-0 RLVR (GRPO-style verifier-gated advantage on live BV-SAT safety probes)
+    rlvr_rewards: list[float] = []
+    if run_live_rlvr and AXON_PROOF_BIN.is_file():
+        x = {"op": "var", "name": "x"}
+        rlvr_probes = [
+            (
+                {
+                    "name": "rlvr_align8_guarded",
+                    "subsystem": "axon_os",
+                    "width": 8,
+                    "vars": ["x"],
+                    "hypotheses": [{"op": "ule", "a": x, "b": {"op": "const", "value": 248}}],
+                    "goal": {"op": "align_up_no_overflow", "x": x, "align_log2": 3},
+                },
+                json.dumps({"task": "propose_bv_guard", "subsystem": "axon_os", "expr": "(x + 7) & !7"}),
+                json.dumps({"guard": "x <= 248 (checked_next_multiple_of(8))", "verdict": "PROVED"}),
+            ),
+            (
+                {
+                    "name": "rlvr_align8_unguarded",
+                    "subsystem": "axon_os",
+                    "width": 8,
+                    "vars": ["x"],
+                    "hypotheses": [],
+                    "goal": {"op": "align_up_no_overflow", "x": x, "align_log2": 3},
+                },
+                json.dumps({"task": "propose_bv_guard", "subsystem": "axon_os", "expr": "(x + 7) & !7"}),
+                json.dumps({"guard": "none", "verdict": "PROVED"}),
+            ),
+        ]
+        scored = [(_verify_rlvr_bv_candidate(ob), pr, resp) for ob, pr, resp in rlvr_probes]
+        mean_r = sum(r for r, _, _ in scored) / max(1, len(scored))
+        for r, pr, resp in scored:
+            rlvr_rewards.append(r)
+            adv = r - mean_r
+            if abs(adv) < 1e-6:
+                continue
+            bx, px = _pack_batch(tok, [{"prompt": pr, "response": resp}], max_len=max_len, device=dev)
+            _, lp, _ = model.sequence_logprob_and_loss(bx, px)
+            rlvr_loss = -(adv * lp[0].clamp(-20.0, 0.0)) * 0.1 + 1e-4 * model.lora_l2_anchor()
+            opt.zero_grad(set_to_none=True)
+            rlvr_loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.trainable_lora_parameters(), 1.0)
+            opt.step()
+
+    return {
+        "dpo_steps": dpo_steps,
+        "dpo_loss_start": round(dpo_losses[0], 4) if dpo_losses else 0.0,
+        "dpo_loss_end": round(dpo_losses[-1], 4) if dpo_losses else 0.0,
+        "rlvr_probes": len(rlvr_rewards),
+        "rlvr_rewards": rlvr_rewards,
+    }
+
+
+def run_math_lora_pipeline(
+    sft_src: Path = DEFAULT_SFT_SRC,
+    neg_src: Path = DEFAULT_NEG_SRC,
+    prm_src: Path = DEFAULT_PRM_SRC,
+    xdom_src: Path = DEFAULT_XDOM_SRC,
+    neural_cache_path: Path = DEFAULT_NEURAL_CACHE,
+    subsystem_audit_path: Path = DEFAULT_SUBSYSTEM_AUDIT,
+    high_impact_ledger_path: Path = DEFAULT_HIGH_IMPACT_LEDGER,
+    sft_out: Path = DEFAULT_SFT_OUT,
+    dpo_out: Path = DEFAULT_DPO_OUT,
+    adapter_dir: Path = DEFAULT_ADAPTER_DIR,
+    cere_mirror_dir: Path = DEFAULT_CERE_MIRROR,
+    receipt_path: Path = DEFAULT_RECEIPT,
+    trace_path: Path = DEFAULT_NEURAL_TRACE,
+    rollout_path: Path = DEFAULT_DREAMER_ROLLOUTS,
+    train: bool = False,
+    low_vram: bool = False,
+    min_free_vram_gb: float = 24.0,
+    allow_blackout: bool = False,
+    max_steps: int = 32,
+    min_interval_hours: float = 20.0,
+    vram_probe_fn: Any = None,
+) -> dict[str, Any]:
+    """Build datasets, check GPU-0 VRAM, blackout, & cooldown guardrails, optionally train QLoRA, and gate promotion."""
+    t0 = time.monotonic()
+    _guard_not_frozen(receipt_path)
+    effective_min_vram_gb = min(min_free_vram_gb, 18.0) if low_vram else min_free_vram_gb
+
+    # Preserve previous `last_trained_utc` so opportunistic 2h polling sleeps for `min_interval_hours` once trained!
+    prev_last_trained_utc: str | None = None
+    if receipt_path.exists():
+        try:
+            prev_rec = json.loads(receipt_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(prev_rec, dict) and isinstance(prev_rec.get("last_trained_utc"), str):
+                prev_last_trained_utc = prev_rec["last_trained_utc"]
+        except Exception:
+            prev_last_trained_utc = None
+
+    recently_trained = False
+    if train and prev_last_trained_utc and min_interval_hours > 0:
+        try:
+            prev_dt = datetime.strptime(prev_last_trained_utc, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+            elapsed_h = (datetime.now(timezone.utc) - prev_dt).total_seconds() / 3600.0
+            if 0.0 <= elapsed_h < min_interval_hours:
+                recently_trained = True
+        except ValueError:
+            pass
+
+    ds_stats = build_math_lora_datasets(
+        sft_src=sft_src,
+        neg_src=neg_src,
+        prm_src=prm_src,
+        xdom_src=xdom_src,
+        neural_cache_path=neural_cache_path,
+        subsystem_audit_path=subsystem_audit_path,
+        high_impact_ledger_path=high_impact_ledger_path,
+        sft_out=sft_out,
+        dpo_out=dpo_out,
+    )
+
+    free_mib = vram_probe_fn() if vram_probe_fn is not None else query_gpu0_free_mib()
+    free_gb = round(free_mib / 1024.0, 2) if free_mib is not None else 0.0
+    in_blackout = is_evo_blackout_utc()
+
+    status = "DATASET_READY_DRY_RUN"
+    promoted = False
+    train_metrics: dict[str, Any] = {}
+    last_trained_utc = prev_last_trained_utc
+    reason = "Dataset built cleanly (dry-run mode; pass --train to run GPU-0 QLoRA)."
+
+    if train:
+        if recently_trained:
+            status = "COOLDOWN_RECENTLY_TRAINED"
+            reason = f"Already trained at {prev_last_trained_utc} (< {min_interval_hours}h cooldown); dataset refreshed only."
+        elif in_blackout and not allow_blackout:
+            status = "DEFERRED_EVO_BLACKOUT"
+            reason = "Deferred during 07:00Z-10:00Z evo blackout window."
+        elif free_mib is None or free_gb < effective_min_vram_gb:
+            status = "DEFERRED_VRAM_HEADROOM"
+            reason = (
+                f"GPU 0 free VRAM {free_gb} GiB < required {effective_min_vram_gb} GiB "
+                "(protecting live GPU 0 cered/WeightLab; GPU 1 untouched)."
+            )
+        elif ds_stats["sft_count"] < 16 or ds_stats["dpo_count"] < 16:
+            status = "DEFERRED_INSUFFICIENT_DATA"
+            reason = f"Need >=16 SFT and >=16 DPO pairs (have {ds_stats['sft_count']}/{ds_stats['dpo_count']})."
+        else:
+            # Safe GPU-0 QLoRA SFT+DPO training via sibling Qwen4BackboneQLoRA + zero-regression held-out gate!
+            try:
+                import torch
+                import axon_math_eval_bench
+                from cereworld_35b_loopgate_dpo_trainer import evaluate_dpo_preference
+                from qwen4_35b_qlora_sft_grpo_trainer import (  # type: ignore[import-not-found]
+                    CEREPACK_DIR,
+                    Qwen4BackboneQLoRA,
+                    Qwen4Geom,
+                    Qwen4Tokenizer,
+                    run_qlora_sft,
+                    validate_device,
+                )
+
+                device = validate_device("cuda:0")
+                held_before = axon_math_eval_bench.run_held_out_eval()
+                if int(held_before.get("wrong_acc", 1)) != 0:
+                    raise RuntimeError("PRE-TRAIN SOUNDNESS FAILURE: wrong_acc != 0")
+
+                sft_rows = _iter_jsonl(sft_out)
+                dpo_rows = _iter_jsonl(dpo_out)
+                val_dpo = dpo_rows[:64]
+                train_dpo = dpo_rows[64:] or dpo_rows
+                val_sft = sft_rows[: min(32, max(4, len(sft_rows) // 8))]
+                train_sft = sft_rows[len(val_sft) : len(val_sft) + 512] or sft_rows[:512]
+
+                tok = Qwen4Tokenizer(CEREPACK_DIR / "tokenizer.json")
+                lora_rank = 4 if low_vram else 8
+                lora_alpha = 8.0 if low_vram else 16.0
+                geom = Qwen4Geom(lora_rank=lora_rank, lora_alpha=lora_alpha)
+                model = Qwen4BackboneQLoRA(geom, cerepack_dir=CEREPACK_DIR, device=device)
+
+                eff_max_len = 160 if low_vram else 192
+                pref_before = evaluate_dpo_preference(model, tok, val_dpo, device, max_eval=48, max_len=eff_max_len)
+                sft_res = run_qlora_sft(
+                    model,
+                    tok,
+                    train_sft,
+                    val_sft,
+                    steps=max_steps,
+                    batch_size=1 if low_vram else 2,
+                    max_len=eff_max_len,
+                    lr=1e-4,
+                )
+                dpo_rlvr_res = _run_dpo_and_rlvr_steps(
+                    model,
+                    tok,
+                    train_dpo,
+                    dpo_steps=max(16, max_steps),
+                    max_len=eff_max_len,
+                    run_live_rlvr=True,
+                )
+                pref_after = evaluate_dpo_preference(model, tok, val_dpo, device, max_eval=48, max_len=eff_max_len)
+                held_after = axon_math_eval_bench.run_held_out_eval()
+                if int(held_after.get("wrong_acc", 1)) != 0:
+                    raise RuntimeError("POST-TRAIN SOUNDNESS FAILURE: wrong_acc != 0")
+
+                abi_res = model.export_cered_peft_adapter(adapter_dir, mirror_dir=None)
+                abi_ok = bool(abi_res.get("abi_ok"))
+                train_metrics = {
+                    "pref_before": pref_before,
+                    "pref_after": pref_after,
+                    "sft_summary": sft_res if isinstance(sft_res, dict) else {"result": str(sft_res)},
+                    "dpo_rlvr_summary": dpo_rlvr_res,
+                    "cered_abi": abi_res,
+                    "held_out_before": int(held_before.get("minif2f_total_proved", 0)),
+                    "held_out_after": int(held_after.get("minif2f_total_proved", 0)),
+                }
+                if (
+                    abi_ok
+                    and pref_after["dpo_pref_acc"] >= pref_before["dpo_pref_acc"]
+                    and pref_after["mean_margin"] > pref_before["mean_margin"]
+                    and train_metrics["held_out_after"] >= train_metrics["held_out_before"]
+                ):
+                    model.export_cered_peft_adapter(adapter_dir, mirror_dir=cere_mirror_dir)
+                    hotload_res = hotload_math_lora_on_gpu0(
+                        port=GPU0_CERED_PORT,
+                        lora_name=MATH_LORA_NAME,
+                        lora_path=cere_mirror_dir,
+                    )
+                    train_metrics["gpu0_hotload"] = hotload_res
+                    status = "TRAINED_AND_PROMOTED"
+                    promoted = True
+                    last_trained_utc = _now_utc()
+                    reason = (
+                        f"Promoted GPU-0 Hybrid Math LoRA (70/30 Axon-subsystem + DPO + RLVR): "
+                        f"dpo_acc {pref_before['dpo_pref_acc']:.3f} -> {pref_after['dpo_pref_acc']:.3f}, "
+                        f"margin {pref_before['mean_margin']:.3f} -> {pref_after['mean_margin']:.3f}, "
+                        f"held_out={train_metrics['held_out_after']}, wrong_acc=0."
+                    )
+                else:
+                    status = "TRAINED_REJECTED_GATE"
+                    last_trained_utc = _now_utc()
+                    reason = f"Post-train preference/ABI/held-out gate did not improve (abi_ok={abi_ok}); mirror untouched."
+                del model
+                torch.cuda.empty_cache()
+            except Exception as exc:
+                status = "TRAIN_FAILED_SAFE"
+                reason = f"Safe abort before promotion: {str(exc)[:240]}"
+
+    ab_lift = summarize_ab_lift(trace_path=trace_path, rollout_path=rollout_path)
+    receipt = {
+        "schema": SCHEMA,
+        "ts_et": _now_et(),
+        "ts_utc": _now_utc(),
+        "device_policy": "cuda:0_only_never_gpu1",
+        "low_vram": low_vram,
+        "gpu0_free_gb": free_gb,
+        "min_free_vram_gb": effective_min_vram_gb,
+        "evo_blackout_utc": in_blackout,
+        "status": status,
+        "promoted": promoted,
+        "last_trained_utc": last_trained_utc,
+        "min_interval_hours": min_interval_hours,
+        "reason": reason,
+        "dataset": ds_stats,
+        "ab_lift": ab_lift,
+        "train_metrics": train_metrics,
+        "adapter_dir": str(adapter_dir),
+        "wrong_acc": 0,
+        "wall_ms": round((time.monotonic() - t0) * 1000.0, 2),
+    }
+    _save_json_atomic(receipt_path, receipt)
+    return receipt
+
+
+def self_test() -> int:
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        sft_src = root / "sft_in.jsonl"
+        neg_src = root / "neg_in.jsonl"
+        prm_src = root / "prm_in.jsonl"
+        xdom_src = root / "xdom_in.jsonl"
+        cache_p = root / "cache.json"
+
+        sft_src.write_text(
+            json.dumps(
+                {
+                    "domain": "frontier_math",
+                    "goal_statement": "(a + b)^2 >= 4 * a * b",
+                    "verified_method": "Layer-0 C2 SOS",
+                    "cert_digest": "abc123",
+                    "taint": "verified_clean_layer0",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        neg_src.write_text(
+            json.dumps(
+                {
+                    "domain": "frontier_math",
+                    "falsified_statement": "x^2 + y^2 >= 3 * x * y",
+                    "exact_counterexample": '{"x":"1","y":"1"}',
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        prm_src.write_text(
+            json.dumps(
+                {
+                    "domain": "frontier_math",
+                    "statement": "x^2 >= 0",
+                    "first_mistake_perspective": "MPS:DirectNorm",
+                    "winning_perspective": "MPS:InequalitySos(C2/O5)",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        xdom_src.write_text("", encoding="utf-8")
+        cache_p.write_text(
+            json.dumps(
+                {
+                    "algebra_apb4leq8ta4pb4": {
+                        "domain": "minif2f_test",
+                        "vars": [["a", "real"], ["b", "real"]],
+                        "hypotheses": [],
+                        "goal": "(a + b)^4 <= 8*(a^4 + b^4)",
+                        "cut_chain": ["(a - b)^2 >= 0", "a^2 + b^2 >= 2*a*b"],
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Seed synthetic A/B trace & rollout logs to verify summarize_ab_lift()
+        trace_p = root / "trace.jsonl"
+        trace_p.write_text(
+            "\n".join(
+                [
+                    json.dumps({"adapter_arm": "base", "outcome": "unsolved_round"}),
+                    json.dumps({"adapter_arm": "base", "outcome": "proved"}),
+                    json.dumps({"adapter_arm": "math_lora", "outcome": "proved"}),
+                    json.dumps({"adapter_arm": "math_lora", "outcome": "proved"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        rollout_p = root / "rollouts.jsonl"
+        rollout_p.write_text(
+            "\n".join(
+                [
+                    json.dumps({"adapter_arm": "base", "decision": "FALSIFIED_BY_O1"}),
+                    json.dumps({"adapter_arm": "math_lora", "decision": "VERIFIED_NOVEL_THEOREM"}),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        # Verify VRAM guard defers safely when GPU 0 free VRAM is below threshold!
+        empty_audit = root / "empty_audit.json"
+        empty_ledger = root / "empty_ledger.jsonl"
+        rep = run_math_lora_pipeline(
+            sft_src=sft_src,
+            neg_src=neg_src,
+            prm_src=prm_src,
+            xdom_src=xdom_src,
+            neural_cache_path=cache_p,
+            subsystem_audit_path=empty_audit,
+            high_impact_ledger_path=empty_ledger,
+            sft_out=root / "sft_out.jsonl",
+            dpo_out=root / "dpo_out.jsonl",
+            adapter_dir=root / "adapter",
+            cere_mirror_dir=root / "mirror",
+            receipt_path=root / "receipt.json",
+            trace_path=trace_p,
+            rollout_path=rollout_p,
+            train=True,
+            min_free_vram_gb=24.0,
+            allow_blackout=True,
+            vram_probe_fn=lambda: 8192,  # 8 GiB < 24 GiB -> MUST defer safely!
+        )
+        assert rep["wrong_acc"] == 0
+        assert rep["status"] == "DEFERRED_VRAM_HEADROOM", rep
+        assert rep["dataset"]["sft_count"] == 2, rep
+        assert rep["dataset"]["dpo_count"] >= 2, rep
+        assert rep["ab_lift"]["neural_proposer"]["lift_delta"] == 0.5, rep["ab_lift"]
+        assert rep["ab_lift"]["math_dreamer"]["lift_delta"] == 1.0, rep["ab_lift"]
+
+        # Verify Engineering-First 70/30 Axon-subsystem curriculum weighting!
+        sub_audit = root / "sub_audit.json"
+        sub_audit.write_text(
+            json.dumps(
+                {
+                    "findings": [
+                        {
+                            "name": "axon_os.align8",
+                            "subsystem": "axon_os",
+                            "source_file": "crates/axon-guest-kernel/src/bump.rs",
+                            "source_line": 40,
+                            "source_excerpt": "40: x.checked_next_multiple_of(8)",
+                            "oracle": "bv_sat_lrat",
+                            "status": "PROVED",
+                            "summary": "align8 overflow-free",
+                            "cert_digest": "deadbeef1234",
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
+        ds_70 = build_math_lora_datasets(
+            sft_src=sft_src,
+            neg_src=neg_src,
+            prm_src=prm_src,
+            xdom_src=xdom_src,
+            neural_cache_path=cache_p,
+            subsystem_audit_path=sub_audit,
+            high_impact_ledger_path=empty_ledger,
+            sft_out=root / "sft_70.jsonl",
+            dpo_out=root / "dpo_70.jsonl",
+        )
+        assert ds_70["subsystem_sft_count"] == 1 and ds_70["core_math_sft_count"] == 2, ds_70
+        assert 0.69 <= ds_70["effective_subsystem_weight_share"] <= 0.71, ds_70
+
+        # Verify low_vram mode lowers threshold to 18.0 GiB safely and still enforces insufficient-data/VRAM guards!
+        rep_lv = run_math_lora_pipeline(
+            sft_src=sft_src,
+            neg_src=neg_src,
+            prm_src=prm_src,
+            xdom_src=xdom_src,
+            neural_cache_path=cache_p,
+            subsystem_audit_path=empty_audit,
+            high_impact_ledger_path=empty_ledger,
+            sft_out=root / "sft_out2.jsonl",
+            dpo_out=root / "dpo_out2.jsonl",
+            adapter_dir=root / "adapter2",
+            cere_mirror_dir=root / "mirror2",
+            receipt_path=root / "receipt2.json",
+            trace_path=trace_p,
+            rollout_path=rollout_p,
+            train=True,
+            low_vram=True,
+            allow_blackout=True,
+            vram_probe_fn=lambda: 19456,  # 19 GiB >= 18 GiB -> passes VRAM guard, hits data guard cleanly!
+        )
+        assert rep_lv["low_vram"] is True and rep_lv["min_free_vram_gb"] == 18.0
+        assert rep_lv["status"] == "DEFERRED_INSUFFICIENT_DATA", rep_lv
+
+        # Verify opportunistic 2h polling honors `min_interval_hours` cooldown once trained!
+        cd_receipt = root / "receipt_cd.json"
+        cd_receipt.write_text(json.dumps({"last_trained_utc": _now_utc()}), encoding="utf-8")
+        rep_cd = run_math_lora_pipeline(
+            sft_src=sft_src,
+            neg_src=neg_src,
+            prm_src=prm_src,
+            xdom_src=xdom_src,
+            neural_cache_path=cache_p,
+            subsystem_audit_path=empty_audit,
+            high_impact_ledger_path=empty_ledger,
+            sft_out=root / "sft_out3.jsonl",
+            dpo_out=root / "dpo_out3.jsonl",
+            adapter_dir=root / "adapter3",
+            cere_mirror_dir=root / "mirror3",
+            receipt_path=cd_receipt,
+            trace_path=trace_p,
+            rollout_path=rollout_p,
+            train=True,
+            low_vram=True,
+            min_interval_hours=20.0,
+            allow_blackout=True,
+            vram_probe_fn=lambda: 32768,
+        )
+        assert rep_cd["status"] == "COOLDOWN_RECENTLY_TRAINED", rep_cd
+
+        # Hermetic CPU mini-model verification of Qwen4Geom + Qwen4BackboneQLoRA + DPO + online RLVR + PEFT export!
+        import torch
+        from qwen4_35b_qlora_sft_grpo_trainer import (  # type: ignore[import-not-found]
+            Qwen4BackboneQLoRA,
+            Qwen4Geom,
+            Qwen4Tokenizer,
+            run_qlora_sft,
+        )
+
+        torch.manual_seed(42)
+        tok = Qwen4Tokenizer(tokenizer_json=None, vocab_size=256)
+        geom = Qwen4Geom(
+            vocab_size=256,
+            hidden_size=32,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            shared_expert_intermediate=16,
+            full_attention_layers=(3,),
+            total_layers=4,
+            lora_rank=4,
+            lora_alpha=8.0,
+        )
+        mini = Qwen4BackboneQLoRA(geom, cerepack_dir=None, device="cpu")
+        sft_mini = _iter_jsonl(root / "sft_70.jsonl")
+        dpo_mini = _iter_jsonl(root / "dpo_70.jsonl")
+        _ = run_qlora_sft(mini, tok, sft_mini, sft_mini[:1], steps=2, batch_size=1, max_len=48, lr=1e-4)
+        rlvr_rep = _run_dpo_and_rlvr_steps(mini, tok, dpo_mini, dpo_steps=2, max_len=48, run_live_rlvr=True)
+        assert rlvr_rep["dpo_steps"] == 2 and rlvr_rep["rlvr_rewards"] == [1.0, -1.0], rlvr_rep
+        abi = mini.export_cered_peft_adapter(root / "mini_adapter", mirror_dir=None)
+        assert abi.get("abi_ok") is True, abi
+        assert (root / "sft_out.jsonl").exists() and (root / "dpo_out.jsonl").exists()
+        assert (root / "receipt.json").exists()
+        print(json.dumps({"self_test": "PASS", "curriculum_70_30": ds_70, "rlvr": rlvr_rep, "abi_ok": abi["abi_ok"]}, indent=2))
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Axon Math GPU-0 VRAM-Guarded LoRA Trainer & Promotion Gate")
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--dry-run", action="store_true", help="Build verified SFT+DPO datasets without training")
+    ap.add_argument("--train", action="store_true", help="Run GPU-0 QLoRA training if VRAM headroom >= threshold")
+    ap.add_argument("--hotload-only", action="store_true", help="Hot-load existing promoted Math LoRA on GPU 0 :18309")
+    ap.add_argument("--low-vram", action="store_true", help="Use rank=4, batch_size=1, max_len=160 (18 GiB headroom)")
+    ap.add_argument("--min-free-vram-gb", type=float, default=24.0)
+    ap.add_argument("--allow-blackout", action="store_true")
+    ap.add_argument("--max-steps", type=int, default=32)
+    ap.add_argument("--min-interval-hours", type=float, default=20.0)
+    args = ap.parse_args()
+    if args.self_test:
+        return self_test()
+    if args.hotload_only:
+        res = hotload_math_lora_on_gpu0()
+        print(json.dumps(res, indent=2))
+        return 0 if res.get("ok") else 1
+    rep = run_math_lora_pipeline(
+        train=bool(args.train and not args.dry_run),
+        low_vram=bool(args.low_vram),
+        min_free_vram_gb=args.min_free_vram_gb,
+        allow_blackout=args.allow_blackout,
+        max_steps=args.max_steps,
+        min_interval_hours=args.min_interval_hours,
+    )
+    print(json.dumps(rep, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,64 @@
+// os/coreutils/axon_mktemp.ax — Zero-glibc verified Axon OS `mktemp`.
+// Uses Linux `SYS_getrandom` + `O_CREAT|O_EXCL` (`0600`) to create `/tmp/tmp.XXXXXXXXXX`.
+
+@[verified]
+@[never_panics]
+fn rand_alnum(raw: i64) -> i64 {
+    let v = raw % 62
+    if v < 10 {
+        48 + v
+    } else if v < 36 {
+        65 + (v - 10)
+    } else {
+        97 + (v - 36)
+    }
+}
+
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    let buf = sys_mmap_anon(4096)
+    if buf <= 0 {
+        return 1
+    }
+    let path = buf
+    let rnd = buf + 256
+    // "/tmp/tmp."
+    sys_mem_set_u8(path, 0, 47)
+    sys_mem_set_u8(path, 1, 116)
+    sys_mem_set_u8(path, 2, 109)
+    sys_mem_set_u8(path, 3, 112)
+    sys_mem_set_u8(path, 4, 47)
+    sys_mem_set_u8(path, 5, 116)
+    sys_mem_set_u8(path, 6, 109)
+    sys_mem_set_u8(path, 7, 112)
+    sys_mem_set_u8(path, 8, 46)
+
+    let mut attempt = 0
+    while attempt < 32 {
+        if sys_getrandom(rnd, 10) != 10 {
+            sys_munmap(buf, 4096)
+            return 1
+        }
+        let mut i = 0
+        while i < 10 {
+            let b = sys_mem_get_u8(rnd, i)
+            sys_mem_set_u8(path, 9 + i, rand_alnum(b))
+            i += 1
+        }
+        sys_mem_set_u8(path, 19, 0)
+        // O_RDWR|O_CREAT|O_EXCL = 2 | 64 | 128 = 194, mode 0600 = 384
+        let fd = sys_open_cstr(path, 194, 384)
+        if fd >= 0 {
+            sys_close(fd)
+            sys_write_buf(1, path, 19)
+            sys_write_byte(10)
+            sys_munmap(buf, 4096)
+            return 0
+        }
+        attempt += 1
+    }
+    sys_write_str(2, "axon-mktemp: failed to create temp file\n")
+    sys_munmap(buf, 4096)
+    1
+}

@@ -1,0 +1,22 @@
+// os/coreutils/axon_yes.ax — Zero-glibc verified Axon OS `yes` (< 1 KB static ELF64).
+// Repeatedly writes `argv[1]` (or "y") + '\n' to stdout until downstream closes the pipe.
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    while true {
+        let mut r = 0
+        if argc >= 2 {
+            r = sys_write_argv(1, argv, 1)
+        } else {
+            r = sys_write_fd(1, 121)
+        }
+        if r <= 0 {
+            return 0
+        }
+        if sys_write_fd(1, 10) <= 0 {
+            return 0
+        }
+    }
+    0
+}

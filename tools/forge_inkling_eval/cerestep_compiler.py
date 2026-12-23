@@ -144,6 +144,16 @@ def analyze_incremental_graph(
         sdpa_hits = len(re.findall(r"scaled_dot_product_attention\s*\(", src))
         cumsum_hits = len(re.findall(r"\bcumsum\s*\(", src))
 
+    # Detect exact 1-step causal shift idiom: F.pad(h[:, :-1, :], (0, 0, 1, 0), value=0.0)
+    try:
+        src_all = inspect.getsource(type(mod))
+    except Exception:
+        src_all = ""
+    n_shift1 = len(re.findall(
+        r"F\.pad\(\s*\w+\[\s*:\s*,\s*:-1\s*,\s*:\s*\]\s*,\s*\(\s*0\s*,\s*0\s*,\s*1\s*,\s*0\s*\)",
+        src_all,
+    ))
+
     n_heads_attr = int(getattr(mod, "n_heads", 4) or 4)
     head_dim_est = max(1, d_model // max(1, n_heads_attr))
     for i in range(sdpa_hits):
@@ -163,10 +173,12 @@ def analyze_incremental_graph(
         })
 
     measured_kv_bytes = sum(int(op["kv_bytes_per_token"]) for op in kv_ops)
+    shift1_bytes = n_shift1 * d_model * eb
     fixed_state_bytes = (
         sum(int(op["fixed_state_bytes"]) for op in conv_ops)
         + sum(int(op["fixed_state_bytes"]) for op in rnn_ops)
         + sum(int(op["fixed_state_bytes"]) for op in cumsum_ops)
+        + shift1_bytes
     )
     reported_kv = None
     if hasattr(mod, "kv_bytes_per_token") and callable(mod.kv_bytes_per_token):
@@ -188,6 +200,7 @@ def analyze_incremental_graph(
         "conv_ops": conv_ops,
         "rnn_ops": rnn_ops,
         "cumsum_ops": cumsum_ops,
+        "shift1_ops": n_shift1,
         "stateless_ops_count": stateless_count,
         "measured_kv_bytes_per_token": measured_kv_bytes,
         "fixed_state_bytes": fixed_state_bytes,
@@ -208,6 +221,7 @@ class CereStepState:
     conv_buffers: dict[str, torch.Tensor] = field(default_factory=dict)
     rnn_states: dict[str, Any] = field(default_factory=dict)
     cumsum_states: dict[str, torch.Tensor] = field(default_factory=dict)
+    shift1_buffers: dict[str, torch.Tensor] = field(default_factory=dict)
 
 
 class CereStepRuntime:
@@ -236,7 +250,7 @@ class CereStepRuntime:
         orig_arange = torch.arange
         orig_mod_forwards: list[tuple[nn.Module, Any]] = []
 
-        counters = {"sdpa": 0, "cumsum": 0, "conv": 0, "rnn": 0}
+        counters = {"sdpa": 0, "cumsum": 0, "conv": 0, "rnn": 0, "shift1": 0}
         step_idx = state.step_idx
 
         def _inc_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kwargs):
@@ -271,6 +285,50 @@ class CereStepRuntime:
             return res
 
         def _inc_pad(inp, pad, mode="constant", value=None):
+            # Exact 1-step causal shift idiom: F.pad(h[:, :-1, :], (0, 0, 1, 0), value=0.0)
+            # Reconstruct the dropped current/last token directly from the view's underlying storage
+            # via bounded torch.as_strided so unmodified PyTorch models achieve 0.0 incremental error.
+            if (
+                mode == "constant"
+                and (value is None or value == 0 or value == 0.0)
+                and inp.ndim == 3
+                and len(pad) == 4
+                and tuple(pad) == (0, 0, 1, 0)
+            ):
+                B, L, D = int(inp.shape[0]), int(inp.shape[1]), int(inp.shape[2])
+
+                def _reconstruct_tok(t_idx: int) -> torch.Tensor | None:
+                    if B <= 0 or D <= 0:
+                        return None
+                    try:
+                        st_b, st_t, st_d = inp.stride()
+                        off = int(inp.storage_offset()) + int(t_idx) * int(st_t)
+                        storage_elems = int(inp.untyped_storage().nbytes()) // max(1, int(inp.element_size()))
+                        max_idx = off + (B - 1) * max(0, int(st_b)) + (D - 1) * max(0, int(st_d))
+                        if off >= 0 and max_idx < storage_elems:
+                            return torch.as_strided(inp, (B, 1, D), (st_b, st_t, st_d), off).clone().detach()
+                    except Exception:
+                        return None
+                    return None
+
+                if seq_len_in == 1 and L == 0:
+                    key = f"shift1_{counters['shift1']}"
+                    counters["shift1"] += 1
+                    cur_tok = _reconstruct_tok(0)
+                    if cur_tok is None:
+                        cur_tok = torch.zeros(B, 1, D, device=inp.device, dtype=inp.dtype)
+                    prev_tok = state.shift1_buffers.get(key)
+                    if prev_tok is None:
+                        prev_tok = torch.zeros(B, 1, D, device=inp.device, dtype=inp.dtype)
+                    state.shift1_buffers[key] = cur_tok
+                    return prev_tok
+                if seq_len_in > 1 and L == seq_len_in - 1:
+                    key = f"shift1_{counters['shift1']}"
+                    counters["shift1"] += 1
+                    last_tok = _reconstruct_tok(seq_len_in - 1)
+                    if last_tok is not None:
+                        state.shift1_buffers[key] = last_tok
+                    return orig_pad(inp, pad, mode=mode, value=value)
             # When an unmodified causal Conv1d forward calls F.pad(h, (k-1, 0)) during 1-token step,
             # pass through unchanged because the Conv1d ring buffer injects the true left history!
             if (
@@ -511,6 +569,9 @@ def emit_cered_cpp_scaffold(name: str, d_model: int, state_spec: dict[str, Any])
     for i, cs in enumerate(state_spec.get("cumsum_ops") or []):
         fields.append(f"  // Running O(1) prefix accumulator ({cs['name']}): [{cs['d_model']}]")
         fields.append(f"  float* cumsum_acc_{i} = nullptr;  // {cs['fixed_state_bytes']} bytes @ fp16")
+    for i in range(int(state_spec.get("shift1_ops") or 0)):
+        fields.append(f"  // Causal 1-step predecessor shift register #{i}: [{d_model}]")
+        fields.append(f"  float* shift1_buf_{i} = nullptr;  // {d_model * 2} bytes @ fp16")
     for i, kv in enumerate(state_spec.get("kv_ops") or []):
         fields.append(f"  // KV Cache ({kv['name']}): heads={kv['n_heads']} head_dim={kv['head_dim']} ({kv['kv_bytes_per_token']} B/tok)")
         fields.append(f"  void* k_cache_{i} = nullptr;")
@@ -614,11 +675,39 @@ def run_self_test() -> dict[str, Any]:
             a = a.transpose(1, 2).reshape(B, T, D)
             return x + 0.35 * self.out(a)
 
+    class _CausalPrhOrthogonalMixer(nn.Module):
+        """PRH (Permutation-Rotate-Orthogonal) mixer with an explicit causal 1-step
+        shift via F.pad(h[:, :-1, :], (0, 0, 1, 0), value=0.0) used to build a
+        zero-padded hidden state before a depth-2 GRU + running-mean gate."""
+        is_causal = True
+
+        def __init__(self, d: int):
+            super().__init__()
+            self.norm = nn.LayerNorm(d)
+            self.gru = nn.GRU(d, d, batch_first=True)
+            self.gate = nn.Linear(d, 1)
+            self.val = nn.Linear(d, d)
+
+        def kv_bytes_per_token(self) -> int:
+            return 0
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            B, T, D = x.shape
+            h = self.norm(x)
+            # Exact 1-step causal shift: prev token hidden state, zero-padded at front
+            h_prev = F.pad(h[:, :-1, :], (0, 0, 1, 0), value=0.0)
+            g, _ = self.gru(h + h_prev)
+            steps = torch.arange(1, T + 1, device=x.device, dtype=x.dtype).view(1, T, 1)
+            pmean = torch.cumsum(g, dim=1) / steps
+            anom = torch.sigmoid(self.gate(g - pmean))
+            return x + 0.5 * (self.val(g) * anom)
+
     torch.manual_seed(42)
     cases = [
         ("causal_conv_householder", _CausalConvHouseholder(d_model), 0),
         ("causal_gru_running_mean", _CausalGruRunningMean(d_model), 0),
         ("causal_sdpa_mixer", _CausalSdpaMixer(d_model, n_heads=4), 2 * d_model * 2),
+        ("causal_prh_orthogonal_mixer", _CausalPrhOrthogonalMixer(d_model), 0),
     ]
     results: dict[str, Any] = {}
     for cname, mod, expected_kv in cases:

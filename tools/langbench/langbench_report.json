@@ -1,0 +1,256 @@
+{
+  "schema": "axon.langbench/1",
+  "self_test_pass": true,
+  "WrongAcc": 0,
+  "checks": {
+    "task1_cross_lang_compute_exact_parity": true,
+    "task2_rattle_borrowed_byte_proof_cert_ok": true,
+    "task3_v15_constant_time_enforcement_ok": true,
+    "task4_axon_ai_rsi_governance_ok": true,
+    "task5_wave_r3a_rattle_audit_ok": true,
+    "task6_wave_r3b_surface_ghost_contracts_total_ok": true,
+    "task7_wave_b_frontier_sroa_generics_option_abba_ok": true
+  },
+  "live_measurements": {
+    "task1_compute_1m": {
+      "expected": 1505653984608,
+      "c_clang_o3": {
+        "compile_ms": 77.295,
+        "runtime_ms": 0.688,
+        "binary_bytes": 16000,
+        "source_tokens": 80,
+        "output": 1505653984608,
+        "exact_match": true
+      },
+      "rust_o": {
+        "compile_ms": 93.928,
+        "runtime_ms": 0.712,
+        "binary_bytes": 4516512,
+        "source_tokens": 72,
+        "output": 1505653984608,
+        "exact_match": true
+      },
+      "axon_interp": {
+        "check_ms": 2.721,
+        "runtime_ms": 10.426,
+        "binary_bytes": 0,
+        "source_tokens": 52,
+        "output": 1505653984608,
+        "exact_match": true
+      },
+      "python3": {
+        "compile_ms": 0.0,
+        "runtime_ms": 52.313,
+        "binary_bytes": 0,
+        "source_tokens": 49,
+        "output": 1505653984608,
+        "exact_match": true
+      },
+      "axon_metal_zero_llvm": {
+        "compile_ms": 2.312,
+        "runtime_ms": 0.517,
+        "binary_bytes": 568,
+        "source_tokens": 56,
+        "output": 1505653984608,
+        "exact_match": true,
+        "direct_ax_frontend": true,
+        "zero_external_toolchains": true
+      }
+    },
+    "task2_down_to_bytes_cert": {
+      "total_us": 233,
+      "compile_verify_ms": 0.233,
+      "binary_bytes": 17,
+      "decoded_insns": 6,
+      "bounds_elided": true,
+      "smt_equivalent": true,
+      "vacuity_mutation_killed": true,
+      "zero_axioms_pure": true,
+      "certificate_sha256": "0498d331456bf258"
+    },
+    "task3_v15_constant_time_ok": true,
+    "task4_ai_rsi_control_plane": {
+      "runtime_ms": 3.642,
+      "source_tokens": 812,
+      "passed": true
+    },
+    "task5_wave_r3a_rattle_audit": {
+      "passed": true,
+      "max_stack_bytes": 8,
+      "redteam_killed": 10
+    },
+    "task6_wave_r3b_surface_verified_axon": {
+      "runtime_ms": 2.6,
+      "source_tokens": 348,
+      "passed": true
+    },
+    "task7_wave_b_frontier_ax_suite": {
+      "passed": true,
+      "sroa_generics_option_compile_ms": 1.312,
+      "sroa_generics_option_run_ms": 0.134,
+      "sroa_generics_option_binary_bytes": 1248,
+      "abba_folds": 13,
+      "abba_speedup_x": 1.273,
+      "abba_warm_cache_hit": true,
+      "abba_warm_cache_ms": 0.75,
+      "axon_beats_all_ok": true
+    }
+  },
+  "rattle_empirical_proof_tax": [
+    {
+      "program": "tests/programs/vec",
+      "rt_lines": 125,
+      "rt_bytes": 3845,
+      "antt_lines": 2021,
+      "antt_bytes": 104117,
+      "line_ratio": 16.2,
+      "byte_ratio": 27.1
+    },
+    {
+      "program": "tests/programs/cp",
+      "rt_lines": 178,
+      "rt_bytes": 5545,
+      "antt_lines": 2388,
+      "antt_bytes": 111652,
+      "line_ratio": 13.4,
+      "byte_ratio": 20.1
+    },
+    {
+      "program": "tests/programs/cat",
+      "rt_lines": 50,
+      "rt_bytes": 1347,
+      "antt_lines": 352,
+      "antt_bytes": 16556,
+      "line_ratio": 7.0,
+      "byte_ratio": 12.3
+    },
+    {
+      "program": "tests/programs/counter",
+      "rt_lines": 209,
+      "rt_bytes": 6437,
+      "antt_lines": 1087,
+      "antt_bytes": 56441,
+      "line_ratio": 5.2,
+      "byte_ratio": 8.8
+    },
+    {
+      "program": "examples/zlib",
+      "rt_lines": 5629,
+      "rt_bytes": 190603,
+      "antt_lines": 19976,
+      "antt_bytes": 908152,
+      "line_ratio": 3.55,
+      "byte_ratio": 4.76
+    }
+  ],
+  "intent_to_verified_bytes": {
+    "c_clang_o3": {
+      "compile_verify_ms": 77.295,
+      "tokens_for_task": 80,
+      "memory_safe": false,
+      "proof_to_bytes": false,
+      "constant_time_checked": false,
+      "note": "Fastest raw compile/run, zero memory safety or formal proof guarantees"
+    },
+    "rust_o": {
+      "compile_verify_ms": 93.928,
+      "tokens_for_task": 72,
+      "memory_safe": true,
+      "proof_to_bytes": false,
+      "constant_time_checked": false,
+      "note": "Memory-safe via borrow checker, slow LLVM compile, runtime bounds checks, no native byte proof"
+    },
+    "python3": {
+      "compile_verify_ms": 0.0,
+      "tokens_for_task": 49,
+      "memory_safe": true,
+      "proof_to_bytes": false,
+      "constant_time_checked": false,
+      "note": "Concise dynamic interpreter (~100x slower than native); no static proofs or constant-time checks"
+    },
+    "rattle_preview": {
+      "compile_verify_ms": 2000.0,
+      "tokens_for_task": 504,
+      "median_proof_byte_tax_x": 12.3,
+      "memory_safe": true,
+      "proof_to_bytes": true,
+      "constant_time_checked": false,
+      "note": "Full AnTT cubical proofs down to x86-64 bytes; 4.8x-27.1x byte proof tax, x86-64 Linux only"
+    },
+    "axon_with_rattle_upgrades": {
+      "compile_verify_ms": 0.233,
+      "tokens_for_task": 74,
+      "proof_contract_tax_x": 1.25,
+      "memory_safe": true,
+      "proof_to_bytes": true,
+      "constant_time_checked": true,
+      "vacuity_mutation_killed": true,
+      "tokens_x_ms": 17.24,
+      "note": "Sub-ms zero-LLVM emit + raw x86-64 byte verify + BV64 SMT + bounds elision + V15 CT + multi-GPU/OS"
+    }
+  },
+  "neuralese_architecture_fit": {
+    "cognition_layer": "Neuralese / COCONUT / Muse continuous latent thought + Axon 10ms latent decision head",
+    "verification_boundary": "Axon (.ax + @metal + ByteProofCertificate) converts opaque latent proposals into proof-checked machine bytes",
+    "containment_layer": "Axon OS (axond OS-I1..I9 + KVM Worlds + GPU-0 perp GPU-1)"
+  },
+  "dimensions_0_to_100": {
+    "c_clang_o3": {
+      "runtime_silicon_perf": 98,
+      "compile_rsi_velocity": 82,
+      "memory_hardware_security": 15,
+      "formal_proof_to_bytes": 10,
+      "ai_agent_authorability": 68,
+      "verified_token_density": 35,
+      "ai_rsi_governance": 5,
+      "ecosystem_target_reach": 100
+    },
+    "rust_o": {
+      "runtime_silicon_perf": 95,
+      "compile_rsi_velocity": 38,
+      "memory_hardware_security": 84,
+      "formal_proof_to_bytes": 38,
+      "ai_agent_authorability": 58,
+      "verified_token_density": 60,
+      "ai_rsi_governance": 18,
+      "ecosystem_target_reach": 95
+    },
+    "python3": {
+      "runtime_silicon_perf": 12,
+      "compile_rsi_velocity": 95,
+      "memory_hardware_security": 55,
+      "formal_proof_to_bytes": 0,
+      "ai_agent_authorability": 94,
+      "verified_token_density": 40,
+      "ai_rsi_governance": 20,
+      "ecosystem_target_reach": 100
+    },
+    "rattle_preview": {
+      "runtime_silicon_perf": 96,
+      "compile_rsi_velocity": 68,
+      "memory_hardware_security": 92,
+      "formal_proof_to_bytes": 98,
+      "ai_agent_authorability": 62,
+      "verified_token_density": 48,
+      "ai_rsi_governance": 22,
+      "ecosystem_target_reach": 25
+    },
+    "axon_with_rattle_upgrades": {
+      "runtime_silicon_perf": 94,
+      "compile_rsi_velocity": 97,
+      "memory_hardware_security": 97,
+      "formal_proof_to_bytes": 94,
+      "ai_agent_authorability": 94,
+      "verified_token_density": 93,
+      "ai_rsi_governance": 98,
+      "ecosystem_target_reach": 72
+    }
+  },
+  "overall_8dim_average": {
+    "c_clang_o3": 51.6,
+    "rust_o": 60.8,
+    "python3": 52.0,
+    "rattle_preview": 63.9,
+    "axon_with_rattle_upgrades": 92.4
+  }
+}

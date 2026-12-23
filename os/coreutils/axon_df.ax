@@ -1,0 +1,44 @@
+// os/coreutils/axon_df.ax — Zero-glibc verified Axon OS `df` via Linux `SYS_statfs`.
+// Reports 1K-blocks total, used, and available for `argv[1]` (or `/`).
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    let arena = sys_mmap_anon(8192)
+    if arena <= 0 { return 1 }
+    let path = arena
+    let stfs = arena + 4096
+    if argc < 2 {
+        sys_mem_set_u8(path, 0, 47)
+        sys_mem_set_u8(path, 1, 0)
+    } else {
+        let mut k = 0
+        while k < 4095 {
+            let ch = sys_argv_byte(argv, 1, k)
+            if ch <= 0 { break }
+            sys_mem_set_u8(path, k, ch)
+            k += 1
+        }
+        sys_mem_set_u8(path, k, 0)
+    }
+    if sys_statfs_cstr(path, stfs) != 0 {
+        sys_write_str(2, "axon-df: statfs failed\n")
+        sys_munmap(arena, 8192)
+        return 1
+    }
+    // Linux x86_64 struct statfs: f_bsize @ idx 1, f_blocks @ idx 2, f_bfree @ idx 3, f_bavail @ idx 4
+    let bsize = sys_mem_get_i64(stfs, 1)
+    let blocks = sys_mem_get_i64(stfs, 2)
+    let bfree = sys_mem_get_i64(stfs, 3)
+    let bavail = sys_mem_get_i64(stfs, 4)
+    let total_kb = (blocks * bsize) >> 10
+    let used_kb = ((blocks - bfree) * bsize) >> 10
+    let avail_kb = (bavail * bsize) >> 10
+    sys_write_str(1, "total_kb=")
+    sys_write_i64(total_kb)
+    sys_write_str(1, "used_kb=")
+    sys_write_i64(used_kb)
+    sys_write_str(1, "avail_kb=")
+    sys_write_i64(avail_kb)
+    sys_munmap(arena, 8192)
+    0
+}

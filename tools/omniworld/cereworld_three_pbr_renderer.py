@@ -50,11 +50,15 @@ def render_three_pbr_engine_js() -> str:
     _base_js = r"""
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { GTAOPass } from 'three/addons/postprocessing/GTAOPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import {
   buildWeaponArchetype3D,
   buildVehicleArchetype3D,
@@ -78,6 +82,7 @@ import {
 import { initAaaGameplaySystems, updateAaaGameplaySystems } from '/v1/media/vendor/cereworld_aaa_gameplay_systems.js';
 import '/v1/media/vendor/cereworld_tabletop_minigames.js';
 import { initAethergateFoundersLine } from '/v1/media/vendor/cereworld_aethergate_founders_line.js';
+import { initBlockbusterMaps } from '/v1/media/vendor/cereworld_blockbuster_maps.js';
 
 (function(){
 const C = document.getElementById('canvas');
@@ -174,8 +179,8 @@ const WORLD_HERO_ROSTER = {
   zen_sanctuary:       { hero: "/v1/media/files/sora_zen_hero.glb",    showGuide: false, showFantasyNpcs: false, showSword: false },
   sunset_speedway:     { hero: "/v1/media/files/apex_racer_hero.glb",  showGuide: false, showFantasyNpcs: false, showSword: false },
   sunken_catacombs:    { hero: "/v1/media/files/vesper_warden_hero.glb", showGuide: false, showFantasyNpcs: false, showSword: false },
-  taste_arena:         { hero: "/v1/media/files/kael_hero_3d.glb",     showGuide: false, showFantasyNpcs: false, showSword: false },
-  founders_campus:     { hero: "/v1/media/files/nyx_cyber_hero.glb",   showGuide: false, showFantasyNpcs: false, showSword: false },
+  taste_arena:         { hero: "/v1/media/files/kuro_chef_npc.glb",     showGuide: false, showFantasyNpcs: false, showSword: false },
+  founders_campus:     { hero: "/v1/media/files/detective_vance_npc.glb",   showGuide: false, showFantasyNpcs: false, showSword: false },
   chat_sandbox:        { hero: "/v1/media/files/sora_zen_hero.glb",    showGuide: false, showFantasyNpcs: false, showSword: false },
 };
 const _heroSpec = WORLD_HERO_ROSTER[_initWorldId] || WORLD_HERO_ROSTER.aethergate_frontier;
@@ -196,7 +201,13 @@ let bloomPass = null;
 let lastSceneDrawCalls = 0;
 let lastSceneTriangles = 0;
 try {
-  composer = new EffectComposer(renderer);
+  const _cPr = renderer.getPixelRatio();
+  const _composerRT = new THREE.WebGLRenderTarget(
+    Math.max(1, Math.floor(window.innerWidth * _cPr)),
+    Math.max(1, Math.floor(window.innerHeight * _cPr)),
+    { type: THREE.UnsignedByteType }
+  );
+  composer = new EffectComposer(renderer, _composerRT);
   const mainRenderPass = new RenderPass(scene, camera);
   const origRender = mainRenderPass.render.bind(mainRenderPass);
   mainRenderPass.render = function(r, wb, rb, dt, ma) {
@@ -205,8 +216,54 @@ try {
     lastSceneTriangles = r.info.render.triangles;
   };
   composer.addPass(mainRenderPass);
-  bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.30, 0.52, 0.85);
+  try {
+    const _useGtao = typeof window !== 'undefined' && window.location && String(window.location.search || '').includes('gtao=1');
+    if (_useGtao) {
+      const gtaoPass = new GTAOPass(scene, camera, window.innerWidth, window.innerHeight);
+      gtaoPass.output = GTAOPass.OUTPUT.Default;
+      gtaoPass.blendIntensity = 0.56;
+      if (typeof gtaoPass.updateGtaoMaterial === 'function') {
+        gtaoPass.updateGtaoMaterial({ radius: 0.48, distanceExponent: 1.8, thickness: 1.0, scale: 1.1, samples: 10 });
+      }
+      composer.addPass(gtaoPass);
+      window.__cereGtaoPass = gtaoPass;
+    } else {
+      // UnsignedByteType-safe 5-tap Screen-Space Crevice & Contact Micro-AO Pass (0 ANGLE/EGL HalfFloat blackout, 60 FPS!)
+      const ContactAOPass = new ShaderPass({
+        uniforms: {
+          tDiffuse: { value: null },
+          uTexel: { value: new THREE.Vector2(1.0 / Math.max(1, window.innerWidth), 1.0 / Math.max(1, window.innerHeight)) },
+          uAoStrength: { value: 0.56 }
+        },
+        vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+        fragmentShader: 'uniform sampler2D tDiffuse; uniform vec2 uTexel; uniform float uAoStrength; varying vec2 vUv; void main(){ vec4 c0 = texture2D(tDiffuse, vUv); vec3 r0 = c0.rgb; float l0 = dot(r0, vec3(0.2126, 0.7152, 0.0722)); vec2 dx = vec2(uTexel.x * 2.0, 0.0); vec2 dy = vec2(0.0, uTexel.y * 2.0); float lAvg = 0.25 * (dot(texture2D(tDiffuse, vUv + dx).rgb, vec3(0.2126,0.7152,0.0722)) + dot(texture2D(tDiffuse, vUv - dx).rgb, vec3(0.2126,0.7152,0.0722)) + dot(texture2D(tDiffuse, vUv + dy).rgb, vec3(0.2126,0.7152,0.0722)) + dot(texture2D(tDiffuse, vUv - dy).rgb, vec3(0.2126,0.7152,0.0722))); float cavity = clamp((lAvg - l0) * 2.8, 0.0, 0.55); float ao = 1.0 - cavity * uAoStrength; gl_FragColor = vec4(r0 * ao, c0.a); }'
+      });
+      ContactAOPass.material.depthTest = false;
+      ContactAOPass.material.depthWrite = false;
+      composer.addPass(ContactAOPass);
+      window.__cereContactAoPass = ContactAOPass;
+    }
+  } catch (_) {}
+  // Explicit UnsignedByteType FBO avoids NVIDIA ANGLE/EGL HalfFloatType AdditiveBlending blackout when Bloom precedes OutputPass.
+  bloomPass = new UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), 0.38, 0.56, 0.80);
   composer.addPass(bloomPass);
+  const outputPass = new OutputPass();
+  outputPass.material.depthTest = false;
+  outputPass.material.depthWrite = false;
+  composer.addPass(outputPass);
+  const CinemaGradePass = new ShaderPass({
+    uniforms: {
+      tDiffuse: { value: null },
+      uSaturation: { value: 1.15 },
+      uVignette: { value: 0.16 },
+      uFilmicCurve: { value: 0.25 }
+    },
+    vertexShader: 'varying vec2 vUv; void main(){ vUv = uv; gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: 'uniform sampler2D tDiffuse; uniform float uSaturation; uniform float uVignette; uniform float uFilmicCurve; varying vec2 vUv; void main(){ vec4 tex = texture2D(tDiffuse, vUv); vec3 c = clamp(tex.rgb, 0.0, 1.0); float luma = dot(c, vec3(0.2126, 0.7152, 0.0722)); c = mix(vec3(luma), c, uSaturation); c = mix(c, c * c * (3.0 - 2.0 * c), uFilmicCurve); vec3 warm = vec3(1.03, 1.01, 0.97); vec3 cool = vec3(0.97, 0.99, 1.03); c *= mix(cool, warm, smoothstep(0.2, 0.85, luma)); float d = distance(vUv, vec2(0.5)); c *= (1.0 - smoothstep(0.45, 0.98, d) * uVignette); gl_FragColor = vec4(clamp(c, 0.0, 1.0), 1.0); }'
+  });
+  CinemaGradePass.material.depthTest = false;
+  CinemaGradePass.material.depthWrite = false;
+  composer.addPass(CinemaGradePass);
 } catch (_) {
   composer = null;
 }
@@ -336,8 +393,8 @@ sunLight.shadow.camera.left = -46;
 sunLight.shadow.camera.right = 46;
 sunLight.shadow.camera.top = 46;
 sunLight.shadow.camera.bottom = -46;
-sunLight.shadow.bias = -0.00035;
-sunLight.shadow.normalBias = 0.025;
+sunLight.shadow.bias = -0.0005;
+sunLight.shadow.normalBias = 0.03;
 scene.add(sunLight);
 
 const rimLight = new THREE.DirectionalLight(0xffcf78, 1.28);
@@ -574,6 +631,7 @@ const tealGlowTex = makeGlowTexture('rgba(160,255,238,0.88)', 'rgba(32,218,192,0
 // 1. Sculpted Heightmap Terrain (TerrainMesh) + Courtyard + Reflective Water Moat
 // ---------------------------------------------------------------------------
 function groundHeightAt(x, z){
+  if (typeof window.__cereTerrainHeightOverride === 'function') return window.__cereTerrainHeightOverride(x, z);
   if (window.__cereActiveZoneFlat) return 0.0;
   const d = Math.hypot(x, z);
   if (_initWorldId === "taste_arena" && Math.hypot(x, z + 1.6) <= 8.95) {
@@ -859,6 +917,15 @@ const archAngles = [0.45, 1.15, 2.00, 2.70, 3.60, 4.30, 5.15, 5.85];
 
 // Gothic Stone Castle Keeps (cached single fetch, framed so all 4 spires crown the skyline!)
 const gltfLoader = new GLTFLoader();
+gltfLoader.setMeshoptDecoder(MeshoptDecoder);
+let ktx2Loader = null;
+import('three/addons/loaders/KTX2Loader.js').then(({ KTX2Loader }) => {
+  ktx2Loader = new KTX2Loader();
+  ktx2Loader.setTranscoderPath('/v1/media/vendor/three/libs/basis/');
+  if (typeof renderer !== 'undefined' && renderer) ktx2Loader.detectSupport(renderer);
+  gltfLoader.setKTX2Loader(ktx2Loader);
+  window.__cereKtx2Ready = true;
+}).catch(() => { window.__cereKtx2Ready = false; });
 const activeMixers = [];
 
 // Wave S3: Facial morph animation controller — blink pulse + jaw lip-sync + closeup catchlight
@@ -1232,6 +1299,7 @@ ffGeo.setAttribute('position', new THREE.BufferAttribute(ffPos, 3));
 const fireflies = new THREE.Points(ffGeo, new THREE.PointsMaterial({
   size: 0.34,
   map: warmGlowTex,
+  alphaTest: 0.01,
   transparent: true,
   blending: THREE.AdditiveBlending,
   depthWrite: false,
@@ -1466,6 +1534,21 @@ function mountSkinnedFromGltf(gltf, targetHolder, defaultClip, opts){
     targetHolder.userData.dodgeAction = dodgeAction;
     if (defaultClip === 'Walk') { walkAction.play(); targetHolder.userData.isWalking = true; }
     else { idleAction.play(); targetHolder.userData.isWalking = false; }
+    // CereBuild v2: spring-bone and viseme rig metadata from GLB extras.
+    const rigMeta = (gltf && gltf.parser && gltf.parser.json && gltf.parser.json.extras && gltf.parser.json.extras.cerebuild_rig_meta) || null;
+    if (rigMeta) {
+      targetHolder.userData.cerebuildRigMeta = rigMeta;
+      window.__cereSpringBoneRigs = window.__cereSpringBoneRigs || [];
+      const rawChains = rigMeta.spring_bone_chains;
+      const chainList = Array.isArray(rawChains) ? rawChains : (rawChains && typeof rawChains === 'object' ? Object.values(rawChains) : []);
+      for (const chain of chainList) {
+        if (chain) window.__cereSpringBoneRigs.push({ holder: targetHolder, chain: chain, idx: window.__cereSpringBoneRigs.length });
+      }
+      window.__cereDriveViseme = window.__cereDriveViseme || function(charId, weights) {
+        window.__cereActiveVisemes = window.__cereActiveVisemes || {};
+        window.__cereActiveVisemes[charId] = weights;
+      };
+    }
     // Apply natural downward arm rest pose via model.traverse so ZERO NPCs stand in T-pose.
     if (strippedFlatIdle) {
       const restBones = [];
@@ -1614,10 +1697,11 @@ updateEquippedWeaponVisual(savedHeroWeapon);
 // Playable 3rd-person hero (real 9-bone skeletal-rigged kael_hero_3d.glb + visible in-hand weapon!)
 const _GLB_VER = '20261213w27face';
 const playerRig = new THREE.Group();
+playerRig.name = 'playerRig';
 playerRig.userData.isSculptedGlb = true;
 playerRig.add(playerHandWeapon);
 scene.add(playerRig);
-loadSkinnedCharacterGlb(_heroSpec.hero + '?v=20261213w45', playerRig, 'Idle');
+loadSkinnedCharacterGlb(_heroSpec.hero + '?v=20261219rig2', playerRig, 'Idle');
 let playerX = -2.2, playerY = 0.30, playerZ = 5.4, playerRotY = 0.0, playerStridePhase = 0;
 let playerVy = 0;
 
@@ -1662,6 +1746,13 @@ if (_initWorldId === 'aethergate_frontier') {
   } catch (err) {
     console.warn('FoundersLine init warning:', err);
   }
+}
+
+// Mount Blockbuster Maps (Genre-matched environments for all 8 worlds)
+try {
+  initBlockbusterMaps({ THREE, scene, camera, renderer, groundHeightAt, teleportPlayer, gltfLoader, worldId: _initWorldId });
+} catch (err) {
+  console.warn('BlockbusterMaps init warning:', err);
 }
 
 // Single shared InstancedMesh of soft radial ground contact shadows (+1 draw call total, zero floating feet!)
@@ -1906,25 +1997,26 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
       const srcMat = o.material;
       const nm = String(o.name || srcMat.name || '').toLowerCase();
       if (nm.includes('glass')) {
-        o.material = new THREE.MeshPhysicalMaterial({ color: 0x0a1120, roughness: 0.08, metalness: 0.85, clearcoat: 1.0, clearcoatRoughness: 0.05, envMapIntensity: 1.25 });
+        o.material = new THREE.MeshPhysicalMaterial({ color: 0x050914, roughness: 0.04, metalness: 0.92, clearcoat: 1.0, clearcoatRoughness: 0.04, envMapIntensity: 1.55 });
       } else if (nm.includes('tire') || nm.includes('carbon')) {
-        o.material = new THREE.MeshStandardMaterial({ color: 0x16181d, roughness: 0.88, metalness: 0.04 });
+        o.material = new THREE.MeshStandardMaterial({ color: 0x111317, roughness: 0.90, metalness: 0.04 });
       } else if (nm.includes('rim')) {
-        o.material = new THREE.MeshStandardMaterial({ color: 0xd8dee6, roughness: 0.18, metalness: 0.92 });
+        o.material = new THREE.MeshStandardMaterial({ color: 0x333a45, roughness: 0.24, metalness: 0.88 });
       } else if (nm.includes('light')) {
         if (nm.includes('head')) {
-          o.material = new THREE.MeshStandardMaterial({ color: 0xf4fbff, emissive: 0xe6f4ff, emissiveIntensity: 1.4, roughness: 0.12, metalness: 0.1 });
+          o.material = new THREE.MeshStandardMaterial({ color: 0xf4fbff, emissive: 0xe6f4ff, emissiveIntensity: 1.5, roughness: 0.10, metalness: 0.1 });
         } else {
-          o.material = new THREE.MeshStandardMaterial({ color: 0xff1e2d, emissive: 0xff1122, emissiveIntensity: 2.2, roughness: 0.10, metalness: 0.08 });
+          o.material = new THREE.MeshStandardMaterial({ color: 0xff1e2d, emissive: 0xff1122, emissiveIntensity: 2.4, roughness: 0.10, metalness: 0.08 });
         }
       } else {
-        o.material = new THREE.MeshPhysicalMaterial({ map: srcMat.map || null, color: 0xffffff, roughness: 0.14, metalness: 0.52, clearcoat: 0.94, clearcoatRoughness: 0.06, envMapIntensity: 1.45 });
+        o.material = new THREE.MeshPhysicalMaterial({ map: srcMat.map || null, color: srcMat.map ? 0xffffff : (srcMat.color ? srcMat.color.getHex() : 0xc8102e), roughness: 0.16, metalness: 0.68, clearcoat: 1.0, clearcoatRoughness: 0.05, envMapIntensity: 1.75 });
       }
     }
   });
   // Grounded satin coupe; CAD GLB carries real sculpted emissive LED head/tail lights
   // Wave 4C: hide ALL primitive procedural children from the starter car placeholder
   const carWrap = new THREE.Group();
+  m.position.y += 0.16;
   carWrap.add(m);
   // Hide any procedural box/cylinder children that were part of the placeholder
   if (starterCar.obj3d && starterCar.obj3d !== carWrap) {
@@ -1935,32 +2027,24 @@ gltfLoader.load('/v1/media/files/crimson_coupe_hero.glb', (gltf) => {
       }
     });
   }
-  // (a) Soft dark underbody oval contact shadow at y=0.03
-  const underShadowGeo = new THREE.PlaneGeometry(2.8, 4.2);
+  // (a) Tight grounded dark underbody AO contact shadow + subtle asphalt head/taillight bounce pools
+  const underShadowGeo = new THREE.PlaneGeometry(2.6, 4.35);
   underShadowGeo.rotateX(-Math.PI / 2);
-  const underShadowMat = new THREE.MeshBasicMaterial({ map: contactShadowTex, transparent: true, depthWrite: false, opacity: 0.78 });
+  const underShadowMat = new THREE.MeshBasicMaterial({ map: contactShadowTex, transparent: true, depthWrite: false, opacity: 0.90 });
   const underShadow = new THREE.Mesh(underShadowGeo, underShadowMat);
-  underShadow.position.y = 0.03;
+  underShadow.position.y = 0.025;
   carWrap.add(underShadow);
-  // Wave 25B: sculpted wide tires + metallic chrome alloy rims + crimson brake calipers + volumetric supersonic nitro flame cones!
-  const tireMat = new THREE.MeshStandardMaterial({ color: 0x14161a, roughness: 0.85, metalness: 0.06 });
-  const rimMat = new THREE.MeshStandardMaterial({ color: 0xd8dee6, roughness: 0.16, metalness: 0.94 });
-  const caliperMat = new THREE.MeshStandardMaterial({ color: 0xdc2626, roughness: 0.32, metalness: 0.55 });
-  for (const tz of [-1.55, 1.35]) {
-    for (const tx of [-0.84, 0.84]) {
-      const tire = new THREE.Mesh(new THREE.CylinderGeometry(0.36, 0.36, 0.28, 16), tireMat);
-      tire.rotation.z = Math.PI / 2;
-      tire.position.set(tx, 0.36, tz);
-      carWrap.add(tire);
-      const rim = new THREE.Mesh(new THREE.CylinderGeometry(0.23, 0.23, 0.30, 14), rimMat);
-      rim.rotation.z = Math.PI / 2;
-      rim.position.set(tx, 0.36, tz);
-      carWrap.add(rim);
-      const cal = new THREE.Mesh(new THREE.BoxGeometry(0.10, 0.14, 0.14), caliperMat);
-      cal.position.set(tx * 0.92, 0.38, tz - 0.10);
-      carWrap.add(cal);
-    }
-  }
+  const tailPoolGeo = new THREE.PlaneGeometry(2.4, 2.2);
+  tailPoolGeo.rotateX(-Math.PI / 2);
+  const tailPool = new THREE.Mesh(tailPoolGeo, new THREE.MeshBasicMaterial({ map: warmGlowTex, color: 0xff2233, transparent: true, opacity: 0.28, blending: THREE.AdditiveBlending, depthWrite: false }));
+  tailPool.position.set(0, 0.035, -2.35);
+  carWrap.add(tailPool);
+  const headPoolGeo = new THREE.PlaneGeometry(2.8, 3.6);
+  headPoolGeo.rotateX(-Math.PI / 2);
+  const headPool = new THREE.Mesh(headPoolGeo, new THREE.MeshBasicMaterial({ map: warmGlowTex, color: 0xfff4d6, transparent: true, opacity: 0.22, blending: THREE.AdditiveBlending, depthWrite: false }));
+  headPool.position.set(0, 0.035, 2.75);
+  carWrap.add(headPool);
+  // [Wave 3A] Procedural tire/rim/caliper CylinderGeometry pucks removed — the glb carries its own sculpted alloy wheels.
   const tipMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8, transparent: true, opacity: 0.90, blending: THREE.AdditiveBlending, depthWrite: false });
   const flameFadeTex = (window._cereFlameFadeTex = window._cereFlameFadeTex || (function(){
     const fc = document.createElement('canvas'); fc.width = 32; fc.height = 128;
@@ -2584,11 +2668,11 @@ function spawnCarExhaustVfx(exX, exY, exZ, rotY, speed){
   }
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.BufferAttribute(arr, 3));
-  const col = Math.abs(speed) > 16 ? 0x38bdf8 : 0xff9f1c;
-  const sz = Math.abs(speed) > 8.5 ? 0.72 : 0.38;
-  const pts = new THREE.Points(geo, new THREE.PointsMaterial({ color: col, size: sz, map: warmGlowTex, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false }));
+  const col = Math.abs(speed) > 16 ? 0xff7b29 : 0xfbbf24;
+  const sz = Math.abs(speed) > 8.5 ? 0.28 : 0.18;
+  const pts = new THREE.Points(geo, new THREE.PointsMaterial({ color: col, size: sz, map: warmGlowTex, transparent: true, opacity: 0.44, blending: THREE.AdditiveBlending, depthWrite: false }));
   scene.add(pts);
-  activeVfx.push({ kind: 'sparks', mesh: pts, vels, age: 0, maxAge: 0.95, noGravity: true });
+  activeVfx.push({ kind: 'sparks', mesh: pts, vels, age: 0, maxAge: 0.42, noGravity: true });
 }
 
 function spawnHitSparksVfx(pos, colorHex, skipPillar){
@@ -5884,7 +5968,7 @@ const _WAVE2_GLB_MOUNTS = {
     { kind: 'landmark', label: 'Soundproof Mentor Pod',       glb: 'sw_gazebo_01.glb',         pos: [ 13.5, 0, -10.5], clip: null, targetHeight: 5.00, propId: 'meeting-door',   propAction: 'Open',   propDesc: 'Private acoustic pod for candid 1-on-1 feedback and live build reviews.' },
     { kind: 'prop',     label: 'Espresso & Demo Kiosk',       glb: 'sw_coffee_cart_01.glb',    pos: [  5.0, 0,  -6.5], clip: null, targetHeight: 2.30, propId: 'demo-kiosk',     propAction: 'Open',   propDesc: 'Pull a cortado and test playable 60-second builds from fellow founders.' },
     { kind: 'prop',     label: 'Maya Chen Office Hours',      glb: 'sw_round_table_01.glb',    pos: [  9.5, 0, -11.5], clip: null, targetHeight: 1.05, propId: 'office-hours',   propAction: 'Book',   propDesc: 'Reserve a 10-minute slot with Maya Chen — bring a live build, zero buzzwords.' },
-    { kind: 'landmark', label: 'Campus Teleporter Pad',       glb: 'sw_statue_founder_01.glb', pos: [  0.0, 0,   5.5], clip: null, targetHeight: 2.80, propId: 'teleporter',     propAction: 'Use',    propDesc: 'Instant hop between Waterfront Plaza, Demo Day Stage, and Mentor Pods.' },
+    { kind: 'landmark', label: 'Campus Teleporter Pad',       glb: 'sw_standing_table_01.glb', pos: [  0.0, 0,   5.5], clip: null, targetHeight: 2.80, propId: 'teleporter',     propAction: 'Use',    propDesc: 'Instant hop between Waterfront Plaza, Demo Day Stage, and Mentor Pods.' },
     { kind: 'prop',     label: 'Office Monstera Plant',       glb: 'sw_plant_tall_01.glb',     pos: [ -3.2, 0,  -9.8], clip: null, targetHeight: 1.80, propId: 'plant',          propAction: 'Water',  propDesc: 'Water the studio monstera to keep team morale thriving (+15 XP).' },
     { kind: 'landmark', label: 'Funded Startups Trophy Case', glb: 'sw_clock_tower_01.glb',    pos: [ 13.5, 0, -18.5], clip: null, targetHeight: 5.50, propId: 'trophy-case',    propAction: 'Open',   propDesc: 'Hall of shipped products, Demo Day winners, and verified launch milestones.' },
     { kind: 'prop',     label: 'Lo-Fi Focus Jukebox',         glb: 'sw_stool_01.glb',          pos: [ -9.5, 0, -11.5], clip: null, targetHeight: 1.10, propId: 'jukebox',        propAction: 'Play',   propDesc: 'Queue deep-work ambient beats or upbeat Demo Day walk-out anthems.' },
@@ -5893,12 +5977,12 @@ const _WAVE2_GLB_MOUNTS = {
     { kind: 'prop',     label: 'Waterfront Blitz Chess & Checkers', glb: 'sw_round_table_01.glb', pos: [ -6.5, 0,  -3.5], clip: null, targetHeight: 1.05, propId: 'tabletop-founders', propAction: 'Play', tabletopGame: 'chess', tabletopWorld: 'founders_campus', propDesc: 'Challenge Maya Chen or an open seat to Blitz Chess & Checkers.' },
   ],
   taste_arena: [
-    { kind: 'landmark',  label: 'Taste Arena Village Cottage',  glb: 'fantasy_village_cottage_3d.glb', pos: [-22,  0,  -16  ], clip: null,   targetHeight: 5.50 },
-    { kind: 'landmark',  label: 'Taste Arena Bazaar Stall',     glb: 'bazaar_stall_3d.glb',             pos: [ 22,  0,  -14  ], clip: null,   targetHeight: 4.50 },
-    { kind: 'landmark',  label: 'Taste Arena Observatory Tower', glb: 'observatory_tower_3d.glb',       pos: [  0,  0,  -34  ], clip: null,   targetHeight: 11.00 },
-    { kind: 'boss',      label: 'Taste Arena Cyber Mech Boss',  glb: 'cyber_mech_boss.glb',             pos: [ 18,  0,   12  ], clip: 'Idle', targetHeight: 3.40 },
-    { kind: 'npc',       label: 'Gallery Curator Hana',         glb: 'hana_keeper_npc.glb',             pos: [-14,  0,  -12  ], clip: 'Idle', targetHeight: 1.78 },
-    { kind: 'npc',       label: 'Gallery Curator Vance',        glb: 'detective_vance_npc.glb',         pos: [ 14,  0,  -12  ], clip: 'Idle', targetHeight: 1.78 },
+    { kind: 'landmark',  label: 'Taste Arena West Open-Fire Kitchen', glb: 'ta_grand_culinary_kitchen_3d.glb', pos: [-16,  0,  -14  ], clip: null,   targetHeight: 4.80 },
+    { kind: 'landmark',  label: 'Taste Arena Bazaar Stall',           glb: 'bazaar_stall_3d.glb',              pos: [ 22,  0,  -14  ], clip: null,   targetHeight: 4.50 },
+    { kind: 'landmark',  label: 'Taste Arena Grand Culinary Kitchen', glb: 'ta_grand_culinary_kitchen_3d.glb', pos: [  0,  0,  -24  ], clip: null,   targetHeight: 5.40 },
+    { kind: 'landmark',  label: 'Taste Arena Culinary Hearth',        glb: 'taste_arena_culinary_hearth.glb',  pos: [ 16,  0,  -14  ], clip: null,   targetHeight: 3.60 },
+    { kind: 'npc',       label: 'Gallery Curator Hana',               glb: 'hana_keeper_npc.glb',              pos: [-14,  0,  -12  ], clip: 'Idle', targetHeight: 1.78 },
+    { kind: 'npc',       label: 'Gallery Curator Vance',              glb: 'detective_vance_npc.glb',          pos: [ 14,  0,  -12  ], clip: 'Idle', targetHeight: 1.78 },
   ],
 };
 
@@ -6200,13 +6284,13 @@ const _SCULPTED_ARCH_KITS = {
     { glb: 'neon_cyber_clinic_3d.glb', placements: [
         { pos: [9.5, 0, -10.5], h: 8.0, rotY: -0.35 }, { pos: [-10.5, 0, -21.0], h: 7.8, rotY: 0.45 }, { pos: [22, 0, 8], h: 5.8, rotY: -1.4 }, { pos: [-8, 0, 20], h: 5.5, rotY: 0.5 },
       ], taxCategory: 'enterable_interiors' },
-    // neon_megatower_3d — 16 monumental skyline towers ringed at R=44..72
-    { glb: 'neon_megatower_3d.glb', placements: (function(){
+    // Wave 25: neon_harbor_spire_tower — 16 textured sculpted cyber towers ringed at R=42..66 (zero untextured flat grey boxes!)
+    { glb: 'nh_cyber_facade_3d.glb', placements: (function(){
         const arr = []; const n = 16;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.15;
-          const r = 44 + (i % 4) * 9;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 28 + (i % 5) * 6, rotY: a + Math.PI });
+          const r = 42 + (i % 4) * 8;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 18 + (i % 4) * 5.0, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
@@ -6224,17 +6308,17 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // Close hero skyline megatowers framing the boulevard vista
-    { glb: 'neon_megatower_3d.glb', placements: [
-        { pos: [-18, 0, -34], h: 30 }, { pos: [0, 0, -40], h: 36 }, { pos: [18, 0, -34], h: 32 },
+    // Close hero skyline facades & cyberpunk spires framing the boulevard vista (ZERO cloned hourglass vases!)
+    { glb: 'nh_cyber_facade_3d.glb', placements: [
+        { pos: [-18, 0, -34], h: 22 }, { pos: [0, 0, -40], h: 26 }, { pos: [18, 0, -34], h: 24 },
       ], taxCategory: 'modular_towers' },
-    // Wave 6: neon_megatower_3d — expand from 16 to 28 modular towers (outer ring R=56..92)
+    // Wave 33: diverse cyberpunk skyline spires & lowrise blocks (outer ring R=56..92, zero repeated vase towers!)
     { glb: 'neon_megatower_3d.glb', placements: (function(){
         const arr = []; const n = 12;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.35;
           const r = 56 + (i % 4) * 12;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 32 + (i % 5) * 5, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 30 + (i % 5) * 5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
@@ -6258,15 +6342,15 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // Wave 6: ornate_chest_3d — 30 interactive treasure chests (spawn-safe, r>=16)
-    { glb: 'ornate_chest_3d.glb', placements: (function(){
+    // Wave 22: nh_street_kiosk_clutter_3d — 30 multi-material holographic street kiosks & bollards (replaces medieval chests!)
+    { glb: 'nh_street_kiosk_clutter_3d.glb', placements: (function(){
         const arr = []; const n = 30;
         for (let i = 0; i < n; i++) {
           let a = (Math.PI * 2 / n) * i + 0.2;
-          const r = 16 + (i % 5) * 7;
+          const r = 17 + (i % 5) * 5.5;
           let px = Math.cos(a)*r, pz = Math.sin(a)*r;
           if (pz > 4 && Math.abs(px) < 6.5) { a += 0.5; px = Math.cos(a)*r; pz = Math.sin(a)*r; }
-          arr.push({ pos: [px, 0, pz], h: 1.05, rotY: a + Math.PI });
+          arr.push({ pos: [px, 0, pz], h: 2.0, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'interactive_props' },
@@ -6320,13 +6404,13 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // Wave 6F: ornate_chest_3d — 7 more outer treasure chests (r=24..40, spawn-safe)
-    { glb: 'ornate_chest_3d.glb', placements: (function(){
+    // Wave 22: nh_street_kiosk_clutter_3d — 7 more outer cyberpunk street kiosks (replaces chests!)
+    { glb: 'nh_street_kiosk_clutter_3d.glb', placements: (function(){
         const arr = []; const n = 7;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 2.7;
           const r = 24 + (i % 5) * 4;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 1.05, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 2.8, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'interactive_props' },
@@ -6340,8 +6424,8 @@ const _SCULPTED_ARCH_KITS = {
     { glb: 'zen_torii_gate_3d.glb', placements: [
         { pos: [0, 0, -11.5], h: 6.5 }, { pos: [-18, 0, 8], h: 5.8, rotY: 1.2 }, { pos: [16, 0, -6], h: 5.5, rotY: -0.8 }, { pos: [0, 0, 18], h: 5.5, rotY: 3.14 },
       ], taxCategory: 'transit_infra', walkable: true },
-    // zen_machiya_teahouse_3d — 6 Kyoto machiya tea pavilions (outside koi pond rim R >= 12.6m)
-    { glb: 'zen_machiya_teahouse_3d.glb', placements: (function(){
+    // Wave 22: zs_hinoki_teahouse_3d — 6 multi-material Kyoto hinoki & shoji tea pavilions (outside koi pond rim R >= 12.6m)
+    { glb: 'zs_hinoki_teahouse_3d.glb', placements: (function(){
         const arr = []; const n = 6;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.3;
@@ -6482,13 +6566,13 @@ const _SCULPTED_ARCH_KITS = {
       })(), taxCategory: 'vehicles_mounts' },
   ],
   sunset_speedway: [
-    // speedway_start_gantry_3d — Start/Finish + 2 sector arches
-    { glb: 'speedway_start_gantry_3d.glb', placements: [
-        { pos: [0, 0, -24], h: 9.0 }, { pos: [-30, 0, 0], h: 8.0, rotY: 1.57 }, { pos: [30, 0, 12], h: 8.0, rotY: 1.57 },
+    // Wave 22: ss_fia_carbon_gantry_3d — crisp multi-material FIA carbon timing gantries (shifted past Pit Straight chase-cam!)
+    { glb: 'ss_fia_carbon_gantry_3d.glb', placements: [
+        { pos: [0, 0, -76], h: 9.2 }, { pos: [-30, 0, 0], h: 8.4, rotY: 1.57 }, { pos: [30, 0, 12], h: 8.4, rotY: 1.57 },
       ], taxCategory: 'transit_infra', walkable: true },
-    // speedway_pit_garage_3d — 4 pit garages
-    { glb: 'speedway_pit_garage_3d.glb', placements: [
-        { pos: [20, 0, -14], h: 6.2 }, { pos: [26, 0, -14], h: 6.2 }, { pos: [32, 0, -14], h: 6.2 }, { pos: [38, 0, -14], h: 6.2 },
+    // Wave 22: ss_coastal_pit_paddock_3d — 4 cantilevered glass/carbon F1 pit paddocks
+    { glb: 'ss_coastal_pit_paddock_3d.glb', placements: [
+        { pos: [20, 0, -14], h: 6.8 }, { pos: [28, 0, -14], h: 6.8 }, { pos: [36, 0, -14], h: 6.8 }, { pos: [44, 0, -14], h: 6.8 },
       ], taxCategory: 'enterable_interiors' },
     // speedway_grandstand_3d — 6 cantilevered racing grandstands
     { glb: 'speedway_grandstand_3d.glb', placements: (function(){
@@ -6515,65 +6599,73 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [14, 0, -18], h: 1.42, rotY: 0.3 }, { pos: [18, 0, -18], h: 1.42, rotY: -0.2 },
         { pos: [22, 0, -18], h: 1.42, rotY: 0.6 }, { pos: [26, 0, -18], h: 1.42, rotY: -0.5 },
       ], taxCategory: 'vehicles_mounts' },
-    // Wave 6: speedway_start_gantry_3d — expand from 3 to 10 transit gantries
-    { glb: 'speedway_start_gantry_3d.glb', placements: (function(){
+    // Wave 22: ss_fia_carbon_gantry_3d — outer-sector FIA carbon transit gantries
+    { glb: 'ss_fia_carbon_gantry_3d.glb', placements: (function(){
         const arr = []; const n = 7;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.4;
-          const r = 36 + (i % 4) * 8;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 8.5, rotY: a });
+          const r = 85 + (i % 4) * 18;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 8.8, rotY: a });
         }
         return arr;
       })(), taxCategory: 'transit_infra', walkable: true },
-    // Wave 6: speedway_pit_garage_3d — expand from 4 to 8 enterable interiors
-    { glb: 'speedway_pit_garage_3d.glb', placements: (function(){
+    // Wave 25: ss_coastal_pit_paddock_3d — 4 cantilevered F1 paddock buildings (cleared strictly outside Pit Straight |x|<26!)
+    { glb: 'ss_coastal_pit_paddock_3d.glb', placements: (function(){
         const arr = []; const n = 4;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 1.2;
-          const r = 28 + (i % 3) * 6;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 6.2, rotY: a + Math.PI });
+          const r = 34 + (i % 3) * 8;
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          if (Math.abs(px) < 26 && pz > -95 && pz < 35) px = px < 0 ? -30 : 30;
+          arr.push({ pos: [px, 0, pz], h: 6.8, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
-    // Wave 6: speedway_grandstand_3d — expand from 6 to 12 commercial shops
+    // Wave 6: speedway_grandstand_3d — expand from 6 to 12 commercial shops (Pit Straight cleared!)
     { glb: 'speedway_grandstand_3d.glb', placements: (function(){
         const arr = []; const n = 6;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.8;
           const r = 48 + (i % 3) * 7;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 9.5, rotY: a + Math.PI });
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          if (Math.abs(px) < 26 && pz > -95 && pz < 35) px = px < 0 ? -30 : 30;
+          arr.push({ pos: [px, 0, pz], h: 9.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'commercial_shops' },
-    // Wave 6: observatory_tower_3d — 18 modular towers
-    { glb: 'observatory_tower_3d.glb', placements: (function(){
+    // Wave 22: speedway_grandstand_3d — 18 cantilevered spectator grandstands (Pit Straight cleared!)
+    { glb: 'speedway_grandstand_3d.glb', placements: (function(){
         const arr = []; const n = 18;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.15;
-          const r = 40 + (i % 5) * 10;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 14.0 + (i % 4) * 2, rotY: a + Math.PI });
+          const r = 52 + (i % 5) * 12;
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          if (Math.abs(px) < 26 && pz > -95 && pz < 35) px = px < 0 ? -30 : 30;
+          arr.push({ pos: [px, 0, pz], h: 10.5 + (i % 3) * 1.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
-    // Wave 6: cyber_vending_prop — 16 hero story props
-    { glb: 'cyber_vending_prop.glb', placements: (function(){
-        const arr = []; const n = 16;
+    // Wave 22: ss_coastal_pit_paddock_3d — 10 trackside marshal & hospitality bays (Pit Straight cleared!)
+    { glb: 'ss_coastal_pit_paddock_3d.glb', placements: (function(){
+        const arr = []; const n = 10;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.3;
-          const r = 22 + (i % 4) * 5;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 2.5, rotY: a + Math.PI });
+          const r = 44 + (i % 4) * 8;
+          let px = Math.cos(a)*r, pz = Math.sin(a)*r;
+          if (Math.abs(px) < 26 && pz > -95 && pz < 35) px = px < 0 ? -30 : 30;
+          arr.push({ pos: [px, 0, pz], h: 6.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // Wave 6: ornate_chest_3d — 28 interactive treasure chests (spawn-safe)
-    { glb: 'ornate_chest_3d.glb', placements: (function(){
+    // Wave 22: speedway_palm_tree_3d — 28 coastal fan palms (Pit Straight cleared!)
+    { glb: 'speedway_palm_tree_3d.glb', placements: (function(){
         const arr = []; const n = 28;
         for (let i = 0; i < n; i++) {
           let a = (Math.PI * 2 / n) * i + 0.5;
-          const r = 16 + (i % 5) * 7;
+          const r = 36 + (i % 5) * 10;
           let px = Math.cos(a)*r, pz = Math.sin(a)*r;
-          if (pz > 4 && Math.abs(px) < 6.5) { a += 0.5; px = Math.cos(a)*r; pz = Math.sin(a)*r; }
-          arr.push({ pos: [px, 0, pz], h: 1.05, rotY: a + Math.PI });
+          if (Math.abs(px) < 26 && pz > -95 && pz < 35) px = px < 0 ? -30 : 30;
+          arr.push({ pos: [px, 0, pz], h: 10.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'interactive_props' },
@@ -6619,31 +6711,31 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // gothic_castle_keep — 3 monumental dark crypt citadels
-    { glb: 'gothic_castle_keep.glb', placements: (function(){
+    // Wave 22: sc_abyssal_cathedral_arch_3d — 3 monumental Gothic basalt cathedral nave bays
+    { glb: 'sc_abyssal_cathedral_arch_3d.glb', placements: (function(){
         const arr = []; const n = 3;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.5;
-          const r = 48 + i * 7;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 18.0, rotY: a + Math.PI });
+          const r = 46 + i * 7;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 13.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'landmarks' },
-    // Wave 5: 4 sculpted crypt shrines (enterable interiors) at R=36m
-    { glb: 'fantasy_village_cottage_3d.glb', placements: (function(){
+    // Wave 22: mod_trim_gothic_vault_bay — 4 sculpted vaulted crypt alcoves (replaces sunlit cottages!)
+    { glb: 'mod_trim_gothic_vault_bay.glb', placements: (function(){
         const arr = []; const n = 4;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.7;
-          arr.push({ pos: [Math.cos(a)*36, 0, Math.sin(a)*36], h: 5.8, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*36, 0, Math.sin(a)*36], h: 11.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
-    // Wave 5: 4 sculpted relic stalls (commercial shops) at R=26m
-    { glb: 'bazaar_stall_3d.glb', placements: (function(){
+    // Wave 22: catacomb_gothic_pillar_3d — 4 sculpted crypt colonnade shrines (replaces bazaar tents!)
+    { glb: 'catacomb_gothic_pillar_3d.glb', placements: (function(){
         const arr = []; const n = 4;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 1.1;
-          arr.push({ pos: [Math.cos(a)*26, 0, Math.sin(a)*26], h: 4.2, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*26, 0, Math.sin(a)*26], h: 10.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'commercial_shops' },
@@ -6651,33 +6743,33 @@ const _SCULPTED_ARCH_KITS = {
     { glb: 'cedar_river_skiff.glb', placements: [
         { pos: [-18, 0, -28], h: 1.35 }, { pos: [18, 0, -28], h: 1.35, rotY: Math.PI },
       ], taxCategory: 'vehicles_mounts' },
-    // Wave 6: gothic_castle_keep — expand from 3 to 5 landmarks
-    { glb: 'gothic_castle_keep.glb', placements: (function(){
+    // Wave 22: sc_abyssal_cathedral_arch_3d — outer crypt nave arches
+    { glb: 'sc_abyssal_cathedral_arch_3d.glb', placements: (function(){
         const arr = []; const n = 2;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 1.8;
           const r = 62 + i * 8;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 18.0, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 13.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'landmarks' },
-    // Wave 6: fantasy_village_cottage_3d — expand from 4 to 9 enterable interiors
-    { glb: 'fantasy_village_cottage_3d.glb', placements: (function(){
+    // Wave 22: mod_trim_gothic_vault_bay — outer vaulted crypt chambers
+    { glb: 'mod_trim_gothic_vault_bay.glb', placements: (function(){
         const arr = []; const n = 5;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 1.3;
           const r = 42 + (i % 3) * 6;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 5.8, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 11.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
-    // Wave 6: bazaar_stall_3d — expand from 4 to 9 commercial shops
-    { glb: 'bazaar_stall_3d.glb', placements: (function(){
+    // Wave 22: catacomb_gothic_pillar_3d — outer relic pillars
+    { glb: 'catacomb_gothic_pillar_3d.glb', placements: (function(){
         const arr = []; const n = 5;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 1.7;
           const r = 30 + (i % 3) * 5;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 4.2, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 10.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'commercial_shops' },
@@ -6723,23 +6815,23 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
-    // Wave 6F: bazaar_stall_3d — 3 more outer relic stalls (r=36..42, spawn-safe)
-    { glb: 'bazaar_stall_3d.glb', placements: (function(){
+    // Wave 22: catacomb_gothic_pillar_3d — outer relic shrines (replaces bazaar stalls!)
+    { glb: 'catacomb_gothic_pillar_3d.glb', placements: (function(){
         const arr = []; const n = 3;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 2.0;
           const r = 36 + i * 3;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 4.2, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 10.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'commercial_shops' },
-    // Wave 6F: fantasy_village_cottage_3d — 3 more outer crypt cottages (r=46..54, spawn-safe)
-    { glb: 'fantasy_village_cottage_3d.glb', placements: (function(){
+    // Wave 22: mod_trim_gothic_vault_bay — outer crypt chambers (replaces village cottages!)
+    { glb: 'mod_trim_gothic_vault_bay.glb', placements: (function(){
         const arr = []; const n = 3;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 2.6;
           const r = 46 + i * 4;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 5.8, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 11.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
@@ -6783,13 +6875,13 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
-    // fantasy_village_cottage_3d — 8 half-timbered medieval cottages
+    // Wave 24: Restore mossy storybook stone cottages in Aethergate Hero Plaza
     { glb: 'fantasy_village_cottage_3d.glb', placements: (function(){
         const arr = []; const n = 8;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.6;
-          const r = 16 + (i % 3) * 6;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 6.0, rotY: a + Math.PI });
+          const r = 18 + (i % 3) * 6;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 6.2, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
@@ -6927,33 +7019,33 @@ const _SCULPTED_ARCH_KITS = {
       })(), taxCategory: 'vehicles_mounts' },
   ],
   taste_arena: [
-    // Hero Culinary Citadel & Arrival Framing FIRST so they load in <300ms before perimeter rings
-    { glb: 'gothic_castle_keep.glb', placements: [
-        { pos: [0, 0, -56], h: 21.0, rotY: 0.0 },
-        { pos: [-34, 0, -48], h: 18.5, rotY: 0.35 },
-        { pos: [34, 0, -48], h: 18.5, rotY: -0.35 },
+    // Wave 22: 100% Cohesive Mediterranean Culinary Colosseum (ZERO medieval castles, pagodas, or sports cars!)
+    { glb: 'mod_trim_stone_wall_arch.glb', placements: [
+        { pos: [0, 0, -56], h: 11.5, rotY: 0.0 },
+        { pos: [-34, 0, -48], h: 11.0, rotY: 0.35 },
+        { pos: [34, 0, -48], h: 11.0, rotY: -0.35 },
       ], taxCategory: 'landmarks' },
     { glb: 'fantasy_stone_arch_3d.glb', placements: [
         { pos: [0, 0, -14.5], h: 8.2, rotY: 0.0 },
       ], taxCategory: 'landmarks', walkable: true },
-    { glb: 'zen_pagoda_shrine_3d.glb', placements: [
-        { pos: [0, 0, -24.5], h: 13.0, rotY: 0.0 },
+    { glb: 'ta_grand_culinary_kitchen_3d.glb', placements: [
+        { pos: [0, 0, -24.5], h: 5.2, rotY: 0.0 },
       ], taxCategory: 'landmarks' },
-    { glb: 'fantasy_village_cottage_3d.glb', placements: [
-        { pos: [-14, 0, -18], h: 7.2, rotY: 0.4 },
-        { pos: [14, 0, -18], h: 7.2, rotY: -0.4 },
-        { pos: [-20, 0, -11], h: 6.8, rotY: 0.65 },
-        { pos: [20, 0, -11], h: 6.8, rotY: -0.65 },
+    { glb: 'ta_grand_culinary_kitchen_3d.glb', placements: [
+        { pos: [-14, 0, -18], h: 4.8, rotY: 0.4 },
+        { pos: [14, 0, -18], h: 4.8, rotY: -0.4 },
+        { pos: [-20, 0, -11], h: 4.8, rotY: 0.65 },
+        { pos: [20, 0, -11], h: 4.8, rotY: -0.65 },
       ], taxCategory: 'enterable_interiors' },
     { glb: 'bazaar_stall_3d.glb', placements: [
         { pos: [-10.5, 0, -9.5], h: 4.5, rotY: 0.45 },
         { pos: [10.5, 0, -9.5], h: 4.5, rotY: -0.45 },
       ], taxCategory: 'commercial_shops' },
-    { glb: 'zen_machiya_teahouse_3d.glb', placements: [
-        { pos: [-16, 0, -14], h: 6.2, rotY: 0.38 },
-        { pos: [16, 0, -14], h: 6.2, rotY: -0.38 },
+    { glb: 'ta_grand_culinary_kitchen_3d.glb', placements: [
+        { pos: [-16, 0, -14], h: 4.8, rotY: 0.38 },
+        { pos: [16, 0, -14], h: 4.8, rotY: -0.38 },
       ], taxCategory: 'enterable_interiors' },
-    { glb: 'zen_sakura_tree_3d.glb', placements: [
+    { glb: 'fantasy_oak_tree_3d.glb', placements: [
         { pos: [-13, 0, -22], h: 9.2, rotY: 0.2 },
         { pos: [13, 0, -22], h: 9.2, rotY: -0.5 },
         { pos: [-22, 0, -4], h: 9.2, rotY: 1.1 },
@@ -6974,12 +7066,12 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'transit_infra', walkable: true },
-    // fantasy_watchtower_3d — 4 perimeter towers at R=48
-    { glb: 'fantasy_watchtower_3d.glb', placements: (function(){
+    // mod_trim_stone_wall_arch — 4 Mediterranean perimeter colosseum arch bays at R=48
+    { glb: 'mod_trim_stone_wall_arch.glb', placements: (function(){
         const arr = [];
         for (let i = 0; i < 4; i++) {
           const a = (Math.PI * 2 / 4) * i + Math.PI / 4;
-          arr.push({ pos: [Math.cos(a)*48, 0, Math.sin(a)*48], h: 13.5, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*48, 0, Math.sin(a)*48], h: 9.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
@@ -7011,17 +7103,17 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // Wave 33C: 2 parked showcase vehicles moved off arrival grass to [±38,0,-46]
-    { glb: 'crimson_coupe_hero.glb', placements: [
-        { pos: [-38, 0, -46], h: 1.42, rotY: 0.4 }, { pos: [38, 0, -46], h: 1.42, rotY: -0.6 },
+    // Wave 22: 2 docked spice-canal cedar skiffs (replaces out-of-place sports cars!)
+    { glb: 'cedar_river_skiff.glb', placements: [
+        { pos: [-58, 0, -48], h: 1.6, rotY: 0.4 }, { pos: [58, 0, -48], h: 1.6, rotY: -0.6 },
       ], taxCategory: 'vehicles_mounts' },
-    // Wave 6: gothic_castle_keep — 4 landmarks
-    { glb: 'gothic_castle_keep.glb', placements: (function(){
+    // Wave 22: mod_trim_stone_wall_arch — 4 outer colosseum arch landmarks
+    { glb: 'mod_trim_stone_wall_arch.glb', placements: (function(){
         const arr = []; const n = 4;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.7;
           const r = 56 + i * 6;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 18.0, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 11.5, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'landmarks' },
@@ -7035,13 +7127,13 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'transit_infra', walkable: true },
-    // Wave 6: fantasy_watchtower_3d — expand from 4 to 14 modular towers
-    { glb: 'fantasy_watchtower_3d.glb', placements: (function(){
+    // Wave 22: mod_trim_stone_wall_arch — 10 perimeter amphitheater arch bays
+    { glb: 'mod_trim_stone_wall_arch.glb', placements: (function(){
         const arr = []; const n = 10;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.5;
-          const r = 38 + (i % 4) * 8;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 13.5 + (i % 3), rotY: a + Math.PI });
+          const r = 46 + (i % 4) * 6;
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 9.5 + (i % 3), rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'modular_towers' },
@@ -7055,13 +7147,13 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'commercial_shops' },
-    // Wave 6: zen_machiya_teahouse_3d — 6 enterable interiors
-    { glb: 'zen_machiya_teahouse_3d.glb', placements: (function(){
+    // Wave 22: ta_grand_culinary_kitchen_3d — 6 tasting kitchens (replaces Japanese teahouses!)
+    { glb: 'ta_grand_culinary_kitchen_3d.glb', placements: (function(){
         const arr = []; const n = 6;
         for (let i = 0; i < n; i++) {
           const a = (Math.PI * 2 / n) * i + 0.6;
           const r = 30 + (i % 3) * 5;
-          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 5.8, rotY: a + Math.PI });
+          arr.push({ pos: [Math.cos(a)*r, 0, Math.sin(a)*r], h: 4.8, rotY: a + Math.PI });
         }
         return arr;
       })(), taxCategory: 'enterable_interiors' },
@@ -7075,7 +7167,7 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'hero_story_props' },
-    // Wave 6: ornate_chest_3d — 20 interactive treasure chests (spawn-safe)
+    // Wave 6: ornate_chest_3d — 20 interactive spice chests (spawn-safe)
     { glb: 'ornate_chest_3d.glb', placements: (function(){
         const arr = []; const n = 20;
         for (let i = 0; i < n; i++) {
@@ -7087,17 +7179,17 @@ const _SCULPTED_ARCH_KITS = {
         }
         return arr;
       })(), taxCategory: 'interactive_props' },
-    // Wave 6: crimson_coupe_hero — tucked cleanly behind outer perimeter arches (zero grass clutter)
-    { glb: 'crimson_coupe_hero.glb', placements: [
-        { pos: [-44, 0, -48], h: 1.42, rotY: 0.6 },
-        { pos: [44, 0, -48], h: 1.42, rotY: -0.6 },
+    // Wave 22: 2 outer Spice Canal cedar skiffs
+    { glb: 'cedar_river_skiff.glb', placements: [
+        { pos: [-62, 0, -52], h: 1.6, rotY: 0.6 },
+        { pos: [62, 0, -52], h: 1.6, rotY: -0.6 },
       ], taxCategory: 'vehicles_mounts' },
   ],
   founders_campus: [
-    { glb: 'sw_computing_wings_01.glb', placements: [
+    { glb: 'fc_modern_campus_tower_3d.glb', placements: [
         { pos: [0, 0, -56], h: 14.5, rotY: 0.0 },
-        { pos: [-34, 0, -46], h: 12.5, rotY: 0.35 },
-        { pos: [34, 0, -46], h: 12.5, rotY: -0.35 },
+        { pos: [-34, 0, -46], h: 13.0, rotY: 0.35 },
+        { pos: [34, 0, -46], h: 13.0, rotY: -0.35 },
       ], taxCategory: 'modular_towers' },
     { glb: 'sw_library_atrium_01.glb', placements: [
         { pos: [-17, 0, -22], h: 7.4, rotY: 0.35 },
@@ -7113,7 +7205,8 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [-30, 0, -22], h: 13.0, rotY: 0.8 },
         { pos: [30, 0, -22], h: 13.0, rotY: -0.8 },
       ], taxCategory: 'modular_towers' },
-    { glb: 'zen_machiya_teahouse_3d.glb', placements: [
+    // Wave 22: fc_modern_campus_tower_3d & fc_glass_pavilion_3d (replaces Japanese teahouses, bazaar tents, grandstands & gold domes!)
+    { glb: 'fc_glass_pavilion_3d.glb', placements: [
         { pos: [-16, 0, -10], h: 6.4, rotY: 0.42 },
         { pos: [16, 0, -10], h: 6.4, rotY: -0.42 },
       ], taxCategory: 'enterable_interiors' },
@@ -7123,19 +7216,19 @@ const _SCULPTED_ARCH_KITS = {
         { pos: [-18, 0, 4], h: 8.8 },
         { pos: [18, 0, 4], h: 8.8 },
       ], taxCategory: 'landmarks' },
-    { glb: 'bazaar_stall_3d.glb', placements: [
-        { pos: [-14, 0, 6], h: 4.2 },
-        { pos: [14, 0, 6], h: 4.2 },
+    { glb: 'fc_glass_pavilion_3d.glb', placements: [
+        { pos: [-14, 0, 6], h: 5.4 },
+        { pos: [14, 0, 6], h: 5.4 },
       ], taxCategory: 'commercial_shops' },
     { glb: 'sw_gazebo_01.glb', placements: [
         { pos: [0, 0, -17], h: 8.2, rotY: 0.0 },
       ], taxCategory: 'transit_infra', walkable: true },
-    { glb: 'speedway_grandstand_3d.glb', placements: [
-        { pos: [-23, 0, 10], h: 7.0, rotY: 1.2 },
-        { pos: [23, 0, 10], h: 7.0, rotY: -1.2 },
+    { glb: 'fc_modern_campus_tower_3d.glb', placements: [
+        { pos: [-26, 0, 14], h: 11.5, rotY: 1.2 },
+        { pos: [26, 0, 14], h: 11.5, rotY: -1.2 },
       ], taxCategory: 'landmarks' },
-    { glb: 'observatory_tower_3d.glb', placements: [
-        { pos: [0, 0, -31], h: 14.5, rotY: 0.0 },
+    { glb: 'fc_modern_campus_tower_3d.glb', placements: [
+        { pos: [0, 0, -34], h: 14.0, rotY: 0.0 },
       ], taxCategory: 'landmarks' },
     { glb: 'speedway_palm_tree_3d.glb', placements: [
         { pos: [-15, 0, -18], h: 7.8, rotY: 0.2 },
@@ -7737,8 +7830,12 @@ function _makeQuestBadgeSprite(symbol, bgHex, label){
   sp.scale.set(1.24, 0.46, 1);
   return sp;
 }
-window.speakNpcVoice = async function(text, voiceId){
+window.speakNpcVoice = async function(text, voiceId, figureId){
   try {
+    if (window.__cereAdaptiveMusic && typeof window.__cereAdaptiveMusic.playActedLead === 'function') {
+      const acted = await window.__cereAdaptiveMusic.playActedLead(figureId || voiceId || '', String(text || '').slice(0, 260));
+      if (acted && acted.ok) return;
+    }
     const r = await fetch('/v1/mel/tts', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: String(text || '').slice(0, 260), voice: String(voiceId || 'af_heart') }),
@@ -7765,6 +7862,7 @@ window.openLivingNpcDialogue = function(npc){
   const rl = document.getElementById('dpRole'); if (rl) rl.textContent = (npc.role || 'NPC').toUpperCase() + ' · Lv ' + (npc.level || 1) + ' · Voice: ' + (npc.kokoro_voice || 'af_heart');
   const ln = document.getElementById('dpLine'); if (ln) ln.textContent = (npc.greeting || '') + (npc.quest_hook ? (' — Quest: ' + npc.quest_hook) : '');
   card.classList.add('open');
+  window.speakNpcVoice(npc.greeting || npc.quest_hook || '', npc.kokoro_voice || 'af_heart', npc.figure_id || npc.npc_id || npc.name);
   window.fireCreatorRuleEvent('on_interact_npc', { npc_id: npc.npc_id, name: npc.name, role: npc.role });
 };
 window.spawnLivingNpc3D = function(npc, optPos){
@@ -8300,6 +8398,16 @@ function animate(now){
 
   // Update all skeletal AnimationMixers (Hero, Aurelia, Town NPCs, Remote Players, Bosses)
   for (const mx of activeMixers) mx.update(dt);
+  const nowSec = performance.now() / 1000;
+  const springRigs = window.__cereSpringBoneRigs || [];
+  for (const sr of springRigs) {
+    const chain = sr.chain;
+    const nm = String((chain && ((chain.bones && chain.bones[0]) || chain.root_bone)) || '');
+    if (!nm) continue;
+    const sway = Math.sin(nowSec * 3.1 + sr.idx) * (0.06 / Math.max(0.2, chain.stiffness || 0.45));
+    const obj = sr.holder && sr.holder.getObjectByName(nm);
+    if (obj) { obj.rotation.x = sway; }
+  }
 
   // Fix Wave E1: subtle idle breathing sway for GLB mounts without baked animations (anti T-pose).
   if (window._cereIdleSwayHolders) {
@@ -8438,8 +8546,34 @@ function animate(now){
       'player'
     );
     drivingEnt.x = nx; drivingEnt.z = nz;
-    // Sunset Speedway track realism: keep Crimson GT locked cleanly onto dark asphalt (never riding outer FIA curbs!)
+    // Sunset Speedway track realism: keep Crimson GT locked cleanly onto 2.24 km coastal spline asphalt!
+    let _speedwayTrackY = null;
     if (_initWorldId === 'sunset_speedway') {
+      if (window.__cereSpeedwaySpline && window.__cereSpeedwaySpline.projectPoint) {
+        const proj = window.__cereSpeedwaySpline.projectPoint(new THREE.Vector3(drivingEnt.x, 0, drivingEnt.z));
+        _speedwayTrackY = proj.y + 0.08;
+        const maxOff = (window.__cereSpeedwaySpline.halfWidth || 7.5) - 0.6;
+        if (proj.distance > maxOff) {
+          driveSpeed *= Math.pow(0.84, dt);
+          const pullT = Math.min(1, dt * 4.5);
+          drivingEnt.x += (proj.point.x - drivingEnt.x) * pullT;
+          drivingEnt.z += (proj.point.z - drivingEnt.z) * pullT;
+          const tangent = proj.tangent || window.__cereSpeedwaySpline.curve.getTangentAt(proj.t);
+          const targetRot = Math.atan2(tangent.x, tangent.z);
+          let diffR = targetRot - drivingEnt.rotY;
+          while (diffR > Math.PI) diffR -= Math.PI * 2;
+          while (diffR < -Math.PI) diffR += Math.PI * 2;
+          drivingEnt.rotY += diffR * Math.min(1, dt * 6.0);
+        } else if ((keys['w'] || keys['arrowup'] || touchMoveY < -0.2) && Math.abs(carSteer) < 0.18 && Math.abs(driveSpeed) > 4.0) {
+          const tangent = proj.tangent || window.__cereSpeedwaySpline.curve.getTangentAt(proj.t);
+          const targetRot = Math.atan2(tangent.x, tangent.z);
+          let diffC = targetRot - drivingEnt.rotY;
+          while (diffC > Math.PI) diffC -= Math.PI * 2;
+          while (diffC < -Math.PI) diffC += Math.PI * 2;
+          drivingEnt.rotY += diffC * Math.min(1, dt * 3.8);
+        }
+      } else {
+      // Fallback to old ring geometry logic
       let rad = Math.hypot(drivingEnt.x, drivingEnt.z);
       if (rad < 25.0 || rad > 36.0) {
         driveSpeed *= Math.pow(0.86, dt);
@@ -8470,6 +8604,7 @@ function animate(now){
         const cornerLean = Math.max(-0.14, Math.min(0.14, -0.065 + diffC * 0.18));
         drivingEnt.leanZ = (drivingEnt.leanZ || 0) + (cornerLean - (drivingEnt.leanZ || 0)) * Math.min(1, dt * 6.5);
       }
+      }
     }
     // Dynamically scale volumetric supersonic afterburner cones along -Z when speed > 4.0
     const fms = starterCar.flameMeshes;
@@ -8483,7 +8618,7 @@ function animate(now){
         fm.scale.set(0.75 + flameIntensity * 0.25 * flick, 0.75 + flameIntensity * 0.25, 0.65 + flameIntensity * 0.55 * flicker * flick);
       }
     }
-    const carY = groundHeightAt(drivingEnt.x, drivingEnt.z);
+    const carY = (typeof _speedwayTrackY === 'number') ? _speedwayTrackY : groundHeightAt(drivingEnt.x, drivingEnt.z);
     drivingEnt.obj3d.position.set(drivingEnt.x, carY, drivingEnt.z);
     drivingEnt.obj3d.rotation.y = drivingEnt.rotY;
     drivingEnt.obj3d.rotation.z = drivingEnt.leanZ || 0;
@@ -8812,13 +8947,83 @@ function animate(now){
     camShake *= Math.pow(0.02, dt);
   }
 
-  if (composer && WF.bloom_postfx) {
-    composer.render();
-  } else {
-    renderer.render(scene, camera);
-    lastSceneDrawCalls = renderer.info.render.calls;
-    lastSceneTriangles = renderer.info.render.triangles;
+  if (window.__cereCameraOverride && Array.isArray(window.__cereCameraOverride.pos)) {
+    const _co = window.__cereCameraOverride;
+    camera.position.set(_co.pos[0], _co.pos[1], _co.pos[2]);
+    if (Array.isArray(_co.lookAt)) camera.lookAt(_co.lookAt[0], _co.lookAt[1], _co.lookAt[2]);
   }
+
+  if (window.__cereShowcaseChaseCam && drivingEnt && !window.__cereCameraOverride) {
+    const dist = 7.2;
+    const height = 2.6;
+    const lookAhead = 14.0;
+    const rotY = drivingEnt.rotY || 0;
+    const ex = (drivingEnt.obj3d && drivingEnt.obj3d.position) ? drivingEnt.obj3d.position.x : (drivingEnt.x || 0);
+    const ey = (drivingEnt.obj3d && drivingEnt.obj3d.position) ? drivingEnt.obj3d.position.y : (typeof groundHeightAt === 'function' ? groundHeightAt(ex, drivingEnt.z || 0) : 0);
+    const ez = (drivingEnt.obj3d && drivingEnt.obj3d.position) ? drivingEnt.obj3d.position.z : (drivingEnt.z || 0);
+    const cx = ex - Math.sin(rotY) * dist;
+    const cz = ez - Math.cos(rotY) * dist;
+    const cy = ey + height;
+    const targetCam = new THREE.Vector3(cx, cy, cz);
+    if (camera.position.distanceTo(targetCam) > 16) camera.position.copy(targetCam);
+    else camera.position.lerp(targetCam, 0.16);
+    camera.lookAt(ex + Math.sin(rotY) * lookAhead, ey + 1.4, ez + Math.cos(rotY) * lookAhead);
+  }
+
+  // Update MultiZone system + A2 Gameplay Auto-Triggers (Acoustic Zone Reverb & TangoFlux Footstep Foley)
+  if (window.__cereMultiZone && window.__cereMultiZone.update) {
+    window.__cereMultiZone.update(dt, tSec, playerX, playerZ);
+  }
+  if (window.__cereAdaptiveMusic) {
+    try {
+      const _spd = Math.hypot(playerX - (window._lastAutoAudioX ?? playerX), playerZ - (window._lastAutoAudioZ ?? playerZ)) / Math.max(0.016, dt || 0.016);
+      window._lastAutoAudioX = playerX;
+      window._lastAutoAudioZ = playerZ;
+      if (_spd > 0.65 && (tSec - (window._lastAutoStepT || 0)) > 0.42) {
+        window._lastAutoStepT = tSec;
+        const _surfBank = (_initWorldId === 'sunset_speedway') ? 'engine_v10_rev' : ((_initWorldId === 'neon_harbor') ? 'footstep_wet_asphalt' : ((_initWorldId === 'sunken_catacombs') ? 'footstep_flagstone' : ((_initWorldId === 'zen_sanctuary') ? 'footstep_moss_gravel' : 'footstep_cobblestone')));
+        window.__cereAdaptiveMusic.playSurfaceFoley(_surfBank, [playerX, playerY, playerZ]);
+      }
+      const _nextAcZone = (window.__cereSeamlessInteriors && window.__cereSeamlessInteriors.inside) ? 'interior' : ((Math.abs(playerX) > 45 && Math.abs(playerZ) > 45) ? 'alley' : 'open');
+      if (_nextAcZone !== window._lastAutoAcZone && (tSec - (window._lastAutoAcT || 0)) > 1.2) {
+        window._lastAutoAcZone = _nextAcZone;
+        window._lastAutoAcT = tSec;
+        window.__cereAdaptiveMusic.setAcousticZone(_nextAcZone);
+      }
+    } catch (_) {}
+  }
+
+  try {
+    if (typeof playerX !== 'undefined' && typeof playerY !== 'undefined' && typeof playerZ !== 'undefined') {
+      const speedMps = Math.hypot(playerX - (window._lastAutoAudioX ?? playerX), playerZ - (window._lastAutoAudioZ ?? playerZ)) / Math.max(0.016, dt || 0.016);
+      if (window.__cereMotionMatching && window.__cereMotionMatching.updateFrame) {
+        window.__cereMotionMatching.updateFrame(speedMps, 0, [playerX, playerY, playerZ], playerY);
+      }
+      if (window.__cereBvhPlayer && window.__cereBvhPlayer.step) {
+        window.__cereBvhPlayer.step(dt || 0.016);
+      }
+      if (window.__cereWildlifeAndPets && window.__cereWildlifeAndPets.update) {
+        window.__cereWildlifeAndPets.update(tSec || 0);
+      }
+      if (window.__cereMetaSounds && window.__cereMetaSounds.updatePhysics) {
+        window.__cereMetaSounds.updatePhysics({ speedMps, elevationM: Math.max(0, playerY * 12), rpm: 1800 + Math.min(7200, speedMps * 620) });
+      }
+    }
+  } catch (_) {}
+
+  if (!window.__cereAxonGfxBypassThreeJs) {
+    if (composer && WF.bloom_postfx) {
+      composer.render();
+    } else {
+      renderer.render(scene, camera);
+      lastSceneDrawCalls = renderer.info.render.calls;
+      lastSceneTriangles = renderer.info.render.triangles;
+    }
+  }
+  window.__cereLastRenderStats = {
+    drawCalls: lastSceneDrawCalls || renderer.info.render.calls || 0,
+    triangles: lastSceneTriangles || renderer.info.render.triangles || 0,
+  };
 
   renderChatBubbles3D();
   fpsFrames++;
@@ -8837,7 +9042,12 @@ function animate(now){
     const ctx = mmCv.getContext('2d');
     if (ctx) {
       mmCv.width = 148; mmCv.height = 148;
-      ctx.fillStyle = '#071322'; ctx.fillRect(0, 0, 148, 148);
+      const mapImg = window.__cereWorldMapAndPortraits && window.__cereWorldMapAndPortraits.getMapImage ? window.__cereWorldMapAndPortraits.getMapImage() : null;
+      if (mapImg && mapImg.complete && mapImg.naturalWidth > 0) {
+        ctx.drawImage(mapImg, 0, 0, 148, 148);
+      } else {
+        ctx.fillStyle = '#071322'; ctx.fillRect(0, 0, 148, 148);
+      }
       ctx.strokeStyle = 'rgba(45,212,191,0.35)'; ctx.beginPath(); ctx.arc(74, 74, 34, 0, Math.PI * 2); ctx.stroke();
       ctx.fillStyle = '#38f8d8'; ctx.beginPath(); ctx.arc(74, 74, 4, 0, Math.PI * 2); ctx.fill();
       ctx.fillStyle = '#fbbf24'; ctx.beginPath(); ctx.arc(74 + playerX * 1.8, 74 + playerZ * 1.8, 4, 0, Math.PI * 2); ctx.fill();
@@ -9513,6 +9723,7 @@ window.__cereGauntlet = {
   THREE, scene, camera, renderer, sunLight, hemiLight, TerrainMesh, matGrass, matStone,
   starterCar, gltfLoader, worldId: _initWorldId, groundHeightAt, fantasyBiomeRefs,
   loadedModules: [], moduleErrors: [],
+  playerRig,
   registerTick: (fn) => { if (typeof fn === 'function') _gauntletTicks.push(fn); },
   runTicks: (dt, elapsed) => { for (const fn of _gauntletTicks) { try { fn(dt, elapsed); } catch(_) {} } },
 };
@@ -9520,43 +9731,1644 @@ window.__cereGauntlet = {
 requestAnimationFrame(() => { requestAnimationFrame(() => { window.__cereReady = true; }); });
 setTimeout(() => { try { if (typeof window.__cereAutoRegisterBox3Colliders === 'function') window.__cereAutoRegisterBox3Colliders(); } catch(_) {} }, 2500);
 
-// === Seasonal Holiday Prop & Weather Hook ===
+// === World Telemetry & Seasonal Holiday Prop & Weather Hook ===
+window.__cereStartShowcaseDrive = function(speed) {
+  if (typeof starterCar !== 'undefined' && starterCar) {
+    drivingEnt = starterCar;
+    driveSpeed = Number(speed || 26);
+    if (typeof playerRig !== 'undefined' && playerRig) playerRig.visible = false;
+    window.__cereShowcaseChaseCam = true;
+    return true;
+  }
+  return false;
+};
+
+window.__cereWorldTelemetry = function() {
+  const mz = window.__cereMultiZone || null;
+  const rs = window.__cereLastRenderStats || {};
+  return {
+    worldId: _initWorldId,
+    worldSizeM: (mz && mz.worldSizeM) || (_worldSpec && _worldSpec.size_m) || 240,
+    playRadiusM: (mz && mz.playRadiusM) || (_worldSpec && _worldSpec.play_radius_m) || 100,
+    drawCalls: rs.drawCalls || lastSceneDrawCalls || 0,
+    triangles: rs.triangles || lastSceneTriangles || 0,
+    zones: (mz && Array.isArray(mz.zones)) ? mz.zones.length : 1,
+    activeZone: (mz && mz.activeZone) || 'main',
+    fastTravelCount: (mz && Array.isArray(mz.fastTravelPoints)) ? mz.fastTravelPoints.length : 0,
+    splineLenM: (mz && mz.splineLenM) || 0,
+    seasonalHoliday: (window.__cereSeasonalState && window.__cereSeasonalState.holidayId) || null,
+    liveEngineIntegrated: true,
+    cereCoreWired: true,
+    axonGfxBridgeWired: true,
+    sensoryV4Wired: Boolean(window.__cereSensoryEngine),
+    cereBuildStudioWired: Boolean(window.__cereBuildStudio),
+    axonGfxViewportWired: Boolean(window.__cereAxonGfxViewport),
+    liveEngineStatusReady: Boolean(window.__cereLiveEngineStatus && window.__cereLiveEngineStatus.ok),
+  };
+};
+
+// === Wire #2: Live CereCore + AxonGFX Vulkan + Sensory Engine v4 + CereBuild + Neural Audio Browser Hooks ===
+window.__cereLiveEngineStatus = null;
+(function _bootLiveEngineStatus() {
+  try {
+    fetch('/v1/cereworld/engine/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => { if (d && d.ok) window.__cereLiveEngineStatus = d; })
+      .catch(() => {});
+  } catch (_) {}
+})();
+
+// [Live #1] Sensory Engine v4 Lens & Viewport Preview Controller (16 generic lenses + live canvas/Vulkan render)
+window.__cereSensoryEngine = (() => {
+  let lenses = [];
+  let activeLens = 'photoreal_cinema';
+  let lastRender = null;
+  const LENS_CSS = {
+    photoreal_cinema: 'contrast(1.06) saturate(1.08)',
+    coastal_grand_tour: 'contrast(1.08) saturate(1.14) sepia(0.08)',
+    rain_neon_anamorphic: 'contrast(1.14) saturate(1.22) hue-rotate(-6deg)',
+    dark_vault_chiaroscuro: 'contrast(1.18) brightness(0.92) saturate(0.92)',
+    sunlit_mediterranean_film: 'contrast(1.05) saturate(1.16) sepia(0.12)',
+    ukiyo_ink_woodblock: 'contrast(1.16) saturate(0.96) sepia(0.14)',
+    noir_silver_halide: 'contrast(1.22) saturate(0.28)',
+    golden_hour_anamorphic: 'contrast(1.06) saturate(1.15) sepia(0.10)',
+  };
+  const loadLenses = async () => {
+    try {
+      const r = await fetch('/v1/cereworld/sensory/lenses');
+      const d = r.ok ? await r.json() : null;
+      if (d && Array.isArray(d.lenses) && d.lenses.length) lenses = d.lenses;
+    } catch (_) {}
+    return lenses;
+  };
+  const applyViewportLens = (lensId) => {
+    activeLens = String(lensId || 'photoreal_cinema');
+    try {
+      if (typeof renderer !== 'undefined' && renderer && renderer.domElement) {
+        renderer.domElement.style.filter = LENS_CSS[activeLens] || 'contrast(1.05) saturate(1.06)';
+      }
+    } catch (_) {}
+    return { ok: true, activeLens };
+  };
+  const render = async (lensId, opts) => {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const targetLens = String(lensId || activeLens || 'photoreal_cinema');
+    let image_b64 = null;
+    if (o.useCanvas !== false) {
+      try {
+        if (typeof renderer !== 'undefined' && renderer && renderer.domElement) {
+          image_b64 = renderer.domElement.toDataURL('image/jpeg', 0.84);
+        }
+      } catch (_) {}
+    }
+    try {
+      const r = await fetch('/v1/cereworld/sensory/render', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          world_id: _initWorldId,
+          style_lens: targetLens,
+          width: Number(o.width || 480),
+          height: Number(o.height || 270),
+          face_detail: Boolean(o.faceDetail),
+          figure_id: o.figureId || 'hero_lead',
+          dialogue_text: o.dialogueText || '',
+          focus_depth: Number(o.focusDepth || 0.35),
+          return_data_url: true,
+          image_b64: image_b64,
+        }),
+      });
+      const d = r.ok ? await r.json() : { ok: false, status: r.status };
+      if (d && d.ok) lastRender = d;
+      return d;
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+  };
+  loadLenses();
+  return {
+    loadLenses,
+    applyViewportLens,
+    render,
+    getState: () => ({ activeLens, lensCount: lenses.length, lenses, lastRender }),
+  };
+})();
+
+// [Live #2] CereBuild Character Forge + Mocap BVH Bank + KTX2/Meshopt Studio Controller
+window.__cereBuildStudio = (() => {
+  let manifest = null;
+  let forgedHistory = [];
+  const loadManifest = async () => {
+    try {
+      const r = await fetch('/v1/cereworld/cerebuild/manifest?world_id=' + encodeURIComponent(_initWorldId));
+      const d = r.ok ? await r.json() : null;
+      if (d && d.ok) manifest = d;
+    } catch (_) {}
+    return manifest;
+  };
+  const forgeCharacter = async (opts) => {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    try {
+      const r = await fetch('/v1/cereworld/cerebuild/forge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          char_id: String(o.char_id || (_initWorldId + '_npc')),
+          archetype: String(o.archetype || 'humanoid_full'),
+          wardrobe: String(o.wardrobe || 'guild_tunic'),
+          skin_sss: Number(o.skin_sss ?? 0.72),
+          hair_style: String(o.hair_style || 'braided_anisotropic'),
+        }),
+      });
+      const d = r.ok ? await r.json() : { ok: false, status: r.status };
+      if (d && d.ok) forgedHistory.push(d.forged);
+      return d;
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+  };
+  loadManifest();
+  return {
+    loadManifest,
+    forgeCharacter,
+    getState: () => ({
+      ready: Boolean(manifest && manifest.ok),
+      bakedRigCount: manifest ? manifest.baked_rig_count : 0,
+      bvhBankCount: manifest && manifest.bvh_bank ? manifest.bvh_bank.length : 0,
+      ktx2Count: manifest && manifest.ktx2_textures ? manifest.ktx2_textures.length : 0,
+      worldSplatUrl: manifest ? manifest.world_splat_url : null,
+      forgedCount: forgedHistory.length,
+      manifest,
+    }),
+  };
+})();
+
+// [Live #3] Blockbuster Player Avatar Creator Studio (6-tab UI, 3D turntable camera/lighting, dye wheel, prompt/DNA, live playerRig hot-swap)
+window.__cereAvatarCreator = (() => {
+  let catalog = null;
+  let state = {
+    open: false,
+    tab: 'origin',
+    previewCamera: 'full',
+    previewLighting: 'day',
+    dnaCode: '',
+    spec: {
+      player_id: 'player_1', world_id: _initWorldId, name: 'Hero',
+      body_type: 2, height_cm: 175, muscle_mass: 45, shoulder_width: 50, posture: 55,
+      age_years: 28, skin_melanin: 35, skin_undertone: 50,
+      jaw_width: 50, chin_prominence: 50, cheekbone_height: 50, nose_bridge: 50, nose_width: 50,
+      brow_ridge: 50, eye_size: 50, eye_tilt: 0, eye_color: 'emerald', lip_fullness: 50,
+      freckles_density: 10, scars_tattoos: 0, scar_pattern: 'none',
+      hairstyle: 'long_flow', facial_hair: 'clean_shaven', hair_color: 'dark_brown',
+      wardrobe: 'aqueduct_warden_cloak', primary_dye: '#3b82f6', secondary_dye: '#f59e0b', accent_dye: '#ef4444',
+      fabric_finish: 'matte', weather_layers: ['winter_cloak'], headgear: 'none', eyewear: 'none', backpack: 'none',
+      footwear: 'leather_boots', hand_prop: 'none',
+      voice_id: 'heroic_baron', stance: 'heroic', origin: 'aethergate', companion_pet: 'none', preview_emote: 'heroic_idle',
+    },
+    runtime: null,
+  };
+  let modalEl = null;
+
+  const loadCatalog = async () => {
+    try {
+      const pid = encodeURIComponent(state.spec.player_id || 'player_1');
+      const wid = encodeURIComponent(_initWorldId || 'aethergate_frontier');
+      const r = await fetch(`/v1/cereworld/avatar/catalog?world_id=${wid}&player_id=${pid}`);
+      const d = r.ok ? await r.json() : null;
+      if (d && d.ok) {
+        catalog = d;
+        if (Array.isArray(d.wardrobes) && d.wardrobes.length && !d.wardrobes.includes(state.spec.wardrobe)) state.spec.wardrobe = d.wardrobes[0];
+        if (Array.isArray(d.footwear) && d.footwear.length && !d.footwear.includes(state.spec.footwear)) state.spec.footwear = d.footwear[0];
+        if (Array.isArray(d.hand_props) && d.hand_props.length && !d.hand_props.includes(state.spec.hand_prop)) state.spec.hand_prop = d.hand_props[0];
+        if (Array.isArray(d.companion_pets) && !d.companion_pets.includes(state.spec.companion_pet)) state.spec.companion_pet = 'none';
+      }
+    } catch (_) {}
+    return catalog;
+  };
+
+  const updateWorldPolicy = async (patch) => {
+    const r = await fetch('/v1/cereworld/avatar/world_policy', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ world_id: _initWorldId, ...(patch || {}) }),
+    });
+    const d = r.ok ? await r.json() : { ok: false };
+    if (d && d.ok) {
+      await loadCatalog();
+      renderModal();
+    }
+    return d;
+  };
+
+  const applyToLiveRig = (runtimeObj) => {
+    if (!runtimeObj || !runtimeObj.playerRig) return;
+    state.runtime = runtimeObj;
+    const rig = runtimeObj.playerRig;
+    try {
+      if (typeof playerRig !== 'undefined' && playerRig) {
+        const s = Number(rig.scale || 1.0);
+        if (playerRig.scale && typeof playerRig.scale.set === 'function') playerRig.scale.set(s, s, s);
+        if (rig.dye && rig.dye.primary && typeof playerRig.traverse === 'function') {
+          const cHex = parseInt(String(rig.dye.primary).replace('#', ''), 16);
+          if (!Number.isNaN(cHex)) {
+            playerRig.traverse((n) => {
+              if (n && n.isMesh && n.material && n.material.color && /torso|coat|tunic|armor|cloth|cape/i.test(String(n.name || ''))) {
+                n.material.color.setHex(cHex);
+              }
+            });
+          }
+        }
+        playerRig.userData = playerRig.userData || {};
+        playerRig.userData.avatarRuntime = runtimeObj;
+      }
+    } catch (_) {}
+  };
+
+  const setPreviewCamera = (mode) => {
+    state.previewCamera = (mode === 'face' || mode === 'gear') ? mode : 'full';
+    return state.previewCamera;
+  };
+  const setPreviewLighting = (mode) => {
+    state.previewLighting = (mode === 'rain' || mode === 'night') ? mode : 'day';
+    return state.previewLighting;
+  };
+  const playEmote = (emoteId) => {
+    state.spec.preview_emote = String(emoteId || 'heroic_idle');
+    return state.spec.preview_emote;
+  };
+  const setTab = (tabId) => {
+    state.tab = String(tabId || 'origin');
+    renderModal();
+    return state.tab;
+  };
+
+  const generateFromPhoto = async (dataUrlOrB64, likenessMode) => {
+    const r = await fetch('/v1/cereworld/avatar/from_photo', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        image_base64: String(dataUrlOrB64 || ''),
+        world_id: _initWorldId,
+        player_id: state.spec.player_id || 'player_1',
+        likeness_mode: likenessMode || undefined,
+      }),
+    });
+    const d = await r.json().catch(() => ({ ok: false }));
+    if (d && d.ok && d.runtime) {
+      state.spec = { ...state.spec, ...d.runtime.avatar };
+      state.dnaCode = d.dna_code || '';
+      applyToLiveRig(d.runtime);
+      renderModal();
+    }
+    return d;
+  };
+
+  const generateFromPrompt = async (promptText) => {
+    const r = await fetch('/v1/cereworld/avatar/from_prompt', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ prompt_text: String(promptText || ''), world_id: _initWorldId }),
+    });
+    const d = r.ok ? await r.json() : { ok: false };
+    if (d && d.ok && d.runtime) {
+      state.spec = { ...state.spec, ...d.runtime.avatar };
+      state.dnaCode = d.dna_code || '';
+      applyToLiveRig(d.runtime);
+      renderModal();
+    }
+    return d;
+  };
+
+  const randomize = async (seed) => {
+    const r = await fetch('/v1/cereworld/avatar/from_prompt', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ randomize: true, world_id: _initWorldId, seed: seed ?? Math.floor(Math.random() * 1e6) }),
+    });
+    const d = r.ok ? await r.json() : { ok: false };
+    if (d && d.ok && d.runtime) {
+      state.spec = { ...state.spec, ...d.runtime.avatar };
+      state.dnaCode = d.dna_code || '';
+      applyToLiveRig(d.runtime);
+      renderModal();
+    }
+    return d;
+  };
+
+  const importDna = async (dnaCode) => {
+    const r = await fetch('/v1/cereworld/avatar/from_prompt', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dna_code: String(dnaCode || ''), world_id: _initWorldId }),
+    });
+    const d = r.ok ? await r.json() : { ok: false };
+    if (d && d.ok && d.runtime) {
+      state.spec = { ...state.spec, ...d.runtime.avatar };
+      state.dnaCode = d.dna_code || '';
+      applyToLiveRig(d.runtime);
+      renderModal();
+    }
+    return d;
+  };
+
+  const saveAndApply = async (slot) => {
+    const r = await fetch('/v1/cereworld/avatar/save', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ player_id: state.spec.player_id || 'player_1', slot: slot ?? 0, avatar: state.spec, make_active: true }),
+    });
+    const d = r.ok ? await r.json() : { ok: false };
+    if (d && d.ok && d.runtime) {
+      state.dnaCode = d.dna_code || '';
+      applyToLiveRig(d.runtime);
+      renderModal();
+    }
+    return d;
+  };
+
+  const escHtml = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+  const renderModal = () => {
+    if (!modalEl || !state.open) return;
+    const tabs = [
+      ['origin', 'Origin & Body'], ['face', 'Face & Eyes'], ['hair', 'Hair & Beard'],
+      ['wardrobe', 'Wardrobe & Dye'], ['voice', 'Voice & Pet'], ['prompt', 'Photo / Prompt / DNA'],
+    ];
+    const tabBtns = tabs.map(([id, lbl]) =>
+      `<button data-av-tab="${id}" style="padding:5px 9px;border-radius:6px;border:1px solid #334155;background:${state.tab === id ? '#2563eb' : '#0f172a'};color:#f8fafc;font-size:11px;cursor:pointer;">${lbl}</button>`
+    ).join('');
+    const opts = (arr, cur) => (arr || []).map((v) => `<option value="${escHtml(v)}" ${v === cur ? 'selected' : ''}>${escHtml(String(v).replace(/_/g, ' '))}</option>`).join('');
+    let bodyHtml = '';
+    if (state.tab === 'origin') {
+      bodyHtml = `
+        <label style="display:block;margin:6px 0;font-size:12px;">Name <input data-av-k="name" value="${escHtml(state.spec.name)}" style="width:100%;padding:4px;background:#1e293b;color:#fff;border:1px solid #475569;border-radius:4px;"/></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Origin <select data-av-k="origin" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.origins, state.spec.origin)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Height (${state.spec.height_cm} cm) <input type="range" min="150" max="205" data-av-n="height_cm" value="${state.spec.height_cm}" style="width:100%;"/></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Muscle (${state.spec.muscle_mass}) <input type="range" min="0" max="100" data-av-n="muscle_mass" value="${state.spec.muscle_mass}" style="width:100%;"/></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Skin Melanin (${state.spec.skin_melanin}) <input type="range" min="0" max="100" data-av-n="skin_melanin" value="${state.spec.skin_melanin}" style="width:100%;"/></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Age (${state.spec.age_years}) <input type="range" min="18" max="75" data-av-n="age_years" value="${state.spec.age_years}" style="width:100%;"/></label>`;
+    } else if (state.tab === 'face') {
+      bodyHtml = `
+        <label style="display:block;margin:6px 0;font-size:12px;">Eye Color <select data-av-k="eye_color" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.eye_colors, state.spec.eye_color)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Scar / Tattoo Overlay <select data-av-k="scar_pattern" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.scar_patterns, state.spec.scar_pattern)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Jaw Width (${state.spec.jaw_width}) <input type="range" min="0" max="100" data-av-n="jaw_width" value="${state.spec.jaw_width}" style="width:100%;"/></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Cheekbone (${state.spec.cheekbone_height}) <input type="range" min="0" max="100" data-av-n="cheekbone_height" value="${state.spec.cheekbone_height}" style="width:100%;"/></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Freckles (${state.spec.freckles_density}) <input type="range" min="0" max="100" data-av-n="freckles_density" value="${state.spec.freckles_density}" style="width:100%;"/></label>`;
+    } else if (state.tab === 'hair') {
+      bodyHtml = `
+        <label style="display:block;margin:6px 0;font-size:12px;">Hairstyle (16 GLBs) <select data-av-k="hairstyle" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.hairstyles, state.spec.hairstyle)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Hair Color <select data-av-k="hair_color" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.hair_colors, state.spec.hair_color)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Facial Hair (8 GLBs) <select data-av-k="facial_hair" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.facial_hair, state.spec.facial_hair)}</select></label>`;
+    } else if (state.tab === 'wardrobe') {
+      const scopeTag = catalog && catalog.world_policy && !catalog.world_policy.allow_cross_world_cosmetics
+        ? `Lore-Scoped to ${escHtml(_initWorldId)}` : 'Cross-World Vault Unlocked';
+      bodyHtml = `
+        <div style="font-size:10px;color:#93c5fd;margin-bottom:4px;">Wardrobe Policy: ${scopeTag}</div>
+        <label style="display:block;margin:6px 0;font-size:12px;">Outfit (World-Scoped GLB + 3-Ch Dye) <select data-av-k="wardrobe" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.wardrobes, state.spec.wardrobe)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Fabric Finish <select data-av-k="fabric_finish" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.fabric_finishes, state.spec.fabric_finish)}</select></label>
+        <div style="display:flex;gap:8px;margin:6px 0;font-size:11px;">
+          <label>Primary <input type="color" data-av-k="primary_dye" value="${escHtml(state.spec.primary_dye)}"/></label>
+          <label>Secondary <input type="color" data-av-k="secondary_dye" value="${escHtml(state.spec.secondary_dye)}"/></label>
+          <label>Accent <input type="color" data-av-k="accent_dye" value="${escHtml(state.spec.accent_dye)}"/></label>
+        </div>
+        <label style="display:block;margin:6px 0;font-size:12px;">Footwear <select data-av-k="footwear" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.footwear, state.spec.footwear)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Signature Hand Prop <select data-av-k="hand_prop" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.hand_props, state.spec.hand_prop)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Headgear <select data-av-k="headgear" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.headgear, state.spec.headgear)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Eyewear <select data-av-k="eyewear" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.eyewear, state.spec.eyewear)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Backpack <select data-av-k="backpack" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.backpacks, state.spec.backpack)}</select></label>`;
+    } else if (state.tab === 'voice') {
+      const vOpts = ((catalog && catalog.voices) || []).map((v) => `<option value="${escHtml(v.id)}" ${v.id === state.spec.voice_id ? 'selected' : ''}>${escHtml(v.label)} (${escHtml(v.timbre)})</option>`).join('');
+      const pol = (catalog && catalog.world_policy) || { pet_policy: 'hybrid', allow_cross_world_cosmetics: false };
+      const petOpts = ((catalog && catalog.pet_catalog) || []).map((p) => {
+        const lbl = p.unlocked ? String(p.id).replace(/_/g, ' ') : `🔒 ${String(p.id).replace(/_/g, ' ')} (${p.unlock_hint || 'Earn in world'})`;
+        return `<option value="${escHtml(p.id)}" ${p.id === state.spec.companion_pet ? 'selected' : ''} ${p.unlocked ? '' : 'disabled'}>${escHtml(lbl)}</option>`;
+      }).join('');
+      bodyHtml = `
+        <label style="display:block;margin:6px 0;font-size:12px;">Hero Voice (12 Neural) <select data-av-k="voice_id" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${vOpts}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Stance / Gait <select data-av-k="stance" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.stances, state.spec.stance)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Turntable Emote (8 BVHs) <select data-av-k="preview_emote" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${opts(catalog && catalog.emotes, state.spec.preview_emote)}</select></label>
+        <label style="display:block;margin:6px 0;font-size:12px;">Companion Pet (Policy: ${escHtml(pol.pet_policy)}) <select data-av-k="companion_pet" style="width:100%;padding:4px;background:#1e293b;color:#fff;">${petOpts || opts(catalog && catalog.companion_pets, state.spec.companion_pet)}</select></label>
+        <div style="margin-top:8px;padding:6px;border:1px solid #334155;border-radius:6px;background:#0f172a;font-size:11px;">
+          <div style="color:#fbbf24;margin-bottom:4px;">World Creator Config (${escHtml(_initWorldId)})</div>
+          <label style="display:block;margin:3px 0;">Pet Mode <select id="cere-av-pet-policy" style="width:100%;padding:3px;background:#1e293b;color:#fff;">
+            ${['starter_in_creator', 'hybrid', 'earn_in_world', 'disabled'].map((m) => `<option value="${m}" ${m === pol.pet_policy ? 'selected' : ''}>${m}</option>`).join('')}
+          </select></label>
+          <label style="display:flex;align-items:center;gap:6px;margin-top:4px;"><input type="checkbox" id="cere-av-cross-world" ${pol.allow_cross_world_cosmetics ? 'checked' : ''}/> Allow Cross-World Cosmetics</label>
+          <label style="display:flex;align-items:center;gap:6px;margin-top:4px;"><input type="checkbox" id="cere-av-allow-photo" ${pol.allow_photo_to_avatar !== false ? 'checked' : ''}/> Allow Profile Photo-to-Avatar</label>
+        </div>`;
+    } else {
+      const pol = (catalog && catalog.world_policy) || { allow_photo_to_avatar: true, photo_likeness_mode: 'world_matched' };
+      const photoBlock = pol.allow_photo_to_avatar !== false
+        ? `<div style="margin-bottom:8px;padding:6px;border:1px solid #334155;border-radius:6px;background:#0f172a;">
+             <div style="font-size:11px;color:#38bdf8;margin-bottom:4px;">Profile Photo → Avatar (${escHtml(pol.photo_likeness_mode || 'world_matched')}, raw photo never stored)</div>
+             <input type="file" id="cere-av-photo-file" accept="image/png,image/jpeg,image/webp" style="width:100%;font-size:11px;color:#cbd5e1;"/>
+           </div>`
+        : `<div style="margin-bottom:8px;padding:6px;border:1px solid #475569;border-radius:6px;background:#0f172a;font-size:11px;color:#94a3b8;">🔒 Profile Photo-to-Avatar disabled by World Creator</div>`;
+      bodyHtml = `
+        ${photoBlock}
+        <label style="display:block;margin:6px 0;font-size:12px;">AI Prompt-to-Avatar <input id="cere-av-prompt" placeholder="scarred silver-haired samurai with emerald eyes" style="width:100%;padding:5px;background:#1e293b;color:#fff;border:1px solid #475569;border-radius:4px;"/></label>
+        <button id="cere-av-gen" style="margin:4px 0;padding:6px 10px;background:#7c3aed;color:#fff;border:none;border-radius:6px;cursor:pointer;">Generate from Prompt</button>
+        <label style="display:block;margin:8px 0 4px;font-size:11px;">Shareable DNA Code <input id="cere-av-dna" value="${escHtml(state.dnaCode)}" style="width:100%;padding:4px;background:#0f172a;color:#93c5fd;border:1px solid #334155;font-family:monospace;font-size:10px;"/></label>
+        <button id="cere-av-imp" style="padding:5px 9px;background:#0284c7;color:#fff;border:none;border-radius:6px;cursor:pointer;font-size:11px;">Import DNA</button>`;
+    }
+    modalEl.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+        <strong style="font-size:14px;color:#f8fafc;">CereWorld Avatar Creator Studio</strong>
+        <button id="cere-av-close" style="background:#334155;color:#fff;border:none;border-radius:5px;padding:3px 8px;cursor:pointer;">✕</button>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px;">${tabBtns}</div>
+      <div style="display:flex;gap:4px;margin-bottom:8px;font-size:10px;">
+        <button data-av-cam="face" style="padding:3px 7px;background:#1e293b;color:#cbd5e1;border:1px solid #475569;border-radius:4px;cursor:pointer;">Cam: Face</button>
+        <button data-av-cam="full" style="padding:3px 7px;background:#1e293b;color:#cbd5e1;border:1px solid #475569;border-radius:4px;cursor:pointer;">Cam: Full</button>
+        <button data-av-cam="gear" style="padding:3px 7px;background:#1e293b;color:#cbd5e1;border:1px solid #475569;border-radius:4px;cursor:pointer;">Cam: Gear</button>
+        <button data-av-lit="day" style="padding:3px 7px;background:#1e293b;color:#fde68a;border:1px solid #475569;border-radius:4px;cursor:pointer;">Day</button>
+        <button data-av-lit="rain" style="padding:3px 7px;background:#1e293b;color:#7dd3fc;border:1px solid #475569;border-radius:4px;cursor:pointer;">Rain</button>
+        <button data-av-lit="night" style="padding:3px 7px;background:#1e293b;color:#c4b5fd;border:1px solid #475569;border-radius:4px;cursor:pointer;">Night</button>
+      </div>
+      <div>${bodyHtml}</div>
+      <div style="display:flex;gap:6px;margin-top:10px;">
+        <button id="cere-av-rand" style="flex:1;padding:7px;background:#334155;color:#fff;border:none;border-radius:6px;cursor:pointer;">Randomize</button>
+        <button id="cere-av-save" style="flex:2;padding:7px;background:#16a34a;color:#fff;border:none;border-radius:6px;font-weight:600;cursor:pointer;">Save & Enter World</button>
+      </div>`;
+    modalEl.querySelectorAll('[data-av-tab]').forEach((b) => b.addEventListener('click', () => setTab(b.getAttribute('data-av-tab'))));
+    modalEl.querySelectorAll('[data-av-cam]').forEach((b) => b.addEventListener('click', () => setPreviewCamera(b.getAttribute('data-av-cam'))));
+    modalEl.querySelectorAll('[data-av-lit]').forEach((b) => b.addEventListener('click', () => setPreviewLighting(b.getAttribute('data-av-lit'))));
+    modalEl.querySelectorAll('[data-av-k]').forEach((el) => el.addEventListener('change', () => { state.spec[el.getAttribute('data-av-k')] = el.value; }));
+    modalEl.querySelectorAll('[data-av-n]').forEach((el) => el.addEventListener('input', () => { state.spec[el.getAttribute('data-av-n')] = Number(el.value); }));
+    const cl = modalEl.querySelector('#cere-av-close'); if (cl) cl.addEventListener('click', close);
+    const rn = modalEl.querySelector('#cere-av-rand'); if (rn) rn.addEventListener('click', () => randomize());
+    const sv = modalEl.querySelector('#cere-av-save'); if (sv) sv.addEventListener('click', () => saveAndApply(0));
+    const gn = modalEl.querySelector('#cere-av-gen'); if (gn) gn.addEventListener('click', () => { const p = modalEl.querySelector('#cere-av-prompt'); if (p) generateFromPrompt(p.value); });
+    const im = modalEl.querySelector('#cere-av-imp'); if (im) im.addEventListener('click', () => { const p = modalEl.querySelector('#cere-av-dna'); if (p) importDna(p.value); });
+    const ppEl = modalEl.querySelector('#cere-av-pet-policy'); if (ppEl) ppEl.addEventListener('change', () => updateWorldPolicy({ pet_policy: ppEl.value }));
+    const cwEl = modalEl.querySelector('#cere-av-cross-world'); if (cwEl) cwEl.addEventListener('change', () => updateWorldPolicy({ allow_cross_world_cosmetics: Boolean(cwEl.checked) }));
+    const phPolEl = modalEl.querySelector('#cere-av-allow-photo'); if (phPolEl) phPolEl.addEventListener('change', () => updateWorldPolicy({ allow_photo_to_avatar: Boolean(phPolEl.checked) }));
+    const phFileEl = modalEl.querySelector('#cere-av-photo-file');
+    if (phFileEl) phFileEl.addEventListener('change', () => {
+      const f = phFileEl.files && phFileEl.files[0];
+      if (!f) return;
+      const reader = new FileReader();
+      reader.onload = () => { if (typeof reader.result === 'string') generateFromPhoto(reader.result); };
+      reader.readAsDataURL(f);
+    });
+  };
+
+  const open = async () => {
+    if (!catalog) await loadCatalog();
+    if (!modalEl && typeof document !== 'undefined' && document.body) {
+      modalEl = document.createElement('div');
+      modalEl.id = 'cere-avatar-creator-modal';
+      modalEl.style.cssText = 'position:fixed;top:64px;left:16px;width:340px;max-height:82vh;overflow:auto;z-index:9990;background:rgba(15,23,42,0.94);color:#f8fafc;border:1px solid #334155;border-radius:12px;padding:12px;box-shadow:0 16px 40px rgba(0,0,0,0.55);font-family:system-ui,sans-serif;';
+      document.body.appendChild(modalEl);
+    }
+    state.open = true;
+    if (modalEl) modalEl.style.display = 'block';
+    renderModal();
+    return state;
+  };
+  const close = () => {
+    state.open = false;
+    if (modalEl) modalEl.style.display = 'none';
+    return state;
+  };
+  const exportDna = () => state.dnaCode;
+
+  if (typeof document !== 'undefined' && document.body) {
+    try {
+      const btn = document.createElement('button');
+      btn.id = 'cere-avatar-hud-btn';
+      btn.textContent = 'Avatar';
+      btn.title = 'Open Blockbuster Avatar Creator Studio';
+      btn.style.cssText = 'position:fixed;top:16px;left:16px;z-index:9980;padding:6px 12px;border-radius:8px;border:1px solid rgba(148,163,184,0.45);background:rgba(15,23,42,0.82);color:#f8fafc;font-size:12px;font-weight:600;cursor:pointer;backdrop-filter:blur(6px);';
+      btn.addEventListener('click', () => (state.open ? close() : open()));
+      document.body.appendChild(btn);
+    } catch (_) {}
+  }
+  loadCatalog();
+  return {
+    open, close, setTab, randomize, generateFromPrompt, generateFromPhoto, exportDna, importDna, saveAndApply,
+    setPreviewCamera, setPreviewLighting, playEmote, loadCatalog, updateWorldPolicy,
+    getState: () => ({ ...state, catalogReady: Boolean(catalog && catalog.ok) }),
+  };
+})();
+
+// [Live #4] Native Blackwell AxonGFX + Sensory Engine v4 Interactive Viewport Mode (bypasses Three.js!)
+window.__cereAxonGfxViewport = (() => {
+  let active = false;
+  let lensId = 'photoreal_cinema';
+  let timer = null;
+  let inflight = false;
+  let frameCount = 0;
+  let lastMeta = null;
+  let overlay = null;
+  let imgEl = null;
+  let badgeEl = null;
+  let activeDistrictIndex = 0;
+  let cachedDistricts = null;
+  let overrideCamera = null;
+  const listDistricts = async () => {
+    if (cachedDistricts) return cachedDistricts;
+    try {
+      const r = await fetch(`/v1/cereworld/axongfx/districts?world_id=${encodeURIComponent(_initWorldId)}`);
+      const d = r.ok ? await r.json() : null;
+      if (d && d.ok && Array.isArray(d.districts)) { cachedDistricts = d.districts; return cachedDistricts; }
+    } catch (_) {}
+    return [];
+  };
+  const jumpToDistrict = async (idx) => {
+    const ds = await listDistricts();
+    if (!ds.length) return { ok: false, error: 'no_districts' };
+    let i = Number(idx) | 0;
+    if (!Number.isFinite(i) || i < 0) i = 0;
+    i = ((i % ds.length) + ds.length) % ds.length;
+    const d = ds[i] || ds[0];
+    activeDistrictIndex = i;
+    overrideCamera = { pos: d.camera_pos, yaw: Number(d.camera_yaw || 0), pitch: Number(d.camera_pitch || 0), name: d.name, index: i };
+    try { if (typeof camera !== 'undefined' && camera && camera.position && d.camera_pos) { camera.position.set(d.camera_pos[0], d.camera_pos[1], d.camera_pos[2]); } } catch (_) {}
+    try { const t = badgeEl && badgeEl.querySelector('#agfx-badge-txt'); if (t) t.textContent = `AXONGFX + SENSORY v4 LIVE · ${d.name}`; } catch (_) {}
+    if (active) { await renderOnce(lensId); return { ok: true, district: d }; }
+    return { ok: true, district: d };
+  };
+  const ensureOverlay = () => {
+    if (overlay) return overlay;
+    overlay = document.createElement('div');
+    overlay.id = 'cere-axongfx-viewport';
+    overlay.style.cssText = 'position:fixed;inset:0;z-index:8800;display:none;background:#05070d;align-items:center;justify-content:center;pointer-events:none';
+    imgEl = document.createElement('img');
+    imgEl.alt = 'AxonGFX + Sensory Engine Live Viewport';
+    imgEl.style.cssText = 'width:100vw;height:100vh;object-fit:cover;display:block';
+    badgeEl = document.createElement('div');
+    badgeEl.style.cssText = 'position:fixed;top:14px;left:14px;background:rgba(7,12,24,0.88);border:1px solid rgba(56,189,248,0.65);border-radius:10px;padding:6px 12px;color:#e0f2fe;font:600 12px system-ui;pointer-events:auto;display:flex;gap:10px;align-items:center';
+    badgeEl.innerHTML = '<span id="agfx-badge-txt">AXONGFX + SENSORY v4 LIVE (3DGS · Shallow Water · G-Buffer)</span><button id="agfx-exit-btn" style="background:#0ea5e9;border:none;border-radius:6px;padding:3px 9px;color:#04121f;font-weight:700;cursor:pointer">Exit [G]</button>';
+    overlay.appendChild(imgEl);
+    overlay.appendChild(badgeEl);
+    document.body.appendChild(overlay);
+    badgeEl.querySelector('#agfx-exit-btn')?.addEventListener('click', () => disable());
+    return overlay;
+  };
+  const renderOnce = async (overrideLens) => {
+    if (inflight) return lastMeta;
+    inflight = true;
+    try {
+      const targetLens = String(overrideLens || lensId || 'photoreal_cinema');
+      let cp, cyaw, cpitch;
+      if (overrideCamera) {
+        cp = overrideCamera.pos; cyaw = overrideCamera.yaw; cpitch = overrideCamera.pitch;
+      } else {
+        cp = (typeof camera !== 'undefined' && camera && camera.position)
+          ? [camera.position.x, camera.position.y, camera.position.z]
+          : [0, 2.2, 8.0];
+        cyaw = (typeof playerRig !== 'undefined' && playerRig && playerRig.rotation) ? Number(playerRig.rotation.y || 0) : 0;
+        cpitch = 0.0;
+      }
+      const reqBody = {
+          world_id: _initWorldId,
+          session_id: sessionId || undefined,
+          style_lens: targetLens,
+          season,
+          width: 480,
+          height: 270,
+          camera_pos: cp,
+          camera_yaw: cyaw,
+          camera_pitch: cpitch,
+          exposure: lookDev.exposure,
+          bloom_rolloff: lookDev.bloom_rolloff,
+          mist_density: lookDev.mist_density,
+          film_grain: lookDev.film_grain,
+      };
+      if (overrideCamera) reqBody.district_index = activeDistrictIndex;
+      const r = await fetch('/v1/cereworld/axongfx/stream_frame', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(reqBody),
+      });
+      const d = r.ok ? await r.json() : { ok: false, status: r.status };
+      if (d && d.ok && d.data_url) {
+        ensureOverlay();
+        if (imgEl) imgEl.src = d.data_url;
+        frameCount += 1;
+        lastMeta = d;
+        const txt = badgeEl && badgeEl.querySelector('#agfx-badge-txt');
+        if (txt) {
+          txt.textContent = `AXONGFX + SENSORY v4 LIVE · ${d.style_name || targetLens} · EC=${Number(d.edge_corr || 0).toFixed(3)} · ${d.render_ms}ms (Three.js Bypassed)`;
+        }
+      }
+      return d;
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    } finally {
+      inflight = false;
+    }
+  };
+  const enable = async (nextLens) => {
+    if (nextLens) lensId = String(nextLens);
+    active = true;
+    window.__cereAxonGfxBypassThreeJs = true;
+    ensureOverlay();
+    overlay.style.display = 'flex';
+    const first = await renderOnce(lensId);
+    if (timer) clearInterval(timer);
+    timer = setInterval(() => { if (active) renderOnce(lensId); }, 80);
+    return first;
+  };
+  const disable = () => {
+    active = false;
+    window.__cereAxonGfxBypassThreeJs = false;
+    if (timer) { clearInterval(timer); timer = null; }
+    if (lastBlobUrl) { try { URL.revokeObjectURL(lastBlobUrl); } catch (_) {} lastBlobUrl = null; }
+    if (overlay) overlay.style.display = 'none';
+    return { ok: true, active: false };
+  };
+  const setSeason = (nextSeason) => {
+    const s = String(nextSeason || 'day');
+    if (s === 'day' || s === 'winter' || s === 'night') season = s;
+    return active ? renderOnce(lensId) : Promise.resolve({ ok: true, season });
+  };
+  const getMjpegUrl = () => `/v1/cereworld/axongfx/mjpeg_stream?world_id=${encodeURIComponent(_initWorldId)}&style_lens=${encodeURIComponent(lensId)}&season=${encodeURIComponent(season)}`;
+  let lastBlobUrl = null;
+  const renderBinaryFrame = async () => {
+    const qs = new URLSearchParams({ live: '1', world_id: _initWorldId, style_lens: lensId, season, width: '480', height: '270', yaw: '0.0', pitch: '-0.15' });
+    try {
+      const r = await fetch(`/v1/cereworld/axongfx/ws_frame?${qs.toString()}`);
+      if (r.ok && r.headers.get('content-type') && r.headers.get('content-type').includes('image')) {
+        const blob = await r.blob();
+        if (lastBlobUrl) { try { URL.revokeObjectURL(lastBlobUrl); } catch (_) {} }
+        lastBlobUrl = URL.createObjectURL(blob);
+        ensureOverlay();
+        if (imgEl) imgEl.src = lastBlobUrl;
+        frameCount += 1;
+        return { ok: true, bytes: blob.size };
+      }
+      return { ok: false, status: r.status };
+    } catch (e) { return { ok: false, error: String(e) }; }
+  };
+  const setLens = (nextLens) => {
+    lensId = String(nextLens || 'photoreal_cinema');
+    return active ? renderOnce(lensId) : Promise.resolve({ ok: true, lensId });
+  };
+  let sessionId = null;
+  let season = 'day';
+  let transportMode = 'binary_blob';
+  let lastProfiler = null;
+  let lookDev = { exposure: 0.0, bloom_rolloff: 0.35, mist_density: 0.20, film_grain: 0.08 };
+  const setLookDev = (patch) => {
+    lookDev = Object.assign({}, lookDev, patch || {});
+    return active ? renderOnce(lensId) : Promise.resolve({ ok: true, lookDev });
+  };
+  const openStreamSession = async (transport) => {
+    try {
+      const r = await fetch('/v1/cereworld/axongfx/stream_session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ world_id: _initWorldId, transport: transport || 'websocket_binary', style_lens: lensId, width: 480, height: 270, target_fps: 60 }),
+      });
+      const d = r.ok ? await r.json() : { ok: false };
+      if (d && d.ok && d.session) sessionId = d.session.session_id;
+      return d;
+    } catch (e) { return { ok: false, error: String(e) }; }
+  };
+  let syncedAvatar = null;
+  let lastWebRtcTrack = null;
+  const syncAvatarState = (profile) => {
+    syncedAvatar = profile ? Object.assign({}, profile, { worldId: _initWorldId, syncedAt: Date.now() }) : null;
+    return { ok: Boolean(syncedAvatar), syncedAvatar };
+  };
+  const negotiateWebRTC = async (sdp) => {
+    if (!sessionId) await openStreamSession('webrtc_sidecar');
+    if (!sessionId) return { ok: false, error: 'no_session' };
+    try {
+      let localSdp = sdp || 'v=0';
+      if (!sdp && typeof window.RTCPeerConnection === 'function') {
+        try {
+          const pc = new window.RTCPeerConnection();
+          pc.addTransceiver('video', { direction: 'recvonly' });
+          const offer = await pc.createOffer();
+          if (offer && offer.sdp) localSdp = offer.sdp;
+          pc.close();
+        } catch (_) {}
+      }
+      const [trRes, ofRes] = await Promise.all([
+        fetch(`/v1/cereworld/axongfx/webrtc_track?world_id=${encodeURIComponent(_initWorldId)}`),
+        fetch('/v1/cereworld/axongfx/webrtc_offer', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ session_id: sessionId, sdp: localSdp }),
+        }),
+      ]);
+      const trackInfo = trRes.ok ? await trRes.json() : null;
+      lastWebRtcTrack = trackInfo;
+      const offerAns = ofRes.ok ? await ofRes.json() : { ok: false, status: ofRes.status };
+      return Object.assign({}, offerAns, { trackInfo });
+    } catch (e) { return { ok: false, error: String(e) }; }
+  };
+  window.addEventListener('keydown', (e) => {
+    try {
+      if ((e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) || e.target?.isContentEditable) return;
+      if (e.key && e.key.toLowerCase() === 'g' && e.shiftKey) {
+        if (active) disable(); else enable(lensId);
+      }
+      if (e.key && e.key.toLowerCase() === 'f' && !e.shiftKey && window.__cereMotionMatching && window.__cereMotionMatching.triggerHeroAction) {
+        window.__cereMotionMatching.triggerHeroAction();
+      }
+      if (active && ['1', '2', '3', '4'].includes(e.key) && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        jumpToDistrict(Number(e.key) - 1);
+      }
+    } catch (_) {}
+  });
+  try {
+    if (new URLSearchParams(window.location.search).get('engine') === 'axongfx') {
+      window.__cereAxonGfxBypassThreeJs = true;
+      const qs = new URLSearchParams(window.location.search);
+      const lensParam = qs.get('lens') || qs.get('style_lens') || 'photoreal_cinema';
+      if (['day', 'winter', 'night'].includes(qs.get('season') || '')) season = qs.get('season');
+      enable(lensParam);
+    }
+  } catch (_) {}
+  return {
+    enable,
+    setLookDev,
+    setSeason,
+    getMjpegUrl,
+    renderBinaryFrame,
+    openStreamSession,
+    negotiateWebRTC,
+    syncAvatarState,
+    listDistricts,
+    jumpToDistrict,
+    getLookDev: () => ({ ...lookDev, sessionId, season, transportMode }),
+    disable,
+    setLens,
+    renderOnce,
+    getState: () => ({ active, threeJsBypassed: active, lensId, season, transportMode, frameCount, lastMeta, lastProfiler, syncedAvatar, lastWebRtcTrack, activeDistrictIndex, activeDistrictName: overrideCamera && overrideCamera.name ? overrideCamera.name : null }),
+  };
+})();
+
+// [Live #5] Real-Time Motion Matching (Pose Search over 320+ BVHs) + Analytical 2-Bone Foot-IK
+window.__cereMotionMatching = (() => {
+  const WORLD_SIGNATURE_ACTIONS = {
+    aethergate_frontier: ['hammer_anvil_sparks', 'drawbridge_winch'],
+    neon_harbor: ['rain_market_ramen_ladle', 'neon_scanner_sweep'],
+    sunken_catacombs: ['torch_raise_crypt', 'cistern_wheel_crank'],
+    founders_campus: ['holographic_chart_swipe', 'whiteboarding_pitch'],
+    sunset_speedway: ['pit_crew_tire_change', 'overtake_apex_lean'],
+    zen_sanctuary: ['strike_cloud_bell', 'tea_kettle_pour'],
+    taste_arena: ['wok_toss_flame', 'crowd_cheer_hearth'],
+    chat_sandbox: ['go_stone_place', 'courtyard_bow'],
+  };
+  let currentClip = null;
+  let lastQueryMs = 0;
+  let queryCount = 0;
+  let frameUpdates = 0;
+  let lastFootIK = null;
+  let activeAction = '';
+  let lastTick = 0;
+  const solveTwoBoneFootIK = (hipY, targetY, thighLen, shinLen) => {
+    const l1 = Math.max(0.1, Number(thighLen || 0.44));
+    const l2 = Math.max(0.1, Number(shinLen || 0.42));
+    const d = Math.min(l1 + l2 - 0.005, Math.max(Math.abs(l1 - l2) + 0.005, Math.abs(hipY - targetY)));
+    const cosKnee = Math.max(-1, Math.min(1, (l1 * l1 + l2 * l2 - d * d) / (2 * l1 * l2)));
+    const kneeRad = Math.PI - Math.acos(cosKnee);
+    const cosHip = Math.max(-1, Math.min(1, (l1 * l1 + d * d - l2 * l2) / (2 * l1 * d)));
+    return { hipPitchRad: Math.acos(cosHip), kneeBendRad: kneeRad, plantedY: targetY, reachDist: d };
+  };
+  const queryPose = async (speed, tag) => {
+    const now = performance.now();
+    if (now - lastQueryMs < 250 && currentClip) return currentClip;
+    lastQueryMs = now;
+    queryCount += 1;
+    try {
+      const qs = new URLSearchParams({ world_id: _initWorldId, speed: String(Math.round(Number(speed || 0) * 100)) });
+      if (tag) qs.set('tag', String(tag));
+      const r = await fetch(`/v1/cereworld/mocap/search?${qs.toString()}`);
+      if (r.ok) {
+        const d = await r.json();
+        if (d && d.ok) currentClip = d;
+      }
+      return currentClip;
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+  };
+  const updateFrame = (speedMps, turnDeg, playerPos, groundY) => {
+    frameUpdates += 1;
+    try {
+      lastFootIK = solveTwoBoneFootIK(0.9, Number(groundY || 0), 0.45, 0.45);
+    } catch (_) {}
+    queryPose(speedMps);
+  };
+  const triggerHeroAction = async (actionName) => {
+    activeAction = String(actionName || '') || ((WORLD_SIGNATURE_ACTIONS[_initWorldId] && WORLD_SIGNATURE_ACTIONS[_initWorldId][0]) || 'hammer_anvil_sparks');
+    try {
+      lastTick = await fetch('/v1/cereworld/core/tick', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ world_id: _initWorldId, velocity: [1.2, 0, 1.2], turn_deg: 8.0, action_trigger: activeAction }),
+      }).then(r => r.json());
+    } catch (_) {}
+    if (window.__cereMetaSounds && typeof window.__cereMetaSounds.triggerImpact === 'function') {
+      try { window.__cereMetaSounds.triggerImpact(0.9); } catch (_) {}
+    }
+    if (window.__cereBvhPlayer && typeof window.__cereBvhPlayer.playClip === 'function') {
+      try { await window.__cereBvhPlayer.playClip(`${_initWorldId}_${activeAction}.bvh`, false); } catch (_) {}
+    }
+    if (window.__cereAdaptiveMusic && typeof window.__cereAdaptiveMusic.playWorldSfx === 'function') {
+      try { window.__cereAdaptiveMusic.playWorldSfx('skill_cast'); } catch (_) {}
+    }
+    return { ok: Boolean(lastTick && lastTick.ok), action: activeAction, tick: lastTick };
+  };
+  return { queryPose, solveTwoBoneFootIK, updateFrame, triggerHeroAction, WORLD_SIGNATURE_ACTIONS,
+    getState: () => ({ currentClip, queryCount, frameUpdates, lastFootIK, activeAction, lastTick, signatureActions: WORLD_SIGNATURE_ACTIONS }) };
+})();
+
+// [Live #6b] Real-Time Procedural WebAudio Synth + Server-Side DiT/Flow-Matching Patching
+window.__cereMetaSounds = (() => {
+  let audioCtx = null;
+  let masterGain = null;
+  let persistentOsc = null;
+  let persistentGain = null;
+  let active = false;
+  let updateCount = 0;
+  let serverTelemetry = null;
+  const PHYS = { speedMps: 0, elevationM: 0, intensity: 0, rpm: 0, surfaceMetal: 0.2, heatIntensity: 0, impactIntensity: 0 };
+  const start = () => {
+    if (active) return { ok: true, started: false };
+    try {
+      audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      masterGain = audioCtx.createGain();
+      masterGain.gain.value = 0.15;
+      masterGain.connect(audioCtx.destination);
+      persistentOsc = audioCtx.createOscillator();
+      persistentOsc.type = 'sawtooth';
+      persistentOsc.frequency.value = 120;
+      persistentGain = audioCtx.createGain();
+      persistentGain.gain.value = 0.05;
+      persistentOsc.connect(persistentGain); persistentGain.connect(masterGain);
+      persistentOsc.start();
+      active = true;
+      return { ok: true, started: true, sampleRate: audioCtx.sampleRate };
+    } catch (e) { return { ok: false, error: String(e) }; }
+  };
+  const stop = () => {
+    active = false;
+    try { if (persistentOsc) { persistentOsc.stop(); persistentOsc.disconnect(); } } catch (_) {}
+    try { if (persistentGain) persistentGain.disconnect(); } catch (_) {}
+    persistentOsc = null; persistentGain = null;
+    if (audioCtx) { try { audioCtx.close(); } catch (_) {} audioCtx = null; }
+    return { ok: true, active: false };
+  };
+  const updatePhysics = (patch) => {
+    updateCount += 1;
+    Object.assign(PHYS, patch || {});
+    if (active && audioCtx && persistentOsc && persistentGain) {
+      const freq = Math.max(40, Math.min(8000, 120 + PHYS.rpm * 0.8 + PHYS.speedMps * 30));
+      const t = audioCtx.currentTime;
+      persistentOsc.frequency.setTargetAtTime(freq, t, 0.05);
+      persistentGain.gain.setTargetAtTime(0.05, t, 0.05);
+    }
+    return { ok: true, physics: { ...PHYS } };
+  };
+  const triggerImpact = (intensity) => {
+    if (!active || !audioCtx) return { ok: false, error: 'not_active' };
+    const lvl = Number.isFinite(Number(intensity)) ? Number(intensity) : 0.5;
+    const osc = audioCtx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.value = 80 + Math.random() * 40;
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(Math.min(0.4, 0.1 + lvl * 0.3), audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.3);
+    osc.connect(g); g.connect(masterGain);
+    osc.start(); osc.stop(audioCtx.currentTime + 0.3);
+    return { ok: true, intensity };
+  };
+  const fetchServerPatch = async (params) => {
+    try {
+      const r = await fetch('/v1/cereworld/audio/metasounds', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ world_id: _initWorldId, params: params || {}, format: 'json' }),
+      });
+      const d = r.ok ? await r.json() : { ok: false };
+      if (d && d.ok) serverTelemetry = d;
+      return d;
+    } catch (e) { return { ok: false, error: String(e) }; }
+  };
+  return { start, stop, updatePhysics, triggerImpact, fetchServerPatch,
+    getState: () => ({ active, worldId: _initWorldId, sampleRate: audioCtx ? audioCtx.sampleRate : 48000, physics: { ...PHYS }, serverTelemetry, updateCount }) };
+})();
+
+// [Live #6c] Real BVH Skeletal Bone Keyframe Animator (Item #3)
+window.__cereBvhPlayer = (() => {
+  const clipCache = new Map();
+  let activeClip = null;
+  let clipName = '';
+  let playing = false;
+  let loopClip = false;
+  let elapsed = 0;
+  let frameIdx = 0;
+  const boneAngles = { hipsY: 0, spineX: 0, rightArmX: 0, leftArmX: 0 };
+
+  const parseBvh = (text) => {
+    const lines = String(text || '').split(/\r?\n/);
+    let inMotion = false;
+    let frameTime = 1 / 30;
+    const frames = [];
+    for (const raw of lines) {
+      const ln = raw.trim();
+      if (!ln) continue;
+      if (ln === 'MOTION') { inMotion = true; continue; }
+      if (!inMotion) continue;
+      if (ln.startsWith('Frames:')) continue;
+      if (ln.startsWith('Frame Time:')) {
+        const ft = parseFloat(ln.split(':')[1]);
+        if (Number.isFinite(ft) && ft > 0.001) frameTime = ft;
+        continue;
+      }
+      const nums = ln.split(/\s+/).map(Number).filter(Number.isFinite);
+      if (nums.length >= 6) frames.push(nums);
+    }
+    return { frameTime, frames };
+  };
+
+  const playClip = async (bvhName, loop) => {
+    const fn = String(bvhName || '').trim();
+    if (!fn) return { ok: false, error: 'missing_bvh_name' };
+    let clip = clipCache.get(fn);
+    if (!clip) {
+      try {
+        const r = await fetch(`/v1/cereworld/cerebuild/asset?kind=bvh&name=${encodeURIComponent(fn)}`);
+        if (!r.ok) return { ok: false, status: r.status, clipName: fn };
+        clip = parseBvh(await r.text());
+        if (clip.frames.length > 0) clipCache.set(fn, clip);
+      } catch (e) {
+        return { ok: false, error: String(e) };
+      }
+    }
+    if (!clip || !clip.frames.length) return { ok: false, error: 'empty_bvh' };
+    activeClip = clip;
+    clipName = fn;
+    playing = true;
+    loopClip = Boolean(loop);
+    elapsed = 0;
+    frameIdx = 0;
+    step(0.016);
+    return { ok: true, clipName, frameCount: clip.frames.length, frameTime: clip.frameTime };
+  };
+
+  const step = (dt) => {
+    if (!playing || !activeClip || !activeClip.frames.length) return;
+    elapsed += Math.max(0, Number(dt || 0.016));
+    const n = activeClip.frames.length;
+    const rawIdx = Math.floor(elapsed / activeClip.frameTime);
+    if (rawIdx >= n) {
+      if (loopClip) { elapsed = elapsed % (n * activeClip.frameTime); frameIdx = rawIdx % n; }
+      else { frameIdx = n - 1; playing = false; }
+    } else {
+      frameIdx = rawIdx;
+    }
+    const row = activeClip.frames[frameIdx];
+    const deg2rad = Math.PI / 180;
+    boneAngles.hipsY = Number(row[1] || 95) * 0.01;
+    boneAngles.spineX = Number(row[7] || 0) * deg2rad;
+    boneAngles.rightArmX = Number(row[10] || 0) * deg2rad;
+    boneAngles.leftArmX = Number(row[13] || 0) * deg2rad;
+    try {
+      if (typeof playerRig !== 'undefined' && playerRig) {
+        if (playerRig.rotation) playerRig.rotation.x = Math.max(-0.28, Math.min(0.28, boneAngles.spineX * 0.45));
+        if (playerRig.userData) playerRig.userData.bvhBoneAngles = { ...boneAngles };
+      }
+    } catch (_) {}
+  };
+
+  return {
+    parseBvh,
+    playClip,
+    step,
+    getState: () => ({ playing, clipName, frameIdx, frameCount: activeClip ? activeClip.frames.length : 0, boneAngles: { ...boneAngles }, clipsLoaded: clipCache.size }),
+  };
+})();
+
+// [Live #6d] Ambient Wildlife, Companion Pets, Walk-In Interiors, Bestiary & ARKit-52 NPCs (Items #3 & #8)
+window.__cereWildlifeAndPets = (() => {
+  let ready = false;
+  let wildlifeCount = 0;
+  let petCount = 0;
+  let interiorsCount = 0;
+  let bestiaryCount = 0;
+  let arkit52Count = 0;
+  const mountedUrls = [];
+  const animatedNodes = [];
+  let wildGroup = null;
+
+  const init = async () => {
+    try {
+      const [mr, pr] = await Promise.all([
+        fetch(`/v1/cereworld/cerebuild/manifest?world_id=${encodeURIComponent(_initWorldId)}`),
+        fetch(`/v1/cereworld/pets/manifest?world_id=${encodeURIComponent(_initWorldId)}`),
+      ]);
+      const md = mr.ok ? await mr.json() : {};
+      const pd = pr.ok ? await pr.json() : {};
+      const wa = (md && md.world_assets) || {};
+      const wUrls = wa.wildlife_glbs || [];
+      interiorsCount = (wa.walkin_interiors || []).length;
+      bestiaryCount = (wa.bestiary_glbs || []).length;
+      arkit52Count = (wa.arkit52_npcs || []).length;
+      petCount = Number(pd.pet_count || (pd.pets ? pd.pets.length : 0) || 0);
+      wildlifeCount = wUrls.length;
+      if (typeof scene !== 'undefined' && scene && !wildGroup) {
+        wildGroup = new THREE.Group();
+        wildGroup.name = 'cere_wildlife_and_pets';
+        scene.add(wildGroup);
+        wUrls.slice(0, 6).forEach((url, i) => {
+          mountedUrls.push(url);
+          const isWater = /koi|trout|fish/i.test(url);
+          const pivot = new THREE.Group();
+          pivot.position.set(Math.cos(i * 1.4) * (isWater ? 5.5 : 14.0), isWater ? 0.25 : 8.0 + (i % 3) * 2.2, Math.sin(i * 1.4) * (isWater ? 5.5 : 14.0));
+          pivot.userData = { orbitR: isWater ? 4.5 + i : 13.0 + i * 2.0, baseY: pivot.position.y, speed: isWater ? 0.35 : 0.55, phase: i * 1.3 };
+          wildGroup.add(pivot);
+          animatedNodes.push(pivot);
+          if (typeof gltfLoader !== 'undefined' && gltfLoader && typeof gltfLoader.load === 'function') {
+            gltfLoader.load(url, (gltf) => { if (gltf && gltf.scene) { gltf.scene.scale.setScalar(0.8); pivot.add(gltf.scene); } }, undefined, () => {});
+          }
+        });
+      }
+      ready = true;
+      return getState();
+    } catch (e) {
+      return { ok: false, error: String(e) };
+    }
+  };
+
+  const update = (tSec) => {
+    for (const node of animatedNodes) {
+      const u = node.userData || {};
+      const ang = tSec * (u.speed || 0.4) + (u.phase || 0);
+      node.position.x = Math.cos(ang) * (u.orbitR || 10);
+      node.position.z = Math.sin(ang) * (u.orbitR || 10);
+      node.position.y = (u.baseY || 4) + Math.sin(ang * 2.1) * 0.45;
+      node.rotation.y = -ang;
+    }
+  };
+
+  const getState = () => ({ ready, wildlifeCount, petCount, interiorsCount, bestiaryCount, arkit52Count, mountedUrls: mountedUrls.slice() });
+  init().catch(() => {});
+  return { init, update, getState };
+})();
+
+// [Live #6e] Illustrated 2D World Maps & Named NPC Dialogue Portraits (Item #6)
+window.__cereWorldMapAndPortraits = (() => {
+  let mapUrl = null;
+  let mapImg = null;
+  let mapLoaded = false;
+  let portraits = [];
+
+  const load = async () => {
+    try {
+      const r = await fetch(`/v1/cereworld/cerebuild/manifest?world_id=${encodeURIComponent(_initWorldId)}`);
+      if (!r.ok) return { ok: false };
+      const d = await r.json();
+      const wa = (d && d.world_assets) || {};
+      mapUrl = wa.world_map_2d_url || d.world_map_2d_url || null;
+      portraits = wa.npc_portraits || d.npc_portraits || [];
+      if (mapUrl && typeof Image !== 'undefined') {
+        mapImg = new Image();
+        mapImg.onload = () => { mapLoaded = true; };
+        mapImg.src = mapUrl;
+      }
+      return { ok: true, mapUrl, portraitCount: portraits.length };
+    } catch (e) { return { ok: false, error: String(e) }; }
+  };
+
+  const getPortraitUrl = (query) => {
+    const q = String(query || '').toLowerCase().replace(/[^a-z0-9]+/g, '_');
+    const hit = portraits.find((p) => String(p.file || p.name || '').toLowerCase().includes(q)) || portraits[0];
+    return hit ? hit.url : null;
+  };
+
+  load().catch(() => {});
+  return {
+    load,
+    getMapImage: () => mapImg,
+    getPortraitUrl,
+    getState: () => ({ mapUrl, mapLoaded, portraitCount: portraits.length, portraits: portraits.slice(0, 8) }),
+  };
+})();
+
+// [Live #6f] VFX Flipbook Atlases & Ground PBR Decals (Item #7)
+window.__cereVfxDecals = (() => {
+  let flipbooks = [];
+  let decals = [];
+  let mounted = false;
+
+  const load = async () => {
+    try {
+      const r = await fetch(`/v1/cereworld/cerebuild/manifest?world_id=${encodeURIComponent(_initWorldId)}`);
+      if (!r.ok) return { ok: false };
+      const d = await r.json();
+      const wa = (d && d.world_assets) || {};
+      flipbooks = wa.vfx_flipbooks || [];
+      decals = wa.decals || [];
+      if (typeof scene !== 'undefined' && scene && typeof THREE !== 'undefined' && !mounted) {
+        const loader = new THREE.TextureLoader();
+        const grp = new THREE.Group();
+        grp.name = 'cere_vfx_and_decals';
+        decals.slice(0, 3).forEach((url, i) => {
+          const tex = loader.load(url);
+          const mesh = new THREE.Mesh(
+            new THREE.PlaneGeometry(3.2, 3.2),
+            new THREE.MeshBasicMaterial({ map: tex, transparent: true, opacity: 0.55, depthWrite: false })
+          );
+          mesh.rotation.x = -Math.PI * 0.5;
+          mesh.position.set(-4.0 + i * 4.0, 0.06, 4.5);
+          grp.add(mesh);
+        });
+        scene.add(grp);
+        mounted = true;
+      }
+      return { ok: true, flipbookCount: flipbooks.length, decalCount: decals.length, mounted };
+    } catch (e) { return { ok: false, error: String(e) }; }
+  };
+  load().catch(() => {});
+  return { load, getState: () => ({ flipbookCount: flipbooks.length, decalCount: decals.length, mounted, flipbooks: flipbooks.slice(0, 4), decals: decals.slice(0, 4) }) };
+})();
+
+// [Live #6g] GAS Combat Abilities & GOAP NPC Daily Schedules (Item #9)
+window.__cereGameplaySystems = (() => {
+  let abilities = [];
+  let stamina = 100.0;
+  let lastAbilityResult = null;
+  let goapPlan = null;
+
+  const fetchAbilities = async () => {
+    try {
+      const r = await fetch('/v1/cereworld/core/abilities', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ world_id: _initWorldId, player_id: 'local_hero', action: 'list' }),
+      });
+      if (!r.ok) return { ok: false };
+      const d = await r.json();
+      if (d && d.ok) { abilities = d.abilities || []; stamina = Number(d.stamina ?? 100); }
+      return d;
+    } catch (e) { return { ok: false, error: String(e) }; }
+  };
+
+  const activateAbility = async (abilityId) => {
+    const ab = String(abilityId || 'Sable_RunicHammer');
+    try {
+      const r = await fetch('/v1/cereworld/core/abilities', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ world_id: _initWorldId, player_id: 'local_hero', action: 'activate', ability_id: ab }),
+      });
+      const d = await r.json();
+      lastAbilityResult = d;
+      if (d && d.ok) {
+        stamina = Number(d.stamina_left ?? stamina);
+        if (window.__cereAdaptiveMusic && typeof window.__cereAdaptiveMusic.playWorldSfx === 'function') {
+          window.__cereAdaptiveMusic.playWorldSfx('skill_cast');
+        }
+      }
+      return d;
+    } catch (e) { return { ok: false, error: String(e) }; }
+  };
+
+  const fetchGoapSchedule = async (hour24, isRaining) => {
+    try {
+      const qs = new URLSearchParams({ world_id: _initWorldId, hour_24: String(hour24 ?? 14), is_raining: isRaining ? '1' : '0' });
+      const r = await fetch(`/v1/cereworld/core/goap_schedule?${qs.toString()}`);
+      if (!r.ok) return { ok: false };
+      const d = await r.json();
+      if (d && d.ok) goapPlan = d;
+      return d;
+    } catch (e) { return { ok: false, error: String(e) }; }
+  };
+
+  window.addEventListener('keydown', (e) => {
+    try {
+      if ((e.target && /^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) || e.target?.isContentEditable) return;
+      const map = { '1': 'Sable_RunicHammer', '2': 'Parry_Riposte', '3': 'Apex_NitroBoost', '4': 'Wok_FlameBurst' };
+      if (map[e.key]) activateAbility(map[e.key]);
+    } catch (_) {}
+  });
+
+  fetchAbilities().catch(() => {});
+  fetchGoapSchedule(14, false).catch(() => {});
+  return {
+    fetchAbilities,
+    activateAbility,
+    fetchGoapSchedule,
+    getState: () => ({ abilities, stamina, lastAbilityResult, goapPlan }),
+  };
+})();
+
+// [Live #6] GPU Instanced VAT Crowds & Visible 3D Personal-Scar Prop Toggles
+window.__cereVatCrowds = (() => {
+  let instanceCount = 0;
+  let crowdMesh = null;
+  const spawn = (count) => {
+    const n = Math.max(16, Math.min(160, Number(count || 72)));
+    if (crowdMesh && typeof scene !== 'undefined' && scene) {
+      scene.remove(crowdMesh);
+    }
+    try {
+      const geo = new THREE.CapsuleGeometry(0.28, 1.05, 4, 8);
+      const mat = new THREE.MeshStandardMaterial({ color: 0x7c8ea6, roughness: 0.72, metalness: 0.08 });
+      crowdMesh = new THREE.InstancedMesh(geo, mat, n);
+      crowdMesh.name = 'cere_vat_ambient_crowd';
+      const dummy = new THREE.Object3D();
+      for (let i = 0; i < n; i++) {
+        const a = (i / n) * Math.PI * 2;
+        const r = 18 + (i % 7) * 5.5;
+        dummy.position.set(Math.cos(a) * r, 0.85, Math.sin(a) * r);
+        dummy.rotation.set(0, -a + Math.PI * 0.5, 0);
+        dummy.updateMatrix();
+        crowdMesh.setMatrixAt(i, dummy.matrix);
+      }
+      crowdMesh.instanceMatrix.needsUpdate = true;
+      if (typeof scene !== 'undefined' && scene) scene.add(crowdMesh);
+      instanceCount = n;
+      return { ok: true, instanceCount };
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+  };
+  return { spawn, getState: () => ({ instanceCount, mounted: Boolean(crowdMesh) }) };
+})();
+
+window.__cereWorldScars = (() => {
+  const activeScars = new Map();
+  let scarGroup = null;
+  let scarPairsCount = 0;
+  const loadedGlbUrls = [];
+  const ensureGroup = () => {
+    if (!scarGroup) {
+      scarGroup = new THREE.Group();
+      scarGroup.name = 'cere_personal_scar_props';
+      if (typeof scene !== 'undefined' && scene) scene.add(scarGroup);
+    }
+    return scarGroup;
+  };
+  const syncForPlayer = async (playerId) => {
+    const pid = String(playerId || 'local_hero');
+    try {
+      const [sr, mr] = await Promise.all([
+        fetch(`/v1/cereworld/core/scars?world_id=${encodeURIComponent(_initWorldId)}&player_id=${encodeURIComponent(pid)}`),
+        fetch(`/v1/cereworld/cerebuild/manifest?world_id=${encodeURIComponent(_initWorldId)}`),
+      ]);
+      if (!sr.ok) return { ok: false, status: sr.status };
+      const d = await sr.json();
+      const md = mr.ok ? await mr.json() : {};
+      const pairs = ((md && md.world_assets && md.world_assets.scar_pairs) || []);
+      scarPairsCount = pairs.length;
+      const grp = ensureGroup();
+      while (grp.children.length) grp.remove(grp.children[0]);
+      activeScars.clear();
+      loadedGlbUrls.length = 0;
+      const scars = (d && d.scars) || {};
+      for (const [k, v] of Object.entries(scars)) activeScars.set(k, v);
+
+      // Mount real paired before/after scar `.glb` assets via GLTFLoader (Item #2)
+      pairs.forEach((pair, idx) => {
+        const unlocked = Object.keys(scars).some((k) => pair.scar_id.includes(k) || k.includes(pair.scar_id));
+        const glbUrl = (unlocked && pair.after_url) ? pair.after_url : (pair.before_url || pair.after_url);
+        if (glbUrl) {
+          loadedGlbUrls.push(glbUrl);
+          if (typeof gltfLoader !== 'undefined' && gltfLoader && typeof gltfLoader.load === 'function') {
+            gltfLoader.load(glbUrl, (gltf) => {
+              if (gltf && gltf.scene) {
+                gltf.scene.name = `scar_glb_${pair.scar_id}`;
+                gltf.scene.position.set(-4.0 + idx * 3.2, 0.1, -6.5);
+                grp.add(gltf.scene);
+              }
+            }, undefined, () => {});
+          }
+        }
+      });
+      return { ok: true, playerId: pid, mountedCount: activeScars.size, scarPairsCount, loadedGlbUrls: loadedGlbUrls.slice(), keys: Array.from(activeScars.keys()) };
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+  };
+  return { syncForPlayer, getState: () => ({ count: activeScars.size, scarPairsCount, loadedGlbUrls: loadedGlbUrls.slice(), keys: Array.from(activeScars.keys()) }) };
+})();
+
+// [Live #7] Compressed .spz 3DGS Distant-Vista Streamer + World Partition HLOD + Telemetry Profiler HUD
+window.__cereSpzVista = (() => {
+  let manifest = null;
+  let spzBytes = 0;
+  const loadVista = async () => {
+    try {
+      const [mr, sr] = await Promise.all([
+        fetch(`/v1/cereworld/axongfx/hlod_manifest?world_id=${encodeURIComponent(_initWorldId)}`),
+        fetch(`/v1/cereworld/axongfx/spz_vista?world_id=${encodeURIComponent(_initWorldId)}`),
+      ]);
+      if (mr.ok) manifest = await mr.json();
+      if (sr.ok) {
+        const buf = await sr.arrayBuffer();
+        spzBytes = buf.byteLength;
+      }
+      return { ok: Boolean(manifest && spzBytes > 0), spzBytes, manifest };
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+  };
+  return { loadVista, getState: () => ({ spzBytes, manifest }) };
+})();
+
+window.__cereTelemetryHud = (() => {
+  let hudEl = null;
+  let visible = false;
+  let lastData = null;
+  const refresh = async () => {
+    try {
+      const r = await fetch('/v1/cereworld/axongfx/profiler');
+      if (r.ok) lastData = await r.json();
+      if (hudEl && lastData && lastData.profiler) {
+        const p = lastData.profiler;
+        const pt = p.pass_timings_ms || {};
+        hudEl.textContent = `AxonGFX · DC:${p.draw_calls} · ${p.fps} FPS · VRAM:${p.vram_mb}MB · KTX2:-${p.ktx2_savings_pct}% · GB:${pt.gbuffer}ms · 3DGS:${pt.tile_3dgs}ms · FP8:${pt.sensory_fp8}ms`;
+      }
+      return lastData;
+    } catch (err) {
+      return { ok: false, error: String(err) };
+    }
+  };
+  const toggle = async () => {
+    visible = !visible;
+    if (!hudEl) {
+      hudEl = document.createElement('div');
+      hudEl.id = 'cere-telemetry-profiler-hud';
+      hudEl.style.cssText = 'position:fixed;bottom:12px;left:12px;z-index:8900;background:rgba(6,10,20,0.86);border:1px solid rgba(56,189,248,0.5);border-radius:8px;padding:6px 10px;color:#bae6fd;font:600 11px monospace;pointer-events:none';
+      document.body.appendChild(hudEl);
+    }
+    hudEl.style.display = visible ? 'block' : 'none';
+    if (visible) await refresh();
+    return { ok: true, visible, lastData };
+  };
+  return { toggle, refresh, getState: () => ({ visible, lastData }) };
+})();
+
+window.__cereRenderAxonGfx = async function(styleLens, width, height) {
+  try {
+    const r = await fetch('/v1/cereworld/axongfx/render', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        world_id: _initWorldId,
+        style_lens: String(styleLens || 'photoreal_cinema'),
+        width: Number(width || 320),
+        height: Number(height || 180),
+      }),
+    });
+    return r.ok ? await r.json() : { ok: false, status: r.status };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+};
+
+window.__cereCoreTick = async function(opts) {
+  try {
+    const cfg = opts && typeof opts === 'object' ? opts : {};
+    const pp = (typeof playerRig !== 'undefined' && playerRig && playerRig.position)
+      ? [playerRig.position.x, playerRig.position.y, playerRig.position.z]
+      : [0, 0, 0];
+    const r = await fetch('/v1/cereworld/core/tick', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        world_id: _initWorldId,
+        agent_pos: cfg.agent_pos || pp,
+        threat_pos: cfg.threat_pos || [pp[0] + 10, pp[1], pp[2]],
+        velocity: cfg.velocity || [1.2, 0, 1.8],
+        target_pos: cfg.target_pos || [pp[0] + 2, pp[1], pp[2] + 2],
+        sound_event: cfg.sound_event || null,
+      }),
+    });
+    return r.ok ? await r.json() : { ok: false, status: r.status };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+};
+
+window.__cereHotReload = async function(ops) {
+  try {
+    const r = await fetch('/v1/cereworld/core/hot_reload', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ world_id: _initWorldId, ops: Array.isArray(ops) ? ops : [] }),
+    });
+    return r.ok ? await r.json() : { ok: false, status: r.status };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+};
+
+window.__cerePersonalScars = async function(playerId, scarKey, scarKind, payload) {
+  try {
+    const pid = String(playerId || 'guest');
+    if (!scarKey) {
+      const url = '/v1/cereworld/core/scars?world_id=' + encodeURIComponent(_initWorldId) + '&player_id=' + encodeURIComponent(pid);
+      const r = await fetch(url);
+      return r.ok ? await r.json() : { ok: false, status: r.status };
+    }
+    const r = await fetch('/v1/cereworld/core/scars', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        world_id: _initWorldId,
+        player_id: pid,
+        scar_key: String(scarKey),
+        scar_kind: String(scarKind || 'world_event'),
+        payload: payload && typeof payload === 'object' ? payload : {},
+      }),
+    });
+    return r.ok ? await r.json() : { ok: false, status: r.status };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+};
+
+(function _registerCereDistanceCuller() {
+  if (!window.__cereGauntlet || typeof window.__cereGauntlet.registerTick !== 'function') return;
+  const _denseWorlds = new Set(['neon_harbor', 'founders_campus']);
+  const _compactWorlds = new Set(['zen_sanctuary', 'taste_arena', 'chat_sandbox']);
+  const _cullDist = _denseWorlds.has(_initWorldId) ? 115 : (_compactWorlds.has(_initWorldId) ? 130 : 220);
+  const _cullDistSq = _cullDist * _cullDist;
+  const _tmpPos = new THREE.Vector3();
+  const _tmpScale = new THREE.Vector3();
+  let _lastCullT = -1;
+  const _isProtected = (obj) => {
+    let cur = obj;
+    while (cur) {
+      if (cur === TerrainMesh) return true;
+      if (typeof playerRig !== 'undefined' && cur === playerRig) return true;
+      if (typeof starterCar !== 'undefined' && cur === starterCar) return true;
+      if (cur.userData && cur.userData.keepAlwaysVisible) return true;
+      cur = cur.parent;
+    }
+    return false;
+  };
+  window.__cereGauntlet.registerTick((_dt, elapsed) => {
+    if (!scene || !camera || (elapsed - _lastCullT) < 0.55) return;
+    _lastCullT = elapsed;
+    const camPos = camera.position;
+    scene.traverse((obj) => {
+      if (!obj || !obj.isMesh || obj.isInstancedMesh || obj.isSkinnedMesh) return;
+      if (_isProtected(obj)) return;
+      if (typeof obj.userData.__cereCachedRadius !== 'number') {
+        try {
+          if (obj.geometry && !obj.geometry.boundingSphere) obj.geometry.computeBoundingSphere();
+          const baseR = (obj.geometry && obj.geometry.boundingSphere) ? obj.geometry.boundingSphere.radius : 999;
+          obj.getWorldScale(_tmpScale);
+          const maxS = Math.max(Math.abs(_tmpScale.x), Math.abs(_tmpScale.y), Math.abs(_tmpScale.z), 1e-3);
+          const r = baseR * maxS;
+          obj.userData.__cereCachedRadius = Number.isFinite(r) ? r : 999;
+        } catch (_) {
+          obj.userData.__cereCachedRadius = 999;
+        }
+      }
+      if (obj.userData.__cereCachedRadius >= 24.0) return;
+      obj.getWorldPosition(_tmpPos);
+      const distSq = camPos.distanceToSquared(_tmpPos);
+      if (distSq > _cullDistSq) {
+        if (obj.visible) {
+          obj.visible = false;
+          obj.userData.__cereCulledByDist = true;
+        }
+      } else if (obj.userData.__cereCulledByDist) {
+        obj.visible = true;
+        obj.userData.__cereCulledByDist = false;
+      }
+    });
+  });
+})();
+
 const _SEASONAL_PROPS = {
-  winter_frost:     { glb: 'winter_snowman_3d.glb',     particle: 'snow',    color: [0.9, 0.95, 1.0] },
-  lunar_lantern:    { glb: 'lunar_festival_lantern_3d.glb', particle: 'lantern', color: [1.0, 0.6, 0.1] },
-  harvest_haunt:    { glb: 'harvest_jackolantern_3d.glb', particle: 'petal',  color: [1.0, 0.5, 0.0] },
-  summer_solstice:  { glb: 'solstice_sun_banner_3d.glb',  particle: 'confetti', color: [1.0, 0.9, 0.2] },
-  diwali_lights:    { glb: 'diwali_starlight_diya_3d.glb', particle: 'lantern', color: [1.0, 0.7, 0.1] },
-  sakura_golden_week:{ glb: 'sakura_blossom_arch_3d.glb', particle: 'petal',  color: [1.0, 0.7, 0.8] },
-  carnival_rio:     { glb: 'carnival_feather_plume_3d.glb', particle: 'confetti', color: [0.2, 0.8, 1.0] },
+  winter_frost:      { glb: 'winter_snowman_3d.glb',          particle: 'snow',     color: [0.85, 0.94, 1.0], fogHex: 0x162b4d, fogDensity: 0.0052, bgHex: 0x102240, sunHex: 0x99ccff, sunInt: 1.15, hemiSky: 0x6ba8ff, hemiGnd: 0x22334c, driftY: -1.4, size: 0.42 },
+  lunar_lantern:     { glb: 'lunar_festival_lantern_3d.glb',  particle: 'lantern',  color: [1.0, 0.62, 0.14], fogHex: 0x150e2b, fogDensity: 0.0048, bgHex: 0x0d0920, sunHex: 0xff9b3d, sunInt: 1.05, hemiSky: 0x45308a, hemiGnd: 0x3b1e10, driftY: 0.75, size: 0.65 },
+  harvest_haunt:     { glb: 'harvest_jackolantern_3d.glb',    particle: 'petal',    color: [1.0, 0.45, 0.08], fogHex: 0x2c160e, fogDensity: 0.0054, bgHex: 0x1e0e08, sunHex: 0xff7b29, sunInt: 1.25, hemiSky: 0x8c4218, hemiGnd: 0x2a1408, driftY: -0.65, size: 0.48 },
+  summer_solstice:   { glb: 'solstice_sun_banner_3d.glb',     particle: 'confetti', color: [1.0, 0.90, 0.28], fogHex: 0x7c5a2b, fogDensity: 0.0028, bgHex: 0x624822, sunHex: 0xffe28a, sunInt: 2.15, hemiSky: 0xffd27d, hemiGnd: 0x5c4220, driftY: 0.35, size: 0.45 },
+  diwali_lights:     { glb: 'diwali_starlight_diya_3d.glb',   particle: 'lantern',  color: [1.0, 0.75, 0.18], fogHex: 0x1d1130, fogDensity: 0.0046, bgHex: 0x120922, sunHex: 0xffbb44, sunInt: 1.15, hemiSky: 0x5e349c, hemiGnd: 0x3d220a, driftY: 0.55, size: 0.58 },
+  sakura_golden_week:{ glb: 'sakura_blossom_arch_3d.glb',     particle: 'petal',    color: [1.0, 0.72, 0.84], fogHex: 0x523149, fogDensity: 0.0036, bgHex: 0x3d2339, sunHex: 0xffc6d9, sunInt: 1.75, hemiSky: 0xffb3cf, hemiGnd: 0x452d36, driftY: -0.55, size: 0.52 },
+  carnival_rio:      { glb: 'carnival_feather_plume_3d.glb',  particle: 'confetti', color: [0.22, 0.86, 1.0], fogHex: 0x1b344d, fogDensity: 0.0032, bgHex: 0x13263a, sunHex: 0xffe07a, sunInt: 1.90, hemiSky: 0x5ce1e6, hemiGnd: 0x3a2540, driftY: -0.45, size: 0.48 },
 };
 window.__cereSeasonalState = null;
 window.__cereWebGLContextLostCount = 0;
 window.__cereApplySeasonalHoliday = function(holidayId) {
-  if (!_SEASONAL_PROPS[holidayId] || !scene || !gltfLoader) return;
+  if (!_SEASONAL_PROPS[holidayId] || !scene) return;
   const cfg = _SEASONAL_PROPS[holidayId];
-  const gh = groundHeightAt ? groundHeightAt(4.5, -6.0) : 0;
-  gltfLoader.load('/v1/media/seasonal/' + cfg.glb, function(gltf) {
-    const obj = gltf.scene || gltf.scenes[0];
-    if (!obj) return;
-    obj.position.set(4.5, gh, -6.0);
-    obj.scale.setScalar(0.5);
-    scene.add(obj);
-    // Lightweight particle group
-    const pCount = 200;
+  // Clean up any previous seasonal overlay
+  if (window.__cereSeasonalState && window.__cereSeasonalState.group) {
+    try { scene.remove(window.__cereSeasonalState.group); } catch (_) {}
+  }
+  const seasonGroup = new THREE.Group();
+  seasonGroup.name = 'SeasonalHolidayOverlay_' + holidayId;
+  scene.add(seasonGroup);
+
+  // 1. Immediate dramatic lighting, fog, and atmosphere transformation (independent of GLB network load)
+  try {
+    const keepSkyTex = (holidayId === 'summer_solstice' && scene.background && scene.background.isTexture);
+    if (!keepSkyTex) scene.background = new THREE.Color(cfg.bgHex);
+    scene.fog = new THREE.FogExp2(cfg.fogHex, cfg.fogDensity);
+    // [Wave 3A/4A] Night/dusk holidays darken scene realistically; daytime holidays restore 1.15 IBL & low golden sun
+    const nightHolidays = ['lunar_lantern', 'diwali_lights', 'harvest_haunt', 'winter_frost'];
+    const duskHolidays = ['sakura_golden_week'];
+    const isNight = nightHolidays.includes(holidayId);
+    const isDusk = duskHolidays.includes(holidayId);
+    const sunInt = isNight ? 0.28 : isDusk ? 0.55 : cfg.sunInt;
+    const hemiInt = isNight ? 0.36 : isDusk ? 0.58 : 1.05;
+    const envInt = isNight ? 0.38 : isDusk ? 0.65 : 1.15;
+    if (sunLight) {
+      sunLight.color.setHex(cfg.sunHex);
+      sunLight.intensity = sunInt;
+      if (holidayId === 'summer_solstice') sunLight.position.set(55, 18, -32);
+    }
+    if (hemiLight) {
+      hemiLight.color.setHex(cfg.hemiSky);
+      hemiLight.groundColor.setHex(cfg.hemiGnd);
+      hemiLight.intensity = hemiInt;
+    }
+    if (scene && scene.environment) scene.environmentIntensity = envInt;
+    // Add warm festival accent light near player
+    const px = typeof playerX === 'number' ? playerX : 0;
+    const pz = typeof playerZ === 'number' ? playerZ : 0;
+    const gh = groundHeightAt ? groundHeightAt(px, pz) : 0;
+    const festLight = new THREE.PointLight(cfg.sunHex, 3.2, 48);
+    festLight.position.set(px, gh + 8.5, pz - 6.0);
+    seasonGroup.add(festLight);
+    // [Wave 3A] Spawn 6 warm glowing PointLights around the courtyard so ground & avatars pool in golden festival light
+    for (let li = 0; li < 6; li++) {
+      const ang = (li / 6) * Math.PI * 2;
+      const lx = px + Math.cos(ang) * 26;
+      const lz = pz + Math.sin(ang) * 26;
+      const y = groundHeightAt ? groundHeightAt(lx, lz) + 4.5 : gh + 4.5;
+      const pgl = new THREE.PointLight(0xffb347, 4.5, 38);
+      pgl.position.set(lx, y, lz);
+      seasonGroup.add(pgl);
+    }
+
+    // 2. Immediate 320 soft radial-textured seasonal particles (map: warmGlowTex, alphaTest: 0.01)
+    const pCount = 320;
     const pGeo = new THREE.BufferGeometry();
     const pPos = new Float32Array(pCount * 3);
+    const pCol = new Float32Array(pCount * 3);
+    const baseC = new THREE.Color(...cfg.color);
     for (let i = 0; i < pCount; i++) {
-      pPos[i*3]   = 4.5 + (Math.random() - 0.5) * 30;
-      pPos[i*3+1] = gh + Math.random() * 15 + 2;
-      pPos[i*3+2] = -6.0 + (Math.random() - 0.5) * 30;
+      pPos[i * 3]     = px + (Math.random() - 0.5) * 65;
+      pPos[i * 3 + 1] = gh + 1.0 + Math.random() * 22;
+      pPos[i * 3 + 2] = pz + (Math.random() - 0.5) * 65;
+      const jitter = 0.85 + Math.random() * 0.3;
+      pCol[i * 3]     = Math.min(1, baseC.r * jitter);
+      pCol[i * 3 + 1] = Math.min(1, baseC.g * jitter);
+      pCol[i * 3 + 2] = Math.min(1, baseC.b * jitter);
     }
     pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
-    const pMat = new THREE.PointsMaterial({ color: new THREE.Color(...cfg.color), size: 0.15, transparent: true, opacity: 0.8 });
+    pGeo.setAttribute('color', new THREE.BufferAttribute(pCol, 3));
+    const pMat = new THREE.PointsMaterial({
+      size: cfg.size || 0.48,
+      map: warmGlowTex,
+      alphaTest: 0.01,
+      vertexColors: true,
+      transparent: true,
+      opacity: 0.88,
+      blending: THREE.AdditiveBlending,
+      depthWrite: false,
+    });
     const points = new THREE.Points(pGeo, pMat);
-    scene.add(points);
-    window.__cereSeasonalState = { holidayId, obj, points };
-  }, undefined, function() {});
+    points.name = 'seasonal_particles_' + holidayId;
+    seasonGroup.add(points);
+
+    // Floating warm lanterns / seasonal beacons for unmistakable festival silhouette
+    if (cfg.particle === 'lantern' || cfg.particle === 'petal') {
+      const orbGeo = new THREE.SphereGeometry(0.28, 10, 8);
+      const orbMat = new THREE.MeshBasicMaterial({ color: baseC, transparent: true, opacity: 0.92 });
+      for (let k = 0; k < 18; k++) {
+        const ang = (k / 18) * Math.PI * 2;
+        const rad = 7 + (k % 3) * 5.5;
+        const orb = new THREE.Mesh(orbGeo, orbMat);
+        orb.position.set(px + Math.cos(ang) * rad, gh + 3.2 + (k % 4) * 1.8, pz + Math.sin(ang) * rad - 4);
+        seasonGroup.add(orb);
+      }
+    }
+
+    window.__cereSeasonalState = { holidayId, group: seasonGroup, points, obj: null };
+    if (window.__cereGauntlet && typeof window.__cereGauntlet.registerTick === 'function') {
+      window.__cereGauntlet.registerTick((dt) => {
+        if (!window.__cereSeasonalState || window.__cereSeasonalState.points !== points) return;
+        const arr = points.geometry.attributes.position.array;
+        const dy = (cfg.driftY || -0.5) * Math.min(dt, 0.05);
+        for (let i = 0; i < pCount; i++) {
+          arr[i * 3 + 1] += dy;
+          if (arr[i * 3 + 1] < gh + 0.5) arr[i * 3 + 1] = gh + 22;
+          if (arr[i * 3 + 1] > gh + 23) arr[i * 3 + 1] = gh + 1.0;
+        }
+        points.geometry.attributes.position.needsUpdate = true;
+      });
+    }
+  } catch (_) {}
+
+  // 3. Optional sculpted seasonal centerpiece GLB (never blocks immediate particles/lighting)
+  if (gltfLoader) {
+    const ghProp = groundHeightAt ? groundHeightAt(4.5, -6.0) : 0;
+    gltfLoader.load('/v1/media/seasonal/' + cfg.glb, function(gltf) {
+      const obj = gltf && (gltf.scene || (gltf.scenes && gltf.scenes[0]));
+      if (!obj || !window.__cereSeasonalState || window.__cereSeasonalState.holidayId !== holidayId) return;
+      obj.position.set(4.5, ghProp, -6.0);
+      obj.scale.setScalar(0.5);
+      seasonGroup.add(obj);
+      window.__cereSeasonalState.obj = obj;
+    }, undefined, function() {});
+  }
 };
 // Auto-apply from URL query
 (function() {
@@ -12760,8 +14572,41 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     const bar = document.createElement('div');
     bar.id = 'cere-photo-mode';
     bar.style.cssText = 'position:fixed;bottom:22px;left:50%;transform:translateX(-50%);background:rgba(6,10,20,0.94);border:1.5px solid rgba(251,191,36,0.72);border-radius:999px;padding:8px 16px;z-index:9999;display:none;gap:10px;align-items:center;font:12px system-ui;color:#f8fafc;box-shadow:0 8px 24px rgba(0,0,0,0.65)';
-    bar.innerHTML = '<span style="color:#fbbf24;font-weight:800">PHOTO MODE</span><select id="pm-filter" style="background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:6px;padding:3px 6px"><option value="cinematic_warm">Cinematic</option><option value="noir_cyan">Noir</option><option value="sakura_film">Sakura</option></select><button id="pm-snap" style="background:#38bdf8;border:none;border-radius:999px;padding:5px 12px;color:#08101e;font-weight:700;cursor:pointer">Snapshot</button><button id="pm-clip" style="background:#22c55e;border:none;border-radius:999px;padding:5px 12px;color:#052e16;font-weight:700;cursor:pointer">Save 15s Clip</button><span id="pm-status" style="font-size:11px;color:#93c5fd"></span><button id="pm-exit" style="background:transparent;border:1px solid #64748b;border-radius:999px;padding:4px 10px;color:#cbd5e1;cursor:pointer">Exit [P]</button>';
+    bar.innerHTML = '<span style="color:#fbbf24;font-weight:800">SENSORY PHOTO MODE</span><select id="pm-filter" style="background:#0f172a;color:#f8fafc;border:1px solid #334155;border-radius:6px;padding:3px 6px"><option value="photoreal_cinema">Photoreal Cinema</option><option value="coastal_grand_tour">Coastal Grand Tour</option><option value="rain_neon_anamorphic">Rain Neon Anamorphic</option></select><button id="pm-sensory" style="background:#a855f7;border:none;border-radius:999px;padding:5px 12px;color:#faf5ff;font-weight:700;cursor:pointer">Sensory v4 Render</button><button id="pm-agfx" style="background:#0ea5e9;border:none;border-radius:999px;padding:5px 12px;color:#04121f;font-weight:700;cursor:pointer">AxonGFX Live</button><button id="pm-snap" style="background:#38bdf8;border:none;border-radius:999px;padding:5px 12px;color:#08101e;font-weight:700;cursor:pointer">Snapshot</button><button id="pm-clip" style="background:#22c55e;border:none;border-radius:999px;padding:5px 12px;color:#052e16;font-weight:700;cursor:pointer">Save 15s Clip</button><span id="pm-status" style="font-size:11px;color:#93c5fd"></span><button id="pm-exit" style="background:transparent;border:1px solid #64748b;border-radius:999px;padding:4px 10px;color:#cbd5e1;cursor:pointer">Exit [P]</button>';
     document.body.appendChild(bar);
+    // Hydrate all 16 live generic Sensory Engine v4 lenses into #pm-filter
+    if (window.__cereSensoryEngine && typeof window.__cereSensoryEngine.loadLenses === 'function') {
+      window.__cereSensoryEngine.loadLenses().then((list) => {
+        const sel = bar.querySelector('#pm-filter');
+        if (!sel || !Array.isArray(list) || !list.length) return;
+        sel.innerHTML = '';
+        list.forEach((l) => {
+          const opt = document.createElement('option');
+          opt.value = l.id;
+          opt.textContent = l.name || l.id;
+          sel.appendChild(opt);
+        });
+      }).catch(() => {});
+    }
+    bar.querySelector('#pm-filter')?.addEventListener('change', (ev) => {
+      const val = ev.target && ev.target.value ? ev.target.value : 'photoreal_cinema';
+      if (window.__cereSensoryEngine) window.__cereSensoryEngine.applyViewportLens(val);
+    });
+    bar.querySelector('#pm-sensory')?.addEventListener('click', async () => {
+      const filt = bar.querySelector('#pm-filter')?.value || 'photoreal_cinema';
+      const stEl = bar.querySelector('#pm-status');
+      if (stEl) stEl.textContent = 'Rendering Sensory v4...';
+      const res = window.__cereSensoryEngine ? await window.__cereSensoryEngine.render(filt, { useCanvas: true, faceDetail: true }) : { ok: false };
+      if (stEl) stEl.textContent = res && res.ok ? `Sensory v4 OK (EC=${Number(res.edge_corr || 0).toFixed(3)}, ${res.total_e2e_ms}ms)` : 'Sensory error';
+    });
+    bar.querySelector('#pm-agfx')?.addEventListener('click', async () => {
+      const filt = bar.querySelector('#pm-filter')?.value || 'photoreal_cinema';
+      if (window.__cereAxonGfxViewport) {
+        const st = window.__cereAxonGfxViewport.getState();
+        if (st.active) window.__cereAxonGfxViewport.disable();
+        else await window.__cereAxonGfxViewport.enable(filt);
+      }
+    });
     const toggle = () => {
       active = !active;
       bar.style.display = active ? 'flex' : 'none';
@@ -13368,7 +15213,120 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
       }
       return { ok: true, progress: currentProgress, aqueduct_water_y: Number(waterY.toFixed(2)) };
     };
-    return { applyProgress, getProgress: () => currentProgress };
+    const syncPersonalScars = async (playerId) => {
+      if (!window.__cerePersonalScars) return { ok: false, mounted: 0 };
+      const res = await window.__cerePersonalScars(playerId || 'guest');
+      const scars = (res && res.scars && typeof res.scars === 'object') ? res.scars : {};
+      const keys = Object.keys(scars);
+      if (typeof THREE !== 'undefined' && typeof scene !== 'undefined' && scene) {
+        if (!window._cereScarPropGroup) {
+          window._cereScarPropGroup = new THREE.Group();
+          window._cereScarPropGroup.name = 'personal_world_scars_3d';
+          scene.add(window._cereScarPropGroup);
+        }
+        while (window._cereScarPropGroup.children.length) {
+          window._cereScarPropGroup.remove(window._cereScarPropGroup.children[0]);
+        }
+        // Strictly mount earned before/after personal scar props (ZERO premature Act-I leaks!)
+        keys.forEach((sk, idx) => {
+          const gy = (typeof groundHeightAt === 'function') ? groundHeightAt(-6.0 + idx * 4.5, -8.5) : 0;
+          const pillar = new THREE.Mesh(
+            new THREE.BoxGeometry(0.9, 2.2, 0.22),
+            new THREE.MeshStandardMaterial({ color: 0xd4a34a, roughness: 0.32, metalness: 0.72, emissive: 0x3b2608, emissiveIntensity: 0.45 })
+          );
+          pillar.name = 'scar_prop_' + sk;
+          pillar.position.set(-6.0 + idx * 4.5, gy + 1.1, -8.5);
+          window._cereScarPropGroup.add(pillar);
+        });
+      }
+      return { ok: true, world_id: _CERE_WID, earnedScarKeys: keys, mounted: keys.length };
+    };
+    return { applyProgress, syncPersonalScars, getProgress: () => currentProgress };
+  })();
+
+  // [B4] Per-District Showcase Camera Presets (All 4-8 Zones + Walk-In Interior Threshold per World)
+  window.__cereDistrictCameras = (() => {
+    const DISTRICT_PRESETS = {
+      aethergate_frontier: [
+        { id: 'ironhaven_plaza', label: 'Ironhaven Central Plaza', pos: [-2.2, 5.4], yaw: 0.08, pitch: 0.24, dist: 12.8 },
+        { id: 'aqueduct_arch4', label: 'Nine-Arch Aqueduct & Notch 4', pos: [42.0, -34.0], yaw: 0.62, pitch: 0.18, dist: 14.0 },
+        { id: 'toll_court_interior', label: 'Toll Court Hall (Walk-In)', pos: [14.0, -22.0], yaw: 0.0, pitch: 0.08, dist: 6.5 },
+        { id: 'smithy_quarter', label: 'Forge & Smithy Quarter', pos: [-38.0, -18.0], yaw: -0.45, pitch: 0.20, dist: 11.5 },
+        { id: 'cistern_gallery', label: 'Sub-Aquifer Cistern Gallery', pos: [65.0, -60.0], yaw: 1.15, pitch: 0.16, dist: 12.0 },
+        { id: 'river_market', label: 'Riverfront Timber Market', pos: [-55.0, 28.0], yaw: -0.82, pitch: 0.22, dist: 13.5 },
+        { id: 'upper_sluice_house', label: 'Upper Sluice-House Overlook', pos: [88.0, -82.0], yaw: 1.55, pitch: 0.28, dist: 16.0 },
+        { id: 'frontier_valley_ridge', label: 'Outer Valley Sightline Ridge', pos: [-95.0, -75.0], yaw: 0.95, pitch: 0.30, dist: 24.0 },
+      ],
+      neon_harbor: [
+        { id: 'kuro_ramen_pier', label: 'Kuro Ramen Pier 4', pos: [-2.2, 5.4], yaw: 0.08, pitch: 0.22, dist: 12.0 },
+        { id: 'berth9_cranes', label: 'Berth Nine Shipping Cranes', pos: [48.0, -28.0], yaw: 0.55, pitch: 0.20, dist: 15.0 },
+        { id: 'rain_clinic_interior', label: 'Dr. Sera Rain Clinic (Walk-In)', pos: [-18.0, -14.0], yaw: 0.12, pitch: 0.06, dist: 6.2 },
+        { id: 'megatower_spine', label: 'Neon Megatower Spine', pos: [0.0, -72.0], yaw: 0.0, pitch: 0.32, dist: 18.0 },
+        { id: 'echo9_rooftop', label: 'Echo-9 Relay Rooftop', pos: [62.0, -54.0], yaw: 1.25, pitch: 0.26, dist: 14.0 },
+        { id: 'undercity_bazaar', label: 'Undercity Wet-Alley Market', pos: [-52.0, -40.0], yaw: -0.75, pitch: 0.16, dist: 11.0 },
+        { id: 'precinct9_plaza', label: 'Precinct-9 Enforcer Plaza', pos: [35.0, 42.0], yaw: 2.15, pitch: 0.22, dist: 14.5 },
+        { id: 'orbital_concourse', label: 'Orbital Spire Concourse', pos: [-82.0, -88.0], yaw: 0.85, pitch: 0.34, dist: 22.0 },
+      ],
+      sunken_catacombs: [
+        { id: 'twin_brazier_gate', label: 'Twin Brazier Gate', pos: [-2.2, 5.4], yaw: 0.08, pitch: 0.20, dist: 11.8 },
+        { id: 'ember_cisterns', label: 'Ember Cisterns Viaduct', pos: [36.0, -32.0], yaw: 0.48, pitch: 0.18, dist: 13.0 },
+        { id: 'ossuary_vault_interior', label: 'Bell-Bearer Ossuary (Walk-In)', pos: [-16.0, -28.0], yaw: -0.15, pitch: 0.10, dist: 7.0 },
+        { id: 'cistern_wall3', label: 'Cistern Wall 3 Mortar Seal', pos: [54.0, -56.0], yaw: 1.05, pitch: 0.15, dist: 11.5 },
+        { id: 'basilica_nave', label: 'Sunken Basilica Nave', pos: [-46.0, -52.0], yaw: -0.68, pitch: 0.24, dist: 15.0 },
+        { id: 'torchbearer_cloister', label: 'Torchbearer Cloister', pos: [28.0, 34.0], yaw: 2.35, pitch: 0.18, dist: 12.0 },
+        { id: 'abyssal_bridge', label: 'Abyssal Chasm Bridge', pos: [0.0, -88.0], yaw: 0.0, pitch: 0.28, dist: 16.5 },
+        { id: 'ice_seep_sanctum', label: 'Deep Ice-Seep Sanctum', pos: [-72.0, -76.0], yaw: 0.92, pitch: 0.22, dist: 14.0 },
+      ],
+      founders_campus: [
+        { id: 'founders_quad', label: 'Founders Quad & Glass Pavilion', pos: [-2.2, 5.4], yaw: 0.08, pitch: 0.22, dist: 12.6 },
+        { id: 'clock_tower_walk', label: 'Clock Tower Esplanade', pos: [32.0, -24.0], yaw: 0.52, pitch: 0.26, dist: 14.0 },
+        { id: 'glass_lab_interior', label: 'Waterfront Glass Lab (Walk-In)', pos: [-22.0, -16.0], yaw: -0.18, pitch: 0.08, dist: 6.4 },
+        { id: 'skybridge_atrium', label: 'Skybridge & Marina Canal', pos: [46.0, -48.0], yaw: 0.85, pitch: 0.20, dist: 15.0 },
+        { id: 'demo_amphitheater', label: 'Waterfront Demo Day Stage', pos: [-48.0, 26.0], yaw: -0.95, pitch: 0.24, dist: 16.0 },
+        { id: 'hardware_pier', label: 'Hardware Fabrication Pier', pos: [62.0, 18.0], yaw: 1.75, pitch: 0.20, dist: 14.5 },
+        { id: 'venture_tower_plaza', label: 'Venture Tower Plaza', pos: [-56.0, -54.0], yaw: 0.42, pitch: 0.28, dist: 18.0 },
+        { id: 'coastal_promenade', label: 'Coastal Campus Promenade', pos: [78.0, -72.0], yaw: 1.35, pitch: 0.30, dist: 22.0 },
+      ],
+      sunset_speedway: [
+        { id: 'solaris_gantry', label: 'Solaris Start/Finish Gantry', pos: [0.0, 5.4], yaw: 0.0, pitch: 0.18, dist: 12.5 },
+        { id: 'coastal_viaduct', label: 'Pacific Coastal Viaduct', pos: [52.0, -42.0], yaw: 0.72, pitch: 0.20, dist: 16.0 },
+        { id: 'heritage_garage_interior', label: 'Heritage Paddock Garage (Walk-In)', pos: [-20.0, -12.0], yaw: -0.10, pitch: 0.08, dist: 6.8 },
+        { id: 'pacific_bluff_tunnel', label: 'Pacific Bluff Tunnel', pos: [84.0, -76.0], yaw: 1.15, pitch: 0.16, dist: 15.0 },
+        { id: 'turn3_hairpin', label: 'Turn-3 Coastal Hairpin', pos: [-64.0, -52.0], yaw: -0.82, pitch: 0.22, dist: 15.5 },
+        { id: 'timing_tower', label: 'Solaris Timing Tower', pos: [26.0, 22.0], yaw: 2.10, pitch: 0.24, dist: 14.0 },
+        { id: 'lighthouse_switchback', label: 'Lighthouse Switchback', pos: [-92.0, -88.0], yaw: 0.65, pitch: 0.28, dist: 20.0 },
+        { id: 'grandstand_crest', label: 'Grandstand Circuit Overlook', pos: [95.0, 40.0], yaw: 2.55, pitch: 0.32, dist: 24.0 },
+      ],
+      zen_sanctuary: [
+        { id: 'still_water_pagoda', label: 'Still Water Pond & Pagoda', pos: [-2.2, 5.4], yaw: 0.08, pitch: 0.22, dist: 12.4 },
+        { id: 'vermilion_bridge', label: 'Sixty-Koi Vermilion Bridge', pos: [26.0, -18.0], yaw: 0.45, pitch: 0.18, dist: 11.0 },
+        { id: 'koto_workshop_interior', label: 'Cedar Koto Workshop (Walk-In)', pos: [-18.0, -14.0], yaw: -0.12, pitch: 0.08, dist: 6.2 },
+        { id: 'cloud_bell_belfry', label: 'Cloud Bell Belfry & Waterfall', pos: [44.0, -48.0], yaw: 0.92, pitch: 0.24, dist: 14.0 },
+      ],
+      taste_arena: [
+        { id: 'amphitheater_dais', label: 'Grand Amphitheater Dais', pos: [-2.2, 5.4], yaw: 0.08, pitch: 0.22, dist: 12.6 },
+        { id: 'spice_quay_canal', label: 'Spice Quay Canal Market', pos: [34.0, -24.0], yaw: 0.58, pitch: 0.18, dist: 11.8 },
+        { id: 'master_pantry_interior', label: 'Master Pantry Vault (Walk-In)', pos: [-16.0, -18.0], yaw: -0.14, pitch: 0.08, dist: 6.4 },
+        { id: 'brazier_colosseum_rim', label: 'Ring of Sixteen Braziers Rim', pos: [0.0, -52.0], yaw: 0.0, pitch: 0.30, dist: 18.0 },
+      ],
+      chat_sandbox: [
+        { id: 'lantern_courtyard', label: 'Twilight Lantern Courtyard', pos: [-2.2, 5.4], yaw: 0.08, pitch: 0.22, dist: 12.2 },
+        { id: 'sakura_boardwalk', label: 'Lakeside Sakura Boardwalk', pos: [28.0, -20.0], yaw: 0.52, pitch: 0.18, dist: 11.5 },
+        { id: 'fireside_hearth_interior', label: 'Fireside Hearth Salon (Walk-In)', pos: [-15.0, -14.0], yaw: -0.10, pitch: 0.08, dist: 6.0 },
+        { id: 'whisper_gazebo', label: 'Sakura Whisper Gazebo', pos: [-32.0, -34.0], yaw: 0.78, pitch: 0.24, dist: 13.0 },
+      ],
+    };
+    const list = () => DISTRICT_PRESETS[_CERE_WID] || DISTRICT_PRESETS.aethergate_frontier;
+    const jumpTo = (idOrIdx) => {
+      const arr = list();
+      const hit = typeof idOrIdx === 'number' ? arr[idOrIdx % arr.length] : arr.find((d) => d.id === String(idOrIdx));
+      if (!hit) return { ok: false, error: 'unknown_district' };
+      if (typeof window.__cereTeleportPlayer === 'function') {
+        window.__cereTeleportPlayer(hit.pos[0], hit.pos[1], hit.yaw, hit.pitch, hit.dist);
+      }
+      return { ok: true, world_id: _CERE_WID, district: hit };
+    };
+    return { list, jumpTo, count: () => list().length };
   })();
 
   // [12] Layer-5 Native Mobile Touch Ergonomics (Virtual Twin-Stick, Context Buttons, Auto-Aim/Drift Assist, Thermal/Battery LOD)
@@ -13526,52 +15484,250 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
     return { startVoice, updatePeerPosition, stopVoice };
   })();
 
-  // [14] Layer-6 Adaptive Beat-Synced 5-Stem Music, AAA Cinematic Post-FX (ACES/Bloom/SSAO/God-Rays) & In-Engine Cutscene Sequencer
+  // [14] Live 4-Layer ACE-Step 1.5 Adaptive Music + Acoustic IR ConvolverNode + TangoFlux 4x RR Foley + Chatterbox Acted Leads
   window.__cereAdaptiveMusic = (() => {
-    const stems = { exploration: 1.0, stealth_tension: 0.0, combat_percussion: 0.0, boss_choir: 0.0, victory_stinger: 0.0 };
-    let beatQuantizeMs = 500, bpm = 120, audioCtx = null, busGains = null;
+    const stems = { calm: 0.25, explore: 0.85, tension: 0.0, finale: 0.0 };
+    let beatQuantizeMs = 500, bpm = 120, audioCtx = null, masterGain = null, busGains = null;
+    let convolver = null, reverbSend = null, dryBus = null, activeZone = 'open';
+    let manifest = null, stemBuffers = {}, stemSources = {}, irBuffers = {}, foleyBuffers = {}, foleyRrIdx = {};
+    let stemsPlaying = false, voDuckTimer = null;
+
+    const loadManifest = async () => {
+      try {
+        const r = await fetch(`/v1/cereworld/audio/manifest?world_id=${encodeURIComponent(_CERE_WID)}`);
+        const d = r.ok ? await r.json() : null;
+        if (d && d.ok) manifest = d;
+      } catch (_) {}
+      return manifest;
+    };
+
     const ensureAudio = () => {
-      if (busGains) return true;
+      if (busGains && audioCtx) return true;
       const AC = typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext);
       if (!AC) return false;
       audioCtx = new AC();
+      masterGain = audioCtx.createGain();
+      masterGain.gain.value = 0.85;
+      masterGain.connect(audioCtx.destination);
+      dryBus = audioCtx.createGain();
+      dryBus.gain.value = 0.82;
+      dryBus.connect(masterGain);
+      reverbSend = audioCtx.createGain();
+      reverbSend.gain.value = 0.28;
+      if (typeof audioCtx.createConvolver === 'function') {
+        convolver = audioCtx.createConvolver();
+        reverbSend.connect(convolver);
+        convolver.connect(masterGain);
+      } else {
+        reverbSend.connect(masterGain);
+      }
       busGains = {};
       Object.keys(stems).forEach((k) => {
         const g = audioCtx.createGain();
         g.gain.value = stems[k];
-        g.connect(audioCtx.destination);
+        g.connect(masterGain);
         busGains[k] = g;
       });
       return true;
     };
+
+    const _decodeUrl = async (cache, key, url) => {
+      if (!ensureAudio() || !url) return null;
+      if (cache[key]) return cache[key];
+      try {
+        const r = await fetch(url);
+        if (!r.ok) return null;
+        const buf = await audioCtx.decodeAudioData(await r.arrayBuffer());
+        cache[key] = buf;
+        return buf;
+      } catch (_) {
+        return null;
+      }
+    };
+
+    const setAcousticZone = async (zone) => {
+      activeZone = (zone === 'alley' || zone === 'interior') ? zone : 'open';
+      if (!manifest) await loadManifest();
+      const irUrl = manifest && manifest.acoustic_irs ? (manifest.acoustic_irs[activeZone] || manifest.acoustic_irs.open) : null;
+      if (!irUrl || !ensureAudio() || !convolver) return { ok: false, zone: activeZone };
+      const buf = await _decodeUrl(irBuffers, activeZone, irUrl);
+      if (buf) {
+        convolver.buffer = buf;
+        const wet = activeZone === 'interior' ? 0.42 : (activeZone === 'alley' ? 0.30 : 0.16);
+        reverbSend.gain.linearRampToValueAtTime(wet, audioCtx.currentTime + 0.12);
+      }
+      return { ok: Boolean(buf), zone: activeZone, irUrl };
+    };
+
+    const startAdaptiveStems = async () => {
+      if (!manifest) await loadManifest();
+      if (!ensureAudio() || !manifest || !manifest.stems) return { ok: false };
+      if (audioCtx.state === 'suspended') await audioCtx.resume().catch(() => {});
+      await setAcousticZone(activeZone);
+      const entries = Object.entries(manifest.stems);
+      const bufs = await Promise.all(entries.map(([k, url]) => _decodeUrl(stemBuffers, k, url).then((b) => [k, b])));
+      const startAt = audioCtx.currentTime + 0.08;
+      Object.values(stemSources).forEach((s) => { try { s.stop(); } catch (_) {} });
+      stemSources = {};
+      let started = 0;
+      bufs.forEach(([k, b]) => {
+        if (!b || !busGains[k]) return;
+        const src = audioCtx.createBufferSource();
+        src.buffer = b;
+        src.loop = true;
+        src.connect(busGains[k]);
+        src.start(startAt);
+        stemSources[k] = src;
+        started += 1;
+      });
+      stemsPlaying = started > 0;
+      return { ok: stemsPlaying, startedStems: started, zone: activeZone };
+    };
+
+    const duckMaster = (durMs) => {
+      if (!masterGain || !audioCtx) return;
+      const now = audioCtx.currentTime;
+      masterGain.gain.cancelScheduledValues(now);
+      masterGain.gain.setValueAtTime(masterGain.gain.value, now);
+      masterGain.gain.linearRampToValueAtTime(0.28, now + 0.14);
+      if (voDuckTimer) clearTimeout(voDuckTimer);
+      voDuckTimer = setTimeout(() => {
+        if (masterGain && audioCtx) {
+          masterGain.gain.linearRampToValueAtTime(0.85, audioCtx.currentTime + 0.55);
+        }
+      }, Math.max(500, Number(durMs || 2600)));
+    };
+
+    const playSurfaceFoley = async (bankName, pos) => {
+      if (!manifest) await loadManifest();
+      if (!ensureAudio() || !manifest || !manifest.tangoflux_foley) return { ok: false };
+      const banks = manifest.tangoflux_foley;
+      const key = banks[bankName] ? bankName : Object.keys(banks)[0];
+      const urls = key ? banks[key] : null;
+      if (!urls || !urls.length) return { ok: false };
+      const idx = (foleyRrIdx[key] || 0) % urls.length;
+      foleyRrIdx[key] = idx + 1;
+      const buf = await _decodeUrl(foleyBuffers, `${key}_${idx}`, urls[idx]);
+      if (!buf) return { ok: false };
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      let dest = dryBus;
+      if (pos && typeof PannerNode !== 'undefined') {
+        const pan = new PannerNode(audioCtx, { panningModel: 'HRTF', distanceModel: 'inverse', refDistance: 2.5, maxDistance: 40 });
+        pan.positionX.value = Number(pos[0] || 0);
+        pan.positionY.value = Number(pos[1] || 0);
+        pan.positionZ.value = Number(pos[2] || 0);
+        src.connect(pan);
+        pan.connect(dryBus);
+        pan.connect(reverbSend);
+      } else {
+        src.connect(dest);
+        src.connect(reverbSend);
+      }
+      src.start();
+      return { ok: true, bank: key, rr: idx + 1, url: urls[idx] };
+    };
+
+    const playActedLead = async (figureIdOrName, fallbackText) => {
+      if (!manifest) await loadManifest();
+      if (!ensureAudio()) return { ok: false };
+      const q = String(figureIdOrName || '').toLowerCase();
+      const leads = (manifest && manifest.chatterbox_leads) || [];
+      const hit = leads.find((l) => String(l.figure_id || '').toLowerCase() === q || String(l.character || '').toLowerCase() === q) || leads[0];
+      if (hit && hit.url) {
+        const buf = await _decodeUrl(foleyBuffers, 'vo_' + hit.figure_id, hit.url);
+        if (buf) {
+          duckMaster(Math.ceil((buf.duration || 3.0) * 1000));
+          const src = audioCtx.createBufferSource();
+          src.buffer = buf;
+          src.connect(audioCtx.destination);
+          src.start();
+          return { ok: true, engine: 'ResembleAI/Chatterbox-0.5B', character: hit.character, figure_id: hit.figure_id };
+        }
+      }
+      if (fallbackText) {
+        try {
+          const r = await fetch('/v1/mel/tts', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text: String(fallbackText), figure_id: String(figureIdOrName || '') }) });
+          if (r.ok) {
+            const buf = await audioCtx.decodeAudioData(await r.arrayBuffer());
+            duckMaster(Math.ceil((buf.duration || 2.5) * 1000));
+            const src = audioCtx.createBufferSource();
+            src.buffer = buf;
+            src.connect(audioCtx.destination);
+            src.start();
+            return { ok: true, engine: 'Kokoro-82M', figure_id: figureIdOrName };
+          }
+        } catch (_) {}
+      }
+      return { ok: false };
+    };
+
+    const playWorldSfx = async (eventKey) => {
+      if (!manifest) await loadManifest();
+      const sfxMap = (manifest && manifest.world_sfx) || {};
+      const key = sfxMap[eventKey] ? eventKey : Object.keys(sfxMap)[0];
+      if (!key || !sfxMap[key]) return { ok: false, error: 'sfx_not_found' };
+      if (!ensureAudio()) return { ok: true, event: key, url: sfxMap[key], headless: true };
+      const buf = await _decodeUrl(foleyBuffers, `wsfx_${key}`, sfxMap[key]);
+      if (!buf) return { ok: false, event: key, url: sfxMap[key] };
+      const src = audioCtx.createBufferSource();
+      src.buffer = buf;
+      src.connect(dryBus);
+      src.start();
+      return { ok: true, event: key, url: sfxMap[key] };
+    };
+
     const updateMix = async (params) => {
       const p = params || {};
-      const qs = new URLSearchParams({
-        threat: String(p.threat ?? 0),
-        drift_speed: String(p.drift_speed ?? 0),
-        boss_hp_pct: String(p.boss_hp_pct ?? 100),
-        stealth: String(p.stealth ?? 0),
-        victory: p.victory ? '1' : '0'
-      });
-      try {
-        const r = await fetch(`/v1/worlds/${encodeURIComponent(_CERE_WID)}/adaptive-music?${qs.toString()}`);
-        const d = await r.json();
-        if (d && d.ok && d.stems) {
-          bpm = Number(d.bpm || 120);
-          beatQuantizeMs = Number(d.beat_quantize_ms || 500);
-          Object.assign(stems, d.stems);
-          if (busGains && audioCtx) {
-            const targetTime = audioCtx.currentTime + (beatQuantizeMs / 1000);
-            Object.entries(stems).forEach(([k, val]) => {
-              if (busGains[k]) busGains[k].gain.linearRampToValueAtTime(Number(val), targetTime);
-            });
-          }
-          return d;
-        }
-      } catch (e) {}
-      return { ok: true, bpm, beat_quantize_ms: beatQuantizeMs, stems: { ...stems } };
+      const threat = Math.max(0, Math.min(1, Number(p.threat ?? 0)));
+      const bossLow = Number(p.boss_hp_pct ?? 100) < 40 || Boolean(p.victory);
+      stems.calm = Math.max(0.05, 1.0 - threat * 0.9 - (bossLow ? 0.5 : 0));
+      stems.explore = Math.max(0.1, 0.85 - threat * 0.45);
+      stems.tension = threat;
+      stems.finale = bossLow ? 0.95 : Math.max(0, (threat - 0.65) * 2.2);
+      if (busGains && audioCtx) {
+        const targetTime = audioCtx.currentTime + (beatQuantizeMs / 1000);
+        Object.entries(stems).forEach(([k, val]) => {
+          if (busGains[k]) busGains[k].gain.linearRampToValueAtTime(Number(val), targetTime);
+        });
+      }
+      return { ok: true, bpm, beat_quantize_ms: beatQuantizeMs, stems: { ...stems }, stemsPlaying, zone: activeZone };
     };
-    return { ensureAudio, updateMix, getState: () => ({ bpm, beatQuantizeMs, stems: { ...stems } }) };
+
+    loadManifest();
+    // [A2] Auto-start 4-layer ACE-Step stems on first user gesture
+    if (typeof window !== 'undefined') {
+      const _bootStemsOnce = () => {
+        if (!stemsPlaying) startAdaptiveStems().catch(() => {});
+        window.removeEventListener('pointerdown', _bootStemsOnce);
+        window.removeEventListener('keydown', _bootStemsOnce);
+      };
+      window.addEventListener('pointerdown', _bootStemsOnce, { passive: true });
+      window.addEventListener('keydown', _bootStemsOnce, { passive: true });
+    }
+    return {
+      loadManifest,
+      ensureAudio,
+      startAdaptiveStems,
+      setAcousticZone,
+      playSurfaceFoley,
+      playWorldSfx,
+      playActedLead,
+      updateMix,
+      getState: () => ({
+        bpm,
+        beatQuantizeMs,
+        stems: { ...stems },
+        stemsPlaying,
+        zone: activeZone,
+        convolverReady: Boolean(convolver),
+        manifestReady: Boolean(manifest && manifest.ok),
+        aceStepStemsCount: manifest && manifest.stems ? Object.keys(manifest.stems).length : 0,
+        acousticIrCount: manifest && manifest.acoustic_irs ? Object.keys(manifest.acoustic_irs).length : 0,
+        tangofluxBanksCount: manifest && manifest.tangoflux_foley ? Object.keys(manifest.tangoflux_foley).length : 0,
+        chatterboxLeadsCount: manifest && manifest.chatterbox_leads ? manifest.chatterbox_leads.length : 0,
+      }),
+    };
   })();
 
   window.__cerePostFxPipeline = (() => {

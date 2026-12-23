@@ -1,0 +1,23 @@
+// os/coreutils/axon_chgrp.ax — Zero-glibc verified Axon OS `chgrp` (`chgrp <gid> <path>`).
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 3 {
+        sys_write_str(2, "usage: axon-chgrp <gid> <path>\n")
+        return 1
+    }
+    let mut gid = 0
+    let mut off = 0
+    while off < 24 {
+        let ch = sys_argv_byte(argv, 1, off)
+        if ch <= 0 { break }
+        if ch < 48 || ch > 57 { return 1 }
+        gid = gid * 10 + (ch - 48)
+        off += 1
+    }
+    if sys_chown_argv(argv, 2, -1, gid) < 0 {
+        sys_write_str(2, "axon-chgrp: failed\n")
+        return 1
+    }
+    0
+}

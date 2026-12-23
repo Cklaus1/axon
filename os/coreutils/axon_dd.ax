@@ -1,0 +1,100 @@
+// os/coreutils/axon_dd.ax — Zero-glibc verified Axon OS `dd` (`if=`, `of=`, `bs=`, `count=`).
+@[verified]
+@[never_panics]
+fn parse_u64_from(argv: i64, idx: i64, start: i64) -> i64 {
+    let mut v = 0
+    let mut k = start
+    while k < start + 20 {
+        let ch = sys_argv_byte(argv, idx, k)
+        if ch < 48 || ch > 57 { break }
+        v = v * 10 + (ch - 48)
+        k += 1
+    }
+    v
+}
+
+@[verified]
+@[never_panics]
+fn copy_suffix(argv: i64, idx: i64, start: i64, dst: i64) -> i64 {
+    let mut k = 0
+    while k < 4095 {
+        let ch = sys_argv_byte(argv, idx, start + k)
+        if ch <= 0 { break }
+        sys_mem_set_u8(dst, k, ch)
+        k += 1
+    }
+    sys_mem_set_u8(dst, k, 0)
+    k
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    let arena = sys_mmap_anon(1048576)
+    if arena <= 0 { return 1 }
+    let in_path = arena
+    let out_path = arena + 4096
+    let io_buf = arena + 8192
+    let mut has_if = 0
+    let mut has_of = 0
+    let mut bs = 512
+    let mut count = -1
+
+    let mut i = 1
+    while i < argc {
+        let b0 = sys_argv_byte(argv, i, 0)
+        let b1 = sys_argv_byte(argv, i, 1)
+        let b2 = sys_argv_byte(argv, i, 2)
+        if b0 == 105 && b1 == 102 && b2 == 61 {
+            copy_suffix(argv, i, 3, in_path)
+            has_if = 1
+        } else if b0 == 111 && b1 == 102 && b2 == 61 {
+            copy_suffix(argv, i, 3, out_path)
+            has_of = 1
+        } else if b0 == 98 && b1 == 115 && b2 == 61 {
+            bs = parse_u64_from(argv, i, 3)
+        } else if b0 == 99 && b1 == 111 && b2 == 117 && sys_argv_byte(argv, i, 3) == 110 && sys_argv_byte(argv, i, 4) == 116 && sys_argv_byte(argv, i, 5) == 61 {
+            count = parse_u64_from(argv, i, 6)
+        }
+        i += 1
+    }
+    if bs <= 0 { bs = 512 }
+    if bs > 524288 { bs = 524288 }
+
+    let mut rfd = 0
+    let mut wfd = 1
+    if has_if == 1 {
+        rfd = sys_open_cstr(in_path, 0, 0)
+        if rfd < 0 { sys_munmap(arena, 1048576); return 1 }
+    }
+    if has_of == 1 {
+        wfd = sys_open_cstr(out_path, 577, 420)
+        if wfd < 0 {
+            if has_if == 1 { sys_close(rfd) }
+            sys_munmap(arena, 1048576)
+            return 1
+        }
+    }
+
+    let mut blocks = 0
+    while count < 0 || blocks < count {
+        let n = sys_read_buf(rfd, io_buf, bs)
+        if n <= 0 { break }
+        let mut sent = 0
+        while sent < n {
+            let w = sys_write_buf(wfd, io_buf + sent, n - sent)
+            if w <= 0 {
+                if has_if == 1 { sys_close(rfd) }
+                if has_of == 1 { sys_close(wfd) }
+                sys_munmap(arena, 1048576)
+                return 1
+            }
+            sent += w
+        }
+        blocks += 1
+    }
+    if has_if == 1 { sys_close(rfd) }
+    if has_of == 1 { sys_close(wfd) }
+    sys_munmap(arena, 1048576)
+    0
+}

@@ -331,23 +331,59 @@ class Qwen4FullAttnQLoRALayer(nn.Module):
         return x + mlp_out
 
 
+class Qwen4GdnSharedExpertQLoRALayer(nn.Module):
+    """GDN-layer shared-expert SwiGLU with QLoRA (natively supported by cered lora.h across all 30 GDN layers)."""
+
+    def __init__(self, geom: Qwen4Geom, layer_idx: int, weights: dict[str, torch.Tensor] | None = None) -> None:
+        super().__init__()
+        self.geom = geom
+        self.layer_idx = layer_idx
+        w = weights or {}
+        h = geom.hidden_size
+        sh = geom.shared_expert_intermediate
+        self.post_norm = RMSNorm(h)
+        self.gate_proj = QLoRA4BitLinear(h, sh, geom.lora_rank, geom.lora_alpha, weight_bf16=w.get("mlp.shared_expert.gate_proj"))
+        self.up_proj = QLoRA4BitLinear(h, sh, geom.lora_rank, geom.lora_alpha, weight_bf16=w.get("mlp.shared_expert.up_proj"))
+        self.down_proj = QLoRA4BitLinear(sh, h, geom.lora_rank, geom.lora_alpha, weight_bf16=w.get("mlp.shared_expert.down_proj"))
+
+    def lora_modules(self) -> dict[str, QLoRA4BitLinear]:
+        return {
+            "mlp.shared_expert.gate_proj": self.gate_proj,
+            "mlp.shared_expert.up_proj": self.up_proj,
+            "mlp.shared_expert.down_proj": self.down_proj,
+        }
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        xm = self.post_norm(x)
+        return x + self.down_proj(F.silu(self.gate_proj(xm)) * self.up_proj(xm))
+
+
 class Qwen4BackboneQLoRA(nn.Module):
-    """Real Qwen4-35B-A3B 10-full-attention-layer QLoRA backbone (cered-ABI native)."""
+    """Real Qwen4-35B-A3B QLoRA backbone (10 full-attention layers, or all 40 layers with GDN shared_expert)."""
 
     def __init__(
         self,
         geom: Qwen4Geom,
         cerepack_dir: Path | None = None,
         device: str = "cpu",
+        *,
+        grad_checkpoint: bool = False,
+        adapt_gdn_shared_experts: bool = False,
     ) -> None:
         super().__init__()
         self.geom = geom
         self.loaded_real_tensors = 0
+        self.grad_checkpoint = bool(grad_checkpoint)
+        self.adapt_gdn_shared_experts = bool(adapt_gdn_shared_experts)
         dev = torch.device(device)
+
+        full_set = set(geom.full_attention_layers)
+        active_layers = list(range(geom.total_layers)) if self.adapt_gdn_shared_experts else list(geom.full_attention_layers)
+        shared_only_mods = ("mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj")
 
         embed_w: torch.Tensor | None = None
         lm_head_w: torch.Tensor | None = None
-        layer_weights: dict[int, dict[str, torch.Tensor]] = {L: {} for L in geom.full_attention_layers}
+        layer_weights: dict[int, dict[str, torch.Tensor]] = {L: {} for L in active_layers}
 
         if cerepack_dir is not None and (cerepack_dir / "model.safetensors.index.json").is_file():
             idx = json.loads((cerepack_dir / "model.safetensors.index.json").read_text(encoding="utf-8"))["weight_map"]
@@ -358,8 +394,9 @@ class Qwen4BackboneQLoRA(nn.Module):
             ):
                 if key in idx:
                     wanted.setdefault(idx[key], []).append((key, dest[1], dest[2]))
-            for L in geom.full_attention_layers:
-                for mod in CERED_LORA_MODULES:
+            for L in active_layers:
+                mods = CERED_LORA_MODULES if L in full_set else shared_only_mods
+                for mod in mods:
                     key = f"model.language_model.layers.{L}.{mod}.weight"
                     if key in idx:
                         wanted.setdefault(idx[key], []).append((key, L, mod))
@@ -386,7 +423,10 @@ class Qwen4BackboneQLoRA(nn.Module):
             self.embed_tokens.weight.requires_grad_(False)
 
         self.layers = nn.ModuleList([
-            Qwen4FullAttnQLoRALayer(geom, L, layer_weights[L]) for L in geom.full_attention_layers
+            Qwen4FullAttnQLoRALayer(geom, L, layer_weights[L])
+            if L in full_set
+            else Qwen4GdnSharedExpertQLoRALayer(geom, L, layer_weights[L])
+            for L in active_layers
         ])
         self.final_norm = RMSNorm(geom.hidden_size)
         self.lm_head = nn.Linear(geom.hidden_size, geom.vocab_size, bias=False)
@@ -416,8 +456,12 @@ class Qwen4BackboneQLoRA(nn.Module):
 
     def forward_hidden(self, input_ids: torch.Tensor) -> torch.Tensor:
         x = self.embed_tokens(input_ids)
+        use_ckpt = self.grad_checkpoint and self.training and torch.is_grad_enabled()
         for layer in self.layers:
-            x = layer(x)
+            if use_ckpt:
+                x = torch.utils.checkpoint.checkpoint(layer, x, use_reentrant=False)
+            else:
+                x = layer(x)
         return self.final_norm(x)
 
     def sequence_logprob_and_loss(

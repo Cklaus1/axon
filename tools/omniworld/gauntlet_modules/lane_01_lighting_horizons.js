@@ -277,8 +277,21 @@ if (G.worldId === 'aethergate_frontier') {
   pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
   pGeo.setAttribute('color',    new THREE.BufferAttribute(pCol, 3));
 
+  // 32x32 soft radial white-to-transparent sprite so dust never renders as giant blobs
+  const dustCv = document.createElement('canvas');
+  dustCv.width = 32; dustCv.height = 32;
+  const dustCtx = dustCv.getContext('2d');
+  const dustGrad = dustCtx.createRadialGradient(16, 16, 1, 16, 16, 15);
+  dustGrad.addColorStop(0, 'rgba(255,255,255,0.9)');
+  dustGrad.addColorStop(0.6, 'rgba(255,255,255,0.35)');
+  dustGrad.addColorStop(1, 'rgba(255,255,255,0)');
+  dustCtx.fillStyle = dustGrad;
+  dustCtx.fillRect(0, 0, 32, 32);
+  const dustTex = new THREE.CanvasTexture(dustCv);
+  dustTex.colorSpace = THREE.SRGBColorSpace;
+
   const pMat = new THREE.PointsMaterial({
-    size: 2.0, vertexColors: true, transparent: true, opacity: 0.30,
+    size: 0.35, map: dustTex, alphaTest: 0.01, vertexColors: true, transparent: true, opacity: 0.30,
     blending: THREE.AdditiveBlending, depthWrite: false, sizeAttenuation: true
   });
   const particles = new THREE.Points(pGeo, pMat);

@@ -74,8 +74,12 @@ WORLD_CHARACTER_VOICES: dict[str, dict[str, Any]] = {
 }
 
 VALID_KOKORO_VOICES = frozenset({
-    "bf_emma", "bm_george", "af_bella", "am_michael", "am_adam", "af_heart",
-    "af_sarah", "af_nicole", "bf_isabella", "bm_lewis", "am_fenrir", "af_sky",
+    "af_alloy", "af_aoede", "af_bella", "af_heart", "af_jessica", "af_kore",
+    "af_nicole", "af_nova", "af_river", "af_sarah", "af_sky",
+    "am_adam", "am_echo", "am_eric", "am_fenrir", "am_liam", "am_michael",
+    "am_onyx", "am_puck", "am_santa",
+    "bf_alice", "bf_emma", "bf_isabella", "bf_lily",
+    "bm_daniel", "bm_fable", "bm_george", "bm_lewis",
 })
 
 _WORKER_SCRIPT = r"""
@@ -85,8 +89,20 @@ import numpy as np
 import soundfile as sf
 from kokoro import KPipeline
 
-pipe = KPipeline(lang_code="a", device="cpu", repo_id="hexgrad/Kokoro-82M")
-sys.stdout.write(json.dumps({"ready": True}) + "\n")
+def _detect_device():
+    try:
+        import torch
+        if torch.cuda.is_available():
+            free, _total = torch.cuda.mem_get_info(0)
+            if free >= 2.0 * 1024 ** 3:
+                return "cuda"
+    except Exception:
+        pass
+    return "cpu"
+
+_device = _detect_device()
+pipe = KPipeline(lang_code="a", device=_device, repo_id="hexgrad/Kokoro-82M")
+sys.stdout.write(json.dumps({"ready": True, "device": _device, "engine": "kokoro_82m_gpu" if _device == "cuda" else "kokoro_82m_cpu"}) + "\n")
 sys.stdout.flush()
 
 for line in sys.stdin:
@@ -132,12 +148,19 @@ def _fallback_riff_wav(duration_s: float = 0.6, freq_hz: float = 220.0) -> bytes
     return hdr + bytes(frames)
 
 
-class _KokoroCpuWorker:
-    """Thread-safe lazy persistent CPU Kokoro-82M worker (zero GPU VRAM)."""
+class _KokoroWorker:
+    """Thread-safe lazy persistent Kokoro-82M worker (GPU-1 if >=2GiB free, else CPU)."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
+        self._engine = "kokoro_82m_cpu"
+
+    def prewarm(self) -> str:
+        """Lazily start worker (no NAS scan); returns engine name."""
+        with self._lock:
+            self._ensure_started()
+        return self._engine
 
     def _ensure_started(self) -> subprocess.Popen[str]:
         if self._proc is not None and self._proc.poll() is None:
@@ -145,7 +168,7 @@ class _KokoroCpuWorker:
         if not KOKORO_VENV_PY.exists():
             raise FileNotFoundError(f"Kokoro venv python missing: {KOKORO_VENV_PY}")
         env = dict(os.environ)
-        env["CUDA_VISIBLE_DEVICES"] = ""
+        env.setdefault("CUDA_VISIBLE_DEVICES", "1")
         env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
         proc = subprocess.Popen(
             [str(KOKORO_VENV_PY), "-u", "-c", _WORKER_SCRIPT],
@@ -160,10 +183,16 @@ class _KokoroCpuWorker:
         if not ready_line:
             proc.kill()
             raise RuntimeError("Kokoro worker exited before ready")
+        try:
+            ready = json.loads(ready_line)
+            if ready.get("engine") in ("kokoro_82m_gpu", "kokoro_82m_cpu"):
+                self._engine = ready["engine"]
+        except Exception:
+            pass
         self._proc = proc
         return proc
 
-    def synthesize(self, text: str, voice: str, speed: float) -> tuple[bytes, float]:
+    def synthesize(self, text: str, voice: str, speed: float) -> tuple[bytes, float, str]:
         with self._lock:
             for attempt in range(2):
                 try:
@@ -177,7 +206,7 @@ class _KokoroCpuWorker:
                     data = json.loads(resp_line)
                     if not data.get("ok"):
                         raise RuntimeError(str(data.get("error") or "kokoro synthesis error"))
-                    return base64.b64decode(data["wav_b64"]), float(data.get("duration_s", 1.0))
+                    return base64.b64decode(data["wav_b64"]), float(data.get("duration_s", 1.0)), self._engine
                 except Exception:
                     if self._proc is not None:
                         try:
@@ -199,7 +228,9 @@ class _KokoroCpuWorker:
                 self._proc = None
 
 
-_DEFAULT_WORKER = _KokoroCpuWorker()
+_DEFAULT_WORKER = _KokoroWorker()
+# Back-compat alias
+_KokoroCpuWorker = _KokoroWorker
 
 
 def resolve_voice_profile(figure_id: str = "", voice: str = "", speed: float | None = None) -> dict[str, Any]:
@@ -249,12 +280,11 @@ def synthesize_neural_tts_wav(
             "speed": prof["speed"],
             "figure_id": prof["figure_id"],
             "duration_s": dur,
-            "engine": "kokoro_82m_cpu",
+            "engine": getattr(_DEFAULT_WORKER, "_engine", "kokoro_82m_cpu"),
         }
     t0 = time.perf_counter()
     try:
-        wav_bytes, dur = _DEFAULT_WORKER.synthesize(clean, prof["voice"], prof["speed"])
-        engine_name = "kokoro_82m_cpu"
+        wav_bytes, dur, engine_name = _DEFAULT_WORKER.synthesize(clean, prof["voice"], prof["speed"])
     except Exception:
         wav_bytes = _fallback_riff_wav()
         dur = 0.6
@@ -305,7 +335,7 @@ def run_self_test() -> dict[str, Any]:
             )
             checks["kokoro_82m_real_riff_wav_ok"] = (
                 r1["ok"] is True
-                and r1["engine"] == "kokoro_82m_cpu"
+                and r1["engine"] in ("kokoro_82m_cpu", "kokoro_82m_gpu")
                 and len(r1["wav_bytes"]) >= 8000
                 and r1["wav_bytes"][:4] == b"RIFF"
                 and r1["voice"] == "bf_emma"
@@ -344,6 +374,7 @@ def main() -> int:
         ]
         out = []
         try:
+            _DEFAULT_WORKER.prewarm()
             for fid, line in samples:
                 r = synthesize_neural_tts_wav(line, figure_id=fid)
                 out.append({"figure_id": fid, "voice": r["voice"], "cache_hit": r["cache_hit"], "bytes": len(r["wav_bytes"]), "engine": r["engine"]})

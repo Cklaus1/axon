@@ -419,12 +419,67 @@ def bench_layer1_sensory_slots(ckpt_path: Path = DEFAULT_CKPT) -> Dict[str, Any]
     }
 
 
+def get_stage4_gen_champions(device: str = "cpu") -> Dict[str, Any]:
+    """Fail-soft loader for the 8 generative / sensory / world / VLA / graft Stage-4 slots.
+
+    JSON-safe: never raises, never returns nn.Module objects. Returns
+    ``{"loaded_count": int, "slots": {name: {"loaded": bool, ...}}}``; unavailable stage4 dir or
+    import marks every slot ``{"loaded": False, "error": ...}``."""
+    out: Dict[str, Any] = {"loaded_count": 0, "slots": {}}
+    slots = (
+        "sensory_image_2d_dit",
+        "sensory_diffusion_flow",
+        "temporal_video_av_dit",
+        "rigging_geom_3d_motion",
+        "codec_fsq_bridge",
+        "olm_jepa_pde",
+        "vla_motor_champion",
+        "frozen_backbone_graft_champion",
+    )
+    try:
+        eval_dir = str(THIS_DIR.parent / "forge_inkling_eval")
+        if eval_dir not in sys.path:
+            sys.path.insert(0, eval_dir)
+        from archevolve_stage4_promoter import load_stage4_champion_operator
+        for slot in slots:
+            info = load_stage4_champion_operator(slot, device=device)
+            info = {k: v for k, v in info.items() if k != "module"}
+            out["slots"][slot] = {"loaded": bool(info.get("available")), **{k: v for k, v in info.items() if k != "available"}}
+            if info.get("available"):
+                out["loaded_count"] += 1
+    except Exception as exc:
+        for slot in slots:
+            out["slots"][slot] = {"loaded": False, "error": str(exc)[:200]}
+    return out
+
+
+def eight_frame_temporal_fitness(frames: Optional[Sequence[Any]] = None, *, photorealism: float = 1.0,
+                                 identity_ssim: float = 1.0, contact_shadow_lock: float = 1.0,
+                                 temporal_stability: float = 1.0, ms: float = 1.0) -> Dict[str, Any]:
+    """8-frame temporal fitness = Photorealism x Identity_SSIM x ContactShadow_Lock x Temporal_Stability / ms.
+    If frames given (8 arrays), derive stability from mean abs frame diff and photorealism from mean brightness."""
+    if frames is not None:
+        if len(frames) != 8:
+            raise ValueError("need exactly 8 frames")
+        import numpy as _np
+        stack = _np.stack([_np.asarray(f, dtype=float) for f in frames])
+        temporal_stability = float(1.0 - min(1.0, float(_np.mean(_np.abs(_np.diff(stack, axis=0))))))
+        photorealism = float(min(1.0, float(_np.clip(stack.mean(), 0.0, 1.0))))
+    if ms <= 0:
+        raise ValueError("ms must be > 0")
+    fitness = float(photorealism * identity_ssim * contact_shadow_lock * temporal_stability / ms)
+    return {"schema": SCHEMA, "frames": 8, "photorealism": photorealism, "identity_ssim": identity_ssim,
+            "contact_shadow_lock": contact_shadow_lock, "temporal_stability": temporal_stability,
+            "ms": ms, "fitness": fitness}
+
 def run_self_test() -> Dict[str, Any]:
     with tempfile.TemporaryDirectory(prefix="ae_l1_st_") as td:
         ckpt = Path(td) / "l1.pt"
         man = Path(td) / "l1.json"
         tr = train_layer1_sensory_slots(device="cpu", steps=25, batch_size=64, ckpt_out=ckpt, manifest_out=man)
         br = bench_layer1_sensory_slots(ckpt_path=ckpt)
+    gen_ch = get_stage4_gen_champions("cpu")
+    assert "loaded_count" in gen_ch and "slots" in gen_ch and len(gen_ch["slots"]) == 8
     refused = False
     try:
         assert_safe_target("/var/lib/axon-forge/telemetry/trainbench_baseline.json", "test")

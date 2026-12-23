@@ -1,0 +1,171 @@
+// os/coreutils/axon_tar.ax — Zero-glibc verified Axon OS POSIX ustar `tar` (`-cf`, `-tf`).
+@[verified]
+@[never_panics]
+fn write_octal_field(hdr: i64, off: i64, width: i64, val: i64) -> i64 {
+    let mut v = val
+    sys_mem_set_u8(hdr, off + width - 1, 0)
+    let mut i = width - 2
+    while i >= 0 {
+        sys_mem_set_u8(hdr, off + i, 48 + (v & 7))
+        v = v >> 3
+        i -= 1
+    }
+    0
+}
+
+@[verified]
+@[never_panics]
+fn parse_octal_field(hdr: i64, off: i64, width: i64) -> i64 {
+    let mut v = 0
+    let mut i = 0
+    while i < width {
+        let ch = sys_mem_get_u8(hdr, off + i)
+        if ch >= 48 && ch <= 55 {
+            v = (v << 3) | (ch - 48)
+        } else if ch == 0 {
+            break
+        }
+        i += 1
+    }
+    v
+}
+
+@[verified]
+@[never_panics]
+fn write_all(fd: i64, buf: i64, len: i64) -> i64 {
+    let mut sent = 0
+    while sent < len {
+        let w = sys_write_buf(fd, buf + sent, len - sent)
+        if w <= 0 { return -1 }
+        sent += w
+    }
+    0
+}
+
+@[verified]
+@[never_panics]
+fn main(argc: i64, argv: i64) -> i64 {
+    if argc < 3 {
+        sys_write_str(2, "usage: axon-tar -cf <archive> <file...> | -tf <archive>\n")
+        return 1
+    }
+    let m0 = sys_argv_byte(argv, 1, 0)
+    let m1 = sys_argv_byte(argv, 1, 1)
+    let mode_ch = if m0 == 45 { m1 } else { m0 }
+
+    let arena_sz = 4198400
+    let arena = sys_mmap_anon(arena_sz)
+    if arena <= 0 { return 1 }
+    let hdr = arena
+    let zeros = arena + 512
+    let data = arena + 4096
+    let max_file = 4194304
+
+    if mode_ch == 99 {
+        // -cf <archive> <file...>
+        if argc < 4 { sys_munmap(arena, arena_sz); return 1 }
+        let afd = sys_open_argv_create(argv, 2, 420)
+        if afd < 0 { sys_munmap(arena, arena_sz); return 1 }
+        let mut fi = 3
+        while fi < argc {
+            let rfd = sys_open_argv_ro(argv, fi)
+            if rfd < 0 {
+                sys_close(afd)
+                sys_munmap(arena, arena_sz)
+                return 1
+            }
+            let mut fsz = 0
+            while fsz < max_file {
+                let mut w = 65536
+                if max_file - fsz < w { w = max_file - fsz }
+                let n = sys_read_buf(rfd, data + fsz, w)
+                if n <= 0 { break }
+                fsz += n
+            }
+            sys_close(rfd)
+
+            // Zero 512-byte ustar header
+            let mut z = 0
+            while z < 512 { sys_mem_set_u8(hdr, z, 0); z += 1 }
+            // Name (0..100)
+            let mut nk = 0
+            while nk < 99 {
+                let ch = sys_argv_byte(argv, fi, nk)
+                if ch <= 0 { break }
+                sys_mem_set_u8(hdr, nk, ch)
+                nk += 1
+            }
+            // mode=0644, uid=0, gid=0, size=fsz, mtime=0
+            write_octal_field(hdr, 100, 8, 420)
+            write_octal_field(hdr, 108, 8, 0)
+            write_octal_field(hdr, 116, 8, 0)
+            write_octal_field(hdr, 124, 12, fsz)
+            write_octal_field(hdr, 136, 12, 0)
+            // typeflag '0' (regular file)
+            sys_mem_set_u8(hdr, 156, 48)
+            // ustar magic "ustar\0" + "00"
+            sys_mem_set_u8(hdr, 257, 117)
+            sys_mem_set_u8(hdr, 258, 115)
+            sys_mem_set_u8(hdr, 259, 116)
+            sys_mem_set_u8(hdr, 260, 97)
+            sys_mem_set_u8(hdr, 261, 114)
+            sys_mem_set_u8(hdr, 262, 0)
+            sys_mem_set_u8(hdr, 263, 48)
+            sys_mem_set_u8(hdr, 264, 48)
+            // Checksum field filled with spaces during sum
+            let mut ci = 0
+            while ci < 8 { sys_mem_set_u8(hdr, 148 + ci, 32); ci += 1 }
+            let mut csum = 0
+            let mut si = 0
+            while si < 512 { csum += sys_mem_get_u8(hdr, si); si += 1 }
+            write_octal_field(hdr, 148, 7, csum)
+            sys_mem_set_u8(hdr, 155, 32)
+
+            if write_all(afd, hdr, 512) < 0 { sys_close(afd); sys_munmap(arena, arena_sz); return 1 }
+            if fsz > 0 {
+                if write_all(afd, data, fsz) < 0 { sys_close(afd); sys_munmap(arena, arena_sz); return 1 }
+            }
+            let rem = fsz & 511
+            if rem != 0 {
+                if write_all(afd, zeros, 512 - rem) < 0 { sys_close(afd); sys_munmap(arena, arena_sz); return 1 }
+            }
+            fi += 1
+        }
+        // 1024-byte zero EOF trailer
+        write_all(afd, zeros, 1024)
+        sys_close(afd)
+        sys_munmap(arena, arena_sz)
+        return 0
+    }
+
+    if mode_ch == 116 {
+        // -tf <archive>
+        let afd = sys_open_argv_ro(argv, 2)
+        if afd < 0 { sys_munmap(arena, arena_sz); return 1 }
+        let mut total = 0
+        while total < max_file {
+            let mut w = 65536
+            if max_file - total < w { w = max_file - total }
+            let n = sys_read_buf(afd, data + total, w)
+            if n <= 0 { break }
+            total += n
+        }
+        sys_close(afd)
+        let mut off = 0
+        while off + 512 <= total {
+            if sys_mem_get_u8(data, off) == 0 { break }
+            let mut nlen = 0
+            while nlen < 100 && sys_mem_get_u8(data, off + nlen) != 0 { nlen += 1 }
+            if nlen > 0 { sys_write_buf(1, data + off, nlen) }
+            sys_write_byte(10)
+            let fsz = parse_octal_field(data, off + 124, 12)
+            let blocks = (fsz + 511) >> 9
+            off += 512 + blocks * 512
+        }
+        sys_munmap(arena, arena_sz)
+        return 0
+    }
+
+    sys_munmap(arena, arena_sz)
+    1
+}

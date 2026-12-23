@@ -544,6 +544,31 @@ def build_neural_audio_pack(out_dir: Path = MASTERED_MEDIA_DIR) -> Dict[str, Any
         return json.loads(out_p.read_text(encoding="utf-8"))
 
 
+def get_stage4_audio_champions(device: str = "cpu") -> Dict[str, Any]:
+    """Fail-soft loader: load the Stage-4 audio champions (music/sfx + speech-duplex) from disk.
+
+    Never raises and never returns nn.Module objects (JSON-safe). Returns
+    ``{"loaded_count": int, "slots": {name: {"loaded": bool, ...}}}``; if the stage4 dir or
+    the promoter module is unavailable every slot reports ``{"loaded": False, "error": ...}``."""
+    out: Dict[str, Any] = {"loaded_count": 0, "slots": {}}
+    slots = ("audio_music_sfx_hh", "speech_duplex_champion")
+    try:
+        eval_dir = str(THIS_DIR.parent / "forge_inkling_eval")
+        if eval_dir not in sys.path:
+            sys.path.insert(0, eval_dir)
+        from archevolve_stage4_promoter import load_stage4_champion_operator
+        for slot in slots:
+            info = load_stage4_champion_operator(slot, device=device)
+            info = {k: v for k, v in info.items() if k != "module"}
+            out["slots"][slot] = {"loaded": bool(info.get("available")), **{k: v for k, v in info.items() if k != "available"}}
+            if info.get("available"):
+                out["loaded_count"] += 1
+    except Exception as exc:
+        for slot in slots:
+            out["slots"][slot] = {"loaded": False, "error": str(exc)[:200]}
+    return out
+
+
 def run_self_test() -> int:
     print("[self-test] Running CPU-only studio mastering & safety tests...")
     t0 = time.perf_counter()
@@ -567,6 +592,8 @@ def run_self_test() -> int:
         assert 0.5 <= m2["duration_s"] <= 2.1
 
     assert len(BGM_SPECS) == 17 and len(SFX_SPECS) == 11
+    audio_ch = get_stage4_audio_champions("cpu")
+    assert "loaded_count" in audio_ch and "slots" in audio_ch and len(audio_ch["slots"]) == 2
     try:
         assert_safe_target("cuda:" + "1", "selftest")
         raise AssertionError("Safety guard failed")

@@ -1,0 +1,7 @@
+// os/coreutils/axon_sync.ax — Zero-glibc verified Axon OS `sync` via Linux `SYS_sync`.
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    sys_sync()
+    0
+}

@@ -1,0 +1,29 @@
+// os/coreutils/axon_od.ax — Zero-glibc verified Axon OS `od` (hex byte dump).
+@[verified]
+@[never_panics]
+fn write_hex_byte(b: i64) -> i64 {
+    let hi = (b >> 4) & 15
+    let lo = b & 15
+    sys_write_byte(if hi < 10 { 48 + hi } else { 87 + hi })
+    sys_write_byte(if lo < 10 { 48 + lo } else { 87 + lo })
+    0
+}
+
+@[verified]
+@[never_panics]
+fn main() -> i64 {
+    let mut col = 0
+    let mut b = sys_read_byte()
+    while b >= 0 {
+        if col > 0 { sys_write_byte(32) }
+        write_hex_byte(b)
+        col += 1
+        if col == 16 {
+            sys_write_byte(10)
+            col = 0
+        }
+        b = sys_read_byte()
+    }
+    if col > 0 { sys_write_byte(10) }
+    0
+}

@@ -1005,6 +1005,109 @@ class TestCalibrateRlcdFastDeltaSkip(unittest.TestCase):
             cal_urls = [u for _, u, _ in http_calls if "/calibrate_rlcd" in u]
             self.assertTrue(len(cal_urls) >= 1, "nightly mode MUST call /calibrate_rlcd")
 
+    def test_check_gpu0_busy_allows_preemptible_cered_and_sidecars_with_vram_headroom(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            status_path = Path(td) / "inkling.json"
+            status_path.write_text(json.dumps({"state": "serving", "backend_pid": 3282198}), encoding="utf-8")
+
+            def _cmd_sidecars_only(cmd, timeout_s=5.0):
+                if cmd[:2] == ["systemctl", "is-active"]:
+                    return {"returncode": 3, "stdout": "inactive\n", "stderr": ""}
+                return {
+                    "returncode": 0,
+                    "stdout": (
+                        "3282198, /opt/cere/bin/cered, 42792\n"
+                        "162370, /opt/cere-layerb-venv/bin/python, 9654\n"
+                        "2583539, /home/cklaus/projects/aicoding/cere/wt/tmp/agent-lora/venv/bin/python, 8908\n"
+                    ),
+                    "stderr": "",
+                }
+
+            busy, reason = rsi.check_gpu0_busy(
+                _cmd_sidecars_only,
+                {"gpu_util_pct": 99.0, "gpu_mem_mb": 64519.0, "gpu_mem_free_mb": 32728.0},
+                allow_preempt_inkling_dev=True,
+                inkling_status_path=status_path,
+            )
+            self.assertFalse(busy, reason)
+            self.assertIn("preemptible_vram_headroom", reason)
+
+            def _cmd_with_trainer(cmd, timeout_s=5.0):
+                if cmd[:2] == ["systemctl", "is-active"]:
+                    return {"returncode": 3, "stdout": "inactive\n", "stderr": ""}
+                return {
+                    "returncode": 0,
+                    "stdout": (
+                        "3282198, /opt/cere/bin/cered, 42792\n"
+                        "1300938, python3, 26156\n"
+                    ),
+                    "stderr": "",
+                }
+
+            busy_t, reason_t = rsi.check_gpu0_busy(
+                _cmd_with_trainer,
+                {"gpu_util_pct": 99.0, "gpu_mem_mb": 70000.0, "gpu_mem_free_mb": 27000.0},
+                allow_preempt_inkling_dev=True,
+                inkling_status_path=status_path,
+            )
+            self.assertTrue(busy_t)
+            self.assertIn("gpu0_util_busy", reason_t)
+
+
+class TestGpu0InklingDevPreemption(unittest.TestCase):
+    def test_cered_alone_on_gpu0_is_preemptible_when_service_inactive(self) -> None:
+        """GPU 0 running Docker cered + resident sidecars with >=24 GiB free is preemptible even when cere-inkling-dev.service is inactive."""
+        def fake_cmd(cmd: list[str], **_kw: Any) -> dict[str, Any]:
+            joined = " ".join(cmd)
+            if "cere-nightly-gpu.service" in joined or "cere-inkling-dev.service" in joined:
+                return {"returncode": 3, "stdout": "inactive\n", "stderr": ""}
+            if "--query-compute-apps=" in joined:
+                return {
+                    "returncode": 0,
+                    "stdout": (
+                        "1604729, /opt/cere/bin/cered, 42792\n"
+                        "162370, /opt/cere-layerb-venv/bin/python, 9654\n"
+                        "2583539, /home/cklaus/agent-lora/venv/bin/python, 8908\n"
+                    ),
+                    "stderr": "",
+                }
+            return {"returncode": 0, "stdout": "", "stderr": ""}
+
+        busy, reason = rsi.check_gpu0_busy(
+            fake_cmd,
+            {"gpu_util_pct": 85.0, "gpu_mem_mb": 64500.0, "gpu_mem_free_mb": 32700.0},
+            allow_preempt_inkling_dev=True,
+            inkling_status_path=Path("/tmp/nonexistent_inkling_status.json"),
+        )
+        self.assertFalse(busy, reason)
+        self.assertIn("preemptible_vram_headroom", reason)
+
+    def test_unknown_heavy_job_blocks_preemption(self) -> None:
+        """Unknown 26000 MiB training python job on GPU 0 blocks preemption."""
+        def fake_cmd(cmd: list[str], **_kw: Any) -> dict[str, Any]:
+            joined = " ".join(cmd)
+            if "cere-nightly-gpu.service" in joined or "cere-inkling-dev.service" in joined:
+                return {"returncode": 3, "stdout": "inactive\n", "stderr": ""}
+            if "--query-compute-apps=" in joined:
+                return {
+                    "returncode": 0,
+                    "stdout": (
+                        "1604729, /opt/cere/bin/cered, 42792\n"
+                        "1606449, /usr/bin/python3, 26456\n"
+                    ),
+                    "stderr": "",
+                }
+            return {"returncode": 0, "stdout": "", "stderr": ""}
+
+        busy, reason = rsi.check_gpu0_busy(
+            fake_cmd,
+            {"gpu_util_pct": 100.0, "gpu_mem_mb": 91000.0, "gpu_mem_free_mb": 6200.0},
+            allow_preempt_inkling_dev=True,
+            inkling_status_path=Path("/tmp/nonexistent_inkling_status.json"),
+        )
+        self.assertTrue(busy)
+        self.assertIn("gpu0_util_busy", reason)
+
 
 if __name__ == "__main__":
     unittest.main()
