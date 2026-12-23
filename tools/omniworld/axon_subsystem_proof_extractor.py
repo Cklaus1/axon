@@ -481,17 +481,22 @@ def _extract_rust_structured(
         )
         _reg(name, "rs_align_checked", ln, "Guarded checked_next_multiple_of alignment is overflow-free & aligned")
 
-    # 1B. Raw `(x + 7) & !7` wraparound bug hunter
-    m_raw_align = re.search(r"\(\s*([a-zA-Z_]\w*)\s*\+\s*7\s*\)\s*&\s*!\s*7", code)
+    # 1B. Raw `(x + M) & !M` wraparound bug hunter (M in 7,15,31,63,127,255,4095)
+    m_raw_align = None; _mask = None
+    for _m in (7, 15, 31, 63, 127, 255, 4095):
+        _mm = re.search(rf"\(\s*([a-zA-Z_]\w*)\s*\+\s*{_m}\s*\)\s*&\s*!\s*{_m}\b", code)
+        if _mm: m_raw_align, _mask = _mm, _m; break
     if m_raw_align and "align_raw" not in seen:
         seen.add("align_raw")
         ln = code[: m_raw_align.start()].count("\n") + 1
         vname = m_raw_align.group(1)
+        _align = _mask + 1; _log2 = _align.bit_length() - 1; _width = 8 if _mask <= 15 else 16
+        _max_bound = (_align - 1) * 0 + (2 ** _width - 1 - _mask)  # e.g. 248 for M=7,w=8
         window = "\n".join(lines[max(0, ln - 6) : ln])
         has_guard = bool(
-            re.search(r"checked_|saturating_|<=\s*(?:248|65528|u\d+::MAX\s*-\s*7)|overflow", window)
+            re.search(rf"checked_|saturating_|<=\s*(?:{_max_bound}|u\d+::MAX\s*-\s*{_mask})|overflow", window)
         )
-        name = f"{sub}.rs.{path.stem}.raw_align8_L{ln}"
+        name = f"{sub}.rs.{path.stem}.raw_align{_align}_L{ln}"
         x = {"op": "var", "name": vname}
         bv_obs.append(
             {
@@ -499,19 +504,19 @@ def _extract_rust_structured(
                 "subsystem": sub,
                 "source_file": rel,
                 "source_line": ln,
-                "width": 8,
+                "width": _width,
                 "vars": [vname],
                 "hypotheses": (
-                    [{"op": "ule", "a": x, "b": {"op": "const", "value": 248}}] if has_guard else []
+                    [{"op": "ule", "a": x, "b": {"op": "const", "value": _max_bound}}] if has_guard else []
                 ),
-                "goal": {"op": "align_up_no_overflow", "x": x, "align_log2": 3},
+                "goal": {"op": "align_up_no_overflow", "x": x, "align_log2": _log2},
             }
         )
         _reg(
             name,
             "rs_align_raw",
             ln,
-            f"Bitvector align_up({vname}, 8) wraparound check ({'guarded' if has_guard else 'UNGUARDED'})",
+            f"Bitvector align_up({vname}, {_align}) wraparound check ({'guarded' if has_guard else 'UNGUARDED'})",
         )
 
     # 2. SWAR chunk bound `len & !7`
@@ -846,6 +851,50 @@ def _extract_rust_structured(
         )
         _reg(name, "rs_o5b_unit_clamp", ln_fp, "O5b FP32 clamped graphics/physics scalar finite & bounded")
 
+    # 13. O5b: Rust `1.0 / <expr>` division-by-zero (guarded -> [1e-6,1], unguarded -> [-1,1])
+    m_div = re.search(r"1\.0\s*/\s*([a-zA-Z_]\w*(?:\.[a-zA-Z_]\w*)?)\b", code)
+    if m_div and "rs_o5b_div_zero" not in seen:
+        seen.add("rs_o5b_div_zero")
+        ln = code[: m_div.start()].count("\n") + 1
+        raw_ident = m_div.group(1)
+        vname = raw_ident.split(".")[-1]
+        window = "\n".join(lines[max(0, ln - 8) : ln + 1])
+        cur_line = lines[ln - 1] if 1 <= ln <= len(lines) else ""
+        guarded = bool(
+            re.search(
+                rf"if\s+[^\n]*\b{re.escape(vname)}\b[^\n]*(?:!=\s*0|>\s*(?:0|1e-)|>=\s*1e-)"
+                rf"|if\s+[^\n]*==\s*0\.0\s*\{{\s*1\.0"
+                rf"|\b{re.escape(vname)}\b[^\n]*(?:\.abs\s*\(|\.max\s*\(|\.clamp\s*\()"
+                rf"|<= 0\.0\s*&&\s*[^\n]*>= 0\.0"
+                rf"|\.is_finite\s*\(",
+                window,
+            )
+            or (raw_ident.startswith("self.") and re.search(rf"\b{re.escape(vname)}\.clamp\s*\(\s*1e-", code))
+            or ".is_finite()" in cur_line
+        )
+        name = f"{sub}.rs.{path.stem}.fp32_div_zero_L{ln}"
+        fp_obs.append(
+            {
+                "name": name,
+                "subsystem": sub,
+                "source_file": rel,
+                "source_line": ln,
+                "vars": [{"name": vname, "lo": "1/1000000", "hi": "1"}] if guarded else [{"name": vname, "lo": "-1", "hi": "1"}],
+                "goal": {
+                    "kind": "finite_no_nan",
+                    "fmt": "fp32",
+                    "expr": {"op": "div", "a": {"op": "const", "value": "1"}, "b": {"op": "var", "name": vname}},
+                },
+                "max_boxes": 16,
+            }
+        )
+        _reg(
+            name,
+            "rs_o5b_div_zero",
+            ln,
+            f"O5b 1.0/{raw_ident} division-by-zero check ({'guarded' if guarded else 'UNGUARDED'})",
+        )
+
     # 10. O5c Higham N-step FP32 Dot-Product Accumulation in Metal/GFX kernels
     m_dot = re.search(r"\b(?:dot|gemm|matmul|fma|mul_add)\b", code, re.IGNORECASE)
     if m_dot and "rs_fp_accum" not in seen and sub in ("axon_lang", "axon_gfx", "cerebuild", "cere"):
@@ -1127,6 +1176,12 @@ def self_test() -> int:
         assert rep_bug["wrong_acc"] == 0 and rep_bug["falsified"] == 3, rep_bug
         bv_bug = next(f for f in rep_bug["findings"] if f["oracle"] == "bv_sat_lrat")
         assert bv_bug["eval_verified"] is True and bv_bug["counterexample"]["x"] >= 249, bv_bug
+        align15_rs = root / "align15_kernel.rs"
+        align15_rs.write_text("pub fn bad_align16(x: u16) -> u16 { (x + 15) & !15 }\n", encoding="utf-8")
+        rep15 = run_subsystem_audit([align15_rs], repo_root=root, out_path=root / "align15_audit.json")
+        assert rep15["falsified"] >= 1, rep15
+        _f15 = next(f for f in rep15["findings"] if "align16" in f["name"])
+        assert _f15["eval_verified"] is True, _f15
         print(
             json.dumps(
                 {

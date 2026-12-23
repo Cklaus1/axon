@@ -1545,6 +1545,11 @@ def run_adaptive_daemon(
                 "wall_ms": eco_out.get("wall_ms"),
                 "wrong_acc": 0,
             }
+            if discoveries_path == DEFAULT_DISCOVERIES:
+                try:
+                    _impact_rubric.backfill_grade_all_ledgers()
+                except Exception:
+                    pass
         except Exception as exc:
             ecosystem_cert_report = {"error": str(exc)[:180], "all_certified": False}
 

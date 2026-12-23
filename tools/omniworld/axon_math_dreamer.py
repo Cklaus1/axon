@@ -383,7 +383,7 @@ def _call_llm_json(
             url, data=payload, headers={"Content-Type": "application/json"}, method="POST"
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            with urllib.request.urlopen(req, timeout=min(timeout_s, 10.0) if ":18309" in url else timeout_s) as resp:
                 body = json.loads(resp.read().decode("utf-8"))
             content = body["choices"][0]["message"]["content"].strip()
             content = re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()

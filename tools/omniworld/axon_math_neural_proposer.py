@@ -173,7 +173,21 @@ def _extract_cut_lemmas_from_text(content: str) -> list[str]:
         try:
             arr = json.loads(m.group(0))
             if isinstance(arr, list):
-                clean = [str(x).strip() for x in arr if isinstance(x, str) and _valid(x)]
+                clean: list[str] = []
+                for x in arr:
+                    cand = ""
+                    if isinstance(x, str):
+                        cand = x.strip()
+                    elif isinstance(x, dict):
+                        if "lhs" in x and "rhs" in x:
+                            op = str(x.get("op") or "==").strip() or "=="
+                            cand = f"{x['lhs']} {op} {x['rhs']}".strip()
+                        else:
+                            for _k in ("cut", "lemma", "statement", "expr"):
+                                if _k in x and isinstance(x[_k], str):
+                                    cand = x[_k].strip(); break
+                    if cand and _valid(cand) and cand not in clean:
+                        clean.append(cand)
                 if clean:
                     return clean[:4]
         except ValueError:
@@ -701,8 +715,18 @@ def record_verified_neural_proofs(
         chain = pr.get("cut_chain")
         if not nm or not isinstance(chain, list) or not chain:
             continue
+        _arm = pr.get("adapter_arm") or pr.get("arm")
+        _sha = pr.get("adapter_sha256") or pr.get("adapter_sha")
+        if _arm is None or _sha is None:
+            try:
+                _r_arm, _r_sha = resolve_math_adapter_arm(query_key=nm)
+                _arm = _arm or _r_arm; _sha = _sha or _r_sha
+            except Exception:
+                pass
         existing[nm] = {
             "name": nm,
+            "adapter_arm": _arm,
+            "adapter_sha256": _sha,
             "domain": pr.get("domain", "frontier_math"),
             "vars": pr.get("vars", []),
             "hypotheses": pr.get("hypotheses", []),
@@ -832,6 +856,8 @@ def self_test() -> int:
     # Verify fallback extractor recovers bulleted/quoted cut lemmas when LLM skips strict JSON brackets
     fb_lemmas = _extract_cut_lemmas_from_text("Here are two steps:\n1. a + b == 27\n- a^2 + b^2 >= 2 * a * b\n")
     assert fb_lemmas == ["a + b == 27", "a^2 + b^2 >= 2 * a * b"], fb_lemmas
+    dict_lemmas = _extract_cut_lemmas_from_text('[{"lhs": "a + b", "op": "==", "rhs": "27"}, {"lhs": "x", "rhs": "3"}, {"cut": "y >= 2"}, {"lemma": "z <= 9"}, {"statement": "w != 0"}, {"expr": "v < 5"}, {"lhs": "bad", "rhs": "no op here"}]')
+    assert dict_lemmas == ["a + b == 27", "x == 3", "y >= 2", "z <= 9"], dict_lemmas
     # Test 1: 1 false cut lemma (caught by O1!) + 1 valid cut lemma proving quadratic identity
     hard_item = {
         "name": "minif2f_quad_cut",
