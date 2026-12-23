@@ -860,17 +860,19 @@ def _extract_rust_structured(
         vname = raw_ident.split(".")[-1]
         window = "\n".join(lines[max(0, ln - 8) : ln + 1])
         cur_line = lines[ln - 1] if 1 <= ln <= len(lines) else ""
+        base_ident = raw_ident.split(".")[0]
         guarded = bool(
             re.search(
-                rf"if\s+[^\n]*\b{re.escape(vname)}\b[^\n]*(?:!=\s*0|>\s*(?:0|1e-)|>=\s*1e-)"
+                rf"if\s+[^\n]*\b(?:{re.escape(vname)}|{re.escape(base_ident)})\b[^\n]*(?:!=\s*0|>\s*(?:0|1e-)|>=\s*1e-)"
                 rf"|if\s+[^\n]*==\s*0\.0\s*\{{\s*1\.0"
-                rf"|\b{re.escape(vname)}\b[^\n]*(?:\.abs\s*\(|\.max\s*\(|\.clamp\s*\()"
+                rf"|\b(?:{re.escape(vname)}|{re.escape(base_ident)})\b[^\n]*(?:\.abs\s*\(|\.max\s*\(|\.clamp\s*\()"
                 rf"|<= 0\.0\s*&&\s*[^\n]*>= 0\.0"
                 rf"|\.is_finite\s*\(",
                 window,
             )
             or (raw_ident.startswith("self.") and re.search(rf"\b{re.escape(vname)}\.clamp\s*\(\s*1e-", code))
             or ".is_finite()" in cur_line
+            or bool(re.search(r"\.max\s*\(\s*1e-|\.clamp\s*\(\s*1e-|\.abs\s*\(\s*1e-", cur_line))
         )
         name = f"{sub}.rs.{path.stem}.fp32_div_zero_L{ln}"
         fp_obs.append(
