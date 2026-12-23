@@ -235,6 +235,15 @@ def cosine_warmup_factor(step: int, total_steps: int, warmup_frac: float = 0.05,
     return max(min_factor, cos)
 
 
+def compute_token_denom(blocks: Sequence[dict[str, Any]]) -> float:
+    """Return total active assistant-token count across accumulated blocks (floor 1.0)."""
+    total = 0
+    for blk in blocks:
+        m = blk["loss_mask"]
+        total += int(m.sum().item()) if hasattr(m, "sum") else sum(int(bool(x)) for x in m)
+    return float(max(1, total))
+
+
 def run_training(args: argparse.Namespace) -> dict[str, Any]:
     t_total = time.perf_counter()
     dev_str = validate_gpu0_device_str(args.device)
@@ -304,8 +313,8 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     )
 
     rng = random.Random(args.seed)
-    order = list(range(len(packed_train)))
-    cursor = 0
+    indices = list(range(len(packed_train)))
+    weights = [max(0.1, float(blk.get("weight", 1.0))) for blk in packed_train]
     step_ce: list[float] = []
     step_kl: list[float] = []
     step_ul: list[float] = []
@@ -313,14 +322,10 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
 
     for s_idx in range(int(args.steps)):
         opt.zero_grad(set_to_none=True)
+        picked = rng.choices(indices, weights=weights, k=int(args.accum_steps))
+        denom = compute_token_denom([packed_train[i] for i in picked])
         acc_ce, acc_kl, acc_ul = 0.0, 0.0, 0.0
-        denom = float(max(1, int(args.accum_steps)))
-        for _ in range(int(args.accum_steps)):
-            if cursor >= len(order):
-                rng.shuffle(order)
-                cursor = 0
-            idx = order[cursor]
-            cursor += 1
+        for idx in picked:
             blk = packed_train[idx]
             ids = blk["ids"].to(device)
             labels = blk["labels"].to(device)

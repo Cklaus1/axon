@@ -75,6 +75,11 @@ class TestCereworldV33Wave2LocalTrainer(unittest.TestCase):
         self.assertAlmostEqual(trainer.cosine_warmup_factor(5, 100), 1.0, places=5)
         self.assertAlmostEqual(trainer.cosine_warmup_factor(100, 100), 0.1, places=5)
 
+    def test_compute_token_denom_sums_active_tokens(self) -> None:
+        blocks = [{"loss_mask": [False, True, True]}, {"loss_mask": [True, False, True, True]}]
+        self.assertEqual(trainer.compute_token_denom(blocks), 5.0)
+        self.assertEqual(trainer.compute_token_denom([{"loss_mask": [False, False]}]), 1.0)
+
     def test_self_test_passes(self) -> None:
         self.assertEqual(trainer.run_self_test(), 0)
 
