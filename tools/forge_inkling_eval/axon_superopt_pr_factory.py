@@ -316,7 +316,7 @@ def select_eligible_tickets(
     # Collect already-handled function keys so older/newer IR hashes for the same fn don't duplicate PRs.
     terminal_fn_keys: set[tuple[str, str]] = set()
     for rec in tracked.values():
-        if isinstance(rec, dict) and str(rec.get("status") or "") in ("pr_opened", "merged"):
+        if isinstance(rec, dict) and str(rec.get("status") or "") in ("pr_opened", "merged", "quarantined"):
             rk = str(rec.get("rel_path") or "")
             fk = str(rec.get("fn_name") or "")
             if rk and fk:
@@ -1519,8 +1519,51 @@ def run_factory(
     cere_math_telemetry_path: Path | None = None,
     oracle_runner: CmdRunner | None = None,
     auto_merge: bool = False,
+    force: bool = False,
 ) -> dict[str, Any]:
     ts_utc, ts_et = format_timestamps()
+    if not force and apply and ledger_path.is_file():
+        try:
+            entries = [
+                json.loads(ln)
+                for ln in ledger_path.read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+        except (OSError, ValueError):
+            entries = []
+        non_dry = [
+            e
+            for e in entries
+            if isinstance(e, dict) and e.get("mode") != "dry_run" and e.get("status") != "dry_run_ok"
+        ]
+        last10 = non_dry[-10:]
+        success_statuses = ("pr_opened", "merged", "committed_no_push")
+        any_pr = any(
+            e.get("status") in success_statuses
+            or any(
+                isinstance(a, dict) and a.get("status") in success_statuses
+                for a in (e.get("attempts") or [])
+            )
+            for e in last10
+        )
+        if len(last10) >= 10 and not any_pr:
+            return {
+                "schema": SCHEMA_LEDGER,
+                "ts_utc": ts_utc,
+                "ts_et": ts_et,
+                "mode": "apply",
+                "status": "circuit_breaker_paused",
+                "selection_stats": {
+                    "total_tickets": 0,
+                    "eligible_total": 0,
+                    "skipped_test_fn": 0,
+                    "skipped_state_terminal": 0,
+                    "deduped_same_fn": 0,
+                },
+                "gpu0_dev_health": {"healthy": True, "active_state": "circuit_breaker"},
+                "selected_tickets": [],
+                "attempts": [],
+            }
     # Keep RLVR & telemetry paths isolated inside ledger_path.parent during non-prod / unit-test runs
     resolved_oracle_rlvr = oracle_rlvr_path or (
         DEFAULT_ORACLE_RLVR_PATH
@@ -2201,6 +2244,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--skip-oracle-teacher", action="store_true", help="Disable Pillar #3 cere-math oracle-teacher PR diff gate.")
     p.add_argument("--oracle-rlvr-out", type=Path, default=None, help="Output JSONL path for oracle-teacher RLVR pairs.")
     p.add_argument("--cere-math-telemetry-out", type=Path, default=None, help="Telemetry JSONL path for cere-math CLI.")
+    p.add_argument("--force", action="store_true", help="Bypass zero-yield circuit breaker.")
     p.add_argument("--json", action="store_true", help="Emit full JSON output.")
     return p
 
@@ -2229,6 +2273,7 @@ def main(argv: list[str] | None = None) -> int:
         oracle_rlvr_path=args.oracle_rlvr_out,
         cere_math_telemetry_path=args.cere_math_telemetry_out,
         auto_merge=bool(args.auto_merge),
+        force=bool(getattr(args, "force", False)),
     )
 
     if args.json:

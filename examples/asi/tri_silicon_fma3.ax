@@ -9,9 +9,9 @@
 @[verified]
 @[total]
 fn fma3_f64(out: &mut [f64], a: &[f64], b: &[f64], c: &[f64])
-    requires same_len { out.len() == a.len() && a.len() <= b.len() && a.len() <= c.len() }
+    requires same_len { len(out) == len(a) && len(a) <= len(b) && len(a) <= len(c) }
 {
-    for i in 0..a.len() {
+    for i in 0..len(a) {
         out[i] = a[i] * b[i] + c[i]
     }
 }

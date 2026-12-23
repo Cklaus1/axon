@@ -193,19 +193,44 @@ def scan_compilebench_hotloops(records_dir: Path) -> dict[str, Any]:
     }
 
 
-def _load_cooldown(path: Path) -> dict[str, float]:
+BACKOFF_HOURS = (24.0, 72.0, 168.0)
+
+
+def _backoff_hours(attempts: int) -> float:
+    idx = min(max(int(attempts), 1) - 1, len(BACKOFF_HOURS) - 1)
+    return BACKOFF_HOURS[idx]
+
+
+def _load_cooldown(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {}
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(doc, dict):
-            return {str(k): float(v) for k, v in doc.items() if isinstance(v, (int, float)) and math.isfinite(float(v))}
+            out: dict[str, Any] = {}
+            for k, v in doc.items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v)):
+                    out[str(k)] = float(v)
+                elif (
+                    isinstance(v, dict)
+                    and isinstance(v.get("ts"), (int, float))
+                    and not isinstance(v.get("ts"), bool)
+                    and math.isfinite(float(v["ts"]))
+                ):
+                    out[str(k)] = {"ts": float(v["ts"]), "attempts": max(1, int(v.get("attempts") or 1))}
+            return out
     except (OSError, ValueError):
         pass
     return {}
 
 
-def _save_cooldown(path: Path, data: dict[str, float]) -> None:
+def _cooldown_entry(v: Any) -> tuple[float, int]:
+    if isinstance(v, dict):
+        return float(v.get("ts") or 0.0), max(1, int(v.get("attempts") or 1))
+    return float(v), 1
+
+
+def _save_cooldown(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
     tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -239,9 +264,9 @@ def select_dispatch_target(
         ):
             continue
         key = f"{item.get('lang')}:{item.get('bench')}"
-        last_t = cd.get(key)
-        if last_t is not None and (now - last_t) < cd_s:
-            continue
+        if key in cd:
+            last_t, att = _cooldown_entry(cd[key])
+            if (now - last_t) < (_backoff_hours(att)*3600.0 if att > 1 else cd_s): continue
         return item
     return None
 
@@ -256,7 +281,8 @@ def record_dispatch_attempt(item: dict[str, Any], cooldown_path: Path = DEFAULT_
         try:
             cd = _load_cooldown(cooldown_path)
             key = f"{item.get('lang')}:{item.get('bench')}"
-            cd[key] = time.time() if now_ts is None else float(now_ts)
+            prev_att = _cooldown_entry(cd[key])[1] if key in cd else 0
+            cd[key] = {"ts": time.time() if now_ts is None else float(now_ts), "attempts": prev_att + 1}
             _save_cooldown(cooldown_path, cd)
         finally:
             fcntl.flock(lfh.fileno(), fcntl.LOCK_UN)
