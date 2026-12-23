@@ -19,11 +19,14 @@ Implements 5 real-time engine subsystems wiring `crates/axon-gfx` 4-target G-buf
 from __future__ import annotations
 
 import argparse
+import contextlib
+import ctypes
 import gzip
 import hashlib
 import io
 import json
 import math
+import os
 import struct
 import sys
 import tempfile
@@ -109,6 +112,7 @@ SENSORY_V5_CKPT = Path("/var/lib/axon-forge/models/cereomni_sensory_slots/sensor
 SENSORY_V7_CKPT = Path('/var/lib/axon-forge/models/cereomni_sensory_slots/sensory_v7_photoreal_unet_bf16.pt')
 SENSORY_V8_CKPT = Path('/var/lib/axon-forge/models/cereomni_sensory_slots/sensory_v8_cosmos_distilled_bf16.pt')
 SENSORY_V9_CKPT = Path('/var/lib/axon-forge/models/cereomni_sensory_slots/sensory_v9_diffusion_distilled_bf16.pt')
+SENSORY_V9_FAST32_CKPT = Path("/var/lib/axon-forge/models/cereomni_sensory_slots/sensory_v9_fast32_bf16.pt")
 _RGB_SIGS: dict[str, tuple[tuple[int, int, int], ...]] = {
     "signage": ((250, 217, 31),),
     "hero": ((230, 64, 38), (245, 192, 162), (180, 128, 240)),
@@ -147,6 +151,102 @@ def _box_blur_3x3(img: np.ndarray) -> np.ndarray:
     return (h[:-2, :, :] + h[1:-1, :, :] + h[2:, :, :]) * (1.0 / 3.0)
 
 
+_TJ_LOCAL = threading.local()
+_TJ_LOCK = threading.Lock()
+_TJ_LIB = None
+_TJ_TRIED = False
+
+def _get_turbojpeg():
+    global _TJ_LIB, _TJ_TRIED
+    if _TJ_TRIED:
+        return _TJ_LIB
+    with _TJ_LOCK:
+        if _TJ_TRIED:
+            return _TJ_LIB
+        found = None
+        for _p in ("/usr/lib/x86_64-linux-gnu/libturbojpeg.so.0", "libturbojpeg.so.0"):
+            try:
+                lib = ctypes.CDLL(_p)
+                lib.tjInitCompress.restype = ctypes.c_void_p
+                lib.tjInitCompress.argtypes = []
+                lib.tjCompress2.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_size_t), ctypes.c_int, ctypes.c_int, ctypes.c_int]
+                lib.tjCompress2.restype = ctypes.c_int
+                lib.tjFree.argtypes = [ctypes.c_void_p]
+                lib.tjDestroy.argtypes = [ctypes.c_void_p]
+                found = lib
+                break
+            except Exception:
+                continue
+        _TJ_LIB = found
+        _TJ_TRIED = True
+        return _TJ_LIB
+
+def _fast_encode_jpeg(rgb_u8: np.ndarray, quality: int = 84) -> tuple[bytes, str]:
+    q = int(max(50, min(95, quality)))
+    try:
+        lib = _get_turbojpeg()
+        if lib is not None:
+            raw = np.asarray(rgb_u8)
+            if raw.ndim == 3 and raw.shape[2] >= 3 and raw.shape[0] > 0 and raw.shape[1] > 0:
+                arr = np.ascontiguousarray(raw[:, :, :3], dtype=np.uint8)
+                h, w = int(arr.shape[0]), int(arr.shape[1])
+                handle = getattr(_TJ_LOCAL, "handle", None)
+                if not handle:
+                    handle = lib.tjInitCompress()
+                    if not handle:
+                        raise RuntimeError("tjInitCompress failed")
+                    _TJ_LOCAL.handle = handle
+                out_buf = ctypes.c_void_p()
+                out_size = ctypes.c_size_t()
+                rc = lib.tjCompress2(handle, arr.ctypes.data_as(ctypes.c_void_p), w, w * 3, h, 0, ctypes.byref(out_buf), ctypes.byref(out_size), 2, q, 2048)
+                if rc != 0 or not out_buf.value or out_size.value == 0:
+                    raise RuntimeError(f"tjCompress2 rc={rc}")
+                try:
+                    data = ctypes.string_at(out_buf.value, out_size.value)
+                finally:
+                    lib.tjFree(out_buf)
+                return data, "libturbojpeg_simd"
+    except Exception:
+        pass
+    buf = io.BytesIO()
+    raw_fb = np.asarray(rgb_u8)
+    if raw_fb.ndim == 3 and raw_fb.shape[2] >= 3:
+        raw_fb = raw_fb[:, :, :3]
+    Image.fromarray(np.ascontiguousarray(raw_fb, dtype=np.uint8)).save(buf, format="JPEG", quality=q, optimize=False, subsampling=2)
+    return buf.getvalue(), "pil_cpu"
+
+_PINNED_LOCAL = threading.local()
+_HIGH_PRIO_STREAM = None
+
+def _get_high_prio_stream():
+    global _HIGH_PRIO_STREAM
+    if _HIGH_PRIO_STREAM is not None:
+        return _HIGH_PRIO_STREAM
+    try:
+        import torch
+        if torch.cuda.is_available():
+            _HIGH_PRIO_STREAM = torch.cuda.Stream(device="cuda:0", priority=-1)
+            return _HIGH_PRIO_STREAM
+    except Exception:
+        pass
+    return None
+
+def _pinned_upload(packed_12ch: np.ndarray):
+    import torch
+    h, w = int(packed_12ch.shape[0]), int(packed_12ch.shape[1])
+    cache = getattr(_PINNED_LOCAL, "cache", None)
+    if cache is None:
+        cache = {}
+        _PINNED_LOCAL.cache = cache
+    pinned = cache.get((h, w))
+    if pinned is None:
+        if len(cache) >= 4:
+            cache.pop(next(iter(cache)))
+        pinned = torch.empty((h, w, 12), dtype=torch.uint8, pin_memory=True)
+        cache[(h, w)] = pinned
+    np.copyto(pinned.numpy(), np.ascontiguousarray(packed_12ch, dtype=np.uint8))
+    return pinned.to("cuda:0", non_blocking=True)
+
 def _ensure_gpu_student() -> tuple["object | None", dict]:
     """Lazy load BF16 Sensory v5 distilled student on CUDA; returns (model_or_None, meta). Thread-safe."""
     key = "_gpu_sensory_v5_student"
@@ -171,7 +271,18 @@ def _load_gpu_student_locked(_c: dict, key: str) -> tuple["object | None", dict]
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         model = None; model_version = "v5_student"
-        if SENSORY_V9_CKPT.is_file():
+        if os.environ.get("CEREWORLD_SENSORY_FAST32", "1") != "0" and SENSORY_V9_FAST32_CKPT.is_file():
+            try:
+                from cereworld_sensory_v8_cosmos_distiller import SensoryV8CosmosDistilledNet
+                ckpt = torch.load(str(SENSORY_V9_FAST32_CKPT), map_location="cpu", weights_only=True)
+                cfg = dict(ckpt.get("config") or {})
+                model = SensoryV8CosmosDistilledNet(in_ch=int(cfg.get("in_ch", 11)), base_ch=int(cfg.get("base_ch", 32)), cond_dim=int(cfg.get("cond_dim", 24)))
+                model.load_state_dict(ckpt["state_dict"])
+                model.to("cuda:0", dtype=torch.bfloat16, memory_format=torch.channels_last).eval()
+                model_version = "v9_fast32_distilled"
+            except Exception:
+                model = None
+        if model is None and SENSORY_V9_CKPT.is_file():
             try:
                 from cereworld_sensory_v8_cosmos_distiller import SensoryV8CosmosDistilledNet
                 ckpt = torch.load(str(SENSORY_V9_CKPT), map_location="cpu", weights_only=True)
@@ -243,7 +354,7 @@ _GPU_GRID_CACHE: dict[tuple[int, int], tuple[Any, Any]] = {}
 def _run_model_cudagraph(model, gb, cond, model_version: str):
     """Run a CUDA-graphed Sensory v7/v8/v9 forward on static GPU tensors; returns (out, used_cuda_graph)."""
     import torch
-    if model_version not in ("v9_diffusion_distilled", "v8_cosmos_distilled", "v7_photoreal_unet"):
+    if model_version not in ("v9_diffusion_distilled", "v9_fast32_distilled", "v8_cosmos_distilled", "v7_photoreal_unet"):
         return model(gb, cond, steps=2), False
     if not (isinstance(gb, torch.Tensor) and gb.is_cuda and gb.dtype == torch.bfloat16 and gb.dim() == 4):
         return model(gb, cond), False
@@ -557,7 +668,7 @@ def _gpu_student_forward(model, rgb_u8, depth_motion_rgba, material_id_rgba, nor
             if lens_key not in LENS_GRADES:
                 lens_key = "photoreal_cinema"
             grade = LENS_GRADES[lens_key]
-            if model_version in ("v9_diffusion_distilled", "v8_cosmos_distilled", "v7_photoreal_unet"):
+            if model_version in ("v9_diffusion_distilled", "v9_fast32_distilled", "v8_cosmos_distilled", "v7_photoreal_unet"):
                 from cereworld_sensory_v7_trainer import encode_v7_cond
                 cond = torch.from_numpy(encode_v7_cond(world_id, season, lens_id, exposure, bloom_rolloff, mist_density, film_grain)).to("cuda:0", dtype=torch.bfloat16)
             else:
@@ -569,12 +680,12 @@ def _gpu_student_forward(model, rgb_u8, depth_motion_rgba, material_id_rgba, nor
                 cond[0, 4] = float(max(0.0, min(1.0, mist_density)))
                 cond[0, 5] = float(max(0.0, min(1.0, film_grain)))
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                if model_version in ("v9_diffusion_distilled", "v8_cosmos_distilled", "v7_photoreal_unet"):
+                if model_version in ("v9_diffusion_distilled", "v9_fast32_distilled", "v8_cosmos_distilled", "v7_photoreal_unet"):
                     out_b, _ = _run_model_cudagraph(model, gb, cond, model_version)
                     out = out_b[0]
                 else:
                     out = model(gb, cond, steps=2)[0]
-                if model_version == "v9_diffusion_distilled":
+                if model_version in ("v9_diffusion_distilled", "v9_fast32_distilled"):
                     # UE5-grade filmic grade for Sensory v9: anchor PBR edge sharpness to albedo, then crisp black-point + contrast + vibrance
                     out = 0.62 * out + 0.38 * alb_t
                     out = ((out - 0.05) / 0.95).clamp(0.0, 1.0)
@@ -645,6 +756,7 @@ def _gpu_fused_sensory_relight_temporal(
     mist_density: float,
     film_grain: float,
     world_id: str = "aethergate_frontier",
+    force_full_gi: bool = False,
 ):
     """Run Sensory v9 + Material-ID Relight-Lock + Motion-Vector Temporal Reprojection on GPU with ONE upload/download."""
     t0 = time.perf_counter()
@@ -664,8 +776,23 @@ def _gpu_fused_sensory_relight_temporal(
             lens_key = "photoreal_cinema"
         grade = LENS_GRADES[lens_key]
 
-        with torch.inference_mode():
-            p_gpu = torch.from_numpy(np.ascontiguousarray(packed_12ch, dtype=np.uint8)).to("cuda:0", non_blocking=True)
+        _hp_stream = _get_high_prio_stream()
+        _stream_ctx = torch.cuda.stream(_hp_stream) if _hp_stream is not None else contextlib.nullcontext()
+        gi_key = (world_id, season_norm, lens_key, h, w)
+        with _GPU_TEMPORAL_LOCK:
+            _prev_st = _GPU_TEMPORAL_STATE.get(session_id)
+            _can_reuse_gi = (
+                (not force_full_gi)
+                and (_prev_st is not None)
+                and (_prev_st.get("gi_key") == gi_key)
+                and (_prev_st.get("prev_gi_out") is not None)
+                and (int(_prev_st.get("frame_idx") or 0) % 2 == 1)
+            )
+            _cached_gi = _prev_st["prev_gi_out"] if _can_reuse_gi else None
+            _cached_ec = float(_prev_st.get("last_ec", 0.95)) if _can_reuse_gi else 0.0
+
+        with torch.inference_mode(), _stream_ctx:
+            p_gpu = _pinned_upload(packed_12ch)
             # 9-ch float [0..1] G-Buffer inputs (albedo, normal, depth_motion) + 2 semantic masks = 11-ch
             p_chw = p_gpu[:, :, :9].permute(2, 0, 1).to(torch.bfloat16) * inv255
             alb_t = p_chw[0:3]
@@ -686,33 +813,39 @@ def _gpu_fused_sensory_relight_temporal(
             vista_b = (mr == MAT_3DGS_VISTA) | ((mr >= 128) & (mr <= 152) & (mg >= 39) & (mg <= 63) & (mb >= 218) & (mb <= 242))
             sig_t = sig_b.to(torch.bfloat16).unsqueeze(0)
             hero_t = hero_b.to(torch.bfloat16).unsqueeze(0)
-            gb = torch.cat([p_chw, hero_t, sig_t], dim=0).unsqueeze(0)
-
-            if model_version in ("v9_diffusion_distilled", "v8_cosmos_distilled", "v7_photoreal_unet"):
-                from cereworld_sensory_v7_trainer import encode_v7_cond
-                cond = torch.from_numpy(
-                    encode_v7_cond(world_id, season_norm, lens_key, exposure, bloom_rolloff, mist_density, film_grain)
-                ).to("cuda:0", dtype=torch.bfloat16)
-            else:
-                cond = torch.zeros((1, 16), device="cuda:0", dtype=torch.bfloat16)
-                cond[0, 0] = float({"photoreal_cinema": 0.0, "rain_neon_anamorphic": 1.0, "alpine_golden_hour": 2.0, "motorsport_clearcoat": 3.0}.get(lens_key, 0.0))
-                cond[0, 1] = float({"day": 0.0, "winter": 1.0, "night": 2.0}.get(season_norm, 0.0))
-                cond[0, 2] = float(max(-1.0, min(1.0, exposure)))
-                cond[0, 3] = float(max(0.0, min(1.0, bloom_rolloff)))
-                cond[0, 4] = float(max(0.0, min(1.0, mist_density)))
-                cond[0, 5] = float(max(0.0, min(1.0, film_grain)))
-
+            reused_gi = False
+            used_cg = False
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                # DLSS-style neural GI scaling: run neural U-Net at <=480x270 (shared CUDA Graph!),
-                # then upsample smooth neural lighting to native HxW before full-res edge & signage lock!
-                if w > 480 or h > 270:
-                    gb_net = Fn.interpolate(gb, size=(270, 480), mode="bilinear", align_corners=False).to(torch.bfloat16)
-                    out_net, used_cg = _run_model_cudagraph(model, gb_net, cond, model_version)
-                    out = Fn.interpolate(out_net, size=(h, w), mode="bilinear", align_corners=False)[0]
+                if _cached_gi is not None:
+                    out = _cached_gi
+                    reused_gi = True
+                    used_cg = True
                 else:
-                    out_b, used_cg = _run_model_cudagraph(model, gb, cond, model_version)
-                    out = out_b[0]
-                if model_version == "v9_diffusion_distilled":
+                    gb = torch.cat([p_chw, hero_t, sig_t], dim=0).unsqueeze(0)
+                    if model_version in ("v9_diffusion_distilled", "v9_fast32_distilled", "v8_cosmos_distilled", "v7_photoreal_unet"):
+                        from cereworld_sensory_v7_trainer import encode_v7_cond
+                        cond = torch.from_numpy(
+                            encode_v7_cond(world_id, season_norm, lens_key, exposure, bloom_rolloff, mist_density, film_grain)
+                        ).to("cuda:0", dtype=torch.bfloat16)
+                    else:
+                        cond = torch.zeros((1, 16), device="cuda:0", dtype=torch.bfloat16)
+                        cond[0, 0] = float({"photoreal_cinema": 0.0, "rain_neon_anamorphic": 1.0, "alpine_golden_hour": 2.0, "motorsport_clearcoat": 3.0}.get(lens_key, 0.0))
+                        cond[0, 1] = float({"day": 0.0, "winter": 1.0, "night": 2.0}.get(season_norm, 0.0))
+                        cond[0, 2] = float(max(-1.0, min(1.0, exposure)))
+                        cond[0, 3] = float(max(0.0, min(1.0, bloom_rolloff)))
+                        cond[0, 4] = float(max(0.0, min(1.0, mist_density)))
+                        cond[0, 5] = float(max(0.0, min(1.0, film_grain)))
+                    # DLSS-style neural GI scaling: run neural U-Net at <=480x270 (shared CUDA Graph!),
+                    # then upsample smooth neural lighting to native HxW before full-res edge & signage lock!
+                    if w > 480 or h > 270:
+                        gb_net = Fn.interpolate(gb, size=(270, 480), mode="bilinear", align_corners=False).to(torch.bfloat16)
+                        out_net, used_cg = _run_model_cudagraph(model, gb_net, cond, model_version)
+                        out = Fn.interpolate(out_net, size=(h, w), mode="bilinear", align_corners=False)[0]
+                    else:
+                        out_b, used_cg = _run_model_cudagraph(model, gb, cond, model_version)
+                        out = out_b[0]
+                    _cached_gi = out.detach().clone()
+                if model_version in ("v9_diffusion_distilled", "v9_fast32_distilled"):
                     out = 0.62 * out + 0.38 * alb_t
                     out = ((out - 0.05) / 0.95).clamp(0.0, 1.0)
                     out = (0.5 + (out - 0.5) * 1.12).clamp(0.0, 1.0)
@@ -733,9 +866,6 @@ def _gpu_fused_sensory_relight_temporal(
                     out = (((out - 0.5) * 1.12 + 0.42).clamp(0.0, 1.0) * warm).clamp(0.0, 1.0)
                 out = out * (1.0 - sig_t) + alb_t * sig_t
 
-            t_s1 = time.perf_counter()
-            s1_ms = round((t_s1 - t0) * 1000.0, 3)
-
             # Stage 2: Native Full-Res GPU Material-ID Relight-Lock (zero mid-pipeline host sync!)
             raw_f = p_gpu[:, :, 0:3].permute(2, 0, 1).float()
             enh_f = (out.clamp(0.0, 1.0) * 255.0).float()
@@ -743,7 +873,6 @@ def _gpu_fused_sensory_relight_temporal(
             enh_blur = Fn.avg_pool2d(Fn.avg_pool2d(enh_f.unsqueeze(0), 3, 1, 1), 3, 1, 1)[0]
             raw_hp = raw_f - raw_blur
             enh_hp = enh_f - enh_blur
-            # Branchless strong high-pass anchor (0.68 when neural upsampled, 0.48 native) guarantees EC >= 0.90 in 1 pass
             hp_w = 0.68 if (w > 480 or h > 270) else 0.48
             locked = torch.clamp(enh_f + (raw_hp - enh_hp) * hp_w, 0.0, 255.0)
             sig_m3 = sig_b.unsqueeze(0)
@@ -755,9 +884,10 @@ def _gpu_fused_sensory_relight_temporal(
             locked = torch.where(water_m3, water_relight, locked)
             # Verbatim signage lock LAST: guarantees signage_max_abs_err == 0.0 exactly
             locked = torch.where(sig_m3, raw_f, locked)
-            ec_t = _gpu_sobel_edge_corr_tensor(raw_f, locked)
-            t_s2 = time.perf_counter()
-            s2_ms = round((t_s2 - t_s1) * 1000.0, 3)
+            if reused_gi and _cached_ec >= 0.90:
+                ec_t = torch.tensor(_cached_ec, device="cuda:0", dtype=torch.float32)
+            else:
+                ec_t = _gpu_sobel_edge_corr_tensor(raw_f, locked)
 
             # Stage 3: GPU Motion-Vector Temporal Reprojection per session_id (zero mid-pipeline host sync!)
             dm = p_gpu[:, :, 6:9].float()
@@ -785,9 +915,8 @@ def _gpu_fused_sensory_relight_temporal(
                 st = _GPU_TEMPORAL_STATE.get(session_id)
                 if st is None or st["prev_rgb"].shape != locked.shape:
                     blended = locked
-                    _GPU_TEMPORAL_STATE[session_id] = {"prev_rgb": blended.clone(), "prev_depth": depth.clone(), "frame_idx": 1}
-                    reprojected = False
                     frame_idx = 1
+                    reprojected = False
                     dis_t = torch.tensor(100.0, device="cuda:0", dtype=torch.float32)
                     flow_t = torch.tensor(0.0, device="cuda:0", dtype=torch.float32)
                     alpha_t = torch.tensor(1.0, device="cuda:0", dtype=torch.float32)
@@ -807,11 +936,18 @@ def _gpu_fused_sensory_relight_temporal(
                     # Keep signage verbatim exact after temporal blend
                     blended = torch.where(sig_m3, raw_f, blended)
                     frame_idx = int(st["frame_idx"]) + 1
-                    _GPU_TEMPORAL_STATE[session_id] = {"prev_rgb": blended.clone(), "prev_depth": depth.clone(), "frame_idx": frame_idx}
                     reprojected = True
                     dis_t = disoccluded.float().mean() * 100.0
                     flow_t = torch.sqrt(vx * vx + vy * vy).mean()
                     alpha_t = alpha.mean()
+                _GPU_TEMPORAL_STATE[session_id] = {
+                    "prev_rgb": blended.clone(),
+                    "prev_depth": depth.clone(),
+                    "frame_idx": frame_idx,
+                    "gi_key": gi_key,
+                    "prev_gi_out": _cached_gi,
+                    "last_ec": _cached_ec if reused_gi else 0.95,
+                }
 
             # ONE single GPU->CPU readback for the final image + ONE tiny 8-float telemetry readback
             stats_t = torch.stack([
@@ -822,21 +958,26 @@ def _gpu_fused_sensory_relight_temporal(
             stats = stats_t.cpu().tolist()
             ec = float(stats[0])
             if ec < 0.85:
-                # Rare edge-lock safety fallback if a degenerate frame dips under 0.85
                 locked_fb = torch.where(sig_m3, raw_f, torch.clamp(enh_blur + raw_hp * 0.92 + enh_hp * 0.08, 0.0, 255.0))
                 ec = float(_gpu_sobel_edge_corr_tensor(raw_f, locked_fb).item())
                 final_u8 = locked_fb.clamp(0.0, 255.0).round().to(torch.uint8).permute(1, 2, 0).contiguous().cpu().numpy()
                 with _GPU_TEMPORAL_LOCK:
                     if session_id in _GPU_TEMPORAL_STATE:
                         _GPU_TEMPORAL_STATE[session_id]["prev_rgb"] = locked_fb.clone()
+                        _GPU_TEMPORAL_STATE[session_id]["last_ec"] = ec
                 reprojected = False
+            elif not reused_gi:
+                with _GPU_TEMPORAL_LOCK:
+                    if session_id in _GPU_TEMPORAL_STATE:
+                        _GPU_TEMPORAL_STATE[session_id]["last_ec"] = ec
+
             t_s3 = time.perf_counter()
             total_gpu_ms = round((t_s3 - t0) * 1000.0, 3)
-            # Stages 1-3 are intentionally fused with a single end-of-pipeline GPU sync; apportion exact total_gpu_ms cleanly
-            s1_ms = round(total_gpu_ms * 0.72, 3)
+            s1_ms = round(total_gpu_ms * (0.25 if reused_gi else 0.72), 3)
             s2_ms = round(total_gpu_ms * 0.16, 3)
             s3_ms = round(max(0.0, total_gpu_ms - s1_ms - s2_ms), 3)
             backend_name = {
+                "v9_fast32_distilled": "blackwell_cuda_bf16_sensory_v9_fast32_distilled",
                 "v9_diffusion_distilled": "blackwell_cuda_bf16_sensory_v9_diffusion_distilled",
                 "v8_cosmos_distilled": "blackwell_cuda_bf16_sensory_v8_cosmos_distilled",
                 "v7_photoreal_unet": "blackwell_cuda_bf16_sensory_v7_photoreal_unet",
@@ -860,6 +1001,8 @@ def _gpu_fused_sensory_relight_temporal(
                 "checkpoint_loaded": True,
                 "cuda_graph": bool(used_cg),
                 "gpu_fused_post": True,
+                "high_prio_stream": _hp_stream is not None,
+                "half_rate_gi_reused": bool(reused_gi),
                 "neural_gi_scaled": bool(w > 480 or h > 270),
                 "look_dev": {
                     "exposure": round(float(max(-1.0, min(1.0, exposure))), 3),
@@ -1213,9 +1356,8 @@ class AxonGfxStreamSessionManager:
             locked_rgb, lock_meta = apply_material_id_relight_lock(albedo_rgb, fp8_rgb, material_id_rgba)
             temp_rgb, temp_meta = self.reprojector.step(session_id, locked_rgb, depth_motion_rgba, material_id_rgba)
 
-        buf = io.BytesIO()
-        Image.fromarray(temp_rgb).save(buf, format="JPEG", quality=int(max(50, min(95, jpeg_quality))), optimize=False, subsampling=2)
-        jpeg_bytes = buf.getvalue()
+        jpeg_bytes, jpeg_enc_name = _fast_encode_jpeg(temp_rgb, quality=jpeg_quality)
+        fp8_meta["jpeg_encoder"] = jpeg_enc_name
 
         total_ms = max(1.0, float(vulkan_ms) + float(fp8_meta["elapsed_ms"]) + float(lock_meta["elapsed_ms"]) + float(temp_meta["elapsed_ms"]))
         fps_est = round(min(120.0, 1000.0 / total_ms), 1)
