@@ -10251,6 +10251,9 @@ window.__cereAxonGfxViewport = (() => {
   let active = false;
   let lensId = 'photoreal_cinema';
   let timer = null;
+  let pumpActive = false;
+  let measuredFps = 0;
+  let lastPumpTs = 0;
   let inflight = false;
   let frameCount = 0;
   let lastMeta = null;
@@ -10362,12 +10365,24 @@ window.__cereAxonGfxViewport = (() => {
     overlay.style.display = 'flex';
     const first = await renderOnce(lensId);
     if (timer) clearInterval(timer);
-    timer = setInterval(() => { if (active) renderOnce(lensId); }, 80);
+    pumpActive = true;
+    const pump = async () => {
+      if (!pumpActive || !active) return;
+      const now = performance.now();
+      if (lastPumpTs) { const dt = (now - lastPumpTs) / 1000; if (dt > 0) measuredFps = measuredFps * 0.8 + (1 / dt) * 0.2; }
+      lastPumpTs = now;
+      await renderBinaryFrame();
+      const txt = badgeEl && badgeEl.querySelector('#agfx-badge-txt');
+      if (txt) txt.textContent = `AXONGFX + SENSORY v4 LIVE · ${measuredFps.toFixed(1)} FPS`;
+      if (pumpActive && active) requestAnimationFrame(() => { pump(); });
+    };
+    requestAnimationFrame(() => { pump(); });
     return first;
   };
   const disable = () => {
     active = false;
     window.__cereAxonGfxBypassThreeJs = false;
+    pumpActive = false;
     if (timer) { clearInterval(timer); timer = null; }
     if (lastBlobUrl) { try { URL.revokeObjectURL(lastBlobUrl); } catch (_) {} lastBlobUrl = null; }
     if (overlay) overlay.style.display = 'none';
@@ -10381,7 +10396,7 @@ window.__cereAxonGfxViewport = (() => {
   const getMjpegUrl = () => `/v1/cereworld/axongfx/mjpeg_stream?world_id=${encodeURIComponent(_initWorldId)}&style_lens=${encodeURIComponent(lensId)}&season=${encodeURIComponent(season)}`;
   let lastBlobUrl = null;
   const renderBinaryFrame = async () => {
-    const qs = new URLSearchParams({ live: '1', world_id: _initWorldId, style_lens: lensId, season, width: '480', height: '270', yaw: '0.0', pitch: '-0.15' });
+    const qs = new URLSearchParams({ live: '1', world_id: _initWorldId, style_lens: lensId, season, width: '480', height: '270', yaw: String(overrideCamera ? overrideCamera.yaw : 0.0), pitch: String(overrideCamera ? overrideCamera.pitch : -0.15), district_index: String(overrideCamera ? activeDistrictIndex : 0), cx: overrideCamera && overrideCamera.pos ? String(overrideCamera.pos[0]) : '1.8', cy: overrideCamera && overrideCamera.pos ? String(overrideCamera.pos[1]) : '5.0', cz: overrideCamera && overrideCamera.pos ? String(overrideCamera.pos[2]) : '12.8' });
     try {
       const r = await fetch(`/v1/cereworld/axongfx/ws_frame?${qs.toString()}`);
       if (r.ok && r.headers.get('content-type') && r.headers.get('content-type').includes('image')) {
@@ -10493,7 +10508,7 @@ window.__cereAxonGfxViewport = (() => {
     disable,
     setLens,
     renderOnce,
-    getState: () => ({ active, threeJsBypassed: active, lensId, season, transportMode, frameCount, lastMeta, lastProfiler, syncedAvatar, lastWebRtcTrack, activeDistrictIndex, activeDistrictName: overrideCamera && overrideCamera.name ? overrideCamera.name : null }),
+    getState: () => ({ active, threeJsBypassed: active, lensId, season, transportMode, frameCount, measuredFps, lastMeta, lastProfiler, syncedAvatar, lastWebRtcTrack, activeDistrictIndex, activeDistrictName: overrideCamera && overrideCamera.name ? overrideCamera.name : null }),
   };
 })();
 

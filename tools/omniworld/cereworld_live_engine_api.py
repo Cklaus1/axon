@@ -508,6 +508,7 @@ class _AxonGfxDaemon:
             stderr=subprocess.DEVNULL,
             text=True,
             bufsize=1,
+            env={**os.environ, "AXON_SKIP_LEGACY_GBUF": "1"},
         )
         return self._proc
 
@@ -539,14 +540,23 @@ class _AxonGfxDaemon:
                 meta = json.loads(line)
                 if not meta.get("ok"):
                     return None
-                albedo = np.frombuffer((self._scratch / "albedo.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)[:, :, :3]
-                normal_p = self._scratch / "normal.raw"
-                if normal_p.is_file() and normal_p.stat().st_size == height * width * 4:
-                    normal = np.frombuffer(normal_p.read_bytes(), dtype=np.uint8).reshape(height, width, 4)
+                packed_p = self._scratch / "packed_gbuf.raw"
+                packed = None
+                if packed_p.is_file() and packed_p.stat().st_size == height * width * 12:
+                    packed = np.fromfile(packed_p, dtype=np.uint8).reshape(height, width, 12)
+                    albedo = packed[:, :, :3]
+                    normal = None
+                    depth_m = None
+                    mat_id = None
                 else:
-                    normal = np.zeros((height, width, 4), dtype=np.uint8)
-                depth_m = np.frombuffer((self._scratch / "depth_motion.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)
-                mat_id = np.frombuffer((self._scratch / "material_id.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)
+                    albedo = np.frombuffer((self._scratch / "albedo.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)[:, :, :3]
+                    normal_p = self._scratch / "normal.raw"
+                    if normal_p.is_file() and normal_p.stat().st_size == height * width * 4:
+                        normal = np.frombuffer(normal_p.read_bytes(), dtype=np.uint8).reshape(height, width, 4)
+                    else:
+                        normal = np.zeros((height, width, 4), dtype=np.uint8)
+                    depth_m = np.frombuffer((self._scratch / "depth_motion.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)
+                    mat_id = np.frombuffer((self._scratch / "material_id.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)
                 return {
                     "albedo_rgb": albedo,
                     "normal_rgba": normal,
@@ -568,6 +578,8 @@ class _AxonGfxDaemon:
                     "pano_skybox_loaded": bool(meta.get("pano_skybox_loaded", False)),
                     "pet_mounted": bool(meta.get("pet_mounted", False)),
                     "districts_populated": int(meta.get("districts_populated") or 1),
+                    "packed_gbuf_12ch": packed,
+                    "gpu_sky_composite": bool(meta.get("gpu_sky_composite", False)),
                 }
             except Exception:
                 try:
@@ -644,9 +656,11 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
             niagara_gpu=daemon_res.get("niagara_gpu"),
             shallow_water=daemon_res.get("shallow_water"),
             jpeg_quality=84,
+            packed_gbuf_12ch=daemon_res.get("packed_gbuf_12ch"),
         )
-        out_img.write_bytes(jpeg_bytes)
-        data_url = "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("ascii")
+        if not out_img.is_file() or bool(body.get("save_preview", False)) or (int(stream_meta.get("frame_seq") or 0) % 15 == 1):
+            out_img.write_bytes(jpeg_bytes)
+        data_url = ("data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("ascii")) if return_data_url else ""
         rel_lock = stream_meta.get("relight_lock") or {}
         resp: dict[str, Any] = {
             "schema": SCHEMA,
@@ -699,6 +713,8 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
                 "pet_mounted": bool(daemon_res.get("pet_mounted", False)),
                 "districts_populated": int(daemon_res.get("districts_populated") or 1),
                 "gpu_bf16_sensory_v5": bool((stream_meta.get("fp8_sensory") or {}).get("gpu_accelerated")),
+                "gpu_sky_composite": bool(daemon_res.get("gpu_sky_composite", False)),
+                "cuda_graph": bool((stream_meta.get("fp8_sensory") or {}).get("cuda_graph", False)),
             },
             "vulkan_ms": round(daemon_res["vulkan_ms"], 2),
             "fp8_sensory": stream_meta.get("fp8_sensory"),
@@ -803,6 +819,7 @@ def handle_axongfx_ws_frame(query: dict[str, Any]) -> tuple[int, str, bytes]:
                 "camera_yaw": float(query.get("yaw", 0.0)),
                 "camera_pitch": float(query.get("pitch", -0.15)),
                 "return_data_url": False,
+                "save_preview": False,
             }
         except (TypeError, ValueError) as exc:
             return 400, "application/json", json.dumps({"ok": False, "error": f"invalid_live_params: {exc}"}).encode("utf-8")
@@ -874,14 +891,19 @@ def handle_axongfx_webrtc_h264_keyframe(query: dict[str, Any]) -> tuple[int, str
             pass
     if jpg.is_file():
         try:
-            proc = subprocess.run(
+            for _cmd in (
+                ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(jpg),
+                 "-vf", "scale=640:360:flags=bilinear,format=yuv420p", "-c:v", "h264_nvenc",
+                 "-preset", "p1", "-tune", "ull", "-profile:v", "baseline", "-gpu", "0",
+                 "-frames:v", "1", "-f", "h264", "pipe:1"],
                 ["ffmpeg", "-hide_banner", "-loglevel", "error", "-i", str(jpg),
                  "-vf", "scale=640:360:flags=bilinear,format=yuv420p", "-c:v", "libx264",
                  "-preset", "ultrafast", "-tune", "zerolatency", "-profile:v", "baseline",
                  "-frames:v", "1", "-f", "h264", "pipe:1"],
-                capture_output=True, timeout=15)
-            if proc.returncode == 0 and proc.stdout and _validate_h264_keyframe(proc.stdout):
-                return 200, "video/H264", proc.stdout
+            ):
+                proc = subprocess.run(_cmd, capture_output=True, timeout=15)
+                if proc.returncode == 0 and proc.stdout and _validate_h264_keyframe(proc.stdout):
+                    return 200, "video/H264", proc.stdout
         except Exception:
             pass
     # Fallback: live sidecar session (safe VA-API probe, libx264 fallback inside).

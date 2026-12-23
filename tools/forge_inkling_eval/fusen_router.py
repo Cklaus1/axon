@@ -11729,13 +11729,15 @@ def make_handler(engine: FusenRouterEngine):
             elif self.path == "/v1/cereworld/axongfx/mjpeg_stream" or self.path.startswith("/v1/cereworld/axongfx/mjpeg_stream?"):
                 try:
                     _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-                    _max_frames = max(1, min(60, int(_qs.get("max_frames", ["10"])[0] or 10)))
+                    _max_frames = max(0, min(3600, int(_qs.get("max_frames", ["120"])[0] or 120))) if str(_qs.get("max_frames", ["120"])[0] or "120").strip() != "0" else 0
+                    _max_frames = 3600 if _max_frames == 0 else _max_frames
                     _q = {k: v[0] for k, v in _qs.items()}
                     _q["live"] = "1"
                     _ensure_omniworld_path()
                     from cereworld_live_engine_api import handle_axongfx_ws_frame  # type: ignore[import-not-found]
                     self.send_response(200)
                     self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                    self.send_header("Cache-Control", "no-store, no-cache")
                     self.end_headers()
                     for _i in range(_max_frames):
                         _code, _ctype, _blob = handle_axongfx_ws_frame(dict(_q))
