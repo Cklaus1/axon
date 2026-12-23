@@ -887,6 +887,12 @@ FUSEN_MODELS = [
         "mode": "local",
     },
     {
+        "id": "cereworld-35b",
+        "display_name": "CereWorld 35B (Unified CerePack-v3_2)",
+        "description": "Canonical CereWorld 35B-A3B dual-GPU local intelligence (NVFP4 + L39 Bridge v2 + MTP)",
+        "mode": "local",
+    },
+    {
         "id": "cereworld-max",
         "display_name": "CereWorld Max (Deep Architecture)",
         "description": "CereWorld Max deep architecture lane on CereOmniMoE",
@@ -896,6 +902,12 @@ FUSEN_MODELS = [
         "id": "claude-cereworld",
         "display_name": "CereWorld (Claude Picker)",
         "description": "Claude Code picker alias for CereWorld",
+        "mode": "local",
+    },
+    {
+        "id": "claude-cereworld-35b",
+        "display_name": "CereWorld 35B (Claude Picker)",
+        "description": "Claude Code picker alias for canonical CereWorld 35B",
         "mode": "local",
     },
     {
@@ -945,6 +957,9 @@ FUSEN_MODELS = [
     {"id": "fusen-muse", "display_name": "Fusen Muse (Local)", "description": "Fusen routing to local $0 Muse Glimmer 1.5 30B NVFP4 specialist", "mode": "muse"},
     {"id": "claude-fusen-muse", "display_name": "Claude Fusen Muse (Local)", "description": "Claude Fusen routing to local $0 Muse Glimmer 1.5 30B NVFP4 specialist", "mode": "muse"},
 ]
+
+# Public-facing alias for the model catalog.
+FUSEN_PUBLIC_MODELS = FUSEN_MODELS
 
 _FUSEN_MODE_RE = re.compile(r"^(?:claude-)?fusen(?:-(fast|max|local|decision|plan))?$", re.IGNORECASE)
 _GEMINI_MODEL_RE = re.compile(r"^(?:claude-)?gemini(?:-(?:2\.5-)?(pro|flash))?$", re.IGNORECASE)
@@ -1921,7 +1936,7 @@ def _parse_fusen_mode_py(model_id: str) -> str:
     
     clean_id = (model_id or "").strip().lower()
     # CereWorld / CereOmniMoE family explicit resolution
-    if clean_id in ("cereworld", "claude-cereworld", "cereworld-local", "claude-fusen-cereworld"):
+    if clean_id in ("cereworld", "claude-cereworld", "cereworld-local", "claude-fusen-cereworld", "cereworld-35b", "claude-cereworld-35b"):
         return "local"
     if clean_id == "cereworld-fast":
         return "fast"
@@ -1980,7 +1995,7 @@ try:
 
             def _parse_fusen_mode_accel(model_id: str) -> str:
                 clean_id = (model_id or "").strip().lower()
-                if clean_id in ("cereworld", "claude-cereworld", "cereworld-local", "claude-fusen-cereworld"):
+                if clean_id in ("cereworld", "claude-cereworld", "cereworld-local", "claude-fusen-cereworld", "cereworld-35b", "claude-cereworld-35b"):
                     return "local"
                 if clean_id == "cereworld-fast":
                     return "fast"
@@ -4091,8 +4106,9 @@ def resolve_gpu0_target_model(requested_model: str) -> str:
     """
     adapter = os.environ.get("FUSEN_GPU0_CEREWORLD_ADAPTER", "").strip()
     _CEREWORLD_ALIASES = frozenset({
-        "cereworld", "cereworld-fast", "cereworld-max",
+        "cereworld", "cereworld-fast", "cereworld-max", "cereworld-35b",
         "cereworld-local", "claude-cereworld", "claude-fusen-cereworld",
+        "claude-cereworld-35b",
         "fusen", "fusen-fast", "fusen-max", "fusen-local",
         "claude-fusen", "claude-fusen-fast", "claude-fusen-max", "claude-fusen-local",
     })
@@ -6170,29 +6186,19 @@ class FusenRouterEngine:
                 pass
             return ""
 
-        repl_res = run_repl_tir_loop(
-            prompt,
-            repl_init_hint,
-            _repl_gen,
-            max_turns=3,
-            is_aime=_is_aime,
-            timeout_s=12.0 if is_competition else 8.0,
-            prm_scorer=score_math_tir_stdout,
-        )
-        if not repl_res.get("ok") or not str(repl_res.get("stdout") or "").strip():
-            return "skipped", raw
-        py_code = str(repl_res.get("code") or "")
-        stdout = str(repl_res.get("stdout") or "").strip()
-        repl_turns = int(repl_res.get("turns_used") or 1)
-        prm: dict[str, Any] = {
-            "ok": True,
-            "prm_verified": bool(repl_res.get("prm_verified")),
-            "answer": str(repl_res.get("answer") or ""),
-            "prm_score": 1.0 if repl_res.get("prm_verified") else 0.7,
-        }
-        # Dual-Script Cross-Family Math Auditor (Wave-5B)
-        if is_competition and prm.get("ok") and getattr(self, "qwen_tee_url", ""):
-            try:
+        # Concurrent Dual-GPU Script A/B cross-check: kick off the Script B
+        # secondary verification HTTP request in the background while Script A
+        # (the REPL TIR loop) runs on GPU 0, then harvest it below. Exceptions
+        # or timeouts in the background future never fail Script A.
+        _sec_text: str = ""
+        _sec_fut = None
+        _sec_ex = None
+        _concurrent_sec = bool(is_competition and getattr(self, "qwen_tee_url", ""))
+        if _concurrent_sec:
+            _init_elapsed = max(0.0, time.perf_counter() - request_t0) if request_t0 is not None else 0.0
+            _sec_http_timeout = max(10.0, min(55.0, _py_total_budget_s - _init_elapsed - 10.0))
+
+            def _sec_req(timeout_val: float = _sec_http_timeout) -> str:
                 sec_url, sec_model, sec_hdrs = self._secondary_chat_target(target_model, up_hdrs)
                 sec_body = sanitize_qwen4_payload(
                     {
@@ -6207,79 +6213,121 @@ class FusenRouterEngine:
                     api_shape="openai",
                 )
                 s_c, _s_ct, s_raw = self._forward_http(
-                    f"{sec_url}{endpoint_suffix}", sec_body, {}, sec_hdrs, timeout_s=55.0
+                    f"{sec_url}{endpoint_suffix}", sec_body, {}, sec_hdrs, timeout_s=timeout_val
                 )
-                sec_text = ""
                 if s_c == 200 and s_raw:
                     s_obj = json.loads(s_raw.decode("utf-8"))
                     s_choices = s_obj.get("choices") or []
                     _sm = (s_choices[0].get("message") or {}) if s_choices else {}
-                    sec_text = str(_sm.get("content") or _sm.get("reasoning_content") or "")
-                sec_py = extract_python_block(sec_text)
-                if sec_py:
-                    sec_sb = run_sandboxed_python(sec_py, timeout_s=12.0)
-                    if sec_sb.get("ok") and str(sec_sb.get("stdout") or "").strip():
-                        sec_stdout = str(sec_sb.get("stdout") or "").strip()
-                        sec_prm = score_math_tir_stdout(sec_stdout, is_aime=_is_aime)
-                        if sec_prm.get("ok"):
-                            if sec_prm.get("answer") and sec_prm.get("answer") == prm.get("answer"):
-                                prm["prm_verified"] = True
-                            elif sec_prm.get("answer") or prm.get("answer"):
-                                # Scripts disagree — run thinking-enabled auditor
-                                aud_prompt = (
-                                    f"Problem:\n{prompt[:2500]}\n\n"
-                                    f"Script A output:\n```python\n{py_code[:2200]}\n```\n\n"
-                                    f"Script A result:\n{stdout[:300]}\n\n"
-                                    f"Script B output:\n```python\n{sec_py[:2200]}\n```\n\n"
-                                    f"Script B result:\n{sec_stdout[:300]}\n\n"
-                                    "The two scripts disagree. Identify the exact mathematical, sign, or counting flaw "
-                                    "in the wrong script and output ONE clean, self-asserted Python verification script "
-                                    "(use assert + print(\"CHECK_PASSED\") + final answer) in a ```python ... ``` block."
-                                )
-                                aud_body = sanitize_qwen4_payload(
-                                    {
-                                        "model": target_model,
-                                        "messages": [{"role": "user", "content": aud_prompt}],
-                                        "max_tokens": 6144,
-                                        "stream": False,
-                                        "temperature": 0.0,
-                                        "thinking_budget": 2560,
-                                        "separate_reasoning": False,
-                                        "chat_template_kwargs": {"enable_thinking": True},
-                                    },
-                                    target_model=target_model,
-                                    api_shape="openai",
-                                )
-                                a_c, _a_ct, a_raw = self._forward_http(
-                                    f"{self.gpu0_url}{endpoint_suffix}", aud_body, {}, up_hdrs, timeout_s=75.0
-                                )
-                                aud_text = ""
-                                if a_c == 200 and a_raw:
-                                    a_obj = json.loads(a_raw.decode("utf-8"))
-                                    a_choices = a_obj.get("choices") or []
-                                    _am = (a_choices[0].get("message") or {}) if a_choices else {}
-                                    aud_text = str(_am.get("content") or _am.get("reasoning_content") or "")
-                                aud_py = extract_python_block(aud_text)
-                                if aud_py:
-                                    aud_sb = run_sandboxed_python(aud_py, timeout_s=12.0)
-                                    if aud_sb.get("ok") and str(aud_sb.get("stdout") or "").strip():
-                                        aud_stdout = str(aud_sb.get("stdout") or "").strip()
-                                        aud_prm = score_math_tir_stdout(aud_stdout, is_aime=_is_aime)
-                                        if aud_prm.get("ok"):
-                                            _orig_a = str(prm.get("answer") or "")
-                                            _aa = str(aud_prm.get("answer") or "")
-                                            _sa = str(sec_prm.get("answer") or "")
-                                            # Only let the auditor overwrite the primary verdict when
-                                            # it independently passes PRM, agrees with a sanctioned
-                                            # script, or the primary was unverified to begin with.
-                                            if bool(aud_prm.get("prm_verified")) or (_aa and _aa in (_orig_a, _sa)) or not bool(prm.get("prm_verified")):
-                                                py_code = aud_py
-                                                stdout = aud_stdout
-                                                prm = aud_prm
-                                            if (_aa and _aa in (_orig_a, _sa)) or aud_prm.get("prm_verified"):
-                                                prm["prm_verified"] = True
-            except Exception:
-                pass
+                    return str(_sm.get("content") or _sm.get("reasoning_content") or "")
+                return ""
+
+            _sec_ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+            _sec_fut = _sec_ex.submit(_sec_req)
+
+        try:
+            repl_res = run_repl_tir_loop(
+                prompt,
+                repl_init_hint,
+                _repl_gen,
+                max_turns=3,
+                is_aime=_is_aime,
+                timeout_s=12.0 if is_competition else 8.0,
+                prm_scorer=score_math_tir_stdout,
+            )
+            if not repl_res.get("ok") or not str(repl_res.get("stdout") or "").strip():
+                return "skipped", raw
+            py_code = str(repl_res.get("code") or "")
+            stdout = str(repl_res.get("stdout") or "").strip()
+            repl_turns = int(repl_res.get("turns_used") or 1)
+            prm: dict[str, Any] = {
+                "ok": True,
+                "prm_verified": bool(repl_res.get("prm_verified")),
+                "answer": str(repl_res.get("answer") or ""),
+                "prm_score": 1.0 if repl_res.get("prm_verified") else 0.7,
+            }
+            # Dual-Script Cross-Family Math Auditor (Wave-5B)
+            if is_competition and prm.get("ok") and getattr(self, "qwen_tee_url", ""):
+                if _sec_fut is not None:
+                    _elapsed_now = max(0.0, time.perf_counter() - request_t0) if request_t0 is not None else 0.0
+                    _wait_budget = max(1.0, min(55.0, _py_total_budget_s - _elapsed_now - 10.0))
+                    try:
+                        _sec_text = _sec_fut.result(timeout=_wait_budget)
+                    except Exception:
+                        _sec_text = ""
+                try:
+                    sec_text = _sec_text
+                    sec_py = extract_python_block(sec_text)
+                    if sec_py:
+                        sec_sb = run_sandboxed_python(sec_py, timeout_s=12.0)
+                        if sec_sb.get("ok") and str(sec_sb.get("stdout") or "").strip():
+                            sec_stdout = str(sec_sb.get("stdout") or "").strip()
+                            sec_prm = score_math_tir_stdout(sec_stdout, is_aime=_is_aime)
+                            if sec_prm.get("ok"):
+                                if sec_prm.get("answer") and sec_prm.get("answer") == prm.get("answer"):
+                                    prm["prm_verified"] = True
+                                elif sec_prm.get("answer") or prm.get("answer"):
+                                    # Scripts disagree — run thinking-enabled auditor
+                                    aud_prompt = (
+                                        f"Problem:\n{prompt[:2500]}\n\n"
+                                        f"Script A output:\n```python\n{py_code[:2200]}\n```\n\n"
+                                        f"Script A result:\n{stdout[:300]}\n\n"
+                                        f"Script B output:\n```python\n{sec_py[:2200]}\n```\n\n"
+                                        f"Script B result:\n{sec_stdout[:300]}\n\n"
+                                        "The two scripts disagree. Identify the exact mathematical, sign, or counting flaw "
+                                        "in the wrong script and output ONE clean, self-asserted Python verification script "
+                                        "(use assert + print(\"CHECK_PASSED\") + final answer) in a ```python ... ``` block."
+                                    )
+                                    aud_body = sanitize_qwen4_payload(
+                                        {
+                                            "model": target_model,
+                                            "messages": [{"role": "user", "content": aud_prompt}],
+                                            "max_tokens": 6144,
+                                            "stream": False,
+                                            "temperature": 0.0,
+                                            "thinking_budget": 2560,
+                                            "separate_reasoning": False,
+                                            "chat_template_kwargs": {"enable_thinking": True},
+                                        },
+                                        target_model=target_model,
+                                        api_shape="openai",
+                                    )
+                                    a_c, _a_ct, a_raw = self._forward_http(
+                                        f"{self.gpu0_url}{endpoint_suffix}", aud_body, {}, up_hdrs, timeout_s=75.0
+                                    )
+                                    aud_text = ""
+                                    if a_c == 200 and a_raw:
+                                        a_obj = json.loads(a_raw.decode("utf-8"))
+                                        a_choices = a_obj.get("choices") or []
+                                        _am = (a_choices[0].get("message") or {}) if a_choices else {}
+                                        aud_text = str(_am.get("content") or _am.get("reasoning_content") or "")
+                                    aud_py = extract_python_block(aud_text)
+                                    if aud_py:
+                                        aud_sb = run_sandboxed_python(aud_py, timeout_s=12.0)
+                                        if aud_sb.get("ok") and str(aud_sb.get("stdout") or "").strip():
+                                            aud_stdout = str(aud_sb.get("stdout") or "").strip()
+                                            aud_prm = score_math_tir_stdout(aud_stdout, is_aime=_is_aime)
+                                            if aud_prm.get("ok"):
+                                                _orig_a = str(prm.get("answer") or "")
+                                                _aa = str(aud_prm.get("answer") or "")
+                                                _sa = str(sec_prm.get("answer") or "")
+                                                # Only let the auditor overwrite the primary verdict when
+                                                # it independently passes PRM, agrees with a sanctioned
+                                                # script, or the primary was unverified to begin with.
+                                                if bool(aud_prm.get("prm_verified")) or (_aa and _aa in (_orig_a, _sa)) or not bool(prm.get("prm_verified")):
+                                                    py_code = aud_py
+                                                    stdout = aud_stdout
+                                                    prm = aud_prm
+                                                if (_aa and _aa in (_orig_a, _sa)) or aud_prm.get("prm_verified"):
+                                                    prm["prm_verified"] = True
+                except Exception:
+                    pass
+        finally:
+            if _sec_ex is not None:
+                try:
+                    _sec_ex.shutdown(wait=False)
+                except Exception:
+                    pass
         if not prm.get("ok"):
             return "skipped", raw
         with self._lock:
