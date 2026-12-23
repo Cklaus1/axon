@@ -1027,14 +1027,23 @@ def build_cli_train_script(
     grad_accum: int = 8,
     checkpoint_minutes: int = 15,
     run_name: str = "cereworld-35b-v3_3-colab-grpo",
-    bundle_remote_path: str = "/content/cereworld_colab_grpo_bundle.tar.gz",
-    export_remote_tar: str = "/content/cereworld-35b-v3_3-colab-grpo.tar.gz",
+    bundle_remote_path: str | None = None,
+    export_remote_tar: str | None = None,
+    init_adapter: str | None = None,
+    lr_sft: float = 1.5e-5,
+    lr_grpo_dpo: float = 8.0e-6,
+    anchor_mix_ratio: float = 0.25,
 ) -> str:
     """Emit a self-contained Python training script executed via `colab exec` on a G4 RTX PRO 6000."""
+    if bundle_remote_path is None:
+        bundle_remote_path = "/content/cereworld_colab_grpo_bundle.tar.gz"
+    if export_remote_tar is None:
+        export_remote_tar = f"/content/{run_name}.tar.gz"
     script = f'''#!/usr/bin/env python3
-"""Remote Colab G4 (RTX PRO 6000 96 GB Blackwell) CereWorld-35B Wave 1 Trainer."""
+"""Remote Colab G4/H100 (96 GB) CereWorld-35B Wave 2 Trainer (BF16, cosine LR, resumable)."""
 import hashlib
 import json
+import math
 import os
 import random
 import re
@@ -1058,9 +1067,10 @@ CONFIG = {{
     "grpo_dpo_steps": {int(grpo_dpo_steps)},
     "grad_accum": {int(grad_accum)},
     "checkpoint_minutes": {int(checkpoint_minutes)},
-    "anchor_mix_ratio": 0.15,
-    "lr_sft": 3.5e-5,
-    "lr_grpo_dpo": 1.5e-5,
+    "anchor_mix_ratio": float({float(anchor_mix_ratio)}),
+    "lr_sft": float({float(lr_sft)}),
+    "lr_grpo_dpo": float({float(lr_grpo_dpo)}),
+    "init_adapter": {init_adapter!r},
     "run_name": {run_name!r},
 }}
 FULL_ATTN_LAYERS = {FULL_ATTN_LAYERS!r}
@@ -1086,9 +1096,10 @@ pkgs = [
     "peft>=0.15.0",
     "accelerate>=1.5.0",
     "safetensors>=0.5.0",
-    "bitsandbytes>=0.45.0",
     "huggingface_hub>=0.29.0",
+    "hf_transfer>=0.1.6",
 ]
+os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-U", *pkgs], check=True)
 
 if not BUNDLE_TAR.is_file():
@@ -1109,7 +1120,7 @@ print(
 import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
-from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, BitsAndBytesConfig
+from transformers import AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer
 from peft import LoraConfig, get_peft_model
 
 print("=== [3/6] Loading Full-40-Layer Qwen3.5-35B-A3B + 320-Key cered-ABI LoRA ===", flush=True)
@@ -1117,27 +1128,21 @@ tokenizer = AutoTokenizer.from_pretrained(CONFIG["base_model"], trust_remote_cod
 if tokenizer.pad_token_id is None:
     tokenizer.pad_token = tokenizer.eos_token
 
-bnb_cfg = BitsAndBytesConfig(
-    load_in_4bit=True,
-    bnb_4bit_quant_type="nf4",
-    bnb_4bit_use_double_quant=True,
-    bnb_4bit_compute_dtype=torch.bfloat16,
-)
 try:
     base_model = AutoModelForImageTextToText.from_pretrained(
         CONFIG["base_model"],
-        quantization_config=bnb_cfg,
         torch_dtype=torch.bfloat16,
-        device_map="auto",
+        device_map={{"": 0}},
+        attn_implementation="sdpa",
         trust_remote_code=True,
     )
 except Exception as exc:
     print(f"AutoModelForImageTextToText fallback -> AutoModelForCausalLM ({{exc}})", flush=True)
     base_model = AutoModelForCausalLM.from_pretrained(
         CONFIG["base_model"],
-        quantization_config=bnb_cfg,
         torch_dtype=torch.bfloat16,
-        device_map="auto",
+        device_map={{"": 0}},
+        attn_implementation="sdpa",
         trust_remote_code=True,
     )
 base_model.config.use_cache = False
@@ -1168,6 +1173,46 @@ for pname, param in model.named_parameters():
         kept += 1
 print(f"Active cered-ABI LoRA tensors: {{kept}} (target=320)", flush=True)
 
+def normalize_lora_key(name: str) -> str:
+    clean = name.replace(".default.", ".")
+    if ".language_model.layers." not in clean and ".model.layers." in clean:
+        clean = clean.replace(".model.layers.", ".model.language_model.layers.", 1)
+    return clean
+
+def load_lora_weights(mdl, safetensors_path: Path) -> int:
+    src = load_file(str(safetensors_path))
+    active = {{name: param for name, param in mdl.named_parameters() if param.requires_grad and "lora_" in name}}
+    loaded = 0
+    with torch.no_grad():
+        for name, param in active.items():
+            clean = normalize_lora_key(name)
+            t = src.get(clean)
+            if t is None:
+                t = src.get(name)
+            if t is not None:
+                param.copy_(t.to(dtype=param.dtype, device=param.device))
+                loaded += 1
+    assert loaded == len(active), f"LoRA load mismatch from {{safetensors_path}}: loaded {{loaded}} of {{len(active)}}"
+    return loaded
+
+resumed = False
+if (CKPT_DIR / "checkpoint_state.json").is_file() and (CKPT_DIR / "adapter_model.safetensors").is_file():
+    loaded_n = load_lora_weights(model, CKPT_DIR / "adapter_model.safetensors")
+    state = json.loads((CKPT_DIR / "checkpoint_state.json").read_text(encoding="utf-8"))
+    resumed = True
+    print(f"Resumed {{loaded_n}} tensors from checkpoint: stage={{state.get('stage')}} sft_step={{state.get('sft_step', 0)}} grpo_step={{state.get('grpo_step', 0)}}", flush=True)
+elif CONFIG.get("init_adapter"):
+    init_p = Path(CONFIG["init_adapter"])
+    init_st = init_p if init_p.is_file() else (init_p / "adapter_model.safetensors")
+    if init_st.is_file():
+        loaded_n = load_lora_weights(model, init_st)
+        print(f"Warm-started {{loaded_n}} LoRA tensors from {{init_st}}", flush=True)
+    else:
+        raise FileNotFoundError(f"INIT_ADAPTER not found at {{init_st}}")
+
+if not resumed:
+    state = {{"stage": "sft", "sft_step": 0, "grpo_step": 0}}
+
 def load_rows(p: Path):
     return [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
 
@@ -1175,9 +1220,7 @@ def save_ckpt(mdl, meta, out_dir: Path):
     lora_tensors = {{}}
     for name, param in mdl.named_parameters():
         if param.requires_grad and "lora_" in name:
-            clean = name.replace(".default.", ".")
-            if ".language_model.layers." not in clean and ".model.layers." in clean:
-                clean = clean.replace(".model.layers.", ".model.language_model.layers.", 1)
+            clean = normalize_lora_key(name)
             lora_tensors[clean] = param.detach().to(dtype=torch.bfloat16, device="cpu").contiguous()
     save_file(lora_tensors, str(out_dir / "adapter_model.safetensors"))
     adapter_cfg = {{
@@ -1195,6 +1238,16 @@ def save_ckpt(mdl, meta, out_dir: Path):
     (out_dir / "checkpoint_state.json").write_text(json.dumps(meta, indent=2) + "\\n", encoding="utf-8")
     return len(lora_tensors)
 
+def make_cosine_sched(opt, total_steps: int, warmup_frac: float = 0.05, min_factor: float = 0.1):
+    def lr_lambda(step):
+        warmup = max(1, int(total_steps * warmup_frac))
+        if step < warmup:
+            return (step + 1) / warmup
+        prog = (step - warmup) / max(1, total_steps - warmup)
+        cos = 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+        return max(min_factor, cos)
+    return torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
+
 def format_chat(prompt_text: str, response_text: str | None = None) -> str:
     if response_text is None:
         return f"<|im_start|>user\\n{{prompt_text}}<|im_end|>\\n<|im_start|>assistant\\n"
@@ -1206,33 +1259,51 @@ def format_chat(prompt_text: str, response_text: str | None = None) -> str:
 sft_rows = load_rows(DATA_DIR / "sft.jsonl")
 dpo_rows = load_rows(DATA_DIR / "dpo.jsonl")
 anchor_rows = load_rows(DATA_DIR / "anchor.jsonl")
-state = {{"stage": "sft", "sft_step": 0, "grpo_step": 0}}
 sync_s = CONFIG["checkpoint_minutes"] * 60.0
 
-print(f"=== [4/6] Stage 1: Long-Context SFT + 15% Anchor Replay ({{CONFIG['sft_steps']}} steps) ===", flush=True)
+print(f"=== [4/6] Stage 1: Long-Context SFT + {{CONFIG['anchor_mix_ratio']:.2f}} Anchor Replay ({{CONFIG['sft_steps']}} steps) ===", flush=True)
 rng = random.Random(20261223)
 opt_sft = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=CONFIG["lr_sft"], weight_decay=0.01)
+sft_opt_total = max(1, math.ceil(CONFIG["sft_steps"] / max(1, CONFIG["grad_accum"])))
+sched_sft = make_cosine_sched(opt_sft, sft_opt_total)
+sft_start = CONFIG["sft_steps"] + 1 if (resumed and state.get("stage") == "grpo_dpo") else (int(state.get("sft_step", 0)) + 1 if (resumed and state.get("stage") == "sft") else 1)
+for _ in range((sft_start - 1) // max(1, CONFIG["grad_accum"])):
+    sched_sft.step()
 model.train()
 opt_sft.zero_grad(set_to_none=True)
 t0 = time.monotonic()
 last_sync = t0
 loss_sum = 0.0
-for step in range(1, CONFIG["sft_steps"] + 1):
+sft_completed = 0
+accum_sft = 0
+for step in range(sft_start, CONFIG["sft_steps"] + 1):
     use_anchor = bool(anchor_rows) and (rng.random() < CONFIG["anchor_mix_ratio"])
     row = rng.choice(anchor_rows if use_anchor else sft_rows)
-    text = format_chat(row["prompt"], row["response"])
-    enc = tokenizer(text, truncation=True, max_length=CONFIG["max_seq_len"], return_tensors="pt").to(model.device)
-    out = model(**enc, labels=enc["input_ids"])
-    (out.loss / CONFIG["grad_accum"]).backward()
-    loss_sum += float(out.loss.detach().cpu())
-    if step % CONFIG["grad_accum"] == 0 or step == CONFIG["sft_steps"]:
+    p_ids = tokenizer(format_chat(row["prompt"], None), add_special_tokens=False, truncation=True, max_length=CONFIG["max_seq_len"]).input_ids
+    rem = CONFIG["max_seq_len"] - len(p_ids)
+    c_ids = tokenizer(row["response"] + "<|im_end|>", add_special_tokens=False, truncation=True, max_length=rem).input_ids if rem > 0 else []
+    if c_ids:
+        ids = (p_ids + c_ids)[: CONFIG["max_seq_len"]]
+        n_p = min(len(p_ids), len(ids))
+        labels = [-100] * n_p + ids[n_p:]
+        enc = {{"input_ids": torch.tensor([ids], dtype=torch.long, device=model.device),
+                "attention_mask": torch.ones([1, len(ids)], dtype=torch.long, device=model.device),
+                "labels": torch.tensor([labels], dtype=torch.long, device=model.device)}}
+        out = model(**enc)
+        (out.loss / CONFIG["grad_accum"]).backward()
+        loss_sum += float(out.loss.detach().cpu())
+        sft_completed += 1
+        accum_sft += 1
+    if accum_sft > 0 and (step % CONFIG["grad_accum"] == 0 or step == CONFIG["sft_steps"]):
         torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
         opt_sft.step()
+        sched_sft.step()
         opt_sft.zero_grad(set_to_none=True)
+        accum_sft = 0
     now = time.monotonic()
     if step % 50 == 0 or step == CONFIG["sft_steps"] or (now - last_sync) >= sync_s:
-        state.update({{"stage": "sft", "sft_step": step, "avg_sft_loss": round(loss_sum / step, 5)}})
-        print(f"[SFT] step={{step}}/{{CONFIG['sft_steps']}} avg_loss={{state['avg_sft_loss']}} elapsed={{now - t0:.0f}}s", flush=True)
+        state.update({{"stage": "sft", "sft_step": step, "avg_sft_loss": round(loss_sum / max(1, sft_completed), 5)}})
+        print(f"[SFT] step={{step}}/{{CONFIG['sft_steps']}} avg_loss={{state['avg_sft_loss']}} lr={{sched_sft.get_last_lr()[0]:.2e}} elapsed={{now - t0:.0f}}s", flush=True)
         if (now - last_sync) >= sync_s or step == CONFIG["sft_steps"]:
             save_ckpt(model, state, CKPT_DIR)
             last_sync = now
@@ -1250,6 +1321,11 @@ def seq_logprob(mdl, prompt_text: str, completion_text: str, max_len: int):
     return logp.gather(-1, target.unsqueeze(-1)).squeeze(-1).mean()
 
 opt_rl = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=CONFIG["lr_grpo_dpo"], weight_decay=0.01)
+rl_opt_total = max(1, math.ceil(CONFIG["grpo_dpo_steps"] / max(1, CONFIG["grad_accum"])))
+sched_rl = make_cosine_sched(opt_rl, rl_opt_total)
+rl_start = int(state.get("grpo_step", 0)) + 1 if (resumed and state.get("stage") == "grpo_dpo") else 1
+for _ in range((rl_start - 1) // max(1, CONFIG["grad_accum"])):
+    sched_rl.step()
 opt_rl.zero_grad(set_to_none=True)
 kl_beta = float(CONFIG["kl_beta"])
 eps_low = float(CONFIG["dapo_eps_low"])
@@ -1257,7 +1333,8 @@ eps_high = float(CONFIG["dapo_eps_high"])
 t1 = time.monotonic()
 last_sync = t1
 rl_loss_sum = 0.0
-for step in range(1, CONFIG["grpo_dpo_steps"] + 1):
+rl_completed = 0
+for step in range(rl_start, CONFIG["grpo_dpo_steps"] + 1):
     row = rng.choice(dpo_rows)
     prompt = format_chat(row["prompt"], None)
     with torch.no_grad(), model.disable_adapter():
@@ -1272,14 +1349,16 @@ for step in range(1, CONFIG["grpo_dpo_steps"] + 1):
     total = dpo_loss + kl_pen
     (total / CONFIG["grad_accum"]).backward()
     rl_loss_sum += float(total.detach().cpu())
+    rl_completed += 1
     if step % CONFIG["grad_accum"] == 0 or step == CONFIG["grpo_dpo_steps"]:
         torch.nn.utils.clip_grad_norm_([p for p in model.parameters() if p.requires_grad], 1.0)
         opt_rl.step()
+        sched_rl.step()
         opt_rl.zero_grad(set_to_none=True)
     now = time.monotonic()
     if step % 50 == 0 or step == CONFIG["grpo_dpo_steps"] or (now - last_sync) >= sync_s:
-        state.update({{"stage": "grpo_dpo", "grpo_step": step, "avg_rl_loss": round(rl_loss_sum / step, 5)}})
-        print(f"[GRPO/DPO] step={{step}}/{{CONFIG['grpo_dpo_steps']}} avg_loss={{state['avg_rl_loss']}} elapsed={{now - t1:.0f}}s", flush=True)
+        state.update({{"stage": "grpo_dpo", "grpo_step": step, "avg_rl_loss": round(rl_loss_sum / max(1, rl_completed), 5)}})
+        print(f"[GRPO/DPO] step={{step}}/{{CONFIG['grpo_dpo_steps']}} avg_loss={{state['avg_rl_loss']}} lr={{sched_rl.get_last_lr()[0]:.2e}} elapsed={{now - t1:.0f}}s", flush=True)
         if (now - last_sync) >= sync_s or step == CONFIG["grpo_dpo_steps"]:
             save_ckpt(model, state, CKPT_DIR)
             last_sync = now
@@ -1333,6 +1412,12 @@ def cmd_write_train_script(args: argparse.Namespace) -> int:
         grad_accum=args.grad_accum,
         checkpoint_minutes=args.checkpoint_minutes,
         run_name=args.run_name,
+        bundle_remote_path=getattr(args, "bundle_remote_path", None),
+        export_remote_tar=getattr(args, "export_remote_tar", None),
+        init_adapter=getattr(args, "init_adapter", None),
+        lr_sft=getattr(args, "lr_sft", 1.5e-5),
+        lr_grpo_dpo=getattr(args, "lr_grpo_dpo", 8.0e-6),
+        anchor_mix_ratio=getattr(args, "anchor_mix_ratio", 0.25),
     )
     out_path.write_text(script, encoding="utf-8")
     print(json.dumps({"ok": True, "schema": SCHEMA, "out_script": str(out_path), "sha256": sha256_file(out_path)}, indent=2))
@@ -1529,6 +1614,12 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--grad-accum", type=int, default=8)
     ps.add_argument("--checkpoint-minutes", type=int, default=15)
     ps.add_argument("--run-name", default="cereworld-35b-v3_3-colab-grpo")
+    ps.add_argument("--init-adapter", default=None, help="Optional local path to a pretrained LoRA adapter dir for warm-start")
+    ps.add_argument("--lr-sft", type=float, default=1.5e-5)
+    ps.add_argument("--lr-grpo-dpo", type=float, default=8.0e-6)
+    ps.add_argument("--anchor-mix-ratio", type=float, default=0.25)
+    ps.add_argument("--bundle-remote-path", default=None, help="Override bundle tarball path on the remote host")
+    ps.add_argument("--export-remote-tar", default=None, help="Override exported tarball path on the remote host")
 
     pi = sub.add_parser("import-verify", help="Verify downloaded Colab LoRA against 320-key cered ABI")
     pi.add_argument("--artifact", required=True, help="Adapter directory or .tar.gz archive")

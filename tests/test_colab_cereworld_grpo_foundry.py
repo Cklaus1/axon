@@ -156,6 +156,12 @@ class TestColabCereworldGrpoFoundry(unittest.TestCase):
                         grad_accum=8,
                         checkpoint_minutes=15,
                         run_name="cereworld-35b-v3_3-colab-grpo",
+                        init_adapter=None,
+                        lr_sft=1.5e-5,
+                        lr_grpo_dpo=8.0e-6,
+                        anchor_mix_ratio=0.25,
+                        bundle_remote_path=None,
+                        export_remote_tar=None,
                     )
                 )
             self.assertEqual(rc, 0)
@@ -164,6 +170,46 @@ class TestColabCereworldGrpoFoundry(unittest.TestCase):
             self.assertIn("Qwen/Qwen3.5-35B-A3B", src)
             self.assertIn("AutoModelForImageTextToText", src)
             self.assertIn("EXPORT_READY", src)
+            self.assertNotIn("BitsAndBytesConfig", src)
+
+    def test_write_train_script_wave2_flags_bf16_masking_cosine_warmstart(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            out_py = Path(td) / "train_g4.py"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = foundry.cmd_write_train_script(
+                    argparse.Namespace(
+                        out_script=str(out_py),
+                        base_model="Qwen/Qwen3.5-35B-A3B",
+                        lora_rank=32,
+                        max_seq_len=4096,
+                        kl_beta=0.05,
+                        sft_steps=600,
+                        grpo_dpo_steps=400,
+                        grad_accum=8,
+                        checkpoint_minutes=15,
+                        run_name="wave2",
+                        init_adapter="/content/ad",
+                        lr_sft=2e-5,
+                        lr_grpo_dpo=1e-5,
+                        anchor_mix_ratio=0.3,
+                        bundle_remote_path=None,
+                        export_remote_tar=None,
+                    )
+                )
+            self.assertEqual(rc, 0)
+            src = out_py.read_text(encoding="utf-8")
+            ast.parse(src)
+            self.assertNotIn("BitsAndBytesConfig", src)
+            self.assertIn("torch.bfloat16", src)
+            self.assertIn("attn_implementation=\"sdpa\"", src)
+            self.assertIn("HF_HUB_ENABLE_HF_TRANSFER", src)
+            self.assertIn("labels = [-100] * n_p + ids[n_p:]", src)
+            self.assertIn("make_cosine_sched", src)
+            self.assertIn("normalize_lora_key", src)
+            self.assertIn("load_lora_weights", src)
+            self.assertIn("resumed", src)
+            self.assertIn("INIT_ADAPTER", src)
 
     def test_import_verify_pass_tarball_and_install(self) -> None:
         with tempfile.TemporaryDirectory() as td:
