@@ -20,7 +20,9 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
+import threading
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -80,6 +82,77 @@ FROZEN_BASELINES = (
     "trainbench_baseline.json",
     "trainbench_track_b_baseline.json",
 )
+
+
+_FORMAL_PROVER_CHAMPION_CACHE: dict[str, Any] | None = None
+_FORMAL_PROVER_CHAMPION_LOCK = threading.Lock()
+
+
+def _get_formal_prover_champion() -> dict[str, Any]:
+    """Thread-safe cached fail-soft loader for the promoted Stage-4 ArchEvolve `formal_prover_champion`
+    operator. Returns {'available': bool, 'slot': 'formal_prover_champion', 'module': nn.Module | None};
+    never raises if torch or the checkpoint is missing."""
+    global _FORMAL_PROVER_CHAMPION_CACHE
+    if _FORMAL_PROVER_CHAMPION_CACHE is not None:
+        return _FORMAL_PROVER_CHAMPION_CACHE
+    with _FORMAL_PROVER_CHAMPION_LOCK:
+        if _FORMAL_PROVER_CHAMPION_CACHE is not None:
+            return _FORMAL_PROVER_CHAMPION_CACHE
+        result: dict[str, Any] = {"available": False, "slot": "formal_prover_champion", "module": None}
+        try:
+            eval_dir = Path(__file__).resolve().parent.parent / "forge_inkling_eval"
+            if str(eval_dir) not in sys.path:
+                sys.path.insert(0, str(eval_dir))
+            from archevolve_stage4_promoter import load_stage4_champion_operator  # type: ignore
+            loaded = load_stage4_champion_operator("formal_prover_champion", d_model=64, n_heads=4, device="cpu")
+            result["available"] = bool(loaded.get("available"))
+            result["module"] = loaded.get("module")
+        except Exception:
+            result["available"] = False
+            result["module"] = None
+        _FORMAL_PROVER_CHAMPION_CACHE = result
+        return result
+
+
+def rank_cut_lemmas_with_prover_champion(goal: str, active_hyps: list[str], lemmas: list[str]) -> list[str]:
+    """Rerank proposed cut lemmas by the formal_prover_champion module's cosine affinity to the goal.
+    Fail-soft: returns the list unchanged if the champion is unavailable or evaluation errors."""
+    if len(lemmas) <= 1:
+        return list(lemmas)
+    champ = _get_formal_prover_champion()
+    if not champ.get("available") or champ.get("module") is None:
+        return list(lemmas)
+    try:
+        import torch
+
+        d_model = 64
+
+        def _token_vec(s: str) -> list[float]:
+            vec = [0.0] * d_model
+            toks = re.findall(r"[A-Za-z_][A-Za-z0-9_]*|[0-9]+", s)
+            h = int(hashlib.md5(s.encode("utf-8")).hexdigest()[:8], 16)
+            for t in toks:
+                vec[(h + sum(ord(c) for c in t)) % d_model] += 1.0
+            return vec
+
+        goal_txt = str(goal)
+        goal_syms = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", goal_txt))
+        goal_vec = torch.tensor([_token_vec(goal_txt)], dtype=torch.float32)
+        with torch.inference_mode():
+            goal_out = champ["module"](goal_vec)
+        scored: list[tuple[float, int, str]] = []
+        for i, lem in enumerate(lemmas):
+            lem_txt = str(lem)
+            lem_vec = torch.tensor([_token_vec(lem_txt)], dtype=torch.float32)
+            with torch.inference_mode():
+                lem_out = champ["module"](lem_vec)
+            cos = float(torch.nn.functional.cosine_similarity(goal_out, lem_out).item())
+            overlap = len(goal_syms & set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", lem_txt)))
+            scored.append((cos + 0.001 * overlap, i, lem_txt))
+        scored.sort(key=lambda t: (-t[0], t[1]))
+        return [s[2] for s in scored]
+    except Exception:
+        return list(lemmas)
 
 
 def _guard_not_frozen(path: Path) -> None:
@@ -475,6 +548,10 @@ def _solve_one_neural_item(
                 )
             if backend != "none_available":
                 backend_used = backend
+            if len(lemmas) > 1:
+                lemmas = rank_cut_lemmas_with_prover_champion(
+                    str(item.get("goal", "")), list(active_hyps), list(lemmas)
+                )
             if not lemmas:
                 trace_rows.append(
                     {
