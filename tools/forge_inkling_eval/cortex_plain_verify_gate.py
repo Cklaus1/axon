@@ -98,12 +98,18 @@ def _parse_diff_by_file(diff_text: str) -> dict[str, dict[str, Any]]:
     """Parse unified diff into per-file removed/added lines and test-block context."""
     files: dict[str, dict[str, Any]] = {}
     cur_path = ""
+    prev_minus_path = ""
     in_test_fn = False
     pending_rs_test = False
     for raw in diff_text.splitlines():
         if raw.startswith("--- "):
             in_test_fn = False
             pending_rs_test = False
+            _minus = _normalize_diff_path(raw[4:])
+            if _minus and _minus != "/dev/null":
+                prev_minus_path = _minus[2:] if _minus.startswith("a/") else _minus
+            else:
+                prev_minus_path = ""
             continue
         if raw.startswith("+++ "):
             in_test_fn = False
@@ -114,7 +120,12 @@ def _parse_diff_by_file(diff_text: str) -> dict[str, dict[str, Any]]:
             else:
                 m2 = _DIFF_PLUS_RAW_RE.match(raw)
                 cand = _normalize_diff_path(m2.group(1)) if m2 else ""
-                cur_path = "" if cand == "/dev/null" else cand
+                if cand == "/dev/null":
+                    # Whole-file deletion: attribute to the --- path so
+                    # immutable-test / frozen checks cannot be bypassed.
+                    cur_path = prev_minus_path
+                else:
+                    cur_path = cand
             if cur_path and cur_path not in files:
                 files[cur_path] = {
                     "added": [],
@@ -422,6 +433,16 @@ class _SelfTest(unittest.TestCase):
         r3 = check_diff_plain_verify(diff_f)
         self.assertFalse(r3["ok"])
         self.assertTrue(any(f["id"] == "frozen-or-forbidden-path" for f in r3["findings"]))
+
+    def test_whole_file_deletion_blocked(self) -> None:
+        diff_test = "--- a/tests/test_x.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-    assert x == 1\n"
+        r1 = check_diff_plain_verify(diff_test, immutable_tests=True)
+        self.assertFalse(r1["ok"])
+        self.assertTrue(any(f["id"] == "immutable-test-violation" for f in r1["findings"]), r1)
+        diff_lock = "--- a/Cargo.lock\n+++ /dev/null\n@@ -1 +0,0 @@\n-version = 3\n"
+        r2 = check_diff_plain_verify(diff_lock)
+        self.assertFalse(r2["ok"])
+        self.assertTrue(any(f["id"] == "frozen-or-forbidden-path" for f in r2["findings"]), r2)
 
     def test_real_cortex_policy_adapter_allow_refuse_and_stale_snapshot(self) -> None:
         self.assertTrue(

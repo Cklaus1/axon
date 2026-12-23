@@ -443,6 +443,7 @@ def main(argv: list[str] | None = None) -> int:
             "--task",
             build_dispatch_task(top) + " NEVER pass GCC-only flags like -finline-limit or emit -emit-llvm into native .o archive files.",
         ]
+        cmd.append("--immutable-tests")
         for tf in top["target_files"]:
             cmd.extend(["--file", tf])
         proc = subprocess.run(cmd, check=False)

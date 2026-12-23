@@ -78,6 +78,10 @@ def default_micode_dispatch(
     verify_cmd: str,
     repo_root: Path,
 ) -> dict[str, Any]:
+    try:
+        rel_target = target_file.resolve().relative_to(repo_root.resolve()).as_posix()
+    except Exception:
+        rel_target = target_file.as_posix()
     cmd = [
         sys.executable,
         str(MICODE_RUNNER),
@@ -95,6 +99,9 @@ def default_micode_dispatch(
         "--timeout-s",
         "300",
         "--dual-review",
+        "--allowed-prefix",
+        rel_target,
+        "--immutable-tests",
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=330, check=False)
     try:

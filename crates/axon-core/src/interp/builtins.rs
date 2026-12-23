@@ -7132,6 +7132,9 @@ fn std_normal_sample(rng: &dyn Fn() -> Result<u64, Flow>) -> Result<f64, Flow> {
 /// Gamma(k) sample via Marsaglia-Tsang "squeeze" method.
 /// Works for any k > 0 (uses k < 1 reduction: Gamma(k) = Gamma(k+1) * U^(1/k)).
 fn gamma_sample(k: f64, rng: &dyn Fn() -> Result<u64, Flow>) -> Result<f64, Flow> {
+    if !k.is_finite() || k <= 0.0 {
+        return Err(Flow::Panic(format!("gamma_sample: shape k must be > 0 and finite (got {k})").into()));
+    }
     if k < 1.0 {
         let u = ((rng()? >> 11) as f64 / 9_007_199_254_740_992.0).max(1e-300);
         return Ok(gamma_sample(k + 1.0, rng)? * u.powf(1.0 / k));

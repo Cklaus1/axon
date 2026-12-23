@@ -1152,15 +1152,21 @@ def run_dual_review(
             static_report["blocking_count"] = blk
             static_report["ok"] = blk == 0
     except Exception as _e:
+        _fail_closed = bool(immutable_tests or allowed_prefixes)
         plain_verify_gate = {
             "schema": "axon.cortex.plain_verify_gate/1",
-            "ok": True,
-            "blocking_count": 0,
-            "findings": [],
+            "ok": not _fail_closed,
+            "blocking_count": 1 if _fail_closed else 0,
+            "findings": ([{"id": "plain-verify-gate-error", "severity": "blocking", "detail": f"plain-verify gate raised: {_e}"}] if _fail_closed else []),
             "touched_files": [],
             "policy_backend": "fallback_error",
             "error": str(_e),
         }
+        if _fail_closed:
+            static_report["findings"] = (list(static_report.get("findings") or []) + plain_verify_gate["findings"])[:20]
+            blk = sum(1 for f in static_report["findings"] if f.get("severity") == "blocking")
+            static_report["blocking_count"] = blk
+            static_report["ok"] = blk == 0
     # Wave 26C: fast (<=3s) optional Layer-0 formal gate; graceful fallback.
     try:
         _omni = Path(__file__).resolve().parent.parent / "omniworld"
