@@ -5,11 +5,11 @@ use axon_proof_db::{
     DEFAULT_AMDB_PATH,
 };
 use axon_proof_engine::{
-    audit_r1cs_json_circuit, certify_metal_kernel_suite, falsify_conjecture, parse_pred,
-    run_bv_fp_batch_json, run_frontier_hunter_suite, run_frontier_math_bench,
-    run_frontier_rsi_cycle_with_difficulty, grade_impact_tier, run_ecosystem_cert_suite,
-    score_interestingness, statement_sha256, CliffPrmRecord, Conjecture, DiscoveryRecord,
-    FalsifyBudget, ProofSession, SearchVerdict, VarDomain,
+    audit_r1cs_json_circuit, certify_metal_kernel_suite, check_tla_json_spec, falsify_conjecture,
+    parse_pred, run_axon_tla_suite, run_bv_fp_batch_json, run_frontier_hunter_suite,
+    run_frontier_math_bench, run_frontier_rsi_cycle_with_difficulty, grade_impact_tier,
+    run_ecosystem_cert_suite, score_interestingness, statement_sha256, CliffPrmRecord, Conjecture,
+    DiscoveryRecord, FalsifyBudget, ProofSession, SearchVerdict, VarDomain,
 };
 use serde::Deserialize;
 use std::path::PathBuf;
@@ -403,6 +403,29 @@ fn main() {
                 Err(e) => {
                     eprintln!("verify-bv-fp error: {e}");
                     std::process::exit(1);
+                }
+            }
+        }
+        "tla" => {
+            if args.len() < 2 || args[1] == "--suite" {
+                let rep = run_axon_tla_suite();
+                println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                if !rep.all_proved || rep.wrong_acc != 0 {
+                    std::process::exit(1);
+                }
+            } else {
+                let text = std::fs::read_to_string(&args[1]).expect("read Axon-TLA spec JSON");
+                match check_tla_json_spec(&text) {
+                    Ok(rep) => {
+                        println!("{}", serde_json::to_string_pretty(&rep).unwrap());
+                        if rep.status != "PROVED" {
+                            std::process::exit(1);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("tla error: {e}");
+                        std::process::exit(1);
+                    }
                 }
             }
         }

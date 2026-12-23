@@ -1,6 +1,7 @@
 //! `axon-proof-engine` — Phases 2–4 Frontier Math Discovery & Verification Engine (`AXON-PROOF-AI-0.2`).
 
 pub mod ast_math;
+pub mod axon_tla;
 pub mod crypto_verifier;
 pub mod domains;
 pub mod ecosystem_verifier;
@@ -19,6 +20,11 @@ pub mod tactics;
 
 pub use ast_math::{
     lower_complex_conjecture, parse_expr, parse_pred, Conjecture, MathExpr, MathPred, VarDomain,
+};
+pub use axon_tla::{
+    build_axon_tla_protocol_specs, check_tla_json_spec, check_tla_spec, run_axon_tla_suite,
+    AxonTlaSuiteReceipt, TlaAction, TlaCheckResult, TlaExpr, TlaNamedPred, TlaPred, TlaSpec,
+    TlaTraceStep, TlaVar,
 };
 pub use domains::{
     build_5domain_conjectures, grade_impact_tier, grade_impact_tier_with_artifact,
@@ -52,11 +58,12 @@ pub use frontier_hunter::{
 pub use oracle_analysis::{eval_interval, prove_interval_inequality, AnalysisProofResult, Interval};
 pub use oracle_bv_fp::{
     audit_bounded_forall_obligation, audit_bv_obligation, audit_fp_accum_obligation,
-    audit_fp_obligation, audit_tensor_stride_obligation, eval_bv_expr, eval_bv_pred,
-    parse_exact_rat, run_bv_fp_batch_json, BoundedForallAuditResult, BoundedForallObligation,
-    BvAuditResult, BvExpr, BvFpBatchInput, BvFpBatchReceipt, BvObligation, BvPred,
-    FpAccumAuditResult, FpAccumKind, FpAccumObligation, FpAuditResult, FpExpr, FpFormat, FpGoal,
-    FpObligation, FpVarBox, TensorStrideAuditResult, TensorStrideObligation,
+    audit_fp_obligation, audit_tensor_stride_obligation, audit_translation_val_obligation,
+    eval_bv_expr, eval_bv_pred, parse_exact_rat, run_bv_fp_batch_json, BoundedForallAuditResult,
+    BoundedForallObligation, BvAuditResult, BvExpr, BvFpBatchInput, BvFpBatchReceipt,
+    BvObligation, BvPred, FpAccumAuditResult, FpAccumKind, FpAccumObligation, FpAuditResult,
+    FpExpr, FpFormat, FpGoal, FpObligation, FpVarBox, TensorStrideAuditResult,
+    TensorStrideObligation, TranslationValAuditResult, TranslationValObligation,
 };
 pub use oracle_cas::{
     bezout_witness, lll_probe_knapsack_weakness, lll_reduce_exact, prove_poly_ideal,
@@ -1652,7 +1659,7 @@ mod tests {
             rep.total_checks,
             rep.by_subsystem
         );
-        assert_eq!(rep.total_checks, 28);
+        assert_eq!(rep.total_checks, 35);
         assert_eq!(rep.subsystems_covered, 10);
         let expected_subsystems = [
             "loopgate",
@@ -2028,6 +2035,7 @@ mod tests {
             tensor_strides: vec![],
             fp_accum: vec![],
             bounded_forall: vec![],
+            translation_val: vec![],
         })
         .unwrap();
         let batch_rep = run_bv_fp_batch_json(&batch_json).unwrap();
@@ -2145,5 +2153,119 @@ mod tests {
         assert_eq!(r_bf_bad.status, "FALSIFIED");
         assert_eq!(r_bf_bad.failing_index, Some(8));
         assert!(r_bf_bad.eval_verified);
+    }
+
+    #[test]
+    fn wave26_axon_tla_protocols_and_alive2_translation_validation() {
+        // 1. Built-in Axon-TLA production protocol suite (4/4 PROVED exhaustively, WrongAcc == 0)
+        let suite = run_axon_tla_suite();
+        assert_eq!(suite.wrong_acc, 0);
+        assert_eq!(suite.total_specs, 4);
+        assert!(suite.all_proved, "expected 4/4 TLA protocols proved: {suite:?}");
+
+        // 2. Adversarial TLA safety bug: buggy A/B updater erases ACTIVE slot -> brick trace caught!
+        let buggy_ab = TlaSpec {
+            name: "buggy_ab_brick".into(),
+            subsystem: "axon_os".into(),
+            source_file: "test.rs".into(),
+            vars: vec![
+                TlaVar { name: "a".into(), lo: 0, hi: 1 },
+                TlaVar { name: "b".into(), lo: 0, hi: 1 },
+            ],
+            init: TlaPred::And {
+                items: vec![
+                    TlaPred::Eq { a: TlaExpr::Var { name: "a".into() }, b: TlaExpr::Const { value: 1 } },
+                    TlaPred::Eq { a: TlaExpr::Var { name: "b".into() }, b: TlaExpr::Const { value: 0 } },
+                ],
+            },
+            actions: vec![TlaAction {
+                name: "erase_active_slot_a".into(),
+                guard: TlaPred::Eq { a: TlaExpr::Var { name: "a".into() }, b: TlaExpr::Const { value: 1 } },
+                updates: vec![("a".into(), TlaExpr::Const { value: 0 })],
+            }],
+            invariants: vec![TlaNamedPred {
+                name: "not_bricked".into(),
+                pred: TlaPred::Or {
+                    items: vec![
+                        TlaPred::Eq { a: TlaExpr::Var { name: "a".into() }, b: TlaExpr::Const { value: 1 } },
+                        TlaPred::Eq { a: TlaExpr::Var { name: "b".into() }, b: TlaExpr::Const { value: 1 } },
+                    ],
+                },
+            }],
+            liveness_goals: vec![],
+            check_deadlock: true,
+            max_states: 1000,
+        };
+        let r_brick = check_tla_spec(&buggy_ab);
+        assert_eq!(r_brick.status, "FALSIFIED");
+        assert!(r_brick.eval_verified);
+        assert_eq!(r_brick.violated_property.as_deref(), Some("safety:not_bricked"));
+        assert_eq!(r_brick.counterexample_trace.as_ref().unwrap().len(), 2);
+
+        // 3. Adversarial TLA deadlock check
+        let dead_spec = TlaSpec {
+            name: "deadlock_test".into(),
+            subsystem: "loopgate".into(),
+            source_file: "test.rs".into(),
+            vars: vec![TlaVar { name: "s".into(), lo: 0, hi: 1 }],
+            init: TlaPred::Eq { a: TlaExpr::Var { name: "s".into() }, b: TlaExpr::Const { value: 0 } },
+            actions: vec![TlaAction {
+                name: "go_stuck".into(),
+                guard: TlaPred::Eq { a: TlaExpr::Var { name: "s".into() }, b: TlaExpr::Const { value: 0 } },
+                updates: vec![("s".into(), TlaExpr::Const { value: 1 })],
+            }],
+            invariants: vec![],
+            liveness_goals: vec![],
+            check_deadlock: true,
+            max_states: 100,
+        };
+        let r_dead = check_tla_spec(&dead_spec);
+        assert_eq!(r_dead.status, "FALSIFIED");
+        assert_eq!(r_dead.violated_property.as_deref(), Some("deadlock_freedom"));
+        assert!(r_dead.eval_verified);
+
+        // 4. Alive2 O3d PROVED (`x ^ x == 0` 32-bit C1 LRAT)
+        let tv_ok = TranslationValObligation {
+            name: "xor_self_zero_bv32".into(),
+            subsystem: "axon_lang".into(),
+            source_file: "test.rs".into(),
+            source_line: 1,
+            width: 32,
+            vars: vec!["x".into()],
+            preconditions: vec![],
+            src_ir: BvExpr::Xor {
+                a: Box::new(BvExpr::Var { name: "x".into() }),
+                b: Box::new(BvExpr::Var { name: "x".into() }),
+            },
+            tgt_ir: BvExpr::Const { value: 0 },
+            max_nodes: 50_000,
+        };
+        let r_tv = audit_translation_val_obligation(&tv_ok);
+        assert_eq!(r_tv.status, "PROVED");
+        assert!(r_tv.c1_lrat_verified);
+
+        // 5. Alive2 O3d MISCOMPILE caught: buggy strength reduction `x * 6` rewritten as `x << 2`!
+        let tv_bad = TranslationValObligation {
+            name: "buggy_mul6_as_shl2".into(),
+            subsystem: "axon_lang".into(),
+            source_file: "test.rs".into(),
+            source_line: 2,
+            width: 8,
+            vars: vec!["x".into()],
+            preconditions: vec![],
+            src_ir: BvExpr::Mul {
+                a: Box::new(BvExpr::Var { name: "x".into() }),
+                b: Box::new(BvExpr::Const { value: 6 }),
+            },
+            tgt_ir: BvExpr::Shl {
+                a: Box::new(BvExpr::Var { name: "x".into() }),
+                shift: 2,
+            },
+            max_nodes: 50_000,
+        };
+        let r_tv_bad = audit_translation_val_obligation(&tv_bad);
+        assert_eq!(r_tv_bad.status, "FALSIFIED");
+        assert!(r_tv_bad.eval_verified);
+        assert_ne!(r_tv_bad.src_val, r_tv_bad.tgt_val);
     }
 }

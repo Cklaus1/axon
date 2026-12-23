@@ -11,12 +11,14 @@
 //! zero false proofs (`wrong_acc == 0`).
 
 use crate::ast_math::{parse_pred, Conjecture, VarDomain};
+use crate::axon_tla::run_axon_tla_suite;
 use crate::domains::{grade_impact_tier_with_artifact, statement_sha256, DiscoveryRecord};
 use crate::oracle_bv_fp::{
     audit_bounded_forall_obligation, audit_bv_obligation, audit_fp_accum_obligation,
-    audit_fp_obligation, audit_tensor_stride_obligation, BoundedForallObligation, BvExpr,
-    BvObligation, BvPred, FpAccumKind, FpAccumObligation, FpExpr, FpFormat, FpGoal, FpObligation,
-    FpVarBox, TensorStrideObligation,
+    audit_fp_obligation, audit_tensor_stride_obligation, audit_translation_val_obligation,
+    BoundedForallObligation, BvExpr, BvObligation, BvPred, FpAccumKind, FpAccumObligation,
+    FpExpr, FpFormat, FpGoal, FpObligation, FpVarBox, TensorStrideObligation,
+    TranslationValObligation,
 };
 use crate::oracle_falsify::FalsifyBudget;
 use crate::oracle_sat::{solve_cnf_certified, SatOutcome};
@@ -1282,6 +1284,175 @@ pub fn run_ecosystem_cert_suite(db: &MathDb) -> EcosystemCertReceipt {
                 "crates/axon-loopgate-tee/src/tap.rs",
                 "LoopGate ring-buffer forall step in 0..=15: ((head + step) & 15) < 16 [O3b C1 LRAT]".into(),
                 &format!("Layer-0 C1 LRAT (O3b BoundedForall, {} steps)", res.total_lrat_steps),
+                res.cert_digest.unwrap_or_else(|| statement_sha256(&ob.name)),
+                None,
+                None,
+                0,
+            );
+        }
+    }
+
+    // =========================================================================
+    // WAVE F: AXON-TLA (O3c) TEMPORAL PROTOCOLS & ALIVE2 (O3d) IR EQUIVALENCE
+    // =========================================================================
+
+    // F1-F4. Native Axon-TLA Exhaustive Protocol Suite (ab_boot, loopgate, meta_exec, gpu0_queue)
+    let tla_suite = run_axon_tla_suite();
+    for tr in tla_suite.results {
+        total_checks += 1;
+        if tr.status == "PROVED" && tr.exhaustive {
+            total_certified += 1;
+            push_cert_record(
+                &mut items,
+                &mut discoveries,
+                &mut by_subsystem,
+                &mut by_wave,
+                &tr.name,
+                "wave_f",
+                &tr.subsystem,
+                &tr.source_file,
+                format!(
+                    "Axon-TLA exhaustive model check: {} ({} states, {} transitions, deadlock_free={}) [O3c TLA]",
+                    tr.name, tr.states_explored, tr.transitions_checked, tr.deadlock_free
+                ),
+                "Layer-0 O3c: Axon-TLA Exhaustive Model Check",
+                tr.cert_digest.unwrap_or_else(|| statement_sha256(&tr.name)),
+                None,
+                None,
+                0,
+            );
+        }
+    }
+
+    // F5. Alive2 O3d: Axon Metal Strength Reduction `x * 8 == x << 3` (16-bit C1 LRAT)
+    total_checks += 1;
+    {
+        let x = BvExpr::Var { name: "x".into() };
+        let ob = TranslationValObligation {
+            name: "axon_metal.alive2.mul8_eq_shl3_bv16".into(),
+            subsystem: "axon_lang".into(),
+            source_file: "crates/axon-metal/src/lower.rs".into(),
+            source_line: 1,
+            width: 16,
+            vars: vec!["x".into()],
+            preconditions: vec![],
+            src_ir: BvExpr::Mul {
+                a: Box::new(x.clone()),
+                b: Box::new(BvExpr::Const { value: 8 }),
+            },
+            tgt_ir: BvExpr::Shl { a: Box::new(x), shift: 3 },
+            max_nodes: 100_000,
+        };
+        let res = audit_translation_val_obligation(&ob);
+        if res.status == "PROVED" && res.c1_lrat_verified {
+            total_certified += 1;
+            push_cert_record(
+                &mut items,
+                &mut discoveries,
+                &mut by_subsystem,
+                &mut by_wave,
+                &ob.name,
+                "wave_f",
+                "axon_lang",
+                "crates/axon-metal/src/lower.rs",
+                "Axon Metal Alive2 translation validation: (x * 8) == (x << 3) mod 2^16 [O3d C1 LRAT]".into(),
+                &format!("Layer-0 C1 LRAT (O3d Alive2, {} steps)", res.lrat_steps),
+                res.cert_digest.unwrap_or_else(|| statement_sha256(&ob.name)),
+                None,
+                None,
+                0,
+            );
+        }
+    }
+
+    // F6. Alive2 O3d: Axon Superopt De Morgan Rewrite `!(a | b) == (!a) & (!b)` (32-bit C1 LRAT)
+    total_checks += 1;
+    {
+        let a = BvExpr::Var { name: "a".into() };
+        let b = BvExpr::Var { name: "b".into() };
+        let ob = TranslationValObligation {
+            name: "axon_superopt.alive2.demorgan_nor_eq_and_not_bv32".into(),
+            subsystem: "axon_lang".into(),
+            source_file: "crates/axon-superopt/src/egraph_rewrite.rs".into(),
+            source_line: 1,
+            width: 32,
+            vars: vec!["a".into(), "b".into()],
+            preconditions: vec![],
+            src_ir: BvExpr::Not {
+                a: Box::new(BvExpr::Or {
+                    a: Box::new(a.clone()),
+                    b: Box::new(b.clone()),
+                }),
+            },
+            tgt_ir: BvExpr::And {
+                a: Box::new(BvExpr::Not { a: Box::new(a) }),
+                b: Box::new(BvExpr::Not { a: Box::new(b) }),
+            },
+            max_nodes: 100_000,
+        };
+        let res = audit_translation_val_obligation(&ob);
+        if res.status == "PROVED" && res.c1_lrat_verified {
+            total_certified += 1;
+            push_cert_record(
+                &mut items,
+                &mut discoveries,
+                &mut by_subsystem,
+                &mut by_wave,
+                &ob.name,
+                "wave_f",
+                "axon_lang",
+                "crates/axon-superopt/src/egraph_rewrite.rs",
+                "Axon Superopt Alive2 De Morgan rewrite: !(a | b) == (!a) & (!b) across all 2^64 u32 pairs [O3d C1 LRAT]".into(),
+                &format!("Layer-0 C1 LRAT (O3d Alive2, {} steps)", res.lrat_steps),
+                res.cert_digest.unwrap_or_else(|| statement_sha256(&ob.name)),
+                None,
+                None,
+                0,
+            );
+        }
+    }
+
+    // F7. Alive2 O3d: Axon Metal Alignment Mask Identity `(x & !7) == ((x >> 3) << 3)` (32-bit C1 LRAT)
+    total_checks += 1;
+    {
+        let x = BvExpr::Var { name: "x".into() };
+        let ob = TranslationValObligation {
+            name: "axon_metal.alive2.align_down8_mask_eq_shift_bv32".into(),
+            subsystem: "axon_lang".into(),
+            source_file: "crates/axon-metal/src/lower.rs".into(),
+            source_line: 2058,
+            width: 32,
+            vars: vec!["x".into()],
+            preconditions: vec![],
+            src_ir: BvExpr::And {
+                a: Box::new(x.clone()),
+                b: Box::new(BvExpr::Not {
+                    a: Box::new(BvExpr::Const { value: 7 }),
+                }),
+            },
+            tgt_ir: BvExpr::Shl {
+                a: Box::new(BvExpr::Lshr {
+                    a: Box::new(x),
+                    shift: 3,
+                }),
+                shift: 3,
+            },
+            max_nodes: 100_000,
+        };
+        let res = audit_translation_val_obligation(&ob);
+        if res.status == "PROVED" && res.c1_lrat_verified {
+            total_certified += 1;
+            push_cert_record(
+                &mut items,
+                &mut discoveries,
+                &mut by_subsystem,
+                &mut by_wave,
+                &ob.name,
+                "wave_f",
+                "axon_lang",
+                "crates/axon-metal/src/lower.rs",
+                "Axon Metal Alive2 align-down equivalence: (x & !7) == ((x >> 3) << 3) across all 2^32 u32 values [O3d C1 LRAT]".into(),
+                &format!("Layer-0 C1 LRAT (O3d Alive2, {} steps)", res.lrat_steps),
                 res.cert_digest.unwrap_or_else(|| statement_sha256(&ob.name)),
                 None,
                 None,

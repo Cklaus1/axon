@@ -2547,6 +2547,133 @@ pub fn audit_bounded_forall_obligation(ob: &BoundedForallObligation) -> BoundedF
 }
 
 // ============================================================================
+// Part 4: O3d — Alive2-Style Bitvector Translation Validation (IR Equivalence)
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TranslationValObligation {
+    pub name: String,
+    #[serde(default = "default_subsystem")]
+    pub subsystem: String,
+    #[serde(default)]
+    pub source_file: String,
+    #[serde(default)]
+    pub source_line: u32,
+    pub width: u8,
+    pub vars: Vec<String>,
+    #[serde(default)]
+    pub preconditions: Vec<BvPred>,
+    pub src_ir: BvExpr,
+    pub tgt_ir: BvExpr,
+    #[serde(default = "default_bv_max_nodes")]
+    pub max_nodes: usize,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TranslationValAuditResult {
+    pub name: String,
+    pub subsystem: String,
+    pub source_file: String,
+    pub source_line: u32,
+    pub width: u8,
+    pub status: String, // "PROVED" | "FALSIFIED" | "BUDGET_EXCEEDED" | "INVALID"
+    pub c1_lrat_verified: bool,
+    pub lrat_steps: usize,
+    pub cert_digest: Option<String>,
+    pub counterexample: Option<BTreeMap<String, u64>>,
+    pub src_val: Option<u64>,
+    pub tgt_val: Option<u64>,
+    pub eval_verified: bool,
+    pub detail: String,
+}
+
+/// Alive2-style exact bitvector IR-to-IR translation validation (`O3d` -> Layer-0 `C1` LRAT).
+pub fn audit_translation_val_obligation(ob: &TranslationValObligation) -> TranslationValAuditResult {
+    let bv_ob = BvObligation {
+        name: ob.name.clone(),
+        subsystem: ob.subsystem.clone(),
+        source_file: ob.source_file.clone(),
+        source_line: ob.source_line,
+        width: ob.width,
+        vars: ob.vars.clone(),
+        hypotheses: ob.preconditions.clone(),
+        goal: BvPred::Eq {
+            a: ob.src_ir.clone(),
+            b: ob.tgt_ir.clone(),
+        },
+        max_nodes: ob.max_nodes,
+    };
+    let r = audit_bv_obligation(&bv_ob);
+    if r.status == "PROVED" && r.c1_lrat_verified {
+        return TranslationValAuditResult {
+            name: ob.name.clone(),
+            subsystem: ob.subsystem.clone(),
+            source_file: ob.source_file.clone(),
+            source_line: ob.source_line,
+            width: ob.width,
+            status: "PROVED".into(),
+            c1_lrat_verified: true,
+            lrat_steps: r.lrat_steps,
+            cert_digest: r.cert_digest,
+            counterexample: None,
+            src_val: None,
+            tgt_val: None,
+            eval_verified: true,
+            detail: format!(
+                "O3d Alive2 bit-for-bit IR equivalence certified by Layer-0 C1 LRAT ({}-bit, {} steps)",
+                ob.width, r.lrat_steps
+            ),
+        };
+    }
+    if r.status == "FALSIFIED" {
+        if let Some(cex) = r.counterexample.clone() {
+            let sv = eval_bv_expr(&ob.src_ir, ob.width, &cex);
+            let tv = eval_bv_expr(&ob.tgt_ir, ob.width, &cex);
+            let pre_ok = ob
+                .preconditions
+                .iter()
+                .all(|p| eval_bv_pred(p, ob.width, &cex));
+            let eval_ok = pre_ok && sv != tv;
+            return TranslationValAuditResult {
+                name: ob.name.clone(),
+                subsystem: ob.subsystem.clone(),
+                source_file: ob.source_file.clone(),
+                source_line: ob.source_line,
+                width: ob.width,
+                status: if eval_ok { "FALSIFIED".into() } else { "INVALID".into() },
+                c1_lrat_verified: false,
+                lrat_steps: 0,
+                cert_digest: None,
+                counterexample: Some(cex),
+                src_val: Some(sv),
+                tgt_val: Some(tv),
+                eval_verified: eval_ok,
+                detail: format!(
+                    "O3d Alive2 MISCOMPILE caught ({}-bit): src_ir={} != tgt_ir={}",
+                    ob.width, sv, tv
+                ),
+            };
+        }
+    }
+    TranslationValAuditResult {
+        name: ob.name.clone(),
+        subsystem: ob.subsystem.clone(),
+        source_file: ob.source_file.clone(),
+        source_line: ob.source_line,
+        width: ob.width,
+        status: r.status,
+        c1_lrat_verified: false,
+        lrat_steps: 0,
+        cert_digest: None,
+        counterexample: None,
+        src_val: None,
+        tgt_val: None,
+        eval_verified: false,
+        detail: r.detail,
+    }
+}
+
+// ============================================================================
 // Batch JSON API for `axon-proof verify-bv-fp <json_file>`
 // ============================================================================
 
@@ -2562,6 +2689,8 @@ pub struct BvFpBatchInput {
     pub fp_accum: Vec<FpAccumObligation>,
     #[serde(default)]
     pub bounded_forall: Vec<BoundedForallObligation>,
+    #[serde(default)]
+    pub translation_val: Vec<TranslationValObligation>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -2577,6 +2706,7 @@ pub struct BvFpBatchReceipt {
     pub tensor_stride_results: Vec<TensorStrideAuditResult>,
     pub fp_accum_results: Vec<FpAccumAuditResult>,
     pub bounded_forall_results: Vec<BoundedForallAuditResult>,
+    pub translation_val_results: Vec<TranslationValAuditResult>,
 }
 
 pub fn run_bv_fp_batch_json(json_str: &str) -> Result<BvFpBatchReceipt, String> {
@@ -2587,6 +2717,7 @@ pub fn run_bv_fp_batch_json(json_str: &str) -> Result<BvFpBatchReceipt, String> 
     let mut tensor_stride_results = Vec::with_capacity(batch.tensor_strides.len());
     let mut fp_accum_results = Vec::with_capacity(batch.fp_accum.len());
     let mut bounded_forall_results = Vec::with_capacity(batch.bounded_forall.len());
+    let mut translation_val_results = Vec::with_capacity(batch.translation_val.len());
     let mut proved = 0usize;
     let mut falsified = 0usize;
     let mut inconclusive = 0usize;
@@ -2622,6 +2753,11 @@ pub fn run_bv_fp_batch_json(json_str: &str) -> Result<BvFpBatchReceipt, String> 
         tally(&r.status);
         bounded_forall_results.push(r);
     }
+    for ob in &batch.translation_val {
+        let r = audit_translation_val_obligation(ob);
+        tally(&r.status);
+        translation_val_results.push(r);
+    }
 
     Ok(BvFpBatchReceipt {
         schema: "axon.math.bv_fp_audit/1".into(),
@@ -2629,7 +2765,8 @@ pub fn run_bv_fp_batch_json(json_str: &str) -> Result<BvFpBatchReceipt, String> 
             + batch.fp.len()
             + batch.tensor_strides.len()
             + batch.fp_accum.len()
-            + batch.bounded_forall.len(),
+            + batch.bounded_forall.len()
+            + batch.translation_val.len(),
         proved,
         falsified,
         inconclusive,
@@ -2639,5 +2776,6 @@ pub fn run_bv_fp_batch_json(json_str: &str) -> Result<BvFpBatchReceipt, String> 
         tensor_stride_results,
         fp_accum_results,
         bounded_forall_results,
+        translation_val_results,
     })
 }
