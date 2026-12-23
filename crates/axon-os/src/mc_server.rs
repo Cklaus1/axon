@@ -669,6 +669,51 @@ fn handle_http_conn(
             .unwrap_or_default();
             write_http_response(&mut stream, "200 OK", "application/json", &resp)
         }
+        ("GET", "/api/shield/egress") => {
+            let resp = serde_json::to_vec(&serde_json::json!({
+                "ok": true,
+                "mode": "Interactive",
+                "pending_prompts": []
+            }))
+            .unwrap_or_default();
+            write_http_response(&mut stream, "200 OK", "application/json", &resp)
+        }
+        ("GET", "/api/shield/nft-plan") => {
+            let spec = crate::shield_kernel_enforcer::NftPolicySpec {
+                blocked_ips: vec!["203.0.113.55".into()],
+                blocked_cidrs: vec![],
+                protected_ports: vec![22],
+                allow_loopback: true,
+                allow_tailscale_cgnat: true,
+            };
+            match crate::shield_kernel_enforcer::compile_isolated_nft_plan(&spec) {
+                Ok(plan) => {
+                    let resp = serde_json::to_vec(&serde_json::json!({ "ok": true, "plan": plan }))
+                        .unwrap_or_default();
+                    write_http_response(&mut stream, "200 OK", "application/json", &resp)
+                }
+                Err(e) => {
+                    let resp = serde_json::to_vec(&serde_json::json!({ "ok": false, "error": e }))
+                        .unwrap_or_default();
+                    write_http_response(&mut stream, "500 Internal Server Error", "application/json", &resp)
+                }
+            }
+        }
+        ("GET", "/api/shield/evasion") => {
+            let rep = crate::shield_enterprise::run_adversarial_evasion_suite();
+            let resp = serde_json::to_vec(&serde_json::json!({ "ok": true, "report": rep }))
+                .unwrap_or_default();
+            write_http_response(&mut stream, "200 OK", "application/json", &resp)
+        }
+        ("GET", "/api/shield/stix") => {
+            let bundle = crate::shield_enterprise::export_stix21_bundle(
+                "bundle--axon-mc",
+                &["malware-c2.example".into()],
+                &["t13d0202h2_deadbeef0001_000000000001".into()],
+            );
+            let resp = serde_json::to_vec(&bundle).unwrap_or_default();
+            write_http_response(&mut stream, "200 OK", "application/json", &resp)
+        }
         ("POST", "/api/shield/quarantine") => {
             let req_json: serde_json::Value =
                 serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
@@ -837,6 +882,28 @@ mod tests {
         assert!(dpi.starts_with("HTTP/1.1 200 OK"));
         assert!(dpi.contains("builtin_suricata_rules"));
         assert!(dpi.contains("stun_rfc5389"));
+
+        // 7b. Wave S8 Shield endpoints: egress, nft-plan, evasion, stix
+        let eg = http_call(
+            addr,
+            &format!("GET /api/shield/egress HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\n\r\n"),
+        );
+        assert!(eg.starts_with("HTTP/1.1 200 OK") && eg.contains("Interactive"));
+        let nft = http_call(
+            addr,
+            &format!("GET /api/shield/nft-plan HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\n\r\n"),
+        );
+        assert!(nft.starts_with("HTTP/1.1 200 OK") && nft.contains("table inet axon_shield"));
+        let ev = http_call(
+            addr,
+            &format!("GET /api/shield/evasion HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\n\r\n"),
+        );
+        assert!(ev.starts_with("HTTP/1.1 200 OK") && ev.contains("\"all_caught\":true"));
+        let stix = http_call(
+            addr,
+            &format!("GET /api/shield/stix HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\n\r\n"),
+        );
+        assert!(stix.starts_with("HTTP/1.1 200 OK") && stix.contains("\"spec_version\":\"2.1\""));
 
         // 6. GET /api/events -> SSE stream + Origin spoofing rejection test
         assert!(is_allowed_origin("http://127.0.0.1:18420"));
