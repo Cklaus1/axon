@@ -44,6 +44,7 @@ MULTITURN_SOURCES: frozenset[str] = frozenset({
     "adversarial_repo_selfplay_rlvr",
     "adversarial_repo_selfplay_rlvr_rust",
     "adversarial_repo_selfplay_rlvr_cpp",
+    "on_policy_multiturn_rlvr",
 })
 
 HOLDOUT_FORBIDDEN: tuple[str, ...] = (
@@ -142,6 +143,9 @@ def load_wave2_bundle_rows(
     val_rows: int = 24,
     max_neg_rows: int = 128,
     seed: int = 20261223,
+    max_response_chars: int = 0,
+    exclude_task_ids: Sequence[str] | None = None,
+    extra_rlvr_jsonl: Path | str | None = None,
 ) -> dict[str, Any]:
     """Load Holdout-B/Canary-clean Wave 2 SFT, Anchor, and DPO-negative rows."""
     bdir = Path(bundle_dir)
@@ -149,18 +153,40 @@ def load_wave2_bundle_rows(
     anchor_raw = _read_jsonl(bdir / "anchor.jsonl")
     dpo_raw = _read_jsonl(bdir / "dpo.jsonl")
 
+    excluded_ids = {str(x).strip() for x in (exclude_task_ids or ()) if str(x).strip()}
+    skipped_verbose_positive = 0
+    excluded_eval_leakage = 0
+    on_policy_rlvr_count = 0
+
+    def _leaked(task_id: str, prompt: str, src: str) -> bool:
+        if not excluded_ids:
+            return False
+        if task_id in excluded_ids or src in excluded_ids:
+            return True
+        return any(eid in prompt or eid in src for eid in excluded_ids)
+
     rng = random.Random(seed)
     blocked = 0
     positive_pool: list[dict[str, Any]] = []
+    neg_rows: list[dict[str, Any]] = []
 
     for row in sft_raw:
         prompt = str(row.get("prompt") or "").strip()
         resp = str(row.get("response") or "").strip()
         src = str(row.get("source") or "sft")
+        task_id = str(row.get("task_id") or "")
         if not prompt or not resp:
+            continue
+        if _leaked(task_id, prompt, src):
+            excluded_eval_leakage += 1
             continue
         if is_contaminated(prompt, resp, src):
             blocked += 1
+            continue
+        if max_response_chars > 0 and len(resp) > max_response_chars:
+            skipped_verbose_positive += 1
+            # Harvest the verbose response as an extra negative unlikelihood row (conciseness signal)
+            neg_rows.append({"prompt": prompt, "response": resp, "source": f"{src}_verbose_negative"})
             continue
         w = 2.5 if src in MULTITURN_SOURCES else 1.0
         positive_pool.append({"prompt": prompt, "response": resp, "source": src, "weight": w})
@@ -185,6 +211,33 @@ def load_wave2_bundle_rows(
     rng.shuffle(positive_pool)
     rng.shuffle(anchor_clean)
 
+    if extra_rlvr_jsonl:
+        for row in _read_jsonl(Path(extra_rlvr_jsonl)):
+            if not bool(row.get("verified", False)):
+                continue
+            prompt = str(row.get("prompt") or "").strip()
+            chosen = str(row.get("chosen") or "").strip()
+            task_id = str(row.get("task_id") or "")
+            if not prompt or not chosen:
+                continue
+            if _leaked(task_id, prompt, "on_policy_multiturn_rlvr"):
+                excluded_eval_leakage += 1
+                continue
+            if is_contaminated(prompt, chosen):
+                blocked += 1
+                continue
+            if max_response_chars > 0 and len(chosen) > max_response_chars:
+                skipped_verbose_positive += 1
+                continue
+            positive_pool.append({
+                "prompt": prompt,
+                "response": chosen,
+                "source": "on_policy_multiturn_rlvr",
+                "weight": 3.5,
+            })
+            on_policy_rlvr_count += 1
+        rng.shuffle(positive_pool)
+
     val_n = min(max(1, int(val_rows)), max(1, len(positive_pool) // 5)) if len(positive_pool) >= 4 else 0
     val_split = positive_pool[:val_n]
     sft_train = positive_pool[val_n:]
@@ -195,19 +248,40 @@ def load_wave2_bundle_rows(
     train_split = sft_train[:target_sft] + anchor_clean[:target_anchor]
     rng.shuffle(train_split)
 
-    neg_rows: list[dict[str, Any]] = []
     for row in dpo_raw:
         prompt = str(row.get("prompt") or "").strip()
         rej = str(row.get("rejected") or "").strip()
         src = str(row.get("source") or "dpo")
+        task_id = str(row.get("task_id") or "")
         if not prompt or not rej:
+            continue
+        if _leaked(task_id, prompt, src):
+            excluded_eval_leakage += 1
             continue
         if is_contaminated(prompt, rej, src):
             blocked += 1
             continue
         neg_rows.append({"prompt": prompt, "response": rej, "source": src})
+
+    # Prepend verified on-policy failures so real rollouts are prioritized for negative unlikelihood
+    extra_neg: list[dict[str, Any]] = []
+    if extra_rlvr_jsonl:
+        for row in _read_jsonl(Path(extra_rlvr_jsonl)):
+            if not bool(row.get("verified", False)):
+                continue
+            prompt = str(row.get("prompt") or "").strip()
+            rejected = str(row.get("rejected") or "").strip()
+            task_id = str(row.get("task_id") or "")
+            if not prompt or not rejected:
+                continue
+            if _leaked(task_id, prompt, "on_policy_multiturn_rlvr"):
+                continue
+            if is_contaminated(prompt, rejected):
+                continue
+            extra_neg.append({"prompt": prompt, "response": rejected, "source": "on_policy_multiturn_rlvr"})
+    rng.shuffle(extra_neg)
     rng.shuffle(neg_rows)
-    neg_rows = neg_rows[: max(0, int(max_neg_rows))]
+    neg_rows = (extra_neg + neg_rows)[: max(0, int(max_neg_rows))]
 
     mt_count = sum(1 for r in train_split if r["source"] in MULTITURN_SOURCES)
     anc_count = sum(1 for r in train_split if r["source"] == "anchor_replay_buffer")
@@ -222,6 +296,9 @@ def load_wave2_bundle_rows(
             "multiturn_train_count": mt_count,
             "anchor_train_count": anc_count,
             "blocked_holdout_canary": blocked,
+            "skipped_verbose_positive": skipped_verbose_positive,
+            "excluded_eval_leakage": excluded_eval_leakage,
+            "on_policy_rlvr_count": on_policy_rlvr_count,
         },
     }
 
@@ -277,6 +354,9 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
         val_rows=args.val_rows,
         max_neg_rows=args.max_neg_rows,
         seed=args.seed,
+        max_response_chars=args.max_response_chars,
+        exclude_task_ids=[t.strip() for t in str(args.exclude_task_ids).split(",") if t.strip()],
+        extra_rlvr_jsonl=str(args.extra_rlvr_jsonl) or None,
     )
     tok_json = cp_dir / "tokenizer.json"
     train_enc = _encode_chat_rows(tok_json, corpus["train_rows"], max_len=args.max_len)
@@ -511,6 +591,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--alpha", type=float, default=16.0)
     ap.add_argument("--lr", type=float, default=3.5e-5)
     ap.add_argument("--kl-beta", type=float, default=0.10)
+    ap.add_argument("--max-response-chars", type=int, default=0)
+    ap.add_argument("--exclude-task-ids", default="")
+    ap.add_argument("--extra-rlvr-jsonl", default="")
     ap.add_argument("--neg-beta", type=float, default=0.04)
     ap.add_argument("--l2-anchor", type=float, default=1.5e-3)
     ap.add_argument("--seed", type=int, default=20261223)

@@ -80,6 +80,72 @@ class TestCereworldV33Wave2LocalTrainer(unittest.TestCase):
         self.assertEqual(trainer.compute_token_denom(blocks), 5.0)
         self.assertEqual(trainer.compute_token_denom([{"loss_mask": [False, False]}]), 1.0)
 
+    def test_wave3_conciseness_leak_guard_and_on_policy_rlvr(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            bdir = Path(td)
+            (bdir / "sft.jsonl").write_text(
+                "\n".join(
+                    json.dumps(r)
+                    for r in [
+                        {"prompt": "short fix", "response": "def f(): return 1", "source": "micode_local_win"},
+                        {"prompt": "verbose fix", "response": "x" * 300, "source": "micode_local_win"},
+                        {"prompt": "solve git-sandbox-t2-dag-topo-k6 now", "response": "ok", "source": "micode_local_win"},
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (bdir / "anchor.jsonl").write_text(
+                json.dumps({"prompt": "anchor long", "response": "a" * 300}) + "\n",
+                encoding="utf-8",
+            )
+            (bdir / "dpo.jsonl").write_text(
+                "\n".join(
+                    json.dumps(r)
+                    for r in [
+                        {"prompt": "d1", "chosen": "ok", "rejected": "dpo_rej_1", "source": "dpo"},
+                        {"prompt": "d2", "chosen": "ok", "rejected": "dpo_rej_2", "source": "dpo", "task_id": "git-sandbox-t2-dag-topo-k6"},
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            rlvr_p = bdir / "extra_rlvr.jsonl"
+            rlvr_p.write_text(
+                "\n".join(
+                    json.dumps(r)
+                    for r in [
+                        {"prompt": "mt win 1", "chosen": "concise_win", "rejected": "on_policy_fail_1", "task_id": "git-sandbox-t2-other", "verified": True},
+                        {"prompt": "mt leak", "chosen": "bad_leak", "rejected": "bad_leak_rej", "task_id": "git-sandbox-t2-dag-topo-k6", "verified": True},
+                        {"prompt": "mt unverified", "chosen": "skip", "rejected": "skip_rej", "task_id": "git-sandbox-t2-u", "verified": False},
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            out = trainer.load_wave2_bundle_rows(
+                bdir,
+                max_train_rows=10,
+                val_rows=1,
+                max_neg_rows=2,
+                seed=7,
+                max_response_chars=100,
+                exclude_task_ids=["git-sandbox-t2-dag-topo-k6"],
+                extra_rlvr_jsonl=rlvr_p,
+            )
+            self.assertEqual(out["stats"]["skipped_verbose_positive"], 1)
+            self.assertEqual(out["stats"]["excluded_eval_leakage"], 3)
+            self.assertEqual(out["stats"]["on_policy_rlvr_count"], 1)
+            # Anchor is never dropped by max_response_chars
+            self.assertEqual(out["stats"]["anchor_train_count"], 1)
+            # On-policy winner receives 3.5x weight
+            on_pol = [r for r in out["train_rows"] if r["source"] == "on_policy_multiturn_rlvr"]
+            self.assertEqual(len(on_pol), 1)
+            self.assertEqual(on_pol[0]["weight"], 3.5)
+            # On-policy failure is prioritized ahead of DPO/verbose negatives
+            self.assertEqual(out["neg_rows"][0]["response"], "on_policy_fail_1")
+
     def test_self_test_passes(self) -> None:
         self.assertEqual(trainer.run_self_test(), 0)
 
