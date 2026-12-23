@@ -960,6 +960,22 @@ def _run_verify_cmd(verify_cmd: str, cwd: Path, timeout_s: int = 180) -> tuple[b
         return False, f"verify_cmd failed to spawn: {exc}"
 
 
+def _git_head_sha(repo: Path) -> str:
+    try:
+        cp = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if cp.returncode == 0 and cp.stdout.strip():
+            return cp.stdout.strip()
+    except OSError:
+        pass
+    return "unknown-head"
+
+
 def _run_dual_review(
     diff_text: str,
     verify_cmd: str,
@@ -967,6 +983,11 @@ def _run_dual_review(
     reviewer_script: Path = DEFAULT_DUAL_REVIEWER,
     neon_effort: str = "low",
     timeout_s: int = 240,
+    hidden_verify_cmds: Sequence[str] | None = None,
+    allowed_prefixes: Sequence[str] | None = None,
+    immutable_tests: bool = False,
+    grant_snapshot: str | None = None,
+    current_snapshot: str | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     if not diff_text.strip():
         return False, "CHANGES_REQUESTED", {"error": "empty diff"}
@@ -974,18 +995,29 @@ def _run_dual_review(
         tf.write(diff_text)
         diff_path = Path(tf.name)
     try:
+        cmd = [
+            sys.executable,
+            str(reviewer_script),
+            "--diff-file",
+            str(diff_path),
+            "--verify-cmd",
+            verify_cmd,
+            "--neon-effort",
+            neon_effort,
+            "--json",
+        ]
+        if immutable_tests:
+            cmd.append("--immutable-tests")
+        for pref in (allowed_prefixes or []):
+            cmd.extend(["--allowed-prefix", str(pref)])
+        if grant_snapshot:
+            cmd.extend(["--grant-snapshot", str(grant_snapshot)])
+        if current_snapshot:
+            cmd.extend(["--current-snapshot", str(current_snapshot)])
+        for hcmd in (hidden_verify_cmds or []):
+            cmd.extend(["--hidden-verify-cmd", str(hcmd)])
         cp = subprocess.run(
-            [
-                sys.executable,
-                str(reviewer_script),
-                "--diff-file",
-                str(diff_path),
-                "--verify-cmd",
-                verify_cmd,
-                "--neon-effort",
-                neon_effort,
-                "--json",
-            ],
+            cmd,
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -998,10 +1030,12 @@ def _run_dual_review(
         data = json.loads(raw[start:])
         receipt = data.get("receipt") or {}
         verdict = str(receipt.get("final_verdict") or "UNKNOWN").upper()
+        hidden_ok = receipt.get("hidden_verify_ok")
         ok = bool(
             verdict == "APPROVE"
             and receipt.get("static_ok") is True
             and receipt.get("verify_ok") is True
+            and (hidden_ok is None or hidden_ok is True)
         )
         return ok, verdict, data
     except Exception as exc:
@@ -3147,6 +3181,9 @@ def run_micode_first(
     omniworld_live_qa: bool = False,
     omniworld_qa_worlds: list[str] | None = None,
     omniworld_qa_fn: Callable[[str, Path, str, str], tuple[bool, str, dict[str, Any]]] | None = None,
+    hidden_verify_cmds: list[str] | None = None,
+    allowed_prefixes: list[str] | None = None,
+    immutable_tests: bool = False,
 ) -> dict[str, Any]:
     """Run `micode` first (capped attempts + timeout), verify, and log receipt / SFT / pending escalation."""
     if not prompt.strip():
@@ -3220,7 +3257,18 @@ def run_micode_first(
         )
     )
     verifier = verify_fn or (lambda vc, rp: _run_verify_cmd(vc, rp))
-    reviewer = review_fn or (lambda df, vc: _run_dual_review(df, vc))
+    grant_snap = _git_head_sha(repo) if (allowed_prefixes and review_fn is None) else None
+    reviewer = review_fn or (
+        lambda df, vc: _run_dual_review(
+            df,
+            vc,
+            hidden_verify_cmds=hidden_verify_cmds,
+            allowed_prefixes=allowed_prefixes,
+            immutable_tests=immutable_tests,
+            grant_snapshot=grant_snap,
+            current_snapshot=(_git_head_sha(repo) if grant_snap else None),
+        )
+    )
     differ = diff_fn or _git_diff_files
 
     if auto_failfast and task_class == 'greenfield_large':
@@ -6480,6 +6528,12 @@ def main(argv: list[str] | None = None) -> int:
                        help="Run live Chrome CereWorld Visual/PBR/Squint/Head-Fidelity/LoRA-v4 QA Gate before Dual Review")
     p_run.add_argument("--omniworld-qa-worlds", nargs="*", default=None,
                        help="World IDs to audit when --omniworld-live-qa is enabled")
+    p_run.add_argument("--hidden-verify-cmd", action="append", default=[],
+                       help="CX-01: hidden verification command run only in Dual Review (never shown to micode)")
+    p_run.add_argument("--allowed-prefix", action="append", default=[],
+                       help="CX-03 Policy B: allowed write prefix enforced in Dual Review (repeatable)")
+    p_run.add_argument("--immutable-tests", action="store_true",
+                       help="CX-01: refuse diffs modifying test files in Dual Review")
 
     p_rec = sub.add_parser("record-escalation", help="Record verified + approved Neon fix -> DPO + SFT + receipt")
     p_rec.add_argument("--escalation-id", default=None)
@@ -6529,6 +6583,9 @@ def main(argv: list[str] | None = None) -> int:
             disable_auto_parallel_search=args.no_auto_parallel_search,
             omniworld_live_qa=args.omniworld_live_qa,
             omniworld_qa_worlds=args.omniworld_qa_worlds,
+            hidden_verify_cmds=args.hidden_verify_cmd if args.hidden_verify_cmd else None,
+            allowed_prefixes=args.allowed_prefix if args.allowed_prefix else None,
+            immutable_tests=bool(args.immutable_tests),
         )
         print(json.dumps(out, indent=2))
         return 0 if out["local_resolved"] else 2

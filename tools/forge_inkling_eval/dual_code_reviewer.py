@@ -1126,10 +1126,41 @@ def run_dual_review(
     smallmodel_veto_threshold: float = 0.70,
     calibration_report_path: Path | None = None,
     allow_smallmodel_fastpath: bool | None = None,
+    immutable_tests: bool = False,
+    allowed_prefixes: list[str] | None = None,
+    grant_snapshot: str | None = None,
+    current_snapshot: str | None = None,
+    hidden_verify_cmds: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run static pre-checks + parallel Local Fusen & Neon reviews, log agreement & harvest disagreements."""
     t0 = time.perf_counter()
     static_report = run_static_diff_checks(diff_text)
+    # Wave 28: Cortex CX-01 plain-verify anti-gaming + CX-03 Policy-B write-scope gate
+    try:
+        import cortex_plain_verify_gate as _pv_gate  # type: ignore
+        plain_verify_gate = _pv_gate.check_diff_plain_verify(
+            diff_text,
+            immutable_tests=immutable_tests,
+            allowed_prefixes=allowed_prefixes,
+            grant_snapshot=grant_snapshot,
+            current_snapshot=current_snapshot,
+        )
+        if not plain_verify_gate.get("ok"):
+            pv_findings = list(plain_verify_gate.get("findings") or [])
+            static_report["findings"] = (list(static_report.get("findings") or []) + pv_findings)[:20]
+            blk = sum(1 for f in static_report["findings"] if f.get("severity") == "blocking")
+            static_report["blocking_count"] = blk
+            static_report["ok"] = blk == 0
+    except Exception as _e:
+        plain_verify_gate = {
+            "schema": "axon.cortex.plain_verify_gate/1",
+            "ok": True,
+            "blocking_count": 0,
+            "findings": [],
+            "touched_files": [],
+            "policy_backend": "fallback_error",
+            "error": str(_e),
+        }
     # Wave 26C: fast (<=3s) optional Layer-0 formal gate; graceful fallback.
     try:
         _omni = Path(__file__).resolve().parent.parent / "omniworld"
@@ -1137,7 +1168,26 @@ def run_dual_review(
         import axon_math_pr_gate as _pr_gate  # type: ignore
         formal_gate = _pr_gate.run_pr_formal_gate_for_diff(diff_text, timeout_s=3.0)
     except Exception as _e:
-        formal_gate = {"schema": "axon.math_pr_gate/1", "ok": True, "gates_triggered": [], "proved": 0, "falsified": 0, "wrong_acc": 0, "error": str(_e), "fallback": True}
+        formal_gate = {"schema": "axon.math.pr_formal_gate/1", "ok": True, "gates_triggered": [], "proved": 0, "falsified": 0, "wrong_acc": 0, "error": str(_e), "fallback": True}
+
+    # Wave 28: CX-01 hidden-check adjudication (out-of-band; NEVER leaked into effective_summary)
+    hidden_verify_report: dict[str, Any] | None = None
+    if hidden_verify_cmds:
+        try:
+            import cortex_plain_verify_gate as _pv_gate  # type: ignore
+            hidden_verify_report = _pv_gate.run_hidden_verify_cmds(
+                hidden_verify_cmds,
+                cwd=verify_cwd,
+                timeout_s=180,
+            )
+        except Exception:
+            hidden_verify_report = {
+                "ok": False,
+                "count": len(hidden_verify_cmds),
+                "failed_count": len(hidden_verify_cmds),
+                "wall_ms": 0.0,
+                "public_reason": "hidden verification check failed",
+            }
 
     # Run verification commands BEFORE reviewers (fail-closed gate)
     verify_report: dict[str, Any] | None = None
@@ -1293,11 +1343,12 @@ def run_dual_review(
             lv = ndv.VERDICT_CHANGES_REQUESTED
             smallmodel_veto_applied = True
 
-    # Deterministic fail-closed floor: static blockers or verify failures override lv,
+    # Deterministic fail-closed floor: static blockers, verify failures, or hidden check failures override lv,
     # so a local APPROVE on a statically-broken or verify-failed diff can never
     # produce a false approval.  raw_lv is left untouched so disagreement distillation
     # still harvests local LoRA errors for training.
-    if not static_report['ok'] or (verify_report is not None and not verify_report.get('ok')):
+    hidden_failed = hidden_verify_report is not None and not bool(hidden_verify_report.get("ok"))
+    if not static_report['ok'] or (verify_report is not None and not verify_report.get('ok')) or hidden_failed:
         lv = ndv.VERDICT_CHANGES_REQUESTED
 
     # Large-diff abstention guard: if the diff exceeds the local reviewer's
@@ -1310,12 +1361,14 @@ def run_dual_review(
     false_approve = bool(lv == ndv.VERDICT_APPROVE and nv == ndv.VERDICT_CHANGES_REQUESTED)
     false_reject = bool(lv == ndv.VERDICT_CHANGES_REQUESTED and nv == ndv.VERDICT_APPROVE)
 
-    # Fail-closed final verdict: static blockers override, verify failures override,
+    # Fail-closed final verdict: static blockers override, verify/hidden failures override,
     # otherwise Neon is authoritative until graduation (local large-diff abstention
     # demotes lv -> WARN without overriding Neon's authoritative approval).
     if not static_report["ok"]:
         final_verdict = ndv.VERDICT_CHANGES_REQUESTED
     elif verify_report is not None and not verify_report.get("ok"):
+        final_verdict = ndv.VERDICT_CHANGES_REQUESTED
+    elif hidden_failed:
         final_verdict = ndv.VERDICT_CHANGES_REQUESTED
     else:
         final_verdict = nv
@@ -1337,6 +1390,8 @@ def run_dual_review(
         "wall_ms": round((time.perf_counter() - t0) * 1000.0, 1),
         "diff_bytes": len(diff_text.encode("utf-8")),
         "static_ok": static_report["ok"],
+        "plain_verify_gate": plain_verify_gate,
+        "hidden_verify_ok": bool(hidden_verify_report["ok"]) if hidden_verify_report is not None else None,
         "formal_gate": formal_gate,
         "static_findings": static_report["findings"],
         "smallmodel_shadow": smallmodel_shadow,
@@ -2268,6 +2323,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--verify-cmd", action="append", default=[], help="Verification command to run before reviewers (repeatable)")
     ap.add_argument("--verify-cwd", type=Path, default=None, help="Working directory for verification commands")
     ap.add_argument("--verify-cache-ttl", type=int, default=0, help="Cache TTL in seconds for verify commands (0=disabled)")
+    ap.add_argument("--immutable-tests", action="store_true", help="CX-01: refuse diffs modifying test files")
+    ap.add_argument("--allowed-prefix", action="append", default=[], help="CX-03 Policy B: allowed write prefix (repeatable)")
+    ap.add_argument("--grant-snapshot", default=None, help="CX-03 Policy B: grant snapshot id")
+    ap.add_argument("--current-snapshot", default=None, help="CX-03 Policy B: current workspace snapshot id")
+    ap.add_argument("--hidden-verify-cmd", action="append", default=[], help="CX-01: hidden verification command (never shown to reviewers)")
     args = ap.parse_args(argv)
     if args.self_test:
         suite = unittest.defaultTestLoader.loadTestsFromTestCase(_SelfTest)
@@ -2284,6 +2344,11 @@ def main(argv: list[str] | None = None) -> int:
         verify_cmds=args.verify_cmd if args.verify_cmd else None,
         verify_cwd=args.verify_cwd,
         verify_cache_ttl=args.verify_cache_ttl,
+        immutable_tests=bool(args.immutable_tests),
+        allowed_prefixes=args.allowed_prefix if args.allowed_prefix else None,
+        grant_snapshot=args.grant_snapshot,
+        current_snapshot=args.current_snapshot,
+        hidden_verify_cmds=args.hidden_verify_cmd if args.hidden_verify_cmd else None,
     )
     if args.json:
         print(json.dumps(res, indent=2, sort_keys=True))
