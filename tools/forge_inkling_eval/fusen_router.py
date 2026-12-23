@@ -11695,6 +11695,16 @@ def make_handler(engine: FusenRouterEngine):
                     self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
                 except Exception as exc:
                     self._send(500, "application/json", json.dumps({"error": f"axongfx/hlod_manifest: {exc}"}).encode("utf-8"))
+            elif self.path == "/v1/cereworld/axongfx/districts" or self.path.startswith("/v1/cereworld/axongfx/districts?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _q = {k: v[0] for k, v in _qs.items() if v}
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import handle_axongfx_districts  # type: ignore[import-not-found]
+                    _code, _pay = handle_axongfx_districts(_q)
+                    self._send(_code, "application/json", json.dumps(_pay).encode("utf-8"))
+                except Exception as exc:
+                    self._send(500, "application/json", json.dumps({"error": f"axongfx/districts: {exc}"}).encode("utf-8"))
             elif self.path == "/v1/cereworld/audio/clip" or self.path.startswith("/v1/cereworld/audio/clip?"):
                 try:
                     _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)

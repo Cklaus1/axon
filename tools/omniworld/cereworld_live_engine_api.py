@@ -128,6 +128,7 @@ def handle_engine_status() -> tuple[int, dict[str, Any]]:
                 "POST /v1/cereworld/axongfx/stream_frame",
                 "POST /v1/cereworld/axongfx/stream_session",
                 "POST /v1/cereworld/axongfx/webrtc_offer",
+                "GET /v1/cereworld/axongfx/districts",
                 "GET /v1/cereworld/axongfx/ws_frame",
                 "GET /v1/cereworld/axongfx/profiler",
                 "GET /v1/cereworld/axongfx/spz_vista",
@@ -192,6 +193,78 @@ WORLD_BRIDGE_STYLE: dict[str, str] = {
     "taste_arena": "mediterranean",
     "chat_sandbox": "kyoto",
 }
+
+
+def _district(name: str, subtitle: str, cam: list[float], yaw: float, pitch: float) -> dict[str, Any]:
+    return {
+        "camera_pos": [round(float(cam[0]), 3), round(float(cam[1]), 3), round(float(cam[2]), 3)],
+        "camera_pitch": round(float(pitch), 4),
+        "camera_yaw": round(float(yaw), 4),
+        "name": name,
+        "subtitle": subtitle,
+    }
+
+
+WORLD_DISTRICTS: dict[str, list[dict[str, Any]]] = {
+    "aethergate_frontier": [
+        _district("Aqueduct Citadel Plaza", "Central cobblestone plaza, guild banner, and drawbridge gate", [0.0, 2.5, 11.2], 0.0, -0.14),
+        _district("North Nine-Arch Overlook", "Elevated stone overlook facing the northern alpine citadel", [0.0, 3.4, -8.8], 0.0, -0.12),
+        _district("West Blacksmith Forge Wing", "Artisan anvil forge pit and merchant stalls", [-11.5, 2.8, 7.2], 0.62, -0.14),
+        _district("East Alpine Garden Terrace", "Sunlit pine terrace overlooking the snow-capped peaks", [11.5, 2.8, 7.2], -0.62, -0.14),
+    ],
+    "neon_harbor": [
+        _district("Rain Market Dock Plaza", "Neon-drenched harbor plaza beneath holographic kanji signs", [0.0, 2.5, 11.2], 0.0, -0.14),
+        _district("North Megatower Overlook", "Wet skyway overlook facing the illuminated harbor skyline", [0.0, 3.4, -8.8], 0.0, -0.12),
+        _district("West Ramen Alley & Stalls", "Rain-slick street-food market and vendor lanterns", [-11.5, 2.8, 7.2], 0.62, -0.14),
+        _district("East Cyan Pier Promenade", "Neon waterfront boardwalk reflecting the bay towers", [11.5, 2.8, 7.2], -0.62, -0.14),
+    ],
+    "sunken_catacombs": [
+        _district("Abyssal Bell Nave", "Torchlit flooded gothic cistern and ancestral altar", [0.0, 2.5, 11.2], 0.0, -0.14),
+        _district("North Cistern Vault", "Vaulted flooded chamber above the glowing waterline", [0.0, 3.4, -8.8], 0.0, -0.12),
+        _district("West Reliquary Ossuary", "Carved stone sarcophagi and flickering brazier alcoves", [-11.5, 2.8, 7.2], 0.62, -0.14),
+        _district("East Sunken Arch Gallery", "Mossy subterranean arcade and bronze censer walkway", [11.5, 2.8, 7.2], -0.62, -0.14),
+    ],
+    "founders_campus": [
+        _district("Glass Quad Central Plaza", "Sunlit coastal campus quad and holographic demo kiosk", [0.0, 2.5, 11.2], 0.0, -0.14),
+        _district("North Skybridge Overlook", "Elevated overlook facing the bay hills and research tower", [0.0, 3.4, -8.8], 0.0, -0.12),
+        _district("West Silicon Hardware Lab", "Maker fabrication wing and glass prototype showcase", [-11.5, 2.8, 7.2], 0.62, -0.14),
+        _district("East Bayview Amphitheater", "Coastal garden lawn and sunlit festival pergola", [11.5, 2.8, 7.2], -0.62, -0.14),
+    ],
+    "sunset_speedway": [
+        _district("Start/Finish Coastal Gantry", "Golden-hour GT circuit straight and hero paddock apron", [0.0, 2.5, 11.2], 0.0, -0.14),
+        _district("North Sea-Stack Overlook", "High coastal ridge overlooking the Pacific sea stacks", [0.0, 3.4, -8.8], 0.0, -0.12),
+        _district("West Pit Lane & Timing Tower", "Motorsport pit bays, tire stacks, and timing gantry", [-11.5, 2.8, 7.2], 0.62, -0.14),
+        _district("East Turn-1 Ocean Promenade", "Sunlit cliffside kerbs and coastal spectator terrace", [11.5, 2.8, 7.2], -0.62, -0.14),
+    ],
+    "zen_sanctuary": [
+        _district("Still-Water Torii Courtyard", "Raked gravel court, cedar shrine gate, and sakura trees", [0.0, 2.5, 11.2], 0.0, -0.14),
+        _district("North Cloud Bell Overlook", "Misty Kyoto cedar ridge vista across the koi pond", [0.0, 3.4, -8.8], 0.0, -0.12),
+        _district("West Tea Pavilion Wing", "Timber tea sanctuary and moss bonsai garden", [-11.5, 2.8, 7.2], 0.62, -0.14),
+        _district("East Stone Lantern Walk", "Bamboo path and paper lantern meditation terrace", [11.5, 2.8, 7.2], -0.62, -0.14),
+    ],
+    "taste_arena": [
+        _district("Grand Canal Hearth Plaza", "Mediterranean culinary amphitheater and copper wok stage", [0.0, 2.5, 11.2], 0.0, -0.14),
+        _district("North Olive Terrace Overlook", "Sunlit Amalfi hillside vista over the tasting canal", [0.0, 3.4, -8.8], 0.0, -0.12),
+        _district("West Flame-Wok Chef Line", "Sizzling spice arches and open-hearth culinary wing", [-11.5, 2.8, 7.2], 0.62, -0.14),
+        _district("East Spice Market Promenade", "Golden stone quay and sunlit herb-garden stalls", [11.5, 2.8, 7.2], -0.62, -0.14),
+    ],
+    "chat_sandbox": [
+        _district("Twilight Go & Tea Courtyard", "Intimate Kyoto timber salon and glowing paper lanterns", [0.0, 2.5, 11.2], 0.0, -0.14),
+        _district("North Stargazing Overlook", "Crescent-moon valley balcony above the misty hills", [0.0, 3.4, -8.8], 0.0, -0.12),
+        _district("West Slate Go Salon Wing", "Warm lantern-lit 9x9 Go parlor and study alcoves", [-11.5, 2.8, 7.2], 0.62, -0.14),
+        _district("East Tetsubin Tea Veranda", "Quiet wooden garden deck and bonsai reflection path", [11.5, 2.8, 7.2], -0.62, -0.14),
+    ],
+}
+
+
+def handle_axongfx_districts(query: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Return the 4 named camera-tour districts for a world (used by the live `/play` viewport)."""
+    wid = _safe_id(query.get("world_id"), "aethergate_frontier")
+    items = [
+        {"index": idx, "hotkey": str(idx + 1), "id": f"{wid}_d{idx}", **d}
+        for idx, d in enumerate(WORLD_DISTRICTS.get(wid, WORLD_DISTRICTS["aethergate_frontier"]))
+    ]
+    return 200, {"schema": SCHEMA, "ok": True, "world_id": wid, "count": len(items), "districts": items}
 
 
 def handle_axongfx_render(body: dict[str, Any], media_dir: Path | None = None) -> tuple[int, dict[str, Any]]:
@@ -491,6 +564,10 @@ class _AxonGfxDaemon:
                     "lumen_megalights_active": bool(meta.get("lumen_megalights_active", False)),
                     "deferred_decals_stamped": int(meta.get("deferred_decals_stamped") or 0),
                     "voronoi_shards_active": int(meta.get("voronoi_shards_active") or 0),
+                    "shadow_map_pcf": bool(meta.get("shadow_map_pcf", False)),
+                    "pano_skybox_loaded": bool(meta.get("pano_skybox_loaded", False)),
+                    "pet_mounted": bool(meta.get("pet_mounted", False)),
+                    "districts_populated": int(meta.get("districts_populated") or 1),
                 }
             except Exception:
                 try:
@@ -521,6 +598,20 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
         cam_pitch = float(body.get("camera_pitch") if body.get("camera_pitch") is not None else 0.0)
     except (TypeError, ValueError) as exc:
         return 400, {"ok": False, "error": f"invalid_stream_payload: {exc}"}
+
+    selected_district: dict[str, Any] | None = None
+    d_idx_raw = body.get("district_index")
+    if d_idx_raw is not None:
+        try:
+            d_idx = max(0, min(3, int(d_idx_raw)))
+        except (TypeError, ValueError):
+            return 400, {"ok": False, "error": "invalid_district_index"}
+        districts = WORLD_DISTRICTS.get(wid, WORLD_DISTRICTS["aethergate_frontier"])
+        selected_district = districts[d_idx]
+        if body.get("camera_pos") is None:
+            cam_pos = _to_vec3(selected_district["camera_pos"], (1.8, 5.0, 12.8))
+            cam_yaw = float(selected_district.get("camera_yaw", 0.0))
+            cam_pitch = float(selected_district.get("camera_pitch", 0.0))
 
     out_dir = media_dir or MEDIA_DIR
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -583,6 +674,10 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
             "lumen_megalights_active": daemon_res.get("lumen_megalights_active", False),
             "deferred_decals_stamped": daemon_res.get("deferred_decals_stamped", 0),
             "voronoi_shards_active": daemon_res.get("voronoi_shards_active", 0),
+            "shadow_map_pcf": daemon_res.get("shadow_map_pcf", False),
+            "pano_skybox_loaded": daemon_res.get("pano_skybox_loaded", False),
+            "pet_mounted": daemon_res.get("pet_mounted", False),
+            "districts_populated": daemon_res.get("districts_populated", 1),
             "niagara_gpu": daemon_res.get("niagara_gpu"),
             "shallow_water": daemon_res.get("shallow_water"),
             "motion_vectors_active": daemon_res["motion_vectors_active"],
@@ -599,6 +694,10 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
                 "material_id_relight_lock": True,
                 "fp8_realtime_lookdev": True,
                 "niagara_gpu_depth_particles": True,
+                "shadow_map_pcf": bool(daemon_res.get("shadow_map_pcf", False)),
+                "pano_skybox_loaded": bool(daemon_res.get("pano_skybox_loaded", False)),
+                "pet_mounted": bool(daemon_res.get("pet_mounted", False)),
+                "districts_populated": int(daemon_res.get("districts_populated") or 1),
                 "gpu_bf16_sensory_v5": bool((stream_meta.get("fp8_sensory") or {}).get("gpu_accelerated")),
             },
             "vulkan_ms": round(daemon_res["vulkan_ms"], 2),
@@ -613,6 +712,8 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
         }
         if return_data_url:
             resp["data_url"] = data_url
+        if selected_district is not None:
+            resp["district"] = selected_district
         return 200, resp
 
     # Subprocess fallback if daemon binary unavailable
