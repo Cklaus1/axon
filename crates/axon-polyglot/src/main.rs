@@ -1,7 +1,9 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::{Instant, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
+use sha2::{Digest, Sha256};
 
 use axon_meta_exec::policy::MetaExecutionPolicy;
 use axon_polyglot::{
@@ -436,6 +438,180 @@ fn merge_poly_input(p: &PathBuf, merged: &mut PolyModule, allow_extern_only: boo
     Ok(())
 }
 
+fn collect_rs_files_under(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    paths.sort();
+    for p in paths {
+        if p.file_name().and_then(|n| n.to_str()) == Some("target") {
+            continue;
+        }
+        if p.is_dir() {
+            collect_rs_files_under(&p, out);
+        } else if p.extension().and_then(|e| e.to_str()) == Some("rs") {
+            out.push(p);
+        }
+    }
+}
+
+/// Deterministic content-addressed cache key for `Cargo.toml` warm binary hits.
+fn compute_cargo_warm_cache_key(
+    manifest_path: &Path,
+    opt_level: u8,
+    lto_mode: &LtoMode,
+    march_native: bool,
+    package: Option<&str>,
+    bin_name: Option<&str>,
+    pgo_auto: Option<&str>,
+) -> Option<String> {
+    let toml_bytes = fs::read(manifest_path).ok()?;
+    let toml_text = String::from_utf8_lossy(&toml_bytes);
+    let manifest_dir = manifest_path.parent()?;
+    let mut h = Sha256::new();
+    h.update(b"axon-polyglot-cargo-warm-v1\0");
+    h.update([opt_level, u8::from(march_native), u8::from(pgo_auto.is_some())]);
+    h.update(pgo_auto.unwrap_or("").as_bytes());
+    h.update(b"\0");
+    h.update(format!("{lto_mode:?}\0").as_bytes());
+    h.update(package.unwrap_or("").as_bytes());
+    h.update(b"\0");
+    h.update(bin_name.unwrap_or("").as_bytes());
+    h.update(b"\0");
+    for env_k in ["RUSTUP_TOOLCHAIN", "RUSTC", "RUSTFLAGS", "AXON_TARGET_CPU"] {
+        h.update(env_k.as_bytes());
+        h.update(b"=");
+        h.update(std::env::var(env_k).unwrap_or_default().as_bytes());
+        h.update(b"\0");
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Ok(meta) = fs::metadata(&exe) {
+            h.update(meta.len().to_le_bytes());
+            if let Ok(mt) = meta.modified().and_then(|t| t.duration_since(UNIX_EPOCH).map_err(std::io::Error::other)) {
+                h.update(mt.as_nanos().to_le_bytes());
+            }
+        }
+    }
+    h.update(&toml_bytes);
+    h.update(b"\0");
+    for extra in ["Cargo.lock", "build.rs"] {
+        let ep = manifest_dir.join(extra);
+        if let Ok(b) = fs::read(&ep) {
+            h.update(extra.as_bytes());
+            h.update(b"\0");
+            h.update(&b);
+            h.update(b"\0");
+        }
+    }
+    // Fail closed on multi-crate workspaces or path-directory dependencies so sibling crate edits
+    // can never produce a stale cache hit.
+    if toml_text.contains("[workspace]") || toml_text.contains("path = \"..") || toml_text.contains("path=\"..") {
+        return None;
+    }
+    // Collect any explicit `path = "..."` / `build = "..."` files in Cargo.toml + src/**/*.rs.
+    let mut rs_files: Vec<PathBuf> = Vec::new();
+    for line in toml_text.lines() {
+        let t = line.trim();
+        if t.contains("path =") || t.contains("path=") {
+            // Check inline dependency tables like `dep = { path = "subcrate" }`
+            if !t.starts_with("path =") && !t.starts_with("path=") {
+                return None;
+            }
+        }
+        for key in ["path =", "path=", "build =", "build="] {
+            if let Some(rest) = t.strip_prefix(key) {
+                let q = rest.trim().trim_matches('"');
+                if !q.is_empty() {
+                    let cand = PathBuf::from(q);
+                    let abs = if cand.is_absolute() { cand } else { manifest_dir.join(cand) };
+                    if abs.is_file() {
+                        rs_files.push(abs);
+                    } else {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+    let src_dir = manifest_dir.join("src");
+    if src_dir.is_dir() {
+        collect_rs_files_under(&src_dir, &mut rs_files);
+    }
+    if rs_files.is_empty() {
+        return None;
+    }
+    rs_files.sort();
+    rs_files.dedup();
+    for rf in rs_files {
+        let bytes = fs::read(&rf).ok()?;
+        let src = String::from_utf8_lossy(&bytes);
+        if src.contains("include_str!(")
+            || src.contains("include_bytes!(")
+            || src.contains("include!(")
+            || src.contains("env!(")
+            || src.contains("option_env!(")
+        {
+            return None;
+        }
+        h.update(rf.to_string_lossy().as_bytes());
+        h.update(b"\0");
+        h.update(&bytes);
+        h.update(b"\0");
+    }
+    Some(format!("{:x}", h.finalize()))
+}
+
+fn try_cargo_warm_cache_hit(
+    cdir: &Path,
+    cache_key: &str,
+    out_path: &Path,
+    t0: Instant,
+) -> Option<serde_json::Value> {
+    let dir = cdir.join("cargo_bin_cache");
+    let bin_p = dir.join(format!("{cache_key}.bin"));
+    let meta_p = dir.join(format!("{cache_key}.json"));
+    if !bin_p.is_file() || !meta_p.is_file() {
+        return None;
+    }
+    let mut rec: serde_json::Value = serde_json::from_str(&fs::read_to_string(&meta_p).ok()?).ok()?;
+    if let Some(parent) = out_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    fs::copy(&bin_p, out_path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(out_path, fs::Permissions::from_mode(0o755));
+    }
+    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    rec["output_path"] = serde_json::Value::String(out_path.display().to_string());
+    rec["wall_ms"] = serde_json::json!(wall_ms);
+    rec["cache_hit"] = serde_json::json!(true);
+    Some(rec)
+}
+
+fn store_cargo_warm_cache(cdir: &Path, cache_key: &str, built_bin: &Path, rec_val: &serde_json::Value) {
+    let dir = cdir.join("cargo_bin_cache");
+    if fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let pid = std::process::id();
+    let bin_tmp = dir.join(format!(".{cache_key}.{pid}.bin.tmp"));
+    let bin_dst = dir.join(format!("{cache_key}.bin"));
+    let meta_tmp = dir.join(format!(".{cache_key}.{pid}.json.tmp"));
+    let meta_dst = dir.join(format!("{cache_key}.json"));
+    if fs::copy(built_bin, &bin_tmp).is_ok() && fs::rename(&bin_tmp, &bin_dst).is_ok() {
+        if let Ok(s) = serde_json::to_string(rec_val) {
+            if fs::write(&meta_tmp, s).is_ok() {
+                let _ = fs::rename(&meta_tmp, &meta_dst);
+            }
+        }
+    } else {
+        let _ = fs::remove_file(&bin_tmp);
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     if let Err(err) = run(cli) {
@@ -574,6 +750,38 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
 
             // 1. Full Rust Cargo project/workspace dispatch (`Cargo.toml` or dir containing `Cargo.toml`)
             if inputs.len() == 1 && resolve_cargo_manifest(&inputs[0]).is_some() {
+                let cargo_t0 = Instant::now();
+                let manifest_path = resolve_cargo_manifest(&inputs[0]).unwrap();
+                let warm_key = compute_cargo_warm_cache_key(
+                    &manifest_path,
+                    opt_level,
+                    &parsed_lto_mode,
+                    !portable,
+                    package.as_deref(),
+                    bin_name.as_deref(),
+                    pgo_auto.as_deref(),
+                );
+                if let (Some(ref key), Some(out_p)) = (&warm_key, output.as_deref()) {
+                    if let Some(cached_rec) = try_cargo_warm_cache_hit(&cdir, key, out_p, cargo_t0) {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&cached_rec)?);
+                        } else {
+                            println!(
+                                "Built {} ({}) -> {} [lang={}, profile={}, lto={}, native={}, bytes={}, wall={:.2}ms, cache_hit=true]",
+                                cached_rec["bin_name"].as_str().unwrap_or("app"),
+                                cached_rec["mode"].as_str().unwrap_or("rust_cargo_workspace"),
+                                out_p.display(),
+                                cached_rec["language"].as_str().unwrap_or("rust"),
+                                cached_rec["profile"].as_str().unwrap_or("default"),
+                                cached_rec["lto_mode"].as_str().unwrap_or("full"),
+                                cached_rec["march_native"].as_bool().unwrap_or(true),
+                                cached_rec["artifact_bytes"].as_u64().unwrap_or(0),
+                                cached_rec["wall_ms"].as_f64().unwrap_or(0.0)
+                            );
+                        }
+                        return Ok(());
+                    }
+                }
                 let full_opts = FullProgramOptions {
                     opt_level,
                     lto_mode: parsed_lto_mode,
@@ -581,12 +789,17 @@ fn run(cli: Cli) -> axon_polyglot::Result<()> {
                     package,
                     bin_name,
                     pgo_auto,
-                    cache_dir: cdir,
+                    cache_dir: cdir.clone(),
                     c_include_dirs: include_dirs,
                     c_link_libs: link_libs,
                     c_extra_flags: c_flags,
                 };
                 let rec = compile_rust_workspace(&inputs[0], output.as_deref(), &full_opts)?;
+                if let Some(ref key) = warm_key {
+                    if let Ok(rec_val) = serde_json::to_value(&rec) {
+                        store_cargo_warm_cache(&cdir, key, &rec.output_path, &rec_val);
+                    }
+                }
                 if json {
                     println!("{}", serde_json::to_string_pretty(&rec)?);
                 } else {

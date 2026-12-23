@@ -13,8 +13,8 @@ Environment=PATH=/root/.bun/bin:/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:
 Environment=AXON_TARGET_CPU=native
 Nice=10
 # Pure CPU only — never touches GPU 0 or GPU 1 (cere-t4.service).
-# Re-probe host toolchains, run compute suite across all default rows (including axon-native
-# and axon-polyglot-{c,rust,rust-cargo,python,superopt}), compare against latest-full,
-# emit Signal #6 tickets on regressions/outliers, and advance latest-full cleanly.
-ExecStart=/bin/bash -lc 'python3 toolchains/probe.py && python3 harness/run.py --suite compute --opt default --runs 5 --compile-runs 3 --force-latest --no-profile --no-drop-caches --compare-baseline results/latest-full --emit-rsi-tickets /var/lib/axon-forge/telemetry/compilebench_rsi_tickets.jsonl'
-TimeoutStartSec=1800
+# Re-probe host toolchains, run compute-hard suite (15 benchmarks: 8 compute + 7 hard systems)
+# under max-native optimization with fail-closed O3d formal gate verification, compare against
+# latest-full, emit Signal #6 tickets on regressions/outliers, and advance latest-full cleanly.
+ExecStart=/bin/bash -lc 'python3 toolchains/probe.py && python3 harness/run.py --suite compute-hard --opt max-native --runs 5 --compile-runs 3 --force-latest --no-profile --no-drop-caches --compare-baseline results/latest-full --emit-rsi-tickets /var/lib/axon-forge/telemetry/compilebench_rsi_tickets.jsonl --verify-o3d'
+TimeoutStartSec=3600
