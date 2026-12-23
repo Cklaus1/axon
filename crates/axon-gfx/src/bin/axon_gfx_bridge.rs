@@ -96,13 +96,14 @@ fn append_mesh(dst_v: &mut Vec<Vertex3D>, dst_i: &mut Vec<u32>, src_v: &[Vertex3
     dst_i.extend(src_i.iter().map(|&idx| idx + off));
 }
 
-const ATLAS_GRID: usize = 4;
+const ATLAS_GRID: usize = 6;
 const ATLAS_TILE: usize = 512;
 const ATLAS_DIM: usize = ATLAS_GRID * ATLAS_TILE;
 
 struct PbrAtlasBuilder {
     rgba: Vec<u8>,
     next_slot: usize,
+    path_slots: HashMap<PathBuf, usize>,
 }
 
 impl PbrAtlasBuilder {
@@ -118,7 +119,11 @@ impl PbrAtlasBuilder {
                 rgba[idx + 3] = 255;
             }
         }
-        Self { rgba, next_slot: 1 }
+        Self {
+            rgba,
+            next_slot: 1,
+            path_slots: HashMap::new(),
+        }
     }
 
     fn pack_tile(&mut self, tex: &DecodedTexture) -> Option<usize> {
@@ -142,6 +147,15 @@ impl PbrAtlasBuilder {
                 }
             }
         }
+        Some(slot)
+    }
+
+    fn pack_tile_cached(&mut self, path: &Path, tex: &DecodedTexture) -> Option<usize> {
+        if let Some(&slot) = self.path_slots.get(path) {
+            return Some(slot);
+        }
+        let slot = self.pack_tile(tex)?;
+        self.path_slots.insert(path.to_path_buf(), slot);
         Some(slot)
     }
 
@@ -226,7 +240,7 @@ fn append_glb_placed_ex(
     if relax_arms {
         relax_humanoid_arms(&mut verts, cx, min_p[1], h);
     }
-    let slot_opt = tm.base_color_tex.as_ref().and_then(|t| atlas.pack_tile(t));
+    let slot_opt = tm.base_color_tex.as_ref().and_then(|t| atlas.pack_tile_cached(path, t));
     let span = ((max_p[0] - min_p[0]).max(max_p[2] - min_p[2])).max(h).max(0.05);
     let scale = if target_height > 0.0 {
         (target_height / h).clamp(0.04, 18.0)
@@ -263,7 +277,7 @@ fn append_glb_placed_ex(
                 (row + 0.004 + vt * 0.992) * inv_g,
             ];
         } else {
-            v.uv2 = [0.125, 0.125];
+            v.uv2 = [0.5 / ATLAS_GRID as f32, 0.5 / ATLAS_GRID as f32];
         }
     }
     append_mesh(dst_v, dst_i, &verts, &indices);
@@ -432,8 +446,8 @@ pub fn build_world_scene_mesh_for_world(
         &mut indices,
         &mut atlas,
         &media.join("splines").join(format!("plaza_skirt_{world_id}.glb")),
-        [0.0, 0.02, 2.0],
-        0.55,
+        [0.0, 0.01, 2.0],
+        0.08,
         0.0,
         None,
     );
@@ -446,8 +460,8 @@ pub fn build_world_scene_mesh_for_world(
         &mut indices,
         &mut atlas,
         &media.join("splines").join(format!("spline_road_{world_id}.glb")),
-        [0.0, 0.04, 6.2],
-        0.40,
+        [0.0, 0.01, 6.2],
+        0.04,
         0.0,
         None,
     );
@@ -894,7 +908,7 @@ impl PanoSkybox {
     fn sample(&self, dir: [f32; 3]) -> [f32; 3] {
         let u = (dir[2].atan2(dir[0]) / std::f32::consts::TAU + 0.5).rem_euclid(1.0);
         // Map elevation dir[1] in [-0.15..0.85] smoothly across panorama height so horizon sits right at eye level
-        let elev = (0.62 - dir[1] * 0.95).clamp(0.0, 1.0);
+        let elev = (0.68 - dir[1] * 1.15).clamp(0.0, 0.99);
         let fx = u * (self.width - 1) as f32;
         let fy = elev * (self.height - 1) as f32;
         let x0 = (fx as usize).min(self.width - 1);
@@ -1047,7 +1061,7 @@ fn composite_sky_vista_water_shadows(
             let mg = material_id_rgba[idx + 1];
             let mb = material_id_rgba[idx + 2];
             // True sky pixels have depth_motion == 0 (no geometry rasterized) AND material_id == (0,0,0)
-            let is_sky = depth_motion_rgba[idx] == 0 && mr == 0 && mg == 0 && mb == 0;
+            let is_sky = (depth_motion_rgba[idx] >= 254 || depth_motion_rgba[idx] == 0) && mr == 0 && mg == 0 && mb == 0;
             let is_signage = mr >= 238 && (205..=229).contains(&mg) && (19..=43).contains(&mb);
             let is_water = !is_sky && mr <= 38 && (105..=196).contains(&mg) && mb >= 230;
 
