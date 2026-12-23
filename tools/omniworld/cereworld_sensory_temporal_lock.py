@@ -108,6 +108,7 @@ def _sobel_edge_corr(img_a: np.ndarray, img_b: np.ndarray) -> float:
 SENSORY_V5_CKPT = Path("/var/lib/axon-forge/models/cereomni_sensory_slots/sensory_v5_gbuffer_student_bf16.pt")
 SENSORY_V7_CKPT = Path('/var/lib/axon-forge/models/cereomni_sensory_slots/sensory_v7_photoreal_unet_bf16.pt')
 SENSORY_V8_CKPT = Path('/var/lib/axon-forge/models/cereomni_sensory_slots/sensory_v8_cosmos_distilled_bf16.pt')
+SENSORY_V9_CKPT = Path('/var/lib/axon-forge/models/cereomni_sensory_slots/sensory_v9_diffusion_distilled_bf16.pt')
 _RGB_SIGS: dict[str, tuple[tuple[int, int, int], ...]] = {
     "signage": ((250, 217, 31),),
     "hero": ((230, 64, 38), (245, 192, 162), (180, 128, 240)),
@@ -167,7 +168,18 @@ def _load_gpu_student_locked(_c: dict, key: str) -> tuple["object | None", dict]
             _c[key] = (None, {"gpu_accelerated": False, "checkpoint_loaded": False})
             return _c[key]
         model = None; model_version = "v5_student"
-        if SENSORY_V8_CKPT.is_file():
+        if SENSORY_V9_CKPT.is_file():
+            try:
+                from cereworld_sensory_v8_cosmos_distiller import SensoryV8CosmosDistilledNet
+                ckpt = torch.load(str(SENSORY_V9_CKPT), map_location="cpu", weights_only=True)
+                cfg = dict(ckpt.get("config") or {})
+                model = SensoryV8CosmosDistilledNet(in_ch=int(cfg.get("in_ch", 11)), base_ch=int(cfg.get("base_ch", 64)), cond_dim=int(cfg.get("cond_dim", 24)))
+                model.load_state_dict(ckpt["state_dict"])
+                model.to("cuda:0", torch.bfloat16).eval()
+                model_version = "v9_diffusion_distilled"
+            except Exception:
+                model = None
+        if model is None and SENSORY_V8_CKPT.is_file():
             try:
                 from cereworld_sensory_v8_cosmos_distiller import SensoryV8CosmosDistilledNet
                 ckpt = torch.load(str(SENSORY_V8_CKPT), map_location="cpu", weights_only=True)
@@ -488,7 +500,7 @@ def _gpu_student_forward(model, rgb_u8, depth_motion_rgba, material_id_rgba, nor
             if lens_key not in LENS_GRADES:
                 lens_key = "photoreal_cinema"
             grade = LENS_GRADES[lens_key]
-            if model_version in ("v8_cosmos_distilled", "v7_photoreal_unet"):
+            if model_version in ("v9_diffusion_distilled", "v8_cosmos_distilled", "v7_photoreal_unet"):
                 from cereworld_sensory_v7_trainer import encode_v7_cond
                 cond = torch.from_numpy(encode_v7_cond(world_id, season, lens_id, exposure, bloom_rolloff, mist_density, film_grain)).to("cuda:0", dtype=torch.bfloat16)
             else:
@@ -500,7 +512,7 @@ def _gpu_student_forward(model, rgb_u8, depth_motion_rgba, material_id_rgba, nor
                 cond[0, 4] = float(max(0.0, min(1.0, mist_density)))
                 cond[0, 5] = float(max(0.0, min(1.0, film_grain)))
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                out = model(gb, cond)[0] if model_version in ("v8_cosmos_distilled", "v7_photoreal_unet") else model(gb, cond, steps=2)[0]
+                out = model(gb, cond)[0] if model_version in ("v9_diffusion_distilled", "v8_cosmos_distilled", "v7_photoreal_unet") else model(gb, cond, steps=2)[0]
                 exp_scale = 2.0 ** (float(max(-1.0, min(1.0, exposure))) * 0.65)
                 gain = _get_gpu_const(f"lens:{lens_key}", tuple(grade["gain"])) * exp_scale
                 out = (out * gain).clamp(0.0, 2.0)

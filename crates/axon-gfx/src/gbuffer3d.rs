@@ -1444,13 +1444,37 @@ fn fs_main(in: VsOut) -> FsOut {
         let w = abs(n);
         let wsum = max(w.x + w.y + w.z, 1e-4);
         let micro = (tri_zy * w.x + tri_xz * w.y + tri_xy * w.z) / wsum;
-        let detail_amp = select(0.24, 0.30, is_grass || is_wood);
+        let detail_amp = select(0.24, 0.34, is_grass || is_wood);
         albedo = clamp(albedo * (1.0 - detail_amp * 0.5 + detail_amp * micro), vec3<f32>(0.0), vec3<f32>(1.0));
+        // Multi-scale ground cobblestone/flagstone joints + weathered stone/asphalt grain + moss/grass richness
+        if n.y > 0.85 && wp.y < 0.35 {
+            let tile_uv = fract(wp.xz * 1.15);
+            let gx = smoothstep(0.0, 0.055, tile_uv.x) * smoothstep(0.0, 0.055, 1.0 - tile_uv.x);
+            let gz = smoothstep(0.0, 0.055, tile_uv.y) * smoothstep(0.0, 0.055, 1.0 - tile_uv.y);
+            let mortar = gx * gz;
+            let macro_patch = value_noise(wp.xz * 0.32);
+            let cell_tint = hash21(floor(wp.xz * 1.15));
+            let is_dark_asphalt = (base_raw.r + base_raw.g + base_raw.b) < 0.72;
+            if is_grass {
+                let blade = value_noise(wp.xz * 9.5) * 0.6 + value_noise(wp.xz * 26.0) * 0.4;
+                albedo = clamp(albedo * (0.80 + 0.36 * blade) * (0.88 + 0.24 * macro_patch), vec3<f32>(0.0), vec3<f32>(1.0));
+            } else if is_dark_asphalt {
+                let grain = value_noise(wp.xz * 22.0) * 0.55 + value_noise(wp.xz * 7.5) * 0.45;
+                albedo = clamp(albedo * (0.82 + 0.34 * grain) * (0.90 + 0.20 * macro_patch), vec3<f32>(0.0), vec3<f32>(1.0));
+            } else {
+                // Cobblestone / travertine / courtyard flagstone joints
+                let joint_shade = mix(0.68, 1.0, mortar);
+                albedo = clamp(albedo * joint_shade * (0.90 + 0.18 * cell_tint) * (0.90 + 0.20 * macro_patch), vec3<f32>(0.0), vec3<f32>(1.0));
+            }
+        }
         // Subtle cobblestone / ashlar mortar or asphalt grain normal perturbation
-        let bump_x = (value_noise((wp.xz + vec2<f32>(0.07, 0.0)) * 6.0) - micro) * 0.28;
-        let bump_z = (value_noise((wp.xz + vec2<f32>(0.0, 0.07)) * 6.0) - micro) * 0.28;
+        let bump_x = (value_noise((wp.xz + vec2<f32>(0.07, 0.0)) * 6.0) - micro) * 0.32;
+        let bump_z = (value_noise((wp.xz + vec2<f32>(0.0, 0.07)) * 6.0) - micro) * 0.32;
         n = normalize(n + vec3<f32>(bump_x, 0.0, bump_z));
     }
+    // Gentle ground-contact AO darkening on prop/hero bases (y in [0.0, 0.40])
+    let base_ao = select(1.0, 0.78 + 0.22 * smoothstep(0.0, 0.42, in.world_pos.y), !is_signage && !is_water && !is_mirror_water && n.y < 0.85);
+    albedo = albedo * base_ao;
 
     let sun = normalize(u.sun_dir_tod.xyz);
     let view_dir = normalize(u.cam_pos_far.xyz - in.world_pos);
