@@ -2412,6 +2412,14 @@ def run_evolution(
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
     prior_archive, prior_cycle_count = load_prior_archive(resume_path) if resume_path else (MapElitesArchive(), 0)
+    # Track previous domain champions (from the resumed archive) so the leaderboard
+    # can flag [NEW SYNTH] / [NEW HGT] promotions vs. the prior cycle.
+    prev_domain_champions: Dict[str, str] = {}
+    _prev_best: Dict[str, float] = {}
+    for _e in prior_archive.grid.values():
+        if _e.domain not in prev_domain_champions or _e.iso_score > _prev_best.get(_e.domain, float("-inf")):
+            _prev_best[_e.domain] = _e.iso_score
+            prev_domain_champions[_e.domain] = _e.name
     if seed == 0:
         effective_seed = (prior_cycle_count + 1) * 1009 + int(time.time()) % 997
     else:
@@ -2961,7 +2969,7 @@ def run_evolution(
         if k not in prior_niche_best or e.iso_score > prior_niche_best[k]:
             new_niche_wins += 1
 
-    return {
+    report: Dict[str, Any] = {
         "schema": "axon.archevolve.run_report/1",
         "device": str(device),
         "mode": mode,
@@ -2985,6 +2993,35 @@ def run_evolution(
         "early_pruned_count": int(early_pruned_count),
         "cycle_latency_s": round(time.perf_counter() - t0, 4),
     }
+    if prev_domain_champions:
+        report["prev_domain_champions"] = prev_domain_champions
+    return report
+
+
+def format_arch_short_name(name: str, domain: str) -> Tuple[str, str]:
+    """Return (lineage_badge, short_name) for an architecture candidate.
+
+    BADGE precedence: SYNTH+HGT > SYNTH > HGT > REM > SEED.
+    short_name = f"{badge}-{domain}-{token}" where token is a clean motif/id.
+    """
+    if "llm_synth" in name and "_hgt_" in name:
+        badge = "SYNTH+HGT"
+    elif "llm_synth" in name:
+        badge = "SYNTH"
+    elif "_hgt_" in name:
+        badge = "HGT"
+    elif "ext_rem_" in name:
+        badge = "REM"
+    else:
+        badge = "SEED"
+    token = ""
+    if "_hgt_" in name:
+        token = name.split("_hgt_", 1)[1].split(".", 1)[0][:16]
+    elif len(name) >= 8 and all(c in "0123456789abcdef" for c in name[-8:]):
+        token = name[-8:]
+    else:
+        token = name[:16]
+    return badge, f"{badge}-{domain}-{token}" if token else f"{badge}-{domain}"
 
 
 def render_markdown_leaderboard(report: Dict[str, Any]) -> str:
@@ -3027,8 +3064,9 @@ def render_markdown_leaderboard(report: Dict[str, Any]) -> str:
         lines.append("")
         lines.append("## Domain Champions")
         lines.append("")
-        lines.append("| Domain | Name | IsoScore | Primary Metric |")
-        lines.append("|--------|------|----------|----------------|")
+        lines.append("| Domain | Short Name | Lineage | IsoScore | Primary Metric | Full Name |")
+        lines.append("|--------|------------|---------|----------|----------------|-----------|")
+        prev_champs: Dict[str, str] = report.get("prev_domain_champions") or {}
         for dom in sorted(dom_champs.keys()):
             e = dom_champs[dom]
             s2 = e["metrics"].get("stage2_optbench") or e["metrics"].get("stage1", {})
@@ -3038,7 +3076,14 @@ def render_markdown_leaderboard(report: Dict[str, Any]) -> str:
                 prim = f"mse16={s2.get('mse_16', '-')} ctrl={s2.get('ctrl_delta', '-')}"
             else:
                 prim = s2.get("primary_str", "-")
-            lines.append(f"| {dom} | {e['name']} | {e['iso_score']:.4f} | {prim} |")
+            badge, short = format_arch_short_name(e["name"], dom)
+            lineage = badge
+            if prev_champs.get(dom) != e["name"]:
+                if badge in ("SYNTH", "SYNTH+HGT"):
+                    lineage += " [NEW SYNTH]"
+                elif badge == "HGT":
+                    lineage += " [NEW HGT]"
+            lines.append(f"| {dom} | {short} | {lineage} | {e['iso_score']:.4f} | {prim} | {e['name']} |")
 
     lines.append("")
     return "\n".join(lines)
