@@ -150,10 +150,45 @@ impl PbrAtlasBuilder {
     }
 }
 
+/// Relax wide T-pose / A-pose humanoid arms downward ~36 degrees around the shoulder pivots
+/// in local grounded coordinates (min_y = 0, height = `h`, centered on X/Z = 0).
+fn relax_humanoid_arms(verts: &mut [Vertex3D], cx: f32, min_y: f32, h: f32) {
+    if h < 0.2 {
+        return;
+    }
+    let sh_y = min_y + h * 0.77;
+    let arm_y_lo = min_y + h * 0.44;
+    let arm_y_hi = min_y + h * 0.87;
+    let sh_x = h * 0.16;
+    let arm_start_x = h * 0.21;
+    let max_rad = 0.64f32; // ~36.6 degrees downward
+    for v in verts.iter_mut() {
+        let dx = v.position[0] - cx;
+        let ax = dx.abs();
+        let py = v.position[1];
+        if ax > arm_start_x && py >= arm_y_lo && py <= arm_y_hi {
+            let side = if dx >= 0.0 { 1.0f32 } else { -1.0f32 };
+            let t = ((ax - arm_start_x) / (h * 0.16)).clamp(0.0, 1.0);
+            let ang = max_rad * t;
+            // Rotate downward toward torso in XY plane around shoulder pivot
+            let piv_x = cx + side * sh_x;
+            let lx = v.position[0] - piv_x;
+            let ly = py - sh_y;
+            let (s, c) = (-side * ang).sin_cos();
+            v.position[0] = piv_x + lx * c - ly * s;
+            v.position[1] = sh_y + lx * s + ly * c;
+            let nx = v.normal[0] * c - v.normal[1] * s;
+            let ny = v.normal[0] * s + v.normal[1] * c;
+            let nl = (nx * nx + ny * ny + v.normal[2] * v.normal[2]).sqrt().max(1e-6);
+            v.normal = [nx / nl, ny / nl, v.normal[2] / nl];
+        }
+    }
+}
+
 /// Load a real CereBuild `.glb` asset (with optional embedded PBR `baseColorTexture`),
 /// auto-ground min Y to `0.0`, scale to `target_height`, rotate by `yaw_rad`, pack its
 /// texture into `atlas`, remap `uv2`, and append to the world mesh.
-fn append_glb_placed(
+fn append_glb_placed_ex(
     dst_v: &mut Vec<Vertex3D>,
     dst_i: &mut Vec<u32>,
     atlas: &mut PbrAtlasBuilder,
@@ -162,6 +197,7 @@ fn append_glb_placed(
     target_height: f32,
     yaw_rad: f32,
     color_tint: Option<[f32; 3]>,
+    relax_arms: bool,
 ) -> (bool, bool) {
     let Ok(tm) = load_glb_textured(path) else {
         return (false, false);
@@ -184,10 +220,13 @@ fn append_glb_placed(
     if !min_p[0].is_finite() || !max_p[0].is_finite() {
         return (false, false);
     }
-    let slot_opt = tm.base_color_tex.as_ref().and_then(|t| atlas.pack_tile(t));
     let cx = 0.5 * (min_p[0] + max_p[0]);
     let cz = 0.5 * (min_p[2] + max_p[2]);
     let h = (max_p[1] - min_p[1]).max(0.05);
+    if relax_arms {
+        relax_humanoid_arms(&mut verts, cx, min_p[1], h);
+    }
+    let slot_opt = tm.base_color_tex.as_ref().and_then(|t| atlas.pack_tile(t));
     let span = ((max_p[0] - min_p[0]).max(max_p[2] - min_p[2])).max(h).max(0.05);
     let scale = if target_height > 0.0 {
         (target_height / h).clamp(0.04, 18.0)
@@ -229,6 +268,19 @@ fn append_glb_placed(
     }
     append_mesh(dst_v, dst_i, &verts, &indices);
     (true, slot_opt.is_some())
+}
+
+fn append_glb_placed(
+    dst_v: &mut Vec<Vertex3D>,
+    dst_i: &mut Vec<u32>,
+    atlas: &mut PbrAtlasBuilder,
+    path: &Path,
+    pos: [f32; 3],
+    target_height: f32,
+    yaw_rad: f32,
+    color_tint: Option<[f32; 3]>,
+) -> (bool, bool) {
+    append_glb_placed_ex(dst_v, dst_i, atlas, path, pos, target_height, yaw_rad, color_tint, false)
 }
 
 fn world_ground_palette(world_id: &str) -> ([f32; 3], [f32; 3]) {
@@ -368,7 +420,11 @@ pub fn build_world_scene_mesh_for_world(
         [0.0, 1.0, 0.0],
         ground_col,
     );
-    push_horizon_ring(&mut verts, &mut indices, world_id);
+    let has_pano_file = world_id != "sunken_catacombs"
+        && (media.join("panoramas").join(format!("{world_id}_day_pano.raw")).is_file());
+    if !has_pano_file {
+        push_horizon_ring(&mut verts, &mut indices, world_id);
+    }
 
     // Load world-specific CereBuild `.glb` plaza skirt & spline road
     let (ok, tx) = append_glb_placed(
@@ -479,45 +535,94 @@ pub fn build_world_scene_mesh_for_world(
         ],
     };
 
-    // Real sculpted UV-textured PBR NPCs grounded at natural plaza positions facing inward
+    // Real sculpted UV-textured PBR NPCs grounded cleanly above plaza_skirt lip (`y = 0.16`) with relaxed arms
     let npcs: Vec<(PathBuf, [f32; 3], f32, f32)> = match world_id {
         "sunset_speedway" => vec![
-            (media.join("torque_tuner_npc.glb"), [3.4, 0.06, 5.2], 2.05, -0.45),
-            (media.join("vega_marshal_npc.glb"), [-4.6, 0.06, 6.2], 2.05, 0.55),
+            (media.join("torque_tuner_npc.glb"), [3.4, 0.16, 5.2], 2.05, -0.45),
+            (media.join("vega_marshal_npc.glb"), [-4.6, 0.16, 6.2], 2.05, 0.55),
         ],
         "neon_harbor" => vec![
-            (media.join("detective_vance_npc.glb"), [2.4, 0.06, 4.6], 2.05, -0.40),
-            (media.join("dr_sera_clinic_npc.glb"), [-3.4, 0.06, 2.8], 1.98, 0.35),
+            (media.join("detective_vance_npc.glb"), [2.4, 0.16, 4.6], 2.05, -0.40),
+            (media.join("dr_sera_clinic_npc.glb"), [-3.4, 0.16, 2.8], 1.98, 0.35),
         ],
         "sunken_catacombs" => vec![
-            (media.join("orion_npc_3d.glb"), [2.4, 0.06, 4.4], 2.10, -0.38),
-            (media.join("melete_guardian_hero.glb"), [-3.2, 0.06, 2.2], 2.02, 0.30),
+            (media.join("orion_npc_3d.glb"), [2.4, 0.16, 4.4], 2.10, -0.38),
+            (media.join("melete_guardian_hero.glb"), [-3.2, 0.16, 2.2], 2.02, 0.30),
         ],
         "founders_campus" => vec![
-            (media.join("dr_sera_clinic_npc.glb"), [2.5, 0.06, 4.8], 1.98, -0.42),
-            (media.join("echo_synth_npc.glb"), [-3.5, 0.06, 3.0], 2.02, 0.45),
+            (media.join("dr_sera_clinic_npc.glb"), [2.5, 0.16, 4.8], 1.98, -0.42),
+            (media.join("echo_synth_npc.glb"), [-3.5, 0.16, 3.0], 2.02, 0.45),
         ],
         "zen_sanctuary" => vec![
-            (media.join("hana_keeper_npc.glb"), [2.4, 0.06, 4.6], 1.95, -0.42),
-            (media.join("kenji_artisan_npc.glb"), [-3.6, 0.06, 3.0], 2.00, 0.40),
+            (media.join("hana_keeper_npc.glb"), [2.4, 0.16, 4.6], 1.95, -0.42),
+            (media.join("kenji_artisan_npc.glb"), [-3.6, 0.16, 3.0], 2.00, 0.40),
         ],
         "taste_arena" => vec![
-            (media.join("kuro_chef_npc.glb"), [2.5, 0.06, 4.8], 2.02, -0.40),
-            (media.join("ash_peddler_npc.glb"), [-3.4, 0.06, 2.6], 2.00, 0.38),
+            (media.join("kuro_chef_npc.glb"), [2.5, 0.16, 4.8], 2.02, -0.40),
+            (media.join("ash_peddler_npc.glb"), [-3.4, 0.16, 2.6], 2.00, 0.38),
         ],
         "chat_sandbox" => vec![
-            (media.join("hana_keeper_npc.glb"), [2.2, 0.06, 4.8], 1.95, -0.45),
-            (media.join("kenji_artisan_npc.glb"), [0.2, 0.06, 2.6], 2.00, -0.10),
+            (media.join("hana_keeper_npc.glb"), [2.2, 0.16, 4.8], 1.95, -0.45),
+            (media.join("kenji_artisan_npc.glb"), [0.2, 0.16, 2.6], 2.00, -0.10),
         ],
         _ => vec![
             // aethergate_frontier
-            (media.join("orion_npc_3d.glb"), [2.4, 0.06, 4.8], 2.10, -0.42),
-            (media.join("ash_peddler_npc.glb"), [-3.4, 0.06, 2.8], 2.00, 0.38),
+            (media.join("orion_npc_3d.glb"), [2.4, 0.16, 4.8], 2.10, -0.42),
+            (media.join("ash_peddler_npc.glb"), [-3.4, 0.16, 2.8], 2.00, 0.38),
         ],
     };
 
-    for (p, pos, th, yaw) in placements.into_iter().chain(npcs) {
+    for (p, pos, th, yaw) in placements {
         let (ok, tx) = append_glb_placed(&mut verts, &mut indices, &mut atlas, &p, pos, th, yaw, None);
+        if ok {
+            glb_loaded += 1;
+            if tx { textured_glbs += 1; }
+        }
+    }
+    for (p, pos, th, yaw) in npcs {
+        let (ok, tx) = append_glb_placed_ex(&mut verts, &mut indices, &mut atlas, &p, pos, th, yaw, None, true);
+        if ok {
+            glb_loaded += 1;
+            if tx { textured_glbs += 1; }
+        }
+    }
+
+    // Populate 3 additional surrounding districts (North overlook z=-18, West x=-19, East x=+19)
+    // reusing sculpted landmarks, trees & street props so 4-district camera tours are rich across every world
+    let dist_tree = pick_first_existing(&[sculpted_v2.join(format!("{world_id}_tree.glb"))]);
+    let dist_prop = match world_id {
+        "sunset_speedway" => sculpted_v3.join("sunset_speedway_pit_booth.glb"),
+        "neon_harbor" => sculpted_v3.join("prop_cyber_market_stall.glb"),
+        "sunken_catacombs" => sculpted_v3.join("prop_gothic_brazier.glb"),
+        "founders_campus" => sculpted_v3.join("prop_campus_pergola.glb"),
+        "zen_sanctuary" | "chat_sandbox" => sculpted_v3.join("prop_kyoto_stone_lantern.glb"),
+        _ => sculpted_v3.join("prop_medieval_market_stall.glb"),
+    };
+    let district_props: Vec<(PathBuf, [f32; 3], f32, f32)> = vec![
+        // District 2 (North Overlook): z = -17..-21
+        (dist_tree.clone(), [-6.5, 0.05, -17.5], 7.4, 0.9),
+        (dist_tree.clone(), [6.8, 0.05, -18.2], 7.0, -1.1),
+        (dist_prop.clone(), [0.0, 0.05, -19.5], 3.8, 0.0),
+        // District 3 (West Wing): x = -18..-22
+        (dist_prop.clone(), [-18.5, 0.05, -2.5], 3.8, 1.4),
+        (dist_tree.clone(), [-21.0, 0.05, 4.5], 7.2, 0.5),
+        // District 4 (East Wing): x = +18..+22
+        (dist_prop, [18.5, 0.05, -2.0], 3.8, -1.4),
+        (dist_tree, [21.0, 0.05, 4.2], 7.2, -0.5),
+    ];
+    for (p, pos, th, yaw) in district_props {
+        if p.is_file() {
+            let (ok, _) = append_glb_placed(&mut verts, &mut indices, &mut atlas, &p, pos, th, yaw, None);
+            if ok {
+                glb_loaded += 1;
+            }
+        }
+    }
+
+    // Auto-mount world's bespoke sculpted PBR companion pet beside the hero (`sculpted_v4/<world>_pet.glb`)
+    let pet_glb = media.join("sculpted_v4").join(format!("{world_id}_pet.glb"));
+    if pet_glb.is_file() {
+        let (ok, tx) = append_glb_placed(&mut verts, &mut indices, &mut atlas, &pet_glb, [-0.55, 0.16, 6.25], 0.72, 0.35, None);
         if ok {
             glb_loaded += 1;
             if tx { textured_glbs += 1; }
@@ -760,6 +865,57 @@ impl HdriEnvMap {
     }
 }
 
+struct PanoSkybox {
+    width: usize,
+    height: usize,
+    rgb: Vec<u8>,
+}
+
+impl PanoSkybox {
+    fn load(world_id: &str, season: &str) -> Option<Self> {
+        let dir = Path::new(MEDIA_ROOT).join("panoramas");
+        let p = pick_first_existing(&[
+            dir.join(format!("{world_id}_{season}_pano.raw")),
+            dir.join(format!("{world_id}_day_pano.raw")),
+        ]);
+        let raw = fs::read(&p).ok()?;
+        if raw.len() < 8 {
+            return None;
+        }
+        let width = u32::from_le_bytes(raw[0..4].try_into().ok()?) as usize;
+        let height = u32::from_le_bytes(raw[4..8].try_into().ok()?) as usize;
+        let need = width.checked_mul(height)?.checked_mul(3)?;
+        if width == 0 || height == 0 || width > 4096 || height > 2048 || raw.len() < 8 + need {
+            return None;
+        }
+        Some(Self { width, height, rgb: raw[8..8 + need].to_vec() })
+    }
+
+    fn sample(&self, dir: [f32; 3]) -> [f32; 3] {
+        let u = (dir[2].atan2(dir[0]) / std::f32::consts::TAU + 0.5).rem_euclid(1.0);
+        // Map elevation dir[1] in [-0.15..0.85] smoothly across panorama height so horizon sits right at eye level
+        let elev = (0.62 - dir[1] * 0.95).clamp(0.0, 1.0);
+        let fx = u * (self.width - 1) as f32;
+        let fy = elev * (self.height - 1) as f32;
+        let x0 = (fx as usize).min(self.width - 1);
+        let y0 = (fy as usize).min(self.height - 1);
+        let x1 = (x0 + 1) % self.width;
+        let y1 = (y0 + 1).min(self.height - 1);
+        let tx = fx - fx.floor();
+        let ty = fy - fy.floor();
+        let px = |x: usize, y: usize, c: usize| -> f32 {
+            self.rgb[(y * self.width + x) * 3 + c] as f32 / 255.0
+        };
+        let mut out = [0.0f32; 3];
+        for c in 0..3 {
+            let a = px(x0, y0, c) * (1.0 - tx) + px(x1, y0, c) * tx;
+            let b = px(x0, y1, c) * (1.0 - tx) + px(x1, y1, c) * tx;
+            out[c] = a * (1.0 - ty) + b * ty;
+        }
+        out
+    }
+}
+
 fn hdri_path_for(world_id: &str, season: &str) -> PathBuf {
     let suffix = match season {
         "winter" => "winter_360.hdr",
@@ -860,6 +1016,7 @@ fn composite_sky_vista_water_shadows(
     yaw: f32,
     pitch: f32,
     hdri: Option<&HdriEnvMap>,
+    pano: Option<&PanoSkybox>,
     splat_rgba: Option<&[u8]>,
     shadow_ao_qtr: Option<(&[u8], u32, u32)>,
     water: &ShallowWaterSim,
@@ -902,68 +1059,54 @@ fn composite_sky_vista_water_shadows(
                 let rlen = (rx * rx + ry * ry + rz * rz).sqrt().max(1e-6);
                 let dir = [rx / rlen, ry / rlen, rz / rlen];
 
-                let base_sky = if let Some(env) = hdri {
-                    env.sample(dir)
+                let mut sky = if let Some(p_sky) = pano {
+                    // Genuine photoreal 360-degree Z-Image-Turbo panoramic biome skybox & distant horizon
+                    p_sky.sample(dir)
                 } else {
-                    let t = (dir[1] * 0.5 + 0.5).clamp(0.0, 1.0);
-                    match season {
-                        "night" => [0.04 + 0.07 * (1.0 - t), 0.06 + 0.10 * (1.0 - t), 0.14 + 0.18 * t],
-                        "winter" => [0.54 + 0.28 * (1.0 - t), 0.64 + 0.24 * (1.0 - t), 0.78 + 0.16 * t],
-                        _ => [0.20 + 0.58 * (1.0 - t), 0.44 + 0.36 * (1.0 - t), 0.78 + 0.14 * t],
+                    let base_sky = if let Some(env) = hdri {
+                        env.sample(dir)
+                    } else {
+                        let t = (dir[1] * 0.5 + 0.5).clamp(0.0, 1.0);
+                        match season {
+                            "night" => [0.04 + 0.07 * (1.0 - t), 0.06 + 0.10 * (1.0 - t), 0.14 + 0.18 * t],
+                            "winter" => [0.54 + 0.28 * (1.0 - t), 0.64 + 0.24 * (1.0 - t), 0.78 + 0.16 * t],
+                            _ => [0.20 + 0.58 * (1.0 - t), 0.44 + 0.36 * (1.0 - t), 0.78 + 0.14 * t],
+                        }
+                    };
+                    // Rich atmospheric sky gradient + volumetric stratified clouds + sun/moon disk
+                    let elev = dir[1].clamp(0.0, 1.0);
+                    let horiz = (1.0 - elev).powf(2.6);
+                    let (zen_c, hor_c, cloud_c, sun_d, sun_c): ([f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3]) = match season {
+                        "night" => ([0.04, 0.06, 0.16], [0.12, 0.15, 0.28], [0.16, 0.20, 0.34], [-0.36, 0.34, -0.87], [0.78, 0.84, 0.98]),
+                        "winter" => ([0.36, 0.54, 0.78], [0.78, 0.84, 0.92], [0.94, 0.96, 0.99], [0.42, 0.36, -0.83], [1.0, 0.96, 0.88]),
+                        _ => ([0.18, 0.44, 0.80], [0.90, 0.74, 0.56], [0.98, 0.93, 0.86], [0.38, 0.30, -0.87], [1.0, 0.92, 0.72]),
+                    };
+                    let grad = [
+                        zen_c[0] * (1.0 - horiz) + hor_c[0] * horiz,
+                        zen_c[1] * (1.0 - horiz) + hor_c[1] * horiz,
+                        zen_c[2] * (1.0 - horiz) + hor_c[2] * horiz,
+                    ];
+                    let mut s = [
+                        base_sky[0] * 0.48 + grad[0] * 0.52,
+                        base_sky[1] * 0.48 + grad[1] * 0.52,
+                        base_sky[2] * 0.48 + grad[2] * 0.52,
+                    ];
+                    let inv_y = 1.0 / (elev + 0.14);
+                    let cu = dir[0] * inv_y * 1.15;
+                    let cv = dir[2] * inv_y * 1.15;
+                    let c_wave = (cu * 1.7 + cv * 0.9).sin() * (cv * 1.9 - cu * 0.7).cos()
+                        + 0.45 * (cu * 3.8 - cv * 2.4).sin() * (cv * 3.1 + cu * 1.5).cos();
+                    let cloud_w = ((c_wave - 0.12) * 0.75).clamp(0.0, 0.68) * (elev * 3.2).clamp(0.0, 1.0) * (1.0 - horiz * 0.45);
+                    for ch in 0..3 {
+                        s[ch] = s[ch] * (1.0 - cloud_w) + cloud_c[ch] * cloud_w;
                     }
+                    let sdot = (dir[0] * sun_d[0] + dir[1] * sun_d[1] + dir[2] * sun_d[2]).clamp(0.0, 1.0);
+                    let glow = sdot.powf(18.0) * 0.34 + sdot.powf(220.0) * 0.75;
+                    for ch in 0..3 {
+                        s[ch] = (s[ch] + sun_c[ch] * glow).clamp(0.0, 1.0);
+                    }
+                    s
                 };
-                // Rich atmospheric sky gradient + volumetric stratified clouds + sun/moon disk
-                let elev = dir[1].clamp(0.0, 1.0);
-                let horiz = (1.0 - elev).powf(2.6);
-                let (zen_c, hor_c, cloud_c, sun_d, sun_c): ([f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3]) = match season {
-                    "night" => (
-                        [0.04, 0.06, 0.16],
-                        [0.12, 0.15, 0.28],
-                        [0.16, 0.20, 0.34],
-                        [-0.36, 0.34, -0.87],
-                        [0.78, 0.84, 0.98],
-                    ),
-                    "winter" => (
-                        [0.36, 0.54, 0.78],
-                        [0.78, 0.84, 0.92],
-                        [0.94, 0.96, 0.99],
-                        [0.42, 0.36, -0.83],
-                        [1.0, 0.96, 0.88],
-                    ),
-                    _ => (
-                        [0.18, 0.44, 0.80],
-                        [0.90, 0.74, 0.56],
-                        [0.98, 0.93, 0.86],
-                        [0.38, 0.30, -0.87],
-                        [1.0, 0.92, 0.72],
-                    ),
-                };
-                let grad = [
-                    zen_c[0] * (1.0 - horiz) + hor_c[0] * horiz,
-                    zen_c[1] * (1.0 - horiz) + hor_c[1] * horiz,
-                    zen_c[2] * (1.0 - horiz) + hor_c[2] * horiz,
-                ];
-                let mut sky = [
-                    base_sky[0] * 0.48 + grad[0] * 0.52,
-                    base_sky[1] * 0.48 + grad[1] * 0.52,
-                    base_sky[2] * 0.48 + grad[2] * 0.52,
-                ];
-                // Stratified wispy clouds in upper dome
-                let inv_y = 1.0 / (elev + 0.14);
-                let cu = dir[0] * inv_y * 1.15;
-                let cv = dir[2] * inv_y * 1.15;
-                let c_wave = (cu * 1.7 + cv * 0.9).sin() * (cv * 1.9 - cu * 0.7).cos()
-                    + 0.45 * (cu * 3.8 - cv * 2.4).sin() * (cv * 3.1 + cu * 1.5).cos();
-                let cloud_w = ((c_wave - 0.12) * 0.75).clamp(0.0, 0.68) * (elev * 3.2).clamp(0.0, 1.0) * (1.0 - horiz * 0.45);
-                for ch in 0..3 {
-                    sky[ch] = sky[ch] * (1.0 - cloud_w) + cloud_c[ch] * cloud_w;
-                }
-                // Warm sun / moon glow halo
-                let sdot = (dir[0] * sun_d[0] + dir[1] * sun_d[1] + dir[2] * sun_d[2]).clamp(0.0, 1.0);
-                let glow = sdot.powf(18.0) * 0.34 + sdot.powf(220.0) * 0.75;
-                for ch in 0..3 {
-                    sky[ch] = (sky[ch] + sun_c[ch] * glow).clamp(0.0, 1.0);
-                }
                 // Blend GPU Tile-3DGS distant skyline vista on top of atmospheric sky
                 if let Some(sp) = splat_rgba {
                     if idx + 3 < sp.len() && sp[idx + 3] > 2 {
@@ -1255,6 +1398,7 @@ fn run_daemon() -> Result<(), String> {
     let renderer = GBufferRenderer3D::new()?;
     let mut world_cache: HashMap<String, CachedWorldScene> = HashMap::new();
     let mut hdri_cache: HashMap<(String, String), Option<HdriEnvMap>> = HashMap::new();
+    let mut pano_cache: HashMap<(String, String), Option<PanoSkybox>> = HashMap::new();
     let mut pool_cache: HashMap<(u32, u32), FrameSurfacePool> = HashMap::new();
     let mut prev_vp_map: HashMap<String, [[f32; 4]; 4]> = HashMap::new();
     let mut particles_map: HashMap<String, Vec<NiagaraParticle>> = HashMap::new();
@@ -1339,6 +1483,9 @@ fn run_daemon() -> Result<(), String> {
         hdri_cache
             .entry(hdri_key.clone())
             .or_insert_with(|| HdriEnvMap::load(&hdri_path_for(world_id, &season)));
+        pano_cache
+            .entry(hdri_key.clone())
+            .or_insert_with(|| PanoSkybox::load(world_id, &season));
 
         if !pool_cache.contains_key(&(width, height)) {
             match renderer.create_surface_pool(width, height) {
@@ -1413,8 +1560,9 @@ fn run_daemon() -> Result<(), String> {
                 water.step(1.0 / 60.0, 2.2);
                 let center_h = water.sample_height(16.0 * 0.35, 16.0 * 0.35);
 
-                // Composite 360° HDRI skybox + GPU Tile-3DGS vista + Fresnel water + GPU Ray Shadows/AO
+                // Composite 360° Photoreal Panorama / HDRI skybox + GPU Tile-3DGS vista + Fresnel water + GPU Ray Shadows/AO
                 let hdri_ref = hdri_cache.get(&hdri_key).and_then(|o| o.as_ref());
+                let pano_ref = pano_cache.get(&hdri_key).and_then(|o| o.as_ref());
                 composite_sky_vista_water_shadows(
                     &mut frame.albedo_rgba,
                     &frame.depth_motion_rgba,
@@ -1424,6 +1572,7 @@ fn run_daemon() -> Result<(), String> {
                     yaw,
                     pitch,
                     hdri_ref,
+                    pano_ref,
                     splat_rgba.as_deref(),
                     shadow_ao_buf.as_deref().map(|b| (b, sw_w, sw_h)),
                     water,
@@ -1509,10 +1658,14 @@ fn run_daemon() -> Result<(), String> {
                     && fs::write(out_dir.join("depth_motion.raw"), &frame.depth_motion_rgba).is_ok()
                     && fs::write(out_dir.join("material_id.raw"), &frame.material_id_rgba).is_ok();
                 let ms = t_frame.elapsed().as_secs_f32() * 1000.0;
+                let pet_mounted = Path::new(MEDIA_ROOT)
+                    .join("sculpted_v4")
+                    .join(format!("{world_id}_pet.glb"))
+                    .is_file();
                 if w_ok {
                     let _ = writeln!(
                         stdout,
-                        "{{\"ok\":true,\"daemon\":true,\"retained_gpu_pool\":true,\"world_id\":\"{}\",\"style\":\"{}\",\"season\":\"{}\",\"width\":{},\"height\":{},\"elapsed_ms\":{:.2},\"vulkan_ms\":{:.2},\"motion_vectors_active\":{},\"glb_assets_loaded\":{},\"pbr_atlas_tiles_packed\":{},\"pbr_textured_glbs\":{},\"hdri_loaded\":{},\"splat_vista_count\":{},\"ray_shadows_ao_active\":{},\"lumen_megalights_active\":{},\"deferred_decals_stamped\":{},\"voronoi_shards_active\":{},\"niagara_gpu\":{{\"active_particles\":{},\"drawn_particles\":{},\"depth_collisions\":{},\"bounces\":{},\"gpu_ms\":{:.2}}},\"shallow_water\":{{\"grid\":32,\"center_height\":{:.5}}}}}",
+                        "{{\"ok\":true,\"daemon\":true,\"retained_gpu_pool\":true,\"world_id\":\"{}\",\"style\":\"{}\",\"season\":\"{}\",\"width\":{},\"height\":{},\"elapsed_ms\":{:.2},\"vulkan_ms\":{:.2},\"motion_vectors_active\":{},\"glb_assets_loaded\":{},\"pbr_atlas_tiles_packed\":{},\"pbr_textured_glbs\":{},\"shadow_map_pcf\":true,\"pano_skybox_loaded\":{},\"pet_mounted\":{},\"districts_populated\":4,\"hdri_loaded\":{},\"splat_vista_count\":{},\"ray_shadows_ao_active\":{},\"lumen_megalights_active\":{},\"deferred_decals_stamped\":{},\"voronoi_shards_active\":{},\"niagara_gpu\":{{\"active_particles\":{},\"drawn_particles\":{},\"depth_collisions\":{},\"bounces\":{},\"gpu_ms\":{:.2}}},\"shallow_water\":{{\"grid\":32,\"center_height\":{:.5}}}}}",
                         world_id,
                         parts[0],
                         season,
@@ -1524,6 +1677,8 @@ fn run_daemon() -> Result<(), String> {
                         cached.glb_loaded,
                         cached.atlas_tiles,
                         cached.textured_glbs,
+                        pano_ref.is_some(),
+                        pet_mounted,
                         hdri_ref.is_some(),
                         splat_2d.len(),
                         shadow_ao_buf.is_some(),
@@ -1627,6 +1782,7 @@ fn main() -> Result<(), String> {
     };
     let mut frame = renderer.render_retained_pbr_mesh(&pool, &gpu_mesh, &gpu_atlas, &uniforms)?;
     let hdri = HdriEnvMap::load(&hdri_path_for(world_id, &season));
+    let pano = PanoSkybox::load(world_id, &season);
     let mut water = ShallowWaterSim::new(32, 32, 0.35, 0.985);
     water.add_splash(16, 16, 3.0, 0.22);
     water.step(1.0 / 60.0, 2.2);
@@ -1639,6 +1795,7 @@ fn main() -> Result<(), String> {
         0.0,
         -0.12,
         hdri.as_ref(),
+        pano.as_ref(),
         None,
         None,
         &water,

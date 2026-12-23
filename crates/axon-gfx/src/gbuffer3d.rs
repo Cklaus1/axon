@@ -905,6 +905,88 @@ pub struct FrameUniforms {
 unsafe impl Zeroable for FrameUniforms {}
 unsafe impl Pod for FrameUniforms {}
 
+/// Separate shadow-pass uniform (FrameUniforms ABI unchanged).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ShadowUniforms {
+    pub light_view_proj: [[f32; 4]; 4],
+}
+// SAFETY: repr(C) packed float arrays.
+unsafe impl Zeroable for ShadowUniforms {}
+unsafe impl Pod for ShadowUniforms {}
+
+/// Orthographic light view-proj covering world bounds [-28..28, -28..28, -20..70]
+/// for a directional light whose direction *to* the sun is `sun_dir`.
+/// `fwd` points FROM the sun TOWARD the scene (`-normalize(sun_dir)`), placing `eye` above the scene looking down.
+pub fn compute_shadow_light_view_proj(sun_dir: [f32; 3]) -> [[f32; 4]; 4] {
+    let len = (sun_dir[0] * sun_dir[0] + sun_dir[1] * sun_dir[1] + sun_dir[2] * sun_dir[2]).sqrt();
+    let fwd = if len > 1e-6 {
+        [-sun_dir[0] / len, -sun_dir[1] / len, -sun_dir[2] / len]
+    } else {
+        [0.0, -1.0, 0.0]
+    };
+    let up_hint = if fwd[1].abs() > 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let mut right = [
+        fwd[1] * up_hint[2] - fwd[2] * up_hint[1],
+        fwd[2] * up_hint[0] - fwd[0] * up_hint[2],
+        fwd[0] * up_hint[1] - fwd[1] * up_hint[0],
+    ];
+    let rl = (right[0] * right[0] + right[1] * right[1] + right[2] * right[2]).sqrt().max(1e-6);
+    right = [right[0] / rl, right[1] / rl, right[2] / rl];
+    let up = [
+        right[1] * fwd[2] - right[2] * fwd[1],
+        right[2] * fwd[0] - right[0] * fwd[2],
+        right[0] * fwd[1] - right[1] * fwd[0],
+    ];
+    // Light eye far enough that the whole box is in front of it.
+    let eye = [-fwd[0] * 200.0, -fwd[1] * 200.0, -fwd[2] * 200.0];
+    let mut mins = [f32::MAX; 3];
+    let mut maxs = [f32::MIN; 3];
+    for &x in &[-28.0f32, 28.0] {
+        for &y in &[-28.0f32, 28.0] {
+            for &z in &[-20.0f32, 70.0] {
+                let p = [x, y, z];
+                let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
+                let v = [
+                    d[0] * right[0] + d[1] * right[1] + d[2] * right[2],
+                    d[0] * up[0] + d[1] * up[1] + d[2] * up[2],
+                    d[0] * fwd[0] + d[1] * fwd[1] + d[2] * fwd[2],
+                ];
+                for i in 0..3 { mins[i] = mins[i].min(v[i]); maxs[i] = maxs[i].max(v[i]); }
+            }
+        }
+    }
+    // Column-major 4x4 orthographic matrix for WGSL mat4x4<f32> (m[col][row]):
+    // Maps x,y to [-1,1] and z to [0,1] (wgpu NDC depth convention).
+    let mut m = [[0.0f32; 4]; 4];
+    for (row, basis) in [(0usize, right), (1, up), (2, fwd)] {
+        let (lo, hi) = (mins[row], maxs[row].max(mins[row] + 1e-4));
+        let (scale, shift) = if row == 2 {
+            let s = 1.0 / (hi - lo);
+            (s, -lo * s)
+        } else {
+            let s = 2.0 / (hi - lo);
+            (s, -(lo + hi) * s * 0.5)
+        };
+        for c in 0..3 {
+            m[c][row] = basis[c] * scale;
+        }
+        m[3][row] = -(eye[0] * basis[0] + eye[1] * basis[1] + eye[2] * basis[2]) * scale + shift;
+    }
+    m[3][3] = 1.0;
+    m
+}
+
+const SHADOW_PASS_WGSL: &str = r#"
+struct ShadowUniforms { light_view_proj: mat4x4<f32>, };
+@group(0) @binding(0) var<uniform> shadow_u: ShadowUniforms;
+struct VsIn { @location(0) pos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) col: vec3<f32>, @location(3) uv2: vec2<f32>, };
+@vertex
+fn vs_main(v: VsIn) -> @builtin(position) vec4<f32> {
+    return shadow_u.light_view_proj * vec4<f32>(v.pos, 1.0);
+}
+"#;
+
 pub struct GBufferFrame {
     pub width: u32,
     pub height: u32,
@@ -1355,6 +1437,13 @@ var<uniform> u: Uniforms;
 var albedo_atlas: texture_2d<f32>;
 @group(0) @binding(2)
 var atlas_sampler: sampler;
+struct ShadowUniforms { light_view_proj: mat4x4<f32> };
+@group(0) @binding(3)
+var<uniform> shadow_u: ShadowUniforms;
+@group(0) @binding(4)
+var shadow_map: texture_depth_2d;
+@group(0) @binding(5)
+var shadow_sampler: sampler_comparison;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -1371,6 +1460,7 @@ struct VsOut {
     @location(3) cur_clip: vec4<f32>,
     @location(4) prev_clip: vec4<f32>,
     @location(5) uv: vec2<f32>,
+    @location(6) light_clip: vec4<f32>,
 };
 
 @vertex
@@ -1386,6 +1476,7 @@ fn vs_main(v: VsIn) -> VsOut {
     out.cur_clip = cp;
     out.prev_clip = pp;
     out.uv = v.uv2;
+    out.light_clip = shadow_u.light_view_proj * wp;
     return out;
 }
 
@@ -1395,6 +1486,23 @@ struct FsOut {
     @location(2) depth_motion: vec4<f32>,
     @location(3) material_id: vec4<f32>,
 };
+
+fn pcf_shadow(light_clip: vec4<f32>, bias: f32) -> f32 {
+    let ndc = light_clip.xy / max(abs(light_clip.w), 1e-4);
+    let uv = ndc * vec2<f32>(0.5, -0.5) + vec2<f32>(0.5);
+    let depth = light_clip.z / max(abs(light_clip.w), 1e-4);
+    let texel = 1.0 / 1024.0;
+    let in_bounds = uv.x >= 0.01 && uv.x <= 0.99 && uv.y >= 0.01 && uv.y <= 0.99 && depth > 0.001 && depth < 0.999;
+    let clamped_uv = clamp(uv, vec2<f32>(0.002), vec2<f32>(0.998));
+    let cmp_d = clamp(depth - bias, 0.0, 1.0);
+    var acc: f32 = 0.0;
+    for (var dx: i32 = -1; dx <= 1; dx = dx + 1) {
+        for (var dy: i32 = -1; dy <= 1; dy = dy + 1) {
+            acc = acc + textureSampleCompare(shadow_map, shadow_sampler, clamped_uv + vec2<f32>(f32(dx), f32(dy)) * texel, cmp_d);
+        }
+    }
+    return select(1.0, acc / 9.0, in_bounds);
+}
 
 fn hash21(p: vec2<f32>) -> f32 {
     let q = fract(p * vec2<f32>(123.34, 456.21));
@@ -1493,12 +1601,17 @@ fn fs_main(in: VsOut) -> FsOut {
     let spec = spec_col * pow(ndoth, spec_pow) * (0.28 + 0.52 * (1.0 - roughness)) * ndotl;
     let rim = mix(vec3<f32>(0.36, 0.52, 0.78), vec3<f32>(0.18, 0.30, 0.62), night) * fresnel * 0.24 * hemi;
 
+    // 3x3 PCF shadow: modulate only direct sun diffuse+specular; hemisphere (hemi) & rim untouched.
+    let shadow_bias = 0.002 + 0.004 * (1.0 - ndotl);
+    let pcf_vis = pcf_shadow(in.light_clip, shadow_bias);
+    let sun_atten = 0.38 + 0.62 * pcf_vis;
+
     // Linearize albedo slightly before physically-motivated lighting, then ACES + sRGB encode
     let lin_albedo = pow(albedo, vec3<f32>(1.6));
-    let day_light = vec3<f32>(0.32, 0.40, 0.54) * hemi + vec3<f32>(1.38, 1.16, 0.88) * ndotl;
-    let night_light = vec3<f32>(0.10, 0.10, 0.26) * hemi + vec3<f32>(0.46, 0.42, 0.85) * ndotl * 0.55;
+    let day_light = vec3<f32>(0.32, 0.40, 0.54) * hemi + vec3<f32>(1.38, 1.16, 0.88) * ndotl * sun_atten;
+    let night_light = vec3<f32>(0.10, 0.10, 0.26) * hemi + vec3<f32>(0.46, 0.42, 0.85) * ndotl * 0.55 * sun_atten;
     let gi = mix(day_light, night_light, night);
-    let hdr_lit = lin_albedo * gi + spec + rim;
+    let hdr_lit = lin_albedo * gi + spec * sun_atten + rim;
     let graded = pow(aces_filmic(hdr_lit * 1.15), vec3<f32>(1.0 / 1.95));
     let lit = select(graded, albedo, is_signage);
 
@@ -1542,6 +1655,13 @@ pub struct GBufferRenderer3D {
     bgl: wgpu::BindGroupLayout,
     optics_compute_pipeline: wgpu::ComputePipeline,
     optics_bgl: wgpu::BindGroupLayout,
+    shadow_pipeline: wgpu::RenderPipeline,
+    shadow_bgl: wgpu::BindGroupLayout,
+    #[allow(dead_code)]
+    shadow_tex: wgpu::Texture,
+    shadow_view: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    shadow_ubuf: wgpu::Buffer,
 }
 
 impl GBufferRenderer3D {
@@ -1837,6 +1957,24 @@ impl GBufferRenderer3D {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { multisampled: false, view_dimension: wgpu::TextureViewDimension::D2, sample_type: wgpu::TextureSampleType::Depth },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
             ],
         });
         let pbr_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1865,7 +2003,7 @@ impl GBufferRenderer3D {
             vertex: wgpu::VertexState {
                 module: &pbr_shader,
                 entry_point: "vs_main",
-                buffers: &[pbr_vbuf_layout],
+                buffers: &[pbr_vbuf_layout.clone()],
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
@@ -1891,6 +2029,81 @@ impl GBufferRenderer3D {
             cache: None,
         });
 
+        // --- Persistent 1024x1024 shadow map + depth-only pipeline (allocated once) ---
+        let shadow_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("shadow-map"),
+            size: wgpu::Extent3d { width: 1024, height: 1024, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Depth32Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let shadow_view = shadow_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("shadow-map-view"),
+            format: Some(wgpu::TextureFormat::Depth32Float),
+            dimension: Some(wgpu::TextureViewDimension::D2),
+            ..Default::default()
+        });
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("shadow-comparison-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let shadow_ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow-uniforms"),
+            size: std::mem::size_of::<ShadowUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("gbuffer3d-shadow-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(SHADOW_PASS_WGSL.into()),
+        });
+        let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("gbuffer3d-shadow-bgl"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::VERTEX,
+                ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                count: None,
+            }],
+        });
+        let shadow_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("gbuffer3d-shadow-pl"),
+            bind_group_layouts: &[&shadow_bgl],
+            push_constant_ranges: &[],
+        });
+        let shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("gbuffer3d-shadow-pipeline"),
+            layout: Some(&shadow_pl),
+            vertex: wgpu::VertexState {
+                module: &shadow_shader,
+                entry_point: "vs_main",
+                buffers: &[pbr_vbuf_layout.clone()],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         Ok(Self {
             device,
             queue,
@@ -1902,6 +2115,12 @@ impl GBufferRenderer3D {
             bgl,
             optics_compute_pipeline,
             optics_bgl,
+            shadow_pipeline,
+            shadow_bgl,
+            shadow_tex,
+            shadow_view,
+            shadow_sampler,
+            shadow_ubuf,
         })
     }
 
@@ -2275,6 +2494,15 @@ impl GBufferRenderer3D {
         uniforms: &FrameUniforms,
     ) -> Result<GBufferFrame, String> {
         self.queue.write_buffer(&pool.ubuf, 0, bytemuck::bytes_of(uniforms));
+        let shadow_uniforms = ShadowUniforms {
+            light_view_proj: compute_shadow_light_view_proj(uniforms.sun_dir_tod[..3].try_into().unwrap_or([0.0, 1.0, 0.0])),
+        };
+        self.queue.write_buffer(&self.shadow_ubuf, 0, bytemuck::bytes_of(&shadow_uniforms));
+        let shadow_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("shadow_bg"),
+            layout: &self.shadow_bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: self.shadow_ubuf.as_entire_binding() }],
+        });
         let pbr_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pool_pbr_bg"),
             layout: &self.pbr_bgl,
@@ -2282,11 +2510,33 @@ impl GBufferRenderer3D {
                 wgpu::BindGroupEntry { binding: 0, resource: pool.ubuf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&atlas.view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&atlas.sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: self.shadow_ubuf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&self.shadow_view) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&self.shadow_sampler) },
             ],
         });
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("pool_pbr_enc"),
         });
+        // Shadow depth pass FIRST (1024x1024), same encoder.
+        {
+            let mut sp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("shadow_depth_pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_view,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            sp.set_pipeline(&self.shadow_pipeline);
+            sp.set_bind_group(0, &shadow_bg, &[]);
+            sp.set_vertex_buffer(0, mesh.vbuf.slice(..));
+            sp.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
+            sp.draw_indexed(0..mesh.index_count, 0, 0..1);
+        }
         {
             let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("pool_pbr_pass"),
