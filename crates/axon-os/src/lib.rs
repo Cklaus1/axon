@@ -84,6 +84,7 @@ pub mod shield_kernel_enforcer;
 pub mod shield_agent_canary;
 pub mod shield_capture;
 pub mod shield_dpi;
+pub mod shield_enterprise;
 pub mod shield_feeds_egress;
 pub mod shield_live;
 pub mod shield_stateful;
