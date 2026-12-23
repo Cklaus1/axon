@@ -5258,9 +5258,67 @@ pub fn try_lower_ts_numeric_compute_to_c(dynamic_ts_src: &str) -> Option<String>
             } else {
                 return None;
             };
-            c_out.push_str(&format!(
-                "  for (int64_t {iv} = (int64_t)({init_c}); {cond_c}; {step_c}) {{ {body_c} }}\n"
-            ));
+            // Wave 27B: hoisted O(1) bounds-check fast path for canonical
+            // upward monotonic loops with a single array store / accumulation.
+            let fast: Option<(bool, String, String, String, String)> = (|| {
+                let cond_raw = parts[1].trim();
+                let (inclusive, lhs, bound_e) = if let Some((l, r)) = cond_raw.split_once("<=") {
+                    (true, l, r.trim())
+                } else if let Some((l, r)) = cond_raw.split_once('<') {
+                    (false, l, r.trim())
+                } else { return None; };
+                if lhs.trim() != iv { return None; }
+                let step_raw = parts[2].trim();
+                let step_e = if let Some((l, r)) = step_raw.split_once("+=") {
+                    if l.trim() != iv { return None; }
+                    r.trim()
+                } else if step_raw == format!("{iv}++") || step_raw == format!("++{iv}") {
+                    "1"
+                } else { return None; };
+                let bound_c = ts_clean_num_expr_with_ints_and_fvars(bound_e, &arr_lens, &float_arrays, &int_arrays, &int32_arrays, &byte_arrays, None, Some(&float_vars))?;
+                let step_c2 = ts_clean_num_expr_with_ints_and_fvars(step_e, &arr_lens, &float_arrays, &int_arrays, &int32_arrays, &byte_arrays, None, Some(&float_vars))?;
+                if let Some((l, r)) = body_s.split_once("+=") {
+                    let acc = l.trim();
+                    if !is_valid_py_ident(acc) || arr_lens.contains_key(acc) { return None; }
+                    let rt = r.trim();
+                    let lb = rt.find('[')?;
+                    let arr = rt[..lb].trim();
+                    let len_c = arr_lens.get(arr)?;
+                    if !rt.ends_with(']') || rt[lb + 1..rt.len() - 1].trim() != iv { return None; }
+                    if float_arrays.contains(arr) && int_vars.contains(acc) { return None; }
+                    let elem = if float_arrays.contains(arr) {
+                        format!("{arr}[{iv}]")
+                    } else {
+                        format!("(int64_t){arr}[{iv}]")
+                    };
+                    Some((inclusive, bound_c, step_c2, len_c.clone(), format!("{acc} += {elem};")))
+                } else if let Some(eq) = find_top_level_assign(body_s) {
+                    let l = body_s[..eq].trim();
+                    let r = body_s[eq + 1..].trim();
+                    let lb = l.find('[')?;
+                    let arr = l[..lb].trim();
+                    let len_c = arr_lens.get(arr)?;
+                    if !l.ends_with(']') || l[lb + 1..l.len() - 1].trim() != iv { return None; }
+                    let rc = ts_clean_num_expr_with_ints_and_fvars(r, &arr_lens, &float_arrays, &int_arrays, &int32_arrays, &byte_arrays, None, Some(&float_vars))?;
+                    if rc.contains("__axon_err") { return None; }
+                    let cast = if int32_arrays.contains(arr) { "(int32_t)(int64_t)" } else { "" };
+                    Some((inclusive, bound_c, step_c2, len_c.clone(), format!("{arr}[{iv}] = {cast}({rc});")))
+                } else { None }
+            })();
+            if let Some((inclusive, bound_c, step_c2, len_c, fast_body)) = fast {
+                let lim_setup = if inclusive {
+                    format!("int64_t __ax_lim = (int64_t)({bound_c}); int __ax_lim_ok = (__ax_lim >= 0);")
+                } else {
+                    format!("int64_t __ax_raw_lim = (int64_t)({bound_c}); int __ax_lim_ok = (__ax_raw_lim > 0); int64_t __ax_lim = __ax_lim_ok ? (__ax_raw_lim - 1) : 0;")
+                };
+                c_out.push_str(&format!(
+                    "  {{ int64_t __ax_init = (int64_t)({init_c}); {lim_setup} int64_t __ax_step = (int64_t)({step_c2}); if (!__axon_err && __ax_step > 0 && __ax_init >= 0 && __ax_lim_ok && (size_t)__ax_lim < {len_c} && __ax_lim <= INT64_MAX - __ax_step) {{ for (int64_t {iv} = __ax_init; {iv} <= __ax_lim; {iv} += __ax_step) {{ {fast_body} }} }} else {{ for (int64_t {iv} = (int64_t)({init_c}); {cond_c}; {step_c}) {{ {body_c} }} }} }}\n"
+                ));
+            } else {
+                c_out.push_str(&format!(
+                    "  for (int64_t {iv} = (int64_t)({init_c}); {cond_c}; {step_c}) {{ {body_c} }}\n"
+                ));
+            }
             continue;
         }
         // Block `for (let i = ...; ...; ...) {`
@@ -5957,6 +6015,11 @@ main();
         let c = try_lower_ts_numeric_compute_to_c(ts_sieve).expect("ts sieve should lower natively");
         assert!(c.contains("uint8_t *flags"));
         assert!(c.contains("free(flags);"));
+        // Wave 27B hoisted fast path + checked fallback.
+        assert!(c.contains("INT64_MAX - __ax_step"), "fast path missing: {c}");
+        assert!(c.contains("flags[j] = (0)"), "unchecked fast store missing: {c}");
+        assert!(c.contains("count += (int64_t)flags[k]"), "unchecked fast accum missing: {c}");
+        assert!(c.contains("__ax_i < 0"), "checked fallback missing: {c}");
 
         // Dynamic/async TS, bitwise ops, float->int truncation, and block comments must fail closed to Node/Bun
         let async_ts = "async function main() { const r = await fetch('http://x'); for (let i = 0; i < 3; i++) console.log(r); }\nmain();\n";
