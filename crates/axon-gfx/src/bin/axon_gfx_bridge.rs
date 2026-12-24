@@ -1439,8 +1439,95 @@ struct CachedWorldScene {
     glb_loaded: usize,
     atlas_tiles: usize,
     textured_glbs: usize,
+    pet_mounted: bool,
     shadow_tris: Vec<GpuTriangle>,
     splats: Vec<RawSplat>,
+}
+
+#[cfg(unix)]
+struct ShmRingMmap {
+    ptr: *mut u8,
+    len: usize,
+    slot_stride: usize,
+    num_slots: usize,
+}
+
+#[cfg(unix)]
+impl ShmRingMmap {
+    fn open_from_env() -> Option<Self> {
+        use std::os::unix::io::AsRawFd;
+        let path = std::env::var("AXON_SHM_RING_PATH").ok()?;
+        if path.trim().is_empty() {
+            return None;
+        }
+        let slot_stride = std::env::var("AXON_SHM_SLOT_BYTES")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&v| v >= 64 * 64 * 12)
+            .unwrap_or(2560 * 1440 * 12);
+        let file = fs::OpenOptions::new().read(true).write(true).open(&path).ok()?;
+        let len = file.metadata().ok()?.len() as usize;
+        if len < slot_stride {
+            return None;
+        }
+        let num_slots = len / slot_stride;
+        extern "C" {
+            fn mmap(
+                addr: *mut std::ffi::c_void,
+                len: usize,
+                prot: i32,
+                flags: i32,
+                fd: i32,
+                offset: i64,
+            ) -> *mut std::ffi::c_void;
+        }
+        const PROT_READ_WRITE: i32 = 3;
+        const MAP_SHARED: i32 = 1;
+        let raw = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                PROT_READ_WRITE,
+                MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if raw.is_null() || raw as isize == -1 {
+            return None;
+        }
+        Some(Self {
+            ptr: raw as *mut u8,
+            len,
+            slot_stride,
+            num_slots,
+        })
+    }
+
+    fn slot_mut(&mut self, slot_idx: usize, byte_len: usize) -> Option<&mut [u8]> {
+        if slot_idx >= self.num_slots || byte_len > self.slot_stride {
+            return None;
+        }
+        let off = slot_idx.checked_mul(self.slot_stride)?;
+        if off.checked_add(byte_len)? > self.len {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts_mut(self.ptr.add(off), byte_len) })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for ShmRingMmap {
+    fn drop(&mut self) {
+        extern "C" {
+            fn munmap(addr: *mut std::ffi::c_void, len: usize) -> i32;
+        }
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                let _ = munmap(self.ptr as *mut std::ffi::c_void, self.len);
+            }
+        }
+    }
 }
 
 fn world_dynamic_lights(world_id: &str, season: &str) -> Vec<DynamicLight> {
@@ -1497,6 +1584,8 @@ fn run_daemon() -> Result<(), String> {
     let mut splat_cache: HashMap<(String, u32, u32, i32, i32, i32, i32, i32), (usize, Option<Vec<u8>>)> = HashMap::new();
     let mut packed_buf: Vec<u8> = Vec::new();
     let skip_legacy_gbuf = std::env::var("AXON_SKIP_LEGACY_GBUF").is_ok();
+    #[cfg(unix)]
+    let mut shm_ring = ShmRingMmap::open_from_env();
     let mut pool_cache: HashMap<(u32, u32), FrameSurfacePool> = HashMap::new();
     let mut prev_vp_map: HashMap<String, [[f32; 4]; 4]> = HashMap::new();
     let mut particles_map: HashMap<String, Vec<NiagaraParticle>> = HashMap::new();
@@ -1528,13 +1617,14 @@ fn run_daemon() -> Result<(), String> {
         let t_frame = Instant::now();
         let (world_id, style) = normalize_world_key(parts[0]);
         let world_key = world_id.to_string();
-        let width = parts[1].parse::<u32>().unwrap_or(480).clamp(64, 1280);
-        let height = parts[2].parse::<u32>().unwrap_or(270).clamp(64, 720);
+        let width = parts[1].parse::<u32>().unwrap_or(480).clamp(64, 2560);
+        let height = parts[2].parse::<u32>().unwrap_or(270).clamp(64, 1440);
         let ex = parts[3].parse::<f32>().unwrap_or(1.2);
         let ey = parts[4].parse::<f32>().unwrap_or(3.6);
         let ez = parts[5].parse::<f32>().unwrap_or(12.2);
         let yaw = parts[6].parse::<f32>().unwrap_or(0.0);
         let pitch = parts[7].parse::<f32>().unwrap_or(-0.15).clamp(-1.2, 1.2);
+        let shm_slot_req: Option<usize> = parts[8].strip_prefix("SHM:").and_then(|s| s.parse::<usize>().ok());
         let out_dir = PathBuf::from(parts[8]);
         let season = parts
             .get(9)
@@ -1542,10 +1632,12 @@ fn run_daemon() -> Result<(), String> {
             .filter(|s| matches!(s.as_str(), "day" | "winter" | "night"))
             .unwrap_or_else(|| "day".to_string());
 
-        if let Err(e) = fs::create_dir_all(&out_dir) {
-            let _ = writeln!(stdout, "{{\"ok\":false,\"error\":\"mkdir:{}\"}}", e);
-            let _ = stdout.flush();
-            continue;
+        if shm_slot_req.is_none() {
+            if let Err(e) = fs::create_dir_all(&out_dir) {
+                let _ = writeln!(stdout, "{{\"ok\":false,\"error\":\"mkdir:{}\"}}", e);
+                let _ = stdout.flush();
+                continue;
+            }
         }
 
         if !world_cache.contains_key(&world_key) {
@@ -1553,6 +1645,10 @@ fn run_daemon() -> Result<(), String> {
                 build_world_scene_mesh_for_world(world_id, style);
             let shadow_tris = extract_shadow_occluders(&verts, &indices, 96);
             let splats = load_splat_vista(world_id, 280);
+            let pet_mounted = Path::new(MEDIA_ROOT)
+                .join("sculpted_v4")
+                .join(format!("{world_id}_pet.glb"))
+                .is_file();
             match (
                 renderer.upload_mesh(&verts, &indices),
                 renderer.upload_rgba_atlas(ATLAS_DIM as u32, ATLAS_DIM as u32, &atlas_rgba),
@@ -1566,6 +1662,7 @@ fn run_daemon() -> Result<(), String> {
                             glb_loaded,
                             atlas_tiles,
                             textured_glbs,
+                            pet_mounted,
                             shadow_tris,
                             splats,
                         },
@@ -1692,11 +1789,29 @@ fn run_daemon() -> Result<(), String> {
         step_voronoi_shards(shards, 1.0 / 60.0, 0.05, 0.42);
         let voronoi_shards_active = shards.len();
 
-        // FAST PATH: Single-Encoder Vulkan (Shadow + PBR + SKY_PACK_WGSL) -> ONE readback + cached Niagara!
+        // FAST PATH: Single-Encoder Vulkan (Cached Shadow + PBR + SKY_PACK_WGSL) -> Direct mmap SHM write!
         if skip_legacy_gbuf {
             if let Some(gp) = gpu_pano_ref {
+                let packed_bytes = (width as usize) * (height as usize) * 12;
+                #[cfg(unix)]
+                let shm_dst: Option<(usize, &mut [u8])> = match (shm_slot_req, shm_ring.as_mut()) {
+                    (Some(slot_i), Some(ring)) => ring.slot_mut(slot_i, packed_bytes).map(|s| (slot_i, s)),
+                    _ => None,
+                };
+                #[cfg(not(unix))]
+                let shm_dst: Option<(usize, &mut [u8])> = None;
+
+                let (used_shm, used_slot, dst_slice): (bool, usize, &mut [u8]) = match shm_dst {
+                    Some((slot_i, slice)) => (true, slot_i, slice),
+                    None => {
+                        if packed_buf.len() < packed_bytes {
+                            packed_buf.resize(packed_bytes, 0);
+                        }
+                        (false, 0, &mut packed_buf[..packed_bytes])
+                    }
+                };
                 let t_vk = Instant::now();
-                match renderer.render_retained_pbr_mesh_packed_gpu(
+                match renderer.render_retained_pbr_mesh_packed_gpu_into(
                     pool,
                     &cached.gpu_mesh,
                     &cached.gpu_atlas,
@@ -1706,8 +1821,9 @@ fn run_daemon() -> Result<(), String> {
                     gp,
                     shadow_ao_ref.map(|b| (b, sw_w, sw_h)),
                     season_code,
+                    dst_slice,
                 ) {
-                    Ok(mut packed12) => {
+                    Ok(shadow_cached) => {
                         let vulkan_ms = t_vk.elapsed().as_secs_f32() * 1000.0;
                         let t_niag = Instant::now();
                         let parts_vec = particles_map
@@ -1715,39 +1831,53 @@ fn run_daemon() -> Result<(), String> {
                             .or_insert_with(|| init_niagara_emitter(world_id, 128));
                         let mut depth_collisions = 0u32;
                         let mut bounces = 0u32;
-                        let stepped_res = if let Some(ref nr) = niagara_runner {
-                            nr.step(&renderer, parts_vec, 1.0 / 60.0, 0.58)
-                        } else {
-                            step_niagara_gpu_particles(&renderer, parts_vec, &ground_heights, 1.0 / 60.0, 0.58)
-                        };
-                        if let Ok(stepped) = stepped_res {
-                            for (i, p) in stepped.into_iter().enumerate() {
-                                if p.pos_age[1] <= 0.12 { depth_collisions += 1; }
-                                if p.pos_age[1] <= 0.28 && p.vel_life[1] > 0.15 { bounces += 1; }
-                                if p.pos_age[3] >= p.vel_life[3] || p.pos_age[1] < -2.0 {
-                                    parts_vec[i] = spawn_niagara_particle(i, world_id, frame_counter);
-                                } else {
-                                    parts_vec[i] = p;
+                        if frame_counter % 2 == 1 {
+                            let stepped_res = if let Some(ref nr) = niagara_runner {
+                                nr.step(&renderer, parts_vec, 1.0 / 30.0, 0.58)
+                            } else {
+                                step_niagara_gpu_particles(&renderer, parts_vec, &ground_heights, 1.0 / 30.0, 0.58)
+                            };
+                            if let Ok(stepped) = stepped_res {
+                                for (i, p) in stepped.into_iter().enumerate() {
+                                    if p.pos_age[1] <= 0.12 { depth_collisions += 1; }
+                                    if p.pos_age[1] <= 0.28 && p.vel_life[1] > 0.15 { bounces += 1; }
+                                    if p.pos_age[3] >= p.vel_life[3] || p.pos_age[1] < -2.0 {
+                                        parts_vec[i] = spawn_niagara_particle(i, world_id, frame_counter);
+                                    } else {
+                                        parts_vec[i] = p;
+                                    }
                                 }
+                            }
+                        } else {
+                            let dt_interp = 1.0 / 60.0;
+                            for p in parts_vec.iter_mut() {
+                                p.pos_age[0] += p.vel_life[0] * dt_interp;
+                                p.pos_age[1] += p.vel_life[1] * dt_interp;
+                                p.pos_age[2] += p.vel_life[2] * dt_interp;
+                                if p.pos_age[1] <= 0.12 { depth_collisions += 1; }
                             }
                         }
                         let drawn_particles = composite_niagara_particles_packed12(
-                            &mut packed12, width, height, &vp, eye, far_plane, parts_vec, world_id,
+                            dst_slice, width, height, &vp, eye, far_plane, parts_vec, world_id,
                         );
                         let niagara_ms = t_niag.elapsed().as_secs_f32() * 1000.0;
-                        let w_ok = fs::write(out_dir.join("packed_gbuf.raw"), &packed12).is_ok();
+                        let w_ok = if used_shm {
+                            true
+                        } else {
+                            if shm_slot_req.is_some() {
+                                let _ = fs::create_dir_all(&out_dir);
+                            }
+                            fs::write(out_dir.join("packed_gbuf.raw"), dst_slice).is_ok()
+                        };
                         let ms = t_frame.elapsed().as_secs_f32() * 1000.0;
-                        let pet_mounted = Path::new(MEDIA_ROOT)
-                            .join("sculpted_v4")
-                            .join(format!("{world_id}_pet.glb"))
-                            .is_file();
                         if w_ok {
                             let _ = writeln!(
                                 stdout,
-                                "{{\"ok\":true,\"daemon\":true,\"retained_gpu_pool\":true,\"single_encoder_packed\":true,\"gpu_sky_composite\":true,\"packed_gbuf\":true,\"world_id\":\"{}\",\"style\":\"{}\",\"season\":\"{}\",\"width\":{},\"height\":{},\"elapsed_ms\":{:.2},\"vulkan_ms\":{:.2},\"motion_vectors_active\":{},\"glb_assets_loaded\":{},\"pbr_atlas_tiles_packed\":{},\"pbr_textured_glbs\":{},\"shadow_map_pcf\":true,\"pano_skybox_loaded\":true,\"pet_mounted\":{},\"districts_populated\":4,\"hdri_loaded\":{},\"splat_vista_count\":{},\"ray_shadows_ao_active\":{},\"lumen_megalights_active\":{},\"deferred_decals_stamped\":0,\"voronoi_shards_active\":{},\"niagara_gpu\":{{\"active_particles\":{},\"drawn_particles\":{},\"depth_collisions\":{},\"bounces\":{},\"gpu_ms\":{:.2}}},\"shallow_water\":{{\"grid\":32,\"center_height\":{:.5}}}}}",
+                                "{{\"ok\":true,\"daemon\":true,\"retained_gpu_pool\":true,\"single_encoder_packed\":true,\"shm_ring\":{},\"shm_slot\":{},\"shadow_cached\":{},\"gpu_sky_composite\":true,\"packed_gbuf\":true,\"world_id\":\"{}\",\"style\":\"{}\",\"season\":\"{}\",\"width\":{},\"height\":{},\"elapsed_ms\":{:.2},\"vulkan_ms\":{:.2},\"motion_vectors_active\":{},\"glb_assets_loaded\":{},\"pbr_atlas_tiles_packed\":{},\"pbr_textured_glbs\":{},\"shadow_map_pcf\":true,\"pano_skybox_loaded\":true,\"pet_mounted\":{},\"districts_populated\":4,\"hdri_loaded\":{},\"splat_vista_count\":{},\"ray_shadows_ao_active\":{},\"lumen_megalights_active\":{},\"deferred_decals_stamped\":0,\"voronoi_shards_active\":{},\"niagara_gpu\":{{\"active_particles\":{},\"drawn_particles\":{},\"depth_collisions\":{},\"bounces\":{},\"gpu_ms\":{:.2}}},\"shallow_water\":{{\"grid\":32,\"center_height\":{:.5}}}}}",
+                                used_shm, used_slot, shadow_cached,
                                 world_id, parts[0], season, width, height, ms, vulkan_ms,
                                 motion_vectors_active, cached.glb_loaded, cached.atlas_tiles,
-                                cached.textured_glbs, pet_mounted, hdri_ref.is_some(),
+                                cached.textured_glbs, cached.pet_mounted, hdri_ref.is_some(),
                                 cached.splats.len(), shadow_ao_ref.is_some(), lumen_active,
                                 voronoi_shards_active, parts_vec.len(), drawn_particles,
                                 depth_collisions, bounces, niagara_ms, center_h

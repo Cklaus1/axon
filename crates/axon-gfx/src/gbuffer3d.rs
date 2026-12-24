@@ -1900,6 +1900,9 @@ pub struct GBufferRenderer3D {
     shadow_view: wgpu::TextureView,
     shadow_sampler: wgpu::Sampler,
     shadow_ubuf: wgpu::Buffer,
+    shadow_bg: wgpu::BindGroup,
+    shadow_cache_key: std::sync::Mutex<Option<(usize, [u32; 3])>>,
+    sao_cache_key: std::sync::Mutex<Option<(usize, usize, usize, u32, u32)>>,
 }
 
 impl GBufferRenderer3D {
@@ -1919,11 +1922,14 @@ impl GBufferRenderer3D {
         })
         .ok_or_else(|| "no wgpu adapter available (neither Vulkan GPU nor lavapipe)".to_string())?;
 
+        let mut req_limits = wgpu::Limits::downlevel_defaults();
+        let adap_limits = adapter.limits();
+        req_limits.max_texture_dimension_2d = adap_limits.max_texture_dimension_2d.min(4096);
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("axon-gfx-gbuffer3d"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults(),
+                required_limits: req_limits,
                 memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
@@ -2483,6 +2489,12 @@ impl GBufferRenderer3D {
             cache: None,
         });
 
+        let shadow_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("persistent_shadow_bg"),
+            layout: &shadow_bgl,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: shadow_ubuf.as_entire_binding() }],
+        });
+
         Ok(Self {
             device,
             queue,
@@ -2505,6 +2517,9 @@ impl GBufferRenderer3D {
             shadow_view,
             shadow_sampler,
             shadow_ubuf,
+            shadow_bg,
+            shadow_cache_key: std::sync::Mutex::new(None),
+            sao_cache_key: std::sync::Mutex::new(None),
         })
     }
 
@@ -3042,12 +3057,11 @@ impl GBufferRenderer3D {
         })
     }
 
-    /// Single-encoder zero-allocation GPU path: runs 1024x1024 3x3 PCF shadow pass,
-    /// PBR G-Buffer MRT pass, and fused `SKY_PACK_WGSL` (360-deg panorama skybox + Fresnel water
-    /// + quarter-res ray shadow/AO + 12-byte/pixel RGB packing) in ONE `CommandEncoder` and ONE
-    /// contiguous `rb_packed` readback (`width * height * 12` bytes).
+    /// Single-encoder zero-allocation GPU path writing directly into caller-provided `dst`
+    /// (e.g. a pre-faulted `/dev/shm` mmap ring slot). Caches the 1024x1024 shadow depth map
+    /// across frames whenever `(mesh, sun_dir)` is unchanged. Returns `Ok(shadow_cached)`.
     #[allow(clippy::too_many_arguments)]
-    pub fn render_retained_pbr_mesh_packed_gpu(
+    pub fn render_retained_pbr_mesh_packed_gpu_into(
         &self,
         pool: &FrameSurfacePool,
         mesh: &GpuMeshHandle,
@@ -3058,15 +3072,33 @@ impl GBufferRenderer3D {
         pano: &GpuPanoTexture,
         shadow_ao_qtr: Option<(&[u8], u32, u32)>,
         season_code: u32,
-    ) -> Result<Vec<u8>, String> {
+        dst: &mut [u8],
+    ) -> Result<bool, String> {
         let packed_bytes = (pool.width as usize)
             .checked_mul(pool.height as usize)
             .and_then(|v| v.checked_mul(12))
             .ok_or("packed_gpu size overflow")?;
+        if dst.len() < packed_bytes {
+            return Err(format!("packed_gpu dst too small: {} < {}", dst.len(), packed_bytes));
+        }
         let sun = [uniforms.sun_dir_tod[0], uniforms.sun_dir_tod[1], uniforms.sun_dir_tod[2]];
-        let shadow_u = ShadowUniforms {
-            light_view_proj: compute_shadow_light_view_proj(sun),
-        };
+        let shadow_key = (
+            mesh as *const GpuMeshHandle as usize,
+            [sun[0].to_bits(), sun[1].to_bits(), sun[2].to_bits()],
+        );
+        let shadow_cached = self
+            .shadow_cache_key
+            .lock()
+            .map(|g| *g == Some(shadow_key))
+            .unwrap_or(false);
+        if !shadow_cached {
+            let shadow_u = ShadowUniforms {
+                light_view_proj: compute_shadow_light_view_proj(sun),
+            };
+            self.queue.write_buffer(&self.shadow_ubuf, 0, bytemuck::bytes_of(&shadow_u));
+        }
+
+        let pool_ptr = pool as *const FrameSurfacePool as usize;
         let (sw_w, sw_h, has_sao): (u32, u32, u32) = match shadow_ao_qtr {
             Some((b, sw, sh))
                 if sw > 0
@@ -3075,7 +3107,18 @@ impl GBufferRenderer3D {
                     && b.len() >= (sw as usize) * (sh as usize) * 4 =>
             {
                 let nbytes = (sw as usize) * (sh as usize) * 4;
-                self.queue.write_buffer(&pool.b_sao_buf, 0, &b[..nbytes]);
+                let sk = (pool_ptr, b.as_ptr() as usize, nbytes, sw, sh);
+                let sao_hit = self
+                    .sao_cache_key
+                    .lock()
+                    .map(|g| *g == Some(sk))
+                    .unwrap_or(false);
+                if !sao_hit {
+                    self.queue.write_buffer(&pool.b_sao_buf, 0, &b[..nbytes]);
+                    if let Ok(mut g) = self.sao_cache_key.lock() {
+                        *g = Some(sk);
+                    }
+                }
                 (sw, sh, 1u32)
             }
             _ => (1u32, 1u32, 0u32),
@@ -3090,15 +3133,9 @@ impl GBufferRenderer3D {
             season_code,
             has_shadow_ao: has_sao,
         };
-        self.queue.write_buffer(&self.shadow_ubuf, 0, bytemuck::bytes_of(&shadow_u));
         self.queue.write_buffer(&pool.ubuf, 0, bytemuck::bytes_of(uniforms));
         self.queue.write_buffer(&pool.b_sky_ubuf, 0, bytemuck::bytes_of(&sky_u));
 
-        let shadow_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("pool_shadow_bg_packed"),
-            layout: &self.shadow_bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: self.shadow_ubuf.as_entire_binding() }],
-        });
         let pbr_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("pool_pbr_bg_packed"),
             layout: &self.pbr_bgl,
@@ -3130,7 +3167,7 @@ impl GBufferRenderer3D {
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("pool_single_enc_packed"),
         });
-        {
+        if !shadow_cached {
             let mut sp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("pool_shadow_pass_packed"),
                 color_attachments: &[],
@@ -3143,7 +3180,7 @@ impl GBufferRenderer3D {
                 occlusion_query_set: None,
             });
             sp.set_pipeline(&self.shadow_pipeline);
-            sp.set_bind_group(0, &shadow_bg, &[]);
+            sp.set_bind_group(0, &self.shadow_bg, &[]);
             sp.set_vertex_buffer(0, mesh.vbuf.slice(..));
             sp.set_index_buffer(mesh.ibuf.slice(..), wgpu::IndexFormat::Uint32);
             sp.draw_indexed(0..mesh.index_count, 0, 0..1);
@@ -3198,6 +3235,11 @@ impl GBufferRenderer3D {
         }
         enc.copy_buffer_to_buffer(&pool.b_packed_out, 0, &pool.rb_packed, 0, packed_bytes as u64);
         self.queue.submit(Some(enc.finish()));
+        if !shadow_cached {
+            if let Ok(mut g) = self.shadow_cache_key.lock() {
+                *g = Some(shadow_key);
+            }
+        }
 
         let slice = pool.rb_packed.slice(..packed_bytes as u64);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -3205,9 +3247,43 @@ impl GBufferRenderer3D {
         self.device.poll(wgpu::Maintain::Wait);
         rx.recv().map_err(|e| e.to_string())?.map_err(|e| format!("{e:?}"))?;
         let data = slice.get_mapped_range();
-        let out = data[..packed_bytes].to_vec();
+        dst[..packed_bytes].copy_from_slice(&data[..packed_bytes]);
         drop(data);
         pool.rb_packed.unmap();
+        Ok(shadow_cached)
+    }
+
+    /// Single-encoder zero-allocation GPU path returning an owned `Vec<u8>` (`width * height * 12` bytes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_retained_pbr_mesh_packed_gpu(
+        &self,
+        pool: &FrameSurfacePool,
+        mesh: &GpuMeshHandle,
+        atlas: &GpuTextureAtlas,
+        uniforms: &FrameUniforms,
+        yaw: f32,
+        pitch: f32,
+        pano: &GpuPanoTexture,
+        shadow_ao_qtr: Option<(&[u8], u32, u32)>,
+        season_code: u32,
+    ) -> Result<Vec<u8>, String> {
+        let packed_bytes = (pool.width as usize)
+            .checked_mul(pool.height as usize)
+            .and_then(|v| v.checked_mul(12))
+            .ok_or("packed_gpu size overflow")?;
+        let mut out = vec![0u8; packed_bytes];
+        self.render_retained_pbr_mesh_packed_gpu_into(
+            pool,
+            mesh,
+            atlas,
+            uniforms,
+            yaw,
+            pitch,
+            pano,
+            shadow_ao_qtr,
+            season_code,
+            &mut out,
+        )?;
         Ok(out)
     }
 
