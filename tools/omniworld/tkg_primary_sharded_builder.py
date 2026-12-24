@@ -508,8 +508,24 @@ DOMAIN_ROUTING_KEYWORDS: dict[str, tuple[str, ...]] = {
 }
 
 
+_TRIVIA_ENTITY_CUES = (
+    "who ", "when ", "where ", "what year", "award", "prize", "born",
+    "won ", "founded", "capital", "received the", "authored", "invented",
+)
+
+
+def _looks_like_entity_trivia(question: str) -> bool:
+    q_low = (question or "").strip().lower()
+    if any(cue in q_low for cue in _TRIVIA_ENTITY_CUES):
+        return True
+    words = re.findall(r"[A-Za-z][A-Za-z0-9'-]*", question or "")
+    # Count capitalized proper-noun tokens beyond the leading sentence word
+    proper_nouns = [w for w in words[1:] if w[0].isupper() and len(w) >= 2]
+    return len(proper_nouns) >= 2
+
+
 def route_primary_manifests(question: str, manifests: list[Path], top_k: int = 3) -> list[Path]:
-    """Route question to top_k domain manifests by question-keyword affinity only."""
+    """Route question to top_k domain manifests by question-keyword affinity + entity-trivia wiki_en guarantee."""
     if len(manifests) <= top_k:
         return list(manifests)
     q = (question or "").lower()
@@ -526,9 +542,16 @@ def route_primary_manifests(question: str, manifests: list[Path], top_k: int = 3
         scores.append((score, m))
     best = sorted(scores, key=lambda t: (-t[0], str(t[1])))
     picked = [m for s, m in best[:top_k] if s > 0]
+    wiki_manifests = [m for m in manifests if "wiki_en" in str(m).lower()]
     if not picked:
-        fallback = [m for m in manifests if "wiki_en" in str(m).lower()]
-        return fallback or [m for _, m in best[:top_k]]
+        return wiki_manifests or [m for _, m in best[:top_k]]
+    if wiki_manifests and _looks_like_entity_trivia(question):
+        wm = wiki_manifests[0]
+        if wm not in picked:
+            if len(picked) >= top_k:
+                picked = [wm] + picked[: max(0, top_k - 1)]
+            else:
+                picked = [wm] + picked
     return picked
 
 

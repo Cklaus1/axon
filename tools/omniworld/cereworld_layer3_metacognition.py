@@ -107,6 +107,44 @@ def _discover_manifests(primary_dir: Path | None) -> list[Path]:
     return sorted(p for p in primary_dir.rglob("*_manifest.json") if p.is_file())
 
 
+_LEADING_QWORDS = frozenset({"who", "what", "when", "where", "which", "why", "how", "in", "on", "the", "a", "an", "did", "does", "do", "is", "was", "are", "were"})
+
+
+def extract_entity_phrases(question: str, max_phrases: int = 3) -> list[str]:
+    """Extract contiguous capitalized proper-noun spans (e.g. 'IEEE Frank Rosenblatt Award')."""
+    if not question:
+        return []
+    tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9'-]*", question)
+    phrases: list[str] = []
+    cur: list[str] = []
+    for i, tok in enumerate(tokens):
+        is_cap = tok[0].isupper() and (i > 0 or tok.lower() not in _LEADING_QWORDS)
+        if is_cap:
+            cur.append(tok)
+        else:
+            if cur:
+                phrase = " ".join(cur)
+                if len(cur) >= 2 or (len(phrase) >= 4 and phrase.lower() not in _LEADING_QWORDS):
+                    phrases.append(phrase)
+                cur = []
+    if cur:
+        phrase = " ".join(cur)
+        if len(cur) >= 2 or (len(phrase) >= 4 and phrase.lower() not in _LEADING_QWORDS):
+            phrases.append(phrase)
+    # Prefer longest multi-word entity spans first, deduplicated preserving order
+    seen: set[str] = set()
+    ordered = sorted(phrases, key=lambda p: (-len(p.split()), -len(p)))
+    out: list[str] = []
+    for p in ordered:
+        k = p.lower()
+        if k not in seen:
+            seen.add(k)
+            out.append(p)
+        if len(out) >= max_phrases:
+            break
+    return out
+
+
 def _fts_query_from_question(question: str, max_terms: int = 4) -> str:
     qs = extract_search_queries(question, max_terms=max_terms)
     return " AND ".join(f'"{q}"' for q in qs[:2]) if len(qs) >= 2 else (f'"{qs[0]}"' if qs else "")
@@ -194,7 +232,22 @@ def retrieve_metacog_context(
         return res
 
     if fts_q:
-        l1_hits.extend(_query_manifests_parallel(fts_q))
+        # Entity-phrase title-boosted lookup first for exact Wikipedia / proper-noun hits
+        ent_phrases = extract_entity_phrases(question, max_phrases=2)
+        for ep in ent_phrases:
+            clean_toks = re.findall(r"[A-Za-z0-9]+", ep)
+            if not clean_toks:
+                continue
+            title_q = f'title:{" ".join(clean_toks)}' if len(clean_toks) == 1 else f'title:"{" ".join(clean_toks)}"'
+            ent_hits = _query_manifests_parallel(title_q)
+            if not ent_hits and len(clean_toks) >= 2:
+                ent_hits = _query_manifests_parallel(" AND ".join(f'"{t}"' for t in clean_toks[:3]))
+            if ent_hits:
+                l1_hits.extend(ent_hits)
+                if len(l1_hits) >= max_l1:
+                    break
+        if len(l1_hits) < max_l1:
+            l1_hits.extend(_query_manifests_parallel(fts_q))
         for db in (compact_dbs or []):
             if Path(db).exists():
                 _vid = (vector_index_dirs or {}).get(str(db))

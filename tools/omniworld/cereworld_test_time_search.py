@@ -200,7 +200,8 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
                               prm_fn=None, n_samples: int = 4, tau_escalate: float = 0.35,
                               device: str = "cpu", force_best_of_n: bool = False,
                               use_metacog_prompt: bool | None = None,
-                              repair_turns: int = 0, tir_math: bool = False) -> dict:
+                              repair_turns: int = 0, tir_math: bool = False,
+                              heavy_model_fn=None) -> dict:
     assert_device_safe(device)
     # Pure-code / pure-math oracles (or forced verifiable tasks) must NEVER be wrapped in
     # the factual Q&A abstention template; default to bypassing metacog when an oracle
@@ -300,17 +301,33 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
             "raw_answer": winner_raw, "extracted_answer": best.get("extracted_answer"),
             "route": route["route"], "n_samples": n,
             "calibrated_confidence": conf, "candidates": candidates, "trace": trace,
-            "escalate": False, "wrong_acc": 0,
+            "escalate": False, "escalated_to_heavy": False, "wrong_acc": 0,
             "max_tokens_used": max_tokens, "truncated": bool(truncated_any)}
     if not use_metacog_prompt and force_best_of_n:
         # Monotone Pass@N >= Pass@1: always return the top-scoring candidate text.
         base["route"] = "best_of_n_verified"
         return base
-    if route["route"] == "abstain_or_escalate" and conf < tau_escalate:
-        trace.append("abstain_escalate")
-        return {**base, "answer": None, "route": "abstain_or_escalate", "escalate": True}
-    if conf < tau_escalate and route["route"] == "best_of_n_verified":
-        trace.append("low_confidence_escalate")
+    needs_escalation = (
+        (route["route"] == "abstain_or_escalate" and conf < tau_escalate)
+        or (conf < tau_escalate and route["route"] == "best_of_n_verified")
+    )
+    if needs_escalation:
+        if heavy_model_fn is not None:
+            heavy_text, hmeta = _call_model(heavy_model_fn, prompt, 0.0, max_tokens=max_tokens)
+            hscored = score_candidate_with_oracles(question, heavy_text, oracle_fn=oracle_fn, prm_fn=prm_fn)
+            trace.append("escalated_heavy_tier2")
+            return {
+                **base,
+                "answer": heavy_text,
+                "raw_answer": heavy_text,
+                "extracted_answer": hscored.get("extracted_answer"),
+                "route": "escalated_heavy_tier2",
+                "calibrated_confidence": max(conf, float(hscored.get("score", 0.0)), 0.7),
+                "escalate": False,
+                "escalated_to_heavy": True,
+                "truncated": bool(truncated_any or hmeta.get("truncated")),
+            }
+        trace.append("abstain_escalate" if route["route"] == "abstain_or_escalate" else "low_confidence_escalate")
         return {**base, "answer": None, "route": "abstain_or_escalate", "escalate": True}
     return base
 

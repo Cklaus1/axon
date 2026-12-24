@@ -599,6 +599,26 @@ def _parse_text_tool_calls(text: str) -> list[dict[str, Any]]:
     return []
 
 
+def compact_agent_history(messages: list[dict[str, Any]], max_chars: int = 24000) -> list[dict[str, Any]]:
+    """Compact oversized middle agent turns via compact_working_memory while keeping system, task, and latest 2 turns."""
+    total = sum(len(str(m.get("content") or "")) for m in messages)
+    if total <= max_chars or len(messages) <= 4:
+        return messages
+    head = messages[:2]
+    tail = messages[-2:]
+    middle = messages[2:-2]
+    try:
+        omni_dir = str(Path(__file__).resolve().parent.parent / "omniworld")
+        if omni_dir not in sys.path:
+            sys.path.insert(0, omni_dir)
+        from cereworld_frontier_rlvr_curriculum import compact_working_memory
+        comp = compact_working_memory(middle, max_chars=max(1200, max_chars // 4))
+        summary = comp.get("compacted_text", "")
+    except Exception:
+        summary = "\n".join(f"[{m.get('role','')}] {str(m.get('content') or '')[:240]}" for m in middle[-6:])
+    return [*head, {"role": "user", "content": f"[COMPACTED PRIOR WORKING MEMORY]\n{summary}"}, *tail]
+
+
 def run_agentic_swebench_item(
     url: str,
     model: str,
@@ -642,6 +662,7 @@ def run_agentic_swebench_item(
 
     for turn in range(max_turns):
         turns_used = turn + 1
+        messages = compact_agent_history(messages, max_chars=24000)
         try:
             resp = _post_chat_tools(
                 url, model, messages, tools=AGENT_TOOLS, max_tokens=3072, timeout_s=timeout_s, mock_fn=mock_fn
