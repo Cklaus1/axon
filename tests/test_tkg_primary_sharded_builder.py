@@ -4,6 +4,7 @@ from __future__ import annotations
 import gzip
 import io
 import json
+import datetime
 import sys
 import tarfile
 import tempfile
@@ -119,6 +120,42 @@ class TestTkgPrimaryShardedBuilder(unittest.TestCase):
         from tools.omniworld.tkg_primary_sharded_builder import main
 
         self.assertEqual(main(["--self-test"]), 0)
+
+    def test_parquet_date32_and_opinions_lossless(self):
+        pyarrow = __import__("pyarrow")
+        import pyarrow.parquet as pq
+
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "cases.parquet"
+            tbl = pyarrow.table(
+                {
+                    "case_name": ["State v. Doe", "State v. Roe"],
+                    "court_full_name": ["Supreme Court", "Appeals Court"],
+                    "date_filed": [
+                        datetime.date(2020, 1, 5),
+                        datetime.date(2021, 6, 12),
+                    ],
+                    "citations": [["123 F.3d 456"], ["789 U.S. 101"]],
+                    "opinions": [
+                        [{"opinion_text": "Full opinion text for the first case, long enough to pass."}],
+                        [{"text": "Second opinion text, also sufficiently long for the threshold."}],
+                    ],
+                }
+            )
+            pq.write_table(tbl, str(p))
+            recs = list(iter_source_records(p, source_name="t", domain="d"))
+            self.assertEqual(len(recs), 2)
+            self.assertTrue(all(len(body) >= 20 for _, body, _ in recs))
+            self.assertIn("State v. Doe", recs[0][0])
+            man = build_sharded_primary_tkg(
+                input_paths=[p],
+                out_dir=Path(td) / "out",
+                shard_prefix="tkg",
+                source_name="t",
+                domain="d",
+            )
+            self.assertEqual(man["wrong_acc"], 0)
+            self.assertEqual(man["total_rows"], 2)
 
 
 if __name__ == "__main__":

@@ -46,7 +46,7 @@ def _load_parquet_records(path: Path, max_rows: int) -> Iterator[tuple[str, str,
     schema_names = [pf.schema_arrow.field(i).name for i in range(len(pf.schema_arrow))]
     title_col = next((c for c in ("title", "question", "case_name", "name", "id") if c in schema_names), None)
     body_col = next(
-        (c for c in ("text", "body", "content", "answer", "opinion", "answers") if c in schema_names), None
+        (c for c in ("text", "body", "content", "answer", "opinion", "answers", "opinions") if c in schema_names), None
     )
     emitted = 0
     for batch in pf.iter_batches(batch_size=2048):
@@ -75,14 +75,34 @@ def _load_parquet_records(path: Path, max_rows: int) -> Iterator[tuple[str, str,
                     body = raw_body
                 elif "prompt" in r and "response" in r:
                     body = f"{r.get('prompt') or ''}\n{r.get('response') or ''}"
+                elif isinstance(raw_body, list) and "opinions" in r:
+                    # Harvard Caselaw (harvard-lil/cold-cases) style rows: build a
+                    # clean, readable, lossless body instead of a raw JSON fallback.
+                    parts: list[str] = []
+                    for k in ("case_name", "court_full_name", "date_filed", "citations", "syllabus", "summary", "headnotes"):
+                        v = r.get(k)
+                        if v not in (None, "", []):
+                            parts.append(f"{k}: {json.dumps(v, ensure_ascii=False, default=str) if isinstance(v, (list, dict)) else str(v)}")
+                    opinion_texts: list[str] = []
+                    if isinstance(r["opinions"], list):
+                        for o in r["opinions"]:
+                            if isinstance(o, str):
+                                opinion_texts.append(o)
+                            elif isinstance(o, dict):
+                                t = o.get("opinion_text") or o.get("text") or o.get("plain_text")
+                                if isinstance(t, str) and t.strip():
+                                    opinion_texts.append(t)
+                    if opinion_texts:
+                        parts.append("\n\n".join(opinion_texts))
+                    body = "\n".join(parts) if parts else str(r)
                 else:
                     body = str(raw_body or "")
             else:
                 title = ""
-                body = json.dumps(r, ensure_ascii=False)
+                body = json.dumps(r, ensure_ascii=False, default=str)
             title = title.strip()
             body = body.strip()
-            if len(body) < 20 or row_is_sealed(json.dumps(r, ensure_ascii=False)):
+            if len(body) < 20 or row_is_sealed(json.dumps(r, ensure_ascii=False, default=str)):
                 continue
             yield (title, body, json.dumps({"path": path.name}, ensure_ascii=False))
             emitted += 1
@@ -119,9 +139,9 @@ def _load_jsonl_records(path: Path, max_rows: int) -> Iterator[tuple[str, str, s
                         str(m.get("content") or "") for m in msgs if isinstance(m, dict)
                     )
                 else:
-                    body = json.dumps(r, ensure_ascii=False)
+                    body = json.dumps(r, ensure_ascii=False, default=str)
             body = body.strip()
-            if len(body) < 20 or row_is_sealed(json.dumps(r, ensure_ascii=False)):
+            if len(body) < 20 or row_is_sealed(json.dumps(r, ensure_ascii=False, default=str)):
                 continue
             yield (title, body, json.dumps({"path": path.name}, ensure_ascii=False))
             emitted += 1
