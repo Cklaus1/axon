@@ -130,6 +130,8 @@ def retrieve_metacog_context(
     max_l2: int = 3,
     device: str = "cpu",
     vector_index_dirs: dict[str, Path] | None = None,
+    reranker_model: str | None = None,
+    reranker_min_score: float = -1.5,
 ) -> dict:
     assert_device_safe(device)
     _assert_safe_text(question)
@@ -148,7 +150,7 @@ def retrieve_metacog_context(
         if _vi_dir and Path(_vi_dir).is_dir():
             try:
                 from tkg_hybrid_vector_index import hybrid_search_compact_tkg
-                _hyb = hybrid_search_compact_tkg(framework_db, Path(_vi_dir), fts_q, limit=max_l2, allowed_tiers=ALLOWED_TIERS)
+                _hyb = hybrid_search_compact_tkg(framework_db, Path(_vi_dir), fts_q, limit=max_l2, allowed_tiers=ALLOWED_TIERS, vector_query=question)
                 l2_hits = [{"id": h.get("rowid"), "title": h.get("title", ""), "body": h.get("body", ""),
                             "provenance_tier": h.get("provenance_tier", ""), "retrieval_channels": h.get("retrieval_channels", [])}
                            for h in _hyb]
@@ -199,7 +201,7 @@ def retrieve_metacog_context(
                 try:
                     if _vid and Path(_vid).exists():
                         from tkg_hybrid_vector_index import hybrid_search_compact_tkg
-                        _hy = hybrid_search_compact_tkg(Path(db), Path(_vid), fts_q, limit=max(2, max_l1), allowed_tiers=ALLOWED_TIERS)
+                        _hy = hybrid_search_compact_tkg(Path(db), Path(_vid), fts_q, limit=max(2, max_l1), allowed_tiers=ALLOWED_TIERS, vector_query=question)
                         l1_hits.extend({
                             "id": h.get("rowid"),
                             "title": h.get("title", ""),
@@ -231,6 +233,16 @@ def retrieve_metacog_context(
             seen.add(k)
             dedup.append(h)
     l1_hits = dedup[:max_l1]
+    # Optional cross-encoder rerank to drop noisy off-topic chunks before prompt construction
+    if reranker_model and Path(reranker_model).exists():
+        try:
+            from tkg_hybrid_vector_index import rerank_hits_cross_encoder
+            if l1_hits:
+                l1_hits = rerank_hits_cross_encoder(question, l1_hits, reranker_model, top_k=max_l1, min_score=reranker_min_score)
+            if len(l2_hits) > 1:
+                l2_hits = rerank_hits_cross_encoder(question, l2_hits, reranker_model, top_k=max_l2, min_score=reranker_min_score)
+        except Exception:
+            pass
     timings["l1_ms"] = round((time.perf_counter() - ts) * 1000, 2)
 
     # Step 3: Epistemic calibration + Web Search Fallback + Lane 3 Verified Cache
@@ -290,6 +302,8 @@ def answer_with_metacognition(
     extra_evidence=None,
     device="cpu",
     vector_index_dirs=None,
+    reranker_model=None,
+    reranker_min_score=-1.5,
 ) -> dict:
     ctx = retrieve_metacog_context(
         question,
@@ -301,6 +315,8 @@ def answer_with_metacognition(
         extra_evidence=extra_evidence,
         device=device,
         vector_index_dirs=vector_index_dirs,
+        reranker_model=reranker_model,
+        reranker_min_score=reranker_min_score,
     )
     try:
         answer = model_fn(ctx["prompt"])
@@ -343,16 +359,18 @@ def main() -> None:
     ap.add_argument("--compact-db", action="append", default=[]); ap.add_argument("--enable-web", action="store_true")
     ap.add_argument("--device", default="cpu"); ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--vector-index-map", action="append", default=[])
+    ap.add_argument("--reranker-model", default="")
+    ap.add_argument("--reranker-min-score", type=float, default=-1.5)
     a = ap.parse_args()
     if a.self_test: print(json.dumps(_self_test())); return
     assert_device_safe(a.device)
     _vids = {p.split("=", 1)[0]: Path(p.split("=", 1)[1]) for p in a.vector_index_map if "=" in p}
     manifests = _discover_manifests(Path(a.primary_dir)) if a.primary_dir else []
     if a.endpoint and a.model:
-        print(answer_with_metacognition(a.question, model_fn=make_openai_model_fn(a.endpoint, a.model), primary_manifests=manifests, framework_db=Path(a.framework_db) if a.framework_db else None, compact_dbs=[Path(p) for p in a.compact_db] or None, web_search_fn=make_default_web_search_fn() if a.enable_web else None, device=a.device, vector_index_dirs=_vids or None)["answer"])
+        print(answer_with_metacognition(a.question, model_fn=make_openai_model_fn(a.endpoint, a.model), primary_manifests=manifests, framework_db=Path(a.framework_db) if a.framework_db else None, compact_dbs=[Path(p) for p in a.compact_db] or None, web_search_fn=make_default_web_search_fn() if a.enable_web else None, device=a.device, vector_index_dirs=_vids or None, reranker_model=a.reranker_model or None, reranker_min_score=a.reranker_min_score)["answer"])
     else:
         ctx = retrieve_metacog_context(a.question, primary_manifests=manifests, framework_db=Path(a.framework_db) if a.framework_db else None,
-            compact_dbs=[Path(p) for p in a.compact_db] or None, web_search_fn=make_default_web_search_fn() if a.enable_web else None, device=a.device, vector_index_dirs=_vids or None)
+            compact_dbs=[Path(p) for p in a.compact_db] or None, web_search_fn=make_default_web_search_fn() if a.enable_web else None, device=a.device, vector_index_dirs=_vids or None, reranker_model=a.reranker_model or None, reranker_min_score=a.reranker_min_score)
         print(ctx["prompt"])
 
 if __name__ == "__main__": main()

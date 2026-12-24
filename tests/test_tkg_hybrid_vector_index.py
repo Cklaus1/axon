@@ -15,6 +15,7 @@ from tkg_hybrid_vector_index import (
     build_vector_index_from_compact_tkg,
     encode_text_quantized,
     hybrid_search_compact_tkg,
+    rerank_hits_cross_encoder,
     search_vector_index,
     simd_capabilities,
     _load_lib,
@@ -169,6 +170,80 @@ class TestHyphenTokenSplit(unittest.TestCase):
         self.assertIn("Black", flat)
         self.assertIn("Scholes", flat)
         self.assertNotIn("Black-Scholes", flat)
+
+
+class TestGap1NeuralEmbeddingsAndReranker(unittest.TestCase):
+    def test_vector_query_separates_fts5_query(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            db = _make_compact_db(tmp, "vq",
+                [("sandbox_verified", "Quarterly revenue", "Total revenue grew due to strong demand.", "finance")])
+            idx = tmp / "vi_vq"
+            build_vector_index_from_compact_tkg(db, idx)
+            fts_q = '"revenue" AND "grew"'
+            hits = hybrid_search_compact_tkg(db, idx, fts_q, limit=3,
+                                             vector_query="revenue increase")
+            self.assertTrue(hits)
+            self.assertEqual(hits[0]["rowid"], 1)
+
+    def test_neural_encoder_roundtrip_via_meta(self) -> None:
+        import json as _json
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            db = _make_compact_db(tmp, "ne",
+                [("sandbox_verified", "Quarterly revenue", "Total revenue grew due to strong demand.", "finance")])
+            idx = tmp / "vi_ne"
+            # Simulated deterministic neural encoder: fake hashed embedding -> same 576B format
+            def fake_neural(texts, model_path, *, batch_size=32, device="cpu"):
+                out = []
+                for t in texts:
+                    b, i8 = encode_text_quantized(t)
+                    out.append((b, i8))
+                return out
+            import tkg_hybrid_vector_index as mod
+            orig = mod.encode_texts_neural_quantized
+            mod.encode_texts_neural_quantized = fake_neural
+            try:
+                meta = build_vector_index_from_compact_tkg(db, idx, encoder="neural",
+                                                           model_path="/fake/model")
+                on_disk = _json.loads((idx / "vector_index_meta.json").read_text())
+                self.assertEqual(on_disk["encoder_kind"], "neural")
+                hits = search_vector_index(idx, "revenue increase")
+                self.assertTrue(hits)
+                self.assertEqual(hits[0]["rowid"], 1)
+            finally:
+                mod.encode_texts_neural_quantized = orig
+
+    def test_reranker_sorts_and_filters(self) -> None:
+        hits = [{"title": "a", "body": "aa", "rerank_score": 1.0},
+                {"title": "b", "body": "bb", "rerank_score": -5.0},
+                {"title": "c", "body": "cc", "rerank_score": 0.5}]
+        import tkg_hybrid_vector_index as mod
+        orig = mod._get_reranker
+        import sys as _sys, types as _types
+        _torch_stub = _types.ModuleType("torch"); _torch_stub.no_grad = lambda: __import__("contextlib").nullcontext()
+        _sys.modules.setdefault("torch", _torch_stub)
+        def fake_getter(model_path, device="cpu"):
+            class _L:
+                def tolist(self): return [1.0, -5.0, 0.5]
+            class _Out:
+                logits = _L()
+            class _Enc:
+                def to(self, d): return self
+                def __call__(self, *a, **kw): return {"input_ids": [0]}
+            class _Model:
+                def to(self, d): return self
+                def eval(self): return self
+                def __call__(self, **kw): return _Out()
+            return _Enc(), _Model(), device
+        mod._get_reranker = fake_getter
+        try:
+            out = rerank_hits_cross_encoder("q", hits, "/fake/reranker", top_k=3, min_score=-2.0)
+        finally:
+            mod._get_reranker = orig
+        self.assertEqual(out[0]["title"], "a")
+        self.assertEqual(out[1]["title"], "c")
+        self.assertEqual(len(out), 2)  # 'b' dropped below min_score
 
 
 if __name__ == "__main__":

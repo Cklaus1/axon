@@ -118,6 +118,8 @@ def main() -> None:
     ap.add_argument("--enable-web", action="store_true"); ap.add_argument("--frontier-endpoint", default=""); ap.add_argument("--frontier-model", default="")
     ap.add_argument("--frontier-api-key-env", default=""); ap.add_argument("--max-tasks", type=int, default=0); ap.add_argument("--out-receipt", default=""); ap.add_argument("--device", default="cpu")
     ap.add_argument("--vector-index-map", action="append", default=[])
+    ap.add_argument("--reranker-model", default="")
+    ap.add_argument("--reranker-min-score", type=float, default=-1.5)
     a = ap.parse_args()
     if a.self_test: print(json.dumps(_self_test())); return
     if not a.run_live: ap.print_help(); return
@@ -148,6 +150,8 @@ def main() -> None:
             extra_evidence=t.get("injected_evidence"),
             device=a.device,
             vector_index_dirs=_vids,
+            reranker_model=a.reranker_model or None,
+            reranker_min_score=a.reranker_min_score,
         )
 
     arms = {"cereworld_base": base_arm, "cereworld_metacog_l1_l2_search": meta_arm}

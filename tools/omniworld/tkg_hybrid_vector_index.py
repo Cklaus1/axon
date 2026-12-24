@@ -71,6 +71,18 @@ def simd_capabilities() -> int:
         return 0
 
 
+def _quantize_float_vec(feats: list[float]) -> tuple[bytes, bytes]:
+    """L2-normalized float vec -> (64B sign bits little-endian, 512B int8 [-127,127])."""
+    norm = math.sqrt(sum(v * v for v in feats)) or 1.0
+    feats = [v / norm for v in feats]
+    i8 = bytes(max(-127, min(127, round(v * 127))) & 0xFF for v in feats)
+    sign_bits = 0
+    for i, v in enumerate(feats):
+        if v >= 0:
+            sign_bits |= 1 << i
+    return sign_bits.to_bytes(BINARY_BYTES, "little"), i8
+
+
 def encode_text_quantized(text: str) -> tuple[bytes, bytes]:
     """512-dim semantic projector: subword/char-trigram/word-bigram hash -> L2-normalized
     float -> int8 in [-127,127] + packed 512-bit sign bits (64 bytes)."""
@@ -87,17 +99,54 @@ def encode_text_quantized(text: str) -> tuple[bytes, bytes]:
         idx = h % DIM
         sign = 1.0 if (h >> 32) & 1 else -1.0
         feats[idx] += sign
-    norm = math.sqrt(sum(v * v for v in feats)) or 1.0
-    feats = [v / norm for v in feats]
-    i8 = bytes(max(-127, min(127, round(v * 127))) & 0xFF for v in feats)
-    sign_bits = 0
-    for i, v in enumerate(feats):
-        if v >= 0:
-            sign_bits |= 1 << i
-    return sign_bits.to_bytes(BINARY_BYTES, "little"), i8
+    return _quantize_float_vec(feats)
 
 
-def build_vector_index_from_compact_tkg(compact_db: Path, out_dir: Path, *, max_rows: int = 0, device: str = "cpu") -> dict:
+_NEURAL_EMBEDDER_CACHE: dict[str, Any] = {}
+_NEURAL_EMBEDDER_LOCK = threading.Lock()
+
+
+def _get_neural_embedder(model_path: str, device: str = "cpu") -> Any:
+    """Lazy thread-safe loader for a local HuggingFace embedding model (AutoTokenizer + AutoModel)."""
+    key = f"{model_path}::{device}"
+    with _NEURAL_EMBEDDER_LOCK:
+        if key not in _NEURAL_EMBEDDER_CACHE:
+            from transformers import AutoModel, AutoTokenizer
+            tok = AutoTokenizer.from_pretrained(model_path)
+            model = AutoModel.from_pretrained(model_path, trust_remote_code=True).to(device)
+            model.eval()
+            _NEURAL_EMBEDDER_CACHE[key] = (tok, model, device)
+        return _NEURAL_EMBEDDER_CACHE[key]
+
+
+def encode_texts_neural_quantized(texts: list[str], model_path: str, *, batch_size: int = 32,
+                                  device: str = "cpu") -> list[tuple[bytes, bytes]]:
+    """Mean-pooled last-hidden-state embeddings (Matryoshka first DIM dims, zero-pad if smaller),
+    L2-normalized, quantized to the exact 64B sign + 512B int8 format used by libtkg_simd_ann.so."""
+    import torch
+    tok, model, dev = _get_neural_embedder(model_path, device)
+    out: list[tuple[bytes, bytes]] = []
+    for i in range(0, len(texts), batch_size):
+        batch = texts[i:i + batch_size]
+        enc = tok(batch, padding=True, truncation=True, max_length=512, return_tensors="pt").to(dev)
+        with torch.no_grad():
+            hidden = model(**enc).last_hidden_state
+            mask = enc["attention_mask"].unsqueeze(-1).to(hidden.dtype)
+            pooled = (hidden * mask).sum(dim=1) / mask.sum(dim=1).clamp(min=1e-9)
+            if pooled.shape[1] < DIM:
+                pooled = torch.cat([pooled, torch.zeros(pooled.shape[0], DIM - pooled.shape[1],
+                                   device=pooled.device, dtype=pooled.dtype)], dim=1)
+            else:
+                pooled = pooled[:, :DIM]
+            norm = pooled.norm(dim=-1, keepdim=True).clamp(min=1e-9)
+            pooled = pooled / norm
+        for row in pooled.tolist():
+            out.append(_quantize_float_vec(row))
+    return out
+
+
+def build_vector_index_from_compact_tkg(compact_db: Path, out_dir: Path, *, max_rows: int = 0, device: str = "cpu",
+                                        encoder: str = "simhash", model_path: str = "", batch_size: int = 32) -> dict:
     assert_device_safe(device)
     compact_db, out_dir = Path(compact_db), Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -110,12 +159,19 @@ def build_vector_index_from_compact_tkg(compact_db: Path, out_dir: Path, *, max_
     ).fetchall()
     if max_rows > 0:
         rows = rows[:max_rows]
+    texts = []
+    for r in rows:
+        body = read_compact_fact_body(conn, bytes(r["body_zstd"] or b""), _dict_bytes=stored, _decomp_pair=decomp)
+        texts.append(f"{r['title']} {body}")
+    if encoder == "neural" and model_path:
+        encoded = encode_texts_neural_quantized(texts, model_path, batch_size=batch_size, device=device)
+    else:
+        encoder = "simhash"
+        encoded = [encode_text_quantized(t) for t in texts]
     bin_buf = bytearray()
     i8_buf = bytearray()
     rowids = bytearray()
-    for r in rows:
-        body = read_compact_fact_body(conn, bytes(r["body_zstd"] or b""), _dict_bytes=stored, _decomp_pair=decomp)
-        b, i8 = encode_text_quantized(f"{r['title']} {body}")
+    for r, (b, i8) in zip(rows, encoded):
         bin_buf += b
         i8_buf += i8
         rowids += int(r["id"]).to_bytes(8, "little", signed=False)
@@ -123,12 +179,14 @@ def build_vector_index_from_compact_tkg(compact_db: Path, out_dir: Path, *, max_
     (out_dir / "vectors_i8.bin").write_bytes(bytes(i8_buf))
     (out_dir / "rowids.bin").write_bytes(bytes(rowids))
     meta = {"n_rows": len(rows), "dim": DIM, "binary_bytes": BINARY_BYTES,
+            "encoder_kind": encoder, "model_path": model_path if encoder == "neural" else "",
             "backends": {"simd_caps": simd_capabilities()}}
     (out_dir / "vector_index_meta.json").write_text(json.dumps(meta), encoding="utf-8")
     return meta
 
 
-def search_vector_index(index_dir: Path, query: str, *, top_k: int = 10, stage1_k: int = 64) -> list[dict]:
+def search_vector_index(index_dir: Path, query: str, *, top_k: int = 10, stage1_k: int = 64,
+                        encoder: str | None = None, model_path: str = "") -> list[dict]:
     _vid = Path(index_dir).resolve()
     bin_p, i8_p, rowids_p = _vid / "vectors_bin.bin", _vid / "vectors_i8.bin", _vid / "rowids.bin"
     key = str(_vid)
@@ -151,7 +209,18 @@ def search_vector_index(index_dir: Path, query: str, *, top_k: int = 10, stage1_
             db_bin_c = (ctypes.c_ubyte * len(bin_b)).from_buffer_copy(bin_b)
             db_i8_c = (ctypes.c_ubyte * len(i8_b)).from_buffer_copy(i8_b)
             _SEARCH_CACHE[key] = {"sig": st, "data": (n, bin_b, i8_b, rowids, db_bin_c, db_i8_c)}
-    q_bin, q_i8 = encode_text_quantized(query)
+    if encoder is None:
+        try:
+            _meta = json.loads((Path(index_dir) / "vector_index_meta.json").read_text(encoding="utf-8"))
+            encoder = str(_meta.get("encoder_kind", "simhash"))
+            if not model_path:
+                model_path = str(_meta.get("model_path", ""))
+        except Exception:
+            encoder = "simhash"
+    if encoder == "neural" and model_path:
+        q_bin, q_i8 = encode_texts_neural_quantized([query], model_path)[0]
+    else:
+        q_bin, q_i8 = encode_text_quantized(query)
     lib = _load_lib()
     dists: list[int] = []
     _used_lib = False
@@ -198,7 +267,7 @@ def search_vector_index(index_dir: Path, query: str, *, top_k: int = 10, stage1_
 
 def hybrid_search_compact_tkg(compact_db: Path, vector_index_dir: Path | None, query: str, *,
                               limit: int = 5, allowed_tiers: tuple[str, ...] = ALLOWED_TIERS,
-                              rrf_k: int = 60) -> list[dict]:
+                              rrf_k: int = 60, vector_query: str | None = None) -> list[dict]:
     compact_db = Path(compact_db)
     if not allowed_tiers:
         return []
@@ -210,7 +279,7 @@ def hybrid_search_compact_tkg(compact_db: Path, vector_index_dir: Path | None, q
     vec_hits: list[dict] = []
     if vector_index_dir and Path(vector_index_dir).exists():
         try:
-            vec_hits = search_vector_index(Path(vector_index_dir), query, top_k=limit)
+            vec_hits = search_vector_index(Path(vector_index_dir), vector_query or query, top_k=limit)
         except Exception:
             vec_hits = []
     conn = _get_pooled_ro_conn(compact_db)
@@ -237,6 +306,70 @@ def hybrid_search_compact_tkg(compact_db: Path, vector_index_dir: Path | None, q
             merged[rid] = {"rowid": rid, "rrf_score": 1.0 / (rrf_k + rank),
                            "retrieval_channels": ["vector"], "title": row["title"], "body": body, "provenance_tier": row["provenance_tier"]}
     return sorted(merged.values(), key=lambda x: -x["rrf_score"])[:limit]
+
+
+_RERANKER_CACHE: dict[str, Any] = {}
+_RERANKER_LOCK = threading.Lock()
+
+
+def _get_reranker(model_path: str, device: str = "cpu") -> Any:
+    key = f"{model_path}::{device}"
+    with _RERANKER_LOCK:
+        if key not in _RERANKER_CACHE:
+            from transformers import AutoModelForSequenceClassification, AutoTokenizer
+            tok = AutoTokenizer.from_pretrained(model_path)
+            model = AutoModelForSequenceClassification.from_pretrained(model_path, trust_remote_code=True).to(device)
+            model.eval()
+            _RERANKER_CACHE[key] = (tok, model, device)
+        return _RERANKER_CACHE[key]
+
+
+def rerank_hits_cross_encoder(query: str, hits: list[dict], model_path: str, *,
+                              top_k: int = 5, min_score: float = -2.0, device: str = "cpu") -> list[dict]:
+    """Cross-encoder rerank: score (query, title + body[:800]) pairs, attach 'rerank_score',
+    filter out hits below min_score (keeping at least one if the top score >= min_score),
+    and return the sorted top_k hits."""
+    if not hits:
+        return []
+    try:
+        import torch
+        tok, model, dev = _get_reranker(model_path, device)
+        texts = [(query, f"{h.get('title', '')} {h.get('body', '')}"[:800]) for h in hits]
+        enc = tok([q for q, _ in texts], [d for _, d in texts], padding=True, truncation=True,
+                  max_length=512, return_tensors="pt")
+        if hasattr(enc, "to"):
+            enc = enc.to(dev)
+        with torch.no_grad():
+            logits = model(**enc).logits
+            if hasattr(logits, "squeeze"):
+                try:
+                    logits = logits.squeeze(-1)
+                except Exception:
+                    pass
+            if hasattr(logits, "tolist"):
+                scores = logits.tolist()
+            elif hasattr(logits, "item"):
+                scores = [float(logits.item())]
+            else:
+                scores = list(logits)  # type: ignore[arg-type]
+        if isinstance(scores, (int, float)):
+            scores = [float(scores)]
+        elif len(scores) == 1 and isinstance(scores[0], (list, tuple)):
+            scores = [float(x) for x in scores[0]]
+        else:
+            scores = [float(s) for s in scores]
+        scored = []
+        for h, s in zip(hits, scores):
+            h = dict(h)
+            h["rerank_score"] = float(s)
+            scored.append(h)
+        scored.sort(key=lambda h: -h["rerank_score"])
+        kept = [h for h in scored if h["rerank_score"] >= min_score]
+        if not kept and scored and scored[0]["rerank_score"] >= min_score:
+            kept = [scored[0]]
+        return kept[:top_k]
+    except Exception:
+        return hits[:top_k]
 
 
 def _self_test() -> dict:
