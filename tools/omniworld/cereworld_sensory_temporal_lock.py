@@ -216,20 +216,77 @@ def _fast_encode_jpeg(rgb_u8: np.ndarray, quality: int = 84) -> tuple[bytes, str
     return buf.getvalue(), "pil_cpu"
 
 _PINNED_LOCAL = threading.local()
+_SENSORY_DEV_LOCK = threading.Lock()
+_SENSORY_DEVICE = None
+_HIGH_PRIO_LOCK = threading.Lock()
 _HIGH_PRIO_STREAM = None
+
+
+def _get_sensory_device():
+    """Return the VRAM-safe torch.device('cuda', idx) for Sensory inference (thread-safe, cached)."""
+    global _SENSORY_DEVICE
+    if _SENSORY_DEVICE is not None:
+        return _SENSORY_DEVICE
+    with _SENSORY_DEV_LOCK:
+        if _SENSORY_DEVICE is not None:
+            return _SENSORY_DEVICE
+        import torch
+        if not torch.cuda.is_available():
+            return torch.device("cpu")
+        n_dev = int(torch.cuda.device_count())
+        spec = os.environ.get("CEREWORLD_SENSORY_DEVICE", "auto").strip().lower()
+        chosen = 0
+        if spec.isdigit():
+            chosen = max(0, min(n_dev - 1, int(spec)))
+        elif spec == "auto" and n_dev > 1:
+            min_free_bytes = 6 * 1024 * 1024 * 1024  # keep >= 6 GiB VRAM headroom
+            utils: dict[int, float] = {}
+            try:
+                import subprocess as _sp
+                r = _sp.run(
+                    ["nvidia-smi", "--query-gpu=index,utilization.gpu", "--format=csv,noheader,nounits"],
+                    capture_output=True, text=True, timeout=2,
+                )
+                if r.returncode == 0:
+                    for line in r.stdout.strip().splitlines():
+                        parts = [p.strip() for p in line.split(",")]
+                        if len(parts) >= 2 and parts[0].isdigit():
+                            utils[int(parts[0])] = float(parts[1])
+            except Exception:
+                pass
+            best_score = None
+            for idx in range(n_dev):
+                try:
+                    free_b, _tot_b = torch.cuda.mem_get_info(idx)
+                except Exception:
+                    continue
+                if free_b < min_free_bytes:
+                    continue
+                score = (utils.get(idx, 50.0), idx)
+                if best_score is None or score < best_score:
+                    best_score = score
+                    chosen = idx
+        _SENSORY_DEVICE = torch.device("cuda", chosen)
+        return _SENSORY_DEVICE
+
 
 def _get_high_prio_stream():
     global _HIGH_PRIO_STREAM
     if _HIGH_PRIO_STREAM is not None:
         return _HIGH_PRIO_STREAM
-    try:
-        import torch
-        if torch.cuda.is_available():
-            _HIGH_PRIO_STREAM = torch.cuda.Stream(device="cuda:0", priority=-1)
+    with _HIGH_PRIO_LOCK:
+        if _HIGH_PRIO_STREAM is not None:
             return _HIGH_PRIO_STREAM
-    except Exception:
-        pass
+        try:
+            import torch
+            if torch.cuda.is_available():
+                dev = _get_sensory_device()
+                _HIGH_PRIO_STREAM = torch.cuda.Stream(device=dev, priority=-1)
+                return _HIGH_PRIO_STREAM
+        except Exception:
+            pass
     return None
+
 
 def _pinned_upload(packed_12ch: np.ndarray):
     import torch
@@ -245,7 +302,7 @@ def _pinned_upload(packed_12ch: np.ndarray):
         pinned = torch.empty((h, w, 12), dtype=torch.uint8, pin_memory=True)
         cache[(h, w)] = pinned
     np.copyto(pinned.numpy(), np.ascontiguousarray(packed_12ch, dtype=np.uint8))
-    return pinned.to("cuda:0", non_blocking=True)
+    return pinned.to(_get_sensory_device(), non_blocking=True)
 
 def _ensure_gpu_student() -> tuple["object | None", dict]:
     """Lazy load BF16 Sensory v5 distilled student on CUDA; returns (model_or_None, meta). Thread-safe."""
@@ -267,6 +324,7 @@ def _load_gpu_student_locked(_c: dict, key: str) -> tuple["object | None", dict]
         if not torch.cuda.is_available():
             _c[key] = (None, {"gpu_accelerated": False, "checkpoint_loaded": False})
             return _c[key]
+        dev = _get_sensory_device()
         torch.backends.cudnn.benchmark = True
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
@@ -278,7 +336,7 @@ def _load_gpu_student_locked(_c: dict, key: str) -> tuple["object | None", dict]
                 cfg = dict(ckpt.get("config") or {})
                 model = SensoryV8CosmosDistilledNet(in_ch=int(cfg.get("in_ch", 11)), base_ch=int(cfg.get("base_ch", 32)), cond_dim=int(cfg.get("cond_dim", 24)))
                 model.load_state_dict(ckpt["state_dict"])
-                model.to("cuda:0", dtype=torch.bfloat16, memory_format=torch.channels_last).eval()
+                model.to(dev, dtype=torch.bfloat16, memory_format=torch.channels_last).eval()
                 model_version = "v9_fast32_distilled"
             except Exception:
                 model = None
@@ -289,7 +347,7 @@ def _load_gpu_student_locked(_c: dict, key: str) -> tuple["object | None", dict]
                 cfg = dict(ckpt.get("config") or {})
                 model = SensoryV8CosmosDistilledNet(in_ch=int(cfg.get("in_ch", 11)), base_ch=int(cfg.get("base_ch", 64)), cond_dim=int(cfg.get("cond_dim", 24)))
                 model.load_state_dict(ckpt["state_dict"])
-                model.to("cuda:0", dtype=torch.bfloat16, memory_format=torch.channels_last).eval()
+                model.to(dev, dtype=torch.bfloat16, memory_format=torch.channels_last).eval()
                 model_version = "v9_diffusion_distilled"
             except Exception:
                 model = None
@@ -300,7 +358,7 @@ def _load_gpu_student_locked(_c: dict, key: str) -> tuple["object | None", dict]
                 cfg = dict(ckpt.get("config") or {})
                 model = SensoryV8CosmosDistilledNet(in_ch=int(cfg.get("in_ch", 11)), base_ch=int(cfg.get("base_ch", 64)), cond_dim=int(cfg.get("cond_dim", 24)))
                 model.load_state_dict(ckpt["state_dict"])
-                model.to("cuda:0", dtype=torch.bfloat16, memory_format=torch.channels_last).eval()
+                model.to(dev, dtype=torch.bfloat16, memory_format=torch.channels_last).eval()
                 model_version = "v8_cosmos_distilled"
             except Exception:
                 model = None
@@ -311,7 +369,7 @@ def _load_gpu_student_locked(_c: dict, key: str) -> tuple["object | None", dict]
                 cfg = dict(ckpt.get("config") or {})
                 model = SensoryV7PhotorealUNet(in_ch=int(cfg.get("in_ch", 11)), base_ch=int(cfg.get("base_ch", 48)), cond_dim=int(cfg.get("cond_dim", 24)))
                 model.load_state_dict(ckpt["state_dict"])
-                model.to("cuda:0", dtype=torch.bfloat16, memory_format=torch.channels_last).eval()
+                model.to(dev, dtype=torch.bfloat16, memory_format=torch.channels_last).eval()
                 model_version = "v7_photoreal_unet"
             except Exception:
                 model = None
@@ -321,7 +379,7 @@ def _load_gpu_student_locked(_c: dict, key: str) -> tuple["object | None", dict]
             cfg = dict(ckpt.get("config") or {})
             model = FP8DistilledSensoryStudent(in_ch=int(cfg.get("in_ch", 11)), hidden_ch=int(cfg.get("hidden_ch", 64)), n_blocks=int(cfg.get("n_blocks", 4)), cond_dim=int(cfg.get("cond_dim", 16)))
             model.load_state_dict(ckpt["state_dict"])
-            model.to("cuda:0", dtype=torch.bfloat16, memory_format=torch.channels_last).eval()
+            model.to(dev, dtype=torch.bfloat16, memory_format=torch.channels_last).eval()
             model_version = "v5_student"
         if model is None:
             _c[key] = (None, {"gpu_accelerated": False, "checkpoint_loaded": False})
@@ -330,7 +388,7 @@ def _load_gpu_student_locked(_c: dict, key: str) -> tuple["object | None", dict]
         _dummy_rgba = np.zeros((270, 480, 4), dtype=np.uint8)
         for _s in ("day", "winter", "night"):
             _gpu_student_forward(model, _dummy_rgb, _dummy_rgba, _dummy_rgba, _dummy_rgba, lens_id="photoreal_cinema", season=_s, exposure=0.0, bloom_rolloff=0.35, mist_density=0.20, film_grain=0.08, world_id="aethergate_frontier", model_version=model_version)
-        torch.cuda.synchronize()
+        torch.cuda.synchronize(dev)
         v6_leak = 0.0
         try:
             from cereworld_sensory_v6_suite import IntrinsicLightTransportFactorizer
@@ -359,8 +417,9 @@ def _run_model_cudagraph(model, gb, cond, model_version: str):
     if not (isinstance(gb, torch.Tensor) and gb.is_cuda and gb.dtype == torch.bfloat16 and gb.dim() == 4):
         return model(gb, cond), False
     gb = gb.contiguous(memory_format=torch.channels_last)
-    key = (tuple(int(x) for x in gb.shape), tuple(int(x) for x in cond.shape), model_version)
-    with _CUDA_GRAPH_LOCK:
+    dev_idx = int(gb.device.index or 0)
+    key = (tuple(int(x) for x in gb.shape), tuple(int(x) for x in cond.shape), model_version, dev_idx)
+    with _CUDA_GRAPH_LOCK, torch.cuda.device(gb.device):
         ent = _CUDA_GRAPH_CACHE.get(key)
         if ent is None or ent.get("model") is not model:
             try:
@@ -372,13 +431,13 @@ def _run_model_cudagraph(model, gb, cond, model_version: str):
                     static_cond = torch.empty(cond.shape, device=cond.device, dtype=torch.bfloat16)
                     static_gb.copy_(gb)
                     static_cond.copy_(cond)
-                    s = torch.cuda.Stream()
-                    s.wait_stream(torch.cuda.current_stream())
+                    s = torch.cuda.Stream(device=gb.device)
+                    s.wait_stream(torch.cuda.current_stream(gb.device))
                     with torch.cuda.stream(s):
                         for _ in range(3):
                             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                                 _ = model(static_gb, static_cond)
-                    torch.cuda.current_stream().wait_stream(s)
+                    torch.cuda.current_stream(gb.device).wait_stream(s)
                     g = torch.cuda.CUDAGraph()
                     with torch.cuda.graph(g):
                         with torch.amp.autocast("cuda", dtype=torch.bfloat16):
@@ -613,17 +672,20 @@ _GPU_CONST_CACHE: dict[str, Any] = {}
 
 def _get_gpu_const(key: str, vals: tuple[float, ...]):
     import torch
-    t = _GPU_CONST_CACHE.get(key)
+    dev = _get_sensory_device()
+    ckey = f"{key}@{dev.index}"
+    t = _GPU_CONST_CACHE.get(ckey)
     if t is None:
-        t = torch.tensor(vals, device="cuda:0", dtype=torch.bfloat16).view(3, 1, 1)
-        _GPU_CONST_CACHE[key] = t
+        t = torch.tensor(vals, device=dev, dtype=torch.bfloat16).view(3, 1, 1)
+        _GPU_CONST_CACHE[ckey] = t
     return t
 
 
 def _gpu_student_forward(model, rgb_u8, depth_motion_rgba, material_id_rgba, normal_rgba, *, lens_id, season, exposure, bloom_rolloff, mist_density, film_grain, world_id='aethergate_frontier', model_version='v5_student'):
-    """Run BF16 Sensory v5 student + lens/season look-dev directly on Blackwell cuda:0 (<10ms); returns uint8 HxWx3 or None."""
+    """Run BF16 Sensory student + lens/season look-dev directly on selected Blackwell CUDA lane (<10ms); returns uint8 HxWx3 or None."""
     try:
         import torch
+        dev = _get_sensory_device()
         h, w = rgb_u8.shape[:2]
         # Pack uint8 channels into ONE contiguous HxWx12 buffer -> single CPU->GPU transfer!
         packed = np.empty((h, w, 12), dtype=np.uint8)
@@ -643,8 +705,8 @@ def _gpu_student_forward(model, rgb_u8, depth_motion_rgba, material_id_rgba, nor
             packed[:, :, 9:12] = 0
 
         inv255 = 1.0 / 255.0
-        with torch.inference_mode():
-            p_gpu = torch.from_numpy(packed).to("cuda:0", non_blocking=True)
+        with torch.inference_mode(), torch.cuda.device(dev):
+            p_gpu = torch.from_numpy(packed).to(dev, non_blocking=True)
             p_chw = p_gpu[:, :, :9].permute(2, 0, 1).to(torch.bfloat16) * inv255
             alb_t = p_chw[0:3]
             nrm_t = p_chw[3:6]
@@ -660,8 +722,8 @@ def _gpu_student_forward(model, rgb_u8, depth_motion_rgba, material_id_rgba, nor
                 hero_t = hero_b.to(torch.bfloat16).unsqueeze(0)
                 sig_t = sig_b.to(torch.bfloat16).unsqueeze(0)
             else:
-                hero_t = torch.zeros((1, h, w), device="cuda:0", dtype=torch.bfloat16)
-                sig_t = torch.zeros((1, h, w), device="cuda:0", dtype=torch.bfloat16)
+                hero_t = torch.zeros((1, h, w), device=dev, dtype=torch.bfloat16)
+                sig_t = torch.zeros((1, h, w), device=dev, dtype=torch.bfloat16)
 
             gb = torch.cat([p_chw, hero_t, sig_t], dim=0).unsqueeze(0)
             lens_key = str(lens_id or "photoreal_cinema").strip().lower()
@@ -670,9 +732,9 @@ def _gpu_student_forward(model, rgb_u8, depth_motion_rgba, material_id_rgba, nor
             grade = LENS_GRADES[lens_key]
             if model_version in ("v9_diffusion_distilled", "v9_fast32_distilled", "v8_cosmos_distilled", "v7_photoreal_unet"):
                 from cereworld_sensory_v7_trainer import encode_v7_cond
-                cond = torch.from_numpy(encode_v7_cond(world_id, season, lens_id, exposure, bloom_rolloff, mist_density, film_grain)).to("cuda:0", dtype=torch.bfloat16)
+                cond = torch.from_numpy(encode_v7_cond(world_id, season, lens_id, exposure, bloom_rolloff, mist_density, film_grain)).to(dev, dtype=torch.bfloat16)
             else:
-                cond = torch.zeros((1, 16), device="cuda:0", dtype=torch.bfloat16)
+                cond = torch.zeros((1, 16), device=dev, dtype=torch.bfloat16)
                 cond[0, 0] = float({"photoreal_cinema": 0.0, "rain_neon_anamorphic": 1.0, "alpine_golden_hour": 2.0, "motorsport_clearcoat": 3.0}.get(lens_key, 0.0))
                 cond[0, 1] = float({"day": 0.0, "winter": 1.0, "night": 2.0}.get(season, 0.0))
                 cond[0, 2] = float(max(-1.0, min(1.0, exposure)))
@@ -776,6 +838,7 @@ def _gpu_fused_sensory_relight_temporal(
             lens_key = "photoreal_cinema"
         grade = LENS_GRADES[lens_key]
 
+        dev = _get_sensory_device()
         _hp_stream = _get_high_prio_stream()
         _stream_ctx = torch.cuda.stream(_hp_stream) if _hp_stream is not None else contextlib.nullcontext()
         gi_key = (world_id, season_norm, lens_key, h, w)
@@ -791,7 +854,7 @@ def _gpu_fused_sensory_relight_temporal(
             _cached_gi = _prev_st["prev_gi_out"] if _can_reuse_gi else None
             _cached_ec = float(_prev_st.get("last_ec", 0.95)) if _can_reuse_gi else 0.0
 
-        with torch.inference_mode(), _stream_ctx:
+        with torch.inference_mode(), torch.cuda.device(dev), _stream_ctx:
             p_gpu = _pinned_upload(packed_12ch)
             # 9-ch float [0..1] G-Buffer inputs (albedo, normal, depth_motion) + 2 semantic masks = 11-ch
             p_chw = p_gpu[:, :, :9].permute(2, 0, 1).to(torch.bfloat16) * inv255
@@ -826,9 +889,9 @@ def _gpu_fused_sensory_relight_temporal(
                         from cereworld_sensory_v7_trainer import encode_v7_cond
                         cond = torch.from_numpy(
                             encode_v7_cond(world_id, season_norm, lens_key, exposure, bloom_rolloff, mist_density, film_grain)
-                        ).to("cuda:0", dtype=torch.bfloat16)
+                        ).to(dev, dtype=torch.bfloat16)
                     else:
-                        cond = torch.zeros((1, 16), device="cuda:0", dtype=torch.bfloat16)
+                        cond = torch.zeros((1, 16), device=dev, dtype=torch.bfloat16)
                         cond[0, 0] = float({"photoreal_cinema": 0.0, "rain_neon_anamorphic": 1.0, "alpine_golden_hour": 2.0, "motorsport_clearcoat": 3.0}.get(lens_key, 0.0))
                         cond[0, 1] = float({"day": 0.0, "winter": 1.0, "night": 2.0}.get(season_norm, 0.0))
                         cond[0, 2] = float(max(-1.0, min(1.0, exposure)))
@@ -885,7 +948,7 @@ def _gpu_fused_sensory_relight_temporal(
             # Verbatim signage lock LAST: guarantees signage_max_abs_err == 0.0 exactly
             locked = torch.where(sig_m3, raw_f, locked)
             if reused_gi and _cached_ec >= 0.90:
-                ec_t = torch.tensor(_cached_ec, device="cuda:0", dtype=torch.float32)
+                ec_t = torch.tensor(_cached_ec, device=dev, dtype=torch.float32)
             else:
                 ec_t = _gpu_sobel_edge_corr_tensor(raw_f, locked)
 
@@ -895,11 +958,11 @@ def _gpu_fused_sensory_relight_temporal(
             vx = ((dm[:, :, 1] / 255.0) * 2.0 - 1.0) * 24.0
             vy = ((dm[:, :, 2] / 255.0) * 2.0 - 1.0) * 24.0
             with _GPU_TEMPORAL_LOCK:
-                grid_pair = _GPU_GRID_CACHE.get((h, w))
+                grid_pair = _GPU_GRID_CACHE.get((h, w, int(dev.index or 0)))
                 if grid_pair is None:
-                    yy = torch.arange(h, device="cuda:0", dtype=torch.float32).view(h, 1).expand(h, w)
-                    xx = torch.arange(w, device="cuda:0", dtype=torch.float32).view(1, w).expand(h, w)
-                    _GPU_GRID_CACHE[(h, w)] = (yy, xx)
+                    yy = torch.arange(h, device=dev, dtype=torch.float32).view(h, 1).expand(h, w)
+                    xx = torch.arange(w, device=dev, dtype=torch.float32).view(1, w).expand(h, w)
+                    _GPU_GRID_CACHE[(h, w, int(dev.index or 0))] = (yy, xx)
                 else:
                     yy, xx = grid_pair
             src_x = (xx - vx).clamp(0.0, float(max(1, w - 1)))
@@ -917,9 +980,9 @@ def _gpu_fused_sensory_relight_temporal(
                     blended = locked
                     frame_idx = 1
                     reprojected = False
-                    dis_t = torch.tensor(100.0, device="cuda:0", dtype=torch.float32)
-                    flow_t = torch.tensor(0.0, device="cuda:0", dtype=torch.float32)
-                    alpha_t = torch.tensor(1.0, device="cuda:0", dtype=torch.float32)
+                    dis_t = torch.tensor(100.0, device=dev, dtype=torch.float32)
+                    flow_t = torch.tensor(0.0, device=dev, dtype=torch.float32)
+                    alpha_t = torch.tensor(1.0, device=dev, dtype=torch.float32)
                 else:
                     prev_rgb = st["prev_rgb"].unsqueeze(0)
                     prev_depth = st["prev_depth"].unsqueeze(0).unsqueeze(0)
@@ -928,7 +991,7 @@ def _gpu_fused_sensory_relight_temporal(
                     oob = ((xx - vx) < 0.0) | ((xx - vx) > float(w - 1)) | ((yy - vy) < 0.0) | ((yy - vy) > float(h - 1))
                     luma_diff = torch.abs(locked.mean(dim=0) - warped_rgb.mean(dim=0)) / 255.0
                     disoccluded = oob | (torch.abs(depth - warped_depth) > 0.08) | (luma_diff > 0.35)
-                    alpha = torch.full((h, w), 0.28, device="cuda:0", dtype=torch.float32)
+                    alpha = torch.full((h, w), 0.28, device=dev, dtype=torch.float32)
                     alpha = torch.where(hero_b, torch.clamp(alpha, min=0.42), alpha)
                     alpha = torch.where(sig_b, torch.clamp(alpha, max=0.18), alpha)
                     alpha = torch.where(disoccluded, torch.full_like(alpha, 0.92), alpha)
@@ -1001,6 +1064,7 @@ def _gpu_fused_sensory_relight_temporal(
                 "checkpoint_loaded": True,
                 "cuda_graph": bool(used_cg),
                 "gpu_fused_post": True,
+                "cuda_device_index": int(dev.index or 0),
                 "high_prio_stream": _hp_stream is not None,
                 "half_rate_gi_reused": bool(reused_gi),
                 "neural_gi_scaled": bool(w > 480 or h > 270),
@@ -1209,8 +1273,9 @@ class AxonGfxStreamSessionManager:
         width: int = 480,
         height: int = 270,
         target_fps: int = 60,
+        session_id: str | None = None,
     ) -> dict[str, Any]:
-        sid = f"axgfx-{uuid.uuid4().hex[:10]}"
+        sid = str(session_id).strip() if session_id and str(session_id).strip() else f"axgfx-{uuid.uuid4().hex[:10]}"
         transport_norm = transport if transport in ("websocket_binary", "webrtc_sidecar") else "websocket_binary"
         session = {
             "session_id": sid,
@@ -1242,6 +1307,8 @@ class AxonGfxStreamSessionManager:
             },
         }
         with self._lock:
+            if len(self._sessions) >= 64 and sid not in self._sessions:
+                self._sessions.pop(next(iter(self._sessions)))
             self._sessions[sid] = session
         return self._public_session_view(session)
 
@@ -1288,7 +1355,7 @@ class AxonGfxStreamSessionManager:
         with self._lock:
             st = self._sessions.get(session_id)
             if st is None:
-                st_info = self.create_session("aethergate_frontier")
+                st_info = self.create_session(str(world_id or "aethergate_frontier"), session_id=session_id)
                 session_id = st_info["session_id"]
                 st = self._sessions[session_id]
             lens_id = str((look_dev or {}).get("lens_id") or st["lens_id"])
