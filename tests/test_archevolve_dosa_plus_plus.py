@@ -75,5 +75,14 @@ class TestDoSAPlusPlus(unittest.TestCase):
         kws = ("dosa", "sparse", "attention", "query", "context", "rerank")
         self.assertTrue(any(any(k in (p.get("title", "") + " " + p.get("summary", "")).lower() for k in kws) for p in papers))
 
+    def test_long_ctx_un_saturates_short_seq_len(self):
+        # seq_len >= 128 is honored verbatim; shorter default calls un-saturate to T=512 (16 needles)
+        cls, _ = compile_candidate_source(RSI_SEED_SOURCES["dosa_query_fold_single_load_attn"])
+        for short_seq in (32, 64, 16):
+            r = eval_operator_rsi_domain("long_ctx_sparse_attn", cls, torch.device("cpu"), d_model=64, n_layers=2, steps=2, lr=3e-3, seq_len=short_seq, batch_size=4, seed=42)
+            self.assertEqual(r["seq_len"], 512, f"short seq_len={short_seq} should un-saturate to 512")
+        r128 = eval_operator_rsi_domain("long_ctx_sparse_attn", cls, torch.device("cpu"), d_model=64, n_layers=2, steps=2, lr=3e-3, seq_len=128, batch_size=4, seed=42)
+        self.assertEqual(r128["seq_len"], 128)
+
 if __name__ == "__main__":
     unittest.main()

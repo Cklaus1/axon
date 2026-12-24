@@ -2011,7 +2011,7 @@ def eval_operator_rsi_domain(
         torch.manual_seed(seed)
         gen_tr = torch.Generator().manual_seed(seed)
         gen_va = torch.Generator().manual_seed(seed + 1337)
-        T_bench = max(int(seq_len), 128)
+        T_bench = int(seq_len) if int(seq_len) >= 128 else 512
         in_dim, out_dim = 16, 8
         model = MiniRSIBackbone(op_cls, in_dim=in_dim, out_dim=out_dim, d_model=d_model, n_layers=n_layers, n_heads=4).to(device)
         opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
