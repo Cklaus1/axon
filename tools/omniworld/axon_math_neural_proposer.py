@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Closed-Loop Neural <-> Symbolic Lemma Proposer (`O_neural -> Layer-0 / O1-O6 Verifier`).
 
-Uses the authorized Dual-GPU Dev Lane (`GPU 1 :18307/:18308` `Qwen3.8-Flash-Next`, fallback `GPU 0 :18309`)
+Uses the authorized Dual-GPU Dev Lane (`GPU 1 :18307/:18308` `cereworld-35b`, fallback `GPU 0 :18309`)
 to propose intermediate cut lemmas `L` for `Unsolved` frontier/MiniF2F goals, then verifies BOTH:
   1. `hyps |- L`
   2. `hyps + [L] |- goal`
@@ -34,8 +34,8 @@ from zoneinfo import ZoneInfo
 ET_TZ = ZoneInfo("America/New_York")
 
 DEFAULT_ENDPOINTS = (
-    ("http://127.0.0.1:18307/v1/chat/completions", "Qwen3.8-Flash-Next"),
-    ("http://127.0.0.1:18308/v1/chat/completions", "Qwen3.8-Flash-Next"),
+    ("http://127.0.0.1:18307/v1/chat/completions", "cereworld-35b"),
+    ("http://127.0.0.1:18308/v1/chat/completions", "cereworld-35b"),
     ("http://127.0.0.1:18309/v1/chat/completions", "Qwen4-35B-A3B"),
 )
 DEFAULT_POLICY_PATH = Path("/var/lib/axon-math/models/math_policy_router.json")

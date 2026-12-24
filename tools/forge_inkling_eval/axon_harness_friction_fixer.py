@@ -1105,7 +1105,7 @@ class _HarnessFrictionSelfTest(unittest.TestCase):
                         json.dumps(
                             {
                                 "root_cause": "over_thinking",
-                                "model": "Qwen3.8-Flash-Next",
+                                "model": "cereworld-35b",
                                 "reasoning_effort": "medium",
                                 "completion_tokens": 4096,
                                 "think_tokens": 4096,

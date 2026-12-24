@@ -691,7 +691,7 @@ def _call_mel_pillar(pillar: str, item_id: str, evidence: dict, taste_notes: str
         + (f"TASTE CALIBRATION:\n{taste_notes}\n" if taste_notes else "")
         + f"EVIDENCE:\n{json.dumps(evidence, indent=2)}"
     )
-    for url, model in ((GPU0_URL, "Qwen4-35B-A3B"), (GPU1_URL, "Qwen3.8-Flash-Next")):
+    for url, model in ((GPU0_URL, "Qwen4-35B-A3B"), (GPU1_URL, "cereworld-35b")):
         try:
             body = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0.2, "max_tokens": 500}).encode("utf-8")
             req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})

@@ -231,7 +231,7 @@ class Test67Gpu1QwenEditSwapManager(unittest.TestCase):
             configs = mgr.generate_all_domains()
             self.assertEqual(set(configs.keys()), {"rust_cere", "ts_micode", "python_axon"})
             for domain, spec in configs.items():
-                self.assertEqual(spec.base_model, "Qwen3.8-Flash-Next")
+                self.assertEqual(spec.base_model, "cereworld-35b")
                 self.assertEqual(spec.dev_port, 18407)
                 self.assertEqual(spec.default_state, "off")
                 ok, errs = mgr.validate_toml_snippet(spec.toml_snippet)

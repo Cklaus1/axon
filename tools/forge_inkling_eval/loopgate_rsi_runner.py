@@ -2037,7 +2037,7 @@ def update_adapter_plateau_state(
 
 # Arm-classifier keys for turnref outcomes
 ARM_INKLING_MODEL_KEYS = ("Inkling-2-Mini",)
-ARM_QWEN_MODEL_KEYS = ("Qwen3.8-Flash-Next", "claude-qwen")
+ARM_QWEN_MODEL_KEYS = ("cereworld-35b", "claude-qwen")
 
 EDITSWAP_MANIFEST_PATH = Path("/var/lib/axon-forge/editswap/active/eval_manifest.json")
 

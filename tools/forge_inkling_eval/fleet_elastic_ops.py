@@ -19,7 +19,7 @@ Components:
       the local GPU 0 warm daemon (`http://127.0.0.1:18495`) with interactive-
       traffic guardrails so local GPU 0 stays responsive.
   - #67 Gpu1QwenEditSwapManager:
-      Generates & validates GPU 1 dev-mode `Qwen3.8-Flash-Next` domain
+      Generates & validates GPU 1 dev-mode `cereworld-35b` domain
       EditSwap LoRA configs (Rust/CERE, TypeScript/MiCode, Python/Axon),
       enforcing that `wt/gpu1.production` is absent and NEVER targeting or
       disrupting live `:18307` (`cere-t4.service`).
@@ -810,13 +810,13 @@ class DomainEditSwapSpec:
 
 class Gpu1QwenEditSwapManager:
     """
-    #67: Generates & validates GPU 1 dev-mode `Qwen3.8-Flash-Next` domain
+    #67: Generates & validates GPU 1 dev-mode `cereworld-35b` domain
     EditSwap LoRA configs (Rust/CERE, TypeScript/MiCode, Python/Axon) while
     strictly verifying `wt/gpu1.production` is absent and NEVER disrupting
     live `:18307` (`cere-t4.service`).
     """
 
-    BASE_MODEL = "Qwen3.8-Flash-Next"
+    BASE_MODEL = "cereworld-35b"
     FORBIDDEN_PORTS = frozenset({LIVE_PROD_GPU1_PORT})
     FORBIDDEN_CONFIG_NAMES = frozenset({"prod-t4.toml", "cere-t4.toml"})
 
@@ -913,7 +913,7 @@ class Gpu1QwenEditSwapManager:
         sha256: str | None = None,
         dev_port: int | None = None,
     ) -> DomainEditSwapSpec:
-        """Generate a validated dev-mode Qwen3.8-Flash-Next EditSwap stanza for a domain."""
+        """Generate a validated dev-mode cereworld-35b EditSwap stanza for a domain."""
         if domain not in self.DOMAIN_PRESETS:
             raise ValueError(f"Unsupported domain {domain!r}; expected one of {sorted(self.DOMAIN_PRESETS)}")
         port = self.dev_port if dev_port is None else int(dev_port)
