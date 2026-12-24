@@ -19,7 +19,7 @@ from tkg_hybrid_vector_index import (
     simd_capabilities,
     _load_lib,
 )
-from cereworld_layer3_metacognition import extract_search_queries
+from cereworld_layer3_metacognition import extract_search_queries, answer_with_metacognition
 from cere_tkg_optimizer_rsi import compact_tkg_lossless
 
 
@@ -125,6 +125,41 @@ class TestHybridVectorIndex(unittest.TestCase):
             capture_output=True, text=True, timeout=120,
         )
         self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_warm_cache_and_invalidation(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            db = _make_compact_db(tmp, "wc",
+                [("sandbox_verified", "Alpha facts", "Body about alpha alpha.", "x"),
+                 ("primary_source", "Beta facts", "Body about beta beta.", "x")])
+            idx = tmp / "vi_wc"
+            build_vector_index_from_compact_tkg(db, idx)
+            h1 = search_vector_index(idx, "alpha facts")
+            self.assertTrue(h1)
+            h2 = search_vector_index(idx, "alpha facts")
+            self.assertEqual(h1[0]["rowid"], h2[0]["rowid"])  # warm cache hit
+            # Rebuild with different content -> invalidates cache via mtime/size change
+            db2 = _make_compact_db(tmp, "wc2",
+                [("primary_source", "Gamma facts", "Body about gamma gamma.", "x")])
+            build_vector_index_from_compact_tkg(db2, idx)
+            h3 = search_vector_index(idx, "alpha facts")
+            self.assertEqual(h3[0]["rowid"], 1)  # rebuilt index, cache invalidated
+            self.assertNotEqual(h1[0]["rowid"], -1)
+
+
+class TestMetacogVectorIndexForwarding(unittest.TestCase):
+    def test_answer_forwards_vector_index_dirs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            db = _make_compact_db(tmp, "mv",
+                [("sandbox_verified", "Quarterly revenue", "Total revenue grew due to strong demand.", "finance")])
+            idx = tmp / "vi"
+            build_vector_index_from_compact_tkg(db, idx)
+            out = answer_with_metacognition(
+                "revenue increase", model_fn=lambda p: "ANS",
+                framework_db=db, vector_index_dirs={str(db): idx})
+            self.assertEqual(out["answer"], "ANS")
+            self.assertEqual(out["trace"]["wrong_acc"], 0)
 
 
 class TestHyphenTokenSplit(unittest.TestCase):

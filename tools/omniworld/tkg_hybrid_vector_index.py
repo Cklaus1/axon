@@ -11,10 +11,13 @@ from cere_tkg_optimizer_rsi import (assert_device_safe, _get_pooled_ro_conn, _ge
     _get_decomp_pair_cached, read_compact_fact_body, query_compact_tkg)
 import ctypes
 import tempfile
+import threading
 
 ALLOWED_TIERS = ("primary_source", "sandbox_verified")
 DIM = 512
 BINARY_BYTES = DIM // 8  # 64
+_SEARCH_CACHE: dict[str, dict] = {}
+_SEARCH_CACHE_LOCK = threading.Lock()
 _HERE = Path(__file__).resolve().parent
 _RS = _HERE / "native" / "tkg_simd_ann.rs"
 _SO = _HERE / "native" / "libtkg_simd_ann.so"
@@ -126,13 +129,28 @@ def build_vector_index_from_compact_tkg(compact_db: Path, out_dir: Path, *, max_
 
 
 def search_vector_index(index_dir: Path, query: str, *, top_k: int = 10, stage1_k: int = 64) -> list[dict]:
-    index_dir = Path(index_dir)
-    bin_b = (index_dir / "vectors_bin.bin").read_bytes()
-    i8_b = (index_dir / "vectors_i8.bin").read_bytes()
-    rowids = (index_dir / "rowids.bin").read_bytes()
-    n = len(rowids) // 8
-    if n == 0 or len(rowids) != n * 8 or len(bin_b) != n * BINARY_BYTES or len(i8_b) != n * DIM:
+    _vid = Path(index_dir).resolve()
+    bin_p, i8_p, rowids_p = _vid / "vectors_bin.bin", _vid / "vectors_i8.bin", _vid / "rowids.bin"
+    key = str(_vid)
+    try:
+        st = (rowids_p.stat().st_mtime_ns, rowids_p.stat().st_size,
+              bin_p.stat().st_mtime_ns, i8_p.stat().st_mtime_ns)
+    except OSError:
         return []
+    with _SEARCH_CACHE_LOCK:
+        hit = _SEARCH_CACHE.get(key)
+        if hit is not None and hit["sig"] == st:
+            n, bin_b, i8_b, rowids, db_bin_c, db_i8_c = hit["data"]
+        else:
+            bin_b = bin_p.read_bytes()
+            i8_b = i8_p.read_bytes()
+            rowids = rowids_p.read_bytes()
+            n = len(rowids) // 8
+            if n == 0 or len(rowids) != n * 8 or len(bin_b) != n * BINARY_BYTES or len(i8_b) != n * DIM:
+                return []
+            db_bin_c = (ctypes.c_ubyte * len(bin_b)).from_buffer_copy(bin_b)
+            db_i8_c = (ctypes.c_ubyte * len(i8_b)).from_buffer_copy(i8_b)
+            _SEARCH_CACHE[key] = {"sig": st, "data": (n, bin_b, i8_b, rowids, db_bin_c, db_i8_c)}
     q_bin, q_i8 = encode_text_quantized(query)
     lib = _load_lib()
     dists: list[int] = []
@@ -140,9 +158,8 @@ def search_vector_index(index_dir: Path, query: str, *, top_k: int = 10, stage1_
     if lib is not None:
         try:
             q_buf = (ctypes.c_ubyte * len(q_bin)).from_buffer_copy(q_bin)
-            db_buf = (ctypes.c_ubyte * len(bin_b)).from_buffer_copy(bin_b)
             dists_arr = (ctypes.c_uint32 * n)()
-            rc = lib.tkg_simd_hamming_batch(ctypes.cast(q_buf, ctypes.c_void_p), ctypes.cast(db_buf, ctypes.c_void_p), ctypes.c_size_t(n), ctypes.cast(dists_arr, ctypes.c_void_p))
+            rc = lib.tkg_simd_hamming_batch(ctypes.cast(q_buf, ctypes.c_void_p), ctypes.cast(db_bin_c, ctypes.c_void_p), ctypes.c_size_t(n), ctypes.cast(dists_arr, ctypes.c_void_p))
             if rc == 0:
                 dists = [dists_arr[i] for i in range(n)]; _used_lib = True
         except Exception:
@@ -157,10 +174,9 @@ def search_vector_index(index_dir: Path, query: str, *, top_k: int = 10, stage1_
     if lib is not None:
         try:
             q8_buf = (ctypes.c_ubyte * len(q_i8)).from_buffer_copy(q_i8)
-            db8_buf = (ctypes.c_ubyte * len(i8_b)).from_buffer_copy(i8_b)
             idx_arr = (ctypes.c_uint32 * len(stage))(*stage)
             out = (ctypes.c_int32 * len(stage))()
-            rc = lib.tkg_simd_int8_dot_subset(ctypes.cast(q8_buf, ctypes.c_void_p), ctypes.cast(db8_buf, ctypes.c_void_p), ctypes.c_size_t(n), ctypes.c_size_t(DIM), ctypes.cast(idx_arr, ctypes.c_void_p), ctypes.c_size_t(len(stage)), ctypes.cast(out, ctypes.c_void_p))
+            rc = lib.tkg_simd_int8_dot_subset(ctypes.cast(q8_buf, ctypes.c_void_p), ctypes.cast(db_i8_c, ctypes.c_void_p), ctypes.c_size_t(n), ctypes.c_size_t(DIM), ctypes.cast(idx_arr, ctypes.c_void_p), ctypes.c_size_t(len(stage)), ctypes.cast(out, ctypes.c_void_p))
             if rc == 0:
                 scores = [out[i] for i in range(len(stage))]; _dot_ok = True
         except Exception:

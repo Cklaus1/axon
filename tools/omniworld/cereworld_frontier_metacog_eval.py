@@ -117,6 +117,7 @@ def main() -> None:
     ap.add_argument("--framework-db", default=""); ap.add_argument("--compact-db", action="append", default=[])
     ap.add_argument("--enable-web", action="store_true"); ap.add_argument("--frontier-endpoint", default=""); ap.add_argument("--frontier-model", default="")
     ap.add_argument("--frontier-api-key-env", default=""); ap.add_argument("--max-tasks", type=int, default=0); ap.add_argument("--out-receipt", default=""); ap.add_argument("--device", default="cpu")
+    ap.add_argument("--vector-index-map", action="append", default=[])
     a = ap.parse_args()
     if a.self_test: print(json.dumps(_self_test())); return
     if not a.run_live: ap.print_help(); return
@@ -125,6 +126,7 @@ def main() -> None:
     manifests = _discover_manifests(Path(a.primary_dir)) if a.primary_dir else []
     fw_db = Path(a.framework_db) if a.framework_db else None
     compact_dbs = [Path(p) for p in a.compact_db] or None
+    _vids = {p.split("=", 1)[0]: Path(p.split("=", 1)[1]) for p in a.vector_index_map if "=" in p} or None
     web_fn = make_default_web_search_fn() if a.enable_web else None
     live_model = make_openai_model_fn(a.endpoint, a.model) if (a.endpoint and a.model) else (lambda p: "I do not know.")
 
@@ -145,6 +147,7 @@ def main() -> None:
             web_search_fn=web_fn,
             extra_evidence=t.get("injected_evidence"),
             device=a.device,
+            vector_index_dirs=_vids,
         )
 
     arms = {"cereworld_base": base_arm, "cereworld_metacog_l1_l2_search": meta_arm}

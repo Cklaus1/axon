@@ -144,15 +144,26 @@ def retrieve_metacog_context(
     ts = time.perf_counter()
     l2_hits: list[dict] = []
     if fts_q and framework_db and Path(framework_db).exists():
-        try:
-            l2_hits = query_compact_tkg(Path(framework_db), fts_q, limit=max_l2, allowed_tiers=ALLOWED_TIERS)
-        except Exception:
-            l2_hits = []
-        if not l2_hits:
+        _vi_dir = (vector_index_dirs or {}).get(str(framework_db))
+        if _vi_dir and Path(_vi_dir).is_dir():
             try:
-                l2_hits = query_compact_tkg(Path(framework_db), _fts_query_fallback(question, max_terms=4), limit=max_l2, allowed_tiers=ALLOWED_TIERS)
+                from tkg_hybrid_vector_index import hybrid_search_compact_tkg
+                _hyb = hybrid_search_compact_tkg(framework_db, Path(_vi_dir), fts_q, limit=max_l2, allowed_tiers=ALLOWED_TIERS)
+                l2_hits = [{"id": h.get("rowid"), "title": h.get("title", ""), "body": h.get("body", ""),
+                            "provenance_tier": h.get("provenance_tier", ""), "retrieval_channels": h.get("retrieval_channels", [])}
+                           for h in _hyb]
             except Exception:
                 l2_hits = []
+        else:
+            try:
+                l2_hits = query_compact_tkg(Path(framework_db), fts_q, limit=max_l2, allowed_tiers=ALLOWED_TIERS)
+            except Exception:
+                l2_hits = []
+            if not l2_hits:
+                try:
+                    l2_hits = query_compact_tkg(Path(framework_db), _fts_query_fallback(question, max_terms=4), limit=max_l2, allowed_tiers=ALLOWED_TIERS)
+                except Exception:
+                    l2_hits = []
     timings["l2_ms"] = round((time.perf_counter() - ts) * 1000, 2)
 
     # Step 2: Layer 1 Primary Shards + Compact TKGs lookup (provenance-filtered)
@@ -278,6 +289,7 @@ def answer_with_metacognition(
     cache_db=None,
     extra_evidence=None,
     device="cpu",
+    vector_index_dirs=None,
 ) -> dict:
     ctx = retrieve_metacog_context(
         question,
@@ -288,6 +300,7 @@ def answer_with_metacognition(
         cache_db=cache_db,
         extra_evidence=extra_evidence,
         device=device,
+        vector_index_dirs=vector_index_dirs,
     )
     try:
         answer = model_fn(ctx["prompt"])
@@ -329,15 +342,17 @@ def main() -> None:
     ap.add_argument("--model", default=""); ap.add_argument("--primary-dir", default=""); ap.add_argument("--framework-db", default="")
     ap.add_argument("--compact-db", action="append", default=[]); ap.add_argument("--enable-web", action="store_true")
     ap.add_argument("--device", default="cpu"); ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--vector-index-map", action="append", default=[])
     a = ap.parse_args()
     if a.self_test: print(json.dumps(_self_test())); return
     assert_device_safe(a.device)
+    _vids = {p.split("=", 1)[0]: Path(p.split("=", 1)[1]) for p in a.vector_index_map if "=" in p}
     manifests = _discover_manifests(Path(a.primary_dir)) if a.primary_dir else []
     if a.endpoint and a.model:
-        print(answer_with_metacognition(a.question, model_fn=make_openai_model_fn(a.endpoint, a.model), primary_manifests=manifests, framework_db=Path(a.framework_db) if a.framework_db else None, compact_dbs=[Path(p) for p in a.compact_db] or None, web_search_fn=make_default_web_search_fn() if a.enable_web else None, device=a.device)["answer"])
+        print(answer_with_metacognition(a.question, model_fn=make_openai_model_fn(a.endpoint, a.model), primary_manifests=manifests, framework_db=Path(a.framework_db) if a.framework_db else None, compact_dbs=[Path(p) for p in a.compact_db] or None, web_search_fn=make_default_web_search_fn() if a.enable_web else None, device=a.device, vector_index_dirs=_vids or None)["answer"])
     else:
         ctx = retrieve_metacog_context(a.question, primary_manifests=manifests, framework_db=Path(a.framework_db) if a.framework_db else None,
-            compact_dbs=[Path(p) for p in a.compact_db] or None, web_search_fn=make_default_web_search_fn() if a.enable_web else None, device=a.device)
+            compact_dbs=[Path(p) for p in a.compact_db] or None, web_search_fn=make_default_web_search_fn() if a.enable_web else None, device=a.device, vector_index_dirs=_vids or None)
         print(ctx["prompt"])
 
 if __name__ == "__main__": main()
