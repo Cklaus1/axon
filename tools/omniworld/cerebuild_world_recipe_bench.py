@@ -33,11 +33,12 @@ import argparse
 import json
 import os
 import re
+import struct
 import sys
 from pathlib import Path
 from typing import Any
 
-SCHEMA = "cereworld.world_recipe_bench/2"
+SCHEMA = "cereworld.world_recipe_bench/3"
 SCAFFOLD_SCHEMA = "cereworld.world_recipe_scaffold/1"
 DEFAULT_MEDIA_DIR = "/var/lib/axon-forge/media"
 DEFAULT_OUT_JSON = "/var/lib/axon-forge/telemetry/cereworld_recipe_bench_latest.json"
@@ -159,6 +160,8 @@ BLOCKBUSTER_DIMENSIONS_SPEC: list[dict[str, Any]] = [
     {"id": 58, "group": "living_world", "key": "window_interior_cubemaps", "dir": "window_interior_cubemaps", "formats": [".png", ".ktx2", ".json"], "min_count": 2, "budget": ">=2 PNG & KTX2 fake-interior depth-parallax window cubemaps + JSON"},
     {"id": 59, "group": "living_world", "key": "cinematic_camera_rigs", "dir": "cinematic_camera_rigs", "formats": [".json"], "min_count": 1, "budget": ">=1 multi-district cinematic spline camera rig manifest (>=6 rails)"},
     {"id": 60, "group": "living_world", "key": "lod_impostor_packs", "dir": "lod_impostor_packs", "formats": [".glb", ".png", ".json"], "min_count": 4, "budget": ">=4 LOD0-LOD2/Impostor cascade GLBs + octahedral PNG atlas + JSON"},
+    {"id": 61, "group": "qa_reality", "key": "binary_asset_integrity", "dir": ".", "formats": [".glb", ".png", ".ktx2", ".ogg", ".bvh", ".cube", ".hdr", ".json"], "min_count": 1, "budget": "Real binary/GLB/PNG/KTX2/OggS/BVH/cube integrity across 60 vaults (0-byte/corrupt penalized)"},
+    {"id": 62, "group": "qa_reality", "key": "live_scene_mount_utilization", "dir": ".", "formats": [".json"], "min_count": 1, "budget": "Live scene-mount utilization of per-world assets in PBR renderer, live-rig & content-factory manifests"},
 ]
 
 
@@ -252,6 +255,91 @@ def _valid_json(path: Path) -> bool:
         data = json.loads(path.read_text(encoding="utf-8"))
         return isinstance(data, (dict, list))
     except Exception:
+        return False
+
+
+def _valid_glb(path: Path) -> tuple[bool, dict[str, Any]]:
+    """Validate a binary glTF 2.0 (.glb) file. Returns (ok, meta)."""
+    try:
+        data = path.read_bytes()
+        if len(data) < 64 or data[:4] != b"glTF":
+            return False, {}
+        version = int.from_bytes(data[4:8], "little")
+        if version != 2:
+            return False, {}
+        total_len = int.from_bytes(data[8:12], "little")
+        if total_len > len(data) or total_len < 12:
+            return False, {}
+        if len(data) < 20:
+            return False, {}
+        chunk_len = int.from_bytes(data[12:16], "little")
+        chunk_type = int.from_bytes(data[16:20], "little")
+        if chunk_type != 0x4E4F534A:  # JSON chunk
+            return False, {}
+        doc = json.loads(data[20:20 + chunk_len].decode("utf-8", errors="replace"))
+        if not isinstance(doc, dict):
+            return False, {}
+        if not (doc.get("meshes") or doc.get("nodes") or doc.get("scenes")):
+            return False, {}
+        meta = {
+            "bytes": len(data),
+            "meshes": len(doc.get("meshes") or []),
+            "nodes": len(doc.get("nodes") or []),
+            "materials": len(doc.get("materials") or []),
+        }
+        return True, meta
+    except Exception:
+        return False, {}
+
+
+def _valid_png(path: Path) -> bool:
+    try:
+        data = path.read_bytes()
+        if len(data) < 33 or data[:8] != bytes([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]):
+            return False
+        w = int.from_bytes(data[16:20], "big")
+        h = int.from_bytes(data[20:24], "big")
+        return w >= 8 and h >= 8
+    except OSError:
+        return False
+
+
+def _valid_ktx2(path: Path) -> bool:
+    try:
+        data = path.read_bytes()
+        if len(data) < 64:
+            return False
+        ident = b"\xABKTX 20\xBB\r\n\x1A\n"
+        if data[:12] != ident:
+            return False
+        w = int.from_bytes(data[20:24], "little")
+        h = int.from_bytes(data[24:28], "little")
+        return w > 0 and h > 0
+    except OSError:
+        return False
+
+
+def _valid_ogg(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(64)
+        return len(head) >= 64 and head[:4] == b"OggS"
+    except OSError:
+        return False
+
+
+def _valid_bvh(path: Path) -> bool:
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+        return "HIERARCHY" in text and "MOTION" in text and "Frames:" in text
+    except OSError:
+        return False
+
+
+def _valid_cube(path: Path) -> bool:
+    try:
+        return "LUT_3D_SIZE" in path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
         return False
 
 
@@ -618,9 +706,73 @@ def check_world(world_id: str, media_dir: Path) -> dict[str, Any]:
         + _missing_count("lod_impostor_packs/<wid>_*.png", lod_png, 1)
         + _missing_count("lod_impostor_packs/<wid>_*.json", lod_js, 1))
 
+    # 61. Binary asset integrity (anti-0-byte/corrupt loophole)
+    _exts = (".glb", ".png", ".ktx2", ".ogg", ".bvh", ".cube", ".hdr", ".json")
+    candidates: list[Path] = []
+    if media_dir.is_dir():
+        for ext in _exts:
+            for p in media_dir.rglob(f"*{ext}"):
+                if world_id.lower() in p.name.lower():
+                    candidates.append(p)
+    candidates.sort(key=lambda p: str(p))
+    sampled = candidates if len(candidates) <= 64 else [candidates[min(int(i * len(candidates) / 64), len(candidates) - 1)] for i in range(64)]
+    valid_count = checked_count = 0
+    corrupt: list[str] = []
+    for p in sampled:
+        if not p.is_file():
+            continue
+        checked_count += 1
+        suf = p.suffix.lower()
+        if suf == ".glb":
+            ok, _ = _valid_glb(p)
+        elif suf == ".png":
+            ok = _valid_png(p)
+        elif suf == ".ktx2":
+            ok = _valid_ktx2(p)
+        elif suf == ".ogg":
+            ok = _valid_ogg(p)
+        elif suf == ".bvh":
+            ok = _valid_bvh(p)
+        elif suf == ".cube":
+            ok = _valid_cube(p)
+        elif suf == ".hdr":
+            ok = _valid_hdr(p)
+        else:
+            ok = _valid_json(p)
+        if ok:
+            valid_count += 1
+        else:
+            corrupt.append(p.name)
+    valid_ratio = (valid_count / checked_count) if checked_count else 0.0
+    corrupt_count = checked_count - valid_count
+    if checked_count == 0:
+        frac61 = 0.0
+    elif corrupt_count > 0 and valid_ratio < 0.85:
+        frac61 = 0.0
+    elif corrupt_count > 0:
+        frac61 = valid_ratio * 0.9
+    else:
+        frac61 = 1.0
+    add("binary_asset_integrity", "qa_reality", "Real binary asset integrity (0-byte/corrupt penalized)",
+        frac61, {"checked": checked_count, "valid": valid_count, "corrupt": corrupt_count,
+                 "valid_ratio": round(valid_ratio, 4), "sampled": len(sampled)},
+        [f"corrupt_or_empty:{n}" for n in corrupt[:10]])
+
+    # 62. Live scene-mount utilization across per-world manifest categories
+    _mount_dirs = ["identity_locks", "cerebuild_vat_crowds", "companion_pets",
+                   "skyboxes_dynamic_clouds", "cinematic_camera_rigs", "activity_stations"]
+    mounted = sum(1 for d in _mount_dirs if _world_files(media_dir, world_id, d, ".json", match_anywhere=True))
+    frac62 = mounted / len(_mount_dirs)
+    add("live_scene_mount_utilization", "qa_reality",
+        "Live scene-mount utilization of per-world assets", frac62,
+        {"mounted_categories": mounted, "checked_categories": len(_mount_dirs),
+         "mounted_utilization_pct": round(100.0 * frac62, 2)},
+        [f"unmounted:{d}" for d in _mount_dirs
+         if not _world_files(media_dir, world_id, d, ".json", match_anywhere=True)])
+
     score = round(100.0 * sum(d["fraction"] for d in dims) / len(dims), 2)
     group_scores: dict[str, float] = {}
-    for g in ("core", "studio", "art_director", "living_world"):
+    for g in ("core", "studio", "art_director", "living_world", "qa_reality"):
         g_dims = [d for d in dims if d["group"] == g]
         group_scores[g] = round(100.0 * sum(d["fraction"] for d in g_dims) / len(g_dims), 2) if g_dims else 0.0
     return {
@@ -745,7 +897,64 @@ def run_bench(media_dir: Path, worlds_arg: str = "all") -> dict[str, Any]:
 def _touch(root: Path, rel: str, data: bytes = b"") -> None:
     p = root / rel
     p.parent.mkdir(parents=True, exist_ok=True)
+    if not data:
+        ext = p.suffix.lower()
+        if ext == ".glb":
+            data = _glb_bytes()
+        elif ext == ".png":
+            data = _png_bytes()
+        elif ext == ".ktx2":
+            data = _ktx2_bytes()
+        elif ext == ".ogg":
+            data = _ogg_bytes()
+        elif ext == ".bvh":
+            data = _bvh_bytes()
+        elif ext == ".cube":
+            data = _cube_bytes()
+        elif ext == ".spz" or ext == ".splat":
+            data = b"\x00" * 64
     p.write_bytes(data)
+
+
+def _glb_bytes() -> bytes:
+    doc = {
+        "asset": {"version": "2.0"},
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}}]}],
+    }
+    js = json.dumps(doc).encode("utf-8")
+    js += b" " * ((4 - len(js) % 4) % 4)
+    total = 12 + 8 + len(js)
+    return (b"glTF" + struct.pack("<II", 2, total)
+            + struct.pack("<II", len(js), 0x4E4F534A) + js)
+
+
+def _png_bytes(w: int = 16, h: int = 16) -> bytes:
+    import zlib
+    def _chunk(typ: bytes, d: bytes) -> bytes:
+        return struct.pack(">I", len(d)) + typ + d + struct.pack(">I", zlib.crc32(typ + d) & 0xFFFFFFFF)
+    raw = b"".join(b"\x00" + bytes([80, 90, 120, 255]) * w for _ in range(h))
+    ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr)
+            + _chunk(b"IDAT", zlib.compress(raw)) + _chunk(b"IEND", b""))
+
+
+def _ktx2_bytes(w: int = 16, h: int = 16) -> bytes:
+    ident = b"\xABKTX 20\xBB\r\n\x1A\n"
+    return ident + struct.pack("<IIIIII", 0x78, 0x00, w, h, 1, 1) + b"\x00" * 48
+
+
+def _ogg_bytes() -> bytes:
+    return b"OggS" + b"\x00" * 60
+
+
+def _bvh_bytes() -> bytes:
+    return b"HIERARCHY\nROOT Hip\n{\n  OFFSET 0 0 0\n}\nMOTION\nFrames: 2\nFrame Time: 0.0333\n0 0 0\n1 0 0\n"
+
+
+def _cube_bytes() -> bytes:
+    return b"LUT_3D_SIZE 9\n0.0 0.0 0.0\n1.0 1.0 1.0\n"
 
 
 def _build_passing_world(base: Path, wid: str) -> None:
@@ -791,7 +1000,7 @@ def _build_passing_world(base: Path, wid: str) -> None:
     for i in range(4):
         _touch(base, f"cerebuild_destructibles_cloth/phys_{wid}_{i}.glb")
     for i in range(2):
-        _touch(base, f"mocap_bank/hero_actions/{wid}_act_{i}.bvh", b"HIERARCHY\n")
+        _touch(base, f"mocap_bank/hero_actions/{wid}_act_{i}.bvh", _bvh_bytes())
 
     # 22-29 Art Director vaults
     for i in range(2):
@@ -817,8 +1026,8 @@ def _build_passing_world(base: Path, wid: str) -> None:
         _touch(base, f"world_signature_hero_props/{wid}_sig_{i}.glb")
     for i in range(2):
         _touch(base, f"companion_pets/{wid}_pet_{i}.glb")
-        _touch(base, f"companion_pets/{wid}_pet_{i}_idle.bvh", b"HIERARCHY\n")
-        _touch(base, f"companion_pets/{wid}_pet_{i}_follow.bvh", b"HIERARCHY\n")
+        _touch(base, f"companion_pets/{wid}_pet_{i}_idle.bvh", _bvh_bytes())
+        _touch(base, f"companion_pets/{wid}_pet_{i}_follow.bvh", _bvh_bytes())
     _touch(base, f"companion_pets/{wid}_pets_manifest.json", b'{"pets":[]}')
 
     # 31-56 Living-World & Gate-56 Master Art Bible vaults
@@ -840,7 +1049,7 @@ def _build_passing_world(base: Path, wid: str) -> None:
         _touch(base, f"reactive_props_decals/{wid}_rp_{i}.glb")
         _touch(base, f"reactive_props_decals/{wid}_rp_{i}.png")
         _touch(base, f"reactive_props_decals/{wid}_rp_{i}.ktx2")
-        _touch(base, f"paired_social_vignettes/{wid}_soc_{i}.bvh", b"HIERARCHY\nMOTION\n")
+        _touch(base, f"paired_social_vignettes/{wid}_soc_{i}.bvh", _bvh_bytes())
         _touch(base, f"patina_history_decals/{wid}_pat_{i}.png")
         _touch(base, f"patina_history_decals/{wid}_pat_{i}.ktx2")
     _touch(base, f"paired_social_vignettes/{wid}_soc.json", b'{"ok":true}')
@@ -871,23 +1080,36 @@ def self_test() -> int:
         bad = check_world("bad_world", media)
         assert good["score"] == 100.0, f"passing world scored {good['score']}: {good['missing']}"
         assert not good["missing"], good["missing"]
-        assert good["dimension_count"] == 60, good["dimension_count"]
+        assert good["dimension_count"] == 62, good["dimension_count"]
         assert bad["score"] < 50.0, f"incomplete world scored {bad['score']}"
         assert bad["missing"], "incomplete world must list missing assets"
-        assert len(bad["dimensions"]) == 60, len(bad["dimensions"])
+        assert len(bad["dimensions"]) == 62, len(bad["dimensions"])
+        # Anti-cheat: 0-byte placeholder world must be penalized, not scored 100
+        fake = media / "fake_zero_byte_world"
+        for _dir in ("hdri", "ktx2_trims", "landmarks_interiors", "clutter_kits",
+                     "skyboxes_dynamic_clouds", "biome_lut_postpacks"):
+            for i in range(2):
+                (fake / _dir).mkdir(parents=True, exist_ok=True)
+                ext = ".png" if "skyboxes" in _dir else (".glb" if "clutter" in _dir or "landmarks" in _dir else ".ktx2")
+                (fake / _dir / f"placeholder_{i}{ext}").write_bytes(b"")
+        fake_world = check_world("fake_zero_byte_world", fake)
+        assert fake_world["score"] < 99.0, f"0-byte world scored {fake_world['score']} (cheat!)"
+        _ba = next(d for d in fake_world["dimensions"] if d["key"] == "binary_asset_integrity")
+        assert _ba["passed"] is False, "0-byte world must fail binary_asset_integrity"
         scaf = scaffold_world_recipe("nova_citadel", genre="cyberpunk_noir")
         assert scaf["schema"] == SCAFFOLD_SCHEMA
-        assert scaf["dimension_count"] == 60 and len(scaf["dimensions"]) == 60
+        assert scaf["dimension_count"] == 62 and len(scaf["dimensions"]) == 62
         assert scaf["sensory_v5_defaults"]["interactive_backend"] == "cosmos_transfer_25_2b"
         assert scaf["sensory_v5_defaults"]["cinematic_4k_backend"] == "cosmos_transfer_1_7b"
         print(json.dumps({
             "ok": True,
             "schema": SCHEMA,
             "wrong_acc": 0,
-            "dimensions": 60,
+            "dimensions": 62,
             "good_world_score": good["score"],
             "bad_world_score": bad["score"],
             "bad_world_missing": len(bad["missing"]),
+            "zero_byte_world_score": fake_world["score"],
             "scaffold_world_id": scaf["world_id"],
         }, indent=2))
     return 0
