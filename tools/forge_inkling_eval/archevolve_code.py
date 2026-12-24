@@ -2133,6 +2133,19 @@ def eval_operator_world(
 # MAP-Elites 4D Niche Archive
 # ---------------------------------------------------------------------------
 
+def _metrics_all_finite(obj: Any) -> bool:
+    """Recursively verify all numeric values in a metrics dict/list/tuple are finite (no NaN/Inf)."""
+    if isinstance(obj, dict):
+        return all(_metrics_all_finite(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return all(_metrics_all_finite(v) for v in obj)
+    if isinstance(obj, bool):
+        return True
+    if isinstance(obj, (int, float)):
+        return math.isfinite(float(obj))
+    return True
+
+
 @dataclass
 class EliteEntry:
     name: str
@@ -2163,6 +2176,8 @@ class MapElitesArchive:
         return f"{domain}|{kv_b}|{sp_b}|{cap_b}"
 
     def try_insert(self, entry: EliteEntry) -> bool:
+        if not math.isfinite(float(entry.iso_score)) or not _metrics_all_finite(entry.metrics):
+            return False
         prev = self.grid.get(entry.niche_key)
         if prev is None or entry.iso_score > prev.iso_score:
             self.grid[entry.niche_key] = entry
@@ -2170,7 +2185,11 @@ class MapElitesArchive:
         return False
 
     def top_elites(self, k: int = 8) -> List[EliteEntry]:
-        return sorted(self.grid.values(), key=lambda e: e.iso_score, reverse=True)[:k]
+        return sorted(
+            (e for e in self.grid.values() if math.isfinite(float(e.iso_score))),
+            key=lambda e: e.iso_score,
+            reverse=True,
+        )[:k]
 
     def to_json(self) -> Dict[str, Any]:
         return {
@@ -2343,12 +2362,17 @@ def detect_saturated_domains(archive: MapElitesArchive, threshold: float = 0.99)
     """Per-domain metric saturation detector.
 
     For each domain's top elite, inspects stage2_optbench or stage1 metrics for
-    ind_acc, capability, and prh_align. Any metric >= threshold flags the domain
-    as saturated with harder-curriculum escalation params.
+    real task capability metrics (ind_acc, capability, acc, prf, opt, sat, syn,
+    auc, corr, util). Any such metric >= threshold flags the domain as saturated
+    with harder-curriculum escalation params. Proxy metrics (e.g. prh_align) are
+    intentionally never used to trigger saturation.
     """
     out: Dict[str, Dict[str, Any]] = {}
+    real_keys = ("ind_acc", "capability", "acc", "prf", "opt", "sat", "syn", "auc", "corr", "util")
     best_by_domain: Dict[str, EliteEntry] = {}
     for e in archive.grid.values():
+        if not math.isfinite(float(e.iso_score)):
+            continue
         prev = best_by_domain.get(e.domain)
         if prev is None or e.iso_score > prev.iso_score:
             best_by_domain[e.domain] = e
@@ -2359,13 +2383,10 @@ def detect_saturated_domains(archive: MapElitesArchive, threshold: float = 0.99)
         for stage_key in ("stage2_optbench", "stage1"):
             stage_metrics = metrics.get(stage_key)
             if isinstance(stage_metrics, dict):
-                for metric_key in ("ind_acc", "capability", "prh_align"):
+                for metric_key in real_keys:
                     val = stage_metrics.get(metric_key)
-                    if isinstance(val, (int, float)):
+                    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
                         candidates.append((metric_key, float(val)))
-        prh_val = metrics.get("prh_align")
-        if isinstance(prh_val, (int, float)):
-            candidates.append(("prh_align", float(prh_val)))
 
         trigger_metric = None
         trigger_value = None
@@ -3295,7 +3316,8 @@ class CandidateOperator(TokenMixerContract):
     hgt_motifs = extract_cross_domain_winning_motifs(hgt_archive, "llm")
     assert ("householder", "world") in hgt_motifs, f"HGT motifs missing world householder: {hgt_motifs}"
 
-    # 14. Saturated-domain detector flags prh_align >= threshold and returns curriculum params
+    # 14. Saturated-domain detector flags real-capability metrics only (never proxy prh_align)
+    #     and MapElitesArchive rejects non-finite iso_score / metrics.
     sat_archive = MapElitesArchive()
     sat_entry = EliteEntry(
         name="sat_champ",
@@ -3308,17 +3330,55 @@ class CandidateOperator(TokenMixerContract):
         niche_key=MapElitesArchive.compute_niche("llm", 128, 1.0, 0.9),
         stage_reached=1,
         iso_score=9.0,
-        metrics={"stage1": {"prh_align": 0.996}},
+        metrics={"stage1": {"prh_align": 0.996, "ind_acc": 0.10}},
         source=SEED_SOURCES["prh_orthogonal_jepa_mixer"],
     )
-    sat_archive.try_insert(sat_entry)
+    assert sat_archive.try_insert(sat_entry) is True
     saturated = detect_saturated_domains(sat_archive, threshold=0.99)
-    assert "llm" in saturated and saturated["llm"]["saturated"] is True, f"Saturation not detected: {saturated}"
-    assert saturated["llm"]["trigger_metric"] == "prh_align", f"Wrong trigger metric: {saturated['llm']}"
-    assert saturated["llm"]["value"] == 0.996
-    assert saturated["llm"]["curriculum_d_model"] == 96
-    assert saturated["llm"]["curriculum_steps_mult"] == 1.5
-    assert saturated["llm"]["curriculum_seq_mult"] == 1.5
+    assert "llm" not in saturated, f"Proxy-only prh_align must not flag saturation: {saturated}"
+
+    sat_archive2 = MapElitesArchive()
+    sat_entry2 = EliteEntry(
+        name="sat_champ2",
+        sha256="d" * 64,
+        domain="llm",
+        operator_kind="token_mixer",
+        parent=None,
+        mutation="seed",
+        kv_bytes_per_token=128,
+        niche_key=MapElitesArchive.compute_niche("llm", 128, 1.0, 0.9),
+        stage_reached=1,
+        iso_score=9.0,
+        metrics={"stage1": {"prh_align": 0.50, "ind_acc": 0.996}},
+        source=SEED_SOURCES["prh_orthogonal_jepa_mixer"],
+    )
+    assert sat_archive2.try_insert(sat_entry2) is True
+    saturated2 = detect_saturated_domains(sat_archive2, threshold=0.99)
+    assert "llm" in saturated2 and saturated2["llm"]["saturated"] is True, f"Saturation not detected: {saturated2}"
+    assert saturated2["llm"]["trigger_metric"] == "ind_acc", f"Wrong trigger metric: {saturated2['llm']}"
+    assert saturated2["llm"]["value"] == 0.996
+    assert saturated2["llm"]["curriculum_d_model"] == 96
+    assert saturated2["llm"]["curriculum_steps_mult"] == 1.5
+    assert saturated2["llm"]["curriculum_seq_mult"] == 1.5
+
+    _nan_entry = EliteEntry(
+        name="nan_elite", sha256="e" * 64, domain="llm", operator_kind="token_mixer", parent=None,
+        mutation="seed", kv_bytes_per_token=128,
+        niche_key=MapElitesArchive.compute_niche("llm", 128, 1.0, 0.9), stage_reached=1,
+        iso_score=float("nan"), metrics={"stage1": {"ind_acc": 0.5}},
+        source=SEED_SOURCES["prh_orthogonal_jepa_mixer"],
+    )
+    _archive_nan = MapElitesArchive()
+    assert _archive_nan.try_insert(_nan_entry) is False, "NaN iso_score must be rejected"
+    _inf_metric_entry = EliteEntry(
+        name="inf_metrics", sha256="f" * 64, domain="llm", operator_kind="token_mixer", parent=None,
+        mutation="seed", kv_bytes_per_token=128,
+        niche_key=MapElitesArchive.compute_niche("llm", 128, 1.0, 0.9), stage_reached=1,
+        iso_score=1.0, metrics={"stage1": {"ind_acc": float("inf"), "nested": {"acc": float("nan")}}},
+        source=SEED_SOURCES["prh_orthogonal_jepa_mixer"],
+    )
+    assert _archive_nan.try_insert(_inf_metric_entry) is False, "NaN/Inf metrics must be rejected"
+    assert _archive_nan.top_elites() == [], "Archive must be empty after rejecting all non-finite entries"
 
     # 15. Reports include operator_bandit and saturated_domains; resume restores bandit
     assert "operator_bandit" in rep and isinstance(rep["operator_bandit"], dict), "Report missing operator_bandit"

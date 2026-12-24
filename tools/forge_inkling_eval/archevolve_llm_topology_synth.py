@@ -65,6 +65,18 @@ DOMAIN_PAPER_QUERIES: dict[str, str] = {
     "compiler_egraph_cost_model": "equality saturation OR e-graph OR compiler cost model OR superoptimization OR GPU scheduling",
     "gpu_particle_ik_physics": "inverse kinematics OR contact physics OR particle simulation OR neural physics constraint",
     "smt_bv_fp_lemma_synthesizer": "SMT solver OR bit-vector OR floating point verification OR lemma synthesis OR formal bounds",
+    "structured_gen": "structured generation OR constrained decoding OR grammar guided OR CFG OR JSON schema OR pushdown automaton OR stack RNN",
+}
+
+DOMAIN_OBJECTIVE_HINTS: dict[str, str] = {
+    "llm": (
+        "Target low bits-per-byte (bpb) and high induction-head associative recall (ind_acc) "
+        "via causal delta-rule / gated linear attention + short causal conv + orthogonal LoRA residual."
+    ),
+    "structured_gen": (
+        "Target high syntax validity (syn) and token accuracy (acc) via causal stack/depth-gated "
+        "recurrence, bracket/nesting state tracking, and orthogonal state transitions."
+    ),
 }
 
 BIDIRECTIONAL_DOMAINS: frozenset[str] = frozenset({
@@ -386,6 +398,8 @@ def synthesize_topology_for_domain(
 
     sim2real_guidance = _format_sim2real_guidance()
     guidance_str = f"\n{sim2real_guidance}\n" if sim2real_guidance else ""
+    objective_hint = DOMAIN_OBJECTIVE_HINTS.get(domain)
+    hint_str = f"\nObjective: {objective_hint}\n" if objective_hint else ""
 
     prompt = (
         f"You are an expert neural architecture researcher inventing a genuinely NEW PyTorch sequence operator "
@@ -395,7 +409,8 @@ def synthesize_topology_for_domain(
         f"Current Domain Champion (beat this with a DIFFERENT mathematical topology, NOT mere constant tweaks):\n"
         f"```python\n{(champion_src or '')[:1400]}\n```\n\n"
         f"{guidance_str}"
-        "STRICT CONTRACT REQUIREMENTS:\n"
+        f"{hint_str}"
+        f"STRICT CONTRACT REQUIREMENTS:\n"
         "1. Output ONLY a single ```python code block defining `class CandidateOperator(TokenMixerContract):`.\n"
         "2. ZERO `import` statements! `torch`, `nn`, `F`, `math`, and `TokenMixerContract` are already in scope.\n"
         f"3. Set class attributes: `domain_mode = '{domain}'`, `operator_kind = 'llm_synth_topology'`, `is_causal = {causal_flag}`.\n"
@@ -475,7 +490,7 @@ def select_lagging_domains(
     archive_path: Path = DEFAULT_ARCHIVE_PATH,
     *,
     k: int = 4,
-    always_include: tuple[str, ...] = ("frozen_backbone_graft", "llm"),
+    always_include: tuple[str, ...] = ("frozen_backbone_graft", "llm", "structured_gen"),
 ) -> list[str]:
     """Return always_include merged with the lowest-IsoScore domains in the archive.
 
@@ -518,6 +533,8 @@ def select_lagging_domains(
             score = float(e.get("iso_score") or 0.0)
         except (TypeError, ValueError):
             score = 0.0
+        if not math.isfinite(score):
+            continue
         if dom not in best or score > best[dom]:
             best[dom] = score
     if not best:
@@ -735,6 +752,10 @@ def run_self_test() -> dict[str, Any]:
         except ValueError:
             pass
 
+    # 5. Domain-specific synthesis grounding and lagging-domain selection.
+    assert "structured_gen" in DOMAIN_PAPER_QUERIES
+    assert "llm" in DOMAIN_OBJECTIVE_HINTS and "structured_gen" in DOMAIN_OBJECTIVE_HINTS
+
     # Hermetic lagging-domain targeting: 6 domains, varying iso_score.
     with tempfile.TemporaryDirectory() as td:
         arch = Path(td) / "archive.json"
@@ -746,9 +767,11 @@ def run_self_test() -> dict[str, Any]:
             {"domain": "epsilon", "iso_score": 0.2},
             {"domain": "zeta", "iso_score": 0.7},
             {"domain": "alpha", "iso_score": 0.05},  # duplicate: best stays 0.1
+            {"domain": "bad", "iso_score": float("nan")},  # non-finite: ignored
+            {"domain": "inf", "iso_score": float("inf")},  # non-finite: ignored
         ]}}), encoding="utf-8")
         got = select_lagging_domains(arch, k=3)
-        assert got == ["frozen_backbone_graft", "llm", "alpha", "epsilon", "gamma"], got
+        assert got == ["frozen_backbone_graft", "llm", "structured_gen", "alpha", "epsilon", "gamma"], got
         # Dedup: a lagging domain already in always_include appears once.
         arch.write_text(json.dumps({"map_elites": {"elites": [
             {"domain": "llm", "iso_score": 0.01},
@@ -756,9 +779,9 @@ def run_self_test() -> dict[str, Any]:
             {"domain": "beta", "iso_score": 0.3},
         ]}}), encoding="utf-8")
         got2 = select_lagging_domains(arch, k=2)
-        assert got2 == ["frozen_backbone_graft", "llm", "alpha"], got2
+        assert got2 == ["frozen_backbone_graft", "llm", "structured_gen", "alpha"], got2
         assert select_lagging_domains(Path(td) / "nope.json", k=2) == [
-            "frozen_backbone_graft", "llm", "timeseries", "tabular_synth_gen"]
+            "frozen_backbone_graft", "llm", "structured_gen", "timeseries", "tabular_synth_gen"]
 
     return {
         "ok": True,
@@ -781,7 +804,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="ArchEvolve Open-Ended LLM-Synthesized Topology Mutator")
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--synthesize", action="store_true")
-    ap.add_argument("--domains", default="llm,world,olm_pde_world,verifier,codec,vla_action_gen")
+    ap.add_argument("--domains", default="llm,structured_gen,world,olm_pde_world,verifier,codec,vla_action_gen")
     ap.add_argument("--auto-lagging-k", type=int, default=0, help="If >0, target the k lowest-IsoScore domains from the archive (plus always_include), appending any explicit --domains not already present")
     ap.add_argument("--n-per-domain", type=int, default=1)
     ap.add_argument("--model", default="muse-1.5")
