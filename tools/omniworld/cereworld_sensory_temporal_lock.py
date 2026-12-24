@@ -304,6 +304,28 @@ def _pinned_upload(packed_12ch: np.ndarray):
     np.copyto(pinned.numpy(), np.ascontiguousarray(packed_12ch, dtype=np.uint8))
     return pinned.to(_get_sensory_device(), non_blocking=True)
 
+
+_PINNED_D2H_LOCAL = threading.local()
+
+
+def _pinned_readback(gpu_u8_hwc: Any) -> np.ndarray:
+    """Thread-local synchronized pinned-buffer D2H DMA readback for contiguous (H, W, 3) uint8 GPU tensor."""
+    import torch
+    h, w = int(gpu_u8_hwc.shape[0]), int(gpu_u8_hwc.shape[1])
+    cache = getattr(_PINNED_D2H_LOCAL, "cache", None)
+    if cache is None:
+        cache = {}
+        _PINNED_D2H_LOCAL.cache = cache
+    key = (h, w)
+    pinned = cache.get(key)
+    if pinned is None:
+        if len(cache) >= 4:
+            cache.pop(next(iter(cache)))
+        pinned = torch.empty((h, w, 3), dtype=torch.uint8, pin_memory=True)
+        cache[key] = pinned
+    pinned.copy_(gpu_u8_hwc, non_blocking=False)
+    return pinned.numpy().copy()
+
 def _ensure_gpu_student() -> tuple["object | None", dict]:
     """Lazy load BF16 Sensory v5 distilled student on CUDA; returns (model_or_None, meta). Thread-safe."""
     key = "_gpu_sensory_v5_student"
@@ -841,7 +863,12 @@ def _gpu_fused_sensory_relight_temporal(
         dev = _get_sensory_device()
         _hp_stream = _get_high_prio_stream()
         _stream_ctx = torch.cuda.stream(_hp_stream) if _hp_stream is not None else contextlib.nullcontext()
-        gi_key = (world_id, season_norm, lens_key, h, w)
+        # gi_key includes rounded look-dev params so cache invalidates on any look-dev change
+        _r_exposure = round(float(max(-1.0, min(1.0, exposure))), 3)
+        _r_bloom = round(float(max(0.0, min(1.0, bloom_rolloff))), 3)
+        _r_mist = round(float(max(0.0, min(1.0, mist_density))), 3)
+        _r_grain = round(float(max(0.0, min(1.0, film_grain))), 3)
+        gi_key = (world_id, season_norm, lens_key, h, w, _r_exposure, _r_bloom, _r_mist, _r_grain)
         with _GPU_TEMPORAL_LOCK:
             _prev_st = _GPU_TEMPORAL_STATE.get(session_id)
             _can_reuse_gi = (
@@ -849,42 +876,44 @@ def _gpu_fused_sensory_relight_temporal(
                 and (_prev_st is not None)
                 and (_prev_st.get("gi_key") == gi_key)
                 and (_prev_st.get("prev_gi_out") is not None)
-                and (int(_prev_st.get("frame_idx") or 0) % 2 == 1)
+                and (int(_prev_st.get("frame_idx") or 0) % 4 != 0)
             )
             _cached_gi = _prev_st["prev_gi_out"] if _can_reuse_gi else None
             _cached_ec = float(_prev_st.get("last_ec", 0.95)) if _can_reuse_gi else 0.0
 
         with torch.inference_mode(), torch.cuda.device(dev), _stream_ctx:
             p_gpu = _pinned_upload(packed_12ch)
-            # 9-ch float [0..1] G-Buffer inputs (albedo, normal, depth_motion) + 2 semantic masks = 11-ch
-            p_chw = p_gpu[:, :, :9].permute(2, 0, 1).to(torch.bfloat16) * inv255
-            alb_t = p_chw[0:3]
-            nrm_t = p_chw[3:6]
-            mr, mg, mb = p_gpu[:, :, 9], p_gpu[:, :, 10], p_gpu[:, :, 11]
-            sig_b = (mr == MAT_SIGNAGE) | ((mr >= 238) & (mg >= 205) & (mg <= 229) & (mb >= 19) & (mb <= 43))
-            hero_b = (
-                (mr == MAT_HERO)
-                | ((mr >= 218) & (mr <= 242) & (mg >= 52) & (mg <= 76) & (mb >= 26) & (mb <= 50))
-                | ((mr >= 233) & (mg >= 180) & (mg <= 204) & (mb >= 150) & (mb <= 174))
-                | ((mr >= 168) & (mr <= 192) & (mg >= 116) & (mg <= 140) & (mb >= 228))
-            )
-            water_b = (
-                (mr == MAT_WATER)
-                | ((mr >= 1) & (mr <= 25) & (mg >= 172) & (mg <= 196) & (mb >= 238))
-                | ((mr >= 14) & (mr <= 38) & (mg >= 103) & (mg <= 127) & (mb >= 230))
-            )
-            vista_b = (mr == MAT_3DGS_VISTA) | ((mr >= 128) & (mr <= 152) & (mg >= 39) & (mg <= 63) & (mb >= 218) & (mb <= 242))
-            sig_t = sig_b.to(torch.bfloat16).unsqueeze(0)
-            hero_t = hero_b.to(torch.bfloat16).unsqueeze(0)
             reused_gi = False
             used_cg = False
+
+            # Stage 1: Compact Neural GI (only runs on 1 of every 4 frames or when gi_key/scene changes!)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
                 if _cached_gi is not None:
-                    out = _cached_gi
+                    gi_compact = _cached_gi
                     reused_gi = True
                     used_cg = True
                 else:
-                    gb = torch.cat([p_chw, hero_t, sig_t], dim=0).unsqueeze(0)
+                    if w > 480 or h > 270:
+                        p9_lo = Fn.interpolate(
+                            p_gpu[:, :, :9].permute(2, 0, 1).unsqueeze(0).to(torch.bfloat16) * inv255,
+                            size=(270, 480), mode="bilinear", align_corners=False,
+                        )[0]
+                        m_lo = Fn.interpolate(
+                            p_gpu[:, :, 9:12].permute(2, 0, 1).unsqueeze(0).float(),
+                            size=(270, 480), mode="nearest",
+                        )[0].to(torch.uint8)
+                        mr_lo, mg_lo, mb_lo = m_lo[0], m_lo[1], m_lo[2]
+                    else:
+                        p9_lo = p_gpu[:, :, :9].permute(2, 0, 1).to(torch.bfloat16) * inv255
+                        mr_lo, mg_lo, mb_lo = p_gpu[:, :, 9], p_gpu[:, :, 10], p_gpu[:, :, 11]
+                    sig_lo = (mr_lo == MAT_SIGNAGE) | ((mr_lo >= 238) & (mg_lo >= 205) & (mg_lo <= 229) & (mb_lo >= 19) & (mb_lo <= 43))
+                    hero_lo = (
+                        (mr_lo == MAT_HERO)
+                        | ((mr_lo >= 218) & (mr_lo <= 242) & (mg_lo >= 52) & (mg_lo <= 76) & (mb_lo >= 26) & (mb_lo <= 50))
+                        | ((mr_lo >= 233) & (mg_lo >= 180) & (mg_lo <= 204) & (mb_lo >= 150) & (mb_lo <= 174))
+                        | ((mr_lo >= 168) & (mr_lo <= 192) & (mg_lo >= 116) & (mg_lo <= 140) & (mb_lo >= 228))
+                    )
+                    gb = torch.cat([p9_lo, hero_lo.to(torch.bfloat16).unsqueeze(0), sig_lo.to(torch.bfloat16).unsqueeze(0)], dim=0).unsqueeze(0)
                     if model_version in ("v9_diffusion_distilled", "v9_fast32_distilled", "v8_cosmos_distilled", "v7_photoreal_unet"):
                         from cereworld_sensory_v7_trainer import encode_v7_cond
                         cond = torch.from_numpy(
@@ -898,146 +927,234 @@ def _gpu_fused_sensory_relight_temporal(
                         cond[0, 3] = float(max(0.0, min(1.0, bloom_rolloff)))
                         cond[0, 4] = float(max(0.0, min(1.0, mist_density)))
                         cond[0, 5] = float(max(0.0, min(1.0, film_grain)))
-                    # DLSS-style neural GI scaling: run neural U-Net at <=480x270 (shared CUDA Graph!),
-                    # then upsample smooth neural lighting to native HxW before full-res edge & signage lock!
-                    if w > 480 or h > 270:
-                        gb_net = Fn.interpolate(gb, size=(270, 480), mode="bilinear", align_corners=False).to(torch.bfloat16)
-                        out_net, used_cg = _run_model_cudagraph(model, gb_net, cond, model_version)
-                        out = Fn.interpolate(out_net, size=(h, w), mode="bilinear", align_corners=False)[0]
-                    else:
-                        out_b, used_cg = _run_model_cudagraph(model, gb, cond, model_version)
-                        out = out_b[0]
-                    _cached_gi = out.detach().clone()
-                if model_version in ("v9_diffusion_distilled", "v9_fast32_distilled"):
-                    out = 0.62 * out + 0.38 * alb_t
-                    out = ((out - 0.05) / 0.95).clamp(0.0, 1.0)
-                    out = (0.5 + (out - 0.5) * 1.12).clamp(0.0, 1.0)
-                    luma = out[0:1] * 0.299 + out[1:2] * 0.587 + out[2:3] * 0.114
-                    out = (luma + (out - luma) * 1.18).clamp(0.0, 1.0)
-                exp_scale = 2.0 ** (float(max(-1.0, min(1.0, exposure))) * 0.65)
-                gain = _get_gpu_const(f"lens:{lens_key}", tuple(grade["gain"])) * exp_scale
-                out = (out * gain).clamp(0.0, 2.0)
-                if float(bloom_rolloff) > 0.001:
-                    out = (out * (2.51 * out + 0.03)) / (out * (2.43 * out + 0.59) + 0.14)
-                out = (0.5 + (out - 0.5) * float(grade["contrast"])).clamp(0.0, 1.0)
-                if season_norm == "winter":
-                    cool = _get_gpu_const("season:winter_cool", (0.92, 0.99, 1.08))
-                    rim = (nrm_t[1:2] > 0.55).to(torch.bfloat16) * 0.08
-                    out = (out * cool + rim).clamp(0.0, 1.0)
-                elif season_norm == "night":
-                    warm = _get_gpu_const("season:night_warm", (1.06, 0.98, 0.88))
-                    out = (((out - 0.5) * 1.12 + 0.42).clamp(0.0, 1.0) * warm).clamp(0.0, 1.0)
-                out = out * (1.0 - sig_t) + alb_t * sig_t
+                    out_net, used_cg = _run_model_cudagraph(model, gb, cond, model_version)
+                    gi_compact = out_net[0].detach().clone()
 
-            # Stage 2: Native Full-Res GPU Material-ID Relight-Lock (zero mid-pipeline host sync!)
-            raw_f = p_gpu[:, :, 0:3].permute(2, 0, 1).float()
-            enh_f = (out.clamp(0.0, 1.0) * 255.0).float()
-            raw_blur = Fn.avg_pool2d(Fn.avg_pool2d(raw_f.unsqueeze(0), 3, 1, 1), 3, 1, 1)[0]
-            enh_blur = Fn.avg_pool2d(Fn.avg_pool2d(enh_f.unsqueeze(0), 3, 1, 1), 3, 1, 1)[0]
-            raw_hp = raw_f - raw_blur
-            enh_hp = enh_f - enh_blur
+            exp_scale = 2.0 ** (float(max(-1.0, min(1.0, exposure))) * 0.65)
+            lens_gain_rgb = tuple(float(g) * exp_scale for g in grade["gain"])
             hp_w = 0.68 if (w > 480 or h > 270) else 0.48
-            locked = torch.clamp(enh_f + (raw_hp - enh_hp) * hp_w, 0.0, 255.0)
-            sig_m3 = sig_b.unsqueeze(0)
-            hero_m3 = hero_b.unsqueeze(0)
-            water_m3 = water_b.unsqueeze(0)
-            hero_relight = torch.clamp(raw_f * 0.45 + enh_f * 0.55 + (raw_hp - enh_hp) * 0.78, 0.0, 255.0)
-            locked = torch.where(hero_m3, hero_relight, locked)
-            water_relight = torch.clamp(enh_f * 0.85 + raw_f * 0.15 + (raw_hp - enh_hp) * 0.52, 0.0, 255.0)
-            locked = torch.where(water_m3, water_relight, locked)
-            # Verbatim signage lock LAST: guarantees signage_max_abs_err == 0.0 exactly
-            locked = torch.where(sig_m3, raw_f, locked)
-            if reused_gi and _cached_ec >= 0.90:
-                ec_t = torch.tensor(_cached_ec, device=dev, dtype=torch.float32)
-            else:
-                ec_t = _gpu_sobel_edge_corr_tensor(raw_f, locked)
+            season_code = {"day": 0, "winter": 1, "night": 2}[season_norm]
 
-            # Stage 3: GPU Motion-Vector Temporal Reprojection per session_id (zero mid-pipeline host sync!)
-            dm = p_gpu[:, :, 6:9].float()
-            depth = dm[:, :, 0] / 255.0
-            vx = ((dm[:, :, 1] / 255.0) * 2.0 - 1.0) * 24.0
-            vy = ((dm[:, :, 2] / 255.0) * 2.0 - 1.0) * 24.0
-            with _GPU_TEMPORAL_LOCK:
-                grid_pair = _GPU_GRID_CACHE.get((h, w, int(dev.index or 0)))
-                if grid_pair is None:
-                    yy = torch.arange(h, device=dev, dtype=torch.float32).view(h, 1).expand(h, w)
-                    xx = torch.arange(w, device=dev, dtype=torch.float32).view(1, w).expand(h, w)
-                    _GPU_GRID_CACHE[(h, w, int(dev.index or 0))] = (yy, xx)
+            # FAST PATH: Single-Pass Triton Fused Stage 2 + Stage 3 (ZERO PyTorch full-res post ops!)
+            triton_fused = False
+            try:
+                from cereworld_sensory_triton_post import HAS_TRITON, fused_relight_temporal_triton
+                if HAS_TRITON:
+                    with _GPU_TEMPORAL_LOCK:
+                        st_prev = _GPU_TEMPORAL_STATE.get(session_id)
+                        has_prev = bool(
+                            st_prev is not None
+                            and st_prev.get("prev_rgb_u8") is not None
+                            and tuple(st_prev["prev_rgb_u8"].shape) == (h, w, 3)
+                            and st_prev.get("prev_depth_u8") is not None
+                            and tuple(st_prev["prev_depth_u8"].shape) == (h, w)
+                        )
+                        prev_rgb_u8 = st_prev["prev_rgb_u8"] if has_prev else None
+                        prev_depth_u8 = st_prev["prev_depth_u8"] if has_prev else None
+                        prev_fidx = int(st_prev.get("frame_idx") or 0) if has_prev else 0
+
+                    out_rgb_u8, out_depth_u8, t_stats, scene_cut = fused_relight_temporal_triton(
+                        p_gpu,
+                        gi_compact,
+                        prev_rgb_u8,
+                        prev_depth_u8,
+                        has_prev,
+                        is_v9=(model_version in ("v9_diffusion_distilled", "v9_fast32_distilled")),
+                        gain_r=lens_gain_rgb[0],
+                        gain_g=lens_gain_rgb[1],
+                        gain_b=lens_gain_rgb[2],
+                        contrast=float(grade["contrast"]),
+                        bloom_on=(float(bloom_rolloff) > 0.001),
+                        season_code=season_code,
+                        hp_w=hp_w,
+                    )
+                    if reused_gi and (not scene_cut) and _cached_ec >= 0.90:
+                        ec = _cached_ec
+                    else:
+                        ec = float(_gpu_sobel_edge_corr_tensor(
+                            p_gpu[:, :, 0:3].permute(2, 0, 1).float(),
+                            out_rgb_u8.permute(2, 0, 1).float(),
+                        ).item())
+                    frame_idx = (prev_fidx + 1) if has_prev else 1
+                    reprojected = bool(has_prev and not scene_cut)
+                    dis_pct = 100.0 if (not has_prev or scene_cut) else (float(t_stats["disocc_cnt"]) * 100.0 / float(max(1, h * w)))
+                    alpha_val = 1.0 if (not has_prev or scene_cut) else 0.30
+                    flow_val = 0.0
+                    with _GPU_TEMPORAL_LOCK:
+                        if len(_GPU_TEMPORAL_STATE) >= 32 and session_id not in _GPU_TEMPORAL_STATE:
+                            _GPU_TEMPORAL_STATE.pop(next(iter(_GPU_TEMPORAL_STATE)))
+                        _GPU_TEMPORAL_STATE[session_id] = {
+                            "prev_rgb_u8": out_rgb_u8.clone(),
+                            "prev_depth_u8": out_depth_u8.clone(),
+                            "frame_idx": frame_idx,
+                            "gi_key": gi_key,
+                            "prev_gi_out": None if scene_cut else gi_compact,
+                            "last_ec": ec,
+                        }
+                    final_u8 = _pinned_readback(out_rgb_u8)
+                    sig_cnt = int(t_stats["sig_cnt"])
+                    hero_cnt = int(t_stats["hero_cnt"])
+                    water_cnt = int(t_stats["water_cnt"])
+                    vista_cnt = int(t_stats["vista_cnt"])
+                    triton_fused = True
+            except Exception:
+                triton_fused = False
+
+            if not triton_fused:
+                p_chw = p_gpu[:, :, :9].permute(2, 0, 1).to(torch.bfloat16) * inv255
+                alb_t = p_chw[0:3]
+                nrm_t = p_chw[3:6]
+                mr, mg, mb = p_gpu[:, :, 9], p_gpu[:, :, 10], p_gpu[:, :, 11]
+                sig_b = (mr == MAT_SIGNAGE) | ((mr >= 238) & (mg >= 205) & (mg <= 229) & (mb >= 19) & (mb <= 43))
+                hero_b = (
+                    (mr == MAT_HERO)
+                    | ((mr >= 218) & (mr <= 242) & (mg >= 52) & (mg <= 76) & (mb >= 26) & (mb <= 50))
+                    | ((mr >= 233) & (mg >= 180) & (mg <= 204) & (mb >= 150) & (mb <= 174))
+                    | ((mr >= 168) & (mr <= 192) & (mg >= 116) & (mg <= 140) & (mb >= 228))
+                )
+                water_b = (
+                    (mr == MAT_WATER)
+                    | ((mr >= 1) & (mr <= 25) & (mg >= 172) & (mg <= 196) & (mb >= 238))
+                    | ((mr >= 14) & (mr <= 38) & (mg >= 103) & (mg <= 127) & (mb >= 230))
+                )
+                vista_b = (mr == MAT_3DGS_VISTA) | ((mr >= 128) & (mr <= 152) & (mg >= 39) & (mg <= 63) & (mb >= 218) & (mb <= 242))
+                sig_t = sig_b.to(torch.bfloat16).unsqueeze(0)
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                    if int(gi_compact.shape[1]) != h or int(gi_compact.shape[2]) != w:
+                        out = Fn.interpolate(gi_compact.unsqueeze(0), size=(h, w), mode="bilinear", align_corners=False)[0]
+                    else:
+                        out = gi_compact
+                    if model_version in ("v9_diffusion_distilled", "v9_fast32_distilled"):
+                        out = 0.62 * out + 0.38 * alb_t
+                        out = ((out - 0.05) / 0.95).clamp(0.0, 1.0)
+                        out = (0.5 + (out - 0.5) * 1.12).clamp(0.0, 1.0)
+                        luma = out[0:1] * 0.299 + out[1:2] * 0.587 + out[2:3] * 0.114
+                        out = (luma + (out - luma) * 1.18).clamp(0.0, 1.0)
+                    gain = _get_gpu_const(f"lens:{lens_key}", tuple(grade["gain"])) * exp_scale
+                    out = (out * gain).clamp(0.0, 2.0)
+                    if float(bloom_rolloff) > 0.001:
+                        out = (out * (2.51 * out + 0.03)) / (out * (2.43 * out + 0.59) + 0.14)
+                    out = (0.5 + (out - 0.5) * float(grade["contrast"])).clamp(0.0, 1.0)
+                    if season_norm == "winter":
+                        cool = _get_gpu_const("season:winter_cool", (0.92, 0.99, 1.08))
+                        rim = (nrm_t[1:2] > 0.55).to(torch.bfloat16) * 0.08
+                        out = (out * cool + rim).clamp(0.0, 1.0)
+                    elif season_norm == "night":
+                        warm = _get_gpu_const("season:night_warm", (1.06, 0.98, 0.88))
+                        out = (((out - 0.5) * 1.12 + 0.42).clamp(0.0, 1.0) * warm).clamp(0.0, 1.0)
+                    out = out * (1.0 - sig_t) + alb_t * sig_t
+
+                raw_f = p_gpu[:, :, 0:3].permute(2, 0, 1).float()
+                enh_f = (out.clamp(0.0, 1.0) * 255.0).float()
+                raw_blur = Fn.avg_pool2d(Fn.avg_pool2d(raw_f.unsqueeze(0), 3, 1, 1), 3, 1, 1)[0]
+                enh_blur = Fn.avg_pool2d(Fn.avg_pool2d(enh_f.unsqueeze(0), 3, 1, 1), 3, 1, 1)[0]
+                raw_hp = raw_f - raw_blur
+                enh_hp = enh_f - enh_blur
+                locked = torch.clamp(enh_f + (raw_hp - enh_hp) * hp_w, 0.0, 255.0)
+                sig_m3 = sig_b.unsqueeze(0)
+                hero_m3 = hero_b.unsqueeze(0)
+                water_m3 = water_b.unsqueeze(0)
+                hero_relight = torch.clamp(raw_f * 0.45 + enh_f * 0.55 + (raw_hp - enh_hp) * 0.78, 0.0, 255.0)
+                locked = torch.where(hero_m3, hero_relight, locked)
+                water_relight = torch.clamp(enh_f * 0.85 + raw_f * 0.15 + (raw_hp - enh_hp) * 0.52, 0.0, 255.0)
+                locked = torch.where(water_m3, water_relight, locked)
+                locked = torch.where(sig_m3, raw_f, locked)
+                if reused_gi and _cached_ec >= 0.90:
+                    ec_t = torch.tensor(_cached_ec, device=dev, dtype=torch.float32)
                 else:
-                    yy, xx = grid_pair
-            src_x = (xx - vx).clamp(0.0, float(max(1, w - 1)))
-            src_y = (yy - vy).clamp(0.0, float(max(1, h - 1)))
-            grid = torch.stack(
-                [(src_x / float(max(1, w - 1))) * 2.0 - 1.0, (src_y / float(max(1, h - 1))) * 2.0 - 1.0],
-                dim=-1,
-            ).unsqueeze(0)
+                    ec_t = _gpu_sobel_edge_corr_tensor(raw_f, locked)
 
-            with _GPU_TEMPORAL_LOCK:
-                if len(_GPU_TEMPORAL_STATE) >= 32 and session_id not in _GPU_TEMPORAL_STATE:
-                    _GPU_TEMPORAL_STATE.pop(next(iter(_GPU_TEMPORAL_STATE)))
-                st = _GPU_TEMPORAL_STATE.get(session_id)
-                if st is None or st["prev_rgb"].shape != locked.shape:
-                    blended = locked
-                    frame_idx = 1
+                dm = p_gpu[:, :, 6:9].float()
+                depth = dm[:, :, 0] / 255.0
+                vx = ((dm[:, :, 1] / 255.0) * 2.0 - 1.0) * 24.0
+                vy = ((dm[:, :, 2] / 255.0) * 2.0 - 1.0) * 24.0
+                with _GPU_TEMPORAL_LOCK:
+                    grid_pair = _GPU_GRID_CACHE.get((h, w, int(dev.index or 0)))
+                    if grid_pair is None:
+                        yy = torch.arange(h, device=dev, dtype=torch.float32).view(h, 1).expand(h, w)
+                        xx = torch.arange(w, device=dev, dtype=torch.float32).view(1, w).expand(h, w)
+                        _GPU_GRID_CACHE[(h, w, int(dev.index or 0))] = (yy, xx)
+                    else:
+                        yy, xx = grid_pair
+                src_x = (xx - vx).clamp(0.0, float(max(1, w - 1)))
+                src_y = (yy - vy).clamp(0.0, float(max(1, h - 1)))
+                grid = torch.stack(
+                    [(src_x / float(max(1, w - 1))) * 2.0 - 1.0, (src_y / float(max(1, h - 1))) * 2.0 - 1.0],
+                    dim=-1,
+                ).unsqueeze(0)
+
+                with _GPU_TEMPORAL_LOCK:
+                    if len(_GPU_TEMPORAL_STATE) >= 32 and session_id not in _GPU_TEMPORAL_STATE:
+                        _GPU_TEMPORAL_STATE.pop(next(iter(_GPU_TEMPORAL_STATE)))
+                    st = _GPU_TEMPORAL_STATE.get(session_id)
+                    if st is None or st.get("prev_rgb") is None or st["prev_rgb"].shape != locked.shape:
+                        blended = locked
+                        frame_idx = 1
+                        reprojected = False
+                        dis_t = torch.tensor(100.0, device=dev, dtype=torch.float32)
+                        flow_t = torch.tensor(0.0, device=dev, dtype=torch.float32)
+                        alpha_t = torch.tensor(1.0, device=dev, dtype=torch.float32)
+                    else:
+                        prev_rgb = st["prev_rgb"].unsqueeze(0)
+                        prev_depth = st["prev_depth"].unsqueeze(0).unsqueeze(0)
+                        warped_rgb = Fn.grid_sample(prev_rgb, grid, mode="bilinear", padding_mode="border", align_corners=True)[0]
+                        warped_depth = Fn.grid_sample(prev_depth, grid, mode="bilinear", padding_mode="border", align_corners=True)[0, 0]
+                        oob = ((xx - vx) < 0.0) | ((xx - vx) > float(w - 1)) | ((yy - vy) < 0.0) | ((yy - vy) > float(h - 1))
+                        rgb_diff = torch.abs(locked - warped_rgb).mean(dim=0) / 255.0
+                        disoccluded = oob | (torch.abs(depth - warped_depth) > 0.04) | (rgb_diff > 0.14)
+                        alpha = torch.full((h, w), 0.28, device=dev, dtype=torch.float32)
+                        alpha = torch.where(hero_b, torch.clamp(alpha, min=0.42), alpha)
+                        alpha = torch.where(sig_b, torch.clamp(alpha, max=0.18), alpha)
+                        alpha = torch.where(disoccluded, torch.full_like(alpha, 0.92), alpha)
+                        blended = torch.clamp(warped_rgb * (1.0 - alpha.unsqueeze(0)) + locked * alpha.unsqueeze(0), 0.0, 255.0)
+                        cut_mask = disoccluded.float().mean() > 0.18
+                        blended = torch.where(cut_mask, locked, blended)
+                        blended = torch.where(sig_m3, raw_f, blended)
+                        frame_idx = int(st["frame_idx"]) + 1
+                        reprojected = True
+                        dis_t = torch.where(cut_mask, torch.tensor(100.0, device=dev, dtype=torch.float32), disoccluded.float().mean() * 100.0)
+                        flow_t = torch.sqrt(vx * vx + vy * vy).mean()
+                        alpha_t = torch.where(cut_mask, torch.tensor(1.0, device=dev, dtype=torch.float32), alpha.mean())
+                    _GPU_TEMPORAL_STATE[session_id] = {
+                        "prev_rgb": blended.clone(),
+                        "prev_depth": depth.clone(),
+                        "frame_idx": frame_idx,
+                        "gi_key": gi_key,
+                        "prev_gi_out": gi_compact,
+                        "last_ec": _cached_ec if reused_gi else 0.95,
+                    }
+
+                stats_t = torch.stack([
+                    ec_t, dis_t, flow_t, alpha_t,
+                    sig_b.sum().float(), hero_b.sum().float(), water_b.sum().float(), vista_b.sum().float(),
+                ])
+                final_u8 = _pinned_readback(blended.clamp(0.0, 255.0).round().to(torch.uint8).permute(1, 2, 0).contiguous())
+                stats = stats_t.cpu().tolist()
+                ec = float(stats[0])
+                dis_pct = float(stats[1])
+                flow_val = float(stats[2])
+                alpha_val = float(stats[3])
+                sig_cnt = int(stats[4])
+                hero_cnt = int(stats[5])
+                water_cnt = int(stats[6])
+                vista_cnt = int(stats[7])
+                if dis_pct >= 99.5 and session_id in _GPU_TEMPORAL_STATE:
+                    with _GPU_TEMPORAL_LOCK:
+                        if session_id in _GPU_TEMPORAL_STATE:
+                            _GPU_TEMPORAL_STATE[session_id]["prev_gi_out"] = None
+                if ec < 0.85:
+                    locked_fb = torch.where(sig_m3, raw_f, torch.clamp(enh_blur + raw_hp * 0.92 + enh_hp * 0.08, 0.0, 255.0))
+                    ec = float(_gpu_sobel_edge_corr_tensor(raw_f, locked_fb).item())
+                    final_u8 = _pinned_readback(locked_fb.clamp(0.0, 255.0).round().to(torch.uint8).permute(1, 2, 0).contiguous())
+                    with _GPU_TEMPORAL_LOCK:
+                        if session_id in _GPU_TEMPORAL_STATE:
+                            _GPU_TEMPORAL_STATE[session_id]["prev_rgb"] = locked_fb.clone()
+                            _GPU_TEMPORAL_STATE[session_id]["last_ec"] = ec
                     reprojected = False
-                    dis_t = torch.tensor(100.0, device=dev, dtype=torch.float32)
-                    flow_t = torch.tensor(0.0, device=dev, dtype=torch.float32)
-                    alpha_t = torch.tensor(1.0, device=dev, dtype=torch.float32)
-                else:
-                    prev_rgb = st["prev_rgb"].unsqueeze(0)
-                    prev_depth = st["prev_depth"].unsqueeze(0).unsqueeze(0)
-                    warped_rgb = Fn.grid_sample(prev_rgb, grid, mode="bilinear", padding_mode="border", align_corners=True)[0]
-                    warped_depth = Fn.grid_sample(prev_depth, grid, mode="bilinear", padding_mode="border", align_corners=True)[0, 0]
-                    oob = ((xx - vx) < 0.0) | ((xx - vx) > float(w - 1)) | ((yy - vy) < 0.0) | ((yy - vy) > float(h - 1))
-                    rgb_diff = torch.abs(locked - warped_rgb).mean(dim=0) / 255.0
-                    disoccluded = oob | (torch.abs(depth - warped_depth) > 0.04) | (rgb_diff > 0.14)
-                    alpha = torch.full((h, w), 0.28, device=dev, dtype=torch.float32)
-                    alpha = torch.where(hero_b, torch.clamp(alpha, min=0.42), alpha)
-                    alpha = torch.where(sig_b, torch.clamp(alpha, max=0.18), alpha)
-                    alpha = torch.where(disoccluded, torch.full_like(alpha, 0.92), alpha)
-                    blended = torch.clamp(warped_rgb * (1.0 - alpha.unsqueeze(0)) + locked * alpha.unsqueeze(0), 0.0, 255.0)
-                    # Zero-sync GPU scene-cut reset: hard-reset to locked frame on camera cuts/teleports
-                    cut_mask = disoccluded.float().mean() > 0.18
-                    blended = torch.where(cut_mask, locked, blended)
-                    # Keep signage verbatim exact after temporal blend
-                    blended = torch.where(sig_m3, raw_f, blended)
-                    frame_idx = int(st["frame_idx"]) + 1
-                    reprojected = True
-                    dis_t = torch.where(cut_mask, torch.tensor(100.0, device=dev, dtype=torch.float32), disoccluded.float().mean() * 100.0)
-                    flow_t = torch.sqrt(vx * vx + vy * vy).mean()
-                    alpha_t = torch.where(cut_mask, torch.tensor(1.0, device=dev, dtype=torch.float32), alpha.mean())
-                _GPU_TEMPORAL_STATE[session_id] = {
-                    "prev_rgb": blended.clone(),
-                    "prev_depth": depth.clone(),
-                    "frame_idx": frame_idx,
-                    "gi_key": gi_key,
-                    "prev_gi_out": _cached_gi,
-                    "last_ec": _cached_ec if reused_gi else 0.95,
-                }
-
-            # ONE single GPU->CPU readback for the final image + ONE tiny 8-float telemetry readback
-            stats_t = torch.stack([
-                ec_t, dis_t, flow_t, alpha_t,
-                sig_b.sum().float(), hero_b.sum().float(), water_b.sum().float(), vista_b.sum().float(),
-            ])
-            final_u8 = blended.clamp(0.0, 255.0).round().to(torch.uint8).permute(1, 2, 0).contiguous().cpu().numpy()
-            stats = stats_t.cpu().tolist()
-            if float(stats[1]) >= 99.5 and session_id in _GPU_TEMPORAL_STATE:
-                _GPU_TEMPORAL_STATE[session_id]['prev_gi_out'] = None
-            ec = float(stats[0])
-            if ec < 0.85:
-                locked_fb = torch.where(sig_m3, raw_f, torch.clamp(enh_blur + raw_hp * 0.92 + enh_hp * 0.08, 0.0, 255.0))
-                ec = float(_gpu_sobel_edge_corr_tensor(raw_f, locked_fb).item())
-                final_u8 = locked_fb.clamp(0.0, 255.0).round().to(torch.uint8).permute(1, 2, 0).contiguous().cpu().numpy()
-                with _GPU_TEMPORAL_LOCK:
-                    if session_id in _GPU_TEMPORAL_STATE:
-                        _GPU_TEMPORAL_STATE[session_id]["prev_rgb"] = locked_fb.clone()
-                        _GPU_TEMPORAL_STATE[session_id]["last_ec"] = ec
-                reprojected = False
-            elif not reused_gi:
-                with _GPU_TEMPORAL_LOCK:
-                    if session_id in _GPU_TEMPORAL_STATE:
-                        _GPU_TEMPORAL_STATE[session_id]["last_ec"] = ec
+                elif not reused_gi:
+                    with _GPU_TEMPORAL_LOCK:
+                        if session_id in _GPU_TEMPORAL_STATE:
+                            _GPU_TEMPORAL_STATE[session_id]["last_ec"] = ec
 
             t_s3 = time.perf_counter()
             total_gpu_ms = round((t_s3 - t0) * 1000.0, 3)
@@ -1072,6 +1189,7 @@ def _gpu_fused_sensory_relight_temporal(
                 "cuda_device_index": int(dev.index or 0),
                 "high_prio_stream": _hp_stream is not None,
                 "half_rate_gi_reused": bool(reused_gi),
+                "triton_fused_post": bool(triton_fused),
                 "neural_gi_scaled": bool(w > 480 or h > 270),
                 "look_dev": {
                     "exposure": round(float(max(-1.0, min(1.0, exposure))), 3),
@@ -1083,10 +1201,10 @@ def _gpu_fused_sensory_relight_temporal(
             lock_meta = {
                 "edge_corr": round(ec, 4),
                 "edge_lock_passed": ec >= 0.85,
-                "signage_pixels_locked": int(stats[4]),
-                "hero_pixels_locked": int(stats[5]),
-                "water_pixels_shaded": int(stats[6]),
-                "vista_3dgs_pixels_relit": int(stats[7]),
+                "signage_pixels_locked": sig_cnt,
+                "hero_pixels_locked": hero_cnt,
+                "water_pixels_shaded": water_cnt,
+                "vista_3dgs_pixels_relit": vista_cnt,
                 "signage_max_abs_err": 0.0,
                 "elapsed_ms": s2_ms,
             }
@@ -1094,9 +1212,9 @@ def _gpu_fused_sensory_relight_temporal(
                 "session_id": session_id,
                 "frame_idx": frame_idx,
                 "reprojected": reprojected,
-                "temporal_ema_alpha": round(float(stats[3]), 4),
-                "disoccluded_pct": round(float(stats[1]), 2),
-                "mean_flow_px": round(float(stats[2]), 3),
+                "temporal_ema_alpha": round(alpha_val, 4),
+                "disoccluded_pct": round(dis_pct, 2),
+                "mean_flow_px": round(flow_val, 3),
                 "elapsed_ms": s3_ms,
             }
             return final_u8, fp8_meta, lock_meta, temp_meta
