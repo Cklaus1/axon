@@ -19,7 +19,7 @@ hamming_distance=_cere.hamming_distance; compact_tkg_lossless=_cere.compact_tkg_
 query_compact_tkg=_cere.query_compact_tkg; query_sharded_primary_tkg=_sharded.query_sharded_primary_tkg
 SafetyGuardError = getattr(_cere, "SafetyGuardError", RuntimeError)
 
-DOMAINS = ["contract_corporate_law","litigation_regulatory_law","cognitive_biases_decision_science","clinical_behavioral_psychology","negotiation_game_theory","corporate_finance_valuation","macroeconomics_systemic_risk","clinical_differential_diagnosis","pharmacology_clinical_safety","distributed_systems_consensus","gpu_cuda_compiler_engineering","threat_modeling_appsec","database_storage_internals","causal_inference_statistics","physics_first_principles","incident_response_sre","product_competitive_strategy","supply_chain_operations","formal_verification_proof_strategy","experimental_design_scientific_method"]
+DOMAINS = ["contract_corporate_law","litigation_regulatory_law","cognitive_biases_decision_science","clinical_behavioral_psychology","negotiation_game_theory","corporate_finance_valuation","macroeconomics_systemic_risk","clinical_differential_diagnosis","pharmacology_clinical_safety","distributed_systems_consensus","gpu_cuda_compiler_engineering","threat_modeling_appsec","database_storage_internals","causal_inference_statistics","physics_first_principles","incident_response_sre","product_competitive_strategy","supply_chain_operations","formal_verification_proof_strategy","experimental_design_scientific_method","ui_ux_design_systems","executive_slides_dataviz","spreadsheet_financial_modeling","writing_style_editorial_craft"]
 _ASPECTS = ["foundations and definitions","core principles and theory","diagnostic criteria and signals","decision procedure and workflow","common failure modes and red flags","counterexamples and boundary cases","evidence standards and verification","risk assessment and mitigation","trade-offs and alternatives","case studies and precedents","measurement and metrics","ethical and safety constraints","regulatory and compliance dimensions","historical evolution and context","practical heuristics and checklists","advanced techniques and refinements","interdisciplinary connections","resource allocation and prioritization","communication and documentation","emerging trends and open problems"]
 FRONTIER_TAXONOMY: dict[str, list[str]] = {d: [f"{d.replace('_',' ')}: {a}" for a in _ASPECTS] for d in DOMAINS}
 LENSES = tuple(f"lens-{i+1:02d}: {s}" for i, s in enumerate(["first-principles decomposition","incentive and game analysis","risk-first triage","evidence hierarchy review","failure-mode pre-mortem","counterfactual stress test","stakeholder impact mapping","resource-constrained optimization","precedent and case comparison","measurement-driven validation","ethical boundary check","regulatory exposure scan","long-horizon scenario planning","short-horizon execution","root-cause causal tracing","trade-off frontier analysis","adversarial threat review","human-factors review","systems-level feedback loops","second-order effects","opportunity cost analysis","uncertainty quantification","signal versus noise filtering","decision under ambiguity","reversibility assessment","scalability and bottlenecks","interoperability and standards","legacy and migration","cost-benefit quantification","quality assurance gates","incident and recovery planning","competitive positioning","supply and dependency risk","data integrity and provenance","model validity and limits","experimental falsification","peer-review scrutiny","operational runbook design","automation versus judgment","privacy and confidentiality","safety-critical guardrails","performance benchmarking","maintainability and debt","ecosystem and network effects","market structure analysis","behavioral and cognitive traps","institutional and governance","technical debt and refactoring","future-proofing and obsolescence","cross-domain transfer"]))
@@ -28,18 +28,19 @@ FROZEN_BASELINES = frozenset({"trainbench_baseline.json","trainbench_track_b_bas
 def _is_frozen(p: Path) -> bool:
     return p.name in FROZEN_BASELINES or p.name.endswith("_baseline.json") or "frozen" in p.name.lower()
 
-def generate_framework_taxonomy(limit: int = 20000, balanced_domains: bool = True) -> list[dict[str, Any]]:
-    limit = max(0, min(int(limit), 20000))
+def generate_framework_taxonomy(limit: int = 24000, balanced_domains: bool = True) -> list[dict[str, Any]]:
+    n_domains = len(DOMAINS); n_sub = 20; n_lenses = len(LENSES)
+    limit = max(0, min(int(limit), n_domains * n_sub * n_lenses))
     out = []
     for i in range(limit):
         if balanced_domains:
-            domain = DOMAINS[i % 20]
-            sub_idx = (i // 20) % 20
-            lens_idx = (i // 400) % 50
+            domain = DOMAINS[i % n_domains]
+            sub_idx = (i // n_domains) % n_sub
+            lens_idx = (i // (n_domains * n_sub)) % n_lenses
         else:
-            domain = DOMAINS[(i // 1000) % 20]
-            sub_idx = (i // 50) % 20
-            lens_idx = i % 50
+            domain = DOMAINS[(i // (n_sub * n_lenses)) % n_domains]
+            sub_idx = (i // n_lenses) % n_sub
+            lens_idx = i % n_lenses
         sub = FRONTIER_TAXONOMY[domain][sub_idx]
         lens = LENSES[lens_idx]
         out.append({
@@ -254,8 +255,8 @@ def run_framework_factory(*, limit: int = 200, out_dir: Path, teacher_fn, primar
     }
 
 def _self_test() -> int:
-    specs = generate_framework_taxonomy(40); assert len(specs) == 40 and len({s["framework_id"] for s in specs}) == 40
-    assert len(generate_framework_taxonomy(20000)) == 20000
+    specs = generate_framework_taxonomy(48); assert len(specs) == 48 and len({s["framework_id"] for s in specs}) == 48
+    assert len(generate_framework_taxonomy(24000)) == 24000
     good = json.dumps({"title": "T", "trigger_signals": ["a", "b"], "decision_procedure": ["1", "2", "3"], "red_flags_and_failure_modes": ["x", "y"], "counterexamples_and_limits": ["z"], "primary_anchors": ["Anchor Source"]})
     assert parse_and_validate_framework(f"```json\n{good}\n```", specs[0]) is not None
     assert parse_and_validate_framework("not json", specs[0]) is None
