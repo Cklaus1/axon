@@ -56,6 +56,8 @@ ALL_8_WORLDS: tuple[str, ...] = (
     "founders_campus",
     "taste_arena",
 )
+# Alias matching the ALL_WORLDS naming used by the other WorldBench suites.
+ALL_WORLDS: tuple[str, ...] = ALL_8_WORLDS
 DEFAULT_MEDIA_DIR = Path("/var/lib/axon-forge/media")
 DEFAULT_VO_JSON = Path("/var/lib/axon-forge/telemetry/cereworld_chatterbox_acted_vo.json")
 DEFAULT_FPS_JSON = Path("/var/lib/axon-forge/telemetry/cereworld_max_fps_goal_benchmark.json")
