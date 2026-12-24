@@ -102,12 +102,34 @@ def encode_text_quantized(text: str) -> tuple[bytes, bytes]:
     return _quantize_float_vec(feats)
 
 
+def _resolve_safe_accel_device(device: str = "auto", min_free_gb: float = 4.0) -> str:
+    """Resolve 'auto' to a device-safe accelerator: 'cuda:0' only when CUDA is available,
+    at least `min_free_gb` GiB of VRAM is free, and assert_device_safe('cuda:0') succeeds;
+    otherwise fall back to 'cpu'. Explicit devices are validated by assert_device_safe."""
+    if device != "auto":
+        assert_device_safe(device)
+        return device
+    resolved = "cpu"
+    try:
+        import torch
+        if torch.cuda.is_available():
+            free_bytes, _total = torch.cuda.mem_get_info(0)
+            if free_bytes >= min_free_gb * (1024 ** 3):
+                assert_device_safe("cuda:0")
+                resolved = "cuda:0"
+    except Exception:
+        resolved = "cpu"
+    assert_device_safe(resolved)
+    return resolved
+
+
 _NEURAL_EMBEDDER_CACHE: dict[str, Any] = {}
 _NEURAL_EMBEDDER_LOCK = threading.Lock()
 
 
-def _get_neural_embedder(model_path: str, device: str = "cpu") -> Any:
+def _get_neural_embedder(model_path: str, device: str = "auto") -> Any:
     """Lazy thread-safe loader for a local HuggingFace embedding model (AutoTokenizer + AutoModel)."""
+    device = _resolve_safe_accel_device(device)
     key = f"{model_path}::{device}"
     with _NEURAL_EMBEDDER_LOCK:
         if key not in _NEURAL_EMBEDDER_CACHE:
@@ -120,9 +142,10 @@ def _get_neural_embedder(model_path: str, device: str = "cpu") -> Any:
 
 
 def encode_texts_neural_quantized(texts: list[str], model_path: str, *, batch_size: int = 32,
-                                  device: str = "cpu") -> list[tuple[bytes, bytes]]:
+                                  device: str = "auto") -> list[tuple[bytes, bytes]]:
     """Mean-pooled last-hidden-state embeddings (Matryoshka first DIM dims, zero-pad if smaller),
     L2-normalized, quantized to the exact 64B sign + 512B int8 format used by libtkg_simd_ann.so."""
+    device = _resolve_safe_accel_device(device)  # never pass unresolved 'auto' to .to()
     import torch
     tok, model, dev = _get_neural_embedder(model_path, device)
     out: list[tuple[bytes, bytes]] = []
@@ -147,7 +170,7 @@ def encode_texts_neural_quantized(texts: list[str], model_path: str, *, batch_si
 
 def build_vector_index_from_compact_tkg(compact_db: Path, out_dir: Path, *, max_rows: int = 0, device: str = "cpu",
                                         encoder: str = "simhash", model_path: str = "", batch_size: int = 32) -> dict:
-    assert_device_safe(device)
+    device = _resolve_safe_accel_device(device)
     compact_db, out_dir = Path(compact_db), Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     conn = _get_pooled_ro_conn(compact_db)
@@ -186,7 +209,7 @@ def build_vector_index_from_compact_tkg(compact_db: Path, out_dir: Path, *, max_
 
 
 def search_vector_index(index_dir: Path, query: str, *, top_k: int = 10, stage1_k: int = 64,
-                        encoder: str | None = None, model_path: str = "") -> list[dict]:
+                        encoder: str | None = None, model_path: str = "", device: str = "auto") -> list[dict]:
     _vid = Path(index_dir).resolve()
     bin_p, i8_p, rowids_p = _vid / "vectors_bin.bin", _vid / "vectors_i8.bin", _vid / "rowids.bin"
     key = str(_vid)
@@ -218,7 +241,7 @@ def search_vector_index(index_dir: Path, query: str, *, top_k: int = 10, stage1_
         except Exception:
             encoder = "simhash"
     if encoder == "neural" and model_path:
-        q_bin, q_i8 = encode_texts_neural_quantized([query], model_path)[0]
+        q_bin, q_i8 = encode_texts_neural_quantized([query], model_path, device=device)[0]
     else:
         q_bin, q_i8 = encode_text_quantized(query)
     lib = _load_lib()
@@ -312,7 +335,8 @@ _RERANKER_CACHE: dict[str, Any] = {}
 _RERANKER_LOCK = threading.Lock()
 
 
-def _get_reranker(model_path: str, device: str = "cpu") -> Any:
+def _get_reranker(model_path: str, device: str = "auto") -> Any:
+    device = _resolve_safe_accel_device(device)
     key = f"{model_path}::{device}"
     with _RERANKER_LOCK:
         if key not in _RERANKER_CACHE:
@@ -325,13 +349,14 @@ def _get_reranker(model_path: str, device: str = "cpu") -> Any:
 
 
 def rerank_hits_cross_encoder(query: str, hits: list[dict], model_path: str, *,
-                              top_k: int = 5, min_score: float = -2.0, device: str = "cpu") -> list[dict]:
+                              top_k: int = 5, min_score: float = -2.0, device: str = "auto") -> list[dict]:
     """Cross-encoder rerank: score (query, title + body[:800]) pairs, attach 'rerank_score',
     filter out hits below min_score (keeping at least one if the top score >= min_score),
     and return the sorted top_k hits."""
     if not hits:
         return []
     try:
+        device = _resolve_safe_accel_device(device)  # never pass unresolved 'auto' to .to()
         import torch
         tok, model, dev = _get_reranker(model_path, device)
         texts = [(query, f"{h.get('title', '')} {h.get('body', '')}"[:800]) for h in hits]

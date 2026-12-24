@@ -214,6 +214,39 @@ class TestGap1NeuralEmbeddingsAndReranker(unittest.TestCase):
             finally:
                 mod.encode_texts_neural_quantized = orig
 
+    def test_resolve_safe_accel_device(self) -> None:
+        import sys as _sys
+        import tkg_hybrid_vector_index as mod
+
+        class _Cuda:
+            def __init__(self, avail: bool, free_gb: float):
+                self.avail, self.free_gb = avail, free_gb
+
+            def is_available(self):
+                return self.avail
+
+            def mem_get_info(self, dev=0):
+                return (int(self.free_gb * 1024 ** 3), 24 * 1024 ** 3)
+
+        class _Torch:
+            def __init__(self, cuda):
+                self.cuda = cuda
+
+        saved = _sys.modules.get("torch")
+        try:
+            _sys.modules["torch"] = _Torch(_Cuda(True, 8.0))
+            self.assertEqual(mod._resolve_safe_accel_device("auto"), "cuda:0")
+            _sys.modules["torch"] = _Torch(_Cuda(True, 1.0))
+            self.assertEqual(mod._resolve_safe_accel_device("auto"), "cpu")
+            _sys.modules["torch"] = _Torch(_Cuda(False, 8.0))
+            self.assertEqual(mod._resolve_safe_accel_device("auto"), "cpu")
+            self.assertEqual(mod._resolve_safe_accel_device("cpu"), "cpu")
+        finally:
+            if saved is None:
+                _sys.modules.pop("torch", None)
+            else:
+                _sys.modules["torch"] = saved
+
     def test_reranker_sorts_and_filters(self) -> None:
         hits = [{"title": "a", "body": "aa", "rerank_score": 1.0},
                 {"title": "b", "body": "bb", "rerank_score": -5.0},
