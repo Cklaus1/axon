@@ -250,21 +250,28 @@ def main(argv=None) -> int:
         _web = make_default_web_search_fn() if args.enable_web else None
         def base_arm(q, _task=None, _fn=fn):
             return {"answer": _fn(q), "calibrated_confidence": 0.5}
-        def tts_arm(q, _task=None, _fn=fn, _m=manifests, _db=_db, _rer=_rer, _web=_web):
-            r = adaptive_best_of_n_answer(q, model_fn=_fn, primary_manifests=_m, framework_db=_db,
-                                          reranker_model=_rer, web_search_fn=_web,
-                                          n_samples=args.n_samples, device=args.device)
-            return {"answer": r.get("answer") or "I don't know",
-                    "calibrated_confidence": float(r.get("calibrated_confidence", 0.5))}
         def lcb_oracle_arm(q, task, _fn=fn):
             def _oracle(_q, cand, _tc=task.get("public_test_cases", "")):
                 g = grade_livecodebench_python(cand, _tc)
                 return (bool(g["correct"]), {})
-            r = adaptive_best_of_n_answer(q, model_fn=_fn, oracle_fn=_oracle,
+            r = adaptive_best_of_n_answer(q, model_fn=_fn, oracle_fn=_oracle, use_metacog_prompt=False,
                                           force_best_of_n=True, n_samples=args.n_samples, device=args.device)
             return {"answer": r.get("answer") or "", "calibrated_confidence": float(r.get("calibrated_confidence", 0.5))}
         def aime_force_arm(q, _task=None, _fn=fn):
-            r = adaptive_best_of_n_answer(q, model_fn=_fn, force_best_of_n=True,
+            r = adaptive_best_of_n_answer(q, model_fn=_fn, use_metacog_prompt=False, force_best_of_n=True,
+                                          n_samples=args.n_samples, device=args.device)
+            return {"answer": r.get("answer") or "I don't know",
+                    "calibrated_confidence": float(r.get("calibrated_confidence", 0.5))}
+        def tts_arm(q, task, _fn=fn, _m=manifests, _db=_db, _rer=_rer, _web=_web):
+            # Benchmark-routed adaptive arm: code tasks use the real execution oracle
+            # (no factual-Q&A abstention wrap); AIME uses N-sample majority vote;
+            # SimpleQA uses full Layer-1+2 metacog + reranker + web verification.
+            if task.get("public_test_cases"):
+                return lcb_oracle_arm(q, task)
+            if "answer" in task and not task.get("metadata"):
+                return aime_force_arm(q, task)
+            r = adaptive_best_of_n_answer(q, model_fn=_fn, primary_manifests=_m, framework_db=_db,
+                                          reranker_model=_rer, web_search_fn=_web,
                                           n_samples=args.n_samples, device=args.device)
             return {"answer": r.get("answer") or "I don't know",
                     "calibrated_confidence": float(r.get("calibrated_confidence", 0.5))}

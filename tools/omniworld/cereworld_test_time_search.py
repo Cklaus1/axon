@@ -150,20 +150,30 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
                               framework_db=None, compact_dbs=None, vector_index_dirs=None,
                               reranker_model=None, web_search_fn=None, oracle_fn=None,
                               prm_fn=None, n_samples: int = 4, tau_escalate: float = 0.35,
-                              device: str = "cpu", force_best_of_n: bool = False) -> dict:
+                              device: str = "cpu", force_best_of_n: bool = False,
+                              use_metacog_prompt: bool | None = None) -> dict:
     assert_device_safe(device)
+    # Pure-code / pure-math oracles (or forced verifiable tasks) must NEVER be wrapped in
+    # the factual Q&A abstention template; default to bypassing metacog when an oracle
+    # is supplied or the caller forces best-of-N verification.
+    if use_metacog_prompt is None:
+        use_metacog_prompt = (oracle_fn is None and not force_best_of_n)
     trace: list[str] = []
-    try:
-        ctx = retrieve_metacog_context(question, primary_manifests=primary_manifests,
-                                       framework_db=framework_db, compact_dbs=compact_dbs,
-                                       vector_index_dirs=vector_index_dirs,
-                                       reranker_model=reranker_model, web_search_fn=web_search_fn,
-                                       device=device)
-        prompt, uncertainty = ctx.get("prompt") or question, ctx.get("uncertainty") or {}
-        trace.append("metacog_context_retrieved")
-    except Exception as exc:
+    if use_metacog_prompt:
+        try:
+            ctx = retrieve_metacog_context(question, primary_manifests=primary_manifests,
+                                           framework_db=framework_db, compact_dbs=compact_dbs,
+                                           vector_index_dirs=vector_index_dirs,
+                                           reranker_model=reranker_model, web_search_fn=web_search_fn,
+                                           device=device)
+            prompt, uncertainty = ctx.get("prompt") or question, ctx.get("uncertainty") or {}
+            trace.append("metacog_context_retrieved")
+        except Exception as exc:
+            prompt, uncertainty = question, {}
+            trace.append(f"metacog_context_fallback: {exc}")
+    else:
         prompt, uncertainty = question, {}
-        trace.append(f"metacog_context_fallback: {exc}")
+        trace.append("metacog_bypassed_pure_oracle_task")
     route = select_compute_route(question, uncertainty, tau_escalate=tau_escalate)
     if force_best_of_n:
         route = {"route": "best_of_n_verified", "n_samples": max(1, n_samples), "thinking_budget": 1024,
@@ -180,8 +190,22 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
         s["final_score"] = float(max(0.0, min(1.0, s["score"] + 0.1 * s["majority_fraction"])))
     best = max(scored, key=lambda s: s["final_score"]) if scored else {}
     best_idx = max(range(len(scored)), key=lambda i: scored[i]["final_score"]) if scored else -1
-    conf = float(best.get("final_score", 0.0))
+    # Hard oracle guarantee: if ANY candidate passes the execution/verification oracle,
+    # confidence is at least 0.75 and we never abstain/escalate.
+    oracle_passed = any(s.get("oracle_ok") is True for s in scored)
+    if oracle_passed and not use_metacog_prompt:
+        conf = max(0.75, float(best.get("final_score", 0.0)))
+        best = {**best, "final_score": conf}
+    else:
+        conf = float(best.get("final_score", 0.0))
     candidates = [{"text": t, **s} for t, s in zip(raw, scored)]
+    if not use_metacog_prompt and force_best_of_n:
+        # Monotone Pass@N >= Pass@1: always return the top-scoring candidate text.
+        winner_raw = raw[best_idx] if best_idx >= 0 else (best.get("extracted_answer") or (raw[0] if raw else ""))
+        return {"answer": winner_raw, "raw_answer": winner_raw, "extracted_answer": best.get("extracted_answer"),
+                "route": "best_of_n_verified", "n_samples": n,
+                "calibrated_confidence": conf, "candidates": candidates, "trace": trace,
+                "escalate": False, "wrong_acc": 0}
     if route["route"] == "abstain_or_escalate" and conf < tau_escalate:
         trace.append("abstain_escalate")
         return {"answer": None, "route": "abstain_or_escalate", "n_samples": n,

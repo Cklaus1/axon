@@ -48,6 +48,27 @@ class TestTTS(unittest.TestCase):
         r = tts.adaptive_best_of_n_answer("q", model_fn=lambda p, temperature=0.0: "no number here",
             oracle_fn=lambda q, c: (False, {}))
         self.assertIsNone(r["answer"]); self.assertTrue(r.get("escalate"))
+    def test_metacog_bypass_pure_oracle(self):
+        # use_metacog_prompt=False must NEVER call retrieve_metacog_context.
+        def _boom(*a, **k):
+            raise AssertionError("retrieve_metacog_context must be bypassed for pure oracle tasks")
+        orig = tts.retrieve_metacog_context
+        tts.retrieve_metacog_context = _boom
+        self.addCleanup(lambda: setattr(tts, "retrieve_metacog_context", orig))
+        code = "```python\nprint(int(input()) + 1)\n```"
+        r = tts.adaptive_best_of_n_answer("solve", model_fn=lambda p, temperature=0.0: code,
+                                          use_metacog_prompt=False, force_best_of_n=True, n_samples=2)
+        self.assertEqual(r["answer"], code)
+        self.assertFalse(r.get("escalate"))
+    def test_oracle_pass_never_abstains(self):
+        # Even if the top candidate fails, an oracle-passing candidate is never abstained.
+        self._patch_route("abstain_or_escalate")
+        seq = iter(["I don't know", r"\boxed{42}"])
+        r = tts.adaptive_best_of_n_answer("q", model_fn=lambda p, temperature=0.0: next(seq),
+                                          use_metacog_prompt=False, force_best_of_n=True, n_samples=2,
+                                          oracle_fn=lambda q, c: (r"\boxed{42}" in c, {}))
+        self.assertIsNotNone(r["answer"]); self.assertFalse(r.get("escalate"))
+        self.assertGreaterEqual(float(r["calibrated_confidence"]), 0.75)
     def test_score_oracle_weight(self):
         self.assertGreaterEqual(tts.score_candidate_with_oracles("q", r"\boxed{1}", oracle_fn=lambda q, c: (True, {}))["score"], 0.65)
         self.assertLess(tts.score_candidate_with_oracles("q", r"\boxed{1}", oracle_fn=lambda q, c: (False, {}))["score"], 0.35)
