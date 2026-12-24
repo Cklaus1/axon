@@ -50,6 +50,7 @@ import shutil
 import sqlite3
 import sys
 import tempfile
+import threading
 import time
 import zlib
 from datetime import datetime, timezone
@@ -85,8 +86,72 @@ ENGRAM_NUM_BUCKETS = 4096
 ENGRAM_MAX_IDS_PER_BUCKET = 32
 
 
+# ---------------------------------------------------------------------------
+# Thread-local read-only SQLite connection pool + cached Zstd decompressors
+# ---------------------------------------------------------------------------
+_RO_POOL: threading.local = threading.local()
+
+
+def _zstd_local_cache() -> dict[tuple[str, int, int], tuple[bytes | None, Any]]:
+    cache = getattr(_RO_POOL, "zstd", None)
+    if cache is None:
+        cache = {}
+        _RO_POOL.zstd = cache
+    return cache
+
+
+def _db_version_key(db_path: Path) -> tuple[str, int, int]:
+    st = Path(db_path).stat()
+    return (str(db_path), st.st_mtime_ns, st.st_size)
+
+
+def _get_pooled_ro_conn(db_path: Path) -> sqlite3.Connection:
+    """Return a cached read-only connection, reopening if the file changed."""
+    store = getattr(_RO_POOL, "conns", None)
+    if store is None:
+        store = {}
+        _RO_POOL.conns = store
+    key = str(db_path)
+    ver = _db_version_key(db_path)
+    prev = store.get(key)
+    if prev is not None and prev[0] == ver:
+        return prev[1]
+    old = store.pop(key, None)
+    if old is not None:
+        try:
+            old[1].close()
+        except Exception:
+            pass
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA mmap_size=4294967296")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-32768")
+    except Exception:
+        pass
+    store[key] = (ver, conn)
+    return conn
+
+
+def clear_ro_pool() -> None:
+    """Close and invalidate every pooled read-only connection (used before file removal)."""
+    store = getattr(_RO_POOL, "conns", None)
+    if store:
+        for _, conn in store.values():
+            try:
+                conn.close()
+            except Exception:
+                pass
+        store.clear()
+    zcache = getattr(_RO_POOL, "zstd", None)
+    if zcache:
+        zcache.clear()
+
+
 def _remove_sqlite_files(db_path: Path) -> None:
     """Ensure idempotent writes by removing any existing DB and WAL/SHM sidecars."""
+    clear_ro_pool()
     for p in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
         if p.exists():
             p.unlink()
@@ -580,6 +645,28 @@ def train_zstd_dictionary(samples: list[bytes], *, dict_size: int = 65536) -> by
     except Exception:
         return None
 
+def _get_dict_bytes_cached(conn: sqlite3.Connection, db_path: Path) -> bytes | None:
+    key = _db_version_key(db_path)
+    zcache = _zstd_local_cache()
+    cached = zcache.get(key)
+    if cached is not None:
+        return cached[0]
+    dict_bytes = _get_dict_bytes(conn)
+    zcache[key] = (dict_bytes, _make_zstd_decompressor(dict_bytes))
+    return dict_bytes
+
+
+def _get_decomp_pair_cached(db_path: Path, dict_bytes: bytes | None) -> Any:
+    key = _db_version_key(db_path)
+    zcache = _zstd_local_cache()
+    cached = zcache.get(key)
+    if cached is not None and cached[0] == dict_bytes:
+        return cached[1]
+    pair = _make_zstd_decompressor(dict_bytes)
+    zcache[key] = (dict_bytes, pair)
+    return pair
+
+
 def _get_dict_bytes(conn: sqlite3.Connection) -> bytes | None:
     try:
         r = conn.execute("SELECT value FROM zstd_meta WHERE key='zstd_dict'").fetchone()
@@ -759,28 +846,36 @@ def query_compact_tkg(
 ) -> list[dict[str, Any]]:
     if not allowed_tiers:
         return []
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
-    try:
-        stored_dict = _get_dict_bytes(conn)
-        decomp_pair = _make_zstd_decompressor(stored_dict)
-        ph = ",".join("?" * len(allowed_tiers))
-        params: list[Any] = [query, *allowed_tiers, int(limit)]
+    conn = _get_pooled_ro_conn(db_path)
+    stored_dict = _get_dict_bytes_cached(conn, db_path)
+    decomp_pair = _get_decomp_pair_cached(db_path, stored_dict)
+    ph = ",".join("?" * len(allowed_tiers))
+    lim = int(limit)
+    inner_limit = max(lim * 4, 24)
+    params: list[Any] = [query, int(inner_limit), *allowed_tiers, lim]
+    rows = conn.execute(
+        f"WITH top_fts AS (SELECT rowid, bm25(facts_fts) AS rank FROM facts_fts "
+        f"WHERE facts_fts MATCH ? ORDER BY rank LIMIT ?) "
+        f"SELECT f.* FROM top_fts JOIN facts f ON f.id = top_fts.rowid "
+        f"WHERE f.provenance_tier IN ({ph}) ORDER BY top_fts.rank LIMIT ?",
+        params,
+    ).fetchall()
+    if len(rows) < lim:
+        # Fallback if disallowed tiers occupied the top inner_limit BM25 ranks
         rows = conn.execute(
             f"SELECT f.* FROM facts_fts JOIN facts f ON f.id = facts_fts.rowid "
-            f"WHERE facts_fts MATCH ? AND f.provenance_tier IN ({ph}) ORDER BY bm25(facts_fts) LIMIT ?",
-            params,
+            f"WHERE facts_fts MATCH ? AND f.provenance_tier IN ({ph}) "
+            f"ORDER BY bm25(facts_fts) LIMIT ?",
+            [query, *allowed_tiers, lim],
         ).fetchall()
-        out: list[dict[str, Any]] = []
-        for r in rows:
-            d = dict(r)
-            d["body"] = read_compact_fact_body(
-                conn, bytes(r["body_zstd"] or b""), _dict_bytes=stored_dict, _decomp_pair=decomp_pair
-            )
-            out.append(d)
-        return out
-    finally:
-        conn.close()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        d = dict(r)
+        d["body"] = read_compact_fact_body(
+            conn, bytes(r["body_zstd"] or b""), _dict_bytes=stored_dict, _decomp_pair=decomp_pair
+        )
+        out.append(d)
+    return out
 
 # ---------------------------------------------------------------------------
 # Pass 2: Validation-Guided Representation Program Evolution (CereAutoIndex)

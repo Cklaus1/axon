@@ -1,4 +1,4 @@
-import hashlib, json, sqlite3, subprocess, sys, tempfile, unittest
+import hashlib, json, sqlite3, subprocess, sys, tempfile, unittest, zlib
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "omniworld"))
 import cere_tkg_optimizer_rsi as m
@@ -75,6 +75,43 @@ class TestConflictsCompaction(unittest.TestCase):
             # verify hf_dataset: prefix classifies as primary_source
             self.assertEqual(m.classify_provenance_tier("hf_dataset:wikipedia"), "primary_source")
             conn.close()
+    def test_pooled_ro_conn_cached_zstd_idempotent(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "q.db"
+            conn = sqlite3.connect(str(db))
+            conn.execute("CREATE TABLE facts(id INTEGER PRIMARY KEY, title TEXT, body_zstd BLOB, body_sha256 TEXT, provenance_tier TEXT)")
+            for i in range(50):
+                conn.execute("INSERT INTO facts(title,body_zstd,body_sha256,provenance_tier) VALUES(?,?,?,?)", (f"row {i}", b"\x01" + zlib.compress(f"body {i}".encode()), str(i), "primary_source"))
+            conn.execute("CREATE VIRTUAL TABLE facts_fts USING fts5(title,content='')")
+            conn.executescript("INSERT INTO facts_fts(rowid,title) SELECT id,title FROM facts;")
+            conn.commit()
+            conn.close()
+            r1 = m.query_compact_tkg(db, "row", limit=3)
+            r2 = m.query_compact_tkg(db, "row", limit=3)
+            self.assertEqual(len(r1), 3)
+            self.assertEqual([x["id"] for x in r1], [x["id"] for x in r2])
+            self.assertTrue(all(x["body"].startswith("body ") for x in r1))
+            m._remove_sqlite_files(db)
+
+    def test_query_compact_tkg_fts5_topk_cte_and_tier_fallback(self):
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "c.db"
+            conn = sqlite3.connect(str(db))
+            conn.execute("CREATE TABLE facts(id INTEGER PRIMARY KEY, title TEXT, body_zstd BLOB, body_sha256 TEXT, provenance_tier TEXT)")
+            for i in range(30):
+                conn.execute("INSERT INTO facts(title,body_zstd,body_sha256,provenance_tier) VALUES(?,?,?,?)", (f"alpha alpha alpha {i}", b"\x01" + zlib.compress(f"unv {i}".encode()), str(i), "teacher_unverified"))
+            for i in range(2):
+                conn.execute("INSERT INTO facts(title,body_zstd,body_sha256,provenance_tier) VALUES(?,?,?,?)", (f"alpha verified {i}", b"\x01" + zlib.compress(f"ver {i}".encode()), f"v{i}", "primary_source"))
+            conn.execute("CREATE VIRTUAL TABLE facts_fts USING fts5(title,content='')")
+            conn.executescript("INSERT INTO facts_fts(rowid,title) SELECT id,title FROM facts;")
+            conn.commit()
+            conn.close()
+            res = m.query_compact_tkg(db, "alpha", limit=2)
+            self.assertEqual(len(res), 2)
+            self.assertTrue(all(x["provenance_tier"] == "primary_source" for x in res))
+            self.assertTrue(all(x["body"].startswith("ver ") for x in res))
+            m._remove_sqlite_files(db)
+
     def test_self_test(self):
         r=subprocess.run([sys.executable,str(Path(__file__).resolve().parents[1]/"tools/omniworld/cere_tkg_optimizer_rsi.py"),"--self-test"],capture_output=True,text=True)
         self.assertEqual(r.returncode,0,r.stdout+r.stderr)

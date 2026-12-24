@@ -9,6 +9,7 @@ Reuses the exact lossless Zstd + FTS5 schema and helpers from
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import io
 import json
@@ -384,6 +385,9 @@ def build_sharded_primary_tkg(
     return manifest
 
 
+_SHARD_EXECUTOR = ThreadPoolExecutor(max_workers=8)
+
+
 def query_sharded_primary_tkg(
     manifest_path: Path,
     query: str,
@@ -392,13 +396,21 @@ def query_sharded_primary_tkg(
     allowed_tiers: tuple[str, ...] = ("primary_source", "sandbox_verified"),
 ) -> list[dict[str, Any]]:
     manifest = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    db_paths = [Path(s["path"]) for s in manifest.get("shards", []) if Path(s["path"]).exists()]
     hits: list[dict[str, Any]] = []
+    if not db_paths:
+        return hits
+    if len(db_paths) <= 1:
+        results = [query_compact_tkg(db_paths[0], query, limit=limit, allowed_tiers=allowed_tiers)]
+    else:
+        futs = [
+            _SHARD_EXECUTOR.submit(query_compact_tkg, p, query, limit=limit, allowed_tiers=allowed_tiers)
+            for p in db_paths
+        ]
+        results = [f.result() for f in futs]
     seen: set[tuple[str, str]] = set()
-    for shard in manifest.get("shards", []):
-        db = Path(shard["path"])
-        if not db.exists():
-            continue
-        for row in query_compact_tkg(db, query, limit=limit, allowed_tiers=allowed_tiers):
+    for rows, db in zip(results, db_paths):
+        for row in rows:
             key = (str(row.get("body_sha256") or ""), str(row.get("title") or ""))
             if key in seen:
                 continue
@@ -406,6 +418,77 @@ def query_sharded_primary_tkg(
             row["_shard"] = str(db)
             hits.append(row)
     return hits
+
+
+DOMAIN_ROUTING_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "med": (
+        "medical", "clinical", "patient", "diagnosis", "disease", "drug", "health",
+        "depress", "antidepressant", "ptsd", "trauma", "dsm", "placebo", "cbt",
+        "psychotherapy", "psych", "troponin", "anatomy", "pharma", "symptom",
+    ),
+    "legal": (
+        "legal", "law", "case", "court", "statute", "ruling", "litigation",
+        "contract", "offer", "acceptance", "consideration", "warranty", "breach",
+        "damages", "injunction", "precedent", "tort", "liability", "clause",
+    ),
+    "quant": (
+        "quant", "trading", "option", "options", "hft", "crypto", "backtest",
+        "portfolio", "alpha", "volatility", "black-scholes", "delta", "gamma",
+        "hedging", "staking", "proof-of-stake", "validator", "defi", "ethereum",
+        "bitcoin", "solana", "amm", "uniswap", "orderbook", "microstructure",
+    ),
+    "cyber": (
+        "cyber", "security", "malware", "exploit", "cve", "intrusion", "vulnerability",
+        "authentication", "authorization", "tls", "handshake", "owasp", "capec",
+        "kev", "epss", "sqli", "xss", "privilege", "encryption", "zero-day",
+    ),
+    "productivity": (
+        "powershell", "cmdlet", "css", "html", "aria", "wcag", "contrast", "accessibility",
+        "wireframe", "prototype", "slide", "deck", "scannable", "whitespace", "pptx",
+        "spreadsheet", "excel", "ui", "ux", "typography", "styleguide", "style",
+    ),
+    "business": (
+        "business", "grc", "compliance", "governance", "audit", "soc 2", "soc2",
+        "nist", "fedramp", "hipaa", "gdpr", "saas", "pricing", "tier", "unit economics",
+        "risk appetite", "risk tolerance", "board", "fhir", "m&a", "fundraising",
+    ),
+    "taste": (
+        "taste", "aesthetic", "art", "music", "creative", "pbr", "threejs", "gltf",
+        "shader", "lighting", "aces", "chord", "harmony", "sfx", "foley", "museum",
+    ),
+    "sys_docs": (
+        "linux", "posix", "manpage", "bash", "shell", "rust", "cargo", "syscall",
+        "kernel", "systemd", "socket", "cap theorem", "distributed", "database",
+    ),
+    "python_docs": ("python", "asyncio", "typing", "unittest", "cpython", "pep"),
+    "stackexchange": ("algorithm", "compiler", "database", "sql", "cap theorem", "distributed", "debug", "error"),
+    "cosmopedia": ("theorem", "calculus", "physics", "chemistry", "biology", "textbook", "equation"),
+    "wiki": ("history", "biography", "country", "geography", "relativity", "einstein"),
+}
+
+
+def route_primary_manifests(question: str, manifests: list[Path], top_k: int = 3) -> list[Path]:
+    """Route question to top_k domain manifests by question-keyword affinity only."""
+    if len(manifests) <= top_k:
+        return list(manifests)
+    q = (question or "").lower()
+    scores: list[tuple[int, Path]] = []
+    for m in manifests:
+        name = f"{m.parent.name}/{m.stem}".lower()
+        score = 0
+        for domain, kws in DOMAIN_ROUTING_KEYWORDS.items():
+            if domain not in name:
+                continue
+            for kw in kws:
+                if kw in q:
+                    score += 1
+        scores.append((score, m))
+    best = sorted(scores, key=lambda t: (-t[0], str(t[1])))
+    picked = [m for s, m in best[:top_k] if s > 0]
+    if not picked:
+        fallback = [m for m in manifests if "wiki_en" in str(m).lower()]
+        return fallback or [m for _, m in best[:top_k]]
+    return picked
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -10,6 +10,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+import sqlite3
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -115,6 +116,41 @@ class TestTkgPrimaryShardedBuilder(unittest.TestCase):
             hits = query_sharded_primary_tkg(tmp / "out" / "tkg_manifest.json", "unique")
             self.assertGreater(len(hits), 0)
             self.assertTrue(all("body" in h for h in hits))
+
+    def test_route_primary_manifests_domains(self):
+        from tkg_primary_sharded_builder import route_primary_manifests
+        mk = lambda d: Path("/d") / d / "manifest.json"
+        manifests = [mk(n) for n in ("med_textbooks", "legal_caselaw", "quant_crypto_hft", "cyber_primary_feeds", "wiki_en")]
+        med = route_primary_manifests("diagnosis of a disease", manifests, top_k=3)
+        self.assertTrue(any("med" in str(m) for m in med))
+        legal = route_primary_manifests("court ruling on a statute", manifests, top_k=3)
+        self.assertTrue(any("legal" in str(m) for m in legal))
+        quant = route_primary_manifests("backtest options alpha", manifests, top_k=3)
+        self.assertTrue(any("quant" in str(m) for m in quant))
+        cyber = route_primary_manifests("cve exploit malware", manifests, top_k=3)
+        self.assertTrue(any("cyber" in str(m) for m in cyber))
+        # Unrelated question must NOT score manifests via their own filename; must fall back to wiki_en
+        fallback = route_primary_manifests("obscure xyzzy nonmatching question", manifests, top_k=3)
+        self.assertEqual(len(fallback), 1)
+        self.assertIn("wiki_en", str(fallback[0]))
+        # <= top_k keeps all
+        self.assertEqual(len(route_primary_manifests("q", manifests[:2], top_k=3)), 2)
+
+    def test_pooled_ro_conn_and_zstd_cache_invalidation(self):
+        from cere_tkg_optimizer_rsi import _get_pooled_ro_conn, clear_ro_pool
+        with tempfile.TemporaryDirectory() as td:
+            db = Path(td) / "t.db"
+            c = sqlite3.connect(str(db))
+            c.execute("CREATE TABLE k(x)"); c.execute("INSERT INTO k VALUES (1)"); c.commit(); c.close()
+            conn1 = _get_pooled_ro_conn(db)
+            self.assertEqual(conn1.execute("SELECT x FROM k").fetchone()[0], 1)
+            conn2 = _get_pooled_ro_conn(db)
+            self.assertIs(conn1, conn2)  # cached on unchanged file
+            c = sqlite3.connect(str(db))
+            c.execute("INSERT INTO k VALUES (2)"); c.commit(); c.close()
+            conn3 = _get_pooled_ro_conn(db)  # invalidated & reopened
+            self.assertEqual(conn3.execute("SELECT COUNT(*) FROM k").fetchone()[0], 2)
+            clear_ro_pool()
 
     def test_cli_self_test(self):
         from tools.omniworld.tkg_primary_sharded_builder import main

@@ -1,14 +1,17 @@
 """Layer-3 meta-cognition orchestrator: L2 framework -> L1 primary -> web fallback -> contradiction audit."""
 from __future__ import annotations
 import argparse, json, os, re, sys, time, urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
+
+_METACOG_EXECUTOR = ThreadPoolExecutor(max_workers=4)
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path: sys.path.insert(0, str(_HERE))
 from cere_tkg_optimizer_rsi import (assert_device_safe, row_is_sealed, detect_fact_conflict,
     query_compact_tkg, normalize_title, SafetyGuardError)
-from tkg_primary_sharded_builder import query_sharded_primary_tkg
+from tkg_primary_sharded_builder import query_sharded_primary_tkg, route_primary_manifests
 from tkg_lane2_escalation_distiller import probe_and_cache_uncertain_entity
 
 ALLOWED_TIERS = ("primary_source", "sandbox_verified")
@@ -131,6 +134,8 @@ def retrieve_metacog_context(
     _assert_safe_text(question)
     for p in (framework_db, cache_db, *(compact_dbs or []), *(primary_manifests or [])):
         _assert_safe_path(p)
+    _routed = route_primary_manifests(question, primary_manifests, top_k=3) if primary_manifests else []
+    _active_manifests = _routed if _routed else (primary_manifests or [])
     t0 = time.perf_counter()
     timings: dict[str, float] = {}
     fts_q = _fts_query_from_question(question, max_terms=4)
@@ -152,12 +157,30 @@ def retrieve_metacog_context(
     # Step 2: Layer 1 Primary Shards + Compact TKGs lookup (provenance-filtered)
     ts = time.perf_counter()
     l1_hits: list[dict] = []
-    if fts_q:
-        for m in (primary_manifests or []):
+    def _query_manifests_parallel(q_str: str) -> list[dict]:
+        if not _active_manifests:
+            return []
+        if len(_active_manifests) == 1:
             try:
-                l1_hits.extend(query_sharded_primary_tkg(Path(m), fts_q, limit=max(2, max_l1), allowed_tiers=ALLOWED_TIERS))
+                return query_sharded_primary_tkg(Path(_active_manifests[0]), q_str, limit=max(2, max_l1), allowed_tiers=ALLOWED_TIERS)
+            except Exception:
+                return []
+        futs = [
+            _METACOG_EXECUTOR.submit(
+                query_sharded_primary_tkg, Path(m), q_str, limit=max(2, max_l1), allowed_tiers=ALLOWED_TIERS
+            )
+            for m in _active_manifests
+        ]
+        res: list[dict] = []
+        for f in futs:
+            try:
+                res.extend(f.result())
             except Exception:
                 pass
+        return res
+
+    if fts_q:
+        l1_hits.extend(_query_manifests_parallel(fts_q))
         for db in (compact_dbs or []):
             if Path(db).exists():
                 try:
@@ -166,11 +189,7 @@ def retrieve_metacog_context(
                     pass
         if not l1_hits:
             fts_q = _fts_query_fallback(question, max_terms=4)
-            for m in (primary_manifests or []):
-                try:
-                    l1_hits.extend(query_sharded_primary_tkg(Path(m), fts_q, limit=max(2, max_l1), allowed_tiers=ALLOWED_TIERS))
-                except Exception:
-                    pass
+            l1_hits.extend(_query_manifests_parallel(fts_q))
             for db in (compact_dbs or []):
                 if Path(db).exists():
                     try:
