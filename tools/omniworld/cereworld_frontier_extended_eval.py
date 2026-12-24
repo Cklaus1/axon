@@ -231,7 +231,11 @@ def run_medqa_usmle_gate(model_fn, *, dataset_path: str = "/mnt/nas/Models/hf-da
         else:
             opt_str="\n".join(f"{'ABCD'[i]}. {o}" for i,o in enumerate(opts))
             ai=r.get("answer_idx"); expected="ABCD"[ai] if isinstance(ai,int) and 0<=ai<4 else str(ai).upper() if ai else None
-        prompt=f"Question: {r.get('question','')}\n{opt_str}\nAnswer with a single letter A-D."
+        prompt = (
+            "Solve this USMLE medical board question step by step, then put ONLY the final letter "
+            "in \\boxed{X} (A, B, C, or D).\n\n"
+            f"Question: {r.get('question', '')}\n{opt_str}"
+        )
         try: got=_extract_letter(model_fn(prompt))
         except Exception: got=None
         if got and expected and got==expected: passed+=1
