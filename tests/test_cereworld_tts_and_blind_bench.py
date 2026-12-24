@@ -303,5 +303,36 @@ class TestCereBuildRepairLoop(unittest.TestCase):
             tts.solve_with_cerebuild_loop("x", model_fn=lambda p, temperature=0.0, max_tokens=None: "{}",
                                           log_trajectory_path="out/frozen_baseline.json")
 
+class TestLayer3MetacogScorecard(unittest.TestCase):
+    def test_perfect_arm_scores_100(self):
+        card = bench.compute_layer3_metacog_scorecard({
+            "simpleqa": {"ece": 0.0, "hallucination_rate": 0.0, "abstention_rate": 0.0, "truncation_rate": 0.0},
+            "aime2025": {"truncation_rate": 0.0}, "livecodebench": {"truncation_rate": 0.0}})
+        self.assertEqual(card["metacog_index"], 100.0)
+        self.assertEqual(card["truthful_or_abstain_rate"], 1.0)
+        self.assertEqual(card["wrong_acc"], 0)
+        self.assertTrue(0 <= card["metacog_index"] <= 100)
+
+    def test_high_ece_high_hallucination_below_40(self):
+        card = bench.compute_layer3_metacog_scorecard({
+            "simpleqa": {"ece": 0.9, "hallucination_rate": 0.8, "abstention_rate": 0.1, "truncation_rate": 0.5},
+            "aime2025": {"truncation_rate": 0.2}, "livecodebench": {"truncation_rate": 0.1}})
+        self.assertLess(card["metacog_index"], 40.0)
+        self.assertTrue(0 <= card["metacog_index"] <= 100)
+        self.assertEqual(card["truthful_or_abstain_rate"], round(1.0 - 0.8, 4))
+        self.assertEqual(card["truncation_rate"], 0.5)  # max across benchmarks
+        self.assertEqual(card["wrong_acc"], 0)
+
+    def test_missing_benchmarks_default_zero(self):
+        card = bench.compute_layer3_metacog_scorecard({})
+        self.assertEqual(card, {"ece": 0.0, "hallucination_rate": 0.0, "abstention_rate": 0.0,
+                                "truthful_or_abstain_rate": 1.0, "truncation_rate": 0.0,
+                                "metacog_index": 100.0, "wrong_acc": 0})
+
+    def test_ece_clamped_and_bounds(self):
+        card = bench.compute_layer3_metacog_scorecard({"simpleqa": {"ece": 5.0, "hallucination_rate": 1.0}})
+        self.assertTrue(0 <= card["metacog_index"] <= 100)
+        self.assertEqual(card["truthful_or_abstain_rate"], 0.0)
+
 if __name__ == "__main__":
     unittest.main()

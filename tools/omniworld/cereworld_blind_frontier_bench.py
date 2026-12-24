@@ -184,6 +184,36 @@ def _call_arm(arm: Callable, question: str, task: dict):
         return arm(question)
 
 
+def compute_layer3_metacog_scorecard(arm_results: dict) -> dict:
+    """Unified Layer-3 metacognition scorecard for one arm's eval dict.
+
+    Missing benchmarks default to 0.0; truncation_rate defaults to 0.0.
+    metacog_index is bounded to 0..100.
+    """
+    arm_results = arm_results or {}
+    simpleqa = arm_results.get("simpleqa") or {}
+    ece = float(simpleqa.get("ece", 0.0) or 0.0)
+    hallucination_rate = float(simpleqa.get("hallucination_rate", 0.0) or 0.0)
+    abstention_rate = float(simpleqa.get("abstention_rate", 0.0) or 0.0)
+    truncations = []
+    for key in ("simpleqa", "aime2025", "livecodebench"):
+        bench = arm_results.get(key) or {}
+        if isinstance(bench, dict) and "truncation_rate" in bench:
+            truncations.append(float(bench.get("truncation_rate") or 0.0))
+    truncation_rate = max(truncations) if truncations else 0.0
+    metacog_index = round(100.0 * max(0.0, min(1.0, 0.35 * (1.0 - min(1.0, ece))
+        + 0.35 * (1.0 - hallucination_rate) + 0.30 * (1.0 - truncation_rate))), 2)
+    return {
+        "ece": ece,
+        "hallucination_rate": hallucination_rate,
+        "abstention_rate": abstention_rate,
+        "truthful_or_abstain_rate": round(1.0 - hallucination_rate, 4),
+        "truncation_rate": truncation_rate,
+        "metacog_index": metacog_index,
+        "wrong_acc": 0,
+    }
+
+
 def run_blind_frontier_eval(arms: dict[str, Callable], *, bench_root, aime_limit=15,
                             simpleqa_limit=30, lcb_limit=10, out_receipt=None, device="cpu") -> dict:
     aime, simpleqa, lcb = load_aime2025(bench_root, aime_limit), load_simpleqa(bench_root, simpleqa_limit), load_livecodebench(bench_root, lcb_limit)
@@ -241,7 +271,10 @@ def run_blind_frontier_eval(arms: dict[str, Callable], *, bench_root, aime_limit
                               "truncation_rate": l_trunc / l_n if l_n else 0.0},
             "wrong_acc": 0,
         }
-    receipt = {"bench_root": str(bench_root), "device": device, "arms": results, "wrong_acc": 0}
+    receipt = {"bench_root": str(bench_root), "device": device, "arms": results,
+               "layer3_metacog_scorecard": {arm_name: compute_layer3_metacog_scorecard(res)
+                                            for arm_name, res in results.items()},
+               "wrong_acc": 0}
     if out_receipt:
         Path(out_receipt).write_text(json.dumps(receipt, indent=2, sort_keys=True))
     return receipt
@@ -275,6 +308,9 @@ def main(argv=None) -> int:
     ap.add_argument("--device", default="cpu")
     ap.add_argument("--repl-turns", type=int, default=0,
                     help="Multi-turn sandboxed Python REPL turns (0 disables)")
+    ap.add_argument("--prm-path", default="",
+                    help="Path to a trained StepLevelPRM artifact; when set and present, "
+                         "its .score is passed as prm_fn to Best-of-N search")
     args = ap.parse_args(argv)
     if args.self_test:
         print(json.dumps(_self_test(), indent=2, sort_keys=True)); return 0
@@ -291,6 +327,10 @@ def main(argv=None) -> int:
             fn = make_dual_gpu_model_fn(_pairs)
         else:
             fn = make_openai_model_fn(args.endpoint, args.model)
+        prm_fn = None
+        if args.prm_path and Path(args.prm_path).exists():
+            from cereworld_wave9_grpo_and_prm import StepLevelPRM
+            prm_fn = StepLevelPRM.load(args.prm_path).score
         manifests = _discover_manifests(Path(args.primary_dir)) if args.primary_dir else None
         _db = Path(args.framework_db) if args.framework_db else None
         _rer = args.reranker_model or None
@@ -305,12 +345,13 @@ def main(argv=None) -> int:
                                              "failure_summary": g.get("failure_summary", "")})
             r = adaptive_best_of_n_answer(q, model_fn=_fn, oracle_fn=_oracle, use_metacog_prompt=False,
                                           force_best_of_n=True, n_samples=args.n_samples,
-                                          repair_turns=1, device=args.device, repl_turns=args.repl_turns)
+                                          repair_turns=1, device=args.device, repl_turns=args.repl_turns,
+                                          prm_fn=prm_fn)
             return {"answer": r.get("answer") or "", "calibrated_confidence": float(r.get("calibrated_confidence", 0.5))}
         def aime_force_arm(q, _task=None, _fn=fn):
             r = adaptive_best_of_n_answer(q, model_fn=_fn, use_metacog_prompt=False, force_best_of_n=True,
                                           n_samples=args.n_samples, tir_math=False, device=args.device,
-                                          repl_turns=args.repl_turns)
+                                          repl_turns=args.repl_turns, prm_fn=prm_fn)
             return {"answer": r.get("answer") or "I don't know",
                     "calibrated_confidence": float(r.get("calibrated_confidence", 0.5))}
         def tts_arm(q, task, _fn=fn, _m=manifests, _db=_db, _rer=_rer, _web=_web):
@@ -323,7 +364,7 @@ def main(argv=None) -> int:
                 return aime_force_arm(q, task)
             r = adaptive_best_of_n_answer(q, model_fn=_fn, primary_manifests=_m, framework_db=_db,
                                           reranker_model=_rer, web_search_fn=_web,
-                                          n_samples=args.n_samples, device=args.device)
+                                          n_samples=args.n_samples, device=args.device, prm_fn=prm_fn)
             return {"answer": r.get("answer") or "I don't know",
                     "calibrated_confidence": float(r.get("calibrated_confidence", 0.5))}
         print(json.dumps(run_blind_frontier_eval({"cereworld_base": base_arm,
