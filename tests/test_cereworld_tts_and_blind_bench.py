@@ -108,6 +108,36 @@ class TestTTS(unittest.TestCase):
         r = tts.adaptive_best_of_n_answer("compute", model_fn=fn, use_metacog_prompt=False,
                                           force_best_of_n=True, n_samples=2, oracle_fn=oracle, repair_turns=1)
         assert r["answer"] is not None
+    def test_multiturn_repl_loop(self):
+        # 2-turn loop: turn 1 emits python without boxed answer, stdout is fed back, turn 2 boxes it.
+        seq = iter(["```python\nprint(6 * 7)\n```", r"\boxed{42}"])
+        def fn(prompt, temperature=0.0, max_tokens=None):
+            return next(seq)
+        r = tts.solve_with_multiturn_repl("what is 6*7?", model_fn=fn, max_turns=4)
+        assert r["turns_used"] == 2 and r["verified"] is True and r["wrong_acc"] == 0
+        assert r["extracted_answer"] == "42"
+        assert r["exec_trace"][0]["ok"] is True and r["exec_trace"][0]["stdout"].strip() == "42"
+    def test_multiturn_repl_failed_exec_not_verified(self):
+        # A \boxed{} after a failing python execution must NOT count as verified.
+        seq = iter(["```python\nraise ValueError('x')\n```", r"\boxed{1}"])
+        def fn(prompt, temperature=0.0, max_tokens=None):
+            return next(seq)
+        r = tts.solve_with_multiturn_repl("calc", model_fn=fn, max_turns=2)
+        assert r["verified"] is False
+    def test_multiturn_repl_oracle_upgrade(self):
+        # adaptive_best_of_n_answer with repl_turns monotonically upgrades a failing candidate.
+        self._patch_route("best_of_n_verified")
+        replies = [r"\boxed{1}", r"\boxed{1}",
+                   "```python\nprint(6 * 7)\n```", r"The answer is \boxed{42}", r"\boxed{42}"]
+        seq = iter(replies)
+        def fn(prompt, temperature=0.0, max_tokens=None):
+            return next(seq)
+        def oracle(q, cand):
+            return (r"\boxed{42}" in cand, {"failure_summary": "bad" if r"\boxed{42}" not in cand else ""})
+        r = tts.adaptive_best_of_n_answer("q", model_fn=fn, use_metacog_prompt=False,
+                                          force_best_of_n=True, n_samples=2, oracle_fn=oracle, repl_turns=3)
+        assert r["answer"] is not None and "multiturn_repl_applied" in (r.get("trace") or [])
+        assert r["extracted_answer"] == "42"
     def test_run_python_tir_scratchpad(self):
         out = tts.run_python_tir_scratchpad("```python\nprint(2 + 3)\n```")
         assert out["ran"] is True and out["ok"] is True and out["stdout"].strip() == "5"

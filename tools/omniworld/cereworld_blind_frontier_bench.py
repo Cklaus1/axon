@@ -273,6 +273,8 @@ def main(argv=None) -> int:
     ap.add_argument("--lcb-limit", type=int, default=10); ap.add_argument("--out-receipt", default="")
     ap.add_argument("--enable-web", action="store_true")
     ap.add_argument("--device", default="cpu")
+    ap.add_argument("--repl-turns", type=int, default=0,
+                    help="Multi-turn sandboxed Python REPL turns (0 disables)")
     args = ap.parse_args(argv)
     if args.self_test:
         print(json.dumps(_self_test(), indent=2, sort_keys=True)); return 0
@@ -303,11 +305,12 @@ def main(argv=None) -> int:
                                              "failure_summary": g.get("failure_summary", "")})
             r = adaptive_best_of_n_answer(q, model_fn=_fn, oracle_fn=_oracle, use_metacog_prompt=False,
                                           force_best_of_n=True, n_samples=args.n_samples,
-                                          repair_turns=1, device=args.device)
+                                          repair_turns=1, device=args.device, repl_turns=args.repl_turns)
             return {"answer": r.get("answer") or "", "calibrated_confidence": float(r.get("calibrated_confidence", 0.5))}
         def aime_force_arm(q, _task=None, _fn=fn):
             r = adaptive_best_of_n_answer(q, model_fn=_fn, use_metacog_prompt=False, force_best_of_n=True,
-                                          n_samples=args.n_samples, tir_math=True, device=args.device)
+                                          n_samples=args.n_samples, tir_math=True, device=args.device,
+                                          repl_turns=args.repl_turns)
             return {"answer": r.get("answer") or "I don't know",
                     "calibrated_confidence": float(r.get("calibrated_confidence", 0.5))}
         def tts_arm(q, task, _fn=fn, _m=manifests, _db=_db, _rer=_rer, _web=_web):

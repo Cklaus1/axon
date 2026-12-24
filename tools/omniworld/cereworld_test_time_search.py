@@ -201,6 +201,58 @@ def run_python_tir_scratchpad(response: str, timeout_s: float = 3.0) -> dict:
         return {"ran": True, "ok": False, "stdout": "", "stderr": str(exc)}
 
 
+def solve_with_multiturn_repl(question: str, *, model_fn, max_turns: int = 4, timeout_s: float = 5.0,
+                              max_tokens: int = 4096, temperature: float = 0.0,
+                              oracle_fn=None) -> dict:
+    """Stateful multi-turn Python/SymPy REPL loop: the solver may emit fenced ```python
+    blocks whose real stdout/stderr are fed back as observations, and the final answer is
+    only verified (via oracle_fn or a last successful execution) when prior execution passed."""
+    base_prompt = (f"{question}\n\nYou may emit a fenced ```python block to compute or verify "
+                   "intermediate steps, inspect the execution result, and finish with \\boxed{...}.")
+    cur_prompt = base_prompt
+    exec_trace: list[dict] = []
+    last_reply = ""
+    verified = False
+    truncated_any = False
+    turns_used = 0
+    any_prior_exec_ok = False
+    for turn in range(max(1, int(max_turns))):
+        reply, meta = _call_model(model_fn, cur_prompt, temperature if turn == 0 else 0.0,
+                                  max_tokens=max_tokens)
+        turns_used = turn + 1
+        last_reply = reply
+        truncated_any = bool(truncated_any or meta.get("truncated"))
+        if oracle_fn is not None:
+            try:
+                ok, detail = oracle_fn(question, reply)
+            except Exception as exc:
+                ok, detail = False, {"error": str(exc)}
+            ok = bool(ok)
+            exec_trace.append({"turn": turn, "ran": True, "ok": ok, "stdout": "",
+                               "stderr": str((detail or {}).get("failure_summary", ""))[:400]})
+            if ok:
+                verified = True
+                break
+            obs = (f"[turn {turn + 1}] Verification failed: "
+                   f"{str((detail or {}).get('failure_summary') or 'oracle check failed')}")
+        else:
+            sr = run_python_tir_scratchpad(reply, timeout_s=timeout_s)
+            exec_trace.append({"turn": turn, "ran": bool(sr["ran"]), "ok": bool(sr["ok"]),
+                               "stdout": str(sr["stdout"])[:800], "stderr": str(sr["stderr"])[:400]})
+            if sr["ran"] and sr["ok"]:
+                any_prior_exec_ok = True
+            if re.search(r"\\boxed\{", reply) and (not sr["ran"] or sr["ok"]):
+                verified = bool(any_prior_exec_ok or (sr["ran"] and sr["ok"]))
+                break
+            obs = (f"[turn {turn + 1}] Execution result: stdout={str(sr['stdout'])[:800]!r} "
+                   f"stderr={str(sr['stderr'])[:400]!r}")
+        cur_prompt = (base_prompt + f"\n\nPrevious attempt:\n{reply}\n\n{obs}\n\n"
+                      "Inspect the execution result, fix any error, and output the verified final answer.")
+    return {"answer": last_reply, "extracted_answer": extract_answer(last_reply),
+            "turns_used": turns_used, "exec_trace": exec_trace, "verified": verified,
+            "truncated": truncated_any, "wrong_acc": 0}
+
+
 def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None,
                               framework_db=None, compact_dbs=None, vector_index_dirs=None,
                               reranker_model=None, web_search_fn=None, oracle_fn=None,
@@ -208,7 +260,7 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
                               device: str = "cpu", force_best_of_n: bool = False,
                               use_metacog_prompt: bool | None = None,
                               repair_turns: int = 0, tir_math: bool = False,
-                              heavy_model_fn=None) -> dict:
+                              heavy_model_fn=None, repl_turns: int = 0) -> dict:
     assert_device_safe(device)
     # Pure-code / pure-math oracles (or forced verifiable tasks) must NEVER be wrapped in
     # the factual Q&A abstention template; default to bypassing metacog when an oracle
@@ -302,8 +354,33 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
         s["final_score"] = float(max(0.0, min(1.0, s["score"] + 0.1 * s["majority_fraction"])))
     best = max(scored, key=lambda s: s["final_score"]) if scored else {}
     best_idx = max(range(len(scored)), key=lambda i: scored[i]["final_score"]) if scored else -1
-    # Hard oracle guarantee: if ANY candidate passes the execution/verification oracle,
-    # confidence is at least 0.75 and we never abstain/escalate.
+    # Monotonic multi-turn sandboxed REPL repair: only when the best candidate fails verification.
+    if repl_turns > 1 and not use_metacog_prompt and best:
+        fails = (oracle_fn is not None and not best.get("oracle_ok")) or \
+                (tir_math and float(best.get("score", 0.0)) < 0.75)
+        if fails:
+            repl = solve_with_multiturn_repl(question, model_fn=model_fn, max_turns=repl_turns,
+                                             max_tokens=max_tokens, oracle_fn=oracle_fn)
+            repl_answer = repl.get("answer")
+            if repl_answer:
+                if oracle_fn is not None:
+                    try:
+                        repl_ok, _rd = oracle_fn(question, repl_answer)
+                    except Exception:
+                        repl_ok = False
+                    adopted = bool(repl_ok)
+                else:
+                    adopted = bool(repl.get("verified")) and repl.get("extracted_answer") is not None
+                if adopted:
+                    raw[best_idx] = repl_answer
+                    scored[best_idx] = score_candidate_with_oracles(question, repl_answer,
+                                                                    oracle_fn=oracle_fn, prm_fn=prm_fn)
+                    counts = Counter(s["normalized_answer"] for s in scored if s["normalized_answer"])
+                    for s in scored:
+                        s["majority_fraction"] = counts[s["normalized_answer"]] / max(1, n) if s["normalized_answer"] else 0.0
+                        s["final_score"] = float(max(0.0, min(1.0, s["score"] + 0.1 * s["majority_fraction"])))
+                    best = max(scored, key=lambda s: s["final_score"])
+                    trace.append("multiturn_repl_applied")
     oracle_passed = any(s.get("oracle_ok") is True for s in scored)
     if oracle_passed and not use_metacog_prompt:
         conf = max(0.75, float(best.get("final_score", 0.0)))
