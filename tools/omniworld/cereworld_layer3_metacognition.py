@@ -336,9 +336,9 @@ def make_default_web_search_fn():
     return _fn
 
 def make_openai_model_fn(endpoint, model, api_key_env="", timeout_s=90):
-    def _fn(prompt: str) -> str:
+    def _fn(prompt: str, temperature: float = 0.0) -> str:
         key = os.environ.get(api_key_env) if api_key_env else os.environ.get("OPENAI_API_KEY", "")
-        payload = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0}).encode()
+        payload = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": temperature}).encode()
         req = urllib.request.Request(endpoint, data=payload, headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {key}"} if key else {})})
         with urllib.request.urlopen(req, timeout=timeout_s) as resp: data = json.loads(resp.read())
         return data["choices"][0]["message"]["content"]

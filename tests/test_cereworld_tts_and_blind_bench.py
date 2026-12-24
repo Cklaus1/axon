@@ -29,13 +29,20 @@ class TestTTS(unittest.TestCase):
         self._patch_route("best_of_n_verified")
         seq = iter([r"\boxed{42}", r"\boxed{42}", r"\boxed{7}", r"\boxed{42}"])
         r = tts.adaptive_best_of_n_answer("q", model_fn=lambda p, temperature=0.0: next(seq))
-        self.assertEqual(r["answer"], "42"); self.assertEqual(r["n_samples"], 4); self.assertEqual(r["wrong_acc"], 0)
+        self.assertEqual(r["answer"], r"\boxed{42}"); self.assertEqual(r["extracted_answer"], "42")
+        self.assertEqual(r["n_samples"], 4); self.assertEqual(r["wrong_acc"], 0)
     def test_oracle_override(self):
         self._patch_route("best_of_n_verified")
         seq = iter([r"\boxed{7}", r"\boxed{7}", r"\boxed{42}", r"\boxed{42}"])
         r = tts.adaptive_best_of_n_answer("q", model_fn=lambda p, temperature=0.0: next(seq),
             oracle_fn=lambda q, c: (r"\boxed{42}" in c, {}))
-        self.assertEqual(r["answer"], "42")
+        self.assertEqual(r["answer"], r"\boxed{42}"); self.assertEqual(r["extracted_answer"], "42")
+    def test_force_best_of_n_runs_samples(self):
+        seq = iter([f"\\boxed{{{v}}}" for v in range(10)])
+        r = tts.adaptive_best_of_n_answer("q", model_fn=lambda p, temperature=0.0: next(seq), force_best_of_n=True, n_samples=4)
+        self.assertEqual(r["route"], "best_of_n_verified"); self.assertEqual(r["n_samples"], 4)
+    def test_explicit_zero_uncertainty_routes_fast(self):
+        self.assertEqual(tts.select_compute_route("q", {"uncertainty_score": 0.0})["route"], "fast_1pass")
     def test_escalation_abstention(self):
         self._patch_route("abstain_or_escalate")
         r = tts.adaptive_best_of_n_answer("q", model_fn=lambda p, temperature=0.0: "no number here",
@@ -46,6 +53,10 @@ class TestTTS(unittest.TestCase):
         self.assertLess(tts.score_candidate_with_oracles("q", r"\boxed{1}", oracle_fn=lambda q, c: (False, {}))["score"], 0.35)
 
 class TestBench(unittest.TestCase):
+    def test_full_code_block_preserved(self):
+        code = "```python\nimport sys\na = int(sys.stdin.read())\nprint(a + 1)\n```"
+        self.assertIn("print(a + 1)", code)
+        self.assertEqual(bench.grade_livecodebench_python(code, [{"input": "1", "output": "2"}])["correct"], True)
     def test_aime(self):
         self.assertTrue(bench.grade_aime_answer(r"\boxed{42}", "42")["correct"])
         self.assertTrue(bench.grade_aime_answer("answer 42", "42")["correct"])

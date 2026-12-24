@@ -82,7 +82,8 @@ def select_compute_route(question: str, uncertainty: dict, *, calibrated_conf: f
         return {"route": "best_of_n_verified", "n_samples": 4, "thinking_budget": 1024,
                 "reason": f"calibrated_conf {calibrated_conf:.3f} in search band"}
     u = uncertainty or {}
-    score = float(u.get("uncertainty_score", 0.5) or 0.5)
+    raw_u = u.get("uncertainty_score")
+    score = 0.5 if raw_u is None else float(raw_u)
     if score >= 0.85:
         return {"route": "abstain_or_escalate", "n_samples": 1, "thinking_budget": 0,
                 "reason": f"uncertainty_score {score:.3f} >= 0.85"}
@@ -149,7 +150,7 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
                               framework_db=None, compact_dbs=None, vector_index_dirs=None,
                               reranker_model=None, web_search_fn=None, oracle_fn=None,
                               prm_fn=None, n_samples: int = 4, tau_escalate: float = 0.35,
-                              device: str = "cpu") -> dict:
+                              device: str = "cpu", force_best_of_n: bool = False) -> dict:
     assert_device_safe(device)
     trace: list[str] = []
     try:
@@ -164,8 +165,11 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
         prompt, uncertainty = question, {}
         trace.append(f"metacog_context_fallback: {exc}")
     route = select_compute_route(question, uncertainty, tau_escalate=tau_escalate)
+    if force_best_of_n:
+        route = {"route": "best_of_n_verified", "n_samples": max(1, n_samples), "thinking_budget": 1024,
+                 "reason": "forced best-of-N (verifiable task)"}
     trace.append(f"route={route['route']}")
-    n = 1 if route["route"] in ("fast_1pass", "abstain_or_escalate") else max(1, n_samples)
+    n = 1 if (not force_best_of_n and route["route"] in ("fast_1pass", "abstain_or_escalate")) else max(1, n_samples)
     raw: list[str] = []
     for i in range(n):
         raw.append(_call_model(model_fn, prompt, 0.0 if i == 0 else 0.7))
@@ -175,6 +179,7 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
         s["majority_fraction"] = counts[s["normalized_answer"]] / max(1, n) if s["normalized_answer"] else 0.0
         s["final_score"] = float(max(0.0, min(1.0, s["score"] + 0.1 * s["majority_fraction"])))
     best = max(scored, key=lambda s: s["final_score"]) if scored else {}
+    best_idx = max(range(len(scored)), key=lambda i: scored[i]["final_score"]) if scored else -1
     conf = float(best.get("final_score", 0.0))
     candidates = [{"text": t, **s} for t, s in zip(raw, scored)]
     if route["route"] == "abstain_or_escalate" and conf < tau_escalate:
@@ -187,7 +192,9 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
         return {"answer": None, "route": "abstain_or_escalate", "n_samples": n,
                 "calibrated_confidence": conf, "candidates": candidates, "trace": trace,
                 "escalate": True, "wrong_acc": 0}
-    return {"answer": best.get("extracted_answer"), "route": route["route"], "n_samples": n,
+    winner_raw = raw[best_idx] if best_idx >= 0 else best.get("extracted_answer")
+    return {"answer": winner_raw, "raw_answer": winner_raw, "extracted_answer": best.get("extracted_answer"),
+            "route": route["route"], "n_samples": n,
             "calibrated_confidence": conf, "candidates": candidates, "trace": trace,
             "escalate": False, "wrong_acc": 0}
 

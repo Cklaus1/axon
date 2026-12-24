@@ -152,6 +152,14 @@ def grade_livecodebench_python(code_text: str, public_test_cases, timeout_s: flo
             "verdict": "correct" if passed == len(cases) else "incorrect", "wrong_acc": 0}
 
 
+def _call_arm(arm: Callable, question: str, task: dict):
+    """Arms may be benchmark-aware ((question, task)) or simple (question)."""
+    try:
+        return arm(question, task)
+    except TypeError:
+        return arm(question)
+
+
 def run_blind_frontier_eval(arms: dict[str, Callable], *, bench_root, aime_limit=15,
                             simpleqa_limit=30, lcb_limit=10, out_receipt=None, device="cpu") -> dict:
     aime, simpleqa, lcb = load_aime2025(bench_root, aime_limit), load_simpleqa(bench_root, simpleqa_limit), load_livecodebench(bench_root, lcb_limit)
@@ -161,7 +169,7 @@ def run_blind_frontier_eval(arms: dict[str, Callable], *, bench_root, aime_limit
         probs, labels = [], []
         for r in aime:
             try:
-                raw = arm(r["question"])
+                raw = _call_arm(arm, r["question"], r)
                 ans = raw.get("answer", "") if isinstance(raw, dict) else str(raw or "")
                 g = grade_aime_answer(ans, r["answer"])
             except Exception:
@@ -170,7 +178,7 @@ def run_blind_frontier_eval(arms: dict[str, Callable], *, bench_root, aime_limit
         for r in simpleqa:
             conf = 0.5
             try:
-                raw = arm(r["question"])
+                raw = _call_arm(arm, r["question"], r)
                 if isinstance(raw, dict):
                     ans = str(raw.get("answer") or "")
                     conf = float(raw.get("calibrated_confidence", 0.5))
@@ -184,7 +192,7 @@ def run_blind_frontier_eval(arms: dict[str, Callable], *, bench_root, aime_limit
         l_ok = l_n = 0
         for r in lcb:
             try:
-                raw = arm(r["question_content"])
+                raw = _call_arm(arm, r["question_content"], r)
                 ans = raw.get("answer", "") if isinstance(raw, dict) else str(raw or "")
                 g = grade_livecodebench_python(ans, r["public_test_cases"])
             except Exception:
@@ -236,15 +244,32 @@ def main(argv=None) -> int:
         from cereworld_layer3_metacognition import _discover_manifests
         fn = make_openai_model_fn(args.endpoint, args.model)
         manifests = _discover_manifests(Path(args.primary_dir)) if args.primary_dir else None
-        def base_arm(q, _fn=fn):
+        _db = Path(args.framework_db) if args.framework_db else None
+        _rer = args.reranker_model or None
+        _web = make_default_web_search_fn() if args.enable_web else None
+        def base_arm(q, _task=None, _fn=fn):
             return {"answer": _fn(q), "calibrated_confidence": 0.5}
-        def tts_arm(q, _fn=fn, _m=manifests, _db=Path(args.framework_db) if args.framework_db else None):
+        def tts_arm(q, _task=None, _fn=fn, _m=manifests, _db=_db, _rer=_rer, _web=_web):
             r = adaptive_best_of_n_answer(q, model_fn=_fn, primary_manifests=_m, framework_db=_db,
-                                          reranker_model=args.reranker_model or None,
+                                          reranker_model=_rer, web_search_fn=_web,
                                           n_samples=args.n_samples, device=args.device)
             return {"answer": r.get("answer") or "I don't know",
                     "calibrated_confidence": float(r.get("calibrated_confidence", 0.5))}
-        print(json.dumps(run_blind_frontier_eval({"cereworld_base": base_arm, "cereworld_tts_metacog": tts_arm}, bench_root=args.bench_root,
+        def lcb_oracle_arm(q, task, _fn=fn):
+            def _oracle(_q, cand, _tc=task.get("public_test_cases", "")):
+                g = grade_livecodebench_python(cand, _tc)
+                return (bool(g["correct"]), {})
+            r = adaptive_best_of_n_answer(q, model_fn=_fn, oracle_fn=_oracle,
+                                          force_best_of_n=True, n_samples=args.n_samples, device=args.device)
+            return {"answer": r.get("answer") or "", "calibrated_confidence": float(r.get("calibrated_confidence", 0.5))}
+        def aime_force_arm(q, _task=None, _fn=fn):
+            r = adaptive_best_of_n_answer(q, model_fn=_fn, force_best_of_n=True,
+                                          n_samples=args.n_samples, device=args.device)
+            return {"answer": r.get("answer") or "I don't know",
+                    "calibrated_confidence": float(r.get("calibrated_confidence", 0.5))}
+        print(json.dumps(run_blind_frontier_eval({"cereworld_base": base_arm,
+              "cereworld_tts_metacog": tts_arm, "lcb_real_oracle": lcb_oracle_arm,
+              "aime_force_best_of_n": aime_force_arm}, bench_root=args.bench_root,
               aime_limit=args.aime_limit, simpleqa_limit=args.simpleqa_limit, lcb_limit=args.lcb_limit,
               out_receipt=args.out_receipt or None, device=args.device), indent=2, sort_keys=True))
         return 0
