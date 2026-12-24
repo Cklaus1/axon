@@ -52,3 +52,11 @@ def test_safe_write_sibling_bypass():
     import tempfile
     with tempfile.TemporaryDirectory() as td:
         assert not _safe_write_file(Path(td), "../" + Path(td).name + "_evil/x.txt", "x")
+
+def test_gate2_accepts_comma_budget():
+    r = run_long_context_multihop_gate(lambda p: "The budget is $500,000 total.")
+    assert r["passed"] >= 1 and r["wrong_acc"] == 0.0
+
+def test_gate3_exact_json_tool_call():
+    r = run_tool_use_bfcl_gate(lambda p: '{"tool": "calc", "args": {"a": 1, "b": 5}}')
+    assert r["total"] == 4 and r["wrong_acc"] == 0.0

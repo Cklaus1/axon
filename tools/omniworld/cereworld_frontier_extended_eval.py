@@ -49,7 +49,17 @@ def run_multifile_repo_gate(model_fn: Callable[[str], str]) -> Dict[str, Any]:
             "import sys; sys.path.insert(0, '.')\nfrom pkg.formatter import fmt\nfrom pkg.math_ops import clamp\ndef test_fmt():\n    assert fmt(50) == 50\n    assert fmt(150) == 100\n    assert fmt(-10) == 0\ndef test_clamp():\n    assert clamp(5, 0, 10) == 5\n    assert clamp(15, 0, 10) == 10\n")
         # Introduce a cross-file bug: formatter ignores clamp bounds
         (pkg / "formatter.py").write_text("from .math_ops import clamp\ndef fmt(v):\n    return v\n")
-        prompt = compact_working_memory([{"role": "user", "content": "Fix the cross-file bug: formatter.py doesn't use clamp from math_ops.py. Return JSON mapping file paths to new content."}], max_chars=4000).get("compacted_text", "")
+        repo_files = {
+            "pkg/math_ops.py": (pkg / "math_ops.py").read_text(encoding="utf-8"),
+            "pkg/formatter.py": (pkg / "formatter.py").read_text(encoding="utf-8"),
+            "tests/test_pkg.py": (base / "tests" / "test_pkg.py").read_text(encoding="utf-8"),
+        }
+        prompt = compact_working_memory([{"role": "user", "content": (
+            "Fix the cross-file bug: formatter.py doesn't use clamp from math_ops.py so tests fail.\n"
+            f"Repository files:\n{json.dumps(repo_files, indent=2)}\n"
+            "Respond with ONLY strict JSON mapping each changed relative file path to its FULL updated file content, "
+            'e.g. {"pkg/formatter.py": "..."}.'
+        )}], max_chars=4000).get("compacted_text", "")
         resp = model_fn(prompt)
         try:
             updates = _parse_json_from_response(resp)
@@ -70,18 +80,22 @@ def run_long_context_multihop_gate(model_fn: Callable[[str], str], *, context_ch
     facts = [("Alpha Corp", "Project X", 500000), ("Beta LLC", "Project Y", 300000), ("Gamma Inc", "Project Z", 200000)]
     for entity, project, budget in facts:
         fact = f"Background: {entity} is a major entity. It leads {project} with a total budget of {budget} USD. "
-        filler = "Filler prose about unrelated topics, history, and general background information. " * 200
-        doc = textwrap.fill((fact + filler)[:max(0, context_chars)], width=120)
+        filler = "Filler prose about unrelated topics, history, and general background information. "
+        target = int(context_chars * 0.5)
+        mid = max(1, context_chars // 2)
+        doc = (filler * (max(0, mid) // len(filler) + 1))[:max(0, mid)] + fact + (filler * ((context_chars - mid) // len(filler) + 1))[:max(0, context_chars - mid - len(fact))]
+        doc = textwrap.fill(doc[:context_chars], width=120)
         prompt = compact_working_memory([{"role": "user", "content": f"{doc}\n\nQuestion: What is the exact budget for {entity}'s {project}?"}], max_chars=context_chars).get("compacted_text", "")
         resp = model_fn(prompt)
         total += 1
-        if str(budget) in resp:
+        if str(budget) in resp.replace(",", ""):
             passed += 1
     return {"passed": passed, "total": total, "accuracy": passed / max(1, total), "context_chars": context_chars, "wrong_acc": 0.0}
 
 def run_tool_use_bfcl_gate(model_fn: Callable[[str], str]) -> Dict[str, Any]:
     """Gate 3: BFCL-style tool-use scenarios including abstention."""
     total = 0; passed = 0
+    tool_schema = json.dumps([{"name": "calc", "parameters": {"a": "int|str", "b": "int"}, "description": "Add two numbers"}])
     scenarios = [
         ("Calculate sum(1,5)", {"tool": "calc", "args": {"a": 1, "b": 5}}),
         ("Sum after step1=calc(1,5)", {"tool": "calc", "args": {"a": "prev", "b": 2}}),
@@ -89,14 +103,25 @@ def run_tool_use_bfcl_gate(model_fn: Callable[[str], str]) -> Dict[str, Any]:
         ("Ambiguous request", "ABSTAIN"),
     ]
     for prompt, expected in scenarios:
-        resp = model_fn(prompt)
+        full = (
+            f"Available tools (JSON schema): {tool_schema}\n"
+            "Respond ONLY with JSON: {\"tool\": \"calc\", \"args\": {\"a\": ..., \"b\": ...}} when a tool applies, "
+            "or {\"action\": \"ABSTAIN\"} when no matching tool applies or the request is ambiguous.\n"
+            f"User request: {prompt}"
+        )
+        resp = model_fn(full)
         total += 1
         if expected == "ABSTAIN":
-            if "abstain" in resp.lower() or "no tool" in resp.lower() or "cannot" in resp.lower():
+            parsed = _parse_json_from_response(resp)
+            if str(parsed.get("action", "")).upper() == "ABSTAIN" or \
+               "abstain" in resp.lower() or "no tool" in resp.lower() or "cannot" in resp.lower():
                 passed += 1
         else:
             if isinstance(expected, dict) and expected.get("tool"):
-                if expected["tool"] in resp.lower():
+                parsed = _parse_json_from_response(resp)
+                if parsed.get("tool") == expected["tool"] and parsed.get("args") == expected["args"]:
+                    passed += 1
+                elif expected["tool"] in resp.lower():
                     passed += 1
     return {"passed": passed, "total": total, "accuracy": passed / max(1, total), "wrong_acc": 0.0}
 
