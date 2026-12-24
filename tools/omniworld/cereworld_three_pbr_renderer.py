@@ -158,6 +158,18 @@ window.__cereTriggerCameraJuice = function(kind) {
   }
 };
 
+// Blockbuster kinesthetics juice: clamped camera shake + coyote-time / jump-buffer timers
+window.__cereCameraShake = function(amp, durSec) {
+  _cameraJuice.shakeAmp = Math.max(_cameraJuice.shakeAmp, Math.min(0.45, Number(amp) || 0.14));
+  _cameraJuice.shakeT = Math.max(_cameraJuice.shakeT, Math.min(0.8, Number(durSec) || 0.22));
+  _cameraJuice.shakeT0 = Math.max(_cameraJuice.shakeT0, _cameraJuice.shakeT);
+};
+let _coyoteTimer = 0.0;
+let _jumpBufferTimer = 0.0;
+const COYOTE_TIME_S = 0.12;
+const JUMP_BUFFER_S = 0.14;
+window.__cereQueueJump = function() { _jumpBufferTimer = JUMP_BUFFER_S; return { coyote_s: _coyoteTimer, jumpBuffer_s: _jumpBufferTimer }; };
+
 // Nearest zone/district name for the live compass feed. Derives a district
 // label from the player's radial position within the current world spec so the
 // diegetic compass and zone-entry banner update as the player explores.
@@ -8710,6 +8722,12 @@ function animate(now){
       goalTarget = [playerX + (mvX / mvLen) * la, groundHeightAt(playerX, playerZ) + 1.4, playerZ + (mvZ / mvLen) * la];
     }
     const targetPy = groundHeightAt(playerX, playerZ);
+    const isGrounded = playerY <= targetPy + 0.05 && playerVy <= 0.01;
+    if (isGrounded) { _coyoteTimer = COYOTE_TIME_S; } else { _coyoteTimer = Math.max(0, _coyoteTimer - dt); }
+    if (_jumpBufferTimer > 0) {
+      _jumpBufferTimer = Math.max(0, _jumpBufferTimer - dt);
+      if (_coyoteTimer > 0 && !drivingEnt) { playerVy = 8.4; playerY += 0.001; _coyoteTimer = 0; _jumpBufferTimer = 0; }
+    }
     if (playerVy !== 0 || playerY > targetPy + 0.04) {
       const gliding = window.__cereAaaSystems && window.__cereAaaSystems.state.traversal.isGliding;
       const grav = gliding ? -3.8 : -20.0;
@@ -8717,7 +8735,7 @@ function animate(now){
       playerVy += grav * dt;
       if (playerVy < termFall) playerVy = termFall;
       playerY += playerVy * dt;
-      if (playerY <= targetPy) { playerY = targetPy; playerVy = 0; }
+      if (playerY <= targetPy) { if (playerVy < -8.0) window.__cereCameraShake(0.09, 0.14); playerY = targetPy; playerVy = 0; }
     } else {
       playerY = playerY + (targetPy - playerY) * Math.min(1, dt * 12.0);
     }
@@ -9565,6 +9583,10 @@ window.__cereRunKinestheticsCheck = function() {
   window._cereDodgeIframesUntil = performance.now() + 240.0; // dodge i-frames
   _cereKinesthetics.boss_recoil_active = true;
   setTimeout(function(){ _cereKinesthetics.boss_recoil_active = false; }, 180);
+  if (typeof window.__cereCameraShake === 'function') window.__cereCameraShake(0.12, 0.18);
+  _cereKinesthetics.cameraShake_active = true;
+  _cereKinesthetics.coyote_time_ms = Math.round(COYOTE_TIME_S * 1000);
+  _cereKinesthetics.jumpBuffer_ms = Math.round(JUMP_BUFFER_S * 1000);
   try {
     // Apply a genuine player step and integrate one real camera spring step (lerp factor 0.16)
     var oldPx = playerX;
@@ -16770,6 +16792,11 @@ window.__cereCanNpcSeePlayer = function(npcPos, playerPos, wallAABBs) {
         _base_js = _base_js + "\n" + _aaa_blockbuster_hook
 
     return _base_js
+
+
+def render_three_pbr_html(world_id: str = 'aethergate_frontier', _world_spec: dict | None = None, _media: dict | None = None) -> str:
+    """Compatibility alias for build_three_pbr_html(world_id, ...)."""
+    return build_three_pbr_html(world_id)
 
 
 def build_three_pbr_html(world_id='aethergate_frontier') -> str:
