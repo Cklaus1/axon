@@ -358,6 +358,10 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
     if repl_turns > 1 and not use_metacog_prompt and best:
         fails = (oracle_fn is not None and not best.get("oracle_ok")) or \
                 (tir_math and float(best.get("score", 0.0)) < 0.75)
+        if oracle_fn is None and not fails:
+            # Clean-prompt fallback: trigger REPL when candidates disagree or no valid answer.
+            uniq = {s.get("normalized_answer") for s in scored if s.get("normalized_answer")}
+            fails = (len(uniq) > 1) or (not best.get("normalized_answer"))
         if fails:
             repl = solve_with_multiturn_repl(question, model_fn=model_fn, max_turns=repl_turns,
                                              max_tokens=max_tokens, oracle_fn=oracle_fn)

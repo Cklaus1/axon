@@ -309,7 +309,7 @@ def main(argv=None) -> int:
             return {"answer": r.get("answer") or "", "calibrated_confidence": float(r.get("calibrated_confidence", 0.5))}
         def aime_force_arm(q, _task=None, _fn=fn):
             r = adaptive_best_of_n_answer(q, model_fn=_fn, use_metacog_prompt=False, force_best_of_n=True,
-                                          n_samples=args.n_samples, tir_math=True, device=args.device,
+                                          n_samples=args.n_samples, tir_math=False, device=args.device,
                                           repl_turns=args.repl_turns)
             return {"answer": r.get("answer") or "I don't know",
                     "calibrated_confidence": float(r.get("calibrated_confidence", 0.5))}

@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools" / "omniworld"))
 
 from cereworld_layer3_metacognition import (
+    _best_evidence_window,
     _discover_manifests,
     answer_with_metacognition,
     assess_epistemic_uncertainty,
@@ -56,7 +57,7 @@ class TestCereWorldLayer3Metacognition(unittest.TestCase):
         self.assertTrue(assess_epistemic_uncertainty("latest 2026 news?", [], [])["needs_web_search"])
         self.assertFalse(
             assess_epistemic_uncertainty(
-                "Stable fact?", [{"title": "X", "body": "y"}], [{"title": "F", "body": "z"}]
+                "Stable fact?", [{"title": "X", "body": "stable fact documented"}], [{"title": "F", "body": "z"}]
             )["needs_web_search"]
         )
 
@@ -183,6 +184,24 @@ class TestTwoHopAgenticRetrieval(unittest.TestCase):
             self.assertIn("hop2_ms", r2["timings_ms"])
             # direct helper check
             self.assertIn("Helios Reactor", extract_bridge_entities(q, r1["l1_hits"]))
+
+
+class TestEvidenceWindowAndOffTopicFallback(unittest.TestCase):
+    def test_best_evidence_window_extracts_year_matched_slice(self) -> None:
+        body = ("unrelated list item " * 140)
+        assert len(body) >= 2500
+        big = body + "year 2010 census figure " + "y" * 2000
+        win = _best_evidence_window("census 2010", big, max_chars=1200)
+        self.assertIn("2010", win)
+        self.assertLessEqual(len(win), 1500)
+        short = "short body"
+        self.assertEqual(_best_evidence_window("q", short), short)
+
+    def test_off_topic_l1_hits_force_web_fallback(self) -> None:
+        q = "what is the population of Qarkistan in 2010"
+        off_topic = [{"title": "Unrelated topic", "body": "cats and dogs and unrelated facts about gardening"}]
+        u = assess_epistemic_uncertainty(q, off_topic, [{"title": "F", "body": "z"}])
+        self.assertTrue(u["needs_web_search"])
 
 
 if __name__ == "__main__":

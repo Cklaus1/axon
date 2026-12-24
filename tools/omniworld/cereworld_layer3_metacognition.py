@@ -39,6 +39,37 @@ def extract_search_queries(question: str, max_terms: int = 4) -> list[str]:
     # FTS5-safe: double-quote each term, escape embedded quotes
     return [f'"{t.replace(chr(34), chr(39))}"' for t in kept]
 
+def _best_evidence_window(question: str, body: str, *, max_chars: int = 1200) -> str:
+    """Pick the most relevant max_chars window of a long document body.
+
+    Prefers a window centered on the first match of the most distinctive query token
+    (4-digit years/numbers first, then longest matching token); falls back to the head of
+    the body. Short bodies (<= max_chars) are returned unchanged.
+    """
+    body = str(body or "")
+    if len(body) <= max_chars:
+        return body
+    q_tokens = re.findall(r"\b\d{4}\b|[A-Za-z0-9]{4,}", str(question or "").lower())
+    q_tokens = [t for t in q_tokens if t not in STOPWORDS]
+    low = body.lower()
+    best_tok, best_off = None, -1
+    year_tokens = [t for t in q_tokens if re.fullmatch(r"\d{4}", t) and t in low]
+    word_tokens = [t for t in q_tokens if t in low]
+    if year_tokens:
+        best_tok = max(year_tokens, key=lambda t: (len(t), t))
+    elif word_tokens:
+        best_tok = max(word_tokens, key=len)
+    if best_tok is not None:
+        best_off = low.find(best_tok)
+    if best_off < 0:
+        best_off = 0
+    if best_off > 400:
+        start = max(0, best_off - (max_chars - 200) // 2)
+        end = min(len(body), start + max_chars)
+        start = max(0, end - max_chars)
+        return body[:200] + "..." + body[start:end]
+    return body[:max_chars]
+
 def assess_epistemic_uncertainty(question: str, l1_hits: list[dict], l2_hits: list[dict]) -> dict:
     _assert_safe_text(question)
     reasons: list[str] = []; score = 0.0
@@ -50,6 +81,16 @@ def assess_epistemic_uncertainty(question: str, l1_hits: list[dict], l2_hits: li
     if l1_hits and len(l1_hits) < 2: reasons.append("thin L1 evidence (<2 hits)"); score += 0.1
     score = max(0.0, min(1.0, score))
     needs = (len(l1_hits) == 0) or any(m in ql for m in TEMPORAL_MARKERS) or score >= 0.45
+    if l1_hits and not needs:
+        # Off-topic local hits must never suppress web fallback: if fewer than 50% of the
+        # rare query terms appear in the retrieved evidence, force a web search.
+        rare = [t for t in re.findall(r"\b\d{4}\b|[a-z]{5,}", ql) if t not in STOPWORDS]
+        if rare:
+            corpus = " ".join(f"{h.get('title', '')} {h.get('body', '')}".lower() for h in l1_hits if isinstance(h, dict))
+            covered = sum(1 for t in rare if t in corpus)
+            if covered / len(rare) < 0.50:
+                needs = True
+                reasons.append("off-topic L1 evidence (rare-term coverage < 0.50)")
     if needs and "needs_web_search" not in reasons: reasons.append("needs_web_search triggered")
     return {"uncertainty_score": round(score, 4), "needs_web_search": bool(needs), "reasons": reasons}
 
@@ -86,7 +127,11 @@ def detect_retrieved_contradictions(evidence: list[dict]) -> list[dict]:
 
 def build_metacog_prompt(question, l2_hits, l1_hits, web_hits, contradictions, uncertainty) -> str:
     def fmt(hits, label):
-        return "\n".join(f"- [{label}] {h.get('title','')} ({h.get('source','')}/{h.get('provenance_tier','')}): {str(h.get('body',''))[:600]}" for h in hits) or "(none)"
+        lines = []
+        for h in hits:
+            snippet = _best_evidence_window(question, str(h.get('body', '')), max_chars=1200)
+            lines.append(f"- [{label}] {h.get('title','')} ({h.get('source','')}/{h.get('provenance_tier','')}): {snippet}")
+        return "\n".join(lines) or "(none)"
     contra = "\n".join(f"- {c.get('summary','')}" for c in contradictions) or "(none detected)"
     unc = uncertainty or {}
     ungrounded = (not l1_hits) and (not l2_hits) and (not web_hits)
@@ -555,7 +600,7 @@ def _self_test() -> dict:
     assert extract_search_queries("What is the latest 2026 contract law update?")  # quoted, stopwords filtered
     u = assess_epistemic_uncertainty("What happened in 2026?", [], [])
     assert u["needs_web_search"] is True and u["uncertainty_score"] >= 0.45
-    assert assess_epistemic_uncertainty("Stable fact?", [{"title": "X", "body": "y"}], [{"title": "F", "body": "z"}])["needs_web_search"] is False
+    assert assess_epistemic_uncertainty("Stable fact?", [{"title": "X", "body": "stable fact documented"}], [{"title": "F", "body": "z"}])["needs_web_search"] is False
     ctx = retrieve_metacog_context("What is the latest 2026 update?", web_search_fn=lambda q: [{"title": "T", "body": "b", "source": "web", "verified": False}])
     assert ctx["wrong_acc"] == 0 and ctx["web_hits"]
     return {"ok": True, "wrong_acc": 0}
