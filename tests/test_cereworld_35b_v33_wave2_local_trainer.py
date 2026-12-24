@@ -149,6 +149,68 @@ class TestCereworldV33Wave2LocalTrainer(unittest.TestCase):
     def test_self_test_passes(self) -> None:
         self.assertEqual(trainer.run_self_test(), 0)
 
+    def test_load_init_lora_into_model(self) -> None:
+        import tempfile
+
+        class FakeTensor:
+            def __init__(self, shape: tuple[int, ...], data: list[float] | None = None) -> None:
+                self.shape = shape
+                self.data = data or [0.0] * _prod(shape)
+
+            def copy_(self, other: "FakeTensor") -> "FakeTensor":
+                self.data = list(other.data)
+                return self
+
+        def _prod(shape: tuple[int, ...]) -> int:
+            n = 1
+            for s in shape:
+                n *= s
+            return n
+
+        class FakeLora:
+            def __init__(self, shape: tuple[int, ...]) -> None:
+                self.lora_A = FakeTensor(shape)
+                self.lora_B = FakeTensor(shape)
+
+        class FakeModel:
+            pass
+
+        class FakeAlm:
+            def lora_modules(self, model: object) -> list[tuple[int, str, FakeLora]]:
+                return [(0, "self_attn.q_proj", FakeLora((2, 2))), (1, "mlp.gate_proj", FakeLora((2, 2)))]
+
+        with tempfile.TemporaryDirectory() as td:
+            good_path = Path(td) / "adapter.safetensors"
+            good: dict[str, FakeTensor] = {}
+            for layer_idx, mod_path, _ in [(0, "self_attn.q_proj", None), (1, "mlp.gate_proj", None)]:
+                prefix = f"base_model.model.model.language_model.layers.{layer_idx}.{mod_path}"
+                good[f"{prefix}.lora_A.weight"] = FakeTensor((2, 2))
+                good[f"{prefix}.lora_B.weight"] = FakeTensor((2, 2))
+            good_path.write_bytes(b"x")
+            model = FakeModel()
+            alm = FakeAlm()
+            loaded = trainer.load_init_lora_into_model(model, alm, good_path, loader_fn=lambda _p: good)
+            self.assertEqual(loaded, 4)
+            for layer_idx, mod_path, lora in alm.lora_modules(model):
+                prefix = f"base_model.model.model.language_model.layers.{layer_idx}.{mod_path}"
+                self.assertEqual(lora.lora_A.data, good[f"{prefix}.lora_A.weight"].data)
+                self.assertEqual(lora.lora_B.data, good[f"{prefix}.lora_B.weight"].data)
+
+            missing_path = Path(td) / "missing.safetensors"
+            missing_path.write_bytes(b"x")
+            bad_missing = {k: v for k, v in good.items() if k != "base_model.model.model.language_model.layers.0.self_attn.q_proj.lora_A.weight"}
+            with self.assertRaises(KeyError):
+                trainer.load_init_lora_into_model(model, alm, missing_path, loader_fn=lambda _p: bad_missing)
+
+            mismatch = dict(good)
+            mismatch["base_model.model.model.language_model.layers.1.mlp.gate_proj.lora_B.weight"] = FakeTensor((3, 3))
+            with self.assertRaises(ValueError):
+                trainer.load_init_lora_into_model(model, alm, missing_path, loader_fn=lambda _p: mismatch)
+
+            absent = Path(td) / "does_not_exist.safetensors"
+            with self.assertRaises(FileNotFoundError):
+                trainer.load_init_lora_into_model(model, alm, absent, loader_fn=lambda _p: good)
+
 
 if __name__ == "__main__":
     unittest.main()

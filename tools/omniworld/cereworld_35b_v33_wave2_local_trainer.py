@@ -321,6 +321,51 @@ def compute_token_denom(blocks: Sequence[dict[str, Any]]) -> float:
     return float(max(1, total))
 
 
+def load_init_lora_into_model(
+    model: Any,
+    alm_mod: Any,
+    init_lora_path: Path,
+    loader_fn: Any = None,
+) -> int:
+    """Warm-start LoRA A/B weights from an existing adapter checkpoint.
+
+    Accepts either an adapter directory (reading `adapter_model.safetensors`
+    inside it) or a direct `.safetensors` file path; raises `FileNotFoundError`
+    if the checkpoint is missing. Copies matching `lora_A` / `lora_B` tensors
+    into `model` under `torch.no_grad()` and returns the number loaded.
+    """
+    import torch  # noqa: PLC0415
+
+    p = Path(init_lora_path)
+    st = (p / "adapter_model.safetensors") if p.is_dir() else p
+    if not st.is_file():
+        raise FileNotFoundError(f"init LoRA checkpoint not found: {st}")
+    if loader_fn is None:
+        from safetensors.torch import load_file as _load_file  # noqa: PLC0415
+
+        loader_fn = _load_file
+    tensors = dict(loader_fn(str(st)))
+    loaded = 0
+    expected = 0
+    with torch.no_grad():
+        for layer_idx, mod_path, lora_mod in alm_mod.lora_modules(model):
+            prefix = f"base_model.model.model.language_model.layers.{layer_idx}.{mod_path}"
+            for nm, attr in (("lora_A.weight", "lora_A"), ("lora_B.weight", "lora_B")):
+                key = f"{prefix}.{nm}"
+                if key not in tensors:
+                    raise KeyError(f"missing LoRA tensor in init checkpoint: {key}")
+                src = tensors[key]
+                dst = getattr(lora_mod, attr)
+                if tuple(src.shape) != tuple(dst.shape):
+                    raise ValueError(f"shape mismatch for {key}: {tuple(src.shape)} vs {tuple(dst.shape)}")
+                dst.copy_(src)
+                loaded += 1
+            expected += 2
+    if loaded <= 0 or loaded != expected:
+        raise RuntimeError(f"warm-start copied {loaded} tensors, expected {expected}")
+    return loaded
+
+
 def run_training(args: argparse.Namespace) -> dict[str, Any]:
     t_total = time.perf_counter()
     dev_str = validate_gpu0_device_str(args.device)
@@ -384,6 +429,12 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
     t_cache = time.perf_counter()
     base_cache = precompute_base_hidden_cache(model, packed_train, device)
     base_cache_s = round(time.perf_counter() - t_cache, 2)
+    init_loaded = 0
+    if str(getattr(args, "init_lora", "") or ""):
+        import agent_lora_model as alm  # noqa: PLC0415
+
+        init_loaded = load_init_lora_into_model(model, alm, Path(str(args.init_lora)))
+        print(f"[Wave2-Local] Warm-started {init_loaded} LoRA tensors from {args.init_lora}", flush=True)
     val_before = evaluate_val_loss(model, val_enc, device) if val_enc else 0.0
     print(f"[Wave2-Local] Base cache ready in {base_cache_s}s | val_loss_before={val_before:.4f}", flush=True)
 
@@ -494,6 +545,8 @@ def run_training(args: argparse.Namespace) -> dict[str, Any]:
             "val_loss_before": round(val_before, 4),
             "val_loss_after": round(val_after, 4),
             "val_loss_delta": round(val_after - val_before, 4),
+            "init_lora": str(getattr(args, "init_lora", "") or ""),
+            "init_lora_tensors_loaded": int(init_loaded),
             "train_wall_s": train_wall_s,
             "peak_vram_mib": peak_vram_mib,
         },
@@ -598,6 +651,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--l2-anchor", type=float, default=1.5e-3)
     ap.add_argument("--seed", type=int, default=20261223)
     ap.add_argument("--no-flex", action="store_true")
+    ap.add_argument("--init-lora", default="")
     return ap
 
 
