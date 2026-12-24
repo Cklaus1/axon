@@ -247,7 +247,9 @@ def run_financebench_gate(model_fn, *, dataset_path: str = "/mnt/nas/Models/hf-d
     except Exception: return {"passed":0,"total":0,"accuracy":0.0,"skipped":True,"wrong_acc":0}
     passed=0
     for r in rows:
-        prompt=f"Evidence: {str(r.get('evidence_text',''))[:3000]}\nQuestion: {r.get('question','')}\nAnswer:"
+        evidence = "".join(str(e.get("evidence_text", "")) for e in r.get("evidence", []) if isinstance(e, dict)) or r.get("evidence_text", "")
+        evidence = evidence[:3500]
+        prompt=f"Evidence: {evidence}\nQuestion: {r.get('question','')}\nAnswer:"
         try: resp=model_fn(prompt)
         except Exception: continue
         ans=str(r.get("answer",""))

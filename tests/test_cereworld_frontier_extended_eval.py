@@ -88,6 +88,19 @@ def test_financebench_gate_tmp():
         assert r["total"]==2 and r["passed"]==2
     assert run_financebench_gate(lambda p:"1", dataset_path="/nonexistent.jsonl")["skipped"] is True
 
+def test_financebench_gate_nested_evidence():
+    with tempfile.TemporaryDirectory() as td:
+        p=os.path.join(td,"f.jsonl")
+        rows=[{"question":"Revenue?","evidence":[{"evidence_text":"SEC filing revenue $1577.00"},{"evidence_text":" (nested)"}],"answer":"$1577.00"}]
+        open(p,"w").write("\n".join(json.dumps(r) for r in rows))
+        seen=[]
+        def mock(prompt):
+            seen.append(prompt)
+            return "$1,577" if "Revenue" in prompt else "?"
+        r=run_financebench_gate(mock, dataset_path=p, limit=10)
+        assert r["total"]==1 and r["passed"]==1
+        assert "SEC filing revenue $1577.00" in seen[0] and "(nested)" in seen[0]
+
 def test_cerebuild_3d_gate_mock():
     from cerebuild_compiler import default_world_ir
     def mock(prompt):

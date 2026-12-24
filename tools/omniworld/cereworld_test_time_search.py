@@ -494,7 +494,7 @@ def solve_with_cerebuild_loop(instruction: str, *, model_fn, base_ir: dict | Non
                 cand_ir = best_ir
                 validation = validate_world_ir_and_assets(cand_ir)
                 geom_ok = bool(validation.get("ok", validation.get("passed", False)))
-                defects = list(validation.get("defects") or validation.get("errors") or validation.get("reject_reasons") or [])
+                defects = list(validation.get("reject_reasons") or validation.get("defects") or validation.get("errors") or [])
                 if geom_ok and critique_fn is not None:
                     crit = critique_fn(cand_ir) or {}
                     taste_score = float(crit.get("score", 0.0)); issues = list(crit.get("issues") or [])
@@ -510,7 +510,10 @@ def solve_with_cerebuild_loop(instruction: str, *, model_fn, base_ir: dict | Non
                 prompt = (f"Instruction: {instruction}\nRepair the CereBuild World IR. "
                           f"Defects: {json.dumps(defects, default=str)}\n"
                           f"Critique issues: {json.dumps(issues, default=str)}\n"
-                          f"Current IR: {json.dumps(cand_ir, default=str)}\n"
+                          f"Current IR: {json.dumps(cand_ir, default=str)[:2500]}\n"
+                          f"Required fields: schema, world_id, world_bounds_m: {{\"x\": [-80, 80], \"z\": [-80, 80]}}, "
+                          f"constraints.clear_corridors: [{{\"id\": \"main_axis\", \"width_m\": 8.0}}], "
+                          f"qa.enforce_outward_normals: true\n"
                           f"Return corrected World IR as a JSON object.")
                 continue
         reply, _ = _call_model(model_fn, prompt, 0.0, max_tokens=max_tokens)
@@ -529,7 +532,7 @@ def solve_with_cerebuild_loop(instruction: str, *, model_fn, base_ir: dict | Non
         cand_ir = dict(cur_ir); cand_ir.update(parsed)
         validation = validate_world_ir_and_assets(cand_ir)
         geom_ok = bool(validation.get("ok", validation.get("passed", False)))
-        defects = list(validation.get("defects") or validation.get("errors") or validation.get("reject_reasons") or [])
+        defects = list(validation.get("reject_reasons") or validation.get("defects") or validation.get("errors") or [])
         if geom_ok and critique_fn is not None:
             crit = critique_fn(cand_ir) or {}
             taste_score = float(crit.get("score", 0.0)); issues = list(crit.get("issues") or [])
@@ -545,7 +548,10 @@ def solve_with_cerebuild_loop(instruction: str, *, model_fn, base_ir: dict | Non
         prompt = (f"Instruction: {instruction}\nRepair the CereBuild World IR. "
                   f"Defects: {json.dumps(defects, default=str)}\n"
                   f"Critique issues: {json.dumps(issues, default=str)}\n"
-                  f"Current IR: {json.dumps(cand_ir, default=str)}\n"
+                  f"Current IR: {json.dumps(cand_ir, default=str)[:2500]}\n"
+                  f"Required fields: schema, world_id, world_bounds_m: {{\"x\": [-80, 80], \"z\": [-80, 80]}}, "
+                  f"constraints.clear_corridors: [{{\"id\": \"main_axis\", \"width_m\": 8.0}}], "
+                  f"qa.enforce_outward_normals: true\n"
                   f"Return corrected World IR as a JSON object.")
     if log_trajectory_path is not None:
         rec = {"instruction": instruction, "initial_ir_sha": initial_ir_sha,
