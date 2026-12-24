@@ -91,6 +91,14 @@ class TestL39GraftCanary(unittest.TestCase):
         ])
         self.assertEqual(rc, 0)
 
+    def test_load_l39_hiddens_uses_lm_head_w(self):
+        import cereworld_35b_l39_graft_canary as m
+        import inspect
+        src = inspect.getsource(m._load_l39_hiddens)
+        self.assertIn("lm_head_w", src)
+        self.assertIn('hasattr(model, "lm_head_w")', src)
+        self.assertIn("lm_head_t.detach().float().cpu()", src)
+
     def test_load_l39_hiddens_no_transformers(self):
         import cereworld_35b_l39_graft_canary as m
         import inspect
