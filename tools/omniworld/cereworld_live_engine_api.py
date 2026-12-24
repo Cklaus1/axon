@@ -12,12 +12,14 @@ CereWorld world has real-time HTTP access to:
 from __future__ import annotations
 
 import argparse
+import atexit
 import base64
 import copy
 from datetime import datetime, timezone
 import io
 import json
 import math
+import mmap
 import os
 import queue
 from pathlib import Path
@@ -478,12 +480,19 @@ def handle_sensory_render(body: dict[str, Any], media_dir: Path | None = None) -
     return 200, res
 
 
+_SHM_SLOTS = 4
+_SHM_SLOT_BYTES = 2560 * 1440 * 12  # 44_236_800: max 12-ch packed GBuffer for 2560x1440
+
+
 class _AxonGfxDaemon:
     """Thread-safe persistent Blackwell Vulkan `axon_gfx_bridge --daemon` worker (<35ms/frame)."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
+        self._shm_path: Path | None = None
+        self._shm_fd: int = -1
+        self._shm_mm: Any = None
         if Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK):
             self._scratch = Path("/dev/shm/axongfx_daemon_frame_slot_0")
             self._alt_scratch = Path("/dev/shm/axongfx_daemon_frame_slot_1")
@@ -493,6 +502,58 @@ class _AxonGfxDaemon:
         self._scratch.mkdir(parents=True, exist_ok=True)
         self._alt_scratch.mkdir(parents=True, exist_ok=True)
         self._slot_idx = 0
+        self._init_shm_ring()
+
+    def _init_shm_ring(self) -> None:
+        """Zero-copy 4-slot /dev/shm mmap ring shared with the axon_gfx_bridge daemon."""
+        if not (Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK)):
+            return
+        ring_path = Path(f"/dev/shm/axongfx_shm_ring_{os.getpid()}.bin")
+        # Clean up stale rings from dead PIDs.
+        try:
+            for stale in Path("/dev/shm").glob("axongfx_shm_ring_*.bin"):
+                if stale == ring_path:
+                    continue
+                owner = stale.name.split("_")[-1].split(".")[0]
+                if owner.isdigit() and not Path(f"/proc/{owner}").exists():
+                    try:
+                        stale.unlink()
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        total = _SHM_SLOTS * _SHM_SLOT_BYTES
+        try:
+            fd = os.open(str(ring_path), os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.ftruncate(fd, total)
+            mm = mmap.mmap(fd, total, access=mmap.ACCESS_WRITE)
+            zero = b"\x00" * 4096
+            for off in range(0, total, 4096):
+                mm[off : off + 4096] = zero
+
+            def _cleanup(p: Path = ring_path, m: Any = mm, f: int = fd) -> None:
+                try:
+                    m.close()
+                except Exception:
+                    pass
+                try:
+                    os.close(f)
+                except Exception:
+                    pass
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
+            atexit.register(_cleanup)
+            self._shm_path = ring_path
+            self._shm_fd = fd
+            self._shm_mm = mm
+        except OSError:
+            try:
+                ring_path.unlink()
+            except OSError:
+                pass
 
     @property
     def _active_scratch(self) -> Path:
@@ -513,6 +574,10 @@ class _AxonGfxDaemon:
         bin_p = self._bridge_bin()
         if bin_p is None:
             return None
+        env = {**os.environ, "AXON_SKIP_LEGACY_GBUF": "1"}
+        if self._shm_path is not None:
+            env["AXON_SHM_RING_PATH"] = str(self._shm_path)
+            env["AXON_SHM_SLOT_BYTES"] = str(_SHM_SLOT_BYTES)
         self._proc = subprocess.Popen(
             [str(bin_p), "--daemon"],
             stdin=subprocess.PIPE,
@@ -520,7 +585,7 @@ class _AxonGfxDaemon:
             stderr=subprocess.DEVNULL,
             text=True,
             bufsize=1,
-            env={**os.environ, "AXON_SKIP_LEGACY_GBUF": "1"},
+            env=env,
         )
         return self._proc
 
@@ -541,8 +606,14 @@ class _AxonGfxDaemon:
             season_norm = str(season or "day").strip().lower()
             if season_norm not in ("day", "winter", "night"):
                 season_norm = "day"
-            scratch = self._active_scratch
-            cmd = f"{world_or_style} {width} {height} {cam_pos[0]:.3f} {cam_pos[1]:.3f} {cam_pos[2]:.3f} {yaw:.4f} {pitch:.4f} {scratch} {season_norm}\n"
+            use_shm = self._shm_mm is not None and height * width * 12 <= _SHM_SLOT_BYTES
+            if use_shm:
+                slot_idx = self._slot_idx % _SHM_SLOTS
+                self._slot_idx += 1
+                out_token = f"SHM:{slot_idx}"
+            else:
+                out_token = str(self._active_scratch)
+            cmd = f"{world_or_style} {width} {height} {cam_pos[0]:.3f} {cam_pos[1]:.3f} {cam_pos[2]:.3f} {yaw:.4f} {pitch:.4f} {out_token} {season_norm}\n"
             try:
                 proc.stdin.write(cmd)
                 proc.stdin.flush()
@@ -553,23 +624,34 @@ class _AxonGfxDaemon:
                 meta = json.loads(line)
                 if not meta.get("ok"):
                     return None
-                packed_p = scratch / "packed_gbuf.raw"
-                packed = None
-                if packed_p.is_file() and packed_p.stat().st_size == height * width * 12:
-                    packed = np.fromfile(packed_p, dtype=np.uint8).reshape(height, width, 12)
+                if use_shm and meta.get("shm_ring") and self._shm_mm is not None and height * width * 12 <= _SHM_SLOT_BYTES:
+                    packed = np.frombuffer(
+                        self._shm_mm, dtype=np.uint8,
+                        count=height * width * 12, offset=slot_idx * _SHM_SLOT_BYTES,
+                    ).reshape(height, width, 12)
                     albedo = packed[:, :, :3]
                     normal = None
                     depth_m = None
                     mat_id = None
                 else:
-                    albedo = np.frombuffer((scratch / "albedo.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)[:, :, :3]
-                    normal_p = scratch / "normal.raw"
-                    if normal_p.is_file() and normal_p.stat().st_size == height * width * 4:
-                        normal = np.frombuffer(normal_p.read_bytes(), dtype=np.uint8).reshape(height, width, 4)
+                    scratch = self._active_scratch
+                    packed_p = scratch / "packed_gbuf.raw"
+                    packed = None
+                    if packed_p.is_file() and packed_p.stat().st_size == height * width * 12:
+                        packed = np.fromfile(packed_p, dtype=np.uint8).reshape(height, width, 12)
+                        albedo = packed[:, :, :3]
+                        normal = None
+                        depth_m = None
+                        mat_id = None
                     else:
-                        normal = np.zeros((height, width, 4), dtype=np.uint8)
-                    depth_m = np.frombuffer((scratch / "depth_motion.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)
-                    mat_id = np.frombuffer((scratch / "material_id.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)
+                        albedo = np.frombuffer((scratch / "albedo.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)[:, :, :3]
+                        normal_p = scratch / "normal.raw"
+                        if normal_p.is_file() and normal_p.stat().st_size == height * width * 4:
+                            normal = np.frombuffer(normal_p.read_bytes(), dtype=np.uint8).reshape(height, width, 4)
+                        else:
+                            normal = np.zeros((height, width, 4), dtype=np.uint8)
+                        depth_m = np.frombuffer((scratch / "depth_motion.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)
+                        mat_id = np.frombuffer((scratch / "material_id.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)
                 return {
                     "albedo_rgb": albedo,
                     "normal_rgba": normal,
@@ -577,6 +659,8 @@ class _AxonGfxDaemon:
                     "material_id_rgba": mat_id,
                     "elapsed_ms": float(meta.get("elapsed_ms") or 0.0),
                     "vulkan_ms": float(meta.get("vulkan_ms") or meta.get("elapsed_ms") or 0.0),
+                    "shm_ring": bool(meta.get("shm_ring", False)),
+                    "shadow_cached": bool(meta.get("shadow_cached", False)),
                     "motion_vectors_active": bool(meta.get("motion_vectors_active", False)),
                     "niagara_gpu": meta.get("niagara_gpu"),
                     "shallow_water": meta.get("shallow_water"),
@@ -613,8 +697,8 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
     wid = _safe_id(body.get("world_id"), "aethergate_frontier")
     lens = sensory.get_style_lens(body.get("style_lens") or "photoreal_cinema")
     try:
-        width = max(160, min(1280, int(body.get("width") if body.get("width") is not None else 480)))
-        height = max(90, min(720, int(body.get("height") if body.get("height") is not None else 270)))
+        width = max(160, min(2560, int(body.get("width") if body.get("width") is not None else 480)))
+        height = max(90, min(1440, int(body.get("height") if body.get("height") is not None else 270)))
         season = str(body.get("season") or "day").strip().lower()
         if season not in ("day", "winter", "night"):
             season = "day"
@@ -733,6 +817,8 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
                 "jpeg_encoder": str((stream_meta.get("fp8_sensory") or {}).get("jpeg_encoder") or "pil_cpu"),
                 "half_rate_gi_reused": bool((stream_meta.get("fp8_sensory") or {}).get("half_rate_gi_reused", False)) if isinstance(stream_meta.get("fp8_sensory"), dict) else False,
                 "high_prio_stream": bool((stream_meta.get("fp8_sensory") or {}).get("high_prio_stream", False)) if isinstance(stream_meta.get("fp8_sensory"), dict) else False,
+                "zero_copy_shm_ring": bool(daemon_res.get("shm_ring", False)),
+                "shadow_cached": bool(daemon_res.get("shadow_cached", False)),
             },
             "h264_stream_url": f"/v1/cereworld/axongfx/h264_stream?world_id={wid}&style_lens={lens['id']}&season={season}&width={width}&height={height}",
             "vulkan_ms": round(daemon_res["vulkan_ms"], 2),
@@ -898,8 +984,8 @@ def _parse_stream_query(query: dict[str, Any], max_frames: int, even_align: bool
     yaw, pitch = 0.0, -0.15
     n = 120
     try:
-        width = max(160, min(1280, int(query.get("width", 480))))
-        height = max(90, min(720, int(query.get("height", 270))))
+        width = max(160, min(2560, int(query.get("width", 480))))
+        height = max(90, min(1440, int(query.get("height", 270))))
         if even_align:
             width -= width % 2
             height -= height % 2

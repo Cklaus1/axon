@@ -10504,8 +10504,8 @@ window.__cereAxonGfxViewport = (() => {
   };
   const getH264StreamUrl = () => `/v1/cereworld/axongfx/h264_stream?world_id=${encodeURIComponent(_initWorldId)}&style_lens=${encodeURIComponent(lensId)}&season=${encodeURIComponent(season)}&width=${streamW}&height=${streamH}`;
   const setResolution = (w, h) => {
-    streamW = Math.max(160, Math.min(1280, Number(w) || 480));
-    streamH = Math.max(90, Math.min(720, Number(h) || 270));
+    streamW = Math.max(160, Math.min(2560, Number(w) || 480));
+    streamH = Math.max(90, Math.min(1440, Number(h) || 270));
     if (active) return reconnectStream();
     return Promise.resolve({ ok: true, width: streamW, height: streamH });
   };
@@ -10622,8 +10622,8 @@ window.__cereAxonGfxViewport = (() => {
       const lensParam = qs.get('lens') || qs.get('style_lens') || 'photoreal_cinema';
       if (['day', 'winter', 'night'].includes(qs.get('season') || '')) season = qs.get('season');
       if (qs.get('width') && qs.get('height')) {
-        streamW = Math.max(160, Math.min(1280, Number(qs.get('width')) || 480));
-        streamH = Math.max(90, Math.min(720, Number(qs.get('height')) || 270));
+        streamW = Math.max(160, Math.min(2560, Number(qs.get("width")) || 480));
+        streamH = Math.max(90, Math.min(1440, Number(qs.get("height")) || 270));
       }
       enable(lensParam);
     }
