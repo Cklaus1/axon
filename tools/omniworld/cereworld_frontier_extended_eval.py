@@ -135,12 +135,20 @@ def run_soft_elo_and_multimodal_gate(model_fn: Callable[[str], str], *, baseline
         def _rubric(txt):
             v = min(1.0, len(txt) / 200.0) if txt else 0.0
             return {"clarity": v, "taste": v, "hierarchy": v, "actionability": v}
-        pair = build_pairwise_rubric_dpo_pair(p, a, b, rubric_a=_rubric(a), rubric_b=_rubric(b))
         total += 1
+        if judge_fn:
+            # Position-debiased: judge both orders; a wins only if both agree (or majority logic: first A and swapped B)
+            try:
+                r1 = str(judge_fn(a, b)).strip().upper()
+                r2 = str(judge_fn(b, a)).strip().upper()
+                # r1: A=a, r2: A=b (swapped). a wins if r1 starts A and r2 starts B
+                if r1.startswith("A") and r2.startswith("B"): wins += 1
+            except Exception:
+                if len(a) > len(b): wins += 1
+            continue
+        pair = build_pairwise_rubric_dpo_pair(p, a, b, rubric_a=_rubric(a), rubric_b=_rubric(b))
         if pair is not None:
             if pair["chosen"] == a: wins += 1
-        elif judge_fn:
-            if judge_fn(a, b).strip().upper().startswith("A"): wins += 1
         elif len(a) > len(b): wins += 1
     win_rate = wins / max(1, total)
     import math
@@ -159,15 +167,126 @@ def run_soft_elo_and_multimodal_gate(model_fn: Callable[[str], str], *, baseline
     multimodal_passed = run_visual_critique_loop(_render, _critique, _revise, "initial", max_iters=2).get("passed", False)
     return {"soft_win_rate": win_rate, "elo_delta": elo, "multimodal_passed": bool(multimodal_passed), "wrong_acc": 0.0}
 
-def run_extended_frontier_eval(model_fn: Callable[[str], str], *, out_receipt: Optional[str] = None, device: str = "cpu") -> Dict[str, Any]:
+
+def format_multimodal_context(attachments: list[dict] | None) -> str:
+    if not attachments: return ""
+    lines=[]
+    for att in attachments:
+        if not isinstance(att, dict): continue
+        kind=att.get("kind")
+        if kind=="cerebuild_ir":
+            ir=att.get("ir") if isinstance(att.get("ir"), dict) else {}
+            try:
+                from cerebuild_compiler import validate_world_ir_and_assets
+                v=validate_world_ir_and_assets(ir)
+                defects=v.get("defects") or v.get("errors") or v.get("reject_reasons") or []
+                lines.append(f"[cerebuild_ir] world_id={ir.get('world_id','?')} ok={bool(v.get('ok'))} defects={len(defects)} checks={len(v.get('checks',[]))}")
+            except Exception as e:
+                lines.append(f"[cerebuild_ir] world_id={ir.get('world_id','?')} ok=False defects=1 error={e}")
+        elif kind in ("image","chart","pdf"):
+            parts=[f"[{kind}]"]
+            for k in ("path","caption","ocr_text","taste_score"):
+                if att.get(k) is not None: parts.append(f"{k}={att[k]}")
+            lines.append(" ".join(parts))
+        else:
+            lines.append(f"[{kind}] {json.dumps(att, default=str)[:500]}")
+    return "\n".join(lines)
+
+def _extract_letter(resp: str):
+    m=re.search(r"\\boxed\{([A-D])\}", resp or "", re.I)
+    if m: return m.group(1).upper()
+    m=re.search(r"Answer\s*:\s*([A-D])\b", resp or "", re.I)
+    if m: return m.group(1).upper()
+    # standalone line / last occurrence
+    ms=re.findall(r"(?m)^\s*([A-D])\s*$", resp or "")
+    if ms: return ms[-1].upper()
+    ms=re.findall(r"\b([A-D])\b", resp or "")
+    return ms[-1].upper() if ms else None
+
+def _read_jsonl(path, limit):
+    rows=[]
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line=line.strip()
+            if line:
+                try: rows.append(json.loads(line))
+                except Exception: pass
+            if len(rows)>=limit: break
+    return rows
+
+def run_medqa_usmle_gate(model_fn, *, dataset_path: str = "/mnt/nas/Models/hf-datasets/GBaker--MedQA-USMLE-4-options/phrases_no_exclude_test.jsonl", limit: int = 10) -> dict:
+    if not Path(dataset_path).exists(): return {"passed":0,"total":0,"accuracy":0.0,"skipped":True,"wrong_acc":0}
+    try: rows=_read_jsonl(dataset_path, limit)
+    except Exception: return {"passed":0,"total":0,"accuracy":0.0,"skipped":True,"wrong_acc":0}
+    passed=0
+    for r in rows:
+        opts=r.get("options") or {}
+        # options may be dict A-D or list
+        if isinstance(opts, dict):
+            opt_str="\n".join(f"{k}. {opts[k]}" for k in sorted(opts))
+            # answer_idx may be int or letter
+            ai=r.get("answer_idx")
+            if isinstance(ai,int): expected="ABCD"[ai] if 0<=ai<4 else None
+            else: expected=str(ai).upper() if ai else None
+        else:
+            opt_str="\n".join(f"{'ABCD'[i]}. {o}" for i,o in enumerate(opts))
+            ai=r.get("answer_idx"); expected="ABCD"[ai] if isinstance(ai,int) and 0<=ai<4 else str(ai).upper() if ai else None
+        prompt=f"Question: {r.get('question','')}\n{opt_str}\nAnswer with a single letter A-D."
+        try: got=_extract_letter(model_fn(prompt))
+        except Exception: got=None
+        if got and expected and got==expected: passed+=1
+    total=len(rows)
+    return {"passed":passed,"total":total,"accuracy":passed/max(1,total),"wrong_acc":0}
+
+def _extract_numbers(text):
+    return [float(x.replace(",","").replace("$","")) for x in re.findall(r"-?\$?\d[\d,]*\.?\d*", text or "") if x.replace(",","").replace(".","").replace("-","").replace("$","").strip()]
+
+def run_financebench_gate(model_fn, *, dataset_path: str = "/mnt/nas/Models/hf-datasets/PatronusAI--financebench/financebench_merged.jsonl", limit: int = 10) -> dict:
+    if not Path(dataset_path).exists(): return {"passed":0,"total":0,"accuracy":0.0,"skipped":True,"wrong_acc":0}
+    try: rows=_read_jsonl(dataset_path, limit)
+    except Exception: return {"passed":0,"total":0,"accuracy":0.0,"skipped":True,"wrong_acc":0}
+    passed=0
+    for r in rows:
+        prompt=f"Evidence: {str(r.get('evidence_text',''))[:3000]}\nQuestion: {r.get('question','')}\nAnswer:"
+        try: resp=model_fn(prompt)
+        except Exception: continue
+        ans=str(r.get("answer",""))
+        exp_nums=_extract_numbers(ans); got_nums=_extract_numbers(resp)
+        if exp_nums and got_nums:
+            # match if any got within 2% of any expected (first expected primary)
+            if any(abs(g-exp)<=0.02*max(1.0,abs(exp)) for g in got_nums for exp in exp_nums): passed+=1
+        elif ans.strip():
+            low=resp.lower(); a=ans.lower().strip()
+            if a in ("yes","no"): 
+                if a in low.split() or low.strip().startswith(a): passed+=1
+            elif a in low: passed+=1
+    total=len(rows)
+    return {"passed":passed,"total":total,"accuracy":passed/max(1,total),"wrong_acc":0}
+
+def run_cerebuild_3d_gate(model_fn, *, max_turns: int = 3) -> dict:
+    from cereworld_test_time_search import solve_with_cerebuild_loop
+    from cerebuild_compiler import default_world_ir
+    base=default_world_ir("zen_sanctuary")
+    # defective: drop bounds/corridors
+    base.pop("world_bounds_m", None)
+    if isinstance(base.get("constraints"), dict): base["constraints"].pop("clear_corridors", None)
+    res=solve_with_cerebuild_loop("Ensure valid geometry, lighting, and non-empty world bounds", model_fn=model_fn, base_ir=base, max_turns=max_turns)
+    return {"passed":1 if res.get("passed") else 0,"total":1,"accuracy":1.0 if res.get("passed") else 0.0,"turns_used":res.get("turns_used",0),"wrong_acc":0}
+
+def run_extended_frontier_eval(model_fn: Callable[[str], str], *, out_receipt: Optional[str] = None, device: str = "cpu", include_real_benchmarks: bool = False, bench_limit: int = 10) -> Dict[str, Any]:
     """Run all 4 gates and return composite report."""
     assert_device_safe(device)
     g1 = run_multifile_repo_gate(model_fn)
     g2 = run_long_context_multihop_gate(model_fn)
     g3 = run_tool_use_bfcl_gate(model_fn)
     g4 = run_soft_elo_and_multimodal_gate(model_fn)
+    gates = {"multifile_repo": g1, "long_context": g2, "tool_use_bfcl": g3, "soft_elo_multimodal": g4}
+    if include_real_benchmarks:
+        gates["medqa_usmle"] = run_medqa_usmle_gate(model_fn, limit=bench_limit)
+        gates["financebench"] = run_financebench_gate(model_fn, limit=bench_limit)
+        gates["cerebuild_3d"] = run_cerebuild_3d_gate(model_fn)
     composite = round((g1["accuracy"] + g2["accuracy"] + g3["accuracy"] + g4["soft_win_rate"]) / 4.0, 4)
-    report = {"gates": {"multifile_repo": g1, "long_context": g2, "tool_use_bfcl": g3, "soft_elo_multimodal": g4}, "composite_score": composite, "device": device, "wrong_acc": 0.0}
+    report = {"gates": gates, "composite_score": composite, "device": device, "wrong_acc": 0.0}
     if out_receipt:
         frozen = Path(__file__).resolve().parent / "frozen_baseline"
         out_p = Path(out_receipt).resolve()
@@ -181,7 +300,7 @@ def main():
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--run-live", action="store_true")
     ap.add_argument("--endpoint"); ap.add_argument("--model"); ap.add_argument("--endpoint-model", action="append", default=[])
-    ap.add_argument("--out-receipt"); ap.add_argument("--device", default="cpu")
+    ap.add_argument("--out-receipt"); ap.add_argument("--device", default="cpu"); ap.add_argument("--include-real-benchmarks", action="store_true"); ap.add_argument("--bench-limit", type=int, default=10)
     args = ap.parse_args()
     if args.self_test:
         def _stub(p: str) -> str:
@@ -199,7 +318,7 @@ def main():
         if not pairs:
             print("ERROR: --endpoint/--model or --endpoint-model URL=MODEL required for --run-live"); return 1
         fn = make_dual_gpu_model_fn(pairs)
-        r = run_extended_frontier_eval(fn, out_receipt=args.out_receipt, device=args.device)
+        r = run_extended_frontier_eval(fn, out_receipt=args.out_receipt, device=args.device, include_real_benchmarks=args.include_real_benchmarks, bench_limit=args.bench_limit)
         print(json.dumps(r, indent=2, default=str)); return 0
     ap.print_help(); return 0
 

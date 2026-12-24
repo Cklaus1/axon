@@ -60,3 +60,47 @@ def test_gate2_accepts_comma_budget():
 def test_gate3_exact_json_tool_call():
     r = run_tool_use_bfcl_gate(lambda p: '{"tool": "calc", "args": {"a": 1, "b": 5}}')
     assert r["total"] == 4 and r["wrong_acc"] == 0.0
+
+from cereworld_frontier_extended_eval import format_multimodal_context, run_medqa_usmle_gate, run_financebench_gate, run_cerebuild_3d_gate
+import tempfile, os
+def test_format_multimodal_cerebuild_and_image():
+    from cerebuild_compiler import default_world_ir
+    ctx=format_multimodal_context([{"kind":"cerebuild_ir","ir":default_world_ir("zen_sanctuary")},{"kind":"image","path":"x.png","caption":"hi","ocr_text":"txt","taste_score":0.9}])
+    assert "cerebuild_ir" in ctx and "world_id=zen_sanctuary" in ctx and "ok=" in ctx and "defects=" in ctx
+    assert "image" in ctx and "x.png" in ctx and "taste_score=0.9" in ctx
+    assert format_multimodal_context(None)=="" and format_multimodal_context([])==""
+
+def test_medqa_gate_tmp():
+    with tempfile.TemporaryDirectory() as td:
+        p=os.path.join(td,"m.jsonl")
+        rows=[{"question":"Q1?","options":{"A":"a","B":"b","C":"c","D":"d"},"answer_idx":1},{"question":"Q2?","options":{"A":"a","B":"b","C":"c","D":"d"},"answer_idx":0}]
+        open(p,"w").write("\n".join(json.dumps(r) for r in rows))
+        r=run_medqa_usmle_gate(lambda prompt: "\\boxed{B}" if "Q1" in prompt else "Answer: A", dataset_path=p, limit=10)
+        assert r["total"]==2 and r["passed"]==2 and r["accuracy"]==1.0
+    assert run_medqa_usmle_gate(lambda p:"A", dataset_path="/nonexistent.jsonl")["skipped"] is True
+
+def test_financebench_gate_tmp():
+    with tempfile.TemporaryDirectory() as td:
+        p=os.path.join(td,"f.jsonl")
+        rows=[{"question":"Revenue?","evidence_text":"SEC filing revenue $1577.00","answer":"$1577.00"},{"question":"Profitable?","evidence_text":"yes","answer":"yes"}]
+        open(p,"w").write("\n".join(json.dumps(r) for r in rows))
+        r=run_financebench_gate(lambda prompt: "$1,577" if "Revenue" in prompt else "Yes", dataset_path=p, limit=10)
+        assert r["total"]==2 and r["passed"]==2
+    assert run_financebench_gate(lambda p:"1", dataset_path="/nonexistent.jsonl")["skipped"] is True
+
+def test_cerebuild_3d_gate_mock():
+    from cerebuild_compiler import default_world_ir
+    def mock(prompt):
+        return "```json\n"+json.dumps(default_world_ir("zen_sanctuary"))+"\n```"
+    r=run_cerebuild_3d_gate(mock, max_turns=3)
+    assert r["total"]==1 and r["passed"]==1 and r["accuracy"]==1.0 and r["turns_used"]>=1
+
+def test_judge_position_debiased():
+    calls=[]
+    def judge(a,b):
+        calls.append((a,b))
+        # always prefer first arg (position bias) -> debiased should give 0 wins for model (a is model, b baseline)
+        return "A"
+    r=run_soft_elo_and_multimodal_gate(lambda p: "model answer "*20, baseline_fn=lambda p: "base", judge_fn=judge)
+    assert len(calls)>=8  # 2 per prompt x4
+    assert r["soft_win_rate"]==0.0
