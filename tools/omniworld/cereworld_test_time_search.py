@@ -4,7 +4,7 @@ Gap 2: selective compute routing, oracle+PRM candidate scoring, majority
 consistency, and split-conformal calibration. Interpreter/stdlib only.
 """
 from __future__ import annotations
-import argparse, json, math, re, sys
+import argparse, json, math, re, subprocess, sys
 from collections import Counter
 from pathlib import Path
 from typing import Any, Callable
@@ -70,27 +70,46 @@ def calibrate_conformal_threshold(cal_scores: list[float], cal_correct: list[int
             "empirical_error": float(error), "ece": compute_ece(cal_scores, cal_correct)}
 
 
+def estimate_adaptive_max_tokens(question: str, *, route: str = "fast_1pass",
+                                 force_best_of_n: bool = False, has_oracle: bool = False) -> int:
+    """Adaptive output budget: 12288 for hard verifiable tasks, 4096 for search/long, else 1536."""
+    q = str(question or "")
+    olympiad_cues = ("stdin", "sample input", "constraints", "modulo", "find the",
+                     "triangle", "integer", "```python", "atcoder", "codeforces", "boxed")
+    if force_best_of_n or has_oracle or any(cue in q.lower() for cue in olympiad_cues):
+        return 12288
+    if route == "best_of_n_verified" or len(q) > 600:
+        return 4096
+    return 1536
+
+
 def select_compute_route(question: str, uncertainty: dict, *, calibrated_conf: float | None = None,
                          tau_escalate: float = 0.35, tau_search: float = 0.75) -> dict:
     if calibrated_conf is not None:
         if calibrated_conf < tau_escalate:
             return {"route": "abstain_or_escalate", "n_samples": 1, "thinking_budget": 0,
+                    "max_tokens": estimate_adaptive_max_tokens(question, route="abstain_or_escalate"),
                     "reason": f"calibrated_conf {calibrated_conf:.3f} < tau_escalate {tau_escalate}"}
         if calibrated_conf >= tau_search:
             return {"route": "fast_1pass", "n_samples": 1, "thinking_budget": 256,
+                    "max_tokens": estimate_adaptive_max_tokens(question, route="fast_1pass"),
                     "reason": f"calibrated_conf {calibrated_conf:.3f} >= tau_search {tau_search}"}
         return {"route": "best_of_n_verified", "n_samples": 4, "thinking_budget": 1024,
+                "max_tokens": estimate_adaptive_max_tokens(question, route="best_of_n_verified"),
                 "reason": f"calibrated_conf {calibrated_conf:.3f} in search band"}
     u = uncertainty or {}
     raw_u = u.get("uncertainty_score")
     score = 0.5 if raw_u is None else float(raw_u)
     if score >= 0.85:
         return {"route": "abstain_or_escalate", "n_samples": 1, "thinking_budget": 0,
+                "max_tokens": estimate_adaptive_max_tokens(question, route="abstain_or_escalate"),
                 "reason": f"uncertainty_score {score:.3f} >= 0.85"}
     if score >= 0.6 or u.get("needs_web_search") or u.get("contradictions"):
         return {"route": "best_of_n_verified", "n_samples": 4, "thinking_budget": 1024,
+                "max_tokens": estimate_adaptive_max_tokens(question, route="best_of_n_verified"),
                 "reason": f"uncertainty_score {score:.3f} requires verification"}
     return {"route": "fast_1pass", "n_samples": 1, "thinking_budget": 256,
+            "max_tokens": estimate_adaptive_max_tokens(question, route="fast_1pass"),
             "reason": f"uncertainty_score {score:.3f} low"}
 
 
@@ -139,11 +158,40 @@ def score_candidate_with_oracles(question: str, candidate: str, *, oracle_fn=Non
             "normalized_answer": _normalize(extracted) if extracted else None}
 
 
-def _call_model(model_fn, prompt: str, temperature: float) -> str:
+def _call_model(model_fn, prompt: str, temperature: float, max_tokens: int | None = None) -> tuple[str, dict]:
+    meta: dict = {}
+    if max_tokens is not None:
+        try:
+            out = str(model_fn(prompt, temperature=temperature, max_tokens=max_tokens))
+        except TypeError:
+            try:
+                out = str(model_fn(prompt, temperature=temperature))
+            except TypeError:
+                out = str(model_fn(prompt))
+    else:
+        try:
+            out = str(model_fn(prompt, temperature=temperature))
+        except TypeError:
+            out = str(model_fn(prompt))
+    last = getattr(model_fn, "last_meta", None)
+    if isinstance(last, dict):
+        meta = dict(last)
+    return out, meta
+
+
+def run_python_tir_scratchpad(response: str, timeout_s: float = 3.0) -> dict:
+    """Extract any ```python block from a math response and run it in an isolated subprocess."""
+    m = re.search(r"```python\s*\n(.*?)```", str(response or ""), re.S)
+    if not m:
+        return {"ran": False, "ok": False, "stdout": "", "stderr": "no_python_block"}
+    code = m.group(1)
     try:
-        return str(model_fn(prompt, temperature=temperature))
-    except TypeError:
-        return str(model_fn(prompt))
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=timeout_s)
+        return {"ran": True, "ok": r.returncode == 0, "stdout": r.stdout, "stderr": r.stderr}
+    except subprocess.TimeoutExpired:
+        return {"ran": True, "ok": False, "stdout": "", "stderr": "timeout"}
+    except Exception as exc:
+        return {"ran": True, "ok": False, "stdout": "", "stderr": str(exc)}
 
 
 def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None,
@@ -151,7 +199,8 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
                               reranker_model=None, web_search_fn=None, oracle_fn=None,
                               prm_fn=None, n_samples: int = 4, tau_escalate: float = 0.35,
                               device: str = "cpu", force_best_of_n: bool = False,
-                              use_metacog_prompt: bool | None = None) -> dict:
+                              use_metacog_prompt: bool | None = None,
+                              repair_turns: int = 0, tir_math: bool = False) -> dict:
     assert_device_safe(device)
     # Pure-code / pure-math oracles (or forced verifiable tasks) must NEVER be wrapped in
     # the factual Q&A abstention template; default to bypassing metacog when an oracle
@@ -177,13 +226,60 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
     route = select_compute_route(question, uncertainty, tau_escalate=tau_escalate)
     if force_best_of_n:
         route = {"route": "best_of_n_verified", "n_samples": max(1, n_samples), "thinking_budget": 1024,
+                 "max_tokens": estimate_adaptive_max_tokens(question, route="best_of_n_verified", force_best_of_n=True),
                  "reason": "forced best-of-N (verifiable task)"}
     trace.append(f"route={route['route']}")
     n = 1 if (not force_best_of_n and route["route"] in ("fast_1pass", "abstain_or_escalate")) else max(1, n_samples)
+    max_tokens = int(route.get("max_tokens") or estimate_adaptive_max_tokens(
+        question, route=route["route"], force_best_of_n=force_best_of_n, has_oracle=oracle_fn is not None))
+    # TIR: allow a short ```python verification block before \boxed{N}.
+    if tir_math:
+        prompt = (prompt + "\n\nYou may show a short ```python block to verify the computation, "
+                  "but the final answer must be \\boxed{N}.")
+    # Diversify candidate prompts across algorithmic paradigms (only for oracle-verified, clean prompts).
+    if oracle_fn is not None and not use_metacog_prompt and n > 1:
+        base_prompt = question
+        hints = [
+            base_prompt,
+            base_prompt + "\n\nHint: consider binary search on the answer, sorting, or monotonic two-pointers.",
+            base_prompt + "\n\nHint: consider dynamic programming, prefix sums, graph traversal, a segment tree, or inclusion-exclusion.",
+        ]
+    else:
+        hints = [prompt] * max(1, n)
     raw: list[str] = []
+    truncated_any = False
     for i in range(n):
-        raw.append(_call_model(model_fn, prompt, 0.0 if i == 0 else 0.7))
+        cand_prompt = hints[i] if (oracle_fn is not None and not use_metacog_prompt and n > 1 and i < len(hints)) else prompt
+        text, meta = _call_model(model_fn, cand_prompt, 0.0 if i == 0 else 0.7, max_tokens=max_tokens)
+        if meta.get("truncated"):
+            truncated_any = True
+        raw.append(text)
     scored = [score_candidate_with_oracles(question, t, oracle_fn=oracle_fn, prm_fn=prm_fn) for t in raw]
+    # TIR scratchpad verification: bonus when an executable block confirms the answer.
+    if tir_math:
+        for idx, s in enumerate(scored):
+            sr = run_python_tir_scratchpad(raw[idx])
+            if sr["ok"] and s["extracted_answer"] and str(s["extracted_answer"]).lstrip("-").isdigit() \
+                    and re.search(rf"\b{s['extracted_answer'].lstrip('-')}\b", sr["stdout"]):
+                s["score"] = float(max(0.0, min(1.0, s["score"] + 0.25)))
+    # Monotonic execution-feedback repair: only when the best fails the oracle and repairs are allowed.
+    if oracle_fn is not None and not use_metacog_prompt and n > 1 and repair_turns > 0:
+        def _passed(d):
+            return int(d.get("passed", 0) or 0)
+        best_idx = max(range(n), key=lambda i: (_passed(scored[i].get("oracle_detail") or {}), scored[i]["score"]))
+        best_ok = bool(scored[best_idx].get("oracle_ok"))
+        if not best_ok:
+            detail = scored[best_idx].get("oracle_detail") or {}
+            failure = str(detail.get("failure_summary") or "Failed public tests")
+            repair_prompt = (f"{question}\n\nThe following attempt failed the tests ({failure}):\n{raw[best_idx]}\n\n"
+                             "Fix the implementation so all tests pass. Respond with only the corrected code or final answer.")
+            repaired, _meta = _call_model(model_fn, repair_prompt, 0.0, max_tokens=max_tokens)
+            rep_scored = score_candidate_with_oracles(question, repaired, oracle_fn=oracle_fn, prm_fn=prm_fn)
+            improves = bool(rep_scored.get("oracle_ok")) or (_passed(rep_scored.get("oracle_detail") or {}) > _passed(detail))
+            if improves:
+                raw[best_idx] = repaired
+                scored[best_idx] = rep_scored
+                trace.append(f"oracle_repair_applied(idx={best_idx})")
     counts = Counter(s["normalized_answer"] for s in scored if s["normalized_answer"])
     for s in scored:
         s["majority_fraction"] = counts[s["normalized_answer"]] / max(1, n) if s["normalized_answer"] else 0.0
@@ -199,28 +295,24 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
     else:
         conf = float(best.get("final_score", 0.0))
     candidates = [{"text": t, **s} for t, s in zip(raw, scored)]
-    if not use_metacog_prompt and force_best_of_n:
-        # Monotone Pass@N >= Pass@1: always return the top-scoring candidate text.
-        winner_raw = raw[best_idx] if best_idx >= 0 else (best.get("extracted_answer") or (raw[0] if raw else ""))
-        return {"answer": winner_raw, "raw_answer": winner_raw, "extracted_answer": best.get("extracted_answer"),
-                "route": "best_of_n_verified", "n_samples": n,
-                "calibrated_confidence": conf, "candidates": candidates, "trace": trace,
-                "escalate": False, "wrong_acc": 0}
-    if route["route"] == "abstain_or_escalate" and conf < tau_escalate:
-        trace.append("abstain_escalate")
-        return {"answer": None, "route": "abstain_or_escalate", "n_samples": n,
-                "calibrated_confidence": conf, "candidates": candidates, "trace": trace,
-                "escalate": True, "wrong_acc": 0}
-    if conf < tau_escalate and route["route"] == "best_of_n_verified":
-        trace.append("low_confidence_escalate")
-        return {"answer": None, "route": "abstain_or_escalate", "n_samples": n,
-                "calibrated_confidence": conf, "candidates": candidates, "trace": trace,
-                "escalate": True, "wrong_acc": 0}
     winner_raw = raw[best_idx] if best_idx >= 0 else best.get("extracted_answer")
-    return {"answer": winner_raw, "raw_answer": winner_raw, "extracted_answer": best.get("extracted_answer"),
+    base = {"answer": winner_raw,
+            "raw_answer": winner_raw, "extracted_answer": best.get("extracted_answer"),
             "route": route["route"], "n_samples": n,
             "calibrated_confidence": conf, "candidates": candidates, "trace": trace,
-            "escalate": False, "wrong_acc": 0}
+            "escalate": False, "wrong_acc": 0,
+            "max_tokens_used": max_tokens, "truncated": bool(truncated_any)}
+    if not use_metacog_prompt and force_best_of_n:
+        # Monotone Pass@N >= Pass@1: always return the top-scoring candidate text.
+        base["route"] = "best_of_n_verified"
+        return base
+    if route["route"] == "abstain_or_escalate" and conf < tau_escalate:
+        trace.append("abstain_escalate")
+        return {**base, "answer": None, "route": "abstain_or_escalate", "escalate": True}
+    if conf < tau_escalate and route["route"] == "best_of_n_verified":
+        trace.append("low_confidence_escalate")
+        return {**base, "answer": None, "route": "abstain_or_escalate", "escalate": True}
+    return base
 
 
 def _self_test() -> dict:

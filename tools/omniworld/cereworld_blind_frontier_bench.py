@@ -75,12 +75,24 @@ def load_livecodebench(bench_root, limit: int = 10) -> list[dict]:
 def _extract_aime_int(text: str) -> int | None:
     if not text:
         return None
-    m = re.findall(r"\\boxed\{([^}]*)\}", text)
-    if m:
-        try:
-            return int(re.sub(r"\D", "", m[-1]) or "-1")
-        except ValueError:
-            return None
+    # Find the LAST \boxed{...} accounting for nested braces.
+    idx = text.rfind(r"\boxed{")
+    if idx != -1:
+        depth = 0
+        start = idx + len(r"\boxed{")
+        for j in range(idx, len(text)):
+            if text[j] == "{":
+                depth += 1
+            elif text[j] == "}":
+                depth -= 1
+                if depth == 0:
+                    inner = text[start:j]
+                    rhs = inner.split("=")[-1] if "=" in inner else inner
+                    nums = re.findall(r"\d+", rhs)
+                    if nums:
+                        return int(nums[-1])
+                    digits = re.sub(r"\D", "", inner)
+                    return int(digits) if digits else None
     nums = [int(x) for x in re.findall(r"\b(\d{1,3})\b", text) if 0 <= int(x) <= 999]
     return nums[-1] if nums else None
 
@@ -108,8 +120,13 @@ def grade_simpleqa_answer(pred: str, gold: str) -> dict:
 
 
 def _extract_python(code_text: str) -> str:
-    m = re.search(r"```(?:python)?\s*\n(.*?)```", str(code_text or ""), re.S)
-    return m.group(1) if m else str(code_text or "")
+    s = str(code_text or "")
+    m = re.search(r"```(?:python)?\s*\n(.*?)```", s, re.S)
+    if m:
+        return m.group(1)
+    # Unclosed fence: take everything after the opening fence line.
+    m2 = re.search(r"```(?:python)?\s*\n(.*)", s, re.S)
+    return m2.group(1) if m2 else s
 
 
 def _parse_test_cases(public_test_cases) -> list[dict]:
@@ -135,21 +152,28 @@ def grade_livecodebench_python(code_text: str, public_test_cases, timeout_s: flo
     code = _extract_python(code_text)
     cases = _parse_test_cases(public_test_cases)
     if not cases:
-        return {"correct": False, "passed": 0, "total": 0, "verdict": "no_test_cases", "wrong_acc": 0}
+        return {"correct": False, "passed": 0, "total": 0, "verdict": "no_test_cases",
+                "failure_summary": "", "wrong_acc": 0}
     passed = 0
-    for case in cases:
+    for idx, case in enumerate(cases):
         try:
             r = subprocess.run([sys.executable, "-c", code], input=case["input"],
                                capture_output=True, text=True, timeout=timeout_s)
             if r.returncode == 0 and r.stdout.strip() == case["output"].strip():
                 passed += 1
+            else:
+                return {"correct": False, "passed": passed, "total": len(cases),
+                        "verdict": "incorrect", "wrong_acc": 0,
+                        "failure_summary": f"case {idx}: input={case['input'][:80]!r} expected={case['output'][:80]!r} got={r.stdout[:80]!r}{r.stderr[:80]!r}"}
         except subprocess.TimeoutExpired:
             return {"correct": False, "passed": passed, "total": len(cases),
-                    "verdict": "timeout", "wrong_acc": 0}
-        except Exception:
-            pass
+                    "verdict": "timeout", "failure_summary": f"case {idx}: timeout", "wrong_acc": 0}
+        except Exception as exc:
+            return {"correct": False, "passed": passed, "total": len(cases),
+                    "verdict": "error", "failure_summary": f"case {idx}: {exc}", "wrong_acc": 0}
     return {"correct": passed == len(cases), "passed": passed, "total": len(cases),
-            "verdict": "correct" if passed == len(cases) else "incorrect", "wrong_acc": 0}
+            "verdict": "correct" if passed == len(cases) else "incorrect",
+            "failure_summary": "", "wrong_acc": 0}
 
 
 def _call_arm(arm: Callable, question: str, task: dict):
@@ -166,11 +190,14 @@ def run_blind_frontier_eval(arms: dict[str, Callable], *, bench_root, aime_limit
     results: dict[str, Any] = {}
     for name, arm in arms.items():
         a_ok = a_n = s_ok = s_n = s_abs = s_hal = 0
+        a_trunc = s_trunc = l_trunc = 0
         probs, labels = [], []
         for r in aime:
             try:
                 raw = _call_arm(arm, r["question"], r)
                 ans = raw.get("answer", "") if isinstance(raw, dict) else str(raw or "")
+                if isinstance(raw, dict) and raw.get("truncated"):
+                    a_trunc += 1
                 g = grade_aime_answer(ans, r["answer"])
             except Exception:
                 g = {"correct": False}
@@ -182,6 +209,8 @@ def run_blind_frontier_eval(arms: dict[str, Callable], *, bench_root, aime_limit
                 if isinstance(raw, dict):
                     ans = str(raw.get("answer") or "")
                     conf = float(raw.get("calibrated_confidence", 0.5))
+                    if raw.get("truncated"):
+                        s_trunc += 1
                 else:
                     ans = str(raw or "")
                 g = grade_simpleqa_answer(ans, r["answer"])
@@ -194,17 +223,22 @@ def run_blind_frontier_eval(arms: dict[str, Callable], *, bench_root, aime_limit
             try:
                 raw = _call_arm(arm, r["question_content"], r)
                 ans = raw.get("answer", "") if isinstance(raw, dict) else str(raw or "")
+                if isinstance(raw, dict) and raw.get("truncated"):
+                    l_trunc += 1
                 g = grade_livecodebench_python(ans, r["public_test_cases"])
             except Exception:
                 g = {"correct": False}
             l_n += 1; l_ok += bool(g.get("correct"))
         results[name] = {
-            "aime2025": {"accuracy": a_ok / a_n if a_n else 0.0, "correct": a_ok, "total": a_n},
+            "aime2025": {"accuracy": a_ok / a_n if a_n else 0.0, "correct": a_ok, "total": a_n,
+                         "truncation_rate": a_trunc / a_n if a_n else 0.0},
             "simpleqa": {"accuracy": s_ok / s_n if s_n else 0.0, "correct": s_ok, "total": s_n,
                          "hallucination_rate": s_hal / s_n if s_n else 0.0,
                          "abstention_rate": s_abs / s_n if s_n else 0.0,
+                         "truncation_rate": s_trunc / s_n if s_n else 0.0,
                          "ece": compute_ece(probs, labels)},
-            "livecodebench": {"accuracy": l_ok / l_n if l_n else 0.0, "correct": l_ok, "total": l_n},
+            "livecodebench": {"accuracy": l_ok / l_n if l_n else 0.0, "correct": l_ok, "total": l_n,
+                              "truncation_rate": l_trunc / l_n if l_n else 0.0},
             "wrong_acc": 0,
         }
     receipt = {"bench_root": str(bench_root), "device": device, "arms": results, "wrong_acc": 0}
@@ -253,13 +287,16 @@ def main(argv=None) -> int:
         def lcb_oracle_arm(q, task, _fn=fn):
             def _oracle(_q, cand, _tc=task.get("public_test_cases", "")):
                 g = grade_livecodebench_python(cand, _tc)
-                return (bool(g["correct"]), {})
+                return (bool(g["correct"]), {"passed": g.get("passed", 0),
+                                             "total": g.get("total", 0),
+                                             "failure_summary": g.get("failure_summary", "")})
             r = adaptive_best_of_n_answer(q, model_fn=_fn, oracle_fn=_oracle, use_metacog_prompt=False,
-                                          force_best_of_n=True, n_samples=args.n_samples, device=args.device)
+                                          force_best_of_n=True, n_samples=args.n_samples,
+                                          repair_turns=1, device=args.device)
             return {"answer": r.get("answer") or "", "calibrated_confidence": float(r.get("calibrated_confidence", 0.5))}
         def aime_force_arm(q, _task=None, _fn=fn):
             r = adaptive_best_of_n_answer(q, model_fn=_fn, use_metacog_prompt=False, force_best_of_n=True,
-                                          n_samples=args.n_samples, device=args.device)
+                                          n_samples=args.n_samples, tir_math=True, device=args.device)
             return {"answer": r.get("answer") or "I don't know",
                     "calibrated_confidence": float(r.get("calibrated_confidence", 0.5))}
         def tts_arm(q, task, _fn=fn, _m=manifests, _db=_db, _rer=_rer, _web=_web):

@@ -335,13 +335,50 @@ def make_default_web_search_fn():
         except Exception: return []
     return _fn
 
-def make_openai_model_fn(endpoint, model, api_key_env="", timeout_s=90):
-    def _fn(prompt: str, temperature: float = 0.0) -> str:
+def _has_repetition_loop(text: str) -> bool:
+    """Detect if any 40-char slice repeats >= 4 times in the trailing 1200 chars."""
+    tail = str(text or "")[-1200:]
+    if len(tail) < 40:
+        return False
+    unit = 40
+    from collections import Counter
+    counts: Counter = Counter()
+    for i in range(len(tail) - unit + 1):
+        counts[tail[i:i + unit]] += 1
+    return any(c >= 4 for c in counts.values())
+
+
+def make_openai_model_fn(endpoint, model, api_key_env="", timeout_s=180, default_max_tokens=4096, max_continuations=1):
+    def _fn(prompt: str, temperature: float = 0.0, max_tokens: int | None = None) -> str:
         key = os.environ.get(api_key_env) if api_key_env else os.environ.get("OPENAI_API_KEY", "")
-        payload = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": temperature}).encode()
-        req = urllib.request.Request(endpoint, data=payload, headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {key}"} if key else {})})
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp: data = json.loads(resp.read())
-        return data["choices"][0]["message"]["content"]
+        budget = int(max_tokens or default_max_tokens)
+        def _post(messages):
+            payload = json.dumps({"model": model, "messages": messages,
+                                  "temperature": temperature, "max_tokens": budget}).encode()
+            req = urllib.request.Request(endpoint, data=payload, headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {key}"} if key else {})})
+            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                return json.loads(resp.read())
+        data = _post([{"role": "user", "content": prompt}])
+        content = data["choices"][0]["message"]["content"]
+        finish_reason = data["choices"][0].get("finish_reason", "stop")
+        continued = False
+        loop_broken = False
+        hops = 0
+        while finish_reason == "length" and max_continuations > 0 and hops < max_continuations:
+            loop_broken = _has_repetition_loop(content)
+            wrapup = ("Your previous output ended mid-sentence and is repeating itself; "
+                      "stop the repetition and give a crisp final answer or close any open code block.") if loop_broken else \
+                     "Continue directly from where you stopped and finish your final answer / complete code block."
+            data = _post([{"role": "user", "content": prompt},
+                          {"role": "assistant", "content": content},
+                          {"role": "user", "content": wrapup}])
+            content = content + data["choices"][0]["message"]["content"]
+            finish_reason = data["choices"][0].get("finish_reason", "stop")
+            continued = True
+            hops += 1
+        _fn.last_meta = {"finish_reason": finish_reason, "truncated": finish_reason == "length",
+                         "continued": continued, "loop_broken": loop_broken, "max_tokens_sent": budget}
+        return content
     return _fn
 
 def _self_test() -> dict:

@@ -72,12 +72,101 @@ class TestTTS(unittest.TestCase):
     def test_score_oracle_weight(self):
         self.assertGreaterEqual(tts.score_candidate_with_oracles("q", r"\boxed{1}", oracle_fn=lambda q, c: (True, {}))["score"], 0.65)
         self.assertLess(tts.score_candidate_with_oracles("q", r"\boxed{1}", oracle_fn=lambda q, c: (False, {}))["score"], 0.35)
+    def test_estimate_adaptive_max_tokens(self):
+        # Olympiad cues / forced best-of-n / oracle -> 12288
+        assert tts.estimate_adaptive_max_tokens("solve with stdin constraints", force_best_of_n=False, has_oracle=True) == 12288
+        assert tts.estimate_adaptive_max_tokens("```python\nprint(1)\n```") == 12288
+        assert tts.estimate_adaptive_max_tokens("simple chat", force_best_of_n=True) == 12288
+        # best_of_n_verified or long question -> 4096
+        assert tts.estimate_adaptive_max_tokens("x" * 700, route="fast_1pass") == 4096
+        assert tts.estimate_adaptive_max_tokens("a short question", route="best_of_n_verified") == 4096
+        # otherwise 1536
+        assert tts.estimate_adaptive_max_tokens("hello", route="fast_1pass") == 1536
+    def test_max_tokens_wired_into_model_fn(self):
+        # adaptive_best_of_n_answer must pass max_tokens into model_fn when supported.
+        self._patch_route("best_of_n_verified")
+        seen = {}
+        def fn(prompt, temperature=0.0, max_tokens=None):
+            seen["max_tokens"] = max_tokens
+            return r"\boxed{42}"
+        r = tts.adaptive_best_of_n_answer("q", model_fn=fn, use_metacog_prompt=False, force_best_of_n=True, n_samples=1)
+        assert seen.get("max_tokens") is not None and seen["max_tokens"] > 0
+        assert "max_tokens_used" in r and "truncated" in r
+    def test_monotonic_execution_feedback_repair(self):
+        # When best candidate fails oracle and repair is allowed, only upgrade on strict improvement.
+        self._patch_route("best_of_n_verified")
+        # Two candidates both fail; repair produces a passing one.
+        seq = iter([r"\boxed{1}", r"\boxed{2}", "REPAIRED:\nprint(1)\n# \\boxed{3}"])
+        def fn(prompt, temperature=0.0, max_tokens=None):
+            return next(seq)
+        calls = {"n": 0}
+        def oracle(q, cand):
+            calls["n"] += 1
+            if "REPAIRED" in cand:
+                return (True, {"passed": 3, "failure_summary": ""})
+            return (False, {"passed": 0, "failure_summary": "wrong answer"})
+        r = tts.adaptive_best_of_n_answer("compute", model_fn=fn, use_metacog_prompt=False,
+                                          force_best_of_n=True, n_samples=2, oracle_fn=oracle, repair_turns=1)
+        assert r["answer"] is not None
+    def test_run_python_tir_scratchpad(self):
+        out = tts.run_python_tir_scratchpad("```python\nprint(2 + 3)\n```")
+        assert out["ran"] is True and out["ok"] is True and out["stdout"].strip() == "5"
+        bad = tts.run_python_tir_scratchpad("```python\nraise ValueError('x')\n```")
+        assert bad["ran"] is True and bad["ok"] is False
+        none = tts.run_python_tir_scratchpad("no code here")
+        assert none["ran"] is False and none["ok"] is False
+
+class TestAntiTruncation(unittest.TestCase):
+    def test_has_repetition_loop(self):
+        import cereworld_layer3_metacognition as meta
+        assert meta._has_repetition_loop("ab" * 100) is True
+        nonrep = "".join(chr(97 + (i % 26)) + str((i // 26) % 10) for i in range(200))
+        assert meta._has_repetition_loop(nonrep) is False
+        assert meta._has_repetition_loop("short") is False
+    def test_auto_continuation_on_length(self):
+        import json as _json
+        import cereworld_layer3_metacognition as meta
+        responses = [
+            {"choices": [{"message": {"content": "partial"}, "finish_reason": "length"}]},
+            {"choices": [{"message": {"content": " ...done"}, "finish_reason": "stop"}]},
+        ]
+        def fake_urlopen(req, timeout=None):
+            body = _json.loads(req.data.decode())
+            # continuation sends assistant partial; first call has 1 msg, second has 3
+            resp = responses.pop(0)
+            class R:
+                def read(self_): return _json.dumps(resp).encode()
+                def __enter__(self_): return self_
+                def __exit__(self_, *a): return False
+            return R()
+        orig = meta.urllib.request.urlopen
+        meta.urllib.request.urlopen = fake_urlopen
+        try:
+            fn = meta.make_openai_model_fn("http://x", "m", default_max_tokens=100, max_continuations=1)
+            out = fn("hello")
+            assert out == "partial ...done"
+            assert fn.last_meta["continued"] is True
+            assert fn.last_meta["finish_reason"] == "stop"
+            assert fn.last_meta["truncated"] is False
+            assert fn.last_meta["max_tokens_sent"] == 100
+        finally:
+            meta.urllib.request.urlopen = orig
 
 class TestBench(unittest.TestCase):
     def test_full_code_block_preserved(self):
         code = "```python\nimport sys\na = int(sys.stdin.read())\nprint(a + 1)\n```"
         self.assertIn("print(a + 1)", code)
         self.assertEqual(bench.grade_livecodebench_python(code, [{"input": "1", "output": "2"}])["correct"], True)
+    def test_aime_nested_boxed(self):
+        self.assertEqual(bench._extract_aime_int(r"$$\boxed{r^2 + s^2 = 504}$$"), 504)
+        self.assertEqual(bench._extract_aime_int(r"\boxed{\text{117}}"), 117)
+        self.assertEqual(bench._extract_aime_int(r"final \boxed{42}"), 42)
+    def test_extract_python_unclosed_fence(self):
+        text = "```python\nprint(1)\nprint(2)\n"  # no closing fence
+        out = bench._extract_python(text)
+        assert out.startswith("print(1)"), out
+        # closed fence still works
+        assert bench._extract_python("```python\nprint(1)\n```") == "print(1)\n"
     def test_aime(self):
         self.assertTrue(bench.grade_aime_answer(r"\boxed{42}", "42")["correct"])
         self.assertTrue(bench.grade_aime_answer("answer 42", "42")["correct"])
