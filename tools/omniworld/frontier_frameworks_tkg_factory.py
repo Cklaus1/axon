@@ -258,8 +258,13 @@ def _self_test() -> int:
     specs = generate_framework_taxonomy(54); assert len(specs) == 54 and len({s["framework_id"] for s in specs}) == 54
     assert len(generate_framework_taxonomy(len(DOMAINS) * 20 * len(LENSES))) == len(DOMAINS) * 20 * len(LENSES)
     assert len(DOMAINS) == 27
+    assert len(DOMAINS) * 20 * len(LENSES) == 27000
+    full = generate_framework_taxonomy()
+    assert len(full) == 27000 and len({s["framework_id"] for s in full}) == 27000
     per = len(generate_framework_taxonomy(54, balanced_domains=True))
     assert len({s["domain"] for s in generate_framework_taxonomy(54)}) == 27 and per == 54
+    from collections import Counter as _Counter
+    assert _Counter(s["domain"] for s in generate_framework_taxonomy(54, balanced_domains=True)) == _Counter({d: 2 for d in DOMAINS})
     good = json.dumps({"title": "T", "trigger_signals": ["a", "b"], "decision_procedure": ["1", "2", "3"], "red_flags_and_failure_modes": ["x", "y"], "counterexamples_and_limits": ["z"], "primary_anchors": ["Anchor Source"]})
     assert parse_and_validate_framework(f"```json\n{good}\n```", specs[0]) is not None
     assert parse_and_validate_framework("not json", specs[0]) is None
