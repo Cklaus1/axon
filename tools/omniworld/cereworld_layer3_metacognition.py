@@ -1,6 +1,6 @@
 """Layer-3 meta-cognition orchestrator: L2 framework -> L1 primary -> web fallback -> contradiction audit."""
 from __future__ import annotations
-import argparse, json, os, re, sys, time, urllib.request
+import argparse, json, os, re, sys, threading, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
@@ -402,6 +402,11 @@ def _has_repetition_loop(text: str) -> bool:
 
 
 def make_openai_model_fn(endpoint, model, api_key_env="", timeout_s=180, default_max_tokens=4096, max_continuations=1):
+    _tl = threading.local()
+    def _set_meta(meta):
+        _tl.last_meta = meta
+    def get_last_meta():
+        return getattr(_tl, "last_meta", None) or getattr(_fn, "last_meta", None)
     def _fn(prompt: str, temperature: float = 0.0, max_tokens: int | None = None) -> str:
         key = os.environ.get(api_key_env) if api_key_env else os.environ.get("OPENAI_API_KEY", "")
         budget = int(max_tokens or default_max_tokens)
@@ -429,9 +434,53 @@ def make_openai_model_fn(endpoint, model, api_key_env="", timeout_s=180, default
             finish_reason = data["choices"][0].get("finish_reason", "stop")
             continued = True
             hops += 1
-        _fn.last_meta = {"finish_reason": finish_reason, "truncated": finish_reason == "length",
-                         "continued": continued, "loop_broken": loop_broken, "max_tokens_sent": budget}
+        meta = {"finish_reason": finish_reason, "truncated": finish_reason == "length",
+                "continued": continued, "loop_broken": loop_broken, "max_tokens_sent": budget}
+        _set_meta(meta)
+        _fn.last_meta = meta
         return content
+    _fn.get_last_meta = get_last_meta
+    return _fn
+
+def make_dual_gpu_model_fn(endpoint_models: list[tuple[str, str]], *, api_key_env: str = "", timeout_s: int = 180,
+                           default_max_tokens: int = 4096, max_continuations: int = 1, _factory=None):
+    """Fan out across multiple OpenAI-compatible endpoints with round-robin start + automatic failover."""
+    if not endpoint_models:
+        raise ValueError("endpoint_models must not be empty")
+    factory = _factory or (lambda url, mdl: make_openai_model_fn(url, mdl, api_key_env=api_key_env, timeout_s=timeout_s,
+                                                                  default_max_tokens=default_max_tokens,
+                                                                  max_continuations=max_continuations))
+    workers = [factory(url, mdl) for url, mdl in endpoint_models]
+    _rr_lock = threading.Lock()
+    _rr_idx = [0]
+    _tl = threading.local()
+    def get_last_meta():
+        return getattr(_tl, "last_meta", None) or getattr(_fn, "last_meta", None)
+    def _fn(prompt: str, temperature: float = 0.0, max_tokens: int | None = None) -> str:
+        with _rr_lock:
+            start = _rr_idx[0] % len(workers)
+            _rr_idx[0] += 1
+        order = [(start + i) % len(workers) for i in range(len(workers))]
+        last_err: Exception | None = None
+        for rank, idx in enumerate(order):
+            try:
+                out = workers[idx](prompt, temperature=temperature, max_tokens=max_tokens)
+            except Exception as exc:
+                last_err = exc
+                continue
+            sub = getattr(workers[idx], "get_last_meta", None)
+            base_meta = dict(sub()) if callable(sub) and sub() else dict(getattr(workers[idx], "last_meta", {}) or {})
+            base_meta["endpoint_used"] = endpoint_models[idx][0]
+            base_meta["failover_used"] = bool(rank > 0)
+            _tl.last_meta = base_meta
+            _fn.last_meta = base_meta
+            try:
+                workers[idx].last_meta = base_meta
+            except Exception:
+                pass
+            return out
+        raise last_err if last_err else RuntimeError("all endpoints failed")
+    _fn.get_last_meta = get_last_meta
     return _fn
 
 def _self_test() -> dict:

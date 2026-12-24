@@ -115,6 +115,23 @@ class TestTTS(unittest.TestCase):
         assert bad["ran"] is True and bad["ok"] is False
         none = tts.run_python_tir_scratchpad("no code here")
         assert none["ran"] is False and none["ok"] is False
+    def test_adaptive_best_of_n_concurrent(self):
+        # n=3 candidates must execute concurrently (verified via threading.Barrier).
+        import threading
+        self._patch_route("best_of_n_verified")
+        barrier = threading.Barrier(3, timeout=2.0)
+        def fn(prompt, temperature=0.0, max_tokens=None):
+            barrier.wait()
+            return r"\boxed{42}"
+        r = tts.adaptive_best_of_n_answer("q", model_fn=fn, use_metacog_prompt=False, force_best_of_n=True, n_samples=3)
+        assert r["n_samples"] == 3 and r["wrong_acc"] == 0 and r["extracted_answer"] == "42"
+        # ordering preserved: candidate 0 uses temperature 0.0, later ones 0.7
+        temps = []
+        def fn2(prompt, temperature=0.0, max_tokens=None):
+            temps.append(temperature)
+            return r"\boxed{42}"
+        tts.adaptive_best_of_n_answer("q", model_fn=fn2, use_metacog_prompt=False, force_best_of_n=True, n_samples=3)
+        assert sorted(temps) == [0.0, 0.7, 0.7]
 
 class TestAntiTruncation(unittest.TestCase):
     def test_has_repetition_loop(self):
@@ -151,6 +168,27 @@ class TestAntiTruncation(unittest.TestCase):
             assert fn.last_meta["max_tokens_sent"] == 100
         finally:
             meta.urllib.request.urlopen = orig
+
+class TestDualGpuFailover(unittest.TestCase):
+    def test_round_robin_and_failover(self):
+        import cereworld_layer3_metacognition as meta
+        calls = []
+        def factory(url, model):
+            def _fn(prompt, temperature=0.0, max_tokens=None):
+                calls.append(url)
+                if url == "ep1":
+                    raise RuntimeError("down")
+                return "ok"
+            _fn.get_last_meta = lambda: {"endpoint_used": url, "failover_used": False}
+            return _fn
+        fn = meta.make_dual_gpu_model_fn([("ep1", "m1"), ("ep2", "m2")], _factory=factory)
+        # Round-robin: first call starts at ep1 -> fails over to ep2
+        assert fn("q") == "ok"
+        meta_ = fn.get_last_meta()
+        assert meta_ is not None and meta_["failover_used"] is True and meta_["endpoint_used"] == "ep2"
+        # Second call starts at ep2 (round-robin) and succeeds directly
+        assert fn("q") == "ok"
+        assert fn.get_last_meta()["failover_used"] is False
 
 class TestBench(unittest.TestCase):
     def test_full_code_block_preserved(self):

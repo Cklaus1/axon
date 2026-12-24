@@ -6,6 +6,7 @@ consistency, and split-conformal calibration. Interpreter/stdlib only.
 from __future__ import annotations
 import argparse, json, math, re, subprocess, sys
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
@@ -173,7 +174,13 @@ def _call_model(model_fn, prompt: str, temperature: float, max_tokens: int | Non
             out = str(model_fn(prompt, temperature=temperature))
         except TypeError:
             out = str(model_fn(prompt))
-    last = getattr(model_fn, "last_meta", None)
+    if hasattr(model_fn, "get_last_meta"):
+        try:
+            last = model_fn.get_last_meta()
+        except Exception:
+            last = None
+    else:
+        last = getattr(model_fn, "last_meta", None)
     if isinstance(last, dict):
         meta = dict(last)
     return out, meta
@@ -249,12 +256,20 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
         hints = [prompt] * max(1, n)
     raw: list[str] = []
     truncated_any = False
-    for i in range(n):
+    def _gen(i: int) -> tuple[int, str, bool]:
         cand_prompt = hints[i] if (oracle_fn is not None and not use_metacog_prompt and n > 1 and i < len(hints)) else prompt
         text, meta = _call_model(model_fn, cand_prompt, 0.0 if i == 0 else 0.7, max_tokens=max_tokens)
-        if meta.get("truncated"):
-            truncated_any = True
-        raw.append(text)
+        return i, text, bool(meta.get("truncated"))
+    if n > 1:
+        with ThreadPoolExecutor(max_workers=min(n, 4)) as _pool:
+            _results = list(_pool.map(_gen, range(n)))
+        _results.sort(key=lambda r: r[0])
+        raw = [t for _i, t, tr in _results]
+        truncated_any = any(tr for _i, _t, tr in _results)
+    else:
+        _i0, _t0, _tr0 = _gen(0)
+        raw = [_t0]
+        truncated_any = _tr0
     scored = [score_candidate_with_oracles(question, t, oracle_fn=oracle_fn, prm_fn=prm_fn) for t in raw]
     # TIR scratchpad verification: bonus when an executable block confirms the answer.
     if tir_math:

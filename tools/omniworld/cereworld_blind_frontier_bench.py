@@ -265,6 +265,8 @@ def main(argv=None) -> int:
     ap.add_argument("--run-live", action="store_true")
     ap.add_argument("--bench-root", default=DEFAULT_BENCH_ROOT)
     ap.add_argument("--endpoint", default=""); ap.add_argument("--model", default="")
+    ap.add_argument("--endpoint-model", action="append", default=[],
+                    help="Repeatable URL=MODEL for multi-endpoint fan-out + failover")
     ap.add_argument("--primary-dir", default=""); ap.add_argument("--framework-db", default="")
     ap.add_argument("--reranker-model", default=""); ap.add_argument("--n-samples", type=int, default=4)
     ap.add_argument("--aime-limit", type=int, default=15); ap.add_argument("--simpleqa-limit", type=int, default=30)
@@ -276,8 +278,17 @@ def main(argv=None) -> int:
         print(json.dumps(_self_test(), indent=2, sort_keys=True)); return 0
     if args.run_live:
         from cereworld_test_time_search import adaptive_best_of_n_answer, make_openai_model_fn
-        from cereworld_layer3_metacognition import _discover_manifests, make_default_web_search_fn
-        fn = make_openai_model_fn(args.endpoint, args.model)
+        from cereworld_layer3_metacognition import _discover_manifests, make_default_web_search_fn, make_dual_gpu_model_fn
+        if args.endpoint_model:
+            _pairs = []
+            for _em in args.endpoint_model:
+                if "=" not in _em:
+                    raise SystemExit(f"--endpoint-model must be URL=MODEL, got: {_em!r}")
+                _url, _mdl = _em.rsplit("=", 1)
+                _pairs.append((_url.strip(), _mdl.strip()))
+            fn = make_dual_gpu_model_fn(_pairs)
+        else:
+            fn = make_openai_model_fn(args.endpoint, args.model)
         manifests = _discover_manifests(Path(args.primary_dir)) if args.primary_dir else None
         _db = Path(args.framework_db) if args.framework_db else None
         _rer = args.reranker_model or None
