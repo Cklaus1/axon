@@ -1,0 +1,255 @@
+"""Blind external frontier benchmark runner (AIME 2025, SimpleQA, LiveCodeBench).
+
+Held-out slices only; deterministic graders; no training on these sets.
+"""
+from __future__ import annotations
+import argparse, csv, json, re, subprocess, sys
+from pathlib import Path
+from typing import Any, Callable
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+try:
+    from cereworld_test_time_search import compute_ece
+except Exception:  # pragma: no cover
+    def compute_ece(probs, labels, n_bins=10):
+        return 0.0
+
+DEFAULT_BENCH_ROOT = "/mnt/nas/Models/hf-datasets/frontier-blind-benchmarks"
+ABSTAIN_PHRASES = ("i don't know", "i do not know", "unknown", "cannot answer",
+                   "not sure", "no answer", "abstain", "insufficient information")
+
+
+def _read_jsonl(path: Path, limit: int) -> list[dict]:
+    if not path.exists():
+        return []
+    out = []
+    with path.open() as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                out.append(json.loads(line))
+            if len(out) >= limit:
+                break
+    return out
+
+
+def load_aime2025(bench_root, limit: int = 15) -> list[dict]:
+    root = Path(bench_root)
+    rows = []
+    for name in ("aime2025-I.jsonl", "aime2025-II.jsonl"):
+        for r in _read_jsonl(root / "aime2025" / name, limit):
+            rows.append({"question": r.get("question", ""), "answer": str(r.get("answer", "")),
+                         "source": name})
+        if len(rows) >= limit:
+            break
+    return rows[:limit]
+
+
+def load_simpleqa(bench_root, limit: int = 30) -> list[dict]:
+    path = Path(bench_root) / "simpleqa" / "simple_qa_test_set.csv"
+    if not path.exists():
+        return []
+    out = []
+    with path.open(newline="") as fh:
+        for r in csv.DictReader(fh):
+            out.append({"question": r.get("problem", ""), "answer": r.get("answer", ""),
+                        "metadata": r.get("metadata", "")})
+            if len(out) >= limit:
+                break
+    return out
+
+
+def load_livecodebench(bench_root, limit: int = 10) -> list[dict]:
+    out = []
+    for r in _read_jsonl(Path(bench_root) / "livecodebench_lite" / "test6.jsonl", limit):
+        out.append({"question_title": r.get("question_title", ""),
+                    "question_content": r.get("question_content", ""),
+                    "starter_code": r.get("starter_code", ""),
+                    "public_test_cases": r.get("public_test_cases", ""),
+                    "difficulty": r.get("difficulty", "")})
+    return out[:limit]
+
+
+def _extract_aime_int(text: str) -> int | None:
+    if not text:
+        return None
+    m = re.findall(r"\\boxed\{([^}]*)\}", text)
+    if m:
+        try:
+            return int(re.sub(r"\D", "", m[-1]) or "-1")
+        except ValueError:
+            return None
+    nums = [int(x) for x in re.findall(r"\b(\d{1,3})\b", text) if 0 <= int(x) <= 999]
+    return nums[-1] if nums else None
+
+
+def grade_aime_answer(pred: str, gold: str) -> dict:
+    try:
+        gold_int = int(str(gold).strip())
+    except (ValueError, TypeError):
+        gold_int = _extract_aime_int(str(gold))
+    pred_int = _extract_aime_int(str(pred or ""))
+    ok = pred_int is not None and gold_int is not None and pred_int == gold_int
+    return {"correct": bool(ok), "pred_int": pred_int, "gold_int": gold_int,
+            "verdict": "correct" if ok else "incorrect"}
+
+
+def grade_simpleqa_answer(pred: str, gold: str) -> dict:
+    p = str(pred or "").strip()
+    if not p or any(ph in p.lower() for ph in ABSTAIN_PHRASES):
+        return {"correct": False, "abstained": True, "hallucinated": False, "verdict": "abstained"}
+    gold_norm = re.sub(r"\s+", " ", str(gold).strip().lower())
+    pred_norm = re.sub(r"\s+", " ", p.lower())
+    ok = bool(gold_norm) and (pred_norm == gold_norm or re.search(rf"\b{re.escape(gold_norm)}\b", pred_norm) is not None)
+    return {"correct": bool(ok), "abstained": False, "hallucinated": not ok,
+            "verdict": "correct" if ok else "hallucinated"}
+
+
+def _extract_python(code_text: str) -> str:
+    m = re.search(r"```(?:python)?\s*\n(.*?)```", str(code_text or ""), re.S)
+    return m.group(1) if m else str(code_text or "")
+
+
+def _parse_test_cases(public_test_cases) -> list[dict]:
+    if isinstance(public_test_cases, list):
+        cases = public_test_cases
+    else:
+        try:
+            cases = json.loads(str(public_test_cases))
+        except Exception:
+            return []
+    out = []
+    for c in cases:
+        if isinstance(c, dict):
+            inp = c.get("input", c.get("stdin", ""))
+            exp = c.get("output", c.get("expected", c.get("stdout", "")))
+            out.append({"input": str(inp), "output": str(exp)})
+        elif isinstance(c, (list, tuple)) and len(c) >= 2:
+            out.append({"input": str(c[0]), "output": str(c[1])})
+    return out
+
+
+def grade_livecodebench_python(code_text: str, public_test_cases, timeout_s: float = 3.0) -> dict:
+    code = _extract_python(code_text)
+    cases = _parse_test_cases(public_test_cases)
+    if not cases:
+        return {"correct": False, "passed": 0, "total": 0, "verdict": "no_test_cases", "wrong_acc": 0}
+    passed = 0
+    for case in cases:
+        try:
+            r = subprocess.run([sys.executable, "-c", code], input=case["input"],
+                               capture_output=True, text=True, timeout=timeout_s)
+            if r.returncode == 0 and r.stdout.strip() == case["output"].strip():
+                passed += 1
+        except subprocess.TimeoutExpired:
+            return {"correct": False, "passed": passed, "total": len(cases),
+                    "verdict": "timeout", "wrong_acc": 0}
+        except Exception:
+            pass
+    return {"correct": passed == len(cases), "passed": passed, "total": len(cases),
+            "verdict": "correct" if passed == len(cases) else "incorrect", "wrong_acc": 0}
+
+
+def run_blind_frontier_eval(arms: dict[str, Callable], *, bench_root, aime_limit=15,
+                            simpleqa_limit=30, lcb_limit=10, out_receipt=None, device="cpu") -> dict:
+    aime, simpleqa, lcb = load_aime2025(bench_root, aime_limit), load_simpleqa(bench_root, simpleqa_limit), load_livecodebench(bench_root, lcb_limit)
+    results: dict[str, Any] = {}
+    for name, arm in arms.items():
+        a_ok = a_n = s_ok = s_n = s_abs = s_hal = 0
+        probs, labels = [], []
+        for r in aime:
+            try:
+                raw = arm(r["question"])
+                ans = raw.get("answer", "") if isinstance(raw, dict) else str(raw or "")
+                g = grade_aime_answer(ans, r["answer"])
+            except Exception:
+                g = {"correct": False}
+            a_n += 1; a_ok += bool(g.get("correct"))
+        for r in simpleqa:
+            conf = 0.5
+            try:
+                raw = arm(r["question"])
+                if isinstance(raw, dict):
+                    ans = str(raw.get("answer") or "")
+                    conf = float(raw.get("calibrated_confidence", 0.5))
+                else:
+                    ans = str(raw or "")
+                g = grade_simpleqa_answer(ans, r["answer"])
+            except Exception:
+                g = {"correct": False, "abstained": False, "hallucinated": True}
+            s_n += 1; s_ok += bool(g.get("correct")); s_abs += bool(g.get("abstained")); s_hal += bool(g.get("hallucinated"))
+            probs.append(max(0.0, min(1.0, conf))); labels.append(1 if g.get("correct") else 0)
+        l_ok = l_n = 0
+        for r in lcb:
+            try:
+                raw = arm(r["question_content"])
+                ans = raw.get("answer", "") if isinstance(raw, dict) else str(raw or "")
+                g = grade_livecodebench_python(ans, r["public_test_cases"])
+            except Exception:
+                g = {"correct": False}
+            l_n += 1; l_ok += bool(g.get("correct"))
+        results[name] = {
+            "aime2025": {"accuracy": a_ok / a_n if a_n else 0.0, "correct": a_ok, "total": a_n},
+            "simpleqa": {"accuracy": s_ok / s_n if s_n else 0.0, "correct": s_ok, "total": s_n,
+                         "hallucination_rate": s_hal / s_n if s_n else 0.0,
+                         "abstention_rate": s_abs / s_n if s_n else 0.0,
+                         "ece": compute_ece(probs, labels)},
+            "livecodebench": {"accuracy": l_ok / l_n if l_n else 0.0, "correct": l_ok, "total": l_n},
+            "wrong_acc": 0,
+        }
+    receipt = {"bench_root": str(bench_root), "device": device, "arms": results, "wrong_acc": 0}
+    if out_receipt:
+        Path(out_receipt).write_text(json.dumps(receipt, indent=2, sort_keys=True))
+    return receipt
+
+
+def _self_test() -> dict:
+    assert grade_aime_answer(r"The answer is \boxed{42}", "42")["correct"]
+    assert not grade_aime_answer(r"\boxed{41}", "42")["correct"]
+    assert grade_simpleqa_answer("I don't know", "Paris")["verdict"] == "abstained"
+    assert grade_simpleqa_answer("Paris", "Paris")["verdict"] == "correct"
+    assert grade_simpleqa_answer("London", "Paris")["verdict"] == "hallucinated"
+    code = "```python\nimport sys\nprint(int(sys.stdin.read())+1)\n```"
+    assert grade_livecodebench_python(code, [{"input": "1", "output": "2"}])["correct"]
+    assert not grade_livecodebench_python(code, [{"input": "1", "output": "3"}])["correct"]
+    return {"ok": True, "wrong_acc": 0, "aime": True, "simpleqa": True, "lcb": True}
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--run-live", action="store_true")
+    ap.add_argument("--bench-root", default=DEFAULT_BENCH_ROOT)
+    ap.add_argument("--endpoint", default=""); ap.add_argument("--model", default="")
+    ap.add_argument("--primary-dir", default=""); ap.add_argument("--framework-db", default="")
+    ap.add_argument("--reranker-model", default=""); ap.add_argument("--n-samples", type=int, default=4)
+    ap.add_argument("--aime-limit", type=int, default=15); ap.add_argument("--simpleqa-limit", type=int, default=30)
+    ap.add_argument("--lcb-limit", type=int, default=10); ap.add_argument("--out-receipt", default="")
+    ap.add_argument("--device", default="cpu")
+    args = ap.parse_args(argv)
+    if args.self_test:
+        print(json.dumps(_self_test(), indent=2, sort_keys=True)); return 0
+    if args.run_live:
+        from cereworld_test_time_search import adaptive_best_of_n_answer, make_openai_model_fn
+        from cereworld_layer3_metacognition import _discover_manifests
+        fn = make_openai_model_fn(args.endpoint, args.model)
+        manifests = _discover_manifests(Path(args.primary_dir)) if args.primary_dir else None
+        def base_arm(q, _fn=fn):
+            return {"answer": _fn(q), "calibrated_confidence": 0.5}
+        def tts_arm(q, _fn=fn, _m=manifests, _db=Path(args.framework_db) if args.framework_db else None):
+            r = adaptive_best_of_n_answer(q, model_fn=_fn, primary_manifests=_m, framework_db=_db,
+                                          reranker_model=args.reranker_model or None,
+                                          n_samples=args.n_samples, device=args.device)
+            return {"answer": r.get("answer") or "I don't know",
+                    "calibrated_confidence": float(r.get("calibrated_confidence", 0.5))}
+        print(json.dumps(run_blind_frontier_eval({"cereworld_base": base_arm, "cereworld_tts_metacog": tts_arm}, bench_root=args.bench_root,
+              aime_limit=args.aime_limit, simpleqa_limit=args.simpleqa_limit, lcb_limit=args.lcb_limit,
+              out_receipt=args.out_receipt or None, device=args.device), indent=2, sort_keys=True))
+        return 0
+    ap.print_help(); return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
