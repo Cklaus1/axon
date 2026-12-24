@@ -818,6 +818,7 @@ DEFAULT_OPS_MAX_TOKENS = 512
 DEFAULT_LONG_CONTEXT_CHARS = 120_000
 DEFAULT_GPU0_MAX_CHARS = 160_000   # ~40K tokens; GPU 0 Inkling-2-Mini has 1M ctx
 DEFAULT_QWEN_MAX_CHARS = 520_000   # ~130K tokens; GPU 1 Qwen3.8-Flash-Next has 262K ctx
+DEFAULT_CEREWORLD_MODEL = os.environ.get('CEREWORLD_MODEL', 'cereworld-35b')
 # Domain-aware escalation: systems/security/compiler turns may ride local GPU 1 Qwen up to
 # 1.25x the normal Qwen ceiling (650K chars) instead of stalling on slow frontier Claude.
 DEFAULT_DOMAIN_QWEN_HEADROOM = 1.25
@@ -4161,6 +4162,7 @@ class FusenRouterEngine:
         self.route_flusher = _AsyncJsonlFlusher(self.routing_log, flush_interval_s=0.5, batch_size=32)
         self.span_flusher = _AsyncJsonlFlusher(self.ledger.path, flush_interval_s=0.5, batch_size=32)
         self._lock = threading.Lock()
+        self._qwen_tee_model_cache: tuple[str, float] | None = None
         self.total_saved_usd: float = 0.0
         self._cb_failures: dict[str, int] = {}
         self._cb_open_until: dict[str, float] = {}
@@ -6462,12 +6464,39 @@ class FusenRouterEngine:
         }
         return "verified", json.dumps(obj).encode("utf-8")
 
+    def _resolve_qwen_tee_model(self) -> str:
+        env_model = os.environ.get('CERE_GPU1_MODEL')
+        if env_model:
+            return env_model
+        now = time.monotonic()
+        with self._lock:
+            cached = getattr(self, '_qwen_tee_model_cache', None)
+            if cached is not None and now - cached[1] < 30.0:
+                return cached[0]
+        model = DEFAULT_CEREWORLD_MODEL
+        url = getattr(self, 'qwen_tee_url', '') or ''
+        if url:
+            try:
+                req = urllib.request.Request(f'{url.rstrip("/")}/v1/models', method='GET')
+                with urllib.request.urlopen(req, timeout=1) as resp:
+                    payload = json.loads(resp.read().decode('utf-8', 'replace'))
+                data = payload.get('data') if isinstance(payload, dict) else None
+                if isinstance(data, list) and data and isinstance(data[0], dict):
+                    mid = data[0].get('id')
+                    if isinstance(mid, str) and mid:
+                        model = mid
+            except Exception:
+                pass
+        with self._lock:
+            self._qwen_tee_model_cache = (model, time.monotonic())
+        return model
+
     def _secondary_chat_target(
         self, fallback_model: str, base_hdrs: dict[str, str]
     ) -> tuple[str, str, dict[str, str]]:
         """Return (base_url, model_name, headers) for cross-family secondary GPU inference when configured."""
         if getattr(self, "qwen_tee_url", ""):
-            return self.qwen_tee_url, "Qwen3.8-Flash-Next", {}
+            return self.qwen_tee_url, self._resolve_qwen_tee_model(), {}
         return self.gpu0_url, fallback_model, dict(base_hdrs)
 
     def _maybe_code_sandbox_tir_gpu0(
@@ -8836,7 +8865,7 @@ class FusenRouterEngine:
                     self.stats[gear_key] = int(self.stats.get(gear_key, 0)) + 1
             if use_qwen_tee:
                 target_base_url = self.qwen_tee_url
-                up_payload = sanitize_qwen4_payload(clean_body, target_model="Qwen3.8-Flash-Next", api_shape=api_shape)
+                up_payload = sanitize_qwen4_payload(clean_body, target_model=self._resolve_qwen_tee_model(), api_shape=api_shape)
                 fwd_headers = filter_qwen_tee_headers(incoming_headers, loop_gear_enabled=loop_gear_enabled)
             else:
                 target_base_url = self.loopgate_url
@@ -9147,7 +9176,7 @@ class FusenRouterEngine:
                 fb_use_tee = bool(mdl == "claude-qwen" and self.qwen_tee_url)
                 if fb_use_tee:
                     fb_url = f"{self.qwen_tee_url}{endpoint_suffix}"
-                    fb_payload = sanitize_qwen4_payload(cand_body, target_model="Qwen3.8-Flash-Next", api_shape=api_shape)
+                    fb_payload = sanitize_qwen4_payload(cand_body, target_model=self._resolve_qwen_tee_model(), api_shape=api_shape)
                     fb_in_hdrs = filter_qwen_tee_headers(incoming_headers)
                 else:
                     fb_url = f"{self.loopgate_url}{endpoint_suffix}"
@@ -9308,7 +9337,7 @@ class FusenRouterEngine:
 
         gpu0 = getattr(self, "gpu0_url", "http://127.0.0.1:18309")
         gpu1 = getattr(self, "loopgate_url", None) or gpu0
-        gpu1_model = getattr(self, "loopgate_model", None) or "Qwen3.8-Flash-Next"
+        gpu1_model = getattr(self, "loopgate_model", None) or self._resolve_qwen_tee_model()
         return (
             _build_caller(gpu0, "Qwen4-35B-A3B", self.gpu0_token or "", allow_thinking=True),
             _build_caller(gpu1, gpu1_model, "", allow_thinking=False),

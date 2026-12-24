@@ -150,6 +150,36 @@ class FusenQwen4UnificationTests(unittest.TestCase):
             **kwargs,
         )
 
+    def test_resolve_qwen_tee_model_defaults_to_cereworld_35b_and_probes_models(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            eng = self._engine(td)
+            # (a) no /v1/models endpoint -> default
+            eng.qwen_tee_url = "http://127.0.0.1:1"
+            eng._qwen_tee_model_cache = None
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("CERE_GPU1_MODEL", None)
+                self.assertEqual(eng._resolve_qwen_tee_model(), "cereworld-35b")
+            # (b) /v1/models returns a distinct served id -> probed value wins over fallback
+            class _ModelsHandler(BaseHTTPRequestHandler):
+                def log_message(self, fmt, *args): pass
+                def do_GET(self):
+                    raw = json.dumps({"object": "list", "data": [{"id": "cereworld-35b-probed"}]}).encode()
+                    self.send_response(200); self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw))); self.end_headers(); self.wfile.write(raw)
+            srv = HTTPServer(("127.0.0.1", 0), _ModelsHandler)
+            port = srv.server_address[1]
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            try:
+                eng.qwen_tee_url = f"http://127.0.0.1:{port}"
+                eng._qwen_tee_model_cache = None
+                self.assertEqual(eng._resolve_qwen_tee_model(), "cereworld-35b-probed")
+            finally:
+                srv.shutdown(); srv.server_close()
+            # (c) env override
+            eng._qwen_tee_model_cache = None
+            with mock.patch.dict(os.environ, {"CERE_GPU1_MODEL": "env-model-1"}):
+                self.assertEqual(eng._resolve_qwen_tee_model(), "env-model-1")
+
     def test_defaults_unified_to_qwen4(self) -> None:
         self.assertEqual(fr.DEFAULT_GPU0_URL, "http://127.0.0.1:18309")
         self.assertEqual(fr.DEFAULT_MEGAPC_VLLM_MODEL, "Qwen4-35B-A3B")
@@ -340,7 +370,7 @@ class FusenQwen4UnificationTests(unittest.TestCase):
                 self.assertGreaterEqual(len(lg_cls.records), 1)
                 self.assertEqual(len(tee_cls.records), 1)
                 tee_rec = tee_cls.records[0]
-                self.assertEqual(tee_rec["body"]["model"], "Qwen3.8-Flash-Next")
+                self.assertEqual(tee_rec["body"]["model"], "Qwen4-35B-A3B")
                 self.assertNotIn("reasoning_effort", tee_rec["body"])
                 self.assertNotIn("store", tee_rec["body"])
                 self.assertNotIn("x-cere-loop-gear", tee_rec["headers"])
