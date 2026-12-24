@@ -19,6 +19,7 @@ import io
 import json
 import math
 import os
+import queue
 from pathlib import Path
 import re
 import subprocess
@@ -26,7 +27,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, Iterator
 
 import numpy as np
 from PIL import Image
@@ -484,10 +485,21 @@ class _AxonGfxDaemon:
         self._lock = threading.Lock()
         self._proc: subprocess.Popen[str] | None = None
         if Path("/dev/shm").is_dir() and os.access("/dev/shm", os.W_OK):
-            self._scratch = Path("/dev/shm/axongfx_daemon_frame")
+            self._scratch = Path("/dev/shm/axongfx_daemon_frame_slot_0")
+            self._alt_scratch = Path("/dev/shm/axongfx_daemon_frame_slot_1")
         else:
-            self._scratch = Path(tempfile.gettempdir()) / "axongfx_daemon_frame"
+            self._scratch = Path(tempfile.gettempdir()) / "axongfx_daemon_frame_slot_0"
+            self._alt_scratch = Path(tempfile.gettempdir()) / "axongfx_daemon_frame_slot_1"
         self._scratch.mkdir(parents=True, exist_ok=True)
+        self._alt_scratch.mkdir(parents=True, exist_ok=True)
+        self._slot_idx = 0
+
+    @property
+    def _active_scratch(self) -> Path:
+        # Alternate double-buffered /dev/shm slots so concurrent producer/consumer
+        # render_frame calls never clobber packed_gbuf.raw across in-flight frames.
+        self._slot_idx ^= 1
+        return self._alt_scratch if self._slot_idx == 1 else self._scratch
 
     def _bridge_bin(self) -> Path | None:
         for cand in (REPO_ROOT / "target" / "release" / "axon_gfx_bridge", REPO_ROOT / "target" / "debug" / "axon_gfx_bridge"):
@@ -529,7 +541,8 @@ class _AxonGfxDaemon:
             season_norm = str(season or "day").strip().lower()
             if season_norm not in ("day", "winter", "night"):
                 season_norm = "day"
-            cmd = f"{world_or_style} {width} {height} {cam_pos[0]:.3f} {cam_pos[1]:.3f} {cam_pos[2]:.3f} {yaw:.4f} {pitch:.4f} {self._scratch} {season_norm}\n"
+            scratch = self._active_scratch
+            cmd = f"{world_or_style} {width} {height} {cam_pos[0]:.3f} {cam_pos[1]:.3f} {cam_pos[2]:.3f} {yaw:.4f} {pitch:.4f} {scratch} {season_norm}\n"
             try:
                 proc.stdin.write(cmd)
                 proc.stdin.flush()
@@ -540,7 +553,7 @@ class _AxonGfxDaemon:
                 meta = json.loads(line)
                 if not meta.get("ok"):
                     return None
-                packed_p = self._scratch / "packed_gbuf.raw"
+                packed_p = scratch / "packed_gbuf.raw"
                 packed = None
                 if packed_p.is_file() and packed_p.stat().st_size == height * width * 12:
                     packed = np.fromfile(packed_p, dtype=np.uint8).reshape(height, width, 12)
@@ -549,14 +562,14 @@ class _AxonGfxDaemon:
                     depth_m = None
                     mat_id = None
                 else:
-                    albedo = np.frombuffer((self._scratch / "albedo.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)[:, :, :3]
-                    normal_p = self._scratch / "normal.raw"
+                    albedo = np.frombuffer((scratch / "albedo.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)[:, :, :3]
+                    normal_p = scratch / "normal.raw"
                     if normal_p.is_file() and normal_p.stat().st_size == height * width * 4:
                         normal = np.frombuffer(normal_p.read_bytes(), dtype=np.uint8).reshape(height, width, 4)
                     else:
                         normal = np.zeros((height, width, 4), dtype=np.uint8)
-                    depth_m = np.frombuffer((self._scratch / "depth_motion.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)
-                    mat_id = np.frombuffer((self._scratch / "material_id.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)
+                    depth_m = np.frombuffer((scratch / "depth_motion.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)
+                    mat_id = np.frombuffer((scratch / "material_id.raw").read_bytes(), dtype=np.uint8).reshape(height, width, 4)
                 return {
                     "albedo_rgb": albedo,
                     "normal_rgba": normal,
@@ -579,6 +592,7 @@ class _AxonGfxDaemon:
                     "pet_mounted": bool(meta.get("pet_mounted", False)),
                     "districts_populated": int(meta.get("districts_populated") or 1),
                     "packed_gbuf_12ch": packed,
+                    "single_encoder_packed": bool(meta.get("single_encoder_packed", False)),
                     "gpu_sky_composite": bool(meta.get("gpu_sky_composite", False)),
                 }
             except Exception:
@@ -715,7 +729,12 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
                 "gpu_bf16_sensory_v5": bool((stream_meta.get("fp8_sensory") or {}).get("gpu_accelerated")),
                 "gpu_sky_composite": bool(daemon_res.get("gpu_sky_composite", False)),
                 "cuda_graph": bool((stream_meta.get("fp8_sensory") or {}).get("cuda_graph", False)),
+                "single_encoder_packed": bool(daemon_res.get("single_encoder_packed", False)),
+                "jpeg_encoder": bool((stream_meta.get("fp8_sensory") or {}).get("jpeg_encoder", False)) if isinstance(stream_meta.get("fp8_sensory"), dict) else False,
+                "half_rate_gi_reused": bool((stream_meta.get("fp8_sensory") or {}).get("half_rate_gi_reused", False)) if isinstance(stream_meta.get("fp8_sensory"), dict) else False,
+                "high_prio_stream": bool((stream_meta.get("fp8_sensory") or {}).get("high_prio_stream", False)) if isinstance(stream_meta.get("fp8_sensory"), dict) else False,
             },
+            "h264_stream_url": f"/v1/cereworld/axongfx/h264_stream?world_id={wid}&style_lens={lens['id']}&season={season}&width={width}&height={height}",
             "vulkan_ms": round(daemon_res["vulkan_ms"], 2),
             "fp8_sensory": stream_meta.get("fp8_sensory"),
             "relight_lock": rel_lock,
@@ -839,6 +858,271 @@ def handle_axongfx_ws_frame(query: dict[str, Any]) -> tuple[int, str, bytes]:
     return 200, "image/jpeg", blob
 
 
+_NVENC_LOCK = threading.Lock()
+_NVENC_AVAILABLE: bool | None = None
+
+
+def _check_nvenc_available(ffmpeg_bin: str) -> bool:
+    global _NVENC_AVAILABLE
+    if _NVENC_AVAILABLE is not None:
+        return _NVENC_AVAILABLE
+    with _NVENC_LOCK:
+        if _NVENC_AVAILABLE is not None:
+            return _NVENC_AVAILABLE
+        try:
+            probe = subprocess.run(
+                [
+                    ffmpeg_bin, "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=black:s=160x96:d=0.05",
+                    "-frames:v", "1", "-c:v", "h264_nvenc", "-preset", "p1",
+                    "-gpu", "0", "-f", "null", "-",
+                ],
+                capture_output=True,
+                timeout=5,
+            )
+            _NVENC_AVAILABLE = probe.returncode == 0
+        except Exception:
+            _NVENC_AVAILABLE = False
+        return _NVENC_AVAILABLE
+
+
+def _parse_stream_query(query: dict[str, Any], max_frames: int, even_align: bool = False) -> tuple[str, dict[str, Any], str, str, int, int, tuple[float, float, float], float, float, int]:
+    wid = _safe_id(query.get("world_id"), "aethergate_frontier")
+    lens = sensory.get_style_lens(query.get("style_lens") or "photoreal_cinema")
+    season = str(query.get("season") or "day").strip().lower()
+    if season not in ("day", "winter", "night"):
+        season = "day"
+    sid = str(query.get("session_id") or "").strip() or f"axgfx-live-{wid}"
+    width, height = 480, 270
+    cam_pos = (1.8, 5.0, 12.8)
+    yaw, pitch = 0.0, -0.15
+    n = 120
+    try:
+        width = max(160, min(1280, int(query.get("width", 480))))
+        height = max(90, min(720, int(query.get("height", 270))))
+        if even_align:
+            width -= width % 2
+            height -= height % 2
+        if query.get("district_index") is not None and query.get("cx") is None:
+            d_idx = max(0, min(3, int(query.get("district_index", 0))))
+            districts = WORLD_DISTRICTS.get(wid, WORLD_DISTRICTS["aethergate_frontier"])
+            d_cfg = districts[d_idx]
+            cam_pos = _to_vec3(d_cfg.get("camera_pos"), (1.8, 5.0, 12.8))
+            yaw = float(d_cfg.get("camera_yaw", 0.0))
+            pitch = float(d_cfg.get("camera_pitch", -0.15))
+        else:
+            cam_pos = (float(query.get("cx", 1.8)), float(query.get("cy", 5.0)), float(query.get("cz", 12.8)))
+            yaw = float(query.get("yaw", 0.0))
+            pitch = float(query.get("pitch", -0.15))
+        raw_n = int(max_frames)
+        n = max(1, min(3600, raw_n if raw_n > 0 else 3600))
+    except (TypeError, ValueError):
+        n = 1
+    return wid, lens, season, sid, width, height, cam_pos, yaw, pitch, n
+
+
+def iter_axongfx_mjpeg_frames(query: dict[str, Any], max_frames: int = 120) -> Iterator[bytes]:
+    """Double-buffered async MJPEG pipeline: Vulkan producer renders frame N+1 while consumer
+    runs Sensory GPU fused relight + temporal reprojection + libturbojpeg SIMD on frame N."""
+    wid, lens, season, sid, width, height, cam_pos, yaw, pitch, n = _parse_stream_query(query, max_frames, even_align=False)
+    try:
+        jpeg_quality = max(50, min(95, int(query.get("jpeg_quality", 84))))
+    except (TypeError, ValueError):
+        jpeg_quality = 84
+    look_dev = {
+        "lens_id": lens["id"], "exposure": 0.0, "bloom_rolloff": 0.35,
+        "mist_density": 0.20, "film_grain": 0.08,
+    }
+
+    q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=2)
+    stop_ev = threading.Event()
+
+    def _producer() -> None:
+        try:
+            for _i in range(n):
+                if stop_ev.is_set():
+                    break
+                res = _AXON_DAEMON.render_frame(wid, width, height, cam_pos, yaw, pitch, season=season)
+                if res is None:
+                    break
+                while not stop_ev.is_set():
+                    try:
+                        q.put(res, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+        finally:
+            while not stop_ev.is_set():
+                try:
+                    q.put(None, timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+
+    t = threading.Thread(target=_producer, daemon=True)
+    t.start()
+    yielded = 0
+    try:
+        while True:
+            item = q.get()
+            if item is None:
+                break
+            jpeg_bytes, _meta = sensory_tl._STREAM_MANAGER.push_frame(
+                sid, item["albedo_rgb"],
+                depth_motion_rgba=item["depth_motion_rgba"],
+                material_id_rgba=item["material_id_rgba"],
+                normal_rgba=item["normal_rgba"],
+                world_id=wid, season=season, vulkan_ms=item["vulkan_ms"],
+                look_dev=look_dev, niagara_gpu=item.get("niagara_gpu"),
+                shallow_water=item.get("shallow_water"), jpeg_quality=jpeg_quality,
+                packed_gbuf_12ch=item.get("packed_gbuf_12ch"),
+            )
+            yielded += 1
+            yield jpeg_bytes
+        if yielded == 0:
+            code, ctype, blob = handle_axongfx_ws_frame({**query, "live": 1})
+            if code == 200 and ctype == "image/jpeg":
+                for _i in range(n):
+                    yield blob
+    finally:
+        stop_ev.set()
+        try:
+            while not q.empty():
+                q.get_nowait()
+        except queue.Empty:
+            pass
+        t.join(timeout=2.0)
+
+
+def iter_axongfx_h264_stream(query: dict[str, Any], max_frames: int = 120) -> Iterator[bytes]:
+    """3-stage overlapped NVENC Annex-B H.264 stream: Vulkan producer (N+2) -> Sensory GPU
+    RGB24 writer (N+1) -> persistent ffmpeg h264_nvenc (libx264 fallback) stdout streamer (N)."""
+    wid, lens, season, sid, width, height, cam_pos, yaw, pitch, n = _parse_stream_query(query, max_frames, even_align=True)
+    if not str(query.get("session_id") or "").strip():
+        sid = f"axgfx-h264-{wid}"
+
+    import shutil as _shutil
+    ffmpeg = _shutil.which("ffmpeg")
+    if not ffmpeg:
+        return
+    nvenc = _check_nvenc_available(ffmpeg)
+    enc_args = (
+        ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1",
+         "-g", "30", "-bf", "0", "-profile:v", "baseline", "-gpu", "0"]
+        if nvenc else
+        ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "30", "-profile:v", "baseline"]
+    )
+    cmd = [
+        ffmpeg, "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", "60", "-i", "pipe:0",
+        "-pix_fmt", "yuv420p", *enc_args, "-f", "h264", "pipe:1",
+    ]
+    try:
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except Exception:
+        return
+
+    q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=2)
+    stop_ev = threading.Event()
+
+    def _producer() -> None:
+        try:
+            for _i in range(n):
+                if stop_ev.is_set():
+                    break
+                res = _AXON_DAEMON.render_frame(wid, width, height, cam_pos, yaw, pitch, season=season)
+                if res is None:
+                    break
+                while not stop_ev.is_set():
+                    try:
+                        q.put(res, timeout=0.1)
+                        break
+                    except queue.Full:
+                        continue
+        finally:
+            while not stop_ev.is_set():
+                try:
+                    q.put(None, timeout=0.1)
+                    break
+                except queue.Full:
+                    continue
+
+    def _writer() -> None:
+        expected_bytes = width * height * 3
+        model, gpu_meta = sensory_tl._ensure_gpu_student()
+        try:
+            while not stop_ev.is_set():
+                try:
+                    item = q.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if item is None or proc.stdin is None:
+                    break
+                rgb24 = item["albedo_rgb"]
+                packed = item.get("packed_gbuf_12ch")
+                try:
+                    if model is not None and packed is not None and packed.ndim == 3 and packed.shape[2] == 12:
+                        temp_rgb, _fm, _lm, _tm = sensory_tl._gpu_fused_sensory_relight_temporal(
+                            model, gpu_meta, sensory_tl._STREAM_MANAGER.fp8_runner.slot_info, packed, sid,
+                            lens_id=lens["id"], season=season, exposure=0.0, bloom_rolloff=0.35,
+                            mist_density=0.20, film_grain=0.08, world_id=wid,
+                        )
+                        if temp_rgb is not None:
+                            rgb24 = temp_rgb
+                except Exception:
+                    pass
+                raw = np.ascontiguousarray(rgb24[:, :, :3], dtype=np.uint8).tobytes()
+                if len(raw) != expected_bytes:
+                    break
+                try:
+                    proc.stdin.write(raw)
+                    proc.stdin.flush()
+                except (BrokenPipeError, OSError):
+                    break
+        finally:
+            try:
+                if proc.stdin is not None:
+                    proc.stdin.close()
+            except Exception:
+                pass
+
+    t_prod = threading.Thread(target=_producer, daemon=True)
+    t_write = threading.Thread(target=_writer, daemon=True)
+    t_prod.start()
+    t_write.start()
+    try:
+        if proc.stdout is not None:
+            fd = proc.stdout.fileno()
+            while True:
+                chunk = os.read(fd, 32768)
+                if not chunk:
+                    break
+                yield chunk
+    finally:
+        stop_ev.set()
+        try:
+            while not q.empty():
+                q.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+        t_prod.join(timeout=2.0)
+        t_write.join(timeout=2.0)
+
+
 def handle_axongfx_profiler(query: dict[str, Any]) -> tuple[int, dict[str, Any]]:
     """Return real-time AxonGFX + Sensory GPU pass timings, draw calls, VRAM & KTX2 savings."""
     sid = str(query.get("session_id") or "").strip() or None
@@ -865,6 +1149,7 @@ def handle_axongfx_webrtc_track(query: dict[str, Any]) -> tuple[int, dict[str, A
         "fallback_mjpeg_url": f"/v1/cereworld/axongfx/mjpeg_stream?world_id={wid}",
         "fallback_ws_frame_url": f"/v1/cereworld/axongfx/ws_frame?live=1&world_id={wid}",
         "live_h264_keyframe_url": f"/v1/cereworld/axongfx/webrtc_h264_keyframe?world_id={wid}",
+        "live_h264_stream_url": f"/v1/cereworld/axongfx/h264_stream?world_id={wid}",
         "h264_profile": "baseline_annex_b",
         "live_video_track_ready": True,
         "vaapi_probe": vaapi_probe,
@@ -2000,6 +2285,10 @@ def run_self_test() -> dict[str, Any]:
         assert bad_ms_code == 404
         live_code, live_ct, live_blob = handle_axongfx_ws_frame({"live": 1, "world_id": "aethergate_frontier", "width": 160, "height": 96, "return_data_url": False})
         assert live_code == 200 and live_ct == "image/jpeg" and len(live_blob) > 100, (live_code, live_ct, len(live_blob))
+        mjpeg_frames = list(iter_axongfx_mjpeg_frames({"live": 1, "world_id": "aethergate_frontier", "width": 160, "height": 96}, max_frames=3))
+        assert len(mjpeg_frames) == 3 and all(f[:2] == b"\xff\xd8" for f in mjpeg_frames), len(mjpeg_frames)
+        h264_blob = b"".join(iter_axongfx_h264_stream({"live": 1, "world_id": "aethergate_frontier", "width": 160, "height": 96}, max_frames=3))
+        assert len(h264_blob) >= 8 and h264_blob[:4] in (b"\x00\x00\x00\x01", b"\x00\x00\x01"), len(h264_blob)
         sff_code, sff_pay = handle_axongfx_stream_frame(
             {"world_id": "sunset_speedway", "season": "winter", "width": 1280, "height": 720, "return_data_url": False},
             media_dir=tdir,

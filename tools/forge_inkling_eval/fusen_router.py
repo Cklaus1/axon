@@ -11734,18 +11734,35 @@ def make_handler(engine: FusenRouterEngine):
                     _q = {k: v[0] for k, v in _qs.items()}
                     _q["live"] = "1"
                     _ensure_omniworld_path()
-                    from cereworld_live_engine_api import handle_axongfx_ws_frame  # type: ignore[import-not-found]
+                    from cereworld_live_engine_api import iter_axongfx_mjpeg_frames  # type: ignore[import-not-found]
                     self.send_response(200)
                     self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
                     self.send_header("Cache-Control", "no-store, no-cache")
                     self.end_headers()
-                    for _i in range(_max_frames):
-                        _code, _ctype, _blob = handle_axongfx_ws_frame(dict(_q))
-                        if _code != 200 or _ctype != "image/jpeg":
-                            break
-                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\n\r\n")
+                    for _blob in iter_axongfx_mjpeg_frames(dict(_q), max_frames=_max_frames):
+                        self.wfile.write(b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: " + str(len(_blob)).encode("ascii") + b"\r\n\r\n")
                         self.wfile.write(_blob)
                         self.wfile.write(b"\r\n")
+                        self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                except Exception:
+                    pass
+            elif self.path == "/v1/cereworld/axongfx/h264_stream" or self.path.startswith("/v1/cereworld/axongfx/h264_stream?"):
+                try:
+                    _qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                    _max_frames = max(0, min(3600, int(_qs.get("max_frames", ["120"])[0] or 120))) if str(_qs.get("max_frames", ["120"])[0] or "120").strip() != "0" else 0
+                    _max_frames = 3600 if _max_frames == 0 else _max_frames
+                    _q = {k: v[0] for k, v in _qs.items()}
+                    _q["live"] = "1"
+                    _ensure_omniworld_path()
+                    from cereworld_live_engine_api import iter_axongfx_h264_stream  # type: ignore[import-not-found]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/H264")
+                    self.send_header("Cache-Control", "no-store, no-cache")
+                    self.end_headers()
+                    for _chunk in iter_axongfx_h264_stream(dict(_q), max_frames=_max_frames):
+                        self.wfile.write(_chunk)
                         self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError):
                     pass

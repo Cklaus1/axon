@@ -10283,7 +10283,7 @@ window.__cereAxonGfxViewport = (() => {
     overrideCamera = { pos: d.camera_pos, yaw: Number(d.camera_yaw || 0), pitch: Number(d.camera_pitch || 0), name: d.name, index: i };
     try { if (typeof camera !== 'undefined' && camera && camera.position && d.camera_pos) { camera.position.set(d.camera_pos[0], d.camera_pos[1], d.camera_pos[2]); } } catch (_) {}
     try { const t = badgeEl && badgeEl.querySelector('#agfx-badge-txt'); if (t) t.textContent = `AXONGFX + SENSORY v4 LIVE · ${d.name}`; } catch (_) {}
-    if (active) { await renderOnce(lensId); return { ok: true, district: d }; }
+    if (active) { await reconnectStream(); if (transportMode !== 'mjpeg_stream') await renderOnce(lensId); return { ok: true, district: d }; }
     return { ok: true, district: d };
   };
   const ensureOverlay = () => {
@@ -10323,8 +10323,8 @@ window.__cereAxonGfxViewport = (() => {
           session_id: sessionId || undefined,
           style_lens: targetLens,
           season,
-          width: 480,
-          height: 270,
+          width: streamW,
+          height: streamH,
           camera_pos: cp,
           camera_yaw: cyaw,
           camera_pitch: cpitch,
@@ -10347,7 +10347,7 @@ window.__cereAxonGfxViewport = (() => {
         lastMeta = d;
         const txt = badgeEl && badgeEl.querySelector('#agfx-badge-txt');
         if (txt) {
-          txt.textContent = `AXONGFX + SENSORY v4 LIVE · ${d.style_name || targetLens} · EC=${Number(d.edge_corr || 0).toFixed(3)} · ${d.render_ms}ms (Three.js Bypassed)`;
+          txt.textContent = `AXONGFX + SENSORY v9 LIVE · ${d.style_name || targetLens} · EC=${Number(d.edge_corr || 0).toFixed(3)} · ${d.render_ms}ms (Three.js Bypassed)`;
         }
       }
       return d;
@@ -10357,14 +10357,21 @@ window.__cereAxonGfxViewport = (() => {
       inflight = false;
     }
   };
-  const enable = async (nextLens) => {
-    if (nextLens) lensId = String(nextLens);
-    active = true;
-    window.__cereAxonGfxBypassThreeJs = true;
-    ensureOverlay();
-    overlay.style.display = 'flex';
-    const first = await renderOnce(lensId);
-    if (timer) clearInterval(timer);
+  let streamW = 480, streamH = 270;
+  let streamCtrl = null;
+  let lastStreamUrl = null;
+  const findHeaderEnd = (u8) => {
+    for (let i = 0; i + 3 < u8.length; i += 1) {
+      if (u8[i] === 13 && u8[i + 1] === 10 && u8[i + 2] === 13 && u8[i + 3] === 10) return i;
+    }
+    return -1;
+  };
+  const stopStream = () => {
+    if (streamCtrl) { try { streamCtrl.abort(); } catch (_) {} streamCtrl = null; }
+    if (lastStreamUrl) { try { URL.revokeObjectURL(lastStreamUrl); } catch (_) {} lastStreamUrl = null; }
+  };
+  const startBinaryPump = () => {
+    if (pumpActive) return;
     pumpActive = true;
     const pump = async () => {
       if (!pumpActive || !active) return;
@@ -10373,30 +10380,153 @@ window.__cereAxonGfxViewport = (() => {
       lastPumpTs = now;
       await renderBinaryFrame();
       const txt = badgeEl && badgeEl.querySelector('#agfx-badge-txt');
-      if (txt) txt.textContent = `AXONGFX + SENSORY v4 LIVE · ${measuredFps.toFixed(1)} FPS`;
+      if (txt) txt.textContent = `AXONGFX + SENSORY v9 LIVE · ${measuredFps.toFixed(1)} FPS (${streamW}x${streamH} · binary)`;
       if (pumpActive && active) requestAnimationFrame(() => { pump(); });
     };
     requestAnimationFrame(() => { pump(); });
+  };
+  const startMjpegStream = async () => {
+    stopStream();
+    pumpActive = false;
+    const ctrl = new AbortController();
+    streamCtrl = ctrl;
+    const qs = new URLSearchParams({
+      world_id: _initWorldId,
+      style_lens: lensId,
+      season,
+      width: String(streamW),
+      height: String(streamH),
+      max_frames: '3600',
+    });
+    if (overrideCamera) {
+      qs.set('district_index', String(activeDistrictIndex));
+      qs.set('cx', String(overrideCamera.pos[0]));
+      qs.set('cy', String(overrideCamera.pos[1]));
+      qs.set('cz', String(overrideCamera.pos[2]));
+      qs.set('yaw', String(overrideCamera.yaw));
+      qs.set('pitch', String(overrideCamera.pitch));
+    }
+    (async () => {
+      try {
+        const r = await fetch(`/v1/cereworld/axongfx/mjpeg_stream?${qs.toString()}`, { signal: ctrl.signal });
+        if (!r.ok || !r.body) {
+          if (streamCtrl === ctrl) { streamCtrl = null; if (active) startBinaryPump(); }
+          return;
+        }
+        ensureOverlay();
+        const reader = r.body.getReader();
+        const dec = new TextDecoder('latin1');
+        let buf = new Uint8Array(0);
+        let fpsT0 = performance.now();
+        let fpsN = 0;
+        let lastFrameTs = fpsT0;
+        while (active && streamCtrl === ctrl) {
+          const { done, value } = await reader.read();
+          if (done || !value) break;
+          const merged = new Uint8Array(buf.length + value.length);
+          merged.set(buf, 0);
+          merged.set(value, buf.length);
+          buf = merged;
+          while (buf.length >= 4) {
+            const hdrEnd = findHeaderEnd(buf);
+            if (hdrEnd < 0) break;
+            const hdr = dec.decode(buf.subarray(0, hdrEnd));
+            const m = hdr.match(/Content-Length:\s*(\d+)/i);
+            const clen = m ? Number(m[1]) : 0;
+            if (!clen) { buf = buf.subarray(hdrEnd + 4); continue; }
+            const total = hdrEnd + 4 + clen;
+            if (buf.length < total) break;
+            const jpg = buf.slice(hdrEnd + 4, total);
+            const url = URL.createObjectURL(new Blob([jpg], { type: 'image/jpeg' }));
+            const prevUrl = lastStreamUrl;
+            lastStreamUrl = url;
+            if (imgEl) imgEl.src = url;
+            if (prevUrl) { try { URL.revokeObjectURL(prevUrl); } catch (_) {} }
+            frameCount += 1;
+            fpsN += 1;
+            const now = performance.now();
+            const dtInst = (now - lastFrameTs) / 1000;
+            lastFrameTs = now;
+            if (fpsN === 1 && dtInst > 0 && measuredFps === 0) measuredFps = Math.min(240, 1 / dtInst);
+            if (now - fpsT0 >= 400 && fpsN > 0) {
+              measuredFps = fpsN / ((now - fpsT0) / 1000);
+              fpsT0 = now;
+              fpsN = 0;
+              const txt = badgeEl && badgeEl.querySelector('#agfx-badge-txt');
+              if (txt) txt.textContent = `AXONGFX + SENSORY v9 LIVE · ${measuredFps.toFixed(1)} FPS (${streamW}x${streamH} · mjpeg)`;
+            }
+            let nextOff = total;
+            if (buf.length >= nextOff + 2 && buf[nextOff] === 13 && buf[nextOff + 1] === 10) nextOff += 2;
+            buf = buf.subarray(nextOff);
+          }
+        }
+        if (streamCtrl === ctrl) {
+          streamCtrl = null;
+          if (active && transportMode === 'mjpeg_stream') startMjpegStream();
+        }
+      } catch (_) {
+        if (streamCtrl === ctrl) {
+          streamCtrl = null;
+          if (active) startBinaryPump();
+        }
+      }
+    })();
+    return { ok: true, transport: 'mjpeg_stream' };
+  };
+  const reconnectStream = async () => {
+    if (transportMode === 'mjpeg_stream' && active) return startMjpegStream();
+    return { ok: true };
+  };
+  const enable = async (nextLens) => {
+    if (nextLens) lensId = String(nextLens);
+    active = true;
+    window.__cereAxonGfxBypassThreeJs = true;
+    ensureOverlay();
+    overlay.style.display = 'flex';
+    const first = await renderOnce(lensId);
+    if (timer) clearInterval(timer);
+    if (transportMode === 'mjpeg_stream' && typeof window.AbortController === 'function') {
+      await startMjpegStream();
+    } else {
+      startBinaryPump();
+    }
     return first;
   };
   const disable = () => {
     active = false;
     window.__cereAxonGfxBypassThreeJs = false;
     pumpActive = false;
+    stopStream();
     if (timer) { clearInterval(timer); timer = null; }
     if (lastBlobUrl) { try { URL.revokeObjectURL(lastBlobUrl); } catch (_) {} lastBlobUrl = null; }
     if (overlay) overlay.style.display = 'none';
     return { ok: true, active: false };
   };
-  const setSeason = (nextSeason) => {
+  const getH264StreamUrl = () => `/v1/cereworld/axongfx/h264_stream?world_id=${encodeURIComponent(_initWorldId)}&style_lens=${encodeURIComponent(lensId)}&season=${encodeURIComponent(season)}&width=${streamW}&height=${streamH}`;
+  const setResolution = (w, h) => {
+    streamW = Math.max(160, Math.min(1280, Number(w) || 480));
+    streamH = Math.max(90, Math.min(720, Number(h) || 270));
+    if (active) return reconnectStream();
+    return Promise.resolve({ ok: true, width: streamW, height: streamH });
+  };
+  const setTransportMode = (mode) => {
+    const next = String(mode || 'mjpeg_stream');
+    transportMode = (next === 'binary_blob' || next === 'mjpeg_stream') ? next : 'mjpeg_stream';
+    if (active && transportMode === 'mjpeg_stream') return startMjpegStream();
+    stopStream();
+    if (active) startBinaryPump();
+    return Promise.resolve({ ok: true, transportMode });
+  };
+  const setSeason = async (nextSeason) => {
     const s = String(nextSeason || 'day');
     if (s === 'day' || s === 'winter' || s === 'night') season = s;
-    return active ? renderOnce(lensId) : Promise.resolve({ ok: true, season });
+    if (active) { await reconnectStream(); if (transportMode !== 'mjpeg_stream') await renderOnce(lensId); }
+    return { ok: true, season };
   };
-  const getMjpegUrl = () => `/v1/cereworld/axongfx/mjpeg_stream?world_id=${encodeURIComponent(_initWorldId)}&style_lens=${encodeURIComponent(lensId)}&season=${encodeURIComponent(season)}`;
+  const getMjpegUrl = () => `/v1/cereworld/axongfx/mjpeg_stream?world_id=${encodeURIComponent(_initWorldId)}&style_lens=${encodeURIComponent(lensId)}&season=${encodeURIComponent(season)}&width=${streamW}&height=${streamH}`;
   let lastBlobUrl = null;
   const renderBinaryFrame = async () => {
-    const qs = new URLSearchParams({ live: '1', world_id: _initWorldId, style_lens: lensId, season, width: '480', height: '270', yaw: String(overrideCamera ? overrideCamera.yaw : 0.0), pitch: String(overrideCamera ? overrideCamera.pitch : -0.15), district_index: String(overrideCamera ? activeDistrictIndex : 0), cx: overrideCamera && overrideCamera.pos ? String(overrideCamera.pos[0]) : '1.8', cy: overrideCamera && overrideCamera.pos ? String(overrideCamera.pos[1]) : '5.0', cz: overrideCamera && overrideCamera.pos ? String(overrideCamera.pos[2]) : '12.8' });
+    const qs = new URLSearchParams({ live: '1', world_id: _initWorldId, style_lens: lensId, season, width: String(streamW), height: String(streamH), yaw: String(overrideCamera ? overrideCamera.yaw : 0.0), pitch: String(overrideCamera ? overrideCamera.pitch : -0.15), district_index: String(overrideCamera ? activeDistrictIndex : 0), cx: overrideCamera && overrideCamera.pos ? String(overrideCamera.pos[0]) : '1.8', cy: overrideCamera && overrideCamera.pos ? String(overrideCamera.pos[1]) : '5.0', cz: overrideCamera && overrideCamera.pos ? String(overrideCamera.pos[2]) : '12.8' });
     try {
       const r = await fetch(`/v1/cereworld/axongfx/ws_frame?${qs.toString()}`);
       if (r.ok && r.headers.get('content-type') && r.headers.get('content-type').includes('image')) {
@@ -10411,13 +10541,14 @@ window.__cereAxonGfxViewport = (() => {
       return { ok: false, status: r.status };
     } catch (e) { return { ok: false, error: String(e) }; }
   };
-  const setLens = (nextLens) => {
+  const setLens = async (nextLens) => {
     lensId = String(nextLens || 'photoreal_cinema');
-    return active ? renderOnce(lensId) : Promise.resolve({ ok: true, lensId });
+    if (active) { await reconnectStream(); if (transportMode !== 'mjpeg_stream') await renderOnce(lensId); }
+    return { ok: true, lensId };
   };
   let sessionId = null;
   let season = 'day';
-  let transportMode = 'binary_blob';
+  let transportMode = 'mjpeg_stream';
   let lastProfiler = null;
   let lookDev = { exposure: 0.0, bloom_rolloff: 0.35, mist_density: 0.20, film_grain: 0.08 };
   const setLookDev = (patch) => {
@@ -10490,6 +10621,10 @@ window.__cereAxonGfxViewport = (() => {
       const qs = new URLSearchParams(window.location.search);
       const lensParam = qs.get('lens') || qs.get('style_lens') || 'photoreal_cinema';
       if (['day', 'winter', 'night'].includes(qs.get('season') || '')) season = qs.get('season');
+      if (qs.get('width') && qs.get('height')) {
+        streamW = Math.max(160, Math.min(1280, Number(qs.get('width')) || 480));
+        streamH = Math.max(90, Math.min(720, Number(qs.get('height')) || 270));
+      }
       enable(lensParam);
     }
   } catch (_) {}
@@ -10498,6 +10633,9 @@ window.__cereAxonGfxViewport = (() => {
     setLookDev,
     setSeason,
     getMjpegUrl,
+    getH264StreamUrl,
+    setResolution,
+    setTransportMode,
     renderBinaryFrame,
     openStreamSession,
     negotiateWebRTC,
@@ -10508,7 +10646,7 @@ window.__cereAxonGfxViewport = (() => {
     disable,
     setLens,
     renderOnce,
-    getState: () => ({ active, threeJsBypassed: active, lensId, season, transportMode, frameCount, measuredFps, lastMeta, lastProfiler, syncedAvatar, lastWebRtcTrack, activeDistrictIndex, activeDistrictName: overrideCamera && overrideCamera.name ? overrideCamera.name : null }),
+    getState: () => ({ active, threeJsBypassed: active, lensId, season, transportMode, frameCount, measuredFps, lastMeta, lastProfiler, syncedAvatar, lastWebRtcTrack, activeDistrictIndex, activeDistrictName: overrideCamera && overrideCamera.name ? overrideCamera.name : null, streamWidth: streamW, streamHeight: streamH }),
   };
 })();
 
