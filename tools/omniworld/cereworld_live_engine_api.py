@@ -1116,35 +1116,48 @@ def iter_axongfx_mjpeg_frames(query: dict[str, Any], max_frames: int = 120) -> I
 
 
 def iter_axongfx_h264_stream(query: dict[str, Any], max_frames: int = 120) -> Iterator[bytes]:
-    """3-stage overlapped NVENC Annex-B H.264 stream: Vulkan producer (N+2) -> Sensory GPU
-    RGB24 writer (N+1) -> persistent ffmpeg h264_nvenc (libx264 fallback) stdout streamer (N)."""
+    """3-stage overlapped NVENC Annex-B H.264: Vulkan -> Sensory NV12 -> ffmpeg pipe -> stdout."""
     wid, lens, season, sid, width, height, cam_pos, yaw, pitch, n = _parse_stream_query(query, max_frames, even_align=True)
     if not str(query.get("session_id") or "").strip():
         sid = f"axgfx-h264-{wid}"
-
     import shutil as _shutil
     ffmpeg = _shutil.which("ffmpeg")
     if not ffmpeg:
         return
     nvenc = _check_nvenc_available(ffmpeg)
+    try:
+        nvenc_gpu = str(int(getattr(sensory_tl._get_sensory_device(), 'index', 0) or 0))
+    except Exception:
+        nvenc_gpu = '0'
     enc_args = (
         ["-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ull", "-zerolatency", "1",
-         "-g", "30", "-bf", "0", "-profile:v", "baseline", "-gpu", "0"]
+         "-g", "30", "-bf", "0", "-profile:v", "baseline", "-gpu", nvenc_gpu]
         if nvenc else
         ["-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-g", "30", "-profile:v", "baseline"]
     )
     cmd = [
         ffmpeg, "-hide_banner", "-loglevel", "error",
-        "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{width}x{height}", "-r", "60", "-i", "pipe:0",
-        "-pix_fmt", "yuv420p", *enc_args, "-f", "h264", "pipe:1",
+        "-f", "rawvideo", "-pix_fmt", "nv12" if nvenc else "rgb24", "-s", f"{width}x{height}", "-r", "60", "-i", "pipe:0",
+        *([] if nvenc else ["-pix_fmt", "yuv420p"]), *enc_args, "-f", "h264", "pipe:1",
     ]
     try:
         proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except Exception:
         return
-
-    q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=2)
+    q_vk: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=2)
+    q_nv12: queue.Queue[Any] = queue.Queue(maxsize=2)
     stop_ev = threading.Event()
+    expected_bytes = (width * height * 3 // 2) if nvenc else (width * height * 3)
+    req_fmt = "nv12" if nvenc else "rgb"
+
+    def _put(q, item):
+        while not stop_ev.is_set():
+            try:
+                q.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
 
     def _producer() -> None:
         try:
@@ -1154,49 +1167,83 @@ def iter_axongfx_h264_stream(query: dict[str, Any], max_frames: int = 120) -> It
                 res = _AXON_DAEMON.render_frame(wid, width, height, cam_pos, yaw, pitch, season=season)
                 if res is None:
                     break
-                while not stop_ev.is_set():
-                    try:
-                        q.put(res, timeout=0.1)
-                        break
-                    except queue.Full:
-                        continue
-        finally:
-            while not stop_ev.is_set():
-                try:
-                    q.put(None, timeout=0.1)
+                if not _put(q_vk, res):
                     break
-                except queue.Full:
-                    continue
+        finally:
+            _put(q_vk, None)
 
-    def _writer() -> None:
-        expected_bytes = width * height * 3
+    def _cpu_nv12(rgb24) -> np.ndarray | None:
+        try:
+            a = np.ascontiguousarray(rgb24[:, :, :3], dtype=np.uint8)
+            if a.shape[0] != height or a.shape[1] != width or a.shape[0] % 2 or a.shape[1] % 2:
+                return None
+            r = a[:, :, 0].astype(np.float32)
+            g = a[:, :, 1].astype(np.float32)
+            b = a[:, :, 2].astype(np.float32)
+            y = np.clip(np.rint(0.257 * r + 0.504 * g + 0.098 * b + 16.0), 16, 235).astype(np.uint8)
+            r2 = 0.25 * (r[0::2, 0::2] + r[0::2, 1::2] + r[1::2, 0::2] + r[1::2, 1::2])
+            g2 = 0.25 * (g[0::2, 0::2] + g[0::2, 1::2] + g[1::2, 0::2] + g[1::2, 1::2])
+            b2 = 0.25 * (b[0::2, 0::2] + b[0::2, 1::2] + b[1::2, 0::2] + b[1::2, 1::2])
+            u = np.clip(np.rint(-0.148 * r2 - 0.291 * g2 + 0.439 * b2 + 128.0), 16, 240).astype(np.uint8)
+            v = np.clip(np.rint(0.439 * r2 - 0.368 * g2 - 0.071 * b2 + 128.0), 16, 240).astype(np.uint8)
+            out = np.empty((height * 3 // 2, width), dtype=np.uint8)
+            out[:height] = y
+            out[height:, 0::2] = u
+            out[height:, 1::2] = v
+            return out
+        except Exception:
+            return None
+
+    def _sensory_nv12() -> None:
         model, gpu_meta = sensory_tl._ensure_gpu_student()
         try:
             while not stop_ev.is_set():
                 try:
-                    item = q.get(timeout=0.2)
+                    item = q_vk.get(timeout=0.2)
                 except queue.Empty:
                     continue
-                if item is None or proc.stdin is None:
+                if item is None:
                     break
                 rgb24 = item["albedo_rgb"]
                 packed = item.get("packed_gbuf_12ch")
+                frame_buf: np.ndarray | None = None
                 try:
                     if model is not None and packed is not None and packed.ndim == 3 and packed.shape[2] == 12:
-                        temp_rgb, _fm, _lm, _tm = sensory_tl._gpu_fused_sensory_relight_temporal(
+                        temp, _fm, _lm, _tm = sensory_tl._gpu_fused_sensory_relight_temporal(
                             model, gpu_meta, sensory_tl._STREAM_MANAGER.fp8_runner.slot_info, packed, sid,
                             lens_id=lens["id"], season=season, exposure=0.0, bloom_rolloff=0.35,
-                            mist_density=0.20, film_grain=0.08, world_id=wid,
-                        )
-                        if temp_rgb is not None:
-                            rgb24 = temp_rgb
+                            mist_density=0.20, film_grain=0.08, world_id=wid, output_format=req_fmt)
+                        if temp is not None:
+                            if nvenc:
+                                if temp.ndim == 2 and temp.shape == (height * 3 // 2, width):
+                                    frame_buf = np.ascontiguousarray(temp, dtype=np.uint8)
+                                elif temp.ndim == 3 and temp.shape[0] == height and temp.shape[1] == width and temp.shape[2] >= 3:
+                                    frame_buf = _cpu_nv12(temp)
+                            else:
+                                if temp.ndim == 3 and temp.shape[0] == height and temp.shape[1] == width and temp.shape[2] >= 3:
+                                    frame_buf = np.ascontiguousarray(temp[:, :, :3], dtype=np.uint8)
                 except Exception:
-                    pass
-                raw = np.ascontiguousarray(rgb24[:, :, :3], dtype=np.uint8).tobytes()
-                if len(raw) != expected_bytes:
+                    frame_buf = None
+                if frame_buf is None:
+                    frame_buf = _cpu_nv12(rgb24) if nvenc else np.ascontiguousarray(rgb24[:, :, :3], dtype=np.uint8)
+                if frame_buf is None or frame_buf.nbytes != expected_bytes:
+                    continue
+                if not _put(q_nv12, frame_buf):
+                    break
+        finally:
+            _put(q_nv12, None)
+
+    def _pipe_writer() -> None:
+        try:
+            while not stop_ev.is_set():
+                try:
+                    data = q_nv12.get(timeout=0.2)
+                except queue.Empty:
+                    continue
+                if data is None or proc.stdin is None:
                     break
                 try:
-                    proc.stdin.write(raw)
+                    proc.stdin.write(memoryview(data).cast("B"))
                     proc.stdin.flush()
                 except (BrokenPipeError, OSError):
                     break
@@ -1206,42 +1253,31 @@ def iter_axongfx_h264_stream(query: dict[str, Any], max_frames: int = 120) -> It
                     proc.stdin.close()
             except Exception:
                 pass
-
-    t_prod = threading.Thread(target=_producer, daemon=True)
-    t_write = threading.Thread(target=_writer, daemon=True)
-    t_prod.start()
-    t_write.start()
+    threads = [threading.Thread(target=f, daemon=True) for f in (_producer, _sensory_nv12, _pipe_writer)]
+    for th in threads: th.start()
     try:
         if proc.stdout is not None:
             fd = proc.stdout.fileno()
             while True:
                 chunk = os.read(fd, 32768)
-                if not chunk:
-                    break
+                if not chunk: break
                 yield chunk
     finally:
         stop_ev.set()
-        try:
-            while not q.empty():
-                q.get_nowait()
-        except queue.Empty:
-            pass
+        for q in (q_vk, q_nv12):
+            try:
+                while not q.empty(): q.get_nowait()
+            except queue.Empty: pass
         try:
             if proc.poll() is None:
-                proc.terminate()
-                proc.wait(timeout=1.5)
+                proc.terminate(); proc.wait(timeout=1.5)
         except Exception:
-            try:
-                proc.kill()
-            except Exception:
-                pass
+            try: proc.kill()
+            except Exception: pass
         if proc.stdout is not None:
-            try:
-                proc.stdout.close()
-            except Exception:
-                pass
-        t_prod.join(timeout=2.0)
-        t_write.join(timeout=2.0)
+            try: proc.stdout.close()
+            except Exception: pass
+        for th in threads: th.join(timeout=2.0)
 
 
 def handle_axongfx_profiler(query: dict[str, Any]) -> tuple[int, dict[str, Any]]:

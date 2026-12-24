@@ -902,8 +902,17 @@ def _gpu_fused_sensory_relight_temporal(
     film_grain: float,
     world_id: str = "aethergate_frontier",
     force_full_gi: bool = False,
+    output_format: str = "rgb",
 ):
     """Run Sensory v9 + Material-ID Relight-Lock + Motion-Vector Temporal Reprojection on GPU with ONE upload/download."""
+    def _final_readback(gpu_u8_hwc):
+        if str(output_format).lower() == "nv12" and gpu_u8_hwc.ndim == 3 and gpu_u8_hwc.shape[0] % 2 == 0 and gpu_u8_hwc.shape[1] % 2 == 0:
+            try:
+                from cereworld_sensory_triton_post import rgb_hwc_u8_to_nv12_pinned
+                return rgb_hwc_u8_to_nv12_pinned(gpu_u8_hwc.contiguous())
+            except Exception:
+                pass
+        return _pinned_readback(gpu_u8_hwc)
     t0 = time.perf_counter()
     try:
         import torch
@@ -1052,7 +1061,7 @@ def _gpu_fused_sensory_relight_temporal(
                             "prev_gi_out": None if scene_cut else gi_compact,
                             "last_ec": ec,
                         }
-                    final_u8 = _pinned_readback(out_rgb_u8)
+                    final_u8 = _final_readback(out_rgb_u8)
                     sig_cnt = int(t_stats["sig_cnt"])
                     hero_cnt = int(t_stats["hero_cnt"])
                     water_cnt = int(t_stats["water_cnt"])
@@ -1189,7 +1198,7 @@ def _gpu_fused_sensory_relight_temporal(
                     ec_t, dis_t, flow_t, alpha_t,
                     sig_b.sum().float(), hero_b.sum().float(), water_b.sum().float(), vista_b.sum().float(),
                 ])
-                final_u8 = _pinned_readback(blended.clamp(0.0, 255.0).round().to(torch.uint8).permute(1, 2, 0).contiguous())
+                final_u8 = _final_readback(blended.clamp(0.0, 255.0).round().to(torch.uint8).permute(1, 2, 0).contiguous())
                 stats = stats_t.cpu().tolist()
                 ec = float(stats[0])
                 dis_pct = float(stats[1])
@@ -1206,7 +1215,7 @@ def _gpu_fused_sensory_relight_temporal(
                 if ec < 0.85:
                     locked_fb = torch.where(sig_m3, raw_f, torch.clamp(enh_blur + raw_hp * 0.92 + enh_hp * 0.08, 0.0, 255.0))
                     ec = float(_gpu_sobel_edge_corr_tensor(raw_f, locked_fb).item())
-                    final_u8 = _pinned_readback(locked_fb.clamp(0.0, 255.0).round().to(torch.uint8).permute(1, 2, 0).contiguous())
+                    final_u8 = _final_readback(locked_fb.clamp(0.0, 255.0).round().to(torch.uint8).permute(1, 2, 0).contiguous())
                     with _GPU_TEMPORAL_LOCK:
                         if session_id in _GPU_TEMPORAL_STATE:
                             _GPU_TEMPORAL_STATE[session_id]["prev_rgb"] = locked_fb.clone()

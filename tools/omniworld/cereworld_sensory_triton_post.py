@@ -420,6 +420,41 @@ def _sobel_ec_gpu(raw_hwc_u8: torch.Tensor, out_hwc_u8: torch.Tensor) -> float:
     return float(((ma_c * mb_c).sum() / denom).clamp(-1.0, 1.0).item())
 
 
+_NV12_PINNED_LOCAL = threading.local()
+
+def rgb_hwc_u8_to_nv12_pinned(rgb_hwc_u8: torch.Tensor) -> np.ndarray:
+    """GPU BT.601 limited-range RGB(HWC u8) -> NV12, pinned D2H (50% less traffic)."""
+    if rgb_hwc_u8.dim() != 3 or rgb_hwc_u8.shape[2] != 3:
+        raise ValueError(f"expected (H,W,3), got {tuple(rgb_hwc_u8.shape)}")
+    h, w = int(rgb_hwc_u8.shape[0]), int(rgb_hwc_u8.shape[1])
+    if h % 2 or w % 2:
+        raise ValueError(f"NV12 requires even H,W, got {h}x{w}")
+    rgb = rgb_hwc_u8.contiguous()
+    r = rgb[:, :, 0].float(); g = rgb[:, :, 1].float(); b = rgb[:, :, 2].float()
+    y = (0.257 * r + 0.504 * g + 0.098 * b + 16.0).round().clamp(16.0, 235.0).to(torch.uint8)
+    r2 = 0.25 * (r[0::2, 0::2] + r[0::2, 1::2] + r[1::2, 0::2] + r[1::2, 1::2])
+    g2 = 0.25 * (g[0::2, 0::2] + g[0::2, 1::2] + g[1::2, 0::2] + g[1::2, 1::2])
+    b2 = 0.25 * (b[0::2, 0::2] + b[0::2, 1::2] + b[1::2, 0::2] + b[1::2, 1::2])
+    u = (-0.148 * r2 - 0.291 * g2 + 0.439 * b2 + 128.0).round().clamp(16.0, 240.0).to(torch.uint8)
+    v = (0.439 * r2 - 0.368 * g2 - 0.071 * b2 + 128.0).round().clamp(16.0, 240.0).to(torch.uint8)
+    nv12_gpu = torch.empty((h * 3 // 2, w), dtype=torch.uint8, device=rgb.device)
+    nv12_gpu[:h, :] = y
+    nv12_gpu[h:, 0::2] = u
+    nv12_gpu[h:, 1::2] = v
+    cache: dict[tuple[int, int, int], torch.Tensor] | None = getattr(_NV12_PINNED_LOCAL, "cache", None)
+    if cache is None:
+        cache = {}; _NV12_PINNED_LOCAL.cache = cache
+    key = (int(rgb.device.index or 0), h, w)
+    pinned = cache.get(key)
+    if pinned is None:
+        if len(cache) >= 4:
+            cache.pop(next(iter(cache)))
+        pinned = torch.empty((h * 3 // 2, w), dtype=torch.uint8, pin_memory=True)
+        cache[key] = pinned
+    pinned.copy_(nv12_gpu, non_blocking=False)
+    return pinned.numpy().copy()
+
+
 def _self_test() -> int:
     if not HAS_TRITON or not torch.cuda.is_available():
         print("Triton/CUDA not available; skipping self-test")
@@ -457,6 +492,8 @@ def _self_test() -> int:
             assert sig_err == 0, f"signage_max_abs_err={sig_err}"
             ec = _sobel_ec_gpu(p[:, :, :3], out2)
             assert ec >= 0.90, f"edge_corr too low: {ec}"
+            nv12 = rgb_hwc_u8_to_nv12_pinned(out2)
+            assert nv12.shape == (h * 3 // 2, w) and nv12.dtype == np.uint8, f"nv12 shape/dtype {nv12.shape} {nv12.dtype}"
             # Frame 3 (sudden scene cut: invert frame)
             p_cut = p.clone()
             p_cut[:, :, :3] = 255 - p[:, :, :3]
