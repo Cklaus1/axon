@@ -45,17 +45,16 @@ def _mini_primary(tmp: Path) -> Path:
 
 class TestFrontierFrameworksTkgFactory(unittest.TestCase):
     def test_taxonomy(self) -> None:
-        specs = F.generate_framework_taxonomy(24000)
-        self.assertEqual(len(specs), 24000)
-        self.assertEqual(len({s["framework_id"] for s in specs}), 24000)
-        self.assertEqual(set(s["domain"] for s in specs), set(F.FRONTIER_TAXONOMY))
-        self.assertEqual(len(F.FRONTIER_TAXONOMY), 24)
-        self.assertTrue(all(len(v) == 20 for v in F.FRONTIER_TAXONOMY.values()))
+        specs = F.generate_framework_taxonomy(len(F.DOMAINS) * 20 * len(F.LENSES))
+        self.assertEqual(len(specs), len(F.DOMAINS) * 20 * len(F.LENSES))
+        self.assertEqual(len({s["framework_id"] for s in specs}), len(F.DOMAINS) * 20 * len(F.LENSES))
+        self.assertEqual(set(s["domain"] for s in specs), set(F.DOMAINS))
+        self.assertEqual(len(F.DOMAINS), 27)
         self.assertEqual(len(F.LENSES), 50)
         self.assertEqual(len(set(F.LENSES)), 50)
-        s48 = F.generate_framework_taxonomy(48, balanced_domains=True)
-        self.assertEqual(Counter(s["domain"] for s in s48), Counter({d: 2 for d in F.FRONTIER_TAXONOMY}))
-        s48_unbal = F.generate_framework_taxonomy(48, balanced_domains=False)
+        s48 = F.generate_framework_taxonomy(54, balanced_domains=True)
+        self.assertEqual(Counter(s["domain"] for s in s48), Counter({d: 2 for d in F.DOMAINS}))
+        s48_unbal = F.generate_framework_taxonomy(54, balanced_domains=False)
         self.assertEqual(len({s["domain"] for s in s48_unbal}), 1)
 
     def test_parse_and_holdout_guard(self) -> None:

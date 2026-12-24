@@ -566,6 +566,20 @@ def _zstd_decompress(blob: bytes, dict_bytes: bytes | None, decomp_pair=None) ->
     raise ValueError("zstd unavailable for decompression")
 
 
+
+def train_zstd_dictionary(samples: list[bytes], *, dict_size: int = 65536) -> bytes | None:
+    """Train a Zstd dictionary from raw samples; None if ineligible/unavailable."""
+    zs = _load_zstd()
+    if zs is None or not hasattr(zs, "train_dictionary"):
+        return None
+    if len(samples) < 32 or sum(len(s) for s in samples) < 32768:
+        return None
+    try:
+        obj = zs.train_dictionary(dict_size, list(samples))
+        return obj.as_bytes() if obj is not None else None
+    except Exception:
+        return None
+
 def _get_dict_bytes(conn: sqlite3.Connection) -> bytes | None:
     try:
         r = conn.execute("SELECT value FROM zstd_meta WHERE key='zstd_dict'").fetchone()
