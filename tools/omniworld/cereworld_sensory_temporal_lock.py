@@ -410,6 +410,22 @@ def _load_gpu_student_locked(_c: dict, key: str) -> tuple["object | None", dict]
         _dummy_rgba = np.zeros((270, 480, 4), dtype=np.uint8)
         for _s in ("day", "winter", "night"):
             _gpu_student_forward(model, _dummy_rgb, _dummy_rgba, _dummy_rgba, _dummy_rgba, lens_id="photoreal_cinema", season=_s, exposure=0.0, bloom_rolloff=0.35, mist_density=0.20, film_grain=0.08, world_id="aethergate_frontier", model_version=model_version)
+        # Pre-capture the CUDA graph for the canonical 11-ch sensory G-Buffer so the first
+        # fused relight call replays the graph instead of paying the one-time capture cost.
+        if model_version in ("v9_diffusion_distilled", "v9_fast32_distilled", "v8_cosmos_distilled", "v7_photoreal_unet"):
+            try:
+                import torch as _pt
+                _warm_gb = _pt.zeros((1, 11, 270, 480), device=dev, dtype=_pt.bfloat16)
+                _warm_cond = _pt.zeros((1, 24), device=dev, dtype=_pt.bfloat16)
+                _run_model_cudagraph(model, _warm_gb, _warm_cond, model_version)
+                from cereworld_sensory_triton_post import HAS_TRITON, fused_relight_temporal_triton
+                if HAS_TRITON:
+                    _wp = _pt.zeros((270, 480, 12), device=dev, dtype=_pt.uint8)
+                    _wg = _pt.zeros((3, 270, 480), device=dev, dtype=_pt.bfloat16)
+                    _wr, _wd, _, _ = fused_relight_temporal_triton(_wp, _wg, None, None, False, is_v9=True, season_code=0)
+                    fused_relight_temporal_triton(_wp, _wg, _wr, _wd, True, is_v9=True, season_code=0)
+            except Exception as _warm_exc:
+                sys.stderr.write(f"[sensory_warmup] warning: {_warm_exc}\n")
         torch.cuda.synchronize(dev)
         v6_leak = 0.0
         try:
@@ -897,7 +913,7 @@ def _gpu_fused_sensory_relight_temporal(
                         p9_lo = Fn.interpolate(
                             p_gpu[:, :, :9].permute(2, 0, 1).unsqueeze(0).to(torch.bfloat16) * inv255,
                             size=(270, 480), mode="bilinear", align_corners=False,
-                        )[0]
+                        )[0].to(torch.bfloat16)
                         m_lo = Fn.interpolate(
                             p_gpu[:, :, 9:12].permute(2, 0, 1).unsqueeze(0).float(),
                             size=(270, 480), mode="nearest",
