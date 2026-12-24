@@ -4116,6 +4116,26 @@ def record_escalation(
     sft_key = _sha256(prompt_clean, chosen_clean)
     sft_written = _append_jsonl_dedup(p["sft"], sft_row, sft_key)
 
+    # Lane 2: best-effort verified tacit-knowledge distillation into the TKG.
+    # verify_ok/approved are guaranteed True above; never break recording.
+    tkg_written = False
+    try:
+        _omni_dir = str(Path(__file__).resolve().parents[1] / "omniworld")
+        if _omni_dir not in sys.path:
+            sys.path.insert(0, _omni_dir)
+        from tkg_lane2_escalation_distiller import (
+            distill_verified_escalation_to_tkg,
+        )
+        _tkg_result = distill_verified_escalation_to_tkg(
+            tkg_db=forge_dir / "kg" / "tkg_coding_super_v2.sqlite",
+            prompt=prompt_clean, chosen_diff=chosen_clean,
+            verify_error=err_clean, domain=domain, repo=repo,
+            verify_cmd=verify_cmd, escalation_id=escalation_id or "",
+            verify_ok=True, approved=True)
+        tkg_written = bool(_tkg_result.get("written"))
+    except Exception:
+        tkg_written = False
+
     receipt = {
         "schema": "axon.micode_first_receipt/1",
         "ts_et": ts_et,
@@ -4131,6 +4151,7 @@ def record_escalation(
         "review_verdict": "APPROVE",
         "dpo_written": dpo_written,
         "sft_written": sft_written,
+        "tkg_written": tkg_written,
     }
     _append_jsonl(p["receipts"], receipt)
 
@@ -4148,6 +4169,7 @@ def record_escalation(
         "escalation_id": escalation_id,
         "dpo_written": dpo_written,
         "sft_written": sft_written,
+        "tkg_written": tkg_written,
         "dpo_path": str(p["dpo"]),
         "sft_path": str(p["sft"]),
         "receipt_path": str(p["receipts"]),
