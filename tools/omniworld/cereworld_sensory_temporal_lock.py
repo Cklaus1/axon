@@ -989,20 +989,23 @@ def _gpu_fused_sensory_relight_temporal(
                     warped_rgb = Fn.grid_sample(prev_rgb, grid, mode="bilinear", padding_mode="border", align_corners=True)[0]
                     warped_depth = Fn.grid_sample(prev_depth, grid, mode="bilinear", padding_mode="border", align_corners=True)[0, 0]
                     oob = ((xx - vx) < 0.0) | ((xx - vx) > float(w - 1)) | ((yy - vy) < 0.0) | ((yy - vy) > float(h - 1))
-                    luma_diff = torch.abs(locked.mean(dim=0) - warped_rgb.mean(dim=0)) / 255.0
-                    disoccluded = oob | (torch.abs(depth - warped_depth) > 0.08) | (luma_diff > 0.35)
+                    rgb_diff = torch.abs(locked - warped_rgb).mean(dim=0) / 255.0
+                    disoccluded = oob | (torch.abs(depth - warped_depth) > 0.04) | (rgb_diff > 0.14)
                     alpha = torch.full((h, w), 0.28, device=dev, dtype=torch.float32)
                     alpha = torch.where(hero_b, torch.clamp(alpha, min=0.42), alpha)
                     alpha = torch.where(sig_b, torch.clamp(alpha, max=0.18), alpha)
                     alpha = torch.where(disoccluded, torch.full_like(alpha, 0.92), alpha)
                     blended = torch.clamp(warped_rgb * (1.0 - alpha.unsqueeze(0)) + locked * alpha.unsqueeze(0), 0.0, 255.0)
+                    # Zero-sync GPU scene-cut reset: hard-reset to locked frame on camera cuts/teleports
+                    cut_mask = disoccluded.float().mean() > 0.18
+                    blended = torch.where(cut_mask, locked, blended)
                     # Keep signage verbatim exact after temporal blend
                     blended = torch.where(sig_m3, raw_f, blended)
                     frame_idx = int(st["frame_idx"]) + 1
                     reprojected = True
-                    dis_t = disoccluded.float().mean() * 100.0
+                    dis_t = torch.where(cut_mask, torch.tensor(100.0, device=dev, dtype=torch.float32), disoccluded.float().mean() * 100.0)
                     flow_t = torch.sqrt(vx * vx + vy * vy).mean()
-                    alpha_t = alpha.mean()
+                    alpha_t = torch.where(cut_mask, torch.tensor(1.0, device=dev, dtype=torch.float32), alpha.mean())
                 _GPU_TEMPORAL_STATE[session_id] = {
                     "prev_rgb": blended.clone(),
                     "prev_depth": depth.clone(),
@@ -1019,6 +1022,8 @@ def _gpu_fused_sensory_relight_temporal(
             ])
             final_u8 = blended.clamp(0.0, 255.0).round().to(torch.uint8).permute(1, 2, 0).contiguous().cpu().numpy()
             stats = stats_t.cpu().tolist()
+            if float(stats[1]) >= 99.5 and session_id in _GPU_TEMPORAL_STATE:
+                _GPU_TEMPORAL_STATE[session_id]['prev_gi_out'] = None
             ec = float(stats[0])
             if ec < 0.85:
                 locked_fb = torch.where(sig_m3, raw_f, torch.clamp(enh_blur + raw_hp * 0.92 + enh_hp * 0.08, 0.0, 255.0))
