@@ -65,6 +65,7 @@ RSI_EXTRA_DOMAINS: Tuple[str, ...] = (
     "control", "codec", "timeseries", "graph", "hypernet",
     "pde_field", "olm_pde_world", "causal_uplift", "formal_prover",
     "frozen_backbone_graft",
+    "long_ctx_sparse_attn",
 ) + GEN_DOMAINS + SYSTEMS_DOMAINS
 
 # ---------------------------------------------------------------------------
@@ -1197,6 +1198,172 @@ class CandidateOperator(TokenMixerContract):
         return x + self.alpha * delta
 ''',
 
+    "graft_zero_init_dosa_pooled_topk": '''
+class CandidateOperator(TokenMixerContract):
+    """Zero-init DoSA++ pooled top-K graft; alpha=0 => identity."""
+    operator_kind = "token_mixer"
+    domain_mode = "frozen_backbone_graft"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.n_heads = n_heads
+        self.hd = max(4, d_model // n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.q_proj = nn.Linear(d_model, n_heads * self.hd, bias=False)
+        self.k_proj = nn.Linear(d_model, n_heads * self.hd, bias=False)
+        self.v_proj = nn.Linear(d_model, n_heads * self.hd, bias=False)
+        self.o_proj = nn.Linear(n_heads * self.hd, d_model, bias=False)
+        self.pool_conv = nn.Conv1d(n_heads * self.hd, n_heads * self.hd, kernel_size=4, groups=n_heads * self.hd, bias=False)
+        self.alpha = nn.Parameter(torch.zeros(1))
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        q = self.q_proj(h).view(B, T, self.n_heads, self.hd).transpose(1, 2)
+        k = self.k_proj(h).view(B, T, self.n_heads, self.hd).transpose(1, 2)
+        v = self.v_proj(h).view(B, T, self.n_heads, self.hd).transpose(1, 2)
+        q_flat = q.transpose(1, 2).reshape(B, T, self.n_heads * self.hd)
+        pooled = self.pool_conv(F.pad(q_flat.transpose(1, 2), (3, 0))).transpose(1, 2)
+        q_pool = (0.5 * q_flat + 0.5 * pooled).view(B, T, self.n_heads, self.hd).transpose(1, 2)
+        pos = torch.arange(T, device=x.device)
+        causal = pos.unsqueeze(1) >= pos.unsqueeze(0)
+        scores = torch.matmul(q_pool, k.transpose(-2, -1)) / math.sqrt(self.hd)
+        scores = scores.masked_fill(~causal, -1e4)
+        kk = min(T, max(8, T // 4))
+        top_scores, top_idx = torch.topk(scores, k=kk, dim=-1)
+        b_idx = torch.arange(B, device=x.device).view(B, 1, 1, 1)
+        h_idx = torch.arange(self.n_heads, device=x.device).view(1, self.n_heads, 1, 1)
+        top_k = k[b_idx, h_idx, top_idx]
+        top_v = v[b_idx, h_idx, top_idx]
+        rerank = torch.matmul(q.unsqueeze(-2), top_k.transpose(-2, -1)).squeeze(-2) / math.sqrt(self.hd)
+        rerank = rerank.masked_fill(top_idx > pos.view(1, 1, T, 1), -1e4)
+        out_top = torch.matmul(torch.softmax(rerank, dim=-1).unsqueeze(-2), top_v).squeeze(-2)
+        local_mask = causal & ((pos.unsqueeze(1) - pos.unsqueeze(0)) < 4)
+        lscores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.hd)
+        lscores = lscores.masked_fill(~local_mask, -1e4)
+        out_local = torch.matmul(torch.softmax(lscores, dim=-1), v)
+        merged = 0.5 * out_top + 0.5 * out_local
+        delta = self.o_proj(merged.transpose(1, 2).reshape(B, T, self.n_heads * self.hd))
+        return x + self.alpha * delta
+''',
+
+    "dosa_query_fold_single_load_attn": '''
+class CandidateOperator(TokenMixerContract):
+    """DoSA++ query-folded coarse scoring + single-pass top-K rerank + local window (strictly causal)."""
+    operator_kind = "token_mixer"
+    domain_mode = "long_ctx_sparse_attn"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.n_heads = n_heads
+        self.hd = max(4, d_model // n_heads)
+        self.q_proj = nn.Linear(d_model, n_heads * self.hd, bias=False)
+        self.k_proj = nn.Linear(d_model, n_heads * self.hd, bias=False)
+        self.v_proj = nn.Linear(d_model, n_heads * self.hd, bias=False)
+        self.o_proj = nn.Linear(n_heads * self.hd, d_model, bias=False)
+        self.norm = nn.LayerNorm(d_model)
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        q = self.q_proj(h).view(B, T, self.n_heads, self.hd).transpose(1, 2)
+        k = self.k_proj(h).view(B, T, self.n_heads, self.hd).transpose(1, 2)
+        v = self.v_proj(h).view(B, T, self.n_heads, self.hd).transpose(1, 2)
+        # Strictly causal query folding across adjacent past queries (left-pad T by 3).
+        q_pad = F.pad(q, (0, 0, 3, 0))
+        q_fold = 0.5 * q + 0.125 * (q_pad[:, :, 3:, :] + q_pad[:, :, 2:-1, :] + q_pad[:, :, 1:-2, :] + q_pad[:, :, :-3, :])
+        pos = torch.arange(T, device=x.device)
+        causal = pos.unsqueeze(1) >= pos.unsqueeze(0)
+        scores = torch.matmul(q_fold, k.transpose(-2, -1)) / math.sqrt(self.hd)
+        scores = scores.masked_fill(~causal, -1e4)
+        kk = min(T, max(8, T // 4))
+        top_scores, top_idx = torch.topk(scores, k=kk, dim=-1)
+        b_idx = torch.arange(B, device=x.device).view(B, 1, 1, 1)
+        h_idx = torch.arange(self.n_heads, device=x.device).view(1, self.n_heads, 1, 1)
+        top_k = k[b_idx, h_idx, top_idx]
+        top_v = v[b_idx, h_idx, top_idx]
+        rerank = torch.matmul(q.unsqueeze(-2), top_k.transpose(-2, -1)).squeeze(-2) / math.sqrt(self.hd)
+        rerank = rerank.masked_fill(top_idx > pos.view(1, 1, T, 1), -1e4)
+        out_top = torch.matmul(torch.softmax(rerank, dim=-1).unsqueeze(-2), top_v).squeeze(-2)
+        local_mask = causal & ((pos.unsqueeze(1) - pos.unsqueeze(0)) < 4)
+        lscores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.hd)
+        lscores = lscores.masked_fill(~local_mask, -1e4)
+        out_local = torch.matmul(torch.softmax(lscores, dim=-1), v)
+        merged = 0.5 * out_top + 0.5 * out_local
+        return x + self.o_proj(merged.transpose(1, 2).reshape(B, T, self.n_heads * self.hd))
+''',
+
+    "dosa_block_pooled_rerank_attn": '''
+class CandidateOperator(TokenMixerContract):
+    """DoSA++ block-pooled causal routing + exact top-K rerank + gated local window."""
+    operator_kind = "token_mixer"
+    domain_mode = "long_ctx_sparse_attn"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.n_heads = n_heads
+        self.hd = max(4, d_model // n_heads)
+        self.q_proj = nn.Linear(d_model, n_heads * self.hd, bias=False)
+        self.k_proj = nn.Linear(d_model, n_heads * self.hd, bias=False)
+        self.v_proj = nn.Linear(d_model, n_heads * self.hd, bias=False)
+        self.o_proj = nn.Linear(n_heads * self.hd, d_model, bias=False)
+        self.gate = nn.Linear(d_model, 1)
+        self.norm = nn.LayerNorm(d_model)
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        q = self.q_proj(h).view(B, T, self.n_heads, self.hd).transpose(1, 2)
+        k = self.k_proj(h).view(B, T, self.n_heads, self.hd).transpose(1, 2)
+        v = self.v_proj(h).view(B, T, self.n_heads, self.hd).transpose(1, 2)
+        # Strictly causal neighboring-query pooling (left-pad T by 3).
+        q_pad = F.pad(q, (0, 0, 3, 0))
+        q_pool = 0.5 * q + 0.125 * (q_pad[:, :, 3:, :] + q_pad[:, :, 2:-1, :] + q_pad[:, :, 1:-2, :] + q_pad[:, :, :-3, :])
+        pos = torch.arange(T, device=x.device)
+        causal = pos.unsqueeze(1) >= pos.unsqueeze(0)
+        # Strictly-past completed key block summaries (block_id_k < block_id_q => zero future leak).
+        block = 4
+        nb = (T + block - 1) // block
+        k_pad = F.pad(k, (0, 0, 0, nb * block - T))
+        k_blocks = k_pad.view(B, self.n_heads, nb, block, self.hd).mean(dim=3)
+        q_blk = pos // block
+        k_blk = torch.arange(nb, device=x.device)
+        past_blk_mask = q_blk.unsqueeze(1) > k_blk.unsqueeze(0)
+        bscores = torch.matmul(q_pool, k_blocks.transpose(-2, -1)) / math.sqrt(self.hd)
+        bscores = bscores.masked_fill(~past_blk_mask.unsqueeze(0).unsqueeze(0), 0.0)
+        b_prior = bscores.repeat_interleave(block, dim=-1)[:, :, :, :T]
+        scores = torch.matmul(q_pool, k.transpose(-2, -1)) / math.sqrt(self.hd) + 0.5 * b_prior
+        scores = scores.masked_fill(~causal, -1e4)
+        kk = min(T, max(8, T // 4))
+        top_scores, top_idx = torch.topk(scores, k=kk, dim=-1)
+        b_idx = torch.arange(B, device=x.device).view(B, 1, 1, 1)
+        h_idx = torch.arange(self.n_heads, device=x.device).view(1, self.n_heads, 1, 1)
+        top_k = k[b_idx, h_idx, top_idx]
+        top_v = v[b_idx, h_idx, top_idx]
+        rerank = torch.matmul(q.unsqueeze(-2), top_k.transpose(-2, -1)).squeeze(-2) / math.sqrt(self.hd)
+        rerank = rerank.masked_fill(top_idx > pos.view(1, 1, T, 1), -1e4)
+        out_top = torch.matmul(torch.softmax(rerank, dim=-1).unsqueeze(-2), top_v).squeeze(-2)
+        local_mask = causal & ((pos.unsqueeze(1) - pos.unsqueeze(0)) < 4)
+        lscores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.hd)
+        lscores = lscores.masked_fill(~local_mask, -1e4)
+        out_local = torch.matmul(torch.softmax(lscores, dim=-1), v)
+        merged = 0.5 * out_top + 0.5 * out_local
+        gate = torch.sigmoid(self.gate(h))
+        return x + gate * self.o_proj(merged.transpose(1, 2).reshape(B, T, self.n_heads * self.hd))
+''',
+
 }
 
 # Merge the 14 generative domains' seeds into the RSI seed registry.
@@ -1840,6 +2007,87 @@ def eval_operator_rsi_domain(
             "loss_drop_pct": round(float(loss_drop_pct), 4),
         }
 
+    if domain == "long_ctx_sparse_attn":
+        torch.manual_seed(seed)
+        gen_tr = torch.Generator().manual_seed(seed)
+        gen_va = torch.Generator().manual_seed(seed + 1337)
+        T_bench = max(int(seq_len), 128)
+        in_dim, out_dim = 16, 8
+        model = MiniRSIBackbone(op_cls, in_dim=in_dim, out_dim=out_dim, d_model=d_model, n_layers=n_layers, n_heads=4).to(device)
+        opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+        def _needle_batch(gen, bs):
+            x = 0.1 * torch.randn(bs, T_bench, in_dim, generator=gen).to(device)
+            y = torch.full((bs, T_bench), -100, dtype=torch.long, device=device)
+            qpos = []
+            half = T_bench // 2
+            n_needles = 6
+            for b in range(bs):
+                k_perm = torch.randperm(half, generator=gen)[:n_needles].tolist()
+                q_perm = (half + torch.randperm(max(1, T_bench - half), generator=gen)[:n_needles]).tolist()
+                for j, (kp, qp) in enumerate(zip(k_perm, q_perm)):
+                    val = int(torch.randint(0, out_dim, (1,), generator=gen).item())
+                    # Orthogonal 4D key tag in dims 0..3; one-hot value payload in dims 4..11 at key pos; query flag in dim 12.
+                    key_vec = torch.zeros(4, device=device)
+                    key_vec[j % 4] = 2.0 if j < 4 else -2.0
+                    x[b, kp, :4] = key_vec
+                    x[b, kp, 4 + val] = 2.0
+                    x[b, qp, :4] = key_vec
+                    x[b, qp, 12] = 2.0
+                    y[b, qp] = val
+                    qpos.append((b, qp))
+            return x, y, qpos
+        t0 = time.perf_counter()
+        model.train()
+        for _ in range(steps):
+            x, y, qpos = _needle_batch(gen_tr, batch_size)
+            opt.zero_grad(set_to_none=True)
+            logits = model(x)
+            loss = F.cross_entropy(logits.reshape(-1, out_dim), y.reshape(-1), ignore_index=-100)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            opt.step()
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        wall_s = max(1e-4, time.perf_counter() - t0)
+        speed = (steps * batch_size * T_bench) / wall_s
+        model.eval()
+        losses, accs = [], []
+        with torch.no_grad():
+            for _ in range(4):
+                x, y, qpos = _needle_batch(gen_va, batch_size)
+                logits = model(x)
+                losses.append(float(F.cross_entropy(logits.reshape(-1, out_dim), y.reshape(-1), ignore_index=-100).item()))
+                preds = logits.argmax(dim=-1)
+                accs.append(float(torch.stack([preds[b, qp] == y[b, qp] for b, qp in qpos]).float().mean().item()) if qpos else 0.0)
+        val_loss = sum(losses) / len(losses)
+        needle_acc = max(0.0, min(1.0, sum(accs) / len(accs)))
+        capability = max(0.0, min(1.0, needle_acc))
+        iso_score = max(0.1, (needle_acc + 1.0 / (1.0 + val_loss)) * math.log1p(speed / 1000.0))
+        prh = {"prh_align": 0.0, "sigreg_iso": 1.0}
+        if prh_fn is not None:
+            try:
+                prh = prh_fn(op_cls, device=device, d_model=d_model, n_heads=4, seed=seed, trained_op=model.blocks[0])
+            except TypeError:
+                prh = prh_fn(op_cls, device=device, d_model=d_model, n_heads=4, seed=seed)
+        sigreg_iso = float(prh.get("sigreg_iso", 1.0)) if isinstance(prh, dict) else 1.0
+        if not (0.0 < sigreg_iso <= 1.0):
+            sigreg_iso = 1.0
+        return {
+            "domain": domain,
+            "iso_score": round(float(iso_score), 4),
+            "speed": round(float(speed), 1),
+            "speed_unit": "tok/s",
+            "capability": round(float(capability), 4),
+            "primary_str": f"needle_acc={needle_acc:.4f} val_loss={val_loss:.4f} T={T_bench}",
+            "wall_s": round(float(wall_s), 3),
+            "params": int(sum(p.numel() for p in model.parameters())),
+            "prh_align": float(prh.get("prh_align", 0.0)) if isinstance(prh, dict) else 0.0,
+            "sigreg_iso": round(float(sigreg_iso), 4),
+            "needle_acc": round(float(needle_acc), 4),
+            "val_loss": round(float(val_loss), 4),
+            "seq_len": int(T_bench),
+        }
+
     torch.manual_seed(seed)
     gen_tr = torch.Generator().manual_seed(seed)
     gen_va = torch.Generator().manual_seed(seed + 1337)
@@ -2413,6 +2661,7 @@ def run_self_test() -> Dict[str, Any]:
         "causal_uplift": "causal_dragonnet_propensity_mixer",
         "formal_prover": "prover_tree_belief_gru",
         "frozen_backbone_graft": "graft_zero_init_causal_conv_gate",
+        "long_ctx_sparse_attn": "dosa_query_fold_single_load_attn",
     }
     # Add one representative seed per generative domain (first seed whose
     # source declares a matching domain_mode) so the self-test covers all

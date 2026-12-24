@@ -48,7 +48,9 @@ DEFAULT_LEDGER_PATH = Path("/var/lib/axon-forge/telemetry/archevolve_llm_synth_l
 DEFAULT_CHAT_URL = "http://127.0.0.1:18496/v1/chat/completions"
 
 DOMAIN_PAPER_QUERIES: dict[str, str] = {
-    "llm": "state space OR linear attention OR delta rule OR mamba OR gated recurrence OR token mixer",
+    "llm": 'state space OR linear attention OR delta rule OR mamba OR gated recurrence OR token mixer OR "sparse attention" OR "query pooling" OR DoSA',
+    "frozen_backbone_graft": '"frozen backbone" OR adapter OR "sparse attention" OR DoSA OR "query pooling" OR "query folding" OR reranking',
+    "long_ctx_sparse_attn": '"sparse attention" OR DoSA OR "query folding" OR "query pooling" OR reranking OR "block sparse" OR "long context"',
     "world": "world model OR JEPA OR latent dynamics OR counterfactual rollout OR predictive coding",
     "olm_pde_world": "neural operator OR PDE OR Fourier neural OR predictor corrector OR spectral",
     "verifier": "process reward OR verifier OR calibration OR critic OR uncertainty estimation",
@@ -76,6 +78,15 @@ DOMAIN_OBJECTIVE_HINTS: dict[str, str] = {
     "structured_gen": (
         "Target high syntax validity (syn) and token accuracy (acc) via causal stack/depth-gated "
         "recurrence, bracket/nesting state tracking, and orthogonal state transitions."
+    ),
+    "frozen_backbone_graft": (
+        "DoSA++ Query Folding, Neighboring Query Pooling and Single-Load Reranking grafted onto a "
+        "frozen backbone with zero-init gating so step-0 output is identity; strictly causal sparse top-K attention."
+    ),
+    "long_ctx_sparse_attn": (
+        "DoSA++ Query Folding, Neighboring Query Pooling and Single-Load Reranking for long-context "
+        "sparse attention: causal query folding, neighboring-query pooling, coarse top-K selection "
+        "and single-pass reranked causal attention with local window."
     ),
 }
 
