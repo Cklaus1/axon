@@ -235,13 +235,14 @@ def main(argv=None) -> int:
     ap.add_argument("--reranker-model", default=""); ap.add_argument("--n-samples", type=int, default=4)
     ap.add_argument("--aime-limit", type=int, default=15); ap.add_argument("--simpleqa-limit", type=int, default=30)
     ap.add_argument("--lcb-limit", type=int, default=10); ap.add_argument("--out-receipt", default="")
+    ap.add_argument("--enable-web", action="store_true")
     ap.add_argument("--device", default="cpu")
     args = ap.parse_args(argv)
     if args.self_test:
         print(json.dumps(_self_test(), indent=2, sort_keys=True)); return 0
     if args.run_live:
         from cereworld_test_time_search import adaptive_best_of_n_answer, make_openai_model_fn
-        from cereworld_layer3_metacognition import _discover_manifests
+        from cereworld_layer3_metacognition import _discover_manifests, make_default_web_search_fn
         fn = make_openai_model_fn(args.endpoint, args.model)
         manifests = _discover_manifests(Path(args.primary_dir)) if args.primary_dir else None
         _db = Path(args.framework_db) if args.framework_db else None
