@@ -145,6 +145,28 @@ def extract_entity_phrases(question: str, max_phrases: int = 3) -> list[str]:
     return out
 
 
+def extract_bridge_entities(question: str, hop1_hits: list[dict], *, max_entities: int = 2) -> list[str]:
+    if not hop1_hits or max_entities <= 0:
+        return []
+    ql = (question or "").lower()
+    text = " ".join(f"{h.get('title','')} {str(h.get('body',''))[:400]}" for h in hop1_hits[:3] if isinstance(h, dict))
+    out: list[str] = []
+    seen: set[str] = set()
+    for cand in extract_entity_phrases(text, max_phrases=max(3, max_entities * 3)):
+        toks = re.findall(r"[A-Za-z0-9]+", cand)
+        if not toks:
+            continue
+        if cand.lower() in ql or all(t.lower() in ql for t in toks):
+            continue
+        if cand.lower() in seen:
+            continue
+        seen.add(cand.lower())
+        out.append(cand)
+        if len(out) >= max_entities:
+            break
+    return out
+
+
 def _fts_query_from_question(question: str, max_terms: int = 4) -> str:
     qs = extract_search_queries(question, max_terms=max_terms)
     return " AND ".join(f'"{q}"' for q in qs[:2]) if len(qs) >= 2 else (f'"{qs[0]}"' if qs else "")
@@ -170,6 +192,7 @@ def retrieve_metacog_context(
     vector_index_dirs: dict[str, Path] | None = None,
     reranker_model: str | None = None,
     reranker_min_score: float = -1.5,
+    max_hops: int = 2,
 ) -> dict:
     assert_device_safe(device)
     _assert_safe_text(question)
@@ -286,6 +309,47 @@ def retrieve_metacog_context(
             seen.add(k)
             dedup.append(h)
     l1_hits = dedup[:max_l1]
+    bridge_entities: list[str] = []
+    hop2_hits_added = 0
+    if max_hops >= 2 and l1_hits:
+        _h2_ts = time.perf_counter()
+        bridge_entities = extract_bridge_entities(question, l1_hits, max_entities=2)
+        existing_keys = {(h.get("body_sha256") or h.get("fact_sha") or "", h.get("title", ""), str(h.get("body", ""))[:80]) for h in l1_hits}
+        for be in bridge_entities:
+            clean_toks = re.findall(r"[A-Za-z0-9]+", be)
+            if not clean_toks:
+                continue
+            title_q = f'title:{" ".join(clean_toks)}' if len(clean_toks) == 1 else f'title:"{" ".join(clean_toks)}"'
+            new_hits = _query_manifests_parallel(title_q)
+            if not new_hits and len(clean_toks) >= 2:
+                new_hits = _query_manifests_parallel(" AND ".join(f'"{t}"' for t in clean_toks[:3]))
+            if not new_hits:
+                new_hits = _query_manifests_parallel(f'"{be}"')
+            for db in (compact_dbs or []):
+                if Path(db).exists():
+                    try:
+                        q2 = f'"{be}"' if len(clean_toks) >= 2 else f'"{clean_toks[0]}"'
+                        for _h in query_compact_tkg(Path(db), q2, limit=max(2, max_l1), allowed_tiers=ALLOWED_TIERS):
+                            if isinstance(_h, dict):
+                                _h = dict(_h); _h["hop"] = 2; new_hits.append(_h)
+                    except Exception:
+                        pass
+            for h in new_hits:
+                if isinstance(h, dict):
+                    h = dict(h); h["hop"] = 2
+                    l1_hits.append(h)
+            # dedup hop2 additions, cap max_l1+2
+            seen2, dedup2 = set(), []
+            for h in l1_hits:
+                k = (h.get("body_sha256") or h.get("fact_sha") or "", h.get("title", ""), str(h.get("body", ""))[:80])
+                if k not in seen2:
+                    seen2.add(k); dedup2.append(h)
+            before = len(l1_hits)
+            l1_hits = dedup2[:max_l1 + 2]
+            hop2_hits_added += max(0, len(l1_hits) - len(existing_keys) if False else 0)  # placeholder replaced below
+            # count only newly added hop2 hits present now
+            hop2_hits_added = sum(1 for h in l1_hits if h.get("hop") == 2)
+        timings["hop2_ms"] = round((time.perf_counter() - _h2_ts) * 1000, 2)
     # Optional cross-encoder rerank to drop noisy off-topic chunks before prompt construction
     if reranker_model and Path(reranker_model).exists():
         try:
@@ -340,6 +404,8 @@ def retrieve_metacog_context(
         "prompt": prompt,
         "timings_ms": timings,
         "wrong_acc": 0,
+        "bridge_entities": bridge_entities,
+        "hop2_hits_added": int(hop2_hits_added),
     }
 
 
@@ -357,6 +423,7 @@ def answer_with_metacognition(
     vector_index_dirs=None,
     reranker_model=None,
     reranker_min_score=-1.5,
+    max_hops=2,
 ) -> dict:
     ctx = retrieve_metacog_context(
         question,
@@ -370,6 +437,7 @@ def answer_with_metacognition(
         vector_index_dirs=vector_index_dirs,
         reranker_model=reranker_model,
         reranker_min_score=reranker_min_score,
+        max_hops=max_hops,
     )
     try:
         answer = model_fn(ctx["prompt"])

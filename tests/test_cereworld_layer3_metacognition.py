@@ -15,6 +15,7 @@ from cereworld_layer3_metacognition import (
     answer_with_metacognition,
     assess_epistemic_uncertainty,
     detect_retrieved_contradictions,
+    extract_bridge_entities,
     extract_search_queries,
     retrieve_metacog_context,
 )
@@ -160,6 +161,28 @@ class TestCereWorldLayer3Metacognition(unittest.TestCase):
         ):
             r = subprocess.run([sys.executable, str(ROOT / script), "--self-test"], capture_output=True, text=True, timeout=120)
             self.assertEqual(r.returncode, 0, r.stderr)
+
+
+class TestTwoHopAgenticRetrieval(unittest.TestCase):
+    def test_two_hop_bridge_retrieval(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            db = _make_compact_db(tmp, "twohop", [
+                ("primary_source", "Project Borealis", "Project Borealis uses the Helios Reactor as its power source.", "energy"),
+                ("primary_source", "Helios Reactor", "The Helios Reactor output is 420 MW.", "energy"),
+            ])
+            q = "What power source does Project Borealis use?"
+            r1 = retrieve_metacog_context(q, compact_dbs=[db], max_hops=1)
+            self.assertEqual(r1["wrong_acc"], 0)
+            self.assertFalse(any("420 MW" in str(h.get("body", "")) for h in r1["l1_hits"]))
+            r2 = retrieve_metacog_context(q, compact_dbs=[db], max_hops=2)
+            self.assertEqual(r2["wrong_acc"], 0)
+            self.assertIn("Helios Reactor", r2["bridge_entities"])
+            self.assertGreaterEqual(r2["hop2_hits_added"], 1)
+            self.assertTrue(any(h.get("hop") == 2 and "420 MW" in str(h.get("body", "")) for h in r2["l1_hits"]))
+            self.assertIn("hop2_ms", r2["timings_ms"])
+            # direct helper check
+            self.assertIn("Helios Reactor", extract_bridge_entities(q, r1["l1_hits"]))
 
 
 if __name__ == "__main__":
