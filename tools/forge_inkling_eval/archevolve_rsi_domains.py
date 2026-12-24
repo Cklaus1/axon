@@ -2020,15 +2020,14 @@ def eval_operator_rsi_domain(
             y = torch.full((bs, T_bench), -100, dtype=torch.long, device=device)
             qpos = []
             half = T_bench // 2
-            n_needles = 6
+            n_needles = max(6, min(16, T_bench // 32))
             for b in range(bs):
                 k_perm = torch.randperm(half, generator=gen)[:n_needles].tolist()
                 q_perm = (half + torch.randperm(max(1, T_bench - half), generator=gen)[:n_needles]).tolist()
                 for j, (kp, qp) in enumerate(zip(k_perm, q_perm)):
                     val = int(torch.randint(0, out_dim, (1,), generator=gen).item())
                     # Orthogonal 4D key tag in dims 0..3; one-hot value payload in dims 4..11 at key pos; query flag in dim 12.
-                    key_vec = torch.zeros(4, device=device)
-                    key_vec[j % 4] = 2.0 if j < 4 else -2.0
+                    key_vec = torch.tensor([2.0 if (j >> d) & 1 else -2.0 for d in range(4)], device=device)
                     x[b, kp, :4] = key_vec
                     x[b, kp, 4 + val] = 2.0
                     x[b, qp, :4] = key_vec

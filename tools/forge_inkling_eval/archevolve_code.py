@@ -1354,6 +1354,57 @@ class CandidateOperator(TokenMixerContract):
         merged = 0.5 * out_top + 0.5 * out_local
         return x + self.o_proj(merged.transpose(1, 2).reshape(B, T, self.n_heads * self.hd))
 ''',
+
+    "a11e_dosa_preqkv_pooled_topk_mixer": '''
+class CandidateOperator(TokenMixerContract):
+    """a11e217c pre-QKV Dirac k=4 conv + DoSA++ pooled top-K single-pass rerank + calibrated gate."""
+    operator_kind = "token_mixer"
+    domain_mode = "llm"
+    is_causal = True
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.n_heads = n_heads
+        self.hd = max(4, d_model // n_heads)
+        self.preqkv = nn.Conv1d(d_model, d_model, kernel_size=4, groups=d_model, bias=True)
+        with torch.no_grad():
+            self.preqkv.weight.zero_(); self.preqkv.weight[:, 0, :] = torch.tensor([0.0, 0.0, 0.0, 1.0]); self.preqkv.bias.zero_()
+        self.gate = nn.Parameter(torch.zeros(d_model)); self.scale = nn.Parameter(torch.ones(d_model))
+        self.q_proj = nn.Linear(d_model, n_heads * self.hd, bias=False)
+        self.k_proj = nn.Linear(d_model, n_heads * self.hd, bias=False)
+        self.v_proj = nn.Linear(d_model, n_heads * self.hd, bias=False)
+        self.o_proj = nn.Linear(n_heads * self.hd, d_model, bias=False)
+        self.pool_conv = nn.Conv1d(n_heads * self.hd, n_heads * self.hd, kernel_size=4, groups=n_heads * self.hd, bias=False)
+        self.norm = nn.LayerNorm(d_model)
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+    def forward(self, x):
+        B, T, D = x.shape
+        hc = self.preqkv(F.pad(x.transpose(1, 2), (3, 0))).transpose(1, 2) * (1.0 + self.gate.view(1, 1, -1)) * self.scale.view(1, 1, -1)
+        h = self.norm(hc)
+        q = self.q_proj(h).view(B, T, self.n_heads, self.hd).transpose(1, 2)
+        k = self.k_proj(h).view(B, T, self.n_heads, self.hd).transpose(1, 2)
+        v = self.v_proj(h).view(B, T, self.n_heads, self.hd).transpose(1, 2)
+        q_flat = q.transpose(1, 2).reshape(B, T, self.n_heads * self.hd)
+        pooled = self.pool_conv(F.pad(q_flat.transpose(1, 2), (3, 0))).transpose(1, 2)
+        q_pool = (0.5 * q_flat + 0.5 * pooled).view(B, T, self.n_heads, self.hd).transpose(1, 2)
+        pos = torch.arange(T, device=x.device)
+        causal = pos.unsqueeze(1) >= pos.unsqueeze(0)
+        scores = torch.matmul(q_pool, k.transpose(-2, -1)) / math.sqrt(self.hd)
+        scores = scores.masked_fill(~causal, -1e4)
+        kk = min(T, max(8, T // 4))
+        top_scores, top_idx = torch.topk(scores, k=kk, dim=-1)
+        b_idx = torch.arange(B, device=x.device).view(B, 1, 1, 1); h_idx = torch.arange(self.n_heads, device=x.device).view(1, self.n_heads, 1, 1)
+        top_k = k[b_idx, h_idx, top_idx]; top_v = v[b_idx, h_idx, top_idx]
+        rerank = torch.matmul(q.unsqueeze(-2), top_k.transpose(-2, -1)).squeeze(-2) / math.sqrt(self.hd)
+        rerank = rerank.masked_fill(top_idx > pos.view(1, 1, T, 1), -1e4)
+        out_top = torch.matmul(torch.softmax(rerank, dim=-1).unsqueeze(-2), top_v).squeeze(-2)
+        local_mask = causal & ((pos.unsqueeze(1) - pos.unsqueeze(0)) < 4)
+        lscores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.hd)
+        lscores = lscores.masked_fill(~local_mask, -1e4)
+        out_local = torch.matmul(torch.softmax(lscores, dim=-1), v)
+        merged = 0.5 * out_top + 0.5 * out_local
+        return x + self.o_proj(merged.transpose(1, 2).reshape(B, T, self.n_heads * self.hd))
+''',
 }
 
 # Merge in the 10 specialized RSI domain seeds (verifier, surrogate, router, encoder, diffusion).

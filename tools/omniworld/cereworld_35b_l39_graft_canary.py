@@ -37,6 +37,41 @@ def _lazy_torch():
     import torch  # noqa: F401
     return torch
 
+try:
+    import torch as _torch
+    _TORCH_AVAILABLE = True
+except Exception:
+    _TORCH_AVAILABLE = False
+    _torch = None
+
+
+class DiracPreQKVConv4Graft(_torch.nn.Module if _TORCH_AVAILABLE else object):
+    """Pre-QKV causal k=4 depthwise conv (a11e217c), Dirac identity init: step-0 output == input."""
+
+    def __init__(self, d_model: int):
+        torch = _lazy_torch()
+        super().__init__()
+        self.d_model = d_model
+        self.conv = torch.nn.Conv1d(d_model, d_model, kernel_size=4, groups=d_model, bias=True)
+        with torch.no_grad():
+            self.conv.weight.zero_()
+            self.conv.weight[:, 0, :] = torch.tensor([0.0, 0.0, 0.0, 1.0])
+            self.conv.bias.zero_()
+        self.gate = torch.nn.Parameter(torch.zeros(d_model))
+        self.scale = torch.nn.Parameter(torch.ones(d_model))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        torch = _lazy_torch()
+        h = x.transpose(1, 2)
+        h = torch.nn.functional.pad(h, (3, 0))
+        h = self.conv(h)
+        h = h * (1.0 + self.gate.view(1, -1, 1)) * self.scale.view(1, -1, 1)
+        return h.transpose(1, 2)
+
+
+def make_default_graft_op(d_model: int):
+    return DiracPreQKVConv4Graft(d_model=d_model)
+
 
 def load_graft_operator_class(
     archive_path: Path | str = ARCHIVE_PATH,
@@ -274,7 +309,11 @@ def run_canary(args: argparse.Namespace) -> dict:
     out_receipt = assert_safe_output(Path(args.out_receipt))
     base_dir = Path(args.base_dir)
     bundle_dir = Path(args.bundle_dir)
-    op_cls, elite_name, src_sha = load_graft_operator_class(ARCHIVE_PATH)
+    preset = getattr(args, "operator_preset", "archive")
+    if preset == "dirac_preqkv_conv4":
+        op_cls, elite_name, src_sha = DiracPreQKVConv4Graft, "a11e217c_dirac_preqkv_conv4", "dirac-identity-preset"
+    else:
+        op_cls, elite_name, src_sha = load_graft_operator_class(ARCHIVE_PATH)
     train_h, val_h, lm_head = _load_l39_hiddens(
         base_dir, bundle_dir,
         max_samples=args.max_samples, device=device, init_lora=args.init_lora,
@@ -323,10 +362,16 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--steps", type=int, default=40)
     ap.add_argument("--lr", type=float, default=1e-4)
     ap.add_argument("--kl-beta", type=float, default=KL_BETA_DEFAULT)
+    ap.add_argument("--operator-preset", choices=("archive", "dirac_preqkv_conv4"), default="archive",
+                    help="Graft operator preset: 'archive' (legacy champion) or 'dirac_preqkv_conv4' (a11e217c Dirac identity).")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
     if args.self_test:
-        op_cls, name, sha = load_graft_operator_class(ARCHIVE_PATH)
+        if getattr(args, "operator_preset", "archive") == "dirac_preqkv_conv4":
+            op_cls = DiracPreQKVConv4Graft
+            name, sha = "a11e217c_dirac_preqkv_conv4", "dirac-identity-preset"
+        else:
+            op_cls, name, sha = load_graft_operator_class(ARCHIVE_PATH)
         v = verify_step0_identity_and_causality(op_cls(d_model=32), 32)
         print(json.dumps({"elite": name, "sha": sha[:12], "step0_ok": v["ok"],
                           "identity_err": v["step0_identity_err"], "causal_leak": v["max_causal_leak"]}))

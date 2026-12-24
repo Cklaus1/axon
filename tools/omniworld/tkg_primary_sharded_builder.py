@@ -12,6 +12,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import gzip
 import io
+import lzma
 import json
 import re
 import sqlite3
@@ -111,10 +112,50 @@ def _load_parquet_records(path: Path, max_rows: int) -> Iterator[tuple[str, str,
                 return
 
 
+def _open_text_stream(path: Path):
+    name = path.name.lower()
+    if name.endswith((".jsonl.xz", ".json.xz", ".xz")):
+        return lzma.open(path, "rt", encoding="utf-8", errors="replace")
+    if name.endswith((".jsonl.zst", ".json.zst", ".zst")):
+        import zstandard
+        raw = open(path, "rb")
+        try:
+            stream = zstandard.ZstdDecompressor().stream_reader(raw)
+            return io.TextIOWrapper(stream, encoding="utf-8", errors="replace")
+        except Exception:
+            raw.close(); raise
+    if path.suffix == ".gz":
+        return gzip.open(path, "rt", encoding="utf-8", errors="replace")
+    return open(path, "rt", encoding="utf-8", errors="replace")
+
+
+def _load_squad_records(path: Path, max_rows: int) -> Iterator[tuple[str, str, str]]:
+    """CUAD-style SQuAD JSON: {'data': [{'title', 'paragraphs': [{'context'}]}]} -> unique (title, context)."""
+    emitted = 0; seen = set()
+    with _open_text_stream(path) as fh:
+        try: doc = json.load(fh)
+        except Exception: return
+    if not isinstance(doc, dict) or not isinstance(doc.get("data"), list): return
+    for article in doc["data"]:
+        if not isinstance(article, dict): continue
+        title = str(article.get("title") or "").strip()
+        for para in article.get("paragraphs") or []:
+            if not isinstance(para, dict): continue
+            ctx = str(para.get("context") or "").strip()
+            if len(ctx) < 20 or (title, ctx) in seen: continue
+            if row_is_sealed(json.dumps({"title": title, "text": ctx}, ensure_ascii=False)): continue
+            seen.add((title, ctx))
+            yield (title, ctx, json.dumps({"path": path.name}, ensure_ascii=False))
+            emitted += 1
+            if max_rows and emitted >= max_rows: return
+
+
 def _load_jsonl_records(path: Path, max_rows: int) -> Iterator[tuple[str, str, str]]:
-    opener = gzip.open if path.suffix == ".gz" else open
+    # .json / .json.xz / .json.zst may be a single SQuAD document, not JSONL.
+    if path.name.lower().endswith((".json", ".json.xz", ".json.zst")):
+        yield from _load_squad_records(path, max_rows); return
     emitted = 0
-    with opener(path, "rt", encoding="utf-8", errors="replace") as fh:
+    with _open_text_stream(path) as fh:
         for line in fh:
             line = line.strip()
             if not line:
@@ -249,7 +290,7 @@ def iter_source_records(
     suffix = input_path.suffix.lower()
     if suffix == ".parquet":
         yield from _load_parquet_records(input_path, max_rows)
-    elif suffix == ".jsonl" or (suffix == ".gz" and not input_path.name.endswith(".tar.gz")):
+    elif input_path.name.lower().endswith((".jsonl", ".jsonl.gz", ".jsonl.xz", ".jsonl.zst", ".json", ".json.xz", ".json.zst")) or (suffix == ".gz" and not input_path.name.endswith(".tar.gz")):
         yield from _load_jsonl_records(input_path, max_rows)
     else:
         try:

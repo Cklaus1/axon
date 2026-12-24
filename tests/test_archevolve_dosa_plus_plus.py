@@ -11,6 +11,7 @@ SEEDS = {
     "graft_zero_init_dosa_pooled_topk": RSI_SEED_SOURCES,
     "dosa_query_fold_single_load_attn": RSI_SEED_SOURCES,
     "dosa_block_pooled_rerank_attn": RSI_SEED_SOURCES,
+    "a11e_dosa_preqkv_pooled_topk_mixer": SEED_SOURCES,
 }
 
 class TestDoSAPlusPlus(unittest.TestCase):
@@ -51,6 +52,22 @@ class TestDoSAPlusPlus(unittest.TestCase):
                     self.assertTrue(0.0 < r["sigreg_iso"] <= 1.0)
                     self.assertTrue(0.0 <= r["needle_acc"] <= 1.0)
                     self.assertEqual(r["seq_len"], seq)
+
+
+    def test_a11e_mixer_and_dirac_graft_and_long_ctx_512(self):
+        self.assertIn("a11e_dosa_preqkv_pooled_topk_mixer", SEED_SOURCES)
+        src=SEED_SOURCES["a11e_dosa_preqkv_pooled_topk_mixer"]
+        self.assertNotIn("import ", src); self.assertNotIn("@", src)
+        cls,_=compile_candidate_source(src)
+        res=verify_synthesized_candidate(src, d_model=64, seq_len=32)
+        self.assertTrue(res["ok"], res); self.assertLessEqual(res["max_causal_leak"], 1e-6)
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "omniworld"))
+        from cereworld_35b_l39_graft_canary import DiracPreQKVConv4Graft, verify_step0_identity_and_causality
+        v=verify_step0_identity_and_causality(DiracPreQKVConv4Graft(d_model=32), 32)
+        self.assertEqual(v["step0_identity_err"], 0.0); self.assertEqual(v["max_causal_leak"], 0.0)
+        cls2,_=compile_candidate_source(RSI_SEED_SOURCES["dosa_query_fold_single_load_attn"])
+        r=eval_operator_rsi_domain("long_ctx_sparse_attn", cls2, torch.device("cpu"), d_model=64, n_layers=2, steps=2, lr=3e-3, seq_len=512, batch_size=4, seed=42)
+        self.assertEqual(r["seq_len"],512); self.assertGreater(r["iso_score"],0); self.assertTrue(0.0<=r["needle_acc"]<=1.0)
 
     def test_sample_papers_long_ctx(self):
         papers = sample_tkg_papers_for_domain("long_ctx_sparse_attn", limit=5, seed=42)

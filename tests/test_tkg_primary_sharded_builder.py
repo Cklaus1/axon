@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gzip
+import lzma
 import io
 import json
 import datetime
@@ -151,6 +152,24 @@ class TestTkgPrimaryShardedBuilder(unittest.TestCase):
             conn3 = _get_pooled_ro_conn(db)  # invalidated & reopened
             self.assertEqual(conn3.execute("SELECT COUNT(*) FROM k").fetchone()[0], 2)
             clear_ro_pool()
+
+
+    def test_xz_zst_and_squad_cuad_streaming(self):
+        import zstandard
+        rows=[{"title":"Alpha","text":"Alpha body text sufficiently long for streaming test."},
+              {"title":"Beta","text":"Beta body text sufficiently long for streaming test."}]
+        with tempfile.TemporaryDirectory() as td:
+            xz=Path(td)/"a.jsonl.xz"; lzma.open(xz,"wt",encoding="utf-8").write("\n".join(json.dumps(r) for r in rows))
+            zst=Path(td)/"b.jsonl.zst"
+            with open(zst,"wb") as fh:
+                with zstandard.ZstdCompressor().stream_writer(fh) as w: w.write("\n".join(json.dumps(r) for r in rows).encode())
+            squad=Path(td)/"cuad.json"
+            squad.write_text(json.dumps({"data":[{"title":"Contract A","paragraphs":[{"context":"Contract A clause text sufficiently long for streaming."},{"context":"Contract A clause text sufficiently long for streaming."},{"context":"Second unique clause text sufficiently long for streaming."}]}]}),encoding="utf-8")
+            for f,exp in [(xz,2),(zst,2),(squad,2)]:
+                recs=list(iter_source_records(f, source_name="t", domain="d"))
+                self.assertEqual(len(recs),exp, f)
+            man=build_sharded_primary_tkg(input_paths=[xz,zst,squad], out_dir=Path(td)/"out", shard_prefix="tkg", source_name="t", domain="d")
+            self.assertEqual(man["wrong_acc"],0); self.assertEqual(man["total_rows"],6)
 
     def test_cli_self_test(self):
         from tools.omniworld.tkg_primary_sharded_builder import main
