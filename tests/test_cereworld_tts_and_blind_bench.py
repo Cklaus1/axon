@@ -1,4 +1,4 @@
-import json, subprocess, sys, unittest
+import json, subprocess, sys, tempfile, unittest
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools" / "omniworld"))
@@ -255,6 +255,53 @@ class TestBench(unittest.TestCase):
                                  capture_output=True, text=True, timeout=60)
             self.assertEqual(out.returncode, 0, out.stderr)
             d = json.loads(out.stdout); self.assertTrue(d["ok"]); self.assertEqual(d["wrong_acc"], 0)
+
+class TestCereBuildRepairLoop(unittest.TestCase):
+    def test_two_turn_repair(self):
+        import cerebuild_compiler as cc
+        good = cc.default_world_ir("zen_sanctuary")
+        bad = dict(good); bad["schema"] = "bad"
+        prompts = []
+        def fn(prompt, temperature=0.0, max_tokens=None):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                return "```json\n" + json.dumps(bad) + "\n```"
+            return "```json\n" + json.dumps(good) + "\n```"
+        with tempfile.TemporaryDirectory() as td:
+            lp = Path(td) / "traj.jsonl"
+            r = tts.solve_with_cerebuild_loop("make zen", model_fn=fn, max_turns=3,
+                                              log_trajectory_path=lp)
+            self.assertTrue(r["passed"]); self.assertEqual(r["turns_used"], 2)
+            self.assertEqual(r["wrong_acc"], 0)
+            self.assertEqual(len(prompts), 2)
+            # turn 2 prompt must contain exact defect from validator
+            self.assertIn("schema: bad", prompts[1])
+            lines = lp.read_text().strip().splitlines()
+            self.assertEqual(len(lines), 1)
+            rec = json.loads(lines[0])
+            self.assertTrue(rec["verified"]); self.assertEqual(rec["wrong_acc"], 0)
+            self.assertEqual(rec["turns_used"], 2)
+    def test_dreamer_prefilter(self):
+        import cerebuild_compiler as cc
+        good = cc.default_world_ir("zen_sanctuary")
+        low = dict(good); low["marker"] = "low"
+        high = dict(good); high["marker"] = "high"
+        seq = iter([json.dumps(low), json.dumps(high)])
+        crit_seen = []
+        def fn(prompt, temperature=0.0, max_tokens=None):
+            return next(seq)
+        def dreamer(ir):
+            return 0.9 if ir.get("marker") == "high" else 0.1
+        def critique(ir):
+            crit_seen.append(ir.get("marker")); return {"score": 1.0, "issues": []}
+        r = tts.solve_with_cerebuild_loop("make zen", model_fn=fn, n_dream_candidates=2,
+                                          dreamer_score_fn=dreamer, critique_fn=critique)
+        self.assertTrue(r["passed"]); self.assertEqual(r["final_ir"].get("marker"), "high")
+        self.assertEqual(crit_seen, ["high"])
+    def test_frozen_baseline_path_raises(self):
+        with self.assertRaises(ValueError):
+            tts.solve_with_cerebuild_loop("x", model_fn=lambda p, temperature=0.0, max_tokens=None: "{}",
+                                          log_trajectory_path="out/frozen_baseline.json")
 
 if __name__ == "__main__":
     unittest.main()

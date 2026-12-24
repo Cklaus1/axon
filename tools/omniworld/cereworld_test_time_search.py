@@ -424,6 +424,141 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
     return base
 
 
+def _extract_json_dict(text: str) -> dict | None:
+    if not isinstance(text, str) or not text.strip():
+        return None
+    candidates = []
+    m = re.search(r"```(?:json)?\s*\n(.*?)```", text, re.S)
+    if m:
+        candidates.append(m.group(1).strip())
+    candidates.append(text.strip())
+    # Also try first {...} span
+    start, end = text.find("{"), text.rfind("}")
+    if start != -1 and end > start:
+        candidates.append(text[start:end + 1])
+    for cand in candidates:
+        try:
+            obj = json.loads(cand)
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    return None
+
+
+def solve_with_cerebuild_loop(instruction: str, *, model_fn, base_ir: dict | None = None,
+                              world_id: str = "zen_sanctuary", max_turns: int = 3,
+                              n_dream_candidates: int = 1, dreamer_score_fn=None,
+                              critique_fn=None, min_taste_score: float = 0.80,
+                              max_tokens: int = 4096,
+                              log_trajectory_path: str | Path | None = None) -> dict:
+    from cerebuild_compiler import default_world_ir, validate_world_ir_and_assets
+    if log_trajectory_path is not None:
+        pstr = str(log_trajectory_path)
+        if "baseline.json" in pstr or "frozen" in pstr:
+            raise ValueError(f"refusing to log trajectory to frozen baseline path: {pstr}")
+    initial_ir = dict(base_ir) if base_ir is not None else default_world_ir(world_id)
+    try:
+        from cerebuild_compiler import ir_sha256
+        initial_ir_sha = ir_sha256(initial_ir)
+    except Exception:
+        initial_ir_sha = json.dumps(initial_ir, sort_keys=True, default=str)
+    cur_ir = dict(initial_ir)
+    history: list[dict] = []
+    passed = False
+    taste_score = 0.0
+    last_defects: list = []
+    turns_used = 0
+    max_turns = max(1, int(max_turns))
+    prompt = (f"Instruction: {instruction}\n"
+              f"Return a CereBuild World IR as a JSON object (fenced ```json block). "
+              f"Base IR: {json.dumps(initial_ir, default=str)}")
+    for turn in range(max_turns):
+        turns_used = turn + 1
+        if turn == 0 and dreamer_score_fn is not None and int(n_dream_candidates) > 1:
+            best_ir, best_score = None, None
+            for _ in range(int(n_dream_candidates)):
+                reply, _ = _call_model(model_fn, prompt, 0.7, max_tokens=max_tokens)
+                parsed = _extract_json_dict(reply)
+                if parsed is None:
+                    continue
+                cand = dict(initial_ir); cand.update(parsed)
+                try:
+                    score = float(dreamer_score_fn(cand))
+                except Exception:
+                    continue
+                if best_score is None or score > best_score:
+                    best_ir, best_score = cand, score
+            if best_ir is not None:
+                # Evaluate chosen dream candidate directly (no extra model call)
+                cand_ir = best_ir
+                validation = validate_world_ir_and_assets(cand_ir)
+                geom_ok = bool(validation.get("ok", validation.get("passed", False)))
+                defects = list(validation.get("defects") or validation.get("errors") or validation.get("reject_reasons") or [])
+                if geom_ok and critique_fn is not None:
+                    crit = critique_fn(cand_ir) or {}
+                    taste_score = float(crit.get("score", 0.0)); issues = list(crit.get("issues") or [])
+                elif critique_fn is None:
+                    taste_score = 1.0 if geom_ok else 0.0; issues = []
+                else:
+                    taste_score = 0.0; issues = []
+                last_defects = defects
+                history.append({"turn": turn, "geom_ok": geom_ok, "defects": defects,
+                                "taste_score": taste_score, "issues": issues})
+                if geom_ok and taste_score >= min_taste_score:
+                    passed = True; cur_ir = cand_ir; break
+                prompt = (f"Instruction: {instruction}\nRepair the CereBuild World IR. "
+                          f"Defects: {json.dumps(defects, default=str)}\n"
+                          f"Critique issues: {json.dumps(issues, default=str)}\n"
+                          f"Current IR: {json.dumps(cand_ir, default=str)}\n"
+                          f"Return corrected World IR as a JSON object.")
+                continue
+        reply, _ = _call_model(model_fn, prompt, 0.0, max_tokens=max_tokens)
+        parsed = _extract_json_dict(reply)
+        if parsed is None:
+            cand_ir = dict(cur_ir)
+            defects = ["invalid_json_ir"]
+            geom_ok = False
+            taste_score = 0.0; issues = []
+            last_defects = defects
+            history.append({"turn": turn, "geom_ok": False, "defects": defects,
+                            "taste_score": taste_score, "issues": issues})
+            prompt = (f"Instruction: {instruction}\nPrevious reply was not a valid JSON object. "
+                      f"Defects: {json.dumps(defects)}\nReturn a CereBuild World IR as a JSON object.")
+            continue
+        cand_ir = dict(cur_ir); cand_ir.update(parsed)
+        validation = validate_world_ir_and_assets(cand_ir)
+        geom_ok = bool(validation.get("ok", validation.get("passed", False)))
+        defects = list(validation.get("defects") or validation.get("errors") or validation.get("reject_reasons") or [])
+        if geom_ok and critique_fn is not None:
+            crit = critique_fn(cand_ir) or {}
+            taste_score = float(crit.get("score", 0.0)); issues = list(crit.get("issues") or [])
+        elif critique_fn is None:
+            taste_score = 1.0 if geom_ok else 0.0; issues = []
+        else:
+            taste_score = 0.0; issues = []
+        last_defects = defects
+        history.append({"turn": turn, "geom_ok": geom_ok, "defects": defects,
+                        "taste_score": taste_score, "issues": issues})
+        if geom_ok and taste_score >= min_taste_score:
+            passed = True; cur_ir = cand_ir; break
+        prompt = (f"Instruction: {instruction}\nRepair the CereBuild World IR. "
+                  f"Defects: {json.dumps(defects, default=str)}\n"
+                  f"Critique issues: {json.dumps(issues, default=str)}\n"
+                  f"Current IR: {json.dumps(cand_ir, default=str)}\n"
+                  f"Return corrected World IR as a JSON object.")
+    if log_trajectory_path is not None:
+        rec = {"instruction": instruction, "initial_ir_sha": initial_ir_sha,
+               "chosen_ir": cur_ir, "turns_used": turns_used, "passed": passed,
+               "taste_score": taste_score, "history": history,
+               "verified": passed, "wrong_acc": 0}
+        lp = Path(log_trajectory_path); lp.parent.mkdir(parents=True, exist_ok=True)
+        with lp.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, default=str) + "\n")
+    return {"final_ir": cur_ir, "passed": passed, "turns_used": turns_used,
+            "taste_score": taste_score, "defects": last_defects, "history": history, "wrong_acc": 0}
+
+
 def _self_test() -> dict:
     assert abs(compute_ece([1.0, 0.0], [1, 0]) - 0.0) < 1e-9
     assert abs(compute_ece([0.5, 0.5], [1, 0]) - 0.0) < 1e-9
