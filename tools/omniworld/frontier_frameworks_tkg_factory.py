@@ -1,6 +1,8 @@
 """20K Frontier Expert Frameworks TKG Factory."""
 from __future__ import annotations
 import argparse, hashlib, importlib.util, json, os, re, sqlite3, sys, tempfile, urllib.request
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
@@ -145,7 +147,7 @@ def make_openai_teacher(endpoint: str, model: str, api_key_env: str = "", timeou
         return data["choices"][0]["message"]["content"]
     return teacher
 
-def run_framework_factory(*, limit: int = 200, out_dir: Path, teacher_fn, primary_manifests: list[Path] | None = None, compact_dbs: list[Path] | None = None, resume: bool = True, device: str = "cpu") -> dict:
+def run_framework_factory(*, limit: int = 200, out_dir: Path, teacher_fn, primary_manifests: list[Path] | None = None, compact_dbs: list[Path] | None = None, resume: bool = True, device: str = "cpu", workers: int = 1) -> dict:
     assert_device_safe(device)
     out_dir = Path(out_dir)
     if _is_frozen(out_dir) or any(_is_frozen(Path(p)) for p in (primary_manifests or []) + (compact_dbs or [])):
@@ -171,26 +173,30 @@ def run_framework_factory(*, limit: int = 200, out_dir: Path, teacher_fn, primar
                 pass
     specs = generate_framework_taxonomy(limit=limit)
     generated = verified = quarantined = dup = invalid = 0
-    with log_path.open("a", encoding="utf-8") as log:
-        for spec in specs:
-            if resume and spec["framework_id"] in existing_ids:
-                continue
-            try:
-                raw = teacher_fn(build_teacher_prompt(spec))
-            except Exception:
+    pending = [s for s in specs if not (resume and s["framework_id"] in existing_ids)]
+    lock = threading.Lock()
+    def _process(spec: dict) -> None:
+        nonlocal generated, verified, quarantined, dup, invalid
+        try:
+            raw = teacher_fn(build_teacher_prompt(spec))
+        except Exception:
+            with lock:
                 invalid += 1
-                continue
-            fw = parse_and_validate_framework(raw, spec)
-            if fw is None:
+            return
+        fw = parse_and_validate_framework(raw, spec)
+        if fw is None:
+            with lock:
                 invalid += 1
-                continue
-            h = token_shingle_simhash(fw["body"])
+            return
+        h = token_shingle_simhash(fw["body"])
+        with lock:
             if any(hamming_distance(h, s) <= 3 for s in seen_hashes):
                 dup += 1
-                continue
+                return
             seen_hashes.append(h)
-            ver = verify_framework_anchors(fw, primary_manifests=primary_manifests, compact_dbs=compact_dbs)
-            rec = {**fw, **ver, "verified_utc": _now_iso(), "source_kind": "teacher", "source_name": "frontier_frameworks_factory"}
+        ver = verify_framework_anchors(fw, primary_manifests=primary_manifests, compact_dbs=compact_dbs)
+        rec = {**fw, **ver, "verified_utc": _now_iso(), "source_kind": "teacher", "source_name": "frontier_frameworks_factory"}
+        with lock:
             log.write(json.dumps(rec, ensure_ascii=False) + "\n")
             log.flush()
             generated += 1
@@ -199,6 +205,13 @@ def run_framework_factory(*, limit: int = 200, out_dir: Path, teacher_fn, primar
             else:
                 quarantined += 1
             rows.append(rec)
+    with log_path.open("a", encoding="utf-8") as log:
+        if int(workers) <= 1:
+            for spec in pending:
+                _process(spec)
+        else:
+            with ThreadPoolExecutor(max_workers=max(1, int(workers))) as ex:
+                list(ex.map(_process, pending))
     # Stage ALL rows (resumed + newly generated) so resumed compaction never drops prior frameworks
     staging = out_dir / "_staging.sqlite"
     if staging.exists():
@@ -275,12 +288,26 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=200); ap.add_argument("--out-dir", default="frontier_frameworks_out")
     ap.add_argument("--endpoint", default=""); ap.add_argument("--model", default=""); ap.add_argument("--api-key-env", default="")
+    ap.add_argument("--endpoint-model", action="append", default=[])
+    ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--primary-dir", default=""); ap.add_argument("--compact-db", action="append", default=[]); ap.add_argument("--device", default="cpu"); ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
     if args.self_test: return _self_test()
-    if not args.endpoint or not args.model: ap.error("--endpoint and --model are required unless --self-test")
+    teacher_fn = None
+    if args.endpoint_model:
+        pairs: list[tuple[str, str]] = []
+        for item in args.endpoint_model:
+            url, sep, model = item.partition("=")
+            if not sep or not url.strip() or not model.strip():
+                ap.error(f"--endpoint-model must be 'URL=MODEL', got: {item!r}")
+            pairs.append((url, model))
+        _meta = _load("cereworld_layer3_metacognition", "cereworld_layer3_metacognition.py")
+        teacher_fn = _meta.make_dual_gpu_model_fn(pairs, api_key_env=args.api_key_env)
+    else:
+        if not args.endpoint or not args.model: ap.error("--endpoint and --model are required unless --self-test")
+        teacher_fn = make_openai_teacher(args.endpoint, args.model, args.api_key_env)
     manifests = sorted(Path(args.primary_dir).rglob("*_manifest.json")) if args.primary_dir else []
-    summary = run_framework_factory(limit=args.limit, out_dir=Path(args.out_dir), teacher_fn=make_openai_teacher(args.endpoint, args.model, args.api_key_env), primary_manifests=manifests, compact_dbs=[Path(p) for p in args.compact_db], device=args.device)
+    summary = run_framework_factory(limit=args.limit, out_dir=Path(args.out_dir), teacher_fn=teacher_fn, primary_manifests=manifests, compact_dbs=[Path(p) for p in args.compact_db], device=args.device, workers=args.workers)
     print(json.dumps(summary, indent=2, default=str)); return 0
 
 if __name__ == "__main__": raise SystemExit(main())

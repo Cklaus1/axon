@@ -4,8 +4,10 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools" / "omniworld"))
 import frontier_frameworks_tkg_factory as F
@@ -110,6 +112,44 @@ class TestFrontierFrameworksTkgFactory(unittest.TestCase):
             self.assertEqual(again["generated"], 0)
             self.assertEqual(again["total_frameworks"], 2)
             self.assertTrue(query_compact_tkg(db, '"ZebraAnchor"'))
+
+    def test_concurrent_workers(self) -> None:
+        # Barrier(4) proves genuine concurrent execution across worker threads.
+        barrier = threading.Barrier(4)
+        calls = {"n": 0}
+        lock = threading.Lock()
+
+        def concurrent_teacher(_prompt: str) -> str:
+            with lock:
+                calls["n"] += 1
+            barrier.wait(timeout=10)
+            return _fw("ZebraAnchor primary doctrine", "Anchored Framework")
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            primary = _mini_primary(tmp_path)
+            out = tmp_path / "out"
+            summary = F.run_framework_factory(limit=8, out_dir=out, teacher_fn=concurrent_teacher, compact_dbs=[primary], workers=4)
+            self.assertEqual(calls["n"], 8)
+            self.assertEqual(summary["generated"], 1)
+            self.assertEqual(summary["duplicates_skipped"], 7)
+            self.assertEqual(summary["wrong_acc"], 0)
+            db = out / "frontier_frameworks_tkg.compact_lossless.sqlite"
+            self.assertTrue(db.exists())
+            self.assertTrue(query_compact_tkg(db, '"ZebraAnchor"'))
+
+    def test_cli_endpoint_model_and_workers(self) -> None:
+        argv = ["--endpoint-model", "http://ep-a/v1=mA", "--endpoint-model", "http://ep-b/v1=mB", "--workers", "2", "--out-dir", str(Path(tempfile.gettempdir()) / "ff_test_cli_out")]
+        with mock.patch.object(F, "run_framework_factory") as m_run, \
+             mock.patch("frontier_frameworks_tkg_factory._load") as m_load:
+            m_run.return_value = {"generated": 0}
+            m_load.return_value.make_dual_gpu_model_fn.return_value = lambda prompt: ""
+            rc = F.main(argv)
+            self.assertEqual(rc, 0)
+            kwargs = m_run.call_args.kwargs
+            self.assertEqual(kwargs["workers"], 2)
+            pairs = m_load.return_value.make_dual_gpu_model_fn.call_args.args[0]
+            self.assertEqual(pairs, [("http://ep-a/v1", "mA"), ("http://ep-b/v1", "mB")])
 
     def test_cli_self_test(self) -> None:
         r = subprocess.run(
