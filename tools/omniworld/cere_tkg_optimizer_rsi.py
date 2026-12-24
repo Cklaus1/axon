@@ -768,7 +768,7 @@ def query_compact_tkg(
         params: list[Any] = [query, *allowed_tiers, int(limit)]
         rows = conn.execute(
             f"SELECT f.* FROM facts_fts JOIN facts f ON f.id = facts_fts.rowid "
-            f"WHERE facts_fts MATCH ? AND f.provenance_tier IN ({ph}) LIMIT ?",
+            f"WHERE facts_fts MATCH ? AND f.provenance_tier IN ({ph}) ORDER BY bm25(facts_fts) LIMIT ?",
             params,
         ).fetchall()
         out: list[dict[str, Any]] = []

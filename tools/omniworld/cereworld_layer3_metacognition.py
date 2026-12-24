@@ -85,10 +85,18 @@ def build_metacog_prompt(question, l2_hits, l1_hits, web_hits, contradictions, u
     def fmt(hits, label):
         return "\n".join(f"- [{label}] {h.get('title','')} ({h.get('source','')}/{h.get('provenance_tier','')}): {str(h.get('body',''))[:600]}" for h in hits) or "(none)"
     contra = "\n".join(f"- {c.get('summary','')}" for c in contradictions) or "(none detected)"
+    unc = uncertainty or {}
+    ungrounded = (not l1_hits) and (not l2_hits) and (not web_hits)
+    temporal = any(m in question.lower() for m in ("2025", "2026", "latest", "current", "today", "recent"))
+    strict_abstain = bool(unc.get("needs_web_search")) and ungrounded or (temporal and ungrounded)
+    if strict_abstain:
+        instruction = ("I do not know \u2014 insufficient verified evidence. Disclose any detected contradictions and never fabricate facts, dates, or values.")
+    else:
+        instruction = ("Apply the L2 framework and ground your answer in any relevant L1 primary evidence; if retrieved snippets are incomplete "
+            "for an established foundational concept, draw on verified foundational domain knowledge rather than abstaining unnecessarily, "
+            "while still disclosing any detected contradictions and never fabricating specific dates, citations, or unknown 2026 facts.")
     return (f"Question: {question}\n\nL2 FRAMEWORK EVIDENCE:\n{fmt(l2_hits,'L2')}\n\nL1 PRIMARY EVIDENCE:\n{fmt(l1_hits,'L1')}\n\nWEB EVIDENCE (unverified unless marked verified):\n{fmt(web_hits,'WEB')}\n\nCONTRADICTIONS:\n{contra}\n\nUNCERTAINTY: {uncertainty}\n\n"
-            "Instructions: Synthesize ONLY from the evidence above, applying the L2 framework explicitly. "
-            "Disclose any contradictions/conflicts instead of silently picking one. If evidence is insufficient or ungrounded, "
-            "abstain cleanly: say you do not know and what evidence would resolve it. Do not fabricate facts, dates, or values.")
+            f"Instructions: {instruction}")
 
 def _discover_manifests(primary_dir: Path | None) -> list[Path]:
     if not primary_dir or not primary_dir.exists():
@@ -98,7 +106,12 @@ def _discover_manifests(primary_dir: Path | None) -> list[Path]:
 
 def _fts_query_from_question(question: str, max_terms: int = 4) -> str:
     qs = extract_search_queries(question, max_terms=max_terms)
-    return " OR ".join(qs) if qs else ""
+    return " AND ".join(f'"{q}"' for q in qs[:2]) if len(qs) >= 2 else (f'"{qs[0]}"' if qs else "")
+
+
+def _fts_query_fallback(question: str, max_terms: int = 4) -> str:
+    qs = extract_search_queries(question, max_terms=max_terms)
+    return " OR ".join(f'"{q}"' for q in qs) if qs else ""
 
 
 def retrieve_metacog_context(
@@ -121,7 +134,6 @@ def retrieve_metacog_context(
     t0 = time.perf_counter()
     timings: dict[str, float] = {}
     fts_q = _fts_query_from_question(question, max_terms=4)
-
     # Step 1: Layer 2 Expert Frameworks lookup (provenance-filtered)
     ts = time.perf_counter()
     l2_hits: list[dict] = []
@@ -130,6 +142,11 @@ def retrieve_metacog_context(
             l2_hits = query_compact_tkg(Path(framework_db), fts_q, limit=max_l2, allowed_tiers=ALLOWED_TIERS)
         except Exception:
             l2_hits = []
+        if not l2_hits:
+            try:
+                l2_hits = query_compact_tkg(Path(framework_db), _fts_query_fallback(question, max_terms=4), limit=max_l2, allowed_tiers=ALLOWED_TIERS)
+            except Exception:
+                l2_hits = []
     timings["l2_ms"] = round((time.perf_counter() - ts) * 1000, 2)
 
     # Step 2: Layer 1 Primary Shards + Compact TKGs lookup (provenance-filtered)
@@ -147,6 +164,19 @@ def retrieve_metacog_context(
                     l1_hits.extend(query_compact_tkg(Path(db), fts_q, limit=max(2, max_l1), allowed_tiers=ALLOWED_TIERS))
                 except Exception:
                     pass
+        if not l1_hits:
+            fts_q = _fts_query_fallback(question, max_terms=4)
+            for m in (primary_manifests or []):
+                try:
+                    l1_hits.extend(query_sharded_primary_tkg(Path(m), fts_q, limit=max(2, max_l1), allowed_tiers=ALLOWED_TIERS))
+                except Exception:
+                    pass
+            for db in (compact_dbs or []):
+                if Path(db).exists():
+                    try:
+                        l1_hits.extend(query_compact_tkg(Path(db), fts_q, limit=max(2, max_l1), allowed_tiers=ALLOWED_TIERS))
+                    except Exception:
+                        pass
     for ev in (extra_evidence or []):
         if isinstance(ev, dict) and not row_is_sealed(json.dumps(ev, default=str)):
             l1_hits.insert(0, ev)
@@ -271,9 +301,11 @@ def main() -> None:
     if a.self_test: print(json.dumps(_self_test())); return
     assert_device_safe(a.device)
     manifests = _discover_manifests(Path(a.primary_dir)) if a.primary_dir else []
-    ctx = retrieve_metacog_context(a.question, primary_manifests=manifests, framework_db=Path(a.framework_db) if a.framework_db else None,
-        compact_dbs=[Path(p) for p in a.compact_db] or None, web_search_fn=make_default_web_search_fn() if a.enable_web else None, device=a.device)
-    if a.endpoint and a.model: print(answer_with_metacognition(a.question, model_fn=make_openai_model_fn(a.endpoint, a.model), **{k: v for k, v in {"primary_manifests": manifests, "framework_db": Path(a.framework_db) if a.framework_db else None, "compact_dbs": [Path(p) for p in a.compact_db] or None, "web_search_fn": make_default_web_search_fn() if a.enable_web else None, "device": a.device}.items()})["answer"])
-    else: print(ctx["prompt"])
+    if a.endpoint and a.model:
+        print(answer_with_metacognition(a.question, model_fn=make_openai_model_fn(a.endpoint, a.model), primary_manifests=manifests, framework_db=Path(a.framework_db) if a.framework_db else None, compact_dbs=[Path(p) for p in a.compact_db] or None, web_search_fn=make_default_web_search_fn() if a.enable_web else None, device=a.device)["answer"])
+    else:
+        ctx = retrieve_metacog_context(a.question, primary_manifests=manifests, framework_db=Path(a.framework_db) if a.framework_db else None,
+            compact_dbs=[Path(p) for p in a.compact_db] or None, web_search_fn=make_default_web_search_fn() if a.enable_web else None, device=a.device)
+        print(ctx["prompt"])
 
 if __name__ == "__main__": main()
