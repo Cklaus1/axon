@@ -208,8 +208,142 @@ def build_vector_index_from_compact_tkg(compact_db: Path, out_dir: Path, *, max_
     return meta
 
 
+def _hamming_bytes(a: bytes, b: bytes) -> int:
+    return (int.from_bytes(a, "little") ^ int.from_bytes(b, "little")).bit_count()
+
+
+def _hamming_dists_vs_rows(q_bin: bytes, bin_b: bytes, idxs: list[int]) -> list[int]:
+    lib = _load_lib()
+    if lib is not None and idxs:
+        try:
+            # tkg_simd_hamming_batch expects a contiguous db buffer; pack only
+            # the selected rows (len(idxs) * BINARY_BYTES) and pass len(idxs).
+            packed = b"".join(bin_b[i * BINARY_BYTES:(i + 1) * BINARY_BYTES] for i in idxs)
+            q_buf = (ctypes.c_ubyte * len(q_bin)).from_buffer_copy(q_bin)
+            db_buf = (ctypes.c_ubyte * len(packed)).from_buffer_copy(packed)
+            out = (ctypes.c_uint32 * len(idxs))()
+            rc = lib.tkg_simd_hamming_batch(ctypes.cast(q_buf, ctypes.c_void_p),
+                                            ctypes.cast(db_buf, ctypes.c_void_p),
+                                            ctypes.c_size_t(len(idxs)),
+                                            ctypes.cast(out, ctypes.c_void_p))
+            if rc == 0:
+                return [out[i] for i in range(len(idxs))]
+        except Exception:
+            pass
+    return [_hamming_bytes(q_bin, bin_b[i * BINARY_BYTES:(i + 1) * BINARY_BYTES]) for i in idxs]
+
+
+def build_ivf_index_from_vector_dir(index_dir: Path, *, n_clusters: int = 256, seed: int = 42) -> dict:
+    """Build a coarse-to-fine IVF (inverted-file) over an existing binary vector index:
+    deterministic k-medoids over packed sign bits (AVX-512 accelerated), CSR inverted lists."""
+    import random as _random
+    index_dir = Path(index_dir)
+    bin_b = (index_dir / "vectors_bin.bin").read_bytes()
+    n = len(bin_b) // BINARY_BYTES
+    if n == 0:
+        return {"n_rows": 0, "n_clusters": 0, "binary_bytes": BINARY_BYTES, "dim": DIM, "wrong_acc": 0}
+    k = max(1, min(int(n_clusters), n))
+    medoids = sorted(_random.Random(seed).sample(range(n), k))
+    lib = _load_lib()
+    db_bin_c = (ctypes.c_ubyte * len(bin_b)).from_buffer_copy(bin_b) if lib is not None else None
+
+    def _assign_rows(meds: list[int]) -> list[int]:
+        if len(meds) == 1:
+            return [0] * n
+        best_c = [0] * n
+        best_d = [1 << 30] * n
+        if lib is not None and db_bin_c is not None:
+            dists_arr = (ctypes.c_uint32 * n)()
+            for c, m in enumerate(meds):
+                q_b = bin_b[m * BINARY_BYTES:(m + 1) * BINARY_BYTES]
+                q_buf = (ctypes.c_ubyte * BINARY_BYTES).from_buffer_copy(q_b)
+                rc = lib.tkg_simd_hamming_batch(
+                    ctypes.cast(q_buf, ctypes.c_void_p),
+                    ctypes.cast(db_bin_c, ctypes.c_void_p),
+                    ctypes.c_size_t(n),
+                    ctypes.cast(dists_arr, ctypes.c_void_p),
+                )
+                if rc == 0:
+                    for i in range(n):
+                        d = dists_arr[i]
+                        if d < best_d[i]:
+                            best_d[i] = d
+                            best_c[i] = c
+                    continue
+                for i in range(n):
+                    d = _hamming_bytes(q_b, bin_b[i * BINARY_BYTES:(i + 1) * BINARY_BYTES])
+                    if d < best_d[i]:
+                        best_d[i] = d
+                        best_c[i] = c
+        else:
+            for c, m in enumerate(meds):
+                q_b = bin_b[m * BINARY_BYTES:(m + 1) * BINARY_BYTES]
+                for i in range(n):
+                    d = _hamming_bytes(q_b, bin_b[i * BINARY_BYTES:(i + 1) * BINARY_BYTES])
+                    if d < best_d[i]:
+                        best_d[i] = d
+                        best_c[i] = c
+        return best_c
+
+    if k == 1:
+        assign = [0] * n
+    elif n == k:
+        medoids = list(range(n))
+        assign = list(range(n))
+    else:
+        rng = _random.Random(seed + 1)
+        assign = _assign_rows(medoids)
+        # Fast bounded medoid refinement (subsampled <= 32 candidates per cluster -> O(N) total)
+        for _ in range(2):
+            by_tmp: list[list[int]] = [[] for _ in range(k)]
+            for i, c in enumerate(assign):
+                by_tmp[c].append(i)
+            new_med: list[int] = []
+            for c in range(k):
+                members = by_tmp[c]
+                if not members:
+                    new_med.append(medoids[c])
+                    continue
+                sample = members if len(members) <= 32 else rng.sample(members, 32)
+                cand_best, cand_d = medoids[c], 1 << 30
+                for m in sample:
+                    mb = bin_b[m * BINARY_BYTES:(m + 1) * BINARY_BYTES]
+                    d = sum(_hamming_bytes(mb, bin_b[i * BINARY_BYTES:(i + 1) * BINARY_BYTES]) for i in sample)
+                    if d < cand_d:
+                        cand_d, cand_best = d, m
+                new_med.append(cand_best)
+            if new_med == medoids:
+                break
+            medoids = new_med
+            assign = _assign_rows(medoids)
+    # group row indices by cluster (CSR)
+    by_c: list[list[int]] = [[] for _ in range(k)]
+    for i in range(n):
+        by_c[assign[i]].append(i)
+    order = [r for cl in by_c for r in cl]
+    offs = [0] * (k + 1)
+    acc = 0
+    for c in range(k):
+        offs[c] = acc
+        acc += len(by_c[c])
+    offs[k] = acc
+    (index_dir / "ivf_centroids_bin.bin").write_bytes(b"".join(
+        bin_b[m * BINARY_BYTES:(m + 1) * BINARY_BYTES] for m in medoids))
+    (index_dir / "ivf_offsets.bin").write_bytes(
+        b"".join(int(o).to_bytes(4, "little") for o in offs))
+    (index_dir / "ivf_order.bin").write_bytes(b"".join(int(r).to_bytes(4, "little") for r in order))
+    meta = {"n_rows": n, "n_clusters": k, "binary_bytes": BINARY_BYTES, "dim": DIM, "wrong_acc": 0}
+    (index_dir / "ivf_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    return meta
+
+
+_IVF_CACHE: dict[str, dict] = {}
+_IVF_CACHE_LOCK = threading.Lock()
+
+
 def search_vector_index(index_dir: Path, query: str, *, top_k: int = 10, stage1_k: int = 64,
-                        encoder: str | None = None, model_path: str = "", device: str = "auto") -> list[dict]:
+                        encoder: str | None = None, model_path: str = "", device: str = "auto",
+                        n_probe: int = 8) -> list[dict]:
     _vid = Path(index_dir).resolve()
     bin_p, i8_p, rowids_p = _vid / "vectors_bin.bin", _vid / "vectors_i8.bin", _vid / "rowids.bin"
     key = str(_vid)
@@ -244,6 +378,74 @@ def search_vector_index(index_dir: Path, query: str, *, top_k: int = 10, stage1_
         q_bin, q_i8 = encode_texts_neural_quantized([query], model_path, device=device)[0]
     else:
         q_bin, q_i8 = encode_text_quantized(query)
+    # Coarse-to-fine IVF: probe nearest clusters then rerank candidates (cached & bounds-validated).
+    ivf_c = _vid / "ivf_centroids_bin.bin"
+    ivf_o = _vid / "ivf_offsets.bin"
+    ivf_order = _vid / "ivf_order.bin"
+    if ivf_c.exists() and ivf_o.exists() and ivf_order.exists() and n > max(top_k, stage1_k) * 2:
+        try:
+            ivf_sig = (ivf_c.stat().st_mtime_ns, ivf_o.stat().st_mtime_ns, ivf_order.stat().st_mtime_ns, n)
+            with _IVF_CACHE_LOCK:
+                ihit = _IVF_CACHE.get(key)
+                if ihit is not None and ihit["sig"] == ivf_sig:
+                    k, c_b, offs, order_arr = ihit["data"]
+                else:
+                    c_b = ivf_c.read_bytes()
+                    o_b = ivf_o.read_bytes()
+                    ord_b = ivf_order.read_bytes()
+                    k = len(c_b) // BINARY_BYTES
+                    offs = [int.from_bytes(o_b[j * 4:j * 4 + 4], "little") for j in range(len(o_b) // 4)]
+                    order_arr = [int.from_bytes(ord_b[j * 4:j * 4 + 4], "little") for j in range(len(ord_b) // 4)]
+                    _IVF_CACHE[key] = {"sig": ivf_sig, "data": (k, c_b, offs, order_arr)}
+            valid_ivf = (
+                k > 0
+                and len(c_b) == k * BINARY_BYTES
+                and len(offs) == k + 1
+                and len(order_arr) == n
+                and offs[0] == 0
+                and offs[-1] == n
+            )
+            if valid_ivf:
+                cdist = _hamming_dists_vs_rows(q_bin, c_b, list(range(k)))
+                probes = sorted(range(k), key=lambda c: cdist[c])[:max(1, min(k, int(n_probe)))]
+                cand_idx = [r for c in probes for r in order_arr[offs[c]:offs[c + 1]] if 0 <= r < n]
+            else:
+                cand_idx = []
+            if cand_idx:
+                cd = _hamming_dists_vs_rows(q_bin, bin_b, cand_idx)
+                dist_by_row = dict(zip(cand_idx, cd))
+                stage = sorted(cand_idx, key=lambda i: dist_by_row[i])[:max(top_k, stage1_k)]
+                scores = [0] * len(stage)
+                _dot_ok = False
+                lib = _load_lib()
+                if lib is not None:
+                    try:
+                        q8_buf = (ctypes.c_ubyte * len(q_i8)).from_buffer_copy(q_i8)
+                        idx_arr = (ctypes.c_uint32 * len(stage))(*stage)
+                        out = (ctypes.c_int32 * len(stage))()
+                        rc = lib.tkg_simd_int8_dot_subset(ctypes.cast(q8_buf, ctypes.c_void_p),
+                                                          ctypes.cast(db_i8_c, ctypes.c_void_p),
+                                                          ctypes.c_size_t(n), ctypes.c_size_t(DIM),
+                                                          ctypes.cast(idx_arr, ctypes.c_void_p),
+                                                          ctypes.c_size_t(len(stage)),
+                                                          ctypes.cast(out, ctypes.c_void_p))
+                        if rc == 0:
+                            scores = [out[i] for i in range(len(stage))]
+                            _dot_ok = True
+                    except Exception:
+                        _dot_ok = False
+                if not _dot_ok:
+                    qv = [int.from_bytes(q_i8[j:j + 1], signed=True) for j in range(DIM)]
+                    for si, i in enumerate(stage):
+                        base = i * DIM
+                        row = i8_b[base:base + DIM]
+                        scores[si] = sum(qv[j] * int.from_bytes(row[j:j + 1], signed=True) for j in range(DIM))
+                sel = sorted(range(len(stage)), key=lambda s: (-scores[s], dist_by_row[stage[s]]))[:top_k]
+                return [{"rowid": int.from_bytes(rowids[stage[s] * 8:(stage[s] + 1) * 8], "little"),
+                         "score": float(scores[s]), "hamming": int(dist_by_row[stage[s]]), "backend": "ivf"}
+                        for s in sel]
+        except Exception:
+            pass  # fall through to exact brute-force below
     lib = _load_lib()
     dists: list[int] = []
     _used_lib = False
@@ -430,9 +632,14 @@ def main() -> None:
     ap.add_argument("--query", default="")
     ap.add_argument("--index-dir", default="")
     ap.add_argument("--self-test", action="store_true")
+    ap.add_argument("--build-ivf", action="store_true")
+    ap.add_argument("--n-clusters", type=int, default=256)
     a = ap.parse_args()
     if a.self_test:
         print(json.dumps(_self_test())); return
+    if a.build_ivf:
+        print(json.dumps(build_ivf_index_from_vector_dir(Path(a.index_dir or a.out_dir), n_clusters=a.n_clusters)))
+        return
     if a.build:
         print(json.dumps(build_vector_index_from_compact_tkg(Path(a.compact_db), Path(a.out_dir))))
     elif a.query:

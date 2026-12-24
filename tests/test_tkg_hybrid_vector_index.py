@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / "tools" / "omniworld"))
 from tkg_hybrid_vector_index import (
     BINARY_BYTES,
     DIM,
+    build_ivf_index_from_vector_dir,
     build_vector_index_from_compact_tkg,
     encode_text_quantized,
     hybrid_search_compact_tkg,
@@ -161,6 +162,38 @@ class TestMetacogVectorIndexForwarding(unittest.TestCase):
                 framework_db=db, vector_index_dirs={str(db): idx})
             self.assertEqual(out["answer"], "ANS")
             self.assertEqual(out["trace"]["wrong_acc"], 0)
+
+
+class TestIvfCoarseToFineIndex(unittest.TestCase):
+    def test_build_and_search_matches_brute_force(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            rows = [("sandbox_verified", f"Fact {i}", f"Body number {i} about topic {i % 7}.", "d") for i in range(1, 201)]
+            db = _make_compact_db(tmp, "ivf", rows)
+            idx = tmp / "vi_ivf"
+            build_vector_index_from_compact_tkg(db, idx)
+            query = "topic 3 body number"
+            brute = search_vector_index(idx, query, top_k=1)
+            self.assertNotEqual(brute[0]["backend"], "ivf")
+            meta = build_ivf_index_from_vector_dir(idx, n_clusters=16)
+            self.assertEqual(meta["wrong_acc"], 0)
+            self.assertEqual(meta["n_rows"], 200)
+            self.assertTrue((idx / "ivf_centroids_bin.bin").exists())
+            self.assertTrue((idx / "ivf_offsets.bin").exists())
+            self.assertTrue((idx / "ivf_order.bin").exists())
+            # CSR offsets must be monotonic and cover the full order array
+            o_b = (idx / "ivf_offsets.bin").read_bytes()
+            k = meta["n_clusters"]
+            offs = [int.from_bytes(o_b[j * 4:j * 4 + 4], "little") for j in range(k + 1)]
+            self.assertEqual(offs[0], 0)
+            self.assertEqual(offs[-1], 200)
+            self.assertTrue(all(offs[i] <= offs[i + 1] for i in range(k)))
+            probe = search_vector_index(idx, query, top_k=1, n_probe=4)
+            self.assertEqual(probe[0]["backend"], "ivf")
+            self.assertEqual(probe[0]["rowid"], brute[0]["rowid"])
+            full = search_vector_index(idx, query, top_k=1, n_probe=16)
+            self.assertEqual(full[0]["backend"], "ivf")
+            self.assertEqual(full[0]["rowid"], brute[0]["rowid"])
 
 
 class TestHyphenTokenSplit(unittest.TestCase):
