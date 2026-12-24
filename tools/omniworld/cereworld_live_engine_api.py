@@ -531,7 +531,17 @@ class _AxonGfxDaemon:
             for off in range(0, total, 4096):
                 mm[off : off + 4096] = zero
 
-            def _cleanup(p: Path = ring_path, m: Any = mm, f: int = fd) -> None:
+            _tmp_arr = np.frombuffer(mm, dtype=np.uint8, count=total)
+            base_ptr = int(_tmp_arr.ctypes.data)
+            del _tmp_arr
+            cuda_pinned = bool(sensory_tl.register_cuda_pinned_region(base_ptr, total))
+
+            def _cleanup(p: Path = ring_path, m: Any = mm, f: int = fd, bp: int = base_ptr, cp: bool = cuda_pinned) -> None:
+                if cp and bp:
+                    try:
+                        sensory_tl.unregister_cuda_pinned_region(bp)
+                    except Exception:
+                        pass
                 try:
                     m.close()
                 except Exception:
@@ -549,6 +559,8 @@ class _AxonGfxDaemon:
             self._shm_path = ring_path
             self._shm_fd = fd
             self._shm_mm = mm
+            self._shm_cuda_pinned = cuda_pinned
+            self._shm_base_ptr = base_ptr
         except OSError:
             try:
                 ring_path.unlink()
@@ -818,6 +830,8 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
                 "half_rate_gi_reused": bool((stream_meta.get("fp8_sensory") or {}).get("half_rate_gi_reused", False)) if isinstance(stream_meta.get("fp8_sensory"), dict) else False,
                 "high_prio_stream": bool((stream_meta.get("fp8_sensory") or {}).get("high_prio_stream", False)) if isinstance(stream_meta.get("fp8_sensory"), dict) else False,
                 "zero_copy_shm_ring": bool(daemon_res.get("shm_ring", False)),
+                "shm_cuda_pinned": bool(getattr(_AXON_DAEMON, "_shm_cuda_pinned", False)),
+                "triton_fused_post": bool((stream_meta.get("fp8_sensory") or {}).get("triton_fused_post", False)),
                 "shadow_cached": bool(daemon_res.get("shadow_cached", False)),
             },
             "h264_stream_url": f"/v1/cereworld/axongfx/h264_stream?world_id={wid}&style_lens={lens['id']}&season={season}&width={width}&height={height}",
@@ -1008,8 +1022,8 @@ def _parse_stream_query(query: dict[str, Any], max_frames: int, even_align: bool
 
 
 def iter_axongfx_mjpeg_frames(query: dict[str, Any], max_frames: int = 120) -> Iterator[bytes]:
-    """Double-buffered async MJPEG pipeline: Vulkan producer renders frame N+1 while consumer
-    runs Sensory GPU fused relight + temporal reprojection + libturbojpeg SIMD on frame N."""
+    """3-stage overlapped async MJPEG pipeline: Vulkan producer (N+2) -> Sensory GPU
+    worker (N+1) -> libturbojpeg SIMD encoder & HTTP yield (N)."""
     wid, lens, season, sid, width, height, cam_pos, yaw, pitch, n = _parse_stream_query(query, max_frames, even_align=False)
     try:
         jpeg_quality = max(50, min(95, int(query.get("jpeg_quality", 84))))
@@ -1020,8 +1034,18 @@ def iter_axongfx_mjpeg_frames(query: dict[str, Any], max_frames: int = 120) -> I
         "mist_density": 0.20, "film_grain": 0.08,
     }
 
-    q: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=2)
+    q_vk: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=2)
+    q_rgb: queue.Queue[np.ndarray | None] = queue.Queue(maxsize=2)
     stop_ev = threading.Event()
+
+    def _put_with_stop(q_dst: queue.Queue, val: Any) -> bool:
+        while not stop_ev.is_set():
+            try:
+                q_dst.put(val, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
 
     def _producer() -> None:
         try:
@@ -1031,38 +1055,47 @@ def iter_axongfx_mjpeg_frames(query: dict[str, Any], max_frames: int = 120) -> I
                 res = _AXON_DAEMON.render_frame(wid, width, height, cam_pos, yaw, pitch, season=season)
                 if res is None:
                     break
-                while not stop_ev.is_set():
-                    try:
-                        q.put(res, timeout=0.1)
-                        break
-                    except queue.Full:
-                        continue
+                if not _put_with_stop(q_vk, res):
+                    break
         finally:
+            _put_with_stop(q_vk, None)
+
+    def _sensory_worker() -> None:
+        try:
             while not stop_ev.is_set():
                 try:
-                    q.put(None, timeout=0.1)
-                    break
-                except queue.Full:
+                    item = q_vk.get(timeout=0.1)
+                except queue.Empty:
                     continue
+                if item is None:
+                    break
+                rgb_arr, _meta = sensory_tl._STREAM_MANAGER.push_frame(
+                    sid, item["albedo_rgb"],
+                    depth_motion_rgba=item["depth_motion_rgba"],
+                    material_id_rgba=item["material_id_rgba"],
+                    normal_rgba=item["normal_rgba"],
+                    world_id=wid, season=season, vulkan_ms=item["vulkan_ms"],
+                    look_dev=look_dev, niagara_gpu=item.get("niagara_gpu"),
+                    shallow_water=item.get("shallow_water"), jpeg_quality=jpeg_quality,
+                    packed_gbuf_12ch=item.get("packed_gbuf_12ch"),
+                    encode_jpeg=False,
+                )
+                if not _put_with_stop(q_rgb, rgb_arr):
+                    break
+        finally:
+            _put_with_stop(q_rgb, None)
 
-    t = threading.Thread(target=_producer, daemon=True)
-    t.start()
+    t_prod = threading.Thread(target=_producer, daemon=True)
+    t_sens = threading.Thread(target=_sensory_worker, daemon=True)
+    t_prod.start()
+    t_sens.start()
     yielded = 0
     try:
         while True:
-            item = q.get()
-            if item is None:
+            rgb_out = q_rgb.get()
+            if rgb_out is None:
                 break
-            jpeg_bytes, _meta = sensory_tl._STREAM_MANAGER.push_frame(
-                sid, item["albedo_rgb"],
-                depth_motion_rgba=item["depth_motion_rgba"],
-                material_id_rgba=item["material_id_rgba"],
-                normal_rgba=item["normal_rgba"],
-                world_id=wid, season=season, vulkan_ms=item["vulkan_ms"],
-                look_dev=look_dev, niagara_gpu=item.get("niagara_gpu"),
-                shallow_water=item.get("shallow_water"), jpeg_quality=jpeg_quality,
-                packed_gbuf_12ch=item.get("packed_gbuf_12ch"),
-            )
+            jpeg_bytes, _enc = sensory_tl._fast_encode_jpeg(rgb_out, quality=jpeg_quality)
             yielded += 1
             yield jpeg_bytes
         if yielded == 0:
@@ -1072,12 +1105,14 @@ def iter_axongfx_mjpeg_frames(query: dict[str, Any], max_frames: int = 120) -> I
                     yield blob
     finally:
         stop_ev.set()
-        try:
-            while not q.empty():
-                q.get_nowait()
-        except queue.Empty:
-            pass
-        t.join(timeout=2.0)
+        for _q in (q_vk, q_rgb):
+            try:
+                while not _q.empty():
+                    _q.get_nowait()
+            except queue.Empty:
+                pass
+        t_prod.join(timeout=2.0)
+        t_sens.join(timeout=2.0)
 
 
 def iter_axongfx_h264_stream(query: dict[str, Any], max_frames: int = 120) -> Iterator[bytes]:

@@ -222,6 +222,43 @@ _HIGH_PRIO_LOCK = threading.Lock()
 _HIGH_PRIO_STREAM = None
 
 
+_REGISTERED_PINNED_RANGES: list[tuple[int, int]] = []
+_REGISTERED_PINNED_LOCK = threading.Lock()
+
+def register_cuda_pinned_region(base_ptr: int, size: int) -> bool:
+    if not base_ptr or size <= 0:
+        return False
+    try:
+        import torch
+        if not torch.cuda.is_available():
+            return False
+        dev = _get_sensory_device()
+        with torch.cuda.device(dev):
+            _ = torch.zeros(1, device=dev)
+        _lib = ctypes.CDLL("/usr/lib/x86_64-linux-gnu/libcuda.so.1")
+        _lib.cuMemHostRegister_v2.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint]
+        _lib.cuMemHostRegister_v2.restype = ctypes.c_int
+        rc = _lib.cuMemHostRegister_v2(ctypes.c_void_p(int(base_ptr)), ctypes.c_size_t(int(size)), ctypes.c_uint(1))
+        if rc != 0:
+            return False
+        with _REGISTERED_PINNED_LOCK:
+            _REGISTERED_PINNED_RANGES.append((int(base_ptr), int(base_ptr) + int(size)))
+        return True
+    except Exception:
+        return False
+
+
+def unregister_cuda_pinned_region(base_ptr: int) -> None:
+    try:
+        with _REGISTERED_PINNED_LOCK:
+            _REGISTERED_PINNED_RANGES[:] = [(a, b) for (a, b) in _REGISTERED_PINNED_RANGES if a != int(base_ptr)]
+        _lib = ctypes.CDLL("/usr/lib/x86_64-linux-gnu/libcuda.so.1")
+        _lib.cuMemHostUnregister.argtypes = [ctypes.c_void_p]
+        _lib.cuMemHostUnregister.restype = ctypes.c_int
+        _lib.cuMemHostUnregister(ctypes.c_void_p(int(base_ptr)))
+    except Exception:
+        pass
+
 def _get_sensory_device():
     """Return the VRAM-safe torch.device('cuda', idx) for Sensory inference (thread-safe, cached)."""
     global _SENSORY_DEVICE
@@ -290,6 +327,13 @@ def _get_high_prio_stream():
 
 def _pinned_upload(packed_12ch: np.ndarray):
     import torch
+    if packed_12ch.dtype == np.uint8 and packed_12ch.flags["C_CONTIGUOUS"] and _REGISTERED_PINNED_RANGES:
+        _addr = int(packed_12ch.ctypes.data)
+        _end = _addr + int(packed_12ch.nbytes)
+        with _REGISTERED_PINNED_LOCK:
+            _ranges = list(_REGISTERED_PINNED_RANGES)
+        if any(a <= _addr and _end <= b for a, b in _ranges):
+            return torch.from_numpy(packed_12ch).to(_get_sensory_device(), non_blocking=True)
     h, w = int(packed_12ch.shape[0]), int(packed_12ch.shape[1])
     cache = getattr(_PINNED_LOCAL, "cache", None)
     if cache is None:
@@ -412,20 +456,21 @@ def _load_gpu_student_locked(_c: dict, key: str) -> tuple["object | None", dict]
             _gpu_student_forward(model, _dummy_rgb, _dummy_rgba, _dummy_rgba, _dummy_rgba, lens_id="photoreal_cinema", season=_s, exposure=0.0, bloom_rolloff=0.35, mist_density=0.20, film_grain=0.08, world_id="aethergate_frontier", model_version=model_version)
         # Pre-capture the CUDA graph for the canonical 11-ch sensory G-Buffer so the first
         # fused relight call replays the graph instead of paying the one-time capture cost.
-        if model_version in ("v9_diffusion_distilled", "v9_fast32_distilled", "v8_cosmos_distilled", "v7_photoreal_unet"):
-            try:
-                import torch as _pt
-                _warm_gb = _pt.zeros((1, 11, 270, 480), device=dev, dtype=_pt.bfloat16)
-                _warm_cond = _pt.zeros((1, 24), device=dev, dtype=_pt.bfloat16)
-                _run_model_cudagraph(model, _warm_gb, _warm_cond, model_version)
-                from cereworld_sensory_triton_post import HAS_TRITON, fused_relight_temporal_triton
-                if HAS_TRITON:
-                    _wp = _pt.zeros((270, 480, 12), device=dev, dtype=_pt.uint8)
-                    _wg = _pt.zeros((3, 270, 480), device=dev, dtype=_pt.bfloat16)
-                    _wr, _wd, _, _ = fused_relight_temporal_triton(_wp, _wg, None, None, False, is_v9=True, season_code=0)
-                    fused_relight_temporal_triton(_wp, _wg, _wr, _wd, True, is_v9=True, season_code=0)
-            except Exception as _warm_exc:
-                sys.stderr.write(f"[sensory_warmup] warning: {_warm_exc}\n")
+        with torch.cuda.device(dev):
+            if model_version in ("v9_diffusion_distilled", "v9_fast32_distilled", "v8_cosmos_distilled", "v7_photoreal_unet"):
+                try:
+                    import torch as _pt
+                    _warm_gb = _pt.zeros((1, 11, 270, 480), device=dev, dtype=_pt.bfloat16)
+                    _warm_cond = _pt.zeros((1, 24), device=dev, dtype=_pt.bfloat16)
+                    _run_model_cudagraph(model, _warm_gb, _warm_cond, model_version)
+                    from cereworld_sensory_triton_post import HAS_TRITON, fused_relight_temporal_triton
+                    if HAS_TRITON:
+                        _wp = _pt.zeros((270, 480, 12), device=dev, dtype=_pt.uint8)
+                        _wg = _pt.zeros((3, 270, 480), device=dev, dtype=_pt.bfloat16)
+                        _wr, _wd, _, _ = fused_relight_temporal_triton(_wp, _wg, None, None, False, is_v9=True, season_code=0)
+                        fused_relight_temporal_triton(_wp, _wg, _wr, _wd, True, is_v9=True, season_code=0)
+                except Exception as _warm_exc:
+                    sys.stderr.write(f"[sensory_warmup] warning: {_warm_exc}\n")
         torch.cuda.synchronize(dev)
         v6_leak = 0.0
         try:
@@ -1489,6 +1534,7 @@ class AxonGfxStreamSessionManager:
         shallow_water: dict[str, Any] | None = None,
         jpeg_quality: int = 84,
         world_id: str | None = None,
+        encode_jpeg: bool = True,
     ) -> tuple[bytes, dict[str, Any]]:
         """Process a frame through CUDA-graphed Sensory v9 + fused GPU Relight-Lock & Temporal Reprojector and push binary JPEG."""
         with self._lock:
@@ -1562,11 +1608,15 @@ class AxonGfxStreamSessionManager:
             locked_rgb, lock_meta = apply_material_id_relight_lock(albedo_rgb, fp8_rgb, material_id_rgba)
             temp_rgb, temp_meta = self.reprojector.step(session_id, locked_rgb, depth_motion_rgba, material_id_rgba)
 
-        jpeg_bytes, jpeg_enc_name = _fast_encode_jpeg(temp_rgb, quality=jpeg_quality)
-        fp8_meta["jpeg_encoder"] = jpeg_enc_name
+        if encode_jpeg:
+            jpeg_bytes, jpeg_enc_name = _fast_encode_jpeg(temp_rgb, quality=jpeg_quality)
+            fp8_meta["jpeg_encoder"] = jpeg_enc_name
+        else:
+            jpeg_bytes = b""
+            fp8_meta["jpeg_encoder"] = "deferred_3stage"
 
         total_ms = max(1.0, float(vulkan_ms) + float(fp8_meta["elapsed_ms"]) + float(lock_meta["elapsed_ms"]) + float(temp_meta["elapsed_ms"]))
-        fps_est = round(min(120.0, 1000.0 / total_ms), 1)
+        fps_est = round(min(240.0, 1000.0 / total_ms), 1)
         pass_timings = {
             "gbuffer": round(vulkan_ms * 0.48, 2),
             "ray_shadow_ao": round(vulkan_ms * 0.24, 2),
@@ -1579,7 +1629,8 @@ class AxonGfxStreamSessionManager:
         with self._lock:
             st = self._sessions[session_id]
             st["frames_pushed"] = frame_num
-            st["ring"].append(jpeg_bytes)
+            if encode_jpeg:
+                st["ring"].append(jpeg_bytes)
             st["profiler"] = {
                 "draw_calls": 88 + (frame_num % 14),
                 "vram_mb": 408.5,
@@ -1596,11 +1647,12 @@ class AxonGfxStreamSessionManager:
             st["profiler"]["gpu_accelerated"] = bool(fp8_meta.get("gpu_accelerated", False))
             prof_copy = dict(st["profiler"])
 
-        return jpeg_bytes, {
+        payload_out: Any = jpeg_bytes if encode_jpeg else temp_rgb
+        return payload_out, {
             "ok": True,
             "session_id": session_id,
             "frame_seq": frame_num,
-            "bytes": len(jpeg_bytes),
+            "bytes": len(jpeg_bytes) if encode_jpeg else int(temp_rgb.nbytes),
             "fp8_sensory": fp8_meta,
             "relight_lock": lock_meta,
             "temporal_lock": temp_meta,
