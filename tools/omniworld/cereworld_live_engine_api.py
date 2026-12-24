@@ -730,7 +730,7 @@ def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = N
                 "gpu_sky_composite": bool(daemon_res.get("gpu_sky_composite", False)),
                 "cuda_graph": bool((stream_meta.get("fp8_sensory") or {}).get("cuda_graph", False)),
                 "single_encoder_packed": bool(daemon_res.get("single_encoder_packed", False)),
-                "jpeg_encoder": bool((stream_meta.get("fp8_sensory") or {}).get("jpeg_encoder", False)) if isinstance(stream_meta.get("fp8_sensory"), dict) else False,
+                "jpeg_encoder": str((stream_meta.get("fp8_sensory") or {}).get("jpeg_encoder") or "pil_cpu"),
                 "half_rate_gi_reused": bool((stream_meta.get("fp8_sensory") or {}).get("half_rate_gi_reused", False)) if isinstance(stream_meta.get("fp8_sensory"), dict) else False,
                 "high_prio_stream": bool((stream_meta.get("fp8_sensory") or {}).get("high_prio_stream", False)) if isinstance(stream_meta.get("fp8_sensory"), dict) else False,
             },
