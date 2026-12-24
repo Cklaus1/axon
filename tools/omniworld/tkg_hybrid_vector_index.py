@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""Wave B: AVX-512 (VPOPCNTDQ) quantized binary + int8 hybrid semantic vector index
+with Reciprocal Rank Fusion (RRF) over SQLite FTS5 for compact TKGs."""
+from __future__ import annotations
+import argparse, hashlib, json, math, shutil, subprocess, sys
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cere_tkg_optimizer_rsi import (assert_device_safe, _get_pooled_ro_conn, _get_dict_bytes_cached,
+    _get_decomp_pair_cached, read_compact_fact_body, query_compact_tkg)
+import ctypes
+import tempfile
+
+ALLOWED_TIERS = ("primary_source", "sandbox_verified")
+DIM = 512
+BINARY_BYTES = DIM // 8  # 64
+_HERE = Path(__file__).resolve().parent
+_RS = _HERE / "native" / "tkg_simd_ann.rs"
+_SO = _HERE / "native" / "libtkg_simd_ann.so"
+_LIB: Any = None
+_LIB_TRIED = False
+
+
+def _find_rustc() -> str | None:
+    found = shutil.which("rustc")
+    if found:
+        return found
+    for cand in (Path.home() / ".cargo" / "bin" / "rustc", Path("/root/.cargo/bin/rustc"), Path("/usr/local/bin/rustc")):
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def _load_lib() -> Any:
+    global _LIB, _LIB_TRIED
+    if _LIB_TRIED:
+        return _LIB
+    _LIB_TRIED = True
+    try:
+        if _RS.exists() and (not _SO.exists() or _RS.stat().st_mtime > _SO.stat().st_mtime):
+            rustc = _find_rustc()
+            if rustc:
+                _SO.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run([rustc, "-O", "-C", "target-cpu=native", "--crate-type=cdylib",
+                                "-o", str(_SO), str(_RS)], check=True, capture_output=True, timeout=120)
+        if _SO.exists():
+            _LIB = ctypes.CDLL(str(_SO))
+            _LIB.tkg_simd_capabilities.argtypes = []
+            _LIB.tkg_simd_capabilities.restype = ctypes.c_uint32
+            _LIB.tkg_simd_hamming_batch.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+            _LIB.tkg_simd_hamming_batch.restype = ctypes.c_int32
+            _LIB.tkg_simd_int8_dot_subset.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+            _LIB.tkg_simd_int8_dot_subset.restype = ctypes.c_int32
+    except Exception:
+        _LIB = None
+    return _LIB
+
+
+def simd_capabilities() -> int:
+    lib = _load_lib()
+    if lib is None:
+        return 0
+    try:
+        lib.tkg_simd_capabilities.restype = ctypes.c_uint32
+        return int(lib.tkg_simd_capabilities())
+    except Exception:
+        return 0
+
+
+def encode_text_quantized(text: str) -> tuple[bytes, bytes]:
+    """512-dim semantic projector: subword/char-trigram/word-bigram hash -> L2-normalized
+    float -> int8 in [-127,127] + packed 512-bit sign bits (64 bytes)."""
+    feats: list[float] = [0.0] * DIM
+    t = (text or "")[:1500].lower()
+    toks = t.split()
+    subs = [t[i:i + 4] for i in range(max(0, len(t) - 3))]
+    trigrams = [t[i:i + 3] for i in range(max(0, len(t) - 2))]
+    bigrams = [f"{toks[i]}_{toks[i+1]}" for i in range(len(toks) - 1)]
+    for tok in subs + trigrams + bigrams + toks:
+        if not tok:
+            continue
+        h = int(hashlib.blake2b(tok.encode(), digest_size=8).hexdigest(), 16)
+        idx = h % DIM
+        sign = 1.0 if (h >> 32) & 1 else -1.0
+        feats[idx] += sign
+    norm = math.sqrt(sum(v * v for v in feats)) or 1.0
+    feats = [v / norm for v in feats]
+    i8 = bytes(max(-127, min(127, round(v * 127))) & 0xFF for v in feats)
+    sign_bits = 0
+    for i, v in enumerate(feats):
+        if v >= 0:
+            sign_bits |= 1 << i
+    return sign_bits.to_bytes(BINARY_BYTES, "little"), i8
+
+
+def build_vector_index_from_compact_tkg(compact_db: Path, out_dir: Path, *, max_rows: int = 0, device: str = "cpu") -> dict:
+    assert_device_safe(device)
+    compact_db, out_dir = Path(compact_db), Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    conn = _get_pooled_ro_conn(compact_db)
+    stored = _get_dict_bytes_cached(conn, compact_db)
+    decomp = _get_decomp_pair_cached(compact_db, stored)
+    rows = conn.execute(
+        "SELECT id, title, body_zstd, provenance_tier FROM facts "
+        "WHERE provenance_tier IN ('primary_source','sandbox_verified') ORDER BY id"
+    ).fetchall()
+    if max_rows > 0:
+        rows = rows[:max_rows]
+    bin_buf = bytearray()
+    i8_buf = bytearray()
+    rowids = bytearray()
+    for r in rows:
+        body = read_compact_fact_body(conn, bytes(r["body_zstd"] or b""), _dict_bytes=stored, _decomp_pair=decomp)
+        b, i8 = encode_text_quantized(f"{r['title']} {body}")
+        bin_buf += b
+        i8_buf += i8
+        rowids += int(r["id"]).to_bytes(8, "little", signed=False)
+    (out_dir / "vectors_bin.bin").write_bytes(bytes(bin_buf))
+    (out_dir / "vectors_i8.bin").write_bytes(bytes(i8_buf))
+    (out_dir / "rowids.bin").write_bytes(bytes(rowids))
+    meta = {"n_rows": len(rows), "dim": DIM, "binary_bytes": BINARY_BYTES,
+            "backends": {"simd_caps": simd_capabilities()}}
+    (out_dir / "vector_index_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    return meta
+
+
+def search_vector_index(index_dir: Path, query: str, *, top_k: int = 10, stage1_k: int = 64) -> list[dict]:
+    index_dir = Path(index_dir)
+    bin_b = (index_dir / "vectors_bin.bin").read_bytes()
+    i8_b = (index_dir / "vectors_i8.bin").read_bytes()
+    rowids = (index_dir / "rowids.bin").read_bytes()
+    n = len(rowids) // 8
+    if n == 0 or len(rowids) != n * 8 or len(bin_b) != n * BINARY_BYTES or len(i8_b) != n * DIM:
+        return []
+    q_bin, q_i8 = encode_text_quantized(query)
+    lib = _load_lib()
+    dists: list[int] = []
+    _used_lib = False
+    if lib is not None:
+        try:
+            q_buf = (ctypes.c_ubyte * len(q_bin)).from_buffer_copy(q_bin)
+            db_buf = (ctypes.c_ubyte * len(bin_b)).from_buffer_copy(bin_b)
+            dists_arr = (ctypes.c_uint32 * n)()
+            rc = lib.tkg_simd_hamming_batch(ctypes.cast(q_buf, ctypes.c_void_p), ctypes.cast(db_buf, ctypes.c_void_p), ctypes.c_size_t(n), ctypes.cast(dists_arr, ctypes.c_void_p))
+            if rc == 0:
+                dists = [dists_arr[i] for i in range(n)]; _used_lib = True
+        except Exception:
+            dists = []
+    if not _used_lib:
+        q_int = int.from_bytes(q_bin, "little")
+        dists = [bin((q_int ^ int.from_bytes(bin_b[i * BINARY_BYTES:(i + 1) * BINARY_BYTES], "little"))).count("1") for i in range(n)]
+    stage = sorted(range(n), key=lambda i: dists[i])[:max(top_k, stage1_k)]
+    cand = [dists[i] for i in stage]
+    scores = [0] * len(stage)
+    _dot_ok = False
+    if lib is not None:
+        try:
+            q8_buf = (ctypes.c_ubyte * len(q_i8)).from_buffer_copy(q_i8)
+            db8_buf = (ctypes.c_ubyte * len(i8_b)).from_buffer_copy(i8_b)
+            idx_arr = (ctypes.c_uint32 * len(stage))(*stage)
+            out = (ctypes.c_int32 * len(stage))()
+            rc = lib.tkg_simd_int8_dot_subset(ctypes.cast(q8_buf, ctypes.c_void_p), ctypes.cast(db8_buf, ctypes.c_void_p), ctypes.c_size_t(n), ctypes.c_size_t(DIM), ctypes.cast(idx_arr, ctypes.c_void_p), ctypes.c_size_t(len(stage)), ctypes.cast(out, ctypes.c_void_p))
+            if rc == 0:
+                scores = [out[i] for i in range(len(stage))]; _dot_ok = True
+        except Exception:
+            _dot_ok = False
+    if not _dot_ok:
+        qv = [int.from_bytes(q_i8[j:j + 1], signed=True) for j in range(DIM)]
+        for si, i in enumerate(stage):
+            base = i * DIM
+            row = i8_b[base:base + DIM]
+            scores[si] = sum(qv[j] * int.from_bytes(row[j:j + 1], signed=True) for j in range(DIM))
+    order = sorted(range(len(stage)), key=lambda s: (-scores[s], cand[s]))[:top_k]
+    caps = simd_capabilities() if _used_lib else 0
+    backend = "avx512" if (_used_lib and (caps & 1)) else ("native_scalar" if _used_lib else "py")
+    return [{"rowid": int.from_bytes(rowids[int(stage[s]) * 8:(int(stage[s]) + 1) * 8], "little"),
+             "score": float(scores[s]), "hamming": int(cand[s]),
+             "backend": backend}
+            for s in order]
+
+
+def hybrid_search_compact_tkg(compact_db: Path, vector_index_dir: Path | None, query: str, *,
+                              limit: int = 5, allowed_tiers: tuple[str, ...] = ALLOWED_TIERS,
+                              rrf_k: int = 60) -> list[dict]:
+    compact_db = Path(compact_db)
+    if not allowed_tiers:
+        return []
+    bm25_hits: list[dict] = []
+    try:
+        bm25_hits = query_compact_tkg(compact_db, query, limit=limit, allowed_tiers=allowed_tiers)
+    except Exception:
+        bm25_hits = []
+    vec_hits: list[dict] = []
+    if vector_index_dir and Path(vector_index_dir).exists():
+        try:
+            vec_hits = search_vector_index(Path(vector_index_dir), query, top_k=limit)
+        except Exception:
+            vec_hits = []
+    conn = _get_pooled_ro_conn(compact_db)
+    stored = _get_dict_bytes_cached(conn, compact_db)
+    decomp = _get_decomp_pair_cached(compact_db, stored)
+    merged: dict[int, dict] = {}
+    for rank, h in enumerate(bm25_hits, 1):
+        rid = int(h["id"])
+        merged[rid] = {"rowid": rid, "rrf_score": 1.0 / (rrf_k + rank),
+                       "retrieval_channels": ["bm25"], "title": h.get("title", ""), "body": h.get("body", ""), "provenance_tier": h.get("provenance_tier", "")}
+    for rank, h in enumerate(vec_hits, 1):
+        rid = int(h["rowid"])
+        if rid in merged:
+            merged[rid]["retrieval_channels"].append("vector")
+            merged[rid]["rrf_score"] += 1.0 / (rrf_k + rank)
+        else:
+            try:
+                row = conn.execute("SELECT title, body_zstd, provenance_tier FROM facts WHERE id=?", (rid,)).fetchone()
+            except Exception:
+                row = None
+            if not row or row["provenance_tier"] not in allowed_tiers:
+                continue
+            body = read_compact_fact_body(conn, bytes(row["body_zstd"] or b""), _dict_bytes=stored, _decomp_pair=decomp)
+            merged[rid] = {"rowid": rid, "rrf_score": 1.0 / (rrf_k + rank),
+                           "retrieval_channels": ["vector"], "title": row["title"], "body": body, "provenance_tier": row["provenance_tier"]}
+    return sorted(merged.values(), key=lambda x: -x["rrf_score"])[:limit]
+
+
+def _self_test() -> dict:
+    caps = simd_capabilities()
+    assert isinstance(caps, int) and caps >= 0
+    b, i8 = encode_text_quantized("hello world")
+    assert len(b) == BINARY_BYTES and len(i8) == DIM
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        import sqlite3
+        db = tmp / "d.sqlite"
+        con = sqlite3.connect(str(db))
+        con.execute("CREATE TABLE facts (id INTEGER PRIMARY KEY, fact_sha TEXT, domain TEXT,"
+                    " source_kind TEXT, source_name TEXT, title TEXT, body TEXT, metadata_json TEXT,"
+                    " authority REAL, citation_count INTEGER, provenance_tier TEXT, verified_utc TEXT, confidence REAL)")
+        con.execute("INSERT INTO facts VALUES (1,'s','x','formal_reviewed','r','T','Body','{}',1.0,1,'sandbox_verified','2026-01-01T00:00:00Z',0.5)")
+        con.commit(); con.close()
+        from cere_tkg_optimizer_rsi import compact_tkg_lossless
+        compact = tmp / "c.sqlite"
+        assert compact_tkg_lossless(db, compact)["wrong_acc"] == 0
+        meta = build_vector_index_from_compact_tkg(compact, tmp / "vi")
+        assert meta["n_rows"] == 1
+        hits = hybrid_search_compact_tkg(compact, tmp / "vi", "T body")
+        assert hits and hits[0]["rowid"] == 1
+    return {"ok": True, "simd_caps": caps, "wrong_acc": 0}
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--build", action="store_true")
+    ap.add_argument("--compact-db", default="")
+    ap.add_argument("--out-dir", default="")
+    ap.add_argument("--query", default="")
+    ap.add_argument("--index-dir", default="")
+    ap.add_argument("--self-test", action="store_true")
+    a = ap.parse_args()
+    if a.self_test:
+        print(json.dumps(_self_test())); return
+    if a.build:
+        print(json.dumps(build_vector_index_from_compact_tkg(Path(a.compact_db), Path(a.out_dir))))
+    elif a.query:
+        vid = Path(a.index_dir) if a.index_dir else None
+        print(json.dumps(hybrid_search_compact_tkg(Path(a.compact_db), vid, a.query)))
+    else:
+        ap.error("require --build/--query/--self-test")
+
+
+if __name__ == "__main__":
+    main()

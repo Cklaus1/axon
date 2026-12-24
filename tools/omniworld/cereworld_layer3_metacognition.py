@@ -29,7 +29,7 @@ def _assert_safe_path(p: Path | None) -> None:
 
 def extract_search_queries(question: str, max_terms: int = 4) -> list[str]:
     _assert_safe_text(question)
-    tokens = re.findall(r"[A-Za-z][A-Za-z0-9\-]*", question or "")
+    tokens = re.findall(r"[A-Za-z0-9]+", question or "")
     kept, seen = [], set()
     for t in tokens:
         lt = t.lower()
@@ -129,6 +129,7 @@ def retrieve_metacog_context(
     max_l1: int = 5,
     max_l2: int = 3,
     device: str = "cpu",
+    vector_index_dirs: dict[str, Path] | None = None,
 ) -> dict:
     assert_device_safe(device)
     _assert_safe_text(question)
@@ -183,8 +184,20 @@ def retrieve_metacog_context(
         l1_hits.extend(_query_manifests_parallel(fts_q))
         for db in (compact_dbs or []):
             if Path(db).exists():
+                _vid = (vector_index_dirs or {}).get(str(db))
                 try:
-                    l1_hits.extend(query_compact_tkg(Path(db), fts_q, limit=max(2, max_l1), allowed_tiers=ALLOWED_TIERS))
+                    if _vid and Path(_vid).exists():
+                        from tkg_hybrid_vector_index import hybrid_search_compact_tkg
+                        _hy = hybrid_search_compact_tkg(Path(db), Path(_vid), fts_q, limit=max(2, max_l1), allowed_tiers=ALLOWED_TIERS)
+                        l1_hits.extend({
+                            "id": h.get("rowid"),
+                            "title": h.get("title", ""),
+                            "body": h.get("body", ""),
+                            "provenance_tier": h.get("provenance_tier", ""),
+                            "retrieval_channels": h.get("retrieval_channels", []),
+                        } for h in _hy)
+                    else:
+                        l1_hits.extend(query_compact_tkg(Path(db), fts_q, limit=max(2, max_l1), allowed_tiers=ALLOWED_TIERS))
                 except Exception:
                     pass
         if not l1_hits:
