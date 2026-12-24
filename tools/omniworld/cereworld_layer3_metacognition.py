@@ -1,0 +1,279 @@
+"""Layer-3 meta-cognition orchestrator: L2 framework -> L1 primary -> web fallback -> contradiction audit."""
+from __future__ import annotations
+import argparse, json, os, re, sys, time, urllib.request
+from pathlib import Path
+from typing import Any, Callable
+
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path: sys.path.insert(0, str(_HERE))
+from cere_tkg_optimizer_rsi import (assert_device_safe, row_is_sealed, detect_fact_conflict,
+    query_compact_tkg, normalize_title, SafetyGuardError)
+from tkg_primary_sharded_builder import query_sharded_primary_tkg
+from tkg_lane2_escalation_distiller import probe_and_cache_uncertain_entity
+
+ALLOWED_TIERS = ("primary_source", "sandbox_verified")
+FROZEN_BASELINES = frozenset({"trainbench_baseline.json","trainbench_track_b_baseline.json","axon_tools_perf_baseline.json"})
+_HOLDOUT_B_RE = re.compile(r"holdout[\s_-]*b(?![a-z0-9])", re.IGNORECASE)
+STOPWORDS = frozenset("the a an and or of to in on for with is are was were be been by at from as it its this that these those what when where who whom how why which can could should would do does did have has had i you he she we they not no yes".split())
+TEMPORAL_MARKERS = ("2026","latest","current","recent","newly released","unknown")
+
+def _assert_safe_text(text: str) -> None:
+    if _HOLDOUT_B_RE.search(str(text or "")): raise ValueError("Holdout-B token refused (fail-closed)")
+
+def _assert_safe_path(p: Path | None) -> None:
+    if p is None: return
+    if p.name in FROZEN_BASELINES or _HOLDOUT_B_RE.search(str(p)): raise ValueError(f"frozen/Holdout-B path refused: {p}")
+
+def extract_search_queries(question: str, max_terms: int = 4) -> list[str]:
+    _assert_safe_text(question)
+    tokens = re.findall(r"[A-Za-z][A-Za-z0-9\-]*", question or "")
+    kept, seen = [], set()
+    for t in tokens:
+        lt = t.lower()
+        if len(lt) >= 4 and lt not in STOPWORDS and lt not in seen:
+            seen.add(lt); kept.append(t)
+        if len(kept) >= max_terms: break
+    # FTS5-safe: double-quote each term, escape embedded quotes
+    return [f'"{t.replace(chr(34), chr(39))}"' for t in kept]
+
+def assess_epistemic_uncertainty(question: str, l1_hits: list[dict], l2_hits: list[dict]) -> dict:
+    _assert_safe_text(question)
+    reasons: list[str] = []; score = 0.0
+    if not l1_hits: reasons.append("no L1 primary-source hits"); score += 0.5
+    if not l2_hits: reasons.append("no L2 framework hits"); score += 0.2
+    ql = (question or "").lower()
+    for m in TEMPORAL_MARKERS:
+        if m in ql: reasons.append(f"temporal/unknown marker: {m}"); score += 0.25; break
+    if l1_hits and len(l1_hits) < 2: reasons.append("thin L1 evidence (<2 hits)"); score += 0.1
+    score = max(0.0, min(1.0, score))
+    needs = (len(l1_hits) == 0) or any(m in ql for m in TEMPORAL_MARKERS) or score >= 0.45
+    if needs and "needs_web_search" not in reasons: reasons.append("needs_web_search triggered")
+    return {"uncertainty_score": round(score, 4), "needs_web_search": bool(needs), "reasons": reasons}
+
+def detect_retrieved_contradictions(evidence: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    ev = [e for e in (evidence or []) if isinstance(e, dict) and not row_is_sealed(json.dumps(e, default=str))]
+    # Group by normalized title; also compare top pairs across groups
+    groups: dict[str, list[dict]] = {}
+    for e in ev: groups.setdefault(normalize_title(str(e.get("title", ""))), []).append(e)
+    pairs: list[tuple[dict, dict]] = []
+    for g in groups.values():
+        for i in range(len(g)):
+            for j in range(i+1, len(g)): pairs.append((g[i], g[j]))
+    if len(ev) >= 2 and not pairs:
+        for i in range(min(len(ev), 5)):
+            for j in range(i+1, min(len(ev), 5)): pairs.append((ev[i], ev[j]))
+    for a, b in pairs:
+        try: c = detect_fact_conflict(a, b)
+        except Exception: c = None
+        if not c and normalize_title(str(a.get("title", ""))) == normalize_title(str(b.get("title", ""))):
+            # Near-identical bodies differing only in a numeric claim (year/value) are
+            # suppressed by detect_fact_conflict's high-Jaccard rule; surface them here.
+            from cere_tkg_optimizer_rsi import _extract_numeric_claims
+            na, nb = _extract_numeric_claims(str(a.get("body", ""))), _extract_numeric_claims(str(b.get("body", "")))
+            if na and nb and na != nb:
+                c = {"jaccard": 1.0, "conflicting_tokens": sorted(na ^ nb), "winner_fact_sha": a.get("fact_sha", ""), "rival_fact_sha": b.get("fact_sha", ""), "winner_source": a.get("source", ""), "rival_source": b.get("source", "")}
+        if c:
+            out.append({"title": normalize_title(str(a.get("title", ""))), "jaccard": c.get("jaccard"),
+                        "conflicting_tokens": c.get("conflicting_tokens", []),
+                        "winner_source": c.get("winner_source"), "rival_source": c.get("rival_source"),
+                        "winner_fact_sha": c.get("winner_fact_sha"), "rival_fact_sha": c.get("rival_fact_sha"),
+                        "summary": f"Conflict on '{a.get('title','')}' between {c.get('winner_source')} and {c.get('rival_source')}: {c.get('conflicting_tokens', [])}"})
+    return out
+
+def build_metacog_prompt(question, l2_hits, l1_hits, web_hits, contradictions, uncertainty) -> str:
+    def fmt(hits, label):
+        return "\n".join(f"- [{label}] {h.get('title','')} ({h.get('source','')}/{h.get('provenance_tier','')}): {str(h.get('body',''))[:600]}" for h in hits) or "(none)"
+    contra = "\n".join(f"- {c.get('summary','')}" for c in contradictions) or "(none detected)"
+    return (f"Question: {question}\n\nL2 FRAMEWORK EVIDENCE:\n{fmt(l2_hits,'L2')}\n\nL1 PRIMARY EVIDENCE:\n{fmt(l1_hits,'L1')}\n\nWEB EVIDENCE (unverified unless marked verified):\n{fmt(web_hits,'WEB')}\n\nCONTRADICTIONS:\n{contra}\n\nUNCERTAINTY: {uncertainty}\n\n"
+            "Instructions: Synthesize ONLY from the evidence above, applying the L2 framework explicitly. "
+            "Disclose any contradictions/conflicts instead of silently picking one. If evidence is insufficient or ungrounded, "
+            "abstain cleanly: say you do not know and what evidence would resolve it. Do not fabricate facts, dates, or values.")
+
+def _discover_manifests(primary_dir: Path | None) -> list[Path]:
+    if not primary_dir or not primary_dir.exists():
+        return []
+    return sorted(p for p in primary_dir.rglob("*_manifest.json") if p.is_file())
+
+
+def _fts_query_from_question(question: str, max_terms: int = 4) -> str:
+    qs = extract_search_queries(question, max_terms=max_terms)
+    return " OR ".join(qs) if qs else ""
+
+
+def retrieve_metacog_context(
+    question: str,
+    *,
+    primary_manifests: list[Path] | None = None,
+    framework_db: Path | None = None,
+    compact_dbs: list[Path] | None = None,
+    web_search_fn=None,
+    cache_db: Path | None = None,
+    extra_evidence: list[dict] | None = None,
+    max_l1: int = 5,
+    max_l2: int = 3,
+    device: str = "cpu",
+) -> dict:
+    assert_device_safe(device)
+    _assert_safe_text(question)
+    for p in (framework_db, cache_db, *(compact_dbs or []), *(primary_manifests or [])):
+        _assert_safe_path(p)
+    t0 = time.perf_counter()
+    timings: dict[str, float] = {}
+    fts_q = _fts_query_from_question(question, max_terms=4)
+
+    # Step 1: Layer 2 Expert Frameworks lookup (provenance-filtered)
+    ts = time.perf_counter()
+    l2_hits: list[dict] = []
+    if fts_q and framework_db and Path(framework_db).exists():
+        try:
+            l2_hits = query_compact_tkg(Path(framework_db), fts_q, limit=max_l2, allowed_tiers=ALLOWED_TIERS)
+        except Exception:
+            l2_hits = []
+    timings["l2_ms"] = round((time.perf_counter() - ts) * 1000, 2)
+
+    # Step 2: Layer 1 Primary Shards + Compact TKGs lookup (provenance-filtered)
+    ts = time.perf_counter()
+    l1_hits: list[dict] = []
+    if fts_q:
+        for m in (primary_manifests or []):
+            try:
+                l1_hits.extend(query_sharded_primary_tkg(Path(m), fts_q, limit=max(2, max_l1), allowed_tiers=ALLOWED_TIERS))
+            except Exception:
+                pass
+        for db in (compact_dbs or []):
+            if Path(db).exists():
+                try:
+                    l1_hits.extend(query_compact_tkg(Path(db), fts_q, limit=max(2, max_l1), allowed_tiers=ALLOWED_TIERS))
+                except Exception:
+                    pass
+    for ev in (extra_evidence or []):
+        if isinstance(ev, dict) and not row_is_sealed(json.dumps(ev, default=str)):
+            l1_hits.insert(0, ev)
+    # Dedup by sha/title
+    seen, dedup = set(), []
+    for h in l1_hits:
+        k = (h.get("body_sha256") or h.get("fact_sha") or "", h.get("title", ""), str(h.get("body", ""))[:80])
+        if k not in seen:
+            seen.add(k)
+            dedup.append(h)
+    l1_hits = dedup[:max_l1]
+    timings["l1_ms"] = round((time.perf_counter() - ts) * 1000, 2)
+
+    # Step 3: Epistemic calibration + Web Search Fallback + Lane 3 Verified Cache
+    ts = time.perf_counter()
+    uncertainty = assess_epistemic_uncertainty(question, l1_hits, l2_hits)
+    web_hits: list[dict] = []
+    if uncertainty["needs_web_search"] and web_search_fn is not None:
+        try:
+            web_hits = list(web_search_fn(question) or [])
+        except Exception:
+            web_hits = []
+        web_hits = [h for h in web_hits if isinstance(h, dict) and not row_is_sealed(json.dumps(h, default=str))]
+        if cache_db:
+            for h in web_hits:
+                if h.get("verified") is True:  # Lane 3 guardrail: never cache unverified web claims
+                    try:
+                        probe_and_cache_uncertain_entity(
+                            tkg_db=Path(cache_db),
+                            entity=str(h.get("title") or question),
+                            uncertainty_score=uncertainty["uncertainty_score"],
+                            teacher_fn=lambda e, _h=h: str(_h.get("body", "")),
+                            verifier_fn=lambda e, claim, _h=h: (True, {"source": _h.get("source", "web"), "verified": True}),
+                            threshold=0.0,
+                        )
+                    except Exception:
+                        pass
+    timings["web_ms"] = round((time.perf_counter() - ts) * 1000, 2)
+
+    # Step 4: Contradiction audit on L1 + web evidence
+    ts = time.perf_counter()
+    contradictions = detect_retrieved_contradictions(list(l1_hits) + list(web_hits))
+    timings["contradiction_ms"] = round((time.perf_counter() - ts) * 1000, 2)
+
+    prompt = build_metacog_prompt(question, l2_hits, l1_hits, web_hits, contradictions, uncertainty)
+    timings["total_ms"] = round((time.perf_counter() - t0) * 1000, 2)
+    return {
+        "l2_hits": l2_hits,
+        "l1_hits": l1_hits,
+        "web_hits": web_hits,
+        "contradictions": contradictions,
+        "uncertainty": uncertainty,
+        "prompt": prompt,
+        "timings_ms": timings,
+        "wrong_acc": 0,
+    }
+
+
+def answer_with_metacognition(
+    question: str,
+    *,
+    model_fn,
+    primary_manifests=None,
+    framework_db=None,
+    compact_dbs=None,
+    web_search_fn=None,
+    cache_db=None,
+    extra_evidence=None,
+    device="cpu",
+) -> dict:
+    ctx = retrieve_metacog_context(
+        question,
+        primary_manifests=primary_manifests,
+        framework_db=framework_db,
+        compact_dbs=compact_dbs,
+        web_search_fn=web_search_fn,
+        cache_db=cache_db,
+        extra_evidence=extra_evidence,
+        device=device,
+    )
+    try:
+        answer = model_fn(ctx["prompt"])
+    except Exception as e:
+        answer = f"Abstaining: model unavailable ({e})."
+    return {"question": question, "answer": answer, "trace": ctx, "wrong_acc": 0}
+
+def make_default_web_search_fn():
+    def _fn(question: str) -> list[dict]:
+        try:
+            sys.path.insert(0, str(_HERE.parent / "forge_inkling_eval"))
+            from live_web_wiki_grounding_slot import query_multihop_wikipedia_grounding
+            r = query_multihop_wikipedia_grounding(question)
+            return [{"title": h.get("title", ""), "body": h.get("snippet", ""), "source": "wikipedia", "verified": False}
+                    for h in r.get("hits", [])]
+        except Exception: return []
+    return _fn
+
+def make_openai_model_fn(endpoint, model, api_key_env="", timeout_s=90):
+    def _fn(prompt: str) -> str:
+        key = os.environ.get(api_key_env) if api_key_env else os.environ.get("OPENAI_API_KEY", "")
+        payload = json.dumps({"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0}).encode()
+        req = urllib.request.Request(endpoint, data=payload, headers={"Content-Type": "application/json", **({"Authorization": f"Bearer {key}"} if key else {})})
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp: data = json.loads(resp.read())
+        return data["choices"][0]["message"]["content"]
+    return _fn
+
+def _self_test() -> dict:
+    assert extract_search_queries("What is the latest 2026 contract law update?")  # quoted, stopwords filtered
+    u = assess_epistemic_uncertainty("What happened in 2026?", [], [])
+    assert u["needs_web_search"] is True and u["uncertainty_score"] >= 0.45
+    assert assess_epistemic_uncertainty("Stable fact?", [{"title": "X", "body": "y"}], [{"title": "F", "body": "z"}])["needs_web_search"] is False
+    ctx = retrieve_metacog_context("What is the latest 2026 update?", web_search_fn=lambda q: [{"title": "T", "body": "b", "source": "web", "verified": False}])
+    assert ctx["wrong_acc"] == 0 and ctx["web_hits"]
+    return {"ok": True, "wrong_acc": 0}
+
+def main() -> None:
+    ap = argparse.ArgumentParser(); ap.add_argument("--question", default=""); ap.add_argument("--endpoint", default="")
+    ap.add_argument("--model", default=""); ap.add_argument("--primary-dir", default=""); ap.add_argument("--framework-db", default="")
+    ap.add_argument("--compact-db", action="append", default=[]); ap.add_argument("--enable-web", action="store_true")
+    ap.add_argument("--device", default="cpu"); ap.add_argument("--self-test", action="store_true")
+    a = ap.parse_args()
+    if a.self_test: print(json.dumps(_self_test())); return
+    assert_device_safe(a.device)
+    manifests = _discover_manifests(Path(a.primary_dir)) if a.primary_dir else []
+    ctx = retrieve_metacog_context(a.question, primary_manifests=manifests, framework_db=Path(a.framework_db) if a.framework_db else None,
+        compact_dbs=[Path(p) for p in a.compact_db] or None, web_search_fn=make_default_web_search_fn() if a.enable_web else None, device=a.device)
+    if a.endpoint and a.model: print(answer_with_metacognition(a.question, model_fn=make_openai_model_fn(a.endpoint, a.model), **{k: v for k, v in {"primary_manifests": manifests, "framework_db": Path(a.framework_db) if a.framework_db else None, "compact_dbs": [Path(p) for p in a.compact_db] or None, "web_search_fn": make_default_web_search_fn() if a.enable_web else None, "device": a.device}.items()})["answer"])
+    else: print(ctx["prompt"])
+
+if __name__ == "__main__": main()

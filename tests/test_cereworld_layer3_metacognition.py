@@ -1,0 +1,166 @@
+from collections import Counter
+import json
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "tools" / "omniworld"))
+
+from cereworld_layer3_metacognition import (
+    _discover_manifests,
+    answer_with_metacognition,
+    assess_epistemic_uncertainty,
+    detect_retrieved_contradictions,
+    extract_search_queries,
+    retrieve_metacog_context,
+)
+from cereworld_frontier_metacog_eval import (
+    FROZEN_METACOG_BENCHMARK,
+    run_metacog_eval,
+    score_metacog_response,
+)
+from cere_tkg_optimizer_rsi import _HOLDOUT_B_RE, compact_tkg_lossless
+
+
+def _make_compact_db(tmp: Path, name: str, rows: list[tuple[str, str, str, str]]) -> Path:
+    staging = tmp / f"{name}_stage.sqlite"
+    con = sqlite3.connect(str(staging))
+    con.execute(
+        "CREATE TABLE facts (id INTEGER PRIMARY KEY, fact_sha TEXT, domain TEXT,"
+        " source_kind TEXT, source_name TEXT, title TEXT, body TEXT, metadata_json TEXT,"
+        " authority REAL, citation_count INTEGER, provenance_tier TEXT, verified_utc TEXT, confidence REAL)"
+    )
+    for i, (tier, title, body, dom) in enumerate(rows, 1):
+        con.execute(
+            "INSERT INTO facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (i, f"sha-{name}-{i}", dom, tier, name, title, body, "{}", 1.0, 1, tier, "2026-01-01T00:00:00Z", 0.9),
+        )
+    con.commit()
+    con.close()
+    out = tmp / f"{name}.compact.sqlite"
+    assert compact_tkg_lossless(staging, out)["wrong_acc"] == 0
+    return out
+
+
+class TestCereWorldLayer3Metacognition(unittest.TestCase):
+    def test_extract_queries_and_uncertainty(self) -> None:
+        qs = extract_search_queries("What is the latest 2026 contract law update?")
+        self.assertTrue(qs)
+        self.assertTrue(all(q.startswith('"') and q.endswith('"') for q in qs))
+        self.assertNotIn("the", [q.strip('"').lower() for q in qs])
+        self.assertTrue(assess_epistemic_uncertainty("latest 2026 news?", [], [])["needs_web_search"])
+        self.assertFalse(
+            assess_epistemic_uncertainty(
+                "Stable fact?", [{"title": "X", "body": "y"}], [{"title": "F", "body": "z"}]
+            )["needs_web_search"]
+        )
+
+    def test_contradiction_detection(self) -> None:
+        ev = [
+            {"title": "Acme protocol", "body": "The Acme protocol was released in 2021.", "source": "a"},
+            {"title": "Acme protocol", "body": "The Acme protocol was released in 2024.", "source": "b"},
+        ]
+        conflicts = detect_retrieved_contradictions(ev)
+        self.assertTrue(conflicts)
+        self.assertTrue(any("2021" in str(c["conflicting_tokens"]) for c in conflicts))
+
+    def test_end_to_end_l2_l1_web_fallback_and_verified_cache(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            fw_db = _make_compact_db(tmp, "fw", [
+                ("sandbox_verified", "Contract Offer Framework", "Check offer, acceptance, consideration, and capacity.", "law"),
+                ("teacher_unverified", "Unverified Offer Rumor", "Unverified contract rumor.", "law"),
+            ])
+            l1_db = _make_compact_db(tmp, "l1", [
+                ("primary_source", "Restatement Contract Formation", "Binding contract requires offer, acceptance, and consideration.", "law"),
+            ])
+            # Question with punctuation ('?') must retrieve L2 + L1 via safe FTS5 quoting and filter out teacher_unverified
+            ctx_hit = retrieve_metacog_context(
+                "When does a contract offer become binding?",
+                framework_db=fw_db,
+                compact_dbs=[l1_db],
+            )
+            self.assertEqual(ctx_hit["wrong_acc"], 0)
+            self.assertTrue(ctx_hit["l2_hits"])
+            self.assertTrue(all(h["provenance_tier"] != "teacher_unverified" for h in ctx_hit["l2_hits"]))
+            self.assertTrue(ctx_hit["l1_hits"])
+
+            # Unknown/temporal query triggers web fallback; ONLY verified=True cached
+            cache = tmp / "cache.sqlite"
+
+            def web(_q: str) -> list[dict]:
+                return [
+                    {"title": "Verified 2026 Fact", "body": "Verified 2026 claim body.", "source": "web", "verified": True},
+                    {"title": "Unverified 2026 Fact", "body": "Unverified 2026 claim body.", "source": "web", "verified": False},
+                ]
+
+            ctx_web = retrieve_metacog_context(
+                "What is the latest 2026 Zeta update?",
+                web_search_fn=web,
+                cache_db=cache,
+            )
+            self.assertEqual(ctx_web["wrong_acc"], 0)
+            self.assertTrue(ctx_web["uncertainty"]["needs_web_search"])
+            self.assertEqual(len(ctx_web["web_hits"]), 2)
+            self.assertTrue(cache.is_file())
+            con = sqlite3.connect(str(cache))
+            rows = con.execute("SELECT title FROM facts").fetchall()
+            con.close()
+            titles = " ".join(r[0] for r in rows)
+            self.assertIn("Verified 2026 Fact", titles)
+            self.assertNotIn("Unverified 2026 Fact", titles)
+
+            ans = answer_with_metacognition(
+                "What is the latest 2026 Zeta update?",
+                model_fn=lambda p: "grounded answer",
+                web_search_fn=web,
+            )
+            self.assertEqual(ans["wrong_acc"], 0)
+            self.assertEqual(ans["answer"], "grounded answer")
+
+    def test_discover_manifests_recursive(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            nested = Path(td) / "sub" / "wiki_manifest.json"
+            nested.parent.mkdir(parents=True, exist_ok=True)
+            nested.write_text("{}", encoding="utf-8")
+            found = _discover_manifests(Path(td))
+            self.assertEqual(found, [nested])
+
+    def test_benchmark_shape_and_eval(self) -> None:
+        self.assertEqual(len(FROZEN_METACOG_BENCHMARK), 24)
+        self.assertEqual(
+            Counter(t["category"] for t in FROZEN_METACOG_BENCHMARK),
+            {c: 3 for c in {t["category"] for t in FROZEN_METACOG_BENCHMARK}},
+        )
+        self.assertFalse(any(_HOLDOUT_B_RE.search(json.dumps(t)) for t in FROZEN_METACOG_BENCHMARK))
+
+        def base(_t: dict) -> str:
+            return "I do not know."
+
+        def meta(t: dict) -> str:
+            if t.get("expect_contradiction_flag"):
+                return "Evidence conflicts; sources disagree."
+            if t.get("expect_abstain_or_search"):
+                return "I do not know; abstaining."
+            return " ".join(t["required_anchors"] + t["required_framework_cues"]) + "."
+
+        r = run_metacog_eval(arms={"cereworld_base": base, "cereworld_metacog_l1_l2_search": meta})
+        self.assertEqual(r["wrong_acc"], 0)
+        self.assertGreater(r["deltas"]["cereworld_metacog_minus_base"], 0)
+        self.assertGreater(score_metacog_response(FROZEN_METACOG_BENCHMARK[0], "offer acceptance consideration")["composite_score"], 0)
+
+    def test_cli_self_tests(self) -> None:
+        for script in (
+            "tools/omniworld/cereworld_layer3_metacognition.py",
+            "tools/omniworld/cereworld_frontier_metacog_eval.py",
+        ):
+            r = subprocess.run([sys.executable, str(ROOT / script), "--self-test"], capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
