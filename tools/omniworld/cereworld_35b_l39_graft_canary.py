@@ -207,41 +207,59 @@ def benchmark_graft_latency(
     return {"graft_decode_ms": elapsed_ms, "speed_ratio": ratio, "passes_speed_gate": ratio >= SPEED_RATIO_GATE}
 
 
-def _load_l39_hiddens(base_dir: Path, bundle_dir: Path, max_samples: int = 64):
+def _load_l39_hiddens(
+    base_dir: Path,
+    bundle_dir: Path,
+    max_samples: int = 64,
+    device: str = "cpu",
+    init_lora: str = "",
+    max_len: int = 512,
+    seed: int = 20261223,
+) -> Tuple[list, list, Any]:
+    from qwen4_35b_full40_aligned_trainer import load_qwen4_35b_full40
+    from qwen4_35b_48expert_aios_ir_rlvr_v5 import _encode_chat_rows
+    from cereworld_35b_v33_wave2_local_trainer import load_wave2_bundle_rows, load_init_lora_into_model
     torch = _lazy_torch()
-    from transformers import AutoModelForCausalLM, AutoTokenizer  # lazy heavy import
-    rows = [json.loads(l) for l in (bundle_dir / "sft.jsonl").read_text().splitlines() if l.strip()]
-    model = AutoModelForCausalLM.from_pretrained(
-        str(base_dir), torch_dtype=torch.bfloat16, device_map="cuda:0" if torch.cuda.is_available() else "cpu")
-    tok = AutoTokenizer.from_pretrained(str(base_dir))
-    if tok.pad_token is None:
-        tok.pad_token = tok.eos_token
-    train_h, val_h = [], []
-    layer_h = {}
-
-    def _hook(_m, _inp, out):
-        layer_h["l39"] = (out[0] if isinstance(out, tuple) else out).detach()
-
-    h = model.model.layers[38].register_forward_hook(_hook)
+    rows = load_wave2_bundle_rows(
+        bundle_dir,
+        max_train_rows=max_samples,
+        val_rows=max(4, max_samples // 4),
+        max_neg_rows=0,
+        seed=seed,
+        max_response_chars=2600,
+    )
+    tokenizer_json = base_dir / "tokenizer.json"
+    train_enc = _encode_chat_rows(tokenizer_json, rows["train_rows"], max_len=max_len)
+    val_enc = _encode_chat_rows(tokenizer_json, rows["val_rows"], max_len=max_len)
+    model, _cfg, _lora_params = load_qwen4_35b_full40(
+        base_dir,
+        torch.device(device),
+        lora_rank=16,
+        lora_alpha=32.0,
+        use_rslora=True,
+        use_flex=False,
+    )
+    if init_lora:
+        import agent_lora_model as alm
+        load_init_lora_into_model(model, alm, Path(init_lora))
+    train_h: list = []
+    val_h: list = []
     with torch.no_grad():
-        for i, row in enumerate(rows):
-            text = str(row.get("conversations") or row.get("text") or row.get("instruction") or "")
-            if not text.strip():
-                continue
-            ids = tok(text, return_tensors="pt", truncation=True, max_length=512).input_ids.to(model.device)
-            if ids.shape[1] < 2:
-                continue
-            model.model(ids)
-            if "l39" not in layer_h:
-                continue
-            hidden = layer_h["l39"].float()
-            item = {"h": hidden[:, :-1, :].contiguous(), "labels": ids[:, 1:].contiguous(),
-                    "loss_mask": torch.ones_like(ids[:, 1:])}
-            (train_h if i % 8 != 0 else val_h).append(item)
-            if len(train_h) + len(val_h) >= max_samples:
-                break
-    h.remove()
-    lm_head = model.lm_head.weight.detach().float()
+        for split_enc, target in ((train_enc, train_h), (val_enc, val_h)):
+            for ex in split_enc:
+                if int(ex["loss_mask"].sum().item()) == 0:
+                    continue
+                ids = ex["ids"].to(device)
+                hb, pe = model.prelude(ids)
+                for i in range(len(model.layers)):
+                    hb = model.layer(i, hb, pe, ids)
+                xb = model.mixer(hb)
+                target.append({
+                    "h": xb.detach().float().cpu(),
+                    "labels": ex["labels"].detach().cpu(),
+                    "loss_mask": ex["loss_mask"].detach().float().cpu(),
+                })
+    lm_head = model.lm_head.detach().float().cpu()
     del model
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -256,14 +274,20 @@ def run_canary(args: argparse.Namespace) -> dict:
     base_dir = Path(args.base_dir)
     bundle_dir = Path(args.bundle_dir)
     op_cls, elite_name, src_sha = load_graft_operator_class(ARCHIVE_PATH)
-    train_h, val_h, lm_head = _load_l39_hiddens(base_dir, bundle_dir)
+    train_h, val_h, lm_head = _load_l39_hiddens(
+        base_dir, bundle_dir,
+        max_samples=args.max_samples, device=device, init_lora=args.init_lora,
+    )
     d_model = int(lm_head.shape[1])
     from archevolve_code import TokenMixerContract
     graft_op = op_cls(d_model=d_model)
     v = verify_step0_identity_and_causality(graft_op, d_model, device=device)
     if not v["ok"]:
         raise Wave2SafetyError(f"Graft op failed zero-init identity/causality: {v}")
-    res = train_and_eval_l39_graft(graft_op, train_h, val_h, lm_head, device=device)
+    res = train_and_eval_l39_graft(
+        graft_op, train_h, val_h, lm_head, device=device,
+        steps=args.steps, lr=args.lr, kl_beta=args.kl_beta,
+    )
     lat = benchmark_graft_latency(graft_op, d_model, device=device)
     from safetensors.torch import save_file
     out_ckpt.parent.mkdir(parents=True, exist_ok=True)
@@ -277,6 +301,8 @@ def run_canary(args: argparse.Namespace) -> dict:
         "step0_identity_err": v["step0_identity_err"], "max_causal_leak": v["max_causal_leak"],
         "train_samples": len(train_h), "val_samples": len(val_h), **res,
         "speed_ratio": lat["speed_ratio"], "passes_speed_gate": bool(lat["passes_speed_gate"]),
+        "graft_decode_ms": lat["graft_decode_ms"],
+        "init_lora": args.init_lora,
         "promoted": promoted, "wrong_acc": 0,
     }
     out_receipt.parent.mkdir(parents=True, exist_ok=True)
@@ -291,6 +317,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--out-ckpt", default="/var/lib/axon-forge/stage/cere-artifacts/l39_graft_canary.safetensors")
     ap.add_argument("--out-receipt", default="/var/lib/axon-forge/eval_reports/l39_graft_canary.json")
     ap.add_argument("--device", default="cpu")
+    ap.add_argument("--init-lora", default="", help="Optional existing LoRA adapter dir/file to warm-start from")
+    ap.add_argument("--max-samples", type=int, default=48)
+    ap.add_argument("--steps", type=int, default=40)
+    ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--kl-beta", type=float, default=KL_BETA_DEFAULT)
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args(argv)
     if args.self_test:

@@ -79,6 +79,27 @@ class TestL39GraftCanary(unittest.TestCase):
         with self.assertRaises(Wave2SafetyError):
             validate_gpu0_device_str("cere-t4")
 
+    def test_cli_flags_parse_cleanly(self):
+        import cereworld_35b_l39_graft_canary as m
+        rc = m.main([
+            "--self-test",
+            "--init-lora", "/tmp/init-lora",
+            "--max-samples", "7",
+            "--steps", "3",
+            "--lr", "0.001",
+            "--kl-beta", "0.05",
+        ])
+        self.assertEqual(rc, 0)
+
+    def test_load_l39_hiddens_no_transformers(self):
+        import cereworld_35b_l39_graft_canary as m
+        import inspect
+        src = inspect.getsource(m._load_l39_hiddens)
+        self.assertNotIn("AutoModelForCausalLM", src)
+        self.assertIn("load_qwen4_35b_full40", src)
+        self.assertIn("load_wave2_bundle_rows", src)
+        self.assertIn("_encode_chat_rows", src)
+
 
 if __name__ == "__main__":
     unittest.main()
