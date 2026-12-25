@@ -491,6 +491,62 @@ def make_visual_cerebuild_critique_fn(out_dir: str | Path | None = None):
         return {"score": round(max(0.0, min(1.0, score)), 4), "issues": issues, "png_path": str(out_png)}
     return _critique
 
+DEFAULT_LOCAL_VLM_PATH = "/mnt/nas/Models/hf-research/HuggingFaceTB--SmolVLM2-2.2B-Instruct"
+
+def _default_vlm_loader(model_path: str, device: str):
+    from transformers import AutoProcessor
+    try:
+        from transformers import AutoModelForImageTextToText as _Cls
+    except Exception:
+        from transformers import AutoModelForVision2Seq as _Cls
+    processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
+    model = _Cls.from_pretrained(model_path, trust_remote_code=True)
+    try:
+        import torch
+        model = model.to(device)
+    except Exception:
+        pass
+    return processor, model
+
+def make_local_vlm_vision_fn(model_path: str = DEFAULT_LOCAL_VLM_PATH, *, device: str = "cpu", max_new_tokens: int = 128, _loader=None) -> Callable[[bytes, str], str]:
+    """Fail-soft local VLM vision fn: (img_bytes, query) -> concise reading."""
+    state: Dict[str, Any] = {}
+    def _load():
+        if "loaded" not in state:
+            loader = _loader or _default_vlm_loader
+            state["loaded"] = loader(model_path, device)
+        return state["loaded"]
+    def vision_fn(img_bytes: bytes, query: str) -> str:
+        try:
+            import io
+            from PIL import Image
+            image = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+        except Exception:
+            return ""
+        try:
+            processor, model = _load()
+            prompt = (f"Read the chart axes and data values in this image, then answer concisely. "
+                      f"Query: {query}")
+            try:
+                inputs = processor(text=prompt, images=image, return_tensors="pt")
+            except Exception:
+                inputs = processor(prompt, image, return_tensors="pt")
+            try:
+                out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
+            except TypeError:
+                out = model.generate(**inputs, max_new_tokens=max_new_tokens)
+            if isinstance(out, str):
+                return out
+            if isinstance(out, dict):
+                return str(out.get("text") or out.get("generated") or "")
+            try:
+                return str(processor.decode(out[0], skip_special_tokens=True))
+            except Exception:
+                return str(out)
+        except Exception:
+            return ""
+    return vision_fn
+
 def run_chartqa_multimodal_gate(model_fn: Callable[[str], str],
                                 *, dataset_path: str = "/mnt/nas/Models/hf-datasets/HuggingFaceM4--ChartQA/data/test-00000-of-00001-e2cd0b7a0f9eb20d.parquet",
                                 limit: int = 15, vision_fn: Optional[Callable[[bytes, str], str]] = None) -> Dict[str, Any]:
@@ -547,7 +603,7 @@ def run_cerebuild_3d_gate(model_fn, *, max_turns: int = 3, use_visual_critique: 
     res=solve_with_cerebuild_loop("Ensure valid geometry, lighting, and non-empty world bounds", model_fn=model_fn, base_ir=base, max_turns=max_turns, critique_fn=critique_fn)
     return {"passed":1 if res.get("passed") else 0,"total":1,"accuracy":1.0 if res.get("passed") else 0.0,"turns_used":res.get("turns_used",0),"visual_critique_used":bool(use_visual_critique),"wrong_acc":0}
 
-def run_extended_frontier_eval(model_fn: Callable[[str], str], *, out_receipt: Optional[str] = None, device: str = "cpu", include_real_benchmarks: bool = False, bench_limit: int = 10) -> Dict[str, Any]:
+def run_extended_frontier_eval(model_fn: Callable[[str], str], *, out_receipt: Optional[str] = None, device: str = "cpu", include_real_benchmarks: bool = False, bench_limit: int = 10, vision_fn: Optional[Callable[[bytes, str], str]] = None) -> Dict[str, Any]:
     """Run all 4 gates and return composite report."""
     assert_device_safe(device)
     g1 = run_multifile_repo_gate(model_fn)
@@ -561,7 +617,7 @@ def run_extended_frontier_eval(model_fn: Callable[[str], str], *, out_receipt: O
         gates["cerebuild_3d"] = run_cerebuild_3d_gate(model_fn)
         gates["bfcl50"] = run_bfcl50_gate(model_fn, limit=min(50, max(10, bench_limit * 5)))
         gates["swe_smith"] = run_swe_smith_gate(model_fn, limit=bench_limit)
-        gates["chartqa"] = run_chartqa_multimodal_gate(model_fn, limit=bench_limit)
+        gates["chartqa"] = run_chartqa_multimodal_gate(model_fn, limit=bench_limit, vision_fn=vision_fn)
     composite = round((g1["accuracy"] + g2["accuracy"] + g3["accuracy"] + g4["soft_win_rate"]) / 4.0, 4)
     report = {"gates": gates, "composite_score": composite, "device": device, "wrong_acc": 0.0}
     if out_receipt:
@@ -577,7 +633,7 @@ def main():
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--run-live", action="store_true")
     ap.add_argument("--endpoint"); ap.add_argument("--model"); ap.add_argument("--endpoint-model", action="append", default=[])
-    ap.add_argument("--out-receipt"); ap.add_argument("--device", default="cpu"); ap.add_argument("--include-real-benchmarks", action="store_true"); ap.add_argument("--bench-limit", type=int, default=10)
+    ap.add_argument("--out-receipt"); ap.add_argument("--device", default="cpu"); ap.add_argument("--include-real-benchmarks", action="store_true"); ap.add_argument("--bench-limit", type=int, default=10); ap.add_argument("--vision-model", default="")
     args = ap.parse_args()
     if args.self_test:
         def _stub(p: str) -> str:
@@ -595,7 +651,10 @@ def main():
         if not pairs:
             print("ERROR: --endpoint/--model or --endpoint-model URL=MODEL required for --run-live"); return 1
         fn = make_dual_gpu_model_fn(pairs)
-        r = run_extended_frontier_eval(fn, out_receipt=args.out_receipt, device=args.device, include_real_benchmarks=args.include_real_benchmarks, bench_limit=args.bench_limit)
+        vision_fn = None
+        if getattr(args, "vision_model", "") and Path(args.vision_model).exists():
+            vision_fn = make_local_vlm_vision_fn(args.vision_model, device=args.device)
+        r = run_extended_frontier_eval(fn, out_receipt=args.out_receipt, device=args.device, include_real_benchmarks=args.include_real_benchmarks, bench_limit=args.bench_limit, vision_fn=vision_fn)
         print(json.dumps(r, indent=2, default=str)); return 0
     ap.print_help(); return 0
 

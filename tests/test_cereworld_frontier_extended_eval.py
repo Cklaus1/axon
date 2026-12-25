@@ -189,3 +189,36 @@ def test_swe_smith_patch_requires_identifier(tmp_path, monkeypatch):
 def test_chartqa_gate_skipped():
     r = run_chartqa_multimodal_gate(lambda p: "0", dataset_path="/nonexistent.parquet")
     assert r["skipped"] is True and r["wrong_acc"] == 0.0
+
+def test_make_local_vlm_vision_fn_stub_loader():
+    import io
+    from cereworld_frontier_extended_eval import make_local_vlm_vision_fn, DEFAULT_LOCAL_VLM_PATH
+    assert DEFAULT_LOCAL_VLM_PATH.endswith("SmolVLM2-2.2B-Instruct")
+    calls = []
+    class _Proc:
+        def __call__(self, text=None, images=None, **kw):
+            calls.append((text, images))
+            return {"prompt": text}
+        def decode(self, out, skip_special_tokens=True):
+            return "stub reading: 42"
+    class _Model:
+        def generate(self, **inputs):
+            return ["generated"]
+    def _loader(path, device):
+        calls.append(("loader", path, device))
+        return _Proc(), _Model()
+    fn = make_local_vlm_vision_fn("/fake/model", device="cpu", _loader=_loader)
+    # Build a valid PNG without requiring PIL at import time in test collection:
+    # use a 1x1 PNG via zlib/struct if PIL unavailable, else PIL.
+    try:
+        from PIL import Image
+        buf = io.BytesIO(); Image.new("RGB", (2, 2), "white").save(buf, format="PNG"); png = buf.getvalue()
+    except Exception:
+        import struct, zlib
+        def _chunk(t, d):
+            c = struct.pack(">I", len(d)) + t + d; return c + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+        raw = b"\x00" + b"\xff\xff\xff" * 2
+        png = b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 1, 8, 2, 0, 0, 0)) + _chunk(b"IDAT", zlib.compress(raw)) + _chunk(b"IEND", b"")
+    assert fn(png, "What is the value?") == "stub reading: 42"
+    assert any(c[0] == "loader" for c in calls)
+    assert fn(b"not-a-png", "q") == ""
