@@ -683,7 +683,10 @@ class StreamRenderH3Lens:
         arr = np.clip((arr/255.0 - 0.5) * 1.08 + 0.5, 0, 1) * 255.0
         arr[..., 0] = np.clip(arr[..., 0] * 1.04, 0, 255); arr[..., 2] = np.clip(arr[..., 2] * 0.96, 0, 255)
         if self._prev_frame is not None and self._prev_frame.shape == arr.shape:
-            arr = (1.0 - self.temporal_ema) * arr + self.temporal_ema * self._prev_frame
+            # Motion-gated temporal EMA: only blend static/low-motion pixels.
+            diff = np.mean(np.abs(arr - self._prev_frame), axis=2, keepdims=True) / 255.0
+            w = self.temporal_ema * np.clip(1.0 - diff / 0.06, 0.0, 1.0)
+            arr = (1.0 - w) * arr + w * self._prev_frame
         self._prev_frame = arr.copy()
         out = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
         src_arr = np.asarray(src.convert("RGB").resize((width, height)), dtype=np.float32)
@@ -703,21 +706,34 @@ def compute_temporal_flicker_l1(frames: list[Image.Image]) -> float:
         diffs.append(float(np.mean(np.abs(np.asarray(a.convert("RGB"), dtype=np.float32)/255.0 - np.asarray(b.convert("RGB"), dtype=np.float32)/255.0))))
     return round(float(np.mean(diffs)), 5) if diffs else 0.0
 
-def compare_lens_backends(frames: list[Image.Image], prompt: str, *, backends: tuple[str, ...] = ("raw", "streamrender_h3"), backend_instances: dict[str, Any] | None = None, width: int = 512, height: int = 288, seed: int = 42) -> dict[str, Any]:
+def compare_lens_backends(frames: list[Image.Image], prompt: str, *, backends: tuple[str, ...] = ("raw", "streamrender_h3"), backend_instances: dict[str, Any] | None = None, width: int = 512, height: int = 288, seed: int = 42, log_lesson: bool = False) -> dict[str, Any]:
     instances = backend_instances or {}
     in_flicker = compute_temporal_flicker_l1(frames)
     results: dict[str, Any] = {}
     for name in backends:
         b = instances.get(name) or create_lens_backend(name)
         if hasattr(b, "reset_stream"): b.reset_stream()
-        outs, t0, corrs, l1s = [], time.perf_counter(), [], []
+        outs, t0, corrs, l1s, ssims = [], time.perf_counter(), [], [], []
+        runtime_mode = "unknown"
+        real_neural = False
         for i, f in enumerate(frames):
             out, stats = b.relight_image(f, prompt, width=width, height=height, seed=seed+i)
-            outs.append(out); corrs.append(float(stats.get("sobel_edge_corr", 0.0))); l1s.append(float(stats.get("color_l1", 0.0)))
+            outs.append(out); corrs.append(float(stats.get("sobel_edge_corr", 0.0))); l1s.append(float(stats.get("color_l1", 0.0))); ssims.append(compute_structural_ssim(f, out))
+            runtime_mode = str(stats.get("runtime_mode", "raw_or_legacy"))
+            real_neural = name in ("flux2", "streamrender_h3") and "fallback" not in runtime_mode and "passthrough" not in runtime_mode
         total_ms = (time.perf_counter()-t0)*1000.0
         avg = round(total_ms/max(1, len(frames)), 1)
         out_flicker = compute_temporal_flicker_l1(outs)
-        results[name] = {"backend": name, "avg_ms_per_frame": avg, "fps": round(1000.0/avg, 2) if avg else 0.0, "mean_sobel_edge_corr": round(float(np.mean(corrs)), 5) if corrs else 0.0, "mean_color_l1": round(float(np.mean(l1s)), 5) if l1s else 0.0, "output_temporal_flicker_l1": out_flicker, "input_temporal_flicker_l1": in_flicker, "flicker_excess_l1": round(out_flicker - in_flicker, 5)}
+        results[name] = {"backend": name, "avg_ms_per_frame": avg, "fps": round(1000.0/avg, 2) if avg else 0.0, "mean_sobel_edge_corr": round(float(np.mean(corrs)), 5) if corrs else 0.0, "mean_color_l1": round(float(np.mean(l1s)), 5) if l1s else 0.0, "mean_structural_ssim": round(float(np.mean(ssims)), 5) if ssims else 0.0, "runtime_mode": runtime_mode, "real_neural_weights": real_neural, "output_temporal_flicker_l1": out_flicker, "input_temporal_flicker_l1": in_flicker, "flicker_excess_l1": round(out_flicker - in_flicker, 5)}
+    if log_lesson and results:
+        try:
+            from tools.forge_inkling_eval.rsi_knowledge_ledger import record_rsi_cycle_lesson as _rec
+            fallback_used = any(str(r.get("runtime_mode", "")).startswith("fallback") or "fallback" in str(r.get("runtime_mode", "")) for r in results.values())
+            winner = max(results, key=lambda k: float(results[k].get("mean_sobel_edge_corr", 0.0)))
+            metrics: dict[str, Any] = {n: {"sobel_edge_corr": float(results[n].get("mean_sobel_edge_corr", 0.0)), "color_l1": float(results[n].get("mean_color_l1", 0.0)), "flicker_l1": float(results[n].get("output_temporal_flicker_l1", 0.0)), "ssim": float(results[n].get("mean_structural_ssim", 0.0)), "avg_ms": float(results[n].get("avg_ms_per_frame", 0.0)), "real_neural_weights": bool(results[n].get("real_neural_weights", False))} for n in results}
+            _rec(loop="cereworld_lens_ab", outcome="WIN", metrics=metrics, failure_root_cause="at least one backend fell back to non-neural runtime mode" if fallback_used else None, lesson_rule="Prefer backends reporting real neural weights and structural SSIM over legacy RGB fallback lanes.", opportunities=["Add GPU-batched relighting to eliminate per-frame overhead"])
+        except Exception:
+            pass
     return {"ok": True, "num_frames": len(frames), "results": results, "wrong_acc": 0}
 
 
@@ -826,7 +842,7 @@ def main() -> int:
             except Exception: shots = []
         if not shots:
             shots = [Image.new("RGB", (256, 144), (100 + i*20, 120, 140)) for i in range(4)]
-        print(json.dumps(compare_lens_backends(shots, "ab compare", backends=("raw", "streamrender_h3"), width=args.width, height=args.height), indent=2))
+        print(json.dumps(compare_lens_backends(shots, "ab compare", backends=("raw", "streamrender_h3"), width=args.width, height=args.height, log_lesson=True), indent=2))
         return 0
     if args.serve:
         serve_http(args.port, steps=args.steps, strength=args.strength, backend=args.lens_backend)

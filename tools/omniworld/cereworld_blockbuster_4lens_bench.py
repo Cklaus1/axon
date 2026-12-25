@@ -1032,6 +1032,7 @@ def run_all_4lens(
     live: bool = False,
     write_json: bool = True,
     out_json: Path = DEFAULT_OUT_JSON,
+    log_lesson: bool = False,
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     g57 = run_gate57_game_designer(worlds=worlds, media_dir=media_dir, base_url=base_url if live else None)
@@ -1060,6 +1061,21 @@ def run_all_4lens(
         tmp = safe.with_suffix(".tmp")
         tmp.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         tmp.replace(safe)
+    if log_lesson:
+        try:
+            from tools.forge_inkling_eval.rsi_knowledge_ledger import record_rsi_cycle_lesson
+            per_gate: dict[str, float] = {"g57": g57["mean_dim74"], "g58": g58["mean_dim75"], "g59": g59["mean_dim76"], "g60": g60["mean_dim77"]}
+            honest = [g["honest_gap"] for g in (g57, g58, g59, g60) if g.get("honest_gap")]
+            record_rsi_cycle_lesson(
+                loop="worldbench_4lens",
+                outcome="WIN" if report["all_gates_passed"] else "FAIL",
+                metrics=per_gate,
+                failure_root_cause=(str(honest) if honest else None),
+                lesson_rule="Gate 57-60 scores must hold across all 8 CereWorlds without honest gaps.",
+                opportunities=["Raise honest scores and close gaps identified in gates 57-60"],
+            )
+        except Exception:
+            pass
     return report
 
 
@@ -1112,6 +1128,7 @@ def _self_test() -> int:
             live=False,
             write_json=True,
             out_json=Path(td) / "test_4lens.json",
+            log_lesson=False,
         )
         assert rep["schema"] == SCHEMA
         assert set(rep["gates"].keys()) == {"gate_57", "gate_58", "gate_59", "gate_60"}
@@ -1151,6 +1168,7 @@ def main(argv: list[str] | None = None) -> int:
         live=args.live,
         write_json=True,
         out_json=args.out_json,
+        log_lesson=True,
     )
     print(json.dumps({
         "ok": True,
