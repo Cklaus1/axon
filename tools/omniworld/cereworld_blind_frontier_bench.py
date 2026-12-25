@@ -324,9 +324,9 @@ def main(argv=None) -> int:
                     raise SystemExit(f"--endpoint-model must be URL=MODEL, got: {_em!r}")
                 _url, _mdl = _em.rsplit("=", 1)
                 _pairs.append((_url.strip(), _mdl.strip()))
-            fn = make_dual_gpu_model_fn(_pairs)
+            fn = make_dual_gpu_model_fn(_pairs, default_max_tokens=12288)
         else:
-            fn = make_openai_model_fn(args.endpoint, args.model)
+            fn = make_openai_model_fn(args.endpoint, args.model, default_max_tokens=12288)
         prm_fn = None
         if args.prm_path and Path(args.prm_path).exists():
             from cereworld_wave9_grpo_and_prm import StepLevelPRM

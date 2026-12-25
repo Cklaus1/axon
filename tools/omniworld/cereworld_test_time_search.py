@@ -19,6 +19,90 @@ from cereworld_layer3_metacognition import (  # noqa: E402
 
 ORACLE_WEIGHT = 0.65
 
+_EVIDENCE_STOPWORDS = frozenset({
+    "what", "when", "where", "which", "that", "this", "with", "from", "were",
+    "have", "been", "does", "into", "over", "after", "before", "under", "about",
+    "their", "there", "these", "those", "between", "during", "would", "could",
+    "should", "first", "named", "called", "known", "many", "much", "most",
+    "some", "such", "only", "also", "than", "then", "them", "they", "your",
+    "will", "year", "years", "name", "city", "country", "state", "film",
+    "book", "song", "exact", "following", "according", "whose", "whom",
+})
+
+_ABSTAIN_TEXT_PHRASES = (
+    "i don't know", "i do not know", "cannot answer", "can't answer",
+    "insufficient information", "insufficient evidence", "not enough information",
+    "abstain", "unknown",
+)
+
+
+def compute_evidence_support_score(question: str, l1_hits: list[dict] | None,
+                                   web_hits: list[dict] | None = None) -> float:
+    """Lexical support score in [0.10, 1.0] measuring rare-term/year coverage in retrieved hits."""
+    all_hits = [h for h in (list(l1_hits or []) + list(web_hits or [])) if isinstance(h, dict)]
+    if not all_hits:
+        return 0.10
+    raw_tokens = re.findall(r"[A-Za-z0-9]+", str(question or "").lower())
+    distinctive = {
+        tok for tok in raw_tokens
+        if (tok.isdigit() and len(tok) >= 3) or (len(tok) >= 4 and tok not in _EVIDENCE_STOPWORDS)
+    }
+    if not distinctive:
+        distinctive = {tok for tok in raw_tokens if len(tok) >= 2}
+    if not distinctive:
+        return 0.10
+    ev_parts: list[str] = []
+    for h in all_hits:
+        ev_parts.append(str(h.get("title") or ""))
+        ev_parts.append(str(h.get("body") or h.get("snippet") or ""))
+    ev_text = " ".join(ev_parts).lower()
+    matched = sum(1 for tok in distinctive if tok in ev_text)
+    coverage = matched / len(distinctive)
+    return round(max(0.10, min(1.0, 0.15 + 0.85 * coverage)), 4)
+
+
+def calibrate_confidence_affine(confidences: list[float], corrects: list[int]) -> dict:
+    """Grid-search affine calibration p' = clip(a * p + b, 0, 1) minimizing Brier + ECE."""
+    if not confidences or len(confidences) != len(corrects):
+        return {
+            "scale": 1.0, "bias": 0.0,
+            "ece_before": 0.0, "ece_after": 0.0,
+            "brier_before": 0.0, "brier_after": 0.0,
+            "wrong_acc": 0,
+        }
+    ps = [max(0.0, min(1.0, float(p))) for p in confidences]
+    ys = [1 if c else 0 for c in corrects]
+
+    def _brier(vals: list[float]) -> float:
+        return sum((p - y) ** 2 for p, y in zip(vals, ys)) / len(vals)
+
+    ece_before = compute_ece(ps, ys)
+    brier_before = _brier(ps)
+    best_a, best_b = 1.0, 0.0
+    best_ece, best_brier = ece_before, brier_before
+    best_obj = brier_before + ece_before
+
+    for ai in range(41):  # 0.00 .. 2.00 step 0.05
+        a = ai * 0.05
+        for bi in range(-10, 11):  # -0.50 .. +0.50 step 0.05
+            b = bi * 0.05
+            cal = [max(0.0, min(1.0, a * p + b)) for p in ps]
+            br = _brier(cal)
+            ec = compute_ece(cal, ys)
+            obj = br + ec
+            if obj < best_obj - 1e-12 or (abs(obj - best_obj) <= 1e-12 and br < best_brier - 1e-12):
+                best_obj, best_brier, best_ece = obj, br, ec
+                best_a, best_b = a, b
+    return {
+        "scale": round(best_a, 4),
+        "bias": round(best_b, 4),
+        "ece_before": round(ece_before, 6),
+        "ece_after": round(best_ece, 6),
+        "brier_before": round(brier_before, 6),
+        "brier_after": round(best_brier, 6),
+        "wrong_acc": 0,
+    }
+
 
 def compute_ece(probs: list[float], labels: list[int], n_bins: int = 10) -> float:
     if not probs:
@@ -203,12 +287,22 @@ def run_python_tir_scratchpad(response: str, timeout_s: float = 3.0) -> dict:
 
 def solve_with_multiturn_repl(question: str, *, model_fn, max_turns: int = 4, timeout_s: float = 5.0,
                               max_tokens: int = 4096, temperature: float = 0.0,
-                              oracle_fn=None) -> dict:
+                              oracle_fn=None, candidate_answers: list[str] | None = None) -> dict:
     """Stateful multi-turn Python/SymPy REPL loop: the solver may emit fenced ```python
     blocks whose real stdout/stderr are fed back as observations, and the final answer is
     only verified (via oracle_fn or a last successful execution) when prior execution passed."""
-    base_prompt = (f"{question}\n\nYou may emit a fenced ```python block to compute or verify "
-                   "intermediate steps, inspect the execution result, and finish with \\boxed{...}.")
+    clean_cands = [str(c).strip() for c in (candidate_answers or []) if str(c).strip()]
+    if len(clean_cands) >= 2 and oracle_fn is None:
+        cand_note = (
+            f"\n\nIndependent derivations disagreed on these candidate answers: {', '.join(clean_cands[:2])}. "
+            "Write a self-contained fenced ```python block (using sympy/math/brute-force where feasible) "
+            "to directly compute and adjudicate which answer (if any) is mathematically exact, "
+            "inspect the execution result, and finish with \\boxed{...}."
+        )
+        base_prompt = f"{question}{cand_note}"
+    else:
+        base_prompt = (f"{question}\n\nYou may emit a fenced ```python block to compute or verify "
+                       "intermediate steps, inspect the execution result, and finish with \\boxed{...}.")
     cur_prompt = base_prompt
     exec_trace: list[dict] = []
     last_reply = ""
@@ -268,6 +362,8 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
     if use_metacog_prompt is None:
         use_metacog_prompt = (oracle_fn is None and not force_best_of_n)
     trace: list[str] = []
+    ctx_l1: list[dict] = []
+    ctx_web: list[dict] = []
     if use_metacog_prompt:
         try:
             ctx = retrieve_metacog_context(question, primary_manifests=primary_manifests,
@@ -276,6 +372,8 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
                                            reranker_model=reranker_model, web_search_fn=web_search_fn,
                                            device=device)
             prompt, uncertainty = ctx.get("prompt") or question, ctx.get("uncertainty") or {}
+            ctx_l1 = list(ctx.get("l1_hits") or [])
+            ctx_web = list(ctx.get("web_hits") or [])
             trace.append("metacog_context_retrieved")
         except Exception as exc:
             prompt, uncertainty = question, {}
@@ -283,6 +381,10 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
     else:
         prompt, uncertainty = question, {}
         trace.append("metacog_bypassed_pure_oracle_task")
+    has_evidence_sources = bool(
+        primary_manifests or compact_dbs or web_search_fn or framework_db or vector_index_dirs
+        or ctx_l1 or ctx_web
+    )
     route = select_compute_route(question, uncertainty, tau_escalate=tau_escalate)
     if force_best_of_n:
         route = {"route": "best_of_n_verified", "n_samples": max(1, n_samples), "thinking_budget": 1024,
@@ -358,13 +460,23 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
     if repl_turns > 1 and not use_metacog_prompt and best:
         fails = (oracle_fn is not None and not best.get("oracle_ok")) or \
                 (tir_math and float(best.get("score", 0.0)) < 0.75)
+        top_disagreeing: list[str] = []
         if oracle_fn is None and not fails:
             # Clean-prompt fallback: trigger REPL when candidates disagree or no valid answer.
             uniq = {s.get("normalized_answer") for s in scored if s.get("normalized_answer")}
             fails = (len(uniq) > 1) or (not best.get("normalized_answer"))
+            if len(uniq) > 1:
+                norm_to_ext: dict[str, str] = {}
+                for s in scored:
+                    na, ex = s.get("normalized_answer"), s.get("extracted_answer")
+                    if na and ex and na not in norm_to_ext:
+                        norm_to_ext[na] = str(ex)
+                top_disagreeing = [norm_to_ext.get(na, na) for na, _cnt in counts.most_common(2)]
+                trace.append(f"disagreement_repl_adjudication({','.join(top_disagreeing)})")
         if fails:
             repl = solve_with_multiturn_repl(question, model_fn=model_fn, max_turns=repl_turns,
-                                             max_tokens=max_tokens, oracle_fn=oracle_fn)
+                                             max_tokens=max_tokens, oracle_fn=oracle_fn,
+                                             candidate_answers=top_disagreeing or None)
             repl_answer = repl.get("answer")
             if repl_answer:
                 if oracle_fn is not None:
@@ -377,13 +489,17 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
                     adopted = bool(repl.get("verified")) and repl.get("extracted_answer") is not None
                 if adopted:
                     raw[best_idx] = repl_answer
-                    scored[best_idx] = score_candidate_with_oracles(question, repl_answer,
-                                                                    oracle_fn=oracle_fn, prm_fn=prm_fn)
+                    rep_sc = score_candidate_with_oracles(question, repl_answer,
+                                                          oracle_fn=oracle_fn, prm_fn=prm_fn)
+                    if oracle_fn is None and repl.get("verified"):
+                        rep_sc["score"] = float(max(0.0, min(1.0, rep_sc["score"] + 0.25)))
+                    scored[best_idx] = rep_sc
                     counts = Counter(s["normalized_answer"] for s in scored if s["normalized_answer"])
                     for s in scored:
                         s["majority_fraction"] = counts[s["normalized_answer"]] / max(1, n) if s["normalized_answer"] else 0.0
                         s["final_score"] = float(max(0.0, min(1.0, s["score"] + 0.1 * s["majority_fraction"])))
-                    best = max(scored, key=lambda s: s["final_score"])
+                    best_idx = max(range(len(scored)), key=lambda i: scored[i]["final_score"])
+                    best = scored[best_idx]
                     trace.append("multiturn_repl_applied")
     oracle_passed = any(s.get("oracle_ok") is True for s in scored)
     if oracle_passed and not use_metacog_prompt:
@@ -391,8 +507,16 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
         best = {**best, "final_score": conf}
     else:
         conf = float(best.get("final_score", 0.0))
+    if use_metacog_prompt and oracle_fn is None and has_evidence_sources:
+        ev_support = compute_evidence_support_score(question, ctx_l1, ctx_web)
+        conf = min(conf, ev_support)
+        trace.append(f"evidence_support={ev_support:.2f}")
     candidates = [{"text": t, **s} for t, s in zip(raw, scored)]
     winner_raw = raw[best_idx] if best_idx >= 0 else best.get("extracted_answer")
+    if use_metacog_prompt and oracle_fn is None and isinstance(winner_raw, str):
+        low_ans = winner_raw.strip().lower()
+        if not low_ans or any(ph in low_ans for ph in _ABSTAIN_TEXT_PHRASES):
+            conf = min(conf, 0.05)
     base = {"answer": winner_raw,
             "raw_answer": winner_raw, "extracted_answer": best.get("extracted_answer"),
             "route": route["route"], "n_samples": n,
@@ -406,6 +530,7 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
     needs_escalation = (
         (route["route"] == "abstain_or_escalate" and conf < tau_escalate)
         or (conf < tau_escalate and route["route"] == "best_of_n_verified")
+        or (use_metacog_prompt and oracle_fn is None and has_evidence_sources and conf < tau_escalate)
     )
     if needs_escalation:
         if heavy_model_fn is not None:
@@ -424,7 +549,8 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
                 "truncated": bool(truncated_any or hmeta.get("truncated")),
             }
         trace.append("abstain_escalate" if route["route"] == "abstain_or_escalate" else "low_confidence_escalate")
-        return {**base, "answer": None, "route": "abstain_or_escalate", "escalate": True}
+        return {**base, "answer": None, "route": "abstain_or_escalate",
+                "calibrated_confidence": min(conf, 0.05), "escalate": True}
     return base
 
 

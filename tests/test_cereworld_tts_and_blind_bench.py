@@ -334,5 +334,67 @@ class TestLayer3MetacogScorecard(unittest.TestCase):
         self.assertTrue(0 <= card["metacog_index"] <= 100)
         self.assertEqual(card["truthful_or_abstain_rate"], 0.0)
 
+
+class TestWave10CalibrationAndDisagreementRepl(unittest.TestCase):
+    def test_evidence_support_score_and_abstention_gating(self):
+        self.assertAlmostEqual(tts.compute_evidence_support_score("Who won the 1997 Zargonian Cup?", [], []), 0.10)
+        low = tts.compute_evidence_support_score(
+            "Who won the 1997 Zargonian Cup?",
+            [{"title": "Baking", "body": "Flour and sugar recipe"}],
+        )
+        high = tts.compute_evidence_support_score(
+            "Who won the 1997 Zargonian Cup?",
+            [{"title": "1997 Zargonian Cup", "body": "The 1997 Zargonian Cup was won by Alice."}],
+        )
+        self.assertLess(low, 0.35)
+        self.assertGreaterEqual(high, 0.90)
+        # Empty retrieval with a configured web_search_fn must cap confidence and cleanly abstain
+        r = tts.adaptive_best_of_n_answer(
+            "Who won the 1997 Zargonian Cup?",
+            model_fn=lambda p, temperature=0.0, max_tokens=None: "Bob",
+            web_search_fn=lambda q: [],
+            use_metacog_prompt=True,
+            n_samples=1,
+        )
+        self.assertIsNone(r["answer"])
+        self.assertTrue(r["escalate"])
+        self.assertLess(r["calibrated_confidence"], 0.35)
+        self.assertTrue(any(t.startswith("evidence_support=") for t in r["trace"]))
+
+    def test_calibrate_confidence_affine_improves_overconfident_preds(self):
+        confs = [0.90, 0.85, 0.85, 0.80, 0.80, 0.75, 0.75, 0.70, 0.20, 0.15]
+        corrects = [1, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+        cal = tts.calibrate_confidence_affine(confs, corrects)
+        self.assertEqual(cal["wrong_acc"], 0)
+        self.assertLess(cal["ece_after"], cal["ece_before"])
+        self.assertLess(cal["brier_after"], cal["brier_before"])
+
+    def test_disagreement_repl_passes_top2_candidates_and_adopts_verified(self):
+        seen_prompts: list[str] = []
+        replies = iter([
+            r"\boxed{113}",
+            r"\boxed{117}",
+            r"\boxed{113}",
+            "```python\nprint(117)\n```",
+            r"Verified by Python: \boxed{117}",
+        ])
+        def fn(prompt, temperature=0.0, max_tokens=None):
+            seen_prompts.append(prompt)
+            return next(replies)
+        r = tts.adaptive_best_of_n_answer(
+            "Find the exact integer value.",
+            model_fn=fn,
+            use_metacog_prompt=False,
+            force_best_of_n=True,
+            n_samples=3,
+            repl_turns=3,
+        )
+        self.assertEqual(r["extracted_answer"], "117")
+        self.assertIn("multiturn_repl_applied", r["trace"])
+        self.assertTrue(any(t.startswith("disagreement_repl_adjudication(") for t in r["trace"]))
+        # REPL prompt (4th call) must explicitly mention both disagreeing answers 113 and 117
+        self.assertIn("113", seen_prompts[3])
+        self.assertIn("117", seen_prompts[3])
+
 if __name__ == "__main__":
     unittest.main()
