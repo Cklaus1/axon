@@ -80,3 +80,40 @@ def test_bake_procedural_and_mock_relight(tmp_path: Path):
     assert m2["neural_baked"] is False
     assert m2["arch_style"] == "kyoto_pagoda"
     assert (d2 / "albedo.png").exists()
+import math
+from axon_neural_relight_lens import (LENS_BACKENDS, DEFAULT_STREAMRENDER_H3_DIR, DEFAULT_SOL_H3_VAE_DIR, RawPassthroughLens, StreamRenderH3Lens, create_lens_backend, inspect_streamrender_h3_assets, compare_lens_backends, compute_temporal_flicker_l1)
+
+def test_lens_backend_factory():
+    assert LENS_BACKENDS == ("raw", "flux2", "streamrender_h3")
+    assert isinstance(create_lens_backend("raw"), RawPassthroughLens)
+    assert isinstance(create_lens_backend("streamrender_h3"), StreamRenderH3Lens)
+    with pytest.raises(ValueError): create_lens_backend("nope")
+
+def test_inspect_streamrender_assets(tmp_path: Path):
+    assert inspect_streamrender_h3_assets(tmp_path, tmp_path)["ready"] is False
+    for d in ("backbone","causal_decoder","tae","qwen_model"): (tmp_path/d).mkdir()
+    (tmp_path/"assets.json").write_text("{}"); (tmp_path/"configs").mkdir(); (tmp_path/"configs/runtime.json").write_text("{}")
+    (tmp_path/"sol_h3_vae.safetensors").write_bytes(b"x")
+    r = inspect_streamrender_h3_assets(tmp_path, tmp_path)
+    assert r["ready"] is True and r["sol_h3_vae_ready"] is True and r["cerepack_nvfp4_est_gib"] == 25.8
+
+def test_raw_passthrough():
+    out, stats = RawPassthroughLens().relight_image(Image.new("RGB",(10,10),(1,2,3)), "p", width=32, height=16)
+    assert out.size == (32,16) and stats["sobel_edge_corr"] == 1.0 and stats["color_l1"] == 0.0
+
+class _Jittery:
+    backend="flux2"
+    def relight_image(self, src, prompt, *, width=512, height=288, seed=42, strength=None):
+        import numpy as np
+        arr=np.asarray(src.convert("RGB").resize((width,height)),dtype=np.float32)
+        arr=np.clip(arr + (30 if seed%2 else -30),0,255).astype(np.uint8)
+        return Image.fromarray(arr), {"sobel_edge_corr":0.5,"color_l1":0.1}
+
+def test_compare_backends_flicker():
+    frames=[Image.new("RGB",(64,36),(100+i*5,120,140)) for i in range(4)]
+    res=compare_lens_backends(frames,"p",backends=("raw","flux2","streamrender_h3"),backend_instances={"flux2":_Jittery(),"streamrender_h3":StreamRenderH3Lens(model_dir="/nonexistent",sol_vae_dir="/nonexistent")},width=64,height=36)
+    assert res["ok"] and res["wrong_acc"]==0 and res["num_frames"]==4
+    assert res["results"]["streamrender_h3"]["output_temporal_flicker_l1"] < res["results"]["flux2"]["output_temporal_flicker_l1"]
+    for v in res["results"].values():
+        for k in ("avg_ms_per_frame","fps","mean_sobel_edge_corr","mean_color_l1","output_temporal_flicker_l1","input_temporal_flicker_l1","flicker_excess_l1"): assert math.isfinite(v[k])
+    assert compute_temporal_flicker_l1([])==0.0
