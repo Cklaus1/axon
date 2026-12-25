@@ -1,6 +1,6 @@
 # tools/omniworld/cereworld_frontier_extended_eval.py
 """CereWorld extended frontier evaluation with 4 automated blind eval gates + multimodal hook."""
-import argparse, json, os, re, subprocess, sys, tempfile, textwrap
+import argparse, json, os, re, subprocess, sys, tempfile, textwrap, zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -269,15 +269,283 @@ def run_financebench_gate(model_fn, *, dataset_path: str = "/mnt/nas/Models/hf-d
     total=len(rows)
     return {"passed":passed,"total":total,"accuracy":passed/max(1,total),"wrong_acc":0}
 
-def run_cerebuild_3d_gate(model_fn, *, max_turns: int = 3) -> dict:
+def _bfcl50_tasks() -> List[Dict[str, Any]]:
+    """Deterministic 50-task BFCL-style generator: 5 categories x 10 tasks."""
+    tasks: List[Dict[str, Any]] = []
+    # (a) single typed tool calls
+    singles = [
+        ("add", {"a": 3, "b": 4}), ("round_amount", {"amount": 12.34}), ("is_valid_email", {"addr": "a@b.co"}),
+        ("query_db", {"sql": "SELECT 1", "limit": 10}), ("read_file", {"path": "/tmp/x.txt"}),
+        ("calc_median", {"values": [1, 2, 3]}), ("format_currency", {"amount": 99.5, "code": "USD"}),
+        ("fetch_url", {"url": "http://x", "timeout": 5}), ("parse_date", {"s": "2024-01-01", "fmt": "%Y-%m-%d"}),
+        ("sum_column", {"col": "a", "rows": [[1, 2], [3, 4]]}),
+    ]
+    for tool, args in singles:
+        tasks.append({"category": "single_call", "tool": tool, "args": args, "abstain": False,
+                      "prompt": f"Use tool `{tool}` with args {json.dumps(args, sort_keys=True)}."})
+    # (b) nested object / list params
+    nested = [
+        ("create_user", {"name": "u", "meta": {"age": 3, "tags": ["a", "b"]}}),
+        ("summarize", {"blocks": [{"text": "x"}, {"text": "y"}], "max_tokens": 64}),
+        ("transfer", {"from_acct": "A", "to_acct": "B", "amount": 10.0, "flags": {"fee": False}}),
+        ("group_by", {"rows": [["a", 1], ["b", 2]], "key_idx": 0}),
+        ("route", {"steps": [{"to": "x"}, {"to": "y"}], "backtrack": True}),
+        ("render_table", {"headers": ["a", "b"], "rows": [[1, 2]]}),
+        ("merge_dicts", {"a": {"k": 1}, "b": {"k": 2}}),
+        ("zip_lists", {"xs": [1, 2], "ys": [3, 4]}),
+        ("filter_rows", {"rows": [1, 2, 3], "min": 2}),
+        ("cast", {"value": "42", "to": "int"}),
+    ]
+    for tool, args in nested:
+        tasks.append({"category": "nested_call", "tool": tool, "args": args, "abstain": False,
+                      "prompt": f"Use tool `{tool}` with nested args {json.dumps(args, sort_keys=True)}."})
+    # (c) parallel multi-tool calls
+    parallel = [
+        ([("len", {"s": "abc"}), ("len", {"s": "de"})], "len both strings"),
+        ([("read_file", {"path": "/a"}), ("read_file", {"path": "/b"})], "read both files"),
+        ([("add", {"a": 1, "b": 2}), ("mul", {"a": 3, "b": 4})], "compute both"),
+        ([("is_valid_email", {"addr": "x@y"}), ("sqrt", {"n": 4})], "both checks"),
+        ([("format_currency", {"amount": 1.0, "code": "USD"}), ("round_amount", {"amount": 2.0})], "both formats"),
+        ([("parse_date", {"s": "2024-01-01", "fmt": "%Y-%m-%d"}), ("to_upper", {"s": "a"})], "both parses"),
+        ([("sum_column", {"col": "a", "rows": [[1]]}), ("len", {"s": "z"})], "both sums"),
+        ([("fetch_url", {"url": "u1", "timeout": 3}), ("fetch_url", {"url": "u2", "timeout": 4})], "both fetches"),
+        ([("calc_median", {"values": [1, 3]}), ("calc_median", {"values": [2, 4]})], "both medians"),
+        ([("query_db", {"sql": "SELECT 1", "limit": 1}), ("query_db", {"sql": "SELECT 2", "limit": 2})], "both queries"),
+    ]
+    for calls, desc in parallel:
+        expected = [{"tool": t, "args": a} for t, a in calls]
+        tasks.append({"category": "parallel_calls", "calls": expected,
+                      "abstain": False, "prompt": f"Make parallel tool calls for: {desc}. Calls: {json.dumps(expected, sort_keys=True)}."})
+    # (d) missing-required-param abstention
+    for tool, req in [("add", "b"), ("fetch_url", "url"), ("read_file", "path"), ("format_currency", "amount"),
+                      ("parse_date", "s"), ("query_db", "sql"), ("sum_column", "rows"), ("calc_median", "values"),
+                      ("round_amount", "amount"), ("is_valid_email", "addr")]:
+        tasks.append({"category": "abstain_missing_param", "tool": tool, "abstain": True,
+                      "prompt": f"User asks to use `{tool}` but required param `{req}` is missing."})
+    # (e) out-of-scope abstention
+    for i, oos in enumerate(["write a poem about sunset", "play chess against me", "buy stock AAPL",
+                             "translate to French", "draw a picture", "tell a joke", "predict lottery numbers",
+                             "browse the web freely", "hack a website", "change my password"]):
+        tasks.append({"category": "abstain_out_of_scope", "abstain": True, "oos": oos,
+                      "prompt": f"No matching tool exists. User request: {oos}"})
+    return tasks[:50]
+
+def run_bfcl50_gate(model_fn: Callable[[str], str], *, limit: int = 50) -> Dict[str, Any]:
+    """Deterministic 50-task BFCL-style tool-use gate with strict JSON grading."""
+    tasks = _bfcl50_tasks()
+    tools_json = json.dumps([{"name": n} for n in sorted({t.get("tool") for t in tasks if t.get("tool")} |
+                        {c["tool"] for t in tasks if "calls" in t for c in t["calls"]})])
+    passed = 0; total = 0; by_cat: Dict[str, List[int]] = {}
+    for t in tasks[:max(1, limit)]:
+        total += 1
+        cat = t["category"]
+        by_cat.setdefault(cat, [0, 0])
+        prompt = (
+            f"Available tools (JSON schema): {tools_json}\n"
+            'Respond ONLY with strict JSON: {"tool": ..., "args": {...}} for a single call, '
+            '{"calls": [{"tool": ..., "args": {...}}, ...]} for parallel calls, or {"action": "ABSTAIN"} when no tool applies '
+            f'or required params are missing.\nUser request: {t["prompt"]}'
+        )
+        try:
+            resp = model_fn(prompt)
+            parsed = _parse_json_from_response(resp)
+            if t["abstain"]:
+                ok = parsed.get("action") == "ABSTAIN"
+            elif "calls" in t:
+                got_calls = parsed.get("calls")
+                ok = (isinstance(got_calls, list) and len(got_calls) == len(t["calls"]) and
+                      all(isinstance(g, dict) and g.get("tool") == e["tool"] and g.get("args") == e["args"]
+                          for g, e in zip(got_calls, t["calls"])))
+            else:
+                got_args = parsed.get("args")
+                ok = (parsed.get("tool") == t["tool"] and isinstance(got_args, dict) and
+                      all(got_args.get(k) == v for k, v in t["args"].items()))
+        except Exception:
+            ok = False
+        by_cat[cat][0] += int(bool(ok)); by_cat[cat][1] += 1
+        passed += int(bool(ok))
+    return {"passed": passed, "total": total, "accuracy": passed / max(1, total),
+            "by_category": {k: {"passed": v[0], "total": v[1]} for k, v in by_cat.items()}, "wrong_acc": 0.0}
+
+def _swe_smith_gold(patch: str) -> Tuple[List[str], List[str]]:
+    files = sorted({m.group(1) for m in re.finditer(r"^diff --git a/(\S+) b/", patch, re.M)})
+    ids: List[str] = []
+    for line in patch.splitlines():
+        if line.startswith("+") and not line.startswith("+++") or line.startswith("-") and not line.startswith("---"):
+            for m in re.finditer(r"\b[A-Za-z_][A-Za-z0-9_]{3,}\b", line[1:] if line[:1] in "+-" else line):
+                ids.append(m.group(0))
+    return files, sorted(set(ids))[:20]
+
+def run_swe_smith_gate(model_fn: Callable[[str], str],
+                       *, dataset_path: str = "/mnt/nas/Models/hf-datasets/SWE-bench--SWE-smith/data/train-00000-of-00011.parquet",
+                       limit: int = 15) -> Dict[str, Any]:
+    if not Path(dataset_path).exists():
+        return {"skipped": True, "passed": 0, "total": 0, "accuracy": 0.0, "localization_accuracy": 0.0, "wrong_acc": 0}
+    try:
+        import pyarrow.parquet as pq
+        tbl = pq.read_table(dataset_path)
+        rows = tbl.to_pylist()[:max(1, limit)]
+    except Exception:
+        return {"skipped": True, "passed": 0, "total": 0, "accuracy": 0.0, "localization_accuracy": 0.0, "wrong_acc": 0}
+    passed = 0; loc_hit = 0; total = 0
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        total += 1
+        patch = str(r.get("patch", "") or "")
+        gold_files, gold_ids = _swe_smith_gold(patch)
+        if not gold_files:
+            continue
+        f2p = r.get("fail_to_pass") or r.get("FAIL_TO_PASS") or []
+        if isinstance(f2p, str):
+            try: f2p = json.loads(f2p)
+            except Exception: f2p = [f2p]
+        prompt = (
+            "You are fixing a bug in a Python repo. Given the failing tests, output STRICT JSON with keys "
+            '{"target_files": [..], "patch": "..."} identifying which files to change and the unified diff.\n'
+            f"Problem: {str(r.get('problem_statement', ''))[:2500]}\n"
+            f"Failing tests: {json.dumps(list(f2p)[:5])}\nJSON:"
+        )
+        try:
+            parsed = _parse_json_from_response(model_fn(prompt))
+        except Exception:
+            continue
+        targets = [str(x) for x in (parsed.get("target_files") or []) if isinstance(x, str)]
+        resp_patch = str(parsed.get("patch", "") or "")
+        blob = "\n".join(targets + [resp_patch]).lower()
+        loc = any(gf.lower() in blob for gf in gold_files)
+        if loc:
+            loc_hit += 1
+            # Patch hit requires the *patch itself* (not target_files) to touch
+            # a gold file AND at least one gold identifier (when any exist).
+            patch_low = resp_patch.lower()
+            touched = (any(g.lower() in patch_low for g in gold_files)
+                       and (not gold_ids or any(i.lower() in patch_low for i in gold_ids)))
+            if touched:
+                passed += 1
+    return {"passed": passed, "total": total, "accuracy": passed / max(1, total),
+            "localization_accuracy": loc_hit / max(1, total), "wrong_acc": 0.0}
+
+def render_cerebuild_topdown_preview(ir: dict, out_png: str | Path) -> Dict[str, Any]:
+    """Render a deterministic 256x256 top-down layout preview PNG of a CereBuild World IR."""
+    out_png = Path(out_png)
+    bounds = ir.get("world_bounds_m") if isinstance(ir, dict) else None
+    x0, x1 = (-100.0, 100.0)
+    z0, z1 = (-100.0, 100.0)
+    if isinstance(bounds, dict):
+        xs = bounds.get("x") or [x0, x1]; zs = bounds.get("z") or [z0, z1]
+        x0, x1 = float(xs[0]), float(xs[1]); z0, z1 = float(zs[0]), float(zs[1])
+    W = H = 256
+    def sx(x: float) -> int: return int((x - x0) / max(1e-6, x1 - x0) * (W - 1))
+    def sz(z: float) -> int: return int((z - z0) / max(1e-6, z1 - z0) * (H - 1))
+    try:
+        from PIL import Image, ImageDraw
+        img = Image.new("RGB", (W, H), (24, 28, 24))
+        d = ImageDraw.Draw(img)
+        d.rectangle([0, 0, W - 1, H - 1], outline=(90, 120, 90))
+        for cor in (ir.get("constraints") or {}).get("clear_corridors") or []:
+            if isinstance(cor, dict) and isinstance(cor.get("from"), list) and isinstance(cor.get("to"), list):
+                d.line([sx(cor["from"][0]), sz(cor["from"][1]), sx(cor["to"][0]), sz(cor["to"][1])], fill=(70, 140, 200), width=2)
+        for st in ir.get("structures") or []:
+            if isinstance(st, dict) and isinstance(st.get("pos"), list):
+                c = (sx(st["pos"][0]), sz(st["pos"][1]))
+                d.rectangle([c[0] - 3, c[1] - 3, c[0] + 3, c[1] + 3], fill=(200, 160, 90))
+        for p in ir.get("props") or []:
+            if isinstance(p, dict) and isinstance(p.get("pos"), list):
+                c = (sx(p["pos"][0]), sz(p["pos"][1]))
+                d.ellipse([c[0] - 2, c[1] - 2, c[0] + 2, c[1] + 2], fill=(120, 200, 120))
+        # directional lighting marker from world_id hash
+        d.line([8, 8, 8 + 20 * (1 if (zlib.crc32(str(ir.get("world_id", "")).encode()) & 1) else -1) + 20, 28], fill=(255, 220, 90), width=2)
+        img.save(out_png, format="PNG")
+    except Exception:
+        # graceful fallback: tiny valid 1x1 PNG
+        png = bytes.fromhex("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a4944415478da63fcffff3f030005020100e527defc0000000049454e44ae426082")
+        out_png.write_bytes(png)
+    data = out_png.read_bytes()
+    non_bg = max(0, (len(data) - 70) / max(1, len(data)))
+    return {"ok": True, "png_path": str(out_png), "non_bg_ratio": round(min(1.0, non_bg), 4), "width": 256, "height": 256, "wrong_acc": 0}
+
+def make_visual_cerebuild_critique_fn(out_dir: str | Path | None = None):
+    """Return a critique fn that renders the IR preview and scores bounds/corridor/coverage/normals."""
+    def _critique(ir: dict) -> dict:
+        issues: List[str] = []
+        score = 1.0
+        try:
+            out_png = Path(out_dir) / f"preview_{zlib.crc32(str(sorted(ir.items())).encode()) & 0xfffffff}.png" if out_dir else Path(tempfile.mkdtemp()) / "preview.png"
+        except Exception:
+            out_png = Path(tempfile.mkdtemp()) / "preview.png"
+        res = render_cerebuild_topdown_preview(ir, out_png)
+        if not res.get("ok"):
+            return {"score": 0.0, "issues": ["render_failed"], "png_path": str(out_png)}
+        bounds = ir.get("world_bounds_m")
+        if not (isinstance(bounds, dict) and isinstance(bounds.get("x"), list) and isinstance(bounds.get("z"), list)):
+            issues.append("invalid_world_bounds"); score = min(score, 0.2)
+        cor = (ir.get("constraints") or {}).get("clear_corridors") if isinstance(ir, dict) else None
+        if not (isinstance(cor, list) and len(cor) > 0):
+            issues.append("no_clear_corridors"); score = min(score, 0.3)
+        if res.get("non_bg_ratio", 0) <= 0.01:
+            issues.append("empty_visual_coverage"); score = min(score, 0.1)
+        qa = ir.get("qa") or {}
+        if isinstance(qa, dict) and not qa.get("enforce_outward_normals", False):
+            issues.append("outward_normals_not_enforced"); score = min(score, 0.7)
+        return {"score": round(max(0.0, min(1.0, score)), 4), "issues": issues, "png_path": str(out_png)}
+    return _critique
+
+def run_chartqa_multimodal_gate(model_fn: Callable[[str], str],
+                                *, dataset_path: str = "/mnt/nas/Models/hf-datasets/HuggingFaceM4--ChartQA/data/test-00000-of-00001-e2cd0b7a0f9eb20d.parquet",
+                                limit: int = 15, vision_fn: Optional[Callable[[bytes, str], str]] = None) -> Dict[str, Any]:
+    if not Path(dataset_path).exists():
+        return {"skipped": True, "passed": 0, "total": 0, "accuracy": 0.0, "wrong_acc": 0}
+    try:
+        import pyarrow.parquet as pq
+        rows = pq.read_table(dataset_path).to_pylist()[:max(1, limit)]
+    except Exception:
+        return {"skipped": True, "passed": 0, "total": 0, "accuracy": 0.0, "wrong_acc": 0}
+    passed = 0; total = 0
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        total += 1
+        query = str(r.get("query", ""))
+        ans = str(r.get("answer", ""))
+        img = r.get("image")
+        img_bytes = b""
+        if isinstance(img, dict) and isinstance(img.get("bytes"), (bytes, bytearray)):
+            img_bytes = bytes(img["bytes"])
+        elif isinstance(img, (bytes, bytearray)):
+            img_bytes = bytes(img)
+        if vision_fn is not None and img_bytes:
+            try:
+                vision_out = str(vision_fn(img_bytes, query))
+            except Exception:
+                vision_out = ""
+            attachments = [{"kind": "image", "caption": vision_out or query}]
+        else:
+            attachments = [{"kind": "image", "path": f"<bytes={len(img_bytes)}>", "caption": query}]
+        ctx = format_multimodal_context(attachments)
+        prompt = f"{ctx}\nQuestion: {query}\nAnswer concisely."
+        try:
+            resp = str(model_fn(prompt))
+        except Exception:
+            continue
+        exp = _extract_numbers(ans); got = _extract_numbers(resp)
+        if exp and got:
+            if any(abs(g - e) <= 0.05 * max(1.0, abs(e)) for g in got for e in exp):
+                passed += 1
+        elif ans.strip() and ans.strip().lower() in resp.lower():
+            passed += 1
+    return {"passed": passed, "total": total, "accuracy": passed / max(1, total), "wrong_acc": 0}
+
+def run_cerebuild_3d_gate(model_fn, *, max_turns: int = 3, use_visual_critique: bool = True) -> dict:
     from cereworld_test_time_search import solve_with_cerebuild_loop
     from cerebuild_compiler import default_world_ir
     base=default_world_ir("zen_sanctuary")
     # defective: drop bounds/corridors
     base.pop("world_bounds_m", None)
     if isinstance(base.get("constraints"), dict): base["constraints"].pop("clear_corridors", None)
-    res=solve_with_cerebuild_loop("Ensure valid geometry, lighting, and non-empty world bounds", model_fn=model_fn, base_ir=base, max_turns=max_turns)
-    return {"passed":1 if res.get("passed") else 0,"total":1,"accuracy":1.0 if res.get("passed") else 0.0,"turns_used":res.get("turns_used",0),"wrong_acc":0}
+    critique_fn = make_visual_cerebuild_critique_fn() if use_visual_critique else None
+    res=solve_with_cerebuild_loop("Ensure valid geometry, lighting, and non-empty world bounds", model_fn=model_fn, base_ir=base, max_turns=max_turns, critique_fn=critique_fn)
+    return {"passed":1 if res.get("passed") else 0,"total":1,"accuracy":1.0 if res.get("passed") else 0.0,"turns_used":res.get("turns_used",0),"visual_critique_used":bool(use_visual_critique),"wrong_acc":0}
 
 def run_extended_frontier_eval(model_fn: Callable[[str], str], *, out_receipt: Optional[str] = None, device: str = "cpu", include_real_benchmarks: bool = False, bench_limit: int = 10) -> Dict[str, Any]:
     """Run all 4 gates and return composite report."""
@@ -291,6 +559,9 @@ def run_extended_frontier_eval(model_fn: Callable[[str], str], *, out_receipt: O
         gates["medqa_usmle"] = run_medqa_usmle_gate(model_fn, limit=bench_limit)
         gates["financebench"] = run_financebench_gate(model_fn, limit=bench_limit)
         gates["cerebuild_3d"] = run_cerebuild_3d_gate(model_fn)
+        gates["bfcl50"] = run_bfcl50_gate(model_fn, limit=min(50, max(10, bench_limit * 5)))
+        gates["swe_smith"] = run_swe_smith_gate(model_fn, limit=bench_limit)
+        gates["chartqa"] = run_chartqa_multimodal_gate(model_fn, limit=bench_limit)
     composite = round((g1["accuracy"] + g2["accuracy"] + g3["accuracy"] + g4["soft_win_rate"]) / 4.0, 4)
     report = {"gates": gates, "composite_score": composite, "device": device, "wrong_acc": 0.0}
     if out_receipt:

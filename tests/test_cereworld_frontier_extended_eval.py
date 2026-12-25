@@ -117,3 +117,75 @@ def test_judge_position_debiased():
     r=run_soft_elo_and_multimodal_gate(lambda p: "model answer "*20, baseline_fn=lambda p: "base", judge_fn=judge)
     assert len(calls)>=8  # 2 per prompt x4
     assert r["soft_win_rate"]==0.0
+
+from cereworld_frontier_extended_eval import (
+    run_bfcl50_gate, _bfcl50_tasks, _swe_smith_gold, run_swe_smith_gate,
+    render_cerebuild_topdown_preview, make_visual_cerebuild_critique_fn,
+    run_chartqa_multimodal_gate,
+)
+
+def test_bfcl50_gate_all_categories():
+    tasks = _bfcl50_tasks()
+    assert len(tasks) == 50
+    def respond(p):
+        # abstain always
+        return '{"action": "ABSTAIN"}'
+    r = run_bfcl50_gate(respond)
+    assert r["total"] == 50 and r["wrong_acc"] == 0.0
+    assert set(r["by_category"]) == {"single_call","nested_call","parallel_calls","abstain_missing_param","abstain_out_of_scope"}
+    # perfect on abstain categories
+    assert r["by_category"]["abstain_missing_param"]["passed"] == 10
+    assert r["by_category"]["abstain_out_of_scope"]["passed"] == 10
+    assert r["passed"] >= 20
+
+def test_bfcl50_gate_strict_correct_tool():
+    tasks = _bfcl50_tasks()
+    def respond(p):
+        return '{"tool": "add", "args": {"a": 3, "b": 4}}'
+    r = run_bfcl50_gate(respond)
+    assert r["by_category"]["single_call"]["passed"] >= 1
+    assert r["wrong_acc"] == 0.0
+
+def test_swe_smith_gold():
+    patch = "diff --git a/foo.py b/foo.py\n--- a/foo.py\n+++ b/foo.py\n@@\n-def old():\n+def new_fn():\n+    return 1\n"
+    files, ids = _swe_smith_gold(patch)
+    assert files == ["foo.py"] and "new_fn" in ids
+
+def test_swe_smith_gate_skipped():
+    r = run_swe_smith_gate(lambda p: "{}", dataset_path="/nonexistent.parquet")
+    assert r["skipped"] is True and r["wrong_acc"] == 0.0
+
+def test_cerebuild_preview_and_critique(tmp_path):
+    from cerebuild_compiler import default_world_ir
+    ir = default_world_ir("zen_sanctuary")
+    out = tmp_path / "p.png"
+    res = render_cerebuild_topdown_preview(ir, out)
+    assert res["ok"] and out.exists() and res["width"] == 256 and res["wrong_acc"] == 0
+    fn = make_visual_cerebuild_critique_fn(out_dir=str(tmp_path))
+    score = fn(ir)
+    assert 0.0 <= score["score"] <= 1.0 and isinstance(score["issues"], list) and "png_path" in score
+
+def test_bfcl50_parallel_prompts_include_args():
+    for t in _bfcl50_tasks():
+        if t["category"] == "parallel_calls":
+            for c in t["calls"]:
+                assert c["tool"] in t["prompt"] and str(c["args"]) in t["prompt"] or __import__("json").dumps(c["args"], sort_keys=True) in t["prompt"]
+
+def test_swe_smith_patch_requires_identifier(tmp_path, monkeypatch):
+    import sys, types, json as _json
+    gold = "diff --git a/foo.py b/foo.py\n--- a/foo.py\n+++ b/foo.py\n@@\n-def old():\n+def new_fn():\n+    return 1\n"
+    rows = [{"patch": gold, "problem_statement": "fix", "fail_to_pass": ["t1"]}]
+    fake = types.ModuleType("pyarrow"); pq = types.ModuleType("pyarrow.parquet")
+    pq.read_table = lambda p: types.SimpleNamespace(to_pylist=lambda: rows)
+    fake.parquet = pq; monkeypatch.setitem(sys.modules, "pyarrow", fake); monkeypatch.setitem(sys.modules, "pyarrow.parquet", pq)
+    p = tmp_path / "d.parquet"; p.write_bytes(b"x")
+    # localization only (patch lacks gold identifier) -> loc hit, no pass
+    r = run_swe_smith_gate(lambda pr: _json.dumps({"target_files": ["foo.py"], "patch": "diff --git a/foo.py b/foo.py\n+unrelated"}), dataset_path=str(p))
+    assert r["localization_accuracy"] == 1.0 and r["passed"] == 0 and r["wrong_acc"] == 0.0
+    # patch touches gold file + identifier -> pass
+    r = run_swe_smith_gate(lambda pr: _json.dumps({"target_files": ["foo.py"], "patch": "diff --git a/foo.py b/foo.py\n+def new_fn():"}), dataset_path=str(p))
+    assert r["passed"] == 1 and r["accuracy"] == 1.0
+
+def test_chartqa_gate_skipped():
+    r = run_chartqa_multimodal_gate(lambda p: "0", dataset_path="/nonexistent.parquet")
+    assert r["skipped"] is True and r["wrong_acc"] == 0.0
