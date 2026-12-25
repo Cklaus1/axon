@@ -13,6 +13,7 @@ from archevolve_llm_topology_synth import verify_synthesized_candidate
 from archevolve_rsi_domains import RSI_SEED_SOURCES, eval_operator_rsi_domain
 from cereworld_layer3_metacognition import (
     WholeSymbolSpillGuard,
+    assess_epistemic_uncertainty,
     build_metacog_prompt,
     extract_exact_symbols,
     retrieve_metacog_context,
@@ -62,13 +63,14 @@ class TestHydeSpillAndKvWell(unittest.TestCase):
         g.record_retained("Active summary mentions token FR-9184-42K.")
         self.assertEqual(g.check_query("Verify ROOK-2214-DELTA and FR-9184-42K"), ["ROOK-2214-DELTA"])
 
-        # Auto-rehydration when an overflow hit beyond max_l1 holds the queried symbol
+        # Auto-rehydration when an overflow hit beyond max_l1 holds the queried exact symbol:
+        # two higher-title-overlap docs fill max_l1=2, evicting the archived exact-symbol doc,
+        # which the 128B SPILL Bloom guard detects and rehydrates into l1_hits.
         extras = [
-            {"title": f"Filler {i}", "body": f"Generic context document number {i}.", "source": "p", "provenance_tier": "primary_source"}
-            for i in range(6)
+            {"title": "Archived Key", "body": "Secret anchor ROOK-2214-DELTA belongs to Sector 7.", "source": "p", "provenance_tier": "primary_source"},
+            {"title": "Sector owns registry", "body": "Which sector owns general assets.", "source": "p", "provenance_tier": "primary_source"},
+            {"title": "Sector owns log", "body": "Which sector owns backup storage.", "source": "p", "provenance_tier": "primary_source"},
         ]
-        # Note: extra_evidence inserts at index 0 in order, so index 0 ends up at the tail and gets evicted past max_l1=2
-        extras[0] = {"title": "Archived Key", "body": "Secret anchor ROOK-2214-DELTA belongs to Sector 7.", "source": "p", "provenance_tier": "primary_source"}
         ctx = retrieve_metacog_context(
             "Which sector owns ROOK-2214-DELTA?",
             extra_evidence=extras,
@@ -84,6 +86,34 @@ class TestHydeSpillAndKvWell(unittest.TestCase):
         prompt = build_metacog_prompt("Check HERON-0455-KILO", [], [], [], [], {}, spilled_symbols=["HERON-0455-KILO"])
         self.assertIn("[SPILL_GUARD]", prompt)
         self.assertIn("HERON-0455-KILO", prompt)
+
+    def test_relevance_reranking_outranks_alphabetical_offtopic_compact_hits(self):
+        # Simulate dense IVF hits from alphabetically-ordered compact_dbs: the off-topic
+        # "aa_..." shard is queried first (idx 0) and the relevant Wikipedia shard last,
+        # exactly matching the live SimpleQA-50 A/B failure where off-topic hits could
+        # fill dedup[:max_l1] and evict relevant hits before truncation.
+        off_topic = {
+            "title": "Alpha domain note", "body": "General accounting ledger journal entry policy for quarterly close.",
+            "source": "compact_db:aa", "provenance_tier": "primary_source",
+        }
+        relevant = {
+            "title": "+Wikipedia:Alan Turing", "body": "Alan Turing was an English mathematician and logician.",
+            "source": "compact_db:wiki", "provenance_tier": "primary_source",
+        }
+        ctx = retrieve_metacog_context(
+            "Who was Alan Turing?",
+            extra_evidence=[off_topic, relevant],
+            max_l1=1,
+            enable_spill_guard=False,
+        )
+        self.assertEqual(len(ctx["l1_hits"]), 1)
+        self.assertIn("Alan Turing", ctx["l1_hits"][0]["title"])
+
+    def test_offtopic_l1_evidence_bumps_uncertainty_for_hyde_trigger(self):
+        off_topic_hits = [{"title": "Random unrelated note", "body": "Completely unrelated topic entirely."}]
+        res = assess_epistemic_uncertainty("Who was Ada Lovelace, an 19th century mathematician?", off_topic_hits, [])
+        self.assertTrue(res["needs_web_search"])
+        self.assertGreaterEqual(res["uncertainty_score"], 0.60)
 
     def test_narmer_cls_kv_well_surprisal_attn_seed(self):
         name = "narmer_cls_kv_well_surprisal_attn"

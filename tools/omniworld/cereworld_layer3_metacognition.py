@@ -70,6 +70,21 @@ def _best_evidence_window(question: str, body: str, *, max_chars: int = 1200) ->
         return body[:200] + "..." + body[start:end]
     return body[:max_chars]
 
+def _score_hit_query_relevance(question: str, hit: dict) -> float:
+    """Score a retrieved hit against the question by rare-term overlap (title 2x, body 1x)."""
+    q_tokens = [t for t in re.findall(r"\b\d{4}\b|[a-z]{4,}", str(question or "").lower()) if t not in STOPWORDS]
+    if not q_tokens:
+        return 0.0
+    title = str(hit.get("title", "")).lower()
+    body = str(hit.get("body", "")).lower()
+    score = 0.0
+    for tok in q_tokens:
+        if tok in title:
+            score += 2.0
+        elif tok in body:
+            score += 1.0
+    return score
+
 def assess_epistemic_uncertainty(question: str, l1_hits: list[dict], l2_hits: list[dict]) -> dict:
     _assert_safe_text(question)
     reasons: list[str] = []; score = 0.0
@@ -90,6 +105,7 @@ def assess_epistemic_uncertainty(question: str, l1_hits: list[dict], l2_hits: li
             covered = sum(1 for t in rare if t in corpus)
             if covered / len(rare) < 0.50:
                 needs = True
+                score = max(score, 0.60)
                 reasons.append("off-topic L1 evidence (rare-term coverage < 0.50)")
     if needs and "needs_web_search" not in reasons: reasons.append("needs_web_search triggered")
     return {"uncertainty_score": round(score, 4), "needs_web_search": bool(needs), "reasons": reasons}
@@ -429,13 +445,31 @@ def retrieve_metacog_context(
             l1_hits.insert(0, ev)
     # Dedup by sha/title
     seen, dedup = set(), []
-    for h in l1_hits:
+    for idx_h, h in enumerate(l1_hits):
         k = (h.get("body_sha256") or h.get("fact_sha") or "", h.get("title", ""), str(h.get("body", ""))[:80])
         if k not in seen:
             seen.add(k)
-            dedup.append(h)
-    evicted_hits: list[dict] = list(dedup[max_l1:])
-    l1_hits = dedup[:max_l1]
+            dedup.append((idx_h, h))
+    # Explicit (manually-provided) extra evidence always ranks highest: give it a large
+    # base relevance score so dense/off-topic shards from compact_dbs can never outrank it.
+    _extra_n = len(extra_evidence or [])
+    extra_idx = set(range(_extra_n))
+    _base = len(l1_hits) + 1000
+    def _relevance_score(idx: int, h: dict) -> float:
+        if idx in extra_idx:
+            return _base + _score_hit_query_relevance(question, h)
+        return _score_hit_query_relevance(question, h)
+    # Relevance re-ranking: stable by (-relevance_score, original_index) so off-topic
+    # dense IVF hits from earlier (alphabetical) compact shards can't evict on-topic hits
+    # before the max_l1 truncation. Keep up to 3x max_l1 (min 12) for cross-encoder rerank
+    # when a reranker model is available, then truncate to max_l1.
+    if dedup and len(dedup) > max_l1 and reranker_model and Path(reranker_model).exists():
+        keep = max(max_l1 * 3, 12)
+    else:
+        keep = max_l1 if len(dedup) > max_l1 else len(dedup)
+    dedup_sorted = sorted(dedup, key=lambda ih: (-_relevance_score(ih[0], ih[1]), ih[0]))
+    evicted_hits: list[dict] = [h for _, h in dedup_sorted[keep:]]
+    l1_hits = [h for _, h in dedup_sorted[:keep]]
     bridge_entities: list[str] = []
     hop2_hits_added = 0
     if max_hops >= 2 and l1_hits:
@@ -482,11 +516,16 @@ def retrieve_metacog_context(
         try:
             from tkg_hybrid_vector_index import rerank_hits_cross_encoder
             if l1_hits:
+                before_rerank = list(l1_hits)
                 l1_hits = rerank_hits_cross_encoder(question, l1_hits, reranker_model, top_k=max_l1, min_score=reranker_min_score)
+                kept_ids = {id(h) for h in l1_hits}
+                evicted_hits.extend(h for h in before_rerank if id(h) not in kept_ids)
             if len(l2_hits) > 1:
                 l2_hits = rerank_hits_cross_encoder(question, l2_hits, reranker_model, top_k=max_l2, min_score=reranker_min_score)
         except Exception:
-            pass
+            if len(l1_hits) > max_l1:
+                evicted_hits.extend(l1_hits[max_l1:])
+                l1_hits = l1_hits[:max_l1]
     timings["l1_ms"] = round((time.perf_counter() - ts) * 1000, 2)
 
     # Step 2.5: Confidence-Gated Dense-Only HyDE (only fires when lexical confidence is low)
