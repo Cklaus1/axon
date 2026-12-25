@@ -487,6 +487,42 @@ class TestGroundedEvidenceAndReplAdjudication(unittest.TestCase):
         self.assertEqual(r["extracted_answer"], "7")
         self.assertNotIn("multiturn_repl_applied", r["trace"])
 
+    def test_discover_neural_vector_index_dirs(self):
+        self.assertEqual(bench.discover_neural_vector_index_dirs("/nonexistent/vector/root"), ([], {}))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vroot = root / "vec"
+            (vroot / "frameworks_wave1_neural").mkdir(parents=True)
+            (vroot / "frameworks_wave1_neural" / "meta.json").write_text("{}")
+            (vroot / "wiki_en_shard000_neural").mkdir(parents=True)
+            (vroot / "wiki_en_shard000_neural" / "index.bin").write_bytes(b"idx")
+            pdir = root / "primary"
+            (pdir / "wiki_en").mkdir(parents=True)
+            sq = pdir / "wiki_en" / "wiki_en_shard_000.sqlite"
+            sq.write_bytes(b"")
+            fw = root / "fw.sqlite"
+            fw.write_bytes(b"")
+            cdbs, vmap = bench.discover_neural_vector_index_dirs(vroot, primary_dir=pdir, framework_db=fw)
+            self.assertEqual(cdbs, [sq])
+            self.assertEqual(vmap[str(fw)], vroot / "frameworks_wave1_neural")
+            self.assertEqual(vmap[str(sq)], vroot / "wiki_en_shard000_neural")
+
+    def test_adaptive_best_of_n_forwards_hyde_and_logs_trace(self):
+        gen_calls = []
+        r = tts.adaptive_best_of_n_answer(
+            "Which marine mammal sleeps with one hemisphere awake?",
+            model_fn=lambda p, temperature=0.0, max_tokens=None: "Bottlenose dolphin",
+            use_metacog_prompt=True,
+            n_samples=1,
+            hyde_generator_fn=lambda q: (gen_calls.append(q) or "Dolphins use unihemispheric sleep."),
+            hyde_search_fn=lambda hq: [
+                {"title": "Unihemispheric Sleep", "body": "Bottlenose dolphin sleeps with one hemisphere awake.",
+                 "source": "ivf", "provenance_tier": "primary_source"}
+            ],
+        )
+        self.assertEqual(len(gen_calls), 1)
+        self.assertIn("hyde_dense(+1)", r["trace"])
+
 
 if __name__ == "__main__":
     unittest.main()

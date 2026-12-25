@@ -294,6 +294,54 @@ def _self_test() -> dict:
     return {"ok": True, "wrong_acc": 0, "aime": True, "simpleqa": True, "lcb": True}
 
 
+def discover_neural_vector_index_dirs(
+    vector_index_root: str | Path | None,
+    *,
+    primary_dir: str | Path | None = None,
+    framework_db: str | Path | None = None,
+) -> tuple[list[Path], dict[str, Path]]:
+    """Pair neural AVX-512 IVF vector index directories with primary SQLite shards & framework DB."""
+    if not vector_index_root:
+        return [], {}
+    vroot = Path(vector_index_root)
+    if not vroot.is_dir():
+        return [], {}
+    neural_dirs = {
+        p.name[:-len("_neural")]: p
+        for p in sorted(vroot.iterdir())
+        if p.is_dir() and p.name.endswith("_neural")
+    }
+    if not neural_dirs:
+        return [], {}
+    vmap: dict[str, Path] = {}
+    if framework_db:
+        fw = Path(framework_db)
+        if fw.exists():
+            for cand in ("frameworks_wave1", "frameworks_pilot"):
+                if cand in neural_dirs:
+                    vmap[str(fw)] = neural_dirs[cand]
+                    break
+    compact_dbs: list[Path] = []
+    if primary_dir and Path(primary_dir).is_dir():
+        for sq in sorted(Path(primary_dir).rglob("*.sqlite")):
+            norm = re.sub(r"shard_?(\d+)", r"shard\1", sq.stem)
+            base = re.sub(r"_shard_?0+$", "", sq.stem)
+            matched = neural_dirs.get(norm) or neural_dirs.get(base)
+            if matched is None:
+                m = re.match(r"^(.+)_shard_?(\d+)$", sq.stem)
+                if m:
+                    sq_pref, shard_num = m.group(1), m.group(2)
+                    suffix = f"_shard{shard_num}"
+                    for k, vdir in neural_dirs.items():
+                        if k.endswith(suffix) and sq_pref.startswith(k[:-len(suffix)]):
+                            matched = vdir
+                            break
+            if matched is not None:
+                compact_dbs.append(sq)
+                vmap[str(sq)] = matched
+    return compact_dbs, vmap
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--self-test", action="store_true")
@@ -303,6 +351,10 @@ def main(argv=None) -> int:
     ap.add_argument("--endpoint-model", action="append", default=[],
                     help="Repeatable URL=MODEL for multi-endpoint fan-out + failover")
     ap.add_argument("--primary-dir", default=""); ap.add_argument("--framework-db", default="")
+    ap.add_argument("--vector-index-dir", default="",
+                    help="Root directory of *_neural AVX-512 IVF vector indexes")
+    ap.add_argument("--enable-hyde", action="store_true",
+                    help="Enable confidence-gated dense-only HyDE on SimpleQA")
     ap.add_argument("--reranker-model", default=""); ap.add_argument("--n-samples", type=int, default=4)
     ap.add_argument("--aime-limit", type=int, default=15); ap.add_argument("--simpleqa-limit", type=int, default=30)
     ap.add_argument("--lcb-limit", type=int, default=10); ap.add_argument("--out-receipt", default="")
@@ -335,8 +387,19 @@ def main(argv=None) -> int:
             prm_fn = load_prm_scorer(args.prm_path, device=args.device)
         manifests = _discover_manifests(Path(args.primary_dir)) if args.primary_dir else None
         _db = Path(args.framework_db) if args.framework_db else None
+        _cdbs, _vmap = discover_neural_vector_index_dirs(
+            args.vector_index_dir, primary_dir=args.primary_dir, framework_db=args.framework_db
+        )
         _rer = args.reranker_model or None
         _web = make_default_web_search_fn() if args.enable_web else None
+        _hyde_gen = None
+        if args.enable_hyde:
+            def _hyde_gen(q, _fn=fn):
+                prompt = f"Write one concise factual encyclopedia sentence (no preamble) answering: {q}"
+                try:
+                    return _fn(prompt, temperature=0.0, max_tokens=160)
+                except TypeError:
+                    return _fn(prompt)
         def base_arm(q, _task=None, _fn=fn):
             return {"answer": _fn(q), "calibrated_confidence": 0.5}
         def lcb_oracle_arm(q, task, _fn=fn):
@@ -356,16 +419,19 @@ def main(argv=None) -> int:
                                           repl_turns=args.repl_turns, prm_fn=prm_fn)
             return {"answer": r.get("answer") or "I don't know",
                     "calibrated_confidence": float(r.get("calibrated_confidence", 0.5))}
-        def tts_arm(q, task, _fn=fn, _m=manifests, _db=_db, _rer=_rer, _web=_web):
+        def tts_arm(q, task, _fn=fn, _m=manifests, _db=_db, _cdbs=_cdbs, _vmap=_vmap,
+                    _rer=_rer, _web=_web, _hyde=_hyde_gen):
             # Benchmark-routed adaptive arm: code tasks use the real execution oracle
             # (no factual-Q&A abstention wrap); AIME uses N-sample majority vote;
-            # SimpleQA uses full Layer-1+2 metacog + reranker + web verification.
+            # SimpleQA uses full Layer-1+2 metacog + IVF/HyDE + SPILL + reranker + web verification.
             if task.get("public_test_cases"):
                 return lcb_oracle_arm(q, task)
             if "answer" in task and not task.get("metadata"):
                 return aime_force_arm(q, task)
             r = adaptive_best_of_n_answer(q, model_fn=_fn, primary_manifests=_m, framework_db=_db,
+                                          compact_dbs=_cdbs or None, vector_index_dirs=_vmap or None,
                                           reranker_model=_rer, web_search_fn=_web,
+                                          hyde_generator_fn=_hyde, enable_spill_guard=True,
                                           n_samples=args.n_samples, device=args.device,
                                           prm_fn=None)  # SimpleQA: math/code-only PRM would over-abstain
             return {"answer": r.get("answer") or "I don't know",

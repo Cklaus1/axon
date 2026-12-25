@@ -389,7 +389,9 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
                               device: str = "cpu", force_best_of_n: bool = False,
                               use_metacog_prompt: bool | None = None,
                               repair_turns: int = 0, tir_math: bool = False,
-                              heavy_model_fn=None, repl_turns: int = 0) -> dict:
+                              heavy_model_fn=None, repl_turns: int = 0,
+                              hyde_generator_fn=None, hyde_uncertainty_threshold: float = 0.55,
+                              hyde_search_fn=None, enable_spill_guard: bool = True) -> dict:
     assert_device_safe(device)
     # Pure-code / pure-math oracles (or forced verifiable tasks) must NEVER be wrapped in
     # the factual Q&A abstention template; default to bypassing metacog when an oracle
@@ -405,11 +407,19 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
                                            framework_db=framework_db, compact_dbs=compact_dbs,
                                            vector_index_dirs=vector_index_dirs,
                                            reranker_model=reranker_model, web_search_fn=web_search_fn,
-                                           device=device)
+                                           device=device,
+                                           hyde_generator_fn=hyde_generator_fn,
+                                           hyde_uncertainty_threshold=hyde_uncertainty_threshold,
+                                           hyde_search_fn=hyde_search_fn,
+                                           enable_spill_guard=enable_spill_guard)
             prompt, uncertainty = ctx.get("prompt") or question, ctx.get("uncertainty") or {}
             ctx_l1 = list(ctx.get("l1_hits") or [])
             ctx_web = list(ctx.get("web_hits") or [])
             trace.append("metacog_context_retrieved")
+            if ctx.get("hyde_fired"):
+                trace.append(f"hyde_dense(+{int(ctx.get('hyde_hits_added', 0))})")
+            if ctx.get("spill_rehydrated"):
+                trace.append(f"spill_rehydrated(+{int(ctx.get('spill_rehydrated', 0))})")
         except Exception as exc:
             prompt, uncertainty = question, {}
             trace.append(f"metacog_context_fallback: {exc}")
