@@ -1436,6 +1436,97 @@ class CandidateOperator(TokenMixerContract):
         return x + res_g * self.o_proj(fused.transpose(1, 2).reshape(B, T, self.n_heads * self.hd))
 ''',
 
+    "kv_fwht4_window_expand_well_attn": '''
+class CandidateOperator(TokenMixerContract):
+    """FWHT-4 pre-rotation + 4-bit STE KV + TOP_K_EXPAND + mass-weighted KV wells (strictly causal)."""
+    operator_kind = "token_mixer"
+    domain_mode = "long_ctx_sparse_attn"
+    is_causal = True
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.n_heads = n_heads
+        self.hd = max(4, d_model // n_heads)
+        self.q_proj = nn.Linear(d_model, n_heads * self.hd, bias=False)
+        self.k_proj = nn.Linear(d_model, n_heads * self.hd, bias=False)
+        self.v_proj = nn.Linear(d_model, n_heads * self.hd, bias=False)
+        self.o_proj = nn.Linear(n_heads * self.hd, d_model, bias=False)
+        self.sal_head = nn.Linear(d_model, 1)
+        self.surp_scale = nn.Parameter(torch.tensor(0.5))
+        self.mix_gate = nn.Linear(d_model, 1)
+        self.res_gate = nn.Linear(d_model, 1)
+        self.norm = nn.LayerNorm(d_model)
+
+    def _fwht4(self, u):
+        if u.shape[-1] % 4 != 0:
+            return u
+        orig = u.shape
+        a = u.reshape(*orig[:-1], -1, 4)
+        x0 = a[..., 0]
+        x1 = a[..., 1]
+        x2 = a[..., 2]
+        x3 = a[..., 3]
+        out = 0.5 * torch.stack([x0 + x1 + x2 + x3, x0 - x1 + x2 - x3, x0 + x1 - x2 - x3, x0 - x1 - x2 + x3], dim=-1)
+        return out.reshape(orig)
+
+    def _quant4_ste(self, u):
+        s = u.abs().amax(dim=-1, keepdim=True).clamp_min(1e-5) / 7.0
+        return u + (torch.round((u / s).clamp(-7.0, 7.0)) * s - u).detach()
+
+    def kv_bytes_per_token(self) -> int:
+        return max(16, self.d_model // 4)
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        q = self.q_proj(h).view(B, T, self.n_heads, self.hd).transpose(1, 2)
+        k = self.k_proj(h).view(B, T, self.n_heads, self.hd).transpose(1, 2)
+        v = self.v_proj(h).view(B, T, self.n_heads, self.hd).transpose(1, 2)
+        q_r = self._fwht4(q)
+        k_r = self._quant4_ste(self._fwht4(k))
+        v_r = self._quant4_ste(self._fwht4(v))
+        h_prev = F.pad(h, (0, 0, 1, 0))[:, :-1, :]
+        surp = (h - h_prev).norm(dim=-1, keepdim=True) / math.sqrt(float(D))
+        w_sal = torch.sigmoid(self.sal_head(h) + self.surp_scale * surp)
+        pos = torch.arange(T, device=x.device)
+        causal = pos.unsqueeze(1) >= pos.unsqueeze(0)
+        block = 4
+        nb = (T + block - 1) // block
+        pad_len = nb * block - T
+        k_pad = F.pad(k_r, (0, 0, 0, pad_len)).view(B, self.n_heads, nb, block, self.hd)
+        v_pad = F.pad(v_r, (0, 0, 0, pad_len)).view(B, self.n_heads, nb, block, self.hd)
+        w_pad = F.pad(w_sal.unsqueeze(1), (0, 0, 0, pad_len)).view(B, 1, nb, block, 1)
+        w_sum = w_pad.sum(dim=3).clamp_min(1e-6)
+        k_well = (k_pad * w_pad).sum(dim=3) / w_sum
+        v_well = (v_pad * w_pad).sum(dim=3) / w_sum
+        q_blk = pos // block
+        k_blk = torch.arange(nb, device=x.device)
+        past_blk_mask = (q_blk.unsqueeze(1) > k_blk.unsqueeze(0)).unsqueeze(0).unsqueeze(0)
+        w_scores = torch.matmul(q_r, k_well.transpose(-2, -1)) / math.sqrt(self.hd)
+        w_scores = w_scores.masked_fill(~past_blk_mask, -1e4)
+        has_past = past_blk_mask.any(dim=-1, keepdim=True)
+        w_attn = torch.softmax(w_scores, dim=-1) * has_past.to(w_scores.dtype)
+        well_out = torch.matmul(w_attn, v_well)
+        sal_bias = w_sal.squeeze(-1).unsqueeze(1).unsqueeze(2)
+        scores = torch.matmul(q_r, k_r.transpose(-2, -1)) / math.sqrt(self.hd) + 0.5 * sal_bias
+        scores = scores.masked_fill(~causal, -1e4)
+        kk = min(T, max(4, T // 16))
+        top_vals, top_idx = torch.topk(scores, kk, dim=-1)
+        peaks = torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, top_idx, True) & causal
+        dilated = F.max_pool1d(peaks.reshape(B * self.n_heads * T, 1, T).float(), 5, stride=1, padding=2).reshape(B, self.n_heads, T, T) > 0.5
+        dilated = dilated & causal
+        anchor = (pos.unsqueeze(0) < 4) & causal
+        local = causal & ((pos.unsqueeze(1) - pos.unsqueeze(0)) < 8)
+        exact_mask = dilated | anchor.unsqueeze(0).unsqueeze(0) | local.unsqueeze(0).unsqueeze(0)
+        exact_scores = scores.masked_fill(~exact_mask, -1e4)
+        exact_out = torch.matmul(torch.softmax(exact_scores, dim=-1), v_r)
+        alpha = torch.sigmoid(self.mix_gate(h)).unsqueeze(1)
+        fused = alpha * exact_out + (1.0 - alpha) * well_out
+        fused = self._fwht4(fused)
+        res_g = torch.sigmoid(self.res_gate(h))
+        return x + res_g * self.o_proj(fused.transpose(1, 2).reshape(B, T, self.n_heads * self.hd))
+''',
+
     "streamrender_fast_causal_vae_codec": '''
 class CandidateOperator(TokenMixerContract):
     """Fast-Causal-VAE streaming codec bottleneck with straight-through quantization."""

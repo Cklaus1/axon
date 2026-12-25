@@ -105,5 +105,29 @@ class TestHydeSpillAndKvWell(unittest.TestCase):
         self.assertGreater(ev["iso_score"], 0.0)
 
 
+    def test_kv_fwht4_window_expand_well_attn_seed(self):
+        name = "kv_fwht4_window_expand_well_attn"
+        self.assertIn(name, RSI_SEED_SOURCES)
+        src = RSI_SEED_SOURCES[name]
+        self.assertNotIn("import ", src)
+        self.assertNotIn("@", src)
+        cls, _ = compile_candidate_source(src)
+        self.assertEqual(getattr(cls, "domain_mode", None), "long_ctx_sparse_attn")
+        self.assertTrue(getattr(cls, "is_causal", False))
+        op = cls(d_model=64, n_heads=4)
+        self.assertEqual(op.kv_bytes_per_token(), 16)
+        u = torch.randn(2, 4, 8, 16)
+        self.assertLess(float((op._fwht4(op._fwht4(u)) - u).abs().max().item()), 1e-5)
+        res = verify_synthesized_candidate(src, d_model=64, seq_len=32)
+        self.assertTrue(res["ok"], res)
+        self.assertLessEqual(res["max_causal_leak"], 1e-6)
+        ev = eval_operator_rsi_domain(
+            "long_ctx_sparse_attn", cls, torch.device("cpu"), d_model=64, n_layers=2, steps=3, lr=3e-3, seq_len=128, batch_size=4, seed=42
+        )
+        self.assertEqual(ev["domain"], "long_ctx_sparse_attn")
+        self.assertTrue(math.isfinite(ev["iso_score"]))
+        self.assertGreater(ev["iso_score"], 0.0)
+
+
 if __name__ == "__main__":
     unittest.main()
