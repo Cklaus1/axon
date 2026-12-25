@@ -1772,11 +1772,11 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if !is_signage && !is_sky && !is_water {
         let depth_norm = f32(dep_r) / 255.0;
-        if depth_norm > 0.20 {
+        if depth_norm > 0.105 {
             let pano_h = sample_pano(normalize(vec3<f32>(dir.x, max(dir.y, -0.02), dir.z)));
-            let fog_t = smoothstep(0.20, 0.56, depth_norm);
+            let fog_t = smoothstep(0.105, 0.215, depth_norm);
             let horiz_boost = 1.0 - smoothstep(0.02, 0.25, abs(dir.y));
-            let fog_w = clamp(fog_t * (0.62 + 0.34 * horiz_boost), 0.0, 0.94);
+            let fog_w = clamp(fog_t * (0.78 + 0.22 * horiz_boost), 0.0, 0.99);
             col = mix(col, pano_h, fog_w);
         }
     }

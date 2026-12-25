@@ -472,19 +472,7 @@ pub fn build_world_scene_mesh_for_world(
         if tx { textured_glbs += 1; }
     }
 
-    let foliage_dir = media.join("foliage_lod0");
-    let season_suffix = if world_id == "zen_sanctuary" || world_id == "chat_sandbox" { "spring_blossom" } else { "summer_lush" };
-    let other_suffix = if season_suffix == "spring_blossom" { "summer_lush" } else { "spring_blossom" };
-    let hero_tree_names: [PathBuf; 2] = [
-        foliage_dir.join(format!("{world_id}_hero_tree_lod0_{season_suffix}.glb")),
-        foliage_dir.join(format!("{world_id}_hero_tree_lod0_{other_suffix}.glb")),
-    ];
-    let hero_tree = pick_first_existing(&hero_tree_names);
-    for pos in [[-12.5, 0.0, -10.5], [13.0, 0.0, -11.0]] {
-        if !hero_tree.is_file() { continue; }
-        let (ok, tx) = append_glb_placed(&mut verts, &mut indices, &mut atlas, &hero_tree, pos, 6.5, 0.0, None);
-        if ok { glb_loaded += 1; if tx { textured_glbs += 1; } }
-    }
+    // (removed procedural 3-sphere foliage_lod0 hero_tree mount — cartoonish next to sculpted_v3 pines/cherries)
 
     // Terrain transition skirt (if present for this world)
     let tt_dir = media.join("terrain_transitions");
