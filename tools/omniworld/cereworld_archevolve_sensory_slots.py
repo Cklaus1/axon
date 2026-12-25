@@ -238,7 +238,8 @@ def train_layer1_sensory_slots(
     assert_safe_target(manifest_out, "layer1_manifest")
 
     bundle = Layer1SensoryBundle().to(dev)
-    idm_head = nn.Sequential(nn.Linear(16, 64), nn.SiLU(), nn.Linear(64, 6)).to(dev)
+    idm_head = nn.Sequential(nn.Linear(16, 64), nn.SiLU(), nn.Linear(64, 3)).to(dev)
+    causal_idx = torch.tensor([0, 3, 4], dtype=torch.long, device=dev)
     opt = torch.optim.AdamW(list(bundle.parameters()) + list(idm_head.parameters()), lr=lr)
     gen = torch.Generator(device="cpu")
     gen.manual_seed(4242)
@@ -269,10 +270,9 @@ def train_layer1_sensory_slots(
         loss_h_orth = ((gram - eye) ** 2).mean()
 
         # Training-only A2-JEPA IDM loss: anchor on true (s, ns) -> a and backprop through (s, pred) -> a
-        loss_idm = (
-            0.25 * F.mse_loss(idm_head(torch.cat([s, cf["next_state"]], dim=-1)), a)
-            + 0.25 * F.mse_loss(idm_head(torch.cat([s, ns], dim=-1)), a)
-        )
+        # Only causal action dims [0, 3, 4] affect next_state; dims [1, 2, 5] are unobservable.
+        a_obs = a.index_select(-1, causal_idx)
+        loss_idm = 0.005 * F.mse_loss(idm_head(torch.cat([s, cf["next_state"]], dim=-1)), a_obs) + 0.1 * F.mse_loss(idm_head(torch.cat([s, ns], dim=-1)), a_obs)
         loss = loss_codec + loss_cf + loss_h_cls + 1.5 * loss_h_orth + loss_idm
         opt.zero_grad(set_to_none=True)
         loss.backward()

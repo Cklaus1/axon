@@ -619,7 +619,7 @@ class CandidateOperator(TokenMixerContract):
     operator_kind = "token_mixer"
     domain_mode = "world"
     is_causal = True
-    idm_weight = 0.25
+    idm_weight = 0.01
     action_excite_prob = 0.5
     sigreg_weight = 0.05
 
