@@ -156,14 +156,28 @@ class HyperNetWorldLoRAGen(nn.Module):
         self.d_model = d_model
         self.rank = rank
         self.world_emb = nn.Embedding(n_worlds, d_model)
-        self.ctx_proj = nn.Sequential(nn.Linear(d_model, d_model * 2), nn.SiLU(), nn.Linear(d_model * 2, d_model))
+        self.norm = nn.LayerNorm(d_model, eps=1e-6)
+        self.pred_proj = nn.Linear(d_model, d_model, bias=False)
+        self.err_proj = nn.Linear(d_model, d_model, bias=False)
+        self.mem_proj = nn.Linear(d_model, d_model, bias=False)
+        self.hyper_gate = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.hyper_gate.bias)
         self.gen_a = nn.Linear(d_model, d_model * rank)
         self.gen_b = nn.Linear(d_model, rank * d_model)
         self.world_cls = nn.Linear(d_model * d_model, n_worlds)
 
     def forward(self, world_idx: torch.Tensor) -> Dict[str, torch.Tensor]:
         B = world_idx.shape[0]
-        ctx = self.ctx_proj(self.world_emb(world_idx))
+        raw = self.world_emb(world_idx)
+        h = self.norm(raw)
+        mem = self.norm(self.world_emb.weight).mean(dim=0, keepdim=True).expand(B, -1)
+        pred = self.pred_proj(mem)
+        err = h - pred
+        fused = self.err_proj(err) + self.mem_proj(mem)
+        gate = torch.tanh(self.hyper_gate(h)) * 0.5
+        ctx = raw + gate * self.out_proj(F.silu(fused))
         a = self.gen_a(ctx).view(B, self.d_model, self.rank) * 0.25
         b = self.gen_b(ctx).view(B, self.rank, self.d_model) * 0.25
         delta_w = torch.bmm(a, b)  # [B, d, d]
@@ -323,7 +337,7 @@ def train_layer1_sensory_slots(
         "slots": {
             "codec_fsq_perceiver": {"source": "codec_fsq_perceiver_bridge", "n_slots": 4, "vocab": 625, "latent_dim": 64},
             "counterfactual_world_diff": {"source": "counterfactual_ctrl_world_block", "state_dim": 8, "action_dim": 6},
-            "hypernet_world_lora": {"source": "hypernet_lora_cross_context_gen", "n_worlds": 6, "rank": 4},
+            "hypernet_world_lora": {"source": "ext_llm_synth_hypernet_d4429070", "n_worlds": 6, "rank": 4},
             "human_tom_player_mind": {"source": "human_tom_mind_core.pt", "latent_dim": 64},
         },
         "metrics": metrics,
@@ -345,7 +359,18 @@ def _get_bundle(ckpt_path: Path = DEFAULT_CKPT) -> Tuple[Layer1SensoryBundle, bo
     loaded = False
     if p.is_file():
         obj = torch.load(p, map_location="cpu", weights_only=False)
-        b.load_state_dict(obj["state_dict"])
+        try:
+            b.load_state_dict(obj["state_dict"], strict=True)
+        except RuntimeError as exc:
+            # Legacy checkpoint missing the d4429070 predictive-coding keys — lenient.
+            # Dropping legacy ctx_proj weights alters outputs; warn so retraining is triggered.
+            import warnings
+            warnings.warn(
+                f"Legacy checkpoint {p} lacks d4429070 predictive-coding keys ({exc}); "
+                "loading with strict=False — retrain to restore full fidelity.",
+                RuntimeWarning, stacklevel=2,
+            )
+            b.load_state_dict(obj["state_dict"], strict=False)
         loaded = True
     b.eval()
     _CACHED_BUNDLE = (p, b, loaded)
