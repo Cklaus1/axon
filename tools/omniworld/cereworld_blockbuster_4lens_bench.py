@@ -655,7 +655,7 @@ def _collect_world_texts(wid: str) -> list[str]:
     snap = _load_cerelegends_snapshot(wid)
     for fig in (snap.get("figures") or []):
         if isinstance(fig, dict):
-            for k in ("bio", "description", "role", "epithet", "voice_note"):
+            for k in ("bio", "description", "epithet", "voice_note"):
                 if isinstance(fig.get(k), str):
                     texts.append(fig[k])
     for ev in (snap.get("events") or []):

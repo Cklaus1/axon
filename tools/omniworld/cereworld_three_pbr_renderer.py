@@ -10279,6 +10279,22 @@ window.__cereAxonGfxViewport = (() => {
   let inflight = false;
   let frameCount = 0;
   let lastMeta = null;
+  let _lastVoronoi = -1, _lastWater = -1, _lastNiagara = -1;
+  const _syncAxonPhysicsCrosstalk = (meta) => {
+    if (!meta || typeof meta !== 'object') return;
+    const voronoi = Number(meta.voronoi_shards_active ?? 0);
+    const water = Number(meta.shallow_water_ripples_active ?? 0);
+    const niagara = Number(meta.niagara_gpu_particles ?? 0);
+    meta._physicsCrosstalk = { voronoi_shards: voronoi, shallow_water: water, niagara_gpu: niagara };
+    if (typeof playSurfaceFoley === 'function') {
+      const dV = _lastVoronoi >= 0 ? voronoi - _lastVoronoi : 0;
+      const dW = _lastWater >= 0 ? water - _lastWater : 0;
+      if (dW > 0) { playSurfaceFoley('splash'); }
+      else if (dV > 0) { playSurfaceFoley('destruction'); }
+      else if (dW < 0 || dV < 0) { playSurfaceFoley('impact'); }
+    }
+    _lastVoronoi = voronoi; _lastWater = water; _lastNiagara = niagara;
+  };
   let overlay = null;
   let imgEl = null;
   let badgeEl = null;
@@ -10371,6 +10387,7 @@ window.__cereAxonGfxViewport = (() => {
         if (imgEl) imgEl.src = d.data_url;
         frameCount += 1;
         lastMeta = d;
+        _syncAxonPhysicsCrosstalk(d);
         const txt = badgeEl && badgeEl.querySelector('#agfx-badge-txt');
         if (txt) {
           txt.textContent = `AXONGFX + SENSORY v9 LIVE · ${d.style_name || targetLens} · EC=${Number(d.edge_corr || 0).toFixed(3)} · ${d.render_ms}ms (Three.js Bypassed)`;
@@ -10707,7 +10724,7 @@ window.__cereAxonGfxViewport = (() => {
   };
   let sessionId = null;
   let season = 'day';
-  let transportMode = 'mjpeg_stream';
+  let transportMode = (typeof window.VideoDecoder === 'function') ? 'h264_webcodecs' : 'mjpeg_stream';
   let lastProfiler = null;
   let lookDev = { exposure: 0.0, bloom_rolloff: 0.35, mist_density: 0.20, film_grain: 0.08 };
   const setLookDev = (patch) => {
