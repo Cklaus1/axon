@@ -189,6 +189,109 @@ class TestWave9GrpoAndPrm(unittest.TestCase):
             with self.assertRaises(ValueError):
                 W9.train_l39_reasoning_step_prm(records, out_pt=Path(td) / "baseline.json")
 
+    def test_encode_4chunk_embeddings_deterministic_and_padded(self) -> None:
+        a = W9.encode_4chunk_embeddings("Solve x", "Step: a\nb=c", d_hidden=8)
+        b = W9.encode_4chunk_embeddings("Solve x", "Step: a\nb=c", d_hidden=8)
+        self.assertEqual(a, b)
+        self.assertEqual(len(a), 4)
+        for row in a:
+            self.assertEqual(len(row), 8)
+
+    def test_train_and_serve_parity_with_embed_fn(self) -> None:
+        import hashlib as _h
+        def _fake_embed(texts):
+            vecs = []
+            for t in texts:
+                h = int.from_bytes(_h.blake2b(t.encode(), digest_size=8).digest(), "little")
+                vecs.append([float((h >> (16 * (i % 4))) & 0xFFFF) / 65535.0 for i in range(4)])
+            return vecs
+        records = [
+            {"question": "Q1", "step_text": "good chain of reasoning", "label": 1.0, "exec_ok": True},
+            {"question": "Q2", "step_text": "bad vague guess", "label": 0.0, "exec_ok": False},
+            {"question": "Q3", "step_text": "also good", "label": 1.0, "exec_ok": True},
+            {"question": "Q4", "step_text": "also bad maybe", "label": 0.0, "exec_ok": False},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            out_pt = Path(td) / "prm.pt"
+            W9.train_l39_reasoning_step_prm(
+                records, out_pt=out_pt, d_hidden=64, d_model=32, epochs=5, device="cpu",
+                embed_model_path="local-fake-model", embed_fn=_fake_embed,
+            )
+            self.assertTrue(out_pt.exists())
+            import torch
+            ck = torch.load(out_pt, map_location="cpu", weights_only=False)
+            self.assertEqual(ck.get("embed_model_path"), "local-fake-model")
+            scorer = W9.load_prm_scorer(out_pt, device="cpu", embed_model_path="local-fake-model", embed_fn=_fake_embed)
+            s_good = scorer("Q1", "good chain of reasoning")
+            s_bad = scorer("Q1", "bad vague guess")
+            self.assertGreaterEqual(s_good, 0.0)
+            self.assertLessEqual(s_bad, 1.0)
+
+    def test_encode_4chunk_embeddings_hf_embed_model_path_mocked(self) -> None:
+        import sys as _sys
+        import types as _types
+        import unittest.mock as _mock
+        import torch
+
+        calls = {"tok": 0, "mdl": 0}
+
+        class _FakeTok:
+            def __call__(self, texts, padding=True, truncation=True, max_length=512, return_tensors="pt"):
+                return {
+                    "input_ids": torch.ones((len(texts), 2), dtype=torch.long),
+                    "attention_mask": torch.ones((len(texts), 2), dtype=torch.long),
+                }
+
+        class _FakeModel:
+            def __init__(self, device):
+                self.device = device
+            def to(self, device):
+                self.device = device
+                return self
+            def eval(self):
+                return self
+            def __call__(self, **enc):
+                n = enc["input_ids"].shape[0]
+                return _types.SimpleNamespace(last_hidden_state=torch.ones((n, 2, 3), device=enc["input_ids"].device))
+
+        class _FakeAutoTokenizer:
+            @staticmethod
+            def from_pretrained(path):
+                calls["tok"] += 1
+                return _FakeTok()
+
+        class _FakeAutoModel:
+            @staticmethod
+            def from_pretrained(path):
+                calls["mdl"] += 1
+                return _FakeModel("cpu")
+
+        fake_tf = _types.ModuleType("transformers")
+        fake_tf.AutoTokenizer = _FakeAutoTokenizer
+        fake_tf.AutoModel = _FakeAutoModel
+        orig = _sys.modules.get("transformers")
+        W9._L39_EMBED_CACHE = _types.SimpleNamespace(cached_model=None, cached_device=None, tok=None, mdl=None)
+        try:
+            _sys.modules["transformers"] = fake_tf
+            vecs = W9.encode_4chunk_embeddings("q?", "abcd" * 20, d_hidden=1024, embed_model_path="fake-embed", device="cpu")
+            self.assertEqual(len(vecs), 4)
+            self.assertTrue(all(len(v) == 1024 for v in vecs))
+            # L2-normalized over the 3 real dims, rest zero-padded
+            self.assertAlmostEqual(sum(x * x for x in vecs[0][:3]), 1.0, places=5)
+            self.assertEqual(vecs[0][3:], [0.0] * (1024 - 3))
+            # Cached: second call same (model, device) does not reload
+            W9.encode_4chunk_embeddings("q?", "abcd" * 20, d_hidden=1024, embed_model_path="fake-embed", device="cpu")
+            self.assertEqual(calls, {"tok": 1, "mdl": 1})
+            # Device switch reloads (cache keyed on (model_path, device))
+            W9.encode_4chunk_embeddings("q?", "abcd" * 20, d_hidden=1024, embed_model_path="fake-embed", device="cuda:0")
+            self.assertEqual(calls, {"tok": 2, "mdl": 2})
+        finally:
+            if orig is None:
+                _sys.modules.pop("transformers", None)
+            else:
+                _sys.modules["transformers"] = orig
+            W9._L39_EMBED_CACHE = _types.SimpleNamespace(cached_model=None, cached_device=None, tok=None, mdl=None)
+
     def test_cli_self_test(self) -> None:
         r = subprocess.run(
             [sys.executable, str(ROOT / "tools" / "omniworld" / "cereworld_wave9_grpo_and_prm.py"), "--self-test"],

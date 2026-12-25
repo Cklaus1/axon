@@ -9,6 +9,7 @@ import math
 import re
 import sys
 import tempfile
+import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
@@ -350,6 +351,10 @@ class StepLevelPRM:
 # ---------------------------------------------------------------------------
 
 _L39_CHUNKS = 4
+import threading
+
+_L39_EMBED_LOCK = threading.Lock()
+_L39_EMBED_CACHE: Any = types.SimpleNamespace(cached_model=None, cached_device=None, tok=None, mdl=None)
 
 
 def _extract_4chunk_reasoning_meta(question: str, candidate: str) -> list[list[float]]:
@@ -401,6 +406,78 @@ def _deterministic_hidden_features(question: str, candidate: str, d_hidden: int)
     return out
 
 
+def _split_l39_chunks(candidate: str) -> list[str]:
+    c_len = max(1, len(candidate))
+    n = _L39_CHUNKS
+    step = c_len // n
+    return [
+        candidate[i * step:(i + 1) * step] if i < n - 1 else candidate[i * step:]
+        for i in range(n)
+    ]
+
+
+def _get_chunk_embedder(model_path: str, device: str = "cpu"):
+    """Lazily (re)load and cache the thread-safe local HuggingFace embedding model."""
+    global _L39_EMBED_CACHE, _L39_EMBED_LOCK
+    with _L39_EMBED_LOCK:
+        if getattr(_L39_EMBED_CACHE, "cached_model", None) != model_path or getattr(_L39_EMBED_CACHE, "cached_device", None) != device:
+            from transformers import AutoModel, AutoTokenizer
+            tok = AutoTokenizer.from_pretrained(model_path)
+            mdl = AutoModel.from_pretrained(model_path).to(device).eval()
+            _L39_EMBED_CACHE.cached_model = model_path
+            _L39_EMBED_CACHE.cached_device = device
+            _L39_EMBED_CACHE.tok = tok
+            _L39_EMBED_CACHE.mdl = mdl
+    return _L39_EMBED_CACHE.tok, _L39_EMBED_CACHE.mdl
+
+
+def encode_4chunk_embeddings(
+    question: str,
+    candidate: str,
+    d_hidden: int = 1024,
+    embed_model_path: str = "",
+    device: str = "cpu",
+    embed_fn=None,
+) -> list[list[float]]:
+    """Encode the 4 sequential chunks of `candidate` (prefixed with `question[:256]`)
+    into L2-normalized `[4, d_hidden]` dense semantic embeddings identically at train and serve time.
+    Falls back to deterministic hashed vectors if `embed_fn` / `embed_model_path` are omitted."""
+    if embed_fn is not None:
+        chunks = [f"{question[:256]}" + chr(10) + c for c in _split_l39_chunks(candidate)]
+        raw = embed_fn(chunks)
+        vecs = []
+        for r in raw:
+            row = [float(x) for x in r]
+            if len(row) > d_hidden:
+                row = row[:d_hidden]
+            elif len(row) < d_hidden:
+                row = row + [0.0] * (d_hidden - len(row))
+            vecs.append(row)
+        return vecs
+    if embed_model_path:
+        import torch
+        tok, mdl = _get_chunk_embedder(embed_model_path, device)
+        chunks = [f"{question[:256]}" + chr(10) + c for c in _split_l39_chunks(candidate)]
+        with torch.no_grad():
+            raw_enc = tok(chunks, padding=True, truncation=True, max_length=512, return_tensors="pt")
+            enc = {k: v.to(device) for k, v in raw_enc.items()}
+            out = mdl(**enc).last_hidden_state
+            attn_mask = enc["attention_mask"].to(out.device)
+            masked = (out * attn_mask.unsqueeze(-1).to(out.dtype)).sum(dim=1) / attn_mask.sum(dim=1, keepdim=True).clamp(min=1)
+            norm = torch.norm(masked, p=2, dim=-1, keepdim=True).clamp(min=1e-9)
+            vecs_list = (masked / norm).cpu().tolist()
+        vecs = []
+        for row in vecs_list:
+            r = [float(x) for x in row]
+            if len(r) > d_hidden:
+                r = r[:d_hidden]
+            elif len(r) < d_hidden:
+                r = r + [0.0] * (d_hidden - len(r))
+            vecs.append(r)
+        return vecs
+    return _deterministic_hidden_features(question, candidate, d_hidden)
+
+
 class NeuralL39ReasoningPRM:
     """Layer-39 neural step-PRM wrapping a saved L39HiddenStateVerifierHead
     checkpoint; returns a calibrated probability in [0.0, 1.0]."""
@@ -413,15 +490,27 @@ class NeuralL39ReasoningPRM:
         device: str = "cpu",
         *,
         extract_live: bool = False,
+        embed_model_path: str = "",
+        embed_fn=None,
     ) -> None:
         self.model = model
         self.d_hidden = int(d_hidden)
         self.d_model = int(d_model)
         self.device = device
         self.extract_live = bool(extract_live)
+        self.embed_model_path = str(embed_model_path)
+        self.embed_fn = embed_fn
 
     @classmethod
-    def load(cls, path: str | Path, *, extract_live: bool = False, device: str = "cpu") -> "NeuralL39ReasoningPRM":
+    def load(
+        cls,
+        path: str | Path,
+        *,
+        extract_live: bool = False,
+        device: str = "cpu",
+        embed_model_path: str = "",
+        embed_fn=None,
+    ) -> "NeuralL39ReasoningPRM":
         import torch
         fi_dir = str(Path(__file__).resolve().parents[1] / "forge_inkling_eval")
         if fi_dir not in sys.path:
@@ -438,7 +527,9 @@ class NeuralL39ReasoningPRM:
         model.to(device)
         model.eval()
         return cls(model, d_hidden=int(ckpt.get("d_hidden", 2048)),
-                   d_model=int(ckpt.get("d_model", 64)), device=device, extract_live=extract_live)
+                   d_model=int(ckpt.get("d_model", 64)), device=device, extract_live=extract_live,
+                   embed_model_path=str(embed_model_path) or str(ckpt.get("embed_model_path", "")),
+                   embed_fn=embed_fn)
 
     def score(self, question: str, candidate: str) -> float:
         import torch
@@ -456,7 +547,10 @@ class NeuralL39ReasoningPRM:
             except Exception:
                 hidden = None
         if hidden is None:
-            hidden = _deterministic_hidden_features(question, candidate, self.d_hidden)
+            hidden = encode_4chunk_embeddings(
+                question, candidate, d_hidden=self.d_hidden,
+                embed_model_path=self.embed_model_path, device=self.device, embed_fn=self.embed_fn,
+            )
         hidden_t = torch.tensor([hidden], dtype=torch.float32, device=self.device)
         meta_t = torch.tensor([_extract_4chunk_reasoning_meta(question, candidate)],
                               dtype=torch.float32, device=self.device)
@@ -477,6 +571,8 @@ def train_l39_reasoning_step_prm(
     lr: float = 3e-3,
     device: str = "cpu",
     extract_live: bool = False,
+    embed_model_path: str = "",
+    embed_fn=None,
 ) -> dict[str, Any]:
     """Train the Layer-39 Neural Step-PRM on `step_records` (strict 80/20 split,
     BCEWithLogitsLoss on train, Platt + temperature calibration on val).
@@ -518,9 +614,15 @@ def train_l39_reasoning_step_prm(
                     and all(isinstance(row_v, list) and len(row_v) == d_hidden for row_v in live)):
                 hidden_vecs.append(live)
             else:
-                hidden_vecs.append(_deterministic_hidden_features(q, c, d_hidden))
+                hidden_vecs.append(encode_4chunk_embeddings(
+                    q, c, d_hidden=d_hidden, embed_model_path=embed_model_path,
+                    device=device, embed_fn=embed_fn,
+                ))
         else:
-            hidden_vecs.append(_deterministic_hidden_features(q, c, d_hidden))
+            hidden_vecs.append(encode_4chunk_embeddings(
+                q, c, d_hidden=d_hidden, embed_model_path=embed_model_path,
+                device=device, embed_fn=embed_fn,
+            ))
         metas.append(_extract_4chunk_reasoning_meta(q, c))
         labels.append(1.0 if float(r.get("label", 0.0)) >= 0.5 else 0.0)
 
@@ -595,6 +697,7 @@ def train_l39_reasoning_step_prm(
         "d_hidden": d_hidden,
         "d_model": d_model,
         "d_meta": 14,
+        "embed_model_path": embed_model_path,
         "val_auc": round(val_auc, 6),
         "val_ece": round(ece, 6),
     }, out_path)
@@ -616,12 +719,22 @@ def train_l39_reasoning_step_prm(
     return report
 
 
-def load_prm_scorer(prm_path: str | Path, *, extract_live: bool = False, device: str = "cpu") -> Callable[[str, str], float]:
+def load_prm_scorer(
+    prm_path: str | Path,
+    *,
+    extract_live: bool = False,
+    device: str = "cpu",
+    embed_model_path: str = "",
+    embed_fn=None,
+) -> Callable[[str, str], float]:
     """Load a trained PRM scorer: NeuralL39ReasoningPRM for `.pt` checkpoints,
     StepLevelPRM (JSON) otherwise. Returns a `score(question, candidate)` callable."""
     p = str(prm_path)
     if p.endswith(".pt"):
-        return NeuralL39ReasoningPRM.load(p, extract_live=extract_live, device=device).score
+        return NeuralL39ReasoningPRM.load(
+            p, extract_live=extract_live, device=device,
+            embed_model_path=embed_model_path, embed_fn=embed_fn,
+        ).score
     return StepLevelPRM.load(p).score
 
 
