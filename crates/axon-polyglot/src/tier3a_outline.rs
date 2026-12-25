@@ -413,6 +413,7 @@ fn extract_python_top_level_defs(source: &str) -> Vec<(String, String)> {
 /// unresolved variable errors (`WrongAcc == 0`: never shadows parameters or assigned locals).
 fn extract_python_module_scalar_constants(source: &str) -> Vec<(String, String, bool)> {
     let mut consts: Vec<(String, String, bool)> = Vec::new();
+    let mut int_vals: BTreeMap<String, i64> = BTreeMap::new();
     let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for raw in source.lines() {
         if raw.starts_with(' ') || raw.starts_with('\t') {
@@ -445,12 +446,39 @@ fn extract_python_module_scalar_constants(source: &str) -> Vec<(String, String, 
         }
         let val = rhs.trim();
         let clean_num = val.replace('_', "");
-        let is_int = clean_num.parse::<i64>().is_ok();
-        let is_float = !is_int
-            && clean_num.contains('.')
-            && clean_num.parse::<f64>().is_ok();
-        if (is_int || is_float) && seen.insert(name.to_string()) {
-            consts.push((name.to_string(), val.to_string(), is_float));
+        if let Ok(iv) = clean_num.parse::<i64>() {
+            if seen.insert(name.to_string()) {
+                int_vals.insert(name.to_string(), iv);
+                consts.push((name.to_string(), val.to_string(), false));
+            }
+            continue;
+        }
+        if clean_num.contains('.') && clean_num.parse::<f64>().is_ok() {
+            if seen.insert(name.to_string()) {
+                consts.push((name.to_string(), val.to_string(), true));
+            }
+            continue;
+        }
+        // Dependent integer constant: `MASK = CAP - 1` or `LIMIT = CAP + 1`
+        let dep_val = val
+            .split_once(" - ")
+            .and_then(|(a, b)| {
+                let av = int_vals.get(a.trim()).copied()?;
+                let bv = b.trim().replace('_', "").parse::<i64>().ok()?;
+                av.checked_sub(bv)
+            })
+            .or_else(|| {
+                val.split_once(" + ").and_then(|(a, b)| {
+                    let av = int_vals.get(a.trim()).copied()?;
+                    let bv = b.trim().replace('_', "").parse::<i64>().ok()?;
+                    av.checked_add(bv)
+                })
+            });
+        if let Some(iv) = dep_val {
+            if seen.insert(name.to_string()) {
+                int_vals.insert(name.to_string(), iv);
+                consts.push((name.to_string(), iv.to_string(), false));
+            }
         }
     }
     consts
@@ -2910,9 +2938,9 @@ pub fn try_lower_python_numeric_array_main_to_c(dynamic_python_src: &str) -> Opt
             if byte_lits.keys().any(|k| py_line_has_ident(trimmed, k)) {
                 return None;
             }
-            // `buf = bytearray(N)` zero-filled byte array (top-level scope)
+            // `buf = bytearray(N)` zero-filled byte array (top-level or inner-scope hoisted)
             if is_valid_py_ident(lhs) && rhs.starts_with("bytearray(") && rhs.ends_with(')') && !rhs.starts_with("bytearray([") {
-                if is_declared(&declared_scopes, lhs) || indent_stack.len() != 1 {
+                if is_declared(&declared_scopes, lhs) {
                     return None;
                 }
                 let n_expr = rhs["bytearray(".len()..rhs.len() - 1].trim();
@@ -2923,16 +2951,43 @@ pub fn try_lower_python_numeric_array_main_to_c(dynamic_python_src: &str) -> Opt
                 let len_var = format!("__axon_len_{lhs}");
                 let raw_var = format!("__axon_raw_{loop_counter}");
                 loop_counter += 1;
-                byte_arrays.insert(lhs.to_string());
-                array_lens.insert(lhs.to_string(), len_var.clone());
-                declared_scopes.last_mut().unwrap().insert(lhs.to_string());
-                alloc_arrays.push(lhs.to_string());
-                c_out.push_str(&format!(
-                    "{pad}int64_t {raw_var} = ({n_c});\n\
-                     {pad}size_t {len_var} = {raw_var} > 0 ? (size_t){raw_var} : 0;\n\
-                     {pad}uint8_t *{lhs} = (uint8_t *)calloc({len_var} > 0 ? {len_var} : 1, 1);\n\
-                     {pad}if (!{lhs}) return 1;\n"
-                ));
+                if indent_stack.len() == 1 {
+                    byte_arrays.insert(lhs.to_string());
+                    array_lens.insert(lhs.to_string(), len_var.clone());
+                    declared_scopes.last_mut().unwrap().insert(lhs.to_string());
+                    alloc_arrays.push(lhs.to_string());
+                    c_out.push_str(&format!(
+                        "{pad}int64_t {raw_var} = ({n_c});\n\
+                         {pad}size_t {len_var} = {raw_var} > 0 ? (size_t){raw_var} : 0;\n\
+                         {pad}uint8_t *{lhs} = (uint8_t *)calloc({len_var} > 0 ? {len_var} : 1, 1);\n\
+                         {pad}if (!{lhs}) return 1;\n"
+                    ));
+                } else {
+                    if int_arrays.contains(lhs) || float_arrays.contains(lhs) || int_vars.contains(lhs) || float_vars.contains(lhs) {
+                        return None;
+                    }
+                    if !byte_arrays.contains(lhs) {
+                        let marker = "int main(void) {\n";
+                        if let Some(mpos) = c_out.find(marker) {
+                            let ins = format!("  uint8_t *{lhs} = NULL;\n  size_t {len_var} = 0;\n");
+                            c_out.insert_str(mpos + marker.len(), &ins);
+                            byte_arrays.insert(lhs.to_string());
+                            array_lens.insert(lhs.to_string(), len_var.clone());
+                            alloc_arrays.push(lhs.to_string());
+                        } else {
+                            return None;
+                        }
+                    }
+                    declared_scopes.last_mut().unwrap().insert(lhs.to_string());
+                    c_out.push_str(&format!(
+                        "{pad}{{ int64_t {raw_var} = ({n_c});\n\
+                         {pad}  size_t __axon_nl_{loop_counter} = {raw_var} > 0 ? (size_t){raw_var} : 0;\n\
+                         {pad}  free({lhs});\n\
+                         {pad}  {lhs} = (uint8_t *)calloc(__axon_nl_{loop_counter} > 0 ? __axon_nl_{loop_counter} : 1, 1);\n\
+                         {pad}  if (!{lhs}) return 1;\n\
+                         {pad}  {len_var} = __axon_nl_{loop_counter}; }}\n"
+                    ));
+                }
                 continue;
             }
             // `arr = bytearray([1]) * (N)`
@@ -3299,6 +3354,30 @@ pub fn try_lower_python_numeric_array_main_to_c(dynamic_python_src: &str) -> Opt
                     }
                 }
             }
+            // Same-kind array pointer move-reassignment (e.g. `state = nstate`, `keys = nkeys`)
+            if is_valid_py_ident(lhs)
+                && is_valid_py_ident(rhs)
+                && lhs != rhs
+                && array_lens.contains_key(lhs)
+                && array_lens.contains_key(rhs)
+                && !growable_int_arrays.contains(lhs)
+                && !growable_int_arrays.contains(rhs)
+                && alloc_arrays.iter().any(|a| a == lhs)
+                && alloc_arrays.iter().any(|a| a == rhs)
+            {
+                let same_kind = (byte_arrays.contains(lhs) && byte_arrays.contains(rhs))
+                    || (int_arrays.contains(lhs) && int_arrays.contains(rhs))
+                    || (float_arrays.contains(lhs) && float_arrays.contains(rhs));
+                if !same_kind {
+                    return None;
+                }
+                let dst_len = array_lens[lhs].clone();
+                let src_len = array_lens[rhs].clone();
+                c_out.push_str(&format!(
+                    "{pad}free({lhs}); {lhs} = {rhs}; {dst_len} = {src_len}; {rhs} = NULL; {src_len} = 0;\n"
+                ));
+                continue;
+            }
             let rhs_c = rewrite_py_expr_to_c(rhs, &float_vars, &float_arrays)?;
             if is_valid_py_ident(lhs) {
                 if !is_declared(&declared_scopes, lhs) {
@@ -3440,7 +3519,7 @@ pub fn try_lower_python_numeric_array_main_to_c(dynamic_python_src: &str) -> Opt
         ));
     } else {
         let pvars = split_top_level_commas(print_inner);
-        if pvars.is_empty() || pvars.len() > 3 {
+        if pvars.is_empty() || pvars.len() > 8 {
             return None;
         }
         let mut pexprs: Vec<String> = Vec::new();
@@ -4370,7 +4449,7 @@ fn expand_ts_main_lines(lines: &[String]) -> Vec<String> {
                 }
             }
         }
-        // Single-line `while (<cond>) { s1; s2; }`
+        // Single-line `while (<cond>) { s1; s2; }` or `while (<cond>) <stmt>;`
         if t.starts_with("while (") && !t.ends_with(") {") {
             if let Some(rp) = find_matching_rparen(t, 7) {
                 let head = &t[..rp];
@@ -4385,6 +4464,13 @@ fn expand_ts_main_lines(lines: &[String]) -> Vec<String> {
                         out.push("}".to_string());
                         continue;
                     }
+                } else if !after.is_empty() && !after.contains('{') && !after.contains('}') {
+                    out.push(format!("{head}) {{"));
+                    for seg in split_top_level_semi(after) {
+                        expand_multi_decl(&seg, &mut out);
+                    }
+                    out.push("}".to_string());
+                    continue;
                 }
             }
         }
@@ -4443,6 +4529,52 @@ fn lower_ts_bool_helper(block: &str) -> Option<(String, String, String)> {
     let sig = format!("static inline int {fn_name}(int64_t {pn})");
     let proto = format!("{sig};\n");
     let def = format!("{sig} {{\n  return ({cc}) ? 1 : 0;\n}}\n\n");
+    Some((fn_name.to_string(), proto, def))
+}
+
+/// Lower a pure single-return integer scalar helper `function f(x: number): number { return <expr>; }`
+/// into a C `static inline int64_t f(int64_t x)`.
+fn lower_ts_num_helper(block: &str) -> Option<(String, String, String)> {
+    let open = block.find('{')?;
+    let close = block.rfind('}')?;
+    let header = block[..open].trim();
+    let rest = header.strip_prefix("function ")?;
+    let (fn_name, after_name) = rest.split_once('(')?;
+    let fn_name = fn_name.trim();
+    if !is_valid_py_ident(fn_name) || is_forbidden_c_ident(fn_name) || fn_name == "main" {
+        return None;
+    }
+    let (params_str, ret_part) = after_name.rsplit_once(')')?;
+    if ret_part.trim() != ": number" {
+        return None;
+    }
+    let raw_params: Vec<String> = split_top_level_commas(params_str)
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if raw_params.len() != 1 {
+        return None;
+    }
+    let (pn, pt) = raw_params[0].split_once(':')?;
+    let pn = pn.trim();
+    if !is_valid_py_ident(pn) || is_forbidden_c_ident(pn) || pt.trim() != "number" {
+        return None;
+    }
+    let body = block[open + 1..close].trim();
+    let ret_e = body.strip_prefix("return ")?.strip_suffix(';').unwrap_or(body.strip_prefix("return ")?).trim();
+    if ret_e.contains(';') || ret_e.contains('{') || ret_e.contains('}') || ret_e.contains('/') {
+        return None;
+    }
+    let empty_map: BTreeMap<String, String> = BTreeMap::new();
+    let empty_set: BTreeSet<String> = BTreeSet::new();
+    if expr_looks_float(ret_e, &empty_set, &empty_set) {
+        return None;
+    }
+    let cc = ts_clean_num_expr(ret_e, &empty_map, &empty_set, &empty_set, &empty_set)?;
+    let sig = format!("static inline int64_t {fn_name}(int64_t {pn})");
+    let proto = format!("{sig};\n");
+    let def = format!("{sig} {{\n  return (int64_t)({cc});\n}}\n\n");
     Some((fn_name.to_string(), proto, def))
 }
 
@@ -4677,9 +4809,13 @@ fn ts_program_f64_arrays_purely_int(
                 if i < n && (bytes[i] == b'e' || bytes[i] == b'E') {
                     return false;
                 }
+                // Non-decimal integer prefixes (0x/0X/0b/0B/0o/0O) are rejected conservatively
+                if bytes[start] == b'0' && i < n && matches!(bytes[i], b'x' | b'X' | b'b' | b'B' | b'o' | b'O') {
+                    return false;
+                }
                 let lit_str = cleaned[start..i].replace('_', "");
                 match lit_str.parse::<i64>() {
-                    Ok(v) if v <= 2_147_483_647 => {}
+                    Ok(v) if v <= 4_294_967_295 => {}
                     _ => return false,
                 }
                 continue;
@@ -4699,7 +4835,7 @@ fn ts_program_f64_arrays_purely_int(
                 while j < n && (bytes[j].is_ascii_digit() || bytes[j] == b'_') {
                     j += 1;
                 }
-                if j < n && bytes[j] == b'.' {
+                if j < n && (bytes[j] == b'.' || (bytes[s] == b'0' && matches!(bytes[j], b'x' | b'X' | b'b' | b'B' | b'o' | b'O'))) {
                     return false;
                 }
                 let div_s = cleaned[s..j].replace('_', "");
@@ -5099,7 +5235,7 @@ pub fn try_lower_ts_numeric_compute_to_c(dynamic_ts_src: &str) -> Option<String>
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty())
                 .collect();
-            if ret_part.trim() == ": boolean" && rp.len() == 1 {
+            if (ret_part.trim() == ": boolean" || ret_part.trim() == ": number") && rp.len() == 1 {
                 continue;
             }
             if rp.len() < 2 { return None; }
@@ -5152,11 +5288,28 @@ pub fn try_lower_ts_numeric_compute_to_c(dynamic_ts_src: &str) -> Option<String>
         if let Some(decl) = stmt.strip_prefix("const ") {
             if let Some(eq) = find_top_level_assign(decl) {
                 let lhs = decl[..eq].split(':').next().unwrap_or("").trim();
-                let rhs = decl[eq + 1..].trim().replace('_', "");
+                let raw_rhs = decl[eq + 1..].trim();
+                let rhs = raw_rhs.replace('_', "");
                 if is_valid_py_ident(lhs) && !is_forbidden_c_ident(lhs) {
-                    if let Ok(v) = rhs.parse::<i64>() {
+                    let parsed_v = rhs.parse::<i64>().ok().or_else(|| {
+                        raw_rhs
+                            .split_once(" - ")
+                            .and_then(|(a, b)| {
+                                let av = file_const_vals.get(a.trim()).copied()?;
+                                let bv = b.trim().replace('_', "").parse::<i64>().ok()?;
+                                av.checked_sub(bv)
+                            })
+                            .or_else(|| {
+                                raw_rhs.split_once(" + ").and_then(|(a, b)| {
+                                    let av = file_const_vals.get(a.trim()).copied()?;
+                                    let bv = b.trim().replace('_', "").parse::<i64>().ok()?;
+                                    av.checked_add(bv)
+                                })
+                            })
+                    });
+                    if let Some(v) = parsed_v {
                         if v != i64::MIN {
-                            file_consts_c.push_str(&format!("static const int64_t {lhs} = {rhs}LL;\n"));
+                            file_consts_c.push_str(&format!("static const int64_t {lhs} = {v}LL;\n"));
                             file_const_names.push(lhs.to_string());
                             file_const_vals.insert(lhs.to_string(), v);
                             hoisted = true;
@@ -5181,6 +5334,9 @@ pub fn try_lower_ts_numeric_compute_to_c(dynamic_ts_src: &str) -> Option<String>
         if let Some((_, hp, hc)) = lower_ts_bool_helper(block) {
             helper_protos.push_str(&hp);
             helpers_c.push_str(&hc);
+        } else if let Some((_, hp, hc)) = lower_ts_num_helper(block) {
+            helper_protos.push_str(&hp);
+            helpers_c.push_str(&hc);
         } else if let Some((hname, hp, hc, has_unchecked)) =
             lower_ts_f64_array_helper(block, &helper_arities, &unchecked_helpers, promote_f64_to_int)
         {
@@ -5201,6 +5357,63 @@ pub fn try_lower_ts_numeric_compute_to_c(dynamic_ts_src: &str) -> Option<String>
     let mut all_stmts: Vec<String> = Vec::new();
     all_stmts.extend(remaining_top_consts);
     all_stmts.extend(expand_ts_main_lines(&main_body_lines));
+    // Substitute hoisted immutable pow2-mask constants after single `&` (e.g. `& MASK` -> `& 131071`)
+    // so `ts_clean_num_expr_with_ints`'s strict pow2-mask validator proves 32-bit exactness cleanly.
+    let pow2_mask_consts: Vec<(String, i64)> = file_const_vals
+        .iter()
+        .filter(|(k, &v)| {
+            v > 0
+                && v <= 0x7FFF_FFFF
+                && (v & (v + 1)) == 0
+                && !all_stmts.iter().any(|s| {
+                    let st = s.trim();
+                    st.starts_with(&format!("let {k} "))
+                        || st.starts_with(&format!("let {k}:"))
+                        || st.starts_with(&format!("const {k} "))
+                        || st.starts_with(&format!("const {k}:"))
+                })
+        })
+        .map(|(k, &v)| (k.clone(), v))
+        .collect();
+    if !pow2_mask_consts.is_empty() {
+        for stmt in &mut all_stmts {
+            if !stmt.contains('&') {
+                continue;
+            }
+            for (k, v) in &pow2_mask_consts {
+                let mut rebuilt = String::with_capacity(stmt.len());
+                let bytes = stmt.as_bytes();
+                let mut i = 0usize;
+                while i < bytes.len() {
+                    if bytes[i] == b'&'
+                        && (i == 0 || bytes[i - 1] != b'&')
+                        && (i + 1 >= bytes.len() || bytes[i + 1] != b'&')
+                    {
+                        let mut j = i + 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        if stmt[j..].starts_with(k.as_str()) {
+                            let end = j + k.len();
+                            let boundary_ok = end == bytes.len()
+                                || !(bytes[end].is_ascii_alphanumeric()
+                                    || bytes[end] == b'_'
+                                    || bytes[end] == b'.'
+                                    || bytes[end] == b'(');
+                            if boundary_ok {
+                                rebuilt.push_str(&format!("& {v}"));
+                                i = end;
+                                continue;
+                            }
+                        }
+                    }
+                    rebuilt.push(bytes[i] as char);
+                    i += 1;
+                }
+                *stmt = rebuilt;
+            }
+        }
+    }
     let last_line = all_stmts.pop()?;
     let log_inner = strip_balanced_call(last_line.strip_suffix(';').unwrap_or(&last_line), "console.log(")?;
 
@@ -5620,10 +5833,10 @@ pub fn try_lower_ts_numeric_compute_to_c(dynamic_ts_src: &str) -> Option<String>
                     continue;
                 }
             }
-            // `new Uint8Array(N)` (zero-filled)
+            // `new Uint8Array(N)` (zero-filled; supports top-level and inner-scope hoisted rehash buffers)
             if let Some(n_s) = rhs.strip_prefix("new Uint8Array(").and_then(|s| s.strip_suffix(')')) {
                 if !n_s.contains(").fill(") {
-                    if brace_depth != 0 || all_declared.contains(lhs) { return None; }
+                    if all_declared.contains(lhs) { return None; }
                     let n_c = ts_clean_num_expr_with_ints_and_fvars(n_s, &arr_lens, &float_arrays, &int_arrays, &int32_arrays, &byte_arrays, None, Some(&float_vars))?;
                     let len_var = format!("__axon_len_{lhs}");
                     let raw_var = format!("__axon_raw_{counter}");
@@ -5632,12 +5845,27 @@ pub fn try_lower_ts_numeric_compute_to_c(dynamic_ts_src: &str) -> Option<String>
                     byte_arrays.insert(lhs.to_string());
                     arr_lens.insert(lhs.to_string(), len_var.clone());
                     alloc_arrays.push(lhs.to_string());
-                    c_out.push_str(&format!(
-                        "  int64_t {raw_var} = (int64_t)({n_c});\n\
-                         \x20\x20size_t {len_var} = {raw_var} > 0 ? (size_t){raw_var} : 0;\n\
-                         \x20\x20uint8_t *{lhs} = (uint8_t *)calloc({len_var} > 0 ? {len_var} : 1, 1);\n\
-                         \x20\x20if (!{lhs}) return 1;\n"
-                    ));
+                    if brace_depth == 0 {
+                        c_out.push_str(&format!(
+                            "  int64_t {raw_var} = (int64_t)({n_c});\n\
+                             \x20\x20size_t {len_var} = {raw_var} > 0 ? (size_t){raw_var} : 0;\n\
+                             \x20\x20uint8_t *{lhs} = (uint8_t *)calloc({len_var} > 0 ? {len_var} : 1, 1);\n\
+                             \x20\x20if (!{lhs}) return 1;\n"
+                        ));
+                    } else {
+                        let marker = "int main(void) {\n";
+                        let mpos = c_out.find(marker)?;
+                        let ins = format!("  uint8_t *{lhs} = NULL;\n  size_t {len_var} = 0;\n");
+                        c_out.insert_str(mpos + marker.len(), &ins);
+                        c_out.push_str(&format!(
+                            "  {{ int64_t {raw_var} = (int64_t)({n_c});\n\
+                             \x20\x20\x20\x20size_t __axon_nl_{counter} = {raw_var} > 0 ? (size_t){raw_var} : 0;\n\
+                             \x20\x20\x20\x20free({lhs});\n\
+                             \x20\x20\x20\x20{lhs} = (uint8_t *)calloc(__axon_nl_{counter} > 0 ? __axon_nl_{counter} : 1, 1);\n\
+                             \x20\x20\x20\x20if (!{lhs}) return 1;\n\
+                             \x20\x20\x20\x20{len_var} = __axon_nl_{counter}; }}\n"
+                        ));
+                    }
                     continue;
                 }
             }
@@ -5684,9 +5912,9 @@ pub fn try_lower_ts_numeric_compute_to_c(dynamic_ts_src: &str) -> Option<String>
                     continue;
                 }
             }
-            // `new Float64Array(N)` (promoted to exact `int64_t *` when provably integer-only)
+            // `new Float64Array(N)` (promoted to exact `int64_t *` when provably integer-only; supports inner-scope hoisted buffers)
             if let Some(n_s) = rhs.strip_prefix("new Float64Array(").and_then(|s| s.strip_suffix(')')) {
-                if brace_depth != 0 || all_declared.contains(lhs) { return None; }
+                if all_declared.contains(lhs) { return None; }
                 let n_c = ts_clean_num_expr_with_ints_and_fvars(n_s, &arr_lens, &float_arrays, &int_arrays, &int32_arrays, &byte_arrays, None, Some(&float_vars))?;
                 let len_var = format!("__axon_len_{lhs}");
                 let raw_var = format!("__axon_raw_{counter}");
@@ -5694,21 +5922,32 @@ pub fn try_lower_ts_numeric_compute_to_c(dynamic_ts_src: &str) -> Option<String>
                 all_declared.insert(lhs.to_string());
                 arr_lens.insert(lhs.to_string(), len_var.clone());
                 alloc_arrays.push(lhs.to_string());
-                if promote_f64_to_int {
+                let c_ty = if promote_f64_to_int {
                     int_arrays.insert(lhs.to_string());
+                    "int64_t"
+                } else {
+                    float_arrays.insert(lhs.to_string());
+                    "double"
+                };
+                if brace_depth == 0 {
                     c_out.push_str(&format!(
                         "  int64_t {raw_var} = (int64_t)({n_c});\n\
                          \x20\x20size_t {len_var} = {raw_var} > 0 ? (size_t){raw_var} : 0;\n\
-                         \x20\x20int64_t *{lhs} = (int64_t *)calloc({len_var} > 0 ? {len_var} : 1, sizeof(int64_t));\n\
+                         \x20\x20{c_ty} *{lhs} = ({c_ty} *)calloc({len_var} > 0 ? {len_var} : 1, sizeof({c_ty}));\n\
                          \x20\x20if (!{lhs}) return 1;\n"
                     ));
                 } else {
-                    float_arrays.insert(lhs.to_string());
+                    let marker = "int main(void) {\n";
+                    let mpos = c_out.find(marker)?;
+                    let ins = format!("  {c_ty} *{lhs} = NULL;\n  size_t {len_var} = 0;\n");
+                    c_out.insert_str(mpos + marker.len(), &ins);
                     c_out.push_str(&format!(
-                        "  int64_t {raw_var} = (int64_t)({n_c});\n\
-                         \x20\x20size_t {len_var} = {raw_var} > 0 ? (size_t){raw_var} : 0;\n\
-                         \x20\x20double *{lhs} = (double *)calloc({len_var} > 0 ? {len_var} : 1, sizeof(double));\n\
-                         \x20\x20if (!{lhs}) return 1;\n"
+                        "  {{ int64_t {raw_var} = (int64_t)({n_c});\n\
+                         \x20\x20\x20\x20size_t __axon_nl_{counter} = {raw_var} > 0 ? (size_t){raw_var} : 0;\n\
+                         \x20\x20\x20\x20free({lhs});\n\
+                         \x20\x20\x20\x20{lhs} = ({c_ty} *)calloc(__axon_nl_{counter} > 0 ? __axon_nl_{counter} : 1, sizeof({c_ty}));\n\
+                         \x20\x20\x20\x20if (!{lhs}) return 1;\n\
+                         \x20\x20\x20\x20{len_var} = __axon_nl_{counter}; }}\n"
                     ));
                 }
                 continue;
@@ -5848,10 +6087,32 @@ pub fn try_lower_ts_numeric_compute_to_c(dynamic_ts_src: &str) -> Option<String>
             }
         }
         if handled_aug { continue; }
-        // Plain assignment (`x = ...` or `arr[idx] = ...`)
+        // Plain assignment (`x = ...`, `arr_dst = arr_src`, or `arr[idx] = ...`)
         if let Some(eq) = find_top_level_assign(stmt) {
             let lhs = stmt[..eq].trim();
             let rhs = stmt[eq + 1..].trim();
+            if is_valid_py_ident(lhs)
+                && is_valid_py_ident(rhs)
+                && lhs != rhs
+                && arr_lens.contains_key(lhs)
+                && arr_lens.contains_key(rhs)
+                && alloc_arrays.iter().any(|a| a == lhs)
+                && alloc_arrays.iter().any(|a| a == rhs)
+            {
+                let same_kind = (byte_arrays.contains(lhs) && byte_arrays.contains(rhs))
+                    || (int_arrays.contains(lhs) && int_arrays.contains(rhs))
+                    || (int32_arrays.contains(lhs) && int32_arrays.contains(rhs))
+                    || (float_arrays.contains(lhs) && float_arrays.contains(rhs));
+                if !same_kind {
+                    return None;
+                }
+                let dst_len = arr_lens[lhs].clone();
+                let src_len = arr_lens[rhs].clone();
+                c_out.push_str(&format!(
+                    "  free({lhs}); {lhs} = {rhs}; {dst_len} = {src_len}; {rhs} = NULL; {src_len} = 0;\n"
+                ));
+                continue;
+            }
             let rc = ts_clean_num_expr_with_ints_and_fvars(rhs, &arr_lens, &float_arrays, &int_arrays, &int32_arrays, &byte_arrays, None, Some(&float_vars))?;
             if is_valid_py_ident(lhs) {
                 if arr_lens.contains_key(lhs) {
@@ -5946,7 +6207,7 @@ pub fn try_lower_ts_numeric_compute_to_c(dynamic_ts_src: &str) -> Option<String>
                 pos += 1;
             }
         }
-        if exprs.is_empty() || exprs.len() > 3 { return None; }
+        if exprs.is_empty() || exprs.len() > 8 { return None; }
         let mut pvals: Vec<String> = Vec::new();
         for (pi, expr) in exprs.iter().enumerate() {
             let ec = ts_clean_num_expr_with_ints_and_fvars(expr, &arr_lens, &float_arrays, &int_arrays, &int32_arrays, &byte_arrays, None, Some(&float_vars))?;
@@ -6811,5 +7072,111 @@ main();
         let c_vi = try_lower_ts_numeric_compute_to_c(ts_varint).expect("varint-codec TS should lower");
         assert!(c_vi.contains("for (;;) {"));
         assert!(c_vi.contains("break;"));
+
+        // 5. Non-decimal literal (0x) must NOT promote Float64Array -> int64_t*
+        let ts_hex = r#"
+const CAP = 4;
+function main(): void {
+  const q = new Float64Array(CAP);
+  let acc = 0;
+  for (let i = 0; i < CAP; i++) {
+    q[i] = (i + 0x10) % 1000003;
+    acc = (acc + q[i]) % 1000003;
+  }
+  console.log(acc);
+}
+main();
+"#;
+        let c_hex = try_lower_ts_numeric_compute_to_c(ts_hex).expect("hex TS should lower safely");
+        assert!(c_hex.contains("double *q = (double *)calloc("));
+
+        // 6. hashmap-churn (TS & Python): dependent const, 1-arg number helper, inner rehash arrays + pointer move, 6-arg print
+        let ts_hm = r#"
+const CAP = 16;
+const MASK = CAP - 1;
+const MOD = 1_000_000_007;
+function hashSlot(key: number): number {
+  return (key * 2654435761) % CAP;
+}
+function main(): void {
+  let state = new Uint8Array(CAP);
+  let keys = new Float64Array(CAP);
+  let vals = new Float64Array(CAP);
+  let size = 0, tombstones = 0, hits = 0, deletes = 0, rehashes = 0, lookupCs = 0;
+  for (let step = 0; step < 8; step++) {
+    let slot = hashSlot(step);
+    if (size + tombstones >= 4) {
+      const nstate = new Uint8Array(CAP);
+      const nkeys = new Float64Array(CAP);
+      const nvals = new Float64Array(CAP);
+      for (let i = 0; i < CAP; i++) {
+        if (state[i] === 1) {
+          let s = hashSlot(keys[i]);
+          while (nstate[s] === 1) s = (s + 1) & MASK;
+          nstate[s] = 1; nkeys[s] = keys[i]; nvals[s] = vals[i];
+        }
+      }
+      state = nstate; keys = nkeys; vals = nvals;
+      tombstones = 0; rehashes++;
+    }
+    state[slot] = 1; keys[slot] = step; vals[slot] = step + 1; size++;
+  }
+  console.log(`${size} ${hits} ${deletes} ${rehashes} ${lookupCs} ${tombstones}`);
+}
+main();
+"#;
+        let c_ts_hm = try_lower_ts_numeric_compute_to_c(ts_hm).expect("hashmap-churn TS should lower");
+        assert!(c_ts_hm.contains("static const int64_t MASK = 15LL;"));
+        assert!(c_ts_hm.contains("static inline int64_t hashSlot(int64_t key)"));
+        assert!(c_ts_hm.contains("int64_t *keys = (int64_t *)calloc("));
+        assert!(c_ts_hm.contains("free(state); state = nstate;"));
+
+        let py_hm = r#"
+CAP = 16
+MASK = CAP - 1
+MOD = 1_000_000_007
+
+def main() -> None:
+    state = bytearray(CAP)
+    keys = [0] * CAP
+    vals = [0] * CAP
+    size = 0
+    tombstones = 0
+    hits = 0
+    deletes = 0
+    rehashes = 0
+    lookup_cs = 0
+    for step in range(8):
+        slot = (step * 2654435761) & MASK
+        if size + tombstones >= 4:
+            nstate = bytearray(CAP)
+            nkeys = [0] * CAP
+            nvals = [0] * CAP
+            for i in range(CAP):
+                if state[i] == 1:
+                    s = (keys[i] * 2654435761) & MASK
+                    while nstate[s] == 1:
+                        s = (s + 1) & MASK
+                    nstate[s] = 1
+                    nkeys[s] = keys[i]
+                    nvals[s] = vals[i]
+            state = nstate
+            keys = nkeys
+            vals = nvals
+            tombstones = 0
+            rehashes += 1
+        state[slot] = 1
+        keys[slot] = step
+        vals[slot] = step + 1
+        size += 1
+    print(size, hits, deletes, rehashes, lookup_cs, tombstones)
+
+if __name__ == "__main__":
+    main()
+"#;
+        let c_py_hm = try_lower_python_numeric_array_main_to_c(py_hm).expect("hashmap-churn Python should lower");
+        assert!(c_py_hm.contains("static const int64_t MASK = 15LL;"));
+        assert!(c_py_hm.contains("free(state); state = nstate;"));
+        assert!(c_py_hm.contains("free(keys); keys = nkeys;"));
     }
 }
