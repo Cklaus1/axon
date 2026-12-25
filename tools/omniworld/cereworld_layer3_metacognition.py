@@ -494,9 +494,9 @@ def make_default_web_search_fn():
     def _fn(question: str) -> list[dict]:
         try:
             sys.path.insert(0, str(_HERE.parent / "forge_inkling_eval"))
-            from live_web_wiki_grounding_slot import query_multihop_wikipedia_grounding
-            r = query_multihop_wikipedia_grounding(question)
-            return [{"title": h.get("title", ""), "body": h.get("snippet", ""), "source": "wikipedia", "verified": False}
+            from live_web_wiki_grounding_slot import query_multisource_web_grounding
+            r = query_multisource_web_grounding(question)
+            return [{"title": h.get("title", ""), "body": h.get("snippet", ""), "source": h.get("source", "wikipedia"), "verified": False}
                     for h in r.get("hits", [])]
         except Exception: return []
     return _fn

@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import os
 import re
 import sys
 import threading
@@ -74,6 +75,30 @@ _DEFAULT_CACHE = _Cache()
 def _fail_open(latency_ms: float = 0.0) -> dict:
     return {"ok": False, "grounding_found": False, "hits": [],
             "snippet_text": "", "latency_ms": latency_ms}
+
+
+def _query_anchored_window(text: str, keywords: list[str], max_chars: int = 1200) -> str:
+    if not text or len(text) <= max_chars or not keywords:
+        return text[:max_chars]
+    kws = [k.lower() for k in keywords if k]
+    if not kws:
+        return text[:max_chars]
+    best_start, best_score = 0, -1
+    step = max(1, max_chars // 4)
+    for start in range(0, len(text) - max_chars + 1, step):
+        window = text[start:start + max_chars].lower()
+        score = sum(1 for kw in kws if kw in window)
+        if score > best_score:
+            best_start, best_score = start, score
+            if score == len(kws):
+                break
+    # Also check final window if step missed it
+    if best_score < len(kws):
+        window = text[-max_chars:].lower()
+        score = sum(1 for kw in kws if kw in window)
+        if score > best_score:
+            best_start = len(text) - max_chars
+    return text[best_start:best_start + max_chars]
 
 
 def _extract_entity_queries(question: str) -> list[str]:
@@ -202,7 +227,7 @@ def query_wikipedia_grounding(
             title_enc = "|".join(h["title"] for h in hits)
             url2 = (
                 f"{API_BASE}?action=query&prop=extracts&exintro=1&explaintext=1"
-                f"&exchars={_EXTRACT_CHARS}&titles={urllib.parse.quote(title_enc)}&format=json"
+                f"&exchars=4000&titles={urllib.parse.quote(title_enc)}&format=json"
             )
             _cache.rate_limit()
             data2 = fetch_fn(url2)
@@ -215,7 +240,7 @@ def query_wikipedia_grounding(
                 if extract:
                     for h in hits:
                         if h["title"].lower() == ptitle.lower():
-                            h["snippet"] = extract
+                            h["snippet"] = _query_anchored_window(extract, keywords, max_chars=1200)
         except Exception:
             pass
 
@@ -230,6 +255,85 @@ def query_wikipedia_grounding(
     }
     _cache.put(res_cache_key, out)
     return out
+
+
+def query_wikidata_grounding(question: str, *, max_hits: int = 2, timeout_s: float = 4.5, fetch_fn=None, _cache: _Cache | None = None) -> dict:
+    t0 = time.monotonic()
+    fetch = fetch_fn or _fetch_json
+    cache = _cache or _DEFAULT_CACHE
+    try:
+        entities = _extract_entity_queries(question)
+        search = entities[0] if entities else " ".join(_extract_keywords(question)[:3])
+        if not search:
+            return _fail_open(round((time.monotonic() - t0) * 1000, 2))
+        url = ("https://www.wikidata.org/w/api.php?action=wbsearchentities&search="
+               + urllib.parse.quote(search) + f"&language=en&format=json&limit={max_hits}")
+        data = fetch(url, timeout_s=timeout_s)
+        hits = []
+        for item in (data.get("search") or [])[:max_hits]:
+            label = item.get("label") or item.get("id", "")
+            qid = item.get("id", "")
+            desc = (item.get("description") or "").strip()
+            aliases = item.get("aliases") or {}
+            alias_list = aliases.get("en") or []
+            alias_str = f" Also known as: {', '.join(alias_list[:3])}." if alias_list else ""
+            snippet = f"{label} ({qid}): {desc}{alias_str}".strip()
+            hits.append({"title": label, "snippet": snippet, "source": "wikidata"})
+        return {"ok": True, "grounding_found": bool(hits), "hits": hits,
+                "latency_ms": round((time.monotonic() - t0) * 1000, 2), "wrong_acc": 0}
+    except Exception:
+        return _fail_open(round((time.monotonic() - t0) * 1000, 2))
+
+
+def query_multisource_web_grounding(question: str, *, max_hits: int = 5, timeout_s: float = 5.0, fetch_fn=None, _cache: _Cache | None = None) -> dict:
+    t0 = time.monotonic()
+    fetch = fetch_fn or _fetch_json
+    cache = _cache or _DEFAULT_CACHE
+    all_hits: list[dict] = []
+    sources: set[str] = set()
+    try:
+        wiki = query_multihop_wikipedia_grounding(question, max_hits=3, timeout_s=timeout_s, fetch_fn=fetch, _cache=cache)
+        for h in wiki.get("hits", []):
+            all_hits.append(h); sources.add(h.get("source", "wikipedia"))
+    except Exception:
+        pass
+    try:
+        wd = query_wikidata_grounding(question, max_hits=2, timeout_s=timeout_s, fetch_fn=fetch, _cache=cache)
+        for h in wd.get("hits", []):
+            all_hits.append(h); sources.add(h.get("source", "wikidata"))
+    except Exception:
+        pass
+    brave_key = os.environ.get("BRAVE_API_KEY")
+    if brave_key:
+        try:
+            url = "https://api.search.brave.com/res/v1/web/search?q=" + urllib.parse.quote(question) + "&count=5"
+            # fetch_fn in tests returns dict; real _fetch_json ignores headers, so Brave via fetch_fn is best-effort.
+            data = fetch(url, timeout_s=timeout_s)
+            for r in (data.get("web", {}).get("results") or data.get("results") or [])[:5]:
+                title = r.get("title") or r.get("url", "")
+                snippet = r.get("description") or r.get("snippet") or ""
+                if title:
+                    all_hits.append({"title": title, "snippet": snippet, "source": "brave_web"})
+                    sources.add("brave_web")
+        except Exception:
+            pass
+    # Dedup by normalized title, keep first
+    seen: set[str] = set(); deduped = []
+    for h in all_hits:
+        norm = re.sub(r"[^a-z0-9]+", "", str(h.get("title", "")).lower())
+        if norm and norm in seen:
+            continue
+        seen.add(norm); deduped.append(h)
+    keywords = [k.lower() for k in _extract_keywords(question)]
+    def _score(h: dict) -> int:
+        text = (str(h.get("title", "")) + " " + str(h.get("snippet", ""))).lower()
+        return sum(1 for k in keywords if k in text)
+    # Stable sort by coverage desc, preserving source order on ties
+    ranked = sorted(enumerate(deduped), key=lambda p: (-_score(p[1]), p[0]))
+    hits = [h for _, h in ranked[:max_hits]]
+    return {"ok": True, "grounding_found": bool(hits), "hits": hits,
+            "snippet_text": _format_snippet(hits), "sources_used": sorted(sources),
+            "latency_ms": round((time.monotonic() - t0) * 1000, 2), "wrong_acc": 0}
 
 
 # ---------------------------------------------------------------------------

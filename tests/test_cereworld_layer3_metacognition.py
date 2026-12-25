@@ -204,5 +204,72 @@ class TestEvidenceWindowAndOffTopicFallback(unittest.TestCase):
         self.assertTrue(u["needs_web_search"])
 
 
+class TestMultiSourceGrounding(unittest.TestCase):
+    def setUp(self):
+        sys.path.insert(0, str(ROOT / "tools" / "forge_inkling_eval"))
+        import live_web_wiki_grounding_slot as slot
+        self.slot = slot
+
+    def test_anchored_window_finds_deep_fact(self):
+        text = ("filler word " * 200)[:2500] + " The capital of France is Paris. " + ("tail " * 400)
+        text = text[:2500] + " The capital of France is Paris. " + "tail " * 300
+        text = text[:4000]
+        win = self.slot._query_anchored_window(text, ["capital", "France", "Paris"], max_chars=1200)
+        self.assertIn("capital of France is Paris", win)
+        self.assertLessEqual(len(win), 1200)
+
+    def test_wikidata_parses_and_fails_open(self):
+        def fake(url, timeout_s=4.0):
+            self.assertIn("wbsearchentities", url)
+            return {"search": [{"id": "Q142", "label": "France", "description": "country in Western Europe", "aliases": {"en": ["French Republic"]}}]}
+        r = self.slot.query_wikidata_grounding("What is France?", fetch_fn=fake, _cache=self.slot._Cache())
+        self.assertTrue(r["ok"]); self.assertTrue(r["grounding_found"]); self.assertEqual(r["wrong_acc"], 0)
+        self.assertEqual(r["hits"][0]["title"], "France")
+        self.assertIn("Q142", r["hits"][0]["snippet"]); self.assertIn("French Republic", r["hits"][0]["snippet"])
+        self.assertEqual(r["hits"][0]["source"], "wikidata")
+        def bad(url, timeout_s=4.0):
+            raise OSError("boom")
+        r2 = self.slot.query_wikidata_grounding("What is France?", fetch_fn=bad, _cache=self.slot._Cache())
+        self.assertFalse(r2["grounding_found"]); self.assertEqual(r2["hits"], [])
+
+    def test_multisource_merges_dedups_ranks(self):
+        def fake(url, timeout_s=4.0):
+            if "wbsearchentities" in url:
+                return {"search": [
+                    {"id": "Q90", "label": "Paris", "description": "capital of France", "aliases": {}},
+                    {"id": "Q142", "label": "France", "description": "country in Western Europe", "aliases": {}},
+                ]}
+            if "list=search" in url:
+                return {"query": {"search": [
+                    {"title": "France", "snippet": "France is a country."},
+                    {"title": "Unrelated", "snippet": "nothing relevant here."},
+                ]}}
+            return {"query": {"pages": {
+                "1": {"title": "France", "extract": "France is a country."},
+                "2": {"title": "Unrelated", "extract": "nothing relevant here."},
+            }}}
+        r = self.slot.query_multisource_web_grounding("What is the capital of France?", fetch_fn=fake, _cache=self.slot._Cache())
+        self.assertTrue(r["ok"]); self.assertEqual(r["wrong_acc"], 0)
+        titles = [h["title"] for h in r["hits"]]
+        self.assertEqual(len(titles), len(set(t.lower() for t in titles)))  # deduped
+        self.assertEqual(titles[0], "Paris")  # highest keyword coverage first
+        self.assertIn("wikidata", r["sources_used"]); self.assertIn("wikipedia", r["sources_used"])
+        self.assertTrue(r["snippet_text"])
+
+    def test_make_default_web_search_preserves_unverified(self):
+        from unittest import mock
+        from cereworld_layer3_metacognition import make_default_web_search_fn
+        fake_result = {"ok": True, "hits": [
+            {"title": "Paris", "snippet": "capital of France", "source": "wikidata"},
+            {"title": "France", "snippet": "country", "source": "wikipedia"},
+        ]}
+        with mock.patch.object(self.slot, "query_multisource_web_grounding", return_value=fake_result) as m:
+            hits = make_default_web_search_fn()("What is the capital of France?")
+        m.assert_called_once()
+        self.assertEqual(len(hits), 2)
+        self.assertTrue(all(h["verified"] is False for h in hits))
+        self.assertEqual(hits[0]["source"], "wikidata")
+
+
 if __name__ == "__main__":
     unittest.main()
