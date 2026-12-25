@@ -1364,6 +1364,81 @@ class CandidateOperator(TokenMixerContract):
         return x + gate * self.o_proj(merged.transpose(1, 2).reshape(B, T, self.n_heads * self.hd))
 ''',
 
+    "streamrender_fast_causal_vae_codec": '''
+class CandidateOperator(TokenMixerContract):
+    """Fast-Causal-VAE streaming codec bottleneck with straight-through quantization."""
+    operator_kind = "token_mixer"
+    domain_mode = "codec"
+    is_causal = True
+    sigreg_weight = 0.02
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.d_lat = max(8, d_model // 4)
+        self.norm = nn.LayerNorm(d_model)
+        self.conv = nn.Conv1d(d_model, d_model, kernel_size=4, padding=3, groups=d_model)
+        self.enc = nn.Linear(d_model, self.d_lat)
+        self.dec = nn.Linear(self.d_lat, d_model)
+        self.gate_proj = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_lat * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        conv_out = self.conv(h.transpose(1, 2))[:, :, :T].transpose(1, 2)
+        z = torch.tanh(self.enc(conv_out)) * 2.0
+        q = (torch.round(z) - z).detach() + z
+        dec_out = self.dec(q)
+        gate = self.gate_proj(dec_out)
+        return x + 0.4 * self.out_proj(F.silu(gate) * dec_out)
+''',
+
+    "streamrender_h3_2step_consistency_diff": '''
+class CandidateOperator(TokenMixerContract):
+    """2-step streaming consistency diffusion refinement with AdaLN and bidirectional SDPA."""
+    operator_kind = "token_mixer"
+    domain_mode = "diffusion"
+    is_causal = False
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.norm = nn.LayerNorm(d_model)
+        self.adaln = nn.Linear(d_model, 3 * d_model, bias=True)
+        nn.init.zeros_(self.adaln.weight)
+        nn.init.zeros_(self.adaln.bias)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.gate1 = nn.Linear(d_model, d_model)
+        self.gate2 = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+
+    def kv_bytes_per_token(self) -> int:
+        return self.d_model * 2
+
+    def forward(self, x):
+        B, T, D = x.shape
+        h = self.norm(x)
+        ctx = h.mean(dim=1, keepdim=True)
+        shift, scale, gate = self.adaln(ctx).chunk(3, dim=-1)
+        h_mod = h * (1.0 + 0.5 * torch.tanh(scale)) + 0.5 * shift
+        q, k, v = self.qkv(h_mod).chunk(3, dim=-1)
+        H = self.n_heads
+        hd = D // H
+        attn_out = F.scaled_dot_product_attention(
+            q.view(B, T, H, hd).transpose(1, 2),
+            k.view(B, T, H, hd).transpose(1, 2),
+            v.view(B, T, H, hd).transpose(1, 2),
+            is_causal=False,
+        )
+        attn = attn_out.transpose(1, 2).contiguous().view(B, T, D)
+        step1 = F.silu(self.gate1(attn)) * attn
+        h2 = h_mod + 0.5 * step1
+        step2 = F.silu(self.gate2(h2)) * h2
+        return x + 0.4 * (0.5 + 0.5 * torch.tanh(gate)) * self.out_proj(0.5 * (step1 + step2))
+''',
+
 }
 
 # Merge the 14 generative domains' seeds into the RSI seed registry.

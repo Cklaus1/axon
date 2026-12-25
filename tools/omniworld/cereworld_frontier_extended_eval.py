@@ -465,6 +465,73 @@ def render_cerebuild_topdown_preview(ir: dict, out_png: str | Path) -> Dict[str,
     non_bg = max(0, (len(data) - 70) / max(1, len(data)))
     return {"ok": True, "png_path": str(out_png), "non_bg_ratio": round(min(1.0, non_bg), 4), "width": 256, "height": 256, "wrong_acc": 0}
 
+CEREBUILD_SEMANTIC_ID_PALETTE = {
+    0: "terrain_bg", 1: "wall", 2: "cornice", 3: "arch", 4: "window_emissive",
+    5: "roof_tile", 6: "curb", 7: "signage_text", 8: "mirror_water",
+    9: "clear_corridor", 10: "prop",
+}
+
+def render_cerebuild_semantic_conditioning_pass(ir: dict, out_dir: str | Path) -> Dict[str, Any]:
+    """Deterministic StreamRender-H3 semantic/depth conditioning pass (256x256 lossless PNGs)."""
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    bounds = ir.get("world_bounds_m") if isinstance(ir, dict) else None
+    x0, x1, z0, z1 = -100.0, 100.0, -100.0, 100.0
+    if isinstance(bounds, dict):
+        xs = bounds.get("x") or [x0, x1]; zs = bounds.get("z") or [z0, z1]
+        x0, x1 = float(xs[0]), float(xs[1]); z0, z1 = float(zs[0]), float(zs[1])
+    W = H = 256
+    def sx(x: float) -> int: return max(0, min(W - 1, int((x - x0) / max(1e-6, x1 - x0) * (W - 1))))
+    def sz(z: float) -> int: return max(0, min(H - 1, int((z - z0) / max(1e-6, z1 - z0) * (H - 1))))
+    from PIL import Image, ImageDraw
+    sem = Image.new("L", (W, H), 0)
+    dep = Image.new("L", (W, H), 16)
+    ds, dd = ImageDraw.Draw(sem), ImageDraw.Draw(dep)
+    for cor in (ir.get("constraints") or {}).get("clear_corridors") or []:
+        if (
+            isinstance(cor, dict)
+            and isinstance(cor.get("from"), list) and len(cor["from"]) >= 2
+            and isinstance(cor.get("to"), list) and len(cor["to"]) >= 2
+        ):
+            pts = [sx(cor["from"][0]), sz(cor["from"][1]), sx(cor["to"][0]), sz(cor["to"][1])]
+            ds.line(pts, fill=9, width=3); dd.line(pts, fill=48, width=3)
+    for st in ir.get("structures") or []:
+        if isinstance(st, dict) and isinstance(st.get("pos"), list) and len(st["pos"]) >= 2:
+            try: sid = max(1, min(8, int(st.get("semantic_id", 1))))
+            except Exception: sid = 1
+            c = (sx(st["pos"][0]), sz(st["pos"][1]))
+            hgt = st.get("height", st.get("h"))
+            if hgt is None:
+                dval = 160
+            else:
+                try: dval = max(64, min(255, int(round(160.0 * max(0.25, min(1.5, float(hgt) / 10.0))))))
+                except Exception: dval = 160
+            ds.rectangle([c[0]-3, c[1]-3, c[0]+3, c[1]+3], fill=sid)
+            dd.rectangle([c[0]-3, c[1]-3, c[0]+3, c[1]+3], fill=dval)
+    for p in ir.get("props") or []:
+        if isinstance(p, dict) and isinstance(p.get("pos"), list) and len(p["pos"]) >= 2:
+            c = (sx(p["pos"][0]), sz(p["pos"][1]))
+            ds.rectangle([c[0]-2, c[1]-2, c[0]+2, c[1]+2], fill=10)
+            dd.rectangle([c[0]-2, c[1]-2, c[0]+2, c[1]+2], fill=110)
+    sem_path = out_dir / "semantic_id.png"; dep_path = out_dir / "depth_elevation.png"
+    sem.save(sem_path, format="PNG"); dep.save(dep_path, format="PNG")
+    hist: Dict[str, int] = {}
+    for v in sem.getdata():
+        hist[str(v)] = hist.get(str(v), 0) + 1
+    result: Dict[str, Any] = {
+        "ok": True, "streamrender_h3_ready": True, "width": 256, "height": 256,
+        "semantic_id_png": str(sem_path), "depth_elevation_png": str(dep_path),
+        "manifest_path": str(out_dir / "conditioning_manifest.json"),
+        "semantic_histogram": hist,
+        "corridor_pixels": int(hist.get("9", 0)),
+        "structure_pixels": int(sum(hist.get(str(i), 0) for i in range(1, 9))),
+        "prop_pixels": int(hist.get("10", 0)),
+        "wrong_acc": 0,
+        "palette": {str(k): v for k, v in CEREBUILD_SEMANTIC_ID_PALETTE.items()},
+    }
+    (out_dir / "conditioning_manifest.json").write_text(json.dumps(result, indent=2, sort_keys=True), encoding="utf-8")
+    return result
+
 def make_visual_cerebuild_critique_fn(out_dir: str | Path | None = None):
     """Return a critique fn that renders the IR preview and scores bounds/corridor/coverage/normals."""
     def _critique(ir: dict) -> dict:
