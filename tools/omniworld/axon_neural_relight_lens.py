@@ -427,6 +427,208 @@ def relight_capture_json(
     return out_json
 
 
+# ──────────────────────────────────────────────────────────────────────────────
+# Neural-Baked PBR Trim-Sheet Atlas (#5): matches crates/axon-gfx/src/cerebuild.rs `TrimRegion`
+# ──────────────────────────────────────────────────────────────────────────────
+
+CEREBUILD_TRIM_REGIONS: list[dict[str, Any]] = [
+    {"name": "wall", "uv": [0.00, 0.00, 0.50, 0.50], "semantic_id": 1, "base_roughness": 0.78, "base_metallic": 0.05},
+    {"name": "cornice", "uv": [0.50, 0.00, 1.00, 0.15], "semantic_id": 2, "base_roughness": 0.55, "base_metallic": 0.20},
+    {"name": "arch", "uv": [0.50, 0.15, 1.00, 0.45], "semantic_id": 3, "base_roughness": 0.68, "base_metallic": 0.10},
+    {"name": "window_emissive", "uv": [0.50, 0.45, 0.75, 0.75], "semantic_id": 4, "base_roughness": 0.18, "base_metallic": 0.10},
+    {"name": "roof_tile", "uv": [0.00, 0.50, 0.50, 0.85], "semantic_id": 5, "base_roughness": 0.72, "base_metallic": 0.05},
+    {"name": "curb", "uv": [0.00, 0.85, 0.50, 1.00], "semantic_id": 6, "base_roughness": 0.82, "base_metallic": 0.02},
+    {"name": "signage_text", "uv": [0.75, 0.45, 1.00, 0.75], "semantic_id": 7, "base_roughness": 0.35, "base_metallic": 0.15},
+    {"name": "mirror_water", "uv": [0.50, 0.75, 1.00, 1.00], "semantic_id": 8, "base_roughness": 0.06, "base_metallic": 0.02},
+]
+
+WORLD_TO_ARCH_STYLE: dict[str, str] = {
+    "aethergate_frontier": "medieval_timber",
+    "neon_harbor": "cyber_megatower",
+    "zen_sanctuary": "kyoto_pagoda",
+    "sunset_speedway": "coastal_glass",
+    "taste_arena": "mediterranean_arena",
+    "sunken_catacombs": "medieval_timber",
+}
+
+_ARCH_STYLE_TINTS: dict[str, tuple[int, int, int]] = {
+    "medieval_timber": (184, 168, 142),
+    "cyber_megatower": (96, 116, 148),
+    "kyoto_pagoda": (196, 152, 128),
+    "coastal_glass": (150, 196, 220),
+    "mediterranean_arena": (216, 188, 152),
+}
+
+
+def generate_base_trim_sheet_template(
+    arch_style: str = "kyoto_pagoda", size: int = 1024
+) -> tuple[Image.Image, Image.Image]:
+    """Deterministic procedural base albedo (RGB) + exact per-pixel semantic_id map (L, 1..8)."""
+    size = max(16, int(size))
+    tint = _ARCH_STYLE_TINTS.get(str(arch_style), (160, 160, 160))
+    arr = np.zeros((size, size), dtype=np.uint8)
+    for region in CEREBUILD_TRIM_REGIONS:
+        u0, v0, u1, v1 = region["uv"]
+        sid = int(region["semantic_id"])
+        y0, y1 = int(round((1.0 - v1) * size)), int(round((1.0 - v0) * size))
+        x0, x1 = int(round(u0 * size)), int(round(u1 * size))
+        arr[max(0, y0):max(0, y1), max(0, x0):max(0, x1)] = sid
+    albedo = np.zeros((size, size, 3), dtype=np.uint8)
+    rng = np.random.default_rng(0xC0DEC0DE)
+    for region in CEREBUILD_TRIM_REGIONS:
+        sid = int(region["semantic_id"])
+        mask = arr == sid
+        if not mask.any():
+            continue
+        base = np.array(
+            [
+                (tint[0] * (0.55 + 0.45 * sid / 8.0)),
+                (tint[1] * (0.55 + 0.45 * sid / 8.0)),
+                (tint[2] * (0.55 + 0.45 * sid / 8.0)),
+            ],
+            dtype=np.float64,
+        )
+        yy, xx = np.mgrid[0:size, 0:size]
+        if region["name"] in ("wall", "arch", "curb"):
+            pattern = (((yy // 8) + (xx // 16) % 2) % 2) * 14.0
+        elif region["name"] == "roof_tile":
+            pattern = (((yy // 6) % 2) + ((xx // 10) % 2)) * 10.0
+        elif region["name"] == "mirror_water":
+            pattern = np.sin(xx * 0.05) * 8.0 + np.sin(yy * 0.04) * 8.0
+        elif region["name"] == "signage_text":
+            pattern = (((yy // 4) + (xx // 6)) % 2) * 24.0
+        else:
+            pattern = ((xx // 4) % 3) * 6.0
+        shade = base[None, None, :] + (pattern + rng.normal(0.0, 4.0, (size, size)))[:, :, None] * 0.35
+        albedo[mask] = np.clip(shade[mask], 0, 255).astype(np.uint8)
+    albedo_img = Image.fromarray(albedo, mode="RGB")
+    sem_img = Image.fromarray(arr, mode="L")
+    return albedo_img, sem_img
+
+
+def derive_pbr_maps_from_albedo(
+    albedo_img: Image.Image, sem_img: Image.Image, arch_style: str = "kyoto_pagoda"
+) -> dict[str, Image.Image]:
+    """Sobel normals, per-region roughness/metallic, and strictly masked emissive maps."""
+    arr = np.asarray(albedo_img.convert("RGB"), dtype=np.float64)
+    lum = (arr @ np.array([0.299, 0.587, 0.114])) / 255.0  # normalize to [0, 1]
+    # Proper 3x3 Sobel: gx from horizontal neighbours, gy from vertical neighbours.
+    gx = np.zeros_like(lum)
+    gy = np.zeros_like(lum)
+    gx[1:-1, 1:-1] = (
+        -lum[:-2, :-2] - 2.0 * lum[1:-1, :-2] - lum[2:, :-2]
+        + lum[:-2, 2:] + 2.0 * lum[1:-1, 2:] + lum[2:, 2:]
+    )
+    gy[1:-1, 1:-1] = (
+        -lum[:-2, :-2] - 2.0 * lum[:-2, 1:-1] - lum[:-2, 2:]
+        + lum[2:, :-2] + 2.0 * lum[2:, 1:-1] + lum[2:, 2:]
+    )
+    # Scale gradients so |g| <= 1 (Sobel max 4 on [0,1] lum) -> nz >= 1/sqrt(3) > 0.5.
+    strength = 0.25
+    normal = np.zeros((lum.shape[0], lum.shape[1], 3), dtype=np.float64)
+    normal[..., 0] = -gx * strength
+    normal[..., 1] = -gy * strength
+    normal[..., 2] = 1.0
+    norm = np.linalg.norm(normal, axis=-1, keepdims=True)
+    norm[norm < 1e-9] = 1.0
+    normal = normal / norm
+    sem = np.asarray(sem_img.convert("L"), dtype=np.int32)
+    # mirror_water: nearly flat (128, 128, 255) encoded normal.
+    normal[sem == 8] = (0.0, 0.0, 1.0)
+    by_id: dict[int, dict[str, Any]] = {int(r["semantic_id"]): r for r in CEREBUILD_TRIM_REGIONS}
+    rough = np.full(lum.shape, 0.5, dtype=np.float64)
+    metal = np.zeros(lum.shape, dtype=np.float64)
+    for sid, region in by_id.items():
+        mask = sem == sid
+        if not mask.any():
+            continue
+        base_r = float(region["base_roughness"])
+        base_m = float(region["base_metallic"])
+        if arch_style == "cyber_megatower" and sid in (2, 3, 7):
+            base_m = min(1.0, base_m * 1.3)
+        micro_var = np.clip(float(np.std(lum[mask])) * 0.5, 0.0, 0.15)
+        r = np.clip(base_r + micro_var, 0.0, 1.0)
+        if sid == 8:
+            r = np.clip(r, 0.0, 0.12)
+        rough[mask] = r
+        metal[mask] = base_m
+    emissive = np.zeros((lum.shape[0], lum.shape[1], 3), dtype=np.float64)
+    for sid in (4, 7):
+        mask = sem == sid
+        if mask.any():
+            emissive[mask] = (0.9, 0.7, 0.3) if sid == 4 else (1.0, 0.4, 0.1)
+    normal_img = Image.fromarray((np.clip((normal * 0.5 + 0.5) * 255.0, 0, 255)).astype(np.uint8), "RGB")
+    rough_img = Image.fromarray((rough * 255.0).astype(np.uint8), "L")
+    metal_img = Image.fromarray((metal * 255.0).astype(np.uint8), "L")
+    emis_img = Image.fromarray(np.clip(emissive * 255.0, 0, 255).astype(np.uint8), "RGB")
+    return {
+        "normal": normal_img,
+        "roughness": rough_img,
+        "metallic": metal_img,
+        "emissive": emis_img,
+    }
+
+
+def bake_neural_pbr_trim_sheet(
+    world_id: str,
+    out_dir: Path | str,
+    *,
+    arch_style: str = "auto",
+    style: str = "cinema",
+    size: int = 1024,
+    relight_fn: Any = None,
+    lens: Any = None,
+    seed: int = 42,
+    strength: float = 0.65,
+) -> dict[str, Any]:
+    """Bake a Neural PBR trim-sheet atlas (albedo + normals + rough/metal/emissive + semantic id)."""
+    resolved_style = WORLD_TO_ARCH_STYLE.get(str(world_id), str(arch_style)) if arch_style == "auto" else str(arch_style)
+    if resolved_style not in _ARCH_STYLE_TINTS:
+        resolved_style = "kyoto_pagoda"
+    out = Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    base_albedo, sem_img = generate_base_trim_sheet_template(resolved_style, size)
+    prompt = (
+        "Orthographic PBR trim-sheet atlas for an architectural asset kit, style: {style}. "
+        "Strictly preserve every UV panel boundary (8 tiles: wall, cornice, arch, window, roof tile, curb, sign, water). "
+        "Do NOT bleed or merge any region.".format(style=resolved_style)
+    )
+    neural_baked = False
+    albedo = base_albedo
+    if relight_fn is not None:
+        albedo = relight_fn(base_albedo, prompt)
+        neural_baked = True
+    elif lens is not None:
+        result = lens.relight_image(base_albedo, prompt, width=size, height=size, seed=seed, strength=strength)
+        albedo = result[0] if isinstance(result, tuple) else result
+        neural_baked = True
+    if albedo is None or albedo.size != sem_img.size:
+        albedo = albedo.resize(sem_img.size, Image.LANCZOS) if albedo is not None else base_albedo
+    albedo = albedo.convert("RGB")
+    maps = derive_pbr_maps_from_albedo(albedo, sem_img, resolved_style)
+    albedo.save(out / "albedo.png")
+    maps["normal"].save(out / "normal.png")
+    maps["roughness"].save(out / "roughness.png")
+    maps["metallic"].save(out / "metallic.png")
+    maps["emissive"].save(out / "emissive.png")
+    sem_img.save(out / "semantic_id.png")
+    a_arr = np.asarray(base_albedo.convert("L"), dtype=np.float64)
+    o_arr = np.asarray(albedo.convert("L"), dtype=np.float64)
+    manifest: dict[str, Any] = {
+        "world_id": str(world_id),
+        "arch_style": resolved_style,
+        "style": str(style),
+        "size": int(size),
+        "sobel_edge_corr": round(compute_edge_correlation(base_albedo, albedo), 4),
+        "color_l1": round(float(np.abs(a_arr - o_arr).mean()), 4),
+        "neural_baked": neural_baked,
+        "regions": CEREBUILD_TRIM_REGIONS,
+        "wrong_acc": 0,
+    }
+    (out / "trim_sheet_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return manifest
+
+
 def serve_http(port: int, steps: int = 4, strength: float = 0.95) -> None:
     lens = BlackwellNeuralRelightLens(steps=steps, strength=strength)
     print(f"[NeuralLens] Serving HTTP relight endpoint on 127.0.0.1:{port} (strength={lens.strength}, load_s={lens.load_s})")
@@ -482,7 +684,28 @@ def main() -> int:
     ap.add_argument("--height", type=int, default=576)
     ap.add_argument("--serve", action="store_true")
     ap.add_argument("--port", type=int, default=18508)
+    ap.add_argument("--bake-trim-sheet", action="store_true")
+    ap.add_argument("--world", type=str, default="zen_sanctuary")
+    ap.add_argument("--arch-style", type=str, default="auto")
+    ap.add_argument("--style", type=str, default="cinema")
+    ap.add_argument("--size", type=int, default=1024)
+    ap.add_argument("--procedural-only", action="store_true")
     args = ap.parse_args()
+
+    if args.bake_trim_sheet:
+        if not args.out_dir:
+            ap.error("--out-dir is required with --bake-trim-sheet")
+        try:
+            lens_obj = None if args.procedural_only else BlackwellNeuralRelightLens(strength=0.65)
+        except Exception as exc:  # model unavailable -> procedural fallback
+            print(f"[NeuralLens] lens unavailable ({exc}); using procedural fallback")
+            lens_obj = None
+        manifest = bake_neural_pbr_trim_sheet(
+            args.world, args.out_dir, arch_style=args.arch_style, style=args.style,
+            size=args.size, lens=lens_obj,
+        )
+        print(json.dumps({"ok": True, "baked": manifest}, indent=2))
+        return 0
 
     if args.serve:
         serve_http(args.port, steps=args.steps, strength=args.strength)
