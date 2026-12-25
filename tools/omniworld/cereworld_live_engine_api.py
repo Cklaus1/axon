@@ -702,6 +702,238 @@ class _AxonGfxDaemon:
 
 _AXON_DAEMON = _AxonGfxDaemon()
 
+# ============================================================
+# New #3: Live Multiplayer Presence & Genre Gameplay Challenge Loops
+# ============================================================
+
+_MP_ROOMS_LOCK = threading.Lock()
+_MP_ROOMS: dict[str, dict[str, Any]] = {}
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        v = float(val) if val not in (None, "") else default
+        return v if math.isfinite(v) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def handle_multiplayer_sync(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Thread-safe multiplayer room presence sync with spatial voice proximity."""
+    world_id = _safe_id(body.get("world_id"), "aethergate_frontier")
+    player_id = _safe_id(body.get("player_id"), "player_1")
+    display_name = str(body.get("display_name") or player_id)[:32]
+    raw_pos = body.get("pos") if isinstance(body.get("pos"), (list, tuple)) and len(body["pos"]) == 3 else [0.0, 0.0, 0.0]
+    pos = [_safe_float(raw_pos[0], 0.0), _safe_float(raw_pos[1], 0.0), _safe_float(raw_pos[2], 0.0)]
+    yaw = _safe_float(body.get("yaw"), 0.0)
+    anim_state = _safe_id(body.get("anim_state"), "idle") or "idle"
+    voice_active = bool(body.get("voice_active"))
+    emote = _safe_id(body.get("emote"), "") or None
+    now = time.time()
+    with _MP_ROOMS_LOCK:
+        room = _MP_ROOMS.setdefault(world_id, {})
+        stale = [pid for pid, st in room.items() if now - float(st.get("last_seen", 0)) > 30.0]
+        for pid in stale:
+            if pid != player_id:
+                room.pop(pid, None)
+        room[player_id] = {
+            "world_id": world_id,
+            "player_id": player_id,
+            "display_name": display_name,
+            "pos": pos,
+            "yaw": round(yaw, 4),
+            "anim_state": anim_state,
+            "voice_active": voice_active,
+            "emote": emote,
+            "last_seen": now,
+        }
+        peers: list[dict[str, Any]] = []
+        for pid, st in room.items():
+            if pid == player_id:
+                continue
+            dx, dy, dz = [st["pos"][i] - pos[i] for i in range(3)]
+            dist = math.sqrt(dx * dx + dy * dy + dz * dz)
+            in_range = dist <= 24.0
+            gain = round(max(0.0, 1.0 - dist / 24.0), 3)
+            peers.append({
+                "player_id": pid,
+                "display_name": st["display_name"],
+                "pos": st["pos"],
+                "yaw": st["yaw"],
+                "anim_state": st["anim_state"],
+                "voice_active": st["voice_active"],
+                "emote": st.get("emote"),
+                "last_seen": st["last_seen"],
+                "dist_m": round(dist, 3),
+                "in_voice_range": in_range,
+                "voice_gain": gain,
+            })
+        peers.sort(key=lambda p: p["dist_m"])
+    return 200, {"schema": SCHEMA, "ok": True, "world_id": world_id, "player_id": player_id,
+                 "peer_count": len(peers), "peers": peers}
+
+
+_GAMEPLAY_LOOPS_LOCK = threading.Lock()
+_GAMEPLAY_LOOPS: dict[str, Any] = {}
+
+
+def handle_gameplay_loop_tick(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """Thread-safe genre gameplay challenge loop engine (race, boss duel, culinary blitz, discovery)."""
+    world_id = _safe_id(body.get("world_id"), "sunset_speedway")
+    player_id = _safe_id(body.get("player_id"), "player_1")
+    action = str(body.get("action") or "tick").strip().lower()
+    key = f"{world_id}:{player_id}"
+    dt = max(0.0, min(1.0, _safe_float(body.get("dt"), 0.1)))
+    mode = "discovery_reputation_loop"
+    if world_id == "sunset_speedway":
+        mode = "ai_pace_race"
+    elif world_id in ("aethergate_frontier", "sunken_catacombs"):
+        mode = "telegraphed_boss_duel"
+    elif world_id == "taste_arena":
+        mode = "culinary_combo_blitz"
+    with _GAMEPLAY_LOOPS_LOCK:
+        st = _GAMEPLAY_LOOPS.get(key)
+        if not st or action == "start":
+            if mode == "ai_pace_race":
+                st = {"progress_m": 0.0, "pace_progress_m": 0.0, "speed_mps": 0.0, "lap": 1, "drift_combo": 1.0,
+                      "gap_s": 0.0, "best_lap_s": None, "finished": False}
+            elif mode == "telegraphed_boss_duel":
+                st = {"boss_hp": 1000, "max_boss_hp": 1000, "player_hp": 100, "phase": 1,
+                      "combo": 0, "tick_count": 0, "telegraph_active": True, "telegraph_window_ms": 550,
+                      "parried": False, "loot_drops": 0, "victory": False, "defeat": False}
+            elif mode == "culinary_combo_blitz":
+                st = {"heat_optimal": False, "combo_chain": 0, "dishes_served": 0,
+                      "judge_score": 0.0, "time_left_s": 60.0}
+            else:
+                st = {"landmarks_found": 0, "clues": 0, "faction_rep": 0, "streak": 0}
+            _GAMEPLAY_LOOPS[key] = st
+        if mode == "ai_pace_race":
+            inp = _safe_float(body.get("speed_mps"), 0.0)
+            if action in ("start", "tick", "drift"):
+                st["speed_mps"] = round(min(72.0, max(0.0, inp)), 2)
+                delta_c = 0.25 if action == "drift" else (0.05 if action == "tick" and inp >= 20.0 else -0.02)
+                st["drift_combo"] = round(min(4.0, max(1.0, float(st.get("drift_combo", 1.0)) + delta_c)), 2)
+                st["progress_m"] = round(float(st["progress_m"]) + st["speed_mps"] * dt, 2)
+                st["pace_progress_m"] = round(float(st.get("pace_progress_m", 0.0)) + 36.0 * dt, 2)
+                st["gap_s"] = round((st["pace_progress_m"] - st["progress_m"]) / max(1.0, st["speed_mps"] + 4.0), 2)
+            if st["progress_m"] >= 900.0 * int(st["lap"]):
+                if st["lap"] < 3:
+                    st["lap"] = int(st["lap"]) + 1
+                    if st.get("best_lap_s") is None:
+                        st["best_lap_s"] = round(max(12.0, 900.0 / max(10.0, st["speed_mps"])), 2)
+            if st["progress_m"] >= 2700.0 and st["lap"] >= 3:
+                st["finished"] = True
+            juice = {"hit_stop_ms": 0, "camera_shake": 0.0 if st["speed_mps"] < 40 else 0.06, "foley_cue": "engine_turbo" if st["finished"] else "tire_drift"}
+            state = dict(st)
+        elif mode == "telegraphed_boss_duel":
+            st["tick_count"] = int(st.get("tick_count", 0)) + 1
+            if action == "parry" and st.get("telegraph_active"):
+                dmg = int(180 * max(1, int(st.get("combo", 0)) + 1))
+                st["boss_hp"] = max(0, int(st["boss_hp"]) - dmg)
+                st["combo"] = int(st.get("combo", 0)) + 1
+                st["parried"] = True
+                st["telegraph_active"] = False
+                if int(st["boss_hp"]) <= 500 and int(st.get("phase", 1)) == 1:
+                    st["phase"] = 2
+            elif action == "tick":
+                # Boss alternates 550ms telegraph wind-up and strike windows every other tick
+                if st.get("telegraph_active"):
+                    dmg_in = 14 if int(st.get("phase", 1)) == 1 else 22
+                    st["player_hp"] = max(0, int(st["player_hp"]) - dmg_in)
+                    st["combo"] = 0
+                    st["telegraph_active"] = False
+                else:
+                    st["telegraph_active"] = True
+                st["parried"] = False
+            elif action == "start":
+                st["telegraph_active"] = True
+                st["parried"] = False
+            else:
+                st["parried"] = False
+            if st["boss_hp"] <= 0 and not st.get("victory"):
+                st["victory"] = True
+                st["loot_drops"] = int(st.get("loot_drops", 0)) + 1
+            if st["player_hp"] <= 0:
+                st["defeat"] = True
+            juice = {"hit_stop_ms": 66 if st.get("parried") else 0,
+                     "camera_shake": 0.20 if st.get("parried") else (0.10 if action == "tick" else 0.0),
+                     "foley_cue": "sword_parry" if st.get("parried") else "boss_roar"}
+            state = dict(st)
+        elif mode == "culinary_combo_blitz":
+            if action == "toss":
+                heat = _safe_float(body.get("heat"), 180.0)
+                st["heat_optimal"] = 160.0 <= heat <= 220.0
+                if st["heat_optimal"]:
+                    st["combo_chain"] = int(st.get("combo_chain", 0)) + 1
+                    st["dishes_served"] = int(st.get("dishes_served", 0)) + 1
+                    st["judge_score"] = round(min(100.0, float(st.get("judge_score", 0.0)) + 4.0 + float(st["combo_chain"]) * 0.5), 2)
+                else:
+                    st["combo_chain"] = 0
+                    st["judge_score"] = round(max(0.0, float(st.get("judge_score", 0.0)) - 6.0), 2)
+            elif action == "tick":
+                st["time_left_s"] = round(max(0.0, float(st.get("time_left_s", 0.0)) - dt), 2)
+            juice = {"hit_stop_ms": 0, "camera_shake": 0.0, "foley_cue": "wok_sizzle" if st.get("heat_optimal") else "plate_clack"}
+            state = dict(st)
+        else:
+            if action in ("start", "tick", "discover"):
+                if body.get("landmark") or action == "discover":
+                    st["landmarks_found"] = int(st.get("landmarks_found", 0)) + 1
+                    st["clues"] = int(st.get("clues", 0)) + 1
+                    st["streak"] = int(st.get("streak", 0)) + 1
+                else:
+                    st["streak"] = 0
+                rep_gain = 2 + min(8, int(st["landmarks_found"])) + int(st["clues"])
+                st["faction_rep"] = int(st.get("faction_rep", 0)) + rep_gain
+            juice = {"hit_stop_ms": 0, "camera_shake": 0.0, "foley_cue": "chime"}
+            state = dict(st)
+    return 200, {"schema": SCHEMA, "ok": True, "world_id": world_id, "player_id": player_id,
+                 "mode": mode, "state": state, "juice_cue": juice}
+
+
+def handle_studio_run_4lens_critic(body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+    """One-click 4-lens Blockbuster Critic (Game Designer, Art Director, Critic, Tech Lead)."""
+    try:
+        from cereworld_blockbuster_4lens_bench import run_all_4lens
+        wid = _safe_id(body.get("world_id"), "aethergate_frontier")
+        live = bool(body.get("live", False))
+        log_lesson = bool(body.get("log_lesson", False))
+        res = run_all_4lens(worlds=(wid,), live=live, write_json=False, log_lesson=log_lesson)
+        gates = res.get("gates") or {}
+        g57 = gates.get("gate_57") or {}
+        g58 = gates.get("gate_58") or {}
+        g59 = gates.get("gate_59") or {}
+        g60 = gates.get("gate_60") or {}
+        scores = {
+            "game_designer": float(g57.get("mean_dim74", 0.0)),
+            "art_director": float(g58.get("mean_dim75", 0.0)),
+            "critic": float(g59.get("mean_dim76", 0.0)),
+            "tech": float(g60.get("mean_dim77", 0.0)),
+        }
+        gaps: list[str] = []
+        for g in (g57, g58, g59, g60):
+            gaps.extend(str(x) for x in (g.get("honest_gaps") or []))
+        fixes: list[dict[str, str]] = []
+        if scores["game_designer"] < 95.0:
+            fixes.append({"lens": "game_designer", "action": "wire_kinesthetics_and_crosstalk", "label": "Wire kinesthetics + physics crosstalk"})
+        if scores["art_director"] < 95.0:
+            fixes.append({"lens": "art_director", "action": "tune_horizon_fog_and_contrast", "label": "Tune horizon fog & value contrast"})
+        if scores["critic"] < 95.0:
+            fixes.append({"lens": "critic", "action": "expand_distinct_npc_dialogue", "label": "Expand distinct NPC banter lines"})
+        if scores["tech"] < 95.0:
+            fixes.append({"lens": "tech", "action": "enable_webcodecs_h264_and_shm", "label": "Enable WebCodecs H.264 + SHM ring"})
+        return 200, {
+            "schema": SCHEMA,
+            "ok": True,
+            "world_id": wid,
+            "overall_score": float(res.get("overall_4lens_score", 0.0)),
+            "all_gates_passed": bool(res.get("all_gates_passed", False)),
+            "scores": scores,
+            "honest_gaps": gaps[:12],
+            "suggested_fixes": fixes,
+        }
+    except Exception as exc:
+        return 500, {"ok": False, "error": f"studio_4lens_critic_error: {exc}"}
+
 
 def handle_axongfx_stream_frame(body: dict[str, Any], media_dir: Path | None = None) -> tuple[int, dict[str, Any]]:
     """Interactive persistent-daemon Blackwell Vulkan AxonGFX + Sensory Engine v4 live viewport frame (bypasses Three.js)."""
@@ -2519,6 +2751,22 @@ def run_self_test() -> dict[str, Any]:
         ins_c, ins_p = handle_cerebuild_inspector({"world_id": "sunset_speedway", "path": "vehicles/vehicle_sunset_speedway_solaris_gt_07.glb", "role": "hero"})
         assert ins_c == 200 and ins_p["ok"] is True and ins_p["approved"] is True, ins_p
 
+    # New #3 & #4: multiplayer presence, genre gameplay loop, 4-lens critic
+    _mp1 = handle_multiplayer_sync({"world_id": "sunset_speedway", "player_id": "p1", "pos": [0.0, 0.0, 0.0], "display_name": "Alice"})
+    assert _mp1[0] == 200 and _mp1[1]["peer_count"] == 0
+    _mp2 = handle_multiplayer_sync({"world_id": "sunset_speedway", "player_id": "p2", "pos": [5.0, 0.0, 0.0], "display_name": "Bob", "voice_active": True})
+    assert _mp2[0] == 200 and _mp2[1]["peer_count"] == 1 and abs(_mp2[1]["peers"][0]["dist_m"] - 5.0) < 0.01
+    assert _mp2[1]["peers"][0]["voice_gain"] == round(1.0 - 5.0 / 24.0, 3)
+    _race = handle_gameplay_loop_tick({"world_id": "sunset_speedway", "player_id": "p1", "action": "start"})
+    assert _race[0] == 200 and _race[1]["mode"] == "ai_pace_race"
+    _race2 = handle_gameplay_loop_tick({"world_id": "sunset_speedway", "player_id": "p1", "action": "tick", "speed_mps": 45.0, "dt": 0.5})
+    assert _race2[0] == 200 and _race2[1]["state"]["progress_m"] > 0.0
+    _duel = handle_gameplay_loop_tick({"world_id": "aethergate_frontier", "player_id": "p1", "action": "start"})
+    assert _duel[0] == 200 and _duel[1]["mode"] == "telegraphed_boss_duel" and _duel[1]["state"]["telegraph_active"] is True
+    _parry = handle_gameplay_loop_tick({"world_id": "aethergate_frontier", "player_id": "p1", "action": "parry"})
+    assert _parry[0] == 200 and _parry[1]["state"]["boss_hp"] < 1000 and _parry[1]["juice_cue"]["hit_stop_ms"] == 66
+    _crit = handle_studio_run_4lens_critic({"world_id": "aethergate_frontier", "live": False})
+    assert _crit[0] == 200 and _crit[1]["ok"] and _crit[1]["overall_score"] > 50.0 and len(_crit[1]["scores"]) == 4
     return {
         "schema": SCHEMA,
         "ok": True,
@@ -2527,6 +2775,9 @@ def run_self_test() -> dict[str, Any]:
         "eqs_covered": t_pay["eqs_best"]["covered"],
         "hot_reload_ms": h_pay["elapsed_ms"],
         "personal_scars_isolated": True,
+        "multiplayer_peer_sync": True,
+        "gameplay_loop_boss_parry_hp": _parry[1]["state"]["boss_hp"],
+        "studio_4lens_score": _crit[1]["overall_score"],
     }
 
 

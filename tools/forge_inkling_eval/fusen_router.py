@@ -15188,6 +15188,9 @@ def make_handler(engine: FusenRouterEngine):
                 "/v1/cereworld/studio/version",
                 "/v1/cereworld/studio/fork",
                 "/v1/cereworld/studio/export",
+                "/v1/cereworld/multiplayer/sync",
+                "/v1/cereworld/gameplay/loop_tick",
+                "/v1/cereworld/studio/run_4lens_critic",
             ):
                 _route = urllib.parse.urlsplit(self.path).path
                 _max_len = 6_291_456 if _route == "/v1/cereworld/avatar/from_photo" else (1_048_576 if _route == "/v1/cereworld/sensory/render" else 262_144)
@@ -15232,6 +15235,9 @@ def make_handler(engine: FusenRouterEngine):
                         handle_studio_playtest_prm,
                         handle_studio_sequencer,
                         handle_studio_version,
+                        handle_multiplayer_sync,
+                        handle_gameplay_loop_tick,
+                        handle_studio_run_4lens_critic,
                     )
                     if _route == "/v1/cereworld/axongfx/render":
                         _code, _pay = handle_axongfx_render(data)
@@ -15281,6 +15287,12 @@ def make_handler(engine: FusenRouterEngine):
                         _code, _pay = handle_studio_fork(data)
                     elif _route == "/v1/cereworld/studio/export":
                         _code, _pay = handle_studio_export(data)
+                    elif _route == "/v1/cereworld/multiplayer/sync":
+                        _code, _pay = handle_multiplayer_sync(data)
+                    elif _route == "/v1/cereworld/gameplay/loop_tick":
+                        _code, _pay = handle_gameplay_loop_tick(data)
+                    elif _route == "/v1/cereworld/studio/run_4lens_critic":
+                        _code, _pay = handle_studio_run_4lens_critic(data)
                     elif _route == "/v1/cereworld/core/scars":
                         _code, _pay = handle_core_scars("POST", {}, data)
                     elif _route == "/v1/cereworld/audio/metasounds":
