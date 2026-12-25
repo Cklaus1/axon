@@ -429,10 +429,10 @@ pub fn build_world_scene_mesh_for_world(
     push_quad(
         &mut verts,
         &mut indices,
-        [-28.0, 0.0, 22.0],
-        [28.0, 0.0, 22.0],
-        [28.0, 0.0, -24.0],
-        [-28.0, 0.0, -24.0],
+        [-46.0, 0.0, 38.0],
+        [46.0, 0.0, 38.0],
+        [46.0, 0.0, -42.0],
+        [-46.0, 0.0, -42.0],
         [0.0, 1.0, 0.0],
         ground_col,
     );
@@ -470,6 +470,48 @@ pub fn build_world_scene_mesh_for_world(
     if ok {
         glb_loaded += 1;
         if tx { textured_glbs += 1; }
+    }
+
+    let foliage_dir = media.join("foliage_lod0");
+    let season_suffix = if world_id == "zen_sanctuary" || world_id == "chat_sandbox" { "spring_blossom" } else { "summer_lush" };
+    let other_suffix = if season_suffix == "spring_blossom" { "summer_lush" } else { "spring_blossom" };
+    let hero_tree_names: [PathBuf; 2] = [
+        foliage_dir.join(format!("{world_id}_hero_tree_lod0_{season_suffix}.glb")),
+        foliage_dir.join(format!("{world_id}_hero_tree_lod0_{other_suffix}.glb")),
+    ];
+    let hero_tree = pick_first_existing(&hero_tree_names);
+    for pos in [[-12.5, 0.0, -10.5], [13.0, 0.0, -11.0]] {
+        if !hero_tree.is_file() { continue; }
+        let (ok, tx) = append_glb_placed(&mut verts, &mut indices, &mut atlas, &hero_tree, pos, 6.5, 0.0, None);
+        if ok { glb_loaded += 1; if tx { textured_glbs += 1; } }
+    }
+
+    // Terrain transition skirt (if present for this world)
+    let tt_dir = media.join("terrain_transitions");
+    if tt_dir.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(&tt_dir) {
+            let mut paths: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().map(|x| x == "glb").unwrap_or(false)).collect();
+            paths.sort();
+            let first_tt = paths.iter().find(|p| p.file_name().map(|n| n.to_string_lossy().contains(world_id)).unwrap_or(false)).cloned().or_else(|| paths.first().cloned());
+            if let Some(p) = first_tt {
+                let (ok, tx) = append_glb_placed(&mut verts, &mut indices, &mut atlas, &p, [0.0, 0.01, -18.0], 0.02, 0.0, None);
+                if ok { glb_loaded += 1; if tx { textured_glbs += 1; } }
+            }
+        }
+    }
+
+    // Scar hero prop (e.g. after-fire / rubble) at midground if present
+    let scars_dir = media.join("scars_hero");
+    if scars_dir.is_dir() {
+        if let Ok(rd) = std::fs::read_dir(&scars_dir) {
+            let mut paths: Vec<std::path::PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().map(|x| x == "glb").unwrap_or(false) && p.file_name().map(|n| n.to_string_lossy().to_lowercase().contains("after")).unwrap_or(false)).collect();
+            paths.sort();
+            let scar_path = paths.iter().find(|p| p.file_name().map(|n| n.to_string_lossy().contains(world_id)).unwrap_or(false)).cloned().or_else(|| paths.first().cloned());
+            if let Some(p) = scar_path {
+                let (ok, tx) = append_glb_placed(&mut verts, &mut indices, &mut atlas, &p, [6.5, 0.0, -5.5], 2.2, 0.0, None);
+                if ok { glb_loaded += 1; if tx { textured_glbs += 1; } }
+            }
+        }
     }
 
     // Per-world bespoke sculpted + CereBuild hero `.glb` landmarks, vehicles, trees & signage!
