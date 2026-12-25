@@ -290,12 +290,12 @@ def _load_l39_hiddens(
                     hb = model.layer(i, hb, pe, ids)
                 xb = model.mixer(hb)
                 target.append({
-                    "h": xb.detach().float().cpu(),
+                    "h": xb.detach().cpu().float(),
                     "labels": ex["labels"].detach().cpu(),
                     "loss_mask": ex["loss_mask"].detach().float().cpu(),
                 })
     lm_head_t = model.lm_head_w if hasattr(model, "lm_head_w") else model.lm_head
-    lm_head = lm_head_t.detach().float().cpu()
+    lm_head = lm_head_t.detach().cpu().float()
     del model
     if torch.cuda.is_available():
         torch.cuda.empty_cache()

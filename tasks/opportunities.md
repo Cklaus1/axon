@@ -3864,8 +3864,8 @@ redesign that may accept fewer `examples/` (completeness) or more texts (soundne
 
 ## Wave 10 / ArchEvolve / Graphics Sprint (2026-12-25)
 
-### O-CW-01 - [high] `micode_first_runner.py` invokes embedded `dual_code_reviewer.py` without `cwd=repo`, causing false `VERIFY_OK=FALSE (rc=4)` escalations
-Observed 5 times on 2026-12-25 (`kv_fwht4`, `a2_jepa_fix`, `pbr_trim_baker`, `prm_metacog_fix`, `hypernet_d442`): local `micode` produced spotless, unanimously approved diffs whose pytest suites passed in `<3s` from `/home/cklaus/projects/axon`, yet `micode_first_runner.py`'s embedded `dual_code_reviewer.py` ran `pytest -q tests/...` from `/home/cklaus` (missing relative `tests/`), failing with `rc=4` and triggering avoidable escalations. Fix: pass `cwd=repo` (and/or `--repo <repo>`) into `dual_code_reviewer.py` verify subprocess execution. Not fixed yet; high ROI for local first-try resolution rate.
+### O-CW-01 - [high] RESOLVED (2026-12-25): `micode_first_runner.py` invokes embedded `dual_code_reviewer.py` with `cwd=repo`
+Fixed by threading `cwd=repo` through `_run_dual_review(...)` into `subprocess.run(...)` so relative verify commands (`pytest -q tests/...`) execute in the target repository root.
 
 ### O-CW-02 - [medium] Native `cered` QSA KV-cache upgrades: `TOP_K_EXPAND` contiguous windows + FWHT-4 `NVFP4` KV rotation + 16B L2 page bounds
 Matched A/B on 2026-12-25 showed FWHT-4 pre-rotation cuts heavy-tailed 4-bit KV quantization MSE by `-56.6%` (`0.0704 -> 0.0306`), and `kv_fwht4_window_expand_well_attn` beat DoSA++ by `+77.0%` iso-score (`3.08x` needle recall) at `8x` smaller 4-bit KV (`16 B/tok`). Clean-room port of contiguous peak window expansion (`TOP_K_EXPAND`) and FWHT-4 rotation into `cered`'s 10 full-attention QSA layers is deferred until we push live context past `262K` or optimize `128K-262K` `NVFP4` KV fidelity.

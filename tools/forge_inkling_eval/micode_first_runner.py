@@ -988,6 +988,7 @@ def _run_dual_review(
     immutable_tests: bool = False,
     grant_snapshot: str | None = None,
     current_snapshot: str | None = None,
+    cwd: Path | str | None = None,
 ) -> tuple[bool, str, dict[str, Any]]:
     if not diff_text.strip():
         return False, "CHANGES_REQUESTED", {"error": "empty diff"}
@@ -1018,6 +1019,7 @@ def _run_dual_review(
             cmd.extend(["--hidden-verify-cmd", str(hcmd)])
         cp = subprocess.run(
             cmd,
+            cwd=(str(cwd) if cwd is not None else None),
             capture_output=True,
             text=True,
             timeout=timeout_s,
@@ -3267,6 +3269,7 @@ def run_micode_first(
             immutable_tests=immutable_tests,
             grant_snapshot=grant_snap,
             current_snapshot=(_git_head_sha(repo) if grant_snap else None),
+            cwd=repo,
         )
     )
     differ = diff_fn or _git_diff_files
