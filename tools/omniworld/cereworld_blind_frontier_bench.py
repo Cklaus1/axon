@@ -329,8 +329,8 @@ def main(argv=None) -> int:
             fn = make_openai_model_fn(args.endpoint, args.model, default_max_tokens=12288)
         prm_fn = None
         if args.prm_path and Path(args.prm_path).exists():
-            from cereworld_wave9_grpo_and_prm import StepLevelPRM
-            prm_fn = StepLevelPRM.load(args.prm_path).score
+            from cereworld_wave9_grpo_and_prm import load_prm_scorer
+            prm_fn = load_prm_scorer(args.prm_path, device=args.device)
         manifests = _discover_manifests(Path(args.primary_dir)) if args.primary_dir else None
         _db = Path(args.framework_db) if args.framework_db else None
         _rer = args.reranker_model or None

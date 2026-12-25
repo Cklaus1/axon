@@ -96,6 +96,99 @@ class TestWave9GrpoAndPrm(unittest.TestCase):
             self.assertEqual(ans["extracted_answer"], "42")
             self.assertEqual(ans["wrong_acc"], 0)
 
+    def test_harvest_concurrent_workers(self) -> None:
+        valid_ir = default_world_ir("zen_sanctuary")
+        bad_ir = dict(valid_ir)
+        bad_ir.pop("world_bounds_m", None)
+        state = {"math": 0, "cb": 0}
+
+        def _model(prompt: str, temperature: float = 0.0, max_tokens=None) -> str:
+            if "World IR" in prompt or "JSON" in prompt:
+                state["cb"] += 1
+                return json.dumps(valid_ir if state["cb"] <= 2 else bad_ir)
+            state["math"] += 1
+            return r"Clean derivation gives \boxed{42}" if state["math"] <= 2 else r"Guess \boxed{17}"
+
+        with tempfile.TemporaryDirectory() as td:
+            out_j = Path(td) / "wave9_concurrent.jsonl"
+            res = W9.harvest_multiturn_rollouts(
+                [
+                    {"task_id": "c1", "domain": "math", "prompt": "What is 6*7?", "expected_answer": "42"},
+                    {"task_id": "c2", "domain": "cerebuild", "prompt": "Fix World IR JSON", "base_ir": bad_ir},
+                ],
+                _model,
+                n_rollouts=4,
+                max_turns=1,
+                out_jsonl=out_j,
+                workers=4,
+            )
+            self.assertEqual(res["wrong_acc"], 0)
+            self.assertGreater(res["total_rollouts"], 0)
+            for pair in res["pairs"]:
+                self.assertTrue(pair["verified"])
+
+    def test_neural_l39_prm_train_and_score(self) -> None:
+        good = [
+            ("Compute 6*7", r"Step 1: 6*7=42. Therefore \boxed{42}."),
+            ("Compute 8*9", r"Step 1: 8*9=72. Therefore \boxed{72}."),
+            ("Compute 5*5", r"Step 1: 5*5=25. Therefore \boxed{25}."),
+            ("Solve x+2=10", r"Since x=8, verify: 8+2=10. \boxed{8}."),
+            ("Simplify 2x+3x", r"Therefore 2x+3x=5x."),
+            ("Compute 9*9", r"Step 1: 9*9=81. \boxed{81}."),
+        ]
+        bad = [
+            ("Compute 6*7", "Maybe around fifty I guess, not sure."),
+            ("Compute 8*9", "Probably seventy one maybe."),
+            ("Compute 5*5", "Unsure about twenty four."),
+            ("Solve x+2=10", "Hmm the answer is unclear maybe."),
+            ("Simplify 2x+3x", "I think it's just 2x maybe."),
+            ("Compute 9*9", "Roughly seventy something."),
+        ]
+        records = []
+        for i in range(max(len(good), len(bad))):
+            if i < len(good):
+                q, s = good[i]
+                records.append({"question": q, "step_text": s, "label": 1.0, "exec_ok": True})
+            if i < len(bad):
+                q, s = bad[i]
+                records.append({"question": q, "step_text": s, "label": 0.0, "exec_ok": False})
+        with tempfile.TemporaryDirectory() as td:
+            out_pt = Path(td) / "l39_prm.pt"
+            out_json = Path(td) / "l39_prm_report.json"
+            res = W9.train_l39_reasoning_step_prm(
+                records, out_pt=out_pt, out_json=out_json, d_hidden=64, d_model=32, epochs=40, device="cpu",
+            )
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["wrong_acc"], 0)
+            self.assertGreaterEqual(res["val_auc"], 0.85)
+            self.assertTrue(out_pt.exists())
+            self.assertTrue(out_json.exists())
+
+            scorer = W9.load_prm_scorer(out_pt, device="cpu")
+            s_good = scorer("Compute 6*7", r"Step 1: 6*7=42. Therefore \boxed{42}.")
+            s_bad = scorer("Compute 6*7", "Maybe around fifty I guess, not sure.")
+            self.assertGreater(s_good, s_bad)
+
+            # Precomputed [4, d_hidden] hidden_vec rows mixed with fallback rows must never shape-crash
+            mixed = []
+            for idx, rec in enumerate(records):
+                r2 = dict(rec)
+                if idx % 2 == 0:
+                    val = 1.0 if rec["label"] >= 0.5 else -1.0
+                    r2["hidden_vec"] = [[val] * 64 for _ in range(4)]
+                mixed.append(r2)
+            out_pt2 = Path(td) / "l39_prm_mixed.pt"
+            res2 = W9.train_l39_reasoning_step_prm(
+                mixed, out_pt=out_pt2, d_hidden=64, d_model=32, epochs=25, device="cpu",
+            )
+            self.assertTrue(res2["ok"])
+            self.assertEqual(res2["wrong_acc"], 0)
+            self.assertGreaterEqual(res2["val_auc"], 0.85)
+
+            # Frozen baseline path must be refused
+            with self.assertRaises(ValueError):
+                W9.train_l39_reasoning_step_prm(records, out_pt=Path(td) / "baseline.json")
+
     def test_cli_self_test(self) -> None:
         r = subprocess.run(
             [sys.executable, str(ROOT / "tools" / "omniworld" / "cereworld_wave9_grpo_and_prm.py"), "--self-test"],

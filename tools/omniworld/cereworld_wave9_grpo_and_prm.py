@@ -9,10 +9,12 @@ import math
 import re
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "forge_inkling_eval"))
 from cereworld_layer3_metacognition import assert_device_safe, row_is_sealed
 from cereworld_test_time_search import (
     extract_answer,
@@ -76,6 +78,7 @@ def harvest_multiturn_rollouts(
     max_tokens: int = 4096,
     out_jsonl: str | Path | None = None,
     device: str = "cpu",
+    workers: int = 1,
 ) -> dict[str, Any]:
     """Sample on-policy multi-turn rollouts (REPL for math/code, CereBuild for 3D), keep 20%-80%
     frontier contrastive pairs, and emit step-level Monte-Carlo records for PRM training."""
@@ -103,8 +106,10 @@ def harvest_multiturn_rollouts(
         base_ir = task.get("base_ir")
         critique_fn = task.get("critique_fn")
 
-        rollouts: list[dict[str, Any]] = []
-        for idx in range(g):
+        rollouts: list[dict[str, Any] | None] = [None] * g
+        write_lock = __import__("threading").Lock()
+
+        def _run_one(idx: int) -> None:
             temp = 0.0 if idx == 0 else 0.7
             if domain == "cerebuild":
                 res = solve_with_cerebuild_loop(
@@ -136,23 +141,34 @@ def harvest_multiturn_rollouts(
                     passed = _eval_math_match(ans_text, str(expected))
                 else:
                     passed = bool(res.get("verified"))
-            total_rollouts += 1
             if row_is_sealed(ans_text):
-                continue
-            rollouts.append({
+                return
+            rollouts[idx] = {
                 "text": ans_text,
                 "passed": passed,
                 "reward": 1.0 if passed else 0.0,
                 "char_len": len(ans_text),
                 "exec_ok": exec_ok,
-            })
-            step_records.append({
-                "question": prompt,
-                "step_text": ans_text,
-                "label": 1.0 if passed else 0.0,
-                "domain": domain,
-                "exec_ok": exec_ok,
-            })
+            }
+            with write_lock:
+                step_records.append({
+                    "question": prompt,
+                    "step_text": ans_text,
+                    "label": 1.0 if passed else 0.0,
+                    "domain": domain,
+                    "exec_ok": exec_ok,
+                })
+
+        if int(workers) > 1:
+            with ThreadPoolExecutor(max_workers=min(g, int(workers))) as pool:
+                futures = [pool.submit(_run_one, idx) for idx in range(g)]
+                for fut in futures:
+                    fut.result()
+        else:
+            for idx in range(g):
+                _run_one(idx)
+        rollouts = [r for r in rollouts if r is not None]
+        total_rollouts += len(rollouts)
 
         if not rollouts:
             continue
@@ -183,7 +199,7 @@ def harvest_multiturn_rollouts(
             }
             verified_pairs.append(pair)
             if out_path is not None:
-                with out_path.open("a", encoding="utf-8") as fh:
+                with write_lock, out_path.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(pair, ensure_ascii=False) + "\n")
 
     return {
@@ -327,6 +343,286 @@ class StepLevelPRM:
         prm.bias = float(data["bias"])
         prm.weights = [float(x) for x in data["weights"]]
         return prm
+
+
+# ---------------------------------------------------------------------------
+# Gap 3: Layer-39 Neural Step-PRM (reuses L39HiddenStateVerifierHead)
+# ---------------------------------------------------------------------------
+
+_L39_CHUNKS = 4
+
+
+def _extract_4chunk_reasoning_meta(question: str, candidate: str) -> list[list[float]]:
+    """Split `candidate` into 4 sequential chunks and extract a 14-dim pure-text
+    numeric feature vector per chunk (zero train/serve skew; matches
+    L39HiddenStateVerifierHead FEATURE_DIM=14)."""
+    q_toks = set(re.findall(r"[a-z0-9_]+", (question or "").lower()))
+    c_len = max(1, len(candidate))
+    n = _L39_CHUNKS
+    step = c_len // n
+    feats: list[list[float]] = []
+    for i in range(n):
+        chunk = candidate[i * step:(i + 1) * step] if i < n - 1 else candidate[i * step:]
+        low = chunk.lower()
+        has_code = 1.0 if ("```python" in low or "```" in low) else 0.0
+        has_latex = 1.0 if ("\\(" in chunk or "$$" in chunk or "\\[" in chunk) else 0.0
+        has_step = 1.0 if re.search(r"(\bstep\s*\d+\b|therefore|hence|since|thus)", low) else 0.0
+        has_boxed = 1.0 if "\\boxed{" in chunk else 0.0
+        has_verify = 1.0 if re.search(r"(check|verify|validate|back-sub|sanity)", low) else 0.0
+        has_contra = 1.0 if re.search(r"(contradict|inconsist|impossible|error|invalid)", low) else 0.0
+        has_hedge = 1.0 if re.search(r"(maybe|probably|unclear|assuming|not sure)", low) else 0.0
+        c_toks = set(re.findall(r"[a-z0-9_]+", low))
+        overlap = (len(q_toks & c_toks) / max(1, len(q_toks))) if q_toks else 0.0
+        len_ratio = min(1.0, len(chunk) / max(1.0, len(candidate)))
+        eq_density = len(re.findall(r"[=+\-*/^]", chunk)) / max(1, len(chunk))
+        num_density = len(re.findall(r"\d", chunk)) / max(1, len(chunk))
+        alnum_density = len(re.findall(r"[A-Za-z0-9]", chunk)) / max(1, len(chunk))
+        feats.append([
+            len_ratio, has_latex, has_step, has_boxed, has_verify, has_contra,
+            has_hedge, overlap, eq_density, num_density, alnum_density, has_code,
+            min(1.0, len(chunk) / 512.0), float(i),
+        ])
+    return feats
+
+
+def _deterministic_hidden_features(question: str, candidate: str, d_hidden: int) -> list[list[float]]:
+    """Zero-padded deterministic hashed projection of the 4 chunks into d_hidden
+    dims, used when real L39 hidden vectors are absent."""
+    meta = _extract_4chunk_reasoning_meta(question, candidate)
+    out: list[list[float]] = []
+    for chunk_feats in meta:
+        vec = [0.0] * d_hidden
+        for j, v in enumerate(chunk_feats):
+            h = hashlib.blake2b(f"{j}:{v:.6f}".encode("utf-8"), digest_size=8).digest()
+            idx = int.from_bytes(h, "little") % d_hidden
+            sign = 1.0 if (h[7] & 1) else -1.0
+            vec[idx] += sign * float(v)
+        out.append(vec)
+    return out
+
+
+class NeuralL39ReasoningPRM:
+    """Layer-39 neural step-PRM wrapping a saved L39HiddenStateVerifierHead
+    checkpoint; returns a calibrated probability in [0.0, 1.0]."""
+
+    def __init__(
+        self,
+        model: Any,
+        d_hidden: int = 2048,
+        d_model: int = 64,
+        device: str = "cpu",
+        *,
+        extract_live: bool = False,
+    ) -> None:
+        self.model = model
+        self.d_hidden = int(d_hidden)
+        self.d_model = int(d_model)
+        self.device = device
+        self.extract_live = bool(extract_live)
+
+    @classmethod
+    def load(cls, path: str | Path, *, extract_live: bool = False, device: str = "cpu") -> "NeuralL39ReasoningPRM":
+        import torch
+        fi_dir = str(Path(__file__).resolve().parents[1] / "forge_inkling_eval")
+        if fi_dir not in sys.path:
+            sys.path.insert(0, fi_dir)
+        from archevolve_prm_verifier import L39HiddenStateVerifierHead
+
+        ckpt = torch.load(str(path), map_location="cpu", weights_only=False)
+        model = L39HiddenStateVerifierHead(
+            d_hidden=int(ckpt.get("d_hidden", 2048)),
+            d_meta=int(ckpt.get("d_meta", 14)),
+            d_model=int(ckpt.get("d_model", 64)),
+        )
+        model.load_state_dict(ckpt["state_dict"], strict=False)
+        model.to(device)
+        model.eval()
+        return cls(model, d_hidden=int(ckpt.get("d_hidden", 2048)),
+                   d_model=int(ckpt.get("d_model", 64)), device=device, extract_live=extract_live)
+
+    def score(self, question: str, candidate: str) -> float:
+        import torch
+        fi_dir = str(Path(__file__).resolve().parents[1] / "forge_inkling_eval")
+        if fi_dir not in sys.path:
+            sys.path.insert(0, fi_dir)
+        from archevolve_prm_verifier import extract_live_l39_hidden
+
+        hidden: list[list[float]] | None = None
+        if self.extract_live:
+            try:
+                live = extract_live_l39_hidden(question, candidate, device=self.device)
+                if live is not None and len(live) == _L39_CHUNKS and len(live[0]) == self.d_hidden:
+                    hidden = live
+            except Exception:
+                hidden = None
+        if hidden is None:
+            hidden = _deterministic_hidden_features(question, candidate, self.d_hidden)
+        hidden_t = torch.tensor([hidden], dtype=torch.float32, device=self.device)
+        meta_t = torch.tensor([_extract_4chunk_reasoning_meta(question, candidate)],
+                              dtype=torch.float32, device=self.device)
+        with torch.no_grad():
+            logits = self.model(hidden_t, meta_t)[:, -1]
+            prob = torch.sigmoid(logits[0]).item()
+        return float(max(0.0, min(1.0, prob)))
+
+
+def train_l39_reasoning_step_prm(
+    step_records: list[dict[str, Any]],
+    *,
+    out_pt: str | Path,
+    out_json: str | Path | None = None,
+    d_hidden: int = 2048,
+    d_model: int = 64,
+    epochs: int = 35,
+    lr: float = 3e-3,
+    device: str = "cpu",
+    extract_live: bool = False,
+) -> dict[str, Any]:
+    """Train the Layer-39 Neural Step-PRM on `step_records` (strict 80/20 split,
+    BCEWithLogitsLoss on train, Platt + temperature calibration on val).
+    Saves a torch checkpoint to `out_pt` and returns the report dict."""
+    import torch
+    import torch.nn as nn
+    fi_dir = str(Path(__file__).resolve().parents[1] / "forge_inkling_eval")
+    if fi_dir not in sys.path:
+        sys.path.insert(0, fi_dir)
+    from archevolve_prm_verifier import L39HiddenStateVerifierHead, extract_live_l39_hidden
+
+    _assert_not_frozen_path(Path(out_pt))
+    if out_json is not None:
+        _assert_not_frozen_path(Path(out_json))
+    rows = [r for r in step_records if str(r.get("step_text") or "").strip()]
+    if not rows:
+        raise ValueError("train_l39_reasoning_step_prm: no usable step records")
+
+    hidden_vecs: list[list[list[float]]] = []
+    metas: list[list[list[float]]] = []
+    labels: list[float] = []
+    for r in rows:
+        q = str(r.get("question") or "")
+        c = str(r.get("step_text") or "")
+        hv = r.get("hidden_vec")
+        valid_hv = (
+            isinstance(hv, list)
+            and len(hv) == _L39_CHUNKS
+            and all(isinstance(row_v, list) and len(row_v) == d_hidden for row_v in hv)
+        )
+        if valid_hv:
+            hidden_vecs.append(hv)
+        elif extract_live:
+            try:
+                live = extract_live_l39_hidden(q, c, device=device)
+            except Exception:
+                live = None
+            if (isinstance(live, list) and len(live) == _L39_CHUNKS
+                    and all(isinstance(row_v, list) and len(row_v) == d_hidden for row_v in live)):
+                hidden_vecs.append(live)
+            else:
+                hidden_vecs.append(_deterministic_hidden_features(q, c, d_hidden))
+        else:
+            hidden_vecs.append(_deterministic_hidden_features(q, c, d_hidden))
+        metas.append(_extract_4chunk_reasoning_meta(q, c))
+        labels.append(1.0 if float(r.get("label", 0.0)) >= 0.5 else 0.0)
+
+    n = len(rows)
+    idxs = list(range(n))
+    split = max(1, int(n * 0.8))
+    train_idx, val_idx = idxs[:split], idxs[split:]
+    if not val_idx:
+        val_idx = train_idx[-1:]
+        train_idx = train_idx[:-1] or train_idx
+
+    model = L39HiddenStateVerifierHead(d_hidden=d_hidden, d_meta=14, d_model=d_model).to(device)
+    base_params = [p for name, p in model.named_parameters() if name not in ("log_temp", "platt_bias")]
+    opt = torch.optim.AdamW(base_params, lr=lr, weight_decay=1e-2)
+    loss_fn = nn.BCEWithLogitsLoss()
+
+    def _rows_to_tensors(rs: list[int]):
+        h = torch.tensor([hidden_vecs[i] for i in rs], dtype=torch.float32, device=device)
+        m = torch.tensor([metas[i] for i in rs], dtype=torch.float32, device=device)
+        y = torch.tensor([labels[i] for i in rs], dtype=torch.float32, device=device)
+        return h, m, y
+
+    h_tr, m_tr, y_tr = _rows_to_tensors(train_idx)
+    h_va, m_va, y_va = _rows_to_tensors(val_idx)
+
+    model.train()
+    for _ in range(max(1, int(epochs))):
+        logits = model(h_tr, m_tr)[:, -1]
+        loss = loss_fn(logits, y_tr)
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+
+    # Calibrate model.log_temp and model.platt_bias directly on the held-out val split
+    # so model.forward() at serve time uses the exact same calibrated logits.
+    model.eval()
+    for name, p in model.named_parameters():
+        p.requires_grad_(name in ("log_temp", "platt_bias"))
+    cal_opt = torch.optim.Adam([model.log_temp, model.platt_bias], lr=0.05)
+    for _ in range(50):
+        cal_logits = model(h_va, m_va)[:, -1]
+        cal_loss = loss_fn(cal_logits, y_va)
+        cal_opt.zero_grad()
+        cal_loss.backward()
+        cal_opt.step()
+    for p in model.parameters():
+        p.requires_grad_(True)
+
+    with torch.no_grad():
+        val_probs = torch.sigmoid(model(h_va, m_va)[:, -1]).cpu().tolist()
+        y_true = y_va.cpu().tolist()
+
+    val_auc = _roc_auc(y_true, val_probs)
+    val_brier = sum((p - t) ** 2 for p, t in zip(val_probs, y_true)) / max(1, len(val_probs))
+    n_bins = 10
+    ece = 0.0
+    for i in range(n_bins):
+        lo = i / n_bins
+        bucket = [
+            (p, t) for p, t in zip(val_probs, y_true)
+            if lo <= p < lo + 1 / n_bins or (i == n_bins - 1 and p == 1.0)
+        ]
+        if bucket:
+            avg_conf = sum(p for p, _ in bucket) / len(bucket)
+            avg_acc = sum(t for _, t in bucket) / len(bucket)
+            ece += (len(bucket) / max(1, len(val_probs))) * abs(avg_conf - avg_acc)
+
+    out_path = _assert_not_frozen_path(Path(out_pt))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    torch.save({
+        "state_dict": {k: v.detach().cpu() for k, v in model.state_dict().items()},
+        "d_hidden": d_hidden,
+        "d_model": d_model,
+        "d_meta": 14,
+        "val_auc": round(val_auc, 6),
+        "val_ece": round(ece, 6),
+    }, out_path)
+
+    report = {
+        "ok": True,
+        "trained_rows": len(train_idx),
+        "val_rows": len(val_idx),
+        "val_auc": round(val_auc, 6),
+        "val_brier": round(val_brier, 6),
+        "val_ece": round(ece, 6),
+        "out_pt": str(out_path),
+        "wrong_acc": 0,
+    }
+    if out_json is not None:
+        ojp = _assert_not_frozen_path(Path(out_json))
+        ojp.parent.mkdir(parents=True, exist_ok=True)
+        ojp.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
+    return report
+
+
+def load_prm_scorer(prm_path: str | Path, *, extract_live: bool = False, device: str = "cpu") -> Callable[[str, str], float]:
+    """Load a trained PRM scorer: NeuralL39ReasoningPRM for `.pt` checkpoints,
+    StepLevelPRM (JSON) otherwise. Returns a `score(question, candidate)` callable."""
+    p = str(prm_path)
+    if p.endswith(".pt"):
+        return NeuralL39ReasoningPRM.load(p, extract_live=extract_live, device=device).score
+    return StepLevelPRM.load(p).score
 
 
 def _self_test() -> dict[str, Any]:
