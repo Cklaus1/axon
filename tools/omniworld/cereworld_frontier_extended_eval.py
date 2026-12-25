@@ -494,19 +494,46 @@ def make_visual_cerebuild_critique_fn(out_dir: str | Path | None = None):
 DEFAULT_LOCAL_VLM_PATH = "/mnt/nas/Models/hf-research/HuggingFaceTB--SmolVLM2-2.2B-Instruct"
 
 def _default_vlm_loader(model_path: str, device: str):
-    from transformers import AutoProcessor
+    """Load a local VLM (e.g. SmolVLM2). Falls back to a lightweight
+    {image_processor, tokenizer, image_seq_len} dict when the bundled HF
+    processor requires an optional dep (e.g. torchvision for
+    SmolVLMVideoProcessor), so the model works on GPU/CPU without it."""
+    import json
+    from transformers import AutoProcessor, AutoTokenizer
     try:
         from transformers import AutoModelForImageTextToText as _Cls
     except Exception:
         from transformers import AutoModelForVision2Seq as _Cls
-    processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
-    model = _Cls.from_pretrained(model_path, trust_remote_code=True)
     try:
-        import torch
-        model = model.to(device)
-    except Exception:
-        pass
+        processor = AutoProcessor.from_pretrained(model_path, trust_remote_code=True)
+    except ImportError:
+        from transformers import AutoImageProcessor
+        pconfig = {}
+        _cfg = Path(model_path) / "processor_config.json"
+        if _cfg.exists():
+            with open(_cfg) as _f:
+                pconfig = json.load(_f)
+        processor = {
+            "image_processor": AutoImageProcessor.from_pretrained(model_path, trust_remote_code=True),
+            "tokenizer": AutoTokenizer.from_pretrained(model_path, trust_remote_code=True),
+            "image_seq_len": int(pconfig.get("image_seq_len", 64)),
+        }
+    import torch
+    dtype = torch.bfloat16 if str(device).startswith("cuda") else torch.float32
+    try:
+        model = _Cls.from_pretrained(model_path, trust_remote_code=True, dtype=dtype)
+    except TypeError:
+        model = _Cls.from_pretrained(model_path, trust_remote_code=True, torch_dtype=dtype)
+    model = model.to(device).eval()
     return processor, model
+
+def _first_int(val: Any, default: int = 1) -> int:
+    while isinstance(val, (list, tuple)) and val:
+        val = val[0]
+    try:
+        return int(val)
+    except Exception:
+        return default
 
 def make_local_vlm_vision_fn(model_path: str = DEFAULT_LOCAL_VLM_PATH, *, device: str = "cpu", max_new_tokens: int = 128, _loader=None) -> Callable[[bytes, str], str]:
     """Fail-soft local VLM vision fn: (img_bytes, query) -> concise reading."""
@@ -524,23 +551,73 @@ def make_local_vlm_vision_fn(model_path: str = DEFAULT_LOCAL_VLM_PATH, *, device
         except Exception:
             return ""
         try:
+            import torch
             processor, model = _load()
-            prompt = (f"Read the chart axes and data values in this image, then answer concisely. "
-                      f"Query: {query}")
-            try:
-                inputs = processor(text=prompt, images=image, return_tensors="pt")
-            except Exception:
-                inputs = processor(prompt, image, return_tensors="pt")
-            try:
-                out = model.generate(**inputs, max_new_tokens=max_new_tokens, do_sample=False)
-            except TypeError:
-                out = model.generate(**inputs, max_new_tokens=max_new_tokens)
+            if isinstance(processor, dict):
+                # Lightweight dict fallback (no torchvision needed).
+                enc = dict(processor["image_processor"](images=[image], return_tensors="pt", return_row_col_info=True))
+                enc.pop("image_row_col_info", None); enc.pop("rowcol_index", None)
+                raw_rows = enc.pop("rows", None)
+                raw_cols = enc.pop("cols", None)
+                seq_len = int(processor.get("image_seq_len", 64))
+                pv = enc.get("pixel_values")
+                n_tiles = int(getattr(pv, "shape", [0, 0])[1]) if (pv is not None and hasattr(pv, "shape") and len(pv.shape) >= 2) else 0
+                n_rows = _first_int(raw_rows, 0) if raw_rows is not None else 0
+                n_cols = _first_int(raw_cols, 0) if raw_cols is not None else 0
+                if n_rows <= 0 or n_cols <= 0:
+                    n_rows, n_cols = (max(1, n_tiles - 1), 1) if n_tiles > 1 else (1, 1)
+                parts = [
+                    f"<fake_token_around_image><row_{r + 1}_col_{c + 1}>{'<image>' * seq_len}"
+                    for r in range(n_rows) for c in range(n_cols)
+                ]
+                if n_rows * n_cols > 1 or n_tiles > n_rows * n_cols:
+                    parts.append(f"<fake_token_around_image><global-img>{'<image>' * seq_len}")
+                img_str = "".join(parts) + "<fake_token_around_image>"
+                prompt = f"<|im_start|>User:{img_str}Read this chart carefully and answer concisely: {query}<end_of_utterance>\nAssistant:"
+                inputs = dict(processor["tokenizer"](text=prompt, add_special_tokens=False, return_tensors="pt"))
+                if pv is not None:
+                    inputs["pixel_values"] = pv
+                if "pixel_attention_mask" in enc:
+                    inputs["pixel_attention_mask"] = enc["pixel_attention_mask"]
+            else:
+                prompt = (f"Read the chart axes and data values in this image, then answer concisely. "
+                          f"Query: {query}")
+                if hasattr(processor, "apply_chat_template"):
+                    messages = [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": prompt}]}]
+                    try:
+                        text = processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
+                        inputs = processor(text=text, images=[image], return_tensors="pt")
+                    except Exception:
+                        inputs = processor(text=prompt, images=image, return_tensors="pt")
+                else:
+                    try:
+                        inputs = processor(text=prompt, images=image, return_tensors="pt")
+                    except Exception:
+                        inputs = processor(prompt, image, return_tensors="pt")
+            inps = {}
+            for k, v in inputs.items():
+                if hasattr(v, "to"):
+                    v = v.to(model.device)
+                    if k == "pixel_values" and getattr(v, "is_floating_point", lambda: False)():
+                        v = v.to(model.dtype)
+                inps[k] = v
+            with torch.no_grad():
+                try:
+                    out = model.generate(**inps, max_new_tokens=max_new_tokens, do_sample=False)
+                except TypeError:
+                    out = model.generate(**inps, max_new_tokens=max_new_tokens)
             if isinstance(out, str):
                 return out
             if isinstance(out, dict):
                 return str(out.get("text") or out.get("generated") or "")
+            if hasattr(out, "shape") and "input_ids" in inps and hasattr(inps["input_ids"], "shape"):
+                in_len = int(inps["input_ids"].shape[1])
+                out = out[0, in_len:]
+            elif isinstance(out, (list, tuple)) and len(out):
+                out = out[0]
+            decode = processor["tokenizer"].decode if isinstance(processor, dict) else processor.decode
             try:
-                return str(processor.decode(out[0], skip_special_tokens=True))
+                return str(decode(out, skip_special_tokens=True)).strip()
             except Exception:
                 return str(out)
         except Exception:
@@ -563,7 +640,11 @@ def run_chartqa_multimodal_gate(model_fn: Callable[[str], str],
             continue
         total += 1
         query = str(r.get("query", ""))
-        ans = str(r.get("answer", ""))
+        raw_ans = r.get("label") if r.get("label") is not None else r.get("answer", "")
+        if isinstance(raw_ans, (list, tuple)):
+            ans = next((str(x) for x in raw_ans if str(x).strip()), "")
+        else:
+            ans = str(raw_ans or "")
         img = r.get("image")
         img_bytes = b""
         if isinstance(img, dict) and isinstance(img.get("bytes"), (bytes, bytearray)):

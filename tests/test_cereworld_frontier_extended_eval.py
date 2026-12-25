@@ -222,3 +222,51 @@ def test_make_local_vlm_vision_fn_stub_loader():
     assert fn(png, "What is the value?") == "stub reading: 42"
     assert any(c[0] == "loader" for c in calls)
     assert fn(b"not-a-png", "q") == ""
+
+def test_make_local_vlm_vision_fn_dict_processor_fallback():
+    """The lightweight dict-processor fallback (no torchvision) encodes the
+    image via its image_processor and builds the SmolVLM2 tiled prompt."""
+    import io, types
+    from cereworld_frontier_extended_eval import make_local_vlm_vision_fn
+
+    class _ImgProc:
+        def __call__(self, images=None, return_tensors=None, return_row_col_info=False, **kw):
+            return {"pixel_values": [[1.0, 2.0]], "rows": 1, "cols": 1, "rowcol_index": 0}
+    class _Tok:
+        def __call__(self, text=None, add_special_tokens=False, return_tensors=None, **kw):
+            self.last_text = text
+            return {"input_ids": [[1, 2, 3]]}
+        def decode(self, ids, skip_special_tokens=True):
+            return "the total is 42"
+    class _Model:
+        device = "cpu"
+        dtype = float
+        def generate(self, **inps):
+            return [[40, 41]]  # generated token ids appended to input
+    proc = {"image_processor": _ImgProc(), "tokenizer": _Tok(), "image_seq_len": 4}
+    fn = make_local_vlm_vision_fn("/fake/model", device="cpu", _loader=lambda p, d: (proc, _Model()))
+    try:
+        from PIL import Image
+        buf = io.BytesIO(); Image.new("RGB", (2, 2), "white").save(buf, format="PNG"); png = buf.getvalue()
+    except Exception:
+        import struct, zlib
+        def _chunk(t, d):
+            c = struct.pack(">I", len(d)) + t + d; return c + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
+        raw = b"\x00" + b"\xff\xff\xff" * 2
+        png = (b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 1, 8, 2, 0, 0, 0))
+               + _chunk(b"IDAT", zlib.compress(raw)) + _chunk(b"IEND", b""))
+    assert fn(png, "what is the total?") == "the total is 42"
+    txt = proc["tokenizer"].last_text
+    assert "<|im_start|>User:" in txt
+    assert "<fake_token_around_image><row_1_col_1><image><image><image><image><fake_token_around_image>" in txt
+    assert "< image>" not in txt and "< |im_start|>" not in txt
+
+def test_chartqa_gate_reads_label_list(tmp_path, monkeypatch):
+    import sys, types
+    rows = [{"query": "How many items?", "label": ["14"], "image": {"bytes": b""}}]
+    fake = types.ModuleType("pyarrow"); pq = types.ModuleType("pyarrow.parquet")
+    pq.read_table = lambda p: types.SimpleNamespace(to_pylist=lambda: rows)
+    fake.parquet = pq; monkeypatch.setitem(sys.modules, "pyarrow", fake); monkeypatch.setitem(sys.modules, "pyarrow.parquet", pq)
+    p = tmp_path / "cqa.parquet"; p.write_bytes(b"x")
+    r = run_chartqa_multimodal_gate(lambda pr: "14", dataset_path=str(p), limit=5)
+    assert r["passed"] == 1 and r["accuracy"] == 1.0 and r["wrong_acc"] == 0
