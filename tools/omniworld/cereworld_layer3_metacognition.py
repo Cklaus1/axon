@@ -1,6 +1,6 @@
 """Layer-3 meta-cognition orchestrator: L2 framework -> L1 primary -> web fallback -> contradiction audit."""
 from __future__ import annotations
-import argparse, json, os, re, sys, threading, time, urllib.request
+import argparse, hashlib, json, os, re, sys, threading, time, urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Callable
@@ -125,7 +125,78 @@ def detect_retrieved_contradictions(evidence: list[dict]) -> list[dict]:
                         "summary": f"Conflict on '{a.get('title','')}' between {c.get('winner_source')} and {c.get('rival_source')}: {c.get('conflicting_tokens', [])}"})
     return out
 
-def build_metacog_prompt(question, l2_hits, l1_hits, web_hits, contradictions, uncertainty) -> str:
+_WHOLE_SYMBOL_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])("
+    r"[A-Za-z]{2,}(?:[-_][A-Za-z0-9]+)*[-_]\d+[A-Za-z0-9_-]*"
+    r"|[A-Za-z0-9]+[-_][A-Za-z0-9_-]*\d[A-Za-z0-9_-]*"
+    r"|[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+"
+    r"|[A-Z][a-z]+[A-Z][A-Za-z0-9]*"
+    r"|[A-Z][A-Z0-9]{3,}"
+    r"|\d{4,}"
+    r")(?![A-Za-z0-9_-])"
+)
+
+
+def extract_exact_symbols(text: str) -> list[str]:
+    """Extract atomic high-entropy whole symbols (codes, IDs, CamelCase, ALL_CAPS, snake_case, 4+ digit numbers)."""
+    s = str(text or "")
+    if not s:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in _WHOLE_SYMBOL_RE.finditer(s):
+        tok = m.group(1)
+        if tok not in seen:
+            seen.add(tok)
+            found.append(tok)
+    return found
+
+
+class WholeSymbolSpillGuard:
+    """Fixed 128-byte (1024-bit, k=4) Bloom filter guarding against hallucinating evicted symbols."""
+
+    def __init__(self, n_bytes: int = 128, n_hashes: int = 4):
+        self._bits = bytearray(max(16, int(n_bytes)))
+        self._n_bits = len(self._bits) * 8
+        self._n_hashes = max(1, int(n_hashes))
+        self._retained_symbols: set[str] = set()
+        self.evicted_count: int = 0
+
+    def _bit_indices(self, sym: str) -> list[int]:
+        d = hashlib.sha256(sym.encode("utf-8")).digest()
+        h1 = int.from_bytes(d[:8], "little")
+        h2 = int.from_bytes(d[8:16], "little") | 1
+        return [(h1 + i * h2) % self._n_bits for i in range(self._n_hashes)]
+
+    def record_evicted(self, text: str) -> int:
+        syms = extract_exact_symbols(text)
+        for sym in syms:
+            for bit in self._bit_indices(sym):
+                self._bits[bit >> 3] |= 1 << (bit & 7)
+        self.evicted_count += len(syms)
+        return len(syms)
+
+    def record_retained(self, text: str) -> None:
+        self._retained_symbols.update(extract_exact_symbols(text))
+
+    def _bloom_contains(self, sym: str) -> bool:
+        for bit in self._bit_indices(sym):
+            if not (self._bits[bit >> 3] & (1 << (bit & 7))):
+                return False
+        return True
+
+    def check_query(self, query: str) -> list[str]:
+        spilled = [
+            sym for sym in extract_exact_symbols(query)
+            if sym not in self._retained_symbols and self._bloom_contains(sym)
+        ]
+        return sorted(set(spilled))
+
+    def bytes_used(self) -> int:
+        return len(self._bits)
+
+
+def build_metacog_prompt(question, l2_hits, l1_hits, web_hits, contradictions, uncertainty, *, spilled_symbols: list[str] | None = None) -> str:
     def fmt(hits, label):
         lines = []
         for h in hits:
@@ -143,7 +214,13 @@ def build_metacog_prompt(question, l2_hits, l1_hits, web_hits, contradictions, u
         instruction = ("Apply the L2 framework and ground your answer in any relevant L1 primary evidence; if retrieved snippets are incomplete "
             "for an established foundational concept, draw on verified foundational domain knowledge rather than abstaining unnecessarily, "
             "while still disclosing any detected contradictions and never fabricating specific dates, citations, or unknown 2026 facts.")
-    return (f"Question: {question}\n\nL2 FRAMEWORK EVIDENCE:\n{fmt(l2_hits,'L2')}\n\nL1 PRIMARY EVIDENCE:\n{fmt(l1_hits,'L1')}\n\nWEB EVIDENCE (unverified unless marked verified):\n{fmt(web_hits,'WEB')}\n\nCONTRADICTIONS:\n{contra}\n\nUNCERTAINTY: {uncertainty}\n\n"
+    spill_block = ""
+    if spilled_symbols:
+        spill_block = (
+            f"\n\n[SPILL_GUARD] Evicted symbols referenced by query (missing from active evidence window): "
+            f"{', '.join(spilled_symbols)}. Do NOT guess or fabricate values for these symbols; abstain or request re-fetch."
+        )
+    return (f"Question: {question}\n\nL2 FRAMEWORK EVIDENCE:\n{fmt(l2_hits,'L2')}\n\nL1 PRIMARY EVIDENCE:\n{fmt(l1_hits,'L1')}\n\nWEB EVIDENCE (unverified unless marked verified):\n{fmt(web_hits,'WEB')}\n\nCONTRADICTIONS:\n{contra}\n\nUNCERTAINTY: {uncertainty}{spill_block}\n\n"
             f"Instructions: {instruction}")
 
 def _discover_manifests(primary_dir: Path | None) -> list[Path]:
@@ -238,6 +315,10 @@ def retrieve_metacog_context(
     reranker_model: str | None = None,
     reranker_min_score: float = -1.5,
     max_hops: int = 2,
+    hyde_generator_fn=None,
+    hyde_uncertainty_threshold: float = 0.55,
+    hyde_search_fn=None,
+    enable_spill_guard: bool = True,
 ) -> dict:
     assert_device_safe(device)
     _assert_safe_text(question)
@@ -353,6 +434,7 @@ def retrieve_metacog_context(
         if k not in seen:
             seen.add(k)
             dedup.append(h)
+    evicted_hits: list[dict] = list(dedup[max_l1:])
     l1_hits = dedup[:max_l1]
     bridge_entities: list[str] = []
     hop2_hits_added = 0
@@ -407,9 +489,75 @@ def retrieve_metacog_context(
             pass
     timings["l1_ms"] = round((time.perf_counter() - ts) * 1000, 2)
 
+    # Step 2.5: Confidence-Gated Dense-Only HyDE (only fires when lexical confidence is low)
+    ts_hyde = time.perf_counter()
+    uncertainty = assess_epistemic_uncertainty(question, l1_hits, l2_hits)
+    hyde_fired = False
+    hyde_hits_added = 0
+    if float(uncertainty.get("uncertainty_score", 0.0)) >= float(hyde_uncertainty_threshold) and (
+        hyde_search_fn is not None or bool(vector_index_dirs)
+    ):
+        hyde_fired = True
+        try:
+            if hyde_generator_fn is not None:
+                hyde_query = str(hyde_generator_fn(question) or "").strip()
+            else:
+                phrases = extract_entity_phrases(question, max_phrases=3)
+                hyde_query = f"{question} {' '.join(phrases)}".strip()
+        except Exception:
+            hyde_query = question
+        hyde_raw: list[dict] = []
+        if hyde_query:
+            if hyde_search_fn is not None:
+                try:
+                    hyde_raw = list(hyde_search_fn(hyde_query) or [])
+                except Exception:
+                    hyde_raw = []
+            elif vector_index_dirs:
+                for db in (compact_dbs or []):
+                    _vid = vector_index_dirs.get(str(db))
+                    if Path(db).exists() and _vid and Path(_vid).exists():
+                        try:
+                            from tkg_hybrid_vector_index import hybrid_search_compact_tkg
+                            _hy = hybrid_search_compact_tkg(
+                                Path(db), Path(_vid), fts_q or hyde_query, limit=max(2, max_l1),
+                                allowed_tiers=ALLOWED_TIERS, vector_query=hyde_query,
+                            )
+                            hyde_raw.extend({
+                                "id": h.get("rowid"),
+                                "title": h.get("title", ""),
+                                "body": h.get("body", ""),
+                                "provenance_tier": h.get("provenance_tier", ""),
+                                "retrieval_channels": ["hyde_dense"],
+                            } for h in _hy)
+                        except Exception:
+                            pass
+        existing_l1_keys = {
+            (h.get("body_sha256") or h.get("fact_sha") or "", h.get("title", ""), str(h.get("body", ""))[:80])
+            for h in l1_hits
+        }
+        for h in hyde_raw:
+            if not isinstance(h, dict) or row_is_sealed(json.dumps(h, default=str)):
+                continue
+            h_copy = dict(h)
+            ch = list(h_copy.get("retrieval_channels") or [])
+            if "hyde_dense" not in ch:
+                ch.append("hyde_dense")
+            h_copy["retrieval_channels"] = ch
+            k = (h_copy.get("body_sha256") or h_copy.get("fact_sha") or "", h_copy.get("title", ""), str(h_copy.get("body", ""))[:80])
+            if k not in existing_l1_keys:
+                existing_l1_keys.add(k)
+                if len(l1_hits) < max_l1 + 2:
+                    l1_hits.append(h_copy)
+                    hyde_hits_added += 1
+                else:
+                    evicted_hits.append(h_copy)
+        if hyde_hits_added > 0:
+            uncertainty = assess_epistemic_uncertainty(question, l1_hits, l2_hits)
+    timings["hyde_ms"] = round((time.perf_counter() - ts_hyde) * 1000, 2)
+
     # Step 3: Epistemic calibration + Web Search Fallback + Lane 3 Verified Cache
     ts = time.perf_counter()
-    uncertainty = assess_epistemic_uncertainty(question, l1_hits, l2_hits)
     web_hits: list[dict] = []
     if uncertainty["needs_web_search"] and web_search_fn is not None:
         try:
@@ -438,7 +586,44 @@ def retrieve_metacog_context(
     contradictions = detect_retrieved_contradictions(list(l1_hits) + list(web_hits))
     timings["contradiction_ms"] = round((time.perf_counter() - ts) * 1000, 2)
 
-    prompt = build_metacog_prompt(question, l2_hits, l1_hits, web_hits, contradictions, uncertainty)
+    # Step 4.5: Fail-Closed Whole-Symbol SPILL Bloom Guard (128 B fixed footprint)
+    spill_guard = WholeSymbolSpillGuard(n_bytes=128)
+    spilled_symbols: list[str] = []
+    spill_rehydrated = 0
+    if enable_spill_guard:
+        for eh in evicted_hits:
+            if isinstance(eh, dict):
+                spill_guard.record_evicted(f"{eh.get('title', '')} {eh.get('body', '')}")
+        for h in list(l1_hits) + list(l2_hits) + list(web_hits):
+            if not isinstance(h, dict):
+                continue
+            full_body = str(h.get("body", ""))
+            snippet = _best_evidence_window(question, full_body, max_chars=1200)
+            spill_guard.record_retained(f"{h.get('title', '')} {snippet}")
+            if len(full_body) > len(snippet):
+                spill_guard.record_evicted(full_body)
+        spilled_symbols = spill_guard.check_query(question)
+        if spilled_symbols and evicted_hits:
+            spill_set = set(spilled_symbols)
+            l1_keys = {
+                (h.get("body_sha256") or h.get("fact_sha") or "", h.get("title", ""), str(h.get("body", ""))[:80])
+                for h in l1_hits
+            }
+            for eh in evicted_hits:
+                if not isinstance(eh, dict):
+                    continue
+                eh_syms = set(extract_exact_symbols(f"{eh.get('title', '')} {eh.get('body', '')}"))
+                if eh_syms & spill_set:
+                    ek = (eh.get("body_sha256") or eh.get("fact_sha") or "", eh.get("title", ""), str(eh.get("body", ""))[:80])
+                    if ek not in l1_keys:
+                        l1_keys.add(ek)
+                        l1_hits.append(eh)
+                        spill_rehydrated += 1
+                        eh_snippet = _best_evidence_window(question, str(eh.get("body", "")), max_chars=1200)
+                        spill_guard.record_retained(f"{eh.get('title', '')} {eh_snippet}")
+            spilled_symbols = spill_guard.check_query(question)
+
+    prompt = build_metacog_prompt(question, l2_hits, l1_hits, web_hits, contradictions, uncertainty, spilled_symbols=spilled_symbols)
     timings["total_ms"] = round((time.perf_counter() - t0) * 1000, 2)
     return {
         "l2_hits": l2_hits,
@@ -451,6 +636,11 @@ def retrieve_metacog_context(
         "wrong_acc": 0,
         "bridge_entities": bridge_entities,
         "hop2_hits_added": int(hop2_hits_added),
+        "hyde_fired": bool(hyde_fired),
+        "hyde_hits_added": int(hyde_hits_added),
+        "spilled_symbols": spilled_symbols,
+        "spill_rehydrated": int(spill_rehydrated),
+        "spill_guard_bytes": spill_guard.bytes_used(),
     }
 
 
