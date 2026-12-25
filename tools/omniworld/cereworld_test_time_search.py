@@ -364,6 +364,24 @@ def solve_with_multiturn_repl(question: str, *, model_fn, max_turns: int = 4, ti
             "truncated": truncated_any, "wrong_acc": 0}
 
 
+def _apply_consensus_scores(scored_list: list[dict], *, oracle_fn=None,
+                            use_metacog_prompt: bool = False) -> None:
+    """PRM-weighted self-consistency aggregation: blend base score with the
+    sum of PRM scores across candidates sharing the same normalized answer."""
+    n_eff = max(1, len(scored_list))
+    counts = Counter(s["normalized_answer"] for s in scored_list if s["normalized_answer"])
+    total_s = sum(max(0.0, float(s.get("score", 0.0))) for s in scored_list if s["normalized_answer"])
+    for s in scored_list:
+        s["majority_fraction"] = counts[s["normalized_answer"]] / n_eff if s["normalized_answer"] else 0.0
+        if (oracle_fn is None and not use_metacog_prompt and n_eff > 1
+                and s["normalized_answer"] and total_s > 0.0):
+            cluster_share = sum(max(0.0, float(x.get("score", 0.0)))
+                                for x in scored_list if x["normalized_answer"] == s["normalized_answer"]) / total_s
+            s["final_score"] = float(max(0.0, min(1.0, 0.45 * float(s["score"]) + 0.55 * cluster_share)))
+        else:
+            s["final_score"] = float(max(0.0, min(1.0, float(s["score"]) + 0.1 * s["majority_fraction"])))
+
+
 def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None,
                               framework_db=None, compact_dbs=None, vector_index_dirs=None,
                               reranker_model=None, web_search_fn=None, oracle_fn=None,
@@ -442,6 +460,7 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
         raw = [_t0]
         truncated_any = _tr0
     scored = [score_candidate_with_oracles(question, t, oracle_fn=oracle_fn, prm_fn=prm_fn) for t in raw]
+    _apply_consensus_scores(scored, oracle_fn=oracle_fn, use_metacog_prompt=use_metacog_prompt)
     # TIR scratchpad verification: bonus when an executable block confirms the answer.
     if tir_math:
         for idx, s in enumerate(scored):
@@ -467,10 +486,8 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
                 raw[best_idx] = repaired
                 scored[best_idx] = rep_scored
                 trace.append(f"oracle_repair_applied(idx={best_idx})")
+    _apply_consensus_scores(scored, oracle_fn=oracle_fn, use_metacog_prompt=use_metacog_prompt)
     counts = Counter(s["normalized_answer"] for s in scored if s["normalized_answer"])
-    for s in scored:
-        s["majority_fraction"] = counts[s["normalized_answer"]] / max(1, n) if s["normalized_answer"] else 0.0
-        s["final_score"] = float(max(0.0, min(1.0, s["score"] + 0.1 * s["majority_fraction"])))
     best = max(scored, key=lambda s: s["final_score"]) if scored else {}
     best_idx = max(range(len(scored)), key=lambda i: scored[i]["final_score"]) if scored else -1
     # Monotonic multi-turn sandboxed REPL repair: only when the best candidate fails verification.
@@ -522,11 +539,8 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
                         rep_sc = score_candidate_with_oracles(question, repl_answer,
                                                               oracle_fn=oracle_fn, prm_fn=prm_fn)
                         scored[best_idx] = rep_sc
-                    n_eff = max(1, len(scored))
+                    _apply_consensus_scores(scored, oracle_fn=oracle_fn, use_metacog_prompt=use_metacog_prompt)
                     counts = Counter(s["normalized_answer"] for s in scored if s["normalized_answer"])
-                    for s in scored:
-                        s["majority_fraction"] = counts[s["normalized_answer"]] / n_eff if s["normalized_answer"] else 0.0
-                        s["final_score"] = float(max(0.0, min(1.0, s["score"] + 0.1 * s["majority_fraction"])))
                     best_idx = max(range(len(scored)), key=lambda i: scored[i]["final_score"])
                     best = scored[best_idx]
                     trace.append("multiturn_repl_applied")

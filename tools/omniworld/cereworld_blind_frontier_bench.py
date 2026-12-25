@@ -201,8 +201,10 @@ def compute_layer3_metacog_scorecard(arm_results: dict) -> dict:
         if isinstance(bench, dict) and "truncation_rate" in bench:
             truncations.append(float(bench.get("truncation_rate") or 0.0))
     truncation_rate = max(truncations) if truncations else 0.0
+    inferred_acc = float(simpleqa["accuracy"]) if "accuracy" in simpleqa else max(0.0, 1.0 - hallucination_rate - abstention_rate)
+    useful_truth = max(0.0, min(1.0, inferred_acc + 0.25 * abstention_rate))
     metacog_index = round(100.0 * max(0.0, min(1.0, 0.35 * (1.0 - min(1.0, ece))
-        + 0.35 * (1.0 - hallucination_rate) + 0.30 * (1.0 - truncation_rate))), 2)
+        + 0.35 * useful_truth + 0.30 * (1.0 - truncation_rate))), 2)
     return {
         "ece": ece,
         "hallucination_rate": hallucination_rate,
@@ -364,7 +366,8 @@ def main(argv=None) -> int:
                 return aime_force_arm(q, task)
             r = adaptive_best_of_n_answer(q, model_fn=_fn, primary_manifests=_m, framework_db=_db,
                                           reranker_model=_rer, web_search_fn=_web,
-                                          n_samples=args.n_samples, device=args.device, prm_fn=prm_fn)
+                                          n_samples=args.n_samples, device=args.device,
+                                          prm_fn=None)  # SimpleQA: math/code-only PRM would over-abstain
             return {"answer": r.get("answer") or "I don't know",
                     "calibrated_confidence": float(r.get("calibrated_confidence", 0.5))}
         print(json.dumps(run_blind_frontier_eval({"cereworld_base": base_arm,

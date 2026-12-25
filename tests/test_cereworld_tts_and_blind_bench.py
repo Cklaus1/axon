@@ -334,6 +334,16 @@ class TestLayer3MetacogScorecard(unittest.TestCase):
         self.assertTrue(0 <= card["metacog_index"] <= 100)
         self.assertEqual(card["truthful_or_abstain_rate"], 0.0)
 
+    def test_full_abstention_cannot_inflate_metacog_index(self):
+        # Goodhart guard: 100% abstention (accuracy=0) must score below a genuinely
+        # accurate calibrated arm, never reach 100.0.
+        abstain_all = bench.compute_layer3_metacog_scorecard({
+            "simpleqa": {"accuracy": 0.0, "abstention_rate": 1.0, "hallucination_rate": 0.0, "ece": 0.0}})
+        calibrated = bench.compute_layer3_metacog_scorecard({
+            "simpleqa": {"accuracy": 0.40, "abstention_rate": 0.40, "hallucination_rate": 0.20, "ece": 0.05}})
+        self.assertLess(abstain_all["metacog_index"], 75.0)
+        self.assertLess(abstain_all["metacog_index"], calibrated["metacog_index"])
+
 
 class TestWave10CalibrationAndDisagreementRepl(unittest.TestCase):
     def test_evidence_support_score_and_abstention_gating(self):
@@ -368,6 +378,32 @@ class TestWave10CalibrationAndDisagreementRepl(unittest.TestCase):
         self.assertEqual(cal["wrong_acc"], 0)
         self.assertLess(cal["ece_after"], cal["ece_before"])
         self.assertLess(cal["brier_after"], cal["brier_before"])
+
+    def test_prm_weighted_consensus_beats_singleton_outlier(self):
+        # 3-of-5 consensus cluster (score=0.22 each) beats singleton outlier (score=0.32).
+        state = {"i": 0}
+        replies = ["X", "X", "Y", "X", "Z"]
+        def fn(prompt, temperature=0.0, max_tokens=None):
+            i = state["i"]; state["i"] += 1
+            return replies[i % len(replies)]
+        def prm(q, cand): return 0.22 if "x" in cand.strip().lower() else (0.32 if "y" in cand.strip().lower() else 0.05)
+        r = tts.adaptive_best_of_n_answer(
+            "math problem", model_fn=fn, force_best_of_n=True, use_metacog_prompt=False,
+            n_samples=5, prm_fn=prm)
+        self.assertEqual(str(r["extracted_answer"]).strip().lower(), "x")
+
+    def test_prm_weighted_consensus_breaks_tie_on_score(self):
+        # 2-vs-2 tie broken in favor of the higher-PRM cluster.
+        state = {"i": 0}
+        replies = ["A", "B", "A", "B"]
+        def fn(prompt, temperature=0.0, max_tokens=None):
+            i = state["i"]; state["i"] += 1
+            return replies[i % len(replies)]
+        def prm(q, cand): return 0.30 if "b" in cand.strip().lower() else 0.20
+        r = tts.adaptive_best_of_n_answer(
+            "tie problem", model_fn=fn, force_best_of_n=True, use_metacog_prompt=False,
+            n_samples=4, prm_fn=prm)
+        self.assertEqual(str(r["extracted_answer"]).strip().lower(), "b")
 
     def test_disagreement_repl_passes_top2_candidates_and_adopts_verified(self):
         seen_prompts: list[str] = []
