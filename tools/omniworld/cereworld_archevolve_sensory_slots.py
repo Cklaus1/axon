@@ -193,7 +193,7 @@ def _make_flight_batch(batch_size: int, seq_len: int, gen: torch.Generator, dev:
     return torch.cat([pos, yaw, spd, hp, lvl, zone, hud], dim=-1).to(dev)
 
 
-def _make_counterfactual_batch(batch_size: int, gen: torch.Generator, dev: torch.device) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+def _make_counterfactual_batch(batch_size: int, gen: torch.Generator, dev: torch.device, action_excitation_sigma: float = 0.0) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     # state: [level_norm, xp_norm, fps_norm, stuck_pct, hud_sync, flow, frust, console_err]
     s = torch.rand(batch_size, 8, generator=gen)
     s[:, 2] = 0.6 + 0.4 * s[:, 2]  # healthy fps
@@ -202,6 +202,8 @@ def _make_counterfactual_batch(batch_size: int, gen: torch.Generator, dev: torch
     s[:, 7] = 0.0
     # diff_action: [xp_delta, dmg_delta, spawn_delta, hud_sync_delta, lod_delta, cam_delta]
     a = torch.randn(batch_size, 6, generator=gen) * 0.25
+    if action_excitation_sigma > 0.0:
+        a = (a + action_excitation_sigma * torch.randn(batch_size, 6, generator=gen)).clamp(-3.0, 3.0)
     anomaly = (torch.rand(batch_size, 1, generator=gen) < 0.45).float()
     # Inject real buggy diff patterns (Lv.20 spike, FPS collapse, HUD break)
     bug_mask = anomaly.squeeze(-1) > 0.5
@@ -236,7 +238,8 @@ def train_layer1_sensory_slots(
     assert_safe_target(manifest_out, "layer1_manifest")
 
     bundle = Layer1SensoryBundle().to(dev)
-    opt = torch.optim.AdamW(bundle.parameters(), lr=lr)
+    idm_head = nn.Sequential(nn.Linear(16, 64), nn.SiLU(), nn.Linear(64, 6)).to(dev)
+    opt = torch.optim.AdamW(list(bundle.parameters()) + list(idm_head.parameters()), lr=lr)
     gen = torch.Generator(device="cpu")
     gen.manual_seed(4242)
 
@@ -251,7 +254,7 @@ def train_layer1_sensory_slots(
         loss_codec = F.mse_loss(co["recon"], xf)
 
         # 2. Counterfactual world-diff rollout + anomaly loss
-        s, a, ns, anom = _make_counterfactual_batch(batch_size, gen, dev)
+        s, a, ns, anom = _make_counterfactual_batch(batch_size, gen, dev, action_excitation_sigma=0.35)
         cf = bundle.counterfactual(s, a)
         loss_cf = F.mse_loss(cf["next_state"], ns) + F.binary_cross_entropy_with_logits(cf["anomaly_logit"], anom)
 
@@ -265,7 +268,12 @@ def train_layer1_sensory_slots(
         eye = torch.eye(len(WORLD_IDS), device=dev)
         loss_h_orth = ((gram - eye) ** 2).mean()
 
-        loss = loss_codec + loss_cf + loss_h_cls + 1.5 * loss_h_orth
+        # Training-only A2-JEPA IDM loss: anchor on true (s, ns) -> a and backprop through (s, pred) -> a
+        loss_idm = (
+            0.25 * F.mse_loss(idm_head(torch.cat([s, cf["next_state"]], dim=-1)), a)
+            + 0.25 * F.mse_loss(idm_head(torch.cat([s, ns], dim=-1)), a)
+        )
+        loss = loss_codec + loss_cf + loss_h_cls + 1.5 * loss_h_orth + loss_idm
         opt.zero_grad(set_to_none=True)
         loss.backward()
         opt.step()
@@ -285,6 +293,8 @@ def train_layer1_sensory_slots(
         vcf = bundle.counterfactual(vs, va)
         cf_mse = float(F.mse_loss(vcf["next_state"], vns))
         cf_auc = _roc_auc(vcf["anomaly_prob"], vanom)
+        vcf_alt = bundle.counterfactual(vs, -va)
+        counterfactual_shifted_goal_acc = float(((vcf["next_state"] - vns).pow(2).sum(-1) < (vcf_alt["next_state"] - vns).pow(2).sum(-1)).float().mean().item())
 
         w_eval = torch.arange(len(WORLD_IDS), device=dev)
         vh = bundle.hypernet(w_eval)
@@ -299,6 +309,7 @@ def train_layer1_sensory_slots(
         "codec_codebook_util": codebook_util,
         "counterfactual_mse": round(cf_mse, 5),
         "counterfactual_anomaly_auc": round(cf_auc, 4),
+        "counterfactual_shifted_goal_acc": round(counterfactual_shifted_goal_acc, 4),
         "hypernet_world_acc": round(h_acc, 4),
         "hypernet_orthogonality_sep": h_sep,
     }

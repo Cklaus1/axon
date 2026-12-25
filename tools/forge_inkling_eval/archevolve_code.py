@@ -613,6 +613,36 @@ class CandidateOperator(TokenMixerContract):
         return x + 0.5 * (out + gru_out)
 ''',
 
+    "a2_jepa_excited_idm_world_block": '''
+class CandidateOperator(TokenMixerContract):
+    """A2-JEPA: causal depthwise conv + Householder action-sensitive rotation + SwiGLU residual."""
+    operator_kind = "token_mixer"
+    domain_mode = "world"
+    is_causal = True
+    idm_weight = 0.25
+    action_excite_prob = 0.5
+    sigreg_weight = 0.05
+
+    def __init__(self, d_model: int, n_heads: int = 4):
+        super().__init__(d_model, n_heads)
+        self.conv = nn.Conv1d(d_model, d_model, kernel_size=4, padding=3, groups=d_model)
+        self.house_v = nn.Parameter(torch.randn(d_model))
+        self.act_proj = nn.Linear(d_model, d_model)
+        self.swi_gate = nn.Linear(d_model, d_model)
+        self.swi_up = nn.Linear(d_model, d_model)
+        self.out_proj = nn.Linear(d_model, d_model)
+        self.norm = nn.LayerNorm(d_model)
+
+    def forward(self, x):
+        h = self.norm(x)
+        c = self.conv(h.transpose(1, 2))[:, :, :x.shape[1]].transpose(1, 2)
+        v = F.normalize(self.house_v, dim=-1, eps=1e-6)
+        ha = self.act_proj(c)
+        ha_rot = ha - 2.0 * (ha * v).sum(dim=-1, keepdim=True) * v
+        gated = F.silu(self.swi_gate(ha_rot)) * self.swi_up(ha_rot)
+        return x + self.out_proj(gated)
+''',
+
     "rssm_latent_planner_mixer": '''
 class CandidateOperator(TokenMixerContract):
     """Stochastic RSSM latent planning bottleneck injected causally before token/world readout."""
@@ -2015,10 +2045,19 @@ def _make_induction_lm_batch(batch_size: int, seq_len: int, vocab_size: int, gen
     return x, y
 
 
-def _make_world_batch(batch_size: int, seq_len: int, state_dim: int, n_actions: int, gen: torch.Generator, device: torch.device) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def _make_world_batch(
+    batch_size: int,
+    seq_len: int,
+    state_dim: int,
+    n_actions: int,
+    gen: torch.Generator,
+    device: torch.device,
+    init_state: Optional[torch.Tensor] = None,
+    actions_override: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Stochastic action-conditioned multi-world dynamics batch with real causal action sensitivity."""
-    s = torch.randn(batch_size, state_dim, generator=gen) * 0.4
-    actions = torch.randint(0, n_actions, (batch_size, seq_len), generator=gen)
+    s = init_state.detach().cpu().clone() if init_state is not None else torch.randn(batch_size, state_dim, generator=gen) * 0.4
+    actions = actions_override.detach().cpu().clone() if actions_override is not None else torch.randint(0, n_actions, (batch_size, seq_len), generator=gen)
     states = []
     next_states = []
     # Fixed action impulse matrix
@@ -2169,12 +2208,34 @@ def eval_operator_world(
 
     first_op = model.blocks[0]
     sigreg_w = float(getattr(first_op, 'sigreg_weight', 0.0))
+    idm_w = float(getattr(first_op, "idm_weight", 0.0))
+    excite_p = float(getattr(first_op, "action_excite_prob", 0.0))
+    idm_head = None
+    train_params = list(model.parameters())
+    if idm_w > 0.0:
+        # Training-only A2-JEPA Inverse Dynamics Model (dropped at deployment -> 0 param overhead)
+        idm_head = nn.Sequential(nn.Linear(2 * state_dim, d_model), nn.SiLU(), nn.Linear(d_model, n_actions)).to(device)
+        train_params = list(model.parameters()) + list(idm_head.parameters())
+        opt = torch.optim.AdamW(train_params, lr=lr, weight_decay=0.01)
 
     t0 = time.perf_counter()
     model.train()
     _use_amp = bool(use_bf16 and device.type == "cuda" and torch.cuda.is_bf16_supported())
     for step_idx in range(steps):
         s, a, s_next = _make_world_batch(batch_size, seq_len, state_dim, n_actions, gen_tr, device)
+        if excite_p > 0.0 and batch_size >= 2 and torch.rand((), generator=gen_tr).item() < excite_p:
+            # A2-JEPA Action Excitation: pair twin trajectories from identical initial states
+            # with counterfactual exploratory actions rolled out under exact physics.
+            half_b = batch_size // 2
+            a_shift = torch.randint(1, max(2, n_actions), (half_b, seq_len), generator=gen_tr)
+            a_exc = (a[:half_b].detach().cpu() + a_shift) % n_actions
+            s_exc, a_exc_d, s_next_exc = _make_world_batch(
+                half_b, seq_len, state_dim, n_actions, gen_tr, device,
+                init_state=s[:half_b, 0, :], actions_override=a_exc,
+            )
+            s = torch.cat([s[: batch_size - half_b], s_exc], dim=0)
+            a = torch.cat([a[: batch_size - half_b], a_exc_d], dim=0)
+            s_next = torch.cat([s_next[: batch_size - half_b], s_next_exc], dim=0)
         opt.zero_grad(set_to_none=True)
         with (torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16) if _use_amp else contextlib.nullcontext()):
             if sigreg_w > 0.0 and step_idx % 4 == 0:
@@ -2189,8 +2250,17 @@ def eval_operator_world(
                 loss = loss + model.blocks[0].compute_ctrl_loss(pred.float(), pred_alt.float())
             if sigreg_w > 0.0 and step_idx % 4 == 0:
                 loss = loss + sigreg_w * compute_sigreg_loss(h_ln.float())
+            if idm_w > 0.0 and idm_head is not None:
+                # Anchor IDM to real physics (s, s_next) -> a and backprop through (s, pred) -> a
+                idm_gt = idm_head(torch.cat([s.float(), s_next.float()], dim=-1))
+                idm_pred = idm_head(torch.cat([s.float(), pred.float()], dim=-1))
+                a_flat = a.reshape(-1)
+                loss = loss + idm_w * (
+                    F.cross_entropy(idm_gt.reshape(-1, n_actions), a_flat)
+                    + F.cross_entropy(idm_pred.reshape(-1, n_actions), a_flat)
+                )
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        torch.nn.utils.clip_grad_norm_(train_params, 1.0)
         opt.step()
     if device.type == "cuda":
         torch.cuda.synchronize()
@@ -2204,6 +2274,7 @@ def eval_operator_world(
         mse_1 = float(F.mse_loss(pred1, s_next).item())
         pred_alt = model(s, (a + 1) % n_actions)
         ctrl_delta = float((pred1 - pred_alt).pow(2).mean().sqrt().item())
+        shifted_goal_acc = float(((pred1 - s_next).pow(2).sum(-1) < (pred_alt - s_next).pow(2).sum(-1)).float().mean().item())
         # Autoregressive closed-loop H=16 rollout
         cur = s[:, :1, :]
         errs = []
@@ -2224,6 +2295,7 @@ def eval_operator_world(
         "mse_1": round(mse_1, 5),
         "mse_16": round(mse_16, 5),
         "ctrl_delta": round(ctrl_delta, 4),
+        "shifted_goal_acc": round(shifted_goal_acc, 4),
         "fps": round(fps, 1),
         "wall_s": round(wall_s, 3),
         "iso_score": round(iso_score, 4),
