@@ -910,6 +910,8 @@ unsafe impl Pod for FrameUniforms {}
 #[derive(Clone, Copy, Debug)]
 pub struct ShadowUniforms {
     pub light_view_proj: [[f32; 4]; 4],
+    /// Live motion: [time_s, wind_amp, breath_amp, scar_active]
+    pub anim_params: [f32; 4],
 }
 // SAFETY: repr(C) packed float arrays.
 unsafe impl Zeroable for ShadowUniforms {}
@@ -978,12 +980,27 @@ pub fn compute_shadow_light_view_proj(sun_dir: [f32; 3]) -> [[f32; 4]; 4] {
 }
 
 const SHADOW_PASS_WGSL: &str = r#"
-struct ShadowUniforms { light_view_proj: mat4x4<f32>, };
+struct ShadowUniforms { light_view_proj: mat4x4<f32>, anim_params: vec4<f32>, };
 @group(0) @binding(0) var<uniform> shadow_u: ShadowUniforms;
 struct VsIn { @location(0) pos: vec3<f32>, @location(1) nrm: vec3<f32>, @location(2) col: vec3<f32>, @location(3) uv2: vec2<f32>, };
 @vertex
 fn vs_main(v: VsIn) -> @builtin(position) vec4<f32> {
-    return shadow_u.light_view_proj * vec4<f32>(v.pos, 1.0);
+    var pos = v.pos;
+    let t = shadow_u.anim_params.x;
+    let wind_amp = shadow_u.anim_params.y;
+    let breath_amp = shadow_u.anim_params.z;
+    let scar_active = shadow_u.anim_params.w;
+    if pos.y > 2.0 && (v.col.g > v.col.r * 1.05 || (v.col.r > 0.55 && v.col.b > 0.25 && pos.y > 2.4)) {
+        let hw = clamp((pos.y - 2.0) / 4.5, 0.0, 1.0);
+        pos.x = pos.x + sin(t * 1.85 + pos.x * 0.45 + pos.z * 0.35) * wind_amp * hw;
+        pos.z = pos.z + cos(t * 1.45 + pos.z * 0.50) * (wind_amp * 0.65) * hw;
+    } else if pos.y > 0.35 && pos.y < 2.25 && abs(pos.x) < 16.0 && abs(pos.z) < 16.0 && (v.col.r > 0.55 || v.col.b > 0.55) {
+        pos.y = pos.y + sin(t * 2.4 + pos.x * 1.3) * breath_amp * clamp(pos.y / 1.6, 0.0, 1.0);
+        if scar_active > 0.5 && v.col.r > 0.3 && v.col.g < 0.45 && v.col.b < 0.45 {
+            pos.y = pos.y + sin(t * 4.2) * 0.035;
+        }
+    }
+    return shadow_u.light_view_proj * vec4<f32>(pos, 1.0);
 }
 "#;
 
@@ -1442,7 +1459,7 @@ var<uniform> u: Uniforms;
 var albedo_atlas: texture_2d<f32>;
 @group(0) @binding(2)
 var atlas_sampler: sampler;
-struct ShadowUniforms { light_view_proj: mat4x4<f32> };
+struct ShadowUniforms { light_view_proj: mat4x4<f32>, anim_params: vec4<f32> };
 @group(0) @binding(3)
 var<uniform> shadow_u: ShadowUniforms;
 @group(0) @binding(4)
@@ -1471,11 +1488,26 @@ struct VsOut {
 @vertex
 fn vs_main(v: VsIn) -> VsOut {
     var out: VsOut;
-    let wp = vec4<f32>(v.pos, 1.0);
+    var pos = v.pos;
+    let t = shadow_u.anim_params.x;
+    let wind_amp = shadow_u.anim_params.y;
+    let breath_amp = shadow_u.anim_params.z;
+    let scar_active = shadow_u.anim_params.w;
+    if pos.y > 2.0 && (v.col.g > v.col.r * 1.05 || (v.col.r > 0.55 && v.col.b > 0.25 && pos.y > 2.4)) {
+        let hw = clamp((pos.y - 2.0) / 4.5, 0.0, 1.0);
+        pos.x = pos.x + sin(t * 1.85 + pos.x * 0.45 + pos.z * 0.35) * wind_amp * hw;
+        pos.z = pos.z + cos(t * 1.45 + pos.z * 0.50) * (wind_amp * 0.65) * hw;
+    } else if pos.y > 0.35 && pos.y < 2.25 && abs(pos.x) < 16.0 && abs(pos.z) < 16.0 && (v.col.r > 0.55 || v.col.b > 0.55) {
+        pos.y = pos.y + sin(t * 2.4 + pos.x * 1.3) * breath_amp * clamp(pos.y / 1.6, 0.0, 1.0);
+        if scar_active > 0.5 && v.col.r > 0.3 && v.col.g < 0.45 && v.col.b < 0.45 {
+            pos.y = pos.y + sin(t * 4.2) * 0.035;
+        }
+    }
+    let wp = vec4<f32>(pos, 1.0);
     let cp = u.view_proj * wp;
     let pp = u.prev_view_proj * wp;
     out.clip_pos = cp;
-    out.world_pos = v.pos;
+    out.world_pos = pos;
     out.world_nrm = normalize(v.nrm);
     out.base_col = v.col;
     out.cur_clip = cp;
@@ -1850,7 +1882,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         col = col * factor;
     }
 
-    if is_sky || is_water || (!is_signage && dr > 26u) {
+    if is_sky || is_water || (!is_signage && dr > 52u) {
         let wf = max(1.0, f32(u.width));
         let hf = max(1.0, f32(u.height));
         let aspect = wf / hf;
@@ -1874,9 +1906,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
             col = mix(col, sky_refl, fresnel);
         } else {
             let depth_norm = f32(dr) / 255.0;
-            if depth_norm > 0.105 {
-                let pano_h = sample_pano(normalize(vec3<f32>(dir.x, max(dir.y, -0.02), dir.z)));
-                let fog_t = smoothstep(0.105, 0.215, depth_norm);
+            if depth_norm > 0.215 {
+                let pano_h = sample_pano(dir);
+                let fog_t = smoothstep(0.215, 0.355, depth_norm);
                 let horiz_boost = 1.0 - smoothstep(0.02, 0.25, abs(dir.y));
                 let fog_w = clamp(fog_t * (0.78 + 0.22 * horiz_boost), 0.0, 0.99);
                 col = mix(col, pano_h, fog_w);
@@ -1924,6 +1956,7 @@ pub struct GBufferRenderer3D {
     shadow_bg: wgpu::BindGroup,
     shadow_cache_key: std::sync::Mutex<Option<(usize, [u32; 3])>>,
     sao_cache_key: std::sync::Mutex<Option<(usize, usize, usize, u32, u32)>>,
+    anim_params: std::sync::Mutex<[f32; 4]>,
 }
 
 impl GBufferRenderer3D {
@@ -2541,6 +2574,7 @@ impl GBufferRenderer3D {
             shadow_bg,
             shadow_cache_key: std::sync::Mutex::new(None),
             sao_cache_key: std::sync::Mutex::new(None),
+            anim_params: std::sync::Mutex::new([0.0, 0.08, 0.025, 0.0]),
         })
     }
 
@@ -2662,6 +2696,14 @@ impl GBufferRenderer3D {
     }
 
     /// Upload a triangle mesh once into retained VRAM for zero-allocation multi-frame rendering.
+    pub fn set_anim_params(&self, time_s: f32, wind_amp: f32, breath_amp: f32, scar_active: f32) {
+        if let Ok(mut p) = self.anim_params.lock() {
+            p[0] = time_s;
+            p[1] = wind_amp;
+            p[2] = breath_amp;
+            p[3] = scar_active;
+        }
+    }
     pub fn upload_mesh(&self, vertices: &[Vertex3D], indices: &[u32]) -> Result<GpuMeshHandle, String> {
         if vertices.is_empty() || indices.is_empty() {
             return Err("upload_mesh requires non-empty vertices and indices".into());
@@ -2956,6 +2998,7 @@ impl GBufferRenderer3D {
         self.queue.write_buffer(&pool.ubuf, 0, bytemuck::bytes_of(uniforms));
         let shadow_uniforms = ShadowUniforms {
             light_view_proj: compute_shadow_light_view_proj(uniforms.sun_dir_tod[..3].try_into().unwrap_or([0.0, 1.0, 0.0])),
+            anim_params: *self.anim_params.lock().unwrap_or_else(|e| e.into_inner()),
         };
         self.queue.write_buffer(&self.shadow_ubuf, 0, bytemuck::bytes_of(&shadow_uniforms));
         let shadow_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -3112,12 +3155,11 @@ impl GBufferRenderer3D {
             .lock()
             .map(|g| *g == Some(shadow_key))
             .unwrap_or(false);
-        if !shadow_cached {
-            let shadow_u = ShadowUniforms {
-                light_view_proj: compute_shadow_light_view_proj(sun),
-            };
-            self.queue.write_buffer(&self.shadow_ubuf, 0, bytemuck::bytes_of(&shadow_u));
-        }
+        let shadow_u = ShadowUniforms {
+            light_view_proj: compute_shadow_light_view_proj(sun),
+            anim_params: *self.anim_params.lock().unwrap_or_else(|e| e.into_inner()),
+        };
+        self.queue.write_buffer(&self.shadow_ubuf, 0, bytemuck::bytes_of(&shadow_u));
 
         let pool_ptr = pool as *const FrameSurfacePool as usize;
         let (sw_w, sw_h, has_sao): (u32, u32, u32) = match shadow_ao_qtr {

@@ -1841,6 +1841,7 @@ fn run_daemon() -> Result<(), String> {
                     }
                 };
                 let t_vk = Instant::now();
+                renderer.set_anim_params(frame_counter as f32 / 60.0, 0.075, 0.022, 1.0);
                 match renderer.render_retained_pbr_mesh_packed_gpu_into(
                     pool,
                     &cached.gpu_mesh,
@@ -1903,7 +1904,7 @@ fn run_daemon() -> Result<(), String> {
                         if w_ok {
                             let _ = writeln!(
                                 stdout,
-                                "{{\"ok\":true,\"daemon\":true,\"retained_gpu_pool\":true,\"single_encoder_packed\":true,\"shm_ring\":{},\"shm_slot\":{},\"shadow_cached\":{},\"gpu_sky_composite\":true,\"packed_gbuf\":true,\"world_id\":\"{}\",\"style\":\"{}\",\"season\":\"{}\",\"width\":{},\"height\":{},\"elapsed_ms\":{:.2},\"vulkan_ms\":{:.2},\"motion_vectors_active\":{},\"glb_assets_loaded\":{},\"pbr_atlas_tiles_packed\":{},\"pbr_textured_glbs\":{},\"shadow_map_pcf\":true,\"pano_skybox_loaded\":true,\"pet_mounted\":{},\"districts_populated\":4,\"hdri_loaded\":{},\"splat_vista_count\":{},\"ray_shadows_ao_active\":{},\"lumen_megalights_active\":{},\"deferred_decals_stamped\":0,\"voronoi_shards_active\":{},\"niagara_gpu\":{{\"active_particles\":{},\"drawn_particles\":{},\"depth_collisions\":{},\"bounces\":{},\"gpu_ms\":{:.2}}},\"shallow_water\":{{\"grid\":32,\"center_height\":{:.5}}}}}",
+                                "{{\"ok\":true,\"daemon\":true,\"retained_gpu_pool\":true,\"single_encoder_packed\":true,\"live_gpu_motion\":true,\"shm_ring\":{},\"shm_slot\":{},\"shadow_cached\":{},\"gpu_sky_composite\":true,\"packed_gbuf\":true,\"world_id\":\"{}\",\"style\":\"{}\",\"season\":\"{}\",\"width\":{},\"height\":{},\"elapsed_ms\":{:.2},\"vulkan_ms\":{:.2},\"motion_vectors_active\":{},\"glb_assets_loaded\":{},\"pbr_atlas_tiles_packed\":{},\"pbr_textured_glbs\":{},\"shadow_map_pcf\":true,\"pano_skybox_loaded\":true,\"pet_mounted\":{},\"districts_populated\":4,\"hdri_loaded\":{},\"splat_vista_count\":{},\"ray_shadows_ao_active\":{},\"lumen_megalights_active\":{},\"deferred_decals_stamped\":0,\"voronoi_shards_active\":{},\"niagara_gpu\":{{\"active_particles\":{},\"drawn_particles\":{},\"depth_collisions\":{},\"bounces\":{},\"gpu_ms\":{:.2}}},\"shallow_water\":{{\"grid\":32,\"center_height\":{:.5}}}}}",
                                 used_shm, used_slot, shadow_cached,
                                 world_id, parts[0], season, width, height, ms, vulkan_ms,
                                 motion_vectors_active, cached.glb_loaded, cached.atlas_tiles,
