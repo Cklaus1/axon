@@ -37,8 +37,10 @@ _ABSTAIN_TEXT_PHRASES = (
 
 
 def compute_evidence_support_score(question: str, l1_hits: list[dict] | None,
-                                   web_hits: list[dict] | None = None) -> float:
-    """Lexical support score in [0.10, 1.0] measuring rare-term/year coverage in retrieved hits."""
+                                   web_hits: list[dict] | None = None,
+                                   *, answer_text: str | None = None) -> float:
+    """Grounded lexical support in [0.10, 1.0]: quadratic question coverage, optionally
+    capped by how grounded the candidate answer text is in the retrieved evidence."""
     all_hits = [h for h in (list(l1_hits or []) + list(web_hits or [])) if isinstance(h, dict)]
     if not all_hits:
         return 0.10
@@ -58,7 +60,22 @@ def compute_evidence_support_score(question: str, l1_hits: list[dict] | None,
     ev_text = " ".join(ev_parts).lower()
     matched = sum(1 for tok in distinctive if tok in ev_text)
     coverage = matched / len(distinctive)
-    return round(max(0.10, min(1.0, 0.15 + 0.85 * coverage)), 4)
+    q_score = max(0.10, min(1.0, 0.10 + 0.90 * (coverage ** 2)))
+    if answer_text is not None:
+        a = str(answer_text).strip()
+        if a and not any(ph in a.lower() for ph in _ABSTAIN_TEXT_PHRASES):
+            a_tokens = re.findall(r"[A-Za-z0-9]+", a.lower())
+            ans_distinctive = {tok for tok in a_tokens
+                               if (tok.isdigit() and len(tok) >= 1) or (len(tok) >= 4 and tok not in _EVIDENCE_STOPWORDS)}
+            if not ans_distinctive:
+                ans_distinctive = {tok for tok in a_tokens if len(tok) >= 2}
+            if ans_distinctive:
+                ans_cov = sum(1 for tok in ans_distinctive if tok in ev_text) / len(ans_distinctive)
+                if ans_cov == 0.0:
+                    q_score = min(q_score, 0.20)
+                else:
+                    q_score = min(q_score, 0.20 + 0.80 * ans_cov)
+    return round(q_score, 4)
 
 
 def calibrate_confidence_affine(confidences: list[float], corrects: list[int]) -> dict:
@@ -462,9 +479,11 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
                 (tir_math and float(best.get("score", 0.0)) < 0.75)
         top_disagreeing: list[str] = []
         if oracle_fn is None and not fails:
-            # Clean-prompt fallback: trigger REPL when candidates disagree or no valid answer.
+            # Clean-prompt fallback: trigger REPL only when candidates genuinely disagree
+            # (weak majority) or no valid answer was extracted.
             uniq = {s.get("normalized_answer") for s in scored if s.get("normalized_answer")}
-            fails = (len(uniq) > 1) or (not best.get("normalized_answer"))
+            fails = ((len(uniq) > 1 and float(best.get("majority_fraction", 0.0)) < 0.75)
+                     or (not best.get("normalized_answer")))
             if len(uniq) > 1:
                 norm_to_ext: dict[str, str] = {}
                 for s in scored:
@@ -488,15 +507,25 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
                 else:
                     adopted = bool(repl.get("verified")) and repl.get("extracted_answer") is not None
                 if adopted:
-                    raw[best_idx] = repl_answer
-                    rep_sc = score_candidate_with_oracles(question, repl_answer,
-                                                          oracle_fn=oracle_fn, prm_fn=prm_fn)
-                    if oracle_fn is None and repl.get("verified"):
-                        rep_sc["score"] = float(max(0.0, min(1.0, rep_sc["score"] + 0.25)))
-                    scored[best_idx] = rep_sc
+                    pre_repl_counts = dict(counts)
+                    if oracle_fn is None:
+                        # Majority-preserving: append the verified REPL answer as a fresh
+                        # candidate instead of overwriting the winning CoT candidate.
+                        raw.append(repl_answer)
+                        rep_sc = score_candidate_with_oracles(question, repl_answer,
+                                                              oracle_fn=oracle_fn, prm_fn=prm_fn)
+                        if repl.get("verified") and pre_repl_counts.get(str(rep_sc.get("normalized_answer")), 0) > 0:
+                            rep_sc["score"] = float(min(1.0, float(rep_sc.get("score", 0.0)) + 0.15))
+                        scored.append(rep_sc)
+                    else:
+                        raw[best_idx] = repl_answer
+                        rep_sc = score_candidate_with_oracles(question, repl_answer,
+                                                              oracle_fn=oracle_fn, prm_fn=prm_fn)
+                        scored[best_idx] = rep_sc
+                    n_eff = max(1, len(scored))
                     counts = Counter(s["normalized_answer"] for s in scored if s["normalized_answer"])
                     for s in scored:
-                        s["majority_fraction"] = counts[s["normalized_answer"]] / max(1, n) if s["normalized_answer"] else 0.0
+                        s["majority_fraction"] = counts[s["normalized_answer"]] / n_eff if s["normalized_answer"] else 0.0
                         s["final_score"] = float(max(0.0, min(1.0, s["score"] + 0.1 * s["majority_fraction"])))
                     best_idx = max(range(len(scored)), key=lambda i: scored[i]["final_score"])
                     best = scored[best_idx]
@@ -507,12 +536,13 @@ def adaptive_best_of_n_answer(question: str, *, model_fn, primary_manifests=None
         best = {**best, "final_score": conf}
     else:
         conf = float(best.get("final_score", 0.0))
+    winner_raw = raw[best_idx] if best_idx >= 0 else best.get("extracted_answer")
     if use_metacog_prompt and oracle_fn is None and has_evidence_sources:
-        ev_support = compute_evidence_support_score(question, ctx_l1, ctx_web)
+        ev_support = compute_evidence_support_score(question, ctx_l1, ctx_web,
+                                                    answer_text=winner_raw if isinstance(winner_raw, str) else None)
         conf = min(conf, ev_support)
         trace.append(f"evidence_support={ev_support:.2f}")
     candidates = [{"text": t, **s} for t, s in zip(raw, scored)]
-    winner_raw = raw[best_idx] if best_idx >= 0 else best.get("extracted_answer")
     if use_metacog_prompt and oracle_fn is None and isinstance(winner_raw, str):
         low_ans = winner_raw.strip().lower()
         if not low_ans or any(ph in low_ans for ph in _ABSTAIN_TEXT_PHRASES):

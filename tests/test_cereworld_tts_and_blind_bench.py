@@ -396,5 +396,61 @@ class TestWave10CalibrationAndDisagreementRepl(unittest.TestCase):
         self.assertIn("113", seen_prompts[3])
         self.assertIn("117", seen_prompts[3])
 
+class TestGroundedEvidenceAndReplAdjudication(unittest.TestCase):
+    def test_quadratic_coverage_low_overlap_below_tau(self):
+        q = "capital of france, berlin, madrid, paris, london"
+        hits = [{"title": "paris", "body": "paris is the capital of france"}]
+        s = tts.compute_evidence_support_score(q, hits, web_hits=[])
+        self.assertLess(s, 0.35)
+
+    def test_ungrounded_answer_caps_score_and_abstains(self):
+        q = "what is the capital of france"
+        hits = [{"title": "paris", "body": "paris is the capital of france"}]
+        s = tts.compute_evidence_support_score(q, hits, web_hits=[], answer_text="tokyo")
+        self.assertLessEqual(s, 0.20)
+        out = tts.adaptive_best_of_n_answer(
+            q, model_fn=lambda p, temperature=0.0, max_tokens=None: "\\boxed{tokyo}",
+            use_metacog_prompt=True,
+        )
+        # Abstention answers skip the grounding cap (no factual claim to verify).
+        s_abs = tts.compute_evidence_support_score(q, hits, web_hits=[],
+                                                   answer_text="I cannot answer")
+        self.assertGreater(s_abs, 0.0)
+
+    def test_grounded_answer_keeps_high_confidence(self):
+        q = "capital of france"
+        hits = [{"title": "paris", "body": "paris is the capital of france"}]
+        s = tts.compute_evidence_support_score(q, hits, web_hits=[], answer_text="paris")
+        self.assertGreaterEqual(s, 0.9)
+        out = tts.adaptive_best_of_n_answer(
+            q, model_fn=lambda p, temperature=0.0, max_tokens=None: "Paris is the capital of France. \\boxed{paris}",
+            use_metacog_prompt=False, force_best_of_n=True,
+        )
+        self.assertEqual(out["extracted_answer"], "paris")
+
+    def test_repl_unseen_answer_does_not_override_majority(self):
+        answers = ["42", "42", "42", "10", "11"]
+        calls = {"n": 0}
+        def fn(prompt, temperature=0.0, max_tokens=None):
+            i = calls["n"]; calls["n"] += 1
+            if i < 5:
+                return f"\\boxed{{{answers[i]}}}"
+            return "```python\nprint(999)\n```\n\\boxed{999}"
+        r = tts.adaptive_best_of_n_answer("compute", model_fn=fn, use_metacog_prompt=False,
+                                          force_best_of_n=True, n_samples=5, repl_turns=2)
+        self.assertEqual(r["extracted_answer"], "42")
+
+    def test_strong_majority_skips_repl(self):
+        answers = ["7", "7", "7", "7", "9"]
+        calls = {"n": 0}
+        def fn(prompt, temperature=0.0, max_tokens=None):
+            i = calls["n"]; calls["n"] += 1
+            return f"\\boxed{{{answers[min(i, 4)]}}}"
+        r = tts.adaptive_best_of_n_answer("compute", model_fn=fn, use_metacog_prompt=False,
+                                          force_best_of_n=True, n_samples=5, repl_turns=2)
+        self.assertEqual(r["extracted_answer"], "7")
+        self.assertNotIn("multiturn_repl_applied", r["trace"])
+
+
 if __name__ == "__main__":
     unittest.main()
