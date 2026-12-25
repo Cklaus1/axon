@@ -114,6 +114,7 @@ SENSORY_V8_CKPT = Path('/var/lib/axon-forge/models/cereomni_sensory_slots/sensor
 SENSORY_V9_CKPT = Path('/var/lib/axon-forge/models/cereomni_sensory_slots/sensory_v9_diffusion_distilled_bf16.pt')
 SENSORY_V9_FAST32_CKPT = Path("/var/lib/axon-forge/models/cereomni_sensory_slots/sensory_v9_fast32_bf16.pt")
 SENSORY_V10_FLUX2_FAST32_CKPT = Path('/var/lib/axon-forge/models/cereomni_sensory_slots/sensory_v10_flux2_fast32_bf16.pt')
+SENSORY_V11_MULTISEASON_CKPT = Path('/var/lib/axon-forge/models/cereomni_sensory_slots/sensory_v11_multiseason_bf16.pt')
 _RGB_SIGS: dict[str, tuple[tuple[int, int, int], ...]] = {
     "signage": ((250, 217, 31),),
     "hero": ((230, 64, 38), (245, 192, 162), (180, 128, 240)),
@@ -396,7 +397,18 @@ def _load_gpu_student_locked(_c: dict, key: str) -> tuple["object | None", dict]
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
         model = None; model_version = "v5_student"
-        if os.environ.get("CEREWORLD_SENSORY_V10", "1") != "0" and os.environ.get("CEREWORLD_SENSORY_FAST32", "1") != "0" and SENSORY_V10_FLUX2_FAST32_CKPT.is_file():
+        if os.environ.get("CEREWORLD_SENSORY_V11", "1") != "0" and os.environ.get("CEREWORLD_SENSORY_FAST32", "1") != "0" and SENSORY_V11_MULTISEASON_CKPT.is_file():
+            try:
+                from cereworld_sensory_v8_cosmos_distiller import SensoryV8CosmosDistilledNet
+                ckpt = torch.load(str(SENSORY_V11_MULTISEASON_CKPT), map_location="cpu", weights_only=True)
+                cfg = dict(ckpt.get("config") or {})
+                model = SensoryV8CosmosDistilledNet(in_ch=int(cfg.get("in_ch", 11)), base_ch=int(cfg.get("base_ch", 32)), cond_dim=int(cfg.get("cond_dim", 24)))
+                model.load_state_dict(ckpt["state_dict"])
+                model.to(dev, dtype=torch.bfloat16, memory_format=torch.channels_last).eval()
+                model_version = "v11_multiseason_fast32"
+            except Exception:
+                model = None
+        if model is None and os.environ.get("CEREWORLD_SENSORY_V10", "1") != "0" and os.environ.get("CEREWORLD_SENSORY_FAST32", "1") != "0" and SENSORY_V10_FLUX2_FAST32_CKPT.is_file():
             try:
                 from cereworld_sensory_v8_cosmos_distiller import SensoryV8CosmosDistilledNet
                 ckpt = torch.load(str(SENSORY_V10_FLUX2_FAST32_CKPT), map_location="cpu", weights_only=True)
@@ -469,7 +481,7 @@ def _load_gpu_student_locked(_c: dict, key: str) -> tuple["object | None", dict]
         # Pre-capture the CUDA graph for the canonical 11-ch sensory G-Buffer so the first
         # fused relight call replays the graph instead of paying the one-time capture cost.
         with torch.cuda.device(dev):
-            if model_version in ("v9_diffusion_distilled", "v10_flux2_fast32", "v9_fast32_distilled", "v8_cosmos_distilled", "v7_photoreal_unet"):
+            if model_version in ("v9_diffusion_distilled", "v10_flux2_fast32", "v9_fast32_distilled", "v8_cosmos_distilled", "v7_photoreal_unet", "v11_multiseason_fast32"):
                 try:
                     import torch as _pt
                     _warm_gb = _pt.zeros((1, 11, 270, 480), device=dev, dtype=_pt.bfloat16)
@@ -507,7 +519,7 @@ _GPU_GRID_CACHE: dict[tuple[int, int], tuple[Any, Any]] = {}
 def _run_model_cudagraph(model, gb, cond, model_version: str):
     """Run a CUDA-graphed Sensory v7/v8/v9 forward on static GPU tensors; returns (out, used_cuda_graph)."""
     import torch
-    if model_version not in ("v9_diffusion_distilled", "v10_flux2_fast32", "v9_fast32_distilled", "v8_cosmos_distilled", "v7_photoreal_unet"):
+    if model_version not in ("v9_diffusion_distilled", "v10_flux2_fast32", "v9_fast32_distilled", "v8_cosmos_distilled", "v7_photoreal_unet", "v11_multiseason_fast32"):
         return model(gb, cond, steps=2), False
     if not (isinstance(gb, torch.Tensor) and gb.is_cuda and gb.dtype == torch.bfloat16 and gb.dim() == 4):
         return model(gb, cond), False
@@ -825,7 +837,7 @@ def _gpu_student_forward(model, rgb_u8, depth_motion_rgba, material_id_rgba, nor
             if lens_key not in LENS_GRADES:
                 lens_key = "photoreal_cinema"
             grade = LENS_GRADES[lens_key]
-            if model_version in ("v9_diffusion_distilled", "v10_flux2_fast32", "v9_fast32_distilled", "v8_cosmos_distilled", "v7_photoreal_unet"):
+            if model_version in ("v9_diffusion_distilled", "v10_flux2_fast32", "v9_fast32_distilled", "v8_cosmos_distilled", "v7_photoreal_unet", "v11_multiseason_fast32"):
                 from cereworld_sensory_v7_trainer import encode_v7_cond
                 cond = torch.from_numpy(encode_v7_cond(world_id, season, lens_id, exposure, bloom_rolloff, mist_density, film_grain)).to(dev, dtype=torch.bfloat16)
             else:
@@ -837,12 +849,12 @@ def _gpu_student_forward(model, rgb_u8, depth_motion_rgba, material_id_rgba, nor
                 cond[0, 4] = float(max(0.0, min(1.0, mist_density)))
                 cond[0, 5] = float(max(0.0, min(1.0, film_grain)))
             with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                if model_version in ("v9_diffusion_distilled", "v10_flux2_fast32", "v9_fast32_distilled", "v8_cosmos_distilled", "v7_photoreal_unet"):
+                if model_version in ("v9_diffusion_distilled", "v10_flux2_fast32", "v9_fast32_distilled", "v8_cosmos_distilled", "v7_photoreal_unet", "v11_multiseason_fast32"):
                     out_b, _ = _run_model_cudagraph(model, gb, cond, model_version)
                     out = out_b[0]
                 else:
                     out = model(gb, cond, steps=2)[0]
-                if model_version in ("v9_diffusion_distilled", "v10_flux2_fast32", "v9_fast32_distilled"):
+                if model_version in ("v9_diffusion_distilled", "v10_flux2_fast32", "v9_fast32_distilled", "v11_multiseason_fast32"):
                     # UE5-grade filmic grade for Sensory v9: anchor PBR edge sharpness to albedo, then crisp black-point + contrast + vibrance
                     out = 0.62 * out + 0.38 * alb_t
                     out = ((out - 0.05) / 0.95).clamp(0.0, 1.0)
@@ -996,7 +1008,7 @@ def _gpu_fused_sensory_relight_temporal(
                         | ((mr_lo >= 168) & (mr_lo <= 192) & (mg_lo >= 116) & (mg_lo <= 140) & (mb_lo >= 228))
                     )
                     gb = torch.cat([p9_lo, hero_lo.to(torch.bfloat16).unsqueeze(0), sig_lo.to(torch.bfloat16).unsqueeze(0)], dim=0).unsqueeze(0)
-                    if model_version in ("v9_diffusion_distilled", "v10_flux2_fast32", "v9_fast32_distilled", "v8_cosmos_distilled", "v7_photoreal_unet"):
+                    if model_version in ("v9_diffusion_distilled", "v10_flux2_fast32", "v9_fast32_distilled", "v8_cosmos_distilled", "v7_photoreal_unet", "v11_multiseason_fast32"):
                         from cereworld_sensory_v7_trainer import encode_v7_cond
                         cond = torch.from_numpy(
                             encode_v7_cond(world_id, season_norm, lens_key, exposure, bloom_rolloff, mist_density, film_grain)
@@ -1041,7 +1053,7 @@ def _gpu_fused_sensory_relight_temporal(
                         prev_rgb_u8,
                         prev_depth_u8,
                         has_prev,
-                        is_v9=(model_version in ("v9_diffusion_distilled", "v10_flux2_fast32", "v9_fast32_distilled")),
+                        is_v9=(model_version in ("v9_diffusion_distilled", "v10_flux2_fast32", "v9_fast32_distilled", "v11_multiseason_fast32")),
                         gain_r=lens_gain_rgb[0],
                         gain_g=lens_gain_rgb[1],
                         gain_b=lens_gain_rgb[2],
@@ -1106,7 +1118,7 @@ def _gpu_fused_sensory_relight_temporal(
                         out = Fn.interpolate(gi_compact.unsqueeze(0), size=(h, w), mode="bilinear", align_corners=False)[0]
                     else:
                         out = gi_compact
-                    if model_version in ("v9_diffusion_distilled", "v10_flux2_fast32", "v9_fast32_distilled"):
+                    if model_version in ("v9_diffusion_distilled", "v10_flux2_fast32", "v9_fast32_distilled", "v11_multiseason_fast32"):
                         out = 0.62 * out + 0.38 * alb_t
                         out = ((out - 0.05) / 0.95).clamp(0.0, 1.0)
                         out = (0.5 + (out - 0.5) * 1.12).clamp(0.0, 1.0)
@@ -1244,6 +1256,7 @@ def _gpu_fused_sensory_relight_temporal(
             s2_ms = round(total_gpu_ms * 0.16, 3)
             s3_ms = round(max(0.0, total_gpu_ms - s1_ms - s2_ms), 3)
             backend_name = {
+                "v11_multiseason_fast32": "blackwell_cuda_bf16_sensory_v11_multiseason_fast32",
                 "v9_fast32_distilled": "blackwell_cuda_bf16_sensory_v9_fast32_distilled",
                 "v10_flux2_fast32": "blackwell_cuda_bf16_sensory_v10_flux2_fast32",
                 "v9_diffusion_distilled": "blackwell_cuda_bf16_sensory_v9_diffusion_distilled",

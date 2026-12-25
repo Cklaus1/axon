@@ -1840,7 +1840,17 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let is_signage = mr >= 238u && mg >= 205u && mg <= 229u && mb >= 19u && mb <= 43u;
     let is_water = !is_sky && mr <= 38u && mg >= 105u && mg <= 196u && mb >= 230u;
 
-    if is_sky || is_water {
+    if !is_sky && !is_water && !is_signage && u.has_shadow_ao != 0u && u.sw_w > 0u && u.sw_h > 0u {
+        let sx = min(u.sw_w - 1u, (x * u.sw_w) / u.width);
+        let sy_q = min(u.sw_h - 1u, (y * u.sw_h) / u.height);
+        let sao = sao_buf[sy_q * u.sw_w + sx];
+        let sh = f32(sao & 255u) / 255.0;
+        let ao = f32((sao >> 8u) & 255u) / 255.0;
+        let factor = 0.84 + 0.16 * (sh * 0.55 + ao * 0.45);
+        col = col * factor;
+    }
+
+    if is_sky || is_water || (!is_signage && dr > 26u) {
         let wf = max(1.0, f32(u.width));
         let hf = max(1.0, f32(u.height));
         let aspect = wf / hf;
@@ -1857,20 +1867,21 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let dir = normalize(fwd + right * (ndc_x * aspect * tan_half_fov) + up * (ndc_y * tan_half_fov));
         if is_sky {
             col = sample_pano(dir);
-        } else {
+        } else if is_water {
             let refl_dir = normalize(vec3<f32>(dir.x, abs(dir.y) + 0.08, dir.z));
             let sky_refl = sample_pano(refl_dir);
             let fresnel = clamp(0.22 + 0.65 * pow(1.0 - max(0.0, -dir.y), 3.0), 0.18, 0.85);
             col = mix(col, sky_refl, fresnel);
+        } else {
+            let depth_norm = f32(dr) / 255.0;
+            if depth_norm > 0.105 {
+                let pano_h = sample_pano(normalize(vec3<f32>(dir.x, max(dir.y, -0.02), dir.z)));
+                let fog_t = smoothstep(0.105, 0.215, depth_norm);
+                let horiz_boost = 1.0 - smoothstep(0.02, 0.25, abs(dir.y));
+                let fog_w = clamp(fog_t * (0.78 + 0.22 * horiz_boost), 0.0, 0.99);
+                col = mix(col, pano_h, fog_w);
+            }
         }
-    } else if !is_signage && u.has_shadow_ao != 0u && u.sw_w > 0u && u.sw_h > 0u {
-        let sx = min(u.sw_w - 1u, (x * u.sw_w) / u.width);
-        let sy_q = min(u.sw_h - 1u, (y * u.sw_h) / u.height);
-        let sao = sao_buf[sy_q * u.sw_w + sx];
-        let sh = f32(sao & 255u) / 255.0;
-        let ao = f32((sao >> 8u) & 255u) / 255.0;
-        let factor = 0.84 + 0.16 * (sh * 0.55 + ao * 0.45);
-        col = col * factor;
     }
 
     let ar = to_u8(col.x);
