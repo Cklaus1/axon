@@ -47,6 +47,29 @@ MATH_LORA_ENDPOINT = ("http://127.0.0.1:18309/v1/chat/completions", "qwen4-35b-a
 
 # Cache adapter SHA256 by (path, mtime_ns, size) to avoid re-hashing multi-hundred-MB LoRA files per query.
 _ADAPTER_SHA_CACHE: dict[tuple[str, int, int], str] = {}
+_MATH_LORA_SERVED_CACHE: tuple[float, bool] = (0.0, False)
+_MATH_LORA_SERVED_TTL_S = 60.0
+
+
+def is_math_lora_served(timeout_s: float = 1.0, force_refresh: bool = False) -> bool:
+    """Probe `:18309/v1/models` (cached 60s) to check whether the Math LoRA is actually loaded."""
+    global _MATH_LORA_SERVED_CACHE
+    now = time.monotonic()
+    cached_ts, cached_val = _MATH_LORA_SERVED_CACHE
+    if not force_refresh and cached_ts > 0.0 and (now - cached_ts) < _MATH_LORA_SERVED_TTL_S:
+        return cached_val
+    served = False
+    try:
+        base_url = MATH_LORA_ENDPOINT[0].rsplit("/chat/completions", 1)[0]
+        req = urllib.request.Request(f"{base_url}/models", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+        ids = {str(m.get("id", "")) for m in body.get("data", []) if isinstance(m, dict)}
+        served = MATH_LORA_ENDPOINT[1] in ids
+    except (urllib.error.URLError, TimeoutError, KeyError, ValueError, OSError):
+        served = False
+    _MATH_LORA_SERVED_CACHE = (now, served)
+    return served
 
 
 def resolve_math_adapter_arm(
@@ -367,7 +390,7 @@ def query_local_llm_for_cut_lemmas(
         + list(DEFAULT_ENDPOINTS[: endpoint_offset % 2])
         + list(DEFAULT_ENDPOINTS[2:])
     )
-    if adapter_arm == "math_lora":
+    if adapter_arm == "math_lora" and is_math_lora_served():
         ordered = [MATH_LORA_ENDPOINT] + ordered
     for url, model in ordered:
         payload = json.dumps(
@@ -503,6 +526,7 @@ def _solve_one_neural_item(
         adapter_dir=adapter_dir,
         query_key=f"{item.get('name', '')}::{item.get('goal', '')}",
     )
+    effective_arm = adapter_arm
 
     beam: list[dict[str, Any]] = [
         {
@@ -548,6 +572,14 @@ def _solve_one_neural_item(
                 )
             if backend != "none_available":
                 backend_used = backend
+                if (
+                    adapter_arm == "math_lora"
+                    and proposer_fn is None
+                    and not backend.startswith(MATH_LORA_ENDPOINT[1])
+                ):
+                    effective_arm = "base_fallback"
+                else:
+                    effective_arm = adapter_arm
             if len(lemmas) > 1:
                 lemmas = rank_cut_lemmas_with_prover_champion(
                     str(item.get("goal", "")), list(active_hyps), list(lemmas)
@@ -560,8 +592,8 @@ def _solve_one_neural_item(
                         "domain": item.get("domain"),
                         "goal": item.get("goal"),
                         "backend": backend_used,
-                        "adapter_arm": adapter_arm,
-                        "adapter_sha256": adapter_sha256,
+                        "adapter_arm": effective_arm,
+                        "adapter_sha256": adapter_sha256 if effective_arm == "math_lora" else None,
                         "round": round_idx + 1,
                         "beam_slot": b_idx,
                         "beam_width": beam_width,
@@ -600,8 +632,8 @@ def _solve_one_neural_item(
                             "domain": item.get("domain"),
                             "goal": item.get("goal"),
                             "backend": backend_used,
-                            "adapter_arm": adapter_arm,
-                            "adapter_sha256": adapter_sha256,
+                            "adapter_arm": effective_arm,
+                            "adapter_sha256": adapter_sha256 if effective_arm == "math_lora" else None,
                             "round": round_idx + 1,
                             "beam_slot": b_idx,
                             "beam_width": beam_width,
@@ -614,8 +646,8 @@ def _solve_one_neural_item(
                     )
                     return {
                         "backend": backend_used,
-                        "adapter_arm": adapter_arm,
-                        "adapter_sha256": adapter_sha256,
+                        "adapter_arm": effective_arm,
+                        "adapter_sha256": adapter_sha256 if effective_arm == "math_lora" else None,
                         "beam_states_explored": beam_states_explored,
                         "proved_record": {
                             "id": f"neural_sym.{item['name']}",
@@ -625,7 +657,7 @@ def _solve_one_neural_item(
                             "statement_sha256": hashlib.sha256(item["goal"].encode()).hexdigest(),
                             "interestingness_score": 0.95 if len(winning_chain) > 1 else 0.94,
                             "method": (
-                                f"O_neural({backend}, arm={adapter_arm}, r{round_idx + 1}, "
+                                f"O_neural({backend}, arm={effective_arm}, r{round_idx + 1}, "
                                 f"beam={beam_states_explored}, chain={len(winning_chain)}) "
                                 f"cuts[{chain_str}] -> Layer0 Verified"
                             ),
@@ -637,8 +669,8 @@ def _solve_one_neural_item(
                             "item_name": item["name"],
                             "vars": item.get("vars", []),
                             "hypotheses": list(item.get("hypotheses", [])),
-                            "adapter_arm": adapter_arm,
-                            "adapter_sha256": adapter_sha256,
+                            "adapter_arm": effective_arm,
+                            "adapter_sha256": adapter_sha256 if effective_arm == "math_lora" else None,
                             "ts_et": ts_et,
                         },
                         "falsified_lemmas": falsified_lemmas,
@@ -661,7 +693,7 @@ def _solve_one_neural_item(
                             "exact_counterexample": ce,
                             "reward": -1.0,
                             "taint": "verified_o1_counterexample",
-                            "adapter_arm": adapter_arm,
+                            "adapter_arm": effective_arm,
                             "ts_et": ts_et,
                         }
                     )
@@ -704,8 +736,8 @@ def _solve_one_neural_item(
                     "domain": item.get("domain"),
                     "goal": item.get("goal"),
                     "backend": backend_used,
-                    "adapter_arm": adapter_arm,
-                    "adapter_sha256": adapter_sha256,
+                    "adapter_arm": effective_arm,
+                    "adapter_sha256": adapter_sha256 if effective_arm == "math_lora" else None,
                     "round": round_idx + 1,
                     "beam_slot": b_idx,
                     "beam_width": beam_width,
@@ -760,8 +792,8 @@ def _solve_one_neural_item(
 
     return {
         "backend": backend_used,
-        "adapter_arm": adapter_arm,
-        "adapter_sha256": adapter_sha256,
+        "adapter_arm": effective_arm,
+        "adapter_sha256": adapter_sha256 if effective_arm == "math_lora" else None,
         "beam_states_explored": beam_states_explored,
         "proved_record": None,
         "falsified_lemmas": falsified_lemmas,

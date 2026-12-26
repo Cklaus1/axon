@@ -41,10 +41,12 @@ import axon_math_impact_rubric as _impact_rubric  # noqa: E402
 from axon_math_neural_proposer import (  # noqa: E402
     DEFAULT_ENDPOINTS,
     DEFAULT_MATH_LORA_DIR,
+    MATH_LORA_ENDPOINT,
     _guard_not_frozen,
     _is_trivial_or_duplicate_cut,
     find_axon_proof_bin,
     is_axon_ast_compatible_item,
+    is_math_lora_served,
     resolve_math_adapter_arm,
 )
 
@@ -437,8 +439,8 @@ def _call_llm_json(
         + list(DEFAULT_ENDPOINTS[: endpoint_offset % 2])
         + list(DEFAULT_ENDPOINTS[2:])
     )
-    if adapter_arm == "math_lora":
-        ordered = [("http://127.0.0.1:18309/v1/chat/completions", "qwen4-35b-axon-math-lora-v1")] + ordered
+    if adapter_arm == "math_lora" and is_math_lora_served():
+        ordered = [MATH_LORA_ENDPOINT] + ordered
     for url, model in ordered:
         payload = json.dumps(
             {
@@ -709,10 +711,21 @@ def run_math_dream_cycle(
             )
             continue
         seen_hashes.add(sh)
+        eff_arm = (
+            "base_fallback"
+            if (
+                arm == "math_lora"
+                and dreamer_fn is None
+                and bk
+                and bk != "none_available"
+                and not str(bk).startswith(MATH_LORA_ENDPOINT[1])
+            )
+            else arm
+        )
         cand["_backend"] = bk
         cand["_bridge"] = br
-        cand["_adapter_arm"] = arm
-        cand["_adapter_sha256"] = sha
+        cand["_adapter_arm"] = eff_arm
+        cand["_adapter_sha256"] = sha if eff_arm == "math_lora" else None
         valid_candidates.append(cand)
 
     # Phase 3: Layer-0 Reality Check

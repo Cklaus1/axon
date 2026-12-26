@@ -1717,6 +1717,23 @@ def run_adaptive_daemon(
         except Exception as exc:
             lean4_crosscheck_report = {"error": str(exc)[:160], "ok": False}
 
+    # Wave 32B (Gap 4): Auto-import Layer-0 verified I2+/I3+/I4+ winners into AMDB so AMDB Decls compounds!
+    winners_imported_total = 0
+    for winner_src in (
+        discoveries_path.parent / "HIGH_IMPACT_LEDGER.jsonl",
+        discoveries_path.parent / "dreamed_theorems.jsonl",
+    ):
+        if winner_src.is_file():
+            try:
+                imp = _run_json([str(bin_path), "import-winners", str(winner_src), str(amdb_path)])
+                winners_imported_total += int(imp.get("imported", 0))
+                if imp.get("total_decls") is not None:
+                    last_cycle["amdb_decls"] = int(imp["total_decls"])
+                if imp.get("merkle_root"):
+                    last_cycle["amdb_merkle_root"] = str(imp["merkle_root"])
+            except Exception:
+                pass
+
     summary = {
         "schema": SCHEMA,
         "ts_et": ts_et,
@@ -1730,6 +1747,7 @@ def run_adaptive_daemon(
         "amdb_path": str(amdb_path),
         "amdb_decls": last_cycle.get("amdb_decls"),
         "amdb_merkle_root": last_cycle.get("amdb_merkle_root"),
+        "winners_imported_to_amdb": winners_imported_total,
         "coherence_ok": last_cycle.get("coherence_ok"),
         "theorems_proved_last_cycle": last_cycle.get("theorems_proved"),
         "conjectures_disproved_last_cycle": last_cycle.get("conjectures_disproved"),

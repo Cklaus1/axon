@@ -9,6 +9,8 @@ lowers algebraic, number-theoretic (`≠`, `∣`, `%`, `Finset.range` sums), and
 from __future__ import annotations
 
 import argparse
+import ast
+from fractions import Fraction
 import json
 import os
 import re
@@ -398,6 +400,11 @@ def _normalize_pred(raw: str) -> str | None:
         s = f"(({em_even.group(1).strip()}) % 2) == 0"
     elif em_odd:
         s = f"(({em_odd.group(1).strip()}) % 2) == 1"
+    # Rewrite `IsSquare (expr)` -> exact non-negative square check `((expr) >= 0) && ((floor(sqrt(expr)) ^ 2) == (expr))`
+    m_isq = re.match(r"^IsSquare\s*\(([^()]+)\)\s*$", s)
+    if m_isq:
+        inner = m_isq.group(1).strip()
+        s = f"(({inner}) >= 0) && ((floor(sqrt({inner})) ^ 2) == ({inner}))"
     # Rewrite negated Lean divisibility `¬(d ∣ expr)` or `¬ d ∣ expr` -> `((expr) % (d)) != 0` BEFORE `_DIVIDES_RE`!
     ndm = re.match(r"^¬\s*\(?\s*([^∣()]+?)\s*∣\s*(.+?)\s*\)?\s*$", s)
     if ndm:
@@ -697,8 +704,45 @@ def _apply_sequence_lowering(
             u0 = f"{fn}__0"
             def _sub_arith(s: str, _fn: str = fn, _u0: str = u0, _c: str = c_str) -> str:
                 s = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\.succ\b", r"(\1 + 1)", s)
-                s = re.sub(rf"\b{re.escape(_fn)}\s+(\([^()]+\)|[A-Za-z0-9_]+)", rf"({_u0} + {_c} * (\1))", s)
-                return s
+                # Balanced-paren argument matcher so `u (2 * (k + 1))` lowers cleanly!
+                pat = re.compile(rf"\b{re.escape(_fn)}\s+")
+                out = s
+                pos = 0
+                while True:
+                    m = pat.search(out, pos)
+                    if not m:
+                        break
+                    start = m.start()
+                    arg_start = m.end()
+                    if arg_start >= len(out):
+                        break
+                    if out[arg_start] == "(":
+                        depth = 0
+                        end = arg_start
+                        while end < len(out):
+                            if out[end] == "(":
+                                depth += 1
+                            elif out[end] == ")":
+                                depth -= 1
+                                if depth == 0:
+                                    end += 1
+                                    break
+                            end += 1
+                        if depth != 0:
+                            pos = arg_start + 1
+                            continue
+                        arg = out[arg_start:end]
+                    else:
+                        m_tok = re.match(r"[A-Za-z0-9_]+", out[arg_start:])
+                        if not m_tok:
+                            pos = arg_start + 1
+                            continue
+                        arg = m_tok.group(0)
+                        end = arg_start + len(arg)
+                    repl = f"({_u0} + {_c} * ({arg}))"
+                    out = out[:start] + repl + out[end:]
+                    pos = start + len(repl)
+                return out
             next_lines = [f"{u0} : {cod_sym}"]
             for idx, ln in enumerate(cur_lines):
                 if idx == r_idx or idx in decl_idxs:
@@ -868,15 +912,104 @@ def _apply_divisor_finset_unfolding(
     return kept, cur_goal
 
 
+def _eval_rat_ast(node: ast.AST, env: dict[str, Fraction]) -> Fraction | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int):
+        return Fraction(node.value)
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        v = _eval_rat_ast(node.operand, env)
+        return -v if v is not None else None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd):
+        return _eval_rat_ast(node.operand, env)
+    if isinstance(node, ast.BinOp):
+        a = _eval_rat_ast(node.left, env)
+        b = _eval_rat_ast(node.right, env)
+        if a is None or b is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return a + b
+        if isinstance(node.op, ast.Sub):
+            return a - b
+        if isinstance(node.op, ast.Mult):
+            return a * b
+        if isinstance(node.op, ast.Div):
+            return a / b if b != 0 else None
+        if isinstance(node.op, ast.Pow) and b.denominator == 1 and 0 <= b.numerator <= 8:
+            return a ** b.numerator
+    return None
+
+
+def _find_exact_poly_witness(
+    expr_ascii: str, var_names: list[str], target_val: Fraction
+) -> dict[str, Fraction] | None:
+    """Search exact small rational witnesses `w` with `expr(w) == target_val` (zero trust: Layer-0 re-verifies!)."""
+    py_src = expr_ascii.replace("^", "**")
+    try:
+        tree = ast.parse(py_src, mode="eval").body
+    except SyntaxError:
+        return None
+    if len(var_names) == 1:
+        vn = var_names[0]
+        cands: list[Fraction] = [Fraction(i) for i in range(-16, 17)]
+        for q in (2, 3, 4, 5, 6, 8):
+            for p in range(-24, 25):
+                if p % q != 0:
+                    cands.append(Fraction(p, q))
+        for w in cands:
+            val = _eval_rat_ast(tree, {vn: w})
+            if val is not None and val == target_val:
+                return {vn: w}
+    elif len(var_names) == 2:
+        v1, v2 = var_names
+        cands2 = [Fraction(i) for i in range(-6, 7)] + [Fraction(p, 2) for p in range(-7, 8, 2)]
+        for w1 in cands2:
+            for w2 in cands2:
+                val = _eval_rat_ast(tree, {v1: w1, v2: w2})
+                if val is not None and val == target_val:
+                    return {v1: w1, v2: w2}
+    return None
+
+
+def _parse_const_fraction(s: str) -> Fraction | None:
+    cleaned = s.strip()
+    if cleaned.startswith("(") and cleaned.endswith(")"):
+        cleaned = cleaned[1:-1].strip()
+    try:
+        tree = ast.parse(cleaned.replace("^", "**"), mode="eval").body
+    except SyntaxError:
+        return None
+    return _eval_rat_ast(tree, {})
+
+
+def _format_fraction_ascii(f: Fraction) -> str:
+    if f.denominator == 1:
+        return f"({f.numerator})" if f.numerator < 0 else str(f.numerator)
+    return f"({f.numerator} / {f.denominator})"
+
+
+def _normalize_expr(raw: str) -> str | None:
+    np = _normalize_pred(f"({raw.strip()}) = 0")
+    if not np:
+        return None
+    for suf in (" = 0", " == 0"):
+        if np.endswith(suf):
+            inner = np[: -len(suf)].strip()
+            return inner[1:-1].strip() if inner.startswith("(") and inner.endswith(")") else inner
+    return None
+
+
 def _peel_goal_quantifiers_and_specials(
     goal_raw: str,
     vars_out: list[list[str]],
     hyps_out: list[str],
 ) -> str | None:
-    """Faithfully peel leading `∀` binders, concrete `ℕ` `IsLeast`, bounded `∃`, and Peano `Finset.range n`
-    induction into Layer-0 AST without dropping any mathematical obligation."""
+    """Faithfully peel leading `∀` binders, concrete `ℕ`/`ℤ` `IsLeast`/`IsGreatest`, certified polynomial
+    `IsLeast`/`IsGreatest`, quadratic `Set.Icc`, bounded `∃`, and Peano `Finset.range n` induction into
+    Layer-0 AST without dropping any mathematical obligation."""
     g = goal_raw.strip()
     existing_vars = {v[0] for v in vars_out}
+    nat_vars = {v[0] for v in vars_out if v[1] == "nat"}
 
     # 1. Peel leading `∀` binders: `∀ x > 0, P`, `∀ n ≥ 1, P`, `∀ (x : ℝ), P`
     for _ in range(4):
@@ -889,6 +1022,8 @@ def _peel_goal_quantifiers_and_specials(
             if v not in existing_vars:
                 vars_out.append([v, dom])
                 existing_vars.add(v)
+                if dom == "nat":
+                    nat_vars.add(v)
             op_ascii = ">=" if op == "≥" else ("<=" if op == "≤" else op)
             hyps_out.append(f"{v} {op_ascii} {bound}")
             g = rest
@@ -901,6 +1036,8 @@ def _peel_goal_quantifiers_and_specials(
                 if vn.isidentifier() and vn not in existing_vars:
                     vars_out.append([vn, dom])
                     existing_vars.add(vn)
+                    if dom == "nat":
+                        nat_vars.add(vn)
             g = rest
             continue
         break
@@ -915,12 +1052,19 @@ def _peel_goal_quantifiers_and_specials(
             if np:
                 return f"filter_sum({var}, 0, {hi}, {np}, 1) >= 1"
 
-    # 3. Concrete ℕ `IsLeast {x | P(x)} K` (`0 <= K <= 500`): iff `P(K) && ∀ x < K, ¬P(x)`
+    # 3a. Concrete ℕ `IsLeast {x | P(x)} K` (`0 <= K <= 8000`, guarded to ℕ-compatible predicates)
     m_least = re.match(r"^IsLeast\s*\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\|\s*(.+?)\}\s*(\d+)\s*$", g)
     if m_least:
         var, pred_raw, k_s = m_least.group(1), m_least.group(2).strip(), m_least.group(3)
         k_val = int(k_s)
-        if 0 <= k_val <= 500:
+        is_nat_pred = (
+            "∃" not in pred_raw
+            and (
+                var in nat_vars
+                or bool(re.search(rf"\b0\s*<\s*{re.escape(var)}\b|%|MOD|∣|!|Nat\.", pred_raw))
+            )
+        )
+        if is_nat_pred and 0 <= k_val <= 8000:
             np = _normalize_pred(pred_raw)
             if np:
                 p_at_k = re.sub(rf"\b{re.escape(var)}\b", str(k_val), np)
@@ -928,8 +1072,128 @@ def _peel_goal_quantifiers_and_specials(
                     return p_at_k
                 return f"({p_at_k}) && (filter_sum({var}, 0, {k_val - 1}, {np}, 1) == 0)"
 
-    # 4. Exact Peano induction for `n : ℕ ⊢ [↑](∑ k ∈ Finset.range n, body(k)) = F(n)` (where `n` is not free in `body`)
-    nat_vars = {v[0] for v in vars_out if v[1] == "nat"}
+    # 3b. Negative ℤ `IsGreatest {x | x < 0 ∧ P(x)} (-K)` (`1 <= K <= 8000`)
+    m_neg_gr = re.match(
+        r"^IsGreatest\s*\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\|\s*\1\s*<\s*0\s*∧\s*(.+?)\}\s*\(\s*-\s*(\d+)\s*\)\s*$",
+        g,
+    )
+    if m_neg_gr:
+        var, pred_raw, k_s = m_neg_gr.group(1), m_neg_gr.group(2).strip(), m_neg_gr.group(3)
+        k_val = int(k_s)
+        if 1 <= k_val <= 8000 and "∃" not in pred_raw:
+            np = _normalize_pred(pred_raw)
+            if np:
+                p_at_neg_k = re.sub(rf"\b{re.escape(var)}\b", f"(-{k_val})", np)
+                if k_val == 1:
+                    return p_at_neg_k
+                p_at_neg_j = re.sub(rf"\b{re.escape(var)}\b", "(-axon_j)", np)
+                return f"({p_at_neg_k}) && (filter_sum(axon_j, 1, {k_val - 1}, {p_at_neg_j}, 1) == 0)"
+
+    # 3c. Certified polynomial `IsLeast {y | ∃ x [z], y = E} K` or `E = y` -> universal `E >= K` AND exact witness `E(w) == K`
+    m_poly_least = re.match(
+        r"^IsLeast\s*\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\|\s*∃\s+([A-Za-z_][A-Za-z0-9_ ]*?)\s*,\s*(.+?)\}\s*(.+)$",
+        g,
+    )
+    if m_poly_least:
+        y_var, ex_vars_s, body_eq, k_raw = (
+            m_poly_least.group(1),
+            m_poly_least.group(2).strip(),
+            m_poly_least.group(3).strip(),
+            m_poly_least.group(4).strip(),
+        )
+        ex_vars = [v for v in ex_vars_s.split() if v.isidentifier()]
+        k_frac = _parse_const_fraction(k_raw)
+        if 1 <= len(ex_vars) <= 2 and k_frac is not None and "=" in body_eq and "≤" not in body_eq and "≥" not in body_eq:
+            lhs_e, rhs_e = [p.strip() for p in body_eq.split("=", 1)]
+            expr_raw = rhs_e if lhs_e == y_var else (lhs_e if rhs_e == y_var else None)
+            if expr_raw is not None:
+                expr_norm = _normalize_expr(expr_raw)
+                k_norm = _format_fraction_ascii(k_frac)
+                if expr_norm:
+                    wit = _find_exact_poly_witness(expr_norm, ex_vars, k_frac)
+                    if wit is not None:
+                        for ev in ex_vars:
+                            if ev not in existing_vars:
+                                vars_out.append([ev, "real"])
+                                existing_vars.add(ev)
+                        expr_at_w = expr_norm
+                        for ev, wf in wit.items():
+                            expr_at_w = re.sub(rf"\b{re.escape(ev)}\b", _format_fraction_ascii(wf), expr_at_w)
+                        return f"(({expr_norm}) >= ({k_norm})) && (({expr_at_w}) == ({k_norm}))"
+
+    # 3d. Certified polynomial `IsGreatest {c | ∃ x, A(x) + c = 0} K` -> universal `A(x) + K >= 0` AND witness `A(w) + K == 0`
+    m_poly_gr = re.match(
+        r"^IsGreatest\s*\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\|\s*∃\s+([A-Za-z_][A-Za-z0-9_]*)\s*,\s*(.+?)\s*\+\s*\1\s*=\s*0\s*\}\s*(.+)$",
+        g,
+    )
+    if m_poly_gr:
+        _c_var, x_var, a_raw, k_raw = (
+            m_poly_gr.group(1),
+            m_poly_gr.group(2),
+            m_poly_gr.group(3).strip(),
+            m_poly_gr.group(4).strip(),
+        )
+        k_frac = _parse_const_fraction(k_raw)
+        a_norm = _normalize_expr(a_raw)
+        if k_frac is not None and a_norm:
+            wit = _find_exact_poly_witness(a_norm, [x_var], -k_frac)
+            if wit is not None:
+                if x_var not in existing_vars:
+                    vars_out.append([x_var, "real"])
+                    existing_vars.add(x_var)
+                k_norm = _format_fraction_ascii(k_frac)
+                a_at_w = re.sub(rf"\b{re.escape(x_var)}\b", _format_fraction_ascii(wit[x_var]), a_norm)
+                return f"((({a_norm}) + ({k_norm})) >= 0) && ((({a_at_w}) + ({k_norm})) == 0)"
+
+    # 3e. Monic quadratic interval `{x | P(x) ≤ C} = Set.Icc A B` -> `A <= B && P(x) - C == (x - A) * (x - B)`
+    m_icc_eq = re.match(
+        r"^\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\|\s*(.+?)\s*≤\s*(.+?)\s*\}\s*=\s*Set\.Icc\s+(\([^()]+\)|-?\d+)\s+(\([^()]+\)|-?\d+)\s*$",
+        g,
+    )
+    if m_icc_eq:
+        var, lhs_raw, rhs_raw, a_raw, b_raw = (
+            m_icc_eq.group(1),
+            m_icc_eq.group(2).strip(),
+            m_icc_eq.group(3).strip(),
+            m_icc_eq.group(4).strip(),
+            m_icc_eq.group(5).strip(),
+        )
+        p_norm = _normalize_expr(lhs_raw)
+        c_norm = _normalize_expr(rhs_raw)
+        a_norm = _normalize_expr(a_raw)
+        b_norm = _normalize_expr(b_raw)
+        if p_norm and c_norm and a_norm and b_norm:
+            if var not in existing_vars:
+                vars_out.append([var, "real"])
+                existing_vars.add(var)
+            return f"(({a_norm}) <= ({b_norm})) && ((({p_norm}) - ({c_norm})) == ((({var}) - ({a_norm})) * (({var}) - ({b_norm}))))"
+
+    # 4a. 2-sum Peano induction: `n : ℕ ⊢ ∑ k ∈ Finset.range n, body(k) = (∑ k ∈ Finset.range n, k) ^ p`
+    m_ind2 = re.match(
+        r"^∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*Finset\.range\s+([A-Za-z_][A-Za-z0-9_]*)\s*,\s*(.+?)\s*=\s*\(\s*∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*Finset\.range\s+\2\s*,\s*\4\s*\)\s*\^\s*(\d+)\s*$",
+        g,
+    )
+    if m_ind2:
+        k_var, n_var, body_raw, _k2, p_s = (
+            m_ind2.group(1),
+            m_ind2.group(2),
+            m_ind2.group(3).strip(),
+            m_ind2.group(4),
+            m_ind2.group(5),
+        )
+        p_int = int(p_s)
+        if n_var in nat_vars and k_var != n_var and 1 <= p_int <= 4 and not re.search(rf"\b{re.escape(n_var)}\b", body_raw):
+            body_at_n = re.sub(rf"\b{re.escape(k_var)}\b", n_var, body_raw)
+            tri_n = f"(({n_var} * ({n_var} - 1)) / 2)"
+            tri_np1 = f"((({n_var} + 1) * {n_var}) / 2)"
+            s_base = _normalize_pred("0 = ((0 * (0 - 1)) / 2)")
+            s_step = _normalize_pred(f"{tri_n} + {n_var} = {tri_np1}")
+            l_base = _normalize_pred(f"0 = ((0 * (0 - 1)) / 2) ^ {p_int}")
+            l_step = _normalize_pred(f"({tri_n} ^ {p_int}) + ({body_at_n}) = ({tri_np1} ^ {p_int})")
+            if s_base and s_step and l_base and l_step:
+                return f"({s_base}) && ({s_step}) && ({l_base}) && ({l_step})"
+
+    # 4b. Exact Peano induction for `n : ℕ ⊢ [↑](∑ k ∈ Finset.range n, body(k)) = F(n)` (where `n` is not free in `body`)
     m_ind = re.match(
         r"^(↑\s*\(\s*)?∑\s+([A-Za-z_][A-Za-z0-9_]*)\s*∈\s*Finset\.range\s+([A-Za-z_][A-Za-z0-9_]*)\s*,\s*(.+?)\s*=\s*(.+)$",
         g,
@@ -988,7 +1252,9 @@ def parse_goal_state_to_batch_item(
         else:
             merged_lines.append(ln)
 
-    merged_lines, goal_unfolded = _apply_closed_form_unfolding(merged_lines, " ".join(goal_raw.splitlines()))
+    merged_lines = [re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\.succ\b", r"(\1 + 1)", ln) for ln in merged_lines]
+    goal_raw_joined = re.sub(r"\b([A-Za-z_][A-Za-z0-9_]*)\.succ\b", r"(\1 + 1)", " ".join(goal_raw.splitlines()))
+    merged_lines, goal_unfolded = _apply_closed_form_unfolding(merged_lines, goal_raw_joined)
     merged_lines, goal_unfolded = _apply_divisor_finset_unfolding(merged_lines, goal_unfolded)
     merged_lines, goal_unfolded = _apply_sequence_lowering(merged_lines, goal_unfolded)
 
@@ -1333,6 +1599,15 @@ def self_test() -> int:
         ("is_least_mod47", "⊢ IsLeast {x | 30 * x ≡ 42 [MOD 47]} 39"),
         ("exists_mod398", "⊢ ∃ n < 398, n * 7 % 398 = 1"),
         ("peano_sum_odds", "n : ℕ\n⊢ ∑ k ∈ Finset.range n, (2 * k + 1) = n ^ 2"),
+        ("is_square_card", "⊢ {b ∈ Finset.Icc 1 9 | IsSquare (10 * b + 6)}.card = 2"),
+        ("is_greatest_neg_mod", "⊢ IsGreatest {x | x < 0 ∧ 24 * x % 1199 = 15} (-449)"),
+        ("is_least_quad", "⊢ IsLeast {y | ∃ x, y = x ^ 2 - 6 * x + 13} 4"),
+        ("is_least_2var_sos", "⊢ IsLeast {v | ∃ x y, (x * y - 1) ^ 2 + (x + y) ^ 2 = v} 1"),
+        ("is_greatest_quad_c", "⊢ IsGreatest {c | ∃ x, 2 * x ^ 2 + 5 * x + c = 0} (25 / 8)"),
+        ("quad_set_icc", "⊢ {x | x ^ 2 - 5 * x - 4 ≤ 10} = Set.Icc (-2) 7"),
+        ("peano_sum_cubes", "n : ℕ\n⊢ ∑ k ∈ Finset.range n, k ^ 3 = (∑ k ∈ Finset.range n, k) ^ 2"),
+        ("seq_succ_sum", "u : ℕ → ℚ\nh₀ : ∀ (n : ℕ), u (n + 1) = u n + 1\nh₁ : ∑ k ∈ Finset.range 98, u k.succ = 137\n⊢ ∑ k ∈ Finset.range 49, u (2 * k.succ) = 93"),
+        ("is_least_large_6710", "r : ℕ\nh₀ : r = 1342 % 13\n⊢ IsLeast {n | 0 < n ∧ 1342 ∣ n ∧ n % 13 < r} 6710"),
     ]
     # Verify balanced nested-paren unicode sqrt parsing (`mathd_algebra_288`)
     nested_sq = parse_goal_state_to_batch_item(
@@ -1362,7 +1637,7 @@ def self_test() -> int:
         )
         out = json.loads(res.stdout)
         assert out["wrong_acc"] == 0
-        assert out["proved"] == 20, f"expected 20/20 proved, got {out}"
+        assert out["proved"] == len(samples), f"expected {len(samples)}/{len(samples)} proved, got {out}"
         print(json.dumps({"self_test": "PASS", "proved": out["proved"], "wall_ms": out["wall_ms"]}))
     return 0
 
